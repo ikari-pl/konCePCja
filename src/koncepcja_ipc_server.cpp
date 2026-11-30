@@ -6,6 +6,7 @@
 #include "host_state.h"
 #include "hw/memory.h"
 #include "hw/tape.h"
+#include "hw/z80.h"
 #include "hw_views.h"
 #include "log.h"
 #include "search_engine.h"
@@ -100,8 +101,6 @@ extern t_FDC FDC;
 extern byte* memmap_ROM[256];
 extern byte* pbExpansionROM;
 extern byte* pbROMhi;
-extern byte* membank_read[4];
-extern byte* membank_write[4];
 
 // Key tables are in cpc_key_tables.h (shared with autotype.cpp)
 // g_headless (declared in koncepcja.h) is true when running without a window
@@ -306,6 +305,186 @@ namespace {
 std::string z80_not_idle(CpcPauseLease& lease) {
   lease.restore_run_state();
   return err_with_context(409, "z80-not-idle");
+}
+}  // namespace
+
+// Every way out of a step-style command (`step`, `trace <n>`) leaves the
+// machine stopped (a refused argument included), and as a stop somebody asked
+// for: another holder that found the machine running must not run it again
+// behind the debugger. The paths that run the machine themselves let go
+// earlier; this then does nothing.
+namespace {
+struct StopOnExit {
+  CpcPauseLease& lease;
+  ~StopOnExit() { lease.release_stopped(); }
+};
+
+// A step that finished: announced as one even though a paused machine stays
+// paused, so that a frontend watching the run state re-reads what the step
+// moved.
+void release_step_done(CpcPauseLease& lease) {
+  CpcRunCause stepped;
+  stepped.reason = CpcStopReason::StepDone;
+  stepped.step = true;
+  lease.release_stopped(stepped);
+}
+}  // namespace
+
+// trace <n> — the step-trace. Bounded twice: by count (kTraceMaxCount) and by
+// wall clock (kTraceBudget), because the server handles one connection at a
+// time with handle_command() inline and holds the pause lease throughout.
+// Worst case is ~65536 lines of ~130 bytes (~8.5 MB) and kTraceBudget of
+// stepping; on expiry the lines traced so far come back with truncated=1.
+namespace {
+constexpr int kTraceMaxCount = 65536;
+constexpr auto kTraceBudget = std::chrono::seconds(5);
+constexpr int kTraceClockStride = 256;
+
+// One 16K slot's label, from the memory Device's own read decode.
+std::string slot_label(MemSlotSource src) {
+  switch (src.kind) {
+    case MEM_SLOT_LOWER_ROM:
+      return "ROMlo";
+    case MEM_SLOT_UPPER_ROM:
+      // The built-in upper ROM, or an expansion ROM by its number.
+      return src.number == 0 ? "ROMup" : "ROM" + std::to_string(src.number);
+    case MEM_SLOT_CART:
+      return "CART" + std::to_string(src.number);
+    case MEM_SLOT_ASIC:
+      return "ASIC";
+    default:
+      return "RAM" + std::to_string(src.number);
+  }
+}
+
+// The step that just retired was an interrupt entry, not the instruction at
+// PC: the return address pushed is the PC the step started at (an executed
+// CALL/RST/PUSH pushes something else), and a maskable acceptance clears both
+// IFFs where an NMI keeps IFF2 and goes to &0066. nullptr when it was an
+// ordinary instruction.
+const char* interrupt_marker(const Z80Regs& before, const Z80Regs& after,
+                             const Device* mem) {
+  if (static_cast<uint16_t>(before.sp - after.sp) != 2) return nullptr;
+  auto const pushed = static_cast<uint16_t>(
+      mem_peek_ram(mem, after.sp) |
+      (mem_peek_ram(mem, static_cast<uint16_t>(after.sp + 1)) << 8));
+  // A halted CPU sits AT its HALT; acceptance resumes past it.
+  auto const resume =
+      static_cast<uint16_t>(before.pc + (before.halted ? 1 : 0));
+  if (pushed != resume) return nullptr;
+  if (before.iff1 && !after.iff1 && !after.iff2) {
+    if (after.im == 2) return "<INT IM2>";
+    return after.im == 1 ? "<INT IM1>" : "<INT IM0>";
+  }
+  if (after.pc == 0x0066 && !after.iff1) return "<NMI>";
+  return nullptr;
+}
+
+struct TraceRec {
+  word pc;
+  uint8_t bytes[4];
+  uint8_t nbytes;
+  std::string mnemonic;
+  word sp;
+  int16_t sp_delta;
+  uint8_t a, f;
+  word bc, de, hl, ix, iy;
+  char banks[4][8];
+};
+
+std::string format_trace(const std::vector<TraceRec>& recs, bool truncated) {
+  std::ostringstream resp;
+  resp << "OK count=" << recs.size();
+  if (truncated) resp << " truncated=1";
+  resp << "\n";
+  for (TraceRec const& r : recs) {
+    char bytes[16] = "";
+    for (int j = 0; j < r.nbytes; j++) {
+      std::snprintf(bytes + (j * 3), sizeof(bytes) - (j * 3), "%02X ",
+                    r.bytes[j]);
+    }
+    char sp_note[16] = "";
+    if (r.sp_delta != 0)
+      std::snprintf(sp_note, sizeof(sp_note), " (%+d)", r.sp_delta);
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "  %04X: %-14s%-20s SP=%04X%s A=%02X F=%02X BC=%04X "
+                  "DE=%04X HL=%04X IX=%04X IY=%04X banks[%s,%s,%s,%s]\n",
+                  static_cast<unsigned>(r.pc), bytes, r.mnemonic.c_str(),
+                  static_cast<unsigned>(r.sp), sp_note,
+                  static_cast<unsigned>(r.a), static_cast<unsigned>(r.f),
+                  static_cast<unsigned>(r.bc), static_cast<unsigned>(r.de),
+                  static_cast<unsigned>(r.hl), static_cast<unsigned>(r.ix),
+                  static_cast<unsigned>(r.iy), r.banks[0], r.banks[1],
+                  r.banks[2], r.banks[3]);
+    resp << buf;
+  }
+  return resp.str();
+}
+
+// Pause, execute `count` instructions one at a time, and dump one line per
+// retired instruction: PC, raw bytes, disassembly, the post-step registers
+// (SP annotated with its delta) and the 16K-slot bank map. An interrupt
+// accepted mid-trace is its own line (<INT IMn> / <NMI>). Leaves the machine
+// stopped, like step.
+std::string trace_step(int count) {
+  CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly, kStepIdleWaitMs);
+  if (!lease.wait()) return z80_not_idle(lease);
+  StopOnExit const stop_on_exit{lease};
+  const subcycle::Machine* const mach = subcycle_bridge_machine();
+  if (mach == nullptr) return "ERR 503 no-machine\n";
+  const Device* mem = mach->mem();
+  const Device* cpu = mach->z80();
+  // Copy raw per-instruction records under the lease, format the reply after
+  // releasing it (the pause mutex must not be held while building a
+  // potentially 65536-line response).
+  std::vector<TraceRec> recs;
+  recs.reserve(static_cast<size_t>(count));
+  DisassembledCode dummy;
+  std::vector<dword> called;
+  bool truncated = false;
+  auto const deadline = std::chrono::steady_clock::now() + kTraceBudget;
+  for (int i = 0; i < count; i++) {
+    if (i > 0 && (i % kTraceClockStride) == 0 &&
+        std::chrono::steady_clock::now() > deadline) {
+      truncated = true;
+      break;
+    }
+    Z80Regs before{};
+    z80_peek(cpu, &before);
+    TraceRec r{};
+    r.pc = before.pc;
+    int const size = z80_instruction_length(r.pc);
+    r.nbytes = static_cast<uint8_t>(size < 4 ? size : 4);
+    for (int j = 0; j < r.nbytes; j++)
+      r.bytes[j] = z80_read_mem(static_cast<word>(r.pc + j));
+    called.clear();  // per-instruction, not cumulative across the trace
+    r.mnemonic = disassemble_one(r.pc, dummy, called).instruction_;
+    z80_step_instruction();
+    Z80Regs after{};
+    z80_peek(cpu, &after);
+    if (const char* marker = interrupt_marker(before, after, mem)) {
+      r.nbytes = 0;
+      r.mnemonic = marker;
+    }
+    r.sp = after.sp;
+    // Signed 16-bit delta: a PUSH at SP=0x0001 wraps to 0xFFFF and is still
+    // (-2), not (+65534).
+    r.sp_delta = static_cast<int16_t>(after.sp - before.sp);
+    r.a = static_cast<uint8_t>(after.af >> 8);
+    r.f = static_cast<uint8_t>(after.af & 0xFF);
+    r.bc = after.bc;
+    r.de = after.de;
+    r.hl = after.hl;
+    r.ix = after.ix;
+    r.iy = after.iy;
+    for (uint8_t slot = 0; slot < 4; slot++)
+      std::snprintf(r.banks[slot], sizeof(r.banks[slot]), "%s",
+                    slot_label(mem_slot_source(mem, slot)).c_str());
+    recs.push_back(std::move(r));
+  }
+  release_step_done(lease);
+  return format_trace(recs, truncated);
 }
 }  // namespace
 
@@ -1745,13 +1924,17 @@ void init_command_registry() {
       "  on_crash: Auto-dump to file on breakpoint/watchpoint hit.\n"
       "  status:   Show active state and entry count.\n"
       "  <n>:      Step-trace (max 65536): pause, execute N instructions one\n"
-      "            at a time, print one line per retired instruction — PC, "
-      "raw\n"
-      "            bytes, disassembly, all registers with the SP delta, and\n"
-      "            the 16K-slot bank map. Leaves the machine stopped.\n"
-      "            Breakpoints are NOT honored mid-trace (same as step in).\n"
-      "            <n> parses like every IPC number: 0x/$/# hex, else base-0\n"
-      "            auto-detect (so 010 is octal 8, not ten).");
+      "            at a time, print one line per retired instruction — PC,\n"
+      "            raw bytes, disassembly, the post-step registers with the\n"
+      "            SP delta, and the 16K-slot bank map (ROMlo, ROMup, ROM<n>,\n"
+      "            CART<n>, ASIC, RAM<page>). An interrupt taken mid-trace is\n"
+      "            its own line: <INT IMn> or <NMI>. Replies OK "
+      "count=<lines>,\n"
+      "            plus truncated=1 when the 5 s budget ran out first. Leaves\n"
+      "            the machine stopped. Breakpoints are NOT honored mid-trace\n"
+      "            (same as step in). Does not touch the trace ring buffer.\n"
+      "            <n> must start with a digit or a $/#/& prefix (0x, $, #, &\n"
+      "            hex; else base-0 auto-detect, so 010 is octal 8).");
 
   register_command("timer", "DEBUG", "timer list | timer clear", "Debug timers",
                    "List debug timers with hit count, last/min/max/average "
@@ -3345,15 +3528,8 @@ std::string handle_command(const std::string& line) {
       // started, with no way for the caller to send `pause` or anything else.
       CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly, kStepIdleWaitMs);
       if (!lease.wait()) return z80_not_idle(lease);
-      // Every way out of `step` leaves the machine stopped (a refused
-      // argument included, as it always has), and as a stop somebody asked
-      // for: another holder that found the machine running must not run it
-      // again behind the debugger. The paths that run the machine themselves
-      // let go earlier; this then does nothing.
-      struct StopOnExit {
-        CpcPauseLease& lease;
-        ~StopOnExit() { lease.release_stopped(); }
-      } const stop_on_exit{lease};
+      // Every way out of `step` leaves the machine stopped (StopOnExit).
+      StopOnExit const stop_on_exit{lease};
       // "step in [N]" or "step [N]" — single-step instructions
       if (parts.size() == 1 ||
           (parts.size() >= 2 &&
@@ -3374,13 +3550,7 @@ std::string handle_command(const std::string& line) {
         for (int i = 0; i < count; i++) {
           z80_step_instruction();
         }
-        // A step that finished: announced as one even though a paused
-        // machine stays paused, so that a frontend watching the run state
-        // re-reads what the step moved.
-        CpcRunCause stepped;
-        stepped.reason = CpcStopReason::StepDone;
-        stepped.step = true;
-        lease.release_stopped(stepped);
+        release_step_done(lease);
         return ok_with_context();
       }
       // "step frame [N]" — advance N complete frames, then pause
@@ -3521,129 +3691,22 @@ std::string handle_command(const std::string& line) {
     // Trace commands: trace on [size], trace off, trace dump <path>, trace
     // on_crash <path>, trace <n> (step-trace)
     if (cmd == "trace" && parts.size() >= 2) {
-      // trace <n> — step-trace: pause, execute N instructions one at a time,
-      // dumping one line per retired instruction: PC, raw bytes, disassembly,
-      // all registers (SP annotated with its delta), and the 16K-slot bank
-      // map. Leaves the machine stopped, like step. <n> accepts every IPC
-      // number format (0x/$/#/& hex, base-0 auto-detect); the keyword
-      // subcommands below can never parse as numbers, so this gate is safe.
-      bool const is_keyword = parts[1] == "on" || parts[1] == "off" ||
-                              parts[1] == "dump" || parts[1] == "on_crash" ||
-                              parts[1] == "status";
-      if (!is_keyword) {
+      // trace <n> — step-trace (trace_step). A count must start with a
+      // digit, a sign or a $/#/& hex prefix, so a keyword made of hex letters
+      // (`add`) is never read as a number.
+      auto const c0 = static_cast<unsigned char>(parts[1][0]);
+      if (std::isdigit(c0) || c0 == '$' || c0 == '#' || c0 == '&' ||
+          c0 == '-' || c0 == '+') {
+        if (parts.size() != 2) return "ERR 400 usage: trace <n>\n";
         int count = 0;
         try {
           count = parse_int(parts[1]);
         } catch (const std::exception&) {
-          return "ERR 400 bad-trace-cmd (on|off|dump|on_crash|status|<n>)\n";
+          return "ERR 400 bad-count\n";
         }
         if (count < 1) return "ERR 400 bad-count\n";
-        if (count > 65536) return "ERR 400 too-many (max 65536)\n";
-        CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly, kStepIdleWaitMs);
-        if (!lease.wait()) return z80_not_idle(lease);
-        struct StopOnExit {
-          CpcPauseLease& lease;
-          ~StopOnExit() { lease.release_stopped(); }
-        } const stop_on_exit{lease};
-        // One 16K slot's label: a ROM overlay or the physical RAM page under
-        // the PAL configuration. Slots 0/3 read the per-step-synced GA ROM
-        // register (membank_read/write are legacy host arrays and can be
-        // stale mid-trace under engine=1); slots 1/2 can only be expansion
-        // ROMs, so the pointer comparison is the best available there.
-        auto const slot_label = [](int slot) {
-          bool rom_overlay = false;
-          const char* rom_name = "ROMexp";
-          if (slot == 0) {
-            rom_overlay = (GateArray.ROM_config & 0x04) == 0;
-            rom_name = "ROMlo";
-          } else if (slot == 3) {
-            rom_overlay = (GateArray.ROM_config & 0x08) == 0;
-            // rom_select >= 128 is an expansion ROM, not the built-in upper
-            rom_name = (GateArray.upper_ROM < 128) ? "ROMup" : "ROMexp";
-          } else {
-            rom_overlay = membank_read[slot] != membank_write[slot];
-          }
-          if (rom_overlay) return std::string(rom_name);
-          uint8_t const cfg =
-              (CPC.ram_size > 64)
-                  ? static_cast<uint8_t>(GateArray.RAM_config & 7)
-                  : 0;
-          return "RAM" + std::to_string(mem_pal_slot_page(cfg, slot));
-        };
-        // Copy raw per-instruction records under the lease, format the reply
-        // after releasing it (the pause mutex must not be held while building
-        // a potentially 65536-line response).
-        struct TraceRec {
-          word pc;
-          uint8_t bytes[4];
-          uint8_t nbytes;
-          std::string mnemonic;
-          word sp;
-          int16_t sp_delta;
-          uint8_t a, f;
-          word bc, de, hl, ix, iy;
-          char banks[4][8];
-        };
-        std::vector<TraceRec> recs;
-        recs.reserve(static_cast<size_t>(count));
-        DisassembledCode dummy;
-        std::vector<dword> called;
-        for (int i = 0; i < count; i++) {
-          TraceRec r{};
-          r.pc = z80.PC.w.l;
-          int const size = z80_instruction_length(r.pc);
-          r.nbytes = static_cast<uint8_t>(size < 4 ? size : 4);
-          for (int j = 0; j < r.nbytes; j++)
-            r.bytes[j] = z80_read_mem(static_cast<word>(r.pc + j));
-          called.clear();  // per-instruction, not cumulative across the trace
-          r.mnemonic = disassemble_one(r.pc, dummy, called).instruction_;
-          word const sp_before = z80.SP.w.l;
-          z80_step_instruction();
-          r.sp = z80.SP.w.l;
-          // Signed 16-bit delta: a PUSH at SP=0x0001 wraps to 0xFFFF and is
-          // still (-2), not (+65534).
-          r.sp_delta = static_cast<int16_t>(r.sp - sp_before);
-          r.a = z80.AF.b.h;
-          r.f = z80.AF.b.l;
-          r.bc = z80.BC.w.l;
-          r.de = z80.DE.w.l;
-          r.hl = z80.HL.w.l;
-          r.ix = z80.IX.w.l;
-          r.iy = z80.IY.w.l;
-          for (int slot = 0; slot < 4; slot++)
-            std::snprintf(r.banks[slot], sizeof(r.banks[slot]), "%s",
-                          slot_label(slot).c_str());
-          recs.push_back(std::move(r));
-        }
-        CpcRunCause stepped;
-        stepped.reason = CpcStopReason::StepDone;
-        stepped.step = true;
-        lease.release_stopped(stepped);
-        std::ostringstream resp;
-        resp << "OK count=" << count << "\n";
-        for (TraceRec const& r : recs) {
-          char bytes[16] = "";
-          for (int j = 0; j < r.nbytes; j++) {
-            std::snprintf(bytes + j * 3, sizeof(bytes) - j * 3, "%02X ",
-                          r.bytes[j]);
-          }
-          char sp_note[16] = "";
-          if (r.sp_delta != 0)
-            std::snprintf(sp_note, sizeof(sp_note), " (%+d)", r.sp_delta);
-          char buf[320];
-          std::snprintf(
-              buf, sizeof(buf),
-              "  %04X: %-14s%-20s SP=%04X%s A=%02X F=%02X BC=%04X "
-              "DE=%04X HL=%04X IX=%04X IY=%04X banks[%s,%s,%s,%s]\n",
-              static_cast<unsigned>(r.pc), bytes, r.mnemonic.c_str(),
-              static_cast<unsigned>(r.sp), sp_note, static_cast<unsigned>(r.a),
-              static_cast<unsigned>(r.f), static_cast<unsigned>(r.bc),
-              static_cast<unsigned>(r.de), static_cast<unsigned>(r.hl),
-              static_cast<unsigned>(r.ix), static_cast<unsigned>(r.iy),
-              r.banks[0], r.banks[1], r.banks[2], r.banks[3]);
-          resp << buf;
-        }
-        return resp.str();
+        if (count > kTraceMaxCount) return "ERR 400 too-many (max 65536)\n";
+        return trace_step(count);
       }
       if (parts[1] == "on") {
         int size = g_trace_default_size;
