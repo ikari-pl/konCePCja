@@ -4807,6 +4807,12 @@ def test_watch_stops_finish_the_instruction():
         cmds = [f'tier set {tier}', 'bp clear', 'wp clear', 'iobp clear',
                 f'mem write 0x4000 {program.hex().upper()}']
         cmds += [f'mem write {a:#06x} {h}' for a, h in data.items()]
+        # Events armed on a hit the stop ABSORBS (not the one that stops):
+        # PUSH's second byte (503E) and LDIR's destination write (5200).
+        # Each must still fire, once, and cause no stop of its own.
+        cmds += ['mem write 0x6100 0000',
+                 'event once mem=0x503E:0x66 mem write 0x6100 AA',
+                 'event once mem=0x5200:0x11 mem write 0x6101 BB']
         cmds += ['wp add 0x5000 1 w', 'wp add 0x5010 1 w',
                  'wp add 0x5022 1 w', 'wp add 0x503E 2 w',
                  'wp add 0x5100 4 r', 'wp add 0x5200 4 w',
@@ -4845,8 +4851,27 @@ def test_watch_stops_finish_the_instruction():
             if not ok or mem.split()[1].upper() != mhex:
                 problems.append(f"stop {n}: mem {maddr:04X} = {mem!r}, "
                                 f"want {mhex}")
+            # Absorbed same-instruction hits still fire their events.
+            for stop_n, flag_addr, flag in ((3, 0x6100, 'AA'),
+                                            (4, 0x6101, 'BB')):
+                if n != stop_n:
+                    continue
+                for _ in range(20):
+                    ok, mem = emu.ipc.read_mem(flag_addr, 1)
+                    if ok and mem.split()[1].upper() == flag:
+                        break
+                    time.sleep(0.05)
+                else:
+                    problems.append(
+                        f"stop {n}: event on an absorbed hit did not fire "
+                        f"({flag_addr:04X} = {mem!r}, want {flag})")
             if problems:
                 break
+        if not problems:
+            ok, evl = emu.ipc.send_command('event list')
+            if not ok or 'count=0' not in evl:
+                problems.append(f"events: {evl.strip()!r}, want both "
+                                "one-shots fired exactly once and gone")
         if not problems:
             emu.ipc.send_command('run')
             ok, resp = emu.ipc.wait_bp(5000)

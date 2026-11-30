@@ -277,7 +277,7 @@ Memory access breakpoints. Trigger on read, write, or both within an address ran
 | `wp clear` | Remove all watchpoints |
 | `wp list` | `OK count=N idx:ADDR+LEN/TYPE[if ...][pass N] ...` |
 
-When a watchpoint triggers, the breakpoint hit response includes: `OK PC=XXXX WATCH=1 WP_ADDR=XXXX WP_VAL=XX WP_OLD=XX`. `WP_ADDR` is the watched address the access hit; `PC` is the CPU's program counter, just past the instruction that made the access (as `reg get PC` shows it), never the watched address. An IO breakpoint stop is `WATCH=0 IO=1 ...` (see IO breakpoints above), not a watchpoint.
+When a watchpoint triggers, the breakpoint hit response includes: `OK PC=XXXX WATCH=1 WP_ADDR=XXXX WP_VAL=XX WP_OLD=XX`. `WP_ADDR` is the watched address the access hit; `PC` is the CPU's program counter, just past the instruction that made the access (as `reg get PC` shows it), never the watched address. Further watched accesses the same instruction makes are absorbed into that one stop and are not counted toward pass counts. An IO breakpoint stop is `WATCH=0 IO=1 ...` (see IO breakpoints above), not a watchpoint.
 
 Watchpoint conditions can use the special variables `address`, `value`, and `previous` to inspect the access that triggered. For a write, `value` is the byte being written and `previous` the byte it replaces; for a read, `value` is the byte read. An IO breakpoint's condition sees the port as `address` and, for an `OUT`, the byte sent as `value` (an `IN` has no value yet when the breakpoint is judged).
 
