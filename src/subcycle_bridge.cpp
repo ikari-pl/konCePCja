@@ -45,6 +45,7 @@
 #include "koncepcja_ipc_server.h"  // pc= / mem= events armed on the probe
 #include "log.h"
 #include "m4board.h"  // legacy g_m4board: the deferred command executor
+#include "picogx_save_path.h"  // <cart dir>/saves/<cart>.SAV
 #include "serial_interface.h"  // g_serial_interface config → the serial pair
 #include "silicon_disc.h"  // legacy g_silicon_disc: the battery buffer anchor
 #include "slotshandler.h"  // dsk_load_bytes / dsk_to_bytes (host↔medium sync)
@@ -396,7 +397,8 @@ void apply_tier_policy(Bridge& b) {
 }  // namespace
 
 namespace {
-void pgx_plug(Bridge& b);  // the PicoGX save channel (defined below)
+void pgx_plug(Bridge& b);           // the PicoGX save channel (defined below)
+void pgx_write_pending(Bridge& b);  // ...and its .SAV write after a commit
 }  // namespace
 
 bool subcycle_bridge_start() {
@@ -1082,63 +1084,145 @@ void sync_symbiface(Bridge& b) {
 // loaded when the cart is plugged (absent: a blank save, all 0x00 - the
 // real cart's blank contents are undocumented), written back whenever the
 // program ends a write with the stop command.
-std::vector<uint8_t> g_pgx_save;
-std::string g_pgx_path;
-uint32_t g_pgx_seen = 0;
+struct PicoGxHost {
+  std::vector<uint8_t> save;  // the Device reads/writes it: live wiring
+  std::string path;           // where the .SAV is read from and written to
+  uint32_t seen = 0;          // the Device's commit count last written
+  void clear() {
+    save.clear();
+    path.clear();
+    seen = 0;
+  }
+};
+PicoGxHost g_pgx;
 
-std::string pgx_path_for(const std::string& cart) {
-  const size_t slash = cart.find_last_of("/\\");
-  const std::string dir =
-      slash == std::string::npos ? "." : cart.substr(0, slash);
-  std::string name = slash == std::string::npos ? cart : cart.substr(slash + 1);
-  const size_t dot = name.find_last_of('.');
-  if (dot != std::string::npos) name = name.substr(0, dot);
-  return dir + "/saves/" + name + ".SAV";
+// The pref-path twin of `primary` (empty when there is no pref path).
+std::string pgx_fallback_for(const std::string& primary) {
+#ifdef KONCPC_SDL
+  if (char* pref = SDL_GetPrefPath("konCePCja", "konCePCja")) {
+    std::string const dir = pref;
+    SDL_free(pref);
+    return picogx_fallback_path(dir, primary);
+  }
+#else
+  (void)primary;
+#endif
+  return {};
+}
+
+// The zip entry the cartridge slot loaded (file_load's choice), or empty.
+std::string pgx_archive_entry(const t_slot& slot) {
+  const std::string& f = slot.file;
+  if (f.size() < 4) return {};
+  std::string ext = f.substr(f.size() - 4);
+  for (char& c : ext) c = static_cast<char>(std::tolower(c));
+  if (ext != ".zip") return {};
+  zip::t_zip_info zi;
+  zi.filename = f;
+  zi.extensions = ".cpr";
+  if (zip::dir(&zi) != 0 || zi.filesOffsets.empty()) return {};
+  return zi.filesOffsets[slot.zip_index % zi.filesOffsets.size()].first;
+}
+
+// Read `path` into the save buffer when it is a regular file. A symlink or a
+// directory planted there is refused (and later replaced, not written
+// through: the write renames a new file over it).
+bool pgx_read_save(const std::string& path) {
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(path, ec);
+  if (ec || !std::filesystem::exists(st)) return false;
+  if (!std::filesystem::is_regular_file(st)) {
+    LOG_ERROR("PicoGX: " << path << " is not a regular file; not loading it");
+    return false;
+  }
+  FILE* f = fopen(path.c_str(), "rb");
+  if (f == nullptr) {
+    LOG_ERROR("PicoGX: cannot read " << path);
+    return false;
+  }
+  const size_t n = fread(g_pgx.save.data(), 1, g_pgx.save.size(), f);
+  (void)n;  // a short file leaves the rest blank
+  fclose(f);
+  return true;
+}
+
+// Write the save buffer to `path` atomically: a temp file beside it, flushed
+// and closed, then renamed over it - a crash or a full disk leaves the
+// previous save whole.
+bool pgx_write_save(const std::string& path) {
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(path).parent_path(),
+                                      ec);
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (f == nullptr) return false;
+  const bool written =
+      fwrite(g_pgx.save.data(), 1, g_pgx.save.size(), f) == g_pgx.save.size();
+  const bool flushed = fflush(f) == 0;
+  const bool closed = fclose(f) == 0;
+  if (written && flushed && closed) {
+    std::filesystem::rename(tmp, path, ec);
+    if (!ec) return true;
+  }
+  std::filesystem::remove(tmp, ec);
+  return false;
+}
+
+void pgx_unplug(Bridge& b) {
+  b.machine.attach_picogx(nullptr);  // first: the Device holds g_pgx.save
+  g_pgx.clear();
 }
 
 void pgx_plug(Bridge& b) {
   if (!CPC.devices.picogx || CPC.model != 3 || pbCartridgeImage == nullptr) {
-    b.machine.attach_picogx(nullptr);
+    pgx_unplug(b);
     return;
   }
-  g_pgx_save.assign(0x4000, 0x00);
-  g_pgx_path = pgx_path_for(CPC.cartridge.file);
-  if (FILE* f = fopen(g_pgx_path.c_str(), "rb")) {
-    const size_t n = fread(g_pgx_save.data(), 1, g_pgx_save.size(), f);
-    (void)n;  // a short file leaves the rest blank
-    fclose(f);
+  b.machine.attach_picogx(nullptr);  // the buffer is about to be replaced
+  g_pgx.save.assign(0x4000, 0x00);
+  g_pgx.path =
+      picogx_save_path(CPC.cartridge.file, pgx_archive_entry(CPC.cartridge));
+  if (!pgx_read_save(g_pgx.path)) {
+    // A save that could only be written to the pref path last time.
+    const std::string alt = pgx_fallback_for(g_pgx.path);
+    if (!alt.empty() && pgx_read_save(alt)) g_pgx.path = alt;
   }
-  b.machine.attach_picogx(g_pgx_save.data());
+  b.machine.attach_picogx(g_pgx.save.data());
   // system.picogx_busy_ms: the time after a commit in which the device takes
-  // no command (frames of 20 ms, rounded up).  Default 100 ms: a real PicoGX
-  // ignored a READ issued straight after a write's stop (zakcpc HW-31b rev 2);
-  // its true duration is unmeasured - 100 ms is a conservative stand-in.
-  const int ms =
-      CPC.devices.picogx_busy_ms < 0 ? 0 : CPC.devices.picogx_busy_ms;
-  b.machine.picogx_set_busy_frames(static_cast<uint16_t>((ms + 19) / 20));
-  g_pgx_seen = b.machine.picogx_commits();
+  // no command (frames of 20 ms, rounded up, at most a uint16_t).  Default
+  // 100 ms: a real PicoGX ignored a READ issued straight after a write's stop
+  // (zakcpc HW-31b rev 2); its true duration is unmeasured - 100 ms is a
+  // conservative stand-in.
+  const int64_t ms = std::max<int64_t>(0, CPC.devices.picogx_busy_ms);
+  b.machine.picogx_set_busy_frames(
+      static_cast<uint16_t>(std::min<int64_t>((ms + 19) / 20, 0xFFFF)));
+  g_pgx.seen = b.machine.picogx_commits();
+}
+
+// Write the .SAV if the program committed since the last write. A failed
+// write leaves `seen` behind, so the next frame tries again.
+void pgx_write_pending(Bridge& b) {
+  if (g_pgx.save.empty()) return;
+  const uint32_t c = b.machine.picogx_commits();
+  if (c == g_pgx.seen) return;
+  if (!pgx_write_save(g_pgx.path)) {
+    const std::string alt = pgx_fallback_for(g_pgx.path);
+    LOG_ERROR("PicoGX: cannot write "
+              << g_pgx.path << (alt.empty() ? "" : "; trying ") << alt);
+    if (alt.empty() || !pgx_write_save(alt)) {
+      if (!alt.empty()) LOG_ERROR("PicoGX: cannot write " << alt);
+      return;
+    }
+    g_pgx.path = alt;  // the pref path holds this cartridge's save from now
+  }
+  g_pgx.seen = c;
+  LOG_INFO("PicoGX: save committed to " << g_pgx.path);
 }
 
 void sync_picogx(Bridge& b) {
-  if (g_pgx_save.empty()) return;
+  if (g_pgx.save.empty()) return;
   b.machine.picogx_frame();  // the busy time after a commit
-  const uint32_t c = b.machine.picogx_commits();
-  if (c == g_pgx_seen) return;
-  g_pgx_seen = c;
-  std::error_code ec;
-  std::filesystem::create_directories(
-      std::filesystem::path(g_pgx_path).parent_path(), ec);
-  FILE* f = fopen(g_pgx_path.c_str(), "wb");
-  if (f == nullptr) {
-    LOG_ERROR("PicoGX: cannot write " << g_pgx_path);
-    return;
-  }
-  const size_t n = fwrite(g_pgx_save.data(), 1, g_pgx_save.size(), f);
-  if (n != g_pgx_save.size() || fclose(f) != 0) {
-    LOG_ERROR("PicoGX: short write to " << g_pgx_path);
-  } else {
-    LOG_INFO("PicoGX: save committed to " << g_pgx_path);
-  }
+  pgx_write_pending(b);
 }
 
 // Refresh the DS1216 SmartWatch clock from the host (smartwatch-device.md §4).
@@ -1688,6 +1772,7 @@ void subcycle_bridge_write_back_discs() {
 
 void subcycle_bridge_stop() {
   Bridge& b = g_bridge;
+  pgx_write_pending(b);  // a commit the last frame's sync has not written
   // a rebuild: both discs keep their writes
   flush_dirty_media_unit(b, 0, DiscFate::kStays);
   flush_dirty_media_unit(b, 1, DiscFate::kStays);

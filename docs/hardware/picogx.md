@@ -45,10 +45,20 @@ no longer showing the ROM) and retry rather than assume a delay.
 16 KB per cartridge: `<cart dir>/saves/<cart name>.SAV`, loaded when the
 cartridge is plugged, written after each commit (the bridge's per-frame
 sync, `sync_picogx`). A missing file reads as 16 KB of `0x00` (HARDWARE: a
-PicoGX with no save for the cartridge reads back zeros).
+PicoGX with no save for the cartridge reads back zeros).  A cartridge
+loaded from a .zip is named after its entry (`<zip dir>/saves/<entry
+name>.SAV`), so each cartridge in one archive keeps its own save.
+
+The write goes to `<save>.tmp` and is renamed over the .SAV, so a crash or
+a full disk leaves the previous save whole; a failed write is retried the
+next frame.  A .SAV that is not a regular file (a symlink, a directory) is
+not loaded, and the rename replaces a symlink rather than writing through
+it.  When `<cart dir>/saves` cannot be written the save goes to `saves/` in
+the user's preferences directory (and is read from there next time).
 
 Enable with `[system] picogx=1` (or `-O system.picogx=1`); off by default.
-`[system] picogx_busy_ms` (default 100) sets the busy time after a commit.
+`[system] picogx_busy_ms` (default 100) sets the busy time after a commit
+(at most 65535 frames).
 
 ## 4. State
 
@@ -56,6 +66,10 @@ Enable with `[system] picogx=1` (or `-O system.picogx=1`); off by default.
 per-access latch) and a commit counter; v3 adds the busy count.  The 16 KB
 buffer is host-owned wiring (zeroed in the blob, like the cartridge
 image).  v1 and v2 memory blobs still load (the PicoGX starts idle).
+
+MODEL: a machine reset (F5, an SNA load) is a power-on for the cartridge:
+normal mode, no half-seen sequence, not busy - bank 0 serves the ROM.  The
+save buffer and the commit counter are the host's and survive it.
 
 ## 5. Test
 
