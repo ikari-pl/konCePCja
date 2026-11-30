@@ -4,9 +4,11 @@
 // same decision locally against a real PR (read-only, needs `gh` auth).
 //
 // A PR passes when one of these holds:
-//   - its author is the repository owner (the licensor needs no grant);
-//   - every commit that is not a merge and not made by a bot has a
-//     "Signed-off-by: Name <email>" line;
+//   - every commit has a "Signed-off-by: Name <email>" line, except merge
+//     commits, bot commits and the repository owner's own commits (the
+//     licensor needs no grant). The owner is exempt per COMMIT, not per PR:
+//     an owner's PR that carries someone else's commits still needs their
+//     sign-off;
 //   - the PR author has commented the consent sentence below.
 
 const MARKER = '<!-- dco-check -->';
@@ -19,13 +21,14 @@ function isBot(c) {
 }
 
 // Pure decision: no I/O, so it can be checked locally.
-function decide({ prAuthor, association, commits, comments }) {
-  if (association === 'OWNER') return { ok: true, reason: 'owner', unsigned: [] };
+function decide({ prAuthor, owner, commits, comments }) {
+  const theirs = commits.filter(
+    (c) => c.parents.length < 2 && !isBot(c) && !(c.author && c.author.login === owner));
+  if (theirs.length === 0) return { ok: true, reason: 'owner', unsigned: [] };
   const consented = comments.some(
     (c) => c.user && c.user.login === prAuthor && c.body &&
       c.body.toLowerCase().includes(CONSENT.toLowerCase()));
-  const unsigned = commits.filter(
-    (c) => c.parents.length < 2 && !isBot(c) && !SIGNOFF.test(c.commit.message));
+  const unsigned = theirs.filter((c) => !SIGNOFF.test(c.commit.message));
   if (unsigned.length === 0) return { ok: true, reason: 'signed', unsigned };
   if (consented) return { ok: true, reason: 'consent', unsigned };
   return { ok: false, reason: 'unsigned', unsigned };
@@ -83,11 +86,11 @@ async function run({ github, context, core }) {
     { ...context.repo, pull_number: pr.number, per_page: 100 });
   const comments = await github.paginate(github.rest.issues.listComments,
     { ...context.repo, issue_number: pr.number, per_page: 100 });
-  const d = decide({ prAuthor: pr.user.login, association: pr.author_association, commits, comments });
+  const d = decide({ prAuthor: pr.user.login, owner: context.repo.owner, commits, comments });
   core.info(`DCO: ${d.reason}; ${d.unsigned.length} unsigned of ${commits.length} commits`);
   if (d.reason === 'owner') {
     await github.rest.repos.createCommitStatus({ ...context.repo, sha: pr.head.sha,
-      context: 'DCO', state: 'success', description: 'Repository owner' });
+      context: 'DCO', state: 'success', description: "All commits are the repository owner's" });
     return;
   }
   const mine = comments.find((c) => c.body && c.body.startsWith(MARKER));
@@ -118,7 +121,7 @@ if (require.main === module) {
   const gh = (p) => JSON.parse(execFileSync('gh', ['api', '--paginate', '--slurp', p]).toString()).flat();
   const info = JSON.parse(execFileSync('gh', ['api', `repos/${repo}/pulls/${pr}`]).toString());
   const d = decide({
-    prAuthor: info.user.login, association: info.author_association,
+    prAuthor: info.user.login, owner: repo.split('/')[0],
     commits: gh(`repos/${repo}/pulls/${pr}/commits?per_page=100`),
     comments: gh(`repos/${repo}/issues/${pr}/comments?per_page=100`),
   });
