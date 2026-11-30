@@ -16,9 +16,11 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "amdrum.h"        // legacy g_amdrum: the UI toggles its enabled flag
 #include "amx_mouse.h"     // legacy g_amx_mouse: SDL events fill its counters
@@ -1289,7 +1291,21 @@ int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
     // instruction, the iteration - so the stop is a clean boundary, as the
     // `wait bp` help promises ("just past the instruction that made the
     // access").
-    b.machine.finish_instruction();
+    //
+    // The rest of the instruction can make another watched access (PUSH or
+    // LD (nn),HL into a 2-byte watch, an LDIR with source and destination
+    // both watched). It is part of this one stop, which keeps the first
+    // hit's address, value and pre-write OLD: left latched, it came back
+    // after the resume as a second stop, one instruction late, with an OLD
+    // that was the byte just written. An event armed on it still fires.
+    std::vector<ProbeHit> same_instruction;
+    if (!b.machine.finish_instruction(&same_instruction))
+      LOG_ERROR("watch stop at " << std::hex << hit.addr
+                                 << ": the instruction did not finish within "
+                                    "the tick bound; stopping mid-instruction");
+    for (const ProbeHit& more : same_instruction)
+      if (event_armed_for(b, more)) b.event_hits.push_back(more);
+    b.machine.probe_resume();  // no latch survives the committed stop
   }
   if (hit.kind == PROBE_HIT_EXEC) {
     z80.breakpoint_reached = 1;

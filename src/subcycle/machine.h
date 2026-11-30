@@ -306,11 +306,18 @@ class Machine {
   // instruction boundary, which drops whatever a pause or breakpoint parked
   // mid-flight. set_regfile() writes only the registers and leaves the
   // instruction in flight running; finish_instruction() ticks the board to
-  // the next boundary (no-op at one); abandon_instruction() drops the
-  // instruction in flight and refetches from PC.
+  // the next boundary (no-op at one) and returns false when its bound ran out
+  // first; abandon_instruction() drops the instruction in flight and
+  // refetches from PC.
+  //
+  // With `absorbed`, every probe hit that latches on the way is acknowledged
+  // and appended there: the rest of an instruction stopped by a watch hit
+  // can make another watched access (the second byte of a PUSH, an LDIR's
+  // write after its watched read), and that access belongs to the same stop.
+  // No EXEC hit can latch here: the next opcode fetch is past the boundary.
   void set_regfile(const Z80Regs& regs);
   bool at_instruction_boundary() const;
-  void finish_instruction();
+  bool finish_instruction(std::vector<ProbeHit>* absorbed = nullptr);
   void abandon_instruction();
 
   // The CPU-visible memory view (active ROM overlays + RAM banking); writes
