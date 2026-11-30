@@ -12,12 +12,12 @@
 
 ## Checklist
 
-- [ ] Every commit is signed off (`git commit -s` adds a `Signed-off-by:`
-      line). The sign-off is how you grant the project the right to use
-      your change; see the
+- [ ] At least one of your commits is signed off (`git commit -s` adds a
+      `Signed-off-by:` line). The sign-off is how you grant the project the
+      right to use your change; see the
       [inbound license grant](../blob/master/CONTRIBUTING.md#inbound-license-grant).
-      We cannot merge without it. To sign off commits you already made:
-      `git rebase --signoff master`, then force-push.
+      We cannot merge without it. Forgot? Add an empty one:
+      `git commit --allow-empty -s -m "Sign off"`.
 - [ ] Tested on both the **Faithful** and the **Fast** tier (IPC
       `tier set faithful` / `tier set fast`, or `KONCPC_TIER=faithful` /
       `KONCPC_TIER=fast`). Fast uses separate code paths, so a change can
