@@ -65,8 +65,10 @@ than once.
 - [ ] **Tests wait for the emulator, not the clock.** A test waits for
       frames, a PC or a breakpoint, never a fixed `sleep`; it still passes
       under `make e2e_test_slow`.
-- [ ] **Builds everywhere.** No syntax newer than C++17 (MSVC rejects
-      designated initializers `{.x = 1}` that GCC and Clang accept), no
-      `/tmp` or POSIX-only calls, paths built with `std::filesystem`.
-- [ ] **Discoverable.** A new IPC command or config option is in `help`,
-      in `docs/ipc-protocol.md` or the config docs, with its error replies.
+- [ ] **Portable.** It builds and behaves the same on Linux, macOS and
+      Windows. Code to the strictest compiler (MSVC, C++17), not the most
+      forgiving one, and keep platform assumptions (paths, temp dirs, POSIX
+      calls, path separators) out of shared code.
+- [ ] **Discoverable.** Anything new that a user or an agent can do can be
+      found where they would look for it (menus, `help`, the docs) and
+      says how it fails, and the docs still match the code afterwards.
