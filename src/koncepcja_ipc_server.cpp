@@ -54,6 +54,7 @@
 #include "gif_recorder.h"
 #include "host_surface.h"
 #include "imgui_ui_testable.h"
+#include "ipc_config_save_testable.h"
 #include "ipc_mru.h"
 #include "iui_host.h"
 #include "kcpc/kcpc_host.h"
@@ -397,6 +398,19 @@ struct IpcConfigSavePending {
   bool ok{false};         // that save's result
 };
 IpcConfigSavePending g_config_save_pending;
+
+// The thread ipc_drain_input() runs on (the main thread), recorded by every
+// drain. A request/wait command issued on that thread would wait on a drain
+// only it can run, so there the work runs inline instead.
+std::atomic<std::thread::id> g_ipc_drain_thread{};
+
+// True while execute_event_command() runs an `event` command. That is the
+// frame runner, mid-frame: the Z80 thread in the GUI build (the render loop
+// waits for the frame it has not finished, so it never reaches the drain),
+// the main thread itself under -H. A command that waits for
+// ipc_drain_input() (`config save`, `config apply`) must refuse there
+// instead of freezing the machine for its whole timeout.
+thread_local bool t_in_event_command = false;
 
 // Model staged by `config set model`, committed into CPC.model only by the
 // rebuild itself. Writing CPC.model directly made "(apply required)" a lie:
@@ -987,6 +1001,8 @@ bool ipc_stage_mouse(int dx, int dy, std::optional<uint32_t> buttons) {
 }
 
 void ipc_drain_input() {
+  g_ipc_drain_thread.store(std::this_thread::get_id(),
+                           std::memory_order_relaxed);
   ipc_drain_rebuild();
   {
     std::optional<std::string> name;
@@ -1707,7 +1723,8 @@ void init_command_registry() {
       "board and will not reload the model's ROMs. Until apply, `config get "
       "model` reports the live model plus `pending=<n>`.\n"
       "  apply: rebuild the machine with the staged settings (main-thread, "
-      "drained once per frame).\n"
+      "drained once per frame). Refused as an `event` command:\n"
+      "         ERR 409 not-from-event.\n"
       "  save:  Write the configuration to the loaded config file (see\n"
       "         `config get file`) via the autosave-on-exit path: printer/\n"
       "         scr_window/serial come from the captured intent. Runs on the\n"
@@ -1716,7 +1733,8 @@ void init_command_registry() {
       "         `config apply`; ram_size/m4board (reset required) are.\n"
       "         OK saved to <path> | ERR 404 no-config-file |\n"
       "         ERR 403 config-not-writable <path> |\n"
-      "         ERR 500 config-save-failed <path> | ERR 504.");
+      "         ERR 500 config-save-failed <path> | ERR 504 |\n"
+      "         ERR 409 not-from-event (as an `event` command).");
 
   register_command(
       "search", "TOOLS",
@@ -5704,6 +5722,9 @@ std::string handle_command(const std::string& line) {
     // --- Config commands ---
     if (cmd == "config" && parts.size() >= 2) {
       if (parts[1] == "apply") {
+        // See t_in_event_command: the wait below would block the frame
+        // runner on a drain it is itself holding up.
+        if (t_in_event_command) return "ERR 409 not-from-event\n";
         std::string const rebuild_err = ipc_request_rebuild_and_wait();
         if (!rebuild_err.empty()) return rebuild_err;
         return "OK\n";
@@ -5758,6 +5779,9 @@ std::string handle_command(const std::string& line) {
         return note.empty() ? "OK\n" : "OK (" + note + ")\n";
       }
       if (parts[1] == "save") {
+        // See t_in_event_command: waiting for the drain from the frame
+        // runner would freeze the machine for the whole timeout.
+        if (t_in_event_command) return "ERR 409 not-from-event\n";
         // Persist the configuration via the autosave-on-exit write-back
         // (printer/scr_window/serial from the captured intent). The target is
         // the file this session loaded, read from the copy published for this
@@ -5768,17 +5792,31 @@ std::string handle_command(const std::string& line) {
           std::scoped_lock const lock(g_ipc_config_file.mutex);
           path = g_ipc_config_file.path;
         }
-        if (path.empty()) return "ERR 404 no-config-file\n";
-        // A file named with -c need not exist yet: then the save creates it,
-        // and what must be writable is its directory.
-        std::string writable = path;
-        if (access(path.c_str(), F_OK) != 0) {
-          writable = std::filesystem::path(path).parent_path().string();
-          if (writable.empty()) writable = ".";
+        switch (config_save_preflight(
+            path,
+            [](const std::string& p) { return access(p.c_str(), F_OK) == 0; },
+            [](const std::string& p) {
+              return access(p.c_str(), W_OK) == 0;
+            })) {
+          case ConfigSavePreflight::Ok:
+            break;
+          case ConfigSavePreflight::NoConfigFile:
+            return "ERR 404 no-config-file\n";
+          case ConfigSavePreflight::NotWritable:
+            return "ERR 403 config-not-writable " + path + "\n";
         }
-        if (access(writable.c_str(), W_OK) != 0)
-          return "ERR 403 config-not-writable " + path + "\n";
-        switch (ipc_request_config_save_and_wait()) {
+        // On the main thread (no caller today, but the wait would then be on
+        // this very thread) save inline; anywhere else ask the drain.
+        IpcConfigSaveResult result = IpcConfigSaveResult::Failed;
+        if (std::this_thread::get_id() ==
+            g_ipc_drain_thread.load(std::memory_order_relaxed)) {
+          result = koncpc_save_configuration_preserving_intent()
+                       ? IpcConfigSaveResult::Ok
+                       : IpcConfigSaveResult::Failed;
+        } else {
+          result = ipc_request_config_save_and_wait();
+        }
+        switch (result) {
           case IpcConfigSaveResult::Ok:
             return "OK saved to " + path + "\n";
           case IpcConfigSaveResult::Failed:
@@ -7036,8 +7074,16 @@ void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) {
     return;
   }
   recursion_depth++;
-  handle_command(cmd);
+  bool const outer_in_event = t_in_event_command;
+  t_in_event_command = true;
+  std::string const reply = handle_command(cmd);
+  t_in_event_command = outer_in_event;
   recursion_depth--;
+  // Nobody reads an event command's reply; a command refused for running
+  // as an event would otherwise vanish without a trace.
+  if (reply.find(" not-from-event") != std::string::npos)
+    fprintf(stderr, "IPC event command '%s' refused: %s", cmd.c_str(),
+            reply.c_str());
 }
 
 // The three checks below share one shape: decide under events_mutex which

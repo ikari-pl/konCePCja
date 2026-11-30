@@ -2044,6 +2044,23 @@ def test_config_save_ipc():
                   f"{_cfg_value(content, 'scr_window')!r}")
             return False
 
+        # Paused: the GUI loop drains from render_one_frame()'s paused branch
+        # (no frame signal to wait for), the -H loop from its idle turn.
+        if not emu.ipc.pause():
+            print("FAIL: could not pause")
+            return False
+        os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
+        ok, resp = emu.ipc.send_command('config save')
+        if not ok or resp.strip() != f'OK saved to {cfg_path}':
+            print(f"FAIL: config save while paused: {resp!r}")
+            return False
+        if os.path.getmtime(cfg_path) == 1_000_000_000:
+            print("FAIL: config save while paused did not rewrite the file")
+            return False
+        if not emu.ipc.run():
+            print("FAIL: could not resume")
+            return False
+
         # Root bypasses file permission bits, so the read-only leg is
         # meaningless there (geteuid does not exist on Windows).
         running_as_root = hasattr(os, 'geteuid') and os.geteuid() == 0
@@ -2061,6 +2078,133 @@ def test_config_save_ipc():
 
         print("PASS: IPC config save")
         return True
+
+
+def test_config_save_creates_new_file():
+    """config save recreates a config file deleted mid-session; ERR 403 when
+    its directory is read-only.
+
+    The session's config file can vanish under it (the user deletes it, a
+    sync tool moves it): the save must then create it again, so the
+    pre-flight checks the directory, not the missing file. The same case in
+    a read-only directory must refuse with ERR 403 config-not-writable,
+    naming the file. (ERR 404 no-config-file, a session that found no config
+    file anywhere, depends on the host's profile and the binary's directory,
+    so test/ipc_config_save_test.cpp covers it.)
+    """
+    print("Running IPC config save (new file) test...")
+    example = PROJECT_ROOT / 'koncepcja.cfg.example'
+    running_as_root = hasattr(os, 'geteuid') and os.geteuid() == 0
+    tmpdir = tempfile.mkdtemp(prefix='koncpc-cfgsave-')
+    try:
+        for leg in ('writable', 'read-only'):
+            if leg == 'read-only' and running_as_root:
+                print("  note: running as root, skipping the read-only "
+                      "directory leg")
+                continue
+            legdir = os.path.join(tmpdir, leg)
+            os.mkdir(legdir)
+            cfg_path = os.path.join(legdir, 'k.cfg')
+            shutil.copyfile(example, cfg_path)
+            try:
+                with EmulatorRunner() as emu:
+                    if not emu.start('-c', cfg_path):
+                        print(f"FAIL: Could not start emulator ({leg})")
+                        return False
+                    ok, resp = emu.ipc.send_command('config get file')
+                    path = resp.removeprefix('OK ').strip()
+                    if (not ok or os.path.realpath(path)
+                            != os.path.realpath(cfg_path)):
+                        print(f"FAIL: config get file should name {cfg_path}: "
+                              f"{resp!r}")
+                        return False
+                    os.remove(cfg_path)
+                    if leg == 'read-only':
+                        os.chmod(legdir, 0o555)
+                    ok, resp = emu.ipc.send_command('config save')
+                    if leg == 'writable':
+                        if not ok or resp.strip() != f'OK saved to {path}':
+                            print(f"FAIL: config save of a missing file: {resp!r}")
+                            return False
+                        if not os.path.isfile(cfg_path):
+                            print(f"FAIL: config save did not create {cfg_path}")
+                            return False
+                    else:
+                        if ok or resp.strip() != f'ERR 403 config-not-writable {path}':
+                            print(f"FAIL: missing file in a read-only directory "
+                                  f"should be ERR 403: {resp!r}")
+                            return False
+                        if os.path.exists(cfg_path):
+                            print(f"FAIL: {cfg_path} appeared in a read-only "
+                                  f"directory")
+                            return False
+            finally:
+                os.chmod(legdir, 0o755)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    print("PASS: IPC config save (new file)")
+    return True
+
+
+def test_config_save_apply_refused_from_event():
+    """`config save` / `config apply` as event commands refuse at once.
+
+    An event command runs on the frame runner, mid-frame, and both commands
+    wait for the main loop's drain, which that frame holds up: before the
+    guard each fire froze the machine for the 10 s wait and then gave
+    ERR 504. Now each is refused with ERR 409 not-from-event (logged to
+    stderr, since nobody reads an event's reply), the machine keeps running
+    and the config file is not touched.
+    """
+    print("Running config save/apply event refusal test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        ok, resp = emu.ipc.send_command('config get file')
+        cfg_path = resp.removeprefix('OK ').strip()
+        if not ok or not os.path.exists(cfg_path):
+            print(f"FAIL: config get file: {resp!r}")
+            return False
+        os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
+        for command in ('event once vbl=1 config save',
+                        'event once vbl=2 config apply'):
+            ok, resp = emu.ipc.send_command(command)
+            if not ok:
+                print(f"FAIL: {command!r}: {resp!r}")
+                return False
+        # Longer than the 10 s drain wait, so a regression reports a slow
+        # wait rather than a client timeout.
+        emu.ipc.timeout = 20.0
+        start = time.monotonic()
+        ok, resp = emu.ipc.send_command('wait vbl 10 15000')
+        elapsed = time.monotonic() - start
+        if not ok:
+            print(f"FAIL: the machine froze behind an event command: {resp!r}")
+            return False
+        if elapsed > 4.0:
+            print(f"FAIL: 10 frames took {elapsed:.1f}s (event command blocked)")
+            return False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            refused = [line for line in list(emu._stderr_lines)
+                       if 'refused: ERR 409 not-from-event' in line]
+            if len(refused) >= 2:
+                break
+            time.sleep(0.05)
+        if (not any("'config save'" in line for line in refused)
+                or not any("'config apply'" in line for line in refused)):
+            print(f"FAIL: expected both event commands refused, got {refused!r}")
+            return False
+        if os.path.getmtime(cfg_path) != 1_000_000_000:
+            print("FAIL: a refused event `config save` still wrote the file")
+            return False
+        ok, listing = emu.ipc.send_command('event list')
+        if not ok or 'count=0' not in listing:
+            print(f"FAIL: one-shot events should be gone: {listing!r}")
+            return False
+    print("PASS: config save/apply event refusal")
+    return True
 
 
 def test_step_out_nested_call():
@@ -5284,6 +5428,8 @@ def main():
         test_reg_set_halt_is_refused,
         test_step_in_accuracy,
         test_config_save_ipc,
+        test_config_save_creates_new_file,
+        test_config_save_apply_refused_from_event,
         test_step_out_nested_call,
         test_step_out_gated_on_ret_not_sp,
         test_step_out_untaken_conditional_ret,
