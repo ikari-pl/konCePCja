@@ -42,6 +42,12 @@ inline StepIn hsync_step(bool v) {
   s.hsync = v;
   return s;
 }
+inline StepIn int_ack() {
+  StepIn s;
+  s.m1 = true;
+  s.iorq = true;
+  return s;
+}
 inline StepIn io_write(uint16_t addr, uint8_t data) {
   StepIn s;
   s.iorq = true;
@@ -128,13 +134,13 @@ TEST(GateArray, AcknowledgeMasksBit5AndClearsLine) {
   for (int i = 0; i < 52; ++i) hsync_pulse(rig);
   EXPECT_EQ(ga_step(rig, StepIn{}).irq, 1);
   // The CPU's M1+IORQ acknowledge cycle drops the line and masks bit 5.
-  GateArrayRegs acked = ga_step(rig, StepIn{.m1 = true, .iorq = true});
+  GateArrayRegs acked = ga_step(rig, int_ack());
   EXPECT_EQ(acked.irq, 0) << "acknowledge drops the INT line";
   // A high line counter (bit 5 set) is masked to 5 bits on acknowledge.
   for (int i = 0; i < 40; ++i)
     hsync_pulse(rig);  // sl_count = 40 (0x28, bit5 set)
   EXPECT_EQ(ga_step(rig, StepIn{}).sl_count, 40);
-  GateArrayRegs masked = ga_step(rig, StepIn{.m1 = true, .iorq = true});
+  GateArrayRegs masked = ga_step(rig, int_ack());
   EXPECT_EQ(masked.sl_count, 40 & 0x1F)
       << "acknowledge clears bit 5 (0x28 → 0x08)";
 }
