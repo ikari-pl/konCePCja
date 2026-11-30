@@ -41,20 +41,32 @@ struct PlotSegment {
 // Why an SVG export failed. `kind` is the stable, machine-readable part;
 // `reason` is the OS text (strerror, locale-dependent) for humans.
 struct PlotExportError {
-  enum class Kind { None, CannotOpen, WriteError };
+  enum class Kind : uint8_t { None, CannotOpen, WriteError };
   Kind kind = Kind::None;
   std::string reason;
   // Stable protocol token for `kind` ("" for None).
   const char* token() const {
-    return kind == Kind::CannotOpen   ? "cannot-open"
-           : kind == Kind::WriteError ? "write-error"
-                                      : "";
+    switch (kind) {
+      case Kind::CannotOpen:
+        return "cannot-open";
+      case Kind::WriteError:
+        return "write-error";
+      case Kind::None:
+        break;
+    }
+    return "";
   }
   // Human text: "<token words>: <reason>".
   std::string text() const {
-    return kind == Kind::CannotOpen   ? "cannot open: " + reason
-           : kind == Kind::WriteError ? "write error: " + reason
-                                      : std::string();
+    switch (kind) {
+      case Kind::CannotOpen:
+        return "cannot open: " + reason;
+      case Kind::WriteError:
+        return "write error: " + reason;
+      case Kind::None:
+        break;
+    }
+    return {};
   }
 };
 
