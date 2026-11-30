@@ -1951,13 +1951,24 @@ def test_step_in_accuracy():
         return True
 
 
-def test_config_save_ipc():
-    """config save persists the configuration via the autosave-on-exit path.
+def _cfg_value(content, key):
+    """The value of the first `key=` line in an INI text, or None."""
+    m = re.search(rf'^{re.escape(key)}=(.*)$', content, re.MULTILINE)
+    return m.group(1).strip() if m else None
 
-    The runner pins a throwaway copy of koncepcja.cfg.example as the session
-    config, so `config save` must succeed and rewrite that file; making the
-    file read-only must fail with ERR 500 instead of a bare OK (skipped when
-    running as root, which bypasses file permissions).
+
+def test_config_save_ipc():
+    """config save writes live settings, keeps intent, names its errors.
+
+    The runner pins a throwaway copy of koncepcja.cfg.example (model=2,
+    ram_size=128, scr_window=1) as the session config. Before saving:
+    `config set ram_size 512` changes a live value the save must write;
+    `config set model 1` stays staged (no apply) and must NOT be written;
+    `config set fullscreen 1` (GUI loop only — the -H loop has no window)
+    flips the live scr_window to 0, while the save must keep the captured
+    intent scr_window=1. A read-only file must give ERR 403
+    config-not-writable (skipped as root, which bypasses permission bits).
+    Works the same under the -H loop, where nothing else saves the config.
     """
     print("Running IPC config save test...")
     with EmulatorRunner() as emu:
@@ -1972,27 +1983,65 @@ def test_config_save_ipc():
         if not cfg_path or not os.path.exists(cfg_path):
             print(f"FAIL: session config file not found: {cfg_path!r}")
             return False
+        with open(cfg_path, 'r', encoding='utf-8', errors='replace') as f:
+            original = f.read()
+        if (_cfg_value(original, 'scr_window') != '1'
+                or _cfg_value(original, 'model') != '2'
+                or _cfg_value(original, 'ram_size') != '128'):
+            print("FAIL: koncepcja.cfg.example no longer holds the values "
+                  "this test assumes (scr_window=1 model=2 ram_size=128)")
+            return False
 
-        ok, resp = emu.ipc.send_command('config set fullscreen 0')
-        if not ok:
-            print(f"note: config set fullscreen: {resp!r}")
-        mtime_before = os.path.getmtime(cfg_path)
+        for cmd in ('config set ram_size 512', 'config set model 1'):
+            ok, resp = emu.ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd}: {resp!r}")
+                return False
+        threaded = emu.ipc.is_threaded()
+        if threaded:
+            ok, resp = emu.ipc.send_command('config set fullscreen 1')
+            if not ok:
+                print(f"FAIL: config set fullscreen 1: {resp!r}")
+                return False
+            # Applied on the next frame: wait until the drain took it.
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                ok, resp = emu.ipc.send_command('config get fullscreen')
+                if ok and 'pending' not in resp:
+                    break
+                time.sleep(0.05)
+            else:
+                print(f"FAIL: fullscreen request never drained: {resp!r}")
+                return False
+        else:
+            ok, resp = emu.ipc.send_command('config set fullscreen 1')
+            if ok or 'no-window' not in resp:
+                print(f"FAIL: -H loop should have no window: {resp!r}")
+                return False
+
+        # Set an old mtime so a rewrite is visible even on filesystems with
+        # coarse timestamps.
+        os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
         ok, resp = emu.ipc.send_command('config save')
-        if not ok or 'saved to' not in resp:
-            print(f"FAIL: config save: {resp!r}")
+        if not ok or resp.strip() != f'OK saved to {cfg_path}':
+            print(f"FAIL: config save: {resp!r} (expected OK saved to {cfg_path})")
             return False
-        if cfg_path not in resp:
-            print(f"FAIL: config save named a different file than the loaded one: {resp!r} vs {cfg_path!r}")
-            return False
-        # A real write happened: the loaded file was rewritten (mtime moved),
-        # not just reported as saved.
-        if os.path.getmtime(cfg_path) <= mtime_before:
+        if os.path.getmtime(cfg_path) == 1_000_000_000:
             print(f"FAIL: config save did not rewrite {cfg_path!r}")
             return False
         with open(cfg_path, 'r', encoding='utf-8', errors='replace') as f:
             content = f.read()
-        if 'volume=' not in content:
-            print(f"FAIL: saved config lacks expected keys: {content[:200]!r}")
+        if _cfg_value(content, 'ram_size') != '512':
+            print(f"FAIL: live ram_size not saved: "
+                  f"{_cfg_value(content, 'ram_size')!r}")
+            return False
+        if _cfg_value(content, 'model') != '2':
+            print(f"FAIL: staged (unapplied) model was saved: "
+                  f"{_cfg_value(content, 'model')!r}")
+            return False
+        if _cfg_value(content, 'scr_window') != '1':
+            print(f"FAIL: scr_window must keep the captured intent (1), got "
+                  f"{_cfg_value(content, 'scr_window')!r}")
             return False
 
         # Root bypasses file permission bits, so the read-only leg is
@@ -2004,8 +2053,8 @@ def test_config_save_ipc():
             os.chmod(cfg_path, 0o444)
             try:
                 ok, resp = emu.ipc.send_command('config save')
-                if ok or 'config-save-failed' not in resp:
-                    print(f"FAIL: read-only config should fail: {resp!r}")
+                if ok or resp.strip() != f'ERR 403 config-not-writable {cfg_path}':
+                    print(f"FAIL: read-only config should be ERR 403: {resp!r}")
                     return False
             finally:
                 os.chmod(cfg_path, 0o644)

@@ -381,6 +381,23 @@ struct IpcRebuildPending {
 };
 IpcRebuildPending g_rebuild_pending;
 
+// `config save` staging. The save swaps CPC.printer / CPC.scr_window for the
+// captured intent, reads the MRU lists and asks SDL for the window geometry —
+// all main-thread state a menu toggle or a file open changes under it. So,
+// like `config apply`, the socket thread only asks; ipc_drain_config_save()
+// runs the save on the main thread (no pause lease: nothing here touches the
+// board). Numbered requests: one save answers every request made before it
+// started, and a late result never answers a newer request.
+struct IpcConfigSavePending {
+  std::mutex mutex;
+  std::condition_variable cv;
+  uint64_t requested{0};  // the last request number handed out
+  uint64_t claimed{0};    // the last request a drain started on
+  uint64_t done{0};       // the last request a finished save covered
+  bool ok{false};         // that save's result
+};
+IpcConfigSavePending g_config_save_pending;
+
 // Model staged by `config set model`, committed into CPC.model only by the
 // rebuild itself. Writing CPC.model directly made "(apply required)" a lie:
 // the running board reads that field, so a 6128 would fit the Plus ASIC on the
@@ -572,6 +589,56 @@ static void ipc_drain_rebuild() {
   g_rebuild_pending.done = true;
   g_rebuild_pending.cv.notify_all();
 }
+
+// Runs the save requested by `config save` on the MAIN thread. Called from
+// ipc_drain_input() once per frame, paused or not, in every main loop.
+namespace {
+void ipc_drain_config_save() {
+  uint64_t target = 0;
+  {
+    std::scoped_lock const lock(g_config_save_pending.mutex);
+    if (g_config_save_pending.claimed == g_config_save_pending.requested)
+      return;
+    target = g_config_save_pending.requested;
+    g_config_save_pending.claimed = target;
+  }
+  bool const ok = koncpc_save_configuration_preserving_intent();
+  {
+    std::scoped_lock const lock(g_config_save_pending.mutex);
+    g_config_save_pending.done = target;
+    g_config_save_pending.ok = ok;
+  }
+  g_config_save_pending.cv.notify_all();
+}
+
+enum class IpcConfigSaveResult : uint8_t {
+  Ok,
+  Failed,
+  NotDrained,
+  StillRunning
+};
+
+// Hand a configuration save to the main thread and wait for the drain.
+IpcConfigSaveResult ipc_request_config_save_and_wait() {
+  std::unique_lock<std::mutex> lock(g_config_save_pending.mutex);
+  uint64_t const seq = ++g_config_save_pending.requested;
+  auto const finished = [seq] { return g_config_save_pending.done >= seq; };
+  if (!g_config_save_pending.cv.wait_for(lock, std::chrono::seconds(10),
+                                         finished)) {
+    if (g_config_save_pending.claimed < seq) {
+      // Never claimed: withdraw the request unless a newer one stands on it.
+      if (g_config_save_pending.requested == seq)
+        --g_config_save_pending.requested;
+      return IpcConfigSaveResult::NotDrained;
+    }
+    if (!g_config_save_pending.cv.wait_for(lock, std::chrono::seconds(30),
+                                           finished))
+      return IpcConfigSaveResult::StillRunning;
+  }
+  return g_config_save_pending.ok ? IpcConfigSaveResult::Ok
+                                  : IpcConfigSaveResult::Failed;
+}
+}  // namespace
 
 // Hand a machine rebuild to the main thread and wait for the drain.
 // Never call koncpc_rebuild_machine() from a server thread (see
@@ -1037,6 +1104,9 @@ void ipc_drain_input() {
       }
     }
   }
+  // Last, so a `config save` sent after a `config set` that applies on the
+  // next frame (kbd_layout) writes the applied value.
+  ipc_drain_config_save();
 }
 
 namespace {
@@ -1638,10 +1708,15 @@ void init_command_registry() {
       "model` reports the live model plus `pending=<n>`.\n"
       "  apply: rebuild the machine with the staged settings (main-thread, "
       "drained once per frame).\n"
-      "  save:  Write the configuration to the loaded config file via the\n"
-      "         autosave-on-exit path (intent snapshot for printer/\n"
-      "         scr_window/serial). ERR 500 when no writable file is loaded\n"
-      "         (e.g. running from a package).");
+      "  save:  Write the configuration to the loaded config file (see\n"
+      "         `config get file`) via the autosave-on-exit path: printer/\n"
+      "         scr_window/serial come from the captured intent. Runs on the\n"
+      "         main thread; works in --headless too, where nothing saves\n"
+      "         on its own. A staged `config set model` is NOT saved until\n"
+      "         `config apply`; ram_size/m4board (reset required) are.\n"
+      "         OK saved to <path> | ERR 404 no-config-file |\n"
+      "         ERR 403 config-not-writable <path> |\n"
+      "         ERR 500 config-save-failed <path> | ERR 504.");
 
   register_command(
       "search", "TOOLS",
@@ -5684,21 +5759,36 @@ std::string handle_command(const std::string& line) {
       }
       if (parts[1] == "save") {
         // Persist the configuration via the autosave-on-exit write-back
-        // (koncpc_save_configuration_preserving_intent: printer/scr_window/
-        // serial come from the captured intent, not the live values). The
-        // target is the file this session loaded — koncpc_config_file() —
-        // not a re-resolved candidate (getConfigurationFilename() walks the
-        // lookup list again and can print/chdir from this socket thread).
-        std::string const path = koncpc_config_file();
-        if (path.empty() || access(path.c_str(), W_OK) != 0)
-          return "ERR 500 config-save-failed\n";
-        // The save reads board-adjacent state, so hold the machine still.
-        CpcPauseLease lease;
-        if (!lease.idle()) return z80_not_idle(lease);
-        bool const ok = koncpc_save_configuration_preserving_intent();
-        lease.restore_run_state();
-        if (!ok) return "ERR 500 config-save-failed\n";
-        return "OK saved to " + path + "\n";
+        // (printer/scr_window/serial from the captured intent). The target is
+        // the file this session loaded, read from the copy published for this
+        // thread (as `config get file` does). The save itself runs on the
+        // main thread — see IpcConfigSavePending.
+        std::string path;
+        {
+          std::scoped_lock const lock(g_ipc_config_file.mutex);
+          path = g_ipc_config_file.path;
+        }
+        if (path.empty()) return "ERR 404 no-config-file\n";
+        // A file named with -c need not exist yet: then the save creates it,
+        // and what must be writable is its directory.
+        std::string writable = path;
+        if (access(path.c_str(), F_OK) != 0) {
+          writable = std::filesystem::path(path).parent_path().string();
+          if (writable.empty()) writable = ".";
+        }
+        if (access(writable.c_str(), W_OK) != 0)
+          return "ERR 403 config-not-writable " + path + "\n";
+        switch (ipc_request_config_save_and_wait()) {
+          case IpcConfigSaveResult::Ok:
+            return "OK saved to " + path + "\n";
+          case IpcConfigSaveResult::Failed:
+            return "ERR 500 config-save-failed " + path + "\n";
+          case IpcConfigSaveResult::NotDrained:
+            return "ERR 504 config-save-not-drained (main loop did not run)\n";
+          case IpcConfigSaveResult::StillRunning:
+            return "ERR 504 config-save-still-running\n";
+        }
+        return "ERR 500 config-save-failed " + path + "\n";
       }
       return "ERR 400 bad-config-cmd (get|set|apply|save)\n";
     }

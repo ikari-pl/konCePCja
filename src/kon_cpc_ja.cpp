@@ -548,10 +548,9 @@ config::ConfigMap g_config_baseline;
 // The file loadConfiguration() last read (main thread; the IPC thread gets
 // its own published copy).
 std::string g_config_file;
-// Serializes every configuration write-back: IPC `config save` runs on a
-// socket thread (under a pause lease) while the main thread's MRU drain,
-// Options Save and autosave-on-exit save concurrently — same global state
-// (g_config_baseline, CPC.printer/...) and the same INI file. Recursive
+// Serializes every configuration write-back (MRU drain, Options Save, IPC
+// `config save` drained on the main thread, autosave-on-exit): same global
+// state (g_config_baseline, CPC.printer/...) and the same INI file. Recursive
 // because koncpc_save_configuration_preserving_intent() calls
 // koncpc_save_live_configuration().
 std::recursive_mutex g_config_save_mutex;
@@ -575,10 +574,8 @@ void koncpc_capture_config_intent() {
 // translation units/tests; internal linkage would break the link
 bool koncpc_save_configuration_preserving_intent() {
   if (!g_config_loaded) return false;
-  // Serialize against every other save path: this runs on the IPC socket
-  // thread (config save), the main thread (MRU drain, autosave) and the UI
-  // thread (Options Save) — see g_config_save_mutex.
-  std::lock_guard<std::recursive_mutex> const save_lock(g_config_save_mutex);
+  // Serialize against every other save path — see g_config_save_mutex.
+  std::scoped_lock const save_lock(g_config_save_mutex);
   // printer / scr_window hold runtime state; write the captured intent so a
   // failed printer_start() or a live fullscreen toggle cannot poison the file.
   // Still required alongside Config::setBaseline(): that guard only skips a
@@ -3170,7 +3167,7 @@ bool koncpc_save_live_configuration(const std::string& path,
                                     const SerialConfig* serial_override) {
   // Same serialization as the intent-preserving path; recursive because that
   // path calls this one while holding the mutex.
-  std::lock_guard<std::recursive_mutex> const save_lock(g_config_save_mutex);
+  std::scoped_lock const save_lock(g_config_save_mutex);
   capture_device_config(CPC);
   if (serial_override != nullptr) CPC.devices.serial = *serial_override;
   return saveConfiguration(CPC, path);
