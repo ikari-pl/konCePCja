@@ -23,14 +23,18 @@ below.
    (`scripts/build-macos.sh`, `make debug` → `./test_runner`), and match the
    surrounding style.
 3. Submit a pull request with a clear description.
-4. **Sign off every commit** with a `Signed-off-by` line (`git commit -s`):
+4. **Sign off** with a `Signed-off-by` line (`git commit -s`). At least one
+   of your commits in each pull request must carry it; signing every commit
+   is fine too:
 
    ```
    Signed-off-by: Your Name <you@example.com>
    ```
 
    This certifies the Developer Certificate of Origin (below) **and**, for this
-   project, constitutes the inbound license grant below.
+   project, constitutes the inbound license grant below, for all of your
+   commits in that pull request. The `DCO` check on every pull request
+   enforces it.
 
 ## Inbound license grant
 
