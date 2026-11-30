@@ -105,7 +105,7 @@ void plotter_view_clear() {
   g_plotter.clear();
 }
 
-bool plotter_view_export_svg(const std::string& path, std::string* err) {
+bool plotter_view_export_svg(const std::string& path, PlotExportError& err) {
   if (const Device* dev = live_device()) {
     // The Device carries no character-size state host-side; labels export at
     // the power-on default height (0.269 cm), matching a fresh HpglPlotter.

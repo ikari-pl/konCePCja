@@ -1826,7 +1826,8 @@ void init_command_registry() {
       "Query and control the HP 7470A plotter emulation.\n"
       "  status: Show pen position, pen up/down, selected pen, segment count.\n"
       "  export: Export current drawing to SVG (default: plotter_output.svg).\n"
-      "          On failure: ERR 500 export-failed <OS reason>.\n"
+      "          On failure: ERR 500 export-failed <cannot-open|write-error> "
+      "<OS reason>.\n"
       "  clear:  Clear all drawn segments.");
 
   register_command(
@@ -5870,13 +5871,14 @@ std::string handle_command(const std::string& line) {
         // Reject path traversal and absolute paths
         if (std::filesystem::path(path).is_absolute() ||
             path.find("..") != std::string::npos) {
-          return "ERR 403 path-traversal-rejected\n";
+          return "ERR 403 path-traversal-blocked\n";
         }
-        std::string err;
-        if (plotter_view_export_svg(path, &err)) {
+        PlotExportError err;
+        if (plotter_view_export_svg(path, err)) {
           return "OK exported to " + path + "\n";
         }
-        return "ERR 500 export-failed" + (err.empty() ? "" : " " + err) + "\n";
+        return std::string("ERR 500 export-failed ") + err.token() + " " +
+               err.reason + "\n";
       }
       if (parts[1] == "clear") {
         plotter_view_clear();
