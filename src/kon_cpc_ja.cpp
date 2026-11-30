@@ -111,6 +111,7 @@ KoncepcjaIpcServer* g_ipc = new KoncepcjaIpcServer();
 #include "imgui_ui_testable.h"
 #include "log.h"
 #include "portable-file-dialogs.h"
+#include "ram_fill.h"
 #include "savepng.h"
 #include "session_recording.h"
 #include "silicon_disc.h"
@@ -873,69 +874,9 @@ int emulator_patch_ROM() {
 }
 }  // namespace
 
-// system.ram_fill (see emulator_reset).  Unknown values fall back to zero.
+// system.ram_fill (ram_fill.h), parsed by loadConfiguration().
 namespace {
-std::string g_ram_fill = "0";
-void ram_fill_apply(byte* ram, size_t len) {
-  const std::string& f = g_ram_fill;
-  if (f == "aa55") {
-    for (size_t i = 0; i < len; i++) ram[i] = (i & 1) ? 0x55 : 0xAA;
-    return;
-  }
-  if (f.rfind("sparse:", 0) == 0) {
-    // What a real CPC 6128 Plus / GX4000 shows at power-on (zakcpc HW-39,
-    // three power-ups photographed): nearly all bits 0, a few scattered set
-    // bits (~2% of the bits in the sampled bytes).  sparse:<seed>[:<per mille
-    // per bit>], default 20.
-    uint32_t s = 0x9E3779B9u;
-    unsigned permille = 20;
-    try {
-      const std::string rest = f.substr(7);
-      const size_t colon = rest.find(':');
-      s ^= static_cast<uint32_t>(std::stoul(rest.substr(0, colon)));
-      if (colon != std::string::npos)
-        permille = static_cast<unsigned>(std::stoul(rest.substr(colon + 1)));
-    } catch (const std::invalid_argument&) {
-    } catch (const std::out_of_range&) {
-    }
-    if (s == 0) s = 1;
-    permille = std::min(permille, 1000U);
-    for (size_t i = 0; i < len; i++) {
-      byte v = 0;
-      for (int bit = 0; bit < 8; bit++) {
-        s ^= s << 13;
-        s ^= s >> 17;
-        s ^= s << 5;
-        if ((s % 1000u) < permille) v = static_cast<byte>(v | (1u << bit));
-      }
-      ram[i] = v;
-    }
-    return;
-  }
-  if (f.rfind("rand:", 0) == 0) {
-    uint32_t s = 0x9E3779B9u;
-    try {
-      s ^= static_cast<uint32_t>(std::stoul(f.substr(5)));
-    } catch (const std::invalid_argument&) {
-    } catch (const std::out_of_range&) {
-    }
-    if (s == 0) s = 1;
-    for (size_t i = 0; i < len; i++) {
-      s ^= s << 13;
-      s ^= s >> 17;
-      s ^= s << 5;
-      ram[i] = static_cast<byte>(s >> 24);
-    }
-    return;
-  }
-  int v = 0;
-  try {
-    v = std::stoi(f, nullptr, 0);
-  } catch (const std::invalid_argument&) {
-  } catch (const std::out_of_range&) {
-  }
-  memset(ram, v & 0xFF, len);
-}
+RamFill g_ram_fill;
 }  // namespace
 
 void emulator_reset(const CpcRunCause& cause) {
@@ -1006,12 +947,10 @@ void emulator_reset(const CpcRunCause& cause) {
   FDC.flags = STATUSDRVA_flag | STATUSDRVB_flag;
 
   // memory
-  // RAM at power-on: system.ram_fill = 0 (default) | a byte (0xFF) | aa55
-  // (an alternation) | rand:<seed> (a seeded xorshift fill) |
-  // sparse:<seed>[:<per mille>] (scattered set bits, as real hardware).  Real
-  // hardware powers up with arbitrary contents; a program that reads RAM it
-  // never wrote shows up under a non-zero fill.
-  ram_fill_apply(pbRAM, CPC.ram_size * 1024u);
+  // RAM at power-on: system.ram_fill (ram_fill.h).  Real hardware powers up
+  // with arbitrary contents; a program that reads RAM it never wrote shows up
+  // under a non-zero fill.
+  ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * 1024u);
   // KC-RAM-FILL: the CPU runs on the sub-cycle machine's own RAM, not pbRAM
   // (the fill above never reached it - every program read 0x00).
   subcycle_bridge_load_ram(pbRAM, CPC.ram_size * 1024u);
@@ -1383,7 +1322,7 @@ int koncpc_rebuild_machine() {
   if (!g_serial_interface.config_applied()) g_serial_interface.apply_config();
 
   int err = emulator_init();
-  if (err == 0 && !subcycle_bridge_start()) {
+  if (err == 0 && !subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
     err = ERR_CPC_ROM_MISSING;
   }
 
@@ -3260,7 +3199,19 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.jumpers = conf.getIntValue("system", "jumpers", 0x1e) &
                 0x1e;  // OEM is Amstrad, video refresh is 50Hz
   CPC.ram_size = conf.getIntValue("system", "ram_size", 128);
-  g_ram_fill = conf.getStringValue("system", "ram_fill", "0");
+  {
+    const std::string fill = conf.getStringValue("system", "ram_fill", "0");
+    if (const auto parsed = ram_fill_parse(fill)) {
+      g_ram_fill = *parsed;
+    } else {
+      LOG_WARNING("system.ram_fill=" << fill
+                                     << " is not understood; using 0 (RAM "
+                                        "starts zeroed). Expected a byte (255 "
+                                        "or 0xFF), aa55, rand:<seed> or "
+                                        "sparse:<seed>[:<per mille>]");
+      g_ram_fill = RamFill{};
+    }
+  }
   if (!is_valid_ram_size(CPC.ram_size)) {
     CPC.ram_size = 128;  // default to 128KB
   }
@@ -5600,7 +5551,7 @@ int koncpc_main(int argc, char** argv) {
   // Bring the pin-level board up before the emulation loop starts —
   // threaded AND headless. There is no other engine: failure to load the
   // system ROM is fatal.
-  if (!subcycle_bridge_start()) {
+  if (!subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
     fprintf(stderr,
             "ERROR: cannot start the emulation core (system ROM missing? "
             "check rom_path=%s)\n",

@@ -62,7 +62,6 @@ extern byte* memmap_ROM[256];  // host-loaded 16K expansion ROM images
 #include "z80_view.h"  // legacy: the Wave-1 view struct + bench lists (transitional)
 
 extern t_CPC CPC;
-extern byte* pbRAM;  // host RAM image (kon_cpc_ja.cpp; system.ram_fill)
 extern std::string chROMFile[4];  // per-model system ROM names (kon_cpc_ja.cpp)
 extern std::unique_ptr<byte[]>
     pbCartridgeImage;  // parsed CPR banks (cartridge.cpp)
@@ -394,9 +393,31 @@ void apply_tier_policy(Bridge& b) {
   }
   if (b.machine.run_tier() != want) b.machine.set_run_tier(want);
 }
+
+// Copy a host RAM image (`len` bytes from physical address 0: the base 64K,
+// then the expansion) into the machine's RAM. The Silicon Disc's banks are
+// battery-backed: a reset must not overwrite them, so while it is fitted its
+// range keeps what it holds.
+void load_ram(Bridge& b, const unsigned char* src, size_t len) {
+  if (src == nullptr) return;
+  size_t const n = std::min(len, b.machine.ram_size());
+  auto copy = [&](size_t from, size_t to) {
+    for (size_t i = from; i < to; i++) b.machine.ram_write(i, src[i]);
+  };
+  if (!b.machine.silicon_disc_enabled()) {
+    copy(0, n);
+    return;
+  }
+  // Physical addresses: the expansion starts after the base 64K.
+  constexpr size_t kSiliconFirst = 0x10000 + subcycle::Machine::kSiliconStart;
+  constexpr size_t kSiliconEnd = 0x10000 + subcycle::Machine::kSiliconEnd;
+  copy(0, std::min(n, kSiliconFirst));
+  if (n > kSiliconEnd) copy(kSiliconEnd, n);
+}
 }  // namespace
 
-bool subcycle_bridge_start() {
+bool subcycle_bridge_start(const unsigned char* power_on_ram,
+                           size_t power_on_ram_len) {
   g_bridge.tier_env_pinned = std::getenv("KONCPC_TIER") != nullptr ||
                              std::getenv("KONCPC_WAKE") != nullptr;
   Bridge& b = g_bridge;
@@ -420,13 +441,10 @@ bool subcycle_bridge_start() {
               << rom_file << " (" << b.rom.size() << " bytes)");
     return false;
   }
-  // KC-RAM-FILL: the power-on reset filled the host's pbRAM (system.ram_fill)
-  // before this machine existed; its RAM starts as that image, not zeros.
-  if (pbRAM != nullptr) {
-    size_t const n = std::min(static_cast<size_t>(CPC.ram_size) * 1024,
-                              b.machine.ram_size());
-    for (size_t i = 0; i < n; i++) b.machine.ram_write(i, pbRAM[i]);
-  }
+  // KC-RAM-FILL: the power-on reset filled the host's RAM image
+  // (system.ram_fill) before this machine existed; its RAM starts as that
+  // image, not zeros.
+  load_ram(b, power_on_ram, power_on_ram_len);
   // The model decides which CRTC the board gets: the ASIC's own on a 6128+,
   // a UM6845R on a 6128, an HD6845S on a 464/664. Without this the Device
   // keeps its default type 0, so a `model=3` machine ran a Plus with an
@@ -1582,9 +1600,7 @@ void subcycle_bridge_reset() {
 }
 
 void subcycle_bridge_load_ram(const unsigned char* src, size_t len) {
-  if (!g_bridge.active || src == nullptr) return;
-  size_t const n = std::min(len, g_bridge.machine.ram_size());
-  for (size_t i = 0; i < n; i++) g_bridge.machine.ram_write(i, src[i]);
+  if (g_bridge.active) load_ram(g_bridge, src, len);
 }
 
 namespace {

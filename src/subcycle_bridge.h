@@ -11,6 +11,7 @@
 #ifndef KONCPC_SUBCYCLE_BRIDGE_H
 #define KONCPC_SUBCYCLE_BRIDGE_H
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,8 +21,12 @@
 
 /* Build the machine from the app's configuration (CPC.rom_path + model ROM,
  * amsdos.rom, CPC.driveA.file when set). Returns false if the system ROM
- * cannot be loaded — fatal: there is no other engine. */
-bool subcycle_bridge_start();
+ * cannot be loaded — fatal: there is no other engine. `power_on_ram`, when
+ * given, is the host's power-on RAM image (system.ram_fill, `power_on_ram_len`
+ * bytes from physical address 0); the machine's RAM starts as it instead of
+ * zeros. */
+bool subcycle_bridge_start(const unsigned char* power_on_ram = nullptr,
+                           size_t power_on_ram_len = 0);
 
 /* True after a successful start (the Z80 thread's dispatch check). */
 bool subcycle_bridge_active();
@@ -42,7 +47,9 @@ void subcycle_bridge_reset();
 
 /* system.ram_fill: copy the host's power-on RAM image (`len` bytes from
  * physical address 0) into the machine's own RAM - the base 64K and the
- * expansion - so the CPU sees it.  No-op while the bridge is inactive. */
+ * expansion - so the CPU sees it. A fitted Silicon Disc's banks are
+ * battery-backed and keep their contents. No-op while the bridge is
+ * inactive. */
 void subcycle_bridge_load_ram(const unsigned char* src, size_t len);
 
 void subcycle_bridge_stop();

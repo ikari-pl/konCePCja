@@ -1,0 +1,160 @@
+// system.ram_fill reaches the RAM the CPU runs on: the sub-cycle machine's
+// base and expansion RAM, at start and at every reset (emulator_reset() does
+// subcycle_bridge_reset() then subcycle_bridge_load_ram()), on the Fast and the
+// Faithful tier. A fitted Silicon Disc is battery-backed and keeps its
+// contents across the reset.
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "koncepcja.h"
+#include "ram_fill.h"
+#include "subcycle/machine.h"
+#include "subcycle_bridge.h"
+
+extern t_CPC CPC;
+
+namespace {
+
+using RunTier = subcycle::Machine::RunTier;
+
+class RamFillBridgeTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    dir_ = std::filesystem::temp_directory_path() / "koncepcja-ram-fill";
+    std::filesystem::create_directories(dir_);
+    // DI : JR $ - the CPU never touches RAM.
+    std::vector<unsigned char> rom(0x8000, 0);
+    rom[0] = 0xF3;
+    rom[1] = 0x18;
+    rom[2] = 0xFE;
+    std::filesystem::path const rom_file = dir_ / "cpc6128.rom";
+    FILE* f = fopen(rom_file.string().c_str(), "wb");
+    ASSERT_NE(nullptr, f);
+    ASSERT_EQ(rom.size(), fwrite(rom.data(), 1, rom.size(), f));
+    ASSERT_EQ(0, fclose(f));
+    saved_rom_path_ = CPC.rom_path;
+    saved_model_ = CPC.model;
+    saved_ram_ = CPC.ram_size;
+    CPC.rom_path = dir_.string();
+    CPC.model = 2;  // chROMFile[2] == "cpc6128.rom"
+  }
+
+  void TearDown() override {
+    if (silicon_) {
+      subcycle_bridge_silicon_disc_copy_in(nullptr);  // leave no pattern behind
+      subcycle_bridge_silicon_disc_fit(false);
+    }
+    if (started_) subcycle_bridge_stop();
+    CPC.rom_path = saved_rom_path_;
+    CPC.model = saved_model_;
+    CPC.ram_size = saved_ram_;
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+  subcycle::Machine* start(unsigned ram_kb, const std::vector<uint8_t>& image,
+                           RunTier tier) {
+    CPC.ram_size = ram_kb;
+    if (!subcycle_bridge_start(image.data(), image.size())) return nullptr;
+    started_ = true;
+    subcycle::Machine* m = subcycle_bridge_machine();
+    if (m != nullptr) m->set_run_tier(tier);
+    return m;
+  }
+
+  static std::vector<uint8_t> image(const char* spec, size_t len) {
+    std::vector<uint8_t> ram(len, 0);
+    const auto f = ram_fill_parse(spec);
+    if (f) ram_fill_apply(*f, ram.data(), ram.size());
+    return ram;
+  }
+
+  // What emulator_reset() does to the board.
+  static void reset_with(const std::vector<uint8_t>& image) {
+    subcycle_bridge_reset();
+    subcycle_bridge_load_ram(image.data(), image.size());
+  }
+
+  static void expect_ram(const subcycle::Machine& m,
+                         const std::vector<uint8_t>& want, size_t len) {
+    for (size_t a = 0; a < len; ++a)
+      ASSERT_EQ(m.ram_read(a), want[a]) << "physical address " << a;
+  }
+
+  std::filesystem::path dir_;
+  std::string saved_rom_path_;
+  unsigned int saved_model_ = 0;
+  unsigned int saved_ram_ = 0;
+  bool started_ = false;
+  bool silicon_ = false;
+};
+
+TEST_F(RamFillBridgeTest, TheCpuSeesTheFillAtStartAndAfterResetOnBothTiers) {
+  for (RunTier const tier : {RunTier::Fast, RunTier::Faithful}) {
+    SCOPED_TRACE(tier == RunTier::Fast ? "fast" : "faithful");
+    constexpr size_t kLen = 576u * 1024;
+    const auto first = image("rand:1", kLen);
+    subcycle::Machine* m = start(576, first, tier);
+    ASSERT_NE(nullptr, m);
+    ASSERT_EQ(kLen, m->ram_size());
+    for (int i = 0; i < 2; ++i) m->run_frame();
+    expect_ram(*m, first, kLen);
+
+    const auto second = image("sparse:9", kLen);
+    reset_with(second);
+    for (int i = 0; i < 2; ++i) m->run_frame();
+    expect_ram(*m, second, kLen);
+    // In the CPU's view: base RAM at &8000 (ROMs only overlay &0000/&C000),
+    // and expansion bank 7 paged in at &4000 (physical 0x10000 + 7 * 64K).
+    EXPECT_EQ(m->peek_mem(0x8123), second[0x8123]);
+    m->io_write(0x7F00, 0xFC);  // PAL: bank 7, config 4 -> &4000
+    EXPECT_EQ(m->peek_mem(0x4321), second[0x10000 + (7 * 0x10000) + 0x321]);
+
+    subcycle_bridge_stop();
+    started_ = false;
+  }
+}
+
+// An image bigger than the machine (CPC.ram_size over what it was built with)
+// fills what the machine has and no further.
+TEST_F(RamFillBridgeTest, AnImageLargerThanTheMachineIsClamped) {
+  const auto big = image("aa55", 576u * 1024);
+  subcycle::Machine* m = start(128, big, RunTier::Fast);
+  ASSERT_NE(nullptr, m);
+  ASSERT_EQ(128u * 1024, m->ram_size());
+  expect_ram(*m, big, m->ram_size());
+  reset_with(big);
+  expect_ram(*m, big, m->ram_size());
+}
+
+// The Silicon Disc is battery-backed RAM: a reset must not refill it.
+TEST_F(RamFillBridgeTest, AResetKeepsTheSiliconDisc) {
+  constexpr size_t kLen = 576u * 1024;
+  const auto fill = image("0xFF", kLen);
+  subcycle::Machine* m = start(576, fill, RunTier::Fast);
+  ASSERT_NE(nullptr, m);
+  subcycle_bridge_silicon_disc_fit(true);
+  silicon_ = true;
+  ASSERT_TRUE(m->silicon_disc_enabled());
+
+  constexpr size_t kFirst = 0x10000 + subcycle::Machine::kSiliconStart;
+  constexpr size_t kEnd = 0x10000 + subcycle::Machine::kSiliconEnd;
+  for (size_t a = kFirst; a < kEnd; ++a)
+    m->ram_write(a, static_cast<uint8_t>(a * 7));
+
+  reset_with(fill);
+  for (size_t a = kFirst; a < kEnd; ++a)
+    ASSERT_EQ(m->ram_read(a), static_cast<uint8_t>(a * 7))
+        << "the Silicon Disc lost its contents at " << a;
+  // Every other byte got the fill.
+  for (size_t a = 0; a < kFirst; ++a) ASSERT_EQ(m->ram_read(a), 0xFF) << a;
+  for (size_t a = kEnd; a < kLen; ++a) ASSERT_EQ(m->ram_read(a), 0xFF) << a;
+}
+
+}  // namespace
