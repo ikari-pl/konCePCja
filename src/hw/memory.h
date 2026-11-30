@@ -77,6 +77,21 @@ uint32_t mem_picogx_commits(const Device* dev);
 void mem_picogx_set_busy_frames(const Device* dev, uint16_t frames);
 void mem_picogx_frame(const Device* dev);
 
+/* The PicoGX recogniser's state, for tests and debug views. */
+typedef struct PgxRegs {
+  uint8_t seq;  /* 0 idle, 1 = #133C seen, 2 = #25C4 seen */
+  uint8_t mode; /* 0 normal, 5 read, 6 write */
+  uint16_t wpos;
+  uint16_t busy; /* frames left after a commit */
+  uint32_t commits;
+} PgxRegs;
+void mem_picogx_peek(const Device* dev, PgxRegs* out);
+
+/* How many bytes of the Device struct a save blob of `version` carries
+ * (before the appended expansion RAM); 0 for a version mem_load refuses.
+ * v1 predates the PicoGX tail, v2 predates its busy time. */
+size_t mem_blob_state_size(uint8_t version);
+
 /* Wire the ASIC handle whose asic_unlocked() gates the RMR2 low-ROM remap. Live
  * wiring (like the attach_* above); no-op effect until a cartridge is loaded.
  */
