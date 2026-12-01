@@ -47,9 +47,9 @@ jobs:
           done
           echo "submodule fetch failed after 3 attempts" >&2
           exit 1
-      - run: sudo apt-get update
+      - run: sudo apt-get -o Acquire::Retries=5 update
       - run: >-
-          sudo apt-get install pkg-config cmake libfreetype6-dev zlib1g-dev libpng-dev devscripts
+          sudo apt-get -o Acquire::Retries=5 install pkg-config cmake libfreetype6-dev zlib1g-dev libpng-dev devscripts
           libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev
           libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev
           libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev libdecor-0-dev
