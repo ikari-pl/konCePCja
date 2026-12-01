@@ -104,11 +104,6 @@ void mem_peek_ram_range(const Device* dev, uint16_t addr, uint8_t* dst,
 const uint8_t* mem_lower_rom(const Device* dev);
 const uint8_t* mem_upper_rom(const Device* dev, uint8_t n);
 
-/* The 6128 PAL slot→page table (§2b): the physical 16K RAM page mapped at CPU
- * slot (0-3) under PAL configuration `ram_config & 7`. Pages 0-3 are the base
- * 64K, pages 4-7 belong to the selected expansion bank. Pure lookup. */
-uint8_t mem_pal_slot_page(uint8_t ram_config, uint8_t slot);
-
 /* What a CPU READ of 16K slot (0-3) answers from right now, resolved through
  * the same predicates the read path uses (lower/upper ROM enables, the Plus
  * RMR2 low-ROM slot, the ASIC register page, the PAL banking). Pure peek. */

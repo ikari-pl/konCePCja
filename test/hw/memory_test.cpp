@@ -848,11 +848,15 @@ TEST(Memory, SlotSourceFollowsThePalTableForEveryConfig) {
   std::vector<uint8_t> expansion(64 * 1024);
   seed_all(rig, expansion);
   mem_fast_io_write(&rig.dev, 0x7F00, 0x8C);  // both ROMs off
+  // The 6128 PAL slot->page table, written out independently of memory.cpp.
+  static constexpr uint8_t kPalPages[8][4] = {
+      {0, 1, 2, 3}, {0, 1, 2, 7}, {4, 5, 6, 7}, {0, 3, 2, 7},
+      {0, 4, 2, 3}, {0, 5, 2, 3}, {0, 6, 2, 3}, {0, 7, 2, 3}};
   for (uint8_t cfg = 0; cfg < 8; ++cfg) {
     mem_fast_io_write(&rig.dev, 0x7F00, static_cast<uint8_t>(0xC0 | cfg));
     for (uint8_t slot = 0; slot < 4; ++slot) {
       MemSlotSource const src = mem_slot_source(&rig.dev, slot);
-      uint8_t const page = mem_pal_slot_page(cfg, slot);
+      uint8_t const page = kPalPages[cfg][slot];
       EXPECT_EQ(src.kind, MEM_SLOT_RAM) << "cfg=" << +cfg << " slot=" << +slot;
       EXPECT_EQ(src.number, page) << "cfg=" << +cfg << " slot=" << +slot;
       uint8_t const want = page < 4 ? static_cast<uint8_t>(0xA0 + page)
