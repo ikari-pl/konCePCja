@@ -733,6 +733,12 @@ TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
       EXPECT_TRUE(mx == 0 || mx == 1 || mx == 2 || mx == 4) << int{mx};
       EXPECT_TRUE(my == 0 || my == 1 || my == 2 || my == 4) << int{my};
     }
+    // Every bool goes back to 0/1. The palette write strobe's edge flag is
+    // asic_state's last member, three padding bytes before the end (the
+    // uint32_t vid_gen sets the alignment); the blob saves it as loaded.
+    const std::vector<uint8_t> saved = b.save_devices();
+    const DevRecord asic = record(device_records(saved), "asic");
+    EXPECT_LE(saved[asic.at + asic.size - 4], 1) << "pal_wr_prev";
   }
   {  // PSG: sel indexes reg[16]; levels are 5-bit
     ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "psg"), 0xFF)));

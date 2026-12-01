@@ -801,6 +801,7 @@ void asic_load(void* self, const void* buf) {
   hw_load::norm_bool(a->dma_hsync_prev);
   hw_load::norm_bool(a->dma_fired_this_line);
   hw_load::norm_bool(a->pri_pending);
+  hw_load::norm_bool(a->pal_wr_prev);
   // Any load moves the snapshot inputs out from under a cached generation —
   // re-key past every generation this process has seen.
   a->vid_gen = live_gen + 1;
