@@ -71,15 +71,27 @@ jobs:
         run: git clone --depth 1 --branch v1.15.2 https://github.com/google/googletest.git
 
       # ── vcpkg (cached) ─────────────────────────────────
+      # The vcpkg checkout and its bootstrapped vcpkg.exe, restored before
+      # run-vcpkg so it finds them and skips the bootstrap, which downloads
+      # vcpkg.exe from GitHub releases (HTTP 618 for hours on 2026-12-01,
+      # beads-gusy). run-vcpkg's own cache (doNotCache: false) cannot do it:
+      # it bundles a retired cache API and gets HTTP 400.
+      - name: Cache the vcpkg checkout and executable
+        if: needs.changes.outputs.code != 'false'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg
+            !${{ github.workspace }}/vcpkg/downloads
+            !${{ github.workspace }}/vcpkg/packages
+            !${{ github.workspace }}/vcpkg/buildtrees
+            !${{ github.workspace }}/vcpkg/installed
+          key: vcpkg-root-${{ runner.os }}-4b77da7f
       - name: Set up vcpkg
         if: needs.changes.outputs.code != 'false'
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
-          # Cache the vcpkg executable: its bootstrap downloads vcpkg.exe from
-          # GitHub releases, which failed for hours on 2026-12-01 (HTTP 618,
-          # beads-gusy). On a hit the bootstrap is skipped.
-          doNotCache: false
 
       # The tools vcpkg downloads (ninja for its compiler detection, port
       # sources) and the packages it builds (freetype, libpng, zlib): without
@@ -234,15 +246,27 @@ jobs:
           done
           echo "submodule fetch failed after 3 attempts" >&2
           exit 1
+      # The vcpkg checkout and its bootstrapped vcpkg.exe, restored before
+      # run-vcpkg so it finds them and skips the bootstrap, which downloads
+      # vcpkg.exe from GitHub releases (HTTP 618 for hours on 2026-12-01,
+      # beads-gusy). run-vcpkg's own cache (doNotCache: false) cannot do it:
+      # it bundles a retired cache API and gets HTTP 400.
+      - name: Cache the vcpkg checkout and executable
+        if: needs.changes.outputs.code != 'false'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg
+            !${{ github.workspace }}/vcpkg/downloads
+            !${{ github.workspace }}/vcpkg/packages
+            !${{ github.workspace }}/vcpkg/buildtrees
+            !${{ github.workspace }}/vcpkg/installed
+          key: vcpkg-root-${{ runner.os }}-4b77da7f
       - name: Set up vcpkg
         if: needs.changes.outputs.code != 'false'
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
-          # Cache the vcpkg executable: its bootstrap downloads vcpkg.exe from
-          # GitHub releases, which failed for hours on 2026-12-01 (HTTP 618,
-          # beads-gusy). On a hit the bootstrap is skipped.
-          doNotCache: false
       # The tools vcpkg downloads (ninja for its compiler detection, port
       # sources) and the packages it builds (freetype, libpng, zlib): without
       # them every job fetches from GitHub releases and rebuilds from source
