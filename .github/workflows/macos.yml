@@ -12,7 +12,13 @@ on:
     types: [published]
 
 jobs:
+  changes:
+    uses: ./.github/workflows/ci-changes.yml
+
   macos-build:
+    needs: changes
+    # Skipped (reports success) when only documentation changed.
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     name: MacOS build
     runs-on: macos-26
     # Cold-cache builds (fresh repo / evicted cache) exceed 15; warm runs are
