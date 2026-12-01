@@ -1606,6 +1606,36 @@ def test_inject_waits_for_firmware_under_jumpblock_lookalike_fill():
         os.unlink(bin_path)
 
 
+def test_inject_enters_directly_without_firmware_under_jumpblock_fill():
+    """With no firmware (a prepared test ROM) and a ram_fill of &C3, the bare
+    opcode at &BD16 looks like a jumpblock entry. -i must still enter the
+    program directly once the grace period passes, not launch through &BD16."""
+    print("Running inject direct entry under a C3 fill without firmware...")
+    program = bytes([0x18, 0xFE])  # JR $
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        f.write(program)
+        bin_path = f.name
+    romdir = make_test_rom()
+    try:
+        with EmulatorRunner() as emu:
+            if not emu.start('--headless', '-i', bin_path, '-o', '0x6000',
+                             '-O', f'rom.rom_path={romdir}',
+                             '-O', 'system.model=2',
+                             '-O', 'system.ram_fill=0xC3'):
+                print("FAIL: Could not start emulator")
+                return False
+            emu.ipc.timeout = 30.0
+            ok, resp = emu.ipc.send_command('wait pc 0x6000 20000')
+            if not ok:
+                print(f"FAIL: program not entered directly: {resp}")
+                return False
+        print("PASS: -i enters directly when no firmware is present")
+        return True
+    finally:
+        os.unlink(bin_path)
+        shutil.rmtree(romdir, ignore_errors=True)
+
+
 def test_inject_launches_like_run():
     """-i/--inject must hand the program to the firmware the way RUN" does.
 
@@ -5273,6 +5303,7 @@ def main():
         test_memory_rw,
         test_ram_fill_at_power_on_and_rebuild_not_reset,
         test_inject_waits_for_firmware_under_jumpblock_lookalike_fill,
+        test_inject_enters_directly_without_firmware_under_jumpblock_fill,
         test_mem_ram_view_under_rom_overlay,
         test_breakpoint,
         # Thread-split correctness tests (work in both headless and threaded mode)

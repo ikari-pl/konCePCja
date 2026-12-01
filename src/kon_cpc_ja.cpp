@@ -1436,8 +1436,13 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   } else {
     std::memcpy(&pbRAM[offset], chunk.data(), read);
   }
+  // Decide with the same test the readiness wait uses: a bare opcode at &BD16
+  // is faked by a &C3/&CF ram_fill, so on the grace-period path (no firmware)
+  // report "no jumpblock" (0) instead of the lookalike byte.
   koncpc_inject_launch_regs(z80, static_cast<word>(offset),
-                            z80_read_mem(kMcStartProgram));
+                            koncpc_firmware_jumpblock_ready()
+                                ? z80_read_mem(kMcStartProgram)
+                                : byte{0});
   if (subcycle_bridge_active()) subcycle_bridge_regs_to_machine();
   lease.restore_run_state();
   return BinLoadResult::Ok;
@@ -1454,8 +1459,9 @@ bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16) {
   return opcode_at_bd16 == kRst1LowJump || opcode_at_bd16 == kJp;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
+// External API consumed by other translation units/tests; internal linkage
+// would break the link.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
 bool koncpc_firmware_jumpblock_built(const byte* now, const byte* at_power_on) {
   // A fill of &C3 or &CF (or a seeded one) can leave an entry opcode at &BD16
   // before the firmware has run. The firmware's entry is opcode + address, so
