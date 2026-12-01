@@ -25,7 +25,7 @@ Programs and games run unmodified, at real-time or well above it.
 
 konCePCja is also designed as an **IPC-controllable debugging tool** — every
 feature is accessible over a TCP text protocol, making it scriptable by
-automation pipelines, CI systems and LLM agents. The 18-window Dear ImGui
+automation pipelines, CI systems and LLM agents. The 19-window Dear ImGui
 DevTools UI is built on top of the same API.
 
 ## The engine
@@ -44,7 +44,7 @@ DevTools UI is built on top of the same API.
     [IPF](http://softpres.org/glossary:ipf) (SPS), SCP, HFE, KryoFlux STREAM
     and A2R images; copy-protected originals run from real flux, complete with
     weak bits
-  * 1,545 tests across 189 suites
+  * 2,300+ unit tests across 300+ suites, plus IPC end-to-end suites
 
 ## Debugger
 
@@ -68,8 +68,8 @@ DevTools UI is built on top of the same API.
 
   * **IPC protocol** — TCP server on port 6543 for remote control by scripts and LLM agents (80+ commands — see [docs/ipc-protocol.md](docs/ipc-protocol.md))
   * **Telnet console** — persistent TCP text terminal on port 6544, mirrors CPC output and accepts keyboard input (`nc localhost 6544`)
-  * **Binary frontend protocol (KCPC)** — port 6545 for out-of-process frontends and tools: up to 8 clients (one controller, any number of observers), events pushed as they happen (breakpoint hits, pauses, media and machine changes) and 64 KiB of memory in one reply. A Python reference client ships in `test/integrated/kcpc/`; see [docs/protocol/kcpc-binary-v1.md](docs/protocol/kcpc-binary-v1.md). Its layouts may still change until the remote GUI ships
-  * **Headless mode** (`--headless`) — run without a window for CI and automation
+  * **Binary frontend protocol (KCPC)** — port 6545 for out-of-process frontends and tools: up to 8 clients (one controller, any number of observers), events pushed as they happen (breakpoint hits, pauses, media and machine changes) and 64 KiB of memory in one reply. A Python reference client ships in `test/integrated/kcpc/`; see [docs/protocol/kcpc-binary-v1.md](docs/protocol/kcpc-binary-v1.md). Every frame is also published to a shared-memory ring, and a C++ client library (`src/kcpc/kcpc_client.h`) reads both. Its layouts may still change until the remote GUI ships
+  * **Headless mode** (`--headless`) — run without a window for CI and automation; a UI-free build (`make KONCPC_MODERN_UI=0`) links no ImGui and no SDL at all
   * **Input replay** — type text, press keys, drive joysticks and the mouse over IPC
   * **Auto-Type** — `autotype` command with `~KEY~` syntax for scripted keyboard input
   * **Frame stepping** — advance exact frame counts for deterministic testing
@@ -116,7 +116,10 @@ echo 'input mouse move 10 -4'          | nc -w 2 localhost 6543   # needs a mous
   * **AmDrum (Cheetah)** — 8-bit DAC on port `&FFxx`
   * **Dobbertin SmartWatch** — Dallas DS1216 phantom RTC returning host system time
   * **AMX Mouse** — joystick port mouse on keyboard matrix
-  * **Amstrad Magnum Phaser** — light gun via CRTC register intercept
+  * **Light guns** — Amstrad Magnum Phaser (via CRTC register intercept) and Trojan Light Phazer
+  * **HP 7470A pen plotter** — on the serial port, with a live Plotter Preview window and SVG export
+  * **RS-232 serial card** — with a Serial Terminal window and IPC access
+  * **Printer port** — capture printer output to a file
   * **Multiface II** — stop-button debugging interface
   * **Drive/tape sounds** — procedurally generated FDC motor hum, head seek clicks and tape loading hiss
 
@@ -130,20 +133,20 @@ echo 'input mouse move 10 -4'          | nc -w 2 localhost 6543   # needs a mous
   * **Pokes system** — load, apply and manage game cheats in `.pok` format
   * **Configuration profiles** — save and switch between named config presets
   * **Virtual keyboard** — fully playable with a joystick alone
-  * Joystick emulation — joystick-only games playable from the keyboard
-  * English, French or Spanish keyboard layouts
+  * Joystick emulation — joystick-only games playable from the keyboard; or the reverse, a host joystick that presses CPC keys
+  * Keyboard: English, French or Spanish layouts, a positional mode that maps keys by where they sit rather than what they print, and press-to-bind key capture
   * Software scanlines, CRT shader styles, auto frameskip, high-resolution speed limiter, SDL_Renderer fallback for systems without OpenGL
 
 ## File formats
 
-DSK and flux images (IPF, SCP, HFE, KryoFlux STREAM, A2R) for discs — VOC and
+DSK, raw sector images and flux images (IPF, SCP, HFE, KryoFlux STREAM, A2R) for discs — VOC and
 CDT for tapes — CPR for cartridges — SNA snapshots — direct load of ZIP files.
 
 Something missing? Open an issue to suggest it.
 
 ## DevTools
 
-Press **F12** or send `devtools` via IPC to toggle the DevTools toolbar below the main topbar. The toolbar provides dropdown menus (CPU, Memory, Hardware, Media, Export) and step/pause controls. All 18 windows are also accessible from the command palette:
+Press **F12** or send `devtools` via IPC to toggle the DevTools toolbar below the main topbar. The toolbar provides dropdown menus (CPU, Memory, Hardware, Media, Export) and step/pause controls. All 19 windows are also accessible from the command palette:
 
 | Window | Description |
 |--------|-------------|
@@ -151,7 +154,7 @@ Press **F12** or send `devtools` via IPC to toggle the DevTools toolbar below th
 | **Disassembly** | Live disassembly with follow-PC, goto address, symbol labels and data area formatting |
 | **Memory Hex** | Hex editor with configurable bytes-per-row and goto address |
 | **Stack** | Stack view with heuristic CALL/RST detection and symbol names |
-| **Breakpoints** | Unified table of breakpoints, watchpoints and IO breakpoints with add/delete forms |
+| **Breakpoints & Watchpoints & IO** | Unified table of breakpoints, watchpoints and IO breakpoints with add/delete forms |
 | **Symbols** | Symbol table with filter, add/delete, load/save `.sym` files |
 | **Data Areas** | Mark memory ranges as bytes/words/text for correct disassembly |
 | **Disasm Export** | Export disassembly to source files with address range and symbol options |
@@ -159,12 +162,13 @@ Press **F12** or send `devtools` via IPC to toggle the DevTools toolbar below th
 | **Recording Controls** | Transport controls for session playback with progress bar |
 | **Graphics Finder** | Decode CPC pixel data at any address in Mode 0/1/2, with zoom, palette selector and paint |
 | **Silicon Disc** | Enable/disable, bank usage display, clear/save/load the 256K RAM disc |
-| **ASIC Viewer** | Plus Range hardware: 16 sprites, 3 DMA channels, 32-colour palette, interrupt state |
+| **ASIC Registers** | Plus Range hardware: 16 sprites, 3 DMA channels, 32-colour palette, interrupt state |
 | **Disc Tools** | Drive selector, disc formatting, AMSDOS file browser, sector-level read |
 | **Video State** | Live CRTC and Gate Array register display |
 | **Audio State** | Live PSG (AY-3-8912) register display with oscilloscope |
+| **Drive Sound Lab** | Tune the procedurally generated drive and tape sounds |
 | **Assembler** | Z80 assembler with labels, expressions, error list and assemble-to-memory |
-| **Instruction Reference** | Searchable Z80 opcode table (1268 entries across 7 prefix groups) |
+| **Assembly Reference** | Searchable Z80 opcode table (1268 entries across 7 prefix groups) |
 
 In **Docked mode**, windows snap into a tiled layout. Three presets are available (Debug, IDE, Hardware) and custom layouts can be saved/loaded from the Layout menu.
 
@@ -214,7 +218,7 @@ Download a release from https://github.com/ikari-pl/konCePCja/releases, decompre
 
 ## Usage
 
-See the [manual page](https://htmlpreview.github.io/?https://github.com/ikari-pl/konCePCja/blob/master/doc/man.html) for details. If you are lost, launch the emulator without arguments and press **F1** for the in-emulator menu.
+`koncepcja --help` lists every command-line option and is always current. The [manual page](https://htmlpreview.github.io/?https://github.com/ikari-pl/konCePCja/blob/master/doc/man.html) explains them in more depth, but it predates some newer options such as `--headless` and `--exit-after`. If you are lost, launch the emulator without arguments and press **F1** for the in-emulator menu.
 
 ## Building
 
