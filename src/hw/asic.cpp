@@ -732,6 +732,14 @@ void asic_load(void* self, const void* buf) {
     a->cpu_psg_reg = 0;
     a->ppi_c_psg = 0;
   }
+  // The blob can come from a file (the .SNA KCDV chunk): keep every field
+  // used as an index inside its array.
+  if (a->lockpos < 0 || a->lockpos > kLockLen) a->lockpos = 0;
+  if (a->dma_phase > DMA_PSG_RESEL) a->dma_phase = DMA_IDLE;
+  if (a->dma_cur > 3) a->dma_cur = 0;
+  if (a->dma_cur == 3 && a->dma_phase > DMA_WAIT_BUSAK)
+    a->dma_phase = DMA_IDLE;  // the phases past the grant index dma_cur
+  if (a->classic_pen > 16) a->classic_pen = 0;
   // Any load moves the snapshot inputs out from under a cached generation —
   // re-key past every generation this process has seen.
   a->vid_gen = live_gen + 1;
@@ -757,7 +765,7 @@ void asic_set_dma_psg_restore(int on) { g_dma_psg_restore = on != 0; }
 // caller), 0x8F6 1 = unlocked, 0x8F7 the unlock sequence position (0: idle).
 void asic_plus_chunk_save(const Device* dev, uint8_t* p) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
-  std::memset(p, 0, 0x8F8);
+  std::memset(p, 0, ASIC_PLUS_CHUNK_SIZE);
   for (int i = 0; i < 2048; i++) {
     const int id = i >> 7, y = (i >> 3) & 15, x = (i & 7) * 2;
     p[i] = static_cast<uint8_t>(((a->sprite_px[id][x][y] & 15) << 4) |
@@ -799,13 +807,14 @@ void asic_plus_chunk_save(const Device* dev, uint8_t* p) {
     in[6] = static_cast<uint8_t>(a->dma_tick_cycles[c]);
   }
   p[0x8DF] = dcsr_compose(a);
-  p[0x8F6] = a->locked ? 0 : 1;
-  p[0x8F7] = 0;
+  p[ASIC_PLUS_CHUNK_UNLOCKED] = a->locked ? 0 : 1;
+  p[ASIC_PLUS_CHUNK_LOCKPOS] = 0;
 }
 
-// Apply a "CPC+" chunk (all but RMR2, which the caller replays as a Gate Array
-// write).  Leaves the ASIC unlocked so that write is honoured; the caller
-// then sets the saved lock state (asic_set_locked).
+// Apply a "CPC+" chunk (all but RMR2's memory banking, which the caller
+// replays as a Gate Array write; the register-page bit is applied here).
+// Leaves the ASIC unlocked so that write is honoured; the caller then sets
+// the saved lock state (asic_set_locked).
 void asic_plus_chunk_load(const Device* dev, const uint8_t* p) {
   asic_state* a = static_cast<asic_state*>(dev->self);
   a->locked = false;
@@ -840,6 +849,10 @@ void asic_plus_chunk_load(const Device* dev, const uint8_t* p) {
   a->page[0x2C0F] = dcsr_compose(a);
   a->dma_phase = DMA_IDLE;
   a->lockpos = 0;
+  // The ASIC's own half of RMR2: membank 3 pages the register page in. The
+  // caller's replay of RMR2 reaches the memory Device only.
+  const uint8_t rmr2 = p[ASIC_PLUS_CHUNK_RMR2];
+  a->page_on = ((rmr2 & 0xE0) == 0xA0 && ((rmr2 >> 3) & 3) == 3) ? 1 : 0;
   a->vid_gen++;
 }
 

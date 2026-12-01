@@ -361,6 +361,15 @@ void mem_load(void* self, const void* buf) {
   m->cart_banks = cart_banks;
   m->asic = asic;
   std::memcpy(m->roms, saved_roms, sizeof(saved_roms));
+  // The blob can come from a file (the .SNA KCDV chunk): never take host
+  // pointers from it (the fast-seam tables are rebuilt), and keep the
+  // index-like banking fields in range.
+  std::memset(m->rd_bank, 0, sizeof(m->rd_bank));
+  std::memset(m->wr_bank, 0, sizeof(m->wr_bank));
+  m->fast_dirty = 1;
+  if (m->cart_lower_slot > 2) m->cart_lower_slot = 0;
+  m->cart_lower &= 7;
+  m->ram_ext &= 7;
   // Restore expansion RAM contents when the live buffer matches the saved size.
   if (exp && exp_len && blob_exp_len == exp_len)
     std::memcpy(exp, b + 1 + sizeof(mem_state), exp_len);

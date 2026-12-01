@@ -40,8 +40,17 @@ size_t asic_state_size(void);
 // asic.dma_psg_restore (config): re-latch the CPU's PSG register after a DMA
 // LOAD (see asic.cpp g_dma_psg_restore).
 void asic_set_dma_psg_restore(int on);
-/* The SNA v3 "CPC+" chunk `p` (0x8F8 bytes): build (RMR2 at 0x8F5 left for the
- * caller) / apply (all but RMR2; leaves the ASIC unlocked). */
+/* The SNA v3 "CPC+" chunk `p` (ASIC_PLUS_CHUNK_SIZE bytes): build (RMR2 left
+ * for the caller) / apply (all but RMR2; leaves the ASIC unlocked). The layout
+ * is described at asic_plus_chunk_save in asic.cpp. */
+/* A C header: a C enum cannot name its underlying type. */
+// NOLINTNEXTLINE(performance-enum-size)
+enum {
+  ASIC_PLUS_CHUNK_SIZE = 0x8F8,     /* the whole chunk payload */
+  ASIC_PLUS_CHUNK_RMR2 = 0x8F5,     /* RMR2 as last written (caller-filled) */
+  ASIC_PLUS_CHUNK_UNLOCKED = 0x8F6, /* 1 = the register page is unlocked */
+  ASIC_PLUS_CHUNK_LOCKPOS = 0x8F7   /* the unlock sequence position */
+};
 void asic_plus_chunk_save(const Device* dev, uint8_t* p);
 void asic_plus_chunk_load(const Device* dev, const uint8_t* p);
 void asic_set_locked(const Device* dev, int locked);

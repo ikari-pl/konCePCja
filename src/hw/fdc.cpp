@@ -1221,7 +1221,21 @@ void fdc_save(const void* self, void* buf) {
 }
 void fdc_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 2) std::memcpy(self, b + 1, kSaveBytes);
+  if (b[0] != 2) return;
+  std::memcpy(self, b + 1, kSaveBytes);
+  // The blob can come from a file (the .SNA KCDV chunk): keep the buffer
+  // positions inside their buffers, or drop back to the command phase.
+  fdc_state* f = static_cast<fdc_state*>(self);
+  f->res_len = std::min<uint8_t>(f->res_len, sizeof(f->res));
+  if (f->res_count >= f->res_len) f->res_count = 0;
+  const bool bad_cmd = f->cmd_len > sizeof(f->cmd) ||
+                       f->cmd_count >= sizeof(f->cmd) ||
+                       (f->cmd_count != 0 && f->cmd_count >= f->cmd_len);
+  const bool bad_format = f->phase == PH_EXEC && f->cmd[C_CODE] == 0x0D &&
+                          (f->cmd[3] == 0 || f->cmd[3] > kMaxSectors ||
+                           f->fmt_pos >= f->cmd[3] * 4);
+  if (f->fmt_pos >= sizeof(f->fmt_ids)) f->fmt_pos = 0;
+  if (bad_cmd || bad_format || f->phase > PH_BUSY) enter_cmd(f);
 }
 
 }  // namespace
