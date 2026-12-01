@@ -4008,6 +4008,32 @@ def media_events(c: KcpcClient, slot: int, upto: int) -> List[kc.Event]:
             return seen
 
 
+def assert_sna_layout(data: bytes, ram_size: int) -> None:
+    """The 0x100 header, the RAM, then one KCDV chunk ending at EOF: the
+    machine's device state, with no record for a peripheral not plugged in.
+    Memory aside, a fresh 6128's state measures about 1.4 KB; 64 KiB is the
+    bound (the plotter's whole segment store alone was 1.5 MB)."""
+    at = 0x100 + ram_size
+    assert len(data) >= at + 8, len(data)
+    assert data[at:at + 4] == b'KCDV', data[at:at + 4]
+    length = struct.unpack_from('<I', data, at + 4)[0]
+    assert at + 8 + length == len(data), (at, length, len(data))
+    kcdv = data[at + 8:]
+    assert kcdv[:4] == b'KBRD', kcdv[:4]
+    count = struct.unpack_from('<H', kcdv, 6)[0]
+    pos, sizes = 9, {}
+    for _ in range(count):
+        name_len = kcdv[pos]
+        name = kcdv[pos + 1:pos + 1 + name_len].decode()
+        pos += 1 + name_len
+        sizes[name] = struct.unpack_from('<Q', kcdv, pos)[0]
+        pos += 8 + sizes[name]
+    for gone in ('plotter-hp7470a', 'asic', 'm4', 'mf2'):
+        assert gone not in sizes, sizes
+    rest = sum(n for name, n in sizes.items() if name != 'memory')
+    assert rest < 64 * 1024, sizes
+
+
 def test_a_disc_runs_and_a_snapshot_round_trips() -> None:
     """Acceptance 1: the client loads a DSK, runs a program from it, saves an
     SNA, changes the machine, loads the SNA and reads byte-identical RAM.
@@ -4079,7 +4105,7 @@ def test_a_disc_runs_and_a_snapshot_round_trips() -> None:
         stamp = c.snapshot_save(str(sna))
         assert stamp.paused, stamp
         assert sna.read_bytes()[:8] == b'MV - SNA', 'not an SNA file'
-        assert sna.stat().st_size == 0x100 + size, sna.stat().st_size
+        assert_sna_layout(sna.read_bytes(), size)
         c.mem_write(kc.SPACE_PHYS_RAM, 0, bytes(0x10000))
         c.regs_set(hl=regs.hl ^ 0xFFFF, pc=0x4000)
         assert c.mem_read(kc.SPACE_PHYS_RAM, 0, size) != ram

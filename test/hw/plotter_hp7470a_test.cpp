@@ -366,6 +366,37 @@ TEST(PlotterHp7470a, SnapshotMidPlotResumesIdentically) {
   EXPECT_EQ(std::memcmp(sa, sb, na * sizeof(PlotSeg)), 0);
 }
 
+// The state blob holds the segments drawn and no more: it grows by one
+// PlotSeg per segment, says so itself, and round-trips the page.
+TEST(PlotterHp7470a, StateSizeFollowsTheSegmentsDrawn) {
+  PlotterRig a;
+  make_plotter_rig(a);
+  const size_t empty = a.dev.state_size(a.dev.self);
+  EXPECT_LT(empty, 4096u) << "a blank page is no 16384-segment store";
+  feed_paced(a, "IN;SP1;PA0,0;PD;PA100,100;PA200,0;PU;");
+  const PlotSeg* sa = nullptr;
+  const size_t na = plotter_hp7470a_segments(&a.dev, &sa);
+  ASSERT_GT(na, 0u);
+  const size_t size = a.dev.state_size(a.dev.self);
+  EXPECT_EQ(size, empty + (na * sizeof(PlotSeg)));
+
+  std::vector<uint8_t> blob(size);
+  a.dev.save(a.dev.self, blob.data());
+  EXPECT_EQ(plotter_hp7470a_state_fits(blob.data(), blob.size()), 1);
+  EXPECT_EQ(plotter_hp7470a_state_fits(blob.data(), blob.size() - 1), 0);
+  blob.push_back(0);
+  EXPECT_EQ(plotter_hp7470a_state_fits(blob.data(), blob.size()), 0);
+  blob.pop_back();
+
+  PlotterRig b;
+  make_plotter_rig(b);
+  b.dev.load(b.dev.self, blob.data());
+  EXPECT_EQ(b.dev.state_size(b.dev.self), size);
+  const PlotSeg* sb = nullptr;
+  ASSERT_EQ(plotter_hp7470a_segments(&b.dev, &sb), na);
+  EXPECT_EQ(std::memcmp(sa, sb, na * sizeof(PlotSeg)), 0);
+}
+
 // A state blob with scaling on over an empty SC range (xmin == xmax, as two
 // NaNs become after load's sanitising) must not divide by zero on the next
 // plotted point: load turns scaling off, the way SC itself refuses that range.

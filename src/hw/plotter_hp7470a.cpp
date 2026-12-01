@@ -17,6 +17,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -786,13 +787,35 @@ void plt_dev_reset(void* self) {
   s->char_slant = 0;
 }
 
-size_t plt_dev_state_size(const void* /*unused*/) {
-  return sizeof(plotter_state) + 1;
+// The state blob (format 2): the version byte, the segment count (u32, host
+// order), the state up to the segment store, then only the segments drawn.
+// A fresh page is a few KB, not the whole 16384-segment store. The count
+// sets the blob's length, so a caller loading a file checks the two agree
+// (plotter_hp7470a_state_fits) before load() trusts it.
+constexpr uint8_t kStateVersion = 2;
+constexpr size_t kStateHead = 1 + 4 + offsetof(plotter_state, segs);
+
+size_t plt_blob_size(uint32_t seg_count) {
+  return kStateHead + (static_cast<size_t>(seg_count) * sizeof(PlotSeg));
+}
+
+uint32_t plt_blob_seg_count(const uint8_t* b) {
+  uint32_t n = 0;
+  std::memcpy(&n, b + 1, sizeof(n));
+  return n;
+}
+
+size_t plt_dev_state_size(const void* self) {
+  return plt_blob_size(static_cast<const plotter_state*>(self)->seg_count);
 }
 void plt_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 1;
-  std::memcpy(b + 1, self, sizeof(plotter_state));
+  const plotter_state* s = static_cast<const plotter_state*>(self);
+  b[0] = kStateVersion;
+  std::memcpy(b + 1, &s->seg_count, 4);
+  std::memcpy(b + 5, s, offsetof(plotter_state, segs));
+  std::memcpy(b + kStateHead, s->segs,
+              static_cast<size_t>(s->seg_count) * sizeof(PlotSeg));
 }
 // A float from a state blob: finite, and within the HP-GL integer range.
 // The exponent is tested bit-wise: under -ffast-math the compiler may assume
@@ -805,10 +828,15 @@ float plt_load_coord(float v) {
 }
 
 void plt_load(void* self, const void* buf) {
+  // The caller has checked the length (plotter_hp7470a_state_fits), so the
+  // blob holds the segments its count claims.
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] != 1) return;
-  std::memcpy(self, b + 1, sizeof(plotter_state));
+  if (b[0] != kStateVersion) return;
   plotter_state* s = static_cast<plotter_state*>(self);
+  std::memcpy(s, b + 5, offsetof(plotter_state, segs));
+  s->seg_count = std::min(plt_blob_seg_count(b), PLOTTER_MAX_SEGS);
+  std::memcpy(s->segs, b + kStateHead,
+              static_cast<size_t>(s->seg_count) * sizeof(PlotSeg));
   // The host re-applies the DIP-fixed divisor every frame; until then a 0
   // from the file would mean a zero bit time.
   s->divisor = std::max<uint16_t>(s->divisor, 1);
@@ -821,7 +849,6 @@ void plt_load(void* self, const void* buf) {
   s->qlen = std::min<uint8_t>(s->qlen, sizeof(s->qbuf));
   s->cmd_len = std::min<uint16_t>(s->cmd_len, CMDBUF_SIZE - 1);
   s->label_len = std::min<uint16_t>(s->label_len, CMDBUF_SIZE - 1);
-  s->seg_count = std::min<uint32_t>(s->seg_count, PLOTTER_MAX_SEGS);
   if (s->selected_pen < 0 || s->selected_pen > 2) s->selected_pen = 0;
   if (s->rx_bits > 8 || s->rx_phase > 3) s->rx_phase = s->rx_bits = 0;
   // Coordinates, scales and angles: a NaN or infinity becomes 0, and every
@@ -850,6 +877,13 @@ void plt_load(void* self, const void* buf) {
 extern "C" {
 
 size_t plotter_hp7470a_state_size(void) { return sizeof(plotter_state); }
+
+int plotter_hp7470a_state_fits(const void* buf, size_t len) {
+  const uint8_t* b = static_cast<const uint8_t*>(buf);
+  if (len < kStateHead || b[0] != kStateVersion) return 0;
+  const uint32_t n = plt_blob_seg_count(b);
+  return n <= PLOTTER_MAX_SEGS && len == plt_blob_size(n) ? 1 : 0;
+}
 
 Device plotter_hp7470a_init(void* storage) {
   // The pointer is stored in Device::self (void*), so it cannot be const.

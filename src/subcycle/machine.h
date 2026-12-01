@@ -148,7 +148,10 @@ class Machine {
   // board first and, on any mismatch, changes nothing, returns false and puts
   // the reason in *why (when given). devices_blob_size() is the exact size
   // save_devices() returns for the board as it is now wired.
-  std::vector<uint8_t> save_devices() const;
+  // `skip_unplugged` (the .SNA KCDV chunk) leaves out every peripheral that
+  // is not plugged in; load_devices leaves a device the blob has no record
+  // for exactly as it is.
+  std::vector<uint8_t> save_devices(bool skip_unplugged = false) const;
   bool load_devices(const std::vector<uint8_t>& blob,
                     std::string* why = nullptr);
   size_t devices_blob_size() const;
@@ -224,6 +227,9 @@ class Machine {
   // so a host that plugs devices after build() can settle effective_run_tier()
   // before the first frame (the startup manifest reports it, beads-m9dq).
   void recompose_active();
+  // A peripheral with a plug flag that is off (its tick drives nothing). The
+  // core chips, the probe, tape and printer have none: never unplugged.
+  bool unplugged(const void* self) const;
   // Is the soldered path valid for the current board? True when the count
   // matches its frozen call list and the active set was not manually
   // overridden (KONCPC_ACTIVE). Automatic dormancy (recompose_active) does NOT
