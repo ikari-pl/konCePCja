@@ -396,8 +396,8 @@ void apply_tier_policy(Bridge& b) {
 
 // Copy a host RAM image (`len` bytes from physical address 0: the base 64K,
 // then the expansion) into the machine's RAM. The Silicon Disc's banks are
-// battery-backed: a reset must not overwrite them, so while it is fitted its
-// range keeps what it holds.
+// battery-backed: a power-on image must not overwrite them, so while it is
+// fitted its range keeps what it holds.
 void load_ram(Bridge& b, const unsigned char* src, size_t len) {
   if (src == nullptr) return;
   size_t const n = std::min(len, b.machine.ram_size());
@@ -441,9 +441,9 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
               << rom_file << " (" << b.rom.size() << " bytes)");
     return false;
   }
-  // KC-RAM-FILL: the power-on reset filled the host's RAM image
+  // KC-RAM-FILL: emulator_init() filled the host's RAM image
   // (system.ram_fill) before this machine existed; its RAM starts as that
-  // image, not zeros.
+  // image, not zeros. Power-on and rebuild only: a reset keeps RAM.
   load_ram(b, power_on_ram, power_on_ram_len);
   // The model decides which CRTC the board gets: the ASIC's own on a 6128+,
   // a UM6845R on a 6128, an HD6845S on a 464/664. Without this the Device
@@ -1597,10 +1597,6 @@ int subcycle_bridge_debug_sync() {
 
 void subcycle_bridge_reset() {
   if (g_bridge.active) g_bridge.machine.reset();
-}
-
-void subcycle_bridge_load_ram(const unsigned char* src, size_t len) {
-  if (g_bridge.active) load_ram(g_bridge, src, len);
 }
 
 namespace {

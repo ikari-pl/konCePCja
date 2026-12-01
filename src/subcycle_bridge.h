@@ -24,7 +24,8 @@
  * cannot be loaded — fatal: there is no other engine. `power_on_ram`, when
  * given, is the host's power-on RAM image (system.ram_fill, `power_on_ram_len`
  * bytes from physical address 0); the machine's RAM starts as it instead of
- * zeros. */
+ * zeros. Only a start (power-on, machine rebuild) loads it: a reset keeps
+ * RAM. */
 bool subcycle_bridge_start(const unsigned char* power_on_ram = nullptr,
                            size_t power_on_ram_len = 0);
 
@@ -44,13 +45,6 @@ void subcycle_bridge_disk_leds(bool& drive_a, bool& drive_b);
 
 /* Cold-boot the machine (media persists — it is wiring). */
 void subcycle_bridge_reset();
-
-/* system.ram_fill: copy the host's power-on RAM image (`len` bytes from
- * physical address 0) into the machine's own RAM - the base 64K and the
- * expansion - so the CPU sees it. A fitted Silicon Disc's banks are
- * battery-backed and keep their contents. No-op while the bridge is
- * inactive. */
-void subcycle_bridge_load_ram(const unsigned char* src, size_t len);
 
 void subcycle_bridge_stop();
 

@@ -947,13 +947,7 @@ void emulator_reset(const CpcRunCause& cause) {
   FDC.flags = STATUSDRVA_flag | STATUSDRVB_flag;
 
   // memory
-  // RAM at power-on: system.ram_fill (ram_fill.h).  Real hardware powers up
-  // with arbitrary contents; a program that reads RAM it never wrote shows up
-  // under a non-zero fill.
-  ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * 1024u);
-  // KC-RAM-FILL: the CPU runs on the sub-cycle machine's own RAM, not pbRAM
-  // (the fill above never reached it - every program read 0x00).
-  subcycle_bridge_load_ram(pbRAM, CPC.ram_size * 1024u);
+  memset(pbRAM, 0, CPC.ram_size * 1024);  // clear all memory used for CPC RAM
   if (pbMF2ROM) {
     memset(pbMF2ROM + 8192, 0, 8192);  // clear the MF2's RAM area
   }
@@ -1262,6 +1256,12 @@ int emulator_init() {
   io_dispatch_init();
 
   emulator_reset();
+  // RAM at power-on: system.ram_fill (ram_fill.h). Real hardware powers up with
+  // arbitrary contents; a program that reads RAM it never wrote shows up under
+  // a non-zero fill. Only here, at power-on and machine rebuild: a reset keeps
+  // RAM, as on hardware. subcycle_bridge_start() (the caller's next step)
+  // copies this image into the machine's own RAM, which the CPU runs on.
+  ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * size_t{1024});
   CPC.paused = false;
   // The cartridge was reloaded above, which freed the image the board was
   // attached to. Point it at the new one — the board holds it raw, and nothing

@@ -7,7 +7,12 @@
  *   sparse:<seed>[:<per mille>] (scattered set bits, as real hardware).
  *
  * Real hardware powers up with arbitrary contents; a program that reads RAM it
- * never wrote shows up under a non-zero fill. */
+ * never wrote shows up under a non-zero fill.
+ *
+ * Applied at power-on and at a machine rebuild (emulator start, `config apply`
+ * after a model or RAM change), never at a reset: a reset (F5, the menu,
+ * IPC/KCPC `reset`, M4 HTTP /reset, a cartridge insert) keeps RAM as it was,
+ * as on hardware. */
 
 #include <cstddef>
 #include <cstdint>
