@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <fstream>
+#include <initializer_list>
 #include <vector>
 
 #include "hw/psg.h"
@@ -235,4 +236,98 @@ TEST(FastTierMachine, ResetUnderFastDoesNotRunAway) {
   t.m.run_frame();
   EXPECT_LT(t.m.audio().size(), 4000u)
       << "machine did not recover to normal framing after reset";
+}
+
+// A kept Plus DMA interrupt cleared by a register-page write (PR #170 round 2).
+// With IVR bit 0 = 1 (the power-up value) the acknowledge leaves a DMA
+// interrupt asserted until the program writes 1 to its DCSR bit through the
+// register page. The Fast tier caches the INT poll up to a horizon; a page
+// write that drops the line must re-poll, or the CPU accepts the interrupt it
+// just cleared. A synthetic cartridge: raise channel 0's INT with keep=1,
+// reset the GA counter, clear DCSR bit 6, EI and count interrupts over eight
+// NOPs. Per-cycle (Faithful) takes none; Fast must agree.
+namespace {
+
+std::vector<uint8_t> dma_clear_cart() {
+  std::vector<uint8_t> c(static_cast<size_t>(32) * 0x4000, 0);
+  auto put = [&c](uint16_t at, std::initializer_list<uint8_t> b) {
+    for (uint8_t v : b) c[at++] = v;
+  };
+  put(0x0000, {0xF3, 0xED, 0x56,        // DI : IM 1
+               0x31, 0x00, 0xC0,        // LD SP,&C000
+               0xC3, 0x00, 0x03});      // JP crtc (no firmware: set up video)
+  put(0x0010, {0x01, 0x00, 0xBC,        // unlock: LD BC,&BC00
+               0x21, 0x00, 0x01,        // LD HL,sequence
+               0x1E, 0x11,              // LD E,17
+               0x7E, 0xED, 0x79,        // loop: LD A,(HL) : OUT (C),A
+               0x23, 0x1D, 0x20, 0xF9,  // INC HL : DEC E : JR NZ,loop
+               0x01, 0x00, 0x7F,        // LD BC,&7F00
+               0x3E, 0xB8, 0xED, 0x79,  // RMR2: register page at &4000
+               0xC3, 0x00, 0x02});      // JP main
+  // crtc: R0-R9 to the firmware's 50 Hz values (HSYNC drives the DMA and
+  // the GA counter, VSYNC cuts the frames), then the unlock.
+  put(0x0180, {0, 63, 1, 40, 2, 46, 3, 0x8E, 4,  38,
+               5, 0,  6, 25, 7, 30, 9, 7,    12, 0x30});
+  put(0x0300, {0x21, 0x80, 0x01,                    // LD HL,table
+               0x16, 0x0A,                          // LD D,10
+               0x06, 0xBC, 0x7E, 0xED, 0x79, 0x23,  // loop: select register
+               0x06, 0xBD, 0x7E, 0xED, 0x79, 0x23,  //   write its value
+               0x15, 0x20, 0xF1,                    // DEC D : JR NZ,loop
+               0xC3, 0x10, 0x00});                  // JP unlock
+  // IM 1 handler: count, return with interrupts still off.
+  put(0x0038, {0xF5, 0x3A, 0x01, 0x90, 0x3C, 0x32, 0x01, 0x90, 0xF1, 0xC9});
+  put(0x0100, {0xFF, 0x00, 0xFF, 0x77, 0xB3, 0x51, 0xA8, 0xD4, 0x62, 0x39, 0x9C,
+               0x46, 0x2B, 0x15, 0x8A, 0xCD, 0x01});
+  put(0x0200, {0x3E, 0x31, 0x32, 0x05, 0x68,  // IVR = &31 (bit 0 = 1: keep)
+               0x21, 0x30, 0x40, 0x22, 0x00, 0x80,  // list at &8000: INT+STOP
+               0xAF, 0x32, 0x00, 0x6C,              // SAR0 low = 0
+               0x32, 0x02, 0x6C,                    // prescaler 0
+               0x3E, 0x80, 0x32, 0x01, 0x6C,        // SAR0 high = &80
+               0x3E, 0x01, 0x32, 0x0F, 0x6C,        // DCSR: enable channel 0
+               0x3A, 0x0F, 0x6C, 0xE6, 0x40,        // wait: DCSR bit 6
+               0x28, 0xF9,                          //   JR Z,wait
+               0x32, 0x02, 0x90,                    // (&9002) = flag seen
+               0x3A, 0x00, 0x91, 0xB7,              // go: (&9100) set by host
+               0x28, 0xFA,                          //   JR Z,go
+               0x01, 0x00, 0x7F, 0x3E, 0x99,        // RMR: GA INT counter
+               0xED, 0x79,                          //   reset (no GA INT)
+               0x3E, 0x40, 0x32, 0x0F, 0x6C,        // DCSR bit 6 = 1: clear
+               0xFB,                                // EI
+               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+               0xF3,                                // DI
+               0x3A, 0x0F, 0x6C, 0x32, 0x03, 0x90,  // (&9003) = DCSR after
+               0x3E, 0x01, 0x32, 0x04, 0x90,        // (&9004) = done
+               0x18, 0xFE});                        // JR $
+  return c;
+}
+
+}  // namespace
+
+TEST(FastTierMachine, PlusDmaIntClearedByPageWriteIsNotTakenStale) {
+  const std::vector<uint8_t> cart = dma_clear_cart();
+  for (const auto tier : {subcycle::Machine::RunTier::Faithful,
+                          subcycle::Machine::RunTier::Fast}) {
+    const bool fast = tier == subcycle::Machine::RunTier::Fast;
+    SCOPED_TRACE(fast ? "Fast" : "Faithful");
+    Twin t;
+    ASSERT_TRUE(t.m.build(cart.data(), 0x8000));
+    t.m.attach_cartridge(cart.data(), cart.size());
+    t.m.set_asic(true);
+    t.m.attach_framebuffer(t.fb.data(), subcycle::kFbWidth,
+                           subcycle::kFbHeight);
+    t.m.set_run_tier(tier);
+    for (int f = 0; f < 5; ++f) t.frame();
+    ASSERT_EQ(t.m.peek_mem(0x9002), 0x40) << "channel 0's INT never raised";
+
+    const uint32_t fast_before = t.m.fast_frames_run();
+    t.m.poke_mem(0x9100, 1);
+    for (int f = 0; f < 2; ++f) t.frame();
+    ASSERT_EQ(t.m.peek_mem(0x9004), 1) << "the program did not finish";
+    if (fast)
+      ASSERT_GT(t.m.fast_frames_run(), fast_before)
+          << "the clear must run under the batch driver";
+    EXPECT_EQ(t.m.peek_mem(0x9003) & 0x40, 0) << "DCSR bit 6 cleared";
+    EXPECT_EQ(t.m.peek_mem(0x9001), 0)
+        << "an interrupt was accepted after the DCSR write released it";
+  }
 }

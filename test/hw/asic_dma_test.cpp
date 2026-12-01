@@ -667,6 +667,41 @@ TEST(AsicDmaPsg, LoadReLatchesTheCpuRegister) {
   }
 }
 
+// An 8255 mode set clears every output latch, port A included: a PSG latch
+// by bit-set right after it selects register 0, not the register port A
+// held before the mode set. The DMA's re-latch cycle replays that selection.
+TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
+  for (const bool bus : {true, false}) {
+    SCOPED_TRACE(bus ? "bus" : "fast");
+    const PsgRestoreGuard guard;
+    asic_set_dma_psg_restore(1);
+    DmaRig r;
+    r.put16(0x8000, 0x080F);  // LOAD reg 8 = 0x0F
+    r.put16(0x8002, 0x4020);  // STOP
+    auto out = [&](uint16_t port, uint8_t val) {
+      if (bus)
+        io_write(&r.board, port, val);
+      else
+        asic_fast_io_write(&r.adev, port, val);
+    };
+    out(0xF400, 14);    // port A = 14
+    out(0xF700, 0x82);  // mode set: port A (and C) back to 0
+    out(0xF700, 0x0F);  // bit-set BDIR
+    out(0xF700, 0x0D);  // bit-set BC1: latch port A
+    out(0xF700, 0x0C);
+    out(0xF700, 0x0E);
+    r.start_ch0(0x8000);
+
+    uint8_t last_latch = 0xFF;
+    for (int i = 0; i < 300; ++i) {
+      board_tick(&r.board);
+      if (r.board.bus.ay.bdir && r.board.bus.ay.bc1)
+        last_latch = r.board.bus.ay.da;
+    }
+    EXPECT_EQ(last_latch, 0) << "the re-latch replays register 0, not 14";
+  }
+}
+
 // PAUSE ends on its last line: the line the countdown reaches 0 fetches the
 // next instruction. LOAD + PAUSE 37 + INT is 39 lines, the step a GX4000
 // shows (PR #170: 39, 39, 40 measured on the console; 40 before the fix).
