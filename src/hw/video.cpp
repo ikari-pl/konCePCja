@@ -184,8 +184,10 @@ struct video_state {
   uint8_t cc_rgb[4][256][24] = {};  // one display byte = 8 normalized px, 24 B
   uint8_t cc_valid[4][32] = {};     // per-(mode, byte) fill bitmap
   uint8_t cc_border[48] = {};       // one border cell (16 px), built per call
-  uint32_t snap_gen = 0xFFFFFFFF;   // asic_vid_gen of the held line snapshot
+  uint32_t snap_gen = 0xFFFFFFFF;   // asic_vid_gen of the held palette
                                     // (F8 R17); sentinel = no snapshot held
+  uint32_t line_gen = 0xFFFFFFFF;   // asic_vid_gen of the line-latched part
+                                    // (hscroll, sprites, extend border)
   // The character painted last (zakcpc HW-35, derived render state - above
   // beam_col, never serialized): its final palette indices and where they
   // went, so a palette write landing while it is on screen repaints it from
@@ -237,19 +239,15 @@ struct video_state {
 
 video_state* vself(void* self) { return static_cast<video_state*>(self); }
 
-// Re-read the Plus registers the renderer snapshots (palette, sprite
-// attributes, hscroll) and key them to the ASIC's write generation `gen`.
-void plus_read_regs(video_state* v, uint32_t gen) {
+// Re-read the Plus palette (the 32 entries, classic-ink snoops included) and
+// key it to the ASIC's write generation `gen`. Runs at HSYNC fall and, after a
+// write, mid-line: a palette change shows from the next pixels (HW-35).
+void plus_read_palette(video_state* v, uint32_t gen) {
   v->snap_gen = gen;
-  v->ext_border = static_cast<uint8_t>(asic_vid_extend_border(v->asic) != 0);
-  // New snapshot: every cached pal_set-pure byte expansion (F8 R12) is a
-  // function of the registers refreshed below — reset it with them, in
-  // BOTH execution shapes.
+  // New palette: every cached pal_set-pure byte expansion (F8 R12) is a
+  // function of the entries refreshed below — reset it with them, in BOTH
+  // execution shapes.
   std::memset(v->cc_valid, 0, sizeof(v->cc_valid));
-  asic_vid_scroll(v->asic, &v->hscroll, nullptr);  // vscroll: the CRTC's job
-  for (int i = 0; i < 16; ++i)
-    asic_vid_sprite_attr(v->asic, i, &v->spr_x[i], &v->spr_y[i], &v->spr_mx[i],
-                         &v->spr_my[i]);
   for (int e = 0; e < 32; ++e) {
     const uint16_t rgb = asic_vid_palette(v->asic, e);
     v->pal_r[e] = static_cast<uint8_t>((rgb >> 8) & 0x0F);
@@ -262,6 +260,20 @@ void plus_read_regs(video_state* v, uint32_t gen) {
       v->line_rgb[e][2] = static_cast<uint8_t>(v->pal_b[e] * 17);
     }
   }
+}
+
+// Re-read every Plus register the renderer snapshots: the line-latched part
+// (hscroll, sprite attributes, extend border - taken at HSYNC fall only, so a
+// mid-line &6804 write moves the scroll from the next line and the hs == 0
+// fast path's carry skip stays exact) and the palette.
+void plus_read_regs(video_state* v, uint32_t gen) {
+  v->line_gen = gen;
+  v->ext_border = static_cast<uint8_t>(asic_vid_extend_border(v->asic) != 0);
+  asic_vid_scroll(v->asic, &v->hscroll, nullptr);  // vscroll: the CRTC's job
+  for (int i = 0; i < 16; ++i)
+    asic_vid_sprite_attr(v->asic, i, &v->spr_x[i], &v->spr_y[i], &v->spr_mx[i],
+                         &v->spr_my[i]);
+  plus_read_palette(v, gen);
 }
 
 // Refresh the per-scanline Plus snapshot (sprite attributes + 12-bit palette).
@@ -277,6 +289,7 @@ void plus_refresh_line(video_state* v) {
     if (was_plus) {
       std::memset(v->cc_valid, 0, sizeof(v->cc_valid));
       v->snap_gen = 0xFFFFFFFF;
+      v->line_gen = 0xFFFFFFFF;
     }
     return;
   }
@@ -289,7 +302,7 @@ void plus_refresh_line(video_state* v) {
   // every HSYNC fall). The sprite Y-cull below is NOT skippable — it also
   // depends on the line (beam_row) — and runs every refresh.
   const uint32_t gen = asic_vid_gen(v->asic);
-  if (!was_plus || gen != v->snap_gen) plus_read_regs(v, gen);
+  if (!was_plus || gen != v->line_gen) plus_read_regs(v, gen);
   // The line's sprite Y-cull, hoisted from render_cell_plus (the register
   // snapshot cannot move until the next refresh) — rebuilt EVERY line: py
   // moves with beam_row. px_y is line-constant: when first_active_row is
@@ -409,19 +422,44 @@ bool paint_byte_plus(video_state* v, const GateArrayRegs* g, uint8_t m,
   return pure;
 }
 
+// One character of border (palette entry 16; no sprites over the border),
+// recorded as the character on screen for a palette repaint.
+void paint_border_cell(video_state* v, const GateArrayRegs* g, uint8_t* px,
+                       int char_w) {
+  std::memset(v->last_idx, 16, sizeof(v->last_idx));
+  uint8_t r, gg, b;
+  if (v->pal_set[16]) {  // line-expanded (the common programmed case)
+    r = v->line_rgb[16][0];
+    gg = v->line_rgb[16][1];
+    b = v->line_rgb[16][2];
+  } else {
+    plus_index_rgb(v, g, 16, &r, &gg, &b);
+  }
+  for (int dx = 0; dx < char_w; ++dx) {
+    px[0] = r;
+    px[1] = gg;
+    px[2] = b;
+    px += 3;
+  }
+}
+
 void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
                       bool dispen, uint8_t byte1, int x0, int char_w) {
   // A register write since the line's snapshot (a mid-line ink or palette
   // change - the hardware shows it from the very next character; AceDL
-  // agrees, zakcpc tools/emu/tests/ink_test.asm): re-read now.  The line's
-  // sprite Y-cull stays as built at HSYNC.
+  // agrees, zakcpc tools/emu/tests/ink_test.asm): re-read the palette now.
+  // hscroll, the sprites and the extend border stay as latched at HSYNC.
   {
     const uint32_t gen = asic_vid_gen(v->asic);
     if (gen != v->snap_gen) {
-      plus_read_regs(v, gen);
+      plus_read_palette(v, gen);
       // A palette write lands while the previous character is on screen
       // (its pixels shift out during the next microsecond): from the write's
       // pixel on, that character shows the new colours (GX4000 HW-35).
+      // Known limit: the repaint runs when the NEXT cell of the same beam row
+      // is painted, so a write during the row's last visible character is
+      // not drawn into it (it shows from the next line); the photos cover
+      // writes inside the display, not at its right edge.
       const int k = asic_vid_pal_offset(v->asic);
       if (k < 16 && char_w == 16 && v->last_row == v->beam_row &&
           v->last_x0 >= 0) {
@@ -447,21 +485,7 @@ void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
   uint8_t* px =
       v->fb + (((static_cast<size_t>(v->beam_row) * v->fb_w) + x0) * 3);
   if (!dispen) {  // border — palette entry 16 (no sprites over border)
-    std::memset(v->last_idx, 16, sizeof(v->last_idx));
-    uint8_t r, gg, b;
-    if (v->pal_set[16]) {  // line-expanded (the common programmed case)
-      r = v->line_rgb[16][0];
-      gg = v->line_rgb[16][1];
-      b = v->line_rgb[16][2];
-    } else {
-      plus_index_rgb(v, g, 16, &r, &gg, &b);
-    }
-    for (int dx = 0; dx < char_w; ++dx) {
-      px[0] = r;
-      px[1] = gg;
-      px[2] = b;
-      px += 3;
-    }
+    paint_border_cell(v, g, px, char_w);
     return;
   }
   const VidDecodeLut& lut = vid_lut();
@@ -478,21 +502,7 @@ void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
       // pixels still feed the carry (HW-28: the window is not moved).
       std::memcpy(v->prev_pen, lut.cols[m][v->fetch0], 8);
       std::memcpy(v->prev_pen + 8, lut.cols[m][byte1], 8);
-      std::memset(v->last_idx, 16, sizeof(v->last_idx));
-      uint8_t r, gg, b;
-      if (v->pal_set[16]) {
-        r = v->line_rgb[16][0];
-        gg = v->line_rgb[16][1];
-        b = v->line_rgb[16][2];
-      } else {
-        plus_index_rgb(v, g, 16, &r, &gg, &b);
-      }
-      for (int dx = 0; dx < char_w; ++dx) {
-        px[0] = r;
-        px[1] = gg;
-        px[2] = b;
-        px += 3;
-      }
+      paint_border_cell(v, g, px, char_w);
       v->disp_char++;
       return;
     }
