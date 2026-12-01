@@ -1967,10 +1967,9 @@ def test_plotter_export_reason():
         emu.ipc.pause()
         try:
             ok, resp = emu.ipc.send_command('plotter export no_such_dir_xyz/out.svg')
-            # Assert the stable protocol prefix plus a non-empty reason, not a
-            # locale-dependent strerror fragment.
+            # Stable token first, then a non-empty reason; never match the
+            # locale-dependent strerror text itself.
             tail = resp.split('export-failed', 1)[1].split() if 'export-failed' in resp else []
-            # Stable token first, then a non-empty human reason.
             if ok or 'ERR 500' not in resp or len(tail) < 2 or tail[0] != 'cannot-open':
                 print(f"FAIL: failure did not carry the reason: {resp!r}")
                 return False
