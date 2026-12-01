@@ -880,7 +880,8 @@ RamFill g_ram_fill;
 // What RAM held at &BD16..&BD18 right after the power-on fill: a fill of &C3 or
 // &CF looks like a jumpblock entry before the firmware has built one.
 constexpr size_t kJumpblockProbe = 3;
-constexpr size_t kMcStartProgramPhys = 0xBD16;
+constexpr word kMcStartProgram =
+    0xBD16;  // firmware jumpblock: MC START PROGRAM
 byte g_jumpblock_at_power_on[kJumpblockProbe] = {};
 }  // namespace
 
@@ -1267,7 +1268,7 @@ int emulator_init() {
   // RAM, as on hardware. subcycle_bridge_start() (the caller's next step)
   // copies this image into the machine's own RAM, which the CPU runs on.
   ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * size_t{1024});
-  std::memcpy(g_jumpblock_at_power_on, &pbRAM[kMcStartProgramPhys],
+  std::memcpy(g_jumpblock_at_power_on, &pbRAM[kMcStartProgram],
               kJumpblockProbe);
   CPC.paused = false;
   // The cartridge was reloaded above, which freed the image the board was
@@ -1381,11 +1382,6 @@ int cpc_cartridge_insert(const std::string& path) {
   lease.restore_run_state();
   return rc;
 }
-
-namespace {
-constexpr word kMcStartProgram =
-    0xBD16;  // firmware jumpblock: MC START PROGRAM
-}  // namespace
 
 BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   LOG_INFO("Load " << filename << " in memory at offset 0x" << std::hex
