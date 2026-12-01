@@ -833,7 +833,10 @@ void plt_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != kStateVersion) return;
   plotter_state* s = static_cast<plotter_state*>(self);
-  std::memcpy(s, b + 5, offsetof(plotter_state, segs));
+  // Raw bytes into the fixed part. The struct is trivially copyable; its
+  // member initialisers only make it non-trivial, which GCC's
+  // class-memaccess warning would flag without the void* cast.
+  std::memcpy(static_cast<void*>(s), b + 5, offsetof(plotter_state, segs));
   s->seg_count = std::min(plt_blob_seg_count(b), PLOTTER_MAX_SEGS);
   std::memcpy(s->segs, b + kStateHead,
               static_cast<size_t>(s->seg_count) * sizeof(PlotSeg));
