@@ -26,17 +26,35 @@
 extern t_CPC CPC;
 extern std::unique_ptr<byte[]> pbCartridgeImage;
 
+namespace {
+// The path the helpers must return: joined with operator/, in the native
+// form (Windows: every separator a backslash). A "/saves/" glued on by
+// string concatenation does not match there; the bridge logs this path and
+// the bridge tests look for it built the same way (sav_.string()).
+std::string native(const std::filesystem::path& dir, const char* name) {
+  return (dir / "saves" / name).make_preferred().string();
+}
+}  // namespace
+
 TEST(PicoGxSavePath, SitsInSavesBesideTheCartridge) {
-  EXPECT_EQ("/games/saves/Pinball.SAV", picogx_save_path("/games/Pinball.cpr"));
-  EXPECT_EQ("./saves/game.SAV", picogx_save_path("game.cpr"));
-  EXPECT_EQ("C:\\games/saves/X.SAV", picogx_save_path("C:\\games\\X.cpr"));
-  EXPECT_EQ("/a.b/saves/noext.SAV", picogx_save_path("/a.b/noext"));
+  EXPECT_EQ(native("/games", "Pinball.SAV"),
+            picogx_save_path("/games/Pinball.cpr"));
+  EXPECT_EQ(native(".", "game.SAV"), picogx_save_path("game.cpr"));
+  EXPECT_EQ(native("C:\\games", "X.SAV"), picogx_save_path("C:\\games\\X.cpr"));
+  EXPECT_EQ(native("/a.b", "noext.SAV"), picogx_save_path("/a.b/noext"));
+}
+
+// A cartridge in a root directory: the root keeps its separator ("C:" alone
+// would be the drive's current directory on Windows).
+TEST(PicoGxSavePath, ACartridgeAtARootSavesUnderThatRoot) {
+  EXPECT_EQ(native("/", "game.SAV"), picogx_save_path("/game.cpr"));
+  EXPECT_EQ(native("C:\\", "game.SAV"), picogx_save_path("C:\\game.cpr"));
 }
 
 TEST(PicoGxSavePath, AnArchiveIsNamedAfterItsEntry) {
-  EXPECT_EQ("/games/saves/Burnin.SAV",
+  EXPECT_EQ(native("/games", "Burnin.SAV"),
             picogx_save_path("/games/pack.zip", "Burnin.cpr"));
-  EXPECT_EQ("/games/saves/Pang.SAV",
+  EXPECT_EQ(native("/games", "Pang.SAV"),
             picogx_save_path("/games/pack.zip", "plus/Pang.cpr"));
   EXPECT_NE(picogx_save_path("/g/pack.zip", "a.cpr"),
             picogx_save_path("/g/pack.zip", "b.cpr"));
@@ -45,11 +63,11 @@ TEST(PicoGxSavePath, AnArchiveIsNamedAfterItsEntry) {
 // The fallback is one directory for every cartridge: its name carries a
 // stable hash (FNV-1a) of where the cartridge is.
 TEST(PicoGxSavePath, TheFallbackIsNamedPerCartridgeLocation) {
-  EXPECT_EQ("/pref/saves/game-a2af2e8f.SAV",
+  EXPECT_EQ(native("/pref", "game-a2af2e8f.SAV"),
             picogx_fallback_path("/pref/", "/games/game.cpr"));
-  EXPECT_EQ("/pref/saves/game-a2af2e8f.SAV",
+  EXPECT_EQ(native("/pref", "game-a2af2e8f.SAV"),
             picogx_fallback_path("/pref", "/games/game.cpr"));
-  EXPECT_EQ("/pref/saves/Pang-d81532b2.SAV",
+  EXPECT_EQ(native("/pref", "Pang-d81532b2.SAV"),
             picogx_fallback_path("/pref", "/games/pack.zip", "plus/Pang.cpr"));
   // Two same-named cartridges in two directories: two saves.
   EXPECT_NE(picogx_fallback_path("/pref", "/a/game.cpr"),

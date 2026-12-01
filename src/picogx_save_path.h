@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 
 // "dir/game.cpr" -> "game"; "games/sub/game.cpr" -> "game"; "game" -> "game".
@@ -22,13 +23,23 @@ inline std::string picogx_stem(const std::string& path) {
 
 // `cart_file`: the file the user loaded (a .cpr, or the archive holding it).
 // `archive_entry`: the entry inside the archive, empty for a bare .cpr.
+// The path is joined with std::filesystem's operator/ and returned in the
+// native form (make_preferred().string()): one separator style on each
+// platform - C:/g/x.cpr saves to C:\g\saves\x.SAV - the same string
+// the bridge logs and the user's file manager shows.
 inline std::string picogx_save_path(const std::string& cart_file,
                                     const std::string& archive_entry = {}) {
   const size_t slash = cart_file.find_last_of("/\\");
-  const std::string dir =
+  std::string dir =
       slash == std::string::npos ? "." : cart_file.substr(0, slash);
+  // A root ("/game.cpr", "C:\\game.cpr") keeps its separator: "C:" alone is
+  // the drive's current directory on Windows, and "" is no directory at all.
+  if (slash != std::string::npos && (dir.empty() || dir.back() == ':'))
+    dir = cart_file.substr(0, slash + 1);
   const std::string& named = archive_entry.empty() ? cart_file : archive_entry;
-  return dir + "/saves/" + picogx_stem(named) + ".SAV";
+  return (std::filesystem::path(dir) / "saves" / (picogx_stem(named) + ".SAV"))
+      .make_preferred()
+      .string();
 }
 
 // FNV-1a, 32 bits: a hash that is the same on every run and every platform
@@ -50,14 +61,15 @@ inline uint32_t picogx_fnv1a(const std::string& s) {
 inline std::string picogx_fallback_path(const std::string& pref_dir,
                                         const std::string& cart_file,
                                         const std::string& archive_entry = {}) {
-  std::string dir = pref_dir;
-  if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir += '/';
   const std::string& named = archive_entry.empty() ? cart_file : archive_entry;
   char hash[9];
   std::snprintf(
       hash, sizeof(hash), "%08x",
       static_cast<unsigned>(picogx_fnv1a(cart_file + '\0' + archive_entry)));
-  return dir + "saves/" + picogx_stem(named) + "-" + hash + ".SAV";
+  return (std::filesystem::path(pref_dir) / "saves" /
+          (picogx_stem(named) + "-" + hash + ".SAV"))
+      .make_preferred()
+      .string();
 }
 
 // system.picogx_busy_ms as the Device's busy count: frames of 20 ms, rounded
