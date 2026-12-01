@@ -3003,28 +3003,24 @@ std::string state_slots_dir() {
 }  // namespace
 
 namespace {
-std::string state_slot_path(int i) {
+std::string state_slot_file(int i, const char* ext) {
   return (std::filesystem::path(state_slots_dir()) /
-          ("state" + std::to_string(i) + ".sna"))
+          ("state" + std::to_string(i) + ext))
       .string();
 }
 }  // namespace
 
 namespace {
-std::string state_slot_png(int i) {
-  return (std::filesystem::path(state_slots_dir()) /
-          ("state" + std::to_string(i) + ".png"))
-      .string();
-}
+std::string state_slot_path(int i) { return state_slot_file(i, ".sna"); }
+}  // namespace
+
+namespace {
+std::string state_slot_png(int i) { return state_slot_file(i, ".png"); }
 }  // namespace
 
 // Raw RGBA thumbnail (".kthm") captured at save time for the pause-screen grid.
 namespace {
-std::string state_slot_thumb(int i) {
-  return (std::filesystem::path(state_slots_dir()) /
-          ("state" + std::to_string(i) + ".kthm"))
-      .string();
-}
+std::string state_slot_thumb(int i) { return state_slot_file(i, ".kthm"); }
 }  // namespace
 
 // Per-slot thumbnail texture cache (slots 1..8 -> index 1..8; index 0 unused).
