@@ -49,12 +49,19 @@ PicoGX with no save for the cartridge reads back zeros).  A cartridge
 loaded from a .zip is named after its entry (`<zip dir>/saves/<entry
 name>.SAV`), so each cartridge in one archive keeps its own save.
 
-The write goes to `<save>.tmp` and is renamed over the .SAV, so a crash or
-a full disk leaves the previous save whole; a failed write is retried the
-next frame.  A .SAV that is not a regular file (a symlink, a directory) is
-not loaded, and the rename replaces a symlink rather than writing through
-it.  When `<cart dir>/saves` cannot be written the save goes to `saves/` in
-the user's preferences directory (and is read from there next time).
+The write goes to `<save>.<pid>.tmp` and is renamed over the .SAV, so a
+crash or a full disk leaves the previous save whole.  A failed write is
+logged once and retried about once a second (50 frames), or at once on the
+next commit; a cartridge swap, a rebuild or a stop tries once more before
+the buffer goes, and logs `SAVE LOST` naming the file if that fails too.  A
+.SAV that is not a regular file (a symlink, a directory) is not loaded, and
+the rename replaces a symlink rather than writing through it.  When `<cart
+dir>/saves` cannot be written the save goes to `saves/<name>-<hash>.SAV` in
+the user's preferences directory, the hash (FNV-1a of the cartridge's
+absolute path and archive entry) keeping same-named cartridges apart.  When
+both files exist the newer one is loaded, and the next write that reaches
+`<cart dir>/saves` removes the preferences copy.  The tier benchmark puts
+the save back after each of its runs, like the rest of the machine.
 
 Enable with `[system] picogx=1` (or `-O system.picogx=1`); off by default.
 `[system] picogx_busy_ms` (default 100) sets the busy time after a commit

@@ -4,10 +4,13 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -36,11 +39,20 @@ TEST(PicoGxSavePath, AnArchiveIsNamedAfterItsEntry) {
             picogx_save_path("/g/pack.zip", "b.cpr"));
 }
 
-TEST(PicoGxSavePath, TheFallbackKeepsTheFileName) {
-  EXPECT_EQ("/pref/saves/game.SAV",
-            picogx_fallback_path("/pref/", "/ro/saves/game.SAV"));
-  EXPECT_EQ("/pref/saves/game.SAV",
-            picogx_fallback_path("/pref", "/ro/saves/game.SAV"));
+// The fallback is one directory for every cartridge: its name carries a
+// stable hash (FNV-1a) of where the cartridge is.
+TEST(PicoGxSavePath, TheFallbackIsNamedPerCartridgeLocation) {
+  EXPECT_EQ("/pref/saves/game-a2af2e8f.SAV",
+            picogx_fallback_path("/pref/", "/games/game.cpr"));
+  EXPECT_EQ("/pref/saves/game-a2af2e8f.SAV",
+            picogx_fallback_path("/pref", "/games/game.cpr"));
+  EXPECT_EQ("/pref/saves/Pang-d81532b2.SAV",
+            picogx_fallback_path("/pref", "/games/pack.zip", "plus/Pang.cpr"));
+  // Two same-named cartridges in two directories: two saves.
+  EXPECT_NE(picogx_fallback_path("/pref", "/a/game.cpr"),
+            picogx_fallback_path("/pref", "/b/game.cpr"));
+  EXPECT_NE(picogx_fallback_path("/pref", "/g/pack.zip", "a/x.cpr"),
+            picogx_fallback_path("/pref", "/g/pack.zip", "b/x.cpr"));
 }
 
 namespace {
@@ -97,10 +109,17 @@ class PicoGxBridgeTest : public testing::Test {
     CPC.devices.picogx_busy_ms = 0;
     g_autotype_queue.clear();
     sav_ = dir_ / "saves" / "game.SAV";
+    pref_ = dir_ / "pref";
+    subcycle_bridge_set_picogx_pref_dir_for_test(pref_.string());
+    fallback_ = picogx_fallback_path(
+        pref_.string(), std::filesystem::absolute(CPC.cartridge.file)
+                            .lexically_normal()
+                            .generic_string());
   }
 
   void TearDown() override {
     if (started_) subcycle_bridge_stop();
+    subcycle_bridge_set_picogx_pref_dir_for_test({});
     pbCartridgeImage = std::move(saved_cart_);
     CPC.model = saved_model_;
     CPC.ram_size = saved_ram_;
@@ -130,8 +149,32 @@ class PicoGxBridgeTest : public testing::Test {
     return want;
   }
 
+  // Put a regular file where `p` should be a directory: nothing can be
+  // created under it.
+  static void block(const std::filesystem::path& p) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream f(p);
+    f << "blocker";
+  }
+  static void fill(const std::filesystem::path& p, size_t n, char v) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary);
+    f << std::string(n, v);
+  }
+  // expected() over a save that held `n` bytes of `v` before the commit.
+  static std::vector<uint8_t> expected_over(size_t n, uint8_t v) {
+    std::vector<uint8_t> want(0x4000, 0);
+    std::fill(want.begin(), want.begin() + static_cast<std::ptrdiff_t>(n), v);
+    want[0] = 0x11;
+    want[1] = 0x22;
+    want[2] = 0x33;
+    return want;
+  }
+
   std::filesystem::path dir_;
   std::filesystem::path sav_;
+  std::filesystem::path pref_;
+  std::filesystem::path fallback_;
   unsigned int saved_model_ = 0;
   unsigned int saved_ram_ = 0;
   unsigned int saved_limit_ = 0;
@@ -148,7 +191,8 @@ TEST_F(PicoGxBridgeTest, ACommitWritesTheSaveOnce) {
   frames(3);
   ASSERT_TRUE(std::filesystem::exists(sav_)) << sav_;
   EXPECT_EQ(slurp(sav_), expected());
-  EXPECT_FALSE(std::filesystem::exists(sav_.string() + ".tmp"));
+  for (const auto& e : std::filesystem::directory_iterator(sav_.parent_path()))
+    EXPECT_NE(".tmp", e.path().extension()) << e.path();
 
   // No new commit: the .SAV is not written again.
   std::filesystem::remove(sav_);
@@ -189,6 +233,142 @@ TEST_F(PicoGxBridgeTest, ARebuildWithoutThePicoGxWritesNothing) {
   start();
   frames(3);
   EXPECT_FALSE(std::filesystem::exists(sav_)) << "the stale save came back";
+}
+
+// Counts the lines of std::cerr (where LOG_ERROR goes) that contain a text.
+class CerrCapture {
+ public:
+  CerrCapture() : old_(std::cerr.rdbuf(buf_.rdbuf())) {}
+  ~CerrCapture() { std::cerr.rdbuf(old_); }
+  CerrCapture(const CerrCapture&) = delete;
+  CerrCapture& operator=(const CerrCapture&) = delete;
+  int count(const std::string& needle) const {
+    const std::string all = buf_.str();
+    int n = 0;
+    for (size_t at = all.find(needle); at != std::string::npos;
+         at = all.find(needle, at + needle.size()))
+      ++n;
+    return n;
+  }
+  std::string text() const { return buf_.str(); }
+
+ private:
+  std::ostringstream buf_;
+  std::streambuf* old_;
+};
+
+// The .SAV already there is the save: the commit overwrites bytes 0-2 and
+// keeps the rest of what was loaded.
+TEST_F(PicoGxBridgeTest, AnExistingSaveIsLoaded) {
+  fill(sav_, 0x4000, '\xAA');
+  start();
+  frames(3);
+  EXPECT_EQ(slurp(sav_), expected_over(0x4000, 0xAA));
+}
+
+// A short .SAV loads what it has; the rest of the 16K stays blank.
+TEST_F(PicoGxBridgeTest, AShortSaveLoadsWhatItHas) {
+  fill(sav_, 0x100, '\xAA');
+  start();
+  frames(3);
+  EXPECT_EQ(slurp(sav_), expected_over(0x100, 0xAA));
+}
+
+// A save that only reached the pref path (the primary failed once) is newer
+// than the primary beside the cart: it is the one loaded, and the next
+// primary write removes it so the primary is the save again.
+TEST_F(PicoGxBridgeTest, ANewerFallbackWinsOverAStalePrimary) {
+  fill(sav_, 0x4000, '\xAA');
+  fill(fallback_, 0x4000, '\xBB');
+  const auto now = std::filesystem::file_time_type::clock::now();
+  std::filesystem::last_write_time(sav_, now - std::chrono::hours(1));
+  std::filesystem::last_write_time(fallback_, now);
+  start();
+  frames(3);
+  EXPECT_EQ(slurp(sav_), expected_over(0x4000, 0xBB));
+  EXPECT_FALSE(std::filesystem::exists(fallback_)) << "stale twin kept";
+}
+
+TEST_F(PicoGxBridgeTest, ANewerPrimaryWinsOverAStaleFallback) {
+  fill(sav_, 0x4000, '\xAA');
+  fill(fallback_, 0x4000, '\xBB');
+  const auto now = std::filesystem::file_time_type::clock::now();
+  std::filesystem::last_write_time(sav_, now);
+  std::filesystem::last_write_time(fallback_, now - std::chrono::hours(1));
+  start();
+  frames(3);
+  EXPECT_EQ(slurp(sav_), expected_over(0x4000, 0xAA));
+  EXPECT_FALSE(std::filesystem::exists(fallback_)) << "stale twin kept";
+}
+
+// The primary cannot be written: the save goes to the pref path, under a
+// name of this cartridge's own.
+TEST_F(PicoGxBridgeTest, AnUnwritablePrimaryFallsBackToThePrefPath) {
+  block(dir_ / "saves");
+  start();
+  frames(3);
+  EXPECT_EQ(slurp(fallback_), expected());
+}
+
+// Neither can be written: one error per failing commit (not one a frame),
+// a retry about once a second, and the save lands once the way is clear.
+TEST_F(PicoGxBridgeTest, AFailingWriteRetriesOnceASecondAndLogsOnce) {
+  block(dir_ / "saves");
+  block(pref_);
+  {
+    CerrCapture log;
+    start();
+    frames(3);
+    frames(40);
+    EXPECT_EQ(1, log.count("the save is not on disk")) << log.text();
+    EXPECT_EQ(1, log.count("cannot write " + sav_.string() + "; trying"))
+        << log.text();
+  }
+  std::filesystem::remove(dir_ / "saves");
+  frames(5);  // 48 frames in: the ~50-frame retry has not come yet
+  EXPECT_FALSE(std::filesystem::exists(sav_)) << "retried every frame";
+  frames(10);
+  EXPECT_EQ(slurp(sav_), expected());
+}
+
+// A commit on no disk is written before a cartridge swap drops its buffer.
+TEST_F(PicoGxBridgeTest, APendingSaveIsWrittenBeforeACartridgeSwap) {
+  block(dir_ / "saves");
+  block(pref_);
+  start();
+  frames(3);
+  std::filesystem::remove(dir_ / "saves");
+  subcycle_bridge_attach_cartridge();
+  EXPECT_EQ(slurp(sav_), expected());
+}
+
+// ...and before a rebuild replaces it, even when the stop could not write.
+TEST_F(PicoGxBridgeTest, APendingSaveSurvivesARebuild) {
+  block(dir_ / "saves");
+  block(pref_);
+  start();
+  frames(3);
+  subcycle_bridge_stop();
+  started_ = false;
+  ASSERT_FALSE(std::filesystem::exists(sav_));
+  std::filesystem::remove(dir_ / "saves");
+  start();  // the new machine has run no frame: this is the old commit
+  EXPECT_EQ(slurp(sav_), expected());
+}
+
+// A save that cannot be written before its buffer goes is reported loudly.
+TEST_F(PicoGxBridgeTest, ALostSaveIsReportedByName) {
+  block(dir_ / "saves");
+  block(pref_);
+  start();
+  frames(3);
+  subcycle_bridge_stop();
+  started_ = false;
+  CPC.devices.picogx = false;
+  CerrCapture log;
+  start();
+  EXPECT_EQ(1, log.count("SAVE LOST")) << log.text();
+  EXPECT_NE(std::string::npos, log.text().find(sav_.string()));
 }
 
 }  // namespace

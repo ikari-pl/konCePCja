@@ -5,6 +5,8 @@
 // named after the archive entry, so each cartridge in one .zip keeps its own
 // save (the <entry>.dsk rule for archive-backed discs).
 
+#include <cstdint>
+#include <cstdio>
 #include <string>
 
 // "dir/game.cpr" -> "game"; "games/sub/game.cpr" -> "game"; "game" -> "game".
@@ -28,13 +30,31 @@ inline std::string picogx_save_path(const std::string& cart_file,
   return dir + "/saves/" + picogx_stem(named) + ".SAV";
 }
 
-// The fallback when <cart dir>/saves cannot be written: the same file name
-// under <pref dir>/saves (CLAUDE.md: user output falls back to the pref path).
+// FNV-1a, 32 bits: a hash that is the same on every run and every platform
+// (std::hash is neither), so a fallback name found once is found again.
+inline uint32_t picogx_fnv1a(const std::string& s) {
+  uint32_t h = 2166136261u;
+  for (const char ch : s) {
+    h ^= static_cast<uint8_t>(ch);
+    h *= 16777619u;
+  }
+  return h;
+}
+
+// The fallback when <cart dir>/saves cannot be written: <pref dir>/saves/
+// <stem>-<hash>.SAV. The pref directory is one namespace for every cartridge,
+// so the name carries a hash of where the cartridge is (`cart_file` made
+// absolute by the caller, plus the archive entry): two "game.cpr" in two
+// directories keep two saves.
 inline std::string picogx_fallback_path(const std::string& pref_dir,
-                                        const std::string& save_path) {
+                                        const std::string& cart_file,
+                                        const std::string& archive_entry = {}) {
   std::string dir = pref_dir;
   if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir += '/';
-  const size_t slash = save_path.find_last_of("/\\");
-  return dir + "saves/" +
-         (slash == std::string::npos ? save_path : save_path.substr(slash + 1));
+  const std::string& named = archive_entry.empty() ? cart_file : archive_entry;
+  char hash[9];
+  std::snprintf(
+      hash, sizeof(hash), "%08x",
+      static_cast<unsigned>(picogx_fnv1a(cart_file + '\0' + archive_entry)));
+  return dir + "saves/" + picogx_stem(named) + "-" + hash + ".SAV";
 }
