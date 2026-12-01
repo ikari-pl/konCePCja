@@ -832,6 +832,10 @@ void plt_load(void* self, const void* buf) {
         &s->win_y1, &s->win_x2, &s->win_y2, &s->char_width, &s->char_height,
         &s->char_dir_run, &s->char_dir_rise, &s->char_slant})
     *v = plt_load_coord(*v);
+  // SC refuses an empty range; one from the blob would divide by zero in
+  // txf()/tyf() on the next plotted point.
+  if (s->sc_xmax == s->sc_xmin || s->sc_ymax == s->sc_ymin)
+    s->scaling_active = 0;
   for (uint32_t i = 0; i < s->seg_count; ++i) {
     PlotSeg& g = s->segs[i];
     for (float* v :

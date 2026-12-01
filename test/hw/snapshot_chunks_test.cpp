@@ -760,25 +760,26 @@ TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
         b.load_devices(hostile(blob, record(recs, "plotter-hp7470a"), fill)));
     PlotterRegs p{};
     plotter_hp7470a_peek(b.plotter(), &p);
-    // Bit-wise: the build uses -ffast-math, where std::isfinite may fold.
-    auto finite = [](float v) {
+    // Bit-wise, read through memory: under -ffast-math a float argument is
+    // assumed finite, and a test on its bits (or std::isfinite) folds.
+    auto finite = [](const float* v) {
       uint32_t bits = 0;
-      std::memcpy(&bits, &v, sizeof(bits));
+      std::memcpy(&bits, v, sizeof(bits));
       return (bits & 0x7F800000u) != 0x7F800000u;
     };
-    for (const float v : {p.pen_x, p.pen_y}) {
-      EXPECT_TRUE(finite(v)) << v;
-      EXPECT_LE(std::abs(v), 32768.0f) << v;
+    for (const float* v : {&p.pen_x, &p.pen_y}) {
+      EXPECT_TRUE(finite(v)) << *v;
+      EXPECT_LE(std::abs(*v), 32768.0f) << *v;
     }
     const PlotSeg* segs = nullptr;
     const size_t n = plotter_hp7470a_segments(b.plotter(), &segs);
     ASSERT_GT(n, 0u);
     for (size_t i = 0; i < n; ++i)
-      for (const float v :
-           {segs[i].x1, segs[i].y1, segs[i].x2, segs[i].y2, segs[i].radius,
-            segs[i].start_angle, segs[i].sweep_angle}) {
+      for (const float* v :
+           {&segs[i].x1, &segs[i].y1, &segs[i].x2, &segs[i].y2, &segs[i].radius,
+            &segs[i].start_angle, &segs[i].sweep_angle}) {
         ASSERT_TRUE(finite(v)) << "segment " << i;
-        ASSERT_LE(std::abs(v), 32768.0f) << "segment " << i;
+        ASSERT_LE(std::abs(*v), 32768.0f) << "segment " << i;
       }
     EXPECT_GE(segs[0].radius, 0.0f);
   }
