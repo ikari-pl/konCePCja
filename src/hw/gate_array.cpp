@@ -8,6 +8,7 @@
 #include <new>
 
 #include "asic.h"  // Plus PRI deference (asic_vid_pri_active)
+#include "state_load.h"
 #include "video.h"  // vid_byte_addr — the GA owns the MA/RA → RAM address shuffle
 
 namespace {
@@ -161,6 +162,16 @@ void ga_load(void* self, const void* buf) {
   const Device* keep = g->asic;  // board wiring survives a state load
   std::memcpy(self, b + 1, sizeof(ga_state));
   g->asic = keep;
+  // The blob can come from a file (the .SNA KCDV chunk): pen indexes ink[]
+  // on the next ink write, so keep it (and the 2-bit/5-bit registers) in
+  // range.
+  if (g->pen > 16) g->pen = 0;
+  g->mode &= 3;
+  g->req_mode &= 3;
+  for (uint8_t& i : g->ink) i &= 0x1F;
+  hw_load::norm_bool(g->hsync_prev);
+  hw_load::norm_bool(g->vsync_prev);
+  hw_load::norm_bool(g->irq_line);
 }
 
 }  // namespace

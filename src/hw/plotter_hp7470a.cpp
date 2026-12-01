@@ -33,6 +33,9 @@ namespace {
 constexpr float PLT_MAX_X = 10365.0f;
 constexpr float PLT_MAX_Y = 7962.0f;
 constexpr float PLT_UNITS_PER_MM = 40.0f;
+// HP-GL coordinates are 16-bit signed integers (HP 7470A manual, ch. 2).
+constexpr float PLT_COORD_MIN = -32768.0f;
+constexpr float PLT_COORD_MAX = 32767.0f;
 
 constexpr uint32_t PLOTTER_MAX_SEGS = 16384;
 constexpr uint16_t INBUF_SIZE = 255;
@@ -791,9 +794,55 @@ void plt_save(const void* self, void* buf) {
   b[0] = 1;
   std::memcpy(b + 1, self, sizeof(plotter_state));
 }
+// A float from a state blob: finite, and within the HP-GL integer range.
+// The exponent is tested bit-wise: under -ffast-math the compiler may assume
+// std::isfinite() is always true.
+float plt_load_coord(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  if ((bits & 0x7F800000u) == 0x7F800000u) return 0.0f;  // NaN or infinity
+  return std::clamp(v, PLT_COORD_MIN, PLT_COORD_MAX);
+}
+
 void plt_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, sizeof(plotter_state));
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, sizeof(plotter_state));
+  plotter_state* s = static_cast<plotter_state*>(self);
+  // The host re-applies the DIP-fixed divisor every frame; until then a 0
+  // from the file would mean a zero bit time.
+  s->divisor = std::max<uint16_t>(s->divisor, 1);
+  // The blob can come from a file (the .SNA KCDV chunk): ring heads, counts
+  // and lengths back inside their buffers.
+  s->in_head %= INBUF_SIZE;
+  s->in_count = std::min(s->in_count, INBUF_SIZE);
+  s->resp_head %= RESP_SIZE;
+  s->resp_count = std::min(s->resp_count, RESP_SIZE);
+  s->qlen = std::min<uint8_t>(s->qlen, sizeof(s->qbuf));
+  s->cmd_len = std::min<uint16_t>(s->cmd_len, CMDBUF_SIZE - 1);
+  s->label_len = std::min<uint16_t>(s->label_len, CMDBUF_SIZE - 1);
+  s->seg_count = std::min<uint32_t>(s->seg_count, PLOTTER_MAX_SEGS);
+  if (s->selected_pen < 0 || s->selected_pen > 2) s->selected_pen = 0;
+  if (s->rx_bits > 8 || s->rx_phase > 3) s->rx_phase = s->rx_bits = 0;
+  // Coordinates, scales and angles: a NaN or infinity becomes 0, and every
+  // value stays inside the HP-GL integer range the plotter accepts.
+  for (float* v :
+       {&s->pen_x, &s->pen_y, &s->p1_x, &s->p1_y, &s->p2_x, &s->p2_y,
+        &s->sc_xmin, &s->sc_xmax, &s->sc_ymin, &s->sc_ymax, &s->win_x1,
+        &s->win_y1, &s->win_x2, &s->win_y2, &s->char_width, &s->char_height,
+        &s->char_dir_run, &s->char_dir_rise, &s->char_slant})
+    *v = plt_load_coord(*v);
+  // SC refuses an empty range; one from the blob would divide by zero in
+  // txf()/tyf() on the next plotted point.
+  if (s->sc_xmax == s->sc_xmin || s->sc_ymax == s->sc_ymin)
+    s->scaling_active = 0;
+  for (uint32_t i = 0; i < s->seg_count; ++i) {
+    PlotSeg& g = s->segs[i];
+    for (float* v :
+         {&g.x1, &g.y1, &g.x2, &g.y2, &g.start_angle, &g.sweep_angle})
+      *v = plt_load_coord(*v);
+    g.radius = std::max(plt_load_coord(g.radius), 0.0f);
+  }
 }
 
 }  // namespace

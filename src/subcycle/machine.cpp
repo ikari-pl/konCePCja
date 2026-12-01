@@ -16,6 +16,7 @@
 #include "hw/memory.h"
 #include "hw/ppi.h"
 #include "hw/psg.h"
+#include "hw/state_load.h"
 #include "hw/video.h"
 #include "hw/z80.h"
 
@@ -219,18 +220,29 @@ void Machine::set_tape_line(bool level) {
 
 void Machine::set_crtc_type(uint8_t type) { crtc_set_type(&cdev_, type); }
 
-// The device-state blob (Machine::save_devices; the .SNA KCDV chunk). All
-// integers little-endian:
-//   "KBRD"  u16 format version  u16 device count
+// The device-state blob (Machine::save_devices; the .SNA KCDV chunk):
+//   "KBRD"  u16 format version  u16 device count  u8 host byte order
 //   per device, in board order: u8 name length, the name (Device::name),
 //     u64 state size, the device's own state blob
 //   the committed Bus (sizeof(Bus) bytes), u64 master cycles
-// load_devices accepts a blob only when its device table (count, names,
-// sizes) is exactly this board's; it then hands each device its own blob.
+// The framing integers (version, count, sizes, master cycles) are
+// little-endian. The device blobs and the Bus are the host's own memory
+// layout (memcpy), so the byte-order byte (1 = little-, 2 = big-endian)
+// must match this host's. load_devices accepts a blob only when that byte
+// and its device table (count, names, sizes) are exactly this board's; it
+// then hands each device its own blob, and each device's load() keeps the
+// values it takes in range (the table proves the layout, not the values).
 namespace {
 
 constexpr uint8_t kDevBlobMagic[4] = {'K', 'B', 'R', 'D'};
-constexpr uint16_t kDevBlobVersion = 1;
+constexpr uint16_t kDevBlobVersion = 2;  // 2: + the host byte-order byte
+
+uint8_t host_byte_order() {
+  const uint16_t probe = 1;
+  uint8_t first = 0;
+  std::memcpy(&first, &probe, 1);
+  return first == 1 ? 1 : 2;
+}
 
 void put_le(std::vector<uint8_t>& out, uint64_t v, int bytes) {
   for (int i = 0; i < bytes; ++i)
@@ -250,7 +262,7 @@ size_t name_len(const Device& dev) {
 }  // namespace
 
 size_t Machine::devices_blob_size() const {
-  size_t total = sizeof(kDevBlobMagic) + 2 + 2;
+  size_t total = sizeof(kDevBlobMagic) + 2 + 2 + 1;
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
     total += 1 + name_len(dev) + 8 + dev.state_size(dev.self);
@@ -264,6 +276,7 @@ std::vector<uint8_t> Machine::save_devices() const {
   blob.insert(blob.end(), kDevBlobMagic, kDevBlobMagic + sizeof(kDevBlobMagic));
   put_le(blob, kDevBlobVersion, 2);
   put_le(blob, static_cast<uint64_t>(board_.count), 2);
+  blob.push_back(host_byte_order());
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
     const size_t len = name_len(dev);
@@ -291,7 +304,7 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
   // leaves the machine exactly as it was.
   const size_t size = blob.size();
   const uint8_t* p = blob.data();
-  if (size < sizeof(kDevBlobMagic) + 4 ||
+  if (size < sizeof(kDevBlobMagic) + 5 ||
       std::memcmp(p, kDevBlobMagic, sizeof(kDevBlobMagic)) != 0)
     return refuse("not a device-state blob");
   if (get_le(p + 4, 2) != kDevBlobVersion)
@@ -300,7 +313,11 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
   if (get_le(p + 6, 2) != static_cast<uint64_t>(board_.count))
     return refuse("holds " + std::to_string(get_le(p + 6, 2)) +
                   " devices, the board has " + std::to_string(board_.count));
-  size_t at = 8;
+  if (p[8] != host_byte_order())
+    return refuse(p[8] == 1 || p[8] == 2
+                      ? "saved on a host of the other byte order"
+                      : "unknown byte order");
+  size_t at = 9;
   std::vector<size_t> state_at(static_cast<size_t>(board_.count));
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
@@ -328,6 +345,7 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
     dev.load(dev.self, p + state_at[static_cast<size_t>(i)]);
   }
   std::memcpy(&board_.bus, p + at, sizeof(Bus));
+  hw_load::norm_bus(board_.bus);  // file bytes: every line 0/1
   board_.master_cycles = get_le(p + at + sizeof(Bus), 8);
   return true;
 }

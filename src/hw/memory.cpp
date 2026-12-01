@@ -354,7 +354,18 @@ void mem_load(void* self, const void* buf) {
   size_t blob_exp_len = 0;
   std::memcpy(&blob_exp_len, b + 1 + offsetof(mem_state, expansion_len),
               sizeof(size_t));
-  std::memcpy(self, b + 1, sizeof(mem_state));
+  // The firmware (lower_rom/upper_rom) is configuration, not machine state:
+  // keep the live images, so a snapshot cannot install its own OS or BASIC
+  // (a KCDV from another firmware, or a crafted one, would otherwise persist
+  // across every reset).
+  static_assert(offsetof(mem_state, upper_rom) ==
+                offsetof(mem_state, lower_rom) + sizeof(mem_state::lower_rom));
+  constexpr size_t kRomsAt = offsetof(mem_state, lower_rom);
+  constexpr size_t kAfterRoms =
+      offsetof(mem_state, upper_rom) + sizeof(mem_state::upper_rom);
+  std::memcpy(self, b + 1, kRomsAt);
+  std::memcpy(static_cast<uint8_t*>(self) + kAfterRoms, b + 1 + kAfterRoms,
+              sizeof(mem_state) - kAfterRoms);
   m->expansion = exp;
   m->expansion_len = exp_len;
   m->cart = cart;

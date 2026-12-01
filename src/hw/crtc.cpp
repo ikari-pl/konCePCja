@@ -15,6 +15,7 @@
 #include <new>
 
 #include "asic.h"
+#include "state_load.h"
 
 namespace {
 
@@ -379,8 +380,25 @@ void crtc_load(void* self, const void* buf) {
   // serialized pointer value is meaningless in a fresh process.
   crtc_state* c = self_of(self);
   const Device* keep = c->asic;
+  // The 6845 variant is a strap the host sets when it builds the board (or
+  // from Settings / IPC), and a reset keeps it: a blob from another machine,
+  // or a crafted one, must not swap the chip for the rest of the session.
+  const uint8_t type = c->type;
   std::memcpy(self, b + 1, sizeof(crtc_state));
   c->asic = keep;
+  c->type = type;
+  // The blob can come from a file (the .SNA KCDV chunk): the counters back to
+  // their hardware widths, the flags to 0/1.
+  c->reg_select &= 0x1F;
+  c->ra &= 0x1F;
+  c->vcc &= 0x7F;
+  hw_load::norm_bool(c->in_hsync);
+  hw_load::norm_bool(c->in_vsync);
+  hw_load::norm_bool(c->in_vta);
+  hw_load::norm_bool(c->r7match);
+  hw_load::norm_bool(c->dispen);
+  hw_load::norm_bool(c->lpen_prev);
+  hw_load::norm_bool(c->plus_split);
 }
 
 }  // namespace

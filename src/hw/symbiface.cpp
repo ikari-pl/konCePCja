@@ -10,6 +10,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 constexpr uint8_t kSrDrdy = 0x40;
@@ -404,6 +406,8 @@ void sf2_load(void* self, const void* buf) {
   if (f->active_drive > 1) f->active_drive = 0;
   if (f->fifo_head >= kFifoSize || f->fifo_tail >= kFifoSize)
     f->fifo_head = f->fifo_tail = 0;
+  for (ide_drive& d : f->ide) d.buf_pos = std::min<uint16_t>(d.buf_pos, 512);
+  hw_load::norm_bool(f->access_prev);
 }
 
 }  // namespace

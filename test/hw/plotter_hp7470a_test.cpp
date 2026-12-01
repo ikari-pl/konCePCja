@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>  // std::memcmp — libstdc++ does not provide it transitively
 #include <string>
@@ -363,6 +364,59 @@ TEST(PlotterHp7470a, SnapshotMidPlotResumesIdentically) {
   const size_t nb = plotter_hp7470a_segments(&b.dev, &sb);
   ASSERT_EQ(na, nb);
   EXPECT_EQ(std::memcmp(sa, sb, na * sizeof(PlotSeg)), 0);
+}
+
+// A state blob with scaling on over an empty SC range (xmin == xmax, as two
+// NaNs become after load's sanitising) must not divide by zero on the next
+// plotted point: load turns scaling off, the way SC itself refuses that range.
+TEST(PlotterHp7470a, LoadedDegenerateScalingPlotsFiniteCoordinates) {
+  PlotterRig a;
+  make_plotter_rig(a);
+  feed_paced(a, "IN;SP1;SC1111,2222,3333,4444;");
+  std::vector<uint8_t> blob(a.dev.state_size(a.dev.self));
+  a.dev.save(a.dev.self, blob.data());
+  const float sc[4] = {1111, 2222, 3333, 4444};
+  const auto at = std::search(
+      blob.begin(), blob.end(), reinterpret_cast<const uint8_t*>(sc),
+      reinterpret_cast<const uint8_t*>(sc) + sizeof(sc));
+  ASSERT_NE(at, blob.end()) << "SC range not found in the blob";
+  const size_t off = static_cast<size_t>(at - blob.begin());
+
+  // Read through memory, bit-wise: under -ffast-math a float argument is
+  // assumed finite, and a test on its bits folds to "finite".
+  auto finite = [](const float* v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, v, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+  };
+  const uint32_t nan_bits = 0x7FC00000u;
+  for (const bool nan : {false, true}) {
+    SCOPED_TRACE(nan ? "NaN range" : "equal range");
+    std::vector<uint8_t> bad = blob;
+    // Make xmax == xmin and ymax == ymin.
+    for (const size_t k : {size_t{0}, size_t{2}}) {
+      if (nan) {
+        std::memcpy(&bad[off + (4 * k)], &nan_bits, 4);
+        std::memcpy(&bad[off + (4 * k) + 4], &nan_bits, 4);
+      } else {
+        std::memcpy(&bad[off + (4 * k) + 4], &bad[off + (4 * k)], 4);
+      }
+    }
+    PlotterRig b;
+    make_plotter_rig(b);
+    b.dev.load(b.dev.self, bad.data());
+    feed_paced(b, "PA0,0;PD;PA100,100;PU;");
+    const PlotSeg* segs = nullptr;
+    const size_t n = plotter_hp7470a_segments(&b.dev, &segs);
+    ASSERT_GT(n, 0u);
+    for (size_t i = 0; i < n; ++i)
+      for (const float* v :
+           {&segs[i].x1, &segs[i].y1, &segs[i].x2, &segs[i].y2})
+        EXPECT_TRUE(finite(v)) << "segment " << i << ": " << *v;
+    PlotterRegs regs{};
+    plotter_hp7470a_peek(&b.dev, &regs);
+    EXPECT_TRUE(finite(&regs.pen_x) && finite(&regs.pen_y));
+  }
 }
 
 // ── page management ──────────────────────────────────────────────────────

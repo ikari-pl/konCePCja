@@ -16,6 +16,7 @@
 #include <new>
 
 #include "flux.h"  // Stage 3: per-track, per-revolution flux decode
+#include "state_load.h"
 
 namespace {
 
@@ -1231,11 +1232,33 @@ void fdc_load(void* self, const void* buf) {
   const bool bad_cmd = f->cmd_len > sizeof(f->cmd) ||
                        f->cmd_count >= sizeof(f->cmd) ||
                        (f->cmd_count != 0 && f->cmd_count >= f->cmd_len);
-  const bool bad_format = f->phase == PH_EXEC && f->cmd[C_CODE] == 0x0D &&
-                          (f->cmd[3] == 0 || f->cmd[3] > kMaxSectors ||
-                           f->fmt_pos >= f->cmd[3] * 4);
   if (f->fmt_pos >= sizeof(f->fmt_ids)) f->fmt_pos = 0;
-  if (bad_cmd || bad_format || f->phase > PH_BUSY) enter_cmd(f);
+  hw_load::norm_bool(f->dir_to_cpu);
+  // A write or FORMAT under way when the blob was taken would land on the
+  // disc inserted NOW, at offsets the file chose (data_pos, trk_begin/end,
+  // wr_st2_off): the medium is not part of the blob. Abort it instead.
+  // data_write() writes whenever the execution phase runs CPU-to-FDC, so the
+  // direction decides as well as the opcode: a file can pair a read opcode
+  // with dir_to_cpu = 0, in EXEC or in a P_DATA_START that enters EXEC.
+  const uint8_t op = f->cmd[C_CODE] & 0x1F;
+  const bool to_fdc =
+      !f->dir_to_cpu && (f->phase == PH_EXEC ||
+                         (f->phase == PH_BUSY && f->pending == P_DATA_START));
+  const bool writing =
+      to_fdc ||
+      ((f->phase == PH_EXEC || f->phase == PH_BUSY) &&
+       (op == 0x05 || op == 0x09 || op == 0x0D || f->pending == P_FORMAT_DONE));
+  if (bad_cmd || writing || f->phase > PH_BUSY) {
+    enter_cmd(f);
+    f->pending = P_NONE;
+  }
+  if (f->pending > P_FORMAT_DONE) f->pending = P_NONE;
+  if (f->motor_st > M_READY) f->motor_st = M_OFF;
+  hw_load::norm_bool(f->motor);
+  hw_load::norm_bool(f->access_prev);
+  hw_load::norm_bools(f->seek_done);
+  hw_load::norm_bools(f->status_changed);
+  hw_load::norm_bools(f->seeking);
 }
 
 }  // namespace

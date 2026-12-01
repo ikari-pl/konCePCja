@@ -545,6 +545,110 @@ TEST(AsicAck, ResetRestoresTheKeepStatusDefault) {
   EXPECT_TRUE(r.dma_int0()) << "after reset IVR bit 0 is 1 again: status kept";
 }
 
+// A DMA interrupt pending at reset does not survive it (MAME machine_reset:
+// dma_status = 0): with IVR bit 0 = 1 the acknowledge never clears it, so a
+// surviving one would hold the firmware in an endless interrupt after F5. The
+// reset stops the channel too, so it raises no new INT on the following lines.
+TEST(AsicAck, ResetClearsPendingDmaInterruptAndStopsChannels) {
+  for (const bool fast : {false, true}) {
+    SCOPED_TRACE(fast ? "fast" : "per-cycle");
+    DmaRig r;
+    // A channel that stays enabled and keeps raising INT:
+    // REPEAT 4095 / INT / PAUSE 2 / LOOP.
+    r.put16(0x8000, 0x2FFF);
+    r.put16(0x8002, 0x4010);
+    r.put16(0x8004, 0x1002);
+    r.put16(0x8006, 0x4001);
+    pgwrite(&r.board, 0x6805, 0x31);  // IVR bit 0 = 1: the ack keeps status
+    r.start_ch0(0x8000);
+    r.run(300);
+    ASSERT_TRUE(r.dma_int0());
+    ASSERT_EQ(pgread(&r.board, 0x6C0F) & 0x41, 0x41) << "enabled, INT raised";
+    EXPECT_EQ(r.ack_on(fast), 0x34);
+    ASSERT_TRUE(r.dma_int0()) << "keep-status: the ack left it pending";
+
+    board_reset(&r.board);
+    EXPECT_EQ(asic_irq_asserted(&r.adev), 0) << "the reset dropped the request";
+    EXPECT_FALSE(r.dma_int0());
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F), 0) << "DCSR reads 0";
+    EXPECT_EQ(asic_dma_active(&r.adev), 0) << "no channel left enabled";
+    EXPECT_FALSE(r.irq_on(fast));
+
+    r.run(50 * 64);  // fifty more scanlines
+    EXPECT_FALSE(r.dma_int0()) << "no new DMA INT after the reset";
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F), 0);
+    EXPECT_FALSE(r.irq_on(fast));
+  }
+}
+
+// Channels 1 and 2: their vectors ((int_vector & 0xF8) | 2 and | 0), the
+// ch2 > ch1 > ch0 order when several are pending, and that a DCSR write of
+// 0x20 / 0x10 clears only channel 1's / channel 2's status.
+TEST(AsicAck, Channels1And2VectorsOrderAndDcsrClear) {
+  auto int_of = [](DmaRig& r, int c) {
+    uint8_t irq = 0;
+    asic_dma_debug(&r.adev, c, nullptr, nullptr, nullptr, nullptr, &irq);
+    return irq != 0;
+  };
+  // INT+STOP lists at distinct sources, all three channels enabled.
+  auto raise_all = [](DmaRig& r, uint8_t ivr) {
+    r.put16(0x8000, kIntStop);
+    r.put16(0x8100, kIntStop);
+    r.put16(0x8200, kIntStop);
+    pgwrite(&r.board, 0x6805, ivr);
+    for (int c = 0; c < 3; ++c) {
+      const auto base = static_cast<uint16_t>(0x6C00 + c * 4);
+      pgwrite(&r.board, base, 0x00);
+      pgwrite(&r.board, base + 1, static_cast<uint8_t>(0x80 + c));
+      pgwrite(&r.board, base + 2, 0x00);
+    }
+    pgwrite(&r.board, 0x6C0F, 0x07);
+    r.run(600);
+  };
+  // A fresh acknowledge cycle (the previous one ended first).
+  auto next_ack = [](DmaRig& r, bool fast) {
+    r.board.bus = bus_resting();
+    board_tick(&r.board);
+    return r.ack_on(fast);
+  };
+
+  for (const bool fast : {false, true}) {
+    SCOPED_TRACE(fast ? "fast" : "per-cycle");
+    {
+      DmaRig r;  // IVR bit 0 = 0: each ack clears the source it served
+      raise_all(r, 0x30);
+      ASSERT_TRUE(int_of(r, 0) && int_of(r, 1) && int_of(r, 2));
+      EXPECT_EQ(pgread(&r.board, 0x6C0F) & 0x70, 0x70) << "DCSR bits 6-4";
+      EXPECT_EQ(next_ack(r, fast), 0x30) << "channel 2 first: | 0";
+      EXPECT_FALSE(int_of(r, 2));
+      EXPECT_TRUE(int_of(r, 1) && int_of(r, 0));
+      EXPECT_EQ(next_ack(r, fast), 0x32) << "then channel 1: | 2";
+      EXPECT_FALSE(int_of(r, 1));
+      EXPECT_TRUE(int_of(r, 0));
+      EXPECT_EQ(next_ack(r, fast), 0x34) << "then channel 0: | 4";
+      EXPECT_FALSE(int_of(r, 0));
+      EXPECT_FALSE(r.irq_on(fast));
+    }
+    {
+      DmaRig r;  // IVR bit 0 = 1: only the DCSR write clears a status
+      raise_all(r, 0x31);
+      ASSERT_TRUE(int_of(r, 0) && int_of(r, 1) && int_of(r, 2));
+      pgwrite(&r.board, 0x6C0F, 0x20);  // write 1 to bit 5: channel 1
+      EXPECT_TRUE(int_of(r, 2));
+      EXPECT_FALSE(int_of(r, 1)) << "0x20 clears channel 1 only";
+      EXPECT_TRUE(int_of(r, 0));
+      EXPECT_EQ(pgread(&r.board, 0x6C0F) & 0x70, 0x50);
+      EXPECT_EQ(next_ack(r, fast), 0x30) << "channel 2 still served first";
+      pgwrite(&r.board, 0x6C0F, 0x10);  // write 1 to bit 4: channel 2
+      EXPECT_FALSE(int_of(r, 2)) << "0x10 clears channel 2 only";
+      EXPECT_TRUE(int_of(r, 0));
+      EXPECT_EQ(pgread(&r.board, 0x6C0F) & 0x70, 0x40);
+      EXPECT_EQ(next_ack(r, fast), 0x34) << "channel 0 is all that is left";
+      EXPECT_TRUE(r.irq_on(fast)) << "keep-status: channel 0 still requests";
+    }
+  }
+}
+
 // Raster and DMA pending together: the raster is served first (vector | 6,
 // DCSR bit 7 set), the DMA on the next ack (| 4, DCSR bit 7 reset).
 TEST(AsicAck, RasterFirstThenDmaOnTheNextAck) {

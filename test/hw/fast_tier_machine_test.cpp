@@ -238,7 +238,7 @@ TEST(FastTierMachine, ResetUnderFastDoesNotRunAway) {
       << "machine did not recover to normal framing after reset";
 }
 
-// A kept Plus DMA interrupt cleared by a register-page write (PR #170 round 2).
+// A kept Plus DMA interrupt cleared by a register-page write.
 // With IVR bit 0 = 1 (the power-up value) the acknowledge leaves a DMA
 // interrupt asserted until the program writes 1 to its DCSR bit through the
 // register page. The Fast tier caches the INT poll up to a horizon; a page

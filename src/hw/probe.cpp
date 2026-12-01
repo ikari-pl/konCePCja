@@ -2,10 +2,12 @@
 
 #include "probe.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 
 #include "buses.h"
+#include "state_load.h"
 
 namespace {
 
@@ -167,6 +169,16 @@ void probe_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 1) return;
   std::memcpy(self, b + 1, sizeof(probe_state));
+  // The blob can come from a file (the .SNA KCDV chunk): the counts bound
+  // loops over their tables, and a hit latched in the file is not a stop
+  // this session's debugger asked for — drop it.
+  probe_state* p = self_of(self);
+  p->exec_count = std::min<uint8_t>(p->exec_count, kMaxExec);
+  p->watch_count = std::min<uint8_t>(p->watch_count, kMaxWatch);
+  p->io_count = std::min<uint8_t>(p->io_count, kMaxIo);
+  p->tap_count = std::min<uint8_t>(p->tap_count, 4);
+  p->hit = ProbeHit{};
+  p->tap_hit = 0;
 }
 
 }  // namespace

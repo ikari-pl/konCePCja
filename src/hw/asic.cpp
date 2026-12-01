@@ -10,6 +10,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 // The 17-byte unlock knock, written to the CRTC register-select port
@@ -697,9 +699,21 @@ void asic_dev_reset(void* self) {
   a->lockpos = 0;
   a->knock_prev = false;
   a->pgwr_prev = false;
-  // The DMA engine returns to idle; the channel registers persist (soldered-in,
-  // like the register page).
+  // The DMA engine returns to idle and every channel stops: the reset clears
+  // the channel enables, their interrupt status and any PAUSE in progress
+  // (MAME machine_reset: dma_status = 0), so a DMA interrupt pending at reset
+  // cannot outlive it - with IVR bit 0 back at 1 the acknowledge would not
+  // clear it, and the firmware would sit in an endless interrupt. The channel
+  // address and prescaler registers persist (soldered-in, like the register
+  // page) - a project choice; MAME zeroes them too. They only matter once
+  // software enables a channel again.
   a->dma_phase = DMA_IDLE;
+  for (int c = 0; c < 3; ++c) {
+    a->dma_enabled[c] = 0;
+    a->dma_int[c] = 0;
+    a->dma_pause_ticks[c] = 0;
+    a->dma_tick_cycles[c] = 0;
+  }
   a->dma_hsync_prev = false;
   a->pri_prev_line = 0xFFFF;
   a->pri_pending = false;
@@ -708,6 +722,7 @@ void asic_dev_reset(void* self) {
   a->ack_vector = 0xFF;
   a->dma_keep_status = 1;  // IVR bit 0 powers up 1 (MAME machine_reset)
   a->ppi_c_psg = 0;        // the PPI's reset clears its output ports
+  a->page[0x2C0F] = dcsr_compose(a);  // DCSR reads 0: no channel, no INT
 }
 
 size_t asic_dev_state_size(const void* /*unused*/) {
@@ -770,6 +785,22 @@ void asic_load(void* self, const void* buf) {
   if (a->dma_cur == 3 && a->dma_phase > DMA_WAIT_BUSAK)
     a->dma_phase = DMA_IDLE;  // the phases past the grant index dma_cur
   if (a->classic_pen > 16) a->classic_pen = 0;
+  // Sprite pixels are 4-bit palette indices (16 + pixel) and magnifications
+  // are 0/1/2/4, exactly as the register-page writes decode them.
+  for (auto& sprite : a->sprite_px)
+    for (auto& column : sprite)
+      for (uint8_t& px : column) px &= 0x0F;
+  for (int i = 0; i < 16; ++i) {
+    if (a->sprite_mx[i] != 4) a->sprite_mx[i] = decode_mag(a->sprite_mx[i]);
+    if (a->sprite_my[i] != 4) a->sprite_my[i] = decode_mag(a->sprite_my[i]);
+  }
+  a->dma_psg_r &= 0x0F;
+  a->cpu_psg_reg &= 0x0F;
+  hw_load::norm_bool(a->knock_prev);
+  hw_load::norm_bool(a->pgwr_prev);
+  hw_load::norm_bool(a->dma_hsync_prev);
+  hw_load::norm_bool(a->dma_fired_this_line);
+  hw_load::norm_bool(a->pri_pending);
   // Any load moves the snapshot inputs out from under a cached generation —
   // re-key past every generation this process has seen.
   a->vid_gen = live_gen + 1;
