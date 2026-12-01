@@ -135,7 +135,8 @@ void snoop_psg_select(asic_state* a, uint16_t port, uint8_t val) {
     a->ppi_c_psg = val & 0xC0;
   } else if (sel == 3) {
     if (val & 0x80) {
-      a->ppi_c_psg = 0;                  // a mode set clears the output ports
+      a->ppi_a = 0;  // a mode set clears every output latch, port A too
+      a->ppi_c_psg = 0;
     } else if (((val >> 1) & 7) >= 6) {  // bit set/reset of port C bit 6/7
       const uint8_t bit = static_cast<uint8_t>(1u << ((val >> 1) & 7));
       a->ppi_c_psg = (val & 1) ? (a->ppi_c_psg | bit)
