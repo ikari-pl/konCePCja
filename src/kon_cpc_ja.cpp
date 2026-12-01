@@ -336,9 +336,10 @@ uint64_t lastFrameStart =
 }  // namespace
 
 namespace {
+// set_osd_message() is called from any thread (a reset over the text IPC
+// sets "Machine reset"); the render thread draws the text (beads-um90).
+std::mutex osd_mutex;
 dword osd_timing;
-}  // namespace
-namespace {
 std::string osd_message;
 }  // namespace
 
@@ -417,8 +418,11 @@ dword freq_table[MAX_FREQ_ENTRIES] = {11025, 22050, 44100, 48000, 96000};
 #include "font.h"
 
 void set_osd_message(const std::string& message, uint32_t for_milliseconds) {
-  osd_timing = host_ticks_ms() + for_milliseconds;
-  osd_message = " " + message;
+  {
+    std::scoped_lock const lock(osd_mutex);
+    osd_timing = host_ticks_ms() + for_milliseconds;
+    osd_message = " " + message;
+  }
   // Unify feedback channels (beads-49l): in GUI mode also surface the message
   // as a toast, so the same action gives consistent feedback whether it was
   // triggered by a shortcut/menu (this OSD path) or a file dialog (which
@@ -5138,13 +5142,18 @@ bool render_one_frame() {
   s_last_present = present_now;
   // Copy the latest published frame into the surface the flip reads.
   video_ring_present();
-  // OSD text — render thread owns osd_message/osd_timing, no race.
-  // Write onto the presented frame (video_render_surface()), not the
-  // Z80's live write buffer.
-  if (host_ticks_ms() < osd_timing) {
+  // OSD text, copied under its lock: any thread may set it. Write onto the
+  // presented frame (video_render_surface()), not the Z80's live write
+  // buffer.
+  std::string osd_text;
+  {
+    std::scoped_lock const lock(osd_mutex);
+    if (host_ticks_ms() < osd_timing) osd_text = osd_message;
+  }
+  if (!osd_text.empty()) {
     print(
         static_cast<byte*>(video_render_surface()->pixels) + CPC.scr_line_offs,
-        osd_message.c_str(), true);
+        osd_text.c_str(), true);
   }
   uint64_t const displayStart = host_perf_counter();
   video_display();  // Phase A: texture upload + ImGui render (~3ms)
