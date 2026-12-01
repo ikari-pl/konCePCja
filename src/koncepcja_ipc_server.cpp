@@ -62,6 +62,7 @@
 #include "koncepcja.h"
 #include "m4board.h"
 #include "m4board_http.h"
+#include "main_thread_request.h"
 #include "net_socket.h"
 #include "phazer_type.h"
 #include "plotter.h"
@@ -372,32 +373,17 @@ namespace {
 // Both go away by doing the rebuild where every other caller already does it:
 // the main thread, drained once per frame by ipc_drain_input(). The requesting
 // connection blocks until the main loop reports the result, so `config apply`
-// stays synchronous from the client's point of view.
-struct IpcRebuildPending {
-  std::mutex mutex;
-  std::condition_variable cv;
-  bool requested{false};
-  bool done{false};
-  int result{0};
-};
-IpcRebuildPending g_rebuild_pending;
+// stays synchronous from the client's point of view. The result is
+// koncpc_rebuild_machine()'s error code.
+MainThreadRequest<int> g_rebuild_request;
 
 // `config save` staging. The save swaps CPC.printer / CPC.scr_window for the
 // captured intent, reads the MRU lists and asks SDL for the window geometry —
 // all main-thread state a menu toggle or a file open changes under it. So,
 // like `config apply`, the socket thread only asks; ipc_drain_config_save()
 // runs the save on the main thread (no pause lease: nothing here touches the
-// board). Numbered requests: one save answers every request made before it
-// started, and a late result never answers a newer request.
-struct IpcConfigSavePending {
-  std::mutex mutex;
-  std::condition_variable cv;
-  uint64_t requested{0};  // the last request number handed out
-  uint64_t claimed{0};    // the last request a drain started on
-  uint64_t done{0};       // the last request a finished save covered
-  bool ok{false};         // that save's result
-};
-IpcConfigSavePending g_config_save_pending;
+// board). The result is whether the save succeeded.
+MainThreadRequest<bool> g_config_save_request;
 
 // The thread ipc_drain_input() runs on (the main thread), recorded by every
 // drain. A request/wait command issued on that thread would wait on a drain
@@ -408,9 +394,19 @@ std::atomic<std::thread::id> g_ipc_drain_thread{};
 // frame runner, mid-frame: the Z80 thread in the GUI build (the render loop
 // waits for the frame it has not finished, so it never reaches the drain),
 // the main thread itself under -H. A command that waits for
-// ipc_drain_input() (`config save`, `config apply`) must refuse there
-// instead of freezing the machine for its whole timeout.
+// ipc_drain_input() (`config save`, `config apply`, `profile load`) must
+// refuse there instead of freezing the machine for its whole timeout, through
+// refuse_event_command().
 thread_local bool t_in_event_command = false;
+
+// The refusal of a command that may not run as an `event` command. Nobody
+// reads an event command's reply, so it is logged here as well.
+std::string refuse_event_command(const std::string& line) {
+  std::string reply = "ERR 409 not-from-event\n";
+  fprintf(stderr, "IPC event command '%s' refused: %s", line.c_str(),
+          reply.c_str());
+  return reply;
+}
 
 // Model staged by `config set model`, committed into CPC.model only by the
 // rebuild itself. Writing CPC.model directly made "(apply required)" a lie:
@@ -583,46 +579,28 @@ std::chrono::milliseconds ipc_wait_vbl_default_timeout(int count) {
 // Called from ipc_drain_input(), which every main-loop flavour (GUI render
 // path, emulation loop, headless loop) already ticks once per frame.
 static void ipc_drain_rebuild() {
-  std::unique_lock<std::mutex> lock(g_rebuild_pending.mutex);
-  if (!g_rebuild_pending.requested) return;
-  g_rebuild_pending.requested = false;
-  lock.unlock();
-  // Commit the staged model only for this attempt. On failure, restore both
-  // CPC.model and g_pending_model so `config get model` still shows
-  // pending=<n> and a bare `config apply` retries the same change.
-  const int staged = g_pending_model.exchange(-1);
-  const unsigned int previous_model = CPC.model;
-  if (staged >= 0) CPC.model = static_cast<unsigned int>(staged);
-  const int err = koncpc_rebuild_machine();  // main thread: same as the GUI
-  if (err != 0 && staged >= 0) {
-    CPC.model = previous_model;
-    g_pending_model.store(staged);
-  }
-  lock.lock();
-  g_rebuild_pending.result = err;
-  g_rebuild_pending.done = true;
-  g_rebuild_pending.cv.notify_all();
+  g_rebuild_request.drain([] {
+    // Commit the staged model only for this attempt. On failure, restore both
+    // CPC.model and g_pending_model so `config get model` still shows
+    // pending=<n> and a bare `config apply` retries the same change.
+    const int staged = g_pending_model.exchange(-1);
+    const unsigned int previous_model = CPC.model;
+    if (staged >= 0) CPC.model = static_cast<unsigned int>(staged);
+    const int err = koncpc_rebuild_machine();  // main thread: same as the GUI
+    if (err != 0 && staged >= 0) {
+      CPC.model = previous_model;
+      g_pending_model.store(staged);
+    }
+    return err;
+  });
 }
 
 // Runs the save requested by `config save` on the MAIN thread. Called from
 // ipc_drain_input() once per frame, paused or not, in every main loop.
 namespace {
 void ipc_drain_config_save() {
-  uint64_t target = 0;
-  {
-    std::scoped_lock const lock(g_config_save_pending.mutex);
-    if (g_config_save_pending.claimed == g_config_save_pending.requested)
-      return;
-    target = g_config_save_pending.requested;
-    g_config_save_pending.claimed = target;
-  }
-  bool const ok = koncpc_save_configuration_preserving_intent();
-  {
-    std::scoped_lock const lock(g_config_save_pending.mutex);
-    g_config_save_pending.done = target;
-    g_config_save_pending.ok = ok;
-  }
-  g_config_save_pending.cv.notify_all();
+  g_config_save_request.drain(
+      [] { return koncpc_save_configuration_preserving_intent(); });
 }
 
 enum class IpcConfigSaveResult : uint8_t {
@@ -634,56 +612,33 @@ enum class IpcConfigSaveResult : uint8_t {
 
 // Hand a configuration save to the main thread and wait for the drain.
 IpcConfigSaveResult ipc_request_config_save_and_wait() {
-  std::unique_lock<std::mutex> lock(g_config_save_pending.mutex);
-  uint64_t const seq = ++g_config_save_pending.requested;
-  auto const finished = [seq] { return g_config_save_pending.done >= seq; };
-  if (!g_config_save_pending.cv.wait_for(lock, std::chrono::seconds(10),
-                                         finished)) {
-    if (g_config_save_pending.claimed < seq) {
-      // Never claimed: withdraw the request unless a newer one stands on it.
-      if (g_config_save_pending.requested == seq)
-        --g_config_save_pending.requested;
+  bool ok = false;
+  switch (g_config_save_request.request_and_wait(ok)) {
+    case MainThreadWait::NotDrained:
       return IpcConfigSaveResult::NotDrained;
-    }
-    if (!g_config_save_pending.cv.wait_for(lock, std::chrono::seconds(30),
-                                           finished))
+    case MainThreadWait::StillRunning:
       return IpcConfigSaveResult::StillRunning;
+    case MainThreadWait::Done:
+      break;
   }
-  return g_config_save_pending.ok ? IpcConfigSaveResult::Ok
-                                  : IpcConfigSaveResult::Failed;
+  return ok ? IpcConfigSaveResult::Ok : IpcConfigSaveResult::Failed;
 }
 }  // namespace
 
 // Hand a machine rebuild to the main thread and wait for the drain.
 // Never call koncpc_rebuild_machine() from a server thread (see
-// IpcRebuildPending).
+// g_rebuild_request).
 // NOLINTNEXTLINE(misc-use-internal-linkage): the KCPC binary server calls it
 IpcRebuildResult ipc_config_apply(int& code) {
   code = 0;
-  std::unique_lock<std::mutex> lock(g_rebuild_pending.mutex);
-  g_rebuild_pending.done = false;
-  g_rebuild_pending.requested = true;
-  if (!g_rebuild_pending.cv.wait_for(lock, std::chrono::seconds(10),
-                                     [] { return g_rebuild_pending.done; })) {
-    // The main thread clears `requested` before running the rebuild, so a
-    // slow rebuild can still finish after we time out. Prefer that result
-    // over a lying 504; only cancel when the drain never claimed the work.
-    if (g_rebuild_pending.done) {
-      // Fall through to the result below.
-    } else if (g_rebuild_pending.requested) {
-      g_rebuild_pending.requested = false;
+  switch (g_rebuild_request.request_and_wait(code)) {
+    case MainThreadWait::NotDrained:
       return IpcRebuildResult::NotDrained;
-    } else {
-      // Drain claimed it; wait a bit more for completion rather than
-      // reporting "main loop did not run" while a rebuild is in flight.
-      if (!g_rebuild_pending.cv.wait_for(lock, std::chrono::seconds(30), [] {
-            return g_rebuild_pending.done;
-          })) {
-        return IpcRebuildResult::StillRunning;
-      }
-    }
+    case MainThreadWait::StillRunning:
+      return IpcRebuildResult::StillRunning;
+    case MainThreadWait::Done:
+      break;
   }
-  code = g_rebuild_pending.result;
   // Refused before anything was torn down: same condition, same answer as
   // every other lease holder.
   if (code == ERR_Z80_NOT_IDLE) return IpcRebuildResult::NotIdle;
@@ -1705,7 +1660,8 @@ void init_command_registry() {
       "ram_size changes, rebuilds the machine on the main thread (same "
       "idle path as `config apply`) so mid-run switches cannot race the "
       "Z80 thread. Failed load/rebuild resumes the caller; "
-      "`ERR 504 rebuild-still-running` leaves the machine paused.");
+      "`ERR 504 rebuild-still-running` leaves the machine paused. Refused "
+      "as an `event` command: ERR 409 not-from-event.");
 
   register_command(
       "config", "TOOLS",
@@ -5634,6 +5590,9 @@ std::string handle_command(const std::string& line) {
       }
       if (parts[1] == "load") {
         if (parts.size() < 3) return "ERR 400 missing profile name\n";
+        // See t_in_event_command: a model/ram change waits for the same
+        // main-thread drain as `config apply`.
+        if (t_in_event_command) return refuse_event_command(line);
         // ConfigProfileManager::load() is pure state application — it writes
         // CPC.model/ram_size/etc with no idle and no rebuild. At runtime
         // that races the Z80 thread and leaves banks/ASIC/ROMs on the old
@@ -5724,7 +5683,7 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "apply") {
         // See t_in_event_command: the wait below would block the frame
         // runner on a drain it is itself holding up.
-        if (t_in_event_command) return "ERR 409 not-from-event\n";
+        if (t_in_event_command) return refuse_event_command(line);
         std::string const rebuild_err = ipc_request_rebuild_and_wait();
         if (!rebuild_err.empty()) return rebuild_err;
         return "OK\n";
@@ -5781,7 +5740,7 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "save") {
         // See t_in_event_command: waiting for the drain from the frame
         // runner would freeze the machine for the whole timeout.
-        if (t_in_event_command) return "ERR 409 not-from-event\n";
+        if (t_in_event_command) return refuse_event_command(line);
         // Persist the configuration via the autosave-on-exit write-back
         // (printer/scr_window/serial from the captured intent). The target is
         // the file this session loaded, read from the copy published for this
@@ -7064,7 +7023,7 @@ std::vector<IpcEvent> KoncepcjaIpcServer::list_events() const {
   return events;
 }
 
-void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) {
+void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) const {
   // Guard against infinite recursion (e.g. event triggers command that
   // re-triggers the same event: "event on mem=0xC000 mem write 0xC000 1")
   static thread_local int recursion_depth = 0;
@@ -7074,16 +7033,19 @@ void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) {
     return;
   }
   recursion_depth++;
-  bool const outer_in_event = t_in_event_command;
-  t_in_event_command = true;
-  std::string const reply = handle_command(cmd);
-  t_in_event_command = outer_in_event;
+  {
+    // Restored however handle_command() leaves (refusals log themselves:
+    // see refuse_event_command()).
+    struct InEventCommand {
+      bool const outer = t_in_event_command;
+      InEventCommand() { t_in_event_command = true; }
+      ~InEventCommand() { t_in_event_command = outer; }
+      InEventCommand(const InEventCommand&) = delete;
+      InEventCommand& operator=(const InEventCommand&) = delete;
+    } const in_event;
+    handle_command(cmd);
+  }
   recursion_depth--;
-  // Nobody reads an event command's reply; a command refused for running
-  // as an event would otherwise vanish without a trace.
-  if (reply.find(" not-from-event") != std::string::npos)
-    fprintf(stderr, "IPC event command '%s' refused: %s", cmd.c_str(),
-            reply.c_str());
 }
 
 // The three checks below share one shape: decide under events_mutex which

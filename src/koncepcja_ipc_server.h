@@ -118,7 +118,7 @@ class KoncepcjaIpcServer {
 
  private:
   void run();
-  void execute_event_command(const std::string& cmd);
+  void execute_event_command(const std::string& cmd) const;
 
   std::atomic<bool> running{false};
   std::atomic<int> actual_port{0};

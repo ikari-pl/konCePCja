@@ -466,10 +466,11 @@ watch addresses in total, shared with breakpoints and watchpoints.
 | `event list` | List all events with triggers and commands. |
 
 An event command runs on the frame runner, mid-frame, and its reply goes
-nowhere. `config save` and `config apply` need the main loop to run between
-frames, so as event commands they are refused with `ERR 409 not-from-event`
-(logged to stderr as `IPC event command '<cmd>' refused: …`) instead of
-freezing the machine for their whole timeout.
+nowhere. `config save`, `config apply` and `profile load` need the main loop
+to run between frames, so as event commands they are refused with
+`ERR 409 not-from-event` (logged to stderr as
+`IPC event command '<cmd>' refused: …`) instead of freezing the machine for
+their whole timeout.
 
 ### Examples
 
@@ -731,7 +732,7 @@ Save and switch between named config presets.
 |---------|-------------|
 | `profile list` | List profiles. Active profile marked with `*`. |
 | `profile current` | Show active profile name |
-| `profile load <name>` | Switch to named profile. Soft settings apply under a pause lease; when `model` or `ram_size` changes, rebuilds the machine on the main thread (same idle path as `config apply`). Load/rebuild failures restore the caller's run state, except `ERR 504 rebuild-still-running` which leaves the machine paused under the in-flight identity |
+| `profile load <name>` | Switch to named profile. Soft settings apply under a pause lease; when `model` or `ram_size` changes, rebuilds the machine on the main thread (same idle path as `config apply`). Load/rebuild failures restore the caller's run state, except `ERR 504 rebuild-still-running` which leaves the machine paused under the in-flight identity; `ERR 409 not-from-event` as an `event` command |
 | `profile save <name>` | Save current config as named profile |
 | `profile delete <name>` | Remove a profile |
 

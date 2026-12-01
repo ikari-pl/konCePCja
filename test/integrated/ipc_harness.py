@@ -2147,10 +2147,11 @@ def test_config_save_creates_new_file():
 
 
 def test_config_save_apply_refused_from_event():
-    """`config save` / `config apply` as event commands refuse at once.
+    """`config save` / `config apply` / `profile load` as events refuse at once.
 
-    An event command runs on the frame runner, mid-frame, and both commands
-    wait for the main loop's drain, which that frame holds up: before the
+    An event command runs on the frame runner, mid-frame, and all three
+    commands wait for the main loop's drain (`profile load` when the model
+    or RAM changes), which that frame holds up: before the
     guard each fire froze the machine for the 10 s wait and then gave
     ERR 504. Now each is refused with ERR 409 not-from-event (logged to
     stderr, since nobody reads an event's reply), the machine keeps running
@@ -2168,7 +2169,8 @@ def test_config_save_apply_refused_from_event():
             return False
         os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
         for command in ('event once vbl=1 config save',
-                        'event once vbl=2 config apply'):
+                        'event once vbl=2 config apply',
+                        'event once vbl=3 profile load no-such-profile'):
             ok, resp = emu.ipc.send_command(command)
             if not ok:
                 print(f"FAIL: {command!r}: {resp!r}")
@@ -2189,12 +2191,14 @@ def test_config_save_apply_refused_from_event():
         while time.monotonic() < deadline:
             refused = [line for line in list(emu._stderr_lines)
                        if 'refused: ERR 409 not-from-event' in line]
-            if len(refused) >= 2:
+            if len(refused) >= 3:
                 break
             time.sleep(0.05)
         if (not any("'config save'" in line for line in refused)
-                or not any("'config apply'" in line for line in refused)):
-            print(f"FAIL: expected both event commands refused, got {refused!r}")
+                or not any("'config apply'" in line for line in refused)
+                or not any("'profile load no-such-profile'" in line
+                           for line in refused)):
+            print(f"FAIL: expected all three event commands refused, got {refused!r}")
             return False
         if os.path.getmtime(cfg_path) != 1_000_000_000:
             print("FAIL: a refused event `config save` still wrote the file")
