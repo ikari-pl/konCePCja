@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "hw/asic.h"
@@ -411,4 +412,364 @@ TEST(AsicDma, PriReArmsEachFrame) {
     if (board.bus.cpu.irq) frame2 = true;
   }
   EXPECT_TRUE(frame2) << "PRI re-arms and fires again the next frame";
+}
+
+// --- Interrupt acknowledge, DMA PSG re-latch, PAUSE end, save versions ------
+// (PR #170). The acknowledge has two callers: asic_irq's m1+iorq arm on the
+// per-cycle tiers (Faithful, Wake, Soldered) and asic_batch_int_ack on the
+// Fast tier, which drops back to per-cycle ticks while DMA runs. Each ack test
+// runs both.
+
+namespace {
+
+// One ASIC + PSG + flat RAM + bus grant + HSYNC rig (the tests above, packed).
+struct DmaRig {
+  Ram ram{};
+  std::vector<uint8_t> amem = std::vector<uint8_t>(asic_state_size());
+  std::vector<uint8_t> pmem = std::vector<uint8_t>(psg_state_size());
+  Device adev{};
+  Device pdev{};
+  Hsync hs{0, 64};
+  Board board{};
+
+  DmaRig() {
+    adev = asic_init(amem.data());
+    pdev = psg_init(pmem.data());
+    board_init(&board);
+    board_add(&board, ram_device(&ram));
+    board_add(&board, pdev);
+    board_add(&board, adev);
+    board_add(&board, grant_device());
+    board_add(&board, hsync_device(&hs));
+    board_reset(&board);
+    asic_set_plugged(&adev, 1);
+    unlock(&board);
+  }
+  DmaRig(const DmaRig&) = delete;
+  DmaRig& operator=(const DmaRig&) = delete;
+
+  void put16(uint16_t addr, uint16_t instr) {
+    ram.cells[addr] = static_cast<uint8_t>(instr & 0xFF);
+    ram.cells[addr + 1] = static_cast<uint8_t>(instr >> 8);
+  }
+  // Channel 0 at `src`, prescaler 0, enabled.
+  void start_ch0(uint16_t src) {
+    pgwrite(&board, 0x6C00, static_cast<uint8_t>(src & 0xFF));
+    pgwrite(&board, 0x6C01, static_cast<uint8_t>(src >> 8));
+    pgwrite(&board, 0x6C02, 0x00);
+    pgwrite(&board, 0x6C0F, 0x01);
+  }
+  void run(int ticks) {
+    for (int i = 0; i < ticks; ++i) board_tick(&board);
+  }
+  int line() const { return hs.t / hs.period; }
+  bool dma_int0() {
+    uint8_t irq = 0;
+    asic_dma_debug(&adev, 0, nullptr, nullptr, nullptr, nullptr, &irq);
+    return irq != 0;
+  }
+  // The acknowledge as the tier issues it.
+  uint8_t ack_on(bool fast) {
+    return fast ? asic_batch_int_ack(&adev) : ack(&board);
+  }
+  // Is the ASIC requesting an interrupt (the Fast tier asks the Device; the
+  // per-cycle tiers see cpu.irq on the bus)?
+  bool irq_on(bool fast) {
+    if (fast) return asic_irq_asserted(&adev) != 0;
+    run(4);
+    return board.bus.cpu.irq;
+  }
+};
+
+// A CPU I/O write over the bus (the per-cycle tiers' path to the snoop).
+void io_write(Board* bd, uint16_t port, uint8_t val) {
+  bd->bus = bus_resting();
+  bd->bus.cpu.iorq = true;
+  bd->bus.cpu.wr = true;
+  bd->bus.cpu.addr = port;
+  bd->bus.cpu.data = val;
+  board_tick(bd);
+  bd->bus = bus_resting();
+  board_tick(bd);
+}
+
+constexpr uint16_t kIntStop = 0x4030;  // INT + STOP in one instruction
+
+}  // namespace
+
+// IVR bit 0 = 1 (the power-up value): the acknowledge of a DMA interrupt
+// leaves its status, DCSR bit 6 and the request in place until software
+// writes 1 to the DCSR bit. IVR bit 0 = 0: the acknowledge clears it.
+TEST(AsicAck, IvrBit0DecidesWhetherTheAckClearsDmaStatus) {
+  for (const bool fast : {false, true}) {
+    for (const bool keep : {true, false}) {
+      SCOPED_TRACE(std::string(fast ? "fast" : "per-cycle") +
+                   (keep ? " keep" : " clear"));
+      DmaRig r;
+      r.put16(0x8000, kIntStop);
+      pgwrite(&r.board, 0x6805, keep ? 0x31 : 0x30);
+      r.start_ch0(0x8000);
+      r.run(300);
+      ASSERT_TRUE(r.dma_int0()) << "the INT opcode raised channel 0's flag";
+
+      EXPECT_EQ(r.ack_on(fast), 0x34) << "(0x30 & 0xF8) | 4: DMA channel 0";
+      if (keep) {
+        EXPECT_TRUE(r.dma_int0()) << "IVR bit 0 = 1: the ack keeps the status";
+        EXPECT_EQ(pgread(&r.board, 0x6C0F) & 0x40, 0x40) << "DCSR bit 6 kept";
+        EXPECT_TRUE(r.irq_on(fast)) << "the request stays asserted";
+        pgwrite(&r.board, 0x6C0F, 0x40);  // write 1 to bit 6: clear
+        EXPECT_FALSE(r.dma_int0());
+        EXPECT_EQ(pgread(&r.board, 0x6C0F) & 0x40, 0);
+        EXPECT_FALSE(r.irq_on(fast)) << "the DCSR write released the request";
+      } else {
+        EXPECT_FALSE(r.dma_int0()) << "IVR bit 0 = 0: the ack clears it";
+        EXPECT_EQ(pgread(&r.board, 0x6C0F) & 0x40, 0);
+        EXPECT_FALSE(r.irq_on(fast));
+      }
+    }
+  }
+}
+
+// A reset puts IVR bit 0 back to 1 (MAME's machine_reset: dma_clear = 1): a
+// program that cleared it, then a reset, and the ack keeps DMA status again.
+TEST(AsicAck, ResetRestoresTheKeepStatusDefault) {
+  DmaRig r;
+  pgwrite(&r.board, 0x6805, 0x30);  // IVR bit 0 = 0
+  board_reset(&r.board);
+  unlock(&r.board);  // the reset re-locked the page; IVR is NOT rewritten
+  r.put16(0x8000, kIntStop);
+  r.start_ch0(0x8000);
+  r.run(300);
+  ASSERT_TRUE(r.dma_int0());
+  EXPECT_EQ(ack(&r.board) & 0x07, 4);
+  EXPECT_TRUE(r.dma_int0()) << "after reset IVR bit 0 is 1 again: status kept";
+}
+
+// Raster and DMA pending together: the raster is served first (vector | 6,
+// DCSR bit 7 set), the DMA on the next ack (| 4, DCSR bit 7 reset).
+TEST(AsicAck, RasterFirstThenDmaOnTheNextAck) {
+  for (const bool fast : {false, true}) {
+    SCOPED_TRACE(fast ? "fast" : "per-cycle");
+    DmaRig r;
+    r.put16(0x8000, kIntStop);
+    pgwrite(&r.board, 0x6805, 0x30);
+    pgwrite(&r.board, 0x6800, static_cast<uint8_t>(r.line() + 4));
+    r.start_ch0(0x8000);
+    r.run(8 * 64);
+    ASSERT_TRUE(r.dma_int0());
+
+    EXPECT_EQ(r.ack_on(fast), 0x36) << "raster first";
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0x80) << "DCSR bit 7";
+    EXPECT_TRUE(r.dma_int0()) << "the DMA source is still pending";
+    EXPECT_TRUE(r.irq_on(fast)) << "and still requesting";
+    EXPECT_EQ(r.ack_on(fast), 0x34) << "then DMA channel 0";
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0)
+        << "a DMA ack resets DCSR bit 7";
+    EXPECT_FALSE(r.irq_on(fast));
+  }
+}
+
+// The Z80's acknowledge holds m1+iorq for several master ticks: one source is
+// served, and every tick of the cycle drives the same vector.
+TEST(AsicAck, MultiTickAckCycleServesOneSource) {
+  DmaRig r;
+  r.put16(0x8000, kIntStop);
+  pgwrite(&r.board, 0x6805, 0x30);
+  pgwrite(&r.board, 0x6800, static_cast<uint8_t>(r.line() + 4));
+  r.start_ch0(0x8000);
+  r.run(8 * 64);
+  ASSERT_TRUE(r.dma_int0());
+
+  for (int i = 0; i < 4; ++i) {
+    r.board.bus = bus_resting();
+    r.board.bus.cpu.m1 = true;
+    r.board.bus.cpu.iorq = true;
+    board_tick(&r.board);
+    EXPECT_EQ(r.board.bus.cpu.data, 0x36) << "tick " << i << " of the cycle";
+  }
+  EXPECT_TRUE(r.dma_int0()) << "the DMA source was not served by that cycle";
+  r.board.bus = bus_resting();
+  board_tick(&r.board);  // the cycle ends
+  EXPECT_EQ(ack(&r.board), 0x34) << "the next cycle serves the DMA source";
+}
+
+namespace {
+
+// How the CPU selected its PSG register before the DMA ran.
+enum class Select { kBusPortC, kFastPortC, kBusBitSet, kFastBitSet };
+
+void cpu_select_psg(DmaRig& r, Select how, uint8_t reg) {
+  const bool bus = how == Select::kBusPortC || how == Select::kBusBitSet;
+  auto out = [&](uint16_t port, uint8_t val) {
+    if (bus)
+      io_write(&r.board, port, val);
+    else
+      asic_fast_io_write(&r.adev, port, val);
+  };
+  out(0xF400, reg);  // PPI port A = the register number
+  if (how == Select::kBusPortC || how == Select::kFastPortC) {
+    out(0xF600, 0xC0);  // port C: BDIR = BC1 = 1, latch
+    out(0xF600, 0x00);  // inactive
+  } else {
+    out(0xF700, 0x0F);  // control word: set port C bit 7 (BDIR)
+    out(0xF700, 0x0D);  // set port C bit 6 (BC1): latch
+    out(0xF700, 0x0C);  // reset both: inactive
+    out(0xF700, 0x0E);
+  }
+}
+
+struct PsgRestoreGuard {
+  ~PsgRestoreGuard() { asic_set_dma_psg_restore(1); }
+};
+
+}  // namespace
+
+// After a DMA LOAD the AY bus's last cycle latches the CPU's register again,
+// so the CPU's selection survives sound DMA. asic_set_dma_psg_restore(0)
+// drops that cycle (the LOAD's register stays latched).
+TEST(AsicDmaPsg, LoadReLatchesTheCpuRegister) {
+  const PsgRestoreGuard guard;
+  for (const Select how : {Select::kBusPortC, Select::kFastPortC,
+                           Select::kBusBitSet, Select::kFastBitSet}) {
+    for (const bool restore : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "select path " << static_cast<int>(how)
+                   << (restore ? " restore" : " off"));
+      asic_set_dma_psg_restore(restore ? 1 : 0);
+      DmaRig r;
+      r.put16(0x8000, 0x080F);  // LOAD reg 8 = 0x0F
+      r.put16(0x8002, 0x4020);  // STOP
+      cpu_select_psg(r, how, 14);
+      r.start_ch0(0x8000);
+
+      int latches = 0;
+      uint8_t last_latch = 0xFF;
+      for (int i = 0; i < 300; ++i) {
+        board_tick(&r.board);
+        const AyBus& ay = r.board.bus.ay;
+        if (ay.bdir && ay.bc1) {
+          ++latches;
+          last_latch = ay.da;
+        }
+      }
+      PsgRegs pr{};
+      psg_peek(&r.pdev, &pr);
+      EXPECT_EQ(pr.reg[8], 0x0F) << "the LOAD itself landed";
+      if (restore) {
+        EXPECT_EQ(latches, 2) << "the LOAD's latch, then the CPU's";
+        EXPECT_EQ(last_latch, 14) << "the last AY cycle re-selects reg 14";
+        EXPECT_EQ(pr.sel, 14);
+      } else {
+        EXPECT_EQ(latches, 1) << "no re-latch cycle";
+        EXPECT_EQ(pr.sel, 8) << "the LOAD's register stays latched";
+      }
+    }
+  }
+}
+
+// An 8255 mode set clears every output latch, port A included: a PSG latch
+// by bit-set right after it selects register 0, not the register port A
+// held before the mode set. The DMA's re-latch cycle replays that selection.
+TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
+  for (const bool bus : {true, false}) {
+    SCOPED_TRACE(bus ? "bus" : "fast");
+    const PsgRestoreGuard guard;
+    asic_set_dma_psg_restore(1);
+    DmaRig r;
+    r.put16(0x8000, 0x080F);  // LOAD reg 8 = 0x0F
+    r.put16(0x8002, 0x4020);  // STOP
+    auto out = [&](uint16_t port, uint8_t val) {
+      if (bus)
+        io_write(&r.board, port, val);
+      else
+        asic_fast_io_write(&r.adev, port, val);
+    };
+    out(0xF400, 14);    // port A = 14
+    out(0xF700, 0x82);  // mode set: port A (and C) back to 0
+    out(0xF700, 0x0F);  // bit-set BDIR
+    out(0xF700, 0x0D);  // bit-set BC1: latch port A
+    out(0xF700, 0x0C);
+    out(0xF700, 0x0E);
+    r.start_ch0(0x8000);
+
+    uint8_t last_latch = 0xFF;
+    for (int i = 0; i < 300; ++i) {
+      board_tick(&r.board);
+      if (r.board.bus.ay.bdir && r.board.bus.ay.bc1)
+        last_latch = r.board.bus.ay.da;
+    }
+    EXPECT_EQ(last_latch, 0) << "the re-latch replays register 0, not 14";
+  }
+}
+
+// PAUSE ends on its last line: the line the countdown reaches 0 fetches the
+// next instruction. LOAD + PAUSE 37 + INT is 39 lines, the step a GX4000
+// shows (PR #170: 39, 39, 40 measured on the console; 40 before the fix).
+// A straight list, so the step does not depend on REPEAT/LOOP.
+TEST(AsicDmaPause, NextFetchLandsOnThePausesLastLine) {
+  DmaRig r;
+  uint16_t at = 0x8000;
+  for (int i = 0; i < 4; ++i) {
+    r.put16(at, 0x080F);      // LOAD reg 8 = 0x0F
+    r.put16(at + 2, 0x1025);  // PAUSE 37
+    r.put16(at + 4, 0x4010);  // INT
+    at = static_cast<uint16_t>(at + 6);
+  }
+  r.put16(at, 0x4020);  // STOP
+  pgwrite(&r.board, 0x6805, 0x30);
+  r.start_ch0(0x8000);
+
+  std::vector<int> int_lines;
+  for (int i = 0; i < 64 * 200 && int_lines.size() < 4; ++i) {
+    board_tick(&r.board);
+    if (r.dma_int0()) {
+      int_lines.push_back(r.line());
+      asic_batch_int_ack(&r.adev);  // IVR bit 0 = 0: the ack clears it
+    }
+  }
+  ASSERT_EQ(int_lines.size(), 4u);
+  for (size_t i = 1; i < int_lines.size(); ++i)
+    EXPECT_EQ(int_lines[i] - int_lines[i - 1], 39) << "step " << i;
+}
+
+// A v2 or v3 save blob predates the newer state: those fields take their
+// power-up values (and, for v2, IVR bit 0 comes from the blob's IVR byte),
+// never what the live machine held before the load.
+TEST(AsicSave, OlderBlobsLoadNewerFieldsAtPowerUp) {
+  for (const uint8_t version : {uint8_t{2}, uint8_t{3}}) {
+    SCOPED_TRACE(::testing::Message() << "v" << static_cast<int>(version));
+    DmaRig r;
+    r.put16(0x8000, 0x080F);  // LOAD reg 8 = 0x0F
+    r.put16(0x8002, kIntStop);
+    pgwrite(&r.board, 0x6805, 0x30);  // IVR bit 0 = 0 in the blob
+    pgwrite(&r.board, 0x6C00, 0x00);
+    pgwrite(&r.board, 0x6C01, 0x80);
+    cpu_select_psg(r, Select::kFastPortC, 14);
+
+    std::vector<uint8_t> blob(r.adev.state_size(r.adev.self));
+    r.adev.save(r.adev.self, blob.data());
+    blob[0] = version;
+
+    // The live machine moves on: IVR bit 0 = 1, and a raster acknowledge.
+    pgwrite(&r.board, 0x6805, 0x31);
+    pgwrite(&r.board, 0x6800, static_cast<uint8_t>(r.line() + 2));
+    r.run(4 * 64);
+    ASSERT_EQ(asic_batch_int_ack(&r.adev), 0x36);
+    ASSERT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0x80);
+
+    r.adev.load(r.adev.self, blob.data());
+
+    pgwrite(&r.board, 0x6C0F, 0x01);  // enable channel 0 (DCSR recomposed)
+    EXPECT_EQ(pgread(&r.board, 0x6C0F) & 0x80, 0)
+        << "no raster acknowledge in the blob's machine";
+    r.run(300);
+    PsgRegs pr{};
+    psg_peek(&r.pdev, &pr);
+    EXPECT_EQ(pr.reg[8], 0x0F);
+    EXPECT_EQ(pr.sel, 0) << "the CPU's PSG selection is the power-up 0, not "
+                            "the live machine's 14";
+    ASSERT_TRUE(r.dma_int0());
+    EXPECT_EQ(asic_batch_int_ack(&r.adev), 0x34);
+    EXPECT_FALSE(r.dma_int0()) << "IVR bit 0 = 0 as the blob had it";
+  }
 }

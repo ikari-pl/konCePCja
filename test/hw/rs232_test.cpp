@@ -245,3 +245,37 @@ TEST(Rs232, SnapshotRoundTripsMidFrame) {
         << "wire diverged at cycle " << i;
   }
 }
+
+// The host TX callback is wiring, not state: a save blob carries no pointer
+// (two cards with different callbacks save the same bytes), and a load keeps
+// the live callback whatever the blob holds (it can come from a file).
+TEST(Rs232, SnapshotNeverCarriesTheHostCallback) {
+  struct Sink {
+    std::vector<uint8_t> got;
+  };
+  auto to_sink = [](uint8_t b, void* ctx) {
+    static_cast<Sink*>(ctx)->got.push_back(b);
+  };
+  Sink a_sink, b_sink;
+  SerialRig a, b;
+  make_rig(a);
+  make_rig(b);
+  rs232_set_host_tx(&a.dev, to_sink, &a_sink);
+
+  std::vector<uint8_t> with_cb(a.dev.state_size(a.dev.self));
+  a.dev.save(a.dev.self, with_cb.data());
+  std::vector<uint8_t> without_cb(b.dev.state_size(b.dev.self));
+  b.dev.save(b.dev.self, without_cb.data());
+  EXPECT_EQ(with_cb, without_cb);
+
+  // A blob whose pointer bytes are garbage: the load keeps b's own callback.
+  std::vector<uint8_t> hostile = with_cb;
+  for (size_t i = hostile.size() - 2 * sizeof(void*); i < hostile.size(); ++i)
+    hostile[i] = 0xA5;
+  rs232_set_host_tx(&b.dev, to_sink, &b_sink);
+  b.dev.load(b.dev.self, hostile.data());
+  io_write(b, DART_DATA, 0x42);
+  ASSERT_EQ(b_sink.got.size(), 1u);
+  EXPECT_EQ(b_sink.got[0], 0x42);
+  EXPECT_TRUE(a_sink.got.empty());
+}

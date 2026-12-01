@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "hw/amdrum.h"
@@ -142,8 +143,15 @@ class Machine {
   // tier benchmark): save, run frames, load, and the machine is byte-
   // identical to never having run them. Wiring/media pointers are untouched
   // (each device's load keeps them, per the Device contract).
+  // The blob is self-describing (format version, device count, each device's
+  // name and state size): load_devices checks the whole of it against this
+  // board first and, on any mismatch, changes nothing, returns false and puts
+  // the reason in *why (when given). devices_blob_size() is the exact size
+  // save_devices() returns for the board as it is now wired.
   std::vector<uint8_t> save_devices() const;
-  void load_devices(const std::vector<uint8_t>& blob);
+  bool load_devices(const std::vector<uint8_t>& blob,
+                    std::string* why = nullptr);
+  size_t devices_blob_size() const;
 
   // Cold-boot the whole board (media and ROMs persist — they are wiring).
   void reset();

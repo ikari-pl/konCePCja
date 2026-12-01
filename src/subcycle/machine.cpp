@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "hw/board.h"
 #include "hw/crtc.h"
@@ -218,37 +219,117 @@ void Machine::set_tape_line(bool level) {
 
 void Machine::set_crtc_type(uint8_t type) { crtc_set_type(&cdev_, type); }
 
-std::vector<uint8_t> Machine::save_devices() const {
-  std::vector<uint8_t> blob;
+// The device-state blob (Machine::save_devices; the .SNA KCDV chunk). All
+// integers little-endian:
+//   "KBRD"  u16 format version  u16 device count
+//   per device, in board order: u8 name length, the name (Device::name),
+//     u64 state size, the device's own state blob
+//   the committed Bus (sizeof(Bus) bytes), u64 master cycles
+// load_devices accepts a blob only when its device table (count, names,
+// sizes) is exactly this board's; it then hands each device its own blob.
+namespace {
+
+constexpr uint8_t kDevBlobMagic[4] = {'K', 'B', 'R', 'D'};
+constexpr uint16_t kDevBlobVersion = 1;
+
+void put_le(std::vector<uint8_t>& out, uint64_t v, int bytes) {
+  for (int i = 0; i < bytes; ++i)
+    out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+
+uint64_t get_le(const uint8_t* p, int bytes) {
+  uint64_t v = 0;
+  for (int i = 0; i < bytes; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+  return v;
+}
+
+size_t name_len(const Device& dev) {
+  return std::min<size_t>(std::strlen(dev.name), 255);
+}
+
+}  // namespace
+
+size_t Machine::devices_blob_size() const {
+  size_t total = sizeof(kDevBlobMagic) + 2 + 2;
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
-    size_t n = dev.state_size(dev.self);
-    blob.resize(blob.size() + 8 + n);
-    uint8_t* at = blob.data() + blob.size() - 8 - n;
-    std::memcpy(at, &n, 8);
-    dev.save(dev.self, at + 8);
+    total += 1 + name_len(dev) + 8 + dev.state_size(dev.self);
+  }
+  return total + sizeof(Bus) + 8;
+}
+
+std::vector<uint8_t> Machine::save_devices() const {
+  std::vector<uint8_t> blob;
+  blob.reserve(devices_blob_size());
+  blob.insert(blob.end(), kDevBlobMagic, kDevBlobMagic + sizeof(kDevBlobMagic));
+  put_le(blob, kDevBlobVersion, 2);
+  put_le(blob, static_cast<uint64_t>(board_.count), 2);
+  for (int i = 0; i < board_.count; ++i) {
+    const Device& dev = board_.dev[i];
+    const size_t len = name_len(dev);
+    blob.push_back(static_cast<uint8_t>(len));
+    blob.insert(blob.end(), dev.name, dev.name + len);
+    const size_t n = dev.state_size(dev.self);
+    put_le(blob, n, 8);
+    const size_t at = blob.size();
+    blob.resize(at + n);
+    dev.save(dev.self, blob.data() + at);
   }
   const size_t tail = blob.size();
-  blob.resize(tail + sizeof(Bus) + 8);
+  blob.resize(tail + sizeof(Bus));
   std::memcpy(blob.data() + tail, &board_.bus, sizeof(Bus));
-  std::memcpy(blob.data() + tail + sizeof(Bus), &board_.master_cycles, 8);
+  put_le(blob, board_.master_cycles, 8);
   return blob;
 }
 
-void Machine::load_devices(const std::vector<uint8_t>& blob) {
-  size_t at = 0;
+bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
+  auto refuse = [why](const std::string& reason) {
+    if (why != nullptr) *why = reason;
+    return false;
+  };
+  // Validate the whole blob before touching any device: a refused blob
+  // leaves the machine exactly as it was.
+  const size_t size = blob.size();
+  const uint8_t* p = blob.data();
+  if (size < sizeof(kDevBlobMagic) + 4 ||
+      std::memcmp(p, kDevBlobMagic, sizeof(kDevBlobMagic)) != 0)
+    return refuse("not a device-state blob");
+  if (get_le(p + 4, 2) != kDevBlobVersion)
+    return refuse("device-state format version " +
+                  std::to_string(get_le(p + 4, 2)));
+  if (get_le(p + 6, 2) != static_cast<uint64_t>(board_.count))
+    return refuse("holds " + std::to_string(get_le(p + 6, 2)) +
+                  " devices, the board has " + std::to_string(board_.count));
+  size_t at = 8;
+  std::vector<size_t> state_at(static_cast<size_t>(board_.count));
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
-    size_t n = 0;
-    if (at + 8 > blob.size()) return;
-    std::memcpy(&n, blob.data() + at, 8);
-    if (at + 8 + n > blob.size()) return;
-    dev.load(dev.self, blob.data() + at + 8);
-    at += 8 + n;
+    if (size - at < 1) return refuse("truncated");
+    const size_t len = p[at++];
+    if (size - at < len) return refuse("truncated");
+    if (len != name_len(dev) || std::memcmp(p + at, dev.name, len) != 0)
+      return refuse(std::string("device ") + std::to_string(i) + " is not \"" +
+                    dev.name + "\"");
+    at += len;
+    if (size - at < 8) return refuse("truncated");
+    const uint64_t n = get_le(p + at, 8);
+    at += 8;
+    if (n != dev.state_size(dev.self))
+      return refuse(std::string("\"") + dev.name + "\" state is " +
+                    std::to_string(n) + " bytes, this build's is " +
+                    std::to_string(dev.state_size(dev.self)));
+    if (size - at < n) return refuse("truncated");
+    state_at[static_cast<size_t>(i)] = at;
+    at += static_cast<size_t>(n);
   }
-  if (at + sizeof(Bus) + 8 > blob.size()) return;
-  std::memcpy(&board_.bus, blob.data() + at, sizeof(Bus));
-  std::memcpy(&board_.master_cycles, blob.data() + at + sizeof(Bus), 8);
+  if (size - at != sizeof(Bus) + 8) return refuse("bad bus/clock tail");
+  for (int i = 0; i < board_.count; ++i) {
+    const Device& dev = board_.dev[i];
+    dev.load(dev.self, p + state_at[static_cast<size_t>(i)]);
+  }
+  std::memcpy(&board_.bus, p + at, sizeof(Bus));
+  board_.master_cycles = get_le(p + at + sizeof(Bus), 8);
+  return true;
 }
 
 void Machine::reset() { board_reset(&board_); }
@@ -1316,6 +1397,10 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
   asic_fast_write_phase(
       static_cast<int>((((now - m->fs_t0_) & 3) * 4) + kFastPhaseMem));
   asic_fast_mem_write(&m->adev_, addr, val);  // claims: guard == page_claim
+  // A page write can move the ASIC's INT line: a DCSR write releases a kept
+  // DMA interrupt (IVR bit 0 = 1), IVR/PRI change its sources. Re-poll at
+  // the next boundary, or the CPU takes the cleared interrupt from the cache.
+  m->fs_irq_tmax_ = 0;
   // A page write can enable a DMA channel; the sequencer steals bus
   // masters the batch driver cannot model — leave the frame's remainder
   // to the per-cycle loop (F7 scope note in asic.h).

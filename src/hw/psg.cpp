@@ -302,6 +302,7 @@ void psg_load(void* self, const void* buf) {
   std::memcpy(self, b + 1, sizeof(psg_state));
   std::memcpy(p->key_matrix, saved_matrix,
               sizeof(p->key_matrix));  // keep live input
+  p->sel &= 0x0F;  // indexes reg[] unchecked; the blob can come from a file
 }
 
 }  // namespace

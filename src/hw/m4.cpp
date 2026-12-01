@@ -159,7 +159,18 @@ void m4_save(const void* self, void* buf) {
 }
 void m4_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, kSaveBytes);
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, kSaveBytes);
+  // The blob can come from a file (the .SNA KCDV chunk): lengths stay
+  // within their buffers.
+  m4_state* m = static_cast<m4_state*>(self);
+  if (m->acc_len > M4_FRAME_MAX) m->acc_len = 0;
+  if (m->pending.len > M4_FRAME_MAX) {
+    m->pending_valid = 0;
+    m->pending.len = 0;
+  }
+  if (m->response_len > M4_RESPONSE_SIZE) m->response_len = 0;
+  if (m->config_len > M4_CONFIG_SIZE) m->config_len = 0;
 }
 
 }  // namespace
