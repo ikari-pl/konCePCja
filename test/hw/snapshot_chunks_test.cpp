@@ -472,7 +472,7 @@ TEST_F(SnapshotChunks, LoadDevicesRefusesAForeignDeviceTable) {
     EXPECT_FALSE(why.empty());
     EXPECT_EQ(b.save_devices(), before) << "a refused blob changes nothing";
   };
-  // Drop the last device record: the count says one fewer.
+  // The device count off by one either way.
   {
     std::vector<uint8_t> bad = blob;
     bad[6] = static_cast<uint8_t>(bad[6] - 1);

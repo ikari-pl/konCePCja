@@ -749,17 +749,14 @@ void tape_eject() {
 
 namespace {
 
-// RMR2 as last written: the memory Device keeps the cartridge page and the
-// low-ROM slot, the ASIC whether the register page (membank 3) is paged in.
-uint8_t plus_rmr2(subcycle::Machine& m) {
-  const uint8_t rmr2 = mem_cart_rmr2(m.memory());
-  return asic_page_on(m.asic()) ? static_cast<uint8_t>(rmr2 | 0x18) : rmr2;
-}
-
-// Build the "CPC+" chunk payload (ASIC_PLUS_CHUNK_SIZE bytes) at `p`.
+// Build the "CPC+" chunk payload (ASIC_PLUS_CHUNK_SIZE bytes) at `p`. RMR2
+// as last written: the memory Device keeps the cartridge page and the low-ROM
+// slot, the ASIC whether the register page (membank 3) is paged in.
 void plus_chunk_build(subcycle::Machine& m, uint8_t* p) {
   asic_plus_chunk_save(m.asic(), p);
-  p[ASIC_PLUS_CHUNK_RMR2] = plus_rmr2(m);
+  const uint8_t rmr2 = mem_cart_rmr2(m.memory());
+  p[ASIC_PLUS_CHUNK_RMR2] =
+      asic_page_on(m.asic()) ? static_cast<uint8_t>(rmr2 | 0x18) : rmr2;
 }
 
 // Apply a "CPC+" chunk payload: the ASIC state, then RMR2 replayed through

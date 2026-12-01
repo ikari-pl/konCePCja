@@ -152,7 +152,7 @@ void mf2_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 1) return;
   std::memcpy(self, b + 1, kSaveBytes);
-  hw_load::norm_bool(static_cast<mf2_state*>(self)->io_prev);  // file bytes
+  hw_load::norm_bool(static_cast<mf2_state*>(self)->io_prev);
 }
 
 }  // namespace
