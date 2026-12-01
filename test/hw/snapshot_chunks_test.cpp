@@ -8,19 +8,24 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hw/asic.h"
+#include "hw/crtc.h"
 #include "hw/gate_array.h"
 #include "hw/memory.h"
+#include "hw/plotter_hp7470a.h"
 #include "hw/psg.h"
 #include "hw/rs232.h"
 #include "hw/symbiface.h"
@@ -593,6 +598,99 @@ TEST_F(SnapshotChunks, HostileDeviceStateLoadsAndRuns) {
   }
 }
 
+namespace {
+
+// A standard single-sided DSK: 40 tracks of 9 x 512-byte sectors, 0xE5.
+std::vector<uint8_t> blank_dsk() {
+  const int tracks = 40, spt = 9, block = 0x100 + (spt * 512);
+  std::vector<uint8_t> d(0x100 + (static_cast<size_t>(tracks) * block), 0);
+  std::memcpy(d.data(), "MV - CPCEMU Disk-File\r\nDisk-Info\r\n", 34);
+  d[0x30] = tracks;
+  d[0x31] = 1;
+  d[0x32] = block & 0xFF;
+  d[0x33] = block >> 8;
+  for (int t = 0; t < tracks; ++t) {
+    const size_t base = 0x100 + (static_cast<size_t>(t) * block);
+    std::memcpy(&d[base], "Track-Info\r\n", 12);
+    d[base + 0x10] = static_cast<uint8_t>(t);
+    d[base + 0x14] = 2;
+    d[base + 0x15] = spt;
+    d[base + 0x16] = 0x4E;
+    d[base + 0x17] = 0xE5;
+    for (int s = 0; s < spt; ++s) {
+      const size_t si = base + 0x18 + (8 * static_cast<size_t>(s));
+      d[si] = static_cast<uint8_t>(t);
+      d[si + 2] = static_cast<uint8_t>(0xC1 + s);
+      d[si + 3] = 2;
+    }
+    std::memset(&d[base + 0x100], 0xE5, static_cast<size_t>(spt) * 512);
+  }
+  return d;
+}
+
+}  // namespace
+
+// The disc is not part of a KCDV: whatever FDC state a file holds, the CPU
+// pushing bytes at the FDC data port afterwards never writes the disc that
+// is inserted now. Hostile fills, and one crafted blob: a READ DATA in its
+// execution phase with the direction flag claiming CPU-to-FDC.
+TEST_F(SnapshotChunks, HostileFdcStateNeverWritesTheInsertedDisc) {
+  subcycle::Machine a;
+  build_plus(a);
+  a.run_frame();
+  const std::vector<uint8_t> blob = a.save_devices();
+  const std::vector<DevRecord> recs = device_records(blob);
+  const DevRecord& fdc = record(recs, "fdc");
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> cases;
+  cases.emplace_back("0xFF", hostile(blob, fdc, 0xFF));
+  cases.emplace_back("0x7F", hostile(blob, fdc, 0x7F));
+  for (uint32_t seed = 1; seed < 9; ++seed)
+    cases.emplace_back("seed " + std::to_string(seed),
+                       hostile(blob, fdc, 0, seed));
+  {
+    // fdc_state's head: phase, cmd[9], cmd_len, cmd_count, mt/mf/sk, res[7],
+    // res_len, res_count, dir_to_cpu ... data_pos (36), remaining (40),
+    // trk_begin (44), trk_end (48).
+    std::vector<uint8_t> c = hostile(blob, fdc, 0x00);
+    uint8_t* st = &c[fdc.at + 1];
+    st[0] = 1;                      // PH_EXEC
+    st[1] = 0x06;                   // READ DATA
+    st[10] = 9;                     // cmd_len
+    st[24] = 0;                     // dir_to_cpu: CPU to FDC
+    std::memset(&st[40], 0xFF, 4);  // remaining
+    std::memset(&st[48], 0xFF, 4);  // trk_end
+    cases.emplace_back("EXEC READ DATA, CPU to FDC", c);
+  }
+  for (const auto tier : {subcycle::Machine::RunTier::Faithful,
+                          subcycle::Machine::RunTier::Fast}) {
+    for (const auto& [what, bad] : cases) {
+      SCOPED_TRACE(what + " tier " + std::to_string(static_cast<int>(tier)));
+      subcycle::Machine b;
+      build_plus(b);
+      b.set_run_tier(tier);
+      std::vector<uint8_t> dsk = blank_dsk();
+      const std::vector<uint8_t> pristine = dsk;
+      ASSERT_TRUE(b.insert_disk(dsk.data(), dsk.size()));
+      ASSERT_TRUE(b.load_devices(bad));
+      // DI : loop: OUT (C),A : JR loop -- BC = &FB7F, the FDC data port.
+      const uint8_t code[] = {0xF3, 0xED, 0x79, 0x18, 0xFC};
+      for (size_t i = 0; i < sizeof(code); ++i)
+        b.poke_mem(static_cast<uint16_t>(0x8000 + i), code[i]);
+      Z80Regs r = b.regs();
+      r.pc = 0x8000;
+      r.bc = 0xFB7F;
+      r.af = 0xA500;
+      r.sp = 0xC000;
+      r.iff1 = r.iff2 = 0;
+      r.halted = 0;
+      b.set_regs(r);
+      for (int f = 0; f < 3; ++f) b.run_frame();
+      EXPECT_FALSE(b.disk_dirty()) << "the inserted disc was written";
+      EXPECT_TRUE(dsk == pristine) << "the inserted disc changed";
+    }
+  }
+}
+
 TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
   subcycle::Machine a;
   build_plus(a);
@@ -657,12 +755,62 @@ TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
     EXPECT_LE(s.active_drive, 1);
     EXPECT_EQ(s.fifo_used, 0);
   }
+  for (const uint8_t fill : {0xFF, 0x7F}) {  // plotter: NaN, then 3.4e38
+    ASSERT_TRUE(
+        b.load_devices(hostile(blob, record(recs, "plotter-hp7470a"), fill)));
+    PlotterRegs p{};
+    plotter_hp7470a_peek(b.plotter(), &p);
+    // Bit-wise: the build uses -ffast-math, where std::isfinite may fold.
+    auto finite = [](float v) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &v, sizeof(bits));
+      return (bits & 0x7F800000u) != 0x7F800000u;
+    };
+    for (const float v : {p.pen_x, p.pen_y}) {
+      EXPECT_TRUE(finite(v)) << v;
+      EXPECT_LE(std::abs(v), 32768.0f) << v;
+    }
+    const PlotSeg* segs = nullptr;
+    const size_t n = plotter_hp7470a_segments(b.plotter(), &segs);
+    ASSERT_GT(n, 0u);
+    for (size_t i = 0; i < n; ++i)
+      for (const float v :
+           {segs[i].x1, segs[i].y1, segs[i].x2, segs[i].y2, segs[i].radius,
+            segs[i].start_angle, segs[i].sweep_angle}) {
+        ASSERT_TRUE(finite(v)) << "segment " << i;
+        ASSERT_LE(std::abs(v), 32768.0f) << "segment " << i;
+      }
+    EXPECT_GE(segs[0].radius, 0.0f);
+  }
   {  // RS232: rx_count bounds the RX FIFO
     ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "rs232"), 0xFF)));
     Rs232Regs r{};
     rs232_peek(b.rs232_card(), &r);
     EXPECT_LE(r.fifo_depth, 3);
   }
+}
+
+// The CRTC variant is a strap (a reset keeps it, and the host sets it only
+// when it builds the board or from Settings / IPC): a KCDV saved with another
+// variant, or a crafted one, never swaps the live machine's 6845. (The
+// plugged flags are straps too, but the host re-applies them every frame.)
+TEST_F(SnapshotChunks, StateLoadKeepsTheLiveCrtcType) {
+  subcycle::Machine a;
+  build_plus(a);
+  a.set_crtc_type(3);
+  a.run_frame();
+  const std::vector<uint8_t> blob = a.save_devices();
+
+  subcycle::Machine b;
+  build_plus(b);
+  b.set_crtc_type(1);
+  ASSERT_TRUE(b.load_devices(blob));
+  CrtcRegs c{};
+  crtc_peek(b.crtc(), &c);
+  EXPECT_EQ(c.type, 1) << "the blob swapped the CRTC variant";
+  b.reset();
+  crtc_peek(b.crtc(), &c);
+  EXPECT_EQ(c.type, 1) << "and a reset kept the swap";
 }
 
 // The firmware ROMs are configuration: a state blob (from another firmware,
