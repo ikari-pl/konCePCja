@@ -657,7 +657,7 @@ TEST_CFLAGS = $(COMMON_CFLAGS) -I$(GTEST_DIR)/include -I$(GTEST_DIR) -I$(GMOCK_D
 TEST_CFLAGS += '-DKONCPC_SOURCE_DIR="$(CURDIR)"'
 # Clang accepts C++20 designated initializers under -std=c++17 as an extension;
 # MSVC /std:c++17 rejects them (C7555). Make them an error here so Linux/macOS
-# catch it before MSVC CI. GCC has no such flag (it errors by itself under -pedantic).
+# catch it before MSVC CI. GCC has no such flag; it only warns, and only under -pedantic.
 ifneq ($(findstring clang,$(shell $(CXX) --version 2>/dev/null)),)
 TEST_CFLAGS += -Werror=c++20-designator
 endif
