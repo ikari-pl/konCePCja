@@ -15,6 +15,7 @@
 #include <new>
 
 #include "asic.h"
+#include "state_load.h"
 
 namespace {
 
@@ -373,6 +374,19 @@ void crtc_load(void* self, const void* buf) {
   const Device* keep = c->asic;
   std::memcpy(self, b + 1, sizeof(crtc_state));
   c->asic = keep;
+  // The blob can come from a file (the .SNA KCDV chunk): the counters back to
+  // their hardware widths, the type to a known variant, the flags to 0/1.
+  if (c->type > 3) c->type = 0;
+  c->reg_select &= 0x1F;
+  c->ra &= 0x1F;
+  c->vcc &= 0x7F;
+  hw_load::norm_bool(c->in_hsync);
+  hw_load::norm_bool(c->in_vsync);
+  hw_load::norm_bool(c->in_vta);
+  hw_load::norm_bool(c->r7match);
+  hw_load::norm_bool(c->dispen);
+  hw_load::norm_bool(c->lpen_prev);
+  hw_load::norm_bool(c->plus_split);
 }
 
 }  // namespace

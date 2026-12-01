@@ -9,6 +9,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 struct ppi_state {
@@ -161,7 +163,11 @@ void ppi_save(const void* self, void* buf) {
 }
 void ppi_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, sizeof(ppi_state));
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, sizeof(ppi_state));
+  ppi_state* p = static_cast<ppi_state*>(self);
+  hw_load::norm_bool(p->printer_ready);  // file bytes (.SNA KCDV): 0/1
+  hw_load::norm_bool(p->tape_motor);
 }
 
 }  // namespace

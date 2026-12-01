@@ -7,6 +7,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 struct light_gun_state {
@@ -77,7 +79,9 @@ void light_gun_save(const void* self, void* buf) {
 }
 void light_gun_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, sizeof(light_gun_state));
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, sizeof(light_gun_state));
+  hw_load::norm_bool(static_cast<light_gun_state*>(self)->dispen_prev);
 }
 
 }  // namespace

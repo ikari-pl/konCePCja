@@ -632,6 +632,34 @@ TEST(Fdc, WriteDataRoundTripMutatesTheImage) {
   EXPECT_EQ(fdc_media_dirty(&rig.dev), 0);
 }
 
+// A state blob taken in the middle of WRITE DATA carries the transfer's byte
+// offsets but not the disc they belong to (the blob can come from a file, the
+// .SNA KCDV chunk). Loading it next to another disc must not write the rest
+// of the transfer into that disc: the write is aborted on load.
+TEST(Fdc, LoadMidWriteNeverWritesTheInsertedDisc) {
+  FdcRig a;
+  make_fdc(a);
+  std::vector<uint8_t> dsk_a = build_dsk();
+  ASSERT_EQ(fdc_attach_disk(&a.dev, dsk_a.data(), dsk_a.size()), 0);
+  motor_on_ready(a);
+  command(a, {0x45, 0x00, 0x00, 0x00, 0xC1, 0x02, 0xC2, 0x2A, 0xFF});
+  feed_bytes(a, std::vector<uint8_t>(16, 0x5A));  // mid-sector
+  std::vector<uint8_t> blob(a.dev.state_size(a.dev.self));
+  a.dev.save(a.dev.self, blob.data());
+
+  FdcRig b;
+  make_fdc(b);
+  std::vector<uint8_t> dsk_b = build_dsk();
+  const std::vector<uint8_t> pristine = dsk_b;
+  ASSERT_EQ(fdc_attach_disk(&b.dev, dsk_b.data(), dsk_b.size()), 0);
+  motor_on_ready(b);
+  b.dev.load(b.dev.self, blob.data());
+  for (int i = 0; i < 64; ++i) io_write(b, kData, 0x00);  // the "rest"
+  spin_ms(b, 5);
+  EXPECT_EQ(fdc_media_dirty(&b.dev), 0) << "the inserted disc was written";
+  EXPECT_EQ(dsk_b, pristine);
+}
+
 TEST(Fdc, WriteUnderfeedOverruns) {
   FdcRig rig;
   make_fdc(rig);

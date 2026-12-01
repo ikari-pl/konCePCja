@@ -26,6 +26,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 /* Flag bits. */
@@ -2327,6 +2329,26 @@ void z80_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 1) return;
   std::memcpy(self, b + 1, sizeof(z80_state));
+  // The blob can come from a file (the .SNA KCDV chunk): every enum back
+  // inside its set, every bool 0/1. An odd step/prefix pairing is safe as
+  // it stands: the micro-op dispatch falls to `unimplemented` + finish().
+  z80_state* z = static_cast<z80_state*>(self);
+  using Z = z80_state;
+  hw_load::norm_enum(z->mc, 6, Z::MC::M1);
+  hw_load::norm_enum(z->im, 3, Z::IntMode::IM0);
+  hw_load::norm_enum(z->servicing, 3, Z::Servicing::NONE);
+  hw_load::norm_enum(z->index, 3, Z::IndexReg::HL);
+  if (z->prefix != 0 && z->prefix != 0xCB && z->prefix != 0xED) z->prefix = 0;
+  z->iff1 = z->iff1 != 0 ? 1 : 0;
+  z->iff2 = z->iff2 != 0 ? 1 : 0;
+  hw_load::norm_bool(z->halted);
+  hw_load::norm_bool(z->mc_io_read);
+  hw_load::norm_bool(z->held_valid);
+  hw_load::norm_bool(z->nmi_prev);
+  hw_load::norm_bool(z->nmi_pending);
+  hw_load::norm_bool(z->ei_delay);
+  hw_load::norm_bool(z->unimplemented);
+  hw_load::norm_cpu_bus(z->held);
 }
 
 // ---------------------------------------------------------------------------

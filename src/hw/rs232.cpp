@@ -384,6 +384,7 @@ void rs232_load(void* self, const void* buf) {
   s->host_tx = host_tx;
   s->host_tx_ctx = host_tx_ctx;
   s->rx_count = std::min(s->rx_count, RX_FIFO_SIZE);
+  if (s->rx_bits > 8 || s->rx_phase > 3) s->rx_phase = s->rx_bits = 0;
 }
 
 }  // namespace

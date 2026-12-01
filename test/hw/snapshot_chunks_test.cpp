@@ -14,12 +14,17 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "hw/asic.h"
 #include "hw/gate_array.h"
 #include "hw/memory.h"
+#include "hw/psg.h"
+#include "hw/rs232.h"
+#include "hw/symbiface.h"
+#include "hw/video.h"
 #include "koncepcja.h"
 #include "slotshandler.h"
 #include "subcycle/machine.h"
@@ -475,8 +480,13 @@ TEST_F(SnapshotChunks, LoadDevicesRefusesAForeignDeviceTable) {
   }
   {
     std::vector<uint8_t> bad = blob;
-    bad[9] ^= 0x20;  // first device's name
+    bad[10] ^= 0x20;  // first device's name
     refused(bad, "renamed device");
+  }
+  {
+    std::vector<uint8_t> bad = blob;
+    bad[8] = static_cast<uint8_t>(3 - bad[8]);  // 1 <-> 2
+    refused(bad, "other byte order");
   }
   refused(std::vector<uint8_t>(blob.begin(), blob.end() - 1), "short tail");
   {
@@ -491,4 +501,185 @@ TEST_F(SnapshotChunks, LoadDevicesRefusesAForeignDeviceTable) {
   }
   EXPECT_TRUE(b.load_devices(blob));
   EXPECT_EQ(b.save_devices(), blob);
+}
+
+// ---------------------------------------------------------------------------
+// Hostile KCDV values. The device table proves the layout (names, sizes),
+// never the values: a crafted file with this build's table reaches every
+// Device's load(), which must keep each index, length and enum in range.
+
+namespace {
+
+struct DevRecord {
+  std::string name;
+  size_t at = 0;    // the device's own blob (its version byte first)
+  size_t size = 0;  // including the version byte
+};
+
+std::vector<DevRecord> device_records(const std::vector<uint8_t>& blob) {
+  std::vector<DevRecord> out;
+  const int count = blob[6] | (blob[7] << 8);
+  size_t at = 9;  // magic, version, count, byte order
+  for (int i = 0; i < count; ++i) {
+    const size_t len = blob[at++];
+    DevRecord r;
+    r.name.assign(blob.begin() + static_cast<std::ptrdiff_t>(at),
+                  blob.begin() + static_cast<std::ptrdiff_t>(at + len));
+    at += len;
+    for (int k = 0; k < 8; ++k)
+      r.size |= static_cast<size_t>(blob[at + k]) << (8 * k);
+    at += 8;
+    r.at = at;
+    at += r.size;
+    out.push_back(r);
+  }
+  return out;
+}
+
+const DevRecord& record(const std::vector<DevRecord>& recs, const char* name) {
+  for (const DevRecord& r : recs)
+    if (r.name == name) return r;
+  ADD_FAILURE() << "no device " << name;
+  return recs.front();
+}
+
+// `blob` with one device's state (past its version byte) overwritten:
+// `seed` 0 fills it with `fill`, any other seed with pseudo-random bytes.
+std::vector<uint8_t> hostile(std::vector<uint8_t> blob, const DevRecord& r,
+                             uint8_t fill, uint32_t seed = 0) {
+  std::mt19937 rng(seed);
+  for (size_t i = r.at + 1; i < r.at + r.size; ++i)
+    blob[i] = seed == 0 ? fill : static_cast<uint8_t>(rng());
+  return blob;
+}
+
+}  // namespace
+
+// Every device in turn (and all of them at once) loaded with 0xFF, 0x7F and
+// random state, then run for a few frames on both execution shapes: nothing
+// may crash (run under HARDEN=1 / ASan to see out-of-bounds accesses).
+TEST_F(SnapshotChunks, HostileDeviceStateLoadsAndRuns) {
+  subcycle::Machine a;
+  build_plus(a);
+  program(a);
+  a.run_frame();
+  const std::vector<uint8_t> blob = a.save_devices();
+  const std::vector<DevRecord> recs = device_records(blob);
+  ASSERT_EQ(recs.size(), 21u);
+  for (const auto tier : {subcycle::Machine::RunTier::Faithful,
+                          subcycle::Machine::RunTier::Fast}) {
+    subcycle::Machine b;
+    build_plus(b);
+    b.set_run_tier(tier);
+    auto run = [&](const std::vector<uint8_t>& bad, const std::string& what) {
+      SCOPED_TRACE(what + " tier " + std::to_string(static_cast<int>(tier)));
+      ASSERT_TRUE(b.load_devices(bad)) << "the table is this board's";
+      for (int f = 0; f < 2; ++f) b.run_frame();
+      ASSERT_TRUE(b.load_devices(blob)) << "and a clean blob loads after it";
+    };
+    for (const DevRecord& r : recs) {
+      run(hostile(blob, r, 0xFF), r.name + " 0xFF");
+      run(hostile(blob, r, 0x7F), r.name + " 0x7F");
+      run(hostile(blob, r, 0, 1), r.name + " seed 1");
+    }
+    std::vector<uint8_t> all = blob;
+    for (const DevRecord& r : recs) all = hostile(all, r, 0xFF);
+    run(all, "every device 0xFF");
+    for (uint32_t seed = 2; seed < 5; ++seed) {
+      all = blob;
+      for (const DevRecord& r : recs) all = hostile(all, r, 0, seed + r.at);
+      run(all, "every device seed " + std::to_string(seed));
+    }
+  }
+}
+
+TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
+  subcycle::Machine a;
+  build_plus(a);
+  program(a);
+  a.run_frame();
+  const std::vector<uint8_t> blob = a.save_devices();
+  const std::vector<DevRecord> recs = device_records(blob);
+  subcycle::Machine b;
+  build_plus(b);
+
+  {  // Gate Array: pen indexes ink[17] on the next ink write
+    ASSERT_TRUE(
+        b.load_devices(hostile(blob, record(recs, "gate-array"), 0xFF)));
+    GateArrayRegs g{};
+    ga_peek(b.gate_array(), &g);
+    EXPECT_LE(g.pen, 16);
+    EXPECT_LE(g.mode, 3);
+    EXPECT_LE(g.req_mode, 3);
+    for (uint8_t ink : g.ink) EXPECT_LE(ink, 0x1F);
+    b.io_write(0x7F00, 0x45);  // an ink write through the loaded pen
+  }
+  {  // Video: the sprite cull feeds a 16-entry candidate array
+    ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "video"), 0x7F)));
+    VideoRegs v{};
+    video_peek(b.video(), &v);
+    EXPECT_GE(v.sprite_candidates, 0);
+    EXPECT_LE(v.sprite_candidates, 16);
+  }
+  {  // ASIC: sprite pixels are 4-bit palette indices
+    ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "asic"), 0xFF)));
+    for (int id = 0; id < 16; ++id)
+      for (int x = 0; x < 16; ++x)
+        for (int y = 0; y < 16; ++y)
+          ASSERT_LE(asic_vid_sprite_pixel(b.asic(), id, x, y), 0x0F);
+    for (int id = 0; id < 16; ++id) {
+      uint16_t sx = 0, sy = 0;
+      uint8_t mx = 0, my = 0;
+      asic_vid_sprite_attr(b.asic(), id, &sx, &sy, &mx, &my);
+      EXPECT_TRUE(mx == 0 || mx == 1 || mx == 2 || mx == 4) << int{mx};
+      EXPECT_TRUE(my == 0 || my == 1 || my == 2 || my == 4) << int{my};
+    }
+  }
+  {  // PSG: sel indexes reg[16]; levels are 5-bit
+    ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "psg"), 0xFF)));
+    PsgRegs p{};
+    psg_peek(b.psg(), &p);
+    EXPECT_LE(p.sel, 0x0F);
+    EXPECT_LE(p.env_level, 31);
+    EXPECT_LE(p.env_step, 31);
+    for (uint8_t l : p.chan_level) EXPECT_LE(l, 31);
+  }
+  {  // Memory: the banking fields index the expansion / cartridge banks
+    ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "memory"), 0xFF)));
+    MemRegs m{};
+    mem_peek(b.mem(), &m);
+    EXPECT_LE(m.ram_ext, 7);
+  }
+  {  // Symbiface II: the drive and the mouse FIFO heads index their arrays
+    ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "symbiface"), 0xFF)));
+    Sf2Regs s{};
+    sf2_peek(b.symbiface(), &s);
+    EXPECT_LE(s.active_drive, 1);
+    EXPECT_EQ(s.fifo_used, 0);
+  }
+  {  // RS232: rx_count bounds the RX FIFO
+    ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "rs232"), 0xFF)));
+    Rs232Regs r{};
+    rs232_peek(b.rs232_card(), &r);
+    EXPECT_LE(r.fifo_depth, 3);
+  }
+}
+
+// The firmware ROMs are configuration: a state blob (from another firmware,
+// or a crafted file) never replaces them.
+TEST(MemoryStateLoad, KeepsTheLiveFirmware) {
+  std::vector<uint8_t> ma(mem_state_size(), 0), mb(mem_state_size(), 0);
+  const Device a = mem_init(ma.data());
+  const Device b = mem_init(mb.data());
+  const std::vector<uint8_t> rom_a(0x4000, 0xAA), rom_b(0x4000, 0x55);
+  mem_load_lower_rom(&a, rom_a.data(), rom_a.size());
+  mem_load_upper_rom(&a, rom_a.data(), rom_a.size());
+  mem_load_lower_rom(&b, rom_b.data(), rom_b.size());
+  mem_load_upper_rom(&b, rom_b.data(), rom_b.size());
+  std::vector<uint8_t> blob(a.state_size(a.self));
+  a.save(a.self, blob.data());
+  b.load(b.self, blob.data());
+  // Reset state: both ROMs enabled (rom_config 0), so the CPU sees them.
+  EXPECT_EQ(mem_peek_cpu(&b, 0x0000), 0x55) << "lower ROM replaced";
+  EXPECT_EQ(mem_peek_cpu(&b, 0xC000), 0x55) << "upper ROM replaced";
 }

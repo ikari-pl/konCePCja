@@ -793,7 +793,21 @@ void plt_save(const void* self, void* buf) {
 }
 void plt_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, sizeof(plotter_state));
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, sizeof(plotter_state));
+  // The blob can come from a file (the .SNA KCDV chunk): ring heads, counts
+  // and lengths back inside their buffers.
+  plotter_state* s = static_cast<plotter_state*>(self);
+  s->in_head %= INBUF_SIZE;
+  s->in_count = std::min(s->in_count, INBUF_SIZE);
+  s->resp_head %= RESP_SIZE;
+  s->resp_count = std::min(s->resp_count, RESP_SIZE);
+  s->qlen = std::min<uint8_t>(s->qlen, sizeof(s->qbuf));
+  s->cmd_len = std::min<uint16_t>(s->cmd_len, CMDBUF_SIZE - 1);
+  s->label_len = std::min<uint16_t>(s->label_len, CMDBUF_SIZE - 1);
+  s->seg_count = std::min<uint32_t>(s->seg_count, PLOTTER_MAX_SEGS);
+  if (s->selected_pen < 0 || s->selected_pen > 2) s->selected_pen = 0;
+  if (s->rx_bits > 8 || s->rx_phase > 3) s->rx_phase = s->rx_bits = 0;
 }
 
 }  // namespace

@@ -520,12 +520,28 @@ TEST(StateRoundtrip, Mf2) {
   });
 }
 
-// M4 board: plugged + ROM slot (both in the serialized prefix, before `rom`).
+// M4 board: the config block (in the serialized prefix, before `rom`).
+// plugged and slot are straps: load keeps the live ones (M4StrapsAreWiring).
 TEST(StateRoundtrip, M4) {
   check_device(m4_state_size(), m4_init, [](const Device& d) {
-    m4_set_plugged(&d, 1);
-    m4_set_slot(&d, 3);
+    const uint8_t cfg[4] = {0x12, 0x34, 0x56, 0x78};
+    m4_write_config(&d, cfg, sizeof(cfg));
   });
+}
+
+TEST(StateRoundtrip, M4StrapsAreWiring) {
+  std::vector<uint8_t> mem(m4_state_size(), 0);
+  const Device d = m4_init(mem.data());
+  m4_set_plugged(&d, 0);
+  m4_set_slot(&d, 6);
+  const std::vector<uint8_t> unplugged = save_blob(d);
+  m4_set_plugged(&d, 1);
+  m4_set_slot(&d, 3);
+  d.load(d.self, unplugged.data());
+  M4Regs r{};
+  m4_peek(&d, &r);
+  EXPECT_EQ(r.plugged, 1);
+  EXPECT_EQ(r.slot, 3);
 }
 
 // AMX mouse: pointer-free POD; the plugged flag is enough to exercise the

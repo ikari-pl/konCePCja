@@ -354,7 +354,18 @@ void mem_load(void* self, const void* buf) {
   size_t blob_exp_len = 0;
   std::memcpy(&blob_exp_len, b + 1 + offsetof(mem_state, expansion_len),
               sizeof(size_t));
-  std::memcpy(self, b + 1, sizeof(mem_state));
+  // The firmware (lower_rom/upper_rom) is configuration, not machine state:
+  // keep the live images, so a snapshot cannot install its own OS or BASIC
+  // (a KCDV from another firmware, or a crafted one, would otherwise persist
+  // across every reset).
+  static_assert(offsetof(mem_state, upper_rom) ==
+                offsetof(mem_state, lower_rom) + sizeof(mem_state::lower_rom));
+  constexpr size_t kRomsAt = offsetof(mem_state, lower_rom);
+  constexpr size_t kAfterRoms =
+      offsetof(mem_state, upper_rom) + sizeof(mem_state::upper_rom);
+  std::memcpy(self, b + 1, kRomsAt);
+  std::memcpy(static_cast<uint8_t*>(self) + kAfterRoms, b + 1 + kAfterRoms,
+              sizeof(mem_state) - kAfterRoms);
   m->expansion = exp;
   m->expansion_len = exp_len;
   m->cart = cart;
@@ -410,9 +421,6 @@ void mem_attach_expansion(const Device* dev, uint8_t* buf, size_t len) {
   m->fast_dirty = 1;
 }
 
-// Plus (6128+): overlay the low/high ROM windows with a parsed CPR image of
-// `bytes` (caller-owned, 16K banks). Enables cartridge banking; boots low=bank0
-// (OS), high=bank1 (BASIC). len==0 clears it (back to a plain ROM machine).
 // RMR2 as last written (0xA0 | membank << 3 | the cartridge page); the
 // register-page membank (3) is the ASIC's page_on, which the caller adds.
 uint8_t mem_cart_rmr2(const Device* dev) {
@@ -421,6 +429,9 @@ uint8_t mem_cart_rmr2(const Device* dev) {
                               (m->cart_lower & 7));
 }
 
+// Plus (6128+): overlay the low/high ROM windows with a parsed CPR image of
+// `bytes` (caller-owned, 16K banks). Enables cartridge banking; boots low=bank0
+// (OS), high=bank1 (BASIC). len==0 clears it (back to a plain ROM machine).
 void mem_load_cartridge(const Device* dev, const uint8_t* image, size_t bytes) {
   mem_state* m = static_cast<mem_state*>(dev->self);
   m->cart = bytes >= 0x4000 ? image : nullptr;

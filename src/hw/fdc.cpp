@@ -16,6 +16,7 @@
 #include <new>
 
 #include "flux.h"  // Stage 3: per-track, per-revolution flux decode
+#include "state_load.h"
 
 namespace {
 
@@ -1235,7 +1236,25 @@ void fdc_load(void* self, const void* buf) {
                           (f->cmd[3] == 0 || f->cmd[3] > kMaxSectors ||
                            f->fmt_pos >= f->cmd[3] * 4);
   if (f->fmt_pos >= sizeof(f->fmt_ids)) f->fmt_pos = 0;
-  if (bad_cmd || bad_format || f->phase > PH_BUSY) enter_cmd(f);
+  // A write or FORMAT under way when the blob was taken would land on the
+  // disc inserted NOW, at offsets the file chose (data_pos, trk_begin/end,
+  // wr_st2_off): the medium is not part of the blob. Abort it instead.
+  const uint8_t op = f->cmd[C_CODE] & 0x1F;
+  const bool writing =
+      (f->phase == PH_EXEC || f->phase == PH_BUSY) &&
+      (op == 0x05 || op == 0x09 || op == 0x0D || f->pending == P_FORMAT_DONE);
+  if (bad_cmd || bad_format || writing || f->phase > PH_BUSY) {
+    enter_cmd(f);
+    f->pending = P_NONE;
+  }
+  if (f->pending > P_FORMAT_DONE) f->pending = P_NONE;
+  if (f->motor_st > M_READY) f->motor_st = M_OFF;
+  hw_load::norm_bool(f->dir_to_cpu);
+  hw_load::norm_bool(f->motor);
+  hw_load::norm_bool(f->access_prev);
+  hw_load::norm_bools(f->seek_done);
+  hw_load::norm_bools(f->status_changed);
+  hw_load::norm_bools(f->seeking);
 }
 
 }  // namespace

@@ -10,6 +10,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 // The 17-byte unlock knock, written to the CRTC register-select port
@@ -741,6 +743,22 @@ void asic_load(void* self, const void* buf) {
   if (a->dma_cur == 3 && a->dma_phase > DMA_WAIT_BUSAK)
     a->dma_phase = DMA_IDLE;  // the phases past the grant index dma_cur
   if (a->classic_pen > 16) a->classic_pen = 0;
+  // Sprite pixels are 4-bit palette indices (16 + pixel) and magnifications
+  // are 0/1/2/4, exactly as the register-page writes decode them.
+  for (auto& sprite : a->sprite_px)
+    for (auto& column : sprite)
+      for (uint8_t& px : column) px &= 0x0F;
+  for (int i = 0; i < 16; ++i) {
+    if (a->sprite_mx[i] != 4) a->sprite_mx[i] = decode_mag(a->sprite_mx[i]);
+    if (a->sprite_my[i] != 4) a->sprite_my[i] = decode_mag(a->sprite_my[i]);
+  }
+  a->dma_psg_r &= 0x0F;
+  a->cpu_psg_reg &= 0x0F;
+  hw_load::norm_bool(a->knock_prev);
+  hw_load::norm_bool(a->pgwr_prev);
+  hw_load::norm_bool(a->dma_hsync_prev);
+  hw_load::norm_bool(a->dma_fired_this_line);
+  hw_load::norm_bool(a->pri_pending);
   // Any load moves the snapshot inputs out from under a cached generation —
   // re-key past every generation this process has seen.
   a->vid_gen = live_gen + 1;
