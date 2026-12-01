@@ -730,8 +730,9 @@ size_t asic_dev_state_size(const void* /*unused*/) {
 }
 void asic_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] =
-      5;  // v5 the palette write phase; v4 the PSG selection snoop; v3 the ack
+  // v5 appends the palette write phase, v4 the PSG selection snoop, v3 the
+  // acknowledge state.
+  b[0] = 5;
   std::memcpy(b + 1, self, sizeof(asic_state));
   // vid_gen is a session-local cache key, not machine state: zero it in the
   // blob so saves stay canonical (byte-identical for identical hardware

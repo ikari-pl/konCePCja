@@ -91,9 +91,8 @@ uint8_t disp_skew(const crtc_state* c) {
   if (c->type == 1 || c->type == 2) return 0;
   const uint8_t s = static_cast<uint8_t>((c->reg[8] >> 4) & 3);
   if (s == 3) return 0xFF;
-  // (The Plus extend-border bit does NOT delay the window - a GX4000 photo,
-  // HW-28: the first character is covered by the border, the right edge
-  // stays; the video device paints it.)
+  // The Plus extend-border bit does not delay the window (GX4000 photo
+  // HW-28): the video device paints the first character as border instead.
   return s;
 }
 
@@ -132,7 +131,7 @@ void check_vsync_start(crtc_state* c) {
 // compares the split line with the scanline counter as the frame runs, so a
 // program may re-arm &6801-&6803 mid-frame for a second split (zakcpc's verb
 // band at line 144 after the room band's split - AceDL, MAME and a GX4000
-// honour it); a once-per-frame latch ignored every split after the first.
+// honour it).
 void snapshot_split(crtc_state* c) {
   c->plus_split = false;
   if (!c->asic || !asic_vid_active(c->asic)) return;

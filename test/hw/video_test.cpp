@@ -873,16 +873,16 @@ void bus_pgwrite_live(Board* bd, uint16_t addr, uint8_t val) {
 constexpr uint32_t kRed = 0xFF0000, kYellow = 0xFFFF00, kCyan = 0x00FFFF,
                    kBlue = 0x0000FF;
 
-// Run frame 1 up to the middle of a display line, `extra` board ticks (one
-// T-state, four master phases, each) further, and return the transition row/x
-// of a palette write made there by `write`: entry 3 (yellow) becomes cyan. *k
-// gets asic_vid_pal_offset.
 struct Transition {
   int row = -1;
   int x = -1;  // first cyan pixel of the row with both colours
   int rows_with_both = 0;
   bool ordered = true;  // every yellow pixel of that row lies left of x
 };
+// Run frame 1 up to the middle of a display line, `extra` board ticks (one
+// T-state, four master phases, each) further, and return the transition row/x
+// of a palette write made there by `write`: entry 3 (yellow) becomes cyan. *k
+// gets asic_vid_pal_offset.
 template <typename Write>
 Transition palette_write_mid_line(int extra, Write write, int* k) {
   PlusRig rig(0);
