@@ -221,21 +221,25 @@ void Machine::set_tape_line(bool level) {
 void Machine::set_crtc_type(uint8_t type) { crtc_set_type(&cdev_, type); }
 
 // The device-state blob (Machine::save_devices; the .SNA KCDV chunk):
-//   "KBRD"  u16 format version  u16 device count  u8 host byte order
-//   per device, in board order: u8 name length, the name (Device::name),
+//   "KBRD"  u16 format version  u16 record count  u8 host byte order
+//   per record, in board order: u8 name length, the name (Device::name),
 //     u64 state size, the device's own state blob
 //   the committed Bus (sizeof(Bus) bytes), u64 master cycles
-// The framing integers (version, count, sizes, master cycles) are
-// little-endian. The device blobs and the Bus are the host's own memory
+// A record per device, except that the KCDV chunk leaves out the unplugged
+// peripherals. The framing integers (version, count, sizes, master cycles)
+// are little-endian. The device blobs and the Bus are the host's own memory
 // layout (memcpy), so the byte-order byte (1 = little-, 2 = big-endian)
 // must match this host's. load_devices accepts a blob only when that byte
-// and its device table (count, names, sizes) are exactly this board's; it
-// then hands each device its own blob, and each device's load() keeps the
-// values it takes in range (the table proves the layout, not the values).
+// and its records (names in board order, each device at most once, sizes)
+// fit this board; it then hands each recorded device its own blob, and each
+// device's load() keeps the values it takes in range (the table proves the
+// layout, not the values). A device without a record keeps its state.
 namespace {
 
 constexpr uint8_t kDevBlobMagic[4] = {'K', 'B', 'R', 'D'};
-constexpr uint16_t kDevBlobVersion = 2;  // 2: + the host byte-order byte
+// 2: + the host byte-order byte. 3: records only for the devices saved, and
+// the plotter's record holds only the segments drawn.
+constexpr uint16_t kDevBlobVersion = 3;
 
 uint8_t host_byte_order() {
   const uint16_t probe = 1;
@@ -270,15 +274,19 @@ size_t Machine::devices_blob_size() const {
   return total + sizeof(Bus) + 8;
 }
 
-std::vector<uint8_t> Machine::save_devices() const {
+std::vector<uint8_t> Machine::save_devices(bool skip_unplugged) const {
   std::vector<uint8_t> blob;
   blob.reserve(devices_blob_size());
   blob.insert(blob.end(), kDevBlobMagic, kDevBlobMagic + sizeof(kDevBlobMagic));
   put_le(blob, kDevBlobVersion, 2);
-  put_le(blob, static_cast<uint64_t>(board_.count), 2);
+  const size_t count_at = blob.size();
+  put_le(blob, 0, 2);  // the record count, written below
   blob.push_back(host_byte_order());
+  uint16_t records = 0;
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
+    if (skip_unplugged && unplugged(dev.self)) continue;
+    ++records;
     const size_t len = name_len(dev);
     blob.push_back(static_cast<uint8_t>(len));
     blob.insert(blob.end(), dev.name, dev.name + len);
@@ -288,6 +296,8 @@ std::vector<uint8_t> Machine::save_devices() const {
     blob.resize(at + n);
     dev.save(dev.self, blob.data() + at);
   }
+  blob[count_at] = static_cast<uint8_t>(records);
+  blob[count_at + 1] = static_cast<uint8_t>(records >> 8);
   const size_t tail = blob.size();
   blob.resize(tail + sizeof(Bus));
   std::memcpy(blob.data() + tail, &board_.bus, sizeof(Bus));
@@ -310,39 +320,55 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
   if (get_le(p + 4, 2) != kDevBlobVersion)
     return refuse("device-state format version " +
                   std::to_string(get_le(p + 4, 2)));
-  if (get_le(p + 6, 2) != static_cast<uint64_t>(board_.count))
-    return refuse("holds " + std::to_string(get_le(p + 6, 2)) +
+  const uint64_t records = get_le(p + 6, 2);
+  if (records > static_cast<uint64_t>(board_.count))
+    return refuse("holds " + std::to_string(records) +
                   " devices, the board has " + std::to_string(board_.count));
   if (p[8] != host_byte_order())
     return refuse(p[8] == 1 || p[8] == 2
                       ? "saved on a host of the other byte order"
                       : "unknown byte order");
   size_t at = 9;
-  std::vector<size_t> state_at(static_cast<size_t>(board_.count));
-  for (int i = 0; i < board_.count; ++i) {
-    const Device& dev = board_.dev[i];
+  // Where each board device's record starts; 0 = no record.
+  std::vector<size_t> state_at(static_cast<size_t>(board_.count), 0);
+  int next = 0;  // records come in board order, each device at most once
+  for (uint64_t r = 0; r < records; ++r) {
     if (size - at < 1) return refuse("truncated");
     const size_t len = p[at++];
     if (size - at < len) return refuse("truncated");
-    if (len != name_len(dev) || std::memcmp(p + at, dev.name, len) != 0)
-      return refuse(std::string("device ") + std::to_string(i) + " is not \"" +
-                    dev.name + "\"");
+    const std::string name(reinterpret_cast<const char*>(p + at), len);
     at += len;
+    while (next < board_.count &&
+           (name_len(board_.dev[next]) != len ||
+            std::memcmp(board_.dev[next].name, name.data(), len) != 0))
+      ++next;
+    if (next == board_.count)
+      return refuse("record " + std::to_string(r) + " (\"" + name +
+                    "\") is no device of this board, or out of order");
+    const Device& dev = board_.dev[next];
     if (size - at < 8) return refuse("truncated");
     const uint64_t n = get_le(p + at, 8);
     at += 8;
-    if (n != dev.state_size(dev.self))
-      return refuse(std::string("\"") + dev.name + "\" state is " +
-                    std::to_string(n) + " bytes, this build's is " +
-                    std::to_string(dev.state_size(dev.self)));
     if (size - at < n) return refuse("truncated");
-    state_at[static_cast<size_t>(i)] = at;
+    // The plotter's state holds the segments drawn, so its size varies:
+    // the blob itself must say it is this long. Every other device's is
+    // fixed by this build.
+    const bool fits =
+        dev.self == pldev_.self
+            ? plotter_hp7470a_state_fits(p + at, static_cast<size_t>(n)) != 0
+            : n == dev.state_size(dev.self);
+    if (!fits)
+      return refuse(std::string("\"") + dev.name + "\" state is " +
+                    std::to_string(n) + " bytes, not a size this build loads");
+    state_at[static_cast<size_t>(next)] = at;
     at += static_cast<size_t>(n);
+    ++next;
   }
   if (size - at != sizeof(Bus) + 8) return refuse("bad bus/clock tail");
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
-    dev.load(dev.self, p + state_at[static_cast<size_t>(i)]);
+    const size_t from = state_at[static_cast<size_t>(i)];
+    if (from != 0) dev.load(dev.self, p + from);
   }
   std::memcpy(&board_.bus, p + at, sizeof(Bus));
   hw_load::norm_bus(board_.bus);  // file bytes: every line 0/1
@@ -1604,6 +1630,57 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   return fs_cut_;
 }
 
+bool Machine::unplugged(const void* s) const {
+  if (s == addev_.self) {
+    AmdrumRegs r;
+    amdrum_peek(&addev_, &r);
+    return !r.plugged;
+  }
+  if (s == axdev_.self) {
+    AmxRegs r;
+    amx_peek(&axdev_, &r);
+    return !r.plugged;
+  }
+  if (s == mfdev_.self) {
+    Mf2Regs r;
+    mf2_peek(&mfdev_, &r);
+    return !r.plugged;
+  }
+  if (s == swdev_.self) {
+    SmartwatchRegs r;
+    smartwatch_peek(&swdev_, &r);
+    return !r.plugged;
+  }
+  if (s == sfdev_.self) {
+    Sf2Regs r;
+    sf2_peek(&sfdev_, &r);
+    return !r.plugged;
+  }
+  if (s == m4dev_.self) {
+    M4Regs r;
+    m4_peek(&m4dev_, &r);
+    return !r.plugged;
+  }
+  if (s == adev_.self)
+    return !asic_vid_active(&adev_);  // returns the ASIC's plugged flag
+  if (s == rsdev_.self) {
+    Rs232Regs r;
+    rs232_peek(&rsdev_, &r);
+    return !r.plugged;
+  }
+  if (s == pldev_.self) {
+    PlotterRegs r;
+    plotter_hp7470a_peek(&pldev_, &r);
+    return !r.plugged;
+  }
+  if (s == lgdev_.self) {
+    LightGunRegs r;
+    light_gun_peek(&lgdev_, &r);
+    return !r.plugged;
+  }
+  return false;
+}
+
 void Machine::recompose_active() {
   if (active_override_) return;  // KONCPC_ACTIVE pins the set manually
   // Drop structurally-dormant peripherals from the per-cycle tick list. Each of
@@ -1620,50 +1697,10 @@ void Machine::recompose_active() {
   int n = 0;
   for (int i = 0; i < board_.count; ++i) {
     const void* s = board_.dev[i].self;
-    bool dormant = false;
-    if (s == addev_.self) {
-      AmdrumRegs r;
-      amdrum_peek(&addev_, &r);
-      dormant = !r.plugged;
-    } else if (s == axdev_.self) {
-      AmxRegs r;
-      amx_peek(&axdev_, &r);
-      dormant = !r.plugged;
-    } else if (s == mfdev_.self) {
-      Mf2Regs r;
-      mf2_peek(&mfdev_, &r);
-      dormant = !r.plugged;
-    } else if (s == swdev_.self) {
-      SmartwatchRegs r;
-      smartwatch_peek(&swdev_, &r);
-      dormant = !r.plugged;
-    } else if (s == sfdev_.self) {
-      Sf2Regs r;
-      sf2_peek(&sfdev_, &r);
-      dormant = !r.plugged;
-    } else if (s == m4dev_.self) {
-      M4Regs r;
-      m4_peek(&m4dev_, &r);
-      dormant = !r.plugged;
-    } else if (s == adev_.self) {
-      dormant = !asic_vid_active(&adev_);  // returns the ASIC's plugged flag
-    } else if (s == rsdev_.self) {
-      Rs232Regs r;
-      rs232_peek(&rsdev_, &r);
-      dormant = !r.plugged;
-    } else if (s == pldev_.self) {
-      PlotterRegs r;
-      plotter_hp7470a_peek(&pldev_, &r);
-      dormant = !r.plugged;
-    } else if (s == lgdev_.self) {
-      LightGunRegs r;
-      light_gun_peek(&lgdev_, &r);
-      dormant = !r.plugged;
-    } else if (s == prdev_.self) {
-      // The debug probe: inert while nothing is armed (no bp/wp/io/tap/latch).
-      // Its tick no-ops in that state, so skipping it is byte-identical.
-      dormant = !probe_active(&prdev_);
-    }
+    // The debug probe: inert while nothing is armed (no bp/wp/io/tap/latch).
+    // Its tick no-ops in that state, so skipping it is byte-identical.
+    const bool dormant =
+        s == prdev_.self ? !probe_active(&prdev_) : unplugged(s);
     if (!dormant) board_.tick_order[n++] = i;
   }
   board_.active_count = n;

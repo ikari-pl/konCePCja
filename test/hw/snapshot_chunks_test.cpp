@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -549,12 +550,37 @@ const DevRecord& record(const std::vector<DevRecord>& recs, const char* name) {
   return recs.front();
 }
 
-// `blob` with one device's state (past its version byte) overwritten:
+void put_u32(std::vector<uint8_t>& blob, size_t at, uint32_t v) {
+  std::memcpy(&blob[at], &v, sizeof(v));
+}
+
+// `blob` with the plotter's record holding `segs` more (zeroed) segments,
+// its count claiming `claim` of them all told, and its size field fixed up.
+std::vector<uint8_t> grow_plotter(std::vector<uint8_t> blob, uint32_t segs,
+                                  uint32_t claim) {
+  const DevRecord r = record(device_records(blob), "plotter-hp7470a");
+  const size_t more = static_cast<size_t>(segs) * sizeof(PlotSeg);
+  blob.insert(blob.begin() + static_cast<std::ptrdiff_t>(r.at + r.size), more,
+              0);
+  const uint64_t size = r.size + more;
+  for (int k = 0; k < 8; ++k)
+    blob[r.at - 8 + k] = static_cast<uint8_t>(size >> (8 * k));
+  put_u32(blob, r.at + 1, claim);
+  return blob;
+}
+
+// The plotter's segment count (bytes 1-4 of its state) sets its record's
+// length: framing, like the device table, so hostile() leaves it alone.
+size_t framing_bytes(const DevRecord& r) {
+  return r.name == "plotter-hp7470a" ? 5 : 1;
+}
+
+// `blob` with one device's state (past its framing) overwritten:
 // `seed` 0 fills it with `fill`, any other seed with pseudo-random bytes.
 std::vector<uint8_t> hostile(std::vector<uint8_t> blob, const DevRecord& r,
                              uint8_t fill, uint32_t seed = 0) {
   std::mt19937 rng(seed);
-  for (size_t i = r.at + 1; i < r.at + r.size; ++i)
+  for (size_t i = r.at + framing_bytes(r); i < r.at + r.size; ++i)
     blob[i] = seed == 0 ? fill : static_cast<uint8_t>(rng());
   return blob;
 }
@@ -763,8 +789,9 @@ TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
     EXPECT_EQ(s.fifo_used, 0);
   }
   for (const uint8_t fill : {0xFF, 0x7F}) {  // plotter: NaN, then 3.4e38
-    ASSERT_TRUE(
-        b.load_devices(hostile(blob, record(recs, "plotter-hp7470a"), fill)));
+    const std::vector<uint8_t> drawn = grow_plotter(blob, 4, 4);
+    ASSERT_TRUE(b.load_devices(hostile(
+        drawn, record(device_records(drawn), "plotter-hp7470a"), fill)));
     PlotterRegs p{};
     plotter_hp7470a_peek(b.plotter(), &p);
     // Bit-wise, read through memory: under -ffast-math a float argument is
@@ -796,6 +823,69 @@ TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
     rs232_peek(b.rs232_card(), &r);
     EXPECT_LE(r.fifo_depth, 3);
   }
+}
+
+// The plotter's record is as long as the segments its count claims: a count
+// past the record's end (or past the segment store) is refused whole.
+TEST_F(SnapshotChunks, PlotterCountBeyondItsRecordIsRefused) {
+  subcycle::Machine a;
+  build_plus(a);
+  a.run_frame();
+  const std::vector<uint8_t> blob = a.save_devices();
+  subcycle::Machine b;
+  build_plus(b);
+  const std::vector<uint8_t> before = b.save_devices();
+  const uint32_t zero = 0;
+  const DevRecord r = record(device_records(blob), "plotter-hp7470a");
+  ASSERT_EQ(std::memcmp(&blob[r.at + 1], &zero, 4), 0) << "a fresh page";
+  for (const uint32_t claim : {1u, 3u, 16385u, 0xFFFFFFFFu}) {
+    SCOPED_TRACE(claim);
+    std::vector<uint8_t> bad = grow_plotter(blob, 2, claim);
+    std::string why;
+    EXPECT_FALSE(b.load_devices(bad, &why));
+    EXPECT_NE(why.find("plotter-hp7470a"), std::string::npos) << why;
+    EXPECT_EQ(b.save_devices(), before) << "a refused blob changes nothing";
+  }
+  // Store full: 16384 segments are fine, one more is not (above).
+  EXPECT_TRUE(b.load_devices(grow_plotter(blob, 16384, 16384)));
+  const PlotSeg* segs = nullptr;
+  EXPECT_EQ(plotter_hp7470a_segments(b.plotter(), &segs), 16384u);
+}
+
+// The .SNA KCDV chunk holds no record for a peripheral that is not plugged
+// in, and loading it leaves such a device as the live machine has it.
+TEST_F(SnapshotChunks, KcdvLeavesOutUnpluggedDevices) {
+  subcycle::Machine a;
+  build_classic(a);
+  a.run_frame();
+  const std::vector<uint8_t> f = save(a);
+  const std::vector<Chunk> cs = chunks_of(f);
+  const Chunk* c = find_chunk(cs, "KCDV");
+  ASSERT_NE(c, nullptr);
+  const std::vector<uint8_t> kcdv(
+      f.begin() + static_cast<std::ptrdiff_t>(c->at + 8),
+      f.begin() + static_cast<std::ptrdiff_t>(c->at + 8 + c->len));
+  std::vector<std::string> names;
+  size_t state = 0;
+  for (const DevRecord& r : device_records(kcdv)) {
+    names.push_back(r.name);
+    if (r.name != "memory") state += r.size;
+  }
+  for (const char* gone : {"plotter-hp7470a", "asic", "m4", "mf2", "rs232",
+                           "symbiface", "amx", "light-gun"})
+    EXPECT_EQ(std::find(names.begin(), names.end(), gone), names.end()) << gone;
+  for (const char* kept : {"z80", "crtc", "gate-array", "memory", "fdc"})
+    EXPECT_NE(std::find(names.begin(), names.end(), kept), names.end()) << kept;
+  EXPECT_LT(state, 64u * 1024) << "a fresh board's state, memory aside";
+
+  subcycle::Machine b;
+  build_classic(b);
+  plotter_hp7470a_set_plugged(b.plotter(), 1);
+  ASSERT_EQ(load(b, f), 0);
+  EXPECT_EQ(b.master_cycle(), a.master_cycle()) << "KCDV applied";
+  PlotterRegs p{};
+  plotter_hp7470a_peek(b.plotter(), &p);
+  EXPECT_EQ(p.plugged, 1) << "no record: the live plotter is kept";
 }
 
 // The CRTC variant is a strap (a reset keeps it, and the host sets it only

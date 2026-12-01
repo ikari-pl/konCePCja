@@ -357,7 +357,10 @@ void rs232_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
 void rs232_dev_reset(void* self) {
   rs232_state* s = self_of(self);
   const uint8_t plugged = s->plugged;  // a reset is not an unplug
-  *s = rs232_state{};
+  // Value-init via placement-new, never `*s = rs232_state{}`: the save blob
+  // is the whole struct, padding included, and that aggregate temporary's
+  // padding is indeterminate (MSVC Win32 copied it in; see psg_reset).
+  s = new (self) rs232_state();
   s->plugged = plugged;
 }
 

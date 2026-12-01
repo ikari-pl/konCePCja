@@ -855,9 +855,9 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
   // KCDV (zakcpc): konCePCja's whole-board device state - exact, preferred.
   // "CPC+": the standard Plus chunk (cpcwiki SNA format; what other
   // emulators write) - applied when there is no usable KCDV.  Unknown chunks
-  // are skipped; a file without either loads as before.  A chunk is read
-  // only when its length is the one this board expects, and never past the
-  // end of the file.
+  // are skipped; a file without either loads as before.  A CPC+ chunk is
+  // read only when its length is the standard one, and no chunk is ever
+  // read past the end of the file.
   std::vector<uint8_t> kcdv, plus;
   uint64_t left = 0;
   {
@@ -868,7 +868,6 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
     }
     if (here < 0 || fseek(pfile, here, SEEK_SET) != 0) left = 0;
   }
-  const size_t kcdv_len = m.devices_blob_size();
   while (left >= 8) {
     uint8_t ch[8];
     if (fread(ch, 8, 1, pfile) != 1) break;
@@ -886,13 +885,7 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
     }
     std::vector<uint8_t>* want = nullptr;
     if (id == "KCDV") {
-      if (len == kcdv_len) {
-        want = &kcdv;
-      } else {
-        LOG_ERROR("snapshot: KCDV chunk is "
-                  << len << " bytes, this board's is " << kcdv_len
-                  << " - ignored");
-      }
+      want = &kcdv;  // its size varies; load_devices checks every record
     } else if (id == "CPC+") {
       if (len == ASIC_PLUS_CHUNK_SIZE) {
         want = &plus;
@@ -1060,8 +1053,8 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
     plus_chunk_build(m, ch + 8);
     if (fwrite(ch, sizeof(ch), 1, f) != 1) ok = ERR_SNA_WRITE;
   }
-  if (ok == 0) {  // KCDV: the whole board (see snapshot_load_machine)
-    const std::vector<uint8_t> blob = m.save_devices();
+  if (ok == 0) {  // KCDV: the board, peripherals that are plugged in only
+    const std::vector<uint8_t> blob = m.save_devices(true);
     const uint32_t len = static_cast<uint32_t>(blob.size());
     const uint8_t ch[8] = {'K',
                            'C',
