@@ -389,3 +389,20 @@ TEST(GateArray, VideoFetchSlotsDriveTheRamBus) {
   }
   EXPECT_EQ(fetches, 8) << "exactly two video fetches per µs, every µs";
 }
+
+// A reset must leave the same bytes whatever the storage held before: the
+// save blob is the whole struct, padding included, and the replay and KCDV
+// hashes compare it byte for byte. `*g = ga_state{}` copied a temporary's
+// indeterminate padding in (MSVC Win32 hashed two fresh machines apart).
+TEST(GateArray, ResetLeavesTheSameBlobWhateverTheStorageHeld) {
+  std::vector<uint8_t> blob[2];
+  for (int i = 0; i < 2; ++i) {
+    std::vector<uint8_t> mem(ga_state_size(), i ? 0xA5 : 0x00);
+    Device d = ga_init(mem.data());
+    std::memset(mem.data(), i ? 0x5A : 0xFF, mem.size());  // dirty it all
+    d.reset(d.self);
+    blob[i].resize(d.state_size(d.self));
+    d.save(d.self, blob[i].data());
+  }
+  EXPECT_EQ(blob[0], blob[1]);
+}
