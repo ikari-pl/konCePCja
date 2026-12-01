@@ -104,6 +104,22 @@ void mem_peek_ram_range(const Device* dev, uint16_t addr, uint8_t* dst,
 const uint8_t* mem_lower_rom(const Device* dev);
 const uint8_t* mem_upper_rom(const Device* dev, uint8_t n);
 
+/* What a CPU READ of 16K slot (0-3) answers from right now, resolved through
+ * the same predicates the read path uses (lower/upper ROM enables, the Plus
+ * RMR2 low-ROM slot, the ASIC register page, the PAL banking). Pure peek. */
+typedef enum MemSlotKind : uint8_t {
+  MEM_SLOT_RAM = 0,       /* number = physical RAM page (PAL table, 0-7) */
+  MEM_SLOT_LOWER_ROM = 1, /* number = 0 (the firmware) */
+  MEM_SLOT_UPPER_ROM = 2, /* number = ROM serving it (0 = the built-in one) */
+  MEM_SLOT_CART = 3,      /* Plus: number = the cartridge bank serving it */
+  MEM_SLOT_ASIC = 4       /* Plus: the ASIC register page (&4000-&7FFF) */
+} MemSlotKind;
+typedef struct MemSlotSource {
+  MemSlotKind kind;
+  uint8_t number;
+} MemSlotSource;
+MemSlotSource mem_slot_source(const Device* dev, uint8_t slot);
+
 /* --- Fast-tier batch seam (memory-device.md §batch, plan §4.3) ---
  *
  * The same CPU-visible view as mem_peek_cpu/mem_poke_cpu, but table-driven:
