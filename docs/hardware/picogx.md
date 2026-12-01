@@ -76,7 +76,8 @@ Enable with `[system] picogx=1` (or `-O system.picogx=1`); off by default.
 `mem_state` v2 tail: the FSM (`pgx_seq`, `pgx_mode`, `pgx_wpos`, the
 per-access latch) and a commit counter; v3 adds the busy count.  The 16 KB
 buffer is host-owned wiring (zeroed in the blob, like the cartridge
-image).  v1 and v2 memory blobs still load (the PicoGX starts idle).
+image).  v1 and v2 memory blobs still load: a v1 blob starts the PicoGX idle; a v2
+blob carries its recogniser and starts not busy.
 
 MODEL: a machine reset (F5, an SNA load) is a power-on for the cartridge:
 normal mode, no half-seen sequence, not busy - bank 0 serves the ROM.  The

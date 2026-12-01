@@ -19,7 +19,9 @@
 #include "emu_frame.h"
 #include "koncepcja.h"
 #include "picogx_save_path.h"
+#include "subcycle/machine.h"
 #include "subcycle_bridge.h"
+#include "z80_view.h"
 
 extern t_CPC CPC;
 extern std::unique_ptr<byte[]> pbCartridgeImage;
@@ -411,6 +413,20 @@ TEST_F(PicoGxBridgeTest, AnExitWritesAPendingSave) {
   frames(3);
   ASSERT_FALSE(std::filesystem::exists(sav_));
   std::filesystem::remove(dir_ / "saves");
+  subcycle_bridge_write_back_discs();
+  EXPECT_EQ(slurp(sav_), expected());
+}
+
+// A commit made by debugger steps (IPC step, DevTools Step In/Over/Out) never
+// runs debug_sync, so nothing has seen it: the exit must still write it.
+TEST_F(PicoGxBridgeTest, AnExitWritesACommitMadeWhileStepping) {
+  start();
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  for (int i = 0; i < 200000 && m->picogx_commits() == 0; ++i)
+    z80_step_instruction();
+  ASSERT_NE(0u, m->picogx_commits()) << "the stub never committed";
+  ASSERT_FALSE(std::filesystem::exists(sav_));
   subcycle_bridge_write_back_discs();
   EXPECT_EQ(slurp(sav_), expected());
 }
