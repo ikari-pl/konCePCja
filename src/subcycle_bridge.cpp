@@ -403,7 +403,6 @@ void apply_tier_policy(Bridge& b) {
 
 namespace {
 void pgx_plug(Bridge& b);  // the PicoGX save channel (defined below)
-void pgx_write_pending(Bridge& b, bool force);  // ...its .SAV write
 }  // namespace
 
 bool subcycle_bridge_start() {
@@ -1098,16 +1097,6 @@ struct PicoGxHost {
   uint32_t failed_at = 0;       // the commit count whose write failed (logged)
   int retry_in = 0;             // frames until that write is tried again
   bool primary_warned = false;  // the primary's failure was logged once
-  void clear() {
-    save.clear();
-    primary.clear();
-    fallback.clear();
-    seen = 0;
-    pending = false;
-    failed_at = 0;
-    retry_in = 0;
-    primary_warned = false;
-  }
 };
 PicoGxHost g_pgx;
 std::string g_pgx_pref_override;  // tests: the pref dir, instead of SDL's
@@ -1270,8 +1259,7 @@ void pgx_write_pending(Bridge& b, bool force) {
 // last write of a commit that is on no disk, and if that fails too, say so -
 // the save is lost and nothing else will tell the user.
 void pgx_release(Bridge& b) {
-  if (g_pgx.save.empty()) return;
-  if (!g_pgx.pending) return;
+  if (!g_pgx.pending) return;  // (never set without a save buffer)
   pgx_write_pending(b, true);
   if (g_pgx.pending)
     LOG_ERROR(
@@ -1284,17 +1272,13 @@ void pgx_release(Bridge& b) {
 void pgx_unplug(Bridge& b) {
   pgx_release(b);
   b.machine.attach_picogx(nullptr);  // first: the Device holds g_pgx.save
-  g_pgx.clear();
+  g_pgx = PicoGxHost{};
 }
 
 void pgx_plug(Bridge& b) {
-  if (!CPC.devices.picogx || CPC.model != 3 || pbCartridgeImage == nullptr) {
-    pgx_unplug(b);
+  pgx_unplug(b);  // the outgoing buffer, if any, is about to be replaced
+  if (!CPC.devices.picogx || CPC.model != 3 || pbCartridgeImage == nullptr)
     return;
-  }
-  pgx_release(b);
-  b.machine.attach_picogx(nullptr);  // the buffer is about to be replaced
-  g_pgx.clear();
   g_pgx.save.assign(0x4000, 0x00);
   const std::string entry = pgx_archive_entry(CPC.cartridge);
   g_pgx.primary = picogx_save_path(CPC.cartridge.file, entry);
@@ -1306,11 +1290,7 @@ void pgx_plug(Bridge& b) {
   if (!pgx_is_regular(g_pgx.fallback) || !pgx_read_save(g_pgx.fallback))
     pgx_read_save(g_pgx.primary);
   b.machine.attach_picogx(g_pgx.save.data());
-  // system.picogx_busy_ms: the time after a commit in which the device takes
-  // no command (frames of 20 ms, rounded up, at most a uint16_t).  Default
-  // 100 ms: a real PicoGX ignored a READ issued straight after a write's stop
-  // (zakcpc HW-31b rev 2); its true duration is unmeasured - 100 ms is a
-  // conservative stand-in.
+  // The real busy time is unmeasured (docs/hardware/picogx.md §2).
   b.machine.picogx_set_busy_frames(
       picogx_busy_frames(CPC.devices.picogx_busy_ms));
   g_pgx.seen = b.machine.picogx_commits();

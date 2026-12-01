@@ -159,13 +159,6 @@ class PicoGxBridgeTest : public testing::Test {
     for (int i = 0; i < n; ++i)
       ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame());
   }
-  static std::vector<uint8_t> expected() {
-    std::vector<uint8_t> want(0x4000, 0);
-    want[0] = 0x11;
-    want[1] = 0x22;
-    want[2] = 0x33;
-    return want;
-  }
 
   // Put a regular file where `p` should be a directory: nothing can be
   // created under it.
@@ -179,8 +172,8 @@ class PicoGxBridgeTest : public testing::Test {
     std::ofstream f(p, std::ios::binary);
     f << std::string(n, v);
   }
-  // expected() over a save that held `n` bytes of `v` before the commit.
-  static std::vector<uint8_t> expected_over(size_t n, uint8_t v) {
+  // The stub's commit (11 22 33) over a save that held `n` bytes of `v`.
+  static std::vector<uint8_t> expected(size_t n = 0, uint8_t v = 0) {
     std::vector<uint8_t> want(0x4000, 0);
     std::fill(want.begin(), want.begin() + static_cast<std::ptrdiff_t>(n), v);
     want[0] = 0x11;
@@ -223,10 +216,7 @@ TEST_F(PicoGxBridgeTest, ACommitWritesTheSaveOnce) {
 TEST_F(PicoGxBridgeTest, APlantedSymlinkIsReplacedNotFollowed) {
   std::filesystem::create_directories(sav_.parent_path());
   const std::filesystem::path target = dir_ / "elsewhere.bin";
-  {
-    std::ofstream f(target, std::ios::binary);
-    f << std::string(0x4000, '\xAA');
-  }
+  fill(target, 0x4000, '\xAA');
   std::error_code ec;
   std::filesystem::create_symlink(target, sav_, ec);
   if (ec) GTEST_SKIP() << "cannot create a symlink here: " << ec.message();
@@ -281,7 +271,7 @@ TEST_F(PicoGxBridgeTest, AnExistingSaveIsLoaded) {
   fill(sav_, 0x4000, '\xAA');
   start();
   frames(3);
-  EXPECT_EQ(slurp(sav_), expected_over(0x4000, 0xAA));
+  EXPECT_EQ(slurp(sav_), expected(0x4000, 0xAA));
 }
 
 // A short .SAV loads what it has; the rest of the 16K stays blank.
@@ -289,7 +279,7 @@ TEST_F(PicoGxBridgeTest, AShortSaveLoadsWhatItHas) {
   fill(sav_, 0x100, '\xAA');
   start();
   frames(3);
-  EXPECT_EQ(slurp(sav_), expected_over(0x100, 0xAA));
+  EXPECT_EQ(slurp(sav_), expected(0x100, 0xAA));
 }
 
 // A fallback is there only when the last write could not reach the primary
@@ -303,7 +293,7 @@ TEST_F(PicoGxBridgeTest, AFallbackWinsOverThePrimaryEvenWhenOlder) {
   std::filesystem::last_write_time(fallback_, now - std::chrono::hours(1));
   start();
   frames(3);
-  EXPECT_EQ(slurp(sav_), expected_over(0x4000, 0xBB));
+  EXPECT_EQ(slurp(sav_), expected(0x4000, 0xBB));
   EXPECT_FALSE(std::filesystem::exists(fallback_)) << "stale twin kept";
 }
 
@@ -315,7 +305,7 @@ TEST_F(PicoGxBridgeTest, AFallbackWinsOverThePrimaryWhenNewer) {
   std::filesystem::last_write_time(fallback_, now);
   start();
   frames(3);
-  EXPECT_EQ(slurp(sav_), expected_over(0x4000, 0xBB));
+  EXPECT_EQ(slurp(sav_), expected(0x4000, 0xBB));
   EXPECT_FALSE(std::filesystem::exists(fallback_)) << "stale twin kept";
 }
 

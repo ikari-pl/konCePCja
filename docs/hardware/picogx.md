@@ -55,17 +55,18 @@ logged once and retried about once a second (50 frames), or at once on the
 next commit; a cartridge swap, a rebuild, a stop or an exit (any exit that
 writes back dirty discs: IPC `quit`, `-E`, SIGTERM, a window close) tries
 once more before the buffer goes, and logs `SAVE LOST` naming the file if
-that fails too.  A
-.SAV that is not a regular file (a symlink, a directory) is not loaded, and
-the rename replaces a symlink rather than writing through it.  When `<cart
+that fails too.  A .SAV that is not a regular file (a symlink, a directory)
+is not loaded, and the rename replaces a symlink rather than writing through
+it.  When `<cart
 dir>/saves` cannot be written the save goes to `saves/<name>-<hash>.SAV` in
 the user's preferences directory, the hash (FNV-1a of the cartridge's
 canonical path, symlinks resolved, and archive entry) keeping same-named
 cartridges apart.  A write that reaches `<cart dir>/saves` removes the
 preferences copy, so a preferences copy that exists holds the last save: it
 is loaded whenever it is there (no file times are compared - the two files
-may sit on filesystems with different clocks or timestamp precision).  The tier benchmark puts
-the save back after each of its runs, like the rest of the machine.
+may sit on filesystems with different clocks or timestamp precision).  The
+tier benchmark puts the save back after each of its runs, like the rest of
+the machine.
 
 Enable with `[system] picogx=1` (or `-O system.picogx=1`); off by default.
 `[system] picogx_busy_ms` (default 100) sets the busy time after a commit
@@ -76,8 +77,8 @@ Enable with `[system] picogx=1` (or `-O system.picogx=1`); off by default.
 `mem_state` v2 tail: the FSM (`pgx_seq`, `pgx_mode`, `pgx_wpos`, the
 per-access latch) and a commit counter; v3 adds the busy count.  The 16 KB
 buffer is host-owned wiring (zeroed in the blob, like the cartridge
-image).  v1 and v2 memory blobs still load: a v1 blob starts the PicoGX idle; a v2
-blob carries its recogniser and starts not busy.
+image).  v1 and v2 memory blobs still load: a v1 blob starts the PicoGX
+idle; a v2 blob carries its recogniser and starts not busy.
 
 MODEL: a machine reset (F5, an SNA load) is a power-on for the cartridge:
 normal mode, no half-seen sequence, not busy - bank 0 serves the ROM.  The

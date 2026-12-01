@@ -508,7 +508,9 @@ void mem_save(const void* self, void* buf) {
 }
 void mem_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] != 1 && b[0] != 2 && b[0] != 3) return;
+  // The blob's mem_state size: v1 and v2 predate the PicoGX tail's fields.
+  const size_t blob_state = mem_blob_state_size(b[0]);
+  if (blob_state == 0) return;
   const uint16_t busy_frames = self_of(self)->pgx_busy_frames;  // a setting
   // Preserve the caller-owned attachments across the blob copy (the expansion
   // pointer/length and the ROM table are live wiring, not serializable state).
@@ -526,16 +528,7 @@ void mem_load(void* self, const void* buf) {
   size_t blob_exp_len = 0;
   std::memcpy(&blob_exp_len, b + 1 + offsetof(mem_state, expansion_len),
               sizeof(size_t));
-  // v1 predates the PicoGX fields (the struct's tail): copy what it holds.
-  // The blob's mem_state size, and how much of it this version holds.
-  const size_t blob_state = mem_blob_state_size(b[0]);
-  size_t copy_len = offsetof(mem_state, pgx_save);  // v1
-  if (b[0] == 2) {
-    copy_len = offsetof(mem_state, pgx_busy);
-  } else if (b[0] == 3) {
-    copy_len = sizeof(mem_state);
-  }
-  std::memcpy(self, b + 1, copy_len);
+  std::memcpy(self, b + 1, blob_state);
   if (b[0] == 1) pgx_power_on(m);
   if (b[0] < 3) m->pgx_busy = 0;
   m->pgx_busy_frames = busy_frames;
