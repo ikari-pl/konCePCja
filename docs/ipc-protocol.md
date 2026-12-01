@@ -830,6 +830,18 @@ echo "rom list" | nc -w 1 localhost 6543
 echo "rom load 7 maxam.rom" | nc -w 1 localhost 6543
 ```
 
+## Plotter
+
+HP 7470A plotter emulation. The `export` path is relative to the emulator's
+working directory.
+
+| Command | Description |
+|---------|-------------|
+| `plotter status` | `OK pen=<n> pen_down=0\|1 x=<x> y=<y> segments=<n>` |
+| `plotter export [path]` | Write the current drawing as SVG (default `plotter_output.svg`). Reply `OK exported to <path>`. Errors: `ERR 403 path-traversal-blocked` (absolute path or `..`); `ERR 500 export-failed cannot-open <reason>` (the file could not be created); `ERR 500 export-failed write-error <reason>` (opened, but a write or the final flush failed, e.g. disk full). The token after `export-failed` is stable; `<reason>` is the OS's `strerror` text (locale-dependent, for humans) and runs to the end of the line |
+| `plotter clear` | Discard all drawn segments. `OK` |
+| `plotter` (no or unknown subcommand) | `ERR 400 usage: plotter (status\|export [path]\|clear)` |
+
 ## Serial Interface
 
 | Command | Description |

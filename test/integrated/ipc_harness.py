@@ -2215,6 +2215,42 @@ def test_config_save_apply_refused_from_event():
     return True
 
 
+def test_plotter_export_reason():
+    """plotter export failure carries the OS reason in the ERR line.
+
+    A path in a nonexistent directory must fail with ERR 500 export-failed
+    plus the strerror text, not a bare ERR; a writable path must still
+    export. The success file is removed afterwards.
+    """
+    print("Running plotter export reason test...")
+    tmp_svg = 'plotter_export_test_tmp.svg'
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        emu.ipc.pause()
+        try:
+            ok, resp = emu.ipc.send_command('plotter export no_such_dir_xyz/out.svg')
+            # Stable token first, then a non-empty reason; never match the
+            # locale-dependent strerror text itself.
+            tail = resp.split('export-failed', 1)[1].split() if 'export-failed' in resp else []
+            if ok or 'ERR 500' not in resp or len(tail) < 2 or tail[0] != 'cannot-open':
+                print(f"FAIL: failure did not carry the reason: {resp!r}")
+                return False
+            ok, resp = emu.ipc.send_command(f'plotter export {tmp_svg}')
+            if not ok:
+                print(f"FAIL: success case failed: {resp!r}")
+                return False
+            if not os.path.exists(tmp_svg):
+                print(f"FAIL: {tmp_svg} not written (cwd={os.getcwd()})")
+                return False
+        finally:
+            if os.path.exists(tmp_svg):
+                os.remove(tmp_svg)
+        print("PASS: plotter export reason")
+        return True
+
+
 def _send_trace(ipc: 'KoncepcjaIPC', cmd: str) -> Tuple[bool, str]:
     """send_command for a `trace <n>` whose reply may exceed one recv():
     reads until the header's count of lines has arrived."""
@@ -5718,6 +5754,7 @@ def main():
         test_rapid_pause_resume,
         test_reg_set_halt_is_refused,
         test_step_in_accuracy,
+        test_plotter_export_reason,
         test_config_save_ipc,
         test_config_save_creates_new_file,
         test_config_save_apply_refused_from_event,
