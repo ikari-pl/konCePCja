@@ -4,13 +4,16 @@
 #include "errors.h"
 #include "gfx_finder.h"
 #include "host_state.h"
+#include "hw/memory.h"
 #include "hw/tape.h"
+#include "hw/z80.h"
 #include "hw_views.h"
 #include "log.h"
 #include "search_engine.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "tape_line_in.h"
+#include "trace_step_testable.h"
 // `video.h` (defining video_plugin_list) is already included via the
 // project-internal include block below.
 
@@ -303,6 +306,123 @@ namespace {
 std::string z80_not_idle(CpcPauseLease& lease) {
   lease.restore_run_state();
   return err_with_context(409, "z80-not-idle");
+}
+}  // namespace
+
+// Every way out of a step-style command (`step`, `trace <n>`) leaves the
+// machine stopped (a refused argument included), and as a stop somebody asked
+// for: another holder that found the machine running must not run it again
+// behind the debugger. The paths that run the machine themselves let go
+// earlier; this then does nothing.
+namespace {
+struct StopOnExit {
+  CpcPauseLease& lease;
+  ~StopOnExit() { lease.release_stopped(); }
+};
+
+// A step that finished: announced as one even though a paused machine stays
+// paused, so that a frontend watching the run state re-reads what the step
+// moved.
+void release_step_done(CpcPauseLease& lease) {
+  CpcRunCause stepped;
+  stepped.reason = CpcStopReason::StepDone;
+  stepped.step = true;
+  lease.release_stopped(stepped);
+}
+}  // namespace
+
+// trace <n> — the step-trace. Bounded twice: by count (kTraceMaxCount) and by
+// wall clock (kTraceBudget), because the server handles one connection at a
+// time with handle_command() inline and holds the pause lease throughout.
+// Worst case is ~65536 lines of ~130 bytes (~8.5 MB) and kTraceBudget of
+// stepping; on expiry the lines traced so far come back with truncated=1.
+namespace {
+constexpr int kTraceMaxCount = 65536;
+constexpr auto kTraceBudget = std::chrono::seconds(5);
+constexpr int kTraceClockStride = 256;
+
+// One 16K slot's label, from the memory Device's own read decode.
+std::string slot_label(MemSlotSource src) {
+  switch (src.kind) {
+    case MEM_SLOT_LOWER_ROM:
+      return "ROMlo";
+    case MEM_SLOT_UPPER_ROM:
+      // The built-in upper ROM, or an expansion ROM by its number.
+      return src.number == 0 ? "ROMup" : "ROM" + std::to_string(src.number);
+    case MEM_SLOT_CART:
+      return "CART" + std::to_string(src.number);
+    case MEM_SLOT_ASIC:
+      return "ASIC";
+    default:
+      return "RAM" + std::to_string(src.number);
+  }
+}
+
+// Pause, execute `count` instructions one at a time, and dump one line per
+// retired instruction: PC, raw bytes, disassembly, the post-step registers
+// (SP annotated with its delta) and the 16K-slot bank map. An interrupt
+// accepted mid-trace is its own line (<INT IMn> / <NMI>). Leaves the machine
+// stopped, like step.
+std::string trace_step(int count) {
+  CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly, kStepIdleWaitMs);
+  if (!lease.wait()) return z80_not_idle(lease);
+  StopOnExit const stop_on_exit{lease};
+  const subcycle::Machine* const mach = subcycle_bridge_machine();
+  if (mach == nullptr) return "ERR 503 no-machine\n";
+  const Device* mem = mach->mem();
+  const Device* cpu = mach->z80();
+  // Copy raw per-instruction records under the lease, format the reply after
+  // releasing it (the pause mutex must not be held while building a
+  // potentially 65536-line response).
+  std::vector<TraceRec> recs;
+  recs.reserve(static_cast<size_t>(count));
+  DisassembledCode dummy;
+  std::vector<dword> called;
+  bool truncated = false;
+  auto const deadline = std::chrono::steady_clock::now() + kTraceBudget;
+  for (int i = 0; i < count; i++) {
+    if (i > 0 && (i % kTraceClockStride) == 0 &&
+        std::chrono::steady_clock::now() > deadline) {
+      truncated = true;
+      break;
+    }
+    Z80Regs before{};
+    z80_peek(cpu, &before);
+    TraceRec r{};
+    r.pc = before.pc;
+    int const size = z80_instruction_length(r.pc);
+    r.nbytes = static_cast<uint8_t>(size < 4 ? size : 4);
+    for (int j = 0; j < r.nbytes; j++)
+      r.bytes[j] = z80_read_mem(static_cast<word>(r.pc + j));
+    called.clear();  // per-instruction, not cumulative across the trace
+    r.mnemonic = disassemble_one(r.pc, dummy, called).instruction_;
+    z80_step_instruction();
+    Z80Regs after{};
+    z80_peek(cpu, &after);
+    if (const char* marker = trace_interrupt_marker(
+            before, after,
+            [mem](uint16_t addr) { return mem_peek_ram(mem, addr); })) {
+      r.nbytes = 0;
+      r.mnemonic = marker;
+    }
+    r.sp = after.sp;
+    // Signed 16-bit delta: a PUSH at SP=0x0001 wraps to 0xFFFF and is still
+    // (-2), not (+65534).
+    r.sp_delta = static_cast<int16_t>(after.sp - before.sp);
+    r.a = static_cast<uint8_t>(after.af >> 8);
+    r.f = static_cast<uint8_t>(after.af & 0xFF);
+    r.bc = after.bc;
+    r.de = after.de;
+    r.hl = after.hl;
+    r.ix = after.ix;
+    r.iy = after.iy;
+    for (uint8_t slot = 0; slot < 4; slot++)
+      std::snprintf(r.banks[slot], sizeof(r.banks[slot]), "%s",
+                    slot_label(mem_slot_source(mem, slot)).c_str());
+    recs.push_back(std::move(r));
+  }
+  release_step_done(lease);
+  return format_trace(recs, truncated);
 }
 }  // namespace
 
@@ -1731,7 +1851,7 @@ void init_command_registry() {
   register_command(
       "trace", "DEBUG",
       "trace on [buffer_size] | trace off | trace dump <path> | trace on_crash "
-      "<path> | trace status",
+      "<path> | trace status | trace <n>",
       "Z80 instruction trace",
       "Ring-buffer execution trace (default 65536 entries). Records every\n"
       "retired instruction (PC + A/F/BC/DE/HL/SP + opcode) under BOTH the\n"
@@ -1740,7 +1860,23 @@ void init_command_registry() {
       "  off:      Disable tracing.\n"
       "  dump:     Write trace buffer to text file.\n"
       "  on_crash: Auto-dump to file on breakpoint/watchpoint hit.\n"
-      "  status:   Show active state and entry count.");
+      "  status:   Show active state and entry count.\n"
+      "  <n>:      Step-trace (max 65536): pause, execute N instructions one\n"
+      "            at a time, print one line per retired instruction — PC,\n"
+      "            raw bytes, disassembly, the post-step registers with the\n"
+      "            SP delta, and the 16K-slot bank map (ROMlo, ROMup, ROM<n>,\n"
+      "            CART<n>, ASIC, RAM<page> = PAL page 0-7, expansion\n"
+      "            bank not shown; Multiface/M4 overlays not shown). An\n"
+      "            interrupt taken mid-trace is its own line: <INT IMn> or\n"
+      "            <NMI>. Replies OK count=<lines>, plus truncated=1 when the\n"
+      "            5 s budget ran out first. Leaves the machine stopped.\n"
+      "            Breakpoints are NOT honored mid-trace (same as step in).\n"
+      "            Does not touch the trace ring buffer.\n"
+      "            <n> must start with a digit, + or -, or a $/#/& prefix\n"
+      "            (hex after it). Otherwise 0x is hex, a leading 0 is octal\n"
+      "            (010 is 8), else decimal; if that leaves characters over,\n"
+      "            the whole token is re-read as bare hex (1A is 26, 1e3 is\n"
+      "            0x1E3). Below 1 is bad-count.");
 
   register_command("timer", "DEBUG", "timer list | timer clear", "Debug timers",
                    "List debug timers with hit count, last/min/max/average "
@@ -3334,15 +3470,8 @@ std::string handle_command(const std::string& line) {
       // started, with no way for the caller to send `pause` or anything else.
       CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly, kStepIdleWaitMs);
       if (!lease.wait()) return z80_not_idle(lease);
-      // Every way out of `step` leaves the machine stopped (a refused
-      // argument included, as it always has), and as a stop somebody asked
-      // for: another holder that found the machine running must not run it
-      // again behind the debugger. The paths that run the machine themselves
-      // let go earlier; this then does nothing.
-      struct StopOnExit {
-        CpcPauseLease& lease;
-        ~StopOnExit() { lease.release_stopped(); }
-      } const stop_on_exit{lease};
+      // Every way out of `step` leaves the machine stopped (StopOnExit).
+      StopOnExit const stop_on_exit{lease};
       // "step in [N]" or "step [N]" — single-step instructions
       if (parts.size() == 1 ||
           (parts.size() >= 2 &&
@@ -3363,13 +3492,7 @@ std::string handle_command(const std::string& line) {
         for (int i = 0; i < count; i++) {
           z80_step_instruction();
         }
-        // A step that finished: announced as one even though a paused
-        // machine stays paused, so that a frontend watching the run state
-        // re-reads what the step moved.
-        CpcRunCause stepped;
-        stepped.reason = CpcStopReason::StepDone;
-        stepped.step = true;
-        lease.release_stopped(stepped);
+        release_step_done(lease);
         return ok_with_context();
       }
       // "step frame [N]" — advance N complete frames, then pause
@@ -3508,8 +3631,25 @@ std::string handle_command(const std::string& line) {
     }
 
     // Trace commands: trace on [size], trace off, trace dump <path>, trace
-    // on_crash <path>
+    // on_crash <path>, trace <n> (step-trace)
     if (cmd == "trace" && parts.size() >= 2) {
+      // trace <n> — step-trace (trace_step). A count must start with a
+      // digit, a sign or a $/#/& hex prefix, so a keyword made of hex letters
+      // (`add`) is never read as a number.
+      auto const c0 = static_cast<unsigned char>(parts[1][0]);
+      if (std::isdigit(c0) || c0 == '$' || c0 == '#' || c0 == '&' ||
+          c0 == '-' || c0 == '+') {
+        if (parts.size() != 2) return "ERR 400 usage: trace <n>\n";
+        int count = 0;
+        try {
+          count = parse_int(parts[1]);
+        } catch (const std::exception&) {
+          return "ERR 400 bad-count\n";
+        }
+        if (count < 1) return "ERR 400 bad-count\n";
+        if (count > kTraceMaxCount) return "ERR 400 too-many (max 65536)\n";
+        return trace_step(count);
+      }
       if (parts[1] == "on") {
         int size = g_trace_default_size;
         if (parts.size() >= 3) size = parse_int(parts[2]);
@@ -3558,10 +3698,10 @@ std::string handle_command(const std::string& line) {
                  g_trace.is_active() ? 1 : 0, g_trace.entry_count());
         return {buf};
       }
-      return "ERR 400 bad-trace-cmd (on|off|dump|on_crash|status)\n";
+      return "ERR 400 bad-trace-cmd (on|off|dump|on_crash|status|<n>)\n";
     }
     if (cmd == "trace")
-      return "ERR 400 usage: trace (on|off|dump|on_crash|status)\n";
+      return "ERR 400 usage: trace (on|off|dump|on_crash|status|<n>)\n";
 
     // Frame dumps: frames dump <path_pattern> <count> [delay_cs]
     // If path ends in .gif → animated GIF; otherwise → PNG series
