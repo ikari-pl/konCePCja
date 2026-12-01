@@ -678,9 +678,21 @@ void asic_dev_reset(void* self) {
   a->lockpos = 0;
   a->knock_prev = false;
   a->pgwr_prev = false;
-  // The DMA engine returns to idle; the channel registers persist (soldered-in,
-  // like the register page).
+  // The DMA engine returns to idle and every channel stops: the reset clears
+  // the channel enables, their interrupt status and any PAUSE in progress
+  // (MAME machine_reset: dma_status = 0), so a DMA interrupt pending at reset
+  // cannot outlive it - with IVR bit 0 back at 1 the acknowledge would not
+  // clear it, and the firmware would sit in an endless interrupt. The channel
+  // address and prescaler registers persist (soldered-in, like the register
+  // page) - a project choice; MAME zeroes them too. They only matter once
+  // software enables a channel again.
   a->dma_phase = DMA_IDLE;
+  for (int c = 0; c < 3; ++c) {
+    a->dma_enabled[c] = 0;
+    a->dma_int[c] = 0;
+    a->dma_pause_ticks[c] = 0;
+    a->dma_tick_cycles[c] = 0;
+  }
   a->dma_hsync_prev = false;
   a->pri_prev_line = 0xFFFF;
   a->pri_pending = false;
@@ -689,6 +701,7 @@ void asic_dev_reset(void* self) {
   a->ack_vector = 0xFF;
   a->dma_keep_status = 1;  // IVR bit 0 powers up 1 (MAME machine_reset)
   a->ppi_c_psg = 0;        // the PPI's reset clears its output ports
+  a->page[0x2C0F] = dcsr_compose(a);  // DCSR reads 0: no channel, no INT
 }
 
 size_t asic_dev_state_size(const void* /*unused*/) {
