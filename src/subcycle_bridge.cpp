@@ -1134,9 +1134,14 @@ std::string pgx_fallback_for(const std::string& cart_file,
                              const std::string& archive_entry) {
   const std::string dir = pgx_pref_dir();
   if (dir.empty()) return {};
+  // weakly_canonical: the same cartridge reached through a symlinked
+  // directory names the same fallback (case is left alone).
   std::error_code ec;
   std::filesystem::path abs = std::filesystem::absolute(cart_file, ec);
   if (ec) abs = cart_file;
+  const std::filesystem::path canon =
+      std::filesystem::weakly_canonical(abs, ec);
+  if (!ec) abs = canon;
   return picogx_fallback_path(dir, abs.lexically_normal().generic_string(),
                               archive_entry);
 }
@@ -1294,17 +1299,11 @@ void pgx_plug(Bridge& b) {
   const std::string entry = pgx_archive_entry(CPC.cartridge);
   g_pgx.primary = picogx_save_path(CPC.cartridge.file, entry);
   g_pgx.fallback = pgx_fallback_for(CPC.cartridge.file, entry);
-  // Both exist when a write could only reach the pref path once: the newer
-  // one is the save. The next primary write removes the fallback twin.
-  bool from_fallback = !pgx_is_regular(g_pgx.primary);
-  if (!from_fallback && pgx_is_regular(g_pgx.fallback)) {
-    std::error_code e1;
-    std::error_code e2;
-    const auto tp = std::filesystem::last_write_time(g_pgx.primary, e1);
-    const auto tf = std::filesystem::last_write_time(g_pgx.fallback, e2);
-    from_fallback = !e1 && !e2 && tf > tp;
-  }
-  if (!from_fallback || !pgx_read_save(g_pgx.fallback))
+  // A fallback exists only when the last write could not reach the primary:
+  // a primary write removes it. So it is the save whenever it is there - no
+  // mtimes compared across two filesystems (network mounts, FAT's 2 s local
+  // stamps, clock skew).
+  if (!pgx_is_regular(g_pgx.fallback) || !pgx_read_save(g_pgx.fallback))
     pgx_read_save(g_pgx.primary);
   b.machine.attach_picogx(g_pgx.save.data());
   // system.picogx_busy_ms: the time after a commit in which the device takes
@@ -1312,9 +1311,8 @@ void pgx_plug(Bridge& b) {
   // 100 ms: a real PicoGX ignored a READ issued straight after a write's stop
   // (zakcpc HW-31b rev 2); its true duration is unmeasured - 100 ms is a
   // conservative stand-in.
-  const int64_t ms = std::max<int64_t>(0, CPC.devices.picogx_busy_ms);
   b.machine.picogx_set_busy_frames(
-      static_cast<uint16_t>(std::min<int64_t>((ms + 19) / 20, 0xFFFF)));
+      picogx_busy_frames(CPC.devices.picogx_busy_ms));
   g_pgx.seen = b.machine.picogx_commits();
 }
 
@@ -1879,6 +1877,9 @@ void subcycle_bridge_write_back_discs() {
   flush_dirty_media_unit(b, 0, DiscFate::kLeaves);
   flush_dirty_media_unit(b, 1, DiscFate::kLeaves);
   flush_sf2_ide(b);  // and the IDE images theirs (beads-ssqd)
+  // and the PicoGX a commit still on no disk: one last write, SAVE LOST if
+  // that fails too - the buffer goes with the process
+  pgx_release(b);
 }
 
 void subcycle_bridge_stop() {

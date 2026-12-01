@@ -5,6 +5,7 @@
 // named after the archive entry, so each cartridge in one .zip keeps its own
 // save (the <entry>.dsk rule for archive-backed discs).
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -57,4 +58,13 @@ inline std::string picogx_fallback_path(const std::string& pref_dir,
       hash, sizeof(hash), "%08x",
       static_cast<unsigned>(picogx_fnv1a(cart_file + '\0' + archive_entry)));
   return dir + "saves/" + picogx_stem(named) + "-" + hash + ".SAV";
+}
+
+// system.picogx_busy_ms as the Device's busy count: frames of 20 ms, rounded
+// up (a busy time never ends early), a negative setting as 0, and at most
+// what a uint16_t holds.
+inline uint16_t picogx_busy_frames(int64_t ms) {
+  const int64_t clamped = std::max<int64_t>(0, ms);
+  const int64_t frames = (clamped / 20) + (clamped % 20 != 0 ? 1 : 0);
+  return static_cast<uint16_t>(std::min<int64_t>(frames, 0xFFFF));
 }

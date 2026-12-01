@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -53,6 +54,21 @@ TEST(PicoGxSavePath, TheFallbackIsNamedPerCartridgeLocation) {
             picogx_fallback_path("/pref", "/b/game.cpr"));
   EXPECT_NE(picogx_fallback_path("/pref", "/g/pack.zip", "a/x.cpr"),
             picogx_fallback_path("/pref", "/g/pack.zip", "b/x.cpr"));
+}
+
+// system.picogx_busy_ms -> frames of 20 ms: rounded up, never negative, at
+// most a uint16_t.
+TEST(PicoGxBusyFrames, MillisecondsRoundUpToFrames) {
+  EXPECT_EQ(0, picogx_busy_frames(0));
+  EXPECT_EQ(1, picogx_busy_frames(1));
+  EXPECT_EQ(1, picogx_busy_frames(20));
+  EXPECT_EQ(2, picogx_busy_frames(21));
+  EXPECT_EQ(5, picogx_busy_frames(100));
+  EXPECT_EQ(0, picogx_busy_frames(-1));
+  EXPECT_EQ(0, picogx_busy_frames(INT64_MIN));
+  EXPECT_EQ(0xFFFF, picogx_busy_frames(0xFFFF * 20));
+  EXPECT_EQ(0xFFFF, picogx_busy_frames(0xFFFF * 20 + 1));
+  EXPECT_EQ(0xFFFF, picogx_busy_frames(INT64_MAX));
 }
 
 namespace {
@@ -112,7 +128,7 @@ class PicoGxBridgeTest : public testing::Test {
     pref_ = dir_ / "pref";
     subcycle_bridge_set_picogx_pref_dir_for_test(pref_.string());
     fallback_ = picogx_fallback_path(
-        pref_.string(), std::filesystem::absolute(CPC.cartridge.file)
+        pref_.string(), std::filesystem::weakly_canonical(CPC.cartridge.file)
                             .lexically_normal()
                             .generic_string());
   }
@@ -274,10 +290,22 @@ TEST_F(PicoGxBridgeTest, AShortSaveLoadsWhatItHas) {
   EXPECT_EQ(slurp(sav_), expected_over(0x100, 0xAA));
 }
 
-// A save that only reached the pref path (the primary failed once) is newer
-// than the primary beside the cart: it is the one loaded, and the next
-// primary write removes it so the primary is the save again.
-TEST_F(PicoGxBridgeTest, ANewerFallbackWinsOverAStalePrimary) {
+// A fallback is there only when the last write could not reach the primary
+// (a primary write removes it): it is the save, whatever the mtimes say, and
+// the next primary write removes it so the primary is the save again.
+TEST_F(PicoGxBridgeTest, AFallbackWinsOverThePrimaryEvenWhenOlder) {
+  fill(sav_, 0x4000, '\xAA');
+  fill(fallback_, 0x4000, '\xBB');
+  const auto now = std::filesystem::file_time_type::clock::now();
+  std::filesystem::last_write_time(sav_, now);
+  std::filesystem::last_write_time(fallback_, now - std::chrono::hours(1));
+  start();
+  frames(3);
+  EXPECT_EQ(slurp(sav_), expected_over(0x4000, 0xBB));
+  EXPECT_FALSE(std::filesystem::exists(fallback_)) << "stale twin kept";
+}
+
+TEST_F(PicoGxBridgeTest, AFallbackWinsOverThePrimaryWhenNewer) {
   fill(sav_, 0x4000, '\xAA');
   fill(fallback_, 0x4000, '\xBB');
   const auto now = std::filesystem::file_time_type::clock::now();
@@ -289,16 +317,18 @@ TEST_F(PicoGxBridgeTest, ANewerFallbackWinsOverAStalePrimary) {
   EXPECT_FALSE(std::filesystem::exists(fallback_)) << "stale twin kept";
 }
 
-TEST_F(PicoGxBridgeTest, ANewerPrimaryWinsOverAStaleFallback) {
-  fill(sav_, 0x4000, '\xAA');
-  fill(fallback_, 0x4000, '\xBB');
-  const auto now = std::filesystem::file_time_type::clock::now();
-  std::filesystem::last_write_time(sav_, now);
-  std::filesystem::last_write_time(fallback_, now - std::chrono::hours(1));
+// The same cartridge reached through a symlinked directory names the same
+// fallback: the save written one way is the one found the other way.
+TEST_F(PicoGxBridgeTest, ASymlinkedDirectoryNamesTheSameFallback) {
+  const std::filesystem::path link = dir_ / "link";
+  std::error_code ec;
+  std::filesystem::create_directory_symlink(dir_, link, ec);
+  if (ec) GTEST_SKIP() << "cannot create a symlink here: " << ec.message();
+  CPC.cartridge.file = (link / "game.cpr").string();
+  block(dir_ / "saves");  // link/saves too: the primary cannot be written
   start();
   frames(3);
-  EXPECT_EQ(slurp(sav_), expected_over(0x4000, 0xAA));
-  EXPECT_FALSE(std::filesystem::exists(fallback_)) << "stale twin kept";
+  EXPECT_EQ(slurp(fallback_), expected()) << fallback_;
 }
 
 // The primary cannot be written: the save goes to the pref path, under a
@@ -367,6 +397,32 @@ TEST_F(PicoGxBridgeTest, ALostSaveIsReportedByName) {
   CPC.devices.picogx = false;
   CerrCapture log;
   start();
+  EXPECT_EQ(1, log.count("SAVE LOST")) << log.text();
+  EXPECT_NE(std::string::npos, log.text().find(sav_.string()));
+}
+
+// Every exit writes a commit still on no disk, as it writes back a dirty
+// disc (subcycle_bridge_write_back_discs: IPC quit, -E, SIGTERM, a window
+// close): the way is clear again, so the save lands.
+TEST_F(PicoGxBridgeTest, AnExitWritesAPendingSave) {
+  block(dir_ / "saves");
+  block(pref_);
+  start();
+  frames(3);
+  ASSERT_FALSE(std::filesystem::exists(sav_));
+  std::filesystem::remove(dir_ / "saves");
+  subcycle_bridge_write_back_discs();
+  EXPECT_EQ(slurp(sav_), expected());
+}
+
+// ...and when it still cannot be written, the exit says the save is lost.
+TEST_F(PicoGxBridgeTest, AnExitThatCannotWriteReportsTheLostSave) {
+  block(dir_ / "saves");
+  block(pref_);
+  start();
+  frames(3);
+  CerrCapture log;
+  subcycle_bridge_write_back_discs();
   EXPECT_EQ(1, log.count("SAVE LOST")) << log.text();
   EXPECT_NE(std::string::npos, log.text().find(sav_.string()));
 }
