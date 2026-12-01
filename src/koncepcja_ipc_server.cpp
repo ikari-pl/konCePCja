@@ -13,6 +13,7 @@
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "tape_line_in.h"
+#include "trace_step_testable.h"
 // `video.h` (defining video_plugin_list) is already included via the
 // project-internal include block below.
 
@@ -357,71 +358,6 @@ std::string slot_label(MemSlotSource src) {
   }
 }
 
-// The step that just retired was an interrupt entry, not the instruction at
-// PC: the return address pushed is the PC the step started at (an executed
-// CALL/RST/PUSH pushes something else), and a maskable acceptance clears both
-// IFFs where an NMI keeps IFF2 and goes to &0066. nullptr when it was an
-// ordinary instruction.
-const char* interrupt_marker(const Z80Regs& before, const Z80Regs& after,
-                             const Device* mem) {
-  if (static_cast<uint16_t>(before.sp - after.sp) != 2) return nullptr;
-  auto const pushed = static_cast<uint16_t>(
-      mem_peek_ram(mem, after.sp) |
-      (mem_peek_ram(mem, static_cast<uint16_t>(after.sp + 1)) << 8));
-  // A halted CPU sits AT its HALT; acceptance resumes past it.
-  auto const resume =
-      static_cast<uint16_t>(before.pc + (before.halted ? 1 : 0));
-  if (pushed != resume) return nullptr;
-  if (before.iff1 && !after.iff1 && !after.iff2) {
-    if (after.im == 2) return "<INT IM2>";
-    return after.im == 1 ? "<INT IM1>" : "<INT IM0>";
-  }
-  if (after.pc == 0x0066 && !after.iff1) return "<NMI>";
-  return nullptr;
-}
-
-struct TraceRec {
-  word pc;
-  uint8_t bytes[4];
-  uint8_t nbytes;
-  std::string mnemonic;
-  word sp;
-  int16_t sp_delta;
-  uint8_t a, f;
-  word bc, de, hl, ix, iy;
-  char banks[4][8];
-};
-
-std::string format_trace(const std::vector<TraceRec>& recs, bool truncated) {
-  std::ostringstream resp;
-  resp << "OK count=" << recs.size();
-  if (truncated) resp << " truncated=1";
-  resp << "\n";
-  for (TraceRec const& r : recs) {
-    char bytes[16] = "";
-    for (int j = 0; j < r.nbytes; j++) {
-      std::snprintf(bytes + (j * 3), sizeof(bytes) - (j * 3), "%02X ",
-                    r.bytes[j]);
-    }
-    char sp_note[16] = "";
-    if (r.sp_delta != 0)
-      std::snprintf(sp_note, sizeof(sp_note), " (%+d)", r.sp_delta);
-    char buf[320];
-    std::snprintf(buf, sizeof(buf),
-                  "  %04X: %-14s%-20s SP=%04X%s A=%02X F=%02X BC=%04X "
-                  "DE=%04X HL=%04X IX=%04X IY=%04X banks[%s,%s,%s,%s]\n",
-                  static_cast<unsigned>(r.pc), bytes, r.mnemonic.c_str(),
-                  static_cast<unsigned>(r.sp), sp_note,
-                  static_cast<unsigned>(r.a), static_cast<unsigned>(r.f),
-                  static_cast<unsigned>(r.bc), static_cast<unsigned>(r.de),
-                  static_cast<unsigned>(r.hl), static_cast<unsigned>(r.ix),
-                  static_cast<unsigned>(r.iy), r.banks[0], r.banks[1],
-                  r.banks[2], r.banks[3]);
-    resp << buf;
-  }
-  return resp.str();
-}
-
 // Pause, execute `count` instructions one at a time, and dump one line per
 // retired instruction: PC, raw bytes, disassembly, the post-step registers
 // (SP annotated with its delta) and the 16K-slot bank map. An interrupt
@@ -463,7 +399,9 @@ std::string trace_step(int count) {
     z80_step_instruction();
     Z80Regs after{};
     z80_peek(cpu, &after);
-    if (const char* marker = interrupt_marker(before, after, mem)) {
+    if (const char* marker = trace_interrupt_marker(
+            before, after,
+            [mem](uint16_t addr) { return mem_peek_ram(mem, addr); })) {
       r.nbytes = 0;
       r.mnemonic = marker;
     }
@@ -1927,9 +1865,11 @@ void init_command_registry() {
       "            at a time, print one line per retired instruction — PC,\n"
       "            raw bytes, disassembly, the post-step registers with the\n"
       "            SP delta, and the 16K-slot bank map (ROMlo, ROMup, ROM<n>,\n"
-      "            CART<n>, ASIC, RAM<page>). An interrupt taken mid-trace is\n"
-      "            its own line: <INT IMn> or <NMI>. Replies OK "
-      "count=<lines>,\n"
+      "            CART<n>, ASIC, RAM<page> = PAL page 0-7, expansion\n"
+      "            bank not shown; Multiface/M4 overlays not shown). An\n"
+      "            interrupt taken mid-trace is its own line: <INT IMn> or\n"
+      "            <NMI>. Replies\n"
+      "            OK count=<lines>,\n"
       "            plus truncated=1 when the 5 s budget ran out first. Leaves\n"
       "            the machine stopped. Breakpoints are NOT honored mid-trace\n"
       "            (same as step in). Does not touch the trace ring buffer.\n"
