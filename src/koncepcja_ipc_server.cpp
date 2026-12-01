@@ -5745,7 +5745,7 @@ std::string handle_command(const std::string& line) {
         // (printer/scr_window/serial from the captured intent). The target is
         // the file this session loaded, read from the copy published for this
         // thread (as `config get file` does). The save itself runs on the
-        // main thread — see IpcConfigSavePending.
+        // main thread — see g_config_save_request.
         std::string path;
         {
           std::scoped_lock const lock(g_ipc_config_file.mutex);
