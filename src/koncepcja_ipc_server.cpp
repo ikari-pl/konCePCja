@@ -1868,13 +1868,15 @@ void init_command_registry() {
       "            CART<n>, ASIC, RAM<page> = PAL page 0-7, expansion\n"
       "            bank not shown; Multiface/M4 overlays not shown). An\n"
       "            interrupt taken mid-trace is its own line: <INT IMn> or\n"
-      "            <NMI>. Replies\n"
-      "            OK count=<lines>,\n"
-      "            plus truncated=1 when the 5 s budget ran out first. Leaves\n"
-      "            the machine stopped. Breakpoints are NOT honored mid-trace\n"
-      "            (same as step in). Does not touch the trace ring buffer.\n"
-      "            <n> must start with a digit or a $/#/& prefix (0x, $, #, &\n"
-      "            hex; else base-0 auto-detect, so 010 is octal 8).");
+      "            <NMI>. Replies OK count=<lines>, plus truncated=1 when the\n"
+      "            5 s budget ran out first. Leaves the machine stopped.\n"
+      "            Breakpoints are NOT honored mid-trace (same as step in).\n"
+      "            Does not touch the trace ring buffer.\n"
+      "            <n> must start with a digit, + or -, or a $/#/& prefix\n"
+      "            (hex after it). Otherwise 0x is hex, a leading 0 is octal\n"
+      "            (010 is 8), else decimal; if that leaves characters over,\n"
+      "            the whole token is re-read as bare hex (1A is 26, 1e3 is\n"
+      "            0x1E3). Below 1 is bad-count.");
 
   register_command("timer", "DEBUG", "timer list | timer clear", "Debug timers",
                    "List debug timers with hit count, last/min/max/average "
