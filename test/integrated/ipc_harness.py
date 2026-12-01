@@ -2095,12 +2095,16 @@ def test_config_save_creates_new_file():
     print("Running IPC config save (new file) test...")
     example = PROJECT_ROOT / 'koncepcja.cfg.example'
     running_as_root = hasattr(os, 'geteuid') and os.geteuid() == 0
+    # chmod cannot make a directory read-only on Windows (it only sets the
+    # DOS attribute, which NTFS ignores for directories), and root writes
+    # through it on POSIX: either way the read-only leg cannot be set up.
+    skip_read_only = running_as_root or os.name == 'nt'
     tmpdir = tempfile.mkdtemp(prefix='koncpc-cfgsave-')
     try:
         for leg in ('writable', 'read-only'):
-            if leg == 'read-only' and running_as_root:
-                print("  note: running as root, skipping the read-only "
-                      "directory leg")
+            if leg == 'read-only' and skip_read_only:
+                print("  note: chmod cannot make a directory read-only "
+                      "here, skipping the read-only directory leg")
                 continue
             legdir = os.path.join(tmpdir, leg)
             os.mkdir(legdir)
