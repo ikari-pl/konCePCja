@@ -154,6 +154,13 @@ class PicoGxBridgeTest : public testing::Test {
   }
 
   void TearDown() override {
+    // A commit still on no disk outlives the stop (a rebuild writes it:
+    // APendingSaveSurvivesARebuild), so the next test's start() would write
+    // this test's buffer over the save that test planted at the same path.
+    // Clear the blockers first: the stop's last write lands, nothing stays
+    // pending.
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
     if (started_) subcycle_bridge_stop();
     subcycle_bridge_set_picogx_pref_dir_for_test({});
     pbCartridgeImage = std::move(saved_cart_);
@@ -165,7 +172,6 @@ class PicoGxBridgeTest : public testing::Test {
     CPC.devices.picogx = saved_picogx_;
     CPC.devices.picogx_busy_ms = saved_busy_ms_;
     g_autotype_queue.clear();
-    std::error_code ec;
     std::filesystem::remove_all(dir_, ec);
   }
 
