@@ -28,6 +28,7 @@ bool g_speedtest_open = false;
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <thread>
@@ -670,16 +671,10 @@ void imgui_render_ui() {
     float const xMargin = 16.0f;
     float const maxWidth = 360.0f;
 
-    // Tick timers and remove expired
-    for (auto it = imgui_state.toasts.begin();
-         it != imgui_state.toasts.end();) {
-      it->timer -= dt;
-      if (it->timer <= 0.0f) {
-        it = imgui_state.toasts.erase(it);
-      } else {
-        ++it;
-      }
-    }
+    // Any thread may add a toast (a reset over the text IPC does): age them
+    // and take a copy under the lock, then draw the copy (beads-um90).
+    static std::vector<ImGuiUIState::Toast> shown;
+    imgui_toasts_tick(dt, shown);
 
     // Render from the bottom of the viewport the user is looking at,
     // stacking upward. With floating DevTools a toast on the main viewport
@@ -687,7 +682,7 @@ void imgui_render_ui() {
     // viewport and its draw list are resolved only when there is a toast.
     ImGuiViewport* vp = nullptr;
     ImDrawList* dl = nullptr;
-    if (!imgui_state.toasts.empty()) {
+    if (!shown.empty()) {
       ImGuiPlatformIO const& pio = ImGui::GetPlatformIO();
       int const idx = toast_viewport_index(pio.Viewports.Size, [&pio](int i) {
         return (pio.Viewports[i]->Flags & ImGuiViewportFlags_IsFocused) != 0;
@@ -696,8 +691,8 @@ void imgui_render_ui() {
                                       : ImGui::GetMainViewport();
       dl = ImGui::GetForegroundDrawList(vp);
     }
-    for (int i = static_cast<int>(imgui_state.toasts.size()) - 1; i >= 0; --i) {
-      auto& t = imgui_state.toasts[i];
+    for (int i = static_cast<int>(shown.size()) - 1; i >= 0; --i) {
+      auto const& t = shown[i];
 
       // Fade in/out
       float alpha = 1.0f;
@@ -887,17 +882,39 @@ void mru_push(std::vector<std::string>& list, const std::string& path) {
 // Toast notification API
 // ─────────────────────────────────────────────────
 
+namespace {
+// Guards imgui_state.toasts: imgui_toast() is called from any thread (the
+// text IPC's reset, the Z80 thread's media errors), the toasts are drawn on
+// the render thread. An unguarded push_back beside the render thread's erase
+// tore the deque (beads-um90).
+std::mutex g_toast_mutex;
+}  // namespace
+
 void imgui_toast(const std::string& message, ImGuiUIState::ToastLevel level) {
+  float const duration =
+      (level == ImGuiUIState::ToastLevel::Error)
+          ? ImGuiUIState::TOAST_DURATION * 1.5f  // errors stay longer
+          : ImGuiUIState::TOAST_DURATION;
+  std::scoped_lock const lock(g_toast_mutex);
   // Cap queue size
   while (static_cast<int>(imgui_state.toasts.size()) >=
          ImGuiUIState::MAX_TOASTS) {
     imgui_state.toasts.pop_front();
   }
-  float const duration =
-      (level == ImGuiUIState::ToastLevel::Error)
-          ? ImGuiUIState::TOAST_DURATION * 1.5f  // errors stay longer
-          : ImGuiUIState::TOAST_DURATION;
   imgui_state.toasts.push_back({message, level, duration, duration});
+}
+
+void imgui_toasts_tick(float dt, std::vector<ImGuiUIState::Toast>& shown) {
+  std::scoped_lock const lock(g_toast_mutex);
+  for (auto it = imgui_state.toasts.begin(); it != imgui_state.toasts.end();) {
+    it->timer -= dt;
+    if (it->timer <= 0.0f) {
+      it = imgui_state.toasts.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  shown.assign(imgui_state.toasts.begin(), imgui_state.toasts.end());
 }
 
 void imgui_toast_info(const std::string& message) {
