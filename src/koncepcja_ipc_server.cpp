@@ -7043,6 +7043,8 @@ namespace {
 constexpr int kStopCheckMs = 200;
 // A client that sends nothing for this long is dropped.
 constexpr auto kClientIdleTimeout = std::chrono::seconds(60);
+// Connections the kernel holds while the server serves another.
+constexpr int kListenBacklog = 16;
 
 // Sends all of `reply`. The client socket is non-blocking, so a reply larger
 // than what the socket buffers hold goes out in pieces as the client reads.
@@ -7073,7 +7075,11 @@ void KoncepcjaIpcServer::run() {
   net::Socket listener = net::kInvalidSocket;
   int bound_port = 0;
   for (int p = kBasePort; p < kBasePort + kMaxPortAttempts; p++) {
-    listener = net::listen_loopback(p, 1);
+    // Room for a few connections waiting their turn: the server serves one at
+    // a time, and with a backlog of 1 macOS reset a client's connection after
+    // accepting its handshake whenever a second one was already waiting
+    // (beads-x7ar).
+    listener = net::listen_loopback(p, kListenBacklog);
     if (listener != net::kInvalidSocket) {
       bound_port = p;
       break;
