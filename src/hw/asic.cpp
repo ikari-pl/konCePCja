@@ -125,9 +125,6 @@ struct asic_state {
 // master phase = one 768-wide pixel; calibrated so a Gate Array ink OUT lands
 // 4 pixels in, as AceDL draws it and the GX4000 photo HW-35 shows.
 constexpr int kPalPhaseToPixel = 3;
-// The fast path's write phase, handed in by the machine just before an
-// asic_fast_*_write (transient, not machine state): -1 = unknown.
-int g_fast_wr_phase = -1;
 
 // asic.dma_psg_restore: after a DMA LOAD, latch the CPU's selected PSG
 // register again (one more AY bus cycle).  On (1) by default - a GX4000
@@ -786,8 +783,6 @@ size_t asic_state_size(void) { return sizeof(asic_state); }
 
 void asic_set_dma_psg_restore(int on) { g_dma_psg_restore = on != 0; }
 
-void asic_fast_write_phase(int phase) { g_fast_wr_phase = phase; }
-
 // The SNA v3 "CPC+" chunk (0x8F8 bytes; the cpcwiki / cpctech SNA layout as
 // libretro-cap32 implements it): 0x000 sprite pixels (two per byte, the high
 // nibble the even column, 128 bytes per sprite, row-major), 0x800 sprite
@@ -1034,7 +1029,8 @@ void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
   if (enabled) *enabled = a->dma_enabled[c];
 }
 
-void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val) {
+void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val,
+                        int phase) {
   asic_state* a = static_cast<asic_state*>(dev->self);
   if (!a->plugged) return;
   // The knock: CRTC register-select decode, one FSM feed per access (the
@@ -1043,8 +1039,7 @@ void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val) {
   snoop_classic_palette(a, port, val);
   snoop_psg_select(a, port, val);
   if ((port & 0xC000) == 0x4000 && (val >> 6) == 1)
-    a->pal_phase =
-        g_fast_wr_phase < 0 ? 0xFF : static_cast<uint8_t>(g_fast_wr_phase & 15);
+    a->pal_phase = phase < 0 ? 0xFF : static_cast<uint8_t>(phase & 15);
   if (!a->locked && (port & 0xC000) == 0x4000 && (val >> 6) == 2 &&
       (val & 0x20))
     a->page_on = (((val >> 3) & 3) == 3) ? 1 : 0;
@@ -1058,13 +1053,13 @@ int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out) {
   return 1;
 }
 
-int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val) {
+int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
+                        int phase) {
   asic_state* a = static_cast<asic_state*>(dev->self);
   if (!a->plugged || a->locked || !a->page_on) return 0;
   if (addr < 0x4000 || addr >= 0x8000) return 0;
   if (addr >= 0x6400 && addr < 0x6440)
-    a->pal_phase =
-        g_fast_wr_phase < 0 ? 0xFF : static_cast<uint8_t>(g_fast_wr_phase & 15);
+    a->pal_phase = phase < 0 ? 0xFF : static_cast<uint8_t>(phase & 15);
   decode_write(a, addr, val);  // once per access — the pgwr_prev edge's twin
   return 1;                    // the RAM underneath is vetoed
 }

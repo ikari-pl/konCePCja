@@ -604,7 +604,7 @@ void cpu_select_psg(DmaRig& r, Select how, uint8_t reg) {
     if (bus)
       io_write(&r.board, port, val);
     else
-      asic_fast_io_write(&r.adev, port, val);
+      asic_fast_io_write(&r.adev, port, val, -1);
   };
   out(0xF400, reg);  // PPI port A = the register number
   if (how == Select::kBusPortC || how == Select::kFastPortC) {
@@ -682,7 +682,7 @@ TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
       if (bus)
         io_write(&r.board, port, val);
       else
-        asic_fast_io_write(&r.adev, port, val);
+        asic_fast_io_write(&r.adev, port, val, -1);
     };
     out(0xF400, 14);    // port A = 14
     out(0xF700, 0x82);  // mode set: port A (and C) back to 0
