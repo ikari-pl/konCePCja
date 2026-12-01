@@ -2215,6 +2215,203 @@ def test_config_save_apply_refused_from_event():
     return True
 
 
+def _send_trace(ipc: 'KoncepcjaIPC', cmd: str) -> Tuple[bool, str]:
+    """send_command for a `trace <n>` whose reply may exceed one recv():
+    reads until the header's count of lines has arrived."""
+    try:
+        with socket.create_connection((ipc.host, ipc.port),
+                                      timeout=ipc.timeout) as sock:
+            sock.sendall((cmd + '\n').encode())
+            buf = b''
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                text = buf.decode(errors='replace')
+                if not text.startswith('OK count='):
+                    if text.endswith('\n'):
+                        break
+                    continue
+                m = re.match(r'OK count=(\d+)', text)
+                if m and text.count('\n') >= int(m.group(1)) + 1:
+                    break
+        resp = buf.decode(errors='replace').strip()
+        return resp.startswith('OK'), resp
+    except (OSError, socket.timeout) as e:
+        return False, str(e)
+
+
+def _trace_lines(resp: str) -> List[str]:
+    """The per-instruction lines of a `trace <n>` reply (header dropped)."""
+    return [l for l in resp.splitlines() if l.strip()][1:]
+
+
+def test_trace_step():
+    """trace <n>: pause, step N instructions, one dump line per instruction.
+
+    Three planted runs, all with interrupts off except the last:
+    1. DI; LD A,$11; LD HL,$1234; PUSH DE; POP BC; NOP at 0x6000 — the
+       address/bytes/mnemonic columns, post-step registers, the SP delta on
+       PUSH (-2) and POP (+2), PC advanced exactly, machine left stopped.
+    2. A banking walk at 0x8000 (slot 2 is page 2 in every config it uses):
+       both ROMs on, lower off, both off, then RAM configs C0/C1/C3..C7, then
+       upper ROM 0 and ROM 7 — the label of every slot after each OUT.
+    3. EI; JR $ — an interrupt taken mid-trace prints <INT IM1>, not JR.
+    Plus the argument checks (count parsing, extra args, keywords).
+    """
+    print("Running trace <n> step-trace test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start('-O', 'system.model=2', '-O', 'system.ram_size=128'):
+            print("FAIL: Could not start emulator")
+            return False
+        emu.ipc.pause()
+        ok, resp = emu.ipc.send_command('mem write 0x6000 F33E11213412D5C100')
+        if not ok:
+            print(f"FAIL: could not plant code: {resp}")
+            return False
+        if not emu.ipc.send_command('reg set PC 0x6000')[0]:
+            print("FAIL: could not set PC")
+            return False
+        if not emu.ipc.send_command('reg set IFF1 0')[0]:
+            print("FAIL: could not clear IFF1")
+            return False
+
+        ok, resp = _send_trace(emu.ipc, 'trace 6')
+        if not ok or not resp.startswith('OK count=6\n'):
+            print(f"FAIL: trace 6 replied {resp!r}")
+            return False
+        lines = _trace_lines(resp)
+        if len(lines) != 6:
+            print(f"FAIL: expected 6 trace lines, got {len(lines)}: {resp!r}")
+            return False
+        want = [
+            r'^\s*6000:\s+F3\s+di\s+SP=',
+            r'^\s*6001:\s+3E 11\s+ld a,\$11\s+SP=[0-9A-F]{4} A=11 ',
+            r'^\s*6003:\s+21 34 12\s+ld hl,\$1234\s+SP=.* HL=1234 ',
+            r'^\s*6006:\s+D5\s+push de\s+SP=[0-9A-F]{4} \(-2\) ',
+            r'^\s*6007:\s+C1\s+pop bc\s+SP=[0-9A-F]{4} \(\+2\) ',
+            r'^\s*6008:\s+00\s+nop\s+SP=[0-9A-F]{4} A=',
+        ]
+        for i, pat in enumerate(want):
+            if not re.search(pat, lines[i], re.IGNORECASE):
+                print(f"FAIL: line {i} does not match {pat!r}: {lines[i]!r}")
+                return False
+        # POP BC took back what PUSH DE stored.
+        de = re.search(r'DE=([0-9A-F]{4})', lines[3]).group(1)
+        if f'BC={de}' not in lines[4]:
+            print(f"FAIL: POP BC did not restore DE={de}: {lines[4]!r}")
+            return False
+        bank_re = r'banks\[(ROMlo|RAM\d),RAM\d,RAM2,(ROMup|ROM\d+|RAM\d)\]$'
+        if not all(re.search(bank_re, l) for l in lines):
+            print(f"FAIL: bank map malformed: {resp!r}")
+            return False
+
+        ok_r, cur_pc = emu.ipc.get_reg('PC')
+        if not ok_r or cur_pc != 0x6009:  # 1 + 2 + 3 + 1 + 1 + 1
+            print(f"FAIL: PC after trace 6 is 0x{cur_pc:04X}, want 0x6009")
+            return False
+        # pause is idempotent (OK whether or not already stopped), so assert
+        # the stopped state itself via status.
+        ok_s, resp_s = emu.ipc.send_command('status')
+        if not ok_s or 'paused=1' not in resp_s:
+            print(f"FAIL: machine not stopped after trace: {resp_s!r}")
+            return False
+
+        # Argument checks. A count needs a digit, sign or $/#/& first, so a
+        # keyword made of hex letters is never a count; extra args are
+        # refused, as are out-of-range counts. None of these may step.
+        for bad, why in (('trace 0', 'bad-count'),
+                         ('trace -1', 'bad-count'),
+                         ('trace 65537', 'too-many'),
+                         ('trace zz', 'bad-trace-cmd'),
+                         ('trace add', 'bad-trace-cmd'),
+                         ('trace abc', 'bad-trace-cmd'),
+                         ('trace 5 junk', 'usage')):
+            ok_b, resp_b = emu.ipc.send_command(bad)
+            if ok_b or 'ERR 400' not in resp_b or why not in resp_b:
+                print(f"FAIL: {bad!r} should be ERR 400 {why}: {resp_b!r}")
+                return False
+        ok_r, cur_pc = emu.ipc.get_reg('PC')
+        if not ok_r or cur_pc != 0x6009:
+            print(f"FAIL: a refused trace moved PC to 0x{cur_pc:04X}")
+            return False
+        for good in ('trace 0x2', 'trace $2', 'trace &2', 'trace #2'):
+            ok_h, resp_h = _send_trace(emu.ipc, good)
+            if not ok_h or not resp_h.startswith('OK count=2\n') \
+                    or len(_trace_lines(resp_h)) != 2:
+                print(f"FAIL: {good!r} should trace 2 instructions: {resp_h!r}")
+                return False
+
+        # Banking walk. Each step: (bytes, banks expected AFTER it, or None).
+        def out(port_hi, value, banks):
+            return [(f'06{port_hi:02X}', None), (f'3E{value:02X}', None),
+                    ('ED79', banks)]
+        prog = [('01007F', None)]  # LD BC,&7F00
+        prog += out(0x7F, 0x80, None)  # both ROMs on: upper ROM unknown yet
+        prog += out(0xDF, 0x00, 'ROMlo,RAM1,RAM2,ROMup')  # upper ROM 0
+        prog += out(0x7F, 0x84, 'RAM0,RAM1,RAM2,ROMup')   # lower ROM off
+        prog += out(0x7F, 0x8C, 'RAM0,RAM1,RAM2,RAM3')    # upper ROM off too
+        pal = {0: (0, 1, 2, 3), 1: (0, 1, 2, 7), 3: (0, 3, 2, 7),
+               4: (0, 4, 2, 3), 5: (0, 5, 2, 3), 6: (0, 6, 2, 3),
+               7: (0, 7, 2, 3)}
+        for cfg, pages in pal.items():
+            prog += out(0x7F, 0xC0 | cfg, ','.join(f'RAM{p}' for p in pages))
+        prog += out(0x7F, 0xC0, 'RAM0,RAM1,RAM2,RAM3')
+        prog += out(0x7F, 0x80, 'ROMlo,RAM1,RAM2,ROMup')  # both back on
+        prog += out(0xDF, 0x07, 'ROMlo,RAM1,RAM2,ROM7')   # AMSDOS
+        prog += out(0xDF, 0x00, 'ROMlo,RAM1,RAM2,ROMup')
+        code = ''.join(b for b, _ in prog)
+        ok, resp = emu.ipc.send_command(f'mem write 0x8000 {code}')
+        if not ok:
+            print(f"FAIL: plant banking walk: {resp!r}")
+            return False
+        if not emu.ipc.send_command('reg set PC 0x8000')[0]:
+            print("FAIL: set PC 0x8000")
+            return False
+        ok, resp = _send_trace(emu.ipc, f'trace {len(prog)}')
+        lines = _trace_lines(resp)
+        if not ok or len(lines) != len(prog):
+            print(f"FAIL: trace {len(prog)} (banking walk): {resp!r}")
+            return False
+        for i, (_, banks) in enumerate(prog):
+            if banks is not None and not lines[i].endswith(f'banks[{banks}]'):
+                print(f"FAIL: step {i} want banks[{banks}]: {lines[i]!r}")
+                return False
+
+        # An interrupt taken mid-trace is its own line, not the JR it
+        # pre-empted; the line after it is the IM1 handler at &0038.
+        ok, resp = emu.ipc.send_command('mem write 0x6000 FB18FE')
+        if not ok or not emu.ipc.send_command('reg set PC 0x6000')[0]:
+            print(f"FAIL: plant EI; JR $: {resp!r}")
+            return False
+        ok, resp = _send_trace(emu.ipc, 'trace 3000')
+        lines = _trace_lines(resp)
+        if not ok or not resp.startswith('OK count=3000\n') or len(lines) != 3000:
+            print(f"FAIL: trace 3000 (interrupt): {resp[:200]!r}")
+            return False
+        hits = [i for i, l in enumerate(lines) if '<INT IM1>' in l]
+        if not hits:
+            print("FAIL: no <INT IM1> line in 3000 steps of EI; JR $")
+            return False
+        i = hits[0]
+        if not re.match(r'^\s*600[01]:\s+<INT IM1>\s+SP=[0-9A-F]{4} \(-2\) ',
+                        lines[i]) or not re.match(r'^\s*0038:', lines[i + 1]):
+            print(f"FAIL: interrupt line pair: {lines[i]!r} / {lines[i + 1]!r}")
+            return False
+        # Before it: the EI, then nothing but the JR $ loop.
+        loop = [re.match(r'^\s*6001:\s+18 FE\s+jr ', l, re.IGNORECASE)
+                for l in lines[1:i]]
+        if not re.match(r'^\s*6000:\s+FB\s+ei\s', lines[0], re.IGNORECASE) \
+                or not all(loop):
+            print(f"FAIL: EI; JR $ lines before the interrupt: {lines[:3]!r}")
+            return False
+
+        print("PASS: trace <n> step-trace")
+        return True
+
+
 def test_telnet_reset_clears_buffer():
     """A CPC reset must drop the telnet console's buffered output (beads-dr4).
 
@@ -5524,6 +5721,7 @@ def main():
         test_config_save_ipc,
         test_config_save_creates_new_file,
         test_config_save_apply_refused_from_event,
+        test_trace_step,
         test_telnet_reset_clears_buffer,
         test_step_out_nested_call,
         test_step_out_gated_on_ret_not_sp,

@@ -2206,7 +2206,12 @@ def test_a_text_ipc_fill_is_one_change_beside_reads() -> None:
         with controller(core, 'test_kcpc spinner') as c:
             assert core.ipc('wait vbl 60 20000').startswith('OK')
             spin(core, c)
-            fills = 0
+            # The block holds whatever the machine left there until the
+            # first fill lands; fill it once before the reader starts, or a
+            # slow host reads those leftovers and calls them a torn fill.
+            resp = core.ipc(f'mem fill {addr:#x} {length:#x} 55')
+            assert resp.startswith('OK'), resp
+            fills = 1
             torn: List[str] = []
             stop = threading.Event()
             errors: List[str] = []
