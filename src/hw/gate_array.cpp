@@ -136,8 +136,11 @@ void ga_reset(void* self) {
                                  // (matches crtc_reset / ga_load). Losing it
                                  // here would silently disable Plus RMR2 gating
                                  // and PRI deference after any runtime reset.
-  *g = ga_state{};  // all counters/edges cleared; mode defaults to 1 (per the
-                    // struct)
+  // All counters and edges cleared; mode defaults to 1 (per the struct).
+  // Value-init via placement new, not `*g = ga_state{}`: the temporary's
+  // padding is indeterminate and the copy takes it along, and ga_save() puts
+  // the whole struct, padding included, into the state hash (as psg_reset).
+  new (self) ga_state();
   g->asic = keep;
 }
 

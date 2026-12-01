@@ -549,6 +549,44 @@ void mem_load(void* self, const void* buf) {
 
 extern "C" {
 
+MemSlotSource mem_slot_source(const Device* dev, uint8_t slot) {
+  const mem_state* m = static_cast<const mem_state*>(dev->self);
+  slot &= 3;
+  const auto base = static_cast<uint16_t>(slot << 14);
+  MemSlotSource out{MEM_SLOT_RAM, 0};
+  if (lower_rom_serves(m, base)) {
+    if (m->cart) {
+      out.kind = MEM_SLOT_CART;
+      out.number = m->cart_lower < m->cart_banks ? m->cart_lower : 0;
+    } else {
+      out.kind = MEM_SLOT_LOWER_ROM;
+    }
+    return out;
+  }
+  if (slot == 3 && upper_rom_on(m)) {
+    if (m->cart) {
+      out.kind = MEM_SLOT_CART;
+      out.number = m->cart_upper < m->cart_banks ? m->cart_upper : 0;
+    } else {
+      // An unpopulated number falls back to the built-in ROM (mem_read).
+      out.kind = MEM_SLOT_UPPER_ROM;
+      out.number = m->roms[m->rom_select] ? m->rom_select : 0;
+    }
+    return out;
+  }
+  // The register page claims &4000-&7FFF over RAM (it rides /RAMDIS, so a
+  // ROM overlay above still wins).
+  if (slot == 1 && m->asic && asic_page_armed(m->asic)) {
+    out.kind = MEM_SLOT_ASIC;
+    return out;
+  }
+  // Banking is inert without an expansion (banked_ptr).
+  const uint8_t cfg =
+      m->expansion ? static_cast<uint8_t>(m->ram_config & 7) : 0;
+  out.number = kBankTable[cfg][slot];
+  return out;
+}
+
 size_t mem_state_size(void) { return sizeof(mem_state); }
 
 Device mem_init(void* storage) {

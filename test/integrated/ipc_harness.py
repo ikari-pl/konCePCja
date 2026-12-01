@@ -1951,6 +1951,589 @@ def test_step_in_accuracy():
         return True
 
 
+def _cfg_value(content, key):
+    """The value of the first `key=` line in an INI text, or None."""
+    m = re.search(rf'^{re.escape(key)}=(.*)$', content, re.MULTILINE)
+    return m.group(1).strip() if m else None
+
+
+def test_config_save_ipc():
+    """config save writes live settings, keeps intent, names its errors.
+
+    The runner pins a throwaway copy of koncepcja.cfg.example (model=2,
+    ram_size=128, scr_window=1) as the session config. Before saving:
+    `config set ram_size 512` changes a live value the save must write;
+    `config set model 1` stays staged (no apply) and must NOT be written;
+    `config set fullscreen 1` (GUI loop only — the -H loop has no window)
+    flips the live scr_window to 0, while the save must keep the captured
+    intent scr_window=1. A read-only file must give ERR 403
+    config-not-writable (skipped as root, which bypasses permission bits).
+    Works the same under the -H loop, where nothing else saves the config.
+    """
+    print("Running IPC config save test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        ok, resp = emu.ipc.send_command('config get file')
+        if not ok:
+            print(f"FAIL: config get file: {resp!r}")
+            return False
+        cfg_path = resp.removeprefix('OK ').strip()
+        if not cfg_path or not os.path.exists(cfg_path):
+            print(f"FAIL: session config file not found: {cfg_path!r}")
+            return False
+        with open(cfg_path, 'r', encoding='utf-8', errors='replace') as f:
+            original = f.read()
+        if (_cfg_value(original, 'scr_window') != '1'
+                or _cfg_value(original, 'model') != '2'
+                or _cfg_value(original, 'ram_size') != '128'):
+            print("FAIL: koncepcja.cfg.example no longer holds the values "
+                  "this test assumes (scr_window=1 model=2 ram_size=128)")
+            return False
+
+        for cmd in ('config set ram_size 512', 'config set model 1'):
+            ok, resp = emu.ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd}: {resp!r}")
+                return False
+        threaded = emu.ipc.is_threaded()
+        if threaded:
+            ok, resp = emu.ipc.send_command('config set fullscreen 1')
+            if not ok:
+                print(f"FAIL: config set fullscreen 1: {resp!r}")
+                return False
+            # Applied on the next frame: wait until the drain took it.
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                ok, resp = emu.ipc.send_command('config get fullscreen')
+                if ok and 'pending' not in resp:
+                    break
+                time.sleep(0.05)
+            else:
+                print(f"FAIL: fullscreen request never drained: {resp!r}")
+                return False
+        else:
+            ok, resp = emu.ipc.send_command('config set fullscreen 1')
+            if ok or 'no-window' not in resp:
+                print(f"FAIL: -H loop should have no window: {resp!r}")
+                return False
+
+        # Set an old mtime so a rewrite is visible even on filesystems with
+        # coarse timestamps.
+        os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
+        ok, resp = emu.ipc.send_command('config save')
+        if not ok or resp.strip() != f'OK saved to {cfg_path}':
+            print(f"FAIL: config save: {resp!r} (expected OK saved to {cfg_path})")
+            return False
+        if os.path.getmtime(cfg_path) == 1_000_000_000:
+            print(f"FAIL: config save did not rewrite {cfg_path!r}")
+            return False
+        with open(cfg_path, 'r', encoding='utf-8', errors='replace') as f:
+            content = f.read()
+        if _cfg_value(content, 'ram_size') != '512':
+            print(f"FAIL: live ram_size not saved: "
+                  f"{_cfg_value(content, 'ram_size')!r}")
+            return False
+        if _cfg_value(content, 'model') != '2':
+            print(f"FAIL: staged (unapplied) model was saved: "
+                  f"{_cfg_value(content, 'model')!r}")
+            return False
+        if _cfg_value(content, 'scr_window') != '1':
+            print(f"FAIL: scr_window must keep the captured intent (1), got "
+                  f"{_cfg_value(content, 'scr_window')!r}")
+            return False
+
+        # Paused: the GUI loop drains from render_one_frame()'s paused branch
+        # (no frame signal to wait for), the -H loop from its idle turn.
+        if not emu.ipc.pause():
+            print("FAIL: could not pause")
+            return False
+        os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
+        ok, resp = emu.ipc.send_command('config save')
+        if not ok or resp.strip() != f'OK saved to {cfg_path}':
+            print(f"FAIL: config save while paused: {resp!r}")
+            return False
+        if os.path.getmtime(cfg_path) == 1_000_000_000:
+            print("FAIL: config save while paused did not rewrite the file")
+            return False
+        if not emu.ipc.run():
+            print("FAIL: could not resume")
+            return False
+
+        # Root bypasses file permission bits, so the read-only leg is
+        # meaningless there (geteuid does not exist on Windows).
+        running_as_root = hasattr(os, 'geteuid') and os.geteuid() == 0
+        if running_as_root:
+            print("  note: running as root, skipping the read-only negative leg")
+        else:
+            os.chmod(cfg_path, 0o444)
+            try:
+                ok, resp = emu.ipc.send_command('config save')
+                if ok or resp.strip() != f'ERR 403 config-not-writable {cfg_path}':
+                    print(f"FAIL: read-only config should be ERR 403: {resp!r}")
+                    return False
+            finally:
+                os.chmod(cfg_path, 0o644)
+
+        print("PASS: IPC config save")
+        return True
+
+
+def test_config_save_creates_new_file():
+    """config save recreates a config file deleted mid-session; ERR 403 when
+    its directory is read-only.
+
+    The session's config file can vanish under it (the user deletes it, a
+    sync tool moves it): the save must then create it again, so the
+    pre-flight checks the directory, not the missing file. The same case in
+    a read-only directory must refuse with ERR 403 config-not-writable,
+    naming the file. (ERR 404 no-config-file, a session that found no config
+    file anywhere, depends on the host's profile and the binary's directory,
+    so test/ipc_config_save_test.cpp covers it.)
+    """
+    print("Running IPC config save (new file) test...")
+    example = PROJECT_ROOT / 'koncepcja.cfg.example'
+    running_as_root = hasattr(os, 'geteuid') and os.geteuid() == 0
+    # chmod cannot make a directory read-only on Windows (it only sets the
+    # DOS attribute, which NTFS ignores for directories), and root writes
+    # through it on POSIX: either way the read-only leg cannot be set up.
+    skip_read_only = running_as_root or os.name == 'nt'
+    tmpdir = tempfile.mkdtemp(prefix='koncpc-cfgsave-')
+    try:
+        for leg in ('writable', 'read-only'):
+            if leg == 'read-only' and skip_read_only:
+                print("  note: chmod cannot make a directory read-only "
+                      "here, skipping the read-only directory leg")
+                continue
+            legdir = os.path.join(tmpdir, leg)
+            os.mkdir(legdir)
+            cfg_path = os.path.join(legdir, 'k.cfg')
+            shutil.copyfile(example, cfg_path)
+            try:
+                with EmulatorRunner() as emu:
+                    if not emu.start('-c', cfg_path):
+                        print(f"FAIL: Could not start emulator ({leg})")
+                        return False
+                    ok, resp = emu.ipc.send_command('config get file')
+                    path = resp.removeprefix('OK ').strip()
+                    if (not ok or os.path.realpath(path)
+                            != os.path.realpath(cfg_path)):
+                        print(f"FAIL: config get file should name {cfg_path}: "
+                              f"{resp!r}")
+                        return False
+                    os.remove(cfg_path)
+                    if leg == 'read-only':
+                        os.chmod(legdir, 0o555)
+                    ok, resp = emu.ipc.send_command('config save')
+                    if leg == 'writable':
+                        if not ok or resp.strip() != f'OK saved to {path}':
+                            print(f"FAIL: config save of a missing file: {resp!r}")
+                            return False
+                        if not os.path.isfile(cfg_path):
+                            print(f"FAIL: config save did not create {cfg_path}")
+                            return False
+                    else:
+                        if ok or resp.strip() != f'ERR 403 config-not-writable {path}':
+                            print(f"FAIL: missing file in a read-only directory "
+                                  f"should be ERR 403: {resp!r}")
+                            return False
+                        if os.path.exists(cfg_path):
+                            print(f"FAIL: {cfg_path} appeared in a read-only "
+                                  f"directory")
+                            return False
+            finally:
+                os.chmod(legdir, 0o755)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    print("PASS: IPC config save (new file)")
+    return True
+
+
+def test_config_save_apply_refused_from_event():
+    """`config save` / `config apply` / `profile load` as events refuse at once.
+
+    An event command runs on the frame runner, mid-frame, and all three
+    commands wait for the main loop's drain (`profile load` when the model
+    or RAM changes), which that frame holds up: before the
+    guard each fire froze the machine for the 10 s wait and then gave
+    ERR 504. Now each is refused with ERR 409 not-from-event (logged to
+    stderr, since nobody reads an event's reply), the machine keeps running
+    and the config file is not touched.
+    """
+    print("Running config save/apply event refusal test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        ok, resp = emu.ipc.send_command('config get file')
+        cfg_path = resp.removeprefix('OK ').strip()
+        if not ok or not os.path.exists(cfg_path):
+            print(f"FAIL: config get file: {resp!r}")
+            return False
+        os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
+        for command in ('event once vbl=1 config save',
+                        'event once vbl=2 config apply',
+                        'event once vbl=3 profile load no-such-profile'):
+            ok, resp = emu.ipc.send_command(command)
+            if not ok:
+                print(f"FAIL: {command!r}: {resp!r}")
+                return False
+        # Longer than the 10 s drain wait, so a regression reports a slow
+        # wait rather than a client timeout.
+        emu.ipc.timeout = 20.0
+        start = time.monotonic()
+        ok, resp = emu.ipc.send_command('wait vbl 10 15000')
+        elapsed = time.monotonic() - start
+        if not ok:
+            print(f"FAIL: the machine froze behind an event command: {resp!r}")
+            return False
+        if elapsed > 4.0:
+            print(f"FAIL: 10 frames took {elapsed:.1f}s (event command blocked)")
+            return False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            refused = [line for line in list(emu._stderr_lines)
+                       if 'refused: ERR 409 not-from-event' in line]
+            if len(refused) >= 3:
+                break
+            time.sleep(0.05)
+        if (not any("'config save'" in line for line in refused)
+                or not any("'config apply'" in line for line in refused)
+                or not any("'profile load no-such-profile'" in line
+                           for line in refused)):
+            print(f"FAIL: expected all three event commands refused, got {refused!r}")
+            return False
+        if os.path.getmtime(cfg_path) != 1_000_000_000:
+            print("FAIL: a refused event `config save` still wrote the file")
+            return False
+        ok, listing = emu.ipc.send_command('event list')
+        if not ok or 'count=0' not in listing:
+            print(f"FAIL: one-shot events should be gone: {listing!r}")
+            return False
+    print("PASS: config save/apply event refusal")
+    return True
+
+
+def test_plotter_export_reason():
+    """plotter export failure carries the OS reason in the ERR line.
+
+    A path in a nonexistent directory must fail with ERR 500 export-failed
+    plus the strerror text, not a bare ERR; a writable path must still
+    export. The success file is removed afterwards.
+    """
+    print("Running plotter export reason test...")
+    tmp_svg = 'plotter_export_test_tmp.svg'
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        emu.ipc.pause()
+        try:
+            ok, resp = emu.ipc.send_command('plotter export no_such_dir_xyz/out.svg')
+            # Stable token first, then a non-empty reason; never match the
+            # locale-dependent strerror text itself.
+            tail = resp.split('export-failed', 1)[1].split() if 'export-failed' in resp else []
+            if ok or 'ERR 500' not in resp or len(tail) < 2 or tail[0] != 'cannot-open':
+                print(f"FAIL: failure did not carry the reason: {resp!r}")
+                return False
+            ok, resp = emu.ipc.send_command(f'plotter export {tmp_svg}')
+            if not ok:
+                print(f"FAIL: success case failed: {resp!r}")
+                return False
+            if not os.path.exists(tmp_svg):
+                print(f"FAIL: {tmp_svg} not written (cwd={os.getcwd()})")
+                return False
+        finally:
+            if os.path.exists(tmp_svg):
+                os.remove(tmp_svg)
+        print("PASS: plotter export reason")
+        return True
+
+
+def _send_trace(ipc: 'KoncepcjaIPC', cmd: str) -> Tuple[bool, str]:
+    """send_command for a `trace <n>` whose reply may exceed one recv():
+    reads until the header's count of lines has arrived."""
+    try:
+        with socket.create_connection((ipc.host, ipc.port),
+                                      timeout=ipc.timeout) as sock:
+            sock.sendall((cmd + '\n').encode())
+            buf = b''
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                text = buf.decode(errors='replace')
+                if not text.startswith('OK count='):
+                    if text.endswith('\n'):
+                        break
+                    continue
+                m = re.match(r'OK count=(\d+)', text)
+                if m and text.count('\n') >= int(m.group(1)) + 1:
+                    break
+        resp = buf.decode(errors='replace').strip()
+        return resp.startswith('OK'), resp
+    except (OSError, socket.timeout) as e:
+        return False, str(e)
+
+
+def _trace_lines(resp: str) -> List[str]:
+    """The per-instruction lines of a `trace <n>` reply (header dropped)."""
+    return [l for l in resp.splitlines() if l.strip()][1:]
+
+
+def test_trace_step():
+    """trace <n>: pause, step N instructions, one dump line per instruction.
+
+    Three planted runs, all with interrupts off except the last:
+    1. DI; LD A,$11; LD HL,$1234; PUSH DE; POP BC; NOP at 0x6000 — the
+       address/bytes/mnemonic columns, post-step registers, the SP delta on
+       PUSH (-2) and POP (+2), PC advanced exactly, machine left stopped.
+    2. A banking walk at 0x8000 (slot 2 is page 2 in every config it uses):
+       both ROMs on, lower off, both off, then RAM configs C0/C1/C3..C7, then
+       upper ROM 0 and ROM 7 — the label of every slot after each OUT.
+    3. EI; JR $ — an interrupt taken mid-trace prints <INT IM1>, not JR.
+    Plus the argument checks (count parsing, extra args, keywords).
+    """
+    print("Running trace <n> step-trace test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start('-O', 'system.model=2', '-O', 'system.ram_size=128'):
+            print("FAIL: Could not start emulator")
+            return False
+        emu.ipc.pause()
+        ok, resp = emu.ipc.send_command('mem write 0x6000 F33E11213412D5C100')
+        if not ok:
+            print(f"FAIL: could not plant code: {resp}")
+            return False
+        if not emu.ipc.send_command('reg set PC 0x6000')[0]:
+            print("FAIL: could not set PC")
+            return False
+        if not emu.ipc.send_command('reg set IFF1 0')[0]:
+            print("FAIL: could not clear IFF1")
+            return False
+
+        ok, resp = _send_trace(emu.ipc, 'trace 6')
+        if not ok or not resp.startswith('OK count=6\n'):
+            print(f"FAIL: trace 6 replied {resp!r}")
+            return False
+        lines = _trace_lines(resp)
+        if len(lines) != 6:
+            print(f"FAIL: expected 6 trace lines, got {len(lines)}: {resp!r}")
+            return False
+        want = [
+            r'^\s*6000:\s+F3\s+di\s+SP=',
+            r'^\s*6001:\s+3E 11\s+ld a,\$11\s+SP=[0-9A-F]{4} A=11 ',
+            r'^\s*6003:\s+21 34 12\s+ld hl,\$1234\s+SP=.* HL=1234 ',
+            r'^\s*6006:\s+D5\s+push de\s+SP=[0-9A-F]{4} \(-2\) ',
+            r'^\s*6007:\s+C1\s+pop bc\s+SP=[0-9A-F]{4} \(\+2\) ',
+            r'^\s*6008:\s+00\s+nop\s+SP=[0-9A-F]{4} A=',
+        ]
+        for i, pat in enumerate(want):
+            if not re.search(pat, lines[i], re.IGNORECASE):
+                print(f"FAIL: line {i} does not match {pat!r}: {lines[i]!r}")
+                return False
+        # POP BC took back what PUSH DE stored.
+        de = re.search(r'DE=([0-9A-F]{4})', lines[3]).group(1)
+        if f'BC={de}' not in lines[4]:
+            print(f"FAIL: POP BC did not restore DE={de}: {lines[4]!r}")
+            return False
+        bank_re = r'banks\[(ROMlo|RAM\d),RAM\d,RAM2,(ROMup|ROM\d+|RAM\d)\]$'
+        if not all(re.search(bank_re, l) for l in lines):
+            print(f"FAIL: bank map malformed: {resp!r}")
+            return False
+
+        ok_r, cur_pc = emu.ipc.get_reg('PC')
+        if not ok_r or cur_pc != 0x6009:  # 1 + 2 + 3 + 1 + 1 + 1
+            print(f"FAIL: PC after trace 6 is 0x{cur_pc:04X}, want 0x6009")
+            return False
+        # pause is idempotent (OK whether or not already stopped), so assert
+        # the stopped state itself via status.
+        ok_s, resp_s = emu.ipc.send_command('status')
+        if not ok_s or 'paused=1' not in resp_s:
+            print(f"FAIL: machine not stopped after trace: {resp_s!r}")
+            return False
+
+        # Argument checks. A count needs a digit, sign or $/#/& first, so a
+        # keyword made of hex letters is never a count; extra args are
+        # refused, as are out-of-range counts. None of these may step.
+        for bad, why in (('trace 0', 'bad-count'),
+                         ('trace -1', 'bad-count'),
+                         ('trace 65537', 'too-many'),
+                         ('trace zz', 'bad-trace-cmd'),
+                         ('trace add', 'bad-trace-cmd'),
+                         ('trace abc', 'bad-trace-cmd'),
+                         ('trace 5 junk', 'usage')):
+            ok_b, resp_b = emu.ipc.send_command(bad)
+            if ok_b or 'ERR 400' not in resp_b or why not in resp_b:
+                print(f"FAIL: {bad!r} should be ERR 400 {why}: {resp_b!r}")
+                return False
+        ok_r, cur_pc = emu.ipc.get_reg('PC')
+        if not ok_r or cur_pc != 0x6009:
+            print(f"FAIL: a refused trace moved PC to 0x{cur_pc:04X}")
+            return False
+        for good in ('trace 0x2', 'trace $2', 'trace &2', 'trace #2'):
+            ok_h, resp_h = _send_trace(emu.ipc, good)
+            if not ok_h or not resp_h.startswith('OK count=2\n') \
+                    or len(_trace_lines(resp_h)) != 2:
+                print(f"FAIL: {good!r} should trace 2 instructions: {resp_h!r}")
+                return False
+
+        # Banking walk. Each step: (bytes, banks expected AFTER it, or None).
+        def out(port_hi, value, banks):
+            return [(f'06{port_hi:02X}', None), (f'3E{value:02X}', None),
+                    ('ED79', banks)]
+        prog = [('01007F', None)]  # LD BC,&7F00
+        prog += out(0x7F, 0x80, None)  # both ROMs on: upper ROM unknown yet
+        prog += out(0xDF, 0x00, 'ROMlo,RAM1,RAM2,ROMup')  # upper ROM 0
+        prog += out(0x7F, 0x84, 'RAM0,RAM1,RAM2,ROMup')   # lower ROM off
+        prog += out(0x7F, 0x8C, 'RAM0,RAM1,RAM2,RAM3')    # upper ROM off too
+        pal = {0: (0, 1, 2, 3), 1: (0, 1, 2, 7), 3: (0, 3, 2, 7),
+               4: (0, 4, 2, 3), 5: (0, 5, 2, 3), 6: (0, 6, 2, 3),
+               7: (0, 7, 2, 3)}
+        for cfg, pages in pal.items():
+            prog += out(0x7F, 0xC0 | cfg, ','.join(f'RAM{p}' for p in pages))
+        prog += out(0x7F, 0xC0, 'RAM0,RAM1,RAM2,RAM3')
+        prog += out(0x7F, 0x80, 'ROMlo,RAM1,RAM2,ROMup')  # both back on
+        prog += out(0xDF, 0x07, 'ROMlo,RAM1,RAM2,ROM7')   # AMSDOS
+        prog += out(0xDF, 0x00, 'ROMlo,RAM1,RAM2,ROMup')
+        code = ''.join(b for b, _ in prog)
+        ok, resp = emu.ipc.send_command(f'mem write 0x8000 {code}')
+        if not ok:
+            print(f"FAIL: plant banking walk: {resp!r}")
+            return False
+        if not emu.ipc.send_command('reg set PC 0x8000')[0]:
+            print("FAIL: set PC 0x8000")
+            return False
+        ok, resp = _send_trace(emu.ipc, f'trace {len(prog)}')
+        lines = _trace_lines(resp)
+        if not ok or len(lines) != len(prog):
+            print(f"FAIL: trace {len(prog)} (banking walk): {resp!r}")
+            return False
+        for i, (_, banks) in enumerate(prog):
+            if banks is not None and not lines[i].endswith(f'banks[{banks}]'):
+                print(f"FAIL: step {i} want banks[{banks}]: {lines[i]!r}")
+                return False
+
+        # An interrupt taken mid-trace is its own line, not the JR it
+        # pre-empted; the line after it is the IM1 handler at &0038.
+        ok, resp = emu.ipc.send_command('mem write 0x6000 FB18FE')
+        if not ok or not emu.ipc.send_command('reg set PC 0x6000')[0]:
+            print(f"FAIL: plant EI; JR $: {resp!r}")
+            return False
+        ok, resp = _send_trace(emu.ipc, 'trace 3000')
+        lines = _trace_lines(resp)
+        if not ok or not resp.startswith('OK count=3000\n') or len(lines) != 3000:
+            print(f"FAIL: trace 3000 (interrupt): {resp[:200]!r}")
+            return False
+        hits = [i for i, l in enumerate(lines) if '<INT IM1>' in l]
+        if not hits:
+            print("FAIL: no <INT IM1> line in 3000 steps of EI; JR $")
+            return False
+        i = hits[0]
+        if not re.match(r'^\s*600[01]:\s+<INT IM1>\s+SP=[0-9A-F]{4} \(-2\) ',
+                        lines[i]) or not re.match(r'^\s*0038:', lines[i + 1]):
+            print(f"FAIL: interrupt line pair: {lines[i]!r} / {lines[i + 1]!r}")
+            return False
+        # Before it: the EI, then nothing but the JR $ loop.
+        loop = [re.match(r'^\s*6001:\s+18 FE\s+jr ', l, re.IGNORECASE)
+                for l in lines[1:i]]
+        if not re.match(r'^\s*6000:\s+FB\s+ei\s', lines[0], re.IGNORECASE) \
+                or not all(loop):
+            print(f"FAIL: EI; JR $ lines before the interrupt: {lines[:3]!r}")
+            return False
+
+        print("PASS: trace <n> step-trace")
+        return True
+
+
+def test_telnet_reset_clears_buffer():
+    """A CPC reset must drop the telnet console's buffered output (beads-dr4).
+
+    With no client connected, CPC output accumulates in the console's ring
+    buffer and is flushed to whoever connects next. So: produce BEFOREMARK
+    with no client, reset, produce AFTERMARK, then connect — the client must
+    see AFTERMARK and must NOT see the pre-reset BEFOREMARK.
+    """
+    print("Running telnet reset-clears-buffer test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        port = emu.await_logged_port('Telnet console', timeout=10.0)
+        if port is None:
+            print("  SKIP: emulator logged no telnet port")
+            return True
+        emu.ipc.timeout = 30.0  # wait vbl blocks the server for the frame run
+
+        # Let the boot finish (its banner lands in the ring), then produce
+        # pre-reset output with NO telnet client connected.
+        if not emu.ipc.wait_vbl(300, timeout_ms=25000):
+            print("FAIL: wait_vbl at boot")
+            return False
+        ok, resp = emu.ipc.send_command('autotype print "BEFOREMARK"~RETURN~')
+        if not ok:
+            print(f"FAIL: autotype BEFOREMARK enqueue: {resp!r}")
+            return False
+        if not emu.ipc.wait_vbl(200, timeout_ms=25000):
+            print("FAIL: wait_vbl before reset")
+            return False
+        # Prove the BEFOREMARK keys were actually consumed before the reset,
+        # so a missing mark can never pass as a cleared buffer.
+        ok, resp = emu.ipc.send_command('autotype status')
+        if not ok or 'idle' not in resp:
+            print(f"FAIL: autotype queue not drained before reset: {resp!r}")
+            return False
+
+        ok, resp = emu.ipc.send_command('reset')
+        if not ok:
+            print(f"FAIL: reset: {resp!r}")
+            return False
+
+        # Post-reset boot, then post-reset output (machine resumed by reset).
+        if not emu.ipc.wait_vbl(300, timeout_ms=25000):
+            print("FAIL: wait_vbl after reset boot")
+            return False
+        ok, resp = emu.ipc.send_command('autotype print "AFTERMARK"~RETURN~')
+        if not ok:
+            print(f"FAIL: autotype AFTERMARK enqueue: {resp!r}")
+            return False
+        if not emu.ipc.wait_vbl(200, timeout_ms=25000):
+            print("FAIL: wait_vbl after reset")
+            return False
+        ok, resp = emu.ipc.send_command('autotype status')
+        if not ok or 'idle' not in resp:
+            print(f"FAIL: autotype queue not drained after reset: {resp!r}")
+            return False
+
+        data = b''
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=5.0) as sock:
+                sock.settimeout(1.0)
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and b'AFTERMARK' not in data:
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    data += chunk
+        except OSError as e:
+            print(f"  SKIP: could not reach the telnet console: {e}")
+            return True
+
+        if b'AFTERMARK' not in data:
+            print(f"FAIL: post-reset output missing. Console said: {data[:300]!r}")
+            return False
+        if b'BEFOREMARK' in data:
+            print(f"FAIL: pre-reset output survived the reset: {data[:300]!r}")
+            return False
+        print("PASS: telnet reset-clears-buffer")
+        return True
+
+
 def test_step_out_nested_call():
     """Step Out finishes the current frame while skipping a nested CALL."""
     print("Running step-out nested-call test...")
@@ -5171,6 +5754,12 @@ def main():
         test_rapid_pause_resume,
         test_reg_set_halt_is_refused,
         test_step_in_accuracy,
+        test_plotter_export_reason,
+        test_config_save_ipc,
+        test_config_save_creates_new_file,
+        test_config_save_apply_refused_from_event,
+        test_trace_step,
+        test_telnet_reset_clears_buffer,
         test_step_out_nested_call,
         test_step_out_gated_on_ret_not_sp,
         test_step_out_untaken_conditional_ret,

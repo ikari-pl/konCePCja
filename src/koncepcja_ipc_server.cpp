@@ -4,13 +4,16 @@
 #include "errors.h"
 #include "gfx_finder.h"
 #include "host_state.h"
+#include "hw/memory.h"
 #include "hw/tape.h"
+#include "hw/z80.h"
 #include "hw_views.h"
 #include "log.h"
 #include "search_engine.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "tape_line_in.h"
+#include "trace_step_testable.h"
 // `video.h` (defining video_plugin_list) is already included via the
 // project-internal include block below.
 
@@ -54,6 +57,7 @@
 #include "gif_recorder.h"
 #include "host_surface.h"
 #include "imgui_ui_testable.h"
+#include "ipc_config_save_testable.h"
 #include "ipc_mru.h"
 #include "iui_host.h"
 #include "kcpc/kcpc_host.h"
@@ -61,6 +65,7 @@
 #include "koncepcja.h"
 #include "m4board.h"
 #include "m4board_http.h"
+#include "main_thread_request.h"
 #include "net_socket.h"
 #include "phazer_type.h"
 #include "plotter.h"
@@ -306,6 +311,123 @@ std::string z80_not_idle(CpcPauseLease& lease) {
 }
 }  // namespace
 
+// Every way out of a step-style command (`step`, `trace <n>`) leaves the
+// machine stopped (a refused argument included), and as a stop somebody asked
+// for: another holder that found the machine running must not run it again
+// behind the debugger. The paths that run the machine themselves let go
+// earlier; this then does nothing.
+namespace {
+struct StopOnExit {
+  CpcPauseLease& lease;
+  ~StopOnExit() { lease.release_stopped(); }
+};
+
+// A step that finished: announced as one even though a paused machine stays
+// paused, so that a frontend watching the run state re-reads what the step
+// moved.
+void release_step_done(CpcPauseLease& lease) {
+  CpcRunCause stepped;
+  stepped.reason = CpcStopReason::StepDone;
+  stepped.step = true;
+  lease.release_stopped(stepped);
+}
+}  // namespace
+
+// trace <n> — the step-trace. Bounded twice: by count (kTraceMaxCount) and by
+// wall clock (kTraceBudget), because the server handles one connection at a
+// time with handle_command() inline and holds the pause lease throughout.
+// Worst case is ~65536 lines of ~130 bytes (~8.5 MB) and kTraceBudget of
+// stepping; on expiry the lines traced so far come back with truncated=1.
+namespace {
+constexpr int kTraceMaxCount = 65536;
+constexpr auto kTraceBudget = std::chrono::seconds(5);
+constexpr int kTraceClockStride = 256;
+
+// One 16K slot's label, from the memory Device's own read decode.
+std::string slot_label(MemSlotSource src) {
+  switch (src.kind) {
+    case MEM_SLOT_LOWER_ROM:
+      return "ROMlo";
+    case MEM_SLOT_UPPER_ROM:
+      // The built-in upper ROM, or an expansion ROM by its number.
+      return src.number == 0 ? "ROMup" : "ROM" + std::to_string(src.number);
+    case MEM_SLOT_CART:
+      return "CART" + std::to_string(src.number);
+    case MEM_SLOT_ASIC:
+      return "ASIC";
+    default:
+      return "RAM" + std::to_string(src.number);
+  }
+}
+
+// Pause, execute `count` instructions one at a time, and dump one line per
+// retired instruction: PC, raw bytes, disassembly, the post-step registers
+// (SP annotated with its delta) and the 16K-slot bank map. An interrupt
+// accepted mid-trace is its own line (<INT IMn> / <NMI>). Leaves the machine
+// stopped, like step.
+std::string trace_step(int count) {
+  CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly, kStepIdleWaitMs);
+  if (!lease.wait()) return z80_not_idle(lease);
+  StopOnExit const stop_on_exit{lease};
+  const subcycle::Machine* const mach = subcycle_bridge_machine();
+  if (mach == nullptr) return "ERR 503 no-machine\n";
+  const Device* mem = mach->mem();
+  const Device* cpu = mach->z80();
+  // Copy raw per-instruction records under the lease, format the reply after
+  // releasing it (the pause mutex must not be held while building a
+  // potentially 65536-line response).
+  std::vector<TraceRec> recs;
+  recs.reserve(static_cast<size_t>(count));
+  DisassembledCode dummy;
+  std::vector<dword> called;
+  bool truncated = false;
+  auto const deadline = std::chrono::steady_clock::now() + kTraceBudget;
+  for (int i = 0; i < count; i++) {
+    if (i > 0 && (i % kTraceClockStride) == 0 &&
+        std::chrono::steady_clock::now() > deadline) {
+      truncated = true;
+      break;
+    }
+    Z80Regs before{};
+    z80_peek(cpu, &before);
+    TraceRec r{};
+    r.pc = before.pc;
+    int const size = z80_instruction_length(r.pc);
+    r.nbytes = static_cast<uint8_t>(size < 4 ? size : 4);
+    for (int j = 0; j < r.nbytes; j++)
+      r.bytes[j] = z80_read_mem(static_cast<word>(r.pc + j));
+    called.clear();  // per-instruction, not cumulative across the trace
+    r.mnemonic = disassemble_one(r.pc, dummy, called).instruction_;
+    z80_step_instruction();
+    Z80Regs after{};
+    z80_peek(cpu, &after);
+    if (const char* marker = trace_interrupt_marker(
+            before, after,
+            [mem](uint16_t addr) { return mem_peek_ram(mem, addr); })) {
+      r.nbytes = 0;
+      r.mnemonic = marker;
+    }
+    r.sp = after.sp;
+    // Signed 16-bit delta: a PUSH at SP=0x0001 wraps to 0xFFFF and is still
+    // (-2), not (+65534).
+    r.sp_delta = static_cast<int16_t>(after.sp - before.sp);
+    r.a = static_cast<uint8_t>(after.af >> 8);
+    r.f = static_cast<uint8_t>(after.af & 0xFF);
+    r.bc = after.bc;
+    r.de = after.de;
+    r.hl = after.hl;
+    r.ix = after.ix;
+    r.iy = after.iy;
+    for (uint8_t slot = 0; slot < 4; slot++)
+      std::snprintf(r.banks[slot], sizeof(r.banks[slot]), "%s",
+                    slot_label(mem_slot_source(mem, slot)).c_str());
+    recs.push_back(std::move(r));
+  }
+  release_step_done(lease);
+  return format_trace(recs, truncated);
+}
+}  // namespace
+
 // Direct keyboard matrix manipulation that works even when CPC.paused is true.
 // applyKeypress() refuses to act when paused, but IPC input commands need to
 // set keys before resuming emulation for frame stepping.
@@ -371,15 +493,40 @@ namespace {
 // Both go away by doing the rebuild where every other caller already does it:
 // the main thread, drained once per frame by ipc_drain_input(). The requesting
 // connection blocks until the main loop reports the result, so `config apply`
-// stays synchronous from the client's point of view.
-struct IpcRebuildPending {
-  std::mutex mutex;
-  std::condition_variable cv;
-  bool requested{false};
-  bool done{false};
-  int result{0};
-};
-IpcRebuildPending g_rebuild_pending;
+// stays synchronous from the client's point of view. The result is
+// koncpc_rebuild_machine()'s error code.
+MainThreadRequest<int> g_rebuild_request;
+
+// `config save` staging. The save swaps CPC.printer / CPC.scr_window for the
+// captured intent, reads the MRU lists and asks SDL for the window geometry —
+// all main-thread state a menu toggle or a file open changes under it. So,
+// like `config apply`, the socket thread only asks; ipc_drain_config_save()
+// runs the save on the main thread (no pause lease: nothing here touches the
+// board). The result is whether the save succeeded.
+MainThreadRequest<bool> g_config_save_request;
+
+// The thread ipc_drain_input() runs on (the main thread), recorded by every
+// drain. A request/wait command issued on that thread would wait on a drain
+// only it can run, so there the work runs inline instead.
+std::atomic<std::thread::id> g_ipc_drain_thread{};
+
+// True while execute_event_command() runs an `event` command. That is the
+// frame runner, mid-frame: the Z80 thread in the GUI build (the render loop
+// waits for the frame it has not finished, so it never reaches the drain),
+// the main thread itself under -H. A command that waits for
+// ipc_drain_input() (`config save`, `config apply`, `profile load`) must
+// refuse there instead of freezing the machine for its whole timeout, through
+// refuse_event_command().
+thread_local bool t_in_event_command = false;
+
+// The refusal of a command that may not run as an `event` command. Nobody
+// reads an event command's reply, so it is logged here as well.
+std::string refuse_event_command(const std::string& line) {
+  std::string reply = "ERR 409 not-from-event\n";
+  fprintf(stderr, "IPC event command '%s' refused: %s", line.c_str(),
+          reply.c_str());
+  return reply;
+}
 
 // Model staged by `config set model`, committed into CPC.model only by the
 // rebuild itself. Writing CPC.model directly made "(apply required)" a lie:
@@ -552,57 +699,66 @@ std::chrono::milliseconds ipc_wait_vbl_default_timeout(int count) {
 // Called from ipc_drain_input(), which every main-loop flavour (GUI render
 // path, emulation loop, headless loop) already ticks once per frame.
 static void ipc_drain_rebuild() {
-  std::unique_lock<std::mutex> lock(g_rebuild_pending.mutex);
-  if (!g_rebuild_pending.requested) return;
-  g_rebuild_pending.requested = false;
-  lock.unlock();
-  // Commit the staged model only for this attempt. On failure, restore both
-  // CPC.model and g_pending_model so `config get model` still shows
-  // pending=<n> and a bare `config apply` retries the same change.
-  const int staged = g_pending_model.exchange(-1);
-  const unsigned int previous_model = CPC.model;
-  if (staged >= 0) CPC.model = static_cast<unsigned int>(staged);
-  const int err = koncpc_rebuild_machine();  // main thread: same as the GUI
-  if (err != 0 && staged >= 0) {
-    CPC.model = previous_model;
-    g_pending_model.store(staged);
-  }
-  lock.lock();
-  g_rebuild_pending.result = err;
-  g_rebuild_pending.done = true;
-  g_rebuild_pending.cv.notify_all();
+  g_rebuild_request.drain([] {
+    // Commit the staged model only for this attempt. On failure, restore both
+    // CPC.model and g_pending_model so `config get model` still shows
+    // pending=<n> and a bare `config apply` retries the same change.
+    const int staged = g_pending_model.exchange(-1);
+    const unsigned int previous_model = CPC.model;
+    if (staged >= 0) CPC.model = static_cast<unsigned int>(staged);
+    const int err = koncpc_rebuild_machine();  // main thread: same as the GUI
+    if (err != 0 && staged >= 0) {
+      CPC.model = previous_model;
+      g_pending_model.store(staged);
+    }
+    return err;
+  });
 }
+
+// Runs the save requested by `config save` on the MAIN thread. Called from
+// ipc_drain_input() once per frame, paused or not, in every main loop.
+namespace {
+void ipc_drain_config_save() {
+  g_config_save_request.drain(
+      [] { return koncpc_save_configuration_preserving_intent(); });
+}
+
+enum class IpcConfigSaveResult : uint8_t {
+  Ok,
+  Failed,
+  NotDrained,
+  StillRunning
+};
+
+// Hand a configuration save to the main thread and wait for the drain.
+IpcConfigSaveResult ipc_request_config_save_and_wait() {
+  bool ok = false;
+  switch (g_config_save_request.request_and_wait(ok)) {
+    case MainThreadWait::NotDrained:
+      return IpcConfigSaveResult::NotDrained;
+    case MainThreadWait::StillRunning:
+      return IpcConfigSaveResult::StillRunning;
+    case MainThreadWait::Done:
+      break;
+  }
+  return ok ? IpcConfigSaveResult::Ok : IpcConfigSaveResult::Failed;
+}
+}  // namespace
 
 // Hand a machine rebuild to the main thread and wait for the drain.
 // Never call koncpc_rebuild_machine() from a server thread (see
-// IpcRebuildPending).
+// g_rebuild_request).
 // NOLINTNEXTLINE(misc-use-internal-linkage): the KCPC binary server calls it
 IpcRebuildResult ipc_config_apply(int& code) {
   code = 0;
-  std::unique_lock<std::mutex> lock(g_rebuild_pending.mutex);
-  g_rebuild_pending.done = false;
-  g_rebuild_pending.requested = true;
-  if (!g_rebuild_pending.cv.wait_for(lock, std::chrono::seconds(10),
-                                     [] { return g_rebuild_pending.done; })) {
-    // The main thread clears `requested` before running the rebuild, so a
-    // slow rebuild can still finish after we time out. Prefer that result
-    // over a lying 504; only cancel when the drain never claimed the work.
-    if (g_rebuild_pending.done) {
-      // Fall through to the result below.
-    } else if (g_rebuild_pending.requested) {
-      g_rebuild_pending.requested = false;
+  switch (g_rebuild_request.request_and_wait(code)) {
+    case MainThreadWait::NotDrained:
       return IpcRebuildResult::NotDrained;
-    } else {
-      // Drain claimed it; wait a bit more for completion rather than
-      // reporting "main loop did not run" while a rebuild is in flight.
-      if (!g_rebuild_pending.cv.wait_for(lock, std::chrono::seconds(30), [] {
-            return g_rebuild_pending.done;
-          })) {
-        return IpcRebuildResult::StillRunning;
-      }
-    }
+    case MainThreadWait::StillRunning:
+      return IpcRebuildResult::StillRunning;
+    case MainThreadWait::Done:
+      break;
   }
-  code = g_rebuild_pending.result;
   // Refused before anything was torn down: same condition, same answer as
   // every other lease holder.
   if (code == ERR_Z80_NOT_IDLE) return IpcRebuildResult::NotIdle;
@@ -920,6 +1076,8 @@ bool ipc_stage_mouse(int dx, int dy, std::optional<uint32_t> buttons) {
 }
 
 void ipc_drain_input() {
+  g_ipc_drain_thread.store(std::this_thread::get_id(),
+                           std::memory_order_relaxed);
   ipc_drain_rebuild();
   {
     std::optional<std::string> name;
@@ -1037,6 +1195,9 @@ void ipc_drain_input() {
       }
     }
   }
+  // Last, so a `config save` sent after a `config set` that applies on the
+  // next frame (kbd_layout) writes the applied value.
+  ipc_drain_config_save();
 }
 
 namespace {
@@ -1619,11 +1780,12 @@ void init_command_registry() {
       "ram_size changes, rebuilds the machine on the main thread (same "
       "idle path as `config apply`) so mid-run switches cannot race the "
       "Z80 thread. Failed load/rebuild resumes the caller; "
-      "`ERR 504 rebuild-still-running` leaves the machine paused.");
+      "`ERR 504 rebuild-still-running` leaves the machine paused. Refused "
+      "as an `event` command: ERR 409 not-from-event.");
 
   register_command(
       "config", "TOOLS",
-      "config get <key> | config set <key> <val> | config apply",
+      "config get <key> | config set <key> <val> | config apply | config save",
       "Access emulator settings",
       "Reads or modifies internal emulator configuration variables.\n"
       "  Keys include model (0-3), crtc_type, ram_size, silicon_disc, "
@@ -1637,7 +1799,18 @@ void init_command_registry() {
       "board and will not reload the model's ROMs. Until apply, `config get "
       "model` reports the live model plus `pending=<n>`.\n"
       "  apply: rebuild the machine with the staged settings (main-thread, "
-      "drained once per frame).");
+      "drained once per frame). Refused as an `event` command:\n"
+      "         ERR 409 not-from-event.\n"
+      "  save:  Write the configuration to the loaded config file (see\n"
+      "         `config get file`) via the autosave-on-exit path: printer/\n"
+      "         scr_window/serial come from the captured intent. Runs on the\n"
+      "         main thread; works in --headless too, where nothing saves\n"
+      "         on its own. A staged `config set model` is NOT saved until\n"
+      "         `config apply`; ram_size/m4board (reset required) are.\n"
+      "         OK saved to <path> | ERR 404 no-config-file |\n"
+      "         ERR 403 config-not-writable <path> |\n"
+      "         ERR 500 config-save-failed <path> | ERR 504 |\n"
+      "         ERR 409 not-from-event (as an `event` command).");
 
   register_command(
       "search", "TOOLS",
@@ -1731,7 +1904,7 @@ void init_command_registry() {
   register_command(
       "trace", "DEBUG",
       "trace on [buffer_size] | trace off | trace dump <path> | trace on_crash "
-      "<path> | trace status",
+      "<path> | trace status | trace <n>",
       "Z80 instruction trace",
       "Ring-buffer execution trace (default 65536 entries). Records every\n"
       "retired instruction (PC + A/F/BC/DE/HL/SP + opcode) under BOTH the\n"
@@ -1740,7 +1913,23 @@ void init_command_registry() {
       "  off:      Disable tracing.\n"
       "  dump:     Write trace buffer to text file.\n"
       "  on_crash: Auto-dump to file on breakpoint/watchpoint hit.\n"
-      "  status:   Show active state and entry count.");
+      "  status:   Show active state and entry count.\n"
+      "  <n>:      Step-trace (max 65536): pause, execute N instructions one\n"
+      "            at a time, print one line per retired instruction — PC,\n"
+      "            raw bytes, disassembly, the post-step registers with the\n"
+      "            SP delta, and the 16K-slot bank map (ROMlo, ROMup, ROM<n>,\n"
+      "            CART<n>, ASIC, RAM<page> = PAL page 0-7, expansion\n"
+      "            bank not shown; Multiface/M4 overlays not shown). An\n"
+      "            interrupt taken mid-trace is its own line: <INT IMn> or\n"
+      "            <NMI>. Replies OK count=<lines>, plus truncated=1 when the\n"
+      "            5 s budget ran out first. Leaves the machine stopped.\n"
+      "            Breakpoints are NOT honored mid-trace (same as step in).\n"
+      "            Does not touch the trace ring buffer.\n"
+      "            <n> must start with a digit, + or -, or a $/#/& prefix\n"
+      "            (hex after it). Otherwise 0x is hex, a leading 0 is octal\n"
+      "            (010 is 8), else decimal; if that leaves characters over,\n"
+      "            the whole token is re-read as bare hex (1A is 26, 1e3 is\n"
+      "            0x1E3). Below 1 is bad-count.");
 
   register_command("timer", "DEBUG", "timer list | timer clear", "Debug timers",
                    "List debug timers with hit count, last/min/max/average "
@@ -1826,6 +2015,8 @@ void init_command_registry() {
       "Query and control the HP 7470A plotter emulation.\n"
       "  status: Show pen position, pen up/down, selected pen, segment count.\n"
       "  export: Export current drawing to SVG (default: plotter_output.svg).\n"
+      "          On failure: ERR 500 export-failed <cannot-open|write-error> "
+      "<OS reason>.\n"
       "  clear:  Clear all drawn segments.");
 
   register_command(
@@ -3334,15 +3525,8 @@ std::string handle_command(const std::string& line) {
       // started, with no way for the caller to send `pause` or anything else.
       CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly, kStepIdleWaitMs);
       if (!lease.wait()) return z80_not_idle(lease);
-      // Every way out of `step` leaves the machine stopped (a refused
-      // argument included, as it always has), and as a stop somebody asked
-      // for: another holder that found the machine running must not run it
-      // again behind the debugger. The paths that run the machine themselves
-      // let go earlier; this then does nothing.
-      struct StopOnExit {
-        CpcPauseLease& lease;
-        ~StopOnExit() { lease.release_stopped(); }
-      } const stop_on_exit{lease};
+      // Every way out of `step` leaves the machine stopped (StopOnExit).
+      StopOnExit const stop_on_exit{lease};
       // "step in [N]" or "step [N]" — single-step instructions
       if (parts.size() == 1 ||
           (parts.size() >= 2 &&
@@ -3363,13 +3547,7 @@ std::string handle_command(const std::string& line) {
         for (int i = 0; i < count; i++) {
           z80_step_instruction();
         }
-        // A step that finished: announced as one even though a paused
-        // machine stays paused, so that a frontend watching the run state
-        // re-reads what the step moved.
-        CpcRunCause stepped;
-        stepped.reason = CpcStopReason::StepDone;
-        stepped.step = true;
-        lease.release_stopped(stepped);
+        release_step_done(lease);
         return ok_with_context();
       }
       // "step frame [N]" — advance N complete frames, then pause
@@ -3508,8 +3686,25 @@ std::string handle_command(const std::string& line) {
     }
 
     // Trace commands: trace on [size], trace off, trace dump <path>, trace
-    // on_crash <path>
+    // on_crash <path>, trace <n> (step-trace)
     if (cmd == "trace" && parts.size() >= 2) {
+      // trace <n> — step-trace (trace_step). A count must start with a
+      // digit, a sign or a $/#/& hex prefix, so a keyword made of hex letters
+      // (`add`) is never read as a number.
+      auto const c0 = static_cast<unsigned char>(parts[1][0]);
+      if (std::isdigit(c0) || c0 == '$' || c0 == '#' || c0 == '&' ||
+          c0 == '-' || c0 == '+') {
+        if (parts.size() != 2) return "ERR 400 usage: trace <n>\n";
+        int count = 0;
+        try {
+          count = parse_int(parts[1]);
+        } catch (const std::exception&) {
+          return "ERR 400 bad-count\n";
+        }
+        if (count < 1) return "ERR 400 bad-count\n";
+        if (count > kTraceMaxCount) return "ERR 400 too-many (max 65536)\n";
+        return trace_step(count);
+      }
       if (parts[1] == "on") {
         int size = g_trace_default_size;
         if (parts.size() >= 3) size = parse_int(parts[2]);
@@ -3558,10 +3753,10 @@ std::string handle_command(const std::string& line) {
                  g_trace.is_active() ? 1 : 0, g_trace.entry_count());
         return {buf};
       }
-      return "ERR 400 bad-trace-cmd (on|off|dump|on_crash|status)\n";
+      return "ERR 400 bad-trace-cmd (on|off|dump|on_crash|status|<n>)\n";
     }
     if (cmd == "trace")
-      return "ERR 400 usage: trace (on|off|dump|on_crash|status)\n";
+      return "ERR 400 usage: trace (on|off|dump|on_crash|status|<n>)\n";
 
     // Frame dumps: frames dump <path_pattern> <count> [delay_cs]
     // If path ends in .gif → animated GIF; otherwise → PNG series
@@ -5537,6 +5732,9 @@ std::string handle_command(const std::string& line) {
       }
       if (parts[1] == "load") {
         if (parts.size() < 3) return "ERR 400 missing profile name\n";
+        // See t_in_event_command: a model/ram change waits for the same
+        // main-thread drain as `config apply`.
+        if (t_in_event_command) return refuse_event_command(line);
         // ConfigProfileManager::load() is pure state application — it writes
         // CPC.model/ram_size/etc with no idle and no rebuild. At runtime
         // that races the Z80 thread and leaves banks/ASIC/ROMs on the old
@@ -5625,6 +5823,9 @@ std::string handle_command(const std::string& line) {
     // --- Config commands ---
     if (cmd == "config" && parts.size() >= 2) {
       if (parts[1] == "apply") {
+        // See t_in_event_command: the wait below would block the frame
+        // runner on a drain it is itself holding up.
+        if (t_in_event_command) return refuse_event_command(line);
         std::string const rebuild_err = ipc_request_rebuild_and_wait();
         if (!rebuild_err.empty()) return rebuild_err;
         return "OK\n";
@@ -5678,7 +5879,57 @@ std::string handle_command(const std::string& line) {
         }
         return note.empty() ? "OK\n" : "OK (" + note + ")\n";
       }
-      return "ERR 400 bad-config-cmd (get|set|apply)\n";
+      if (parts[1] == "save") {
+        // See t_in_event_command: waiting for the drain from the frame
+        // runner would freeze the machine for the whole timeout.
+        if (t_in_event_command) return refuse_event_command(line);
+        // Persist the configuration via the autosave-on-exit write-back
+        // (printer/scr_window/serial from the captured intent). The target is
+        // the file this session loaded, read from the copy published for this
+        // thread (as `config get file` does). The save itself runs on the
+        // main thread — see g_config_save_request.
+        std::string path;
+        {
+          std::scoped_lock const lock(g_ipc_config_file.mutex);
+          path = g_ipc_config_file.path;
+        }
+        switch (config_save_preflight(
+            path,
+            [](const std::string& p) { return access(p.c_str(), F_OK) == 0; },
+            [](const std::string& p) {
+              return access(p.c_str(), W_OK) == 0;
+            })) {
+          case ConfigSavePreflight::Ok:
+            break;
+          case ConfigSavePreflight::NoConfigFile:
+            return "ERR 404 no-config-file\n";
+          case ConfigSavePreflight::NotWritable:
+            return "ERR 403 config-not-writable " + path + "\n";
+        }
+        // On the main thread (no caller today, but the wait would then be on
+        // this very thread) save inline; anywhere else ask the drain.
+        IpcConfigSaveResult result = IpcConfigSaveResult::Failed;
+        if (std::this_thread::get_id() ==
+            g_ipc_drain_thread.load(std::memory_order_relaxed)) {
+          result = koncpc_save_configuration_preserving_intent()
+                       ? IpcConfigSaveResult::Ok
+                       : IpcConfigSaveResult::Failed;
+        } else {
+          result = ipc_request_config_save_and_wait();
+        }
+        switch (result) {
+          case IpcConfigSaveResult::Ok:
+            return "OK saved to " + path + "\n";
+          case IpcConfigSaveResult::Failed:
+            return "ERR 500 config-save-failed " + path + "\n";
+          case IpcConfigSaveResult::NotDrained:
+            return "ERR 504 config-save-not-drained (main loop did not run)\n";
+          case IpcConfigSaveResult::StillRunning:
+            return "ERR 504 config-save-still-running\n";
+        }
+        return "ERR 500 config-save-failed " + path + "\n";
+      }
+      return "ERR 400 bad-config-cmd (get|set|apply|save)\n";
     }
 
     // --- Silicon Disc commands ---
@@ -5869,12 +6120,14 @@ std::string handle_command(const std::string& line) {
         // Reject path traversal and absolute paths
         if (std::filesystem::path(path).is_absolute() ||
             path.find("..") != std::string::npos) {
-          return "ERR 403 path-traversal-rejected\n";
+          return "ERR 403 path-traversal-blocked\n";
         }
-        if (plotter_view_export_svg(path)) {
+        PlotExportError err;
+        if (plotter_view_export_svg(path, err)) {
           return "OK exported to " + path + "\n";
         }
-        return "ERR 500 export-failed\n";
+        return std::string("ERR 500 export-failed ") + err.token() + " " +
+               err.reason + "\n";
       }
       if (parts[1] == "clear") {
         plotter_view_clear();
@@ -6914,7 +7167,7 @@ std::vector<IpcEvent> KoncepcjaIpcServer::list_events() const {
   return events;
 }
 
-void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) {
+void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) const {
   // Guard against infinite recursion (e.g. event triggers command that
   // re-triggers the same event: "event on mem=0xC000 mem write 0xC000 1")
   static thread_local int recursion_depth = 0;
@@ -6924,7 +7177,18 @@ void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) {
     return;
   }
   recursion_depth++;
-  handle_command(cmd);
+  {
+    // Restored however handle_command() leaves (refusals log themselves:
+    // see refuse_event_command()).
+    struct InEventCommand {
+      bool const outer = t_in_event_command;
+      InEventCommand() { t_in_event_command = true; }
+      ~InEventCommand() { t_in_event_command = outer; }
+      InEventCommand(const InEventCommand&) = delete;
+      InEventCommand& operator=(const InEventCommand&) = delete;
+    } const in_event;
+    handle_command(cmd);
+  }
   recursion_depth--;
 }
 

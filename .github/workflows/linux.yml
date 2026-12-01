@@ -12,7 +12,13 @@ on:
     types: [published]
 
 jobs:
+  changes:
+    uses: ./.github/workflows/ci-changes.yml
+
   linux-build:
+    needs: changes
+    # Skipped (reports success) when only documentation changed.
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     name: Linux build
     runs-on: ubuntu-26.04
     # Cold-cache builds (fresh repo / evicted cache) exceed 25; warm runs are

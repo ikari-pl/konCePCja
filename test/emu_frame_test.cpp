@@ -257,8 +257,14 @@ TEST_F(EmuFramePacingTest, PacedFramesReportTheirSleep) {
   // rightly sleeps that much less. That says nothing about the counter, so a
   // short sleep is measured again; a counter that loses the sleep fails
   // every attempt.
+  // The same host can also slow down after the measurement: frames that take
+  // longer than measured overrun their deadlines and leave nothing to sleep
+  // (a 90 ms window, 0 ms slept). Such an attempt is not judged. A counter
+  // that loses the sleep still fails, since its pacer waits out the window
+  // (about 60 ms) and reports nothing.
   std::string attempts;
   bool slept_enough = false;
+  bool judged = false;
   for (int attempt = 0; attempt < 5 && !slept_enough; ++attempt) {
     // An unpaced frame forgets the deadline: the first paced frame sets it,
     // the next three wait for theirs.
@@ -277,20 +283,25 @@ TEST_F(EmuFramePacingTest, PacedFramesReportTheirSleep) {
     EXPECT_LE(slept_ms, wall_ms) << "attempt " << attempt;
     // Ideal sleep is three periods minus three frames of work. Ask for half
     // of it: a descheduled frame can eat into the rest.
-    slept_enough = headroom_ms < 20.0 || slept_ms > headroom_ms / 2;
+    bool const overran = wall_ms > 60.0 + headroom_ms / 2;
+    judged = judged || !overran;
+    slept_enough =
+        headroom_ms < 20.0 || (!overran && slept_ms > headroom_ms / 2);
     attempts += "\n  attempt " + std::to_string(attempt) + ": slept " +
                 std::to_string(slept_ms) + " ms of a " +
                 std::to_string(wall_ms) + " ms window, so " +
-                std::to_string(wall_ms - slept_ms) + " ms awake";
+                std::to_string(wall_ms - slept_ms) + " ms awake" +
+                (overran ? " (frames overran, not judged)" : "");
   }
-  if (headroom_ms >= 20.0) {
+  if (headroom_ms >= 20.0 && judged) {
     EXPECT_TRUE(slept_enough)
         << "3 frames took " << work_ms << " ms of 60 ms; the pacer never slept "
         << "more than half the " << headroom_ms
         << " ms of headroom:" << attempts;
   } else {
-    // Too slow to leave a measurable margin: the sleep claim cannot be judged
-    // here, but the counter must still be sane and the rest still holds.
+    // Too slow to leave a measurable margin, or every attempt overran: the
+    // sleep claim cannot be judged here, but the counter must still be sane
+    // and the rest still holds.
     std::printf(
         "[ note ] 3 frames took %.1f ms of 60 ms; sleep claim not judged on "
         "this host:%s\n",
