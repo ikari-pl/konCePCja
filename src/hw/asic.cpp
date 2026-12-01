@@ -110,6 +110,10 @@ struct asic_state {
   // LOAD when g_dma_psg_restore is on (zakcpc KC-PHANTOM-KEY / HW-34).
   uint8_t ppi_a = 0;
   uint8_t cpu_psg_reg = 0;
+  // PPI port C bits 7-6 (the PSG's BDIR/BC1) as last written, whole-byte
+  // (&F6xx) or one bit at a time (control word &F7xx, bit set/reset), so a
+  // latch made either way is seen.
+  uint8_t ppi_c_psg = 0;
 };
 
 // asic.dma_psg_restore: after a DMA LOAD, latch the CPU's selected PSG
@@ -119,14 +123,26 @@ struct asic_state {
 // read); 0 restores the old behaviour (the LOAD's register stays latched).
 bool g_dma_psg_restore = true;
 
-// PPI decode (A11 low; A9..A8 = the port): port A = 0, port C = 2.
+// PPI decode (A11 low; A9..A8 = the port): port A = 0, port C = 2, the
+// control word = 3. BDIR = BC1 = 1 (port C bits 7-6) latches port A as the
+// PSG register number; while they stay 1 the latch follows port A.
 void snoop_psg_select(asic_state* a, uint16_t port, uint8_t val) {
   if (port & 0x0800) return;
   const unsigned sel = (port >> 8) & 3;
-  if (sel == 0)
+  if (sel == 0) {
     a->ppi_a = val;
-  else if (sel == 2 && (val & 0xC0) == 0xC0)
-    a->cpu_psg_reg = a->ppi_a & 0x0F;
+  } else if (sel == 2) {
+    a->ppi_c_psg = val & 0xC0;
+  } else if (sel == 3) {
+    if (val & 0x80) {
+      a->ppi_c_psg = 0;                  // a mode set clears the output ports
+    } else if (((val >> 1) & 7) >= 6) {  // bit set/reset of port C bit 6/7
+      const uint8_t bit = static_cast<uint8_t>(1u << ((val >> 1) & 7));
+      a->ppi_c_psg = (val & 1) ? (a->ppi_c_psg | bit)
+                               : static_cast<uint8_t>(a->ppi_c_psg & ~bit);
+    }
+  }
+  if (a->ppi_c_psg == 0xC0) a->cpu_psg_reg = a->ppi_a & 0x0F;
 }
 
 // The DMA engine's cycle-by-cycle state. A burst: request the bus, wait for the
@@ -142,8 +158,10 @@ enum DmaPhase : uint8_t {
   DMA_EXEC,        // latch high, decode + execute
   DMA_PSG_SEL,     // AY bus: latch the register address (bdir & bc1)
   DMA_PSG_WR,      // AY bus: write the value (bdir & !bc1)
-  DMA_PSG_RESEL,   // AY bus: latch the CPU's register again (dma_psg_restore)
   DMA_ADVANCE,     // writeback, then next channel or release the bus
+  // Appended, not inserted: dma_phase is saved, so the values above keep the
+  // numbers older save blobs hold.
+  DMA_PSG_RESEL,  // AY bus: latch the CPU's register again (dma_psg_restore)
 };
 
 asic_state* self_of(void* self) { return static_cast<asic_state*>(self); }
@@ -574,9 +592,6 @@ void asic_irq(asic_state* a, const Bus* in, Bus* out) {
     a->pri_pending = true;  // fire once as the target line is reached
   a->pri_prev_line = line;
 
-  // DCSR bit 7 is latched by the acknowledge (asic_ack), not the live
-  // request.
-
   bool dma_int = false;
   for (unsigned char const c : a->dma_int)
     if (c) dma_int = true;
@@ -669,6 +684,8 @@ void asic_dev_reset(void* self) {
   a->raster_acked = 0;
   a->ack_prev = 0;
   a->ack_vector = 0xFF;
+  a->dma_keep_status = 1;  // IVR bit 0 powers up 1 (MAME machine_reset)
+  a->ppi_c_psg = 0;        // the PPI's reset clears its output ports
 }
 
 size_t asic_dev_state_size(const void* /*unused*/) {
@@ -689,16 +706,31 @@ void asic_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] == 4) {
     std::memcpy(self, b + 1, sizeof(asic_state));
-  } else if (b[0] == 3) {
-    // v3 predates the PSG selection snoop: those stay at their reset values.
-    std::memcpy(self, b + 1, offsetof(asic_state, ppi_a));
-  } else if (b[0] == 2) {
-    // v2 predates the acknowledge state: the power-up values stay.
-    std::memcpy(self, b + 1, offsetof(asic_state, dma_keep_status));
-  } else if (b[0] == 1) {
-    // v1 predates vid_gen (the last member) — its blob holds exactly the
-    // bytes before it.
-    std::memcpy(self, b + 1, offsetof(asic_state, vid_gen));
+  } else if (b[0] >= 1 && b[0] <= 3) {
+    if (b[0] == 3) {
+      std::memcpy(self, b + 1, offsetof(asic_state, ppi_a));
+    } else if (b[0] == 2) {
+      std::memcpy(self, b + 1, offsetof(asic_state, dma_keep_status));
+    } else {
+      // v1 predates vid_gen — its blob holds exactly the bytes before it.
+      std::memcpy(self, b + 1, offsetof(asic_state, vid_gen));
+    }
+    if (b[0] < 3) {
+      // v1/v2 predate the acknowledge state. IVR bit 0 is in the blob all
+      // the same: decode_write mirrors the raw IVR byte at &6805. Nothing is
+      // mid-acknowledge between frames, and DCSR (bit 7 was the live raster
+      // request then) is recomposed the way it reads now.
+      a->dma_keep_status = a->page[0x2805] & 1;
+      a->raster_acked = 0;
+      a->ack_prev = 0;
+      a->ack_vector = 0xFF;
+      a->page[0x2C0F] = dcsr_compose(a);
+    }
+    // v1-v3 predate the PSG selection snoop: set it to its power-up values,
+    // not whatever the live machine held.
+    a->ppi_a = 0;
+    a->cpu_psg_reg = 0;
+    a->ppi_c_psg = 0;
   }
   // Any load moves the snapshot inputs out from under a cached generation —
   // re-key past every generation this process has seen.
