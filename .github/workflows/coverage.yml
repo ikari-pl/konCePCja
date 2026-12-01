@@ -13,7 +13,13 @@ on:
   # never report there, every queue entry times out, and nothing can merge.
   merge_group:
 jobs:
+  changes:
+    uses: ./.github/workflows/ci-changes.yml
+
   coverage:
+    needs: changes
+    # Skipped (reports success) when only documentation changed.
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     name: Coverage Report
     runs-on: ubuntu-26.04
     # The job runs apt-get (variable, occasionally 10+ min on a slow mirror),
