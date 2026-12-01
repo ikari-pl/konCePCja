@@ -7,7 +7,7 @@
 
 namespace {
 
-// The whole of `text` as an unsigned number in `base` (0 = C prefixes), no
+// The whole of `text` as an unsigned number in `base`, no
 // larger than `max`. Rejects an empty string, a sign and trailing junk.
 std::optional<uint64_t> parse_whole(const std::string& text, int base,
                                     uint64_t max) {
@@ -62,7 +62,12 @@ std::optional<RamFill> ram_fill_parse(const std::string& spec) {
     f.seed = *seed;
     return f;
   }
-  const auto v = parse_whole(spec, 0, 0xFF);
+  // A byte: 0x/0X means hex, anything else decimal (a leading zero is not
+  // octal: "010" is ten).
+  const bool hex =
+      spec.size() > 2 && spec[0] == '0' && (spec[1] == 'x' || spec[1] == 'X');
+  const auto v =
+      hex ? parse_whole(spec.substr(2), 16, 0xFF) : parse_whole(spec, 10, 0xFF);
   if (!v) return std::nullopt;
   f.kind = RamFill::Kind::Byte;
   f.value = static_cast<uint8_t>(*v);

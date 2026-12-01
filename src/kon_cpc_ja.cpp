@@ -877,6 +877,11 @@ int emulator_patch_ROM() {
 // system.ram_fill (ram_fill.h), parsed by loadConfiguration().
 namespace {
 RamFill g_ram_fill;
+// What RAM held at &BD16..&BD18 right after the power-on fill: a fill of &C3 or
+// &CF looks like a jumpblock entry before the firmware has built one.
+constexpr size_t kJumpblockProbe = 3;
+constexpr size_t kMcStartProgramPhys = 0xBD16;
+byte g_jumpblock_at_power_on[kJumpblockProbe] = {};
 }  // namespace
 
 void emulator_reset(const CpcRunCause& cause) {
@@ -1262,6 +1267,8 @@ int emulator_init() {
   // RAM, as on hardware. subcycle_bridge_start() (the caller's next step)
   // copies this image into the machine's own RAM, which the CPU runs on.
   ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * size_t{1024});
+  std::memcpy(g_jumpblock_at_power_on, &pbRAM[kMcStartProgramPhys],
+              kJumpblockProbe);
   CPC.paused = false;
   // The cartridge was reloaded above, which freed the image the board was
   // attached to. Point it at the new one — the board holds it raw, and nothing
@@ -1449,8 +1456,21 @@ bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16) {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
+bool koncpc_firmware_jumpblock_built(const byte* now, const byte* at_power_on) {
+  // A fill of &C3 or &CF (or a seeded one) can leave an entry opcode at &BD16
+  // before the firmware has run. The firmware's entry is opcode + address, so
+  // the three bytes are never the power-on ones: require them to have changed.
+  return koncpc_firmware_jumpblock_present(now[0]) &&
+         std::memcmp(now, at_power_on, kJumpblockProbe) != 0;
+}
+
+// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
+// translation units/tests; internal linkage would break the link
 bool koncpc_firmware_jumpblock_ready() {
-  return koncpc_firmware_jumpblock_present(z80_read_mem(kMcStartProgram));
+  byte now[kJumpblockProbe];
+  for (size_t i = 0; i < kJumpblockProbe; ++i)
+    now[i] = z80_read_mem(static_cast<word>(kMcStartProgram + i));
+  return koncpc_firmware_jumpblock_built(now, g_jumpblock_at_power_on);
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other

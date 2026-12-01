@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -40,6 +41,17 @@ TEST(RamFill, NumericBytes) {
   }
   const auto zero = fill("0");
   for (uint8_t const v : zero) ASSERT_EQ(v, 0x00);
+}
+
+TEST(RamFill, LeadingZeroIsDecimalNotOctal) {
+  for (const auto& [spec, want] :
+       {std::pair{"010", 10}, std::pair{"0x10", 16}, std::pair{"08", 8},
+        std::pair{"09", 9}, std::pair{"0X1f", 31}}) {
+    const auto ram = fill(spec);
+    for (uint8_t const v : ram) ASSERT_EQ(v, want) << spec;
+  }
+  EXPECT_FALSE(ram_fill_parse("0x").has_value());
+  EXPECT_FALSE(ram_fill_parse("0x100").has_value());
 }
 
 TEST(RamFill, RandIsDeterministicPerSeed) {

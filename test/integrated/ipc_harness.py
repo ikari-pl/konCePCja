@@ -1568,6 +1568,44 @@ def test_wait_pc_aborts_on_shutdown():
         return True
 
 
+def test_inject_waits_for_firmware_under_jumpblock_lookalike_fill():
+    """A ram_fill of &C3 or &CF looks like a jumpblock entry at &BD16 from
+    power-on; -i must still wait until the firmware has really built it.
+    The program is the KM READ CHAR loop of test_inject_launches_like_run: it
+    only sees a key if it was launched through the initialised firmware."""
+    print("Running inject under a C3/CF ram_fill test...")
+    program = bytes([0xCD, 0x09, 0xBB, 0x30, 0xFB, 0x32, 0x00, 0x61, 0x18, 0xF6])
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        f.write(program)
+        bin_path = f.name
+    try:
+        for fill in ('0xC3', '0xCF'):
+            with EmulatorRunner() as emu:
+                if not emu.start('--headless', '-i', bin_path, '-o', '0x6000',
+                                 '-O', f'system.ram_fill={fill}'):
+                    print("FAIL: Could not start emulator")
+                    return False
+                ipc = emu.ipc
+                ipc.timeout = 20.0
+                ok, resp = ipc.send_command('wait pc 0x6000 15000')
+                if not ok:
+                    print(f"FAIL: fill {fill}: program never reached &6000: "
+                          f"{resp}")
+                    return False
+                ipc.send_command('step frame 50')
+                ipc.run()
+                ipc.send_command('input key a')
+                ok, resp = ipc.send_command('wait mem 0x6100 0x61 5000')
+                if not ok:
+                    print(f"FAIL: fill {fill}: launched before the firmware "
+                          f"was up: {resp}")
+                    return False
+        print("PASS: -i waits for the real jumpblock under a C3/CF fill")
+        return True
+    finally:
+        os.unlink(bin_path)
+
+
 def test_inject_launches_like_run():
     """-i/--inject must hand the program to the firmware the way RUN" does.
 
@@ -5234,6 +5272,7 @@ def main():
         test_z80_basic,
         test_memory_rw,
         test_ram_fill_at_power_on_and_rebuild_not_reset,
+        test_inject_waits_for_firmware_under_jumpblock_lookalike_fill,
         test_mem_ram_view_under_rom_overlay,
         test_breakpoint,
         # Thread-split correctness tests (work in both headless and threaded mode)

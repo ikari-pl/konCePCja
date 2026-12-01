@@ -35,17 +35,19 @@ struct Xorshift32 {
   uint32_t s;
 };
 
-struct RamFill {
-  enum class Kind : uint8_t { Byte, Alternate, Random, Sparse };
-  Kind kind = Kind::Byte;
-  uint8_t value = 0;       // Kind::Byte
-  uint32_t seed = 0;       // Kind::Random, Kind::Sparse
-  unsigned permille = 20;  // Kind::Sparse: chance per bit of being set, 0-1000
-};
-
 // What a real CPC 6128 Plus / GX4000 shows at power-on: about 2% of the bits
 // set (three power-ups photographed).
 constexpr unsigned kRamFillSparseDefaultPermille = 20;
+
+struct RamFill {
+  enum class Kind : uint8_t { Byte, Alternate, Random, Sparse };
+  Kind kind = Kind::Byte;
+  uint8_t value = 0;  // Kind::Byte
+  uint32_t seed = 0;  // Kind::Random, Kind::Sparse
+  unsigned permille =
+      kRamFillSparseDefaultPermille;  // Kind::Sparse: chance per bit of being
+                                      // set, 0-1000
+};
 
 // Parses a system.ram_fill value. std::nullopt when it is not one of the forms
 // above: a bare hex byte ("FF"), a seedless "rand:", trailing junk, a byte
