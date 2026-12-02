@@ -48,9 +48,10 @@ runs:
         cmake --build build -j 3
         cmake --install build
 
-    # After the SDL build on purpose: CMake would read CXX="ccache g++" as a
-    # compiler named ccache. The makefile honours CXX from the environment
-    # (g++ is Apple clang here, as it was before ccache).
+    # After the SDL build on purpose: CMake would read CXX="ccache c++" as a
+    # compiler named ccache. The makefile honours CXX from the environment.
+    # c++, not g++: c++ is what macOS make used before, and a CXX containing
+    # "g++" makes the makefile link -lstdc++fs, which Apple's linker lacks.
     - name: Set up ccache
       uses: hendrikmuhs/ccache-action@v1.2
       with:
@@ -58,4 +59,4 @@ runs:
         max-size: 400M
     - name: Compile through ccache
       shell: bash
-      run: echo "CXX=ccache g++" >> "$GITHUB_ENV"
+      run: echo "CXX=ccache c++" >> "$GITHUB_ENV"

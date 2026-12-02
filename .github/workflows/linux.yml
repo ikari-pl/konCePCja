@@ -148,7 +148,7 @@ jobs:
       # The UI-free build (beads-6oa): KONCPC_MODERN_UI=0 links a ./koncepcja
       # with no ImGui and no SDL (beads-29zx) that always runs the -H loop.
       # No dummy video driver here on purpose: it must not need one.
-      - run: make -j 3 KONCPC_MODERN_UI=0 koncepcja
+      - run: make -j 3 KONCPC_MODERN_UI=0 koncepcja fb_dump
       - name: UI-free build — smoke and -H e2e
         env:
           KONCPC_E2E_HEADLESS: '1'

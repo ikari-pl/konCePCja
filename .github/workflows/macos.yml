@@ -168,7 +168,7 @@ jobs:
       # with no ImGui and no SDL (beads-29zx) that always runs the -H loop.
       # No DYLD_FALLBACK_LIBRARY_PATH on purpose: the binary must run without
       # the SDL dylib, and the smoke checks it holds no SDL at all.
-      - run: make -j 3 ARCH=macos KONCPC_MODERN_UI=0 koncepcja
+      - run: make -j 3 ARCH=macos KONCPC_MODERN_UI=0 koncepcja fb_dump
       - name: UI-free build — smoke and -H e2e
         env:
           KONCPC_E2E_HEADLESS: '1'
