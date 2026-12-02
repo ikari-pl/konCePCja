@@ -140,6 +140,16 @@ T parse_num_impl(const std::string& s) {
 }  // namespace
 
 namespace {
+// The end of a `record wav|avi status` line while the file has stopped
+// growing but the recording is not stopped yet (beads-vtww).
+std::string record_status_note(bool truncated, const std::string& error) {
+  if (truncated) return " truncated=size-limit";
+  if (!error.empty()) return " write-failed";
+  return "";
+}
+}  // namespace
+
+namespace {
 unsigned long parse_number(const std::string& s) {
   return parse_num_impl<unsigned long, std::stoul>(s);
 }
@@ -5499,12 +5509,17 @@ std::string handle_command(const std::string& line) {
           uint32_t const bytes = g_wav_recorder.stop();
           if (std::string const err = g_wav_recorder.error(); !err.empty())
             return "ERR 500 write-failed: " + err + " (" + path + ")\n";
-          return "OK " + path + " " + std::to_string(bytes) + "\n";
+          return "OK " + path + " " + std::to_string(bytes) +
+                 (g_wav_recorder.truncated() ? " truncated=size-limit" : "") +
+                 "\n";
         }
         if (parts[2] == "status") {
           if (g_wav_recorder.is_recording()) {
             return "OK recording " + g_wav_recorder.current_path() + " " +
-                   std::to_string(g_wav_recorder.bytes_written()) + "\n";
+                   std::to_string(g_wav_recorder.bytes_written()) +
+                   record_status_note(g_wav_recorder.truncated(),
+                                      g_wav_recorder.error()) +
+                   "\n";
           }
           return "OK idle\n";
         }
@@ -5562,13 +5577,17 @@ std::string handle_command(const std::string& line) {
           uint32_t const frames = g_avi_recorder.stop();
           if (std::string const err = g_avi_recorder.error(); !err.empty())
             return "ERR 500 write-failed: " + err + " (" + path + ")\n";
-          return "OK " + path + " " + std::to_string(frames) + "\n";
+          return "OK " + path + " " + std::to_string(frames) +
+                 (g_avi_recorder.truncated() ? " truncated=size-limit" : "") +
+                 "\n";
         }
         if (parts[2] == "status") {
           if (g_avi_recorder.is_recording()) {
             return "OK recording " + g_avi_recorder.current_path() +
                    " frames=" + std::to_string(g_avi_recorder.frame_count()) +
                    " bytes=" + std::to_string(g_avi_recorder.bytes_written()) +
+                   record_status_note(g_avi_recorder.truncated(),
+                                      g_avi_recorder.error()) +
                    "\n";
           }
           return "OK idle\n";

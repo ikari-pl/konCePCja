@@ -16,6 +16,12 @@ and reads the files back:
    not silence;
 3. the YM file has RECORD_FRAMES frames, and they hold the tone.
 
+The machine is stepped one frame at a time with the top line of the screen
+rewritten before each, so every AVI picture must differ from the one before
+and none may be an empty (repeat) chunk; the tone is silent until frame
+ONSET_FRAME, so the WAV must place its start within a frame of that, and
+the AVI's audio must be the WAV's samples exactly.
+
 A build without libjpeg (the Linux CI jobs) refuses `record avi start` with
 the reason; the test then checks WAV and YM only and says so.
 
@@ -69,16 +75,25 @@ MIN_BUSY_JPEG = 40000
 MIN_PEAK_TO_PEAK = 1000
 
 PROGRAM_AT = 0x4000
+ONSET_AT = 0x4100
 TONE_PERIOD = 0x0080       # 1 MHz / (16 * 128) = 488 Hz
-PSG_WRITES = [(0, TONE_PERIOD & 0xFF), (1, TONE_PERIOD >> 8),
-              (7, 0x3E),   # tone A on; B, C and all noise off
-              (8, 0x0F)]   # channel A at full volume
+# The tone is set up silent; at frame ONSET_FRAME of the recording the volume
+# goes up, so the test can place the sound in time.
+PSG_SETUP = [(0, TONE_PERIOD & 0xFF), (1, TONE_PERIOD >> 8),
+             (7, 0x3E),   # tone A on; B, C and all noise off
+             (8, 0x00)]   # channel A silent
+PSG_ONSET = [(8, 0x0F)]   # channel A at full volume
+ONSET_FRAME = 20
+# The machine is stepped a frame at a time and the top line of the screen
+# rewritten before each, so every frame's picture differs from the last.
+SCREEN_LINE = 0xC000
+LINE_BYTES = 80
 
 
-def tone_program() -> bytes:
+def psg_program(writes) -> bytes:
     """DI, then each PSG register written through the PPI, then JR $."""
     code = bytearray([0xF3])                       # DI
-    for reg, val in PSG_WRITES:
+    for reg, val in writes:
         for c, b in ((reg, 0xF4), (0xC0, 0xF6), (0x00, 0xF6),   # select
                      (val, 0xF4), (0x80, 0xF6), (0x00, 0xF6)):  # write
             code += bytes([0x01, c, b, 0xED, 0x49])  # LD BC,bc : OUT (C),C
@@ -119,6 +134,26 @@ def peak_to_peak(pcm: bytes) -> int:
     return max(max(ch) - min(ch) for ch in (left, right) if ch)
 
 
+def onset_pair(pcm: bytes) -> int:
+    """Index of the first sample pair with either channel loud."""
+    count = len(pcm) // 2
+    samples = struct.unpack(f'<{count}h', pcm[:count * 2])
+    for i in range(0, count - 1, 2):
+        if max(abs(samples[i]), abs(samples[i + 1])) >= MIN_PEAK_TO_PEAK // 2:
+            return i // 2
+    return -1
+
+
+def check_onset(pcm: bytes, what: str) -> str:
+    """The tone starts at ONSET_FRAME, within a frame."""
+    pair = onset_pair(pcm)
+    expected = ONSET_FRAME * SAMPLES_PER_FRAME
+    assert abs(pair - expected) <= SAMPLES_PER_FRAME, (
+        f'{what}: the tone starts at sample pair {pair}, expected about '
+        f'{expected:.0f} (frame {ONSET_FRAME})')
+    return f'onset at pair {pair}'
+
+
 def check_audio_length(nbytes: int, what: str) -> str:
     pairs = nbytes / 4
     expected = RECORD_FRAMES * SAMPLES_PER_FRAME
@@ -146,10 +181,11 @@ def check_wav(path: Path) -> str:
     length = check_audio_length(size, 'WAV')
     p2p = peak_to_peak(data[44:])
     assert p2p >= MIN_PEAK_TO_PEAK, f'WAV is silent (peak-to-peak {p2p})'
-    return f'WAV {length}, peak-to-peak {p2p}'
+    onset = check_onset(data[44:], 'WAV')
+    return f'WAV {length}, peak-to-peak {p2p}, {onset}'
 
 
-def check_avi(path: Path) -> str:
+def check_avi(path: Path, wav: Path) -> str:
     data = path.read_bytes()
     assert data[0:4] == b'RIFF' and data[8:12] == b'AVI ', data[:16]
     assert struct.unpack_from('<I', data, 4)[0] == len(data) - 8, 'RIFF size'
@@ -178,20 +214,26 @@ def check_avi(path: Path) -> str:
     assert (v_scale, v_rate, v_length) == (1, 50, RECORD_FRAMES), (
         f'video strh: scale {v_scale}, rate {v_rate}, length {v_length}')
     a_length = struct.unpack_from('<I', data, strh[1] + 32)[0]
+    wav_pcm = wav.read_bytes()[44:]
 
-    video: List[int] = []
+    video: List[bytes] = []
     audio = bytearray()
     for cid, off, size in riff_chunks(data, *lists[b'movi']):
         if cid == b'00dc':
-            video.append(size)
+            video.append(data[off:off + size])
             if size:
                 assert data[off:off + 2] == b'\xFF\xD8', 'not a JPEG'
         elif cid == b'01wb':
             audio += data[off:off + size]
     assert len(video) == RECORD_FRAMES, (
         f'{len(video)} video chunks, expected {RECORD_FRAMES}')
-    real = [s for s in video if s]
-    assert real, 'no video frame has a picture'
+    # Stepped a frame at a time, the writer keeps up: no frame is a repeat,
+    # and each picture differs from the one before (the screen changed).
+    empty = [i for i, jpeg in enumerate(video) if not jpeg]
+    assert not empty, f'frames {empty} are empty (repeat) chunks'
+    same = [i for i in range(1, len(video)) if video[i] == video[i - 1]]
+    assert not same, f'frames {same} are the same picture as the one before'
+    real = [len(jpeg) for jpeg in video]
     small = [s for s in real if s < MIN_BUSY_JPEG]
     assert not small, (
         f'{len(small)} of {len(real)} frames are too small for the noisy '
@@ -201,6 +243,10 @@ def check_avi(path: Path) -> str:
         f'audio strh length {a_length}, the track has {len(audio) // 4}')
     p2p = peak_to_peak(bytes(audio))
     assert p2p >= MIN_PEAK_TO_PEAK, f'AVI audio is silent (p2p {p2p})'
+    # Started and stopped at the same frames as the WAV: the same samples.
+    assert bytes(audio) == wav_pcm, (
+        f'the AVI\'s audio ({len(audio)} bytes) is not the WAV\'s '
+        f'({len(wav_pcm)} bytes)')
     return (f'AVI {len(video)} frames ({len(real)} pictures, smallest '
             f'{min(real)} B), audio {length}, peak-to-peak {p2p}')
 
@@ -216,9 +262,14 @@ def check_ym(path: Path) -> str:
         pos = data.index(b'\0', pos) + 1
     regs = [data[pos + r * frames:pos + (r + 1) * frames] for r in range(14)]
     assert data[pos + 14 * frames:pos + 14 * frames + 4] == b'End!'
-    for reg, val in PSG_WRITES:
+    for reg, val in PSG_SETUP[:3]:
         assert set(regs[reg]) == {val}, (
             f'YM register {reg}: {sorted(set(regs[reg]))}, expected {val}')
+    # Volume: 0 before the onset frame, 15 after it (the onset frame itself
+    # may show either, depending on when in it the write landed).
+    vol = regs[8]
+    assert set(vol[:ONSET_FRAME]) == {0} and set(vol[ONSET_FRAME + 1:]) == {15}, (
+        f'YM volume per frame: {list(vol)}')
     return f'YM {frames} frames'
 
 
@@ -231,7 +282,8 @@ def record_all(exe: Path, mode: str) -> str:
         rng = random.Random(0x7EC0)
         mem_write(core, 0xC000, bytes(rng.randrange(256)
                                       for _ in range(0x4000)))
-        mem_write(core, PROGRAM_AT, tone_program())
+        mem_write(core, PROGRAM_AT, psg_program(PSG_SETUP))
+        mem_write(core, ONSET_AT, psg_program(PSG_ONSET))
         ok(core.ipc(f'reg set PC 0x{PROGRAM_AT:04X}'), 'reg set PC')
         ok(core.ipc(f'wait vbl 5 {WAIT_MS}'), 'program the PSG')
 
@@ -245,7 +297,12 @@ def record_all(exe: Path, mode: str) -> str:
         if has_avi:
             ok(avi_start, 'record avi start')
         ok(core.ipc(f'record ym start {ym}'), 'record ym start')
-        ok(core.ipc(f'wait vbl {RECORD_FRAMES} {WAIT_MS}'), 'record')
+        for frame in range(RECORD_FRAMES):
+            mem_write(core, SCREEN_LINE,
+                      bytes(rng.randrange(256) for _ in range(LINE_BYTES)))
+            if frame == ONSET_FRAME:
+                ok(core.ipc(f'reg set PC 0x{ONSET_AT:04X}'), 'onset')
+            ok(core.ipc(f'wait vbl 1 {WAIT_MS}'), f'frame {frame}')
         ok(core.ipc('record wav stop'), 'record wav stop')
         if has_avi:
             avi_stop = ok(core.ipc('record avi stop'), 'record avi stop')
@@ -253,7 +310,7 @@ def record_all(exe: Path, mode: str) -> str:
         ok(core.ipc('record ym stop'), 'record ym stop')
 
         details = [check_wav(wav),
-                   check_avi(avi) if has_avi
+                   check_avi(avi, wav) if has_avi
                    else f'AVI not built: {avi_start}',
                    check_ym(ym)]
         code = core.quit()

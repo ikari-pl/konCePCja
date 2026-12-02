@@ -18,6 +18,10 @@ bool write_le_u32(uint32_t val, FILE* f) {
 
 WavRecorder g_wav_recorder;
 
+namespace {
+constexpr uint32_t kHeaderBytes = 44;
+}  // namespace
+
 WavRecorder::~WavRecorder() {
   if (file_) {
     stop();
@@ -42,6 +46,7 @@ std::string WavRecorder::start(const std::string& path, uint32_t sample_rate,
   bits_per_sample_ = bits_per_sample;
   channels_ = channels;
   error_.clear();
+  truncated_ = false;
 
   errno = 0;
   if (!write_header()) {
@@ -78,8 +83,14 @@ uint32_t WavRecorder::stop() {
 
 void WavRecorder::write_samples(const uint8_t* data, uint32_t len) {
   std::scoped_lock const lock(mutex_);
-  if (!file_ || len == 0) return;
+  if (!file_ || len == 0 || truncated_ || !error_.empty()) return;
 
+  // The RIFF sizes are 32-bit: end the file before a write that would take
+  // it past the limit, with the header still right (beads-vtww).
+  if (uint64_t{kHeaderBytes} + data_bytes_ + len > size_limit_) {
+    truncated_ = true;
+    return;
+  }
   errno = 0;
   size_t const written = fwrite(data, 1, len, file_);
   data_bytes_ += static_cast<uint32_t>(written);
@@ -101,6 +112,16 @@ std::string WavRecorder::current_path() const {
 uint32_t WavRecorder::bytes_written() const {
   std::scoped_lock const lock(mutex_);
   return data_bytes_;
+}
+
+bool WavRecorder::truncated() const {
+  std::scoped_lock const lock(mutex_);
+  return truncated_;
+}
+
+bool WavRecorder::stopped_writing() const {
+  std::scoped_lock const lock(mutex_);
+  return truncated_ || !error_.empty();
 }
 
 bool WavRecorder::has_error() const {

@@ -45,8 +45,9 @@ class AviRecorder {
                     int source_height = kDefaultSourceHeight);
 
   // Stop recording: write what is queued, then the index, and close the
-  // file. Returns the number of video frames. error() says afterwards
-  // whether the file is complete.
+  // file. Returns the number of video frames in the file. error() says
+  // afterwards whether the file is complete, truncated() whether it ended
+  // early at the size limit (a complete, playable file).
   uint32_t stop();
 
   // Frame runner: one frame of tightly packed RGB24, source_width x
@@ -58,7 +59,9 @@ class AviRecorder {
 
   // Lock-free: the frame runner asks this every frame.
   bool is_recording() const { return active_.load(std::memory_order_relaxed); }
-  // Video frames captured so far (written or queued).
+  // Video frames captured so far (written or queued). Once the file has
+  // stopped growing (a write failed or the size limit was reached) it is the
+  // frames in the file, and it stays there.
   uint32_t frame_count() const;
   // Of those, the ones written as a repeat of the previous picture because
   // the writer was behind.
@@ -69,6 +72,14 @@ class AviRecorder {
   // Why the last (or current) recording's file is incomplete; empty when it
   // is fine. Kept after stop() until the next start().
   std::string error() const;
+  // The file reached the size limit and ended there, complete. Kept after
+  // stop() until the next start().
+  bool truncated() const { return truncated_.load(std::memory_order_relaxed); }
+  // The file has stopped growing (error() or truncated()); the recording
+  // still has to be stopped to finish it.
+  bool stopped_writing() const {
+    return stopped_writing_.load(std::memory_order_relaxed);
+  }
 
   // The largest file a recording may make: AVI 1.0 sizes are 32-bit. Tests
   // lower it; set before start().
@@ -96,7 +107,8 @@ class AviRecorder {
   // --- shared between the frame runner and the writer, under queue_mutex_
   std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
-  bool accepting_ = false;
+  bool accepting_ = false;  // captures are taken (cleared by stop, or by the
+                            // writer once the file stops growing)
   std::vector<Slot> slots_;
   size_t head_ = 0;  // the next slot the frame runner fills
   size_t tail_ = 0;  // the next slot the writer writes
@@ -108,6 +120,8 @@ class AviRecorder {
   std::atomic<uint32_t> captured_frames_{0};
   std::atomic<uint32_t> repeated_frames_{0};
   std::atomic<uint64_t> bytes_{0};
+  std::atomic<bool> truncated_{false};
+  std::atomic<bool> stopped_writing_{false};
 
   // --- the writer's (and start()'s, before the writer exists) ---
   FILE* file_ = nullptr;
@@ -122,9 +136,9 @@ class AviRecorder {
   uint64_t pos_ = 0;         // where the next write lands
   uint32_t movi_start_ = 0;  // offset of the 'movi' fourcc
   // Where patch_sizes() writes the frame and sample counts.
-  uint64_t avih_total_frames_at_ = 0;
-  uint64_t video_length_at_ = 0;
-  uint64_t audio_length_at_ = 0;
+  uint32_t avih_total_frames_at_ = 0;
+  uint32_t video_length_at_ = 0;
+  uint32_t audio_length_at_ = 0;
   std::vector<IndexEntry> index_entries_;
   std::vector<uint8_t> jpeg_;
 
@@ -135,6 +149,7 @@ class AviRecorder {
 
   void writer_loop();
   void write_slot(Slot& slot);
+  void stop_growing();
   void write_repeats(uint32_t count);
   void write_audio_chunk(const std::vector<int16_t>& samples);
   void write_chunk(uint32_t fourcc, const uint8_t* data, uint32_t size,
@@ -153,7 +168,7 @@ class AviRecorder {
   void put_u16(uint16_t val);
   void put_u32(uint32_t val);
   void put_fourcc(const char* cc);
-  void patch_u32(uint64_t offset, uint32_t val);
+  void patch_u32(uint32_t header_offset, uint32_t val);
   bool io_failed_ = false;
   bool full_ = false;  // the size limit was reached: no more chunks
   uint64_t size_limit_ = UINT32_MAX;

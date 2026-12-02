@@ -35,6 +35,12 @@ is set up, and the same on a headless emulator (`-H`) with no window at all.
 The sound is the machine's sound, recorded even when sound output is switched
 off.
 
+An AVI or WAV file can hold at most 4 GB. A recording that gets there ends
+cleanly: the file is complete and plays up to that point, the Recording
+Controls window says it stopped writing at the size limit, and stopping the
+recording reports the file as cut at the size limit. If the disc fills up or
+the file cannot be written, the window and the stop report say so instead.
+
 == GIF and frame dumps
 
 #idx("GIF recording")For short clips and screenshots, konCePCja can save an

@@ -31,6 +31,15 @@ class WavRecorder {
   // Why the last (or current) recording's file is incomplete; empty when it
   // is fine. Kept after stop() until the next start().
   std::string error() const;
+  // The file reached the size limit and ended there, complete: the samples
+  // after it are not in it. Kept after stop() until the next start().
+  bool truncated() const;
+  // The file has stopped growing (error() or truncated()).
+  bool stopped_writing() const;
+
+  // The largest file a recording may make: the RIFF sizes are 32-bit. Tests
+  // lower it; set before start().
+  void set_size_limit(uint64_t bytes) { size_limit_ = bytes; }
 
  private:
   FILE* file_ = nullptr;
@@ -40,6 +49,8 @@ class WavRecorder {
   uint16_t bits_per_sample_ = 0;
   uint16_t channels_ = 0;
   std::string error_;
+  bool truncated_ = false;
+  uint64_t size_limit_ = UINT32_MAX;
   std::atomic<bool> active_{false};
   mutable std::mutex mutex_;
 

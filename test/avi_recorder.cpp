@@ -370,20 +370,22 @@ TEST_F(AviRecorderTest, EveryCapturedFrameIsAVideoChunk) {
   EXPECT_EQ(read_u32(data, 48), kFrames);  // avih.dwTotalFrames
 }
 
-// A recording that reaches the AVI's size limit ends there with a reason,
-// and the file it leaves is complete and playable up to that frame.
+// A recording that reaches the AVI's size limit ends there: a complete,
+// playable file, reported as truncated (not as an error). From then on no
+// capture is taken or encoded, and the frame count is the frames in the file.
 TEST_F(AviRecorderTest, SizeLimitEndsTheFileCleanly) {
   recorder_.set_size_limit(4096);
   ASSERT_TRUE(start("limit.avi").empty());
   std::vector<int16_t> samples(400, 7);  // 800 bytes a chunk
   auto frame = make_frame(5, 5, 5);
-  for (int i = 0; i < 10; i++) {
+  for (int i = 0; i < 10 && !recorder_.stopped_writing(); i++) {
     recorder_.capture_audio_samples(samples.data(), samples.size());
     recorder_.capture_video_frame(frame.data());
   }
-  recorder_.stop();
-  EXPECT_NE(recorder_.error().find("size limit"), std::string::npos)
-      << recorder_.error();
+  // The writer stops the file on its own thread; wait for it by stopping.
+  uint32_t const frames = recorder_.stop();
+  EXPECT_TRUE(recorder_.error().empty()) << recorder_.error();
+  EXPECT_TRUE(recorder_.truncated());
 
   auto data = read_file(tmp_path("limit.avi"));
   EXPECT_LE(data.size(), 4096u);
@@ -397,6 +399,22 @@ TEST_F(AviRecorderTest, SizeLimitEndsTheFileCleanly) {
   uint32_t video = 0;
   for (const Chunk& c : movi) video += c.id == "00dc" ? 1 : 0;
   EXPECT_EQ(read_u32(data, 48), video);  // avih.dwTotalFrames
+  EXPECT_EQ(frames, video);              // what stop() reports is in the file
+}
+
+// Once the file has stopped growing, captures are refused and the count
+// holds at the frames written.
+TEST_F(AviRecorderTest, CapturesStopWhenTheFileStopsGrowing) {
+  recorder_.set_size_limit(2048);
+  ASSERT_TRUE(start("held.avi").empty());
+  auto frame = make_frame(1, 2, 3);
+  std::vector<int16_t> samples(2000, 3);  // 4000 bytes: over the limit
+  recorder_.capture_audio_samples(samples.data(), samples.size());
+  recorder_.capture_video_frame(frame.data());
+  // The writer reaches the limit on the first chunk; stop() waits for it.
+  EXPECT_EQ(recorder_.stop(), 0u);
+  EXPECT_TRUE(recorder_.truncated());
+  EXPECT_TRUE(recorder_.stopped_writing());
 }
 
 TEST_F(AviRecorderTest, StatusReportsCorrectValues) {

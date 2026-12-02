@@ -3809,13 +3809,24 @@ void DevToolsUI::render_recording_controls() {
       if (ImGui::Button("Stop##wav")) {
         uint32_t const written = g_wav_recorder.stop();
         std::string const err = g_wav_recorder.error();
-        rc_status_ = err.empty()
-                         ? "WAV stopped (" + format_size(written) + " written)"
-                         : "WAV file incomplete: " + err;
+        rc_status_ =
+            err.empty()
+                ? "WAV stopped (" + format_size(written) + " written" +
+                      (g_wav_recorder.truncated() ? ", cut at the size limit"
+                                                  : "") +
+                      ")"
+                : "WAV file incomplete: " + err;
       }
-      ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-                         "Recording (%uHz, %d-bit %s)", sample_rate, bits,
-                         channels == 2 ? "stereo" : "mono");
+      if (g_wav_recorder.stopped_writing()) {
+        std::string const err = g_wav_recorder.error();
+        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f),
+                           "Stopped writing (%s): Stop ends it",
+                           err.empty() ? "file size limit" : err.c_str());
+      } else {
+        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
+                           "Recording (%uHz, %d-bit %s)", sample_rate, bits,
+                           channels == 2 ? "stereo" : "mono");
+      }
       ImGui::Text("Written: %s",
                   format_size(g_wav_recorder.bytes_written()).c_str());
     } else {
@@ -3872,14 +3883,25 @@ void DevToolsUI::render_recording_controls() {
       if (ImGui::Button("Stop##avi")) {
         uint32_t const frames = g_avi_recorder.stop();
         std::string const err = g_avi_recorder.error();
-        rc_status_ = err.empty()
-                         ? "AVI stopped (" + std::to_string(frames) + " frames)"
-                         : "AVI file incomplete: " + err;
+        rc_status_ =
+            err.empty()
+                ? "AVI stopped (" + std::to_string(frames) + " frames" +
+                      (g_avi_recorder.truncated() ? ", cut at the size limit"
+                                                  : "") +
+                      ")"
+                : "AVI file incomplete: " + err;
       }
       uint32_t const fc = g_avi_recorder.frame_count();
-      ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-                         "Recording (%u frames, %s)", fc,
-                         format_size(g_avi_recorder.bytes_written()).c_str());
+      if (g_avi_recorder.stopped_writing()) {
+        std::string const err = g_avi_recorder.error();
+        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f),
+                           "Stopped writing after %u frames (%s): Stop ends it",
+                           fc, err.empty() ? "file size limit" : err.c_str());
+      } else {
+        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
+                           "Recording (%u frames, %s)", fc,
+                           format_size(g_avi_recorder.bytes_written()).c_str());
+      }
     } else {
       ImGui::SetNextItemWidth(ui_dpi_px(120));
       ImGui::SliderInt("Quality##avi", &rc_avi_quality_, 1, 100);
