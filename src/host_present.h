@@ -49,8 +49,8 @@ class HostPresenter {
 
 #ifdef KONCPC_SDL
  private:
-  friend void host_present_frame(HostPresenter&, const uint8_t*, HostSurface*,
-                                 const PresentParams&);
+  friend void host_present_frame(HostPresenter& presenter, const uint8_t* rgb24,
+                                 HostSurface* dst, const PresentParams& params);
   const uint8_t* src_pixels_ = nullptr;      // what src_surface_ views
   HostSurface* src_surface_ = nullptr;       // RGB24 view of the caller's frame
   HostSurface* fbconv_ = nullptr;            // dst-format staging of the frame

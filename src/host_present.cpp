@@ -120,7 +120,7 @@ void host_present_frame(HostPresenter& p, const uint8_t* rgb24,
       SDL_SetSurfaceBlendMode(p.fbconv_, SDL_BLENDMODE_NONE);
   }
   const Crop crop = crop_for(dst->h);
-  SDL_Rect src{0, crop.y, kHostFrameWidth, crop.h};
+  const SDL_Rect src{0, crop.y, kHostFrameWidth, crop.h};
 
   if (p.fbconv_ != nullptr) {
     SDL_BlitSurface(p.src_surface_, nullptr, p.fbconv_, nullptr);
@@ -169,8 +169,8 @@ void host_present_frame(HostPresenter& p, const uint8_t* rgb24,
         int source_row = 0;
         if (!host_scanline_gap_row(d, src.h, dst->h, &source_row))
           continue;  // no spare row here
-        SDL_Rect src_row{src.x, src.y + source_row, src.w, 1};
-        SDL_Rect dst_row{0, d, dst->w, 1};
+        const SDL_Rect src_row{src.x, src.y + source_row, src.w, 1};
+        const SDL_Rect dst_row{0, d, dst->w, 1};
         SDL_BlitSurfaceScaled(p.scanline_fbconv_, &src_row, dst, &dst_row,
                               SDL_SCALEMODE_NEAREST);
       }
