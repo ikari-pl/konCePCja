@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,6 +51,10 @@ using kcpc_fake::FakeWrites;
 // port its own server bound.
 constexpr int kTestBasePort = 47645;
 constexpr int kTestProbeCount = 40;
+// Ports no test and no server probe (the servers use kTestBasePort and the 80
+// above it; the silent peer 40 above that), where a connect is refused.
+constexpr int kRefusedBasePort = 47800;
+constexpr int kRefusedPortCount = 100;
 
 // A controller with a long call timeout: a test that holds a request on
 // purpose times the holding itself.
@@ -58,6 +63,32 @@ kcpc::ClientOptions controller_options() {
   options.role = kcpc::Role::kController;
   options.call_timeout_ms = 20000;
   return options;
+}
+
+// A port that nothing in the test suite listens on, for a connect that has to
+// be refused. A stopped server's port will not do: every test_runner probes
+// the same range, so another one can take the port the moment it is let go
+// and answer HELLO (beads-awvh). Nobody binds this range, and the test never
+// does either, so two test_runners cannot meet on it. Starts at a random
+// port, and skips one that something accepts on.
+int refused_port() {
+  net::startup();
+  static std::atomic<unsigned> next{std::random_device{}()};
+  int port = 0;
+  for (int i = 0; i < kRefusedPortCount && port == 0; ++i) {
+    int const candidate =
+        kRefusedBasePort +
+        static_cast<int>(next.fetch_add(1, std::memory_order_relaxed) %
+                         kRefusedPortCount);
+    net::Socket const s = net::connect_loopback(candidate, 500);
+    if (s == net::kInvalidSocket) {
+      port = candidate;
+    } else {
+      net::close_socket(s);
+    }
+  }
+  net::cleanup();
+  return port;
 }
 
 class KcpcClientTest : public ::testing::Test {
@@ -161,8 +192,8 @@ TEST_F(KcpcClientTest, HelloReportsTheServerItsCapsAndTheRole) {
 }
 
 TEST_F(KcpcClientTest, NoServerIsAClosedResult) {
-  int const port = server_.port();
-  server_.stop();
+  int const port = refused_port();
+  ASSERT_NE(port, 0) << "every port in the refused range accepts";
   kcpc::Client client;
   kcpc::Result result;
   EXPECT_FALSE(client.connect(port, kcpc::ClientOptions{}, result));
@@ -672,8 +703,8 @@ TEST_F(KcpcClientTest, AHelloTheMachineRefusesCarriesTheMachinesStatus) {
 }
 
 TEST_F(KcpcClientTest, AFailedConnectIsTheReasonLaterCallsReport) {
-  int const port = server_.port();
-  server_.stop();
+  int const port = refused_port();
+  ASSERT_NE(port, 0) << "every port in the refused range accepts";
   kcpc::Client client;
   kcpc::Result result;
   ASSERT_FALSE(client.connect(port, kcpc::ClientOptions{}, result));
