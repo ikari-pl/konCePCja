@@ -21,6 +21,9 @@ class CapriceArgs {
   bool exitOnBreak = false;
   bool debug = false;
   bool fps = false;  // --fps: log once-per-second FPS to stdout
+  // --connect <port>: build no machine and show the core on this KCPC port
+  // (beads-3sp.3). 0 = run a machine of our own.
+  int connectPort = 0;
 };
 
 // A build without the modern UI (make KONCPC_MODERN_UI=0, cmake
@@ -58,3 +61,13 @@ const std::vector<CliOption>& cli_options();
 // Exits the process for --help/--version/--list-plugins and on bad usage.
 void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
                     CapriceArgs& args);
+
+// A TCP port in decimal, 1..65535 and nothing else; false leaves `port`.
+bool koncpc_parse_port(const std::string& text, int& port);
+
+// Why these arguments cannot start a --connect frontend, or "" when they can
+// (or when --connect was not given). A frontend builds no machine, so every
+// option that acts on one is refused rather than silently dropped, and so is
+// a build without a window.
+std::string koncpc_connect_conflict(const CapriceArgs& args,
+                                    const std::vector<std::string>& slot_list);

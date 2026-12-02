@@ -1,0 +1,527 @@
+#include "remote_session.h"
+
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
+namespace remote {
+
+namespace {
+
+// How many times the session looks for a ring the core has not laid out yet
+// (FbOpenFailure::kNotYet), and how long apart.
+constexpr int kRingOpenAttempts = 20;
+constexpr int kRingOpenRetryMs = 50;
+
+std::int64_t now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+kcpc::Result not_connected() {
+  kcpc::Result r;
+  r.outcome = kcpc::Outcome::kClosed;
+  r.status = kcpc::Status::kOk;
+  r.message = "not connected to the core";
+  return r;
+}
+
+const char* command_name(Command command) {
+  switch (command) {
+    case Command::kPause:
+      return "PAUSE";
+    case Command::kRun:
+      return "RUN";
+    case Command::kTogglePause:
+      return "PAUSE/RUN";
+    case Command::kTakeControl:
+      return "CONTROL";
+    case Command::kKeysRelease:
+      return "KEYS_RELEASE";
+    case Command::kShowAgain:
+      return "show";
+  }
+  return "?";
+}
+
+// Why the core ended the connection, from the status of its ERROR.
+std::string ended_why(kcpc::Status status) {
+  switch (status) {
+    case kcpc::Status::kOk:
+      return "the core closed the connection";
+    case kcpc::Status::kShuttingDown:
+      return "the core shut down";
+    case kcpc::Status::kTooManyClients:
+      return "the core has as many clients as it takes";
+    case kcpc::Status::kIdleTimeout:
+      return "the core dropped this frontend as silent";
+    default:
+      return "the core ended the connection (status " +
+             std::to_string(static_cast<int>(status)) + ")";
+  }
+}
+
+}  // namespace
+
+const char* link_name(Link link) {
+  switch (link) {
+    case Link::kConnecting:
+      return "connecting";
+    case Link::kConnected:
+      return "connected";
+    case Link::kDisconnected:
+      return "disconnected";
+  }
+  return "?";
+}
+
+void Session::start(const Options& options) {
+  stop();
+  options_ = options;
+  {
+    std::scoped_lock const lock(mutex_);
+    stopping_ = false;
+    status_ = Status();
+    status_.port = options.port;
+  }
+  thread_ = std::thread(&Session::run, this);
+}
+
+void Session::stop() {
+  {
+    std::scoped_lock const lock(mutex_);
+    stopping_ = true;
+  }
+  cv_.notify_all();
+  // Ends whatever request the session thread is waiting on: close() is safe
+  // beside it (kcpc_client.h, "Threads").
+  client_.close();
+  if (thread_.joinable()) thread_.join();
+  client_.close();
+  ring_.close();
+}
+
+Status Session::status() const {
+  Status s;
+  {
+    std::scoped_lock const lock(mutex_);
+    s = status_;
+  }
+  // The client folds every change of control in as it arrives (HELLO,
+  // RUN_STATE, EVT_CONTROL_CHANGED), atomically.
+  s.controller = s.link == Link::kConnected ? client_.controller() : 0;
+  return s;
+}
+
+void Session::post(Command command) {
+  auto job = std::make_shared<Job>();
+  job->command = command;
+  {
+    std::scoped_lock const lock(mutex_);
+    if (stopping_ || status_.link != Link::kConnected) return;
+    jobs_.push_back(std::move(job));
+  }
+  cv_.notify_all();
+}
+
+kcpc::Result Session::call(Command command, int timeout_ms) {
+  auto job = std::make_shared<Job>();
+  job->command = command;
+  std::unique_lock lock(mutex_);
+  if (stopping_ || status_.link != Link::kConnected) return not_connected();
+  jobs_.push_back(job);
+  cv_.notify_all();
+  if (!cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                    [&job] { return job->done; })) {
+    kcpc::Result r;
+    r.outcome = kcpc::Outcome::kTimeout;
+    r.message = std::string(command_name(command)) + " is still waiting";
+    return r;
+  }
+  return job->result;
+}
+
+kcpc::Status Session::refresh_and_copy(std::vector<std::uint8_t>& rgb24,
+                                       std::uint64_t& seq, bool& paused,
+                                       int timeout_ms) {
+  auto job = std::make_shared<Job>();
+  job->refresh = true;
+  std::unique_lock lock(mutex_);
+  if (stopping_ || status_.link != Link::kConnected) {
+    return kcpc::Status::kNotPresent;
+  }
+  jobs_.push_back(job);
+  cv_.notify_all();
+  if (!cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                    [&job] { return job->done; })) {
+    return kcpc::Status::kBusy;
+  }
+  if (job->copy_status == kcpc::Status::kOk) {
+    rgb24 = std::move(job->rgb24);
+    seq = job->seq;
+    paused = job->paused;
+  }
+  return job->copy_status;
+}
+
+bool Session::copy_shown(std::vector<std::uint8_t>& rgb24, std::uint64_t& seq,
+                         bool& paused) const {
+  std::scoped_lock const lock(mutex_);
+  if (!have_shown_) return false;
+  rgb24 = shown_;
+  seq = status_.seq;
+  paused = status_.paused;
+  return true;
+}
+
+bool Session::wait_link(Link link, int timeout_ms) const {
+  std::unique_lock lock(mutex_);
+  return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+    return stopping_ || status_.link == link;
+  }) && !stopping_;
+}
+
+bool Session::wait_or_stop(int ms) {
+  std::unique_lock lock(mutex_);
+  return !cv_.wait_for(lock, std::chrono::milliseconds(ms),
+                       [this] { return stopping_; });
+}
+
+void Session::run() {
+  while (true) {
+    {
+      std::scoped_lock const lock(mutex_);
+      if (stopping_) break;
+      status_.link = Link::kConnecting;
+    }
+    cv_.notify_all();
+    std::string why;
+    if (connect_once(why)) {
+      backoff_.connected();
+      serve(why);
+    }
+    client_.close();
+    ring_.close();
+    int const delay = backoff_.failed();
+    set_down(why);
+    if (!wait_or_stop(delay)) break;
+  }
+  kcpc::Result stopped = not_connected();
+  stopped.message = "the frontend is closing";
+  finish_jobs(stopped);
+}
+
+bool Session::connect_once(std::string& why) {
+  kcpc::ClientOptions o;
+  o.name = options_.client_name;
+  // Asked for, not forced: when another client holds control this one is
+  // an observer, and the user may take control (decision D-H).
+  o.role = kcpc::Role::kController;
+  o.call_timeout_ms = options_.call_timeout_ms;
+  o.on_event = [this](const kcpc::ClientEvent& e) { on_event(e); };
+  kcpc::Result r;
+  if (!client_.connect(options_.port, o, r)) {
+    why = r.message.empty() ? "cannot connect" : r.message;
+    return false;
+  }
+  pacing_.reset();
+  subscribed_interval_ = 0;
+  kcpc::Subscription accepted;
+  r = client_.subscribe({kcpc::kEventClassRun | kcpc::kEventClassFrame, 1},
+                        accepted);
+  if (!r.ok()) {
+    why = "SUBSCRIBE: " + r.message;
+    return false;
+  }
+  subscribed_interval_ = 1;
+  kcpc::RunState run_state;
+  r = client_.run_state(run_state);
+  if (!r.ok()) {
+    why = "RUN_STATE: " + r.message;
+    return false;
+  }
+
+  // The ring: a core without one (none published, or another transport)
+  // still runs and pauses from here; it just shows nothing.
+  std::string ring_why;
+  kcpc::FbInfo fb;
+  r = client_.fb_info(fb);
+  if (!r.ok()) {
+    ring_why = "FB_INFO: " + r.message;
+  } else if (fb.transport != kcpc::kFbTransportShm) {
+    ring_why = "the core publishes no frame ring";
+  } else {
+    for (int i = 0; i < kRingOpenAttempts; ++i) {
+      if (ring_.open(fb.shm_name, ring_why)) break;
+      if (ring_.failure() != kcpc::FbOpenFailure::kNotYet ||
+          !wait_or_stop(kRingOpenRetryMs)) {
+        break;
+      }
+    }
+    if (ring_.is_open() &&
+        (ring_.width() == 0 || ring_.height() == 0 ||
+         ring_.stride() != ring_.width() * 3 ||
+         ring_.frame_bytes() !=
+             static_cast<std::size_t>(ring_.stride()) * ring_.height())) {
+      ring_why = "the frame ring is not packed RGB24";
+      ring_.close();
+    }
+  }
+
+  {
+    std::scoped_lock const lock(mutex_);
+    status_.link = Link::kConnected;
+    status_.client_id = client_.client_id();
+    status_.paused = run_state.stamp.paused;
+    status_.ring = ring_.is_open();
+    status_.core_pid = client_.hello().pid;
+    status_.server_version = client_.hello().server_version;
+    status_.interval = subscribed_interval_;
+    status_.failures = 0;
+    status_.why = ring_.is_open() ? std::string() : ring_why;
+  }
+  cv_.notify_all();
+  show_latest(/*force=*/true);
+  return true;
+}
+
+void Session::serve(std::string& why) {
+  while (true) {
+    std::deque<std::shared_ptr<Job>> jobs;
+    bool frame = false;
+    bool stopped = false;
+    std::uint64_t frame_number = 0;
+    {
+      std::unique_lock lock(mutex_);
+      cv_.wait_for(lock, std::chrono::milliseconds(options_.idle_check_ms),
+                   [this] {
+                     return stopping_ || !jobs_.empty() || frame_pending_ ||
+                            stop_pending_;
+                   });
+      if (stopping_) {
+        why = "the frontend is closing";
+        return;
+      }
+      jobs.swap(jobs_);
+      frame = std::exchange(frame_pending_, false);
+      stopped = std::exchange(stop_pending_, false);
+      frame_number = frame_number_;
+    }
+    for (const auto& job : jobs) {
+      run_job(*job);
+      {
+        std::scoped_lock const lock(mutex_);
+        job->done = true;
+      }
+      cv_.notify_all();
+    }
+    if (stopped) {
+      // The core stopped: its last frame is the one to show, whatever the
+      // pacing skipped before it.
+      show_latest(/*force=*/false);
+    } else if (frame && pacing_.on_frame(frame_number, now_ns())) {
+      std::int64_t const t0 = now_ns();
+      show_latest(/*force=*/false);
+      pacing_.shown(now_ns() - t0);
+    }
+    if (pacing_.interval() != subscribed_interval_ && client_.connected()) {
+      subscribe_interval(pacing_.interval());
+    }
+    if (!client_.connected()) {
+      why = ended_why(client_.close_status());
+      return;
+    }
+  }
+}
+
+void Session::subscribe_interval(std::uint32_t interval) {
+  kcpc::Subscription accepted;
+  kcpc::Result const r = client_.subscribe(
+      {kcpc::kEventClassRun | kcpc::kEventClassFrame, interval}, accepted);
+  if (!r.ok()) return;  // tried again after the next frame
+  subscribed_interval_ = accepted.frame_interval;
+  std::scoped_lock const lock(mutex_);
+  status_.interval = subscribed_interval_;
+}
+
+void Session::run_job(Job& job) {
+  if (!job.refresh) {
+    job.result = run_command(job.command);
+    return;
+  }
+  if (!ring_.is_open()) {
+    job.copy_status = kcpc::Status::kNotPresent;
+    return;
+  }
+  // The run state as of now, from the core: an EVT_STOPPED the core sent
+  // before this request may still be on its way.
+  kcpc::RunState run_state;
+  kcpc::Result const r = client_.run_state(run_state);
+  if (!r.ok()) {
+    job.copy_status = kcpc::Status::kBusy;
+    return;
+  }
+  show_latest(/*force=*/true);
+  std::scoped_lock const lock(mutex_);
+  status_.paused = run_state.stamp.paused;
+  if (!have_shown_) {
+    job.copy_status = kcpc::Status::kBusy;
+    return;
+  }
+  job.rgb24 = shown_;
+  job.seq = status_.seq;
+  job.paused = run_state.stamp.paused;
+  job.copy_status = kcpc::Status::kOk;
+}
+
+kcpc::Result Session::run_command(Command command) {
+  kcpc::Result r;
+  kcpc::Stamp stamp;
+  bool paused = false;
+  {
+    std::scoped_lock const lock(mutex_);
+    paused = status_.paused;
+  }
+  switch (command) {
+    case Command::kTogglePause:
+      return run_command(paused ? Command::kRun : Command::kPause);
+    case Command::kPause:
+      r = client_.pause(stamp);
+      break;
+    case Command::kRun:
+      r = client_.run(stamp);
+      break;
+    case Command::kTakeControl: {
+      kcpc::ControlReply reply;
+      r = client_.acquire_control(/*force=*/true, reply);
+      break;
+    }
+    case Command::kKeysRelease:
+      // An observer holds no keys down, and is refused.
+      if (client_.controller() != client_.client_id()) {
+        r.outcome = kcpc::Outcome::kReplied;
+        r.status = kcpc::Status::kOk;
+        return r;
+      }
+      r = client_.keys_release();
+      break;
+    case Command::kShowAgain:
+      show_again();
+      r.outcome = kcpc::Outcome::kReplied;
+      r.status = kcpc::Status::kOk;
+      return r;
+  }
+  std::scoped_lock const lock(mutex_);
+  if (r.ok() && (command == Command::kPause || command == Command::kRun)) {
+    status_.paused = stamp.paused;
+  }
+  if (!r.ok()) {
+    status_.why = std::string(command_name(command)) + ": " +
+                  (r.message.empty() ? "refused" : r.message);
+  } else if (status_.ring) {
+    status_.why.clear();  // a refusal that is over (without a ring, why that)
+  }
+  return r;
+}
+
+void Session::show_latest(bool force) {
+  if (!ring_.is_open()) return;
+  std::uint64_t seq = 0;
+  kcpc::FbReadStatus const read = ring_.read_latest(scratch_, seq);
+  if (read == kcpc::FbReadStatus::kBadHeader) {
+    ring_.close();
+    std::scoped_lock const lock(mutex_);
+    status_.ring = false;
+    status_.why = "the frame ring no longer reads as one";
+    return;
+  }
+  if (read != kcpc::FbReadStatus::kOk) return;  // nothing yet, or lapped
+  {
+    std::scoped_lock const lock(mutex_);
+    if (!force && have_shown_ && seq == status_.seq) return;
+    // Sized once: the same size keeps the same address, which the sink's
+    // presenter caches its view of the frame by.
+    if (shown_.size() != scratch_.size()) shown_.resize(scratch_.size());
+    std::copy(scratch_.begin(), scratch_.end(), shown_.begin());
+    have_shown_ = true;
+    shown_width_ = static_cast<int>(ring_.width());
+    shown_height_ = static_cast<int>(ring_.height());
+    status_.seq = seq;
+    ++status_.shown;
+  }
+  // shown_ is written only on this thread, so the sink reads it unlocked.
+  if (options_.sink) options_.sink(shown_.data(), shown_width_, shown_height_);
+}
+
+void Session::show_again() {
+  bool have = false;
+  {
+    std::scoped_lock const lock(mutex_);
+    have = have_shown_;
+  }
+  if (have && options_.sink) {
+    options_.sink(shown_.data(), shown_width_, shown_height_);
+  }
+}
+
+void Session::finish_jobs(const kcpc::Result& why) {
+  std::deque<std::shared_ptr<Job>> jobs;
+  {
+    std::scoped_lock const lock(mutex_);
+    jobs.swap(jobs_);
+    for (const auto& job : jobs) {
+      job->result = why;
+      job->copy_status = kcpc::Status::kNotPresent;
+      job->done = true;
+    }
+  }
+  cv_.notify_all();
+}
+
+void Session::set_down(const std::string& why) {
+  {
+    std::scoped_lock const lock(mutex_);
+    status_.link = Link::kDisconnected;
+    status_.client_id = 0;
+    status_.ring = false;
+    status_.failures = backoff_.failures();
+    status_.why = why;
+    frame_pending_ = false;
+    stop_pending_ = false;
+  }
+  kcpc::Result down = not_connected();
+  down.message = why;
+  finish_jobs(down);
+}
+
+void Session::on_event(const kcpc::ClientEvent& event) {
+  // The client's reader thread: note what happened and wake the session
+  // thread, nothing more (never a request: this thread delivers the reply).
+  {
+    std::scoped_lock const lock(mutex_);
+    switch (event.event.opcode) {
+      case kcpc::Opcode::kEvtFrame:
+      case kcpc::Opcode::kEvtReset:
+        frame_pending_ = true;
+        frame_number_ = event.event.frame;
+        break;
+      case kcpc::Opcode::kEvtStopped:
+        status_.paused = true;
+        stop_pending_ = true;
+        break;
+      case kcpc::Opcode::kEvtResumed:
+        status_.paused = false;
+        break;
+      case kcpc::Opcode::kEvtOverrun:
+        // Events were lost: show the latest frame whatever came of them.
+        stop_pending_ = true;
+        break;
+      default:
+        break;  // EVT_CONTROL_CHANGED: the client folds it in; wake waiters
+    }
+  }
+  cv_.notify_all();
+}
+
+}  // namespace remote

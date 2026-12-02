@@ -31,11 +31,12 @@ prints on stdout once its servers are up:
 
 ```yaml
 --- # koncepcja
-manifest_version: 3        # 3 added ports.binary; 2 split run_tier / effective_tier
+manifest_version: 4        # 4 added connect; 3 ports.binary; 2 split run_tier / effective_tier
 version: 'v6.3.1'
 build: 'dba77141'
 pid: 4242
 mode: headless            # or gui
+connect: null             # a `--connect` frontend: the core's KCPC port it shows
 ports:
   ipc: 6545
   telnet: 6546
@@ -51,7 +52,7 @@ config_file: '/home/u/.config/koncepcja/koncepcja.cfg'
 ...
 ```
 
-Slice it out of the log between `--- # koncepcja` and `...`. Version 3 added `ports.binary`. Version 2 split the tier into `run_tier` (policy) and `effective_tier`; a version-1 manifest carried the effective tier under `run_tier`.
+Slice it out of the log between `--- # koncepcja` and `...`. Version 4 added `connect`: a GUI started with `--connect <port>` builds no machine, so its manifest has `connect: <port>`, `machine: null`, its own `ports.ipc` and no other server (see *--connect frontends* below). Version 3 added `ports.binary`. Version 2 split the tier into `run_tier` (policy) and `effective_tier`; a version-1 manifest carried the effective tier under `run_tier`.
 
 Commands that change machine state — `reset`, `load` of a snapshot or a
 `.bin`, `snapshot save|load`, the `disk` family, `profile load`,
@@ -89,6 +90,34 @@ See CLAUDE.md § Telnet Console for architecture details and key mappings.
 > typed. Searching the mirror for your own keystrokes always fails, no matter
 > how well typing works, and has repeatedly been mistaken for a keyboard bug.
 > To confirm input landed, read the screen back (`screenshot`) instead.
+
+## --connect frontends
+
+`koncepcja --connect <port>` starts the GUI as the frontend of a core that
+is already running (`koncepcja -H`, or a UI-free build): `<port>` is the
+core's `ports.binary`. It builds no machine. It connects over the KCPC
+binary protocol, asks for control without forcing it, shows the core's
+frames from its shared-memory frame ring, and mirrors its run state. When
+the core goes away the window stays, says it is disconnected and tries the
+same port again.
+
+The frontend runs a text IPC of its own (its manifest's `ports.ipc`), which
+answers only this:
+
+| Command | Reply |
+|---------|-------|
+| `ping`, `version`, `gui`, `quit [code]` | As on a core |
+| `pause`, `run` | Sent to the core as KCPC `PAUSE`/`RUN`. `OK <status>`, or `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 504 timeout` |
+| `remote` | `OK link=connected\|connecting\|disconnected port= client= controller= role=controller\|observer paused= ring= shown= seq= interval= failures= pid= [why=...]` |
+| `remote take` | Takes control by force (KCPC `CONTROL`) |
+| `remote wait connected\|disconnected [ms]` | Waits for the link; `ERR 504 timeout <status>` |
+| `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
+| `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |
+| `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the window as drawn |
+| `help` | This list |
+
+Everything else is refused with `ERR 409 no-local-machine`: it would act on
+a machine, and the frontend has none. Ask the core.
 
 ## Lifecycle
 

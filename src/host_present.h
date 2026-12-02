@@ -53,6 +53,7 @@ class HostPresenter {
                                  HostSurface* dst, const PresentParams& params);
   const uint8_t* src_pixels_ = nullptr;      // what src_surface_ views
   HostSurface* src_surface_ = nullptr;       // RGB24 view of the caller's frame
+  bool src_failure_logged_ = false;          // a failed view is logged once
   HostSurface* fbconv_ = nullptr;            // dst-format staging of the frame
   std::vector<uint8_t> scanline_fb_;         // the frame, fully dimmed
   HostSurface* scanline_surface_ = nullptr;  // RGB24 view of scanline_fb_

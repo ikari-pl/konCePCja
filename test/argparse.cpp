@@ -242,3 +242,84 @@ TEST(AgentsDocDrift, DocumentedSoundKeysAreKeysTheConfigLoaderReads) {
         << " is documented in AGENTS.md but loadConfiguration never reads it";
   }
 }
+
+// --connect <port> (beads-3sp.3): a frontend of the core on that port.
+TEST(ArgParseConnect, TakesThePortInEitherSpelling) {
+  for (const char* spelling : {"--connect=6547", "-C6547"}) {
+    const char* argv[] = {"./koncepcja", spelling};
+    CapriceArgs args;
+    std::vector<std::string> slot_list;
+    parseArguments(2, const_cast<char**>(argv), slot_list, args);
+    EXPECT_EQ(args.connectPort, 6547) << spelling;
+    EXPECT_TRUE(slot_list.empty()) << spelling;
+    EXPECT_EQ(koncpc_connect_conflict(args, slot_list), "") << spelling;
+  }
+  const char* argv[] = {"./koncepcja", "--connect", "6600", "-c", "x.cfg"};
+  CapriceArgs args;
+  std::vector<std::string> slot_list;
+  parseArguments(5, const_cast<char**>(argv), slot_list, args);
+  EXPECT_EQ(args.connectPort, 6600);
+  EXPECT_EQ(args.cfgFilePath, "x.cfg");
+  EXPECT_EQ(koncpc_connect_conflict(args, slot_list), "");
+}
+
+TEST(ArgParseConnect, NotGivenIsAMachineOfItsOwn) {
+  const char* argv[] = {"./koncepcja", "-H", "game.dsk"};
+  CapriceArgs args;
+  std::vector<std::string> slot_list;
+  parseArguments(3, const_cast<char**>(argv), slot_list, args);
+  EXPECT_EQ(args.connectPort, 0);
+  EXPECT_EQ(koncpc_connect_conflict(args, slot_list), "");
+}
+
+TEST(ArgParseConnect, APortIsADecimalNumberFromOneTo65535) {
+  int port = 7;
+  for (const char* bad :
+       {"", "0", "65536", "x", "65 47", "-1", "+5", " 5", "5x", "0x10"}) {
+    EXPECT_FALSE(koncpc_parse_port(bad, port)) << "'" << bad << "'";
+  }
+  EXPECT_EQ(port, 7) << "a refused port leaves the value";
+  ASSERT_TRUE(koncpc_parse_port("1", port));
+  EXPECT_EQ(port, 1);
+  ASSERT_TRUE(koncpc_parse_port("65535", port));
+  EXPECT_EQ(port, 65535);
+}
+
+// A frontend builds no machine: everything that acts on one is refused, by
+// name, rather than dropped.
+TEST(ArgParseConnect, WhatActsOnAMachineIsRefused) {
+  struct Case {
+    std::vector<const char*> argv;
+    const char* names;
+  };
+  std::vector<Case> const cases = {
+      {{"--connect=6547", "-H"}, "-H"},
+      {{"--connect=6547", "game.dsk"}, "game.dsk"},
+      {{"--connect=6547", "-a", "run\"x"}, "-a/--autocmd"},
+      {{"--connect=6547", "-i", "x.bin"}, "-i/--inject"},
+      {{"--connect=6547", "-s", "x.sym"}, "-s/--sym_file"},
+      {{"--connect=6547", "-B"}, "-B/--exit-on-break"},
+      {{"--connect=6547", "-E", "100f"}, "-E/--exit-after"},
+  };
+  for (const Case& c : cases) {
+    std::vector<const char*> argv = {"./koncepcja"};
+    argv.insert(argv.end(), c.argv.begin(), c.argv.end());
+    CapriceArgs args;
+    std::vector<std::string> slot_list;
+    parseArguments(static_cast<int>(argv.size()),
+                   const_cast<char**>(argv.data()), slot_list, args);
+    std::string const why = koncpc_connect_conflict(args, slot_list);
+    EXPECT_NE(why.find(c.names), std::string::npos)
+        << c.names << ": '" << why << "'";
+  }
+}
+
+// Overrides are the frontend's own config: allowed.
+TEST(ArgParseConnect, ConfigOverridesAreTheFrontendsOwn) {
+  const char* argv[] = {"./koncepcja", "--connect=6547", "-O",
+                        "video.scr_scale=3"};
+  CapriceArgs args;
+  std::vector<std::string> slot_list;
+  parseArguments(4, const_cast<char**>(argv), slot_list, args);
+  EXPECT_EQ(koncpc_connect_conflict(args, slot_list), "");
+}

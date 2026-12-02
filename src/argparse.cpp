@@ -9,6 +9,7 @@
 
 #include "argparse.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -30,14 +31,14 @@ namespace {
 using OptionSpec = CliOption;
 
 constexpr OptionSpec kOptions[] = {
-    {'a', "autocmd", true},    {'B', "exit-on-break", false},
-    {'c', "cfg_file", true},   {'D', "debug", false},
-    {'E', "exit-after", true}, {'F', "fps", false},
-    {'H', "headless", false},  {'h', "help", false},
-    {'i', "inject", true},     {'L', "list-plugins", false},
-    {'o', "offset", true},     {'O', "override", true},
-    {'s', "sym_file", true},   {'V', "version", false},
-    {'v', "verbose", false},
+    {'a', "autocmd", true},       {'B', "exit-on-break", false},
+    {'c', "cfg_file", true},      {'C', "connect", true},
+    {'D', "debug", false},        {'E', "exit-after", true},
+    {'F', "fps", false},          {'H', "headless", false},
+    {'h', "help", false},         {'i', "inject", true},
+    {'L', "list-plugins", false}, {'o', "offset", true},
+    {'O', "override", true},      {'s', "sym_file", true},
+    {'V', "version", false},      {'v', "verbose", false},
 };
 
 const OptionSpec* findShort(char name) {
@@ -90,6 +91,10 @@ void usage(std::ostream& os, const char* progPath, int errcode) {
         "(instead of pausing).\n";
   os << "   -c/--cfg_file=<file>:   use <file> as the emulator configuration "
         "file instead of the default.\n";
+  os << "   -C/--connect=<port>:    build no machine: show the core listening "
+        "on this KCPC port\n"
+        "                           (`ports.binary` of its startup manifest) "
+        "and pause/run it.\n";
   os << "   -E/--exit-after=<spec>: exit after N frames (e.g. 100f), seconds "
         "(5s), or milliseconds (3000ms).\n";
   os << "   -H/--headless:          run without display or audio (IPC and "
@@ -210,6 +215,12 @@ void applyOption(char name, const std::string& value, char* progname,
       break;
     case 'c':
       args.cfgFilePath = value;
+      break;
+    case 'C':
+      if (!koncpc_parse_port(value, args.connectPort)) {
+        LOG_ERROR("Invalid --connect port: '" << value << "'");
+        usage(std::cerr, progname, 1);
+      }
       break;
     case 'D':
       args.debug = true;
@@ -378,4 +389,48 @@ void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
   }
 
   LOG_DEBUG("slot_list: " << stringutils::join(slot_list, ","))
+}
+
+bool koncpc_parse_port(const std::string& text, int& port) {
+  char* end = nullptr;
+  long const value = std::strtol(text.c_str(), &end, 10);
+  if (text.empty() || end == text.c_str() || *end != '\0' || value < 1 ||
+      value > 65535 || !std::isdigit(static_cast<unsigned char>(text[0]))) {
+    return false;
+  }
+  port = static_cast<int>(value);
+  return true;
+}
+
+std::string koncpc_connect_conflict(const CapriceArgs& args,
+                                    const std::vector<std::string>& slot_list) {
+  if (args.connectPort == 0) return {};
+  if (!kBuiltWithModernUi) {
+    return "--connect needs a window, and this build has none "
+           "(KONCPC_MODERN_UI=0): run the GUI build";
+  }
+  if (args.headless) return "--connect needs a window: it cannot be run -H";
+  // Everything below acts on the machine this process would build, and a
+  // --connect frontend builds none.
+  if (!slot_list.empty()) {
+    return "--connect builds no machine to load '" + slot_list.front() +
+           "' into: load it into the core";
+  }
+  const char* machine_option = nullptr;
+  if (!args.autocmd.empty()) {
+    machine_option = "-a/--autocmd";
+  } else if (!args.binFile.empty()) {
+    machine_option = "-i/--inject";
+  } else if (!args.symFilePath.empty()) {
+    machine_option = "-s/--sym_file";
+  } else if (args.exitOnBreak) {
+    machine_option = "-B/--exit-on-break";
+  } else if (!args.exitAfter.empty()) {
+    machine_option = "-E/--exit-after";
+  }
+  if (machine_option != nullptr) {
+    return std::string("--connect builds no machine for ") + machine_option +
+           " to act on: give it to the core";
+  }
+  return {};
 }

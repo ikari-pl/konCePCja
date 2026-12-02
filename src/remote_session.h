@@ -1,0 +1,190 @@
+#pragma once
+
+// A --connect frontend's link to a remote core (beads-3sp.3): one KCPC
+// connection (kcpc::Client), the core's frame ring (kcpc::FbRingReader) and
+// the one thread that owns both.
+//
+// Threads. The session thread connects, subscribes, reads the ring and runs
+// every request; it is the only thread that calls the client or the ring
+// reader. The client's reader thread runs on_event(), which only notes what
+// happened (under mutex_) and wakes the session thread: it never waits for a
+// reply. Every other thread (the render thread, the text IPC) talks to the
+// session through what is below:
+//   - status() and copy_shown() copy state under mutex_, never block on the
+//     socket, and are safe on the render thread;
+//   - post() queues a request and returns at once (render thread: the
+//     topbar's Pause, Take control);
+//   - call(), refresh_and_copy() and wait_link() wait for the session
+//     thread, bounded by their timeout. Never on the render thread.
+//
+// Frames. The session copies the ring's latest frame into ONE buffer of its
+// own, whose address never changes, and hands that buffer to the FrameSink on
+// the session thread (the presenter caches its view of the frame by address,
+// beads-3sp.2). Pacing is remote::FramePacing (decision D-B).
+//
+// Losing the core. The session never gives up: when the connection fails or
+// ends it says so (link kDisconnected, with why) and tries the same port
+// again, remote::ReconnectBackoff apart (decision D-G).
+//
+// Control. HELLO asks for control without force (decision D-H): when another
+// client holds it the session is an observer, and kTakeControl forces it.
+//
+// SDL-free and emulator-free: test_runner runs it against kcpc::Server.
+
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "kcpc/fb_ring_reader.h"
+#include "kcpc/kcpc_client.h"
+#include "remote_pacing.h"
+
+namespace remote {
+
+enum class Link : std::uint8_t {
+  kConnecting,    // an attempt is under way
+  kConnected,     // HELLO done, subscribed, run state read
+  kDisconnected,  // the last attempt failed or the connection ended
+};
+
+const char* link_name(Link link);
+
+struct Status {
+  Link link = Link::kConnecting;
+  int port = 0;
+  std::uint32_t client_id = 0;   // this connection's, 0 while not connected
+  std::uint32_t controller = 0;  // who holds control, 0 = nobody
+  bool paused = false;           // the core's announced run state
+  bool ring = false;             // the core's frame ring is mapped
+  std::uint32_t core_pid = 0;
+  std::string server_version;
+  std::uint64_t shown = 0;     // frames handed to the sink, all connections
+  std::uint64_t seq = 0;       // the ring sequence number of the shown frame
+  std::uint32_t interval = 0;  // the EVT_FRAME interval subscribed with
+  int failures = 0;            // attempts failed since the last connection
+  std::string why;             // why the link is down, or the last refusal
+
+  bool is_controller() const {
+    return link == Link::kConnected && client_id != 0 &&
+           controller == client_id;
+  }
+};
+
+// Requests the session runs on its own thread.
+enum class Command : std::uint8_t {
+  kPause,
+  kRun,
+  kTogglePause,  // pause when running, run when paused
+  kTakeControl,  // CONTROL acquire with force
+  kKeysRelease,  // KEYS_RELEASE (focus left the window, decision D-H)
+  kShowAgain,    // hand the shown frame to the sink again (a new surface)
+};
+
+// Called on the session thread with the shown frame (RGB24, width x height,
+// stride width * 3), always the same buffer.
+using FrameSink =
+    std::function<void(const std::uint8_t* rgb24, int width, int height)>;
+
+struct Options {
+  int port = 0;
+  std::string client_name = "koncepcja --connect";
+  FrameSink sink;  // may be empty: frames are then only kept for copies
+  int call_timeout_ms = 5000;
+  // How often the session looks at the connection while nothing happens:
+  // a connection that ended is noticed within this.
+  int idle_check_ms = 100;
+};
+
+class Session {
+ public:
+  Session() = default;
+  ~Session() { stop(); }
+  Session(const Session&) = delete;
+  Session& operator=(const Session&) = delete;
+
+  void start(const Options& options);
+  // Closes the connection and joins the session thread. Any thread but the
+  // session's own; safe to call twice.
+  void stop();
+
+  Status status() const;
+  // Queues a request; returns at once.
+  void post(Command command);
+  // Runs a request and waits for it; kTimeout when the session did not get
+  // to it in time (it may still run it later).
+  kcpc::Result call(Command command, int timeout_ms);
+  // Reads the ring's latest frame now, shows it, and copies it out: what
+  // the window shows from then on. kNotPresent without a ring.
+  kcpc::Status refresh_and_copy(std::vector<std::uint8_t>& rgb24,
+                                std::uint64_t& seq, bool& paused,
+                                int timeout_ms);
+  // The frame shown last, copied; false before the first.
+  bool copy_shown(std::vector<std::uint8_t>& rgb24, std::uint64_t& seq,
+                  bool& paused) const;
+  // Waits until the link is `link`; false on timeout or stop().
+  bool wait_link(Link link, int timeout_ms) const;
+
+ private:
+  struct Job {
+    Command command = Command::kPause;
+    bool refresh = false;  // refresh_and_copy(): read the ring, copy out
+    bool done = false;
+    kcpc::Result result;
+    kcpc::Status copy_status = kcpc::Status::kNotPresent;
+    std::vector<std::uint8_t> rgb24;
+    std::uint64_t seq = 0;
+    bool paused = false;
+  };
+
+  void run();
+  // `why` says why the link went down, when it does.
+  bool connect_once(std::string& why);
+  void serve(std::string& why);
+  void run_job(Job& job);
+  kcpc::Result run_command(Command command);
+  // Reads the ring's latest frame into shown_ and hands it to the sink;
+  // `force` shows it even when it is the frame already shown.
+  void show_latest(bool force);
+  void show_again();
+  void subscribe_interval(std::uint32_t interval);
+  void finish_jobs(const kcpc::Result& why);
+  void set_down(const std::string& why);
+  void on_event(const kcpc::ClientEvent& event);
+  bool wait_or_stop(int ms);
+
+  Options options_;
+  std::thread thread_;
+
+  // The session thread's own.
+  kcpc::Client client_;
+  kcpc::FbRingReader ring_;
+  FramePacing pacing_;
+  ReconnectBackoff backoff_;
+  std::vector<std::uint8_t> scratch_;  // a ring read, before it is checked
+  std::uint32_t subscribed_interval_ = 0;
+
+  mutable std::mutex mutex_;  // everything below
+  mutable std::condition_variable cv_;
+  bool stopping_ = false;
+  Status status_;
+  std::deque<std::shared_ptr<Job>> jobs_;
+  // What on_event() noted for the session thread.
+  bool frame_pending_ = false;
+  std::uint64_t frame_number_ = 0;
+  bool stop_pending_ = false;
+  // The one frame buffer the sink is handed (its address never changes once
+  // sized) and whether it holds a frame.
+  std::vector<std::uint8_t> shown_;
+  bool have_shown_ = false;
+  int shown_width_ = 0;
+  int shown_height_ = 0;
+};
+
+}  // namespace remote

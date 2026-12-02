@@ -1,6 +1,7 @@
 #include "koncepcja_ipc_server.h"
 
 #include "autotype.h"
+#include "connect_mode.h"
 #include "errors.h"
 #include "gfx_finder.h"
 #include "host_state.h"
@@ -2126,6 +2127,12 @@ std::string handle_command(const std::string& line) {
 
   try {
     const auto& cmd = parts[0];
+
+    // A --connect frontend has no machine: it answers its own few commands
+    // and refuses the rest, before anything here reaches for one.
+    if (koncpc_connect_mode()) {
+      if (auto reply = koncpc_connect_ipc(parts)) return *reply;
+    }
 
     // Dispatch to registered handler if available
     auto cmd_it = g_ipc_commands.find(cmd);

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs the KCPC binary-protocol suite (test_exit_criterion.py, test_kcpc.py,
-# test_fb_ring.py) as part of `make e2e_test`. run_tests.sh globs */test.sh,
+# test_fb_ring.py, test_connect_video.py) as part of `make e2e_test`. run_tests.sh globs */test.sh,
 # so this directory is all the wiring it needs.
 #
 # test_kcpc.py twice, because the server sits beside two different emulation loops: under
@@ -30,3 +30,6 @@ cd "$(dirname "$0")/../../.." || exit 1
 # (the reference client and tools/fb_dump), is the frame the core hashes.
 "$PYTHON" test/integrated/kcpc/test_fb_ring.py
 "$PYTHON" test/integrated/kcpc/test_fb_ring.py --gui
+# Phase 5's first slice: the GUI started with --connect shows a -H core's
+# frames, mirrors its run state and pauses/runs it (beads-3sp.3).
+"$PYTHON" test/integrated/kcpc/test_connect_video.py

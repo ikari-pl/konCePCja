@@ -2219,16 +2219,6 @@ void subcycle_bridge_repaint(HostSurface* dst) {
   if (b.active) blit_fb(b, dst);
 }
 
-bool subcycle_bridge_scanline_gap_row(int dst_row, int src_h, int dst_h,
-                                      int* source_row) {
-  return host_scanline_gap_row(dst_row, src_h, dst_h, source_row);
-}
-
-void subcycle_bridge_apply_scanlines_rgb24(uint8_t* pixels, int width,
-                                           int height, unsigned int intensity) {
-  host_apply_scanlines_rgb24(pixels, width, height, intensity);
-}
-
 static_assert(kHostFrameWidth == subcycle::kFbWidth &&
                   kHostFrameHeight == subcycle::kFbHeight,
               "host_present.h presents the machine's canonical frame");
