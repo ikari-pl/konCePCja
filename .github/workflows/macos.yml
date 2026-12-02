@@ -15,18 +15,21 @@ jobs:
   changes:
     uses: ./.github/workflows/ci-changes.yml
 
-  # Three jobs run side by side instead of one after another: the main build
-  # and its tests, the UI-free build, and the hardened unit suite. Each has
-  # its own ccache (different flags make different objects).
+  # Two jobs run side by side: the main build with its tests, and the
+  # UI-free build. The hardened unit suite is a step of the main job, not a
+  # third job: hosted macOS runners are scarce, and with three jobs per pull
+  # request GitHub cancelled the ones no runner picked up ("The job was not
+  # acquired by Runner of type hosted"), which shows as a failed check.
   macos-build:
     needs: changes
     # Skipped (reports success) when only documentation changed.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     name: MacOS build
     runs-on: macos-26
-    # Cold-cache builds (fresh repo / evicted cache) exceed 15; warm runs are
-    # far quicker — the cap only guards against runaways.
-    timeout-minutes: 45
+    # Cold-cache builds (fresh repo / evicted cache) exceed 15, and this job
+    # compiles the tree twice (plain and hardened); warm runs are far
+    # quicker — the cap only guards against runaways.
+    timeout-minutes: 60
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
 
@@ -37,6 +40,8 @@ jobs:
       - uses: ./.github/actions/macos-setup
         with:
           ccache-key: macos
+          # Two sets of objects (plain and HARDEN=1) share this cache.
+          ccache-max-size: 800M
 
       - run: make -j 3 ARCH=macos
       - run: make -j 3 ARCH=macos unit_test
@@ -54,6 +59,14 @@ jobs:
       # (test/integrated/headless_smoke).
       - run: make -j 3 ARCH=macos board_only
       - run: make -j 3 ARCH=macos macos_bundle
+      # The unit suite again with libc++'s debug hardening (beads-p2qa): an
+      # index past the end of a vector aborts instead of reading memory. The
+      # Linux workflow does the same for libstdc++. Its objects go to
+      # obj/macos-harden, so it does not disturb the build above. Not on a
+      # release: the same commit already passed it on its pull request.
+      - name: Hardened unit suite
+        if: github.event_name != 'release'
+        run: make -j 3 ARCH=macos HARDEN=1 unit_test
 
       # ---- Release-only steps below ----
 
@@ -178,23 +191,3 @@ jobs:
           python3 test/integrated/kcpc/test_exit_criterion.py --ui-free
           python3 test/integrated/kcpc/test_kcpc.py --ui-free
           python3 test/integrated/kcpc/test_fb_ring.py --ui-free
-
-  macos-harden:
-    name: MacOS build (hardened)
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: macos-26
-    timeout-minutes: 45
-    env:
-      PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: false
-      - uses: ./.github/actions/macos-setup
-        with:
-          ccache-key: macos-harden
-      # The unit suite again with libc++'s debug hardening (beads-p2qa): an
-      # index past the end of a vector aborts instead of reading memory. The
-      # Linux job does the same for libstdc++.
-      - run: make -j 3 ARCH=macos HARDEN=1 unit_test
