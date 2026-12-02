@@ -27,6 +27,14 @@ screenshot). At a glance:
 #idx("AVI recording")Record the CPC display and sound together to an `.avi` video
 file --- useful for capturing gameplay or a demo with synchronised audio.
 
+The picture is the machine's own frame, each line shown twice: 768 by 544
+pixels at 50 frames a second, the same picture a screenshot (#fkey[F3]) saves.
+It does not include what the window adds on top --- scanlines, the window's
+size or the render style --- so a recording looks the same however the window
+is set up, and the same on a headless emulator (`-H`) with no window at all.
+The sound is the machine's sound, recorded even when sound output is switched
+off.
+
 == GIF and frame dumps
 
 #idx("GIF recording")For short clips and screenshots, konCePCja can save an

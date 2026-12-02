@@ -674,13 +674,21 @@ echo "disk eject A" | nc -w 1 localhost 6543
 
 ## Recording
 
-Capture audio and video output.
+Capture audio and video output. A recording is the machine's own output, so
+it is the same on every core: the GUI build with or without an audio device,
+`-H`, and the UI-free build. Every frame the machine runs is recorded,
+whether or not sound is enabled, the machine is paused between `step frame`s,
+or the speed limiter is off.
+
+A start that cannot open or write its file fails with the reason
+(`ERR cannot open file: <why>`). A stop whose file could not be written in
+full answers `ERR 500 write-failed: <why> (<path>)` instead of `OK`.
 
 ### WAV Recording
 
 | Command | Description |
 |---------|-------------|
-| `record wav start <path>` | Start recording audio to WAV file |
+| `record wav start <path>` | Start recording audio to WAV file: the board's samples, every frame |
 | `record wav stop` | Stop recording. Returns `OK <path> <bytes>` |
 | `record wav status` | `OK recording <path> <bytes>` or `OK idle` |
 
@@ -696,9 +704,18 @@ Capture audio and video output.
 
 | Command | Description |
 |---------|-------------|
-| `record avi start <path> [quality]` | Start recording video+audio to AVI (default quality: 85) |
+| `record avi start <path> [quality]` | Start recording video+audio to AVI (default quality: 85). `ERR AVI recording requires libjpeg ...` in a build without libjpeg |
 | `record avi stop` | Stop recording. Returns `OK <path> <frames>` |
 | `record avi status` | `OK recording <path> frames=N bytes=N` or `OK idle` |
+
+The AVI is MJPEG at 50 frames a second with the board's PCM audio. Its
+picture is the machine's canonical frame, the bytes `hash frame` hashes, each
+row shown twice: 768x544 in every build, as `screenshot` saves it. It does
+not show what the window adds to that frame (scanlines, the window's size or
+the render style). The frame is copied at the end of each machine frame and
+compressed and written on a thread of its own; when that thread falls behind
+(the speed limiter off), a frame is written as an empty video chunk, which
+players show as the previous picture, so the video keeps the audio's length.
 
 ```bash
 # Record 5 seconds of audio

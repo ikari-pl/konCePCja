@@ -5497,6 +5497,8 @@ std::string handle_command(const std::string& line) {
           if (!g_wav_recorder.is_recording()) return "ERR not-recording\n";
           std::string const path = g_wav_recorder.current_path();
           uint32_t const bytes = g_wav_recorder.stop();
+          if (std::string const err = g_wav_recorder.error(); !err.empty())
+            return "ERR 500 write-failed: " + err + " (" + path + ")\n";
           return "OK " + path + " " + std::to_string(bytes) + "\n";
         }
         if (parts[2] == "status") {
@@ -5521,6 +5523,8 @@ std::string handle_command(const std::string& line) {
           if (!g_ym_recorder.is_recording()) return "ERR not-recording\n";
           std::string const path = g_ym_recorder.current_path();
           uint32_t const frames = g_ym_recorder.stop();
+          if (std::string const err = g_ym_recorder.error(); !err.empty())
+            return "ERR 500 write-failed: " + err + " (" + path + ")\n";
           return "OK " + path + " " + std::to_string(frames) + "\n";
         }
         if (parts[2] == "status") {
@@ -5556,6 +5560,8 @@ std::string handle_command(const std::string& line) {
           if (!g_avi_recorder.is_recording()) return "ERR not-recording\n";
           std::string const path = g_avi_recorder.current_path();
           uint32_t const frames = g_avi_recorder.stop();
+          if (std::string const err = g_avi_recorder.error(); !err.empty())
+            return "ERR 500 write-failed: " + err + " (" + path + ")\n";
           return "OK " + path + " " + std::to_string(frames) + "\n";
         }
         if (parts[2] == "status") {

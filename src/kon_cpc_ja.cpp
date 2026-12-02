@@ -1613,14 +1613,6 @@ void audio_push_buffer(const byte* data, int len) {
   }
   audio_last_push_tick = now;
   audio_push_count++;
-  if (g_wav_recorder.is_recording()) {
-    g_wav_recorder.write_samples(data, static_cast<uint32_t>(len));
-  }
-  if (g_avi_recorder.is_recording()) {
-    g_avi_recorder.capture_audio_samples(
-        reinterpret_cast<const int16_t*>(data),
-        static_cast<size_t>(len) / sizeof(int16_t));
-  }
 }
 }  // namespace
 
@@ -4652,6 +4644,18 @@ dword run_machine_frame(bool limit_now) {
   if (blit_due) s_last_blit = blit_now;
   const std::vector<int16_t>& frame_audio =
       subcycle_bridge_frame(rows, blit_due ? back_surface : nullptr, limit_now);
+  // The recorders take every frame's samples here, before any of the audio
+  // device's gates (sound on, not paused, a device open, its queue not full):
+  // a recording is the machine's output, on a headless core too (beads-vtww).
+  if (g_wav_recorder.is_recording() && !frame_audio.empty()) {
+    g_wav_recorder.write_samples(
+        reinterpret_cast<const uint8_t*>(frame_audio.data()),
+        static_cast<uint32_t>(frame_audio.size() * sizeof(int16_t)));
+  }
+  if (g_avi_recorder.is_recording()) {
+    g_avi_recorder.capture_audio_samples(frame_audio.data(),
+                                         frame_audio.size());
+  }
   if (!frame_audio.empty() && CPC.snd_enabled &&
       !g_emu_paused.load(std::memory_order_relaxed)) {
     audio_push_buffer(reinterpret_cast<const byte*>(frame_audio.data()),
@@ -4836,12 +4840,13 @@ void frame_epilogue() {
     g_ym_recorder.capture_frame(PSG.RegisterAY.Index);
   }
 
-  // AVI video capture — reads back_surface, so it must run before the GUI
-  // thread publishes it to the ring. A skipped frame rendered nothing.
-  if (!CPC.skip_rendering && g_avi_recorder.is_recording()) {
-    g_avi_recorder.capture_video_frame(
-        static_cast<const uint8_t*>(back_surface->pixels), back_surface->w,
-        back_surface->h, back_surface->pitch);
+  // AVI video: the machine's own frame, which stays still until the next
+  // frame starts, copied for the recorder's thread to encode (beads-vtww).
+  // Every frame has one, frameskip or not.
+  static_assert(AviRecorder::kDefaultSourceWidth == subcycle::kFbWidth &&
+                AviRecorder::kDefaultSourceHeight == subcycle::kFbHeight);
+  if (g_avi_recorder.is_recording()) {
+    g_avi_recorder.capture_video_frame(subcycle_bridge_framebuffer());
   }
 
   session_frame();

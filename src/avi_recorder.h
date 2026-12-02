@@ -1,51 +1,86 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+// MJPEG + PCM AVI of the machine's own output (beads-vtww).
+//
+// The video is the machine's canonical frame (RGB24, the same bytes `hash
+// frame` hashes and `screenshot` saves), each row written twice, so a
+// 768x272 frame becomes a 768x544 picture in every build. The audio is the
+// board's samples, fed by the frame runner whether or not a host audio
+// device is open.
+//
+// Threads: capture_video_frame() and capture_audio_samples() run on the frame
+// runner. They only copy into buffers allocated by start() and hand them to a
+// writer thread, which encodes the JPEG and writes the file: no file I/O and
+// no encoding on the frame runner, and no allocation once the audio buffers
+// have grown to a frame's size. When the writer falls behind (an unpaced
+// machine runs hundreds of frames a second), the frame runner never waits: a
+// frame with no free buffer is written as an empty video chunk, which players
+// show as the previous picture, so the video keeps its length and stays in
+// step with the audio. start(), stop() and the getters run on any thread.
 class AviRecorder {
  public:
+  // The machine's frame (subcycle::kFbWidth x kFbHeight).
+  static constexpr int kDefaultSourceWidth = 768;
+  static constexpr int kDefaultSourceHeight = 272;
+
   ~AviRecorder();
 
-  // Start recording. Returns empty string on success, error message on failure.
+  // Start recording to `path`: the file is opened and its headers written
+  // here, so a path that cannot be written fails now. The video is
+  // source_width x (2 * source_height). Returns empty string on success,
+  // error message on failure.
   std::string start(const std::string& path, int quality = 85,
                     uint32_t sample_rate = 44100, uint16_t channels = 2,
-                    uint16_t bits_per_sample = 16);
+                    uint16_t bits_per_sample = 16,
+                    int source_width = kDefaultSourceWidth,
+                    int source_height = kDefaultSourceHeight);
 
-  // Stop recording and finalize AVI file. Returns frame count.
+  // Stop recording: write what is queued, then the index, and close the
+  // file. Returns the number of video frames. error() says afterwards
+  // whether the file is complete.
   uint32_t stop();
 
-  // Capture a video frame (RGBA pixel data).
-  void capture_video_frame(const uint8_t* pixels, int width, int height,
-                           int stride);
+  // Frame runner: one frame of tightly packed RGB24, source_width x
+  // source_height as given to start().
+  void capture_video_frame(const uint8_t* rgb24);
 
-  // Capture audio samples (interleaved PCM). Thread-safe.
+  // Frame runner: interleaved PCM samples, written before the next frame.
   void capture_audio_samples(const int16_t* samples, size_t count);
 
-  bool is_recording() const;
+  // Lock-free: the frame runner asks this every frame.
+  bool is_recording() const { return active_.load(std::memory_order_relaxed); }
+  // Video frames captured so far (written or queued).
   uint32_t frame_count() const;
+  // Of those, the ones written as a repeat of the previous picture because
+  // the writer was behind.
+  uint32_t repeated_frames() const;
+  // Bytes in the file so far.
   uint64_t bytes_written() const;
   std::string current_path() const;
+  // Why the last (or current) recording's file is incomplete; empty when it
+  // is fine. Kept after stop() until the next start().
+  std::string error() const;
+
+  // The largest file a recording may make: AVI 1.0 sizes are 32-bit. Tests
+  // lower it; set before start().
+  void set_size_limit(uint64_t bytes) { size_limit_ = bytes; }
 
  private:
-  FILE* file_ = nullptr;
-  std::string path_;
-  int quality_ = 85;
-
-  int width_ = 0;
-  int height_ = 0;
-  uint32_t video_frames_ = 0;
-
-  uint32_t sample_rate_ = 44100;
-  uint16_t channels_ = 2;
-  uint16_t bits_per_sample_ = 16;
-  uint32_t audio_bytes_ = 0;
-
-  uint32_t movi_start_ = 0;
-  uint64_t total_bytes_ = 0;
+  struct Slot {
+    std::vector<uint8_t> video;  // source frame, RGB24
+    std::vector<int16_t> audio;  // the samples that came before it
+    uint32_t repeats_before = 0;
+  };
+  static constexpr size_t kSlots = 4;
 
   struct IndexEntry {
     uint32_t chunk_id;
@@ -53,23 +88,75 @@ class AviRecorder {
     uint32_t offset;
     uint32_t size;
   };
+
+  // --- start/stop, serialised ---
+  std::mutex control_mutex_;
+  std::thread writer_;
+
+  // --- shared between the frame runner and the writer, under queue_mutex_
+  std::mutex queue_mutex_;
+  std::condition_variable queue_cv_;
+  bool accepting_ = false;
+  std::vector<Slot> slots_;
+  size_t head_ = 0;  // the next slot the frame runner fills
+  size_t tail_ = 0;  // the next slot the writer writes
+  size_t queued_ = 0;
+  std::vector<int16_t> pending_audio_;
+  uint32_t pending_repeats_ = 0;
+
+  std::atomic<bool> active_{false};
+  std::atomic<uint32_t> captured_frames_{0};
+  std::atomic<uint32_t> repeated_frames_{0};
+  std::atomic<uint64_t> bytes_{0};
+
+  // --- the writer's (and start()'s, before the writer exists) ---
+  FILE* file_ = nullptr;
+  int quality_ = 85;
+  int source_width_ = kDefaultSourceWidth;
+  int source_height_ = kDefaultSourceHeight;
+  uint32_t sample_rate_ = 44100;
+  uint16_t channels_ = 2;
+  uint16_t bits_per_sample_ = 16;
+  uint32_t video_frames_ = 0;
+  uint32_t audio_bytes_ = 0;
+  uint64_t pos_ = 0;         // where the next write lands
+  uint32_t movi_start_ = 0;  // offset of the 'movi' fourcc
+  // Where patch_sizes() writes the frame and sample counts.
+  uint64_t avih_total_frames_at_ = 0;
+  uint64_t video_length_at_ = 0;
+  uint64_t audio_length_at_ = 0;
   std::vector<IndexEntry> index_entries_;
+  std::vector<uint8_t> jpeg_;
 
-  mutable std::mutex mutex_;
+  // --- read by any thread ---
+  mutable std::mutex info_mutex_;
+  std::string path_;
+  std::string error_;
 
-  void write_headers();
-  void finalize();
+  void writer_loop();
+  void write_slot(Slot& slot);
+  void write_repeats(uint32_t count);
+  void write_audio_chunk(const std::vector<int16_t>& samples);
+  void write_chunk(uint32_t fourcc, const uint8_t* data, uint32_t size,
+                   uint32_t index_flags);
+  void finish_file();
+  bool encode_frame(const uint8_t* rgb24);
+
+  bool write_headers();
   void write_idx1();
   void patch_sizes();
+  void close_file();
 
-#ifdef HAS_LIBJPEG
-  std::vector<uint8_t> compress_jpeg(const uint8_t* rgba, int w, int h,
-                                     int stride) const;
-#endif
-
-  static void write_le_u16(uint16_t val, FILE* f);
-  static void write_le_u32(uint32_t val, FILE* f);
-  static void write_fourcc(const char* cc, FILE* f);
+  bool ok() const;
+  void fail(const std::string& what);
+  void put(const void* data, size_t size);
+  void put_u16(uint16_t val);
+  void put_u32(uint32_t val);
+  void put_fourcc(const char* cc);
+  void patch_u32(uint64_t offset, uint32_t val);
+  bool io_failed_ = false;
+  bool full_ = false;  // the size limit was reached: no more chunks
+  uint64_t size_limit_ = UINT32_MAX;
 };
 
 extern AviRecorder g_avi_recorder;

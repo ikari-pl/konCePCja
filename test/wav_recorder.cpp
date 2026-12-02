@@ -283,3 +283,25 @@ TEST_F(WavRecorderTest, DestructorStopsRecording) {
   ASSERT_GE(data.size(), 44u + 20u);
   EXPECT_EQ(read_u32(data, 40), 20u);  // data size
 }
+
+TEST_F(WavRecorderTest, CleanRecordingHasNoError) {
+  ASSERT_TRUE(recorder_.start(tmp_path("clean.wav"), 44100, 16, 2).empty());
+  uint8_t data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  recorder_.write_samples(data, sizeof(data));
+  recorder_.stop();
+  EXPECT_TRUE(recorder_.error().empty()) << recorder_.error();
+  EXPECT_FALSE(recorder_.has_error());
+}
+
+#ifdef __linux__
+// A file that cannot be written is reported by stop() (beads-vtww), not
+// swallowed: the header patch flushes into a full device.
+TEST_F(WavRecorderTest, WriteFailureIsReported) {
+  if (!fs::exists("/dev/full")) GTEST_SKIP() << "no /dev/full";
+  ASSERT_TRUE(recorder_.start("/dev/full", 44100, 16, 2).empty());
+  uint8_t data[64] = {};
+  recorder_.write_samples(data, sizeof(data));
+  recorder_.stop();
+  EXPECT_FALSE(recorder_.error().empty());
+}
+#endif
