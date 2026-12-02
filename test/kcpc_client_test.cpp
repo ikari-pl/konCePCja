@@ -565,6 +565,80 @@ TEST_F(KcpcClientTest, AQuietControllerIsKeptAliveByPing) {
   EXPECT_EQ(quiet.controller(), 0U);
 }
 
+// beads-9kj2: events on a connection start after its HELLO. A change of
+// control the fan-out thread had not sent anywhere yet when a client joined
+// happened before it joined: its HELLO reply already says who has control,
+// and the event must not follow it and undo that. It once did: the client
+// that had just been granted control by HELLO read "control is free" next,
+// and is_controller() was false until the event of its own grant came.
+TEST_F(KcpcClientTest, AClientIsNotToldOfAControlChangeFromBeforeItsHello) {
+  // Holds the fan-out thread inside the EVT_MEDIA_CHANGED it is sending, so
+  // what is posted meanwhile waits in the ring: a slow fan-out, on purpose.
+  struct Gate {
+    std::mutex m;
+    std::condition_variable cv;
+    bool hold = true;
+    bool inside = false;
+    void open() {
+      {
+        std::scoped_lock const lock(m);
+        hold = false;
+      }
+      cv.notify_all();
+    }
+  };
+  auto gate = std::make_shared<Gate>();
+  start_with([gate](kcpc::ServerConfig& c) {
+    c.media_state = [gate, inner = c.media_state](std::uint8_t slot,
+                                                  kcpc::MediaNote& note) {
+      {
+        std::unique_lock lock(gate->m);
+        gate->inside = true;
+        gate->cv.notify_all();
+        gate->cv.wait(lock, [&] { return !gate->hold; });
+      }
+      if (inner) inner(slot, note);
+    };
+  });
+  // Whatever fails below, the fan-out thread is let go, or stop() waits on it.
+  struct Opener {
+    std::shared_ptr<Gate> gate;
+    ~Opener() { gate->open(); }
+  } const opener{gate};
+
+  auto first = join_with(controller_options());
+  ASSERT_TRUE(first->is_controller());
+
+  kcpc::Event media;
+  media.opcode = Opcode::kEvtMediaChanged;
+  server_.post(media);
+  {
+    std::unique_lock lock(gate->m);
+    ASSERT_TRUE(gate->cv.wait_for(lock, std::chrono::seconds(5),
+                                  [&] { return gate->inside; }));
+  }
+  // Posted while the fan-out thread is held: it waits behind the media event.
+  kcpc::ControlReply released;
+  ASSERT_TRUE(first->release_control(released).ok());
+
+  kcpc::Client quiet;
+  kcpc::Result result;
+  ASSERT_TRUE(quiet.connect(server_.port(), controller_options(), result));
+  ASSERT_TRUE(quiet.is_controller());
+
+  gate->open();
+  // The first event this client hears is the grant its own HELLO made, not
+  // the release before it.
+  kcpc::ClientEvent event;
+  ASSERT_TRUE(quiet.next_event(event, 5000));
+  EXPECT_EQ(event.event.opcode, Opcode::kEvtControlChanged);
+  EXPECT_EQ(event.event.controller, quiet.client_id());
+  EXPECT_EQ(event.event.previous, 0U);
+  EXPECT_EQ(event.event.reason, kcpc::kControlAcquired);
+  EXPECT_EQ(event.seq, 1U);
+  EXPECT_TRUE(quiet.is_controller());
+}
+
 // A refusal the server sends as ERROR (id 0) ends the HELLO with kClosed; the
 // server's status is in the result all the same, not just in close_status().
 TEST_F(KcpcClientTest, AClientBeyondTheLimitIsRefusedWithTooManyClients) {

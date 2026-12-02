@@ -919,6 +919,10 @@ always sent to the client that asked for the step.
   carries the next number of that connection in its `id`: 1 for the first
   event after `HELLO`, `EVT_OVERRUN` included. A gap in the numbers means a
   bug, not a loss; a loss is always reported.
+- A client is sent only what happens once its `HELLO` is being served. A
+  change from before, which the reply already reflects, is never sent after
+  it: a client that `HELLO` made the controller is not told next that
+  control was released by the client that had it before.
 - An event caused by a client's own request follows the response to that
   request ([section 4](#4-framing)). Events that happen while that one waits
   wait behind it, so the order is kept.
