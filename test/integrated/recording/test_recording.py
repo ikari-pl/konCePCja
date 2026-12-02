@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""WAV, AVI and YM recording over the text IPC, on every kind of core
+(beads-vtww).
+
+A recording is the machine's output, so it must not depend on whether the
+host opened an audio device or draws a window. The test makes a steady tone
+and a noisy picture, records all three formats for a fixed number of frames,
+and reads the files back:
+
+1. the WAV header is valid (PCM, the configured rate, channels and bits),
+   its data is as long as RECORD_FRAMES frames of audio (within a few per
+   cent) and is not silence;
+2. the AVI has RECORD_FRAMES video frames of 768x544 (the machine's frame,
+   each row twice, as `screenshot` writes it), each one too big for a
+   picture of one colour, and an audio track as long as the WAV's that is
+   not silence;
+3. the YM file has RECORD_FRAMES frames, and they hold the tone.
+
+A build without libjpeg (the Linux CI jobs) refuses `record avi start` with
+the reason; the test then checks WAV and YM only and says so.
+
+The tone is written straight into the PSG by a few instructions the test
+puts in RAM (interrupts off, so the firmware cannot touch the PSG); the
+picture is pseudo-random bytes in screen memory.
+
+Like the KCPC suites: every wait is a blocking read, nothing polls, a
+watchdog kills a core that hangs, and only the ports the core printed in its
+own manifest are used.
+
+Usage: test_recording.py [--ui-free | --gui] [path/to/koncepcja]
+  (default)  the binary is started with -H
+  --ui-free  the binary is a KONCPC_MODERN_UI=0 build, started without -H
+  --gui      the GUI build under SDL's dummy drivers (the threaded loop)
+The binary defaults to ./koncepcja, or $KONCPC_EXE when set.
+Exit status 0 when the test passed.
+"""
+
+import os
+import random
+import struct
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'kcpc'))
+from test_exit_criterion import Core, ROOT  # noqa: E402
+
+BOOT_FRAMES = 200
+RECORD_FRAMES = 50
+WAIT_MS = 30000
+# The machine's audio: interleaved stereo s16 at 44 100 Hz; a CPC frame is
+# 19 968 us, so about 880.6 sample pairs.
+AUDIO_HZ = 44100
+FRAME_US = 19968
+SAMPLES_PER_FRAME = AUDIO_HZ * FRAME_US / 1e6
+AUDIO_TOLERANCE = 0.03
+# The machine's frame is 768x272; the AVI shows each row twice.
+AVI_WIDTH, AVI_HEIGHT = 768, 544
+# A 768x544 picture of one colour is a JPEG of a few kilobytes at any
+# quality (every block is a DC value and an end-of-block). Random screen
+# bytes make every block busy: far above this.
+MIN_BUSY_JPEG = 40000
+# Peak-to-peak of a channel that is playing the tone at full volume, with a
+# wide margin (silence is 0, a DC-filtered full-volume square wave is
+# thousands).
+MIN_PEAK_TO_PEAK = 1000
+
+PROGRAM_AT = 0x4000
+TONE_PERIOD = 0x0080       # 1 MHz / (16 * 128) = 488 Hz
+PSG_WRITES = [(0, TONE_PERIOD & 0xFF), (1, TONE_PERIOD >> 8),
+              (7, 0x3E),   # tone A on; B, C and all noise off
+              (8, 0x0F)]   # channel A at full volume
+
+
+def tone_program() -> bytes:
+    """DI, then each PSG register written through the PPI, then JR $."""
+    code = bytearray([0xF3])                       # DI
+    for reg, val in PSG_WRITES:
+        for c, b in ((reg, 0xF4), (0xC0, 0xF6), (0x00, 0xF6),   # select
+                     (val, 0xF4), (0x80, 0xF6), (0x00, 0xF6)):  # write
+            code += bytes([0x01, c, b, 0xED, 0x49])  # LD BC,bc : OUT (C),C
+    code += bytes([0x18, 0xFE])                    # JR $
+    return bytes(code)
+
+
+def ok(reply: str, what: str) -> str:
+    assert reply.startswith('OK'), f'{what}: {reply}'
+    return reply
+
+
+def mem_write(core: Core, addr: int, data: bytes) -> None:
+    for i in range(0, len(data), 1024):
+        chunk = data[i:i + 1024]
+        ok(core.ipc(f'mem write 0x{addr + i:04X} {chunk.hex().upper()}'),
+           f'mem write 0x{addr + i:04X}')
+
+
+def riff_chunks(data: bytes, start: int, end: int) -> List[Tuple[bytes, int,
+                                                                 int]]:
+    """(id, offset of the payload, size) of each chunk in [start, end)."""
+    out = []
+    pos = start
+    while pos + 8 <= end:
+        cid = data[pos:pos + 4]
+        size = struct.unpack_from('<I', data, pos + 4)[0]
+        out.append((cid, pos + 8, size))
+        pos += 8 + size + (size & 1)
+    return out
+
+
+def peak_to_peak(pcm: bytes) -> int:
+    """Largest peak-to-peak of either channel of interleaved stereo s16."""
+    count = len(pcm) // 2
+    samples = struct.unpack(f'<{count}h', pcm[:count * 2])
+    left, right = samples[0::2], samples[1::2]
+    return max(max(ch) - min(ch) for ch in (left, right) if ch)
+
+
+def check_audio_length(nbytes: int, what: str) -> str:
+    pairs = nbytes / 4
+    expected = RECORD_FRAMES * SAMPLES_PER_FRAME
+    assert abs(pairs - expected) <= expected * AUDIO_TOLERANCE, (
+        f'{what}: {pairs:.0f} sample pairs, expected about {expected:.0f} '
+        f'for {RECORD_FRAMES} frames')
+    return f'{pairs:.0f} pairs'
+
+
+def check_wav(path: Path) -> str:
+    data = path.read_bytes()
+    assert len(data) >= 44, f'WAV is {len(data)} bytes'
+    assert data[0:4] == b'RIFF' and data[8:12] == b'WAVE', data[:16]
+    assert struct.unpack_from('<I', data, 4)[0] == len(data) - 8, 'RIFF size'
+    assert data[12:16] == b'fmt ', data[12:16]
+    fmt, channels, rate, byte_rate, align, bits = struct.unpack_from(
+        '<HHIIHH', data, 20)
+    # koncepcja.cfg.example: 44.1 kHz, 16-bit, stereo.
+    assert (fmt, channels, rate, bits) == (1, 2, AUDIO_HZ, 16), (
+        fmt, channels, rate, bits)
+    assert byte_rate == rate * 4 and align == 4, (byte_rate, align)
+    assert data[36:40] == b'data', data[36:40]
+    size = struct.unpack_from('<I', data, 40)[0]
+    assert size == len(data) - 44, f'data size {size}, file {len(data)}'
+    length = check_audio_length(size, 'WAV')
+    p2p = peak_to_peak(data[44:])
+    assert p2p >= MIN_PEAK_TO_PEAK, f'WAV is silent (peak-to-peak {p2p})'
+    return f'WAV {length}, peak-to-peak {p2p}'
+
+
+def check_avi(path: Path) -> str:
+    data = path.read_bytes()
+    assert data[0:4] == b'RIFF' and data[8:12] == b'AVI ', data[:16]
+    assert struct.unpack_from('<I', data, 4)[0] == len(data) - 8, 'RIFF size'
+    top = {cid: (off, size) for cid, off, size
+           in riff_chunks(data, 12, len(data))
+           if cid != b'LIST'}
+    lists: Dict[bytes, Tuple[int, int]] = {}
+    for cid, off, size in riff_chunks(data, 12, len(data)):
+        if cid == b'LIST':
+            lists[data[off:off + 4]] = (off + 4, off + size)
+    assert b'hdrl' in lists and b'movi' in lists, list(lists)
+    assert b'idx1' in top, 'no idx1 index'
+
+    hdrl = riff_chunks(data, *lists[b'hdrl'])
+    avih = next(off for cid, off, _ in hdrl if cid == b'avih')
+    total_frames = struct.unpack_from('<I', data, avih + 16)[0]
+    width, height = struct.unpack_from('<II', data, avih + 32)
+    assert (width, height) == (AVI_WIDTH, AVI_HEIGHT), (width, height)
+    assert total_frames == RECORD_FRAMES, (
+        f'avih says {total_frames} frames, expected {RECORD_FRAMES}')
+    # Each stream's strh: dwScale at +20, dwRate at +24, dwLength at +32.
+    strh = [data.index(b'strh', avih) + 8]
+    strh.append(data.index(b'strh', strh[0]) + 8)
+    v_scale, v_rate = struct.unpack_from('<II', data, strh[0] + 20)
+    v_length = struct.unpack_from('<I', data, strh[0] + 32)[0]
+    assert (v_scale, v_rate, v_length) == (1, 50, RECORD_FRAMES), (
+        f'video strh: scale {v_scale}, rate {v_rate}, length {v_length}')
+    a_length = struct.unpack_from('<I', data, strh[1] + 32)[0]
+
+    video: List[int] = []
+    audio = bytearray()
+    for cid, off, size in riff_chunks(data, *lists[b'movi']):
+        if cid == b'00dc':
+            video.append(size)
+            if size:
+                assert data[off:off + 2] == b'\xFF\xD8', 'not a JPEG'
+        elif cid == b'01wb':
+            audio += data[off:off + size]
+    assert len(video) == RECORD_FRAMES, (
+        f'{len(video)} video chunks, expected {RECORD_FRAMES}')
+    real = [s for s in video if s]
+    assert real, 'no video frame has a picture'
+    small = [s for s in real if s < MIN_BUSY_JPEG]
+    assert not small, (
+        f'{len(small)} of {len(real)} frames are too small for the noisy '
+        f'screen (smallest {min(small)} bytes): a picture of one colour?')
+    length = check_audio_length(len(audio), 'AVI audio')
+    assert a_length == len(audio) // 4, (
+        f'audio strh length {a_length}, the track has {len(audio) // 4}')
+    p2p = peak_to_peak(bytes(audio))
+    assert p2p >= MIN_PEAK_TO_PEAK, f'AVI audio is silent (p2p {p2p})'
+    return (f'AVI {len(video)} frames ({len(real)} pictures, smallest '
+            f'{min(real)} B), audio {length}, peak-to-peak {p2p}')
+
+
+def check_ym(path: Path) -> str:
+    data = path.read_bytes()
+    assert data[0:4] == b'YM5!' and data[4:12] == b'LeOnArD!', data[:12]
+    frames = struct.unpack_from('>I', data, 12)[0]
+    assert frames == RECORD_FRAMES, f'YM has {frames} frames'
+    # Header (34 bytes), then three NUL-terminated strings.
+    pos = 34
+    for _ in range(3):
+        pos = data.index(b'\0', pos) + 1
+    regs = [data[pos + r * frames:pos + (r + 1) * frames] for r in range(14)]
+    assert data[pos + 14 * frames:pos + 14 * frames + 4] == b'End!'
+    for reg, val in PSG_WRITES:
+        assert set(regs[reg]) == {val}, (
+            f'YM register {reg}: {sorted(set(regs[reg]))}, expected {val}')
+    return f'YM {frames} frames'
+
+
+def record_all(exe: Path, mode: str) -> str:
+    core = Core(exe, mode)
+    tmp = tempfile.mkdtemp(prefix='koncpc-rec-')
+    try:
+        ok(core.ipc(f'wait vbl {BOOT_FRAMES} {WAIT_MS}'), 'boot')
+        # Paused from here on: `wait vbl` stops the machine when it returns.
+        rng = random.Random(0x7EC0)
+        mem_write(core, 0xC000, bytes(rng.randrange(256)
+                                      for _ in range(0x4000)))
+        mem_write(core, PROGRAM_AT, tone_program())
+        ok(core.ipc(f'reg set PC 0x{PROGRAM_AT:04X}'), 'reg set PC')
+        ok(core.ipc(f'wait vbl 5 {WAIT_MS}'), 'program the PSG')
+
+        wav, avi, ym = (Path(tmp) / f'rec.{ext}' for ext in ('wav', 'avi',
+                                                             'ym'))
+        ok(core.ipc(f'record wav start {wav}'), 'record wav start')
+        # A build without libjpeg has no AVI: the start says so, and
+        # nothing else of it can be checked.
+        avi_start = core.ipc(f'record avi start {avi}')
+        has_avi = 'libjpeg' not in avi_start
+        if has_avi:
+            ok(avi_start, 'record avi start')
+        ok(core.ipc(f'record ym start {ym}'), 'record ym start')
+        ok(core.ipc(f'wait vbl {RECORD_FRAMES} {WAIT_MS}'), 'record')
+        ok(core.ipc('record wav stop'), 'record wav stop')
+        if has_avi:
+            avi_stop = ok(core.ipc('record avi stop'), 'record avi stop')
+            assert avi_stop.split()[-1] == str(RECORD_FRAMES), avi_stop
+        ok(core.ipc('record ym stop'), 'record ym stop')
+
+        details = [check_wav(wav),
+                   check_avi(avi) if has_avi
+                   else f'AVI not built: {avi_start}',
+                   check_ym(ym)]
+        code = core.quit()
+        assert code == 0, f'the core exited {code}'
+        return '; '.join(details)
+    finally:
+        core.stop()
+        for leftover in Path(tmp).glob('*'):
+            leftover.unlink()
+        os.rmdir(tmp)
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    mode = 'headless'
+    if '--ui-free' in argv:
+        mode = 'ui-free'
+    elif '--gui' in argv:
+        mode = 'gui'
+    argv = [a for a in argv if a not in ('--ui-free', '--gui')]
+    if argv:
+        exe = Path(argv[0]).resolve()
+    elif os.environ.get('KONCPC_EXE'):
+        exe = Path(os.environ['KONCPC_EXE']).resolve()
+    else:
+        exe = ROOT / 'koncepcja'
+    if not exe.exists():
+        print(f'FAIL: {exe} does not exist; build it first')
+        return 1
+
+    print(f'Recording (WAV, AVI, YM) against {exe} ({mode})')
+    begin = time.monotonic()
+    try:
+        detail = record_all(exe, mode)
+    except Exception:  # pylint: disable=broad-except
+        print('  FAIL')
+        traceback.print_exc()
+        print('Results: 0 passed, 1 failed')
+        return 1
+    print(f'  ok   ({time.monotonic() - begin:.1f}s): {detail}')
+    print('Results: 1 passed, 0 failed')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
