@@ -15,6 +15,10 @@ jobs:
   changes:
     uses: ./.github/workflows/ci-changes.yml
 
+  # Three jobs run side by side instead of one after another: the main build
+  # and its tests, the UI-free build, and the hardened debug build. Each has
+  # its own ccache (different flags make different objects), so a warm run
+  # recompiles only what the change touched.
   linux-build:
     needs: changes
     # Skipped (reports success) when only documentation changed.
@@ -32,48 +36,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: false
-      # actions/checkout has no retry for submodule fetches, and one PR run does
-      # ~9 of them (6 MSVC configs + linux + macos + coverage). A transient
-      # "Empty reply from server" from the SDL host therefore reddens a run
-      # regularly -- observed on run 30524543939, which passed on re-run with no
-      # code change. Retry the fetch instead of the whole job (beads-rbtp).
-      - name: Fetch submodules (retried)
-        shell: bash
-        run: |
-          for i in 1 2 3; do
-            git submodule update --init --recursive --depth=1 && exit 0
-            echo "submodule fetch attempt $i failed; retrying in 15s" >&2
-            sleep 15
-          done
-          echo "submodule fetch failed after 3 attempts" >&2
-          exit 1
-      - run: sudo apt-get -o Acquire::Retries=5 update
-      - run: >-
-          sudo apt-get -o Acquire::Retries=5 install pkg-config cmake libfreetype6-dev zlib1g-dev libpng-dev
-          libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev
-          libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev
-          libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev libdecor-0-dev
-
-      - name: Apply SDL patches
-        run: |
-          for p in vendor/sdl-patches/*.patch; do
-            [ -f "$p" ] && git -C vendor/SDL apply "../../$p"
-          done
-
-      - name: Cache vendored SDL3
-        id: cache-sdl
-        uses: actions/cache@v4
+      - uses: ./.github/actions/linux-setup
         with:
-          path: vendor/SDL/install
-          key: sdl3-linux-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt') }}
-
-      - name: Build vendored SDL3
-        if: steps.cache-sdl.outputs.cache-hit != 'true'
-        run: |
-          cd vendor/SDL
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/vendor/SDL/install
-          cmake --build build -j 3
-          cmake --install build
+          ccache-key: linux
 
       - run: make -j 3
       - run: make -j 3 unit_test
@@ -93,28 +58,6 @@ jobs:
       # (test/integrated/headless_smoke).
       - run: make -j 3 board_only
 
-      # The UI-free build (beads-6oa): KONCPC_MODERN_UI=0 links a ./koncepcja
-      # with no ImGui and no SDL (beads-29zx) that always runs the -H loop. Its own object tree
-      # (obj/linux-noui), so the GUI objects above are untouched. No dummy
-      # video driver here on purpose: it must not need one.
-      - run: make -j 3 KONCPC_MODERN_UI=0 koncepcja
-      - name: UI-free build — smoke and -H e2e
-        env:
-          KONCPC_E2E_HEADLESS: '1'
-        run: |
-          python3 test/integrated/headless_smoke.py --ui-free
-          python3 test/integrated/ipc_harness.py
-          python3 test/integrated/kcpc/test_exit_criterion.py --ui-free
-          python3 test/integrated/kcpc/test_kcpc.py --ui-free
-          python3 test/integrated/kcpc/test_fb_ring.py --ui-free
-
-      - run: make -j 3 clean
-      # HARDEN=1: libstdc++ checks its own preconditions (index past the end,
-      # front() of an empty container) and aborts. It was on here before only
-      # because ubuntu-26.04's libstdc++ happened to enable it, which is how
-      # beads-z6jj surfaced; now it is ours (beads-p2qa). `debug` runs
-      # unit_test, so the whole suite runs under it.
-      - run: make -j 3 debug HARDEN=1 CFLAGS="-Wno-literal-suffix -Wno-old-style-cast"
       # clang-tidy: the whole tree is informational only. It fails on any
       # finding anywhere, and some remain in files other branches have open
       # (beads-44jk). The gate is the step below (beads-myd6).
@@ -167,14 +110,6 @@ jobs:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
 
-      # Linux build updates the "latest" tag on master
-      - uses: richardsimko/update-tag@v1
-        if: github.ref_name == 'master'
-        with:
-          tag_name: latest
-        env:
-          GITHUB_TOKEN: ${{ secrets.LATEST_TOKEN }}
-
       # ---- Release-only steps below ----
 
       # The compile-it-yourself source tarball. The .deb and the AppImage are
@@ -193,3 +128,69 @@ jobs:
             release/koncepcja-linux/koncepcja-${{ github.event.release.tag_name }}.tar.bz2
           fail_on_unmatched_files: true
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  linux-ui-free:
+    name: Linux build (UI-free)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
+      LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: ./.github/actions/linux-setup
+        with:
+          ccache-key: linux-noui
+      # The UI-free build (beads-6oa): KONCPC_MODERN_UI=0 links a ./koncepcja
+      # with no ImGui and no SDL (beads-29zx) that always runs the -H loop.
+      # No dummy video driver here on purpose: it must not need one.
+      - run: make -j 3 KONCPC_MODERN_UI=0 koncepcja
+      - name: UI-free build — smoke and -H e2e
+        env:
+          KONCPC_E2E_HEADLESS: '1'
+        run: |
+          python3 test/integrated/headless_smoke.py --ui-free
+          python3 test/integrated/ipc_harness.py
+          python3 test/integrated/kcpc/test_exit_criterion.py --ui-free
+          python3 test/integrated/kcpc/test_kcpc.py --ui-free
+          python3 test/integrated/kcpc/test_fb_ring.py --ui-free
+
+  linux-harden:
+    name: Linux build (hardened)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
+      LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: ./.github/actions/linux-setup
+        with:
+          ccache-key: linux-harden
+      # HARDEN=1: libstdc++ checks its own preconditions (index past the end,
+      # front() of an empty container) and aborts. It was on here before only
+      # because ubuntu-26.04's libstdc++ happened to enable it, which is how
+      # beads-z6jj surfaced; now it is ours (beads-p2qa). `debug` runs
+      # unit_test, so the whole suite runs under it.
+      - run: make -j 3 debug HARDEN=1 CFLAGS="-Wno-literal-suffix -Wno-old-style-cast"
+
+  # Moves only when all three Linux jobs passed.
+  latest-tag:
+    needs: [linux-build, linux-ui-free, linux-harden]
+    if: github.event_name == 'push' && github.ref_name == 'master'
+    name: Update the latest tag
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: richardsimko/update-tag@v1
+        with:
+          tag_name: latest
+        env:
+          GITHUB_TOKEN: ${{ secrets.LATEST_TOKEN }}

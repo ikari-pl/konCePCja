@@ -1,0 +1,61 @@
+name: macOS build setup
+description: >-
+  Submodules, Homebrew packages, vendored SDL3 (patched, cached) and ccache,
+  for every job that builds konCePCja on macOS. Run it right after
+  actions/checkout.
+inputs:
+  ccache-key:
+    description: One ccache per job kind, so jobs with different flags do not evict each other.
+    required: true
+runs:
+  using: composite
+  steps:
+    # actions/checkout has no retry for submodule fetches (beads-rbtp).
+    - name: Fetch submodules (retried)
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive --depth=1 && exit 0
+          echo "submodule fetch attempt $i failed; retrying in 15s" >&2
+          sleep 15
+        done
+        echo "submodule fetch failed after 3 attempts" >&2
+        exit 1
+    - uses: actions/setup-node@v4
+    - shell: bash
+      run: brew update
+    - shell: bash
+      run: brew install freetype zlib libpng gnu-sed cmake coreutils
+
+    - name: Apply SDL patches
+      shell: bash
+      run: |
+        for p in vendor/sdl-patches/*.patch; do
+          [ -f "$p" ] && git -C vendor/SDL apply "../../$p"
+        done
+    - name: Cache vendored SDL3
+      id: cache-sdl
+      uses: actions/cache@v4
+      with:
+        path: vendor/SDL/install
+        key: sdl3-macos-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch') }}
+    - name: Build vendored SDL3
+      if: steps.cache-sdl.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        cd vendor/SDL
+        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
+        cmake --build build -j 3
+        cmake --install build
+
+    # After the SDL build on purpose: CMake would read CXX="ccache g++" as a
+    # compiler named ccache. The makefile honours CXX from the environment
+    # (g++ is Apple clang here, as it was before ccache).
+    - name: Set up ccache
+      uses: hendrikmuhs/ccache-action@v1.2
+      with:
+        key: ${{ inputs.ccache-key }}
+        max-size: 400M
+    - name: Compile through ccache
+      shell: bash
+      run: echo "CXX=ccache g++" >> "$GITHUB_ENV"
