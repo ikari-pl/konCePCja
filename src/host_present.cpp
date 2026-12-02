@@ -100,7 +100,7 @@ void host_present_frame(HostPresenter& p, const uint8_t* rgb24,
     // SDL only reads through this view (it is blitted from, never to).
     p.src_surface_ = SDL_CreateSurfaceFrom(
         kHostFrameWidth, kHostFrameHeight, SDL_PIXELFORMAT_RGB24,
-        const_cast<uint8_t*>(rgb24), kHostFrameWidth * 3);  // NOLINT
+        const_cast<uint8_t*>(rgb24), kHostFrameWidth * 3);
     p.src_pixels_ = p.src_surface_ != nullptr ? rgb24 : nullptr;
     if (p.src_surface_ == nullptr) return;
   }
