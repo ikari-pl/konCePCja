@@ -10,6 +10,8 @@
 //   KONCPC_REGEN_GOLDENS=1 ./test_runner --gtest_filter='HostPresent*' \
 //     | grep '^GOLDEN' | sed 's/^GOLDEN //' > test/host_present_goldens.inc
 
+#include "host_present.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -206,4 +208,57 @@ TEST_F(HostPresentTest, BridgeRepaintMatchesGoldens) {
         free_dst(dst);
       }
   }
+}
+
+// The same goldens through the free function, with no bridge: what a frame
+// that came from another process goes through.
+TEST(HostPresentFree, MatchesGoldens) {
+  const std::vector<uint8_t> frame = synthetic_frame();
+  for (const Format& f : kFormats) {
+    HostPresenter presenter;
+    for (const Geometry& g : kGeometries)
+      for (const ScanlineMode& m : kScanlines) {
+#ifndef KONCPC_SDL
+        if (m.on) continue;
+#endif
+        PresentParams params;
+        params.scanlines = m.on;
+        params.scanline_intensity = m.intensity;
+        HostSurface* dst = make_dst(f, g);
+        ASSERT_NE(nullptr, dst);
+        host_present_frame(presenter, frame.data(), dst, params);
+        check_or_print(case_name(f, g, m), dst);
+        free_dst(dst);
+      }
+  }
+}
+
+TEST(HostPresentFree, NullArgumentsAreIgnored) {
+  HostPresenter presenter;
+  const std::vector<uint8_t> frame = synthetic_frame();
+  HostSurface* dst = make_dst(kFormats[0], kGeometries[0]);
+  ASSERT_NE(nullptr, dst);
+  const uint64_t before = hash_surface(dst);
+  host_present_frame(presenter, nullptr, dst, PresentParams{});
+  host_present_frame(presenter, frame.data(), nullptr, PresentParams{});
+  EXPECT_EQ(before, hash_surface(dst));
+  free_dst(dst);
+}
+
+// Intensity above 100 counts as 100, as the bridge always clamped it.
+TEST(HostPresentFree, IntensityAbove100IsFull) {
+  const std::vector<uint8_t> frame = synthetic_frame();
+  HostPresenter a;
+  HostPresenter b;
+  HostSurface* da = make_dst(kFormats[0], kGeometries[1]);
+  HostSurface* db = make_dst(kFormats[0], kGeometries[1]);
+  ASSERT_NE(nullptr, da);
+  ASSERT_NE(nullptr, db);
+  PresentParams full{true, 100};
+  PresentParams over{true, 4000};
+  host_present_frame(a, frame.data(), da, full);
+  host_present_frame(b, frame.data(), db, over);
+  EXPECT_EQ(hash_surface(da), hash_surface(db));
+  free_dst(da);
+  free_dst(db);
 }
