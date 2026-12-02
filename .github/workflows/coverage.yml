@@ -22,10 +22,9 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     name: Coverage Report
     runs-on: ubuntu-26.04
-    # The job runs apt-get (variable, occasionally 10+ min on a slow mirror),
-    # a full cold coverage build (no ccache), and gcovr. 15 min was too tight:
-    # a slow Install-dependencies step left the build <4 min and the job-level
-    # timeout cancelled it. 30 min covers the slow-apt + SDL-cache-miss worst case.
+    # apt (downloads cached, but a slow mirror can still stall `apt-get
+    # update`), the coverage build (cold when ccache is evicted), the unit
+    # suite and gcovr. 15 min was too tight once; 30 covers a cold cache.
     timeout-minutes: 30
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
@@ -36,50 +35,11 @@ jobs:
         with:
           submodules: false
 
-      # actions/checkout has no retry for submodule fetches, and one PR run does
-      # ~9 of them (6 MSVC configs + linux + macos + coverage). A transient
-      # "Empty reply from server" from the SDL host therefore reddens a run
-      # regularly -- observed on run 30524543939, which passed on re-run with no
-      # code change. Retry the fetch instead of the whole job (beads-rbtp).
-      - name: Fetch submodules (retried)
-        shell: bash
-        run: |
-          for i in 1 2 3; do
-            git submodule update --init --recursive --depth=1 && exit 0
-            echo "submodule fetch attempt $i failed; retrying in 15s" >&2
-            sleep 15
-          done
-          echo "submodule fetch failed after 3 attempts" >&2
-          exit 1
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config cmake \
-            libfreetype6-dev zlib1g-dev libpng-dev \
-            libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
-            libxfixes-dev libxi-dev libxss-dev \
-            libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev \
-            libdecor-0-dev \
-            gcovr lcov
-
-      - name: Cache vendored SDL3
-        id: cache-sdl
-        uses: actions/cache@v4
+      # gcovr writes the reports; ccache caches the instrumented objects too.
+      - uses: ./.github/actions/linux-setup
         with:
-          path: vendor/SDL/install
-          key: sdl3-linux-coverage-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt') }}
-
-      - name: Build vendored SDL3
-        if: steps.cache-sdl.outputs.cache-hit != 'true'
-        run: |
-          cd vendor/SDL
-          cmake -B build -DCMAKE_BUILD_TYPE=Release \
-            -DSDL_SHARED=ON -DSDL_STATIC=OFF \
-            -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/vendor/SDL/install
-          cmake --build build -j 3
-          cmake --install build
+          ccache-key: coverage
+          extra-packages: gcovr
 
       - name: Build with coverage instrumentation
         run: make -j 3 COVERAGE=1 unit_test
