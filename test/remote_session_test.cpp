@@ -7,11 +7,13 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -43,6 +45,13 @@ std::vector<std::uint8_t> frame_pixels(std::uint8_t n) {
     pixels[i] = static_cast<std::uint8_t>(n + (i % 7));
   }
   return pixels;
+}
+
+// A pid no other test server reports, so a server another test_runner
+// starts on a port this one let go of is told apart (beads-05pe).
+std::uint32_t unique_pid() {
+  static std::atomic<std::uint32_t> next{std::random_device{}() | 1U};
+  return next.fetch_add(2, std::memory_order_relaxed);
 }
 
 // Polls `done` every 5 ms for up to 5 s.
@@ -102,7 +111,8 @@ class RemoteSessionTest : public ::testing::Test {
     c.base_port = base_port;
     c.probe_count = probe_count;
     c.server_version = "v0.0.0-session-test";
-    c.pid = 4242;
+    pid_ = unique_pid();
+    c.pid = pid_;
     c.machine_info = [](kcpc::MachineInfo& info) {
       info = kcpc_fake::fake_machine();
       return Status::kOk;
@@ -113,6 +123,22 @@ class RemoteSessionTest : public ::testing::Test {
     run_.attach(c, server_);
     devtools_.attach(c, server_);
     input_.attach(c);
+    if (run_hook_) {
+      // RUN, then the machine stops at once (a breakpoint on its first
+      // instruction): the stop is posted while the reply is made, so it
+      // follows the reply on the wire.
+      c.run = [this](const kcpc::Cause& cause, kcpc::Stamp& stamp) {
+        run_.runs.fetch_add(1);
+        run_.last_cause = cause;
+        kcpc::Event e;
+        e.opcode = Opcode::kEvtStopped;
+        e.frame = 60;
+        e.reason = static_cast<std::uint8_t>(kcpc::StopReason::kBreakpoint);
+        server_.post(e);
+        stamp = {57, false};
+        return Status::kOk;
+      };
+    }
     std::string const ring = shm::os_name(ring_base_);
     c.fb_info = [this, ring](kcpc::FbInfo& info) {
       info.width = kWidth;
@@ -127,11 +153,12 @@ class RemoteSessionTest : public ::testing::Test {
     return server_.start(c);
   }
 
-  void start_session() {
+  void start_session(std::function<void()> after_reply = nullptr) {
     remote::Options o;
     o.port = server_.port();
     o.client_name = "remote_session_test";
     o.sink = sink_.fn();
+    o.after_run_state_reply = std::move(after_reply);
     session_.start(o);
     ASSERT_TRUE(session_.wait_link(remote::Link::kConnected, kWaitMs))
         << session_.status().why;
@@ -152,6 +179,8 @@ class RemoteSessionTest : public ::testing::Test {
   shm::Region region_;
   kcpc::FbRingWriter writer_;
   bool with_ring_ = true;
+  bool run_hook_ = false;
+  std::uint32_t pid_ = 0;
   kcpc::Server server_;
   kcpc_fake::FakeReads reads_;
   kcpc_fake::FakeWrites writes_;
@@ -170,7 +199,7 @@ TEST_F(RemoteSessionTest, ConnectsAsControllerAndShowsTheRing) {
   EXPECT_TRUE(st.is_controller()) << "client " << st.client_id << " controller "
                                   << st.controller << " " << st.why;
   EXPECT_TRUE(st.ring) << st.why;
-  EXPECT_EQ(st.core_pid, 4242u);
+  EXPECT_EQ(st.core_pid, pid_);
   EXPECT_EQ(st.interval, 1u);
   EXPECT_EQ(sink_.count(), 0u) << "an empty ring shows nothing";
 
@@ -254,25 +283,53 @@ TEST_F(RemoteSessionTest, ACoreWithoutARingStillConnects) {
 TEST_F(RemoteSessionTest, ACoreThatGoesAwayIsDisconnectedAndFoundAgain) {
   start_session();
   int const port = server_.port();
+  std::uint32_t const first = pid_;
   server_.stop();
-  ASSERT_TRUE(session_.wait_link(remote::Link::kDisconnected, kWaitMs));
-  remote::Status st = session_.status();
-  EXPECT_FALSE(st.why.empty());
-  EXPECT_EQ(st.client_id, 0u);
+  // No longer connected to that server. Another test_runner may start one on
+  // the port at once, and the session may connect to it: it is told apart by
+  // its pid, never taken for this one.
+  ASSERT_TRUE(soon([&] {
+    remote::Status const st = session_.status();
+    return st.link != remote::Link::kConnected || st.core_pid != first;
+  }));
   // Nothing waits on a core that is not there.
-  EXPECT_EQ(session_.call(remote::Command::kPause, kWaitMs).outcome,
-            kcpc::Outcome::kClosed);
-  EXPECT_TRUE(soon([&] { return session_.status().failures >= 1; }));
+  if (session_.status().link != remote::Link::kConnected) {
+    kcpc::Result const r = session_.call(remote::Command::kPause, kWaitMs);
+    EXPECT_TRUE(r.outcome == kcpc::Outcome::kClosed || r.ok()) << r.message;
+  }
 
-  // The same port again (decision D-G). Another test_runner may have taken
-  // it in the meantime: then there is nothing to reconnect to here.
+  // The same port again (decision D-G), from a server of a new pid. When
+  // another test_runner holds the port there is nothing to reconnect to.
   if (!start_server(port, 1)) {
     GTEST_SKIP() << "port " << port << " was taken by someone else";
   }
-  ASSERT_TRUE(session_.wait_link(remote::Link::kConnected, kWaitMs))
-      << session_.status().why;
+  ASSERT_TRUE(soon([&] {
+    remote::Status const st = session_.status();
+    return st.link == remote::Link::kConnected && st.core_pid == pid_;
+  })) << session_.status().why;
+  EXPECT_NE(pid_, first);
   EXPECT_TRUE(session_.status().is_controller());
   EXPECT_EQ(session_.status().failures, 0);
+}
+
+TEST_F(RemoteSessionTest, AStopThatOvertakesTheRunReplyWins) {
+  run_hook_ = true;
+  server_.stop();
+  ASSERT_TRUE(start_server(kTestBasePort, kTestProbeCount));
+  // After each run-state reply, before the session applies it, wait until
+  // the client's reader has delivered the stop that follows it: the
+  // interleaving that made the session say "running" on a stopped core.
+  std::atomic<bool> in_run{false};
+  start_session([&] {
+    if (in_run.load()) soon([&] { return session_.status().paused; });
+  });
+  ASSERT_TRUE(session_.call(remote::Command::kPause, kWaitMs).ok());
+  ASSERT_TRUE(soon([&] { return session_.status().paused; }));
+  in_run = true;
+  ASSERT_TRUE(session_.call(remote::Command::kRun, kWaitMs).ok());
+  EXPECT_EQ(run_.runs.load(), 1);
+  // The reply said running; the stop after it is the newer word.
+  EXPECT_TRUE(session_.status().paused);
 }
 
 TEST_F(RemoteSessionTest, StopWhileTheCoreIsAwayEndsAtOnce) {

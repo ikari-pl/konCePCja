@@ -100,6 +100,10 @@ struct Options {
   // How often the session looks at the connection while nothing happens:
   // a connection that ended is noticed within this.
   int idle_check_ms = 100;
+  // Tests only: called on the session thread right after a reply that
+  // carries the run state (RUN_STATE, PAUSE, RUN) and before the session
+  // applies it, so a test can let an event overtake it.
+  std::function<void()> after_run_state_reply;
 };
 
 class Session {
@@ -128,8 +132,10 @@ class Session {
   // The frame shown last, copied; false before the first.
   bool copy_shown(std::vector<std::uint8_t>& rgb24, std::uint64_t& seq,
                   bool& paused) const;
-  // Waits until the link is `link`; false on timeout or stop().
-  bool wait_link(Link link, int timeout_ms) const;
+  // Waits until the link is `link`; false on timeout or stop(). `seen`
+  // (may be null) gets the status the wait ended on, taken under the same
+  // lock as the check.
+  bool wait_link(Link link, int timeout_ms, Status* seen = nullptr) const;
 
  private:
   struct Job {
@@ -150,8 +156,14 @@ class Session {
   void run_job(Job& job);
   kcpc::Result run_command(Command command);
   // Reads the ring's latest frame into shown_ and hands it to the sink;
-  // `force` shows it even when it is the frame already shown.
-  void show_latest(bool force);
+  // `force` shows it even when it is the frame already shown. False when no
+  // whole frame was read (none yet, lapped, no ring).
+  bool show_latest(bool force);
+  // How many EVT_STOPPED/EVT_RESUMED have arrived, and a reply's run state
+  // applied only when none arrived since the request was sent: the event,
+  // whichever thread gets to the mutex first, is the newer word.
+  std::uint64_t run_events() const;
+  void apply_paused_locked(bool paused, std::uint64_t asked_at);
   void show_again();
   void subscribe_interval(std::uint32_t interval);
   void finish_jobs(const kcpc::Result& why);
@@ -169,6 +181,7 @@ class Session {
   ReconnectBackoff backoff_;
   std::vector<std::uint8_t> scratch_;  // a ring read, before it is checked
   std::uint32_t subscribed_interval_ = 0;
+  std::uint32_t asked_interval_ = 1;  // the interval last asked for
 
   mutable std::mutex mutex_;  // everything below
   mutable std::condition_variable cv_;
@@ -179,6 +192,7 @@ class Session {
   bool frame_pending_ = false;
   std::uint64_t frame_number_ = 0;
   bool stop_pending_ = false;
+  std::uint64_t run_events_ = 0;  // EVT_STOPPED and EVT_RESUMED seen
   // The one frame buffer the sink is handed (its address never changes once
   // sized) and whether it holds a frame.
   std::vector<std::uint8_t> shown_;

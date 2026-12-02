@@ -5510,7 +5510,11 @@ int koncpc_main(int argc, char** argv) {
 
   std::string const config_file = getConfigurationFilename();
   loadConfiguration(CPC, config_file);  // retrieve the emulator configuration
-  apply_device_config(CPC);
+  // The devices open what the config names (a serial output file is opened
+  // "wb", an IDE image created if missing, a TCP or tty backend connected):
+  // a --connect frontend has no machine for them, and the core started from
+  // the same config owns those files.
+  if (!connect) apply_device_config(CPC);
   g_config_loaded = true;
   koncpc_capture_config_intent();
   if (CPC.printer && !connect) {
@@ -5621,8 +5625,10 @@ int koncpc_main(int argc, char** argv) {
       cleanExit(-1, false);
     }
     // The keymap resolves the emulator-command keys (F1, F2, ...), and the
-    // native menu prints their shortcuts from it.
+    // menus print their shortcuts from it: built from CPC.kbd_layout as
+    // emulator_init() builds it for a local machine.
     CPC.InputMapper = new InputMapper(&CPC);
+    koncpc_reload_host_keymap();
 #ifdef __APPLE__
     koncpc_setup_macos_menu();
 #endif

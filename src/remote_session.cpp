@@ -12,6 +12,8 @@ namespace {
 // (FbOpenFailure::kNotYet), and how long apart.
 constexpr int kRingOpenAttempts = 20;
 constexpr int kRingOpenRetryMs = 50;
+// How many ring reads a refresh makes before it gives up on a whole frame.
+constexpr int kRefreshAttempts = 4;
 
 std::int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -175,11 +177,31 @@ bool Session::copy_shown(std::vector<std::uint8_t>& rgb24, std::uint64_t& seq,
   return true;
 }
 
-bool Session::wait_link(Link link, int timeout_ms) const {
+bool Session::wait_link(Link link, int timeout_ms, Status* seen) const {
   std::unique_lock lock(mutex_);
-  return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
-    return stopping_ || status_.link == link;
-  }) && !stopping_;
+  bool const reached =
+      cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                   [&] { return stopping_ || status_.link == link; }) &&
+      !stopping_;
+  if (seen != nullptr) {
+    // The status the wait ended on, taken under the same lock: read later,
+    // the link may have moved on (a retry already connecting).
+    *seen = status_;
+    seen->controller =
+        seen->link == Link::kConnected ? client_.controller() : 0;
+  }
+  return reached;
+}
+
+std::uint64_t Session::run_events() const {
+  std::scoped_lock const lock(mutex_);
+  return run_events_;
+}
+
+void Session::apply_paused_locked(bool paused, std::uint64_t asked_at) {
+  // A run-state event that arrived after the request was sent is newer than
+  // the reply: the reply's word would undo it.
+  if (run_events_ == asked_at) status_.paused = paused;
 }
 
 bool Session::wait_or_stop(int ms) {
@@ -227,6 +249,7 @@ bool Session::connect_once(std::string& why) {
   }
   pacing_.reset();
   subscribed_interval_ = 0;
+  asked_interval_ = 1;
   kcpc::Subscription accepted;
   r = client_.subscribe({kcpc::kEventClassRun | kcpc::kEventClassFrame, 1},
                         accepted);
@@ -236,11 +259,13 @@ bool Session::connect_once(std::string& why) {
   }
   subscribed_interval_ = 1;
   kcpc::RunState run_state;
+  std::uint64_t const asked_at = run_events();
   r = client_.run_state(run_state);
   if (!r.ok()) {
     why = "RUN_STATE: " + r.message;
     return false;
   }
+  if (options_.after_run_state_reply) options_.after_run_state_reply();
 
   // The ring: a core without one (none published, or another transport)
   // still runs and pauses from here; it just shows nothing.
@@ -273,7 +298,7 @@ bool Session::connect_once(std::string& why) {
     std::scoped_lock const lock(mutex_);
     status_.link = Link::kConnected;
     status_.client_id = client_.client_id();
-    status_.paused = run_state.stamp.paused;
+    apply_paused_locked(run_state.stamp.paused, asked_at);
     status_.ring = ring_.is_open();
     status_.core_pid = client_.hello().pid;
     status_.server_version = client_.hello().server_version;
@@ -325,8 +350,11 @@ void Session::serve(std::string& why) {
       show_latest(/*force=*/false);
       pacing_.shown(now_ns() - t0);
     }
-    if (pacing_.interval() != subscribed_interval_ && client_.connected()) {
-      subscribe_interval(pacing_.interval());
+    // Asked once per change of the pacing's mind: a core that refuses (or
+    // rounds) an interval is not asked again on every pass.
+    if (pacing_.interval() != asked_interval_ && client_.connected()) {
+      asked_interval_ = pacing_.interval();
+      subscribe_interval(asked_interval_);
     }
     if (!client_.connected()) {
       why = ended_why(client_.close_status());
@@ -357,15 +385,22 @@ void Session::run_job(Job& job) {
   // The run state as of now, from the core: an EVT_STOPPED the core sent
   // before this request may still be on its way.
   kcpc::RunState run_state;
+  std::uint64_t const asked_at = run_events();
   kcpc::Result const r = client_.run_state(run_state);
   if (!r.ok()) {
     job.copy_status = kcpc::Status::kBusy;
     return;
   }
-  show_latest(/*force=*/true);
+  if (options_.after_run_state_reply) options_.after_run_state_reply();
+  // The frame as of now, whole: a read the producer lapped is tried again,
+  // and one that never comes whole is no copy (never the frame before it).
+  bool fresh = false;
+  for (int attempt = 0; attempt < kRefreshAttempts && !fresh; ++attempt) {
+    fresh = show_latest(/*force=*/true);
+  }
   std::scoped_lock const lock(mutex_);
-  status_.paused = run_state.stamp.paused;
-  if (!have_shown_) {
+  apply_paused_locked(run_state.stamp.paused, asked_at);
+  if (!fresh || !have_shown_) {
     job.copy_status = kcpc::Status::kBusy;
     return;
   }
@@ -383,14 +418,17 @@ kcpc::Result Session::run_command(Command command) {
     std::scoped_lock const lock(mutex_);
     paused = status_.paused;
   }
+  std::uint64_t const asked_at = run_events();
   switch (command) {
     case Command::kTogglePause:
       return run_command(paused ? Command::kRun : Command::kPause);
     case Command::kPause:
       r = client_.pause(stamp);
+      if (options_.after_run_state_reply) options_.after_run_state_reply();
       break;
     case Command::kRun:
       r = client_.run(stamp);
+      if (options_.after_run_state_reply) options_.after_run_state_reply();
       break;
     case Command::kTakeControl: {
       kcpc::ControlReply reply;
@@ -414,7 +452,7 @@ kcpc::Result Session::run_command(Command command) {
   }
   std::scoped_lock const lock(mutex_);
   if (r.ok() && (command == Command::kPause || command == Command::kRun)) {
-    status_.paused = stamp.paused;
+    apply_paused_locked(stamp.paused, asked_at);
   }
   if (!r.ok()) {
     status_.why = std::string(command_name(command)) + ": " +
@@ -425,8 +463,8 @@ kcpc::Result Session::run_command(Command command) {
   return r;
 }
 
-void Session::show_latest(bool force) {
-  if (!ring_.is_open()) return;
+bool Session::show_latest(bool force) {
+  if (!ring_.is_open()) return false;
   std::uint64_t seq = 0;
   kcpc::FbReadStatus const read = ring_.read_latest(scratch_, seq);
   if (read == kcpc::FbReadStatus::kBadHeader) {
@@ -434,12 +472,12 @@ void Session::show_latest(bool force) {
     std::scoped_lock const lock(mutex_);
     status_.ring = false;
     status_.why = "the frame ring no longer reads as one";
-    return;
+    return false;
   }
-  if (read != kcpc::FbReadStatus::kOk) return;  // nothing yet, or lapped
+  if (read != kcpc::FbReadStatus::kOk) return false;  // nothing yet, or lapped
   {
     std::scoped_lock const lock(mutex_);
-    if (!force && have_shown_ && seq == status_.seq) return;
+    if (!force && have_shown_ && seq == status_.seq) return true;
     // Sized once: the same size keeps the same address, which the sink's
     // presenter caches its view of the frame by.
     if (shown_.size() != scratch_.size()) shown_.resize(scratch_.size());
@@ -452,6 +490,7 @@ void Session::show_latest(bool force) {
   }
   // shown_ is written only on this thread, so the sink reads it unlocked.
   if (options_.sink) options_.sink(shown_.data(), shown_width_, shown_height_);
+  return true;
 }
 
 void Session::show_again() {
@@ -509,9 +548,11 @@ void Session::on_event(const kcpc::ClientEvent& event) {
       case kcpc::Opcode::kEvtStopped:
         status_.paused = true;
         stop_pending_ = true;
+        ++run_events_;
         break;
       case kcpc::Opcode::kEvtResumed:
         status_.paused = false;
+        ++run_events_;
         break;
       case kcpc::Opcode::kEvtOverrun:
         // Events were lost: show the latest frame whatever came of them.

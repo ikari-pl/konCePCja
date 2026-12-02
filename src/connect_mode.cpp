@@ -151,12 +151,35 @@ std::string remote_command(const std::vector<std::string>& parts) {
         return "ERR 400 bad-number\n";
       }
     }
-    if (!session().wait_link(link, timeout_ms)) {
-      return "ERR 504 timeout " + status_line(session().status()) + "\n";
+    remote::Status seen;
+    if (!session().wait_link(link, timeout_ms, &seen)) {
+      return "ERR 504 timeout " + status_line(seen) + "\n";
     }
-    return "OK " + status_line(session().status()) + "\n";
+    return "OK " + status_line(seen) + "\n";
   }
-  return "ERR 400 usage: remote [take | wait (connected|disconnected) [ms]]\n";
+#ifdef KONCPC_SDL
+  if (parts[1] == "key" && parts.size() == 3) {
+    // A host key pressed and released in this window, as if typed: the
+    // window's own key handling runs (the keymap, then the action), so a
+    // script can check the path a person's F1 takes. A test window
+    // (KONCPC_TEST_WINDOW) drops host keys, these included.
+    SDL_Keycode const key = SDL_GetKeyFromName(parts[2].c_str());
+    if (key == SDLK_UNKNOWN) return "ERR 400 unknown-key " + parts[2] + "\n";
+    SDL_Event e = {};
+    e.type = SDL_EVENT_KEY_DOWN;
+    e.key.key = key;
+    e.key.scancode = SDL_GetScancodeFromKey(key, nullptr);
+    e.key.down = true;
+    if (!SDL_PushEvent(&e))
+      return "ERR 500 " + std::string(SDL_GetError()) + "\n";
+    e.type = SDL_EVENT_KEY_UP;
+    e.key.down = false;
+    SDL_PushEvent(&e);
+    return "OK\n";
+  }
+#endif
+  return "ERR 400 usage: remote [take | key <name> | wait "
+         "(connected|disconnected) [ms]]\n";
 }
 
 }  // namespace
@@ -223,7 +246,7 @@ std::optional<std::string> koncpc_connect_ipc(
         "OK --connect frontend of the core on port " +
         std::to_string(koncpc_connect_port()) +
         ": ping, version, gui, quit [code], pause, run, hash frame, "
-        "screenshot [path | window path], remote [take | wait "
+        "screenshot [path | window path], remote [take | key <name> | wait "
         "(connected|disconnected) "
         "[ms]]. Everything else acts on a machine: ask the core.\n");
   }
@@ -258,11 +281,17 @@ std::optional<std::string> koncpc_connect_ipc(
     const std::string& path = parts[2];
     std::error_code ec;
     std::filesystem::remove(path, ec);
+    std::uint64_t const before = video_window_screenshots_taken();
     video_request_window_screenshot(path);
     auto const deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    // Done when the flip served the request: the file is whole (or failed).
     while (std::chrono::steady_clock::now() < deadline) {
-      if (std::filesystem::exists(path, ec)) return std::string("OK\n");
+      if (video_window_screenshots_taken() != before) {
+        return std::string(std::filesystem::exists(path, ec)
+                               ? "OK\n"
+                               : "ERR 500 write-failed\n");
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return std::string("ERR 504 timeout\n");

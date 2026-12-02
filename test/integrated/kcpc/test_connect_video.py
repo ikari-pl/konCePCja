@@ -13,14 +13,24 @@ frontend's own text IPC (decision D-F):
    reports that client id as its own, with the role of controller;
 3. a `pause` sent to the frontend reaches the core: the observer is pushed
    EVT_STOPPED, reason PAUSED, caused by the frontend's client; `run` is
-   EVT_RESUMED caused by it in the same way;
+   EVT_RESUMED caused by it in the same way; and F1 pressed in the window
+   (`remote key F1`: an SDL key event through the window's own keymap and
+   action) pauses the core the same way;
 4. the frame the frontend shows is the core's: on a core stopped at a frame
    boundary, the frontend's `hash frame` and its `screenshot` (768x544,
    every row twice) are the core's `hash frame`, and the picture is the
-   firmware's blue screen with yellow text;
+   firmware's blue screen with yellow text; and `screenshot window`, the
+   surface the window's flip uploads (768x540: rows 1..270 of the frame,
+   each twice, the presenter's integer crop), is that frame exactly, which
+   only holds if the frame went through the presenter, the video ring and
+   the render thread;
 5. a command that needs a local machine is refused, not run on nothing;
 6. when the core goes away the frontend stays up and says it is
-   disconnected (decision D-G), and it quits with 0 when told to.
+   disconnected (decision D-G), and it quits with 0 when told to;
+7. the frontend opens none of the files the machine config names: its
+   config enables a file serial backend on a file that has content, and an
+   IDE image that does not exist; the first is unchanged and the second
+   still absent after the frontend connected and quit.
 
 On master this fails at step 1: the binary does not know --connect.
 
@@ -64,13 +74,18 @@ WAIT_MS = 30000
 class Frontend:
     """The GUI binary started with --connect, and its own manifest."""
 
-    def __init__(self, exe: Path, port: int):
+    def __init__(self, exe: Path, port: int, extra_cfg: str = ''):
         self.tmpdir = tempfile.mkdtemp(prefix='koncpc-connect-')
         cfg = Path(self.tmpdir) / 'koncepcja.cfg'
         shutil.copyfile(ROOT / 'koncepcja.cfg.example', cfg)
+        if extra_cfg:
+            with open(cfg, 'a', encoding='utf-8') as f:
+                f.write('\n' + extra_cfg)
         env = os.environ.copy()
         env['KONCPC_NO_DIALOGS'] = '1'
-        env['KONCPC_TEST_WINDOW'] = '1'
+        # Not KONCPC_TEST_WINDOW: it drops host key events, and step 3 sends
+        # one. The dummy driver opens no window anyone could type into.
+        env.pop('KONCPC_TEST_WINDOW', None)
         env['SDL_VIDEODRIVER'] = 'dummy'
         env['SDL_AUDIODRIVER'] = 'dummy'
         cmd = [str(exe), '--connect', str(port), '-c', str(cfg)]
@@ -217,6 +232,13 @@ def connect_video(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
     core = Core(core_exe, core_mode)
     frontend = None
     shot_dir = tempfile.mkdtemp(prefix='koncpc-connect-shot-')
+    # Files the frontend's machine config names, which it must not touch.
+    serial_out = Path(shot_dir) / 'serial.out'
+    serial_out.write_bytes(b'what the core wrote\n')
+    ide_image = Path(shot_dir) / 'ide.img'
+    devices = (f'[peripheral]\nserial_enabled=1\nserial_backend=1\n'
+               f'serial_output_file={serial_out}\nsymbiface=1\n'
+               f'ide_master={ide_image}\n')
     try:
         with core.client() as obs:
             # The observer is there first: control changes reach every
@@ -225,7 +247,7 @@ def connect_video(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             assert obs.subscribe(kc.CLASS_RUN) == (kc.CLASS_RUN, 0)
 
             # 1. The frontend's own manifest.
-            frontend = Frontend(gui_exe, core.ports['binary'])
+            frontend = Frontend(gui_exe, core.ports['binary'], devices)
             m = frontend.manifest
             assert m.get('connect') == str(core.ports['binary']), m
             assert m.get('mode') == 'gui', m
@@ -259,6 +281,15 @@ def connect_video(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             event = obs.next_event(IO_TIMEOUT_S)
             assert event.opcode == kc.EVT_RESUMED, event
             assert event.cause_client == controller, (event, controller)
+            # The key path: F1 in the window, the keymap, the action.
+            frontend.ok('remote key F1')
+            event = obs.next_event(IO_TIMEOUT_S)
+            assert event.opcode == kc.EVT_STOPPED, f'F1: {event}'
+            assert event.reason == kc.STOP_PAUSED, event
+            assert event.cause_client == controller, (event, controller)
+            frontend.ok('run')
+            event = obs.next_event(IO_TIMEOUT_S)
+            assert event.opcode == kc.EVT_RESUMED, event
 
             # 4. The shown frame is the core's frame. `wait vbl` runs the
             # core on to the banner and stops it at a frame boundary.
@@ -286,6 +317,17 @@ def connect_video(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
                 f'the screenshot hashes {zlib.crc32(frame):08X}, the core '
                 f'{core_crc:08X}')
             look = recognisable(frame)
+            # What the window's flip uploads: the presenter crops the frame
+            # to its middle 270 rows (an integer 2x into 540) and the
+            # example config has no scanlines, so it is exact.
+            win = Path(shot_dir) / 'window.png'
+            frontend.ok(f'screenshot window {win}')
+            width, height, shown_rgb = read_png_rgb(win)
+            assert (width, height) == (768, 540), (width, height)
+            for y in range(540):
+                got = shown_rgb[y * 2304:(y + 1) * 2304]
+                want = frame[(1 + y // 2) * 2304:(2 + y // 2) * 2304]
+                assert got == want, f'window row {y} is not frame row {1 + y // 2}'
             state = frontend.status(frontend.ok('remote'))
             assert int(state['shown']) >= 20, (
                 f'the frontend showed {state["shown"]} frames of '
@@ -304,8 +346,14 @@ def connect_video(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
         assert frontend.proc.poll() is None, 'the frontend exited with it'
         code = frontend.quit()
         assert code == 0, f'the frontend exited with {code}'
-        return (f"controller {controller}, hash frame {core_crc:08X} == "
-                f"frontend == screenshot, {state['shown']} frames shown; "
+
+        # 7. The machine config's files are the core's, not the frontend's.
+        assert serial_out.read_bytes() == b'what the core wrote\n', (
+            'the frontend opened the serial output file')
+        assert not ide_image.exists(), 'the frontend created the IDE image'
+        return (f"controller {controller}, F1 paused it, hash frame "
+                f"{core_crc:08X} == frontend == screenshot == window, "
+                f"{state['shown']} frames shown, config files untouched; "
                 f'{look}')
     except Exception:
         sys.stderr.write('--- core stderr\n' + ''.join(core.stderr_lines[-30:]))
