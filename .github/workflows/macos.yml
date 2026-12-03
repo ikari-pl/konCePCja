@@ -191,3 +191,4 @@ jobs:
           python3 test/integrated/kcpc/test_exit_criterion.py --ui-free
           python3 test/integrated/kcpc/test_kcpc.py --ui-free
           python3 test/integrated/kcpc/test_fb_ring.py --ui-free
+          python3 test/integrated/recording/test_recording.py --ui-free

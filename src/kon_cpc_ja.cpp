@@ -1614,14 +1614,6 @@ void audio_push_buffer(const byte* data, int len) {
   }
   audio_last_push_tick = now;
   audio_push_count++;
-  if (g_wav_recorder.is_recording()) {
-    g_wav_recorder.write_samples(data, static_cast<uint32_t>(len));
-  }
-  if (g_avi_recorder.is_recording()) {
-    g_avi_recorder.capture_audio_samples(
-        reinterpret_cast<const int16_t*>(data),
-        static_cast<size_t>(len) / sizeof(int16_t));
-  }
 }
 }  // namespace
 
@@ -3388,9 +3380,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     if (pol < 0 || pol > 4) pol = 0;
     subcycle_bridge_set_tier_policy(static_cast<BridgeTierPolicy>(pol));
   }
-  CPC.snd_playback_rate = 2;  // 44100 — the board's fixed output format
-  CPC.snd_bits = 1;
-  CPC.snd_stereo = 1;
+  cpc_force_board_audio_format(CPC);
   CPC.snd_volume = read_clamped("sound", "volume", 80, 0, 100);
   CPC.snd_pp_device = read_flag("sound", "pp_device", 0);
   CPC.devices.amdrum = read_flag("sound", "amdrum", 0) != 0;
@@ -4289,6 +4279,27 @@ bool quitLosesWrites() {
 }
 
 namespace {
+void finish_recordings() {
+  struct Rec {
+    const char* name;
+    RecordingStopResult result;
+  };
+  Rec const recs[] = {
+      {"WAV", g_wav_recorder.stop_and_report()},
+      {"YM", g_ym_recorder.stop_and_report()},
+      {"AVI", g_avi_recorder.stop_and_report()},
+  };
+  for (const Rec& r : recs) {
+    if (!r.result.was_recording) continue;
+    if (!r.result.error.empty()) {
+      LOG_ERROR(r.name << " recording " << r.result.path
+                       << " not fully written: " << r.result.error);
+    } else {
+      LOG_INFO(r.name << " recording " << r.result.path << " finished at exit");
+    }
+  }
+}
+
 void doCleanUp(bool write_back_discs, bool save_config) {
 #ifdef _WIN32
   timeEndPeriod(1);
@@ -4368,6 +4379,17 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   // included; one that skips cleanup leaves a name the next process with
   // this pid replaces.
   fb_publish_stop();
+
+  // A recording still running is finished like a stop: the WAV's and AVI's
+  // sizes and index written, the YM (held until now) saved. Every exit that
+  // cleans up comes here, a quit, -E, a first signal or a window close
+  // included; quitNow() ends in _exit(), so no destructor would do it
+  // (beads-vtww). The frame runner has ended, so nothing captures while
+  // they stop. A stop waits for the AVI's writer to drain at most four
+  // queued frames; a disc that hangs it hangs the exit, as it would have
+  // hung the frame runner before, and a second signal still ends the
+  // process at once.
+  finish_recordings();
 
   // The machine is stopped for good: the eject below is only queued and is
   // never applied, so a disc's unsaved writes are written back here or not
@@ -4678,6 +4700,18 @@ dword run_machine_frame(bool limit_now) {
   if (blit_due) s_last_blit = blit_now;
   const std::vector<int16_t>& frame_audio =
       subcycle_bridge_frame(rows, blit_due ? back_surface : nullptr, limit_now);
+  // The recorders take every frame's samples here, before any of the audio
+  // device's gates (sound on, not paused, a device open, its queue not full):
+  // a recording is the machine's output, on a headless core too (beads-vtww).
+  if (g_wav_recorder.is_recording() && !frame_audio.empty()) {
+    g_wav_recorder.write_samples(
+        reinterpret_cast<const uint8_t*>(frame_audio.data()),
+        static_cast<uint32_t>(frame_audio.size() * sizeof(int16_t)));
+  }
+  if (g_avi_recorder.is_recording()) {
+    g_avi_recorder.capture_audio_samples(frame_audio.data(),
+                                         frame_audio.size());
+  }
   if (!frame_audio.empty() && CPC.snd_enabled &&
       !g_emu_paused.load(std::memory_order_relaxed)) {
     audio_push_buffer(reinterpret_cast<const byte*>(frame_audio.data()),
@@ -4862,12 +4896,13 @@ void frame_epilogue() {
     g_ym_recorder.capture_frame(PSG.RegisterAY.Index);
   }
 
-  // AVI video capture — reads back_surface, so it must run before the GUI
-  // thread publishes it to the ring. A skipped frame rendered nothing.
-  if (!CPC.skip_rendering && g_avi_recorder.is_recording()) {
-    g_avi_recorder.capture_video_frame(
-        static_cast<const uint8_t*>(back_surface->pixels), back_surface->w,
-        back_surface->h, back_surface->pitch);
+  // AVI video: the machine's own frame, which stays still until the next
+  // frame starts, copied for the recorder's thread to encode (beads-vtww).
+  // Every frame has one, frameskip or not.
+  static_assert(AviRecorder::kDefaultSourceWidth == subcycle::kFbWidth &&
+                AviRecorder::kDefaultSourceHeight == subcycle::kFbHeight);
+  if (g_avi_recorder.is_recording()) {
+    g_avi_recorder.capture_video_frame(subcycle_bridge_framebuffer());
   }
 
   session_frame();

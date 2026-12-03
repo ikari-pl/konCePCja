@@ -705,15 +705,41 @@ echo "disk eject A" | nc -w 1 localhost 6543
 
 ## Recording
 
-Capture audio and video output.
+Capture audio and video output. A recording is the machine's own output, so
+it is the same on every core: the GUI build with or without an audio device,
+`-H`, and the UI-free build. Every frame the machine runs is recorded,
+whether or not sound is enabled, the machine is paused between `step frame`s,
+or the speed limiter is off.
+
+A start that cannot open or write its file fails with the reason
+(`ERR cannot open file: <why>`). A stop whose file could not be written in
+full answers `ERR 500 write-failed: <why> (<path>)` instead of `OK`.
+The recorder is stopped even when its stop answers `ERR 500`: the file is
+left on disk (an AVI is finished as far as it can be, with the frames that
+were written), and a second stop answers `ERR not-recording`. After a stop,
+`status` answers `OK idle`: the stop's reply is the only report of how the
+file ended.
+
+Every exit that cleans up (IPC `quit`, `-E`/`--exit-after`, a first
+SIGTERM/SIGINT, a window close) finishes a recording still running, as a
+stop would; a failure is logged. A second signal ends the process at once
+and leaves the files as they are.
+
+WAV and AVI files have 32-bit sizes, so a recording ends at 4 GB: the file
+stops growing there and is finished complete and playable. Its stop answers
+`OK` with ` truncated=size-limit` after the usual fields. Once a file has
+stopped growing (that limit, or a write that failed), `status` still says
+`recording` until the stop, with ` truncated=size-limit` or ` write-failed`
+at the end of its line, and the frame or byte count holds at what the file
+has.
 
 ### WAV Recording
 
 | Command | Description |
 |---------|-------------|
-| `record wav start <path>` | Start recording audio to WAV file |
-| `record wav stop` | Stop recording. Returns `OK <path> <bytes>` |
-| `record wav status` | `OK recording <path> <bytes>` or `OK idle` |
+| `record wav start <path>` | Start recording audio to WAV file: the board's samples, every frame |
+| `record wav stop` | Stop recording. Returns `OK <path> <bytes>`, `OK <path> <bytes> truncated=size-limit` when the file ended at the size limit |
+| `record wav status` | `OK recording <path> <bytes>` (then ` truncated=size-limit` or ` write-failed` once the file has stopped growing) or `OK idle` |
 
 ### YM Recording
 
@@ -727,9 +753,18 @@ Capture audio and video output.
 
 | Command | Description |
 |---------|-------------|
-| `record avi start <path> [quality]` | Start recording video+audio to AVI (default quality: 85) |
-| `record avi stop` | Stop recording. Returns `OK <path> <frames>` |
-| `record avi status` | `OK recording <path> frames=N bytes=N` or `OK idle` |
+| `record avi start <path> [quality]` | Start recording video+audio to AVI (default quality: 85). `ERR AVI recording requires libjpeg ...` in a build without libjpeg |
+| `record avi stop` | Stop recording. Returns `OK <path> <frames>` (the frames in the file), `OK <path> <frames> truncated=size-limit` when the file ended at the size limit |
+| `record avi status` | `OK recording <path> frames=N bytes=N` (then ` truncated=size-limit` or ` write-failed` once the file has stopped growing) or `OK idle` |
+
+The AVI is MJPEG at 50 frames a second with the board's PCM audio. Its
+picture is the machine's canonical frame, the bytes `hash frame` hashes, each
+row shown twice: 768x544 in every build, as `screenshot` saves it. It does
+not show what the window adds to that frame (scanlines, the window's size or
+the render style). The frame is copied at the end of each machine frame and
+compressed and written on a thread of its own; when that thread falls behind
+(the speed limiter off), a frame is written as an empty video chunk, which
+players show as the previous picture, so the video keeps the audio's length.
 
 ```bash
 # Record 5 seconds of audio
