@@ -59,7 +59,7 @@ bool host_surface_save_png(HostSurface* surface, const std::string& file,
 // Nearest-neighbour copy of rows [src_y, src_y + src_h) of a packed RGB24
 // frame onto the whole of an RGBA32 destination, alpha 255. Destination pixel
 // (x, y) takes source pixel (x * src_w / dst_w, src_y + y * src_h / dst_h),
-// the mapping subcycle_bridge_scanline_gap_row() also uses. For the headless
+// the mapping host_scanline_gap_row() also uses. For the headless
 // geometry (768x272 cropped to 270 rows, onto 768x270) that is a straight
 // copy, the same bytes SDL_BlitSurfaceScaled produces in the GUI build.
 void host_blit_rgb24_to_rgba32_nearest(const uint8_t* src, int src_w,

@@ -46,7 +46,26 @@ TEST(StartupManifest, IsFramedAsOneYamlDocument) {
   // effective_tier was added (beads-tt7v). A consumer keyed on run_tier must
   // be able to tell which reading it has.
   // 3: ports.binary was added (the KCPC binary server, beads-3o1.1).
-  EXPECT_TRUE(contains(y, "manifest_version: 3"));
+  // 4: connect was added (a --connect frontend, beads-3sp.3).
+  EXPECT_TRUE(contains(y, "manifest_version: 4"));
+}
+
+TEST(StartupManifest, AnEmulatorConnectsToNothingAndHasAMachine) {
+  std::string const y = startup_manifest_yaml(sample());
+  EXPECT_TRUE(contains(y, "\nconnect: null\n"));
+  EXPECT_TRUE(contains(y, "\nmachine:\n  model: "));
+}
+
+// A --connect frontend names the core's port and has no machine to describe:
+// `machine: null`, not the model of a config it never built.
+TEST(StartupManifest, AConnectFrontendNamesTheCoreAndHasNoMachine) {
+  StartupManifest m = sample();
+  m.connect_port = 6547;
+  m.has_machine = false;
+  std::string const y = startup_manifest_yaml(m);
+  EXPECT_TRUE(contains(y, "\nconnect: 6547\n"));
+  EXPECT_TRUE(contains(y, "\nmachine: null\n"));
+  EXPECT_FALSE(contains(y, "model:"));
 }
 
 TEST(StartupManifest, ReportsActualPorts) {

@@ -40,6 +40,7 @@
 #include "autotype.h"
 #include "avi_recorder.h"
 #include "configuration.h"
+#include "connect_mode.h"
 #include "cpc_key_tables.h"
 #include "cpc_machine.h"
 #include "crtc_types.h"
@@ -3925,6 +3926,8 @@ void koncpc_toggle_fullscreen() {
 #endif
 
 void koncpc_menu_action(int action) {
+  // A --connect frontend has no machine for most of these to act on.
+  if (koncpc_connect_mode() && !koncpc_connect_menu_action(action)) return;
   switch (action) {
     case KONCPC_GUI: {
       showGui();
@@ -4174,14 +4177,32 @@ void loadBreakpoints() {
 }  // namespace
 
 kcpc::Status dumpScreenTo(const std::string& path) {
+  std::vector<uint8_t> rgb;
+  if (koncpc_connect_mode()) {
+    // A frontend's frame is the one it shows (the remote core's).
+    std::uint64_t seq = 0;
+    bool paused = false;
+    if (!koncpc_connect_copy_shown(rgb, seq, paused)) {
+      return kcpc::Status::kNotPresent;
+    }
+    return koncpc_save_frame_png(rgb, path);
+  }
   // The machine's own frame, copied between two frames (beads-2hoi). Never
   // back_surface or the ring's published buffer: the frame runner blits into
   // the one and takes the other back as its next target beside the caller.
-  std::vector<uint8_t> rgb;
   kcpc::Stamp stamp;
   if (kcpc::Status const copied = kcpc_host_frame_copy(rgb, stamp);
       copied != kcpc::Status::kOk) {
     return copied;
+  }
+  return koncpc_save_frame_png(rgb, path);
+}
+
+kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb,
+                                   const std::string& path) {
+  if (rgb.size() !=
+      static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3) {
+    return kcpc::Status::kInternal;
   }
   constexpr int kWidth = subcycle::kFbWidth;
   constexpr int kHeight = subcycle::kFbHeight * 2;
@@ -4277,6 +4298,8 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   // timeout) before the teardown below starts pausing/joining the Z80
   // thread out from under it.
   ui_host().await_background_work();
+  // A --connect frontend's session presents into the video torn down below.
+  koncpc_connect_stop();
   // The binary server goes first, while the frame runner is still alive: a
   // client request may hold a pause lease that waits for the runner to go
   // idle. stop() tells the clients and joins every server thread.
@@ -4458,8 +4481,11 @@ namespace {
   // state worth recording.  printer / scr_window are restored to the
   // captured intent (refreshed by Options▸Save via
   // koncpc_capture_config_intent) so runtime mutations cannot poison the file.
+  // A --connect frontend keeps its config as it found it: which keys are its
+  // own and which the core's is beads-3sp.5 (decision D-E).
   doCleanUp(koncpc_quit_writes_back_discs(user_was_asked),
-            returnCode == 0 && !g_headless && g_config_loaded);
+            returnCode == 0 && !g_headless && g_config_loaded &&
+                !koncpc_connect_mode());
   _exit(returnCode);
 }
 }  // namespace
@@ -5247,6 +5273,118 @@ void koncpc_render_tracking_tick() {
 }
 #endif  // KONCPC_SDL: threaded GUI loop
 
+namespace {
+// The startup manifest (startup_manifest.h), once every server this process
+// runs has bound. A --connect frontend runs only the text IPC and has no
+// machine of its own: it names the core's port instead.
+void emit_startup_manifest(const std::string& config_file) {
+  StartupManifest manifest;
+#ifdef KONCPC_VERSION_STRING
+  manifest.version = KONCPC_VERSION_STRING;
+#endif
+#ifdef HASH
+  manifest.build = HASH;
+#endif
+  manifest.pid = startup_manifest_self_pid();
+  manifest.headless = g_headless;
+  constexpr int kPortWaitMs = 2000;
+  manifest.ipc_port =
+      startup_manifest_await_port([] { return g_ipc->port(); }, kPortWaitMs);
+  manifest.config_file = config_file;
+  if (koncpc_connect_mode()) {
+    manifest.connect_port = koncpc_connect_port();
+    manifest.has_machine = false;
+    startup_manifest_emit(manifest);
+    return;
+  }
+  manifest.telnet_port =
+      startup_manifest_await_port([] { return g_telnet.port(); }, kPortWaitMs);
+  // Bound synchronously by kcpc_host_start(); 0 when the server is off.
+  manifest.binary_port = kcpc_host_port();
+  if (g_m4_http.is_running()) {
+    manifest.m4_http_port = startup_manifest_await_port(
+        [] { return g_m4_http.port(); }, kPortWaitMs);
+    manifest.m4_bind_ip = g_m4_http.bind_ip();
+  }
+  manifest.model = CPC.model;
+  manifest.ram_size_kb = CPC.ram_size;
+  manifest.run_tier =
+      subcycle_bridge_tier_policy_name(subcycle_bridge_tier_policy());
+  manifest.effective_tier = subcycle_bridge_effective_tier_name();
+  startup_manifest_emit(manifest);
+}
+}  // namespace
+
+#ifdef KONCPC_SDL
+void koncpc_handle_window_geometry_event(const SDL_Event& event) {
+  switch (event.type) {
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
+      // The desktop scale changed (Settings → Display → Scale, or the
+      // window moved to a display with a different setting).  Rescale the
+      // ImGui chrome to match, so it keeps its physical size.
+      if (!mainSDLWindow ||
+          event.window.windowID != SDL_GetWindowID(mainSDLWindow)) {
+        break;
+      }
+      float const density = SDL_GetWindowPixelDensity(mainSDLWindow);
+      float const display_scale = SDL_GetWindowDisplayScale(mainSDLWindow);
+      if (!(density > 0.0F) || !(display_scale > 0.0F)) break;
+      // SDL_GetWindowDisplayScale is pixel density * content scale, so
+      // dividing recovers the content scale — the part expressed in window
+      // coordinates.  On macOS the Retina factor sits in the density,
+      // making this 1.0 there.
+      float const content_scale = display_scale / density;
+
+      // Hold the window at its current size across the resize the new
+      // chrome heights would trigger.  At a fixed scr_scale the CPC image
+      // stays pixel-exact: compute_scale() crops and centres it.  Fit mode
+      // cannot derive a fixed size, so remember chrome+window and grow by
+      // the chrome delta after the bars settle instead of holding.
+      if (CPC.scr_scale == 0) {
+        video_begin_fit_chrome_preserve();
+      } else {
+        video_hold_window_size(750);
+      }
+      ui_host().set_display_scale(content_scale);
+      LOG_INFO("Display scale changed — content scale now "
+               << content_scale << " (display " << display_scale
+               << ", pixel density " << density << ")");
+      break;
+    }
+    case SDL_EVENT_WINDOW_MOVED:
+      // A move — often an OS window-management nudge rather than the user —
+      // may push the main window fully off every display. Rescue it, but
+      // with min_visible=1 so an intentional partial drag is never fought
+      // (only a truly-lost, zero-overlap window is pulled back). Our own
+      // SDL_SetWindowPosition re-fires MOVED once; the next pass sees the
+      // window on-screen and no-ops, so this cannot loop.
+      if (mainSDLWindow &&
+          event.window.windowID == SDL_GetWindowID(mainSDLWindow)) {
+        koncpc_rescue_window_onscreen(mainSDLWindow, 1);
+      }
+      break;
+    default:
+      break;
+  }
+}
+#endif
+
+void koncpc_quit_on_signal() {
+  if (const int sig = g_signal_quit.load(); sig != 0) {
+    cleanExit(koncpc_signal_exit_code(sig), false);
+  }
+}
+
+void koncpc_quit_from_sdl_event() {
+  // Posted by an off-main cleanExit(), or nothing: SDL raised the QUIT on its
+  // own (the last window closing), which is a gesture.
+  if (auto quit = g_quit_mailbox.take()) {
+    cleanExit(quit->code, quit->ask_if_unsaved);
+  } else {
+    cleanExit(0);
+  }
+}
+
 int koncpc_main(int argc, char** argv) {
 #ifdef KONCPC_MODERN_UI
   // Install the ImGui UI host before anything can call ui_host().  This
@@ -5286,6 +5424,15 @@ int koncpc_main(int argc, char** argv) {
     binPath = std::filesystem::absolute(".");
   }
   parseArguments(argc, argv, slot_list, args);
+  if (std::string const conflict = koncpc_connect_conflict(args, slot_list);
+      !conflict.empty()) {
+    fprintf(stderr, "ERROR: %s\n", conflict.c_str());
+    return 1;
+  }
+  // --connect builds no machine: past the window, koncpc_connect_main_loop()
+  // takes over from the local machine's setup and loop (beads-3sp.3).
+  koncpc_connect_set_port(args.connectPort);
+  bool const connect = koncpc_connect_mode();
   g_headless = koncpc_runs_headless(args);
   g_no_dialogs =
       koncpc_dialogs_suppressed_by_env(std::getenv("KONCPC_NO_DIALOGS"));
@@ -5333,7 +5480,9 @@ int koncpc_main(int argc, char** argv) {
       _exit(-1);
     }
   } else {
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
+    // No audio for a --connect frontend (decision D4).
+    if (!SDL_Init(connect ? SDL_INIT_VIDEO
+                          : (SDL_INIT_VIDEO | SDL_INIT_AUDIO))) {
       fprintf(stderr, "SDL_Init() failed: %s\n", SDL_GetError());
       _exit(-1);
     }
@@ -5345,8 +5494,8 @@ int koncpc_main(int argc, char** argv) {
   // konCePCja IPC server (stub)
   g_ipc->start();
 
-  // Telnet console — CPC text mirror on IPC+1
-  g_telnet.start();
+  // Telnet console — CPC text mirror on IPC+1. A frontend has no CPC text.
+  if (!connect) g_telnet.start();
 
   // M4 Board HTTP server — started later after config is loaded (see below)
 
@@ -5361,10 +5510,14 @@ int koncpc_main(int argc, char** argv) {
 
   std::string const config_file = getConfigurationFilename();
   loadConfiguration(CPC, config_file);  // retrieve the emulator configuration
-  apply_device_config(CPC);
+  // The devices open what the config names (a serial output file is opened
+  // "wb", an IDE image created if missing, a TCP or tty backend connected):
+  // a --connect frontend has no machine for them, and the core started from
+  // the same config owns those files.
+  if (!connect) apply_device_config(CPC);
   g_config_loaded = true;
   koncpc_capture_config_intent();
-  if (CPC.printer) {
+  if (CPC.printer && !connect) {
     if (!printer_start()) {  // start capturing printer output, if enabled
       CPC.printer = 0;
     }
@@ -5446,14 +5599,14 @@ int koncpc_main(int argc, char** argv) {
     }
     mouse_init();
 
-    if (CPC.snd_enabled && audio_init()) {
+    if (CPC.snd_enabled && !connect && audio_init()) {
       fprintf(stderr, "audio_init() failed. Sound unavailable this session.\n");
       // Do NOT clear CPC.snd_enabled: it is persisted config intent, and
       // zeroing it turned one bad boot into a permanently silenced cfg.
       // audio_push_buffer() already no-ops while snd_ready is false.
     }
 
-    if (joysticks_init()) {
+    if (!connect && joysticks_init()) {
       fprintf(stderr, "joysticks_init() failed. Joysticks won't work.\n");
     }
   }
@@ -5461,6 +5614,28 @@ int koncpc_main(int argc, char** argv) {
 
 #ifdef DEBUG
   pfoDebug = fopen("./debug.txt", "wt");
+#endif
+
+#ifdef KONCPC_SDL
+  if (connect) {
+    if (g_headless) {
+      // video_init() fell back to the headless plugin: no window to show
+      // the core in.
+      fprintf(stderr, "ERROR: --connect needs a window, and none opened.\n");
+      cleanExit(-1, false);
+    }
+    // The keymap resolves the emulator-command keys (F1, F2, ...), and the
+    // menus print their shortcuts from it: built from CPC.kbd_layout as
+    // emulator_init() builds it for a local machine.
+    CPC.InputMapper = new InputMapper(&CPC);
+    koncpc_reload_host_keymap();
+#ifdef __APPLE__
+    koncpc_setup_macos_menu();
+#endif
+    koncpc_connect_start();
+    emit_startup_manifest(config_file);
+    koncpc_connect_main_loop();
+  }
 #endif
 
   // Extract files to be loaded from the command line args
@@ -5577,36 +5752,7 @@ int koncpc_main(int argc, char** argv) {
   // server probes forward when its default is taken, so a harness must never
   // assume 6543/6544/8080 — and the machine is built and in the tier its
   // first frame runs, which effective_tier reports (beads-m9dq).
-  {
-    StartupManifest manifest;
-#ifdef KONCPC_VERSION_STRING
-    manifest.version = KONCPC_VERSION_STRING;
-#endif
-#ifdef HASH
-    manifest.build = HASH;
-#endif
-    manifest.pid = startup_manifest_self_pid();
-    manifest.headless = g_headless;
-    constexpr int kPortWaitMs = 2000;
-    manifest.ipc_port =
-        startup_manifest_await_port([] { return g_ipc->port(); }, kPortWaitMs);
-    manifest.telnet_port = startup_manifest_await_port(
-        [] { return g_telnet.port(); }, kPortWaitMs);
-    // Bound synchronously by kcpc_host_start(); 0 when the server is off.
-    manifest.binary_port = kcpc_host_port();
-    if (g_m4_http.is_running()) {
-      manifest.m4_http_port = startup_manifest_await_port(
-          [] { return g_m4_http.port(); }, kPortWaitMs);
-      manifest.m4_bind_ip = g_m4_http.bind_ip();
-    }
-    manifest.model = CPC.model;
-    manifest.ram_size_kb = CPC.ram_size;
-    manifest.run_tier =
-        subcycle_bridge_tier_policy_name(subcycle_bridge_tier_policy());
-    manifest.effective_tier = subcycle_bridge_effective_tier_name();
-    manifest.config_file = config_file;
-    startup_manifest_emit(manifest);
-  }
+  emit_startup_manifest(config_file);
 
 #ifdef KONCPC_SDL
   if (!g_headless) {
@@ -6142,50 +6288,9 @@ int koncpc_main(int argc, char** argv) {
         //       the right thing to do here is to restore focus but keep
         //       paused... implementing this require keeping track of pause
         //       source, which will be a pain.
-        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
-          // The desktop scale changed (Settings → Display → Scale, or the
-          // window moved to a display with a different setting).  Rescale the
-          // ImGui chrome to match, so it keeps its physical size.
-          if (!mainSDLWindow ||
-              event.window.windowID != SDL_GetWindowID(mainSDLWindow)) {
-            break;
-          }
-          float const density = SDL_GetWindowPixelDensity(mainSDLWindow);
-          float const display_scale = SDL_GetWindowDisplayScale(mainSDLWindow);
-          if (!(density > 0.0F) || !(display_scale > 0.0F)) break;
-          // SDL_GetWindowDisplayScale is pixel density * content scale, so
-          // dividing recovers the content scale — the part expressed in window
-          // coordinates.  On macOS the Retina factor sits in the density,
-          // making this 1.0 there.
-          float const content_scale = display_scale / density;
-
-          // Hold the window at its current size across the resize the new
-          // chrome heights would trigger.  At a fixed scr_scale the CPC image
-          // stays pixel-exact: compute_scale() crops and centres it.  Fit mode
-          // cannot derive a fixed size, so remember chrome+window and grow by
-          // the chrome delta after the bars settle instead of holding.
-          if (CPC.scr_scale == 0) {
-            video_begin_fit_chrome_preserve();
-          } else {
-            video_hold_window_size(750);
-          }
-          ui_host().set_display_scale(content_scale);
-          LOG_INFO("Display scale changed — content scale now "
-                   << content_scale << " (display " << display_scale
-                   << ", pixel density " << density << ")");
-          break;
-        }
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
         case SDL_EVENT_WINDOW_MOVED:
-          // A move — often an OS window-management nudge rather than the user —
-          // may push the main window fully off every display. Rescue it, but
-          // with min_visible=1 so an intentional partial drag is never fought
-          // (only a truly-lost, zero-overlap window is pulled back). Our own
-          // SDL_SetWindowPosition re-fires MOVED once; the next pass sees the
-          // window on-screen and no-ops, so this cannot loop.
-          if (mainSDLWindow &&
-              event.window.windowID == SDL_GetWindowID(mainSDLWindow)) {
-            koncpc_rescue_window_onscreen(mainSDLWindow, 1);
-          }
+          koncpc_handle_window_geometry_event(event);
           break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
           cpc_auto_pause(CpcAutoPauseSignal::Returned);
@@ -6206,13 +6311,7 @@ int koncpc_main(int argc, char** argv) {
           break;
 
         case SDL_EVENT_QUIT:
-          // Posted by an off-main cleanExit(), or nothing: SDL raised the
-          // QUIT on its own (the last window closing), which is a gesture.
-          if (auto quit = g_quit_mailbox.take()) {
-            cleanExit(quit->code, quit->ask_if_unsaved);
-          } else {
-            cleanExit(0);
-          }
+          koncpc_quit_from_sdl_event();
       }
     }
     // ---- Non-headless: Z80 thread (z80_thread_main) handles emulation ----

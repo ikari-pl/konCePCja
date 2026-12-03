@@ -1024,6 +1024,10 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset);
 // no machine, kBusy, kShuttingDown).
 kcpc::Status dumpScreenTo(const std::string& path);
 void dumpScreen();
+// Save an RGB24 frame (768x272, packed) to `path` the way dumpScreenTo()
+// does. kOk, or kInternal when the file could not be written.
+kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb24,
+                                   const std::string& path);
 int emulator_init();
 
 // Rebuild the emulated machine safely, and report whether it worked.
@@ -1100,6 +1104,16 @@ void mouse_init();
 int video_init();
 void video_shutdown();
 void cleanExit(int returnCode, bool askIfUnsaved = true);
+// The main loop's share of quitting, for a loop of its own (--connect): a
+// SIGTERM/SIGINT ends the process without a dialog; an SDL_EVENT_QUIT carries
+// the exit code an off-main cleanExit() posted, or is a gesture.
+void koncpc_quit_on_signal();
+void koncpc_quit_from_sdl_event();
+#ifdef KONCPC_SDL
+// The window's display scale changed, or it moved (off every display, say).
+union SDL_Event;
+void koncpc_handle_window_geometry_event(const SDL_Event& event);
+#endif
 // Main thread only: the user answered a quit dialog of the UI's own with
 // "Quit anyway", so the unsaved disc and IDE writes are dropped.
 void cleanExitQuitAnyway(int returnCode);

@@ -332,7 +332,7 @@ def test_manifest_port_and_hello() -> None:
     """Acceptance 4: the manifest prints ports.binary and a client that uses
     only that value completes HELLO; the reply describes this very core."""
     with Core() as core:
-        assert core.manifest.get('manifest_version') == '3', core.manifest
+        assert core.manifest.get('manifest_version') == '4', core.manifest
         port = core.binary_port
         assert port not in (int(core.manifest['ports.ipc']),
                             int(core.manifest['ports.telnet']))

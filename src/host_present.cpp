@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 
+#include "log.h"
+
 bool host_scanline_gap_row(int dst_row, int src_h, int dst_h, int* source_row) {
   if (src_h <= 0 || dst_h <= 0 || dst_row < 0 || dst_row >= dst_h) return false;
   int const s = (dst_row * src_h) / dst_h;
@@ -102,7 +104,17 @@ void host_present_frame(HostPresenter& p, const uint8_t* rgb24,
         kHostFrameWidth, kHostFrameHeight, SDL_PIXELFORMAT_RGB24,
         const_cast<uint8_t*>(rgb24), kHostFrameWidth * 3);
     p.src_pixels_ = p.src_surface_ != nullptr ? rgb24 : nullptr;
-    if (p.src_surface_ == nullptr) return;
+    if (p.src_surface_ == nullptr) {
+      // Tried again on the next frame, but said only once: a failure that
+      // lasts would otherwise fill the log at 50 lines a second.
+      if (!p.src_failure_logged_) {
+        LOG_ERROR(
+            "host_present_frame: no view of the frame: " << SDL_GetError());
+        p.src_failure_logged_ = true;
+      }
+      return;
+    }
+    p.src_failure_logged_ = false;
   }
 
   // Two passes, each on an SDL fast path: unscaled RGB24->dst-format
