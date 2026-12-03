@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "recording_replies.h"
+
 class YmRecorder {
  public:
   ~YmRecorder();
@@ -17,6 +19,9 @@ class YmRecorder {
   // Stop recording and write YM5 file. Returns frame count, or 0 if not
   // recording.
   uint32_t stop();
+  // stop(), and what it did, read together under the lock: the path, the
+  // count, the error and the size-limit note (beads-vtww).
+  RecordingStopResult stop_and_report();
 
   // Capture one frame of PSG register data (14 registers).
   // Call once per VBL.

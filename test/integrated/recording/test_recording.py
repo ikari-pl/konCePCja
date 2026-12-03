@@ -22,6 +22,9 @@ and none may be an empty (repeat) chunk; the tone is silent until frame
 ONSET_FRAME, so the WAV must place its start within a frame of that, and
 the AVI's audio must be the WAV's samples exactly.
 
+Two more runs leave the recordings running while the core exits, by IPC
+`quit` and by -E, and check that the exit finished all three files.
+
 A build without libjpeg (the Linux CI jobs) refuses `record avi start` with
 the reason; the test then checks WAV and YM only and says so.
 
@@ -306,7 +309,10 @@ def record_all(exe: Path, mode: str) -> str:
         ok(core.ipc('record wav stop'), 'record wav stop')
         if has_avi:
             avi_stop = ok(core.ipc('record avi stop'), 'record avi stop')
-            assert avi_stop.split()[-1] == str(RECORD_FRAMES), avi_stop
+            # `OK <path> <frames>[ truncated=size-limit]`
+            fields = avi_stop.split()
+            assert fields[2] == str(RECORD_FRAMES), avi_stop
+            assert len(fields) == 3, f'unexpected note: {avi_stop}'
         ok(core.ipc('record ym stop'), 'record ym stop')
 
         details = [check_wav(wav),
@@ -316,6 +322,73 @@ def record_all(exe: Path, mode: str) -> str:
         code = core.quit()
         assert code == 0, f'the core exited {code}'
         return '; '.join(details)
+    finally:
+        core.stop()
+        for leftover in Path(tmp).glob('*'):
+            leftover.unlink()
+        os.rmdir(tmp)
+
+
+def check_parses(wav: Path, avi: Path, ym: Path, has_avi: bool) -> str:
+    """The three files of a recording the exit finished: whole and
+    self-consistent, however many frames they hold."""
+    data = wav.read_bytes()
+    assert len(data) > 44 and data[0:4] == b'RIFF', f'WAV is {len(data)} B'
+    assert struct.unpack_from('<I', data, 4)[0] == len(data) - 8, 'WAV RIFF'
+    size = struct.unpack_from('<I', data, 40)[0]
+    assert size == len(data) - 44 and size > 0, f'WAV data size {size}'
+    out = [f'WAV {size // 4} pairs']
+    if has_avi:
+        data = avi.read_bytes()
+        assert struct.unpack_from('<I', data, 4)[0] == len(data) - 8, (
+            'AVI RIFF size')
+        lists: Dict[bytes, Tuple[int, int]] = {}
+        top = {}
+        for cid, off, size in riff_chunks(data, 12, len(data)):
+            if cid == b'LIST':
+                lists[data[off:off + 4]] = (off + 4, off + size)
+            else:
+                top[cid] = (off, size)
+        assert b'idx1' in top, 'no idx1: the exit did not finish the AVI'
+        movi = riff_chunks(data, *lists[b'movi'])
+        assert top[b'idx1'][1] == 16 * len(movi), 'idx1 does not match movi'
+        video = sum(1 for cid, _, _ in movi if cid == b'00dc')
+        avih = data.index(b'avih') + 8
+        assert video > 0, 'no video frame'
+        assert struct.unpack_from('<I', data, avih + 16)[0] == video, (
+            'avih frame count')
+        out.append(f'AVI {video} frames, indexed')
+    data = ym.read_bytes()
+    assert data[0:4] == b'YM5!' and data[-4:] == b'End!', 'YM not written'
+    frames = struct.unpack_from('>I', data, 12)[0]
+    assert frames > 0, 'YM has no frames'
+    out.append(f'YM {frames} frames')
+    return ', '.join(out)
+
+
+def record_then_exit(exe: Path, mode: str, how: str) -> str:
+    """Start all three recordings and leave them running while the core
+    exits: by IPC `quit`, or by -E when its frame count runs out. The exit
+    must finish every file (beads-vtww)."""
+    extra = ['-E', '200f'] if how == 'exit-after' else None
+    core = Core(exe, mode, extra)
+    tmp = tempfile.mkdtemp(prefix='koncpc-rec-exit-')
+    try:
+        ok(core.ipc(f'wait vbl 30 {WAIT_MS}'), 'boot')
+        wav, avi, ym = (Path(tmp) / f'rec.{ext}' for ext in ('wav', 'avi',
+                                                             'ym'))
+        ok(core.ipc(f'record wav start {wav}'), 'record wav start')
+        has_avi = 'libjpeg' not in core.ipc(f'record avi start {avi}')
+        ok(core.ipc(f'record ym start {ym}'), 'record ym start')
+        if how == 'quit':
+            ok(core.ipc(f'wait vbl 20 {WAIT_MS}'), 'record')
+            code = core.quit()
+        else:
+            ok(core.ipc('run'), 'run')
+            code = core.proc.wait()
+            core.watchdog.cancel()
+        assert code == 0, f'the core exited {code}'
+        return f'{how}: ' + check_parses(wav, avi, ym, has_avi)
     finally:
         core.stop()
         for leftover in Path(tmp).glob('*'):
@@ -344,7 +417,9 @@ def main() -> int:
     print(f'Recording (WAV, AVI, YM) against {exe} ({mode})')
     begin = time.monotonic()
     try:
-        detail = record_all(exe, mode)
+        detail = '; '.join([record_all(exe, mode),
+                            record_then_exit(exe, mode, 'quit'),
+                            record_then_exit(exe, mode, 'exit-after')])
     except Exception:  # pylint: disable=broad-except
         print('  FAIL')
         traceback.print_exc()

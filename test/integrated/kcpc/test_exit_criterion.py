@@ -54,7 +54,8 @@ INTERRUPT_VECTOR = 0x0038   # RST &38: the firmware's 300 Hz interrupt entry
 class Core:
     """One core and the ports its startup manifest printed."""
 
-    def __init__(self, exe: Path, mode: str):
+    def __init__(self, exe: Path, mode: str,
+                 extra_args: Optional[List[str]] = None):
         self.tmpdir = tempfile.mkdtemp(prefix='koncpc-exit-')
         cfg = Path(self.tmpdir) / 'koncepcja.cfg'
         shutil.copyfile(ROOT / 'koncepcja.cfg.example', cfg)
@@ -67,7 +68,7 @@ class Core:
         elif mode == 'gui':
             env['SDL_VIDEODRIVER'] = 'dummy'
             env['SDL_AUDIODRIVER'] = 'dummy'
-        cmd += ['-c', str(cfg)]
+        cmd += ['-c', str(cfg)] + (extra_args or [])
         self.proc = subprocess.Popen(cmd, cwd=ROOT, env=env,
                                      stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True)

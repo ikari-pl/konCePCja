@@ -395,6 +395,16 @@ class t_CPC {
   class InputMapper* InputMapper;
 };
 
+// The board's audio is always interleaved s16 stereo at 44.1 kHz
+// (subcycle::kAudioHz), so the [sound] format fields are fixed at that: the
+// SDL stream and the WAV/AVI headers read them. Every path that sets them
+// from a file (the config, a profile) ends here.
+inline void cpc_force_board_audio_format(t_CPC& cpc) {
+  cpc.snd_playback_rate = 2;  // 44100
+  cpc.snd_bits = 1;           // 16-bit
+  cpc.snd_stereo = 1;
+}
+
 struct t_CRTC {
   unsigned int requested_addr;
   unsigned int next_addr;

@@ -3,13 +3,18 @@
 #include <algorithm>
 #include <cerrno>
 #include <csetjmp>
-#include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <new>
 #include <string>
+#include <system_error>
 
 #ifdef HAS_LIBJPEG
 extern "C" {
+// clang-format off: jpeglib.h needs <cstdio> first, jerror.h needs jpeglib.h
 #include <jpeglib.h>
+#include <jerror.h>
+// clang-format on
 }
 #endif
 
@@ -27,8 +32,29 @@ constexpr uint32_t CPC_FPS = 50;
 // Every field patch_u32() rewrites lies in the headers, before 'movi'.
 constexpr uint32_t kMaxHeaderOffset = 4096;
 
+// A seek to any position in the file, past 2 GiB too (`long` is 32 bits on
+// Windows). Only the salvage after a failed write needs one.
+int seek_to(FILE* f, uint64_t pos) {
+#ifdef _WIN32
+  return _fseeki64(f, static_cast<__int64>(pos), SEEK_SET);
+#else
+  return fseeko(f, static_cast<off_t>(pos), SEEK_SET);
+#endif
+}
+
+bool write_le_u32(FILE* f, uint32_t val) {
+  uint8_t const b[4] = {static_cast<uint8_t>(val & 0xff),
+                        static_cast<uint8_t>((val >> 8) & 0xff),
+                        static_cast<uint8_t>((val >> 16) & 0xff),
+                        static_cast<uint8_t>((val >> 24) & 0xff)};
+  return fwrite(b, 1, sizeof(b), f) == sizeof(b);
+}
+
 }  // namespace
 
+// Every exit that cleans up stops the recorders first (doCleanUp(),
+// beads-vtww); quitNow() ends in _exit(), so this destructor runs only for
+// recorders that are not the global one (tests).
 AviRecorder::~AviRecorder() { stop(); }
 
 std::string AviRecorder::start(const std::string& path, int quality,
@@ -71,7 +97,10 @@ std::string AviRecorder::start(const std::string& path, int quality,
   video_frames_ = 0;
   audio_bytes_ = 0;
   pos_ = 0;
+  good_end_ = 0;
   movi_start_ = 0;
+  chunks_tried_ = 0;
+  jpeg_error_.clear();
   io_failed_ = false;
   full_ = false;
   index_entries_.clear();
@@ -88,6 +117,7 @@ std::string AviRecorder::start(const std::string& path, int quality,
     path_.clear();
     return why;
   }
+  good_end_ = pos_;
   bytes_.store(pos_);
 
   // Allocated here, published under the lock: the frame runner never waits
@@ -104,16 +134,34 @@ std::string AviRecorder::start(const std::string& path, int quality,
     pending_repeats_ = 0;
     accepting_ = true;
   }
-  writer_ = std::thread([this] { writer_loop(); });
+  try {
+    writer_ = std::thread([this] { writer_loop(); });
+  } catch (const std::system_error& e) {
+    {
+      std::scoped_lock const queue(queue_mutex_);
+      accepting_ = false;
+      slots_.clear();
+    }
+    close_file();
+    std::remove(path.c_str());
+    std::scoped_lock const info(info_mutex_);
+    path_.clear();
+    return std::string("cannot start the writer thread: ") + e.what();
+  }
   active_.store(true);
   return "";
 #endif
 }
 
 uint32_t AviRecorder::stop() {
+  return static_cast<uint32_t>(stop_and_report().count);
+}
+
+RecordingStopResult AviRecorder::stop_and_report() {
   std::scoped_lock const control(control_mutex_);
+  RecordingStopResult result;
   if (!writer_.joinable()) {
-    return 0;
+    return result;
   }
   active_.store(false);
   {
@@ -134,11 +182,16 @@ uint32_t AviRecorder::stop() {
     pending_audio_ = std::vector<int16_t>();
   }
   index_entries_ = std::vector<IndexEntry>();
+  result.was_recording = true;
+  result.count = frames;
+  result.truncated = truncated();
   {
     std::scoped_lock const info(info_mutex_);
+    result.path = path_;
+    result.error = error_;
     path_.clear();
   }
-  return frames;
+  return result;
 }
 
 void AviRecorder::capture_video_frame(const uint8_t* rgb24) {
@@ -235,15 +288,39 @@ void AviRecorder::write_slot(Slot& slot) {
   // Once the file has stopped growing, the frames still queued are dropped
   // without being encoded.
   if (io_failed_ || full_) return;
-  write_repeats(slot.repeats_before);
-  write_audio_chunk(slot.audio);
-  if (io_failed_ || full_) return;
   if (!encode_frame(slot.video.data())) {
-    fail("cannot encode the picture");
+    fail("cannot encode the picture: " + jpeg_error_, false);
     return;
   }
-  write_chunk(FOURCC_00dc, jpeg_.data(), static_cast<uint32_t>(jpeg_.size()),
+  // The frame goes in whole or not at all: at the size limit, its audio is
+  // not written without its picture.
+  uint64_t const audio_bytes = slot.audio.size() * sizeof(int16_t);
+  uint64_t bytes =
+      (uint64_t{8} * slot.repeats_before) + 8 + jpeg_size_ + (jpeg_size_ & 1);
+  size_t chunks = slot.repeats_before + 1;
+  if (audio_bytes > 0) {
+    bytes += 8 + audio_bytes;
+    chunks++;
+  }
+  if (!fits(bytes, chunks)) {
+    full_ = true;
+    truncated_.store(true, std::memory_order_relaxed);
+    stop_growing();
+    return;
+  }
+  write_repeats(slot.repeats_before);
+  write_audio_chunk(slot.audio);
+  write_chunk(FOURCC_00dc, jpeg_.data(), static_cast<uint32_t>(jpeg_size_),
               AVIIF_KEYFRAME);
+}
+
+// Whether `chunks` more chunks of `chunk_bytes` in all (headers and padding
+// included), and the index that will follow them, keep the file within the
+// size limit. AVI 1.0 counts its sizes in 32 bits.
+bool AviRecorder::fits(uint64_t chunk_bytes, size_t chunks) const {
+  uint64_t const after =
+      pos_ + chunk_bytes + 8 + ((index_entries_.size() + chunks) * 16);
+  return after <= size_limit_;
 }
 
 // The file stops growing (a write failed, or the size limit): no more
@@ -275,32 +352,37 @@ void AviRecorder::write_chunk(uint32_t fourcc, const uint8_t* data,
                               uint32_t size, uint32_t index_flags) {
   if (io_failed_ || full_) return;
   // An AVI 1.0 file counts its sizes in 32 bits: end the recording before
-  // this chunk and the index after it would pass that, and say so, rather
-  // than write sizes that wrap.
-  uint64_t const after =
-      pos_ + 8 + size + (size & 1) + 8 + ((index_entries_.size() + 1) * 16);
-  if (after > size_limit_) {
-    // A clean end, not an error: the file is finished as it stands.
+  // this chunk and the index after it would pass that rather than write
+  // sizes that wrap. A clean end, not an error: the file is finished as it
+  // stands.
+  if (!fits(uint64_t{8} + size + (size & 1), 1)) {
     full_ = true;
     truncated_.store(true, std::memory_order_relaxed);
     stop_growing();
     return;
   }
-  if (fourcc == FOURCC_00dc) {
-    video_frames_++;
-  } else {
-    audio_bytes_ += size;
-  }
   // idx1 offsets count from the 'movi' fourcc.
-  index_entries_.push_back(
-      {fourcc, index_flags, static_cast<uint32_t>(pos_ - movi_start_), size});
+  IndexEntry const entry{fourcc, index_flags,
+                         static_cast<uint32_t>(pos_ - movi_start_), size};
   put_u32(fourcc);
   put_u32(size);
+  if (fail_chunk_at_ != 0 && ++chunks_tried_ == fail_chunk_at_) {
+    errno = ENOSPC;  // the test seam: the disc fills up mid-chunk
+    fail("cannot write");
+  }
   if (size > 0) put(data, size);
   if (size & 1) {  // chunks are word-aligned
     uint8_t const pad = 0;
     put(&pad, 1);
   }
+  if (io_failed_) return;  // it did not land: not counted, not indexed
+  index_entries_.push_back(entry);
+  if (fourcc == FOURCC_00dc) {
+    video_frames_++;
+  } else {
+    audio_bytes_ += size;
+  }
+  good_end_ = pos_;
   bytes_.store(pos_, std::memory_order_relaxed);
 }
 
@@ -314,28 +396,110 @@ void AviRecorder::finish_file() {
     if (!io_failed_ && fflush(file_) != 0) fail("cannot write");
   }
   close_file();
+  if (io_failed_) salvage_file();
+}
+
+// After a failed write, make what did land playable, best effort: the index
+// of the chunks written in full goes where the failed chunk began (over its
+// partial bytes), and the headers get the sizes and counts of those chunks.
+// The headers are rewritten in place, so they need no new space; the index
+// may not fit on a full disc, and the file is then left without one (players
+// scan 'movi'). The error stays the one that stopped the recording.
+// Writer thread, after close_file(): the file is reopened, so nothing the
+// failed stream still buffered is written over what this writes.
+void AviRecorder::salvage_file() {
+  if (movi_start_ == 0) return;  // the headers never made it
+  FILE* f = fopen(current_path().c_str(), "r+b");
+  if (f == nullptr) return;
+  uint64_t end = good_end_;
+  bool index_ok =
+      seek_to(f, good_end_) == 0 && fwrite("idx1", 1, 4, f) == 4 &&
+      write_le_u32(f, static_cast<uint32_t>(index_entries_.size() * 16));
+  for (const IndexEntry& e : index_entries_) {
+    if (!index_ok) break;
+    index_ok = write_le_u32(f, e.chunk_id) && write_le_u32(f, e.flags) &&
+               write_le_u32(f, e.offset) && write_le_u32(f, e.size);
+  }
+  if (index_ok && fflush(f) == 0) {
+    end = good_end_ + 8 + (index_entries_.size() * 16);
+  }
+  uint16_t const block_align =
+      static_cast<uint16_t>(channels_ * (bits_per_sample_ / 8));
+  struct Patch {
+    uint32_t at;
+    uint32_t val;
+  };
+  Patch const patches[] = {
+      {4, static_cast<uint32_t>(end - 8)},
+      {movi_start_ - 4, static_cast<uint32_t>(good_end_ - movi_start_)},
+      {avih_total_frames_at_, video_frames_},
+      {video_length_at_, video_frames_},
+      {audio_length_at_, block_align > 0 ? audio_bytes_ / block_align : 0},
+  };
+  for (const Patch& p : patches) {
+    if (fseek(f, static_cast<long>(p.at), SEEK_SET) != 0 ||
+        !write_le_u32(f, p.val)) {
+      break;
+    }
+  }
+  // Best effort: the recording already failed, and that is its error.
+  static_cast<void>(fclose(f));
 }
 
 #ifdef HAS_LIBJPEG
 namespace {
 // libjpeg's default error_exit() calls exit(). On the writer thread that
-// would run ~AviRecorder -> stop() -> join() on the thread itself; this one
-// jumps back to encode_frame(), which reports the recording as failed.
+// would run the exit handlers under a live recording; this one keeps
+// libjpeg's message and jumps back to encode_frame(), which reports the
+// recording as failed with it.
 struct JpegError {
   struct jpeg_error_mgr mgr;
-  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   jmp_buf back;
-  // libjpeg's output, kept here (in memory whose address libjpeg holds)
-  // so its value is defined after the jump.
-  unsigned char* out_buf = nullptr;
-  unsigned long out_size = 0;  // NOLINT(google-runtime-int) - libjpeg's type
+  char message[JMSG_LENGTH_MAX];
 };
 
 void jpeg_error_exit(j_common_ptr cinfo) {
   auto* err = reinterpret_cast<JpegError*>(cinfo->err);
+  (*cinfo->err->format_message)(cinfo, err->message);
   // Only C structs live between the setjmp and here.
-  // NOLINTNEXTLINE(cert-err52-cpp,modernize-avoid-setjmp-longjmp)
+  // NOLINTNEXTLINE(modernize-avoid-setjmp-longjmp)
   longjmp(err->back, 1);
+}
+
+// libjpeg writes into a buffer the recorder owns (AviRecorder::jpeg_), so
+// nothing libjpeg allocates needs freeing on any path, and the buffer is
+// reused frame after frame.
+struct JpegDest {
+  struct jpeg_destination_mgr mgr;
+  std::vector<uint8_t>* buf;
+  size_t* used;
+};
+
+void dest_init(j_compress_ptr cinfo) {
+  auto* d = reinterpret_cast<JpegDest*>(cinfo->dest);
+  if (d->buf->size() < 65536) d->buf->resize(65536);
+  d->mgr.next_output_byte = d->buf->data();
+  d->mgr.free_in_buffer = d->buf->size();
+}
+
+boolean dest_grow(j_compress_ptr cinfo) {
+  auto* d = reinterpret_cast<JpegDest*>(cinfo->dest);
+  size_t const old = d->buf->size();
+  try {
+    d->buf->resize(old * 2);
+  } catch (const std::bad_alloc&) {
+    // No exception may cross libjpeg's C frames: report it its own way.
+    cinfo->err->msg_code = JERR_OUT_OF_MEMORY;
+    (*cinfo->err->error_exit)(reinterpret_cast<j_common_ptr>(cinfo));
+  }
+  d->mgr.next_output_byte = d->buf->data() + old;
+  d->mgr.free_in_buffer = d->buf->size() - old;
+  return TRUE;
+}
+
+void dest_term(j_compress_ptr cinfo) {
+  auto* d = reinterpret_cast<JpegDest*>(cinfo->dest);
+  *d->used = d->buf->size() - d->mgr.free_in_buffer;
 }
 }  // namespace
 #endif
@@ -351,18 +515,28 @@ bool AviRecorder::encode_frame(const uint8_t* rgb24) {
 #pragma GCC diagnostic ignored "-Wold-style-cast"
   struct jpeg_compress_struct cinfo;
   JpegError jerr;
+  JpegDest dest;
+  dest.mgr.init_destination = dest_init;
+  dest.mgr.empty_output_buffer = dest_grow;
+  dest.mgr.term_destination = dest_term;
+  dest.buf = &jpeg_;
+  dest.used = &jpeg_size_;
+  jpeg_size_ = 0;
 
   cinfo.err = jpeg_std_error(&jerr.mgr);
   jerr.mgr.error_exit = jpeg_error_exit;
-  // Only C structs and plain pointers are live across the jump.
-  // NOLINTNEXTLINE(cert-err52-cpp,modernize-avoid-setjmp-longjmp)
+  jerr.message[0] = '\0';
+  // Only C structs and plain pointers are live across the jump, and the
+  // output buffer is ours: the error path has nothing of libjpeg's to free.
+  // NOLINTNEXTLINE(modernize-avoid-setjmp-longjmp)
   if (setjmp(jerr.back) != 0) {
     jpeg_destroy_compress(&cinfo);
-    free(jerr.out_buf);  // NOLINT - libjpeg allocates with malloc
+    jpeg_error_ = jerr.message;
+    jpeg_size_ = 0;
     return false;
   }
   jpeg_create_compress(&cinfo);
-  jpeg_mem_dest(&cinfo, &jerr.out_buf, &jerr.out_size);
+  cinfo.dest = &dest.mgr;
 
   cinfo.image_width = static_cast<JDIMENSION>(source_width_);
   cinfo.image_height = static_cast<JDIMENSION>(source_height_ * 2);
@@ -379,17 +553,13 @@ bool AviRecorder::encode_frame(const uint8_t* rgb24) {
   while (cinfo.next_scanline < cinfo.image_height) {
     // libjpeg only reads the row; JSAMPROW is not const.
     const uint8_t* const src = rgb24 + ((cinfo.next_scanline / 2) * stride);
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
     JSAMPROW row = const_cast<uint8_t*>(src);
     jpeg_write_scanlines(&cinfo, &row, 1);
   }
 
   jpeg_finish_compress(&cinfo);
   jpeg_destroy_compress(&cinfo);
-
-  jpeg_.assign(jerr.out_buf, jerr.out_buf + jerr.out_size);
-  free(jerr.out_buf);  // NOLINT - libjpeg allocates with malloc
-  return !jpeg_.empty();
+  return jpeg_size_ > 0;
 #pragma GCC diagnostic pop
 #endif
 }
@@ -572,13 +742,15 @@ void AviRecorder::close_file() {
 
 bool AviRecorder::ok() const { return !io_failed_; }
 
-void AviRecorder::fail(const std::string& what) {
+void AviRecorder::fail(const std::string& what, bool os_error) {
   int const err = errno;
   io_failed_ = true;
   {
     std::scoped_lock const info(info_mutex_);
     if (error_.empty()) {
-      error_ = what + ": " + (err != 0 ? strerror(err) : "I/O error");
+      error_ = !os_error
+                   ? what
+                   : what + ": " + (err != 0 ? strerror(err) : "I/O error");
     }
   }
   stop_growing();
@@ -617,7 +789,7 @@ void AviRecorder::put_fourcc(const char* cc) { put(cc, 4); }
 void AviRecorder::patch_u32(uint32_t header_offset, uint32_t val) {
   if (io_failed_) return;
   if (header_offset > kMaxHeaderOffset) {
-    fail("bad header offset");
+    fail("bad header offset", false);
     return;
   }
   uint8_t const b[4] = {static_cast<uint8_t>(val & 0xff),

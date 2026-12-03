@@ -51,9 +51,14 @@ std::string YmRecorder::start(const std::string& path) {
 }
 
 uint32_t YmRecorder::stop() {
+  return static_cast<uint32_t>(stop_and_report().count);
+}
+
+RecordingStopResult YmRecorder::stop_and_report() {
   std::scoped_lock const lock(mutex_);
+  RecordingStopResult r;
   if (!recording_) {
-    return 0;
+    return r;
   }
 
   recording_ = false;
@@ -66,9 +71,13 @@ uint32_t YmRecorder::stop() {
              (errno != 0 ? strerror(errno) : "I/O error");
   }
 
+  r.was_recording = true;
+  r.path = path_;
+  r.count = count;
+  r.error = error_;
   path_.clear();
   frames_.clear();
-  return count;
+  return r;
 }
 
 void YmRecorder::capture_frame(const uint8_t* regs) {

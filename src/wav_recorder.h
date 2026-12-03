@@ -6,6 +6,8 @@
 #include <mutex>
 #include <string>
 
+#include "recording_replies.h"
+
 class WavRecorder {
  public:
   ~WavRecorder();
@@ -17,6 +19,9 @@ class WavRecorder {
   // Stop recording. Returns bytes of PCM data written. error() says
   // afterwards whether the file is complete.
   uint32_t stop();
+  // stop(), and what it did, read together under the lock: the path, the
+  // count, the error and the size-limit note (beads-vtww).
+  RecordingStopResult stop_and_report();
 
   // Write PCM samples to WAV file. Thread-safe. The frame runner calls it
   // with each frame's samples (beads-vtww), whether or not an audio device

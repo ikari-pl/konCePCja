@@ -63,9 +63,14 @@ std::string WavRecorder::start(const std::string& path, uint32_t sample_rate,
 }
 
 uint32_t WavRecorder::stop() {
+  return static_cast<uint32_t>(stop_and_report().count);
+}
+
+RecordingStopResult WavRecorder::stop_and_report() {
   std::scoped_lock const lock(mutex_);
+  RecordingStopResult r;
   if (!file_) {
-    return 0;
+    return r;
   }
 
   active_.store(false);
@@ -75,10 +80,14 @@ uint32_t WavRecorder::stop() {
   if (fclose(file_) != 0) fail("cannot close");
   file_ = nullptr;
 
-  uint32_t const result = data_bytes_;
+  r.was_recording = true;
+  r.path = path_;
+  r.count = data_bytes_;
+  r.error = error_;
+  r.truncated = truncated_;
   data_bytes_ = 0;
   path_.clear();
-  return result;
+  return r;
 }
 
 void WavRecorder::write_samples(const uint8_t* data, uint32_t len) {

@@ -3379,9 +3379,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     if (pol < 0 || pol > 4) pol = 0;
     subcycle_bridge_set_tier_policy(static_cast<BridgeTierPolicy>(pol));
   }
-  CPC.snd_playback_rate = 2;  // 44100 — the board's fixed output format
-  CPC.snd_bits = 1;
-  CPC.snd_stereo = 1;
+  cpc_force_board_audio_format(CPC);
   CPC.snd_volume = read_clamped("sound", "volume", 80, 0, 100);
   CPC.snd_pp_device = read_flag("sound", "pp_device", 0);
   CPC.devices.amdrum = read_flag("sound", "amdrum", 0) != 0;
@@ -4260,6 +4258,27 @@ bool quitLosesWrites() {
 }
 
 namespace {
+void finish_recordings() {
+  struct Rec {
+    const char* name;
+    RecordingStopResult result;
+  };
+  Rec const recs[] = {
+      {"WAV", g_wav_recorder.stop_and_report()},
+      {"YM", g_ym_recorder.stop_and_report()},
+      {"AVI", g_avi_recorder.stop_and_report()},
+  };
+  for (const Rec& r : recs) {
+    if (!r.result.was_recording) continue;
+    if (!r.result.error.empty()) {
+      LOG_ERROR(r.name << " recording " << r.result.path
+                       << " not fully written: " << r.result.error);
+    } else {
+      LOG_INFO(r.name << " recording " << r.result.path << " finished at exit");
+    }
+  }
+}
+
 void doCleanUp(bool write_back_discs, bool save_config) {
 #ifdef _WIN32
   timeEndPeriod(1);
@@ -4337,6 +4356,17 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   // included; one that skips cleanup leaves a name the next process with
   // this pid replaces.
   fb_publish_stop();
+
+  // A recording still running is finished like a stop: the WAV's and AVI's
+  // sizes and index written, the YM (held until now) saved. Every exit that
+  // cleans up comes here, a quit, -E, a first signal or a window close
+  // included; quitNow() ends in _exit(), so no destructor would do it
+  // (beads-vtww). The frame runner has ended, so nothing captures while
+  // they stop. A stop waits for the AVI's writer to drain at most four
+  // queued frames; a disc that hangs it hangs the exit, as it would have
+  // hung the frame runner before, and a second signal still ends the
+  // process at once.
+  finish_recordings();
 
   // The machine is stopped for good: the eject below is only queued and is
   // never applied, so a disc's unsaved writes are written back here or not

@@ -140,16 +140,6 @@ T parse_num_impl(const std::string& s) {
 }  // namespace
 
 namespace {
-// The end of a `record wav|avi status` line while the file has stopped
-// growing but the recording is not stopped yet (beads-vtww).
-std::string record_status_note(bool truncated, const std::string& error) {
-  if (truncated) return " truncated=size-limit";
-  if (!error.empty()) return " write-failed";
-  return "";
-}
-}  // namespace
-
-namespace {
 unsigned long parse_number(const std::string& s) {
   return parse_num_impl<unsigned long, std::stoul>(s);
 }
@@ -1760,12 +1750,24 @@ void init_command_registry() {
       "Manage machine snapshots",
       "Saves or loads the entire state of the emulated CPC into a .SNA file.");
 
-  register_command("record", "MEDIA", "record wav|ym|avi <start|stop> [path]",
-                   "Record audio or video",
-                   "Records the emulator output to various file formats.\n"
-                   "  wav:  Record audio to a WAV file.\n"
-                   "  ym:   Record PSG registers to a YM file.\n"
-                   "  avi:  Record video and audio to an AVI file.");
+  register_command(
+      "record", "MEDIA",
+      "record wav|ym start <path> | record avi start <path> [quality] | "
+      "record wav|ym|avi stop|status",
+      "Record audio or video",
+      "Records the machine's output on any core (GUI, -H, UI-free).\n"
+      "  wav:  the board's audio, every frame, to a WAV file.\n"
+      "  ym:   the PSG registers once a frame, to a YM5 file (written at "
+      "stop).\n"
+      "  avi:  the machine's frame (768x544, rows doubled) as MJPEG at 50 fps "
+      "with the audio; quality 1-100, default 85. Needs libjpeg.\n"
+      "Replies: start -> OK | ERR <why>. stop -> OK <path> <bytes|frames>, "
+      "with ' truncated=size-limit' added when the file ended at its 4 GB "
+      "limit; ERR 500 write-failed: <why> (<path>) when it could not be "
+      "written in full (the recording is stopped and the file left on disk "
+      "either way); ERR not-recording. status -> OK idle | OK recording <path> "
+      "<bytes|frames> (avi: frames=N bytes=N), with ' truncated=size-limit' "
+      "or ' write-failed' once the file has stopped growing.");
 
   register_command(
       "frames", "MEDIA", "frames dump <pattern> <count>",
@@ -5496,7 +5498,12 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 missing-action (start|stop|status)\n";
         if (parts[2] == "start") {
           if (parts.size() < 4) return "ERR 400 missing-path\n";
-          uint32_t const rate = SAMPLE_RATES[CPC.snd_playback_rate];
+          // Clamped like DevTools' Recording Controls: the index is a
+          // config value.
+          uint32_t const rate =
+              SAMPLE_RATES[CPC.snd_playback_rate < SAMPLE_RATE_COUNT
+                               ? CPC.snd_playback_rate
+                               : 2];
           uint16_t const bits = CPC.snd_bits ? 16 : 8;
           uint16_t const channels = CPC.snd_stereo ? 2 : 1;
           auto err = g_wav_recorder.start(parts[3], rate, bits, channels);
@@ -5504,14 +5511,7 @@ std::string handle_command(const std::string& line) {
           return "ERR " + err + "\n";
         }
         if (parts[2] == "stop") {
-          if (!g_wav_recorder.is_recording()) return "ERR not-recording\n";
-          std::string const path = g_wav_recorder.current_path();
-          uint32_t const bytes = g_wav_recorder.stop();
-          if (std::string const err = g_wav_recorder.error(); !err.empty())
-            return "ERR 500 write-failed: " + err + " (" + path + ")\n";
-          return "OK " + path + " " + std::to_string(bytes) +
-                 (g_wav_recorder.truncated() ? " truncated=size-limit" : "") +
-                 "\n";
+          return record_stop_reply(g_wav_recorder.stop_and_report());
         }
         if (parts[2] == "status") {
           if (g_wav_recorder.is_recording()) {
@@ -5535,12 +5535,7 @@ std::string handle_command(const std::string& line) {
           return "ERR " + err + "\n";
         }
         if (parts[2] == "stop") {
-          if (!g_ym_recorder.is_recording()) return "ERR not-recording\n";
-          std::string const path = g_ym_recorder.current_path();
-          uint32_t const frames = g_ym_recorder.stop();
-          if (std::string const err = g_ym_recorder.error(); !err.empty())
-            return "ERR 500 write-failed: " + err + " (" + path + ")\n";
-          return "OK " + path + " " + std::to_string(frames) + "\n";
+          return record_stop_reply(g_ym_recorder.stop_and_report());
         }
         if (parts[2] == "status") {
           if (g_ym_recorder.is_recording()) {
@@ -5563,7 +5558,12 @@ std::string handle_command(const std::string& line) {
             } catch (const std::exception&) {
             }
           }
-          uint32_t const rate = SAMPLE_RATES[CPC.snd_playback_rate];
+          // Clamped like DevTools' Recording Controls: the index is a
+          // config value.
+          uint32_t const rate =
+              SAMPLE_RATES[CPC.snd_playback_rate < SAMPLE_RATE_COUNT
+                               ? CPC.snd_playback_rate
+                               : 2];
           uint16_t const bits = CPC.snd_bits ? 16 : 8;
           uint16_t const channels = CPC.snd_stereo ? 2 : 1;
           auto err =
@@ -5572,14 +5572,7 @@ std::string handle_command(const std::string& line) {
           return "ERR " + err + "\n";
         }
         if (parts[2] == "stop") {
-          if (!g_avi_recorder.is_recording()) return "ERR not-recording\n";
-          std::string const path = g_avi_recorder.current_path();
-          uint32_t const frames = g_avi_recorder.stop();
-          if (std::string const err = g_avi_recorder.error(); !err.empty())
-            return "ERR 500 write-failed: " + err + " (" + path + ")\n";
-          return "OK " + path + " " + std::to_string(frames) +
-                 (g_avi_recorder.truncated() ? " truncated=size-limit" : "") +
-                 "\n";
+          return record_stop_reply(g_avi_recorder.stop_and_report());
         }
         if (parts[2] == "status") {
           if (g_avi_recorder.is_recording()) {
@@ -5596,7 +5589,8 @@ std::string handle_command(const std::string& line) {
       }
       return "ERR 400 bad-record-cmd (wav|ym|avi)\n";
     }
-    if (cmd == "record") return "ERR 400 usage: record (wav|ym|avi)\n";
+    if (cmd == "record")
+      return "ERR 400 usage: record (wav|ym|avi) (start|stop|status) [path]\n";
 
     // --- Poke commands ---
     if (cmd == "poke" && parts.size() >= 2) {

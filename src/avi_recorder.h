@@ -9,6 +9,8 @@
 #include <thread>
 #include <vector>
 
+#include "recording_replies.h"
+
 // MJPEG + PCM AVI of the machine's own output (beads-vtww).
 //
 // The video is the machine's canonical frame (RGB24, the same bytes `hash
@@ -49,6 +51,9 @@ class AviRecorder {
   // afterwards whether the file is complete, truncated() whether it ended
   // early at the size limit (a complete, playable file).
   uint32_t stop();
+  // stop(), and what it did, read together: the path, the frames in the
+  // file, the error and the size-limit note (beads-vtww).
+  RecordingStopResult stop_and_report();
 
   // Frame runner: one frame of tightly packed RGB24, source_width x
   // source_height as given to start().
@@ -84,6 +89,10 @@ class AviRecorder {
   // The largest file a recording may make: AVI 1.0 sizes are 32-bit. Tests
   // lower it; set before start().
   void set_size_limit(uint64_t bytes) { size_limit_ = bytes; }
+  // Tests only: the n-th chunk written (1-based) fails after its 8-byte
+  // header, as a disc that fills up mid-chunk would. 0 = never. Set before
+  // start().
+  void set_fail_chunk_for_test(uint32_t n) { fail_chunk_at_ = n; }
 
  private:
   struct Slot {
@@ -134,13 +143,21 @@ class AviRecorder {
   uint32_t video_frames_ = 0;
   uint32_t audio_bytes_ = 0;
   uint64_t pos_ = 0;         // where the next write lands
+  uint64_t good_end_ = 0;    // the end of the last chunk written in full
   uint32_t movi_start_ = 0;  // offset of the 'movi' fourcc
   // Where patch_sizes() writes the frame and sample counts.
   uint32_t avih_total_frames_at_ = 0;
   uint32_t video_length_at_ = 0;
   uint32_t audio_length_at_ = 0;
   std::vector<IndexEntry> index_entries_;
+  // The JPEG of the frame being written: libjpeg writes into it through a
+  // destination manager of ours, so the buffer is never libjpeg's to free,
+  // and it is reused (grown, never shrunk) across frames.
   std::vector<uint8_t> jpeg_;
+  size_t jpeg_size_ = 0;
+  std::string jpeg_error_;  // libjpeg's message for the last failed encode
+  uint32_t fail_chunk_at_ = 0;
+  uint32_t chunks_tried_ = 0;
 
   // --- read by any thread ---
   mutable std::mutex info_mutex_;
@@ -154,7 +171,9 @@ class AviRecorder {
   void write_audio_chunk(const std::vector<int16_t>& samples);
   void write_chunk(uint32_t fourcc, const uint8_t* data, uint32_t size,
                    uint32_t index_flags);
+  bool fits(uint64_t chunk_bytes, size_t chunks) const;
   void finish_file();
+  void salvage_file();
   bool encode_frame(const uint8_t* rgb24);
 
   bool write_headers();
@@ -163,7 +182,8 @@ class AviRecorder {
   void close_file();
 
   bool ok() const;
-  void fail(const std::string& what);
+  // os_error: append strerror(errno) to `what`.
+  void fail(const std::string& what, bool os_error = true);
   void put(const void* data, size_t size);
   void put_u16(uint16_t val);
   void put_u32(uint32_t val);

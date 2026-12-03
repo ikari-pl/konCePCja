@@ -683,6 +683,16 @@ or the speed limiter is off.
 A start that cannot open or write its file fails with the reason
 (`ERR cannot open file: <why>`). A stop whose file could not be written in
 full answers `ERR 500 write-failed: <why> (<path>)` instead of `OK`.
+The recorder is stopped even when its stop answers `ERR 500`: the file is
+left on disk (an AVI is finished as far as it can be, with the frames that
+were written), and a second stop answers `ERR not-recording`. After a stop,
+`status` answers `OK idle`: the stop's reply is the only report of how the
+file ended.
+
+Every exit that cleans up (IPC `quit`, `-E`/`--exit-after`, a first
+SIGTERM/SIGINT, a window close) finishes a recording still running, as a
+stop would; a failure is logged. A second signal ends the process at once
+and leaves the files as they are.
 
 WAV and AVI files have 32-bit sizes, so a recording ends at 4 GB: the file
 stops growing there and is finished complete and playable. Its stop answers
