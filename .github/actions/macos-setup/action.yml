@@ -7,6 +7,10 @@ inputs:
   ccache-key:
     description: One ccache per job kind, so jobs with different flags do not evict each other.
     required: true
+  ccache-max-size:
+    description: Upper size of that ccache; raise it for a job that builds more than one flavour.
+    required: false
+    default: 400M
 runs:
   using: composite
   steps:
@@ -56,7 +60,7 @@ runs:
       uses: hendrikmuhs/ccache-action@v1.2
       with:
         key: ${{ inputs.ccache-key }}
-        max-size: 400M
+        max-size: ${{ inputs.ccache-max-size }}
     - name: Compile through ccache
       shell: bash
       run: echo "CXX=ccache c++" >> "$GITHUB_ENV"
