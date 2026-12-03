@@ -523,6 +523,20 @@ std::uint64_t announce(ScriptedCore& core, std::uint64_t first, int count,
   return frame;
 }
 
+// Announces frames as an unpaced core does, until `done` or 10 s: twenty
+// frames on per event, so the rate is far above 62.5 a second however long
+// a sleep takes on a loaded machine.
+bool unpaced_until(ScriptedCore& core, std::uint64_t& frame,
+                   const std::function<bool()>& done) {
+  auto const deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!done()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    frame = announce(core, frame, 10, 10, 20);
+  }
+  return true;
+}
+
 remote::Options scripted_options(int port) {
   remote::Options o;
   o.port = port;
@@ -546,9 +560,10 @@ TEST(RemoteSessionPacing, TheSubscriptionFollowsThePacing) {
       << session.status().why;
   EXPECT_EQ(session.status().interval, 1u);
 
-  // 200 frames a second: unpaced.
-  std::uint64_t frame = announce(core, 1, 300, 5);
-  ASSERT_TRUE(soon([&] { return session.status().interval == 2; }));
+  // Far more than 50 frames a second: unpaced.
+  std::uint64_t frame = 1;
+  ASSERT_TRUE(unpaced_until(core, frame,
+                            [&] { return session.status().interval == 2; }));
   EXPECT_EQ(core.subscribes().back(), 2u);
 
   // Paced again, as an interval-2 subscription sees it: every 40 ms, two
@@ -561,8 +576,8 @@ TEST(RemoteSessionPacing, TheSubscriptionFollowsThePacing) {
 
   // Degraded again, then the core restarts: the new connection asks for
   // every frame first.
-  announce(core, frame, 300, 5);
-  ASSERT_TRUE(soon([&] { return session.status().interval == 2; }));
+  ASSERT_TRUE(unpaced_until(core, frame,
+                            [&] { return session.status().interval == 2; }));
   int const before = core.connections();
   core.drop_connection = true;
   ASSERT_TRUE(soon([&] {
@@ -583,9 +598,10 @@ TEST(RemoteSessionPacing, AFailedSubscribeIsRetried) {
   remote::Session session;
   session.start(scripted_options(core.port()));
   ASSERT_TRUE(session.wait_link(remote::Link::kConnected, kWaitMs));
-  announce(core, 1, 300, 5);
-  ASSERT_TRUE(soon([&] { return session.status().interval == 2; }))
-      << "the degrade was not asked again after it timed out";
+  std::uint64_t frame = 1;
+  ASSERT_TRUE(unpaced_until(core, frame, [&] {
+    return session.status().interval == 2;
+  })) << "the degrade was not asked again after it timed out";
   std::vector<std::uint32_t> const asked = core.subscribes();
   ASSERT_GE(asked.size(), 3u);
   EXPECT_EQ(asked[0], 1u);
