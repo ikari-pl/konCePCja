@@ -56,6 +56,10 @@ struct CliOption {
 // Every option parseArguments() accepts. Exposed so the docs that copy the
 // option list (AGENTS.md) can be checked against it (beads-5bcr).
 const std::vector<CliOption>& cli_options();
+// The option a long name means: an exact name, or a prefix of exactly one
+// (getopt_long's rule); nullptr when it is unknown or ambiguous. `--c` is
+// ambiguous since --connect joined --cfg_file.
+const CliOption* cli_find_long(std::string_view name);
 
 // Parses argv into `args`; every non-option argument lands in `slot_list`.
 // Exits the process for --help/--version/--list-plugins and on bad usage.

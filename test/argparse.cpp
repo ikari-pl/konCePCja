@@ -323,3 +323,17 @@ TEST(ArgParseConnect, ConfigOverridesAreTheFrontendsOwn) {
   parseArguments(4, const_cast<char**>(argv), slot_list, args);
   EXPECT_EQ(koncpc_connect_conflict(args, slot_list), "");
 }
+
+// --connect made the bare prefix `--c` ambiguous (it meant --cfg_file).
+// Pinned: `--c` is refused, the longer prefixes still resolve.
+TEST(ArgParseConnect, TheBarePrefixDashDashCIsAmbiguous) {
+  EXPECT_EQ(cli_find_long("c"), nullptr);
+  const CliOption* cf = cli_find_long("cf");
+  ASSERT_NE(cf, nullptr);
+  EXPECT_EQ(cf->short_name, 'c');
+  const CliOption* co = cli_find_long("co");
+  ASSERT_NE(co, nullptr);
+  EXPECT_EQ(co->short_name, 'C');
+  ASSERT_NE(cli_find_long("cfg_file"), nullptr);
+  ASSERT_NE(cli_find_long("connect"), nullptr);
+}

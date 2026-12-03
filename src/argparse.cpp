@@ -64,6 +64,8 @@ const OptionSpec* findLong(std::string_view name) {
 
 }  // namespace
 
+const CliOption* cli_find_long(std::string_view name) { return findLong(name); }
+
 const std::vector<CliOption>& cli_options() {
   static const std::vector<CliOption> options(std::begin(kOptions),
                                               std::end(kOptions));

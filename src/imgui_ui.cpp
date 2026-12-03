@@ -681,7 +681,6 @@ void imgui_render_ui() {
   }
 
   // ── Toast notifications ──
-  // ── Toast notifications ──
   {
     ImGuiIO const& io = ImGui::GetIO();
     float const dt = io.DeltaTime;

@@ -25,8 +25,11 @@ frontend's own text IPC (decision D-F):
    only holds if the frame went through the presenter, the video ring and
    the render thread;
 5. a command that needs a local machine is refused, not run on nothing;
+   `remote fullscreen on/off` rebuilds the window and it shows the same
+   frame again;
 6. when the core goes away the frontend stays up and says it is
-   disconnected (decision D-G), and it quits with 0 when told to;
+   disconnected (decision D-G); a fullscreen toggle then still shows the
+   last frame; and it quits with 0 when told to;
 7. the frontend opens none of the files the machine config names: its
    config enables a file serial backend on a file that has content, and an
    IDE image that does not exist; the first is unchanged and the second
@@ -228,6 +231,21 @@ def read_png_rgb(path: Path) -> Tuple[int, int, bytes]:
     return width, height, bytes(out)
 
 
+def expect_window_shows(frontend: 'Frontend', frame: bytes, where: Path,
+                        name: str) -> None:
+    """`screenshot window` (the surface the window's flip uploads) is
+    `frame`: the presenter crops it to its middle 270 rows, an integer 2x
+    into 540, and the example config has no scanlines, so it is exact."""
+    png = where / f'{name}.png'
+    frontend.ok(f'screenshot window {png}')
+    width, height, shown = read_png_rgb(png)
+    assert (width, height) == (768, 540), (name, width, height)
+    for y in range(540):
+        got = shown[y * 2304:(y + 1) * 2304]
+        want = frame[(1 + y // 2) * 2304:(2 + y // 2) * 2304]
+        assert got == want, f'{name}: window row {y} is not frame row {1 + y // 2}'
+
+
 def connect_video(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
     core = Core(core_exe, core_mode)
     frontend = None
@@ -320,14 +338,12 @@ def connect_video(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             # What the window's flip uploads: the presenter crops the frame
             # to its middle 270 rows (an integer 2x into 540) and the
             # example config has no scanlines, so it is exact.
-            win = Path(shot_dir) / 'window.png'
-            frontend.ok(f'screenshot window {win}')
-            width, height, shown_rgb = read_png_rgb(win)
-            assert (width, height) == (768, 540), (width, height)
-            for y in range(540):
-                got = shown_rgb[y * 2304:(y + 1) * 2304]
-                want = frame[(1 + y // 2) * 2304:(2 + y // 2) * 2304]
-                assert got == want, f'window row {y} is not frame row {1 + y // 2}'
+            expect_window_shows(frontend, frame, Path(shot_dir), 'window')
+            # Fullscreen rebuilds the window: the frame is drawn again.
+            assert frontend.ok('remote fullscreen on').endswith('=1')
+            expect_window_shows(frontend, frame, Path(shot_dir), 'full')
+            assert frontend.ok('remote fullscreen off').endswith('=0')
+            expect_window_shows(frontend, frame, Path(shot_dir), 'back')
             state = frontend.status(frontend.ok('remote'))
             assert int(state['shown']) >= 20, (
                 f'the frontend showed {state["shown"]} frames of '
@@ -344,6 +360,11 @@ def connect_video(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             f'remote wait disconnected {WAIT_MS}'))
         assert gone['link'] == 'disconnected', gone
         assert frontend.proc.poll() is None, 'the frontend exited with it'
+        # The window is rebuilt while the core is away: the last frame is
+        # drawn again, not a black window waiting for a core.
+        frontend.ok('remote fullscreen toggle')
+        expect_window_shows(frontend, frame, Path(shot_dir), 'away')
+        frontend.ok('remote fullscreen toggle')
         code = frontend.quit()
         assert code == 0, f'the frontend exited with {code}'
 

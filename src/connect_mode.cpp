@@ -56,6 +56,17 @@ constexpr int kIpcWaitMs = 8000;
 std::mutex g_present_mutex;
 HostPresenter g_presenter;
 
+// g_present_mutex held.
+void present_locked(const std::uint8_t* rgb24) {
+  if (back_surface == nullptr) return;
+  PresentParams params;
+  params.scanlines = CPC.scr_scanlines != 0;
+  params.scanline_intensity = CPC.scr_oglscanlines;
+  host_present_frame(g_presenter, rgb24, back_surface, params);
+  back_surface = video_ring_publish();
+  g_frame_signal.signal_ready(false);
+}
+
 void present_to_window(const std::uint8_t* rgb24, int width, int height) {
   if (width != kHostFrameWidth || height != kHostFrameHeight) {
     static bool said = false;
@@ -68,14 +79,16 @@ void present_to_window(const std::uint8_t* rgb24, int width, int height) {
     return;
   }
   std::scoped_lock const lock(g_present_mutex);
-  if (back_surface == nullptr) return;
-  PresentParams params;
-  params.scanlines = CPC.scr_scanlines != 0;
-  params.scanline_intensity = CPC.scr_oglscanlines;
-  host_present_frame(g_presenter, rgb24, back_surface, params);
-  back_surface = video_ring_publish();
-  g_frame_signal.signal_ready(false);
+  present_locked(rgb24);
 }
+
+// IPC `remote fullscreen`: the main loop applies the request and counts it
+// done (the IPC thread waits for the count to move).
+constexpr int kNoFullscreenRequest = -1;
+constexpr int kFullscreenToggle = 2;  // 0 = fullscreen, 1 = windowed
+std::atomic<int> g_fullscreen_request{kNoFullscreenRequest};
+std::atomic<std::uint64_t> g_fullscreen_done{0};
+std::atomic<bool> g_fullscreen_now{false};  // as the main loop last saw it
 #endif
 
 std::string status_line(const remote::Status& s) {
@@ -158,6 +171,29 @@ std::string remote_command(const std::vector<std::string>& parts) {
     return "OK " + status_line(seen) + "\n";
   }
 #ifdef KONCPC_SDL
+  if (parts[1] == "fullscreen") {
+    // The window's own: fullscreen on, off, or the other way (default).
+    int request = kFullscreenToggle;
+    if (parts.size() >= 3 && parts[2] == "on") {
+      request = 0;
+    } else if (parts.size() >= 3 && parts[2] == "off") {
+      request = 1;
+    } else if (parts.size() >= 3 && parts[2] != "toggle") {
+      return "ERR 400 usage: remote fullscreen [on|off|toggle]\n";
+    }
+    std::uint64_t const before = g_fullscreen_done.load();
+    g_fullscreen_request.store(request);
+    auto const deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    while (g_fullscreen_done.load() == before) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return "ERR 504 timeout\n";
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return std::string("OK fullscreen=") +
+           (g_fullscreen_now.load() ? "1" : "0") + "\n";
+  }
   if (parts[1] == "key" && parts.size() == 3) {
     // A host key pressed and released in this window, as if typed: the
     // window's own key handling runs (the keymap, then the action), so a
@@ -178,8 +214,8 @@ std::string remote_command(const std::vector<std::string>& parts) {
     return "OK\n";
   }
 #endif
-  return "ERR 400 usage: remote [take | key <name> | wait "
-         "(connected|disconnected) [ms]]\n";
+  return "ERR 400 usage: remote [take | key <name> | fullscreen "
+         "[on|off|toggle] | wait (connected|disconnected) [ms]]\n";
 }
 
 }  // namespace
@@ -246,7 +282,8 @@ std::optional<std::string> koncpc_connect_ipc(
         "OK --connect frontend of the core on port " +
         std::to_string(koncpc_connect_port()) +
         ": ping, version, gui, quit [code], pause, run, hash frame, "
-        "screenshot [path | window path], remote [take | key <name> | wait "
+        "screenshot [path | window path], remote [take | key <name> | "
+        "fullscreen [on|off|toggle] | wait "
         "(connected|disconnected) "
         "[ms]]. Everything else acts on a machine: ask the core.\n");
   }
@@ -350,6 +387,7 @@ namespace {
 // surfaces would keep (host_present.h), so it starts again.
 void toggle_fullscreen() {
   bool failed = false;
+  bool windowless = false;
   {
     std::scoped_lock const lock(g_present_mutex);
     std::optional<bool> fullscreen_now;
@@ -361,19 +399,31 @@ void toggle_fullscreen() {
     CPC.scr_window =
         koncpc_fullscreen_toggle_target(-1, CPC.scr_window, fullscreen_now);
     failed = video_init() != 0;
+    // video_init() falls back to the headless plugin when no window opens.
+    windowless = g_headless;
     g_presenter.reset();
+    // The new surface is empty: show the last frame again from here, so it
+    // does not wait for the session (which serves nothing while the core is
+    // away). The copy goes when this returns, so the presenter forgets it.
+    std::vector<std::uint8_t> rgb;
+    std::uint64_t seq = 0;
+    bool paused = false;
+    if (!failed && !windowless && session().copy_shown(rgb, seq, paused) &&
+        rgb.size() ==
+            static_cast<std::size_t>(kHostFrameWidth) * kHostFrameHeight * 3) {
+      present_locked(rgb.data());
+      g_presenter.reset();
+    }
   }
   // Outside the lock: the teardown stops the session thread, which may be
   // waiting on it.
-  if (failed) {
-    fprintf(stderr, "video_init() failed. Aborting.\n");
+  if (failed || windowless) {
+    fprintf(stderr, "ERROR: --connect needs a window, and none opened.\n");
     cleanExit(-1, false);
   }
 #ifdef __APPLE__
   koncpc_setup_macos_menu();
 #endif
-  // The new surface is empty: show the frame again, paused core or not.
-  session().post(remote::Command::kShowAgain);
 }
 
 void handle_event(const SDL_Event& event) {
@@ -464,6 +514,16 @@ void koncpc_connect_main_loop() {
       handle_event(event);
     }
     render();
+    int const ipc_request = g_fullscreen_request.exchange(kNoFullscreenRequest);
+    if (ipc_request != kNoFullscreenRequest) {
+      bool const fullscreen_now =
+          mainSDLWindow != nullptr &&
+          (SDL_GetWindowFlags(mainSDLWindow) & SDL_WINDOW_FULLSCREEN) != 0;
+      // scr_window values: 0 = fullscreen, 1 = windowed.
+      int target = ipc_request;
+      if (ipc_request == kFullscreenToggle) target = fullscreen_now ? 1 : 0;
+      imgui_state.fullscreen_request = target;
+    }
     if (imgui_state.fullscreen_request != -1) {
       int const requested = imgui_state.fullscreen_request;
       imgui_state.fullscreen_request = -1;
@@ -474,6 +534,12 @@ void koncpc_connect_main_loop() {
       }
       CPC.scr_window = actual;
       if (actual != requested) toggle_fullscreen();
+    }
+    if (ipc_request != kNoFullscreenRequest) {
+      g_fullscreen_now.store(
+          mainSDLWindow != nullptr &&
+          (SDL_GetWindowFlags(mainSDLWindow) & SDL_WINDOW_FULLSCREEN) != 0);
+      g_fullscreen_done.fetch_add(1);
     }
   }
 }

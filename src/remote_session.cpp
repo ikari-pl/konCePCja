@@ -4,6 +4,8 @@
 #include <chrono>
 #include <utility>
 
+#include "log.h"
+
 namespace remote {
 
 namespace {
@@ -41,8 +43,6 @@ const char* command_name(Command command) {
       return "CONTROL";
     case Command::kKeysRelease:
       return "KEYS_RELEASE";
-    case Command::kShowAgain:
-      return "show";
   }
   return "?";
 }
@@ -51,7 +51,8 @@ const char* command_name(Command command) {
 std::string ended_why(kcpc::Status status) {
   switch (status) {
     case kcpc::Status::kOk:
-      return "the core closed the connection";
+      return "the connection to the core ended (closed, or it stopped "
+             "answering)";
     case kcpc::Status::kShuttingDown:
       return "the core shut down";
     case kcpc::Status::kTooManyClients:
@@ -198,7 +199,9 @@ std::uint64_t Session::run_events() const {
   return run_events_;
 }
 
-void Session::apply_paused_locked(bool paused, std::uint64_t asked_at) {
+void Session::apply_run_state_reply(bool paused, std::uint64_t asked_at) {
+  if (options_.after_run_state_reply) options_.after_run_state_reply();
+  std::scoped_lock const lock(mutex_);
   // A run-state event that arrived after the request was sent is newer than
   // the reply: the reply's word would undo it.
   if (run_events_ == asked_at) status_.paused = paused;
@@ -241,6 +244,8 @@ bool Session::connect_once(std::string& why) {
   // an observer, and the user may take control (decision D-H).
   o.role = kcpc::Role::kController;
   o.call_timeout_ms = options_.call_timeout_ms;
+  o.keepalive_ms = options_.keepalive_ms;
+  o.keepalive_timeout_ms = options_.keepalive_timeout_ms;
   o.on_event = [this](const kcpc::ClientEvent& e) { on_event(e); };
   kcpc::Result r;
   if (!client_.connect(options_.port, o, r)) {
@@ -250,6 +255,7 @@ bool Session::connect_once(std::string& why) {
   pacing_.reset();
   subscribed_interval_ = 0;
   asked_interval_ = 1;
+  next_subscribe_ns_ = 0;
   kcpc::Subscription accepted;
   r = client_.subscribe({kcpc::kEventClassRun | kcpc::kEventClassFrame, 1},
                         accepted);
@@ -265,50 +271,99 @@ bool Session::connect_once(std::string& why) {
     why = "RUN_STATE: " + r.message;
     return false;
   }
-  if (options_.after_run_state_reply) options_.after_run_state_reply();
+  apply_run_state_reply(run_state.stamp.paused, asked_at);
 
-  // The ring: a core without one (none published, or another transport)
-  // still runs and pauses from here; it just shows nothing.
+  // The ring: a core without one (none published yet, or another transport)
+  // still runs and pauses from here; retry_ring() looks again while
+  // connected.
   std::string ring_why;
-  kcpc::FbInfo fb;
-  r = client_.fb_info(fb);
-  if (!r.ok()) {
-    ring_why = "FB_INFO: " + r.message;
-  } else if (fb.transport != kcpc::kFbTransportShm) {
-    ring_why = "the core publishes no frame ring";
-  } else {
-    for (int i = 0; i < kRingOpenAttempts; ++i) {
-      if (ring_.open(fb.shm_name, ring_why)) break;
-      if (ring_.failure() != kcpc::FbOpenFailure::kNotYet ||
-          !wait_or_stop(kRingOpenRetryMs)) {
-        break;
-      }
-    }
-    if (ring_.is_open() &&
-        (ring_.width() == 0 || ring_.height() == 0 ||
-         ring_.stride() != ring_.width() * 3 ||
-         ring_.frame_bytes() !=
-             static_cast<std::size_t>(ring_.stride()) * ring_.height())) {
-      ring_why = "the frame ring is not packed RGB24";
-      ring_.close();
-    }
-  }
-
+  bool const ring = open_ring(kRingOpenAttempts, ring_why);
   {
     std::scoped_lock const lock(mutex_);
     status_.link = Link::kConnected;
     status_.client_id = client_.client_id();
-    apply_paused_locked(run_state.stamp.paused, asked_at);
-    status_.ring = ring_.is_open();
+    status_.ring = ring;
     status_.core_pid = client_.hello().pid;
     status_.server_version = client_.hello().server_version;
     status_.interval = subscribed_interval_;
     status_.failures = 0;
-    status_.why = ring_.is_open() ? std::string() : ring_why;
+    status_.why = ring ? std::string() : ring_why;
   }
+  LOG_INFO("--connect: connected to the core on port "
+           << options_.port << ", pid " << client_.hello().pid << ", "
+           << client_.hello().server_version << ", client "
+           << client_.client_id());
+  ring_why_.clear();
+  if (!ring) ring_down(ring_why);
+  next_ring_try_ns_ =
+      now_ns() + (std::int64_t{options_.ring_retry_ms} * 1'000'000);
   cv_.notify_all();
   show_latest(/*force=*/true);
   return true;
+}
+
+bool Session::open_ring(int attempts, std::string& why) {
+  ring_.close();
+  kcpc::FbInfo fb;
+  kcpc::Result const r = client_.fb_info(fb);
+  if (!r.ok()) {
+    why = "FB_INFO: " + r.message;
+    return false;
+  }
+  if (fb.transport != kcpc::kFbTransportShm) {
+    why = "the core publishes no frame ring (yet)";
+    return false;
+  }
+  for (int i = 0; i < attempts; ++i) {
+    if (ring_.open(fb.shm_name, why)) break;
+    if (ring_.failure() != kcpc::FbOpenFailure::kNotYet || i + 1 == attempts ||
+        !wait_or_stop(kRingOpenRetryMs)) {
+      return false;
+    }
+  }
+  if (!ring_.is_open()) return false;
+  if (ring_.width() == 0 || ring_.height() == 0 ||
+      ring_.stride() != ring_.width() * 3 ||
+      ring_.frame_bytes() !=
+          static_cast<std::size_t>(ring_.stride()) * ring_.height()) {
+    why = "the frame ring is not packed RGB24";
+    ring_.close();
+    return false;
+  }
+  return true;
+}
+
+void Session::retry_ring() {
+  if (ring_.is_open()) return;
+  std::int64_t const now = now_ns();
+  if (now < next_ring_try_ns_) return;
+  next_ring_try_ns_ = now + (std::int64_t{options_.ring_retry_ms} * 1'000'000);
+  std::string why;
+  if (!open_ring(1, why)) {
+    ring_down(why);
+    return;
+  }
+  LOG_INFO("--connect: the core's frame ring is open");
+  ring_why_.clear();
+  {
+    std::scoped_lock const lock(mutex_);
+    status_.ring = true;
+    status_.why.clear();
+  }
+  cv_.notify_all();
+  show_latest(/*force=*/true);
+}
+
+void Session::ring_down(const std::string& why) {
+  {
+    std::scoped_lock const lock(mutex_);
+    status_.ring = false;
+    status_.why = why;
+  }
+  if (why != ring_why_) {
+    LOG_WARNING("--connect: no frame from the core: " << why);
+    ring_why_ = why;
+  }
 }
 
 void Session::serve(std::string& why) {
@@ -351,11 +406,19 @@ void Session::serve(std::string& why) {
       pacing_.shown(now_ns() - t0);
     }
     // Asked once per change of the pacing's mind: a core that refuses (or
-    // rounds) an interval is not asked again on every pass.
-    if (pacing_.interval() != asked_interval_ && client_.connected()) {
-      asked_interval_ = pacing_.interval();
-      subscribe_interval(asked_interval_);
+    // rounds) an interval is not asked again; one that failed to answer is,
+    // after subscribe_retry_ms.
+    std::uint32_t const wanted = pacing_.interval();
+    if (wanted != asked_interval_ && client_.connected() &&
+        now_ns() >= next_subscribe_ns_) {
+      if (subscribe_interval(wanted) == Subscribed::kFailed) {
+        next_subscribe_ns_ =
+            now_ns() + (std::int64_t{options_.subscribe_retry_ms} * 1'000'000);
+      } else {
+        asked_interval_ = wanted;
+      }
     }
+    if (client_.connected()) retry_ring();
     if (!client_.connected()) {
       why = ended_why(client_.close_status());
       return;
@@ -363,14 +426,18 @@ void Session::serve(std::string& why) {
   }
 }
 
-void Session::subscribe_interval(std::uint32_t interval) {
+Session::Subscribed Session::subscribe_interval(std::uint32_t interval) {
   kcpc::Subscription accepted;
   kcpc::Result const r = client_.subscribe(
       {kcpc::kEventClassRun | kcpc::kEventClassFrame, interval}, accepted);
-  if (!r.ok()) return;  // tried again after the next frame
+  if (r.outcome == kcpc::Outcome::kReplied && !r.ok()) {
+    return Subscribed::kRefused;
+  }
+  if (!r.ok()) return Subscribed::kFailed;
   subscribed_interval_ = accepted.frame_interval;
   std::scoped_lock const lock(mutex_);
   status_.interval = subscribed_interval_;
+  return Subscribed::kOk;
 }
 
 void Session::run_job(Job& job) {
@@ -391,7 +458,7 @@ void Session::run_job(Job& job) {
     job.copy_status = kcpc::Status::kBusy;
     return;
   }
-  if (options_.after_run_state_reply) options_.after_run_state_reply();
+  apply_run_state_reply(run_state.stamp.paused, asked_at);
   // The frame as of now, whole: a read the producer lapped is tried again,
   // and one that never comes whole is no copy (never the frame before it).
   bool fresh = false;
@@ -399,7 +466,6 @@ void Session::run_job(Job& job) {
     fresh = show_latest(/*force=*/true);
   }
   std::scoped_lock const lock(mutex_);
-  apply_paused_locked(run_state.stamp.paused, asked_at);
   if (!fresh || !have_shown_) {
     job.copy_status = kcpc::Status::kBusy;
     return;
@@ -424,11 +490,11 @@ kcpc::Result Session::run_command(Command command) {
       return run_command(paused ? Command::kRun : Command::kPause);
     case Command::kPause:
       r = client_.pause(stamp);
-      if (options_.after_run_state_reply) options_.after_run_state_reply();
+      if (r.ok()) apply_run_state_reply(stamp.paused, asked_at);
       break;
     case Command::kRun:
       r = client_.run(stamp);
-      if (options_.after_run_state_reply) options_.after_run_state_reply();
+      if (r.ok()) apply_run_state_reply(stamp.paused, asked_at);
       break;
     case Command::kTakeControl: {
       kcpc::ControlReply reply;
@@ -444,16 +510,8 @@ kcpc::Result Session::run_command(Command command) {
       }
       r = client_.keys_release();
       break;
-    case Command::kShowAgain:
-      show_again();
-      r.outcome = kcpc::Outcome::kReplied;
-      r.status = kcpc::Status::kOk;
-      return r;
   }
   std::scoped_lock const lock(mutex_);
-  if (r.ok() && (command == Command::kPause || command == Command::kRun)) {
-    apply_paused_locked(stamp.paused, asked_at);
-  }
   if (!r.ok()) {
     status_.why = std::string(command_name(command)) + ": " +
                   (r.message.empty() ? "refused" : r.message);
@@ -469,9 +527,7 @@ bool Session::show_latest(bool force) {
   kcpc::FbReadStatus const read = ring_.read_latest(scratch_, seq);
   if (read == kcpc::FbReadStatus::kBadHeader) {
     ring_.close();
-    std::scoped_lock const lock(mutex_);
-    status_.ring = false;
-    status_.why = "the frame ring no longer reads as one";
+    ring_down("the frame ring no longer reads as one");
     return false;
   }
   if (read != kcpc::FbReadStatus::kOk) return false;  // nothing yet, or lapped
@@ -493,17 +549,6 @@ bool Session::show_latest(bool force) {
   return true;
 }
 
-void Session::show_again() {
-  bool have = false;
-  {
-    std::scoped_lock const lock(mutex_);
-    have = have_shown_;
-  }
-  if (have && options_.sink) {
-    options_.sink(shown_.data(), shown_width_, shown_height_);
-  }
-}
-
 void Session::finish_jobs(const kcpc::Result& why) {
   std::deque<std::shared_ptr<Job>> jobs;
   {
@@ -519,8 +564,10 @@ void Session::finish_jobs(const kcpc::Result& why) {
 }
 
 void Session::set_down(const std::string& why) {
+  bool was_connected = false;
   {
     std::scoped_lock const lock(mutex_);
+    was_connected = status_.link == Link::kConnected;
     status_.link = Link::kDisconnected;
     status_.client_id = 0;
     status_.ring = false;
@@ -528,6 +575,11 @@ void Session::set_down(const std::string& why) {
     status_.why = why;
     frame_pending_ = false;
     stop_pending_ = false;
+  }
+  // Every connection lost is logged; failed attempts once, not every retry.
+  if (was_connected || backoff_.failures() == 1) {
+    LOG_INFO("--connect: disconnected from the core on port " << options_.port
+                                                              << ": " << why);
   }
   kcpc::Result down = not_connected();
   down.message = why;
@@ -548,11 +600,11 @@ void Session::on_event(const kcpc::ClientEvent& event) {
       case kcpc::Opcode::kEvtStopped:
         status_.paused = true;
         stop_pending_ = true;
-        ++run_events_;
+        status_.run_events = ++run_events_;
         break;
       case kcpc::Opcode::kEvtResumed:
         status_.paused = false;
-        ++run_events_;
+        status_.run_events = ++run_events_;
         break;
       case kcpc::Opcode::kEvtOverrun:
         // Events were lost: show the latest frame whatever came of them.
