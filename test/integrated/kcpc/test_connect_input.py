@@ -36,6 +36,7 @@ Usage: test_connect_input.py [--ui-free-core PATH] [--repeat N]
 """
 
 import os
+import socket
 import sys
 import time
 import traceback
@@ -47,8 +48,10 @@ import kcpc_client as kc  # noqa: E402
 from test_connect_video import Frontend  # noqa: E402
 from test_exit_criterion import Core, ROOT  # noqa: E402
 
-# Frames from power-on to "Ready", with room to spare.
-BOOT_FRAMES = 200
+# Frames the firmware is given at the prompt before the first key: right
+# after "Ready" its keyboard handler can still eat a key.
+SETTLE_FRAMES = 50
+BOOT_S = 30.0
 WAIT_MS = 30000
 # Frames the core runs while a key is held, and after it is let go: the
 # firmware scans once a frame and debounces over two.
@@ -141,6 +144,26 @@ POKE_KEYS = {
 }
 
 
+def wait_ready(core: Core) -> None:
+    """The core's telnet console (which keeps what the CPC printed until a
+    client reads it) says "Ready": the BASIC prompt is up."""
+    seen = b''
+    deadline = time.monotonic() + BOOT_S
+    with socket.create_connection(('127.0.0.1', core.ports['telnet']),
+                                  timeout=5.0) as sock:
+        sock.settimeout(0.5)
+        while b'Ready' not in seen:
+            assert time.monotonic() < deadline, (
+                f'the core never reached the BASIC prompt in {BOOT_S:.0f} s; '
+                f'its console said {seen[-200:]!r}')
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                continue
+            assert chunk, f'the telnet console closed: {seen[-200:]!r}'
+            seen += chunk
+
+
 def connect_input(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
     core = Core(core_exe, core_mode)
     frontend: Optional[Frontend] = None
@@ -157,9 +180,21 @@ def connect_input(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             assert state['role'] == 'controller', state
             controller = int(state['client'])
 
-            # The core boots to "Ready" and stops at a frame boundary.
-            rig.frames(BOOT_FRAMES)
+            # The core boots to "Ready", settles, and stops at a frame
+            # boundary.
+            wait_ready(core)
+            rig.frames(SETTLE_FRAMES)
             assert rig.state() == ALL_UP, rig.state().hex()
+
+            # 0. What the frontend refuses outright.
+            for bad, want in [('remote keydown NoSuchKey', 'ERR 400 unknown-key'),
+                              ('remote keydown a hyper',
+                               'ERR 400 unknown-modifier'),
+                              ('remote joy 2 up down', 'ERR 400 usage'),
+                              ('remote joy 0 sideways down', 'ERR 400 usage'),
+                              ('remote joy 0 up maybe', 'ERR 400 usage')]:
+                reply = frontend.ipc(bad)
+                assert reply.startswith(want), (bad, reply)
 
             # 1. A held key is down on the core; a shifted one holds SHIFT.
             rig.key('a', {KEY_A})
@@ -177,10 +212,14 @@ def connect_input(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
                 f'BASIC did not run the typed POKE: &4000 = '
                 f'{rig.mem(0x4000)}')
 
-            # 3. Text, as paste and the virtual keyboard type it.
-            frontend.ok('remote type poke 16385,77\\n')
+            # 3. Text, as paste and the virtual keyboard type it: the rest of
+            # the line verbatim, leading and repeated spaces included.
+            frontend.ok('remote type poke 16385,77:poke 16386,len("  y  ")'
+                        '\\n')
             assert core.ipc('run').startswith('OK')
             until('the typed text to run', lambda: rig.mem(0x4001) == 77)
+            assert rig.mem(0x4002) == 5, (
+                f'the typed string lost its spaces: len = {rig.mem(0x4002)}')
             assert core.ipc('pause').startswith('OK')
             until('the core to stop', rig.paused)
 
@@ -205,10 +244,21 @@ def connect_input(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             assert core.ipc('pause').startswith('OK')
             until('the core to stop', rig.paused)
 
-            # 5. Joystick 0 up: a gamepad's path, then cursor up.
-            frontend.ok('remote joy 0 up down')
+            # 5. Joystick 0 up: a gamepad's path, then cursor up. A stick
+            # held past its threshold repeats the press on every axis event;
+            # the core is sent it once.
+            sent = int(rig.status()['input_sent'])
+            for _ in range(20):
+                frontend.ok('remote joy 0 up down')
             rig.wait_lines({JOY0_UP}, 'joystick up')
+            frontend.ok('remote joy 0 down up')   # not held: a no-op
             frontend.ok('remote joy 0 up up')
+            rig.wait_lines(set(), 'joystick released')
+            until('the session to count the release',
+                  lambda: int(rig.status()['input_sent']) >= sent + 2)
+            assert int(rig.status()['input_sent']) == sent + 2, (
+                f"the held stick sent {int(rig.status()['input_sent']) - sent}"
+                f' requests, not a press and a release')
             rig.wait_lines(set(), 'joystick released')
             rig.key('Up', {JOY0_UP})
 
@@ -229,11 +279,15 @@ def connect_input(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             until('the frontend to observe',
                   lambda: rig.status()['role'] == 'observer')
             dropped = int(rig.status()['input_dropped'])
-            frontend.ok('remote keydown a')
-            until('the observer to drop the key',
-                  lambda: int(rig.status()['input_dropped']) > dropped)
+            for refused in ['remote keydown a', 'remote joy 0 up down',
+                            'remote focus lost', 'remote type run\\n']:
+                reply = frontend.ipc(refused)
+                assert reply.startswith('ERR 409 not-controller'), (
+                    refused, reply)
+            state = rig.status()
+            assert int(state['input_dropped']) > dropped, state
+            assert state['last_drop'] == 'observer', state
             assert rig.state() == ALL_UP, 'an observer\'s key reached the core'
-            frontend.ok('remote keyup a')
             frontend.ok('remote take')
             until('the frontend to control',
                   lambda: rig.status()['role'] == 'controller')

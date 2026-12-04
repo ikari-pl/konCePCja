@@ -191,11 +191,12 @@ class Server::Connection {
     // A controller that goes leaves control free, and at once: not after the
     // time it takes to deliver its last frame.
     if (client_id_ != 0) {
-      std::scoped_lock const control_lock(owner_.control_mutex_);
+      auto const control_lock = owner_.lock_control(client_id_);
       if (give_up_control()) {
         LOG_INFO("KCPC: control is free: client " << client_id_
                                                   << " is leaving");
         owner_.release_held(client_id_);
+        hook(ControlStep::kLeft);
         control_changed(0, client_id_, kControlLeft);
       }
     }
@@ -742,7 +743,12 @@ class Server::Connection {
       respond_error(header, status, machine_refusal(status));
       return;
     }
+    // The controller is read and the reply queued under the control lock,
+    // so a change of control is announced either before the reply (and the
+    // reply names the new controller) or after it.
+    auto const control_lock = owner_.lock_control(client_id_);
     state.controller = controller_.load(std::memory_order_acquire);
+    hook(ControlStep::kRead);
     Writer w;
     write_status(w, Status::kOk);
     write_run_state(w, state);
@@ -1529,14 +1535,23 @@ class Server::Connection {
     return std::chrono::milliseconds(config_.controller_idle_timeout_ms);
   }
 
+  void hook(ControlStep step) const {
+    if (config_.control_hook) config_.control_hook(step, client_id_);
+  }
+
   // Takes control if nobody has it. True when this client now holds it.
   bool take_free_control(std::uint32_t request) {
-    std::scoped_lock const control_lock(owner_.control_mutex_);
+    auto const control_lock = owner_.lock_control(client_id_);
+    return take_free_control_locked(request);
+  }
+
+  // The same, with control_mutex_ held.
+  bool take_free_control_locked(std::uint32_t request) {
     std::uint32_t holder = 0;
     if (controller_.compare_exchange_strong(holder, client_id_,
                                             std::memory_order_acq_rel)) {
       LOG_INFO("KCPC: client " << client_id_ << " has control");
-      if (config_.control_taken_hook) config_.control_taken_hook(client_id_);
+      hook(ControlStep::kTaken);
       control_changed(client_id_, 0, kControlAcquired, request);
       return true;
     }
@@ -1573,19 +1588,19 @@ class Server::Connection {
       respond_error(header, Status::kBadPayload, "CONTROL payload too short");
       return;
     }
+    // Held to the reply: it is ordered with the events of every change.
+    auto const control_lock = owner_.lock_control(client_id_);
     if (request.action == kControlRelease) {
-      std::scoped_lock const control_lock(owner_.control_mutex_);
       if (give_up_control()) {
         LOG_INFO("KCPC: client " << client_id_ << " released control");
         owner_.release_held(client_id_);
         control_changed(0, client_id_, kControlReleased, header.id);
       }
     } else if (request.action == kControlAcquire) {
-      if (!take_free_control(header.id) &&
+      if (!take_free_control_locked(header.id) &&
           (request.flags & kControlFlagForce) != 0) {
         // Takeover: the newest request wins. The previous controller stays
         // connected as an observer, and learns it from the event.
-        std::scoped_lock const control_lock(owner_.control_mutex_);
         std::uint32_t const previous =
             controller_.exchange(client_id_, std::memory_order_acq_rel);
         LOG_INFO("KCPC: client " << client_id_ << " took control from client "
@@ -1602,6 +1617,7 @@ class Server::Connection {
     }
     ControlReply reply;
     reply.controller = controller_.load(std::memory_order_acquire);
+    hook(ControlStep::kRead);
     reply.role =
         reply.controller == client_id_ ? Role::kController : Role::kObserver;
     Writer w;
@@ -2109,6 +2125,16 @@ void Server::release_held_locked() {
   held_buttons_ = 0;
   held_trigger_ = false;
   held_owner_ = 0;
+}
+
+std::unique_lock<std::mutex> Server::lock_control(std::uint32_t client) {
+  std::unique_lock<std::mutex> lock(control_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    if (config_.control_hook)
+      config_.control_hook(ControlStep::kContended, client);
+    lock.lock();
+  }
+  return lock;
 }
 
 void Server::post(const Event& event) {

@@ -96,11 +96,11 @@ TEST(RemoteInput, AnUnmappedKeySendsNothing) {
 
 TEST(RemoteInput, LegacyTextBecomesTokens) {
   int skipped = -1;
-  std::string const legacy = std::string("run\"a") + '\a' +
-                             static_cast<char>(CPC_RETURN) + "~x" + '\a' +
-                             static_cast<char>(CPC_F1);
+  std::string const autocmd = std::string("run\"a") + '\a' +
+                              static_cast<char>(CPC_RETURN) + "~x" + '\a' +
+                              static_cast<char>(CPC_F1);
   std::vector<std::string> const text =
-      remote::legacy_to_text(legacy, 1024, skipped);
+      remote::autocmd_to_text(autocmd, 1024, skipped);
   ASSERT_EQ(text.size(), 1u);
   EXPECT_EQ(text[0], "run\"a~ENTER~x~F1~");
   EXPECT_EQ(skipped, 0);
@@ -108,26 +108,26 @@ TEST(RemoteInput, LegacyTextBecomesTokens) {
 
 TEST(RemoteInput, WhatTextCannotSayIsCounted) {
   int skipped = -1;
-  std::string const legacy = std::string("a") + '\a' +
-                             static_cast<char>(CPC_CTRL_a) + '\f' +
-                             static_cast<char>(KONCPC_EXIT & 0xFF) + "b";
+  std::string const autocmd = std::string("a") + '\a' +
+                              static_cast<char>(CPC_CTRL_a) + '\f' +
+                              static_cast<char>(KONCPC_EXIT & 0xFF) + "b";
   std::vector<std::string> const text =
-      remote::legacy_to_text(legacy, 1024, skipped);
+      remote::autocmd_to_text(autocmd, 1024, skipped);
   ASSERT_EQ(text.size(), 1u);
   EXPECT_EQ(text[0], "ab");
   EXPECT_EQ(skipped, 2);
 }
 
 TEST(RemoteInput, LongTextIsSplitBetweenTokens) {
-  std::string legacy;
+  std::string autocmd;
   for (int i = 0; i < 300; ++i) {
-    legacy += "ab";
-    legacy += '\a';
-    legacy += static_cast<char>(CPC_RETURN);
+    autocmd += "ab";
+    autocmd += '\a';
+    autocmd += static_cast<char>(CPC_RETURN);
   }
   int skipped = -1;
   std::vector<std::string> const chunks =
-      remote::legacy_to_text(legacy, 64, skipped);
+      remote::autocmd_to_text(autocmd, 64, skipped);
   ASSERT_GT(chunks.size(), 1u);
   std::string joined;
   for (const std::string& chunk : chunks) {
@@ -138,23 +138,23 @@ TEST(RemoteInput, LongTextIsSplitBetweenTokens) {
     joined += chunk;
   }
   int again = -1;
-  EXPECT_EQ(joined, remote::legacy_to_text(legacy, 1 << 20, again)[0]);
+  EXPECT_EQ(joined, remote::autocmd_to_text(autocmd, 1 << 20, again)[0]);
 }
 
 // The core types TEXT with AutoTypeQueue::enqueue(); the local machine types
 // the same paste with enqueue_legacy(). The keys they press, in order, are
 // the same.
 TEST(RemoteInput, TheCoreTypesWhatTheLocalQueueWouldType) {
-  std::string const legacy =
+  std::string const autocmd =
       std::string(
           "10 PRINT \"Hi, there!\" ; 3*4+(5/2)-[x]{y}<>?@#$%^&|\\'`_\n") +
       '\a' + static_cast<char>(CPC_CUR_UP) + '\a' +
       static_cast<char>(CPC_COPY) + "~" + '\a' + static_cast<char>(CPC_ESC);
   AutoTypeQueue local;
-  local.enqueue_legacy(legacy);
+  local.enqueue_legacy(autocmd);
   int skipped = -1;
   std::vector<std::string> const text =
-      remote::legacy_to_text(legacy, 1024, skipped);
+      remote::autocmd_to_text(autocmd, 1024, skipped);
   ASSERT_EQ(text.size(), 1u);
   EXPECT_EQ(skipped, 0);
   AutoTypeQueue core;

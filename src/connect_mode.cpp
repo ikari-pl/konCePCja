@@ -129,13 +129,14 @@ std::string status_line(const remote::Status& s) {
       buf, sizeof(buf),
       "link=%s port=%d client=%u controller=%u role=%s paused=%d ring=%d "
       "shown=%llu seq=%llu interval=%u failures=%d pid=%u input_sent=%llu "
-      "input_dropped=%llu",
+      "input_dropped=%llu last_drop=%s",
       remote::link_name(s.link), s.port, s.client_id, s.controller,
       s.is_controller() ? "controller" : "observer", s.paused ? 1 : 0,
       s.ring ? 1 : 0, static_cast<unsigned long long>(s.shown),
       static_cast<unsigned long long>(s.seq), s.interval, s.failures,
       s.core_pid, static_cast<unsigned long long>(s.input_sent),
-      static_cast<unsigned long long>(s.input_dropped));
+      static_cast<unsigned long long>(s.input_dropped),
+      remote::drop_reason_name(s.last_drop));
   std::string line = buf;
   if (!s.why.empty()) line += " why=" + s.why;
   return line;
@@ -175,7 +176,47 @@ std::string frame_copy_reply(std::vector<std::uint8_t>& rgb, std::uint64_t& seq,
   }
 }
 
-std::string remote_command(const std::vector<std::string>& parts) {
+// Input the text IPC hands to the window is refused up front when it could
+// not be sent: the same answers as `pause` and `run`. Empty when it may go.
+std::string input_refusal() {
+  remote::Status const st = session().status();
+  if (st.link != remote::Link::kConnected) {
+    return "ERR 503 not-connected input is not sent while the link is down\n";
+  }
+  if (!st.is_controller()) {
+    return "ERR 409 not-controller another client holds control (remote "
+           "take)\n";
+  }
+  return {};
+}
+
+std::string queued_reply(remote::InputQueued queued) {
+  switch (queued) {
+    case remote::InputQueued::kQueued:
+      return "OK\n";
+    case remote::InputQueued::kObserver:
+      return "ERR 409 not-controller another client holds control (remote "
+             "take)\n";
+    case remote::InputQueued::kNotConnected:
+      return "ERR 503 not-connected input is not sent while the link is "
+             "down\n";
+    case remote::InputQueued::kFull:
+      return "ERR 503 busy the input queue is full\n";
+  }
+  return "ERR 500\n";
+}
+
+// `remote type`'s text: the rest of the line after "type " verbatim, spaces
+// included, as the core's own `input type` takes it.
+std::string raw_type_text(const std::string& line) {
+  std::size_t pos = line.find("remote");
+  pos = pos == std::string::npos ? pos : line.find("type", pos + 6);
+  if (pos == std::string::npos || pos + 5 > line.size()) return {};
+  return line.substr(pos + 5);
+}
+
+std::string remote_command(const std::vector<std::string>& parts,
+                           const std::string& line) {
   if (parts.size() == 1) return "OK " + status_line(session().status()) + "\n";
   if (parts[1] == "take") {
     return result_reply(
@@ -249,6 +290,9 @@ std::string remote_command(const std::vector<std::string>& parts) {
         return "ERR 400 unknown-modifier " + parts[i] + "\n";
       }
     }
+    if (std::string refused = input_refusal(); !refused.empty()) {
+      return refused;
+    }
     bool const down = parts[1] == "keydown";
     SDL_Event e = {};
     e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
@@ -263,6 +307,9 @@ std::string remote_command(const std::vector<std::string>& parts) {
   }
   if (parts[1] == "focus" && parts.size() == 3 && parts[2] == "lost") {
     // The window lost the keyboard focus, as when a person switches away.
+    if (std::string refused = input_refusal(); !refused.empty()) {
+      return refused;
+    }
     SDL_Event e = {};
     e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
     e.window.windowID =
@@ -274,13 +321,10 @@ std::string remote_command(const std::vector<std::string>& parts) {
   }
 #endif
   if (parts[1] == "type" && parts.size() >= 3) {
-    // Text typed as paste and the virtual keyboard type it (the legacy
-    // encoding through the input sink); "\n" is RETURN.
-    std::string text;
-    for (std::size_t i = 2; i < parts.size(); ++i) {
-      if (i > 2) text += ' ';
-      text += parts[i];
-    }
+    // Text typed as paste and the virtual keyboard type it (the autocmd
+    // encoding, through the input sink): the rest of the line verbatim, and
+    // "\\n" is RETURN. The answer says whether it was queued.
+    std::string const text = raw_type_text(line);
     std::string typed;
     for (std::size_t i = 0; i < text.size(); ++i) {
       if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == 'n') {
@@ -290,8 +334,7 @@ std::string remote_command(const std::vector<std::string>& parts) {
         typed += text[i];
       }
     }
-    koncpc_queue_virtual_keys(typed);
-    return "OK\n";
+    return queued_reply(remote_input().type_text(typed));
   }
 #ifdef KONCPC_SDL
   if (parts[1] == "joy" && parts.size() == 5) {
@@ -310,6 +353,9 @@ std::string remote_command(const std::vector<std::string>& parts) {
         (parts[4] != "down" && parts[4] != "up")) {
       return "ERR 400 usage: remote joy <0|1> "
              "<up|down|left|right|fire1|fire2> <down|up>\n";
+    }
+    if (std::string refused = input_refusal(); !refused.empty()) {
+      return refused;
     }
     SDL_Event e = {};
     e.type = remote_joy_event();
@@ -406,7 +452,7 @@ bool koncpc_connect_menu_action(int action) {
 }
 
 std::optional<std::string> koncpc_connect_ipc(
-    const std::vector<std::string>& parts) {
+    const std::vector<std::string>& parts, const std::string& line) {
   const std::string& cmd = parts[0];
   if (cmd == "ping" || cmd == "version" || cmd == "gui" || cmd == "quit") {
     return std::nullopt;
@@ -422,7 +468,7 @@ std::optional<std::string> koncpc_connect_ipc(
         "[on|off|toggle] | wait (connected|disconnected) [ms]]. Everything "
         "else acts on a machine: ask the core.\n");
   }
-  if (cmd == "remote") return remote_command(parts);
+  if (cmd == "remote") return remote_command(parts, line);
   if (cmd == "pause") {
     return result_reply(session().call(remote::Command::kPause, kIpcWaitMs));
   }
@@ -504,6 +550,7 @@ void koncpc_connect_start() {
   input_sink_set(&remote_input());
   remote::Options options;
   options.port = koncpc_connect_port();
+  options.notice = input_notice;
 #ifdef KONCPC_SDL
   options.sink = present_to_window;
 #endif

@@ -54,23 +54,29 @@ std::vector<kcpc::KeyRequest> key_lines(CPCScancode key, bool pressed,
   if (static_cast<byte>(key) == 0xff) return out;
   auto const line = static_cast<byte>(key);
   // As applyKeypressDirect(): a press drives SHIFT and CONTROL to exactly
-  // what the combination needs; a release lets them go only when asked.
+  // what the combination needs; a release lets them go only when asked. The
+  // modifiers go before a pressed key and after a released one (see "Order"
+  // in the header).
   if (pressed) {
-    add_line(out, line, true);
     add_line(out, kShiftScancode, (key & MOD_CPC_SHIFT) != 0);
     add_line(out, kControlScancode, (key & MOD_CPC_CTRL) != 0);
+    // SHIFT or CONTROL itself: locally the modifier write comes last and
+    // wins, so its line is already as the local path leaves it.
+    if (line != kShiftScancode && line != kControlScancode) {
+      add_line(out, line, true);
+    }
   } else {
     add_line(out, line, false);
     if (release_modifiers) {
-      add_line(out, kShiftScancode, false);
-      add_line(out, kControlScancode, false);
+      if (line != kShiftScancode) add_line(out, kShiftScancode, false);
+      if (line != kControlScancode) add_line(out, kControlScancode, false);
     }
   }
   return out;
 }
 
-std::vector<std::string> legacy_to_text(const std::string& legacy,
-                                        std::size_t max_bytes, int& skipped) {
+std::vector<std::string> autocmd_to_text(const std::string& autocmd,
+                                         std::size_t max_bytes, int& skipped) {
   skipped = 0;
   std::vector<std::string> chunks;
   std::string chunk;
@@ -84,7 +90,7 @@ std::vector<std::string> legacy_to_text(const std::string& legacy,
   };
   bool escaped = false;  // '\a': the next byte is a CPC key code
   bool command = false;  // '\f': the next byte is an emulator command
-  for (char const c : legacy) {
+  for (char const c : autocmd) {
     if (c == '\a') {
       escaped = true;
       continue;
@@ -117,6 +123,13 @@ std::vector<std::string> legacy_to_text(const std::string& legacy,
   return chunks;
 }
 
+// Decision D-H, as written: on focus loss KEYS_RELEASE, which lets go of
+// every key of the core's matrix, whoever pressed it (another client, the
+// core's text IPC, its typing queue). kReleaseOwn lets go of only the lines
+// this frontend holds (KEY ups from the session's shadow). Pending the
+// maintainer's choice; switching is this one line.
+constexpr InputOp::Kind kFocusRelease = InputOp::Kind::kReleaseAll;
+
 RemoteInputSink::RemoteInputSink(Session& session, Notice notice)
     : session_(session), notice_(std::move(notice)) {}
 
@@ -129,49 +142,83 @@ void RemoteInputSink::key(CPCScancode key, bool pressed,
 
 void RemoteInputSink::key_direct(CPCScancode key, bool pressed,
                                  bool release_modifiers) {
+  std::vector<InputOp> event;
   for (const kcpc::KeyRequest& k : key_lines(key, pressed, release_modifiers)) {
     InputOp op;
     op.kind = InputOp::Kind::kKey;
     op.key = k;
-    post(std::move(op));
+    event.push_back(op);
   }
+  if (!event.empty()) post(std::move(event));
 }
 
-void RemoteInputSink::type_legacy(const std::string& text) {
+void RemoteInputSink::type_autocmd(const std::string& text) { type_text(text); }
+
+InputQueued RemoteInputSink::type_text(const std::string& autocmd) {
   // Well inside TEXT's 64 KiB string, and small enough that one request
   // never holds the session thread for long.
   constexpr std::size_t kTextChunk = 1024;
   int skipped = 0;
-  for (std::string& chunk : legacy_to_text(text, kTextChunk, skipped)) {
+  std::vector<std::string> chunks =
+      autocmd_to_text(autocmd, kTextChunk, skipped);
+  std::uint32_t paste = 0;
+  {
+    std::scoped_lock const lock(mutex_);
+    paste = ++next_paste_;
+    if (paste == 0) paste = ++next_paste_;
+  }
+  std::vector<InputOp> event;
+  std::size_t bytes = 0;
+  bool cut = false;
+  for (std::string& chunk : chunks) {
+    if (bytes + chunk.size() > kMaxPasteBytes) {
+      cut = true;
+      break;
+    }
+    bytes += chunk.size();
     InputOp op;
     op.kind = InputOp::Kind::kText;
     op.text = std::move(chunk);
-    post(std::move(op));
+    op.paste = paste;
+    event.push_back(std::move(op));
   }
-  if (skipped > 0 && notice_) {
-    notice_(std::to_string(skipped) +
-            " key(s) not sent: the remote core types only keys a ~KEY~ "
-            "token names (no CONTROL+letter, no emulator commands)");
+  if (skipped > 0) {
+    session_.note_dropped(static_cast<std::uint64_t>(skipped),
+                          DropReason::kSkippedText);
+    if (notice_) {
+      notice_(std::to_string(skipped) +
+              " key(s) not sent: the remote core types only keys a ~KEY~ "
+              "token names (no CONTROL+letter, no emulator commands)");
+    }
   }
+  if (cut && notice_) {
+    notice_("The paste was cut at " + std::to_string(kMaxPasteBytes / 1024) +
+            " KiB: the remote core takes no more at once");
+  }
+  return event.empty() ? InputQueued::kQueued : post(std::move(event));
 }
 
 void RemoteInputSink::release_all() {
   InputOp op;
-  op.kind = InputOp::Kind::kReleaseAll;
-  post(std::move(op));
+  op.kind = kFocusRelease;
+  std::vector<InputOp> event;
+  event.push_back(op);
+  post(std::move(event));
 }
 
-void RemoteInputSink::post(InputOp op) {
-  bool const press = !op.is_release();
-  InputQueued const queued = session_.post_input(std::move(op));
+InputQueued RemoteInputSink::post(std::vector<InputOp> event) {
+  bool press = false;
+  for (const InputOp& op : event) press = press || !op.is_release();
+  InputQueued const queued = session_.post_input(std::move(event));
   // Said for what the user did, not for each release that follows it.
   if (queued != InputQueued::kQueued && press) tell(queued);
+  return queued;
 }
 
 void RemoteInputSink::tell(InputQueued why) {
   if (!notice_) return;
   {
-    std::scoped_lock const lock(notice_mutex_);
+    std::scoped_lock const lock(mutex_);
     std::int64_t const now = now_ms();
     if (why == last_notice_ && now - last_notice_ms_ < kNoticeEveryMs) return;
     last_notice_ = why;

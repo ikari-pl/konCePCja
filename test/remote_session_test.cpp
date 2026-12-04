@@ -162,10 +162,12 @@ class RemoteSessionTest : public ::testing::Test {
 
   void start_session(std::function<void()> after_reply = nullptr,
                      int ring_retry_ms = 1000,
-                     std::size_t max_queued_input = 256) {
+                     std::size_t max_queued_input = 256,
+                     int call_timeout_ms = 5000) {
     remote::Options o;
     o.ring_retry_ms = ring_retry_ms;
     o.max_queued_input = max_queued_input;
+    o.call_timeout_ms = call_timeout_ms;
     o.port = server_.port();
     o.client_name = "remote_session_test";
     o.sink = sink_.fn();
@@ -412,6 +414,56 @@ remote::InputOp text_op(const std::string& text) {
 
 using Log = std::vector<std::string>;
 
+// Holds the fake core's KEY handler (its server reader thread) until opened:
+// the session's request is then in flight. Shared with the hook, so the hook
+// never outlives it; open() from a guard, so a failed assertion cannot leave
+// the server's thread blocked for TearDown.
+struct KeyGate {
+  std::mutex m;
+  std::condition_variable cv;
+  bool armed = true;
+  bool open = false;
+  int entered = 0;
+
+  void install(kcpc_fake::FakeInput& input, std::shared_ptr<KeyGate> self) {
+    input.before_key = [self] {
+      std::unique_lock lock(self->m);
+      if (!self->armed) return;
+      ++self->entered;
+      self->cv.notify_all();
+      self->cv.wait(lock, [&] { return self->open; });
+    };
+  }
+  void arm() {
+    std::scoped_lock const lock(m);
+    armed = true;
+    open = false;
+  }
+  bool wait_entered(int n) {
+    std::unique_lock lock(m);
+    return cv.wait_for(lock, std::chrono::seconds(5),
+                       [&] { return entered >= n; });
+  }
+  void release() {
+    {
+      std::scoped_lock const lock(m);
+      open = true;
+      armed = false;
+    }
+    cv.notify_all();
+  }
+};
+
+struct GateOpener {
+  std::shared_ptr<KeyGate> gate;
+  ~GateOpener() { gate->release(); }
+};
+
+// The scancodes of a few CPC keys: row in the high nibble, bit in the low.
+constexpr CPCScancode kKeyA = 0x85;
+constexpr CPCScancode kKey2 = 0x81;
+constexpr CPCScancode kJoyUp = 0x90;
+
 }  // namespace
 
 TEST_F(RemoteSessionTest, InputReachesTheCoreInTheOrderItWasMade) {
@@ -431,9 +483,21 @@ TEST_F(RemoteSessionTest, InputReachesTheCoreInTheOrderItWasMade) {
   EXPECT_EQ(session_.status().input_dropped, 0u);
 }
 
-// The keymap's scancode becomes the lines the local path writes: a shifted
-// character drives SHIFT itself, a plain one lets it go, and the core's
-// matrix ends as a local one would.
+// The keymap's scancode becomes the lines the local path writes, and the
+// core's matrix ends as a local one would. Order at the core: a press sends
+// its modifiers first and the key last, a release the key first, so the
+// firmware never scans the key without them.
+TEST_F(RemoteSessionTest, ModifiersGoBeforeAPressAndAfterARelease) {
+  start_session();
+  remote::RemoteInputSink sink(session_, nullptr);
+  CPCScancode const both = kKeyA | MOD_CPC_SHIFT | MOD_CPC_CTRL;
+  sink.key(both, true, true);
+  sink.key(both, false, true);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 6; }));
+  EXPECT_EQ(input_.events(),
+            (Log{"K2.5d", "K2.7d", "K8.5d", "K8.5u", "K2.5u", "K2.7u"}));
+}
+
 TEST_F(RemoteSessionTest, TheSinkSendsTheLinesTheLocalPathWrites) {
   start_session();
   remote::RemoteInputSink sink(session_, nullptr);
@@ -445,32 +509,52 @@ TEST_F(RemoteSessionTest, TheSinkSendsTheLinesTheLocalPathWrites) {
     bool release_modifiers;
   };
   // '"' is SHIFT + 2 on the CPC (row 8 bit 1); 'a' is row 8 bit 5; CONTROL
-  // + 'c' (row 7 bit 6); one release that keeps the modifiers.
+  // + 'c' (row 7 bit 6); a release that keeps the modifiers.
   std::vector<Step> const steps = {
-      {0x81 | MOD_CPC_SHIFT, true, true},
-      {0x81 | MOD_CPC_SHIFT, false, false},
-      {0x85, true, true},
-      {0x85, false, true},
+      {kKey2 | MOD_CPC_SHIFT, true, true},
+      {kKey2 | MOD_CPC_SHIFT, false, false},
+      {kKeyA, true, true},
+      {kKeyA, false, true},
       {0x76 | MOD_CPC_CTRL, true, true},
-      {0x81 | MOD_CPC_SHIFT, true, true},
+      {kKey2 | MOD_CPC_SHIFT, true, true},
       {0x76 | MOD_CPC_CTRL, false, false},
   };
-  std::size_t lines = 0;
   for (const Step& step : steps) {
     sink.key(step.key, step.pressed, step.release_modifiers);
     applyKeypressDirect(step.key, local, step.pressed, step.release_modifiers);
-    lines += remote::key_lines(step.key, step.pressed, step.release_modifiers)
-                 .size();
   }
-  ASSERT_TRUE(soon([&] { return input_.events().size() == lines; }));
+  // Only lines that change go out: SHIFT down, '2' down, '2' up, SHIFT up
+  // (with 'a' down), 'a' up, CONTROL down, 'c' down, SHIFT down, CONTROL up,
+  // '2' down, 'c' up.
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 12; }))
+      << input_.events().size();
   Log const log = input_.events();
-  EXPECT_EQ((Log{log.begin(), log.begin() + 3}),
-            (Log{"K8.1d", "K2.5d", "K2.7u"}))
-      << "a shifted key: the key, then SHIFT down, CONTROL up";
+  EXPECT_EQ((Log{log.begin(), log.begin() + 2}), (Log{"K2.5d", "K8.1d"}))
+      << "a shifted key: SHIFT down first, then the key";
   for (std::uint8_t row = 0; row < 10; ++row) {
     EXPECT_EQ(input_.row(row), local[row].load()) << "row " << +row;
   }
   EXPECT_NE(input_.row(8), 0xFF) << "the last keys are still down";
+}
+
+// A gamepad stick held past its threshold presses the same direction on
+// every axis event (controller_apply_bit() repeats it, and must, locally).
+// The core is sent the line once.
+TEST_F(RemoteSessionTest, AHeldStickSendsOnePress) {
+  start_session();
+  remote::RemoteInputSink sink(session_, nullptr);
+  for (int i = 0; i < 1000; ++i) {
+    sink.key(kJoyUp, true, true);  // up past the threshold
+    sink.key(0x91, false, true);   // down: not held, a no-op
+  }
+  sink.key(kJoyUp, false, true);
+  ASSERT_TRUE(soon([&] {
+    Log const log = input_.events();
+    return !log.empty() && log.back() == "K9.0u";
+  }));
+  EXPECT_EQ(input_.events(), (Log{"K9.0d", "K9.0u"}));
+  EXPECT_EQ(input_.count(&kcpc_fake::FakeInput::release_alls), 0);
+  EXPECT_EQ(session_.status().input_dropped, 0u);
 }
 
 // Focus left the window (decision D-H): every key is let go after the keys
@@ -478,14 +562,34 @@ TEST_F(RemoteSessionTest, TheSinkSendsTheLinesTheLocalPathWrites) {
 TEST_F(RemoteSessionTest, ReleaseAllFollowsTheKeysAndDoesNotPause) {
   start_session();
   remote::RemoteInputSink sink(session_, nullptr);
-  sink.key(0x85, true, true);  // 'a' down
+  sink.key(kKeyA, true, true);
   sink.release_all();
   ASSERT_TRUE(soon(
       [&] { return input_.count(&kcpc_fake::FakeInput::release_alls) == 1; }));
-  EXPECT_EQ(input_.events().back(), "R");
-  EXPECT_EQ(input_.events().front(), "K8.5d");
+  EXPECT_EQ(input_.events(), (Log{"K8.5d", "R"}));
   for (std::uint8_t row = 0; row < 10; ++row) EXPECT_EQ(input_.row(row), 0xFF);
   EXPECT_EQ(run_.pauses.load(), 0);
+  // KEYS_RELEASE cleared the shadow: the same key goes down again.
+  sink.key(kKeyA, true, true);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 3; }));
+  EXPECT_EQ(input_.events().back(), "K8.5d");
+}
+
+// The other way to let go (kReleaseOwn): KEY ups for exactly this
+// frontend's lines; a key another source holds stays down.
+TEST_F(RemoteSessionTest, ReleaseOwnLetsGoOfThisFrontendsLinesOnly) {
+  start_session();
+  input_.press_from_elsewhere(7, 3);
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_EQ(session_.post_input(key_op(2, 5, true)),
+            remote::InputQueued::kQueued);
+  remote::InputOp own;
+  own.kind = remote::InputOp::Kind::kReleaseOwn;
+  ASSERT_EQ(session_.post_input(own), remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 4; }));
+  EXPECT_EQ(input_.events(), (Log{"K8.5d", "K2.5d", "K2.5u", "K8.5u"}));
+  EXPECT_EQ(input_.row(7), 0xF7) << "another source's key stays down";
 }
 
 TEST_F(RemoteSessionTest, AnObserverSendsNothingAndSaysWhy) {
@@ -499,14 +603,15 @@ TEST_F(RemoteSessionTest, AnObserverSendsNothingAndSaysWhy) {
   std::vector<std::string> notices;
   remote::RemoteInputSink sink(
       session_, [&](const std::string& why) { notices.push_back(why); });
-  sink.key(0x85, true, true);
-  sink.key(0x85, false, true);
-  sink.type_legacy("run\n");
+  sink.key(kKeyA, true, true);
+  sink.key(kKeyA, false, true);
+  EXPECT_EQ(sink.type_text("run\n"), remote::InputQueued::kObserver);
   sink.release_all();
   EXPECT_EQ(session_.post_input(key_op(8, 5, true)),
             remote::InputQueued::kObserver);
   // Refused here, synchronously: nothing was queued, nothing can follow.
   EXPECT_EQ(session_.status().input_dropped, 3u + 3u + 1u + 1u + 1u);
+  EXPECT_EQ(session_.status().last_drop, remote::DropReason::kObserver);
   EXPECT_EQ(session_.status().input_sent, 0u);
   ASSERT_FALSE(notices.empty());
   EXPECT_NE(notices[0].find("take control"), std::string::npos) << notices[0];
@@ -524,20 +629,14 @@ TEST_F(RemoteSessionTest, AnObserverSendsNothingAndSaysWhy) {
 // A full queue drops what does not fit, keeps the order of what does, and
 // answers a dropped release with one KEYS_RELEASE after what is waiting.
 TEST_F(RemoteSessionTest, AFullQueueDropsAndLetsEveryKeyGo) {
-  std::mutex gate_mutex;
-  std::condition_variable gate_cv;
-  bool open = false;
-  std::atomic<int> entered{0};
-  input_.before_key = [&] {
-    entered.fetch_add(1);
-    std::unique_lock lock(gate_mutex);
-    gate_cv.wait(lock, [&] { return open; });
-  };
+  auto gate = std::make_shared<KeyGate>();
+  GateOpener const opener{gate};
+  gate->install(input_, gate);
   start_session(nullptr, 1000, /*max_queued_input=*/2);
   // The first key holds the session thread in its request...
   ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
             remote::InputQueued::kQueued);
-  ASSERT_TRUE(soon([&] { return entered.load() == 1; }));
+  ASSERT_TRUE(gate->wait_entered(1));
   // ... so these wait, two of them, and the rest find the queue full.
   EXPECT_EQ(session_.post_input(key_op(8, 4, true)),
             remote::InputQueued::kQueued);
@@ -547,26 +646,120 @@ TEST_F(RemoteSessionTest, AFullQueueDropsAndLetsEveryKeyGo) {
             remote::InputQueued::kFull);  // a press: nothing owed
   EXPECT_EQ(session_.post_input(key_op(8, 5, false)),
             remote::InputQueued::kFull);  // a release: KEYS_RELEASE owed
-  EXPECT_EQ(session_.post_input(key_op(7, 4, false)),
-            remote::InputQueued::kFull);  // owed already, once is enough
-  {
-    std::scoped_lock const lock(gate_mutex);
-    open = true;
-  }
-  gate_cv.notify_all();
+  // Owed already, and nothing of ours is held once it is queued: a no-op.
+  EXPECT_EQ(session_.post_input(key_op(8, 5, false)),
+            remote::InputQueued::kQueued);
+  EXPECT_EQ(session_.status().last_drop, remote::DropReason::kQueueFull);
+  gate->release();
   ASSERT_TRUE(soon([&] { return input_.events().size() == 4; }));
   EXPECT_EQ(input_.events(), (Log{"K8.5d", "K8.4d", "K8.4u", "R"}));
   for (std::uint8_t row = 0; row < 10; ++row) EXPECT_EQ(input_.row(row), 0xFF);
-  EXPECT_EQ(session_.status().input_dropped, 3u);
+  EXPECT_EQ(session_.status().input_dropped, 2u);
 }
 
-// A release dropped while the core was away is answered with KEYS_RELEASE
-// first thing once the link is back.
-TEST_F(RemoteSessionTest, AReleaseLostWhileAwayIsAKeysReleaseOnReconnect) {
+// The lines of one key go all or none: a key needing SHIFT and CONTROL that
+// does not fit whole is not sent in part (its bare key line would stay down
+// without its modifiers).
+TEST_F(RemoteSessionTest, AKeyThatDoesNotFitIsNotSentInPart) {
+  auto gate = std::make_shared<KeyGate>();
+  GateOpener const opener{gate};
+  gate->install(input_, gate);
+  start_session(nullptr, 1000, /*max_queued_input=*/4);
+  remote::RemoteInputSink sink(session_, nullptr);
+  ASSERT_EQ(session_.post_input(key_op(9, 0, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(gate->wait_entered(1));
+  ASSERT_EQ(session_.post_input(key_op(9, 1, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_EQ(session_.post_input(key_op(9, 2, true)),
+            remote::InputQueued::kQueued);
+  // Two waiting and room for two: SHIFT, CONTROL and the key do not fit.
+  CPCScancode const both = kKeyA | MOD_CPC_SHIFT | MOD_CPC_CTRL;
+  sink.key(both, true, true);
+  sink.key(both, false, true);  // nothing of it is held: nothing to send
+  gate->release();
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 3; }));
+  ASSERT_TRUE(session_.call(remote::Command::kPause, kWaitMs).ok());  // drain
+  EXPECT_EQ(input_.events(), (Log{"K9.0d", "K9.1d", "K9.2d"}));
+  EXPECT_EQ(input_.row(8), 0xFF) << "the bare key line went down";
+  EXPECT_EQ(input_.row(2), 0xFF);
+  EXPECT_EQ(input_.count(&kcpc_fake::FakeInput::release_alls), 0)
+      << "a press dropped whole owes nothing";
+}
+
+// (a) A press and its release are queued; the core goes away while the
+// press is in flight. Nothing of ours stays down on it, and the frontend
+// owes nothing on reconnect: the end of the connection let go of its keys.
+TEST_F(RemoteSessionTest, ALinkLostMidBatchLeavesNothingHeld) {
+  auto gate = std::make_shared<KeyGate>();
+  GateOpener const opener{gate};
+  gate->install(input_, gate);
   start_session();
+  int const port = server_.port();
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(gate->wait_entered(1));
+  ASSERT_EQ(session_.post_input(key_op(8, 5, false)),
+            remote::InputQueued::kQueued);
+  // The server stops while the press is inside its KEY handler; the stop
+  // waits for that handler, so the gate opens once the stop has begun.
+  std::thread stopper([&] { server_.stop(); });
+  ASSERT_TRUE(soon([&] { return !server_.running(); }));
+  gate->release();
+  stopper.join();
+  for (std::uint8_t row = 0; row < 10; ++row) {
+    EXPECT_EQ(input_.row(row), 0xFF) << "row " << +row << " left down";
+  }
+  if (!start_server(port, 1)) {
+    GTEST_SKIP() << "port " << port << " was taken by someone else";
+  }
+  ASSERT_TRUE(soon([&] {
+    return session_.status().link == remote::Link::kConnected &&
+           session_.status().core_pid == pid_;
+  })) << session_.status().why;
+  // A key after the reconnect: what reached the core before it is all
+  // there is.
+  std::size_t const before = input_.events().size();
+  ASSERT_EQ(session_.post_input(key_op(8, 3, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == before + 1; }));
+  EXPECT_EQ(input_.events().back(), "K8.3d");
+  EXPECT_EQ(input_.count(&kcpc_fake::FakeInput::release_alls), 0);
+}
+
+// (b) A release the core does not answer in time while the link stays up:
+// one KEYS_RELEASE follows it, before anything queued since, and later
+// input goes through in order.
+TEST_F(RemoteSessionTest, AnUnansweredReleaseIsFollowedByOneKeysRelease) {
+  auto gate = std::make_shared<KeyGate>();
+  GateOpener const opener{gate};
+  gate->install(input_, gate);
+  gate->release();  // the press goes through
+  start_session(nullptr, 1000, 256, /*call_timeout_ms=*/400);
   ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
             remote::InputQueued::kQueued);
   ASSERT_TRUE(soon([&] { return input_.events().size() == 1; }));
+  gate->arm();
+  ASSERT_EQ(session_.post_input(key_op(8, 5, false)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(gate->wait_entered(1));
+  ASSERT_TRUE(soon([&] {
+    return session_.status().last_drop == remote::DropReason::kTimeout;
+  }));
+  ASSERT_EQ(session_.post_input(key_op(8, 3, true)),
+            remote::InputQueued::kQueued);
+  gate->release();
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 4; }))
+      << input_.events().size();
+  EXPECT_EQ(input_.events(), (Log{"K8.5d", "K8.5u", "R", "K8.3d"}));
+  ASSERT_TRUE(session_.call(remote::Command::kPause, kWaitMs).ok());  // drain
+  EXPECT_EQ(input_.count(&kcpc_fake::FakeInput::release_alls), 1);
+}
+
+// (c) A release dropped while the core is away, when no key was pressed on
+// the link: nothing is sent on reconnect.
+TEST_F(RemoteSessionTest, AReleaseLostWhileAwayOwesNothing) {
+  start_session();
   int const port = server_.port();
   std::uint32_t const first = pid_;
   server_.stop();
@@ -579,16 +772,65 @@ TEST_F(RemoteSessionTest, AReleaseLostWhileAwayIsAKeysReleaseOnReconnect) {
   }
   EXPECT_EQ(session_.post_input(key_op(8, 5, false)),
             remote::InputQueued::kNotConnected);
+  EXPECT_EQ(session_.status().last_drop, remote::DropReason::kNotConnected);
   if (!start_server(port, 1)) {
     GTEST_SKIP() << "port " << port << " was taken by someone else";
   }
   ASSERT_TRUE(soon([&] {
-    return input_.count(&kcpc_fake::FakeInput::release_alls) == 1;
+    return session_.status().link == remote::Link::kConnected &&
+           session_.status().core_pid == pid_;
   })) << session_.status().why;
-  // The core let go of the key itself when the connection ended (a release
-  // of the old server's); the frontend's KEYS_RELEASE comes after.
-  EXPECT_EQ(input_.events().back(), "R");
-  EXPECT_EQ(input_.count(&kcpc_fake::FakeInput::presses), 1);
+  ASSERT_EQ(session_.post_input(key_op(8, 3, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 1; }));
+  EXPECT_EQ(input_.events(), Log{"K8.3d"});
+}
+
+// (d) Control is taken while a batch is being sent: the rest of it is not
+// sent, nothing of ours stays down, and once control is back the same key
+// goes down again (the shadow was cleared).
+TEST_F(RemoteSessionTest, ControlTakenMidBatchLeavesNothingHeld) {
+  auto gate = std::make_shared<KeyGate>();
+  GateOpener const opener{gate};
+  gate->install(input_, gate);
+  start_session();
+  kcpc::Client other;
+  kcpc::ClientOptions options;
+  kcpc::Result r;
+  ASSERT_TRUE(other.connect(server_.port(), options, r)) << r.message;
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(gate->wait_entered(1));
+  ASSERT_EQ(session_.post_input(key_op(8, 4, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_EQ(session_.post_input(key_op(8, 3, true)),
+            remote::InputQueued::kQueued);
+  // The takeover waits for the press inside the KEY handler (it lets go of
+  // what the old controller holds under the same lock): open the gate once
+  // control has changed hands.
+  std::thread taker([&] {
+    kcpc::ControlReply reply;
+    EXPECT_TRUE(other.acquire_control(/*force=*/true, reply).ok());
+  });
+  ASSERT_TRUE(soon([&] { return server_.controller() == other.client_id(); }));
+  gate->release();
+  taker.join();
+  ASSERT_TRUE(soon([&] { return !session_.status().is_controller(); }));
+  ASSERT_TRUE(session_.call(remote::Command::kRun, kWaitMs).outcome ==
+              kcpc::Outcome::kReplied);  // drain
+  for (std::uint8_t row = 0; row < 10; ++row) {
+    EXPECT_EQ(input_.row(row), 0xFF) << "row " << +row << " left down";
+  }
+  EXPECT_EQ(input_.count(&kcpc_fake::FakeInput::presses), 1)
+      << "the rest of the batch was sent as an observer";
+
+  ASSERT_TRUE(session_.call(remote::Command::kTakeControl, kWaitMs).ok());
+  ASSERT_TRUE(soon([&] { return session_.status().is_controller(); }));
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(
+      soon([&] { return input_.count(&kcpc_fake::FakeInput::presses) == 2; }));
+  EXPECT_EQ(input_.row(8), 0xDF);
 }
 
 namespace {

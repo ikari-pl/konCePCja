@@ -3991,9 +3991,9 @@ void toggle_debug_mode() {
 }  // namespace
 
 void koncpc_queue_virtual_keys(const std::string& text) {
-  // The legacy \a/\f encoding, typed in step with the firmware's keyboard
+  // The autocmd \a/\f encoding, typed in step with the firmware's keyboard
   // scans: the local AutoTypeQueue, or a remote core's (input_sink.h).
-  input_sink().type_legacy(text);
+  input_sink().type_autocmd(text);
 }
 
 // Toggle windowed/fullscreen.

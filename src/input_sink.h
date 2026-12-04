@@ -10,10 +10,12 @@
 // core over KCPC.
 //
 // Who calls it: the joystick paths (gamepads, raw joysticks, the keys a
-// joystick presses in joystick-presses-keys mode, the mouse as a joystick),
-// the virtual joystick, paste and the virtual keyboard, and in --connect the
-// window's own keys. The local main loop's keyboard handling calls
-// applyKeypress() directly, as it always has: it never runs in --connect.
+// joystick presses in joystick-presses-keys mode), the virtual joystick,
+// paste and the virtual keyboard, and in --connect the window's own keys.
+// The local main loop's keyboard handling calls applyKeypress() directly, as
+// it always has: it never runs in --connect. So do its mouse paths (the
+// mouse as a joystick, the AMX and Symbiface mice, the light gun), which a
+// frontend does not send yet (beads-bhwn).
 
 #include <atomic>
 #include <string>
@@ -40,7 +42,7 @@ class InputSink {
   // Text in the autocmd encoding of AutoTypeQueue::enqueue_legacy(): plain
   // characters, '\a' + a CPC key code, '\f' + an emulator command. Typed in
   // step with the firmware's keyboard scans.
-  virtual void type_legacy(const std::string& text) = 0;
+  virtual void type_autocmd(const std::string& text) = 0;
 };
 
 namespace input_sink_detail {

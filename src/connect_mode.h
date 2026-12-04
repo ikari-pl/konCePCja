@@ -46,8 +46,10 @@ bool koncpc_connect_menu_action(int action);
 // handler answers the same way in both modes (ping, version, gui, quit);
 // otherwise the reply. A command that needs a local machine is refused with
 // `ERR 409 no-local-machine`.
+// `line` is the command as received, for the commands that take the rest of
+// it verbatim (`remote type`).
 std::optional<std::string> koncpc_connect_ipc(
-    const std::vector<std::string>& parts);
+    const std::vector<std::string>& parts, const std::string& line);
 
 // The session, for the UI: copies, never a wait on the socket.
 remote::Status koncpc_connect_status();

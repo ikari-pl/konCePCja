@@ -14,7 +14,7 @@ class LocalInputSink final : public InputSink {
                   bool release_modifiers) override {
     applyKeypressDirect(key, keyboard_matrix, pressed, release_modifiers);
   }
-  void type_legacy(const std::string& text) override {
+  void type_autocmd(const std::string& text) override {
     // Single scan-synced path: the AutoTypeQueue, which the Z80 thread
     // drains in step with the firmware's keyboard scans
     // (speed-independent).
