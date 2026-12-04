@@ -1094,6 +1094,10 @@ void koncpc_firmware_launch_regs(t_z80regs& regs, word entry);
 // True when the byte at &BD16 is a firmware jumpblock entry (RST 1 or JP):
 // MC START PROGRAM is there to be called.
 bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16);
+// The three bytes at &BD16 `now` and as the power-on fill left them: the
+// jumpblock is built when it has an entry opcode there that the fill did not
+// put there.
+bool koncpc_firmware_jumpblock_built(const byte* now, const byte* at_power_on);
 bool koncpc_firmware_jumpblock_ready();
 // The -i launch: through the firmware when its jumpblock is present, else a
 // direct entry (a prepared ROM without firmware).

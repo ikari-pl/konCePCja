@@ -474,6 +474,77 @@ def test_memory_rw():
             return False
 
 
+def test_ram_fill_at_power_on_and_rebuild_not_reset():
+    """system.ram_fill fills RAM at power-on and at a machine rebuild only.
+
+    A reset keeps RAM, as on hardware (and as the memory Device and the
+    Silicon Disc docs say). Expansion page 4 is RAM the 6128 firmware never
+    touches at boot, so it shows the fill; a small program then pages it in
+    and writes &55 to its first byte. After `reset` that byte must still be
+    &55; after a rebuild (`config apply` of a RAM size change) it is the fill
+    again.
+    """
+    print("Running ram_fill power-on / reset / rebuild test...")
+
+    # LD BC,&7F00 : LD A,&C4 : OUT (C),A  (bank 4 at &4000)
+    # LD A,&55 : LD (&4000),A : LD A,&C0 : OUT (C),A : JR $
+    prog = '01007F3EC4ED793E553200403EC0ED7918FE'
+
+    def page4(ipc):
+        ok, resp = ipc.send_command('mem read 0x0000 4 --bank=4')
+        return resp.replace('OK', '').strip().upper() if ok else None
+
+    def run_frames(ipc, n=100):
+        ipc.run()
+        ipc.send_command(f'wait vbl {n} 10000')
+        ipc.pause()
+
+    with EmulatorRunner() as emu:
+        if not emu.start('--headless', '-O', 'system.model=2',
+                         '-O', 'system.ram_size=128',
+                         '-O', 'system.ram_fill=0xAA'):
+            print("FAIL: Could not start emulator")
+            return False
+        ipc = emu.ipc
+        run_frames(ipc)
+        if page4(ipc) != 'AAAAAAAA':
+            print(f"FAIL: power-on fill missing in page 4: {page4(ipc)!r}")
+            return False
+
+        for cmd in (f'mem write 0x8000 {prog}', 'reg set PC 0x8000',
+                    'step 6'):
+            ok, resp = ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd}: {resp}")
+                return False
+        if page4(ipc) != '55AAAAAA':
+            print(f"FAIL: the program's write missing: {page4(ipc)!r}")
+            return False
+
+        ok, resp = ipc.send_command('reset')
+        if not ok:
+            print(f"FAIL: reset: {resp}")
+            return False
+        run_frames(ipc)
+        if page4(ipc) != '55AAAAAA':
+            print(f"FAIL: a reset changed RAM (it must keep it): "
+                  f"{page4(ipc)!r}")
+            return False
+
+        for cmd in ('config set ram_size 576', 'config apply'):
+            ok, resp = ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd}: {resp}")
+                return False
+        run_frames(ipc)
+        if page4(ipc) != 'AAAAAAAA':
+            print(f"FAIL: a rebuild did not refill RAM: {page4(ipc)!r}")
+            return False
+
+    print("PASS: ram_fill at power-on and rebuild, a reset keeps RAM")
+    return True
+
+
 def test_mem_ram_view_under_rom_overlay():
     """beads-wxy6: --view=ram must see RAM under a paged-in lower ROM.
 
@@ -1495,6 +1566,74 @@ def test_wait_pc_aborts_on_shutdown():
             return False
         print(f"PASS: wait pc did not hold the exit; it took {elapsed:.1f}s")
         return True
+
+
+def test_inject_waits_for_firmware_under_jumpblock_lookalike_fill():
+    """A ram_fill of &C3 or &CF looks like a jumpblock entry at &BD16 from
+    power-on; -i must still wait until the firmware has really built it.
+    The program is the KM READ CHAR loop of test_inject_launches_like_run: it
+    only sees a key if it was launched through the initialised firmware."""
+    print("Running inject under a C3/CF ram_fill test...")
+    program = bytes([0xCD, 0x09, 0xBB, 0x30, 0xFB, 0x32, 0x00, 0x61, 0x18, 0xF6])
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        f.write(program)
+        bin_path = f.name
+    try:
+        for fill in ('0xC3', '0xCF'):
+            with EmulatorRunner() as emu:
+                if not emu.start('--headless', '-i', bin_path, '-o', '0x6000',
+                                 '-O', f'system.ram_fill={fill}'):
+                    print("FAIL: Could not start emulator")
+                    return False
+                ipc = emu.ipc
+                ipc.timeout = 20.0
+                ok, resp = ipc.send_command('wait pc 0x6000 15000')
+                if not ok:
+                    print(f"FAIL: fill {fill}: program never reached &6000: "
+                          f"{resp}")
+                    return False
+                ipc.send_command('step frame 50')
+                ipc.run()
+                ipc.send_command('input key a')
+                ok, resp = ipc.send_command('wait mem 0x6100 0x61 5000')
+                if not ok:
+                    print(f"FAIL: fill {fill}: launched before the firmware "
+                          f"was up: {resp}")
+                    return False
+        print("PASS: -i waits for the real jumpblock under a C3/CF fill")
+        return True
+    finally:
+        os.unlink(bin_path)
+
+
+def test_inject_enters_directly_without_firmware_under_jumpblock_fill():
+    """With no firmware (a prepared test ROM) and a ram_fill of &C3, the bare
+    opcode at &BD16 looks like a jumpblock entry. -i must still enter the
+    program directly once the grace period passes, not launch through &BD16."""
+    print("Running inject direct entry under a C3 fill without firmware...")
+    program = bytes([0x18, 0xFE])  # JR $
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        f.write(program)
+        bin_path = f.name
+    romdir = make_test_rom()
+    try:
+        with EmulatorRunner() as emu:
+            if not emu.start('--headless', '-i', bin_path, '-o', '0x6000',
+                             '-O', f'rom.rom_path={romdir}',
+                             '-O', 'system.model=2',
+                             '-O', 'system.ram_fill=0xC3'):
+                print("FAIL: Could not start emulator")
+                return False
+            emu.ipc.timeout = 30.0
+            ok, resp = emu.ipc.send_command('wait pc 0x6000 20000')
+            if not ok:
+                print(f"FAIL: program not entered directly: {resp}")
+                return False
+        print("PASS: -i enters directly when no firmware is present")
+        return True
+    finally:
+        os.unlink(bin_path)
+        shutil.rmtree(romdir, ignore_errors=True)
 
 
 def test_inject_launches_like_run():
@@ -5918,6 +6057,9 @@ def main():
         test_engine1_bp_clear_resume,
         test_z80_basic,
         test_memory_rw,
+        test_ram_fill_at_power_on_and_rebuild_not_reset,
+        test_inject_waits_for_firmware_under_jumpblock_lookalike_fill,
+        test_inject_enters_directly_without_firmware_under_jumpblock_fill,
         test_mem_ram_view_under_rom_overlay,
         test_breakpoint,
         # Thread-split correctness tests (work in both headless and threaded mode)

@@ -112,6 +112,7 @@ KoncepcjaIpcServer* g_ipc = new KoncepcjaIpcServer();
 #include "imgui_ui_testable.h"
 #include "log.h"
 #include "portable-file-dialogs.h"
+#include "ram_fill.h"
 #include "savepng.h"
 #include "session_recording.h"
 #include "silicon_disc.h"
@@ -890,6 +891,17 @@ int emulator_patch_ROM() {
 }
 }  // namespace
 
+// system.ram_fill (ram_fill.h), parsed by loadConfiguration().
+namespace {
+RamFill g_ram_fill;
+// What RAM held at &BD16..&BD18 right after the power-on fill: a fill of &C3 or
+// &CF looks like a jumpblock entry before the firmware has built one.
+constexpr size_t kJumpblockProbe = 3;
+constexpr word kMcStartProgram =
+    0xBD16;  // firmware jumpblock: MC START PROGRAM
+byte g_jumpblock_at_power_on[kJumpblockProbe] = {};
+}  // namespace
+
 void emulator_reset(const CpcRunCause& cause) {
   // Reset mutates the entire board. Under engine=1 the Z80 runs on its own
   // thread, so board_reset() must not race a concurrent run_frame() — a torn
@@ -1268,6 +1280,14 @@ int emulator_init() {
   io_dispatch_init();
 
   emulator_reset();
+  // RAM at power-on: system.ram_fill (ram_fill.h). Real hardware powers up with
+  // arbitrary contents; a program that reads RAM it never wrote shows up under
+  // a non-zero fill. Only here, at power-on and machine rebuild: a reset keeps
+  // RAM, as on hardware. subcycle_bridge_start() (the caller's next step)
+  // copies this image into the machine's own RAM, which the CPU runs on.
+  ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * size_t{1024});
+  std::memcpy(g_jumpblock_at_power_on, &pbRAM[kMcStartProgram],
+              kJumpblockProbe);
   CPC.paused = false;
   // The cartridge was reloaded above, which freed the image the board was
   // attached to. Point it at the new one — the board holds it raw, and nothing
@@ -1328,7 +1348,7 @@ int koncpc_rebuild_machine() {
   if (!g_serial_interface.config_applied()) g_serial_interface.apply_config();
 
   int err = emulator_init();
-  if (err == 0 && !subcycle_bridge_start()) {
+  if (err == 0 && !subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
     err = ERR_CPC_ROM_MISSING;
   }
 
@@ -1381,11 +1401,6 @@ int cpc_cartridge_insert(const std::string& path) {
   return rc;
 }
 
-namespace {
-constexpr word kMcStartProgram =
-    0xBD16;  // firmware jumpblock: MC START PROGRAM
-}  // namespace
-
 BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   LOG_INFO("Load " << filename << " in memory at offset 0x" << std::hex
                    << offset);
@@ -1435,8 +1450,13 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   } else {
     std::memcpy(&pbRAM[offset], chunk.data(), read);
   }
+  // Decide with the same test the readiness wait uses: a bare opcode at &BD16
+  // is faked by a &C3/&CF ram_fill, so on the grace-period path (no firmware)
+  // report "no jumpblock" (0) instead of the lookalike byte.
   koncpc_inject_launch_regs(z80, static_cast<word>(offset),
-                            z80_read_mem(kMcStartProgram));
+                            koncpc_firmware_jumpblock_ready()
+                                ? z80_read_mem(kMcStartProgram)
+                                : byte{0});
   if (subcycle_bridge_active()) subcycle_bridge_regs_to_machine();
   lease.restore_run_state();
   return BinLoadResult::Ok;
@@ -1453,10 +1473,24 @@ bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16) {
   return opcode_at_bd16 == kRst1LowJump || opcode_at_bd16 == kJp;
 }
 
+// External API consumed by other translation units/tests; internal linkage
+// would break the link.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+bool koncpc_firmware_jumpblock_built(const byte* now, const byte* at_power_on) {
+  // A fill of &C3 or &CF (or a seeded one) can leave an entry opcode at &BD16
+  // before the firmware has run. The firmware's entry is opcode + address, so
+  // the three bytes are never the power-on ones: require them to have changed.
+  return koncpc_firmware_jumpblock_present(now[0]) &&
+         std::memcmp(now, at_power_on, kJumpblockProbe) != 0;
+}
+
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 bool koncpc_firmware_jumpblock_ready() {
-  return koncpc_firmware_jumpblock_present(z80_read_mem(kMcStartProgram));
+  byte now[kJumpblockProbe];
+  for (size_t i = 0; i < kJumpblockProbe; ++i)
+    now[i] = z80_read_mem(static_cast<word>(kMcStartProgram + i));
+  return koncpc_firmware_jumpblock_built(now, g_jumpblock_at_power_on);
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
@@ -3200,6 +3234,19 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.jumpers = conf.getIntValue("system", "jumpers", 0x1e) &
                 0x1e;  // OEM is Amstrad, video refresh is 50Hz
   CPC.ram_size = conf.getIntValue("system", "ram_size", 128);
+  {
+    const std::string fill = conf.getStringValue("system", "ram_fill", "0");
+    if (const auto parsed = ram_fill_parse(fill)) {
+      g_ram_fill = *parsed;
+    } else {
+      LOG_WARNING("system.ram_fill=" << fill
+                                     << " is not understood; using 0 (RAM "
+                                        "starts zeroed). Expected a byte (255 "
+                                        "or 0xFF), aa55, rand:<seed> or "
+                                        "sparse:<seed>[:<per mille>]");
+      g_ram_fill = RamFill{};
+    }
+  }
   if (!is_valid_ram_size(CPC.ram_size)) {
     CPC.ram_size = 128;  // default to 128KB
   }
@@ -5761,7 +5808,7 @@ int koncpc_main(int argc, char** argv) {
   // Bring the pin-level board up before the emulation loop starts —
   // threaded AND headless. There is no other engine: failure to load the
   // system ROM is fatal.
-  if (!subcycle_bridge_start()) {
+  if (!subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
     fprintf(stderr,
             "ERROR: cannot start the emulation core (system ROM missing? "
             "check rom_path=%s)\n",
