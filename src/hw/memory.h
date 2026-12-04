@@ -67,6 +67,33 @@ void mem_attach_rom(const Device* dev, uint8_t n, const uint8_t* data);
  * (or a non-Plus machine) leaves it a plain ROM box. */
 void mem_load_cartridge(const Device* dev, const uint8_t* image, size_t bytes);
 
+/* PicoGX cartridge save channel (docs/hardware/picogx.md): plug with a
+ * host-owned 16K buffer (the .SAV contents), nullptr unplugs.  The commit
+ * counter bumps on every stop that ends a write - the host then writes the
+ * buffer to the .SAV file. */
+void mem_attach_picogx(const Device* dev, uint8_t* save16k);
+uint32_t mem_picogx_commits(const Device* dev);
+/* After a commit the PicoGX is busy (its SD write) for `frames` frames:
+ * commands are ignored, the ROM is served.  The host calls
+ * mem_picogx_frame once a frame to count it down. */
+void mem_picogx_set_busy_frames(const Device* dev, uint16_t frames);
+void mem_picogx_frame(const Device* dev);
+
+/* The PicoGX recogniser's state, for tests and debug views. */
+typedef struct PgxRegs {
+  uint8_t seq;  /* 0 idle, 1 = #133C seen, 2 = #25C4 seen */
+  uint8_t mode; /* 0 normal, 5 read, 6 write */
+  uint16_t wpos;
+  uint16_t busy; /* frames left after a commit */
+  uint32_t commits;
+} PgxRegs;
+void mem_picogx_peek(const Device* dev, PgxRegs* out);
+
+/* How many bytes of the Device struct a save blob of `version` carries
+ * (before the appended expansion RAM); 0 for a version mem_load refuses.
+ * v1 predates the PicoGX tail, v2 predates its busy time. */
+size_t mem_blob_state_size(uint8_t version);
+
 /* Wire the ASIC handle whose asic_unlocked() gates the RMR2 low-ROM remap. Live
  * wiring (like the attach_* above); no-op effect until a cartridge is loaded.
  */
