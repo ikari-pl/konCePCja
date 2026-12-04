@@ -136,6 +136,15 @@ void Machine::attach_cartridge(const uint8_t* image, size_t bytes) {
   mem_load_cartridge(&mdev_, image, bytes);
 }
 
+void Machine::attach_picogx(uint8_t* save16k) {
+  mem_attach_picogx(&mdev_, save16k);
+}
+uint32_t Machine::picogx_commits() const { return mem_picogx_commits(&mdev_); }
+void Machine::picogx_set_busy_frames(uint16_t frames) {
+  mem_picogx_set_busy_frames(&mdev_, frames);
+}
+void Machine::picogx_frame() { mem_picogx_frame(&mdev_); }
+
 // pointer written through a cast or passed to a non-const callee.
 // NOLINTNEXTLINE(readability-non-const-parameter)
 bool Machine::insert_disk(uint8_t* dsk, size_t len, uint8_t unit) {
@@ -1305,6 +1314,10 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
   m->fs_advance_chars(j + 1);
   m->fs_render_below(j);
   asic_fast_mem_write(&m->adev_, addr, val);  // claims: guard == page_claim
+  // A page write can move the ASIC's INT line: a DCSR write releases a kept
+  // DMA interrupt (IVR bit 0 = 1), IVR/PRI change its sources. Re-poll at
+  // the next boundary, or the CPU takes the cleared interrupt from the cache.
+  m->fs_irq_tmax_ = 0;
   // A page write can enable a DMA channel; the sequencer steals bus
   // masters the batch driver cannot model — leave the frame's remainder
   // to the per-cycle loop (F7 scope note in asic.h).
