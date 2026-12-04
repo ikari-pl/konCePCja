@@ -544,6 +544,21 @@ TEST_F(DebugTargetRemoteTest, TheCoreWindowsDrawTheRemoteCore) {
   EXPECT_TRUE(
       target_.known(dbg::View::kCpu, static_cast<word>(want.pc - 16), 64));
   EXPECT_EQ(dt.debug_target().regs().PC.w.l, want.pc);
-  EXPECT_FALSE(target_.known(dbg::View::kCpu, 0x2000, 1))
-      << "a range no window shows was fetched";
+  // An address no window shows: away from PC, SP, the first rows of Memory
+  // Hex and the three bytes before each of the Stack's 32 return addresses
+  // (which hold whatever the fake memory says), so it depends on no layout.
+  auto shown_by_stack = [&](std::uint32_t a) {
+    for (int i = 0; i < 32; ++i) {
+      std::uint32_t const at = (want.sp + (i * 2)) & 0xFFFFU;
+      std::uint32_t const value =
+          reads_.memory[at] | (reads_.memory[(at + 1) & 0xFFFFU] << 8);
+      if (a + 64 >= value && a <= value + 64) return true;
+    }
+    return false;
+  };
+  std::uint32_t unshown = 0x2000;
+  while (shown_by_stack(unshown)) unshown += 0x100;
+  ASSERT_LT(unshown, 0xC000u);
+  EXPECT_FALSE(target_.known(dbg::View::kCpu, static_cast<word>(unshown), 1))
+      << "a range no window shows was fetched: &" << std::hex << unshown;
 }

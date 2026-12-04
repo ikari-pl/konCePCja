@@ -42,7 +42,7 @@ constexpr int kMaxInstrLen = 4;
 struct RawInstr {
   const Z80Opcode* op = nullptr;  // matched table entry, or null (unknown)
   byte length = 1;  // total bytes consumed (1 for the db fallback)
-  byte bytes[kMaxInstrLen] = {};   // instruction bytes in memory order
+  byte bytes[kMaxInstrLen] = {};  // instruction bytes in memory order
   // Where the immediate/displacement run starts in bytes[]: an index, not a
   // pointer, so a copy of the struct (a return without the copy elided, as
   // MSVC's debug builds do) still points into its own bytes.
