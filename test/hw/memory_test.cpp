@@ -837,3 +837,89 @@ TEST(Memory, RomAccessorsFollowTheCartridgeMap) {
   EXPECT_EQ(mem_upper_rom(&rig.dev, 0x82)[0], 0xB2);
   EXPECT_EQ(mem_upper_rom(&rig.dev, 0x9F)[0], 0xB0) << "past the image: 0";
 }
+
+// mem_slot_source: the 16K-slot labels the IPC step-trace prints. RAM pages
+// follow the PAL table for all eight configurations, and agree with what a CPU
+// read of the slot actually returns (seed_all marks base pages 0xA0+page,
+// expansion pages 0xE0+page-4).
+TEST(Memory, SlotSourceFollowsThePalTableForEveryConfig) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> expansion(64 * 1024);
+  seed_all(rig, expansion);
+  mem_fast_io_write(&rig.dev, 0x7F00, 0x8C);  // both ROMs off
+  // The 6128 PAL slot->page table, written out independently of memory.cpp.
+  static constexpr uint8_t kPalPages[8][4] = {
+      {0, 1, 2, 3}, {0, 1, 2, 7}, {4, 5, 6, 7}, {0, 3, 2, 7},
+      {0, 4, 2, 3}, {0, 5, 2, 3}, {0, 6, 2, 3}, {0, 7, 2, 3}};
+  for (uint8_t cfg = 0; cfg < 8; ++cfg) {
+    mem_fast_io_write(&rig.dev, 0x7F00, static_cast<uint8_t>(0xC0 | cfg));
+    for (uint8_t slot = 0; slot < 4; ++slot) {
+      MemSlotSource const src = mem_slot_source(&rig.dev, slot);
+      uint8_t const page = kPalPages[cfg][slot];
+      EXPECT_EQ(src.kind, MEM_SLOT_RAM) << "cfg=" << +cfg << " slot=" << +slot;
+      EXPECT_EQ(src.number, page) << "cfg=" << +cfg << " slot=" << +slot;
+      uint8_t const want = page < 4 ? static_cast<uint8_t>(0xA0 + page)
+                                    : static_cast<uint8_t>(0xE0 + page - 4);
+      EXPECT_EQ(mem_peek_cpu(&rig.dev, static_cast<uint16_t>(slot << 14)), want)
+          << "cfg=" << +cfg << " slot=" << +slot;
+    }
+  }
+}
+
+TEST(Memory, SlotSourceWithoutExpansionIsAlwaysTheBasePages) {
+  MemRig rig;
+  make_mem(rig);
+  mem_fast_io_write(&rig.dev, 0x7F00, 0x8C);
+  mem_fast_io_write(&rig.dev, 0x7F00, 0xC2);  // inert: no expansion attached
+  for (uint8_t slot = 0; slot < 4; ++slot) {
+    EXPECT_EQ(mem_slot_source(&rig.dev, slot).kind, MEM_SLOT_RAM);
+    EXPECT_EQ(mem_slot_source(&rig.dev, slot).number, slot);
+  }
+}
+
+TEST(Memory, SlotSourceNamesTheRomServingEachSlot) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> expansion(64 * 1024);
+  seed_all(rig, expansion);
+  std::vector<uint8_t> amsdos(0x4000, 0xA7);
+  mem_attach_rom(&rig.dev, 7, amsdos.data());
+
+  mem_fast_io_write(&rig.dev, 0x7F00, 0x80);  // both ROMs on
+  mem_fast_io_write(&rig.dev, 0x7F00, 0xC1);  // slot 3 RAM page 7 under ROM
+  EXPECT_EQ(mem_slot_source(&rig.dev, 0).kind, MEM_SLOT_LOWER_ROM);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 1).kind, MEM_SLOT_RAM);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).kind, MEM_SLOT_UPPER_ROM);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 0);  // built-in upper ROM
+  mem_fast_io_write(&rig.dev, 0xDF00, 7);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).kind, MEM_SLOT_UPPER_ROM);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 7);
+  mem_fast_io_write(&rig.dev, 0xDF00, 3);  // unpopulated: BASIC answers
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 0);
+
+  mem_fast_io_write(&rig.dev, 0x7F00, 0x88);  // upper ROM off
+  EXPECT_EQ(mem_slot_source(&rig.dev, 0).kind, MEM_SLOT_LOWER_ROM);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).kind, MEM_SLOT_RAM);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 7);
+  mem_fast_io_write(&rig.dev, 0x7F00, 0x84);  // lower ROM off, upper on
+  EXPECT_EQ(mem_slot_source(&rig.dev, 0).kind, MEM_SLOT_RAM);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 0).number, 0);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).kind, MEM_SLOT_UPPER_ROM);
+}
+
+TEST(Memory, SlotSourceNamesCartridgeBanksOnAPlus) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> expansion(64 * 1024);
+  seed_all(rig, expansion);
+  std::vector<uint8_t> cart(4 * 0x4000, 0xCC);
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  mem_fast_io_write(&rig.dev, 0x7F00, 0x80);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 0).kind, MEM_SLOT_CART);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 0).number, 0);  // boot: OS bank
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).kind, MEM_SLOT_CART);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 1);  // boot: BASIC bank
+  mem_fast_io_write(&rig.dev, 0xDF00, 7);             // AMSDOS -> bank 3
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 3);
+}

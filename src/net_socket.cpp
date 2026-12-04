@@ -36,7 +36,7 @@ bool set_nonblocking(NativeSocket s) {
   u_long on = 1;
   return ioctlsocket(s, FIONBIO, &on) == 0;
 }
-void no_sigpipe(NativeSocket /*s*/) {}
+bool no_sigpipe(NativeSocket /*s*/) { return true; }
 void close_native(NativeSocket s) { closesocket(s); }
 
 // SO_REUSEADDR means something else on Windows: it lets a second socket bind
@@ -86,13 +86,16 @@ bool set_nonblocking(NativeSocket s) {
   return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 // A send() to a peer that went away must fail with EPIPE, not kill the
-// emulator with SIGPIPE.
-void no_sigpipe(NativeSocket s) {
+// emulator with SIGPIPE. False when the option could not be set: macOS
+// refuses it (EINVAL) on a connection the peer already reset, and a send on
+// that socket would then raise SIGPIPE (beads-um90).
+bool no_sigpipe(NativeSocket s) {
 #ifdef __APPLE__
   int one = 1;
-  setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+  return setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
 #else
   (void)s;
+  return true;
 #endif
 }
 void close_native(NativeSocket s) { ::close(s); }
@@ -166,11 +169,12 @@ Socket listen_loopback(int port, int backlog) {
 Socket accept_client(Socket listener) {
   NativeSocket const s = ::accept(native(listener), nullptr, nullptr);
   if (wrap(s) == kInvalidSocket) return kInvalidSocket;
-  if (!set_nonblocking(s)) {
+  // A connection that cannot be kept from raising SIGPIPE is one the peer
+  // has already reset: drop it.
+  if (!set_nonblocking(s) || !no_sigpipe(s)) {
     close_native(s);
     return kInvalidSocket;
   }
-  no_sigpipe(s);
   no_delay(s);
   return wrap(s);
 }
@@ -179,11 +183,10 @@ Socket connect_loopback(int port, int timeout_ms) {
   if (port <= 0 || port > 65535) return kInvalidSocket;
   NativeSocket const s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (wrap(s) == kInvalidSocket) return kInvalidSocket;
-  if (!set_nonblocking(s)) {
+  if (!set_nonblocking(s) || !no_sigpipe(s)) {
     close_native(s);
     return kInvalidSocket;
   }
-  no_sigpipe(s);
   no_delay(s);
   sockaddr_in const addr = loopback(port);
   if (::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=

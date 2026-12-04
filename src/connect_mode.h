@@ -1,0 +1,65 @@
+#pragma once
+
+// `koncepcja --connect <port>`: the GUI binary as the frontend of a remote
+// core (beads-3sp.3, phase 5 of beads-cv2). It builds no machine. A
+// remote::Session (remote_session.h) holds the KCPC connection and the frame
+// ring; its frames reach the window through the same presenter, video ring
+// and frame signal the local machine's do, so the render thread, plugins,
+// CRT shaders and ImGui stay as they are.
+//
+// This file is the seam between that session and the rest of the program:
+// the mode flag everything else asks, which actions a frontend offers, the
+// frontend's own text IPC (decision D-F) and its main loop.
+//
+// What is off in --connect, in this slice: every menu, key and IPC command
+// that acts on a machine (input is beads-3sp.4, machine control 3sp.5,
+// DevTools 3sp.6), audio (decision D4) and the Settings dialog. What is on:
+// the picture, the run state, pause/run and taking control, fullscreen,
+// screenshots, quitting.
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "remote_session.h"
+
+// True once koncpc_main() took the --connect branch; set before any other
+// thread starts and never changed after.
+bool koncpc_connect_mode();
+int koncpc_connect_port();
+void koncpc_connect_set_port(int port);
+
+// Whether the menu action `action` (a KONCPC_KEYS value) does anything in
+// this process. Everything is available to a local machine; a frontend
+// offers only the host's own actions and pause/run.
+bool koncpc_action_available(int action);
+
+// koncpc_menu_action()'s --connect half: true when the caller should carry
+// on with the local handling (an action of the host's own), false when this
+// handled or refused it.
+bool koncpc_connect_menu_action(int action);
+
+// The frontend's text IPC (decision D-F). nullopt for a command the normal
+// handler answers the same way in both modes (ping, version, gui, quit);
+// otherwise the reply. A command that needs a local machine is refused with
+// `ERR 409 no-local-machine`.
+std::optional<std::string> koncpc_connect_ipc(
+    const std::vector<std::string>& parts);
+
+// The session, for the UI: copies, never a wait on the socket.
+remote::Status koncpc_connect_status();
+void koncpc_connect_post(remote::Command command);
+bool koncpc_connect_copy_shown(std::vector<std::uint8_t>& rgb24,
+                               std::uint64_t& seq, bool& paused);
+
+// Starts the session (frames go to the window), and stops it: first thing
+// in the teardown, before the video it presents into goes.
+void koncpc_connect_start();
+void koncpc_connect_stop();
+
+#ifdef KONCPC_SDL
+// The main loop of a --connect frontend, in place of the local machine's.
+// Returns only through cleanExit(), which ends the process.
+[[noreturn]] void koncpc_connect_main_loop();
+#endif

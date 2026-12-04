@@ -163,7 +163,6 @@ endif
 
 ifndef RELEASE
 GIT_HASH = $(shell git rev-parse --verify HEAD)
-COMMON_CFLAGS += -DHASH=\"$(GIT_HASH)\"
 endif
 
 # THE single source of truth for the version: .release-please-manifest.json,
@@ -360,6 +359,11 @@ $(shell printf '%s' '$(KONCPC_MODERN_UI)' | cmp -s - $(UI_STAMP) 2>/dev/null \
 
 $(OBJECTS) $(TEST_OBJECTS): $(VERSION_STAMP)
 $(OBJDIR)/src/argparse.o $(OBJDIR)/src/kon_cpc_ja.o: $(HASH_STAMP)
+# Only these two files read HASH. Defining it for every file would change
+# every compile command on each commit, so ccache in CI would miss them all.
+ifdef GIT_HASH
+$(OBJDIR)/src/argparse.o $(OBJDIR)/src/kon_cpc_ja.o: COMMON_CFLAGS += -DHASH=\"$(GIT_HASH)\"
+endif
 
 .PHONY: all appimage check_deps clean deb_pkg debian-changelog debug debug_flag distrib doc tags unit_test e2e_test e2e_test_slow install doxygen coverage coverage-report coverage-clean sim sim_headless bench pgo board_only
 
@@ -655,6 +659,12 @@ TEST_CFLAGS = $(COMMON_CFLAGS) -I$(GTEST_DIR)/include -I$(GTEST_DIR) -I$(GMOCK_D
 # COMMON_CFLAGS define it baked the build machine's path into every shipped
 # object.  Single-quoted so a checkout path containing spaces still builds.
 TEST_CFLAGS += '-DKONCPC_SOURCE_DIR="$(CURDIR)"'
+# Clang accepts C++20 designated initializers under -std=c++17 as an extension;
+# MSVC /std:c++17 rejects them (C7555). Make them an error here so Linux/macOS
+# catch it before MSVC CI. GCC has no such flag; it only warns, and only under -pedantic.
+ifneq ($(findstring clang,$(shell $(CXX) --version 2>/dev/null)),)
+TEST_CFLAGS += -Werror=c++20-designator
+endif
 GTEST_DIR = googletest/googletest/
 GMOCK_DIR = googletest/googlemock/
 

@@ -149,8 +149,8 @@ jobs:
 
       - name: Install glslang-tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y glslang-tools
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y glslang-tools
 
       - name: Compile GLSL → SPIRV
         run: |

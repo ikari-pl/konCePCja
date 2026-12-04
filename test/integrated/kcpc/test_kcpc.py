@@ -235,7 +235,13 @@ class Core:
     def __enter__(self) -> 'Core':
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(self, exc_type, exc, tb) -> None:
+        # A connection the core reset or closed under a test: say whether the
+        # core crashed or exited, and what it last logged, before it is
+        # killed (beads-um90). The text IPC's own errors already carry this.
+        if isinstance(exc, (OSError, KcpcClosed)):
+            print(f'    {exc_type.__name__}: {exc}; {self.post_mortem()}',
+                  flush=True)
         self.stop()
 
 
@@ -326,7 +332,7 @@ def test_manifest_port_and_hello() -> None:
     """Acceptance 4: the manifest prints ports.binary and a client that uses
     only that value completes HELLO; the reply describes this very core."""
     with Core() as core:
-        assert core.manifest.get('manifest_version') == '3', core.manifest
+        assert core.manifest.get('manifest_version') == '4', core.manifest
         port = core.binary_port
         assert port not in (int(core.manifest['ports.ipc']),
                             int(core.manifest['ports.telnet']))
@@ -2206,7 +2212,12 @@ def test_a_text_ipc_fill_is_one_change_beside_reads() -> None:
         with controller(core, 'test_kcpc spinner') as c:
             assert core.ipc('wait vbl 60 20000').startswith('OK')
             spin(core, c)
-            fills = 0
+            # The block holds whatever the machine left there until the
+            # first fill lands; fill it once before the reader starts, or a
+            # slow host reads those leftovers and calls them a torn fill.
+            resp = core.ipc(f'mem fill {addr:#x} {length:#x} 55')
+            assert resp.startswith('OK'), resp
+            fills = 1
             torn: List[str] = []
             stop = threading.Event()
             errors: List[str] = []

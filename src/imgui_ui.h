@@ -12,6 +12,7 @@
 // modern-UI callers keep compiling unchanged.
 
 #include <string>
+#include <vector>
 
 #include "imgui.h"
 #include "imgui_state.h"
@@ -76,6 +77,10 @@ bool imgui_any_keyboard_ui_active();
 void imgui_toast(
     const std::string& message,
     ImGuiUIState::ToastLevel level = ImGuiUIState::ToastLevel::Info);
+// The render thread's half of imgui_toast(), which any thread may call: ages
+// the toasts by `dt` seconds, drops the expired ones and copies the rest into
+// `shown`, oldest first, all under the toasts' lock.
+void imgui_toasts_tick(float dt, std::vector<ImGuiUIState::Toast>& shown);
 
 // MRU (recent files): koncpc_mru_push() in ipc_mru.h.
 

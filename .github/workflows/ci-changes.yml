@@ -1,0 +1,78 @@
+name: CI changes
+
+# Reusable: decides whether the build-and-test jobs need to run. A PR (or
+# merge-queue entry) that only touches documentation skips them; everything
+# else, and every push or release, builds. See .github/scripts/ci-changes.sh
+# for what counts as documentation.
+#
+# Callers gate their jobs on `needs.changes.outputs.code != 'false'`, so an
+# empty output (this job failed or was cancelled) means BUILD, never skip.
+# Required checks stay satisfied when skipped: a skipped job reports success,
+# and the MSVC matrix gates its steps, not the job, so its four required
+# check names still appear.
+
+on:
+  workflow_call:
+    outputs:
+      code:
+        description: "'false' when only documentation changed, otherwise 'true'"
+        value: ${{ jobs.classify.outputs.code }}
+
+permissions:
+  contents: read
+
+jobs:
+  classify:
+    name: Classify changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.decide.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts
+            README.md
+            LICENSE.md
+            NOTICE.md
+            docs/ipc-protocol.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MQ_BASE: ${{ github.event.merge_group.base_sha }}
+          MQ_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) base=$PR_BASE; head=$PR_HEAD ;;
+            merge_group)  base=$MQ_BASE; head=$MQ_HEAD ;;
+            *) echo "code=true" >> "$GITHUB_OUTPUT"; echo "$EVENT: always build"; exit 0 ;;
+          esac
+          # The compare API lists at most 300 files; a list that long is
+          # treated as unknown (build). Any API failure also builds.
+          if ! files=$(gh api "repos/$REPO/compare/$base...$head" --jq '.files[].filename'); then
+            echo "code=true" >> "$GITHUB_OUTPUT"; echo "compare failed: build"; exit 0
+          fi
+          if [ "$(printf '%s\n' "$files" | grep -c .)" -ge 300 ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; echo "300+ files: build"; exit 0
+          fi
+          printf '%s\n' "$files"
+          printf '%s\n' "$files" | .github/scripts/ci-changes.sh | tee -a "$GITHUB_OUTPUT"
+      - name: Documentation checks (docs-only change)
+        if: steps.decide.outputs.code == 'false'
+        # The file-level checks of test/licence_files_test.cpp, which a
+        # docs-only change skips with the build. Keep them in step.
+        run: |
+          test -f LICENSE.md || { echo "::error::LICENSE.md is missing"; exit 1; }
+          test -f NOTICE.md || { echo "::error::NOTICE.md is missing"; exit 1; }
+          test -f docs/ipc-protocol.md || { echo "::error::docs/ipc-protocol.md is missing"; exit 1; }
+          grep -qF '(docs/ipc-protocol.md)' README.md || {
+            echo "::error::README.md no longer links docs/ipc-protocol.md (test/licence_files_test.cpp)"; exit 1; }
+          echo "Documentation-only change: build and tests skipped."

@@ -11,6 +11,8 @@
 
 namespace fs = std::filesystem;
 
+extern t_CPC CPC;
+
 class ConfigProfileTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -300,4 +302,21 @@ TEST_F(ConfigProfileTest, ReadProfileAcceptsBothCommentStyles) {
   ASSERT_EQ(ConfigProfileManager::read_profile(path, p), "");
   EXPECT_EQ(p.model, 1u);
   EXPECT_EQ(p.ram_size, 64u) << "'#' inline comment leaked into the value";
+}
+
+// A profile's playback_rate/bits/stereo do not reach CPC: the board makes one
+// audio format, and the audio stream and the WAV/AVI headers must declare it
+// (beads-lltf). The values stay in the file for the round trip.
+TEST_F(ConfigProfileTest, LoadKeepsTheBoardAudioFormat) {
+  {
+    std::ofstream f(test_dir_ / "oddsound.kpf");
+    f << "playback_rate = 0\nbits = 0\nstereo = 0\nvolume = 40\n";
+  }
+  t_CPC const saved = CPC;  // load() applies the whole profile
+  ASSERT_EQ(mgr_.load("oddsound"), "");
+  EXPECT_EQ(CPC.snd_playback_rate, 2u);
+  EXPECT_EQ(CPC.snd_bits, 1u);
+  EXPECT_EQ(CPC.snd_stereo, 1u);
+  EXPECT_EQ(CPC.snd_volume, 40u);  // the rest of the profile applies
+  CPC = saved;
 }

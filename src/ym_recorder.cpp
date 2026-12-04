@@ -1,5 +1,6 @@
 #include "ym_recorder.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -37,31 +38,46 @@ std::string YmRecorder::start(const std::string& path) {
   if (!f) {
     return std::string("cannot open file: ") + strerror(errno);
   }
-  fclose(f);
+  if (fclose(f) != 0) {
+    return std::string("cannot close file: ") + strerror(errno);
+  }
 
   path_ = path;
   frames_.clear();
   recording_ = true;
-  error_ = false;
+  error_.clear();
+  active_.store(true);
   return "";
 }
 
 uint32_t YmRecorder::stop() {
+  return static_cast<uint32_t>(stop_and_report().count);
+}
+
+RecordingStopResult YmRecorder::stop_and_report() {
   std::scoped_lock const lock(mutex_);
+  RecordingStopResult r;
   if (!recording_) {
-    return 0;
+    return r;
   }
 
   recording_ = false;
+  active_.store(false);
   uint32_t const count = static_cast<uint32_t>(frames_.size());
 
+  errno = 0;
   if (!write_ym5_file()) {
-    error_ = true;
+    error_ = std::string("cannot write: ") +
+             (errno != 0 ? strerror(errno) : "I/O error");
   }
 
+  r.was_recording = true;
+  r.path = path_;
+  r.count = count;
+  r.error = error_;
   path_.clear();
   frames_.clear();
-  return count;
+  return r;
 }
 
 void YmRecorder::capture_frame(const uint8_t* regs) {
@@ -75,12 +91,12 @@ void YmRecorder::capture_frame(const uint8_t* regs) {
   frames_.push_back(frame);
 }
 
-bool YmRecorder::is_recording() const {
+bool YmRecorder::has_error() const {
   std::scoped_lock const lock(mutex_);
-  return recording_;
+  return !error_.empty();
 }
 
-bool YmRecorder::has_error() const {
+std::string YmRecorder::error() const {
   std::scoped_lock const lock(mutex_);
   return error_;
 }

@@ -40,6 +40,7 @@
 #include "autotype.h"
 #include "avi_recorder.h"
 #include "configuration.h"
+#include "connect_mode.h"
 #include "cpc_key_tables.h"
 #include "cpc_machine.h"
 #include "crtc_types.h"
@@ -111,6 +112,7 @@ KoncepcjaIpcServer* g_ipc = new KoncepcjaIpcServer();
 #include "imgui_ui_testable.h"
 #include "log.h"
 #include "portable-file-dialogs.h"
+#include "ram_fill.h"
 #include "savepng.h"
 #include "session_recording.h"
 #include "silicon_disc.h"
@@ -336,9 +338,10 @@ uint64_t lastFrameStart =
 }  // namespace
 
 namespace {
+// set_osd_message() is called from any thread (a reset over the text IPC
+// sets "Machine reset"); the render thread draws the text (beads-um90).
+std::mutex osd_mutex;
 dword osd_timing;
-}  // namespace
-namespace {
 std::string osd_message;
 }  // namespace
 
@@ -417,8 +420,11 @@ dword freq_table[MAX_FREQ_ENTRIES] = {11025, 22050, 44100, 48000, 96000};
 #include "font.h"
 
 void set_osd_message(const std::string& message, uint32_t for_milliseconds) {
-  osd_timing = host_ticks_ms() + for_milliseconds;
-  osd_message = " " + message;
+  {
+    std::scoped_lock const lock(osd_mutex);
+    osd_timing = host_ticks_ms() + for_milliseconds;
+    osd_message = " " + message;
+  }
   // Unify feedback channels (beads-49l): in GUI mode also surface the message
   // as a toast, so the same action gives consistent feedback whether it was
   // triggered by a shortcut/menu (this OSD path) or a file dialog (which
@@ -548,6 +554,12 @@ config::ConfigMap g_config_baseline;
 // The file loadConfiguration() last read (main thread; the IPC thread gets
 // its own published copy).
 std::string g_config_file;
+// Serializes every configuration write-back (MRU drain, Options Save, IPC
+// `config save` drained on the main thread, autosave-on-exit): same global
+// state (g_config_baseline, CPC.printer/...) and the same INI file. Recursive
+// because koncpc_save_configuration_preserving_intent() calls
+// koncpc_save_live_configuration().
+std::recursive_mutex g_config_save_mutex;
 }  // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
@@ -568,6 +580,8 @@ void koncpc_capture_config_intent() {
 // translation units/tests; internal linkage would break the link
 bool koncpc_save_configuration_preserving_intent() {
   if (!g_config_loaded) return false;
+  // Serialize against every other save path — see g_config_save_mutex.
+  std::scoped_lock const save_lock(g_config_save_mutex);
   // printer / scr_window hold runtime state; write the captured intent so a
   // failed printer_start() or a live fullscreen toggle cannot poison the file.
   // Still required alongside Config::setBaseline(): that guard only skips a
@@ -577,7 +591,11 @@ bool koncpc_save_configuration_preserving_intent() {
   unsigned int const live_scr_window = CPC.scr_window;
   CPC.printer = g_cfg_intent_printer;
   CPC.scr_window = g_cfg_intent_scr_window;
-  std::string const cfg = getConfigurationFilename(true);
+  // Target the file this session loaded, not a re-resolved candidate:
+  // getConfigurationFilename() walks the lookup list again (and can print /
+  // chdir), and its first readable hit need not be g_config_file.
+  std::string const cfg =
+      g_config_file.empty() ? getConfigurationFilename(true) : g_config_file;
   // The serial settings get the same treatment through the override: a
   // "save without restart" edit would otherwise be overwritten by the live
   // (still old) config the next time anything writes the file.
@@ -873,6 +891,17 @@ int emulator_patch_ROM() {
 }
 }  // namespace
 
+// system.ram_fill (ram_fill.h), parsed by loadConfiguration().
+namespace {
+RamFill g_ram_fill;
+// What RAM held at &BD16..&BD18 right after the power-on fill: a fill of &C3 or
+// &CF looks like a jumpblock entry before the firmware has built one.
+constexpr size_t kJumpblockProbe = 3;
+constexpr word kMcStartProgram =
+    0xBD16;  // firmware jumpblock: MC START PROGRAM
+byte g_jumpblock_at_power_on[kJumpblockProbe] = {};
+}  // namespace
+
 void emulator_reset(const CpcRunCause& cause) {
   // Reset mutates the entire board. Under engine=1 the Z80 runs on its own
   // thread, so board_reset() must not race a concurrent run_frame() — a torn
@@ -896,6 +925,7 @@ void emulator_reset(const CpcRunCause& cause) {
     return;
   }
   subcycle_bridge_reset();  // no-op unless the sub-cycle engine is active
+  g_telnet.clear_output();  // drop pre-reset console output (beads-dr4)
   if (CPC.model > 2) {
     if (pbCartridgePages[0] != nullptr) {
       pbROMlo = pbCartridgePages[0];
@@ -1250,6 +1280,14 @@ int emulator_init() {
   io_dispatch_init();
 
   emulator_reset();
+  // RAM at power-on: system.ram_fill (ram_fill.h). Real hardware powers up with
+  // arbitrary contents; a program that reads RAM it never wrote shows up under
+  // a non-zero fill. Only here, at power-on and machine rebuild: a reset keeps
+  // RAM, as on hardware. subcycle_bridge_start() (the caller's next step)
+  // copies this image into the machine's own RAM, which the CPU runs on.
+  ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * size_t{1024});
+  std::memcpy(g_jumpblock_at_power_on, &pbRAM[kMcStartProgram],
+              kJumpblockProbe);
   CPC.paused = false;
   // The cartridge was reloaded above, which freed the image the board was
   // attached to. Point it at the new one — the board holds it raw, and nothing
@@ -1310,7 +1348,7 @@ int koncpc_rebuild_machine() {
   if (!g_serial_interface.config_applied()) g_serial_interface.apply_config();
 
   int err = emulator_init();
-  if (err == 0 && !subcycle_bridge_start()) {
+  if (err == 0 && !subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
     err = ERR_CPC_ROM_MISSING;
   }
 
@@ -1363,11 +1401,6 @@ int cpc_cartridge_insert(const std::string& path) {
   return rc;
 }
 
-namespace {
-constexpr word kMcStartProgram =
-    0xBD16;  // firmware jumpblock: MC START PROGRAM
-}  // namespace
-
 BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   LOG_INFO("Load " << filename << " in memory at offset 0x" << std::hex
                    << offset);
@@ -1417,8 +1450,13 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   } else {
     std::memcpy(&pbRAM[offset], chunk.data(), read);
   }
+  // Decide with the same test the readiness wait uses: a bare opcode at &BD16
+  // is faked by a &C3/&CF ram_fill, so on the grace-period path (no firmware)
+  // report "no jumpblock" (0) instead of the lookalike byte.
   koncpc_inject_launch_regs(z80, static_cast<word>(offset),
-                            z80_read_mem(kMcStartProgram));
+                            koncpc_firmware_jumpblock_ready()
+                                ? z80_read_mem(kMcStartProgram)
+                                : byte{0});
   if (subcycle_bridge_active()) subcycle_bridge_regs_to_machine();
   lease.restore_run_state();
   return BinLoadResult::Ok;
@@ -1435,10 +1473,24 @@ bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16) {
   return opcode_at_bd16 == kRst1LowJump || opcode_at_bd16 == kJp;
 }
 
+// External API consumed by other translation units/tests; internal linkage
+// would break the link.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+bool koncpc_firmware_jumpblock_built(const byte* now, const byte* at_power_on) {
+  // A fill of &C3 or &CF (or a seeded one) can leave an entry opcode at &BD16
+  // before the firmware has run. The firmware's entry is opcode + address, so
+  // the three bytes are never the power-on ones: require them to have changed.
+  return koncpc_firmware_jumpblock_present(now[0]) &&
+         std::memcmp(now, at_power_on, kJumpblockProbe) != 0;
+}
+
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 bool koncpc_firmware_jumpblock_ready() {
-  return koncpc_firmware_jumpblock_present(z80_read_mem(kMcStartProgram));
+  byte now[kJumpblockProbe];
+  for (size_t i = 0; i < kJumpblockProbe; ++i)
+    now[i] = z80_read_mem(static_cast<word>(kMcStartProgram + i));
+  return koncpc_firmware_jumpblock_built(now, g_jumpblock_at_power_on);
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
@@ -1596,14 +1648,6 @@ void audio_push_buffer(const byte* data, int len) {
   }
   audio_last_push_tick = now;
   audio_push_count++;
-  if (g_wav_recorder.is_recording()) {
-    g_wav_recorder.write_samples(data, static_cast<uint32_t>(len));
-  }
-  if (g_avi_recorder.is_recording()) {
-    g_avi_recorder.capture_audio_samples(
-        reinterpret_cast<const int16_t*>(data),
-        static_cast<size_t>(len) / sizeof(int16_t));
-  }
 }
 }  // namespace
 
@@ -3153,6 +3197,9 @@ void capture_device_config(t_CPC& CPC) {
 
 bool koncpc_save_live_configuration(const std::string& path,
                                     const SerialConfig* serial_override) {
+  // Same serialization as the intent-preserving path; recursive because that
+  // path calls this one while holding the mutex.
+  std::scoped_lock const save_lock(g_config_save_mutex);
   capture_device_config(CPC);
   if (serial_override != nullptr) CPC.devices.serial = *serial_override;
   return saveConfiguration(CPC, path);
@@ -3188,6 +3235,19 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
                 0x1e;  // OEM is Amstrad, video refresh is 50Hz
   CPC.ram_size = conf.getIntValue("system", "ram_size", 128);
   asic_set_dma_psg_restore(conf.getIntValue("asic", "dma_psg_restore", 1));
+  {
+    const std::string fill = conf.getStringValue("system", "ram_fill", "0");
+    if (const auto parsed = ram_fill_parse(fill)) {
+      g_ram_fill = *parsed;
+    } else {
+      LOG_WARNING("system.ram_fill=" << fill
+                                     << " is not understood; using 0 (RAM "
+                                        "starts zeroed). Expected a byte (255 "
+                                        "or 0xFF), aa55, rand:<seed> or "
+                                        "sparse:<seed>[:<per mille>]");
+      g_ram_fill = RamFill{};
+    }
+  }
   if (!is_valid_ram_size(CPC.ram_size)) {
     CPC.ram_size = 128;  // default to 128KB
   }
@@ -3368,9 +3428,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     if (pol < 0 || pol > 4) pol = 0;
     subcycle_bridge_set_tier_policy(static_cast<BridgeTierPolicy>(pol));
   }
-  CPC.snd_playback_rate = 2;  // 44100 — the board's fixed output format
-  CPC.snd_bits = 1;
-  CPC.snd_stereo = 1;
+  cpc_force_board_audio_format(CPC);
   CPC.snd_volume = read_clamped("sound", "volume", 80, 0, 100);
   CPC.snd_pp_device = read_flag("sound", "pp_device", 0);
   CPC.devices.amdrum = read_flag("sound", "amdrum", 0) != 0;
@@ -3906,6 +3964,8 @@ void koncpc_toggle_fullscreen() {
 #endif
 
 void koncpc_menu_action(int action) {
+  // A --connect frontend has no machine for most of these to act on.
+  if (koncpc_connect_mode() && !koncpc_connect_menu_action(action)) return;
   switch (action) {
     case KONCPC_GUI: {
       showGui();
@@ -4155,14 +4215,32 @@ void loadBreakpoints() {
 }  // namespace
 
 kcpc::Status dumpScreenTo(const std::string& path) {
+  std::vector<uint8_t> rgb;
+  if (koncpc_connect_mode()) {
+    // A frontend's frame is the one it shows (the remote core's).
+    std::uint64_t seq = 0;
+    bool paused = false;
+    if (!koncpc_connect_copy_shown(rgb, seq, paused)) {
+      return kcpc::Status::kNotPresent;
+    }
+    return koncpc_save_frame_png(rgb, path);
+  }
   // The machine's own frame, copied between two frames (beads-2hoi). Never
   // back_surface or the ring's published buffer: the frame runner blits into
   // the one and takes the other back as its next target beside the caller.
-  std::vector<uint8_t> rgb;
   kcpc::Stamp stamp;
   if (kcpc::Status const copied = kcpc_host_frame_copy(rgb, stamp);
       copied != kcpc::Status::kOk) {
     return copied;
+  }
+  return koncpc_save_frame_png(rgb, path);
+}
+
+kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb,
+                                   const std::string& path) {
+  if (rgb.size() !=
+      static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3) {
+    return kcpc::Status::kInternal;
   }
   constexpr int kWidth = subcycle::kFbWidth;
   constexpr int kHeight = subcycle::kFbHeight * 2;
@@ -4249,6 +4327,27 @@ bool quitLosesWrites() {
 }
 
 namespace {
+void finish_recordings() {
+  struct Rec {
+    const char* name;
+    RecordingStopResult result;
+  };
+  Rec const recs[] = {
+      {"WAV", g_wav_recorder.stop_and_report()},
+      {"YM", g_ym_recorder.stop_and_report()},
+      {"AVI", g_avi_recorder.stop_and_report()},
+  };
+  for (const Rec& r : recs) {
+    if (!r.result.was_recording) continue;
+    if (!r.result.error.empty()) {
+      LOG_ERROR(r.name << " recording " << r.result.path
+                       << " not fully written: " << r.result.error);
+    } else {
+      LOG_INFO(r.name << " recording " << r.result.path << " finished at exit");
+    }
+  }
+}
+
 void doCleanUp(bool write_back_discs, bool save_config) {
 #ifdef _WIN32
   timeEndPeriod(1);
@@ -4258,6 +4357,8 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   // timeout) before the teardown below starts pausing/joining the Z80
   // thread out from under it.
   ui_host().await_background_work();
+  // A --connect frontend's session presents into the video torn down below.
+  koncpc_connect_stop();
   // The binary server goes first, while the frame runner is still alive: a
   // client request may hold a pause lease that waits for the runner to go
   // idle. stop() tells the clients and joins every server thread.
@@ -4326,6 +4427,17 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   // included; one that skips cleanup leaves a name the next process with
   // this pid replaces.
   fb_publish_stop();
+
+  // A recording still running is finished like a stop: the WAV's and AVI's
+  // sizes and index written, the YM (held until now) saved. Every exit that
+  // cleans up comes here, a quit, -E, a first signal or a window close
+  // included; quitNow() ends in _exit(), so no destructor would do it
+  // (beads-vtww). The frame runner has ended, so nothing captures while
+  // they stop. A stop waits for the AVI's writer to drain at most four
+  // queued frames; a disc that hangs it hangs the exit, as it would have
+  // hung the frame runner before, and a second signal still ends the
+  // process at once.
+  finish_recordings();
 
   // The machine is stopped for good: the eject below is only queued and is
   // never applied, so a disc's unsaved writes are written back here or not
@@ -4439,8 +4551,11 @@ namespace {
   // state worth recording.  printer / scr_window are restored to the
   // captured intent (refreshed by Options▸Save via
   // koncpc_capture_config_intent) so runtime mutations cannot poison the file.
+  // A --connect frontend keeps its config as it found it: which keys are its
+  // own and which the core's is beads-3sp.5 (decision D-E).
   doCleanUp(koncpc_quit_writes_back_discs(user_was_asked),
-            returnCode == 0 && !g_headless && g_config_loaded);
+            returnCode == 0 && !g_headless && g_config_loaded &&
+                !koncpc_connect_mode());
   _exit(returnCode);
 }
 }  // namespace
@@ -4633,6 +4748,18 @@ dword run_machine_frame(bool limit_now) {
   if (blit_due) s_last_blit = blit_now;
   const std::vector<int16_t>& frame_audio =
       subcycle_bridge_frame(rows, blit_due ? back_surface : nullptr, limit_now);
+  // The recorders take every frame's samples here, before any of the audio
+  // device's gates (sound on, not paused, a device open, its queue not full):
+  // a recording is the machine's output, on a headless core too (beads-vtww).
+  if (g_wav_recorder.is_recording() && !frame_audio.empty()) {
+    g_wav_recorder.write_samples(
+        reinterpret_cast<const uint8_t*>(frame_audio.data()),
+        static_cast<uint32_t>(frame_audio.size() * sizeof(int16_t)));
+  }
+  if (g_avi_recorder.is_recording()) {
+    g_avi_recorder.capture_audio_samples(frame_audio.data(),
+                                         frame_audio.size());
+  }
   if (!frame_audio.empty() && CPC.snd_enabled &&
       !g_emu_paused.load(std::memory_order_relaxed)) {
     audio_push_buffer(reinterpret_cast<const byte*>(frame_audio.data()),
@@ -4817,12 +4944,13 @@ void frame_epilogue() {
     g_ym_recorder.capture_frame(PSG.RegisterAY.Index);
   }
 
-  // AVI video capture — reads back_surface, so it must run before the GUI
-  // thread publishes it to the ring. A skipped frame rendered nothing.
-  if (!CPC.skip_rendering && g_avi_recorder.is_recording()) {
-    g_avi_recorder.capture_video_frame(
-        static_cast<const uint8_t*>(back_surface->pixels), back_surface->w,
-        back_surface->h, back_surface->pitch);
+  // AVI video: the machine's own frame, which stays still until the next
+  // frame starts, copied for the recorder's thread to encode (beads-vtww).
+  // Every frame has one, frameskip or not.
+  static_assert(AviRecorder::kDefaultSourceWidth == subcycle::kFbWidth &&
+                AviRecorder::kDefaultSourceHeight == subcycle::kFbHeight);
+  if (g_avi_recorder.is_recording()) {
+    g_avi_recorder.capture_video_frame(subcycle_bridge_framebuffer());
   }
 
   session_frame();
@@ -5138,13 +5266,18 @@ bool render_one_frame() {
   s_last_present = present_now;
   // Copy the latest published frame into the surface the flip reads.
   video_ring_present();
-  // OSD text — render thread owns osd_message/osd_timing, no race.
-  // Write onto the presented frame (video_render_surface()), not the
-  // Z80's live write buffer.
-  if (host_ticks_ms() < osd_timing) {
+  // OSD text, copied under its lock: any thread may set it. Write onto the
+  // presented frame (video_render_surface()), not the Z80's live write
+  // buffer.
+  std::string osd_text;
+  {
+    std::scoped_lock const lock(osd_mutex);
+    if (host_ticks_ms() < osd_timing) osd_text = osd_message;
+  }
+  if (!osd_text.empty()) {
     print(
         static_cast<byte*>(video_render_surface()->pixels) + CPC.scr_line_offs,
-        osd_message.c_str(), true);
+        osd_text.c_str(), true);
   }
   uint64_t const displayStart = host_perf_counter();
   video_display();  // Phase A: texture upload + ImGui render (~3ms)
@@ -5223,6 +5356,118 @@ void koncpc_render_tracking_tick() {
 }
 #endif  // KONCPC_SDL: threaded GUI loop
 
+namespace {
+// The startup manifest (startup_manifest.h), once every server this process
+// runs has bound. A --connect frontend runs only the text IPC and has no
+// machine of its own: it names the core's port instead.
+void emit_startup_manifest(const std::string& config_file) {
+  StartupManifest manifest;
+#ifdef KONCPC_VERSION_STRING
+  manifest.version = KONCPC_VERSION_STRING;
+#endif
+#ifdef HASH
+  manifest.build = HASH;
+#endif
+  manifest.pid = startup_manifest_self_pid();
+  manifest.headless = g_headless;
+  constexpr int kPortWaitMs = 2000;
+  manifest.ipc_port =
+      startup_manifest_await_port([] { return g_ipc->port(); }, kPortWaitMs);
+  manifest.config_file = config_file;
+  if (koncpc_connect_mode()) {
+    manifest.connect_port = koncpc_connect_port();
+    manifest.has_machine = false;
+    startup_manifest_emit(manifest);
+    return;
+  }
+  manifest.telnet_port =
+      startup_manifest_await_port([] { return g_telnet.port(); }, kPortWaitMs);
+  // Bound synchronously by kcpc_host_start(); 0 when the server is off.
+  manifest.binary_port = kcpc_host_port();
+  if (g_m4_http.is_running()) {
+    manifest.m4_http_port = startup_manifest_await_port(
+        [] { return g_m4_http.port(); }, kPortWaitMs);
+    manifest.m4_bind_ip = g_m4_http.bind_ip();
+  }
+  manifest.model = CPC.model;
+  manifest.ram_size_kb = CPC.ram_size;
+  manifest.run_tier =
+      subcycle_bridge_tier_policy_name(subcycle_bridge_tier_policy());
+  manifest.effective_tier = subcycle_bridge_effective_tier_name();
+  startup_manifest_emit(manifest);
+}
+}  // namespace
+
+#ifdef KONCPC_SDL
+void koncpc_handle_window_geometry_event(const SDL_Event& event) {
+  switch (event.type) {
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
+      // The desktop scale changed (Settings → Display → Scale, or the
+      // window moved to a display with a different setting).  Rescale the
+      // ImGui chrome to match, so it keeps its physical size.
+      if (!mainSDLWindow ||
+          event.window.windowID != SDL_GetWindowID(mainSDLWindow)) {
+        break;
+      }
+      float const density = SDL_GetWindowPixelDensity(mainSDLWindow);
+      float const display_scale = SDL_GetWindowDisplayScale(mainSDLWindow);
+      if (!(density > 0.0F) || !(display_scale > 0.0F)) break;
+      // SDL_GetWindowDisplayScale is pixel density * content scale, so
+      // dividing recovers the content scale — the part expressed in window
+      // coordinates.  On macOS the Retina factor sits in the density,
+      // making this 1.0 there.
+      float const content_scale = display_scale / density;
+
+      // Hold the window at its current size across the resize the new
+      // chrome heights would trigger.  At a fixed scr_scale the CPC image
+      // stays pixel-exact: compute_scale() crops and centres it.  Fit mode
+      // cannot derive a fixed size, so remember chrome+window and grow by
+      // the chrome delta after the bars settle instead of holding.
+      if (CPC.scr_scale == 0) {
+        video_begin_fit_chrome_preserve();
+      } else {
+        video_hold_window_size(750);
+      }
+      ui_host().set_display_scale(content_scale);
+      LOG_INFO("Display scale changed — content scale now "
+               << content_scale << " (display " << display_scale
+               << ", pixel density " << density << ")");
+      break;
+    }
+    case SDL_EVENT_WINDOW_MOVED:
+      // A move — often an OS window-management nudge rather than the user —
+      // may push the main window fully off every display. Rescue it, but
+      // with min_visible=1 so an intentional partial drag is never fought
+      // (only a truly-lost, zero-overlap window is pulled back). Our own
+      // SDL_SetWindowPosition re-fires MOVED once; the next pass sees the
+      // window on-screen and no-ops, so this cannot loop.
+      if (mainSDLWindow &&
+          event.window.windowID == SDL_GetWindowID(mainSDLWindow)) {
+        koncpc_rescue_window_onscreen(mainSDLWindow, 1);
+      }
+      break;
+    default:
+      break;
+  }
+}
+#endif
+
+void koncpc_quit_on_signal() {
+  if (const int sig = g_signal_quit.load(); sig != 0) {
+    cleanExit(koncpc_signal_exit_code(sig), false);
+  }
+}
+
+void koncpc_quit_from_sdl_event() {
+  // Posted by an off-main cleanExit(), or nothing: SDL raised the QUIT on its
+  // own (the last window closing), which is a gesture.
+  if (auto quit = g_quit_mailbox.take()) {
+    cleanExit(quit->code, quit->ask_if_unsaved);
+  } else {
+    cleanExit(0);
+  }
+}
+
 int koncpc_main(int argc, char** argv) {
 #ifdef KONCPC_MODERN_UI
   // Install the ImGui UI host before anything can call ui_host().  This
@@ -5262,6 +5507,15 @@ int koncpc_main(int argc, char** argv) {
     binPath = std::filesystem::absolute(".");
   }
   parseArguments(argc, argv, slot_list, args);
+  if (std::string const conflict = koncpc_connect_conflict(args, slot_list);
+      !conflict.empty()) {
+    fprintf(stderr, "ERROR: %s\n", conflict.c_str());
+    return 1;
+  }
+  // --connect builds no machine: past the window, koncpc_connect_main_loop()
+  // takes over from the local machine's setup and loop (beads-3sp.3).
+  koncpc_connect_set_port(args.connectPort);
+  bool const connect = koncpc_connect_mode();
   g_headless = koncpc_runs_headless(args);
   g_no_dialogs =
       koncpc_dialogs_suppressed_by_env(std::getenv("KONCPC_NO_DIALOGS"));
@@ -5309,7 +5563,9 @@ int koncpc_main(int argc, char** argv) {
       _exit(-1);
     }
   } else {
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
+    // No audio for a --connect frontend (decision D4).
+    if (!SDL_Init(connect ? SDL_INIT_VIDEO
+                          : (SDL_INIT_VIDEO | SDL_INIT_AUDIO))) {
       fprintf(stderr, "SDL_Init() failed: %s\n", SDL_GetError());
       _exit(-1);
     }
@@ -5321,8 +5577,8 @@ int koncpc_main(int argc, char** argv) {
   // konCePCja IPC server (stub)
   g_ipc->start();
 
-  // Telnet console — CPC text mirror on IPC+1
-  g_telnet.start();
+  // Telnet console — CPC text mirror on IPC+1. A frontend has no CPC text.
+  if (!connect) g_telnet.start();
 
   // M4 Board HTTP server — started later after config is loaded (see below)
 
@@ -5337,10 +5593,14 @@ int koncpc_main(int argc, char** argv) {
 
   std::string const config_file = getConfigurationFilename();
   loadConfiguration(CPC, config_file);  // retrieve the emulator configuration
-  apply_device_config(CPC);
+  // The devices open what the config names (a serial output file is opened
+  // "wb", an IDE image created if missing, a TCP or tty backend connected):
+  // a --connect frontend has no machine for them, and the core started from
+  // the same config owns those files.
+  if (!connect) apply_device_config(CPC);
   g_config_loaded = true;
   koncpc_capture_config_intent();
-  if (CPC.printer) {
+  if (CPC.printer && !connect) {
     if (!printer_start()) {  // start capturing printer output, if enabled
       CPC.printer = 0;
     }
@@ -5422,14 +5682,14 @@ int koncpc_main(int argc, char** argv) {
     }
     mouse_init();
 
-    if (CPC.snd_enabled && audio_init()) {
+    if (CPC.snd_enabled && !connect && audio_init()) {
       fprintf(stderr, "audio_init() failed. Sound unavailable this session.\n");
       // Do NOT clear CPC.snd_enabled: it is persisted config intent, and
       // zeroing it turned one bad boot into a permanently silenced cfg.
       // audio_push_buffer() already no-ops while snd_ready is false.
     }
 
-    if (joysticks_init()) {
+    if (!connect && joysticks_init()) {
       fprintf(stderr, "joysticks_init() failed. Joysticks won't work.\n");
     }
   }
@@ -5437,6 +5697,28 @@ int koncpc_main(int argc, char** argv) {
 
 #ifdef DEBUG
   pfoDebug = fopen("./debug.txt", "wt");
+#endif
+
+#ifdef KONCPC_SDL
+  if (connect) {
+    if (g_headless) {
+      // video_init() fell back to the headless plugin: no window to show
+      // the core in.
+      fprintf(stderr, "ERROR: --connect needs a window, and none opened.\n");
+      cleanExit(-1, false);
+    }
+    // The keymap resolves the emulator-command keys (F1, F2, ...), and the
+    // menus print their shortcuts from it: built from CPC.kbd_layout as
+    // emulator_init() builds it for a local machine.
+    CPC.InputMapper = new InputMapper(&CPC);
+    koncpc_reload_host_keymap();
+#ifdef __APPLE__
+    koncpc_setup_macos_menu();
+#endif
+    koncpc_connect_start();
+    emit_startup_manifest(config_file);
+    koncpc_connect_main_loop();
+  }
 #endif
 
   // Extract files to be loaded from the command line args
@@ -5527,7 +5809,7 @@ int koncpc_main(int argc, char** argv) {
   // Bring the pin-level board up before the emulation loop starts —
   // threaded AND headless. There is no other engine: failure to load the
   // system ROM is fatal.
-  if (!subcycle_bridge_start()) {
+  if (!subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
     fprintf(stderr,
             "ERROR: cannot start the emulation core (system ROM missing? "
             "check rom_path=%s)\n",
@@ -5553,36 +5835,7 @@ int koncpc_main(int argc, char** argv) {
   // server probes forward when its default is taken, so a harness must never
   // assume 6543/6544/8080 — and the machine is built and in the tier its
   // first frame runs, which effective_tier reports (beads-m9dq).
-  {
-    StartupManifest manifest;
-#ifdef KONCPC_VERSION_STRING
-    manifest.version = KONCPC_VERSION_STRING;
-#endif
-#ifdef HASH
-    manifest.build = HASH;
-#endif
-    manifest.pid = startup_manifest_self_pid();
-    manifest.headless = g_headless;
-    constexpr int kPortWaitMs = 2000;
-    manifest.ipc_port =
-        startup_manifest_await_port([] { return g_ipc->port(); }, kPortWaitMs);
-    manifest.telnet_port = startup_manifest_await_port(
-        [] { return g_telnet.port(); }, kPortWaitMs);
-    // Bound synchronously by kcpc_host_start(); 0 when the server is off.
-    manifest.binary_port = kcpc_host_port();
-    if (g_m4_http.is_running()) {
-      manifest.m4_http_port = startup_manifest_await_port(
-          [] { return g_m4_http.port(); }, kPortWaitMs);
-      manifest.m4_bind_ip = g_m4_http.bind_ip();
-    }
-    manifest.model = CPC.model;
-    manifest.ram_size_kb = CPC.ram_size;
-    manifest.run_tier =
-        subcycle_bridge_tier_policy_name(subcycle_bridge_tier_policy());
-    manifest.effective_tier = subcycle_bridge_effective_tier_name();
-    manifest.config_file = config_file;
-    startup_manifest_emit(manifest);
-  }
+  emit_startup_manifest(config_file);
 
 #ifdef KONCPC_SDL
   if (!g_headless) {
@@ -6118,50 +6371,9 @@ int koncpc_main(int argc, char** argv) {
         //       the right thing to do here is to restore focus but keep
         //       paused... implementing this require keeping track of pause
         //       source, which will be a pain.
-        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
-          // The desktop scale changed (Settings → Display → Scale, or the
-          // window moved to a display with a different setting).  Rescale the
-          // ImGui chrome to match, so it keeps its physical size.
-          if (!mainSDLWindow ||
-              event.window.windowID != SDL_GetWindowID(mainSDLWindow)) {
-            break;
-          }
-          float const density = SDL_GetWindowPixelDensity(mainSDLWindow);
-          float const display_scale = SDL_GetWindowDisplayScale(mainSDLWindow);
-          if (!(density > 0.0F) || !(display_scale > 0.0F)) break;
-          // SDL_GetWindowDisplayScale is pixel density * content scale, so
-          // dividing recovers the content scale — the part expressed in window
-          // coordinates.  On macOS the Retina factor sits in the density,
-          // making this 1.0 there.
-          float const content_scale = display_scale / density;
-
-          // Hold the window at its current size across the resize the new
-          // chrome heights would trigger.  At a fixed scr_scale the CPC image
-          // stays pixel-exact: compute_scale() crops and centres it.  Fit mode
-          // cannot derive a fixed size, so remember chrome+window and grow by
-          // the chrome delta after the bars settle instead of holding.
-          if (CPC.scr_scale == 0) {
-            video_begin_fit_chrome_preserve();
-          } else {
-            video_hold_window_size(750);
-          }
-          ui_host().set_display_scale(content_scale);
-          LOG_INFO("Display scale changed — content scale now "
-                   << content_scale << " (display " << display_scale
-                   << ", pixel density " << density << ")");
-          break;
-        }
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
         case SDL_EVENT_WINDOW_MOVED:
-          // A move — often an OS window-management nudge rather than the user —
-          // may push the main window fully off every display. Rescue it, but
-          // with min_visible=1 so an intentional partial drag is never fought
-          // (only a truly-lost, zero-overlap window is pulled back). Our own
-          // SDL_SetWindowPosition re-fires MOVED once; the next pass sees the
-          // window on-screen and no-ops, so this cannot loop.
-          if (mainSDLWindow &&
-              event.window.windowID == SDL_GetWindowID(mainSDLWindow)) {
-            koncpc_rescue_window_onscreen(mainSDLWindow, 1);
-          }
+          koncpc_handle_window_geometry_event(event);
           break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
           cpc_auto_pause(CpcAutoPauseSignal::Returned);
@@ -6182,13 +6394,7 @@ int koncpc_main(int argc, char** argv) {
           break;
 
         case SDL_EVENT_QUIT:
-          // Posted by an off-main cleanExit(), or nothing: SDL raised the
-          // QUIT on its own (the last window closing), which is a gesture.
-          if (auto quit = g_quit_mailbox.take()) {
-            cleanExit(quit->code, quit->ask_if_unsaved);
-          } else {
-            cleanExit(0);
-          }
+          koncpc_quit_from_sdl_event();
       }
     }
     // ---- Non-headless: Z80 thread (z80_thread_main) handles emulation ----
