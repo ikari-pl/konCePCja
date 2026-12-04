@@ -5328,6 +5328,178 @@ def test_conditional_debug_matrix():
         return True
 
 
+def test_watch_stops_finish_the_instruction():
+    """A watchpoint / I/O breakpoint stop lands just past the instruction.
+
+    A watch hit latches mid-instruction: the write is still on the bus and the
+    rest of the instruction has not run. The stop finishes the instruction (for
+    LDIR, the iteration, PC back on the LDIR), so at every stop memory holds
+    the byte that tripped it and the registers agree with each other. A second
+    watched access by the SAME instruction (PUSH into a 2-byte watch, LDIR with
+    source and destination both watched) is part of that one stop: it must not
+    come back as an extra stop after the next instruction, with an OLD that is
+    the value just written.
+
+    Program in RAM on a synthetic ROM (no firmware, interrupts never enabled),
+    walked on both the Faithful and the Fast tier.
+    """
+    program = bytes([
+        0xF3,                    # 4000 DI
+        0x31, 0x00, 0x80,        # 4001 LD SP,8000
+        0x3E, 0x22,              # 4004 LD A,22
+        0x32, 0x00, 0x50,        # 4006 LD (5000),A
+        0x21, 0x44, 0x33,        # 4009 LD HL,3344
+        0x22, 0x10, 0x50,        # 400C LD (5010),HL   watched low byte
+        0x22, 0x21, 0x50,        # 400F LD (5021),HL   watched high byte
+        0x31, 0x40, 0x50,        # 4012 LD SP,5040
+        0x01, 0x66, 0x55,        # 4015 LD BC,5566
+        0xC5,                    # 4018 PUSH BC        both bytes watched
+        0x31, 0x00, 0x80,        # 4019 LD SP,8000
+        0x21, 0x00, 0x51,        # 401C LD HL,5100
+        0x11, 0x00, 0x52,        # 401F LD DE,5200
+        0x01, 0x04, 0x00,        # 4022 LD BC,0004
+        0xED, 0xB0,              # 4025 LDIR           src and dst watched
+        0xDD, 0x21, 0x00, 0x53,  # 4027 LD IX,5300
+        0xDD, 0x77, 0x05,        # 402B LD (IX+5),A
+        0x01, 0x00, 0x7F,        # 402E LD BC,7F00
+        0xED, 0x79,              # 4031 OUT (C),A      I/O breakpoint
+        0x18, 0xFE,              # 4033 JR $
+    ])
+    data = {0x5000: '01', 0x5010: '0000', 0x5021: '0000', 0x503E: 'AABB',
+            0x5100: '11121314', 0x5200: '00000000', 0x5305: '00'}
+    # (WP_ADDR, WP_VAL, WP_OLD, PC, {reg: value}, (addr, hex in memory))
+    watch_stops = [
+        (0x5000, 0x22, 0x01, 0x4009, {}, (0x5000, '22')),
+        (0x5010, 0x44, 0x00, 0x400F, {'HL': 0x3344}, (0x5010, '4433')),
+        (0x5022, 0x33, 0x00, 0x4012, {'HL': 0x3344}, (0x5021, '4433')),
+        # PUSH writes the high byte first: ONE stop, at 503F, OLD from before.
+        (0x503F, 0x55, 0xBB, 0x4019, {'SP': 0x503E}, (0x503E, '6655')),
+    ]
+    for i in range(4):  # LDIR: the read of the source trips first
+        watch_stops.append(
+            (0x5100 + i, 0x11 + i, 0x11 + i, 0x4025 if i < 3 else 0x4027,
+             {'BC': 3 - i, 'HL': 0x5101 + i, 'DE': 0x5201 + i},
+             (0x5200, '11121314'[:2 * (i + 1)])))
+    watch_stops.append(
+        (0x5305, 0x22, 0x00, 0x402E, {'IX': 0x5300}, (0x5305, '22')))
+
+    def fields_of(resp):
+        return dict(t.split('=', 1) for t in resp.split()[1:] if '=' in t)
+
+    def walk(emu, tier):
+        cmds = [f'tier set {tier}', 'bp clear', 'wp clear', 'iobp clear',
+                f'mem write 0x4000 {program.hex().upper()}']
+        cmds += [f'mem write {a:#06x} {h}' for a, h in data.items()]
+        # Events armed on a hit the stop ABSORBS (not the one that stops):
+        # PUSH's second byte (503E) and LDIR's destination write (5200).
+        # Each must still fire, once, and cause no stop of its own.
+        cmds += ['mem write 0x6100 0000',
+                 'event once mem=0x503E:0x66 mem write 0x6100 AA',
+                 'event once mem=0x5200:0x11 mem write 0x6101 BB']
+        cmds += ['wp add 0x5000 1 w', 'wp add 0x5010 1 w',
+                 'wp add 0x5022 1 w', 'wp add 0x503E 2 w',
+                 'wp add 0x5100 4 r', 'wp add 0x5200 4 w',
+                 'wp add 0x5305 1 w', 'iobp add 0x7F00 0xFF00 out',
+                 'bp add 0x4033', 'reg set PC 0x4000']
+        for c in cmds:
+            ok, resp = emu.ipc.send_command(c)
+            if not ok:
+                print(f"  FAIL [{tier}]: {c!r}: {resp}")
+                return False
+        problems = []
+        for n, (addr, val, old, pc, regs, (maddr, mhex)) in enumerate(
+                watch_stops):
+            emu.ipc.send_command('run')
+            ok, resp = emu.ipc.wait_bp(5000)
+            if not ok:
+                print(f"  FAIL [{tier}] stop {n}: no stop: {resp}")
+                return False
+            f = fields_of(resp)
+            got = (f.get('WATCH'), f.get('WP_ADDR'), f.get('WP_VAL'),
+                   f.get('WP_OLD'), f.get('PC'))
+            want = ('1', f'{addr:04X}', f'{val:02X}', f'{old:02X}',
+                    f'{pc:04X}')
+            if got != want:
+                problems.append(f"stop {n}: {resp.strip()!r}, want "
+                                f"WATCH/WP_ADDR/VAL/OLD/PC={want}")
+            ok, rpc = emu.ipc.get_reg('PC')
+            if not ok or rpc != pc:
+                problems.append(f"stop {n}: reg PC={rpc:04X}, want {pc:04X}")
+            for r, v in regs.items():
+                ok, got_v = emu.ipc.get_reg(r)
+                if not ok or got_v != v:
+                    problems.append(
+                        f"stop {n}: {r}={got_v:04X}, want {v:04X}")
+            ok, mem = emu.ipc.read_mem(maddr, len(mhex) // 2)
+            if not ok or mem.split()[1].upper() != mhex:
+                problems.append(f"stop {n}: mem {maddr:04X} = {mem!r}, "
+                                f"want {mhex}")
+            # Absorbed same-instruction hits still fire their events.
+            for stop_n, flag_addr, flag in ((3, 0x6100, 'AA'),
+                                            (4, 0x6101, 'BB')):
+                if n != stop_n:
+                    continue
+                for _ in range(20):
+                    ok, mem = emu.ipc.read_mem(flag_addr, 1)
+                    if ok and mem.split()[1].upper() == flag:
+                        break
+                    time.sleep(0.05)
+                else:
+                    problems.append(
+                        f"stop {n}: event on an absorbed hit did not fire "
+                        f"({flag_addr:04X} = {mem!r}, want {flag})")
+            if problems:
+                break
+        if not problems:
+            ok, evl = emu.ipc.send_command('event list')
+            if not ok or 'count=0' not in evl:
+                problems.append(f"events: {evl.strip()!r}, want both "
+                                "one-shots fired exactly once and gone")
+        if not problems:
+            emu.ipc.send_command('run')
+            ok, resp = emu.ipc.wait_bp(5000)
+            f = fields_of(resp) if ok else {}
+            if (not ok or f.get('WATCH') != '0' or f.get('IO') != '1'
+                    or f.get('DIR') != 'OUT' or f.get('PORT') != '7F00'
+                    or f.get('VAL') != '22' or f.get('PC') != '4033'):
+                problems.append(f"OUT stop: {resp.strip()!r}, want IO=1 "
+                                "DIR=OUT PORT=7F00 VAL=22 PC=4033")
+        if not problems:
+            emu.ipc.send_command('run')
+            ok, resp = emu.ipc.wait_bp(5000)
+            f = fields_of(resp) if ok else {}
+            if not ok or f.get('PC') != '4033' or f.get('WATCH') != '0' \
+                    or f.get('IO') == '1':
+                problems.append(f"end: {resp.strip()!r}, want the "
+                                "breakpoint at 4033 and nothing between")
+            ok, mem = emu.ipc.read_mem(0x5200, 4)
+            if not ok or mem.split()[1].upper() != '11121314':
+                problems.append(f"LDIR did not complete: {mem!r}")
+        for c in ('bp clear', 'wp clear', 'iobp clear'):
+            emu.ipc.send_command(c)
+        if problems:
+            print(f"  FAIL [{tier}]: " + '; '.join(problems))
+            return False
+        print(f"  [{tier}] {len(watch_stops) + 2} stops, each just past "
+              "its instruction")
+        return True
+
+    romdir = make_test_rom()
+    try:
+        with EmulatorRunner() as emu:
+            if not emu.start('-O', f'rom.rom_path={romdir}',
+                             '-O', 'system.model=2'):
+                print("  FAIL: emulator would not start with the test ROM")
+                return False
+            emu.ipc.timeout = 20.0
+            if not emu.ipc.pause():
+                print("  FAIL: could not pause")
+                return False
+            return walk(emu, 'faithful') and walk(emu, 'fast')
+    finally:
+        shutil.rmtree(romdir, ignore_errors=True)
+
+
 def test_wait_bp_reports_an_io_stop_as_one():
     """`wait bp` says an I/O breakpoint stopped the machine, and where.
 
@@ -5717,6 +5889,7 @@ def main():
         test_conditional_debug_matrix,
         test_iobp_second_entry_on_same_port_fires,
         test_wait_bp_reports_an_io_stop_as_one,
+        test_watch_stops_finish_the_instruction,
         test_pc_and_mem_events_fire,
         test_debugger_stop_contract,
         test_m4_cat_lists_the_sd_card,
