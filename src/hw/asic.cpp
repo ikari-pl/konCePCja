@@ -116,7 +116,17 @@ struct asic_state {
   // (&F6xx) or one bit at a time (control word &F7xx, bit set/reset), so a
   // latch made either way is seen.
   uint8_t ppi_c_psg = 0;
+  // v5: the master-clock phase (0..15) of the last palette / ink write, 0xFF
+  // = unknown (a fast-path write); the renderer repaints the character on
+  // screen at that moment from the matching pixel (zakcpc HW-35).
+  uint8_t pal_phase = 0xFF;
+  bool pal_wr_prev = false;  // the palette write strobe's previous cycle (edge)
 };
+
+// The pixel offset of a palette write inside the character being shown: one
+// master phase = one 768-wide pixel; calibrated so a Gate Array ink OUT lands
+// 4 pixels in, as AceDL draws it and the GX4000 photo HW-35 shows.
+constexpr int kPalPhaseToPixel = 3;
 
 // asic.dma_psg_restore: after a DMA LOAD, latch the CPU's selected PSG
 // register again (one more AY bus cycle).  On (1) by default - a GX4000
@@ -629,6 +639,17 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
     snoop_classic_palette(a, in->cpu.addr, in->cpu.data);
     if (!in->cpu.m1) snoop_psg_select(a, in->cpu.addr, in->cpu.data);
   }
+  {  // a palette write's phase, at the strobe's first cycle: a Gate Array ink
+     // write (OUT, data 01xxxxxx) or a page write to &6400-&643F
+    const bool ink = in->cpu.iorq && in->cpu.wr && !in->cpu.m1 &&
+                     (in->cpu.addr & 0xC000) == 0x4000 &&
+                     (in->cpu.data >> 6) == 1;
+    const bool pal = in->cpu.mreq && in->cpu.wr && !a->locked && a->page_on &&
+                     in->cpu.addr >= 0x6400 && in->cpu.addr < 0x6440;
+    const bool w = ink || pal;
+    if (w && !a->pal_wr_prev) a->pal_phase = in->clk.phase & 15;
+    a->pal_wr_prev = w;
+  }
 
   // RMR2 (6128+ secondary ROM/register-page map): a Gate-Array fn-2 write
   // (A15=0, A14=1, data 10xxxxxx) with bit5 set, honoured only while unlocked.
@@ -709,7 +730,9 @@ size_t asic_dev_state_size(const void* /*unused*/) {
 }
 void asic_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 4;  // v4 appends the PSG selection snoop; v3 the acknowledge state
+  // v5 appends the palette write phase, v4 the PSG selection snoop, v3 the
+  // acknowledge state.
+  b[0] = 5;
   std::memcpy(b + 1, self, sizeof(asic_state));
   // vid_gen is a session-local cache key, not machine state: zero it in the
   // blob so saves stay canonical (byte-identical for identical hardware
@@ -720,8 +743,10 @@ void asic_load(void* self, const void* buf) {
   asic_state* a = self_of(self);
   const uint32_t live_gen = a->vid_gen;
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 4) {
+  if (b[0] == 5) {
     std::memcpy(self, b + 1, sizeof(asic_state));
+  } else if (b[0] == 4) {
+    std::memcpy(self, b + 1, offsetof(asic_state, pal_phase));
   } else if (b[0] >= 1 && b[0] <= 3) {
     if (b[0] == 3) {
       std::memcpy(self, b + 1, offsetof(asic_state, ppi_a));
@@ -748,6 +773,11 @@ void asic_load(void* self, const void* buf) {
     a->cpu_psg_reg = 0;
     a->ppi_c_psg = 0;
   }
+  if (b[0] >= 1 && b[0] <= 4) {
+    // v1-v4 predate the palette write phase: unknown (no sub-cell repaint).
+    a->pal_phase = 0xFF;
+    a->pal_wr_prev = false;
+  }
   // The blob can come from a file (the .SNA KCDV chunk): keep every field
   // used as an index inside its array.
   if (a->lockpos < 0 || a->lockpos > kLockLen) a->lockpos = 0;
@@ -772,6 +802,7 @@ void asic_load(void* self, const void* buf) {
   hw_load::norm_bool(a->dma_hsync_prev);
   hw_load::norm_bool(a->dma_fired_this_line);
   hw_load::norm_bool(a->pri_pending);
+  hw_load::norm_bool(a->pal_wr_prev);
   // Any load moves the snapshot inputs out from under a cached generation —
   // re-key past every generation this process has seen.
   a->vid_gen = live_gen + 1;
@@ -961,6 +992,14 @@ uint32_t asic_vid_gen(const Device* dev) {
   return static_cast<const asic_state*>(dev->self)->vid_gen;
 }
 
+// The pixel (0..15) of the character on screen from which the last palette
+// write shows; 16 = none known (repaint nothing - the next character).
+int asic_vid_pal_offset(const Device* dev) {
+  const asic_state* a = static_cast<const asic_state*>(dev->self);
+  if (a->pal_phase == 0xFF) return 16;
+  return (a->pal_phase + kPalPhaseToPixel) & 15;
+}
+
 uint16_t asic_vid_palette(const Device* dev, int index) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   const int i = index & 0x1F;
@@ -1023,7 +1062,8 @@ void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
   if (enabled) *enabled = a->dma_enabled[c];
 }
 
-void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val) {
+void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val,
+                        int phase) {
   asic_state* a = static_cast<asic_state*>(dev->self);
   if (!a->plugged) return;
   // The knock: CRTC register-select decode, one FSM feed per access (the
@@ -1031,6 +1071,8 @@ void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val) {
   if (!(port & 0x4000) && ((port >> 8) & 3) == 0) feed_knock(a, val);
   snoop_classic_palette(a, port, val);
   snoop_psg_select(a, port, val);
+  if ((port & 0xC000) == 0x4000 && (val >> 6) == 1)
+    a->pal_phase = phase < 0 ? 0xFF : static_cast<uint8_t>(phase & 15);
   if (!a->locked && (port & 0xC000) == 0x4000 && (val >> 6) == 2 &&
       (val & 0x20))
     a->page_on = (((val >> 3) & 3) == 3) ? 1 : 0;
@@ -1044,10 +1086,13 @@ int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out) {
   return 1;
 }
 
-int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val) {
+int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
+                        int phase) {
   asic_state* a = static_cast<asic_state*>(dev->self);
   if (!a->plugged || a->locked || !a->page_on) return 0;
   if (addr < 0x4000 || addr >= 0x8000) return 0;
+  if (addr >= 0x6400 && addr < 0x6440)
+    a->pal_phase = phase < 0 ? 0xFF : static_cast<uint8_t>(phase & 15);
   decode_write(a, addr, val);  // once per access — the pgwr_prev edge's twin
   return 1;                    // the RAM underneath is vetoed
 }

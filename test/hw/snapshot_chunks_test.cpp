@@ -133,12 +133,12 @@ class SnapshotChunks : public ::testing::Test {
 
   // Knock, then RMR2 = `rmr2` through the Gate Array port (memory + ASIC).
   static void unlock(subcycle::Machine& m, uint8_t rmr2) {
-    for (uint8_t b : kUnlock) asic_fast_io_write(m.asic(), 0xBC00, b);
+    for (uint8_t b : kUnlock) asic_fast_io_write(m.asic(), 0xBC00, b, -1);
     m.io_write(0x7F00, rmr2);
-    asic_fast_io_write(m.asic(), 0x7F00, rmr2);
+    asic_fast_io_write(m.asic(), 0x7F00, rmr2, -1);
   }
   static void reg(subcycle::Machine& m, uint16_t addr, uint8_t v) {
-    ASSERT_TRUE(asic_fast_mem_write(m.asic(), addr, v)) << std::hex << addr;
+    ASSERT_TRUE(asic_fast_mem_write(m.asic(), addr, v, -1)) << std::hex << addr;
   }
 
   // Distinctive ASIC state: sprites, palette, &6800-&6805, DMA registers.
@@ -289,10 +289,11 @@ TEST_F(SnapshotChunks, PlusChunkAloneRestoresLockAndRmr2) {
   program(a);
   const uint8_t rmr2 = 0xA0 | (2 << 3) | 1;  // membank 2, cartridge page 1
   a.io_write(0x7F00, rmr2);
-  asic_fast_io_write(a.asic(), 0x7F00, rmr2);
+  asic_fast_io_write(a.asic(), 0x7F00, rmr2, -1);
   // The sequence up to its last byte, then a wrong one, re-locks.
-  for (int i = 1; i < 15; ++i) asic_fast_io_write(a.asic(), 0xBC00, kUnlock[i]);
-  asic_fast_io_write(a.asic(), 0xBC00, 0xEE);
+  for (int i = 1; i < 15; ++i)
+    asic_fast_io_write(a.asic(), 0xBC00, kUnlock[i], -1);
+  asic_fast_io_write(a.asic(), 0xBC00, 0xEE, -1);
   AsicRegs ar{};
   asic_peek(a.asic(), &ar);
   ASSERT_EQ(ar.locked, 1);
@@ -758,6 +759,12 @@ TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
       EXPECT_TRUE(mx == 0 || mx == 1 || mx == 2 || mx == 4) << int{mx};
       EXPECT_TRUE(my == 0 || my == 1 || my == 2 || my == 4) << int{my};
     }
+    // Every bool goes back to 0/1. The palette write strobe's edge flag is
+    // asic_state's last member, three padding bytes before the end (the
+    // uint32_t vid_gen sets the alignment); the blob saves it as loaded.
+    const std::vector<uint8_t> saved = b.save_devices();
+    const DevRecord asic = record(device_records(saved), "asic");
+    EXPECT_LE(saved[asic.at + asic.size - 4], 1) << "pal_wr_prev";
   }
   {  // PSG: sel indexes reg[16]; levels are 5-bit
     ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "psg"), 0xFF)));
