@@ -1146,3 +1146,43 @@ TEST(LocalDebugTargetWrites, EditsLandOnTheMachine) {
   EXPECT_EQ(z80_read_mem(0x8000), 0x5A);
   EXPECT_EQ(t.read(dbg::View::kCpuRam, 0x8000), 0x5A);
 }
+
+// The Disassembly gutter adds and removes a breakpoint through the target,
+// on the machine of this process (z80's list).
+TEST_F(DevToolsRenderTest, DisassemblyGutterTogglesALocalBreakpoint) {
+  z80_clear_breakpoints();
+  pin_registers();
+  dt_.toggle_window("disassembly");
+  gui_.settled_frames([this] { dt_.render(); });
+  ImGuiWindow* win = ImGui::FindWindowByName("Disassembly");
+  ASSERT_NE(win, nullptr);
+  auto click = [this](float x, float y) {
+    ImGui::GetIO().AddMousePosEvent(x, y);
+    gui_.frame([this] { dt_.render(); });
+    ImGui::GetIO().AddMouseButtonEvent(0, true);
+    gui_.frame([this] { dt_.render(); });
+    ImGui::GetIO().AddMouseButtonEvent(0, false);
+    gui_.frame([this] { dt_.render(); });
+  };
+  // Down the gutter column until a click lands on a line's gutter.
+  // The window's padding, the child's, then the middle of the gutter.
+  float const x = win->WorkRect.Min.x + ImGui::GetStyle().WindowPadding.x +
+                  (ImGui::GetFrameHeight() * 0.5f);
+  float hit_y = -1;
+  for (float y = win->InnerRect.Min.y + 40; y < win->InnerRect.Max.y - 4;
+       y += 4) {
+    click(x, y);
+    if (!z80_breakpoints_snapshot().empty()) {
+      hit_y = y;
+      break;
+    }
+  }
+  ASSERT_GE(hit_y, 0.0f) << "no click on the gutter added a breakpoint "
+                         << win->InnerRect.Min.x << "," << win->InnerRect.Min.y
+                         << " " << win->InnerRect.Max.x << ","
+                         << win->InnerRect.Max.y;
+  ASSERT_EQ(z80_breakpoints_snapshot().size(), 1u);
+  click(x, hit_y);
+  EXPECT_TRUE(z80_breakpoints_snapshot().empty())
+      << "a second click on the same gutter did not remove it";
+}

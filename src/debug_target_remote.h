@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -237,6 +238,9 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // Waits until no step is under way; `outcome` is how the last one ended
   // ("" for a step that just finished).
   bool wait_step_done(int timeout_ms, std::string& outcome);
+  // How long a step may take before it is given up (its timeout, the grace
+  // after it), and a margin: what a caller waiting for one should allow.
+  int step_wait_ms() const;
   // Breakpoint, watchpoint and I/O breakpoint stops seen, all connections:
   // the frontend opens DevTools when this moves, as a local stop does.
   std::uint64_t breakpoint_stops() const {
@@ -340,12 +344,11 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   std::uint64_t generation_ = 0;
   std::vector<dbg::Interest> window_interests_;
   Clock::time_point window_time_;
-  std::vector<dbg::Interest> ipc_interests_;
-  Clock::time_point ipc_time_;
+  // The text IPC's fetches waiting, each with its own ranges, by request.
+  std::map<std::uint64_t, std::vector<dbg::Interest>> ipc_asks_;
   bool stale_ = true;            // a stop, reset, control change or edit since
   bool wanted_ = false;          // a window shows a range the cache lacks
-  std::uint64_t asked_ = 0;      // fetch() requests made
-  std::uint64_t abandoned_ = 0;  // fetch() requests whose caller left
+  std::uint64_t asked_ = 0;  // fetch() requests made
   std::shared_ptr<Refresh> refresh_;  // in flight, or null
   Clock::time_point last_refresh_;    // the last one started
   Clock::time_point landed_;          // the last one that landed

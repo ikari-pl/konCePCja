@@ -46,6 +46,10 @@ struct Interest {
   int offset = 0;         // the address, or the distance from PC / SP
   std::uint32_t len = 0;  // bytes; wraps at 64 KiB
   bool live = false;      // the window's "Live" toggle: refresh at 50 Hz
+  // Derived from the content shown (the Stack's return-address context):
+  // while the core runs it moves with every refresh, so lacking it never
+  // starts a refresh early, it waits for the next one due.
+  bool derived = false;
 };
 
 class IDebugTarget {

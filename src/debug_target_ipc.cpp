@@ -71,26 +71,6 @@ const char* anchor_name(dbg::Anchor anchor) {
   return "abs";
 }
 
-// The 16-bit register `name` of a register file, or null.
-word* reg16(t_z80regs& z, const std::string& name) {
-  struct Named {
-    const char* name;
-    reg_pair t_z80regs::* pair;
-  };
-  static const Named kPairs[] = {
-      {"AF", &t_z80regs::AF},   {"BC", &t_z80regs::BC},
-      {"DE", &t_z80regs::DE},   {"HL", &t_z80regs::HL},
-      {"IX", &t_z80regs::IX},   {"IY", &t_z80regs::IY},
-      {"SP", &t_z80regs::SP},   {"PC", &t_z80regs::PC},
-      {"AF'", &t_z80regs::AFx}, {"BC'", &t_z80regs::BCx},
-      {"DE'", &t_z80regs::DEx}, {"HL'", &t_z80regs::HLx},
-  };
-  for (const Named& n : kPairs) {
-    if (name == n.name) return &(z.*n.pair).w.l;
-  }
-  return nullptr;
-}
-
 std::string finish_action(DebugTarget& target, std::uint64_t ticket) {
   std::string error;
   if (!target.wait_action(ticket, kIpcWaitMs, error)) {
@@ -102,7 +82,9 @@ std::string finish_action(DebugTarget& target, std::uint64_t ticket) {
 
 std::string step_reply(DebugTarget& target) {
   std::string outcome;
-  if (!target.wait_step_done(kIpcWaitMs, outcome)) {
+  // Longer than the step's own deadline: a step without a stop ends as
+  // given up, not as a timeout here with the step still marked running.
+  if (!target.wait_step_done(target.step_wait_ms(), outcome)) {
     return "ERR 504 timeout the step has not ended\n";
   }
   if (!outcome.empty()) return "ERR 409 " + outcome + "\n";
@@ -183,9 +165,7 @@ std::string debug_ipc(DebugTarget& target,
     return reply;
   }
   if (cmd == "reg") {
-    // The Registers window's edit: the registers of a fresh refresh, one of
-    // them changed, sent as the window's commit sends it (the mask of what
-    // differs). Set PC here is `reg set PC <addr>`.
+    // A register edit, as the Registers window and Set PC here send it.
     if (args.size() != 4 || args[1] != "set") {
       return "ERR 400 usage: remote dbg reg set <AF|BC|DE|HL|IX|IY|SP|PC|AF'|"
              "BC'|DE'|HL'|I|R> <value>\n";
@@ -199,28 +179,33 @@ std::string debug_ipc(DebugTarget& target,
     if (!value || *value > (eight ? 0xFFUL : 0xFFFFUL)) {
       return "ERR 400 bad-args\n";
     }
-    t_z80regs probe;
-    if (!eight && reg16(probe, name) == nullptr) {
-      return "ERR 400 bad-reg " + args[2] + "\n";
+    // Only the named register: the mask selects its one field, whatever
+    // the others hold now (a running core, another client's edit).
+    int bit = -1;
+    if (name == "I") bit = 12;
+    if (name == "R") bit = 13;
+    if (bit < 0) {
+      static const char* const kOrder[] = {"AF",  "BC",  "DE",  "HL",
+                                           "IX",  "IY",  "SP",  "PC",
+                                           "AF'", "BC'", "DE'", "HL'"};
+      for (int i = 0; i < 12; ++i) {
+        if (name == kOrder[i]) bit = i;
+      }
     }
-    if (!target.fetch({{dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, false}},
-                      kIpcWaitMs, snap) ||
-        snap == nullptr || !snap->have_regs) {
-      return "ERR 504 timeout no refresh of the core's registers\n";
-    }
-    t_z80regs edited;
-    debug_copy_regs(snap->regs, edited);
-    if (name == "I") {
-      edited.I = static_cast<byte>(*value);
-    } else if (name == "R") {
-      edited.R = static_cast<byte>(*value);
+    if (bit < 0) return "ERR 400 bad-reg " + args[2] + "\n";
+    kcpc::RegsSetRequest request;
+    request.mask = 1U << bit;
+    std::uint16_t* const fields[] = {
+        &request.regs.af,     &request.regs.bc,     &request.regs.de,
+        &request.regs.hl,     &request.regs.ix,     &request.regs.iy,
+        &request.regs.sp,     &request.regs.pc,     &request.regs.af_alt,
+        &request.regs.bc_alt, &request.regs.de_alt, &request.regs.hl_alt};
+    if (bit == 12) {
+      request.regs.i = static_cast<std::uint8_t>(*value);
+    } else if (bit == 13) {
+      request.regs.r = static_cast<std::uint8_t>(*value);
     } else {
-      *reg16(edited, name) = static_cast<word>(*value);
-    }
-    kcpc::RegsSetRequest request = debug_regs_edit(edited, snap->regs);
-    if (request.mask == 0) {
-      // Already that value: sent anyway, the register is the user's word.
-      request = debug_regs_edit(edited, kcpc::Regs{});
+      *fields[bit] = static_cast<std::uint16_t>(*value);
     }
     return finish_action(target, target.submit_regs(request));
   }

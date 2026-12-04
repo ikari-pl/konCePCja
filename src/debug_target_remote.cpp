@@ -16,8 +16,6 @@ namespace {
 constexpr std::uint32_t kSpaceSize = 0x10000;
 // Ranges of one view less than this far apart are read as one.
 constexpr std::uint32_t kMergeGap = 64;
-// A text IPC fetch's ranges count this long after it asked.
-constexpr int kIpcInterestTtlMs = 2000;
 // Tickets answered and not waited for are forgotten beyond this many.
 constexpr std::size_t kMaxDone = 64;
 // Notes for the user not yet shown are dropped beyond this many, oldest
@@ -262,9 +260,21 @@ void DebugTarget::begin_frame() {
     frame_error_ = failures_ > 0 ? last_error_ : std::string();
   }
   // What the windows showed last frame, handed to the cache. A range it
-  // lacks is fetched now, not at the next poll.
-  bool const lacking = connected && !frame_interests_.empty() &&
-                       (!snap || !snap->covers(frame_interests_));
+  // lacks is fetched now, not at the next poll: a window moved or opened.
+  // A range derived from the content (the Stack's return-address context)
+  // moves with every refresh of a running core, so it only starts one early
+  // while the core is paused; running, the next refresh due brings it.
+  bool lacking = false;
+  if (connected && !frame_interests_.empty()) {
+    bool const paused = frame_status_.paused;
+    for (const dbg::Interest& i : frame_interests_) {
+      if (i.derived && !paused) continue;
+      if (!snap || !snap->covers({i})) {
+        lacking = true;
+        break;
+      }
+    }
+  }
   bool wake = false;
   {
     std::scoped_lock const lock(mutex_);
@@ -610,16 +620,16 @@ std::vector<dbg::Interest> DebugTarget::interests_locked(
   if (now - window_time_ < std::chrono::milliseconds(timing_.interest_ttl_ms)) {
     out = window_interests_;
   }
-  if (now - ipc_time_ < std::chrono::milliseconds(kIpcInterestTtlMs)) {
-    out.insert(out.end(), ipc_interests_.begin(), ipc_interests_.end());
+  for (const auto& ask : ipc_asks_) {
+    out.insert(out.end(), ask.second.begin(), ask.second.end());
   }
   return out;
 }
 
 bool DebugTarget::forced_locked() const {
-  std::uint64_t const answered = std::max<std::uint64_t>(
-      published_ != nullptr ? published_->answers : 0, abandoned_);
-  return asked_ > answered;
+  // A fetch still waiting whose request no refresh has answered yet.
+  std::uint64_t const answered = published_ != nullptr ? published_->answers : 0;
+  return !ipc_asks_.empty() && ipc_asks_.rbegin()->first > answered;
 }
 
 int DebugTarget::service(kcpc::Client& client) {
@@ -1071,9 +1081,8 @@ bool DebugTarget::fetch(const std::vector<dbg::Interest>& interests,
   {
     std::scoped_lock const lock(mutex_);
     if (!connected_) return false;
-    ipc_interests_ = interests;
-    ipc_time_ = Clock::now();
     mine = ++asked_;
+    ipc_asks_[mine] = interests;
   }
   session_.wake();
   std::unique_lock lock(mutex_);
@@ -1084,11 +1093,9 @@ bool DebugTarget::fetch(const std::vector<dbg::Interest>& interests,
                                             published_->answers >= mine);
                    }) &&
       published_ != nullptr && published_->answers >= mine;
-  if (!answered) {
-    // The caller leaves: the service stops refreshing for it.
-    abandoned_ = std::max(abandoned_, mine);
-    ipc_interests_.clear();
-  }
+  // Answered or not, this request is done: its ranges stop counting (the
+  // service stops refreshing for a caller that left), the others' stay.
+  ipc_asks_.erase(mine);
   out = published_;
   return answered;
 }
@@ -1108,6 +1115,14 @@ bool DebugTarget::wait_action(std::uint64_t ticket, int timeout_ms,
   error = it->error;
   done_.erase(it);
   return true;
+}
+
+int DebugTarget::step_wait_ms() const {
+  constexpr int kMargin = 2000;
+  int const timeout = timing_.step_timeout_ms != 0
+                          ? static_cast<int>(timing_.step_timeout_ms)
+                          : static_cast<int>(kcpc::kDefaultStepTimeoutMs);
+  return timeout + timing_.step_grace_ms + kMargin;
 }
 
 bool DebugTarget::wait_step_done(int timeout_ms, std::string& outcome) {

@@ -368,17 +368,13 @@ TEST_F(DebugTargetRemoteTest, AFrameNeverWaitsForTheCore) {
   stop.reason = static_cast<std::uint8_t>(kcpc::StopReason::kPaused);
   server_.post(stop);
   ASSERT_TRUE(soon([&] { return gate_.someone_waiting(); }));
-  // Frames go on, at frame speed, with what the cache had.
-  auto const t0 = std::chrono::steady_clock::now();
+  // Frames go on with what the cache had: 50 of them complete while the
+  // refresh's request is still held at the gate (a frame that waited for
+  // the core could not finish before the gate opens).
   for (int i = 0; i < 50; ++i) {
     frame(shown);
     EXPECT_EQ(target_->read(dbg::View::kCpu, 0x8000), reads_.memory[0x8000]);
   }
-  auto const took = std::chrono::steady_clock::now() - t0;
-  EXPECT_LT(took, std::chrono::milliseconds(500))
-      << "50 frames took "
-      << std::chrono::duration_cast<std::chrono::milliseconds>(took).count()
-      << " ms while the core sat on a request";
   EXPECT_TRUE(gate_.someone_waiting()) << "the refresh was not held up";
   gate_.open();
 }
@@ -702,12 +698,11 @@ TEST_F(DebugTargetRemoteTest, ARefreshInFlightDoesNotBlockTheSession) {
     frame(pc_interest());
     return gate_.someone_waiting();
   }));
-  auto const t0 = std::chrono::steady_clock::now();
+  // The session thread runs this command while the refresh's first reply is
+  // still held at the gate: had it blocked on the refresh, the call would
+  // time out (the gate holds for 10 s).
   ASSERT_TRUE(session_.call(remote::Command::kKeysRelease, kWaitMs).ok());
-  EXPECT_LT(std::chrono::steady_clock::now() - t0,
-            std::chrono::milliseconds(200))
-      << "a command waited for the refresh the core is sitting on";
-  EXPECT_TRUE(gate_.someone_waiting());
+  EXPECT_TRUE(gate_.someone_waiting()) << "the refresh was not held up";
   gate_.open();
 }
 
@@ -868,20 +863,89 @@ TEST_F(DebugTargetRemoteTest, AChangeOfControlRefetches) {
   }));
 }
 
-// A fetch whose caller gave up is not refreshed for any longer.
+// A fetch whose caller gave up is not refreshed for any longer: the next
+// refresh reads only what is still asked for.
 TEST_F(DebugTargetRemoteTest, AnAbandonedFetchStopsBeingServed) {
   run_.paused = true;
   ASSERT_TRUE(start_session()) << session_.status().why;
-  gate_.close();
+  reads_.refuse = Status::kBusy;  // the first fetch can only time out
   std::shared_ptr<const remote::DebugSnapshot> snap;
-  EXPECT_FALSE(target_->fetch(pc_interest(), 100, snap));
+  EXPECT_FALSE(target_->fetch(
+      {{dbg::View::kCpuRam, dbg::Anchor::kAbsolute, 0x9000, 2, false}}, 100,
+      snap));
+  reads_.refuse = Status::kOk;
+  ASSERT_TRUE(target_->fetch(
+      {{dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x4000, 2, false}}, kWaitMs,
+      snap));
+  ASSERT_NE(snap, nullptr);
+  EXPECT_TRUE(snap->has(dbg::View::kCpu, 0x4000, 2));
+  EXPECT_FALSE(snap->has(dbg::View::kCpuRam, 0x9000, 1))
+      << "the abandoned fetch's range was still read";
+}
+
+// Two fetches at once keep their own ranges: one timing out takes nothing
+// from the other.
+TEST_F(DebugTargetRemoteTest, ConcurrentFetchesKeepTheirOwnRanges) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  gate_.close();
+  std::shared_ptr<const remote::DebugSnapshot> slow;
+  bool slow_ok = false;
+  std::thread waiter([&] {
+    slow_ok = target_->fetch(
+        {{dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x5000, 4, false}}, kWaitMs,
+        slow);
+  });
+  ASSERT_TRUE(soon([&] { return gate_.someone_waiting(); }));
+  std::shared_ptr<const remote::DebugSnapshot> quick;
+  EXPECT_FALSE(target_->fetch(
+      {{dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x6000, 4, false}}, 50, quick));
   gate_.open();
-  ASSERT_TRUE(soon([&] { return target_->refreshes() >= 1; }));
-  ASSERT_TRUE(settle());
-  std::uint64_t const after = target_->refreshes();
-  ASSERT_TRUE(settle());
-  EXPECT_EQ(target_->refreshes(), after)
-      << "the service kept refreshing for a caller that left";
+  waiter.join();
+  ASSERT_TRUE(slow_ok) << "the other fetch's timeout took this one's forcing";
+  ASSERT_NE(slow, nullptr);
+  EXPECT_TRUE(slow->has(dbg::View::kCpu, 0x5000, 4))
+      << "the other fetch's timeout took this one's ranges";
+}
+
+// With the Stack open on a running core, its return-address context (which
+// moves with every refresh) does not make refreshes run back to back: they
+// keep the 10 Hz pace.
+TEST_F(DebugTargetRemoteTest, StackContextKeepsTheRunningPace) {
+  run_.paused = false;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  // Every REGS_GET finds other values on the stack, as on a running core.
+  std::atomic<int> turn{0};
+  pc_override_ = -1;
+  auto shown = [&] {
+    kcpc::Regs const want = kcpc_fake::FakeReads::regs();
+    std::vector<dbg::Interest> v = {
+        {dbg::View::kCpu, dbg::Anchor::kSp, 0, 64, false}};
+    // What the Stack derives from the shown values: three bytes before each.
+    for (int i = 0; i < 8; ++i) {
+      int const at = (want.sp + (i * 2)) & 0xFFFF;
+      int const value = reads_.memory[at] | (reads_.memory[(at + 1) & 0xFFFF] << 8);
+      v.push_back({dbg::View::kCpu, dbg::Anchor::kAbsolute,
+                   (value + (turn.load() * 0x100)) & 0xFFFF, 3, false,
+                   /*derived=*/true});
+    }
+    return v;
+  };
+  ASSERT_TRUE(soon([&] {
+    frame(shown());
+    const char* why = nullptr;
+    return target_->has_state(why);
+  }));
+  std::uint64_t const before = target_->refreshes();
+  auto const t0 = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500)) {
+    turn.fetch_add(1);  // the values move: last frame's context is not there
+    frame(shown());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  std::uint64_t const made = target_->refreshes() - before;
+  EXPECT_GE(made, 2u) << "the running core was not refreshed at all";
+  EXPECT_LE(made, 9u) << made << " refreshes in 0.5 s: back to back, not 10 Hz";
 }
 
 // -- How a step ends --------------------------------------------------------
@@ -1160,4 +1224,25 @@ TEST_F(DebugTargetRemoteTest, EveryConsumerAgreesWhichWindowsAreOnTheWire) {
   koncpc_connect_set_port(port);
   EXPECT_TRUE(koncpc_debug_window_available("breakpoints"))
       << "locally every window is offered";
+}
+
+// `reg set` sends the named register and nothing else, even when it already
+// holds the value, so a register another client set meanwhile survives.
+TEST_F(DebugTargetRemoteTest, RegSetSendsOnlyTheNamedRegister) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  std::shared_ptr<const remote::DebugSnapshot> snap;
+  ASSERT_TRUE(target_->fetch(pc_interest(), kWaitMs, snap));
+  EXPECT_EQ(remote::debug_ipc(*target_, {"reg", "set", "HL",
+                                         std::to_string(snap->regs.hl)}),
+            "OK\n");
+  EXPECT_EQ(writes_.last_mask, 1U << 3) << "a value it already held";
+  EXPECT_EQ(writes_.last_regs.hl, snap->regs.hl);
+  EXPECT_EQ(remote::debug_ipc(*target_, {"reg", "set", "HL", "0"}), "OK\n");
+  EXPECT_EQ(writes_.last_mask, 1U << 3)
+      << "BC and the others must not be rewritten from a snapshot";
+  EXPECT_EQ(writes_.last_regs.hl, 0);
+  EXPECT_EQ(remote::debug_ipc(*target_, {"reg", "set", "R", "0x7F"}), "OK\n");
+  EXPECT_EQ(writes_.last_mask, 1U << 13);
+  EXPECT_EQ(writes_.last_regs.r, 0x7F);
 }

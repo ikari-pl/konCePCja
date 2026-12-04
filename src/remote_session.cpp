@@ -609,8 +609,9 @@ void Session::set_down(const std::string& why) {
 void Session::on_event(const kcpc::ClientEvent& event) {
   // The client's reader thread: note what happened and wake the session
   // thread, nothing more (never a request: this thread delivers the reply).
-  // The service notes the event first, so the turn the wake starts sees it.
-  if (options_.service != nullptr) options_.service->on_event(event);
+  // The session's own word first (the run state), then the service's, then
+  // the wake: a reader who sees a step end sees the stop that ended it, and
+  // the turn the wake starts sees what the service noted.
   {
     std::scoped_lock const lock(mutex_);
     switch (event.event.opcode) {
@@ -635,7 +636,11 @@ void Session::on_event(const kcpc::ClientEvent& event) {
       default:
         break;  // EVT_CONTROL_CHANGED: the client folds it in; wake waiters
     }
-    if (options_.service != nullptr) wake_pending_ = true;
+  }
+  if (options_.service != nullptr) {
+    options_.service->on_event(event);
+    std::scoped_lock const lock(mutex_);
+    wake_pending_ = true;
   }
   cv_.notify_all();
 }

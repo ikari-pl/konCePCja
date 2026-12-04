@@ -1674,7 +1674,8 @@ void DevToolsUI::render_stack() {
       if (i < kProbedSlots && value >= 1) {
         word const from = value >= 3 ? value - 3 : 0;
         t.want({dbg::View::kCpu, dbg::Anchor::kAbsolute, from,
-                static_cast<std::uint32_t>(value - from), live_stack_});
+                static_cast<std::uint32_t>(value - from), live_stack_,
+                /*derived=*/true});
       }
       bool is_ret_addr = false;
       if (value >= 3) {
