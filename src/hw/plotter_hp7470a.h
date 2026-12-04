@@ -44,6 +44,13 @@ typedef struct PlotterRegs {
 } PlotterRegs;
 
 size_t plotter_hp7470a_state_size(void);
+/* The state blob is variable-sized: it holds only the segments drawn, so
+ * Device::state_size depends on self. Byte 0 is the format version, bytes
+ * 1-4 the segment count (host order), which sets the blob's length.
+ * 1 when the len bytes at buf are exactly one state blob this build's load()
+ * takes, else 0: a caller loading a blob it did not save (a file) checks it
+ * here first. */
+int plotter_hp7470a_state_fits(const void* buf, size_t len);
 Device plotter_hp7470a_init(void* storage);
 void plotter_hp7470a_peek(const Device* dev, PlotterRegs* out);
 

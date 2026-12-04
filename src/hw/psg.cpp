@@ -12,6 +12,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 // Per-register write masks — the AY ignores unused high bits (matches
@@ -302,6 +304,19 @@ void psg_load(void* self, const void* buf) {
   std::memcpy(self, b + 1, sizeof(psg_state));
   std::memcpy(p->key_matrix, saved_matrix,
               sizeof(p->key_matrix));  // keep live input
+  p->sel &= 0x0F;  // indexes reg[] unchecked; the blob can come from a file
+  // The 5-bit envelope / amplitude levels feed the host mixer's level tables.
+  p->env_step = std::min<uint8_t>(p->env_step, 31);
+  p->env_level = std::min<uint8_t>(p->env_level, 31);
+  for (uint8_t& l : p->chan_level) l = std::min<uint8_t>(l, 31);
+  p->tone_out &= 7;
+  p->noise_out = p->noise_out != 0 ? 1 : 0;
+  p->noise_lfsr &= 0x1FFFF;                   // 17-bit
+  if (p->noise_lfsr == 0) p->noise_lfsr = 1;  // never all-zero
+  hw_load::norm_bool(p->bc1_prev);
+  hw_load::norm_bool(p->bdir_prev);
+  hw_load::norm_bool(p->env_attack_seg);
+  hw_load::norm_bool(p->env_holding);
 }
 
 }  // namespace

@@ -18,11 +18,13 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "cartridge.h"
 #include "errors.h"
 #include "fileutils.h"
 #include "flux_ingest.h"
+#include "hw/asic.h"
 #include "hw/crtc.h"
 #include "hw/fdc.h"
 #include "hw/gate_array.h"
@@ -745,6 +747,30 @@ void tape_eject() {
 // version replays it the same way through DMA-style io_write cycles, so any
 // engine implementing the bus contract restores identically.
 
+namespace {
+
+// Build the "CPC+" chunk payload (ASIC_PLUS_CHUNK_SIZE bytes) at `p`. RMR2
+// as last written: the memory Device keeps the cartridge page and the low-ROM
+// slot, the ASIC whether the register page (membank 3) is paged in.
+void plus_chunk_build(subcycle::Machine& m, uint8_t* p) {
+  asic_plus_chunk_save(m.asic(), p);
+  const uint8_t rmr2 = mem_cart_rmr2(m.memory());
+  p[ASIC_PLUS_CHUNK_RMR2] =
+      asic_page_on(m.asic()) ? static_cast<uint8_t>(rmr2 | 0x18) : rmr2;
+}
+
+// Apply a "CPC+" chunk payload: the ASIC state, then RMR2 replayed through
+// the Gate Array port (the ASIC is unlocked so it is honoured), then the
+// saved lock state.
+void plus_chunk_apply(subcycle::Machine& m, const uint8_t* p) {
+  asic_plus_chunk_load(m.asic(), p);  // leaves the ASIC unlocked
+  if ((p[ASIC_PLUS_CHUNK_RMR2] & 0xE0) == 0xA0)
+    m.io_write(0x7F00, p[ASIC_PLUS_CHUNK_RMR2]);
+  asic_set_locked(m.asic(), p[ASIC_PLUS_CHUNK_UNLOCKED] == 0);
+}
+
+}  // namespace
+
 int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
   t_SNA_header sh{};
   if (fread(&sh, sizeof(sh), 1, pfile) != 1) return ERR_SNA_INVALID;
@@ -823,6 +849,84 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
         sh.crtc_hsw_count, sh.crtc_vsw_count, sh.crtc_flags[0]);
     ga_poke_counters(m.gate_array(), sh.ga_int_delay, sh.ga_sl_count,
                      sh.z80_int_pending);
+  }
+
+  // Chunks after the RAM dump (SNA v3: 4-char id, 32-bit LE length, data).
+  // KCDV (zakcpc): konCePCja's whole-board device state - exact, preferred.
+  // "CPC+": the standard Plus chunk (cpcwiki SNA format; what other
+  // emulators write) - applied when there is no usable KCDV.  Unknown chunks
+  // are skipped; a file without either loads as before.  A CPC+ chunk is
+  // read only when its length is the standard one, and no chunk is ever
+  // read past the end of the file.
+  std::vector<uint8_t> kcdv, plus;
+  uint64_t left = 0;
+  {
+    const long here = ftell(pfile);
+    if (here >= 0 && fseek(pfile, 0, SEEK_END) == 0) {
+      const long end = ftell(pfile);
+      if (end > here) left = static_cast<uint64_t>(end - here);
+    }
+    if (here < 0 || fseek(pfile, here, SEEK_SET) != 0) left = 0;
+  }
+  while (left >= 8) {
+    uint8_t ch[8];
+    if (fread(ch, 8, 1, pfile) != 1) break;
+    left -= 8;
+    const uint32_t len = static_cast<uint32_t>(ch[4]) |
+                         (static_cast<uint32_t>(ch[5]) << 8) |
+                         (static_cast<uint32_t>(ch[6]) << 16) |
+                         (static_cast<uint32_t>(ch[7]) << 24);
+    const std::string id(reinterpret_cast<const char*>(ch), 4);
+    if (len > left) {
+      LOG_ERROR("snapshot: chunk \"" << id << "\" (" << len
+                                     << " bytes) runs past the end of the "
+                                        "file - ignored");
+      break;
+    }
+    std::vector<uint8_t>* want = nullptr;
+    if (id == "KCDV") {
+      want = &kcdv;  // its size varies; load_devices checks every record
+    } else if (id == "CPC+") {
+      if (len == ASIC_PLUS_CHUNK_SIZE) {
+        want = &plus;
+      } else {
+        LOG_ERROR("snapshot: CPC+ chunk is " << len << " bytes, not "
+                                             << ASIC_PLUS_CHUNK_SIZE
+                                             << " - ignored");
+      }
+    }
+    if (want != nullptr) {
+      want->resize(len);
+      if (fread(want->data(), len, 1, pfile) != 1) {
+        want->clear();
+        break;
+      }
+    } else if (fseek(pfile, static_cast<long>(len), SEEK_CUR) != 0) {
+      break;  // len <= the bytes left, which ftell measured as a long
+    }
+    left -= len;
+  }
+  bool board_restored = false;
+  if (!kcdv.empty()) {
+    std::string why;
+    if (sh.cpc_model != CPC.model) {
+      LOG_ERROR("snapshot: KCDV chunk is for model "
+                << static_cast<int>(sh.cpc_model) << ", machine is model "
+                << CPC.model << " - ignored");
+    } else if (m.load_devices(kcdv, &why)) {
+      board_restored = true;
+    } else {
+      LOG_ERROR("snapshot: KCDV chunk refused (" << why << ")");
+    }
+  }
+  if (!board_restored && !plus.empty()) {
+    AsicRegs ar{};
+    asic_peek(m.asic(), &ar);
+    if (CPC.model == 3 && ar.plugged) {
+      plus_chunk_apply(m, plus.data());
+    } else {
+      LOG_ERROR("snapshot: CPC+ chunk on a non-Plus machine - ignored");
+    }
   }
 
   if (sh.version > 1 && sh.cpc_model != CPC.model) {
@@ -938,7 +1042,31 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
   }
   std::vector<uint8_t> ram(ram_bytes);
   for (size_t i = 0; i < ram.size(); i++) ram[i] = m.ram_read(i);
-  const int ok = fwrite(ram.data(), ram.size(), 1, f) == 1 ? 0 : ERR_SNA_WRITE;
+  int ok = fwrite(ram.data(), ram.size(), 1, f) == 1 ? 0 : ERR_SNA_WRITE;
+  if (ok == 0 && CPC.model == 3) {  // "CPC+": the standard Plus chunk
+    uint8_t ch[8 + ASIC_PLUS_CHUNK_SIZE];
+    std::memcpy(ch, "CPC+", 4);
+    ch[4] = ASIC_PLUS_CHUNK_SIZE & 0xFF;
+    ch[5] = (ASIC_PLUS_CHUNK_SIZE >> 8) & 0xFF;
+    ch[6] = 0;
+    ch[7] = 0;
+    plus_chunk_build(m, ch + 8);
+    if (fwrite(ch, sizeof(ch), 1, f) != 1) ok = ERR_SNA_WRITE;
+  }
+  if (ok == 0) {  // KCDV: the board, peripherals that are plugged in only
+    const std::vector<uint8_t> blob = m.save_devices(true);
+    const uint32_t len = static_cast<uint32_t>(blob.size());
+    const uint8_t ch[8] = {'K',
+                           'C',
+                           'D',
+                           'V',
+                           static_cast<uint8_t>(len),
+                           static_cast<uint8_t>(len >> 8),
+                           static_cast<uint8_t>(len >> 16),
+                           static_cast<uint8_t>(len >> 24)};
+    if (fwrite(ch, 8, 1, f) != 1 || fwrite(blob.data(), blob.size(), 1, f) != 1)
+      ok = ERR_SNA_WRITE;
+  }
   if (fclose(f) != 0) return ERR_SNA_WRITE;
   set_osd_message(ok == 0 ? "Snapshot saved (sub-cycle engine)"
                           : "Snapshot save FAILED");

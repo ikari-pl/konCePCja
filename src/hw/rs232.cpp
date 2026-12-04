@@ -3,6 +3,8 @@
 
 #include "rs232.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <new>
 
@@ -355,7 +357,10 @@ void rs232_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
 void rs232_dev_reset(void* self) {
   rs232_state* s = self_of(self);
   const uint8_t plugged = s->plugged;  // a reset is not an unplug
-  *s = rs232_state{};
+  // Value-init via placement-new, never `*s = rs232_state{}`: the save blob
+  // is the whole struct, padding included, and that aggregate temporary's
+  // padding is indeterminate (MSVC Win32 copied it in; see psg_reset).
+  s = new (self) rs232_state();
   s->plugged = plugged;
 }
 
@@ -366,10 +371,23 @@ void rs232_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
   b[0] = 1;
   std::memcpy(b + 1, self, sizeof(rs232_state));
+  // The host TX callback is live wiring, not state: zero it in the blob.
+  std::memset(b + 1 + offsetof(rs232_state, host_tx), 0,
+              sizeof(rs232_state) - offsetof(rs232_state, host_tx));
 }
 void rs232_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, sizeof(rs232_state));
+  if (b[0] != 1) return;
+  // The host TX callback is live wiring: keep it (the blob can come from a
+  // file, the .SNA KCDV chunk, and must never supply a function pointer).
+  rs232_state* s = static_cast<rs232_state*>(self);
+  const auto host_tx = s->host_tx;
+  void* const host_tx_ctx = s->host_tx_ctx;
+  std::memcpy(self, b + 1, sizeof(rs232_state));
+  s->host_tx = host_tx;
+  s->host_tx_ctx = host_tx_ctx;
+  s->rx_count = std::min(s->rx_count, RX_FIFO_SIZE);
+  if (s->rx_bits > 8 || s->rx_phase > 3) s->rx_phase = s->rx_bits = 0;
 }
 
 }  // namespace

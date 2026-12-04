@@ -6,6 +6,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 // DS1216 recognition pattern: C5 3A A3 5C C5 3A A3 5C, LSB first per byte.
@@ -139,7 +141,18 @@ void sw_save(const void* self, void* buf) {
 }
 void sw_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, sizeof(sw_state));
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, sizeof(sw_state));
+  // The blob can come from a file (the .SNA KCDV chunk): bit_index is a shift
+  // count and indexes snap[], and the FSM resyncs only at exactly 64.
+  sw_state* w = self_of(self);
+  if (w->bit_index >= 64 || w->state > SW_READING) {
+    w->bit_index = 0;
+    w->state = SW_IDLE;
+  }
+  w->drive_bit &= 1;
+  hw_load::norm_bool(w->acc_prev);
+  hw_load::norm_bool(w->io_prev);
 }
 
 }  // namespace
