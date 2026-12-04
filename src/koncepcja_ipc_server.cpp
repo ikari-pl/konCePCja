@@ -1,6 +1,7 @@
 #include "koncepcja_ipc_server.h"
 
 #include "autotype.h"
+#include "connect_mode.h"
 #include "errors.h"
 #include "gfx_finder.h"
 #include "host_state.h"
@@ -1624,7 +1625,8 @@ void init_command_registry() {
       "include WP_ADDR/WP_VAL/WP_OLD; an I/O breakpoint stop is WATCH=0 "
       "IO=1 PORT=XXXX DIR=IN|OUT (VAL=XX for an OUT). PC is where the CPU "
       "is: for a watch or I/O hit, just past the instruction that made the "
-      "access.\n"
+      "access. Further accesses the same instruction makes are part of that "
+      "one stop and do not count toward pass counts.\n"
       "  vbl: Resumes, runs until N vertical blanks (frames of emulation, "
       "not wall time) have passed, then pauses -- from a paused machine the "
       "same N frames `step frame N` runs. A breakpoint stopping it first is "
@@ -1750,12 +1752,24 @@ void init_command_registry() {
       "Manage machine snapshots",
       "Saves or loads the entire state of the emulated CPC into a .SNA file.");
 
-  register_command("record", "MEDIA", "record wav|ym|avi <start|stop> [path]",
-                   "Record audio or video",
-                   "Records the emulator output to various file formats.\n"
-                   "  wav:  Record audio to a WAV file.\n"
-                   "  ym:   Record PSG registers to a YM file.\n"
-                   "  avi:  Record video and audio to an AVI file.");
+  register_command(
+      "record", "MEDIA",
+      "record wav|ym start <path> | record avi start <path> [quality] | "
+      "record wav|ym|avi stop|status",
+      "Record audio or video",
+      "Records the machine's output on any core (GUI, -H, UI-free).\n"
+      "  wav:  the board's audio, every frame, to a WAV file.\n"
+      "  ym:   the PSG registers once a frame, to a YM5 file (written at "
+      "stop).\n"
+      "  avi:  the machine's frame (768x544, rows doubled) as MJPEG at 50 fps "
+      "with the audio; quality 1-100, default 85. Needs libjpeg.\n"
+      "Replies: start -> OK | ERR <why>. stop -> OK <path> <bytes|frames>, "
+      "with ' truncated=size-limit' added when the file ended at its 4 GB "
+      "limit; ERR 500 write-failed: <why> (<path>) when it could not be "
+      "written in full (the recording is stopped and the file left on disk "
+      "either way); ERR not-recording. status -> OK idle | OK recording <path> "
+      "<bytes|frames> (avi: frames=N bytes=N), with ' truncated=size-limit' "
+      "or ' write-failed' once the file has stopped growing.");
 
   register_command(
       "frames", "MEDIA", "frames dump <pattern> <count>",
@@ -2126,6 +2140,12 @@ std::string handle_command(const std::string& line) {
 
   try {
     const auto& cmd = parts[0];
+
+    // A --connect frontend has no machine: it answers its own few commands
+    // and refuses the rest, before anything here reaches for one.
+    if (koncpc_connect_mode()) {
+      if (auto reply = koncpc_connect_ipc(parts)) return *reply;
+    }
 
     // Dispatch to registered handler if available
     auto cmd_it = g_ipc_commands.find(cmd);
@@ -5486,7 +5506,12 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 missing-action (start|stop|status)\n";
         if (parts[2] == "start") {
           if (parts.size() < 4) return "ERR 400 missing-path\n";
-          uint32_t const rate = SAMPLE_RATES[CPC.snd_playback_rate];
+          // Clamped like DevTools' Recording Controls: the index is a
+          // config value.
+          uint32_t const rate =
+              SAMPLE_RATES[CPC.snd_playback_rate < SAMPLE_RATE_COUNT
+                               ? CPC.snd_playback_rate
+                               : 2];
           uint16_t const bits = CPC.snd_bits ? 16 : 8;
           uint16_t const channels = CPC.snd_stereo ? 2 : 1;
           auto err = g_wav_recorder.start(parts[3], rate, bits, channels);
@@ -5494,15 +5519,15 @@ std::string handle_command(const std::string& line) {
           return "ERR " + err + "\n";
         }
         if (parts[2] == "stop") {
-          if (!g_wav_recorder.is_recording()) return "ERR not-recording\n";
-          std::string const path = g_wav_recorder.current_path();
-          uint32_t const bytes = g_wav_recorder.stop();
-          return "OK " + path + " " + std::to_string(bytes) + "\n";
+          return record_stop_reply(g_wav_recorder.stop_and_report());
         }
         if (parts[2] == "status") {
           if (g_wav_recorder.is_recording()) {
             return "OK recording " + g_wav_recorder.current_path() + " " +
-                   std::to_string(g_wav_recorder.bytes_written()) + "\n";
+                   std::to_string(g_wav_recorder.bytes_written()) +
+                   record_status_note(g_wav_recorder.truncated(),
+                                      g_wav_recorder.error()) +
+                   "\n";
           }
           return "OK idle\n";
         }
@@ -5518,10 +5543,7 @@ std::string handle_command(const std::string& line) {
           return "ERR " + err + "\n";
         }
         if (parts[2] == "stop") {
-          if (!g_ym_recorder.is_recording()) return "ERR not-recording\n";
-          std::string const path = g_ym_recorder.current_path();
-          uint32_t const frames = g_ym_recorder.stop();
-          return "OK " + path + " " + std::to_string(frames) + "\n";
+          return record_stop_reply(g_ym_recorder.stop_and_report());
         }
         if (parts[2] == "status") {
           if (g_ym_recorder.is_recording()) {
@@ -5544,7 +5566,12 @@ std::string handle_command(const std::string& line) {
             } catch (const std::exception&) {
             }
           }
-          uint32_t const rate = SAMPLE_RATES[CPC.snd_playback_rate];
+          // Clamped like DevTools' Recording Controls: the index is a
+          // config value.
+          uint32_t const rate =
+              SAMPLE_RATES[CPC.snd_playback_rate < SAMPLE_RATE_COUNT
+                               ? CPC.snd_playback_rate
+                               : 2];
           uint16_t const bits = CPC.snd_bits ? 16 : 8;
           uint16_t const channels = CPC.snd_stereo ? 2 : 1;
           auto err =
@@ -5553,16 +5580,15 @@ std::string handle_command(const std::string& line) {
           return "ERR " + err + "\n";
         }
         if (parts[2] == "stop") {
-          if (!g_avi_recorder.is_recording()) return "ERR not-recording\n";
-          std::string const path = g_avi_recorder.current_path();
-          uint32_t const frames = g_avi_recorder.stop();
-          return "OK " + path + " " + std::to_string(frames) + "\n";
+          return record_stop_reply(g_avi_recorder.stop_and_report());
         }
         if (parts[2] == "status") {
           if (g_avi_recorder.is_recording()) {
             return "OK recording " + g_avi_recorder.current_path() +
                    " frames=" + std::to_string(g_avi_recorder.frame_count()) +
                    " bytes=" + std::to_string(g_avi_recorder.bytes_written()) +
+                   record_status_note(g_avi_recorder.truncated(),
+                                      g_avi_recorder.error()) +
                    "\n";
           }
           return "OK idle\n";
@@ -5571,7 +5597,8 @@ std::string handle_command(const std::string& line) {
       }
       return "ERR 400 bad-record-cmd (wav|ym|avi)\n";
     }
-    if (cmd == "record") return "ERR 400 usage: record (wav|ym|avi)\n";
+    if (cmd == "record")
+      return "ERR 400 usage: record (wav|ym|avi) (start|stop|status) [path]\n";
 
     // --- Poke commands ---
     if (cmd == "poke" && parts.size() >= 2) {
@@ -7307,6 +7334,8 @@ namespace {
 constexpr int kStopCheckMs = 200;
 // A client that sends nothing for this long is dropped.
 constexpr auto kClientIdleTimeout = std::chrono::seconds(60);
+// Connections the kernel holds while the server serves another.
+constexpr int kListenBacklog = 16;
 
 // Sends all of `reply`. The client socket is non-blocking, so a reply larger
 // than what the socket buffers hold goes out in pieces as the client reads.
@@ -7337,7 +7366,11 @@ void KoncepcjaIpcServer::run() {
   net::Socket listener = net::kInvalidSocket;
   int bound_port = 0;
   for (int p = kBasePort; p < kBasePort + kMaxPortAttempts; p++) {
-    listener = net::listen_loopback(p, 1);
+    // Room for a few connections waiting their turn: the server serves one at
+    // a time, and with a backlog of 1 macOS reset a client's connection after
+    // accepting its handshake whenever a second one was already waiting
+    // (beads-x7ar).
+    listener = net::listen_loopback(p, kListenBacklog);
     if (listener != net::kInvalidSocket) {
       bound_port = p;
       break;

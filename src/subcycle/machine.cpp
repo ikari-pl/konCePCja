@@ -1922,11 +1922,18 @@ void Machine::abandon_instruction() { z80_abandon_instruction(&zdev_); }
 
 // mutates state via a free function taking a non-const pointer.
 // NOLINTNEXTLINE(readability-make-member-function-const)
-void Machine::finish_instruction() {
-  if (!built_) return;
+bool Machine::finish_instruction(std::vector<ProbeHit>* absorbed) {
+  if (!built_) return true;
   // Same bound as step_instruction(): far above the longest instruction.
-  for (int i = 0; i < 4096 && !at_instruction_boundary(); ++i)
+  for (int i = 0; i < 4096 && !at_instruction_boundary(); ++i) {
     board_tick(&board_);
+    ProbeHit hit{};
+    if (absorbed != nullptr && probe_pending(&prdev_, &hit) != 0) {
+      absorbed->push_back(hit);
+      probe_ack(&prdev_);
+    }
+  }
+  return at_instruction_boundary();
 }
 
 uint8_t Machine::peek_mem(uint16_t addr) const {

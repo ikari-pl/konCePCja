@@ -163,7 +163,6 @@ endif
 
 ifndef RELEASE
 GIT_HASH = $(shell git rev-parse --verify HEAD)
-COMMON_CFLAGS += -DHASH=\"$(GIT_HASH)\"
 endif
 
 # THE single source of truth for the version: .release-please-manifest.json,
@@ -360,6 +359,11 @@ $(shell printf '%s' '$(KONCPC_MODERN_UI)' | cmp -s - $(UI_STAMP) 2>/dev/null \
 
 $(OBJECTS) $(TEST_OBJECTS): $(VERSION_STAMP)
 $(OBJDIR)/src/argparse.o $(OBJDIR)/src/kon_cpc_ja.o: $(HASH_STAMP)
+# Only these two files read HASH. Defining it for every file would change
+# every compile command on each commit, so ccache in CI would miss them all.
+ifdef GIT_HASH
+$(OBJDIR)/src/argparse.o $(OBJDIR)/src/kon_cpc_ja.o: COMMON_CFLAGS += -DHASH=\"$(GIT_HASH)\"
+endif
 
 .PHONY: all appimage check_deps clean deb_pkg debian-changelog debug debug_flag distrib doc tags unit_test e2e_test e2e_test_slow install doxygen coverage coverage-report coverage-clean sim sim_headless bench pgo board_only
 

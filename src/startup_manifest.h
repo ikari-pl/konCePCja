@@ -39,6 +39,10 @@ struct StartupManifest {
   std::string run_tier;
   std::string effective_tier;
   std::string config_file;  // may be empty if no config was found
+  // A --connect frontend (beads-3sp.3): the core's KCPC port it shows. It
+  // builds no machine, so `machine` is null. 0 = an emulator of its own.
+  int connect_port = 0;
+  bool has_machine = true;
 };
 
 // Renders the manifest as one YAML document, framed by a `--- # koncepcja` line

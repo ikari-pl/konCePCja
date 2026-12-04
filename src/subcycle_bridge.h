@@ -11,6 +11,7 @@
 #ifndef KONCPC_SUBCYCLE_BRIDGE_H
 #define KONCPC_SUBCYCLE_BRIDGE_H
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,8 +21,13 @@
 
 /* Build the machine from the app's configuration (CPC.rom_path + model ROM,
  * amsdos.rom, CPC.driveA.file when set). Returns false if the system ROM
- * cannot be loaded — fatal: there is no other engine. */
-bool subcycle_bridge_start();
+ * cannot be loaded — fatal: there is no other engine. `power_on_ram`, when
+ * given, is the host's power-on RAM image (system.ram_fill, `power_on_ram_len`
+ * bytes from physical address 0); the machine's RAM starts as it instead of
+ * zeros. Only a start (power-on, machine rebuild) loads it: a reset keeps
+ * RAM. */
+bool subcycle_bridge_start(const unsigned char* power_on_ram = nullptr,
+                           size_t power_on_ram_len = 0);
 
 /* True after a successful start (the Z80 thread's dispatch check). */
 bool subcycle_bridge_active();
@@ -335,24 +341,5 @@ Z80Regs subcycle_bridge_shown_regs();
  * with the view synced, when the machine took an interrupt instead. Call
  * with the machine stopped, under the stop coordination lock. */
 bool subcycle_bridge_park_on_fetch(uint16_t addr);
-
-// True when `dst_row` (0-based, in [0, dst_h)) is the trailing row of a
-// >1-row span that nearest-neighbour upscaling maps back to the same
-// source row -- the one spare destination row scanline dimming is free to
-// darken without touching real picture content. On true, `source_row` (may
-// be null) receives that source row, 0-based in [0, src_h). Mirrors
-// exactly how SDL_BlitSurfaceScaled's own NEAREST mapping picks a source
-// row per destination row, so the composite in blit_fb lines up with what
-// was already blitted. Shared with the regression test.
-bool subcycle_bridge_scanline_gap_row(int dst_row, int src_h, int dst_h,
-                                      int* source_row);
-
-// Dim every row of an RGB24 framebuffer in place, producing a fully-dark
-// variant the renderer composites onto only the trailing destination
-// sub-row of each source scanline's replicated span (see blit_fb) -- not
-// used as a final image on its own. Shared with the regression test;
-// intensity is clamped to 0..100.
-void subcycle_bridge_apply_scanlines_rgb24(uint8_t* pixels, int width,
-                                           int height, unsigned int intensity);
 
 #endif /* KONCPC_SUBCYCLE_BRIDGE_H */

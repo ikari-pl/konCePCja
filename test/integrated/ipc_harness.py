@@ -474,6 +474,77 @@ def test_memory_rw():
             return False
 
 
+def test_ram_fill_at_power_on_and_rebuild_not_reset():
+    """system.ram_fill fills RAM at power-on and at a machine rebuild only.
+
+    A reset keeps RAM, as on hardware (and as the memory Device and the
+    Silicon Disc docs say). Expansion page 4 is RAM the 6128 firmware never
+    touches at boot, so it shows the fill; a small program then pages it in
+    and writes &55 to its first byte. After `reset` that byte must still be
+    &55; after a rebuild (`config apply` of a RAM size change) it is the fill
+    again.
+    """
+    print("Running ram_fill power-on / reset / rebuild test...")
+
+    # LD BC,&7F00 : LD A,&C4 : OUT (C),A  (bank 4 at &4000)
+    # LD A,&55 : LD (&4000),A : LD A,&C0 : OUT (C),A : JR $
+    prog = '01007F3EC4ED793E553200403EC0ED7918FE'
+
+    def page4(ipc):
+        ok, resp = ipc.send_command('mem read 0x0000 4 --bank=4')
+        return resp.replace('OK', '').strip().upper() if ok else None
+
+    def run_frames(ipc, n=100):
+        ipc.run()
+        ipc.send_command(f'wait vbl {n} 10000')
+        ipc.pause()
+
+    with EmulatorRunner() as emu:
+        if not emu.start('--headless', '-O', 'system.model=2',
+                         '-O', 'system.ram_size=128',
+                         '-O', 'system.ram_fill=0xAA'):
+            print("FAIL: Could not start emulator")
+            return False
+        ipc = emu.ipc
+        run_frames(ipc)
+        if page4(ipc) != 'AAAAAAAA':
+            print(f"FAIL: power-on fill missing in page 4: {page4(ipc)!r}")
+            return False
+
+        for cmd in (f'mem write 0x8000 {prog}', 'reg set PC 0x8000',
+                    'step 6'):
+            ok, resp = ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd}: {resp}")
+                return False
+        if page4(ipc) != '55AAAAAA':
+            print(f"FAIL: the program's write missing: {page4(ipc)!r}")
+            return False
+
+        ok, resp = ipc.send_command('reset')
+        if not ok:
+            print(f"FAIL: reset: {resp}")
+            return False
+        run_frames(ipc)
+        if page4(ipc) != '55AAAAAA':
+            print(f"FAIL: a reset changed RAM (it must keep it): "
+                  f"{page4(ipc)!r}")
+            return False
+
+        for cmd in ('config set ram_size 576', 'config apply'):
+            ok, resp = ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd}: {resp}")
+                return False
+        run_frames(ipc)
+        if page4(ipc) != 'AAAAAAAA':
+            print(f"FAIL: a rebuild did not refill RAM: {page4(ipc)!r}")
+            return False
+
+    print("PASS: ram_fill at power-on and rebuild, a reset keeps RAM")
+    return True
+
+
 def test_mem_ram_view_under_rom_overlay():
     """beads-wxy6: --view=ram must see RAM under a paged-in lower ROM.
 
@@ -1495,6 +1566,74 @@ def test_wait_pc_aborts_on_shutdown():
             return False
         print(f"PASS: wait pc did not hold the exit; it took {elapsed:.1f}s")
         return True
+
+
+def test_inject_waits_for_firmware_under_jumpblock_lookalike_fill():
+    """A ram_fill of &C3 or &CF looks like a jumpblock entry at &BD16 from
+    power-on; -i must still wait until the firmware has really built it.
+    The program is the KM READ CHAR loop of test_inject_launches_like_run: it
+    only sees a key if it was launched through the initialised firmware."""
+    print("Running inject under a C3/CF ram_fill test...")
+    program = bytes([0xCD, 0x09, 0xBB, 0x30, 0xFB, 0x32, 0x00, 0x61, 0x18, 0xF6])
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        f.write(program)
+        bin_path = f.name
+    try:
+        for fill in ('0xC3', '0xCF'):
+            with EmulatorRunner() as emu:
+                if not emu.start('--headless', '-i', bin_path, '-o', '0x6000',
+                                 '-O', f'system.ram_fill={fill}'):
+                    print("FAIL: Could not start emulator")
+                    return False
+                ipc = emu.ipc
+                ipc.timeout = 20.0
+                ok, resp = ipc.send_command('wait pc 0x6000 15000')
+                if not ok:
+                    print(f"FAIL: fill {fill}: program never reached &6000: "
+                          f"{resp}")
+                    return False
+                ipc.send_command('step frame 50')
+                ipc.run()
+                ipc.send_command('input key a')
+                ok, resp = ipc.send_command('wait mem 0x6100 0x61 5000')
+                if not ok:
+                    print(f"FAIL: fill {fill}: launched before the firmware "
+                          f"was up: {resp}")
+                    return False
+        print("PASS: -i waits for the real jumpblock under a C3/CF fill")
+        return True
+    finally:
+        os.unlink(bin_path)
+
+
+def test_inject_enters_directly_without_firmware_under_jumpblock_fill():
+    """With no firmware (a prepared test ROM) and a ram_fill of &C3, the bare
+    opcode at &BD16 looks like a jumpblock entry. -i must still enter the
+    program directly once the grace period passes, not launch through &BD16."""
+    print("Running inject direct entry under a C3 fill without firmware...")
+    program = bytes([0x18, 0xFE])  # JR $
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        f.write(program)
+        bin_path = f.name
+    romdir = make_test_rom()
+    try:
+        with EmulatorRunner() as emu:
+            if not emu.start('--headless', '-i', bin_path, '-o', '0x6000',
+                             '-O', f'rom.rom_path={romdir}',
+                             '-O', 'system.model=2',
+                             '-O', 'system.ram_fill=0xC3'):
+                print("FAIL: Could not start emulator")
+                return False
+            emu.ipc.timeout = 30.0
+            ok, resp = emu.ipc.send_command('wait pc 0x6000 20000')
+            if not ok:
+                print(f"FAIL: program not entered directly: {resp}")
+                return False
+        print("PASS: -i enters directly when no firmware is present")
+        return True
+    finally:
+        os.unlink(bin_path)
+        shutil.rmtree(romdir, ignore_errors=True)
 
 
 def test_inject_launches_like_run():
@@ -5328,6 +5467,178 @@ def test_conditional_debug_matrix():
         return True
 
 
+def test_watch_stops_finish_the_instruction():
+    """A watchpoint / I/O breakpoint stop lands just past the instruction.
+
+    A watch hit latches mid-instruction: the write is still on the bus and the
+    rest of the instruction has not run. The stop finishes the instruction (for
+    LDIR, the iteration, PC back on the LDIR), so at every stop memory holds
+    the byte that tripped it and the registers agree with each other. A second
+    watched access by the SAME instruction (PUSH into a 2-byte watch, LDIR with
+    source and destination both watched) is part of that one stop: it must not
+    come back as an extra stop after the next instruction, with an OLD that is
+    the value just written.
+
+    Program in RAM on a synthetic ROM (no firmware, interrupts never enabled),
+    walked on both the Faithful and the Fast tier.
+    """
+    program = bytes([
+        0xF3,                    # 4000 DI
+        0x31, 0x00, 0x80,        # 4001 LD SP,8000
+        0x3E, 0x22,              # 4004 LD A,22
+        0x32, 0x00, 0x50,        # 4006 LD (5000),A
+        0x21, 0x44, 0x33,        # 4009 LD HL,3344
+        0x22, 0x10, 0x50,        # 400C LD (5010),HL   watched low byte
+        0x22, 0x21, 0x50,        # 400F LD (5021),HL   watched high byte
+        0x31, 0x40, 0x50,        # 4012 LD SP,5040
+        0x01, 0x66, 0x55,        # 4015 LD BC,5566
+        0xC5,                    # 4018 PUSH BC        both bytes watched
+        0x31, 0x00, 0x80,        # 4019 LD SP,8000
+        0x21, 0x00, 0x51,        # 401C LD HL,5100
+        0x11, 0x00, 0x52,        # 401F LD DE,5200
+        0x01, 0x04, 0x00,        # 4022 LD BC,0004
+        0xED, 0xB0,              # 4025 LDIR           src and dst watched
+        0xDD, 0x21, 0x00, 0x53,  # 4027 LD IX,5300
+        0xDD, 0x77, 0x05,        # 402B LD (IX+5),A
+        0x01, 0x00, 0x7F,        # 402E LD BC,7F00
+        0xED, 0x79,              # 4031 OUT (C),A      I/O breakpoint
+        0x18, 0xFE,              # 4033 JR $
+    ])
+    data = {0x5000: '01', 0x5010: '0000', 0x5021: '0000', 0x503E: 'AABB',
+            0x5100: '11121314', 0x5200: '00000000', 0x5305: '00'}
+    # (WP_ADDR, WP_VAL, WP_OLD, PC, {reg: value}, (addr, hex in memory))
+    watch_stops = [
+        (0x5000, 0x22, 0x01, 0x4009, {}, (0x5000, '22')),
+        (0x5010, 0x44, 0x00, 0x400F, {'HL': 0x3344}, (0x5010, '4433')),
+        (0x5022, 0x33, 0x00, 0x4012, {'HL': 0x3344}, (0x5021, '4433')),
+        # PUSH writes the high byte first: ONE stop, at 503F, OLD from before.
+        (0x503F, 0x55, 0xBB, 0x4019, {'SP': 0x503E}, (0x503E, '6655')),
+    ]
+    for i in range(4):  # LDIR: the read of the source trips first
+        watch_stops.append(
+            (0x5100 + i, 0x11 + i, 0x11 + i, 0x4025 if i < 3 else 0x4027,
+             {'BC': 3 - i, 'HL': 0x5101 + i, 'DE': 0x5201 + i},
+             (0x5200, '11121314'[:2 * (i + 1)])))
+    watch_stops.append(
+        (0x5305, 0x22, 0x00, 0x402E, {'IX': 0x5300}, (0x5305, '22')))
+
+    def fields_of(resp):
+        return dict(t.split('=', 1) for t in resp.split()[1:] if '=' in t)
+
+    def walk(emu, tier):
+        cmds = [f'tier set {tier}', 'bp clear', 'wp clear', 'iobp clear',
+                f'mem write 0x4000 {program.hex().upper()}']
+        cmds += [f'mem write {a:#06x} {h}' for a, h in data.items()]
+        # Events armed on a hit the stop ABSORBS (not the one that stops):
+        # PUSH's second byte (503E) and LDIR's destination write (5200).
+        # Each must still fire, once, and cause no stop of its own.
+        cmds += ['mem write 0x6100 0000',
+                 'event once mem=0x503E:0x66 mem write 0x6100 AA',
+                 'event once mem=0x5200:0x11 mem write 0x6101 BB']
+        cmds += ['wp add 0x5000 1 w', 'wp add 0x5010 1 w',
+                 'wp add 0x5022 1 w', 'wp add 0x503E 2 w',
+                 'wp add 0x5100 4 r', 'wp add 0x5200 4 w',
+                 'wp add 0x5305 1 w', 'iobp add 0x7F00 0xFF00 out',
+                 'bp add 0x4033', 'reg set PC 0x4000']
+        for c in cmds:
+            ok, resp = emu.ipc.send_command(c)
+            if not ok:
+                print(f"  FAIL [{tier}]: {c!r}: {resp}")
+                return False
+        problems = []
+        for n, (addr, val, old, pc, regs, (maddr, mhex)) in enumerate(
+                watch_stops):
+            emu.ipc.send_command('run')
+            ok, resp = emu.ipc.wait_bp(5000)
+            if not ok:
+                print(f"  FAIL [{tier}] stop {n}: no stop: {resp}")
+                return False
+            f = fields_of(resp)
+            got = (f.get('WATCH'), f.get('WP_ADDR'), f.get('WP_VAL'),
+                   f.get('WP_OLD'), f.get('PC'))
+            want = ('1', f'{addr:04X}', f'{val:02X}', f'{old:02X}',
+                    f'{pc:04X}')
+            if got != want:
+                problems.append(f"stop {n}: {resp.strip()!r}, want "
+                                f"WATCH/WP_ADDR/VAL/OLD/PC={want}")
+            ok, rpc = emu.ipc.get_reg('PC')
+            if not ok or rpc != pc:
+                problems.append(f"stop {n}: reg PC={rpc:04X}, want {pc:04X}")
+            for r, v in regs.items():
+                ok, got_v = emu.ipc.get_reg(r)
+                if not ok or got_v != v:
+                    problems.append(
+                        f"stop {n}: {r}={got_v:04X}, want {v:04X}")
+            ok, mem = emu.ipc.read_mem(maddr, len(mhex) // 2)
+            if not ok or mem.split()[1].upper() != mhex:
+                problems.append(f"stop {n}: mem {maddr:04X} = {mem!r}, "
+                                f"want {mhex}")
+            # Absorbed same-instruction hits still fire their events.
+            for stop_n, flag_addr, flag in ((3, 0x6100, 'AA'),
+                                            (4, 0x6101, 'BB')):
+                if n != stop_n:
+                    continue
+                for _ in range(20):
+                    ok, mem = emu.ipc.read_mem(flag_addr, 1)
+                    if ok and mem.split()[1].upper() == flag:
+                        break
+                    time.sleep(0.05)
+                else:
+                    problems.append(
+                        f"stop {n}: event on an absorbed hit did not fire "
+                        f"({flag_addr:04X} = {mem!r}, want {flag})")
+            if problems:
+                break
+        if not problems:
+            ok, evl = emu.ipc.send_command('event list')
+            if not ok or 'count=0' not in evl:
+                problems.append(f"events: {evl.strip()!r}, want both "
+                                "one-shots fired exactly once and gone")
+        if not problems:
+            emu.ipc.send_command('run')
+            ok, resp = emu.ipc.wait_bp(5000)
+            f = fields_of(resp) if ok else {}
+            if (not ok or f.get('WATCH') != '0' or f.get('IO') != '1'
+                    or f.get('DIR') != 'OUT' or f.get('PORT') != '7F00'
+                    or f.get('VAL') != '22' or f.get('PC') != '4033'):
+                problems.append(f"OUT stop: {resp.strip()!r}, want IO=1 "
+                                "DIR=OUT PORT=7F00 VAL=22 PC=4033")
+        if not problems:
+            emu.ipc.send_command('run')
+            ok, resp = emu.ipc.wait_bp(5000)
+            f = fields_of(resp) if ok else {}
+            if not ok or f.get('PC') != '4033' or f.get('WATCH') != '0' \
+                    or f.get('IO') == '1':
+                problems.append(f"end: {resp.strip()!r}, want the "
+                                "breakpoint at 4033 and nothing between")
+            ok, mem = emu.ipc.read_mem(0x5200, 4)
+            if not ok or mem.split()[1].upper() != '11121314':
+                problems.append(f"LDIR did not complete: {mem!r}")
+        for c in ('bp clear', 'wp clear', 'iobp clear'):
+            emu.ipc.send_command(c)
+        if problems:
+            print(f"  FAIL [{tier}]: " + '; '.join(problems))
+            return False
+        print(f"  [{tier}] {len(watch_stops) + 2} stops, each just past "
+              "its instruction")
+        return True
+
+    romdir = make_test_rom()
+    try:
+        with EmulatorRunner() as emu:
+            if not emu.start('-O', f'rom.rom_path={romdir}',
+                             '-O', 'system.model=2'):
+                print("  FAIL: emulator would not start with the test ROM")
+                return False
+            emu.ipc.timeout = 20.0
+            if not emu.ipc.pause():
+                print("  FAIL: could not pause")
+                return False
+            return walk(emu, 'faithful') and walk(emu, 'fast')
+    finally:
+        shutil.rmtree(romdir, ignore_errors=True)
+
+
 def test_wait_bp_reports_an_io_stop_as_one():
     """`wait bp` says an I/O breakpoint stopped the machine, and where.
 
@@ -5717,6 +6028,7 @@ def main():
         test_conditional_debug_matrix,
         test_iobp_second_entry_on_same_port_fires,
         test_wait_bp_reports_an_io_stop_as_one,
+        test_watch_stops_finish_the_instruction,
         test_pc_and_mem_events_fire,
         test_debugger_stop_contract,
         test_m4_cat_lists_the_sd_card,
@@ -5745,6 +6057,9 @@ def main():
         test_engine1_bp_clear_resume,
         test_z80_basic,
         test_memory_rw,
+        test_ram_fill_at_power_on_and_rebuild_not_reset,
+        test_inject_waits_for_firmware_under_jumpblock_lookalike_fill,
+        test_inject_enters_directly_without_firmware_under_jumpblock_fill,
         test_mem_ram_view_under_rom_overlay,
         test_breakpoint,
         # Thread-split correctness tests (work in both headless and threaded mode)

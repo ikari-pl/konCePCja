@@ -31,11 +31,12 @@ prints on stdout once its servers are up:
 
 ```yaml
 --- # koncepcja
-manifest_version: 3        # 3 added ports.binary; 2 split run_tier / effective_tier
+manifest_version: 4        # 4 added connect; 3 ports.binary; 2 split run_tier / effective_tier
 version: 'v6.3.1'
 build: 'dba77141'
 pid: 4242
 mode: headless            # or gui
+connect: null             # a `--connect` frontend: the core's KCPC port it shows
 ports:
   ipc: 6545
   telnet: 6546
@@ -51,7 +52,7 @@ config_file: '/home/u/.config/koncepcja/koncepcja.cfg'
 ...
 ```
 
-Slice it out of the log between `--- # koncepcja` and `...`. Version 3 added `ports.binary`. Version 2 split the tier into `run_tier` (policy) and `effective_tier`; a version-1 manifest carried the effective tier under `run_tier`.
+Slice it out of the log between `--- # koncepcja` and `...`. Version 4 added `connect`: a GUI started with `--connect <port>` builds no machine, so its manifest has `connect: <port>`, `machine: null`, its own `ports.ipc` and no other server (see *--connect frontends* below). Version 3 added `ports.binary`. Version 2 split the tier into `run_tier` (policy) and `effective_tier`; a version-1 manifest carried the effective tier under `run_tier`.
 
 Commands that change machine state — `reset`, `load` of a snapshot or a
 `.bin`, `snapshot save|load`, the `disk` family, `profile load`,
@@ -89,6 +90,36 @@ See CLAUDE.md § Telnet Console for architecture details and key mappings.
 > typed. Searching the mirror for your own keystrokes always fails, no matter
 > how well typing works, and has repeatedly been mistaken for a keyboard bug.
 > To confirm input landed, read the screen back (`screenshot`) instead.
+
+## --connect frontends
+
+`koncepcja --connect <port>` starts the GUI as the frontend of a core that
+is already running (`koncepcja -H`, or a UI-free build): `<port>` is the
+core's `ports.binary`. It builds no machine. It connects over the KCPC
+binary protocol, asks for control without forcing it, shows the core's
+frames from its shared-memory frame ring, and mirrors its run state. When
+the core goes away the window stays, says it is disconnected and tries the
+same port again.
+
+The frontend runs a text IPC of its own (its manifest's `ports.ipc`), which
+answers only this:
+
+| Command | Reply |
+|---------|-------|
+| `ping`, `version`, `gui`, `quit [code]` | As on a core |
+| `pause`, `run` | Sent to the core as KCPC `PAUSE`/`RUN`. `OK <status>`, or `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 504 timeout` |
+| `remote` | `OK link=connected\|connecting\|disconnected port= client= controller= role=controller\|observer paused= ring= shown= seq= interval= failures= pid= [why=...]`. Without a ring the session asks FB_INFO again about once a second |
+| `remote take` | Takes control by force (KCPC `CONTROL`) |
+| `remote fullscreen [on\|off\|toggle]` | The window to fullscreen, back, or the other way (default); answers `OK fullscreen=0\|1` once the main loop applied it. The last frame is drawn again, connected or not |
+| `remote key <name>` | Presses and releases a host key (SDL key name, e.g. `F1`) in the window, through its own keymap and actions, as if typed. A test window (`KONCPC_TEST_WINDOW`) drops it like any host key |
+| `remote wait connected\|disconnected [ms]` | Waits for the link; `ERR 504 timeout <status>` |
+| `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
+| `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |
+| `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the window as drawn |
+| `help` | This list |
+
+Everything else is refused with `ERR 409 no-local-machine`: it would act on
+a machine, and the frontend has none. Ask the core.
 
 ## Lifecycle
 
@@ -277,7 +308,7 @@ Memory access breakpoints. Trigger on read, write, or both within an address ran
 | `wp clear` | Remove all watchpoints |
 | `wp list` | `OK count=N idx:ADDR+LEN/TYPE[if ...][pass N] ...` |
 
-When a watchpoint triggers, the breakpoint hit response includes: `OK PC=XXXX WATCH=1 WP_ADDR=XXXX WP_VAL=XX WP_OLD=XX`. `WP_ADDR` is the watched address the access hit; `PC` is the CPU's program counter, just past the instruction that made the access (as `reg get PC` shows it), never the watched address. An IO breakpoint stop is `WATCH=0 IO=1 ...` (see IO breakpoints above), not a watchpoint.
+When a watchpoint triggers, the breakpoint hit response includes: `OK PC=XXXX WATCH=1 WP_ADDR=XXXX WP_VAL=XX WP_OLD=XX`. `WP_ADDR` is the watched address the access hit; `PC` is the CPU's program counter, just past the instruction that made the access (as `reg get PC` shows it), never the watched address. Further watched accesses the same instruction makes are absorbed into that one stop and are not counted toward pass counts. An IO breakpoint stop is `WATCH=0 IO=1 ...` (see IO breakpoints above), not a watchpoint.
 
 Watchpoint conditions can use the special variables `address`, `value`, and `previous` to inspect the access that triggered. For a write, `value` is the byte being written and `previous` the byte it replaces; for a read, `value` is the byte read. An IO breakpoint's condition sees the port as `address` and, for an `OUT`, the byte sent as `value` (an `IN` has no value yet when the breakpoint is judged).
 
@@ -674,15 +705,41 @@ echo "disk eject A" | nc -w 1 localhost 6543
 
 ## Recording
 
-Capture audio and video output.
+Capture audio and video output. A recording is the machine's own output, so
+it is the same on every core: the GUI build with or without an audio device,
+`-H`, and the UI-free build. Every frame the machine runs is recorded,
+whether or not sound is enabled, the machine is paused between `step frame`s,
+or the speed limiter is off.
+
+A start that cannot open or write its file fails with the reason
+(`ERR cannot open file: <why>`). A stop whose file could not be written in
+full answers `ERR 500 write-failed: <why> (<path>)` instead of `OK`.
+The recorder is stopped even when its stop answers `ERR 500`: the file is
+left on disk (an AVI is finished as far as it can be, with the frames that
+were written), and a second stop answers `ERR not-recording`. After a stop,
+`status` answers `OK idle`: the stop's reply is the only report of how the
+file ended.
+
+Every exit that cleans up (IPC `quit`, `-E`/`--exit-after`, a first
+SIGTERM/SIGINT, a window close) finishes a recording still running, as a
+stop would; a failure is logged. A second signal ends the process at once
+and leaves the files as they are.
+
+WAV and AVI files have 32-bit sizes, so a recording ends at 4 GB: the file
+stops growing there and is finished complete and playable. Its stop answers
+`OK` with ` truncated=size-limit` after the usual fields. Once a file has
+stopped growing (that limit, or a write that failed), `status` still says
+`recording` until the stop, with ` truncated=size-limit` or ` write-failed`
+at the end of its line, and the frame or byte count holds at what the file
+has.
 
 ### WAV Recording
 
 | Command | Description |
 |---------|-------------|
-| `record wav start <path>` | Start recording audio to WAV file |
-| `record wav stop` | Stop recording. Returns `OK <path> <bytes>` |
-| `record wav status` | `OK recording <path> <bytes>` or `OK idle` |
+| `record wav start <path>` | Start recording audio to WAV file: the board's samples, every frame |
+| `record wav stop` | Stop recording. Returns `OK <path> <bytes>`, `OK <path> <bytes> truncated=size-limit` when the file ended at the size limit |
+| `record wav status` | `OK recording <path> <bytes>` (then ` truncated=size-limit` or ` write-failed` once the file has stopped growing) or `OK idle` |
 
 ### YM Recording
 
@@ -696,9 +753,18 @@ Capture audio and video output.
 
 | Command | Description |
 |---------|-------------|
-| `record avi start <path> [quality]` | Start recording video+audio to AVI (default quality: 85) |
-| `record avi stop` | Stop recording. Returns `OK <path> <frames>` |
-| `record avi status` | `OK recording <path> frames=N bytes=N` or `OK idle` |
+| `record avi start <path> [quality]` | Start recording video+audio to AVI (default quality: 85). `ERR AVI recording requires libjpeg ...` in a build without libjpeg |
+| `record avi stop` | Stop recording. Returns `OK <path> <frames>` (the frames in the file), `OK <path> <frames> truncated=size-limit` when the file ended at the size limit |
+| `record avi status` | `OK recording <path> frames=N bytes=N` (then ` truncated=size-limit` or ` write-failed` once the file has stopped growing) or `OK idle` |
+
+The AVI is MJPEG at 50 frames a second with the board's PCM audio. Its
+picture is the machine's canonical frame, the bytes `hash frame` hashes, each
+row shown twice: 768x544 in every build, as `screenshot` saves it. It does
+not show what the window adds to that frame (scanlines, the window's size or
+the render style). The frame is copied at the end of each machine frame and
+compressed and written on a thread of its own; when that thread falls behind
+(the speed limiter off), a frame is written as an empty video chunk, which
+players show as the previous picture, so the video keeps the audio's length.
 
 ```bash
 # Record 5 seconds of audio

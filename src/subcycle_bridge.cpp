@@ -16,9 +16,11 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "amdrum.h"        // legacy g_amdrum: the UI toggles its enabled flag
 #include "amx_mouse.h"     // legacy g_amx_mouse: SDL events fill its counters
@@ -27,6 +29,7 @@
 #include "flux_ingest.h"   // flux::to_scp: unified flux-container dispatcher
 #include "frame_pacer.h"   // the 50 Hz deadline subcycle_bridge_frame paces to
 #include "host_clock.h"    // pacing clock + sleep (SDL-free in the -H build)
+#include "host_present.h"  // the canonical frame -> host surface conversion
 #include "host_state.h"  // g_host_tape: the deck ordinal + the BITS scope ring
 #include "host_surface.h"  // back_surface: SDL_Surface, or the SDL-free one
 #include "hw/asic.h"
@@ -109,19 +112,7 @@ enum class PendingMedia : std::uint8_t {
 struct Bridge {
   subcycle::Machine machine;
   std::vector<uint8_t> fb;  // RGB24 native frame the machine renders into
-#ifdef KONCPC_SDL
-  SDL_Surface* fbsurf = nullptr;  // SDL view of fb for the scaled blit
-  // Fully-dimmed copy of `fb`, native RGB24. Composited onto only the
-  // trailing destination sub-row of each source scanline's replicated span
-  // (see blit_fb) -- the dark "gap" a real CRT shows between bright lines.
-  std::vector<uint8_t> scanline_fb;
-  SDL_Surface* scanline_surface = nullptr;  // native RGB24 view of it
-  SDL_Surface* scanline_fbconv = nullptr;   // dst-format staging for it
-  SDL_Surface* fbconv = nullptr;  // dst-format staging: convert-then-stretch
-                                  // keeps SDL on its fast blit paths (F8: the
-                                  // one-pass scale+convert fell into
-                                  // SDL_Blit_Slow — ~10 ms/frame on E-cores)
-#endif
+  HostPresenter presenter;  // the frame -> host surface conversion's caches
   std::vector<uint8_t> rom, amsdos, media;  // machine wiring: must outlive it
   std::vector<uint8_t>
       media_b;  // drive B DSK image (unit 1): also must outlive
@@ -399,13 +390,35 @@ void apply_tier_policy(Bridge& b) {
   }
   if (b.machine.run_tier() != want) b.machine.set_run_tier(want);
 }
+
+// Copy a host RAM image (`len` bytes from physical address 0: the base 64K,
+// then the expansion) into the machine's RAM. The Silicon Disc's banks are
+// battery-backed: a power-on image must not overwrite them, so while it is
+// fitted its range keeps what it holds.
+void load_ram(Bridge& b, const unsigned char* src, size_t len) {
+  if (src == nullptr) return;
+  size_t const n = std::min(len, b.machine.ram_size());
+  auto copy = [&](size_t from, size_t to) {
+    for (size_t i = from; i < to; i++) b.machine.ram_write(i, src[i]);
+  };
+  if (!b.machine.silicon_disc_enabled()) {
+    copy(0, n);
+    return;
+  }
+  // Physical addresses: the expansion starts after the base 64K.
+  constexpr size_t kSiliconFirst = 0x10000 + subcycle::Machine::kSiliconStart;
+  constexpr size_t kSiliconEnd = 0x10000 + subcycle::Machine::kSiliconEnd;
+  copy(0, std::min(n, kSiliconFirst));
+  if (n > kSiliconEnd) copy(kSiliconEnd, n);
+}
 }  // namespace
 
 namespace {
 void pgx_plug(Bridge& b);  // the PicoGX save channel (defined below)
 }  // namespace
 
-bool subcycle_bridge_start() {
+bool subcycle_bridge_start(const unsigned char* power_on_ram,
+                           size_t power_on_ram_len) {
   g_bridge.tier_env_pinned = std::getenv("KONCPC_TIER") != nullptr ||
                              std::getenv("KONCPC_WAKE") != nullptr;
   Bridge& b = g_bridge;
@@ -429,6 +442,10 @@ bool subcycle_bridge_start() {
               << rom_file << " (" << b.rom.size() << " bytes)");
     return false;
   }
+  // KC-RAM-FILL: emulator_init() filled the host's RAM image
+  // (system.ram_fill) before this machine existed; its RAM starts as that
+  // image, not zeros. Power-on and rebuild only: a reset keeps RAM.
+  load_ram(b, power_on_ram, power_on_ram_len);
   // The model decides which CRTC the board gets: the ASIC's own on a 6128+,
   // a UM6845R on a 6128, an HD6845S on a 464/664. Without this the Device
   // keeps its default type 0, so a `model=3` machine ran a Plus with an
@@ -538,13 +555,6 @@ bool subcycle_bridge_start() {
               0);
   b.machine.attach_framebuffer(b.fb.data(), subcycle::kFbWidth,
                                subcycle::kFbHeight);
-#ifdef KONCPC_SDL
-  b.fbsurf = SDL_CreateSurfaceFrom(subcycle::kFbWidth, subcycle::kFbHeight,
-                                   SDL_PIXELFORMAT_RGB24, b.fb.data(),
-                                   subcycle::kFbWidth * 3);
-  if (b.fbsurf == nullptr)
-    LOG_ERROR("subcycle engine: SDL_CreateSurfaceFrom: " << SDL_GetError());
-#endif
 
   b.media_path[0].clear();
   b.media_path[1].clear();
@@ -1521,6 +1531,32 @@ int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
     }
   }
   b.machine.probe_resume();  // edge consumed: resume continues mid-instruction
+  if (hit.kind != PROBE_HIT_EXEC) {
+    // A watch / I/O hit latches mid-instruction: the access itself is still
+    // in flight (a write reaches RAM a tick later) and so is the rest of the
+    // instruction, while PC already points past it.  Stopping there showed
+    // memory without the very write that stopped it (WP_VAL=22 beside a RAM
+    // byte still 01) and registers half-updated (an LDIR's BC / DE before the
+    // byte moved).  Finish the instruction - for a repeating block
+    // instruction, the iteration - so the stop is a clean boundary, as the
+    // `wait bp` help promises ("just past the instruction that made the
+    // access").
+    //
+    // The rest of the instruction can make another watched access (PUSH or
+    // LD (nn),HL into a 2-byte watch, an LDIR with source and destination
+    // both watched). It is part of this one stop, which keeps the first
+    // hit's address, value and pre-write OLD: left latched, it came back
+    // after the resume as a second stop, one instruction late, with an OLD
+    // that was the byte just written. An event armed on it still fires.
+    std::vector<ProbeHit> same_instruction;
+    if (!b.machine.finish_instruction(&same_instruction))
+      LOG_ERROR("watch stop at " << std::hex << hit.addr
+                                 << ": the instruction did not finish within "
+                                    "the tick bound; stopping mid-instruction");
+    for (const ProbeHit& more : same_instruction)
+      if (event_armed_for(b, more)) b.event_hits.push_back(more);
+    b.machine.probe_resume();  // no latch survives the committed stop
+  }
   if (hit.kind == PROBE_HIT_EXEC) {
     z80.breakpoint_reached = 1;
     // Clear the watchpoint flag: it was only ever set, never cleared on a
@@ -1874,25 +1910,7 @@ void subcycle_bridge_stop() {
   flush_sf2_ide(b);  // and the IDE images keep theirs
   if (g_silicon_disc.enabled && g_silicon_disc.data != nullptr)
     b.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);
-#ifdef KONCPC_SDL
-  if (b.fbsurf != nullptr) {
-    SDL_DestroySurface(b.fbsurf);
-    b.fbsurf = nullptr;
-  }
-  if (b.scanline_surface != nullptr) {
-    SDL_DestroySurface(b.scanline_surface);
-    b.scanline_surface = nullptr;
-  }
-  if (b.scanline_fbconv != nullptr) {
-    SDL_DestroySurface(b.scanline_fbconv);
-    b.scanline_fbconv = nullptr;
-  }
-  b.scanline_fb.clear();
-  if (b.fbconv != nullptr) {
-    SDL_DestroySurface(b.fbconv);
-    b.fbconv = nullptr;
-  }
-#endif
+  b.presenter.reset();
   // A restart builds a fresh Machine, so every one-shot "already fitted" latch
   // has to fall with it. Left set, they silently unfit the M4 and the Symbiface
   // IDE on the next subcycle_bridge_start() -- the gates there are
@@ -2517,144 +2535,18 @@ void subcycle_bridge_repaint(HostSurface* dst) {
   if (b.active) blit_fb(b, dst);
 }
 
-bool subcycle_bridge_scanline_gap_row(int dst_row, int src_h, int dst_h,
-                                      int* source_row) {
-  if (src_h <= 0 || dst_h <= 0 || dst_row < 0 || dst_row >= dst_h) return false;
-  int const s = (dst_row * src_h) / dst_h;
-  bool const first_of_span =
-      dst_row == 0 || (((dst_row - 1) * src_h) / dst_h) != s;
-  bool const last_of_span =
-      dst_row + 1 == dst_h || (((dst_row + 1) * src_h) / dst_h) != s;
-  if (!last_of_span || first_of_span) return false;  // no spare row here
-  if (source_row != nullptr) *source_row = s;
-  return true;
-}
-
-void subcycle_bridge_apply_scanlines_rgb24(uint8_t* pixels, int width,
-                                           int height, unsigned int intensity) {
-  if (pixels == nullptr || width <= 0 || height <= 0) return;
-  unsigned int const factor = 100u - std::min(intensity, 100u);
-  std::array<uint8_t, 256> dim{};
-  for (size_t value = 0; value < dim.size(); ++value) {
-    dim[value] = static_cast<uint8_t>(
-        (static_cast<unsigned int>(value) * factor) / 100u);
-  }
-  size_t const row_bytes = static_cast<size_t>(width) * 3;
-  for (int y = 0; y < height; ++y) {
-    uint8_t* row = pixels + (static_cast<size_t>(y) * row_bytes);
-    for (size_t x = 0; x < row_bytes; ++x) {
-      row[x] = dim[row[x]];
-    }
-  }
-}
+static_assert(kHostFrameWidth == subcycle::kFbWidth &&
+                  kHostFrameHeight == subcycle::kFbHeight,
+              "host_present.h presents the machine's canonical frame");
 
 namespace {
-#ifndef KONCPC_SDL
-// The SDL-free build's only destination is the headless RGBA32 surface. Same
-// integer-exact vertical crop as the SDL path below, then a software nearest
-// copy -- for the headless geometry that is a 1:1 copy of 270 of the 272
-// rows, byte-identical to what SDL produces in the GUI build. No scanlines:
-// a 1:1 destination has no spare row to darken (see the SDL path).
+// The canonical frame onto the host surface: host_present_frame() does it, so
+// a frame from another process goes through the same code.
 void blit_fb(Bridge& b, HostSurface* dst) {
-  if (dst == nullptr || dst->pixels == nullptr || b.fb.empty()) return;
-  const int fbh = subcycle::kFbHeight;
-  int factor = (dst->h + (fbh / 2)) / fbh;
-  factor = std::max(factor, 1);
-  int src_h = dst->h / factor;
-  src_h = std::min(src_h, fbh);
-  src_h = std::max(src_h, 1);
-  host_blit_rgb24_to_rgba32_nearest(b.fb.data(), subcycle::kFbWidth,
-                                    subcycle::kFbWidth * 3, (fbh - src_h) / 2,
-                                    src_h, static_cast<uint8_t*>(dst->pixels),
-                                    dst->w, dst->h, dst->pitch);
+  if (b.fb.empty()) return;
+  PresentParams params;
+  params.scanlines = CPC.scr_scanlines != 0;
+  params.scanline_intensity = CPC.scr_oglscanlines;
+  host_present_frame(b.presenter, b.fb.data(), dst, params);
 }
-#else
-void blit_fb(Bridge& b, HostSurface* dst) {
-  if (dst == nullptr || b.fbsurf == nullptr) return;
-
-  // Two passes, each on an SDL fast path: unscaled RGB24→dst-format
-  // convert, then a same-format nearest stretch. The one-pass
-  // SDL_BlitSurfaceScaled(convert+scale) takes SDL's generic per-pixel
-  // fallback — measured ~2 ms/frame on P-cores and ~10 ms on E-cores,
-  // 39% of the Z80 thread's time under §8.3 (F8).
-  if (b.fbconv == nullptr) {
-    b.fbconv =
-        SDL_CreateSurface(subcycle::kFbWidth, subcycle::kFbHeight, dst->format);
-    // Alpha formats default to SDL_BLENDMODE_BLEND — the stretch would
-    // alpha-blend every pixel (SDL_Blit_..._Blend_Scale, the E-core
-    // profile's top entry). The frame is opaque; copy it.
-    if (b.fbconv != nullptr)
-      SDL_SetSurfaceBlendMode(b.fbconv, SDL_BLENDMODE_NONE);
-  }
-  // Integer-exact vertical mapping: the legacy plugins' input surfaces
-  // are built around CPC_VISIBLE_SCR_HEIGHT=270 (540 when line-doubled)
-  // while the machine's monitor window is 272 lines. A raw full-surface
-  // stretch resamples 272→540/270 at a non-integer ratio — nearest drops
-  // and doubles lines unevenly, visibly under the CRT styles (Lottes).
-  // Crop the fb to the largest centered window the dst holds at an
-  // integer factor; the stretch is then exact (270 → clean 2× or 1:1).
-  SDL_Rect src{0, 0, b.fbsurf->w, b.fbsurf->h};
-  {
-    const int fbh = b.fbsurf->h;
-    int factor = (dst->h + (fbh / 2)) / fbh;
-    factor = std::max(factor, 1);
-    int src_h = dst->h / factor;
-    src_h = std::min(src_h, fbh);
-    src_h = std::max(src_h, 1);
-    src.y = (fbh - src_h) / 2;
-    src.h = src_h;
-  }
-
-  if (b.fbconv != nullptr) {
-    SDL_BlitSurface(b.fbsurf, nullptr, b.fbconv, nullptr);
-    SDL_BlitSurfaceScaled(b.fbconv, &src, dst, nullptr, SDL_SCALEMODE_NEAREST);
-  } else {
-    SDL_BlitSurfaceScaled(b.fbsurf, &src, dst, nullptr, SDL_SCALEMODE_NEAREST);
-  }
-
-  // Scanlines: a real CRT's dark gap is a destination row nearest-neighbour
-  // upscaling never produces on its own -- every row it emits is a bright
-  // copy of source content, never a duplicate free to darken. So this
-  // composites a fully-dimmed copy of the native frame onto only the LAST
-  // destination row each source scanline expands into (computed the same
-  // way SDL's own nearest mapping would pick a source row per destination
-  // row, so it lines up exactly with what was just blitted above). A
-  // source row that maps to exactly one destination row (no spare row,
-  // e.g. an unscaled 1:1 window) has no gap to show and is left alone.
-  unsigned int const intensity = std::clamp(CPC.scr_oglscanlines, 0u, 100u);
-  if (CPC.scr_scanlines && intensity > 0 && b.fbconv != nullptr &&
-      dst->h > src.h) {
-    if (b.scanline_fb.size() != b.fb.size()) {
-      if (b.scanline_surface != nullptr) SDL_DestroySurface(b.scanline_surface);
-      b.scanline_fb.resize(b.fb.size());
-      b.scanline_surface = SDL_CreateSurfaceFrom(
-          subcycle::kFbWidth, subcycle::kFbHeight, SDL_PIXELFORMAT_RGB24,
-          b.scanline_fb.data(), subcycle::kFbWidth * 3);
-    }
-    if (b.scanline_fbconv == nullptr) {
-      b.scanline_fbconv = SDL_CreateSurface(subcycle::kFbWidth,
-                                            subcycle::kFbHeight, dst->format);
-      if (b.scanline_fbconv != nullptr)
-        SDL_SetSurfaceBlendMode(b.scanline_fbconv, SDL_BLENDMODE_NONE);
-    }
-    if (b.scanline_surface != nullptr && b.scanline_fbconv != nullptr) {
-      std::copy(b.fb.begin(), b.fb.end(), b.scanline_fb.begin());
-      subcycle_bridge_apply_scanlines_rgb24(b.scanline_fb.data(),
-                                            subcycle::kFbWidth,
-                                            subcycle::kFbHeight, intensity);
-      SDL_BlitSurface(b.scanline_surface, nullptr, b.scanline_fbconv, nullptr);
-
-      for (int d = 0; d < dst->h; ++d) {
-        int source_row = 0;
-        if (!subcycle_bridge_scanline_gap_row(d, src.h, dst->h, &source_row))
-          continue;  // no spare row here
-        SDL_Rect src_row{src.x, src.y + source_row, src.w, 1};
-        SDL_Rect dst_row{0, d, dst->w, 1};
-        SDL_BlitSurfaceScaled(b.scanline_fbconv, &src_row, dst, &dst_row,
-                              SDL_SCALEMODE_NEAREST);
-      }
-    }
-  }
-}
-#endif  // KONCPC_SDL
 }  // namespace

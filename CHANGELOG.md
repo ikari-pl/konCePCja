@@ -1,5 +1,23 @@
 # Changelog
 
+## [6.7.0](https://github.com/ikari-pl/konCePCja/compare/v6.6.0...v6.7.0) (2026-12-02)
+
+
+### Features
+
+* **ipc:** config save — persist the live configuration over IPC (beads-2rv7) ([#175](https://github.com/ikari-pl/konCePCja/issues/175)) ([11bfa30](https://github.com/ikari-pl/konCePCja/commit/11bfa30605a5f8fe5db98d2fc4b26898025eced0))
+* **ipc:** trace &lt;n&gt; step-trace with per-instruction register and bank dump (beads-9ub) ([#169](https://github.com/ikari-pl/konCePCja/issues/169)) ([c665328](https://github.com/ikari-pl/konCePCja/commit/c6653283b1b72c77d6e413873bd67e93bcf66cd1))
+
+
+### Bug Fixes
+
+* **cmake:** glob test sources recursively so MSVC builds test/hw (beads-r9b2) ([#178](https://github.com/ikari-pl/konCePCja/issues/178)) ([2d1fc41](https://github.com/ikari-pl/konCePCja/commit/2d1fc41060cbd2fc57d1846d7b50612bc8de1e10))
+* **gate_array:** value-initialise on reset so padding never reaches the state hash (beads-sw0j) ([#187](https://github.com/ikari-pl/konCePCja/issues/187)) ([b3d23a2](https://github.com/ikari-pl/konCePCja/commit/b3d23a299573ba4a8e2d4493724aa168ea66ab69))
+* **ipc:** plotter export failure now names the OS reason (beads-ldjt) ([#173](https://github.com/ikari-pl/konCePCja/issues/173)) ([438637c](https://github.com/ikari-pl/konCePCja/commit/438637c35e978cd578a2a2e61d5331731880a4fc))
+* **telnet:** clear the console output buffer on CPC reset (beads-dr4) ([#174](https://github.com/ikari-pl/konCePCja/issues/174)) ([dfa2208](https://github.com/ikari-pl/konCePCja/commit/dfa220806aa2bedaa65913d3742d79f7e3e618c6))
+* **ui,net:** guard toasts and OSD text across threads; stop a reset socket killing the core (beads-um90, beads-x7ar) ([#186](https://github.com/ikari-pl/konCePCja/issues/186)) ([d02852c](https://github.com/ikari-pl/konCePCja/commit/d02852c2035f2babd85da4744d0c9ba26d336dcc))
+* **ui:** bounds-check koncpc_set_renderer plugin_idx; path-join nits (beads-op21) ([#172](https://github.com/ikari-pl/konCePCja/issues/172)) ([e0f1b5a](https://github.com/ikari-pl/konCePCja/commit/e0f1b5a4a1835dabfe40387d66ae464890054d11))
+
 ## [6.6.0](https://github.com/ikari-pl/konCePCja/compare/v6.5.0...v6.6.0) (2026-11-06)
 
 

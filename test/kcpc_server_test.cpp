@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -202,6 +203,32 @@ void expect_hello_ok(TestClient& client, std::uint32_t id,
   kcpc::Reader r(frame.payload);
   r.skip(4);
   ASSERT_TRUE(kcpc::read_hello_reply(r, reply));
+}
+
+// A pid for a test server to report that no other server reports: every
+// test_config() says 4242, and a test_runner in another worktree may start a
+// server on a port this one has just let go of (beads-05pe).
+std::uint32_t unique_pid() {
+  static std::atomic<std::uint32_t> next{std::random_device{}() | 1U};
+  return next.fetch_add(2, std::memory_order_relaxed);
+}
+
+// True when the server that reports `pid` does not answer on `port` any more:
+// nothing listens there, nothing answers HELLO, or a server that reports
+// another pid does.
+bool not_served_by(int port, std::uint32_t pid) {
+  TestClient late(port);
+  if (!late.connected() || !late.hello(1)) return true;
+  Frame frame;
+  if (!late.receive(frame, 500)) return true;
+  if (frame.header.opcode != static_cast<std::uint16_t>(Opcode::kHello) ||
+      frame.status() != Status::kOk) {
+    return true;
+  }
+  kcpc::Reader r(frame.payload);
+  r.skip(4);
+  kcpc::HelloReply reply;
+  return !kcpc::read_hello_reply(r, reply) || reply.pid != pid;
 }
 
 void expect_ping_ok(TestClient& client, std::uint32_t id) {
@@ -659,7 +686,9 @@ TEST_F(KcpcServerTest, NoFreePortFailsCleanly) {
 // Acceptance 5: stop() returns promptly whatever the clients are doing, and a
 // client that completed HELLO is told why it is being dropped.
 TEST_F(KcpcServerTest, StopJoinsEveryThreadWithClientsConnected) {
-  start(test_config());
+  kcpc::ServerConfig config = test_config();
+  config.pid = unique_pid();
+  start(config);
   int const port = server_.port();
 
   TestClient said_hello(port);
@@ -671,6 +700,16 @@ TEST_F(KcpcServerTest, StopJoinsEveryThreadWithClientsConnected) {
   ASSERT_TRUE(mid_header.send({0x4B, 0x43, 0x50, 0x43, 0x00}));
   TestClient mid_payload(port);
   ASSERT_TRUE(mid_payload.send(raw_header(0, 1, 1, 1, 4096)));
+  // connect() returns when the handshake is done, which is before the
+  // acceptor has taken the connection: a stop in between closes it unserved,
+  // with no ERROR (the listener goes, and what waits in its queue with it).
+  // What is promised an ERROR is a connection the server has accepted.
+  auto const deadline =
+      Clock::now() + std::chrono::milliseconds(kReplyTimeoutMs);
+  while (server_.client_count() != 4 && Clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_EQ(server_.client_count(), 4U) << "the server took every client";
 
   auto const begin = Clock::now();
   server_.stop();
@@ -683,13 +722,32 @@ TEST_F(KcpcServerTest, StopJoinsEveryThreadWithClientsConnected) {
 
   expect_error_then_close(said_hello, Status::kShuttingDown);
   expect_error_then_close(silent, Status::kShuttingDown);
+  expect_error_then_close(mid_header, Status::kShuttingDown);
+  expect_error_then_close(mid_payload, Status::kShuttingDown);
 
-  // Nothing listens there any more.
-  TestClient late(port);
-  EXPECT_FALSE(late.connected() && late.hello(1) && [&late] {
-    Frame frame;
-    return late.receive(frame, 500);
-  }());
+  EXPECT_TRUE(not_served_by(port, config.pid)) << "the server still answers";
+}
+
+// The port a stopped server let go of is anybody's: a test_runner in another
+// worktree probes the same range and may start its server there at once. That
+// one answering is not this one answering (beads-05pe).
+TEST_F(KcpcServerTest, AStoppedServersPortTakenByAnotherIsNotItsOwn) {
+  kcpc::ServerConfig config = test_config();
+  config.pid = unique_pid();
+  start(config);
+  int const port = server_.port();
+  EXPECT_FALSE(not_served_by(port, config.pid)) << "it answers while running";
+  server_.stop();
+
+  kcpc::ServerConfig other_config = test_config();
+  other_config.pid = unique_pid();
+  other_config.base_port = port;
+  other_config.probe_count = 1;
+  kcpc::Server other;
+  ASSERT_TRUE(other.start(other_config));
+  EXPECT_FALSE(not_served_by(port, other_config.pid));
+  EXPECT_TRUE(not_served_by(port, config.pid));
+  other.stop();
 }
 
 TEST_F(KcpcServerTest, RestartsAndKeepsClientIdsUnique) {

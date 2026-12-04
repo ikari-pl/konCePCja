@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "host_state.h"
 #include "host_surface.h"
@@ -221,6 +225,31 @@ TEST_F(UIStateTest, ToastErrorAddsToQueueWithLongerDuration) {
   // Errors get 1.5x duration
   EXPECT_FLOAT_EQ(imgui_state.toasts.back().timer,
                   ImGuiUIState::TOAST_DURATION * 1.5f);
+}
+
+// A reset over the text IPC toasts "Machine reset" from the IPC thread while
+// the render thread ages and drops the toasts. Unguarded, the two tore the
+// deque and the GUI core died under a KCPC client (beads-um90).
+TEST_F(UIStateTest, ToastsFromAnotherThreadWhileTheRenderThreadTicks) {
+  constexpr int kToasts = 200000;
+  std::atomic<bool> done{false};
+  std::thread ipc([&done] {
+    for (int i = 0; i < kToasts; ++i) imgui_toast_info("Machine reset");
+    done.store(true, std::memory_order_release);
+  });
+  std::vector<ImGuiUIState::Toast> shown;
+  std::size_t most = 0;
+  while (!done.load(std::memory_order_acquire)) {
+    // Half the time every toast expires, so the tick erases while the other
+    // thread pushes and pops.
+    imgui_toasts_tick(ImGuiUIState::TOAST_DURATION * 0.6f, shown);
+    most = std::max(most, shown.size());
+    for (auto const& t : shown) ASSERT_EQ(t.message, "Machine reset");
+  }
+  ipc.join();
+  imgui_toasts_tick(0.0f, shown);
+  EXPECT_LE(most, static_cast<std::size_t>(ImGuiUIState::MAX_TOASTS));
+  EXPECT_LE(shown.size(), static_cast<std::size_t>(ImGuiUIState::MAX_TOASTS));
 }
 
 TEST_F(UIStateTest, ToastsCappedAtMax) {

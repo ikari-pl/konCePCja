@@ -95,7 +95,7 @@ echo 'input mouse move 10 -4'          | nc -w 2 localhost 6543   # needs a mous
   * **Disc formatting** — create blank discs in standard CPC, IBM and custom formats, sector- or flux-backed
   * **WAV recording** — capture audio output to WAV files
   * **YM recording** — capture PSG register writes to YM chiptune files
-  * **AVI recording** — capture video+audio to AVI files
+  * **AVI recording** — capture video+audio to AVI files (the machine's own 768x544 frame, also on a headless core)
   * **Frame dumps** — save sequential PNG screenshots or animated GIFs
 
 ## Hardware & Plus Range

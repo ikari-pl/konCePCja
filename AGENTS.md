@@ -99,6 +99,7 @@ Options:
   -a/--autocmd=<command>   Execute BASIC command after CPC boots (repeatable)
   -B/--exit-on-break       Exit with code 1 when a breakpoint is hit
   -c/--cfg_file=<file>     Use custom config file
+  -C/--connect=<port>      Build no machine: show the core on this KCPC port
   -D/--debug               Frame timing + audio diagnostics in the DevTools bar
   -E/--exit-after=<spec>   Exit after N frames (100f), seconds (5s) or ms (3000ms)
   -H/--headless            Run without display or audio (IPC and emulation only)
@@ -434,6 +435,22 @@ binary_port_enabled=1      # 0 = do not open the port (manifest: `binary: null`)
 - **Read video frames from `subcycle_bridge_framebuffer()` through the gate, never from `back_surface`** (which is being blitted/swapped in plugin pixel format).
 - **Multi-frame step walks (`CpcWalk`) wait on `cpc_announced_stopped()`, never on `g_emu_paused`** (which briefly flips during another thread's `CpcPauseLease`), and check `cpc_walk_interrupted()` before each instruction.
 - **Always connect to the ports printed in your own instance's startup manifest** — never scan 6543–6554 or pattern-kill processes.
+
+### `--connect`: the GUI as a frontend of a core (phase 5)
+
+`koncepcja --connect <ports.binary of a running core>` builds no machine:
+`koncpc_main()` sets the window up and hands over to
+`koncpc_connect_main_loop()` (`src/connect_mode.{h,cpp}`) before anything
+local is built. `remote::Session` (`src/remote_session.{h,cpp}`) owns the
+KCPC client and the frame ring on one thread of its own; its frames reach the
+window through `host_present_frame()`, `video_ring_publish()` and
+`g_frame_signal`, as the Z80 thread's do. The render thread never waits on
+the socket: it reads `koncpc_connect_status()` copies and posts requests.
+Pacing and reconnect decisions are pure (`src/remote_pacing.h`). In this
+slice everything that acts on a machine (input, media, Settings, DevTools)
+is greyed out or refused; the frontend's own text IPC is listed in
+`docs/ipc-protocol.md` ("--connect frontends"). E2E:
+`test/integrated/kcpc/test_connect_video.py`.
 
 ## M4 HTTP Server
 

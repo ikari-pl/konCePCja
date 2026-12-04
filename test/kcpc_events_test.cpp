@@ -45,6 +45,32 @@ TEST(KcpcEventRing, DeliversInTheOrderPushed) {
   EXPECT_EQ(ring.take_lost(), 0U);
 }
 
+// The server cuts a joining client's events at posted() (beads-9kj2): an
+// event's `posted` is its place in the ring's order, whatever the poster put
+// there, and a lost event takes no place.
+TEST(KcpcEventRing, NumbersEachEventInTheOrderPosted) {
+  EventRing ring;
+  EXPECT_EQ(ring.posted(), 0U);
+  Event e = frame_event(1);
+  e.posted = 77;
+  ASSERT_TRUE(ring.push(e));
+  ASSERT_TRUE(ring.push(frame_event(2)));
+  std::uint64_t const cut = ring.posted();
+  EXPECT_EQ(cut, 2U);
+  ASSERT_TRUE(ring.push(frame_event(3)));
+  Event out;
+  for (std::uint64_t i = 0; i < 3; ++i) {
+    ASSERT_TRUE(ring.pop(out));
+    EXPECT_EQ(out.posted, i);
+    EXPECT_EQ(out.posted < cut, i < 2) << "event " << i;
+  }
+  for (std::size_t i = 0; i < EventRing::kCapacity; ++i) {
+    ASSERT_TRUE(ring.push(frame_event(i)));
+  }
+  EXPECT_FALSE(ring.push(frame_event(9001)));
+  EXPECT_EQ(ring.posted(), 3U + EventRing::kCapacity);
+}
+
 TEST(KcpcEventRing, AFullRingLosesTheEventAndCountsIt) {
   EventRing ring;
   for (std::size_t i = 0; i < EventRing::kCapacity; ++i) {

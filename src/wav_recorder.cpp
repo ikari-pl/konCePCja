@@ -1,5 +1,7 @@
 #include "wav_recorder.h"
 
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -15,6 +17,10 @@ bool write_le_u32(uint32_t val, FILE* f) {
 }  // namespace
 
 WavRecorder g_wav_recorder;
+
+namespace {
+constexpr uint32_t kHeaderBytes = 44;
+}  // namespace
 
 WavRecorder::~WavRecorder() {
   if (file_) {
@@ -39,42 +45,72 @@ std::string WavRecorder::start(const std::string& path, uint32_t sample_rate,
   sample_rate_ = sample_rate;
   bits_per_sample_ = bits_per_sample;
   channels_ = channels;
-  error_ = false;
+  error_.clear();
+  truncated_ = false;
 
-  write_header();
+  errno = 0;
+  if (!write_header()) {
+    fail("cannot write");
+    std::string const why = error_;
+    static_cast<void>(fclose(file_));  // already failed: that is the reason
+    file_ = nullptr;
+    std::remove(path.c_str());
+    path_.clear();
+    return why;
+  }
+  active_.store(true);
   return "";
 }
 
 uint32_t WavRecorder::stop() {
+  return static_cast<uint32_t>(stop_and_report().count);
+}
+
+RecordingStopResult WavRecorder::stop_and_report() {
   std::scoped_lock const lock(mutex_);
+  RecordingStopResult r;
   if (!file_) {
-    return 0;
+    return r;
   }
 
-  finalize_header();
-  fclose(file_);
+  active_.store(false);
+  errno = 0;
+  if (!finalize_header()) fail("cannot write");
+  errno = 0;
+  if (fclose(file_) != 0) fail("cannot close");
   file_ = nullptr;
 
-  uint32_t const result = data_bytes_;
+  r.was_recording = true;
+  r.path = path_;
+  r.count = data_bytes_;
+  r.error = error_;
+  r.truncated = truncated_;
   data_bytes_ = 0;
   path_.clear();
-  return result;
+  return r;
 }
 
 void WavRecorder::write_samples(const uint8_t* data, uint32_t len) {
   std::scoped_lock const lock(mutex_);
-  if (!file_ || len == 0) return;
+  if (!file_ || len == 0 || truncated_ || !error_.empty()) return;
 
+  // The RIFF sizes are 32-bit: end the file before a write that would take
+  // it past the limit, with the header still right (beads-vtww).
+  if (uint64_t{kHeaderBytes} + data_bytes_ + len > size_limit_) {
+    truncated_ = true;
+    return;
+  }
+  errno = 0;
   size_t const written = fwrite(data, 1, len, file_);
   data_bytes_ += static_cast<uint32_t>(written);
-  if (written < len) {
-    error_ = true;
-  }
+  if (written < len) fail("cannot write");
 }
 
-bool WavRecorder::is_recording() const {
-  std::scoped_lock const lock(mutex_);
-  return file_ != nullptr;
+void WavRecorder::fail(const char* what) {
+  if (error_.empty()) {
+    error_ =
+        std::string(what) + ": " + (errno != 0 ? strerror(errno) : "I/O error");
+  }
 }
 
 std::string WavRecorder::current_path() const {
@@ -87,14 +123,29 @@ uint32_t WavRecorder::bytes_written() const {
   return data_bytes_;
 }
 
+bool WavRecorder::truncated() const {
+  std::scoped_lock const lock(mutex_);
+  return truncated_;
+}
+
+bool WavRecorder::stopped_writing() const {
+  std::scoped_lock const lock(mutex_);
+  return truncated_ || !error_.empty();
+}
+
 bool WavRecorder::has_error() const {
+  std::scoped_lock const lock(mutex_);
+  return !error_.empty();
+}
+
+std::string WavRecorder::error() const {
   std::scoped_lock const lock(mutex_);
   return error_;
 }
 
 // Write the initial 44-byte WAV header with placeholder sizes.
 // Sizes will be patched by finalize_header() when recording stops.
-void WavRecorder::write_header() {
+bool WavRecorder::write_header() const {
   uint32_t const byte_rate = sample_rate_ * channels_ * (bits_per_sample_ / 8);
   uint16_t const block_align =
       static_cast<uint16_t>(channels_ * (bits_per_sample_ / 8));
@@ -118,12 +169,11 @@ void WavRecorder::write_header() {
   // data sub-chunk
   ok = ok && fwrite("data", 1, 4, file_) == 4;
   ok = ok && write_le_u32(0, file_);  // data size placeholder, will be patched
-
-  if (!ok) error_ = true;
+  return ok;
 }
 
 // Seek back to the header and patch the file size and data size fields.
-void WavRecorder::finalize_header() {
+bool WavRecorder::finalize_header() const {
   bool ok = true;
 
   // Patch data sub-chunk size at offset 40
@@ -136,7 +186,5 @@ void WavRecorder::finalize_header() {
   ok = ok && fseek(file_, 4, SEEK_SET) == 0;
   ok = ok && write_le_u32(riff_size, file_);
 
-  if (!ok || fflush(file_) != 0) {
-    error_ = true;
-  }
+  return ok && fflush(file_) == 0;
 }
