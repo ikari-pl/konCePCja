@@ -672,9 +672,13 @@ void imgui_render_ui() {
   imgui_render_statusbar();
   // A --connect frontend builds no machine: every window the local machine
   // has reads or changes it, so none is drawn, whatever a saved layout left
-  // open. Later slices bring them over the wire (beads-3sp.4 to .9).
+  // open, except the DevTools that read the core over the wire
+  // (beads-3sp.6; later slices bring the rest, beads-3sp.4 to .9).
   if (koncpc_connect_mode()) {
     imgui_render_about();
+    koncpc_connect_debug_frame();
+    if (imgui_state.show_devtools) imgui_render_devtools();
+    g_devtools_ui.render();
     render_connect_overlay();
   } else {
     imgui_render_local_windows();
@@ -1894,13 +1898,16 @@ void imgui_render_menubar() {
     ImGui::EndMenu();
   }
 
-  // ── Tools ──
-  if (ImGui::BeginMenu("Tools", local)) {
+  // ── Tools ── open when any of its actions is (the shared list,
+  // koncpc_action_available()): in --connect, DevTools and Diagnostics.
+  if (ImGui::BeginMenu("Tools",
+                       local || koncpc_action_available(KONCPC_DEVTOOLS))) {
     RenderMenuItem(KONCPC_DEVTOOLS);
     // beads-qnf: surface the Cmd+K command palette (previously only mentioned
     // in the About box) as a discoverable menu entry.
     if (ImGui::MenuItem("Command Palette",
-                        host_chord_label(HostChord::CommandPalette).c_str())) {
+                        host_chord_label(HostChord::CommandPalette).c_str(),
+                        false, local)) {
       koncpc_open_command_palette();
     }
     RenderMenuItem(KONCPC_MF2STOP);
@@ -1926,7 +1933,8 @@ void imgui_render_menubar() {
   // ── Window ── single-sourced via koncpc_window_menu_items().  The section
   // labels under each separator are added here for the in-window bar's denser
   // layout (the native bar shows the separators alone).
-  if (ImGui::BeginMenu("Window", local)) {
+  if (ImGui::BeginMenu("Window",
+                       local || koncpc_debug_window_available("registers"))) {
     static const char* const kSectionLabel[] = {"Debug Windows", "Hardware",
                                                 "Analysis", "Recording"};
     // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -1951,7 +1959,8 @@ void imgui_render_menubar() {
         shortcut = "Shift+F1";
       else if (strcmp(it.key, "$vjoy") == 0)
         shortcut = "Shift+F6";
-      if (ImGui::MenuItem(it.label, shortcut, koncpc_window_is_open(it.key))) {
+      if (ImGui::MenuItem(it.label, shortcut, koncpc_window_is_open(it.key),
+                          koncpc_debug_window_available(it.key))) {
         koncpc_window_toggle(it.key);
       }
     }
@@ -5012,6 +5021,18 @@ bool devbar_readout(const char* text, const char* widest) {
 }  // namespace
 
 namespace {
+namespace {
+// A DevTools window's entry in the bar's menus: greyed out against a target
+// that cannot draw it (a --connect core, beads-3sp.6), with why.
+void devtools_window_item(const char* label, const char* key) {
+  bool const available = g_devtools_ui.window_available(key);
+  ImGui::MenuItem(label, nullptr, g_devtools_ui.window_ptr(key), available);
+  if (!available && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+    ImGui::SetTooltip("Not over the wire yet: open it on the core's own GUI");
+  }
+}
+}  // namespace
+
 void imgui_render_devtools() {
   // Auto-open core windows on first DevTools open
   if (devtools_first_open) {
@@ -5049,55 +5070,48 @@ void imgui_render_devtools() {
     // ── Window dropdown buttons ──
     if (ImGui::Button("CPU")) ImGui::OpenPopup("##dt_cpu");
     if (ImGui::BeginPopup("##dt_cpu")) {
-      ImGui::MenuItem("Registers", nullptr,
-                      g_devtools_ui.window_ptr("registers"));
-      ImGui::MenuItem("Disassembly", nullptr,
-                      g_devtools_ui.window_ptr("disassembly"));
-      ImGui::MenuItem("Stack", nullptr, g_devtools_ui.window_ptr("stack"));
-      ImGui::MenuItem("Breakpoints/WP/IO", nullptr,
-                      g_devtools_ui.window_ptr("breakpoints"));
+      devtools_window_item("Registers", "registers");
+      devtools_window_item("Disassembly", "disassembly");
+      devtools_window_item("Stack", "stack");
+      devtools_window_item("Breakpoints/WP/IO", "breakpoints");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Memory")) ImGui::OpenPopup("##dt_mem");
     if (ImGui::BeginPopup("##dt_mem")) {
-      ImGui::MenuItem("Memory Hex", nullptr,
-                      g_devtools_ui.window_ptr("memory_hex"));
-      ImGui::MenuItem("Data Areas", nullptr,
-                      g_devtools_ui.window_ptr("data_areas"));
-      ImGui::MenuItem("Symbols", nullptr, g_devtools_ui.window_ptr("symbols"));
+      devtools_window_item("Memory Hex", "memory_hex");
+      devtools_window_item("Data Areas", "data_areas");
+      devtools_window_item("Symbols", "symbols");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Hardware")) ImGui::OpenPopup("##dt_hw");
     if (ImGui::BeginPopup("##dt_hw")) {
-      ImGui::MenuItem("Video State", nullptr,
-                      g_devtools_ui.window_ptr("video_state"));
-      ImGui::MenuItem("Audio State", nullptr,
-                      g_devtools_ui.window_ptr("audio_state"));
-      ImGui::MenuItem("Drive Sound Lab", nullptr,
-                      g_devtools_ui.window_ptr("drive_sound_lab"));
-      ImGui::MenuItem("ASIC Registers", nullptr,
-                      g_devtools_ui.window_ptr("asic"));
-      ImGui::MenuItem("Silicon Disc", nullptr,
-                      g_devtools_ui.window_ptr("silicon_disc"));
+      devtools_window_item("Video State", "video_state");
+      devtools_window_item("Audio State", "audio_state");
+      devtools_window_item("Drive Sound Lab", "drive_sound_lab");
+      devtools_window_item("ASIC Registers", "asic");
+      devtools_window_item("Silicon Disc", "silicon_disc");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Media")) ImGui::OpenPopup("##dt_media");
     if (ImGui::BeginPopup("##dt_media")) {
-      ImGui::MenuItem("Disc Tools", nullptr,
-                      g_devtools_ui.window_ptr("disc_tools"));
-      ImGui::MenuItem("Graphics Finder", nullptr,
-                      g_devtools_ui.window_ptr("gfx_finder"));
+      devtools_window_item("Disc Tools", "disc_tools");
+      devtools_window_item("Graphics Finder", "gfx_finder");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
-    if (ImGui::Button("ASM")) g_devtools_ui.toggle_window("assembler");
+    {
+      bool const asm_off = !g_devtools_ui.window_available("assembler");
+      if (asm_off) ImGui::BeginDisabled();
+      if (ImGui::Button("ASM")) g_devtools_ui.toggle_window("assembler");
+      if (asm_off) ImGui::EndDisabled();
+    }
 
     // Layout controls reachable from where the windows are (beads-p0e/pv7):
     // a rescue for windows that drifted off-screen in Classic mode, plus the
@@ -5123,12 +5137,9 @@ void imgui_render_devtools() {
     ImGui::SameLine();
     if (ImGui::Button("Export")) ImGui::OpenPopup("##dt_export");
     if (ImGui::BeginPopup("##dt_export")) {
-      ImGui::MenuItem("Disasm Export", nullptr,
-                      g_devtools_ui.window_ptr("disasm_export"));
-      ImGui::MenuItem("Session Recording", nullptr,
-                      g_devtools_ui.window_ptr("session_recording"));
-      ImGui::MenuItem("Recording Controls", nullptr,
-                      g_devtools_ui.window_ptr("recording_controls"));
+      devtools_window_item("Disasm Export", "disasm_export");
+      devtools_window_item("Session Recording", "session_recording");
+      devtools_window_item("Recording Controls", "recording_controls");
       ImGui::EndPopup();
     }
 
@@ -5145,38 +5156,52 @@ void imgui_render_devtools() {
 
     // ── Step/Pause controls ──
     // Capture paused state once so BeginDisabled/EndDisabled stay balanced
-    // even when a button handler calls cpc_resume() mid-frame.
+    // even when a button handler calls cpc_resume() mid-frame. The machine
+    // is the DevTools' target: this process's, or a --connect core
+    // (beads-3sp.6).
     ImGui::SameLine(0, 12.0f);
+    dbg::IDebugTarget& target = g_devtools_ui.debug_target();
     // The announced run state, not g_emu_paused (dbg_machine_stopped()).
-    bool const was_paused = dbg_machine_stopped();
+    bool const was_paused = target.stopped();
     // A step walk in flight on its background thread is still resuming and
     // re-pausing the machine to skip nested CALLs -- Step In/Over issued
     // from this same toolbar while that's happening would race it over the
     // same ephemeral-breakpoint and pause/resume state, so the whole group
     // stays disabled until it reports back.
-    bool const step_out_running = dbg_step_walk_running();
-    dbg_step_walk_poll_outcome();
+    bool const step_out_running = target.step_running();
+    target.poll_step_outcome();
     DebugStepControls const ctl =
         debug_step_controls(was_paused, step_out_running, false);
+    // A remote core another client controls: no step, no run or pause.
+    const char* refused = nullptr;
+    bool const control = target.can_control(refused);
+    // Locally the tooltips show on enabled buttons only, as before; the
+    // reason for a refused group shows on the disabled ones.
+    ImGuiHoveredFlags const hover =
+        control ? ImGuiHoveredFlags_None : ImGuiHoveredFlags_AllowWhenDisabled;
+    if (!control) ImGui::BeginDisabled();
     if (!ctl.step_enabled) ImGui::BeginDisabled();
-    if (ImGui::Button(ctl.step_in_label)) dbg_step_in();
-    if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("%s", ctl.step_in_tooltip);
+    if (ImGui::Button(ctl.step_in_label)) target.step_in();
+    if (ImGui::IsItemHovered(hover)) {
+      ImGui::SetTooltip("%s", control ? ctl.step_in_tooltip : refused);
     }
     ImGui::SameLine();
-    if (ImGui::Button(ctl.step_over_label)) dbg_step_over();
-    if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("%s", ctl.step_over_tooltip);
+    if (ImGui::Button(ctl.step_over_label)) target.step_over();
+    if (ImGui::IsItemHovered(hover)) {
+      ImGui::SetTooltip("%s", control ? ctl.step_over_tooltip : refused);
     }
     ImGui::SameLine();
-    if (ImGui::Button(ctl.step_out_label)) dbg_step_out();
-    if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("%s", ctl.step_out_tooltip);
+    if (ImGui::Button(ctl.step_out_label)) target.step_out();
+    if (ImGui::IsItemHovered(hover)) {
+      ImGui::SetTooltip("%s", control ? ctl.step_out_tooltip : refused);
     }
     if (!ctl.step_enabled) ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button(ctl.run_pause_label)) dbg_run_pause_toggle();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ctl.run_pause_tooltip);
+    if (ImGui::Button(ctl.run_pause_label)) target.run_pause_toggle();
+    if (ImGui::IsItemHovered(hover)) {
+      ImGui::SetTooltip("%s", control ? ctl.run_pause_tooltip : refused);
+    }
+    if (!control) ImGui::EndDisabled();
 
     // Keyboard shortcuts for the debugger inner loop.  Active only when an
     // ImGui (DevTools) window holds keyboard focus and no text field is being
@@ -5190,17 +5215,19 @@ void imgui_render_devtools() {
         // used to check only was_paused -- and the machine IS paused for most
         // of a walk, so Shift+F7 / F7 drove the Z80 from the render thread
         // while the worker was driving it too.
-        if (was_paused && !step_out_running) {
+        if (!control) {
+          // Another client controls the remote core.
+        } else if (was_paused && !step_out_running) {
           if (ImGui::IsKeyChordPressed(ImGuiMod_Shift | ImGuiKey_F7))
-            dbg_step_over();
+            target.step_over();
           else if (ImGui::IsKeyChordPressed(ImGuiMod_Shift | ImGuiKey_F11))
-            dbg_step_out();
+            target.step_out();
           else if (ImGui::IsKeyPressed(ImGuiKey_F7, false))
-            dbg_step_in();
+            target.step_in();
           else if (ImGui::IsKeyPressed(ImGuiKey_F5, false))
-            cpc_run();
+            target.run();
         } else if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
-          cpc_pause();
+          target.pause();
         }
       }
     }

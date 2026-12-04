@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""DevTools over the wire in `koncepcja --connect` (beads-3sp.6).
+
+Two processes: a core (`-H`, or a UI-free build) and the GUI binary started
+with `--connect <the core's ports.binary>` under SDL's dummy drivers. The
+frontend's DevTools read and change the core through the remote debug
+target. The frontend's own text IPC (decision D-F) has `remote dbg ...`: the
+reads the Registers, Memory Hex and Disassembly windows make, through the
+same cache, and the step and byte edit their buttons make, through the same
+calls. Every answer is checked against the core, through the core's own
+text IPC:
+
+1. DevTools opens in the frontend (`devtools`, and the four core windows),
+   so the render thread draws them against the live core throughout;
+2. with the core stopped on a program of our own (DI'd, at &8000), the
+   frontend's registers are the core's `regs`, its memory in both views is
+   the core's `mem read` (the CPU view of the lower ROM, and the RAM under
+   it), and its disassembly is the core's `disasm`;
+3. three steps from the frontend move the core's PC by exactly one
+   instruction each (nop, nop, then the two bytes of ld a,&42, which sets
+   A), and an observer on the core is pushed one EVT_STOPPED per step,
+   STEP_DONE, caused by the frontend's client;
+4. a byte poked from the frontend reads back on the core;
+5. a frontend that is an observer (the observer took control) is refused a
+   step with the reason, and the core's PC does not move.
+
+On master this fails at step 1's `remote dbg`: there is no debug target.
+
+Usage: test_connect_devtools.py [--ui-free-core PATH] [path/to/koncepcja]
+"""
+
+import os
+import re
+import sys
+import time
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kcpc_client as kc  # noqa: E402
+from test_connect_video import Frontend, BOOT_FRAMES, WAIT_MS  # noqa: E402
+from test_exit_criterion import Core, IO_TIMEOUT_S, ROOT  # noqa: E402
+
+PROGRAM_AT = 0x8000
+# nop ; nop ; ld a,&42 ; nop
+PROGRAM = '00003E4200'
+
+
+def core_ok(core: Core, command: str) -> str:
+    reply = core.ipc(command)
+    assert reply.startswith('OK'), f'core {command!r}: {reply!r}'
+    return reply
+
+
+def regs_of(reply: str) -> dict:
+    return dict(p.split('=', 1) for p in reply.split()[1:] if '=' in p)
+
+
+def core_disasm(core: Core, addr: int, count: int) -> list:
+    """(address, mnemonic) of the core's `disasm <addr> <count>`."""
+    text = core.ipc(f'disasm 0x{addr:04X} {count}')
+    assert text.startswith('OK'), text
+    out = []
+    for line in text.splitlines()[1:]:
+        m = re.match(r'^([0-9a-f]{4}): +[0-9a-f]+ (.*)$', line.strip())
+        if m:
+            out.append((int(m.group(1), 16), m.group(2)))
+    assert len(out) == count, text
+    return out
+
+
+def frontend_disasm(frontend: Frontend, addr: int, count: int) -> list:
+    reply = frontend.ok(f'remote dbg disasm 0x{addr:04X} {count}')
+    out = []
+    for part in reply[3:].split('|'):
+        head, mnemonic = part.split(' ', 1)
+        out.append((int(head, 16), mnemonic))
+    return out
+
+
+def connect_devtools(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
+    core = Core(core_exe, core_mode)
+    frontend = None
+    try:
+        with core.client() as obs:
+            obs.hello('connect-devtools observer')
+            assert obs.subscribe(kc.CLASS_RUN) == (kc.CLASS_RUN, 0)
+            frontend = Frontend(gui_exe, core.ports['binary'])
+            event = obs.next_event(IO_TIMEOUT_S)
+            assert event.opcode == kc.EVT_CONTROL_CHANGED, event
+            controller = event.controller
+            state = frontend.status(frontend.ok(
+                f'remote wait connected {WAIT_MS}'))
+            assert state['role'] == 'controller', state
+
+            # 1. DevTools, drawn against the core from here on.
+            frontend.ok('devtools')
+            for window in ('registers', 'disassembly', 'memory_hex', 'stack'):
+                frontend.ok(f'devtools show {window}')
+
+            # 2. The core on the firmware's prompt, stopped, then on a program
+            # of ours with interrupts off, so a step is one instruction.
+            waited = core.ipc(f'wait vbl {BOOT_FRAMES} {WAIT_MS}')
+            assert waited.startswith('OK'), waited
+            # The stop that ends the wait (a resume first only when the
+            # core had been stopped).
+            event = obs.next_event(IO_TIMEOUT_S)
+            if event.opcode == kc.EVT_RESUMED:
+                event = obs.next_event(IO_TIMEOUT_S)
+            assert event.opcode == kc.EVT_STOPPED, event
+            core_ok(core, f'mem write 0x{PROGRAM_AT:04X} {PROGRAM}')
+            core_ok(core, 'reg set IFF1 0')
+            core_ok(core, 'reg set IFF2 0')
+            core_ok(core, f'reg set PC 0x{PROGRAM_AT:04X}')
+
+            core_regs = core_ok(core, 'regs')
+            shown = frontend.ok('remote dbg regs')
+            assert shown == core_regs, (
+                f'frontend registers {shown!r} != core {core_regs!r}')
+            assert regs_of(shown)['PC'] == f'{PROGRAM_AT:04X}', shown
+
+            for command, view in (('', ''), (' ram', ' --view=ram')):
+                for addr, length in ((0x0000, 32), (PROGRAM_AT, 5),
+                                     (0xBE80, 64)):
+                    mine = frontend.ok(
+                        f'remote dbg mem 0x{addr:04X} {length}{command}')
+                    theirs = core_ok(
+                        core, f'mem read 0x{addr:04X} {length}{view}')
+                    assert mine == theirs, (
+                        f'&{addr:04X}+{length}{command}: frontend {mine!r}, '
+                        f'core {theirs!r}')
+            # Under a ROM that is paged in, the two views must differ, or the
+            # comparison above proves nothing about the view: put a byte in
+            # the RAM under it that is not the ROM's.
+            info = obs.mem_info()
+            assert info.lower_rom_on or info.upper_rom_on, info
+            under = 0x0800 if info.lower_rom_on else 0xC800
+            rom_byte = int(core_ok(core, f'mem read 0x{under:04X} 1')[3:], 16)
+            core_ok(core, f'mem write 0x{under:04X} {rom_byte ^ 0xFF:02X}')
+            rom = frontend.ok(f'remote dbg mem 0x{under:04X} 1')
+            ram = frontend.ok(f'remote dbg mem 0x{under:04X} 1 ram')
+            assert rom == f'OK {rom_byte:02X}', (rom, rom_byte)
+            assert ram == f'OK {rom_byte ^ 0xFF:02X}', (ram, rom_byte)
+            assert core_ok(core, f'mem read 0x{under:04X} 1 --view=ram') == ram
+            mine = frontend_disasm(frontend, PROGRAM_AT, 3)
+            theirs = core_disasm(core, PROGRAM_AT, 3)
+            assert mine == theirs, f'frontend {mine}, core {theirs}'
+            assert mine[2] == (PROGRAM_AT + 2, 'ld a,$42'), mine
+
+            # 3. Steps from the frontend: one instruction each, on the core.
+            pcs = []
+            for expected in (PROGRAM_AT + 1, PROGRAM_AT + 2, PROGRAM_AT + 4):
+                frontend.ok('remote dbg step in')
+                event = obs.next_event(IO_TIMEOUT_S)
+                assert event.opcode == kc.EVT_STOPPED, event
+                assert event.reason == kc.STOP_STEP_DONE, event
+                assert event.cause_client == controller, (event, controller)
+                pc = int(regs_of(core_ok(core, 'regs'))['PC'], 16)
+                assert pc == expected, (
+                    f'after a step the core is at &{pc:04X}, not '
+                    f'&{expected:04X}')
+                pcs.append(pc)
+            after = core_ok(core, 'regs')
+            assert regs_of(after)['A'] == '42', after
+            assert frontend.ok('remote dbg regs') == after
+
+            # 4. A byte poked from the frontend reads back on the core.
+            frontend.ok(f'remote dbg poke 0x{PROGRAM_AT + 5:04X} 0xA5')
+            assert core_ok(core, f'mem read 0x{PROGRAM_AT + 5:04X} 1') == \
+                'OK A5'
+            assert frontend.ok(
+                f'remote dbg mem 0x{PROGRAM_AT + 5:04X} 1 ram') == 'OK A5'
+
+            # 5. The observer takes control: the frontend may not step.
+            obs.acquire_control(force=True)
+            assert wait_role(frontend, 'observer'), frontend.ok('remote')
+            refused = frontend.ipc('remote dbg step in')
+            assert refused.startswith('ERR 409'), refused
+            assert 'another client controls' in refused, refused
+            pc = int(regs_of(core_ok(core, 'regs'))['PC'], 16)
+            assert pc == PROGRAM_AT + 4, f'a refused step moved PC to {pc:04X}'
+
+        code = frontend.quit()
+        assert code == 0, f'the frontend exited with {code}'
+        return (f'regs, mem (both views), disasm == core; steps to '
+                f'{", ".join(f"&{p:04X}" for p in pcs)}; poke read back; '
+                f'observer refused')
+    except Exception:
+        sys.stderr.write('--- core stderr\n' + ''.join(core.stderr_lines[-30:]))
+        if frontend is not None:
+            sys.stderr.write('--- frontend stderr\n'
+                             + ''.join(frontend.stderr_lines[-30:]))
+        raise
+    finally:
+        core.stop()
+        if frontend is not None:
+            frontend.stop()
+
+
+def wait_role(frontend: Frontend, role: str) -> bool:
+    """The frontend learns of a change of control from an event: asks
+    until it has (bounded), never a fixed sleep."""
+    deadline = time.monotonic() + WAIT_MS / 1000
+    while time.monotonic() < deadline:
+        if frontend.status(frontend.ok('remote'))['role'] == role:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    core_exe = None
+    if '--ui-free-core' in argv:
+        index = argv.index('--ui-free-core')
+        core_exe = Path(argv[index + 1]).resolve()
+        del argv[index:index + 2]
+    if argv:
+        exe = Path(argv[0]).resolve()
+    elif os.environ.get('KONCPC_EXE'):
+        exe = Path(os.environ['KONCPC_EXE']).resolve()
+    else:
+        exe = ROOT / 'koncepcja'
+    core_mode = 'ui-free' if core_exe else 'headless'
+    core_exe = core_exe or exe
+    for path in (exe, core_exe):
+        if not path.exists():
+            print(f'FAIL: {path} does not exist; build it first')
+            return 1
+    print(f'--connect DevTools against a {core_mode} core: GUI {exe}, core '
+          f'{core_exe}')
+    begin = time.monotonic()
+    try:
+        detail = connect_devtools(exe, core_exe, core_mode)
+    except Exception:  # pylint: disable=broad-except
+        print('  FAIL')
+        traceback.print_exc()
+        print('Results: 0 passed, 1 failed')
+        return 1
+    print(f'  ok   ({time.monotonic() - begin:.1f}s): {detail}')
+    print('Results: 1 passed, 0 failed')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

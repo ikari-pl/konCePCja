@@ -102,7 +102,8 @@ endif()
 # regressions because the modern build still compiles them as today.
 # Keep this list in sync with MODERN_UI_FILES in the makefile.
 set(MODERN_UI_FILES
-    imgui_ui imgui_ui_host devtools_ui command_palette workspace_layout
+    imgui_ui imgui_ui_host devtools_ui debug_target_local command_palette
+    workspace_layout
 )
 list(JOIN MODERN_UI_FILES "|" MODERN_UI_FILES_JOINED)
 set(MODERN_UI_SOURCES_REGEX "src/(${MODERN_UI_FILES_JOINED})\\.cpp$")

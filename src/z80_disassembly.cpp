@@ -48,12 +48,14 @@ struct RawInstr {
 };
 
 // Decode the prefix stream and look the opcode up in the master table. Reads
-// only the bytes the instruction actually needs.
-RawInstr decode_at(word pos) {
+// only the bytes the instruction actually needs, through `read` (a byte at an
+// address): the machine's memory, or a copy of it (beads-3sp.6).
+template <typename Read>
+RawInstr decode_with(word pos, const Read& read) {
   z80_opcode_table_init();  // idempotent; guarantees the lookup map is built
 
   RawInstr r;
-  const byte b0 = z80_read_mem(pos);
+  const byte b0 = read(pos);
   r.bytes[0] = b0;
 
   OpcodePrefix prefix;
@@ -63,21 +65,21 @@ RawInstr decode_at(word pos) {
   switch (b0) {
     case 0xCB:
       prefix = OpcodePrefix::CB;
-      opcode = z80_read_mem(pos + 1);
+      opcode = read(pos + 1);
       opcode_index = 1;
       break;
     case 0xED:
       prefix = OpcodePrefix::ED;
-      opcode = z80_read_mem(pos + 1);
+      opcode = read(pos + 1);
       opcode_index = 1;
       break;
     case 0xDD:
     case 0xFD: {
-      const byte b1 = z80_read_mem(pos + 1);
+      const byte b1 = read(pos + 1);
       if (b1 == 0xCB) {
         // DD CB disp opcode / FD CB disp opcode — displacement precedes opcode.
         prefix = (b0 == 0xDD) ? OpcodePrefix::DDCB : OpcodePrefix::FDCB;
-        opcode = z80_read_mem(pos + 3);
+        opcode = read(pos + 3);
         opcode_index = 3;
       } else {
         prefix = (b0 == 0xDD) ? OpcodePrefix::DD : OpcodePrefix::FD;
@@ -103,7 +105,7 @@ RawInstr decode_at(word pos) {
   r.op = entry;
   r.length = entry->length;
   for (byte i = 0; i < r.length && i < kMaxInstrLen; ++i)
-    r.bytes[i] = z80_read_mem(pos + i);
+    r.bytes[i] = read(pos + i);
 
   r.operand_count = entry->operand_bytes;
   if (prefix == OpcodePrefix::DDCB || prefix == OpcodePrefix::FDCB) {
@@ -113,6 +115,10 @@ RawInstr decode_at(word pos) {
     r.operands = &r.bytes[opcode_index + 1];
   }
   return r;
+}
+
+RawInstr decode_at(word pos) {
+  return decode_with(pos, [](word a) { return z80_read_mem(a); });
 }
 
 // Pack the instruction bytes big-endian into a single value. This mirrors the
@@ -214,14 +220,12 @@ std::ostream& operator<<(std::ostream& os, const DisassembledCode& code) {
 
 // ── Disassembly core ────────────────────────────────────────────────────────
 
-// external API consumed by other translation units/tests; internal linkage
-// would break the link.
-// NOLINTNEXTLINE(misc-use-internal-linkage)
-DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
-                                 std::vector<dword>& called_points) {
-  const word start = static_cast<word>(start_address);
-  const RawInstr r = decode_at(start);
-
+namespace {
+// The text of one decoded instruction; queues jump targets into
+// `called_points` as disassemble_one() does.
+DisassembledLine format_one(word start, const RawInstr& r,
+                            DisassembledCode& result,
+                            std::vector<dword>& called_points) {
   if (r.op == nullptr) {
     LOG_VERBOSE("No opcode found at " << std::hex << start);
     char buf[16];
@@ -266,6 +270,26 @@ DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
   }
 
   return {start, opcode, std::move(text), ref_address};
+}
+}  // namespace
+
+// external API consumed by other translation units/tests; internal linkage
+// would break the link.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
+                                 std::vector<dword>& called_points) {
+  const word start = static_cast<word>(start_address);
+  return format_one(start, decode_at(start), result, called_points);
+}
+
+DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
+                                 std::vector<dword>& called_points,
+                                 Z80ByteReader read, const void* context) {
+  const word start = static_cast<word>(start_address);
+  return format_one(
+      start,
+      decode_with(start, [read, context](word a) { return read(context, a); }),
+      result, called_points);
 }
 
 // `pos` is a dword so we can detect running off the top of memory.

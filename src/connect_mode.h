@@ -12,16 +12,19 @@
 // frontend's own text IPC (decision D-F) and its main loop.
 //
 // What is off in --connect, in this slice: every menu, key and IPC command
-// that acts on a machine (input is beads-3sp.4, machine control 3sp.5,
-// DevTools 3sp.6), audio (decision D4) and the Settings dialog. What is on:
-// the picture, the run state, pause/run and taking control, fullscreen,
-// screenshots, quitting.
+// that acts on a machine (input is beads-3sp.4, machine control 3sp.5), the
+// DevTools windows other than the core four (3sp.7 to .9), audio (decision
+// D4) and the Settings dialog. What is on: the picture, the run state,
+// pause/run and taking control, fullscreen, screenshots, quitting, and
+// DevTools with Registers, Disassembly, Memory Hex, Stack and stepping over
+// the wire (beads-3sp.6, debug_target_remote.h).
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "debug_target.h"
 #include "remote_session.h"
 
 // True once koncpc_main() took the --connect branch; set before any other
@@ -34,6 +37,20 @@ void koncpc_connect_set_port(int port);
 // this process. Everything is available to a local machine; a frontend
 // offers only the host's own actions and pause/run.
 bool koncpc_action_available(int action);
+
+// The DevTools windows whose data the wire carries, which a --connect
+// frontend draws: Registers, Disassembly, Memory Hex, Stack.
+bool koncpc_debug_window_on_the_wire(const char* key);
+// Whether the Window menu entry `key` (a DevTools window key, or one of the
+// "$" specials) is offered: every one locally, those above in --connect.
+bool koncpc_debug_window_available(const char* key);
+
+// The remote core's DevTools data (render thread; see debug_target.h).
+dbg::IDebugTarget& koncpc_connect_debug_target();
+// Once per frame on the render thread in --connect, before DevTools draw:
+// opens DevTools when the core stopped at a breakpoint, watchpoint or I/O
+// breakpoint, as a local stop does.
+void koncpc_connect_debug_frame();
 
 // koncpc_menu_action()'s --connect half: true when the caller should carry
 // on with the local handling (an action of the host's own), false when this
