@@ -1012,3 +1012,63 @@ TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {
   EXPECT_EQ(0x42, z80_read_mem(0x8001));
   g_asm_source.set("");
 }
+
+// -----------------------------------------------
+// The DevTools data seam (beads-3sp.6) changes nothing in-process
+// -----------------------------------------------
+
+namespace {
+
+// A fixed register file, so every number the Registers window prints, and
+// with it the vertex count, is the same on every run.
+void pin_registers() {
+  z80.AF.w.l = 0x1234;
+  z80.BC.w.l = 0x5678;
+  z80.DE.w.l = 0x9ABC;
+  z80.HL.w.l = 0xDEF0;
+  z80.AFx.w.l = 0x1111;
+  z80.BCx.w.l = 0x2222;
+  z80.DEx.w.l = 0x3333;
+  z80.HLx.w.l = 0x4444;
+  z80.IX.w.l = 0x5555;
+  z80.IY.w.l = 0x6666;
+  z80.SP.w.l = 0x0010;
+  z80.PC.w.l = 0x0002;
+  z80.I = 0x77;
+  z80.R = 0x08;
+  z80.IFF1 = 1;
+  z80.IFF2 = 0;
+  z80.IM = 1;
+  z80.HALT = 0;
+  g_tstate_counter = 123456;
+}
+
+}  // namespace
+
+// The vertices each core window draws for one fixed machine state, measured
+// on master before the windows read through IDebugTarget. The local target
+// makes the same calls, so the windows must draw exactly what they drew.
+TEST_F(DevToolsRenderTest, CoreWindowsDrawWhatTheyDrewBeforeTheSeam) {
+  populate_debug_state();
+  pin_registers();
+  PausedFlag const paused(true);
+  bool const saved_cpc_paused = CPC.paused;
+  CPC.paused = true;
+  struct Case {
+    const char* window;
+    int vertices;
+  };
+  const Case cases[] = {
+      {"registers", 784},
+      {"disassembly", 1252},
+      {"memory_hex", 4156},
+      {"stack", 960},
+  };
+  for (const Case& c : cases) {
+    DevToolsUI dt;
+    dt.toggle_window(c.window);
+    int const vtx = gui_.settled_frames([&dt] { dt.render(); }, 4);
+    EXPECT_EQ(c.vertices, vtx) << c.window;
+  }
+  CPC.paused = saved_cpc_paused;
+}
