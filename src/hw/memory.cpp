@@ -12,6 +12,11 @@
 
 namespace {
 
+// PicoGX command recogniser: how much of #133C, #25C4, N has been seen.
+enum class PgxSeq : uint8_t { Idle = 0, Saw133C = 1, Saw25C4 = 2 };
+// PicoGX mode: the values are the command numbers that select them.
+enum class PgxMode : uint8_t { Normal = 0, Read = 5, Write = 6 };
+
 struct mem_state {
   uint8_t ram[0x10000] = {
       0};  // 64K base RAM (pages 0-3; also all video fetches)
@@ -59,9 +64,56 @@ struct mem_state {
   const uint8_t* rd_bank[4] = {};
   uint8_t* wr_bank[4] = {};
   uint8_t fast_dirty = 1;
+
+  // ---- v2: the PicoGX cartridge's save channel (docs/hardware/picogx.md).
+  // The cartridge sees every CPU read it serves as (bank, offset); reads of
+  // bank 0 at offsets #133C, #25C4, then N with no other cartridge read in
+  // between issue command N: 5 = read (bank 0 shows the save), 6 = write
+  // (each bank-0 read stores its address's low byte, sequentially from the
+  // save's start), 7 = stop (bank 0 back; after a write the save is
+  // committed - the host writes the .SAV).  `pgx_save` is a host-owned 16K
+  // buffer (wiring, zeroed in the blob, like `cart`); nullptr = no PicoGX.
+  uint8_t* pgx_save = nullptr;
+  PgxSeq pgx_seq = PgxSeq::Idle;
+  PgxMode pgx_mode = PgxMode::Normal;
+  uint8_t pgx_rd_prev = 0;  // per-cycle path: one FSM step per access
+  uint8_t pgx_rd_val = 0;
+  uint16_t pgx_wpos = 0;
+  uint32_t pgx_commits = 0;  // bumped by every stop that ends a write
+  int8_t rd_cart[4] = {-1, -1, -1, -1};  // fast cache: slot -> cart bank
+  // ---- v3: the PicoGX is busy after a commit (writing its SD card): it
+  // ignores commands and keeps serving the ROM (zakcpc HW-31b rev 2 on a
+  // real PicoGX: a READ issued straight after a write's stop is not taken).
+  // Counted down per frame by the host (mem_picogx_frame).
+  uint16_t pgx_busy = 0;         // frames left
+  uint16_t pgx_busy_frames = 0;  // setting (system.picogx_busy_ms), wiring
 };
 
+// The blob size of mem_state before v3 (its tail ended at rd_cart).
+constexpr size_t kMemStateV2 =
+    (offsetof(mem_state, rd_cart) + sizeof(mem_state::rd_cart) +
+     alignof(mem_state) - 1) &
+    ~(alignof(mem_state) - 1);
+
 mem_state* self_of(void* self) { return static_cast<mem_state*>(self); }
+
+}  // namespace
+
+extern "C" size_t mem_blob_state_size(uint8_t version) {
+  switch (version) {
+    case 1:  // v1's struct ended where pgx_save now starts (fast_dirty, padded
+             // to the struct's alignment - the offset pgx_save is aligned to)
+      return offsetof(mem_state, pgx_save);
+    case 2:
+      return kMemStateV2;
+    case 3:
+      return sizeof(mem_state);
+    default:
+      return 0;
+  }
+}
+
+namespace {
 
 bool lower_rom_on(const mem_state* m) { return (m->rom_config & 0x04) == 0; }
 bool upper_rom_on(const mem_state* m) { return (m->rom_config & 0x08) == 0; }
@@ -111,6 +163,102 @@ uint8_t* banked_ptr(mem_state* m, uint16_t addr) {
   if ((bank + 1) * 0x10000 > m->expansion_len) bank = 0;
   return &m->expansion[(bank * 0x10000) |
                        (static_cast<size_t>(page - 4) << 14) | offs];
+}
+
+// The cartridge bank serving a CPU read of `addr`, or -1 (RAM / no cart).
+int cart_bank_of(const mem_state* m, uint16_t addr) {
+  if (!m->cart) return -1;
+  if (lower_rom_serves(m, addr))
+    return m->cart_lower < m->cart_banks ? m->cart_lower : 0;
+  if (addr >= 0xC000 && upper_rom_on(m))
+    return m->cart_upper < m->cart_banks ? m->cart_upper : 0;
+  return -1;
+}
+
+// Write mode: one byte into the save, at the write position.
+void pgx_store(mem_state* m, uint8_t b) {
+  m->pgx_save[m->pgx_wpos & 0x3FFF] = b;
+  m->pgx_wpos = static_cast<uint16_t>(m->pgx_wpos + 1);
+}
+
+// Write mode: a command sequence that broke was data after all - store the
+// reads it held (#133C, then #25C4: their offsets' low bytes) and go idle.
+void pgx_flush_held(mem_state* m) {
+  if (m->pgx_mode == PgxMode::Write) {
+    if (m->pgx_seq != PgxSeq::Idle) pgx_store(m, 0x3C);
+    if (m->pgx_seq == PgxSeq::Saw25C4) pgx_store(m, 0xC4);
+  }
+  m->pgx_seq = PgxSeq::Idle;
+}
+
+bool pgx_is_command(uint16_t offs) {
+  const uint8_t cmd = static_cast<uint8_t>(offs & 0xFF);
+  return cmd == 5 || cmd == 6 || cmd == 7;
+}
+
+// The PicoGX FSM back to power-on: normal mode, no sequence, not busy.
+void pgx_power_on(mem_state* m) {
+  m->pgx_seq = PgxSeq::Idle;
+  m->pgx_mode = PgxMode::Normal;
+  m->pgx_rd_prev = 0;
+  m->pgx_rd_val = 0;
+  m->pgx_wpos = 0;
+  m->pgx_busy = 0;
+}
+
+// One CPU read the PicoGX serves (bank, 14-bit offset): the save channel's
+// data path and its command recogniser.  `rom` = the cartridge byte.
+uint8_t pgx_access(mem_state* m, int bank, uint16_t offs, uint8_t rom) {
+  uint8_t v = rom;
+  if (m->pgx_busy) {  // committing: commands ignored, the ROM served
+    m->pgx_seq = PgxSeq::Idle;
+    return v;
+  }
+  if (bank != 0) {      // another bank's read breaks a command sequence
+    pgx_flush_held(m);  // (write mode: the held reads were data)
+    return v;
+  }
+  if (m->pgx_mode == PgxMode::Read) {
+    v = m->pgx_save[offs & 0x3FFF];
+  } else if (m->pgx_mode == PgxMode::Write) {
+    // Write mode: a command sequence's own reads are not stored (the real
+    // PicoGX, zakcpc HW-31b rev 2: the .SAV ends at the data, without the
+    // stop's #133C / #25C4 / 7).  Its first reads are held (pgx_seq counts
+    // them) and stored only once the sequence breaks.
+    const bool cont = (m->pgx_seq == PgxSeq::Idle && offs == 0x133C) ||
+                      (m->pgx_seq == PgxSeq::Saw133C && offs == 0x25C4) ||
+                      (m->pgx_seq == PgxSeq::Saw25C4 && pgx_is_command(offs));
+    if (!cont) {
+      pgx_flush_held(m);
+      if (offs == 0x133C) {  // (it may start a new sequence)
+        m->pgx_seq = PgxSeq::Saw133C;
+        return v;
+      }
+      pgx_store(m, static_cast<uint8_t>(offs & 0xFF));
+      return v;
+    }
+  }
+  if (m->pgx_seq == PgxSeq::Saw25C4 && pgx_is_command(offs)) {
+    const uint8_t cmd = static_cast<uint8_t>(offs & 0xFF);
+    if (cmd == 5) {
+      m->pgx_mode = PgxMode::Read;
+    } else if (cmd == 6) {
+      m->pgx_mode = PgxMode::Write;
+      m->pgx_wpos = 0;
+    } else {  // 7: stop
+      if (m->pgx_mode == PgxMode::Write) {
+        m->pgx_commits++;
+        m->pgx_busy = m->pgx_busy_frames;
+      }
+      m->pgx_mode = PgxMode::Normal;
+    }
+    m->pgx_seq = PgxSeq::Idle;
+  } else if (m->pgx_seq == PgxSeq::Saw133C && offs == 0x25C4) {
+    m->pgx_seq = PgxSeq::Saw25C4;
+  } else {  // anything else (re)starts or breaks the sequence
+    m->pgx_seq = (offs == 0x133C) ? PgxSeq::Saw133C : PgxSeq::Idle;
+  }
+  return v;
 }
 
 uint8_t mem_read(mem_state* m, uint16_t addr) {
@@ -228,6 +376,9 @@ void mem_io_write_decode(mem_state* m, uint16_t addr, uint8_t d) {
 // 16K page is contiguous in its backing store, so slot base + (addr & 0x3FFF)
 // is exact.
 void fast_rebuild(mem_state* m) {
+  for (int slot = 0; slot < 4; ++slot)
+    m->rd_cart[slot] =
+        static_cast<int8_t>(cart_bank_of(m, static_cast<uint16_t>(slot << 14)));
   for (int slot = 0; slot < 4; ++slot) {
     uint8_t* ram = banked_ptr(m, static_cast<uint16_t>(slot << 14));
     m->wr_bank[slot] = ram;  // writes always land in banked RAM, never ROM
@@ -274,8 +425,20 @@ void mem_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
     const uint16_t addr = in->cpu.addr;
     const bool rom_serves =
         lower_rom_serves(m, addr) || (addr >= 0xC000 && upper_rom_on(m));
-    if (!(rom_serves ? in->cpu.romdis : in->cpu.ramdis))
+    if (!(rom_serves ? in->cpu.romdis : in->cpu.ramdis)) {
       out->cpu.data = mem_read(m, addr);
+      if (m->pgx_save) {  // PicoGX: one step per access, value held
+        const int bank = cart_bank_of(m, addr);
+        if (bank >= 0) {
+          if (!m->pgx_rd_prev)
+            m->pgx_rd_val = pgx_access(m, bank, addr & 0x3FFF, out->cpu.data);
+          out->cpu.data = m->pgx_rd_val;
+        }
+        m->pgx_rd_prev = 1;
+      }
+    }
+  } else {
+    m->pgx_rd_prev = 0;
   }
   const uint8_t wr_now = (in->cpu.mreq && in->cpu.wr) ? 1 : 0;
   if (wr_now && !m->wr_prev) {  // one latch per access
@@ -302,6 +465,9 @@ void mem_reset(void* self) {
   m->cart_lower_slot = 0;  // ...mapped at &0000-&3FFF (RMR2 membank 0)
   m->cart_upper = 1;       // Plus: high ROM = cartridge bank 1 (BASIC)
   m->fast_dirty = 1;
+  // The PicoGX powers up with the machine: bank 0 shows the ROM again (the
+  // save buffer and the commit counter are the host's and stay).
+  pgx_power_on(m);
 }
 
 // Blob layout: [version:1][mem_state, wiring pointers zeroed][expansion RAM].
@@ -315,8 +481,9 @@ size_t mem_dev_state_size(const void* self) {
 void mem_save(const void* self, void* buf) {
   const mem_state* m = static_cast<const mem_state*>(self);
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 1;
+  b[0] = 3;  // v2 appends the PicoGX channel, v3 its busy time (older load)
   std::memcpy(b + 1, self, sizeof(mem_state));
+  std::memset(b + 1 + offsetof(mem_state, pgx_save), 0, sizeof(void*));
   // Zero the wiring-pointer fields in the blob (their host addresses are not
   // logical state and would make the blob non-deterministic). sizeof(void*):
   // all object-pointer sizes are equal, and spelling the field's exact type
@@ -331,6 +498,9 @@ void mem_save(const void* self, void* buf) {
   std::memset(b + 1 + offsetof(mem_state, rd_bank), 0,
               sizeof(mem_state::rd_bank) + sizeof(mem_state::wr_bank));
   b[1 + offsetof(mem_state, fast_dirty)] = 1;
+  // rd_cart is the same cache (rebuilt with the tables): its idle value.
+  std::memset(b + 1 + offsetof(mem_state, rd_cart), 0xFF,
+              sizeof(mem_state::rd_cart));
   // Append the expansion RAM contents (logical state living behind the
   // pointer).
   if (m->expansion && m->expansion_len)
@@ -338,7 +508,10 @@ void mem_save(const void* self, void* buf) {
 }
 void mem_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] != 1) return;
+  // The blob's mem_state size: v1 and v2 predate the PicoGX tail's fields.
+  const size_t blob_state = mem_blob_state_size(b[0]);
+  if (blob_state == 0) return;
+  const uint16_t busy_frames = self_of(self)->pgx_busy_frames;  // a setting
   // Preserve the caller-owned attachments across the blob copy (the expansion
   // pointer/length and the ROM table are live wiring, not serializable state).
   mem_state* m = self_of(self);
@@ -348,6 +521,7 @@ void mem_load(void* self, const void* buf) {
       m->cart;  // cartridge image + ASIC handle are live wiring
   const int cart_banks = m->cart_banks;
   const Device* asic = m->asic;
+  uint8_t* pgx = m->pgx_save;  // host-owned save buffer: live wiring
   const uint8_t* saved_roms[256];
   std::memcpy(saved_roms, m->roms, sizeof(saved_roms));
   // How many appended expansion bytes the blob carries (its own saved length).
@@ -357,15 +531,25 @@ void mem_load(void* self, const void* buf) {
   // The firmware (lower_rom/upper_rom) is configuration, not machine state:
   // keep the live images, so a snapshot cannot install its own OS or BASIC
   // (a KCDV from another firmware, or a crafted one, would otherwise persist
-  // across every reset).
+  // across every reset). Copy the blob's own state (blob_state bytes: older
+  // versions are shorter) around the ROM region; whatever it does not cover
+  // keeps its live value.
   static_assert(offsetof(mem_state, upper_rom) ==
                 offsetof(mem_state, lower_rom) + sizeof(mem_state::lower_rom));
   constexpr size_t kRomsAt = offsetof(mem_state, lower_rom);
   constexpr size_t kAfterRoms =
       offsetof(mem_state, upper_rom) + sizeof(mem_state::upper_rom);
-  std::memcpy(self, b + 1, kRomsAt);
-  std::memcpy(static_cast<uint8_t*>(self) + kAfterRoms, b + 1 + kAfterRoms,
-              sizeof(mem_state) - kAfterRoms);
+  // Every version's state (v1 ends at pgx_save) runs past the ROMs.
+  static_assert(offsetof(mem_state, pgx_save) > kAfterRoms);
+  std::memcpy(self, b + 1, std::min(blob_state, kRomsAt));
+  if (blob_state > kAfterRoms)
+    std::memcpy(static_cast<uint8_t*>(self) + kAfterRoms, b + 1 + kAfterRoms,
+                blob_state - kAfterRoms);
+  if (b[0] == 1) pgx_power_on(m);
+  if (b[0] < 3) m->pgx_busy = 0;
+  m->pgx_busy_frames = busy_frames;
+  m->pgx_save = pgx;
+  m->fast_dirty = 1;
   m->expansion = exp;
   m->expansion_len = exp_len;
   m->cart = cart;
@@ -383,7 +567,7 @@ void mem_load(void* self, const void* buf) {
   m->ram_ext &= 7;
   // Restore expansion RAM contents when the live buffer matches the saved size.
   if (exp && exp_len && blob_exp_len == exp_len)
-    std::memcpy(exp, b + 1 + sizeof(mem_state), exp_len);
+    std::memcpy(exp, b + 1 + blob_state, exp_len);
 }
 
 }  // namespace
@@ -479,6 +663,31 @@ void mem_load_cartridge(const Device* dev, const uint8_t* image, size_t bytes) {
   m->fast_dirty = 1;
 }
 
+// PicoGX: plug (a host-owned 16K save buffer) or unplug (nullptr).
+void mem_attach_picogx(const Device* dev, uint8_t* save16k) {
+  mem_state* m = static_cast<mem_state*>(dev->self);
+  m->pgx_save = save16k;
+  pgx_power_on(m);
+}
+void mem_picogx_set_busy_frames(const Device* dev, uint16_t frames) {
+  self_of(dev->self)->pgx_busy_frames = frames;
+}
+void mem_picogx_frame(const Device* dev) {
+  mem_state* m = self_of(dev->self);
+  if (m->pgx_busy) m->pgx_busy--;
+}
+uint32_t mem_picogx_commits(const Device* dev) {
+  return static_cast<const mem_state*>(dev->self)->pgx_commits;
+}
+void mem_picogx_peek(const Device* dev, PgxRegs* out) {
+  const mem_state* m = static_cast<const mem_state*>(dev->self);
+  out->seq = static_cast<uint8_t>(m->pgx_seq);
+  out->mode = static_cast<uint8_t>(m->pgx_mode);
+  out->wpos = m->pgx_wpos;
+  out->busy = m->pgx_busy;
+  out->commits = m->pgx_commits;
+}
+
 // Intra-chip: the ASIC handle whose asic_unlocked() gates the RMR2 low-ROM
 // remap (the low-ROM bank select is invisible until the register page is
 // knocked open).
@@ -546,7 +755,10 @@ const uint8_t* mem_upper_rom(const Device* dev, uint8_t n) {
 uint8_t mem_fast_read(const Device* dev, uint16_t addr) {
   mem_state* m = static_cast<mem_state*>(dev->self);
   if (m->fast_dirty) fast_rebuild(m);
-  return m->rd_bank[addr >> 14][addr & 0x3FFF];
+  const uint8_t v = m->rd_bank[addr >> 14][addr & 0x3FFF];
+  if (m->pgx_save && m->rd_cart[addr >> 14] >= 0)
+    return pgx_access(m, m->rd_cart[addr >> 14], addr & 0x3FFF, v);
+  return v;
 }
 
 void mem_fast_write(const Device* dev, uint16_t addr, uint8_t val) {

@@ -929,3 +929,44 @@ TEST(MemoryStateLoad, KeepsTheLiveFirmware) {
   EXPECT_EQ(mem_peek_cpu(&b, 0x0000), 0x55) << "lower ROM replaced";
   EXPECT_EQ(mem_peek_cpu(&b, 0xC000), 0x55) << "upper ROM replaced";
 }
+
+// The same for an older blob (v1, v2: shorter than this build's mem_state):
+// its state is taken up to its own size around the ROMs, the expansion RAM
+// appended after it is found, and the firmware stays the live one.
+TEST(MemoryStateLoad, OlderBlobsKeepTheLiveFirmware) {
+  std::vector<uint8_t> ma(mem_state_size(), 0);
+  const Device a = mem_init(ma.data());
+  const std::vector<uint8_t> rom_a(0x4000, 0xAA), rom_b(0x4000, 0x55);
+  mem_load_lower_rom(&a, rom_a.data(), rom_a.size());
+  mem_load_upper_rom(&a, rom_a.data(), rom_a.size());
+  std::vector<uint8_t> exp_a(0x10000);
+  for (size_t i = 0; i < exp_a.size(); ++i)
+    exp_a[i] = static_cast<uint8_t>((i * 7) ^ (i >> 8));
+  mem_attach_expansion(&a, exp_a.data(), exp_a.size());
+  mem_poke_cpu(&a, 0x4000, 0x3C);  // base RAM, under no ROM
+  std::vector<uint8_t> v3(a.state_size(a.self));
+  a.save(a.self, v3.data());
+  ASSERT_EQ(v3[0], 3);
+  const size_t s3 = mem_blob_state_size(3);
+
+  for (uint8_t ver : {uint8_t{1}, uint8_t{2}}) {
+    const size_t sv = mem_blob_state_size(ver);
+    ASSERT_LT(sv, s3);
+    std::vector<uint8_t> old(1 + sv + exp_a.size());
+    old[0] = ver;
+    std::memcpy(old.data() + 1, v3.data() + 1, sv);
+    std::memcpy(old.data() + 1 + sv, v3.data() + 1 + s3, exp_a.size());
+
+    std::vector<uint8_t> mb(mem_state_size(), 0);
+    const Device b = mem_init(mb.data());
+    mem_load_lower_rom(&b, rom_b.data(), rom_b.size());
+    mem_load_upper_rom(&b, rom_b.data(), rom_b.size());
+    std::vector<uint8_t> exp_b(0x10000, 0);
+    mem_attach_expansion(&b, exp_b.data(), exp_b.size());
+    b.load(b.self, old.data());
+    EXPECT_EQ(mem_peek_cpu(&b, 0x0000), 0x55) << "v" << int(ver) << " lower";
+    EXPECT_EQ(mem_peek_cpu(&b, 0xC000), 0x55) << "v" << int(ver) << " upper";
+    EXPECT_EQ(mem_peek_ram(&b, 0x4000), 0x3C) << "v" << int(ver) << " RAM";
+    EXPECT_EQ(exp_b, exp_a) << "v" << int(ver) << ": expansion offset";
+  }
+}

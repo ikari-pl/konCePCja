@@ -5,11 +5,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "hw/board.h"
 #include "hw/z80.h"
+#include "subcycle/machine.h"
 
 namespace {
 
@@ -836,6 +839,426 @@ TEST(Memory, RomAccessorsFollowTheCartridgeMap) {
   EXPECT_EQ(mem_upper_rom(&rig.dev, 7)[0], 0xB3);  // AMSDOS
   EXPECT_EQ(mem_upper_rom(&rig.dev, 0x82)[0], 0xB2);
   EXPECT_EQ(mem_upper_rom(&rig.dev, 0x9F)[0], 0xB0) << "past the image: 0";
+}
+
+// --- PicoGX cartridge save channel (docs/hardware/picogx.md) ---------------
+// Every case runs through BOTH execution shapes: mem_fast_read (the Fast
+// tier) and the per-cycle bus access (mem_tick: Faithful/Soldered/Wake).
+
+namespace {
+
+enum class PgxPath : uint8_t { Fast, Cycle };
+
+struct PgxRig {
+  MemRig rig;
+  std::vector<uint8_t> cart = std::vector<uint8_t>(2 * 0x4000);
+  std::vector<uint8_t> save = std::vector<uint8_t>(0x4000, 0xEE);
+  PgxPath path;
+
+  explicit PgxRig(PgxPath p) : path(p) {
+    make_mem(rig);
+    // Bank 0 = 0xB0 at every offset, bank 1 = 0xB1: a read that returns 0xB0
+    // came from the ROM, anything else from the save.
+    for (size_t i = 0; i < cart.size(); ++i)
+      cart[i] = static_cast<uint8_t>(0xB0 + (i >> 14));
+    mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+    mem_attach_picogx(&rig.dev, save.data());
+  }
+
+  // One CPU read: low ROM = cart bank 0 at &0000, high ROM = bank 1 at &C000.
+  uint8_t read(uint16_t addr, int hold_ticks = 1) {
+    if (path == PgxPath::Fast) return mem_fast_read(&rig.dev, addr);
+    uint8_t v = 0;
+    for (int t = 0; t < hold_ticks; ++t) v = rd(rig, addr);  // strobes held
+    rig.board.bus = bus_resting();  // the access ends: strobes released
+    board_tick(&rig.board);
+    return v;
+  }
+  void command(uint8_t n) {
+    read(0x133C);
+    read(0x25C4);
+    read(n);
+  }
+  PgxRegs regs() const {
+    PgxRegs r{};
+    mem_picogx_peek(&rig.dev, &r);
+    return r;
+  }
+};
+
+const char* name_of(PgxPath p) { return p == PgxPath::Fast ? "fast" : "cycle"; }
+
+constexpr PgxPath kPgxPaths[] = {PgxPath::Fast, PgxPath::Cycle};
+
+}  // namespace
+
+// Write mode then stop: the save ends at the data (the command sequences'
+// own #133C / #25C4 / N reads are not stored), and the stop commits once.
+TEST(PicoGx, WriteThenStopEndsAtTheDataAndCommitsOnce) {
+  for (PgxPath p : kPgxPaths) {
+    PgxRig x(p);
+    x.command(6);
+    for (uint16_t a = 0x10; a < 0x20; ++a)
+      EXPECT_EQ(x.read(a), 0xB0) << name_of(p) << ": write mode serves ROM";
+    x.command(7);
+    for (int i = 0; i < 16; ++i)
+      EXPECT_EQ(x.save[i], 0x10 + i) << name_of(p) << " i=" << i;
+    EXPECT_EQ(x.save[16], 0xEE) << name_of(p) << ": no 3C/C4/07 after data";
+    EXPECT_EQ(x.save[17], 0xEE) << name_of(p);
+    EXPECT_EQ(x.save[18], 0xEE) << name_of(p);
+    EXPECT_EQ(x.regs().commits, 1u) << name_of(p);
+    EXPECT_EQ(x.regs().wpos, 16) << name_of(p);
+    EXPECT_EQ(x.regs().mode, 0) << name_of(p);
+    // A stop with no write open (read mode, then stop) commits nothing.
+    x.command(5);
+    x.command(7);
+    EXPECT_EQ(x.regs().commits, 1u) << name_of(p);
+  }
+}
+
+// After a commit the device is busy for picogx_busy_frames: a command is
+// ignored (the ROM is served); once the host counted it down, one works.
+TEST(PicoGx, CommandsAreIgnoredWhileBusyAfterACommit) {
+  for (PgxPath p : kPgxPaths) {
+    PgxRig x(p);
+    mem_picogx_set_busy_frames(&x.rig.dev, 3);
+    x.save[0x20] = 0x77;
+    x.command(6);
+    x.read(0x0001);
+    x.command(7);
+    EXPECT_EQ(x.regs().busy, 3) << name_of(p);
+    x.command(5);
+    EXPECT_EQ(x.regs().mode, 0) << name_of(p) << ": READ taken while busy";
+    EXPECT_EQ(x.read(0x0020), 0xB0) << name_of(p);
+    for (int f = 0; f < 3; ++f) mem_picogx_frame(&x.rig.dev);
+    EXPECT_EQ(x.regs().busy, 0) << name_of(p);
+    x.command(5);
+    EXPECT_EQ(x.regs().mode, 5) << name_of(p);
+    EXPECT_EQ(x.read(0x0020), 0x77) << name_of(p);
+    EXPECT_EQ(x.read(0x0000), 0x01) << name_of(p) << ": the written byte";
+  }
+}
+
+// A sequence broken in write mode was data: the held #133C / #25C4 are
+// stored, then the read that broke it.
+TEST(PicoGx, ABrokenSequenceInWriteModeStoresTheHeldReads) {
+  for (PgxPath p : kPgxPaths) {
+    PgxRig x(p);
+    x.command(6);
+    x.read(0x133C);
+    x.read(0x25C4);
+    x.read(0x0042);  // not 5/6/7
+    x.read(0x133C);
+    x.read(0x0011);
+    x.read(0x133C);
+    x.read(0x133C);  // the second restarts the sequence
+    x.read(0x25C4);
+    x.read(0x0008);
+    const uint8_t want[] = {0x3C, 0xC4, 0x42, 0x3C, 0x11,
+                            0x3C, 0x3C, 0xC4, 0x08};
+    for (size_t i = 0; i < sizeof(want); ++i)
+      EXPECT_EQ(x.save[i], want[i]) << name_of(p) << " i=" << i;
+    EXPECT_EQ(x.regs().wpos, sizeof(want)) << name_of(p);
+    EXPECT_EQ(x.regs().mode, 6) << name_of(p);
+  }
+}
+
+// A read of another bank breaks a sequence, in write mode (the held reads
+// become data) and in normal mode (no command is issued).
+TEST(PicoGx, AnotherBanksReadBreaksASequence) {
+  for (PgxPath p : kPgxPaths) {
+    PgxRig x(p);
+    x.read(0x133C);
+    EXPECT_EQ(x.read(0xC000), 0xB1) << name_of(p);
+    x.read(0x25C4);
+    x.read(0x0005);
+    EXPECT_EQ(x.regs().mode, 0) << name_of(p) << ": bank 1 broke it";
+    // RAM reads do not break a sequence.
+    x.read(0x133C);
+    x.read(0x8000);
+    x.read(0x25C4);
+    x.read(0x4000);
+    x.read(0x0006);
+    EXPECT_EQ(x.regs().mode, 6) << name_of(p) << ": RAM reads are invisible";
+    x.read(0x133C);
+    x.read(0x25C4);
+    x.read(0xC123);  // bank 1: the held two are data
+    EXPECT_EQ(x.save[0], 0x3C) << name_of(p);
+    EXPECT_EQ(x.save[1], 0xC4) << name_of(p);
+    EXPECT_EQ(x.regs().wpos, 2) << name_of(p) << ": bank 1's read not stored";
+  }
+}
+
+// After #25C4 in normal or read mode, a read of #133C is the start of a new
+// sequence, as in write mode.
+TEST(PicoGx, A133CAfter25C4RestartsTheSequence) {
+  for (PgxPath p : kPgxPaths) {
+    PgxRig x(p);
+    x.read(0x133C);
+    x.read(0x25C4);
+    x.command(5);
+    EXPECT_EQ(x.regs().mode, 5) << name_of(p);
+    x.read(0x133C);
+    x.read(0x25C4);
+    x.command(7);
+    EXPECT_EQ(x.regs().mode, 0) << name_of(p);
+  }
+}
+
+// Read mode serves the save at the read's bank-0 offset; bank 1 stays ROM.
+// A blank save (what the host hands over without a .SAV) reads zeros.
+TEST(PicoGx, ReadModeServesTheSaveAndABlankSaveReadsZeros) {
+  for (PgxPath p : kPgxPaths) {
+    PgxRig x(p);
+    std::fill(x.save.begin(), x.save.end(), 0);
+    x.save[0x0123] = 0x99;
+    x.save[0x3FFF] = 0x5A;
+    x.command(5);
+    EXPECT_EQ(x.read(0x0123), 0x99) << name_of(p);
+    EXPECT_EQ(x.read(0x3FFF), 0x5A) << name_of(p);
+    EXPECT_EQ(x.read(0x0200), 0x00) << name_of(p) << ": blank reads zero";
+    EXPECT_EQ(x.read(0xC123), 0xB1) << name_of(p);
+    x.command(7);
+    EXPECT_EQ(x.read(0x0123), 0xB0) << name_of(p) << ": ROM again";
+  }
+}
+
+// The write position wraps inside the 16K save.
+TEST(PicoGx, TheWritePositionWrapsInside16K) {
+  for (PgxPath p : kPgxPaths) {
+    PgxRig x(p);
+    x.command(6);
+    for (int i = 0; i < 0x4000 + 2; ++i)
+      x.read(static_cast<uint16_t>(0x0100 + (i & 0x7F)));
+    EXPECT_EQ(x.save[0], 0x00) << name_of(p) << ": overwritten by #16384";
+    EXPECT_EQ(x.save[1], 0x01) << name_of(p);
+    EXPECT_EQ(x.save[2], 0x02) << name_of(p) << ": from the first lap";
+    EXPECT_EQ(x.save[0x3FFF], 0x7F) << name_of(p);
+  }
+}
+
+// The per-cycle path steps the recogniser once per ACCESS: a read whose
+// strobes are held for several master cycles is one read.
+TEST(PicoGx, AHeldReadIsOneAccess) {
+  PgxRig x(PgxPath::Cycle);
+  x.read(0x133C, 4);
+  x.read(0x25C4, 3);
+  x.read(0x0006, 5);
+  x.read(0x0021, 6);
+  EXPECT_EQ(x.regs().mode, 6);
+  EXPECT_EQ(x.regs().wpos, 1);
+  EXPECT_EQ(x.save[0], 0x21);
+}
+
+// A reset is a power-on for the cartridge: bank 0 shows the ROM again, a
+// half-seen sequence and the busy time are gone (an SNA load resets too).
+TEST(PicoGx, AResetReturnsBank0ToTheRom) {
+  for (PgxPath p : kPgxPaths) {
+    PgxRig x(p);
+    mem_picogx_set_busy_frames(&x.rig.dev, 5);
+    std::fill(x.save.begin(), x.save.end(), 0x42);
+    x.command(5);
+    ASSERT_EQ(x.read(0x0000), 0x42) << name_of(p);
+    board_reset(&x.rig.board);
+    EXPECT_EQ(x.regs().mode, 0) << name_of(p);
+    EXPECT_EQ(x.read(0x0000), 0xB0) << name_of(p) << ": reset serves ROM";
+
+    x.command(6);
+    x.command(7);  // a commit: busy for 5 frames
+    x.read(0x133C);
+    board_reset(&x.rig.board);
+    EXPECT_EQ(x.regs().busy, 0) << name_of(p);
+    EXPECT_EQ(x.regs().seq, 0) << name_of(p);
+    x.command(5);
+    EXPECT_EQ(x.regs().mode, 5) << name_of(p);
+  }
+}
+
+// The same access script through both shapes: identical values, recogniser
+// state and save after every read.
+TEST(PicoGx, FastAndPerCyclePathsAgree) {
+  PgxRig fast(PgxPath::Fast);
+  PgxRig cyc(PgxPath::Cycle);
+  uint32_t lcg = 12345;
+  const uint16_t specials[] = {0x133C, 0x25C4, 0x0005, 0x0006,
+                               0x0007, 0xC000, 0x8000, 0x0042};
+  for (int i = 0; i < 20000; ++i) {
+    lcg = (lcg * 1103515245u) + 12345u;
+    const uint16_t a = specials[(lcg >> 16) % 8];
+    // Steer into whole commands now and then so every mode is visited.
+    if ((lcg >> 8) % 7 == 0) {
+      const uint8_t n = static_cast<uint8_t>(5 + ((lcg >> 4) % 3));
+      fast.command(n);
+      cyc.command(n);
+    }
+    ASSERT_EQ(fast.read(a), cyc.read(a)) << "i=" << i;
+    if ((lcg >> 20) % 50 == 0) {
+      mem_picogx_frame(&fast.rig.dev);
+      mem_picogx_frame(&cyc.rig.dev);
+    }
+    const PgxRegs f = fast.regs();
+    const PgxRegs c = cyc.regs();
+    ASSERT_EQ(f.seq, c.seq) << "i=" << i;
+    ASSERT_EQ(f.mode, c.mode) << "i=" << i;
+    ASSERT_EQ(f.wpos, c.wpos) << "i=" << i;
+    ASSERT_EQ(f.commits, c.commits) << "i=" << i;
+  }
+  EXPECT_EQ(fast.save, cyc.save);
+  EXPECT_GT(fast.regs().commits, 0u);
+}
+
+// v3 blobs carry the recogniser mid-sequence and the busy count.
+TEST(PicoGx, SaveLoadKeepsAHalfSeenSequenceAndTheBusyTime) {
+  for (PgxPath p : kPgxPaths) {
+    PgxRig a(p);
+    mem_picogx_set_busy_frames(&a.rig.dev, 4);
+    a.command(6);
+    a.read(0x0033);
+    a.read(0x133C);
+    a.read(0x25C4);
+    std::vector<uint8_t> blob(a.rig.dev.state_size(a.rig.dev.self));
+    a.rig.dev.save(a.rig.dev.self, blob.data());
+    EXPECT_EQ(blob[0], 3);
+
+    PgxRig b(p);
+    mem_picogx_set_busy_frames(&b.rig.dev, 4);
+    b.rig.dev.load(b.rig.dev.self, blob.data());
+    EXPECT_EQ(b.regs().seq, 2) << name_of(p);
+    EXPECT_EQ(b.regs().mode, 6) << name_of(p);
+    EXPECT_EQ(b.regs().wpos, 1) << name_of(p);
+    std::copy(a.save.begin(), a.save.end(), b.save.begin());  // host-owned
+    b.read(0x0007);  // completes the stop
+    EXPECT_EQ(b.regs().commits, 1u) << name_of(p);
+    EXPECT_EQ(b.regs().busy, 4) << name_of(p);
+
+    std::vector<uint8_t> busy_blob(blob.size());
+    b.rig.dev.save(b.rig.dev.self, busy_blob.data());
+    PgxRig c(p);
+    c.rig.dev.load(c.rig.dev.self, busy_blob.data());
+    EXPECT_EQ(c.regs().busy, 4) << name_of(p) << ": mid-busy survives";
+    c.command(5);
+    EXPECT_EQ(c.regs().mode, 0) << name_of(p) << ": still busy after load";
+  }
+}
+
+// Older blobs: v1 (no PicoGX tail) and v2 (no busy time). The expansion RAM
+// appended after the struct is found at the OLD struct size, and the
+// recogniser is idle (v1) or carried (v2).
+TEST(PicoGx, V1AndV2BlobsStillLoad) {
+  ASSERT_GT(mem_blob_state_size(1), 0u);
+  ASSERT_GT(mem_blob_state_size(2), mem_blob_state_size(1));
+  ASSERT_GT(mem_blob_state_size(3), mem_blob_state_size(2));
+  EXPECT_EQ(mem_blob_state_size(4), 0u);
+
+  PgxRig a(PgxPath::Fast);
+  std::vector<uint8_t> exp_a(0x10000);
+  for (size_t i = 0; i < exp_a.size(); ++i)
+    exp_a[i] = static_cast<uint8_t>((i * 7) ^ (i >> 8));
+  mem_attach_expansion(&a.rig.dev, exp_a.data(), exp_a.size());
+  a.command(6);
+  a.read(0x133C);  // mid-sequence in write mode
+  std::vector<uint8_t> v3(a.rig.dev.state_size(a.rig.dev.self));
+  a.rig.dev.save(a.rig.dev.self, v3.data());
+  const size_t s3 = mem_blob_state_size(3);
+
+  for (uint8_t ver : {uint8_t{1}, uint8_t{2}}) {
+    const size_t sv = mem_blob_state_size(ver);
+    std::vector<uint8_t> old(1 + sv + exp_a.size());
+    old[0] = ver;
+    std::memcpy(old.data() + 1, v3.data() + 1, sv);
+    std::memcpy(old.data() + 1 + sv, v3.data() + 1 + s3, exp_a.size());
+
+    PgxRig b(PgxPath::Fast);
+    std::vector<uint8_t> exp_b(0x10000, 0);
+    mem_attach_expansion(&b.rig.dev, exp_b.data(), exp_b.size());
+    mem_picogx_set_busy_frames(&b.rig.dev, 9);
+    b.rig.dev.load(b.rig.dev.self, old.data());
+    EXPECT_EQ(exp_b, exp_a) << "v" << int(ver) << ": expansion offset";
+    EXPECT_EQ(b.regs().busy, 0) << "v" << int(ver);
+    if (ver == 1) {
+      EXPECT_EQ(b.regs().mode, 0);
+      EXPECT_EQ(b.regs().seq, 0);
+    } else {
+      EXPECT_EQ(b.regs().mode, 6);
+      EXPECT_EQ(b.regs().seq, 1);
+    }
+    // The setting is the host's: a commit still arms it.
+    b.command(6);
+    b.command(7);
+    EXPECT_EQ(b.regs().busy, 9) << "v" << int(ver);
+  }
+}
+
+// Whole instructions on a 6128+ with the PicoGX plugged, under the Fast tier
+// (mem_fast_read) and the per-cycle tiers (mem_tick): instructions with
+// several cartridge reads (LDIR from bank 0, INC (HL) - a read-modify-write
+// - and LD A,(nn)) must step the recogniser identically.
+TEST(PicoGx, MachineTiersAgreeOnRealInstructions) {
+  // Cartridge bank 0: DI ; LD SP,&C000 ; JP &8000 (the test runs from RAM so
+  // no code fetch from bank 0 breaks a sequence).
+  std::vector<uint8_t> cart(2 * 0x4000, 0);
+  const uint8_t boot[] = {0xF3, 0x31, 0x00, 0xC0, 0xC3, 0x00, 0x80};
+  std::copy(std::begin(boot), std::end(boot), cart.begin());
+  const uint8_t prog[] = {
+      0x3A, 0x3C, 0x13, 0x3A, 0xC4, 0x25, 0x3A, 0x06, 0x00,  // write mode
+      0x21, 0x10, 0x00, 0x11, 0x00, 0x90, 0x01, 0x10, 0x00,  // HL DE BC
+      0xED, 0xB0,                                            // LDIR
+      0x21, 0x40, 0x00, 0x34,                                // INC (&0040)
+      0x3A, 0x3C, 0x13, 0x3A, 0xC4, 0x25, 0x3A, 0x55, 0x00,  // broken: data
+      0x7E,                                                  // LD A,(HL)
+      0x3A, 0x3C, 0x13, 0x3A, 0xC4, 0x25, 0x3A, 0x07, 0x00,  // stop: commit
+      0x3A, 0x3C, 0x13, 0x3A, 0xC4, 0x25, 0x3A, 0x05, 0x00,  // read mode
+      0x3A, 0x02, 0x00, 0x32, 0x00, 0x91,                    // (&9100)=save[2]
+      0x3A, 0x3C, 0x13, 0x3A, 0xC4, 0x25, 0x3A, 0x07, 0x00,  // stop
+      0x18, 0xFE,                                            // JR $
+  };
+  using Tier = subcycle::Machine::RunTier;
+  struct Run {
+    std::vector<uint8_t> save = std::vector<uint8_t>(0x4000, 0xEE);
+    PgxRegs regs{};
+    uint8_t ram9100 = 0;
+    std::vector<uint8_t> ldir_dst;
+  };
+  auto run = [&](Tier tier) {
+    Run r;
+    subcycle::Machine m;
+    EXPECT_TRUE(m.build(cart.data(), 0x8000));
+    m.attach_cartridge(cart.data(), cart.size());
+    m.set_asic(true);
+    std::vector<uint8_t> fb(
+        static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3, 0);
+    m.attach_framebuffer(fb.data(), subcycle::kFbWidth, subcycle::kFbHeight);
+    m.attach_picogx(r.save.data());
+    for (size_t i = 0; i < sizeof(prog); ++i) m.ram_write(0x8000 + i, prog[i]);
+    m.set_run_tier(tier);
+    for (int f = 0; f < 3; ++f) m.run_frame();
+    EXPECT_EQ(m.effective_run_tier(), tier) << "the tier did not engage";
+    mem_picogx_peek(m.mem(), &r.regs);
+    r.ram9100 = m.ram_read(0x9100);
+    for (size_t i = 0; i < 16; ++i)
+      r.ldir_dst.push_back(m.ram_read(0x9000 + i));
+    m.attach_picogx(nullptr);
+    return r;
+  };
+  const Run fast = run(Tier::Fast);
+  const Run faithful = run(Tier::Faithful);
+  const Run wake = run(Tier::Wake);
+
+  std::vector<uint8_t> want(0x4000, 0xEE);
+  for (int i = 0; i < 16; ++i) want[i] = static_cast<uint8_t>(0x10 + i);
+  const uint8_t tail[] = {0x40, 0x3C, 0xC4, 0x55, 0x40};
+  std::copy(std::begin(tail), std::end(tail), want.begin() + 16);
+  for (const Run* r : {&fast, &faithful, &wake}) {
+    const char* n = r == &fast ? "fast" : r == &faithful ? "faithful" : "wake";
+    EXPECT_EQ(r->save, want) << n;
+    EXPECT_EQ(r->regs.commits, 1u) << n;
+    EXPECT_EQ(r->regs.mode, 0) << n;
+    EXPECT_EQ(r->regs.seq, 0) << n;
+    EXPECT_EQ(r->regs.wpos, 21) << n;
+    EXPECT_EQ(r->ram9100, 0x12) << n << ": read mode served save[2]";
+    EXPECT_EQ(r->ldir_dst, std::vector<uint8_t>(16, 0))
+        << n << ": write mode serves the ROM to the CPU";
+  }
 }
 
 // mem_slot_source: the 16K-slot labels the IPC step-trace prints. RAM pages

@@ -139,6 +139,10 @@ void subcycle_bridge_attach_rom_slot(int slot, const uint8_t* rom16k);
  * new one or it keeps reading released memory. */
 void subcycle_bridge_attach_cartridge();
 
+/* Tests: the preferences directory the PicoGX save falls back to (instead of
+ * SDL_GetPrefPath); empty restores SDL's. */
+void subcycle_bridge_set_picogx_pref_dir_for_test(const std::string& dir);
+
 /* The Multiface II STOP button (deferred to the frame boundary). */
 void subcycle_bridge_mf2_stop();
 

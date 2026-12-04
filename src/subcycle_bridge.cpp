@@ -48,11 +48,13 @@
 #include "koncepcja_ipc_server.h"  // pc= / mem= events armed on the probe
 #include "log.h"
 #include "m4board.h"  // legacy g_m4board: the deferred command executor
+#include "picogx_save_path.h"  // <cart dir>/saves/<cart>.SAV
 #include "serial_interface.h"  // g_serial_interface config → the serial pair
 #include "silicon_disc.h"  // legacy g_silicon_disc: the battery buffer anchor
 #include "slotshandler.h"  // dsk_load_bytes / dsk_to_bytes (host↔medium sync)
 #include "smartwatch.h"  // legacy g_smartwatch: the UI toggles its enabled flag
-#include "symbiface.h"   // legacy g_symbiface: FIFO fill (SDL/IPC) + config
+#include "startup_manifest.h"  // startup_manifest_self_pid: the .SAV temp name
+#include "symbiface.h"     // legacy g_symbiface: FIFO fill (SDL/IPC) + config
 #include "tape_line_in.h"  // auto-route the tape data signal to its own stream
 #include "trace.h"  // g_trace: per-instruction debug recorder (engine=1 seam)
 #include "zip_archive.h"  // read_media_file: first media entry of a .zip slot
@@ -207,6 +209,10 @@ struct Bridge {
   int bench_frames = 0;
   double bench_secs = 0.0;
   std::vector<uint8_t> bench_snap;  // disposable-run state snapshot
+  // The PicoGX save is host memory, outside save_devices(): the bench keeps
+  // its own copy, or a bench-slice write would reach the next real commit.
+  std::vector<uint8_t> bench_pgx;
+  std::string bench_pgx_cart;  // whose save bench_pgx is
 
   // Hot-swap handoff (UI thread → Z80 thread): the FDC's media is live wiring
   // and must not change mid-tick, so swaps land here and the emulation thread
@@ -407,6 +413,10 @@ void load_ram(Bridge& b, const unsigned char* src, size_t len) {
 }
 }  // namespace
 
+namespace {
+void pgx_plug(Bridge& b);  // the PicoGX save channel (defined below)
+}  // namespace
+
 bool subcycle_bridge_start(const unsigned char* power_on_ram,
                            size_t power_on_ram_len) {
   g_bridge.tier_env_pinned = std::getenv("KONCPC_TIER") != nullptr ||
@@ -453,6 +463,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     b.machine.attach_cartridge(pbCartridgeImage.get(),
                                static_cast<size_t>(32) * 0x4000);
   }
+  pgx_plug(b);  // the PicoGX save channel, when enabled
   b.amsdos = read_file(CPC.rom_path + "/amsdos.rom");
   b.machine.attach_amsdos(b.amsdos.data(), b.amsdos.size());
   // Expansion ROM slots the USER asked for ([rom] slotNN, the ROMs dialog,
@@ -1082,6 +1093,237 @@ void sync_symbiface(Bridge& b) {
   }
 }
 
+// ---- PicoGX save channel (docs/hardware/picogx.md) ----------------------
+// The cartridge keeps one 16K save per CPR: <cart dir>/saves/<name>.SAV,
+// loaded when the cart is plugged (absent: a blank save, all 0x00 - the
+// real cart's blank contents are undocumented), written back whenever the
+// program ends a write with the stop command.
+struct PicoGxHost {
+  std::vector<uint8_t> save;    // the Device reads/writes it: live wiring
+  std::string primary;          // <cart dir>/saves/<name>.SAV
+  std::string fallback;         // its pref-path twin (empty: no pref path)
+  uint32_t seen = 0;            // the Device's commit count last written
+  bool pending = false;         // a commit is in the buffer but on no disk
+  uint32_t failed_at = 0;       // the commit count whose write failed (logged)
+  int retry_in = 0;             // frames until that write is tried again
+  bool primary_warned = false;  // the primary's failure was logged once
+};
+PicoGxHost g_pgx;
+std::string g_pgx_pref_override;  // tests: the pref dir, instead of SDL's
+
+// A failed write is tried again after this many frames (~1 s), or at once
+// when the program commits again.
+constexpr int kPgxRetryFrames = 50;
+
+std::string pgx_pref_dir() {
+  if (!g_pgx_pref_override.empty()) return g_pgx_pref_override;
+#ifdef KONCPC_SDL
+  if (char* pref = SDL_GetPrefPath("konCePCja", "konCePCja")) {
+    std::string dir = pref;
+    SDL_free(pref);
+    return dir;
+  }
+#endif
+  return {};
+}
+
+// The pref-path save of this cartridge (empty when there is no pref path),
+// named after where the cartridge is so same-named carts keep their own.
+std::string pgx_fallback_for(const std::string& cart_file,
+                             const std::string& archive_entry) {
+  const std::string dir = pgx_pref_dir();
+  if (dir.empty()) return {};
+  // weakly_canonical: the same cartridge reached through a symlinked
+  // directory names the same fallback (case is left alone).
+  std::error_code ec;
+  std::filesystem::path abs = std::filesystem::absolute(cart_file, ec);
+  if (ec) abs = cart_file;
+  const std::filesystem::path canon =
+      std::filesystem::weakly_canonical(abs, ec);
+  if (!ec) abs = canon;
+  return picogx_fallback_path(dir, abs.lexically_normal().generic_string(),
+                              archive_entry);
+}
+
+// The zip entry the cartridge slot loaded (file_load's choice), or empty.
+std::string pgx_archive_entry(const t_slot& slot) {
+  const std::string& f = slot.file;
+  if (f.size() < 4) return {};
+  std::string ext = f.substr(f.size() - 4);
+  for (char& c : ext) c = static_cast<char>(std::tolower(c));
+  if (ext != ".zip") return {};
+  zip::t_zip_info zi;
+  zi.filename = f;
+  zi.extensions = ".cpr";
+  if (zip::dir(&zi) != 0 || zi.filesOffsets.empty()) return {};
+  return zi.filesOffsets[slot.zip_index % zi.filesOffsets.size()].first;
+}
+
+// `path` is a regular file (not a symlink, a directory, or missing).
+bool pgx_is_regular(const std::string& path) {
+  if (path.empty()) return false;
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(path, ec);
+  return !ec && std::filesystem::is_regular_file(st);
+}
+
+// Read `path` into the save buffer when it is a regular file. A symlink or a
+// directory planted there is refused (and later replaced, not written
+// through: the write renames a new file over it).
+bool pgx_read_save(const std::string& path) {
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(path, ec);
+  if (ec || !std::filesystem::exists(st)) return false;
+  if (!std::filesystem::is_regular_file(st)) {
+    LOG_ERROR("PicoGX: " << path << " is not a regular file; not loading it");
+    return false;
+  }
+  FILE* f = fopen(path.c_str(), "rb");
+  if (f == nullptr) {
+    LOG_ERROR("PicoGX: cannot read " << path);
+    return false;
+  }
+  const size_t n = fread(g_pgx.save.data(), 1, g_pgx.save.size(), f);
+  (void)n;  // a short file leaves the rest blank
+  fclose(f);
+  return true;
+}
+
+// Write the save buffer to `path` atomically: a temp file beside it, flushed
+// and closed, then renamed over it - a crash or a full disk leaves the
+// previous save whole. The temp name carries the pid: two emulators on one
+// cartridge never write the same temp file.
+bool pgx_write_save(const std::string& path) {
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(path).parent_path(),
+                                      ec);
+  const std::string tmp =
+      path + "." + std::to_string(startup_manifest_self_pid()) + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (f == nullptr) return false;
+  const bool written =
+      fwrite(g_pgx.save.data(), 1, g_pgx.save.size(), f) == g_pgx.save.size();
+  const bool flushed = fflush(f) == 0;
+  const bool closed = fclose(f) == 0;
+  if (written && flushed && closed) {
+    std::filesystem::rename(tmp, path, ec);
+    if (!ec) return true;
+  }
+  std::filesystem::remove(tmp, ec);
+  return false;
+}
+
+// Write the buffer: to the primary, or when that fails to the fallback. A
+// primary write removes the fallback twin, so the primary is the one source
+// of truth again. False when neither could be written.
+bool pgx_write_both() {
+  if (pgx_write_save(g_pgx.primary)) {
+    if (pgx_is_regular(g_pgx.fallback)) {
+      std::error_code ec;
+      std::filesystem::remove(g_pgx.fallback, ec);
+    }
+    g_pgx.primary_warned = false;
+    LOG_INFO("PicoGX: save committed to " << g_pgx.primary);
+    return true;
+  }
+  if (!g_pgx.primary_warned) {
+    LOG_ERROR("PicoGX: cannot write "
+              << g_pgx.primary << (g_pgx.fallback.empty() ? "" : "; trying ")
+              << g_pgx.fallback);
+    g_pgx.primary_warned = true;
+  }
+  if (!g_pgx.fallback.empty() && pgx_write_save(g_pgx.fallback)) {
+    LOG_INFO("PicoGX: save committed to " << g_pgx.fallback);
+    return true;
+  }
+  return false;
+}
+
+// Write the .SAV if the program committed since the last write. A failed
+// write is logged once per commit and tried again every kPgxRetryFrames
+// frames, or at once on a new commit; `force` tries now (an unplug, a stop).
+void pgx_write_pending(Bridge& b, bool force) {
+  if (g_pgx.save.empty()) return;
+  const uint32_t c = b.machine.picogx_commits();
+  if (c == g_pgx.seen && !g_pgx.pending) return;
+  if (!force && g_pgx.pending && c == g_pgx.failed_at && g_pgx.retry_in > 0) {
+    --g_pgx.retry_in;
+    return;
+  }
+  if (pgx_write_both()) {
+    g_pgx.seen = c;
+    g_pgx.pending = false;
+    g_pgx.retry_in = 0;
+    return;
+  }
+  if (!g_pgx.pending || c != g_pgx.failed_at)
+    LOG_ERROR("PicoGX: the save is not on disk (cannot write "
+              << g_pgx.primary << (g_pgx.fallback.empty() ? "" : " nor ")
+              << g_pgx.fallback << "); retrying");
+  g_pgx.pending = true;
+  g_pgx.failed_at = c;
+  g_pgx.retry_in = kPgxRetryFrames;
+}
+
+// Before the buffer goes (a swap, a rebuild, the PicoGX switched off): one
+// last write of a commit that is on no disk, and if that fails too, say so -
+// the save is lost and nothing else will tell the user.
+void pgx_release(Bridge& b) {
+  if (!g_pgx.pending) return;  // (never set without a save buffer)
+  pgx_write_pending(b, true);
+  if (g_pgx.pending)
+    LOG_ERROR(
+        "PicoGX: SAVE LOST - the cartridge's last save could not be "
+        "written to "
+        << g_pgx.primary << (g_pgx.fallback.empty() ? "" : " nor ")
+        << g_pgx.fallback);
+}
+
+void pgx_unplug(Bridge& b) {
+  pgx_release(b);
+  b.machine.attach_picogx(nullptr);  // first: the Device holds g_pgx.save
+  g_pgx = PicoGxHost{};
+}
+
+void pgx_plug(Bridge& b) {
+  pgx_unplug(b);  // the outgoing buffer, if any, is about to be replaced
+  if (!CPC.devices.picogx || CPC.model != 3 || pbCartridgeImage == nullptr)
+    return;
+  g_pgx.save.assign(0x4000, 0x00);
+  const std::string entry = pgx_archive_entry(CPC.cartridge);
+  g_pgx.primary = picogx_save_path(CPC.cartridge.file, entry);
+  g_pgx.fallback = pgx_fallback_for(CPC.cartridge.file, entry);
+  // A fallback exists only when the last write could not reach the primary:
+  // a primary write removes it. So it is the save whenever it is there - no
+  // mtimes compared across two filesystems (network mounts, FAT's 2 s local
+  // stamps, clock skew).
+  if (!pgx_is_regular(g_pgx.fallback) || !pgx_read_save(g_pgx.fallback))
+    pgx_read_save(g_pgx.primary);
+  b.machine.attach_picogx(g_pgx.save.data());
+  // The real busy time is unmeasured (docs/hardware/picogx.md §2).
+  b.machine.picogx_set_busy_frames(
+      picogx_busy_frames(CPC.devices.picogx_busy_ms));
+  g_pgx.seen = b.machine.picogx_commits();
+}
+
+// The tier bench's start-of-run PicoGX save, taken (`take`) or put back in
+// place (the Device holds the buffer's address) after load_devices().
+void pgx_bench_snapshot(Bridge& b, bool take) {
+  if (take) {
+    b.bench_pgx = g_pgx.save;
+    b.bench_pgx_cart = g_pgx.primary;
+  } else if (b.bench_pgx.size() == g_pgx.save.size() &&
+             b.bench_pgx_cart == g_pgx.primary) {
+    std::copy(b.bench_pgx.begin(), b.bench_pgx.end(), g_pgx.save.begin());
+  }
+}
+
+void sync_picogx(Bridge& b) {
+  if (g_pgx.save.empty()) return;
+  b.machine.picogx_frame();  // the busy time after a commit
+  pgx_write_pending(b, false);
+}
+
 // Refresh the DS1216 SmartWatch clock from the host (smartwatch-device.md §4).
 void sync_smartwatch(Bridge& b) {
   if (!g_smartwatch.enabled) return;
@@ -1418,6 +1660,7 @@ int subcycle_bridge_debug_sync() {
   sync_m4_command(b);        // execute a latched M4 command host-side (§3)
   sync_symbiface(b);         // DS12887 clock + PS/2 FIFO drain
   sync_smartwatch(b);        // DS1216 clock refresh
+  sync_picogx(b);            // PicoGX: write the .SAV after a commit
   sync_amx_mouse(b);         // drain the mickey accumulator into the Device
   if (!b.active) return 0;
 
@@ -1646,14 +1889,21 @@ bool subcycle_bridge_ide_altered() {
 void subcycle_bridge_write_back_discs() {
   Bridge& b = g_bridge;
   if (!b.active) return;
+  // a commit made while debugger-stepping never ran debug_sync: pick it up
+  // (as subcycle_bridge_stop does) before pgx_release looks at `pending`
+  pgx_write_pending(b, true);
   // the discs leave with the process, as on an eject
   flush_dirty_media_unit(b, 0, DiscFate::kLeaves);
   flush_dirty_media_unit(b, 1, DiscFate::kLeaves);
   flush_sf2_ide(b);  // and the IDE images theirs (beads-ssqd)
+  // and the PicoGX a commit still on no disk: one last write, SAVE LOST if
+  // that fails too - the buffer goes with the process
+  pgx_release(b);
 }
 
 void subcycle_bridge_stop() {
   Bridge& b = g_bridge;
+  pgx_write_pending(b, true);  // a commit the last frame's sync has not written
   // a rebuild: both discs keep their writes
   flush_dirty_media_unit(b, 0, DiscFate::kStays);
   flush_dirty_media_unit(b, 1, DiscFate::kStays);
@@ -1768,10 +2018,17 @@ void subcycle_bridge_mf2_stop() {
   g_bridge.mf2_stop.store(true, std::memory_order_release);
 }
 
+void subcycle_bridge_set_picogx_pref_dir_for_test(const std::string& dir) {
+  g_pgx_pref_override = dir;
+}
+
 void subcycle_bridge_attach_cartridge() {
   if (!g_bridge.active || pbCartridgeImage == nullptr) return;
+  // the outgoing cartridge's last commit, before its save buffer goes
+  pgx_write_pending(g_bridge, true);
   g_bridge.machine.attach_cartridge(pbCartridgeImage.get(),
                                     static_cast<size_t>(32) * 0x4000);
+  pgx_plug(g_bridge);
 }
 
 void subcycle_bridge_attach_rom_slot(int slot, const uint8_t* rom16k) {
@@ -2120,6 +2377,7 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
       b.bench_frames = 0;
       b.bench_secs = 0.0;
       b.bench_snap = b.machine.save_devices();
+      pgx_bench_snapshot(b, true);
     }
     const uint64_t freq = host_perf_frequency();
     const uint64_t slice_end = host_perf_counter() + (freq * 12 / 1000);
@@ -2141,15 +2399,19 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
                              : -1,
           std::memory_order_relaxed);
       b.machine.load_devices(b.bench_snap);
+      pgx_bench_snapshot(b, false);
       b.bench_frames = 0;
       b.bench_secs = 0.0;
       if (++b.bench_tier >= 4) {
         b.bench_tier = -1;  // done; state restored, policy re-resolves below
         b.bench_snap.clear();
         b.bench_snap.shrink_to_fit();
+        b.bench_pgx.clear();
+        b.bench_pgx.shrink_to_fit();
       }
     } else {
       b.machine.load_devices(b.bench_snap);  // partial slice: restore, resume
+      pgx_bench_snapshot(b, false);
     }  // this tier next frame
   }
 
