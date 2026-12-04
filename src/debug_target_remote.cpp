@@ -729,7 +729,7 @@ std::uint64_t DebugTarget::submit(Action action) {
     ticket = ++tickets_;
     if (!connected_) {
       done_.push_back({ticket, "not connected to the core"});
-      notes_.push_back("Edit: not connected to the core");
+      notes_.emplace_back("Edit: not connected to the core");
       cv_.notify_all();
       return ticket;
     }

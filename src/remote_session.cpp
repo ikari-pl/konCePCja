@@ -286,6 +286,9 @@ bool Session::connect_once(std::string& why) {
   // connected.
   std::string ring_why;
   bool const ring = open_ring(kRingOpenAttempts, ring_why);
+  // Before the link says connected: whoever waits for that may use the
+  // service at once.
+  if (options_.service != nullptr) options_.service->on_connected(client_);
   {
     std::scoped_lock const lock(mutex_);
     status_.link = Link::kConnected;
@@ -307,7 +310,6 @@ bool Session::connect_once(std::string& why) {
       now_ns() + (std::int64_t{options_.ring_retry_ms} * 1'000'000);
   cv_.notify_all();
   show_latest(/*force=*/true);
-  if (options_.service != nullptr) options_.service->on_connected(client_);
   return true;
 }
 

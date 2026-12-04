@@ -43,8 +43,11 @@ struct RawInstr {
   const Z80Opcode* op = nullptr;  // matched table entry, or null (unknown)
   byte length = 1;  // total bytes consumed (1 for the db fallback)
   byte bytes[kMaxInstrLen] = {};   // instruction bytes in memory order
-  const byte* operands = nullptr;  // start of the immediate/displacement run
-  byte operand_count = 0;          // number of operand bytes at `operands`
+  // Where the immediate/displacement run starts in bytes[]: an index, not a
+  // pointer, so a copy of the struct (a return without the copy elided, as
+  // MSVC's debug builds do) still points into its own bytes.
+  byte operand_offset = 0;
+  byte operand_count = 0;  // number of operand bytes from operand_offset
 };
 
 // Decode the prefix stream and look the opcode up in the master table. Reads
@@ -110,9 +113,9 @@ RawInstr decode_with(word pos, const Read& read) {
   r.operand_count = entry->operand_bytes;
   if (prefix == OpcodePrefix::DDCB || prefix == OpcodePrefix::FDCB) {
     // The lone operand is the displacement, sitting *before* the opcode byte.
-    r.operands = &r.bytes[2];
+    r.operand_offset = 2;
   } else {
-    r.operands = &r.bytes[opcode_index + 1];
+    r.operand_offset = static_cast<byte>(opcode_index + 1);
   }
   return r;
 }
@@ -238,11 +241,12 @@ DisassembledLine format_one(word start, const RawInstr& r,
   int64_t ref_address = -1;
   byte oi = 0;  // operand cursor
 
+  const byte* const operands = &r.bytes[r.operand_offset];
   // Word operand `**` (little-endian). Only absolute jp/call targets are
   // recorded for recursive following.
   const size_t word_pos = text.find("**");
   if (word_pos != std::string::npos) {
-    const word value = static_cast<word>(r.operands[0] | (r.operands[1] << 8));
+    const word value = static_cast<word>(operands[0] | (operands[1] << 8));
     oi = 2;
     char buf[8];
     std::snprintf(buf, sizeof(buf), "$%04x", value);
@@ -255,7 +259,7 @@ DisassembledLine format_one(word start, const RawInstr& r,
 
   // Byte operands `*` (displacement and/or immediate), left to right.
   for (size_t p = text.find('*'); p != std::string::npos; p = text.find('*')) {
-    const byte value = r.operands[oi++];
+    const byte value = operands[oi++];
     char buf[8];
     std::snprintf(buf, sizeof(buf), "$%02x", value);
     text.replace(p, 1, buf);
