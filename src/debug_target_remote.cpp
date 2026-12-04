@@ -864,7 +864,7 @@ int DebugTarget::advance_refresh(kcpc::Client& client) {
   }
   refreshes_.fetch_add(1, std::memory_order_acq_rel);
   cv_.notify_all();
-  return -1;
+  return 0;  // the next turn says when the next refresh is due
 }
 
 void DebugTarget::refresh_failed_locked(const std::string& why,

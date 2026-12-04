@@ -98,6 +98,8 @@ def connect_devtools(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             frontend.ok('devtools')
             for window in ('registers', 'disassembly', 'memory_hex', 'stack'):
                 frontend.ok(f'devtools show {window}')
+            refused = frontend.ipc('devtools show breakpoints')
+            assert refused.startswith('ERR 409 not-on-the-wire'), refused
             # The windows, drawn on the render thread, ask the cache for the
             # core's registers themselves: no `remote dbg` read was made yet.
             deadline = time.monotonic() + WAIT_MS / 1000
@@ -121,6 +123,21 @@ def connect_devtools(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             core_ok(core, 'reg set IFF1 0')
             core_ok(core, 'reg set IFF2 0')
             core_ok(core, f'reg set PC 0x{PROGRAM_AT:04X}')
+
+            # The windows' own ranges are fetched, by the windows, with no
+            # `remote dbg mem` asking: the Disassembly around PC and the Stack
+            # from SP, covered by the cache they draw from.
+            deadline = time.monotonic() + WAIT_MS / 1000
+            while True:
+                wanted = frontend.ok('remote dbg wanted').split()[2:]
+                pc_ranges = [w for w in wanted if w.startswith('cpu:pc-16+')]
+                sp_ranges = [w for w in wanted if w.startswith('cpu:sp+0+64')]
+                if (pc_ranges and sp_ranges and
+                        all(w.endswith('=1') for w in pc_ranges + sp_ranges)):
+                    break
+                assert time.monotonic() < deadline, (
+                    f'the windows\' ranges were never covered: {wanted}')
+                time.sleep(0.01)
 
             core_regs = core_ok(core, 'regs')
             shown = frontend.ok('remote dbg regs')
@@ -172,6 +189,11 @@ def connect_devtools(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             after = core_ok(core, 'regs')
             assert regs_of(after)['A'] == '42', after
             assert frontend.ok('remote dbg regs') == after
+
+            # A register edit from the frontend (the window's commit).
+            frontend.ok('remote dbg reg set HL 0x1234')
+            assert regs_of(core_ok(core, 'regs'))['H'] == '12'
+            assert regs_of(core_ok(core, 'regs'))['L'] == '34'
 
             # 4. A byte poked from the frontend reads back on the core.
             frontend.ok(f'remote dbg poke 0x{PROGRAM_AT + 5:04X} 0xA5')

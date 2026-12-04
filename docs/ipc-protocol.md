@@ -113,13 +113,19 @@ answers only this:
 | `remote fullscreen [on\|off\|toggle]` | The window to fullscreen, back, or the other way (default); answers `OK fullscreen=0\|1` once the main loop applied it. The last frame is drawn again, connected or not |
 | `remote key <name>` | Presses and releases a host key (SDL key name, e.g. `F1`) in the window, through its own keymap and actions, as if typed. A test window (`KONCPC_TEST_WINDOW`) drops it like any host key |
 | `remote wait connected\|disconnected [ms]` | Waits for the link; `ERR 504 timeout <status>` |
-| `devtools [on\|off\|show\|hide] [name]` | As on a core. Only `registers`, `disassembly`, `memory_hex` and `stack` are drawn: their data comes over the wire (below) |
-| `remote dbg state` | `OK generation= regs=0\|1 step=0\|1 refreshes= breakpoint_stops=`: the DevTools cache |
+| `devtools [on\|off\|show\|hide] [name]` | As on a core. `show` of a window whose data is not on the wire (all but `registers`, `disassembly`, `memory_hex`, `stack`) is `ERR 409 not-on-the-wire` |
+| `remote dbg state` | `OK generation= regs=0\|1 step=0\|1 refreshes= breakpoint_stops= failures= age_ms= refresh_ms= requests= control=0\|1 [last_error=...] [why=...]`: the DevTools cache. `age_ms` since the last refresh landed (-1: none), `refresh_ms`/`requests` of the last refresh, `failures` in a row and the last one's reason, `why` this frontend may not step or edit |
+| `remote dbg wanted` | `OK count=N <view>:<anchor><offset>+<len>=<0\|1> ...`: the ranges the open windows asked for last frame (`cpu`/`ram`; `abs`, `pc`, `sp`) and whether the newest refresh holds each |
+| `remote dbg live on\|off` | As if every open window had its Live box ticked (for measuring) |
 | `remote dbg regs` | A refresh of the cache the Registers window draws, as the core's `regs` prints it |
-| `remote dbg mem <addr> <len> [ram]` | A refresh of those bytes (CPU view, or the RAM under the ROMs), as the core's `mem read` prints them |
-| `remote dbg disasm <addr> <count>` | `OK aaaa mnemonic\|aaaa mnemonic...`, disassembled from the cache as the Disassembly window does |
-| `remote dbg step [in\|over\|out]` | The step buttons' call, then waits for the step's `EVT_STOPPED`: `OK`, `ERR 409 <how it ended>` (refused, timed out, `another client controls the core`), `ERR 504 timeout` |
-| `remote dbg poke <addr> <byte>` | The Memory Hex byte edit (KCPC `MEM_WRITE`, space `CPU_RAM`), waited for: `OK` or `ERR 409 <why>` |
+| `remote dbg reg set <R> <V>` | The Registers window's edit (`AF BC DE HL IX IY SP PC AF' BC' DE' HL' I R`; Set PC here is `reg set PC <addr>`), waited for. `ERR 400 bad-reg`, `ERR 400 bad-args` (value over 16 bits, 8 for I and R), `ERR 409 <why>` (refused by the core) |
+| `remote dbg mem <addr> <len> [ram]` | A refresh of those bytes (CPU view, or the RAM under the ROMs), as the core's `mem read` prints them. `addr` ≤ &FFFF, 1 ≤ `len` ≤ 65536, else `ERR 400 bad-range` |
+| `remote dbg disasm <addr> <count>` | `OK aaaa mnemonic\|aaaa mnemonic...`, disassembled from the cache as the Disassembly window does; 1 ≤ `count` ≤ 256, else `ERR 400 bad-range` |
+| `remote dbg step [in\|over\|out]`, `remote dbg step to <addr>` | The step buttons' and Run to here's call, then waits for the step's `EVT_STOPPED`: `OK`, `ERR 409 busy` (a step under way), `ERR 409 <how it ended>` (refused, timed out, `another client controls the core`), `ERR 400 bad-args` (`to` without an address), `ERR 400 usage` (another mode) |
+| `remote dbg poke <addr> <byte>` | The Memory Hex byte edit (KCPC `MEM_WRITE`, space `CPU_RAM`), waited for: `OK`, `ERR 400 bad-args`, `ERR 409 <why>` |
+
+Every `remote dbg` command that waits for the core gives up after 8 s with
+`ERR 504 timeout`. Numbers take `0x`, `$`, `&` or `#` for hex.
 | `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
 | `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |
 | `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the window as drawn |
@@ -138,14 +144,26 @@ the wire (Breakpoints and Symbols: beads-3sp.7). The windows draw from a
 cache the frontend's session thread refreshes, so a window never waits for
 the core:
 
-- after every stop (`EVT_STOPPED`), reset and edit, and when a window shows
-  bytes the cache does not have yet (it scrolled or opened);
-- ten times a second while the core runs;
-- fifty times a second while a window with its **Live** box ticked is open.
+- after every stop (`EVT_STOPPED`), reset, change of control and edit, and
+  when a window shows bytes the cache does not have yet (it scrolled or
+  opened);
+- ten times a second while the core runs, once a second while it is paused
+  (another client, or the core's own text IPC, may change it without an
+  event);
+- fifty times a second, running or paused, while a window with its **Live**
+  box ticked is open.
 
-A refresh is one `REGS_GET`, one `MEM_INFO` and one `MEM_READ` per range the
-open windows show (visible rows only, neighbours merged). Nothing is fetched
-while no window shows anything. A breakpoint stop on the core opens DevTools,
+A refresh sends its requests together without waiting for each: `REGS_GET`,
+`MEM_INFO` and one `MEM_READ` per merged absolute range the open windows show
+(visible rows only), then, with the registers back, one `MEM_READ` per range
+anchored to PC or SP. The frontend goes on presenting frames meanwhile. The
+core's server answers one read of a connection per frame boundary while it
+runs, so a running refresh costs one frame period per request: while the
+core runs, the reads are merged into at most two per view and phase, and
+`MEM_INFO` is read every fifth refresh. One refresh is given up after 2 s;
+a failed refresh is retried with backoff, the windows show **STALE** with the
+reason, and an edit sent while a refresh is in flight drops that refresh.
+Nothing is fetched while no window shows anything. A breakpoint stop on the core opens DevTools,
 as a local one does. Edits (a register, a byte, Set PC) and steps are KCPC
 requests; while another client holds control they are disabled, and the
 reason shows on them. The instruction trace (Registers ▸ Trace) records on
