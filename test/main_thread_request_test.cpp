@@ -1,0 +1,114 @@
+// MainThreadRequest: the rendezvous `config apply` and `config save` use to
+// run work on the main thread and wait for it.
+
+#include "main_thread_request.h"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+namespace {
+
+using std::chrono::milliseconds;
+
+// Drains on a thread of its own until stopped, like the main loop's frames.
+class Drainer {
+ public:
+  Drainer(MainThreadRequest<int>& request, std::atomic<int>& runs, int result)
+      : thread_([&request, &runs, result, this] {
+          while (!stop_.load()) {
+            request.drain([&runs, result] {
+              ++runs;
+              return result;
+            });
+            std::this_thread::sleep_for(milliseconds(1));
+          }
+        }) {}
+  ~Drainer() {
+    stop_.store(true);
+    thread_.join();
+  }
+  Drainer(const Drainer&) = delete;
+  Drainer& operator=(const Drainer&) = delete;
+
+ private:
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
+TEST(MainThreadRequest, DrainWithoutRequestRunsNothing) {
+  MainThreadRequest<int> request;
+  int runs = 0;
+  EXPECT_FALSE(request.drain([&runs] { return ++runs; }));
+  EXPECT_EQ(runs, 0);
+}
+
+TEST(MainThreadRequest, DrainAnswersTheRequestWithItsResult) {
+  MainThreadRequest<int> request;
+  std::atomic<int> runs{0};
+  Drainer const drainer(request, runs, 42);
+  int out = 0;
+  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::Done);
+  EXPECT_EQ(out, 42);
+  EXPECT_EQ(runs.load(), 1);
+}
+
+TEST(MainThreadRequest, UnclaimedRequestIsWithdrawn) {
+  MainThreadRequest<int> request(milliseconds(20), milliseconds(20));
+  int out = 7;
+  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::NotDrained);
+  EXPECT_EQ(out, 7);
+  // The withdrawn request leaves nothing for a later drain to run.
+  int runs = 0;
+  EXPECT_FALSE(request.drain([&runs] { return ++runs; }));
+  EXPECT_EQ(runs, 0);
+}
+
+TEST(MainThreadRequest, ClaimedButSlowRunIsStillRunningThenAnswersNext) {
+  MainThreadRequest<int> request(milliseconds(50), milliseconds(20));
+  std::atomic<bool> release{false};
+  std::thread slow([&] {
+    // Wait for the request, then claim it and run long.
+    while (!request.drain([&release] {
+      while (!release.load()) std::this_thread::sleep_for(milliseconds(1));
+      return 1;
+    })) {
+      std::this_thread::sleep_for(milliseconds(1));
+    }
+  });
+  int out = 0;
+  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::StillRunning);
+  release.store(true);
+  slow.join();
+  // A newer request is not answered by the late result: it needs a run of
+  // its own.
+  std::atomic<int> runs{0};
+  Drainer const drainer(request, runs, 2);
+  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::Done);
+  EXPECT_EQ(out, 2);
+  EXPECT_EQ(runs.load(), 1);
+}
+
+TEST(MainThreadRequest, OneRunAnswersEveryWaitingRequest) {
+  MainThreadRequest<int> request;
+  int out_a = 0;
+  int out_b = 0;
+  std::thread a([&] { request.request_and_wait(out_a); });
+  std::thread b([&] { request.request_and_wait(out_b); });
+  // Let both requests land before the single drain.
+  std::this_thread::sleep_for(milliseconds(200));
+  int runs = 0;
+  EXPECT_TRUE(request.drain([&runs] {
+    ++runs;
+    return 5;
+  }));
+  a.join();
+  b.join();
+  EXPECT_EQ(runs, 1);
+  EXPECT_EQ(out_a, 5);
+  EXPECT_EQ(out_b, 5);
+}
+
+}  // namespace

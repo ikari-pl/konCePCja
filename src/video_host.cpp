@@ -214,6 +214,8 @@ std::mutex g_wss_mutex;
 }  // namespace
 namespace {
 std::string g_wss_pending_path;
+// Requests served, written or not: a waiter knows its file is complete.
+std::atomic<std::uint64_t> g_wss_taken{0};
 }  // namespace
 
 std::atomic<bool> g_repaint_pending{false};
@@ -426,8 +428,13 @@ void video_capture_if_pending() {
       LOG_INFO("Screenshot saved to " + wss_path);
     }
   }
+  g_wss_taken.fetch_add(1, std::memory_order_release);
 }
 }  // namespace
+
+std::uint64_t video_window_screenshots_taken() {
+  return g_wss_taken.load(std::memory_order_acquire);
+}
 
 void video_take_pending_window_screenshot() {
   // no-op: capture happens inside flip handlers via video_capture_if_pending

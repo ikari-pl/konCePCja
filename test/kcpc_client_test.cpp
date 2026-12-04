@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,6 +51,10 @@ using kcpc_fake::FakeWrites;
 // port its own server bound.
 constexpr int kTestBasePort = 47645;
 constexpr int kTestProbeCount = 40;
+// Ports no test and no server probe (the servers use kTestBasePort and the 80
+// above it; the silent peer 40 above that), where a connect is refused.
+constexpr int kRefusedBasePort = 47800;
+constexpr int kRefusedPortCount = 100;
 
 // A controller with a long call timeout: a test that holds a request on
 // purpose times the holding itself.
@@ -58,6 +63,32 @@ kcpc::ClientOptions controller_options() {
   options.role = kcpc::Role::kController;
   options.call_timeout_ms = 20000;
   return options;
+}
+
+// A port that nothing in the test suite listens on, for a connect that has to
+// be refused. A stopped server's port will not do: every test_runner probes
+// the same range, so another one can take the port the moment it is let go
+// and answer HELLO (beads-awvh). Nobody binds this range, and the test never
+// does either, so two test_runners cannot meet on it. Starts at a random
+// port, and skips one that something accepts on.
+int refused_port() {
+  net::startup();
+  static std::atomic<unsigned> next{std::random_device{}()};
+  int port = 0;
+  for (int i = 0; i < kRefusedPortCount && port == 0; ++i) {
+    int const candidate =
+        kRefusedBasePort +
+        static_cast<int>(next.fetch_add(1, std::memory_order_relaxed) %
+                         kRefusedPortCount);
+    net::Socket const s = net::connect_loopback(candidate, 500);
+    if (s == net::kInvalidSocket) {
+      port = candidate;
+    } else {
+      net::close_socket(s);
+    }
+  }
+  net::cleanup();
+  return port;
 }
 
 class KcpcClientTest : public ::testing::Test {
@@ -161,8 +192,8 @@ TEST_F(KcpcClientTest, HelloReportsTheServerItsCapsAndTheRole) {
 }
 
 TEST_F(KcpcClientTest, NoServerIsAClosedResult) {
-  int const port = server_.port();
-  server_.stop();
+  int const port = refused_port();
+  ASSERT_NE(port, 0) << "every port in the refused range accepts";
   kcpc::Client client;
   kcpc::Result result;
   EXPECT_FALSE(client.connect(port, kcpc::ClientOptions{}, result));
@@ -565,6 +596,80 @@ TEST_F(KcpcClientTest, AQuietControllerIsKeptAliveByPing) {
   EXPECT_EQ(quiet.controller(), 0U);
 }
 
+// beads-9kj2: events on a connection start after its HELLO. A change of
+// control the fan-out thread had not sent anywhere yet when a client joined
+// happened before it joined: its HELLO reply already says who has control,
+// and the event must not follow it and undo that. It once did: the client
+// that had just been granted control by HELLO read "control is free" next,
+// and is_controller() was false until the event of its own grant came.
+TEST_F(KcpcClientTest, AClientIsNotToldOfAControlChangeFromBeforeItsHello) {
+  // Holds the fan-out thread inside the EVT_MEDIA_CHANGED it is sending, so
+  // what is posted meanwhile waits in the ring: a slow fan-out, on purpose.
+  struct Gate {
+    std::mutex m;
+    std::condition_variable cv;
+    bool hold = true;
+    bool inside = false;
+    void open() {
+      {
+        std::scoped_lock const lock(m);
+        hold = false;
+      }
+      cv.notify_all();
+    }
+  };
+  auto gate = std::make_shared<Gate>();
+  start_with([gate](kcpc::ServerConfig& c) {
+    c.media_state = [gate, inner = c.media_state](std::uint8_t slot,
+                                                  kcpc::MediaNote& note) {
+      {
+        std::unique_lock lock(gate->m);
+        gate->inside = true;
+        gate->cv.notify_all();
+        gate->cv.wait(lock, [&] { return !gate->hold; });
+      }
+      if (inner) inner(slot, note);
+    };
+  });
+  // Whatever fails below, the fan-out thread is let go, or stop() waits on it.
+  struct Opener {
+    std::shared_ptr<Gate> gate;
+    ~Opener() { gate->open(); }
+  } const opener{gate};
+
+  auto first = join_with(controller_options());
+  ASSERT_TRUE(first->is_controller());
+
+  kcpc::Event media;
+  media.opcode = Opcode::kEvtMediaChanged;
+  server_.post(media);
+  {
+    std::unique_lock lock(gate->m);
+    ASSERT_TRUE(gate->cv.wait_for(lock, std::chrono::seconds(5),
+                                  [&] { return gate->inside; }));
+  }
+  // Posted while the fan-out thread is held: it waits behind the media event.
+  kcpc::ControlReply released;
+  ASSERT_TRUE(first->release_control(released).ok());
+
+  kcpc::Client quiet;
+  kcpc::Result result;
+  ASSERT_TRUE(quiet.connect(server_.port(), controller_options(), result));
+  ASSERT_TRUE(quiet.is_controller());
+
+  gate->open();
+  // The first event this client hears is the grant its own HELLO made, not
+  // the release before it.
+  kcpc::ClientEvent event;
+  ASSERT_TRUE(quiet.next_event(event, 5000));
+  EXPECT_EQ(event.event.opcode, Opcode::kEvtControlChanged);
+  EXPECT_EQ(event.event.controller, quiet.client_id());
+  EXPECT_EQ(event.event.previous, 0U);
+  EXPECT_EQ(event.event.reason, kcpc::kControlAcquired);
+  EXPECT_EQ(event.seq, 1U);
+  EXPECT_TRUE(quiet.is_controller());
+}
+
 // A refusal the server sends as ERROR (id 0) ends the HELLO with kClosed; the
 // server's status is in the result all the same, not just in close_status().
 TEST_F(KcpcClientTest, AClientBeyondTheLimitIsRefusedWithTooManyClients) {
@@ -598,8 +703,8 @@ TEST_F(KcpcClientTest, AHelloTheMachineRefusesCarriesTheMachinesStatus) {
 }
 
 TEST_F(KcpcClientTest, AFailedConnectIsTheReasonLaterCallsReport) {
-  int const port = server_.port();
-  server_.stop();
+  int const port = refused_port();
+  ASSERT_NE(port, 0) << "every port in the refused range accepts";
   kcpc::Client client;
   kcpc::Result result;
   ASSERT_FALSE(client.connect(port, kcpc::ClientOptions{}, result));

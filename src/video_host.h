@@ -123,5 +123,8 @@ void video_ring_shutdown();
 // Request a window screenshot (CPC display + ImGui overlay).
 // Sets path; capture happens on the next rendered frame.
 void video_request_window_screenshot(const std::string& path);
+// How many window screenshot requests have been served (the file written,
+// or the write failed): one more than before a request means it is done.
+std::uint64_t video_window_screenshots_taken();
 // Call from main loop after video_display() to capture pending screenshots.
 void video_take_pending_window_screenshot();

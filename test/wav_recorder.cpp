@@ -283,3 +283,46 @@ TEST_F(WavRecorderTest, DestructorStopsRecording) {
   ASSERT_GE(data.size(), 44u + 20u);
   EXPECT_EQ(read_u32(data, 40), 20u);  // data size
 }
+
+TEST_F(WavRecorderTest, CleanRecordingHasNoError) {
+  ASSERT_TRUE(recorder_.start(tmp_path("clean.wav"), 44100, 16, 2).empty());
+  uint8_t data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  recorder_.write_samples(data, sizeof(data));
+  recorder_.stop();
+  EXPECT_TRUE(recorder_.error().empty()) << recorder_.error();
+  EXPECT_FALSE(recorder_.has_error());
+}
+
+#ifdef __linux__
+// A file that cannot be written is reported by stop() (beads-vtww), not
+// swallowed: the header patch flushes into a full device.
+TEST_F(WavRecorderTest, WriteFailureIsReported) {
+  if (!fs::exists("/dev/full")) GTEST_SKIP() << "no /dev/full";
+  ASSERT_TRUE(recorder_.start("/dev/full", 44100, 16, 2).empty());
+  uint8_t data[64] = {};
+  recorder_.write_samples(data, sizeof(data));
+  recorder_.stop();
+  EXPECT_FALSE(recorder_.error().empty());
+}
+#endif
+
+// The RIFF sizes are 32-bit: a recording ends cleanly at the size limit with
+// a valid header, reported as truncated, not as an error (beads-vtww).
+TEST_F(WavRecorderTest, SizeLimitEndsTheFileCleanly) {
+  recorder_.set_size_limit(44 + 100);
+  ASSERT_TRUE(recorder_.start(tmp_path("limit.wav"), 44100, 16, 2).empty());
+  uint8_t data[60] = {};
+  recorder_.write_samples(data, sizeof(data));  // 60: fits
+  EXPECT_FALSE(recorder_.stopped_writing());
+  recorder_.write_samples(data, sizeof(data));  // 120: does not
+  EXPECT_TRUE(recorder_.stopped_writing());
+  recorder_.write_samples(data, 4);  // after the cut, nothing is written
+  EXPECT_EQ(recorder_.stop(), 60u);
+  EXPECT_TRUE(recorder_.truncated());
+  EXPECT_TRUE(recorder_.error().empty()) << recorder_.error();
+
+  auto file = read_file(tmp_path("limit.wav"));
+  ASSERT_EQ(file.size(), 44u + 60u);
+  EXPECT_EQ(read_u32(file, 4), 36u + 60u);  // RIFF size
+  EXPECT_EQ(read_u32(file, 40), 60u);       // data size
+}

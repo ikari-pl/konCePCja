@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#include "connect_mode.h"
 #include "host_chords.h"
 #include "imgui_state.h"  // FileDialogAction
 #include "keyboard.h"
@@ -143,6 +144,18 @@ static NSString* const kKoncpcActionItem = @"koncpc.action-item";
     [item setState:on ? NSControlStateValueOn : NSControlStateValueOff];
   }
 #endif
+  // A --connect frontend builds no machine: greyed out is everything but the
+  // host's own actions and About (connect_mode.h).
+  if (koncpc_connect_mode()) {
+    if (act == @selector(menuAction:)) {
+      return koncpc_action_available(static_cast<int>([item tag])) ? YES : NO;
+    }
+#ifdef KONCPC_MODERN_UI
+    if (act == @selector(bridgeAction:)) {
+      return bridge_kind([item tag]) == BK_ABOUT ? YES : NO;
+    }
+#endif
+  }
   return YES;
 }
 @end

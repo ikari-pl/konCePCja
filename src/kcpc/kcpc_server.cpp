@@ -118,7 +118,10 @@ class Server::Connection {
   // `media` is what an EVT_MEDIA_CHANGED says besides its slot.
   void deliver(const Event& event, const MediaNote& media) {
     std::uint32_t const id = event_client_id_.load(std::memory_order_acquire);
-    if (id == 0 || !wanted(event, id)) return;
+    // Events start after HELLO: one posted before it began happened before
+    // this client joined, and what it says is in the HELLO reply already,
+    // or was undone since (beads-9kj2).
+    if (id == 0 || event.posted < joined_at_ || !wanted(event, id)) return;
     {
       std::scoped_lock const lock(queue_mutex_);
       if (closing_) return;
@@ -1682,6 +1685,11 @@ class Server::Connection {
                     "max_frame below " + std::to_string(kMinClientMaxFrame));
       return;
     }
+    // The client's events are those posted from here on: the ring may still
+    // hold older ones the fan-out thread has not sent to anyone yet, and a
+    // change of control among them would follow this reply and contradict
+    // it. Read by the fan-out thread only once event_client_id_ is set.
+    joined_at_ = owner_.ring_.posted();
     HelloReply reply;
     Status const machine = read_machine(reply.machine);
     if (machine != Status::kOk) {
@@ -1917,6 +1925,9 @@ class Server::Connection {
   std::atomic<std::uint32_t> event_client_id_{0};
   std::atomic<std::uint32_t> classes_{0};
   std::atomic<std::uint32_t> frame_interval_{0};
+  // The ring's post count when HELLO began: an event posted earlier is not
+  // this client's. Written by the reader before event_client_id_.
+  std::uint64_t joined_at_ = 0;
   // Under queue_mutex_.
   std::uint32_t next_event_id_ = 1;
   std::uint64_t dropped_ = 0;       // events not queued since the last OVERRUN

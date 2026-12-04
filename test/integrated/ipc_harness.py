@@ -474,6 +474,77 @@ def test_memory_rw():
             return False
 
 
+def test_ram_fill_at_power_on_and_rebuild_not_reset():
+    """system.ram_fill fills RAM at power-on and at a machine rebuild only.
+
+    A reset keeps RAM, as on hardware (and as the memory Device and the
+    Silicon Disc docs say). Expansion page 4 is RAM the 6128 firmware never
+    touches at boot, so it shows the fill; a small program then pages it in
+    and writes &55 to its first byte. After `reset` that byte must still be
+    &55; after a rebuild (`config apply` of a RAM size change) it is the fill
+    again.
+    """
+    print("Running ram_fill power-on / reset / rebuild test...")
+
+    # LD BC,&7F00 : LD A,&C4 : OUT (C),A  (bank 4 at &4000)
+    # LD A,&55 : LD (&4000),A : LD A,&C0 : OUT (C),A : JR $
+    prog = '01007F3EC4ED793E553200403EC0ED7918FE'
+
+    def page4(ipc):
+        ok, resp = ipc.send_command('mem read 0x0000 4 --bank=4')
+        return resp.replace('OK', '').strip().upper() if ok else None
+
+    def run_frames(ipc, n=100):
+        ipc.run()
+        ipc.send_command(f'wait vbl {n} 10000')
+        ipc.pause()
+
+    with EmulatorRunner() as emu:
+        if not emu.start('--headless', '-O', 'system.model=2',
+                         '-O', 'system.ram_size=128',
+                         '-O', 'system.ram_fill=0xAA'):
+            print("FAIL: Could not start emulator")
+            return False
+        ipc = emu.ipc
+        run_frames(ipc)
+        if page4(ipc) != 'AAAAAAAA':
+            print(f"FAIL: power-on fill missing in page 4: {page4(ipc)!r}")
+            return False
+
+        for cmd in (f'mem write 0x8000 {prog}', 'reg set PC 0x8000',
+                    'step 6'):
+            ok, resp = ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd}: {resp}")
+                return False
+        if page4(ipc) != '55AAAAAA':
+            print(f"FAIL: the program's write missing: {page4(ipc)!r}")
+            return False
+
+        ok, resp = ipc.send_command('reset')
+        if not ok:
+            print(f"FAIL: reset: {resp}")
+            return False
+        run_frames(ipc)
+        if page4(ipc) != '55AAAAAA':
+            print(f"FAIL: a reset changed RAM (it must keep it): "
+                  f"{page4(ipc)!r}")
+            return False
+
+        for cmd in ('config set ram_size 576', 'config apply'):
+            ok, resp = ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd}: {resp}")
+                return False
+        run_frames(ipc)
+        if page4(ipc) != 'AAAAAAAA':
+            print(f"FAIL: a rebuild did not refill RAM: {page4(ipc)!r}")
+            return False
+
+    print("PASS: ram_fill at power-on and rebuild, a reset keeps RAM")
+    return True
+
+
 def test_mem_ram_view_under_rom_overlay():
     """beads-wxy6: --view=ram must see RAM under a paged-in lower ROM.
 
@@ -1497,6 +1568,74 @@ def test_wait_pc_aborts_on_shutdown():
         return True
 
 
+def test_inject_waits_for_firmware_under_jumpblock_lookalike_fill():
+    """A ram_fill of &C3 or &CF looks like a jumpblock entry at &BD16 from
+    power-on; -i must still wait until the firmware has really built it.
+    The program is the KM READ CHAR loop of test_inject_launches_like_run: it
+    only sees a key if it was launched through the initialised firmware."""
+    print("Running inject under a C3/CF ram_fill test...")
+    program = bytes([0xCD, 0x09, 0xBB, 0x30, 0xFB, 0x32, 0x00, 0x61, 0x18, 0xF6])
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        f.write(program)
+        bin_path = f.name
+    try:
+        for fill in ('0xC3', '0xCF'):
+            with EmulatorRunner() as emu:
+                if not emu.start('--headless', '-i', bin_path, '-o', '0x6000',
+                                 '-O', f'system.ram_fill={fill}'):
+                    print("FAIL: Could not start emulator")
+                    return False
+                ipc = emu.ipc
+                ipc.timeout = 20.0
+                ok, resp = ipc.send_command('wait pc 0x6000 15000')
+                if not ok:
+                    print(f"FAIL: fill {fill}: program never reached &6000: "
+                          f"{resp}")
+                    return False
+                ipc.send_command('step frame 50')
+                ipc.run()
+                ipc.send_command('input key a')
+                ok, resp = ipc.send_command('wait mem 0x6100 0x61 5000')
+                if not ok:
+                    print(f"FAIL: fill {fill}: launched before the firmware "
+                          f"was up: {resp}")
+                    return False
+        print("PASS: -i waits for the real jumpblock under a C3/CF fill")
+        return True
+    finally:
+        os.unlink(bin_path)
+
+
+def test_inject_enters_directly_without_firmware_under_jumpblock_fill():
+    """With no firmware (a prepared test ROM) and a ram_fill of &C3, the bare
+    opcode at &BD16 looks like a jumpblock entry. -i must still enter the
+    program directly once the grace period passes, not launch through &BD16."""
+    print("Running inject direct entry under a C3 fill without firmware...")
+    program = bytes([0x18, 0xFE])  # JR $
+    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
+        f.write(program)
+        bin_path = f.name
+    romdir = make_test_rom()
+    try:
+        with EmulatorRunner() as emu:
+            if not emu.start('--headless', '-i', bin_path, '-o', '0x6000',
+                             '-O', f'rom.rom_path={romdir}',
+                             '-O', 'system.model=2',
+                             '-O', 'system.ram_fill=0xC3'):
+                print("FAIL: Could not start emulator")
+                return False
+            emu.ipc.timeout = 30.0
+            ok, resp = emu.ipc.send_command('wait pc 0x6000 20000')
+            if not ok:
+                print(f"FAIL: program not entered directly: {resp}")
+                return False
+        print("PASS: -i enters directly when no firmware is present")
+        return True
+    finally:
+        os.unlink(bin_path)
+        shutil.rmtree(romdir, ignore_errors=True)
+
+
 def test_inject_launches_like_run():
     """-i/--inject must hand the program to the firmware the way RUN" does.
 
@@ -1948,6 +2087,589 @@ def test_step_in_accuracy():
 
         print(f"  PC advanced one NOP at a time across {STEPS} steps")
         print("PASS: Step-in accuracy test")
+        return True
+
+
+def _cfg_value(content, key):
+    """The value of the first `key=` line in an INI text, or None."""
+    m = re.search(rf'^{re.escape(key)}=(.*)$', content, re.MULTILINE)
+    return m.group(1).strip() if m else None
+
+
+def test_config_save_ipc():
+    """config save writes live settings, keeps intent, names its errors.
+
+    The runner pins a throwaway copy of koncepcja.cfg.example (model=2,
+    ram_size=128, scr_window=1) as the session config. Before saving:
+    `config set ram_size 512` changes a live value the save must write;
+    `config set model 1` stays staged (no apply) and must NOT be written;
+    `config set fullscreen 1` (GUI loop only — the -H loop has no window)
+    flips the live scr_window to 0, while the save must keep the captured
+    intent scr_window=1. A read-only file must give ERR 403
+    config-not-writable (skipped as root, which bypasses permission bits).
+    Works the same under the -H loop, where nothing else saves the config.
+    """
+    print("Running IPC config save test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        ok, resp = emu.ipc.send_command('config get file')
+        if not ok:
+            print(f"FAIL: config get file: {resp!r}")
+            return False
+        cfg_path = resp.removeprefix('OK ').strip()
+        if not cfg_path or not os.path.exists(cfg_path):
+            print(f"FAIL: session config file not found: {cfg_path!r}")
+            return False
+        with open(cfg_path, 'r', encoding='utf-8', errors='replace') as f:
+            original = f.read()
+        if (_cfg_value(original, 'scr_window') != '1'
+                or _cfg_value(original, 'model') != '2'
+                or _cfg_value(original, 'ram_size') != '128'):
+            print("FAIL: koncepcja.cfg.example no longer holds the values "
+                  "this test assumes (scr_window=1 model=2 ram_size=128)")
+            return False
+
+        for cmd in ('config set ram_size 512', 'config set model 1'):
+            ok, resp = emu.ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd}: {resp!r}")
+                return False
+        threaded = emu.ipc.is_threaded()
+        if threaded:
+            ok, resp = emu.ipc.send_command('config set fullscreen 1')
+            if not ok:
+                print(f"FAIL: config set fullscreen 1: {resp!r}")
+                return False
+            # Applied on the next frame: wait until the drain took it.
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                ok, resp = emu.ipc.send_command('config get fullscreen')
+                if ok and 'pending' not in resp:
+                    break
+                time.sleep(0.05)
+            else:
+                print(f"FAIL: fullscreen request never drained: {resp!r}")
+                return False
+        else:
+            ok, resp = emu.ipc.send_command('config set fullscreen 1')
+            if ok or 'no-window' not in resp:
+                print(f"FAIL: -H loop should have no window: {resp!r}")
+                return False
+
+        # Set an old mtime so a rewrite is visible even on filesystems with
+        # coarse timestamps.
+        os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
+        ok, resp = emu.ipc.send_command('config save')
+        if not ok or resp.strip() != f'OK saved to {cfg_path}':
+            print(f"FAIL: config save: {resp!r} (expected OK saved to {cfg_path})")
+            return False
+        if os.path.getmtime(cfg_path) == 1_000_000_000:
+            print(f"FAIL: config save did not rewrite {cfg_path!r}")
+            return False
+        with open(cfg_path, 'r', encoding='utf-8', errors='replace') as f:
+            content = f.read()
+        if _cfg_value(content, 'ram_size') != '512':
+            print(f"FAIL: live ram_size not saved: "
+                  f"{_cfg_value(content, 'ram_size')!r}")
+            return False
+        if _cfg_value(content, 'model') != '2':
+            print(f"FAIL: staged (unapplied) model was saved: "
+                  f"{_cfg_value(content, 'model')!r}")
+            return False
+        if _cfg_value(content, 'scr_window') != '1':
+            print(f"FAIL: scr_window must keep the captured intent (1), got "
+                  f"{_cfg_value(content, 'scr_window')!r}")
+            return False
+
+        # Paused: the GUI loop drains from render_one_frame()'s paused branch
+        # (no frame signal to wait for), the -H loop from its idle turn.
+        if not emu.ipc.pause():
+            print("FAIL: could not pause")
+            return False
+        os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
+        ok, resp = emu.ipc.send_command('config save')
+        if not ok or resp.strip() != f'OK saved to {cfg_path}':
+            print(f"FAIL: config save while paused: {resp!r}")
+            return False
+        if os.path.getmtime(cfg_path) == 1_000_000_000:
+            print("FAIL: config save while paused did not rewrite the file")
+            return False
+        if not emu.ipc.run():
+            print("FAIL: could not resume")
+            return False
+
+        # Root bypasses file permission bits, so the read-only leg is
+        # meaningless there (geteuid does not exist on Windows).
+        running_as_root = hasattr(os, 'geteuid') and os.geteuid() == 0
+        if running_as_root:
+            print("  note: running as root, skipping the read-only negative leg")
+        else:
+            os.chmod(cfg_path, 0o444)
+            try:
+                ok, resp = emu.ipc.send_command('config save')
+                if ok or resp.strip() != f'ERR 403 config-not-writable {cfg_path}':
+                    print(f"FAIL: read-only config should be ERR 403: {resp!r}")
+                    return False
+            finally:
+                os.chmod(cfg_path, 0o644)
+
+        print("PASS: IPC config save")
+        return True
+
+
+def test_config_save_creates_new_file():
+    """config save recreates a config file deleted mid-session; ERR 403 when
+    its directory is read-only.
+
+    The session's config file can vanish under it (the user deletes it, a
+    sync tool moves it): the save must then create it again, so the
+    pre-flight checks the directory, not the missing file. The same case in
+    a read-only directory must refuse with ERR 403 config-not-writable,
+    naming the file. (ERR 404 no-config-file, a session that found no config
+    file anywhere, depends on the host's profile and the binary's directory,
+    so test/ipc_config_save_test.cpp covers it.)
+    """
+    print("Running IPC config save (new file) test...")
+    example = PROJECT_ROOT / 'koncepcja.cfg.example'
+    running_as_root = hasattr(os, 'geteuid') and os.geteuid() == 0
+    # chmod cannot make a directory read-only on Windows (it only sets the
+    # DOS attribute, which NTFS ignores for directories), and root writes
+    # through it on POSIX: either way the read-only leg cannot be set up.
+    skip_read_only = running_as_root or os.name == 'nt'
+    tmpdir = tempfile.mkdtemp(prefix='koncpc-cfgsave-')
+    try:
+        for leg in ('writable', 'read-only'):
+            if leg == 'read-only' and skip_read_only:
+                print("  note: chmod cannot make a directory read-only "
+                      "here, skipping the read-only directory leg")
+                continue
+            legdir = os.path.join(tmpdir, leg)
+            os.mkdir(legdir)
+            cfg_path = os.path.join(legdir, 'k.cfg')
+            shutil.copyfile(example, cfg_path)
+            try:
+                with EmulatorRunner() as emu:
+                    if not emu.start('-c', cfg_path):
+                        print(f"FAIL: Could not start emulator ({leg})")
+                        return False
+                    ok, resp = emu.ipc.send_command('config get file')
+                    path = resp.removeprefix('OK ').strip()
+                    if (not ok or os.path.realpath(path)
+                            != os.path.realpath(cfg_path)):
+                        print(f"FAIL: config get file should name {cfg_path}: "
+                              f"{resp!r}")
+                        return False
+                    os.remove(cfg_path)
+                    if leg == 'read-only':
+                        os.chmod(legdir, 0o555)
+                    ok, resp = emu.ipc.send_command('config save')
+                    if leg == 'writable':
+                        if not ok or resp.strip() != f'OK saved to {path}':
+                            print(f"FAIL: config save of a missing file: {resp!r}")
+                            return False
+                        if not os.path.isfile(cfg_path):
+                            print(f"FAIL: config save did not create {cfg_path}")
+                            return False
+                    else:
+                        if ok or resp.strip() != f'ERR 403 config-not-writable {path}':
+                            print(f"FAIL: missing file in a read-only directory "
+                                  f"should be ERR 403: {resp!r}")
+                            return False
+                        if os.path.exists(cfg_path):
+                            print(f"FAIL: {cfg_path} appeared in a read-only "
+                                  f"directory")
+                            return False
+            finally:
+                os.chmod(legdir, 0o755)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    print("PASS: IPC config save (new file)")
+    return True
+
+
+def test_config_save_apply_refused_from_event():
+    """`config save` / `config apply` / `profile load` as events refuse at once.
+
+    An event command runs on the frame runner, mid-frame, and all three
+    commands wait for the main loop's drain (`profile load` when the model
+    or RAM changes), which that frame holds up: before the
+    guard each fire froze the machine for the 10 s wait and then gave
+    ERR 504. Now each is refused with ERR 409 not-from-event (logged to
+    stderr, since nobody reads an event's reply), the machine keeps running
+    and the config file is not touched.
+    """
+    print("Running config save/apply event refusal test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        ok, resp = emu.ipc.send_command('config get file')
+        cfg_path = resp.removeprefix('OK ').strip()
+        if not ok or not os.path.exists(cfg_path):
+            print(f"FAIL: config get file: {resp!r}")
+            return False
+        os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
+        for command in ('event once vbl=1 config save',
+                        'event once vbl=2 config apply',
+                        'event once vbl=3 profile load no-such-profile'):
+            ok, resp = emu.ipc.send_command(command)
+            if not ok:
+                print(f"FAIL: {command!r}: {resp!r}")
+                return False
+        # Longer than the 10 s drain wait, so a regression reports a slow
+        # wait rather than a client timeout.
+        emu.ipc.timeout = 20.0
+        start = time.monotonic()
+        ok, resp = emu.ipc.send_command('wait vbl 10 15000')
+        elapsed = time.monotonic() - start
+        if not ok:
+            print(f"FAIL: the machine froze behind an event command: {resp!r}")
+            return False
+        if elapsed > 4.0:
+            print(f"FAIL: 10 frames took {elapsed:.1f}s (event command blocked)")
+            return False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            refused = [line for line in list(emu._stderr_lines)
+                       if 'refused: ERR 409 not-from-event' in line]
+            if len(refused) >= 3:
+                break
+            time.sleep(0.05)
+        if (not any("'config save'" in line for line in refused)
+                or not any("'config apply'" in line for line in refused)
+                or not any("'profile load no-such-profile'" in line
+                           for line in refused)):
+            print(f"FAIL: expected all three event commands refused, got {refused!r}")
+            return False
+        if os.path.getmtime(cfg_path) != 1_000_000_000:
+            print("FAIL: a refused event `config save` still wrote the file")
+            return False
+        ok, listing = emu.ipc.send_command('event list')
+        if not ok or 'count=0' not in listing:
+            print(f"FAIL: one-shot events should be gone: {listing!r}")
+            return False
+    print("PASS: config save/apply event refusal")
+    return True
+
+
+def test_plotter_export_reason():
+    """plotter export failure carries the OS reason in the ERR line.
+
+    A path in a nonexistent directory must fail with ERR 500 export-failed
+    plus the strerror text, not a bare ERR; a writable path must still
+    export. The success file is removed afterwards.
+    """
+    print("Running plotter export reason test...")
+    tmp_svg = 'plotter_export_test_tmp.svg'
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        emu.ipc.pause()
+        try:
+            ok, resp = emu.ipc.send_command('plotter export no_such_dir_xyz/out.svg')
+            # Stable token first, then a non-empty reason; never match the
+            # locale-dependent strerror text itself.
+            tail = resp.split('export-failed', 1)[1].split() if 'export-failed' in resp else []
+            if ok or 'ERR 500' not in resp or len(tail) < 2 or tail[0] != 'cannot-open':
+                print(f"FAIL: failure did not carry the reason: {resp!r}")
+                return False
+            ok, resp = emu.ipc.send_command(f'plotter export {tmp_svg}')
+            if not ok:
+                print(f"FAIL: success case failed: {resp!r}")
+                return False
+            if not os.path.exists(tmp_svg):
+                print(f"FAIL: {tmp_svg} not written (cwd={os.getcwd()})")
+                return False
+        finally:
+            if os.path.exists(tmp_svg):
+                os.remove(tmp_svg)
+        print("PASS: plotter export reason")
+        return True
+
+
+def _send_trace(ipc: 'KoncepcjaIPC', cmd: str) -> Tuple[bool, str]:
+    """send_command for a `trace <n>` whose reply may exceed one recv():
+    reads until the header's count of lines has arrived."""
+    try:
+        with socket.create_connection((ipc.host, ipc.port),
+                                      timeout=ipc.timeout) as sock:
+            sock.sendall((cmd + '\n').encode())
+            buf = b''
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                text = buf.decode(errors='replace')
+                if not text.startswith('OK count='):
+                    if text.endswith('\n'):
+                        break
+                    continue
+                m = re.match(r'OK count=(\d+)', text)
+                if m and text.count('\n') >= int(m.group(1)) + 1:
+                    break
+        resp = buf.decode(errors='replace').strip()
+        return resp.startswith('OK'), resp
+    except (OSError, socket.timeout) as e:
+        return False, str(e)
+
+
+def _trace_lines(resp: str) -> List[str]:
+    """The per-instruction lines of a `trace <n>` reply (header dropped)."""
+    return [l for l in resp.splitlines() if l.strip()][1:]
+
+
+def test_trace_step():
+    """trace <n>: pause, step N instructions, one dump line per instruction.
+
+    Three planted runs, all with interrupts off except the last:
+    1. DI; LD A,$11; LD HL,$1234; PUSH DE; POP BC; NOP at 0x6000 — the
+       address/bytes/mnemonic columns, post-step registers, the SP delta on
+       PUSH (-2) and POP (+2), PC advanced exactly, machine left stopped.
+    2. A banking walk at 0x8000 (slot 2 is page 2 in every config it uses):
+       both ROMs on, lower off, both off, then RAM configs C0/C1/C3..C7, then
+       upper ROM 0 and ROM 7 — the label of every slot after each OUT.
+    3. EI; JR $ — an interrupt taken mid-trace prints <INT IM1>, not JR.
+    Plus the argument checks (count parsing, extra args, keywords).
+    """
+    print("Running trace <n> step-trace test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start('-O', 'system.model=2', '-O', 'system.ram_size=128'):
+            print("FAIL: Could not start emulator")
+            return False
+        emu.ipc.pause()
+        ok, resp = emu.ipc.send_command('mem write 0x6000 F33E11213412D5C100')
+        if not ok:
+            print(f"FAIL: could not plant code: {resp}")
+            return False
+        if not emu.ipc.send_command('reg set PC 0x6000')[0]:
+            print("FAIL: could not set PC")
+            return False
+        if not emu.ipc.send_command('reg set IFF1 0')[0]:
+            print("FAIL: could not clear IFF1")
+            return False
+
+        ok, resp = _send_trace(emu.ipc, 'trace 6')
+        if not ok or not resp.startswith('OK count=6\n'):
+            print(f"FAIL: trace 6 replied {resp!r}")
+            return False
+        lines = _trace_lines(resp)
+        if len(lines) != 6:
+            print(f"FAIL: expected 6 trace lines, got {len(lines)}: {resp!r}")
+            return False
+        want = [
+            r'^\s*6000:\s+F3\s+di\s+SP=',
+            r'^\s*6001:\s+3E 11\s+ld a,\$11\s+SP=[0-9A-F]{4} A=11 ',
+            r'^\s*6003:\s+21 34 12\s+ld hl,\$1234\s+SP=.* HL=1234 ',
+            r'^\s*6006:\s+D5\s+push de\s+SP=[0-9A-F]{4} \(-2\) ',
+            r'^\s*6007:\s+C1\s+pop bc\s+SP=[0-9A-F]{4} \(\+2\) ',
+            r'^\s*6008:\s+00\s+nop\s+SP=[0-9A-F]{4} A=',
+        ]
+        for i, pat in enumerate(want):
+            if not re.search(pat, lines[i], re.IGNORECASE):
+                print(f"FAIL: line {i} does not match {pat!r}: {lines[i]!r}")
+                return False
+        # POP BC took back what PUSH DE stored.
+        de = re.search(r'DE=([0-9A-F]{4})', lines[3]).group(1)
+        if f'BC={de}' not in lines[4]:
+            print(f"FAIL: POP BC did not restore DE={de}: {lines[4]!r}")
+            return False
+        bank_re = r'banks\[(ROMlo|RAM\d),RAM\d,RAM2,(ROMup|ROM\d+|RAM\d)\]$'
+        if not all(re.search(bank_re, l) for l in lines):
+            print(f"FAIL: bank map malformed: {resp!r}")
+            return False
+
+        ok_r, cur_pc = emu.ipc.get_reg('PC')
+        if not ok_r or cur_pc != 0x6009:  # 1 + 2 + 3 + 1 + 1 + 1
+            print(f"FAIL: PC after trace 6 is 0x{cur_pc:04X}, want 0x6009")
+            return False
+        # pause is idempotent (OK whether or not already stopped), so assert
+        # the stopped state itself via status.
+        ok_s, resp_s = emu.ipc.send_command('status')
+        if not ok_s or 'paused=1' not in resp_s:
+            print(f"FAIL: machine not stopped after trace: {resp_s!r}")
+            return False
+
+        # Argument checks. A count needs a digit, sign or $/#/& first, so a
+        # keyword made of hex letters is never a count; extra args are
+        # refused, as are out-of-range counts. None of these may step.
+        for bad, why in (('trace 0', 'bad-count'),
+                         ('trace -1', 'bad-count'),
+                         ('trace 65537', 'too-many'),
+                         ('trace zz', 'bad-trace-cmd'),
+                         ('trace add', 'bad-trace-cmd'),
+                         ('trace abc', 'bad-trace-cmd'),
+                         ('trace 5 junk', 'usage')):
+            ok_b, resp_b = emu.ipc.send_command(bad)
+            if ok_b or 'ERR 400' not in resp_b or why not in resp_b:
+                print(f"FAIL: {bad!r} should be ERR 400 {why}: {resp_b!r}")
+                return False
+        ok_r, cur_pc = emu.ipc.get_reg('PC')
+        if not ok_r or cur_pc != 0x6009:
+            print(f"FAIL: a refused trace moved PC to 0x{cur_pc:04X}")
+            return False
+        for good in ('trace 0x2', 'trace $2', 'trace &2', 'trace #2'):
+            ok_h, resp_h = _send_trace(emu.ipc, good)
+            if not ok_h or not resp_h.startswith('OK count=2\n') \
+                    or len(_trace_lines(resp_h)) != 2:
+                print(f"FAIL: {good!r} should trace 2 instructions: {resp_h!r}")
+                return False
+
+        # Banking walk. Each step: (bytes, banks expected AFTER it, or None).
+        def out(port_hi, value, banks):
+            return [(f'06{port_hi:02X}', None), (f'3E{value:02X}', None),
+                    ('ED79', banks)]
+        prog = [('01007F', None)]  # LD BC,&7F00
+        prog += out(0x7F, 0x80, None)  # both ROMs on: upper ROM unknown yet
+        prog += out(0xDF, 0x00, 'ROMlo,RAM1,RAM2,ROMup')  # upper ROM 0
+        prog += out(0x7F, 0x84, 'RAM0,RAM1,RAM2,ROMup')   # lower ROM off
+        prog += out(0x7F, 0x8C, 'RAM0,RAM1,RAM2,RAM3')    # upper ROM off too
+        pal = {0: (0, 1, 2, 3), 1: (0, 1, 2, 7), 3: (0, 3, 2, 7),
+               4: (0, 4, 2, 3), 5: (0, 5, 2, 3), 6: (0, 6, 2, 3),
+               7: (0, 7, 2, 3)}
+        for cfg, pages in pal.items():
+            prog += out(0x7F, 0xC0 | cfg, ','.join(f'RAM{p}' for p in pages))
+        prog += out(0x7F, 0xC0, 'RAM0,RAM1,RAM2,RAM3')
+        prog += out(0x7F, 0x80, 'ROMlo,RAM1,RAM2,ROMup')  # both back on
+        prog += out(0xDF, 0x07, 'ROMlo,RAM1,RAM2,ROM7')   # AMSDOS
+        prog += out(0xDF, 0x00, 'ROMlo,RAM1,RAM2,ROMup')
+        code = ''.join(b for b, _ in prog)
+        ok, resp = emu.ipc.send_command(f'mem write 0x8000 {code}')
+        if not ok:
+            print(f"FAIL: plant banking walk: {resp!r}")
+            return False
+        if not emu.ipc.send_command('reg set PC 0x8000')[0]:
+            print("FAIL: set PC 0x8000")
+            return False
+        ok, resp = _send_trace(emu.ipc, f'trace {len(prog)}')
+        lines = _trace_lines(resp)
+        if not ok or len(lines) != len(prog):
+            print(f"FAIL: trace {len(prog)} (banking walk): {resp!r}")
+            return False
+        for i, (_, banks) in enumerate(prog):
+            if banks is not None and not lines[i].endswith(f'banks[{banks}]'):
+                print(f"FAIL: step {i} want banks[{banks}]: {lines[i]!r}")
+                return False
+
+        # An interrupt taken mid-trace is its own line, not the JR it
+        # pre-empted; the line after it is the IM1 handler at &0038.
+        ok, resp = emu.ipc.send_command('mem write 0x6000 FB18FE')
+        if not ok or not emu.ipc.send_command('reg set PC 0x6000')[0]:
+            print(f"FAIL: plant EI; JR $: {resp!r}")
+            return False
+        ok, resp = _send_trace(emu.ipc, 'trace 3000')
+        lines = _trace_lines(resp)
+        if not ok or not resp.startswith('OK count=3000\n') or len(lines) != 3000:
+            print(f"FAIL: trace 3000 (interrupt): {resp[:200]!r}")
+            return False
+        hits = [i for i, l in enumerate(lines) if '<INT IM1>' in l]
+        if not hits:
+            print("FAIL: no <INT IM1> line in 3000 steps of EI; JR $")
+            return False
+        i = hits[0]
+        if not re.match(r'^\s*600[01]:\s+<INT IM1>\s+SP=[0-9A-F]{4} \(-2\) ',
+                        lines[i]) or not re.match(r'^\s*0038:', lines[i + 1]):
+            print(f"FAIL: interrupt line pair: {lines[i]!r} / {lines[i + 1]!r}")
+            return False
+        # Before it: the EI, then nothing but the JR $ loop.
+        loop = [re.match(r'^\s*6001:\s+18 FE\s+jr ', l, re.IGNORECASE)
+                for l in lines[1:i]]
+        if not re.match(r'^\s*6000:\s+FB\s+ei\s', lines[0], re.IGNORECASE) \
+                or not all(loop):
+            print(f"FAIL: EI; JR $ lines before the interrupt: {lines[:3]!r}")
+            return False
+
+        print("PASS: trace <n> step-trace")
+        return True
+
+
+def test_telnet_reset_clears_buffer():
+    """A CPC reset must drop the telnet console's buffered output (beads-dr4).
+
+    With no client connected, CPC output accumulates in the console's ring
+    buffer and is flushed to whoever connects next. So: produce BEFOREMARK
+    with no client, reset, produce AFTERMARK, then connect — the client must
+    see AFTERMARK and must NOT see the pre-reset BEFOREMARK.
+    """
+    print("Running telnet reset-clears-buffer test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        port = emu.await_logged_port('Telnet console', timeout=10.0)
+        if port is None:
+            print("  SKIP: emulator logged no telnet port")
+            return True
+        emu.ipc.timeout = 30.0  # wait vbl blocks the server for the frame run
+
+        # Let the boot finish (its banner lands in the ring), then produce
+        # pre-reset output with NO telnet client connected.
+        if not emu.ipc.wait_vbl(300, timeout_ms=25000):
+            print("FAIL: wait_vbl at boot")
+            return False
+        ok, resp = emu.ipc.send_command('autotype print "BEFOREMARK"~RETURN~')
+        if not ok:
+            print(f"FAIL: autotype BEFOREMARK enqueue: {resp!r}")
+            return False
+        if not emu.ipc.wait_vbl(200, timeout_ms=25000):
+            print("FAIL: wait_vbl before reset")
+            return False
+        # Prove the BEFOREMARK keys were actually consumed before the reset,
+        # so a missing mark can never pass as a cleared buffer.
+        ok, resp = emu.ipc.send_command('autotype status')
+        if not ok or 'idle' not in resp:
+            print(f"FAIL: autotype queue not drained before reset: {resp!r}")
+            return False
+
+        ok, resp = emu.ipc.send_command('reset')
+        if not ok:
+            print(f"FAIL: reset: {resp!r}")
+            return False
+
+        # Post-reset boot, then post-reset output (machine resumed by reset).
+        if not emu.ipc.wait_vbl(300, timeout_ms=25000):
+            print("FAIL: wait_vbl after reset boot")
+            return False
+        ok, resp = emu.ipc.send_command('autotype print "AFTERMARK"~RETURN~')
+        if not ok:
+            print(f"FAIL: autotype AFTERMARK enqueue: {resp!r}")
+            return False
+        if not emu.ipc.wait_vbl(200, timeout_ms=25000):
+            print("FAIL: wait_vbl after reset")
+            return False
+        ok, resp = emu.ipc.send_command('autotype status')
+        if not ok or 'idle' not in resp:
+            print(f"FAIL: autotype queue not drained after reset: {resp!r}")
+            return False
+
+        data = b''
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=5.0) as sock:
+                sock.settimeout(1.0)
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and b'AFTERMARK' not in data:
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    data += chunk
+        except OSError as e:
+            print(f"  SKIP: could not reach the telnet console: {e}")
+            return True
+
+        if b'AFTERMARK' not in data:
+            print(f"FAIL: post-reset output missing. Console said: {data[:300]!r}")
+            return False
+        if b'BEFOREMARK' in data:
+            print(f"FAIL: pre-reset output survived the reset: {data[:300]!r}")
+            return False
+        print("PASS: telnet reset-clears-buffer")
         return True
 
 
@@ -4745,6 +5467,178 @@ def test_conditional_debug_matrix():
         return True
 
 
+def test_watch_stops_finish_the_instruction():
+    """A watchpoint / I/O breakpoint stop lands just past the instruction.
+
+    A watch hit latches mid-instruction: the write is still on the bus and the
+    rest of the instruction has not run. The stop finishes the instruction (for
+    LDIR, the iteration, PC back on the LDIR), so at every stop memory holds
+    the byte that tripped it and the registers agree with each other. A second
+    watched access by the SAME instruction (PUSH into a 2-byte watch, LDIR with
+    source and destination both watched) is part of that one stop: it must not
+    come back as an extra stop after the next instruction, with an OLD that is
+    the value just written.
+
+    Program in RAM on a synthetic ROM (no firmware, interrupts never enabled),
+    walked on both the Faithful and the Fast tier.
+    """
+    program = bytes([
+        0xF3,                    # 4000 DI
+        0x31, 0x00, 0x80,        # 4001 LD SP,8000
+        0x3E, 0x22,              # 4004 LD A,22
+        0x32, 0x00, 0x50,        # 4006 LD (5000),A
+        0x21, 0x44, 0x33,        # 4009 LD HL,3344
+        0x22, 0x10, 0x50,        # 400C LD (5010),HL   watched low byte
+        0x22, 0x21, 0x50,        # 400F LD (5021),HL   watched high byte
+        0x31, 0x40, 0x50,        # 4012 LD SP,5040
+        0x01, 0x66, 0x55,        # 4015 LD BC,5566
+        0xC5,                    # 4018 PUSH BC        both bytes watched
+        0x31, 0x00, 0x80,        # 4019 LD SP,8000
+        0x21, 0x00, 0x51,        # 401C LD HL,5100
+        0x11, 0x00, 0x52,        # 401F LD DE,5200
+        0x01, 0x04, 0x00,        # 4022 LD BC,0004
+        0xED, 0xB0,              # 4025 LDIR           src and dst watched
+        0xDD, 0x21, 0x00, 0x53,  # 4027 LD IX,5300
+        0xDD, 0x77, 0x05,        # 402B LD (IX+5),A
+        0x01, 0x00, 0x7F,        # 402E LD BC,7F00
+        0xED, 0x79,              # 4031 OUT (C),A      I/O breakpoint
+        0x18, 0xFE,              # 4033 JR $
+    ])
+    data = {0x5000: '01', 0x5010: '0000', 0x5021: '0000', 0x503E: 'AABB',
+            0x5100: '11121314', 0x5200: '00000000', 0x5305: '00'}
+    # (WP_ADDR, WP_VAL, WP_OLD, PC, {reg: value}, (addr, hex in memory))
+    watch_stops = [
+        (0x5000, 0x22, 0x01, 0x4009, {}, (0x5000, '22')),
+        (0x5010, 0x44, 0x00, 0x400F, {'HL': 0x3344}, (0x5010, '4433')),
+        (0x5022, 0x33, 0x00, 0x4012, {'HL': 0x3344}, (0x5021, '4433')),
+        # PUSH writes the high byte first: ONE stop, at 503F, OLD from before.
+        (0x503F, 0x55, 0xBB, 0x4019, {'SP': 0x503E}, (0x503E, '6655')),
+    ]
+    for i in range(4):  # LDIR: the read of the source trips first
+        watch_stops.append(
+            (0x5100 + i, 0x11 + i, 0x11 + i, 0x4025 if i < 3 else 0x4027,
+             {'BC': 3 - i, 'HL': 0x5101 + i, 'DE': 0x5201 + i},
+             (0x5200, '11121314'[:2 * (i + 1)])))
+    watch_stops.append(
+        (0x5305, 0x22, 0x00, 0x402E, {'IX': 0x5300}, (0x5305, '22')))
+
+    def fields_of(resp):
+        return dict(t.split('=', 1) for t in resp.split()[1:] if '=' in t)
+
+    def walk(emu, tier):
+        cmds = [f'tier set {tier}', 'bp clear', 'wp clear', 'iobp clear',
+                f'mem write 0x4000 {program.hex().upper()}']
+        cmds += [f'mem write {a:#06x} {h}' for a, h in data.items()]
+        # Events armed on a hit the stop ABSORBS (not the one that stops):
+        # PUSH's second byte (503E) and LDIR's destination write (5200).
+        # Each must still fire, once, and cause no stop of its own.
+        cmds += ['mem write 0x6100 0000',
+                 'event once mem=0x503E:0x66 mem write 0x6100 AA',
+                 'event once mem=0x5200:0x11 mem write 0x6101 BB']
+        cmds += ['wp add 0x5000 1 w', 'wp add 0x5010 1 w',
+                 'wp add 0x5022 1 w', 'wp add 0x503E 2 w',
+                 'wp add 0x5100 4 r', 'wp add 0x5200 4 w',
+                 'wp add 0x5305 1 w', 'iobp add 0x7F00 0xFF00 out',
+                 'bp add 0x4033', 'reg set PC 0x4000']
+        for c in cmds:
+            ok, resp = emu.ipc.send_command(c)
+            if not ok:
+                print(f"  FAIL [{tier}]: {c!r}: {resp}")
+                return False
+        problems = []
+        for n, (addr, val, old, pc, regs, (maddr, mhex)) in enumerate(
+                watch_stops):
+            emu.ipc.send_command('run')
+            ok, resp = emu.ipc.wait_bp(5000)
+            if not ok:
+                print(f"  FAIL [{tier}] stop {n}: no stop: {resp}")
+                return False
+            f = fields_of(resp)
+            got = (f.get('WATCH'), f.get('WP_ADDR'), f.get('WP_VAL'),
+                   f.get('WP_OLD'), f.get('PC'))
+            want = ('1', f'{addr:04X}', f'{val:02X}', f'{old:02X}',
+                    f'{pc:04X}')
+            if got != want:
+                problems.append(f"stop {n}: {resp.strip()!r}, want "
+                                f"WATCH/WP_ADDR/VAL/OLD/PC={want}")
+            ok, rpc = emu.ipc.get_reg('PC')
+            if not ok or rpc != pc:
+                problems.append(f"stop {n}: reg PC={rpc:04X}, want {pc:04X}")
+            for r, v in regs.items():
+                ok, got_v = emu.ipc.get_reg(r)
+                if not ok or got_v != v:
+                    problems.append(
+                        f"stop {n}: {r}={got_v:04X}, want {v:04X}")
+            ok, mem = emu.ipc.read_mem(maddr, len(mhex) // 2)
+            if not ok or mem.split()[1].upper() != mhex:
+                problems.append(f"stop {n}: mem {maddr:04X} = {mem!r}, "
+                                f"want {mhex}")
+            # Absorbed same-instruction hits still fire their events.
+            for stop_n, flag_addr, flag in ((3, 0x6100, 'AA'),
+                                            (4, 0x6101, 'BB')):
+                if n != stop_n:
+                    continue
+                for _ in range(20):
+                    ok, mem = emu.ipc.read_mem(flag_addr, 1)
+                    if ok and mem.split()[1].upper() == flag:
+                        break
+                    time.sleep(0.05)
+                else:
+                    problems.append(
+                        f"stop {n}: event on an absorbed hit did not fire "
+                        f"({flag_addr:04X} = {mem!r}, want {flag})")
+            if problems:
+                break
+        if not problems:
+            ok, evl = emu.ipc.send_command('event list')
+            if not ok or 'count=0' not in evl:
+                problems.append(f"events: {evl.strip()!r}, want both "
+                                "one-shots fired exactly once and gone")
+        if not problems:
+            emu.ipc.send_command('run')
+            ok, resp = emu.ipc.wait_bp(5000)
+            f = fields_of(resp) if ok else {}
+            if (not ok or f.get('WATCH') != '0' or f.get('IO') != '1'
+                    or f.get('DIR') != 'OUT' or f.get('PORT') != '7F00'
+                    or f.get('VAL') != '22' or f.get('PC') != '4033'):
+                problems.append(f"OUT stop: {resp.strip()!r}, want IO=1 "
+                                "DIR=OUT PORT=7F00 VAL=22 PC=4033")
+        if not problems:
+            emu.ipc.send_command('run')
+            ok, resp = emu.ipc.wait_bp(5000)
+            f = fields_of(resp) if ok else {}
+            if not ok or f.get('PC') != '4033' or f.get('WATCH') != '0' \
+                    or f.get('IO') == '1':
+                problems.append(f"end: {resp.strip()!r}, want the "
+                                "breakpoint at 4033 and nothing between")
+            ok, mem = emu.ipc.read_mem(0x5200, 4)
+            if not ok or mem.split()[1].upper() != '11121314':
+                problems.append(f"LDIR did not complete: {mem!r}")
+        for c in ('bp clear', 'wp clear', 'iobp clear'):
+            emu.ipc.send_command(c)
+        if problems:
+            print(f"  FAIL [{tier}]: " + '; '.join(problems))
+            return False
+        print(f"  [{tier}] {len(watch_stops) + 2} stops, each just past "
+              "its instruction")
+        return True
+
+    romdir = make_test_rom()
+    try:
+        with EmulatorRunner() as emu:
+            if not emu.start('-O', f'rom.rom_path={romdir}',
+                             '-O', 'system.model=2'):
+                print("  FAIL: emulator would not start with the test ROM")
+                return False
+            emu.ipc.timeout = 20.0
+            if not emu.ipc.pause():
+                print("  FAIL: could not pause")
+                return False
+            return walk(emu, 'faithful') and walk(emu, 'fast')
+    finally:
+        shutil.rmtree(romdir, ignore_errors=True)
+
+
 def test_wait_bp_reports_an_io_stop_as_one():
     """`wait bp` says an I/O breakpoint stopped the machine, and where.
 
@@ -5134,6 +6028,7 @@ def main():
         test_conditional_debug_matrix,
         test_iobp_second_entry_on_same_port_fires,
         test_wait_bp_reports_an_io_stop_as_one,
+        test_watch_stops_finish_the_instruction,
         test_pc_and_mem_events_fire,
         test_debugger_stop_contract,
         test_m4_cat_lists_the_sd_card,
@@ -5162,6 +6057,9 @@ def main():
         test_engine1_bp_clear_resume,
         test_z80_basic,
         test_memory_rw,
+        test_ram_fill_at_power_on_and_rebuild_not_reset,
+        test_inject_waits_for_firmware_under_jumpblock_lookalike_fill,
+        test_inject_enters_directly_without_firmware_under_jumpblock_fill,
         test_mem_ram_view_under_rom_overlay,
         test_breakpoint,
         # Thread-split correctness tests (work in both headless and threaded mode)
@@ -5171,6 +6069,12 @@ def main():
         test_rapid_pause_resume,
         test_reg_set_halt_is_refused,
         test_step_in_accuracy,
+        test_plotter_export_reason,
+        test_config_save_ipc,
+        test_config_save_creates_new_file,
+        test_config_save_apply_refused_from_event,
+        test_trace_step,
+        test_telnet_reset_clears_buffer,
         test_step_out_nested_call,
         test_step_out_gated_on_ret_not_sp,
         test_step_out_untaken_conditional_ret,

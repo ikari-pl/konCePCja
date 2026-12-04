@@ -42,6 +42,20 @@ TEST(FirmwareLaunch, JumpblockIsRecognisedByItsEntryOpcode) {
   EXPECT_FALSE(koncpc_firmware_jumpblock_present(0x76)) << "arbitrary code";
 }
 
+TEST(FirmwareLaunch, JumpblockFilledByRamFillIsNotTheFirmwares) {
+  const byte c3_fill[3] = {0xC3, 0xC3, 0xC3};
+  const byte cf_fill[3] = {0xCF, 0xCF, 0xCF};
+  const byte zero[3] = {0, 0, 0};
+  const byte built_c3[3] = {0xC3, 0x34, 0x12};
+  const byte built_cf[3] = {0xCF, 0x34, 0x12};
+  EXPECT_FALSE(koncpc_firmware_jumpblock_built(c3_fill, c3_fill));
+  EXPECT_FALSE(koncpc_firmware_jumpblock_built(cf_fill, cf_fill));
+  EXPECT_FALSE(koncpc_firmware_jumpblock_built(zero, zero));
+  EXPECT_TRUE(koncpc_firmware_jumpblock_built(built_c3, c3_fill));
+  EXPECT_TRUE(koncpc_firmware_jumpblock_built(built_cf, cf_fill));
+  EXPECT_TRUE(koncpc_firmware_jumpblock_built(built_c3, zero));
+}
+
 TEST(FirmwareLaunch, InjectGoesThroughTheFirmwareWhenItsJumpblockIsThere) {
   t_z80regs regs;
   koncpc_inject_launch_regs(regs, 0x6000, 0xCF);
