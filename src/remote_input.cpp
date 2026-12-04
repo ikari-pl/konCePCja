@@ -123,12 +123,13 @@ std::vector<std::string> autocmd_to_text(const std::string& autocmd,
   return chunks;
 }
 
-// Decision D-H, as written: on focus loss KEYS_RELEASE, which lets go of
-// every key of the core's matrix, whoever pressed it (another client, the
-// core's text IPC, its typing queue). kReleaseOwn lets go of only the lines
-// this frontend holds (KEY ups from the session's shadow). Pending the
-// maintainer's choice; switching is this one line.
-constexpr InputOp::Kind kFocusRelease = InputOp::Kind::kReleaseAll;
+// Focus loss lets go of exactly the lines this frontend holds (KEY ups from
+// the session's shadow; nothing when it holds none), never KEYS_RELEASE,
+// which would also let go of keys another client, the core's text IPC or
+// its typing queue holds (the maintainer's narrowing of decision D-H).
+// KEYS_RELEASE stays for what the frontend cannot know it holds: a release
+// dropped from a full queue, or one the core did not answer.
+constexpr InputOp::Kind kFocusRelease = InputOp::Kind::kReleaseOwn;
 
 RemoteInputSink::RemoteInputSink(Session& session, Notice notice)
     : session_(session), notice_(std::move(notice)) {}

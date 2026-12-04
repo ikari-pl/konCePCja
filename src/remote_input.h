@@ -75,8 +75,8 @@ class RemoteInputSink final : public InputSink {
   // `remote type`). kQueued also when nothing was left to send.
   InputQueued type_text(const std::string& autocmd);
   // Focus left the window (decision D-H; the shared core is not paused):
-  // after everything queued before it, every key this frontend holds goes
-  // up (see kFocusRelease in remote_input.cpp).
+  // after everything queued before it, the keys this frontend holds go up,
+  // and only those (see kFocusRelease in remote_input.cpp).
   void release_all();
 
  private:

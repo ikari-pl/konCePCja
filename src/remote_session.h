@@ -126,7 +126,7 @@ enum class Command : std::uint8_t {
   kRun,
   kTogglePause,  // pause when running, run when paused
   kTakeControl,  // CONTROL acquire with force
-  kKeysRelease,  // KEYS_RELEASE (focus left the window, decision D-H)
+  kKeysRelease,  // KEYS_RELEASE: every key of the core's matrix
 };
 
 // One piece of input for the core (see "Input" above).

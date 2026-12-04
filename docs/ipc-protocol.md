@@ -114,7 +114,9 @@ modifiers. A line already as asked (a gamepad stick held past its threshold
 repeats its press) is not sent again. A release is sent at once, never held
 back as the local keyboard manager may: a key held for less than a CPC frame
 may go unseen, as on the real keyboard. When the window loses focus the
-frontend sends `KEYS_RELEASE` and does not pause the core. As an observer it
+frontend lets go of the keys it holds, and only those (one `KEY` up per
+line; nothing when it holds none): a key another client, the core's text
+IPC or its typing queue holds stays down, and the core is not paused. As an observer it
 sends nothing and says why. Input waits in a bounded queue for the session
 thread, the lines of one key all or none: what does not fit, or comes while
 the link is down, is dropped. A release dropped from a full queue, or one the
@@ -138,7 +140,7 @@ answers only this:
 | `remote keydown <name> [shift\|ctrl\|alt\|gui]...`, `remote keyup <name> [...]` | One host key event in the window, down or up, with modifiers: the same path as `remote key`, so a script can hold a key on the core. `OK` means the event was handed to the window's event loop; what reached the core is read from `remote` (`input_sent`, `input_dropped`, `last_drop`). `ERR 409 not-controller` as an observer, `ERR 503 not-connected` without a link, `ERR 400 unknown-key`/`unknown-modifier` |
 | `remote type <text>` | Types the rest of the line, verbatim, as paste and the virtual keyboard do (KCPC `TEXT`); `\n` is RETURN. `OK` once queued; `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 503 busy` (the input queue is full) |
 | `remote joy <0\|1> <up\|down\|left\|right\|fire1\|fire2> <down\|up>` | A joystick control, as a gamepad presses it (joystick-presses-keys mode applies). Answers as `remote keydown` |
-| `remote focus lost` | The window loses the keyboard focus: the frontend sends `KEYS_RELEASE`. Answers as `remote keydown` |
+| `remote focus lost` | The window loses the keyboard focus: the frontend lets go of the keys it holds (`KEY` ups), and only those. Answers as `remote keydown` |
 | `remote wait connected\|disconnected [ms]` | Waits for the link; `ERR 504 timeout <status>` |
 | `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
 | `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |

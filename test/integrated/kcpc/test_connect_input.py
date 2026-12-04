@@ -18,8 +18,8 @@ and a KCPC observer of its own:
    the paused core instead;
 5. a joystick direction, from a gamepad's path (`remote joy`) and from the
    keyboard's joystick emulation (cursor up), is down in row 9;
-6. focus leaving the window releases what was held (KEYS_RELEASE) and does
-   not pause the running core;
+6. focus leaving the window releases the frontend's keys and only those (a
+   key the core's text IPC holds stays down), and does not pause the core;
 7. as an observer the frontend sends nothing (and counts what it dropped);
    once it takes control again, keys go again.
 
@@ -262,15 +262,21 @@ def connect_input(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             rig.wait_lines(set(), 'joystick released')
             rig.key('Up', {JOY0_UP})
 
-            # 6. Focus loss lets go, and leaves the core running.
+            # 6. Focus loss lets go of the frontend's keys, and only those:
+            # a key the core's own text IPC holds stays down. The core keeps
+            # running.
             assert core.ipc('run').startswith('OK')
             until('the core to run', lambda: not rig.paused())
+            held = core.ipc('input keydown q')
+            assert held.startswith('OK'), held
             frontend.ok('remote keydown a')
-            rig.wait_lines({KEY_A}, 'a held')
+            rig.wait_lines({KEY_A, KEY_Q}, 'a (frontend) and q (core) held')
             frontend.ok('remote focus lost')
-            rig.wait_lines(set(), 'the release on focus loss')
+            rig.wait_lines({KEY_Q}, 'the frontend\'s key let go on focus loss')
             assert not rig.paused(), 'focus loss paused the shared core'
             frontend.ok('remote keyup a')
+            assert core.ipc('input keyup q').startswith('OK')
+            rig.wait_lines(set(), 'q let go by the core\'s text IPC')
             assert core.ipc('pause').startswith('OK')
             until('the core to stop', rig.paused)
 

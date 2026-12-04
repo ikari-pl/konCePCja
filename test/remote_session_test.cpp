@@ -557,22 +557,55 @@ TEST_F(RemoteSessionTest, AHeldStickSendsOnePress) {
   EXPECT_EQ(session_.status().input_dropped, 0u);
 }
 
-// Focus left the window (decision D-H): every key is let go after the keys
-// sent before, and the core is not paused.
-TEST_F(RemoteSessionTest, ReleaseAllFollowsTheKeysAndDoesNotPause) {
+// Focus left the window (decision D-H, narrowed by the maintainer): the keys
+// this frontend holds go up after the keys sent before, and only those; a
+// key another source holds stays down; nothing is sent when nothing is
+// held; the core is not paused.
+TEST_F(RemoteSessionTest, FocusLossLetsGoOfThisFrontendsKeysOnly) {
   start_session();
   remote::RemoteInputSink sink(session_, nullptr);
+  input_.press_from_elsewhere(7, 3);  // the core's text IPC, say
   sink.key(kKeyA, true, true);
   sink.release_all();
-  ASSERT_TRUE(soon(
-      [&] { return input_.count(&kcpc_fake::FakeInput::release_alls) == 1; }));
-  EXPECT_EQ(input_.events(), (Log{"K8.5d", "R"}));
-  for (std::uint8_t row = 0; row < 10; ++row) EXPECT_EQ(input_.row(row), 0xFF);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 2; }));
+  EXPECT_EQ(input_.events(), (Log{"K8.5d", "K8.5u"}));
+  EXPECT_EQ(input_.row(7), 0xF7) << "another source's key was let go";
+  EXPECT_EQ(input_.row(8), 0xFF);
+  EXPECT_EQ(input_.count(&kcpc_fake::FakeInput::release_alls), 0);
   EXPECT_EQ(run_.pauses.load(), 0);
-  // KEYS_RELEASE cleared the shadow: the same key goes down again.
+  // Nothing held: nothing sent. A key after it shows nothing came between.
+  sink.release_all();
   sink.key(kKeyA, true, true);
   ASSERT_TRUE(soon([&] { return input_.events().size() == 3; }));
   EXPECT_EQ(input_.events().back(), "K8.5d");
+}
+
+// Control is taken while this frontend holds a key and sends nothing, then
+// given back: only EVT_CONTROL_CHANGED says so (no request is refused), and
+// the core let go of the key. The same key must go down again.
+TEST_F(RemoteSessionTest, ControlLostAndBackWithoutARefusalClearsTheShadow) {
+  start_session();
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 1; }));
+  kcpc::Client other;
+  kcpc::ClientOptions options;
+  kcpc::Result r;
+  ASSERT_TRUE(other.connect(server_.port(), options, r)) << r.message;
+  kcpc::ControlReply reply;
+  ASSERT_TRUE(other.acquire_control(/*force=*/true, reply).ok());
+  ASSERT_TRUE(soon([&] { return !session_.status().is_controller(); }));
+  EXPECT_EQ(input_.row(8), 0xFF) << "the core let go of the key";
+  ASSERT_TRUE(other.release_control(reply).ok());
+  ASSERT_TRUE(session_.call(remote::Command::kTakeControl, kWaitMs).ok());
+  ASSERT_TRUE(soon([&] { return session_.status().is_controller(); }));
+  EXPECT_EQ(session_.status().input_dropped, 0u) << "nothing was refused";
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] {
+    return input_.count(&kcpc_fake::FakeInput::presses) == 2;
+  })) << "the second press was taken for one already down";
+  EXPECT_EQ(input_.row(8), 0xDF);
 }
 
 // The other way to let go (kReleaseOwn): KEY ups for exactly this
