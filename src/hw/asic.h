@@ -106,6 +106,9 @@ uint16_t asic_vid_palette(const Device* dev, int index);
  * byte-identical snapshot, so the video device may skip its per-line
  * re-read (F8 R17). */
 uint32_t asic_vid_gen(const Device* dev);
+/* The pixel (0..15) of the on-screen character a palette write shows from;
+ * 16 = unknown. */
+int asic_vid_pal_offset(const Device* dev);
 
 /* Whether palette entry `index` has been programmed by the Plus. Unset entries
  * read as the classic ink colour in the video Device (one palette RAM, Plus
@@ -162,14 +165,18 @@ void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
 
 /* One I/O WRITE event: the unlock-knock snoop (CRTC-select decode, one FSM
  * feed per access), the classic Gate-Array palette snoop, and the RMR2
- * register-page map — asic_tick's three iorq-write arms. */
-void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val);
+ * register-page map — asic_tick's three iorq-write arms. `phase` is the
+ * write's master phase (0..15) from the fast path's T-state timing, -1 =
+ * unknown: a palette / ink write's pixel (asic_vid_pal_offset). */
+void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val,
+                        int phase);
 /* The register-page overlay as a memory event: nonzero = the ASIC claims the
  * access (unlocked, paged in, &4000-&7FFF) — reads answer from the page,
  * writes decode once and veto the RAM underneath (the caller skips the
  * memory seam). */
 int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out);
-int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val);
+int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
+                        int phase);
 /* Nonzero when the register page would claim &4000-&7FFF accesses right now
  * (plugged, unlocked, paged in) — the cheap pre-test the Fast tier's write
  * filter uses before deciding whether a write needs render catch-up. */
