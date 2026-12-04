@@ -696,10 +696,20 @@ void DebugTarget::start_refresh(kcpc::Client& client,
   for (const dbg::Interest& i : ask) {
     (i.anchor == dbg::Anchor::kAbsolute ? absolute : r->anchored).push_back(i);
   }
+  bool need_info = true;
   {
     std::scoped_lock const lock(mutex_);
     refresh_ = r;
-    r->outstanding = 2;  // REGS_GET, MEM_INFO
+    if (!paused && published_ != nullptr && published_->have_info &&
+        ++since_info_ < timing_.info_every_running) {
+      need_info = false;
+      r->snap->info = published_->info;
+      r->snap->have_info = true;
+    } else {
+      since_info_ = 0;
+    }
+    r->outstanding = need_info ? 2 : 1;  // REGS_GET, MEM_INFO
+    r->requests = r->outstanding;
   }
   // Every request at once: the core's gate answers them at one frame
   // boundary. The replies land on the reader thread, which only stores them
@@ -729,7 +739,8 @@ void DebugTarget::start_refresh(kcpc::Client& client,
                       rf.regs_done = true;
                     });
                   }) != 0;
-  sent = sent && client.send(kcpc::Opcode::kMemInfo, {},
+  sent = sent && (!need_info ||
+                  client.send(kcpc::Opcode::kMemInfo, {},
                              [landed](const kcpc::Reply& reply) {
                                landed([&reply](Refresh& rf) {
                                  kcpc::Reader rd(reply.fields);
@@ -737,7 +748,7 @@ void DebugTarget::start_refresh(kcpc::Client& client,
                                      reply.ok() &&
                                      kcpc::read_mem_info(rd, rf.snap->info);
                                });
-                             }) != 0;
+                             }) != 0);
   sent = sent &&
          send_reads(client, r,
                     debug_plan_ranges(absolute, kcpc::Regs{}, kMergeGap,
@@ -756,6 +767,7 @@ bool DebugTarget::send_reads(kcpc::Client& client,
     {
       std::scoped_lock const lock(mutex_);
       ++r->outstanding;
+      ++r->requests;
     }
     kcpc::MemReadRequest request;
     request.space = space_of(range.view);
@@ -845,6 +857,7 @@ int DebugTarget::advance_refresh(kcpc::Client& client) {
     refresh_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                       now - r->started)
                       .count();
+    refresh_requests_ = r->requests;
     failures_ = 0;
     last_error_.clear();
     retry_after_ = {};
@@ -890,6 +903,15 @@ void DebugTarget::republish_locked() {
 void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
   kcpc::Stamp stamp;
   kcpc::Result r;
+  {
+    // A refresh in flight read the core before this change: its replies
+    // are dropped, and the change marks the cache stale for a new one.
+    std::scoped_lock const lock(mutex_);
+    if (refresh_ != nullptr) {
+      refresh_.reset();
+      stale_ = true;
+    }
+  }
   switch (action.kind) {
     case ActionKind::kStep: {
       {
@@ -988,6 +1010,11 @@ std::uint64_t DebugTarget::submit_regs(const kcpc::RegsSetRequest& request) {
   return submit(action);
 }
 
+bool DebugTarget::idle() const {
+  std::scoped_lock const lock(mutex_);
+  return refresh_ == nullptr && actions_.empty();
+}
+
 std::shared_ptr<const DebugSnapshot> DebugTarget::snapshot() const {
   std::scoped_lock const lock(mutex_);
   return published_;
@@ -1004,6 +1031,13 @@ std::vector<dbg::Interest> DebugTarget::window_interests() const {
 
 DebugState DebugTarget::state() const {
   DebugState s;
+  Status const link = session_.status();
+  s.control = link.is_controller();
+  if (link.link != Link::kConnected) {
+    s.why = "not connected to the core";
+  } else if (!s.control) {
+    s.why = "another client controls the core";
+  }
   std::scoped_lock const lock(mutex_);
   if (published_ != nullptr) {
     s.generation = published_->generation;
@@ -1020,6 +1054,7 @@ DebugState DebugTarget::state() const {
                    .count();
   }
   s.refresh_ms = refresh_ms_;
+  s.refresh_requests = refresh_requests_;
   return s;
 }
 

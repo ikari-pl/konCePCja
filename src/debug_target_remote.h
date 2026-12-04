@@ -135,7 +135,12 @@ struct DebugTiming {
   // (each read is answered at a frame boundary; fewer, larger reads cost the
   // runner less).
   std::size_t max_ranges_paused = 8;
-  std::size_t max_ranges_running = 4;
+  std::size_t max_ranges_running = 2;
+  // While the core runs, MEM_INFO (the banking, for the ROM tint) is read
+  // every this many refreshes, not every one: the core's server answers one
+  // read of a connection per frame boundary, so each request a refresh
+  // leaves out is a frame period saved.
+  int info_every_running = 5;
 };
 
 // The state line of `remote dbg state`.
@@ -149,6 +154,9 @@ struct DebugState {
   std::string last_error;
   std::int64_t age_ms = -1;       // since the last refresh landed; -1: none
   std::int64_t refresh_ms = -1;   // how long the last refresh took
+  int refresh_requests = 0;       // and how many requests it sent
+  bool control = false;           // this frontend holds control
+  std::string why;                // why it does not, when it does not
 };
 
 class DebugTarget final : public dbg::IDebugTarget, public SessionService {
@@ -242,6 +250,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   void set_force_live(bool on) {
     force_live_.store(on, std::memory_order_release);
   }
+  // No refresh in flight and no edit or step waiting to be sent (tests).
+  bool idle() const;
   // Refreshes made, all connections (tests).
   std::uint64_t refreshes() const {
     return refreshes_.load(std::memory_order_acquire);
@@ -277,6 +287,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
     std::uint64_t answers = 0;
     std::size_t max_ranges = 8;
     int outstanding = 0;
+    int requests = 0;  // sent in all
     bool regs_done = false;
     bool anchored_sent = false;
     std::string error;  // a request failed: why
@@ -342,6 +353,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   Clock::time_point landed_;          // the last one that landed
   bool have_landed_ = false;
   std::int64_t refresh_ms_ = -1;
+  int since_info_ = 0;
+  int refresh_requests_ = 0;  // running refreshes since MEM_INFO was last read
   Clock::time_point retry_after_;
   int failures_ = 0;
   std::string last_error_;

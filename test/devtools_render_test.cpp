@@ -1072,3 +1072,76 @@ TEST_F(DevToolsRenderTest, CoreWindowsDrawWhatTheyDrewBeforeTheSeam) {
   }
   CPC.paused = saved_cpc_paused;
 }
+
+// -----------------------------------------------
+// The local IDebugTarget hands the windows this process's machine, value for
+// value (beads-3sp.6)
+// -----------------------------------------------
+
+TEST_F(DevToolsRenderTest, LocalTargetReadsTheMachineOfThisProcess) {
+  dbg::IDebugTarget& t = dbg::local_debug_target();
+  pin_registers();
+  EXPECT_EQ(&t.regs(), &z80) << "the register file is the z80 view itself";
+  EXPECT_FALSE(t.may_lack_bytes());
+  EXPECT_TRUE(t.has_local_state());
+  EXPECT_TRUE(t.has_trace());
+  EXPECT_FALSE(t.has_live_refresh());
+  EXPECT_TRUE(t.can_edit_breakpoints());
+  for (word const a : {word{0x0000}, word{0x0002}, TestRam::kRomShadowAddr,
+                       word{0x4000}, word{0xC123}}) {
+    EXPECT_EQ(t.read(dbg::View::kCpu, a), z80_read_mem(a)) << a;
+    EXPECT_EQ(t.read(dbg::View::kCpuRam, a), z80_read_mem_via_write_bank(a))
+        << a;
+  }
+  EXPECT_EQ(t.read(dbg::View::kCpu, TestRam::kRomShadowAddr), TestRam::kRomByte);
+  EXPECT_EQ(t.read(dbg::View::kCpuRam, TestRam::kRomShadowAddr),
+            TestRam::kRamByte);
+  for (int slot = 0; slot < 4; ++slot) {
+    EXPECT_EQ(t.slot_in_rom(slot), membank_read[slot] != membank_write[slot])
+        << slot;
+  }
+  EXPECT_TRUE(t.slot_in_rom(0)) << "TestRam overlays a ROM on slot 0";
+  std::uint64_t ts = 0;
+  ASSERT_TRUE(t.tstates(ts));
+  EXPECT_EQ(ts, g_tstate_counter);
+  for (dword const a : {dword{0x0000}, dword{0x0002}, dword{0x0003}}) {
+    DisassembledCode c1;
+    DisassembledCode c2;
+    std::vector<dword> e1;
+    std::vector<dword> e2;
+    DisassembledLine const mine = t.disassemble(a, c1, e1);
+    DisassembledLine const theirs = disassemble_one(a, c2, e2);
+    EXPECT_EQ(mine.instruction_, theirs.instruction_) << a;
+    EXPECT_EQ(mine.Size(), theirs.Size()) << a;
+  }
+  z80_clear_breakpoints();
+  std::uint64_t const g0 = t.breakpoint_generation();
+  t.add_breakpoint(0x1234);
+  EXPECT_NE(t.breakpoint_generation(), g0);
+  std::vector<BreakpointSnapshot> bps;
+  std::vector<WatchpointSnapshot> wps;
+  std::vector<IOBreakpointSnapshot> iobps;
+  t.breakpoint_snapshots(bps, wps, iobps);
+  ASSERT_EQ(bps.size(), 1u);
+  EXPECT_EQ(bps[0].address, 0x1234u);
+  t.del_breakpoint(0x1234);
+  t.breakpoint_snapshots(bps, wps, iobps);
+  EXPECT_TRUE(bps.empty());
+}
+
+TEST(LocalDebugTargetWrites, EditsLandOnTheMachine) {
+  LiveBoard const board;
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  PausedFlag const paused(true);
+  dbg::IDebugTarget& t = dbg::local_debug_target();
+  subcycle_bridge_sync_regs_view();
+  t.regs().HL.w.l = 0xBEEF;
+  t.commit_regs();
+  EXPECT_EQ(m->regs().hl, 0xBEEF);
+  t.set_pc(0x4321);
+  EXPECT_EQ(m->regs().pc, 0x4321);
+  EXPECT_TRUE(t.write(0x8000, 0x5A));
+  EXPECT_EQ(z80_read_mem(0x8000), 0x5A);
+  EXPECT_EQ(t.read(dbg::View::kCpuRam, 0x8000), 0x5A);
+}

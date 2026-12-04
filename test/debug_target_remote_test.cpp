@@ -14,13 +14,17 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "connect_mode.h"
 #include "devtools_ui.h"
+#include "devtools_windows.h"
 #include "headless_imgui.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -30,6 +34,8 @@
 #include "kcpc/kcpc_server.h"
 #include "kcpc_fake_machine.h"
 #include "remote_session.h"
+
+extern t_z80regs z80;
 
 namespace {
 
@@ -123,25 +129,92 @@ class DebugTargetRemoteTest : public ::testing::Test {
     c.regs_get = [this, regs_get](kcpc::Stamp& stamp, kcpc::Regs& out) {
       regs_gets_.fetch_add(1);
       gate_.pass();
-      return regs_get(stamp, out);
+      pace();
+      Status const st = regs_get(stamp, out);
+      int const pc = pc_override_.load();
+      if (pc >= 0) out.pc = static_cast<std::uint16_t>(pc);
+      return st;
+    };
+    // Writes land in the memory the reads return, as on a core; a paced
+    // core answers each read only at its next frame boundary.
+    auto mem_write = c.mem_write;
+    c.mem_write = [this, mem_write](const kcpc::MemWriteRequest& request,
+                                    const std::uint8_t* data, std::size_t len,
+                                    kcpc::Stamp& stamp) {
+      Status const st = mem_write(request, data, len, stamp);
+      if (st == Status::kOk) {
+        for (std::size_t i = 0; i < len; ++i) {
+          reads_.memory[(request.addr + i) & 0xFFFF] = data[i];
+        }
+      }
+      return st;
+    };
+    auto mem_read = c.mem_read;
+    c.mem_read = [this, mem_read](const kcpc::MemReadRequest& request,
+                                  kcpc::Stamp& stamp, std::uint8_t* dst) {
+      pace();
+      return mem_read(request, stamp, dst);
+    };
+    auto mem_info = c.mem_info;
+    c.mem_info = [this, mem_info](kcpc::MemInfo& info) {
+      pace();
+      return mem_info(info);
+    };
+    // A STEP can make the core post events before it answers (as the real
+    // one does from under its lock): the test's step_hook_.
+    auto step = c.step;
+    c.step = [this, step](const kcpc::Cause& cause,
+                          const kcpc::StepRequest& request) {
+      Status const st = step(cause, request);
+      if (step_hook_) step_hook_(cause);
+      return st;
     };
     return server_.start(c);
   }
 
-  void start_session() {
+  // With paced_ms_ set, a read is answered at the next multiple of it, as
+  // the core's gate answers at a frame boundary.
+  void pace() const {
+    int const ms = paced_ms_.load();
+    if (ms <= 0) return;
+    auto const now = std::chrono::steady_clock::now().time_since_epoch();
+    auto const period = std::chrono::milliseconds(ms);
+    std::this_thread::sleep_for(period - (now % period));
+  }
+
+  // Timings short enough for a test; each test may change them first.
+  static remote::DebugTiming test_timing() {
+    remote::DebugTiming t;
+    t.paused_ms = 60000;  // no slow poll unless a test asks for it
+    return t;
+  }
+
+  [[nodiscard]] bool start_session(
+      const remote::DebugTiming& timing = test_timing()) {
+    target_ = std::make_unique<remote::DebugTarget>(session_, timing);
     remote::Options o;
     o.port = server_.port();
     o.client_name = "debug_target_remote_test";
-    o.service = &target_;
+    o.service = target_.get();
     session_.start(o);
-    ASSERT_TRUE(session_.wait_link(remote::Link::kConnected, kWaitMs))
-        << session_.status().why;
+    return session_.wait_link(remote::Link::kConnected, kWaitMs);
+  }
+
+  // A stop event as the core posts it.
+  void post_stop(kcpc::StopReason reason, std::uint32_t client = 0,
+                 std::uint32_t request = 0) {
+    kcpc::Event stop;
+    stop.opcode = Opcode::kEvtStopped;
+    stop.reason = static_cast<std::uint8_t>(reason);
+    stop.cause_client = client;
+    stop.cause_request = request;
+    server_.post(stop);
   }
 
   // One render frame of a window that shows `interests`.
   void frame(const std::vector<dbg::Interest>& interests) {
-    target_.begin_frame();
-    for (const dbg::Interest& i : interests) target_.want(i);
+    target_->begin_frame();
+    for (const dbg::Interest& i : interests) target_->want(i);
   }
 
   // Frames until the target has fetched what `interests` ask for.
@@ -149,10 +222,10 @@ class DebugTargetRemoteTest : public ::testing::Test {
     return soon([&] {
       frame(interests);
       const char* why = nullptr;
-      if (!target_.has_state(why)) return false;
+      if (!target_->has_state(why)) return false;
       for (const dbg::Interest& i : interests) {
         if (i.anchor != dbg::Anchor::kAbsolute) continue;
-        if (!target_.known(i.view, static_cast<word>(i.offset), i.len)) {
+        if (!target_->known(i.view, static_cast<word>(i.offset), i.len)) {
           return false;
         }
       }
@@ -160,12 +233,16 @@ class DebugTargetRemoteTest : public ::testing::Test {
     });
   }
 
-  // Two full turns of the session loop: whatever the service had pending
-  // when this was called has been done by the time it returns.
-  void settle() {
+  // Two full turns of the session loop, then until no refresh is in flight:
+  // whatever the service had pending when this was called has landed by the
+  // time it returns true.
+  [[nodiscard]] bool settle() {
     for (int i = 0; i < 2; ++i) {
-      ASSERT_TRUE(session_.call(remote::Command::kKeysRelease, kWaitMs).ok());
+      if (!session_.call(remote::Command::kKeysRelease, kWaitMs).ok()) {
+        return false;
+      }
     }
+    return soon([&] { return target_->idle(); });
   }
 
   kcpc::Server server_;
@@ -177,8 +254,13 @@ class DebugTargetRemoteTest : public ::testing::Test {
   kcpc_fake::FakeBreakpoints breakpoints_;
   Gate gate_;
   std::atomic<int> regs_gets_{0};
+  std::atomic<int> pc_override_{-1};
+  std::atomic<int> paced_ms_{0};
+  std::function<void(const kcpc::Cause&)> step_hook_;
+  // Declared before the session: destroyed after it, which stops the
+  // session thread that calls it.
+  std::unique_ptr<remote::DebugTarget> target_;
   remote::Session session_;
-  remote::DebugTarget target_{session_};
 };
 
 }  // namespace
@@ -225,56 +307,56 @@ TEST(DebugPlanRanges, MergesNeighboursSplitsTheWrapAndResolvesAnchors) {
 }
 
 TEST_F(DebugTargetRemoteTest, AWindowsRangesAreFetchedAndNothingElse) {
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<dbg::Interest> const shown = {
       {dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x4000, 32, false}};
   ASSERT_TRUE(frames_until_known(shown));
   for (int i = 0; i < 32; ++i) {
-    EXPECT_EQ(target_.read(dbg::View::kCpu, static_cast<word>(0x4000 + i)),
+    EXPECT_EQ(target_->read(dbg::View::kCpu, static_cast<word>(0x4000 + i)),
               reads_.memory[0x4000 + i])
         << i;
   }
-  EXPECT_FALSE(target_.known(dbg::View::kCpu, 0x3FFF, 1))
+  EXPECT_FALSE(target_->known(dbg::View::kCpu, 0x3FFF, 1))
       << "a byte no window shows was fetched";
   EXPECT_EQ(reads_.last.space, static_cast<std::uint8_t>(kcpc::MemSpace::kCpu));
   EXPECT_EQ(reads_.last.addr, 0x4000u);
   EXPECT_EQ(reads_.last.len, 32u);
   // The registers and the slot flags of the same refresh.
-  t_z80regs& regs = target_.regs();
+  t_z80regs& regs = target_->regs();
   kcpc::Regs const want = kcpc_fake::FakeReads::regs();
   EXPECT_EQ(regs.PC.w.l, want.pc);
   EXPECT_EQ(regs.SP.w.l, want.sp);
   EXPECT_EQ(regs.HLx.w.l, want.hl_alt);
   EXPECT_EQ(regs.IM, want.im);
   // MEM_INFO rom_config 0x89: lower ROM on (bit 2 clear), upper off (bit 3).
-  EXPECT_TRUE(target_.slot_in_rom(0));
-  EXPECT_FALSE(target_.slot_in_rom(3));
-  EXPECT_EQ(target_.ram_config(), 0xC4);
-  EXPECT_EQ(target_.ram_bank(), 4);
+  EXPECT_TRUE(target_->slot_in_rom(0));
+  EXPECT_FALSE(target_->slot_in_rom(3));
+  EXPECT_EQ(target_->ram_config(), 0xC4);
+  EXPECT_EQ(target_->ram_bank(), 4);
   std::uint64_t ts = 1;
-  EXPECT_FALSE(target_.tstates(ts));
+  EXPECT_FALSE(target_->tstates(ts));
 }
 
 TEST_F(DebugTargetRemoteTest, APcAnchoredRangeIsReadAtThePcOfItsRefresh) {
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   kcpc::Regs const want = kcpc_fake::FakeReads::regs();
   std::vector<dbg::Interest> const shown = {
       {dbg::View::kCpu, dbg::Anchor::kPc, -16, 64, false}};
   ASSERT_TRUE(soon([&] {
     frame(shown);
-    return target_.known(dbg::View::kCpu, static_cast<word>(want.pc - 16), 64);
+    return target_->known(dbg::View::kCpu, static_cast<word>(want.pc - 16), 64);
   }));
   EXPECT_EQ(reads_.last.addr, static_cast<std::uint32_t>(want.pc - 16));
-  EXPECT_EQ(target_.read(dbg::View::kCpu, want.pc), reads_.memory[want.pc]);
+  EXPECT_EQ(target_->read(dbg::View::kCpu, want.pc), reads_.memory[want.pc]);
   DisassembledCode code;
   std::vector<dword> eps;
-  DisassembledLine const line = target_.disassemble(want.pc, code, eps);
+  DisassembledLine const line = target_->disassemble(want.pc, code, eps);
   EXPECT_EQ(line.address_, want.pc);
   EXPECT_GE(line.Size(), 1);
 }
 
 TEST_F(DebugTargetRemoteTest, AFrameNeverWaitsForTheCore) {
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<dbg::Interest> const shown = {
       {dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x8000, 16, false}};
   ASSERT_TRUE(frames_until_known(shown));
@@ -290,7 +372,7 @@ TEST_F(DebugTargetRemoteTest, AFrameNeverWaitsForTheCore) {
   auto const t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < 50; ++i) {
     frame(shown);
-    EXPECT_EQ(target_.read(dbg::View::kCpu, 0x8000), reads_.memory[0x8000]);
+    EXPECT_EQ(target_->read(dbg::View::kCpu, 0x8000), reads_.memory[0x8000]);
   }
   auto const took = std::chrono::steady_clock::now() - t0;
   EXPECT_LT(took, std::chrono::milliseconds(500))
@@ -303,33 +385,33 @@ TEST_F(DebugTargetRemoteTest, AFrameNeverWaitsForTheCore) {
 
 TEST_F(DebugTargetRemoteTest, AStepEndsInExactlyOneRefresh) {
   run_.paused = true;  // the core is stopped from the start
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<dbg::Interest> const shown = {
       {dbg::View::kCpu, dbg::Anchor::kPc, 0, 4, false}};
   ASSERT_TRUE(soon([&] {
     frame(shown);
     const char* why = nullptr;
-    return target_.has_state(why);
+    return target_->has_state(why);
   }));
   frame(shown);
-  settle();
-  std::uint64_t const before = target_.refreshes();
+  ASSERT_TRUE(settle());
+  std::uint64_t const before = target_->refreshes();
   frame(shown);
-  settle();
-  ASSERT_EQ(target_.refreshes(), before)
+  ASSERT_TRUE(settle());
+  ASSERT_EQ(target_->refreshes(), before)
       << "a stopped core is refreshed with nothing new";
 
   const char* why = nullptr;
-  ASSERT_TRUE(target_.can_control(why)) << why;
-  target_.step_over();
-  EXPECT_TRUE(target_.step_running());
+  ASSERT_TRUE(target_->can_control(why)) << why;
+  target_->step_over();
+  EXPECT_TRUE(target_->step_running());
   ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
   EXPECT_EQ(run_.last_step.mode,
             static_cast<std::uint8_t>(kcpc::StepMode::kOver));
   EXPECT_EQ(run_.last_cause.client, session_.status().client_id);
-  settle();
-  EXPECT_TRUE(target_.step_running()) << "the step ended before its stop";
-  EXPECT_EQ(target_.refreshes(), before) << "refreshed before the step ended";
+  ASSERT_TRUE(settle());
+  EXPECT_TRUE(target_->step_running()) << "the step ended before its stop";
+  EXPECT_EQ(target_->refreshes(), before) << "refreshed before the step ended";
 
   // The step's one EVT_STOPPED, naming its request.
   kcpc::Event stop;
@@ -339,22 +421,22 @@ TEST_F(DebugTargetRemoteTest, AStepEndsInExactlyOneRefresh) {
   stop.cause_request = run_.last_cause.request;
   server_.post(stop);
   std::string outcome = "?";
-  ASSERT_TRUE(target_.wait_step_done(kWaitMs, outcome));
+  ASSERT_TRUE(target_->wait_step_done(kWaitMs, outcome));
   EXPECT_EQ(outcome, "");
-  ASSERT_TRUE(soon([&] { return target_.refreshes() == before + 1; }));
+  ASSERT_TRUE(soon([&] { return target_->refreshes() == before + 1; }));
   frame(shown);
-  settle();
-  EXPECT_EQ(target_.refreshes(), before + 1) << "one step, more refreshes";
+  ASSERT_TRUE(settle());
+  EXPECT_EQ(target_->refreshes(), before + 1) << "one step, more refreshes";
 }
 
 TEST_F(DebugTargetRemoteTest, AStepThatTimesOutSaysSo) {
   run_.paused = true;
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<std::string> notes;
-  target_.set_notify([&notes](const std::string& n) { notes.push_back(n); });
-  target_.step_out();
+  target_->set_notify([&notes](const std::string& n) { notes.push_back(n); });
+  target_->step_out();
   ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
-  settle();
+  ASSERT_TRUE(settle());
   kcpc::Event stop;
   stop.opcode = Opcode::kEvtStopped;
   stop.reason = static_cast<std::uint8_t>(kcpc::StopReason::kStepTimeout);
@@ -362,46 +444,46 @@ TEST_F(DebugTargetRemoteTest, AStepThatTimesOutSaysSo) {
   stop.cause_request = run_.last_cause.request;
   server_.post(stop);
   std::string outcome;
-  ASSERT_TRUE(target_.wait_step_done(kWaitMs, outcome));
+  ASSERT_TRUE(target_->wait_step_done(kWaitMs, outcome));
   EXPECT_EQ(outcome, "Step Out timed out");
-  target_.poll_step_outcome();
+  target_->poll_step_outcome();
   ASSERT_EQ(notes.size(), 1u);
   EXPECT_EQ(notes[0], "Step Out timed out");
 }
 
 TEST_F(DebugTargetRemoteTest, ARefusedStepEndsAtOnceWithTheReason) {
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   run_.refuse = Status::kBusy;
-  target_.step_in();
+  target_->step_in();
   std::string outcome;
-  ASSERT_TRUE(target_.wait_step_done(kWaitMs, outcome));
+  ASSERT_TRUE(target_->wait_step_done(kWaitMs, outcome));
   EXPECT_EQ(outcome, "Step In: the core is busy (a step is under way)");
-  EXPECT_FALSE(target_.step_running());
+  EXPECT_FALSE(target_->step_running());
 }
 
 TEST_F(DebugTargetRemoteTest, EditsAreThisClientsRequestsAndRefetch) {
   run_.paused = true;
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<dbg::Interest> const shown = {
       {dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, false}};
   ASSERT_TRUE(soon([&] {
     frame(shown);
-    return target_.regs_editable();
+    return target_->regs_editable();
   }));
   // The Registers window edits HL in place, then commits.
-  target_.regs().HL.w.l = 0xBEEF;
-  std::uint64_t const before = target_.refreshes();
-  target_.commit_regs();
+  target_->regs().HL.w.l = 0xBEEF;
+  std::uint64_t const before = target_->refreshes();
+  target_->commit_regs();
   ASSERT_TRUE(soon([&] { return writes_.regs_sets.load() == 1; }));
   EXPECT_EQ(writes_.last_mask, 1U << 3) << "only HL is sent";
   EXPECT_EQ(writes_.last_regs.hl, 0xBEEF);
-  ASSERT_TRUE(soon([&] { return target_.refreshes() > before; }))
+  ASSERT_TRUE(soon([&] { return target_->refreshes() > before; }))
       << "an edit is followed by a refetch";
 
   // The Memory Hex window's byte edit: RAM where a Z80 write lands.
-  std::uint64_t const ticket = target_.submit_write(0x4000, 0x5A);
+  std::uint64_t const ticket = target_->submit_write(0x4000, 0x5A);
   std::string error = "?";
-  ASSERT_TRUE(target_.wait_action(ticket, kWaitMs, error));
+  ASSERT_TRUE(target_->wait_action(ticket, kWaitMs, error));
   EXPECT_EQ(error, "");
   EXPECT_EQ(writes_.last_write.space,
             static_cast<std::uint8_t>(kcpc::MemSpace::kCpuRam));
@@ -409,7 +491,7 @@ TEST_F(DebugTargetRemoteTest, EditsAreThisClientsRequestsAndRefetch) {
   EXPECT_EQ(writes_.written, std::vector<std::uint8_t>{0x5A});
 
   // Set PC here.
-  target_.set_pc(0x1234);
+  target_->set_pc(0x1234);
   ASSERT_TRUE(soon([&] { return writes_.regs_sets.load() == 2; }));
   EXPECT_EQ(writes_.last_mask, kcpc::kRegBitPc);
   EXPECT_EQ(writes_.last_regs.pc, 0x1234);
@@ -422,68 +504,68 @@ TEST_F(DebugTargetRemoteTest, AnObserverIsToldWhyItCannotEditOrStep) {
   kcpc::Result r;
   ASSERT_TRUE(other.connect(server_.port(), options, r)) << r.message;
   run_.paused = true;
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<dbg::Interest> const shown = {
       {dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, false}};
   ASSERT_TRUE(soon([&] {
     frame(shown);
     const char* why = nullptr;
-    return target_.has_state(why);
+    return target_->has_state(why);
   }));
   const char* why = nullptr;
-  EXPECT_FALSE(target_.can_control(why));
+  EXPECT_FALSE(target_->can_control(why));
   ASSERT_NE(why, nullptr);
   EXPECT_NE(std::string(why).find("Another client controls"),
             std::string::npos);
-  EXPECT_FALSE(target_.regs_editable()) << "paused, but not ours to edit";
-  EXPECT_STREQ(target_.regs_locked_hint(),
+  EXPECT_FALSE(target_->regs_editable()) << "paused, but not ours to edit";
+  EXPECT_STREQ(target_->regs_locked_hint(),
                "(another client controls the core)");
   // A write sent anyway is refused by the core, and said so.
-  std::uint64_t const ticket = target_.submit_write(0x4000, 1);
+  std::uint64_t const ticket = target_->submit_write(0x4000, 1);
   std::string error;
-  ASSERT_TRUE(target_.wait_action(ticket, kWaitMs, error));
+  ASSERT_TRUE(target_->wait_action(ticket, kWaitMs, error));
   EXPECT_EQ(error, "another client controls the core");
   EXPECT_EQ(writes_.mem_writes.load(), 0);
 }
 
 TEST_F(DebugTargetRemoteTest, ABreakpointStopIsCountedAndRefetched) {
   run_.paused = true;
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<dbg::Interest> const shown = {
       {dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, false}};
   ASSERT_TRUE(soon([&] {
     frame(shown);
     const char* why = nullptr;
-    return target_.has_state(why);
+    return target_->has_state(why);
   }));
   frame(shown);
-  settle();
-  std::uint64_t const before = target_.refreshes();
-  EXPECT_EQ(target_.breakpoint_stops(), 0u);
+  ASSERT_TRUE(settle());
+  std::uint64_t const before = target_->refreshes();
+  EXPECT_EQ(target_->breakpoint_stops(), 0u);
   kcpc::Event stop;
   stop.opcode = Opcode::kEvtStopped;
   stop.reason = static_cast<std::uint8_t>(kcpc::StopReason::kBreakpoint);
   stop.pc = 0x0038;
   server_.post(stop);
-  ASSERT_TRUE(soon([&] { return target_.breakpoint_stops() == 1; }));
-  EXPECT_TRUE(soon([&] { return target_.refreshes() == before + 1; }));
+  ASSERT_TRUE(soon([&] { return target_->breakpoint_stops() == 1; }));
+  EXPECT_TRUE(soon([&] { return target_->refreshes() == before + 1; }));
 }
 
 TEST_F(DebugTargetRemoteTest, NothingIsFetchedWhileNoWindowShowsAnything) {
   run_.paused = true;
-  start_session();
-  settle();
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(settle());
   int const asked = regs_gets_.load();
   kcpc::Event stop;
   stop.opcode = Opcode::kEvtStopped;
   stop.reason = static_cast<std::uint8_t>(kcpc::StopReason::kPaused);
   server_.post(stop);
-  settle();
+  ASSERT_TRUE(settle());
   EXPECT_EQ(regs_gets_.load(), asked);
-  EXPECT_EQ(target_.refreshes(), 0u);
+  EXPECT_EQ(target_->refreshes(), 0u);
   // The text IPC's fetch asks for itself.
   std::shared_ptr<const remote::DebugSnapshot> snap;
-  ASSERT_TRUE(target_.fetch(
+  ASSERT_TRUE(target_->fetch(
       {{dbg::View::kCpuRam, dbg::Anchor::kAbsolute, 0x1AF1, 2, false}}, kWaitMs,
       snap));
   ASSERT_NE(snap, nullptr);
@@ -492,26 +574,26 @@ TEST_F(DebugTargetRemoteTest, NothingIsFetchedWhileNoWindowShowsAnything) {
 }
 
 TEST_F(DebugTargetRemoteTest, ALostCoreLeavesNothingToDraw) {
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<dbg::Interest> const shown = {
       {dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, false}};
   ASSERT_TRUE(soon([&] {
     frame(shown);
     const char* why = nullptr;
-    return target_.has_state(why);
+    return target_->has_state(why);
   }));
   server_.stop();
   ASSERT_TRUE(soon([&] {
     frame(shown);
     const char* why = nullptr;
-    return !target_.has_state(why) && why != nullptr;
+    return !target_->has_state(why) && why != nullptr;
   }));
   const char* why = nullptr;
-  EXPECT_FALSE(target_.can_control(why));
+  EXPECT_FALSE(target_->can_control(why));
   // A step asked for now ends at once.
-  target_.step_in();
+  target_->step_in();
   std::string outcome;
-  ASSERT_TRUE(target_.wait_step_done(kWaitMs, outcome));
+  ASSERT_TRUE(target_->wait_step_done(kWaitMs, outcome));
   EXPECT_FALSE(outcome.empty());
 }
 
@@ -520,10 +602,10 @@ TEST_F(DebugTargetRemoteTest, ALostCoreLeavesNothingToDraw) {
 // machine of this process.
 TEST_F(DebugTargetRemoteTest, TheCoreWindowsDrawTheRemoteCore) {
   run_.paused = true;
-  start_session();
+  ASSERT_TRUE(start_session()) << session_.status().why;
   koncpc_test::HeadlessImGui gui;
   DevToolsUI dt;
-  dt.set_debug_target(&target_);
+  dt.set_debug_target(target_.get());
   for (const char* w : {"registers", "disassembly", "memory_hex", "stack"}) {
     dt.toggle_window(w);
   }
@@ -531,18 +613,44 @@ TEST_F(DebugTargetRemoteTest, TheCoreWindowsDrawTheRemoteCore) {
   int vtx = 0;
   ASSERT_TRUE(soon([&] {
     vtx = gui.frame([&dt] { dt.render(); });
-    return target_.known(dbg::View::kCpuRam, 0, 16);
+    return target_->known(dbg::View::kCpuRam, 0, 16);
   })) << "Memory Hex's first row (RAM view by default) was never fetched";
-  vtx = gui.settled_frames([&dt] { dt.render(); });
+  // This process's own register file says something else entirely: a
+  // window that read it instead of the target would print it.
+  t_z80regs const saved = z80;
+  z80.PC.w.l = 0xDEAD;
+  z80.SP.w.l = 0xBEEF;
+  z80.IM = 0;
+  z80.IFF1 = 0;
+  gui.settled_frames([&dt] { dt.render(); });
+  std::string text;
+  vtx = gui.frame([&dt, &text] {
+    // Every text the windows draw this frame, as ImGui's logging sees it.
+    ImGui::LogToBuffer();
+    dt.render();
+    text = ImGui::GetCurrentContext()->LogBuffer.c_str();
+    ImGui::LogFinish();
+  });
+  z80 = saved;
   EXPECT_GT(vtx, 0);
+  EXPECT_NE(text.find("SP = 0D0E"), std::string::npos)
+      << "the Stack window does not show the core's SP:\n" << text;
+  EXPECT_NE(text.find("IFF1: 1  IFF2: 0  IM: 2  HALT: 1"), std::string::npos)
+      << "the Registers window does not show the core's state";
+  EXPECT_NE(text.find("0F10  "), std::string::npos)
+      << "the Disassembly window has no line at the core's PC";
+  EXPECT_EQ(text.find("DEAD"), std::string::npos)
+      << "a window printed this process's PC";
+  EXPECT_EQ(text.find("BEEF"), std::string::npos)
+      << "a window printed this process's SP";
   EXPECT_EQ(
       ImGui::FindWindowByName("Breakpoints & Watchpoints & IO###BPWindow"),
       nullptr);
   // The stack (SP-anchored) and the disassembly (around PC) were fetched.
   kcpc::Regs const want = kcpc_fake::FakeReads::regs();
-  EXPECT_TRUE(target_.known(dbg::View::kCpu, want.sp, 64));
+  EXPECT_TRUE(target_->known(dbg::View::kCpu, want.sp, 64));
   EXPECT_TRUE(
-      target_.known(dbg::View::kCpu, static_cast<word>(want.pc - 16), 64));
+      target_->known(dbg::View::kCpu, static_cast<word>(want.pc - 16), 64));
   EXPECT_EQ(dt.debug_target().regs().PC.w.l, want.pc);
   // An address no window shows: away from PC, SP, the first rows of Memory
   // Hex and the three bytes before each of the Stack's 32 return addresses
@@ -559,6 +667,493 @@ TEST_F(DebugTargetRemoteTest, TheCoreWindowsDrawTheRemoteCore) {
   std::uint32_t unshown = 0x2000;
   while (shown_by_stack(unshown)) unshown += 0x100;
   ASSERT_LT(unshown, 0xC000u);
-  EXPECT_FALSE(target_.known(dbg::View::kCpu, static_cast<word>(unshown), 1))
+  EXPECT_FALSE(target_->known(dbg::View::kCpu, static_cast<word>(unshown), 1))
       << "a range no window shows was fetched: &" << std::hex << unshown;
+}
+
+// -----------------------------------------------
+// Review round (beads-3sp.6): refresh cost, paused polling, failures, step
+// end conditions, the start-up order, the text IPC's error paths.
+// -----------------------------------------------
+
+namespace {
+
+std::vector<dbg::Interest> pc_interest(bool live = false) {
+  return {{dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, live}};
+}
+
+}  // namespace
+
+// While the core sits on a refresh's request, the session thread goes on
+// with its own work (frames, commands): a refresh never blocks it.
+TEST_F(DebugTargetRemoteTest, ARefreshInFlightDoesNotBlockTheSession) {
+  // An observer's KEYS_RELEASE is answered by the session thread itself,
+  // without a request: it measures the session thread, not the core.
+  kcpc::Client other;
+  kcpc::ClientOptions options;
+  options.role = kcpc::Role::kController;
+  kcpc::Result r;
+  ASSERT_TRUE(other.connect(server_.port(), options, r)) << r.message;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  gate_.close();
+  frame(pc_interest());
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest());
+    return gate_.someone_waiting();
+  }));
+  auto const t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(session_.call(remote::Command::kKeysRelease, kWaitMs).ok());
+  EXPECT_LT(std::chrono::steady_clock::now() - t0,
+            std::chrono::milliseconds(200))
+      << "a command waited for the refresh the core is sitting on";
+  EXPECT_TRUE(gate_.someone_waiting());
+  gate_.open();
+}
+
+// A refresh is bounded in all: past the budget it is given up, said so, and
+// retried later.
+TEST_F(DebugTargetRemoteTest, ARefreshPastItsBudgetFailsWithTheReason) {
+  remote::DebugTiming t = test_timing();
+  t.refresh_budget_ms = 150;
+  ASSERT_TRUE(start_session(t)) << session_.status().why;
+  gate_.close();
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest());
+    return target_->state().failures > 0;
+  }));
+  remote::DebugState const s = target_->state();
+  EXPECT_NE(s.last_error.find("longer than 150 ms"), std::string::npos)
+      << s.last_error;
+  frame(pc_interest());
+  const char* why = nullptr;
+  EXPECT_FALSE(target_->has_state(why)) << "nothing fetched yet";
+  ASSERT_NE(why, nullptr);
+  EXPECT_NE(std::string(why).find("longer than 150 ms"), std::string::npos)
+      << "the windows show why, not 'Reading the core...': " << why;
+  gate_.open();
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest());
+    return target_->state().failures == 0 && target_->state().have_regs;
+  })) << "no retry after the core answered again";
+}
+
+// A refused refresh keeps the last snapshot on screen marked STALE, with
+// the reason, until one lands again.
+TEST_F(DebugTargetRemoteTest, AFailedRefreshIsShownAsStale) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest());
+    const char* why = nullptr;
+    return target_->has_state(why);
+  }));
+  EXPECT_EQ(target_->stale_reason(), nullptr);
+  reads_.refuse = Status::kBusy;
+  post_stop(kcpc::StopReason::kPaused);  // a refresh after the stop
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest());
+    return target_->stale_reason() != nullptr;
+  }));
+  EXPECT_NE(std::string(target_->stale_reason()).find("REGS_GET"),
+            std::string::npos)
+      << target_->stale_reason();
+  const char* why = nullptr;
+  EXPECT_TRUE(target_->has_state(why)) << "the old snapshot stays";
+  reads_.refuse = Status::kOk;
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest());
+    return target_->stale_reason() == nullptr;
+  }));
+}
+
+// A refused edit does not go on showing the edited value as applied, even
+// when the refresh after it fails too.
+TEST_F(DebugTargetRemoteTest, ARefusedEditPutsTheFieldsBack) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest());
+    return target_->regs_editable();
+  }));
+  std::uint16_t const was = target_->regs().HL.w.l;
+  writes_.refuse = Status::kBusy;
+  reads_.refuse = Status::kBusy;
+  target_->regs().HL.w.l = 0xBEEF;
+  target_->commit_regs();
+  ASSERT_TRUE(soon([&] { return writes_.regs_sets.load() == 1; }));
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest());
+    return target_->regs().HL.w.l == was;
+  })) << "the refused 0xBEEF stayed in the field";
+  reads_.refuse = Status::kOk;
+}
+
+// Notes for the user are capped, and a repeat of the newest is dropped.
+TEST_F(DebugTargetRemoteTest, NotesAreCappedAndNotRepeated) {
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  writes_.refuse = Status::kBusy;
+  std::vector<std::string> notes;
+  target_->set_notify([&notes](const std::string& n) { notes.push_back(n); });
+  for (int i = 0; i < 40; ++i) {
+    std::string error;
+    ASSERT_TRUE(target_->wait_action(target_->submit_write(0x4000, 1), kWaitMs,
+                                     error));
+    EXPECT_FALSE(error.empty());
+  }
+  target_->poll_step_outcome();
+  EXPECT_EQ(notes.size(), 1u) << "forty equal refusals, one note";
+  target_->add_breakpoint(0x4000);  // not on this target: says so
+  target_->poll_step_outcome();
+  EXPECT_EQ(notes.size(), 2u);
+}
+
+// A paused core is polled slowly, so a change another client makes (which
+// raises no event) reaches the windows' cache without anything asking.
+TEST_F(DebugTargetRemoteTest, APausedCoreIsPolledForOthersChanges) {
+  run_.paused = true;
+  remote::DebugTiming t = test_timing();
+  t.paused_ms = 100;
+  ASSERT_TRUE(start_session(t)) << session_.status().why;
+  std::vector<dbg::Interest> const shown = {
+      {dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x4000, 4, false},
+      {dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, false}};
+  ASSERT_TRUE(frames_until_known(shown));
+  std::uint8_t const was = target_->read(dbg::View::kCpu, 0x4000);
+  // Another client's MEM_WRITE and REGS_SET: no event comes of either.
+  reads_.memory[0x4000] = static_cast<std::uint8_t>(was ^ 0xFF);
+  pc_override_ = 0x1234;
+  ASSERT_TRUE(soon([&] {
+    frame(shown);
+    return target_->read(dbg::View::kCpu, 0x4000) == (was ^ 0xFF) &&
+           target_->regs().PC.w.l == 0x1234;
+  })) << "a paused core's change by another client never showed";
+}
+
+// "Live" means 50 Hz, paused or not.
+TEST_F(DebugTargetRemoteTest, ALiveWindowRefreshesWhilePaused) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;  // paused poll: 60 s
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest(true));
+    const char* why = nullptr;
+    return target_->has_state(why);
+  }));
+  std::uint64_t const before = target_->refreshes();
+  EXPECT_TRUE(soon([&] {
+    frame(pc_interest(true));
+    return target_->refreshes() >= before + 5;
+  })) << "a Live window on a paused core is not refreshed";
+}
+
+// Taking control refetches: edits go against fresh registers.
+TEST_F(DebugTargetRemoteTest, AChangeOfControlRefetches) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(soon([&] {
+    frame(pc_interest());
+    const char* why = nullptr;
+    return target_->has_state(why);
+  }));
+  frame(pc_interest());
+  ASSERT_TRUE(settle());
+  std::uint64_t const before = target_->refreshes();
+  kcpc::Event e;
+  e.opcode = Opcode::kEvtControlChanged;
+  e.reason = kcpc::kControlTaken;
+  server_.post(e);
+  EXPECT_TRUE(soon([&] {
+    frame(pc_interest());
+    return target_->refreshes() > before;
+  }));
+}
+
+// A fetch whose caller gave up is not refreshed for any longer.
+TEST_F(DebugTargetRemoteTest, AnAbandonedFetchStopsBeingServed) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  gate_.close();
+  std::shared_ptr<const remote::DebugSnapshot> snap;
+  EXPECT_FALSE(target_->fetch(pc_interest(), 100, snap));
+  gate_.open();
+  ASSERT_TRUE(soon([&] { return target_->refreshes() >= 1; }));
+  ASSERT_TRUE(settle());
+  std::uint64_t const after = target_->refreshes();
+  ASSERT_TRUE(settle());
+  EXPECT_EQ(target_->refreshes(), after)
+      << "the service kept refreshing for a caller that left";
+}
+
+// -- How a step ends --------------------------------------------------------
+
+// The core's own stop for the step, posted before its reply.
+TEST_F(DebugTargetRemoteTest, AStepEndsOnItsStopPostedBeforeTheReply) {
+  run_.paused = true;
+  step_hook_ = [this](const kcpc::Cause& cause) {
+    post_stop(kcpc::StopReason::kStepDone, cause.client, cause.request);
+  };
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  target_->step_in();
+  std::string outcome = "?";
+  ASSERT_TRUE(target_->wait_step_done(kWaitMs, outcome));
+  EXPECT_EQ(outcome, "");
+}
+
+// Somebody else's pause ends a walk, also when its stop overtakes the
+// step's reply on its way to the session thread.
+TEST_F(DebugTargetRemoteTest, SomebodysPauseBeforeTheReplyEndsTheStep) {
+  run_.paused = true;
+  step_hook_ = [this](const kcpc::Cause&) {
+    post_stop(kcpc::StopReason::kPaused, 99, 7);
+  };
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  target_->step_over();
+  std::string outcome = "?";
+  ASSERT_TRUE(target_->wait_step_done(2000, outcome))
+      << "the pause was dropped and the step waits for its deadline";
+}
+
+TEST_F(DebugTargetRemoteTest, SomebodysPauseAfterTheReplyEndsTheStep) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  target_->step_out();
+  ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
+  ASSERT_TRUE(settle());
+  ASSERT_TRUE(target_->step_running());
+  post_stop(kcpc::StopReason::kPaused, 99, 7);
+  std::string outcome;
+  EXPECT_TRUE(target_->wait_step_done(2000, outcome));
+}
+
+// Our own pause, sent before the step, does not end it.
+TEST_F(DebugTargetRemoteTest, OurEarlierPauseDoesNotEndTheStep) {
+  run_.paused = true;
+  step_hook_ = [this](const kcpc::Cause& cause) {
+    post_stop(kcpc::StopReason::kPaused, cause.client, cause.request - 1);
+  };
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  target_->step_over();
+  ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
+  ASSERT_TRUE(settle());
+  EXPECT_TRUE(target_->step_running())
+      << "the stop of a pause sent before the step ended the step";
+  post_stop(kcpc::StopReason::kStepDone, run_.last_cause.client,
+            run_.last_cause.request);
+  std::string outcome;
+  EXPECT_TRUE(target_->wait_step_done(kWaitMs, outcome));
+}
+
+// Lost events may have held the step's stop.
+TEST_F(DebugTargetRemoteTest, AnOverrunEndsTheStep) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  target_->step_over();
+  ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
+  ASSERT_TRUE(settle());
+  ASSERT_TRUE(target_->step_running());
+  kcpc::Event e;
+  e.opcode = Opcode::kEvtOverrun;
+  e.dropped = 3;
+  server_.post(e);
+  std::string outcome;
+  EXPECT_TRUE(target_->wait_step_done(2000, outcome));
+}
+
+// A stop that never comes: the step is given up after its deadline.
+TEST_F(DebugTargetRemoteTest, AStepWithoutAStopEndsAtItsDeadline) {
+  run_.paused = true;
+  remote::DebugTiming t = test_timing();
+  t.step_timeout_ms = 50;
+  t.step_grace_ms = 50;
+  ASSERT_TRUE(start_session(t)) << session_.status().why;
+  target_->step_over();
+  ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
+  EXPECT_EQ(run_.last_step.timeout_ms, 50u);
+  std::string outcome;
+  ASSERT_TRUE(target_->wait_step_done(2000, outcome));
+  EXPECT_NE(outcome.find("never said"), std::string::npos) << outcome;
+}
+
+// -- The start-up order ---------------------------------------------------
+
+namespace {
+
+// A service whose on_connected() waits for the test.
+class HeldService : public remote::SessionService {
+ public:
+  void on_connected(kcpc::Client&) override {
+    entered = true;
+    gate.pass();
+  }
+  void on_disconnected() override {}
+  void on_event(const kcpc::ClientEvent&) override {}
+  int service(kcpc::Client&) override { return -1; }
+  Gate gate;
+  std::atomic<bool> entered{false};
+};
+
+}  // namespace
+
+// Whoever waits for the link to say connected may use the service at once:
+// the service hears of the connection first.
+TEST_F(DebugTargetRemoteTest, TheServiceKnowsOfTheConnectionBeforeTheLink) {
+  HeldService held;
+  held.gate.close();
+  remote::Options o;
+  o.port = server_.port();
+  o.service = &held;
+  session_.start(o);
+  ASSERT_TRUE(soon([&] { return held.entered.load(); }));
+  EXPECT_FALSE(session_.wait_link(remote::Link::kConnected, 200))
+      << "the link said connected while the service was still being told";
+  held.gate.open();
+  EXPECT_TRUE(session_.wait_link(remote::Link::kConnected, kWaitMs));
+  session_.stop();
+}
+
+// -- The text IPC's error paths -------------------------------------------
+
+TEST_F(DebugTargetRemoteTest, TheTextIpcRefusesWhatItCannotDo) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  auto ipc = [this](std::vector<std::string> args) {
+    return remote::debug_ipc(*target_, args);
+  };
+  EXPECT_EQ(ipc({"mem", "0x10000", "1"}).rfind("ERR 400 bad-range", 0), 0u);
+  EXPECT_EQ(ipc({"mem", "0", "0x10001"}).rfind("ERR 400 bad-range", 0), 0u);
+  EXPECT_EQ(ipc({"disasm", "0", "257"}).rfind("ERR 400 bad-range", 0), 0u);
+  EXPECT_EQ(ipc({"poke", "0", "0x100"}).rfind("ERR 400 bad-args", 0), 0u);
+  EXPECT_EQ(ipc({"reg", "set", "XY", "1"}).rfind("ERR 400 bad-reg", 0), 0u);
+  EXPECT_EQ(ipc({"reg", "set", "I", "0x100"}).rfind("ERR 400 bad-args", 0),
+            0u);
+  EXPECT_EQ(ipc({"step", "sideways"}).rfind("ERR 400 usage", 0), 0u);
+  EXPECT_EQ(ipc({"step", "to"}).rfind("ERR 400 bad-args", 0), 0u);
+  // A step while one is under way.
+  target_->step_over();
+  ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
+  EXPECT_EQ(ipc({"step", "in"}).rfind("ERR 409 busy", 0), 0u);
+  post_stop(kcpc::StopReason::kStepDone, run_.last_cause.client,
+            run_.last_cause.request);
+  std::string outcome;
+  ASSERT_TRUE(target_->wait_step_done(kWaitMs, outcome));
+  // reg set: what the window's commit sends; step to: Run to here.
+  EXPECT_EQ(ipc({"reg", "set", "hl", "0xBEEF"}), "OK\n");
+  EXPECT_EQ(writes_.last_mask, 1U << 3);
+  EXPECT_EQ(writes_.last_regs.hl, 0xBEEF);
+  EXPECT_EQ(ipc({"reg", "set", "PC", "&4000"}), "OK\n");
+  EXPECT_EQ(writes_.last_mask, kcpc::kRegBitPc);
+  step_hook_ = [this](const kcpc::Cause& cause) {
+    post_stop(kcpc::StopReason::kStepDone, cause.client, cause.request);
+  };
+  EXPECT_EQ(ipc({"step", "to", "0x4004"}), "OK\n");
+  EXPECT_EQ(run_.last_step.mode, static_cast<std::uint8_t>(kcpc::StepMode::kTo));
+  EXPECT_EQ(run_.last_step.addr, 0x4004);
+  std::string const state = ipc({"state"});
+  EXPECT_NE(state.find(" control=1"), std::string::npos) << state;
+  EXPECT_NE(state.find(" age_ms="), std::string::npos) << state;
+  // A core that does not answer: the read times out.
+  gate_.close();
+  EXPECT_EQ(ipc({"regs"}).rfind("ERR 504 timeout", 0), 0u);
+  gate_.open();
+}
+
+// Against a core that answers only at its 20 ms frame boundary, while it
+// runs: a refresh costs a few boundaries (the core's server answers one
+// read of a connection per boundary), never a timeout's worth, and the
+// running cap keeps it to a handful of requests.
+TEST_F(DebugTargetRemoteTest, ARefreshOfAPacedRunningCoreIsBounded) {
+  run_.paused = false;
+  paced_ms_ = 20;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  // The four windows' ranges: registers, Disassembly around PC, a Memory
+  // Hex page, the Stack and its probes.
+  std::vector<dbg::Interest> shown = {
+      {dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, false},
+      {dbg::View::kCpu, dbg::Anchor::kPc, -16, 272, false},
+      {dbg::View::kCpuRam, dbg::Anchor::kAbsolute, 0x0000, 512, false},
+      {dbg::View::kCpu, dbg::Anchor::kSp, 0, 64, false}};
+  for (int i = 0; i < 8; ++i) {
+    shown.push_back(
+        {dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x1000 * (i + 1), 3, false});
+  }
+  std::uint64_t const before = target_->refreshes();
+  ASSERT_TRUE(soon([&] {
+    frame(shown);
+    return target_->refreshes() >= before + 6;
+  }));
+  remote::DebugState const s = target_->state();
+  // REGS_GET, MEM_INFO (every few refreshes), then at most two reads per
+  // view per phase: CPU and RAM absolute, CPU anchored.
+  EXPECT_LE(s.refresh_requests, 2 + (3 * 2)) << "the running cap did not hold";
+  EXPECT_LE(s.refresh_ms, (s.refresh_requests + 2) * 20 + 40)
+      << s.refresh_requests << " requests took " << s.refresh_ms << " ms";
+}
+
+// An edit sent while a refresh is in flight drops that refresh: its replies
+// read the core before the edit, and must never be shown after it.
+TEST_F(DebugTargetRemoteTest, AnEditDropsTheRefreshInFlight) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  std::vector<dbg::Interest> const shown = {
+      {dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x4000, 4, false}};
+  ASSERT_TRUE(frames_until_known(shown));
+  std::uint8_t const was = target_->read(dbg::View::kCpu, 0x4000);
+  frame(shown);
+  ASSERT_TRUE(settle());
+  gate_.close();
+  post_stop(kcpc::StopReason::kPaused);  // a refresh, held at REGS_GET
+  ASSERT_TRUE(soon([&] {
+    frame(shown);
+    return gate_.someone_waiting();
+  }));
+  std::uint64_t const before = target_->refreshes();
+  std::uint64_t const ticket =
+      target_->submit_write(0x4000, static_cast<byte>(was ^ 0xFF));
+  ASSERT_TRUE(soon([&] { return !target_->idle(); }));
+  gate_.open();
+  std::string error = "?";
+  ASSERT_TRUE(target_->wait_action(ticket, kWaitMs, error));
+  EXPECT_EQ(error, "");
+  ASSERT_TRUE(soon([&] {
+    frame(shown);
+    return target_->read(dbg::View::kCpu, 0x4000) == (was ^ 0xFF);
+  }));
+  ASSERT_TRUE(settle());
+  EXPECT_EQ(target_->refreshes(), before + 1)
+      << "the refresh read before the edit was published after it";
+}
+
+// One list says which DevTools window a --connect frontend draws, and every
+// consumer gives the same answer: the window table, DevToolsUI against a
+// remote target (what it draws, what its menus offer), the menus' shared
+// predicate and the frontend's `devtools show`.
+TEST_F(DebugTargetRemoteTest, EveryConsumerAgreesWhichWindowsAreOnTheWire) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  koncpc_test::HeadlessImGui gui;
+  DevToolsUI dt;
+  dt.set_debug_target(target_.get());
+  for (const DevToolsWindowInfo& w : kDevToolsWindows) dt.toggle_window(w.key);
+  ASSERT_TRUE(soon([&] {
+    gui.frame([&dt] { dt.render(); });
+    const char* why = nullptr;
+    return target_->has_state(why);
+  }));
+  gui.settled_frames([&dt] { dt.render(); });
+  int const port = koncpc_connect_port();
+  koncpc_connect_set_port(1);  // the menus' predicate asks the mode
+  for (const DevToolsWindowInfo& w : kDevToolsWindows) {
+    bool const wire = w.on_the_wire;
+    EXPECT_EQ(koncpc_debug_window_on_the_wire(w.key), wire) << w.key;
+    EXPECT_EQ(koncpc_debug_window_available(w.key), wire) << w.key;
+    EXPECT_EQ(dt.window_available(w.key), wire) << w.key;
+    EXPECT_EQ(dt.window_drawn(w.key), wire) << w.key;
+    std::optional<std::string> const reply =
+        koncpc_connect_ipc({"devtools", "show", w.key});
+    EXPECT_EQ(!reply.has_value(), wire) << w.key;
+    if (reply) EXPECT_EQ(reply->rfind("ERR 409 not-on-the-wire", 0), 0u);
+  }
+  EXPECT_FALSE(koncpc_debug_window_available("$vkbd"));
+  koncpc_connect_set_port(port);
+  EXPECT_TRUE(koncpc_debug_window_available("breakpoints"))
+      << "locally every window is offered";
 }

@@ -3063,3 +3063,15 @@ TEST_F(IpcFlashingFrameTest, ScreenshotOfARunningMachineIsOneWholeFrame) {
   std::error_code ec;
   std::filesystem::remove(png, ec);
 }
+
+// The text IPC's `disasm` output, byte for byte: the decoder grew a reader
+// form for --connect (beads-3sp.6), and a normal instance's text is pinned.
+TEST_F(IpcServerTest, DisasmTextIsUnchanged) {
+  send_command("mem write 0x9000 CD05403E42DDCB7F061805");
+  EXPECT_EQ(send_command("disasm 0x9000 4"),
+            "OK\n"
+            "9000:   cd0540 call $4005\n"
+            "9003:     3e42 ld a,$42\n"
+            "9005: ddcb7f06 rlc (ix+$7f)\n"
+            "9009:     1805 jr $05  ; $9010\n");
+}

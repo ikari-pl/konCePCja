@@ -125,23 +125,23 @@ std::string debug_ipc(DebugTarget& target,
   std::shared_ptr<const DebugSnapshot> snap;
   if (cmd == "state") {
     DebugState const s = target.state();
-    const char* why = nullptr;
-    bool const control = target.can_control(why);
+    bool const control = s.control;
     char reply[256];
     std::snprintf(reply, sizeof(reply),
                   "OK generation=%llu regs=%d step=%d refreshes=%llu "
                   "breakpoint_stops=%llu failures=%d age_ms=%lld "
-                  "refresh_ms=%lld control=%d",
+                  "refresh_ms=%lld requests=%d control=%d",
                   static_cast<unsigned long long>(s.generation),
                   s.have_regs ? 1 : 0, s.step_running ? 1 : 0,
                   static_cast<unsigned long long>(s.refreshes),
                   static_cast<unsigned long long>(s.breakpoint_stops),
                   s.failures, static_cast<long long>(s.age_ms),
-                  static_cast<long long>(s.refresh_ms), control ? 1 : 0);
+                  static_cast<long long>(s.refresh_ms), s.refresh_requests,
+                  control ? 1 : 0);
     std::string line = reply;
     // why= and last_error= are free text, last on the line.
     if (!s.last_error.empty()) line += " last_error=" + s.last_error;
-    if (!control && why != nullptr) line += std::string(" why=") + why;
+    if (!control) line += " why=" + s.why;
     return line + "\n";
   }
   if (cmd == "live" && args.size() == 2 &&
