@@ -528,7 +528,23 @@ void mem_load(void* self, const void* buf) {
   size_t blob_exp_len = 0;
   std::memcpy(&blob_exp_len, b + 1 + offsetof(mem_state, expansion_len),
               sizeof(size_t));
-  std::memcpy(self, b + 1, blob_state);
+  // The firmware (lower_rom/upper_rom) is configuration, not machine state:
+  // keep the live images, so a snapshot cannot install its own OS or BASIC
+  // (a KCDV from another firmware, or a crafted one, would otherwise persist
+  // across every reset). Copy the blob's own state (blob_state bytes: older
+  // versions are shorter) around the ROM region; whatever it does not cover
+  // keeps its live value.
+  static_assert(offsetof(mem_state, upper_rom) ==
+                offsetof(mem_state, lower_rom) + sizeof(mem_state::lower_rom));
+  constexpr size_t kRomsAt = offsetof(mem_state, lower_rom);
+  constexpr size_t kAfterRoms =
+      offsetof(mem_state, upper_rom) + sizeof(mem_state::upper_rom);
+  // Every version's state (v1 ends at pgx_save) runs past the ROMs.
+  static_assert(offsetof(mem_state, pgx_save) > kAfterRoms);
+  std::memcpy(self, b + 1, std::min(blob_state, kRomsAt));
+  if (blob_state > kAfterRoms)
+    std::memcpy(static_cast<uint8_t*>(self) + kAfterRoms, b + 1 + kAfterRoms,
+                blob_state - kAfterRoms);
   if (b[0] == 1) pgx_power_on(m);
   if (b[0] < 3) m->pgx_busy = 0;
   m->pgx_busy_frames = busy_frames;
@@ -540,6 +556,15 @@ void mem_load(void* self, const void* buf) {
   m->cart_banks = cart_banks;
   m->asic = asic;
   std::memcpy(m->roms, saved_roms, sizeof(saved_roms));
+  // The blob can come from a file (the .SNA KCDV chunk): never take host
+  // pointers from it (the fast-seam tables are rebuilt), and keep the
+  // index-like banking fields in range.
+  std::memset(m->rd_bank, 0, sizeof(m->rd_bank));
+  std::memset(m->wr_bank, 0, sizeof(m->wr_bank));
+  m->fast_dirty = 1;
+  if (m->cart_lower_slot > 2) m->cart_lower_slot = 0;
+  m->cart_lower &= 7;
+  m->ram_ext &= 7;
   // Restore expansion RAM contents when the live buffer matches the saved size.
   if (exp && exp_len && blob_exp_len == exp_len)
     std::memcpy(exp, b + 1 + blob_state, exp_len);
@@ -616,6 +641,14 @@ void mem_attach_expansion(const Device* dev, uint8_t* buf, size_t len) {
   m->expansion_len = len - (len % 0x10000);  // whole 64K banks only
   if (m->expansion_len == 0) m->expansion = nullptr;
   m->fast_dirty = 1;
+}
+
+// RMR2 as last written (0xA0 | membank << 3 | the cartridge page); the
+// register-page membank (3) is the ASIC's page_on, which the caller adds.
+uint8_t mem_cart_rmr2(const Device* dev) {
+  const mem_state* m = static_cast<const mem_state*>(dev->self);
+  return static_cast<uint8_t>(0xA0 | (m->cart_lower_slot << 3) |
+                              (m->cart_lower & 7));
 }
 
 // Plus (6128+): overlay the low/high ROM windows with a parsed CPR image of

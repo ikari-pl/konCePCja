@@ -58,8 +58,9 @@ void vid_render_frame(const uint8_t* ram, uint8_t mode, const uint8_t* ink,
  * (VSYNC edges). */
 typedef struct VideoRegs {
   uint8_t mode;
-  uint32_t frames; /* completed frames */
-  int cur_row;     /* active line currently being filled */
+  uint32_t frames;       /* completed frames */
+  int cur_row;           /* active line currently being filled */
+  int sprite_candidates; /* Plus: sprites this line's cull kept (0..16) */
 } VideoRegs;
 
 size_t video_state_size(void);
