@@ -628,7 +628,8 @@ std::vector<dbg::Interest> DebugTarget::interests_locked(
 
 bool DebugTarget::forced_locked() const {
   // A fetch still waiting whose request no refresh has answered yet.
-  std::uint64_t const answered = published_ != nullptr ? published_->answers : 0;
+  std::uint64_t const answered =
+      published_ != nullptr ? published_->answers : 0;
   return !ipc_asks_.empty() && ipc_asks_.rbegin()->first > answered;
 }
 

@@ -346,8 +346,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   Clock::time_point window_time_;
   // The text IPC's fetches waiting, each with its own ranges, by request.
   std::map<std::uint64_t, std::vector<dbg::Interest>> ipc_asks_;
-  bool stale_ = true;            // a stop, reset, control change or edit since
-  bool wanted_ = false;          // a window shows a range the cache lacks
+  bool stale_ = true;        // a stop, reset, control change or edit since
+  bool wanted_ = false;      // a window shows a range the cache lacks
   std::uint64_t asked_ = 0;  // fetch() requests made
   std::shared_ptr<Refresh> refresh_;  // in flight, or null
   Clock::time_point last_refresh_;    // the last one started

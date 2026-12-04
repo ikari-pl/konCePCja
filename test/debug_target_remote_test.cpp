@@ -899,7 +899,8 @@ TEST_F(DebugTargetRemoteTest, ConcurrentFetchesKeepTheirOwnRanges) {
   ASSERT_TRUE(soon([&] { return gate_.someone_waiting(); }));
   std::shared_ptr<const remote::DebugSnapshot> quick;
   EXPECT_FALSE(target_->fetch(
-      {{dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x6000, 4, false}}, 50, quick));
+      {{dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x6000, 4, false}}, 50,
+      quick));
   gate_.open();
   waiter.join();
   ASSERT_TRUE(slow_ok) << "the other fetch's timeout took this one's forcing";
@@ -924,7 +925,8 @@ TEST_F(DebugTargetRemoteTest, StackContextKeepsTheRunningPace) {
     // What the Stack derives from the shown values: three bytes before each.
     for (int i = 0; i < 8; ++i) {
       int const at = (want.sp + (i * 2)) & 0xFFFF;
-      int const value = reads_.memory[at] | (reads_.memory[(at + 1) & 0xFFFF] << 8);
+      int const value =
+          reads_.memory[at] | (reads_.memory[(at + 1) & 0xFFFF] << 8);
       v.push_back({dbg::View::kCpu, dbg::Anchor::kAbsolute,
                    (value + (turn.load() * 0x100)) & 0xFFFF, 3, false,
                    /*derived=*/true});
@@ -938,7 +940,8 @@ TEST_F(DebugTargetRemoteTest, StackContextKeepsTheRunningPace) {
   }));
   std::uint64_t const before = target_->refreshes();
   auto const t0 = std::chrono::steady_clock::now();
-  while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500)) {
+  while (std::chrono::steady_clock::now() - t0 <
+         std::chrono::milliseconds(500)) {
     turn.fetch_add(1);  // the values move: last frame's context is not there
     frame(shown());
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1233,8 +1236,8 @@ TEST_F(DebugTargetRemoteTest, RegSetSendsOnlyTheNamedRegister) {
   ASSERT_TRUE(start_session()) << session_.status().why;
   std::shared_ptr<const remote::DebugSnapshot> snap;
   ASSERT_TRUE(target_->fetch(pc_interest(), kWaitMs, snap));
-  EXPECT_EQ(remote::debug_ipc(*target_, {"reg", "set", "HL",
-                                         std::to_string(snap->regs.hl)}),
+  EXPECT_EQ(remote::debug_ipc(
+                *target_, {"reg", "set", "HL", std::to_string(snap->regs.hl)}),
             "OK\n");
   EXPECT_EQ(writes_.last_mask, 1U << 3) << "a value it already held";
   EXPECT_EQ(writes_.last_regs.hl, snap->regs.hl);
