@@ -325,6 +325,7 @@ struct FakeInput {
     };
     c.text = [this](const std::string& text, std::uint32_t& pending,
                     std::string& message) {
+      if (before_text) before_text();
       std::scoped_lock const lock(mutex);
       if (text.find("~NOPE~") != std::string::npos) {
         message = "unknown key: NOPE";
@@ -411,6 +412,9 @@ struct FakeInput {
   // Called by KEY before it takes the mutex, on the server's reader thread:
   // a test holds the session's sends back with it.
   std::function<void()> before_key;
+  // The same for TEXT: holds the session in a request that takes no key
+  // lock on the server, so control can change hands meanwhile.
+  std::function<void()> before_text;
 };
 
 // A machine with chips, a symbol table and a frame. The table posts

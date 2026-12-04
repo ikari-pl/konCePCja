@@ -172,6 +172,10 @@ class RemoteSessionTest : public ::testing::Test {
     o.client_name = "remote_session_test";
     o.sink = sink_.fn();
     o.after_run_state_reply = std::move(after_reply);
+    o.notice = [this](const std::string& why) {
+      std::scoped_lock const lock(notices_mutex_);
+      notices_.push_back(why);
+    };
     session_.start(o);
     ASSERT_TRUE(session_.wait_link(remote::Link::kConnected, kWaitMs))
         << session_.status().why;
@@ -201,6 +205,8 @@ class RemoteSessionTest : public ::testing::Test {
   kcpc_fake::FakeDevtools devtools_;
   kcpc_fake::FakeInput input_;
   Sink sink_;
+  std::mutex notices_mutex_;
+  std::vector<std::string> notices_;  // Options::notice
   remote::Session session_;
 };
 
@@ -425,8 +431,9 @@ struct KeyGate {
   bool open = false;
   int entered = 0;
 
-  void install(kcpc_fake::FakeInput& input, std::shared_ptr<KeyGate> self) {
-    input.before_key = [self] {
+  void install(kcpc_fake::FakeInput& input, std::shared_ptr<KeyGate> self,
+               bool on_text = false) {
+    (on_text ? input.before_text : input.before_key) = [self] {
       std::unique_lock lock(self->m);
       if (!self->armed) return;
       ++self->entered;
@@ -621,7 +628,7 @@ TEST_F(RemoteSessionTest, ReleaseOwnLetsGoOfThisFrontendsLinesOnly) {
   own.kind = remote::InputOp::Kind::kReleaseOwn;
   ASSERT_EQ(session_.post_input(own), remote::InputQueued::kQueued);
   ASSERT_TRUE(soon([&] { return input_.events().size() == 4; }));
-  EXPECT_EQ(input_.events(), (Log{"K8.5d", "K2.5d", "K2.5u", "K8.5u"}));
+  EXPECT_EQ(input_.events(), (Log{"K8.5d", "K2.5d", "K8.5u", "K2.5u"}));
   EXPECT_EQ(input_.row(7), 0xF7) << "another source's key stays down";
 }
 
@@ -864,6 +871,119 @@ TEST_F(RemoteSessionTest, ControlTakenMidBatchLeavesNothingHeld) {
   ASSERT_TRUE(
       soon([&] { return input_.count(&kcpc_fake::FakeInput::presses) == 2; }));
   EXPECT_EQ(input_.row(8), 0xDF);
+}
+
+// Control goes elsewhere while a press waits in the queue behind a request
+// in flight: the core let go of what it held of ours, but the queued press
+// is still owed its release, so it stays in the shadow (rebuilt from the
+// queue, not emptied).
+TEST_F(RemoteSessionTest, AQueuedPressStaysOwedWhenControlIsTaken) {
+  auto gate = std::make_shared<KeyGate>();
+  GateOpener const opener{gate};
+  gate->install(input_, gate, /*on_text=*/true);
+  start_session();
+  ASSERT_EQ(session_.post_input(text_op("x")), remote::InputQueued::kQueued);
+  ASSERT_TRUE(gate->wait_entered(1));
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  kcpc::Client other;
+  kcpc::ClientOptions options;
+  kcpc::Result r;
+  ASSERT_TRUE(other.connect(server_.port(), options, r)) << r.message;
+  kcpc::ControlReply reply;
+  ASSERT_TRUE(other.acquire_control(/*force=*/true, reply).ok());
+  ASSERT_TRUE(soon([&] { return !session_.status().is_controller(); }));
+  EXPECT_EQ(session_.held_lines()[8], 1U << 5)
+      << "the queued press was forgotten: its release would be skipped";
+}
+
+// Focus loss with Shift+A held: A goes up before SHIFT.
+TEST_F(RemoteSessionTest, FocusLossReleasesKeysBeforeModifiers) {
+  start_session();
+  remote::RemoteInputSink sink(session_, nullptr);
+  sink.key(kKeyA | MOD_CPC_SHIFT, true, true);
+  sink.release_all();
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 4; }));
+  EXPECT_EQ(input_.events(), (Log{"K2.5d", "K8.5d", "K8.5u", "K2.5u"}));
+}
+
+// A press the core did not answer, with only presses after it, is not taken
+// for held: the next press of the same key is sent.
+TEST_F(RemoteSessionTest, AnUnansweredPressIsSentAgain) {
+  auto gate = std::make_shared<KeyGate>();
+  GateOpener const opener{gate};
+  gate->install(input_, gate);
+  start_session(nullptr, 1000, 256, /*call_timeout_ms=*/400);
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(gate->wait_entered(1));
+  ASSERT_EQ(session_.post_input(key_op(8, 4, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] {
+    return session_.status().last_drop == remote::DropReason::kTimeout;
+  }));
+  gate->release();
+  // Both reach the core late (the second press waited behind the first).
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 2; }))
+      << input_.events().size();
+  ASSERT_TRUE(session_.call(remote::Command::kPause, kWaitMs).ok());  // drain
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 3; }))
+      << "the press was skipped as already held";
+  EXPECT_EQ(input_.events().back(), "K8.5d");
+}
+
+// Command::kKeysRelease lets go of everything: the same key goes down again.
+TEST_F(RemoteSessionTest, TheKeysReleaseCommandClearsTheShadow) {
+  start_session();
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 1; }));
+  ASSERT_TRUE(session_.call(remote::Command::kKeysRelease, kWaitMs).ok());
+  EXPECT_EQ(session_.held_lines()[8], 0);
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 3; }));
+  EXPECT_EQ(input_.events(), (Log{"K8.5d", "R", "K8.5d"}));
+}
+
+// A paste dropped with the rest of a batch after a timeout is told about.
+TEST_F(RemoteSessionTest, APasteDroppedAfterATimeoutIsToldAbout) {
+  auto gate = std::make_shared<KeyGate>();
+  GateOpener const opener{gate};
+  gate->install(input_, gate);
+  start_session(nullptr, 1000, 256, /*call_timeout_ms=*/400);
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  ASSERT_TRUE(gate->wait_entered(1));
+  remote::InputOp paste = text_op("run\n");
+  paste.paste = 7;
+  ASSERT_EQ(session_.post_input(paste), remote::InputQueued::kQueued);
+  ASSERT_TRUE(soon([&] {
+    std::scoped_lock const lock(notices_mutex_);
+    return !notices_.empty();
+  }));
+  std::scoped_lock const lock(notices_mutex_);
+  EXPECT_NE(notices_[0].find("paste"), std::string::npos) << notices_[0];
+}
+
+// A paste over 64 KiB is cut, and the caller is told how much went.
+TEST_F(RemoteSessionTest, ALongPasteIsCutAndSaysWhere) {
+  start_session();
+  std::vector<std::string> notices;
+  remote::RemoteInputSink sink(
+      session_, [&](const std::string& why) { notices.push_back(why); });
+  std::string const text(remote::kMaxPasteBytes + 5000, 'a');
+  std::size_t cut_at = 0;
+  EXPECT_EQ(sink.type_text(text, &cut_at), remote::InputQueued::kQueued);
+  EXPECT_GT(cut_at, 0u);
+  EXPECT_LE(cut_at, remote::kMaxPasteBytes);
+  ASSERT_FALSE(notices.empty());
+  EXPECT_NE(notices.back().find("cut"), std::string::npos);
+  std::size_t none = 1;
+  EXPECT_EQ(sink.type_text("ab", &none), remote::InputQueued::kQueued);
+  EXPECT_EQ(none, 0u);
 }
 
 namespace {

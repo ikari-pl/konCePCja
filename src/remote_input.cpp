@@ -155,7 +155,8 @@ void RemoteInputSink::key_direct(CPCScancode key, bool pressed,
 
 void RemoteInputSink::type_autocmd(const std::string& text) { type_text(text); }
 
-InputQueued RemoteInputSink::type_text(const std::string& autocmd) {
+InputQueued RemoteInputSink::type_text(const std::string& autocmd,
+                                       std::size_t* cut_at) {
   // Well inside TEXT's 64 KiB string, and small enough that one request
   // never holds the session thread for long.
   constexpr std::size_t kTextChunk = 1024;
@@ -192,6 +193,7 @@ InputQueued RemoteInputSink::type_text(const std::string& autocmd) {
               "token names (no CONTROL+letter, no emulator commands)");
     }
   }
+  if (cut_at != nullptr) *cut_at = cut ? bytes : 0;
   if (cut && notice_) {
     notice_("The paste was cut at " + std::to_string(kMaxPasteBytes / 1024) +
             " KiB: the remote core takes no more at once");

@@ -334,7 +334,12 @@ std::string remote_command(const std::vector<std::string>& parts,
         typed += text[i];
       }
     }
-    return queued_reply(remote_input().type_text(typed));
+    std::size_t cut_at = 0;
+    remote::InputQueued const queued = remote_input().type_text(typed, &cut_at);
+    if (queued == remote::InputQueued::kQueued && cut_at != 0) {
+      return "OK truncated=" + std::to_string(cut_at) + "\n";
+    }
+    return queued_reply(queued);
   }
 #ifdef KONCPC_SDL
   if (parts[1] == "joy" && parts.size() == 5) {

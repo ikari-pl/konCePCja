@@ -1871,6 +1871,7 @@ struct ControlRace {
   bool armed = true;
   bool contended = false;  // the racer waits for the control lock
   bool raced = false;      // the racer changed control and heard of it
+  bool hung = false;       // the hold ran out: neither happened
 
   void on(kcpc::ControlStep at, std::uint32_t client) {
     std::unique_lock lock(m);
@@ -1884,8 +1885,10 @@ struct ControlRace {
     held = client;
     cv.notify_all();
     // Without the fix the racer's change lands here; with it, the racer
-    // waits for this hook, and says so through kContended.
-    cv.wait(lock, [&] { return contended || raced; });
+    // waits for this hook, and says so through kContended. Bounded: a
+    // regression fails the test (hung) instead of hanging the runner.
+    hung = !cv.wait_for(lock, std::chrono::seconds(10),
+                        [&] { return contended || raced; });
   }
   bool wait_held() {
     std::unique_lock lock(m);
@@ -1941,6 +1944,7 @@ TEST_F(KcpcClientTest, TheLastControlEventNamesTheController) {
   });
   f_thread.join();
   q_thread.join();
+  EXPECT_FALSE(race->hung) << "the server hook waited out its bound";
   ASSERT_NE(q, nullptr);
   ASSERT_EQ(server_.controller(), forcer->client_id());
 
@@ -1989,6 +1993,7 @@ TEST_F(KcpcClientTest, ARunStateReplyIsOrderedWithControlEvents) {
   });
   f_thread.join();
   ask.join();
+  EXPECT_FALSE(race->hung) << "the server hook waited out its bound";
   ASSERT_EQ(server_.controller(), forcer->client_id());
   // Whatever arrived, in whatever order the server sent it, the asker's
   // word is F once F's event is in.
@@ -2029,6 +2034,7 @@ TEST_F(KcpcClientTest, ALeavingControllerAndATakeoverAreOrdered) {
   });
   t_thread.join();
   leave.join();
+  EXPECT_FALSE(race->hung) << "the server hook waited out its bound";
   ASSERT_TRUE(soon([&] { return server_.controller() == taker->client_id(); }));
   std::uint32_t last = 1;
   ASSERT_TRUE(last_controller(*observer, 2, last));

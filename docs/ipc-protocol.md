@@ -111,7 +111,10 @@ the core's typing queue types in step with its keyboard scans. Host chords
 frontend. A press sends its SHIFT and CONTROL lines before the key line, a
 release the key line first, so the core never scans a key without its
 modifiers. A line already as asked (a gamepad stick held past its threshold
-repeats its press) is not sent again. A release is sent at once, never held
+repeats its press) is not sent again. The frontend knows only the lines it
+pressed: a line it holds that the core's own text IPC or typing queue lets go
+of is not noticed, and stays up on the core until the key is released and
+pressed again in the window. A release is sent at once, never held
 back as the local keyboard manager may: a key held for less than a CPC frame
 may go unseen, as on the real keyboard. When the window loses focus the
 frontend lets go of the keys it holds, and only those (one `KEY` up per
@@ -138,7 +141,7 @@ answers only this:
 | `remote fullscreen [on\|off\|toggle]` | The window to fullscreen, back, or the other way (default); answers `OK fullscreen=0\|1` once the main loop applied it. The last frame is drawn again, connected or not |
 | `remote key <name>` | Presses and releases a host key (SDL key name, e.g. `F1`) in the window, through its own keymap and actions, as if typed. A test window (`KONCPC_TEST_WINDOW`) drops it like any host key |
 | `remote keydown <name> [shift\|ctrl\|alt\|gui]...`, `remote keyup <name> [...]` | One host key event in the window, down or up, with modifiers: the same path as `remote key`, so a script can hold a key on the core. `OK` means the event was handed to the window's event loop; what reached the core is read from `remote` (`input_sent`, `input_dropped`, `last_drop`). `ERR 409 not-controller` as an observer, `ERR 503 not-connected` without a link, `ERR 400 unknown-key`/`unknown-modifier` |
-| `remote type <text>` | Types the rest of the line, verbatim, as paste and the virtual keyboard do (KCPC `TEXT`); `\n` is RETURN. `OK` once queued; `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 503 busy` (the input queue is full) |
+| `remote type <text>` | Types the rest of the line, spaces included, as paste and the virtual keyboard do (KCPC `TEXT`); `\n` is RETURN. A `~` is left out, as the CPC cannot type it, so `~KEY~` tokens cannot be sent this way. `OK` once queued, `OK truncated=<bytes>` when the text passed 64 KiB and only that much was queued; `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 503 busy` (the input queue is full) |
 | `remote joy <0\|1> <up\|down\|left\|right\|fire1\|fire2> <down\|up>` | A joystick control, as a gamepad presses it (joystick-presses-keys mode applies). Answers as `remote keydown` |
 | `remote focus lost` | The window loses the keyboard focus: the frontend lets go of the keys it holds (`KEY` ups), and only those. Answers as `remote keydown` |
 | `remote wait connected\|disconnected [ms]` | Waits for the link; `ERR 504 timeout <status>` |

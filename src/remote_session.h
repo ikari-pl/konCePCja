@@ -213,6 +213,9 @@ class Session {
   // (see "Input"). An event the shadow makes empty is kQueued.
   InputQueued post_input(std::vector<InputOp> event);
   InputQueued post_input(InputOp op);
+  // The lines this frontend holds down on the core once the queue is sent
+  // (set bit = down), for diagnostics and tests.
+  kcpc::KeyMatrix held_lines() const;
   // Counts input the caller could not even turn into a request.
   void note_dropped(std::uint64_t count, DropReason why);
   // Runs a request and waits for it; kTimeout when the session did not get
@@ -270,7 +273,8 @@ class Session {
   Subscribed subscribe_interval(std::uint32_t interval);
   // Sends the queued input, in order (the session thread).
   void send_input();
-  // The shadow as the queue leaves it, replayed from nothing (mutex_ held).
+  // The shadow as the queue leaves it: what the core took, then the queue
+  // replayed over it (mutex_ held).
   void rebuild_shadow_locked();
   void finish_jobs(const kcpc::Result& why);
   void set_down(const std::string& why);
@@ -304,6 +308,13 @@ class Session {
   // The lines this frontend holds down on the core once the queue is sent:
   // one bit per line, rows 0 to 9 (see "Input").
   kcpc::KeyMatrix shadow_{};
+  // What the core took of this client's lines: KEYs it answered OK, since
+  // the last KEYS_RELEASE, loss of control or connection. shadow_ is this
+  // plus the queue.
+  kcpc::KeyMatrix sent_shadow_{};
+  // Bumped when control goes elsewhere: a KEY answered after it is not
+  // held (the takeover let go of it).
+  std::uint64_t control_epoch_ = 0;
   // What on_event() noted for the session thread.
   bool frame_pending_ = false;
   std::uint64_t frame_number_ = 0;

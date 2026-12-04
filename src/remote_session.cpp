@@ -196,12 +196,14 @@ InputQueued Session::post_input(std::vector<InputOp> event) {
       // The core let go of this client's keys when its connection ended.
       status_.input_dropped += event.size();
       status_.last_drop = DropReason::kNotConnected;
+      sent_shadow_.fill(0);
       shadow_.fill(0);
       return InputQueued::kNotConnected;
     }
     if (!client_.is_controller()) {
       status_.input_dropped += event.size();
       status_.last_drop = DropReason::kObserver;
+      sent_shadow_.fill(0);
       shadow_.fill(0);
       return InputQueued::kObserver;
     }
@@ -211,18 +213,28 @@ InputQueued Session::post_input(std::vector<InputOp> event) {
     bool release = false;
     for (InputOp& op : event) {
       if (op.kind == InputOp::Kind::kReleaseOwn) {
-        // KEY ups for exactly the lines held.
+        // KEY ups for exactly the lines held: the keys first, SHIFT and
+        // CONTROL (row 2, bits 5 and 7) last, so no scan sees a key without
+        // the modifiers it was pressed with.
+        auto const up = [&](std::uint8_t row, std::uint8_t bit) {
+          if ((shadow[row] & (1U << bit)) == 0) return;
+          InputOp line;
+          line.key.row = row;
+          line.key.bit = bit;
+          line.key.down = 0;
+          send.push_back(line);
+          release = true;
+        };
+        auto const modifier = [](std::uint8_t row, std::uint8_t bit) {
+          return row == 2 && (bit == 5 || bit == 7);
+        };
         for (std::uint8_t row = 0; row < kcpc::kKeyRows; ++row) {
           for (std::uint8_t bit = 0; bit < 8; ++bit) {
-            if ((shadow[row] & (1U << bit)) == 0) continue;
-            InputOp up;
-            up.key.row = row;
-            up.key.bit = bit;
-            up.key.down = 0;
-            send.push_back(up);
-            release = true;
+            if (!modifier(row, bit)) up(row, bit);
           }
         }
+        up(2, 5);
+        up(2, 7);
         shadow.fill(0);
         continue;
       }
@@ -241,7 +253,7 @@ InputQueued Session::post_input(std::vector<InputOp> event) {
         InputOp all;
         all.kind = InputOp::Kind::kReleaseAll;
         input_.push_back(std::move(all));
-        shadow_.fill(0);
+        rebuild_shadow_locked();
       }
       return InputQueued::kFull;
     }
@@ -252,6 +264,11 @@ InputQueued Session::post_input(std::vector<InputOp> event) {
   return InputQueued::kQueued;
 }
 
+kcpc::KeyMatrix Session::held_lines() const {
+  std::scoped_lock const lock(mutex_);
+  return shadow_;
+}
+
 void Session::note_dropped(std::uint64_t count, DropReason why) {
   std::scoped_lock const lock(mutex_);
   status_.input_dropped += count;
@@ -259,7 +276,7 @@ void Session::note_dropped(std::uint64_t count, DropReason why) {
 }
 
 void Session::rebuild_shadow_locked() {
-  shadow_.fill(0);
+  shadow_ = sent_shadow_;
   for (const InputOp& op : input_) apply_to_shadow(shadow_, op);
 }
 
@@ -425,6 +442,7 @@ bool Session::connect_once(std::string& why) {
     status_.why = ring ? std::string() : ring_why;
     // Nothing of this client's is down on the core: its last connection's
     // end let go of it (the server's release_held()).
+    sent_shadow_.fill(0);
     shadow_.fill(0);
   }
   LOG_INFO("--connect: connected to the core on port "
@@ -649,6 +667,11 @@ kcpc::Result Session::run_command(Command command) {
         return r;
       }
       r = client_.keys_release();
+      if (r.ok()) {
+        std::scoped_lock const lock(mutex_);
+        sent_shadow_.fill(0);
+        rebuild_shadow_locked();
+      }
       break;
   }
   std::scoped_lock const lock(mutex_);
@@ -703,13 +726,25 @@ void Session::send_input() {
   bool abandoned = false;  // a request went unanswered: drop the rest
   std::uint32_t cut_paste = 0;
   DropReason why = DropReason::kNone;
+  std::vector<std::uint32_t> told;  // pastes the user was told were cut
   std::string notice;
+  auto const paste_lost = [&](const InputOp& op, const std::string& how) {
+    if (op.kind != InputOp::Kind::kText || op.paste == 0) return;
+    if (std::find(told.begin(), told.end(), op.paste) != told.end()) return;
+    told.push_back(op.paste);
+    if (!notice.empty()) notice += "; ";
+    notice += how;
+  };
   for (const InputOp& op : ops) {
     bool const connected = client_.connected();
     if (abandoned || !connected || !client_.is_controller() ||
         (op.paste != 0 && op.paste == cut_paste)) {
       // Unsent: a release among it is owed only while the link is up (its
       // end lets go of everything this client holds).
+      paste_lost(op,
+                 "A paste was not sent: an earlier request of the "
+                 "frontend's went unanswered, or control or the link "
+                 "was lost");
       ++dropped;
       if (connected && op.is_release()) lost_release = true;
       if (connected && !client_.is_controller()) lost_control = true;
@@ -723,6 +758,11 @@ void Session::send_input() {
         }
       }
       continue;
+    }
+    std::uint64_t epoch = 0;
+    {
+      std::scoped_lock const lock(mutex_);
+      epoch = control_epoch_;
     }
     kcpc::Result r;
     switch (op.kind) {
@@ -741,6 +781,10 @@ void Session::send_input() {
     }
     if (r.ok()) {
       ++sent;
+      // What the core holds of ours, unless control changed hands while
+      // the request was out (the takeover let go of it).
+      std::scoped_lock const lock(mutex_);
+      if (epoch == control_epoch_) apply_to_shadow(sent_shadow_, op);
       continue;
     }
     ++dropped;
@@ -760,10 +804,11 @@ void Session::send_input() {
     }
     if (op.kind == InputOp::Kind::kText && op.paste != 0) {
       cut_paste = op.paste;
-      notice = "The paste was cut short: the core " +
-               std::string(r.outcome == kcpc::Outcome::kReplied
-                               ? "refused part of it (" + r.message + ")"
-                               : "did not answer");
+      paste_lost(op,
+                 "The paste was cut short: the core " +
+                     std::string(r.outcome == kcpc::Outcome::kReplied
+                                     ? "refused part of it (" + r.message + ")"
+                                     : "did not answer"));
     }
   }
   {
@@ -773,14 +818,17 @@ void Session::send_input() {
     if (why != DropReason::kNone) status_.last_drop = why;
     if (lost_control) {
       // The core let go of this client's keys when control was taken.
-      shadow_.fill(0);
+      sent_shadow_.fill(0);
     } else if (lost_release && client_.connected()) {
       // Before whatever was queued since: it came after the lost release.
       InputOp release;
       release.kind = InputOp::Kind::kReleaseAll;
       input_.push_front(std::move(release));
-      rebuild_shadow_locked();
     }
+    // What is held once the queue is sent: what the core took, then what
+    // waits. A press dropped or unanswered is not held; one still queued
+    // is, and is owed its release.
+    rebuild_shadow_locked();
   }
   if (!notice.empty() && options_.notice) options_.notice(notice);
 }
@@ -818,6 +866,7 @@ void Session::set_down(const std::string& why) {
       status_.last_drop = DropReason::kNotConnected;
     }
     input_.clear();
+    sent_shadow_.fill(0);
     shadow_.fill(0);
   }
   // Every connection lost is logged; failed attempts once, not every retry.
@@ -857,7 +906,12 @@ void Session::on_event(const kcpc::ClientEvent& event) {
       case kcpc::Opcode::kEvtControlChanged:
         // Control went elsewhere: the core let go of this client's keys.
         // The client folds the controller in itself.
-        if (event.event.controller != status_.client_id) shadow_.fill(0);
+        if (event.event.controller != status_.client_id) {
+          sent_shadow_.fill(0);
+          ++control_epoch_;
+          // A press still queued is still owed its release.
+          rebuild_shadow_locked();
+        }
         break;
       default:
         break;

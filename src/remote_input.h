@@ -72,8 +72,11 @@ class RemoteInputSink final : public InputSink {
                   bool release_modifiers) override;
   void type_autocmd(const std::string& text) override;
   // The same, saying how the session took the paste (the text IPC's
-  // `remote type`). kQueued also when nothing was left to send.
-  InputQueued type_text(const std::string& autocmd);
+  // `remote type`). kQueued also when nothing was left to send. When the
+  // paste was cut at kMaxPasteBytes, `cut_at` (may be null) gets the bytes
+  // of TEXT queued; it is 0 otherwise.
+  InputQueued type_text(const std::string& autocmd,
+                        std::size_t* cut_at = nullptr);
   // Focus left the window (decision D-H; the shared core is not paused):
   // after everything queued before it, the keys this frontend holds go up,
   // and only those (see kFocusRelease in remote_input.cpp).
