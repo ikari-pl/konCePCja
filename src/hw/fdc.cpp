@@ -16,6 +16,7 @@
 #include <new>
 
 #include "flux.h"  // Stage 3: per-track, per-revolution flux decode
+#include "state_load.h"
 
 namespace {
 
@@ -1221,7 +1222,43 @@ void fdc_save(const void* self, void* buf) {
 }
 void fdc_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 2) std::memcpy(self, b + 1, kSaveBytes);
+  if (b[0] != 2) return;
+  std::memcpy(self, b + 1, kSaveBytes);
+  // The blob can come from a file (the .SNA KCDV chunk): keep the buffer
+  // positions inside their buffers, or drop back to the command phase.
+  fdc_state* f = static_cast<fdc_state*>(self);
+  f->res_len = std::min<uint8_t>(f->res_len, sizeof(f->res));
+  if (f->res_count >= f->res_len) f->res_count = 0;
+  const bool bad_cmd = f->cmd_len > sizeof(f->cmd) ||
+                       f->cmd_count >= sizeof(f->cmd) ||
+                       (f->cmd_count != 0 && f->cmd_count >= f->cmd_len);
+  if (f->fmt_pos >= sizeof(f->fmt_ids)) f->fmt_pos = 0;
+  hw_load::norm_bool(f->dir_to_cpu);
+  // A write or FORMAT under way when the blob was taken would land on the
+  // disc inserted NOW, at offsets the file chose (data_pos, trk_begin/end,
+  // wr_st2_off): the medium is not part of the blob. Abort it instead.
+  // data_write() writes whenever the execution phase runs CPU-to-FDC, so the
+  // direction decides as well as the opcode: a file can pair a read opcode
+  // with dir_to_cpu = 0, in EXEC or in a P_DATA_START that enters EXEC.
+  const uint8_t op = f->cmd[C_CODE] & 0x1F;
+  const bool to_fdc =
+      !f->dir_to_cpu && (f->phase == PH_EXEC ||
+                         (f->phase == PH_BUSY && f->pending == P_DATA_START));
+  const bool writing =
+      to_fdc ||
+      ((f->phase == PH_EXEC || f->phase == PH_BUSY) &&
+       (op == 0x05 || op == 0x09 || op == 0x0D || f->pending == P_FORMAT_DONE));
+  if (bad_cmd || writing || f->phase > PH_BUSY) {
+    enter_cmd(f);
+    f->pending = P_NONE;
+  }
+  if (f->pending > P_FORMAT_DONE) f->pending = P_NONE;
+  if (f->motor_st > M_READY) f->motor_st = M_OFF;
+  hw_load::norm_bool(f->motor);
+  hw_load::norm_bool(f->access_prev);
+  hw_load::norm_bools(f->seek_done);
+  hw_load::norm_bools(f->status_changed);
+  hw_load::norm_bools(f->seeking);
 }
 
 }  // namespace

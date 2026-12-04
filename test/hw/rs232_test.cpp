@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "hw/board.h"
@@ -244,4 +245,56 @@ TEST(Rs232, SnapshotRoundTripsMidFrame) {
     ASSERT_EQ(rig.board.bus.serial.txd, rig2.board.bus.serial.txd)
         << "wire diverged at cycle " << i;
   }
+}
+
+// A reset must leave the same bytes whatever the storage held before: the
+// save blob is the whole struct, padding included, and the replay and KCDV
+// hashes compare it byte for byte. `*s = rs232_state{}` copied a temporary's
+// indeterminate padding in (MSVC Win32 saved two fresh cards apart).
+TEST(Rs232, ResetLeavesTheSameBlobWhateverTheStorageHeld) {
+  std::vector<uint8_t> blob[2];
+  for (int i = 0; i < 2; ++i) {
+    std::vector<uint8_t> mem(rs232_state_size(), i ? 0xA5 : 0x00);
+    Device d = rs232_init(mem.data());
+    std::memset(mem.data(), i ? 0x5A : 0xFF, mem.size());  // dirty it all
+    rs232_set_plugged(&d, 1);  // the strap a reset keeps
+    d.reset(d.self);
+    blob[i].resize(d.state_size(d.self));
+    d.save(d.self, blob[i].data());
+  }
+  EXPECT_EQ(blob[0], blob[1]);
+}
+
+// The host TX callback is wiring, not state: a save blob carries no pointer
+// (two cards with different callbacks save the same bytes), and a load keeps
+// the live callback whatever the blob holds (it can come from a file).
+TEST(Rs232, SnapshotNeverCarriesTheHostCallback) {
+  struct Sink {
+    std::vector<uint8_t> got;
+  };
+  auto to_sink = [](uint8_t b, void* ctx) {
+    static_cast<Sink*>(ctx)->got.push_back(b);
+  };
+  Sink a_sink, b_sink;
+  SerialRig a, b;
+  make_rig(a);
+  make_rig(b);
+  rs232_set_host_tx(&a.dev, to_sink, &a_sink);
+
+  std::vector<uint8_t> with_cb(a.dev.state_size(a.dev.self));
+  a.dev.save(a.dev.self, with_cb.data());
+  std::vector<uint8_t> without_cb(b.dev.state_size(b.dev.self));
+  b.dev.save(b.dev.self, without_cb.data());
+  EXPECT_EQ(with_cb, without_cb);
+
+  // A blob whose pointer bytes are garbage: the load keeps b's own callback.
+  std::vector<uint8_t> hostile = with_cb;
+  for (size_t i = hostile.size() - 2 * sizeof(void*); i < hostile.size(); ++i)
+    hostile[i] = 0xA5;
+  rs232_set_host_tx(&b.dev, to_sink, &b_sink);
+  b.dev.load(b.dev.self, hostile.data());
+  io_write(b, DART_DATA, 0x42);
+  ASSERT_EQ(b_sink.got.size(), 1u);
+  EXPECT_EQ(b_sink.got[0], 0x42);
+  EXPECT_TRUE(a_sink.got.empty());
 }

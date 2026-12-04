@@ -2,10 +2,12 @@
 
 #include "probe.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 
 #include "buses.h"
+#include "state_load.h"
 
 namespace {
 
@@ -143,11 +145,16 @@ void probe_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   }
 }
 
+// Clears the latch. Not `p->hit = ProbeHit{}`: ProbeHit has interior padding,
+// the save blob is the whole struct, and an aggregate temporary's padding is
+// indeterminate (MSVC copies it in; see psg_reset). PROBE_HIT_NONE is 0.
+void clear_hit(probe_state* p) { std::memset(&p->hit, 0, sizeof(p->hit)); }
+
 // A CPC reset does not reconfigure the bench: comparators stay, the latch
 // clears (the run the hit belonged to is gone).
 void probe_reset(void* self) {
   probe_state* p = self_of(self);
-  p->hit = ProbeHit{};
+  clear_hit(p);
   p->prev_fetch = p->prev_mrd = p->prev_mwr = p->prev_iord = p->prev_iowr = 0;
 }
 
@@ -167,6 +174,16 @@ void probe_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 1) return;
   std::memcpy(self, b + 1, sizeof(probe_state));
+  // The blob can come from a file (the .SNA KCDV chunk): the counts bound
+  // loops over their tables, and a hit latched in the file is not a stop
+  // this session's debugger asked for — drop it.
+  probe_state* p = self_of(self);
+  p->exec_count = std::min<uint8_t>(p->exec_count, kMaxExec);
+  p->watch_count = std::min<uint8_t>(p->watch_count, kMaxWatch);
+  p->io_count = std::min<uint8_t>(p->io_count, kMaxIo);
+  p->tap_count = std::min<uint8_t>(p->tap_count, 4);
+  clear_hit(p);
+  p->tap_hit = 0;
 }
 
 }  // namespace
@@ -320,7 +337,7 @@ int probe_pending(const Device* dev, ProbeHit* out) {
   return 1;
 }
 
-void probe_ack(const Device* dev) { self_of(dev->self)->hit = ProbeHit{}; }
+void probe_ack(const Device* dev) { clear_hit(self_of(dev->self)); }
 
 int probe_armed(const Device* dev) {
   probe_state const* p = self_of(dev->self);

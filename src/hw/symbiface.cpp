@@ -10,6 +10,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 constexpr uint8_t kSrDrdy = 0x40;
@@ -396,7 +398,16 @@ void sf2_save(const void* self, void* buf) {
 }
 void sf2_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, kSaveBytes);
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, kSaveBytes);
+  // The blob can come from a file (the .SNA KCDV chunk): indices stay in
+  // range.
+  sf2_state* f = static_cast<sf2_state*>(self);
+  if (f->active_drive > 1) f->active_drive = 0;
+  if (f->fifo_head >= kFifoSize || f->fifo_tail >= kFifoSize)
+    f->fifo_head = f->fifo_tail = 0;
+  for (ide_drive& d : f->ide) d.buf_pos = std::min<uint16_t>(d.buf_pos, 512);
+  hw_load::norm_bool(f->access_prev);
 }
 
 }  // namespace

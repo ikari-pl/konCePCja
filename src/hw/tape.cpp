@@ -6,6 +6,7 @@
 #include <new>
 
 #include "buses.h"
+#include "state_load.h"
 
 namespace {
 
@@ -392,6 +393,10 @@ void tape_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 1) return;
   std::memcpy(self, b + 1, offsetof(tape_state, cdt));
+  // The blob can come from a file (the .SNA KCDV chunk): bit_idx is a shift
+  // count (byte >> (7 - bit_idx)).
+  tape_state* t = static_cast<tape_state*>(self);
+  if (t->bit_idx > 7) t->bit_idx = 0;
 }
 
 }  // namespace
