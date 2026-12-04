@@ -190,10 +190,14 @@ class Server::Connection {
             : serve();
     // A controller that goes leaves control free, and at once: not after the
     // time it takes to deliver its last frame.
-    if (client_id_ != 0 && give_up_control()) {
-      LOG_INFO("KCPC: control is free: client " << client_id_ << " is leaving");
-      owner_.release_held(client_id_);
-      control_changed(0, client_id_, kControlLeft);
+    if (client_id_ != 0) {
+      std::scoped_lock const control_lock(owner_.control_mutex_);
+      if (give_up_control()) {
+        LOG_INFO("KCPC: control is free: client " << client_id_
+                                                  << " is leaving");
+        owner_.release_held(client_id_);
+        control_changed(0, client_id_, kControlLeft);
+      }
     }
     {
       // No more events for this connection, and none left behind a request
@@ -1527,17 +1531,20 @@ class Server::Connection {
 
   // Takes control if nobody has it. True when this client now holds it.
   bool take_free_control(std::uint32_t request) {
+    std::scoped_lock const control_lock(owner_.control_mutex_);
     std::uint32_t holder = 0;
     if (controller_.compare_exchange_strong(holder, client_id_,
                                             std::memory_order_acq_rel)) {
       LOG_INFO("KCPC: client " << client_id_ << " has control");
+      if (config_.control_taken_hook) config_.control_taken_hook(client_id_);
       control_changed(client_id_, 0, kControlAcquired, request);
       return true;
     }
     return holder == client_id_;
   }
 
-  // True when this client had control and it is now free.
+  // True when this client had control and it is now free. Called with
+  // control_mutex_ held, and the change announced before it is let go.
   bool give_up_control() {
     std::uint32_t holder = client_id_;
     return controller_.compare_exchange_strong(holder, 0,
@@ -1567,6 +1574,7 @@ class Server::Connection {
       return;
     }
     if (request.action == kControlRelease) {
+      std::scoped_lock const control_lock(owner_.control_mutex_);
       if (give_up_control()) {
         LOG_INFO("KCPC: client " << client_id_ << " released control");
         owner_.release_held(client_id_);
@@ -1577,6 +1585,7 @@ class Server::Connection {
           (request.flags & kControlFlagForce) != 0) {
         // Takeover: the newest request wins. The previous controller stays
         // connected as an observer, and learns it from the event.
+        std::scoped_lock const control_lock(owner_.control_mutex_);
         std::uint32_t const previous =
             controller_.exchange(client_id_, std::memory_order_acq_rel);
         LOG_INFO("KCPC: client " << client_id_ << " took control from client "

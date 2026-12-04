@@ -1854,3 +1854,74 @@ TEST(FbRingReader, ARegionNotLaidOutYetIsTryAgainAndATinyOneIsTooSmall) {
     EXPECT_EQ(reader.failure(), kcpc::FbOpenFailure::kNotYet);
   }
 }
+
+// beads-gxih: a change of controller and its EVT_CONTROL_CHANGED are one
+// step. Client Q's HELLO takes free control and is held between the change
+// and the post of its event; client F forces control meanwhile. Were the two
+// separate, F's change and event would land in between ([F taken from Q],
+// then [Q acquired]) and every client's last event would name Q while F
+// holds control. The hook waits for F's change, which only the race lets
+// happen while Q is held (with the fix F waits for Q's post, and the hook
+// gives up after its time).
+TEST_F(KcpcClientTest, TheLastControlEventNamesTheController) {
+  struct Race {
+    std::mutex m;
+    std::condition_variable cv;
+    std::uint32_t q = 0;  // the client the hook holds, once it holds it
+    bool armed = true;
+  };
+  auto race = std::make_shared<Race>();
+  kcpc::Server* const server = &server_;
+  start_with([race, server](kcpc::ServerConfig& c) {
+    c.control_taken_hook = [race, server](std::uint32_t client) {
+      std::unique_lock lock(race->m);
+      if (!race->armed) return;
+      race->armed = false;
+      race->q = client;
+      race->cv.notify_all();
+      // F's forced change, if it can happen now: it can only without the
+      // fix. With it, F waits for this hook to return.
+      race->cv.wait_for(lock, std::chrono::milliseconds(500),
+                        [&] { return server->controller() != client; });
+    };
+  });
+  auto observer = join(kcpc::Role::kObserver);
+  auto forcer = join(kcpc::Role::kObserver);
+  ASSERT_EQ(server_.controller(), 0U);
+
+  std::unique_ptr<kcpc::Client> q;
+  std::thread q_thread([&] { q = join(kcpc::Role::kController); });
+  {
+    std::unique_lock lock(race->m);
+    ASSERT_TRUE(race->cv.wait_for(lock, std::chrono::seconds(5),
+                                  [&] { return race->q != 0; }));
+  }
+  // Q holds control and its event is not posted yet: F forces.
+  std::thread f_thread([&] {
+    kcpc::ControlReply reply;
+    EXPECT_TRUE(forcer->acquire_control(/*force=*/true, reply).ok());
+    race->cv.notify_all();  // the hook may be waiting for this change
+  });
+  f_thread.join();
+  q_thread.join();
+  ASSERT_NE(q, nullptr);
+  ASSERT_EQ(server_.controller(), forcer->client_id());
+
+  // The observer's last control event names F, and so does Q's own view.
+  std::uint32_t last = 0;
+  kcpc::ClientEvent event;
+  int seen = 0;
+  while (seen < 2 && observer->next_event(event, 5000)) {
+    if (event.event.opcode == Opcode::kEvtControlChanged) {
+      last = event.event.controller;
+      ++seen;
+    }
+  }
+  ASSERT_EQ(seen, 2);
+  EXPECT_EQ(last, forcer->client_id())
+      << "the last EVT_CONTROL_CHANGED names client " << last << ", but "
+      << forcer->client_id() << " holds control";
+  EXPECT_TRUE(soon([&] { return !q->is_controller(); }))
+      << "client " << q->client_id() << " still believes it holds control";
+  EXPECT_TRUE(forcer->is_controller());
+}

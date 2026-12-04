@@ -11,11 +11,13 @@
 // the mode flag everything else asks, which actions a frontend offers, the
 // frontend's own text IPC (decision D-F) and its main loop.
 //
-// What is off in --connect, in this slice: every menu, key and IPC command
-// that acts on a machine (input is beads-3sp.4, machine control 3sp.5,
-// DevTools 3sp.6), audio (decision D4) and the Settings dialog. What is on:
-// the picture, the run state, pause/run and taking control, fullscreen,
-// screenshots, quitting.
+// What is off in --connect: every menu, key and IPC command that acts on a
+// machine (machine control is beads-3sp.5, DevTools 3sp.6), the mouse and
+// the light gun, audio (decision D4) and the Settings dialog. What is on: the
+// picture, the run state, pause/run and taking control, fullscreen,
+// screenshots, quitting, and input (beads-3sp.4): the window's keys, the
+// joysticks, paste and the virtual keyboard go to the core through the input
+// sink (input_sink.h, remote_input.h).
 
 #include <cstdint>
 #include <optional>
@@ -32,7 +34,7 @@ void koncpc_connect_set_port(int port);
 
 // Whether the menu action `action` (a KONCPC_KEYS value) does anything in
 // this process. Everything is available to a local machine; a frontend
-// offers only the host's own actions and pause/run.
+// offers the host's own actions, pause/run and input.
 bool koncpc_action_available(int action);
 
 // koncpc_menu_action()'s --connect half: true when the caller should carry

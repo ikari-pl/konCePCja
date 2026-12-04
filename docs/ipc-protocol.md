@@ -101,6 +101,23 @@ frames from its shared-memory frame ring, and mirrors its run state. When
 the core goes away the window stays, says it is disconnected and tries the
 same port again.
 
+Input (beads-3sp.4): the window's keys go through the frontend's own keymap
+and reach the core as KCPC `KEY` lines (SHIFT and CONTROL as keys of their
+own, as the local path drives them); joysticks (gamepads, the keyboard's
+joystick emulation, joystick-presses-keys mode, the virtual joystick) as
+`KEY` lines in rows 9 and 6; paste and the virtual keyboard as `TEXT`, which
+the core's typing queue types in step with its keyboard scans. Host chords
+(Cmd/Ctrl+K/O/S) and emulator-command keys (F1, F2, ...) stay in the
+frontend. A release is sent at once, never held back as the local keyboard
+manager may: a key held for less than a CPC frame may go unseen, as on the
+real keyboard. When the window loses focus the frontend sends `KEYS_RELEASE`
+and does not pause the core. As an observer it sends nothing and says why.
+Input waits in a bounded queue for the session thread: what does not fit,
+or comes while the link is down, is dropped, and a release dropped that way
+is made good with a `KEYS_RELEASE` (after what is queued; on the next
+connection when the link was down). The mouse and the light gun are not sent
+yet.
+
 The frontend runs a text IPC of its own (its manifest's `ports.ipc`), which
 answers only this:
 
@@ -108,10 +125,14 @@ answers only this:
 |---------|-------|
 | `ping`, `version`, `gui`, `quit [code]` | As on a core |
 | `pause`, `run` | Sent to the core as KCPC `PAUSE`/`RUN`. `OK <status>`, or `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 504 timeout` |
-| `remote` | `OK link=connected\|connecting\|disconnected port= client= controller= role=controller\|observer paused= ring= shown= seq= interval= failures= pid= [why=...]`. Without a ring the session asks FB_INFO again about once a second |
+| `remote` | `OK link=connected\|connecting\|disconnected port= client= controller= role=controller\|observer paused= ring= shown= seq= interval= failures= pid= input_sent= input_dropped= [why=...]`. Without a ring the session asks FB_INFO again about once a second. `input_sent` counts input requests the core took, `input_dropped` input not sent (as an observer, while disconnected, or past a full queue) |
 | `remote take` | Takes control by force (KCPC `CONTROL`) |
 | `remote fullscreen [on\|off\|toggle]` | The window to fullscreen, back, or the other way (default); answers `OK fullscreen=0\|1` once the main loop applied it. The last frame is drawn again, connected or not |
 | `remote key <name>` | Presses and releases a host key (SDL key name, e.g. `F1`) in the window, through its own keymap and actions, as if typed. A test window (`KONCPC_TEST_WINDOW`) drops it like any host key |
+| `remote keydown <name> [shift\|ctrl\|alt\|gui]...`, `remote keyup <name> [...]` | One host key event in the window, down or up, with modifiers: the same path as `remote key`, so a script can hold a key on the core |
+| `remote type <text>` | Types the rest of the line as paste and the virtual keyboard do (KCPC `TEXT`); `\n` is RETURN |
+| `remote joy <0\|1> <up\|down\|left\|right\|fire1\|fire2> <down\|up>` | A joystick control, as a gamepad presses it (joystick-presses-keys mode applies) |
+| `remote focus lost` | The window loses the keyboard focus: the frontend sends `KEYS_RELEASE` |
 | `remote wait connected\|disconnected [ms]` | Waits for the link; `ERR 504 timeout <status>` |
 | `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
 | `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |

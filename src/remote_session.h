@@ -29,6 +29,22 @@
 // Control. HELLO asks for control without force (decision D-H): when another
 // client holds it the session is an observer, and kTakeControl forces it.
 //
+// Input (beads-3sp.4). post_input() queues keys, KEYS_RELEASE and text from
+// any thread without waiting; the session thread sends them in the order
+// they were queued. The queue is bounded (Options::max_queued_input). What is
+// not sent is dropped, never sent late out of order:
+//   - as an observer: dropped, and the caller is told (kObserver), so the UI
+//     can say why; an observer holds no keys on the core, so nothing is owed;
+//   - while the link is down: dropped (kNotConnected). The core already let
+//     go of what this client held when the connection ended, but a release
+//     dropped meanwhile, after keys were pressed on the link that ended, is
+//     answered with a KEYS_RELEASE as soon as the link is up again, before
+//     anything else (a frontend that never pressed a key owes none);
+//   - when the queue is full: dropped (kFull), and when it was a release a
+//     KEYS_RELEASE is queued after what is waiting (one, past the bound), so
+//     no key stays down on the core.
+// A press dropped leaves nothing held, so it costs no KEYS_RELEASE.
+//
 // SDL-free and emulator-free: test_runner runs it against kcpc::Server.
 
 #include <condition_variable>
@@ -70,7 +86,9 @@ struct Status {
   std::uint32_t interval = 0;    // the EVT_FRAME interval subscribed with
   int failures = 0;              // attempts failed since the last connection
   std::uint64_t run_events = 0;  // EVT_STOPPED/EVT_RESUMED seen, all time
-  std::string why;               // why the link is down, or the last refusal
+  std::uint64_t input_sent = 0;  // input requests the core took, all time
+  std::uint64_t input_dropped = 0;  // input not sent (see "Input"), all time
+  std::string why;                  // why the link is down, or the last refusal
 
   bool is_controller() const {
     return link == Link::kConnected && client_id != 0 &&
@@ -85,6 +103,30 @@ enum class Command : std::uint8_t {
   kTogglePause,  // pause when running, run when paused
   kTakeControl,  // CONTROL acquire with force
   kKeysRelease,  // KEYS_RELEASE (focus left the window, decision D-H)
+};
+
+// One piece of input for the core (see "Input" above).
+struct InputOp {
+  enum class Kind : std::uint8_t {
+    kKey,         // KEY: one matrix line
+    kReleaseAll,  // KEYS_RELEASE
+    kText,        // TEXT, in its own ~KEY~ syntax
+  };
+  Kind kind = Kind::kKey;
+  kcpc::KeyRequest key;  // kKey
+  std::string text;      // kText
+
+  bool is_release() const {
+    return kind == Kind::kReleaseAll || (kind == Kind::kKey && key.down == 0);
+  }
+};
+
+// How post_input() took it.
+enum class InputQueued : std::uint8_t {
+  kQueued,
+  kObserver,      // another client holds control: dropped
+  kNotConnected,  // no link to the core: dropped
+  kFull,          // the queue is full: dropped
 };
 
 // Called on the session thread with the shown frame (RGB24, width x height,
@@ -113,6 +155,8 @@ struct Options {
   // How often the session looks at the connection while nothing happens:
   // a connection that ended is noticed within this.
   int idle_check_ms = 100;
+  // How much input may wait for the session thread (see "Input").
+  std::size_t max_queued_input = 256;
   // Tests only: called on the session thread right after a reply that
   // carries the run state (RUN_STATE, PAUSE, RUN) and before the session
   // applies it (apply_run_state_reply), so a test can let an event overtake
@@ -135,6 +179,8 @@ class Session {
   Status status() const;
   // Queues a request; returns at once.
   void post(Command command);
+  // Queues input for the core; returns at once (see "Input").
+  InputQueued post_input(InputOp op);
   // Runs a request and waits for it; kTimeout when the session did not get
   // to it in time (it may still run it later).
   kcpc::Result call(Command command, int timeout_ms);
@@ -188,6 +234,8 @@ class Session {
   // How a SUBSCRIBE ended.
   enum class Subscribed : std::uint8_t { kOk, kRefused, kFailed };
   Subscribed subscribe_interval(std::uint32_t interval);
+  // Sends the queued input, in order (the session thread).
+  void send_input();
   void finish_jobs(const kcpc::Result& why);
   void set_down(const std::string& why);
   void on_event(const kcpc::ClientEvent& event);
@@ -216,6 +264,11 @@ class Session {
   bool stopping_ = false;
   Status status_;
   std::deque<std::shared_ptr<Job>> jobs_;
+  std::deque<InputOp> input_;
+  // A release was dropped while the link was down: KEYS_RELEASE goes first
+  // once it is up again, if a key was pressed on the link before.
+  bool release_on_connect_ = false;
+  bool pressed_on_link_ = false;  // a KEY press was sent on this link
   // What on_event() noted for the session thread.
   bool frame_pending_ = false;
   std::uint64_t frame_number_ = 0;

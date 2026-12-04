@@ -303,8 +303,11 @@ struct FakeInput {
 
   void attach(kcpc::ServerConfig& c) {
     c.key = [this](std::uint8_t row, std::uint8_t bit, bool down) {
+      if (before_key) before_key();
       std::scoped_lock const lock(mutex);
       (down ? presses : releases) += 1;
+      log.push_back("K" + std::to_string(row) + "." + std::to_string(bit) +
+                    (down ? "d" : "u"));
       auto const mask = static_cast<std::uint8_t>(1U << bit);
       if (down) {
         matrix[row] &= static_cast<std::uint8_t>(~mask);
@@ -316,6 +319,7 @@ struct FakeInput {
     c.keys_release = [this] {
       std::scoped_lock const lock(mutex);
       release_alls += 1;
+      log.emplace_back("R");
       matrix.fill(0xFF);
       return Status::kOk;
     };
@@ -327,6 +331,7 @@ struct FakeInput {
         return Status::kBadPayload;
       }
       typed += text;
+      log.push_back("T" + text);
       pending = static_cast<std::uint32_t>(typed.size());
       return Status::kOk;
     };
@@ -379,6 +384,10 @@ struct FakeInput {
     std::scoped_lock const lock(mutex);
     return gun_pulled;
   }
+  std::vector<std::string> events() {
+    std::scoped_lock const lock(mutex);
+    return log;
+  }
 
   std::mutex mutex;
   kcpc::KeyMatrix matrix{};  // the matrix's polarity: a clear bit is down
@@ -396,6 +405,12 @@ struct FakeInput {
   int gun_x = -1;
   int gun_y = -1;
   bool gun_pulled = false;
+  // KEY ("K<row>.<bit>d" or "u"), KEYS_RELEASE ("R") and TEXT ("T<text>"),
+  // in the order the server made them.
+  std::vector<std::string> log;
+  // Called by KEY before it takes the mutex, on the server's reader thread:
+  // a test holds the session's sends back with it.
+  std::function<void()> before_key;
 };
 
 // A machine with chips, a symbol table and a frame. The table posts

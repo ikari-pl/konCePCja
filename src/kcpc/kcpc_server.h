@@ -324,6 +324,10 @@ struct ServerConfig {
   // A controller that has sent no frame for this long is disconnected, so
   // that a client that hangs does not keep control for ever (section 7).
   int controller_idle_timeout_ms = 30000;
+  // Tests only: called with the client_id that just took control nobody
+  // held (HELLO or CONTROL acquire), after the change and before its
+  // EVT_CONTROL_CHANGED is posted.
+  std::function<void(std::uint32_t)> control_taken_hook;
 };
 
 class Server {
@@ -396,6 +400,11 @@ class Server {
   // The one controller, by client_id; 0 = control is free. Connections take
   // and give it with compare-and-swap, so there is never more than one.
   std::atomic<std::uint32_t> controller_{0};
+  // Held across a change of controller_ and the post of its
+  // EVT_CONTROL_CHANGED, so the events are in the ring in the order of the
+  // changes, and a client's last one names the controller (beads-gxih). Only
+  // reader threads change control; the frame runner never takes it.
+  std::mutex control_mutex_;
   net::Socket listener_ = net::kInvalidSocket;
   std::thread acceptor_;
   std::mutex connections_mutex_;

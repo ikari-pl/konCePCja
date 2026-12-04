@@ -52,6 +52,7 @@
 #include "host_state.h"  // g_host_tape / g_host_status / frame metrics
 #include "host_surface.h"
 #include "hw_views.h"
+#include "input_sink.h"
 #include "io_bus.h"
 #include "io_dispatch.h"
 #include "joy_key_capture.h"
@@ -2908,8 +2909,8 @@ void controller_apply_bit(int slot, unsigned bit, bool pressed) {
   vjoy::VJoyKeys const k = controller_keys(slot, bit);
   if (k.count != 1) return;
   if (!pressed && controller_key_still_held(k.keys[0])) return;
-  applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(k.keys[0]),
-                keyboard_matrix, pressed);
+  input_sink().key(CPC.InputMapper->CPCscancodeFromCPCkey(k.keys[0]), pressed,
+                   true);
 }
 
 void controller_release_all() {
@@ -2919,8 +2920,8 @@ void controller_release_all() {
     // Direct: the Settings window that changes the mode pauses the CPC, and
     // applyKeypress() drops keys while paused.
     for (int i = 0; i < held.count; ++i) {
-      applyKeypressDirect(CPC.InputMapper->CPCscancodeFromCPCkey(held.keys[i]),
-                          keyboard_matrix, false);
+      input_sink().key_direct(
+          CPC.InputMapper->CPCscancodeFromCPCkey(held.keys[i]), false, true);
     }
   }
 }
@@ -3012,8 +3013,8 @@ void controller_close(SDL_JoystickID id) {
   vjoy::VJoyKeys const all = controller_keys(slot, vjoy::VJOY_ALL);
   for (int i = 0; i < all.count; i++) {
     if (controller_key_still_held(all.keys[i])) continue;
-    applyKeypressDirect(CPC.InputMapper->CPCscancodeFromCPCkey(all.keys[i]),
-                        keyboard_matrix, false);
+    input_sink().key_direct(CPC.InputMapper->CPCscancodeFromCPCkey(all.keys[i]),
+                            false, true);
   }
   fprintf(stderr, "Closed controller in slot %d\n", slot);
 }
@@ -3062,6 +3063,115 @@ int joysticks_init() {
   return 0;
 }
 }  // namespace
+
+// Gamepads and raw joysticks: hotplug, buttons and axes, for the local main
+// loop and a --connect frontend's alike. What they press goes through
+// controller_apply_bit(), hence the input sink (input_sink.h).
+void koncpc_handle_controller_event(const SDL_Event& event) {
+  switch (event.type) {
+    // ── Hotplug ──────────────────────────────────────────────────────
+    case SDL_EVENT_GAMEPAD_ADDED:
+      controller_open(event.gdevice.which);
+      break;
+    case SDL_EVENT_GAMEPAD_REMOVED:
+      controller_close(event.gdevice.which);
+      break;
+    case SDL_EVENT_JOYSTICK_ADDED:
+      // Gamepad-capable devices are opened via GAMEPAD_ADDED (both events
+      // fire for them); only take raw joysticks here.
+      if (!SDL_IsGamepad(event.jdevice.which)) {
+        controller_open(event.jdevice.which);
+      }
+      break;
+    case SDL_EVENT_JOYSTICK_REMOVED:
+      controller_close(event.jdevice.which);  // idempotent if already gone
+      break;
+
+    // ── High-level gamepad input (auto-mapped) ───────────────────────
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+      int const slot = controller_slot_of_instance(event.gbutton.which);
+      if (slot < 0) break;
+      bool const pressed = (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+      switch (event.gbutton.button) {
+        case SDL_GAMEPAD_BUTTON_SOUTH:  // A -> Fire 1
+          controller_apply_bit(slot, vjoy::VJOY_FIRE1, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_EAST:  // B -> Fire 2
+          controller_apply_bit(slot, vjoy::VJOY_FIRE2, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_DPAD_UP:
+          controller_apply_bit(slot, vjoy::VJOY_UP, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+          controller_apply_bit(slot, vjoy::VJOY_DOWN, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+          controller_apply_bit(slot, vjoy::VJOY_LEFT, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+          controller_apply_bit(slot, vjoy::VJOY_RIGHT, pressed);
+          break;
+        default:
+          break;
+      }
+    } break;
+
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+      int const slot = controller_slot_of_instance(event.gaxis.which);
+      if (slot < 0) break;
+      Sint16 const v = event.gaxis.value;
+      // Left stick past the threshold -> directions (opposite bit released
+      // when centered — idempotent, no per-axis state needed).
+      if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
+        controller_apply_bit(slot, vjoy::VJOY_LEFT,
+                             v < -JOYSTICK_AXIS_THRESHOLD);
+        controller_apply_bit(slot, vjoy::VJOY_RIGHT,
+                             v > JOYSTICK_AXIS_THRESHOLD);
+      } else if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+        controller_apply_bit(slot, vjoy::VJOY_UP, v < -JOYSTICK_AXIS_THRESHOLD);
+        controller_apply_bit(slot, vjoy::VJOY_DOWN,
+                             v > JOYSTICK_AXIS_THRESHOLD);
+      }
+    } break;
+
+    // ── Raw joystick fallback (non-gamepad devices only) ─────────────
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP: {
+      int const slot = controller_slot_of_instance(event.jbutton.which);
+      if (slot < 0 || joysticks[slot] == nullptr) break;  // gamepad-managed
+      bool const pressed = (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN);
+      if (pressed && event.jbutton.button == CPC.joystick_menu_button) {
+        koncpc_menu_action(KONCPC_GUI);
+      } else if (pressed &&
+                 event.jbutton.button == CPC.joystick_vkeyboard_button) {
+        koncpc_menu_action(KONCPC_VKBD);
+      } else if (event.jbutton.button == 0) {
+        controller_apply_bit(slot, vjoy::VJOY_FIRE1, pressed);
+      } else if (event.jbutton.button == 1) {
+        controller_apply_bit(slot, vjoy::VJOY_FIRE2, pressed);
+      }
+    } break;
+
+    case SDL_EVENT_JOYSTICK_AXIS_MOTION: {
+      int const slot = controller_slot_of_instance(event.jaxis.which);
+      if (slot < 0 || joysticks[slot] == nullptr) break;  // gamepad-managed
+      Sint16 const v = event.jaxis.value;
+      if (event.jaxis.axis == 0) {  // X
+        controller_apply_bit(slot, vjoy::VJOY_LEFT,
+                             v < -JOYSTICK_AXIS_THRESHOLD);
+        controller_apply_bit(slot, vjoy::VJOY_RIGHT,
+                             v > JOYSTICK_AXIS_THRESHOLD);
+      } else if (event.jaxis.axis == 1) {  // Y
+        controller_apply_bit(slot, vjoy::VJOY_UP, v < -JOYSTICK_AXIS_THRESHOLD);
+        controller_apply_bit(slot, vjoy::VJOY_DOWN,
+                             v > JOYSTICK_AXIS_THRESHOLD);
+      }
+    } break;
+    default:
+      break;
+  }
+}
 
 namespace {
 void joysticks_shutdown() {
@@ -3875,10 +3985,9 @@ void toggle_debug_mode() {
 }  // namespace
 
 void koncpc_queue_virtual_keys(const std::string& text) {
-  // Single scan-synced path: feed the legacy \a/\f encoding into the
-  // AutoTypeQueue, which the Z80 thread drains in sync with the firmware's
-  // keyboard scans (speed-independent).
-  g_autotype_queue.enqueue_legacy(text);
+  // The legacy \a/\f encoding, typed in step with the firmware's keyboard
+  // scans: the local AutoTypeQueue, or a remote core's (input_sink.h).
+  input_sink().type_legacy(text);
 }
 
 // Toggle windowed/fullscreen.
@@ -5688,7 +5797,9 @@ int koncpc_main(int argc, char** argv) {
       // audio_push_buffer() already no-ops while snd_ready is false.
     }
 
-    if (!connect && joysticks_init()) {
+    // A --connect frontend reads the joysticks too: what they press goes to
+    // the core through the input sink.
+    if (joysticks_init()) {
       fprintf(stderr, "joysticks_init() failed. Joysticks won't work.\n");
     }
   }
@@ -6176,107 +6287,19 @@ int koncpc_main(int argc, char** argv) {
           }
         } break;
 
-        // ── Hotplug ──────────────────────────────────────────────────────
+        // ── Gamepads and joysticks: hotplug, buttons, axes ──────────────
         case SDL_EVENT_GAMEPAD_ADDED:
-          controller_open(event.gdevice.which);
-          break;
         case SDL_EVENT_GAMEPAD_REMOVED:
-          controller_close(event.gdevice.which);
-          break;
         case SDL_EVENT_JOYSTICK_ADDED:
-          // Gamepad-capable devices are opened via GAMEPAD_ADDED (both events
-          // fire for them); only take raw joysticks here.
-          if (!SDL_IsGamepad(event.jdevice.which)) {
-            controller_open(event.jdevice.which);
-          }
-          break;
         case SDL_EVENT_JOYSTICK_REMOVED:
-          controller_close(event.jdevice.which);  // idempotent if already gone
-          break;
-
-        // ── High-level gamepad input (auto-mapped) ───────────────────────
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-        case SDL_EVENT_GAMEPAD_BUTTON_UP: {
-          int const slot = controller_slot_of_instance(event.gbutton.which);
-          if (slot < 0) break;
-          bool const pressed = (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
-          switch (event.gbutton.button) {
-            case SDL_GAMEPAD_BUTTON_SOUTH:  // A -> Fire 1
-              controller_apply_bit(slot, vjoy::VJOY_FIRE1, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_EAST:  // B -> Fire 2
-              controller_apply_bit(slot, vjoy::VJOY_FIRE2, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_DPAD_UP:
-              controller_apply_bit(slot, vjoy::VJOY_UP, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
-              controller_apply_bit(slot, vjoy::VJOY_DOWN, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
-              controller_apply_bit(slot, vjoy::VJOY_LEFT, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
-              controller_apply_bit(slot, vjoy::VJOY_RIGHT, pressed);
-              break;
-            default:
-              break;
-          }
-        } break;
-
-        case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
-          int const slot = controller_slot_of_instance(event.gaxis.which);
-          if (slot < 0) break;
-          Sint16 const v = event.gaxis.value;
-          // Left stick past the threshold -> directions (opposite bit released
-          // when centered — idempotent, no per-axis state needed).
-          if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
-            controller_apply_bit(slot, vjoy::VJOY_LEFT,
-                                 v < -JOYSTICK_AXIS_THRESHOLD);
-            controller_apply_bit(slot, vjoy::VJOY_RIGHT,
-                                 v > JOYSTICK_AXIS_THRESHOLD);
-          } else if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
-            controller_apply_bit(slot, vjoy::VJOY_UP,
-                                 v < -JOYSTICK_AXIS_THRESHOLD);
-            controller_apply_bit(slot, vjoy::VJOY_DOWN,
-                                 v > JOYSTICK_AXIS_THRESHOLD);
-          }
-        } break;
-
-        // ── Raw joystick fallback (non-gamepad devices only) ─────────────
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
         case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
-        case SDL_EVENT_JOYSTICK_BUTTON_UP: {
-          int const slot = controller_slot_of_instance(event.jbutton.which);
-          if (slot < 0 || joysticks[slot] == nullptr) break;  // gamepad-managed
-          bool const pressed = (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN);
-          if (pressed && event.jbutton.button == CPC.joystick_menu_button) {
-            showGui();
-          } else if (pressed &&
-                     event.jbutton.button == CPC.joystick_vkeyboard_button) {
-            showVKeyboard();
-          } else if (event.jbutton.button == 0) {
-            controller_apply_bit(slot, vjoy::VJOY_FIRE1, pressed);
-          } else if (event.jbutton.button == 1) {
-            controller_apply_bit(slot, vjoy::VJOY_FIRE2, pressed);
-          }
-        } break;
-
-        case SDL_EVENT_JOYSTICK_AXIS_MOTION: {
-          int const slot = controller_slot_of_instance(event.jaxis.which);
-          if (slot < 0 || joysticks[slot] == nullptr) break;  // gamepad-managed
-          Sint16 const v = event.jaxis.value;
-          if (event.jaxis.axis == 0) {  // X
-            controller_apply_bit(slot, vjoy::VJOY_LEFT,
-                                 v < -JOYSTICK_AXIS_THRESHOLD);
-            controller_apply_bit(slot, vjoy::VJOY_RIGHT,
-                                 v > JOYSTICK_AXIS_THRESHOLD);
-          } else if (event.jaxis.axis == 1) {  // Y
-            controller_apply_bit(slot, vjoy::VJOY_UP,
-                                 v < -JOYSTICK_AXIS_THRESHOLD);
-            controller_apply_bit(slot, vjoy::VJOY_DOWN,
-                                 v > JOYSTICK_AXIS_THRESHOLD);
-          }
-        } break;
+        case SDL_EVENT_JOYSTICK_BUTTON_UP:
+        case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+          koncpc_handle_controller_event(event);
+          break;
 
         case SDL_EVENT_MOUSE_MOTION: {
           {

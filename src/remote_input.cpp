@@ -1,0 +1,195 @@
+#include "remote_input.h"
+
+#include <chrono>
+#include <utility>
+
+#include "cpc_key_tables.h"
+
+namespace remote {
+
+namespace {
+
+constexpr int kRows = 10;  // the rows the CPC scans
+constexpr byte kShiftScancode = 0x25;
+constexpr byte kControlScancode = 0x27;
+// The same notice is not repeated sooner than this.
+constexpr std::int64_t kNoticeEveryMs = 3000;
+
+void add_line(std::vector<kcpc::KeyRequest>& out, byte scancode, bool down) {
+  int const row = scancode >> 4;
+  if (row >= kRows) return;
+  kcpc::KeyRequest k;
+  k.row = static_cast<std::uint8_t>(row);
+  k.bit = static_cast<std::uint8_t>(scancode & 7);
+  k.down = down ? 1 : 0;
+  out.push_back(k);
+}
+
+// The ~NAME~ token for a CPC key, or empty when no token names it.
+std::string token_for(CPC_KEYS key) {
+  for (const auto& [name, value] : cpc_key_names()) {
+    if (value == key) return "~" + name + "~";
+  }
+  std::string token;
+  for (const auto& [ch, value] : cpc_char_to_key()) {
+    if (value == key && ch != '~') {
+      token.assign(1, ch);
+      break;
+    }
+  }
+  return token;
+}
+
+std::int64_t now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+}  // namespace
+
+std::vector<kcpc::KeyRequest> key_lines(CPCScancode key, bool pressed,
+                                        bool release_modifiers) {
+  std::vector<kcpc::KeyRequest> out;
+  if (static_cast<byte>(key) == 0xff) return out;
+  auto const line = static_cast<byte>(key);
+  // As applyKeypressDirect(): a press drives SHIFT and CONTROL to exactly
+  // what the combination needs; a release lets them go only when asked.
+  if (pressed) {
+    add_line(out, line, true);
+    add_line(out, kShiftScancode, (key & MOD_CPC_SHIFT) != 0);
+    add_line(out, kControlScancode, (key & MOD_CPC_CTRL) != 0);
+  } else {
+    add_line(out, line, false);
+    if (release_modifiers) {
+      add_line(out, kShiftScancode, false);
+      add_line(out, kControlScancode, false);
+    }
+  }
+  return out;
+}
+
+std::vector<std::string> legacy_to_text(const std::string& legacy,
+                                        std::size_t max_bytes, int& skipped) {
+  skipped = 0;
+  std::vector<std::string> chunks;
+  std::string chunk;
+  auto add = [&](const std::string& unit) {
+    if (unit.empty()) return;
+    if (!chunk.empty() && chunk.size() + unit.size() > max_bytes) {
+      chunks.push_back(std::move(chunk));
+      chunk.clear();
+    }
+    chunk += unit;
+  };
+  bool escaped = false;  // '\a': the next byte is a CPC key code
+  bool command = false;  // '\f': the next byte is an emulator command
+  for (char const c : legacy) {
+    if (c == '\a') {
+      escaped = true;
+      continue;
+    }
+    if (c == '\f') {
+      command = true;
+      continue;
+    }
+    if (command) {
+      // KONCPC_* commands act on the frontend's own machine; TEXT has none.
+      command = false;
+      ++skipped;
+    } else if (escaped) {
+      escaped = false;
+      auto const code = static_cast<unsigned char>(c);
+      std::string const token =
+          isCPCKey(code) ? token_for(static_cast<CPC_KEYS>(code)) : "";
+      if (token.empty()) {
+        ++skipped;
+      } else {
+        add(token);
+      }
+    } else if (c != '~') {
+      // The core skips what its keyboard cannot type, as the local queue
+      // does; a '~' would open a token there, and is not a CPC key either.
+      add(std::string(1, c));
+    }
+  }
+  if (!chunk.empty()) chunks.push_back(std::move(chunk));
+  return chunks;
+}
+
+RemoteInputSink::RemoteInputSink(Session& session, Notice notice)
+    : session_(session), notice_(std::move(notice)) {}
+
+void RemoteInputSink::key(CPCScancode key, bool pressed,
+                          bool release_modifiers) {
+  // No keyboard manager here (see "Timing" in the header): key() and
+  // key_direct() send the same lines.
+  key_direct(key, pressed, release_modifiers);
+}
+
+void RemoteInputSink::key_direct(CPCScancode key, bool pressed,
+                                 bool release_modifiers) {
+  for (const kcpc::KeyRequest& k : key_lines(key, pressed, release_modifiers)) {
+    InputOp op;
+    op.kind = InputOp::Kind::kKey;
+    op.key = k;
+    post(std::move(op));
+  }
+}
+
+void RemoteInputSink::type_legacy(const std::string& text) {
+  // Well inside TEXT's 64 KiB string, and small enough that one request
+  // never holds the session thread for long.
+  constexpr std::size_t kTextChunk = 1024;
+  int skipped = 0;
+  for (std::string& chunk : legacy_to_text(text, kTextChunk, skipped)) {
+    InputOp op;
+    op.kind = InputOp::Kind::kText;
+    op.text = std::move(chunk);
+    post(std::move(op));
+  }
+  if (skipped > 0 && notice_) {
+    notice_(std::to_string(skipped) +
+            " key(s) not sent: the remote core types only keys a ~KEY~ "
+            "token names (no CONTROL+letter, no emulator commands)");
+  }
+}
+
+void RemoteInputSink::release_all() {
+  InputOp op;
+  op.kind = InputOp::Kind::kReleaseAll;
+  post(std::move(op));
+}
+
+void RemoteInputSink::post(InputOp op) {
+  bool const press = !op.is_release();
+  InputQueued const queued = session_.post_input(std::move(op));
+  // Said for what the user did, not for each release that follows it.
+  if (queued != InputQueued::kQueued && press) tell(queued);
+}
+
+void RemoteInputSink::tell(InputQueued why) {
+  if (!notice_) return;
+  {
+    std::scoped_lock const lock(notice_mutex_);
+    std::int64_t const now = now_ms();
+    if (why == last_notice_ && now - last_notice_ms_ < kNoticeEveryMs) return;
+    last_notice_ = why;
+    last_notice_ms_ = now;
+  }
+  switch (why) {
+    case InputQueued::kObserver:
+      notice_("Another client controls the core: take control to type into it");
+      break;
+    case InputQueued::kNotConnected:
+      notice_("Not connected to the core: input is not sent");
+      break;
+    case InputQueued::kFull:
+      notice_("The core is not keeping up: input dropped");
+      break;
+    case InputQueued::kQueued:
+      break;
+  }
+}
+
+}  // namespace remote
