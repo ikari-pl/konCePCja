@@ -1093,7 +1093,8 @@ TEST_F(DevToolsRenderTest, LocalTargetReadsTheMachineOfThisProcess) {
     EXPECT_EQ(t.read(dbg::View::kCpuRam, a), z80_read_mem_via_write_bank(a))
         << a;
   }
-  EXPECT_EQ(t.read(dbg::View::kCpu, TestRam::kRomShadowAddr), TestRam::kRomByte);
+  EXPECT_EQ(t.read(dbg::View::kCpu, TestRam::kRomShadowAddr),
+            TestRam::kRomByte);
   EXPECT_EQ(t.read(dbg::View::kCpuRam, TestRam::kRomShadowAddr),
             TestRam::kRamByte);
   for (int slot = 0; slot < 4; ++slot) {

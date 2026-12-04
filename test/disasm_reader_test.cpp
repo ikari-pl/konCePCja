@@ -63,8 +63,13 @@ class DisasmReaderTest : public ::testing::Test {
 }  // namespace
 
 TEST_F(DisasmReaderTest, EveryOpcodeOfEveryPrefixReadsTheSame) {
-  const std::vector<std::vector<byte>> prefixes = {
-      {}, {0xCB}, {0xED}, {0xDD}, {0xFD}, {0xDD, 0xCB, 0x05}, {0xFD, 0xCB, 0xFB}};
+  const std::vector<std::vector<byte>> prefixes = {{},
+                                                   {0xCB},
+                                                   {0xED},
+                                                   {0xDD},
+                                                   {0xFD},
+                                                   {0xDD, 0xCB, 0x05},
+                                                   {0xFD, 0xCB, 0xFB}};
   for (word const at : {word{0x8000}, word{0xFFFE}, word{0xFFFF}}) {
     for (const std::vector<byte>& prefix : prefixes) {
       for (int op = 0; op < 256; ++op) {

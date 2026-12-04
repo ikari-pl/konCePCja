@@ -4,7 +4,6 @@
 // target's own entry points, the ones the windows' buttons call.
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
@@ -117,7 +116,8 @@ std::string step_reply(DebugTarget& target) {
 std::string debug_ipc(DebugTarget& target,
                       const std::vector<std::string>& args) {
   static const char* const kUsage =
-      "ERR 400 usage: remote dbg (state | wanted | live on|off | regs | reg set <R> <V> | "
+      "ERR 400 usage: remote dbg (state | wanted | live on|off | regs | reg "
+      "set <R> <V> | "
       "mem <addr> <len> [ram] | disasm <addr> <count> | step [in|over|out] | "
       "step to <addr> | poke <addr> <byte>)\n";
   if (args.empty()) return kUsage;
@@ -127,17 +127,16 @@ std::string debug_ipc(DebugTarget& target,
     DebugState const s = target.state();
     bool const control = s.control;
     char reply[256];
-    std::snprintf(reply, sizeof(reply),
-                  "OK generation=%llu regs=%d step=%d refreshes=%llu "
-                  "breakpoint_stops=%llu failures=%d age_ms=%lld "
-                  "refresh_ms=%lld requests=%d control=%d",
-                  static_cast<unsigned long long>(s.generation),
-                  s.have_regs ? 1 : 0, s.step_running ? 1 : 0,
-                  static_cast<unsigned long long>(s.refreshes),
-                  static_cast<unsigned long long>(s.breakpoint_stops),
-                  s.failures, static_cast<long long>(s.age_ms),
-                  static_cast<long long>(s.refresh_ms), s.refresh_requests,
-                  control ? 1 : 0);
+    std::snprintf(
+        reply, sizeof(reply),
+        "OK generation=%llu regs=%d step=%d refreshes=%llu "
+        "breakpoint_stops=%llu failures=%d age_ms=%lld "
+        "refresh_ms=%lld requests=%d control=%d",
+        static_cast<unsigned long long>(s.generation), s.have_regs ? 1 : 0,
+        s.step_running ? 1 : 0, static_cast<unsigned long long>(s.refreshes),
+        static_cast<unsigned long long>(s.breakpoint_stops), s.failures,
+        static_cast<long long>(s.age_ms), static_cast<long long>(s.refresh_ms),
+        s.refresh_requests, control ? 1 : 0);
     std::string line = reply;
     // why= and last_error= are free text, last on the line.
     if (!s.last_error.empty()) line += " last_error=" + s.last_error;
@@ -192,9 +191,9 @@ std::string debug_ipc(DebugTarget& target,
              "BC'|DE'|HL'|I|R> <value>\n";
     }
     std::string name = args[2];
-    std::transform(name.begin(), name.end(), name.begin(), [](char c) {
-      return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    });
+    for (char& c : name) {
+      if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
     std::optional<unsigned long> const value = parse_ipc_number(args[3]);
     bool const eight = name == "I" || name == "R";
     if (!value || *value > (eight ? 0xFFUL : 0xFFFFUL)) {

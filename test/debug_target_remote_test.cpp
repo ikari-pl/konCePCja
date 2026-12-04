@@ -634,7 +634,8 @@ TEST_F(DebugTargetRemoteTest, TheCoreWindowsDrawTheRemoteCore) {
   z80 = saved;
   EXPECT_GT(vtx, 0);
   EXPECT_NE(text.find("SP = 0D0E"), std::string::npos)
-      << "the Stack window does not show the core's SP:\n" << text;
+      << "the Stack window does not show the core's SP:\n"
+      << text;
   EXPECT_NE(text.find("IFF1: 1  IFF2: 0  IM: 2  HALT: 1"), std::string::npos)
       << "the Registers window does not show the core's state";
   EXPECT_NE(text.find("0F10  "), std::string::npos)
@@ -796,8 +797,8 @@ TEST_F(DebugTargetRemoteTest, NotesAreCappedAndNotRepeated) {
   target_->set_notify([&notes](const std::string& n) { notes.push_back(n); });
   for (int i = 0; i < 40; ++i) {
     std::string error;
-    ASSERT_TRUE(target_->wait_action(target_->submit_write(0x4000, 1), kWaitMs,
-                                     error));
+    ASSERT_TRUE(
+        target_->wait_action(target_->submit_write(0x4000, 1), kWaitMs, error));
     EXPECT_FALSE(error.empty());
   }
   target_->poll_step_outcome();
@@ -1023,8 +1024,7 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcRefusesWhatItCannotDo) {
   EXPECT_EQ(ipc({"disasm", "0", "257"}).rfind("ERR 400 bad-range", 0), 0u);
   EXPECT_EQ(ipc({"poke", "0", "0x100"}).rfind("ERR 400 bad-args", 0), 0u);
   EXPECT_EQ(ipc({"reg", "set", "XY", "1"}).rfind("ERR 400 bad-reg", 0), 0u);
-  EXPECT_EQ(ipc({"reg", "set", "I", "0x100"}).rfind("ERR 400 bad-args", 0),
-            0u);
+  EXPECT_EQ(ipc({"reg", "set", "I", "0x100"}).rfind("ERR 400 bad-args", 0), 0u);
   EXPECT_EQ(ipc({"step", "sideways"}).rfind("ERR 400 usage", 0), 0u);
   EXPECT_EQ(ipc({"step", "to"}).rfind("ERR 400 bad-args", 0), 0u);
   // A step while one is under way.
@@ -1045,7 +1045,8 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcRefusesWhatItCannotDo) {
     post_stop(kcpc::StopReason::kStepDone, cause.client, cause.request);
   };
   EXPECT_EQ(ipc({"step", "to", "0x4004"}), "OK\n");
-  EXPECT_EQ(run_.last_step.mode, static_cast<std::uint8_t>(kcpc::StepMode::kTo));
+  EXPECT_EQ(run_.last_step.mode,
+            static_cast<std::uint8_t>(kcpc::StepMode::kTo));
   EXPECT_EQ(run_.last_step.addr, 0x4004);
   std::string const state = ipc({"state"});
   EXPECT_NE(state.find(" control=1"), std::string::npos) << state;

@@ -124,9 +124,10 @@ class IDebugTarget {
   // -- breakpoints ------------------------------------------------------
   // Moves when the lists change; the windows re-copy them only then.
   virtual std::uint64_t breakpoint_generation() const = 0;
-  virtual void breakpoint_snapshots(std::vector<BreakpointSnapshot>& bps,
-                                    std::vector<WatchpointSnapshot>& wps,
-                                    std::vector<IOBreakpointSnapshot>& iobps) = 0;
+  virtual void breakpoint_snapshots(
+      std::vector<BreakpointSnapshot>& bps,
+      std::vector<WatchpointSnapshot>& wps,
+      std::vector<IOBreakpointSnapshot>& iobps) = 0;
   virtual void add_breakpoint(word addr) = 0;
   virtual void del_breakpoint(word addr) = 0;
 

@@ -212,7 +212,8 @@ bool DevToolsUI::any_window_open() const {
 }
 
 void DevToolsUI::close_all_windows() {
-  for (int i = 0; i < kDevToolsWindowCount; ++i) this->*slots()[i].shown = false;
+  for (int i = 0; i < kDevToolsWindowCount; ++i)
+    this->*slots()[i].shown = false;
 }
 
 bool DevToolsUI::window_drawn(const std::string& name) const {

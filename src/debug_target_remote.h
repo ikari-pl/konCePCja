@@ -86,10 +86,6 @@ struct DebugRange {
   std::uint32_t len = 0;
 };
 
-// Where an interest starts, its anchor resolved against `regs`.
-std::uint32_t debug_resolve(const dbg::Interest& interest,
-                            const kcpc::Regs& regs);
-
 // The ranges to read for `interests`, anchors resolved against `regs`:
 // wrapped ranges split, those of one view merged when less than `gap` bytes
 // apart, then merged further until at most `max_per_view` per view.
@@ -112,7 +108,8 @@ class DebugTarget;
 // the DevTools windows read and do, through the same cache and the same
 // calls, for scripts and tests (decision D-F). Not for the render thread:
 // it waits for the core.
-std::string debug_ipc(DebugTarget& target, const std::vector<std::string>& args);
+std::string debug_ipc(DebugTarget& target,
+                      const std::vector<std::string>& args);
 
 struct DebugTiming {
   int running_ms = 100;  // a refresh while the core runs (10 Hz)
@@ -152,11 +149,11 @@ struct DebugState {
   std::uint64_t breakpoint_stops = 0;
   int failures = 0;
   std::string last_error;
-  std::int64_t age_ms = -1;       // since the last refresh landed; -1: none
-  std::int64_t refresh_ms = -1;   // how long the last refresh took
-  int refresh_requests = 0;       // and how many requests it sent
-  bool control = false;           // this frontend holds control
-  std::string why;                // why it does not, when it does not
+  std::int64_t age_ms = -1;      // since the last refresh landed; -1: none
+  std::int64_t refresh_ms = -1;  // how long the last refresh took
+  int refresh_requests = 0;      // and how many requests it sent
+  bool control = false;          // this frontend holds control
+  std::string why;               // why it does not, when it does not
 };
 
 class DebugTarget final : public dbg::IDebugTarget, public SessionService {
@@ -308,7 +305,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // Sends `ranges` for refresh `r`; false when a send failed at once.
   bool send_reads(kcpc::Client& client, const std::shared_ptr<Refresh>& r,
                   const std::vector<DebugRange>& ranges);
-  void start_refresh(kcpc::Client& client, const std::vector<dbg::Interest>& ask,
+  void start_refresh(kcpc::Client& client,
+                     const std::vector<dbg::Interest>& ask,
                      std::uint64_t answers, bool paused);
   // The refresh in flight, moved on; returns how long until it needs looking
   // at again.
@@ -344,8 +342,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   Clock::time_point window_time_;
   std::vector<dbg::Interest> ipc_interests_;
   Clock::time_point ipc_time_;
-  bool stale_ = true;   // a stop, reset, control change or edit since
-  bool wanted_ = false;  // a window shows a range the cache lacks
+  bool stale_ = true;            // a stop, reset, control change or edit since
+  bool wanted_ = false;          // a window shows a range the cache lacks
   std::uint64_t asked_ = 0;      // fetch() requests made
   std::uint64_t abandoned_ = 0;  // fetch() requests whose caller left
   std::shared_ptr<Refresh> refresh_;  // in flight, or null
