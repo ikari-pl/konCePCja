@@ -278,3 +278,23 @@ TEST_F(YmRecorderTest, SongNameInHeader) {
   EXPECT_TRUE(bytes_match(data, name_offset, expected, strlen(expected)));
   EXPECT_EQ(data[name_offset + strlen(expected)], 0);  // null terminator
 }
+
+// The file is written at stop(): when it cannot be, stop() says why
+// (beads-vtww) instead of leaving the caller to believe it was saved.
+TEST_F(YmRecorderTest, StopReportsAFileItCannotWrite) {
+  fs::path const dir = tmp_dir_ / "gone";
+  fs::create_directories(dir);
+  std::string const path = (dir / "lost.ym").string();
+  ASSERT_TRUE(recorder_.start(path).empty());
+  uint8_t regs[14] = {};
+  recorder_.capture_frame(regs);
+  fs::remove_all(dir);  // the directory goes away mid-recording
+  EXPECT_EQ(recorder_.stop(), 1u);
+  EXPECT_FALSE(recorder_.error().empty());
+  EXPECT_TRUE(recorder_.has_error());
+
+  // A new recording starts with a clean slate.
+  ASSERT_TRUE(recorder_.start(tmp_path("fine.ym")).empty());
+  recorder_.stop();
+  EXPECT_TRUE(recorder_.error().empty()) << recorder_.error();
+}

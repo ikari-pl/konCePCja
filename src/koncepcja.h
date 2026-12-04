@@ -395,6 +395,16 @@ class t_CPC {
   class InputMapper* InputMapper;
 };
 
+// The board's audio is always interleaved s16 stereo at 44.1 kHz
+// (subcycle::kAudioHz), so the [sound] format fields are fixed at that: the
+// SDL stream and the WAV/AVI headers read them. Every path that sets them
+// from a file (the config, a profile) ends here.
+inline void cpc_force_board_audio_format(t_CPC& cpc) {
+  cpc.snd_playback_rate = 2;  // 44100
+  cpc.snd_bits = 1;           // 16-bit
+  cpc.snd_stereo = 1;
+}
+
 struct t_CRTC {
   unsigned int requested_addr;
   unsigned int next_addr;
@@ -1024,6 +1034,10 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset);
 // no machine, kBusy, kShuttingDown).
 kcpc::Status dumpScreenTo(const std::string& path);
 void dumpScreen();
+// Save an RGB24 frame (768x272, packed) to `path` the way dumpScreenTo()
+// does. kOk, or kInternal when the file could not be written.
+kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb24,
+                                   const std::string& path);
 int emulator_init();
 
 // Rebuild the emulated machine safely, and report whether it worked.
@@ -1080,6 +1094,10 @@ void koncpc_firmware_launch_regs(t_z80regs& regs, word entry);
 // True when the byte at &BD16 is a firmware jumpblock entry (RST 1 or JP):
 // MC START PROGRAM is there to be called.
 bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16);
+// The three bytes at &BD16 `now` and as the power-on fill left them: the
+// jumpblock is built when it has an entry opcode there that the fill did not
+// put there.
+bool koncpc_firmware_jumpblock_built(const byte* now, const byte* at_power_on);
 bool koncpc_firmware_jumpblock_ready();
 // The -i launch: through the firmware when its jumpblock is present, else a
 // direct entry (a prepared ROM without firmware).
@@ -1100,6 +1118,16 @@ void mouse_init();
 int video_init();
 void video_shutdown();
 void cleanExit(int returnCode, bool askIfUnsaved = true);
+// The main loop's share of quitting, for a loop of its own (--connect): a
+// SIGTERM/SIGINT ends the process without a dialog; an SDL_EVENT_QUIT carries
+// the exit code an off-main cleanExit() posted, or is a gesture.
+void koncpc_quit_on_signal();
+void koncpc_quit_from_sdl_event();
+#ifdef KONCPC_SDL
+// The window's display scale changed, or it moved (off every display, say).
+union SDL_Event;
+void koncpc_handle_window_geometry_event(const SDL_Event& event);
+#endif
 // Main thread only: the user answered a quit dialog of the UI's own with
 // "Quit anyway", so the unsaved disc and IDE writes are dropped.
 void cleanExitQuitAnyway(int returnCode);

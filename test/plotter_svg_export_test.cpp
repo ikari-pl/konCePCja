@@ -45,8 +45,10 @@ class PlotterSvgExportTest : public testing::Test {
 }  // namespace
 
 TEST_F(PlotterSvgExportTest, WritesCompleteDocument) {
+  PlotExportError err;
   ASSERT_TRUE(
-      plotter_export_svg_segments(some_lines(10), 0.269f, path_.string()));
+      plotter_export_svg_segments(some_lines(10), 0.269f, path_.string(), err));
+  EXPECT_EQ(err.kind, PlotExportError::Kind::None);
   std::ifstream in(path_);
   std::stringstream ss;
   ss << in.rdbuf();
@@ -55,8 +57,17 @@ TEST_F(PlotterSvgExportTest, WritesCompleteDocument) {
 
 TEST_F(PlotterSvgExportTest, UnopenablePathFails) {
   // A directory cannot be opened for writing.
+  PlotExportError err;
+  err.kind = PlotExportError::Kind::WriteError;  // stale state must be cleared
+  err.reason = "stale";
   EXPECT_FALSE(plotter_export_svg_segments(
-      some_lines(1), 0.269f, std::filesystem::temp_directory_path().string()));
+      some_lines(1), 0.269f, std::filesystem::temp_directory_path().string(),
+      err));
+  EXPECT_EQ(err.kind, PlotExportError::Kind::CannotOpen);
+  EXPECT_STREQ(err.token(), "cannot-open");
+  EXPECT_FALSE(err.reason.empty()) << "failure must carry the OS-level reason";
+  EXPECT_NE(err.reason, "stale");
+  EXPECT_EQ(err.text().rfind("cannot open: ", 0), 0u);
 }
 
 TEST_F(PlotterSvgExportTest, WriteErrorAfterOpenFails) {
@@ -64,11 +75,17 @@ TEST_F(PlotterSvgExportTest, WriteErrorAfterOpenFails) {
     GTEST_SKIP() << "no per-process file size limit on this platform";
   }
   bool ok = true;
+  PlotExportError err;
   {
     // Opens fine, then runs out of room a few hundred bytes in.
     ScopedFileSizeLimit const limit(256);
     ASSERT_TRUE(limit.active());
-    ok = plotter_export_svg_segments(some_lines(200), 0.269f, path_.string());
+    ok = plotter_export_svg_segments(some_lines(200), 0.269f, path_.string(),
+                                     err);
   }
   EXPECT_FALSE(ok) << "a truncated SVG was reported as exported";
+  EXPECT_EQ(err.kind, PlotExportError::Kind::WriteError);
+  EXPECT_STREQ(err.token(), "write-error");
+  EXPECT_FALSE(err.reason.empty()) << "failure must carry the OS-level reason";
+  EXPECT_EQ(err.text().rfind("write error: ", 0), 0u);
 }

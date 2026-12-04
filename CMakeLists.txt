@@ -232,6 +232,11 @@ if(MSVC)
         /wd4201 /wd4244 /wd4267 /wd4100
         /utf-8
         /permissive-
+        # Compile a target's files in parallel. Without it MSBuild builds one
+        # file at a time per project, and `cmake --build -j` only overlaps
+        # whole projects (7-10 min builds on 4-core CI runners). PUBLIC, so
+        # the test runner and the executable get it too.
+        /MP
     )
     # msvc_compat.h is included via koncepcja.h (#ifdef _MSC_VER)
     # NOT force-included via /FI — that pollutes Windows SDK headers
@@ -344,7 +349,11 @@ else()
         FetchContent_MakeAvailable(googletest)
     endif()
 
-    file(GLOB TEST_SOURCES CONFIGURE_DEPENDS test/*.cpp)
+    # Recursive: the makefile uses find, so test/hw (board_smoke, crtc, asic,
+    # fuse/sst conformance, ...) must be in too — a plain GLOB silently dropped
+    # them from the MSVC test_runner (beads-r9b2). No fixture .cpp live under
+    # test/ (only test/main.cpp has main()).
+    file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS test/*.cpp)
 
     add_executable(test_runner ${TEST_SOURCES})
     target_include_directories(test_runner PRIVATE

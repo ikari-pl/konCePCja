@@ -12,10 +12,21 @@ on:
     types: [published]
 
 jobs:
+  changes:
+    uses: ./.github/workflows/ci-changes.yml
+
   msvc-build:
+    # The job always runs and its steps are gated instead: a skipped matrix job
+    # reports under its unexpanded name, and the required MSVC (x64-Debug) etc.
+    # checks would never appear.
+    needs: changes
+    if: ${{ !cancelled() }}
     name: MSVC (${{ matrix.arch }}-${{ matrix.config }})
     runs-on: windows-2022
-    timeout-minutes: 15
+    # test/hw (machine boots, tape and disc loads) runs here too: about
+    # 7.5 min of tests on x64-Debug and more on Win32-Debug, on top of a
+    # build of up to 10 min. 15 cut Win32-Debug and x64-Release off mid-test.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +45,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.code != 'false'
         with:
           submodules: false
 
@@ -43,6 +55,7 @@ jobs:
       # regularly -- observed on run 30524543939, which passed on re-run with no
       # code change. Retry the fetch instead of the whole job (beads-rbtp).
       - name: Fetch submodules (retried)
+        if: needs.changes.outputs.code != 'false'
         shell: bash
         run: |
           for i in 1 2 3; do
@@ -54,16 +67,56 @@ jobs:
           exit 1
       # ── GoogleTest (not a submodule — cloned by Makefile) ──
       - name: Clone GoogleTest
+        if: needs.changes.outputs.code != 'false'
         run: git clone --depth 1 --branch v1.15.2 https://github.com/google/googletest.git
 
       # ── vcpkg (cached) ─────────────────────────────────
+      # The vcpkg checkout and its bootstrapped vcpkg.exe, restored before
+      # run-vcpkg so it finds them and skips the bootstrap, which downloads
+      # vcpkg.exe from GitHub releases (HTTP 618 for hours on 2026-12-01,
+      # beads-gusy). run-vcpkg's own cache (doNotCache: false) cannot do it:
+      # it bundles a retired cache API and gets HTTP 400.
+      - name: Cache the vcpkg checkout and executable
+        if: needs.changes.outputs.code != 'false'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg
+            !${{ github.workspace }}/vcpkg/downloads
+            !${{ github.workspace }}/vcpkg/packages
+            !${{ github.workspace }}/vcpkg/buildtrees
+            !${{ github.workspace }}/vcpkg/installed
+          key: vcpkg-root-${{ runner.os }}-4b77da7f
       - name: Set up vcpkg
+        if: needs.changes.outputs.code != 'false'
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
 
+      # The tools vcpkg downloads (ninja for its compiler detection, port
+      # sources) and the packages it builds (freetype, libpng, zlib): without
+      # them every job fetches from GitHub releases and rebuilds from source
+      # (beads-gusy). The files binary cache is keyed by the vcpkg commit and
+      # vcpkg.json; a newer compiler just misses and rebuilds.
+      - name: Cache vcpkg downloads and built packages
+        if: needs.changes.outputs.code != 'false'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg/downloads
+            ${{ github.workspace }}/vcpkg_bincache
+          key: vcpkg-${{ matrix.triplet }}-4b77da7f-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ matrix.triplet }}-4b77da7f-
+      - name: Create the vcpkg binary cache directory
+        if: needs.changes.outputs.code != 'false'
+        shell: bash
+        run: mkdir -p vcpkg_bincache
+
       # ── Configure ──────────────────────────────────────
       - name: CMake configure
+        if: needs.changes.outputs.code != 'false'
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite
         run: >
           cmake -B build
           -G "Visual Studio 17 2022" -A ${{ matrix.arch }}
@@ -71,11 +124,12 @@ jobs:
 
       # ── Build ──────────────────────────────────────────
       - name: Build
+        if: needs.changes.outputs.code != 'false'
         run: cmake --build build --config ${{ matrix.config }} -j 4
 
       # ── Test (skip ARM64 — can't run on x64 host) ─────
       - name: Run tests
-        if: matrix.arch != 'ARM64'
+        if: needs.changes.outputs.code != 'false' && (matrix.arch != 'ARM64')
         env:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
@@ -99,7 +153,7 @@ jobs:
       # Windows / older hardware.  Bundles koncepcja.exe with the runtime
       # DLLs from vcpkg so users don't need vcpkg installed.
       - name: Package Windows release
-        if: matrix.config == 'Release'
+        if: needs.changes.outputs.code != 'false' && (matrix.config == 'Release')
         shell: pwsh
         run: |
           $stageName = "koncepcja-windows-${{ matrix.arch }}"
@@ -148,7 +202,7 @@ jobs:
 
       # ── Upload as CI artifact (always, for PR/branch builds) ──
       - name: Upload Windows artifact
-        if: matrix.config == 'Release'
+        if: needs.changes.outputs.code != 'false' && (matrix.config == 'Release')
         uses: actions/upload-artifact@v4
         with:
           name: koncepcja-windows-${{ matrix.arch }}
@@ -157,7 +211,7 @@ jobs:
 
       # ── Attach to GitHub Release (only on tagged release events) ──
       - name: Publish release
-        if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && matrix.config == 'Release'
+        if: needs.changes.outputs.code != 'false' && (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && matrix.config == 'Release')
         uses: softprops/action-gh-release@v2
         with:
           files: release/koncepcja-windows-${{ matrix.arch }}.zip
@@ -168,6 +222,8 @@ jobs:
   # always runs the -H loop. One configuration is enough to keep it linking
   # on MSVC; the GUI matrix above covers the rest.
   msvc-ui-free:
+    needs: changes
+    if: ${{ !cancelled() }}
     name: MSVC UI-free (x64-Release)
     runs-on: windows-2022
     timeout-minutes: 25
@@ -176,9 +232,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.code != 'false'
         with:
           submodules: false
       - name: Fetch submodules (retried)
+        if: needs.changes.outputs.code != 'false'
         shell: bash
         run: |
           for i in 1 2 3; do
@@ -188,19 +246,59 @@ jobs:
           done
           echo "submodule fetch failed after 3 attempts" >&2
           exit 1
+      # The vcpkg checkout and its bootstrapped vcpkg.exe, restored before
+      # run-vcpkg so it finds them and skips the bootstrap, which downloads
+      # vcpkg.exe from GitHub releases (HTTP 618 for hours on 2026-12-01,
+      # beads-gusy). run-vcpkg's own cache (doNotCache: false) cannot do it:
+      # it bundles a retired cache API and gets HTTP 400.
+      - name: Cache the vcpkg checkout and executable
+        if: needs.changes.outputs.code != 'false'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg
+            !${{ github.workspace }}/vcpkg/downloads
+            !${{ github.workspace }}/vcpkg/packages
+            !${{ github.workspace }}/vcpkg/buildtrees
+            !${{ github.workspace }}/vcpkg/installed
+          key: vcpkg-root-${{ runner.os }}-4b77da7f
       - name: Set up vcpkg
+        if: needs.changes.outputs.code != 'false'
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
+      # The tools vcpkg downloads (ninja for its compiler detection, port
+      # sources) and the packages it builds (freetype, libpng, zlib): without
+      # them every job fetches from GitHub releases and rebuilds from source
+      # (beads-gusy). The files binary cache is keyed by the vcpkg commit and
+      # vcpkg.json; a newer compiler just misses and rebuilds.
+      - name: Cache vcpkg downloads and built packages
+        if: needs.changes.outputs.code != 'false'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg/downloads
+            ${{ github.workspace }}/vcpkg_bincache
+          key: vcpkg-x64-windows-4b77da7f-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-x64-windows-4b77da7f-
+      - name: Create the vcpkg binary cache directory
+        if: needs.changes.outputs.code != 'false'
+        shell: bash
+        run: mkdir -p vcpkg_bincache
       - name: CMake configure
+        if: needs.changes.outputs.code != 'false'
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite
         run: >
           cmake -B build
           -G "Visual Studio 17 2022" -A x64
           -DKONCPC_BUILD_MODERN_UI=OFF
           -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
       - name: Build
+        if: needs.changes.outputs.code != 'false'
         run: cmake --build build --config Release --target koncepcja fb_dump -j 4
       - name: Smoke and -H e2e
+        if: needs.changes.outputs.code != 'false'
         shell: bash
         env:
           KONCPC_E2E_HEADLESS: '1'

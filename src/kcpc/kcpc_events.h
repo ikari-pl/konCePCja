@@ -60,6 +60,10 @@ struct Event {
   std::uint8_t slot = 0;
   // EVT_MACHINE_CHANGED: the machine as rebuilt.
   MachineInfo machine;
+  // Its place in the order events were posted in, which EventRing::push()
+  // writes (whatever the poster put here). Not on the wire: the server keeps
+  // from a client the events posted before its HELLO (beads-9kj2).
+  std::uint64_t posted = 0;
 };
 
 // What the fan-out thread adds to an EVT_MEDIA_CHANGED before it is encoded.
@@ -239,6 +243,7 @@ class EventRing {
         if (head_.compare_exchange_weak(pos, pos + 1,
                                         std::memory_order_relaxed)) {
           cell.event = event;
+          cell.event.posted = pos;
           cell.seq.store(pos + 1, std::memory_order_release);
           return true;
         }
@@ -266,6 +271,10 @@ class EventRing {
     return cells_[tail_ & kMask].seq.load(std::memory_order_acquire) !=
            tail_ + 1;
   }
+
+  // How many events have been posted: one posted before this call has a
+  // `posted` below it, one posted after it does not. Any thread.
+  std::uint64_t posted() const { return head_.load(std::memory_order_acquire); }
 
   // Events lost to a full ring since the last call.
   std::uint64_t take_lost() {

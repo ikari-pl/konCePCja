@@ -1,0 +1,51 @@
+name: DCO
+
+# Checks that every commit in a pull request is signed off
+# (Signed-off-by: line). The sign-off is the inbound license grant in
+# CONTRIBUTING.md; without it a contribution cannot be merged. On failure it
+# posts (and keeps updating) one "## Legalese, sorry" comment explaining why
+# and how to fix it.
+#
+# pull_request_target, because fork PRs get a read-only token on
+# pull_request and could not be commented on. That is safe here ONLY because
+# this workflow never checks out or runs the PR's code: it checks out the
+# BASE branch's script and reads commit messages through the API. Keep it
+# that way.
+#
+# The verdict is the commit status "DCO" on the PR head (not this job's
+# result), so a consent comment can turn the PR green too. To make it block
+# merging, add "DCO" to the required status checks of the master ruleset.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created, edited]
+
+permissions: {}
+
+concurrency:
+  group: dco-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  dco:
+    name: DCO sign-off
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { run } = require('./.github/scripts/dco-check.js');
+            await run({ github, context, core });
