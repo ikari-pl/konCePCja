@@ -1061,3 +1061,4 @@ echo "screenshot /tmp/game_loaded.png" | nc -w 1 localhost 6543
 # Clean up
 echo "quit 0" | nc -w 1 localhost 6543
 ```
+
