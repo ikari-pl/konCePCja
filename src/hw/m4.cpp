@@ -12,6 +12,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 // Response window at ROM offset 0x2800 -> &E800; config at 0x3400 -> &F400.
@@ -159,7 +161,27 @@ void m4_save(const void* self, void* buf) {
 }
 void m4_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, kSaveBytes);
+  if (b[0] != 1) return;
+  // plugged and slot are straps the host sets once, when it attaches the M4
+  // ROM (nothing re-applies them per frame): board wiring, kept across a
+  // load like the ROM pointer, so a snapshot saved with the M4 off (or in
+  // another slot) cannot unplug or move it for the rest of the session.
+  m4_state* m = static_cast<m4_state*>(self);
+  const uint8_t plugged = m->plugged;
+  const uint8_t slot = m->slot;
+  std::memcpy(self, b + 1, kSaveBytes);
+  m->plugged = plugged;
+  m->slot = slot;
+  hw_load::norm_bool(m->io_prev);
+  // The blob can come from a file (the .SNA KCDV chunk): lengths stay
+  // within their buffers.
+  if (m->acc_len > M4_FRAME_MAX) m->acc_len = 0;
+  if (m->pending.len > M4_FRAME_MAX) {
+    m->pending_valid = 0;
+    m->pending.len = 0;
+  }
+  if (m->response_len > M4_RESPONSE_SIZE) m->response_len = 0;
+  if (m->config_len > M4_CONFIG_SIZE) m->config_len = 0;
 }
 
 }  // namespace

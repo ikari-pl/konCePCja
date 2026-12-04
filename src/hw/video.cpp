@@ -3,6 +3,7 @@
 
 #include "video.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <new>
@@ -10,6 +11,7 @@
 #include "asic.h"
 #include "crtc.h"  // CrtcCharView — the batch renderer's per-char feed
 #include "gate_array.h"
+#include "state_load.h"
 
 namespace {
 
@@ -425,7 +427,8 @@ void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
   int cand[16];
   int ncand = 0;
   const int cell_x1 = px_xbase + char_w;
-  for (int c = 0; c < v->lc_n; ++c) {
+  const int lc_n = std::min<int>(v->lc_n, 16);  // never past cand[] / lc_*[]
+  for (int c = 0; c < lc_n; ++c) {
     if (cell_x1 <= v->lc_sx[c] || px_xbase >= v->lc_xend[c]) continue;
     cand[ncand++] = c;
   }
@@ -649,6 +652,32 @@ void video_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 1) return;
   std::memcpy(&v->beam_col, b + 1, kVideoLogicalLen);  // wiring untouched
+  // The blob can come from a file (the .SNA KCDV chunk). The per-line sprite
+  // cull is only rebuilt at the next HSYNC fall, and until then
+  // render_cell_plus walks lc_n candidates into a 16-entry stack array and
+  // indexes the palette with prev_pen and the sprite fields: keep all of
+  // them inside their arrays.
+  v->lc_n = static_cast<int8_t>(std::clamp<int>(v->lc_n, 0, 16));
+  for (int k = 0; k < 16; ++k) {
+    v->lc_id[k] = static_cast<int8_t>(v->lc_id[k] & 0x0F);
+    v->lc_row[k] = static_cast<int8_t>(v->lc_row[k] & 0x0F);
+    v->lc_shift[k] = static_cast<int8_t>(std::clamp<int>(v->lc_shift[k], 0, 2));
+    v->prev_pen[k] &= 0x0F;
+  }
+  // The beam counters only ever count up from these bounds; keep a hostile
+  // value from overflowing them.
+  if (v->beam_col < 0 || v->beam_col > kVisChars) v->beam_col = 0;
+  if (v->beam_row < -kVBackPorch || v->beam_row > (1 << 20))
+    v->beam_row = -kVBackPorch;
+  if (v->disp_char < 0 || v->disp_char > (1 << 20)) v->disp_char = 0;
+  v->first_active_row = std::max(v->first_active_row, -1);
+  hw_load::norm_bool(v->hsync_prev);
+  hw_load::norm_bool(v->vsync_prev);
+  hw_load::norm_bool(v->plus_active);
+  // The byte cache and the held snapshot key are this session's, not the
+  // file's: drop them so the next refresh re-reads the ASIC.
+  std::memset(v->cc_valid, 0, sizeof(v->cc_valid));
+  v->snap_gen = 0xFFFFFFFF;
 }
 
 }  // namespace
@@ -684,6 +713,7 @@ void video_peek(const Device* vid, VideoRegs* out) {
   out->mode = 0;
   out->frames = v->frames;
   out->cur_row = v->beam_row;
+  out->sprite_candidates = v->lc_n;
 }
 
 void video_batch_cells(const Device* vid, const uint8_t* ram,
