@@ -41,16 +41,11 @@ std::atomic<int> g_connect_port{0};
 
 // The session and the DevTools data it serves, alive for the whole process
 // once started: the render thread, the text IPC and the teardown all reach
-// them. The session thread calls the debug target, so it stops first.
+// them. The session thread calls the debug target, so the target is declared
+// first and destroyed last, after ~Session has stopped that thread.
 struct Remote {
+  remote::DebugTarget debug{session};  // only keeps the reference
   remote::Session session;
-  remote::DebugTarget debug{session};
-  Remote() = default;
-  Remote(const Remote&) = delete;
-  Remote& operator=(const Remote&) = delete;
-  Remote(Remote&&) = delete;
-  Remote& operator=(Remote&&) = delete;
-  ~Remote() { session.stop(); }
 };
 
 Remote& remote_link() {

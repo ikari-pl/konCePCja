@@ -415,6 +415,8 @@ void DevToolsUI::render_registers() {
   ImGui::SameLine();
   if (t_->remote()) {
     // The trace recorder is the local machine's; KCPC has no opcode for it.
+    // ImGui takes it by pointer.
+    // NOLINTNEXTLINE(misc-const-correctness)
     bool trace_off = false;
     ImGui::BeginDisabled();
     ImGui::Checkbox("Trace", &trace_off);

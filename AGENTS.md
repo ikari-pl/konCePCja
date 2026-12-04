@@ -558,11 +558,23 @@ Press **F12** or send `devtools` via IPC to open the developer tools: a
 toolbar plus floating windows (Registers, Disassembly, Memory, Stack,
 Breakpoints, Symbols, Disc Tools, …), listed in the Window menu.
 
+- **Data seam (`IDebugTarget`, `src/debug_target.h`)**: Registers,
+  Disassembly, Memory Hex, Stack and the step group read and change the
+  machine only through `DevToolsUI::debug_target()`. The local target
+  (`debug_target_local.cpp`) makes the calls the windows always made; the
+  remote one (`debug_target_remote.{h,cpp}`) serves `--connect` from a cache
+  the session thread refreshes (no window waits on the socket). A window
+  declares the ranges it shows with `want()` (visible rows only) and reads
+  them with `read()`/`known()`. New DevTools data goes through this
+  interface, or the window is greyed out in `--connect`
+  (`koncpc_debug_window_on_the_wire()`). Vertex counts of the four windows
+  are pinned in `CoreWindowsDrawWhatTheyDrewBeforeTheSeam`.
 - **Step group**: Step In / Step Over / Step Out / Resume-Pause sit in the
   DevTools toolbar AND, as In / Over / Out / Run-Pause, in the Disassembly
-  window's menu bar. Both call the same `dbg_step_*` helpers in
-  `src/imgui_ui.cpp`, and `debug_step_controls()` (`src/imgui_ui_testable.h`)
-  decides for both when stepping is allowed (paused, no step walk running).
+  window's menu bar. Both call the debug target (locally the same
+  `dbg_step_*` helpers in `src/imgui_ui.cpp`), and `debug_step_controls()`
+  (`src/imgui_ui_testable.h`) decides for both when stepping is allowed
+  (paused, no step walk running).
   While a DevTools window has keyboard focus: F7 Step In, Shift+F7 Step Over,
   Shift+F11 Step Out, F5 run/pause.
 - **Disc Tools**: the Files listing rebuilds on its own when the drive gets a

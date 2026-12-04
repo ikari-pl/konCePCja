@@ -234,14 +234,14 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   std::shared_ptr<const DebugSnapshot> published_;
   std::uint64_t generation_ = 0;
   std::vector<dbg::Interest> window_interests_;
-  Clock::time_point window_time_{};
+  Clock::time_point window_time_;
   std::vector<dbg::Interest> ipc_interests_;
-  Clock::time_point ipc_time_{};
+  Clock::time_point ipc_time_;
   bool stale_ = true;        // a stop, reset or edit since the last refresh
   bool wanted_ = false;      // a window shows a range the cache lacks
   std::uint64_t asked_ = 0;  // fetch() requests made
-  Clock::time_point last_refresh_{};
-  Clock::time_point retry_after_{};
+  Clock::time_point last_refresh_;
+  Clock::time_point retry_after_;
   bool connected_ = false;
   std::uint32_t client_id_ = 0;
   std::deque<Action> actions_;
@@ -253,7 +253,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   const char* step_what_ = "Step";
   std::uint32_t step_request_ = 0;
   bool step_sent_ = false;
-  Clock::time_point step_deadline_{};
+  Clock::time_point step_deadline_;
   std::vector<Stop> stops_since_send_;
   std::string step_outcome_;
   std::deque<std::string> notes_;  // for the user, next poll_step_outcome()

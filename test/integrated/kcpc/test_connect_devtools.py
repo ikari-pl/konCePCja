@@ -11,7 +11,8 @@ calls. Every answer is checked against the core, through the core's own
 text IPC:
 
 1. DevTools opens in the frontend (`devtools`, and the four core windows),
-   so the render thread draws them against the live core throughout;
+   and the windows themselves (the render thread) fetch the core's
+   registers into the cache before any `remote dbg` read asks;
 2. with the core stopped on a program of our own (DI'd, at &8000), the
    frontend's registers are the core's `regs`, its memory in both views is
    the core's `mem read` (the CPU view of the lower ROM, and the RAM under
@@ -97,6 +98,14 @@ def connect_devtools(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             frontend.ok('devtools')
             for window in ('registers', 'disassembly', 'memory_hex', 'stack'):
                 frontend.ok(f'devtools show {window}')
+            # The windows, drawn on the render thread, ask the cache for the
+            # core's registers themselves: no `remote dbg` read was made yet.
+            deadline = time.monotonic() + WAIT_MS / 1000
+            while frontend.status(frontend.ok('remote dbg state'))['regs'] != '1':
+                assert time.monotonic() < deadline, (
+                    'the open DevTools windows never fetched the core\'s '
+                    'registers')
+                time.sleep(0.01)
 
             # 2. The core on the firmware's prompt, stopped, then on a program
             # of ours with interrupts off, so a step is one instruction.

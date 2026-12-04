@@ -113,6 +113,13 @@ answers only this:
 | `remote fullscreen [on\|off\|toggle]` | The window to fullscreen, back, or the other way (default); answers `OK fullscreen=0\|1` once the main loop applied it. The last frame is drawn again, connected or not |
 | `remote key <name>` | Presses and releases a host key (SDL key name, e.g. `F1`) in the window, through its own keymap and actions, as if typed. A test window (`KONCPC_TEST_WINDOW`) drops it like any host key |
 | `remote wait connected\|disconnected [ms]` | Waits for the link; `ERR 504 timeout <status>` |
+| `devtools [on\|off\|show\|hide] [name]` | As on a core. Only `registers`, `disassembly`, `memory_hex` and `stack` are drawn: their data comes over the wire (below) |
+| `remote dbg state` | `OK generation= regs=0\|1 step=0\|1 refreshes= breakpoint_stops=`: the DevTools cache |
+| `remote dbg regs` | A refresh of the cache the Registers window draws, as the core's `regs` prints it |
+| `remote dbg mem <addr> <len> [ram]` | A refresh of those bytes (CPU view, or the RAM under the ROMs), as the core's `mem read` prints them |
+| `remote dbg disasm <addr> <count>` | `OK aaaa mnemonic\|aaaa mnemonic...`, disassembled from the cache as the Disassembly window does |
+| `remote dbg step [in\|over\|out]` | The step buttons' call, then waits for the step's `EVT_STOPPED`: `OK`, `ERR 409 <how it ended>` (refused, timed out, `another client controls the core`), `ERR 504 timeout` |
+| `remote dbg poke <addr> <byte>` | The Memory Hex byte edit (KCPC `MEM_WRITE`, space `CPU_RAM`), waited for: `OK` or `ERR 409 <why>` |
 | `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
 | `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |
 | `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the window as drawn |
@@ -120,6 +127,32 @@ answers only this:
 
 Everything else is refused with `ERR 409 no-local-machine`: it would act on
 a machine, and the frontend has none. Ask the core.
+
+### DevTools in a frontend
+
+F12, Tools ▸ DevTools and `devtools` open the frontend's DevTools against the
+core (beads-3sp.6). Registers, Disassembly, Memory Hex, Stack and the step
+group (toolbar, Disassembly menu bar, F5/F7) read and change the core over
+KCPC; the other windows are greyed out in the menus until their data is on
+the wire (Breakpoints and Symbols: beads-3sp.7). The windows draw from a
+cache the frontend's session thread refreshes, so a window never waits for
+the core:
+
+- after every stop (`EVT_STOPPED`), reset and edit, and when a window shows
+  bytes the cache does not have yet (it scrolled or opened);
+- ten times a second while the core runs;
+- fifty times a second while a window with its **Live** box ticked is open.
+
+A refresh is one `REGS_GET`, one `MEM_INFO` and one `MEM_READ` per range the
+open windows show (visible rows only, neighbours merged). Nothing is fetched
+while no window shows anything. A breakpoint stop on the core opens DevTools,
+as a local one does. Edits (a register, a byte, Set PC) and steps are KCPC
+requests; while another client holds control they are disabled, and the
+reason shows on them. The instruction trace (Registers ▸ Trace) records on
+the core's own machine: use the core's text IPC (`trace on`,
+`trace dump <path>`). The T-state counter is not on the wire. ROM tinting
+follows `MEM_INFO`: the lower ROM over &0000-&3FFF, the upper over
+&C000-&FFFF (a 6128+ cartridge mapping elsewhere is not shown).
 
 ## Lifecycle
 

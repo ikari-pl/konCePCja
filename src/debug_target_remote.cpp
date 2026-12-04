@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -115,6 +116,8 @@ bool DebugSnapshot::covers(const std::vector<dbg::Interest>& interests) const {
   return true;
 }
 
+// Declared in debug_target_remote.h; the tests call it.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
 std::vector<DebugRange> debug_plan_ranges(
     const std::vector<dbg::Interest>& interests, const kcpc::Regs& regs,
     std::uint32_t gap, std::size_t max_per_view) {
@@ -164,6 +167,8 @@ std::vector<DebugRange> debug_plan_ranges(
 }
 
 DisassembledLine debug_disassemble(const DebugSnapshot& snapshot, word addr) {
+  // disassemble_one() fills it in.
+  // NOLINTNEXTLINE(misc-const-correctness)
   DisassembledCode code;
   std::vector<dword> entry_points;
   return disassemble_one(addr, code, entry_points, read_snapshot, &snapshot);
@@ -534,6 +539,8 @@ std::vector<dbg::Interest> DebugTarget::interests_locked(
 
 int DebugTarget::service(kcpc::Client& client) {
   while (true) {
+    // Taken off the queue under the lock below.
+    // NOLINTNEXTLINE(misc-const-correctness)
     Action action;
     {
       std::scoped_lock const lock(mutex_);
@@ -545,21 +552,27 @@ int DebugTarget::service(kcpc::Client& client) {
   }
 
   Clock::time_point const now = Clock::now();
-  bool const paused = session_.status().paused;
-  std::vector<dbg::Interest> ask;
-  std::uint64_t answers = 0;
-  int period = timing_.running_ms;
   {
     std::scoped_lock const lock(mutex_);
     if (step_running_.load(std::memory_order_acquire) && step_request_ != 0 &&
         now >= step_deadline_) {
       finish_step_locked(0, "the core never said how it ended");
     }
+    // Nothing on screen: nothing to fetch, whatever is stale.
+    bool const forced =
+        asked_ > (published_ != nullptr ? published_->answers : 0);
+    if (!forced && interests_locked(now).empty()) return -1;
+  }
+  bool const paused = session_.status().paused;
+  std::vector<dbg::Interest> ask;
+  std::uint64_t answers = 0;
+  int period = timing_.running_ms;
+  {
+    std::scoped_lock const lock(mutex_);
     ask = interests_locked(now);
     answers = asked_;
     bool const forced =
         asked_ > (published_ != nullptr ? published_->answers : 0);
-    // Nothing on screen: nothing to fetch, whatever is stale.
     if (ask.empty() && !forced) return -1;
     bool const live = std::any_of(
         ask.begin(), ask.end(), [](const dbg::Interest& i) { return i.live; });
@@ -799,7 +812,7 @@ namespace {
 constexpr int kIpcWaitMs = 8000;
 
 // A number in the text IPC's spellings: decimal, or hex with 0x, $, & or #.
-bool parse_ipc_number(const std::string& text, unsigned long& out) {
+std::optional<unsigned long> parse_ipc_number(const std::string& text) {
   std::string digits = text;
   int base = 10;
   if (digits.rfind("0x", 0) == 0 || digits.rfind("0X", 0) == 0) {
@@ -810,15 +823,16 @@ bool parse_ipc_number(const std::string& text, unsigned long& out) {
     digits = digits.substr(1);
     base = 16;
   }
-  if (digits.empty()) return false;
+  if (digits.empty()) return std::nullopt;
   try {
     std::size_t used = 0;
-    out = std::stoul(digits, &used, base);
-    return used == digits.size();
+    unsigned long const value = std::stoul(digits, &used, base);
+    if (used != digits.size()) return std::nullopt;
+    return value;
   } catch (const std::invalid_argument&) {
-    return false;
+    return std::nullopt;
   } catch (const std::out_of_range&) {
-    return false;
+    return std::nullopt;
   }
 }
 
@@ -837,6 +851,8 @@ std::string hex_bytes(const DebugSnapshot& snap, dbg::View view,
 
 }  // namespace
 
+// Declared in debug_target_remote.h; connect_mode.cpp calls it.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
 std::string debug_ipc(DebugTarget& target,
                       const std::vector<std::string>& args) {
   static const char* const kUsage =
@@ -877,17 +893,16 @@ std::string debug_ipc(DebugTarget& target,
     return reply;
   }
   if (cmd == "mem" && args.size() >= 3) {
-    unsigned long addr = 0;
-    unsigned long len = 0;
-    if (!parse_ipc_number(args[1], addr) || !parse_ipc_number(args[2], len) ||
-        addr > 0xFFFF || len == 0 || len > 0x10000) {
+    std::optional<unsigned long> const addr = parse_ipc_number(args[1]);
+    std::optional<unsigned long> const len = parse_ipc_number(args[2]);
+    if (!addr || !len || *addr > 0xFFFF || *len == 0 || *len > 0x10000) {
       return "ERR 400 bad-range\n";
     }
     dbg::View const view = args.size() >= 4 && args[3] == "ram"
                                ? dbg::View::kCpuRam
                                : dbg::View::kCpu;
-    auto const a = static_cast<std::uint16_t>(addr);
-    auto const n = static_cast<std::uint32_t>(len);
+    auto const a = static_cast<std::uint16_t>(*addr);
+    auto const n = static_cast<std::uint32_t>(*len);
     if (!target.fetch(
             {{view, dbg::Anchor::kAbsolute, static_cast<int>(a), n, false}},
             kIpcWaitMs, snap) ||
@@ -897,14 +912,13 @@ std::string debug_ipc(DebugTarget& target,
     return "OK " + hex_bytes(*snap, view, a, n) + "\n";
   }
   if (cmd == "disasm" && args.size() >= 3) {
-    unsigned long addr = 0;
-    unsigned long count = 0;
-    if (!parse_ipc_number(args[1], addr) || !parse_ipc_number(args[2], count) ||
-        addr > 0xFFFF || count == 0 || count > 256) {
+    std::optional<unsigned long> const addr = parse_ipc_number(args[1]);
+    std::optional<unsigned long> const count = parse_ipc_number(args[2]);
+    if (!addr || !count || *addr > 0xFFFF || *count == 0 || *count > 256) {
       return "ERR 400 bad-range\n";
     }
-    auto const a = static_cast<std::uint16_t>(addr);
-    auto const n = static_cast<std::uint32_t>(count * 4);
+    auto const a = static_cast<std::uint16_t>(*addr);
+    auto const n = static_cast<std::uint32_t>(*count * 4);
     if (!target.fetch({{dbg::View::kCpu, dbg::Anchor::kAbsolute,
                         static_cast<int>(a), n, false}},
                       kIpcWaitMs, snap) ||
@@ -914,7 +928,7 @@ std::string debug_ipc(DebugTarget& target,
     // One line, the instructions apart by '|': "OK 0038 jp $b941|...".
     std::string reply = "OK ";
     std::uint16_t pos = a;
-    for (unsigned long i = 0; i < count; ++i) {
+    for (unsigned long i = 0; i < *count; ++i) {
       DisassembledLine const line = debug_disassemble(*snap, pos);
       char head[8];
       std::snprintf(head, sizeof(head), "%04X ", pos);
@@ -945,15 +959,14 @@ std::string debug_ipc(DebugTarget& target,
     return "OK\n";
   }
   if (cmd == "poke" && args.size() >= 3) {
-    unsigned long addr = 0;
-    unsigned long value = 0;
-    if (!parse_ipc_number(args[1], addr) || !parse_ipc_number(args[2], value) ||
-        addr > 0xFFFF || value > 0xFF) {
+    std::optional<unsigned long> const addr = parse_ipc_number(args[1]);
+    std::optional<unsigned long> const value = parse_ipc_number(args[2]);
+    if (!addr || !value || *addr > 0xFFFF || *value > 0xFF) {
       return "ERR 400 bad-args\n";
     }
     // The Memory Hex window's byte edit.
-    std::uint64_t const ticket =
-        target.submit_write(static_cast<word>(addr), static_cast<byte>(value));
+    std::uint64_t const ticket = target.submit_write(static_cast<word>(*addr),
+                                                     static_cast<byte>(*value));
     std::string error;
     if (!target.wait_action(ticket, kIpcWaitMs, error)) {
       return "ERR 504 timeout the core has not answered\n";

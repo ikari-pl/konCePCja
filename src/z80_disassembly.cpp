@@ -282,6 +282,9 @@ DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
   return format_one(start, decode_at(start), result, called_points);
 }
 
+// external API consumed by other translation units/tests; internal linkage
+// would break the link.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
 DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
                                  std::vector<dword>& called_points,
                                  Z80ByteReader read, const void* context) {
