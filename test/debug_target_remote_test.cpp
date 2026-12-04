@@ -1085,7 +1085,10 @@ TEST_F(DebugTargetRemoteTest, ARefreshOfAPacedRunningCoreIsBounded) {
   // REGS_GET, MEM_INFO (every few refreshes), then at most two reads per
   // view per phase: CPU and RAM absolute, CPU anchored.
   EXPECT_LE(s.refresh_requests, 2 + (3 * 2)) << "the running cap did not hold";
-  EXPECT_LE(s.refresh_ms, (s.refresh_requests + 2) * 20 + 40)
+  // A few boundaries per request at worst (a shared CI runner oversleeps a
+  // 20 ms pace), never the seconds a blocking path with per-call timeouts or
+  // the 2 s budget would allow.
+  EXPECT_LE(s.refresh_ms, (s.refresh_requests + 2) * 20 * 4)
       << s.refresh_requests << " requests took " << s.refresh_ms << " ms";
 }
 

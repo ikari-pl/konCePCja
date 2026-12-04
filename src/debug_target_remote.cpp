@@ -67,25 +67,25 @@ std::string refusal_text(const kcpc::Result& r) {
 
 // Declared in debug_target_remote.h; debug_target_ipc.cpp calls it.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
-void debug_copy_regs(const kcpc::Regs& g, t_z80regs& z) {
-  z.AF.d = g.af;
-  z.BC.d = g.bc;
-  z.DE.d = g.de;
-  z.HL.d = g.hl;
-  z.IX.d = g.ix;
-  z.IY.d = g.iy;
-  z.SP.d = g.sp;
-  z.PC.d = g.pc;
-  z.AFx.d = g.af_alt;
-  z.BCx.d = g.bc_alt;
-  z.DEx.d = g.de_alt;
-  z.HLx.d = g.hl_alt;
-  z.I = g.i;
-  z.R = g.r;
-  z.IFF1 = g.iff1;
-  z.IFF2 = g.iff2;
-  z.IM = g.im;
-  z.HALT = g.halt;
+void debug_copy_regs(const kcpc::Regs& from, t_z80regs& to) {
+  to.AF.d = from.af;
+  to.BC.d = from.bc;
+  to.DE.d = from.de;
+  to.HL.d = from.hl;
+  to.IX.d = from.ix;
+  to.IY.d = from.iy;
+  to.SP.d = from.sp;
+  to.PC.d = from.pc;
+  to.AFx.d = from.af_alt;
+  to.BCx.d = from.bc_alt;
+  to.DEx.d = from.de_alt;
+  to.HLx.d = from.hl_alt;
+  to.I = from.i;
+  to.R = from.r;
+  to.IFF1 = from.iff1;
+  to.IFF2 = from.iff2;
+  to.IM = from.im;
+  to.HALT = from.halt;
 }
 
 namespace {
