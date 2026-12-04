@@ -264,17 +264,15 @@ void DebugTarget::begin_frame() {
   // A range derived from the content (the Stack's return-address context)
   // moves with every refresh of a running core, so it only starts one early
   // while the core is paused; running, the next refresh due brings it.
-  bool lacking = false;
-  if (connected && !frame_interests_.empty()) {
+  bool const lacking = [&] {
+    if (!connected || frame_interests_.empty()) return false;
     bool const paused = frame_status_.paused;
     for (const dbg::Interest& i : frame_interests_) {
       if (i.derived && !paused) continue;
-      if (!snap || !snap->covers({i})) {
-        lacking = true;
-        break;
-      }
+      if (!snap || !snap->covers({i})) return true;
     }
-  }
+    return false;
+  }();
   bool wake = false;
   {
     std::scoped_lock const lock(mutex_);
