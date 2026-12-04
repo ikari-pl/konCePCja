@@ -31,7 +31,11 @@ namespace {
 
 class LocalDebugTarget final : public IDebugTarget {
  public:
-  bool remote() const override { return false; }
+  bool has_local_state() const override { return true; }
+  bool has_trace() const override { return true; }
+  bool has_live_refresh() const override { return false; }
+  bool can_edit_breakpoints() const override { return true; }
+  bool may_lack_bytes() const override { return false; }
   bool has_state(const char*& why) const override {
     why = nullptr;
     return true;
@@ -90,6 +94,19 @@ class LocalDebugTarget final : public IDebugTarget {
                                std::vector<dword>& entry_points) override {
     return disassemble_one(addr, code, entry_points);
   }
+
+  std::uint64_t breakpoint_generation() const override {
+    return z80_breakpoint_generation();
+  }
+  void breakpoint_snapshots(std::vector<BreakpointSnapshot>& bps,
+                            std::vector<WatchpointSnapshot>& wps,
+                            std::vector<IOBreakpointSnapshot>& iobps) override {
+    bps = z80_breakpoints_snapshot();
+    wps = z80_watchpoints_snapshot();
+    iobps = z80_io_breakpoints_snapshot();
+  }
+  void add_breakpoint(word addr) override { z80_add_breakpoint(addr); }
+  void del_breakpoint(word addr) override { z80_del_breakpoint(addr); }
 
   bool stopped() const override { return dbg_machine_stopped(); }
   bool step_running() const override { return dbg_step_walk_running(); }

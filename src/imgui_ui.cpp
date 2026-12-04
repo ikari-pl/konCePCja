@@ -5021,7 +5021,6 @@ bool devbar_readout(const char* text, const char* widest) {
 }  // namespace
 
 namespace {
-namespace {
 // A DevTools window's entry in the bar's menus: greyed out against a target
 // that cannot draw it (a --connect core, beads-3sp.6), with why.
 void devtools_window_item(const char* label, const char* key) {
@@ -5031,7 +5030,6 @@ void devtools_window_item(const char* label, const char* key) {
     ImGui::SetTooltip("Not over the wire yet: open it on the core's own GUI");
   }
 }
-}  // namespace
 
 void imgui_render_devtools() {
   // Auto-open core windows on first DevTools open

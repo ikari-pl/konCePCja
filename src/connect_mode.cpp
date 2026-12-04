@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "debug_target_remote.h"
+#include "devtools_windows.h"
 #include "host_present.h"
 #include "host_surface.h"
 #include "keyboard.h"
@@ -264,12 +265,8 @@ bool koncpc_action_available(int action) {
 }
 
 bool koncpc_debug_window_on_the_wire(const char* key) {
-  if (key == nullptr) return false;
-  for (const char* const on :
-       {"registers", "disassembly", "memory_hex", "stack"}) {
-    if (std::strcmp(key, on) == 0) return true;
-  }
-  return false;
+  int const i = devtools_window_index(key);
+  return i >= 0 && kDevToolsWindows[i].on_the_wire;
 }
 
 bool koncpc_debug_window_available(const char* key) {
@@ -319,6 +316,12 @@ std::optional<std::string> koncpc_connect_ipc(
   const std::string& cmd = parts[0];
   // `devtools` opens the frontend's DevTools, whose core windows read the
   // core over the wire.
+  if (cmd == "devtools" && parts.size() >= 3 && parts[1] == "show" &&
+      devtools_window_index(parts[2].c_str()) >= 0 &&
+      !koncpc_debug_window_on_the_wire(parts[2].c_str())) {
+    return "ERR 409 not-on-the-wire '" + parts[2] +
+           "' reads state a --connect frontend does not get yet\n";
+  }
   if (cmd == "ping" || cmd == "version" || cmd == "gui" || cmd == "quit" ||
       cmd == "devtools") {
     return std::nullopt;

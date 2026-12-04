@@ -57,8 +57,22 @@ class IDebugTarget {
   IDebugTarget(IDebugTarget&&) = delete;
   IDebugTarget& operator=(IDebugTarget&&) = delete;
 
-  // True for a core in another process.
-  virtual bool remote() const = 0;
+  // -- capabilities: what the windows offer against this target ---------
+  // The machine is in this process: every DevTools window can draw (the
+  // ones beyond the core four read state the wire does not carry yet).
+  virtual bool has_local_state() const = 0;
+  // The instruction trace recorder (Registers ▸ Trace, Save).
+  virtual bool has_trace() const = 0;
+  // A cache refreshed on a schedule: the windows show a "Live" toggle.
+  virtual bool has_live_refresh() const = 0;
+  // Breakpoints can be added and removed (the Disassembly gutter).
+  virtual bool can_edit_breakpoints() const = 0;
+  // read() may not have a byte yet (known() can be false): the windows
+  // show "--" / "..." instead of a value.
+  virtual bool may_lack_bytes() const = 0;
+  // Why what the windows show is out of date (a refresh failed), or null.
+  virtual const char* stale_reason() const { return nullptr; }
+
   // Once per frame, before the windows draw: the remote target takes the
   // newest refresh and hands the cache what the windows showed last frame.
   virtual void begin_frame() {}
@@ -106,6 +120,15 @@ class IDebugTarget {
   // One instruction at `addr`, as disassemble_one() does it.
   virtual DisassembledLine disassemble(dword addr, DisassembledCode& code,
                                        std::vector<dword>& entry_points) = 0;
+
+  // -- breakpoints ------------------------------------------------------
+  // Moves when the lists change; the windows re-copy them only then.
+  virtual std::uint64_t breakpoint_generation() const = 0;
+  virtual void breakpoint_snapshots(std::vector<BreakpointSnapshot>& bps,
+                                    std::vector<WatchpointSnapshot>& wps,
+                                    std::vector<IOBreakpointSnapshot>& iobps) = 0;
+  virtual void add_breakpoint(word addr) = 0;
+  virtual void del_breakpoint(word addr) = 0;
 
   // -- run control ------------------------------------------------------
   // The announced run state: stopped (paused, at a breakpoint, stepped).

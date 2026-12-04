@@ -609,6 +609,8 @@ void Session::set_down(const std::string& why) {
 void Session::on_event(const kcpc::ClientEvent& event) {
   // The client's reader thread: note what happened and wake the session
   // thread, nothing more (never a request: this thread delivers the reply).
+  // The service notes the event first, so the turn the wake starts sees it.
+  if (options_.service != nullptr) options_.service->on_event(event);
   {
     std::scoped_lock const lock(mutex_);
     switch (event.event.opcode) {
@@ -635,7 +637,6 @@ void Session::on_event(const kcpc::ClientEvent& event) {
     }
     if (options_.service != nullptr) wake_pending_ = true;
   }
-  if (options_.service != nullptr) options_.service->on_event(event);
   cv_.notify_all();
 }
 

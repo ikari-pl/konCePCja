@@ -48,6 +48,8 @@ class DevToolsUI {
   // locally, only the core windows against a remote core (the others read
   // state the wire does not carry yet, beads-3sp.7 to .9).
   bool window_available(const std::string& name) const;
+  // Whether the window `name` was drawn last frame (tests).
+  bool window_drawn(const std::string& name) const;
   void close_all_windows();
 
   // Per-window render timing (microseconds, updated each frame)
@@ -111,6 +113,14 @@ class DevToolsUI {
 
  private:
   WindowTiming window_timings_[NUM_WINDOWS] = {};
+
+  // Each window of kDevToolsWindows: its open flag and its render function.
+  struct Slot {
+    bool DevToolsUI::* shown;
+    void (DevToolsUI::*render)();
+  };
+  static const Slot* slots();
+  bool drawn_[NUM_WINDOWS] = {};
 
   dbg::IDebugTarget* target_override_ = nullptr;
   // The target of the frame being drawn, set at the top of render().

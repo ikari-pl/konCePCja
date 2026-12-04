@@ -4,22 +4,28 @@
 // (beads-3sp.6, phase 5 of beads-cv2).
 //
 // The windows draw from a cache. The session thread (remote::Session, which
-// owns the one connection) refreshes it as a SessionService: REGS_GET,
-// MEM_INFO, then one MEM_READ per merged range the open windows show. The
-// render thread never waits on the socket: begin_frame() takes the newest
-// refresh by pointer, and the windows read that.
+// owns the one connection) refreshes it as a SessionService. A refresh sends
+// its requests together and does not wait for them: REGS_GET, MEM_INFO and
+// one MEM_READ per merged absolute range the open windows show go out at
+// once; when the registers are back, one MEM_READ per merged range anchored
+// to PC or SP (resolved against those registers). The core's gate answers a
+// batch at one frame boundary, so a refresh costs about two frame periods,
+// and the session thread keeps presenting frames meanwhile. One refresh is
+// bounded by DebugTiming::refresh_budget_ms in all. The render thread never
+// waits on the socket: begin_frame() takes the newest refresh by pointer.
 //
 // When the cache is refreshed (decision D-A on beads-cv2):
-//   - after every stop (EVT_STOPPED), reset and edit, and when a window
-//     shows a range the cache does not have (it scrolled, it opened);
+//   - after every stop (EVT_STOPPED), reset, change of control and edit, and
+//     when a window shows a range the cache does not have (it scrolled, it
+//     opened);
 //   - every 100 ms while the core runs and a window is open;
-//   - every 20 ms while a window with its "Live" toggle on is open.
-// Nothing is fetched while no window shows anything.
-//
-// One refresh is as near to one instant as the wire gives: the registers
-// come first and the ranges anchored to PC or SP are resolved against them.
-// While the core runs, the requests of one refresh can straddle a frame
-// boundary; each reply's stamp says which.
+//   - every second while the core is paused and a window is open, so a
+//     change by another client or the core's own text IPC (which raise no
+//     event) shows;
+//   - every 20 ms, running or paused, while a window with its "Live" toggle
+//     on is open.
+// Nothing is fetched while no window shows anything. A refresh that fails
+// is retried with backoff; the windows show STALE with the reason meanwhile.
 //
 // Edits and steps are requests the session thread sends (REGS_SET,
 // MEM_WRITE, STEP); the cache is refetched once the core answered, or, for a
@@ -28,7 +34,8 @@
 //
 // The slot ROM flags come from MEM_INFO's mode register: the lower ROM over
 // slot 0, the upper over slot 3. A 6128+ cartridge mapping that puts a ROM
-// elsewhere is not on the wire, so it is not tinted.
+// elsewhere is not on the wire, so it is not tinted. Breakpoints are not on
+// this target yet (beads-3sp.7).
 
 #include <atomic>
 #include <chrono>
@@ -66,6 +73,9 @@ struct DebugSnapshot {
   std::uint8_t at(dbg::View view, std::uint16_t addr) const;
   // Whether every interest's bytes are here (anchors resolved against regs).
   bool covers(const std::vector<dbg::Interest>& interests) const;
+  // Stores [addr, addr + data.size()) of `view` as read.
+  void store(dbg::View view, std::uint32_t addr,
+             const std::vector<std::uint8_t>& data);
 };
 
 // A merged range one refresh reads: [addr, addr + len) of a view, never
@@ -75,6 +85,10 @@ struct DebugRange {
   std::uint32_t addr = 0;
   std::uint32_t len = 0;
 };
+
+// Where an interest starts, its anchor resolved against `regs`.
+std::uint32_t debug_resolve(const dbg::Interest& interest,
+                            const kcpc::Regs& regs);
 
 // The ranges to read for `interests`, anchors resolved against `regs`:
 // wrapped ranges split, those of one view merged when less than `gap` bytes
@@ -86,23 +100,55 @@ std::vector<DebugRange> debug_plan_ranges(
 // One instruction from a snapshot's CPU view.
 DisassembledLine debug_disassemble(const DebugSnapshot& snapshot, word addr);
 
+// The register-set request an edit of `base` into `edited` makes: the mask
+// of every field that differs (the Registers window's commit).
+kcpc::RegsSetRequest debug_regs_edit(const t_z80regs& edited,
+                                     const kcpc::Regs& base);
+// The register file of the windows from the wire's block.
+void debug_copy_regs(const kcpc::Regs& from, t_z80regs& to);
+
 class DebugTarget;
-// The frontend's text IPC `remote dbg <args>`: what the DevTools windows
-// read and do, through the same cache and the same calls, for scripts and
-// tests (decision D-F). Not for the render thread: it waits for the core.
-std::string debug_ipc(DebugTarget& target,
-                      const std::vector<std::string>& args);
+// The frontend's text IPC `remote dbg <args>` (debug_target_ipc.cpp): what
+// the DevTools windows read and do, through the same cache and the same
+// calls, for scripts and tests (decision D-F). Not for the render thread:
+// it waits for the core.
+std::string debug_ipc(DebugTarget& target, const std::vector<std::string>& args);
 
 struct DebugTiming {
   int running_ms = 100;  // a refresh while the core runs (10 Hz)
-  int live_ms = 20;      // with a "Live" window open (50 Hz)
+  int paused_ms = 1000;  // while it is paused (another client may write)
+  int live_ms = 20;      // with a "Live" window open (50 Hz), either way
   // A window's ranges count while they are this fresh: DevTools hidden,
   // nothing is fetched.
   int interest_ttl_ms = 500;
-  // After a refresh that failed (not a lost connection), the next attempt.
+  // After a refresh that failed (not a lost connection), the next attempt;
+  // doubled per failure in a row, up to retry_max_ms.
   int retry_ms = 200;
-  // A step whose EVT_STOPPED never came ends after its timeout plus this.
+  int retry_max_ms = 2000;
+  // One refresh, all its requests, at most this long.
+  int refresh_budget_ms = 2000;
+  // The timeout a step over, out or to is sent with (0: the core's 5 s),
+  // and how long after it a step whose EVT_STOPPED never came is given up.
+  std::uint32_t step_timeout_ms = 0;
   int step_grace_ms = 3000;
+  // MEM_READs per view and refresh phase: paused, and while the core runs
+  // (each read is answered at a frame boundary; fewer, larger reads cost the
+  // runner less).
+  std::size_t max_ranges_paused = 8;
+  std::size_t max_ranges_running = 4;
+};
+
+// The state line of `remote dbg state`.
+struct DebugState {
+  std::uint64_t generation = 0;
+  bool have_regs = false;
+  bool step_running = false;
+  std::uint64_t refreshes = 0;
+  std::uint64_t breakpoint_stops = 0;
+  int failures = 0;
+  std::string last_error;
+  std::int64_t age_ms = -1;       // since the last refresh landed; -1: none
+  std::int64_t refresh_ms = -1;   // how long the last refresh took
 };
 
 class DebugTarget final : public dbg::IDebugTarget, public SessionService {
@@ -115,7 +161,12 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   void set_notify(std::function<void(const std::string&)> notify);
 
   // -- IDebugTarget (render thread) --------------------------------------
-  bool remote() const override { return true; }
+  bool has_local_state() const override { return false; }
+  bool has_trace() const override { return false; }
+  bool has_live_refresh() const override { return true; }
+  bool can_edit_breakpoints() const override { return false; }
+  bool may_lack_bytes() const override { return true; }
+  const char* stale_reason() const override;
   void begin_frame() override;
   bool has_state(const char*& why) const override;
   bool can_control(const char*& why) const override;
@@ -135,6 +186,12 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   byte ram_bank() const override;
   DisassembledLine disassemble(dword addr, DisassembledCode& code,
                                std::vector<dword>& entry_points) override;
+  std::uint64_t breakpoint_generation() const override { return 0; }
+  void breakpoint_snapshots(std::vector<BreakpointSnapshot>& bps,
+                            std::vector<WatchpointSnapshot>& wps,
+                            std::vector<IOBreakpointSnapshot>& iobps) override;
+  void add_breakpoint(word addr) override;
+  void del_breakpoint(word addr) override;
   bool stopped() const override;
   bool step_running() const override;
   void poll_step_outcome() override;
@@ -156,12 +213,19 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // -- any thread but the render thread's draw ---------------------------
   // The newest refresh.
   std::shared_ptr<const DebugSnapshot> snapshot() const;
+  // The ranges the windows showed last frame.
+  std::vector<dbg::Interest> window_interests() const;
+  DebugState state() const;
   // Asks for a refresh that reads `interests` too and waits for it: true
-  // with `out` the refresh, false on timeout or a lost connection.
+  // with `out` the refresh, false on timeout (the request is then dropped)
+  // or a lost connection.
   bool fetch(const std::vector<dbg::Interest>& interests, int timeout_ms,
              std::shared_ptr<const DebugSnapshot>& out);
-  // A one-byte write of RAM where a Z80 write lands; returns its ticket.
+  // A one-byte write of RAM where a Z80 write lands (what write() sends);
+  // returns its ticket.
   std::uint64_t submit_write(word addr, byte value);
+  // A register edit (what commit_regs() and set_pc() send).
+  std::uint64_t submit_regs(const kcpc::RegsSetRequest& request);
   // Waits for a write or register edit to be answered: true when it was,
   // with `error` empty when the core took it.
   bool wait_action(std::uint64_t ticket, int timeout_ms, std::string& error);
@@ -172,6 +236,11 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // the frontend opens DevTools when this moves, as a local stop does.
   std::uint64_t breakpoint_stops() const {
     return breakpoint_stops_.load(std::memory_order_acquire);
+  }
+  // Treat every window as having its "Live" box ticked (`remote dbg live`,
+  // for scripts that measure the 50 Hz path). Any thread.
+  void set_force_live(bool on) {
+    force_live_.store(on, std::memory_order_release);
   }
   // Refreshes made, all connections (tests).
   std::uint64_t refreshes() const {
@@ -200,18 +269,44 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
     std::uint32_t cause_request = 0;
     std::uint8_t reason = 0;
   };
+  // A refresh in flight: its requests' replies land here (reader thread).
+  struct Refresh {
+    Clock::time_point started;
+    std::shared_ptr<DebugSnapshot> snap;
+    std::vector<dbg::Interest> anchored;
+    std::uint64_t answers = 0;
+    std::size_t max_ranges = 8;
+    int outstanding = 0;
+    bool regs_done = false;
+    bool anchored_sent = false;
+    std::string error;  // a request failed: why
+  };
 
   std::uint64_t submit(Action action);
   void start_step(kcpc::StepMode mode, word addr, const char* what);
   void run_action(kcpc::Client& client, const Action& action);
+  // mutex_ held: whether `stop` ends the step whose request is `request`.
+  bool ends_step_locked(const Stop& stop, std::uint32_t request) const;
   // mutex_ held: the step in flight ended with `reason` (a StopReason, or 0
   // when it ended without a stop: refused, connection lost).
   void finish_step_locked(std::uint8_t reason, const std::string& refusal);
+  void note_locked(const std::string& note);
   // The interests that count now (mutex_ held).
   std::vector<dbg::Interest> interests_locked(Clock::time_point now) const;
-  bool refresh(kcpc::Client& client, const std::vector<dbg::Interest>& ask,
-               std::uint64_t answers);
+  bool forced_locked() const;
+  // Sends `ranges` for refresh `r`; false when a send failed at once.
+  bool send_reads(kcpc::Client& client, const std::shared_ptr<Refresh>& r,
+                  const std::vector<DebugRange>& ranges);
+  void start_refresh(kcpc::Client& client, const std::vector<dbg::Interest>& ask,
+                     std::uint64_t answers, bool paused);
+  // The refresh in flight, moved on; returns how long until it needs looking
+  // at again.
+  int advance_refresh(kcpc::Client& client);
+  void refresh_failed_locked(const std::string& why, Clock::time_point now);
   void publish_empty();
+  // mutex_ held: the snapshot shown again under a new generation, so the
+  // windows drop what an edit left in their fields.
+  void republish_locked();
 
   Session& session_;
   DebugTiming timing_;
@@ -222,12 +317,13 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   std::uint64_t frame_gen_ = 0;
   t_z80regs frame_regs_;
   Status frame_status_;
+  std::string frame_error_;  // non-empty: the last refresh failed
   std::vector<dbg::Interest> frame_interests_;
-  std::vector<dbg::Interest> scratch_interests_;
 
   std::atomic<bool> step_running_{false};
   std::atomic<std::uint64_t> breakpoint_stops_{0};
   std::atomic<std::uint64_t> refreshes_{0};
+  std::atomic<bool> force_live_{false};
 
   mutable std::mutex mutex_;  // everything below
   mutable std::condition_variable cv_;
@@ -237,11 +333,18 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   Clock::time_point window_time_;
   std::vector<dbg::Interest> ipc_interests_;
   Clock::time_point ipc_time_;
-  bool stale_ = true;        // a stop, reset or edit since the last refresh
-  bool wanted_ = false;      // a window shows a range the cache lacks
-  std::uint64_t asked_ = 0;  // fetch() requests made
-  Clock::time_point last_refresh_;
+  bool stale_ = true;   // a stop, reset, control change or edit since
+  bool wanted_ = false;  // a window shows a range the cache lacks
+  std::uint64_t asked_ = 0;      // fetch() requests made
+  std::uint64_t abandoned_ = 0;  // fetch() requests whose caller left
+  std::shared_ptr<Refresh> refresh_;  // in flight, or null
+  Clock::time_point last_refresh_;    // the last one started
+  Clock::time_point landed_;          // the last one that landed
+  bool have_landed_ = false;
+  std::int64_t refresh_ms_ = -1;
   Clock::time_point retry_after_;
+  int failures_ = 0;
+  std::string last_error_;
   bool connected_ = false;
   std::uint32_t client_id_ = 0;
   std::deque<Action> actions_;
@@ -249,10 +352,11 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   std::deque<Done> done_;
   // The step in flight: what it is called, its request once the core
   // answered (0 before), whether it was sent, when it is given up on, and
-  // the stops seen since it was sent.
+  // what arrived since it was sent.
   const char* step_what_ = "Step";
   std::uint32_t step_request_ = 0;
   bool step_sent_ = false;
+  bool overrun_since_send_ = false;
   Clock::time_point step_deadline_;
   std::vector<Stop> stops_since_send_;
   std::string step_outcome_;
