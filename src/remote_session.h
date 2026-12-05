@@ -33,7 +33,11 @@
 // own, whose address never changes, and hands that buffer to the FrameSink
 // (the presenter caches its view of the frame by address, beads-3sp.2). The
 // sink runs on the pump, or on the session thread for refresh_and_copy(),
-// never on both at once (frame_mutex_). Pacing is remote::FramePacing
+// never on both at once: it runs with frame_mutex_ held. So a slow sink (the
+// window rebuilt for fullscreen) holds up what needs that lock on the
+// session thread too: opening or closing the ring (a reconnect, a ring
+// retry) and `remote refresh`; keys, pause and the other requests do not
+// take it. Pacing is remote::FramePacing
 // (decision D-B), judged on the pump: the time a frame takes to show is the
 // pump's alone, so requests never make the frontend look behind. The
 // EVT_FRAME interval it asks for is subscribed by the session thread.
@@ -117,10 +121,17 @@ struct Status {
   std::uint32_t client_id = 0;   // this connection's, 0 while not connected
   std::uint32_t controller = 0;  // who holds control, 0 = nobody
   bool paused = false;           // the core's announced run state
-  bool ring = false;             // the core's frame ring is mapped
+  // The core's frame ring is mapped. Written by the session thread (open,
+  // close) and the pump (a ring that no longer reads as one), always with
+  // frame_mutex_ held as well, so it never says open after a close.
+  bool ring = false;
   std::uint32_t core_pid = 0;
   std::string server_version;
-  std::uint64_t shown = 0;       // frames handed to the sink, all connections
+  std::uint64_t shown = 0;  // frames handed to the sink, all connections
+  // Times the frame pump woke and looked, all time: an event or its own
+  // look every idle_check_ms. It moves while the pump lives, paused core
+  // or not; `shown` does not tell a dead pump from a paused core.
+  std::uint64_t pump_looks = 0;
   std::uint64_t seq = 0;         // the ring sequence number of the shown frame
   std::uint32_t interval = 0;    // the EVT_FRAME interval subscribed with
   int failures = 0;              // attempts failed since the last connection
@@ -235,9 +246,6 @@ struct Options {
   // Told, on the session thread, when input already queued is given up (a
   // paste cut short). May be empty.
   std::function<void(const std::string&)> notice;
-  // Tests only: called on the pump with the frame lock held, right before
-  // a frame goes to the sink, so a test can hold a frame in flight.
-  std::function<void()> before_sink;
   // Tests only: called on the session thread right after a reply that
   // carries the run state (RUN_STATE, PAUSE, RUN) and before the session
   // applies it (apply_run_state_reply), so a test can let an event overtake
@@ -393,8 +401,8 @@ class Session {
   bool show_pending_ = false;  // request_show(): a new ring or connection
   // Bumped for every connection: the pump starts its pacing again.
   std::uint64_t connection_ = 0;
-  // The EVT_FRAME interval the pump's pacing wants; the session thread
-  // subscribes with it.
+  // The EVT_FRAME interval the pump's pacing wants: written by the pump,
+  // read by the session thread, which subscribes with it.
   std::uint32_t wanted_interval_ = 1;
   // What on_event() and the pump noted for the session thread.
   bool wake_pending_ = false;     // wake(): the service has work

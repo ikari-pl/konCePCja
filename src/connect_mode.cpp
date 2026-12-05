@@ -140,11 +140,12 @@ std::string status_line(const remote::Status& s) {
   std::snprintf(
       buf, sizeof(buf),
       "link=%s port=%d client=%u controller=%u role=%s paused=%d ring=%d "
-      "shown=%llu seq=%llu interval=%u failures=%d pid=%u input_sent=%llu "
-      "input_dropped=%llu last_drop=%s",
+      "shown=%llu pump=%llu seq=%llu interval=%u failures=%d pid=%u "
+      "input_sent=%llu input_dropped=%llu last_drop=%s",
       remote::link_name(s.link), s.port, s.client_id, s.controller,
       s.is_controller() ? "controller" : "observer", s.paused ? 1 : 0,
       s.ring ? 1 : 0, static_cast<unsigned long long>(s.shown),
+      static_cast<unsigned long long>(s.pump_looks),
       static_cast<unsigned long long>(s.seq), s.interval, s.failures,
       s.core_pid, static_cast<unsigned long long>(s.input_sent),
       static_cast<unsigned long long>(s.input_dropped),

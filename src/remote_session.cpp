@@ -456,12 +456,18 @@ bool Session::connect_once(std::string& why) {
     ++connection_;
     wanted_interval_ = 1;
     status_.client_id = client_.client_id();
-    status_.ring = ring;
+    // status_.ring is the ring's own (open_ring(), close_ring(), the pump):
+    // set here from `ring`, it could undo a close the pump made since.
     status_.core_pid = client_.hello().pid;
     status_.server_version = client_.hello().server_version;
     status_.interval = subscribed_interval_;
     status_.failures = 0;
-    status_.why = ring ? std::string() : ring_why;
+    // A ring the pump found unreadable since keeps the pump's why.
+    if (!ring) {
+      status_.why = ring_why;
+    } else if (status_.ring) {
+      status_.why.clear();
+    }
     // Nothing of this client's is down on the core: its last connection's
     // end let go of it (the server's release_held()).
     sent_shadow_.fill(0);
@@ -486,6 +492,8 @@ bool Session::connect_once(std::string& why) {
 void Session::close_ring() {
   std::scoped_lock const lock(frame_mutex_);
   ring_.close();
+  std::scoped_lock const status_lock(mutex_);
+  status_.ring = false;
 }
 
 void Session::request_show() {
@@ -521,6 +529,10 @@ bool Session::open_ring(int attempts, std::string& why) {
           ring_.close();
           return false;
         }
+        // Under the lock that owns the ring: the pump, which may close it
+        // the moment this one is let go, clears it under the same lock.
+        std::scoped_lock const status_lock(mutex_);
+        status_.ring = true;
         return true;
       }
       if (ring_.failure() != kcpc::FbOpenFailure::kNotYet) return false;
@@ -533,8 +545,9 @@ bool Session::open_ring(int attempts, std::string& why) {
 
 void Session::retry_ring() {
   {
-    // status_.ring follows the ring: set when this thread opens it, cleared
-    // when it closes or the pump finds it no longer reads as one.
+    // status_.ring follows the ring, written with frame_mutex_ held: set
+    // when this thread opens it, cleared when it closes or the pump finds
+    // it no longer reads as one.
     std::scoped_lock const lock(mutex_);
     if (status_.ring) return;
   }
@@ -546,13 +559,15 @@ void Session::retry_ring() {
     ring_down(why);
     return;
   }
-  LOG_INFO("--connect: the core's frame ring is open");
   {
     std::scoped_lock const lock(mutex_);
+    // The pump may have found it unreadable already: then it said why, and
+    // the next turn tries again.
+    if (!status_.ring) return;
     ring_why_.clear();
-    status_.ring = true;
     status_.why.clear();
   }
+  LOG_INFO("--connect: the core's frame ring is open");
   cv_.notify_all();
   request_show();
 }
@@ -747,6 +762,7 @@ void Session::pump() {
                                  show_pending_;
                         });
       if (stopping_) return;
+      ++status_.pump_looks;
       if (connection != connection_) {
         connection = connection_;
         pacing_.reset();
@@ -831,7 +847,6 @@ bool Session::show_latest_locked(bool force) {
   }
   // shown_ is written only under frame_mutex_, held here, so the sink reads
   // it without mutex_.
-  if (options_.before_sink) options_.before_sink();
   if (options_.sink) options_.sink(shown_.data(), shown_width_, shown_height_);
   return true;
 }

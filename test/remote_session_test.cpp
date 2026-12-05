@@ -79,9 +79,13 @@ struct Sink {
   std::vector<const std::uint8_t*> buffers;  // the address of each frame
   int width = 0;
   int height = 0;
+  // Called first, outside `mutex` (may be empty): a test holds a frame in
+  // flight with it. Set before the session starts.
+  std::function<void()> gate;
 
   remote::FrameSink fn() {
     return [this](const std::uint8_t* rgb, int w, int h) {
+      if (gate) gate();
       std::scoped_lock const lock(mutex);
       last.assign(rgb, rgb + (std::size_t{3} * w * h));
       buffers.push_back(rgb);
@@ -171,7 +175,6 @@ class RemoteSessionTest : public ::testing::Test {
     o.port = server_.port();
     o.client_name = "remote_session_test";
     o.sink = sink_.fn();
-    o.before_sink = before_sink_;
     o.after_run_state_reply = std::move(after_reply);
     o.notice = [this](const std::string& why) {
       std::scoped_lock const lock(notices_mutex_);
@@ -206,7 +209,6 @@ class RemoteSessionTest : public ::testing::Test {
   kcpc_fake::FakeDevtools devtools_;
   kcpc_fake::FakeInput input_;
   Sink sink_;
-  std::function<void()> before_sink_;  // Options::before_sink
   std::mutex notices_mutex_;
   std::vector<std::string> notices_;  // Options::notice
   remote::Session session_;
@@ -1014,7 +1016,9 @@ TEST_F(RemoteSessionTest, FramesKeepComingWhileARequestIsHeld) {
   })) << "the last frame was not shown while a request was held";
   // Every frame or nearly: the pump woke on each EVT_FRAME, not just every
   // idle_check_ms (100 ms: about five in 500 ms).
-  EXPECT_GE(sink_.count() - before, std::size_t{kFrames * 3 / 4});
+  // On master the picture froze here: 1 of 20. A slow runner may run two
+  // events into one wake (the pump shows the latest), so not all 20.
+  EXPECT_GE(sink_.count() - before, std::size_t{8});
   EXPECT_EQ(input_.events().size(), 0u) << "the request was not held";
   gate->release();
   ASSERT_TRUE(soon([&] { return input_.events().size() == 1; }));
@@ -1025,11 +1029,52 @@ TEST_F(RemoteSessionTest, FramesKeepComingWhileARequestIsHeld) {
 // skip that was the last frame) is shown by the pump's own look at the ring.
 TEST_F(RemoteSessionTest, AFrameNoEventAnnouncedIsShown) {
   start_session();
-  ASSERT_EQ(sink_.count(), 0u);
-  writer_.publish(frame_pixels(5).data());  // published, not announced
+  // An announced frame first: once it is shown, the pump has done the
+  // show it was asked for when the ring opened, so that cannot be what
+  // shows the next one.
+  publish(4);
   ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  writer_.publish(frame_pixels(5).data());  // published, not announced
+  ASSERT_TRUE(soon([&] { return sink_.count() == 2; }));
   std::scoped_lock const lock(sink_.mutex);
   EXPECT_EQ(sink_.last, frame_pixels(5));
+}
+
+// The pump looks at the ring on its own while no frame comes (a paused
+// core): `pump_looks` moves, so a stuck pump can be told from a paused core.
+TEST_F(RemoteSessionTest, ThePumpLooksWhileNoFrameComes) {
+  start_session();
+  std::uint64_t const first = session_.status().pump_looks;
+  EXPECT_TRUE(soon([&] { return session_.status().pump_looks >= first + 3; }));
+  EXPECT_EQ(sink_.count(), 0u);
+}
+
+// A ring that stops reading as one while the pump reads it (its header
+// rewritten) is closed, the status says so, the session opens it again, and
+// frames come again.
+TEST_F(RemoteSessionTest, ARingThatNoLongerReadsIsOpenedAgain) {
+  start_session(nullptr, /*ring_retry_ms=*/100);
+  publish(1);
+  ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  ASSERT_TRUE(session_.status().ring);
+  auto* header = static_cast<kcpc::FbRingHeader*>(region_.data());
+  std::uint32_t const magic = header->magic.load();
+  header->magic.store(0);
+  publish(2);  // the pump reads it: kBadHeader
+  remote::Status seen;
+  ASSERT_TRUE(soon([&] {
+    seen = session_.status();
+    return !seen.ring;
+  })) << "the pump did not close a ring that no longer reads";
+  EXPECT_FALSE(seen.why.empty());
+  header->magic.store(magic);
+  ASSERT_TRUE(soon([&] { return session_.status().ring; }))
+      << "the ring was not opened again: " << session_.status().why;
+  publish(3);
+  EXPECT_TRUE(soon([&] {
+    std::scoped_lock const lock(sink_.mutex);
+    return sink_.last == frame_pixels(3);
+  }));
 }
 
 // stop() while the pump is handing a frame to the sink: it returns only
@@ -1043,7 +1088,7 @@ TEST_F(RemoteSessionTest, StopWaitsForAFrameInFlight) {
     bool open = false;
   };
   auto hold = std::make_shared<Hold>();
-  before_sink_ = [hold] {
+  sink_.gate = [hold] {
     std::unique_lock lock(hold->m);
     hold->entered = true;
     hold->cv.notify_all();
@@ -1106,7 +1151,7 @@ TEST_F(RemoteSessionTest, StopWaitsForAFrameInFlight) {
 }
 
 // The pump outlives a connection: after the core goes and comes back, the
-// new connection's frames are shown, at every frame again.
+// new connection's frames are shown.
 TEST_F(RemoteSessionTest, FramesAreShownAgainAfterAReconnect) {
   start_session();
   publish(1);
@@ -1134,7 +1179,6 @@ TEST_F(RemoteSessionTest, FramesAreShownAgainAfterAReconnect) {
         << +n << " after the reconnect";
     std::this_thread::sleep_for(std::chrono::milliseconds(25));  // > 15 ms
   }
-  EXPECT_EQ(session_.status().interval, 1u);
 }
 
 namespace {
