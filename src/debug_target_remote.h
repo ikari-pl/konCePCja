@@ -34,8 +34,18 @@
 //
 // The slot ROM flags come from MEM_INFO's mode register: the lower ROM over
 // slot 0, the upper over slot 3. A 6128+ cartridge mapping that puts a ROM
-// elsewhere is not on the wire, so it is not tinted. Breakpoints are not on
-// this target yet (beads-3sp.7).
+// elsewhere is not on the wire, so it is not tinted.
+//
+// The breakpoint lists and the symbol table (beads-3sp.7) are copies of the
+// core's, read with BP_LIST and SYM_LIST on the session thread, sent without
+// waiting like a refresh. A copy is read again after EVT_BREAKPOINTS_CHANGED
+// or EVT_SYMBOLS_CHANGED (the session subscribes to the DEBUG class), after
+// this frontend's own edit, after a reconnect, and the breakpoints after
+// every EVT_STOPPED (the hit counts move without an event): only while a
+// window shows them (the Breakpoints and Symbols windows, the Disassembly's
+// markers and labels, the Memory Hex's watchpoint tint, the Stack's labels),
+// never on a timer. Edits are BP_ADD, BP_DEL, BP_CLEAR, SYM_ADD, SYM_DEL and
+// SYM_LOAD requests, controller only; a refusal is a note for the user.
 
 #include <atomic>
 #include <chrono>
@@ -97,6 +107,40 @@ std::vector<DebugRange> debug_plan_ranges(
 // One instruction from a snapshot's CPU view.
 DisassembledLine debug_disassemble(const DebugSnapshot& snapshot, word addr);
 
+// A copy of the core's breakpoint lists, as the windows show them.
+struct DebugLists {
+  // Moves with every copy this frontend makes (DevToolsUI re-copies when it
+  // does): not the core's generation, which a reconnect can repeat.
+  std::uint64_t generation = 0;
+  std::uint64_t core_generation = 0;   // BP_LIST's
+  bool known = false;                  // read from a core
+  std::vector<kcpc::BpEntry> entries;  // as the core listed them
+  std::vector<BreakpointSnapshot> bps;
+  std::vector<WatchpointSnapshot> wps;
+  std::vector<IOBreakpointSnapshot> iobps;
+};
+// The windows' lists from BP_LIST's entries (an entry of an unknown kind is
+// left out).
+void debug_lists_from(const std::vector<kcpc::BpEntry>& entries,
+                      DebugLists& out);
+
+// How many entries of `lists` the core names as `entry` (kind and address;
+// an I/O entry by port and mask too): what a BP_ADD of it replaces and a
+// BP_DEL of it removes.
+int debug_bp_same_name(const DebugLists& lists, const kcpc::BpEntry& entry);
+
+// A copy of the core's symbol table.
+struct DebugSymbols {
+  std::uint64_t generation = 0;  // as DebugLists::generation
+  std::uint64_t core_generation = 0;
+  bool known = false;
+  std::map<word, std::string> by_addr;
+  std::map<std::string, word> by_name;
+};
+
+// Writes `symbols` to a .sym file; false when it could not be written.
+bool debug_save_symbols(const DebugSymbols& symbols, const std::string& path);
+
 // The register-set request an edit of `base` into `edited` makes: the mask
 // of every field that differs (the Registers window's commit).
 kcpc::RegsSetRequest debug_regs_edit(const t_z80regs& edited,
@@ -155,6 +199,16 @@ struct DebugState {
   int refresh_requests = 0;      // and how many requests it sent
   bool control = false;          // this frontend holds control
   std::string why;               // why it does not, when it does not
+  // The copies of the core's lists (beads-3sp.7): BP_LIST and SYM_LIST
+  // replies that landed, and the core generation of the newest copy.
+  std::uint64_t list_reads = 0;
+  std::uint64_t bp_generation = 0;
+  std::uint64_t sym_generation = 0;
+  // Each copy: ok, offline (not connected), unread (not read yet) or
+  // failed (the last read failed: list_error says why).
+  std::string bp_list = "unread";
+  std::string sym_list = "unread";
+  std::string list_error;
 };
 
 class DebugTarget final : public dbg::IDebugTarget, public SessionService {
@@ -170,7 +224,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   bool has_local_state() const override { return false; }
   bool has_trace() const override { return false; }
   bool has_live_refresh() const override { return true; }
-  bool can_edit_breakpoints() const override { return false; }
+  bool can_edit_breakpoints() const override { return true; }
   bool may_lack_bytes() const override { return true; }
   const char* stale_reason() const override;
   void begin_frame() override;
@@ -192,12 +246,40 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   byte ram_bank() const override;
   DisassembledLine disassemble(dword addr, DisassembledCode& code,
                                std::vector<dword>& entry_points) override;
-  std::uint64_t breakpoint_generation() const override { return 0; }
+  std::uint64_t breakpoint_generation() const override;
   void breakpoint_snapshots(std::vector<BreakpointSnapshot>& bps,
                             std::vector<WatchpointSnapshot>& wps,
                             std::vector<IOBreakpointSnapshot>& iobps) override;
   void add_breakpoint(word addr) override;
   void del_breakpoint(word addr) override;
+  // The core parses the condition, and says so if it cannot. False here
+  // when submit_bp_add_checked() refuses it (an entry of that name, or the
+  // list not read yet).
+  bool add_breakpoint_cond(word addr, const std::string& condition, int pass,
+                           std::string& error,
+                           dbg::EditTicket& ticket) override;
+  bool add_watchpoint(word addr, word len, WatchpointType type,
+                      std::string& error, dbg::EditTicket& ticket) override;
+  void del_watchpoint(int index, const WatchpointSnapshot& entry) override;
+  bool add_io_breakpoint(word port, word mask, IOBreakpointDir dir,
+                         std::string& error, dbg::EditTicket& ticket) override;
+  void del_io_breakpoint(int index, const IOBreakpointSnapshot& entry) override;
+  void clear_breakpoints(dbg::BpList list) override;
+  const char* breakpoints_status() const override;
+  dbg::EditOutcome edit_outcome(dbg::EditTicket ticket) const override;
+  std::uint64_t symbol_generation() const override;
+  std::string symbol_at(word addr) const override;
+  bool symbol_address(const std::string& name, word& addr) const override;
+  std::vector<std::pair<word, std::string>> symbols(
+      const std::string& filter) const override;
+  dbg::EditTicket add_symbol(word addr, const std::string& name) override;
+  void del_symbol(const std::string& name) override;
+  // SYM_LOAD of the path made absolute here: the core's working directory
+  // is not this process's.
+  void load_symbols(const std::string& path) override;
+  // Writes the copy of the core's table this frontend shows.
+  bool save_symbols(const std::string& path) override;
+  const char* symbols_status() const override;
   bool stopped() const override;
   bool step_running() const override;
   void poll_step_outcome() override;
@@ -232,6 +314,40 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   std::uint64_t submit_write(word addr, byte value);
   // A register edit (what commit_regs() and set_pc() send).
   std::uint64_t submit_regs(const kcpc::RegsSetRequest& request);
+  // The breakpoint and symbol edits the windows send (beads-3sp.7); each
+  // returns its ticket for wait_action().
+  std::uint64_t submit_bp_add(const kcpc::BpEntry& entry);
+  // An add as the windows send it, decided and queued under one lock. 0,
+  // with `error`, when the copy has not been read yet. Else whether that
+  // name is there is the copy with this frontend's own known edits replayed
+  // over it in order (answered ones a read has not covered yet, then queued
+  // ones): not there, the add goes without a note; there, and somebody
+  // else changed the list since (or its reads fail), it goes with a note
+  // that it may have replaced the entry; there otherwise, it is refused
+  // (kReplaceOnAdd false: delete it first). `watched`: a form follows the
+  // ticket with edit_outcome(), which keeps its outcome until read.
+  // `may_have_replaced`: the note's case, for the text IPC's reply.
+  std::uint64_t submit_bp_add_checked(const kcpc::BpEntry& entry,
+                                      std::string& error, bool watched = false,
+                                      bool* may_have_replaced = nullptr);
+  // With `lists`, a delete that removes more than one entry says so.
+  std::uint64_t submit_bp_del(const kcpc::BpDelRequest& request,
+                              const DebugLists* lists = nullptr);
+  std::uint64_t submit_bp_clear(std::uint8_t kind);
+  std::uint64_t submit_sym_add(word addr, const std::string& name);
+  std::uint64_t submit_sym_del(const std::string& name);
+  std::uint64_t submit_sym_load(const std::string& path);
+  // The newest copies of the core's lists.
+  std::shared_ptr<const DebugLists> breakpoint_list() const;
+  std::shared_ptr<const DebugSymbols> symbol_table() const;
+  // Reads the list again and waits for it: true with `out` the copy, false
+  // (with `out` the copy there is, maybe stale) when that read failed, on
+  // timeout or a lost connection.
+  bool fetch_breakpoints(int timeout_ms,
+                         std::shared_ptr<const DebugLists>& out);
+  bool fetch_symbols(int timeout_ms, std::shared_ptr<const DebugSymbols>& out);
+  // Why the last read of a list failed (empty once one worked).
+  std::string list_error(bool symbols) const;
   // Waits for a write or register edit to be answered: true when it was,
   // with `error` empty when the core took it.
   bool wait_action(std::uint64_t ticket, int timeout_ms, std::string& error);
@@ -261,14 +377,69 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
  private:
   using Clock = std::chrono::steady_clock;
 
-  enum class ActionKind : std::uint8_t { kStep, kRegsSet, kMemWrite };
+  enum class ActionKind : std::uint8_t {
+    kStep,
+    kRegsSet,
+    kMemWrite,
+    kBpAdd,
+    kBpDel,
+    kBpClear,
+    kSymAdd,
+    kSymDel,
+    kSymLoad,
+  };
   struct Action {
     ActionKind kind = ActionKind::kStep;
     std::uint64_t ticket = 0;
     kcpc::StepRequest step;
     kcpc::RegsSetRequest regs;
     word addr = 0;
-    byte value = 0;
+    byte value = 0;  // MEM_WRITE's byte; BP_CLEAR's kind
+    kcpc::BpEntry bp;
+    kcpc::BpDelRequest bp_del;
+    std::string text;       // a symbol's name, a file's path
+    std::string done_note;  // for the user once the core took it
+    bool watched = false;   // a form waits for it (edit_outcome())
+  };
+  // One of the two lists copied from the core (beads-3sp.7).
+  enum class ListKind : std::uint8_t { kBreakpoints = 0, kSymbols = 1 };
+  static constexpr int kListKinds = 2;
+  struct ListState {
+    // Moves whenever the core's list may have changed; a copy answers the
+    // value it was asked at. Starts ahead: nothing read yet.
+    std::uint64_t dirty = 1;
+    std::uint64_t answered = 0;
+    bool in_flight = false;
+    int waiters = 0;                // fetch_breakpoints() / fetch_symbols()
+    Clock::time_point used;         // last drawn by a window
+    Clock::time_point retry_after;  // after a read that failed
+    int failures = 0;
+    std::string error;  // why the last read failed; empty once one worked
+    // The core generation the copy, or the read this frontend's own edit
+    // asked for, covers: an event of no newer generation costs no read.
+    std::uint64_t covered = 0;
+    // The newest `dirty` a read failed for: a fetch asked at or before it
+    // gives up then, not at its timeout.
+    std::uint64_t failed_at = 0;
+    // The `dirty` when events were lost (EVT_OVERRUN): until a read asked
+    // at or after it lands, the copy may miss what is there.
+    std::uint64_t foreign = 0;
+    // Generations announced by change events that no read and no reply of
+    // an own edit has covered: somebody else's changes, until a read of at
+    // least that generation lands.
+    std::vector<std::uint64_t> foreign_gens;
+  };
+  // An own breakpoint edit the core took, and the generation its reply
+  // carried: known until a read of that generation lands.
+  struct Applied {
+    std::uint64_t generation = 0;
+    Action action;
+  };
+  // The render thread's view of one list's state.
+  struct ListView {
+    int state = -1;  // ListViewState, -1: not looked at yet
+    std::string error;
+    std::string text;  // what *_status() returns; empty: null
   };
   struct Done {
     std::uint64_t ticket = 0;
@@ -317,6 +488,29 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   int advance_refresh(kcpc::Client& client);
   void refresh_failed_locked(const std::string& why, Clock::time_point now);
   void publish_empty();
+  // mutex_ held: an edit answered (or refused before it was sent).
+  void push_done_locked(std::uint64_t ticket, const std::string& error,
+                        bool watched = false);
+  // An add from a window, as submit_bp_add_checked() decides it: refused (0)
+  // with the reason in `error`.
+  dbg::EditTicket add_from_window(const kcpc::BpEntry& entry,
+                                  std::string& error);
+  // The same, the reason of a refusal a note for the user.
+  void add_or_note(const kcpc::BpEntry& entry);
+  // mutex_ held: the render thread's line for list `k` (begin_frame()).
+  void view_list_locked(int k, bool connected, bool known, ListView& view);
+  // mutex_ held: the list may have changed on the core.
+  void list_dirty_locked(ListKind kind);
+  // Sends BP_LIST / SYM_LIST for the lists due; returns how long until one
+  // needs looking at again, -1 for nothing until an event or a wake.
+  int service_lists(kcpc::Client& client);
+  // The memory refresh's part of service().
+  int service_refresh(kcpc::Client& client);
+  // mutex_ held: the empty copies a lost connection leaves.
+  void publish_empty_lists_locked();
+  std::uint64_t submit_named(Action action, const char* what);
+  // mutex_ held: what submit_named() does but the wake.
+  std::uint64_t queue_locked(Action action, const char* what);
   // mutex_ held: the snapshot shown again under a new generation, so the
   // windows drop what an edit left in their fields.
   void republish_locked();
@@ -332,6 +526,12 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   Status frame_status_;
   std::string frame_error_;  // non-empty: the last refresh failed
   std::vector<dbg::Interest> frame_interests_;
+  std::shared_ptr<const DebugLists> frame_bps_;
+  std::shared_ptr<const DebugSymbols> frame_syms_;
+  // Whether a window read the lists this frame (the accessors are const).
+  mutable bool frame_bps_used_ = false;
+  mutable bool frame_syms_used_ = false;
+  ListView frame_list_views_[2];
 
   std::atomic<bool> step_running_{false};
   std::atomic<std::uint64_t> breakpoint_stops_{0};
@@ -375,6 +575,20 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   std::vector<Stop> stops_since_send_;
   std::string step_outcome_;
   std::deque<std::string> notes_;  // for the user, next poll_step_outcome()
+  // The copies of the core's lists (beads-3sp.7).
+  ListState lists_[kListKinds];
+  std::shared_ptr<const DebugLists> published_bps_;
+  std::shared_ptr<const DebugSymbols> published_syms_;
+  std::uint64_t list_generation_ = 0;  // the copies' own counter
+  std::uint64_t epoch_ = 0;            // moves with every (dis)connection
+  std::uint64_t list_reads_ = 0;
+  // Outcomes a form waits for, until edit_outcome() read them (never
+  // dropped for other edits, as done_ entries are).
+  mutable std::map<std::uint64_t, std::string> watched_;
+  // Breakpoint edits queued or sent, not answered yet: while there are any,
+  // the copy does not say what the core holds.
+  std::vector<Action> bp_pending_;
+  std::vector<Applied> bp_applied_;
 };
 
 }  // namespace remote

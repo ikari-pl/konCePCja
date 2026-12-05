@@ -243,6 +243,15 @@ struct FakeBreakpoints {
         message = refusal;
         return refuse.load();
       }
+      // Put, as the core's z80_bp_put(): the entry of that name (kind and
+      // address; an I/O one by its mask too) is replaced.
+      auto const same = [&entry](const kcpc::BpEntry& e) {
+        return e.kind == entry.kind && e.addr == entry.addr &&
+               (entry.kind != static_cast<std::uint8_t>(kcpc::BpKind::kIo) ||
+                e.len_or_mask == entry.len_or_mask);
+      };
+      entries.erase(std::remove_if(entries.begin(), entries.end(), same),
+                    entries.end());
       entries.push_back(entry);
       changed(server, cause, out);
       return Status::kOk;
@@ -254,6 +263,24 @@ struct FakeBreakpoints {
       last_cause = cause;
       last_del = del;
       if (refuse != Status::kOk) return refuse.load();
+      // The entry of that name goes, as on the core (an I/O entry is named
+      // by its mask too).
+      // Every entry of that name goes, as on the core; none there is
+      // NOT_FOUND, with no new generation and no event (z80_bp_remove()).
+      std::size_t const before = entries.size();
+      entries.erase(
+          std::remove_if(entries.begin(), entries.end(),
+                         [&del](const kcpc::BpEntry& e) {
+                           return e.kind == del.kind && e.addr == del.addr &&
+                                  (del.kind != static_cast<std::uint8_t>(
+                                                   kcpc::BpKind::kIo) ||
+                                   e.len_or_mask == del.len_or_mask);
+                         }),
+          entries.end());
+      if (entries.size() == before) {
+        out = generation;
+        return Status::kNotFound;
+      }
       changed(server, cause, out);
       return Status::kOk;
     };
@@ -262,7 +289,15 @@ struct FakeBreakpoints {
       clears.fetch_add(1);
       last_cause = cause;
       last_clear_kind = kind;
-      entries.clear();
+      if (kind == kcpc::kBpKindAll) {
+        entries.clear();
+      } else {
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [kind](const kcpc::BpEntry& e) {
+                                       return e.kind == kind;
+                                     }),
+                      entries.end());
+      }
       changed(server, cause, out);
       return Status::kOk;
     };
@@ -271,6 +306,7 @@ struct FakeBreakpoints {
   void changed(kcpc::Server& server, const kcpc::Cause& cause,
                std::uint64_t& out) {
     out = ++generation;
+    if (!post_events) return;  // the test posts the event itself
     kcpc::Event e;
     e.opcode = Opcode::kEvtBreakpointsChanged;
     e.generation = out;
@@ -281,6 +317,7 @@ struct FakeBreakpoints {
 
   std::atomic<Status> refuse{Status::kOk};
   std::string refusal;
+  std::atomic<bool> post_events{true};
   std::atomic<int> lists{0};
   std::atomic<int> adds{0};
   std::atomic<int> dels{0};
@@ -436,6 +473,7 @@ struct FakeDevtools {
     c.sym_list = [this](std::uint64_t& generation,
                         std::vector<kcpc::Symbol>& out) {
       std::scoped_lock const lock(mutex);
+      sym_lists += 1;
       generation = sym_generation;
       out = symbols;
       return Status::kOk;
@@ -444,6 +482,7 @@ struct FakeDevtools {
                                 const kcpc::Symbol& symbol,
                                 std::uint64_t& generation) {
       std::scoped_lock const lock(mutex);
+      if (sym_refuse != Status::kOk) return sym_refuse;
       symbols.push_back(symbol);
       generation = changed(server, cause);
       return Status::kOk;
@@ -465,7 +504,13 @@ struct FakeDevtools {
                      std::uint64_t& generation, std::uint32_t& loaded,
                      std::string& /*message*/) {
       std::scoped_lock const lock(mutex);
-      if (path != "game.sym") return Status::kNotFound;
+      last_load_path = path;
+      // "game.sym", in whatever directory the client named.
+      std::string const file = "game.sym";
+      if (path.size() < file.size() ||
+          path.compare(path.size() - file.size(), file.size(), file) != 0) {
+        return Status::kNotFound;
+      }
       symbols.push_back(kcpc::Symbol{0xC000, "rom_entry"});
       symbols.push_back(kcpc::Symbol{0xC003, "rom_name"});
       loaded = 2;
@@ -512,6 +557,9 @@ struct FakeDevtools {
   kcpc::ChipState chips;
   std::uint64_t sym_generation = 10;
   std::vector<kcpc::Symbol> symbols;
+  std::string last_load_path;       // SYM_LOAD's
+  int sym_lists = 0;                // SYM_LISTs answered
+  Status sym_refuse = Status::kOk;  // SYM_ADD answers this when not kOk
   std::vector<std::uint8_t> media_asked;
   // FB_INFO: whether the frame ring runs, and its latest frame.
   std::atomic<bool> fb_ring{true};
