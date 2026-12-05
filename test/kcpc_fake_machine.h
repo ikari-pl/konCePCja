@@ -265,7 +265,9 @@ struct FakeBreakpoints {
       if (refuse != Status::kOk) return refuse.load();
       // The entry of that name goes, as on the core (an I/O entry is named
       // by its mask too).
-      // Every entry of that name goes, as on the core.
+      // Every entry of that name goes, as on the core; none there is
+      // NOT_FOUND, with no new generation and no event (z80_bp_remove()).
+      std::size_t const before = entries.size();
       entries.erase(
           std::remove_if(entries.begin(), entries.end(),
                          [&del](const kcpc::BpEntry& e) {
@@ -275,6 +277,10 @@ struct FakeBreakpoints {
                                    e.len_or_mask == del.len_or_mask);
                          }),
           entries.end());
+      if (entries.size() == before) {
+        out = generation;
+        return Status::kNotFound;
+      }
       changed(server, cause, out);
       return Status::kOk;
     };

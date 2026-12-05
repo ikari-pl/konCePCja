@@ -225,6 +225,10 @@ class DevToolsUI {
   // answered yet: its fields stay until it took it (0: none).
   std::uint64_t bp_add_ticket_ = 0;
   std::uint64_t sym_add_ticket_ = 0;
+  std::uint64_t wp_add_ticket_ = 0;
+  std::uint64_t iobp_add_ticket_ = 0;
+  std::uint64_t quick_add_ticket_ = 0;
+  char quick_bp_addr_[16] = "";  // the quick "add breakpoint" row
   std::atomic<bool> symtable_dirty_{
       true};  // set from any thread, drained in render
 

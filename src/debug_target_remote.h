@@ -252,13 +252,17 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
                             std::vector<IOBreakpointSnapshot>& iobps) override;
   void add_breakpoint(word addr) override;
   void del_breakpoint(word addr) override;
-  // Always true: the core parses the condition, and says so if it cannot.
+  // The core parses the condition, and says so if it cannot. False here
+  // when submit_bp_add_checked() refuses it (an entry of that name, or the
+  // list not read yet).
   bool add_breakpoint_cond(word addr, const std::string& condition, int pass,
                            std::string& error,
                            dbg::EditTicket& ticket) override;
-  void add_watchpoint(word addr, word len, WatchpointType type) override;
+  bool add_watchpoint(word addr, word len, WatchpointType type,
+                      std::string& error, dbg::EditTicket& ticket) override;
   void del_watchpoint(int index, const WatchpointSnapshot& entry) override;
-  void add_io_breakpoint(word port, word mask, IOBreakpointDir dir) override;
+  bool add_io_breakpoint(word port, word mask, IOBreakpointDir dir,
+                         std::string& error, dbg::EditTicket& ticket) override;
   void del_io_breakpoint(int index, const IOBreakpointSnapshot& entry) override;
   void clear_breakpoints(dbg::BpList list) override;
   const char* breakpoints_status() const override;
@@ -313,11 +317,15 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // The breakpoint and symbol edits the windows send (beads-3sp.7); each
   // returns its ticket for wait_action().
   std::uint64_t submit_bp_add(const kcpc::BpEntry& entry);
-  // An add as the windows send it: 0, with `error`, when `lists` (the copy
-  // the caller shows) already holds an entry of that name (kReplaceOnAdd).
+  // An add as the windows send it, decided from the newest copy: 0, with
+  // `error`, when the copy has not been read yet, or (kReplaceOnAdd false)
+  // when a copy known to be current holds an entry of that name. A copy owed
+  // a re-read (an own edit unanswered, an announced change, a read in flight
+  // or failing) decides nothing: the add goes, with a note when that copy
+  // shows an entry there. `watched`: a form follows the ticket with
+  // edit_outcome(), which keeps its outcome until read.
   std::uint64_t submit_bp_add_checked(const kcpc::BpEntry& entry,
-                                      const DebugLists* lists,
-                                      std::string& error);
+                                      std::string& error, bool watched = false);
   // With `lists`, a delete that removes more than one entry says so.
   std::uint64_t submit_bp_del(const kcpc::BpDelRequest& request,
                               const DebugLists* lists = nullptr);
@@ -384,6 +392,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
     kcpc::BpDelRequest bp_del;
     std::string text;       // a symbol's name, a file's path
     std::string done_note;  // for the user once the core took it
+    bool watched = false;   // a form waits for it (edit_outcome())
   };
   // One of the two lists copied from the core (beads-3sp.7).
   enum class ListKind : std::uint8_t { kBreakpoints = 0, kSymbols = 1 };
@@ -457,7 +466,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   void refresh_failed_locked(const std::string& why, Clock::time_point now);
   void publish_empty();
   // mutex_ held: an edit answered (or refused before it was sent).
-  void push_done_locked(std::uint64_t ticket, const std::string& error);
+  void push_done_locked(std::uint64_t ticket, const std::string& error,
+                        bool watched = false);
   // An add from a window: refused (0), with the reason in `error`, when the
   // copy shows that name.
   dbg::EditTicket add_from_window(const kcpc::BpEntry& entry,
@@ -547,7 +557,10 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   std::uint64_t list_generation_ = 0;  // the copies' own counter
   std::uint64_t epoch_ = 0;            // moves with every (dis)connection
   std::uint64_t list_reads_ = 0;
-  std::uint64_t answered_upto_ = 0;  // the newest ticket answered
+  // Outcomes a form waits for, until edit_outcome() read them (never
+  // dropped for other edits, as done_ entries are).
+  mutable std::map<std::uint64_t, std::string> watched_;
+  int bp_edits_pending_ = 0;  // breakpoint edits sent or queued, unanswered
 };
 
 }  // namespace remote

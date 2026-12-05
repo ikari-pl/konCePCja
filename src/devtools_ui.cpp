@@ -65,6 +65,17 @@ bool has_path_traversal(const char* path) {
 // The line a window that lists a target's breakpoints or symbols draws when
 // the list shown is not the machine's (not read yet, a failed read, no
 // connection): `status` is the target's, null when the list is.
+// A form's add the target answers later (a remote core): true once it was
+// taken, so the form clears its fields; false while it waits, and after a
+// refusal (the text stays to correct). Locally the ticket is always 0.
+bool form_add_taken(dbg::IDebugTarget& t, dbg::EditTicket& ticket) {
+  if (ticket == 0) return false;
+  dbg::EditOutcome const outcome = t.edit_outcome(ticket);
+  if (outcome == dbg::EditOutcome::kPending) return false;
+  ticket = 0;
+  return outcome == dbg::EditOutcome::kDone;
+}
+
 void render_list_status(const char* status) {
   if (status == nullptr) return;
   if (std::strncmp(status, "STALE", 5) == 0) {
@@ -1758,6 +1769,14 @@ void DevToolsUI::render_breakpoints() {
   const char* refused = nullptr;
   bool const control = t.can_control(refused);
   render_list_status(t.breakpoints_status());
+  // The forms' adds a remote core has answered since the last frame, read
+  // whether or not their headers are open.
+  if (form_add_taken(t, quick_add_ticket_)) quick_bp_addr_[0] = '\0';
+  if (form_add_taken(t, bp_add_ticket_)) {
+    bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
+  }
+  if (form_add_taken(t, wp_add_ticket_)) wp_addr_[0] = '\0';
+  if (form_add_taken(t, iobp_add_ticket_)) iobp_port_[0] = '\0';
   if (!control) {
     ImGui::TextDisabled("%s", refused != nullptr ? refused : "");
     ImGui::BeginDisabled();
@@ -1772,32 +1791,46 @@ void DevToolsUI::render_breakpoints() {
   // beads-w38: quick inline "add breakpoint by address" row. Accepts a hex
   // address or a known symbol name (resolved via the symbol file).
   {
-    static char quick_bp_addr[16] = "";
     auto add_quick_bp = [&]() {
-      if (quick_bp_addr[0] == '\0') return;
+      if (quick_bp_addr_[0] == '\0') return;
       unsigned long addr;
       // clang-tidy FP — variable is mutated
       // (out-param/compound-assign/loop/reference)
       // NOLINTNEXTLINE(misc-const-correctness)
       word sym_addr = 0;
-      if (parse_hex(quick_bp_addr, &addr, 0xFFFF)) {
-        t.add_breakpoint(static_cast<word>(addr));
-        quick_bp_addr[0] = '\0';
-      } else if (t.symbol_address(quick_bp_addr, sym_addr)) {
-        // Symbol name resolved to an address.
-        t.add_breakpoint(sym_addr);
-        quick_bp_addr[0] = '\0';
-      } else {
+      bool resolved = false;
+      if (parse_hex(quick_bp_addr_, &addr, 0xFFFF)) {
+        sym_addr = static_cast<word>(addr);
+        resolved = true;
+      } else if (t.symbol_address(quick_bp_addr_, sym_addr)) {
+        resolved = true;  // a symbol name resolved to an address
+      }
+      if (!resolved) {
         imgui_toast_error("Bad breakpoint address/symbol");
+        return;
+      }
+      // A plain breakpoint (locally z80_add_breakpoint, as before); the text
+      // stays until a remote core took it.
+      std::string err;
+      dbg::EditTicket ticket = 0;
+      if (!t.add_breakpoint_cond(sym_addr, "", 0, err, ticket)) {
+        imgui_toast_error(err);
+      } else if (ticket == 0) {
+        quick_bp_addr_[0] = '\0';
+      } else {
+        quick_add_ticket_ = ticket;
       }
     };
+    bool const waiting = quick_add_ticket_ != 0;
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(90));
-    if (ImGui::InputText("##quickbp", quick_bp_addr, sizeof(quick_bp_addr),
+    if (ImGui::InputText("##quickbp", quick_bp_addr_, sizeof(quick_bp_addr_),
                          ImGuiInputTextFlags_EnterReturnsTrue))
       add_quick_bp();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hex address or symbol name");
     ImGui::SameLine();
     if (ImGui::Button("Add BP##quick")) add_quick_bp();
+    if (waiting) ImGui::EndDisabled();
   }
   if (!control) ImGui::EndDisabled();
 
@@ -1955,6 +1988,11 @@ void DevToolsUI::render_breakpoints() {
   if (!control) ImGui::BeginDisabled();
   if (ImGui::CollapsingHeader("Add Breakpoint",
                               ImGuiTreeNodeFlags_DefaultOpen)) {
+    // A remote core answers later: the fields stay, and take no typing,
+    // until it took the breakpoint, so a refusal (a condition it cannot
+    // parse, no comparator left) leaves the text to correct.
+    bool const waiting = bp_add_ticket_ != 0;
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(60));
     ImGui::InputText("Addr##bp", bp_addr_, sizeof(bp_addr_),
                      ImGuiInputTextFlags_CharsHexadecimal);
@@ -1971,18 +2009,6 @@ void DevToolsUI::render_breakpoints() {
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("Break after N hits (0 = every hit)");
     ImGui::SameLine();
-    // A remote core answers later: the fields stay until it took the
-    // breakpoint, so a refusal (a condition it cannot parse, no comparator
-    // left) leaves the text to correct. Locally the ticket is always 0.
-    if (bp_add_ticket_ != 0) {
-      dbg::EditOutcome const outcome = t.edit_outcome(bp_add_ticket_);
-      if (outcome != dbg::EditOutcome::kPending) bp_add_ticket_ = 0;
-      if (outcome == dbg::EditOutcome::kDone) {
-        bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
-      }
-    }
-    bool const waiting = bp_add_ticket_ != 0;
-    if (waiting) ImGui::BeginDisabled();
     if (ImGui::Button("Add BP")) {
       unsigned long addr;
       if (parse_hex(bp_addr_, &addr, 0xFFFF)) {
@@ -2010,6 +2036,8 @@ void DevToolsUI::render_breakpoints() {
 
   // Add Watchpoint form
   if (ImGui::CollapsingHeader("Add Watchpoint")) {
+    bool const waiting = wp_add_ticket_ != 0;  // as the Add BP form
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(60));
     ImGui::InputText("Addr##wp", wp_addr_, sizeof(wp_addr_),
                      ImGuiInputTextFlags_CharsHexadecimal);
@@ -2034,14 +2062,25 @@ void DevToolsUI::render_breakpoints() {
             // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
             : (wp_type_ == 1) ? WRITE
                               : READWRITE;
-        t.add_watchpoint(static_cast<word>(addr), static_cast<word>(len), wt);
-        wp_addr_[0] = '\0';
+        std::string err;
+        dbg::EditTicket ticket = 0;
+        if (!t.add_watchpoint(static_cast<word>(addr), static_cast<word>(len),
+                              wt, err, ticket)) {
+          imgui_toast_error(err);
+        } else if (ticket == 0) {
+          wp_addr_[0] = '\0';
+        } else {
+          wp_add_ticket_ = ticket;
+        }
       }
     }
+    if (waiting) ImGui::EndDisabled();
   }
 
   // Add IO Breakpoint form
   if (ImGui::CollapsingHeader("Add IO Breakpoint")) {
+    bool const waiting = iobp_add_ticket_ != 0;  // as the Add BP form
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(60));
     ImGui::InputText("Port##iobp", iobp_port_, sizeof(iobp_port_),
                      ImGuiInputTextFlags_CharsHexadecimal);
@@ -2064,11 +2103,19 @@ void DevToolsUI::render_breakpoints() {
             // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
             : (iobp_dir_ == 1) ? IO_OUT
                                : IO_BOTH;
-        t.add_io_breakpoint(static_cast<word>(port), static_cast<word>(mask),
-                            dir);
-        iobp_port_[0] = '\0';
+        std::string err;
+        dbg::EditTicket ticket = 0;
+        if (!t.add_io_breakpoint(static_cast<word>(port),
+                                 static_cast<word>(mask), dir, err, ticket)) {
+          imgui_toast_error(err);
+        } else if (ticket == 0) {
+          iobp_port_[0] = '\0';
+        } else {
+          iobp_add_ticket_ = ticket;
+        }
       }
     }
+    if (waiting) ImGui::EndDisabled();
   }
   if (!control) ImGui::EndDisabled();
 
@@ -2141,8 +2188,15 @@ void DevToolsUI::render_symbols() {
   ImGui::InputTextWithHint("##sympath", "Symbol file path...", sym_path_,
                            sizeof(sym_path_));
 
-  // Add Symbol form
+  // Add Symbol form. As the Add BP form: the fields stay, and take no
+  // typing, until a remote core took it.
+  if (form_add_taken(t, sym_add_ticket_)) {
+    sym_addr_[0] = '\0';
+    sym_name_[0] = '\0';
+  }
+  bool const waiting = sym_add_ticket_ != 0;
   if (!control) ImGui::BeginDisabled();
+  if (waiting) ImGui::BeginDisabled();
   ImGui::SetNextItemWidth(ui_dpi_px(60));
   ImGui::InputText("Addr##addsym", sym_addr_, sizeof(sym_addr_),
                    ImGuiInputTextFlags_CharsHexadecimal);
@@ -2150,17 +2204,6 @@ void DevToolsUI::render_symbols() {
   ImGui::SetNextItemWidth(ui_dpi_px(150));
   ImGui::InputText("Name##addsym", sym_name_, sizeof(sym_name_));
   ImGui::SameLine();
-  // As the Add BP form: the fields stay until a remote core took it.
-  if (sym_add_ticket_ != 0) {
-    dbg::EditOutcome const outcome = t.edit_outcome(sym_add_ticket_);
-    if (outcome != dbg::EditOutcome::kPending) sym_add_ticket_ = 0;
-    if (outcome == dbg::EditOutcome::kDone) {
-      sym_addr_[0] = '\0';
-      sym_name_[0] = '\0';
-    }
-  }
-  bool const waiting = sym_add_ticket_ != 0;
-  if (waiting) ImGui::BeginDisabled();
   if (ImGui::Button("Add##addsym")) {
     unsigned long addr;
     if (parse_hex(sym_addr_, &addr, 0xFFFF) && sym_name_[0] != '\0') {
@@ -3014,6 +3057,9 @@ void DevToolsUI::render_disasm_export() {
                    ImGuiInputTextFlags_CharsHexadecimal);
   ImGui::SameLine();
   ImGui::Checkbox("Symbols", &dex_symbols_);
+  // The labels come from the target's table: say when it is not the
+  // machine's (a remote copy not read yet, or failing).
+  if (dex_symbols_) render_list_status(t_->symbols_status());
 
   // Data areas summary within selected range
   {

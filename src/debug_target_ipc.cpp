@@ -22,29 +22,38 @@ constexpr int kIpcWaitMs = 8000;
 constexpr unsigned long kMaxMemLen = 0x10000;
 constexpr unsigned long kMaxDisasmCount = 256;
 
-// A number in the text IPC's spellings: decimal, or hex with 0x, $, & or #.
-std::optional<unsigned long> parse_ipc_number(const std::string& text) {
-  std::string digits = text;
-  int base = 10;
-  if (digits.rfind("0x", 0) == 0 || digits.rfind("0X", 0) == 0) {
-    digits = digits.substr(2);
-    base = 16;
-  } else if (!digits.empty() &&
-             (digits[0] == '$' || digits[0] == '&' || digits[0] == '#')) {
-    digits = digits.substr(1);
-    base = 16;
-  }
-  if (digits.empty()) return std::nullopt;
-  try {
-    std::size_t used = 0;
-    unsigned long const value = std::stoul(digits, &used, base);
-    if (used != digits.size()) return std::nullopt;
-    return value;
-  } catch (const std::invalid_argument&) {
+// A number as the core's text IPC reads one, for every `remote dbg`
+// command (parse_number in koncepcja_ipc_server.cpp): $, & or # hex; else 0x
+// hex, a leading 0 octal or decimal; else bare hex ("C004").
+std::optional<unsigned long> parse_core_number(const std::string& text) {
+  if (text.empty()) return std::nullopt;
+  auto whole = [](const std::string& digits,
+                  int base) -> std::optional<unsigned long> {
+    if (digits.empty()) return std::nullopt;
+    try {
+      std::size_t used = 0;
+      unsigned long const value = std::stoul(digits, &used, base);
+      if (used == digits.size()) return value;
+    } catch (const std::invalid_argument&) {
+    } catch (const std::out_of_range&) {
+    }
     return std::nullopt;
-  } catch (const std::out_of_range&) {
-    return std::nullopt;
+  };
+  if (text[0] == '$' || text[0] == '&' || text[0] == '#') {
+    return whole(text.substr(1), 16);
   }
+  if (std::optional<unsigned long> const v = whole(text, 0)) return v;
+  return whole(text, 16);
+}
+
+// `text` in double quotes, a quote or backslash in it escaped with one.
+std::string quoted(const std::string& text) {
+  std::string out = "\"";
+  for (char const c : text) {
+    if (c == '"' || c == '\\') out += '\\';
+    out += c;
+  }
+  return out + "\"";
 }
 
 std::string hex_bytes(const DebugSnapshot& snap, dbg::View view,
@@ -108,30 +117,6 @@ std::string bp_entry_text(const kcpc::BpEntry& e) {
          " pass=" + std::to_string(e.pass_count);
   if (!e.condition.empty()) out += " if " + e.condition;
   return out;
-}
-
-// A number as the core's text IPC reads one (parse_number in
-// koncepcja_ipc_server.cpp): $, & or # hex; else 0x hex, a leading 0 octal or
-// decimal; else bare hex ("C004").
-std::optional<unsigned long> parse_core_number(const std::string& text) {
-  if (text.empty()) return std::nullopt;
-  auto whole = [](const std::string& digits,
-                  int base) -> std::optional<unsigned long> {
-    if (digits.empty()) return std::nullopt;
-    try {
-      std::size_t used = 0;
-      unsigned long const value = std::stoul(digits, &used, base);
-      if (used == digits.size()) return value;
-    } catch (const std::invalid_argument&) {
-    } catch (const std::out_of_range&) {
-    }
-    return std::nullopt;
-  };
-  if (text[0] == '$' || text[0] == '&' || text[0] == '#') {
-    return whole(text.substr(1), 16);
-  }
-  if (std::optional<unsigned long> const v = whole(text, 0)) return v;
-  return whole(text, 16);
 }
 
 std::string lower(std::string text) {
@@ -222,7 +207,9 @@ std::string list_ipc(DebugTarget& target,
   if (sub == "clear") {
     // As the core's `bp clear`, `wp clear` and `iobp clear`: one list;
     // `bp clear all` is the three.
-    bool const all = cmd == "bp" && args.size() >= 3 && lower(args[2]) == "all";
+    bool const all = cmd == "bp" && args.size() == 3 && lower(args[2]) == "all";
+    // Another word is a mistake, not "clear the execution list".
+    if (args.size() > 3 || (args.size() == 3 && !all)) return kListUsage;
     return finish_action(
         target, target.submit_bp_clear(all ? kcpc::kBpKindAll : kind_byte));
   }
@@ -323,8 +310,7 @@ std::string list_ipc(DebugTarget& target,
     return "ERR 504 timeout no copy of the core's breakpoints\n";
   }
   std::string error;
-  std::uint64_t const ticket =
-      target.submit_bp_add_checked(entry, lists.get(), error);
+  std::uint64_t const ticket = target.submit_bp_add_checked(entry, error);
   if (ticket == 0) return "ERR 409 " + error + "\n";
   return finish_action(target, ticket);
 }
@@ -377,10 +363,11 @@ std::string debug_ipc(DebugTarget& target,
         static_cast<unsigned long long>(s.sym_generation), s.bp_list.c_str(),
         s.sym_list.c_str());
     std::string line = reply;
-    // why= and last_error= are free text, last on the line.
-    if (!s.last_error.empty()) line += " last_error=" + s.last_error;
-    if (!s.list_error.empty()) line += " list_error=" + s.list_error;
-    if (!control) line += " why=" + s.why;
+    // The free-text fields, last and quoted ("..." with \" and \\), so the
+    // line splits on blanks outside quotes.
+    if (!s.last_error.empty()) line += " last_error=" + quoted(s.last_error);
+    if (!s.list_error.empty()) line += " list_error=" + quoted(s.list_error);
+    if (!control) line += " why=" + quoted(s.why);
     return line + "\n";
   }
   if (cmd == "live" && args.size() == 2 &&
@@ -432,7 +419,7 @@ std::string debug_ipc(DebugTarget& target,
     for (char& c : name) {
       if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     }
-    std::optional<unsigned long> const value = parse_ipc_number(args[3]);
+    std::optional<unsigned long> const value = parse_core_number(args[3]);
     bool const eight = name == "I" || name == "R";
     if (!value || *value > (eight ? 0xFFUL : 0xFFFFUL)) {
       return "ERR 400 bad-args\n";
@@ -468,8 +455,8 @@ std::string debug_ipc(DebugTarget& target,
     return finish_action(target, target.submit_regs(request));
   }
   if (cmd == "mem" && args.size() >= 3) {
-    std::optional<unsigned long> const addr = parse_ipc_number(args[1]);
-    std::optional<unsigned long> const len = parse_ipc_number(args[2]);
+    std::optional<unsigned long> const addr = parse_core_number(args[1]);
+    std::optional<unsigned long> const len = parse_core_number(args[2]);
     if (!addr || !len || *addr > 0xFFFF || *len == 0 || *len > kMaxMemLen) {
       return "ERR 400 bad-range\n";
     }
@@ -487,8 +474,8 @@ std::string debug_ipc(DebugTarget& target,
     return "OK " + hex_bytes(*snap, view, a, n) + "\n";
   }
   if (cmd == "disasm" && args.size() >= 3) {
-    std::optional<unsigned long> const addr = parse_ipc_number(args[1]);
-    std::optional<unsigned long> const count = parse_ipc_number(args[2]);
+    std::optional<unsigned long> const addr = parse_core_number(args[1]);
+    std::optional<unsigned long> const count = parse_core_number(args[2]);
     if (!addr || !count || *addr > 0xFFFF || *count == 0 ||
         *count > kMaxDisasmCount) {
       return "ERR 400 bad-range\n";
@@ -539,7 +526,7 @@ std::string debug_ipc(DebugTarget& target,
       target.step_out();
     } else if (mode == "to") {
       std::optional<unsigned long> const addr =
-          args.size() >= 3 ? parse_ipc_number(args[2]) : std::nullopt;
+          args.size() >= 3 ? parse_core_number(args[2]) : std::nullopt;
       if (!addr || *addr > 0xFFFF) return "ERR 400 bad-args\n";
       target.run_to(static_cast<word>(*addr));
     } else {
@@ -548,8 +535,8 @@ std::string debug_ipc(DebugTarget& target,
     return step_reply(target);
   }
   if (cmd == "poke" && args.size() >= 3) {
-    std::optional<unsigned long> const addr = parse_ipc_number(args[1]);
-    std::optional<unsigned long> const value = parse_ipc_number(args[2]);
+    std::optional<unsigned long> const addr = parse_core_number(args[1]);
+    std::optional<unsigned long> const value = parse_core_number(args[2]);
     if (!addr || !value || *addr > 0xFFFF || *value > 0xFF) {
       return "ERR 400 bad-args\n";
     }
@@ -610,7 +597,7 @@ std::string debug_ipc(DebugTarget& target,
       return reply + "\n";
     }
     if (sub == "add" && args.size() == 4) {
-      std::optional<unsigned long> const addr = parse_ipc_number(args[2]);
+      std::optional<unsigned long> const addr = parse_core_number(args[2]);
       if (!addr || *addr > 0xFFFF) return "ERR 400 bad-args\n";
       return finish_action(
           target, target.submit_sym_add(static_cast<word>(*addr), args[3]));

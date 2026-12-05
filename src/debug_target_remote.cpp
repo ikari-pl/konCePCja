@@ -637,12 +637,14 @@ void DebugTarget::add_breakpoint(word addr) {
 
 dbg::EditTicket DebugTarget::add_from_window(const kcpc::BpEntry& entry,
                                              std::string& error) {
-  return submit_bp_add_checked(entry, frame_bps_.get(), error);
+  // A form follows the ticket (edit_outcome()): its outcome is kept for it.
+  return submit_bp_add_checked(entry, error, /*watched=*/true);
 }
 
 void DebugTarget::add_or_note(const kcpc::BpEntry& entry) {
   std::string why;
-  if (add_from_window(entry, why) != 0) return;
+  // The gutter: nobody follows the ticket.
+  if (submit_bp_add_checked(entry, why, /*watched=*/false) != 0) return;
   // Refused here (an entry of that name is there): the note says why.
   std::scoped_lock const lock(mutex_);
   note_locked(why);
@@ -668,13 +670,15 @@ bool DebugTarget::add_breakpoint_cond(word addr, const std::string& condition,
   return ticket != 0;
 }
 
-void DebugTarget::add_watchpoint(word addr, word len, WatchpointType type) {
+bool DebugTarget::add_watchpoint(word addr, word len, WatchpointType type,
+                                 std::string& error, dbg::EditTicket& ticket) {
   kcpc::BpEntry entry;
   entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kWatch);
   entry.access = static_cast<std::uint8_t>(type);
   entry.addr = addr;
   entry.len_or_mask = len;
-  add_or_note(entry);
+  ticket = add_from_window(entry, error);
+  return ticket != 0;
 }
 
 void DebugTarget::del_watchpoint(int /*index*/,
@@ -685,13 +689,16 @@ void DebugTarget::del_watchpoint(int /*index*/,
   submit_bp_del(request, frame_bps_.get());
 }
 
-void DebugTarget::add_io_breakpoint(word port, word mask, IOBreakpointDir dir) {
+bool DebugTarget::add_io_breakpoint(word port, word mask, IOBreakpointDir dir,
+                                    std::string& error,
+                                    dbg::EditTicket& ticket) {
   kcpc::BpEntry entry;
   entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kIo);
   entry.access = static_cast<std::uint8_t>(dir);
   entry.addr = port;
   entry.len_or_mask = mask;
-  add_or_note(entry);
+  ticket = add_from_window(entry, error);
+  return ticket != 0;
 }
 
 void DebugTarget::del_io_breakpoint(int /*index*/,
@@ -742,7 +749,13 @@ std::vector<std::pair<word, std::string>> DebugTarget::symbols(
 }
 
 dbg::EditTicket DebugTarget::add_symbol(word addr, const std::string& name) {
-  return submit_sym_add(addr, name);
+  // The Symbols window's form follows this ticket.
+  Action action;
+  action.kind = ActionKind::kSymAdd;
+  action.addr = addr;
+  action.text = name;
+  action.watched = true;
+  return submit_named(action, "Symbol: ");
 }
 
 void DebugTarget::del_symbol(const std::string& name) { submit_sym_del(name); }
@@ -867,10 +880,12 @@ void DebugTarget::on_disconnected() {
     refresh_.reset();  // its replies will not come
     for (const Action& action : actions_) {
       if (action.kind != ActionKind::kStep) {
-        push_done_locked(action.ticket, "not connected to the core");
+        push_done_locked(action.ticket, "not connected to the core",
+                         action.watched);
       }
     }
     actions_.clear();
+    bp_edits_pending_ = 0;
     if (step_running_.load(std::memory_order_acquire)) {
       finish_step_locked(0, "the connection to the core ended");
     }
@@ -1407,7 +1422,10 @@ void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
       ListState& l = lists_[static_cast<int>(list)];
       if (r.ok()) l.covered = std::max(l.covered, generation);
       list_dirty_locked(list);
-      push_done_locked(action.ticket, error);
+      if (list == ListKind::kBreakpoints && bp_edits_pending_ > 0) {
+        --bp_edits_pending_;
+      }
+      push_done_locked(action.ticket, error, action.watched);
       cv_.notify_all();
       return;
     }
@@ -1423,7 +1441,7 @@ void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
     // applied, whether or not the next refresh lands.
     republish_locked();
   }
-  push_done_locked(action.ticket, error);
+  push_done_locked(action.ticket, error, action.watched);
   stale_ = true;  // refetch after every edit, taken or not
   cv_.notify_all();
 }
@@ -1433,24 +1451,22 @@ void DebugTarget::list_dirty_locked(ListKind kind) {
 }
 
 void DebugTarget::push_done_locked(std::uint64_t ticket,
-                                   const std::string& error) {
+                                   const std::string& error, bool watched) {
   done_.push_back({ticket, error});
   while (done_.size() > kMaxDone) done_.pop_front();
-  answered_upto_ = std::max(answered_upto_, ticket);
+  // A window's form waits for this one: kept until it read it, whatever
+  // else is answered meanwhile (done_ is shared and capped).
+  if (watched) watched_[ticket] = error;
 }
 
 dbg::EditOutcome DebugTarget::edit_outcome(dbg::EditTicket ticket) const {
   std::scoped_lock const lock(mutex_);
-  for (const Done& d : done_) {
-    if (d.ticket == ticket) {
-      return d.error.empty() ? dbg::EditOutcome::kDone
-                             : dbg::EditOutcome::kRefused;
-    }
-  }
-  // Edits are answered in the order they were asked: one answered long ago
-  // (dropped from done_) is over; the others are still waiting.
-  return ticket <= answered_upto_ ? dbg::EditOutcome::kDone
-                                  : dbg::EditOutcome::kPending;
+  auto const it = watched_.find(ticket);
+  if (it == watched_.end()) return dbg::EditOutcome::kPending;
+  dbg::EditOutcome const outcome =
+      it->second.empty() ? dbg::EditOutcome::kDone : dbg::EditOutcome::kRefused;
+  watched_.erase(it);  // the final read: the form lets go of its ticket
+  return outcome;
 }
 
 void DebugTarget::publish_empty_lists_locked() {
@@ -1617,12 +1633,17 @@ std::uint64_t DebugTarget::submit_named(Action action, const char* what) {
     std::scoped_lock const lock(mutex_);
     ticket = ++tickets_;
     if (!connected_) {
-      push_done_locked(ticket, "not connected to the core");
+      push_done_locked(ticket, "not connected to the core", action.watched);
       note_locked(std::string(what) + "not connected to the core");
       cv_.notify_all();
       return ticket;
     }
     action.ticket = ticket;
+    if (action.kind == ActionKind::kBpAdd ||
+        action.kind == ActionKind::kBpDel ||
+        action.kind == ActionKind::kBpClear) {
+      ++bp_edits_pending_;  // the copy no longer says what the core holds
+    }
     actions_.push_back(action);
   }
   session_.wake();
@@ -1637,24 +1658,52 @@ std::uint64_t DebugTarget::submit_bp_add(const kcpc::BpEntry& entry) {
 }
 
 std::uint64_t DebugTarget::submit_bp_add_checked(const kcpc::BpEntry& entry,
-                                                 const DebugLists* lists,
-                                                 std::string& error) {
+                                                 std::string& error,
+                                                 bool watched) {
   error.clear();
-  int const there = lists != nullptr ? debug_bp_same_name(*lists, entry) : 0;
-  if (there == 0) return submit_bp_add(entry);
-  std::string const what = kind_word(entry.kind);
-  std::string const where = name_text(entry);
-  if (!kReplaceOnAdd) {
-    error = "Breakpoint: the core already has a " + what + " at " + where +
-            "; delete it first (an add replaces it, condition, pass count "
-            "and hits included)";
-    return 0;
-  }
   Action action;
   action.kind = ActionKind::kBpAdd;
   action.bp = entry;
-  action.done_note = "Breakpoint: replaced the " + what + " at " + where +
-                     " (the core keeps one per address)";
+  action.watched = watched;
+  std::string const what = kind_word(entry.kind);
+  std::string const where = name_text(entry);
+  {
+    // Decided from the newest copy, and from what is known about it.
+    std::scoped_lock const lock(mutex_);
+    bool const known = published_bps_ != nullptr && published_bps_->known;
+    if (connected_ && !known) {
+      // Nothing to tell an add from a replacement by: never send blind.
+      error = "Breakpoint: the core's breakpoints have not been read yet";
+      return 0;
+    }
+    if (connected_) {
+      const ListState& l = lists_[static_cast<int>(ListKind::kBreakpoints)];
+      // Owed a re-read: an edit of this frontend's not answered yet, a
+      // change the core announced, a read in flight or failing. The copy
+      // may show what is gone (re-adding one just deleted) or miss what is
+      // there, so it neither refuses nor stays silent: the add goes, and
+      // the note says it may have replaced one.
+      bool const stale = bp_edits_pending_ > 0 || l.answered < l.dirty ||
+                         l.in_flight || !l.error.empty();
+      int const there = debug_bp_same_name(*published_bps_, entry);
+      if (stale) {
+        if (there > 0) {
+          action.done_note =
+              "Breakpoint: sent while the core's list was "
+              "being read again: if it still held a " +
+              what + " at " + where + ", this replaced it";
+        }
+      } else if (there > 0 && !kReplaceOnAdd) {
+        error = "Breakpoint: the core already has a " + what + " at " + where +
+                "; delete it first (an add replaces it, condition, pass "
+                "count and hits included)";
+        return 0;
+      } else if (there > 0) {
+        action.done_note = "Breakpoint: replaced the " + what + " at " + where +
+                           " (the core keeps one per address)";
+      }
+    }
+  }
   return submit_named(action, "Breakpoint: ");
 }
 
@@ -1705,13 +1754,11 @@ std::uint64_t DebugTarget::submit_sym_del(const std::string& name) {
 std::uint64_t DebugTarget::submit_sym_load(const std::string& path) {
   if (dbg::path_has_traversal(path)) {
     // Refused before the path is made absolute (which would fold the ".."
-    // away), as the Symbols window and the core's own `sym load` refuse it.
+    // away), as the Symbols window and the core's own `sym load` refuse it:
+    // no ticket, nothing queued.
     std::scoped_lock const lock(mutex_);
-    std::uint64_t const ticket = ++tickets_;
-    push_done_locked(ticket, "path-traversal-blocked");
     note_locked("Load .sym: path-traversal-blocked");
-    cv_.notify_all();
-    return ticket;
+    return 0;
   }
   Action action;
   action.kind = ActionKind::kSymLoad;

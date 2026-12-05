@@ -135,14 +135,22 @@ class LocalDebugTarget final : public IDebugTarget {
     z80_add_breakpoint_cond(addr, std::move(cond), condition, pass);
     return true;
   }
-  void add_watchpoint(word addr, word len, WatchpointType type) override {
+  bool add_watchpoint(word addr, word len, WatchpointType type,
+                      std::string& error, EditTicket& ticket) override {
+    error.clear();
+    ticket = 0;
     z80_add_watchpoint(addr, len, type);
+    return true;
   }
   void del_watchpoint(int index, const WatchpointSnapshot& /*entry*/) override {
     z80_del_watchpoint(index);
   }
-  void add_io_breakpoint(word port, word mask, IOBreakpointDir dir) override {
+  bool add_io_breakpoint(word port, word mask, IOBreakpointDir dir,
+                         std::string& error, EditTicket& ticket) override {
+    error.clear();
+    ticket = 0;
     z80_add_io_breakpoint(port, mask, dir);
+    return true;
   }
   void del_io_breakpoint(int index,
                          const IOBreakpointSnapshot& /*entry*/) override {

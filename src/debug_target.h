@@ -159,9 +159,10 @@ class IDebugTarget {
   // remote core (KCPC BP_*) names an entry by kind and address (an I/O one
   // by port and mask): an add replaces every entry of that name, and a
   // delete removes every entry of that name. So the remote target refuses
-  // an add over an entry its copy already shows at that name (delete it
-  // first; debug_target_remote.cpp kReplaceOnAdd), and a delete of a row
-  // says when it removed more than that row.
+  // an add over an entry its copy, known to be current, shows at that name
+  // (delete it first; debug_target_remote.cpp kReplaceOnAdd), refuses any
+  // add before its copy was read, and a delete of a row says when it
+  // removed more than that row.
   //
   // Moves when the lists change; the windows re-copy them only then.
   virtual std::uint64_t breakpoint_generation() const = 0;
@@ -179,18 +180,23 @@ class IDebugTarget {
   virtual bool add_breakpoint_cond(word addr, const std::string& condition,
                                    int pass, std::string& error,
                                    EditTicket& ticket) = 0;
-  virtual void add_watchpoint(word addr, word len, WatchpointType type) = 0;
+  // As add_breakpoint_cond(), without a condition.
+  virtual bool add_watchpoint(word addr, word len, WatchpointType type,
+                              std::string& error, EditTicket& ticket) = 0;
   // `index` is the entry's place in breakpoint_snapshots()' list, `entry`
   // the entry itself (a remote core names an entry by kind and address).
   virtual void del_watchpoint(int index, const WatchpointSnapshot& entry) = 0;
-  virtual void add_io_breakpoint(word port, word mask, IOBreakpointDir dir) = 0;
+  virtual bool add_io_breakpoint(word port, word mask, IOBreakpointDir dir,
+                                 std::string& error, EditTicket& ticket) = 0;
   virtual void del_io_breakpoint(int index,
                                  const IOBreakpointSnapshot& entry) = 0;
   virtual void clear_breakpoints(BpList list) = 0;
   // Why the lists shown are not (or no longer) the machine's: not read yet,
   // the last read failed (and why), not connected. Null when they are.
   virtual const char* breakpoints_status() const { return nullptr; }
-  // How an edit with this ticket ended. Local: always done.
+  // How an edit with this ticket ended: kPending until the machine answered,
+  // then kDone or kRefused, once (the outcome is let go of when read). Only
+  // for tickets the add methods above hand out. Local: always done.
   virtual EditOutcome edit_outcome(EditTicket ticket) const {
     (void)ticket;
     return EditOutcome::kDone;
