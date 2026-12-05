@@ -317,15 +317,19 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // The breakpoint and symbol edits the windows send (beads-3sp.7); each
   // returns its ticket for wait_action().
   std::uint64_t submit_bp_add(const kcpc::BpEntry& entry);
-  // An add as the windows send it, decided from the newest copy: 0, with
-  // `error`, when the copy has not been read yet, or (kReplaceOnAdd false)
-  // when a copy known to be current holds an entry of that name. A copy owed
-  // a re-read (an own edit unanswered, an announced change, a read in flight
-  // or failing) decides nothing: the add goes, with a note when that copy
-  // shows an entry there. `watched`: a form follows the ticket with
-  // edit_outcome(), which keeps its outcome until read.
+  // An add as the windows send it, decided from the newest copy and queued
+  // under the same lock: 0, with `error`, when the copy has not been read
+  // yet, or (kReplaceOnAdd false) when a copy known to be current holds an
+  // entry of that name. A copy owed a re-read (an own edit unanswered, an
+  // announced change, a read in flight or failing) never refuses: the add
+  // goes, with a note when that copy shows an entry there (unless an own
+  // pending delete of that name explains it). `watched`: a form follows the
+  // ticket with edit_outcome(), which keeps its outcome until read.
+  // `may_have_replaced`: set when the add may replace an entry (the note's
+  // case), for the text IPC's reply.
   std::uint64_t submit_bp_add_checked(const kcpc::BpEntry& entry,
-                                      std::string& error, bool watched = false);
+                                      std::string& error, bool watched = false,
+                                      bool* may_have_replaced = nullptr);
   // With `lists`, a delete that removes more than one entry says so.
   std::uint64_t submit_bp_del(const kcpc::BpDelRequest& request,
                               const DebugLists* lists = nullptr);
@@ -337,7 +341,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   std::shared_ptr<const DebugLists> breakpoint_list() const;
   std::shared_ptr<const DebugSymbols> symbol_table() const;
   // Reads the list again and waits for it: true with `out` the copy, false
-  // on timeout or a lost connection.
+  // (with `out` the copy there is, maybe stale) when that read failed, on
+  // timeout or a lost connection.
   bool fetch_breakpoints(int timeout_ms,
                          std::shared_ptr<const DebugLists>& out);
   bool fetch_symbols(int timeout_ms, std::shared_ptr<const DebugSymbols>& out);
@@ -411,6 +416,9 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
     // The core generation the copy, or the read this frontend's own edit
     // asked for, covers: an event of no newer generation costs no read.
     std::uint64_t covered = 0;
+    // The newest `dirty` a read failed for: a fetch asked at or before it
+    // gives up then, not at its timeout.
+    std::uint64_t failed_at = 0;
   };
   // The render thread's view of one list's state.
   struct ListView {
@@ -468,8 +476,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // mutex_ held: an edit answered (or refused before it was sent).
   void push_done_locked(std::uint64_t ticket, const std::string& error,
                         bool watched = false);
-  // An add from a window: refused (0), with the reason in `error`, when the
-  // copy shows that name.
+  // An add from a window, as submit_bp_add_checked() decides it: refused (0)
+  // with the reason in `error`.
   dbg::EditTicket add_from_window(const kcpc::BpEntry& entry,
                                   std::string& error);
   // The same, the reason of a refusal a note for the user.
@@ -486,6 +494,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // mutex_ held: the empty copies a lost connection leaves.
   void publish_empty_lists_locked();
   std::uint64_t submit_named(Action action, const char* what);
+  // mutex_ held: what submit_named() does but the wake.
+  std::uint64_t queue_locked(Action action, const char* what);
   // mutex_ held: the snapshot shown again under a new generation, so the
   // windows drop what an edit left in their fields.
   void republish_locked();
@@ -560,7 +570,9 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // Outcomes a form waits for, until edit_outcome() read them (never
   // dropped for other edits, as done_ entries are).
   mutable std::map<std::uint64_t, std::string> watched_;
-  int bp_edits_pending_ = 0;  // breakpoint edits sent or queued, unanswered
+  // Breakpoint edits queued or sent, not answered yet: while there are any,
+  // the copy does not say what the core holds.
+  std::vector<Action> bp_pending_;
 };
 
 }  // namespace remote

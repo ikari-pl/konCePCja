@@ -62,9 +62,6 @@ bool has_path_traversal(const char* path) {
   return dbg::path_has_traversal(path);
 }
 
-// The line a window that lists a target's breakpoints or symbols draws when
-// the list shown is not the machine's (not read yet, a failed read, no
-// connection): `status` is the target's, null when the list is.
 // A form's add the target answers later (a remote core): true once it was
 // taken, so the form clears its fields; false while it waits, and after a
 // refusal (the text stays to correct). Locally the ticket is always 0.
@@ -76,6 +73,9 @@ bool form_add_taken(dbg::IDebugTarget& t, dbg::EditTicket& ticket) {
   return outcome == dbg::EditOutcome::kDone;
 }
 
+// The line a window that lists a target's breakpoints or symbols draws when
+// the list shown is not the machine's (not read yet, a failed read, no
+// connection): `status` is the target's, null when the list is.
 void render_list_status(const char* status) {
   if (status == nullptr) return;
   if (std::strncmp(status, "STALE", 5) == 0) {
@@ -3056,10 +3056,9 @@ void DevToolsUI::render_disasm_export() {
   ImGui::InputText("End##dex", dex_end_, sizeof(dex_end_),
                    ImGuiInputTextFlags_CharsHexadecimal);
   ImGui::SameLine();
+  // The labels come from the target's table (symbol_at()); when this window
+  // comes on the wire, show t_->symbols_status() here too.
   ImGui::Checkbox("Symbols", &dex_symbols_);
-  // The labels come from the target's table: say when it is not the
-  // machine's (a remote copy not read yet, or failing).
-  if (dex_symbols_) render_list_status(t_->symbols_status());
 
   // Data areas summary within selected range
   {

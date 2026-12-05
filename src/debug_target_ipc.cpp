@@ -46,12 +46,19 @@ std::optional<unsigned long> parse_core_number(const std::string& text) {
   return whole(text, 16);
 }
 
-// `text` in double quotes, a quote or backslash in it escaped with one.
+// `text` in double quotes: a quote or backslash in it escaped with one, a
+// line break as \n or \r, so a reply is always one line.
 std::string quoted(const std::string& text) {
   std::string out = "\"";
   for (char const c : text) {
-    if (c == '"' || c == '\\') out += '\\';
-    out += c;
+    if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else {
+      if (c == '"' || c == '\\') out += '\\';
+      out += c;
+    }
   }
   return out + "\"";
 }
@@ -303,16 +310,21 @@ std::string list_ipc(DebugTarget& target,
     }
     entry.len_or_mask = mask;
   }
-  // Refused here, as in the window, when the core already holds an entry of
-  // that name (an add would replace it): kReplaceOnAdd.
+  // Decided as in the window, from a fresh copy when one can be read; when
+  // the read fails, from the copy there is (refused if none was ever read,
+  // hedged with may-have-replaced=1 over a stale one): kReplaceOnAdd.
   std::shared_ptr<const DebugLists> lists;
-  if (!target.fetch_breakpoints(kIpcWaitMs, lists) || lists == nullptr) {
-    return "ERR 504 timeout no copy of the core's breakpoints\n";
-  }
+  target.fetch_breakpoints(kIpcWaitMs, lists);
   std::string error;
-  std::uint64_t const ticket = target.submit_bp_add_checked(entry, error);
+  bool may_have_replaced = false;
+  std::uint64_t const ticket = target.submit_bp_add_checked(
+      entry, error, /*watched=*/false, &may_have_replaced);
   if (ticket == 0) return "ERR 409 " + error + "\n";
-  return finish_action(target, ticket);
+  std::string const reply = finish_action(target, ticket);
+  // The window's note, for a script: the add went over a copy that may
+  // have shown an entry the core held at that name (or replaced one).
+  if (reply == "OK\n" && may_have_replaced) return "OK may-have-replaced=1\n";
+  return reply;
 }
 
 std::string step_reply(DebugTarget& target) {

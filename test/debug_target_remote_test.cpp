@@ -2343,7 +2343,8 @@ TEST_F(DebugTargetRemoteTest, AnOwnDeleteThenReAddIsSent) {
 }
 
 // B: a form's outcome is kept until it read it, however many other edits
-// are answered meanwhile (the form polls only while its header is open).
+// are answered meanwhile (nobody may look at the form for a while: its
+// window closed, DevTools hidden).
 TEST_F(DebugTargetRemoteTest, AFormsOutcomeOutlivesOtherEdits) {
   run_.paused = true;
   ASSERT_TRUE(start_session()) << session_.status().why;
@@ -2354,12 +2355,15 @@ TEST_F(DebugTargetRemoteTest, AFormsOutcomeOutlivesOtherEdits) {
   dbg::EditTicket ticket = 0;
   ASSERT_TRUE(target_->add_breakpoint_cond(0x4000, "?", 0, error, ticket));
   ASSERT_TRUE(soon([&] { return breakpoints_.adds.load() == 1; }));
-  // Seventy edits answered after it: more than done_ holds.
+  // Seventy edits nobody waits for (their answers stay in the shared
+  // queue, which holds 64), then the last one waited for.
+  std::uint64_t last = 0;
   for (int i = 0; i < 70; ++i) {
-    std::string e;
-    ASSERT_TRUE(target_->wait_action(
-        target_->submit_write(static_cast<word>(0x8000 + i), 1), kWaitMs, e));
+    last = target_->submit_write(static_cast<word>(0x8000 + i), 1);
   }
+  std::string e;
+  ASSERT_TRUE(target_->wait_action(last, kWaitMs, e));
+  EXPECT_EQ(writes_.mem_writes.load(), 70);
   EXPECT_EQ(target_->edit_outcome(ticket), dbg::EditOutcome::kRefused)
       << "a refused add read as accepted after other edits";
 }
@@ -2465,4 +2469,120 @@ TEST_F(DebugTargetRemoteTest, TheStateLineQuotesItsFreeText) {
   EXPECT_NE(state.find(" why=\"another client controls the core\"\n"),
             std::string::npos)
       << state;
+}
+
+// -----------------------------------------------
+// Review round 3 on #202 (beads-3sp.7)
+// -----------------------------------------------
+
+// 2, 5: the text IPC says when an add went over a copy that may have shown
+// an entry the core held there; not after an own delete of that name.
+TEST_F(DebugTargetRemoteTest, TheTextIpcSaysWhenAnAddMayHaveReplaced) {
+  breakpoints_.entries = {exec_entry(0x0038)};
+  kcpc::BpEntry wp;
+  wp.kind = static_cast<std::uint8_t>(kcpc::BpKind::kWatch);
+  wp.access = kcpc::kBpAccessRead;
+  wp.addr = 0xBE80;
+  wp.len_or_mask = 1;
+  breakpoints_.entries.push_back(wp);
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  auto ipc = [this](std::vector<std::string> args) {
+    return remote::debug_ipc(*target_, args);
+  };
+  ASSERT_TRUE(soon([&] { return bps_known(*target_); }));
+  EXPECT_EQ(ipc({"bp", "add", "0x4000"}), "OK\n") << "a clean add";
+  // Every read of the list fails from now on: the copy is STALE, and an
+  // add over what it shows goes, hedged.
+  bp_list_refuse_ = Status::kBusy;
+  kcpc::Cause none;
+  std::uint64_t generation = 0;
+  breakpoints_.changed(server_, none, generation);
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, false);
+    const char* st = target_->breakpoints_status();
+    return st != nullptr && std::string(st).rfind("STALE", 0) == 0;
+  }));
+  // The IPC's own fresh read fails (at once, not at its timeout), so the
+  // add is decided from the stale copy: sent, hedged.
+  auto const t0 = std::chrono::steady_clock::now();
+  EXPECT_EQ(ipc({"bp", "add", "0x38"}), "OK may-have-replaced=1\n");
+  EXPECT_EQ(ipc({"wp", "add", "0xBE80"}), "OK may-have-replaced=1\n");
+  EXPECT_EQ(ipc({"bp", "add", "0x6000"}), "OK\n")
+      << "nothing of that name in the copy: a plain OK";
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(7))
+      << "a failing read was waited for to its timeout";
+  bp_list_refuse_ = Status::kOk;
+}
+
+// 2: over a current copy the add is refused; the hedge needs the copy owed
+// a re-read, here by an edit of this frontend's held at the core.
+TEST_F(DebugTargetRemoteTest, AnAddBehindAPendingEditIsHedged) {
+  breakpoints_.entries = {exec_entry(0x0038)};
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(soon([&] { return bps_known(*target_); }));
+  ASSERT_TRUE(settle());
+  std::vector<std::string> notes;
+  target_->set_notify([&notes](const std::string& n) { notes.push_back(n); });
+  // An add elsewhere, held at the core: the copy is owed a re-read.
+  add_gate_.close();
+  target_->add_breakpoint(0x5000);
+  ASSERT_TRUE(soon([&] { return add_gate_.someone_waiting(); }));
+  std::string error;
+  bool hedged = false;
+  std::uint64_t const ticket =
+      target_->submit_bp_add_checked(exec_entry(0x0038), error, false, &hedged);
+  EXPECT_NE(ticket, 0u) << error;
+  EXPECT_TRUE(hedged);
+  add_gate_.open();
+  ASSERT_TRUE(target_->wait_action(ticket, kWaitMs, error));
+  target_->poll_step_outcome();
+  ASSERT_FALSE(notes.empty());
+  EXPECT_NE(notes.back().find("this replaced it"), std::string::npos)
+      << notes.back();
+}
+
+// 5: an own delete of that name pending, then an add: nothing to hedge.
+TEST_F(DebugTargetRemoteTest, AnAddAfterAnOwnDeleteOfThatNameSaysNothing) {
+  breakpoints_.entries = {exec_entry(0x0038)};
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(soon([&] { return bps_known(*target_); }));
+  ASSERT_TRUE(settle());
+  std::vector<std::string> notes;
+  target_->set_notify([&notes](const std::string& n) { notes.push_back(n); });
+  add_gate_.close();  // the add will sit at the core after the delete ran
+  target_->del_breakpoint(0x0038);
+  std::string error;
+  bool hedged = true;
+  std::uint64_t const ticket =
+      target_->submit_bp_add_checked(exec_entry(0x0038), error, false, &hedged);
+  EXPECT_NE(ticket, 0u) << error;
+  EXPECT_FALSE(hedged) << "an own delete of that name explains the copy";
+  add_gate_.open();
+  ASSERT_TRUE(target_->wait_action(ticket, kWaitMs, error));
+  ASSERT_TRUE(settle());
+  target_->poll_step_outcome();
+  for (const std::string& n : notes) {
+    EXPECT_EQ(n.find("this replaced it"), std::string::npos) << n;
+  }
+}
+
+// 4: when every read of the list has failed, the refusal says why.
+TEST_F(DebugTargetRemoteTest, AnAddRefusedForAnUnreadListSaysWhy) {
+  run_.paused = true;
+  bp_list_refuse_ = Status::kBusy;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, false);
+    const char* st = target_->breakpoints_status();
+    return st != nullptr && std::string(st).rfind("Cannot", 0) == 0;
+  }));
+  std::string error;
+  dbg::EditTicket ticket = 0;
+  EXPECT_FALSE(target_->add_breakpoint_cond(0x4000, "", 0, error, ticket));
+  EXPECT_NE(error.find("have not been read yet (BP_LIST: "), std::string::npos)
+      << error;
+  bp_list_refuse_ = Status::kOk;
 }

@@ -146,7 +146,7 @@ answers only this:
 | `remote focus lost` | The window loses the keyboard focus: the frontend lets go of the keys it holds (`KEY` ups), and only those. Answers as `remote keydown` |
 | `remote wait connected\|disconnected [ms]` | Waits for the link; `ERR 504 timeout <status>` |
 | `devtools [on\|off\|show\|hide] [name]` | As on a core. `show` of a window whose data is not on the wire (all but `registers`, `disassembly`, `memory_hex`, `stack`, `breakpoints`, `symbols`) is `ERR 409 not-on-the-wire` |
-| `remote dbg state` | `OK generation= regs=0\|1 step=0\|1 refreshes= breakpoint_stops= failures= age_ms= refresh_ms= requests= control=0\|1 list_reads= bp_generation= sym_generation= bp_list= sym_list= [last_error="..."] [list_error="..."] [why="..."]`: the DevTools cache. The free-text fields come last, in double quotes (a `"` or `\` in them escaped with a `\`), so the line splits on blanks outside quotes. `age_ms` since the last refresh landed (-1: none), `refresh_ms`/`requests` of the last refresh, `failures` in a row and the last one's reason, `why` this frontend may not step or edit; `list_reads` the copies of the core's breakpoint lists and symbol table read so far, `bp_generation`/`sym_generation` the core's generation of the newest copy of each; `bp_list`/`sym_list` the state of each copy, `ok`, `unread` (not read yet), `failed` (the last read failed: `list_error` says why) or `offline` |
+| `remote dbg state` | `OK generation= regs=0\|1 step=0\|1 refreshes= breakpoint_stops= failures= age_ms= refresh_ms= requests= control=0\|1 list_reads= bp_generation= sym_generation= bp_list= sym_list= [last_error="..."] [list_error="..."] [why="..."]`: the DevTools cache. The free-text fields come last, in double quotes (a `"` or `\` in them escaped with a `\`, a line break written `\n` or `\r`, so the reply is one line). To parse: the `key=value` pairs up to the first `last_error=`, `list_error=` or `why=` hold no blanks and split on blanks; each of those three is a quoted string, read up to its closing unescaped `"`. `age_ms` since the last refresh landed (-1: none), `refresh_ms`/`requests` of the last refresh, `failures` in a row and the last one's reason, `why` this frontend may not step or edit; `list_reads` the copies of the core's breakpoint lists and symbol table read so far, `bp_generation`/`sym_generation` the core's generation of the newest copy of each; `bp_list`/`sym_list` the state of each copy, `ok`, `unread` (not read yet), `failed` (the last read failed: `list_error` says why) or `offline` |
 | `remote dbg wanted` | `OK count=N <view>:<anchor><offset>+<len>=<0\|1> ...`: the ranges the open windows asked for last frame (`cpu`/`ram`; `abs`, `pc`, `sp`) and whether the newest refresh holds each |
 | `remote dbg live on\|off` | As if every open window had its Live box ticked (for measuring) |
 | `remote dbg regs` | A refresh of the cache the Registers window draws, as the core's `regs` prints it |
@@ -156,7 +156,7 @@ answers only this:
 | `remote dbg step [in\|over\|out]`, `remote dbg step to <addr>` | The step buttons' and Run to here's call, then waits for the step's `EVT_STOPPED`: `OK`, `ERR 409 busy` (a step under way), `ERR 409 <how it ended>` (refused, timed out, `another client controls the core`), `ERR 400 bad-args` (`to` without an address), `ERR 400 usage` (another mode) |
 | `remote dbg poke <addr> <byte>` | The Memory Hex byte edit (KCPC `MEM_WRITE`, space `CPU_RAM`), waited for: `OK`, `ERR 400 bad-args`, `ERR 409 <why>` |
 | `remote dbg bp list` | A fresh copy of the core's lists (KCPC `BP_LIST`), the one the Breakpoints window draws: `OK count=N generation=G edit=0\|1 <entry>\|<entry>...`, each entry `bp aaaa`, `wp aaaa len=N r\|w\|rw` or `io pppp mask=mmmm r\|w\|rw` (r: in, w: out), then `hits=H pass=P` and ` if <condition>` when it has one. `edit=0`: this frontend may not edit them (`remote dbg state` says why) |
-| `remote dbg bp add <addr> [if <expr>] [pass <N>]` | The Breakpoints window's Add BP (KCPC `BP_ADD`, an execution breakpoint), in the core's `bp add` grammar: `if` and `pass` in either order, in any case, the expression running to `pass` or the end; the core parses it. Waited for: `OK`, `ERR 400 usage`, `ERR 400 bad-args`, `ERR 409 <why>` (`Breakpoint: the core already has a breakpoint at &aaaa; delete it first ...` when its copy shows one there, `another client controls the core`, the core's message for a condition it cannot parse, `the core's probe has no comparator left ...` for `LIMIT_REACHED`) |
+| `remote dbg bp add <addr> [if <expr>] [pass <N>]` | The Breakpoints window's Add BP (KCPC `BP_ADD`, an execution breakpoint), in the core's `bp add` grammar: `if` and `pass` in either order, in any case, the expression running to `pass` or the end; the core parses it. Waited for: `OK`, `ERR 400 usage`, `ERR 400 bad-args`, `OK may-have-replaced=1` when it was sent over a copy owed a re-read (an edit of the frontend's not answered yet, a change the core announced, a read of the list failing) that shows an entry of that name: the core's `BP_ADD` replaced it if it still held it (the window says so in a toast); `ERR 409 <why>` (`Breakpoint: the core already has a breakpoint at &aaaa; delete it first ...` when its current copy shows one there, `Breakpoint: the core's breakpoints have not been read yet (<why>)` when no copy was ever read, `another client controls the core`, the core's message for a condition it cannot parse, `the core's probe has no comparator left ...` for `LIMIT_REACHED`) |
 | `remote dbg wp add <addr> [len] [r\|w\|rw] [if <expr>] [pass <N>]`, `remote dbg iobp add <port> [mask] [in\|out\|both] [if <expr>]` | Add WP and Add IOBP, in the core's `wp add` / `iobp add` grammar (length 1 and `rw`, mask `&FFFF` and `both` when left out; a port such as `BCXX` is port `&BC00` mask `&FF00`). Answers as `bp add` |
 | `remote dbg bp del <addr>`, `remote dbg wp del <addr>`, `remote dbg iobp del <port> [mask]` | A row's X (KCPC `BP_DEL`). Unlike the core's `wp del` / `iobp del`, which take a list index, these name the entry by address (an I/O one by port and mask, `&FFFF` when left out, or a `BCXX` port): all KCPC names one by, so every entry of that name goes. So `wp del 0` deletes the watchpoints at &0000, where the core's deletes its first watchpoint. Waited for: `OK`, `ERR 409 <why>` (`no such breakpoint`: nothing of that name, and nothing changed) |
 | `remote dbg bp clear [all]`, `remote dbg wp clear`, `remote dbg iobp clear` | The Clear buttons (KCPC `BP_CLEAR`): one list, as the core's `bp clear` etc.; `bp clear all` the three. Any other word after `clear` is `ERR 400 usage` |
@@ -169,7 +169,10 @@ answers only this:
 Every `remote dbg` command that waits for the core gives up after 8 s with
 `ERR 504 timeout`. Every `remote dbg` number is read as the core's text IPC
 reads one: `$`, `&` or `#` before hex digits; else `0x` hex, a leading `0`
-octal (`010` is 8) or decimal; else bare hex (`C004`, `beef`). There is no
+octal when every digit is octal (`010` is 8), or decimal; else bare hex
+(`C004`, `beef`, and `018` is &18, `09` is 9). One difference: after `$`,
+`&` or `#` the frontend refuses trailing characters (`$12zz`), where the
+core reads up to them. There is no
 `remote dbg wp list` or `iobp list`: `remote dbg bp list` lists the three.
 Where the core's grammar ignores a word, these commands refuse it
 (`ERR 400 bad-args`): an extra word after `bp add <addr>`, a `pass` with no
@@ -257,8 +260,10 @@ entry added and delete a watchpoint by its row. So in a frontend:
   breakpoints have not been read yet"): nothing tells it from a
   replacement. While the copy is owed a re-read (an edit of the frontend's
   not answered yet, a change the core announced, a read in flight or
-  failing) it decides nothing: the add is sent, and when that copy showed an
-  entry there the note says the add may have replaced it;
+  failing) it decides nothing: the add is sent, silently when that copy
+  shows nothing of that name, else with a note (and `remote dbg ... add`'s
+  `OK may-have-replaced=1`) that it may have replaced the entry; not when
+  the only thing owed is the frontend's own pending delete of that name;
 - otherwise an add over an entry the window shows at that name is refused,
   with a note that says to delete it first: the core's `BP_ADD` would
   replace it, condition, pass count and hits included (the Add form, quick

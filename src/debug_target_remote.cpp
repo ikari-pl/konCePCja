@@ -885,7 +885,7 @@ void DebugTarget::on_disconnected() {
       }
     }
     actions_.clear();
-    bp_edits_pending_ = 0;
+    bp_pending_.clear();
     if (step_running_.load(std::memory_order_acquire)) {
       finish_step_locked(0, "the connection to the core ended");
     }
@@ -1422,8 +1422,12 @@ void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
       ListState& l = lists_[static_cast<int>(list)];
       if (r.ok()) l.covered = std::max(l.covered, generation);
       list_dirty_locked(list);
-      if (list == ListKind::kBreakpoints && bp_edits_pending_ > 0) {
-        --bp_edits_pending_;
+      if (list == ListKind::kBreakpoints) {
+        bp_pending_.erase(std::remove_if(bp_pending_.begin(), bp_pending_.end(),
+                                         [&action](const Action& p) {
+                                           return p.ticket == action.ticket;
+                                         }),
+                          bp_pending_.end());
       }
       push_done_locked(action.ticket, error, action.watched);
       cv_.notify_all();
@@ -1560,6 +1564,8 @@ int DebugTarget::service_lists(kcpc::Client& client) {
           }
           // Shown on the window while the reads keep failing.
           l.error = why;
+          // A fetch waiting for this read hears it failed, now.
+          l.failed_at = std::max(l.failed_at, asked);
         } else {
           l.failures = 0;
           l.error.clear();
@@ -1627,24 +1633,28 @@ std::uint64_t DebugTarget::submit_regs(const kcpc::RegsSetRequest& request) {
   return submit(action);
 }
 
+std::uint64_t DebugTarget::queue_locked(Action action, const char* what) {
+  std::uint64_t const ticket = ++tickets_;
+  if (!connected_) {
+    push_done_locked(ticket, "not connected to the core", action.watched);
+    note_locked(std::string(what) + "not connected to the core");
+    cv_.notify_all();
+    return ticket;
+  }
+  action.ticket = ticket;
+  if (action.kind == ActionKind::kBpAdd || action.kind == ActionKind::kBpDel ||
+      action.kind == ActionKind::kBpClear) {
+    bp_pending_.push_back(action);  // the copy no longer says what is there
+  }
+  actions_.push_back(action);
+  return ticket;
+}
+
 std::uint64_t DebugTarget::submit_named(Action action, const char* what) {
   std::uint64_t ticket = 0;
   {
     std::scoped_lock const lock(mutex_);
-    ticket = ++tickets_;
-    if (!connected_) {
-      push_done_locked(ticket, "not connected to the core", action.watched);
-      note_locked(std::string(what) + "not connected to the core");
-      cv_.notify_all();
-      return ticket;
-    }
-    action.ticket = ticket;
-    if (action.kind == ActionKind::kBpAdd ||
-        action.kind == ActionKind::kBpDel ||
-        action.kind == ActionKind::kBpClear) {
-      ++bp_edits_pending_;  // the copy no longer says what the core holds
-    }
-    actions_.push_back(action);
+    ticket = queue_locked(std::move(action), what);
   }
   session_.wake();
   return ticket;
@@ -1659,52 +1669,82 @@ std::uint64_t DebugTarget::submit_bp_add(const kcpc::BpEntry& entry) {
 
 std::uint64_t DebugTarget::submit_bp_add_checked(const kcpc::BpEntry& entry,
                                                  std::string& error,
-                                                 bool watched) {
+                                                 bool watched,
+                                                 bool* may_have_replaced) {
   error.clear();
+  if (may_have_replaced != nullptr) *may_have_replaced = false;
   Action action;
   action.kind = ActionKind::kBpAdd;
   action.bp = entry;
   action.watched = watched;
   std::string const what = kind_word(entry.kind);
   std::string const where = name_text(entry);
+  std::uint64_t ticket = 0;
   {
-    // Decided from the newest copy, and from what is known about it.
+    // Decided from the newest copy, and queued under the same lock: a second
+    // add of that name (the window and the text IPC at once) sees the first
+    // as a pending edit, never the copy from before it.
     std::scoped_lock const lock(mutex_);
+    const ListState& l = lists_[static_cast<int>(ListKind::kBreakpoints)];
     bool const known = published_bps_ != nullptr && published_bps_->known;
     if (connected_ && !known) {
       // Nothing to tell an add from a replacement by: never send blind.
       error = "Breakpoint: the core's breakpoints have not been read yet";
+      if (!l.error.empty()) error += " (" + l.error + ")";
       return 0;
     }
     if (connected_) {
-      const ListState& l = lists_[static_cast<int>(ListKind::kBreakpoints)];
       // Owed a re-read: an edit of this frontend's not answered yet, a
       // change the core announced, a read in flight or failing. The copy
       // may show what is gone (re-adding one just deleted) or miss what is
-      // there, so it neither refuses nor stays silent: the add goes, and
-      // the note says it may have replaced one.
-      bool const stale = bp_edits_pending_ > 0 || l.answered < l.dirty ||
-                         l.in_flight || !l.error.empty();
+      // there, so it never refuses: the add goes, silently when the copy
+      // shows nothing of that name, else with a note that it may have
+      // replaced it (and the text IPC's `may-have-replaced=1`).
+      bool const core_side =
+          l.answered < l.dirty || l.in_flight || !l.error.empty();
+      bool const stale = core_side || !bp_pending_.empty();
       int const there = debug_bp_same_name(*published_bps_, entry);
-      if (stale) {
-        if (there > 0) {
+      if (stale && there > 0) {
+        // Only this frontend's own edits stand between the copy and the
+        // core, and one of them removes that name: the add replaces
+        // nothing, say nothing.
+        bool const own_removal =
+            !core_side && std::any_of(bp_pending_.begin(), bp_pending_.end(),
+                                      [&entry](const Action& p) {
+                                        if (p.kind == ActionKind::kBpClear) {
+                                          return p.value == kcpc::kBpKindAll ||
+                                                 p.value == entry.kind;
+                                        }
+                                        if (p.kind != ActionKind::kBpDel)
+                                          return false;
+                                        kcpc::BpEntry name;
+                                        name.kind = p.bp_del.kind;
+                                        name.addr = p.bp_del.addr;
+                                        name.len_or_mask = p.bp_del.len_or_mask;
+                                        return same_name(name, entry);
+                                      });
+        if (!own_removal) {
           action.done_note =
-              "Breakpoint: sent while the core's list was "
-              "being read again: if it still held a " +
+              "Breakpoint: sent while the core's list was being read "
+              "again: if it still held a " +
               what + " at " + where + ", this replaced it";
+          if (may_have_replaced != nullptr) *may_have_replaced = true;
         }
-      } else if (there > 0 && !kReplaceOnAdd) {
+      } else if (!stale && there > 0 && !kReplaceOnAdd) {
         error = "Breakpoint: the core already has a " + what + " at " + where +
                 "; delete it first (an add replaces it, condition, pass "
                 "count and hits included)";
         return 0;
-      } else if (there > 0) {
+      } else if (!stale && there > 0) {
         action.done_note = "Breakpoint: replaced the " + what + " at " + where +
                            " (the core keeps one per address)";
+        if (may_have_replaced != nullptr) *may_have_replaced = true;
       }
     }
+    ticket = queue_locked(std::move(action), "Breakpoint: ");
   }
-  return submit_named(action, "Breakpoint: ");
+  session_.wake();
+  return ticket;
 }
 
 std::uint64_t DebugTarget::submit_bp_del(const kcpc::BpDelRequest& request,
@@ -1792,7 +1832,10 @@ bool DebugTarget::fetch_breakpoints(int timeout_ms,
   lock.lock();
   bool const answered =
       cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                   [&] { return !connected_ || l.answered >= mine; }) &&
+                   [&] {
+                     return !connected_ || l.answered >= mine ||
+                            l.failed_at >= mine;
+                   }) &&
       l.answered >= mine;
   --l.waiters;
   out = published_bps_;
@@ -1811,7 +1854,10 @@ bool DebugTarget::fetch_symbols(int timeout_ms,
   lock.lock();
   bool const answered =
       cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                   [&] { return !connected_ || l.answered >= mine; }) &&
+                   [&] {
+                     return !connected_ || l.answered >= mine ||
+                            l.failed_at >= mine;
+                   }) &&
       l.answered >= mine;
   --l.waiters;
   out = published_syms_;
