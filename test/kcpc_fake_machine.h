@@ -243,6 +243,15 @@ struct FakeBreakpoints {
         message = refusal;
         return refuse.load();
       }
+      // Put, as the core's z80_bp_put(): the entry of that name (kind and
+      // address; an I/O one by its mask too) is replaced.
+      auto const same = [&entry](const kcpc::BpEntry& e) {
+        return e.kind == entry.kind && e.addr == entry.addr &&
+               (entry.kind != static_cast<std::uint8_t>(kcpc::BpKind::kIo) ||
+                e.len_or_mask == entry.len_or_mask);
+      };
+      entries.erase(std::remove_if(entries.begin(), entries.end(), same),
+                    entries.end());
       entries.push_back(entry);
       changed(server, cause, out);
       return Status::kOk;
@@ -256,14 +265,16 @@ struct FakeBreakpoints {
       if (refuse != Status::kOk) return refuse.load();
       // The entry of that name goes, as on the core (an I/O entry is named
       // by its mask too).
-      for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->kind == del.kind && it->addr == del.addr &&
-            (del.kind != static_cast<std::uint8_t>(kcpc::BpKind::kIo) ||
-             it->len_or_mask == del.len_or_mask)) {
-          entries.erase(it);
-          break;
-        }
-      }
+      // Every entry of that name goes, as on the core.
+      entries.erase(
+          std::remove_if(entries.begin(), entries.end(),
+                         [&del](const kcpc::BpEntry& e) {
+                           return e.kind == del.kind && e.addr == del.addr &&
+                                  (del.kind != static_cast<std::uint8_t>(
+                                                   kcpc::BpKind::kIo) ||
+                                   e.len_or_mask == del.len_or_mask);
+                         }),
+          entries.end());
       changed(server, cause, out);
       return Status::kOk;
     };
@@ -272,7 +283,15 @@ struct FakeBreakpoints {
       clears.fetch_add(1);
       last_cause = cause;
       last_clear_kind = kind;
-      entries.clear();
+      if (kind == kcpc::kBpKindAll) {
+        entries.clear();
+      } else {
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [kind](const kcpc::BpEntry& e) {
+                                       return e.kind == kind;
+                                     }),
+                      entries.end());
+      }
       changed(server, cause, out);
       return Status::kOk;
     };
@@ -281,6 +300,7 @@ struct FakeBreakpoints {
   void changed(kcpc::Server& server, const kcpc::Cause& cause,
                std::uint64_t& out) {
     out = ++generation;
+    if (!post_events) return;  // the test posts the event itself
     kcpc::Event e;
     e.opcode = Opcode::kEvtBreakpointsChanged;
     e.generation = out;
@@ -291,6 +311,7 @@ struct FakeBreakpoints {
 
   std::atomic<Status> refuse{Status::kOk};
   std::string refusal;
+  std::atomic<bool> post_events{true};
   std::atomic<int> lists{0};
   std::atomic<int> adds{0};
   std::atomic<int> dels{0};
@@ -455,6 +476,7 @@ struct FakeDevtools {
                                 const kcpc::Symbol& symbol,
                                 std::uint64_t& generation) {
       std::scoped_lock const lock(mutex);
+      if (sym_refuse != Status::kOk) return sym_refuse;
       symbols.push_back(symbol);
       generation = changed(server, cause);
       return Status::kOk;
@@ -529,8 +551,9 @@ struct FakeDevtools {
   kcpc::ChipState chips;
   std::uint64_t sym_generation = 10;
   std::vector<kcpc::Symbol> symbols;
-  std::string last_load_path;  // SYM_LOAD's
-  int sym_lists = 0;           // SYM_LISTs answered
+  std::string last_load_path;       // SYM_LOAD's
+  int sym_lists = 0;                // SYM_LISTs answered
+  Status sym_refuse = Status::kOk;  // SYM_ADD answers this when not kOk
   std::vector<std::uint8_t> media_asked;
   // FB_INFO: whether the frame ring runs, and its latest frame.
   std::atomic<bool> fb_ring{true};

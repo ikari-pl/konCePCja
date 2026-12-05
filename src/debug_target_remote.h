@@ -124,6 +124,11 @@ struct DebugLists {
 void debug_lists_from(const std::vector<kcpc::BpEntry>& entries,
                       DebugLists& out);
 
+// How many entries of `lists` the core names as `entry` (kind and address;
+// an I/O entry by port and mask too): what a BP_ADD of it replaces and a
+// BP_DEL of it removes.
+int debug_bp_same_name(const DebugLists& lists, const kcpc::BpEntry& entry);
+
 // A copy of the core's symbol table.
 struct DebugSymbols {
   std::uint64_t generation = 0;  // as DebugLists::generation
@@ -132,6 +137,9 @@ struct DebugSymbols {
   std::map<word, std::string> by_addr;
   std::map<std::string, word> by_name;
 };
+
+// Writes `symbols` to a .sym file; false when it could not be written.
+bool debug_save_symbols(const DebugSymbols& symbols, const std::string& path);
 
 // The register-set request an edit of `base` into `edited` makes: the mask
 // of every field that differs (the Registers window's commit).
@@ -196,6 +204,11 @@ struct DebugState {
   std::uint64_t list_reads = 0;
   std::uint64_t bp_generation = 0;
   std::uint64_t sym_generation = 0;
+  // Each copy: ok, offline (not connected), unread (not read yet) or
+  // failed (the last read failed: list_error says why).
+  std::string bp_list = "unread";
+  std::string sym_list = "unread";
+  std::string list_error;
 };
 
 class DebugTarget final : public dbg::IDebugTarget, public SessionService {
@@ -241,24 +254,28 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   void del_breakpoint(word addr) override;
   // Always true: the core parses the condition, and says so if it cannot.
   bool add_breakpoint_cond(word addr, const std::string& condition, int pass,
-                           std::string& error) override;
+                           std::string& error,
+                           dbg::EditTicket& ticket) override;
   void add_watchpoint(word addr, word len, WatchpointType type) override;
   void del_watchpoint(int index, const WatchpointSnapshot& entry) override;
   void add_io_breakpoint(word port, word mask, IOBreakpointDir dir) override;
   void del_io_breakpoint(int index, const IOBreakpointSnapshot& entry) override;
   void clear_breakpoints(dbg::BpList list) override;
+  const char* breakpoints_status() const override;
+  dbg::EditOutcome edit_outcome(dbg::EditTicket ticket) const override;
   std::uint64_t symbol_generation() const override;
   std::string symbol_at(word addr) const override;
   bool symbol_address(const std::string& name, word& addr) const override;
   std::vector<std::pair<word, std::string>> symbols(
       const std::string& filter) const override;
-  void add_symbol(word addr, const std::string& name) override;
+  dbg::EditTicket add_symbol(word addr, const std::string& name) override;
   void del_symbol(const std::string& name) override;
   // SYM_LOAD of the path made absolute here: the core's working directory
   // is not this process's.
   void load_symbols(const std::string& path) override;
   // Writes the copy of the core's table this frontend shows.
   bool save_symbols(const std::string& path) override;
+  const char* symbols_status() const override;
   bool stopped() const override;
   bool step_running() const override;
   void poll_step_outcome() override;
@@ -296,7 +313,14 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // The breakpoint and symbol edits the windows send (beads-3sp.7); each
   // returns its ticket for wait_action().
   std::uint64_t submit_bp_add(const kcpc::BpEntry& entry);
-  std::uint64_t submit_bp_del(const kcpc::BpDelRequest& request);
+  // An add as the windows send it: 0, with `error`, when `lists` (the copy
+  // the caller shows) already holds an entry of that name (kReplaceOnAdd).
+  std::uint64_t submit_bp_add_checked(const kcpc::BpEntry& entry,
+                                      const DebugLists* lists,
+                                      std::string& error);
+  // With `lists`, a delete that removes more than one entry says so.
+  std::uint64_t submit_bp_del(const kcpc::BpDelRequest& request,
+                              const DebugLists* lists = nullptr);
   std::uint64_t submit_bp_clear(std::uint8_t kind);
   std::uint64_t submit_sym_add(word addr, const std::string& name);
   std::uint64_t submit_sym_del(const std::string& name);
@@ -358,7 +382,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
     byte value = 0;  // MEM_WRITE's byte; BP_CLEAR's kind
     kcpc::BpEntry bp;
     kcpc::BpDelRequest bp_del;
-    std::string text;  // a symbol's name, a file's path
+    std::string text;       // a symbol's name, a file's path
+    std::string done_note;  // for the user once the core took it
   };
   // One of the two lists copied from the core (beads-3sp.7).
   enum class ListKind : std::uint8_t { kBreakpoints = 0, kSymbols = 1 };
@@ -373,6 +398,16 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
     Clock::time_point used;         // last drawn by a window
     Clock::time_point retry_after;  // after a read that failed
     int failures = 0;
+    std::string error;  // why the last read failed; empty once one worked
+    // The core generation the copy, or the read this frontend's own edit
+    // asked for, covers: an event of no newer generation costs no read.
+    std::uint64_t covered = 0;
+  };
+  // The render thread's view of one list's state.
+  struct ListView {
+    int state = -1;  // ListViewState, -1: not looked at yet
+    std::string error;
+    std::string text;  // what *_status() returns; empty: null
   };
   struct Done {
     std::uint64_t ticket = 0;
@@ -421,6 +456,16 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   int advance_refresh(kcpc::Client& client);
   void refresh_failed_locked(const std::string& why, Clock::time_point now);
   void publish_empty();
+  // mutex_ held: an edit answered (or refused before it was sent).
+  void push_done_locked(std::uint64_t ticket, const std::string& error);
+  // An add from a window: refused (0), with the reason in `error`, when the
+  // copy shows that name.
+  dbg::EditTicket add_from_window(const kcpc::BpEntry& entry,
+                                  std::string& error);
+  // The same, the reason of a refusal a note for the user.
+  void add_or_note(const kcpc::BpEntry& entry);
+  // mutex_ held: the render thread's line for list `k` (begin_frame()).
+  void view_list_locked(int k, bool connected, bool known, ListView& view);
   // mutex_ held: the list may have changed on the core.
   void list_dirty_locked(ListKind kind);
   // Sends BP_LIST / SYM_LIST for the lists due; returns how long until one
@@ -451,6 +496,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // Whether a window read the lists this frame (the accessors are const).
   mutable bool frame_bps_used_ = false;
   mutable bool frame_syms_used_ = false;
+  ListView frame_list_views_[2];
 
   std::atomic<bool> step_running_{false};
   std::atomic<std::uint64_t> breakpoint_stops_{0};
@@ -501,6 +547,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   std::uint64_t list_generation_ = 0;  // the copies' own counter
   std::uint64_t epoch_ = 0;            // moves with every (dis)connection
   std::uint64_t list_reads_ = 0;
+  std::uint64_t answered_upto_ = 0;  // the newest ticket answered
 };
 
 }  // namespace remote

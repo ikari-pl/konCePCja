@@ -94,6 +94,9 @@ class DevToolsUI {
 
   // Mark symbol table cache as stale — safe to call from any thread.
   void symtable_mark_dirty() { symtable_dirty_ = true; }
+  // What the Add BP and Add symbol forms hold (read-only, for the tests).
+  const char* bp_form_addr() const { return bp_addr_; }
+  const char* sym_form_name() const { return sym_name_; }
   // Disc Tools' cached Files listing (read-only, for the render tests).
   size_t disc_tools_listed_file_count() const { return dt_file_cache_.size(); }
   // How many times that listing has been rebuilt (read-only, for the render
@@ -218,6 +221,10 @@ class DevToolsUI {
   std::vector<std::pair<word, std::string>> symtable_cached_;
   // The target's symbol_generation() the cache was built at.
   std::uint64_t symtable_generation_ = UINT64_MAX;
+  // A remote add the Add BP / Add symbol form sent and the core has not
+  // answered yet: its fields stay until it took it (0: none).
+  std::uint64_t bp_add_ticket_ = 0;
+  std::uint64_t sym_add_ticket_ = 0;
   std::atomic<bool> symtable_dirty_{
       true};  // set from any thread, drained in render
 

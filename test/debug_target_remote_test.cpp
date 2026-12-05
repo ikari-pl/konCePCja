@@ -108,6 +108,7 @@ class DebugTargetRemoteTest : public ::testing::Test {
 
   void TearDown() override {
     gate_.open();
+    list_gate_.open();
     session_.stop();
     server_.stop();
   }
@@ -128,6 +129,23 @@ class DebugTargetRemoteTest : public ::testing::Test {
     devtools_.attach(c, server_);
     input_.attach(c);
     breakpoints_.attach(c, server_);  // CAP_BREAKPOINTS: step over, out, to
+    // BP_LIST waits at its own gate when the test closes it, and answers a
+    // refusal when the test sets one; SYM_LIST may be refused too.
+    auto bp_list = c.bp_list;
+    c.bp_list = [this, bp_list](std::uint64_t& generation,
+                                std::vector<kcpc::BpEntry>& out) {
+      list_gate_.pass();
+      Status const refuse = bp_list_refuse_.load();
+      if (refuse != Status::kOk) return refuse;
+      return bp_list(generation, out);
+    };
+    auto sym_list = c.sym_list;
+    c.sym_list = [this, sym_list](std::uint64_t& generation,
+                                  std::vector<kcpc::Symbol>& out) {
+      Status const refuse = sym_list_refuse_.load();
+      if (refuse != Status::kOk) return refuse;
+      return sym_list(generation, out);
+    };
     // REGS_GET waits at the gate when the test closes it: a core that is
     // slow to answer.
     auto regs_get = c.regs_get;
@@ -258,6 +276,9 @@ class DebugTargetRemoteTest : public ::testing::Test {
   kcpc_fake::FakeInput input_;
   kcpc_fake::FakeBreakpoints breakpoints_;
   Gate gate_;
+  Gate list_gate_;
+  std::atomic<Status> bp_list_refuse_{Status::kOk};
+  std::atomic<Status> sym_list_refuse_{Status::kOk};
   std::atomic<int> regs_gets_{0};
   std::atomic<int> pc_override_{-1};
   std::atomic<int> paced_ms_{0};
@@ -1340,8 +1361,33 @@ TEST(DebugListsFrom, EveryKindLandsInItsListWithItsFields) {
   EXPECT_EQ(lists.entries.size(), 4u) << "the raw entries are kept";
 }
 
+namespace {
+
+// Draws list windows for `ms` of wall time, a frame every 5 ms: long enough
+// for any timer of the target's (the timings below) to have fired many times.
+void list_frames_for(remote::DebugTarget& t, int ms) {
+  auto const until =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  while (std::chrono::steady_clock::now() < until) {
+    list_frame(t, true, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+// Short timers: a paused poll every 50 ms, a running one every 20 ms. The
+// lists must ride none of them.
+remote::DebugTiming fast_poll_timing() {
+  remote::DebugTiming t;
+  t.paused_ms = 50;
+  t.running_ms = 20;
+  return t;
+}
+
+}  // namespace
+
 // The lists are read only while a window shows them, and not again until
-// something says they changed: no poll.
+// something says they changed: no poll, paused or running, however short
+// the memory refresh's timers are.
 TEST_F(DebugTargetRemoteTest, TheListsAreReadOnlyWhileAWindowShowsThem) {
   breakpoints_.entries = {exec_entry(0x0038)};
   {
@@ -1349,7 +1395,7 @@ TEST_F(DebugTargetRemoteTest, TheListsAreReadOnlyWhileAWindowShowsThem) {
     devtools_.symbols = {{0x4000, "screen_base"}};
   }
   run_.paused = true;
-  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(start_session(fast_poll_timing())) << session_.status().why;
   for (int i = 0; i < 5; ++i) list_frame(*target_, false, false);
   ASSERT_TRUE(settle());
   EXPECT_EQ(breakpoints_.lists.load(), 0) << "no window shows breakpoints";
@@ -1374,8 +1420,40 @@ TEST_F(DebugTargetRemoteTest, TheListsAreReadOnlyWhileAWindowShowsThem) {
     std::scoped_lock const lock(devtools_.mutex);
     sym_lists = devtools_.sym_lists;
   }
-  // Frames go on, nothing changes on the core: nothing is read again.
-  for (int i = 0; i < 20; ++i) list_frame(*target_, true, true);
+  // Frames go on for eight paused polls' worth, nothing changes on the
+  // core: nothing is read again.
+  list_frames_for(*target_, 400);
+  ASSERT_TRUE(settle());
+  EXPECT_EQ(breakpoints_.lists.load(), lists) << "the breakpoints were polled";
+  std::scoped_lock const lock(devtools_.mutex);
+  EXPECT_EQ(devtools_.sym_lists, sym_lists) << "the symbols were polled";
+}
+
+TEST_F(DebugTargetRemoteTest, TheListsOfARunningCoreAreNotPolledEither) {
+  breakpoints_.entries = {exec_entry(0x0038)};
+  run_.paused = false;
+  ASSERT_TRUE(start_session(fast_poll_timing())) << session_.status().why;
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, true);
+    return exec_breakpoints(*target_).size() == 1;
+  }));
+  ASSERT_TRUE(settle());
+  int const lists = breakpoints_.lists.load();
+  int sym_lists = 0;
+  {
+    std::scoped_lock const lock(devtools_.mutex);
+    sym_lists = devtools_.sym_lists;
+  }
+  // Twenty running refreshes' worth, a memory range shown too, so the
+  // refresh timer runs.
+  auto const until =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+  while (std::chrono::steady_clock::now() < until) {
+    list_frame(*target_, true, true);
+    target_->want({dbg::View::kCpu, dbg::Anchor::kPc, 0, 4, false});
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_GT(target_->refreshes(), 3u) << "the running refresh never ran";
   ASSERT_TRUE(settle());
   EXPECT_EQ(breakpoints_.lists.load(), lists) << "the breakpoints were polled";
   std::scoped_lock const lock(devtools_.mutex);
@@ -1466,8 +1544,10 @@ TEST_F(DebugTargetRemoteTest, BreakpointEditsAreThisClientsRequests) {
   })) << "the copy never showed the breakpoint this frontend added";
 
   std::string error = "?";
-  EXPECT_TRUE(target_->add_breakpoint_cond(0x2000, "a = 1", 3, error));
+  dbg::EditTicket ticket = 0;
+  EXPECT_TRUE(target_->add_breakpoint_cond(0x2000, "a = 1", 3, error, ticket));
   EXPECT_EQ(error, "");
+  EXPECT_NE(ticket, 0u);
   ASSERT_TRUE(wait_adds(2));
   EXPECT_EQ(breakpoints_.last_entry.addr, 0x2000);
   EXPECT_EQ(breakpoints_.last_entry.condition, "a = 1");
@@ -1708,7 +1788,7 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcListsAndEditsTheLists) {
     return remote::debug_ipc(*target_, args);
   };
   EXPECT_EQ(ipc({"bp", "list"}),
-            "OK count=1 generation=40 bp 0038 hits=4 pass=0 if a = 1\n");
+            "OK count=1 generation=40 edit=1 bp 0038 hits=4 pass=0 if a = 1\n");
   EXPECT_EQ(ipc({"bp", "add", "0x1234", "pass", "2", "if", "b", "=", "3"}),
             "OK\n");
   EXPECT_EQ(breakpoints_.last_entry.addr, 0x1234);
@@ -1719,7 +1799,10 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcListsAndEditsTheLists) {
       << listed;
   EXPECT_EQ(ipc({"bp", "del", "&1234"}), "OK\n");
   EXPECT_EQ(breakpoints_.last_del.addr, 0x1234);
-  EXPECT_EQ(ipc({"bp", "clear"}), "OK\n");
+  EXPECT_EQ(ipc({"bp", "clear"}), "OK\n");  // as the core's: exec only
+  EXPECT_EQ(breakpoints_.last_clear_kind,
+            static_cast<std::uint8_t>(kcpc::BpKind::kExec));
+  EXPECT_EQ(ipc({"bp", "clear", "all"}), "OK\n");
   EXPECT_EQ(breakpoints_.last_clear_kind, kcpc::kBpKindAll);
   EXPECT_EQ(ipc({"bp", "add", "0x10000"}).rfind("ERR 400 usage", 0), 0u);
   EXPECT_EQ(ipc({"bp", "add", "1", "sideways"}).rfind("ERR 400 bad-args", 0),
@@ -1734,9 +1817,9 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcListsAndEditsTheLists) {
   EXPECT_EQ(ipc({"sym", "lookup", "0x4001"}), "ERR 404 no-symbol\n");
   EXPECT_EQ(ipc({"sym", "add", "0x8000", "entry"}), "OK\n");
   EXPECT_EQ(ipc({"sym", "list"}),
-            "OK count=2 generation=11 4000 screen_base|8000 entry\n");
+            "OK count=2 generation=11 edit=1 4000 screen_base|8000 entry\n");
   EXPECT_EQ(ipc({"sym", "list", "ent"}),
-            "OK count=1 generation=11 8000 entry\n");
+            "OK count=1 generation=11 edit=1 8000 entry\n");
   // The Disassembly's labels, from the same copy.
   std::string const dis = ipc({"disasm", "0x8000", "2", "labels"});
   EXPECT_EQ(dis.rfind("OK 8000 entry: ", 0), 0u) << dis;
@@ -1746,4 +1829,391 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcListsAndEditsTheLists) {
   EXPECT_EQ(ipc({"sym", "lookup", "rom_entry"}), "OK C000\n");
   std::string const state = ipc({"state"});
   EXPECT_NE(state.find(" sym_generation=13"), std::string::npos) << state;
+}
+
+// -----------------------------------------------
+// Review round 1 on #202 (beads-3sp.7)
+// -----------------------------------------------
+
+namespace {
+
+// Hovers the item `label` of window `window` (moving the mouse over it in
+// steps), then clicks it. False when no position hovers it.
+bool click_item(koncpc_test::HeadlessImGui& gui, DevToolsUI& dt,
+                const char* window, const char* label) {
+  auto const render = [&dt] { dt.render(); };
+  gui.settled_frames(render);
+  ImGuiWindow* win = ImGui::FindWindowByName(window);
+  if (win == nullptr) return false;
+  ImGuiID const id = ImHashStr(label, 0, win->ID);
+  for (float y = win->Pos.y + 2.0f; y < win->Pos.y + win->Size.y; y += 4.0f) {
+    for (float x = win->Pos.x + 2.0f; x < win->Pos.x + win->Size.x; x += 6.0f) {
+      ImGui::GetIO().AddMousePosEvent(x, y);
+      gui.frame(render);
+      if (ImGui::GetCurrentContext()->HoveredId != id) continue;
+      ImGui::GetIO().AddMouseButtonEvent(0, true);
+      gui.frame(render);
+      ImGui::GetIO().AddMouseButtonEvent(0, false);
+      gui.frame(render);
+      return true;
+    }
+  }
+  return false;
+}
+
+void type_text(koncpc_test::HeadlessImGui& gui, DevToolsUI& dt,
+               const char* text) {
+  for (const char* c = text; *c != '\0'; ++c) {
+    ImGui::GetIO().AddInputCharacter(static_cast<unsigned>(*c));
+  }
+  gui.frame([&dt] { dt.render(); });
+}
+
+constexpr const char* kBpWindow = "Breakpoints & Watchpoints & IO###BPWindow";
+
+}  // namespace
+
+// Item 1: the Add BP and Add symbol forms keep what was typed until the core
+// took the edit: a refusal leaves the text to correct, a success clears it.
+TEST_F(DebugTargetRemoteTest, TheAddFormsKeepTheirTextUntilTheCoreTookIt) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  koncpc_test::HeadlessImGui gui;
+  DevToolsUI dt;
+  dt.set_debug_target(target_.get());
+  dt.toggle_window("breakpoints");
+  auto const render = [&dt] { dt.render(); };
+  ASSERT_TRUE(soon([&] {
+    gui.frame(render);
+    std::shared_ptr<const remote::DebugLists> const l =
+        target_->breakpoint_list();
+    return l != nullptr && l->known;
+  }));
+  ASSERT_TRUE(click_item(gui, dt, kBpWindow, "Addr##bp"));
+  type_text(gui, dt, "1234");
+  ASSERT_STREQ(dt.bp_form_addr(), "1234");
+  // The core refuses it (a condition it cannot parse, say).
+  breakpoints_.refuse = Status::kBadPayload;
+  breakpoints_.refusal = "bad condition";
+  ASSERT_TRUE(click_item(gui, dt, kBpWindow, "Add BP"));
+  ASSERT_TRUE(soon([&] { return breakpoints_.adds.load() == 1; }));
+  ASSERT_TRUE(settle());
+  for (int i = 0; i < 5; ++i) gui.frame(render);
+  EXPECT_STREQ(dt.bp_form_addr(), "1234")
+      << "a refused add cleared what was typed";
+  // Taken: the text goes.
+  breakpoints_.refuse = Status::kOk;
+  ASSERT_TRUE(click_item(gui, dt, kBpWindow, "Add BP"));
+  ASSERT_TRUE(soon([&] {
+    gui.frame(render);
+    return dt.bp_form_addr()[0] == '\0';
+  })) << "an add the core took left the text";
+  EXPECT_EQ(breakpoints_.adds.load(), 2);
+  EXPECT_EQ(breakpoints_.last_entry.addr, 0x1234);
+
+  // The Symbols window's Add, refused, keeps the name.
+  dt.toggle_window("breakpoints");
+  dt.toggle_window("symbols");
+  {
+    std::scoped_lock const lock(devtools_.mutex);
+    devtools_.sym_refuse = Status::kNotController;
+  }
+  const char* const sym_window = "Symbols (0)###SymbolTable";
+  ASSERT_TRUE(click_item(gui, dt, sym_window, "Addr##addsym"));
+  type_text(gui, dt, "8000");
+  ASSERT_TRUE(click_item(gui, dt, sym_window, "Name##addsym"));
+  type_text(gui, dt, "entry");
+  ASSERT_STREQ(dt.sym_form_name(), "entry");
+  ASSERT_TRUE(click_item(gui, dt, sym_window, "Add##addsym"));
+  ASSERT_TRUE(settle());
+  for (int i = 0; i < 5; ++i) gui.frame(render);
+  EXPECT_STREQ(dt.sym_form_name(), "entry")
+      << "a refused symbol add cleared the name";
+}
+
+// Item 2: an add over an entry the core holds at that name is refused in the
+// frontend (the core's BP_ADD would replace it, condition and hits lost).
+TEST_F(DebugTargetRemoteTest, AnAddOverAnEntryOfThatNameIsRefused) {
+  breakpoints_.entries = {exec_entry(0x0038)};
+  breakpoints_.entries[0].condition = "a = 1";
+  breakpoints_.entries[0].pass_count = 3;
+  kcpc::BpEntry wp;
+  wp.kind = static_cast<std::uint8_t>(kcpc::BpKind::kWatch);
+  wp.access = kcpc::kBpAccessWrite;
+  wp.addr = 0xBE80;
+  wp.len_or_mask = 2;
+  kcpc::BpEntry io;
+  io.kind = static_cast<std::uint8_t>(kcpc::BpKind::kIo);
+  io.access = kcpc::kBpAccessWrite;
+  io.addr = 0x7F00;
+  io.len_or_mask = 0xFF00;
+  breakpoints_.entries.push_back(wp);
+  breakpoints_.entries.push_back(io);
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  std::vector<std::string> notes;
+  target_->set_notify([&notes](const std::string& n) { notes.push_back(n); });
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, false);
+    return exec_breakpoints(*target_).size() == 1;
+  }));
+  std::string error;
+  dbg::EditTicket ticket = 1;
+  EXPECT_FALSE(target_->add_breakpoint_cond(0x0038, "", 0, error, ticket));
+  EXPECT_EQ(ticket, 0u);
+  EXPECT_NE(error.find("delete it first"), std::string::npos) << error;
+  target_->add_breakpoint(0x0038);  // quick add, the gutter
+  target_->add_watchpoint(0xBE80, 1, READ);
+  target_->add_io_breakpoint(0x7F00, 0xFF00, IO_IN);
+  target_->poll_step_outcome();
+  ASSERT_EQ(notes.size(), 3u);
+  EXPECT_NE(notes[1].find("watchpoint at &BE80"), std::string::npos)
+      << notes[1];
+  // Another mask is another I/O entry: sent.
+  target_->add_io_breakpoint(0x7F00, 0xFFFF, IO_IN);
+  ASSERT_TRUE(soon([&] { return breakpoints_.adds.load() == 1; }));
+  EXPECT_EQ(breakpoints_.last_entry.len_or_mask, 0xFFFF);
+  ASSERT_TRUE(settle());
+  EXPECT_EQ(breakpoints_.adds.load(), 1) << "an add over an entry was sent";
+  // The text IPC refuses it the same way.
+  std::string const reply = remote::debug_ipc(*target_, {"bp", "add", "0x38"});
+  EXPECT_EQ(reply.rfind("ERR 409 Breakpoint: the core already has", 0), 0u)
+      << reply;
+  EXPECT_EQ(breakpoints_.adds.load(), 1);
+  // The core's entry kept its condition and pass count.
+  EXPECT_EQ(breakpoints_.entries[0].condition, "a = 1");
+}
+
+// Item 3: KCPC names a watchpoint by its address, so deleting one row of two
+// at that address deletes both: the note says so.
+TEST_F(DebugTargetRemoteTest, DeletingOneOfTwoWatchpointsAtAnAddressSaysSo) {
+  kcpc::BpEntry wp;
+  wp.kind = static_cast<std::uint8_t>(kcpc::BpKind::kWatch);
+  wp.access = kcpc::kBpAccessRead;
+  wp.addr = 0xBE80;
+  wp.len_or_mask = 1;
+  breakpoints_.entries = {wp, wp};  // as the core's `wp add` twice
+  breakpoints_.entries[1].len_or_mask = 2;
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  std::vector<std::string> notes;
+  target_->set_notify([&notes](const std::string& n) { notes.push_back(n); });
+  std::vector<WatchpointSnapshot> wps;
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, false);
+    std::vector<BreakpointSnapshot> bps;
+    std::vector<IOBreakpointSnapshot> iobps;
+    target_->breakpoint_snapshots(bps, wps, iobps);
+    return wps.size() == 2;
+  }));
+  target_->del_watchpoint(0, wps[0]);
+  ASSERT_TRUE(soon([&] { return breakpoints_.dels.load() == 1; }));
+  ASSERT_TRUE(settle());
+  target_->poll_step_outcome();
+  ASSERT_EQ(notes.size(), 1u);
+  EXPECT_NE(notes[0].find("deleted all 2 watchpoints at &BE80"),
+            std::string::npos)
+      << notes[0];
+  EXPECT_TRUE(breakpoints_.entries.empty());
+}
+
+// Item 4: the windows can tell "not read yet", "the read failed" and "the
+// core has none" apart.
+TEST_F(DebugTargetRemoteTest, TheListStatusSaysWhatTheCopyIs) {
+  run_.paused = true;
+  list_gate_.close();
+  sym_list_refuse_ = Status::kBusy;  // the symbols never read
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, true);
+    return list_gate_.someone_waiting();
+  }));
+  list_frame(*target_, true, true);
+  ASSERT_NE(target_->breakpoints_status(), nullptr);
+  EXPECT_STREQ(target_->breakpoints_status(),
+               "Reading the core's breakpoints...");
+  EXPECT_NE(remote::debug_ipc(*target_, {"state"}).find(" bp_list=unread"),
+            std::string::npos);
+  // (The core's server answers one request of a connection at a time: the
+  // SYM_LIST waits behind the held BP_LIST.)
+  list_gate_.open();
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, true);
+    return target_->breakpoints_status() == nullptr;
+  })) << "an empty list read from the core still says why it is empty";
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, true);
+    const char* s = target_->symbols_status();
+    return s != nullptr && std::string(s).rfind("Cannot read", 0) == 0;
+  }));
+  EXPECT_NE(remote::debug_ipc(*target_, {"state"}).find(" sym_list=failed"),
+            std::string::npos);
+  EXPECT_TRUE(exec_breakpoints(*target_).empty());
+
+  // A read that fails after one worked: the old copy is STALE, and says so
+  // for as long as the reads keep failing.
+  bp_list_refuse_ = Status::kBusy;
+  kcpc::Cause none;
+  std::uint64_t generation = 0;
+  breakpoints_.changed(server_, none, generation);
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, true);
+    const char* s = target_->breakpoints_status();
+    return s != nullptr && std::string(s).rfind("STALE: BP_LIST", 0) == 0;
+  }));
+  list_frames_for(*target_, 300);  // retries come and fail
+  ASSERT_NE(target_->breakpoints_status(), nullptr)
+      << "the failure line went away while the reads still fail";
+  EXPECT_EQ(std::string(target_->breakpoints_status()).rfind("STALE", 0), 0u);
+  // The core answers again.
+  bp_list_refuse_ = Status::kOk;
+  sym_list_refuse_ = Status::kOk;
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, true);
+    return target_->breakpoints_status() == nullptr &&
+           target_->symbols_status() == nullptr;
+  })) << "the lines stayed after the core answered again";
+}
+
+// Item 15: an edit of this frontend's costs one read of the list, not one
+// for its reply and another for the event it causes.
+TEST_F(DebugTargetRemoteTest, AnOwnEditCostsOneRead) {
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, true);
+    std::shared_ptr<const remote::DebugLists> const l =
+        target_->breakpoint_list();
+    std::shared_ptr<const remote::DebugSymbols> const sy =
+        target_->symbol_table();
+    return l != nullptr && l->known && sy != nullptr && sy->known;
+  }));
+  ASSERT_TRUE(settle());
+  int const before = breakpoints_.lists.load();
+  // The read the edit asks for is held at the core, and the edit's own
+  // event (the generation its reply carried) arrives while it is in flight,
+  // after the reply, as the core sends it.
+  list_gate_.close();
+  breakpoints_.post_events = false;
+  target_->add_breakpoint(0x1234);
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, true);
+    return list_gate_.someone_waiting();
+  }));
+  kcpc::Event changed;
+  changed.opcode = Opcode::kEvtBreakpointsChanged;
+  changed.generation = breakpoints_.generation;
+  changed.cause_client = breakpoints_.last_cause.client;
+  changed.cause_request = breakpoints_.last_cause.request;
+  server_.post(changed);
+  // Events arrive in order: once a later EVT_RESUMED has reached the
+  // session (which counts it; the lists ignore it), the edit's event has
+  // been seen.
+  std::uint64_t const run_events = session_.status().run_events;
+  kcpc::Event resumed;
+  resumed.opcode = Opcode::kEvtResumed;
+  server_.post(resumed);
+  ASSERT_TRUE(soon([&] { return session_.status().run_events > run_events; }));
+  list_gate_.open();
+  ASSERT_TRUE(soon([&] {
+    list_frame(*target_, true, true);
+    return exec_breakpoints(*target_).size() == 1;
+  }));
+  ASSERT_TRUE(settle());
+  list_frame(*target_, true, true);
+  ASSERT_TRUE(settle());
+  EXPECT_EQ(breakpoints_.lists.load(), before + 1)
+      << "the edit's own event cost a second read";
+}
+
+// Items 5, 6, 8, 12: the text IPC's grammar is the core's.
+TEST_F(DebugTargetRemoteTest, TheTextIpcSpeaksTheCoresGrammar) {
+  {
+    std::scoped_lock const lock(devtools_.mutex);
+    devtools_.symbols = {{0xBEEF, "x"}, {0x1000, "beef"}};
+  }
+  run_.paused = true;
+  ASSERT_TRUE(start_session()) << session_.status().why;
+  auto ipc = [this](std::vector<std::string> args) {
+    return remote::debug_ipc(*target_, args);
+  };
+  // bp add: `if` and `pass` in either order, keywords in any case.
+  EXPECT_EQ(ipc({"bp", "add", "0x1234", "if", "b", "=", "3", "pass", "2"}),
+            "OK\n");
+  EXPECT_EQ(breakpoints_.last_entry.condition, "b = 3");
+  EXPECT_EQ(breakpoints_.last_entry.pass_count, 2u);
+  EXPECT_EQ(ipc({"bp", "add", "0x2000", "PASS", "4", "IF", "a", "=", "1"}),
+            "OK\n");
+  EXPECT_EQ(breakpoints_.last_entry.condition, "a = 1");
+  EXPECT_EQ(breakpoints_.last_entry.pass_count, 4u);
+  EXPECT_EQ(ipc({"bp", "add", "0x2100", "pass", "x"}), "ERR 400 bad-args\n");
+
+  // sym lookup: an address first, as the core does ("beef" is &BEEF).
+  EXPECT_EQ(ipc({"sym", "lookup", "beef"}), "OK x\n");
+  EXPECT_EQ(ipc({"sym", "lookup", "x"}), "OK BEEF\n");
+
+  // Paths with ".." are refused before anything else, load and save.
+  EXPECT_EQ(ipc({"sym", "load", "../game.sym"}),
+            "ERR 403 path-traversal-blocked\n");
+  EXPECT_EQ(ipc({"sym", "save", "dir/../x.sym"}),
+            "ERR 403 path-traversal-blocked\n");
+  target_->load_symbols("../game.sym");  // the window's call
+  ASSERT_TRUE(settle());
+  {
+    std::scoped_lock const lock(devtools_.mutex);
+    EXPECT_TRUE(devtools_.last_load_path.empty())
+        << "a .. path reached the core: " << devtools_.last_load_path;
+  }
+  // sym save writes the copy.
+  std::filesystem::path const file =
+      std::filesystem::temp_directory_path() /
+      ("debug_target_ipc_save_" + std::to_string(unique_pid()) + ".sym");
+  EXPECT_EQ(ipc({"sym", "save", file.string()}), "OK saved=2\n");
+  {
+    Symfile const saved(file.string());
+    EXPECT_EQ(saved.lookupAddr(0xBEEF), "x");
+  }
+  std::error_code ec;
+  std::filesystem::remove(file, ec);
+
+  // Watchpoints and I/O breakpoints, in the core's grammar.
+  EXPECT_EQ(ipc({"wp", "add", "0xBE80", "2", "w"}), "OK\n");
+  EXPECT_EQ(breakpoints_.last_entry.kind,
+            static_cast<std::uint8_t>(kcpc::BpKind::kWatch));
+  EXPECT_EQ(breakpoints_.last_entry.len_or_mask, 2);
+  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessWrite);
+  EXPECT_EQ(ipc({"wp", "add", "0xC000", "if", "a", "=", "1", "pass", "3"}),
+            "OK\n");
+  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessBoth);
+  EXPECT_EQ(breakpoints_.last_entry.len_or_mask, 1);
+  EXPECT_EQ(breakpoints_.last_entry.condition, "a = 1");
+  EXPECT_EQ(breakpoints_.last_entry.pass_count, 3u);
+  EXPECT_EQ(ipc({"iobp", "add", "BCXX", "out"}), "OK\n");
+  EXPECT_EQ(breakpoints_.last_entry.kind,
+            static_cast<std::uint8_t>(kcpc::BpKind::kIo));
+  EXPECT_EQ(breakpoints_.last_entry.addr, 0xBC00);
+  EXPECT_EQ(breakpoints_.last_entry.len_or_mask, 0xFF00);
+  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessWrite);
+  EXPECT_EQ(ipc({"iobp", "add", "0xF400", "0xFF00", "in", "if", "a", "=", "1"}),
+            "OK\n");
+  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessRead);
+  EXPECT_EQ(breakpoints_.last_entry.condition, "a = 1");
+  std::string const listed = ipc({"bp", "list"});
+  EXPECT_NE(listed.find("|wp BE80 len=2 w "), std::string::npos) << listed;
+  EXPECT_NE(listed.find("|io BC00 mask=FF00 w "), std::string::npos) << listed;
+  EXPECT_EQ(ipc({"wp", "del", "0xBE80"}), "OK\n");
+  EXPECT_EQ(breakpoints_.last_del.kind,
+            static_cast<std::uint8_t>(kcpc::BpKind::kWatch));
+  EXPECT_EQ(ipc({"iobp", "del", "BCXX"}), "OK\n");
+  EXPECT_EQ(breakpoints_.last_del.len_or_mask, 0xFF00);
+  EXPECT_EQ(ipc({"iobp", "del", "0xF400", "0xFF00"}), "OK\n");
+  EXPECT_EQ(breakpoints_.last_del.addr, 0xF400);
+  EXPECT_EQ(ipc({"wp", "clear"}), "OK\n");
+  EXPECT_EQ(breakpoints_.last_clear_kind,
+            static_cast<std::uint8_t>(kcpc::BpKind::kWatch));
+  EXPECT_EQ(ipc({"iobp", "clear"}), "OK\n");
+  EXPECT_EQ(breakpoints_.last_clear_kind,
+            static_cast<std::uint8_t>(kcpc::BpKind::kIo));
+  std::string const state = ipc({"state"});
+  EXPECT_NE(state.find(" bp_list=ok sym_list=ok"), std::string::npos) << state;
 }

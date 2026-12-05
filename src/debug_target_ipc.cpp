@@ -4,6 +4,7 @@
 // target's own entry points, the ones the windows' buttons call.
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
@@ -109,6 +110,225 @@ std::string bp_entry_text(const kcpc::BpEntry& e) {
   return out;
 }
 
+// A number as the core's text IPC reads one (parse_number in
+// koncepcja_ipc_server.cpp): $, & or # hex; else 0x hex, a leading 0 octal or
+// decimal; else bare hex ("C004").
+std::optional<unsigned long> parse_core_number(const std::string& text) {
+  if (text.empty()) return std::nullopt;
+  auto whole = [](const std::string& digits,
+                  int base) -> std::optional<unsigned long> {
+    if (digits.empty()) return std::nullopt;
+    try {
+      std::size_t used = 0;
+      unsigned long const value = std::stoul(digits, &used, base);
+      if (used == digits.size()) return value;
+    } catch (const std::invalid_argument&) {
+    } catch (const std::out_of_range&) {
+    }
+    return std::nullopt;
+  };
+  if (text[0] == '$' || text[0] == '&' || text[0] == '#') {
+    return whole(text.substr(1), 16);
+  }
+  if (std::optional<unsigned long> const v = whole(text, 0)) return v;
+  return whole(text, 16);
+}
+
+std::string lower(std::string text) {
+  for (char& c : text) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return text;
+}
+
+// The tail of a core `bp add` / `wp add` / `iobp add` line: `if <expr>` and
+// `pass <N>` in either order (the keywords in any case; the expression runs
+// to `pass` or the end), and the other words, for the caller. False on a
+// pass count that is not a number.
+struct AddTail {
+  std::string condition;
+  std::uint32_t pass = 0;
+  std::vector<std::string> words;
+};
+
+bool parse_add_tail(const std::vector<std::string>& args, std::size_t from,
+                    bool pass_ends_expr, AddTail& out) {
+  bool in_expr = false;
+  for (std::size_t i = from; i < args.size(); ++i) {
+    std::string const kw = lower(args[i]);
+    if (kw == "if") {
+      in_expr = true;
+      continue;
+    }
+    if (kw == "pass" && i + 1 < args.size() && (pass_ends_expr || !in_expr)) {
+      std::optional<unsigned long> const n = parse_core_number(args[i + 1]);
+      if (!n || *n > kcpc::kMaxBpPassCount) return false;
+      out.pass = static_cast<std::uint32_t>(*n);
+      in_expr = false;
+      ++i;
+      continue;
+    }
+    if (in_expr) {
+      if (!out.condition.empty()) out.condition += ' ';
+      out.condition += args[i];
+    } else {
+      out.words.push_back(args[i]);
+    }
+  }
+  return true;
+}
+
+// " edit=1", or " edit=0" when this frontend may not edit the core's lists
+// (`remote dbg state` says why).
+std::string edit_flag(DebugTarget& target) {
+  return target.state().control ? " edit=1" : " edit=0";
+}
+
+const char* const kListUsage =
+    "ERR 400 usage: remote dbg bp (list | add <addr> [if <expr>] [pass <N>] "
+    "| del <addr> | clear [all]) | wp (add <addr> [len] [r|w|rw] [if <expr>] "
+    "[pass <N>] | del <addr> | clear) | iobp (add <port> [mask] "
+    "[in|out|both] [if <expr>] | del <port> [mask] | clear)\n";
+
+// `remote dbg bp|wp|iobp ...`: what the Breakpoints window lists and its
+// buttons send, in the core's own grammar where it has one. A delete names
+// the entry by its address (and an I/O one by its mask): that is all KCPC
+// names one by, so it removes every entry of that name.
+std::string list_ipc(DebugTarget& target,
+                     const std::vector<std::string>& args) {
+  const std::string& cmd = args[0];
+  if (args.size() < 2) return kListUsage;
+  const std::string& sub = args[1];
+  kcpc::BpKind kind = kcpc::BpKind::kExec;
+  if (cmd == "wp") kind = kcpc::BpKind::kWatch;
+  if (cmd == "iobp") kind = kcpc::BpKind::kIo;
+  auto const kind_byte = static_cast<std::uint8_t>(kind);
+  if (sub == "list" && cmd == "bp") {
+    std::shared_ptr<const DebugLists> lists;
+    if (!target.fetch_breakpoints(kIpcWaitMs, lists) || lists == nullptr) {
+      return "ERR 504 timeout no copy of the core's breakpoints\n";
+    }
+    // "OK count=N generation=G edit=0|1 bp 0038 hits=0 pass=0|wp ...".
+    std::string reply =
+        "OK count=" + std::to_string(lists->entries.size()) +
+        " generation=" + std::to_string(lists->core_generation) +
+        edit_flag(target);
+    for (std::size_t i = 0; i < lists->entries.size(); ++i) {
+      reply += i == 0 ? " " : "|";
+      reply += bp_entry_text(lists->entries[i]);
+    }
+    return reply + "\n";
+  }
+  if (sub == "clear") {
+    // As the core's `bp clear`, `wp clear` and `iobp clear`: one list;
+    // `bp clear all` is the three.
+    bool const all = cmd == "bp" && args.size() >= 3 && lower(args[2]) == "all";
+    return finish_action(
+        target, target.submit_bp_clear(all ? kcpc::kBpKindAll : kind_byte));
+  }
+  if ((sub != "add" && sub != "del") || args.size() < 3) return kListUsage;
+  // The address, or for I/O the port (with the core's "BCXX" shorthand: X a
+  // nibble the mask leaves out).
+  std::uint16_t addr = 0;
+  std::uint16_t mask = 0xFFFF;
+  bool shorthand = false;
+  const std::string& where = args[2];
+  if (kind == kcpc::BpKind::kIo && where.size() == 4 &&
+      lower(where).find('x') != std::string::npos) {
+    shorthand = true;
+    mask = 0;
+    for (int n = 0; n < 4; ++n) {
+      char const ch =
+          static_cast<char>(std::tolower(static_cast<unsigned char>(where[n])));
+      int const shift = (3 - n) * 4;
+      if (ch == 'x') continue;
+      int nibble = -1;
+      if (ch >= '0' && ch <= '9') nibble = ch - '0';
+      if (ch >= 'a' && ch <= 'f') nibble = ch - 'a' + 10;
+      if (nibble < 0) return "ERR 400 bad-args\n";
+      addr = static_cast<std::uint16_t>(addr | (nibble << shift));
+      mask = static_cast<std::uint16_t>(mask | (0xF << shift));
+    }
+  } else {
+    std::optional<unsigned long> const a = parse_core_number(where);
+    if (!a || *a > 0xFFFF) return kListUsage;
+    addr = static_cast<std::uint16_t>(*a);
+  }
+  AddTail tail;
+  // `bp` and `wp` end an expression at `pass`, as the core does; `iobp`
+  // takes the rest of the line after `if`, and has no pass count.
+  if (!parse_add_tail(args, 3, kind != kcpc::BpKind::kIo, tail)) {
+    return "ERR 400 bad-args\n";
+  }
+  if (sub == "del") {
+    if (kind == kcpc::BpKind::kIo && !shorthand && !tail.words.empty()) {
+      std::optional<unsigned long> const m = parse_core_number(tail.words[0]);
+      if (!m || *m > 0xFFFF) return "ERR 400 bad-args\n";
+      mask = static_cast<std::uint16_t>(*m);
+    }
+    kcpc::BpDelRequest request;
+    request.kind = kind_byte;
+    request.addr = addr;
+    request.len_or_mask = kind == kcpc::BpKind::kIo ? mask : 0;
+    std::shared_ptr<const DebugLists> lists;
+    target.fetch_breakpoints(kIpcWaitMs, lists);
+    return finish_action(target, target.submit_bp_del(request, lists.get()));
+  }
+  kcpc::BpEntry entry;
+  entry.kind = kind_byte;
+  entry.addr = addr;
+  entry.condition = tail.condition;
+  entry.pass_count = tail.pass;
+  if (kind == kcpc::BpKind::kExec) {
+    if (!tail.words.empty()) return "ERR 400 bad-args\n";
+  } else if (kind == kcpc::BpKind::kWatch) {
+    entry.access = kcpc::kBpAccessBoth;
+    entry.len_or_mask = 1;
+    for (const std::string& w : tail.words) {
+      std::string const lw = lower(w);
+      if (lw == "r") {
+        entry.access = kcpc::kBpAccessRead;
+      } else if (lw == "w") {
+        entry.access = kcpc::kBpAccessWrite;
+      } else if (lw == "rw") {
+        entry.access = kcpc::kBpAccessBoth;
+      } else {
+        std::optional<unsigned long> const len = parse_core_number(w);
+        if (!len || *len == 0 || *len > 0xFFFF) return "ERR 400 bad-args\n";
+        entry.len_or_mask = static_cast<std::uint16_t>(*len);
+      }
+    }
+  } else {
+    entry.access = kcpc::kBpAccessBoth;
+    for (const std::string& w : tail.words) {
+      std::string const lw = lower(w);
+      if (lw == "in") {
+        entry.access = kcpc::kBpAccessRead;
+      } else if (lw == "out") {
+        entry.access = kcpc::kBpAccessWrite;
+      } else if (lw == "both") {
+        entry.access = kcpc::kBpAccessBoth;
+      } else {
+        std::optional<unsigned long> const m = parse_core_number(w);
+        if (!m || *m > 0xFFFF) return "ERR 400 bad-args\n";
+        mask = static_cast<std::uint16_t>(*m);
+      }
+    }
+    entry.len_or_mask = mask;
+  }
+  // Refused here, as in the window, when the core already holds an entry of
+  // that name (an add would replace it): kReplaceOnAdd.
+  std::shared_ptr<const DebugLists> lists;
+  if (!target.fetch_breakpoints(kIpcWaitMs, lists) || lists == nullptr) {
+    return "ERR 504 timeout no copy of the core's breakpoints\n";
+  }
+  std::string error;
+  std::uint64_t const ticket =
+      target.submit_bp_add_checked(entry, lists.get(), error);
+  if (ticket == 0) return "ERR 409 " + error + "\n";
+  return finish_action(target, ticket);
+}
+
 std::string step_reply(DebugTarget& target) {
   std::string outcome;
   // Longer than the step's own deadline: a step without a stop ends as
@@ -131,9 +351,9 @@ std::string debug_ipc(DebugTarget& target,
       "set <R> <V> | "
       "mem <addr> <len> [ram] | disasm <addr> <count> [labels] | "
       "step [in|over|out] | step to <addr> | poke <addr> <byte> | "
-      "bp list | bp add <addr> [pass <N>] [if <expr>] | bp del <addr> | "
-      "bp clear | sym list [filter] | sym lookup <addr|name> | "
-      "sym add <addr> <name> | sym del <name> | sym load <path>)\n";
+      "bp ... | wp ... | iobp ... | sym list [filter] | "
+      "sym lookup <addr|name> | sym add <addr> <name> | sym del <name> | "
+      "sym load <path> | sym save <path>)\n";
   if (args.empty()) return kUsage;
   const std::string& cmd = args[0];
   std::shared_ptr<const DebugSnapshot> snap;
@@ -146,7 +366,7 @@ std::string debug_ipc(DebugTarget& target,
         "OK generation=%llu regs=%d step=%d refreshes=%llu "
         "breakpoint_stops=%llu failures=%d age_ms=%lld "
         "refresh_ms=%lld requests=%d control=%d list_reads=%llu "
-        "bp_generation=%llu sym_generation=%llu",
+        "bp_generation=%llu sym_generation=%llu bp_list=%s sym_list=%s",
         static_cast<unsigned long long>(s.generation), s.have_regs ? 1 : 0,
         s.step_running ? 1 : 0, static_cast<unsigned long long>(s.refreshes),
         static_cast<unsigned long long>(s.breakpoint_stops), s.failures,
@@ -154,10 +374,12 @@ std::string debug_ipc(DebugTarget& target,
         s.refresh_requests, control ? 1 : 0,
         static_cast<unsigned long long>(s.list_reads),
         static_cast<unsigned long long>(s.bp_generation),
-        static_cast<unsigned long long>(s.sym_generation));
+        static_cast<unsigned long long>(s.sym_generation), s.bp_list.c_str(),
+        s.sym_list.c_str());
     std::string line = reply;
     // why= and last_error= are free text, last on the line.
     if (!s.last_error.empty()) line += " last_error=" + s.last_error;
+    if (!s.list_error.empty()) line += " list_error=" + s.list_error;
     if (!control) line += " why=" + s.why;
     return line + "\n";
   }
@@ -336,61 +558,8 @@ std::string debug_ipc(DebugTarget& target,
                          target.submit_write(static_cast<word>(*addr),
                                              static_cast<byte>(*value)));
   }
-  if (cmd == "bp" && args.size() >= 2) {
-    // What the Breakpoints window lists and its buttons send.
-    const std::string& sub = args[1];
-    if (sub == "list") {
-      std::shared_ptr<const DebugLists> lists;
-      if (!target.fetch_breakpoints(kIpcWaitMs, lists) || lists == nullptr) {
-        return "ERR 504 timeout no copy of the core's breakpoints\n";
-      }
-      // "OK count=N generation=G bp 0038 hits=0 pass=0|wp ...".
-      std::string reply =
-          "OK count=" + std::to_string(lists->entries.size()) +
-          " generation=" + std::to_string(lists->core_generation);
-      for (std::size_t i = 0; i < lists->entries.size(); ++i) {
-        reply += i == 0 ? " " : "|";
-        reply += bp_entry_text(lists->entries[i]);
-      }
-      return reply + "\n";
-    }
-    if (sub == "clear") {
-      return finish_action(target, target.submit_bp_clear(kcpc::kBpKindAll));
-    }
-    std::optional<unsigned long> const addr =
-        args.size() >= 3 ? parse_ipc_number(args[2]) : std::nullopt;
-    if ((sub != "add" && sub != "del") || !addr || *addr > 0xFFFF) {
-      return "ERR 400 usage: remote dbg bp (list | add <addr> [pass <N>] "
-             "[if <expr>] | del <addr> | clear)\n";
-    }
-    if (sub == "del") {
-      kcpc::BpDelRequest request;
-      request.kind = static_cast<std::uint8_t>(kcpc::BpKind::kExec);
-      request.addr = static_cast<std::uint16_t>(*addr);
-      return finish_action(target, target.submit_bp_del(request));
-    }
-    kcpc::BpEntry entry;
-    entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kExec);
-    entry.addr = static_cast<std::uint16_t>(*addr);
-    for (std::size_t i = 3; i < args.size(); ++i) {
-      if (args[i] == "pass" && i + 1 < args.size()) {
-        std::optional<unsigned long> const pass = parse_ipc_number(args[++i]);
-        if (!pass || *pass > kcpc::kMaxBpPassCount) {
-          return "ERR 400 bad-args\n";
-        }
-        entry.pass_count = static_cast<std::uint32_t>(*pass);
-      } else if (args[i] == "if" && i + 1 < args.size()) {
-        // The rest of the line is the condition, as the core's `bp add`.
-        for (std::size_t j = i + 1; j < args.size(); ++j) {
-          if (j != i + 1) entry.condition += ' ';
-          entry.condition += args[j];
-        }
-        break;
-      } else {
-        return "ERR 400 bad-args\n";
-      }
-    }
-    return finish_action(target, target.submit_bp_add(entry));
+  if (cmd == "bp" || cmd == "wp" || cmd == "iobp") {
+    return list_ipc(target, args);
   }
   if (cmd == "sym" && args.size() >= 2) {
     // What the Symbols window lists and its buttons send, and what the
@@ -403,22 +572,23 @@ std::string debug_ipc(DebugTarget& target,
       }
       if (sub == "lookup") {
         if (args.size() != 3) return "ERR 400 bad-args\n";
-        auto const by_name = syms->by_name.find(args[2]);
-        if (by_name != syms->by_name.end()) {
-          char reply[16];
-          std::snprintf(reply, sizeof(reply), "OK %04X\n", by_name->second);
-          return reply;
-        }
-        std::optional<unsigned long> const addr = parse_ipc_number(args[2]);
+        // As the core's `sym lookup`: an address first, then a name.
+        std::optional<unsigned long> const addr = parse_core_number(args[2]);
         if (addr && *addr <= 0xFFFF) {
           auto const by_addr = syms->by_addr.find(static_cast<word>(*addr));
           if (by_addr != syms->by_addr.end()) {
             return "OK " + by_addr->second + "\n";
           }
         }
+        auto const by_name = syms->by_name.find(args[2]);
+        if (by_name != syms->by_name.end()) {
+          char reply[16];
+          std::snprintf(reply, sizeof(reply), "OK %04X\n", by_name->second);
+          return reply;
+        }
         return "ERR 404 no-symbol\n";
       }
-      // "OK count=N generation=G 4000 screen_base|BB5A txt_output".
+      // "OK count=N generation=G edit=0|1 4000 screen_base|BB5A txt_output".
       std::string const filter = args.size() >= 3 ? args[2] : std::string();
       std::vector<std::string> items;
       for (const auto& [addr, name] : syms->by_addr) {
@@ -431,7 +601,8 @@ std::string debug_ipc(DebugTarget& target,
       }
       std::string reply =
           "OK count=" + std::to_string(items.size()) +
-          " generation=" + std::to_string(syms->core_generation);
+          " generation=" + std::to_string(syms->core_generation) +
+          edit_flag(target);
       for (std::size_t i = 0; i < items.size(); ++i) {
         reply += i == 0 ? " " : "|";
         reply += items[i];
@@ -447,14 +618,30 @@ std::string debug_ipc(DebugTarget& target,
     if (sub == "del" && args.size() == 3) {
       return finish_action(target, target.submit_sym_del(args[2]));
     }
-    if (sub == "load" && args.size() >= 3) {
+    if ((sub == "load" || sub == "save") && args.size() >= 3) {
       // A path with blanks arrives in pieces.
       std::string path = args[2];
       for (std::size_t i = 3; i < args.size(); ++i) path += ' ' + args[i];
-      return finish_action(target, target.submit_sym_load(path));
+      // The window's guard, before anything else touches the path.
+      if (dbg::path_has_traversal(path)) {
+        return "ERR 403 path-traversal-blocked\n";
+      }
+      if (sub == "load") {
+        return finish_action(target, target.submit_sym_load(path));
+      }
+      // Save: the copy the Symbols window shows, read fresh, written here.
+      std::shared_ptr<const DebugSymbols> syms;
+      if (!target.fetch_symbols(kIpcWaitMs, syms) || syms == nullptr) {
+        return "ERR 504 timeout no copy of the core's symbols\n";
+      }
+      if (!debug_save_symbols(*syms, path)) {
+        return "ERR 409 cannot write " + path + "\n";
+      }
+      return "OK saved=" + std::to_string(syms->by_addr.size()) + "\n";
     }
     return "ERR 400 usage: remote dbg sym (list [filter] | lookup "
-           "<addr|name> | add <addr> <name> | del <name> | load <path>)\n";
+           "<addr|name> | add <addr> <name> | del <name> | load <path> | "
+           "save <path>)\n";
   }
   return kUsage;
 }

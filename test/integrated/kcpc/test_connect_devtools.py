@@ -248,10 +248,12 @@ def frontend_bps(frontend: Frontend) -> list:
     """The entries of the frontend's `remote dbg bp list` (a fresh copy of
     the core's lists, the one the Breakpoints window draws)."""
     reply = frontend.ok('remote dbg bp list')
-    head = reply.split(' ', 3)
-    if len(head) < 4:
+    # "OK count=N generation=G edit=0|1 <entry>|<entry>..."
+    head = reply.split(' ', 4)
+    assert head[3].startswith('edit='), reply
+    if len(head) < 5:
         return []
-    return head[3].split('|')
+    return head[4].split('|')
 
 
 def wait_state(frontend: Frontend, key: str, changed_from: str) -> str:

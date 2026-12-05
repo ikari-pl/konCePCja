@@ -25,7 +25,6 @@
 #include "disk_format.h"
 #include "disk_sector_editor.h"
 #include "drive_sounds.h"
-#include "expr_parser.h"
 #include "gfx_finder.h"
 #include "hw_views.h"
 #include "imgui.h"
@@ -60,10 +59,19 @@ extern t_PSG PSG;
 // Reject paths containing ".." to prevent path traversal
 namespace {
 bool has_path_traversal(const char* path) {
-  for (const auto& comp : std::filesystem::path(path)) {
-    if (comp == "..") return true;
+  return dbg::path_has_traversal(path);
+}
+
+// The line a window that lists a target's breakpoints or symbols draws when
+// the list shown is not the machine's (not read yet, a failed read, no
+// connection): `status` is the target's, null when the list is.
+void render_list_status(const char* status) {
+  if (status == nullptr) return;
+  if (std::strncmp(status, "STALE", 5) == 0) {
+    ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "%s", status);
+  } else {
+    ImGui::TextDisabled("%s", status);
   }
-  return false;
 }
 }  // namespace
 
@@ -1749,6 +1757,7 @@ void DevToolsUI::render_breakpoints() {
   // disabled with the reason. Locally always allowed.
   const char* refused = nullptr;
   bool const control = t.can_control(refused);
+  render_list_status(t.breakpoints_status());
   if (!control) {
     ImGui::TextDisabled("%s", refused != nullptr ? refused : "");
     ImGui::BeginDisabled();
@@ -1962,6 +1971,18 @@ void DevToolsUI::render_breakpoints() {
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("Break after N hits (0 = every hit)");
     ImGui::SameLine();
+    // A remote core answers later: the fields stay until it took the
+    // breakpoint, so a refusal (a condition it cannot parse, no comparator
+    // left) leaves the text to correct. Locally the ticket is always 0.
+    if (bp_add_ticket_ != 0) {
+      dbg::EditOutcome const outcome = t.edit_outcome(bp_add_ticket_);
+      if (outcome != dbg::EditOutcome::kPending) bp_add_ticket_ = 0;
+      if (outcome == dbg::EditOutcome::kDone) {
+        bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
+      }
+    }
+    bool const waiting = bp_add_ticket_ != 0;
+    if (waiting) ImGui::BeginDisabled();
     if (ImGui::Button("Add BP")) {
       unsigned long addr;
       if (parse_hex(bp_addr_, &addr, 0xFFFF)) {
@@ -1973,14 +1994,18 @@ void DevToolsUI::render_breakpoints() {
         pass = std::max(pass, 0);
         // The target parses the condition (locally) or the core does.
         std::string err;
-        if (t.add_breakpoint_cond(static_cast<word>(addr), cond_str, pass,
-                                  err)) {
+        dbg::EditTicket ticket = 0;
+        if (!t.add_breakpoint_cond(static_cast<word>(addr), cond_str, pass, err,
+                                   ticket)) {
+          imgui_toast_error(err);
+        } else if (ticket == 0) {
           bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
         } else {
-          imgui_toast_error("Bad condition: " + err);
+          bp_add_ticket_ = ticket;
         }
       }
     }
+    if (waiting) ImGui::EndDisabled();
   }
 
   // Add Watchpoint form
@@ -2093,6 +2118,7 @@ void DevToolsUI::render_symbols() {
   // disabled with the reason (Save writes what this window shows).
   const char* refused = nullptr;
   bool const control = t.can_control(refused);
+  render_list_status(t.symbols_status());
   if (!control) ImGui::TextDisabled("%s", refused != nullptr ? refused : "");
 
   // Load / Save buttons
@@ -2124,15 +2150,32 @@ void DevToolsUI::render_symbols() {
   ImGui::SetNextItemWidth(ui_dpi_px(150));
   ImGui::InputText("Name##addsym", sym_name_, sizeof(sym_name_));
   ImGui::SameLine();
-  if (ImGui::Button("Add##addsym")) {
-    unsigned long addr;
-    if (parse_hex(sym_addr_, &addr, 0xFFFF) && sym_name_[0] != '\0') {
-      t.add_symbol(static_cast<word>(addr), sym_name_);
-      symtable_dirty_ = true;
+  // As the Add BP form: the fields stay until a remote core took it.
+  if (sym_add_ticket_ != 0) {
+    dbg::EditOutcome const outcome = t.edit_outcome(sym_add_ticket_);
+    if (outcome != dbg::EditOutcome::kPending) sym_add_ticket_ = 0;
+    if (outcome == dbg::EditOutcome::kDone) {
       sym_addr_[0] = '\0';
       sym_name_[0] = '\0';
     }
   }
+  bool const waiting = sym_add_ticket_ != 0;
+  if (waiting) ImGui::BeginDisabled();
+  if (ImGui::Button("Add##addsym")) {
+    unsigned long addr;
+    if (parse_hex(sym_addr_, &addr, 0xFFFF) && sym_name_[0] != '\0') {
+      dbg::EditTicket const ticket =
+          t.add_symbol(static_cast<word>(addr), sym_name_);
+      symtable_dirty_ = true;
+      if (ticket == 0) {
+        sym_addr_[0] = '\0';
+        sym_name_[0] = '\0';
+      } else {
+        sym_add_ticket_ = ticket;
+      }
+    }
+  }
+  if (waiting) ImGui::EndDisabled();
   if (!control) ImGui::EndDisabled();
 
   ImGui::Separator();
@@ -3053,7 +3096,7 @@ void DevToolsUI::render_disasm_export() {
 
       while (pos <= end_pos) {
         if (dex_symbols_) {
-          std::string const sym = g_symfile.lookupAddr(pos);
+          std::string const sym = t_->symbol_at(pos);
           if (!sym.empty()) oss << sym << ":\n";
         }
 
@@ -3083,7 +3126,7 @@ void DevToolsUI::render_disasm_export() {
           code.lines.insert(line);
           std::string instr = line.instruction_;
           if (dex_symbols_ && !line.ref_address_string_.empty()) {
-            std::string const sym = g_symfile.lookupAddr(line.ref_address_);
+            std::string const sym = t_->symbol_at(line.ref_address_);
             if (!sym.empty()) {
               auto ref_pos = instr.find(line.ref_address_string_);
               if (ref_pos != std::string::npos)

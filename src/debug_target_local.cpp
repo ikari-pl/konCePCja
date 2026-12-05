@@ -115,7 +115,8 @@ class LocalDebugTarget final : public IDebugTarget {
   void add_breakpoint(word addr) override { z80_add_breakpoint(addr); }
   void del_breakpoint(word addr) override { z80_del_breakpoint(addr); }
   bool add_breakpoint_cond(word addr, const std::string& condition, int pass,
-                           std::string& error) override {
+                           std::string& error, EditTicket& ticket) override {
+    ticket = 0;
     // The Breakpoints window's Add BP, as it was: a plain breakpoint when
     // there is neither, else the condition parsed here.
     if (condition.empty() && pass == 0) {
@@ -124,8 +125,12 @@ class LocalDebugTarget final : public IDebugTarget {
     }
     std::unique_ptr<ExprNode> cond;
     if (!condition.empty()) {
-      cond = expr_parse(condition, error);
-      if (!cond) return false;
+      std::string why;
+      cond = expr_parse(condition, why);
+      if (!cond) {
+        error = "Bad condition: " + why;
+        return false;
+      }
     }
     z80_add_breakpoint_cond(addr, std::move(cond), condition, pass);
     return true;
@@ -170,8 +175,9 @@ class LocalDebugTarget final : public IDebugTarget {
       const std::string& filter) const override {
     return g_symfile.listSymbols(filter);
   }
-  void add_symbol(word addr, const std::string& name) override {
+  EditTicket add_symbol(word addr, const std::string& name) override {
     g_symfile.addSymbol(addr, name);
+    return 0;
   }
   void del_symbol(const std::string& name) override {
     g_symfile.delSymbol(name);
