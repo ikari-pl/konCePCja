@@ -1129,6 +1129,9 @@ void koncpc_quit_from_sdl_event();
 // The window's display scale changed, or it moved (off every display, say).
 union SDL_Event;
 void koncpc_handle_window_geometry_event(const SDL_Event& event);
+// A gamepad or raw joystick event (hotplug, button, axis): what it presses
+// goes through controller_apply_bit() and the input sink.
+void koncpc_handle_controller_event(const SDL_Event& event);
 #endif
 // Main thread only: the user answered a quit dialog of the UI's own with
 // "Quit anyway", so the unsaved disc and IDE writes are dropped.

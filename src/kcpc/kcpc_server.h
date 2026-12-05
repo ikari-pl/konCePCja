@@ -237,6 +237,14 @@ using ConfigApplyFn =
 // for the machine.
 using MediaStateFn = std::function<void(std::uint8_t slot, MediaNote&)>;
 
+// The steps of a change of control a test hook sees (ServerConfig).
+enum class ControlStep : std::uint8_t {
+  kTaken,      // free control taken (HELLO or CONTROL), event not posted yet
+  kLeft,       // a leaving controller gave control up, event not posted yet
+  kRead,       // a RUN_STATE or CONTROL reply read the controller, not sent
+  kContended,  // this connection found the control lock held and waits
+};
+
 struct ServerConfig {
   int base_port = kDefaultPort;
   int probe_count = kPortProbeCount;
@@ -324,6 +332,11 @@ struct ServerConfig {
   // A controller that has sent no frame for this long is disconnected, so
   // that a client that hangs does not keep control for ever (section 7).
   int controller_idle_timeout_ms = 30000;
+  // Tests only: called at the steps of a change of control (ControlStep),
+  // with the client_id of the connection that is at that step. kTaken,
+  // kLeft and kRead are called with the server's control lock held, so a
+  // test can hold a connection there and let another one race it.
+  std::function<void(ControlStep, std::uint32_t)> control_hook;
 };
 
 class Server {
@@ -396,6 +409,16 @@ class Server {
   // The one controller, by client_id; 0 = control is free. Connections take
   // and give it with compare-and-swap, so there is never more than one.
   std::atomic<std::uint32_t> controller_{0};
+  // Held across a change of controller_ and the post of its
+  // EVT_CONTROL_CHANGED, and across the read of controller_ for a RUN_STATE
+  // or CONTROL reply and the queueing of that reply, so the events are in
+  // the ring in the order of the changes and a reply is ordered with them: a
+  // client's last word names the controller (beads-gxih). Only reader
+  // threads take it; the frame runner never does. What runs under it
+  // (release_held()'s host callbacks among it) must never block.
+  std::mutex control_mutex_;
+  // control_mutex_, telling the test hook when it has to wait.
+  std::unique_lock<std::mutex> lock_control(std::uint32_t client);
   net::Socket listener_ = net::kInvalidSocket;
   std::thread acceptor_;
   std::mutex connections_mutex_;

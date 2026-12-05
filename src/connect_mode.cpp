@@ -10,12 +10,16 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
+#include "host_chords.h"
 #include "host_present.h"
 #include "host_surface.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "log.h"
+#include "remote_input.h"
+#include "vjoystick_map.h"
 
 extern t_CPC CPC;
 
@@ -43,6 +47,22 @@ std::atomic<int> g_connect_port{0};
 remote::Session& session() {
   static remote::Session s;
   return s;
+}
+
+// The window's keys, the joysticks, paste and the virtual keyboard, sent to
+// the core (beads-3sp.4). Installed as the input sink by
+// koncpc_connect_start().
+void input_notice(const std::string& why) {
+#ifdef KONCPC_SDL
+  ui_host().toast(UiToastLevel::Info, why);
+#else
+  LOG_INFO("--connect: " << why);
+#endif
+}
+
+remote::RemoteInputSink& remote_input() {
+  static remote::RemoteInputSink sink(session(), input_notice);
+  return sink;
 }
 
 // How long a request sent from the text IPC waits for the core. Above the
@@ -82,6 +102,18 @@ void present_to_window(const std::uint8_t* rgb24, int width, int height) {
   present_locked(rgb24);
 }
 
+// IPC `remote joy`: an SDL event of our own, so the main loop presses the
+// control as it does for a gamepad (controller state is the main thread's).
+Uint32 remote_joy_event() {
+  static Uint32 const type = SDL_RegisterEvents(1);
+  return type;
+}
+
+Sint32 encode_remote_joy(int slot, unsigned bit, bool pressed) {
+  return static_cast<Sint32>((static_cast<unsigned>(slot) << 16) |
+                             (pressed ? 1U << 8 : 0U) | (bit & 0xFFU));
+}
+
 // IPC `remote fullscreen`: the main loop applies the request and counts it
 // done (the IPC thread waits for the count to move).
 constexpr int kNoFullscreenRequest = -1;
@@ -92,16 +124,19 @@ std::atomic<bool> g_fullscreen_now{false};  // as the main loop last saw it
 #endif
 
 std::string status_line(const remote::Status& s) {
-  char buf[256];
+  char buf[384];
   std::snprintf(
       buf, sizeof(buf),
       "link=%s port=%d client=%u controller=%u role=%s paused=%d ring=%d "
-      "shown=%llu seq=%llu interval=%u failures=%d pid=%u",
+      "shown=%llu seq=%llu interval=%u failures=%d pid=%u input_sent=%llu "
+      "input_dropped=%llu last_drop=%s",
       remote::link_name(s.link), s.port, s.client_id, s.controller,
       s.is_controller() ? "controller" : "observer", s.paused ? 1 : 0,
       s.ring ? 1 : 0, static_cast<unsigned long long>(s.shown),
       static_cast<unsigned long long>(s.seq), s.interval, s.failures,
-      s.core_pid);
+      s.core_pid, static_cast<unsigned long long>(s.input_sent),
+      static_cast<unsigned long long>(s.input_dropped),
+      remote::drop_reason_name(s.last_drop));
   std::string line = buf;
   if (!s.why.empty()) line += " why=" + s.why;
   return line;
@@ -141,7 +176,47 @@ std::string frame_copy_reply(std::vector<std::uint8_t>& rgb, std::uint64_t& seq,
   }
 }
 
-std::string remote_command(const std::vector<std::string>& parts) {
+// Input the text IPC hands to the window is refused up front when it could
+// not be sent: the same answers as `pause` and `run`. Empty when it may go.
+std::string input_refusal() {
+  remote::Status const st = session().status();
+  if (st.link != remote::Link::kConnected) {
+    return "ERR 503 not-connected input is not sent while the link is down\n";
+  }
+  if (!st.is_controller()) {
+    return "ERR 409 not-controller another client holds control (remote "
+           "take)\n";
+  }
+  return {};
+}
+
+std::string queued_reply(remote::InputQueued queued) {
+  switch (queued) {
+    case remote::InputQueued::kQueued:
+      return "OK\n";
+    case remote::InputQueued::kObserver:
+      return "ERR 409 not-controller another client holds control (remote "
+             "take)\n";
+    case remote::InputQueued::kNotConnected:
+      return "ERR 503 not-connected input is not sent while the link is "
+             "down\n";
+    case remote::InputQueued::kFull:
+      return "ERR 503 busy the input queue is full\n";
+  }
+  return "ERR 500\n";
+}
+
+// `remote type`'s text: the rest of the line after "type " verbatim, spaces
+// included, as the core's own `input type` takes it.
+std::string raw_type_text(const std::string& line) {
+  std::size_t pos = line.find("remote");
+  pos = pos == std::string::npos ? pos : line.find("type", pos + 6);
+  if (pos == std::string::npos || pos + 5 > line.size()) return {};
+  return line.substr(pos + 5);
+}
+
+std::string remote_command(const std::vector<std::string>& parts,
+                           const std::string& line) {
   if (parts.size() == 1) return "OK " + status_line(session().status()) + "\n";
   if (parts[1] == "take") {
     return result_reply(
@@ -194,6 +269,108 @@ std::string remote_command(const std::vector<std::string>& parts) {
     return std::string("OK fullscreen=") +
            (g_fullscreen_now.load() ? "1" : "0") + "\n";
   }
+  if ((parts[1] == "keydown" || parts[1] == "keyup") && parts.size() >= 3) {
+    // One host key event in this window, down or up, with modifiers
+    // (shift, ctrl, alt, gui): the window's own handling runs, the host
+    // chords and the keymap included, so a script holds a key as a person
+    // does.
+    SDL_Keycode const key = SDL_GetKeyFromName(parts[2].c_str());
+    if (key == SDLK_UNKNOWN) return "ERR 400 unknown-key " + parts[2] + "\n";
+    unsigned mod = SDL_KMOD_NONE;
+    for (std::size_t i = 3; i < parts.size(); ++i) {
+      if (parts[i] == "shift") {
+        mod |= SDL_KMOD_LSHIFT;
+      } else if (parts[i] == "ctrl") {
+        mod |= SDL_KMOD_LCTRL;
+      } else if (parts[i] == "alt") {
+        mod |= SDL_KMOD_LALT;
+      } else if (parts[i] == "gui") {
+        mod |= SDL_KMOD_LGUI;
+      } else {
+        return "ERR 400 unknown-modifier " + parts[i] + "\n";
+      }
+    }
+    if (std::string refused = input_refusal(); !refused.empty()) {
+      return refused;
+    }
+    bool const down = parts[1] == "keydown";
+    SDL_Event e = {};
+    e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    e.key.key = key;
+    e.key.mod = static_cast<SDL_Keymod>(mod);
+    e.key.scancode = SDL_GetScancodeFromKey(key, nullptr);
+    e.key.down = down;
+    if (!SDL_PushEvent(&e)) {
+      return "ERR 500 " + std::string(SDL_GetError()) + "\n";
+    }
+    return "OK\n";
+  }
+  if (parts[1] == "focus" && parts.size() == 3 && parts[2] == "lost") {
+    // The window lost the keyboard focus, as when a person switches away.
+    if (std::string refused = input_refusal(); !refused.empty()) {
+      return refused;
+    }
+    SDL_Event e = {};
+    e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    e.window.windowID =
+        mainSDLWindow != nullptr ? SDL_GetWindowID(mainSDLWindow) : 0;
+    if (!SDL_PushEvent(&e)) {
+      return "ERR 500 " + std::string(SDL_GetError()) + "\n";
+    }
+    return "OK\n";
+  }
+#endif
+  if (parts[1] == "type" && parts.size() >= 3) {
+    // Text typed as paste and the virtual keyboard type it (the autocmd
+    // encoding, through the input sink): the rest of the line verbatim, and
+    // "\\n" is RETURN. The answer says whether it was queued.
+    std::string const text = raw_type_text(line);
+    std::string typed;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+      if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == 'n') {
+        typed += '\n';
+        ++i;
+      } else {
+        typed += text[i];
+      }
+    }
+    std::size_t cut_at = 0;
+    remote::InputQueued const queued = remote_input().type_text(typed, &cut_at);
+    if (queued == remote::InputQueued::kQueued && cut_at != 0) {
+      return "OK truncated=" + std::to_string(cut_at) + "\n";
+    }
+    return queued_reply(queued);
+  }
+#ifdef KONCPC_SDL
+  if (parts[1] == "joy" && parts.size() == 5) {
+    // A joystick direction or fire button, as a gamepad presses it: the
+    // main loop runs controller_apply_bit() (joystick-presses-keys mode
+    // applies), as it does for a gamepad's event.
+    static const std::pair<const char*, unsigned> kBits[] = {
+        {"up", vjoy::VJOY_UP},       {"down", vjoy::VJOY_DOWN},
+        {"left", vjoy::VJOY_LEFT},   {"right", vjoy::VJOY_RIGHT},
+        {"fire1", vjoy::VJOY_FIRE1}, {"fire2", vjoy::VJOY_FIRE2}};
+    unsigned bit = 0;
+    for (const auto& [name, value] : kBits) {
+      if (parts[3] == name) bit = value;
+    }
+    if ((parts[2] != "0" && parts[2] != "1") || bit == 0 ||
+        (parts[4] != "down" && parts[4] != "up")) {
+      return "ERR 400 usage: remote joy <0|1> "
+             "<up|down|left|right|fire1|fire2> <down|up>\n";
+    }
+    if (std::string refused = input_refusal(); !refused.empty()) {
+      return refused;
+    }
+    SDL_Event e = {};
+    e.type = remote_joy_event();
+    e.user.code =
+        encode_remote_joy(parts[2] == "1" ? 1 : 0, bit, parts[4] == "down");
+    if (e.type == 0 || !SDL_PushEvent(&e)) {
+      return "ERR 500 " + std::string(SDL_GetError()) + "\n";
+    }
+    return "OK\n";
+  }
   if (parts[1] == "key" && parts.size() == 3) {
     // A host key pressed and released in this window, as if typed: the
     // window's own key handling runs (the keymap, then the action), so a
@@ -214,8 +391,10 @@ std::string remote_command(const std::vector<std::string>& parts) {
     return "OK\n";
   }
 #endif
-  return "ERR 400 usage: remote [take | key <name> | fullscreen "
-         "[on|off|toggle] | wait (connected|disconnected) [ms]]\n";
+  return "ERR 400 usage: remote [take | key <name> | (keydown|keyup) <name> "
+         "[shift|ctrl|alt|gui]... | type <text> | joy <0|1> <dir> <down|up> | "
+         "focus lost | fullscreen [on|off|toggle] | wait "
+         "(connected|disconnected) [ms]]\n";
 }
 
 }  // namespace
@@ -240,6 +419,12 @@ bool koncpc_action_available(int action) {
     case KONCPC_FULLSCRN:  // the window's
     case KONCPC_SCRNSHOT:  // the shown frame
     case KONCPC_DEBUG:     // this process's log
+    // Input goes to the core through the input sink (beads-3sp.4); the
+    // joystick emulation mode is the frontend's own keymap (decision D-E).
+    case KONCPC_VKBD:
+    case KONCPC_VJOY:
+    case KONCPC_PASTE:
+    case KONCPC_JOY:
       return true;
     default:
       return false;
@@ -272,7 +457,7 @@ bool koncpc_connect_menu_action(int action) {
 }
 
 std::optional<std::string> koncpc_connect_ipc(
-    const std::vector<std::string>& parts) {
+    const std::vector<std::string>& parts, const std::string& line) {
   const std::string& cmd = parts[0];
   if (cmd == "ping" || cmd == "version" || cmd == "gui" || cmd == "quit") {
     return std::nullopt;
@@ -283,11 +468,12 @@ std::optional<std::string> koncpc_connect_ipc(
         std::to_string(koncpc_connect_port()) +
         ": ping, version, gui, quit [code], pause, run, hash frame, "
         "screenshot [path | window path], remote [take | key <name> | "
-        "fullscreen [on|off|toggle] | wait "
-        "(connected|disconnected) "
-        "[ms]]. Everything else acts on a machine: ask the core.\n");
+        "(keydown|keyup) <name> [shift|ctrl|alt|gui]... | type <text> | "
+        "joy <0|1> <dir> <down|up> | focus lost | fullscreen "
+        "[on|off|toggle] | wait (connected|disconnected) [ms]]. Everything "
+        "else acts on a machine: ask the core.\n");
   }
-  if (cmd == "remote") return remote_command(parts);
+  if (cmd == "remote") return remote_command(parts, line);
   if (cmd == "pause") {
     return result_reply(session().call(remote::Command::kPause, kIpcWaitMs));
   }
@@ -366,8 +552,10 @@ bool koncpc_connect_copy_shown(std::vector<std::uint8_t>& rgb24,
 }
 
 void koncpc_connect_start() {
+  input_sink_set(&remote_input());
   remote::Options options;
   options.port = koncpc_connect_port();
+  options.notice = input_notice;
 #ifdef KONCPC_SDL
   options.sink = present_to_window;
 #endif
@@ -429,13 +617,33 @@ void toggle_fullscreen() {
 void handle_event(const SDL_Event& event) {
   switch (event.type) {
     case SDL_EVENT_KEY_DOWN: {
-      if (event.key.repeat || ui_host().any_keyboard_ui_active()) break;
-      // Only emulator commands: keys for the CPC are beads-3sp.4.
+      if (ui_host().any_keyboard_ui_active()) break;
+      // The host's chords (Cmd/Ctrl+K/O/S) are the frontend's and never
+      // reach the CPC, as locally; their actions need a local machine or the
+      // machine-control slice (beads-3sp.5), so they do nothing here yet.
+      bool const ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
+      bool const cmd_key = (event.key.mod & SDL_KMOD_GUI) != 0;
+      if (host_chord_for(event.key.key, ctrl, cmd_key, kHostChordApple,
+                         CPC.host_chords != 0) != HostChord::None) {
+        break;
+      }
       CPCScancode const scancode =
           CPC.InputMapper->CPCscancodeFromKeysym(event.key.key, event.key.mod);
       if (scancode & MOD_EMU_KEY) {
-        koncpc_menu_action(static_cast<int>(scancode));
+        // Emulator commands stay in the frontend: one per physical press.
+        if (!event.key.repeat) koncpc_menu_action(static_cast<int>(scancode));
+      } else if (!event.key.repeat) {
+        // The CPC repeats a held key itself.
+        input_sink().key(scancode, true, true);
       }
+      break;
+    }
+    case SDL_EVENT_KEY_UP: {
+      // Always sent, open dialog or not: a release the core misses would
+      // leave the key down there.
+      CPCScancode const scancode =
+          CPC.InputMapper->CPCscancodeFromKeysym(event.key.key, event.key.mod);
+      if (!(scancode & MOD_EMU_KEY)) input_sink().key(scancode, false, true);
       break;
     }
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
@@ -444,14 +652,31 @@ void handle_event(const SDL_Event& event) {
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
     case SDL_EVENT_WINDOW_MINIMIZED:
-      // Decision D-H: release what this window held down, and do not pause
-      // a core others may be watching.
-      session().post(remote::Command::kKeysRelease);
+      // Decision D-H: release what this window held down, after the keys
+      // sent before, and do not pause a core others may be watching.
+      remote_input().release_all();
+      break;
+    case SDL_EVENT_GAMEPAD_ADDED:
+    case SDL_EVENT_GAMEPAD_REMOVED:
+    case SDL_EVENT_JOYSTICK_ADDED:
+    case SDL_EVENT_JOYSTICK_REMOVED:
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
+    case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+      koncpc_handle_controller_event(event);
       break;
     case SDL_EVENT_QUIT:
       koncpc_quit_from_sdl_event();
       break;
     default:
+      if (event.type == remote_joy_event() && event.type != 0) {
+        auto const code = static_cast<unsigned>(event.user.code);
+        controller_apply_bit(static_cast<int>(code >> 16), code & 0xFFU,
+                             (code & (1U << 8)) != 0);
+      }
       break;
   }
 }

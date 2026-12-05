@@ -2101,7 +2101,9 @@ std::vector<std::string> split_semicolons(const std::string& s) {
     // (not a race -- confirmed via direct single-call repro, beads-u00m).
     bool const is_raw_text_command =
         s.compare(seg_start, 11, "input type ") == 0 ||
-        s.compare(seg_start, 9, "autotype ") == 0;
+        s.compare(seg_start, 9, "autotype ") == 0 ||
+        // A --connect frontend's own (connect_mode.cpp).
+        s.compare(seg_start, 12, "remote type ") == 0;
     size_t seg_end = pos;
     if (!is_raw_text_command) {
       while (seg_end > seg_start &&
@@ -2144,7 +2146,7 @@ std::string handle_command(const std::string& line) {
     // A --connect frontend has no machine: it answers its own few commands
     // and refuses the rest, before anything here reaches for one.
     if (koncpc_connect_mode()) {
-      if (auto reply = koncpc_connect_ipc(parts)) return *reply;
+      if (auto reply = koncpc_connect_ipc(parts, line)) return *reply;
     }
 
     // Dispatch to registered handler if available

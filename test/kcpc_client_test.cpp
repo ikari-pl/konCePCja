@@ -1854,3 +1854,191 @@ TEST(FbRingReader, ARegionNotLaidOutYetIsTryAgainAndATinyOneIsTooSmall) {
     EXPECT_EQ(reader.failure(), kcpc::FbOpenFailure::kNotYet);
   }
 }
+
+// beads-gxih: a change of controller, its EVT_CONTROL_CHANGED and any reply
+// that names the controller are ordered. A server hook holds one connection
+// at a step of a change (ControlStep) while another changes control. The
+// hold ends when the racer has made its change and been told of it (only
+// possible without the fix: the race the test is about; its event has then
+// been handed to every connection that joined before it) or when the racer
+// is found waiting for the control lock (only possible with the fix). No
+// timer.
+struct ControlRace {
+  std::mutex m;
+  std::condition_variable cv;
+  kcpc::ControlStep step = kcpc::ControlStep::kTaken;
+  std::uint32_t held = 0;  // the connection held, once it is
+  bool armed = true;
+  bool contended = false;  // the racer waits for the control lock
+  bool raced = false;      // the racer changed control and heard of it
+  bool hung = false;       // the hold ran out: neither happened
+
+  void on(kcpc::ControlStep at, std::uint32_t client) {
+    std::unique_lock lock(m);
+    if (at == kcpc::ControlStep::kContended) {
+      contended = true;
+      cv.notify_all();
+      return;
+    }
+    if (!armed || at != step) return;
+    armed = false;
+    held = client;
+    cv.notify_all();
+    // Without the fix the racer's change lands here; with it, the racer
+    // waits for this hook, and says so through kContended. Bounded: a
+    // regression fails the test (hung) instead of hanging the runner.
+    hung = !cv.wait_for(lock, std::chrono::seconds(10),
+                        [&] { return contended || raced; });
+  }
+  bool wait_held() {
+    std::unique_lock lock(m);
+    return cv.wait_for(lock, std::chrono::seconds(5),
+                       [&] { return held != 0; });
+  }
+  void racer_done() {
+    std::scoped_lock const lock(m);
+    raced = true;
+    cv.notify_all();
+  }
+};
+
+namespace {
+// The controller the last EVT_CONTROL_CHANGED among the next `count` events
+// names; 0 when fewer arrive.
+bool last_controller(kcpc::Client& client, int count, std::uint32_t& last) {
+  kcpc::ClientEvent event;
+  int seen = 0;
+  while (seen < count && client.next_event(event, 5000)) {
+    if (event.event.opcode == Opcode::kEvtControlChanged) {
+      last = event.event.controller;
+      ++seen;
+    }
+  }
+  return seen == count;
+}
+}  // namespace
+
+// Client Q's HELLO takes free control and is held before its event is
+// posted; F forces control meanwhile. Were they separate steps, every
+// client's last event would name Q while F holds control.
+TEST_F(KcpcClientTest, TheLastControlEventNamesTheController) {
+  auto race = std::make_shared<ControlRace>();
+  start_with([race](kcpc::ServerConfig& c) {
+    c.control_hook = [race](kcpc::ControlStep s, std::uint32_t client) {
+      race->on(s, client);
+    };
+  });
+  auto observer = join(kcpc::Role::kObserver);
+  auto forcer = join(kcpc::Role::kObserver);
+  ASSERT_EQ(server_.controller(), 0U);
+
+  std::unique_ptr<kcpc::Client> q;
+  std::thread q_thread([&] { q = join(kcpc::Role::kController); });
+  ASSERT_TRUE(race->wait_held());
+  std::thread f_thread([&] {
+    kcpc::ControlReply reply;
+    EXPECT_TRUE(forcer->acquire_control(/*force=*/true, reply).ok());
+    kcpc::ClientEvent own;
+    EXPECT_TRUE(wait_control(*forcer, kcpc::kControlTaken, own));
+    race->racer_done();
+  });
+  f_thread.join();
+  q_thread.join();
+  EXPECT_FALSE(race->hung) << "the server hook waited out its bound";
+  ASSERT_NE(q, nullptr);
+  ASSERT_EQ(server_.controller(), forcer->client_id());
+
+  std::uint32_t last = 0;
+  ASSERT_TRUE(last_controller(*observer, 2, last));
+  EXPECT_EQ(last, forcer->client_id())
+      << "the last EVT_CONTROL_CHANGED names client " << last << ", but "
+      << forcer->client_id() << " holds control";
+  EXPECT_TRUE(soon([&] { return !q->is_controller(); }))
+      << "client " << q->client_id() << " still believes it holds control";
+  EXPECT_TRUE(forcer->is_controller());
+}
+
+// A RUN_STATE reply read the controller (Q) and is held before it is sent;
+// F forces control meanwhile. The reply must not reach the asker after F's
+// event, or the asker ends believing Q holds control.
+TEST_F(KcpcClientTest, ARunStateReplyIsOrderedWithControlEvents) {
+  auto race = std::make_shared<ControlRace>();
+  race->step = kcpc::ControlStep::kRead;
+  race->armed = false;  // armed once the clients are in
+  start_with([race](kcpc::ServerConfig& c) {
+    c.control_hook = [race](kcpc::ControlStep s, std::uint32_t client) {
+      race->on(s, client);
+    };
+  });
+  auto q = join(kcpc::Role::kController);
+  auto asker = join(kcpc::Role::kObserver);
+  auto forcer = join(kcpc::Role::kObserver);
+  ASSERT_EQ(server_.controller(), q->client_id());
+  {
+    std::scoped_lock const lock(race->m);
+    race->armed = true;
+  }
+  std::thread ask([&] {
+    kcpc::RunState state;
+    EXPECT_TRUE(asker->run_state(state).ok());
+  });
+  ASSERT_TRUE(race->wait_held());
+  ASSERT_EQ(race->held, asker->client_id());
+  std::thread f_thread([&] {
+    kcpc::ControlReply reply;
+    EXPECT_TRUE(forcer->acquire_control(/*force=*/true, reply).ok());
+    kcpc::ClientEvent own;
+    EXPECT_TRUE(wait_control(*forcer, kcpc::kControlTaken, own));
+    race->racer_done();
+  });
+  f_thread.join();
+  ask.join();
+  EXPECT_FALSE(race->hung) << "the server hook waited out its bound";
+  ASSERT_EQ(server_.controller(), forcer->client_id());
+  // Whatever arrived, in whatever order the server sent it, the asker's
+  // word is F once F's event is in.
+  EXPECT_TRUE(soon([&] { return asker->controller() == forcer->client_id(); }));
+  kcpc::ClientEvent drained;
+  while (asker->next_event(drained, 200)) {
+  }
+  EXPECT_EQ(asker->controller(), forcer->client_id())
+      << "a RUN_STATE reply naming client " << q->client_id()
+      << " overtook the event that took control from it";
+}
+
+// Q leaves while holding control and is held before "control is free" is
+// posted; F takes the free control meanwhile. The last event must name F,
+// not "nobody".
+TEST_F(KcpcClientTest, ALeavingControllerAndATakeoverAreOrdered) {
+  auto race = std::make_shared<ControlRace>();
+  race->step = kcpc::ControlStep::kLeft;
+  start_with([race](kcpc::ServerConfig& c) {
+    c.control_hook = [race](kcpc::ControlStep s, std::uint32_t client) {
+      race->on(s, client);
+    };
+  });
+  auto observer = join(kcpc::Role::kObserver);
+  auto taker = join(kcpc::Role::kObserver);
+  auto q = join(kcpc::Role::kController);
+  ASSERT_EQ(server_.controller(), q->client_id());
+  kcpc::ClientEvent first;  // Q's own grant
+  ASSERT_TRUE(wait_control(*observer, kcpc::kControlAcquired, first));
+  std::thread leave([&] { q->close(); });
+  ASSERT_TRUE(race->wait_held());
+  std::thread t_thread([&] {
+    kcpc::ControlReply reply;
+    EXPECT_TRUE(taker->acquire_control(/*force=*/false, reply).ok());
+    kcpc::ClientEvent own;
+    EXPECT_TRUE(wait_control(*taker, kcpc::kControlAcquired, own));
+    race->racer_done();
+  });
+  t_thread.join();
+  leave.join();
+  EXPECT_FALSE(race->hung) << "the server hook waited out its bound";
+  ASSERT_TRUE(soon([&] { return server_.controller() == taker->client_id(); }));
+  std::uint32_t last = 1;
+  ASSERT_TRUE(last_controller(*observer, 2, last));
+  EXPECT_EQ(last, taker->client_id())
+      << "the last EVT_CONTROL_CHANGED names client " << last << ", but "
+      << taker->client_id() << " holds control";
+}
