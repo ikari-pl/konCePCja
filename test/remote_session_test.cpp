@@ -171,6 +171,7 @@ class RemoteSessionTest : public ::testing::Test {
     o.port = server_.port();
     o.client_name = "remote_session_test";
     o.sink = sink_.fn();
+    o.before_sink = before_sink_;
     o.after_run_state_reply = std::move(after_reply);
     o.notice = [this](const std::string& why) {
       std::scoped_lock const lock(notices_mutex_);
@@ -205,6 +206,7 @@ class RemoteSessionTest : public ::testing::Test {
   kcpc_fake::FakeDevtools devtools_;
   kcpc_fake::FakeInput input_;
   Sink sink_;
+  std::function<void()> before_sink_;  // Options::before_sink
   std::mutex notices_mutex_;
   std::vector<std::string> notices_;  // Options::notice
   remote::Session session_;
@@ -984,6 +986,155 @@ TEST_F(RemoteSessionTest, ALongPasteIsCutAndSaysWhere) {
   std::size_t none = 1;
   EXPECT_EQ(sink.type_text("ab", &none), remote::InputQueued::kQueued);
   EXPECT_EQ(none, 0u);
+}
+
+// -- The frame pump (beads-o24c) ----------------------------------------------
+
+// A request the core takes long to answer holds the session thread, never
+// the picture: frames announced meanwhile are shown, at the rate they come
+// (not only the pump's idle look at the ring), and the request still ends.
+TEST_F(RemoteSessionTest, FramesKeepComingWhileARequestIsHeld) {
+  auto gate = std::make_shared<KeyGate>();
+  GateOpener const opener{gate};
+  gate->install(input_, gate);
+  start_session();
+  ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
+            remote::InputQueued::kQueued);
+  // The session thread now waits for the KEY's reply.
+  ASSERT_TRUE(gate->wait_entered(1));
+  std::size_t const before = sink_.count();
+  constexpr int kFrames = 20;
+  for (int n = 1; n <= kFrames; ++n) {
+    publish(static_cast<std::uint8_t>(n));
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));  // > 15 ms
+  }
+  ASSERT_TRUE(soon([&] {
+    std::scoped_lock const lock(sink_.mutex);
+    return sink_.last == frame_pixels(kFrames);
+  })) << "the last frame was not shown while a request was held";
+  // Every frame or nearly: the pump woke on each EVT_FRAME, not just every
+  // idle_check_ms (100 ms: about five in 500 ms).
+  EXPECT_GE(sink_.count() - before, std::size_t{kFrames * 3 / 4});
+  EXPECT_EQ(input_.events().size(), 0u) << "the request was not held";
+  gate->release();
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 1; }));
+  EXPECT_TRUE(soon([&] { return session_.status().input_sent == 1; }));
+}
+
+// A frame in the ring that no event announced (events lost, or a pacing
+// skip that was the last frame) is shown by the pump's own look at the ring.
+TEST_F(RemoteSessionTest, AFrameNoEventAnnouncedIsShown) {
+  start_session();
+  ASSERT_EQ(sink_.count(), 0u);
+  writer_.publish(frame_pixels(5).data());  // published, not announced
+  ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  std::scoped_lock const lock(sink_.mutex);
+  EXPECT_EQ(sink_.last, frame_pixels(5));
+}
+
+// stop() while the pump is handing a frame to the sink: it returns only
+// once the frame is through (the pump is joined before the ring and what
+// the sink uses go), and nothing is shown after it.
+TEST_F(RemoteSessionTest, StopWaitsForAFrameInFlight) {
+  struct Hold {
+    std::mutex m;
+    std::condition_variable cv;
+    bool entered = false;
+    bool open = false;
+  };
+  auto hold = std::make_shared<Hold>();
+  before_sink_ = [hold] {
+    std::unique_lock lock(hold->m);
+    hold->entered = true;
+    hold->cv.notify_all();
+    hold->cv.wait(lock, [&] { return hold->open; });
+  };
+  struct Opener {
+    std::shared_ptr<Hold> hold;
+    ~Opener() {
+      {
+        std::scoped_lock const lock(hold->m);
+        hold->open = true;
+      }
+      hold->cv.notify_all();
+    }
+  };
+  Opener const opener{hold};
+  start_session();
+  publish(1);
+  {
+    std::unique_lock lock(hold->m);
+    ASSERT_TRUE(hold->cv.wait_for(lock, std::chrono::seconds(5),
+                                  [&] { return hold->entered; }));
+  }
+  std::atomic<bool> stopped{false};
+  std::thread stopper([&] {
+    session_.stop();
+    stopped = true;
+  });
+  // Not a synchronisation: stop() has nothing to wait for but the frame, so
+  // it would be back well within this if it did not wait for it.
+  auto const until =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  while (std::chrono::steady_clock::now() < until) {
+    EXPECT_FALSE(stopped.load()) << "stop() returned with a frame in flight";
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  {
+    std::scoped_lock const lock(hold->m);
+    hold->open = true;
+  }
+  hold->cv.notify_all();
+  stopper.join();
+  EXPECT_TRUE(stopped.load());
+  EXPECT_EQ(sink_.count(), 1u);
+  {
+    std::scoped_lock const lock(sink_.mutex);
+    EXPECT_EQ(sink_.last, frame_pixels(1)) << "the frame in flight was torn";
+  }
+  // Nothing runs any more: a frame in the ring is not shown.
+  writer_.publish(frame_pixels(2).data());
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  EXPECT_EQ(sink_.count(), 1u);
+  // And it starts again from scratch, a pump of its own included.
+  start_session();
+  publish(3);
+  EXPECT_TRUE(soon([&] {
+    std::scoped_lock const lock(sink_.mutex);
+    return sink_.last == frame_pixels(3);
+  }));
+}
+
+// The pump outlives a connection: after the core goes and comes back, the
+// new connection's frames are shown, at every frame again.
+TEST_F(RemoteSessionTest, FramesAreShownAgainAfterAReconnect) {
+  start_session();
+  publish(1);
+  ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  int const port = server_.port();
+  std::uint32_t const first = pid_;
+  server_.stop();
+  ASSERT_TRUE(soon([&] {
+    remote::Status const st = session_.status();
+    return st.link != remote::Link::kConnected || st.core_pid != first;
+  }));
+  if (!start_server(port, 1)) {
+    GTEST_SKIP() << "port " << port << " was taken by someone else";
+  }
+  ASSERT_TRUE(soon([&] {
+    remote::Status const st = session_.status();
+    return st.link == remote::Link::kConnected && st.core_pid == pid_;
+  })) << session_.status().why;
+  for (std::uint8_t n = 2; n <= 4; ++n) {
+    publish(n);
+    ASSERT_TRUE(soon([&] {
+      std::scoped_lock const lock(sink_.mutex);
+      return sink_.last == frame_pixels(n);
+    })) << "frame "
+        << +n << " after the reconnect";
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));  // > 15 ms
+  }
+  EXPECT_EQ(session_.status().interval, 1u);
 }
 
 namespace {

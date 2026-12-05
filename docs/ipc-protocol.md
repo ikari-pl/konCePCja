@@ -99,7 +99,12 @@ core's `ports.binary`. It builds no machine. It connects over the KCPC
 binary protocol, asks for control without forcing it, shows the core's
 frames from its shared-memory frame ring, and mirrors its run state. When
 the core goes away the window stays, says it is disconnected and tries the
-same port again.
+same port again. Frames are shown by a thread of their own, woken by
+`EVT_FRAME` (and every 100 ms, for a frame no event announced): a request
+the core is slow to answer (a step, a refresh, `pause`, `remote take`, a
+key) never holds up the picture (beads-o24c). It shows every frame, or every
+second one while the core runs unpaced or showing falls behind (`interval=2`
+in `remote`).
 
 Input (beads-3sp.4): the window's keys go through the frontend's own keymap
 and reach the core as KCPC `KEY` lines (SHIFT and CONTROL as keys of their
