@@ -156,6 +156,33 @@ enum class InputQueued : std::uint8_t {
   kFull,          // the queue is full: dropped
 };
 
+// Work of another part of the frontend that needs the connection: the
+// DevTools data cache (debug_target_remote.h, beads-3sp.6). The session
+// calls it; it never calls the client from another thread, so the session
+// thread stays the only one that does (one connection, beads-o24c).
+class SessionService {
+ public:
+  SessionService() = default;
+  virtual ~SessionService() = default;
+  SessionService(const SessionService&) = delete;
+  SessionService& operator=(const SessionService&) = delete;
+  SessionService(SessionService&&) = delete;
+  SessionService& operator=(SessionService&&) = delete;
+
+  // Session thread: a new connection is up (HELLO, subscribed, run state
+  // read), or the one there was is gone. What the last one said is stale.
+  virtual void on_connected(kcpc::Client& client) = 0;
+  virtual void on_disconnected() = 0;
+  // The client's reader thread: an event arrived. Note it and return: no
+  // request from here (this thread delivers the replies), no wait.
+  virtual void on_event(const kcpc::ClientEvent& event) = 0;
+  // Session thread, every turn of its loop while connected, after the
+  // queued commands and the frame: do what is due. Returns how many
+  // milliseconds until something is due again, or -1 for nothing until an
+  // event or Session::wake().
+  virtual int service(kcpc::Client& client) = 0;
+};
+
 // Called on the session thread with the shown frame (RGB24, width x height,
 // stride width * 3), always the same buffer.
 using FrameSink =
@@ -182,6 +209,9 @@ struct Options {
   // How often the session looks at the connection while nothing happens:
   // a connection that ended is noticed within this.
   int idle_check_ms = 100;
+  // Runs beside the session's own work on its thread (may be null). Not
+  // owned: it must outlive the session thread (stop() first).
+  SessionService* service = nullptr;
   // How much input may wait for the session thread (see "Input").
   std::size_t max_queued_input = 256;
   // Told, on the session thread, when input already queued is given up (a
@@ -229,6 +259,9 @@ class Session {
   // The frame shown last, copied; false before the first.
   bool copy_shown(std::vector<std::uint8_t>& rgb24, std::uint64_t& seq,
                   bool& paused) const;
+  // Wakes the session thread for its service (a window asked for data the
+  // cache does not have). Any thread; returns at once.
+  void wake();
   // Waits until the link is `link`; false on timeout or stop(). `seen`
   // (may be null) gets the status the wait ended on, taken under the same
   // lock as the check.
@@ -319,6 +352,7 @@ class Session {
   bool frame_pending_ = false;
   std::uint64_t frame_number_ = 0;
   bool stop_pending_ = false;
+  bool wake_pending_ = false;     // wake(): the service has work
   std::uint64_t run_events_ = 0;  // EVT_STOPPED and EVT_RESUMED seen
   // The one frame buffer the sink is handed (its address never changes once
   // sized) and whether it holds a frame.

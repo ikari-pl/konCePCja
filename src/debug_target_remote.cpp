@@ -1,0 +1,1136 @@
+#include "debug_target_remote.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <iterator>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+
+#include "log.h"
+
+namespace remote {
+
+namespace {
+
+constexpr std::uint32_t kSpaceSize = 0x10000;
+// Ranges of one view less than this far apart are read as one.
+constexpr std::uint32_t kMergeGap = 64;
+// Tickets answered and not waited for are forgotten beyond this many.
+constexpr std::size_t kMaxDone = 64;
+// Notes for the user not yet shown are dropped beyond this many, oldest
+// first.
+constexpr std::size_t kMaxNotes = 16;
+
+std::uint32_t resolve(const dbg::Interest& in, const kcpc::Regs& regs) {
+  int base = in.offset;
+  if (in.anchor == dbg::Anchor::kPc) base += regs.pc;
+  if (in.anchor == dbg::Anchor::kSp) base += regs.sp;
+  return static_cast<std::uint32_t>(base) & 0xFFFFU;
+}
+
+int view_index(dbg::View view) { return static_cast<int>(view); }
+
+std::uint8_t space_of(dbg::View view) {
+  return static_cast<std::uint8_t>(
+      view == dbg::View::kCpu ? kcpc::MemSpace::kCpu : kcpc::MemSpace::kCpuRam);
+}
+
+std::string refusal_text(const kcpc::Result& r) {
+  switch (r.outcome) {
+    case kcpc::Outcome::kClosed:
+      return "not connected to the core";
+    case kcpc::Outcome::kTimeout:
+      return "the core did not answer";
+    case kcpc::Outcome::kBadReply:
+      return "the core's answer was short";
+    case kcpc::Outcome::kReplied:
+      break;
+  }
+  switch (r.status) {
+    case kcpc::Status::kNotController:
+      return "another client controls the core";
+    case kcpc::Status::kBusy:
+      return "the core is busy (a step is under way)";
+    case kcpc::Status::kLimitReached:
+      return "no breakpoint comparator is free for the step";
+    default:
+      break;
+  }
+  if (!r.message.empty()) return r.message;
+  return "refused (status " + std::to_string(static_cast<int>(r.status)) + ")";
+}
+
+}  // namespace
+
+// Declared in debug_target_remote.h; debug_target_ipc.cpp calls it.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+void debug_copy_regs(const kcpc::Regs& from, t_z80regs& to) {
+  to.AF.d = from.af;
+  to.BC.d = from.bc;
+  to.DE.d = from.de;
+  to.HL.d = from.hl;
+  to.IX.d = from.ix;
+  to.IY.d = from.iy;
+  to.SP.d = from.sp;
+  to.PC.d = from.pc;
+  to.AFx.d = from.af_alt;
+  to.BCx.d = from.bc_alt;
+  to.DEx.d = from.de_alt;
+  to.HLx.d = from.hl_alt;
+  to.I = from.i;
+  to.R = from.r;
+  to.IFF1 = from.iff1;
+  to.IFF2 = from.iff2;
+  to.IM = from.im;
+  to.HALT = from.halt;
+}
+
+namespace {
+
+byte read_snapshot(const void* context, word addr) {
+  const auto* snapshot = static_cast<const DebugSnapshot*>(context);
+  return snapshot == nullptr ? 0 : snapshot->at(dbg::View::kCpu, addr);
+}
+
+}  // namespace
+
+bool DebugSnapshot::has(dbg::View view, std::uint16_t addr,
+                        std::uint32_t len) const {
+  const std::vector<std::uint8_t>& bits = known[view_index(view)];
+  if (len == 0) return true;
+  if (bits.empty()) return false;
+  len = std::min(len, kSpaceSize);
+  for (std::uint32_t i = 0; i < len; ++i) {
+    std::uint32_t const a = (addr + i) & 0xFFFFU;
+    if ((bits[a >> 3] & (1U << (a & 7))) == 0) return false;
+  }
+  return true;
+}
+
+void DebugSnapshot::store(dbg::View view, std::uint32_t addr,
+                          const std::vector<std::uint8_t>& data) {
+  int const v = view_index(view);
+  if (bytes[v].empty()) {
+    bytes[v].assign(kSpaceSize, 0);
+    known[v].assign(kSpaceSize / 8, 0);
+  }
+  for (std::size_t i = 0; i < data.size(); ++i) {
+    std::uint32_t const a = (addr + static_cast<std::uint32_t>(i)) & 0xFFFFU;
+    bytes[v][a] = data[i];
+    known[v][a >> 3] =
+        static_cast<std::uint8_t>(known[v][a >> 3] | (1U << (a & 7)));
+  }
+}
+
+// Declared in debug_target_remote.h; debug_target_ipc.cpp calls it.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+kcpc::RegsSetRequest debug_regs_edit(const t_z80regs& edited,
+                                     const kcpc::Regs& base) {
+  kcpc::RegsSetRequest request;
+  request.regs = base;
+  struct Field {
+    std::uint16_t now;
+    std::uint16_t* wire;
+  };
+  const Field fields[] = {
+      {edited.AF.w.l, &request.regs.af},
+      {edited.BC.w.l, &request.regs.bc},
+      {edited.DE.w.l, &request.regs.de},
+      {edited.HL.w.l, &request.regs.hl},
+      {edited.IX.w.l, &request.regs.ix},
+      {edited.IY.w.l, &request.regs.iy},
+      {edited.SP.w.l, &request.regs.sp},
+      {edited.PC.w.l, &request.regs.pc},
+      {edited.AFx.w.l, &request.regs.af_alt},
+      {edited.BCx.w.l, &request.regs.bc_alt},
+      {edited.DEx.w.l, &request.regs.de_alt},
+      {edited.HLx.w.l, &request.regs.hl_alt},
+  };
+  // Bit N of the mask is the Nth field of the block (section 12).
+  for (std::size_t bit = 0; bit < std::size(fields); ++bit) {
+    if (fields[bit].now != *fields[bit].wire) {
+      *fields[bit].wire = fields[bit].now;
+      request.mask |= 1U << bit;
+    }
+  }
+  if (edited.I != base.i) {
+    request.regs.i = edited.I;
+    request.mask |= 1U << 12;
+  }
+  if (edited.R != base.r) {
+    request.regs.r = edited.R;
+    request.mask |= 1U << 13;
+  }
+  return request;
+}
+
+std::uint8_t DebugSnapshot::at(dbg::View view, std::uint16_t addr) const {
+  const std::vector<std::uint8_t>& mem = bytes[view_index(view)];
+  return mem.empty() ? 0 : mem[addr];
+}
+
+bool DebugSnapshot::covers(const std::vector<dbg::Interest>& interests) const {
+  for (const dbg::Interest& in : interests) {
+    if (in.anchor != dbg::Anchor::kAbsolute && !have_regs) return false;
+    if (!has(in.view, static_cast<std::uint16_t>(resolve(in, regs)), in.len)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Declared in debug_target_remote.h; the tests call it.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+std::vector<DebugRange> debug_plan_ranges(
+    const std::vector<dbg::Interest>& interests, const kcpc::Regs& regs,
+    std::uint32_t gap, std::size_t max_per_view) {
+  std::vector<DebugRange> out;
+  for (int v = 0; v < dbg::kViewCount; ++v) {
+    auto const view = static_cast<dbg::View>(v);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;  // [from, to)
+    for (const dbg::Interest& in : interests) {
+      if (in.view != view || in.len == 0) continue;
+      std::uint32_t const len = std::min(in.len, kSpaceSize);
+      std::uint32_t const from = resolve(in, regs);
+      std::uint32_t const to = from + len;
+      if (to <= kSpaceSize) {
+        spans.emplace_back(from, to);
+      } else {
+        spans.emplace_back(from, kSpaceSize);
+        spans.emplace_back(0, to - kSpaceSize);
+      }
+    }
+    if (spans.empty()) continue;
+    std::sort(spans.begin(), spans.end());
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> merged;
+    for (const auto& span : spans) {
+      if (!merged.empty() && span.first <= merged.back().second + gap) {
+        merged.back().second = std::max(merged.back().second, span.second);
+      } else {
+        merged.push_back(span);
+      }
+    }
+    // Too many: join the two neighbours closest together until few enough.
+    while (merged.size() > std::max<std::size_t>(max_per_view, 1)) {
+      std::size_t best = 0;
+      for (std::size_t i = 1; i + 1 < merged.size(); ++i) {
+        if (merged[i + 1].first - merged[i].second <
+            merged[best + 1].first - merged[best].second) {
+          best = i;
+        }
+      }
+      merged[best].second = merged[best + 1].second;
+      merged.erase(merged.begin() + static_cast<std::ptrdiff_t>(best) + 1);
+    }
+    for (const auto& span : merged) {
+      out.push_back({view, span.first, span.second - span.first});
+    }
+  }
+  return out;
+}
+
+DisassembledLine debug_disassemble(const DebugSnapshot& snapshot, word addr) {
+  // disassemble_one() fills it in.
+  // NOLINTNEXTLINE(misc-const-correctness)
+  DisassembledCode code;
+  std::vector<dword> entry_points;
+  return disassemble_one(addr, code, entry_points, read_snapshot, &snapshot);
+}
+
+DebugTarget::DebugTarget(Session& session, DebugTiming timing)
+    : session_(session), timing_(timing) {}
+
+void DebugTarget::set_notify(std::function<void(const std::string&)> notify) {
+  notify_ = std::move(notify);
+}
+
+// ---------------------------------------------------------------------------
+// The render thread
+// ---------------------------------------------------------------------------
+
+void DebugTarget::begin_frame() {
+  Clock::time_point const now = Clock::now();
+  std::shared_ptr<const DebugSnapshot> snap;
+  bool connected = false;
+  {
+    std::scoped_lock const lock(mutex_);
+    snap = published_;
+    connected = connected_;
+    frame_error_ = failures_ > 0 ? last_error_ : std::string();
+  }
+  // What the windows showed last frame, handed to the cache. A range it
+  // lacks is fetched now, not at the next poll: a window moved or opened.
+  // A range derived from the content (the Stack's return-address context)
+  // moves with every refresh of a running core, so it only starts one early
+  // while the core is paused; running, the next refresh due brings it.
+  bool const lacking = [&] {
+    if (!connected || frame_interests_.empty()) return false;
+    bool const paused = frame_status_.paused;
+    for (const dbg::Interest& i : frame_interests_) {
+      if (i.derived && !paused) continue;
+      if (!snap || !snap->covers({i})) return true;
+    }
+    return false;
+  }();
+  bool wake = false;
+  {
+    std::scoped_lock const lock(mutex_);
+    window_interests_.swap(frame_interests_);
+    window_time_ = now;
+    if (lacking && !wanted_) {
+      wanted_ = true;
+      wake = true;
+    }
+  }
+  frame_interests_.clear();
+  if (wake) session_.wake();
+  if (snap != nullptr && snap->generation != frame_gen_) {
+    frame_gen_ = snap->generation;
+    frame_snap_ = snap;
+    // A new refresh replaces what an edit left in the fields: the core has
+    // answered it by now, so the refresh shows its result.
+    if (snap->have_regs) debug_copy_regs(snap->regs, frame_regs_);
+  }
+  frame_status_ = session_.status();
+}
+
+const char* DebugTarget::stale_reason() const {
+  return frame_error_.empty() ? nullptr : frame_error_.c_str();
+}
+
+bool DebugTarget::has_state(const char*& why) const {
+  if (frame_status_.link != Link::kConnected) {
+    why = "Not connected to the core";
+    return false;
+  }
+  if (frame_snap_ == nullptr || !frame_snap_->have_regs) {
+    why = frame_error_.empty() ? "Reading the core..." : frame_error_.c_str();
+    return false;
+  }
+  why = nullptr;
+  return true;
+}
+
+bool DebugTarget::can_control(const char*& why) const {
+  if (frame_status_.link != Link::kConnected) {
+    why = "Not connected to the core";
+    return false;
+  }
+  if (!frame_status_.is_controller()) {
+    why =
+        "Another client controls the core: take control (the topbar, or "
+        "'remote take') to step or edit it";
+    return false;
+  }
+  why = nullptr;
+  return true;
+}
+
+bool DebugTarget::regs_editable() const {
+  const char* why = nullptr;
+  return frame_status_.paused && can_control(why) && frame_snap_ != nullptr &&
+         frame_snap_->have_regs;
+}
+
+const char* DebugTarget::regs_locked_hint() const {
+  const char* why = nullptr;
+  if (!can_control(why)) return "(another client controls the core)";
+  return "(pause to edit registers)";
+}
+
+void DebugTarget::commit_regs() {
+  if (frame_snap_ == nullptr || !frame_snap_->have_regs) return;
+  kcpc::RegsSetRequest const request =
+      debug_regs_edit(frame_regs_, frame_snap_->regs);
+  if (request.mask != 0) submit_regs(request);
+}
+
+void DebugTarget::set_pc(word pc) {
+  kcpc::RegsSetRequest request;
+  request.mask = kcpc::kRegBitPc;
+  request.regs.pc = pc;
+  submit_regs(request);
+}
+
+bool DebugTarget::tstates(std::uint64_t& out) const {
+  out = 0;
+  return false;  // KCPC carries no T-state counter
+}
+
+void DebugTarget::want(const dbg::Interest& interest) {
+  frame_interests_.push_back(interest);
+}
+
+byte DebugTarget::read(dbg::View view, word addr) const {
+  return frame_snap_ == nullptr ? 0 : frame_snap_->at(view, addr);
+}
+
+bool DebugTarget::known(dbg::View view, word addr, std::uint32_t len) const {
+  return frame_snap_ != nullptr && frame_snap_->has(view, addr, len);
+}
+
+bool DebugTarget::write(word addr, byte value) {
+  submit_write(addr, value);
+  return true;
+}
+
+bool DebugTarget::slot_in_rom(int slot) const {
+  if (frame_snap_ == nullptr || !frame_snap_->have_info) return false;
+  std::uint8_t const mode = frame_snap_->info.rom_config;
+  if (slot == 0) return (mode & 0x04) == 0;  // lower ROM on
+  if (slot == 3) return (mode & 0x08) == 0;  // upper ROM on
+  return false;
+}
+
+byte DebugTarget::ram_config() const {
+  return frame_snap_ != nullptr && frame_snap_->have_info
+             ? frame_snap_->info.ram_config
+             : 0;
+}
+
+byte DebugTarget::rom_config() const {
+  return frame_snap_ != nullptr && frame_snap_->have_info
+             ? frame_snap_->info.rom_config
+             : 0;
+}
+
+byte DebugTarget::ram_bank() const {
+  return ram_config() & 7;  // the banking field, as the bridge mirrors it
+}
+
+DisassembledLine DebugTarget::disassemble(dword addr, DisassembledCode& code,
+                                          std::vector<dword>& entry_points) {
+  return disassemble_one(addr, code, entry_points, read_snapshot,
+                         frame_snap_.get());
+}
+
+void DebugTarget::breakpoint_snapshots(
+    std::vector<BreakpointSnapshot>& bps, std::vector<WatchpointSnapshot>& wps,
+    std::vector<IOBreakpointSnapshot>& iobps) {
+  bps.clear();
+  wps.clear();
+  iobps.clear();
+}
+
+void DebugTarget::add_breakpoint(word /*addr*/) {
+  std::scoped_lock const lock(mutex_);
+  note_locked("Breakpoints on a remote core: not in this version");
+}
+
+void DebugTarget::del_breakpoint(word addr) { add_breakpoint(addr); }
+
+bool DebugTarget::stopped() const { return frame_status_.paused; }
+
+bool DebugTarget::step_running() const {
+  return step_running_.load(std::memory_order_acquire);
+}
+
+void DebugTarget::poll_step_outcome() {
+  std::deque<std::string> notes;
+  {
+    std::scoped_lock const lock(mutex_);
+    notes.swap(notes_);
+  }
+  if (!notify_) return;
+  for (const std::string& note : notes) notify_(note);
+}
+
+void DebugTarget::start_step(kcpc::StepMode mode, word addr, const char* what) {
+  if (step_running_.exchange(true, std::memory_order_acq_rel)) return;
+  Action action;
+  action.kind = ActionKind::kStep;
+  action.step.mode = static_cast<std::uint8_t>(mode);
+  action.step.addr = addr;
+  if (kcpc::step_mode_walks(mode))
+    action.step.timeout_ms = timing_.step_timeout_ms;
+  {
+    std::scoped_lock const lock(mutex_);
+    step_what_ = what;
+    step_request_ = 0;
+    step_sent_ = false;
+    overrun_since_send_ = false;
+    stops_since_send_.clear();
+    step_outcome_.clear();
+    if (!connected_) {
+      finish_step_locked(0, "not connected to the core");
+      return;
+    }
+    action.ticket = ++tickets_;
+    actions_.push_back(action);
+  }
+  session_.wake();
+}
+
+void DebugTarget::step_in() { start_step(kcpc::StepMode::kIn, 0, "Step In"); }
+
+void DebugTarget::step_over() {
+  start_step(kcpc::StepMode::kOver, 0, "Step Over");
+}
+
+void DebugTarget::step_out() {
+  start_step(kcpc::StepMode::kOut, 0, "Step Out");
+}
+
+void DebugTarget::run_to(word addr) {
+  start_step(kcpc::StepMode::kTo, addr, "Run to here");
+}
+
+void DebugTarget::run_pause_toggle() { session_.post(Command::kTogglePause); }
+
+void DebugTarget::run() { session_.post(Command::kRun); }
+
+void DebugTarget::pause() { session_.post(Command::kPause); }
+
+// ---------------------------------------------------------------------------
+// The session thread and the reader thread
+// ---------------------------------------------------------------------------
+
+void DebugTarget::on_connected(kcpc::Client& client) {
+  std::scoped_lock const lock(mutex_);
+  connected_ = true;
+  client_id_ = client.client_id();
+  stale_ = true;  // whatever the last connection read is another moment's
+  refresh_.reset();
+  retry_after_ = {};
+  failures_ = 0;
+  last_error_.clear();
+}
+
+void DebugTarget::on_disconnected() {
+  {
+    std::scoped_lock const lock(mutex_);
+    bool const nothing = !connected_ && actions_.empty() &&
+                         !step_running_.load(std::memory_order_acquire) &&
+                         (published_ == nullptr || !published_->have_regs);
+    connected_ = false;
+    client_id_ = 0;
+    refresh_.reset();  // its replies will not come
+    for (const Action& action : actions_) {
+      if (action.kind != ActionKind::kStep) {
+        done_.push_back({action.ticket, "not connected to the core"});
+      }
+    }
+    actions_.clear();
+    if (step_running_.load(std::memory_order_acquire)) {
+      finish_step_locked(0, "the connection to the core ended");
+    }
+    cv_.notify_all();
+    if (nothing) return;  // a retry that failed again: nothing to forget
+  }
+  publish_empty();
+}
+
+void DebugTarget::on_event(const kcpc::ClientEvent& event) {
+  const kcpc::Event& e = event.event;
+  std::scoped_lock const lock(mutex_);
+  switch (e.opcode) {
+    case kcpc::Opcode::kEvtStopped: {
+      stale_ = true;  // live while stopped: refetch after every stop
+      auto const reason = static_cast<kcpc::StopReason>(e.reason);
+      if (reason == kcpc::StopReason::kBreakpoint ||
+          reason == kcpc::StopReason::kWatchpoint ||
+          reason == kcpc::StopReason::kIoBreakpoint) {
+        breakpoint_stops_.fetch_add(1, std::memory_order_acq_rel);
+      }
+      if (!step_running_.load(std::memory_order_acquire) || !step_sent_) break;
+      Stop const stop{e.cause_client, e.cause_request, e.reason};
+      if (step_request_ == 0) {
+        // The step's reply has not reached the session thread yet: it
+        // matches the stop to its request when it does.
+        stops_since_send_.push_back(stop);
+        break;
+      }
+      if (ends_step_locked(stop, step_request_)) {
+        finish_step_locked(e.reason, "");
+      }
+      break;
+    }
+    case kcpc::Opcode::kEvtReset:
+    case kcpc::Opcode::kEvtControlChanged:
+      // A frontend that just took control edits against fresh registers.
+      stale_ = true;
+      break;
+    case kcpc::Opcode::kEvtOverrun:
+      // Events were lost: a stop among them, perhaps the step's.
+      stale_ = true;
+      if (step_running_.load(std::memory_order_acquire) && step_sent_) {
+        if (step_request_ != 0) {
+          finish_step_locked(0, "");
+        } else {
+          overrun_since_send_ = true;
+        }
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+bool DebugTarget::ends_step_locked(const Stop& stop,
+                                   std::uint32_t request) const {
+  // The one stop that names the step (its end, or a breakpoint on its way).
+  if (stop.cause_client == client_id_ && stop.cause_request == request) {
+    return true;
+  }
+  // Somebody's pause ends a walk; it names the pause, and reaches the client
+  // that stepped as well. Not a pause of ours sent before the step: request
+  // ids grow, so its stop is the end of that pause, not of this step.
+  if (stop.reason == static_cast<std::uint8_t>(kcpc::StopReason::kPaused)) {
+    return stop.cause_client != client_id_ || stop.cause_request == 0 ||
+           stop.cause_request >= request;
+  }
+  return false;
+}
+
+void DebugTarget::finish_step_locked(std::uint8_t reason,
+                                     const std::string& refusal) {
+  std::string const what = step_what_;
+  step_request_ = 0;
+  step_sent_ = false;
+  overrun_since_send_ = false;
+  stops_since_send_.clear();
+  if (!refusal.empty()) {
+    step_outcome_ = what + ": " + refusal;
+  } else if (reason ==
+             static_cast<std::uint8_t>(kcpc::StopReason::kStepTimeout)) {
+    step_outcome_ = what + " timed out";
+  } else if (reason ==
+             static_cast<std::uint8_t>(kcpc::StopReason::kStepStalled)) {
+    step_outcome_ = what + ": this never returns";
+  } else {
+    step_outcome_.clear();
+  }
+  if (!step_outcome_.empty()) note_locked(step_outcome_);
+  step_running_.store(false, std::memory_order_release);
+  cv_.notify_all();
+}
+
+void DebugTarget::note_locked(const std::string& note) {
+  if (!notes_.empty() && notes_.back() == note) return;
+  notes_.push_back(note);
+  while (notes_.size() > kMaxNotes) notes_.pop_front();
+}
+
+std::vector<dbg::Interest> DebugTarget::interests_locked(
+    Clock::time_point now) const {
+  std::vector<dbg::Interest> out;
+  if (now - window_time_ < std::chrono::milliseconds(timing_.interest_ttl_ms)) {
+    out = window_interests_;
+  }
+  for (const auto& ask : ipc_asks_) {
+    out.insert(out.end(), ask.second.begin(), ask.second.end());
+  }
+  return out;
+}
+
+bool DebugTarget::forced_locked() const {
+  // A fetch still waiting whose request no refresh has answered yet.
+  std::uint64_t const answered =
+      published_ != nullptr ? published_->answers : 0;
+  return !ipc_asks_.empty() && ipc_asks_.rbegin()->first > answered;
+}
+
+int DebugTarget::service(kcpc::Client& client) {
+  while (true) {
+    // Taken off the queue under the lock below.
+    // NOLINTNEXTLINE(misc-const-correctness)
+    Action action;
+    {
+      std::scoped_lock const lock(mutex_);
+      if (actions_.empty()) break;
+      action = actions_.front();
+      actions_.pop_front();
+    }
+    run_action(client, action);
+  }
+
+  Clock::time_point const now = Clock::now();
+  {
+    std::scoped_lock const lock(mutex_);
+    if (step_running_.load(std::memory_order_acquire) && step_request_ != 0 &&
+        now >= step_deadline_) {
+      finish_step_locked(0, "the core never said how it ended");
+    }
+    if (refresh_ == nullptr && !forced_locked() &&
+        interests_locked(now).empty()) {
+      return -1;  // nothing on screen: nothing to fetch, whatever is stale
+    }
+  }
+  bool const in_flight = [this] {
+    std::scoped_lock const lock(mutex_);
+    return refresh_ != nullptr;
+  }();
+  if (in_flight) return advance_refresh(client);
+
+  bool const paused = session_.status().paused;
+  std::vector<dbg::Interest> ask;
+  std::uint64_t answers = 0;
+  {
+    std::scoped_lock const lock(mutex_);
+    ask = interests_locked(now);
+    answers = asked_;
+    bool const forced = forced_locked();
+    if (ask.empty() && !forced) return -1;
+    bool const live =
+        force_live_.load(std::memory_order_acquire) ||
+        std::any_of(ask.begin(), ask.end(),
+                    [](const dbg::Interest& i) { return i.live; });
+    int period = paused ? timing_.paused_ms : timing_.running_ms;
+    if (live) period = timing_.live_ms;
+    auto const since = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now - last_refresh_)
+                           .count();
+    if (now < retry_after_) {
+      return static_cast<int>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(retry_after_ -
+                                                                now)
+              .count());
+    }
+    bool const due = forced || stale_ || wanted_ || since >= period;
+    if (!due) return static_cast<int>(period - since);
+    stale_ = false;
+    wanted_ = false;
+    last_refresh_ = now;
+  }
+  start_refresh(client, ask, answers, paused);
+  return advance_refresh(client);
+}
+
+void DebugTarget::start_refresh(kcpc::Client& client,
+                                const std::vector<dbg::Interest>& ask,
+                                std::uint64_t answers, bool paused) {
+  auto r = std::make_shared<Refresh>();
+  r->started = Clock::now();
+  r->snap = std::make_shared<DebugSnapshot>();
+  r->answers = answers;
+  r->max_ranges =
+      paused ? timing_.max_ranges_paused : timing_.max_ranges_running;
+  std::vector<dbg::Interest> absolute;
+  for (const dbg::Interest& i : ask) {
+    (i.anchor == dbg::Anchor::kAbsolute ? absolute : r->anchored).push_back(i);
+  }
+  bool need_info = true;
+  {
+    std::scoped_lock const lock(mutex_);
+    refresh_ = r;
+    if (!paused && published_ != nullptr && published_->have_info &&
+        ++since_info_ < timing_.info_every_running) {
+      need_info = false;
+      r->snap->info = published_->info;
+      r->snap->have_info = true;
+    } else {
+      since_info_ = 0;
+    }
+    r->outstanding = need_info ? 2 : 1;  // REGS_GET, MEM_INFO
+    r->requests = r->outstanding;
+  }
+  // Every request at once: the core's gate answers them at one frame
+  // boundary. The replies land on the reader thread, which only stores them
+  // and wakes the session thread.
+  std::weak_ptr<Refresh> const weak = r;
+  auto landed = [this, weak](const std::function<void(Refresh&)>& apply) {
+    {
+      std::scoped_lock const lock(mutex_);
+      std::shared_ptr<Refresh> const now = weak.lock();
+      if (now == nullptr || now != refresh_) return;  // a refresh given up
+      apply(*now);
+      --now->outstanding;
+    }
+    session_.wake();
+  };
+  bool sent =
+      client.send(
+          kcpc::Opcode::kRegsGet, {}, [landed](const kcpc::Reply& reply) {
+            landed([&reply](Refresh& rf) {
+              kcpc::Reader rd(reply.fields);
+              if (!reply.ok() || !kcpc::read_stamp(rd, rf.snap->stamp) ||
+                  !kcpc::read_regs(rd, rf.snap->regs)) {
+                rf.error = "REGS_GET: " + refusal_text(reply);
+                return;
+              }
+              rf.snap->have_regs = true;
+              rf.regs_done = true;
+            });
+          }) != 0;
+  sent = sent && (!need_info || client.send(kcpc::Opcode::kMemInfo, {},
+                                            [landed](const kcpc::Reply& reply) {
+                                              landed([&reply](Refresh& rf) {
+                                                kcpc::Reader rd(reply.fields);
+                                                rf.snap->have_info =
+                                                    reply.ok() &&
+                                                    kcpc::read_mem_info(
+                                                        rd, rf.snap->info);
+                                              });
+                                            }) != 0);
+  sent = sent && send_reads(client, r,
+                            debug_plan_ranges(absolute, kcpc::Regs{}, kMergeGap,
+                                              r->max_ranges));
+  if (!sent) {
+    std::scoped_lock const lock(mutex_);
+    if (refresh_ == r && r->error.empty())
+      r->error = "a request could not be sent";
+  }
+}
+
+bool DebugTarget::send_reads(kcpc::Client& client,
+                             const std::shared_ptr<Refresh>& r,
+                             const std::vector<DebugRange>& ranges) {
+  std::weak_ptr<Refresh> const weak = r;
+  for (const DebugRange& range : ranges) {
+    {
+      std::scoped_lock const lock(mutex_);
+      ++r->outstanding;
+      ++r->requests;
+    }
+    kcpc::MemReadRequest request;
+    request.space = space_of(range.view);
+    request.addr = range.addr;
+    request.len = range.len;
+    kcpc::Writer w;
+    kcpc::write_mem_read_request(w, request);
+    std::uint32_t const id =
+        client.send(kcpc::Opcode::kMemRead, w.data(),
+                    [this, weak, range](const kcpc::Reply& reply) {
+                      {
+                        std::scoped_lock const lock(mutex_);
+                        std::shared_ptr<Refresh> const now = weak.lock();
+                        if (now == nullptr || now != refresh_) return;
+                        kcpc::Reader rd(reply.fields);
+                        kcpc::Stamp stamp;
+                        std::vector<std::uint8_t> data;
+                        if (!reply.ok() || !kcpc::read_stamp(rd, stamp) ||
+                            !rd.bytes(data) || data.size() != range.len) {
+                          now->error = "MEM_READ: " + refusal_text(reply);
+                        } else {
+                          now->snap->store(range.view, range.addr, data);
+                        }
+                        --now->outstanding;
+                      }
+                      session_.wake();
+                    });
+    if (id == 0) return false;
+  }
+  return true;
+}
+
+int DebugTarget::advance_refresh(kcpc::Client& client) {
+  Clock::time_point const now = Clock::now();
+  std::shared_ptr<Refresh> r;
+  bool send_anchored = false;
+  {
+    std::scoped_lock const lock(mutex_);
+    r = refresh_;
+    if (r == nullptr) return 0;
+    if (!r->error.empty()) {
+      refresh_failed_locked(r->error, now);
+      return timing_.retry_ms;
+    }
+    auto const budget = std::chrono::milliseconds(timing_.refresh_budget_ms);
+    if (now - r->started > budget) {
+      refresh_failed_locked("the core took longer than " +
+                                std::to_string(timing_.refresh_budget_ms) +
+                                " ms to answer a refresh",
+                            now);
+      return timing_.retry_ms;
+    }
+    if (r->regs_done && !r->anchored_sent) {
+      r->anchored_sent = true;
+      send_anchored = !r->anchored.empty();
+    }
+  }
+  if (send_anchored &&
+      !send_reads(client, r,
+                  debug_plan_ranges(r->anchored, r->snap->regs, kMergeGap,
+                                    r->max_ranges))) {
+    std::scoped_lock const lock(mutex_);
+    if (refresh_ == r && r->error.empty())
+      r->error = "a request could not be sent";
+  }
+  std::shared_ptr<DebugSnapshot> snap;
+  {
+    std::scoped_lock const lock(mutex_);
+    if (refresh_ != r) return 0;
+    if (!r->error.empty()) {
+      refresh_failed_locked(r->error, now);
+      return timing_.retry_ms;
+    }
+    if (!r->anchored_sent || r->outstanding > 0) {
+      // Replies outstanding: the reader wakes the session thread for each.
+      auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(
+          r->started + std::chrono::milliseconds(timing_.refresh_budget_ms) -
+          now);
+      return static_cast<int>(std::max<std::int64_t>(1, left.count()));
+    }
+    snap = r->snap;
+    refresh_.reset();
+    snap->generation = ++generation_;
+    snap->answers = r->answers;
+    published_ = snap;
+    landed_ = now;
+    have_landed_ = true;
+    refresh_ms_ =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - r->started)
+            .count();
+    refresh_requests_ = r->requests;
+    failures_ = 0;
+    last_error_.clear();
+    retry_after_ = {};
+  }
+  refreshes_.fetch_add(1, std::memory_order_acq_rel);
+  cv_.notify_all();
+  return 0;  // the next turn says when the next refresh is due
+}
+
+void DebugTarget::refresh_failed_locked(const std::string& why,
+                                        Clock::time_point now) {
+  refresh_.reset();
+  stale_ = true;
+  ++failures_;
+  if (failures_ == 1) {
+    LOG_WARNING("--connect: a DevTools refresh failed: " << why);
+  }
+  last_error_ = why;
+  int const shift = std::min(failures_ - 1, 4);
+  int const wait = std::min(timing_.retry_ms << shift, timing_.retry_max_ms);
+  retry_after_ = now + std::chrono::milliseconds(wait);
+  cv_.notify_all();
+}
+
+void DebugTarget::publish_empty() {
+  auto snap = std::make_shared<DebugSnapshot>();
+  {
+    std::scoped_lock const lock(mutex_);
+    snap->generation = ++generation_;
+    snap->answers = published_ != nullptr ? published_->answers : 0;
+    published_ = std::move(snap);
+  }
+  cv_.notify_all();
+}
+
+void DebugTarget::republish_locked() {
+  if (published_ == nullptr) return;
+  auto again = std::make_shared<DebugSnapshot>(*published_);
+  again->generation = ++generation_;
+  published_ = std::move(again);
+}
+
+void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
+  kcpc::Stamp stamp;
+  kcpc::Result r;
+  {
+    // A refresh in flight read the core before this change: its replies
+    // are dropped, and the change marks the cache stale for a new one.
+    std::scoped_lock const lock(mutex_);
+    if (refresh_ != nullptr) {
+      refresh_.reset();
+      stale_ = true;
+    }
+  }
+  switch (action.kind) {
+    case ActionKind::kStep: {
+      {
+        std::scoped_lock const lock(mutex_);
+        step_sent_ = true;
+        std::uint32_t const timeout = action.step.timeout_ms != 0
+                                          ? action.step.timeout_ms
+                                          : kcpc::kDefaultStepTimeoutMs;
+        step_deadline_ = Clock::now() + std::chrono::milliseconds(timeout) +
+                         std::chrono::milliseconds(timing_.step_grace_ms);
+      }
+      std::uint32_t id = 0;
+      r = client.step(action.step, id);
+      std::scoped_lock const lock(mutex_);
+      if (!step_running_.load(std::memory_order_acquire)) return;  // ended
+      if (!r.ok()) {
+        finish_step_locked(0, refusal_text(r));
+        return;
+      }
+      step_request_ = id;
+      // What arrived before the reply reached this thread.
+      for (const Stop& stop : stops_since_send_) {
+        if (ends_step_locked(stop, id)) {
+          finish_step_locked(stop.reason, "");
+          return;
+        }
+      }
+      stops_since_send_.clear();
+      if (overrun_since_send_) finish_step_locked(0, "");
+      return;
+    }
+    case ActionKind::kRegsSet: {
+      kcpc::Regs after;
+      r = client.regs_set(action.regs, stamp, after);
+      break;
+    }
+    case ActionKind::kMemWrite: {
+      kcpc::MemWriteRequest request;
+      request.space = space_of(dbg::View::kCpuRam);
+      request.addr = action.addr;
+      r = client.mem_write(request, &action.value, 1, stamp);
+      break;
+    }
+  }
+  std::scoped_lock const lock(mutex_);
+  std::string const error = r.ok() ? std::string() : refusal_text(r);
+  if (!error.empty()) {
+    note_locked(std::string(action.kind == ActionKind::kRegsSet
+                                ? "Register edit: "
+                                : "Memory edit: ") +
+                error);
+    // The fields must not go on showing the refused value as if it were
+    // applied, whether or not the next refresh lands.
+    republish_locked();
+  }
+  done_.push_back({action.ticket, error});
+  while (done_.size() > kMaxDone) done_.pop_front();
+  stale_ = true;  // refetch after every edit, taken or not
+  cv_.notify_all();
+}
+
+// ---------------------------------------------------------------------------
+// Any thread
+// ---------------------------------------------------------------------------
+
+std::uint64_t DebugTarget::submit(Action action) {
+  std::uint64_t ticket = 0;
+  {
+    std::scoped_lock const lock(mutex_);
+    ticket = ++tickets_;
+    if (!connected_) {
+      done_.push_back({ticket, "not connected to the core"});
+      note_locked("Edit: not connected to the core");
+      cv_.notify_all();
+      return ticket;
+    }
+    action.ticket = ticket;
+    actions_.push_back(action);
+  }
+  session_.wake();
+  return ticket;
+}
+
+std::uint64_t DebugTarget::submit_write(word addr, byte value) {
+  Action action;
+  action.kind = ActionKind::kMemWrite;
+  action.addr = addr;
+  action.value = value;
+  return submit(action);
+}
+
+std::uint64_t DebugTarget::submit_regs(const kcpc::RegsSetRequest& request) {
+  Action action;
+  action.kind = ActionKind::kRegsSet;
+  action.regs = request;
+  return submit(action);
+}
+
+bool DebugTarget::idle() const {
+  std::scoped_lock const lock(mutex_);
+  return refresh_ == nullptr && actions_.empty();
+}
+
+std::shared_ptr<const DebugSnapshot> DebugTarget::snapshot() const {
+  std::scoped_lock const lock(mutex_);
+  return published_;
+}
+
+std::vector<dbg::Interest> DebugTarget::window_interests() const {
+  std::scoped_lock const lock(mutex_);
+  if (Clock::now() - window_time_ >=
+      std::chrono::milliseconds(timing_.interest_ttl_ms)) {
+    return {};
+  }
+  return window_interests_;
+}
+
+DebugState DebugTarget::state() const {
+  DebugState s;
+  Status const link = session_.status();
+  s.control = link.is_controller();
+  if (link.link != Link::kConnected) {
+    s.why = "not connected to the core";
+  } else if (!s.control) {
+    s.why = "another client controls the core";
+  }
+  std::scoped_lock const lock(mutex_);
+  if (published_ != nullptr) {
+    s.generation = published_->generation;
+    s.have_regs = published_->have_regs;
+  }
+  s.step_running = step_running_.load(std::memory_order_acquire);
+  s.refreshes = refreshes_.load(std::memory_order_acquire);
+  s.breakpoint_stops = breakpoint_stops_.load(std::memory_order_acquire);
+  s.failures = failures_;
+  s.last_error = last_error_;
+  if (have_landed_) {
+    s.age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                   Clock::now() - landed_)
+                   .count();
+  }
+  s.refresh_ms = refresh_ms_;
+  s.refresh_requests = refresh_requests_;
+  return s;
+}
+
+bool DebugTarget::fetch(const std::vector<dbg::Interest>& interests,
+                        int timeout_ms,
+                        std::shared_ptr<const DebugSnapshot>& out) {
+  std::uint64_t mine = 0;
+  {
+    std::scoped_lock const lock(mutex_);
+    if (!connected_) return false;
+    mine = ++asked_;
+    ipc_asks_[mine] = interests;
+  }
+  session_.wake();
+  std::unique_lock lock(mutex_);
+  bool const answered =
+      cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                   [&] {
+                     return !connected_ || (published_ != nullptr &&
+                                            published_->answers >= mine);
+                   }) &&
+      published_ != nullptr && published_->answers >= mine;
+  // Answered or not, this request is done: its ranges stop counting (the
+  // service stops refreshing for a caller that left), the others' stay.
+  ipc_asks_.erase(mine);
+  out = published_;
+  return answered;
+}
+
+bool DebugTarget::wait_action(std::uint64_t ticket, int timeout_ms,
+                              std::string& error) {
+  std::unique_lock lock(mutex_);
+  auto find = [&] {
+    return std::find_if(done_.begin(), done_.end(),
+                        [ticket](const Done& d) { return d.ticket == ticket; });
+  };
+  if (!cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                    [&] { return find() != done_.end(); })) {
+    return false;
+  }
+  auto const it = find();
+  error = it->error;
+  done_.erase(it);
+  return true;
+}
+
+int DebugTarget::step_wait_ms() const {
+  constexpr int kMargin = 2000;
+  int const timeout = timing_.step_timeout_ms != 0
+                          ? static_cast<int>(timing_.step_timeout_ms)
+                          : static_cast<int>(kcpc::kDefaultStepTimeoutMs);
+  return timeout + timing_.step_grace_ms + kMargin;
+}
+
+bool DebugTarget::wait_step_done(int timeout_ms, std::string& outcome) {
+  std::unique_lock lock(mutex_);
+  bool const done = cv_.wait_for(
+      lock, std::chrono::milliseconds(timeout_ms),
+      [this] { return !step_running_.load(std::memory_order_acquire); });
+  outcome = step_outcome_;
+  return done;
+}
+
+}  // namespace remote

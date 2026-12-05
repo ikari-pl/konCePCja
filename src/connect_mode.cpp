@@ -12,6 +12,8 @@
 #include <thread>
 #include <utility>
 
+#include "debug_target_remote.h"
+#include "devtools_windows.h"
 #include "host_chords.h"
 #include "host_present.h"
 #include "host_surface.h"
@@ -42,13 +44,21 @@ namespace {
 
 std::atomic<int> g_connect_port{0};
 
-// The session, alive for the whole process once started: the render thread,
-// the text IPC and the teardown all reach it.
-remote::Session& session() {
-  static remote::Session s;
-  return s;
+// The session and the DevTools data it serves, alive for the whole process
+// once started: the render thread, the text IPC and the teardown all reach
+// them. The session thread calls the debug target, so the target is declared
+// first and destroyed last, after ~Session has stopped that thread.
+struct Remote {
+  remote::DebugTarget debug{session};  // only keeps the reference
+  remote::Session session;
+};
+
+Remote& remote_link() {
+  static Remote r;
+  return r;
 }
 
+remote::Session& session() { return remote_link().session; }
 // The window's keys, the joysticks, paste and the virtual keyboard, sent to
 // the core (beads-3sp.4). Installed as the input sink by
 // koncpc_connect_start().
@@ -218,6 +228,12 @@ std::string raw_type_text(const std::string& line) {
 std::string remote_command(const std::vector<std::string>& parts,
                            const std::string& line) {
   if (parts.size() == 1) return "OK " + status_line(session().status()) + "\n";
+  if (parts[1] == "dbg") {
+    // What the DevTools windows read and do, through their cache.
+    return remote::debug_ipc(
+        remote_link().debug,
+        std::vector<std::string>(parts.begin() + 2, parts.end()));
+  }
   if (parts[1] == "take") {
     return result_reply(
         session().call(remote::Command::kTakeControl, kIpcWaitMs));
@@ -394,7 +410,7 @@ std::string remote_command(const std::vector<std::string>& parts,
   return "ERR 400 usage: remote [take | key <name> | (keydown|keyup) <name> "
          "[shift|ctrl|alt|gui]... | type <text> | joy <0|1> <dir> <down|up> | "
          "focus lost | fullscreen [on|off|toggle] | wait "
-         "(connected|disconnected) [ms]]\n";
+         "(connected|disconnected) [ms] | dbg ...]\n";
 }
 
 }  // namespace
@@ -419,6 +435,7 @@ bool koncpc_action_available(int action) {
     case KONCPC_FULLSCRN:  // the window's
     case KONCPC_SCRNSHOT:  // the shown frame
     case KONCPC_DEBUG:     // this process's log
+    case KONCPC_DEVTOOLS:  // the core's, over the wire (beads-3sp.6)
     // Input goes to the core through the input sink (beads-3sp.4); the
     // joystick emulation mode is the frontend's own keymap (decision D-E).
     case KONCPC_VKBD:
@@ -429,6 +446,28 @@ bool koncpc_action_available(int action) {
     default:
       return false;
   }
+}
+
+bool koncpc_debug_window_on_the_wire(const char* key) {
+  int const i = devtools_window_index(key);
+  return i >= 0 && kDevToolsWindows[i].on_the_wire;
+}
+
+bool koncpc_debug_window_available(const char* key) {
+  return !koncpc_connect_mode() || koncpc_debug_window_on_the_wire(key);
+}
+
+dbg::IDebugTarget& koncpc_connect_debug_target() { return remote_link().debug; }
+
+void koncpc_connect_debug_frame() {
+#ifdef KONCPC_SDL
+  static std::uint64_t seen = 0;
+  std::uint64_t const stops = remote_link().debug.breakpoint_stops();
+  if (stops != seen) {
+    seen = stops;
+    imgui_state.show_devtools = true;
+  }
+#endif
 }
 
 bool koncpc_connect_menu_action(int action) {
@@ -459,7 +498,16 @@ bool koncpc_connect_menu_action(int action) {
 std::optional<std::string> koncpc_connect_ipc(
     const std::vector<std::string>& parts, const std::string& line) {
   const std::string& cmd = parts[0];
-  if (cmd == "ping" || cmd == "version" || cmd == "gui" || cmd == "quit") {
+  // `devtools` opens the frontend's DevTools, whose core windows read the
+  // core over the wire.
+  if (cmd == "devtools" && parts.size() >= 3 && parts[1] == "show" &&
+      devtools_window_index(parts[2].c_str()) >= 0 &&
+      !koncpc_debug_window_on_the_wire(parts[2].c_str())) {
+    return "ERR 409 not-on-the-wire '" + parts[2] +
+           "' reads state a --connect frontend does not get yet\n";
+  }
+  if (cmd == "ping" || cmd == "version" || cmd == "gui" || cmd == "quit" ||
+      cmd == "devtools") {
     return std::nullopt;
   }
   if (cmd == "help" || cmd == "commands") {
@@ -467,11 +515,13 @@ std::optional<std::string> koncpc_connect_ipc(
         "OK --connect frontend of the core on port " +
         std::to_string(koncpc_connect_port()) +
         ": ping, version, gui, quit [code], pause, run, hash frame, "
-        "screenshot [path | window path], remote [take | key <name> | "
-        "(keydown|keyup) <name> [shift|ctrl|alt|gui]... | type <text> | "
-        "joy <0|1> <dir> <down|up> | focus lost | fullscreen "
-        "[on|off|toggle] | wait (connected|disconnected) [ms]]. Everything "
-        "else acts on a machine: ask the core.\n");
+        "screenshot [path | window path], devtools <on|off|show|hide> "
+        "[name], remote [take | key <name> | (keydown|keyup) <name> "
+        "[shift|ctrl|alt|gui]... | type <text> | joy <0|1> <dir> <down|up> | "
+        "focus lost | fullscreen [on|off|toggle] | wait "
+        "(connected|disconnected) [ms] | dbg (state | regs | mem <addr> <len> "
+        "[ram] | disasm <addr> <count> | step [in|over|out] | poke <addr> "
+        "<byte>)]. Everything else acts on a machine: ask the core.\n");
   }
   if (cmd == "remote") return remote_command(parts, line);
   if (cmd == "pause") {
@@ -555,9 +605,14 @@ void koncpc_connect_start() {
   input_sink_set(&remote_input());
   remote::Options options;
   options.port = koncpc_connect_port();
+  options.service = &remote_link().debug;
   options.notice = input_notice;
 #ifdef KONCPC_SDL
   options.sink = present_to_window;
+  // A refused edit, a step that timed out: told as a local one is.
+  remote_link().debug.set_notify([](const std::string& note) {
+    ui_host().toast(UiToastLevel::Info, note);
+  });
 #endif
   session().start(options);
 }

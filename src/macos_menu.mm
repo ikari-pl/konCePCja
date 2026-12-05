@@ -152,6 +152,16 @@ static NSString* const kKoncpcActionItem = @"koncpc.action-item";
     }
 #ifdef KONCPC_MODERN_UI
     if (act == @selector(bridgeAction:)) {
+      if (bridge_kind([item tag]) == BK_WINDOW) {
+        // The DevTools windows that read the core over the wire: the shared
+        // list, as the in-window Window menu has it (beads-3sp.6).
+        const auto& items = koncpc_window_menu_items();
+        int const payload = bridge_payload([item tag]);
+        return payload >= 0 && payload < static_cast<int>(items.size()) &&
+                       koncpc_debug_window_available(items[payload].key)
+                   ? YES
+                   : NO;
+      }
       return bridge_kind([item tag]) == BK_ABOUT ? YES : NO;
     }
 #endif

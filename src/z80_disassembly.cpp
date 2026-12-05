@@ -42,18 +42,23 @@ constexpr int kMaxInstrLen = 4;
 struct RawInstr {
   const Z80Opcode* op = nullptr;  // matched table entry, or null (unknown)
   byte length = 1;  // total bytes consumed (1 for the db fallback)
-  byte bytes[kMaxInstrLen] = {};   // instruction bytes in memory order
-  const byte* operands = nullptr;  // start of the immediate/displacement run
-  byte operand_count = 0;          // number of operand bytes at `operands`
+  byte bytes[kMaxInstrLen] = {};  // instruction bytes in memory order
+  // Where the immediate/displacement run starts in bytes[]: an index, not a
+  // pointer, so a copy of the struct (a return without the copy elided, as
+  // MSVC's debug builds do) still points into its own bytes.
+  byte operand_offset = 0;
+  byte operand_count = 0;  // number of operand bytes from operand_offset
 };
 
 // Decode the prefix stream and look the opcode up in the master table. Reads
-// only the bytes the instruction actually needs.
-RawInstr decode_at(word pos) {
+// only the bytes the instruction actually needs, through `read` (a byte at an
+// address): the machine's memory, or a copy of it (beads-3sp.6).
+template <typename Read>
+RawInstr decode_with(word pos, const Read& read) {
   z80_opcode_table_init();  // idempotent; guarantees the lookup map is built
 
   RawInstr r;
-  const byte b0 = z80_read_mem(pos);
+  const byte b0 = read(pos);
   r.bytes[0] = b0;
 
   OpcodePrefix prefix;
@@ -63,21 +68,21 @@ RawInstr decode_at(word pos) {
   switch (b0) {
     case 0xCB:
       prefix = OpcodePrefix::CB;
-      opcode = z80_read_mem(pos + 1);
+      opcode = read(pos + 1);
       opcode_index = 1;
       break;
     case 0xED:
       prefix = OpcodePrefix::ED;
-      opcode = z80_read_mem(pos + 1);
+      opcode = read(pos + 1);
       opcode_index = 1;
       break;
     case 0xDD:
     case 0xFD: {
-      const byte b1 = z80_read_mem(pos + 1);
+      const byte b1 = read(pos + 1);
       if (b1 == 0xCB) {
         // DD CB disp opcode / FD CB disp opcode — displacement precedes opcode.
         prefix = (b0 == 0xDD) ? OpcodePrefix::DDCB : OpcodePrefix::FDCB;
-        opcode = z80_read_mem(pos + 3);
+        opcode = read(pos + 3);
         opcode_index = 3;
       } else {
         prefix = (b0 == 0xDD) ? OpcodePrefix::DD : OpcodePrefix::FD;
@@ -103,16 +108,20 @@ RawInstr decode_at(word pos) {
   r.op = entry;
   r.length = entry->length;
   for (byte i = 0; i < r.length && i < kMaxInstrLen; ++i)
-    r.bytes[i] = z80_read_mem(pos + i);
+    r.bytes[i] = read(pos + i);
 
   r.operand_count = entry->operand_bytes;
   if (prefix == OpcodePrefix::DDCB || prefix == OpcodePrefix::FDCB) {
     // The lone operand is the displacement, sitting *before* the opcode byte.
-    r.operands = &r.bytes[2];
+    r.operand_offset = 2;
   } else {
-    r.operands = &r.bytes[opcode_index + 1];
+    r.operand_offset = static_cast<byte>(opcode_index + 1);
   }
   return r;
+}
+
+RawInstr decode_at(word pos) {
+  return decode_with(pos, [](word a) { return z80_read_mem(a); });
 }
 
 // Pack the instruction bytes big-endian into a single value. This mirrors the
@@ -214,14 +223,12 @@ std::ostream& operator<<(std::ostream& os, const DisassembledCode& code) {
 
 // ── Disassembly core ────────────────────────────────────────────────────────
 
-// external API consumed by other translation units/tests; internal linkage
-// would break the link.
-// NOLINTNEXTLINE(misc-use-internal-linkage)
-DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
-                                 std::vector<dword>& called_points) {
-  const word start = static_cast<word>(start_address);
-  const RawInstr r = decode_at(start);
-
+namespace {
+// The text of one decoded instruction; queues jump targets into
+// `called_points` as disassemble_one() does.
+DisassembledLine format_one(word start, const RawInstr& r,
+                            DisassembledCode& result,
+                            std::vector<dword>& called_points) {
   if (r.op == nullptr) {
     LOG_VERBOSE("No opcode found at " << std::hex << start);
     char buf[16];
@@ -234,11 +241,12 @@ DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
   int64_t ref_address = -1;
   byte oi = 0;  // operand cursor
 
+  const byte* const operands = &r.bytes[r.operand_offset];
   // Word operand `**` (little-endian). Only absolute jp/call targets are
   // recorded for recursive following.
   const size_t word_pos = text.find("**");
   if (word_pos != std::string::npos) {
-    const word value = static_cast<word>(r.operands[0] | (r.operands[1] << 8));
+    const word value = static_cast<word>(operands[0] | (operands[1] << 8));
     oi = 2;
     char buf[8];
     std::snprintf(buf, sizeof(buf), "$%04x", value);
@@ -251,7 +259,7 @@ DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
 
   // Byte operands `*` (displacement and/or immediate), left to right.
   for (size_t p = text.find('*'); p != std::string::npos; p = text.find('*')) {
-    const byte value = r.operands[oi++];
+    const byte value = operands[oi++];
     char buf[8];
     std::snprintf(buf, sizeof(buf), "$%02x", value);
     text.replace(p, 1, buf);
@@ -266,6 +274,29 @@ DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
   }
 
   return {start, opcode, std::move(text), ref_address};
+}
+}  // namespace
+
+// external API consumed by other translation units/tests; internal linkage
+// would break the link.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
+                                 std::vector<dword>& called_points) {
+  const word start = static_cast<word>(start_address);
+  return format_one(start, decode_at(start), result, called_points);
+}
+
+// external API consumed by other translation units/tests; internal linkage
+// would break the link.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
+                                 std::vector<dword>& called_points,
+                                 Z80ByteReader read, const void* context) {
+  const word start = static_cast<word>(start_address);
+  return format_one(
+      start,
+      decode_with(start, [read, context](word a) { return read(context, a); }),
+      result, called_points);
 }
 
 // `pos` is a dword so we can detect running off the top of memory.

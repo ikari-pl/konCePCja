@@ -18,7 +18,9 @@
 #include "TextEditor.h"
 #include "asm_source.h"
 #include "avi_recorder.h"
+#include "connect_mode.h"
 #include "data_areas.h"
+#include "devtools_windows.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
 #include "disk_sector_editor.h"
@@ -46,8 +48,6 @@
 
 extern SDL_Window* mainSDLWindow;
 extern t_CPC CPC;
-// Banking tables owned by the memory subsystem (kon_cpc_ja.cpp).
-extern byte *membank_read[4], *membank_write[4];
 extern t_z80regs z80;
 extern byte* pbRAM;
 extern t_drive driveA;
@@ -73,12 +73,7 @@ bool has_path_traversal(const char* path) {
 // was not called.
 namespace {
 bool change_machine_alone(const std::function<void()>& change) {
-  constexpr int kAloneWaitMs = 250;
-  CpcPauseLease lease;
-  if (!imgui_lease_ready(lease)) return false;
-  bool const changed = lease.change_alone(change, kAloneWaitMs);
-  lease.restore_run_state();
-  return changed;
+  return dbg::change_local_machine_alone(change);
 }
 }  // namespace
 
@@ -91,8 +86,8 @@ constexpr ImVec4 kLinkColor(0.4f, 0.8f, 1.0f, 1.0f);
 // paused. Rendered at the top of detachable debug windows so a user with a
 // floating window can tell at a glance if the machine is live. (beads-rj4)
 namespace {
-void render_run_state_chip() {
-  if (!dbg_machine_stopped()) {
+void render_run_state_chip(const dbg::IDebugTarget& target) {
+  if (!target.stopped()) {
     ImGui::TextColored(ImVec4(0.3f, 0.85f, 0.3f, 1.0f), "RUNNING");
   } else {
     ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.2f, 1.0f), "PAUSED");
@@ -116,30 +111,84 @@ byte DevToolsUI::memhex_read(word addr) const {
   // z80_cpu_read_mem() is NOT the other half of this choice — it is a plain
   // alias for z80_read_mem(), so the toggle used to select between two
   // identical reads and had no observable effect at all.
-  if (memhex_cpu_view_) return z80_read_mem(addr);
-  return z80_read_mem_via_write_bank(addr);
+  return t_->read(memhex_cpu_view_ ? dbg::View::kCpu : dbg::View::kCpuRam,
+                  addr);
+}
+
+dbg::IDebugTarget& DevToolsUI::debug_target() const {
+  if (target_override_ != nullptr) return *target_override_;
+  if (koncpc_connect_mode()) return koncpc_connect_debug_target();
+  return dbg::local_debug_target();
+}
+
+bool DevToolsUI::window_available(const std::string& name) const {
+  int const i = devtools_window_index(name.c_str());
+  return i >= 0 &&
+         (debug_target().has_local_state() || kDevToolsWindows[i].on_the_wire);
+}
+
+bool DevToolsUI::render_no_state() {
+  const char* why = nullptr;
+  if (t_->has_state(why)) {
+    // A refresh failed: what is shown is older than it looks.
+    if (const char* stale = t_->stale_reason()) {
+      ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "STALE: %s", stale);
+    }
+    return false;
+  }
+  ImGui::TextDisabled("%s", why != nullptr ? why : "No machine state yet");
+  // A window waiting for state asks for it: the registers, at least, so
+  // the first refresh happens with nothing else shown yet.
+  t_->want({dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, false});
+  return true;
+}
+
+// Remote only: the window's "Live" toggle (decision D-A). Off, the cache is
+// refreshed after every stop or edit and ten times a second while the core
+// runs; on, fifty times a second while this window is open.
+void DevToolsUI::render_live_toggle(bool& live) {
+  ImGui::SameLine();
+  ImGui::Checkbox("Live", &live);
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip(
+        "Refresh from the core 50 times a second while it runs.\n"
+        "Off: after every stop or edit, and 10 times a second.");
+  }
+}
+
+// Each window of kDevToolsWindows (devtools_windows.h), in that order: its
+// open flag and what draws it.
+const DevToolsUI::Slot* DevToolsUI::slots() {
+  static const Slot table[] = {
+      {&DevToolsUI::show_registers_, &DevToolsUI::render_registers},
+      {&DevToolsUI::show_disassembly_, &DevToolsUI::render_disassembly},
+      {&DevToolsUI::show_memory_hex_, &DevToolsUI::render_memory_hex},
+      {&DevToolsUI::show_stack_, &DevToolsUI::render_stack},
+      {&DevToolsUI::show_breakpoints_, &DevToolsUI::render_breakpoints},
+      {&DevToolsUI::show_symbols_, &DevToolsUI::render_symbols},
+      {&DevToolsUI::show_silicon_disc_, &DevToolsUI::render_silicon_disc},
+      {&DevToolsUI::show_asic_, &DevToolsUI::render_asic},
+      {&DevToolsUI::show_disc_tools_, &DevToolsUI::render_disc_tools},
+      {&DevToolsUI::show_data_areas_, &DevToolsUI::render_data_areas},
+      {&DevToolsUI::show_disasm_export_, &DevToolsUI::render_disasm_export},
+      {&DevToolsUI::show_session_recording_,
+       &DevToolsUI::render_session_recording},
+      {&DevToolsUI::show_gfx_finder_, &DevToolsUI::render_gfx_finder},
+      {&DevToolsUI::show_video_state_, &DevToolsUI::render_video_state},
+      {&DevToolsUI::show_audio_state_, &DevToolsUI::render_audio_state},
+      {&DevToolsUI::show_recording_controls_,
+       &DevToolsUI::render_recording_controls},
+      {&DevToolsUI::show_assembler_, &DevToolsUI::render_assembler},
+      {&DevToolsUI::show_drive_sound_lab_, &DevToolsUI::render_drive_sound_lab},
+  };
+  static_assert(sizeof(table) / sizeof(table[0]) == kDevToolsWindowCount,
+                "one slot per kDevToolsWindows entry");
+  return table;
 }
 
 bool* DevToolsUI::window_ptr(const std::string& name) {
-  if (name == "registers") return &show_registers_;
-  if (name == "disassembly") return &show_disassembly_;
-  if (name == "memory_hex") return &show_memory_hex_;
-  if (name == "stack") return &show_stack_;
-  if (name == "breakpoints") return &show_breakpoints_;
-  if (name == "symbols") return &show_symbols_;
-  if (name == "session_recording") return &show_session_recording_;
-  if (name == "gfx_finder") return &show_gfx_finder_;
-  if (name == "silicon_disc") return &show_silicon_disc_;
-  if (name == "asic") return &show_asic_;
-  if (name == "disc_tools") return &show_disc_tools_;
-  if (name == "data_areas") return &show_data_areas_;
-  if (name == "disasm_export") return &show_disasm_export_;
-  if (name == "video_state") return &show_video_state_;
-  if (name == "audio_state") return &show_audio_state_;
-  if (name == "recording_controls") return &show_recording_controls_;
-  if (name == "assembler") return &show_assembler_;
-  if (name == "drive_sound_lab") return &show_drive_sound_lab_;
-  return nullptr;
+  int const i = devtools_window_index(name.c_str());
+  return i < 0 ? nullptr : &(this->*slots()[i].shown);
 }
 
 void DevToolsUI::toggle_window(const std::string& name) {
@@ -151,55 +200,25 @@ void DevToolsUI::toggle_window(const std::string& name) {
 }
 
 bool DevToolsUI::is_window_open(const std::string& name) const {
-  if (name == "registers") return show_registers_;
-  if (name == "disassembly") return show_disassembly_;
-  if (name == "memory_hex") return show_memory_hex_;
-  if (name == "stack") return show_stack_;
-  if (name == "breakpoints") return show_breakpoints_;
-  if (name == "symbols") return show_symbols_;
-  if (name == "session_recording") return show_session_recording_;
-  if (name == "gfx_finder") return show_gfx_finder_;
-  if (name == "silicon_disc") return show_silicon_disc_;
-  if (name == "asic") return show_asic_;
-  if (name == "disc_tools") return show_disc_tools_;
-  if (name == "data_areas") return show_data_areas_;
-  if (name == "disasm_export") return show_disasm_export_;
-  if (name == "video_state") return show_video_state_;
-  if (name == "audio_state") return show_audio_state_;
-  if (name == "recording_controls") return show_recording_controls_;
-  if (name == "assembler") return show_assembler_;
-  if (name == "drive_sound_lab") return show_drive_sound_lab_;
-  return false;
+  int const i = devtools_window_index(name.c_str());
+  return i >= 0 && this->*slots()[i].shown;
 }
 
 bool DevToolsUI::any_window_open() const {
-  return show_registers_ || show_disassembly_ || show_memory_hex_ ||
-         show_stack_ || show_breakpoints_ || show_symbols_ ||
-         show_session_recording_ || show_gfx_finder_ || show_silicon_disc_ ||
-         show_asic_ || show_disc_tools_ || show_data_areas_ ||
-         show_disasm_export_ || show_video_state_ || show_audio_state_ ||
-         show_recording_controls_ || show_assembler_ || show_drive_sound_lab_;
+  for (int i = 0; i < kDevToolsWindowCount; ++i) {
+    if (this->*slots()[i].shown) return true;
+  }
+  return false;
 }
 
 void DevToolsUI::close_all_windows() {
-  show_registers_ = false;
-  show_disassembly_ = false;
-  show_memory_hex_ = false;
-  show_stack_ = false;
-  show_breakpoints_ = false;
-  show_symbols_ = false;
-  show_session_recording_ = false;
-  show_gfx_finder_ = false;
-  show_silicon_disc_ = false;
-  show_asic_ = false;
-  show_disc_tools_ = false;
-  show_data_areas_ = false;
-  show_disasm_export_ = false;
-  show_video_state_ = false;
-  show_audio_state_ = false;
-  show_recording_controls_ = false;
-  show_assembler_ = false;
-  show_drive_sound_lab_ = false;
+  for (int i = 0; i < kDevToolsWindowCount; ++i)
+    this->*slots()[i].shown = false;
+}
+
+bool DevToolsUI::window_drawn(const std::string& name) const {
+  int const i = devtools_window_index(name.c_str());
+  return i >= 0 && drawn_[i];
 }
 
 const char* const* DevToolsUI::all_window_keys(int* count) {
@@ -299,6 +318,14 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
 // -----------------------------------------------
 
 void DevToolsUI::render() {
+  t_ = &debug_target();
+  t_->begin_frame();
+  // Without the machine in this process only the windows whose data comes
+  // over the wire are drawn (kDevToolsWindows): the others read state the
+  // wire does not carry yet (beads-3sp.7 to .9), whatever a saved layout left
+  // open.
+  bool const all = t_->has_local_state();
+
   // Detect disasm_export opening via MenuItem (bypasses toggle_window)
   static bool prev_disasm_export = false;
   if (show_disasm_export_ && !prev_disasm_export) dex_prefill_pending_ = true;
@@ -317,33 +344,14 @@ void DevToolsUI::render() {
     }
   };
 
-  time_window(0, "Registers", show_registers_, [&] { render_registers(); });
-  time_window(1, "Disassembly", show_disassembly_,
-              [&] { render_disassembly(); });
-  time_window(2, "Memory Hex", show_memory_hex_, [&] { render_memory_hex(); });
-  time_window(3, "Stack", show_stack_, [&] { render_stack(); });
-  time_window(4, "Breakpoints", show_breakpoints_,
-              [&] { render_breakpoints(); });
-  time_window(5, "Symbols", show_symbols_, [&] { render_symbols(); });
-  time_window(6, "Silicon Disc", show_silicon_disc_,
-              [&] { render_silicon_disc(); });
-  time_window(7, "ASIC", show_asic_, [&] { render_asic(); });
-  time_window(8, "Disc Tools", show_disc_tools_, [&] { render_disc_tools(); });
-  time_window(9, "Data Areas", show_data_areas_, [&] { render_data_areas(); });
-  time_window(10, "Disasm Export", show_disasm_export_,
-              [&] { render_disasm_export(); });
-  time_window(11, "Session Rec", show_session_recording_,
-              [&] { render_session_recording(); });
-  time_window(12, "GFX Finder", show_gfx_finder_, [&] { render_gfx_finder(); });
-  time_window(13, "Video State", show_video_state_,
-              [&] { render_video_state(); });
-  time_window(14, "Audio State", show_audio_state_,
-              [&] { render_audio_state(); });
-  time_window(15, "Recording", show_recording_controls_,
-              [&] { render_recording_controls(); });
-  time_window(16, "Assembler", show_assembler_, [&] { render_assembler(); });
-  time_window(17, "Drive Sound Lab", show_drive_sound_lab_,
-              [&] { render_drive_sound_lab(); });
+  static_assert(kDevToolsWindowCount == NUM_WINDOWS, "one timing per window");
+  const Slot* const slot = slots();
+  for (int i = 0; i < kDevToolsWindowCount; ++i) {
+    drawn_[i] =
+        this->*slot[i].shown && (all || kDevToolsWindows[i].on_the_wire);
+    time_window(i, kDevToolsWindows[i].timing_name, drawn_[i],
+                [&] { (this->*slot[i].render)(); });
+  }
 
   // Per-window reset latches are cleared inside apply_default_window_layout()
   // as each window lays out, so no global clear is needed here — closed
@@ -366,10 +374,30 @@ void DevToolsUI::render_registers() {
     ImGui::End();
     return;
   }
+  if (render_no_state()) {
+    if (!open) show_registers_ = false;
+    ImGui::End();
+    return;
+  }
 
-  render_run_state_chip();  // beads-rj4
+  render_run_state_chip(*t_);  // beads-rj4
   ImGui::SameLine();
-  {
+  if (t_->has_live_refresh()) render_live_toggle(live_registers_);
+  t_->want({dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, live_registers_});
+  if (!t_->has_trace()) {
+    // The trace recorder is the local machine's; KCPC has no opcode for it.
+    // ImGui takes it by pointer.
+    // NOLINTNEXTLINE(misc-const-correctness)
+    bool trace_off = false;
+    ImGui::BeginDisabled();
+    ImGui::Checkbox("Trace", &trace_off);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip(
+          "The instruction trace records on the core's own machine:\n"
+          "use the core's text IPC ('trace on', 'trace dump <path>').");
+    }
+  } else {
     bool trace_on = g_trace.is_active();
     if (ImGui::Checkbox("Trace", &trace_on)) {
       // enable() resizes the buffer and disable() frees it, while the Z80
@@ -448,7 +476,8 @@ void DevToolsUI::render_registers() {
   }
   ImGui::Separator();
 
-  bool locked = !CPC.paused;
+  t_z80regs& regs = t_->regs();
+  bool locked = !t_->regs_editable();
   // Set by a real edit below. Only an edit is pushed to the machine. Pushing
   // every rendered frame once restarted the CPU at a fresh instruction
   // boundary each time, and a pause parks the board mid-instruction -- a
@@ -462,7 +491,7 @@ void DevToolsUI::render_registers() {
 
   // beads-pra: make the disabled state visible while running.
   if (locked) {
-    ImGui::TextDisabled("(pause to edit registers)");
+    ImGui::TextDisabled("%s", t_->regs_locked_hint());
   }
   ImGui::BeginDisabled(locked);
 
@@ -532,10 +561,10 @@ void DevToolsUI::render_registers() {
       RegField16(shadow_label, shadow_rp);
     };
     // Main vs shadow (AF/AF' ...) pairs.
-    reg_row("AF", z80.AF, "AF'", z80.AFx);
-    reg_row("BC", z80.BC, "BC'", z80.BCx);
-    reg_row("DE", z80.DE, "DE'", z80.DEx);
-    reg_row("HL", z80.HL, "HL'", z80.HLx);
+    reg_row("AF", regs.AF, "AF'", regs.AFx);
+    reg_row("BC", regs.BC, "BC'", regs.BCx);
+    reg_row("DE", regs.DE, "DE'", regs.DEx);
+    reg_row("HL", regs.HL, "HL'", regs.HLx);
     ImGui::EndTable();
   }
 
@@ -544,37 +573,40 @@ void DevToolsUI::render_registers() {
   if (ImGui::BeginTable("regs_idx", 2, ImGuiTableFlags_SizingStretchProp)) {
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
-    RegField16("IX", z80.IX);
+    RegField16("IX", regs.IX);
     ImGui::TableSetColumnIndex(1);
-    RegField16("IY", z80.IY);
+    RegField16("IY", regs.IY);
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
-    RegField16("SP", z80.SP);
+    RegField16("SP", regs.SP);
     ImGui::TableSetColumnIndex(1);
-    RegField16("PC", z80.PC);
+    RegField16("PC", regs.PC);
     ImGui::EndTable();
   }
 
   ImGui::Spacing();
-  RegField8("I", z80.I);
+  RegField8("I", regs.I);
   ImGui::SameLine();
-  RegField8("R", z80.R);
+  RegField8("R", regs.R);
 
   ImGui::EndDisabled();  // beads-pra: re-enable read-only info below
 
   // Interrupt state
   ImGui::Spacing();
   ImGui::Separator();
-  ImGui::Text("IFF1: %d  IFF2: %d  IM: %d  HALT: %d", z80.IFF1, z80.IFF2,
-              z80.IM, z80.HALT);
-  ImGui::Text("T-states: %llu",
-              static_cast<unsigned long long>(g_tstate_counter));
+  ImGui::Text("IFF1: %d  IFF2: %d  IM: %d  HALT: %d", regs.IFF1, regs.IFF2,
+              regs.IM, regs.HALT);
+  if (std::uint64_t tstates = 0; t_->tstates(tstates)) {
+    ImGui::Text("T-states: %llu", static_cast<unsigned long long>(tstates));
+  } else {
+    ImGui::TextDisabled("T-states: (not on the wire)");
+  }
 
   // Flags
   ImGui::Spacing();
   ImGui::Separator();
   ImGui::Text("Flags");
-  byte const f = z80.AF.b.l;
+  byte const f = regs.AF.b.l;
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   bool s = f & Sflag;
   // clang-tidy FP — &var passed to ImGui as a mutable in/out pointer.
@@ -604,19 +636,11 @@ void DevToolsUI::render_registers() {
     if (cf) new_f |= Cflag;
     new_f |= f & Xflags;
     if (new_f != f) {
-      z80.AF.b.l = new_f;
+      regs.AF.b.l = new_f;
       edited = true;
     }
   }
-  if (edited) {
-    // CPC.paused only says a pause was asked for: the Z80 thread may still be
-    // finishing its frame. The lease waits until it is idle.
-    CpcPauseLease lease;
-    if (imgui_lease_ready(lease)) {
-      subcycle_bridge_regs_to_machine();
-      lease.restore_run_state();
-    }
-  }
+  if (edited) t_->commit_regs();
 
   if (!open) show_registers_ = false;
   ImGui::End();
@@ -630,7 +654,7 @@ void DevToolsUI::disasm_cache_record_pc() {
   // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
   // NOLINTNEXTLINE(misc-const-correctness)
-  word const pc = z80.PC.w.l;
+  word const pc = t_->regs().PC.w.l;
 
   // Push into PC history ring buffer (always, even if instruction is cached)
   // Skip if same as last entry (avoid filling the buffer with repeated PCs when
@@ -645,25 +669,27 @@ void DevToolsUI::disasm_cache_record_pc() {
       disasm_pc_history_count_++;
   }
 
-  // Cache the disassembled instruction at PC
+  // Cache the disassembled instruction at PC. A remote core's PC is
+  // recorded as each refresh brings it (after every stop, and while it
+  // runs), from the bytes fetched with it: never from bytes not fetched yet.
   if (disasm_cache_.count(pc)) return;
+  if (!t_->known(dbg::View::kCpu, pc, 4)) return;
   // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
   // NOLINTNEXTLINE(misc-const-correctness)
   DisassembledCode dc;
   std::vector<dword> eps;
-  auto line = disassemble_one(pc, dc, eps);
+  auto line = t_->disassemble(pc, dc, eps);
   int len = line.Size();
   if (len <= 0) len = 1;
   disasm_cache_[pc] = {line.instruction_, static_cast<uint8_t>(len)};
 }
 
 void DevToolsUI::refresh_breakpoint_snapshots() {
-  uint64_t const generation = z80_breakpoint_generation();
+  uint64_t const generation = t_->breakpoint_generation();
   if (generation == bp_snapshot_generation_) return;
-  bp_snapshot_cache_ = z80_breakpoints_snapshot();
-  wp_snapshot_cache_ = z80_watchpoints_snapshot();
-  iobp_snapshot_cache_ = z80_io_breakpoints_snapshot();
+  t_->breakpoint_snapshots(bp_snapshot_cache_, wp_snapshot_cache_,
+                           iobp_snapshot_cache_);
   bp_snapshot_generation_ = generation;
 }
 
@@ -671,23 +697,31 @@ void DevToolsUI::refresh_breakpoint_snapshots() {
 // while stepping (beads-4i4). Same helpers and the same enable rule as the
 // DevTools toolbar, so the two groups cannot drift apart.
 void DevToolsUI::render_disasm_step_controls() {
-  bool const paused = dbg_machine_stopped();
-  bool const walking = dbg_step_walk_running();
-  dbg_step_walk_poll_outcome();
+  dbg::IDebugTarget& t = *t_;
+  bool const paused = t.stopped();
+  bool const walking = t.step_running();
+  t.poll_step_outcome();
   DebugStepControls const ctl = debug_step_controls(paused, walking, true);
+  // A remote core another client controls: no step, no run or pause.
+  const char* refused = nullptr;
+  bool const control = t.can_control(refused);
+  if (!control) ImGui::BeginDisabled();
   if (!ctl.step_enabled) ImGui::BeginDisabled();
-  if (ImGui::SmallButton(ctl.step_in_label)) dbg_step_in();
+  if (ImGui::SmallButton(ctl.step_in_label)) t.step_in();
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("%s", ctl.step_in_tooltip);
-  if (ImGui::SmallButton(ctl.step_over_label)) dbg_step_over();
+    ImGui::SetTooltip("%s", control ? ctl.step_in_tooltip : refused);
+  if (ImGui::SmallButton(ctl.step_over_label)) t.step_over();
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("%s", ctl.step_over_tooltip);
-  if (ImGui::SmallButton(ctl.step_out_label)) dbg_step_out();
+    ImGui::SetTooltip("%s", control ? ctl.step_over_tooltip : refused);
+  if (ImGui::SmallButton(ctl.step_out_label)) t.step_out();
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("%s", ctl.step_out_tooltip);
+    ImGui::SetTooltip("%s", control ? ctl.step_out_tooltip : refused);
   if (!ctl.step_enabled) ImGui::EndDisabled();
-  if (ImGui::SmallButton(ctl.run_pause_label)) dbg_run_pause_toggle();
-  if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ctl.run_pause_tooltip);
+  if (ImGui::SmallButton(ctl.run_pause_label)) t.run_pause_toggle();
+  if (ImGui::IsItemHovered(control ? ImGuiHoveredFlags_None
+                                   : ImGuiHoveredFlags_AllowWhenDisabled))
+    ImGui::SetTooltip("%s", control ? ctl.run_pause_tooltip : refused);
+  if (!control) ImGui::EndDisabled();
 }
 
 void DevToolsUI::render_disassembly() {
@@ -702,6 +736,9 @@ void DevToolsUI::render_disassembly() {
     ImGui::End();
     return;
   }
+  dbg::IDebugTarget& t = *t_;
+  bool const lacks = t.may_lack_bytes();
+  bool const edit_bps = t.can_edit_breakpoints();
 
   // Toolbar
   if (ImGui::BeginMenuBar()) {
@@ -728,15 +765,38 @@ void DevToolsUI::render_disassembly() {
     ImGui::EndMenuBar();
   }
 
-  render_run_state_chip();  // beads-rj4
+  if (render_no_state()) {
+    if (!open) show_disassembly_ = false;
+    ImGui::End();
+    return;
+  }
+  render_run_state_chip(*t_);  // beads-rj4
+  if (t.has_live_refresh()) render_live_toggle(live_disassembly_);
   ImGui::SameLine();
   ImGui::TextDisabled("|");
   ImGui::SameLine();
 
   // Determine the center address
-  word center_pc = z80.PC.w.l;
+  word center_pc = t.regs().PC.w.l;
+  bool const follow = disasm_follow_pc_ || disasm_goto_value_ < 0;
   if (!disasm_follow_pc_ && disasm_goto_value_ >= 0) {
     center_pc = static_cast<word>(disasm_goto_value_);
+  }
+  {
+    // What a cached target fetches (a no-op locally): 48 lines from 16 bytes
+    // before the centre, at most 4 bytes each, and a text data area reads
+    // 64. Following PC, the range moves with the PC of the refresh; the
+    // bytes at PC feed the execution-trace cache.
+    constexpr std::uint32_t kShownBytes = 16 + (48 * 4) + 64;
+    if (follow) {
+      t.want({dbg::View::kCpu, dbg::Anchor::kPc, -16, kShownBytes,
+              live_disassembly_});
+    } else {
+      t.want({dbg::View::kCpu, dbg::Anchor::kAbsolute,
+              static_cast<int>(static_cast<word>(center_pc - 16)), kShownBytes,
+              live_disassembly_});
+      t.want({dbg::View::kCpu, dbg::Anchor::kPc, 0, 4, live_disassembly_});
+    }
   }
 
   // Drain deferred cache invalidation (set from IPC/HTTP threads)
@@ -746,11 +806,11 @@ void DevToolsUI::render_disassembly() {
   // Invalidate cache on banking change (track each config separately to avoid
   // XOR collisions)
 
-  if (GateArray.RAM_config != disasm_cache_ram_config_ ||
-      GateArray.ROM_config != disasm_cache_rom_config_) {
+  if (t.ram_config() != disasm_cache_ram_config_ ||
+      t.rom_config() != disasm_cache_rom_config_) {
     disasm_cache_.clear();
-    disasm_cache_ram_config_ = GateArray.RAM_config;
-    disasm_cache_rom_config_ = GateArray.ROM_config;
+    disasm_cache_ram_config_ = t.ram_config();
+    disasm_cache_rom_config_ = t.rom_config();
   }
 
   // Record current PC into the execution-trace cache
@@ -787,7 +847,11 @@ void DevToolsUI::render_disassembly() {
 
     // Check if this address is in a data area
     const DataArea* da = g_data_areas.find(addr);
-    if (da) {
+    if (da && lacks && !t.known(dbg::View::kCpu, addr, 1)) {
+      // Not fetched from the core yet (the window just moved).
+      entry.text = "...";
+      addr = (addr + 1) & 0xFFFF;
+    } else if (da) {
       entry.is_data_area = true;
       int const remaining =
           static_cast<int>(da->end) - static_cast<int>(addr) + 1;
@@ -795,7 +859,7 @@ void DevToolsUI::render_disassembly() {
       int const buf_len = std::min(remaining, max_bytes);
       uint8_t membuf[64];
       for (int mi = 0; mi < buf_len; mi++)
-        membuf[mi] = z80_read_mem(static_cast<word>(addr + mi));
+        membuf[mi] = t.read(dbg::View::kCpu, static_cast<word>(addr + mi));
       int line_bytes = 0;
       entry.text = g_data_areas.format_at(addr, membuf, buf_len, &line_bytes);
       if (line_bytes <= 0) line_bytes = 1;
@@ -808,10 +872,14 @@ void DevToolsUI::render_disassembly() {
         int len = it->second.length;
         if (len <= 0) len = 1;
         addr = (addr + len) & 0xFFFF;
+      } else if (lacks && !t.known(dbg::View::kCpu, addr, 4)) {
+        // Not fetched from the core yet (the window just moved).
+        entry.text = "...";
+        addr = (addr + 1) & 0xFFFF;
       } else {
         // Cache miss — disassemble (but don't cache: we only cache PC-visited
         // addrs)
-        auto line = disassemble_one(addr, dummy_dc, dummy_eps);
+        auto line = t.disassemble(addr, dummy_dc, dummy_eps);
         entry.text = line.instruction_;
         int len = line.Size();
         if (len <= 0) len = 1;
@@ -821,6 +889,8 @@ void DevToolsUI::render_disassembly() {
     lines.push_back(std::move(entry));
   }
 
+  // A remote core's breakpoints come over the wire in a later slice
+  // (beads-3sp.7); this process's own lists are not the core's.
   refresh_breakpoint_snapshots();
   const auto& breakpoints = bp_snapshot_cache_;
 
@@ -830,7 +900,7 @@ void DevToolsUI::render_disassembly() {
   // Displayed above the scrolling list so it's always visible.
   {
     word const pc_slot = (center_pc >> 14) & 3;
-    bool const pc_in_rom = (membank_read[pc_slot] != membank_write[pc_slot]);
+    bool const pc_in_rom = t.slot_in_rom(pc_slot);
     char bank_hdr[64];
     if (pc_in_rom) {
       const char* rom_name =
@@ -841,10 +911,9 @@ void DevToolsUI::render_disassembly() {
                            : "ROM";  // expansion ROM in unusual slot
       snprintf(bank_hdr, sizeof(bank_hdr), "%04X-%04X: %s", pc_slot * 0x4000,
                (pc_slot * 0x4000) + 0x3FFF, rom_name);
-    } else if (pc_slot == 1 && GateArray.RAM_bank > 0) {
+    } else if (pc_slot == 1 && t.ram_bank() > 0) {
       snprintf(bank_hdr, sizeof(bank_hdr), "%04X-%04X: RAM (expansion bank %d)",
-               pc_slot * 0x4000, (pc_slot * 0x4000) + 0x3FFF,
-               GateArray.RAM_bank);
+               pc_slot * 0x4000, (pc_slot * 0x4000) + 0x3FFF, t.ram_bank());
     } else {
       snprintf(bank_hdr, sizeof(bank_hdr), "%04X-%04X: RAM (bank %d)",
                pc_slot * 0x4000, (pc_slot * 0x4000) + 0x3FFF, pc_slot);
@@ -868,9 +937,10 @@ void DevToolsUI::render_disassembly() {
     // Fixed-width gutter so rows never reflow whether or not a BP marker shows.
     const float gutter_w = ImGui::GetFrameHeight();
 
+    word const pc_now = t.regs().PC.w.l;
     for (int i = 0; i < static_cast<int>(lines.size()); i++) {
       const auto& entry = lines[i];
-      bool const is_pc = (entry.addr == z80.PC.w.l);
+      bool const is_pc = (entry.addr == pc_now);
       // clang-tidy FP — variable is mutated
       // (out-param/compound-assign/loop/reference)
       // NOLINTNEXTLINE(misc-const-correctness)
@@ -884,7 +954,7 @@ void DevToolsUI::render_disassembly() {
 
       // --- ROM background tint (dark purple, matching memory hex viewer) ---
       int const slot = (entry.addr >> 14) & 3;
-      bool const in_rom = (membank_read[slot] != membank_write[slot]);
+      bool const in_rom = t.slot_in_rom(slot);
       if (in_rom) {
         ImVec2 const rpos = ImGui::GetCursorScreenPos();
         float const row_h = ImGui::GetTextLineHeightWithSpacing();
@@ -917,16 +987,22 @@ void DevToolsUI::render_disassembly() {
       bool const gutter_clicked =
           ImGui::Selectable("##bpgutter", false, ImGuiSelectableFlags_None,
                             ImVec2(gutter_w, ImGui::GetTextLineHeight()));
-      if (!entry.is_data_area && ImGui::IsItemHovered()) {
+      if (!edit_bps) {
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip(
+              "Breakpoints on a remote core: not in this version "
+              "(beads-3sp.7)");
+        }
+      } else if (!entry.is_data_area && ImGui::IsItemHovered()) {
         ImGui::SetTooltip(is_bp ? "Click: remove breakpoint"
                                 : "Click: add breakpoint");
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
       }
-      if (gutter_clicked && !entry.is_data_area) {
+      if (gutter_clicked && !entry.is_data_area && edit_bps) {
         if (is_bp)
-          z80_del_breakpoint(entry.addr);
+          t.del_breakpoint(entry.addr);
         else
-          z80_add_breakpoint(entry.addr);
+          t.add_breakpoint(entry.addr);
       }
       if (is_bp) {
         ImVec2 const tsz = ImGui::CalcTextSize(kBreakpointMarker);
@@ -965,11 +1041,11 @@ void DevToolsUI::render_disassembly() {
         // convenience shortcut that also toggles the breakpoint (mirrors the
         // gutter).
         disasm_selected_addr = static_cast<int>(entry.addr);
-        if (!entry.is_data_area && ImGui::GetIO().KeyCtrl) {
+        if (!entry.is_data_area && ImGui::GetIO().KeyCtrl && edit_bps) {
           if (is_bp)
-            z80_del_breakpoint(entry.addr);
+            t.del_breakpoint(entry.addr);
           else
-            z80_add_breakpoint(entry.addr);
+            t.add_breakpoint(entry.addr);
         }
       }
       if (ImGui::IsItemHovered()) {
@@ -986,19 +1062,16 @@ void DevToolsUI::render_disassembly() {
       if (ImGui::BeginPopupContextItem()) {
         const DataArea* ctx_da = g_data_areas.find(entry.addr);
         if (!entry.is_data_area) {
-          if (ImGui::MenuItem("Run to here")) {
+          const char* refused = nullptr;
+          bool const control = t.can_control(refused);
+          if (ImGui::MenuItem("Run to here", nullptr, false, control)) {
             // Shares the bounded, off-render-thread walk the step commands
             // use. The old arm-and-resume had no deadline, no stale-hit drain
             // and no way to report that it never arrived.
-            dbg_run_to_address(static_cast<word>(entry.addr));
+            t.run_to(static_cast<word>(entry.addr));
           }
-          if (ImGui::MenuItem("Set PC here")) {
-            CpcPauseLease lease;
-            if (imgui_lease_ready(lease)) {
-              z80.PC.w.l = entry.addr;
-              subcycle_bridge_regs_to_machine();
-              lease.restore_run_state();  // running: keep running from there
-            }
+          if (ImGui::MenuItem("Set PC here", nullptr, false, control)) {
+            t.set_pc(static_cast<word>(entry.addr));
           }
         }
         if (ImGui::MenuItem("Goto this address")) {
@@ -1079,6 +1152,30 @@ void DevToolsUI::render_disassembly() {
 // Debug Window 3: Memory Hex Dump
 // -----------------------------------------------
 
+void DevToolsUI::memhex_run_search(const std::vector<byte>& pattern) {
+  // Linear scan
+  memhex_matches_.clear();
+  memhex_match_idx_ = -1;
+  if (pattern.empty()) return;
+  int const plen = static_cast<int>(pattern.size());
+  for (int addr = 0; addr <= 0xFFFF - plen + 1; addr++) {
+    bool match = true;
+    for (int j = 0; j < plen; j++) {
+      word const sa = static_cast<word>(addr + j);
+      byte const m = memhex_read(sa);
+      if (m != pattern[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) memhex_matches_.push_back(static_cast<word>(addr));
+  }
+  if (!memhex_matches_.empty()) {
+    memhex_match_idx_ = 0;
+    memhex_goto_value_ = memhex_matches_[0];
+  }
+}
+
 void DevToolsUI::render_memory_hex() {
   apply_default_window_layout(2, 520, 400);
 
@@ -1091,6 +1188,10 @@ void DevToolsUI::render_memory_hex() {
     ImGui::End();
     return;
   }
+  dbg::IDebugTarget& t = *t_;
+  bool const lacks = t.may_lack_bytes();
+  dbg::View const view =
+      memhex_cpu_view_ ? dbg::View::kCpu : dbg::View::kCpuRam;
 
   // Toolbar
   if (ImGui::BeginMenuBar()) {
@@ -1133,7 +1234,18 @@ void DevToolsUI::render_memory_hex() {
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip(
           "Right-click for navigation options.\nDouble-click a byte to edit.");
+    if (t.has_live_refresh()) {
+      ImGui::Separator();
+      render_live_toggle(live_memory_hex_);
+    }
     ImGui::EndMenuBar();
+  }
+  if (render_no_state()) {
+    // A Find waiting for a core that went away must not run on the next.
+    memhex_search_pending_ = false;
+    if (!open) show_memory_hex_ = false;
+    ImGui::End();
+    return;
   }
 
   // ── Search bar ──
@@ -1196,27 +1308,24 @@ void DevToolsUI::render_memory_hex() {
         for (const char* p = memhex_search_; *p; p++)
           pattern.push_back(static_cast<byte>(*p));
       }
-      // Linear scan
-      memhex_matches_.clear();
-      memhex_match_idx_ = -1;
-      if (!pattern.empty()) {
-        int const plen = static_cast<int>(pattern.size());
-        for (int addr = 0; addr <= 0xFFFF - plen + 1; addr++) {
-          bool match = true;
-          for (int j = 0; j < plen; j++) {
-            word const sa = static_cast<word>(addr + j);
-            byte const m = memhex_read(sa);
-            if (m != pattern[j]) {
-              match = false;
-              break;
-            }
-          }
-          if (match) memhex_matches_.push_back(static_cast<word>(addr));
-        }
-        if (!memhex_matches_.empty()) {
-          memhex_match_idx_ = 0;
-          memhex_goto_value_ = memhex_matches_[0];
-        }
+      if (lacks) {
+        // The scan needs all 64 KiB of the view: it runs when they are here.
+        memhex_matches_.clear();
+        memhex_match_idx_ = -1;
+        memhex_pending_pattern_ = std::move(pattern);
+        memhex_search_pending_ = !memhex_pending_pattern_.empty();
+      } else {
+        memhex_run_search(pattern);
+      }
+    }
+    if (memhex_search_pending_) {
+      t.want({view, dbg::Anchor::kAbsolute, 0, 0x10000, false});
+      if (t.known(view, 0, 0x10000)) {
+        memhex_search_pending_ = false;
+        memhex_run_search(memhex_pending_pattern_);
+      } else {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(reading the core's memory)");
       }
     }
   }
@@ -1224,7 +1333,8 @@ void DevToolsUI::render_memory_hex() {
   int const bytes_per_row = memhex_bytes_per_row_;
   int const total_rows = (0x10000 + bytes_per_row - 1) / bytes_per_row;
 
-  // Collect watchpoint ranges for highlighting
+  // Collect watchpoint ranges for highlighting (a remote core's come over
+  // the wire in a later slice, beads-3sp.7).
   refresh_breakpoint_snapshots();
   const auto& watchpoints = wp_snapshot_cache_;
 
@@ -1263,12 +1373,18 @@ void DevToolsUI::render_memory_hex() {
     // overlaid
 
     while (clipper.Step()) {
+      // Only the rows on screen are asked of a remote core.
+      t.want({view, dbg::Anchor::kAbsolute,
+              clipper.DisplayStart * bytes_per_row,
+              static_cast<std::uint32_t>(
+                  (clipper.DisplayEnd - clipper.DisplayStart) * bytes_per_row),
+              live_memory_hex_});
       for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
         unsigned int const base_addr = row * bytes_per_row;
 
         // Check if this row overlaps any ROM-overlaid 16K slot
         int const slot = (base_addr >> 14) & 3;
-        bool const in_rom = (membank_read[slot] != membank_write[slot]);
+        bool const in_rom = t.slot_in_rom(slot);
 
         // ROM row background tint (dark purple)
         if (in_rom) {
@@ -1329,6 +1445,9 @@ void DevToolsUI::render_memory_hex() {
             bool const is_selected = (memhex_sel_addr_ == static_cast<int>(a));
             char hex_label[8];
             snprintf(hex_label, sizeof(hex_label), "%02X", val);
+            if (lacks && !t.known(view, a, 1)) {
+              snprintf(hex_label, sizeof(hex_label), "--");
+            }
 
             if (is_editing) {
               // Compact inline edit — fixed width matching "FF"
@@ -1355,8 +1474,7 @@ void DevToolsUI::render_memory_hex() {
               if (committed) {
                 unsigned long nv;
                 if (parse_hex(memhex_edit_buf_, &nv, 0xFF)) {
-                  change_machine_alone(
-                      [a, nv] { z80_write_mem(a, static_cast<byte>(nv)); });
+                  t.write(a, static_cast<byte>(nv));
                 }
                 memhex_edit_addr_ = -1;
                 memhex_sel_addr_ = -1;
@@ -1405,7 +1523,8 @@ void DevToolsUI::render_memory_hex() {
                   }
                 }
               }
-              if (start_edit && !in_rom) {
+              const char* refused = nullptr;
+              if (start_edit && !in_rom && t.can_control(refused)) {
                 memhex_edit_addr_ = static_cast<int>(a);
                 if (memhex_edit_buf_[0] == '\0')  // double-click: prefill
                   snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%02X",
@@ -1522,30 +1641,49 @@ void DevToolsUI::render_stack() {
     ImGui::End();
     return;
   }
-
-  render_run_state_chip();  // beads-rj4
+  if (render_no_state()) {
+    if (!open) show_stack_ = false;
+    ImGui::End();
+    return;
+  }
+  dbg::IDebugTarget& t = *t_;
+  render_run_state_chip(*t_);  // beads-rj4
+  if (t.has_live_refresh()) render_live_toggle(live_stack_);
   ImGui::SameLine();
-  word const sp = z80.SP.w.l;
+  word const sp = t.regs().SP.w.l;
   ImGui::Text("| SP = %04X", sp);
   ImGui::Separator();
 
   if (ImGui::BeginChild("##stack_entries", ImVec2(0, 0),
                         ImGuiChildFlags_Borders)) {
     constexpr int MAX_DEPTH = 32;
+    // A cached target fetches the slots, and the three bytes before the
+    // first kProbedSlots values (the likely return addresses): asking for
+    // all 32 sprayed up to ~30 KB of arbitrary ranges over each refresh.
+    constexpr int kProbedSlots = 8;
+    t.want({dbg::View::kCpu, dbg::Anchor::kSp, 0, MAX_DEPTH * 2, live_stack_});
     for (int i = 0; i < MAX_DEPTH; i++) {
       word const addr = (sp + (i * 2)) & 0xFFFF;
-      byte const lo = z80_read_mem(addr);
-      byte const hi = z80_read_mem((addr + 1) & 0xFFFF);
+      byte const lo = t.read(dbg::View::kCpu, addr);
+      byte const hi = t.read(dbg::View::kCpu, (addr + 1) & 0xFFFF);
       word const value = (hi << 8) | lo;
 
-      // Heuristic: check if the instruction before `value` is a CALL or RST
+      // Heuristic: check if the instruction before `value` is a CALL or RST.
+      // A remote core is asked for those three bytes too; the marker shows
+      // once they are here.
+      if (i < kProbedSlots && value >= 1) {
+        word const from = value >= 3 ? value - 3 : 0;
+        t.want({dbg::View::kCpu, dbg::Anchor::kAbsolute, from,
+                static_cast<std::uint32_t>(value - from), live_stack_,
+                /*derived=*/true});
+      }
       bool is_ret_addr = false;
       if (value >= 3) {
-        byte const op3 = z80_read_mem((value - 3) & 0xFFFF);
+        byte const op3 = t.read(dbg::View::kCpu, (value - 3) & 0xFFFF);
         if (op3 == 0xCD || (op3 & 0xC7) == 0xC4) is_ret_addr = true;
       }
       if (value >= 1 && !is_ret_addr) {
-        byte const op1 = z80_read_mem((value - 1) & 0xFFFF);
+        byte const op1 = t.read(dbg::View::kCpu, (value - 1) & 0xFFFF);
         if ((op1 & 0xC7) == 0xC7) is_ret_addr = true;
       }
 
