@@ -254,6 +254,16 @@ struct FakeBreakpoints {
       last_cause = cause;
       last_del = del;
       if (refuse != Status::kOk) return refuse.load();
+      // The entry of that name goes, as on the core (an I/O entry is named
+      // by its mask too).
+      for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->kind == del.kind && it->addr == del.addr &&
+            (del.kind != static_cast<std::uint8_t>(kcpc::BpKind::kIo) ||
+             it->len_or_mask == del.len_or_mask)) {
+          entries.erase(it);
+          break;
+        }
+      }
       changed(server, cause, out);
       return Status::kOk;
     };
@@ -436,6 +446,7 @@ struct FakeDevtools {
     c.sym_list = [this](std::uint64_t& generation,
                         std::vector<kcpc::Symbol>& out) {
       std::scoped_lock const lock(mutex);
+      sym_lists += 1;
       generation = sym_generation;
       out = symbols;
       return Status::kOk;
@@ -465,7 +476,13 @@ struct FakeDevtools {
                      std::uint64_t& generation, std::uint32_t& loaded,
                      std::string& /*message*/) {
       std::scoped_lock const lock(mutex);
-      if (path != "game.sym") return Status::kNotFound;
+      last_load_path = path;
+      // "game.sym", in whatever directory the client named.
+      std::string const file = "game.sym";
+      if (path.size() < file.size() ||
+          path.compare(path.size() - file.size(), file.size(), file) != 0) {
+        return Status::kNotFound;
+      }
       symbols.push_back(kcpc::Symbol{0xC000, "rom_entry"});
       symbols.push_back(kcpc::Symbol{0xC003, "rom_name"});
       loaded = 2;
@@ -512,6 +529,8 @@ struct FakeDevtools {
   kcpc::ChipState chips;
   std::uint64_t sym_generation = 10;
   std::vector<kcpc::Symbol> symbols;
+  std::string last_load_path;  // SYM_LOAD's
+  int sym_lists = 0;           // SYM_LISTs answered
   std::vector<std::uint8_t> media_asked;
   // FB_INFO: whether the frame ring runs, and its latest frame.
   std::atomic<bool> fb_ring{true};

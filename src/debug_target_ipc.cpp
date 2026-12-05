@@ -80,6 +80,35 @@ std::string finish_action(DebugTarget& target, std::uint64_t ticket) {
   return "OK\n";
 }
 
+// One entry of `bp list`: "bp 0038 hits=0 pass=0", "wp BE80 len=2 w ...",
+// "io 7F00 mask=FF00 out ...", then " if <condition>" when it has one.
+std::string bp_entry_text(const kcpc::BpEntry& e) {
+  static const char* const kAccess[] = {"-", "r", "w", "rw"};
+  const char* const access = kAccess[e.access & 3];
+  char head[80];
+  switch (static_cast<kcpc::BpKind>(e.kind)) {
+    case kcpc::BpKind::kExec:
+      std::snprintf(head, sizeof(head), "bp %04X", e.addr);
+      break;
+    case kcpc::BpKind::kWatch:
+      std::snprintf(head, sizeof(head), "wp %04X len=%u %s", e.addr,
+                    e.len_or_mask, access);
+      break;
+    case kcpc::BpKind::kIo:
+      std::snprintf(head, sizeof(head), "io %04X mask=%04X %s", e.addr,
+                    e.len_or_mask, access);
+      break;
+    default:
+      std::snprintf(head, sizeof(head), "kind%u %04X", e.kind, e.addr);
+      break;
+  }
+  std::string out = head;
+  out += " hits=" + std::to_string(e.hit_count) +
+         " pass=" + std::to_string(e.pass_count);
+  if (!e.condition.empty()) out += " if " + e.condition;
+  return out;
+}
+
 std::string step_reply(DebugTarget& target) {
   std::string outcome;
   // Longer than the step's own deadline: a step without a stop ends as
@@ -100,25 +129,32 @@ std::string debug_ipc(DebugTarget& target,
   static const char* const kUsage =
       "ERR 400 usage: remote dbg (state | wanted | live on|off | regs | reg "
       "set <R> <V> | "
-      "mem <addr> <len> [ram] | disasm <addr> <count> | step [in|over|out] | "
-      "step to <addr> | poke <addr> <byte>)\n";
+      "mem <addr> <len> [ram] | disasm <addr> <count> [labels] | "
+      "step [in|over|out] | step to <addr> | poke <addr> <byte> | "
+      "bp list | bp add <addr> [pass <N>] [if <expr>] | bp del <addr> | "
+      "bp clear | sym list [filter] | sym lookup <addr|name> | "
+      "sym add <addr> <name> | sym del <name> | sym load <path>)\n";
   if (args.empty()) return kUsage;
   const std::string& cmd = args[0];
   std::shared_ptr<const DebugSnapshot> snap;
   if (cmd == "state") {
     DebugState const s = target.state();
     bool const control = s.control;
-    char reply[256];
+    char reply[384];
     std::snprintf(
         reply, sizeof(reply),
         "OK generation=%llu regs=%d step=%d refreshes=%llu "
         "breakpoint_stops=%llu failures=%d age_ms=%lld "
-        "refresh_ms=%lld requests=%d control=%d",
+        "refresh_ms=%lld requests=%d control=%d list_reads=%llu "
+        "bp_generation=%llu sym_generation=%llu",
         static_cast<unsigned long long>(s.generation), s.have_regs ? 1 : 0,
         s.step_running ? 1 : 0, static_cast<unsigned long long>(s.refreshes),
         static_cast<unsigned long long>(s.breakpoint_stops), s.failures,
         static_cast<long long>(s.age_ms), static_cast<long long>(s.refresh_ms),
-        s.refresh_requests, control ? 1 : 0);
+        s.refresh_requests, control ? 1 : 0,
+        static_cast<unsigned long long>(s.list_reads),
+        static_cast<unsigned long long>(s.bp_generation),
+        static_cast<unsigned long long>(s.sym_generation));
     std::string line = reply;
     // why= and last_error= are free text, last on the line.
     if (!s.last_error.empty()) line += " last_error=" + s.last_error;
@@ -243,6 +279,13 @@ std::string debug_ipc(DebugTarget& target,
         snap == nullptr || !snap->has(dbg::View::kCpu, a, n)) {
       return "ERR 504 timeout no refresh of that memory\n";
     }
+    // With `labels`, the symbol the Disassembly window puts above a line,
+    // from the same copy of the core's table: "OK 8000 entry: nop|...".
+    std::shared_ptr<const DebugSymbols> syms;
+    bool const labels = args.size() >= 4 && args[3] == "labels";
+    if (labels && !target.fetch_symbols(kIpcWaitMs, syms)) {
+      return "ERR 504 timeout no copy of the core's symbols\n";
+    }
     // One line, the instructions apart by '|': "OK 0038 jp $b941|...".
     std::string reply = "OK ";
     std::uint16_t pos = a;
@@ -251,7 +294,12 @@ std::string debug_ipc(DebugTarget& target,
       char head[8];
       std::snprintf(head, sizeof(head), "%04X ", pos);
       if (i != 0) reply += '|';
-      reply += head + line.instruction_;
+      reply += head;
+      if (syms != nullptr) {
+        auto const label = syms->by_addr.find(pos);
+        if (label != syms->by_addr.end()) reply += label->second + ": ";
+      }
+      reply += line.instruction_;
       pos = static_cast<std::uint16_t>(pos + std::max(1, line.Size()));
     }
     return reply + "\n";
@@ -287,6 +335,126 @@ std::string debug_ipc(DebugTarget& target,
     return finish_action(target,
                          target.submit_write(static_cast<word>(*addr),
                                              static_cast<byte>(*value)));
+  }
+  if (cmd == "bp" && args.size() >= 2) {
+    // What the Breakpoints window lists and its buttons send.
+    const std::string& sub = args[1];
+    if (sub == "list") {
+      std::shared_ptr<const DebugLists> lists;
+      if (!target.fetch_breakpoints(kIpcWaitMs, lists) || lists == nullptr) {
+        return "ERR 504 timeout no copy of the core's breakpoints\n";
+      }
+      // "OK count=N generation=G bp 0038 hits=0 pass=0|wp ...".
+      std::string reply =
+          "OK count=" + std::to_string(lists->entries.size()) +
+          " generation=" + std::to_string(lists->core_generation);
+      for (std::size_t i = 0; i < lists->entries.size(); ++i) {
+        reply += i == 0 ? " " : "|";
+        reply += bp_entry_text(lists->entries[i]);
+      }
+      return reply + "\n";
+    }
+    if (sub == "clear") {
+      return finish_action(target, target.submit_bp_clear(kcpc::kBpKindAll));
+    }
+    std::optional<unsigned long> const addr =
+        args.size() >= 3 ? parse_ipc_number(args[2]) : std::nullopt;
+    if ((sub != "add" && sub != "del") || !addr || *addr > 0xFFFF) {
+      return "ERR 400 usage: remote dbg bp (list | add <addr> [pass <N>] "
+             "[if <expr>] | del <addr> | clear)\n";
+    }
+    if (sub == "del") {
+      kcpc::BpDelRequest request;
+      request.kind = static_cast<std::uint8_t>(kcpc::BpKind::kExec);
+      request.addr = static_cast<std::uint16_t>(*addr);
+      return finish_action(target, target.submit_bp_del(request));
+    }
+    kcpc::BpEntry entry;
+    entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kExec);
+    entry.addr = static_cast<std::uint16_t>(*addr);
+    for (std::size_t i = 3; i < args.size(); ++i) {
+      if (args[i] == "pass" && i + 1 < args.size()) {
+        std::optional<unsigned long> const pass = parse_ipc_number(args[++i]);
+        if (!pass || *pass > kcpc::kMaxBpPassCount) {
+          return "ERR 400 bad-args\n";
+        }
+        entry.pass_count = static_cast<std::uint32_t>(*pass);
+      } else if (args[i] == "if" && i + 1 < args.size()) {
+        // The rest of the line is the condition, as the core's `bp add`.
+        for (std::size_t j = i + 1; j < args.size(); ++j) {
+          if (j != i + 1) entry.condition += ' ';
+          entry.condition += args[j];
+        }
+        break;
+      } else {
+        return "ERR 400 bad-args\n";
+      }
+    }
+    return finish_action(target, target.submit_bp_add(entry));
+  }
+  if (cmd == "sym" && args.size() >= 2) {
+    // What the Symbols window lists and its buttons send, and what the
+    // Disassembly, Stack and Breakpoints windows label addresses with.
+    const std::string& sub = args[1];
+    if (sub == "list" || sub == "lookup") {
+      std::shared_ptr<const DebugSymbols> syms;
+      if (!target.fetch_symbols(kIpcWaitMs, syms) || syms == nullptr) {
+        return "ERR 504 timeout no copy of the core's symbols\n";
+      }
+      if (sub == "lookup") {
+        if (args.size() != 3) return "ERR 400 bad-args\n";
+        auto const by_name = syms->by_name.find(args[2]);
+        if (by_name != syms->by_name.end()) {
+          char reply[16];
+          std::snprintf(reply, sizeof(reply), "OK %04X\n", by_name->second);
+          return reply;
+        }
+        std::optional<unsigned long> const addr = parse_ipc_number(args[2]);
+        if (addr && *addr <= 0xFFFF) {
+          auto const by_addr = syms->by_addr.find(static_cast<word>(*addr));
+          if (by_addr != syms->by_addr.end()) {
+            return "OK " + by_addr->second + "\n";
+          }
+        }
+        return "ERR 404 no-symbol\n";
+      }
+      // "OK count=N generation=G 4000 screen_base|BB5A txt_output".
+      std::string const filter = args.size() >= 3 ? args[2] : std::string();
+      std::vector<std::string> items;
+      for (const auto& [addr, name] : syms->by_addr) {
+        if (!filter.empty() && name.find(filter) == std::string::npos) {
+          continue;
+        }
+        char head[8];
+        std::snprintf(head, sizeof(head), "%04X ", addr);
+        items.push_back(head + name);
+      }
+      std::string reply =
+          "OK count=" + std::to_string(items.size()) +
+          " generation=" + std::to_string(syms->core_generation);
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        reply += i == 0 ? " " : "|";
+        reply += items[i];
+      }
+      return reply + "\n";
+    }
+    if (sub == "add" && args.size() == 4) {
+      std::optional<unsigned long> const addr = parse_ipc_number(args[2]);
+      if (!addr || *addr > 0xFFFF) return "ERR 400 bad-args\n";
+      return finish_action(
+          target, target.submit_sym_add(static_cast<word>(*addr), args[3]));
+    }
+    if (sub == "del" && args.size() == 3) {
+      return finish_action(target, target.submit_sym_del(args[2]));
+    }
+    if (sub == "load" && args.size() >= 3) {
+      // A path with blanks arrives in pieces.
+      std::string path = args[2];
+      for (std::size_t i = 3; i < args.size(); ++i) path += ' ' + args[i];
+      return finish_action(target, target.submit_sym_load(path));
+    }
+    return "ERR 400 usage: remote dbg sym (list [filter] | lookup "
+           "<addr|name> | add <addr> <name> | del <name> | load <path>)\n";
   }
   return kUsage;
 }

@@ -22,7 +22,14 @@ text IPC:
    A), and an observer on the core is pushed one EVT_STOPPED per step,
    STEP_DONE, caused by the frontend's client;
 4. a byte poked from the frontend reads back on the core;
-5. a frontend that is an observer (the observer took control) is refused a
+5. the Breakpoints and Symbols windows (beads-3sp.7): a breakpoint set from
+   the frontend is on the core's list, the core runs into it, and the
+   frontend shows the stop (its registers at the breakpoint, the hit counted
+   in its copy of the list); a breakpoint the core's own text IPC sets, and
+   symbols the core loads from a file, reach the open windows' copies through
+   the core's events alone (no `remote dbg` read asks), and the frontend's
+   disassembly labels the core's symbols;
+6. a frontend that is an observer (the observer took control) is refused a
    step with the reason, and the core's PC does not move.
 
 On master this fails at step 1's `remote dbg`: there is no debug target.
@@ -33,6 +40,7 @@ Usage: test_connect_devtools.py [--ui-free-core PATH] [path/to/koncepcja]
 import os
 import re
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -45,6 +53,10 @@ from test_exit_criterion import Core, IO_TIMEOUT_S, ROOT  # noqa: E402
 PROGRAM_AT = 0x8000
 # nop ; nop ; ld a,&42 ; nop
 PROGRAM = '00003E4200'
+# A loop for the breakpoint to stop: nop ; nop ; nop ; jr LOOP_AT
+LOOP_AT = 0x8100
+LOOP = '00000018FB'
+LOOP_BP = LOOP_AT + 2
 
 
 def core_ok(core: Core, command: str) -> str:
@@ -98,7 +110,7 @@ def connect_devtools(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             frontend.ok('devtools')
             for window in ('registers', 'disassembly', 'memory_hex', 'stack'):
                 frontend.ok(f'devtools show {window}')
-            refused = frontend.ipc('devtools show breakpoints')
+            refused = frontend.ipc('devtools show asic')
             assert refused.startswith('ERR 409 not-on-the-wire'), refused
             # The windows, drawn on the render thread, ask the cache for the
             # core's registers themselves: no `remote dbg` read was made yet.
@@ -202,20 +214,24 @@ def connect_devtools(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             assert frontend.ok(
                 f'remote dbg mem 0x{PROGRAM_AT + 5:04X} 1 ram') == 'OK A5'
 
-            # 5. The observer takes control: the frontend may not step.
+            # 5. Breakpoints and symbols, with their windows open.
+            bp_detail = breakpoints_and_symbols(core, frontend, obs)
+
+            # 6. The observer takes control: the frontend may not step.
+            pc_before = int(regs_of(core_ok(core, 'regs'))['PC'], 16)
             obs.acquire_control(force=True)
             assert wait_role(frontend, 'observer'), frontend.ok('remote')
             refused = frontend.ipc('remote dbg step in')
             assert refused.startswith('ERR 409'), refused
             assert 'another client controls' in refused, refused
             pc = int(regs_of(core_ok(core, 'regs'))['PC'], 16)
-            assert pc == PROGRAM_AT + 4, f'a refused step moved PC to {pc:04X}'
+            assert pc == pc_before, f'a refused step moved PC to {pc:04X}'
 
         code = frontend.quit()
         assert code == 0, f'the frontend exited with {code}'
         return (f'regs, mem (both views), disasm == core; steps to '
                 f'{", ".join(f"&{p:04X}" for p in pcs)}; poke read back; '
-                f'observer refused')
+                f'{bp_detail}; observer refused')
     except Exception:
         sys.stderr.write('--- core stderr\n' + ''.join(core.stderr_lines[-30:]))
         if frontend is not None:
@@ -226,6 +242,97 @@ def connect_devtools(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
         core.stop()
         if frontend is not None:
             frontend.stop()
+
+
+def frontend_bps(frontend: Frontend) -> list:
+    """The entries of the frontend's `remote dbg bp list` (a fresh copy of
+    the core's lists, the one the Breakpoints window draws)."""
+    reply = frontend.ok('remote dbg bp list')
+    head = reply.split(' ', 3)
+    if len(head) < 4:
+        return []
+    return head[3].split('|')
+
+
+def wait_state(frontend: Frontend, key: str, changed_from: str) -> str:
+    """Waits (bounded) until `remote dbg state` shows `key` other than it
+    was: the open windows' copy moved, with no `remote dbg` read asking."""
+    deadline = time.monotonic() + WAIT_MS / 1000
+    while True:
+        value = frontend.status(frontend.ok('remote dbg state'))[key]
+        if value != changed_from:
+            return value
+        assert time.monotonic() < deadline, (
+            f'{key} stayed {value}: the open windows\' copy never moved')
+        time.sleep(0.01)
+
+
+def breakpoints_and_symbols(core: Core, frontend: Frontend, obs) -> str:
+    """Step 5: the Breakpoints and Symbols windows against the core."""
+    frontend.ok('devtools show breakpoints')
+    frontend.ok('devtools show symbols')
+    core_ok(core, 'bp clear')
+    core_ok(core, f'mem write 0x{LOOP_AT:04X} {LOOP}')
+    core_ok(core, f'reg set PC 0x{LOOP_AT:04X}')
+
+    # A breakpoint from the frontend (the Breakpoints window's Add BP): on
+    # the core's own list.
+    frontend.ok(f'remote dbg bp add 0x{LOOP_BP:04X}')
+    listed = core_ok(core, 'bp list')
+    assert f'{LOOP_BP:04X}' in listed.upper(), listed
+    stops = frontend.status(frontend.ok('remote dbg state'))[
+        'breakpoint_stops']
+    # The core runs into it.
+    core_ok(core, 'run')
+    event = obs.next_event(IO_TIMEOUT_S)
+    if event.opcode == kc.EVT_RESUMED:
+        event = obs.next_event(IO_TIMEOUT_S)
+    assert event.opcode == kc.EVT_STOPPED, event
+    assert event.reason == kc.STOP_BREAKPOINT, event
+    assert event.addr == LOOP_BP, event
+    # The frontend shows the stop: it saw it, its registers are at the
+    # breakpoint, and its copy of the list counted the hit.
+    wait_state(frontend, 'breakpoint_stops', stops)
+    pc = regs_of(frontend.ok('remote dbg regs'))['PC']
+    assert pc == f'{LOOP_BP:04X}', f'the frontend shows PC={pc}'
+    mine = [e for e in frontend_bps(frontend)
+            if e.startswith(f'bp {LOOP_BP:04X} ')]
+    assert len(mine) == 1, frontend_bps(frontend)
+    hits = int(re.search(r'hits=(\d+)', mine[0]).group(1))
+    assert hits >= 1, mine
+    frontend.ok(f'remote dbg bp del 0x{LOOP_BP:04X}')
+    assert f'{LOOP_BP:04X}' not in core_ok(core, 'bp list').upper()
+
+    # A breakpoint the core's own text IPC sets reaches the open
+    # Breakpoints window's copy through EVT_BREAKPOINTS_CHANGED.
+    generation = frontend.status(frontend.ok('remote dbg state'))[
+        'bp_generation']
+    other_bp = LOOP_AT + 3
+    core_ok(core, f'bp add 0x{other_bp:04X}')
+    wait_state(frontend, 'bp_generation', generation)
+    assert any(e.startswith(f'bp {other_bp:04X} ')
+               for e in frontend_bps(frontend)), frontend_bps(frontend)
+    core_ok(core, 'bp clear')
+
+    # Symbols the core loads from a file reach the open Symbols window's
+    # copy through EVT_SYMBOLS_CHANGED, and label the frontend's
+    # disassembly.
+    generation = frontend.status(frontend.ok('remote dbg state'))[
+        'sym_generation']
+    with tempfile.TemporaryDirectory() as tmp:
+        sym = Path(tmp) / 'loop.sym'
+        sym.write_text(f'al ${LOOP_AT:04x} .loop_top\n'
+                       f'al ${LOOP_BP:04x} .loop_mid\n')
+        loaded = core_ok(core, f'sym load {sym}')
+        assert 'loaded=2' in loaded, loaded
+    wait_state(frontend, 'sym_generation', generation)
+    assert frontend.ok('remote dbg sym lookup loop_mid') == \
+        f'OK {LOOP_BP:04X}'
+    labelled = frontend.ok(f'remote dbg disasm 0x{LOOP_AT:04X} 3 labels')
+    assert labelled.startswith(f'OK {LOOP_AT:04X} loop_top: nop|'), labelled
+    assert f'|{LOOP_BP:04X} loop_mid: nop' in labelled, labelled
+    return (f'bp from the frontend stopped the core at &{LOOP_BP:04X} '
+            f'(hits={hits}); core bp and sym load reached the windows')
 
 
 def wait_role(frontend: Frontend, role: str) -> bool:

@@ -216,6 +216,8 @@ class DevToolsUI {
   char symtable_filter_[64] = "";
   std::string symtable_filter_cached_;  // last filter used for cached results
   std::vector<std::pair<word, std::string>> symtable_cached_;
+  // The target's symbol_generation() the cache was built at.
+  std::uint64_t symtable_generation_ = UINT64_MAX;
   std::atomic<bool> symtable_dirty_{
       true};  // set from any thread, drained in render
 

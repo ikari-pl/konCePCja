@@ -4,10 +4,17 @@
 // existed, in the same order, so the in-process debugger costs one virtual
 // call per access and nothing else: no allocation, lock or copy was added.
 
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "debug_target.h"
+#include "expr_parser.h"
 #include "imgui_ui.h"
 #include "koncepcja.h"
 #include "subcycle_bridge.h"
+#include "symfile.h"
 #include "z80_view.h"
 
 extern t_CPC CPC;
@@ -107,6 +114,75 @@ class LocalDebugTarget final : public IDebugTarget {
   }
   void add_breakpoint(word addr) override { z80_add_breakpoint(addr); }
   void del_breakpoint(word addr) override { z80_del_breakpoint(addr); }
+  bool add_breakpoint_cond(word addr, const std::string& condition, int pass,
+                           std::string& error) override {
+    // The Breakpoints window's Add BP, as it was: a plain breakpoint when
+    // there is neither, else the condition parsed here.
+    if (condition.empty() && pass == 0) {
+      z80_add_breakpoint(addr);
+      return true;
+    }
+    std::unique_ptr<ExprNode> cond;
+    if (!condition.empty()) {
+      cond = expr_parse(condition, error);
+      if (!cond) return false;
+    }
+    z80_add_breakpoint_cond(addr, std::move(cond), condition, pass);
+    return true;
+  }
+  void add_watchpoint(word addr, word len, WatchpointType type) override {
+    z80_add_watchpoint(addr, len, type);
+  }
+  void del_watchpoint(int index, const WatchpointSnapshot& /*entry*/) override {
+    z80_del_watchpoint(index);
+  }
+  void add_io_breakpoint(word port, word mask, IOBreakpointDir dir) override {
+    z80_add_io_breakpoint(port, mask, dir);
+  }
+  void del_io_breakpoint(int index,
+                         const IOBreakpointSnapshot& /*entry*/) override {
+    z80_del_io_breakpoint(index);
+  }
+  void clear_breakpoints(BpList list) override {
+    switch (list) {
+      case BpList::kExec:
+        z80_clear_breakpoints();
+        break;
+      case BpList::kWatch:
+        z80_clear_watchpoints();
+        break;
+      case BpList::kIo:
+        z80_clear_io_breakpoints();
+        break;
+    }
+  }
+
+  std::uint64_t symbol_generation() const override {
+    return g_symfile.generation();
+  }
+  std::string symbol_at(word addr) const override {
+    return g_symfile.lookupAddr(addr);
+  }
+  bool symbol_address(const std::string& name, word& addr) const override {
+    return g_symfile.lookupName(name, addr) == 0;
+  }
+  std::vector<std::pair<word, std::string>> symbols(
+      const std::string& filter) const override {
+    return g_symfile.listSymbols(filter);
+  }
+  void add_symbol(word addr, const std::string& name) override {
+    g_symfile.addSymbol(addr, name);
+  }
+  void del_symbol(const std::string& name) override {
+    g_symfile.delSymbol(name);
+  }
+  void load_symbols(const std::string& path) override {
+    Symfile const loaded(path);
+    g_symfile.addSymbols(loaded);
+  }
+  bool save_symbols(const std::string& path) override {
+    return g_symfile.SaveTo(path);
+  }
 
   bool stopped() const override { return dbg_machine_stopped(); }
   bool step_running() const override { return dbg_step_walk_running(); }

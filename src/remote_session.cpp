@@ -14,6 +14,11 @@ namespace {
 // (FbOpenFailure::kNotYet), and how long apart.
 constexpr int kRingOpenAttempts = 20;
 constexpr int kRingOpenRetryMs = 50;
+// The event classes the session asks for: the run state, the frames, and the
+// changes of the breakpoint lists and the symbol table the DevTools copy
+// (beads-3sp.7).
+constexpr std::uint32_t kSessionEventClasses =
+    kcpc::kEventClassRun | kcpc::kEventClassFrame | kcpc::kEventClassDebug;
 // How many ring reads a refresh makes before it gives up on a whole frame.
 constexpr int kRefreshAttempts = 4;
 
@@ -417,8 +422,7 @@ bool Session::connect_once(std::string& why) {
   asked_interval_ = 1;
   next_subscribe_ns_ = 0;
   kcpc::Subscription accepted;
-  r = client_.subscribe({kcpc::kEventClassRun | kcpc::kEventClassFrame, 1},
-                        accepted);
+  r = client_.subscribe({kSessionEventClasses, 1}, accepted);
   if (!r.ok()) {
     why = "SUBSCRIBE: " + r.message;
     return false;
@@ -605,8 +609,8 @@ void Session::serve(std::string& why) {
 
 Session::Subscribed Session::subscribe_interval(std::uint32_t interval) {
   kcpc::Subscription accepted;
-  kcpc::Result const r = client_.subscribe(
-      {kcpc::kEventClassRun | kcpc::kEventClassFrame, interval}, accepted);
+  kcpc::Result const r =
+      client_.subscribe({kSessionEventClasses, interval}, accepted);
   if (r.outcome == kcpc::Outcome::kReplied && !r.ok()) {
     return Subscribed::kRefused;
   }

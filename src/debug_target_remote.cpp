@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <iterator>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include "log.h"
+#include "symfile.h"
 
 namespace remote {
 
@@ -54,6 +57,8 @@ std::string refusal_text(const kcpc::Result& r) {
       return "the core is busy (a step is under way)";
     case kcpc::Status::kLimitReached:
       return "no breakpoint comparator is free for the step";
+    case kcpc::Status::kTooLarge:
+      return "the core's list does not fit one reply";
     default:
       break;
   }
@@ -61,7 +66,59 @@ std::string refusal_text(const kcpc::Result& r) {
   return "refused (status " + std::to_string(static_cast<int>(r.status)) + ")";
 }
 
+// Why a breakpoint or symbol edit was refused, for the user.
+std::string list_refusal_text(const kcpc::Result& r) {
+  if (r.outcome == kcpc::Outcome::kReplied) {
+    if (r.status == kcpc::Status::kLimitReached) {
+      return "the core's probe has no comparator left (it arms 32 "
+             "breakpoints, 16 watchpoints and 8 I/O breakpoints)";
+    }
+    if (r.status == kcpc::Status::kNotFound && r.message.empty()) {
+      return "the core has no such entry";
+    }
+  }
+  return refusal_text(r);
+}
+
 }  // namespace
+
+// Declared in debug_target_remote.h; the tests call it.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+void debug_lists_from(const std::vector<kcpc::BpEntry>& entries,
+                      DebugLists& out) {
+  out.entries = entries;
+  out.bps.clear();
+  out.wps.clear();
+  out.iobps.clear();
+  for (const kcpc::BpEntry& e : entries) {
+    int const pass = static_cast<int>(
+        std::min<std::uint32_t>(e.pass_count, kcpc::kMaxBpPassCount));
+    int const hits = static_cast<int>(
+        std::min<std::uint32_t>(e.hit_count, kcpc::kMaxBpPassCount));
+    // `access` 1, 2, 3 are WatchpointType's and IOBreakpointDir's values.
+    std::uint8_t const access =
+        e.access >= kcpc::kBpAccessRead && e.access <= kcpc::kBpAccessBoth
+            ? e.access
+            : kcpc::kBpAccessBoth;
+    switch (static_cast<kcpc::BpKind>(e.kind)) {
+      case kcpc::BpKind::kExec:
+        out.bps.push_back({e.addr, NORMAL, pass, hits, e.condition});
+        break;
+      case kcpc::BpKind::kWatch:
+        out.wps.push_back({e.addr, e.len_or_mask,
+                           static_cast<WatchpointType>(access), pass, hits,
+                           e.condition});
+        break;
+      case kcpc::BpKind::kIo:
+        out.iobps.push_back({e.addr, e.len_or_mask,
+                             static_cast<IOBreakpointDir>(access), e.condition,
+                             pass, hits});
+        break;
+      default:
+        break;  // a kind this frontend does not know
+    }
+  }
+}
 
 // Declared in debug_target_remote.h; debug_target_ipc.cpp calls it.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
@@ -274,6 +331,8 @@ void DebugTarget::begin_frame() {
     return false;
   }();
   bool wake = false;
+  std::shared_ptr<const DebugLists> bps;
+  std::shared_ptr<const DebugSymbols> syms;
   {
     std::scoped_lock const lock(mutex_);
     window_interests_.swap(frame_interests_);
@@ -282,7 +341,26 @@ void DebugTarget::begin_frame() {
       wanted_ = true;
       wake = true;
     }
+    // A window showed a list last frame: it counts as wanted, and one that
+    // is out of date (or never read) is read now.
+    bool const used[kListKinds] = {frame_bps_used_, frame_syms_used_};
+    for (int k = 0; k < kListKinds; ++k) {
+      if (!used[k]) continue;
+      ListState& l = lists_[k];
+      bool const was_wanted =
+          now - l.used < std::chrono::milliseconds(timing_.interest_ttl_ms);
+      l.used = now;
+      if (connected && (!was_wanted || l.answered < l.dirty) && !l.in_flight) {
+        wake = true;
+      }
+    }
+    bps = published_bps_;
+    syms = published_syms_;
   }
+  frame_bps_used_ = false;
+  frame_syms_used_ = false;
+  frame_bps_ = std::move(bps);
+  frame_syms_ = std::move(syms);
   frame_interests_.clear();
   if (wake) session_.wake();
   if (snap != nullptr && snap->generation != frame_gen_) {
@@ -405,20 +483,150 @@ DisassembledLine DebugTarget::disassemble(dword addr, DisassembledCode& code,
                          frame_snap_.get());
 }
 
+std::uint64_t DebugTarget::breakpoint_generation() const {
+  frame_bps_used_ = true;
+  return frame_bps_ != nullptr ? frame_bps_->generation : 0;
+}
+
 void DebugTarget::breakpoint_snapshots(
     std::vector<BreakpointSnapshot>& bps, std::vector<WatchpointSnapshot>& wps,
     std::vector<IOBreakpointSnapshot>& iobps) {
-  bps.clear();
-  wps.clear();
-  iobps.clear();
+  frame_bps_used_ = true;
+  if (frame_bps_ == nullptr) {
+    bps.clear();
+    wps.clear();
+    iobps.clear();
+    return;
+  }
+  bps = frame_bps_->bps;
+  wps = frame_bps_->wps;
+  iobps = frame_bps_->iobps;
 }
 
-void DebugTarget::add_breakpoint(word /*addr*/) {
+void DebugTarget::add_breakpoint(word addr) {
+  kcpc::BpEntry entry;
+  entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kExec);
+  entry.addr = addr;
+  submit_bp_add(entry);
+}
+
+void DebugTarget::del_breakpoint(word addr) {
+  kcpc::BpDelRequest request;
+  request.kind = static_cast<std::uint8_t>(kcpc::BpKind::kExec);
+  request.addr = addr;
+  submit_bp_del(request);
+}
+
+bool DebugTarget::add_breakpoint_cond(word addr, const std::string& condition,
+                                      int pass, std::string& error) {
+  error.clear();
+  kcpc::BpEntry entry;
+  entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kExec);
+  entry.addr = addr;
+  entry.pass_count = static_cast<std::uint32_t>(std::max(pass, 0));
+  entry.condition = condition;
+  submit_bp_add(entry);
+  return true;
+}
+
+void DebugTarget::add_watchpoint(word addr, word len, WatchpointType type) {
+  kcpc::BpEntry entry;
+  entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kWatch);
+  entry.access = static_cast<std::uint8_t>(type);
+  entry.addr = addr;
+  entry.len_or_mask = len;
+  submit_bp_add(entry);
+}
+
+void DebugTarget::del_watchpoint(int /*index*/,
+                                 const WatchpointSnapshot& entry) {
+  kcpc::BpDelRequest request;
+  request.kind = static_cast<std::uint8_t>(kcpc::BpKind::kWatch);
+  request.addr = static_cast<std::uint16_t>(entry.address);
+  submit_bp_del(request);
+}
+
+void DebugTarget::add_io_breakpoint(word port, word mask, IOBreakpointDir dir) {
+  kcpc::BpEntry entry;
+  entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kIo);
+  entry.access = static_cast<std::uint8_t>(dir);
+  entry.addr = port;
+  entry.len_or_mask = mask;
+  submit_bp_add(entry);
+}
+
+void DebugTarget::del_io_breakpoint(int /*index*/,
+                                    const IOBreakpointSnapshot& entry) {
+  kcpc::BpDelRequest request;
+  request.kind = static_cast<std::uint8_t>(kcpc::BpKind::kIo);
+  request.addr = entry.port;
+  request.len_or_mask = entry.mask;
+  submit_bp_del(request);
+}
+
+void DebugTarget::clear_breakpoints(dbg::BpList list) {
+  submit_bp_clear(static_cast<std::uint8_t>(list));
+}
+
+std::uint64_t DebugTarget::symbol_generation() const {
+  frame_syms_used_ = true;
+  return frame_syms_ != nullptr ? frame_syms_->generation : 0;
+}
+
+std::string DebugTarget::symbol_at(word addr) const {
+  frame_syms_used_ = true;
+  if (frame_syms_ == nullptr) return {};
+  auto const it = frame_syms_->by_addr.find(addr);
+  return it != frame_syms_->by_addr.end() ? it->second : std::string();
+}
+
+bool DebugTarget::symbol_address(const std::string& name, word& addr) const {
+  frame_syms_used_ = true;
+  if (frame_syms_ == nullptr) return false;
+  auto const it = frame_syms_->by_name.find(name);
+  if (it == frame_syms_->by_name.end()) return false;
+  addr = it->second;
+  return true;
+}
+
+std::vector<std::pair<word, std::string>> DebugTarget::symbols(
+    const std::string& filter) const {
+  frame_syms_used_ = true;
+  std::vector<std::pair<word, std::string>> out;
+  if (frame_syms_ == nullptr) return out;
+  for (const auto& [addr, name] : frame_syms_->by_addr) {
+    if (filter.empty() || name.find(filter) != std::string::npos) {
+      out.emplace_back(addr, name);
+    }
+  }
+  return out;
+}
+
+void DebugTarget::add_symbol(word addr, const std::string& name) {
+  submit_sym_add(addr, name);
+}
+
+void DebugTarget::del_symbol(const std::string& name) { submit_sym_del(name); }
+
+void DebugTarget::load_symbols(const std::string& path) {
+  submit_sym_load(path);
+}
+
+bool DebugTarget::save_symbols(const std::string& path) {
+  if (frame_syms_ == nullptr || !frame_syms_->known) {
+    std::scoped_lock const lock(mutex_);
+    note_locked("Save .sym: the core's symbols have not been read yet");
+    return false;
+  }
+  // NOLINTNEXTLINE(misc-const-correctness): addSymbols() fills it
+  Symfile table;
+  table.addSymbols(std::vector<std::pair<word, std::string>>(
+      frame_syms_->by_addr.begin(), frame_syms_->by_addr.end()));
+  if (table.SaveTo(path)) return true;
   std::scoped_lock const lock(mutex_);
-  note_locked("Breakpoints on a remote core: not in this version");
+  note_locked("Save .sym: cannot write " + path);
+  return false;
 }
-
-void DebugTarget::del_breakpoint(word addr) { add_breakpoint(addr); }
 
 bool DebugTarget::stopped() const { return frame_status_.paused; }
 
@@ -495,6 +703,15 @@ void DebugTarget::on_connected(kcpc::Client& client) {
   retry_after_ = {};
   failures_ = 0;
   last_error_.clear();
+  // The lists: read again from this core, replies of the last connection
+  // dropped.
+  ++epoch_;
+  for (ListState& l : lists_) {
+    ++l.dirty;
+    l.in_flight = false;
+    l.retry_after = {};
+    l.failures = 0;
+  }
 }
 
 void DebugTarget::on_disconnected() {
@@ -515,6 +732,9 @@ void DebugTarget::on_disconnected() {
     if (step_running_.load(std::memory_order_acquire)) {
       finish_step_locked(0, "the connection to the core ended");
     }
+    ++epoch_;
+    for (ListState& l : lists_) l.in_flight = false;
+    if (!nothing) publish_empty_lists_locked();
     cv_.notify_all();
     if (nothing) return;  // a retry that failed again: nothing to forget
   }
@@ -527,6 +747,8 @@ void DebugTarget::on_event(const kcpc::ClientEvent& event) {
   switch (e.opcode) {
     case kcpc::Opcode::kEvtStopped: {
       stale_ = true;  // live while stopped: refetch after every stop
+      // The hit counts moved, and a one-shot entry may be gone.
+      list_dirty_locked(ListKind::kBreakpoints);
       auto const reason = static_cast<kcpc::StopReason>(e.reason);
       if (reason == kcpc::StopReason::kBreakpoint ||
           reason == kcpc::StopReason::kWatchpoint ||
@@ -551,9 +773,18 @@ void DebugTarget::on_event(const kcpc::ClientEvent& event) {
       // A frontend that just took control edits against fresh registers.
       stale_ = true;
       break;
+    case kcpc::Opcode::kEvtBreakpointsChanged:
+      list_dirty_locked(ListKind::kBreakpoints);
+      break;
+    case kcpc::Opcode::kEvtSymbolsChanged:
+      list_dirty_locked(ListKind::kSymbols);
+      break;
     case kcpc::Opcode::kEvtOverrun:
-      // Events were lost: a stop among them, perhaps the step's.
+      // Events were lost: a stop among them, perhaps the step's, and a
+      // change of the lists.
       stale_ = true;
+      list_dirty_locked(ListKind::kBreakpoints);
+      list_dirty_locked(ListKind::kSymbols);
       if (step_running_.load(std::memory_order_acquire) && step_sent_) {
         if (step_request_ != 0) {
           finish_step_locked(0, "");
@@ -644,7 +875,14 @@ int DebugTarget::service(kcpc::Client& client) {
     }
     run_action(client, action);
   }
+  int const lists = service_lists(client);
+  int const refresh = service_refresh(client);
+  if (lists < 0) return refresh;
+  if (refresh < 0) return lists;
+  return std::min(lists, refresh);
+}
 
+int DebugTarget::service_refresh(kcpc::Client& client) {
   Clock::time_point const now = Clock::now();
   {
     std::scoped_lock const lock(mutex_);
@@ -918,7 +1156,10 @@ void DebugTarget::republish_locked() {
 void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
   kcpc::Stamp stamp;
   kcpc::Result r;
-  {
+  bool const machine = action.kind == ActionKind::kStep ||
+                       action.kind == ActionKind::kRegsSet ||
+                       action.kind == ActionKind::kMemWrite;
+  if (machine) {
     // A refresh in flight read the core before this change: its replies
     // are dropped, and the change marks the cache stale for a new one.
     std::scoped_lock const lock(mutex_);
@@ -970,6 +1211,53 @@ void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
       r = client.mem_write(request, &action.value, 1, stamp);
       break;
     }
+    case ActionKind::kBpAdd:
+    case ActionKind::kBpDel:
+    case ActionKind::kBpClear:
+    case ActionKind::kSymAdd:
+    case ActionKind::kSymDel:
+    case ActionKind::kSymLoad: {
+      std::uint64_t generation = 0;
+      std::uint32_t loaded = 0;
+      const char* what = "Breakpoint: ";
+      ListKind list = ListKind::kBreakpoints;
+      switch (action.kind) {
+        case ActionKind::kBpAdd:
+          r = client.bp_add(action.bp, generation);
+          break;
+        case ActionKind::kBpDel:
+          r = client.bp_del(action.bp_del, generation);
+          break;
+        case ActionKind::kBpClear:
+          r = client.bp_clear(action.value, generation);
+          break;
+        case ActionKind::kSymAdd:
+          r = client.sym_add({action.addr, action.text}, generation);
+          what = "Symbol: ";
+          list = ListKind::kSymbols;
+          break;
+        case ActionKind::kSymDel:
+          r = client.sym_del(action.text, generation);
+          what = "Symbol: ";
+          list = ListKind::kSymbols;
+          break;
+        default:
+          r = client.sym_load(action.text, generation, loaded);
+          what = "Load .sym: ";
+          list = ListKind::kSymbols;
+          break;
+      }
+      std::scoped_lock const lock(mutex_);
+      std::string const error = r.ok() ? std::string() : list_refusal_text(r);
+      if (!error.empty()) note_locked(what + error);
+      // Read the list again, taken or not: the event says so too, but a
+      // copy must not wait for it.
+      list_dirty_locked(list);
+      done_.push_back({action.ticket, error});
+      while (done_.size() > kMaxDone) done_.pop_front();
+      cv_.notify_all();
+      return;
+    }
   }
   std::scoped_lock const lock(mutex_);
   std::string const error = r.ok() ? std::string() : refusal_text(r);
@@ -986,6 +1274,127 @@ void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
   while (done_.size() > kMaxDone) done_.pop_front();
   stale_ = true;  // refetch after every edit, taken or not
   cv_.notify_all();
+}
+
+void DebugTarget::list_dirty_locked(ListKind kind) {
+  ++lists_[static_cast<int>(kind)].dirty;
+}
+
+void DebugTarget::publish_empty_lists_locked() {
+  auto bps = std::make_shared<DebugLists>();
+  bps->generation = ++list_generation_;
+  published_bps_ = std::move(bps);
+  auto syms = std::make_shared<DebugSymbols>();
+  syms->generation = ++list_generation_;
+  published_syms_ = std::move(syms);
+}
+
+int DebugTarget::service_lists(kcpc::Client& client) {
+  Clock::time_point const now = Clock::now();
+  int next = -1;
+  for (int k = 0; k < kListKinds; ++k) {
+    auto const kind = static_cast<ListKind>(k);
+    std::uint64_t asked = 0;
+    std::uint64_t epoch = 0;
+    {
+      std::scoped_lock const lock(mutex_);
+      ListState& l = lists_[k];
+      if (!connected_ || l.in_flight || l.answered >= l.dirty) continue;
+      bool const shown =
+          now - l.used < std::chrono::milliseconds(timing_.interest_ttl_ms);
+      if (!shown && l.waiters == 0) continue;  // nothing shows it
+      if (now < l.retry_after) {
+        auto const wait = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              l.retry_after - now)
+                              .count();
+        int const ms = static_cast<int>(std::max<std::int64_t>(1, wait));
+        next = next < 0 ? ms : std::min(next, ms);
+        continue;
+      }
+      l.in_flight = true;
+      asked = l.dirty;
+      epoch = epoch_;
+    }
+    // Sent without waiting, like a refresh: the reply lands on the reader
+    // thread, which stores the copy and wakes the session thread.
+    auto landed = [this, kind, asked, epoch](const kcpc::Reply& reply) {
+      kcpc::Reader rd(reply.fields);
+      std::uint64_t generation = 0;
+      std::uint32_t count = 0;
+      bool ok = reply.ok() && rd.u64(generation) && rd.u32(count);
+      std::shared_ptr<DebugLists> bps;
+      std::shared_ptr<DebugSymbols> syms;
+      if (ok && kind == ListKind::kBreakpoints) {
+        std::vector<kcpc::BpEntry> entries;
+        for (std::uint32_t i = 0; ok && i < count; ++i) {
+          kcpc::BpEntry entry;
+          ok = kcpc::read_bp_entry(rd, entry);
+          if (ok) entries.push_back(std::move(entry));
+        }
+        if (ok) {
+          bps = std::make_shared<DebugLists>();
+          debug_lists_from(entries, *bps);
+          bps->core_generation = generation;
+          bps->known = true;
+        }
+      } else if (ok) {
+        syms = std::make_shared<DebugSymbols>();
+        for (std::uint32_t i = 0; ok && i < count; ++i) {
+          kcpc::Symbol symbol;
+          ok = kcpc::read_symbol(rd, symbol);
+          if (ok) {
+            syms->by_addr[symbol.addr] = symbol.name;
+            syms->by_name[symbol.name] = symbol.addr;
+          }
+        }
+        syms->core_generation = generation;
+        syms->known = true;
+      }
+      {
+        std::scoped_lock const lock(mutex_);
+        if (epoch != epoch_) return;  // another connection's
+        ListState& l = lists_[static_cast<int>(kind)];
+        l.in_flight = false;
+        if (!ok) {
+          ++l.failures;
+          int const shift = std::min(l.failures - 1, 4);
+          l.retry_after = Clock::now() +
+                          std::chrono::milliseconds(std::min(
+                              timing_.retry_ms << shift, timing_.retry_max_ms));
+          std::string const why =
+              (kind == ListKind::kBreakpoints ? "BP_LIST: " : "SYM_LIST: ") +
+              (reply.ok() ? std::string("the core's answer was short")
+                          : refusal_text(reply));
+          if (l.failures == 1) {
+            LOG_WARNING("--connect: reading the core's list failed: " << why);
+            note_locked(why);
+          }
+        } else {
+          l.failures = 0;
+          l.answered = std::max(l.answered, asked);
+          ++list_reads_;
+          if (bps != nullptr) {
+            bps->generation = ++list_generation_;
+            published_bps_ = std::move(bps);
+          } else {
+            syms->generation = ++list_generation_;
+            published_syms_ = std::move(syms);
+          }
+        }
+      }
+      cv_.notify_all();
+      session_.wake();
+    };
+    kcpc::Opcode const op = kind == ListKind::kBreakpoints
+                                ? kcpc::Opcode::kBpList
+                                : kcpc::Opcode::kSymList;
+    if (client.send(op, {}, landed) == 0) {
+      // send() called `landed` with the failure: it has retried or marked
+      // the list for a retry already.
+      continue;
+    }
+  }
+  return next;
 }
 
 // ---------------------------------------------------------------------------
@@ -1025,9 +1434,124 @@ std::uint64_t DebugTarget::submit_regs(const kcpc::RegsSetRequest& request) {
   return submit(action);
 }
 
+std::uint64_t DebugTarget::submit_named(Action action, const char* what) {
+  std::uint64_t ticket = 0;
+  {
+    std::scoped_lock const lock(mutex_);
+    ticket = ++tickets_;
+    if (!connected_) {
+      done_.push_back({ticket, "not connected to the core"});
+      note_locked(std::string(what) + "not connected to the core");
+      cv_.notify_all();
+      return ticket;
+    }
+    action.ticket = ticket;
+    actions_.push_back(action);
+  }
+  session_.wake();
+  return ticket;
+}
+
+std::uint64_t DebugTarget::submit_bp_add(const kcpc::BpEntry& entry) {
+  Action action;
+  action.kind = ActionKind::kBpAdd;
+  action.bp = entry;
+  return submit_named(action, "Breakpoint: ");
+}
+
+std::uint64_t DebugTarget::submit_bp_del(const kcpc::BpDelRequest& request) {
+  Action action;
+  action.kind = ActionKind::kBpDel;
+  action.bp_del = request;
+  return submit_named(action, "Breakpoint: ");
+}
+
+std::uint64_t DebugTarget::submit_bp_clear(std::uint8_t kind) {
+  Action action;
+  action.kind = ActionKind::kBpClear;
+  action.value = kind;
+  return submit_named(action, "Breakpoint: ");
+}
+
+std::uint64_t DebugTarget::submit_sym_add(word addr, const std::string& name) {
+  Action action;
+  action.kind = ActionKind::kSymAdd;
+  action.addr = addr;
+  action.text = name;
+  return submit_named(action, "Symbol: ");
+}
+
+std::uint64_t DebugTarget::submit_sym_del(const std::string& name) {
+  Action action;
+  action.kind = ActionKind::kSymDel;
+  action.text = name;
+  return submit_named(action, "Symbol: ");
+}
+
+std::uint64_t DebugTarget::submit_sym_load(const std::string& path) {
+  Action action;
+  action.kind = ActionKind::kSymLoad;
+  // The core resolves a relative path against its own working directory,
+  // not this process's: send it absolute (loopback only: the same machine).
+  std::error_code ec;
+  std::filesystem::path const absolute = std::filesystem::absolute(path, ec);
+  action.text = ec ? path : absolute.lexically_normal().string();
+  return submit_named(action, "Load .sym: ");
+}
+
+std::shared_ptr<const DebugLists> DebugTarget::breakpoint_list() const {
+  std::scoped_lock const lock(mutex_);
+  return published_bps_;
+}
+
+std::shared_ptr<const DebugSymbols> DebugTarget::symbol_table() const {
+  std::scoped_lock const lock(mutex_);
+  return published_syms_;
+}
+
+bool DebugTarget::fetch_breakpoints(int timeout_ms,
+                                    std::shared_ptr<const DebugLists>& out) {
+  std::unique_lock lock(mutex_);
+  ListState& l = lists_[static_cast<int>(ListKind::kBreakpoints)];
+  if (!connected_) return false;
+  std::uint64_t const mine = ++l.dirty;
+  ++l.waiters;
+  lock.unlock();
+  session_.wake();
+  lock.lock();
+  bool const answered =
+      cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                   [&] { return !connected_ || l.answered >= mine; }) &&
+      l.answered >= mine;
+  --l.waiters;
+  out = published_bps_;
+  return answered;
+}
+
+bool DebugTarget::fetch_symbols(int timeout_ms,
+                                std::shared_ptr<const DebugSymbols>& out) {
+  std::unique_lock lock(mutex_);
+  ListState& l = lists_[static_cast<int>(ListKind::kSymbols)];
+  if (!connected_) return false;
+  std::uint64_t const mine = ++l.dirty;
+  ++l.waiters;
+  lock.unlock();
+  session_.wake();
+  lock.lock();
+  bool const answered =
+      cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                   [&] { return !connected_ || l.answered >= mine; }) &&
+      l.answered >= mine;
+  --l.waiters;
+  out = published_syms_;
+  return answered;
+}
+
 bool DebugTarget::idle() const {
   std::scoped_lock const lock(mutex_);
-  return refresh_ == nullptr && actions_.empty();
+  bool lists_idle = true;
+  for (const ListState& l : lists_) lists_idle = lists_idle && !l.in_flight;
+  return refresh_ == nullptr && actions_.empty() && lists_idle;
 }
 
 std::shared_ptr<const DebugSnapshot> DebugTarget::snapshot() const {
@@ -1070,6 +1594,12 @@ DebugState DebugTarget::state() const {
   }
   s.refresh_ms = refresh_ms_;
   s.refresh_requests = refresh_requests_;
+  s.list_reads = list_reads_;
+  if (published_bps_ != nullptr)
+    s.bp_generation = published_bps_->core_generation;
+  if (published_syms_ != nullptr) {
+    s.sym_generation = published_syms_->core_generation;
+  }
   return s;
 }
 
