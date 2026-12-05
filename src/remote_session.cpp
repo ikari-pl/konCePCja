@@ -87,7 +87,12 @@ void Session::start(const Options& options) {
     stopping_ = false;
     status_ = Status();
     status_.port = options.port;
+    frame_pending_ = false;
+    stop_pending_ = false;
+    show_pending_ = false;
+    wanted_interval_ = 1;
   }
+  pump_thread_ = std::thread(&Session::pump, this);
   thread_ = std::thread(&Session::run, this);
 }
 
@@ -97,12 +102,16 @@ void Session::stop() {
     stopping_ = true;
   }
   cv_.notify_all();
+  pump_cv_.notify_all();
   // Ends whatever request the session thread is waiting on: close() is safe
   // beside it (kcpc_client.h, "Threads").
   client_.close();
   if (thread_.joinable()) thread_.join();
   client_.close();
-  ring_.close();
+  // The pump after the session thread: nothing wakes it any more. A frame
+  // it is handing to the sink finishes first; the ring goes after it.
+  if (pump_thread_.joinable()) pump_thread_.join();
+  close_ring();
 }
 
 Status Session::status() const {
@@ -387,7 +396,7 @@ void Session::run() {
       serve(why);
     }
     client_.close();
-    ring_.close();
+    close_ring();
     int const delay = backoff_.failed();
     set_down(why);
     if (!wait_or_stop(delay)) break;
@@ -412,7 +421,6 @@ bool Session::connect_once(std::string& why) {
     why = r.message.empty() ? "cannot connect" : r.message;
     return false;
   }
-  pacing_.reset();
   subscribed_interval_ = 0;
   asked_interval_ = 1;
   next_subscribe_ns_ = 0;
@@ -444,13 +452,22 @@ bool Session::connect_once(std::string& why) {
   {
     std::scoped_lock const lock(mutex_);
     status_.link = Link::kConnected;
+    // The pump starts its pacing again: nothing measured on this one.
+    ++connection_;
+    wanted_interval_ = 1;
     status_.client_id = client_.client_id();
-    status_.ring = ring;
+    // status_.ring is the ring's own (open_ring(), close_ring(), the pump):
+    // set here from `ring`, it could undo a close the pump made since.
     status_.core_pid = client_.hello().pid;
     status_.server_version = client_.hello().server_version;
     status_.interval = subscribed_interval_;
     status_.failures = 0;
-    status_.why = ring ? std::string() : ring_why;
+    // A ring the pump found unreadable since keeps the pump's why.
+    if (!ring) {
+      status_.why = ring_why;
+    } else if (status_.ring) {
+      status_.why.clear();
+    }
     // Nothing of this client's is down on the core: its last connection's
     // end let go of it (the server's release_held()).
     sent_shadow_.fill(0);
@@ -460,17 +477,36 @@ bool Session::connect_once(std::string& why) {
            << options_.port << ", pid " << client_.hello().pid << ", "
            << client_.hello().server_version << ", client "
            << client_.client_id());
-  ring_why_.clear();
+  {
+    std::scoped_lock const lock(mutex_);
+    ring_why_.clear();
+  }
   if (!ring) ring_down(ring_why);
   next_ring_try_ns_ =
       now_ns() + (std::int64_t{options_.ring_retry_ms} * 1'000'000);
   cv_.notify_all();
-  show_latest(/*force=*/true);
+  request_show();
   return true;
 }
 
-bool Session::open_ring(int attempts, std::string& why) {
+void Session::close_ring() {
+  std::scoped_lock const lock(frame_mutex_);
   ring_.close();
+  std::scoped_lock const status_lock(mutex_);
+  status_.ring = false;
+}
+
+void Session::request_show() {
+  {
+    std::scoped_lock const lock(mutex_);
+    show_pending_ = true;
+  }
+  pump_cv_.notify_all();
+}
+
+bool Session::open_ring(int attempts, std::string& why) {
+  close_ring();
+  // The request without frame_mutex_: the pump never waits on the socket.
   kcpc::FbInfo fb;
   kcpc::Result const r = client_.fb_info(fb);
   if (!r.ok()) {
@@ -482,26 +518,39 @@ bool Session::open_ring(int attempts, std::string& why) {
     return false;
   }
   for (int i = 0; i < attempts; ++i) {
-    if (ring_.open(fb.shm_name, why)) break;
-    if (ring_.failure() != kcpc::FbOpenFailure::kNotYet || i + 1 == attempts ||
-        !wait_or_stop(kRingOpenRetryMs)) {
-      return false;
+    {
+      std::scoped_lock const lock(frame_mutex_);
+      if (ring_.open(fb.shm_name, why)) {
+        if (ring_.width() == 0 || ring_.height() == 0 ||
+            ring_.stride() != ring_.width() * 3 ||
+            ring_.frame_bytes() !=
+                static_cast<std::size_t>(ring_.stride()) * ring_.height()) {
+          why = "the frame ring is not packed RGB24";
+          ring_.close();
+          return false;
+        }
+        // Under the lock that owns the ring: the pump, which may close it
+        // the moment this one is let go, clears it under the same lock.
+        std::scoped_lock const status_lock(mutex_);
+        status_.ring = true;
+        return true;
+      }
+      if (ring_.failure() != kcpc::FbOpenFailure::kNotYet) return false;
     }
+    // Waited for without the lock.
+    if (i + 1 == attempts || !wait_or_stop(kRingOpenRetryMs)) return false;
   }
-  if (!ring_.is_open()) return false;
-  if (ring_.width() == 0 || ring_.height() == 0 ||
-      ring_.stride() != ring_.width() * 3 ||
-      ring_.frame_bytes() !=
-          static_cast<std::size_t>(ring_.stride()) * ring_.height()) {
-    why = "the frame ring is not packed RGB24";
-    ring_.close();
-    return false;
-  }
-  return true;
+  return false;
 }
 
 void Session::retry_ring() {
-  if (ring_.is_open()) return;
+  {
+    // status_.ring follows the ring (read under mutex_): set true only with
+    // frame_mutex_ held as well, when this thread opens it; set false when
+    // it closes or the pump finds it no longer reads as one.
+    std::scoped_lock const lock(mutex_);
+    if (status_.ring) return;
+  }
   std::int64_t const now = now_ns();
   if (now < next_ring_try_ns_) return;
   next_ring_try_ns_ = now + (std::int64_t{options_.ring_retry_ms} * 1'000'000);
@@ -510,27 +559,29 @@ void Session::retry_ring() {
     ring_down(why);
     return;
   }
-  LOG_INFO("--connect: the core's frame ring is open");
-  ring_why_.clear();
   {
     std::scoped_lock const lock(mutex_);
-    status_.ring = true;
+    // The pump may have found it unreadable already: then it said why, and
+    // the next turn tries again.
+    if (!status_.ring) return;
+    ring_why_.clear();
     status_.why.clear();
   }
+  LOG_INFO("--connect: the core's frame ring is open");
   cv_.notify_all();
-  show_latest(/*force=*/true);
+  request_show();
 }
 
 void Session::ring_down(const std::string& why) {
+  bool changed = false;
   {
     std::scoped_lock const lock(mutex_);
     status_.ring = false;
     status_.why = why;
-  }
-  if (why != ring_why_) {
-    LOG_WARNING("--connect: no frame from the core: " << why);
+    changed = why != ring_why_;
     ring_why_ = why;
   }
+  if (changed) LOG_WARNING("--connect: no frame from the core: " << why);
 }
 
 void Session::serve(std::string& why) {
@@ -539,16 +590,15 @@ void Session::serve(std::string& why) {
   int service_wait_ms = options_.service != nullptr ? 0 : -1;
   while (true) {
     std::deque<std::shared_ptr<Job>> jobs;
-    bool frame = false;
-    bool stopped = false;
-    std::uint64_t frame_number = 0;
+    std::uint32_t wanted = 1;
     {
       int wait_ms = options_.idle_check_ms;
       if (service_wait_ms >= 0) wait_ms = std::min(wait_ms, service_wait_ms);
       std::unique_lock lock(mutex_);
+      // Frames are the pump's: it wakes this thread (wake_pending_) when
+      // its pacing wants another EVT_FRAME interval.
       cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [this] {
-        return stopping_ || !jobs_.empty() || !input_.empty() ||
-               frame_pending_ || stop_pending_ || wake_pending_;
+        return stopping_ || !jobs_.empty() || !input_.empty() || wake_pending_;
       });
       wake_pending_ = false;
       if (stopping_) {
@@ -556,9 +606,7 @@ void Session::serve(std::string& why) {
         return;
       }
       jobs.swap(jobs_);
-      frame = std::exchange(frame_pending_, false);
-      stopped = std::exchange(stop_pending_, false);
-      frame_number = frame_number_;
+      wanted = wanted_interval_;
     }
     // Input first: a key waits for nothing but the requests before it.
     send_input();
@@ -570,19 +618,9 @@ void Session::serve(std::string& why) {
       }
       cv_.notify_all();
     }
-    if (stopped) {
-      // The core stopped: its last frame is the one to show, whatever the
-      // pacing skipped before it.
-      show_latest(/*force=*/false);
-    } else if (frame && pacing_.on_frame(frame_number, now_ns())) {
-      std::int64_t const t0 = now_ns();
-      show_latest(/*force=*/false);
-      pacing_.shown(now_ns() - t0);
-    }
     // Asked once per change of the pacing's mind: a core that refuses (or
     // rounds) an interval is not asked again; one that failed to answer is,
     // after subscribe_retry_ms.
-    std::uint32_t const wanted = pacing_.interval();
     if (wanted != asked_interval_ && client_.connected() &&
         now_ns() >= next_subscribe_ns_) {
       if (subscribe_interval(wanted) == Subscribed::kFailed) {
@@ -622,7 +660,12 @@ void Session::run_job(Job& job) {
     job.result = run_command(job.command);
     return;
   }
-  if (!ring_.is_open()) {
+  bool ring = false;
+  {
+    std::scoped_lock const lock(mutex_);
+    ring = status_.ring;
+  }
+  if (!ring) {
     job.copy_status = kcpc::Status::kNotPresent;
     return;
   }
@@ -703,7 +746,83 @@ kcpc::Result Session::run_command(Command command) {
   return r;
 }
 
+void Session::pump() {
+  std::uint64_t connection = 0;
+  while (true) {
+    bool frame = false;
+    bool stopped = false;
+    bool show = false;
+    bool linked = false;
+    std::uint64_t frame_number = 0;
+    {
+      std::unique_lock lock(mutex_);
+      pump_cv_.wait_for(lock, std::chrono::milliseconds(options_.idle_check_ms),
+                        [this] {
+                          return stopping_ || frame_pending_ || stop_pending_ ||
+                                 show_pending_;
+                        });
+      if (stopping_) return;
+      ++status_.pump_looks;
+      if (connection != connection_) {
+        connection = connection_;
+        pacing_.reset();
+      }
+      frame = std::exchange(frame_pending_, false);
+      stopped = std::exchange(stop_pending_, false);
+      show = std::exchange(show_pending_, false);
+      frame_number = frame_number_;
+      linked = status_.link == Link::kConnected;
+    }
+    if (!linked) continue;
+    if (show) {
+      // A new ring or connection: its latest frame, even the one shown.
+      show_latest(/*force=*/true);
+    } else if (stopped) {
+      // The core stopped: its last frame is the one to show, whatever the
+      // pacing skipped before it.
+      show_latest(/*force=*/false);
+    } else if (frame) {
+      if (pacing_.on_frame(frame_number, now_ns())) {
+        std::int64_t const t0 = now_ns();
+        show_latest(/*force=*/false);
+        pacing_.shown(now_ns() - t0);
+      }
+    } else {
+      // No event for idle_check_ms: a frame the pacing skipped last, or one
+      // no event announced, is shown; nothing is read when there is none.
+      std::scoped_lock const lock(frame_mutex_);
+      show_if_new_locked();
+    }
+    std::uint32_t const wanted = pacing_.interval();
+    bool changed = false;
+    {
+      std::scoped_lock const lock(mutex_);
+      if (connection == connection_ && wanted != wanted_interval_) {
+        wanted_interval_ = wanted;
+        wake_pending_ = true;
+        changed = true;
+      }
+    }
+    if (changed) cv_.notify_all();
+  }
+}
+
+void Session::show_if_new_locked() {
+  if (!ring_.is_open()) return;
+  std::uint64_t const latest = ring_.latest_seq();
+  {
+    std::scoped_lock const lock(mutex_);
+    if (latest == 0 || (have_shown_ && latest == status_.seq)) return;
+  }
+  show_latest_locked(/*force=*/false);
+}
+
 bool Session::show_latest(bool force) {
+  std::scoped_lock const lock(frame_mutex_);
+  return show_latest_locked(force);
+}
+
+bool Session::show_latest_locked(bool force) {
   if (!ring_.is_open()) return false;
   std::uint64_t seq = 0;
   kcpc::FbReadStatus const read = ring_.read_latest(scratch_, seq);
@@ -726,7 +845,8 @@ bool Session::show_latest(bool force) {
     status_.seq = seq;
     ++status_.shown;
   }
-  // shown_ is written only on this thread, so the sink reads it unlocked.
+  // shown_ is written only under frame_mutex_, held here, so the sink reads
+  // it without mutex_.
   if (options_.sink) options_.sink(shown_.data(), shown_width_, shown_height_);
   return true;
 }
@@ -878,6 +998,7 @@ void Session::set_down(const std::string& why) {
     status_.why = why;
     frame_pending_ = false;
     stop_pending_ = false;
+    show_pending_ = false;
     // Input that will not be sent now. Nothing is owed: the end of the
     // connection lets go of everything this client held.
     if (!input_.empty()) {
@@ -944,6 +1065,16 @@ void Session::on_event(const kcpc::ClientEvent& event) {
     options_.service->on_event(event);
     std::scoped_lock const lock(mutex_);
     wake_pending_ = true;
+  }
+  switch (event.event.opcode) {
+    case kcpc::Opcode::kEvtFrame:
+    case kcpc::Opcode::kEvtReset:
+    case kcpc::Opcode::kEvtStopped:
+    case kcpc::Opcode::kEvtOverrun:
+      pump_cv_.notify_all();
+      break;
+    default:
+      break;
   }
   cv_.notify_all();
 }

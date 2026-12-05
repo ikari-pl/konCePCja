@@ -99,7 +99,12 @@ core's `ports.binary`. It builds no machine. It connects over the KCPC
 binary protocol, asks for control without forcing it, shows the core's
 frames from its shared-memory frame ring, and mirrors its run state. When
 the core goes away the window stays, says it is disconnected and tries the
-same port again.
+same port again. Frames are shown by a thread of their own, woken by
+`EVT_FRAME` (and every 100 ms, for a frame no event announced): a request
+the core is slow to answer (a step, a refresh, `pause`, `remote take`, a
+key) never holds up the picture (beads-o24c). It shows every frame, or every
+second one while the core runs unpaced or showing falls behind (`interval=2`
+in `remote`).
 
 Input (beads-3sp.4): the window's keys go through the frontend's own keymap
 and reach the core as KCPC `KEY` lines (SHIFT and CONTROL as keys of their
@@ -136,7 +141,7 @@ answers only this:
 |---------|-------|
 | `ping`, `version`, `gui`, `quit [code]` | As on a core |
 | `pause`, `run` | Sent to the core as KCPC `PAUSE`/`RUN`. `OK <status>`, or `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 504 timeout` |
-| `remote` | `OK link=connected\|connecting\|disconnected port= client= controller= role=controller\|observer paused= ring= shown= seq= interval= failures= pid= input_sent= input_dropped= [why=...]`. Without a ring the session asks FB_INFO again about once a second. `input_sent` counts input requests the core took, `input_dropped` input not sent, and `last_drop=none\|observer\|not-connected\|queue-full\|refused\|timeout\|skipped-text` says why the last was not (`skipped-text`: keys a paste or the virtual keyboard asked for that `TEXT` cannot carry) |
+| `remote` | `OK link=connected\|connecting\|disconnected port= client= controller= role=controller\|observer paused= ring= shown= pump= seq= interval= failures= pid= input_sent= input_dropped= [why=...]`. `shown` counts frames shown, `pump` the frame pump's looks at the ring (each event, and every 100 ms without one): it keeps moving while the core is paused, so a `pump` that stands still means the frontend's frame pump is stuck. Without a ring the session asks FB_INFO again about once a second. `input_sent` counts input requests the core took, `input_dropped` input not sent, and `last_drop=none\|observer\|not-connected\|queue-full\|refused\|timeout\|skipped-text` says why the last was not (`skipped-text`: keys a paste or the virtual keyboard asked for that `TEXT` cannot carry) |
 | `remote take` | Takes control by force (KCPC `CONTROL`) |
 | `remote fullscreen [on\|off\|toggle]` | The window to fullscreen, back, or the other way (default); answers `OK fullscreen=0\|1` once the main loop applied it. The last frame is drawn again, connected or not |
 | `remote key <name>` | Presses and releases a host key (SDL key name, e.g. `F1`) in the window, through its own keymap and actions, as if typed. A test window (`KONCPC_TEST_WINDOW`) drops it like any host key |

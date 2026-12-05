@@ -1,15 +1,27 @@
 #pragma once
 
 // A --connect frontend's link to a remote core (beads-3sp.3): one KCPC
-// connection (kcpc::Client), the core's frame ring (kcpc::FbRingReader) and
-// the one thread that owns both.
+// connection (kcpc::Client), the core's frame ring (kcpc::FbRingReader), the
+// session thread that owns the connection and the frame pump that shows the
+// frames.
 //
-// Threads. The session thread connects, subscribes, reads the ring and runs
-// every request; it is the only thread that calls the client or the ring
-// reader. The client's reader thread runs on_event(), which only notes what
-// happened (under mutex_) and wakes the session thread: it never waits for a
-// reply. Every other thread (the render thread, the text IPC) talks to the
-// session through what is below:
+// Threads.
+//   - The session thread connects, subscribes, opens the ring (FB_INFO is a
+//     request) and runs every request; it is the only thread that calls the
+//     client.
+//   - The frame pump reads the ring and hands frames to the FrameSink. It
+//     never calls the client and never waits for the session thread, so a
+//     request that takes long (a slow reply, a step, a call that times out)
+//     never holds up the picture (beads-o24c). It wakes on EVT_FRAME,
+//     EVT_STOPPED, EVT_OVERRUN and on a new ring, and on its own every
+//     idle_check_ms to show a frame no event announced.
+//   - The client's reader thread runs on_event(), which only notes what
+//     happened (under mutex_) and wakes the pump or the session thread: it
+//     never waits for a reply.
+// The ring reader belongs to whichever thread holds frame_mutex_: the pump
+// reading a frame, or the session thread opening or closing the ring (never
+// across a request). Every other thread (the render thread, the text IPC)
+// talks to the session through what is below:
 //   - status() and copy_shown() copy state under mutex_, never block on the
 //     socket, and are safe on the render thread;
 //   - post() queues a request and returns at once (render thread: the
@@ -17,10 +29,18 @@
 //   - call(), refresh_and_copy() and wait_link() wait for the session
 //     thread, bounded by their timeout. Never on the render thread.
 //
-// Frames. The session copies the ring's latest frame into ONE buffer of its
-// own, whose address never changes, and hands that buffer to the FrameSink on
-// the session thread (the presenter caches its view of the frame by address,
-// beads-3sp.2). Pacing is remote::FramePacing (decision D-B).
+// Frames. The pump copies the ring's latest frame into ONE buffer of its
+// own, whose address never changes, and hands that buffer to the FrameSink
+// (the presenter caches its view of the frame by address, beads-3sp.2). The
+// sink runs on the pump, or on the session thread for refresh_and_copy(),
+// never on both at once: it runs with frame_mutex_ held. So a slow sink (the
+// window rebuilt for fullscreen) holds up what needs that lock on the
+// session thread too: opening or closing the ring (a reconnect, a ring
+// retry) and `remote refresh`; keys, pause and the other requests do not
+// take it. Pacing is remote::FramePacing
+// (decision D-B), judged on the pump: the time a frame takes to show is the
+// pump's alone, so requests never make the frontend look behind. The
+// EVT_FRAME interval it asks for is subscribed by the session thread.
 //
 // Losing the core. The session never gives up: when the connection fails or
 // ends it says so (link kDisconnected, with why) and tries the same port
@@ -101,10 +121,19 @@ struct Status {
   std::uint32_t client_id = 0;   // this connection's, 0 while not connected
   std::uint32_t controller = 0;  // who holds control, 0 = nobody
   bool paused = false;           // the core's announced run state
-  bool ring = false;             // the core's frame ring is mapped
+  // The core's frame ring is mapped. Session side: read under mutex_, never
+  // under frame_mutex_ alone. Set true only with frame_mutex_ and mutex_
+  // both held, in the scope that opened the ring; set false under mutex_,
+  // with frame_mutex_ too wherever the ring could still be open (a close,
+  // the pump finding it unreadable). So it never says open after a close.
+  bool ring = false;
   std::uint32_t core_pid = 0;
   std::string server_version;
-  std::uint64_t shown = 0;       // frames handed to the sink, all connections
+  std::uint64_t shown = 0;  // frames handed to the sink, all connections
+  // Times the frame pump woke and looked, all time: an event or its own
+  // look every idle_check_ms. It moves while the pump lives, paused core
+  // or not; `shown` does not tell a dead pump from a paused core.
+  std::uint64_t pump_looks = 0;
   std::uint64_t seq = 0;         // the ring sequence number of the shown frame
   std::uint32_t interval = 0;    // the EVT_FRAME interval subscribed with
   int failures = 0;              // attempts failed since the last connection
@@ -183,8 +212,9 @@ class SessionService {
   virtual int service(kcpc::Client& client) = 0;
 };
 
-// Called on the session thread with the shown frame (RGB24, width x height,
-// stride width * 3), always the same buffer.
+// Called with the shown frame (RGB24, width x height, stride width * 3),
+// always the same buffer: on the frame pump, or on the session thread for
+// refresh_and_copy(), one at a time (see "Frames").
 using FrameSink =
     std::function<void(const std::uint8_t* rgb24, int width, int height)>;
 
@@ -207,7 +237,8 @@ struct Options {
   // this long.
   int subscribe_retry_ms = 1000;
   // How often the session looks at the connection while nothing happens:
-  // a connection that ended is noticed within this.
+  // a connection that ended is noticed within this. The pump looks at the
+  // ring this often too, for a frame no event announced.
   int idle_check_ms = 100;
   // Runs beside the session's own work on its thread (may be null). Not
   // owned: it must outlive the session thread (stop() first).
@@ -232,8 +263,8 @@ class Session {
   Session& operator=(const Session&) = delete;
 
   void start(const Options& options);
-  // Closes the connection and joins the session thread. Any thread but the
-  // session's own; safe to call twice.
+  // Closes the connection and joins the session thread, then the pump. Any
+  // thread but those two (not from the sink); safe to call twice.
   void stop();
 
   Status status() const;
@@ -280,6 +311,11 @@ class Session {
   };
 
   void run();
+  // The frame pump's thread (see "Threads").
+  void pump();
+  // Asks the pump to show the ring's latest frame, even the one shown.
+  void request_show();
+  void close_ring();
   // `why` says why the link went down, when it does.
   bool connect_once(std::string& why);
   void serve(std::string& why);
@@ -294,8 +330,12 @@ class Session {
   kcpc::Result run_command(Command command);
   // Reads the ring's latest frame into shown_ and hands it to the sink;
   // `force` shows it even when it is the frame already shown. False when no
-  // whole frame was read (none yet, lapped, no ring).
+  // whole frame was read (none yet, lapped, no ring). Takes frame_mutex_.
   bool show_latest(bool force);
+  // The pump's timer: shows the ring's latest frame when it is not the one
+  // shown, without reading a frame that is (frame_mutex_ held).
+  void show_if_new_locked();
+  bool show_latest_locked(bool force);
   // How many EVT_STOPPED/EVT_RESUMED have arrived, and a reply's run state
   // applied only when none arrived since the request was sent: the event,
   // whichever thread gets to the mutex first, is the newer word.
@@ -316,13 +356,11 @@ class Session {
 
   Options options_;
   std::thread thread_;
+  std::thread pump_thread_;
 
   // The session thread's own.
   kcpc::Client client_;
-  kcpc::FbRingReader ring_;
-  FramePacing pacing_;
   ReconnectBackoff backoff_;
-  std::vector<std::uint8_t> scratch_;  // a ring read, before it is checked
   std::uint32_t subscribed_interval_ = 0;
   // The interval the core last accepted or refused: asked again only when
   // the pacing wants another. A failed request leaves it, and is retried
@@ -330,10 +368,20 @@ class Session {
   std::uint32_t asked_interval_ = 1;
   std::int64_t next_subscribe_ns_ = 0;
   std::int64_t next_ring_try_ns_ = 0;
-  std::string ring_why_;  // the last ring failure logged
 
-  mutable std::mutex mutex_;  // everything below
-  mutable std::condition_variable cv_;
+  // The pump's own.
+  FramePacing pacing_;
+
+  // The ring and the frame being read: the pump's, or the session thread's
+  // while it opens or closes the ring. Never taken under mutex_.
+  std::mutex frame_mutex_;
+  kcpc::FbRingReader ring_;
+  std::vector<std::uint8_t> scratch_;  // a ring read, before it is checked
+
+  mutable std::mutex mutex_;            // everything below
+  mutable std::condition_variable cv_;  // the session thread and waiters
+  std::condition_variable pump_cv_;     // the pump
+  std::string ring_why_;                // the last ring failure logged
   bool stopping_ = false;
   Status status_;
   std::deque<std::shared_ptr<Job>> jobs_;
@@ -348,14 +396,23 @@ class Session {
   // Bumped when control goes elsewhere: a KEY answered after it is not
   // held (the takeover let go of it).
   std::uint64_t control_epoch_ = 0;
-  // What on_event() noted for the session thread.
+  // What on_event() noted for the pump.
   bool frame_pending_ = false;
   std::uint64_t frame_number_ = 0;
   bool stop_pending_ = false;
+  bool show_pending_ = false;  // request_show(): a new ring or connection
+  // Bumped for every connection: the pump starts its pacing again.
+  std::uint64_t connection_ = 0;
+  // The EVT_FRAME interval the pump's pacing wants: written by the pump,
+  // read by the session thread, which subscribes with it.
+  std::uint32_t wanted_interval_ = 1;
+  // What on_event() and the pump noted for the session thread.
   bool wake_pending_ = false;     // wake(): the service has work
   std::uint64_t run_events_ = 0;  // EVT_STOPPED and EVT_RESUMED seen
   // The one frame buffer the sink is handed (its address never changes once
-  // sized) and whether it holds a frame.
+  // sized) and whether it holds a frame. Written with frame_mutex_ and
+  // mutex_ both held, so the sink (frame_mutex_) and copy_shown() (mutex_)
+  // each read it under one.
   std::vector<std::uint8_t> shown_;
   bool have_shown_ = false;
   int shown_width_ = 0;
