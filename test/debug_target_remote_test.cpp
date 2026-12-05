@@ -1179,7 +1179,10 @@ TEST_F(DebugTargetRemoteTest, AnEditDropsTheRefreshInFlight) {
   std::uint64_t const before = target_->refreshes();
   std::uint64_t const ticket =
       target_->submit_write(0x4000, static_cast<byte>(was ^ 0xFF));
-  ASSERT_TRUE(soon([&] { return !target_->idle(); }));
+  // The edit taken: the held refresh dropped, the MEM_WRITE queued behind
+  // the REGS_GET at the gate. Idle until the gate opens; not idle only for
+  // the instant before the session thread took the edit.
+  ASSERT_TRUE(soon([&] { return target_->idle(); }));
   gate_.open();
   std::string error = "?";
   ASSERT_TRUE(target_->wait_action(ticket, kWaitMs, error));
