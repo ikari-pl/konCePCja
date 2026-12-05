@@ -1,5 +1,25 @@
 # Changelog
 
+## [6.8.0](https://github.com/ikari-pl/konCePCja/compare/v6.7.0...v6.8.0) (2026-12-05)
+
+
+### Features
+
+* **config:** system.ram_fill, power-on RAM contents (incl. a model of real hardware) ([#171](https://github.com/ikari-pl/konCePCja/issues/171)) ([a04c819](https://github.com/ikari-pl/konCePCja/commit/a04c8193091aed16ba5a3329abf7c37bce7832d8))
+* **connect:** koncepcja --connect &lt;port&gt; shows a remote core's frames, run state and pause/run (beads-3sp.3) ([#195](https://github.com/ikari-pl/konCePCja/issues/195)) ([622d60b](https://github.com/ikari-pl/konCePCja/commit/622d60b96f8d415de73275fc85545e0ce298930a))
+* **connect:** typing into the remote core: one input sink for keys, joysticks and text (beads-3sp.4) ([#198](https://github.com/ikari-pl/konCePCja/issues/198)) ([1f9d3d2](https://github.com/ikari-pl/konCePCja/commit/1f9d3d2c79b0c57230fd1a5311ad55767f799589))
+* **picogx:** PicoGX cartridge save channel (with behaviours measured on a real PicoGX) ([#179](https://github.com/ikari-pl/konCePCja/issues/179)) ([1760a55](https://github.com/ikari-pl/konCePCja/commit/1760a55c699eb8d01e23c3e32dd9d6fc075ab550))
+* **snapshot:** the SNA v3 "CPC+" chunk, and a KCDV whole-board chunk ([#176](https://github.com/ikari-pl/konCePCja/issues/176)) ([358cd9b](https://github.com/ikari-pl/konCePCja/commit/358cd9b25204aad3b797f7b1d2e7b372e7eb5cc4))
+
+
+### Bug Fixes
+
+* **asic:** interrupt acknowledge per the documentation; DMA pause and PSG latch as a GX4000 ([#170](https://github.com/ikari-pl/konCePCja/issues/170)) ([71cda00](https://github.com/ikari-pl/konCePCja/commit/71cda0064b3a4a26764f32608ce5e12bfe5ef204))
+* **debug:** watchpoint / I/O breakpoint stops finish the instruction that tripped them ([#168](https://github.com/ikari-pl/konCePCja/issues/168)) ([08d2fcb](https://github.com/ikari-pl/konCePCja/commit/08d2fcb0a98cbfb7530a2b3e01ebe8e59411cd0c))
+* **kcpc:** a client is not sent events from before its HELLO (beads-9kj2) ([#189](https://github.com/ikari-pl/konCePCja/issues/189)) ([7ee2681](https://github.com/ikari-pl/konCePCja/commit/7ee2681a80cfdda5665dfdb2ac917957965d2d90))
+* **recording:** WAV and AVI record the machine's output on a headless core (beads-vtww) ([#196](https://github.com/ikari-pl/konCePCja/issues/196)) ([372b07a](https://github.com/ikari-pl/konCePCja/commit/372b07a05d5b6fe6cdaffcabbcf8a3ab1d4c6c5d))
+* **video:** Plus splits, palette writes and soft-scroll edges as a GX4000 ([#177](https://github.com/ikari-pl/konCePCja/issues/177)) ([23df908](https://github.com/ikari-pl/konCePCja/commit/23df9085a7ef7d978fac0a629ffa8b8e068b3db1))
+
 ## [6.7.0](https://github.com/ikari-pl/konCePCja/compare/v6.6.0...v6.7.0) (2026-12-02)
 
 
