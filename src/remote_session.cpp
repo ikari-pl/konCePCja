@@ -545,9 +545,9 @@ bool Session::open_ring(int attempts, std::string& why) {
 
 void Session::retry_ring() {
   {
-    // status_.ring follows the ring, written with frame_mutex_ held: set
-    // when this thread opens it, cleared when it closes or the pump finds
-    // it no longer reads as one.
+    // status_.ring follows the ring (read under mutex_): set true only with
+    // frame_mutex_ held as well, when this thread opens it; set false when
+    // it closes or the pump finds it no longer reads as one.
     std::scoped_lock const lock(mutex_);
     if (status_.ring) return;
   }

@@ -1029,11 +1029,18 @@ TEST_F(RemoteSessionTest, FramesKeepComingWhileARequestIsHeld) {
 // skip that was the last frame) is shown by the pump's own look at the ring.
 TEST_F(RemoteSessionTest, AFrameNoEventAnnouncedIsShown) {
   start_session();
-  // An announced frame first: once it is shown, the pump has done the
-  // show it was asked for when the ring opened, so that cannot be what
-  // shows the next one.
+  // An announced frame first, and all that can show a frame without the
+  // idle look used up before the unannounced one: the show asked for when
+  // the ring opened (it may read frame 4 before EVT_FRAME(4) arrives),
+  // then EVT_FRAME(4) itself. A round trip makes sure the event is in
+  // (it goes ahead of the reply on the wire), and two more looks of the
+  // pump that it was taken.
   publish(4);
   ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  ASSERT_TRUE(session_.call(remote::Command::kKeysRelease, kWaitMs).ok());
+  std::uint64_t const looks = session_.status().pump_looks;
+  ASSERT_TRUE(soon([&] { return session_.status().pump_looks >= looks + 2; }));
+  ASSERT_EQ(sink_.count(), 1u);
   writer_.publish(frame_pixels(5).data());  // published, not announced
   ASSERT_TRUE(soon([&] { return sink_.count() == 2; }));
   std::scoped_lock const lock(sink_.mutex);
@@ -1166,9 +1173,12 @@ TEST_F(RemoteSessionTest, FramesAreShownAgainAfterAReconnect) {
   if (!start_server(port, 1)) {
     GTEST_SKIP() << "port " << port << " was taken by someone else";
   }
+  // A new connection starts at every frame: connect_once() says so in the
+  // same step that says the link is up.
   ASSERT_TRUE(soon([&] {
     remote::Status const st = session_.status();
-    return st.link == remote::Link::kConnected && st.core_pid == pid_;
+    return st.link == remote::Link::kConnected && st.core_pid == pid_ &&
+           st.interval == 1;
   })) << session_.status().why;
   for (std::uint8_t n = 2; n <= 4; ++n) {
     publish(n);

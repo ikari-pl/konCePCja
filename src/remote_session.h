@@ -121,9 +121,11 @@ struct Status {
   std::uint32_t client_id = 0;   // this connection's, 0 while not connected
   std::uint32_t controller = 0;  // who holds control, 0 = nobody
   bool paused = false;           // the core's announced run state
-  // The core's frame ring is mapped. Written by the session thread (open,
-  // close) and the pump (a ring that no longer reads as one), always with
-  // frame_mutex_ held as well, so it never says open after a close.
+  // The core's frame ring is mapped. Session side: read under mutex_, never
+  // under frame_mutex_ alone. Set true only with frame_mutex_ and mutex_
+  // both held, in the scope that opened the ring; set false under mutex_,
+  // with frame_mutex_ too wherever the ring could still be open (a close,
+  // the pump finding it unreadable). So it never says open after a close.
   bool ring = false;
   std::uint32_t core_pid = 0;
   std::string server_version;
