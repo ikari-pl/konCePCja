@@ -11,13 +11,15 @@
 // the mode flag everything else asks, which actions a frontend offers, the
 // frontend's own text IPC (decision D-F) and its main loop.
 //
-// What is off in --connect, in this slice: every menu, key and IPC command
-// that acts on a machine (input is beads-3sp.4, machine control 3sp.5), the
-// DevTools windows other than the core four (3sp.7 to .9), audio (decision
+// What is off in --connect: every menu, key and IPC command that acts on a
+// machine (machine control is beads-3sp.5), the DevTools windows other than
+// the core four (3sp.7 to .9), the mouse and the light gun, audio (decision
 // D4) and the Settings dialog. What is on: the picture, the run state,
-// pause/run and taking control, fullscreen, screenshots, quitting, and
-// DevTools with Registers, Disassembly, Memory Hex, Stack and stepping over
-// the wire (beads-3sp.6, debug_target_remote.h).
+// pause/run and taking control, fullscreen, screenshots, quitting, input
+// (beads-3sp.4): the window's keys, the joysticks, paste and the virtual
+// keyboard go to the core through the input sink (input_sink.h,
+// remote_input.h), and DevTools with Registers, Disassembly, Memory Hex,
+// Stack and stepping over the wire (beads-3sp.6, debug_target_remote.h).
 
 #include <cstdint>
 #include <optional>
@@ -35,7 +37,7 @@ void koncpc_connect_set_port(int port);
 
 // Whether the menu action `action` (a KONCPC_KEYS value) does anything in
 // this process. Everything is available to a local machine; a frontend
-// offers only the host's own actions and pause/run.
+// offers the host's own actions, pause/run and input.
 bool koncpc_action_available(int action);
 
 // The DevTools windows whose data the wire carries, which a --connect
@@ -61,8 +63,10 @@ bool koncpc_connect_menu_action(int action);
 // handler answers the same way in both modes (ping, version, gui, quit);
 // otherwise the reply. A command that needs a local machine is refused with
 // `ERR 409 no-local-machine`.
+// `line` is the command as received, for the commands that take the rest of
+// it verbatim (`remote type`).
 std::optional<std::string> koncpc_connect_ipc(
-    const std::vector<std::string>& parts);
+    const std::vector<std::string>& parts, const std::string& line);
 
 // The session, for the UI: copies, never a wait on the socket.
 remote::Status koncpc_connect_status();

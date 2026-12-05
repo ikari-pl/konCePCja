@@ -29,8 +29,34 @@
 // Control. HELLO asks for control without force (decision D-H): when another
 // client holds it the session is an observer, and kTakeControl forces it.
 //
+// Input (beads-3sp.4). post_input() queues one input event (the KEY lines of
+// one key, a KEYS_RELEASE, the TEXT of one paste) from any thread without
+// waiting; the session thread sends events in the order they were queued.
+//   - The lines of one event are queued all or none, so a key never goes
+//     without the modifier lines that come with it.
+//   - A shadow of the lines this frontend holds down (the ten rows) drops a
+//     KEY that would change nothing: a held gamepad stick repeats its press
+//     on every axis event. The shadow is cleared by KEYS_RELEASE, by the
+//     loss of control and when the link goes down.
+//   - The queue is bounded (Options::max_queued_input). What is not sent is
+//     dropped, never sent late out of order, and Status says why
+//     (last_drop):
+//       - as an observer: the caller is told (kObserver), so the UI can say
+//         why; an observer holds no keys on the core, so nothing is owed;
+//       - while the link is down (kNotConnected): nothing is owed either,
+//         the core let go of this client's keys when its connection ended;
+//       - when the queue is full (kFull): when the event held a release, a
+//         KEYS_RELEASE is queued after what is waiting (one, past the
+//         bound), so no key stays down on the core;
+//       - a release the core did not answer (timeout) is followed by a
+//         KEYS_RELEASE before anything queued since, and the rest of that
+//         batch is dropped instead of timing out request by request; a
+//         paste chunk refused or unanswered drops the rest of that paste,
+//         and Options::notice says so.
+//
 // SDL-free and emulator-free: test_runner runs it against kcpc::Server.
 
+#include <array>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +82,19 @@ enum class Link : std::uint8_t {
 
 const char* link_name(Link link);
 
+// Why input was not sent (see "Input").
+enum class DropReason : std::uint8_t {
+  kNone,
+  kObserver,      // another client holds control
+  kNotConnected,  // no link to the core
+  kQueueFull,     // the queue was full
+  kRefused,       // the core answered with a refusal
+  kTimeout,       // the core did not answer in time
+  kSkippedText,   // text the protocol cannot carry (remote_input.h)
+};
+
+const char* drop_reason_name(DropReason why);
+
 struct Status {
   Link link = Link::kConnecting;
   int port = 0;
@@ -70,7 +109,10 @@ struct Status {
   std::uint32_t interval = 0;    // the EVT_FRAME interval subscribed with
   int failures = 0;              // attempts failed since the last connection
   std::uint64_t run_events = 0;  // EVT_STOPPED/EVT_RESUMED seen, all time
-  std::string why;               // why the link is down, or the last refusal
+  std::uint64_t input_sent = 0;  // input requests the core took, all time
+  std::uint64_t input_dropped = 0;  // input not sent (see "Input"), all time
+  DropReason last_drop = DropReason::kNone;  // why input was last dropped
+  std::string why;  // why the link is down, or the last refusal
 
   bool is_controller() const {
     return link == Link::kConnected && client_id != 0 &&
@@ -84,7 +126,34 @@ enum class Command : std::uint8_t {
   kRun,
   kTogglePause,  // pause when running, run when paused
   kTakeControl,  // CONTROL acquire with force
-  kKeysRelease,  // KEYS_RELEASE (focus left the window, decision D-H)
+  kKeysRelease,  // KEYS_RELEASE: every key of the core's matrix
+};
+
+// One piece of input for the core (see "Input" above).
+struct InputOp {
+  enum class Kind : std::uint8_t {
+    kKey,         // KEY: one matrix line
+    kReleaseAll,  // KEYS_RELEASE: every key of the core's matrix
+    kReleaseOwn,  // KEY ups for exactly the lines this frontend holds
+    kText,        // TEXT, in its own ~KEY~ syntax
+  };
+  Kind kind = Kind::kKey;
+  kcpc::KeyRequest key;     // kKey
+  std::string text;         // kText
+  std::uint32_t paste = 0;  // kText: the paste it is part of (0: none)
+
+  bool is_release() const {
+    return kind == Kind::kReleaseAll || kind == Kind::kReleaseOwn ||
+           (kind == Kind::kKey && key.down == 0);
+  }
+};
+
+// How post_input() took it.
+enum class InputQueued : std::uint8_t {
+  kQueued,
+  kObserver,      // another client holds control: dropped
+  kNotConnected,  // no link to the core: dropped
+  kFull,          // the queue is full: dropped
 };
 
 // Work of another part of the frontend that needs the connection: the
@@ -143,6 +212,11 @@ struct Options {
   // Runs beside the session's own work on its thread (may be null). Not
   // owned: it must outlive the session thread (stop() first).
   SessionService* service = nullptr;
+  // How much input may wait for the session thread (see "Input").
+  std::size_t max_queued_input = 256;
+  // Told, on the session thread, when input already queued is given up (a
+  // paste cut short). May be empty.
+  std::function<void(const std::string&)> notice;
   // Tests only: called on the session thread right after a reply that
   // carries the run state (RUN_STATE, PAUSE, RUN) and before the session
   // applies it (apply_run_state_reply), so a test can let an event overtake
@@ -165,6 +239,15 @@ class Session {
   Status status() const;
   // Queues a request; returns at once.
   void post(Command command);
+  // Queues one input event for the core, all of it or none; returns at once
+  // (see "Input"). An event the shadow makes empty is kQueued.
+  InputQueued post_input(std::vector<InputOp> event);
+  InputQueued post_input(InputOp op);
+  // The lines this frontend holds down on the core once the queue is sent
+  // (set bit = down), for diagnostics and tests.
+  kcpc::KeyMatrix held_lines() const;
+  // Counts input the caller could not even turn into a request.
+  void note_dropped(std::uint64_t count, DropReason why);
   // Runs a request and waits for it; kTimeout when the session did not get
   // to it in time (it may still run it later).
   kcpc::Result call(Command command, int timeout_ms);
@@ -221,6 +304,11 @@ class Session {
   // How a SUBSCRIBE ended.
   enum class Subscribed : std::uint8_t { kOk, kRefused, kFailed };
   Subscribed subscribe_interval(std::uint32_t interval);
+  // Sends the queued input, in order (the session thread).
+  void send_input();
+  // The shadow as the queue leaves it: what the core took, then the queue
+  // replayed over it (mutex_ held).
+  void rebuild_shadow_locked();
   void finish_jobs(const kcpc::Result& why);
   void set_down(const std::string& why);
   void on_event(const kcpc::ClientEvent& event);
@@ -249,6 +337,17 @@ class Session {
   bool stopping_ = false;
   Status status_;
   std::deque<std::shared_ptr<Job>> jobs_;
+  std::deque<InputOp> input_;
+  // The lines this frontend holds down on the core once the queue is sent:
+  // one bit per line, rows 0 to 9 (see "Input").
+  kcpc::KeyMatrix shadow_{};
+  // What the core took of this client's lines: KEYs it answered OK, since
+  // the last KEYS_RELEASE, loss of control or connection. shadow_ is this
+  // plus the queue.
+  kcpc::KeyMatrix sent_shadow_{};
+  // Bumped when control goes elsewhere: a KEY answered after it is not
+  // held (the takeover let go of it).
+  std::uint64_t control_epoch_ = 0;
   // What on_event() noted for the session thread.
   bool frame_pending_ = false;
   std::uint64_t frame_number_ = 0;

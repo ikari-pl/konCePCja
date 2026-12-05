@@ -446,11 +446,16 @@ KCPC client and the frame ring on one thread of its own; its frames reach the
 window through `host_present_frame()`, `video_ring_publish()` and
 `g_frame_signal`, as the Z80 thread's do. The render thread never waits on
 the socket: it reads `koncpc_connect_status()` copies and posts requests.
-Pacing and reconnect decisions are pure (`src/remote_pacing.h`). In this
-slice everything that acts on a machine (input, media, Settings, DevTools)
-is greyed out or refused; the frontend's own text IPC is listed in
-`docs/ipc-protocol.md` ("--connect frontends"). E2E:
-`test/integrated/kcpc/test_connect_video.py`.
+Pacing and reconnect decisions are pure (`src/remote_pacing.h`). Input goes
+through one seam, `input_sink()` (`src/input_sink.h`): a local machine's sink
+is today's `applyKeypress()`/`applyKeypressDirect()`/AutoTypeQueue calls, a
+frontend's (`src/remote_input.{h,cpp}`) queues KCPC `KEY`/`TEXT`/
+`KEYS_RELEASE` on the session, which sends them in order from its own thread
+(beads-3sp.4; the mouse and light gun are not sent yet). Everything else
+that acts on a machine (media, Settings, DevTools) is greyed out or refused;
+the frontend's own text IPC is listed in `docs/ipc-protocol.md` ("--connect
+frontends"). E2E: `test/integrated/kcpc/test_connect_video.py`,
+`test/integrated/kcpc/test_connect_input.py`.
 
 ## M4 HTTP Server
 

@@ -25,6 +25,7 @@ bool g_speedtest_open = false;
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <initializer_list>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -47,6 +48,7 @@ bool g_speedtest_open = false;
 #include "hw_views.h"
 #include "imgui.h"
 #include "imgui_ui_testable.h"
+#include "input_sink.h"
 #include "ipc_mru.h"  // koncpc_mru_push
 #include "joy_key_capture.h"
 #include "keyboard.h"
@@ -1037,6 +1039,16 @@ namespace {
 // `defer` returns the click without dispatching, so a caller can interpose a
 // confirmation while label, shortcut and placement still come from the
 // registry. Everything else keeps the fire-and-forget behaviour.
+// Whether a menu made only of these actions offers any of them: the shared
+// availability list (connect_mode.h), so a --connect frontend opens the menus
+// that hold something it can do.
+bool any_action_available(std::initializer_list<KONCPC_KEYS> actions) {
+  for (KONCPC_KEYS const action : actions) {
+    if (koncpc_action_available(action)) return true;
+  }
+  return false;
+}
+
 bool RenderMenuItem(KONCPC_KEYS action, bool enabled = true,
                     bool defer = false) {
   const MenuAction* meta = koncpc_find_action(action);
@@ -1662,7 +1674,7 @@ void imgui_render_menubar() {
   }
 
   // ── Edit ──
-  if (ImGui::BeginMenu("Edit", local)) {
+  if (ImGui::BeginMenu("Edit", any_action_available({KONCPC_PASTE}))) {
     RenderMenuItem(KONCPC_PASTE);
     ImGui::EndMenu();
   }
@@ -1892,7 +1904,8 @@ void imgui_render_menubar() {
   }
 
   // ── Input ──
-  if (ImGui::BeginMenu("Input", local)) {
+  if (ImGui::BeginMenu("Input",
+                       any_action_available({KONCPC_JOY, KONCPC_PHAZER}))) {
     RenderMenuItem(KONCPC_JOY);
     RenderMenuItem(KONCPC_PHAZER);
     ImGui::EndMenu();
@@ -5874,11 +5887,12 @@ void imgui_render_vkeyboard() {
 
 // Write a CPC_J{n}_* key into keyboard-matrix row 9/6.  Uses the direct matrix
 // path (like the IPC `input joy` handler) so it still works while the emulator
-// is paused — the F1 menu / options dialogs pause the CPC.
+// is paused — the F1 menu / options dialogs pause the CPC. Through the input
+// sink, so in --connect it reaches the remote core's matrix.
 namespace {
 void vjoy_actuate(CPC_KEYS key, bool pressed) {
   CPCScancode const sc = CPC.InputMapper->CPCscancodeFromCPCkey(key);
-  applyKeypressDirect(sc, keyboard_matrix, pressed);
+  input_sink().key_direct(sc, pressed, true);
 }
 }  // namespace
 

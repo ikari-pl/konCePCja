@@ -1219,7 +1219,7 @@ TEST_F(DebugTargetRemoteTest, EveryConsumerAgreesWhichWindowsAreOnTheWire) {
     EXPECT_EQ(dt.window_available(w.key), wire) << w.key;
     EXPECT_EQ(dt.window_drawn(w.key), wire) << w.key;
     std::optional<std::string> const reply =
-        koncpc_connect_ipc({"devtools", "show", w.key});
+        koncpc_connect_ipc({"devtools", "show", w.key}, {});
     EXPECT_EQ(!reply.has_value(), wire) << w.key;
     if (reply) EXPECT_EQ(reply->rfind("ERR 409 not-on-the-wire", 0), 0u);
   }

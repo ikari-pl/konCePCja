@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs the KCPC binary-protocol suite (test_exit_criterion.py, test_kcpc.py,
-# test_fb_ring.py, test_connect_video.py, test_connect_devtools.py) as part
-# of `make e2e_test`. run_tests.sh globs */test.sh,
+# test_fb_ring.py, test_connect_video.py, test_connect_input.py,
+# test_connect_devtools.py) as part of `make e2e_test`. run_tests.sh globs
+# */test.sh,
 # so this directory is all the wiring it needs.
 #
 # test_kcpc.py twice, because the server sits beside two different emulation loops: under
@@ -37,3 +38,6 @@ cd "$(dirname "$0")/../../.." || exit 1
 # DevTools over the wire: the frontend's registers, memory and disassembly
 # are the core's, and its steps and edits land on the core (beads-3sp.6).
 "$PYTHON" test/integrated/kcpc/test_connect_devtools.py
+# Typing into the remote core: keys, text and joysticks from the frontend
+# reach the core's matrix and BASIC (beads-3sp.4).
+"$PYTHON" test/integrated/kcpc/test_connect_input.py

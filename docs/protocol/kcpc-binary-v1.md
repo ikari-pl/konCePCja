@@ -375,7 +375,10 @@ At most one client is the controller.
 - Every change of controller is announced to **all** clients, the demoted
   one included, with `EVT_CONTROL_CHANGED` carrying the new controller's
   `client_id` (0 when control became free). The event ignores subscription
-  masks, so a client always learns that it lost control.
+  masks, so a client always learns that it lost control. Events for
+  successive changes of controller are delivered in the order the changes
+  were made, and a `RUN_STATE` or `CONTROL` reply is ordered with them: the
+  last of these a client has read names the controller.
 - A step that the previous controller started keeps running across a
   takeover. Its `EVT_STOPPED` still goes to the client that asked for it, and
   the new controller may end it with `PAUSE`.
