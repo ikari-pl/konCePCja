@@ -167,7 +167,11 @@ answers only this:
 | `remote dbg sym save <path>` | The Symbols window's Save .sym: a fresh copy of the core's table written to `path` on the frontend's side, as the window does: an absolute path, or one relative to the frontend's working directory; a file there is overwritten. `OK saved=N`, `ERR 403 path-traversal-blocked`, `ERR 409 cannot write <path>` |
 
 Every `remote dbg` command that waits for the core gives up after 8 s with
-`ERR 504 timeout`. Every `remote dbg` number is read as the core's text IPC
+`ERR 504 timeout` (one budget for the whole command: `bp add` reads the
+list and sends the add within it). A command that needs a copy of a list
+and whose read of it failed answers `ERR 503 list-read-failed <why>` at
+once. Text from the core in a reply (a refusal, a read's error) has its
+line breaks turned into blanks: a reply is always one line. Every `remote dbg` number is read as the core's text IPC
 reads one: `$`, `&` or `#` before hex digits; else `0x` hex, a leading `0`
 octal when every digit is octal (`010` is 8), or decimal; else bare hex
 (`C004`, `beef`, and `018` is &18, `09` is 9). One difference: after `$`,
@@ -257,17 +261,22 @@ its port and mask (KCPC `BP_*`), where the frontend's own lists keep every
 entry added and delete a watchpoint by its row. So in a frontend:
 
 - an add before the window's copy has been read is refused ("the core's
-  breakpoints have not been read yet"): nothing tells it from a
-  replacement. While the copy is owed a re-read (an edit of the frontend's
-  not answered yet, a change the core announced, a read in flight or
-  failing) it decides nothing: the add is sent, silently when that copy
-  shows nothing of that name, else with a note (and `remote dbg ... add`'s
-  `OK may-have-replaced=1`) that it may have replaced the entry; not when
-  the only thing owed is the frontend's own pending delete of that name;
-- otherwise an add over an entry the window shows at that name is refused,
-  with a note that says to delete it first: the core's `BP_ADD` would
-  replace it, condition, pass count and hits included (the Add form, quick
-  add, the gutter, Add WP, Add IOBP, and `remote dbg bp|wp|iobp add`);
+  breakpoints have not been read yet (why)"): nothing tells it from a
+  replacement;
+- otherwise whether that name is there is the copy with the frontend's own
+  edits replayed over it in order: those the core answered that no read
+  has caught up with yet, then those queued or in flight (an add puts the
+  name there, a delete of it or a clear of its list takes it away). Not
+  there: the add is sent, plain. There, and somebody else changed the list
+  since the copy (a change event no read or own reply accounts for, lost
+  events, or reads failing): the add is sent with a note (and
+  `remote dbg ... add`'s `OK may-have-replaced=1`) that it may have
+  replaced the entry. There otherwise: refused, with a note that says to
+  delete it first, since the core's `BP_ADD` would replace it, condition,
+  pass count and hits included (the Add form, quick add, the gutter, Add
+  WP, Add IOBP, and `remote dbg bp|wp|iobp add`). So a second add of a name
+  whose first add is still on its way is refused, and a re-add after one's
+  own delete goes plain, answered or not;
 - deleting one row deletes every entry of that name (two watchpoints at one
   address, set with the core's `wp add`, both go), and the note says so.
 

@@ -317,16 +317,16 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // The breakpoint and symbol edits the windows send (beads-3sp.7); each
   // returns its ticket for wait_action().
   std::uint64_t submit_bp_add(const kcpc::BpEntry& entry);
-  // An add as the windows send it, decided from the newest copy and queued
-  // under the same lock: 0, with `error`, when the copy has not been read
-  // yet, or (kReplaceOnAdd false) when a copy known to be current holds an
-  // entry of that name. A copy owed a re-read (an own edit unanswered, an
-  // announced change, a read in flight or failing) never refuses: the add
-  // goes, with a note when that copy shows an entry there (unless an own
-  // pending delete of that name explains it). `watched`: a form follows the
+  // An add as the windows send it, decided and queued under one lock. 0,
+  // with `error`, when the copy has not been read yet. Else whether that
+  // name is there is the copy with this frontend's own known edits replayed
+  // over it in order (answered ones a read has not covered yet, then queued
+  // ones): not there, the add goes without a note; there, and somebody
+  // else changed the list since (or its reads fail), it goes with a note
+  // that it may have replaced the entry; there otherwise, it is refused
+  // (kReplaceOnAdd false: delete it first). `watched`: a form follows the
   // ticket with edit_outcome(), which keeps its outcome until read.
-  // `may_have_replaced`: set when the add may replace an entry (the note's
-  // case), for the text IPC's reply.
+  // `may_have_replaced`: the note's case, for the text IPC's reply.
   std::uint64_t submit_bp_add_checked(const kcpc::BpEntry& entry,
                                       std::string& error, bool watched = false,
                                       bool* may_have_replaced = nullptr);
@@ -346,6 +346,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   bool fetch_breakpoints(int timeout_ms,
                          std::shared_ptr<const DebugLists>& out);
   bool fetch_symbols(int timeout_ms, std::shared_ptr<const DebugSymbols>& out);
+  // Why the last read of a list failed (empty once one worked).
+  std::string list_error(bool symbols) const;
   // Waits for a write or register edit to be answered: true when it was,
   // with `error` empty when the core took it.
   bool wait_action(std::uint64_t ticket, int timeout_ms, std::string& error);
@@ -419,6 +421,19 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
     // The newest `dirty` a read failed for: a fetch asked at or before it
     // gives up then, not at its timeout.
     std::uint64_t failed_at = 0;
+    // The `dirty` when events were lost (EVT_OVERRUN): until a read asked
+    // at or after it lands, the copy may miss what is there.
+    std::uint64_t foreign = 0;
+    // Generations announced by change events that no read and no reply of
+    // an own edit has covered: somebody else's changes, until a read of at
+    // least that generation lands.
+    std::vector<std::uint64_t> foreign_gens;
+  };
+  // An own breakpoint edit the core took, and the generation its reply
+  // carried: known until a read of that generation lands.
+  struct Applied {
+    std::uint64_t generation = 0;
+    Action action;
   };
   // The render thread's view of one list's state.
   struct ListView {
@@ -573,6 +588,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // Breakpoint edits queued or sent, not answered yet: while there are any,
   // the copy does not say what the core holds.
   std::vector<Action> bp_pending_;
+  std::vector<Applied> bp_applied_;
 };
 
 }  // namespace remote

@@ -866,7 +866,11 @@ void DebugTarget::on_connected(kcpc::Client& client) {
     l.failures = 0;
     l.error.clear();
     l.covered = 0;  // another core counts from elsewhere
+    l.foreign = 0;
+    l.foreign_gens.clear();
   }
+  bp_pending_.clear();
+  bp_applied_.clear();
 }
 
 void DebugTarget::on_disconnected() {
@@ -886,6 +890,7 @@ void DebugTarget::on_disconnected() {
     }
     actions_.clear();
     bp_pending_.clear();
+    bp_applied_.clear();
     if (step_running_.load(std::memory_order_acquire)) {
       finish_step_locked(0, "the connection to the core ended");
     }
@@ -937,8 +942,14 @@ void DebugTarget::on_event(const kcpc::ClientEvent& event) {
       ListKind const kind = e.opcode == kcpc::Opcode::kEvtBreakpointsChanged
                                 ? ListKind::kBreakpoints
                                 : ListKind::kSymbols;
-      if (e.generation > lists_[static_cast<int>(kind)].covered) {
+      ListState& l = lists_[static_cast<int>(kind)];
+      if (e.generation > l.covered) {
         list_dirty_locked(kind);
+        // A change the copy may miss until a read covering it lands:
+        // somebody else's, unless the reply of an edit of this client's,
+        // which this event can overtake on its way to the session thread,
+        // turns out to carry the same generation (run_action()).
+        l.foreign_gens.push_back(e.generation);
       }
       break;
     }
@@ -946,8 +957,10 @@ void DebugTarget::on_event(const kcpc::ClientEvent& event) {
       // Events were lost: a stop among them, perhaps the step's, and a
       // change of the lists.
       stale_ = true;
-      list_dirty_locked(ListKind::kBreakpoints);
-      list_dirty_locked(ListKind::kSymbols);
+      for (int k = 0; k < kListKinds; ++k) {
+        list_dirty_locked(static_cast<ListKind>(k));
+        lists_[k].foreign = lists_[k].dirty;
+      }
       if (step_running_.load(std::memory_order_acquire) && step_sent_) {
         if (step_request_ != 0) {
           finish_step_locked(0, "");
@@ -1420,7 +1433,13 @@ void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
       // copy must not wait for it. The event of this very edit carries the
       // generation the reply did, so it does not cost a second read.
       ListState& l = lists_[static_cast<int>(list)];
-      if (r.ok()) l.covered = std::max(l.covered, generation);
+      if (r.ok()) {
+        l.covered = std::max(l.covered, generation);
+        // Its echo, if it came first, is this frontend's own change.
+        l.foreign_gens.erase(std::remove(l.foreign_gens.begin(),
+                                         l.foreign_gens.end(), generation),
+                             l.foreign_gens.end());
+      }
       list_dirty_locked(list);
       if (list == ListKind::kBreakpoints) {
         bp_pending_.erase(std::remove_if(bp_pending_.begin(), bp_pending_.end(),
@@ -1428,6 +1447,9 @@ void DebugTarget::run_action(kcpc::Client& client, const Action& action) {
                                            return p.ticket == action.ticket;
                                          }),
                           bp_pending_.end());
+        // Taken: its effect is known until a read that covers its
+        // generation lands (refused: it had none).
+        if (r.ok()) bp_applied_.push_back({generation, action});
       }
       push_done_locked(action.ticket, error, action.watched);
       cv_.notify_all();
@@ -1571,6 +1593,20 @@ int DebugTarget::service_lists(kcpc::Client& client) {
           l.error.clear();
           l.covered = std::max(l.covered, generation);
           l.answered = std::max(l.answered, asked);
+          l.foreign_gens.erase(
+              std::remove_if(
+                  l.foreign_gens.begin(), l.foreign_gens.end(),
+                  [generation](std::uint64_t g) { return g <= generation; }),
+              l.foreign_gens.end());
+          if (kind == ListKind::kBreakpoints) {
+            // Own edits this copy shows are no longer known effects.
+            bp_applied_.erase(
+                std::remove_if(bp_applied_.begin(), bp_applied_.end(),
+                               [generation](const Applied& a) {
+                                 return a.generation <= generation;
+                               }),
+                bp_applied_.end());
+          }
           ++list_reads_;
           if (bps != nullptr) {
             bps->generation = ++list_generation_;
@@ -1694,48 +1730,48 @@ std::uint64_t DebugTarget::submit_bp_add_checked(const kcpc::BpEntry& entry,
       return 0;
     }
     if (connected_) {
-      // Owed a re-read: an edit of this frontend's not answered yet, a
-      // change the core announced, a read in flight or failing. The copy
-      // may show what is gone (re-adding one just deleted) or miss what is
-      // there, so it never refuses: the add goes, silently when the copy
-      // shows nothing of that name, else with a note that it may have
-      // replaced it (and the text IPC's `may-have-replaced=1`).
-      bool const core_side =
-          l.answered < l.dirty || l.in_flight || !l.error.empty();
-      bool const stale = core_side || !bp_pending_.empty();
-      int const there = debug_bp_same_name(*published_bps_, entry);
-      if (stale && there > 0) {
-        // Only this frontend's own edits stand between the copy and the
-        // core, and one of them removes that name: the add replaces
-        // nothing, say nothing.
-        bool const own_removal =
-            !core_side && std::any_of(bp_pending_.begin(), bp_pending_.end(),
-                                      [&entry](const Action& p) {
-                                        if (p.kind == ActionKind::kBpClear) {
-                                          return p.value == kcpc::kBpKindAll ||
-                                                 p.value == entry.kind;
-                                        }
-                                        if (p.kind != ActionKind::kBpDel)
-                                          return false;
-                                        kcpc::BpEntry name;
-                                        name.kind = p.bp_del.kind;
-                                        name.addr = p.bp_del.addr;
-                                        name.len_or_mask = p.bp_del.len_or_mask;
-                                        return same_name(name, entry);
-                                      });
-        if (!own_removal) {
-          action.done_note =
-              "Breakpoint: sent while the core's list was being read "
-              "again: if it still held a " +
-              what + " at " + where + ", this replaced it";
-          if (may_have_replaced != nullptr) *may_have_replaced = true;
+      // Whether that name is there once the frontend's own known edits are
+      // applied, in order, over the copy: those the core answered whose
+      // generation no read has covered yet, then those queued or in flight
+      // (bp_pending_ is appended under this lock with actions_, so its
+      // order is the order they run in).
+      bool present = debug_bp_same_name(*published_bps_, entry) > 0;
+      auto const apply = [&entry, &present](const Action& p) {
+        if (p.kind == ActionKind::kBpClear) {
+          if (p.value == kcpc::kBpKindAll || p.value == entry.kind) {
+            present = false;
+          }
+          return;
         }
-      } else if (!stale && there > 0 && !kReplaceOnAdd) {
+        kcpc::BpEntry name = p.bp;
+        if (p.kind == ActionKind::kBpDel) {
+          name = {};
+          name.kind = p.bp_del.kind;
+          name.addr = p.bp_del.addr;
+          name.len_or_mask = p.bp_del.len_or_mask;
+        }
+        if (same_name(name, entry)) present = p.kind == ActionKind::kBpAdd;
+      };
+      for (const Applied& a : bp_applied_) apply(a.action);
+      for (const Action& p : bp_pending_) apply(p);
+      // Somebody else changed the list since the copy, or its reads fail:
+      // what is there is not known, only what this frontend did.
+      bool const foreign =
+          l.foreign > l.answered || !l.foreign_gens.empty() || !l.error.empty();
+      if (present && foreign) {
+        // It may still be there: sent, and said so.
+        action.done_note =
+            "Breakpoint: sent while the core's list was being read again: "
+            "if it still held a " +
+            what + " at " + where + ", this replaced it";
+        if (may_have_replaced != nullptr) *may_have_replaced = true;
+      } else if (present && !kReplaceOnAdd) {
         error = "Breakpoint: the core already has a " + what + " at " + where +
-                "; delete it first (an add replaces it, condition, pass "
+                " (or this frontend's edit on its way puts one there); "
+                "delete it first (an add replaces it, condition, pass "
                 "count and hits included)";
         return 0;
-      } else if (!stale && there > 0) {
+      } else if (present) {
         action.done_note = "Breakpoint: replaced the " + what + " at " + where +
                            " (the core keeps one per address)";
         if (may_have_replaced != nullptr) *may_have_replaced = true;
@@ -1862,6 +1898,11 @@ bool DebugTarget::fetch_symbols(int timeout_ms,
   --l.waiters;
   out = published_syms_;
   return answered;
+}
+
+std::string DebugTarget::list_error(bool symbols) const {
+  std::scoped_lock const lock(mutex_);
+  return lists_[symbols ? 1 : 0].error;
 }
 
 bool DebugTarget::idle() const {

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
@@ -88,13 +89,41 @@ const char* anchor_name(dbg::Anchor anchor) {
   return "abs";
 }
 
-std::string finish_action(DebugTarget& target, std::uint64_t ticket) {
+// Text from the core (a refusal, a read's error) as it goes into a reply:
+// a line break becomes a blank, so a reply is always one line.
+std::string one_line(std::string text) {
+  for (char& c : text) {
+    if (c == '\n' || c == '\r') c = ' ';
+  }
+  return text;
+}
+
+// What is left of a command's one budget (kIpcWaitMs from `start`), at
+// least 1 ms.
+int ms_left(std::chrono::steady_clock::time_point start) {
+  auto const used = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+  return static_cast<int>(std::max<std::int64_t>(1, kIpcWaitMs - used));
+}
+
+std::string finish_action(DebugTarget& target, std::uint64_t ticket,
+                          int timeout_ms = kIpcWaitMs) {
   std::string error;
-  if (!target.wait_action(ticket, kIpcWaitMs, error)) {
+  if (!target.wait_action(ticket, timeout_ms, error)) {
     return "ERR 504 timeout the core has not answered\n";
   }
-  if (!error.empty()) return "ERR 409 " + error + "\n";
+  if (!error.empty()) return "ERR 409 " + one_line(error) + "\n";
   return "OK\n";
+}
+
+// A fetch of a list that did not bring a copy: the failed read's reason
+// (503), or a timeout (504).
+std::string no_copy_reply(DebugTarget& target, bool symbols) {
+  std::string const why = target.list_error(symbols);
+  if (!why.empty()) return "ERR 503 list-read-failed " + one_line(why) + "\n";
+  return symbols ? "ERR 504 timeout no copy of the core's symbols\n"
+                 : "ERR 504 timeout no copy of the core's breakpoints\n";
 }
 
 // One entry of `bp list`: "bp 0038 hits=0 pass=0", "wp BE80 len=2 w ...",
@@ -198,7 +227,7 @@ std::string list_ipc(DebugTarget& target,
   if (sub == "list" && cmd == "bp") {
     std::shared_ptr<const DebugLists> lists;
     if (!target.fetch_breakpoints(kIpcWaitMs, lists) || lists == nullptr) {
-      return "ERR 504 timeout no copy of the core's breakpoints\n";
+      return no_copy_reply(target, false);
     }
     // "OK count=N generation=G edit=0|1 bp 0038 hits=0 pass=0|wp ...".
     std::string reply =
@@ -264,9 +293,12 @@ std::string list_ipc(DebugTarget& target,
     request.kind = kind_byte;
     request.addr = addr;
     request.len_or_mask = kind == kcpc::BpKind::kIo ? mask : 0;
+    // One budget for the read and the delete.
+    auto const start = std::chrono::steady_clock::now();
     std::shared_ptr<const DebugLists> lists;
     target.fetch_breakpoints(kIpcWaitMs, lists);
-    return finish_action(target, target.submit_bp_del(request, lists.get()));
+    return finish_action(target, target.submit_bp_del(request, lists.get()),
+                         ms_left(start));
   }
   kcpc::BpEntry entry;
   entry.kind = kind_byte;
@@ -313,14 +345,16 @@ std::string list_ipc(DebugTarget& target,
   // Decided as in the window, from a fresh copy when one can be read; when
   // the read fails, from the copy there is (refused if none was ever read,
   // hedged with may-have-replaced=1 over a stale one): kReplaceOnAdd.
+  // One budget (kIpcWaitMs) for the read and the add.
+  auto const start = std::chrono::steady_clock::now();
   std::shared_ptr<const DebugLists> lists;
   target.fetch_breakpoints(kIpcWaitMs, lists);
   std::string error;
   bool may_have_replaced = false;
   std::uint64_t const ticket = target.submit_bp_add_checked(
       entry, error, /*watched=*/false, &may_have_replaced);
-  if (ticket == 0) return "ERR 409 " + error + "\n";
-  std::string const reply = finish_action(target, ticket);
+  if (ticket == 0) return "ERR 409 " + one_line(error) + "\n";
+  std::string const reply = finish_action(target, ticket, ms_left(start));
   // The window's note, for a script: the add went over a copy that may
   // have shown an entry the core held at that name (or replaced one).
   if (reply == "OK\n" && may_have_replaced) return "OK may-have-replaced=1\n";
@@ -334,7 +368,7 @@ std::string step_reply(DebugTarget& target) {
   if (!target.wait_step_done(target.step_wait_ms(), outcome)) {
     return "ERR 504 timeout the step has not ended\n";
   }
-  if (!outcome.empty()) return "ERR 409 " + outcome + "\n";
+  if (!outcome.empty()) return "ERR 409 " + one_line(outcome) + "\n";
   return "OK\n";
 }
 
@@ -505,7 +539,7 @@ std::string debug_ipc(DebugTarget& target,
     std::shared_ptr<const DebugSymbols> syms;
     bool const labels = args.size() >= 4 && args[3] == "labels";
     if (labels && !target.fetch_symbols(kIpcWaitMs, syms)) {
-      return "ERR 504 timeout no copy of the core's symbols\n";
+      return no_copy_reply(target, true);
     }
     // One line, the instructions apart by '|': "OK 0038 jp $b941|...".
     std::string reply = "OK ";
@@ -567,7 +601,7 @@ std::string debug_ipc(DebugTarget& target,
     if (sub == "list" || sub == "lookup") {
       std::shared_ptr<const DebugSymbols> syms;
       if (!target.fetch_symbols(kIpcWaitMs, syms) || syms == nullptr) {
-        return "ERR 504 timeout no copy of the core's symbols\n";
+        return no_copy_reply(target, true);
       }
       if (sub == "lookup") {
         if (args.size() != 3) return "ERR 400 bad-args\n";
@@ -631,7 +665,7 @@ std::string debug_ipc(DebugTarget& target,
       // Save: the copy the Symbols window shows, read fresh, written here.
       std::shared_ptr<const DebugSymbols> syms;
       if (!target.fetch_symbols(kIpcWaitMs, syms) || syms == nullptr) {
-        return "ERR 504 timeout no copy of the core's symbols\n";
+        return no_copy_reply(target, true);
       }
       if (!debug_save_symbols(*syms, path)) {
         return "ERR 409 cannot write " + path + "\n";

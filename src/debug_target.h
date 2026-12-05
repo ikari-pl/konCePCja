@@ -159,10 +159,12 @@ class IDebugTarget {
   // remote core (KCPC BP_*) names an entry by kind and address (an I/O one
   // by port and mask): an add replaces every entry of that name, and a
   // delete removes every entry of that name. So the remote target refuses
-  // an add over an entry its copy, known to be current, shows at that name
-  // (delete it first; debug_target_remote.cpp kReplaceOnAdd), refuses any
-  // add before its copy was read, and a delete of a row says when it
-  // removed more than that row.
+  // any add before its copy was read; otherwise it replays its own known
+  // edits over the copy, and refuses an add of a name that is there (delete
+  // it first; debug_target_remote.cpp kReplaceOnAdd), unless somebody else
+  // changed the list since, when the add goes with a note that it may have
+  // replaced the entry. A delete of a row says when it removed more than
+  // that row.
   //
   // Moves when the lists change; the windows re-copy them only then.
   virtual std::uint64_t breakpoint_generation() const = 0;
