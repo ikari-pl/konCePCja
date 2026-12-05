@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "TextEditor.h"
+#include "debug_target.h"
 #include "disk_file_editor.h"
 #include "disk_sector_editor.h"
 #include "imgui_ui_testable.h"
@@ -34,6 +35,21 @@ class DevToolsUI {
   ~DevToolsUI();
   void render();
   void toggle_window(const std::string& name);
+
+  // What the core windows (Registers, Disassembly, Memory Hex, Stack) and the
+  // step controls read and change (beads-3sp.6). By default the machine in
+  // this process, or in --connect the remote core; a test may hand in its
+  // own (nullptr: the default again).
+  void set_debug_target(dbg::IDebugTarget* target) {
+    target_override_ = target;
+  }
+  dbg::IDebugTarget& debug_target() const;
+  // Whether the window `name` is drawn against this target: every window
+  // locally, only the core windows against a remote core (the others read
+  // state the wire does not carry yet, beads-3sp.7 to .9).
+  bool window_available(const std::string& name) const;
+  // Whether the window `name` was drawn last frame (tests).
+  bool window_drawn(const std::string& name) const;
   void close_all_windows();
 
   // Per-window render timing (microseconds, updated each frame)
@@ -97,6 +113,28 @@ class DevToolsUI {
 
  private:
   WindowTiming window_timings_[NUM_WINDOWS] = {};
+
+  // Each window of kDevToolsWindows: its open flag and its render function.
+  struct Slot {
+    bool DevToolsUI::* shown;
+    void (DevToolsUI::*render)();
+  };
+  static const Slot* slots();
+  bool drawn_[NUM_WINDOWS] = {};
+
+  dbg::IDebugTarget* target_override_ = nullptr;
+  // The target of the frame being drawn, set at the top of render().
+  dbg::IDebugTarget* t_ = nullptr;
+  // Remote only: each core window's "Live" toggle (refresh at 50 Hz while it
+  // is open, decision D-A) and the ranges it asks the cache for.
+  bool live_registers_ = false;
+  bool live_disassembly_ = false;
+  bool live_memory_hex_ = false;
+  bool live_stack_ = false;
+  // True when the window draws nothing more this frame: the target has no
+  // state (remote: not connected, nothing fetched yet), and why is shown.
+  bool render_no_state();
+  void render_live_toggle(bool& live);
 
   // Default-position layout (beads-a34 / beads-pv7).  Each window declares its
   // default size and a stagger index; positions are computed relative to the
@@ -236,6 +274,10 @@ class DevToolsUI {
   bool memhex_search_hex_ = true;  // true=hex bytes, false=ASCII
   std::vector<word> memhex_matches_;
   int memhex_match_idx_ = -1;
+  // Remote: a Find waits for the whole 64 KiB of the view to be fetched.
+  std::vector<byte> memhex_pending_pattern_;
+  bool memhex_search_pending_ = false;
+  void memhex_run_search(const std::vector<byte>& pattern);
 
   // Memory Hex selection and inline editing
   int memhex_sel_addr_ = -1;        // Selected (highlighted) byte (-1 = none)

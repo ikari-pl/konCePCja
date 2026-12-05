@@ -330,6 +330,14 @@ bool Session::copy_shown(std::vector<std::uint8_t>& rgb24, std::uint64_t& seq,
   return true;
 }
 
+void Session::wake() {
+  {
+    std::scoped_lock const lock(mutex_);
+    wake_pending_ = true;
+  }
+  cv_.notify_all();
+}
+
 bool Session::wait_link(Link link, int timeout_ms, Status* seen) const {
   std::unique_lock lock(mutex_);
   bool const reached =
@@ -430,6 +438,9 @@ bool Session::connect_once(std::string& why) {
   // connected.
   std::string ring_why;
   bool const ring = open_ring(kRingOpenAttempts, ring_why);
+  // Before the link says connected: whoever waits for that may use the
+  // service at once.
+  if (options_.service != nullptr) options_.service->on_connected(client_);
   {
     std::scoped_lock const lock(mutex_);
     status_.link = Link::kConnected;
@@ -523,18 +534,23 @@ void Session::ring_down(const std::string& why) {
 }
 
 void Session::serve(std::string& why) {
+  // How long the service said it can wait; -1: until woken. 0 at first: a
+  // new connection is served at once.
+  int service_wait_ms = options_.service != nullptr ? 0 : -1;
   while (true) {
     std::deque<std::shared_ptr<Job>> jobs;
     bool frame = false;
     bool stopped = false;
     std::uint64_t frame_number = 0;
     {
+      int wait_ms = options_.idle_check_ms;
+      if (service_wait_ms >= 0) wait_ms = std::min(wait_ms, service_wait_ms);
       std::unique_lock lock(mutex_);
-      cv_.wait_for(lock, std::chrono::milliseconds(options_.idle_check_ms),
-                   [this] {
-                     return stopping_ || !jobs_.empty() || !input_.empty() ||
-                            frame_pending_ || stop_pending_;
-                   });
+      cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [this] {
+        return stopping_ || !jobs_.empty() || !input_.empty() ||
+               frame_pending_ || stop_pending_ || wake_pending_;
+      });
+      wake_pending_ = false;
       if (stopping_) {
         why = "the frontend is closing";
         return;
@@ -577,6 +593,9 @@ void Session::serve(std::string& why) {
       }
     }
     if (client_.connected()) retry_ring();
+    if (options_.service != nullptr && client_.connected()) {
+      service_wait_ms = options_.service->service(client_);
+    }
     if (!client_.connected()) {
       why = ended_why(client_.close_status());
       return;
@@ -877,11 +896,15 @@ void Session::set_down(const std::string& why) {
   kcpc::Result down = not_connected();
   down.message = why;
   finish_jobs(down);
+  if (options_.service != nullptr) options_.service->on_disconnected();
 }
 
 void Session::on_event(const kcpc::ClientEvent& event) {
   // The client's reader thread: note what happened and wake the session
   // thread, nothing more (never a request: this thread delivers the reply).
+  // The session's own word first (the run state), then the service's, then
+  // the wake: a reader who sees a step end sees the stop that ended it, and
+  // the turn the wake starts sees what the service noted.
   {
     std::scoped_lock const lock(mutex_);
     switch (event.event.opcode) {
@@ -916,6 +939,11 @@ void Session::on_event(const kcpc::ClientEvent& event) {
       default:
         break;
     }
+  }
+  if (options_.service != nullptr) {
+    options_.service->on_event(event);
+    std::scoped_lock const lock(mutex_);
+    wake_pending_ = true;
   }
   cv_.notify_all();
 }

@@ -263,7 +263,7 @@ VENDOR_TEXTEDITOR_SOURCES := vendor/ImGuiColorTextEdit/TextEditor.cpp vendor/ImG
 # that always runs the headless loop, as if -H were given (beads-6oa).
 # Mirror in CMakeLists.txt (KONCPC_BUILD_MODERN_UI).
 # Keep this list in sync with MODERN_UI_FILES in CMakeLists.txt.
-MODERN_UI_FILES := imgui_ui imgui_ui_host devtools_ui command_palette workspace_layout
+MODERN_UI_FILES := imgui_ui imgui_ui_host devtools_ui debug_target_local command_palette workspace_layout
 MODERN_UI_SOURCES := $(addprefix $(SRCDIR)/,$(addsuffix .cpp,$(MODERN_UI_FILES)))
 #
 # The UI-free build is also SDL-free (beads-29zx, decision D5 on beads-cv2): it

@@ -1,0 +1,130 @@
+// The local IDebugTarget: the machine in this process (beads-3sp.6).
+//
+// Every method is the call the DevTools windows made before the interface
+// existed, in the same order, so the in-process debugger costs one virtual
+// call per access and nothing else: no allocation, lock or copy was added.
+
+#include "debug_target.h"
+#include "imgui_ui.h"
+#include "koncepcja.h"
+#include "subcycle_bridge.h"
+#include "z80_view.h"
+
+extern t_CPC CPC;
+extern t_z80regs z80;
+extern t_GateArray GateArray;
+// Banking tables owned by the memory subsystem (kon_cpc_ja.cpp).
+extern byte *membank_read[4], *membank_write[4];
+
+namespace dbg {
+
+bool change_local_machine_alone(const std::function<void()>& change) {
+  constexpr int kAloneWaitMs = 250;
+  CpcPauseLease lease;
+  if (!imgui_lease_ready(lease)) return false;
+  bool const changed = lease.change_alone(change, kAloneWaitMs);
+  lease.restore_run_state();
+  return changed;
+}
+
+namespace {
+
+class LocalDebugTarget final : public IDebugTarget {
+ public:
+  bool has_local_state() const override { return true; }
+  bool has_trace() const override { return true; }
+  bool has_live_refresh() const override { return false; }
+  bool can_edit_breakpoints() const override { return true; }
+  bool may_lack_bytes() const override { return false; }
+  bool has_state(const char*& why) const override {
+    why = nullptr;
+    return true;
+  }
+  bool can_control(const char*& why) const override {
+    why = nullptr;
+    return true;
+  }
+
+  t_z80regs& regs() override { return z80; }
+  bool regs_editable() const override { return CPC.paused; }
+  const char* regs_locked_hint() const override {
+    return "(pause to edit registers)";
+  }
+  void commit_regs() override {
+    // CPC.paused only says a pause was asked for: the Z80 thread may still be
+    // finishing its frame. The lease waits until it is idle.
+    CpcPauseLease lease;
+    if (imgui_lease_ready(lease)) {
+      subcycle_bridge_regs_to_machine();
+      lease.restore_run_state();
+    }
+  }
+  void set_pc(word pc) override {
+    CpcPauseLease lease;
+    if (imgui_lease_ready(lease)) {
+      z80.PC.w.l = pc;
+      subcycle_bridge_regs_to_machine();
+      lease.restore_run_state();  // running: keep running from there
+    }
+  }
+  bool tstates(std::uint64_t& out) const override {
+    out = g_tstate_counter;
+    return true;
+  }
+
+  byte read(View view, word addr) const override {
+    // z80_cpu_read_mem() is a plain alias for z80_read_mem(); the RAM view
+    // is the write bank (devtools_ui.h, memhex_read()).
+    if (view == View::kCpu) return z80_read_mem(addr);
+    return z80_read_mem_via_write_bank(addr);
+  }
+  bool write(word addr, byte value) override {
+    return change_local_machine_alone(
+        [addr, value] { z80_write_mem(addr, value); });
+  }
+  bool slot_in_rom(int slot) const override {
+    // ROM detection: when read and write banks differ for a slot, ROM is
+    // overlaid.
+    return membank_read[slot] != membank_write[slot];
+  }
+  byte ram_config() const override { return GateArray.RAM_config; }
+  byte rom_config() const override { return GateArray.ROM_config; }
+  byte ram_bank() const override { return GateArray.RAM_bank; }
+  DisassembledLine disassemble(dword addr, DisassembledCode& code,
+                               std::vector<dword>& entry_points) override {
+    return disassemble_one(addr, code, entry_points);
+  }
+
+  std::uint64_t breakpoint_generation() const override {
+    return z80_breakpoint_generation();
+  }
+  void breakpoint_snapshots(std::vector<BreakpointSnapshot>& bps,
+                            std::vector<WatchpointSnapshot>& wps,
+                            std::vector<IOBreakpointSnapshot>& iobps) override {
+    bps = z80_breakpoints_snapshot();
+    wps = z80_watchpoints_snapshot();
+    iobps = z80_io_breakpoints_snapshot();
+  }
+  void add_breakpoint(word addr) override { z80_add_breakpoint(addr); }
+  void del_breakpoint(word addr) override { z80_del_breakpoint(addr); }
+
+  bool stopped() const override { return dbg_machine_stopped(); }
+  bool step_running() const override { return dbg_step_walk_running(); }
+  void poll_step_outcome() override { dbg_step_walk_poll_outcome(); }
+  void step_in() override { dbg_step_in(); }
+  void step_over() override { dbg_step_over(); }
+  void step_out() override { dbg_step_out(); }
+  void run_to(word addr) override { dbg_run_to_address(addr); }
+  void run_pause_toggle() override { dbg_run_pause_toggle(); }
+  void run() override { cpc_run(); }
+  void pause() override { cpc_pause(); }
+};
+
+}  // namespace
+
+IDebugTarget& local_debug_target() {
+  static LocalDebugTarget target;
+  return target;
+}
+
+}  // namespace dbg
