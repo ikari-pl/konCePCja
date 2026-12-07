@@ -584,8 +584,8 @@ Breakpoints, Symbols, Disc Tools, …), listed in the Window menu.
   are pinned in `CoreWindowsDrawWhatTheyDrewBeforeTheSeam`. The remote
   breakpoint lists and symbol table are copies read on the core's change
   events, never polled; a core names a breakpoint by kind and address, so
-  the remote target refuses an add over an existing entry
-  (`kReplaceOnAdd` in `debug_target_remote.cpp`).
+  a remote add replaces an entry of that name, and its note says what it
+  replaced (current copy) or that it may have (copy not current).
 - **Step group**: Step In / Step Over / Step Out / Resume-Pause sit in the
   DevTools toolbar AND, as In / Over / Out / Run-Pause, in the Disassembly
   window's menu bar. Both call the debug target (locally the same

@@ -252,9 +252,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
                             std::vector<IOBreakpointSnapshot>& iobps) override;
   void add_breakpoint(word addr) override;
   void del_breakpoint(word addr) override;
-  // The core parses the condition, and says so if it cannot. False here
-  // when submit_bp_add_checked() refuses it (an entry of that name, or the
-  // list not read yet).
+  // Always true: the core parses the condition (and says so if it cannot);
+  // an add over an entry of that name replaces it, and the note says so.
   bool add_breakpoint_cond(word addr, const std::string& condition, int pass,
                            std::string& error,
                            dbg::EditTicket& ticket) override;
@@ -317,19 +316,23 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // The breakpoint and symbol edits the windows send (beads-3sp.7); each
   // returns its ticket for wait_action().
   std::uint64_t submit_bp_add(const kcpc::BpEntry& entry);
-  // An add as the windows send it, decided and queued under one lock. 0,
-  // with `error`, when the copy has not been read yet. Else whether that
-  // name is there is the copy with this frontend's own known edits replayed
-  // over it in order (answered ones a read has not covered yet, then queued
-  // ones): not there, the add goes without a note; there, and somebody
-  // else changed the list since (or its reads fail), it goes with a note
-  // that it may have replaced the entry; there otherwise, it is refused
-  // (kReplaceOnAdd false: delete it first). `watched`: a form follows the
-  // ticket with edit_outcome(), which keeps its outcome until read.
-  // `may_have_replaced`: the note's case, for the text IPC's reply.
-  std::uint64_t submit_bp_add_checked(const kcpc::BpEntry& entry,
-                                      std::string& error, bool watched = false,
-                                      bool* may_have_replaced = nullptr);
+  // What an add's note says (and the text IPC's reply): nothing (the
+  // current copy shows no entry of that name), what it replaced (the
+  // current copy shows one), or that it may have replaced one (the copy is
+  // not current: never read, a re-read owed, an own breakpoint edit on its
+  // way).
+  enum class AddNote : std::uint8_t { kNone, kReplaced, kMayHaveReplaced };
+  // An add as the windows send it: always sent (the core replaces an entry
+  // of that name), with the note decided from the newest copy and the add
+  // queued under one lock. `watched`: a form follows the ticket with
+  // edit_outcome(), which keeps its outcome until read.
+  struct AddSent {
+    std::uint64_t ticket = 0;
+    AddNote note = AddNote::kNone;
+  };
+  AddSent submit_bp_add_noted(const kcpc::BpEntry& entry, bool watched);
+  // The same for a form that follows the ticket (the note is the toast's).
+  std::uint64_t submit_bp_add_watched(const kcpc::BpEntry& entry);
   // With `lists`, a delete that removes more than one entry says so.
   std::uint64_t submit_bp_del(const kcpc::BpDelRequest& request,
                               const DebugLists* lists = nullptr);
@@ -340,14 +343,17 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // The newest copies of the core's lists.
   std::shared_ptr<const DebugLists> breakpoint_list() const;
   std::shared_ptr<const DebugSymbols> symbol_table() const;
-  // Reads the list again and waits for it: true with `out` the copy, false
-  // (with `out` the copy there is, maybe stale) when that read failed, on
-  // timeout or a lost connection.
-  bool fetch_breakpoints(int timeout_ms,
-                         std::shared_ptr<const DebugLists>& out);
-  bool fetch_symbols(int timeout_ms, std::shared_ptr<const DebugSymbols>& out);
-  // Why the last read of a list failed (empty once one worked).
-  std::string list_error(bool symbols) const;
+  // How a fetch of a list ended, and why when it brought no copy.
+  enum class Fetched : std::uint8_t { kOk, kFailed, kTimeout, kOffline };
+  // Reads the list again and waits for it: kOk with `out` the copy; else
+  // `out` is the copy there is (maybe stale or empty) and `why` the failed
+  // read's reason (kFailed), taken under the same lock.
+  Fetched fetch_breakpoints(int timeout_ms,
+                            std::shared_ptr<const DebugLists>& out,
+                            std::string& why);
+  Fetched fetch_symbols(int timeout_ms,
+                        std::shared_ptr<const DebugSymbols>& out,
+                        std::string& why);
   // Waits for a write or register edit to be answered: true when it was,
   // with `error` empty when the core took it.
   bool wait_action(std::uint64_t ticket, int timeout_ms, std::string& error);
@@ -421,19 +427,6 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
     // The newest `dirty` a read failed for: a fetch asked at or before it
     // gives up then, not at its timeout.
     std::uint64_t failed_at = 0;
-    // The `dirty` when events were lost (EVT_OVERRUN): until a read asked
-    // at or after it lands, the copy may miss what is there.
-    std::uint64_t foreign = 0;
-    // Generations announced by change events that no read and no reply of
-    // an own edit has covered: somebody else's changes, until a read of at
-    // least that generation lands.
-    std::vector<std::uint64_t> foreign_gens;
-  };
-  // An own breakpoint edit the core took, and the generation its reply
-  // carried: known until a read of that generation lands.
-  struct Applied {
-    std::uint64_t generation = 0;
-    Action action;
   };
   // The render thread's view of one list's state.
   struct ListView {
@@ -491,12 +484,6 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // mutex_ held: an edit answered (or refused before it was sent).
   void push_done_locked(std::uint64_t ticket, const std::string& error,
                         bool watched = false);
-  // An add from a window, as submit_bp_add_checked() decides it: refused (0)
-  // with the reason in `error`.
-  dbg::EditTicket add_from_window(const kcpc::BpEntry& entry,
-                                  std::string& error);
-  // The same, the reason of a refusal a note for the user.
-  void add_or_note(const kcpc::BpEntry& entry);
   // mutex_ held: the render thread's line for list `k` (begin_frame()).
   void view_list_locked(int k, bool connected, bool known, ListView& view);
   // mutex_ held: the list may have changed on the core.
@@ -588,7 +575,6 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // Breakpoint edits queued or sent, not answered yet: while there are any,
   // the copy does not say what the core holds.
   std::vector<Action> bp_pending_;
-  std::vector<Applied> bp_applied_;
 };
 
 }  // namespace remote

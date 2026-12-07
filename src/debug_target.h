@@ -158,13 +158,10 @@ class IDebugTarget {
   // included, and delete a watchpoint or I/O breakpoint by its row. A
   // remote core (KCPC BP_*) names an entry by kind and address (an I/O one
   // by port and mask): an add replaces every entry of that name, and a
-  // delete removes every entry of that name. So the remote target refuses
-  // any add before its copy was read; otherwise it replays its own known
-  // edits over the copy, and refuses an add of a name that is there (delete
-  // it first; debug_target_remote.cpp kReplaceOnAdd), unless somebody else
-  // changed the list since, when the add goes with a note that it may have
-  // replaced the entry. A delete of a row says when it removed more than
-  // that row.
+  // delete removes every entry of that name. So the remote target's note
+  // says what an add replaced (its copy is current and shows one), that it
+  // may have replaced one (the copy is not current), or nothing; and a
+  // delete of a row says when it removed more than that row.
   //
   // Moves when the lists change; the windows re-copy them only then.
   virtual std::uint64_t breakpoint_generation() const = 0;
@@ -177,8 +174,7 @@ class IDebugTarget {
   // A breakpoint with a condition (the text IPC's expression syntax; empty:
   // always) and a pass count (0: every hit). False, with `error` (the
   // message for the user), when it is refused before it is sent (local: the
-  // condition does not parse; remote: an entry is there already). Else
-  // `ticket` follows it (edit_outcome()).
+  // condition does not parse). Else `ticket` follows it (edit_outcome()).
   virtual bool add_breakpoint_cond(word addr, const std::string& condition,
                                    int pass, std::string& error,
                                    EditTicket& ticket) = 0;

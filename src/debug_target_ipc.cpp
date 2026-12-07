@@ -7,12 +7,14 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "debug_target_remote.h"
+#include "user_export_dir.h"
 
 namespace remote {
 
@@ -98,30 +100,27 @@ std::string one_line(std::string text) {
   return text;
 }
 
-// What is left of a command's one budget (kIpcWaitMs from `start`), at
-// least 1 ms.
-int ms_left(std::chrono::steady_clock::time_point start) {
-  auto const used = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - start)
-                        .count();
-  return static_cast<int>(std::max<std::int64_t>(1, kIpcWaitMs - used));
-}
-
-std::string finish_action(DebugTarget& target, std::uint64_t ticket,
-                          int timeout_ms = kIpcWaitMs) {
+std::string finish_action(DebugTarget& target, std::uint64_t ticket) {
   std::string error;
-  if (!target.wait_action(ticket, timeout_ms, error)) {
-    return "ERR 504 timeout the core has not answered\n";
+  if (!target.wait_action(ticket, kIpcWaitMs, error)) {
+    // Sent (or queued) and not answered: it may still be applied.
+    return "ERR 504 timeout the core has not answered (the edit may still "
+           "be applied)\n";
   }
   if (!error.empty()) return "ERR 409 " + one_line(error) + "\n";
   return "OK\n";
 }
 
-// A fetch of a list that did not bring a copy: the failed read's reason
-// (503), or a timeout (504).
-std::string no_copy_reply(DebugTarget& target, bool symbols) {
-  std::string const why = target.list_error(symbols);
-  if (!why.empty()) return "ERR 503 list-read-failed " + one_line(why) + "\n";
+// A fetch of a list that brought no copy, by how it ended: the failed read's
+// reason (503), no connection (503), or a timeout (504).
+std::string no_copy_reply(DebugTarget::Fetched fetched, const std::string& why,
+                          bool symbols) {
+  if (fetched == DebugTarget::Fetched::kOffline) {
+    return "ERR 503 not-connected\n";
+  }
+  if (fetched == DebugTarget::Fetched::kFailed) {
+    return "ERR 503 list-read-failed " + one_line(why) + "\n";
+  }
   return symbols ? "ERR 504 timeout no copy of the core's symbols\n"
                  : "ERR 504 timeout no copy of the core's breakpoints\n";
 }
@@ -151,7 +150,8 @@ std::string bp_entry_text(const kcpc::BpEntry& e) {
   std::string out = head;
   out += " hits=" + std::to_string(e.hit_count) +
          " pass=" + std::to_string(e.pass_count);
-  if (!e.condition.empty()) out += " if " + e.condition;
+  // A condition another client stored may hold a line break.
+  if (!e.condition.empty()) out += " if " + one_line(e.condition);
   return out;
 }
 
@@ -226,8 +226,11 @@ std::string list_ipc(DebugTarget& target,
   auto const kind_byte = static_cast<std::uint8_t>(kind);
   if (sub == "list" && cmd == "bp") {
     std::shared_ptr<const DebugLists> lists;
-    if (!target.fetch_breakpoints(kIpcWaitMs, lists) || lists == nullptr) {
-      return no_copy_reply(target, false);
+    std::string why;
+    DebugTarget::Fetched const fetched =
+        target.fetch_breakpoints(kIpcWaitMs, lists, why);
+    if (fetched != DebugTarget::Fetched::kOk || lists == nullptr) {
+      return no_copy_reply(fetched, why, false);
     }
     // "OK count=N generation=G edit=0|1 bp 0038 hits=0 pass=0|wp ...".
     std::string reply =
@@ -293,12 +296,10 @@ std::string list_ipc(DebugTarget& target,
     request.kind = kind_byte;
     request.addr = addr;
     request.len_or_mask = kind == kcpc::BpKind::kIo ? mask : 0;
-    // One budget for the read and the delete.
-    auto const start = std::chrono::steady_clock::now();
-    std::shared_ptr<const DebugLists> lists;
-    target.fetch_breakpoints(kIpcWaitMs, lists);
-    return finish_action(target, target.submit_bp_del(request, lists.get()),
-                         ms_left(start));
+    // As the window's X: the copy there is says whether more than one
+    // entry goes; the delete has the whole budget.
+    std::shared_ptr<const DebugLists> const lists = target.breakpoint_list();
+    return finish_action(target, target.submit_bp_del(request, lists.get()));
   }
   kcpc::BpEntry entry;
   entry.kind = kind_byte;
@@ -342,22 +343,17 @@ std::string list_ipc(DebugTarget& target,
     }
     entry.len_or_mask = mask;
   }
-  // Decided as in the window, from a fresh copy when one can be read; when
-  // the read fails, from the copy there is (refused if none was ever read,
-  // hedged with may-have-replaced=1 over a stale one): kReplaceOnAdd.
-  // One budget (kIpcWaitMs) for the read and the add.
-  auto const start = std::chrono::steady_clock::now();
-  std::shared_ptr<const DebugLists> lists;
-  target.fetch_breakpoints(kIpcWaitMs, lists);
-  std::string error;
-  bool may_have_replaced = false;
-  std::uint64_t const ticket = target.submit_bp_add_checked(
-      entry, error, /*watched=*/false, &may_have_replaced);
-  if (ticket == 0) return "ERR 409 " + one_line(error) + "\n";
-  std::string const reply = finish_action(target, ticket, ms_left(start));
-  // The window's note, for a script: the add went over a copy that may
-  // have shown an entry the core held at that name (or replaced one).
-  if (reply == "OK\n" && may_have_replaced) return "OK may-have-replaced=1\n";
+  // As the window's add: always sent, its note decided from the copy there
+  // is (no read first: the add has the whole budget).
+  DebugTarget::AddSent const sent =
+      target.submit_bp_add_noted(entry, /*watched=*/false);
+  std::string const reply = finish_action(target, sent.ticket);
+  if (reply != "OK\n") return reply;
+  // The window's note, for a script.
+  if (sent.note == DebugTarget::AddNote::kReplaced) return "OK replaced=1\n";
+  if (sent.note == DebugTarget::AddNote::kMayHaveReplaced) {
+    return "OK may-have-replaced=1\n";
+  }
   return reply;
 }
 
@@ -538,8 +534,13 @@ std::string debug_ipc(DebugTarget& target,
     // from the same copy of the core's table: "OK 8000 entry: nop|...".
     std::shared_ptr<const DebugSymbols> syms;
     bool const labels = args.size() >= 4 && args[3] == "labels";
-    if (labels && !target.fetch_symbols(kIpcWaitMs, syms)) {
-      return no_copy_reply(target, true);
+    if (labels) {
+      std::string why;
+      DebugTarget::Fetched const fetched =
+          target.fetch_symbols(kIpcWaitMs, syms, why);
+      if (fetched != DebugTarget::Fetched::kOk) {
+        return no_copy_reply(fetched, why, true);
+      }
     }
     // One line, the instructions apart by '|': "OK 0038 jp $b941|...".
     std::string reply = "OK ";
@@ -552,7 +553,9 @@ std::string debug_ipc(DebugTarget& target,
       reply += head;
       if (syms != nullptr) {
         auto const label = syms->by_addr.find(pos);
-        if (label != syms->by_addr.end()) reply += label->second + ": ";
+        if (label != syms->by_addr.end()) {
+          reply += one_line(label->second) + ": ";
+        }
       }
       reply += line.instruction_;
       pos = static_cast<std::uint16_t>(pos + std::max(1, line.Size()));
@@ -600,8 +603,11 @@ std::string debug_ipc(DebugTarget& target,
     const std::string& sub = args[1];
     if (sub == "list" || sub == "lookup") {
       std::shared_ptr<const DebugSymbols> syms;
-      if (!target.fetch_symbols(kIpcWaitMs, syms) || syms == nullptr) {
-        return no_copy_reply(target, true);
+      std::string why;
+      DebugTarget::Fetched const fetched =
+          target.fetch_symbols(kIpcWaitMs, syms, why);
+      if (fetched != DebugTarget::Fetched::kOk || syms == nullptr) {
+        return no_copy_reply(fetched, why, true);
       }
       if (sub == "lookup") {
         if (args.size() != 3) return "ERR 400 bad-args\n";
@@ -610,7 +616,7 @@ std::string debug_ipc(DebugTarget& target,
         if (addr && *addr <= 0xFFFF) {
           auto const by_addr = syms->by_addr.find(static_cast<word>(*addr));
           if (by_addr != syms->by_addr.end()) {
-            return "OK " + by_addr->second + "\n";
+            return "OK " + one_line(by_addr->second) + "\n";
           }
         }
         auto const by_name = syms->by_name.find(args[2]);
@@ -630,7 +636,7 @@ std::string debug_ipc(DebugTarget& target,
         }
         char head[8];
         std::snprintf(head, sizeof(head), "%04X ", addr);
-        items.push_back(head + name);
+        items.push_back(head + one_line(name));  // a CRLF .sym keeps its \r
       }
       std::string reply =
           "OK count=" + std::to_string(items.size()) +
@@ -662,15 +668,27 @@ std::string debug_ipc(DebugTarget& target,
       if (sub == "load") {
         return finish_action(target, target.submit_sym_load(path));
       }
-      // Save: the copy the Symbols window shows, read fresh, written here.
+      // Save: a file name under the dump directory (the user-exports rule),
+      // nothing outside it, so a script cannot write where it likes.
+      std::filesystem::path const name(path);
+      if (name.is_absolute() || name.has_root_name() ||
+          name.has_root_directory()) {
+        return "ERR 403 path-traversal-blocked\n";
+      }
+      std::filesystem::path const file =
+          (koncpc_user_export_dir() / name).lexically_normal();
       std::shared_ptr<const DebugSymbols> syms;
-      if (!target.fetch_symbols(kIpcWaitMs, syms) || syms == nullptr) {
-        return no_copy_reply(target, true);
+      std::string why;
+      DebugTarget::Fetched const fetched =
+          target.fetch_symbols(kIpcWaitMs, syms, why);
+      if (fetched != DebugTarget::Fetched::kOk || syms == nullptr) {
+        return no_copy_reply(fetched, why, true);
       }
-      if (!debug_save_symbols(*syms, path)) {
-        return "ERR 409 cannot write " + path + "\n";
+      if (!debug_save_symbols(*syms, file.string())) {
+        return "ERR 409 cannot write " + one_line(file.string()) + "\n";
       }
-      return "OK saved=" + std::to_string(syms->by_addr.size()) + "\n";
+      return "OK saved=" + std::to_string(syms->by_addr.size()) +
+             " path=" + one_line(file.string()) + "\n";
     }
     return "ERR 400 usage: remote dbg sym (list [filter] | lookup "
            "<addr|name> | add <addr> <name> | del <name> | load <path> | "

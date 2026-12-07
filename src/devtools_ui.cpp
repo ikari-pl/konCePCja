@@ -38,6 +38,7 @@
 #include "subcycle_bridge.h"
 #include "symfile.h"
 #include "trace.h"
+#include "user_export_dir.h"
 #include "wav_recorder.h"
 #include "ym_recorder.h"
 #include "z80_assembler.h"
@@ -466,17 +467,7 @@ void DevToolsUI::render_registers() {
         std::time_t now = std::time(nullptr);
         std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S",
                       std::localtime(&now));
-        std::filesystem::path dir = CPC.sdump_dir;
-        std::error_code ec;
-        if (dir.empty() || !std::filesystem::is_directory(dir, ec)) {
-          dir.clear();
-          if (char* pref = SDL_GetPrefPath("konCePCja", "konCePCja")) {
-            dir = pref;
-            SDL_free(pref);
-          } else {
-            dir = ".";
-          }
-        }
+        std::filesystem::path const dir = koncpc_user_export_dir();
         std::filesystem::path const path =
             dir / (std::string("trace ") + stamp + ".txt");
         if (TraceRecorder::write_entries(entries, path.string())) {

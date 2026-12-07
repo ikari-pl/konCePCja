@@ -161,7 +161,7 @@ answers only this:
 | `remote dbg step [in\|over\|out]`, `remote dbg step to <addr>` | The step buttons' and Run to here's call, then waits for the step's `EVT_STOPPED`: `OK`, `ERR 409 busy` (a step under way), `ERR 409 <how it ended>` (refused, timed out, `another client controls the core`), `ERR 400 bad-args` (`to` without an address), `ERR 400 usage` (another mode) |
 | `remote dbg poke <addr> <byte>` | The Memory Hex byte edit (KCPC `MEM_WRITE`, space `CPU_RAM`), waited for: `OK`, `ERR 400 bad-args`, `ERR 409 <why>` |
 | `remote dbg bp list` | A fresh copy of the core's lists (KCPC `BP_LIST`), the one the Breakpoints window draws: `OK count=N generation=G edit=0\|1 <entry>\|<entry>...`, each entry `bp aaaa`, `wp aaaa len=N r\|w\|rw` or `io pppp mask=mmmm r\|w\|rw` (r: in, w: out), then `hits=H pass=P` and ` if <condition>` when it has one. `edit=0`: this frontend may not edit them (`remote dbg state` says why) |
-| `remote dbg bp add <addr> [if <expr>] [pass <N>]` | The Breakpoints window's Add BP (KCPC `BP_ADD`, an execution breakpoint), in the core's `bp add` grammar: `if` and `pass` in either order, in any case, the expression running to `pass` or the end; the core parses it. Waited for: `OK`, `ERR 400 usage`, `ERR 400 bad-args`, `OK may-have-replaced=1` when it was sent over a copy owed a re-read (an edit of the frontend's not answered yet, a change the core announced, a read of the list failing) that shows an entry of that name: the core's `BP_ADD` replaced it if it still held it (the window says so in a toast); `ERR 409 <why>` (`Breakpoint: the core already has a breakpoint at &aaaa; delete it first ...` when its current copy shows one there, `Breakpoint: the core's breakpoints have not been read yet (<why>)` when no copy was ever read, `another client controls the core`, the core's message for a condition it cannot parse, `the core's probe has no comparator left ...` for `LIMIT_REACHED`) |
+| `remote dbg bp add <addr> [if <expr>] [pass <N>]` | The Breakpoints window's Add BP (KCPC `BP_ADD`, an execution breakpoint), in the core's `bp add` grammar: `if` and `pass` in either order, in any case, the expression running to `pass` or the end; the core parses it. Always sent; the core replaces an entry of that name. Waited for: `OK` (the frontend's current copy showed none there), `OK replaced=1` (it showed one: that one was replaced), `OK may-have-replaced=1` (the copy is not current, so it cannot say: never read, a re-read owed, or an edit of the frontend's own on its way), `ERR 400 usage`, `ERR 400 bad-args`, `ERR 409 <why>` (`another client controls the core`, the core's message for a condition it cannot parse, `the core's probe has no comparator left ...` for `LIMIT_REACHED`), `ERR 504 timeout ... (the edit may still be applied)` |
 | `remote dbg wp add <addr> [len] [r\|w\|rw] [if <expr>] [pass <N>]`, `remote dbg iobp add <port> [mask] [in\|out\|both] [if <expr>]` | Add WP and Add IOBP, in the core's `wp add` / `iobp add` grammar (length 1 and `rw`, mask `&FFFF` and `both` when left out; a port such as `BCXX` is port `&BC00` mask `&FF00`). Answers as `bp add` |
 | `remote dbg bp del <addr>`, `remote dbg wp del <addr>`, `remote dbg iobp del <port> [mask]` | A row's X (KCPC `BP_DEL`). Unlike the core's `wp del` / `iobp del`, which take a list index, these name the entry by address (an I/O one by port and mask, `&FFFF` when left out, or a `BCXX` port): all KCPC names one by, so every entry of that name goes. So `wp del 0` deletes the watchpoints at &0000, where the core's deletes its first watchpoint. Waited for: `OK`, `ERR 409 <why>` (`no such breakpoint`: nothing of that name, and nothing changed) |
 | `remote dbg bp clear [all]`, `remote dbg wp clear`, `remote dbg iobp clear` | The Clear buttons (KCPC `BP_CLEAR`): one list, as the core's `bp clear` etc.; `bp clear all` the three. Any other word after `clear` is `ERR 400 usage` |
@@ -169,13 +169,16 @@ answers only this:
 | `remote dbg sym lookup <addr\|name>` | From a fresh copy, as the core's `sym lookup`: an address first (the core's number syntax, bare hex included), then a name. `OK name` / `OK aaaa`, `ERR 404 no-symbol` |
 | `remote dbg sym add <addr> <name>`, `remote dbg sym del <name>` | The Symbols window's Add and a row's X (KCPC `SYM_ADD`, `SYM_DEL`), waited for: `OK`, `ERR 400 bad-args`, `ERR 409 <why>` |
 | `remote dbg sym load <path>` | The Symbols window's Load .sym (KCPC `SYM_LOAD`): the core reads the file, by the path made absolute against the frontend's working directory (a loopback core is on the same machine). A path with a `..` in it is `ERR 403 path-traversal-blocked`, checked before anything else, as the window and the core's `sym load` do. `OK`, `ERR 409 <why>` |
-| `remote dbg sym save <path>` | The Symbols window's Save .sym: a fresh copy of the core's table written to `path` on the frontend's side, as the window does: an absolute path, or one relative to the frontend's working directory; a file there is overwritten. `OK saved=N`, `ERR 403 path-traversal-blocked`, `ERR 409 cannot write <path>` |
+| `remote dbg sym save <name>` | The Symbols window's table (a fresh copy of the core's), written to `<name>` under the dump directory (`[file] sdump_dir` when it is a directory, else SDL's preference directory for konCePCja, else the working directory: where user exports go). `<name>` is relative to it: an absolute path, or one with a `..` in it, is `ERR 403 path-traversal-blocked`, and nothing is written outside it; a file there is overwritten. `OK saved=N path=<the full path written>`, `ERR 409 cannot write <path>`. (The window's own Save .sym writes the path typed into it.) |
 
 Every `remote dbg` command that waits for the core gives up after 8 s with
-`ERR 504 timeout` (one budget for the whole command: `bp add` reads the
-list and sends the add within it). A command that needs a copy of a list
-and whose read of it failed answers `ERR 503 list-read-failed <why>` at
-once. Text from the core in a reply (a refusal, a read's error) has its
+`ERR 504 timeout`; for an edit that means it may still be applied (it was
+sent or queued, and the core has not answered). The edits (`bp|wp|iobp
+add|del|clear`, `sym ...`) do not read the list first: they have the whole
+8 s. A command that needs a copy of a list answers `ERR 503
+list-read-failed <why>` at once when the read failed, and `ERR 503
+not-connected` without a link. Text from the core in a reply (a refusal, a
+read's error, a breakpoint's condition, a symbol's name, a label) has its
 line breaks turned into blanks: a reply is always one line. Every `remote dbg` number is read as the core's text IPC
 reads one: `$`, `&` or `#` before hex digits; else `0x` hex, a leading `0`
 octal when every digit is octal (`010` is 8), or decimal; else bare hex
@@ -265,23 +268,15 @@ The core names a breakpoint by its kind and address, an I/O breakpoint by
 its port and mask (KCPC `BP_*`), where the frontend's own lists keep every
 entry added and delete a watchpoint by its row. So in a frontend:
 
-- an add before the window's copy has been read is refused ("the core's
-  breakpoints have not been read yet (why)"): nothing tells it from a
-  replacement;
-- otherwise whether that name is there is the copy with the frontend's own
-  edits replayed over it in order: those the core answered that no read
-  has caught up with yet, then those queued or in flight (an add puts the
-  name there, a delete of it or a clear of its list takes it away). Not
-  there: the add is sent, plain. There, and somebody else changed the list
-  since the copy (a change event no read or own reply accounts for, lost
-  events, or reads failing): the add is sent with a note (and
-  `remote dbg ... add`'s `OK may-have-replaced=1`) that it may have
-  replaced the entry. There otherwise: refused, with a note that says to
-  delete it first, since the core's `BP_ADD` would replace it, condition,
-  pass count and hits included (the Add form, quick add, the gutter, Add
-  WP, Add IOBP, and `remote dbg bp|wp|iobp add`). So a second add of a name
-  whose first add is still on its way is refused, and a re-add after one's
-  own delete goes plain, answered or not;
+- an add is always sent, and replaces the entry of that name on the core,
+  condition, pass count and hits included. Its note says so: "replaced the
+  breakpoint at &4000 (if a = 1, pass 3)" when the window's copy is current
+  (read, no re-read owed, no edit of the frontend's own on its way) and
+  shows one there (`remote dbg ... add` answers `OK replaced=1`); "if the
+  core held a breakpoint at &4000, this replaced it" when the copy is not
+  current, so it cannot know (`OK may-have-replaced=1`); nothing when the
+  current copy shows none there (`OK`). This holds for the Add form, quick
+  add, the gutter, Add WP, Add IOBP and `remote dbg bp|wp|iobp add`;
 - deleting one row deletes every entry of that name (two watchpoints at one
   address, set with the core's `wp add`, both go), and the note says so.
 
