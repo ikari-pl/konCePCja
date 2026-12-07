@@ -649,6 +649,7 @@ bool DebugTarget::add_breakpoint_cond(word addr, const std::string& condition,
 
 bool DebugTarget::add_watchpoint(word addr, word len, WatchpointType type,
                                  std::string& error, dbg::EditTicket& ticket) {
+  error.clear();  // the core refuses later, as a note
   kcpc::BpEntry entry;
   entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kWatch);
   entry.access = static_cast<std::uint8_t>(type);
@@ -670,6 +671,7 @@ void DebugTarget::del_watchpoint(int /*index*/,
 bool DebugTarget::add_io_breakpoint(word port, word mask, IOBreakpointDir dir,
                                     std::string& error,
                                     dbg::EditTicket& ticket) {
+  error.clear();  // the core refuses later, as a note
   kcpc::BpEntry entry;
   entry.kind = static_cast<std::uint8_t>(kcpc::BpKind::kIo);
   entry.access = static_cast<std::uint8_t>(dir);
@@ -1694,8 +1696,14 @@ DebugTarget::AddSent DebugTarget::submit_bp_add_noted(
           if (!detail.empty()) detail += ", ";
           detail += "pass " + std::to_string(there->pass_count);
         }
-        action.done_note = "Breakpoint: replaced the " + what + " at " + where +
-                           (detail.empty() ? "" : " (" + detail + ")");
+        // One name can hold several watchpoints (the core's own `wp add`
+        // appends): the core replaced them all.
+        int const count = debug_bp_same_name(*published_bps_, entry);
+        action.done_note =
+            count > 1 ? "Breakpoint: replaced all " + std::to_string(count) +
+                            " " + what + "s at " + where
+                      : "Breakpoint: replaced the " + what + " at " + where +
+                            (detail.empty() ? "" : " (" + detail + ")");
       } else if (note == AddNote::kMayHaveReplaced) {
         action.done_note = "Breakpoint: if the core held a " + what + " at " +
                            where + ", this replaced it";

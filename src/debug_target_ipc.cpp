@@ -381,7 +381,7 @@ std::string debug_ipc(DebugTarget& target,
       "step [in|over|out] | step to <addr> | poke <addr> <byte> | "
       "bp ... | wp ... | iobp ... | sym list [filter] | "
       "sym lookup <addr|name> | sym add <addr> <name> | sym del <name> | "
-      "sym load <path> | sym save <path>)\n";
+      "sym load <path> | sym save <name>)\n";
   if (args.empty()) return kUsage;
   const std::string& cmd = args[0];
   std::shared_ptr<const DebugSnapshot> snap;
@@ -675,8 +675,11 @@ std::string debug_ipc(DebugTarget& target,
           name.has_root_directory()) {
         return "ERR 403 path-traversal-blocked\n";
       }
+      std::error_code ec;
+      std::filesystem::path const dir =
+          std::filesystem::absolute(koncpc_user_export_dir(), ec);
       std::filesystem::path const file =
-          (koncpc_user_export_dir() / name).lexically_normal();
+          ((ec ? koncpc_user_export_dir() : dir) / name).lexically_normal();
       std::shared_ptr<const DebugSymbols> syms;
       std::string why;
       DebugTarget::Fetched const fetched =
@@ -692,7 +695,7 @@ std::string debug_ipc(DebugTarget& target,
     }
     return "ERR 400 usage: remote dbg sym (list [filter] | lookup "
            "<addr|name> | add <addr> <name> | del <name> | load <path> | "
-           "save <path>)\n";
+           "save <name>)\n";
   }
   return kUsage;
 }
