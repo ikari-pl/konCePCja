@@ -378,7 +378,10 @@ TEST_F(RemoteSessionTest, ARingPublishedAfterTheConnectionIsFoundAndShown) {
       << session_.status().why;
   EXPECT_TRUE(session_.status().why.empty()) << session_.status().why;
   // The latest frame is shown at once, without waiting for the next one.
-  ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  // Once or twice: the pump's own 100 ms look can land between the ring
+  // opening and the show that follows it, and then both present frame 5
+  // (beads-86cm: "== 1" failed when both came before this thread looked).
+  ASSERT_TRUE(soon([&] { return sink_.count() >= 1; }));
   std::scoped_lock const lock(sink_.mutex);
   EXPECT_EQ(sink_.last, frame_pixels(5));
 }
