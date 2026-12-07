@@ -3,7 +3,8 @@
  * 16-register file reached through the PPI's AY bus (BDIR/BC1), 3 square-wave
  * tone channels, a 17-bit-LFSR noise generator, the 10-shape hardware envelope,
  * and Port A wired to the keyboard columns of the PPI-selected row. Clocked at
- * 1 MHz (clk.psg), divided by 16 for tone/noise and 256 for the envelope. */
+ * 1 MHz (clk.psg), divided by 8 for tone, 16 for noise and 8 for the envelope
+ * (one step of the 32-level envelope every 8 x EP clocks; see kEnvPrescale). */
 
 #include "psg.h"
 
@@ -15,6 +16,15 @@
 #include "state_load.h"
 
 namespace {
+
+// Envelope prescaler. The GI AY-3-8910/8912 datasheet (p.5-21/5-22) counts
+// the input clock down by 256, then by the 16-bit envelope period EP, and the
+// result runs the envelope through one 16-state cycle: one full ramp takes
+// 256 x EP clocks, so one 4-bit level lasts 16 x EP clocks. This PSG walks a
+// 32-level (5-bit) ramp over the same time, so each of its steps lasts half
+// as long: 8 x EP clocks (jotego's jt49 does the same). Before beads-12ha
+// this was 256 and every ramp took 32 times too long (issue #42).
+constexpr uint16_t kEnvPrescale = 8;
 
 // Per-register write masks — the AY ignores unused high bits (matches
 // SetAYRegister).
@@ -45,8 +55,8 @@ struct psg_state {
   // notify_scanned (kon_cpc_ja.cpp).
   uint16_t scanned_rows = 0;
 
-  // Tone generators: a ÷16 prescaler drives three period counters.
-  uint16_t tone_div = 0;       // 0..15
+  // Tone generators: a ÷8 prescaler drives three period counters.
+  uint16_t tone_div = 0;       // 0..7
   uint16_t tone_cnt[3] = {0};  // per-channel period counter
   uint8_t tone_out = 0;        // bit k = channel k square-wave level
 
@@ -56,8 +66,8 @@ struct psg_state {
   uint32_t noise_lfsr = 1;  // seeded to 1 (never all-zero)
   uint8_t noise_out = 0;
 
-  // Envelope generator: ÷256 prescaler, 16-bit period counter, 32-step ramp.
-  uint16_t env_div = 0;         // 0..255
+  // Envelope generator: ÷8 prescaler, 16-bit period counter, 32-step ramp.
+  uint16_t env_div = 0;         // 0..kEnvPrescale-1
   uint16_t env_cnt = 0;         // counts to the envelope period
   uint8_t env_step = 0;         // 0..31 within the current segment
   uint8_t env_level = 0;        // output level 0..31
@@ -162,9 +172,9 @@ void noise_step(psg_state* p) {  // ÷16 prescaler → 5-bit counter → 17-bit 
   p->noise_out = static_cast<uint8_t>(p->noise_lfsr & 1u);
 }
 
-void envelope_step(
-    psg_state* p) {  // ÷256 prescaler → 16-bit period → env_clock
-  if (++p->env_div < 256) return;
+// ÷8 prescaler → 16-bit period → env_clock: one level step per 8 x EP clocks.
+void envelope_step(psg_state* p) {
+  if (++p->env_div < kEnvPrescale) return;
   p->env_div = 0;
   const uint16_t period = static_cast<uint16_t>(p->reg[11] | (p->reg[12] << 8));
   if (++p->env_cnt < (period ? period : 1)) return;
@@ -309,6 +319,17 @@ void psg_load(void* self, const void* buf) {
   p->env_step = std::min<uint8_t>(p->env_step, 31);
   p->env_level = std::min<uint8_t>(p->env_level, 31);
   for (uint8_t& l : p->chan_level) l = std::min<uint8_t>(l, 31);
+  // A blob saved before beads-12ha counted the envelope prescaler to 256, so
+  // env_div can hold up to 255; this build counts it to kEnvPrescale. Reduce
+  // it into range, and the tone and noise prescalers with it (only a damaged
+  // file puts those out of range). A phase at or past its prescaler makes
+  // psg_batch_quiet_steps() wrap (presc - div) when it is asked before the
+  // first step; the machine always steps first, which brings each one back,
+  // so this guards the direct caller. The phase within one prescaler period
+  // is all that is lost, under a quarter of a millisecond, once.
+  p->env_div = static_cast<uint16_t>(p->env_div % kEnvPrescale);
+  p->tone_div = static_cast<uint16_t>(p->tone_div % 8);
+  p->noise_div = static_cast<uint16_t>(p->noise_div % 16);
   p->tone_out &= 7;
   p->noise_out = p->noise_out != 0 ? 1 : 0;
   p->noise_lfsr &= 0x1FFFF;                   // 17-bit
@@ -458,8 +479,8 @@ uint32_t psg_batch_quiet_steps(const Device* dev) {
   quiet = std::min(noise, quiet);
   const uint32_t env_per_raw =
       static_cast<uint32_t>(p->reg[11] | (p->reg[12] << 8));
-  const uint32_t env =
-      psg_event_in(256, p->env_div, p->env_cnt, env_per_raw ? env_per_raw : 1);
+  const uint32_t env = psg_event_in(kEnvPrescale, p->env_div, p->env_cnt,
+                                    env_per_raw ? env_per_raw : 1);
   quiet = std::min(env, quiet);
   return quiet;
 }
@@ -475,8 +496,8 @@ void psg_batch_skip(const Device* dev, uint32_t n) {
   p->noise_cnt = static_cast<uint16_t>(p->noise_cnt + (noise_total / 16));
   p->noise_div = static_cast<uint16_t>(noise_total % 16);
   const uint32_t env_total = p->env_div + n;
-  p->env_cnt = static_cast<uint16_t>(p->env_cnt + (env_total / 256));
-  p->env_div = static_cast<uint16_t>(env_total % 256);
+  p->env_cnt = static_cast<uint16_t>(p->env_cnt + (env_total / kEnvPrescale));
+  p->env_div = static_cast<uint16_t>(env_total % kEnvPrescale);
 }
 
 }  // extern "C"

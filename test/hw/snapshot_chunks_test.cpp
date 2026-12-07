@@ -774,6 +774,14 @@ TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
     EXPECT_LE(p.env_level, 31);
     EXPECT_LE(p.env_step, 31);
     for (uint8_t l : p.chan_level) EXPECT_LE(l, 31);
+    // The envelope prescaler phase is reduced below the prescaler (8) on
+    // load: blobs from before beads-12ha hold it up to 255. Left out of range
+    // it wraps the Fast tier's quiet-step count and envelope steps are lost;
+    // in range, the next event is at most 16 steps away (the widest
+    // prescaler, noise; every counter in this blob is already past its
+    // period, so each expires on its next prescaler tick).
+    EXPECT_GE(psg_batch_quiet_steps(b.psg()), 1u);
+    EXPECT_LE(psg_batch_quiet_steps(b.psg()), 16u);
   }
   {  // Memory: the banking fields index the expansion / cartridge banks
     ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "memory"), 0xFF)));
