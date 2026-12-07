@@ -91,9 +91,15 @@ Clocked by `clk.psg` (1 MHz). Three dividers run off it:
 - **Noise** (÷16). A **17-bit LFSR** (`tap = bit0 ^ bit3`); when the noise counter
   reaches register 6's period it shifts, and the low bit is the noise output. A period
   of 0 behaves as 1.
-- **Envelope** (÷256). Register 13's 4 shape bits (Continue / Attack / Alternate /
+- **Envelope** (÷8). A ÷8 prescaler drives a counter that runs to the 16-bit
+  envelope period EP (registers 11/12; 0 behaves as 1), and each expiry moves the
+  envelope one step. Register 13's 4 shape bits (Continue / Attack / Alternate /
   Hold) drive the classic 10-distinct-waveform state machine over a **5-bit** level
   (0..31). Writing register 13 **restarts** the envelope (even with the same value).
+  The rate comes from the GI datasheet: the input clock is counted down by 256 and
+  then by EP, and that drives one 16-state cycle, so one full ramp takes 256·EP
+  clocks (one 4-bit level per 16·EP). With 32 levels in the same ramp, each step
+  lasts 8·EP clocks. (It was ÷256 until beads-12ha, issue #42: 32 times too slow.)
 
 **Per-channel output**: a channel is audible when `(tone_out OR tone_disabled) AND
 (noise_out OR noise_disabled)` — i.e. mixer bit clear enables that source. The gated
@@ -115,7 +121,7 @@ sel              selected register (0..15)
 tone_cnt[3]      12-bit tone counters      tone_out[3]   square-wave bits
 tone_div         ÷16 prescaler             noise_div     ÷16 prescaler
 noise_cnt        5-bit counter             noise_lfsr    17-bit shift register  noise_out
-env_div          ÷256 prescaler            env_cnt (16)  env_step/level/state
+env_div          ÷8 prescaler              env_cnt (16)  env_step/level/state
 key_matrix[16]   keyboard columns (external input)
 ```
 

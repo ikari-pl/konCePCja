@@ -1,12 +1,15 @@
 /* psg_test.cpp — the AY-3-8912 PSG Device: register file + masks, the AY-bus
  * latch/write/read protocol, keyboard read-back on register 14, tone toggle
- * rate, and the 10 envelope shapes. See docs/hardware/psg-device.md. */
+ * rate, the 10 envelope shapes and the envelope rate, and the Fast tier's
+ * bulk skip against one step at a time. See docs/hardware/psg-device.md. */
 
 #include "hw/psg.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "hw/board.h"
@@ -137,8 +140,12 @@ TEST(Psg, NoiseLfsrAdvances) {
   }
 }
 
-// Sample an envelope shape: write period 0 (fastest) + shape, then read the
-// level once per envelope step (256 psg clocks). Returns the first `count`
+// One envelope step at period 1 (8 psg clocks; see EnvelopeRateMatchesDatasheet
+// for where 8 comes from).
+constexpr int kEnvStepClocksAtPeriod1 = 8;
+
+// Sample an envelope shape: write period 0 (fastest, behaves as 1) + shape,
+// then read the level once per envelope step. Returns the first `count`
 // levels.
 std::vector<int> sample_env(PsgRig& rig, uint8_t shape, int count) {
   make_psg(rig);
@@ -150,7 +157,7 @@ std::vector<int> sample_env(PsgRig& rig, uint8_t shape, int count) {
   psg_peek(&rig.dev, &r);
   levels.push_back(r.env_level);
   for (int i = 0; i < count - 1; ++i) {
-    psg_clocks(rig, 256);  // one envelope step
+    psg_clocks(rig, kEnvStepClocksAtPeriod1);  // one envelope step
     psg_peek(&rig.dev, &r);
     levels.push_back(r.env_level);
   }
@@ -197,6 +204,134 @@ TEST(Psg, EnvelopeShapeTriangle) {
   EXPECT_LT(lv[40], lv[31]) << "descending after the peak";
   EXPECT_EQ(lv[63], 0)
       << "returns to the trough at the end of the falling segment";
+}
+
+// The envelope rate in datasheet terms (GI AY-3-8910/8912, p.5-21/5-22): the
+// input clock is counted down by 256, then by the 16-bit envelope period EP,
+// and that drives one 16-state envelope cycle. So one full ramp takes
+// 256 x EP clocks and the well-known "envelope buzz" sounds at
+// 1 MHz / (256 x EP). This PSG ramps over 32 levels, so each level step lasts
+// 256 x EP / 32 = 8 x EP clocks. EP = 0 behaves as 1. Shape 0x0C (CONTINUE +
+// ATTACK) is the rising sawtooth 0, 1, ..., 31, 0, 1, ...
+TEST(Psg, EnvelopeRateMatchesDatasheet) {
+  struct Case {
+    uint16_t ep;      // value written to registers 11/12
+    int step_clocks;  // one 5-bit level step
+    int ramp_clocks;  // one full 32-level ramp = 256 x EP
+  };
+  const Case cases[] = {
+      {16, 128, 4096},
+      {1, 8, 256},
+      {0, 8, 256},  // EP 0 behaves as 1
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(testing::Message() << "EP=" << c.ep);
+    ASSERT_EQ(c.step_clocks * 32, c.ramp_clocks);
+    PsgRig rig;
+    make_psg(rig);
+    ay_write(rig, 11, static_cast<uint8_t>(c.ep & 0xFF));
+    ay_write(rig, 12, static_cast<uint8_t>(c.ep >> 8));
+    ay_write(rig, 13, 0x0C);  // rising sawtooth; restarts at level 0
+    PsgRegs r{};
+    psg_peek(&rig.dev, &r);
+    ASSERT_EQ(r.env_level, 0);
+    for (int step = 1; step <= 32; ++step) {
+      psg_clocks(rig, c.step_clocks - 1);
+      psg_peek(&rig.dev, &r);
+      ASSERT_EQ(r.env_level, step - 1) << "level moved before " << c.step_clocks
+                                       << " clocks (step " << step << ")";
+      psg_clocks(rig, 1);
+      psg_peek(&rig.dev, &r);
+      ASSERT_EQ(r.env_level, step % 32)
+          << "no level step after " << c.step_clocks << " clocks (step " << step
+          << ")";
+    }
+    // 32 steps = one ramp: back at the bottom after exactly 256 x EP clocks.
+    EXPECT_EQ(r.env_level, 0) << "a full ramp takes " << c.ramp_clocks;
+  }
+}
+
+namespace {
+
+// Write a register the way the Fast tier relays AY line changes.
+void fast_write(const Device* dev, uint8_t reg, uint8_t val) {
+  psg_fast_lines(dev, 1, 1, reg);   // latch
+  psg_fast_lines(dev, 1, 0, val);   // write
+  psg_fast_lines(dev, 0, 0, 0xFF);  // rest
+}
+
+std::vector<uint8_t> psg_blob(const Device* dev) {
+  std::vector<uint8_t> blob(dev->state_size(dev->self));
+  dev->save(dev->self, blob.data());
+  return blob;
+}
+
+}  // namespace
+
+// The Fast tier's F8 bulk audio pair (psg_batch_quiet_steps + psg_batch_skip,
+// driven as Machine::fs_audio_steps drives it) must leave the PSG exactly
+// where stepping one clock at a time leaves it, with the output levels
+// unchanged across every skipped stretch. Envelope-heavy programs: every
+// channel follows the envelope, over several shapes and periods.
+TEST(Psg, BulkSkipMatchesSingleStepsWithEnvelope) {
+  struct Program {
+    uint8_t shape;
+    uint16_t ep;
+    uint8_t mixer;
+  };
+  const Program programs[] = {
+      {0x08, 0, 0x3F},  {0x0C, 1, 0x3F}, {0x0E, 2, 0x38},
+      {0x0A, 16, 0x07}, {0x09, 3, 0x3F}, {0x0D, 300, 0x3E},
+      {0x00, 5, 0x3F},  {0x0B, 7, 0x00}, {0x0F, 1, 0x3F},
+  };
+  for (const Program& pr : programs) {
+    SCOPED_TRACE(testing::Message()
+                 << "shape=" << int{pr.shape} << " EP=" << pr.ep);
+    std::vector<uint8_t> mem_a(psg_state_size());
+    std::vector<uint8_t> mem_b(psg_state_size());
+    const Device a = psg_init(mem_a.data());  // one step at a time
+    const Device b = psg_init(mem_b.data());  // step + bulk skip
+    for (const Device* d : {&a, &b}) {
+      fast_write(d, 0, 3);    // tone A period 3
+      fast_write(d, 2, 40);   // tone B period 40
+      fast_write(d, 4, 255);  // tone C period 255
+      fast_write(d, 6, 9);    // noise period 9
+      fast_write(d, 7, pr.mixer);
+      for (uint8_t amp = 8; amp <= 10; ++amp) fast_write(d, amp, 0x10);
+      fast_write(d, 11, static_cast<uint8_t>(pr.ep & 0xFF));
+      fast_write(d, 12, static_cast<uint8_t>(pr.ep >> 8));
+      fast_write(d, 13, pr.shape);
+    }
+    ASSERT_EQ(psg_blob(&a), psg_blob(&b));
+
+    const uint32_t total = 300000;  // > 8 full ramps even at EP=300
+    uint32_t done = 0;
+    uint32_t skipped = 0;
+    while (done < total) {
+      psg_batch_step(&a);
+      psg_batch_step(&b);
+      ++done;
+      const uint32_t quiet = psg_batch_quiet_steps(&b);
+      ASSERT_GE(quiet, 1u);
+      const uint32_t m = std::min(total - done, quiet - 1);
+      uint8_t held[3];
+      psg_levels(&b, held);
+      for (uint32_t i = 0; i < m; ++i) {
+        psg_batch_step(&a);
+        uint8_t now[3];
+        psg_levels(&a, now);
+        ASSERT_EQ(0, std::memcmp(now, held, sizeof(now)))
+            << "an output level moved inside a quiet stretch at step "
+            << done + i;
+      }
+      if (m > 0) psg_batch_skip(&b, m);
+      done += m;
+      skipped += m;
+      ASSERT_EQ(psg_blob(&a), psg_blob(&b))
+          << "state diverged at step " << done;
+    }
+    EXPECT_GT(skipped, 0u) << "the bulk path never skipped";
+  }
 }
 
 TEST(Psg, AmplitudeScalesToFiveBits) {
