@@ -59,13 +59,19 @@ jobs:
       # (test/integrated/headless_smoke).
       - run: make -j 3 ARCH=macos board_only
       - run: make -j 3 ARCH=macos macos_bundle
-      # The packaged program must start. macos_bundle has already checked that
-      # it loads nothing from outside the bundle (tools/macos_bundle_libs.sh
-      # --check): this runner has Homebrew's libraries, so starting here would
-      # not show a missing one, and v6.6.0 and v6.7.0 shipped that way
-      # (beads-9ejk).
-      - name: Start the packaged program
-        run: release/koncepcja-macos-bundle/konCePCja.app/Contents/MacOS/koncepcja --version
+      # The disk image as a user gets it: mounted, the app copied out and
+      # started from an empty directory, with Homebrew renamed away so a
+      # library the bundle forgot is missing here too (beads-7f0u). This
+      # runner built the image, so without that the app would find the
+      # build's libraries and start: v6.6.0 and v6.7.0 shipped that way
+      # (GitHub #166). The script puts Homebrew back.
+      - name: Smoke test the disk image
+        env:
+          KONCPC_SMOKE_HIDE_HOMEBREW: '1'
+        run: |
+          version=$(sed -n 's/.*"\."[[:space:]]*:[[:space:]]*"\([0-9][^"]*\)".*/\1/p' .release-please-manifest.json)
+          test -n "$version"
+          test/integrated/macos_package_smoke.sh release/koncepcja-macos-bundle/konCePCja.dmg "$version"
       # The unit suite again with libc++'s debug hardening (beads-p2qa): an
       # index past the end of a vector aborts instead of reading memory. The
       # Linux workflow does the same for libstdc++. Its objects go to
@@ -99,16 +105,25 @@ jobs:
           codesign --force --deep --options runtime \
             -s "Developer ID Application" \
             release/koncepcja-macos-bundle/konCePCja.app
-          # What ships is this signature, so check and start it again.
-          tools/macos_bundle_libs.sh --check release/koncepcja-macos-bundle/konCePCja.app koncepcja
-          codesign --verify --deep --strict release/koncepcja-macos-bundle/konCePCja.app
-          release/koncepcja-macos-bundle/konCePCja.app/Contents/MacOS/koncepcja --version
 
       - name: Create DMG with signed app
         if: github.event_name == 'release'
         run: |
           rm -f release/koncepcja-macos-bundle/konCePCja.dmg
           hdiutil create -volname konCePCja -srcfolder release/koncepcja-macos-bundle/konCePCja.app -ov -format UDZO release/koncepcja-macos-bundle/konCePCja.dmg
+
+      # What ships is this image, with the Developer ID signature and the
+      # hardened runtime: the only combination that refused Homebrew's
+      # libraries in #166. A failure here stops the job before anything is
+      # published.
+      - name: Smoke test the signed disk image
+        if: github.event_name == 'release'
+        env:
+          KONCPC_SMOKE_HIDE_HOMEBREW: '1'
+        run: |
+          version=$(sed -n 's/.*"\."[[:space:]]*:[[:space:]]*"\([0-9][^"]*\)".*/\1/p' .release-please-manifest.json)
+          test -n "$version"
+          test/integrated/macos_package_smoke.sh release/koncepcja-macos-bundle/konCePCja.dmg "$version"
 
       - name: Notarize DMG
         if: github.event_name == 'release'

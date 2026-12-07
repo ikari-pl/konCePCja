@@ -209,12 +209,67 @@ jobs:
           path: release/koncepcja-windows-${{ matrix.arch }}.zip
           if-no-files-found: error
 
-      # ── Attach to GitHub Release (only on tagged release events) ──
-      - name: Publish release
-        if: needs.changes.outputs.code != 'false' && (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && matrix.config == 'Release')
-        uses: softprops/action-gh-release@v2
+  # The zip as a user gets it (beads-7f0u): unpacked on a runner that built
+  # nothing, so vcpkg's DLLs are not there to be found by accident, and
+  # started from an empty directory. The checks are package_smoke.py's:
+  # --version, then the CPC boots from the packaged ROMs and runs BASIC, with
+  # a window on SDL's dummy drivers and in the -H loop. ARM64 runs on the
+  # Arm runner; the x64 one cannot start it.
+  windows-package-smoke:
+    name: Test the Windows zip (${{ matrix.arch }})
+    needs: [changes, msvc-build]
+    if: ${{ !cancelled() && needs.msvc-build.result == 'success' && needs.changes.outputs.code != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2022
+          - arch: Win32
+            runner: windows-2022
+          - arch: ARM64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
         with:
-          files: release/koncepcja-windows-${{ matrix.arch }}.zip
+          submodules: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: koncepcja-windows-${{ matrix.arch }}
+          path: pkg
+      - name: Unpack and run
+        shell: pwsh
+        run: |
+          $manifest = Get-Content .release-please-manifest.json -Raw | ConvertFrom-Json
+          $version = $manifest.'.'
+          if (-not $version) { Write-Error "no version in the manifest"; exit 1 }
+          $dest = Join-Path $env:RUNNER_TEMP "koncepcja-unpacked"
+          Expand-Archive -Path "pkg/koncepcja-windows-${{ matrix.arch }}.zip" -DestinationPath $dest
+          Get-ChildItem $dest | Select-Object Name, Length
+          python test/integrated/package_smoke.py "$dest/koncepcja.exe" $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # Attach the zips to a GitHub Release, and only the ones that started.
+  windows-publish:
+    name: Publish the Windows zips
+    needs: [msvc-build, windows-package-smoke]
+    if: ${{ github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') }}
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: koncepcja-windows-*
+          path: release
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/koncepcja-windows-*.zip
+          fail_on_unmatched_files: true
 
   # The UI-free build (beads-6oa) through the CMake path:
   # -DKONCPC_BUILD_MODERN_UI=OFF links a koncepcja.exe with no ImGui and no
