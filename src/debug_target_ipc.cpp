@@ -347,7 +347,7 @@ std::string list_ipc(DebugTarget& target,
   // is (no read first: the add has the whole budget).
   DebugTarget::AddSent const sent =
       target.submit_bp_add_noted(entry, /*watched=*/false);
-  std::string const reply = finish_action(target, sent.ticket);
+  std::string reply = finish_action(target, sent.ticket);
   if (reply != "OK\n") return reply;
   // The window's note, for a script.
   if (sent.note == DebugTarget::AddNote::kReplaced) return "OK replaced=1\n";

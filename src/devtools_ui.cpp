@@ -47,7 +47,6 @@
 #include "z80_view.h"
 
 extern SDL_Window* mainSDLWindow;
-extern t_CPC CPC;
 extern t_z80regs z80;
 extern byte* pbRAM;
 extern t_drive driveA;

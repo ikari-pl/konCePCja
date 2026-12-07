@@ -919,7 +919,7 @@ void DebugTarget::on_event(const kcpc::ClientEvent& event) {
       ListKind const kind = e.opcode == kcpc::Opcode::kEvtBreakpointsChanged
                                 ? ListKind::kBreakpoints
                                 : ListKind::kSymbols;
-      ListState& l = lists_[static_cast<int>(kind)];
+      const ListState& l = lists_[static_cast<int>(kind)];
       // (An own edit's reply raises `covered` too, but it also marks the
       // list for a read, which sees at least that generation, and so every
       // change before it: a skipped event never leaves the copy unread.)
