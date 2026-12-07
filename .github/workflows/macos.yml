@@ -68,10 +68,7 @@ jobs:
       - name: Smoke test the disk image
         env:
           KONCPC_SMOKE_HIDE_HOMEBREW: '1'
-        run: |
-          version=$(sed -n 's/.*"\."[[:space:]]*:[[:space:]]*"\([0-9][^"]*\)".*/\1/p' .release-please-manifest.json)
-          test -n "$version"
-          test/integrated/macos_package_smoke.sh release/koncepcja-macos-bundle/konCePCja.dmg "$version"
+        run: test/integrated/macos_package_smoke.sh release/koncepcja-macos-bundle/konCePCja.dmg
       # The unit suite again with libc++'s debug hardening (beads-p2qa): an
       # index past the end of a vector aborts instead of reading memory. The
       # Linux workflow does the same for libstdc++. Its objects go to
@@ -120,10 +117,7 @@ jobs:
         if: github.event_name == 'release'
         env:
           KONCPC_SMOKE_HIDE_HOMEBREW: '1'
-        run: |
-          version=$(sed -n 's/.*"\."[[:space:]]*:[[:space:]]*"\([0-9][^"]*\)".*/\1/p' .release-please-manifest.json)
-          test -n "$version"
-          test/integrated/macos_package_smoke.sh release/koncepcja-macos-bundle/konCePCja.dmg "$version"
+        run: test/integrated/macos_package_smoke.sh release/koncepcja-macos-bundle/konCePCja.dmg
 
       - name: Notarize DMG
         if: github.event_name == 'release'

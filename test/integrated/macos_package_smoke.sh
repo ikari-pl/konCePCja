@@ -1,7 +1,10 @@
 #!/bin/bash
 # Smoke test for the macOS disk image (beads-7f0u, GitHub #166).
 #
-#   macos_package_smoke.sh <konCePCja.dmg> <version>
+#   macos_package_smoke.sh <konCePCja.dmg> [version]
+#
+# The version defaults to the one in .release-please-manifest.json, the single
+# place it is written.
 #
 # Does what a user does: mounts the image, copies konCePCja.app out of it, and
 # starts the copy. The checks are test/integrated/package_smoke.py's
@@ -15,15 +18,23 @@
 # shipped that way. With Homebrew gone, a library the bundle forgot is
 # missing here as it is on a user's Mac. Needs sudo, so never set it on your
 # own machine.
+#
+# The app's signature and its library references are checked here as well as
+# in `make macos_bundle`: there it is the bundle the build left, here the copy
+# that came out of the image, which on a release has been signed again.
 set -euo pipefail
 
-[ $# -eq 2 ] || {
-  echo "usage: $0 <konCePCja.dmg> <version>" >&2
+[ $# -eq 1 ] || [ $# -eq 2 ] || {
+  echo "usage: $0 <konCePCja.dmg> [version]" >&2
   exit 2
 }
 dmg=$1
-version=$2
 here=$(cd "$(dirname "$0")" && pwd)
+version=${2:-$(sed -n 's/.*"\."[[:space:]]*:[[:space:]]*"\([0-9][^"]*\)".*/\1/p' "$here/../../.release-please-manifest.json")}
+[ -n "$version" ] || {
+  echo "!! no version given and none in .release-please-manifest.json" >&2
+  exit 2
+}
 # macOS's own Python: Homebrew's goes away with Homebrew.
 python=/usr/bin/python3
 
@@ -32,17 +43,39 @@ mount="$work/mnt"
 brew_dir=""
 hidden=""
 
+# Putting Homebrew back comes first and nothing here may stop it: the rest of
+# the job builds with it.
 cleanup() {
-  if [ -n "$hidden" ]; then
-    sudo mv "$hidden" "$brew_dir"
+  set +e
+  if [ -n "$hidden" ] && [ -d "$hidden" ] && [ ! -e "$brew_dir" ]; then
+    sudo mv "$hidden" "$brew_dir" ||
+      echo "!! could not put Homebrew back: it is at $hidden" >&2
   fi
-  hdiutil detach "$mount" >/dev/null 2>&1 || true
-  rm -rf "$work"
+  hdiutil detach "$mount" >/dev/null 2>&1 ||
+    { sleep 2 && hdiutil detach -force "$mount" >/dev/null 2>&1; }
+  # Never delete through a volume that would not unmount.
+  if mount | grep -q " on $mount "; then
+    echo "!! $mount is still mounted; leaving $work in place" >&2
+  else
+    rm -rf "$work"
+  fi
 }
 trap cleanup EXIT
 
 mkdir "$mount"
-hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" >/dev/null
+# "Resource busy" right after the image was written is not rare.
+attached=0
+for _ in 1 2 3; do
+  if hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" >/dev/null; then
+    attached=1
+    break
+  fi
+  sleep 5
+done
+[ "$attached" = 1 ] || {
+  echo "!! could not mount $dmg" >&2
+  exit 1
+}
 [ -d "$mount/konCePCja.app" ] || {
   echo "!! the image holds no konCePCja.app" >&2
   exit 1
@@ -57,13 +90,25 @@ codesign --verify --deep --strict "$app"
 
 if [ "${KONCPC_SMOKE_HIDE_HOMEBREW:-0}" = 1 ]; then
   brew_dir=$(brew --prefix)
-  [ -d "$brew_dir" ] || {
-    echo "!! no Homebrew at $brew_dir to hide" >&2
+  # Only the Apple-silicon prefix holds nothing but Homebrew. /usr/local on
+  # an Intel Mac holds other things too, and is not ours to move.
+  [ "$brew_dir" = /opt/homebrew ] && [ -d "$brew_dir" ] || {
+    echo "!! will not hide Homebrew at '$brew_dir' (only /opt/homebrew)" >&2
     exit 1
   }
-  sudo mv "$brew_dir" "$brew_dir.hidden-for-smoke"
+  [ ! -e "$brew_dir.hidden-for-smoke" ] || {
+    echo "!! $brew_dir.hidden-for-smoke is left from an earlier run" >&2
+    exit 1
+  }
   hidden="$brew_dir.hidden-for-smoke"
+  sudo mv "$brew_dir" "$hidden"
+  # Evidence that it worked: without this a failed rename would let the test
+  # pass on the build's libraries, which is the fault it exists to catch.
+  [ ! -e "$brew_dir" ] || {
+    echo "!! Homebrew is still at $brew_dir" >&2
+    exit 1
+  }
   echo "Homebrew at $brew_dir is out of reach for this test"
 fi
 
-"$python" "$here/package_smoke.py" "$app/Contents/MacOS/koncepcja" "$version"
+"$python" "$here/package_smoke.py" "$app/Contents/MacOS/koncepcja" "$version" "$app"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Smoke test for a packaged konCePCja, on macOS and Windows (beads-7f0u).
 
-    package_smoke.py <path to the packaged koncepcja executable> <version>
+    package_smoke.py <packaged koncepcja executable> <version> <package root>
 
 The same three checks test/integrated/linux_package_smoke.sh makes for the
 .deb and the AppImage, from an empty directory so nothing in a checkout can
@@ -13,18 +13,27 @@ be picked up:
      SDL's dummy video and audio drivers;
   3. the same in the -H loop.
 
+Each boot must also say it loaded a configuration file from inside
+<package root> (the .app, or the unpacked zip): the package's own, found by
+the lookup relative to the binary. The run gets an empty home directory, so a
+config in the caller's profile cannot stand in for one the package lost, and
+the program's settings are not written into a real profile.
+
 Every check asserts the evidence it expects: a run that printed nothing fails.
 A missing library fails check 1, before anything of the program runs, which
 is the fault the v6.6.0 and v6.7.0 macOS images shipped with (GitHub #166).
 
 The caller is responsible for the "clean machine" half: run this where the
 libraries the build used cannot be reached (macos_package_smoke.sh hides
-Homebrew; the Windows job runs on a runner that never built anything).
+Homebrew; the Windows job runs on a runner that never built anything). On
+Windows this script also cuts PATH down to the system directories, so a DLL
+the zip forgot is not found in some tool's directory on the runner.
 
 Standard library only: the runners' own Python runs it.
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -60,7 +69,19 @@ def run(exe, args, cwd, env, timeout):
     return done.returncode, done.stdout.decode("utf-8", "replace")
 
 
-def run_basic(label, exe, extra, work, env):
+def check_config(label, out, root):
+    """The run must have loaded a configuration file from inside the package."""
+    found = re.findall(r"^Using configuration file: (.+)$", out, re.MULTILINE)
+    if not found:
+        fail(f"{label}: no configuration file was loaded", out)
+    wanted = os.path.normcase(os.path.realpath(root))
+    for path in found:
+        got = os.path.normcase(os.path.realpath(path.strip()))
+        if os.path.commonpath([wanted, got]) != wanted:
+            fail(f"{label}: loaded {path}, which is not inside {root}", out)
+
+
+def run_basic(label, exe, extra, work, env, root):
     printer = os.path.join(work, "printer.dat")
     if os.path.exists(printer):
         os.remove(printer)
@@ -89,15 +110,17 @@ def run_basic(label, exe, extra, work, env):
         got = f.read()
     if got != EXPECTED:
         fail(f"{label}: printer output differs: {got!r}", out)
+    check_config(label, out, root)
     print(f"{label}: the CPC booted and printed 'Hello, world!'")
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         print(__doc__, file=sys.stderr)
         sys.exit(2)
     exe = os.path.abspath(sys.argv[1])
     version = sys.argv[2]
+    root = os.path.abspath(sys.argv[3])
     if not os.path.isfile(exe):
         fail(f"no executable at {exe}")
 
@@ -105,17 +128,33 @@ def main():
     env.update(
         SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", KONCPC_NO_DIALOGS="1"
     )
+    if os.name == "nt":
+        system_root = env.get("SystemRoot", r"C:\Windows")
+        env["PATH"] = os.pathsep.join(
+            [os.path.join(system_root, "System32"), system_root]
+        )
 
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory() as top:
+        # An empty home and an empty working directory, apart: the program
+        # looks for a config in both before it looks beside itself.
+        home = os.path.join(top, "home")
+        work = os.path.join(top, "cwd")
+        os.makedirs(home)
+        os.makedirs(work)
+        env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, "xdg"))
+        if os.name == "nt":
+            env.update(USERPROFILE=home, APPDATA=os.path.join(home, "AppData"))
+
         code, out = run(exe, ["--version"], work, env, 60)
         print(f"--version: {out.strip()}")
         if code != 0:
             fail(f"--version exited with {code}", out)
-        if f"konCePCja v{version}" not in out:
+        # "v6.8.0" alone or followed by "-<commit>", and not "v6.8.01".
+        if not re.search(rf"konCePCja v{re.escape(version)}(?![0-9.])", out):
             fail(f"--version does not print 'konCePCja v{version}'", out)
 
-        run_basic("GUI build, dummy drivers", exe, [], work, env)
-        run_basic("headless (-H)", exe, ["-H"], work, env)
+        run_basic("GUI build, dummy drivers", exe, [], work, env, root)
+        run_basic("headless (-H)", exe, ["-H"], work, env, root)
 
     print(f"PASS: {exe}")
 
