@@ -9,8 +9,11 @@ The AY is reached **only through the PPI's internal AY bus** (`ay.da`, `ay.bdir`
 provides: a **16-register file**, **3 square-wave tone channels**, a **noise
 generator**, a **hardware envelope**, and **Port A** wired to the keyboard columns.
 
-Clocking: the CPC feeds the AY a **1 MHz** clock (`clk.psg`). Internally the AY divides
-by 16 for the tone/noise counters and by 256 for the envelope.
+Clocking: the CPC feeds the AY a **1 MHz** clock (`clk.psg`). In datasheet terms the AY
+divides by 16 for the tone and noise counters and by 256 for the envelope. This
+device counts a ÷8 prescaler for tone (the output toggles, so one period is
+16 × TP clocks), ÷16 for noise, and ÷8 for the envelope (32 levels per ramp, so
+one ramp is 256 × EP clocks); see §4.
 
 ---
 
@@ -119,7 +122,7 @@ resampling from 1 MHz to the host rate is the bridge's job.
 reg[16]          register file
 sel              selected register (0..15)
 tone_cnt[3]      12-bit tone counters      tone_out[3]   square-wave bits
-tone_div         ÷16 prescaler             noise_div     ÷16 prescaler
+tone_div         ÷8 prescaler              noise_div     ÷16 prescaler
 noise_cnt        5-bit counter             noise_lfsr    17-bit shift register  noise_out
 env_div          ÷8 prescaler              env_cnt (16)  env_step/level/state
 key_matrix[16]   keyboard columns (external input)

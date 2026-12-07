@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 #include "hw/board.h"
@@ -221,6 +222,7 @@ TEST(Psg, EnvelopeRateMatchesDatasheet) {
   };
   const Case cases[] = {
       {16, 128, 4096},
+      {300, 2400, 76800},  // the coarse register (12) counts too
       {1, 8, 256},
       {0, 8, 256},  // EP 0 behaves as 1
   };
@@ -304,10 +306,31 @@ TEST(Psg, BulkSkipMatchesSingleStepsWithEnvelope) {
     }
     ASSERT_EQ(psg_blob(&a), psg_blob(&b));
 
-    const uint32_t total = 300000;  // > 8 full ramps even at EP=300
+    // A full ramp at EP=300 is 76800 clocks, so this is about four of them.
+    const uint32_t total = 300000;
+    // The program rewrites the envelope while it runs, the same on both: a
+    // period lowered below the running count (the count then expires on the
+    // next prescaler tick), a period raised again, and a shape restart. The
+    // odd step numbers land between prescaler ticks.
+    struct Rewrite {
+      uint32_t at;
+      uint8_t reg;
+      uint8_t val;
+    };
+    const Rewrite rewrites[] = {
+        {2001, 11, 200}, {2001, 12, 0},  {9003, 11, 2},
+        {20005, 11, 44}, {20005, 12, 1}, {150007, 13, pr.shape},
+    };
+    size_t next_rewrite = 0;
     uint32_t done = 0;
     uint32_t skipped = 0;
     while (done < total) {
+      while (next_rewrite < std::size(rewrites) &&
+             done >= rewrites[next_rewrite].at) {
+        fast_write(&a, rewrites[next_rewrite].reg, rewrites[next_rewrite].val);
+        fast_write(&b, rewrites[next_rewrite].reg, rewrites[next_rewrite].val);
+        ++next_rewrite;
+      }
       psg_batch_step(&a);
       psg_batch_step(&b);
       ++done;

@@ -55,8 +55,8 @@ struct psg_state {
   // notify_scanned (kon_cpc_ja.cpp).
   uint16_t scanned_rows = 0;
 
-  // Tone generators: a ÷16 prescaler drives three period counters.
-  uint16_t tone_div = 0;       // 0..15
+  // Tone generators: a ÷8 prescaler drives three period counters.
+  uint16_t tone_div = 0;       // 0..7
   uint16_t tone_cnt[3] = {0};  // per-channel period counter
   uint8_t tone_out = 0;        // bit k = channel k square-wave level
 
@@ -321,11 +321,15 @@ void psg_load(void* self, const void* buf) {
   for (uint8_t& l : p->chan_level) l = std::min<uint8_t>(l, 31);
   // A blob saved before beads-12ha counted the envelope prescaler to 256, so
   // env_div can hold up to 255; this build counts it to kEnvPrescale. Reduce
-  // it into range: a phase at or past the prescaler would make
-  // psg_batch_quiet_steps() wrap (kEnvPrescale - env_div) and skip envelope
-  // steps. The phase within one prescaler period is all that is lost, a few
-  // microseconds of envelope timing in one snapshot.
+  // it into range, and the tone and noise prescalers with it (only a damaged
+  // file puts those out of range). A phase at or past its prescaler makes
+  // psg_batch_quiet_steps() wrap (presc - div) when it is asked before the
+  // first step; the machine always steps first, which brings each one back,
+  // so this guards the direct caller. The phase within one prescaler period
+  // is all that is lost, under a quarter of a millisecond, once.
   p->env_div = static_cast<uint16_t>(p->env_div % kEnvPrescale);
+  p->tone_div = static_cast<uint16_t>(p->tone_div % 8);
+  p->noise_div = static_cast<uint16_t>(p->noise_div % 16);
   p->tone_out &= 7;
   p->noise_out = p->noise_out != 0 ? 1 : 0;
   p->noise_lfsr &= 0x1FFFF;                   // 17-bit
