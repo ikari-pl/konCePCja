@@ -30,14 +30,38 @@ die() {
   exit 1
 }
 
-# The names a Mach-O file loads, one per line, without its own id.
+# The names a Mach-O file loads, one per line, without its own id. A file
+# with several architectures prints a "<path> (architecture X):" header per
+# slice: those lines end in a colon and are not names.
 deps_of() {
   local file=$1 own
-  own=$(otool -D "$file" | tail -n +2 | head -1)
-  otool -L "$file" | tail -n +2 | awk '{ print $1 }' |
+  # An executable has no id: grep then finds nothing, which is not an error.
+  own=$(otool -D "$file" | grep -v ':$' | head -1 || true)
+  otool -L "$file" | grep -v ':$' | awk '{ print $1 }' | sort -u |
     while read -r dep; do
       [ "$dep" = "$own" ] || echo "$dep"
     done
+}
+
+# deps_of into the variable `deps`, or stop. Everything loads libSystem, so a
+# file that seems to load nothing means otool failed or is missing, and both
+# modes would then report success over a bundle they never looked at.
+read_deps() {
+  deps=$(deps_of "$1") || die "could not list what $1 loads"
+  [ -n "$deps" ] || die "otool lists nothing for $1"
+}
+
+# install_name_tool, with its "will invalidate the code signature" warning
+# kept quiet (signing comes after) and a real failure reported.
+rewrite() {
+  local out
+  out=$(install_name_tool "$@" 2>&1) || die "install_name_tool $* failed: $out"
+}
+
+# Is library $1 already in the list of bundled ones? An exact match on the
+# name: a dot in it is not a wildcard.
+bundled() {
+  awk -F '\t' -v n="$1" '$1 == n { found = 1 } END { exit !found }' "$sources"
 }
 
 is_system() {
@@ -63,6 +87,7 @@ if [ "$mode" = check ]; then
   bad=0
   for file in "$exe" "$fw"/*.dylib; do
     [ -f "$file" ] || continue
+    read_deps "$file"
     if [ "$file" = "$exe" ]; then
       here=$(dirname "$exe")
     else
@@ -83,7 +108,7 @@ if [ "$mode" = check ]; then
         echo "macos_bundle_libs: $(basename "$file") loads $dep, which is not in the bundle" >&2
         bad=1
       fi
-    done < <(deps_of "$file")
+    done <<<"$deps"
   done
   [ "$bad" = 0 ] || die "the bundle is not self-contained"
   echo "macos_bundle_libs: the bundle loads only its own libraries and macOS's"
@@ -125,11 +150,12 @@ search_dirs=("$@" "$fw")
 # Copy what $1 (which came from directory $2) loads, and rewrite $1's
 # references to the copies. $3 is how $1 refers to the Frameworks directory.
 bundle_deps() {
-  local file=$1 from=$2 prefix=$3 dep src name
+  local file=$1 from=$2 prefix=$3 dep src name deps
+  read_deps "$file"
   while read -r dep; do
     is_system "$dep" && continue
     name=$(basename "$dep")
-    if ! grep -q "^$name	" "$sources"; then
+    if ! bundled "$name"; then
       src=$(resolve "$dep" "$from")
       [ -n "$src" ] || die "$(basename "$file") loads $dep and it cannot be found"
       if ! [ "$src" -ef "$fw/$name" ]; then
@@ -142,9 +168,9 @@ bundle_deps() {
       echo "$name" >>"$workdir/todo"
     fi
     if [ "$dep" != "$prefix/$name" ]; then
-      install_name_tool -change "$dep" "$prefix/$name" "$file" 2>/dev/null
+      rewrite -change "$dep" "$prefix/$name" "$file"
     fi
-  done < <(deps_of "$file")
+  done <<<"$deps"
 }
 
 : >"$workdir/todo"
@@ -156,8 +182,8 @@ while :; do
   [ "$done_count" -lt "$total" ] || break
   done_count=$((done_count + 1))
   name=$(sed -n "${done_count}p" "$workdir/todo")
-  from=$(grep "^$name	" "$sources" | head -1 | cut -f2)
-  install_name_tool -id "@executable_path/../Frameworks/$name" "$fw/$name" 2>/dev/null
+  from=$(awk -F '\t' -v n="$name" '$1 == n { print $2; exit }' "$sources")
+  rewrite -id "@executable_path/../Frameworks/$name" "$fw/$name"
   bundle_deps "$fw/$name" "$from" "@loader_path"
 done
 
