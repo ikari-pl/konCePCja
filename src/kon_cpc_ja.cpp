@@ -3229,7 +3229,10 @@ std::string getConfigurationFilename(bool forWrite) {
       {binPathStr.c_str(),
        "/koncepcja.cfg"},  // koncepcja.cfg next to the binary (Finder launch)
       {DESTDIR, "/etc/koncepcja.cfg"},
-      {binPath.string().c_str(),
+      // binPathStr, not binPath.string().c_str(): that temporary is gone by
+      // the time the list is read, and the bundled app then found no config
+      // and no ROMs (beads-7f0u).
+      {binPathStr.c_str(),
        "/../Resources/koncepcja.cfg"},  // To find the configuration from the
                                         // bundle on MacOS
   };
