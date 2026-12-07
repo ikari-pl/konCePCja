@@ -59,6 +59,13 @@ jobs:
       # (test/integrated/headless_smoke).
       - run: make -j 3 ARCH=macos board_only
       - run: make -j 3 ARCH=macos macos_bundle
+      # The packaged program must start. macos_bundle has already checked that
+      # it loads nothing from outside the bundle (tools/macos_bundle_libs.sh
+      # --check): this runner has Homebrew's libraries, so starting here would
+      # not show a missing one, and v6.6.0 and v6.7.0 shipped that way
+      # (beads-9ejk).
+      - name: Start the packaged program
+        run: release/koncepcja-macos-bundle/konCePCja.app/Contents/MacOS/koncepcja --version
       # The unit suite again with libc++'s debug hardening (beads-p2qa): an
       # index past the end of a vector aborts instead of reading memory. The
       # Linux workflow does the same for libstdc++. Its objects go to
@@ -92,6 +99,10 @@ jobs:
           codesign --force --deep --options runtime \
             -s "Developer ID Application" \
             release/koncepcja-macos-bundle/konCePCja.app
+          # What ships is this signature, so check and start it again.
+          tools/macos_bundle_libs.sh --check release/koncepcja-macos-bundle/konCePCja.app koncepcja
+          codesign --verify --deep --strict release/koncepcja-macos-bundle/konCePCja.app
+          release/koncepcja-macos-bundle/konCePCja.app/Contents/MacOS/koncepcja --version
 
       - name: Create DMG with signed app
         if: github.event_name == 'release'

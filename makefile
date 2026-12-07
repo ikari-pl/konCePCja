@@ -851,19 +851,15 @@ macos_bundle: all
 	cp LICENSE.md NOTICE.md README.md $(BUNDLE_DIR)/Contents/Resources/
 	mkdir -p $(BUNDLE_DIR)/Contents/Resources/docs && cp docs/ipc-protocol.md $(BUNDLE_DIR)/Contents/Resources/docs/
 	mkdir -p $(BUNDLE_DIR)/Contents/Frameworks
-	# Copy shared libs — skip @rpath entries (handled separately below)
-	for lib in $$(otool -L $(BUNDLE_DIR)/Contents/MacOS/$(TARGET) | grep ".dylib" | awk '{ print $$1 }' | grep -v @); do \
-		echo "Copying '$$lib'"; cp "$$lib" $(BUNDLE_DIR)/Contents/Frameworks/; \
-	done || true
-	# Copy SDL3 from vendored install (otool shows @rpath, not the actual path)
-	cp vendor/SDL/install/lib/libSDL3.0.dylib $(BUNDLE_DIR)/Contents/Frameworks/
-	# Rewrite all dylib paths to use @executable_path so the bundle is self-contained
-	for lib in $(BUNDLE_DIR)/Contents/Frameworks/*.dylib; do \
-		libname=$$(basename "$$lib"); \
-		install_name_tool -change "$$(otool -L $(BUNDLE_DIR)/Contents/MacOS/$(TARGET) | grep "$$libname" | awk '{ print $$1 }')" "@executable_path/../Frameworks/$$libname" $(BUNDLE_DIR)/Contents/MacOS/$(TARGET); \
-	done
+	# Bring in every library the executable loads, and every library those
+	# load, and point all of them inside the bundle (beads-9ejk). SDL3 is named
+	# as @rpath/..., so say where it is.
+	tools/macos_bundle_libs.sh $(BUNDLE_DIR) $(TARGET) vendor/SDL/install/lib
 	# Sign the bundle if Developer ID cert is available, otherwise ad-hoc
 	$(call SIGN_MACOS,$(BUNDLE_DIR),--deep)
+	# After signing, so the check sees what ships.
+	tools/macos_bundle_libs.sh --check $(BUNDLE_DIR) $(TARGET)
+	codesign --verify --deep --strict $(BUNDLE_DIR)
 	# Retry hdiutil up to 3 times: it occasionally fails with "Resource Busy"
 	for i in 1 2 3; do hdiutil create -volname konCePCja-$(VERSION) -srcfolder $(BUNDLE_DIR) -ov -format UDZO release/koncepcja-macos-bundle/konCePCja.dmg && break || sleep 5; done
 
