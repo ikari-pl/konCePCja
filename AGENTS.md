@@ -441,11 +441,18 @@ binary_port_enabled=1      # 0 = do not open the port (manifest: `binary: null`)
 `koncepcja --connect <ports.binary of a running core>` builds no machine:
 `koncpc_main()` sets the window up and hands over to
 `koncpc_connect_main_loop()` (`src/connect_mode.{h,cpp}`) before anything
-local is built. `remote::Session` (`src/remote_session.{h,cpp}`) owns the
-KCPC client and the frame ring on one thread of its own; its frames reach the
-window through `host_present_frame()`, `video_ring_publish()` and
-`g_frame_signal`, as the Z80 thread's do. The render thread never waits on
-the socket: it reads `koncpc_connect_status()` copies and posts requests.
+local is built. `remote::Session` (`src/remote_session.{h,cpp}`) has two
+threads: the session thread, the only one that calls the KCPC client (every
+request, the DevTools refresh service, input), and the frame pump, which
+reads the frame ring on `EVT_FRAME` (or its own 100 ms look) and presents,
+and never calls the client or waits for the session thread, so a slow reply
+never stalls the picture (beads-o24c). The ring reader is shared under the
+session's `frame_mutex_` (the session thread opens and closes it, never
+across a request); `g_present_mutex` is taken under it, never the reverse.
+`stop()` joins the session thread, then the pump, then closes the ring.
+Frames reach the window through `host_present_frame()`, `video_ring_publish()`
+and `g_frame_signal`, as the Z80 thread's do. The render thread never waits
+on the socket: it reads `koncpc_connect_status()` copies and posts requests.
 Pacing and reconnect decisions are pure (`src/remote_pacing.h`). Input goes
 through one seam, `input_sink()` (`src/input_sink.h`): a local machine's sink
 is today's `applyKeypress()`/`applyKeypressDirect()`/AutoTypeQueue calls, a
