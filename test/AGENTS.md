@@ -1,0 +1,98 @@
+# test
+
+**Parent context:** `../AGENTS.md`
+**Generated:** 2026-12-08 · **Updated:** 2026-12-08
+
+## Purpose
+The unit tests of konCePCja, written with GoogleTest (gtest, Google's C++ test
+framework). Every `.cpp` under `test/` (this directory and all subdirectories)
+is compiled into one binary, `test_runner`, which links the emulator's own
+object files. `test/main.cpp` holds the only `main()`. The end-to-end tests,
+which start the real emulator, live in `integrated/`; the chip-level tests of
+the sub-cycle board live in `hw/`.
+
+## Key Files
+| File | Description |
+|------|-------------|
+| `main.cpp` | The only `main()`: `InitGoogleTest` then `RUN_ALL_TESTS`. |
+| `*_test.cpp` | Newer tests, named after the unit they cover (`frame_pacer_test.cpp`, `kcpc_server_test.cpp`, `remote_session_test.cpp`, ...). |
+| `<name>.cpp` (no `_test`) | Older tests that mirror a source file name (`zip.cpp`, `symfile.cpp`, `disk.cpp`, `z80_assembler.cpp`, `ipc_server.cpp`, ...). Both naming styles are in use; either is picked up. |
+| `kcpc_*_test.cpp`, `kcpc_fake_machine.h`, `kcpc_test_wire.h` | KCPC binary protocol: codec, gate, events, server, client, input. `kcpc_fake_machine.h` is the fake machine the server and client tests both run against; `kcpc_test_wire.h` holds the socket loops they share. |
+| `devtools_render_test.cpp`, `pause_hub_render_test.cpp`, `headless_imgui.h` | Render tests for DevTools windows. `headless_imgui.h` starts a Dear ImGui context with no window or backend. |
+| `host_present_test.cpp`, `host_present_goldens.inc` | Hash-checked output of the host presentation path; the `.inc` file holds the expected hashes. |
+| `frame_pacer_test.cpp`, `host_pacing_thread_test.cpp`, `remote_pacing_test.cpp` | The 50 Hz pacing decisions (own clock, no real sleeping, except the OS thread-wake measurement in `host_pacing_thread_test.cpp`). |
+| `stuck_z80_thread.h`, `test_bridge_rom.h` | Fixtures: a Z80 thread that never ends its frame, and a board brought up on a synthetic 32 KB ROM. |
+| `flux_encode_util.h`, `file_size_limit.h`, `timing_data.h` | Header-only helpers: synthetic disc builders, a scoped file-size limit for disk-full cases, Z80 timing tables. |
+| `version_source_test.cpp`, `licence_files_test.cpp` | Guard tests on repository files (version manifest, licence text), not on emulation. |
+
+## Subdirectories
+| Directory | Purpose |
+|-----------|---------|
+| `cartridge/` | Cartridge (`.cpr`) fixture files (see `cartridge/AGENTS.md`). |
+| `hw/` | Chip and board tests of the sub-cycle core, plus their corpora (see `hw/AGENTS.md`). |
+| `integrated/` | End-to-end suites that start the emulator (see `integrated/AGENTS.md`). |
+| `symfile/` | `example.sym` and `expected.sym`, read by `symfile.cpp`. |
+| `zip/` | `test1.zip`, read by `zip.cpp`, `fileutils.cpp` and `slothandler.cpp`. |
+
+## For AI Agents
+### Working In This Directory
+- Tests open fixtures by paths relative to the repository root
+  (`test/zip/test1.zip`, `test/cartridge/dummy.cpr`, `rom/cpc6128.rom`). Run
+  `test_runner` from the repository root, never from `test/`.
+- No registration step: the Makefile finds tests with
+  `find test -name \*.cpp` and CMake uses `file(GLOB_RECURSE ... test/*.cpp)`
+  (`CONFIGURE_DEPENDS`). A new `.cpp` anywhere under `test/` is built. Do not
+  add a second `main()`.
+- Tests reach emulator globals with `extern` declarations (`extern t_CPC CPC;`),
+  never by redefining them.
+- Logic that is hard to test inside a UI or socket file is split out into a
+  `*_testable.h` header in `src/`; test that header.
+- The `HostPresent*` hashes in `host_present_goldens.inc` change only when the
+  picture is meant to change. To regenerate, as written in
+  `host_present_test.cpp`:
+  `KONCPC_REGEN_GOLDENS=1 ./test_runner --gtest_filter='HostPresent*' | grep '^GOLDEN' | sed 's/^GOLDEN //' > test/host_present_goldens.inc`
+- Code is formatted with clang-format `-style=Google`; `make clang-format`
+  checks `TEST_SOURCES` and `TEST_HEADERS` too.
+
+### Testing Requirements
+- Build and run, from the root (commands from the Makefile and root
+  `AGENTS.md`):
+  - `make -j$(sysctl -n hw.ncpu) ARCH=macos koncepcja test_runner`
+  - `make unit_test` (runs `./test_runner --gtest_shuffle`; on Windows it
+    first runs `distrib` and works in the archive directory).
+  - One suite: `./test_runner --gtest_filter='Foo*'`.
+- `--gtest_shuffle` is on: tests must not depend on order. A helper that
+  leaves the machine paused or a global changed leaks into the next test
+  (`stuck_z80_thread.h` exists to put the machine back running).
+- Container indexing changes: also run `make -j$(nproc) HARDEN=1 unit_test`.
+- Do not run two `test_runner` processes at once: they race on the M4 HTTP
+  port and `M4HttpTest` fails for no code reason.
+- Windows/MinGW builds have no `/tmp`: use
+  `std::filesystem::temp_directory_path()`.
+
+### Common Patterns
+- Tests that need the firmware skip rather than fail when it is missing
+  (`GTEST_SKIP() << "rom/cpc6128.rom not found (run from project root)"`).
+- Time-dependent code is tested with an injected clock or resolver so nothing
+  sleeps (`frame_pacer_test.cpp`, `bounded_deadline_test.cpp`).
+- A render test must assert `TotalVtxCount`: a collapsed ImGui window draws
+  nothing and does not crash, so "no crash" proves nothing
+  (`headless_imgui.h`).
+- A test file opens with a comment saying why it exists and, for regressions,
+  the beads issue id (`beads-xxxx`); keep that when adding tests.
+
+## Dependencies
+### Internal
+- Compiles against `src/` headers and links the `src/` objects; `hw/` tests
+  link `src/hw/` and `src/subcycle/`.
+- `KONCPC_SOURCE_DIR` is defined for the test build (Makefile `TEST_CFLAGS`,
+  CMake) so `version_source_test.cpp` and `licence_files_test.cpp` find the
+  repository files from any working directory.
+
+### External
+- GoogleTest and GoogleMock from the `googletest/` checkout (the Makefile
+  clones it if absent); Dear ImGui and SDL3 headers for the UI tests.
+
+## Manual Notes
+
+Notes under this heading are written by humans and preserved on regeneration.

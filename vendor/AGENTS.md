@@ -1,0 +1,48 @@
+# vendor
+
+**Parent context:** `../AGENTS.md`
+**Generated:** 2026-12-08 · **Updated:** 2026-12-08
+
+## Purpose
+Third-party libraries kept verbatim with their upstream provenance, so they count as declared dependencies and not as code the project still has to replace. `README.md` here holds the full table (upstream URL, licence, reason) and the doctrine.
+
+## Key Files
+| File | Description |
+|------|-------------|
+| `README.md` | Table of every vendored component, what does not belong here (the removed IPF decoder library; `src/argparse.*` is project code, not a library), and the conventions below. |
+
+## Subdirectories
+| Directory | Purpose |
+|-----------|---------|
+| `SDL/` | SDL3 (zlib licence): windowing, input, audio, GPU. A **git submodule** (`.gitmodules`, url `https://github.com/libsdl-org/SDL.git`), not vendored source. It is built separately into `vendor/SDL/build` and installed into `vendor/SDL/install` (`pkg-config` files under `install/lib/pkgconfig`), and the build links that private copy. |
+| `sdl-patches/` | Patches applied on top of the SDL submodule. Today one: `0001-cocoa-reconcile-mouse-buttons.patch` (macOS Cocoa backend: `Cocoa_ReconcileMouseButtons()` called from `Cocoa_PumpEvents`). |
+| `imgui/` | Dear ImGui (MIT), version string `1.92.6 WIP`, with the SDL3 / OpenGL3 / SDL renderer / SDL GPU backends. |
+| `ImGuiColorTextEdit/` | Text editor widget (MIT), santaclose fork of BalazsJako's; konCePCja adds a `Z80Assembly()` language definition in `LanguageDefinitions.cpp`. Used by the DevTools assembler editor. |
+| `msf_gif/` | `msf_gif.h`, single-header GIF encoder (MIT or Unlicense) for the session GIF recorder (`src/gif_recorder.cpp`). |
+| `portable-file-dialogs/` | `portable-file-dialogs.h`, native file open/save dialogs (WTFPL). |
+
+## For AI Agents
+### Working In This Directory
+- Vendored files keep their original logic. Only a short attribution/SPDX header may be added where a file lacks one. Do not reformat or fix style here. They are kept out of clang-format and clang-tidy because they live outside `src/` (the `makefile`'s `VENDORED_EXCLUDE` covers the few exceptions in `src/`).
+- Consumers include them with stable names (`#include "msf_gif.h"`, `#include "TextEditor.h"`) because the vendor subdirectory is on the include path (`-isystem` in the `makefile`, `target_include_directories` in `CMakeLists.txt`). Add a new library the same way, and add a row to `vendor/README.md`.
+- SDL patches: add a numbered `.patch` file to `vendor/sdl-patches/`. Both CI setup actions (`.github/actions/linux-setup`, `macos-setup`) apply every `*.patch` there with `git -C vendor/SDL apply` and key the SDL cache on the patch files, and the SDL cache also keys on SDL sources, so a patch change rebuilds SDL. Edits made directly inside `vendor/SDL/src/` need a rebuild: `cd vendor/SDL/build && make -j$(sysctl -n hw.ncpu)` then `cmake --install . --prefix ../install` (macOS). A patch that exists only in a working tree is lost on a fresh checkout.
+- Updating a vendored library: the repository has no script or document for updating Dear ImGui, ImGuiColorTextEdit, msf_gif or portable-file-dialogs; they were relocated from the old `src/` layout in one pass. For SDL, `scripts/update-sdl.sh` exists but refers to a patch path that is not in the tree (see `scripts/AGENTS.md`), so do not rely on it unchecked.
+- The `debian/rules` build builds SDL from this submodule and does not apply `sdl-patches/` (they touch only the Cocoa backend).
+- Licences of vendored code must stay recorded in `NOTICE.md` (the project's provenance file) and `vendor/README.md`.
+
+### Testing Requirements
+There are no tests of the libraries themselves. A change here is covered by building and running `make unit_test` and `make e2e_test` (and the CMake build for Windows in CI). After changing an SDL patch, rebuild SDL and run on macOS with the mouse in floating DevTools windows, since that is what the patch fixes.
+
+### Common Patterns
+The worktree you are in may show `vendor/SDL/include` and `vendor/SDL/install` as symlinks to the main checkout; that is a local convenience for git worktrees, not part of the repository.
+
+## Dependencies
+### Internal
+`makefile`, `CMakeLists.txt`, `src/imgui_ui*.cpp`, `src/devtools_ui.cpp`, `src/gif_recorder.cpp`, `src/kon_cpc_ja.cpp`, `scripts/build-sdl.sh`, `NOTICE.md`.
+
+### External
+Upstream projects listed in `vendor/README.md`.
+
+## Manual Notes
+
+Notes under this heading are written by humans and preserved on regeneration.
