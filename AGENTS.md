@@ -32,6 +32,33 @@ src/
 └── z80_view.cpp       # host-side Z80 view + the firmware/BDOS output hooks
 ```
 
+## Directory Guides
+
+Each directory below has its own `AGENTS.md` with what is specific to it: its
+files, the invariants written in its code, and which tests cover it. Read the
+one for the directory you are about to change. Most tools load only this root
+file on their own, so open the nested one yourself. A nested file starts with
+a `**Parent context:**` line that points one level up, ending here.
+
+| Directory | Guide covers |
+|-----------|--------------|
+| `src/` | Host side, grouped by role; nested guides for `hw/`, `subcycle/`, `kcpc/`, `compat/`, `scalers/`, `shaders/` |
+| `test/` | Unit tests; nested guides for `hw/`, `hw/sst/`, `cartridge/`, `integrated/`, `integrated/kcpc/` |
+| `test_tapes/` | Tape fixtures |
+| `docs/` | Developer documentation; nested guides for `hardware/`, `protocol/`, `plans/`, `state-representations/` |
+| `doc/` | Man page and DevTools screenshots |
+| `manual/` | The user manual (Typst); nested guides for `chapters/`, `tools/` |
+| `.github/` | CI; nested guide for `workflows/` |
+| `scripts/`, `tools/` | Build, packaging and helper scripts |
+| `debian/`, `resources/`, `rom/` | Packaging, bundled assets, ROM images |
+| `sim/` | The standalone hardware simulator |
+| `vendor/` | Third-party code and the SDL patches |
+| `todos/` | Old review records (work is tracked in `bd`, not here) |
+
+When you add, rename or remove a file that a guide names, update that guide in
+the same change. Everything under a guide's `## Manual Notes` heading is
+written by people and is kept when the guides are regenerated.
+
 ## Emulated Devices
 
 ### Core Hardware

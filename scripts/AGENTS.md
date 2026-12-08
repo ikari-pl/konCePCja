@@ -1,0 +1,50 @@
+# scripts
+
+**Parent context:** `../AGENTS.md`
+**Generated:** 2026-12-08 · **Updated:** 2026-12-08
+
+## Purpose
+Small build, packaging and data helper scripts that a developer or a packaging job runs by hand or from the `makefile`. Lint and release-signing helpers live in `tools/`, not here.
+
+## Key Files
+| File | Description |
+|------|-------------|
+| `build-macos.sh` | `make -j<ncpu> ARCH=macos "$@"`. The preferred macOS build entry point (root `AGENTS.md`). |
+| `build-win64.bat` | Builds `koncepcja.exe` with MSYS2 MINGW64 (`make ARCH=win64`). Set `MSYS2_ROOT` if MSYS2 is not in `C:\msys64`; an optional argument is a make target such as `distrib`. |
+| `build-sdl.sh` | Configures and builds `vendor/SDL` with CMake into `vendor/SDL/build` (shared and static, tests off, Release). |
+| `apply-sdl-patches.sh`, `update-sdl.sh` | Apply a patch file / move the SDL submodule to the newest `release-*` tag. See the warning below. |
+| `compile_shaders.sh` | Developer tool, not run by CI: compiles `src/shaders/` sources into SPIR-V / DXBC blobs under `src/shaders/blobs`. |
+| `blob_to_header.py` | Rewrites `src/shaders/{blit,crt}_{dxbc,spirv}_blobs.h` from the compiled blobs; run after `compile_shaders.sh`. Also run by `.github/workflows/shader-blobs.yml`. |
+| `fetch-z80-sst.sh` | Downloads SingleStepTests Z80 JSON into `test/hw/sst/` (trimmed slice, default 100 cases per opcode). Needs `curl` and `jq`. |
+| `dsk_add_file.py` | `dsk_add_file.py <disk.dsk> <host_file> <CPM_NAME.EXT>`: adds a file to an Extended DSK in CPC Data format (sectors `$C1`-`$C9`, 1K blocks). |
+| `appimage/build-appimage.sh` | Builds `release/linux-packages/konCePCja-<version>-<arch>.AppImage`. Run through `make appimage`, which sets `VERSION`. |
+| `appimage/AppRun` | Entry point inside the AppImage; passes `-O system.resources_path=...` and `-O rom.rom_path=...` so nothing is written back into the user's config. |
+
+## Subdirectories
+| Directory | Purpose |
+|-----------|---------|
+| `appimage/` | AppImage build script and its `AppRun` (listed above; no separate `AGENTS.md`) |
+
+## For AI Agents
+### Working In This Directory
+- **`apply-sdl-patches.sh` and `update-sdl.sh` are out of step with the tree.** Both look for `vendor/SDL/patches/koncepcja-menu.patch`, a file that does not exist. The patches CI and releases use are `vendor/sdl-patches/*.patch`, applied with `git -C vendor/SDL apply` by the two setup actions in `.github/actions/`. Do not assume these two scripts apply the current patches; check the setup actions first.
+- `build-appimage.sh` must be built on the oldest supported distribution (the glibc symbols the binary asks for come from the build machine). It pins its tools by version and SHA-256 and runs them with `APPIMAGE_EXTRACT_AND_RUN=1`, so no FUSE is needed. Tools go to `$APPIMAGE_TOOLS_DIR` (default `release/appimage/tools`).
+- The Z80 SST fixture slice is committed so CI has a permanent oracle; only rerun `fetch-z80-sst.sh` to widen it.
+- Shaders: the Metal backend ships MSL source in the header, so only SPIR-V and DXBC are compiled.
+
+### Testing Requirements
+No unit tests cover these scripts. The AppImage and Linux packages are exercised by `test/integrated/linux_package_smoke.sh` through `.github/workflows/linux-packages.yml`.
+
+### Common Patterns
+Scripts start with `set -euo pipefail` (bash) and locate the repository root from their own path (`ROOT=$(cd "$(dirname "$0")/.." && pwd)`), so they work from any directory.
+
+## Dependencies
+### Internal
+`makefile` (`appimage`, `deb_pkg`), `vendor/SDL`, `src/shaders/`, `test/hw/sst/`, `.github/workflows/shader-blobs.yml`.
+
+### External
+CMake (`build-sdl.sh`), `glslangValidator` and `dxc` or `fxc` (`compile_shaders.sh`), `curl` and `jq` (`fetch-z80-sst.sh`), Python 3 (the `.py` files), MSYS2 (`build-win64.bat`).
+
+## Manual Notes
+
+Notes under this heading are written by humans and preserved on regeneration.
