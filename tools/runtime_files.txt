@@ -1,0 +1,30 @@
+# The files a packaged konCePCja reads at run time, relative to the directory
+# its configuration points at (resources_path, rom_path). One path per line;
+# "macos: " in front marks a file only the macOS packages carry.
+#
+# tools/stage_runtime_files.sh copies exactly these into every package (the
+# MSVC zip reads this file itself, in msvc.yml), and the package smoke tests
+# fail on a package that carries anything else under resources/ or rom/.
+# A file the program starts to read goes here, or no package will have it.
+resources/keymaps/keymap_de_linux.map
+resources/keymaps/keymap_de_win.map
+resources/keymaps/keymap_es_linux.map
+resources/keymaps/keymap_es_win.map
+resources/keymaps/keymap_fr_linux.map
+resources/keymaps/keymap_fr_win.map
+resources/keymaps/keymap_positional.map
+resources/keymaps/keymap_uk_linux.map
+resources/keymaps/keymap_uk_win.map
+resources/keymaps/keymap_us.map
+# Window icon; on macOS also the CRT overlay of the live Dock icon.
+resources/koncepcja-icon.png
+# The Dock icon until the first frame.
+macos: resources/koncepcja-logo.png
+rom/MF2.rom
+rom/ROM-LICENSE.txt
+rom/amsdos.rom
+rom/cpc464.rom
+rom/cpc6128.rom
+rom/cpc664.rom
+rom/serial.rom
+rom/system.cpr

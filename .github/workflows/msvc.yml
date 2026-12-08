@@ -199,20 +199,19 @@ jobs:
           Write-Host "C++ runtime from $($crtDir.FullName)"
           Get-ChildItem -Path $crtDir.FullName -Filter *.dll | Copy-Item -Destination $stage
 
-          # ROM files are required to boot — without them emulator_init() aborts.
-          if (Test-Path rom) {
-            Copy-Item -Recurse rom "$stage/rom"
+          # The files tools/runtime_files.txt lists, the ones the program
+          # reads at run time, and nothing else (what
+          # tools/stage_runtime_files.sh does for the other packages).
+          # resources/ and rom/ also hold the Linux menu entries, the macOS
+          # bundle files, the .rc/.ico already built into the exe and notes
+          # for people working on the tree (beads-pfwk). Without the ROMs
+          # emulator_init() aborts.
+          foreach ($line in Get-Content tools/runtime_files.txt) {
+            if ($line -eq '' -or $line.StartsWith('#') -or $line.StartsWith('macos: ')) { continue }
+            $target = Join-Path $stage $line
+            New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+            Copy-Item $line $target
           }
-          # Only what this build reads from resources/ at run time: the host
-          # keymaps (Settings lists every *.map it finds, so the Linux ones
-          # stay out) and the window icon. The directory also holds the Linux
-          # menu entries, the macOS bundle files, the .rc/.ico already built
-          # into the exe and reference material nothing loads (beads-pfwk).
-          New-Item -ItemType Directory -Force -Path "$stage/resources" | Out-Null
-          Get-ChildItem resources -Filter '*.map' |
-            Where-Object { $_.Name -notlike '*_linux.map' } |
-            Copy-Item -Destination "$stage/resources"
-          Copy-Item resources/koncepcja-icon.png "$stage/resources"
           if (Test-Path licenses) {
             Copy-Item -Recurse licenses "$stage/licenses"
           }
@@ -297,18 +296,8 @@ jobs:
               exit 1
             }
           }
-          foreach ($res in 'keymap_us.map', 'koncepcja-icon.png') {
-            if (-not (Test-Path (Join-Path $dest "resources/$res"))) {
-              Write-Error "the zip does not carry resources/$res"
-              exit 1
-            }
-          }
-          $extra = Get-ChildItem (Join-Path $dest 'resources') -Recurse -File |
-            Where-Object { ($_.Name -notlike '*.map' -and $_.Name -ne 'koncepcja-icon.png') -or $_.Name -like '*_linux.map' }
-          if ($extra) {
-            Write-Error "the zip carries files this build never reads: $($extra.Name -join ', ')"
-            exit 1
-          }
+          python test/integrated/package_contents.py $dest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python test/integrated/package_smoke.py "$dest/koncepcja.exe" $version $dest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # What windows-publish asks for: this architecture's zip started.

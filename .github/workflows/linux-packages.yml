@@ -22,6 +22,8 @@ on:
       - 'debian/**'
       - 'scripts/appimage/**'
       - 'test/integrated/linux_package_smoke.sh'
+      - 'tools/stage_runtime_files.sh'
+      - 'tools/runtime_files.txt'
       - '.github/workflows/linux-packages.yml'
       - 'makefile'
       - '.release-please-manifest.json'

@@ -657,7 +657,8 @@ void InputMapper::init() {
   CPCkeysFromSDLkeysym.clear();
   SDLkeysFromChars.clear();
 
-  std::string const layout_file = CPC->resources_path + "/" + CPC->kbd_layout;
+  std::string const layout_file =
+      keymap_dir(CPC->resources_path) + "/" + CPC->kbd_layout;
   load_layout(layout_file);
 
   for (const auto& [caprice_key, pc_key] : SDLkeysymFromCPCkeys) {
@@ -675,12 +676,18 @@ void InputMapper::init() {
   }
 }
 
+std::string InputMapper::keymap_dir(const std::string& resources_path) {
+  std::string dir = resources_path + "/keymaps";
+  std::error_code ec;
+  return std::filesystem::is_directory(dir, ec) ? dir : resources_path;
+}
+
 std::vector<std::string> InputMapper::host_layout_files(
     const std::string& resources_path) {
   std::vector<std::string> files;
   std::error_code ec;
   for (const auto& entry :
-       std::filesystem::directory_iterator(resources_path, ec)) {
+       std::filesystem::directory_iterator(keymap_dir(resources_path), ec)) {
     if (!entry.is_regular_file(ec)) continue;
     if (entry.path().extension() != ".map") continue;
     files.push_back(entry.path().filename().string());

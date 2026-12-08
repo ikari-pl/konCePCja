@@ -16,6 +16,7 @@
 set -euo pipefail
 
 pkg=$(readlink -f "$1")
+here=$(cd "$(dirname "$0")" && pwd)
 version=$2
 expected_cfg=""
 
@@ -42,6 +43,20 @@ esac
 # ships the vendored SDL3 privately and must not depend on a libjpeg package
 # (the soname differs between Debian and Ubuntu; the binary links libjpeg
 # statically). The AppImage bundles SDL3 and libcom_err (needed on Debian 13).
+# What package_contents.py checks for the macOS and Windows packages, in
+# shell: these images have no Python, and nothing is installed before the
+# package under test. resources/ and rom/ must hold the files
+# tools/runtime_files.txt lists and no others (beads-pfwk).
+check_runtime_files() {
+  local root=$1 want have
+  want=$(grep -v -e '^#' -e '^$' -e '^macos: ' "$here/../../tools/runtime_files.txt" | LC_ALL=C sort)
+  have=$(cd "$root" && find resources rom -type f | LC_ALL=C sort)
+  if [ "$want" != "$have" ]; then
+    diff <(echo "$want") <(echo "$have") >&2 || true
+    fail "$root does not hold the files tools/runtime_files.txt lists ('<' missing, '>' not listed)"
+  fi
+}
+
 check_contents() {
   case "$pkg" in
     *.deb)
@@ -54,6 +69,11 @@ check_contents() {
       if grep -q libjpeg <<<"$(dpkg-deb -f "$pkg" Depends)"; then
         fail "the .deb depends on a libjpeg package (soname differs between Debian and Ubuntu)"
       fi
+      local d
+      d=$(mktemp -d)
+      dpkg-deb -x "$pkg" "$d" || fail "could not unpack the .deb"
+      check_runtime_files "$d/usr/share/koncepcja"
+      rm -rf "$d"
       ;;
     *.AppImage)
       local d
@@ -64,6 +84,7 @@ check_contents() {
         fail "the AppImage does not bundle libSDL3"
       test -f "$d/squashfs-root/usr/lib/libcom_err.so.2" ||
         fail "the AppImage does not bundle libcom_err.so.2 (needed on Debian 13)"
+      check_runtime_files "$d/squashfs-root/usr/share/koncepcja"
       rm -rf "$d"
       ;;
   esac
