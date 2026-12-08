@@ -9,7 +9,7 @@ https://github.com/ikari-pl/konCePCja
 
 ![Linux](https://github.com/ikari-pl/konCePCja/actions/workflows/linux.yml/badge.svg) ![Windows](https://github.com/ikari-pl/konCePCja/actions/workflows/msvc.yml/badge.svg) ![macOS](https://github.com/ikari-pl/konCePCja/actions/workflows/macos.yml/badge.svg)
 
-<img width="100%" alt="konCePCja running with its DevTools windows open" src="https://github.com/user-attachments/assets/4dae1a65-ce2a-4e93-bc7d-3bbe98909355" />
+<img width="100%" alt="konCePCja running the Batman Forever demo, with the DevTools docked around the CPC screen: registers, disassembly and breakpoints" src="doc/screenshots/main_window_devtools.png" />
 
 ## What is it?
 
