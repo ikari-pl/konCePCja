@@ -153,24 +153,11 @@ cd vendor/SDL && cmake -B build -G "MSYS Makefiles" -DCMAKE_BUILD_TYPE=Release -
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig make ARCH=win32 -j4
 ```
 
-# IPF disk image support
+# IPF and other flux disk images
 
-To use [IPF](http://softpres.org/glossary:ipf) disk images, you need the CAPS/IPF library.
-
-### Linux/macOS
-
-```
-tar -xvzf ipflib42_linux-x86_64.tar.gz
-cd x86_64-linux-gnu-capsimage/
-sudo cp libcapsimage.so.4.2 /usr/lib
-sudo ln -s /usr/lib/libcapsimage.so.4.2 /usr/lib/libcapsimage.so.4
-sudo ln -s /usr/lib/libcapsimage.so.4.2 /usr/lib/libcapsimage.so
-sudo cp -r include/caps /usr/include
-```
-
-### Windows
-
-The IPF DLL is included in the Windows release packages.
+Nothing extra to install. konCePCja reads [IPF](http://softpres.org/glossary:ipf),
+SCP, HFE, KryoFlux STREAM and A2R images with decoders of its own; the
+CAPS/IPF library that older versions needed is no longer used.
 
 # Using the emulator
 
