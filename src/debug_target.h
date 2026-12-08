@@ -2,7 +2,8 @@
 
 // IDebugTarget: what the core DevTools windows (Registers, Disassembly,
 // Memory Hex, Stack) and the step controls read and change (beads-3sp.6,
-// phase 5 of beads-cv2).
+// phase 5 of beads-cv2), and the Breakpoints and Symbols windows
+// (beads-3sp.7).
 //
 // Two implementations:
 //   - the local target (debug_target_local.cpp) is the machine in this
@@ -19,7 +20,10 @@
 // DevTools), unless it says otherwise.
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "types.h"
@@ -38,6 +42,24 @@ inline constexpr int kViewCount = 2;
 // PC- or SP-anchored range against the registers it fetched with it, so a
 // window following PC sees the bytes at the PC of the same refresh.
 enum class Anchor : std::uint8_t { kAbsolute, kPc, kSp };
+
+// One of the three breakpoint lists (KCPC BP_* `kind` 0, 1, 2).
+enum class BpList : std::uint8_t { kExec = 0, kWatch = 1, kIo = 2 };
+
+// An edit a window sent (beads-3sp.7): 0 when it is done already (the local
+// machine), else a ticket edit_outcome() follows until the machine answered.
+using EditTicket = std::uint64_t;
+enum class EditOutcome : std::uint8_t { kPending, kDone, kRefused };
+
+// Whether `path` has a ".." component: the Symbols window's Load and Save,
+// and the frontend's text IPC (`remote dbg sym load|save`), refuse it before
+// anything else touches the path.
+inline bool path_has_traversal(const std::string& path) {
+  for (const auto& part : std::filesystem::path(path)) {
+    if (part == "..") return true;
+  }
+  return false;
+}
 
 // A range a window shows this frame (visible rows only).
 struct Interest {
@@ -69,7 +91,8 @@ class IDebugTarget {
   virtual bool has_trace() const = 0;
   // A cache refreshed on a schedule: the windows show a "Live" toggle.
   virtual bool has_live_refresh() const = 0;
-  // Breakpoints can be added and removed (the Disassembly gutter).
+  // Breakpoints can be added and removed (the Disassembly gutter); a remote
+  // target also needs can_control().
   virtual bool can_edit_breakpoints() const = 0;
   // read() may not have a byte yet (known() can be false): the windows
   // show "--" / "..." instead of a value.
@@ -125,7 +148,21 @@ class IDebugTarget {
   virtual DisassembledLine disassemble(dword addr, DisassembledCode& code,
                                        std::vector<dword>& entry_points) = 0;
 
-  // -- breakpoints ------------------------------------------------------
+  // -- breakpoints (beads-3sp.7) ----------------------------------------
+  // The execution breakpoints, watchpoints and I/O breakpoints the
+  // Breakpoints window lists, the Disassembly gutter marks and the Memory
+  // Hex tints. An edit needs can_control(); a remote target sends it to the
+  // core, and a refusal reaches the user as a note (poll_step_outcome()).
+  //
+  // Names. The local lists keep every entry added, several at one address
+  // included, and delete a watchpoint or I/O breakpoint by its row. A
+  // remote core (KCPC BP_*) names an entry by kind and address (an I/O one
+  // by port and mask): an add replaces every entry of that name, and a
+  // delete removes every entry of that name. So the remote target's note
+  // says what an add replaced (its copy is current and shows one), that it
+  // may have replaced one (the copy is not current), or nothing; and a
+  // delete of a row says when it removed more than that row.
+  //
   // Moves when the lists change; the windows re-copy them only then.
   virtual std::uint64_t breakpoint_generation() const = 0;
   virtual void breakpoint_snapshots(
@@ -134,6 +171,58 @@ class IDebugTarget {
       std::vector<IOBreakpointSnapshot>& iobps) = 0;
   virtual void add_breakpoint(word addr) = 0;
   virtual void del_breakpoint(word addr) = 0;
+  // A breakpoint with a condition (the text IPC's expression syntax; empty:
+  // always) and a pass count (0: every hit). False, with `error` (the
+  // message for the user), when it is refused before it is sent (local: the
+  // condition does not parse). Else `ticket` follows it (edit_outcome()).
+  virtual bool add_breakpoint_cond(word addr, const std::string& condition,
+                                   int pass, std::string& error,
+                                   EditTicket& ticket) = 0;
+  // As add_breakpoint_cond(), without a condition.
+  virtual bool add_watchpoint(word addr, word len, WatchpointType type,
+                              std::string& error, EditTicket& ticket) = 0;
+  // `index` is the entry's place in breakpoint_snapshots()' list, `entry`
+  // the entry itself (a remote core names an entry by kind and address).
+  virtual void del_watchpoint(int index, const WatchpointSnapshot& entry) = 0;
+  virtual bool add_io_breakpoint(word port, word mask, IOBreakpointDir dir,
+                                 std::string& error, EditTicket& ticket) = 0;
+  virtual void del_io_breakpoint(int index,
+                                 const IOBreakpointSnapshot& entry) = 0;
+  virtual void clear_breakpoints(BpList list) = 0;
+  // Why the lists shown are not (or no longer) the machine's: not read yet,
+  // the last read failed (and why), not connected. Null when they are.
+  virtual const char* breakpoints_status() const { return nullptr; }
+  // How an edit with this ticket ended: kPending until the machine answered,
+  // then kDone or kRefused, once (the outcome is let go of when read). Only
+  // for tickets the add methods above hand out. Local: always done.
+  virtual EditOutcome edit_outcome(EditTicket ticket) const {
+    (void)ticket;
+    return EditOutcome::kDone;
+  }
+
+  // -- symbols (beads-3sp.7) --------------------------------------------
+  // The symbol table the Symbols window lists and the Disassembly, Stack
+  // and Breakpoints windows label addresses with. Edits as above.
+  //
+  // Moves when the table changes.
+  virtual std::uint64_t symbol_generation() const = 0;
+  // The name at `addr`, or "".
+  virtual std::string symbol_at(word addr) const = 0;
+  // The address `name` stands for: false when there is none.
+  virtual bool symbol_address(const std::string& name, word& addr) const = 0;
+  // Every symbol whose name contains `filter`, in address order.
+  virtual std::vector<std::pair<word, std::string>> symbols(
+      const std::string& filter) const = 0;
+  virtual EditTicket add_symbol(word addr, const std::string& name) = 0;
+  virtual void del_symbol(const std::string& name) = 0;
+  // Adds the symbols of a .sym file (a remote core reads the file: a path
+  // on this machine, which is the core's, loopback only).
+  virtual void load_symbols(const std::string& path) = 0;
+  // Writes the table to a .sym file on this machine: false when it could
+  // not be written.
+  virtual bool save_symbols(const std::string& path) = 0;
+  // As breakpoints_status(), for the symbol table.
+  virtual const char* symbols_status() const { return nullptr; }
 
   // -- run control ------------------------------------------------------
   // The announced run state: stopped (paused, at a breakpoint, stepped).

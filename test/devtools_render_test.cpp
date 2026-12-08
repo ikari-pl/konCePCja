@@ -1063,6 +1063,9 @@ TEST_F(DevToolsRenderTest, CoreWindowsDrawWhatTheyDrewBeforeTheSeam) {
       {"disassembly", 1252},
       {"memory_hex", 4156},
       {"stack", 960},
+      // Measured on master before beads-3sp.7 moved them onto the target.
+      {"breakpoints", 1054},
+      {"symbols", 580},
   };
   for (const Case& c : cases) {
     DevToolsUI dt;

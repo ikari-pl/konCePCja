@@ -25,7 +25,6 @@
 #include "disk_format.h"
 #include "disk_sector_editor.h"
 #include "drive_sounds.h"
-#include "expr_parser.h"
 #include "gfx_finder.h"
 #include "hw_views.h"
 #include "imgui.h"
@@ -39,6 +38,7 @@
 #include "subcycle_bridge.h"
 #include "symfile.h"
 #include "trace.h"
+#include "user_export_dir.h"
 #include "wav_recorder.h"
 #include "ym_recorder.h"
 #include "z80_assembler.h"
@@ -47,7 +47,6 @@
 #include "z80_view.h"
 
 extern SDL_Window* mainSDLWindow;
-extern t_CPC CPC;
 extern t_z80regs z80;
 extern byte* pbRAM;
 extern t_drive driveA;
@@ -60,10 +59,30 @@ extern t_PSG PSG;
 // Reject paths containing ".." to prevent path traversal
 namespace {
 bool has_path_traversal(const char* path) {
-  for (const auto& comp : std::filesystem::path(path)) {
-    if (comp == "..") return true;
+  return dbg::path_has_traversal(path);
+}
+
+// A form's add the target answers later (a remote core): true once it was
+// taken, so the form clears its fields; false while it waits, and after a
+// refusal (the text stays to correct). Locally the ticket is always 0.
+bool form_add_taken(dbg::IDebugTarget& t, dbg::EditTicket& ticket) {
+  if (ticket == 0) return false;
+  dbg::EditOutcome const outcome = t.edit_outcome(ticket);
+  if (outcome == dbg::EditOutcome::kPending) return false;
+  ticket = 0;
+  return outcome == dbg::EditOutcome::kDone;
+}
+
+// The line a window that lists a target's breakpoints or symbols draws when
+// the list shown is not the machine's (not read yet, a failed read, no
+// connection): `status` is the target's, null when the list is.
+void render_list_status(const char* status) {
+  if (status == nullptr) return;
+  if (std::strncmp(status, "STALE", 5) == 0) {
+    ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "%s", status);
+  } else {
+    ImGui::TextDisabled("%s", status);
   }
-  return false;
 }
 }  // namespace
 
@@ -447,17 +466,7 @@ void DevToolsUI::render_registers() {
         std::time_t now = std::time(nullptr);
         std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S",
                       std::localtime(&now));
-        std::filesystem::path dir = CPC.sdump_dir;
-        std::error_code ec;
-        if (dir.empty() || !std::filesystem::is_directory(dir, ec)) {
-          dir.clear();
-          if (char* pref = SDL_GetPrefPath("konCePCja", "konCePCja")) {
-            dir = pref;
-            SDL_free(pref);
-          } else {
-            dir = ".";
-          }
-        }
+        std::filesystem::path const dir = koncpc_user_export_dir();
         std::filesystem::path const path =
             dir / (std::string("trace ") + stamp + ".txt");
         if (TraceRecorder::write_entries(entries, path.string())) {
@@ -738,7 +747,9 @@ void DevToolsUI::render_disassembly() {
   }
   dbg::IDebugTarget& t = *t_;
   bool const lacks = t.may_lack_bytes();
-  bool const edit_bps = t.can_edit_breakpoints();
+  // Editing breakpoints needs control of a remote core; locally always.
+  const char* bp_refused = nullptr;
+  bool const edit_bps = t.can_edit_breakpoints() && t.can_control(bp_refused);
 
   // Toolbar
   if (ImGui::BeginMenuBar()) {
@@ -843,7 +854,7 @@ void DevToolsUI::render_disassembly() {
     entry.addr = addr;
 
     // Check for symbol at this address
-    entry.label = g_symfile.lookupAddr(addr);
+    entry.label = t.symbol_at(addr);
 
     // Check if this address is in a data area
     const DataArea* da = g_data_areas.find(addr);
@@ -889,8 +900,7 @@ void DevToolsUI::render_disassembly() {
     lines.push_back(std::move(entry));
   }
 
-  // A remote core's breakpoints come over the wire in a later slice
-  // (beads-3sp.7); this process's own lists are not the core's.
+  // The target's lists: this process's, or a remote core's copy.
   refresh_breakpoint_snapshots();
   const auto& breakpoints = bp_snapshot_cache_;
 
@@ -988,10 +998,9 @@ void DevToolsUI::render_disassembly() {
           ImGui::Selectable("##bpgutter", false, ImGuiSelectableFlags_None,
                             ImVec2(gutter_w, ImGui::GetTextLineHeight()));
       if (!edit_bps) {
-        if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip(
-              "Breakpoints on a remote core: not in this version "
-              "(beads-3sp.7)");
+        // A remote core another client controls (or not connected).
+        if (ImGui::IsItemHovered() && bp_refused != nullptr) {
+          ImGui::SetTooltip("%s", bp_refused);
         }
       } else if (!entry.is_data_area && ImGui::IsItemHovered()) {
         ImGui::SetTooltip(is_bp ? "Click: remove breakpoint"
@@ -1333,8 +1342,7 @@ void DevToolsUI::render_memory_hex() {
   int const bytes_per_row = memhex_bytes_per_row_;
   int const total_rows = (0x10000 + bytes_per_row - 1) / bytes_per_row;
 
-  // Collect watchpoint ranges for highlighting (a remote core's come over
-  // the wire in a later slice, beads-3sp.7).
+  // Collect watchpoint ranges for highlighting (the target's lists).
   refresh_breakpoint_snapshots();
   const auto& watchpoints = wp_snapshot_cache_;
 
@@ -1688,7 +1696,7 @@ void DevToolsUI::render_stack() {
       }
 
       // Look up symbol
-      std::string const sym = g_symfile.lookupAddr(value);
+      std::string const sym = t.symbol_at(value);
 
       if (is_ret_addr) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 1.0f, 0.5f, 1.0f));
@@ -1745,43 +1753,76 @@ void DevToolsUI::render_breakpoints() {
     return;
   }
 
+  dbg::IDebugTarget& t = *t_;
+  // A remote core another client controls: the lists show, the edits are
+  // disabled with the reason. Locally always allowed.
+  const char* refused = nullptr;
+  bool const control = t.can_control(refused);
+  render_list_status(t.breakpoints_status());
+  // The forms' adds a remote core has answered since the last frame, read
+  // whether or not their headers are open.
+  if (form_add_taken(t, quick_add_ticket_)) quick_bp_addr_[0] = '\0';
+  if (form_add_taken(t, bp_add_ticket_)) {
+    bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
+  }
+  if (form_add_taken(t, wp_add_ticket_)) wp_addr_[0] = '\0';
+  if (form_add_taken(t, iobp_add_ticket_)) iobp_port_[0] = '\0';
+  if (!control) {
+    ImGui::TextDisabled("%s", refused != nullptr ? refused : "");
+    ImGui::BeginDisabled();
+  }
   // Clear all buttons
-  if (ImGui::Button("Clear All BPs")) z80_clear_breakpoints();
+  if (ImGui::Button("Clear All BPs")) t.clear_breakpoints(dbg::BpList::kExec);
   ImGui::SameLine();
-  if (ImGui::Button("Clear All WPs")) z80_clear_watchpoints();
+  if (ImGui::Button("Clear All WPs")) t.clear_breakpoints(dbg::BpList::kWatch);
   ImGui::SameLine();
-  if (ImGui::Button("Clear All IOBPs")) z80_clear_io_breakpoints();
+  if (ImGui::Button("Clear All IOBPs")) t.clear_breakpoints(dbg::BpList::kIo);
 
   // beads-w38: quick inline "add breakpoint by address" row. Accepts a hex
   // address or a known symbol name (resolved via the symbol file).
   {
-    static char quick_bp_addr[16] = "";
     auto add_quick_bp = [&]() {
-      if (quick_bp_addr[0] == '\0') return;
+      if (quick_bp_addr_[0] == '\0') return;
       unsigned long addr;
       // clang-tidy FP — variable is mutated
       // (out-param/compound-assign/loop/reference)
       // NOLINTNEXTLINE(misc-const-correctness)
       word sym_addr = 0;
-      if (parse_hex(quick_bp_addr, &addr, 0xFFFF)) {
-        z80_add_breakpoint(static_cast<word>(addr));
-        quick_bp_addr[0] = '\0';
-      } else if (g_symfile.lookupName(quick_bp_addr, sym_addr) == 0) {
-        // Symbol name resolved to an address.
-        z80_add_breakpoint(sym_addr);
-        quick_bp_addr[0] = '\0';
-      } else {
+      bool resolved = false;
+      if (parse_hex(quick_bp_addr_, &addr, 0xFFFF)) {
+        sym_addr = static_cast<word>(addr);
+        resolved = true;
+      } else if (t.symbol_address(quick_bp_addr_, sym_addr)) {
+        resolved = true;  // a symbol name resolved to an address
+      }
+      if (!resolved) {
         imgui_toast_error("Bad breakpoint address/symbol");
+        return;
+      }
+      // A plain breakpoint (locally z80_add_breakpoint, as before); the text
+      // stays until a remote core took it.
+      std::string err;
+      dbg::EditTicket ticket = 0;
+      if (!t.add_breakpoint_cond(sym_addr, "", 0, err, ticket)) {
+        imgui_toast_error(err);
+      } else if (ticket == 0) {
+        quick_bp_addr_[0] = '\0';
+      } else {
+        quick_add_ticket_ = ticket;
       }
     };
+    bool const waiting = quick_add_ticket_ != 0;
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(90));
-    if (ImGui::InputText("##quickbp", quick_bp_addr, sizeof(quick_bp_addr),
+    if (ImGui::InputText("##quickbp", quick_bp_addr_, sizeof(quick_bp_addr_),
                          ImGuiInputTextFlags_EnterReturnsTrue))
       add_quick_bp();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hex address or symbol name");
     ImGui::SameLine();
     if (ImGui::Button("Add BP##quick")) add_quick_bp();
+    if (waiting) ImGui::EndDisabled();
   }
+  if (!control) ImGui::EndDisabled();
 
   refresh_breakpoint_snapshots();
   const auto& bps = bp_snapshot_cache_;
@@ -1823,7 +1864,7 @@ void DevToolsUI::render_breakpoints() {
       ImGui::TableSetColumnIndex(1);
       ImGui::PushID(static_cast<int>(i));
       {
-        std::string const sym = g_symfile.lookupAddr(bp.address);
+        std::string const sym = t.symbol_at(static_cast<word>(bp.address));
         ImGui::PushStyleColor(ImGuiCol_Text, kLinkColor);
         char bp_label[80];
         if (!sym.empty())
@@ -1846,9 +1887,11 @@ void DevToolsUI::render_breakpoints() {
       ImGui::TableSetColumnIndex(3);
       ImGui::Text("%d", bp.hit_count);
       ImGui::TableSetColumnIndex(4);
+      if (!control) ImGui::BeginDisabled();
       if (ImGui::SmallButton("X")) {
-        z80_del_breakpoint(bp.address);
+        t.del_breakpoint(static_cast<word>(bp.address));
       }
+      if (!control) ImGui::EndDisabled();
       ImGui::PopID();
     }
 
@@ -1890,9 +1933,11 @@ void DevToolsUI::render_breakpoints() {
       ImGui::TableSetColumnIndex(3);
       ImGui::Text("%d", wp.hit_count);
       ImGui::TableSetColumnIndex(4);
+      if (!control) ImGui::BeginDisabled();
       if (ImGui::SmallButton("X")) {
-        z80_del_watchpoint(static_cast<int>(i));
+        t.del_watchpoint(static_cast<int>(i), wp);
       }
+      if (!control) ImGui::EndDisabled();
       ImGui::PopID();
     }
 
@@ -1917,9 +1962,11 @@ void DevToolsUI::render_breakpoints() {
       ImGui::Text("-");
       ImGui::TableSetColumnIndex(4);
       ImGui::PushID(2000 + static_cast<int>(i));
+      if (!control) ImGui::BeginDisabled();
       if (ImGui::SmallButton("X")) {
-        z80_del_io_breakpoint(static_cast<int>(i));
+        t.del_io_breakpoint(static_cast<int>(i), iobp);
       }
+      if (!control) ImGui::EndDisabled();
       ImGui::PopID();
     }
 
@@ -1928,8 +1975,14 @@ void DevToolsUI::render_breakpoints() {
 
   // Add Breakpoint form
   ImGui::Spacing();
+  if (!control) ImGui::BeginDisabled();
   if (ImGui::CollapsingHeader("Add Breakpoint",
                               ImGuiTreeNodeFlags_DefaultOpen)) {
+    // A remote core answers later: the fields stay, and take no typing,
+    // until it took the breakpoint, so a refusal (a condition it cannot
+    // parse, no comparator left) leaves the text to correct.
+    bool const waiting = bp_add_ticket_ != 0;
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(60));
     ImGui::InputText("Addr##bp", bp_addr_, sizeof(bp_addr_),
                      ImGuiInputTextFlags_CharsHexadecimal);
@@ -1955,32 +2008,26 @@ void DevToolsUI::render_breakpoints() {
         std::string const cond_str(bp_cond_);
         int pass = (bp_pass_[0] != '\0') ? std::atoi(bp_pass_) : 0;
         pass = std::max(pass, 0);
-        if (cond_str.empty() && pass == 0) {
-          z80_add_breakpoint(static_cast<word>(addr));
+        // The target parses the condition (locally) or the core does.
+        std::string err;
+        dbg::EditTicket ticket = 0;
+        if (!t.add_breakpoint_cond(static_cast<word>(addr), cond_str, pass, err,
+                                   ticket)) {
+          imgui_toast_error(err);
+        } else if (ticket == 0) {
+          bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
         } else {
-          std::unique_ptr<ExprNode> cond;
-          if (!cond_str.empty()) {
-            // clang-tidy FP — variable is mutated
-            // (out-param/compound-assign/loop/reference)
-            // NOLINTNEXTLINE(misc-const-correctness)
-            std::string err;
-            cond = expr_parse(cond_str, err);
-            if (!cond) {
-              imgui_toast_error("Bad condition: " + err);
-              goto bp_form_end;
-            }
-          }
-          z80_add_breakpoint_cond(static_cast<word>(addr), std::move(cond),
-                                  cond_str, pass);
+          bp_add_ticket_ = ticket;
         }
-        bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
       }
     }
-  bp_form_end:;
+    if (waiting) ImGui::EndDisabled();
   }
 
   // Add Watchpoint form
   if (ImGui::CollapsingHeader("Add Watchpoint")) {
+    bool const waiting = wp_add_ticket_ != 0;  // as the Add BP form
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(60));
     ImGui::InputText("Addr##wp", wp_addr_, sizeof(wp_addr_),
                      ImGuiInputTextFlags_CharsHexadecimal);
@@ -2005,14 +2052,25 @@ void DevToolsUI::render_breakpoints() {
             // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
             : (wp_type_ == 1) ? WRITE
                               : READWRITE;
-        z80_add_watchpoint(static_cast<word>(addr), static_cast<word>(len), wt);
-        wp_addr_[0] = '\0';
+        std::string err;
+        dbg::EditTicket ticket = 0;
+        if (!t.add_watchpoint(static_cast<word>(addr), static_cast<word>(len),
+                              wt, err, ticket)) {
+          imgui_toast_error(err);
+        } else if (ticket == 0) {
+          wp_addr_[0] = '\0';
+        } else {
+          wp_add_ticket_ = ticket;
+        }
       }
     }
+    if (waiting) ImGui::EndDisabled();
   }
 
   // Add IO Breakpoint form
   if (ImGui::CollapsingHeader("Add IO Breakpoint")) {
+    bool const waiting = iobp_add_ticket_ != 0;  // as the Add BP form
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(60));
     ImGui::InputText("Port##iobp", iobp_port_, sizeof(iobp_port_),
                      ImGuiInputTextFlags_CharsHexadecimal);
@@ -2035,12 +2093,21 @@ void DevToolsUI::render_breakpoints() {
             // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
             : (iobp_dir_ == 1) ? IO_OUT
                                : IO_BOTH;
-        z80_add_io_breakpoint(static_cast<word>(port), static_cast<word>(mask),
-                              dir);
-        iobp_port_[0] = '\0';
+        std::string err;
+        dbg::EditTicket ticket = 0;
+        if (!t.add_io_breakpoint(static_cast<word>(port),
+                                 static_cast<word>(mask), dir, err, ticket)) {
+          imgui_toast_error(err);
+        } else if (ticket == 0) {
+          iobp_port_[0] = '\0';
+        } else {
+          iobp_add_ticket_ = ticket;
+        }
       }
     }
+    if (waiting) ImGui::EndDisabled();
   }
+  if (!control) ImGui::EndDisabled();
 
   if (!open) show_breakpoints_ = false;
   ImGui::End();
@@ -2051,12 +2118,19 @@ void DevToolsUI::render_breakpoints() {
 // -----------------------------------------------
 
 void DevToolsUI::render_symbols() {
-  // Cache the filtered symbol list — only rebuild when filter changes or marked
-  // dirty
+  // clang-tidy FP — add_symbol(), del_symbol() and load_symbols() change it
+  // NOLINTNEXTLINE(misc-const-correctness)
+  dbg::IDebugTarget& t = *t_;
+  // Cache the filtered symbol list — only rebuild when the filter changes,
+  // the table changes (whoever changed it: the text IPC, another client of
+  // a remote core) or it is marked dirty.
   std::string const current_filter(symtable_filter_);
-  if (symtable_dirty_ || current_filter != symtable_filter_cached_) {
-    symtable_cached_ = g_symfile.listSymbols(symtable_filter_);
+  std::uint64_t const generation = t.symbol_generation();
+  if (symtable_dirty_ || current_filter != symtable_filter_cached_ ||
+      generation != symtable_generation_) {
+    symtable_cached_ = t.symbols(current_filter);
     symtable_filter_cached_ = current_filter;
+    symtable_generation_ = generation;
     symtable_dirty_ = false;
   }
   const auto& syms = symtable_cached_;
@@ -2077,18 +2151,26 @@ void DevToolsUI::render_symbols() {
     return;
   }
 
+  // A remote core another client controls: Load and the edits are
+  // disabled with the reason (Save writes what this window shows).
+  const char* refused = nullptr;
+  bool const control = t.can_control(refused);
+  render_list_status(t.symbols_status());
+  if (!control) ImGui::TextDisabled("%s", refused != nullptr ? refused : "");
+
   // Load / Save buttons
+  if (!control) ImGui::BeginDisabled();
   if (ImGui::Button("Load .sym")) {
     if (sym_path_[0] != '\0' && !has_path_traversal(sym_path_)) {
-      Symfile const loaded(sym_path_);
-      g_symfile.addSymbols(loaded);
+      t.load_symbols(sym_path_);
       symtable_dirty_ = true;
     }
   }
+  if (!control) ImGui::EndDisabled();
   ImGui::SameLine();
   if (ImGui::Button("Save .sym")) {
     if (sym_path_[0] != '\0' && !has_path_traversal(sym_path_)) {
-      g_symfile.SaveTo(sym_path_);
+      t.save_symbols(sym_path_);
     }
   }
   ImGui::SameLine();
@@ -2096,7 +2178,15 @@ void DevToolsUI::render_symbols() {
   ImGui::InputTextWithHint("##sympath", "Symbol file path...", sym_path_,
                            sizeof(sym_path_));
 
-  // Add Symbol form
+  // Add Symbol form. As the Add BP form: the fields stay, and take no
+  // typing, until a remote core took it.
+  if (form_add_taken(t, sym_add_ticket_)) {
+    sym_addr_[0] = '\0';
+    sym_name_[0] = '\0';
+  }
+  bool const waiting = sym_add_ticket_ != 0;
+  if (!control) ImGui::BeginDisabled();
+  if (waiting) ImGui::BeginDisabled();
   ImGui::SetNextItemWidth(ui_dpi_px(60));
   ImGui::InputText("Addr##addsym", sym_addr_, sizeof(sym_addr_),
                    ImGuiInputTextFlags_CharsHexadecimal);
@@ -2107,12 +2197,19 @@ void DevToolsUI::render_symbols() {
   if (ImGui::Button("Add##addsym")) {
     unsigned long addr;
     if (parse_hex(sym_addr_, &addr, 0xFFFF) && sym_name_[0] != '\0') {
-      g_symfile.addSymbol(static_cast<word>(addr), sym_name_);
+      dbg::EditTicket const ticket =
+          t.add_symbol(static_cast<word>(addr), sym_name_);
       symtable_dirty_ = true;
-      sym_addr_[0] = '\0';
-      sym_name_[0] = '\0';
+      if (ticket == 0) {
+        sym_addr_[0] = '\0';
+        sym_name_[0] = '\0';
+      } else {
+        sym_add_ticket_ = ticket;
+      }
     }
   }
+  if (waiting) ImGui::EndDisabled();
+  if (!control) ImGui::EndDisabled();
 
   ImGui::Separator();
   ImGui::SetNextItemWidth(-1);
@@ -2130,32 +2227,41 @@ void DevToolsUI::render_symbols() {
     ImGui::TableSetupColumn("##del", ImGuiTableColumnFlags_WidthFixed, 20);
     ImGui::TableHeadersRow();
 
-    for (const auto& [addr, name] : syms) {
-      ImGui::PushID(static_cast<int>(addr));
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      // Invisible full-row hit target; the address text is drawn after it with
-      // SameLine(). The label must be non-null — Selectable hashes it for the
-      // item ID and measures it — so use a "##" label that renders nothing.
-      if (ImGui::Selectable("##symrow", false,
-                            ImGuiSelectableFlags_SpanAllColumns)) {
-        // Navigate disassembly to this address
-        navigate_disassembly(addr);
+    // Only the visible rows: a table of thousands draws a screenful.
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(syms.size()));
+    while (clipper.Step()) {
+      for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+        const auto& [addr, name] = syms[static_cast<std::size_t>(row)];
+        ImGui::PushID(static_cast<int>(addr));
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        // Invisible full-row hit target; the address text is drawn after it
+        // with SameLine(). The label must be non-null — Selectable hashes it
+        // for the item ID and measures it — so use a "##" label that renders
+        // nothing.
+        if (ImGui::Selectable("##symrow", false,
+                              ImGuiSelectableFlags_SpanAllColumns)) {
+          // Navigate disassembly to this address
+          navigate_disassembly(addr);
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("Click to view in Disassembly");
+          ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+        ImGui::SameLine();
+        ImGui::Text("%04X", addr);
+        ImGui::TableSetColumnIndex(1);
+        ImGui::TextUnformatted(name.c_str());
+        ImGui::TableSetColumnIndex(2);
+        if (!control) ImGui::BeginDisabled();
+        if (ImGui::SmallButton("X")) {
+          t.del_symbol(name);
+          symtable_dirty_ = true;
+        }
+        if (!control) ImGui::EndDisabled();
+        ImGui::PopID();
       }
-      if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Click to view in Disassembly");
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-      }
-      ImGui::SameLine();
-      ImGui::Text("%04X", addr);
-      ImGui::TableSetColumnIndex(1);
-      ImGui::TextUnformatted(name.c_str());
-      ImGui::TableSetColumnIndex(2);
-      if (ImGui::SmallButton("X")) {
-        g_symfile.delSymbol(name);
-        symtable_dirty_ = true;
-      }
-      ImGui::PopID();
     }
 
     ImGui::EndTable();
@@ -2940,6 +3046,8 @@ void DevToolsUI::render_disasm_export() {
   ImGui::InputText("End##dex", dex_end_, sizeof(dex_end_),
                    ImGuiInputTextFlags_CharsHexadecimal);
   ImGui::SameLine();
+  // The labels come from the target's table (symbol_at()); when this window
+  // comes on the wire, show t_->symbols_status() here too.
   ImGui::Checkbox("Symbols", &dex_symbols_);
 
   // Data areas summary within selected range
@@ -3023,7 +3131,7 @@ void DevToolsUI::render_disasm_export() {
 
       while (pos <= end_pos) {
         if (dex_symbols_) {
-          std::string const sym = g_symfile.lookupAddr(pos);
+          std::string const sym = t_->symbol_at(pos);
           if (!sym.empty()) oss << sym << ":\n";
         }
 
@@ -3053,7 +3161,7 @@ void DevToolsUI::render_disasm_export() {
           code.lines.insert(line);
           std::string instr = line.instruction_;
           if (dex_symbols_ && !line.ref_address_string_.empty()) {
-            std::string const sym = g_symfile.lookupAddr(line.ref_address_);
+            std::string const sym = t_->symbol_at(line.ref_address_);
             if (!sym.empty()) {
               auto ref_pos = instr.find(line.ref_address_string_);
               if (ref_pos != std::string::npos)

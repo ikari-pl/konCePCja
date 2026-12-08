@@ -571,16 +571,21 @@ toolbar plus floating windows (Registers, Disassembly, Memory, Stack,
 Breakpoints, Symbols, Disc Tools, …), listed in the Window menu.
 
 - **Data seam (`IDebugTarget`, `src/debug_target.h`)**: Registers,
-  Disassembly, Memory Hex, Stack and the step group read and change the
-  machine only through `DevToolsUI::debug_target()`. The local target
+  Disassembly, Memory Hex, Stack, Breakpoints, Symbols and the step group
+  read and change the machine only through `DevToolsUI::debug_target()`
+  (breakpoint lists and symbols too, wherever a window shows them). The local target
   (`debug_target_local.cpp`) makes the calls the windows always made; the
   remote one (`debug_target_remote.{h,cpp}`) serves `--connect` from a cache
   the session thread refreshes (no window waits on the socket). A window
   declares the ranges it shows with `want()` (visible rows only) and reads
   them with `read()`/`known()`. New DevTools data goes through this
   interface, or the window is greyed out in `--connect`
-  (`koncpc_debug_window_on_the_wire()`). Vertex counts of the four windows
-  are pinned in `CoreWindowsDrawWhatTheyDrewBeforeTheSeam`.
+  (`koncpc_debug_window_on_the_wire()`). Vertex counts of those six windows
+  are pinned in `CoreWindowsDrawWhatTheyDrewBeforeTheSeam`. The remote
+  breakpoint lists and symbol table are copies read on the core's change
+  events, never polled; a core names a breakpoint by kind and address, so
+  a remote add replaces an entry of that name, and its note says what it
+  replaced (current copy) or that it may have (copy not current).
 - **Step group**: Step In / Step Over / Step Out / Resume-Pause sit in the
   DevTools toolbar AND, as In / Over / Out / Run-Pause, in the Disassembly
   window's menu bar. Both call the debug target (locally the same

@@ -2300,6 +2300,14 @@ TEST_F(KcpcBreakpointsTest, AnEntryIsCheckedBeforeTheMachineIsAsked) {
   EXPECT_EQ(bps_.last_cause.request, id);
   ++id;
 
+  // The entry the delete names is on the machine's list (a delete of one
+  // that is not is NOT_FOUND, as on the core).
+  kcpc::BpEntry io;
+  io.kind = static_cast<std::uint8_t>(kcpc::BpKind::kIo);
+  io.access = kcpc::kBpAccessWrite;
+  io.addr = 0x7F00;
+  io.len_or_mask = 0xFF00;
+  bps_.entries.push_back(io);
   exchange(*controller, Opcode::kBpDel, id++,
            bp_del_payload(static_cast<std::uint8_t>(kcpc::BpKind::kIo), 0x7F00,
                           0xFF00),
