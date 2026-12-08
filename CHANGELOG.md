@@ -1,5 +1,18 @@
 # Changelog
 
+## [6.9.0](https://github.com/ikari-pl/konCePCja/compare/v6.8.0...v6.9.0) (2026-12-08)
+
+
+### Features
+
+* **devtools:** Breakpoints and Symbols windows over KCPC in --connect (beads-3sp.7) ([#202](https://github.com/ikari-pl/konCePCja/issues/202)) ([f08157a](https://github.com/ikari-pl/konCePCja/commit/f08157aa18f51e6460098019ab6687ec71c308cd))
+
+
+### Bug Fixes
+
+* **macos:** a disk image that starts anywhere, and smoke tests for the .dmg and the Windows zips ([#204](https://github.com/ikari-pl/konCePCja/issues/204)) ([dbd72b9](https://github.com/ikari-pl/konCePCja/commit/dbd72b95cd570fd85175bf643dfd9acb0665fb49))
+* **psg:** the hardware envelope steps every 8 x EP clocks, not 256 x EP ([#205](https://github.com/ikari-pl/konCePCja/issues/205)) ([ec59dc1](https://github.com/ikari-pl/konCePCja/commit/ec59dc1da5350533cc6d926f1c1ff4fbd0a8b351))
+
 ## [6.8.0](https://github.com/ikari-pl/konCePCja/compare/v6.7.0...v6.8.0) (2026-12-07)
 
 
