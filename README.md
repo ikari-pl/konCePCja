@@ -368,6 +368,29 @@ their copyrighted material but retain that copyright. See
 [`rom/ROM-LICENSE.txt`](rom/ROM-LICENSE.txt) for full details including the
 Multiface II ROM.
 
+## Contributors
+
+konCePCja is written by Cezar "ikari" Pokorski, with thanks to:
+
+  * **[ASiC666](https://github.com/asic79)** — much of the Plus Range
+    accuracy: interrupt, DMA, split-screen, palette and soft-scroll behaviour
+    checked against a real GX4000, the hardware test cartridges that prove
+    it, the PicoGX save channel (measured on a real PicoGX), the snapshot
+    Plus chunk, power-on memory contents, and a debugger fix so a watchpoint
+    stops after the instruction that tripped it
+  * **[lmkz](https://github.com/lmkz)** — the trace file interface in
+    DevTools, and Windows build fixes
+
+### Notable users
+
+  * **François Chesnay** (Stanford) — the first person outside the project
+    to use konCePCja, and the reason several of its scripting features exist.
+    He is building a reinforcement-learning benchmark on it, in the spirit of
+    the Atari Learning Environment: CPC games that learning programs play
+    through the remote-control interface
+
+Using konCePCja for something interesting? Open an issue and say so.
+
 ## Contributing
 
 Contributions are welcome. Because the project is source-available (the license
