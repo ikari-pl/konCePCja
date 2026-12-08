@@ -9,7 +9,7 @@ Runtime data files the emulator reads from its resources directory (`system.reso
 ## Key Files
 | File | Description |
 |------|-------------|
-| `keymap_us.map`, `keymap_uk_*.map`, `keymap_de_*.map`, `keymap_es_*.map`, `keymap_fr_*.map`, `keymap_positional.map` | Host-key to CPC-key maps, one per layout, with `_linux` / `_win` variants. Line format: `CPC_KEY<tab>HOST_KEY<tab>[OPTIONAL_MODIFIER]`. Chosen by `control.kbd_layout`; the default is `keymap_us.map` (`src/kon_cpc_ja.cpp`). |
+| `keymaps/`: `keymap_us.map`, `keymap_uk_*.map`, `keymap_de_*.map`, `keymap_es_*.map`, `keymap_fr_*.map`, `keymap_positional.map` | Host-key to CPC-key maps, one per layout, with `_linux` / `_win` variants. Line format: `CPC_KEY<tab>HOST_KEY<tab>[OPTIONAL_MODIFIER]`. Chosen by `control.kbd_layout`; the default is `keymap_us.map` (`src/kon_cpc_ja.cpp`). |
 | `vera_mono.ttf`, `vera_sans.ttf` | Bitstream Vera fonts. Their licence is `licenses/Bitstream Vera License.txt`. |
 | `z80_opcodes.txt` | Text opcode table (`0x00:nop`, `0x01:ld bc,**`, ...). `src/z80_opcode_table.cpp` is generated from it plus cycle-count arrays, and `src/z80_opcode_table.h` can write this format back from the master table. |
 | `koncepcja-icon.png` | Window icon; also the translucent CRT overlay (its screen area is cut out), loaded from `CPC.resources_path` (`src/kon_cpc_ja.cpp`, `src/macos_menu.mm`). |
@@ -26,10 +26,10 @@ Runtime data files the emulator reads from its resources directory (`system.reso
 
 ## For AI Agents
 ### Working In This Directory
-- The whole directory is copied into every package (`make install`, `distrib`, `macos_bundle`, the AppImage). The AppImage's `AppRun` points `system.resources_path` at its copy. Do not add large or private files.
+- A package carries only the files `tools/runtime_files.txt` lists (the keymaps, `koncepcja-icon.png`, on macOS `koncepcja-logo.png`); `tools/stage_runtime_files.sh` copies them and each package's smoke test fails on anything else. A file the program starts to read at run time must be added to that list. The AppImage's `AppRun` points `system.resources_path` at its copy.
 - The hicolor icons are square renders of the `.icns` master (comment in the makefile `install` target); regenerate all sizes together.
 - `resources/screenshots/` is treated as documentation by `.github/scripts/ci-changes.sh`, but it has no tracked files in this tree.
-- A new keymap file needs only to be dropped in this directory and named in `control.kbd_layout`; keep the line format and the `_linux` / `_win` naming. Wrong key names are the common failure, and `CPC_KEYS` spellings are exact (for example `CPC_EXCLAMATN`).
+- A new keymap file goes in `keymaps/`, is named in `control.kbd_layout` and is added to `tools/runtime_files.txt`; keep the line format and the `_linux` / `_win` naming. Wrong key names are the common failure, and `CPC_KEYS` spellings are exact (for example `CPC_EXCLAMATN`).
 - Do not rename `koncepcja-icon.png` or `koncepcja-logo.png`; the code builds their paths from the resources directory.
 
 ### Testing Requirements

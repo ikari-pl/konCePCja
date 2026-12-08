@@ -156,7 +156,8 @@ TEST_F(InputMapperTest, NativeMenuHostChordsAreTextNotKeyEquivalents) {
 // runtime. Nothing loaded the shipped files before (beads-avox).
 TEST(InputMapperLayouts, EveryShippedLayoutLoadsWithoutDuplicates) {
   int checked = 0;
-  for (const auto& entry : std::filesystem::directory_iterator("resources")) {
+  for (const auto& entry :
+       std::filesystem::directory_iterator("resources/keymaps")) {
     if (entry.path().extension() != ".map") continue;
     SCOPED_TRACE(entry.path().string());
     InputMapper mapper(&CPC);

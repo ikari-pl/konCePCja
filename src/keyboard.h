@@ -398,9 +398,13 @@ class InputMapper {
   InputMapper(t_CPC* CPC);
   bool load_layout(const std::string& filename);
   void init();
-  // The host keymap files (*.map) under `resources_path`, sorted by name —
-  // the choices the Settings dialog offers for CPC.kbd_layout. Empty when
-  // the directory is missing.
+  // Where the host keymap files (*.map) are: `resources_path`/keymaps, or
+  // `resources_path` itself when it has no keymaps directory (a
+  // resources_path of the user's own, laid out as before they moved).
+  static std::string keymap_dir(const std::string& resources_path);
+  // The host keymap files in keymap_dir(), sorted by name — the choices the
+  // Settings dialog offers for CPC.kbd_layout. Empty when the directory is
+  // missing.
   static std::vector<std::string> host_layout_files(
       const std::string& resources_path);
   CPCScancode CPCscancodeFromCPCkey(CPC_KEYS cpc_key);

@@ -13,6 +13,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -76,8 +77,44 @@ TEST(LicenceFiles, EveryArchiveTargetShipsTheProjectLicenceAndNotice) {
       makefile,
       "cp LICENSE.md NOTICE.md README.md $(BUNDLE_DIR)/Contents/Resources/"))
       << "the app bundle must carry the project's licence and notice";
-  EXPECT_TRUE(contains(makefile, "cp -r resources rom licenses $(BUNDLE_DIR)"))
+  EXPECT_TRUE(
+      contains(makefile, "cp -r licenses $(BUNDLE_DIR)/Contents/Resources"))
       << "and the third-party licences";
+}
+
+// The packages carry the files tools/runtime_files.txt lists and no others
+// (beads-pfwk): they copied resources/ and rom/ whole before, Linux menu
+// entries into the Windows zip included. So the list has to follow the
+// tree: a file it names must exist, and a keymap added to the tree must be
+// named, or no package will have it.
+TEST(PackageContents, TheRuntimeFileListMatchesTheTree) {
+  std::istringstream lines(
+      read_file(source_dir() + "/tools/runtime_files.txt"));
+  std::set<std::string> listed;
+  std::string line;
+  while (std::getline(lines, line)) {
+    // A Windows checkout may give this file CRLF line endings.
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    const std::string macos = "macos: ";
+    if (line.compare(0, macos.size(), macos) == 0) line.erase(0, macos.size());
+    EXPECT_TRUE(std::filesystem::is_regular_file(source_dir() + "/" + line))
+        << "listed, but not in the tree: " << line;
+    listed.insert(line);
+  }
+  ASSERT_FALSE(listed.empty()) << "could not read tools/runtime_files.txt";
+
+  // Keymaps only: rom/ is also where people put ROMs of their own.
+  int in_tree = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(
+           source_dir() + "/resources/keymaps")) {
+    if (entry.path().extension() != ".map") continue;
+    ++in_tree;
+    std::string const name =
+        "resources/keymaps/" + entry.path().filename().string();
+    EXPECT_TRUE(listed.count(name)) << "in the tree, but not listed: " << name;
+  }
+  EXPECT_GT(in_tree, 0);
 }
 
 // README.md sends binary users to docs/ipc-protocol.md, the only full IPC

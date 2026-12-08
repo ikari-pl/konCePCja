@@ -556,7 +556,8 @@ distrib: $(TARGET)
 	cp $(MINGW_PATH)/bin/libgcc_s_*-1.dll $(ARCHIVE_DIR)/
 	cp koncepcja.cfg.tmpl koncepcja.cfg LICENSE.md NOTICE.md README.md $(ARCHIVE_DIR)/
 	mkdir -p $(ARCHIVE_DIR)/docs && cp docs/ipc-protocol.md $(ARCHIVE_DIR)/docs/
-	cp -r resources/ rom/ licenses/ $(ARCHIVE_DIR)/
+	cp -r licenses/ $(ARCHIVE_DIR)/
+	tools/stage_runtime_files.sh $(ARCHIVE_DIR)
 	cd $(RELEASE_DIR) && zip -r $(ARCHIVE).zip $(ARCHIVE)
 
 install: $(TARGET)
@@ -570,7 +571,9 @@ distrib: $(TARGET)
 	mkdir -p $(ARCHIVE_DIR)
 	rm -f $(RELEASE_DIR)/$(ARCHIVE).zip
 	cp $(TARGET) $(ARCHIVE_DIR)/
-	cp -r rom resources doc licenses $(ARCHIVE_DIR)
+	cp -r licenses $(ARCHIVE_DIR)
+	tools/stage_runtime_files.sh $(ARCHIVE_DIR) macos
+	mkdir -p $(ARCHIVE_DIR)/doc && cp doc/man.html $(ARCHIVE_DIR)/doc/
 	cp koncepcja.cfg README.md LICENSE.md NOTICE.md $(ARCHIVE_DIR)
 	mkdir -p $(ARCHIVE_DIR)/docs && cp docs/ipc-protocol.md $(ARCHIVE_DIR)/docs/
 	cd $(RELEASE_DIR) && zip -r $(ARCHIVE).zip $(ARCHIVE)
@@ -614,6 +617,8 @@ distrib: $(TARGET) debian-changelog
 	cp -r src rom resources doc licenses debian vendor $(SRC_PACKAGE_DIR)
 	rm -rf $(SRC_PACKAGE_DIR)/vendor/SDL/build $(SRC_PACKAGE_DIR)/vendor/SDL/install
 	cp main.cpp koncepcja.cfg.tmpl koncepcja.cfg makefile README.md INSTALL.md LICENSE.md NOTICE.md .release-please-manifest.json $(SRC_PACKAGE_DIR)
+	# `make install` stages through these two.
+	mkdir -p $(SRC_PACKAGE_DIR)/tools && cp tools/stage_runtime_files.sh tools/runtime_files.txt $(SRC_PACKAGE_DIR)/tools/
 	mkdir -p $(SRC_PACKAGE_DIR)/docs && cp docs/ipc-protocol.md $(SRC_PACKAGE_DIR)/docs/
 	tar jcf $(SRC_PACKAGE_DIR).tar.bz2 -C $(ARCHIVE_DIR) koncepcja-$(VERSION)
 	ln -s koncepcja-$(VERSION).tar.bz2 $(ARCHIVE_DIR)/koncepcja_$(VERSION).orig.tar.bz2 || true
@@ -641,8 +646,9 @@ install: $(TARGET)
 		install -D -m664 koncepcja.cfg.tmpl $(DESTDIR)/etc/koncepcja.cfg; \
 		sed -i "s,__SHARE_PATH__,$(SHARE_PATH)," $(DESTDIR)/etc/koncepcja.cfg; \
 	fi
-	mkdir -p $(DESTDIR)$(prefix)/share/koncepcja
-	cp -r resources rom $(DESTDIR)$(prefix)/share/koncepcja
+	# Only what the program reads at run time; the menu entry and icons above
+	# are the rest of what resources/ holds for Linux.
+	tools/stage_runtime_files.sh $(DESTDIR)$(prefix)/share/koncepcja
 
 endif
 
@@ -847,7 +853,10 @@ macos_bundle: all
 	install resources/Info.plist $(BUNDLE_DIR)/Contents/
 	install -m664 koncepcja.cfg.tmpl $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
 	gsed -i "s,__SHARE_PATH__,../Resources," $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
-	cp -r resources rom licenses $(BUNDLE_DIR)/Contents/Resources
+	# The bundle's icon, where Info.plist's CFBundleIconFile looks for it.
+	install -m644 resources/koncepcja.icns $(BUNDLE_DIR)/Contents/Resources/
+	cp -r licenses $(BUNDLE_DIR)/Contents/Resources
+	tools/stage_runtime_files.sh $(BUNDLE_DIR)/Contents/Resources macos
 	cp LICENSE.md NOTICE.md README.md $(BUNDLE_DIR)/Contents/Resources/
 	mkdir -p $(BUNDLE_DIR)/Contents/Resources/docs && cp docs/ipc-protocol.md $(BUNDLE_DIR)/Contents/Resources/docs/
 	mkdir -p $(BUNDLE_DIR)/Contents/Frameworks

@@ -111,4 +111,9 @@ if [ "${KONCPC_SMOKE_HIDE_HOMEBREW:-0}" = 1 ]; then
   echo "Homebrew at $brew_dir is out of reach for this test"
 fi
 
+"$python" "$here/package_contents.py" "$app/Contents/Resources" macos
+[ -f "$app/Contents/Resources/koncepcja.icns" ] || {
+  echo "!! the bundle has no Contents/Resources/koncepcja.icns (its icon)" >&2
+  exit 1
+}
 "$python" "$here/package_smoke.py" "$app/Contents/MacOS/koncepcja" "$version" "$app"

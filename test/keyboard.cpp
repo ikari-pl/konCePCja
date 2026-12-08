@@ -45,6 +45,31 @@ TEST(KeyboardTest, hostLayoutFilesIgnoresNonMapFilesAndSubdirs) {
       files);
 }
 
+// The keymaps live in resources/keymaps; a resources directory without one
+// (the layout before they moved) is still read as before.
+TEST(KeyboardTest, keymapsAreReadFromTheKeymapsDirectoryWhenThereIsOne) {
+  auto const dir =
+      std::filesystem::temp_directory_path() /
+      ("koncpc_keymapdir_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "keymap_top.map") << "# empty\n";
+  EXPECT_EQ(std::filesystem::path(dir),
+            std::filesystem::path(InputMapper::keymap_dir(dir.string())));
+  auto const flat = InputMapper::host_layout_files(dir.string());
+
+  std::filesystem::create_directories(dir / "keymaps");
+  std::ofstream(dir / "keymaps" / "keymap_inner.map") << "# empty\n";
+  EXPECT_EQ(dir / "keymaps",
+            std::filesystem::path(InputMapper::keymap_dir(dir.string())));
+  auto const nested = InputMapper::host_layout_files(dir.string());
+  std::filesystem::remove_all(dir);
+
+  EXPECT_EQ((std::vector<std::string>{"keymap_top.map"}), flat);
+  EXPECT_EQ((std::vector<std::string>{"keymap_inner.map"}), nested);
+}
+
 TEST(KeyboardTest, hostLayoutFilesOnAMissingDirectoryIsEmpty) {
   EXPECT_TRUE(
       InputMapper::host_layout_files("/nonexistent/koncpc/resources").empty());
@@ -52,7 +77,8 @@ TEST(KeyboardTest, hostLayoutFilesOnAMissingDirectoryIsEmpty) {
 
 TEST(KeyboardTest, parseAllLayoutFiles) {
   InputMapper mapper(/*CPC=*/nullptr);
-  for (const auto& entry : std::filesystem::directory_iterator("./resources")) {
+  for (const auto& entry :
+       std::filesystem::directory_iterator("./resources/keymaps")) {
     auto path = entry.path().string();
     if (path.substr(path.length() - 4, 4) == ".map") {
       EXPECT_TRUE(mapper.load_layout(path)) << "Error parsing " << path;

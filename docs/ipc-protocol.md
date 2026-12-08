@@ -972,7 +972,7 @@ Read and write emulator settings.
 | `config get crtc_info` | `OK type=N chip=<name> manufacturer=<name>` |
 | `config get ram_size` | `OK <kb>` — current RAM in KB |
 | `config get silicon_disc` | `OK 0\|1` — Silicon Disc enabled |
-| `config get kbd_layout` | `OK <file>` — the host keymap in use (`resources/*.map`). While a `config set kbd_layout` awaits the next frame, appends ` pending=<file>` |
+| `config get kbd_layout` | `OK <file>` — the host keymap in use (`resources/keymaps/*.map`). While a `config set kbd_layout` awaits the next frame, appends ` pending=<file>` |
 | `config get kbd_layouts` | `OK` then one `*.map` filename per line — the choices the Settings ▸ Input combo offers |
 | `config set kbd_layout <file>` | Switch the host keymap live, the same way the Settings combo does: applied on the main thread on the next frame (`OK (applied on next frame)`). `ERR 400 unknown-kbd-layout` if the file is not one of `config get kbd_layouts`. A switch applied while the Settings dialog is open survives its Cancel |
 | `config get fullscreen` | `OK <0\|1>` — whether the main window is fullscreen right now (the inverse of `[video] scr_window`). While a `config set fullscreen` awaits the next frame, appends ` pending=<0\|1>`. `ERR 503 no-window` when there is no main window (headless) |
