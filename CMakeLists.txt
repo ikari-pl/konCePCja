@@ -57,6 +57,16 @@ execute_process(
 
 # ── SDL3 from vendor submodule ───────────────────────────
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+# A vcpkg -static triplet (what CI and the release zips use) builds freetype,
+# libpng and zlib as static libraries against the static C++ runtime. Link
+# ours, SDL and googletest the same way, so koncepcja.exe needs no DLL beside
+# it. With a dynamic triplet everything stays on the DLL runtime as before.
+set(KONCPC_STATIC_CRT OFF)
+if(MSVC AND VCPKG_TARGET_TRIPLET MATCHES "-static$")
+    set(KONCPC_STATIC_CRT ON)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 set(SDL_STATIC ON  CACHE BOOL "" FORCE)
 set(SDL_TEST   OFF CACHE BOOL "" FORCE)
 add_subdirectory(vendor/SDL EXCLUDE_FROM_ALL)
@@ -334,7 +344,11 @@ if(NOT KONCPC_BUILD_MODERN_UI)
     message(STATUS "KONCPC_BUILD_MODERN_UI=OFF — test_runner not built")
 else()
     # googletest: use local directory if present, otherwise fetch from GitHub
-    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    if(KONCPC_STATIC_CRT)
+        set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
+    else()
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    endif()
     set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     if(EXISTS "${CMAKE_SOURCE_DIR}/googletest/CMakeLists.txt")

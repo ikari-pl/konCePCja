@@ -38,11 +38,11 @@ jobs:
         arch: [x64, Win32, ARM64]
         include:
           - arch: x64
-            triplet: x64-windows
+            triplet: x64-windows-static
           - arch: Win32
-            triplet: x86-windows
+            triplet: x86-windows-static
           - arch: ARM64
-            triplet: arm64-windows
+            triplet: arm64-windows-static
 
     env:
       VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
@@ -125,6 +125,7 @@ jobs:
           cmake -B build
           -G "Visual Studio 17 2022" -A ${{ matrix.arch }}
           -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
+          -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}
 
       # ── Build ──────────────────────────────────────────
       - name: Build
@@ -154,8 +155,7 @@ jobs:
       # ── Package (Release builds across all architectures) ─────────────
       # Skip Debug (~3x larger, slower, not for end users).  Win32 stays
       # in — this is a retro emulator and our users include people on 32-bit
-      # Windows / older hardware.  Bundles koncepcja.exe with the runtime
-      # DLLs from vcpkg so users don't need vcpkg installed.
+      # Windows / older hardware.
       - name: Package Windows release
         if: needs.changes.outputs.code != 'false' && (matrix.config == 'Release')
         shell: pwsh
@@ -171,33 +171,12 @@ jobs:
           }
           Copy-Item $exe.FullName $stage
 
-          # No "if it exists": a zip without these does not start, and a
-          # silent skip is how that would ship.
-          $vcpkgBin = "build/vcpkg_installed/${{ matrix.triplet }}/bin"
-          if (-not (Test-Path $vcpkgBin)) {
-            Write-Error "no vcpkg DLL directory at $vcpkgBin"
-            exit 1
-          }
-          Get-ChildItem -Path $vcpkgBin -Filter *.dll | Copy-Item -Destination $stage
-
-          # The Microsoft C++ runtime, beside the exe (beads-7f0u). The exe
-          # links it dynamically, and a Windows that never had Visual Studio
-          # or the redistributable installed does not have it: the program
-          # would stop at "VCRUNTIME140.dll was not found". Microsoft allows
-          # shipping these files app-local.
-          $crtArch = @{ 'x64' = 'x64'; 'Win32' = 'x86'; 'ARM64' = 'arm64' }['${{ matrix.arch }}']
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -property installationPath
-          $crtDir = Get-ChildItem -Path "$vsPath\VC\Redist\MSVC" -Directory |
-            Where-Object { Test-Path "$($_.FullName)\$crtArch\Microsoft.VC*.CRT" } |
-            Sort-Object Name -Descending | Select-Object -First 1 |
-            ForEach-Object { Get-ChildItem -Path "$($_.FullName)\$crtArch" -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1 }
-          if (-not $crtDir) {
-            Write-Error "no Microsoft C++ runtime for $crtArch under $vsPath"
-            exit 1
-          }
-          Write-Host "C++ runtime from $($crtDir.FullName)"
-          Get-ChildItem -Path $crtDir.FullName -Filter *.dll | Copy-Item -Destination $stage
+          # No DLLs: the -static vcpkg triplet links freetype, libpng and
+          # zlib into the exe, and CMakeLists.txt links the Microsoft C++
+          # runtime statically to match, so the zip's top level is the
+          # program, its config and its documents. The smoke test below
+          # starts the exe on a runner that never built anything, where a
+          # DLL it still wanted would be missing.
 
           # The files tools/runtime_files.txt lists, the ones the program
           # reads at run time, and nothing else (what
@@ -290,11 +269,10 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP "koncepcja-unpacked"
           Expand-Archive -Path "pkg/koncepcja-windows-${{ matrix.arch }}.zip" -DestinationPath $dest
           Get-ChildItem $dest | Select-Object Name, Length
-          foreach ($dll in 'vcruntime140.dll', 'msvcp140.dll', 'zlib1.dll', 'freetype.dll', 'libpng16.dll') {
-            if (-not (Test-Path (Join-Path $dest $dll))) {
-              Write-Error "the zip does not carry $dll"
-              exit 1
-            }
+          $dlls = Get-ChildItem $dest -Recurse -Filter *.dll
+          if ($dlls) {
+            Write-Error "the zip carries DLLs; the exe is meant to need none: $($dlls.Name -join ', ')"
+            exit 1
           }
           python test/integrated/package_contents.py $dest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
