@@ -154,8 +154,9 @@ TEST(Asic, RegisterWritesLandInTheAsicNotRam) {
 
   // Sprite pixel data: lands in the page, and the internal RAM is vetoed.
   cpu_write(rig, 0x4000, 0x5C);
-  EXPECT_EQ(asic_page_peek(&rig.asic, 0x0000), 0x5C) << "the ASIC took it";
-  EXPECT_EQ(cpu_read(rig, 0x4000), 0x5C) << "reads answer from the page";
+  EXPECT_EQ(asic_page_peek(&rig.asic, 0x0000), 0x0C)
+      << "the ASIC took it (a sprite pixel keeps its 4 bits)";
+  EXPECT_EQ(cpu_read(rig, 0x4000), 0x0C) << "reads answer from the page";
 
   // Config block decodes into named registers.
   cpu_write(rig, 0x6800, 0x64);  // PRI scanline
@@ -178,6 +179,31 @@ TEST(Asic, RegisterWritesLandInTheAsicNotRam) {
   asic_peek(&rig.asic, &r);
   EXPECT_EQ(r.locked, 1) << "the sequence-minus-last re-locks";
   EXPECT_EQ(cpu_read(rig, 0x4000), 0xAB) << "RAM shows through again";
+}
+
+// A GX4000 keeps 4 bits per sprite pixel: a read of &4000-&4FFF gives the
+// pixel in the low nibble and 0 above it, whatever was written - on the bus
+// and on the fast path alike (test/hw/carts/sprram_readback, photographed on
+// the console).  The rest of the page reads back whole.
+TEST(Asic, SpriteRamReadsBackFourBits) {
+  AsicRig rig;
+  make_rig(rig);
+  unlock_and_map(rig);
+  const uint8_t written[8] = {0xC0, 0xD1, 0xE2, 0xF3, 0x04, 0x15, 0x26, 0x37};
+  for (int i = 0; i < 8; ++i)
+    cpu_write(rig, static_cast<uint16_t>(0x4000 + i), written[i]);
+  for (int i = 0; i < 8; ++i) {
+    const uint16_t addr = static_cast<uint16_t>(0x4000 + i);
+    EXPECT_EQ(cpu_read(rig, addr), i)
+        << "the bus read of &" << std::hex << addr;
+    uint8_t fast = 0xFF;
+    ASSERT_EQ(asic_fast_mem_read(&rig.asic, addr, &fast), 1);
+    EXPECT_EQ(fast, i) << "the fast-path read of &" << std::hex << addr;
+  }
+  cpu_write(rig, 0x4FFF, 0xFA);  // the last pixel of sprite 15
+  EXPECT_EQ(cpu_read(rig, 0x4FFF), 0x0A);
+  cpu_write(rig, 0x6801, 0xA5);  // outside sprite RAM: the whole byte
+  EXPECT_EQ(asic_page_peek(&rig.asic, 0x2801), 0xA5);
 }
 
 TEST(Asic, ResetRelocksButKeepsThePage) {
