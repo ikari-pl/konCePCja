@@ -381,7 +381,7 @@ konCePCja is written by Cezar "ikari" Pokorski, with thanks to:
   * **[lmkz](https://github.com/lmkz)** — the trace file interface in
     DevTools, and Windows build fixes
 
-### Notable users
+### Honourable users
 
   * **François Chesnay** (Stanford) — the first person outside the project
     to use konCePCja, and the reason several of its scripting features exist.
