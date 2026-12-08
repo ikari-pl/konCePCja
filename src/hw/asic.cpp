@@ -405,8 +405,11 @@ void decode_dma(asic_state* a, uint16_t addr, uint8_t val) {
 // A register-page write: mirror the raw byte for read-back, then dispatch to
 // the region decoder. `addr` is the raw &4000-&7FFF address.
 void decode_write(asic_state* a, uint16_t addr, uint8_t val) {
-  a->page[addr & 0x3FFF] = val;
-  if (addr >= 0x4000 && addr < 0x5000) {
+  // Sprite pixel RAM keeps 4 bits a byte: a GX4000 reads back val & 0x0F,
+  // the upper nibble as 0 (test/hw/carts/sprram_readback).
+  const bool sprite_px = addr >= 0x4000 && addr < 0x5000;
+  a->page[addr & 0x3FFF] = sprite_px ? static_cast<uint8_t>(val & 0x0F) : val;
+  if (sprite_px) {
     decode_sprite_pixel(a, addr, val);  // pixels are read live, not snapshot
   } else if (addr >= 0x6000 && addr < 0x6080) {
     a->vid_gen++;
