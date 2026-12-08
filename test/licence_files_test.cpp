@@ -93,6 +93,8 @@ TEST(PackageContents, TheRuntimeFileListMatchesTheTree) {
   std::set<std::string> listed;
   std::string line;
   while (std::getline(lines, line)) {
+    // A Windows checkout may give this file CRLF line endings.
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty() || line[0] == '#') continue;
     const std::string macos = "macos: ";
     if (line.compare(0, macos.size(), macos) == 0) line.erase(0, macos.size());

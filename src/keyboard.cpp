@@ -677,7 +677,7 @@ void InputMapper::init() {
 }
 
 std::string InputMapper::keymap_dir(const std::string& resources_path) {
-  std::string dir = resources_path + "/keymaps";
+  const std::string dir = resources_path + "/keymaps";
   std::error_code ec;
   return std::filesystem::is_directory(dir, ec) ? dir : resources_path;
 }
