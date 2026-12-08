@@ -1,15 +1,15 @@
-<img alt="konCePCja logo" width="300" src="resources/koncepcja-logo.png" />
+<img width="2720" height="1530" alt="konCePCja - Amstrad CPC and Plus emulator - image features an amstrad computer displayed on a 90s PC screen" src="https://github.com/user-attachments/assets/d13b404a-bb2a-47cf-a096-9839a943fb77" />
+<!-- <img alt="konCePCja logo" width="300" src="resources/koncepcja-logo.png" /> -->
 
 # konCePCja — Amstrad CPC Emulator
 
-&copy; 2026 Cezar "ikari" Pokorski
+&copy; 2026&ndash;2027 Cezar "ikari" Pokorski
 
 https://github.com/ikari-pl/konCePCja
 
 ![Linux](https://github.com/ikari-pl/konCePCja/actions/workflows/linux.yml/badge.svg) ![Windows](https://github.com/ikari-pl/konCePCja/actions/workflows/msvc.yml/badge.svg) ![macOS](https://github.com/ikari-pl/konCePCja/actions/workflows/macos.yml/badge.svg)
 
 <img width="100%" alt="2026-02-24_20-49" src="https://github.com/user-attachments/assets/4dae1a65-ce2a-4e93-bc7d-3bbe98909355" />
-
 
 ## What is it?
 
