@@ -24,6 +24,7 @@
 
 #include "amdrum.h"        // legacy g_amdrum: the UI toggles its enabled flag
 #include "amx_mouse.h"     // legacy g_amx_mouse: SDL events fill its counters
+#include "cartridge.h"     // cpr_image_bytes: the parsed image's size
 #include "crtc_types.h"    // crtc_type_for_model: the model decides the chip
 #include "drive_sounds.h"  // host audio overlay: motor hum / seek clicks
 #include "flux_ingest.h"   // flux::to_scp: unified flux-container dispatcher
@@ -457,11 +458,11 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   b.machine.set_crtc_type(crtc_type_for_model(CPC.model));
   b.machine.set_overlay(&g_drive_overlay);  // drive sounds (self-gated on cfg)
   if (model == 3 && pbCartridgeImage != nullptr) {
-    // Plus: hand the memory device the WHOLE parsed CPR (32 x 16K banks, the
-    // unused ones zeroed) so RMR2 / ROM-select can page any bank — not just the
-    // flat 0+1 loaded above. Lower ROM boots bank 0 (OS), upper bank 1 (BASIC).
-    b.machine.attach_cartridge(pbCartridgeImage.get(),
-                               static_cast<size_t>(32) * 0x4000);
+    // Plus: hand the memory device the WHOLE parsed image (32 x 16K banks, the
+    // unused ones zeroed; 96 for a PicoGX .xpr) so RMR2 / ROM-select can page
+    // any bank — not just the flat 0+1 loaded above. Lower ROM boots bank 0
+    // (OS), upper bank 1 (BASIC).
+    b.machine.attach_cartridge(pbCartridgeImage.get(), cpr_image_bytes());
   }
   pgx_plug(b);  // the PicoGX save channel, when enabled
   b.amsdos = read_file(CPC.rom_path + "/amsdos.rom");
@@ -2026,8 +2027,7 @@ void subcycle_bridge_attach_cartridge() {
   if (!g_bridge.active || pbCartridgeImage == nullptr) return;
   // the outgoing cartridge's last commit, before its save buffer goes
   pgx_write_pending(g_bridge, true);
-  g_bridge.machine.attach_cartridge(pbCartridgeImage.get(),
-                                    static_cast<size_t>(32) * 0x4000);
+  g_bridge.machine.attach_cartridge(pbCartridgeImage.get(), cpr_image_bytes());
   pgx_plug(g_bridge);
 }
 

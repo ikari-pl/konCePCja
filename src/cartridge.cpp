@@ -1,4 +1,4 @@
-// konCePCja — loading of Plus-range cartridge files (.cpr).
+// konCePCja — loading of Plus-range cartridge files (.cpr, PicoGX .xpr).
 
 #include "cartridge.h"
 
@@ -12,13 +12,16 @@
 #include "log.h"
 #include "types.h"
 
-constexpr dword CARTRIDGE_NB_PAGES = 32;
+constexpr dword CARTRIDGE_NB_PAGES = 32;  // one 512 KiB block
 constexpr dword CARTRIDGE_PAGE_SIZE = 16 * 1024;
 constexpr dword CARTRIDGE_MAX_SIZE = CARTRIDGE_NB_PAGES * CARTRIDGE_PAGE_SIZE;
+// A PicoGX .xpr: up to three blocks of 32 pages (its firmware's 1.5 MiB).
+constexpr dword XPR_MAX_PAGES = 3 * CARTRIDGE_NB_PAGES;
 
-// The parsed cartridge image (32 sequential 16 KiB pages) and a per-page
-// pointer table into it. Consumed by the board bring-up (Plus boot) and
-// the ROM banking code.
+// The parsed cartridge image (sequential 16 KiB pages: 32 for a .cpr or a
+// one-block .xpr, 96 for a larger .xpr) and a per-page pointer table into
+// its first block. Consumed by the board bring-up (Plus boot) and the ROM
+// banking code.
 extern std::unique_ptr<byte[]> pbCartridgeImage;
 std::unique_ptr<byte[]> pbCartridgeImage = nullptr;
 extern byte* pbCartridgePages[CARTRIDGE_NB_PAGES];
@@ -28,9 +31,14 @@ extern byte* pbROMlo;
 
 namespace {
 
-// Makes `image` the cartridge and rebuilds the page table.
-void cartridge_init(std::unique_ptr<byte[]> image) {
+dword cartridge_pages = 0;  // pages in the image cartridge_init installed
+const byte* cartridge_paged = nullptr;  // ...and that image
+
+// Makes `image` (`pages` pages) the cartridge and rebuilds the page table.
+void cartridge_init(std::unique_ptr<byte[]> image, dword pages) {
   pbCartridgeImage = std::move(image);
+  cartridge_pages = pages;
+  cartridge_paged = pbCartridgeImage.get();
   for (dword i = 0; i < CARTRIDGE_NB_PAGES; ++i) {
     pbCartridgePages[i] = &pbCartridgeImage[i * CARTRIDGE_PAGE_SIZE];
   }
@@ -52,10 +60,94 @@ std::vector<byte> slurp(std::FILE* pfile) {
   return data;
 }
 
+// A PicoGX .xpr (RASM's BUILDCPR EXTENDED, the layout PicoGX firmware 1.2.2
+// loads): "RIFF" <le32 size> "CXME", an "NBBK" chunk of 2 bytes 00 20 (32
+// pages a block - the only value the firmware takes), then "CX" <hi> <lo>
+// chunks of 16 KiB, page hi * 256 + lo. Measured on a GX4000 + PicoGX
+// (test/cartridge/xpr/): a file of more than 32 pages switches blocks; one
+// of 1-32 pages never does, so it loads as a .cpr would. Pages the file
+// lacks are not defined by it: a PicoGX serves what an earlier cart left in
+// its memory. They read 0x00 here.
+int xpr_parse(const std::vector<byte>& data, dword totalSize,
+              std::unique_ptr<byte[]>& image, dword& pages) {
+  constexpr size_t kHeader = 12;
+  constexpr size_t kChunkHeader = 8;
+  const size_t end = std::min(data.size(), static_cast<size_t>(totalSize) + 8);
+  std::vector<bool> present(XPR_MAX_PAGES, false);
+  std::unique_ptr<byte[]> img(
+      new byte[static_cast<size_t>(XPR_MAX_PAGES) * CARTRIDGE_PAGE_SIZE]());
+  bool nbbk = false;
+  dword top = 0;  // highest page + 1
+  size_t cursor = kHeader;
+  while (cursor + kChunkHeader <= end) {
+    const byte* chunk = data.data() + cursor;
+    const dword size = read_le32(chunk + 4);
+    cursor += kChunkHeader;
+    if (cursor + size > data.size()) {
+      LOG_DEBUG("XPR: chunk past the end of the file");
+      return ERR_CPR_INVALID;
+    }
+    if (std::memcmp(chunk, "NBBK", 4) == 0) {
+      if (size != 2 || chunk[8] != 0x00 || chunk[9] != 0x20) {
+        LOG_DEBUG("XPR: NBBK is not 32 pages a block");
+        return ERR_CPR_INVALID;
+      }
+      nbbk = true;
+    } else if (chunk[0] == 'C' && chunk[1] == 'X') {
+      const dword page = (static_cast<dword>(chunk[2]) << 8) | chunk[3];
+      if (!nbbk) {
+        LOG_DEBUG("XPR: a page before NBBK");
+        return ERR_CPR_INVALID;
+      }
+      if (size != CARTRIDGE_PAGE_SIZE) {
+        LOG_DEBUG("XPR: page " << page << " is " << size << " bytes");
+        return ERR_CPR_INVALID;
+      }
+      if (page >= XPR_MAX_PAGES || present[page]) {
+        LOG_DEBUG("XPR: page " << page << " out of range or twice");
+        return ERR_CPR_INVALID;
+      }
+      present[page] = true;
+      std::memcpy(&img[static_cast<size_t>(page) * CARTRIDGE_PAGE_SIZE],
+                  data.data() + cursor, CARTRIDGE_PAGE_SIZE);
+      top = std::max(top, page + 1);
+    } else {
+      LOG_DEBUG("XPR: chunk '" << std::string(chunk, chunk + 4) << "' skipped");
+    }
+    cursor += (static_cast<size_t>(size) + 1) & ~size_t{1};  // RIFF pad
+  }
+  if (top == 0) {
+    LOG_DEBUG("XPR: no pages");
+    return ERR_CPR_INVALID;
+  }
+  pages = top > CARTRIDGE_NB_PAGES ? XPR_MAX_PAGES : CARTRIDGE_NB_PAGES;
+  dword missing = 0;
+  for (dword i = 0; i < pages; ++i) {
+    if (!present[i]) ++missing;
+  }
+  if (missing != 0 && pages == XPR_MAX_PAGES) {
+    LOG_INFO("XPR: " << missing << " of the " << pages
+                     << " pages are not in the file; they read 0x00 here "
+                        "(a PicoGX serves what an earlier cart left there)");
+  }
+  image = std::move(img);
+  return 0;
+}
+
 }  // namespace
+
+size_t cpr_image_bytes() {
+  if (pbCartridgeImage == nullptr) return 0;
+  // An image put in place by other means than cpr_load (a test's own) is
+  // what one always was before .xpr: one block of 32 pages.
+  if (pbCartridgeImage.get() != cartridge_paged) return CARTRIDGE_MAX_SIZE;
+  return static_cast<size_t>(cartridge_pages) * CARTRIDGE_PAGE_SIZE;
+}
 
 void cpr_eject() {
   pbCartridgeImage = nullptr;
+  cartridge_pages = 0;
+  cartridge_paged = nullptr;
   for (auto& page : pbCartridgePages) {
     page = nullptr;
   }
@@ -89,11 +181,20 @@ int cpr_load(std::FILE* pfile) {
     LOG_DEBUG("Cartridge file is not a RIFF file");
     return ERR_CPR_INVALID;
   }
+  const dword totalSize = read_le32(data.data() + 4);
+  if (std::memcmp(data.data() + 8, "CXME", 4) == 0) {
+    std::unique_ptr<byte[]> image;
+    dword pages = 0;
+    int const rc = xpr_parse(data, totalSize, image, pages);
+    if (rc != 0) return rc;
+    cartridge_init(std::move(image), pages);
+    pbROMlo = &pbCartridgeImage[0];
+    return 0;
+  }
   if (std::memcmp(data.data() + 8, "AMS!", 4) != 0) {
     LOG_DEBUG("Cartridge file is not a CPR file");
     return ERR_CPR_INVALID;
   }
-  const dword totalSize = read_le32(data.data() + 4);
   LOG_DEBUG("CPR size: " << totalSize);
 
   // Parsed into an image of its own, and made the cartridge only once it is
@@ -155,7 +256,7 @@ int cpr_load(std::FILE* pfile) {
   }
   LOG_DEBUG("Final offset: " << offset);
   LOG_DEBUG("Final cartridge offset: " << cartridgeOffset);
-  cartridge_init(std::move(image));
+  cartridge_init(std::move(image), CARTRIDGE_NB_PAGES);
   pbROMlo = &pbCartridgeImage[0];
   return 0;
 }

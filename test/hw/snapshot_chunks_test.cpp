@@ -954,12 +954,12 @@ TEST(MemoryStateLoad, OlderBlobsKeepTheLiveFirmware) {
   mem_poke_cpu(&a, 0x4000, 0x3C);  // base RAM, under no ROM
   std::vector<uint8_t> v3(a.state_size(a.self));
   a.save(a.self, v3.data());
-  ASSERT_EQ(v3[0], 3);
-  const size_t s3 = mem_blob_state_size(3);
+  ASSERT_EQ(v3[0], 4);
+  const size_t s3 = mem_blob_state_size(4);  // the current blob's state
 
-  for (uint8_t ver : {uint8_t{1}, uint8_t{2}}) {
+  for (uint8_t ver : {uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
     const size_t sv = mem_blob_state_size(ver);
-    ASSERT_LT(sv, s3);
+    ASSERT_LE(sv, s3);  // v3 = v4's size (its fields fill the padding)
     std::vector<uint8_t> old(1 + sv + exp_a.size());
     old[0] = ver;
     std::memcpy(old.data() + 1, v3.data() + 1, sv);

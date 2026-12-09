@@ -125,9 +125,9 @@ void usage(std::ostream& os, const char* progPath, int errcode) {
         "various CPC ports.\n";
   os << "Ports files are identified by their extension. Supported formats are "
         ".dsk, .ipf or .raw (disk), .scp, .hfe or .a2r (flux disk, drive A "
-        "only), .cdt or .voc (tape), .cpr (cartridge), .sna (snapshot), "
-        "or .zip (archive containing one or more of the supported ports "
-        "files).\n";
+        "only), .cdt or .voc (tape), .cpr or .xpr (cartridge), .sna "
+        "(snapshot), or .zip (archive containing one or more of the supported "
+        "ports files).\n";
   os << "\nExample: " << progname << " sorcery.dsk\n";
   os << "\nPress F1 when the emulator is running to show the in-application "
         "option menu.\n";

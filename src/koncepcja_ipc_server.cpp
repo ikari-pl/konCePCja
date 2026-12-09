@@ -1493,7 +1493,7 @@ void init_command_registry() {
       "Drive A.\n"
       "          Flux formats are Drive A only — the FDC's flux capture is "
       "side-0/drive-A.\n"
-      "  Tapes   (.cdt .voc), snapshots (.sna), cartridges (.cpr), raw "
+      "  Tapes   (.cdt .voc), snapshots (.sna), cartridges (.cpr .xpr), raw "
       "binaries (.bin at 0x6000).\n"
       "  Archives (.zip) load their first supported media member, matching the "
       "CLI and drag/drop paths.");
@@ -2440,7 +2440,7 @@ std::string handle_command(const std::string& line) {
         ipc_mru_stage(&t_CPC::mru_tapes, path);
         return ok_with_context();
       }
-      if (ext == ".cpr") {
+      if (ext == ".cpr" || ext == ".xpr") {
         // Through the one function that swaps a cartridge under a built
         // machine: it holds the machine, points the board at the new image
         // and resets, as the menu and a dropped file do.

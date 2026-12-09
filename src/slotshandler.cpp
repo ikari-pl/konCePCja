@@ -1,4 +1,4 @@
-// konCePCja — media manager: routes .dsk/.cdt/.voc/.sna/.cpr/.ipf/.raw
+// konCePCja — media manager: routes .dsk/.cdt/.voc/.sna/.cpr/.xpr/.ipf/.raw
 // (optionally inside .zip archives) into the machine's drive, tape, snapshot
 // and cartridge slots, and keeps the host-side t_drive/t_track views (the
 // disc tools' parse target) in sync with what the sub-cycle engine plays.
@@ -117,6 +117,8 @@ file_loader files_loader_list[] = {
     {DRIVE::TAPE, ".voc", &tape_insert, &tape_insert},
 
     {DRIVE::CARTRIDGE, ".cpr", &cartridge_load, &cartridge_load},
+
+    {DRIVE::CARTRIDGE, ".xpr", &cartridge_load, &cartridge_load},
 };
 }  // namespace
 
@@ -158,7 +160,7 @@ void fillSlots(std::vector<std::string> slot_list, t_CPC& CPC) {
       {CPC.driveB, ".dsk.ipf.raw", "drive B disk"},
       {CPC.snapshot, ".sna", "CPC state snapshot"},
       {CPC.tape, ".cdt.voc", "tape"},
-      {CPC.cartridge, ".cpr", "cartridge"},
+      {CPC.cartridge, ".cpr.xpr", "cartridge"},
   };
 
   for (const auto& arg : slot_list) {
@@ -1234,7 +1236,7 @@ std::string drive_extensions(const DRIVE drive) {
     case DRIVE::SNAPSHOT:
       return ".sna";
     case DRIVE::CARTRIDGE:
-      return ".cpr";
+      return ".cpr.xpr";
   }
   LOG_ERROR("Unsupported drive type: " << static_cast<int>(drive))
   return "";

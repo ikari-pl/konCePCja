@@ -141,7 +141,7 @@ Options:
   -F/--fps                 Log once-per-second FPS to stdout
 
 Slot files: .dsk/.ipf/.raw (disk), .scp/.hfe/.a2r (flux disk, drive A only),
-.cdt/.voc (tape), .cpr (cartridge), .sna (snapshot), .zip (archive of any
+.cdt/.voc (tape), .cpr/.xpr (cartridge), .sna (snapshot), .zip (archive of any
 of the above)
 ```
 

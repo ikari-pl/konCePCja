@@ -6,7 +6,8 @@
 ## Purpose
 Small cartridge fixtures for the 6128+ cartridge loader. A `.cpr` file is an
 Amstrad CPC+ cartridge image in RIFF format (a chunked container with an
-`AMS!` header). These files let `test/cartridge.cpp` and `test/slothandler.cpp`
+`AMS!` header); a PicoGX `.xpr` is the same container with a `CXME` header
+and numbered pages (`../../docs/hardware/picogx.md` §6). These files let `test/cartridge.cpp` and `test/slothandler.cpp`
 check how the loader treats good and bad input.
 
 ## Key Files
@@ -17,6 +18,7 @@ check how the loader treats good and bad input.
 | `invalid_noriff.cpr` | File without the RIFF header; must be refused. |
 | `invalid_noams.cpr` | RIFF file without the `AMS!` form; load returns `ERR_CPR_INVALID`. |
 | `testplus.zip` | A zip holding a cartridge; `fillSlotsOneZippedCprFile` in `slothandler.cpp` checks that `fillSlots` puts it in the cartridge slot (it only sorts the name into a slot; it does not load it). |
+| `xpr/` | The PicoGX `.xpr` test carts (sources, `build.py`, the six built carts, a README with what each shows and what a GX4000 + PicoGX showed). Run on hardware, not by a unit test; `test/cartridge.cpp` builds its `.xpr` images in memory. |
 
 ## For AI Agents
 ### Working In This Directory

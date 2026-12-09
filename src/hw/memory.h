@@ -61,11 +61,15 @@ void mem_attach_expansion(const Device* dev, uint8_t* buf, size_t len);
 void mem_attach_rom(const Device* dev, uint8_t n, const uint8_t* data);
 
 /* Plus (6128+) cartridge: overlay the low/high ROM windows with a parsed CPR
- * image (`bytes` = whole 16K banks, caller-owned, up to 32 banks). Enables
+ * image (`bytes` = whole 16K banks, caller-owned: up to 32 banks, or a PicoGX
+ * .xpr of 96 = three 512K blocks that a read of bank 0 at 0x3FFC-0x3FFF
+ * switches - docs/hardware/picogx.md §6). Enables
  * cartridge banking — low ROM = RMR2-selected bank (boots bank 0 = OS), high
  * ROM = ROM-select-mapped bank (boots bank 1 = BASIC). Live wiring; bytes < 16K
  * (or a non-Plus machine) leaves it a plain ROM box. */
 void mem_load_cartridge(const Device* dev, const uint8_t* image, size_t bytes);
+/* The .xpr block the cartridge banks index (0-2; 0 for a .cpr). */
+uint8_t mem_cart_block(const Device* dev);
 
 /* PicoGX cartridge save channel (docs/hardware/picogx.md): plug with a
  * host-owned 16K buffer (the .SAV contents), nullptr unplugs.  The commit
@@ -140,7 +144,8 @@ typedef enum MemSlotKind : uint8_t {
   MEM_SLOT_RAM = 0,       /* number = physical RAM page (PAL table, 0-7) */
   MEM_SLOT_LOWER_ROM = 1, /* number = 0 (the firmware) */
   MEM_SLOT_UPPER_ROM = 2, /* number = ROM serving it (0 = the built-in one) */
-  MEM_SLOT_CART = 3,      /* Plus: number = the cartridge bank serving it */
+  MEM_SLOT_CART = 3,      /* Plus: number = the cartridge image page serving
+                             it (the bank; on a .xpr 32 x block + bank) */
   MEM_SLOT_ASIC = 4       /* Plus: the ASIC register page (&4000-&7FFF) */
 } MemSlotKind;
 typedef struct MemSlotSource {

@@ -1118,7 +1118,7 @@ TEST(PicoGx, SaveLoadKeepsAHalfSeenSequenceAndTheBusyTime) {
     a.read(0x25C4);
     std::vector<uint8_t> blob(a.rig.dev.state_size(a.rig.dev.self));
     a.rig.dev.save(a.rig.dev.self, blob.data());
-    EXPECT_EQ(blob[0], 3);
+    EXPECT_EQ(blob[0], 4);
 
     PgxRig b(p);
     mem_picogx_set_busy_frames(&b.rig.dev, 4);
@@ -1141,14 +1141,16 @@ TEST(PicoGx, SaveLoadKeepsAHalfSeenSequenceAndTheBusyTime) {
   }
 }
 
-// Older blobs: v1 (no PicoGX tail) and v2 (no busy time). The expansion RAM
-// appended after the struct is found at the OLD struct size, and the
-// recogniser is idle (v1) or carried (v2).
-TEST(PicoGx, V1AndV2BlobsStillLoad) {
+// Older blobs: v1 (no PicoGX tail), v2 (no busy time) and v3 (no .xpr
+// block). The expansion RAM appended after the struct is found at the OLD
+// struct size, and the recogniser is idle (v1) or carried (v2, v3).
+TEST(PicoGx, V1ToV3BlobsStillLoad) {
   ASSERT_GT(mem_blob_state_size(1), 0u);
   ASSERT_GT(mem_blob_state_size(2), mem_blob_state_size(1));
   ASSERT_GT(mem_blob_state_size(3), mem_blob_state_size(2));
-  EXPECT_EQ(mem_blob_state_size(4), 0u);
+  // v4's bytes fit in v3's tail padding: the same size, a later version.
+  ASSERT_GE(mem_blob_state_size(4), mem_blob_state_size(3));
+  EXPECT_EQ(mem_blob_state_size(5), 0u);
 
   PgxRig a(PgxPath::Fast);
   std::vector<uint8_t> exp_a(0x10000);
@@ -1159,9 +1161,9 @@ TEST(PicoGx, V1AndV2BlobsStillLoad) {
   a.read(0x133C);  // mid-sequence in write mode
   std::vector<uint8_t> v3(a.rig.dev.state_size(a.rig.dev.self));
   a.rig.dev.save(a.rig.dev.self, v3.data());
-  const size_t s3 = mem_blob_state_size(3);
+  const size_t s3 = mem_blob_state_size(4);  // the current blob's state
 
-  for (uint8_t ver : {uint8_t{1}, uint8_t{2}}) {
+  for (uint8_t ver : {uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
     const size_t sv = mem_blob_state_size(ver);
     std::vector<uint8_t> old(1 + sv + exp_a.size());
     old[0] = ver;
@@ -1345,4 +1347,207 @@ TEST(Memory, SlotSourceNamesCartridgeBanksOnAPlus) {
   EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 1);  // boot: BASIC bank
   mem_fast_io_write(&rig.dev, 0xDF00, 7);             // AMSDOS -> bank 3
   EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 3);
+}
+
+// ---- PicoGX .xpr carts: the block switch (docs/hardware/picogx.md §6,
+// measured on a GX4000 + PicoGX: test/cartridge/xpr/). Every byte of bank
+// k of block b reads 32b + k, so a byte names its block and bank. (RMR2's
+// low-ROM slots need the ASIC; xpr_test.xpr covers them on the board.)
+namespace {
+
+std::vector<uint8_t> xpr_image(int banks) {
+  std::vector<uint8_t> cart(static_cast<size_t>(banks) * 0x4000);
+  for (size_t i = 0; i < cart.size(); ++i)
+    cart[i] = static_cast<uint8_t>(i >> 14);
+  return cart;
+}
+
+// One whole read access, then a resting tick (the strobes drop between
+// accesses on a real bus; the cartridge counts one switch per access).
+uint8_t rd1(MemRig& rig, uint16_t addr) {
+  const uint8_t v = rd(rig, addr);
+  rig.board.bus = bus_resting();
+  board_tick(&rig.board);
+  return v;
+}
+
+void io_at(MemRig& rig, uint16_t port, uint8_t data) {
+  rig.board.bus = bus_resting();
+  rig.board.bus.cpu.iorq = true;
+  rig.board.bus.cpu.wr = true;
+  rig.board.bus.cpu.addr = port;
+  rig.board.bus.cpu.data = data;
+  board_tick(&rig.board);
+  rig.board.bus = bus_resting();
+  board_tick(&rig.board);
+}
+
+}  // namespace
+
+TEST(Memory, XprReadOfBank0TopSelectsTheBlock) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> cart = xpr_image(96);
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  EXPECT_EQ(rd1(rig, 0x0000), 0) << "power-on: the first block";
+  EXPECT_EQ(rd1(rig, 0xC000), 1);
+
+  EXPECT_EQ(rd1(rig, 0x3FFE), 0) << "the trigger: the old block's byte";
+  EXPECT_EQ(mem_cart_block(&rig.dev), 1);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 0).number, 32) << "names the page";
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 33);
+  EXPECT_EQ(rd1(rig, 0x0000), 32) << "the next read: the second block";
+  EXPECT_EQ(rd1(rig, 0xC000), 33);
+
+  EXPECT_EQ(rd1(rig, 0x3FFD), 32);
+  EXPECT_EQ(rd1(rig, 0x0000), 64) << "0x3FFD: the third block";
+  EXPECT_EQ(rd1(rig, 0x3FFC), 64);
+  EXPECT_EQ(mem_cart_block(&rig.dev), 2) << "0x3FFC: no change";
+  EXPECT_EQ(rd1(rig, 0x3FFF), 64);
+  EXPECT_EQ(rd1(rig, 0x0000), 0) << "0x3FFF: the first block";
+}
+
+TEST(Memory, XprSwitchesThroughTheUpperRomOnlyForBank0) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> cart = xpr_image(96);
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  io_at(rig, 0xDF00, 0x81);  // bank 1 as the upper ROM
+  EXPECT_EQ(rd1(rig, 0xFFFE), 1);
+  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "bank 1 never switches";
+  io_at(rig, 0xDF00, 0x80);  // bank 0 as the upper ROM
+  EXPECT_EQ(rd1(rig, 0xFFFE), 0);
+  EXPECT_EQ(mem_cart_block(&rig.dev), 1) << "the cartridge's address, not "
+                                            "the CPU's";
+  EXPECT_EQ(rd1(rig, 0x0000), 32);
+}
+
+TEST(Memory, XprWritesAndPeeksNeverSwitch) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> cart = xpr_image(96);
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  wr(rig, 0x3FFE, 0x55);
+  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "a write never reaches the cart";
+  EXPECT_EQ(mem_peek_cpu(&rig.dev, 0x3FFE), 0);
+  uint8_t range[4];
+  mem_peek_cpu_range(&rig.dev, 0x3FFC, range, sizeof(range));
+  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "debugger reads are not bus reads";
+}
+
+TEST(Memory, XprHoldsTheOldByteForTheWholeAccess) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> cart = xpr_image(96);
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  for (int t = 0; t < 4; ++t) {  // one access held over several ticks
+    EXPECT_EQ(rd(rig, 0x3FFE), 0) << "tick " << t;  // strobes kept up
+  }
+  EXPECT_EQ(mem_cart_block(&rig.dev), 1) << "switched once, on the first";
+  rig.board.bus = bus_resting();
+  board_tick(&rig.board);
+  EXPECT_EQ(rd1(rig, 0x3FFE), 32) << "a new access: the new block";
+}
+
+TEST(Memory, XprFastSeamSwitchesAsTheBusPath) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> cart = xpr_image(96);
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  EXPECT_EQ(mem_fast_read(&rig.dev, 0x3FFD), 0) << "the old block's byte";
+  EXPECT_EQ(mem_fast_read(&rig.dev, 0x0000), 64);
+  EXPECT_EQ(mem_fast_read(&rig.dev, 0xC000), 65);
+  for (uint16_t a : {0x0000, 0x3FFB, 0xC000, 0xFFFF})
+    EXPECT_EQ(mem_fast_read(&rig.dev, a), mem_peek_cpu(&rig.dev, a)) << a;
+  mem_fast_io_write(&rig.dev, 0xDF00, 0x81);
+  EXPECT_EQ(mem_fast_read(&rig.dev, 0xFFFF), 65);
+  EXPECT_EQ(mem_cart_block(&rig.dev), 2) << "bank 1 never switches";
+  mem_fast_io_write(&rig.dev, 0xDF00, 0x80);
+  EXPECT_EQ(mem_fast_read(&rig.dev, 0xFFFF), 64);
+  EXPECT_EQ(mem_fast_read(&rig.dev, 0x0000), 0) << "0xFFFF = bank 0's 0x3FFF";
+  mem_fast_write(&rig.dev, 0x3FFE, 0x55);
+  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "writes never switch";
+}
+
+TEST(Memory, XprOfOneBlockOrACprNeverSwitches) {
+  for (int banks : {32, 4}) {
+    MemRig rig;
+    make_mem(rig);
+    std::vector<uint8_t> cart = xpr_image(banks);
+    mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+    EXPECT_EQ(rd1(rig, 0x3FFE), 0);
+    EXPECT_EQ(mem_fast_read(&rig.dev, 0x3FFD), 0);
+    EXPECT_EQ(mem_cart_block(&rig.dev), 0) << banks << " banks";
+    EXPECT_EQ(rd1(rig, 0xC000), 1);
+  }
+}
+
+TEST(Memory, XprNoSwitchInTheSaveChannelsReadOrWriteMode) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> cart = xpr_image(96);
+  std::vector<uint8_t> save(0x4000, 0x00);
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  mem_attach_picogx(&rig.dev, save.data());
+  auto cmd = [&](uint16_t n) {
+    rd1(rig, 0x133C);
+    rd1(rig, 0x25C4);
+    rd1(rig, n);
+  };
+  cmd(6);  // write mode
+  rd1(rig, 0x0042);
+  rd1(rig, 0x3FFE);  // data: stored, no switch (measured)
+  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "write mode";
+  cmd(7);  // stop: commit
+  EXPECT_EQ(save[0], 0x42);
+  EXPECT_EQ(save[1], 0xFE) << "the 0x3FFE read was stored as data";
+  cmd(5);  // read mode
+  EXPECT_EQ(rd1(rig, 0x0001), 0xFE);
+  rd1(rig, 0x3FFE);
+  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "read mode";
+  cmd(7);
+  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "nor after the stop";
+  rd1(rig, 0x3FFE);
+  EXPECT_EQ(mem_cart_block(&rig.dev), 1) << "normal mode: it switches";
+}
+
+TEST(Memory, XprBlockIsStateResetAndBlobV4) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> cart = xpr_image(96);
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  rd1(rig, 0x3FFD);
+  ASSERT_EQ(mem_cart_block(&rig.dev), 2);
+  std::vector<uint8_t> blob(rig.dev.state_size(rig.dev.self));
+  rig.dev.save(rig.dev.self, blob.data());
+  EXPECT_EQ(blob[0], 4);
+
+  MemRig other;
+  make_mem(other);
+  mem_load_cartridge(&other.dev, cart.data(), cart.size());
+  other.dev.load(other.dev.self, blob.data());
+  EXPECT_EQ(mem_cart_block(&other.dev), 2);
+  EXPECT_EQ(rd1(other, 0x0000), 64);
+  EXPECT_EQ(mem_fast_read(&other.dev, 0xC000), 65);
+
+  blob[0] = 3;  // a v3 blob predates the block: the first
+  other.dev.load(other.dev.self, blob.data());
+  EXPECT_EQ(mem_cart_block(&other.dev), 0);
+  EXPECT_EQ(rd1(other, 0x0000), 0);
+
+  // A blob can come from a file: one saved in the third block of a 1.5 MB
+  // .xpr, loaded with a 512K cart in the port, stays inside that cart.
+  MemRig small;
+  make_mem(small);
+  std::vector<uint8_t> cpr = xpr_image(32);
+  mem_load_cartridge(&small.dev, cpr.data(), cpr.size());
+  blob[0] = 4;
+  small.dev.load(small.dev.self, blob.data());
+  EXPECT_EQ(mem_cart_block(&small.dev), 0);
+  EXPECT_EQ(rd1(small, 0x0000), 0);
+  EXPECT_EQ(mem_fast_read(&small.dev, 0xC000), 1);
+
+  board_reset(&rig.board);  // konCePCja's reset stands for the power-on
+  EXPECT_EQ(mem_cart_block(&rig.dev), 0);
+  EXPECT_EQ(rd1(rig, 0x0000), 0);
 }

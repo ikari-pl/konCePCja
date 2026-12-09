@@ -18,6 +18,7 @@ One specification per chip, board or medium format that the emulator models. Two
 | `tape-device.md`, `tape-remote-cable.md` | Cassette deck Device (`src/hw/tape.*`) and the host-side cable for a real deck. |
 | `m4-board.md`, `m4-device.md` | Real M4 Board reference and the Device spec. `m4-device.md` is headed "DESIGN DRAFT"; the golden master it names is `src/m4board.cpp`. |
 | `symbiface-device.md`, `amx-mouse-device.md`, `amdrum-device.md`, `light-gun-device.md`, `multiface-device.md`, `printer-device.md`, `plotter-device.md`, `rs232-device.md`, `smartwatch-device.md`, `picogx.md`, `v9990.md` | Peripheral specs. Code is in `src/hw/` under the matching name (`amx`, `amdrum`, `light_gun`, `mf2`, `printer`, `plotter_hp7470a`, `rs232`, `smartwatch`, `symbiface`). |
+| `picogx-xpr/` | Photos of the `.xpr` test carts (`test/cartridge/xpr/`) on a GX4000 + PicoGX: the evidence behind the HARDWARE marks of `picogx.md` §6. |
 | `silicon-disc-device.md` | Explains why the Silicon Disc is not a bus Device. Code: `src/silicon_disc.*`. |
 | `probe-device.md` | The bus probe used by the debugger for breakpoints and watchpoints. Code: `src/hw/probe.*`. |
 | `usb-fdd-bridge-plan.md`, `drive-sound-corpus-plan.md` | Planning documents for hardware and a recording corpus; not specs of shipped behaviour. |
