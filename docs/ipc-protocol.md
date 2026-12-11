@@ -846,19 +846,6 @@ button drive. `help tape` on the port shows the same usage.
 | `tape linein on [left\|right\|mix]` / `tape linein off` | Record from the host's line/mic input as if from tape (`ERR 503 no-recording-device`) |
 
 
-## Cartridge
-
-The Plus cartridge port. `help cart` on the port shows the same usage.
-
-| Command | Description |
-|---------|-------------|
-| `cart status` | `OK present=<0 or 1> block=<n> banks=<n> file="<path>"` — `block` is the PicoGX `.xpr` block the cartridge banks index (0-2; always 0 for a `.cpr` or with nothing loaded), `banks` the 16K pages the loaded image was allocated with (32 for a `.cpr`, 96 for a three-block `.xpr`, 0 when none); read off the memory device under a pause lease. `present`/`file` are what the host last put in the port |
-
-```bash
-# What cartridge is in the port, and which .xpr block it is on
-echo "cart status" | nc -w 1 localhost 6543
-```
-
 ```bash
 # List files on drive A
 echo "disk ls A" | nc -w 1 localhost 6543
@@ -873,6 +860,19 @@ echo "disk sector read A 0 0 C1" | nc -w 1 localhost 6543
 echo "disk status A" | nc -w 1 localhost 6543
 echo "disk save A /tmp/out.dsk" | nc -w 1 localhost 6543
 echo "disk eject A" | nc -w 1 localhost 6543
+```
+
+## Cartridge
+
+The Plus cartridge port. `help cart` on the port shows the same usage.
+
+| Command | Description |
+|---------|-------------|
+| `cart status` | `OK present=<0 or 1> block=<n> banks=<n> file="<path>"` — `block` is the PicoGX `.xpr` block the cartridge banks index (0-2; always 0 for a `.cpr` or with nothing loaded), `banks` the 16K pages the loaded image was allocated with (32 for a `.cpr` or a one-block `.xpr`, 96 for a larger one, 0 when none); read off the memory device under a pause lease. `present`/`file` are what the host last put in the port |
+
+```bash
+# What cartridge is in the port, and which .xpr block it is on
+echo "cart status" | nc -w 1 localhost 6543
 ```
 
 ## Recording

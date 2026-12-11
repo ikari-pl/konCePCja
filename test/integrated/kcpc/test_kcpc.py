@@ -3993,6 +3993,7 @@ def test_fdc_chip_and_media_events() -> None:
         assert info.present and Path(info.path) == tape, info
         assert info.generation == inserted, (info, inserted)
         assert info.tape.blocks == 1, info
+        assert info.cart is None, info   # not the cartridge slot
 
         # Nothing of this reached the client that asked for RUN events only.
         deaf.ping()

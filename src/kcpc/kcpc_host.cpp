@@ -1466,7 +1466,10 @@ Status kcpc_host_media_info(kcpc::MediaInfo& info) {
     if (slot == kcpc::MediaSlot::kCartridge) {
       const Device* mem = machine->memory();
       cart.block = mem_cart_block(mem);
-      cart.banks = static_cast<std::uint8_t>(mem_cart_banks(mem));
+      int const banks = mem_cart_banks(mem);
+      // The wire field is a u8; the loaders cap the image at 96 pages, but
+      // mem_load_cartridge is public and computes bytes/16K unbounded.
+      cart.banks = static_cast<std::uint8_t>(banks > 255 ? 255 : banks);
       return Status::kOk;
     }
     const Device* fdc = machine->fdc();

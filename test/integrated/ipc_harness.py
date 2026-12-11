@@ -3890,35 +3890,76 @@ def test_cart_status_reports_the_block():
     new `cart status` does: present/file from the host's media state, and
     block/banks read off the memory device under a pause lease. A load
     resets the block to 0, so with the machine paused the reply is exact.
+    A CPU read of bank 0 at 0x3FFE then switches to block 1 (measured on a
+    GX4000, #213), which this test drives with two poked instructions.
     """
     print("Running cart status test...")
-    xpr = PROJECT_ROOT / 'test' / 'cartridge' / 'xpr' / 'xpr_q96.xpr'
+    xpr_dir = PROJECT_ROOT / 'test' / 'cartridge' / 'xpr'
+    xpr32, xpr96 = xpr_dir / 'xpr_q32.xpr', xpr_dir / 'xpr_q96.xpr'
     cpr = PROJECT_ROOT / 'rom' / 'system.cpr'
-    for f in (xpr, cpr):
+    for f in (xpr32, xpr96, cpr):
         if not f.exists():
             print(f"FAIL: {f} is missing")
             return False
+
+    def expect(resp, *want):
+        return all(w in resp for w in want), resp
+
+    # A machine with no cartridge in the port: present=0, block=0, banks=0.
+    # Bad arguments are refused.
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start the default model")
+            return False
+        ipc = emu.ipc
+        ok, resp = ipc.send_command('cart status')
+        good, resp = expect(resp, 'present=0', 'block=0', 'banks=0', 'file=""')
+        if not ok or not good:
+            print(f"FAIL: cart status with no cartridge: {resp}")
+            return False
+        for bad in ('cart', 'cart foo'):
+            ok, resp = ipc.send_command(bad)
+            if ok or 'ERR 400' not in resp:
+                print(f"FAIL: '{bad}' should be ERR 400, got: {resp}")
+                return False
+
     with EmulatorRunner() as emu:
         if not emu.start('-O', 'system.model=3'):
             print("FAIL: Could not start 6128+")
             return False
         ipc = emu.ipc
         ipc.pause()
-        for path, banks in ((cpr, 32), (xpr, 96)):
+        for path, banks in ((cpr, 32), (xpr32, 32), (xpr96, 96)):
             ok, resp = ipc.send_command(f'load {path}')
             if not ok:
                 print(f"FAIL: load {path.name}: {resp}")
                 return False
             ok, resp = ipc.send_command('cart status')
-            if not ok:
-                print(f"FAIL: cart status: {resp}")
+            good, resp = expect(resp, 'present=1', 'block=0',
+                                 f'banks={banks}', str(path))
+            if not ok or not good:
+                print(f"FAIL: cart status after {path.name}: {resp}")
                 return False
-            missing = [w for w in ('present=1', 'block=0', f'banks={banks}',
-                                   str(path)) if w not in resp]
-            if missing:
-                print(f"FAIL: cart status after {path.name}: {resp} "
-                      f"(missing {missing})")
-                return False
+        # ld a,(0x3FFE) : jr $ — the read of bank 0's top word switches the
+        # .xpr to block 1 (0x3FFE's low 2 bits are 10); the loop keeps the
+        # machine in RAM so the low ROM window stays on bank 0.
+        ok, resp = ipc.send_command('mem write 0x8000 3AFE3F18FE')
+        if not ok:
+            print(f"FAIL: mem write: {resp}")
+            return False
+        ok, resp = ipc.send_command('reg set PC 0x8000')
+        if not ok:
+            print(f"FAIL: reg set PC: {resp}")
+            return False
+        ipc.run()
+        if not ipc.wait_vbl(5):
+            print("FAIL: no frames after the poke")
+            return False
+        ok, resp = ipc.send_command('cart status')
+        good, resp = expect(resp, 'present=1', 'block=1', 'banks=96')
+        if not ok or not good:
+            print(f"FAIL: cart status after the block switch: {resp}")
+            return False
         print("PASS: cart status reports the cartridge block")
         return True
 

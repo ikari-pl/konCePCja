@@ -1446,7 +1446,8 @@ void init_command_registry() {
       "status: OK present=<0|1> block=<n> banks=<n> file=\"<path>\". block is "
       "the PicoGX .xpr block the cartridge banks index (0-2; always 0 for a "
       ".cpr or with no cartridge), banks the 16K pages the loaded image was "
-      "allocated with (32 for a .cpr, 96 for a three-block .xpr, 0 when none). "
+      "allocated with (32 for a .cpr or a one-block .xpr, 96 for a larger one, "
+      "0 when none). "
       "block/banks are read off the memory device under a pause lease; "
       "present/file are what the host last put in the port.");
   register_command(
@@ -2769,22 +2770,37 @@ std::string handle_command(const std::string& line) {
     }
     if (cmd == "cart") {
       if (parts.size() < 2 || parts[1] != "status") return "ERR 400 bad-args\n";
-      // What the host last put in the port: a lock, so not on the frame
-      // runner.
-      MediaState const held = media_state(MediaSlot::Cartridge);
-      std::ostringstream os;
-      os << "OK present=" << (held.present ? 1 : 0);
       // The memory device's half under a lease, so no frame runs while the
-      // block and the bank count are read.
+      // block and the bank count are read. Copy under the lease, format
+      // after it lets go.
       CpcPauseLease lease;
       if (!lease.idle()) return z80_not_idle(lease);
+      int block = 0;
+      int banks = 0;
       if (const subcycle::Machine* mach = subcycle_bridge_machine()) {
         const Device* mem = mach->memory();
-        os << " block=" << static_cast<int>(mem_cart_block(mem))
-           << " banks=" << mem_cart_banks(mem);
+        block = mem_cart_block(mem);
+        banks = mem_cart_banks(mem);
       }
       lease.restore_run_state();
-      os << " file=\"" << held.path << "\"\n";
+      // What the host last put in the port: a lock, so not on the frame
+      // runner. Read after the lease so a concurrent load cannot mix the
+      // two halves of the reply.
+      MediaState const held = media_state(MediaSlot::Cartridge);
+      // A path goes into a quoted, line-oriented field: escape what would
+      // break out of it.
+      std::string quoted;
+      for (char const c : held.path) {
+        if (c == '"' || c == '\\') {
+          quoted += '\\';
+          quoted += c;
+        } else if (static_cast<unsigned char>(c) >= 0x20) {
+          quoted += c;
+        }
+      }
+      std::ostringstream os;
+      os << "OK present=" << (held.present ? 1 : 0) << " block=" << block
+         << " banks=" << banks << " file=\"" << quoted << "\"\n";
       return os.str();
     }
     if (cmd == "tape") {

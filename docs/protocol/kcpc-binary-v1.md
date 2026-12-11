@@ -1783,7 +1783,7 @@ as `EVT_MEDIA_CHANGED`. A number above 3 is `BAD_PAYLOAD`.
   four more follow: `u8 block` (the PicoGX `.xpr` block the cartridge banks
   index, 0-2; always 0 for a `.cpr`), `u8 banks` (16K pages the loaded
   image was allocated with: 32 for a `.cpr` or a one-block `.xpr`, 96 for a
-  three-block one, 0 when none), 2 reserved bytes.
+  larger one, 0 when none), 2 reserved bytes.
   - `present`, `generation` and `path` are what `EVT_MEDIA_CHANGED` says:
     what the host last put in the slot.
   - `flags` is read off the machine, through the gate, so it pauses

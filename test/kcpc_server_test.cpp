@@ -3461,6 +3461,19 @@ TEST_F(KcpcMediaTest, OnlyTheControllerChangesAndAnyoneAsks) {
   EXPECT_EQ(info.present, 0);
   EXPECT_EQ(info.tape.motor, 1) << "the tape slot ends with the deck";
   EXPECT_EQ(info.tape.blocks, 3U);
+  EXPECT_EQ(info.cart.block, 0) << "the tape slot carries no cartridge tail";
+
+  // The cartridge slot ends with its own 4-byte tail.
+  exchange(*observer, Opcode::kMediaInfo, id++, slot_payload(3), frame);
+  ASSERT_EQ(frame.status(), Status::kOk);
+  kcpc::Reader c(frame.payload);
+  c.skip(4);
+  ASSERT_TRUE(kcpc::read_media_info(c, info));
+  EXPECT_EQ(c.remaining(), 0U) << "the cart slot ends with block+banks";
+  EXPECT_EQ(info.slot, 3);
+  EXPECT_EQ(info.cart.block, 0);
+  EXPECT_EQ(info.cart.banks, 0);
+  EXPECT_EQ(info.tape.block, 0U) << "the cart slot carries no deck";
 
   exchange(*observer, Opcode::kConfigGet, id++, text_payload("model"), frame);
   ASSERT_EQ(frame.status(), Status::kOk);

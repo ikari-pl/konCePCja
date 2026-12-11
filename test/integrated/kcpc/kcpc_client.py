@@ -773,7 +773,7 @@ class TapeState:
 class CartridgeState:
     """The cartridge port: the cartridge fields of MEDIA_INFO."""
     block: int   # the .xpr block the banks index (0-2; 0 for a .cpr)
-    banks: int   # 16K pages in the loaded image (0 when none)
+    banks: int   # pages the image was allocated with (32, or 96 above one block; 0 none)
 
     @staticmethod
     def read(fields: Fields) -> 'CartridgeState':

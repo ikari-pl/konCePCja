@@ -1257,6 +1257,8 @@ TEST(KcpcCodec, MediaInfoEndsWithTheDeckForTheTapeSlotOnly) {
   EXPECT_EQ(out.tape.motor, 1);
   EXPECT_EQ(out.tape.block, 7U);
   EXPECT_EQ(out.tape.blocks, 12U);
+  EXPECT_EQ(out.cart.block, 0) << "a tape reply carries no cartridge fields";
+  EXPECT_EQ(out.cart.banks, 0);
   // A tape reply without its deck is too short.
   Reader cut(t.data().data(), t.size() - 12);
   EXPECT_FALSE(kcpc::read_media_info(cut, out));
@@ -1271,6 +1273,9 @@ TEST(KcpcCodec, MediaInfoEndsWithTheCartridgeForTheCartSlotOnly) {
   Writer w;
   kcpc::write_media_info(w, cart);
   ASSERT_EQ(w.size(), 4U + 8U + 2U + 8U + 4U);
+  const std::vector<std::uint8_t>& b = w.data();
+  EXPECT_EQ(b[b.size() - 4], 2) << "block is the first tail byte";
+  EXPECT_EQ(b[b.size() - 3], 96) << "banks is the second";
   Reader r(w.data());
   kcpc::MediaInfo out;
   ASSERT_TRUE(kcpc::read_media_info(r, out));
@@ -1278,9 +1283,11 @@ TEST(KcpcCodec, MediaInfoEndsWithTheCartridgeForTheCartSlotOnly) {
   EXPECT_EQ(out.path, "game.xpr");
   EXPECT_EQ(out.cart.block, 2);
   EXPECT_EQ(out.cart.banks, 96);
-  // A cartridge reply without its block is too short.
-  Reader cut(w.data().data(), w.size() - 4);
-  EXPECT_FALSE(kcpc::read_media_info(cut, out));
+  // A cartridge reply cut anywhere inside its 4-byte tail is too short.
+  for (std::size_t cut = 1; cut <= 4; ++cut) {
+    Reader truncated(b.data(), b.size() - cut);
+    EXPECT_FALSE(kcpc::read_media_info(truncated, out)) << "cut " << cut;
+  }
 
   // Another slot does not carry it.
   kcpc::MediaInfo drive;

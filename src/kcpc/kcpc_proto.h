@@ -1450,7 +1450,7 @@ inline bool read_tape_state(Reader& r, TapeState& out) {
 struct CartridgeState {
   std::uint8_t block = 0;  // the .xpr block the banks index (0-2; 0 a .cpr)
   std::uint8_t banks =
-      0;  // pages the image was allocated with (32 or 96; 0 none)
+      0;  // pages the image was allocated with (32, or 96 above one block)
   std::uint16_t reserved = 0;
 };
 
