@@ -3961,30 +3961,34 @@ def test_cart_status_reports_the_block():
             print(f"FAIL: cart status after the block switch: {resp}")
             return False
         # Paths with a backslash, a quote or a control byte are escaped in the
-        # quoted file= field (\ -> \\, " -> \", <0x20/0x7F -> \xNN) and
-        # the reply stays one line with no raw control byte in it.
-        tmp = Path(tempfile.mkdtemp(prefix='koncpc_cart_esc_'))
-        try:
-            # A raw 0x0A cannot arrive through the newline-delimited load
-            # command, so the \x0a escape is only reachable via CLI args;
-            # 0x7F is POSIX-legal here and is covered.
-            for raw_name, escaped in (('we\\ird.cpr', 'we\\\\ird.cpr'),
-                                      ('we"ird.cpr', 'we\\"ird.cpr'),
-                                      ('we\x01ird.cpr', 'we\\x01ird.cpr'),
-                                      ('we\x7fird.cpr', 'we\\x7fird.cpr')):
-                weird = tmp / raw_name
-                weird.write_bytes(cpr.read_bytes())
-                ok, resp = ipc.send_command(f'load {weird}')
-                if not ok:
-                    print(f"FAIL: load {raw_name!r}: {resp}")
-                    return False
-                ok, resp = ipc.send_command('cart status')
-                if (not ok or escaped not in resp or chr(10) in resp
-                        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in resp)):
-                    print(f"FAIL: escaped file= for {raw_name!r}: {resp!r}")
-                    return False
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+        # quoted file= field (backslash and quote get a backslash prefix,
+        # <0x20/0x7F become \xNN) and the reply stays one line with no raw
+        # control byte in it. Windows forbids all of those bytes in file
+        # names (backslash is a path separator), so these cases are
+        # POSIX-only.
+        if os.name != 'nt':
+            tmp = Path(tempfile.mkdtemp(prefix='koncpc_cart_esc_'))
+            try:
+                # A raw 0x0A cannot arrive through the newline-delimited load
+                # command, so the \x0a escape is only reachable via CLI args;
+                # 0x7F is POSIX-legal here and is covered.
+                for raw_name, escaped in (('we\\ird.cpr', 'we\\\\ird.cpr'),
+                                          ('we"ird.cpr', 'we\\"ird.cpr'),
+                                          ('we\x01ird.cpr', 'we\\x01ird.cpr'),
+                                          ('we\x7fird.cpr', 'we\\x7fird.cpr')):
+                    weird = tmp / raw_name
+                    weird.write_bytes(cpr.read_bytes())
+                    ok, resp = ipc.send_command(f'load {weird}')
+                    if not ok:
+                        print(f"FAIL: load {raw_name!r}: {resp}")
+                        return False
+                    ok, resp = ipc.send_command('cart status')
+                    if (not ok or escaped not in resp or chr(10) in resp
+                            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in resp)):
+                        print(f"FAIL: escaped file= for {raw_name!r}: {resp!r}")
+                        return False
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
         print("PASS: cart status reports the cartridge block")
         return True
 
