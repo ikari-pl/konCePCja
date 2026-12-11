@@ -1449,7 +1449,9 @@ void init_command_registry() {
       "allocated with (32 for a .cpr or a one-block .xpr, 96 for a larger one, "
       "0 when none). "
       "block/banks are read off the memory device under the same pause lease "
-      "as present/file, which are what the host last put in the port.");
+      "as present/file, which are what the host last put in the port. In the "
+      "quoted file= field \\\" and \\\\ are backslash-escaped and control "
+      "bytes are \\xNN.");
   register_command(
       "tier", "CORE",
       "tier [get|status] | tier set auto|fast|wake|soldered|faithful",
