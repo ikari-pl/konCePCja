@@ -1448,8 +1448,8 @@ void init_command_registry() {
       ".cpr or with no cartridge), banks the 16K pages the loaded image was "
       "allocated with (32 for a .cpr or a one-block .xpr, 96 for a larger one, "
       "0 when none). "
-      "block/banks are read off the memory device under a pause lease; "
-      "present/file are what the host last put in the port.");
+      "block/banks are read off the memory device under the same pause lease "
+      "as present/file, which are what the host last put in the port.");
   register_command(
       "tier", "CORE",
       "tier [get|status] | tier set auto|fast|wake|soldered|faithful",

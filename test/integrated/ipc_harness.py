@@ -3965,9 +3965,13 @@ def test_cart_status_reports_the_block():
         # the reply stays one line with no raw control byte in it.
         tmp = Path(tempfile.mkdtemp(prefix='koncpc_cart_esc_'))
         try:
+            # A raw 0x0A cannot arrive through the newline-delimited load
+            # command, so the \x0a escape is only reachable via CLI args;
+            # 0x7F is POSIX-legal here and is covered.
             for raw_name, escaped in (('we\\ird.cpr', 'we\\\\ird.cpr'),
                                       ('we"ird.cpr', 'we\\"ird.cpr'),
-                                      ('we\x01ird.cpr', 'we\\x01ird.cpr')):
+                                      ('we\x01ird.cpr', 'we\\x01ird.cpr'),
+                                      ('we\x7fird.cpr', 'we\\x7fird.cpr')):
                 weird = tmp / raw_name
                 weird.write_bytes(cpr.read_bytes())
                 ok, resp = ipc.send_command(f'load {weird}')

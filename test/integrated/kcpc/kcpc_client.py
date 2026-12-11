@@ -772,7 +772,7 @@ class TapeState:
 @dataclass
 class CartridgeState:
     """The cartridge port: the cartridge fields of MEDIA_INFO."""
-    block: int   # the .xpr block the banks index (0-2; 0 for a .cpr or none)
+    block: int   # the .xpr block the cartridge banks index (0-2; 0 for a .cpr or none)
     banks: int   # pages the image was allocated with: 0 none, 32 a .cpr or
                  # a one-block .xpr, 96 a larger one
 

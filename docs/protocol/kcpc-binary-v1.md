@@ -1792,7 +1792,10 @@ as `EVT_MEDIA_CHANGED`. A number above 3 is `BAD_PAYLOAD`.
     bit 2 flux image. All three are 0 for the tape and the cartridge.
   - `playing` is the PLAY button, `motor` the relay the CPC switches.
   - the cartridge's `block`/`banks` are read off the memory device through
-    the gate, like the tape's deck fields.
+    the gate, like the tape's deck fields. The machine fields and
+    `present`/`path`/`generation` are read one after the other, not under
+    one lock, so a media change landing between them shows as a `generation`
+    newer than the tail describes — re-read on `EVT_MEDIA_CHANGED`.
 - **`TAPE_CONTROL` (`0x0803`)** — Request: `u8 action` (0 stop, 1 play,
   2 rewind, 3 seek; anything else `BAD_PAYLOAD`), 3 reserved bytes,
   `u32 block` (for seek). Reply: the tape fields of `MEDIA_INFO`, as the deck

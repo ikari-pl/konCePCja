@@ -602,7 +602,8 @@ struct FakeMedia {
       info.generation = generations[info.slot];
       info.path = path[info.slot];
       info.tape = tape;
-      if (info.slot == 3) info.cart = kcpc::CartridgeState{1, 96, 0};
+      if (info.slot == static_cast<std::uint8_t>(kcpc::MediaSlot::kCartridge))
+        info.cart = kcpc::CartridgeState{1, 96, 0};
       // The server keeps the slot that was asked for.
       info.slot = 0xEE;
       return Status::kOk;
