@@ -1791,7 +1791,7 @@ as `EVT_MEDIA_CHANGED`. A number above 3 is `BAD_PAYLOAD`.
     unsaved changes (written to since it was loaded or last written back),
     bit 2 flux image. All three are 0 for the tape and the cartridge.
   - `playing` is the PLAY button, `motor` the relay the CPC switches.
-  - the cartridge's `block`/`banks` are read off the memory device through
+  - `block`/`banks` are read off the memory device through
     the gate, like the tape's deck fields. The machine fields and
     `present`/`path`/`generation` are read one after the other, not under
     one lock, so a media change landing between them shows as a `generation`

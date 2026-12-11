@@ -1450,8 +1450,8 @@ void init_command_registry() {
       "0 when none). "
       "block/banks are read off the memory device under the same pause lease "
       "as present/file, which are what the host last put in the port. In the "
-      "quoted file= field \\\" and \\\\ are backslash-escaped and control "
-      "bytes are \\xNN.");
+      "quoted file= field \\\" and \\\\ are backslash-escaped; bytes below "
+      "0x20, and 0x7F itself, are \\xNN.");
   register_command(
       "tier", "CORE",
       "tier [get|status] | tier set auto|fast|wake|soldered|faithful",
