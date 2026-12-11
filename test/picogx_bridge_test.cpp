@@ -19,6 +19,7 @@
 #include "emu_frame.h"
 #include "koncepcja.h"
 #include "picogx_save_path.h"
+#include "slotshandler.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "z80_view.h"
@@ -58,6 +59,25 @@ TEST(PicoGxSavePath, AnArchiveIsNamedAfterItsEntry) {
             picogx_save_path("/games/pack.zip", "plus/Pang.cpr"));
   EXPECT_NE(picogx_save_path("/g/pack.zip", "a.cpr"),
             picogx_save_path("/g/pack.zip", "b.cpr"));
+}
+
+// An archive entry's name is not trusted to stay in the saves directory:
+// directories, a drive letter and "..", in either separator, are dropped.
+TEST(PicoGxSavePath, AnEntryNameCannotLeaveTheSavesDirectory) {
+  for (const char* entry :
+       {"D:evil.xpr", "../../evil.xpr", "/abs/evil.cpr", "C:\\dir\\evil.xpr",
+        "a\\..\\evil.xpr", "x:y:evil.cpr"}) {
+    EXPECT_EQ(native("/games", "evil.SAV"),
+              picogx_save_path("/games/pack.zip", entry))
+        << entry;
+    const std::filesystem::path fallback =
+        picogx_fallback_path("/pref", "/games/pack.zip", entry);
+    EXPECT_EQ(std::filesystem::path("/pref") / "saves", fallback.parent_path())
+        << entry;
+    EXPECT_EQ(0u, fallback.filename().string().find("evil-")) << entry;
+  }
+  // A cartridge on a drive's current directory keeps its name.
+  EXPECT_EQ("game", picogx_stem("C:game.cpr"));
 }
 
 // The fallback is one directory for every cartridge: its name carries a
@@ -220,6 +240,41 @@ class PicoGxBridgeTest : public testing::Test {
   std::unique_ptr<byte[]> saved_cart_;
   bool started_ = false;
 };
+
+// From the zip to the save file: file_load() takes a member of a zip that
+// holds a .cpr and a .xpr, the machine boots it, the cartridge commits, and
+// the save lands under that member's name with that member's bytes (each
+// member stores its own three: test/cartridge/make_zips.py).
+TEST_F(PicoGxBridgeTest, ACartridgeInAZipSavesUnderItsOwnName) {
+  struct Member {
+    unsigned index;
+    const char* save;
+    uint8_t first;
+  };
+  const std::filesystem::path zip = dir_ / "pack.zip";
+  std::filesystem::copy_file("test/cartridge/cpr_and_xpr.zip", zip);
+  for (const Member& m : {Member{1, "b.SAV", 0x44}, Member{0, "a.SAV", 0x11}}) {
+    SCOPED_TRACE(m.save);
+    CPC.cartridge.file = zip.string();
+    CPC.cartridge.zip_index = m.index;
+    ASSERT_EQ(0, file_load(CPC.cartridge));
+    start();
+    frames(3);
+    const std::filesystem::path sav = dir_ / "saves" / m.save;
+    ASSERT_TRUE(std::filesystem::exists(sav)) << sav;
+    const std::vector<uint8_t> got = slurp(sav);
+    ASSERT_EQ(0x4000u, got.size());
+    EXPECT_EQ(m.first, got[0]) << "the member that was loaded wrote it";
+    subcycle_bridge_stop();
+    started_ = false;
+  }
+  size_t saves = 0;
+  for (const auto& e : std::filesystem::directory_iterator(dir_ / "saves")) {
+    (void)e;
+    ++saves;
+  }
+  EXPECT_EQ(2u, saves) << "one save per member, none under the zip's name";
+}
 
 TEST_F(PicoGxBridgeTest, ACommitWritesTheSaveOnce) {
   start();
