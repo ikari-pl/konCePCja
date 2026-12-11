@@ -82,6 +82,9 @@ power-off (`xpr_q96.jpg` ... `xpr_q32.jpg`):
   file lacks) and `2x` show the earlier carts' banks.
 - q32: no line ever leaves block 0. An `.xpr` of 32 banks never switches.
 
+`test/cartridge.cpp` loads all six files and checks each bank's signature
+and each block's last four bytes, so a rebuilt cart must keep both.
+
 konCePCja runs every cart the same way on the fast and the faithful tier.
 The one difference: the banks a file lacks read `00 00 00 00` (there is no
 earlier cart to serve, `picogx.md` §6). Run q96 with `-O system.picogx=1` so

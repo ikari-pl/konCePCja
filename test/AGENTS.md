@@ -28,7 +28,7 @@ the sub-cycle board live in `hw/`.
 ## Subdirectories
 | Directory | Purpose |
 |-----------|---------|
-| `cartridge/` | Cartridge (`.cpr`) fixture files (see `cartridge/AGENTS.md`). |
+| `cartridge/` | Cartridge (`.cpr`, `.xpr`) fixture files (see `cartridge/AGENTS.md`). |
 | `hw/` | Chip and board tests of the sub-cycle core, plus their corpora (see `hw/AGENTS.md`). |
 | `integrated/` | End-to-end suites that start the emulator (see `integrated/AGENTS.md`). |
 | `symfile/` | `example.sym` and `expected.sym`, read by `symfile.cpp`. |

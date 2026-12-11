@@ -1482,33 +1482,41 @@ TEST(Memory, XprOfOneBlockOrACprNeverSwitches) {
   }
 }
 
+// On both paths: mem_fast_read takes the mode before the read's own command
+// step, as mem_tick does, and each has its own copy of that.
 TEST(Memory, XprNoSwitchInTheSaveChannelsReadOrWriteMode) {
-  MemRig rig;
-  make_mem(rig);
-  std::vector<uint8_t> cart = xpr_image(96);
-  std::vector<uint8_t> save(0x4000, 0x00);
-  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
-  mem_attach_picogx(&rig.dev, save.data());
-  auto cmd = [&](uint16_t n) {
-    rd1(rig, 0x133C);
-    rd1(rig, 0x25C4);
-    rd1(rig, n);
-  };
-  cmd(6);  // write mode
-  rd1(rig, 0x0042);
-  rd1(rig, 0x3FFE);  // data: stored, no switch (measured)
-  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "write mode";
-  cmd(7);  // stop: commit
-  EXPECT_EQ(save[0], 0x42);
-  EXPECT_EQ(save[1], 0xFE) << "the 0x3FFE read was stored as data";
-  cmd(5);  // read mode
-  EXPECT_EQ(rd1(rig, 0x0001), 0xFE);
-  rd1(rig, 0x3FFE);
-  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "read mode";
-  cmd(7);
-  EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "nor after the stop";
-  rd1(rig, 0x3FFE);
-  EXPECT_EQ(mem_cart_block(&rig.dev), 1) << "normal mode: it switches";
+  for (const bool fast : {false, true}) {
+    SCOPED_TRACE(fast ? "fast" : "cycle");
+    MemRig rig;
+    make_mem(rig);
+    std::vector<uint8_t> cart = xpr_image(96);
+    std::vector<uint8_t> save(0x4000, 0x00);
+    mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+    mem_attach_picogx(&rig.dev, save.data());
+    auto read = [&](uint16_t addr) {
+      return fast ? mem_fast_read(&rig.dev, addr) : rd1(rig, addr);
+    };
+    auto cmd = [&](uint16_t n) {
+      read(0x133C);
+      read(0x25C4);
+      read(n);
+    };
+    cmd(6);  // write mode
+    read(0x0042);
+    read(0x3FFE);  // data: stored, no switch (measured)
+    EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "write mode";
+    cmd(7);  // stop: commit
+    EXPECT_EQ(save[0], 0x42);
+    EXPECT_EQ(save[1], 0xFE) << "the 0x3FFE read was stored as data";
+    cmd(5);  // read mode
+    EXPECT_EQ(read(0x0001), 0xFE);
+    read(0x3FFE);
+    EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "read mode";
+    cmd(7);
+    EXPECT_EQ(mem_cart_block(&rig.dev), 0) << "nor after the stop";
+    read(0x3FFE);
+    EXPECT_EQ(mem_cart_block(&rig.dev), 1) << "normal mode: it switches";
+  }
 }
 
 TEST(Memory, XprBlockIsStateResetAndBlobV4) {

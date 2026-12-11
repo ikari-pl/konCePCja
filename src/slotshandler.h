@@ -23,6 +23,11 @@ FILE* extractFile(const std::string& zipfile, const std::string& filename,
 // test all consume this. Add a format here, not at the call sites.
 std::string drive_extensions(DRIVE drive);
 
+// The zip member file_load() takes for this slot (the slot's zip_index among
+// the members drive_extensions() accepts), or empty when the slot's file is
+// not a zip or holds none. The PicoGX names its save file after it.
+std::string slot_archive_entry(const t_slot& slot);
+
 int snapshot_load(FILE* pfile);
 int snapshot_load(const std::string& filename);
 int snapshot_save(const std::string& filename);

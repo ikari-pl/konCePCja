@@ -12,6 +12,7 @@
   [`.cdt`], [Tape image (CPC tape data)],
   [`.voc`], [Tape image (alternative)],
   [`.cpr`], [Cartridge image (Plus range only)],
+  [`.xpr`], [PicoGX cartridge image of up to 1.5 MB (Plus range only)],
   [`.sna`], [Snapshot --- full machine state],
   [`.zip`], [Archive containing any of the above],
   [`.pok`], [Pokes / cheat file],

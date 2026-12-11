@@ -1744,7 +1744,8 @@ as `EVT_MEDIA_CHANGED`. A number above 3 is `BAD_PAYLOAD`.
   - Drives accept `.dsk`, `.ipf`, `.raw`; drive A also accepts the flux
     images `.scp`, `.hfe`, `.a2r` (flux is drive A only: `BAD_PAYLOAD` on
     drive B).
-  - Tape accepts `.cdt` and `.voc`. Cartridge accepts `.cpr` and answers
+  - Tape accepts `.cdt` and `.voc`. Cartridge accepts `.cpr` and `.xpr` (a
+    PicoGX cart of up to 1.5 MB) and answers
     `NOT_PRESENT` unless the model is a 6128+; inserting one resets the
     machine, as it does from the menu, and that is pushed as `EVT_RESET`.
   - A `.zip` is opened and its first member of a kind the slot takes is

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1240,6 +1241,19 @@ std::string drive_extensions(const DRIVE drive) {
   }
   LOG_ERROR("Unsupported drive type: " << static_cast<int>(drive))
   return "";
+}
+
+std::string slot_archive_entry(const t_slot& slot) {
+  const std::string& f = slot.file;
+  if (f.size() < 4) return {};
+  std::string ext = f.substr(f.size() - 4);
+  for (char& c : ext) c = static_cast<char>(std::tolower(c));
+  if (ext != ".zip") return {};
+  zip::t_zip_info zi;
+  zi.filename = f;
+  zi.extensions = drive_extensions(slot.drive);
+  if (zip::dir(&zi) != 0 || zi.filesOffsets.empty()) return {};
+  return zi.filesOffsets[slot.zip_index % zi.filesOffsets.size()].first;
 }
 
 // Read a whole file into memory — for mirroring media into the sub-cycle

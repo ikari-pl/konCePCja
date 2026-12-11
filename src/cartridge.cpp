@@ -83,7 +83,8 @@ int xpr_parse(const std::vector<byte>& data, dword totalSize,
     const byte* chunk = data.data() + cursor;
     const dword size = read_le32(chunk + 4);
     cursor += kChunkHeader;
-    if (cursor + size > data.size()) {
+    // Compared without adding: on a 32-bit build cursor + size wraps.
+    if (size > data.size() - cursor) {
       LOG_DEBUG("XPR: chunk past the end of the file");
       return ERR_CPR_INVALID;
     }
@@ -114,7 +115,8 @@ int xpr_parse(const std::vector<byte>& data, dword totalSize,
     } else {
       LOG_DEBUG("XPR: chunk '" << std::string(chunk, chunk + 4) << "' skipped");
     }
-    cursor += (static_cast<size_t>(size) + 1) & ~size_t{1};  // RIFF pad
+    cursor += size;
+    if ((size & 1) != 0 && cursor < data.size()) ++cursor;  // RIFF pad
   }
   if (top == 0) {
     LOG_DEBUG("XPR: no pages");

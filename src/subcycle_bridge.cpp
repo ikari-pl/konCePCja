@@ -1146,20 +1146,6 @@ std::string pgx_fallback_for(const std::string& cart_file,
                               archive_entry);
 }
 
-// The zip entry the cartridge slot loaded (file_load's choice), or empty.
-std::string pgx_archive_entry(const t_slot& slot) {
-  const std::string& f = slot.file;
-  if (f.size() < 4) return {};
-  std::string ext = f.substr(f.size() - 4);
-  for (char& c : ext) c = static_cast<char>(std::tolower(c));
-  if (ext != ".zip") return {};
-  zip::t_zip_info zi;
-  zi.filename = f;
-  zi.extensions = ".cpr";
-  if (zip::dir(&zi) != 0 || zi.filesOffsets.empty()) return {};
-  return zi.filesOffsets[slot.zip_index % zi.filesOffsets.size()].first;
-}
-
 // `path` is a regular file (not a symlink, a directory, or missing).
 bool pgx_is_regular(const std::string& path) {
   if (path.empty()) return false;
@@ -1291,7 +1277,7 @@ void pgx_plug(Bridge& b) {
   if (!CPC.devices.picogx || CPC.model != 3 || pbCartridgeImage == nullptr)
     return;
   g_pgx.save.assign(0x4000, 0x00);
-  const std::string entry = pgx_archive_entry(CPC.cartridge);
+  const std::string entry = slot_archive_entry(CPC.cartridge);
   g_pgx.primary = picogx_save_path(CPC.cartridge.file, entry);
   g_pgx.fallback = pgx_fallback_for(CPC.cartridge.file, entry);
   // A fallback exists only when the last write could not reach the primary:

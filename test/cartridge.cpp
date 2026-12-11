@@ -2,7 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #include "errors.h"
@@ -203,6 +205,105 @@ TEST_F(Cartridge, XprRefusedFilesLeaveTheLoadedCartInPlace) {
   EXPECT_EQ(ERR_CPR_INVALID, load_bytes(cut));
   EXPECT_EQ(image, pbCartridgeImage.get());
   EXPECT_EQ(32u * 0x4000, cpr_image_bytes());
+}
+
+// Insert `chunk` right after the NBBK chunk (file offset 22) and add its
+// length to the RIFF size.
+std::vector<byte> with_chunk_after_nbbk(std::vector<byte> file,
+                                        const std::vector<byte>& chunk) {
+  file.insert(file.begin() + 22, chunk.begin(), chunk.end());
+  dword riff = 0;
+  for (int i = 0; i < 4; ++i)
+    riff |= static_cast<dword>(file[4 + i]) << (8 * i);
+  riff += static_cast<dword>(chunk.size());
+  for (int i = 0; i < 4; ++i) file[4 + i] = static_cast<byte>(riff >> (8 * i));
+  return file;
+}
+
+std::vector<byte> chunk_header(const char* id, dword size) {
+  std::vector<byte> c(id, id + 4);
+  put_le32(c, size);
+  return c;
+}
+
+TEST_F(Cartridge, XprNbbkMustBeTwoBytesOfZeroAndThirtyTwo) {
+  ASSERT_EQ(0, cpr_load("test/cartridge/dummy.cpr"));
+  const byte* const image = pbCartridgeImage.get();
+  std::vector<byte> hi = xpr_file(pages(33));
+  hi[20] = 0x01;  // NBBK 01 20
+  EXPECT_EQ(ERR_CPR_INVALID, load_bytes(hi));
+  std::vector<byte> three = xpr_file(pages(33));
+  three[16] = 3;  // NBBK of 3 bytes
+  EXPECT_EQ(ERR_CPR_INVALID, load_bytes(three));
+  EXPECT_EQ(image, pbCartridgeImage.get());
+}
+
+// A chunk the loader does not know is skipped, with the RIFF pad byte an
+// odd size carries: the pages after it land where they belong.
+TEST_F(Cartridge, XprSkipsAnUnknownChunkAndItsPadByte) {
+  std::vector<byte> junk = chunk_header("JUNK", 5);
+  junk.insert(junk.end(), {1, 2, 3, 4, 5, 0});  // 5 bytes and the pad
+  ASSERT_EQ(0, load_bytes(with_chunk_after_nbbk(xpr_file(pages(40)), junk)));
+  ASSERT_EQ(96u * 0x4000, cpr_image_bytes());
+  EXPECT_EQ(1, pbCartridgeImage[0]);
+  EXPECT_EQ(40, pbCartridgeImage[39 * 0x4000 + 0x3FFF]);
+}
+
+// A chunk that claims almost 4 GB: cursor + size wraps on a 32-bit build,
+// which once passed the bounds check and walked the cursor backwards for
+// ever. It is refused on every build.
+TEST_F(Cartridge, XprChunkSizeNearFourGigabytesIsRefused) {
+  ASSERT_EQ(0, cpr_load("test/cartridge/dummy.cpr"));
+  const byte* const image = pbCartridgeImage.get();
+  for (dword const size : {0xFFFFFFF8u, 0xFFFFFFFFu, 0xFFFFFFECu}) {
+    const std::vector<byte> file =
+        with_chunk_after_nbbk(xpr_file(pages(2)), chunk_header("JUNK", size));
+    EXPECT_EQ(ERR_CPR_INVALID, load_bytes(file)) << "size " << size;
+    EXPECT_EQ(image, pbCartridgeImage.get()) << "size " << size;
+  }
+}
+
+// The carts that measured the switch on a GX4000 + PicoGX
+// (test/cartridge/xpr/README.md), as the assembler and build.py wrote them.
+// Bank k of block b carries "XPRT" b k (32b+k) ~(32b+k) at 0x3F00, and bank
+// 0 of block b ends B0+b D0+b C9 F0+b.
+TEST_F(Cartridge, TheHardwareTestCartsLoadWithEveryBankInPlace) {
+  struct Cart {
+    const char* name;
+    int banks;  // in the file
+    size_t image_pages;
+  };
+  const Cart carts[] = {
+      {"xpr_test.xpr", 96, 96}, {"xpr_ctrl.cpr", 32, 32},
+      {"xpr_q96.xpr", 96, 96},  {"xpr_q64.xpr", 64, 96},
+      {"xpr_q40.xpr", 40, 96},  {"xpr_q32.xpr", 32, 32},
+  };
+  for (const Cart& cart : carts) {
+    SCOPED_TRACE(cart.name);
+    ASSERT_EQ(0, cpr_load(std::string("test/cartridge/xpr/") + cart.name));
+    ASSERT_EQ(cart.image_pages * 0x4000, cpr_image_bytes());
+    for (int g = 0; g < cart.banks; ++g) {
+      const byte* const sig = &pbCartridgeImage[g * 0x4000 + 0x3F00];
+      const byte want[8] = {'X',
+                            'P',
+                            'R',
+                            'T',
+                            static_cast<byte>(g / 32),
+                            static_cast<byte>(g % 32),
+                            static_cast<byte>(g),
+                            static_cast<byte>(~g)};
+      ASSERT_TRUE(std::equal(want, want + 8, sig)) << "bank " << g;
+    }
+    for (int b = 0; b * 32 < cart.banks; ++b) {
+      const byte* const top = &pbCartridgeImage[b * 32 * 0x4000 + 0x3FFC];
+      EXPECT_EQ(0xB0 + b, top[0]) << "block " << b;
+      EXPECT_EQ(0xD0 + b, top[1]) << "block " << b;
+      EXPECT_EQ(0xC9, top[2]) << "block " << b;
+      EXPECT_EQ(0xF0 + b, top[3]) << "block " << b;
+    }
+    for (size_t g = cart.banks; g < cart.image_pages; ++g)
+      ASSERT_EQ(0, pbCartridgeImage[g * 0x4000 + 0x3F00]) << "bank " << g;
+  }
 }
 
 // An image installed directly (as tests do) is one 512K block, whatever was
