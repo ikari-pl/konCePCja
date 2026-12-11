@@ -2794,7 +2794,7 @@ std::string handle_command(const std::string& line) {
       // A path goes into a quoted, line-oriented field: escape what would
       // break out of it.
       std::string quoted;
-      quoted.reserve(held.path.size());
+      quoted.reserve(held.path.size() * 4);  // every byte can expand to \xNN
       static const char* hex = "0123456789abcdef";
       for (char const c : held.path) {
         if (c == '"' || c == '\\') {

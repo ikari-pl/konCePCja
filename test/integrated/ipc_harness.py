@@ -3960,20 +3960,25 @@ def test_cart_status_reports_the_block():
         if not ok or not good:
             print(f"FAIL: cart status after the block switch: {resp}")
             return False
-        # A path with a backslash is escaped in the quoted file= field and
-        # the reply stays one line.
+        # Paths with a backslash, a quote or a control byte are escaped in the
+        # quoted file= field (\\ -> \\\\, " -> \\", <0x20/0x7F -> \\xNN) and
+        # the reply stays one line with no raw control byte in it.
         tmp = Path(tempfile.mkdtemp(prefix='koncpc_cart_esc_'))
         try:
-            weird = tmp / 'we\\ird.cpr'
-            weird.write_bytes(cpr.read_bytes())
-            ok, resp = ipc.send_command(f'load {weird}')
-            if not ok:
-                print(f"FAIL: load {weird.name}: {resp}")
-                return False
-            ok, resp = ipc.send_command('cart status')
-            if not ok or 'we\\\\ird.cpr' not in resp or '\n' in resp:
-                print(f"FAIL: escaped file= for {weird.name}: {resp!r}")
-                return False
+            for raw_name, escaped in (('we\\ird.cpr', 'we\\\\ird.cpr'),
+                                      ('we"ird.cpr', 'we\\"ird.cpr'),
+                                      ('we\x01ird.cpr', 'we\\x01ird.cpr')):
+                weird = tmp / raw_name
+                weird.write_bytes(cpr.read_bytes())
+                ok, resp = ipc.send_command(f'load {weird}')
+                if not ok:
+                    print(f"FAIL: load {raw_name!r}: {resp}")
+                    return False
+                ok, resp = ipc.send_command('cart status')
+                if (not ok or escaped not in resp or chr(10) in resp
+                        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in resp)):
+                    print(f"FAIL: escaped file= for {raw_name!r}: {resp!r}")
+                    return False
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         print("PASS: cart status reports the cartridge block")
