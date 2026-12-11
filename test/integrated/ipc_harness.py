@@ -3961,7 +3961,7 @@ def test_cart_status_reports_the_block():
             print(f"FAIL: cart status after the block switch: {resp}")
             return False
         # Paths with a backslash, a quote or a control byte are escaped in the
-        # quoted file= field (\\ -> \\\\, " -> \\", <0x20/0x7F -> \\xNN) and
+        # quoted file= field (\ -> \\, " -> \", <0x20/0x7F -> \xNN) and
         # the reply stays one line with no raw control byte in it.
         tmp = Path(tempfile.mkdtemp(prefix='koncpc_cart_esc_'))
         try:
