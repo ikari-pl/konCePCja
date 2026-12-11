@@ -17,6 +17,8 @@ import threading
 import time
 import sys
 import os
+
+BS = chr(92)  # backslash, kept out of string literals (tooling eats them)
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -3935,8 +3937,13 @@ def test_cart_status_reports_the_block():
                 print(f"FAIL: load {path.name}: {resp}")
                 return False
             ok, resp = ipc.send_command('cart status')
+            # The reply's file= field is escaped (backslash and quote get a
+            # backslash prefix), so on Windows the drive-letter backslashes
+            # appear doubled; compare against the escaped form.
+            escaped_path = (str(path).replace(BS, BS + BS)
+                            .replace('"', BS + '"'))
             good, resp = expect(resp, 'present=1', 'block=0',
-                                 f'banks={banks}', str(path))
+                                 f'banks={banks}', escaped_path)
             if not ok or not good:
                 print(f"FAIL: cart status after {path.name}: {resp}")
                 return False
