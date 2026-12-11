@@ -1482,8 +1482,8 @@ TEST(Memory, XprOfOneBlockOrACprNeverSwitches) {
   }
 }
 
-// On both paths: mem_fast_read takes the mode before the read's own command
-// step, as mem_tick does, and each has its own copy of that.
+// On both paths: mem_fast_read and mem_tick each have their own copy of the
+// "not in the read or write mode" rule.
 TEST(Memory, XprNoSwitchInTheSaveChannelsReadOrWriteMode) {
   for (const bool fast : {false, true}) {
     SCOPED_TRACE(fast ? "fast" : "cycle");

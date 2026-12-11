@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -150,18 +149,18 @@ t_disk_format disk_format[MAX_DISK_FORMAT] = {
 void fillSlots(std::vector<std::string> slot_list, t_CPC& CPC) {
   struct SlotTarget {
     t_slot& slot;
-    const char* extensions;  // dot-separated list, e.g. ".dsk.ipf.raw"
+    std::string extensions;  // dot-separated list, e.g. ".dsk.ipf.raw"
     const char* description;
     bool filled = false;
   };
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
   SlotTarget targets[] = {
-      {CPC.driveA, ".dsk.ipf.raw.scp.hfe.a2r", "drive A disk"},
-      {CPC.driveB, ".dsk.ipf.raw", "drive B disk"},
-      {CPC.snapshot, ".sna", "CPC state snapshot"},
-      {CPC.tape, ".cdt.voc", "tape"},
-      {CPC.cartridge, ".cpr.xpr", "cartridge"},
+      {CPC.driveA, drive_extensions(DRIVE::DSK_A), "drive A disk"},
+      {CPC.driveB, drive_extensions(DRIVE::DSK_B), "drive B disk"},
+      {CPC.snapshot, drive_extensions(DRIVE::SNAPSHOT), "CPC state snapshot"},
+      {CPC.tape, drive_extensions(DRIVE::TAPE), "tape"},
+      {CPC.cartridge, drive_extensions(DRIVE::CARTRIDGE), "cartridge"},
   };
 
   for (const auto& arg : slot_list) {
@@ -1246,9 +1245,7 @@ std::string drive_extensions(const DRIVE drive) {
 std::string slot_archive_entry(const t_slot& slot) {
   const std::string& f = slot.file;
   if (f.size() < 4) return {};
-  std::string ext = f.substr(f.size() - 4);
-  for (char& c : ext) c = static_cast<char>(std::tolower(c));
-  if (ext != ".zip") return {};
+  if (stringutils::lower(f.substr(f.size() - 4)) != ".zip") return {};
   zip::t_zip_info zi;
   zi.filename = f;
   zi.extensions = drive_extensions(slot.drive);

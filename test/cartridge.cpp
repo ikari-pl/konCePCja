@@ -249,9 +249,39 @@ TEST_F(Cartridge, XprSkipsAnUnknownChunkAndItsPadByte) {
   EXPECT_EQ(40, pbCartridgeImage[39 * 0x4000 + 0x3FFF]);
 }
 
+// A last chunk may end exactly at the end of the file, an odd one with no
+// pad byte after it too; one byte more than the file holds is refused.
+TEST_F(Cartridge, XprLastChunkMayEndAtTheEndOfTheFile) {
+  std::vector<byte> file = xpr_file(pages(2));
+  std::vector<byte> tail = chunk_header("JUNK", 5);
+  tail.insert(tail.end(), {1, 2, 3, 4, 5});  // no pad byte
+  file.insert(file.end(), tail.begin(), tail.end());
+  const dword riff = static_cast<dword>(file.size() - 8);
+  for (int i = 0; i < 4; ++i) file[4 + i] = static_cast<byte>(riff >> (8 * i));
+  ASSERT_EQ(0, load_bytes(file));
+  EXPECT_EQ(2, pbCartridgeImage[0x4000 + 0x3FFF]);
+  file[file.size() - 9] = 6;  // the chunk now claims 6 bytes; 5 are there
+  EXPECT_EQ(ERR_CPR_INVALID, load_bytes(file));
+}
+
+// The RIFF size field is not trusted: one larger than the file (4 GB - 1
+// wraps when 8 is added on a 32-bit build) loads what the file holds, and
+// one smaller ends the file there.
+TEST_F(Cartridge, XprRiffSizeLargerOrSmallerThanTheFile) {
+  std::vector<byte> big = xpr_file(pages(2));
+  for (int i = 4; i < 8; ++i) big[i] = 0xFF;
+  ASSERT_EQ(0, load_bytes(big));
+  EXPECT_EQ(2, pbCartridgeImage[0x4000]);
+  std::vector<byte> small = xpr_file(pages(2));
+  small[4] = 14;  // "CXME" and the NBBK chunk only
+  small[5] = small[6] = small[7] = 0;
+  EXPECT_EQ(ERR_CPR_INVALID, load_bytes(small)) << "no pages inside it";
+}
+
 // A chunk that claims almost 4 GB: cursor + size wraps on a 32-bit build,
 // which once passed the bounds check and walked the cursor backwards for
-// ever. It is refused on every build.
+// ever. It is refused on every build (only a 32-bit one took it before, so
+// only there can this test fail).
 TEST_F(Cartridge, XprChunkSizeNearFourGigabytesIsRefused) {
   ASSERT_EQ(0, cpr_load("test/cartridge/dummy.cpr"));
   const byte* const image = pbCartridgeImage.get();

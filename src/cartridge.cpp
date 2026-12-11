@@ -72,7 +72,12 @@ int xpr_parse(const std::vector<byte>& data, dword totalSize,
               std::unique_ptr<byte[]>& image, dword& pages) {
   constexpr size_t kHeader = 12;
   constexpr size_t kChunkHeader = 8;
-  const size_t end = std::min(data.size(), static_cast<size_t>(totalSize) + 8);
+  // The RIFF size is the file's word, so it is compared without adding to it
+  // (totalSize + 8 wraps on a 32-bit build). cpr_load checked the 12 bytes of
+  // header.
+  const size_t end = totalSize > data.size() - 8
+                         ? data.size()
+                         : static_cast<size_t>(totalSize) + 8;
   std::vector<bool> present(XPR_MAX_PAGES, false);
   std::unique_ptr<byte[]> img(
       new byte[static_cast<size_t>(XPR_MAX_PAGES) * CARTRIDGE_PAGE_SIZE]());
