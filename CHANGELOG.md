@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.9.1](https://github.com/ikari-pl/konCePCja/compare/v6.9.0...v6.9.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **asic:** sprite RAM reads back 4 bits a pixel, the upper nibble 0 ([#210](https://github.com/ikari-pl/konCePCja/issues/210)) ([5dabaa1](https://github.com/ikari-pl/konCePCja/commit/5dabaa17dd684af877c6d4a05df65df492088223))
+* **packaging:** every package carries only the files the program reads (beads-pfwk) ([#211](https://github.com/ikari-pl/konCePCja/issues/211)) ([03354e7](https://github.com/ikari-pl/konCePCja/commit/03354e72926035d26523a3f105dd84577fa6de5c))
+
 ## [6.9.0](https://github.com/ikari-pl/konCePCja/compare/v6.8.0...v6.9.0) (2026-12-08)
 
 
