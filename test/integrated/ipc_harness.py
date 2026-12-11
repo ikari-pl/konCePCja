@@ -3883,6 +3883,46 @@ def test_cartridge_hotload_reattaches():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_cart_status_reports_the_block():
+    """`cart status` reports the cartridge's .xpr block and page count.
+
+    beads-lfh8: no command used to report the current cartridge block. The
+    new `cart status` does: present/file from the host's media state, and
+    block/banks read off the memory device under a pause lease. A load
+    resets the block to 0, so with the machine paused the reply is exact.
+    """
+    print("Running cart status test...")
+    xpr = PROJECT_ROOT / 'test' / 'cartridge' / 'xpr' / 'xpr_q96.xpr'
+    cpr = PROJECT_ROOT / 'rom' / 'system.cpr'
+    for f in (xpr, cpr):
+        if not f.exists():
+            print(f"FAIL: {f} is missing")
+            return False
+    with EmulatorRunner() as emu:
+        if not emu.start('-O', 'system.model=3'):
+            print("FAIL: Could not start 6128+")
+            return False
+        ipc = emu.ipc
+        ipc.pause()
+        for path, banks in ((cpr, 32), (xpr, 96)):
+            ok, resp = ipc.send_command(f'load {path}')
+            if not ok:
+                print(f"FAIL: load {path.name}: {resp}")
+                return False
+            ok, resp = ipc.send_command('cart status')
+            if not ok:
+                print(f"FAIL: cart status: {resp}")
+                return False
+            missing = [w for w in ('present=1', 'block=0', f'banks={banks}',
+                                   str(path)) if w not in resp]
+            if missing:
+                print(f"FAIL: cart status after {path.name}: {resp} "
+                      f"(missing {missing})")
+                return False
+        print("PASS: cart status reports the cartridge block")
+        return True
+
+
 def test_model_change_rebuild():
     """Model changes must rebuild the board, not just mutate config state.
 
@@ -6034,6 +6074,7 @@ def main():
         test_m4_cat_lists_the_sd_card,
         test_model_change_rebuild,
         test_cartridge_hotload_reattaches,
+        test_cart_status_reports_the_block,
         test_profile_load_rebuilds_machine,
         test_profile_load_missing_keeps_running,
         test_disk_live_put_cat,

@@ -1455,6 +1455,7 @@ Status kcpc_host_media_info(kcpc::MediaInfo& info) {
   auto const slot = static_cast<kcpc::MediaSlot>(info.slot);
   std::uint8_t flags = 0;
   kcpc::TapeState tape;
+  kcpc::CartridgeState cart;
   Status const status = gated(sizeof(info), [&](const kcpc::Stamp& /*taken*/) {
     subcycle::Machine const* machine = subcycle_bridge_machine();
     if (machine == nullptr) return Status::kInternal;
@@ -1462,7 +1463,12 @@ Status kcpc_host_media_info(kcpc::MediaInfo& info) {
       read_tape(*machine, tape);
       return Status::kOk;
     }
-    if (slot == kcpc::MediaSlot::kCartridge) return Status::kOk;
+    if (slot == kcpc::MediaSlot::kCartridge) {
+      const Device* mem = machine->memory();
+      cart.block = mem_cart_block(mem);
+      cart.banks = static_cast<std::uint8_t>(mem_cart_banks(mem));
+      return Status::kOk;
+    }
     const Device* fdc = machine->fdc();
     std::uint8_t const unit = info.slot;
     if (fdc_media_present_unit(fdc, unit) == 0) return Status::kOk;
@@ -1489,6 +1495,7 @@ Status kcpc_host_media_info(kcpc::MediaInfo& info) {
   info.generation = state.generation;
   info.path = std::move(state.path);
   info.tape = tape;
+  info.cart = cart;
   return Status::kOk;
 }
 

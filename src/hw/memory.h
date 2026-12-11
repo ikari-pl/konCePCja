@@ -70,6 +70,9 @@ void mem_attach_rom(const Device* dev, uint8_t n, const uint8_t* data);
 void mem_load_cartridge(const Device* dev, const uint8_t* image, size_t bytes);
 /* The .xpr block the cartridge banks index (0-2; 0 for a .cpr). */
 uint8_t mem_cart_block(const Device* dev);
+/* 16K pages the loaded cartridge image was allocated with: 0 when none,
+ * 32 for a .cpr or a one-block .xpr, 96 for a three-block .xpr. */
+int mem_cart_banks(const Device* dev);
 
 /* PicoGX cartridge save channel (docs/hardware/picogx.md): plug with a
  * host-owned 16K buffer (the .SAV contents), nullptr unplugs.  The commit

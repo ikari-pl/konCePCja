@@ -1779,7 +1779,11 @@ as `EVT_MEDIA_CHANGED`. A number above 3 is `BAD_PAYLOAD`.
   bytes. Reply: `u8 slot`, `u8 present`, `u8 flags`, `u8` reserved,
   `u64 generation`, `str path`. For the tape slot three more fields follow:
   `u8 playing`, `u8 motor`, 2 reserved bytes, `u32 block` (the block the
-  deck is at), `u32 blocks` (blocks in the image).
+  deck is at), `u32 blocks` (blocks in the image). For the cartridge slot
+  four more follow: `u8 block` (the PicoGX `.xpr` block the cartridge banks
+  index, 0-2; always 0 for a `.cpr`), `u8 banks` (16K pages the loaded
+  image was allocated with: 32 for a `.cpr` or a one-block `.xpr`, 96 for a
+  three-block one, 0 when none), 2 reserved bytes.
   - `present`, `generation` and `path` are what `EVT_MEDIA_CHANGED` says:
     what the host last put in the slot.
   - `flags` is read off the machine, through the gate, so it pauses
@@ -1787,6 +1791,8 @@ as `EVT_MEDIA_CHANGED`. A number above 3 is `BAD_PAYLOAD`.
     unsaved changes (written to since it was loaded or last written back),
     bit 2 flux image. All three are 0 for the tape and the cartridge.
   - `playing` is the PLAY button, `motor` the relay the CPC switches.
+  - the cartridge's `block`/`banks` are read off the memory device through
+    the gate, like the tape's deck fields.
 - **`TAPE_CONTROL` (`0x0803`)** — Request: `u8 action` (0 stop, 1 play,
   2 rewind, 3 seek; anything else `BAD_PAYLOAD`), 3 reserved bytes,
   `u32 block` (for seek). Reply: the tape fields of `MEDIA_INFO`, as the deck

@@ -1440,6 +1440,15 @@ void init_command_registry() {
       "deck; 'tape lineout on [left|right] [rdata|wdata]' renders the deck "
       "(or the CPC's SAVE) + the 19 kHz motor-REMOTE carrier to the jack — "
       "opt-in, soft-ramped, auto-disarmed on device change (sub-cycle only).");
+
+  register_command(
+      "cart", "MEDIA", "cart status", "Report the Plus cartridge in the port",
+      "status: OK present=<0|1> block=<n> banks=<n> file=\"<path>\". block is "
+      "the PicoGX .xpr block the cartridge banks index (0-2; always 0 for a "
+      ".cpr or with no cartridge), banks the 16K pages the loaded image was "
+      "allocated with (32 for a .cpr, 96 for a three-block .xpr, 0 when none). "
+      "block/banks are read off the memory device under a pause lease; "
+      "present/file are what the host last put in the port.");
   register_command(
       "tier", "CORE",
       "tier [get|status] | tier set auto|fast|wake|soldered|faithful",
@@ -2757,6 +2766,26 @@ std::string handle_command(const std::string& line) {
       }
       dumpScreen();
       return "OK\n";
+    }
+    if (cmd == "cart") {
+      if (parts.size() < 2 || parts[1] != "status") return "ERR 400 bad-args\n";
+      // What the host last put in the port: a lock, so not on the frame
+      // runner.
+      MediaState const held = media_state(MediaSlot::Cartridge);
+      std::ostringstream os;
+      os << "OK present=" << (held.present ? 1 : 0);
+      // The memory device's half under a lease, so no frame runs while the
+      // block and the bank count are read.
+      CpcPauseLease lease;
+      if (!lease.idle()) return z80_not_idle(lease);
+      if (const subcycle::Machine* mach = subcycle_bridge_machine()) {
+        const Device* mem = mach->memory();
+        os << " block=" << static_cast<int>(mem_cart_block(mem))
+           << " banks=" << mem_cart_banks(mem);
+      }
+      lease.restore_run_state();
+      os << " file=\"" << held.path << "\"\n";
+      return os.str();
     }
     if (cmd == "tape") {
       if (parts.size() < 2) return "ERR 400 bad-args\n";

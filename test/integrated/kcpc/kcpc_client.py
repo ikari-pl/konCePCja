@@ -770,13 +770,28 @@ class TapeState:
 
 
 @dataclass
+class CartridgeState:
+    """The cartridge port: the cartridge fields of MEDIA_INFO."""
+    block: int   # the .xpr block the banks index (0-2; 0 for a .cpr)
+    banks: int   # 16K pages in the loaded image (0 when none)
+
+    @staticmethod
+    def read(fields: Fields) -> 'CartridgeState':
+        block = fields.u8()
+        banks = fields.u8()
+        fields.skip(2)
+        return CartridgeState(block, banks)
+
+
+@dataclass
 class MediaInfo:
     slot: int
     present: bool
     flags: int      # MEDIA_WRITE_PROTECTED | MEDIA_UNSAVED | MEDIA_FLUX
     generation: int
     path: str
-    tape: Optional[TapeState] = None    # the tape slot only
+    tape: Optional[TapeState] = None          # the tape slot only
+    cart: Optional[CartridgeState] = None     # the cartridge slot only
 
     @property
     def unsaved(self) -> bool:
@@ -791,6 +806,8 @@ class MediaInfo:
         info = MediaInfo(slot, present, flags, fields.u64(), fields.string())
         if slot == SLOT_TAPE:
             info.tape = TapeState.read(fields)
+        if slot == SLOT_CARTRIDGE:
+            info.cart = CartridgeState.read(fields)
         return info
 
 

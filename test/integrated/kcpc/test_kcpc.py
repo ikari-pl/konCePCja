@@ -4094,6 +4094,7 @@ def test_a_disc_runs_and_a_snapshot_round_trips() -> None:
         assert (info.slot, info.present, info.flags, info.generation) == (
             kc.SLOT_DRIVE_A, True, 0, generation), info
         assert Path(info.path) == disc and info.tape is None, info
+        assert info.cart is None, info   # not the cartridge slot
 
         # The program on the disc runs.
         assert c.text('run"prog~RETURN~') > 0
@@ -4519,6 +4520,11 @@ def test_configuration_is_read_set_and_applied() -> None:
         assert Path(seen[kc.EVT_MEDIA_CHANGED].path) == cartridge, seen
         info = c.media_info(kc.SLOT_CARTRIDGE)
         assert info.present and Path(info.path) == cartridge, info
+        # beads-lfh8: MEDIA_INFO for the cartridge slot carries the .xpr
+        # block and the page count. A .cpr loads as one 512K block of 32
+        # pages, and a reset boots the first.
+        assert info.cart is not None and info.cart.block == 0, info
+        assert info.cart.banks == 32, info
         # The reset left it running, as it was.
         wait_running(c, beyond=c.machine_info().stamp.frame + 5)
 

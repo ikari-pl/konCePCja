@@ -1262,6 +1262,42 @@ TEST(KcpcCodec, MediaInfoEndsWithTheDeckForTheTapeSlotOnly) {
   EXPECT_FALSE(kcpc::read_media_info(cut, out));
 }
 
+TEST(KcpcCodec, MediaInfoEndsWithTheCartridgeForTheCartSlotOnly) {
+  kcpc::MediaInfo cart;
+  cart.slot = static_cast<std::uint8_t>(kcpc::MediaSlot::kCartridge);
+  cart.present = 1;
+  cart.path = "game.xpr";
+  cart.cart = kcpc::CartridgeState{2, 96, 0};
+  Writer w;
+  kcpc::write_media_info(w, cart);
+  ASSERT_EQ(w.size(), 4U + 8U + 2U + 8U + 4U);
+  Reader r(w.data());
+  kcpc::MediaInfo out;
+  ASSERT_TRUE(kcpc::read_media_info(r, out));
+  EXPECT_EQ(r.remaining(), 0U);
+  EXPECT_EQ(out.path, "game.xpr");
+  EXPECT_EQ(out.cart.block, 2);
+  EXPECT_EQ(out.cart.banks, 96);
+  // A cartridge reply without its block is too short.
+  Reader cut(w.data().data(), w.size() - 4);
+  EXPECT_FALSE(kcpc::read_media_info(cut, out));
+
+  // Another slot does not carry it.
+  kcpc::MediaInfo drive;
+  drive.slot = 0;
+  drive.present = 1;
+  drive.path = "a.dsk";
+  drive.cart = kcpc::CartridgeState{1, 32, 0};  // not a cart: not sent
+  Writer d;
+  kcpc::write_media_info(d, drive);
+  ASSERT_EQ(d.size(), 4U + 8U + 2U + 5U);
+  Reader dr(d.data());
+  ASSERT_TRUE(kcpc::read_media_info(dr, out));
+  EXPECT_EQ(dr.remaining(), 0U);
+  EXPECT_EQ(out.cart.block, 0);
+  EXPECT_EQ(out.cart.banks, 0);
+}
+
 TEST(KcpcCodec, SnapshotAndConfigurationPayloadsRoundTrip) {
   Writer w;
   kcpc::write_snapshot_load_request(
