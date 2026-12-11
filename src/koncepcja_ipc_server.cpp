@@ -2769,10 +2769,12 @@ std::string handle_command(const std::string& line) {
       return "OK\n";
     }
     if (cmd == "cart") {
-      if (parts.size() < 2 || parts[1] != "status") return "ERR 400 bad-args\n";
-      // The memory device's half under a lease, so no frame runs while the
-      // block and the bank count are read. Copy under the lease, format
-      // after it lets go.
+      if (parts.size() != 2 || parts[1] != "status")
+        return "ERR 400 bad-args\n";
+      // Both halves of the reply under one lease, so no frame — and no
+      // cartridge load, which takes a lease of its own — runs while they are
+      // read and the pair cannot mix. Copy under the lease, format after it
+      // lets go.
       CpcPauseLease lease;
       if (!lease.idle()) return z80_not_idle(lease);
       int block = 0;
@@ -2782,19 +2784,27 @@ std::string handle_command(const std::string& line) {
         block = mem_cart_block(mem);
         banks = mem_cart_banks(mem);
       }
-      lease.restore_run_state();
-      // What the host last put in the port: a lock, so not on the frame
-      // runner. Read after the lease so a concurrent load cannot mix the
-      // two halves of the reply.
+      // What the host last put in the port: a leaf lock, taken in the same
+      // lease-then-notes order the loaders take.
       MediaState const held = media_state(MediaSlot::Cartridge);
+      lease.restore_run_state();
+      // The wire field is a u8; the loaders cap the image at 96 pages, but
+      // mem_load_cartridge is public and computes bytes/16K unbounded.
+      banks = banks > 255 ? 255 : banks;
       // A path goes into a quoted, line-oriented field: escape what would
       // break out of it.
       std::string quoted;
+      quoted.reserve(held.path.size());
+      static const char* hex = "0123456789abcdef";
       for (char const c : held.path) {
         if (c == '"' || c == '\\') {
           quoted += '\\';
           quoted += c;
-        } else if (static_cast<unsigned char>(c) >= 0x20) {
+        } else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
+          quoted += "\\x";
+          quoted += hex[(static_cast<unsigned char>(c) >> 4) & 0xF];
+          quoted += hex[static_cast<unsigned char>(c) & 0xF];
+        } else {
           quoted += c;
         }
       }

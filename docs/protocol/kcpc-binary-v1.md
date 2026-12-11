@@ -1780,10 +1780,10 @@ as `EVT_MEDIA_CHANGED`. A number above 3 is `BAD_PAYLOAD`.
   `u64 generation`, `str path`. For the tape slot three more fields follow:
   `u8 playing`, `u8 motor`, 2 reserved bytes, `u32 block` (the block the
   deck is at), `u32 blocks` (blocks in the image). For the cartridge slot
-  four more follow: `u8 block` (the PicoGX `.xpr` block the cartridge banks
-  index, 0-2; always 0 for a `.cpr`), `u8 banks` (16K pages the loaded
-  image was allocated with: 32 for a `.cpr` or a one-block `.xpr`, 96 for a
-  larger one, 0 when none), 2 reserved bytes.
+  four more bytes follow: `u8 block` (the PicoGX `.xpr` block the cartridge
+  banks index, 0-2; 0 for a `.cpr` or when nothing is loaded), `u8 banks`
+  (16K pages the loaded image was allocated with: 0 when none, 32 for a
+  `.cpr` or a one-block `.xpr`, 96 for a larger one), 2 reserved bytes.
   - `present`, `generation` and `path` are what `EVT_MEDIA_CHANGED` says:
     what the host last put in the slot.
   - `flags` is read off the machine, through the gate, so it pauses

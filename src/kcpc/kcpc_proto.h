@@ -1448,9 +1448,11 @@ inline bool read_tape_state(Reader& r, TapeState& out) {
 
 // The cartridge port: the last fields of MEDIA_INFO for the cartridge slot.
 struct CartridgeState {
-  std::uint8_t block = 0;  // the .xpr block the banks index (0-2; 0 a .cpr)
-  std::uint8_t banks =
-      0;  // pages the image was allocated with (32, or 96 above one block)
+  std::uint8_t block = 0;  // the .xpr block the banks index (0-2; 0 for a
+                           // .cpr or when nothing is loaded)
+  std::uint8_t banks = 0;  // pages the image was allocated with: 0 when none,
+                           // 32 for a .cpr or a one-block .xpr, 96 for a
+                           // larger one
   std::uint16_t reserved = 0;
 };
 

@@ -1414,6 +1414,7 @@ TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
       "disk ls A",
       "profile load no-such-profile",
       "step",
+      "cart status",
   };
   unsigned int const saved_ram_size = CPC.ram_size;
   CPC.ram_size = 128;  // so `load x.bin` gets as far as the lease

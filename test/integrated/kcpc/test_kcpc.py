@@ -5076,6 +5076,34 @@ def test_polling_every_chip_changes_nothing() -> None:
         assert_running_reads_at_boundaries(fps_core, running_reads)
 
 
+def test_media_info_reports_a_switched_xpr_block() -> None:
+    """beads-lfh8 over the binary port: MEDIA_INFO for the cartridge slot
+    carries the live .xpr block and page count. A 6128+ is paused, a 96-page
+    .xpr is inserted (which resets the machine and leaves it paused), and a
+    poked `ld a,(0x3FFE)` — run with interrupts off while bank 0 is in the
+    low ROM window — switches to block 1 (measured on a GX4000, #213)."""
+    xpr = ROOT / 'test' / 'cartridge' / 'xpr' / 'xpr_q96.xpr'
+    assert xpr.exists(), xpr
+    with Core('-O', 'system.model=3') as core, \
+            controller(core, 'media') as c:
+        c.pause()
+        generation = c.media_insert(kc.SLOT_CARTRIDGE, str(xpr))
+        assert generation > 0
+        info = c.media_info(kc.SLOT_CARTRIDGE)
+        assert info.present and info.cart is not None, info
+        assert info.cart.block == 0 and info.cart.banks == 96, info
+        # ld a,(0x3FFE) : jr $ at 0x8000. The data read of bank 0's top word
+        # switches the .xpr to block 1 (0x3FFE & 3 == 2 -> kBlock[2] == 1).
+        c.mem_write(kc.SPACE_CPU_RAM, 0x8000, b'\x3a\xfe\x3f\x18\xfe')
+        c.regs_set(pc=0x8000, iff1=0, iff2=0)
+        c.run()
+        stamp = wait_running(c)
+        wait_running(c, beyond=stamp.frame + 3)
+        info = c.media_info(kc.SLOT_CARTRIDGE)
+        assert info.cart is not None and info.cart.block == 1, info
+        assert info.cart.banks == 96, info
+
+
 def test_a_stop_is_not_caught_up() -> None:
     """Time a machine spent stopped is not owed: after a stop shorter than
     the pacer's quarter second resync, the machine runs at its 50 frames a
@@ -5525,6 +5553,7 @@ TESTS: List[Callable[[], None]] = [
     test_unsaved_writes_go_back_to_their_own_disc,
     test_the_tape_deck_is_driven_and_reported,
     test_configuration_is_read_set_and_applied,
+    test_media_info_reports_a_switched_xpr_block,
     test_a_stop_is_not_caught_up,
     test_quit_while_clients_read,
     test_the_frame_ring_is_published,

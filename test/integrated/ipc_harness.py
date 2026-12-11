@@ -3917,7 +3917,7 @@ def test_cart_status_reports_the_block():
         if not ok or not good:
             print(f"FAIL: cart status with no cartridge: {resp}")
             return False
-        for bad in ('cart', 'cart foo'):
+        for bad in ('cart', 'cart foo', 'cart status extra'):
             ok, resp = ipc.send_command(bad)
             if ok or 'ERR 400' not in resp:
                 print(f"FAIL: '{bad}' should be ERR 400, got: {resp}")
@@ -3960,6 +3960,22 @@ def test_cart_status_reports_the_block():
         if not ok or not good:
             print(f"FAIL: cart status after the block switch: {resp}")
             return False
+        # A path with a backslash is escaped in the quoted file= field and
+        # the reply stays one line.
+        tmp = Path(tempfile.mkdtemp(prefix='koncpc_cart_esc_'))
+        try:
+            weird = tmp / 'we\\ird.cpr'
+            weird.write_bytes(cpr.read_bytes())
+            ok, resp = ipc.send_command(f'load {weird}')
+            if not ok:
+                print(f"FAIL: load {weird.name}: {resp}")
+                return False
+            ok, resp = ipc.send_command('cart status')
+            if not ok or 'we\\\\ird.cpr' not in resp or '\n' in resp:
+                print(f"FAIL: escaped file= for {weird.name}: {resp!r}")
+                return False
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
         print("PASS: cart status reports the cartridge block")
         return True
 

@@ -1387,6 +1387,8 @@ void io_at(MemRig& rig, uint16_t port, uint8_t data) {
 TEST(Memory, XprReadOfBank0TopSelectsTheBlock) {
   MemRig rig;
   make_mem(rig);
+  EXPECT_EQ(mem_cart_banks(&rig.dev), 0) << "no cartridge loaded";
+  EXPECT_EQ(mem_cart_block(&rig.dev), 0);
   std::vector<uint8_t> cart = xpr_image(96);
   mem_load_cartridge(&rig.dev, cart.data(), cart.size());
   EXPECT_EQ(mem_cart_banks(&rig.dev), 96);
@@ -1554,6 +1556,8 @@ TEST(Memory, XprBlockIsStateResetAndBlobV4) {
   EXPECT_EQ(mem_cart_banks(&small.dev), 32);
   blob[0] = 4;
   small.dev.load(small.dev.self, blob.data());
+  EXPECT_EQ(mem_cart_banks(&small.dev), 32)
+      << "a blob load keeps the live image";
   EXPECT_EQ(mem_cart_block(&small.dev), 0);
   EXPECT_EQ(rd1(small, 0x0000), 0);
   EXPECT_EQ(mem_fast_read(&small.dev, 0xC000), 1);

@@ -522,6 +522,12 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
   ASSERT_TRUE(client->media_info(kcpc::MediaSlot::kTape, media).ok());
   EXPECT_EQ(media.path, "game.cdt");
   EXPECT_EQ(media.tape.blocks, 3U);
+  EXPECT_EQ(media.cart.block, 0) << "the tape slot carries no cart tail";
+  kcpc::MediaInfo cart_media;
+  ASSERT_TRUE(client->media_info(kcpc::MediaSlot::kCartridge, cart_media).ok());
+  EXPECT_EQ(cart_media.cart.block, 1) << "the cartridge tail is parsed";
+  EXPECT_EQ(cart_media.cart.banks, 96);
+  EXPECT_EQ(cart_media.tape.block, 0U);
   kcpc::TapeState tape;
   ASSERT_TRUE(
       client
