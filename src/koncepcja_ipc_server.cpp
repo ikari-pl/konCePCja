@@ -1447,7 +1447,7 @@ void init_command_registry() {
       "the PicoGX .xpr block the cartridge banks index (0-2; always 0 for a "
       ".cpr or with no cartridge), banks the 16K pages the loaded image was "
       "allocated with (32 for a .cpr or a one-block .xpr, 96 for a larger one, "
-      "0 when none). "
+      "0 when none; with no machine built, block/banks read 0). "
       "block/banks are read off the memory device under the same pause lease "
       "as present/file, which are what the host last put in the port. In the "
       "quoted file= field \\\" and \\\\ are backslash-escaped; bytes below "
