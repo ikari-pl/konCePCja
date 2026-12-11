@@ -24,6 +24,7 @@
 
 #include "amdrum.h"        // legacy g_amdrum: the UI toggles its enabled flag
 #include "amx_mouse.h"     // legacy g_amx_mouse: SDL events fill its counters
+#include "cartridge.h"     // cpr_image_bytes: the parsed image's size
 #include "crtc_types.h"    // crtc_type_for_model: the model decides the chip
 #include "drive_sounds.h"  // host audio overlay: motor hum / seek clicks
 #include "flux_ingest.h"   // flux::to_scp: unified flux-container dispatcher
@@ -457,11 +458,11 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   b.machine.set_crtc_type(crtc_type_for_model(CPC.model));
   b.machine.set_overlay(&g_drive_overlay);  // drive sounds (self-gated on cfg)
   if (model == 3 && pbCartridgeImage != nullptr) {
-    // Plus: hand the memory device the WHOLE parsed CPR (32 x 16K banks, the
-    // unused ones zeroed) so RMR2 / ROM-select can page any bank — not just the
-    // flat 0+1 loaded above. Lower ROM boots bank 0 (OS), upper bank 1 (BASIC).
-    b.machine.attach_cartridge(pbCartridgeImage.get(),
-                               static_cast<size_t>(32) * 0x4000);
+    // Plus: hand the memory device the WHOLE parsed image (32 x 16K banks, the
+    // unused ones zeroed; 96 for a PicoGX .xpr) so RMR2 / ROM-select can page
+    // any bank — not just the flat 0+1 loaded above. Lower ROM boots bank 0
+    // (OS), upper bank 1 (BASIC).
+    b.machine.attach_cartridge(pbCartridgeImage.get(), cpr_image_bytes());
   }
   pgx_plug(b);  // the PicoGX save channel, when enabled
   b.amsdos = read_file(CPC.rom_path + "/amsdos.rom");
@@ -1145,20 +1146,6 @@ std::string pgx_fallback_for(const std::string& cart_file,
                               archive_entry);
 }
 
-// The zip entry the cartridge slot loaded (file_load's choice), or empty.
-std::string pgx_archive_entry(const t_slot& slot) {
-  const std::string& f = slot.file;
-  if (f.size() < 4) return {};
-  std::string ext = f.substr(f.size() - 4);
-  for (char& c : ext) c = static_cast<char>(std::tolower(c));
-  if (ext != ".zip") return {};
-  zip::t_zip_info zi;
-  zi.filename = f;
-  zi.extensions = ".cpr";
-  if (zip::dir(&zi) != 0 || zi.filesOffsets.empty()) return {};
-  return zi.filesOffsets[slot.zip_index % zi.filesOffsets.size()].first;
-}
-
 // `path` is a regular file (not a symlink, a directory, or missing).
 bool pgx_is_regular(const std::string& path) {
   if (path.empty()) return false;
@@ -1290,7 +1277,7 @@ void pgx_plug(Bridge& b) {
   if (!CPC.devices.picogx || CPC.model != 3 || pbCartridgeImage == nullptr)
     return;
   g_pgx.save.assign(0x4000, 0x00);
-  const std::string entry = pgx_archive_entry(CPC.cartridge);
+  const std::string entry = slot_archive_entry(CPC.cartridge);
   g_pgx.primary = picogx_save_path(CPC.cartridge.file, entry);
   g_pgx.fallback = pgx_fallback_for(CPC.cartridge.file, entry);
   // A fallback exists only when the last write could not reach the primary:
@@ -2026,8 +2013,7 @@ void subcycle_bridge_attach_cartridge() {
   if (!g_bridge.active || pbCartridgeImage == nullptr) return;
   // the outgoing cartridge's last commit, before its save buffer goes
   pgx_write_pending(g_bridge, true);
-  g_bridge.machine.attach_cartridge(pbCartridgeImage.get(),
-                                    static_cast<size_t>(32) * 0x4000);
+  g_bridge.machine.attach_cartridge(pbCartridgeImage.get(), cpr_image_bytes());
   pgx_plug(g_bridge);
 }
 

@@ -1458,7 +1458,7 @@ extern "C" void koncpc_request_file_dialog(int action) {
       break;
     }
     case FileDialogAction::LoadCartridge: {
-      static const SDL_DialogFileFilter f[] = {{"Cartridges", "cpr;zip"}};
+      static const SDL_DialogFileFilter f[] = {{"Cartridges", "cpr;xpr;zip"}};
       SDL_ShowOpenFileDialog(file_dialog_callback, ud, mainSDLWindow, f, 1,
                              CPC.current_cart_path.c_str(), false);
       break;

@@ -34,7 +34,7 @@ and send one command per line.
   [#ipc-cmd[autotype \<text\>]], [Queue text with WinAPE `~KEY~` syntax],
   [#ipc-cmd[screenshot \[path\]]], [Save a screenshot],
   [#ipc-cmd[snapshot save/load \<path\>]], [Save or load machine state],
-  [#ipc-cmd[load \<path\>]], [Load a `.dsk` / `.sna` / `.cpr` / `.bin`],
+  [#ipc-cmd[load \<path\>]], [Load a `.dsk` / `.sna` / `.cpr` / `.xpr` / `.bin`],
   [#ipc-cmd[asm text/assemble/errors/symbols]], [Drive the assembler],
   [#ipc-cmd[m4 http \<status\|start\|stop\>]], [Control the M4 web server],
   [#ipc-cmd[devtools]], [Open the developer tools],

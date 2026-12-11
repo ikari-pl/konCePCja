@@ -12,9 +12,12 @@
 #include <string>
 
 // "dir/game.cpr" -> "game"; "games/sub/game.cpr" -> "game"; "game" -> "game".
-// Both separators count: zip entries use '/', Windows paths '\'.
+// Both separators count: zip entries use '/', Windows paths '\'. So does
+// ':': a zip entry named "D:game.cpr" would otherwise give the stem
+// "D:game", and <dir>/saves/D:game.SAV is drive D's current directory on
+// Windows, outside the saves directory.
 inline std::string picogx_stem(const std::string& path) {
-  const size_t slash = path.find_last_of("/\\");
+  const size_t slash = path.find_last_of("/\\:");
   std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
   const size_t dot = name.find_last_of('.');
   if (dot != std::string::npos && dot != 0) name.resize(dot);

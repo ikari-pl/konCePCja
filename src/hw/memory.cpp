@@ -87,6 +87,17 @@ struct mem_state {
   // Counted down per frame by the host (mem_picogx_frame).
   uint16_t pgx_busy = 0;         // frames left
   uint16_t pgx_busy_frames = 0;  // setting (system.picogx_busy_ms), wiring
+  // ---- v4: the PicoGX .xpr block switch (docs/hardware/picogx.md §6;
+  // measured on a GX4000: test/cartridge/xpr/). A cart of more than 32
+  // banks is up to three 512K blocks of 32; the banks above (cart_lower,
+  // cart_upper) index the selected block. A CPU read (data or opcode fetch)
+  // the cartridge serves from bank 0 at 0x3FFC-0x3FFF selects the block by
+  // the offset's low 2 bits - 11 the first, 10 the second, 01 the third,
+  // 00 none - after it is served: that read gets the old block's byte.
+  uint8_t cart_block = 0;   // 0-2; 0 at power-on
+  uint8_t xpr_rd_prev = 0;  // per-cycle path: one switch per access
+  uint8_t xpr_hold = 0;     // this access switched: hold its old byte
+  uint8_t xpr_val = 0;
 };
 
 // The blob size of mem_state before v3 (its tail ended at rd_cart).
@@ -94,6 +105,11 @@ constexpr size_t kMemStateV2 =
     (offsetof(mem_state, rd_cart) + sizeof(mem_state::rd_cart) +
      alignof(mem_state) - 1) &
     ~(alignof(mem_state) - 1);
+// ... and before v4 (its tail ended at pgx_busy_frames).
+constexpr size_t kMemStateV3 =
+    (offsetof(mem_state, cart_block) + alignof(mem_state) - 1) &
+    ~(alignof(mem_state) - 1);
+constexpr int kXprBlockBanks = 32;  // banks a block (NBBK 32, the only value)
 
 mem_state* self_of(void* self) { return static_cast<mem_state*>(self); }
 
@@ -107,6 +123,8 @@ extern "C" size_t mem_blob_state_size(uint8_t version) {
     case 2:
       return kMemStateV2;
     case 3:
+      return kMemStateV3;
+    case 4:
       return sizeof(mem_state);
     default:
       return 0;
@@ -165,14 +183,45 @@ uint8_t* banked_ptr(mem_state* m, uint16_t addr) {
                        (static_cast<size_t>(page - 4) << 14) | offs];
 }
 
+// Banks a block holds: 32, or fewer for a smaller image.
+int block_banks(const mem_state* m) {
+  return m->cart_banks < kXprBlockBanks ? m->cart_banks : kXprBlockBanks;
+}
+// A bank of the selected block (out of range -> bank 0, the old clamp).
+int clamp_bank(const mem_state* m, int bank) {
+  return bank < block_banks(m) ? bank : 0;
+}
+// The image page (16K, 0-95) behind bank `bank` (0-31, clamped) of the
+// selected block.
+uint8_t cart_image_page(const mem_state* m, int bank) {
+  return static_cast<uint8_t>((m->cart_block * kXprBlockBanks) +
+                              clamp_bank(m, bank));
+}
+const uint8_t* cart_page(const mem_state* m, int bank) {
+  return &m->cart[static_cast<size_t>(cart_image_page(m, bank)) * 0x4000];
+}
+
 // The cartridge bank serving a CPU read of `addr`, or -1 (RAM / no cart).
 int cart_bank_of(const mem_state* m, uint16_t addr) {
   if (!m->cart) return -1;
-  if (lower_rom_serves(m, addr))
-    return m->cart_lower < m->cart_banks ? m->cart_lower : 0;
-  if (addr >= 0xC000 && upper_rom_on(m))
-    return m->cart_upper < m->cart_banks ? m->cart_upper : 0;
+  if (lower_rom_serves(m, addr)) return clamp_bank(m, m->cart_lower);
+  if (addr >= 0xC000 && upper_rom_on(m)) return clamp_bank(m, m->cart_upper);
   return -1;
+}
+
+// The .xpr block switch: called once per CPU read the cartridge serves,
+// after the byte is taken. `mode` = the save channel's mode before this
+// read: in read or write mode a read of 0x3FFC-0x3FFF is save data and
+// switches nothing (measured). Returns 1 when it selected a block.
+int xpr_switch(mem_state* m, int bank, uint16_t offs, PgxMode mode) {
+  if (m->cart_banks <= kXprBlockBanks || bank != 0) return 0;
+  if ((offs & 0x3FFC) != 0x3FFC || mode != PgxMode::Normal) return 0;
+  static constexpr uint8_t kBlock[4] = {0xFF, 2, 1, 0};  // by offs & 3
+  const uint8_t block = kBlock[offs & 3];
+  if (block == 0xFF) return 0;
+  m->cart_block = block;
+  m->fast_dirty = 1;
+  return 1;
 }
 
 // Write mode: one byte into the save, at the write position.
@@ -265,15 +314,13 @@ uint8_t mem_read(mem_state* m, uint16_t addr) {
   if (lower_rom_serves(m, addr)) {
     if (m->cart) {  // Plus: low ROM = the RMR2-selected cartridge page, at the
                     // RMR2-selected 16K slot (cart_lower_slot).
-      const int bank = m->cart_lower < m->cart_banks ? m->cart_lower : 0;
-      return m->cart[(bank * 0x4000) + (addr & 0x3FFF)];
+      return cart_page(m, m->cart_lower)[addr & 0x3FFF];
     }
     return m->lower_rom[addr];
   }
   if (addr >= 0xC000 && upper_rom_on(m)) {
     if (m->cart) {  // Plus: high ROM = the ROM-select-mapped cartridge bank
-      const int bank = m->cart_upper < m->cart_banks ? m->cart_upper : 0;
-      return m->cart[(bank * 0x4000) + (addr - 0xC000)];
+      return cart_page(m, m->cart_upper)[addr - 0xC000];
     }
     // Multi-ROM select: the latched number picks the expansion ROM; an
     // unpopulated number falls back to the onboard BASIC (no board answers).
@@ -287,10 +334,7 @@ uint8_t mem_read(mem_state* m, uint16_t addr) {
 // The lower ROM a read would see when it is paged in: the firmware, or on a
 // Plus the RMR2-selected cartridge page (the same clamp as mem_read).
 const uint8_t* lower_rom_ptr(const mem_state* m) {
-  if (m->cart) {
-    const int bank = m->cart_lower < m->cart_banks ? m->cart_lower : 0;
-    return &m->cart[static_cast<size_t>(bank) * 0x4000];
-  }
+  if (m->cart) return cart_page(m, m->cart_lower);
   return m->lower_rom;
 }
 
@@ -302,10 +346,7 @@ const uint8_t* slot_read_ptr(mem_state* m, uint16_t slot_base,
   if (rom_overlays) {
     if (lower_rom_serves(m, slot_base)) return lower_rom_ptr(m);
     if (slot_base >= 0xC000 && upper_rom_on(m)) {
-      if (m->cart) {
-        const int bank = m->cart_upper < m->cart_banks ? m->cart_upper : 0;
-        return &m->cart[static_cast<size_t>(bank) * 0x4000];
-      }
+      if (m->cart) return cart_page(m, m->cart_upper);
       const uint8_t* rom = m->roms[m->rom_select];
       return rom ? rom : m->upper_rom;
     }
@@ -387,16 +428,14 @@ void fast_rebuild(mem_state* m) {
   if (lower_rom_on(m)) {
     const int slot = m->cart ? m->cart_lower_slot : 0;
     if (m->cart) {
-      const int bank = m->cart_lower < m->cart_banks ? m->cart_lower : 0;
-      m->rd_bank[slot] = &m->cart[static_cast<size_t>(bank) * 0x4000];
+      m->rd_bank[slot] = cart_page(m, m->cart_lower);
     } else {
       m->rd_bank[slot] = m->lower_rom;
     }
   }
   if (upper_rom_on(m)) {
     if (m->cart) {
-      const int bank = m->cart_upper < m->cart_banks ? m->cart_upper : 0;
-      m->rd_bank[3] = &m->cart[static_cast<size_t>(bank) * 0x4000];
+      m->rd_bank[3] = cart_page(m, m->cart_upper);
     } else {
       const uint8_t* rom = m->roms[m->rom_select];
       m->rd_bank[3] = rom ? rom : m->upper_rom;
@@ -427,6 +466,7 @@ void mem_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
         lower_rom_serves(m, addr) || (addr >= 0xC000 && upper_rom_on(m));
     if (!(rom_serves ? in->cpu.romdis : in->cpu.ramdis)) {
       out->cpu.data = mem_read(m, addr);
+      const PgxMode mode = m->pgx_mode;  // before this read's command step
       if (m->pgx_save) {  // PicoGX: one step per access, value held
         const int bank = cart_bank_of(m, addr);
         if (bank >= 0) {
@@ -436,9 +476,21 @@ void mem_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
         }
         m->pgx_rd_prev = 1;
       }
+      if (m->cart_banks > kXprBlockBanks) {  // .xpr: one switch per access
+        if (!m->xpr_rd_prev) {
+          m->xpr_val = out->cpu.data;  // the old block's byte
+          m->xpr_hold = static_cast<uint8_t>(
+              xpr_switch(m, cart_bank_of(m, addr), addr & 0x3FFF, mode));
+        } else if (m->xpr_hold) {
+          out->cpu.data = m->xpr_val;  // the rest of the access: still it
+        }
+        m->xpr_rd_prev = 1;
+      }
     }
   } else {
     m->pgx_rd_prev = 0;
+    m->xpr_rd_prev = 0;
+    m->xpr_hold = 0;
   }
   const uint8_t wr_now = (in->cpu.mreq && in->cpu.wr) ? 1 : 0;
   if (wr_now && !m->wr_prev) {  // one latch per access
@@ -464,6 +516,11 @@ void mem_reset(void* self) {
   m->cart_lower = 0;       // Plus: low ROM = cartridge bank 0 (OS)
   m->cart_lower_slot = 0;  // ...mapped at &0000-&3FFF (RMR2 membank 0)
   m->cart_upper = 1;       // Plus: high ROM = cartridge bank 1 (BASIC)
+  // .xpr: the first block. A power-on does this (measured); a GX4000 has no
+  // other reset, so whether a PicoGX keeps its block through one is not
+  // measured - konCePCja's reset stands for the power-on.
+  m->cart_block = 0;
+  m->xpr_rd_prev = m->xpr_hold = 0;
   m->fast_dirty = 1;
   // The PicoGX powers up with the machine: bank 0 shows the ROM again (the
   // save buffer and the commit counter are the host's and stay).
@@ -481,7 +538,7 @@ size_t mem_dev_state_size(const void* self) {
 void mem_save(const void* self, void* buf) {
   const mem_state* m = static_cast<const mem_state*>(self);
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 3;  // v2 appends the PicoGX channel, v3 its busy time (older load)
+  b[0] = 4;  // v2 the PicoGX channel, v3 its busy time, v4 the .xpr block
   std::memcpy(b + 1, self, sizeof(mem_state));
   std::memset(b + 1 + offsetof(mem_state, pgx_save), 0, sizeof(void*));
   // Zero the wiring-pointer fields in the blob (their host addresses are not
@@ -508,7 +565,7 @@ void mem_save(const void* self, void* buf) {
 }
 void mem_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  // The blob's mem_state size: v1 and v2 predate the PicoGX tail's fields.
+  // The blob's mem_state size: v1-v3 predate the tail's later fields.
   const size_t blob_state = mem_blob_state_size(b[0]);
   if (blob_state == 0) return;
   const uint16_t busy_frames = self_of(self)->pgx_busy_frames;  // a setting
@@ -547,6 +604,7 @@ void mem_load(void* self, const void* buf) {
                 blob_state - kAfterRoms);
   if (b[0] == 1) pgx_power_on(m);
   if (b[0] < 3) m->pgx_busy = 0;
+  if (b[0] < 4) m->cart_block = m->xpr_rd_prev = m->xpr_hold = 0;
   m->pgx_busy_frames = busy_frames;
   m->pgx_save = pgx;
   m->fast_dirty = 1;
@@ -564,6 +622,9 @@ void mem_load(void* self, const void* buf) {
   m->fast_dirty = 1;
   if (m->cart_lower_slot > 2) m->cart_lower_slot = 0;
   m->cart_lower &= 7;
+  // The block indexes the live image: a blob saved with a 1.5 MB .xpr in the
+  // port may be loaded with a smaller cart in it.
+  if ((m->cart_block + 1) * kXprBlockBanks > m->cart_banks) m->cart_block = 0;
   m->ram_ext &= 7;
   // Restore expansion RAM contents when the live buffer matches the saved size.
   if (exp && exp_len && blob_exp_len == exp_len)
@@ -582,7 +643,7 @@ MemSlotSource mem_slot_source(const Device* dev, uint8_t slot) {
   if (lower_rom_serves(m, base)) {
     if (m->cart) {
       out.kind = MEM_SLOT_CART;
-      out.number = m->cart_lower < m->cart_banks ? m->cart_lower : 0;
+      out.number = cart_image_page(m, m->cart_lower);
     } else {
       out.kind = MEM_SLOT_LOWER_ROM;
     }
@@ -591,7 +652,7 @@ MemSlotSource mem_slot_source(const Device* dev, uint8_t slot) {
   if (slot == 3 && upper_rom_on(m)) {
     if (m->cart) {
       out.kind = MEM_SLOT_CART;
-      out.number = m->cart_upper < m->cart_banks ? m->cart_upper : 0;
+      out.number = cart_image_page(m, m->cart_upper);
     } else {
       // An unpopulated number falls back to the built-in ROM (mem_read).
       out.kind = MEM_SLOT_UPPER_ROM;
@@ -660,7 +721,13 @@ void mem_load_cartridge(const Device* dev, const uint8_t* image, size_t bytes) {
   m->cart_banks = m->cart ? static_cast<int>(bytes / 0x4000) : 0;
   m->cart_lower = 0;
   m->cart_upper = 1;
+  m->cart_block = 0;
+  m->xpr_rd_prev = m->xpr_hold = 0;
   m->fast_dirty = 1;
+}
+
+uint8_t mem_cart_block(const Device* dev) {
+  return static_cast<const mem_state*>(dev->self)->cart_block;
 }
 
 // PicoGX: plug (a host-owned 16K save buffer) or unplug (nullptr).
@@ -744,20 +811,19 @@ const uint8_t* mem_lower_rom(const Device* dev) {
 
 const uint8_t* mem_upper_rom(const Device* dev, uint8_t n) {
   const mem_state* m = static_cast<const mem_state*>(dev->self);
-  if (m->cart) {
-    const int page = plus_upper_page(n);
-    const int bank = page < m->cart_banks ? page : 0;
-    return &m->cart[static_cast<size_t>(bank) * 0x4000];
-  }
+  if (m->cart) return cart_page(m, plus_upper_page(n));
   return m->roms[n] ? m->roms[n] : m->upper_rom;
 }
 
 uint8_t mem_fast_read(const Device* dev, uint16_t addr) {
   mem_state* m = static_cast<mem_state*>(dev->self);
   if (m->fast_dirty) fast_rebuild(m);
-  const uint8_t v = m->rd_bank[addr >> 14][addr & 0x3FFF];
-  if (m->pgx_save && m->rd_cart[addr >> 14] >= 0)
-    return pgx_access(m, m->rd_cart[addr >> 14], addr & 0x3FFF, v);
+  const int bank = m->rd_cart[addr >> 14];
+  uint8_t v = m->rd_bank[addr >> 14][addr & 0x3FFF];
+  const PgxMode mode = m->pgx_mode;  // before this read's command step
+  if (m->pgx_save && bank >= 0) v = pgx_access(m, bank, addr & 0x3FFF, v);
+  if (m->cart_banks > kXprBlockBanks && bank == 0)
+    xpr_switch(m, bank, addr & 0x3FFF, mode);  // after the byte is taken
   return v;
 }
 

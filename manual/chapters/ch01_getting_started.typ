@@ -174,7 +174,7 @@ LOAD""
 
 === Cartridge files (CPR)
 
-Cartridges are a Plus-range feature. Pass a `.cpr` file on a 6128+ machine
+Cartridges are a Plus-range feature. Pass a `.cpr` or `.xpr` file on a 6128+ machine
 (#cfg-key[system.model] `= 3`) and it boots directly from the cartridge.
 
 === Snapshots (SNA)

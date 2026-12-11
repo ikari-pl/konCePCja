@@ -141,7 +141,7 @@ Options:
   -F/--fps                 Log once-per-second FPS to stdout
 
 Slot files: .dsk/.ipf/.raw (disk), .scp/.hfe/.a2r (flux disk, drive A only),
-.cdt/.voc (tape), .cpr (cartridge), .sna (snapshot), .zip (archive of any
+.cdt/.voc (tape), .cpr/.xpr (cartridge), .sna (snapshot), .zip (archive of any
 of the above)
 ```
 
@@ -224,7 +224,7 @@ OK available commands (usage: help <command>):
 | `screenshot [path]` | Save the machine's frame as a 768x544 PNG (rows doubled, the `hash frame` bytes; same in every build) | `screenshot /tmp/shot.png` |
 | `snapshot save <path>` | Save state | `snapshot save game.sna` |
 | `snapshot load <path>` | Load state | `snapshot load game.sna` |
-| `load <path>` | Load file (.dsk/.sna/.cpr/.bin); a successful disk/tape/snapshot/cartridge load also lands on the matching Recent list, with the path made absolute (GUI saves the config, `--headless` does not) | `load game.dsk` |
+| `load <path>` | Load file (.dsk/.sna/.cpr/.xpr/.bin); a successful disk/tape/snapshot/cartridge load also lands on the matching Recent list, with the path made absolute (GUI saves the config, `--headless` does not) | `load game.dsk` |
 | `devtools` | Open DevTools window (idempotent); `devtools off` closes; F12 toggles | `devtools` → `OK` |
 | `config get\|set <key> [val]` | Read/modify settings (`model`, `crtc_type`, `ram_size`, …) | `config set model 3` |
 | `config save` | Write the configuration to the loaded config file (`config get file`) via the autosave-on-exit path (intent snapshot for printer/scr_window/serial), on the main thread; works in `--headless`. `OK saved to <path>`, `ERR 404 no-config-file`, `ERR 403 config-not-writable <path>`, `ERR 500 config-save-failed <path>`; `ERR 409 not-from-event` as an `event` command | `config save` |

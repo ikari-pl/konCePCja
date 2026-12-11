@@ -1,4 +1,4 @@
-// konCePCja — media manager: routes .dsk/.cdt/.voc/.sna/.cpr/.ipf/.raw
+// konCePCja — media manager: routes .dsk/.cdt/.voc/.sna/.cpr/.xpr/.ipf/.raw
 // (optionally inside .zip archives) into the machine's drive, tape, snapshot
 // and cartridge slots, and keeps the host-side t_drive/t_track views (the
 // disc tools' parse target) in sync with what the sub-cycle engine plays.
@@ -117,6 +117,8 @@ file_loader files_loader_list[] = {
     {DRIVE::TAPE, ".voc", &tape_insert, &tape_insert},
 
     {DRIVE::CARTRIDGE, ".cpr", &cartridge_load, &cartridge_load},
+
+    {DRIVE::CARTRIDGE, ".xpr", &cartridge_load, &cartridge_load},
 };
 }  // namespace
 
@@ -147,18 +149,18 @@ t_disk_format disk_format[MAX_DISK_FORMAT] = {
 void fillSlots(std::vector<std::string> slot_list, t_CPC& CPC) {
   struct SlotTarget {
     t_slot& slot;
-    const char* extensions;  // dot-separated list, e.g. ".dsk.ipf.raw"
+    std::string extensions;  // dot-separated list, e.g. ".dsk.ipf.raw"
     const char* description;
     bool filled = false;
   };
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
   SlotTarget targets[] = {
-      {CPC.driveA, ".dsk.ipf.raw.scp.hfe.a2r", "drive A disk"},
-      {CPC.driveB, ".dsk.ipf.raw", "drive B disk"},
-      {CPC.snapshot, ".sna", "CPC state snapshot"},
-      {CPC.tape, ".cdt.voc", "tape"},
-      {CPC.cartridge, ".cpr", "cartridge"},
+      {CPC.driveA, drive_extensions(DRIVE::DSK_A), "drive A disk"},
+      {CPC.driveB, drive_extensions(DRIVE::DSK_B), "drive B disk"},
+      {CPC.snapshot, drive_extensions(DRIVE::SNAPSHOT), "CPC state snapshot"},
+      {CPC.tape, drive_extensions(DRIVE::TAPE), "tape"},
+      {CPC.cartridge, drive_extensions(DRIVE::CARTRIDGE), "cartridge"},
   };
 
   for (const auto& arg : slot_list) {
@@ -1234,10 +1236,21 @@ std::string drive_extensions(const DRIVE drive) {
     case DRIVE::SNAPSHOT:
       return ".sna";
     case DRIVE::CARTRIDGE:
-      return ".cpr";
+      return ".cpr.xpr";
   }
   LOG_ERROR("Unsupported drive type: " << static_cast<int>(drive))
   return "";
+}
+
+std::string slot_archive_entry(const t_slot& slot) {
+  const std::string& f = slot.file;
+  if (f.size() < 4) return {};
+  if (stringutils::lower(f.substr(f.size() - 4)) != ".zip") return {};
+  zip::t_zip_info zi;
+  zi.filename = f;
+  zi.extensions = drive_extensions(slot.drive);
+  if (zip::dir(&zi) != 0 || zi.filesOffsets.empty()) return {};
+  return zi.filesOffsets[slot.zip_index % zi.filesOffsets.size()].first;
 }
 
 // Read a whole file into memory — for mirroring media into the sub-cycle

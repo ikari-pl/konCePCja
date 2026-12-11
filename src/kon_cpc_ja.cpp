@@ -6097,7 +6097,7 @@ int koncpc_main(int argc, char** argv) {
               ui_host().toast(UiToastLevel::Error,
                               "Failed to load snapshot: " + drop_fname);
             }
-          } else if (ext == ".cpr") {
+          } else if (ext == ".cpr" || ext == ".xpr") {
             if (cpc_cartridge_insert(drop_path) == 0) {
               ui_host().toast(UiToastLevel::Success,
                               "Cartridge loaded: " + drop_fname);

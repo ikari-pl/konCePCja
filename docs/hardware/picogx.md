@@ -1,4 +1,4 @@
-# PicoGX cartridge save channel — Device spec
+# PicoGX cartridge: save channel and XPR carts — Device spec
 
 Source: the cartridge author's programming notes,
 https://github.com/Neo2003/PicoGX/blob/master/Programming.md (summarised).
@@ -94,3 +94,56 @@ first power-up reads zeros, later ones the pattern (the commit survives a
 power-off); the read straight after the commit is refused.  The model
 gives the same results, and the same .SAV byte for byte, on the fast and
 the faithful tier.
+
+## 6. XPR carts: more than 512 KB (block switch)
+
+A PicoGX (firmware 1.2.2 or later) also runs `.xpr` carts of up to
+1.5 MB: three 512 KB blocks of 32 banks. The firmware takes only 32 banks
+a block. konCePCja models the PicoGX's 1.5 MB, not more, because larger
+carts can't be tested on real hardware. Every rule marked HARDWARE below
+was measured on a GX4000 + PicoGX with the test carts in
+`test/cartridge/xpr/` (sources, the built carts, the expected screens);
+the photos of those runs are in `docs/hardware/picogx-xpr/`.
+
+File (RASM's `BUILDCPR EXTENDED` layout): `"RIFF"` <le32 size> `"CXME"`,
+then an `"NBBK"` chunk of 2 bytes `00 20` (32 banks a block), then
+`"CX"` <hi> <lo> chunks of 16 KB, one per bank, numbered `hi * 256 + lo`.
+konCePCja refuses a file without `NBBK 00 20`, a page that isn't 16 KB,
+a bank of 96 or more, or the same bank twice.
+
+The switch: a CPU read the cartridge serves from **bank 0** at offsets
+`0x3FFC`-`0x3FFF` picks the block by the offset's low 2 bits:
+
+| offset | block |
+|---|---|
+| `0x3FFF` (11) | the first (the power-on block) |
+| `0x3FFE` (10) | the second |
+| `0x3FFD` (01) | the third |
+| `0x3FFC` (00) | no change |
+
+- HARDWARE: the cartridge decodes its own address. The switch works
+  however bank 0 is mapped: as the lower ROM at `0x0000`, `0x4000` or
+  `0x8000` (RMR2), or as the upper ROM (`0xDF` `0x80`).
+- HARDWARE: data reads and opcode fetches both switch.
+- HARDWARE: the read that switches is served by the old block. Every later
+  access sees the new block.
+- HARDWARE: other banks never switch, and neither do writes, which never
+  reach the cartridge.
+- HARDWARE: a cart of 512 KB or less never switches: a `.cpr`, or a `.xpr`
+  of 1-32 banks.
+- HARDWARE: in the save channel's read or write mode, a read of
+  `0x3FFC`-`0x3FFF` is save data and switches nothing. In write mode it is
+  stored like any other read.
+- HARDWARE: banks the file doesn't hold still switch in, and a PicoGX
+  serves whatever an earlier cart left in its memory, which survives a
+  power cycle. MODEL: that content isn't defined by the cart, so konCePCja
+  reads such banks as `0x00` and logs how many are missing. Software must
+  not depend on it.
+- MODEL: konCePCja's reset returns to the first block. That is what a
+  power-on does. A GX4000 can only be reset by a power cycle, so whether
+  the PicoGX keeps its block through a plain reset is not measured.
+
+State: `mem_state` v4 adds the block (`cart_block`) and the per-access
+latch. Blobs from v1 to v3 load in the first block, and a blob whose block
+lies past the cart in the port (one saved with a 1.5 MB cart, loaded with a
+smaller one) loads in the first block too.
