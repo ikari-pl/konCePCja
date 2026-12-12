@@ -187,7 +187,8 @@ unverified, `asic.cpp:121-123`).
 
 **Status (increment D, implemented):** live in `src/hw/asic` (`asic_irq`). The
 ASIC counts frame scanlines off the `VidBus` sync edges and asserts `cpu.irq`
-(wired-OR) at `pri_line`; a DMA `INT` opcode asserts it too. On the CPU's
+(wired-OR) as HSYNC begins on `pri_line` (measured on a GX4000:
+`test/hw/carts/raster_phase`); a DMA `INT` opcode asserts it too. On the CPU's
 interrupt-acknowledge cycle (`m1`+`iorq`) the ASIC drives `cpu.data` with
 `int_vector` — the Z80 already latches that as the IM2 vector low byte — and
 clears its sources. The Gate Array defers its fixed 52-line interrupt to the
@@ -197,7 +198,7 @@ oracle is now fully superseded (ledger §1 delete).
 
 
 - **Programmable raster (PRI):** the ASIC counts scanlines (off `VidBus`)
-  and asserts `cpu.irq` at `interrupt_sl` instead of the classic GA's
+  and asserts `cpu.irq` at the HSYNC of `interrupt_sl` instead of the classic GA's
   fixed 52-line cadence. In Plus mode the GA's interrupt counter defers to
   the ASIC's programmable one.
 - **DMA channel INT:** an `INT` instruction raises `cpu.irq` and sets the

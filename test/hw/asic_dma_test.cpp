@@ -56,10 +56,12 @@ struct Hsync {
   int t;
   int period;
   int lines_per_frame = 0;  // 0 = no wrap (frame_line grows monotonically)
+  int start = 0;            // where in the line HSYNC begins
 };
 void hsync_tick(void* self, const Bus*, Bus* out) {
   Hsync* h = static_cast<Hsync*>(self);
-  out->vid.hsync = (h->t % h->period) < 4;
+  const int at = h->t % h->period;
+  out->vid.hsync = at >= h->start && at < h->start + 4;
   // Drive the frame scanline too, as the real CRTC does — the ASIC's PRI counts
   // off VidBus.frame_line (one per scanline from frame top), not raw HSYNCs.
   const int lpf = h->lines_per_frame > 0 ? h->lines_per_frame : 1000000;
@@ -280,8 +282,7 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
   EXPECT_FALSE(board.bus.cpu.irq) << "the ack cleared the interrupt source";
 }
 
-// The programmable raster interrupt fires when the frame scanline reaches
-// pri_line.
+// The programmable raster interrupt fires on scanline pri_line.
 TEST(AsicDma, PriRaisesIrqAtScanline) {
   Ram ram;
   std::memset(ram.cells, 0, sizeof(ram.cells));
@@ -350,6 +351,37 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
     if (board.bus.cpu.irq) fired = true;
   }
   EXPECT_TRUE(fired) << "PRI fires when frame_line == pri_line (5)";
+}
+
+// It fires as the line's HSYNC begins, not at the line's start: on a GX4000 an
+// ink written by a raster interrupt handler lands ~47 us later than the line
+// start would give (test/hw/carts/raster_phase, R2 = 46).
+TEST(AsicDma, PriFiresAtTheLinesHsync) {
+  Ram ram;
+  std::memset(ram.cells, 0, sizeof(ram.cells));
+  std::vector<uint8_t> amem(asic_state_size());
+  Device adev = asic_init(amem.data());
+  Hsync hs{0, 64};
+  hs.start = 46;
+  Board board;
+  board_init(&board);
+  board_add(&board, ram_device(&ram));
+  board_add(&board, adev);
+  board_add(&board, grant_device());
+  board_add(&board, hsync_device(&hs));
+  board_reset(&board);
+  asic_set_plugged(&adev, 1);
+  unlock(&board);
+  pgwrite(&board, 0x6800, 5);  // pri_line = 5
+  hs.t = 0;
+
+  int at = -1;
+  for (int i = 0; i < 7 * 64 && at < 0; ++i) {
+    board_tick(&board);
+    if (board.bus.cpu.irq) at = i;
+  }
+  // The generator drives HSYNC in tick 5 * 64 + 46; the ASIC sees it one later.
+  EXPECT_EQ(at, (5 * 64) + 46 + 1);
 }
 
 // pri_line = 0 disables the ASIC PRI (the Gate Array's fixed 52-line interrupt

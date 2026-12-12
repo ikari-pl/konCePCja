@@ -181,10 +181,9 @@ int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
  * (plugged, unlocked, paged in) — the cheap pre-test the Fast tier's write
  * filter uses before deciding whether a write needs render catch-up. */
 int asic_page_armed(const Device* dev);
-/* Apply one CRTC frame-line value (the chain feeds every per-char view):
- * fires the programmable raster interrupt on the reach-edge, mirroring
- * asic_irq's per-cycle detection. */
-void asic_batch_frame_line(const Device* dev, uint16_t line);
+/* HSYNC begins on frame scanline `line`: fires the programmable raster
+ * interrupt when that is its line, as asic_tick does per cycle. */
+void asic_batch_hsync_rise(const Device* dev, uint16_t line);
 /* Current INT assertion (PRI or a DMA channel flag). */
 int asic_irq_asserted(const Device* dev);
 /* The CPU's interrupt acknowledge: returns the IM2 vector the ASIC drives
@@ -197,7 +196,7 @@ int asic_dma_active(const Device* dev);
 /* Tier handover: land the edge-detector shadows (HSYNC level for the DMA
  * sequencer, the current frame line for the PRI, and the strobe edges clear)
  * so the first per-cycle tick after a batch run sees no false edge. */
-void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line);
+void asic_batch_set_sync(const Device* dev, int hsync);
 
 #ifdef __cplusplus
 }
