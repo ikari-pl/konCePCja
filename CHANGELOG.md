@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.10.0](https://github.com/ikari-pl/konCePCja/compare/v6.9.1...v6.10.0) (2026-12-12)
+
+
+### Features
+
+* **ipc:** cart status reports the cartridge's .xpr block (beads-lfh8, beads-d5nw) ([916317a](https://github.com/ikari-pl/konCePCja/commit/916317a648a9ade5c6e75d5f4b2684389d8c5113))
+* **picogx:** .xpr carts up to 1.5 MB and the block switch, measured on a GX4000 ([#213](https://github.com/ikari-pl/konCePCja/issues/213)) ([aaa3fe4](https://github.com/ikari-pl/konCePCja/commit/aaa3fe4cdc0ce9a81a25edad013dce24c35e937b))
+
 ## [6.9.1](https://github.com/ikari-pl/konCePCja/compare/v6.9.0...v6.9.1) (2026-12-08)
 
 
