@@ -362,6 +362,14 @@ byte *membank_read[4], *membank_write[4], *memmap_ROM[256];
 extern byte* pbRAM;
 byte* pbRAM = nullptr;
 namespace {
+// True once emulator_init() has allocated the machine's memory, cleared by
+// release_previous_machine(). The IPC/KCPC servers start listening before
+// emulator_init() runs, so a reset (or a cart load, which resets) can arrive
+// before the machine exists; emulator_reset() fails closed on this flag
+// (beads-nzhe: the wipes below ran through a null pbRAM and SIGSEGV'd).
+std::atomic<bool> g_machine_memory_ready{false};
+}  // namespace
+namespace {
 byte* pbRAMbuffer = nullptr;
 }  // namespace
 namespace {
@@ -925,6 +933,15 @@ void emulator_reset(const CpcRunCause& cause) {
     set_osd_message("Reset skipped: Z80 thread is not responding", 3000);
     return;
   }
+  if (!g_machine_memory_ready.load(std::memory_order_acquire)) {
+    // The IPC/KCPC servers listen before emulator_init() builds the machine, so
+    // a reset can land before there is anything to reset (beads-nzhe). The
+    // boot reset at the end of emulator_init() does the real one; skip here
+    // rather than wipe state through null pbRAM/pbROM.
+    lease.restore_run_state();
+    set_osd_message("Reset skipped: machine not initialized yet", 3000);
+    return;
+  }
   subcycle_bridge_reset();  // no-op unless the sub-cycle engine is active
   g_telnet.clear_output();  // drop pre-reset console output (beads-dr4)
   if (CPC.model > 2) {
@@ -1213,6 +1230,7 @@ static void release_previous_machine() {
   delete[] pbRAMbuffer;
   pbRAMbuffer = nullptr;
   pbRAM = nullptr;
+  g_machine_memory_ready.store(false, std::memory_order_release);
   delete[] pbROM;
   pbROM = nullptr;
   pbROMlo = pbROMhi = pbExpansionROM = nullptr;
@@ -1242,6 +1260,9 @@ int emulator_init() {
   // One guard byte sits before pbRAM: prerender_normal*_plus may read it.
   pbRAMbuffer = new byte[(CPC.ram_size * 1024) + 1]();
   pbRAM = pbRAMbuffer + 1;
+  // Set before the boot emulator_reset() below so that reset sees a built
+  // machine; the IPC/KCPC guard reads this with acquire.
+  g_machine_memory_ready.store(true, std::memory_order_release);
   pbROM = new byte[32 * 1024]();  // system ROM: OS + BASIC
   pbRegisterPage = new byte[16 * 1024]();
   s_register_page_owned = true;
@@ -2362,6 +2383,10 @@ bool CpcPauseLease::read_alone(const std::function<void()>& read,
 bool cpc_stopped() {
   std::scoped_lock const lock(g_pause_mutex);
   return CPC.paused && g_pause_lease_count == 0;
+}
+
+bool cpc_machine_ready() {
+  return g_machine_memory_ready.load(std::memory_order_acquire);
 }
 
 bool cpc_read_while_stopped(const std::function<void()>& read) {

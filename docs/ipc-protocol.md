@@ -290,7 +290,7 @@ entry added and delete a watchpoint by its row. So in a frontend:
 | `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are written back to its own file, as an eject writes them (a disc loaded from an archive goes to a DSK beside it) |
 | `pause` | Pause emulation |
 | `run` | Resume emulation. `ERR 409 pause-lease-held` if a pause lease still owns the machine |
-| `reset` | Hard reset the CPC |
+| `reset` | Hard reset the CPC. `ERR 409 machine-not-ready` if the server is up but `emulator_init()` has not built the machine yet (the startup window — the reset is refused, not deferred; the boot reset inside init does the real one) |
 
 ## Run tier
 

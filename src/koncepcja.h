@@ -948,6 +948,11 @@ void emulator_reset(const CpcRunCause& cause = {});
 // time to pass (a frame step) must not take that for the machine having been
 // stopped under it, and asks this instead of reading CPC.paused.
 bool cpc_stopped();
+// True once emulator_init() has built the machine (memory allocated). The text
+// IPC and KCPC servers listen before that, so commands can arrive in the
+// startup window; mutating commands fail closed on this instead of touching
+// null machine state (beads-nzhe).
+bool cpc_machine_ready();
 // Calls read() if the machine is stopped right now -- paused, no pause lease
 // held, the frame runner idle -- and keeps it stopped until read() returns: a
 // resume, a pause lease and the frame runner all wait for the pause mutex this
