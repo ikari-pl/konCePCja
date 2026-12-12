@@ -6419,6 +6419,15 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 rom-read-error\n";
         }
         fclose(f);
+        // Mutate the live ROM table under a pause lease: a concurrent machine
+        // rebuild (release_previous_machine) frees memmap_ROM, and a double
+        // free here is the same crash class as beads-nzhe. File I/O stayed
+        // outside the lease.
+        CpcPauseLease lease;
+        if (!lease.idle()) {
+          delete[] rom_data;
+          return z80_not_idle(lease);
+        }
         // Free old ROM data if present (but not for slots 0/1 which are system
         // ROMs)
         if (slot >= 2 && memmap_ROM[slot] != nullptr) {
@@ -6434,6 +6443,7 @@ std::string handle_command(const std::string& line) {
             memory_set_read_bank(3, pbExpansionROM);
           }
         }
+        lease.restore_run_state();
         return "OK\n";
       }
       if (parts[1] == "unload" && parts.size() >= 3) {
@@ -6445,6 +6455,10 @@ std::string handle_command(const std::string& line) {
         if (slot < 0 || slot >= MAX_ROM_SLOTS)
           return "ERR 400 slot must be 0-31\n";
         if (slot < 2) return "ERR 400 cannot-unload-system-rom\n";
+        // Same lease as `rom load`: free under the pause so a rebuild cannot
+        // free the same image concurrently (beads-nzhe).
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         subcycle_bridge_attach_rom_slot(slot, nullptr);  // unfit it first:
         // the board must stop reading the image before it is freed.
         if (memmap_ROM[slot] != nullptr) {
@@ -6459,6 +6473,7 @@ std::string handle_command(const std::string& line) {
             memory_set_read_bank(3, pbExpansionROM);
           }
         }
+        lease.restore_run_state();
         return "OK\n";
       }
       if (parts[1] == "info" && parts.size() >= 3) {
@@ -6469,7 +6484,12 @@ std::string handle_command(const std::string& line) {
         }
         if (slot < 0 || slot >= MAX_ROM_SLOTS)
           return "ERR 400 slot must be 0-31\n";
+        // Read the image under a pause lease: `rom load/unload` frees it, and
+        // a crc32 over a freed 16K is the same UAF class as beads-nzhe.
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         if (memmap_ROM[slot] == nullptr) {
+          lease.restore_run_state();
           return "OK slot=" + std::to_string(slot) + " loaded=false\n";
         }
         // Compute CRC32 of ROM data
@@ -6479,6 +6499,7 @@ std::string handle_command(const std::string& line) {
         snprintf(buf, sizeof(buf),
                  "OK slot=%d loaded=true size=16384 crc=%08lX path=%s\n", slot,
                  static_cast<unsigned long>(crc), CPC.rom_file[slot].c_str());
+        lease.restore_run_state();
         return {buf};
       }
       return "ERR 400 bad-rom-cmd (list|load|unload|info)\n";

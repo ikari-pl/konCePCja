@@ -1219,15 +1219,22 @@ static bool s_register_page_owned = false;
 static void release_previous_machine() {
   if (!s_machine_built) return;
 
+  // Clear the ready flag and null the bank tables BEFORE anything they point
+  // at is freed: lock-free IPC readers (mem read/write, disasm, ...) go
+  // through z80_view's host-bank fallback, which guards on a null bank — with
+  // dangling non-null banks they would read freed memory during a rebuild
+  // (beads-nzhe UAF, same crash class).
+  g_machine_memory_ready.store(false, std::memory_order_release);
+  for (int n = 0; n < 4; n++) {
+    membank_read[n] = nullptr;
+    membank_write[n] = nullptr;
+  }
   for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
     if (memmap_ROM[slot] == nullptr) continue;
     subcycle_bridge_attach_rom_slot(slot, nullptr);
     delete[] memmap_ROM[slot];
     memmap_ROM[slot] = nullptr;
   }
-  // Clear the ready flag before the memory it guards is released, so a
-  // lock-free reader can never observe ready==true with pbRAM==null.
-  g_machine_memory_ready.store(false, std::memory_order_release);
   delete[] pbGPBuffer;
   pbGPBuffer = nullptr;
   delete[] pbRAMbuffer;
@@ -1267,7 +1274,15 @@ int emulator_init() {
   s_register_page_owned = true;
   pbROMlo = pbROM;
   pbROMhi = pbExpansionROM = pbROM + 16384;
-  std::fill(std::begin(memmap_ROM), std::end(memmap_ROM), nullptr);
+  // Free before clearing: a `rom load` in the pre-init IPC window (the server
+  // listens before emulator_init) can have planted images here, and
+  // release_previous_machine() skips them while s_machine_built is false.
+  for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
+    if (memmap_ROM[slot] == nullptr) continue;
+    subcycle_bridge_attach_rom_slot(slot, nullptr);
+    delete[] memmap_ROM[slot];
+    memmap_ROM[slot] = nullptr;
+  }
   ga_init_banking(membank_config,
                   GateArray.RAM_bank);  // init the CPC memory banking map
   if (int const err = emulator_patch_ROM()) {

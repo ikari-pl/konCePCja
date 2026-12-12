@@ -721,14 +721,39 @@ TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
   // beads-nzhe: the IPC server binds before emulator_init() builds the
   // machine. With no machine up, machine-touching commands must fail closed
   // instead of dereferencing null pbRAM/membank_* (the 2026-12-11 SIGSEGVs).
-  // reset/rom/gfx are refused outright:
+  // The fixture plants non-null bank tables, so null them to reproduce the
+  // real pre-init state, and give ram_size a value so `load .bin` walks past
+  // its offset check into the null-pbRAM branch; restore both after.
+  byte* saved_read[4];
+  byte* saved_write[4];
+  for (int i = 0; i < 4; i++) {
+    saved_read[i] = membank_read[i];
+    saved_write[i] = membank_write[i];
+    membank_read[i] = nullptr;
+    membank_write[i] = nullptr;
+  }
+  int const saved_ram_size = CPC.ram_size;
+  CPC.ram_size = 128;
+  struct Restore {
+    ~Restore() {
+      for (int i = 0; i < 4; i++) {
+        membank_read[i] = saved_read[i];
+        membank_write[i] = saved_write[i];
+      }
+      CPC.ram_size = saved_ram_size;
+    }
+    byte** saved_read;
+    byte** saved_write;
+    int saved_ram_size;
+  } restore{&saved_read[0], &saved_write[0], saved_ram_size};
+  // reset/gfx are refused outright:
   for (const char* cmd : {"reset", "gfx view"}) {
     std::string const resp = send_command(cmd);
     EXPECT_TRUE(resp.rfind("ERR 409 machine-not-ready", 0) == 0)
         << cmd << " -> " << resp;
   }
-  // Memory access through the host bank tables reads as open bus and drops
-  // writes when the banks are null - no crash:
+  // Memory access through null bank tables reads as open bus and drops
+  // writes - no crash:
   EXPECT_OK(send_command("mem read 0 16"));
   EXPECT_OK(send_command("mem write 0 00"));
   // A readable .bin is refused (no pbRAM to memcpy into) rather than crashing:
