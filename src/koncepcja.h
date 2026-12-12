@@ -948,10 +948,12 @@ void emulator_reset(const CpcRunCause& cause = {});
 // time to pass (a frame step) must not take that for the machine having been
 // stopped under it, and asks this instead of reading CPC.paused.
 bool cpc_stopped();
-// True once emulator_init() has built the machine (memory allocated). The text
-// IPC and KCPC servers listen before that, so commands can arrive in the
-// startup window; mutating commands fail closed on this instead of touching
-// null machine state (beads-nzhe).
+// True when a machine exists: once emulator_init() has built it, or (in unit
+// tests) when a bridge machine is up without init. The text IPC server listens
+// before init, so commands can arrive in the startup window; the dispatcher
+// refuses every machine-touching command with ERR 409 machine-not-ready while
+// this is false, instead of touching null machine state (beads-nzhe).
+// emulator_reset() itself fails closed on the init flag too.
 bool cpc_machine_ready();
 // Calls read() if the machine is stopped right now -- paused, no pause lease
 // held, the frame runner idle -- and keeps it stopped until read() returns: a

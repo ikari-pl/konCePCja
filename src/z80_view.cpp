@@ -760,10 +760,15 @@ Z80StepOutResult step_out_until(std::chrono::steady_clock::time_point deadline,
 // that plant bytes in membank_read/pbRAM keep working.
 
 extern byte* pbRAM;
+extern byte *membank_read[4], *membank_write[4];
 
 byte z80_read_mem(word addr) {
   if (subcycle::Machine const* m = subcycle_bridge_machine())
     return m->peek_mem(addr);
+  // No machine yet (unit tests, or the app's pre-init window where the IPC
+  // server already listens): a null bank must read as open bus, not crash
+  // (beads-nzhe). Unit-test fixtures plant their banks and keep working.
+  if (membank_read[addr >> 14] == nullptr) return 0xFF;
   return g_memory_bus.read_raw(addr);
 }
 
@@ -772,6 +777,8 @@ void z80_write_mem(word addr, byte val) {
     m->poke_mem(addr, val);
     return;
   }
+  if (membank_write[addr >> 14] == nullptr)
+    return;  // pre-init: nowhere to land (beads-nzhe)
   g_memory_bus.write_raw(addr, val);
 }
 
@@ -788,6 +795,8 @@ byte z80_read_mem_via_write_bank(word addr) {
   // read_raw_via_write_bank for the banked 0x4000-0x7FFF window.
   if (subcycle::Machine const* m = subcycle_bridge_machine())
     return mem_peek_ram(m->mem(), addr);
+  if (membank_write[addr >> 14] == nullptr)
+    return 0xFF;  // pre-init (beads-nzhe)
   return g_memory_bus.read_raw_via_write_bank(addr);
 }
 

@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -6542,6 +6543,10 @@ std::string handle_command(const std::string& line) {
 
     // --- Graphics Finder commands ---
     if (cmd == "gfx" && parts.size() >= 2) {
+      if (!cpc_machine_ready())
+        return err_with_context(
+            409, "machine-not-ready");  // gfx reads raw pbRAM (beads-nzhe)
+
       if (parts[1] == "view" && parts.size() >= 6) {
         // gfx view <addr> <width_bytes> <height> <mode> [path]
         try {

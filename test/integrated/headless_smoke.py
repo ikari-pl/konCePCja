@@ -112,7 +112,11 @@ class Connection:
         return resp
 
     def pc(self) -> int:
-        resp = self.expect_ok('reg get PC')
+        resp = self.command('reg get PC')
+        if resp.startswith('ERR 409 machine-not-ready'):
+            return 0  # board still initialising (beads-nzhe gate)
+        if not resp.startswith('OK'):
+            fail(f"'reg get PC' -> {resp!r}")
         return int(resp.split()[1], 16)
 
 

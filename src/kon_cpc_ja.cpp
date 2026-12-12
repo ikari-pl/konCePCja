@@ -1225,12 +1225,14 @@ static void release_previous_machine() {
     delete[] memmap_ROM[slot];
     memmap_ROM[slot] = nullptr;
   }
+  // Clear the ready flag before the memory it guards is released, so a
+  // lock-free reader can never observe ready==true with pbRAM==null.
+  g_machine_memory_ready.store(false, std::memory_order_release);
   delete[] pbGPBuffer;
   pbGPBuffer = nullptr;
   delete[] pbRAMbuffer;
   pbRAMbuffer = nullptr;
   pbRAM = nullptr;
-  g_machine_memory_ready.store(false, std::memory_order_release);
   delete[] pbROM;
   pbROM = nullptr;
   pbROMlo = pbROMhi = pbExpansionROM = nullptr;
@@ -1260,9 +1262,6 @@ int emulator_init() {
   // One guard byte sits before pbRAM: prerender_normal*_plus may read it.
   pbRAMbuffer = new byte[(CPC.ram_size * 1024) + 1]();
   pbRAM = pbRAMbuffer + 1;
-  // Set before the boot emulator_reset() below so that reset sees a built
-  // machine; the IPC/KCPC guard reads this with acquire.
-  g_machine_memory_ready.store(true, std::memory_order_release);
   pbROM = new byte[32 * 1024]();  // system ROM: OS + BASIC
   pbRegisterPage = new byte[16 * 1024]();
   s_register_page_owned = true;
@@ -1301,6 +1300,10 @@ int emulator_init() {
   // Register peripheral I/O handlers and core hooks
   io_dispatch_init();
 
+  // Publish the machine as ready only once it is fully built: the first init
+  // runs without a pause lease while the IPC server is already listening, so a
+  // reset arriving before this point must still be refused (beads-nzhe).
+  g_machine_memory_ready.store(true, std::memory_order_release);
   emulator_reset();
   // RAM at power-on: system.ram_fill (ram_fill.h). Real hardware powers up with
   // arbitrary contents; a program that reads RAM it never wrote shows up under
@@ -1469,6 +1472,12 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   // (out-param/compound-assign/loop/reference)
   if (subcycle::Machine* m = subcycle_bridge_machine()) {
     for (size_t i = 0; i < read; ++i) m->ram_write(offset + i, chunk[i]);
+  } else if (pbRAM == nullptr) {
+    // The IPC server listens before emulator_init() allocates pbRAM; a
+    // `load x.bin` in that window must not memcpy through null (beads-nzhe).
+    lease.restore_run_state();
+    LOG_ERROR("Binary not loaded: machine not initialized yet");
+    return BinLoadResult::FileError;
   } else {
     std::memcpy(&pbRAM[offset], chunk.data(), read);
   }
@@ -2386,7 +2395,11 @@ bool cpc_stopped() {
 }
 
 bool cpc_machine_ready() {
-  return g_machine_memory_ready.load(std::memory_order_acquire);
+  // A machine exists once emulator_init() has built it (the flag) — or, in
+  // unit tests, once a bridge machine is up without init. During the boot
+  // window and mid-rebuild both are false and IPC commands are refused.
+  return g_machine_memory_ready.load(std::memory_order_acquire) ||
+         subcycle_bridge_active();
 }
 
 bool cpc_read_while_stopped(const std::function<void()>& read) {

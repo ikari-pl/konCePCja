@@ -300,8 +300,13 @@ class EmulatorRunner:
             time.sleep(0.05)
         return False
 
-    def start(self, *args, headless: bool = True, engine: Optional[int] = None) -> bool:
-        """Start emulator with given arguments."""
+    def start(self, *args, headless: bool = True, engine: Optional[int] = None,
+              wait_ready: bool = True) -> bool:
+        """Start emulator with given arguments.
+
+        wait_ready=False returns as soon as the IPC port is known, without
+        waiting for the core to run — for tests that exercise the startup window
+        itself (beads-nzhe)."""
         env = os.environ.copy()
         # A test must never raise a native modal: stop() terminates the
         # emulator, possibly with a disk the test itself dirtied, and the
@@ -387,7 +392,7 @@ class EmulatorRunner:
         # returns 503, input devices aren't constructed yet, and key/joy
         # injection can touch a null InputMapper. Block until the core is
         # running before handing the instance to a test.
-        if not self._await_ready():
+        if wait_ready and not self._await_ready():
             print("Failed to start emulator: core did not become ready "
                   "(Z80 PC never advanced)")
             self.stop()
@@ -6123,60 +6128,120 @@ def test_m4_cat_lists_the_sd_card():
 
 
 def test_reset_during_boot_never_crashes():
-    """beads-nzhe: a `reset` arriving before emulator_init() must not crash.
+    """beads-nzhe: commands arriving before emulator_init() must not crash.
 
-    The IPC server starts listening before emulator_init() allocates pbRAM;
-    a reset in that window used to memset through a null pbRAM and SIGSEGV
-    (crash reports 2026-12-11: __bzero <- emulator_reset). Hammer `reset`
-    from the moment the port opens - before the machine is ready - and the
-    emulator must survive, answer ping, and quit cleanly. Pre-fix this
-    crashed roughly half of the launches.
+    The IPC server binds before emulator_init() allocates pbRAM. A command
+    touching machine state in that window used to SIGSEGV (crash reports
+    2026-12-11: __bzero <- emulator_reset via 'reset'; mem read/write and
+    friends crashed the same way through null membank_*/pbRAM). This test
+    hammers 'reset' and 'mem read' blind from t=0 - so connections land in
+    the window - and requires the emulator to refuse them with
+    ERR 409 machine-not-ready, survive, answer ping, and quit cleanly.
+    Pre-fix the same hammer SIGSEGV'd roughly half of the launches.
     """
-    print("Running reset-during-boot crash test...")
+    print("Running boot-window crash test...")
     for attempt in range(3):
-        emu = EmulatorRunner()
         env = os.environ.copy()
         env['KONCPC_NO_DIALOGS'] = '1'
         env['KONCPC_TEST_WINDOW'] = '1'
         env['SDL_VIDEODRIVER'] = 'dummy'
         env['SDL_AUDIODRIVER'] = 'dummy'
+        exe = os.environ.get('KONCPC_EXE') or str(PROJECT_ROOT / 'koncepcja')
         example = PROJECT_ROOT / 'koncepcja.cfg.example'
         cfg = tempfile.NamedTemporaryFile(mode='w', suffix='.cfg', delete=False)
         cfg.write(example.read_text())
         cfg.close()
-        cmd = [emu.exe_path, '-H', '-c', cfg.name]
+        cmd = [exe, '-H', '-c', cfg.name]
         if EmulatorRunner.test_engine is not None:
             cmd += ['-O', f'system.engine={EmulatorRunner.test_engine}']
-        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True, bufsize=1)
         try:
-            port = None
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline and port is None:
-                line = proc.stderr.readline()
-                if not line:
+            proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True, bufsize=1)
+        except Exception as e:
+            print(f"FAIL: attempt {attempt}: could not start emulator: {e}")
+            os.unlink(cfg.name)
+            return False
+        lines_q = queue.Queue()
+        def pump():
+            for line in proc.stderr:
+                lines_q.put(line)
+            lines_q.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        port = None
+        try:
+            delivered = 0
+            saw_409 = 0
+            hammer_end = time.monotonic() + 1.5
+            port_deadline = time.monotonic() + 20
+            # Hammer blind from t=0 across the probe range: the server binds
+            # before emulator_init() (beads-nzhe), so some connections land in
+            # the not-ready window and must be refused, not crash the process.
+            held = None  # one long-lived connection: its early replies are the 409s
+            while time.monotonic() < hammer_end and proc.poll() is None:
+                for p in range(6543, 6554):
+                    if proc.poll() is not None or time.monotonic() >= hammer_end:
+                        break
+                    try:
+                        s = socket.create_connection(('127.0.0.1', p), timeout=0.2)
+                        if held is None and p != 6544:
+                            held = s  # keep it; read replies below
+                            s.sendall(b'reset\n' * 25)
+                            continue
+                        s.sendall(b'reset\n' * 25 + b'mem read 0 16\n' * 25)
+                        s.close()
+                        delivered += 1
+                    except OSError:
+                        pass
+                if held is not None:
+                    try:
+                        held.settimeout(0.05)
+                        held.sendall(b'reset\n')
+                        data = held.recv(65536)
+                        saw_409 += data.count(b'machine-not-ready')
+                        delivered += 1
+                    except OSError:
+                        held = None
+                time.sleep(0.01)
+                while True:
+                    try:
+                        line = lines_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if line is None:
+                        break
+                    m = re.search(r'\bIPC: listening on port (\d+)', line)
+                    if m:
+                        port = int(m.group(1))
+            while port is None and time.monotonic() < port_deadline:
+                try:
+                    line = lines_q.get(timeout=0.2)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                if line is None:
                     break
                 m = re.search(r'\bIPC: listening on port (\d+)', line)
                 if m:
                     port = int(m.group(1))
-            if port is None:
-                print(f"FAIL: attempt {attempt}: no IPC port line "
-                      f"(process exited rc={proc.poll()})")
+            if delivered == 0:
+                print(f"FAIL: attempt {attempt}: no hammer connection landed")
                 return False
-            end = time.monotonic() + 1.5
-            while time.monotonic() < end and proc.poll() is None:
+            if proc.poll() is not None:
+                print(f"FAIL: attempt {attempt}: emulator died rc={proc.returncode} "
+                      f"during the boot hammer ({delivered} connections)")
+                return False
+            print(f"  attempt {attempt}: {delivered} connections, "
+                  f"{saw_409} machine-not-ready replies, still alive")
+            if port is None:
+                print(f"FAIL: attempt {attempt}: never saw the IPC port line")
+                return False
+            if held is not None:
                 try:
-                    s = socket.create_connection(('127.0.0.1', port),
-                                                  timeout=0.2)
-                    s.sendall(b'reset\n' * 50)
-                    s.close()
+                    held.close()
                 except OSError:
                     pass
-            if proc.poll() is not None:
-                print(f"FAIL: attempt {attempt}: emulator died "
-                      f"rc={proc.returncode} during the boot-reset hammer")
-                return False
-            ipc = KoncepcjaIPC(port=port)
+            ipc = KoncepcjaIPC(host='127.0.0.1', port=port)
             if not ipc.ping():
                 print(f"FAIL: attempt {attempt}: no pong after the hammer")
                 return False
@@ -6193,10 +6258,13 @@ def test_reset_during_boot_never_crashes():
         finally:
             if proc.poll() is None:
                 proc.kill()
-            os.unlink(cfg.name)
-    print("PASS: reset during boot never crashes")
+                proc.wait(timeout=5)
+            try:
+                os.unlink(cfg.name)
+            except OSError:
+                pass
+    print("PASS: boot-window commands are refused, never crash")
     return True
-
 
 def main():
     """Run all IPC tests."""

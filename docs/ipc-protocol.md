@@ -11,6 +11,13 @@ A connection stays open for as many lines as the client sends, until it sends
 runs when the client closes its side. One connection is served at a time: a
 second client waits until the first is done, then is served.
 
+The server starts listening before the machine is built (`emulator_init()` runs
+afterwards), so there is a short startup window in which machine state does not
+exist yet (beads-nzhe: commands touching it used to SIGSEGV on the null machine).
+Now `reset` and `gfx …` are refused with `ERR 409 machine-not-ready`;
+memory reads return open bus (`FF`) and memory writes are dropped; `load` of a
+`.bin` is refused. Machine-free commands (`ping`, `quit`, …) answer as always.
+
 A second, binary protocol for out-of-process frontends (several clients,
 pushed events, bulk memory) is specified in
 [protocol/kcpc-binary-v1.md](protocol/kcpc-binary-v1.md), and implemented
@@ -290,7 +297,7 @@ entry added and delete a watchpoint by its row. So in a frontend:
 | `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are written back to its own file, as an eject writes them (a disc loaded from an archive goes to a DSK beside it) |
 | `pause` | Pause emulation |
 | `run` | Resume emulation. `ERR 409 pause-lease-held` if a pause lease still owns the machine |
-| `reset` | Hard reset the CPC. `ERR 409 machine-not-ready` if the server is up but `emulator_init()` has not built the machine yet (the startup window — the reset is refused, not deferred; the boot reset inside init does the real one) |
+| `reset` | Hard reset the CPC (see the startup-window note above: `ERR 409 machine-not-ready` before the machine is built) |
 
 ## Run tier
 

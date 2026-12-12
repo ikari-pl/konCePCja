@@ -717,6 +717,40 @@ TEST_F(IpcServerTest, AReplyLargerThanTheSocketBuffersArrivesWhole) {
 
 // Not the fixture: these start and stop servers of their own, while the
 // fixture's server is down.
+TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
+  // beads-nzhe: the IPC server binds before emulator_init() builds the
+  // machine. With no machine up, machine-touching commands must fail closed
+  // instead of dereferencing null pbRAM/membank_* (the 2026-12-11 SIGSEGVs).
+  // reset/rom/gfx are refused outright:
+  for (const char* cmd : {"reset", "gfx view"}) {
+    std::string const resp = send_command(cmd);
+    EXPECT_TRUE(resp.rfind("ERR 409 machine-not-ready", 0) == 0)
+        << cmd << " -> " << resp;
+  }
+  // Memory access through the host bank tables reads as open bus and drops
+  // writes when the banks are null - no crash:
+  EXPECT_OK(send_command("mem read 0 16"));
+  EXPECT_OK(send_command("mem write 0 00"));
+  // A readable .bin is refused (no pbRAM to memcpy into) rather than crashing:
+  auto const dir =
+      std::filesystem::temp_directory_path() / "koncepcja-ipc-preinit";
+  std::filesystem::create_directories(dir);
+  auto const bin = dir / "x.bin";
+  {
+    FILE* f = fopen(bin.string().c_str(), "wb");
+    ASSERT_NE(nullptr, f);
+    ASSERT_EQ(4, fwrite("\xC3\x00\x40\x00", 1, 4, f));
+    ASSERT_EQ(0, fclose(f));
+  }
+  std::string const load_resp = send_command("load " + bin.string());
+  EXPECT_TRUE(load_resp.rfind("ERR 500 load-bin", 0) == 0) << load_resp;
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  // Machine-free commands answer as always:
+  EXPECT_OK(send_command("ping"));
+  EXPECT_OK(send_command("version"));
+}
+
 class IpcServerLifecycle : public testing::Test {
  protected:
   void SetUp() override { ASSERT_TRUE(net::startup()); }
