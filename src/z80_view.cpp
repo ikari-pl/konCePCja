@@ -815,11 +815,14 @@ byte z80_read_mem_raw_bank(word addr, int bank) {
     if (phys < m->ram_size()) return m->ram_read(phys);
   }
   // Clamp to the configured RAM size like the bridge branch: an unvalidated
-  // --bank=N must not read past pbRAM (host fallback path).
-  if (pbRAM == nullptr) return 0xFF;
+  // --bank=N must not read past pbRAM (host fallback path). Load pbRAM once
+  // and index the local — re-reading the global after the null check could
+  // observe a different value mid-rebuild (beads-nzhe review r4).
+  byte const* const ram = pbRAM;
+  if (ram == nullptr) return 0xFF;
   const size_t ram_bytes = static_cast<size_t>(CPC.ram_size) * 1024;
   const size_t phys = (static_cast<size_t>(bank) * 16384) + (addr % 16384);
-  return phys < ram_bytes ? pbRAM[phys] : 0xFF;
+  return phys < ram_bytes ? ram[phys] : 0xFF;
 }
 
 // The Multiface II STOP button (the hw/mf2 Device rides the bridge).

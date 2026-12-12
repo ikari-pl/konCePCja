@@ -764,6 +764,8 @@ TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
   // Absurd lengths are refused, not streamed (0x400000 is the cap):
   std::string const big = send_command("mem read 0 0x400001");
   EXPECT_TRUE(big.rfind("ERR 400", 0) == 0) << big;
+  std::string const big_disasm = send_command("disasm 0 0x10001");
+  EXPECT_TRUE(big_disasm.rfind("ERR 400", 0) == 0) << big_disasm;
   // A readable .bin is refused (no pbRAM to memcpy into) rather than crashing:
   auto const dir =
       std::filesystem::temp_directory_path() / "koncepcja-ipc-preinit";

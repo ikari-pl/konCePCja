@@ -6259,8 +6259,13 @@ def test_reset_during_boot_never_crashes():
                 print(f"FAIL: attempt {attempt}: never saw the IPC port line")
                 return False
             if port != 6543:
-                print(f"  WARNING: this instance bound port {port}, not 6543 - "
-                      f"the blind hammer may have hit a foreign listener")
+                # The pre-probe said 6543 was free but somebody grabbed it
+                # before our child bound: the blind hammer may have hit that
+                # foreign listener. Discard the attempt and retry.
+                print(f"  attempt {attempt}: bound port {port}, not 6543 - "
+                      f"discarding attempt (hammer may have hit a foreign listener)")
+                skipped += 1
+                continue
             if held is not None:
                 try:
                     held.close()

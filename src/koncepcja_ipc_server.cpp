@@ -3366,6 +3366,10 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 bad-address\n";
         }
         if (count < 0) return "ERR 400 bad-args\n";
+        // Cap like mem fill/compare: one line used to be able to make the
+        // single-threaded server disassemble ~2^31 instructions into one
+        // ostringstream (hang/OOM; beads-nzhe review r4).
+        if (count > 0x10000) return "ERR 400 count exceeds 64K\n";
         bool with_symbols = false;
         for (size_t pi = 3; pi < parts.size(); pi++) {
           if (parts[pi] == "--symbols") with_symbols = true;
@@ -6353,6 +6357,10 @@ std::string handle_command(const std::string& line) {
     // --- ROM slot management ---
     if (cmd == "rom" && parts.size() >= 2) {
       if (parts[1] == "list") {
+        // rom_file is written by rom load/unload and the rebuild under a
+        // lease; snapshot it under the same lease (beads-nzhe review r4).
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         std::ostringstream oss;
         oss << "OK";
         for (int i = 0; i < MAX_ROM_SLOTS; i++) {
@@ -6364,6 +6372,7 @@ std::string handle_command(const std::string& line) {
           }
         }
         oss << "\n";
+        lease.restore_run_state();
         return oss.str();
       }
       if (parts[1] == "load" && parts.size() >= 4) {
@@ -6437,7 +6446,7 @@ std::string handle_command(const std::string& line) {
           return z80_not_idle(lease);
         }
         // If the currently selected upper ROM is this slot, repoint the bank
-        // at the NEW image BEFORE freeing the old one: lock-free mem readers
+        // at the NEW image BEFORE releasing the old one: lock-free mem readers
         // must never see membank_read[3] dangling (beads-nzhe review r3).
         bool const was_active_upper =
             GateArray.upper_ROM == static_cast<unsigned char>(slot) &&
@@ -6446,17 +6455,22 @@ std::string handle_command(const std::string& line) {
           pbExpansionROM = rom_data;
           memory_set_read_bank(3, pbExpansionROM);
         }
-        // Free old ROM data if present. Slots 0/1 hold system ROMs that point
-        // into pbROM — but a `rom load 0/1` replaces that with a heap image,
-        // so free whenever the slot does not point into pbROM.
-        if (memmap_ROM[slot] != nullptr &&
-            (slot >= 2 || pbROMlo == nullptr || memmap_ROM[slot] < pbROMlo ||
-             memmap_ROM[slot] >= pbROMlo + (32 * 1024))) {
-          delete[] memmap_ROM[slot];
+        // The board reads the NEW image before the old one is released
+        // (attach-new-then-release-old), and the old image goes to the
+        // deferred-free graveyard, not straight to delete[]: a reader that
+        // loaded the old pointer keeps valid memory until the next build
+        // (beads-nzhe review r4).
+        subcycle_bridge_attach_rom_slot(slot, rom_data);  // fit it in the CPC
+        byte* const old = memmap_ROM[slot];
+        // Slots 0/1 hold system ROMs that may point into pbROM — but a
+        // `rom load 0/1` replaces that with a heap image, so only release
+        // when the slot does not point into pbROM.
+        if (old != nullptr && (slot >= 2 || pbROMlo == nullptr ||
+                               old < pbROMlo || old >= pbROMlo + (32 * 1024))) {
+          cpc_defer_free(old);
         }
         memmap_ROM[slot] = rom_data;
         CPC.rom_file[slot] = path;
-        subcycle_bridge_attach_rom_slot(slot, rom_data);  // fit it in the CPC
         if (GateArray.upper_ROM == static_cast<unsigned char>(slot) &&
             (GateArray.ROM_config & 0x08)) {
           pbExpansionROM = memmap_ROM[slot];
@@ -6487,9 +6501,12 @@ std::string handle_command(const std::string& line) {
           }
         }
         subcycle_bridge_attach_rom_slot(slot, nullptr);  // unfit it next:
-        // the board must stop reading the image before it is freed.
-        if (memmap_ROM[slot] != nullptr) {
-          delete[] memmap_ROM[slot];
+        // the board must stop reading the image before it is released.
+        byte* const old = memmap_ROM[slot];
+        if (old != nullptr) {
+          // Deferred free, not delete[]: a lock-free reader may still hold
+          // this pointer (freed at the next build / shutdown).
+          cpc_defer_free(old);
           memmap_ROM[slot] = nullptr;
         }
         CPC.rom_file[slot] = "";
@@ -6508,13 +6525,15 @@ std::string handle_command(const std::string& line) {
         // a crc32 over a freed 16K is the same UAF class as beads-nzhe.
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
-        if (memmap_ROM[slot] == nullptr) {
+        // Load the pointer once: `rom unload` replaces it under its own lease.
+        byte const* const img = memmap_ROM[slot];
+        if (img == nullptr) {
           lease.restore_run_state();
           return "OK slot=" + std::to_string(slot) + " loaded=false\n";
         }
         // Compute CRC32 of ROM data
         uLong crc = crc32(0L, nullptr, 0);
-        crc = crc32(crc, memmap_ROM[slot], 16384);
+        crc = crc32(crc, img, 16384);
         char buf[256];
         snprintf(buf, sizeof(buf),
                  "OK slot=%d loaded=true size=16384 crc=%08lX path=%s\n", slot,
@@ -6591,7 +6610,7 @@ std::string handle_command(const std::string& line) {
       if (needs_host_mem && !cpc_host_memory_ready())
         return err_with_context(409,
                                 "machine-not-ready");  // gfx view/paint read
-                                                         // raw pbRAM (beads-nzhe)
+                                                       // raw pbRAM (beads-nzhe)
 
       if (parts[1] == "view" && parts.size() >= 6) {
         // gfx view <addr> <width_bytes> <height> <mode> [path]
@@ -6613,13 +6632,25 @@ std::string handle_command(const std::string& line) {
           uint32_t palette[16];
           gfx_get_palette_rgba(palette, 16);
 
+          // Decode under a pause lease: a concurrent rebuild frees pbRAMbuffer
+          // and the gate above is check-then-use without it (beads-nzhe r4).
           std::vector<uint32_t> pixels;
-          int const pixel_width =
-              gfx_decode(pbRAM, CPC.ram_size * 1024, params, palette, pixels);
+          int pixel_width = 0;
+          {
+            CpcPauseLease lease;
+            if (!lease.idle()) return z80_not_idle(lease);
+            if (!cpc_host_memory_ready()) {
+              lease.restore_run_state();
+              return err_with_context(409, "machine-not-ready");
+            }
+            pixel_width =
+                gfx_decode(pbRAM, CPC.ram_size * 1024, params, palette, pixels);
+            lease.restore_run_state();
+          }
           if (pixel_width == 0) return "ERR 500 decode failed\n";
 
           if (parts.size() >= 7) {
-            // Export to BMP
+            // Export to BMP (file I/O stays outside the lease)
             if (!gfx_export_bmp(parts[6], pixels.data(), pixel_width, h)) {
               return "ERR 500 export failed\n";
             }
@@ -6679,9 +6710,21 @@ std::string handle_command(const std::string& line) {
           params.height = h;
           params.mode = mode;
 
-          if (!gfx_paint(pbRAM, CPC.ram_size * 1024, params, x, y,
-                         static_cast<uint8_t>(color))) {
-            return "ERR 400 paint failed (out of bounds?)\n";
+          // Under a pause lease like gfx view: a rebuild frees pbRAMbuffer
+          // mid-paint otherwise (beads-nzhe r4).
+          {
+            CpcPauseLease lease;
+            if (!lease.idle()) return z80_not_idle(lease);
+            if (!cpc_host_memory_ready()) {
+              lease.restore_run_state();
+              return err_with_context(409, "machine-not-ready");
+            }
+            if (!gfx_paint(pbRAM, CPC.ram_size * 1024, params, x, y,
+                           static_cast<uint8_t>(color))) {
+              lease.restore_run_state();
+              return "ERR 400 paint failed (out of bounds?)\n";
+            }
+            lease.restore_run_state();
           }
           return "OK\n";
         } catch (const std::exception& e) {
@@ -7526,6 +7569,12 @@ void KoncepcjaIpcServer::run() {
       if (r.status != net::IoStatus::kOk) break;  // disconnected or error
       idle_deadline = std::chrono::steady_clock::now() + kClientIdleTimeout;
       buffer.append(reinterpret_cast<const char*>(buf), r.bytes);
+      // A client that never sends a newline used to grow this without bound
+      // (memory DoS on the single-threaded server; beads-nzhe review r4).
+      if (buffer.size() > 4 * 1024 * 1024) {
+        (void)send_reply(client, "ERR 400 line-too-long\n", running);
+        buffer.clear();
+      }
 
       // Extract and dispatch complete lines
       size_t pos;

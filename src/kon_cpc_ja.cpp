@@ -1163,7 +1163,9 @@ int load_expansion_rom_slot(int slot, const std::string& rom_file) {
     }
   }
 
-  delete[] previous;
+  // Deferred, not deleted here: lock-free readers may still hold this pointer
+  // (it is freed at the next machine build / shutdown).
+  cpc_defer_free(previous);
   return 0;
 }
 
@@ -1208,17 +1210,39 @@ static bool s_machine_built = false;
 // must never be deleted. Only a page this function allocated may be freed.
 static bool s_register_page_owned = false;
 
+namespace {
+// Buffers detached in the previous release_previous_machine() call, freed
+// here one full build later. Lock-free IPC readers (mem read/disasm, no lease)
+// can load a bank pointer just before the table is nulled and dereference it
+// after the free; deferring the delete[] keeps that stale pointer valid for a
+// whole rebuild cycle instead of nanoseconds (beads-nzhe residual UAF, review
+// r4). The rom load/unload handlers route their frees through here too.
+std::vector<byte*> s_deferred_free;
+}  // namespace
+
+// Queue a buffer for deferred release (freed at the next machine build, or at
+// shutdown once the servers are stopped). For replacing live machine memory
+// that lock-free readers may still point at.
+void cpc_defer_free(byte* ptr) {
+  if (ptr != nullptr) s_deferred_free.push_back(ptr);
+}
+
 // Release what the previous machine owned. emulator_init() used to allocate
 // straight over the top, leaking the RAM, ROM and scratch buffers and orphaning
 // every expansion-ROM image on each rebuild.
 //
 // Order matters: the board keeps RAW pointers to the expansion ROMs
 // (mem_attach_rom stores, it does not copy), so each slot is detached from the
-// board before its image is freed. The caller has already idled the Z80
+// board before its image is released. The caller has already idled the Z80
 // thread; this only keeps the board from holding a released pointer afterwards.
 static void release_previous_machine() {
+  // Free what the PREVIOUS build deferred: a full rebuild cycle has passed
+  // since those pointers were detached, so no reader can still hold one.
+  for (byte const* const p : s_deferred_free) delete[] p;
+  s_deferred_free.clear();
+
   // Clear the ready flag and null the bank tables BEFORE anything they point
-  // at is freed: lock-free IPC readers (mem read/write, disasm, ...) go
+  // at is released: lock-free IPC readers (mem read/write, disasm, ...) go
   // through z80_view's host-bank fallback, which guards on a null bank — with
   // dangling non-null banks they would read freed memory during a rebuild
   // (beads-nzhe UAF, same crash class). This runs on every build, including
@@ -1235,19 +1259,19 @@ static void release_previous_machine() {
   for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
     if (memmap_ROM[slot] == nullptr) continue;
     subcycle_bridge_attach_rom_slot(slot, nullptr);
-    delete[] memmap_ROM[slot];
+    cpc_defer_free(memmap_ROM[slot]);
     memmap_ROM[slot] = nullptr;
   }
   if (!s_machine_built) return;
 
-  delete[] pbGPBuffer;
+  cpc_defer_free(pbGPBuffer);
   pbGPBuffer = nullptr;
-  delete[] pbRAMbuffer;
+  cpc_defer_free(pbRAMbuffer);
   pbRAMbuffer = nullptr;
-  delete[] pbROM;
+  cpc_defer_free(pbROM);
   pbROM = nullptr;
   if (s_register_page_owned) {
-    delete[] pbRegisterPage;
+    cpc_defer_free(pbRegisterPage);
     pbRegisterPage = nullptr;
     s_register_page_owned = false;
   }
@@ -1311,9 +1335,10 @@ int emulator_init() {
   // Register peripheral I/O handlers and core hooks
   io_dispatch_init();
 
-  // Publish the machine as ready only once it is fully built: the first init
-  // runs without a pause lease while the IPC server is already listening, so a
-  // reset arriving before this point must still be refused (beads-nzhe).
+  // Publish the machine as ready only once it is fully built: the caller
+  // holds a pause lease across the first init while the IPC server is
+  // already listening, so a reset arriving before this point is still refused
+  // (beads-nzhe).
   g_machine_memory_ready.store(true, std::memory_order_release);
   emulator_reset();
   // RAM at power-on: system.ram_fill (ram_fill.h). Real hardware powers up with
@@ -1354,10 +1379,22 @@ void emulator_shutdown() {
       memmap_ROM);  // free auto-loaded SI ROM before general cleanup
   m4board_unload_rom(
       memmap_ROM);  // free auto-loaded M4 ROM before general cleanup
-  for (int slot = 2; slot < MAX_ROM_SLOTS; slot++) {  // expansion ROMs 2-31
+  // Slots 0/1 can hold a heap image planted by `rom load 0/1` (they never
+  // point into pbROM in this codebase) — free those too; anything still inside
+  // the system ROM range is skipped like in `rom load`.
+  for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
+    if (memmap_ROM[slot] == nullptr) continue;
+    if (slot < 2 && pbROMlo != nullptr && memmap_ROM[slot] >= pbROMlo &&
+        memmap_ROM[slot] < pbROMlo + (32 * 1024)) {
+      continue;
+    }
     delete[] memmap_ROM[slot];
     memmap_ROM[slot] = nullptr;
   }
+  // The servers are stopped before this runs (doCleanUp), so no reader can
+  // still hold a deferred pointer: free the graveyard and everything live.
+  for (byte const* const p : s_deferred_free) delete[] p;
+  s_deferred_free.clear();
 
   delete[] pbROM;
   pbROM = nullptr;
@@ -4652,6 +4689,12 @@ void doCleanUp(bool write_back_discs, bool save_config) {
     koncpc_save_configuration_preserving_intent();
   }
   printer_stop();
+  // Stop the text servers BEFORE the machine memory is freed: their stop()
+  // joins the server threads, so an in-flight lease-holding command (rom
+  // load/unload/info, load .bin) finishes first instead of racing the frees
+  // below (beads-nzhe review r4). Idempotent — the tail calls are no-ops.
+  g_telnet.stop();
+  g_ipc->stop();
   emulator_shutdown();
   dsk_eject(&driveA);
   dsk_eject(&driveB);

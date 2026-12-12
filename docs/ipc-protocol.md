@@ -8,7 +8,8 @@ Connect with `nc`: `echo "ping" | nc -w 1 localhost 6543`
 
 A connection stays open for as many lines as the client sends, until it sends
 `disconnect`, closes, or is silent for 60 s. A last command without a newline
-runs when the client closes its side. One connection is served at a time: a
+runs when the client closes its side. A line longer than 4 MiB without a
+newline is refused with `ERR 400 line-too-long` and the buffer dropped. One connection is served at a time: a
 second client waits until the first is done, then is served.
 
 The server starts listening before the machine is built (`emulator_init()` runs
@@ -546,7 +547,7 @@ echo "stack 8" | nc -w 1 localhost 6543
 
 | Command | Response |
 |---------|----------|
-| `disasm <addr> <count> [--symbols]` | `OK\n<line1>\n<line2>\n...` — disassemble N instructions. With `--symbols`, show labels and replace hex targets with symbol names. |
+| `disasm <addr> <count> [--symbols]` | `OK\n<line1>\n<line2>\n...` — disassemble N instructions (`count` capped at 64K, else `ERR 400 count exceeds 64K`). With `--symbols`, show labels and replace hex targets with symbol names. |
 | `disasm follow <addr>` | Recursive disassembly following jumps and calls from entry point. Includes symbol labels. |
 | `disasm refs <addr>` | Cross-reference search: find all CALL/JP/JR instructions targeting addr. Max 100 results. |
 
