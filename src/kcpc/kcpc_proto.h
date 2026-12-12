@@ -1446,6 +1446,28 @@ inline bool read_tape_state(Reader& r, TapeState& out) {
   return r.u32(out.blocks);
 }
 
+// The cartridge port: the last fields of MEDIA_INFO for the cartridge slot.
+struct CartridgeState {
+  std::uint8_t block = 0;  // the .xpr block the cartridge banks index (0-2;
+                           // .cpr or when nothing is loaded)
+  std::uint8_t banks = 0;  // pages the image was allocated with: 0 when none,
+                           // 32 for a .cpr or a one-block .xpr, 96 for a
+                           // larger one
+  std::uint16_t reserved = 0;
+};
+
+inline void write_cartridge_state(Writer& w, const CartridgeState& c) {
+  w.u8(c.block);
+  w.u8(c.banks);
+  w.zeros(2);
+}
+
+inline bool read_cartridge_state(Reader& r, CartridgeState& out) {
+  r.u8(out.block);
+  r.u8(out.banks);
+  return r.skip(2);
+}
+
 // MEDIA_INFO flags.
 inline constexpr std::uint8_t kMediaFlagWriteProtected = 1U << 0;
 inline constexpr std::uint8_t kMediaFlagUnsaved = 1U << 1;
@@ -1456,8 +1478,9 @@ struct MediaInfo {
   std::uint8_t present = 0;
   std::uint8_t flags = 0;
   std::uint64_t generation = 0;
-  std::string path;  // empty if unknown
-  TapeState tape;    // on the wire for the tape slot only
+  std::string path;     // empty if unknown
+  TapeState tape;       // on the wire for the tape slot only
+  CartridgeState cart;  // on the wire for the cartridge slot only
 };
 
 inline void write_media_info(Writer& w, const MediaInfo& m) {
@@ -1470,6 +1493,9 @@ inline void write_media_info(Writer& w, const MediaInfo& m) {
   if (m.slot == static_cast<std::uint8_t>(MediaSlot::kTape)) {
     write_tape_state(w, m.tape);
   }
+  if (m.slot == static_cast<std::uint8_t>(MediaSlot::kCartridge)) {
+    write_cartridge_state(w, m.cart);
+  }
 }
 
 inline bool read_media_info(Reader& r, MediaInfo& out) {
@@ -1479,8 +1505,15 @@ inline bool read_media_info(Reader& r, MediaInfo& out) {
   r.skip(1);
   r.u64(out.generation);
   if (!r.str(out.path)) return false;
+  // The slot-specific fields a reply does not carry read back zeroed, not
+  // left over from whatever the struct held.
+  out.tape = TapeState{};
+  out.cart = CartridgeState{};
   if (out.slot == static_cast<std::uint8_t>(MediaSlot::kTape)) {
-    return read_tape_state(r, out.tape);
+    if (!read_tape_state(r, out.tape)) return false;
+  }
+  if (out.slot == static_cast<std::uint8_t>(MediaSlot::kCartridge)) {
+    if (!read_cartridge_state(r, out.cart)) return false;
   }
   return true;
 }

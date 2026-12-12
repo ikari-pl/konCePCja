@@ -730,6 +730,10 @@ uint8_t mem_cart_block(const Device* dev) {
   return static_cast<const mem_state*>(dev->self)->cart_block;
 }
 
+int mem_cart_banks(const Device* dev) {
+  return static_cast<const mem_state*>(dev->self)->cart_banks;
+}
+
 // PicoGX: plug (a host-owned 16K save buffer) or unplug (nullptr).
 void mem_attach_picogx(const Device* dev, uint8_t* save16k) {
   mem_state* m = static_cast<mem_state*>(dev->self);

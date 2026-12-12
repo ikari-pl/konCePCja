@@ -17,6 +17,8 @@ import threading
 import time
 import sys
 import os
+
+BS = chr(92)  # backslash, kept out of string literals (tooling eats them)
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -3883,6 +3885,121 @@ def test_cartridge_hotload_reattaches():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_cart_status_reports_the_block():
+    """`cart status` reports the cartridge's .xpr block and page count.
+
+    beads-lfh8: no command used to report the current cartridge block. The
+    new `cart status` does: present/file from the host's media state, and
+    block/banks read off the memory device under a pause lease. A load
+    resets the block to 0, so with the machine paused the reply is exact.
+    A CPU read of bank 0 at 0x3FFE then switches to block 1 (measured on a
+    GX4000, #213), which this test drives with two poked instructions.
+    """
+    print("Running cart status test...")
+    xpr_dir = PROJECT_ROOT / 'test' / 'cartridge' / 'xpr'
+    xpr32, xpr96 = xpr_dir / 'xpr_q32.xpr', xpr_dir / 'xpr_q96.xpr'
+    cpr = PROJECT_ROOT / 'rom' / 'system.cpr'
+    for f in (xpr32, xpr96, cpr):
+        if not f.exists():
+            print(f"FAIL: {f} is missing")
+            return False
+
+    def expect(resp, *want):
+        return all(w in resp for w in want), resp
+
+    # A machine with no cartridge in the port: present=0, block=0, banks=0.
+    # Bad arguments are refused.
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start the default model")
+            return False
+        ipc = emu.ipc
+        ok, resp = ipc.send_command('cart status')
+        good, resp = expect(resp, 'present=0', 'block=0', 'banks=0', 'file=""')
+        if not ok or not good:
+            print(f"FAIL: cart status with no cartridge: {resp}")
+            return False
+        for bad in ('cart', 'cart foo', 'cart status extra'):
+            ok, resp = ipc.send_command(bad)
+            if ok or 'ERR 400' not in resp:
+                print(f"FAIL: '{bad}' should be ERR 400, got: {resp}")
+                return False
+
+    with EmulatorRunner() as emu:
+        if not emu.start('-O', 'system.model=3'):
+            print("FAIL: Could not start 6128+")
+            return False
+        ipc = emu.ipc
+        ipc.pause()
+        for path, banks in ((cpr, 32), (xpr32, 32), (xpr96, 96)):
+            ok, resp = ipc.send_command(f'load {path}')
+            if not ok:
+                print(f"FAIL: load {path.name}: {resp}")
+                return False
+            ok, resp = ipc.send_command('cart status')
+            # The reply's file= field is escaped (backslash and quote get a
+            # backslash prefix), so on Windows the drive-letter backslashes
+            # appear doubled; compare against the escaped form.
+            escaped_path = (str(path).replace(BS, BS + BS)
+                            .replace('"', BS + '"'))
+            good, resp = expect(resp, 'present=1', 'block=0',
+                                 f'banks={banks}', escaped_path)
+            if not ok or not good:
+                print(f"FAIL: cart status after {path.name}: {resp}")
+                return False
+        # ld a,(0x3FFE) : jr $ — the read of bank 0's top word switches the
+        # .xpr to block 1 (0x3FFE's low 2 bits are 10); the loop keeps the
+        # machine in RAM so the low ROM window stays on bank 0.
+        ok, resp = ipc.send_command('mem write 0x8000 3AFE3F18FE')
+        if not ok:
+            print(f"FAIL: mem write: {resp}")
+            return False
+        ok, resp = ipc.send_command('reg set PC 0x8000')
+        if not ok:
+            print(f"FAIL: reg set PC: {resp}")
+            return False
+        ipc.run()
+        if not ipc.wait_vbl(5):
+            print("FAIL: no frames after the poke")
+            return False
+        ok, resp = ipc.send_command('cart status')
+        good, resp = expect(resp, 'present=1', 'block=1', 'banks=96')
+        if not ok or not good:
+            print(f"FAIL: cart status after the block switch: {resp}")
+            return False
+        # Paths with a backslash, a quote or a control byte are escaped in the
+        # quoted file= field (backslash and quote get a backslash prefix,
+        # <0x20/0x7F become \xNN) and the reply stays one line with no raw
+        # control byte in it. Windows forbids all of those bytes in file
+        # names (backslash is a path separator), so these cases are
+        # POSIX-only.
+        if os.name != 'nt':
+            tmp = Path(tempfile.mkdtemp(prefix='koncpc_cart_esc_'))
+            try:
+                # A raw 0x0A cannot arrive through the newline-delimited load
+                # command, so the \x0a escape is only reachable via CLI args;
+                # 0x7F is POSIX-legal here and is covered.
+                for raw_name, escaped in (('we\\ird.cpr', 'we\\\\ird.cpr'),
+                                          ('we"ird.cpr', 'we\\"ird.cpr'),
+                                          ('we\x01ird.cpr', 'we\\x01ird.cpr'),
+                                          ('we\x7fird.cpr', 'we\\x7fird.cpr')):
+                    weird = tmp / raw_name
+                    weird.write_bytes(cpr.read_bytes())
+                    ok, resp = ipc.send_command(f'load {weird}')
+                    if not ok:
+                        print(f"FAIL: load {raw_name!r}: {resp}")
+                        return False
+                    ok, resp = ipc.send_command('cart status')
+                    if (not ok or escaped not in resp or chr(10) in resp
+                            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in resp)):
+                        print(f"FAIL: escaped file= for {raw_name!r}: {resp!r}")
+                        return False
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        print("PASS: cart status reports the cartridge block")
+        return True
+
+
 def test_model_change_rebuild():
     """Model changes must rebuild the board, not just mutate config state.
 
@@ -6034,6 +6151,7 @@ def main():
         test_m4_cat_lists_the_sd_card,
         test_model_change_rebuild,
         test_cartridge_hotload_reattaches,
+        test_cart_status_reports_the_block,
         test_profile_load_rebuilds_machine,
         test_profile_load_missing_keeps_running,
         test_disk_live_put_cat,

@@ -1440,6 +1440,18 @@ void init_command_registry() {
       "deck; 'tape lineout on [left|right] [rdata|wdata]' renders the deck "
       "(or the CPC's SAVE) + the 19 kHz motor-REMOTE carrier to the jack — "
       "opt-in, soft-ramped, auto-disarmed on device change (sub-cycle only).");
+
+  register_command(
+      "cart", "MEDIA", "cart status", "Report the Plus cartridge in the port",
+      "status: OK present=<0|1> block=<n> banks=<n> file=\"<path>\". block is "
+      "the PicoGX .xpr block the cartridge banks index (0-2; always 0 for a "
+      ".cpr or with no cartridge), banks the 16K pages the loaded image was "
+      "allocated with (32 for a .cpr or a one-block .xpr, 96 for a larger one, "
+      "0 when none; with no machine built, block/banks read 0). "
+      "block/banks are read off the memory device under the same pause lease "
+      "as present/file, which are what the host last put in the port. In the "
+      "quoted file= field \\\" and \\\\ are backslash-escaped; bytes below "
+      "0x20, and 0x7F itself, are \\xNN.");
   register_command(
       "tier", "CORE",
       "tier [get|status] | tier set auto|fast|wake|soldered|faithful",
@@ -2757,6 +2769,51 @@ std::string handle_command(const std::string& line) {
       }
       dumpScreen();
       return "OK\n";
+    }
+    if (cmd == "cart") {
+      if (parts.size() != 2 || parts[1] != "status")
+        return "ERR 400 bad-args\n";
+      // Both halves of the reply under one lease, so no frame — and no
+      // cartridge load, which takes a lease of its own — runs while they are
+      // read and the pair cannot mix. Copy under the lease, format after it
+      // lets go.
+      CpcPauseLease lease;
+      if (!lease.idle()) return z80_not_idle(lease);
+      int block = 0;
+      int banks = 0;
+      if (const subcycle::Machine* mach = subcycle_bridge_machine()) {
+        const Device* mem = mach->memory();
+        block = mem_cart_block(mem);
+        banks = mem_cart_banks(mem);
+      }
+      // What the host last put in the port: a leaf lock, taken in the same
+      // lease-then-notes order the loaders take.
+      MediaState const held = media_state(MediaSlot::Cartridge);
+      lease.restore_run_state();
+      // The wire field is a u8; the loaders cap the image at 96 pages, but
+      // mem_load_cartridge is public and computes bytes/16K unbounded.
+      banks = banks > 255 ? 255 : banks;
+      // A path goes into a quoted, line-oriented field: escape what would
+      // break out of it.
+      std::string quoted;
+      quoted.reserve(held.path.size() * 4);  // every byte can expand to \xNN
+      static const char* hex = "0123456789abcdef";
+      for (char const c : held.path) {
+        if (c == '"' || c == '\\') {
+          quoted += '\\';
+          quoted += c;
+        } else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
+          quoted += "\\x";
+          quoted += hex[(static_cast<unsigned char>(c) >> 4) & 0xF];
+          quoted += hex[static_cast<unsigned char>(c) & 0xF];
+        } else {
+          quoted += c;
+        }
+      }
+      std::ostringstream os;
+      os << "OK present=" << (held.present ? 1 : 0) << " block=" << block
+         << " banks=" << banks << " file=\"" << quoted << "\"\n";
+      return os.str();
     }
     if (cmd == "tape") {
       if (parts.size() < 2) return "ERR 400 bad-args\n";

@@ -862,6 +862,19 @@ echo "disk save A /tmp/out.dsk" | nc -w 1 localhost 6543
 echo "disk eject A" | nc -w 1 localhost 6543
 ```
 
+## Cartridge
+
+The Plus cartridge port. `help cart` on the port shows the same usage.
+
+| Command | Description |
+|---------|-------------|
+| `cart status` | `OK present=<0 or 1> block=<n> banks=<n> file="<path>"` — `block` is the PicoGX `.xpr` block the cartridge banks index (0-2; always 0 for a `.cpr` or with nothing loaded), `banks` the 16K pages the loaded image was allocated with (32 for a `.cpr` or a one-block `.xpr`, 96 for a larger one, 0 when none; with no machine built, `block`/`banks` read 0); read off the memory device under the same pause lease as `present`/`file`. `present`/`file` are what the host last put in the port; in the quoted `file` field `\"` and `\\` are backslash-escaped and bytes below 0x20, and 0x7F itself, are written as `\xNN`, so the reply stays one line |
+
+```bash
+# What cartridge is in the port, and which .xpr block it is on
+echo "cart status" | nc -w 1 localhost 6543
+```
+
 ## Recording
 
 Capture audio and video output. A recording is the machine's own output, so
