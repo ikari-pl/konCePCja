@@ -205,7 +205,7 @@ OK available commands (usage: help <command>):
 | `help` | List commands, categorised | `help` → `OK available commands (usage: help <command>): ...` |
 | `pause` | Pause emulation | `pause` → `OK` |
 | `run` | Resume emulation | `run` → `OK` |
-| `reset` | Reset CPC | `reset` → `OK` |
+| `reset` | Reset CPC | `reset` → `OK`; `ERR 409 machine-not-ready` in the startup window before `emulator_init()` has built the machine (beads-nzhe) |
 | `regs` | Dump all registers | `regs` → `OK A=00 F=00 ...` |
 | `reg get <R>` | Get register | `reg get PC` → `OK 1234` |
 | `reg set <R> <V>` | Set register (`HALT` is read-only: `ERR 400 reg-read-only`) | `reg set PC 0x4000` → `OK` |

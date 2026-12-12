@@ -2334,6 +2334,12 @@ std::string handle_command(const std::string& line) {
     if (cmd == "reset") {
       CpcPauseLease lease;
       if (!lease.idle()) return z80_not_idle(lease);
+      if (!cpc_machine_ready()) {
+        // The server listens before emulator_init() builds the machine; a
+        // reset in that window has nothing to reset (beads-nzhe).
+        lease.restore_run_state();
+        return err_with_context(409, "machine-not-ready");
+      }
       emulator_reset();
       bool no_resume = false;
       for (size_t i = 1; i < parts.size(); i++) {

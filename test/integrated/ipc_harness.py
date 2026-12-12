@@ -6121,6 +6121,83 @@ def test_m4_cat_lists_the_sd_card():
         shutil.rmtree(sd, ignore_errors=True)
 
 
+
+def test_reset_during_boot_never_crashes():
+    """beads-nzhe: a `reset` arriving before emulator_init() must not crash.
+
+    The IPC server starts listening before emulator_init() allocates pbRAM;
+    a reset in that window used to memset through a null pbRAM and SIGSEGV
+    (crash reports 2026-12-11: __bzero <- emulator_reset). Hammer `reset`
+    from the moment the port opens - before the machine is ready - and the
+    emulator must survive, answer ping, and quit cleanly. Pre-fix this
+    crashed roughly half of the launches.
+    """
+    print("Running reset-during-boot crash test...")
+    for attempt in range(3):
+        emu = EmulatorRunner()
+        env = os.environ.copy()
+        env['KONCPC_NO_DIALOGS'] = '1'
+        env['KONCPC_TEST_WINDOW'] = '1'
+        env['SDL_VIDEODRIVER'] = 'dummy'
+        env['SDL_AUDIODRIVER'] = 'dummy'
+        example = PROJECT_ROOT / 'koncepcja.cfg.example'
+        cfg = tempfile.NamedTemporaryFile(mode='w', suffix='.cfg', delete=False)
+        cfg.write(example.read_text())
+        cfg.close()
+        cmd = [emu.exe_path, '-H', '-c', cfg.name]
+        if EmulatorRunner.test_engine is not None:
+            cmd += ['-O', f'system.engine={EmulatorRunner.test_engine}']
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True, bufsize=1)
+        try:
+            port = None
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and port is None:
+                line = proc.stderr.readline()
+                if not line:
+                    break
+                m = re.search(r'\bIPC: listening on port (\d+)', line)
+                if m:
+                    port = int(m.group(1))
+            if port is None:
+                print(f"FAIL: attempt {attempt}: no IPC port line "
+                      f"(process exited rc={proc.poll()})")
+                return False
+            end = time.monotonic() + 1.5
+            while time.monotonic() < end and proc.poll() is None:
+                try:
+                    s = socket.create_connection(('127.0.0.1', port),
+                                                  timeout=0.2)
+                    s.sendall(b'reset\n' * 50)
+                    s.close()
+                except OSError:
+                    pass
+            if proc.poll() is not None:
+                print(f"FAIL: attempt {attempt}: emulator died "
+                      f"rc={proc.returncode} during the boot-reset hammer")
+                return False
+            ipc = KoncepcjaIPC(port=port)
+            if not ipc.ping():
+                print(f"FAIL: attempt {attempt}: no pong after the hammer")
+                return False
+            ipc.send_command('quit')
+            try:
+                rc = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                print(f"FAIL: attempt {attempt}: did not exit on quit")
+                return False
+            if rc != 0:
+                print(f"FAIL: attempt {attempt}: quit rc={rc}")
+                return False
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            os.unlink(cfg.name)
+    print("PASS: reset during boot never crashes")
+    return True
+
+
 def main():
     """Run all IPC tests."""
     print("=" * 50)
@@ -6141,6 +6218,7 @@ def main():
         test_run_to_address_breakpoint_polarity,
         test_inject_launches_like_run,
         test_boots_to_basic_with_peripherals,
+        test_reset_during_boot_never_crashes,
         test_serial_ipc_drives_the_live_card,
         test_conditional_debug_matrix,
         test_iobp_second_entry_on_same_port_fires,
