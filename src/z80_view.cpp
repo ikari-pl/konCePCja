@@ -769,8 +769,13 @@ byte z80_read_mem(word addr) {
   // No machine yet (unit tests, or the app's pre-init window where the IPC
   // server already listens): a null bank must read as open bus, not crash
   // (beads-nzhe). Unit-test fixtures plant their banks and keep working.
-  if (membank_read[addr >> 14] == nullptr) return 0xFF;
-  return g_memory_bus.read_raw(addr);
+  // Load the bank pointer once and index the local: re-reading the table
+  // mid-access (as g_memory_bus.read_raw does) could observe a different
+  // value between the null check and the dereference while a rebuild frees
+  // the banks (beads-nzhe review round 3).
+  byte const* const bank = membank_read[addr >> 14];
+  if (bank == nullptr) return 0xFF;
+  return bank[addr & 0x3fff];
 }
 
 void z80_write_mem(word addr, byte val) {
@@ -778,9 +783,11 @@ void z80_write_mem(word addr, byte val) {
     m->poke_mem(addr, val);
     return;
   }
-  if (membank_write[addr >> 14] == nullptr)
-    return;  // pre-init: nowhere to land (beads-nzhe)
-  g_memory_bus.write_raw(addr, val);
+  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — the pointee must
+  // stay mutable, this path writes through the bank
+  byte* const bank = membank_write[addr >> 14];
+  if (bank == nullptr) return;  // pre-init: nowhere to land (beads-nzhe)
+  bank[addr & 0x3fff] = val;
 }
 
 byte z80_cpu_read_mem(word addr) { return z80_read_mem(addr); }
@@ -796,9 +803,9 @@ byte z80_read_mem_via_write_bank(word addr) {
   // read_raw_via_write_bank for the banked 0x4000-0x7FFF window.
   if (subcycle::Machine const* m = subcycle_bridge_machine())
     return mem_peek_ram(m->mem(), addr);
-  if (membank_write[addr >> 14] == nullptr)
-    return 0xFF;  // pre-init (beads-nzhe)
-  return g_memory_bus.read_raw_via_write_bank(addr);
+  byte const* const bank = membank_write[addr >> 14];
+  if (bank == nullptr) return 0xFF;  // pre-init (beads-nzhe)
+  return bank[addr & 0x3fff];
 }
 
 byte z80_read_mem_raw_bank(word addr, int bank) {

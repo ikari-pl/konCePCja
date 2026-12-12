@@ -112,9 +112,9 @@ class Connection:
         return resp
 
     def pc(self) -> int:
+        # `reg` is not gated on machine readiness: pre-init it answers
+        # OK 0000, and the caller's `pc() == 0` wait loop handles that.
         resp = self.command('reg get PC')
-        if resp.startswith('ERR 409 machine-not-ready'):
-            return 0  # board still initialising (beads-nzhe gate)
         if not resp.startswith('OK'):
             fail(f"'reg get PC' -> {resp!r}")
         return int(resp.split()[1], 16)

@@ -956,6 +956,10 @@ bool cpc_stopped();
 // to open-bus reads / dropped writes instead of touching null banks
 // (beads-nzhe). emulator_reset() itself fails closed on the init flag too.
 bool cpc_machine_ready();
+// The init flag alone: true only once emulator_init() has allocated the host
+// buffers (pbRAM/pbROM), even when a bridge machine is up (unit tests).
+// Commands reading raw host memory (gfx view/paint) gate on this.
+bool cpc_host_memory_ready();
 // Calls read() if the machine is stopped right now -- paused, no pause lease
 // held, the frame runner idle -- and keeps it stopped until read() returns: a
 // resume, a pause lease and the frame runner all wait for the pause mutex this

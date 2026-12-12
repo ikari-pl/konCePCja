@@ -6144,6 +6144,7 @@ def test_reset_during_boot_never_crashes():
     """
     print("Running boot-window crash test...")
     total_409 = 0
+    skipped = 0
     for attempt in range(3):
         env = os.environ.copy()
         env['KONCPC_NO_DIALOGS'] = '1'
@@ -6158,6 +6159,20 @@ def test_reset_during_boot_never_crashes():
         cmd = [exe, '-H', '-c', cfg.name]
         if EmulatorRunner.test_engine is not None:
             cmd += ['-O', f'system.engine={EmulatorRunner.test_engine}']
+        # The hammer below fires at 6543 blind from t=0. If some other
+        # process (a developer's koncepcja) already holds 6543, this instance
+        # probes to 6544+ and the hammer would reset the FOREIGN listener —
+        # skip the attempt instead.
+        try:
+            probe = socket.create_connection(('127.0.0.1', 6543), timeout=0.2)
+            probe.close()
+            print(f"  attempt {attempt}: port 6543 already held by another "
+                  f"process; skipping (hammer must not touch a foreign listener)")
+            os.unlink(cfg.name)
+            skipped += 1
+            continue
+        except OSError:
+            pass
         try:
             proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -6183,6 +6198,8 @@ def test_reset_during_boot_never_crashes():
             # 6544 is the telnet console and 6545+ the KCPC binary server -
             # hammering those would reset foreign listeners, so leave them.
             held = None  # one long-lived connection: its early replies are the 409s
+            held_buf = bytearray()  # count tokens over accumulated bytes: a
+            # 'machine-not-ready' can straddle two recv() chunks
             while time.monotonic() < hammer_end and proc.poll() is None:
                 try:
                     s = socket.create_connection(('127.0.0.1', 6543), timeout=0.2)
@@ -6200,7 +6217,7 @@ def test_reset_during_boot_never_crashes():
                         held.settimeout(0.05)
                         held.sendall(b'reset\n')
                         data = held.recv(65536)
-                        saw_409 += data.count(b'machine-not-ready')
+                        held_buf += data
                         delivered += 1
                     except OSError:
                         held = None
@@ -6234,12 +6251,16 @@ def test_reset_during_boot_never_crashes():
                 print(f"FAIL: attempt {attempt}: emulator died rc={proc.returncode} "
                       f"during the boot hammer ({delivered} connections)")
                 return False
+            saw_409 = held_buf.count(b'machine-not-ready')
             total_409 += saw_409
             print(f"  attempt {attempt}: {delivered} connections, "
                   f"{saw_409} machine-not-ready replies, still alive")
             if port is None:
                 print(f"FAIL: attempt {attempt}: never saw the IPC port line")
                 return False
+            if port != 6543:
+                print(f"  WARNING: this instance bound port {port}, not 6543 - "
+                      f"the blind hammer may have hit a foreign listener")
             if held is not None:
                 try:
                     held.close()
@@ -6267,8 +6288,12 @@ def test_reset_during_boot_never_crashes():
                 os.unlink(cfg.name)
             except OSError:
                 pass
+    if skipped == 3:
+        print("FAIL: all 3 attempts skipped - port 6543 was held the whole "
+              "time, the boot window was never exercised")
+        return False
     if total_409 == 0:
-        print(f"WARNING: no machine-not-ready reply seen across 3 attempts "
+        print(f"WARNING: no machine-not-ready reply seen across the attempts "
               f"(the -H boot window is sub-millisecond; the 409 refusal is "
               f"covered deterministically by the PreInitCommandsNeverCrashOnANullMachine unit test)")
     print("PASS: boot-window commands never crash")

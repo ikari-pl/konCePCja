@@ -98,6 +98,7 @@ extern t_CRTC CRTC;
 extern t_GateArray GateArray;
 extern t_PSG PSG;
 extern byte* pbRAM;
+extern byte* pbROMlo;  // pbROM has internal linkage; pbROMlo == pbROM
 extern video_plugin* vid_plugin;
 
 extern t_drive driveA;
@@ -3007,6 +3008,11 @@ std::string handle_command(const std::string& line) {
       // mem read <addr> <len> [--view=read|write] [--bank=N] [ascii]
       unsigned int const addr = parse_number(parts[2]);
       unsigned int const len = parse_number(parts[3]);
+      // Addresses wrap at 64K, so a huge len only means a huge reply: cap it
+      // (4 MiB keeps the multi-MB streaming reply working but bounds the
+      // single-threaded server) — 0xFFFFFFFF used to ask for a ~12 GB
+      // ostringstream (beads-nzhe review r3 DoS).
+      if (len > 0x400000) return "ERR 400 len exceeds 4M\n";
       bool with_ascii = false;
       int view_mode = 0;  // 0=read(default), 1=write
       int raw_bank = -1;  // -1=not set
@@ -3081,6 +3087,7 @@ std::string handle_command(const std::string& line) {
       // mem fill <addr> <len> <hex-pattern>
       unsigned int const addr = parse_number(parts[2]);
       unsigned int const len = parse_number(parts[3]);
+      if (len > 0x10000) return "ERR 400 len exceeds 64K\n";
       const std::string& hex = parts[4];
       if (hex.empty() || hex.size() % 2 != 0) return "ERR 400 bad-hex\n";
       std::vector<byte> pattern;
@@ -3105,6 +3112,7 @@ std::string handle_command(const std::string& line) {
       unsigned int const addr1 = parse_number(parts[2]);
       unsigned int const addr2 = parse_number(parts[3]);
       unsigned int const len = parse_number(parts[4]);
+      if (len > 0x10000) return "ERR 400 len exceeds 64K\n";
       bool compare_ram_view = false;
       for (size_t pi = 5; pi < parts.size(); pi++) {
         if (parts[pi].rfind("--view=", 0) == 0) {
@@ -6428,20 +6436,30 @@ std::string handle_command(const std::string& line) {
           delete[] rom_data;
           return z80_not_idle(lease);
         }
-        // Free old ROM data if present (but not for slots 0/1 which are system
-        // ROMs)
-        if (slot >= 2 && memmap_ROM[slot] != nullptr) {
+        // If the currently selected upper ROM is this slot, repoint the bank
+        // at the NEW image BEFORE freeing the old one: lock-free mem readers
+        // must never see membank_read[3] dangling (beads-nzhe review r3).
+        bool const was_active_upper =
+            GateArray.upper_ROM == static_cast<unsigned char>(slot) &&
+            !(GateArray.ROM_config & 0x08);
+        if (was_active_upper) {
+          pbExpansionROM = rom_data;
+          memory_set_read_bank(3, pbExpansionROM);
+        }
+        // Free old ROM data if present. Slots 0/1 hold system ROMs that point
+        // into pbROM — but a `rom load 0/1` replaces that with a heap image,
+        // so free whenever the slot does not point into pbROM.
+        if (memmap_ROM[slot] != nullptr &&
+            (slot >= 2 || pbROMlo == nullptr || memmap_ROM[slot] < pbROMlo ||
+             memmap_ROM[slot] >= pbROMlo + (32 * 1024))) {
           delete[] memmap_ROM[slot];
         }
         memmap_ROM[slot] = rom_data;
         CPC.rom_file[slot] = path;
         subcycle_bridge_attach_rom_slot(slot, rom_data);  // fit it in the CPC
-        // If the currently selected upper ROM is this slot, update pointer
-        if (GateArray.upper_ROM == static_cast<unsigned char>(slot)) {
+        if (GateArray.upper_ROM == static_cast<unsigned char>(slot) &&
+            (GateArray.ROM_config & 0x08)) {
           pbExpansionROM = memmap_ROM[slot];
-          if (!(GateArray.ROM_config & 0x08)) {
-            memory_set_read_bank(3, pbExpansionROM);
-          }
         }
         lease.restore_run_state();
         return "OK\n";
@@ -6459,20 +6477,22 @@ std::string handle_command(const std::string& line) {
         // free the same image concurrently (beads-nzhe).
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
-        subcycle_bridge_attach_rom_slot(slot, nullptr);  // unfit it first:
-        // the board must stop reading the image before it is freed.
-        if (memmap_ROM[slot] != nullptr) {
-          delete[] memmap_ROM[slot];
-          memmap_ROM[slot] = nullptr;
-        }
-        CPC.rom_file[slot] = "";
-        // If this was the active upper ROM, revert to BASIC
+        // If this was the active upper ROM, repoint the bank at BASIC BEFORE
+        // freeing the image: lock-free mem readers must never see
+        // membank_read[3] dangling (beads-nzhe review r3).
         if (GateArray.upper_ROM == static_cast<unsigned char>(slot)) {
           pbExpansionROM = pbROMhi;
           if (!(GateArray.ROM_config & 0x08)) {
             memory_set_read_bank(3, pbExpansionROM);
           }
         }
+        subcycle_bridge_attach_rom_slot(slot, nullptr);  // unfit it next:
+        // the board must stop reading the image before it is freed.
+        if (memmap_ROM[slot] != nullptr) {
+          delete[] memmap_ROM[slot];
+          memmap_ROM[slot] = nullptr;
+        }
+        CPC.rom_file[slot] = "";
         lease.restore_run_state();
         return "OK\n";
       }
@@ -6564,9 +6584,14 @@ std::string handle_command(const std::string& line) {
 
     // --- Graphics Finder commands ---
     if (cmd == "gfx" && parts.size() >= 2) {
-      if (!cpc_machine_ready())
-        return err_with_context(
-            409, "machine-not-ready");  // gfx reads raw pbRAM (beads-nzhe)
+      // Only view/paint read the raw host pbRAM; gate those on the init flag
+      // alone (a bridge-active unit test has no host buffers). decode/palette
+      // touch only globals and stay available pre-init.
+      bool const needs_host_mem = parts[1] == "view" || parts[1] == "paint";
+      if (needs_host_mem && !cpc_host_memory_ready())
+        return err_with_context(409,
+                                "machine-not-ready");  // gfx view/paint read
+                                                         // raw pbRAM (beads-nzhe)
 
       if (parts[1] == "view" && parts.size() >= 6) {
         // gfx view <addr> <width_bytes> <height> <mode> [path]

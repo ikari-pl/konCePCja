@@ -753,9 +753,17 @@ TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
         << cmd << " -> " << resp;
   }
   // Memory access through null bank tables reads as open bus and drops
-  // writes - no crash:
-  EXPECT_OK(send_command("mem read 0 16"));
+  // writes - no crash. Assert the open-bus bytes, not just OK, and cover
+  // the raw-bank path (--bank=7 clamps to ram_size, pbRAM is null here):
+  std::string const mem_resp = send_command("mem read 0 8");
+  EXPECT_TRUE(mem_resp.find("FFFFFFFFFFFFFFFF") != std::string::npos)
+      << mem_resp;
   EXPECT_OK(send_command("mem write 0 00"));
+  std::string const bank_resp = send_command("mem read 0 4 --bank=7");
+  EXPECT_TRUE(bank_resp.find("FFFFFFFF") != std::string::npos) << bank_resp;
+  // Absurd lengths are refused, not streamed (0x400000 is the cap):
+  std::string const big = send_command("mem read 0 0x400001");
+  EXPECT_TRUE(big.rfind("ERR 400", 0) == 0) << big;
   // A readable .bin is refused (no pbRAM to memcpy into) rather than crashing:
   auto const dir =
       std::filesystem::temp_directory_path() / "koncepcja-ipc-preinit";

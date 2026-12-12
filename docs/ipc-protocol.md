@@ -14,9 +14,13 @@ second client waits until the first is done, then is served.
 The server starts listening before the machine is built (`emulator_init()` runs
 afterwards), so there is a short startup window in which machine state does not
 exist yet (beads-nzhe: commands touching it used to SIGSEGV on the null machine).
-Now `reset` and `gfx …` are refused with `ERR 409 machine-not-ready`;
-memory reads return open bus (`FF`) and memory writes are dropped; `load` of a
-`.bin` is refused. Machine-free commands (`ping`, `quit`, …) answer as always.
+Now `reset` and `gfx view|paint` (the arms reading raw host RAM) are refused with
+`ERR 409 machine-not-ready`; memory reads return open bus (`FF`) and memory
+writes are dropped; `load` of a `.bin` is refused with `ERR 500 load-bin`.
+Machine-free commands (`ping`, `quit`, …) answer as always. `mem read` caps
+`len` at 4 MiB and `mem fill`/`mem compare` at 64K (`ERR 400 len …`), since
+addresses wrap at 64K and an unbounded len only meant an unbounded reply
+blocking the single-threaded server.
 
 A second, binary protocol for out-of-process frontends (several clients,
 pushed events, bulk memory) is specified in
@@ -63,7 +67,8 @@ Slice it out of the log between `--- # koncepcja` and `...`. Version 4 added `co
 
 Commands that change machine state — `reset`, `load` of a snapshot or a
 `.bin`, `snapshot save|load`, the `disk` family, `profile load`,
-`config apply`, `session play` and `step` — first pause the CPC and wait for
+`config apply`, `session play`, `step`, and `rom load|unload|info` (which
+mutate the live ROM table) — first pause the CPC and wait for
 the Z80 thread to leave the frame it is in. That wait is bounded (5 s; `step`
 uses its own 1 s). If the thread is stuck, the command answers
 `ERR 409 z80-not-idle`, changes nothing, and leaves the machine running or
@@ -334,7 +339,7 @@ entry added and delete a watchpoint by its row. So in a frontend:
 
 | Command | Response |
 |---------|----------|
-| `mem read <addr> <len> [--view=read\|ram] [--bank=N] [ascii]` | `OK <hex> [\|ascii\|]` — reads through Z80 banking |
+| `mem read <addr> <len> [--view=read\|ram] [--bank=N] [ascii]` | `OK <hex> [\|ascii\|]` — reads through Z80 banking; `len` is capped at 4 MiB (`ERR 400 len exceeds 4M`); `--bank=N` reads one physical 16K page, clamped to the configured RAM size |
 | `mem write <addr> <hex>` | `OK` — writes the **banked RAM byte, never a paged-in ROM** (a real `mreq` write). This is NOT symmetric with `mem read`/`disasm`, which show the ROM overlay: writing under a mapped ROM (`0000-3FFF`, or `C000-FFFF` with upper ROM paged in) returns `OK` and changes nothing the CPU will execute. Verify with `disasm` at the same address. |
 | `mem cpu-read <addr> <len>` | Read through the CPU-visible memory path |
 | `mem cpu-write <addr> <hex>` | Write through the CPU-visible memory path |
@@ -1066,9 +1071,9 @@ Load and unload ROM images in 32 expansion ROM slots.
 | Command | Description |
 |---------|-------------|
 | `rom list` | List all 32 slots with loaded ROM paths |
-| `rom load <slot> <path>` | Load ROM file into slot (0-31). Validates ROM header. |
-| `rom unload <slot>` | Unload ROM from slot (2-31; system ROMs 0-1 cannot be unloaded) |
-| `rom info <slot>` | `OK slot=N loaded=true\|false size=16384 crc=XXXXXXXX path=...` |
+| `rom load <slot> <path>` | Load ROM file into slot (0-31). Validates ROM header. Pauses the machine first (`ERR 409 z80-not-idle` if the Z80 thread is stuck); the file is read before the pause, the ROM table mutation under it. |
+| `rom unload <slot>` | Unload ROM from slot (2-31; system ROMs 0-1 cannot be unloaded). Same pause-lease contract as `rom load`. |
+| `rom info <slot>` | `OK slot=N loaded=true\|false size=16384 crc=XXXXXXXX path=...` Same pause-lease contract as `rom load`. |
 
 ```bash
 echo "rom list" | nc -w 1 localhost 6543
