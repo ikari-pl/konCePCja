@@ -77,8 +77,8 @@ struct asic_state {
   uint8_t dma_lo = 0;     // latched low byte of the current instruction
   uint8_t dma_psg_r = 0;  // pending PSG register (LOAD)
   uint8_t dma_psg_v = 0;  // pending PSG value (LOAD)
-  // HSYNC level last cycle: asic_tick finds the rise the raster interrupt and
-  // the DMA sequencer both take.
+  // HSYNC level last cycle, for the rise asic_tick hands the raster interrupt
+  // and the DMA sequencer.
   bool hsync_prev = false;
   uint8_t dma_prev_hsw = 0;
   bool dma_fired_this_line = false;
@@ -668,7 +668,8 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
       (in->cpu.data & 0x20))
     a->page_on = (((in->cpu.data >> 3) & 3) == 3) ? 1 : 0;
 
-  // The HSYNC rise: the raster interrupt's moment and a DMA burst's.
+  // The HSYNC rise: the raster interrupt's moment, and the DMA sequencer's
+  // new line (its burst waits for the hsw 2->3 edge when the CRTC is clocked).
   const bool hsync_rise = in->vid.hsync && !a->hsync_prev;
   a->hsync_prev = in->vid.hsync;
 

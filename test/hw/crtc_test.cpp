@@ -318,7 +318,7 @@ TEST(Crtc, IrqHorizonStopsAtTheHsyncRiseForThePlusRasterInterrupt) {
   ASSERT_EQ(cr.hcc, 0);
   ASSERT_EQ(cr.scanline, 1);
   const uint32_t without = crtc_irq_horizon_chars(&rig.dev);
-  EXPECT_GT(without, 47u);
+  EXPECT_EQ(without, 47u + 14u) << "the HSYNC fall (R2 = 46, width 14)";
 
   const uint8_t knock[17] = {0xFF, 0x00, 0xFF, 0x77, 0xB3, 0x51,
                              0xA8, 0xD4, 0x62, 0x39, 0x9C, 0x46,
