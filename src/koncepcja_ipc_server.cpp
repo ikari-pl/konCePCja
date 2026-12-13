@@ -6622,6 +6622,11 @@ std::string handle_command(const std::string& line) {
           if (mode < 0 || mode > 2) return "ERR 400 mode must be 0-2\n";
           if (w <= 0 || w > 256) return "ERR 400 width must be 1-256 bytes\n";
           if (h <= 0 || h > 256) return "ERR 400 height must be 1-256 rows\n";
+          // gfx view <addr> <w> <h> <mode> <path> writes a BMP to path: same
+          // traversal rule as every other file-writing command (beads-nzhe
+          // review r5 - this arm used to fopen() anything).
+          if (parts.size() >= 7 && !is_safe_path(parts[6]))
+            return "ERR 403 path-traversal-blocked\n";
 
           GfxViewParams params;
           params.address = static_cast<uint16_t>(addr & 0xFFFF);

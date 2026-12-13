@@ -60,6 +60,7 @@ extern t_CRTC CRTC;
 extern HostSurface* back_surface;
 extern byte* membank_read[4];
 extern byte* membank_write[4];
+extern byte* pbRAM;
 extern video_plugin* vid_plugin;
 extern SDL_Window* mainSDLWindow;
 
@@ -761,6 +762,17 @@ TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
   EXPECT_OK(send_command("mem write 0 00"));
   std::string const bank_resp = send_command("mem read 0 4 --bank=7");
   EXPECT_TRUE(bank_resp.find("FFFFFFFF") != std::string::npos) << bank_resp;
+  // The --bank clamp with a NON-null pbRAM: bank 7 (phys 0x1C000) is inside
+  // the 128K set above and reads the buffer; bank 8 (0x20000) is past it and
+  // clamps to FF.
+  static byte fake_ram[128 * 1024];
+  byte* const saved_pbram = pbRAM;
+  pbRAM = fake_ram;
+  std::string const in_bank = send_command("mem read 0 4 --bank=7");
+  EXPECT_TRUE(in_bank.find("00000000") != std::string::npos) << in_bank;
+  std::string const out_bank = send_command("mem read 0 4 --bank=8");
+  EXPECT_TRUE(out_bank.find("FFFFFFFF") != std::string::npos) << out_bank;
+  pbRAM = saved_pbram;
   // Absurd lengths are refused, not streamed (0x400000 is the cap):
   std::string const big = send_command("mem read 0 0x400001");
   EXPECT_TRUE(big.rfind("ERR 400", 0) == 0) << big;

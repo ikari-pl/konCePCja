@@ -1222,9 +1222,18 @@ std::vector<byte*> s_deferred_free;
 
 // Queue a buffer for deferred release (freed at the next machine build, or at
 // shutdown once the servers are stopped). For replacing live machine memory
-// that lock-free readers may still point at.
+// that lock-free readers may still point at. Bounded: past the cap the oldest
+// entries are dropped — a reader can hold a stale pointer for nanoseconds
+// (load-then-deref), not across thousands of replacements, so the slack the
+// graveyard buys is unaffected (beads-nzhe review r5: unbounded growth).
 void cpc_defer_free(byte* ptr) {
-  if (ptr != nullptr) s_deferred_free.push_back(ptr);
+  if (ptr == nullptr) return;
+  if (s_deferred_free.size() >= 4096) {
+    for (size_t i = 0; i < 2048; i++) delete[] s_deferred_free[i];
+    s_deferred_free.erase(s_deferred_free.begin(),
+                          s_deferred_free.begin() + 2048);
+  }
+  s_deferred_free.push_back(ptr);
 }
 
 // Release what the previous machine owned. emulator_init() used to allocate
@@ -1241,6 +1250,9 @@ static void release_previous_machine() {
   for (byte const* const p : s_deferred_free) delete[] p;
   s_deferred_free.clear();
 
+  // Capture the system-ROM range before nulling pbROMlo: slots pointing into
+  // it must not be (defer-)freed alongside pbROM itself.
+  byte const* const rom_lo = pbROMlo;
   // Clear the ready flag and null the bank tables BEFORE anything they point
   // at is released: lock-free IPC readers (mem read/write, disasm, ...) go
   // through z80_view's host-bank fallback, which guards on a null bank — with
@@ -1259,6 +1271,12 @@ static void release_previous_machine() {
   for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
     if (memmap_ROM[slot] == nullptr) continue;
     subcycle_bridge_attach_rom_slot(slot, nullptr);
+    // A slot pointing into the system ROM range is not ours to free.
+    if (slot < 2 && rom_lo != nullptr && memmap_ROM[slot] >= rom_lo &&
+        memmap_ROM[slot] < rom_lo + (32 * 1024)) {
+      memmap_ROM[slot] = nullptr;
+      continue;
+    }
     cpc_defer_free(memmap_ROM[slot]);
     memmap_ROM[slot] = nullptr;
   }
@@ -1361,9 +1379,12 @@ int emulator_init() {
 
 namespace {
 void emulator_shutdown() {
-  // Unpublish before freeing: the IPC/telnet servers are stopped after this
-  // in doCleanUp, so a command landing in between must find the machine
-  // not-ready and null banks, not freed memory (beads-nzhe invariant).
+  // Unpublish before freeing: doCleanUp stops the IPC/telnet/M4-HTTP servers
+  // before this runs, so no command can land in between; the unpublish here
+  // is defense-in-depth for any other caller (beads-nzhe invariant).
+  // Capture the system-ROM range first: the slot guard below reads it, and
+  // pbROMlo is nulled right after.
+  byte const* const rom_lo = pbROMlo;
   g_machine_memory_ready.store(false, std::memory_order_release);
   for (int n = 0; n < 4; n++) {
     membank_read[n] = nullptr;
@@ -1379,13 +1400,14 @@ void emulator_shutdown() {
       memmap_ROM);  // free auto-loaded SI ROM before general cleanup
   m4board_unload_rom(
       memmap_ROM);  // free auto-loaded M4 ROM before general cleanup
-  // Slots 0/1 can hold a heap image planted by `rom load 0/1` (they never
-  // point into pbROM in this codebase) — free those too; anything still inside
-  // the system ROM range is skipped like in `rom load`.
+  // Slots 0/1 can hold a heap image planted by `rom load 0/1` — free those
+  // too; anything inside the system ROM range is not ours, skipped like in
+  // `rom load` (checked against the rom_lo captured above).
   for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
     if (memmap_ROM[slot] == nullptr) continue;
-    if (slot < 2 && pbROMlo != nullptr && memmap_ROM[slot] >= pbROMlo &&
-        memmap_ROM[slot] < pbROMlo + (32 * 1024)) {
+    if (slot < 2 && rom_lo != nullptr && memmap_ROM[slot] >= rom_lo &&
+        memmap_ROM[slot] < rom_lo + (32 * 1024)) {
+      memmap_ROM[slot] = nullptr;
       continue;
     }
     delete[] memmap_ROM[slot];
@@ -4692,15 +4714,17 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   // Stop the text servers BEFORE the machine memory is freed: their stop()
   // joins the server threads, so an in-flight lease-holding command (rom
   // load/unload/info, load .bin) finishes first instead of racing the frees
-  // below (beads-nzhe review r4). Idempotent — the tail calls are no-ops.
+  // below (beads-nzhe review r4). The M4 HTTP server reads memmap_ROM from
+  // its own thread (/roms.json), so it joins here too. Idempotent — the tail
+  // calls are no-ops.
   g_telnet.stop();
   g_ipc->stop();
+  g_m4_http.stop();
   emulator_shutdown();
   dsk_eject(&driveA);
   dsk_eject(&driveB);
   tape_eject();
 
-  g_m4_http.stop();
   symbiface_cleanup();
   m4board_cleanup();
 #ifdef KONCPC_SDL

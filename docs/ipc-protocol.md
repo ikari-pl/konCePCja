@@ -68,8 +68,9 @@ Slice it out of the log between `--- # koncepcja` and `...`. Version 4 added `co
 
 Commands that change machine state — `reset`, `load` of a snapshot or a
 `.bin`, `snapshot save|load`, the `disk` family, `profile load`,
-`config apply`, `session play`, `step`, and `rom load|unload|info` (which
-mutate the live ROM table) — first pause the CPC and wait for
+`config apply`, `session play`, `step`, and the `rom` family
+(`list`|`load`|`unload`|`info`, which read or change the live ROM table) —
+first pause the CPC and wait for
 the Z80 thread to leave the frame it is in. That wait is bounded (5 s; `step`
 uses its own 1 s). If the thread is stuck, the command answers
 `ERR 409 z80-not-idle`, changes nothing, and leaves the machine running or
@@ -1125,7 +1126,7 @@ Decode and manipulate CPC pixel data at arbitrary memory addresses.
 
 | Command | Description |
 |---------|-------------|
-| `gfx view <addr> <w_bytes> <h> <mode> [path]` | Decode pixels. If path given, export as BMP. Returns dimensions. |
+| `gfx view <addr> <w_bytes> <h> <mode> [path]` | Decode pixels under a pause lease. If path given, export as BMP (path traversal-checked, `ERR 403`). Returns dimensions. |
 | `gfx decode <byte_hex> <mode>` | Decode a single byte to palette indices |
 | `gfx paint <addr> <w> <h> <mode> <x> <y> <color>` | Set pixel colour at (x,y) in the decoded region |
 | `gfx palette` | Show current 16-colour palette as RGBA hex |
