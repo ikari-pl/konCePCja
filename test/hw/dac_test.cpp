@@ -154,11 +154,12 @@ TEST(MachineDacs, CraftedWritesReachTheLatchesAndTheMixHearsThem) {
 
   // Independent ground truth: the Digiblaster/AmDrum are LINEAR 8-bit DACs
   // (real R-2R ladders; the legacy Level_PP[]/Level_AmDrum[] curves are linear,
-  // and the clean-room mixes (latch-128)*31/128 — printer-device.md §3). A
-  // linear DAC means the transient a step produces through the DC-blocking
-  // filter is PROPORTIONAL to the step size. Verify the ratio rather than
-  // restating the formula: a step of 127 vs 64 (from the 128 mid-point) must
-  // land near 127/64 ≈ 1.98× — a log or squared curve would miss the window.
+  // and the clean-room mixes (latch-128)*kPsgFullScale/128 — printer-device.md
+  // §3). A linear DAC means the transient a step produces through the
+  // DC-blocking filter is PROPORTIONAL to the step size. Verify the ratio
+  // rather than restating the formula: a step of 127 vs 64 (from the 128
+  // mid-point) must land near 127/64 ≈ 1.98× — a log or squared curve would
+  // miss the window.
   auto step_peak = [&](uint8_t latch_target) {
     m.io_write(0xEF7E, 0x00);                   // latch 0x80 = 128: DAC silence
     for (int i = 0; i < 8; ++i) m.run_frame();  // let the DC filter settle

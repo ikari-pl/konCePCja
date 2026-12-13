@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +44,7 @@ class PsgOutput {
   // output sample being built. Call before the time at that level elapses.
   void set_level(long level, long phase, long phase_max) {
     if (level == level_) return;
+    assert(phase >= 0 && phase < phase_max);  // else past the kernel's rows
     const double delta = static_cast<double>(level - level_);
     level_ = level;
     const double at =

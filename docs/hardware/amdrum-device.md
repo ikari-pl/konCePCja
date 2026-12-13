@@ -20,8 +20,9 @@ the data byte as its current DAC level. The golden master (`amdrum.cpp`):
 
 The DAC output mixes into the sound path in the ANALOG domain, outside the
 chips, so the emulation mixes ABOVE the hw layer: `subcycle::Machine` reads
-the latch via `amdrum_peek` at its audio sample rate and, while plugged,
-adds `(dac − 128) × 31 / 128` (one PSG channel's swing) to the LEFT channel
+the latch via `amdrum_peek` at each 1 MHz PSG step and, while plugged,
+adds `(dac − 128) × kPsgFullScale / 128` (one PSG channel's full-scale swing,
+`src/subcycle/psg_output.h`) to the LEFT channel
 — the golden master mixes `Level_AmDrum[]` into LevL.
 
 ## 3. Host API
