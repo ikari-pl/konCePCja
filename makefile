@@ -7,6 +7,7 @@ UNAME_S := $(shell uname -s)
 #  - clean
 #  - distrib
 #  - doc
+#  - deb_pkg, appimage (Linux release packages)
 # Supported variables:
 #  - ARCH = (linux|win32|win64|macos)
 #  - CXX (default = g++)
@@ -20,7 +21,6 @@ UNAME_S := $(shell uname -s)
 # inside it.  Still overridable on the command line for debian packaging.
 # Lazy (=, not :=) because KONCPC_VERSION is computed further down this file.
 VERSION = $(if $(KONCPC_VERSION),$(KONCPC_VERSION),latest)
-REVISION=0
 
 LAST_BUILD_IN_DEBUG = $(shell [ -e .debug ] && echo 1 || echo 0)
 
@@ -116,6 +116,9 @@ COMMON_CFLAGS += -fPIC
 
 # Optional libjpeg support for AVI recording
 # jpeg-turbo on macOS is keg-only, so check both default and homebrew paths
+# JPEG_LIB is overridable: the Debian package links libjpeg statically, because
+# its soname differs between Debian (libjpeg.so.62) and Ubuntu (libjpeg.so.8).
+JPEG_LIB ?= -ljpeg
 BREW := $(shell which brew 2>/dev/null)
 ifneq ($(BREW),)
 JPEG_PREFIX := $(shell $(BREW) --prefix jpeg-turbo 2>/dev/null)
@@ -127,7 +130,7 @@ ifneq ($(JPEG_PREFIX),)
 HAS_LIBJPEG := $(shell test -f $(JPEG_PREFIX)/include/jpeglib.h && echo 1)
 ifeq ($(HAS_LIBJPEG),1)
 COMMON_CFLAGS += -DHAS_LIBJPEG -I$(JPEG_PREFIX)/include
-LIBS += -L$(JPEG_PREFIX)/lib -ljpeg
+LIBS += -L$(JPEG_PREFIX)/lib $(JPEG_LIB)
 endif
 else
 # Fallback: test whether the compiler can actually find and preprocess jpeglib.h
@@ -135,7 +138,7 @@ else
 HAS_LIBJPEG := $(shell printf '\043include <jpeglib.h>' | $(CXX) -x c++ -E - >/dev/null 2>&1 && echo 1)
 ifeq ($(HAS_LIBJPEG),1)
 COMMON_CFLAGS += -DHAS_LIBJPEG
-LIBS += -ljpeg
+LIBS += $(JPEG_LIB)
 endif
 endif
 
@@ -160,7 +163,6 @@ endif
 
 ifndef RELEASE
 GIT_HASH = $(shell git rev-parse --verify HEAD)
-COMMON_CFLAGS += -DHASH=\"$(GIT_HASH)\"
 endif
 
 # THE single source of truth for the version: .release-please-manifest.json,
@@ -201,7 +203,29 @@ CLANG_CHECKS=modernize-*,performance-*,misc-*,readability-*,-misc-definitions-in
 
 SRCDIR:=src
 TSTDIR:=test
+# Modern UI gate: see the MODERN_UI_FILES block below. Read here because
+# it picks the object directory.
+KONCPC_MODERN_UI ?= 1
+# The two configurations compile the same sources with different -D flags,
+# and make tracks timestamps, not flags: in one directory a UI-off build
+# would reuse objects compiled for the GUI (and the reverse). Each gets its
+# own object tree, so switching back and forth stays incremental.
+ifeq ($(KONCPC_MODERN_UI),1)
 OBJDIR:=obj/$(ARCH)
+else
+OBJDIR:=obj/$(ARCH)-noui
+endif
+# HARDEN=1: the C++ standard library checks its own preconditions (an index
+# past the end of a vector, front() of an empty container, ...) and aborts
+# instead of reading or writing out of bounds (beads-p2qa). Both libraries
+# are covered: libstdc++ (Linux, MinGW) and libc++ (macOS). It gets its own
+# object tree for the same reason as -noui: make does not track flags.
+# Before this, the checks only ran where a runner's libstdc++ happened to
+# turn them on (ubuntu-26.04, which is how beads-z6jj was found).
+ifeq ($(HARDEN),1)
+COMMON_CFLAGS += -D_GLIBCXX_ASSERTIONS -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG
+OBJDIR:=$(OBJDIR)-harden
+endif
 RELEASE_DIR = release
 ARCHIVE = koncepcja-$(ARCH)
 ARCHIVE_DIR = $(RELEASE_DIR)/$(ARCHIVE)
@@ -235,24 +259,35 @@ FORMAT_HEADERS := $(filter-out $(VENDORED_EXCLUDE),$(HEADERS))
 VENDOR_TEXTEDITOR_SOURCES := vendor/ImGuiColorTextEdit/TextEditor.cpp vendor/ImGuiColorTextEdit/LanguageDefinitions.cpp
 
 # Modern UI gate (P1.5.1 step 4).  KONCPC_MODERN_UI=1 (default) builds the
-# Dear ImGui + SDL_GPU UI as today.  =0 excludes UI-only sources so the
-# core can compile without the modern UI — used by the future headless
-# build (P1.5.2).  Mirror in CMakeLists.txt (KONCPC_BUILD_MODERN_UI).
-KONCPC_MODERN_UI ?= 1
+# Dear ImGui + SDL_GPU UI.  =0 excludes UI-only sources and links a binary
+# that always runs the headless loop, as if -H were given (beads-6oa).
+# Mirror in CMakeLists.txt (KONCPC_BUILD_MODERN_UI).
 # Keep this list in sync with MODERN_UI_FILES in CMakeLists.txt.
-MODERN_UI_FILES := imgui_ui imgui_ui_host devtools_ui command_palette workspace_layout video
+MODERN_UI_FILES := imgui_ui imgui_ui_host devtools_ui debug_target_local command_palette workspace_layout
 MODERN_UI_SOURCES := $(addprefix $(SRCDIR)/,$(addsuffix .cpp,$(MODERN_UI_FILES)))
+#
+# The UI-free build is also SDL-free (beads-29zx, decision D5 on beads-cv2): it
+# links no SDL library. KONCPC_SDL marks the code that talks to SDL; the files
+# in SDL_HOST_FILES are nothing but SDL host code (window, GPU, test window)
+# and leave the build with it, as does the native macOS menu. Shared code that
+# only needs a clock or a surface goes through host_clock.h / host_surface.h,
+# which keep SDL's implementation in the GUI build.
+# Keep this list in sync with SDL_HOST_FILES in CMakeLists.txt.
+SDL_HOST_FILES := video_host video_gpu test_window
+SDL_HOST_SOURCES := $(addprefix $(SRCDIR)/,$(addsuffix .cpp,$(SDL_HOST_FILES)))
 ifeq ($(KONCPC_MODERN_UI),1)
-COMMON_CFLAGS += -DKONCPC_MODERN_UI
+COMMON_CFLAGS += -DKONCPC_MODERN_UI -DKONCPC_SDL
 IMGUI_SOURCES:=vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp vendor/imgui/backends/imgui_impl_sdl3.cpp vendor/imgui/backends/imgui_impl_sdlrenderer3.cpp vendor/imgui/backends/imgui_impl_sdlgpu3.cpp
 SOURCES += $(VENDOR_TEXTEDITOR_SOURCES)
 # Their objects are built by a dedicated relaxed-warnings rule (like ImGui), so
 # keep them out of the generic $(OBJECTS_CPP) rule to avoid a double recipe.
 VENDORED_TEXTEDITOR := $(addprefix $(OBJDIR)/,$(VENDOR_TEXTEDITOR_SOURCES:.cpp=.o))
 else
-$(info KONCPC_MODERN_UI=0 — excluding modern UI sources.  Full link will fail until P1.5.2 lands a headless main and an ImGui-free imgui_ui.h split.)
-SOURCES := $(filter-out $(MODERN_UI_SOURCES),$(SOURCES))
+$(info KONCPC_MODERN_UI=0 — excluding modern UI and SDL host sources; the UI-free binary links no SDL and falls back to IUiHost's null host.)
+SOURCES := $(filter-out $(MODERN_UI_SOURCES) $(SDL_HOST_SOURCES),$(SOURCES))
+MM_SOURCES :=
 IMGUI_SOURCES :=
+PKG_SDL_LIBS :=
 endif
 
 DEPENDS:=$(foreach file,$(SOURCES:.cpp=.d),$(shell echo "$(OBJDIR)/$(file)"))
@@ -295,6 +330,13 @@ VERSION_STAMP := $(OBJDIR)/.version-stamp
 # Only argparse.cpp and kon_cpc_ja.cpp embed it, so scope the rebuild to those.
 HASH_STAMP := $(OBJDIR)/.hash-stamp
 
+# Both UI configurations link to the same ./koncepcja, from different object
+# trees. Nothing in the other tree is newer than the binary, so without this
+# stamp switching KONCPC_MODERN_UI would leave the previous configuration's
+# binary in place and report it up to date. It lives outside $(OBJDIR) so
+# both configurations read the same file.
+UI_STAMP := obj/.modern-ui-stamp-$(ARCH)
+
 # Refresh both stamps while the makefile is read, rewriting one only when its
 # value actually changed. Doing it here rather than in a rule with a phony
 # prerequisite keeps them ordinary files with honest timestamps, so
@@ -306,6 +348,8 @@ $(shell printf '%s' '$(KONCPC_VERSION)' | cmp -s - $(VERSION_STAMP) 2>/dev/null 
           || printf '%s' '$(KONCPC_VERSION)' > $(VERSION_STAMP))
 $(shell printf '%s' '$(GIT_HASH)' | cmp -s - $(HASH_STAMP) 2>/dev/null \
           || printf '%s' '$(GIT_HASH)' > $(HASH_STAMP))
+$(shell printf '%s' '$(KONCPC_MODERN_UI)' | cmp -s - $(UI_STAMP) 2>/dev/null \
+          || printf '%s' '$(KONCPC_MODERN_UI)' > $(UI_STAMP))
 
 # The dependency lines below are the first *real* rules in this file, and make
 # takes its first real rule as the default goal — without this line a bare
@@ -315,8 +359,13 @@ $(shell printf '%s' '$(GIT_HASH)' | cmp -s - $(HASH_STAMP) 2>/dev/null \
 
 $(OBJECTS) $(TEST_OBJECTS): $(VERSION_STAMP)
 $(OBJDIR)/src/argparse.o $(OBJDIR)/src/kon_cpc_ja.o: $(HASH_STAMP)
+# Only these two files read HASH. Defining it for every file would change
+# every compile command on each commit, so ccache in CI would miss them all.
+ifdef GIT_HASH
+$(OBJDIR)/src/argparse.o $(OBJDIR)/src/kon_cpc_ja.o: COMMON_CFLAGS += -DHASH=\"$(GIT_HASH)\"
+endif
 
-.PHONY: all check_deps clean deb_pkg debug debug_flag distrib doc tags unit_test install doxygen coverage coverage-report coverage-clean sim sim_headless bench pgo
+.PHONY: all appimage check_deps clean deb_pkg debian-changelog debug debug_flag distrib doc tags unit_test e2e_test e2e_test_slow install doxygen coverage coverage-report coverage-clean sim sim_headless bench pgo board_only
 
 WARNINGS = -Wall -Wextra -Wzero-as-null-pointer-constant -Wformat=2 -Wold-style-cast -Wmissing-include-dirs -Woverloaded-virtual -Wpointer-arith -Wredundant-decls -Wimplicit-fallthrough
 # Tier 1: always-errors even in release (undefined behavior / security critical)
@@ -407,8 +456,12 @@ ifeq ($(UNAME_S),Darwin)
 # LLVM source-based coverage for macOS (clang)
 COVERAGE_FLAGS = -fprofile-instr-generate -fcoverage-mapping
 else
-# gcov-style coverage for Linux (gcc) - compatible with codecov/coveralls
-COVERAGE_FLAGS = --coverage -fprofile-arcs -ftest-coverage
+# gcov-style coverage for Linux (gcc) - compatible with codecov/coveralls.
+# -fprofile-update=atomic: the counters are otherwise plain increments, and
+# the KCPC tests run several threads through the same lines. Two threads
+# updating one counter lose or tear an update, gcov then computes a negative
+# branch count, and gcovr stops on it ("Got negative hit value").
+COVERAGE_FLAGS = --coverage -fprofile-arcs -ftest-coverage -fprofile-update=atomic
 endif
 ALL_CFLAGS += $(COVERAGE_FLAGS)
 LDFLAGS += $(COVERAGE_FLAGS)
@@ -483,7 +536,7 @@ $(WIN_RES): resources/koncepcja.rc resources/koncepcja.ico
 	$(WINDRES) -I resources -O coff -o $@ $<
 endif
 
-$(TARGET): $(OBJECTS) $(MAIN) koncepcja.cfg
+$(TARGET): $(OBJECTS) $(MAIN) koncepcja.cfg $(UI_STAMP)
 	$(CXX) $(LDFLAGS) -o $(TARGET) $(OBJECTS) $(MAIN) $(LIBS)
 ifeq ($(ARCH),macos)
 	$(call SIGN_MACOS,$(TARGET),)
@@ -501,8 +554,10 @@ distrib: $(TARGET)
 	cp $(TARGET) $(ARCHIVE_DIR)/
 	$(foreach DLL,$(DLLS),[ -f $(MINGW_PATH)/bin/$(DLL) ] && cp $(MINGW_PATH)/bin/$(DLL) $(ARCHIVE_DIR)/ || (echo "$(MINGW_PATH)/bin/$(DLL) doesn't exist" && false);)
 	cp $(MINGW_PATH)/bin/libgcc_s_*-1.dll $(ARCHIVE_DIR)/
-	cp koncepcja.cfg.tmpl koncepcja.cfg COPYING.txt README.md $(ARCHIVE_DIR)/
-	cp -r resources/ rom/ licenses/ $(ARCHIVE_DIR)/
+	cp koncepcja.cfg.tmpl koncepcja.cfg LICENSE.md NOTICE.md README.md $(ARCHIVE_DIR)/
+	mkdir -p $(ARCHIVE_DIR)/docs && cp docs/ipc-protocol.md $(ARCHIVE_DIR)/docs/
+	cp -r licenses/ $(ARCHIVE_DIR)/
+	tools/stage_runtime_files.sh $(ARCHIVE_DIR)
 	cd $(RELEASE_DIR) && zip -r $(ARCHIVE).zip $(ARCHIVE)
 
 install: $(TARGET)
@@ -516,34 +571,84 @@ distrib: $(TARGET)
 	mkdir -p $(ARCHIVE_DIR)
 	rm -f $(RELEASE_DIR)/$(ARCHIVE).zip
 	cp $(TARGET) $(ARCHIVE_DIR)/
-	cp -r rom resources doc licenses $(ARCHIVE_DIR)
-	cp koncepcja.cfg README.md COPYING.txt $(ARCHIVE_DIR)
+	cp -r licenses $(ARCHIVE_DIR)
+	tools/stage_runtime_files.sh $(ARCHIVE_DIR) macos
+	mkdir -p $(ARCHIVE_DIR)/doc && cp doc/man.html $(ARCHIVE_DIR)/doc/
+	cp koncepcja.cfg README.md LICENSE.md NOTICE.md $(ARCHIVE_DIR)
+	mkdir -p $(ARCHIVE_DIR)/docs && cp docs/ipc-protocol.md $(ARCHIVE_DIR)/docs/
 	cd $(RELEASE_DIR) && zip -r $(ARCHIVE).zip $(ARCHIVE)
 
 else
 
 SRC_PACKAGE_DIR=$(ARCHIVE_DIR)/koncepcja-$(VERSION)
 
-# Create a debian source package
-distrib: $(TARGET)
+# The version without the tag's leading "v": linux.yml passes the release tag
+# (VERSION=v6.6.0) to name the source tarball, and a Debian version must
+# start with a digit.
+PKG_VERSION = $(patsubst v%,%,$(VERSION))
+
+# Regenerate debian/changelog from the release version so the source package
+# and `dpkg-buildpackage` carry the version release-please cut.
+debian-changelog:
+	printf 'koncepcja (%s-1) unstable; urgency=medium\n\n  * Release %s. See https://github.com/ikari-pl/konCePCja/releases/tag/v%s\n\n -- Cezar "ikari" Pokorski <cezar@pokor.ski>  %s\n' "$(PKG_VERSION)" "$(PKG_VERSION)" "$(PKG_VERSION)" "$$(date -R)" > debian/changelog
+
+# The Linux release packages (.github/workflows/linux-packages.yml builds
+# them on the oldest supported distribution, see INSTALL.md), both written
+# to release/linux-packages/:
+#   deb_pkg   koncepcja_<version>-1_<amd64|arm64>.deb
+#   appimage  konCePCja-<version>-<x86_64|aarch64>.AppImage
+LINUX_PKG_DIR = release/linux-packages
+
+# dpkg-buildpackage writes into the parent directory; the .deb is moved next
+# to the AppImage, the .buildinfo/.changes stay where they were made.
+deb_pkg: debian-changelog
+	dpkg-buildpackage -us -uc -b -j$$(nproc)
+	mkdir -p $(LINUX_PKG_DIR)
+	mv ../koncepcja_$(PKG_VERSION)-1_$$(dpkg --print-architecture).deb $(LINUX_PKG_DIR)/
+
+appimage:
+	VERSION=$(PKG_VERSION) scripts/appimage/build-appimage.sh
+
+# Create a debian source package: everything dpkg-buildpackage needs, the
+# vendored SDL3 sources included (its build products are left out).
+distrib: $(TARGET) debian-changelog
 	mkdir -p $(SRC_PACKAGE_DIR)
 	rm -fr $(SRC_PACKAGE_DIR)/*
-	cp -r src rom resources doc licenses debian $(SRC_PACKAGE_DIR)
-	cp main.cpp koncepcja.cfg.tmpl koncepcja.cfg makefile README.md INSTALL.md COPYING.txt $(SRC_PACKAGE_DIR)
+	cp -r src rom resources doc licenses debian vendor $(SRC_PACKAGE_DIR)
+	rm -rf $(SRC_PACKAGE_DIR)/vendor/SDL/build $(SRC_PACKAGE_DIR)/vendor/SDL/install
+	cp main.cpp koncepcja.cfg.tmpl koncepcja.cfg makefile README.md INSTALL.md LICENSE.md NOTICE.md .release-please-manifest.json $(SRC_PACKAGE_DIR)
+	# `make install` stages through these two.
+	mkdir -p $(SRC_PACKAGE_DIR)/tools && cp tools/stage_runtime_files.sh tools/runtime_files.txt $(SRC_PACKAGE_DIR)/tools/
+	mkdir -p $(SRC_PACKAGE_DIR)/docs && cp docs/ipc-protocol.md $(SRC_PACKAGE_DIR)/docs/
 	tar jcf $(SRC_PACKAGE_DIR).tar.bz2 -C $(ARCHIVE_DIR) koncepcja-$(VERSION)
 	ln -s koncepcja-$(VERSION).tar.bz2 $(ARCHIVE_DIR)/koncepcja_$(VERSION).orig.tar.bz2 || true
 
 endif  # ARCH =? macos
 
+# Where the installed config points for resources/cart/snap. Defaults to the
+# staged location so `make install DESTDIR=… && test_make_install.sh` runs the
+# staged tree in place; a package build passes the final path
+# (SHARE_PATH=/usr/share/koncepcja) so DESTDIR is not baked into /etc.
+SHARE_PATH ?= $(DESTDIR)$(prefix)/share/koncepcja
+
 install: $(TARGET)
 	install -D $(TARGET) $(DESTDIR)$(prefix)/bin/$(TARGET)
+	install -D -m644 resources/freedesktop/koncepcja.desktop $(DESTDIR)$(prefix)/share/applications/koncepcja.desktop
+	# Square icons rendered from the .icns master (resources/freedesktop/icons):
+	# the hicolor theme for desktops, share/pixmaps for anything older.
+	for d in resources/freedesktop/icons/hicolor/*/apps; do \
+		size=$$(basename $$(dirname $$d)); \
+		install -D -m644 $$d/koncepcja.png $(DESTDIR)$(prefix)/share/icons/hicolor/$$size/apps/koncepcja.png; \
+	done
+	install -D -m644 resources/freedesktop/icons/hicolor/256x256/apps/koncepcja.png $(DESTDIR)$(prefix)/share/pixmaps/koncepcja.png
 	install -D $(GROFF_DOC) $(DESTDIR)$(prefix)/share/man/man6/koncepcja.6
 	if [ ! -f $(DESTDIR)/etc/koncepcja.cfg ]; then \
 		install -D -m664 koncepcja.cfg.tmpl $(DESTDIR)/etc/koncepcja.cfg; \
-		sed -i "s,__SHARE_PATH__,$(DESTDIR)$(prefix)/share/koncepcja," $(DESTDIR)/etc/koncepcja.cfg; \
+		sed -i "s,__SHARE_PATH__,$(SHARE_PATH)," $(DESTDIR)/etc/koncepcja.cfg; \
 	fi
-	mkdir -p $(DESTDIR)$(prefix)/share/koncepcja
-	cp -r resources rom $(DESTDIR)$(prefix)/share/koncepcja
+	# Only what the program reads at run time; the menu entry and icons above
+	# are the rest of what resources/ holds for Linux.
+	tools/stage_runtime_files.sh $(DESTDIR)$(prefix)/share/koncepcja
 
 endif
 
@@ -560,6 +665,12 @@ TEST_CFLAGS = $(COMMON_CFLAGS) -I$(GTEST_DIR)/include -I$(GTEST_DIR) -I$(GMOCK_D
 # COMMON_CFLAGS define it baked the build machine's path into every shipped
 # object.  Single-quoted so a checkout path containing spaces still builds.
 TEST_CFLAGS += '-DKONCPC_SOURCE_DIR="$(CURDIR)"'
+# Clang accepts C++20 designated initializers under -std=c++17 as an extension;
+# MSVC /std:c++17 rejects them (C7555). Make them an error here so Linux/macOS
+# catch it before MSVC CI. GCC has no such flag; it only warns, and only under -pedantic.
+ifneq ($(findstring clang,$(shell $(CXX) --version 2>/dev/null)),)
+TEST_CFLAGS += -Werror=c++20-designator
+endif
 GTEST_DIR = googletest/googletest/
 GMOCK_DIR = googletest/googlemock/
 
@@ -597,6 +708,47 @@ sim: sim/koncepcja_sim.cpp $(SIM_HW_SRCS)
 # Headless build (no SDL): batch --frames/--shot only, for CI / smoke tests.
 sim_headless: sim/koncepcja_sim.cpp $(SIM_HW_SRCS)
 	$(CXX) -std=c++17 -O2 -Isrc -DSIM_HEADLESS_ONLY -o $(SIM_TARGET)_headless $^
+
+# CPCT bus tap rig (no SDL): boot a given lower ROM with the tap attached and
+# write the trace (+ per-frame framebuffer PPMs with --dump-frames); the other
+# side of the comparison is the CoPyCat RTL bench. See docs/cpct-tap.md.
+cpct_tap_rig: sim/cpct_tap_rig.cpp $(SIM_HW_SRCS)
+	$(CXX) -std=c++17 -O2 -Isrc -o cpct_tap_rig $^
+
+# PSG oracle rig (no SDL): the PSG Device driven by a scripted register
+# program through the AY bus, generators dumped per PSG clock (copycat/sim/psg).
+psg_oracle_rig: sim/psg_oracle_rig.cpp $(SIM_HW_SRCS)
+	$(CXX) -std=c++17 -O2 -Isrc -o psg_oracle_rig $^
+
+# --- Board-only CI gate (beads-cv2.3) -------------------------------------------
+# The sub-cycle board (src/hw + src/subcycle) must link without the host runtime:
+# no SDL, no ImGui, no app globals. Nothing else builds these targets, so this is
+# the gate that keeps the property from rotting (sim/ had already stopped
+# compiling unnoticed). `sim` is here too: it is the SDL host the sim sources
+# share, and only the headless half is otherwise compiled. The smoke boots 100
+# frames and fails on a blank framebuffer; bench then runs a short fixed trace.
+BOARD_SMOKE_FRAMES ?= 100
+board_only: sim sim_headless cpct_tap_rig psg_oracle_rig
+	./$(SIM_TARGET)_headless --frames $(BOARD_SMOKE_FRAMES) 2>&1 | tee /dev/stderr | \
+	  grep -Eq 'ran $(BOARD_SMOKE_FRAMES) frames, [1-9][0-9]*/'
+	$(MAKE) bench PGO_BENCH_FRAMES=$(BOARD_SMOKE_FRAMES)
+
+# tools/fb_dump: copies the latest frame out of a running core's frame ring
+# into a PNG or PPM (beads-0ir.3, docs/protocol/fb-ring-v1.md). Plain C with
+# no header of the emulator; the KCPC suite of e2e_test runs it.
+ifeq ($(PLATFORM),windows)
+FB_DUMP = fb_dump.exe
+else
+FB_DUMP = fb_dump
+endif
+# shm_open lives in librt before glibc 2.34.
+ifeq ($(ARCH),linux)
+FB_DUMP_LIBS = -lrt
+endif
+$(FB_DUMP): tools/fb_dump.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ $< $(FB_DUMP_LIBS)
+.PHONY: fb_dump_tool
+fb_dump_tool: $(FB_DUMP)
 
 # --- FPS benchmark + PGO 2-phase flow (beads-lcfa / plan §10-B4, risk #5) -------
 # A FIXED, deterministic headless cold-boot trace (sim/bench_fps.cpp) reusing the
@@ -671,21 +823,26 @@ unit_test: $(TEST_TARGET) distrib
 	ln -s -f ../../test $(ARCHIVE_DIR)/test
 	cd $(ARCHIVE_DIR) && ./$(TEST_TARGET) --gtest_shuffle
 
-e2e_test: $(TARGET)
+e2e_test: $(TARGET) $(FB_DUMP)
 	cd test/integrated && ./run_tests.sh
 else
 unit_test: $(TEST_TARGET)
 	./$(TEST_TARGET) --gtest_shuffle
 
-e2e_test: $(TARGET)
+e2e_test: $(TARGET) $(FB_DUMP)
 	cd test/integrated && ./run_tests.sh
-endif
 
-deb_pkg: all
-	# Both changelog files need to be patched with the proper version !
-	sed -i "1s/(.*)/($(VERSION)-$(REVISION))/" debian/changelog
-	sed -i "1s/(.*)/($(VERSION)-$(REVISION))/" $(ARCHIVE_DIR)/koncepcja-$(VERSION)/debian/changelog
-	cd $(ARCHIVE_DIR)/koncepcja-$(VERSION)/debian && debuild -e CXX -us -uc --lintian-opts --profile debian
+# The e2e suite as a slow CI runner sees it: on macOS pinned to the
+# efficiency cores (taskpolicy -b), which is how timing-dependent harness
+# flakes that only show up on shared CI Macs reproduce locally.
+ifeq ($(ARCH),macos)
+E2E_SLOW = taskpolicy -b
+else
+E2E_SLOW = nice -n 19
+endif
+e2e_test_slow: $(TARGET) $(FB_DUMP)
+	cd test/integrated && $(E2E_SLOW) ./run_tests.sh
+endif
 
 BUNDLE_DIR=release/koncepcja-macos-bundle/konCePCja.app
 macos_bundle: all
@@ -696,27 +853,38 @@ macos_bundle: all
 	install resources/Info.plist $(BUNDLE_DIR)/Contents/
 	install -m664 koncepcja.cfg.tmpl $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
 	gsed -i "s,__SHARE_PATH__,../Resources," $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
-	cp -r resources rom $(BUNDLE_DIR)/Contents/Resources
+	# The bundle's icon, where Info.plist's CFBundleIconFile looks for it.
+	install -m644 resources/koncepcja.icns $(BUNDLE_DIR)/Contents/Resources/
+	cp -r licenses $(BUNDLE_DIR)/Contents/Resources
+	tools/stage_runtime_files.sh $(BUNDLE_DIR)/Contents/Resources macos
+	cp LICENSE.md NOTICE.md README.md $(BUNDLE_DIR)/Contents/Resources/
+	mkdir -p $(BUNDLE_DIR)/Contents/Resources/docs && cp docs/ipc-protocol.md $(BUNDLE_DIR)/Contents/Resources/docs/
 	mkdir -p $(BUNDLE_DIR)/Contents/Frameworks
-	# Copy shared libs — skip @rpath entries (handled separately below)
-	for lib in $$(otool -L $(BUNDLE_DIR)/Contents/MacOS/$(TARGET) | grep ".dylib" | awk '{ print $$1 }' | grep -v @); do \
-		echo "Copying '$$lib'"; cp "$$lib" $(BUNDLE_DIR)/Contents/Frameworks/; \
-	done || true
-	# Copy SDL3 from vendored install (otool shows @rpath, not the actual path)
-	cp vendor/SDL/install/lib/libSDL3.0.dylib $(BUNDLE_DIR)/Contents/Frameworks/
-	# Rewrite all dylib paths to use @executable_path so the bundle is self-contained
-	for lib in $(BUNDLE_DIR)/Contents/Frameworks/*.dylib; do \
-		libname=$$(basename "$$lib"); \
-		install_name_tool -change "$$(otool -L $(BUNDLE_DIR)/Contents/MacOS/$(TARGET) | grep "$$libname" | awk '{ print $$1 }')" "@executable_path/../Frameworks/$$libname" $(BUNDLE_DIR)/Contents/MacOS/$(TARGET); \
-	done
+	# Bring in every library the executable loads, and every library those
+	# load, and point all of them inside the bundle (beads-9ejk). SDL3 is named
+	# as @rpath/..., so say where it is.
+	tools/macos_bundle_libs.sh $(BUNDLE_DIR) $(TARGET) vendor/SDL/install/lib
 	# Sign the bundle if Developer ID cert is available, otherwise ad-hoc
 	$(call SIGN_MACOS,$(BUNDLE_DIR),--deep)
+	# After signing, so the check sees what ships.
+	tools/macos_bundle_libs.sh --check $(BUNDLE_DIR) $(TARGET)
+	codesign --verify --deep --strict $(BUNDLE_DIR)
 	# Retry hdiutil up to 3 times: it occasionally fails with "Resource Busy"
 	for i in 1 2 3; do hdiutil create -volname konCePCja-$(VERSION) -srcfolder $(BUNDLE_DIR) -ov -format UDZO release/koncepcja-macos-bundle/konCePCja.dmg && break || sleep 5; done
 
 clang-tidy:
 	if $(CLANG_TIDY) $(FORMAT_SOURCES) -header-filter=src/* -- $(COMMON_CFLAGS) | grep "."; then false; fi
 	./tools/check_includes.sh
+
+# clang-tidy over the files a change touches only, failing on a finding that is
+# not already at BASE (beads-myd6).  The whole-tree target above fails on any
+# finding anywhere, and the files other branches have open still carry some
+# (beads-44jk), so CI keeps it informational.  This is the gate CI runs on a
+# pull request.
+BASE ?= origin/master
+clang-tidy-changed:
+	CLANG_TIDY="$(CLANG_TIDY)" ./tools/clang_tidy_changed.sh --base $(BASE) \
+		-- $(COMMON_CFLAGS)
 
 clang-format:
 	./tools/check_clang_format.sh $(CLANG_FORMAT) "-style=Google" $(FORMAT_SOURCES) $(TEST_SOURCES) $(FORMAT_HEADERS) $(TEST_HEADERS)
@@ -773,7 +941,9 @@ coverage-clean:
 clean:
 	rm -rf obj/ release/ .pc/ doxygen/
 	rm -f test_runner test_runner.exe koncepcja koncepcja.exe .debug tags
+	rm -f fb_dump fb_dump.exe
 	rm -f koncepcja_sim koncepcja_sim_headless koncepcja_bench koncepcja_bench_gen
+	rm -f cpct_tap_rig psg_oracle_rig
 	rm -f koncepcja_bench.profraw koncepcja_bench.profdata
 
 -include $(DEPENDS) $(TEST_DEPENDS)

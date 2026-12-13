@@ -1,8 +1,11 @@
 #import <Cocoa/Cocoa.h>
+#include "connect_mode.h"
+#include "host_chords.h"
+#include "imgui_state.h"  // FileDialogAction
 #include "keyboard.h"
 #include "menu_actions.h"
 #include "menu_bridge.h"
-#include "imgui_state.h"  // FileDialogAction
+#include "test_window.h"
 #ifdef KONCPC_MODERN_UI
 #include "imgui.h"
 #endif
@@ -32,22 +35,25 @@ extern "C" void koncpc_menu_action(int action);
 // validateMenuItem: can compute the live checkmark from the same bridge fns.
 enum BridgeKind {
   BK_ABOUT = 1,
-  BK_SETTINGS,   // payload = OptionsTab int
+  BK_SETTINGS,  // payload = OptionsTab int
   BK_PALETTE,
-  BK_FILEDLG,    // payload = FileDialogAction int
-  BK_WINDOW,     // payload = index into koncpc_window_menu_items()
-  BK_SCALE,      // payload = scale index
-  BK_RENDERER,   // payload = video_plugin index
+  BK_FILEDLG,   // payload = FileDialogAction int
+  BK_WINDOW,    // payload = index into koncpc_window_menu_items()
+  BK_SCALE,     // payload = scale index
+  BK_RENDERER,  // payload = video_plugin index
 };
-static inline NSInteger pack_bridge_tag(BridgeKind kind, int payload) {
+[[maybe_unused]] static inline NSInteger pack_bridge_tag(BridgeKind kind, int payload) {
   return (static_cast<NSInteger>(kind) << 24) | (payload & 0x00FFFFFF);
 }
-static inline BridgeKind bridge_kind(NSInteger tag) {
+[[maybe_unused]] static inline BridgeKind bridge_kind(NSInteger tag) {
   return static_cast<BridgeKind>((tag >> 24) & 0xFF);
 }
-static inline int bridge_payload(NSInteger tag) {
-  return static_cast<int>(tag & 0x00FFFFFF);
-}
+[[maybe_unused]] static inline int bridge_payload(NSInteger tag) { return static_cast<int>(tag & 0x00FFFFFF); }
+
+// Marks the items add_action_item built, so validateMenuItem: retitles only
+// those. AppKit's own Quit item is retargeted to menuAction:/KONCPC_EXIT too
+// (wire_app_menu) and must keep its "Quit konCePCja" title and Cmd+Q.
+static NSString* const kKoncpcActionItem = @"koncpc.action-item";
 
 @interface KoncepcjaMenuTarget : NSObject
 @end
@@ -59,7 +65,10 @@ static inline int bridge_payload(NSInteger tag) {
 }
 
 // Bridge items: route to the single-source entry points in menu_bridge.h.
+// They are the modern UI's (imgui_ui.cpp), so a build without it adds no
+// bridge items (see add_bridge_item) and this never fires.
 - (void)bridgeAction:(id)sender {
+#ifdef KONCPC_MODERN_UI
   NSInteger tag = [sender tag];
   int payload = bridge_payload(tag);
   switch (bridge_kind(tag)) {
@@ -88,6 +97,9 @@ static inline int bridge_payload(NSInteger tag) {
       koncpc_set_renderer(payload);
       break;
   }
+#else
+  (void)sender;
+#endif
 }
 
 // Queried by AppKit each time the menu opens, so toggle items show a live
@@ -96,11 +108,20 @@ static inline int bridge_payload(NSInteger tag) {
   SEL act = [item action];
   if (act == @selector(menuAction:)) {
     const MenuAction* entry = koncpc_find_action(static_cast<KONCPC_KEYS>([item tag]));
+    // Re-derive the shortcut text as the menu opens, so it tracks the live
+    // binding (a keymap change, or a menu built before the mapper existed).
+    if (entry != nullptr && [item representedObject] == kKoncpcActionItem) {
+      NSString* title =
+          [NSString stringWithUTF8String:koncpc_action_menu_title(entry->action).c_str()];
+      if (![[item title] isEqualToString:title]) [item setTitle:title];
+    }
     if (entry != nullptr && entry->toggle) {
       [item setState:koncpc_action_is_active(entry->action) ? NSControlStateValueOn
                                                             : NSControlStateValueOff];
     }
-  } else if (act == @selector(bridgeAction:)) {
+  }
+#ifdef KONCPC_MODERN_UI
+  else if (act == @selector(bridgeAction:)) {
     NSInteger tag = [item tag];
     int payload = bridge_payload(tag);
     bool on = false;
@@ -122,6 +143,29 @@ static inline int bridge_payload(NSInteger tag) {
     }
     [item setState:on ? NSControlStateValueOn : NSControlStateValueOff];
   }
+#endif
+  // A --connect frontend builds no machine: greyed out is everything but the
+  // host's own actions and About (connect_mode.h).
+  if (koncpc_connect_mode()) {
+    if (act == @selector(menuAction:)) {
+      return koncpc_action_available(static_cast<int>([item tag])) ? YES : NO;
+    }
+#ifdef KONCPC_MODERN_UI
+    if (act == @selector(bridgeAction:)) {
+      if (bridge_kind([item tag]) == BK_WINDOW) {
+        // The DevTools windows that read the core over the wire: the shared
+        // list, as the in-window Window menu has it (beads-3sp.6).
+        const auto& items = koncpc_window_menu_items();
+        int const payload = bridge_payload([item tag]);
+        return payload >= 0 && payload < static_cast<int>(items.size()) &&
+                       koncpc_debug_window_available(items[payload].key)
+                   ? YES
+                   : NO;
+      }
+      return bridge_kind([item tag]) == BK_ABOUT ? YES : NO;
+    }
+#endif
+  }
   return YES;
 }
 @end
@@ -129,25 +173,29 @@ static inline int bridge_payload(NSInteger tag) {
 // Add a KONCPC_* command item to a submenu, label/placement/shortcut all from
 // the action registry.  Shortcut is shown as TEXT only (no keyEquivalent):
 // SDL owns every key, so an AppKit accelerator here would double-fire.
-static void add_action_item(NSMenu* submenu, KoncepcjaMenuTarget* target,
-                            const MenuAction* entry) {
-  NSString* itemTitle = [NSString stringWithUTF8String:entry->title];
-  std::string sc = koncpc_action_shortcut(entry->action);
-  if (!sc.empty()) {
-    itemTitle = [itemTitle stringByAppendingFormat:@"  (%s)", sc.c_str()];
-  }
+static void add_action_item(NSMenu* submenu, KoncepcjaMenuTarget* target, const MenuAction* entry) {
+  NSString* itemTitle =
+      [NSString stringWithUTF8String:koncpc_action_menu_title(entry->action).c_str()];
   NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:itemTitle
                                                 action:@selector(menuAction:)
                                          keyEquivalent:@""];
   [item setTarget:target];
   [item setTag:static_cast<NSInteger>(entry->action)];
+  [item setRepresentedObject:kKoncpcActionItem];
   [submenu addItem:item];
 }
 
-// Add a bridge item (non-KONCPC).  No keyEquivalent — bridge items carry no
-// SDL shortcut.
-static NSMenuItem* add_bridge_item(NSMenu* submenu, KoncepcjaMenuTarget* target,
-                                   NSString* title, BridgeKind kind, int payload) {
+// Add a bridge item (non-KONCPC).  A host chord (host_chords.h) is shown as
+// TEXT, like the F-keys above, never as a keyEquivalent: SDL owns every key
+// and dispatches the chord itself; an AppKit accelerator on the same key
+// fired the action twice (the F9 double-fire, f85a8b69).
+static NSMenuItem* add_bridge_item(NSMenu* submenu, KoncepcjaMenuTarget* target, NSString* title,
+                                   BridgeKind kind, int payload,
+                                   HostChord chord = HostChord::None) {
+#ifdef KONCPC_MODERN_UI
+  std::string const text =
+      koncpc_menu_title_with_shortcut([title UTF8String], host_chord_label(chord));
+  title = [NSString stringWithUTF8String:text.c_str()];
   NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:title
                                                 action:@selector(bridgeAction:)
                                          keyEquivalent:@""];
@@ -155,19 +203,24 @@ static NSMenuItem* add_bridge_item(NSMenu* submenu, KoncepcjaMenuTarget* target,
   [item setTag:pack_bridge_tag(kind, payload)];
   [submenu addItem:item];
   return item;
+#else
+  // Every bridge entry point belongs to the modern UI: without it the item
+  // would do nothing, so it is not shown.
+  (void)submenu, (void)target, (void)title, (void)kind, (void)payload, (void)chord;
+  return nil;
+#endif
 }
 
 // Append every registry action whose MenuGroup matches `group` to `submenu`,
 // so labels + placement come from menu_actions.cpp.
-static void add_group_actions(NSMenu* submenu, KoncepcjaMenuTarget* target,
-                              MenuGroup group) {
+static void add_group_actions(NSMenu* submenu, KoncepcjaMenuTarget* target, MenuGroup group) {
   for (const MenuAction& entry : koncpc_menu_actions()) {
     if (entry.group != group) continue;
     add_action_item(submenu, target, &entry);
   }
 }
 
-static NSMenu* make_submenu(NSMenu* mainMenu, NSString* title) {
+[[maybe_unused]] static NSMenu* make_submenu(NSMenu* mainMenu, NSString* title) {
   NSMenuItem* menuItem = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
   NSMenu* submenu = [[NSMenu alloc] initWithTitle:title];
   [menuItem setSubmenu:submenu];
@@ -201,18 +254,23 @@ static NSMenu* insert_submenu(NSMenu* mainMenu, NSString* title, NSInteger idx) 
 // Leaves their Cmd+, / Cmd+Q accelerators intact (host keys SDL doesn't own).
 static void wire_app_menu(NSMenu* appMenu, KoncepcjaMenuTarget* target) {
   if (!appMenu) return;
-  int settings_tab = koncpc_settings_tab_items().front().tab;
   for (NSMenuItem* it in [appMenu itemArray]) {
     NSString* t = [it title];
+#ifdef KONCPC_MODERN_UI
     if ([t hasPrefix:@"About"]) {
       [it setTarget:target];
       [it setAction:@selector(bridgeAction:)];
       [it setTag:pack_bridge_tag(BK_ABOUT, 0)];
-    } else if ([t hasPrefix:@"Settings"] || [t hasPrefix:@"Preferences"]) {
+      continue;
+    }
+    if ([t hasPrefix:@"Settings"] || [t hasPrefix:@"Preferences"]) {
       [it setTarget:target];
       [it setAction:@selector(bridgeAction:)];
-      [it setTag:pack_bridge_tag(BK_SETTINGS, settings_tab)];
-    } else if ([t hasPrefix:@"Quit"]) {
+      [it setTag:pack_bridge_tag(BK_SETTINGS, koncpc_settings_tab_items().front().tab)];
+      continue;
+    }
+#endif
+    if ([t hasPrefix:@"Quit"]) {
       // Route Quit through KONCPC_EXIT so the unsaved-disk guard runs (F13).
       [it setTarget:target];
       [it setAction:@selector(menuAction:)];
@@ -232,8 +290,7 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
   // ── App menu ── re-target AppKit's existing application menu (item 0) for
   // About / Settings / Quit instead of adding a parallel "konCePCja" menu
   // (which produced a duplicate app menu + wrong placement).
-  NSMenu* appMenu =
-      ([mainMenu numberOfItems] > 0) ? [[mainMenu itemAtIndex:0] submenu] : nil;
+  NSMenu* appMenu = ([mainMenu numberOfItems] > 0) ? [[mainMenu itemAtIndex:0] submenu] : nil;
   wire_app_menu(appMenu, target);
 
   // Insert our custom menus BEFORE the system "Window" menu so it stays last
@@ -252,14 +309,14 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
   // ── Machine ── 7 Settings deep-links + Reset.
   {
     NSMenu* m = insert_submenu(mainMenu, @"Machine", insertIdx++);
+#ifdef KONCPC_MODERN_UI
     for (const SettingsTabItem& it : koncpc_settings_tab_items()) {
       if (it.separator_before) [m addItem:[NSMenuItem separatorItem]];
-      add_bridge_item(m, target, [NSString stringWithUTF8String:it.label],
-                      BK_SETTINGS, it.tab);
+      add_bridge_item(m, target, [NSString stringWithUTF8String:it.label], BK_SETTINGS, it.tab);
     }
     [m addItem:[NSMenuItem separatorItem]];
-    if (const MenuAction* e = koncpc_find_action(KONCPC_RESET))
-      add_action_item(m, target, e);
+#endif
+    if (const MenuAction* e = koncpc_find_action(KONCPC_RESET)) add_action_item(m, target, e);
   }
 
   // ── Edit ──
@@ -272,7 +329,7 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
   {
     NSMenu* m = insert_submenu(mainMenu, @"Media", insertIdx++);
     add_bridge_item(m, target, @"Load Disk A...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::LoadDiskA));
+                    static_cast<int>(FileDialogAction::LoadDiskA), HostChord::OpenDisk);
     add_bridge_item(m, target, @"Load Disk B...", BK_FILEDLG,
                     static_cast<int>(FileDialogAction::LoadDiskB));
     add_bridge_item(m, target, @"Save Disk A...", BK_FILEDLG,
@@ -282,8 +339,7 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
     [m addItem:[NSMenuItem separatorItem]];
     add_bridge_item(m, target, @"Load Tape...", BK_FILEDLG,
                     static_cast<int>(FileDialogAction::LoadTape));
-    if (const MenuAction* e = koncpc_find_action(KONCPC_TAPEPLAY))
-      add_action_item(m, target, e);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_TAPEPLAY)) add_action_item(m, target, e);
     [m addItem:[NSMenuItem separatorItem]];
     add_bridge_item(m, target, @"Load Cartridge...", BK_FILEDLG,
                     static_cast<int>(FileDialogAction::LoadCartridge));
@@ -291,23 +347,20 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
     add_bridge_item(m, target, @"Load Snapshot...", BK_FILEDLG,
                     static_cast<int>(FileDialogAction::LoadSnapshot));
     add_bridge_item(m, target, @"Save Snapshot...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::SaveSnapshot));
-    if (const MenuAction* e = koncpc_find_action(KONCPC_SNAPSHOT))
-      add_action_item(m, target, e);
-    if (const MenuAction* e = koncpc_find_action(KONCPC_LD_SNAP))
-      add_action_item(m, target, e);
+                    static_cast<int>(FileDialogAction::SaveSnapshot), HostChord::SaveSnapshot);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_SNAPSHOT)) add_action_item(m, target, e);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_LD_SNAP)) add_action_item(m, target, e);
     [m addItem:[NSMenuItem separatorItem]];
-    if (const MenuAction* e = koncpc_find_action(KONCPC_NEXTDISKA))
-      add_action_item(m, target, e);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_NEXTDISKA)) add_action_item(m, target, e);
     // Open Recent (MRU) is in-window-only; intentionally skipped natively.
   }
 
   // ── View ── Fullscreen, Scale, Renderer, Screenshot, Show FPS.
   {
     NSMenu* m = insert_submenu(mainMenu, @"View", insertIdx++);
-    if (const MenuAction* e = koncpc_find_action(KONCPC_FULLSCRN))
-      add_action_item(m, target, e);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_FULLSCRN)) add_action_item(m, target, e);
 
+#ifdef KONCPC_MODERN_UI
     // Scale ▸
     NSMenuItem* scaleItem = [[NSMenuItem alloc] initWithTitle:@"Scale"
                                                        action:nil
@@ -316,8 +369,7 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
     {
       const auto& labels = koncpc_scale_labels();
       for (int i = 0; i < static_cast<int>(labels.size()); i++) {
-        add_bridge_item(scaleMenu, target,
-                        [NSString stringWithUTF8String:labels[i]], BK_SCALE, i);
+        add_bridge_item(scaleMenu, target, [NSString stringWithUTF8String:labels[i]], BK_SCALE, i);
       }
     }
     [scaleItem setSubmenu:scaleMenu];
@@ -334,27 +386,24 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
         if (koncpc_renderer_hidden(i)) continue;
         const char* group = koncpc_renderer_group(i);
         if (!prev_group || strcmp(prev_group, group) != 0) {
-          NSMenuItem* hdr = [[NSMenuItem alloc]
-              initWithTitle:[NSString stringWithUTF8String:group]
-                     action:nil
-              keyEquivalent:@""];
+          NSMenuItem* hdr = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:group]
+                                                       action:nil
+                                                keyEquivalent:@""];
           [hdr setEnabled:NO];
           [rendMenu addItem:hdr];
           prev_group = group;
         }
-        add_bridge_item(rendMenu, target,
-                        [NSString stringWithUTF8String:koncpc_renderer_name(i)],
+        add_bridge_item(rendMenu, target, [NSString stringWithUTF8String:koncpc_renderer_name(i)],
                         BK_RENDERER, i);
       }
     }
     [rendItem setSubmenu:rendMenu];
     [m addItem:rendItem];
+#endif
 
     [m addItem:[NSMenuItem separatorItem]];
-    if (const MenuAction* e = koncpc_find_action(KONCPC_SCRNSHOT))
-      add_action_item(m, target, e);
-    if (const MenuAction* e = koncpc_find_action(KONCPC_FPS))
-      add_action_item(m, target, e);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_SCRNSHOT)) add_action_item(m, target, e);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_FPS)) add_action_item(m, target, e);
   }
 
   // ── Input ── Joystick, Light Gun (all MenuGroup::Input).
@@ -368,13 +417,10 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
   // an action tagged Tools has to be listed here to appear at all.
   {
     NSMenu* m = insert_submenu(mainMenu, @"Tools", insertIdx++);
-    if (const MenuAction* e = koncpc_find_action(KONCPC_DEVTOOLS))
-      add_action_item(m, target, e);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_DEVTOOLS)) add_action_item(m, target, e);
     add_bridge_item(m, target, @"Command Palette", BK_PALETTE, 0);
-    if (const MenuAction* e = koncpc_find_action(KONCPC_MF2STOP))
-      add_action_item(m, target, e);
-    if (const MenuAction* e = koncpc_find_action(KONCPC_SPEED))
-      add_action_item(m, target, e);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_MF2STOP)) add_action_item(m, target, e);
+    if (const MenuAction* e = koncpc_find_action(KONCPC_SPEED)) add_action_item(m, target, e);
     [m addItem:[NSMenuItem separatorItem]];
     NSMenuItem* diagItem = [[NSMenuItem alloc] initWithTitle:@"Diagnostics"
                                                       action:nil
@@ -390,18 +436,38 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
   // append our 3 specials + 17 devtools windows (single-sourced list) after a
   // separator, rather than adding a second "Window" menu.
   {
+#ifdef KONCPC_MODERN_UI
     NSMenu* m = find_top_menu(mainMenu, @"Window");
     if (!m) m = make_submenu(mainMenu, @"Window");  // fallback if none yet
     [m addItem:[NSMenuItem separatorItem]];
     const auto& items = koncpc_window_menu_items();
     for (int i = 0; i < static_cast<int>(items.size()); i++) {
-      if (items[i].separator_before && i != 0)
-        [m addItem:[NSMenuItem separatorItem]];
-      add_bridge_item(m, target,
-                      [NSString stringWithUTF8String:items[i].label], BK_WINDOW,
-                      i);
+      if (items[i].separator_before && i != 0) [m addItem:[NSMenuItem separatorItem]];
+      add_bridge_item(m, target, [NSString stringWithUTF8String:items[i].label], BK_WINDOW, i);
     }
+#endif
   }
+
+#ifndef KONCPC_MODERN_UI
+  // The bridge items left out above leave doubled, leading or trailing
+  // separators in the menus they shared (Media).
+  for (NSMenuItem* top in [mainMenu itemArray]) {
+    NSMenu* sub = [top submenu];
+    if (!sub) continue;
+    bool prev_sep = true;  // a leading separator counts as doubled
+    for (NSInteger i = 0; i < [sub numberOfItems];) {
+      bool const sep = [[sub itemAtIndex:i] isSeparatorItem];
+      if (sep && prev_sep) {
+        [sub removeItemAtIndex:i];
+        continue;
+      }
+      prev_sep = sep;
+      i++;
+    }
+    NSInteger const last = [sub numberOfItems] - 1;
+    if (last >= 0 && [[sub itemAtIndex:last] isSeparatorItem]) [sub removeItemAtIndex:last];
+  }
+#endif
 }
 
 extern "C" __attribute__((visibility("default"))) void SDL_CocoaAddMenuItems(NSMenu* mainMenu) {
@@ -419,20 +485,17 @@ extern "C" __attribute__((visibility("default"))) void SDL_CocoaAddMenuItems(NSM
 // NSMenuDidEndTracking; a depth counter handles nested submenus.
 void koncpc_render_tracking_tick();  // defined in kon_cpc_ja.cpp
 
-static int g_menu_track_depth = 0;             // nested begin/end (submenus)
+static int g_menu_track_depth = 0;              // nested begin/end (submenus)
 static CFRunLoopTimerRef g_track_timer = NULL;  // live only during tracking
 
-static void koncpc_track_timer_cb(CFRunLoopTimerRef, void*) {
-  koncpc_render_tracking_tick();
-}
+static void koncpc_track_timer_cb(CFRunLoopTimerRef, void*) { koncpc_render_tracking_tick(); }
 
 static void koncpc_menu_track_begin() {
   if (g_menu_track_depth++ != 0) return;  // already inside a tracking session
   if (g_track_timer) return;
   // ~60 Hz tick; the ring present is cheap and idempotent if no new frame.
-  g_track_timer = CFRunLoopTimerCreate(
-      kCFAllocatorDefault, CFAbsoluteTimeGetCurrent(), 1.0 / 60.0, 0, 0,
-      koncpc_track_timer_cb, NULL);
+  g_track_timer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent(), 1.0 / 60.0,
+                                       0, 0, koncpc_track_timer_cb, NULL);
   if (g_track_timer) {
     CFRunLoopAddTimer(CFRunLoopGetCurrent(), g_track_timer,
                       (__bridge CFStringRef)NSEventTrackingRunLoopMode);
@@ -460,17 +523,26 @@ static void koncpc_register_menu_tracking_observers() {
     [nc addObserverForName:NSMenuDidBeginTrackingNotification
                     object:nil
                      queue:nil
-                usingBlock:^(NSNotification*) { koncpc_menu_track_begin(); }];
+                usingBlock:^(NSNotification*) {
+                  koncpc_menu_track_begin();
+                }];
     [nc addObserverForName:NSMenuDidEndTrackingNotification
                     object:nil
                      queue:nil
-                usingBlock:^(NSNotification*) { koncpc_menu_track_end(); }];
+                usingBlock:^(NSNotification*) {
+                  koncpc_menu_track_end();
+                }];
   });
 }
 
 void koncpc_setup_macos_menu() {
   @autoreleasepool {
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    // A test window (KONCPC_TEST_WINDOW) is an accessory app: no Dock icon,
+    // never the active app, so it can't take the keyboard from the person
+    // sharing the desktop.
+    [NSApp setActivationPolicy:koncpc_test_window_active()
+                                   ? NSApplicationActivationPolicyAccessory
+                                   : NSApplicationActivationPolicyRegular];
     [NSApp finishLaunching];
     koncpc_install_emulator_menu([NSApp mainMenu]);
     koncpc_register_menu_tracking_observers();
@@ -501,6 +573,7 @@ void koncpc_enable_app_nap() {
 }
 
 void koncpc_activate_app() {
+  if (koncpc_test_window_active()) return;  // never steal focus in tests
   // Must dispatch to main thread for NSApp activation
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
@@ -517,6 +590,7 @@ void koncpc_activate_app() {
 // reproduces every time the user goes Menu → Media → Load Disk A.
 extern SDL_Window* mainSDLWindow;
 void koncpc_restore_keyboard_focus() {
+  if (koncpc_test_window_active()) return;  // never steal focus in tests
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
       if (!mainSDLWindow) return;
@@ -533,6 +607,13 @@ void koncpc_restore_keyboard_focus() {
 }
 
 extern SDL_Window* mainSDLWindow;
+
+void koncpc_set_window_click_through(SDL_Window* window) {
+  if (!window) return;
+  NSWindow* nswin = (__bridge NSWindow*)SDL_GetPointerProperty(
+      SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+  [nswin setIgnoresMouseEvents:YES];
+}
 
 #ifdef KONCPC_MODERN_UI
 static NSWindow* nswindow_from_viewport(ImGuiViewport* vp) {

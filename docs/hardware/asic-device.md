@@ -96,7 +96,7 @@ Register map (`asic_register_page_write`, offsets within the page):
 
 | Range | Contents |
 |---|---|
-| `&4000-&4FFF` | 16 sprites × 16×16 pixels, 4-bit palette index (0 = transparent) |
+| `&4000-&4FFF` | 16 sprites × 16×16 pixels, 4-bit palette index (0 = transparent); a read gives the 4 bits with the upper nibble 0, whatever was written (GX4000, `test/hw/carts/sprram_readback`) |
 | `&6000-&607F` | sprite attributes, 8 bytes each: X (**10-bit**, 0-1023 / -256..+767 signed), Y (9-bit), magnification (×0/1/2/4 per axis) — cpctech cpcplus |
 | `&6400-&643F` | palette: 32 entries × 2 bytes, 12-bit RGB (`RRRR_BBBB`, `0000_GGGG`) |
 | `&6800` | programmable raster interrupt scanline |

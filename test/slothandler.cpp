@@ -290,3 +290,22 @@ TEST(SlotHandlerTest, serializeUnnamedDiskFormatReturnsEmptyString) {
 
   ASSERT_EQ("", result);
 }
+
+// The PicoGX names its save file after the zip member file_load() took, so
+// both must count the same members: a zip with a.cpr and b.xpr has two.
+TEST(SlotHandlerTest, slotArchiveEntryCountsEveryCartridgeMember) {
+  t_slot slot{DRIVE::CARTRIDGE, "test/cartridge/cpr_and_xpr.zip", 0};
+  EXPECT_EQ("a.cpr", slot_archive_entry(slot));
+  slot.zip_index = 1;
+  EXPECT_EQ("b.xpr", slot_archive_entry(slot));
+  EXPECT_EQ("only.xpr",
+            slot_archive_entry(
+                t_slot{DRIVE::CARTRIDGE, "test/cartridge/xpr_only.zip", 0}));
+  EXPECT_EQ("testplus.cpr",
+            slot_archive_entry(
+                t_slot{DRIVE::CARTRIDGE, "test/cartridge/testplus.zip", 0}));
+  EXPECT_EQ("", slot_archive_entry(
+                    t_slot{DRIVE::CARTRIDGE, "test/cartridge/dummy.cpr", 0}));
+  EXPECT_EQ("", slot_archive_entry(
+                    t_slot{DRIVE::DSK_A, "test/cartridge/xpr_only.zip", 0}));
+}

@@ -16,7 +16,7 @@ namespace zip {
 // the CLI/drag-drop loader (slotshandler.cpp) and the IPC `load` command
 // (koncepcja_ipc_server.cpp) so the two dispatch paths can't drift apart.
 inline constexpr const char* kAllSupportedZipMediaExtensions =
-    ".dsk.sna.cdt.voc.cpr.ipf.raw.scp.hfe.a2r";
+    ".dsk.sna.cdt.voc.cpr.xpr.ipf.raw.scp.hfe.a2r";
 
 typedef struct {
   std::string filename;    // the .zip on disk

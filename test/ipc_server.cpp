@@ -10,23 +10,46 @@
 #include <unistd.h>
 #endif
 
+#include <png.h>
+#include <zlib.h>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "asm_source.h"
 #include "autotype.h"
 #include "cpc_key_tables.h"
+#include "devtools_ui.h"
+#include "emu_frame.h"
+#include "errors.h"
+#include "host_state.h"
+#include "host_surface.h"
 #include "imgui_state.h"
+#include "imgui_ui_host.h"
+#include "ipc_mru.h"
+#include "iui_host.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
+#include "net_socket.h"
+#include "serial_interface.h"
+#include "silicon_disc.h"
+#include "stuck_z80_thread.h"
+#include "subcycle/machine.h"
+#include "subcycle_bridge.h"
 #include "symfile.h"
+#include "test_bridge_rom.h"
 #include "video_host.h"
 #include "z80_view.h"
 
@@ -34,7 +57,7 @@ extern t_z80regs z80;
 extern t_CPC CPC;
 extern t_GateArray GateArray;
 extern t_CRTC CRTC;
-extern SDL_Surface* back_surface;
+extern HostSurface* back_surface;
 extern byte* membank_read[4];
 extern byte* membank_write[4];
 extern video_plugin* vid_plugin;
@@ -173,15 +196,27 @@ class IpcServerTest : public testing::Test {
     z80_clear_breakpoints();
     z80_clear_watchpoints();
     g_symfile.clear();
+    // imgui_state is a process-wide global; a suite that leaves the Settings
+    // dialog flagged open turns ipc_mru_apply_staged() into a no-op for every
+    // test after it — that is how the coverage job's suite order broke the
+    // Recent-list tests. Start from the state these tests actually assume.
+    imgui_state.show_options = false;
     for (int i = 0; i < 4; i++) {
       std::memset(memory[i], 0, kBankSize);
       membank_read[i] = memory[i];
       membank_write[i] = memory[i];
     }
+    // The GUI build's UI host, as koncpc_main() installs it: these tests pin
+    // the GUI behaviour.  A test of a UI-less run overrides it again.
+    gui_override_.emplace(&gui_host_);
   }
+
+  void TearDown() override { gui_override_.reset(); }
 
   static KoncepcjaIpcServer server;
   static byte memory[4][kBankSize];
+  ImGuiUiHost gui_host_;
+  std::optional<UiHostOverride> gui_override_;
 };
 
 KoncepcjaIpcServer IpcServerTest::server;
@@ -405,6 +440,21 @@ TEST_F(IpcServerTest, RegSetUpdatesRegisters) {
   EXPECT_EQ(z80.PC.w.l, 0x1234);
 }
 
+// HALT is where the CPU is in an instruction, not a register: nothing carries
+// an edit of it to the machine, so `reg set HALT` used to answer OK and change
+// nothing (beads-gpx7). It is refused, and the view is left alone.
+TEST_F(IpcServerTest, RegSetHaltIsRefused) {
+  for (byte const held : {byte{0}, byte{1}}) {
+    z80.HALT = held;
+    for (const char* cmd : {"reg set HALT 1", "reg set halt 0"}) {
+      auto resp = send_command(cmd);
+      EXPECT_EQ(resp, "ERR 400 reg-read-only\n") << cmd;
+      EXPECT_EQ(z80.HALT, held) << cmd;
+    }
+  }
+  z80.HALT = 0;
+}
+
 TEST_F(IpcServerTest, RegGetReturnsValues) {
   z80.AF.b.h = 0x77;
   z80.PC.w.l = 0x3456;
@@ -443,6 +493,327 @@ TEST_F(IpcServerTest, DevtoolsOnOffUsesRequestedState) {
 
   EXPECT_OK(send_command("devtools on"));
   EXPECT_TRUE(imgui_state.show_devtools);
+}
+
+// Bare `devtools` opens and never closes (beads-oz0): an agent that sends it
+// twice must not end up with the window shut. Only F12 toggles.
+TEST_F(IpcServerTest, BareDevtoolsIsAnIdempotentOpen) {
+  imgui_state.show_devtools = false;
+  EXPECT_OK(send_command("devtools"));
+  EXPECT_TRUE(imgui_state.show_devtools);
+  EXPECT_OK(send_command("devtools"));
+  EXPECT_TRUE(imgui_state.show_devtools) << "a second bare devtools closed it";
+  imgui_state.show_devtools = false;
+}
+
+// beads-cv2.4: the IPC server reaches DevTools only through the UI host, so a
+// build without DevTools links and still answers.  This host records what the
+// server tells the debugger.
+class RecordingUiHost final : public IUiHost {
+ public:
+  void process_event(const SDL_Event& /*ev*/) override {}
+  bool wants_capture_keyboard() const override { return false; }
+  bool wants_capture_mouse() const override { return false; }
+  bool any_keyboard_ui_active() const override { return false; }
+  void toast(UiToastLevel /*level*/, const std::string& /*msg*/) override {}
+  int topbar_height() const override { return 0; }
+
+  bool has_debugger_ui() const override { return true; }
+  void debugger_memory_changed() override { ++memory_changed; }
+  void debugger_symbols_changed() override { ++symbols_changed; }
+
+  std::atomic<int> memory_changed{0};
+  std::atomic<int> symbols_changed{0};
+};
+
+// The disassembly cache is DevTools' own; mem write/fill used to clear it by
+// calling g_devtools_ui directly, which a UI-less build cannot link.
+TEST_F(IpcServerTest, MemWritesAndSymbolEditsReachTheDebuggerThroughTheHost) {
+  RecordingUiHost rec;
+  UiHostOverride const use(&rec);
+
+  EXPECT_OK(send_command("mem write 0x4000 C9"));
+  EXPECT_EQ(1, rec.memory_changed.load());
+  EXPECT_OK(send_command("mem fill 0x4000 4 00"));
+  EXPECT_EQ(2, rec.memory_changed.load());
+
+  EXPECT_OK(send_command("sym add 0x4000 screen"));
+  EXPECT_OK(send_command("sym del screen"));
+  EXPECT_EQ(2, rec.symbols_changed.load());
+  EXPECT_EQ(2, rec.memory_changed.load()) << "a symbol edit is not a write";
+}
+
+// No debugger UI (the null host of a UI-less build): 'devtools' says so instead
+// of answering OK for windows nobody will ever see.
+TEST_F(IpcServerTest, DevtoolsWithoutADebuggerUiAnswersNoUi) {
+  UiHostOverride const none(nullptr);
+  for (const char* cmd : {"devtools", "devtools on", "devtools off",
+                          "devtools show registers", "devtools hide bogus"}) {
+    EXPECT_EQ("ERR 503 no-ui\n", send_command(cmd)) << cmd;
+  }
+}
+
+// The GUI host keeps the old answers: a known window opens and closes, an
+// unknown one is a 404.
+TEST_F(IpcServerTest, DevtoolsShowAndHideReachTheWindowThroughTheHost) {
+  EXPECT_OK(send_command("devtools show registers"));
+  EXPECT_TRUE(g_devtools_ui.is_window_open("registers"));
+  EXPECT_OK(send_command("devtools hide registers"));
+  EXPECT_FALSE(g_devtools_ui.is_window_open("registers"));
+  EXPECT_EQ("ERR 404 unknown window\n",
+            send_command("devtools show no_such_window"));
+}
+
+// The assembler source is host data, not the DevTools editor's: every 'asm'
+// command works with no DevTools installed.
+TEST_F(IpcServerTest, AsmCommandsWorkWithoutDevTools) {
+  UiHostOverride const none(nullptr);
+
+  EXPECT_EQ("OK\n", send_command("asm text ld a,1"));
+  EXPECT_EQ("OK ld a,1\n", send_command("asm source"));
+  EXPECT_EQ("ld a,1", g_asm_source.text());
+
+  auto const path =
+      std::filesystem::temp_directory_path() / "koncepcja-ipc-asm-test.asm";
+  {
+    std::ofstream f(path);
+    f << "org &4000\nstart: ld a,&42\nret\n";
+  }
+  EXPECT_EQ("OK\n", send_command("asm load " + path.string()));
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+
+  auto resp = send_command("asm errors");
+  EXPECT_EQ("OK no-errors\n", resp);
+  resp = send_command("asm symbols");
+  EXPECT_NE(std::string::npos, resp.find("START=4000")) << resp;
+  resp = send_command("asm assemble");
+  EXPECT_EQ(0u, resp.find("OK bytes=3 start=4000")) << resp;
+  EXPECT_EQ(0x3E, memory[1][0]);
+  EXPECT_EQ(0x42, memory[1][1]);
+  EXPECT_EQ(0xC9, memory[1][2]);
+  g_asm_source.set("");
+}
+
+// --- The connection itself (beads-o3j0) ---
+//
+// What the server promises a client, pinned for its move onto net_socket:
+// one connection carries any number of lines, ';' chains commands on a line,
+// `disconnect` ends the connection, a client queued behind another is served
+// after it, a reply of any size arrives whole, the port probe moves past a
+// port somebody else holds, and stop() does not wait for an idle client.
+
+// A client of the server's own port, with deadlines on every wait.
+class IpcTestClient {
+ public:
+  explicit IpcTestClient(int port) : s_(net::connect_loopback(port, 2000)) {}
+  ~IpcTestClient() { net::close_socket(s_); }
+  IpcTestClient(const IpcTestClient&) = delete;
+  IpcTestClient& operator=(const IpcTestClient&) = delete;
+
+  bool connected() const { return s_ != net::kInvalidSocket; }
+
+  bool send(const std::string& text) {
+    auto const* p = reinterpret_cast<const std::uint8_t*>(text.data());
+    std::size_t left = text.size();
+    auto const deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (left > 0 && std::chrono::steady_clock::now() < deadline) {
+      net::IoResult const r = net::send_some(s_, p, left);
+      if (r.status == net::IoStatus::kOk) {
+        p += r.bytes;
+        left -= r.bytes;
+      } else if (r.status == net::IoStatus::kWouldBlock) {
+        net::wait_writable(s_, 50);
+      } else {
+        return false;
+      }
+    }
+    return left == 0;
+  }
+
+  void finish_sending() { net::shutdown_send(s_); }
+
+  // Reads until `lines` newlines have arrived, the peer closes, or the
+  // deadline passes. `closed` says whether the peer closed.
+  std::string read_lines(int lines, int timeout_ms, bool* closed = nullptr) {
+    std::string out;
+    if (closed) *closed = false;
+    auto const deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (std::count(out.begin(), out.end(), '\n') < lines &&
+           std::chrono::steady_clock::now() < deadline) {
+      if (!net::wait_readable(s_, 50)) continue;
+      std::uint8_t buf[4096];
+      net::IoResult const r = net::recv_some(s_, buf, sizeof(buf));
+      if (r.status == net::IoStatus::kOk) {
+        out.append(reinterpret_cast<const char*>(buf), r.bytes);
+      } else if (r.status != net::IoStatus::kWouldBlock) {
+        if (closed) *closed = true;
+        break;
+      }
+    }
+    return out;
+  }
+
+ private:
+  net::Socket s_;
+};
+
+TEST_F(IpcServerTest, OneConnectionCarriesLinesAndChainsUntilDisconnect) {
+  IpcTestClient client(server.port());
+  ASSERT_TRUE(client.connected());
+  // A chained line, a CRLF line and a line split across two sends.
+  ASSERT_TRUE(client.send("ping; ping\r\npi"));
+  ASSERT_TRUE(client.send("ng\n"));
+  EXPECT_EQ("OK pong\nOK pong\nOK pong\n", client.read_lines(3, 5000));
+  // `disconnect` ends the connection; what follows it is never run.
+  ASSERT_TRUE(client.send("ping; disconnect; ping\nping\n"));
+  bool closed = false;
+  EXPECT_EQ("OK pong\n", client.read_lines(3, 5000, &closed));
+  EXPECT_TRUE(closed) << "the server must close the connection on disconnect";
+}
+
+TEST_F(IpcServerTest, ATrailingCommandWithoutNewlineRunsWhenTheClientCloses) {
+  // `echo -n ping | nc`: the line never ends, the client just stops sending.
+  IpcTestClient client(server.port());
+  ASSERT_TRUE(client.connected());
+  ASSERT_TRUE(client.send("ping;ping"));
+  client.finish_sending();
+  bool closed = false;
+  EXPECT_EQ("OK pong\nOK pong\n", client.read_lines(3, 5000, &closed));
+  EXPECT_TRUE(closed);
+}
+
+TEST_F(IpcServerTest, AClientWaitingBehindAnotherIsServedAfterIt) {
+  IpcTestClient first(server.port());
+  ASSERT_TRUE(first.connected());
+  ASSERT_TRUE(first.send("ping\n"));
+  ASSERT_EQ("OK pong\n", first.read_lines(1, 5000));  // first is being served
+  IpcTestClient second(server.port());
+  ASSERT_TRUE(second.connected());
+  ASSERT_TRUE(second.send("ping\n"));
+  ASSERT_TRUE(first.send("disconnect\n"));
+  EXPECT_EQ("OK pong\n", second.read_lines(1, 5000));
+}
+
+TEST_F(IpcServerTest, AReplyLargerThanTheSocketBuffersArrivesWhole) {
+  IpcTestClient client(server.port());
+  ASSERT_TRUE(client.connected());
+  // 2 MB of hex: more than any platform's loopback buffers hold (macOS
+  // swallows a 64 KiB read's 128 KB whole). Addresses wrap at 64 KiB.
+  ASSERT_TRUE(client.send("mem read 0 1048576\n"));
+  // Read nothing for a while: the server's send buffer fills and the reply
+  // has to be sent in pieces as the reader drains it.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  std::string const reply = client.read_lines(1, 10000);
+  ASSERT_EQ(std::string("OK ").size() + (1048576 * 2) + 1, reply.size());
+  EXPECT_EQ(0u, reply.find("OK 0000"));
+  EXPECT_EQ('\n', reply.back());
+  ASSERT_TRUE(client.send("ping\n"));
+  EXPECT_EQ("OK pong\n", client.read_lines(1, 5000))
+      << "the connection must still be usable after a large reply";
+}
+
+// Not the fixture: these start and stop servers of their own, while the
+// fixture's server is down.
+class IpcServerLifecycle : public testing::Test {
+ protected:
+  void SetUp() override { ASSERT_TRUE(net::startup()); }
+  void TearDown() override { net::cleanup(); }
+
+  static int wait_for_port(const KoncepcjaIpcServer& s) {
+    for (int i = 0; i < 200 && s.port() <= 0; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    return s.port();
+  }
+};
+
+TEST_F(IpcServerLifecycle, TheProbeMovesPastAPortSomebodyElseHolds) {
+  // Hold the lowest free port of the server's range (6543..6552), so the
+  // server has to probe past it.
+  net::Socket held = net::kInvalidSocket;
+  int held_port = 0;
+  for (int p = 6543; p < 6552 && held == net::kInvalidSocket; p++) {
+    held = net::listen_loopback(p, 1);
+    if (held != net::kInvalidSocket) held_port = p;
+  }
+  if (held == net::kInvalidSocket) {
+    GTEST_SKIP() << "6543..6551 are all taken on this machine";
+  }
+  KoncepcjaIpcServer server;
+  server.start();
+  int const port = wait_for_port(server);
+  EXPECT_GT(port, 0) << "the server never bound a port";
+  EXPECT_NE(held_port, port);
+  EXPECT_GE(port, 6543);
+  EXPECT_LE(port, 6552);
+  if (port > 0) {
+    IpcTestClient client(port);
+    ASSERT_TRUE(client.connected());
+    ASSERT_TRUE(client.send("ping\n"));
+    EXPECT_EQ("OK pong\n", client.read_lines(1, 5000));
+  }
+  server.stop();
+  net::close_socket(held);
+}
+
+TEST_F(IpcServerLifecycle, StopDoesNotWaitOutAnIdleClient) {
+  KoncepcjaIpcServer server;
+  server.start();
+  int const port = wait_for_port(server);
+  ASSERT_GT(port, 0);
+  IpcTestClient client(port);
+  ASSERT_TRUE(client.connected());
+  ASSERT_TRUE(client.send("ping\n"));
+  ASSERT_EQ("OK pong\n", client.read_lines(1, 5000));  // being served
+  // The client now says nothing. The server used to wait for its next line
+  // for up to 60 s without looking at its stop flag, so quitting the
+  // emulator with a debugger attached hung that long.
+  auto const t0 = std::chrono::steady_clock::now();
+  server.stop();
+  auto const took_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  EXPECT_LT(took_ms, 2000) << "stop() took " << took_ms
+                           << " ms with an idle client connected";
+}
+
+// A key tap's hold is counted in frames that BEGAN with the pressed matrix
+// (beads-cjej). The frame already running when the tap arms started with the
+// old snapshot, so it must not count: counting it released a hold=2 tap after
+// one scannable frame, or none when the release raced the publish.
+TEST(IpcFrameStep, TapHoldCountsOnlyFramesPublishedAfterThePress) {
+  KoncepcjaIpcServer s;
+  constexpr uint64_t kPressSerial = 41;  // the serial read after the press
+  s.arm_frame_step(2, kPressSerial);
+
+  // The in-flight frame (and any stale re-tick of it) ends: not counted.
+  EXPECT_FALSE(s.frame_step_tick(40));
+  EXPECT_FALSE(s.frame_step_tick(kPressSerial));
+  EXPECT_TRUE(s.frame_step_active.load());
+
+  // Two frames that began with the key live finish the hold, not one.
+  EXPECT_FALSE(s.frame_step_tick(kPressSerial + 1));
+  EXPECT_TRUE(s.frame_step_tick(kPressSerial + 2));
+}
+
+TEST(IpcFrameStep, PlainFrameStepCountsEveryFrame) {
+  KoncepcjaIpcServer s;
+  // A tap leaves a high serial behind; `step frame` must not inherit it.
+  s.arm_frame_step(1, 1000);
+  s.notify_frame_step_done();
+  s.arm_frame_step(3);
+  EXPECT_FALSE(s.frame_step_tick(1));
+  EXPECT_FALSE(s.frame_step_tick(2));
+  EXPECT_TRUE(s.frame_step_tick(3));
+}
+
+TEST(IpcFrameStep, IdleStepNeverFires) {
+  KoncepcjaIpcServer s;
+  EXPECT_FALSE(s.frame_step_tick(1));
+  EXPECT_FALSE(s.frame_step_tick(99));
 }
 
 // R52 in the crtc dump is the Gate Array's HSYNC line counter, the reference a
@@ -503,11 +874,125 @@ TEST_F(IpcServerTest, WaitMemHonorsMask) {
   EXPECT_OK(resp);
 }
 
-TEST_F(IpcServerTest, WaitVblCompletes) {
-  auto resp = send_command("wait vbl 1 100");
+// Stands in for the emulation loop the unit binary does not have: while the
+// machine runs it finishes a frame every millisecond, ticking the frame step
+// exactly as kon_cpc_ja.cpp does (pause, then notify).
+class FakeFrameLoop {
+ public:
+  explicit FakeFrameLoop(KoncepcjaIpcServer& s)
+      : thread_([this, &s] {
+          uint64_t serial = 0;
+          while (!quit_.load()) {
+            if (!CPC.paused) {
+              frames_.fetch_add(1);
+              if (s.frame_step_tick(++serial)) {
+                cpc_pause();
+                s.notify_frame_step_done();
+              }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+        }) {}
+  ~FakeFrameLoop() {
+    quit_.store(true);
+    thread_.join();
+  }
+  FakeFrameLoop(const FakeFrameLoop&) = delete;
+  FakeFrameLoop& operator=(const FakeFrameLoop&) = delete;
+  int frames() const { return frames_.load(); }
+
+ private:
+  std::atomic<bool> quit_{false};
+  std::atomic<int> frames_{0};
+  std::thread thread_;
+};
+
+// `wait vbl N` waits for N frames of emulation, then pauses. It used to sleep
+// N x 20ms of wall time instead, running however many frames the host fit in
+// (3-5x the count on an unpaced machine) (beads-71pg).
+TEST_F(IpcServerTest, WaitVblRunsExactlyNFrames) {
+  cpc_pause();
+  FakeFrameLoop loop(server);
+  auto resp = send_command("wait vbl 25 5000");
   EXPECT_OK(resp);
+  EXPECT_TRUE(CPC.paused) << "wait vbl ends paused";
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(25, loop.frames()) << "wait vbl 25 must run 25 frames";
+  EXPECT_FALSE(server.frame_step_active.load());
 }
 
+// No frames, no blanks: the deadline still answers ERR 408, the machine ends
+// paused, and the abandoned count cannot pause a later run.
+TEST_F(IpcServerTest, WaitVblWithoutFramesTimesOutPaused) {
+  cpc_pause();
+  auto const t0 = std::chrono::steady_clock::now();
+  // Ample wall time for two blanks (the old sleep answered OK after 40ms);
+  // none of it is emulated, so none of it counts.
+  auto resp = send_command("wait vbl 2 400");
+  EXPECT_EQ(0u, resp.rfind("ERR 408 timeout", 0)) << resp;
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(3));
+  EXPECT_TRUE(CPC.paused);
+  EXPECT_FALSE(server.frame_step_active.load());
+}
+
+// There is one frame-step counter, and a step armed by one actor (KCPC's
+// STEP frames, another connection's `step frame`) owns it until it ends. A
+// second starter is refused instead of replacing the count: the first step
+// then ended when the second did (beads-y3tm).
+TEST(IpcFrameStep, ASecondArmIsRefusedWhileAStepRuns) {
+  KoncepcjaIpcServer s;
+  uint64_t const first = s.arm_frame_step(5);
+  ASSERT_NE(0u, first);
+  EXPECT_EQ(0u, s.arm_frame_step(1)) << "the counter is taken";
+  EXPECT_EQ(5, s.frame_step_remaining.load());
+  EXPECT_TRUE(s.frame_step_running(first));
+  s.notify_frame_step_done();
+  EXPECT_FALSE(s.frame_step_running(first));
+  uint64_t const second = s.arm_frame_step(1);
+  EXPECT_NE(0u, second);
+  EXPECT_NE(first, second);
+  // Cancelling an ended step does not touch the one that runs now.
+  s.cancel_frame_step(first);
+  EXPECT_TRUE(s.frame_step_running(second));
+  s.cancel_frame_step(second);
+  EXPECT_FALSE(s.frame_step_active.load());
+}
+
+TEST_F(IpcServerTest, StepFrameAndWaitVblAreRefusedWhileAnotherStepRuns) {
+  cpc_pause();
+  FakeFrameLoop loop(server);
+  uint64_t const owner = server.arm_frame_step(1000);  // another actor's
+  ASSERT_NE(0u, owner);
+  auto resp = send_command("step frame 2");
+  EXPECT_EQ(0u, resp.rfind("ERR 409 frame-step-busy", 0)) << resp;
+  resp = send_command("wait vbl 2 500");
+  EXPECT_EQ(0u, resp.rfind("ERR 409 frame-step-busy", 0)) << resp;
+  // The owner's step is untouched: same count, still armed, nothing ran.
+  EXPECT_TRUE(server.frame_step_running(owner));
+  EXPECT_EQ(1000, server.frame_step_remaining.load());
+  EXPECT_TRUE(CPC.paused);
+  EXPECT_EQ(0, loop.frames());
+  server.cancel_frame_step(owner);
+}
+
+TEST_F(IpcServerTest, WaitVblRejectsANonPositiveCount) {
+  EXPECT_EQ(0u, send_command("wait vbl 0").rfind("ERR 400", 0));
+  EXPECT_EQ(0u, send_command("wait vbl -2 100").rfind("ERR 400", 0));
+}
+
+namespace {
+// Commits an execution breakpoint's stop the way the bridge does for a probe
+// hit: announced as a breakpoint at `pc`, and handed to the hit hook.
+bool commit_exec_stop(uint64_t epoch, uint64_t generation, word pc) {
+  CpcRunCause hit;
+  hit.reason = CpcStopReason::Breakpoint;
+  hit.has_pc = true;
+  hit.pc = pc;
+  hit.addr = pc;
+  return cpc_commit_breakpoint_stop(epoch, generation, hit, pc,
+                                    /*watchpoint=*/false);
+}
+}  // namespace
 TEST_F(IpcServerTest, StaleBreakpointStopCannotOvertakeResume) {
   uint16_t hit_pc = 0;
   bool watch = false;
@@ -523,14 +1008,12 @@ TEST_F(IpcServerTest, StaleBreakpointStopCannotOvertakeResume) {
   cpc_resume();
 
   uint64_t const generation = z80_breakpoint_generation();
-  EXPECT_FALSE(
-      cpc_commit_breakpoint_stop(stale_epoch, generation, 0x1234, false));
+  EXPECT_FALSE(commit_exec_stop(stale_epoch, generation, 0x1234));
   EXPECT_FALSE(CPC.paused);
   EXPECT_FALSE(server.consume_breakpoint_hit(hit_pc, watch));
 
   uint64_t const current_epoch = cpc_resume_epoch();
-  EXPECT_TRUE(
-      cpc_commit_breakpoint_stop(current_epoch, generation, 0x5678, false));
+  EXPECT_TRUE(commit_exec_stop(current_epoch, generation, 0x5678));
   EXPECT_TRUE(CPC.paused);
   EXPECT_TRUE(server.consume_breakpoint_hit(hit_pc, watch));
   EXPECT_EQ(hit_pc, 0x5678);
@@ -560,10 +1043,95 @@ TEST_F(IpcServerTest, RedundantResumeCannotDiscardAPendingStop) {
       << "a resume on an already-running machine must not advance the epoch";
 
   // The hit staged against the FIRST (and only real) epoch must still commit.
-  EXPECT_TRUE(cpc_commit_breakpoint_stop(epoch, generation, 0x1234, false));
+  EXPECT_TRUE(commit_exec_stop(epoch, generation, 0x1234));
   EXPECT_TRUE(CPC.paused);
   EXPECT_TRUE(server.consume_breakpoint_hit(hit_pc, watch));
   EXPECT_EQ(hit_pc, 0x1234);
+}
+
+TEST_F(IpcServerTest, ARunDropsTheHitOfTheStopItLeaves) {
+  // beads-1ew8: a breakpoint stopped the machine and nobody collected the
+  // hit; somebody then ran the machine. The latch survived the run, so the
+  // next `wait bp` answered OK for a stop that was over, on a machine that
+  // was running (`bp add; run; wait bp; bp del` then left it running).
+  uint16_t hit_pc = 0;
+  bool watch = false;
+  server.consume_breakpoint_hit(hit_pc, watch);
+
+  cpc_pause();
+  uint64_t const epoch = cpc_resume();
+  uint64_t const generation = z80_breakpoint_generation();
+  ASSERT_TRUE(commit_exec_stop(epoch, generation, 0x0038));
+  ASSERT_TRUE(CPC.paused);
+  EXPECT_TRUE(server.breakpoint_hit_pending());
+
+  cpc_resume();  // the run that leaves that stop behind
+  ASSERT_FALSE(CPC.paused);
+  EXPECT_FALSE(server.breakpoint_hit_pending());
+  EXPECT_EQ(0u, send_command("wait bp 50").rfind("ERR 408", 0));
+  EXPECT_FALSE(CPC.paused);
+  EXPECT_FALSE(server.consume_breakpoint_hit(hit_pc, watch));
+
+  // A stop under the new run is reported as before.
+  ASSERT_TRUE(commit_exec_stop(cpc_resume_epoch(), generation, 0x5678));
+  EXPECT_EQ("OK PC=5678 WATCH=0\n", send_command("wait bp 50"));
+  cpc_resume();
+}
+
+TEST_F(IpcServerTest, WaitBpSaysWhichKindOfNonExecHitStopped) {
+  // beads-llnn: an I/O breakpoint stop was answered as a watchpoint
+  // (WATCH=1 WP_ADDR=<port>). Each kind of hit has its own detail.
+  uint16_t hit_pc = 0;
+  bool watch = false;
+  server.consume_breakpoint_hit(hit_pc, watch);
+  auto commit_hit = [](byte io, word addr, byte value, byte old_value) {
+    z80.watchpoint_reached = 1;
+    z80.watchpoint_io = io;
+    z80.watchpoint_addr = addr;
+    z80.watchpoint_value = value;
+    z80.watchpoint_old = old_value;
+    CpcRunCause hit;
+    hit.reason = io ? CpcStopReason::IoBreakpoint : CpcStopReason::Watchpoint;
+    hit.addr = addr;
+    hit.access = io ? io : 2;
+    return cpc_commit_breakpoint_stop(cpc_resume(), z80_breakpoint_generation(),
+                                      hit, 0xB950, /*watchpoint=*/true);
+  };
+
+  ASSERT_TRUE(commit_hit(2, 0x7F89, 0x89, 0));
+  EXPECT_EQ("OK PC=B950 WATCH=0 IO=1 PORT=7F89 DIR=OUT VAL=89\n",
+            send_command("wait bp 50"));
+  ASSERT_TRUE(commit_hit(1, 0xF500, 0xFF, 0));
+  EXPECT_EQ("OK PC=B950 WATCH=0 IO=1 PORT=F500 DIR=IN\n",
+            send_command("wait bp 50"));
+  ASSERT_TRUE(commit_hit(0, 0x4000, 0x12, 0x34));
+  EXPECT_EQ("OK PC=B950 WATCH=1 WP_ADDR=4000 WP_VAL=12 WP_OLD=34\n",
+            send_command("wait bp 50"));
+  z80.watchpoint_reached = 0;
+  z80.watchpoint_io = 0;
+  cpc_resume();
+}
+
+TEST_F(IpcServerTest, ALeaseRestoreKeepsAnUncollectedHit) {
+  // The other side of beads-1ew8: a pause lease that borrows the stopped
+  // machine (another actor's `mem read`) and puts it back is not a run, and
+  // must not cost `wait bp` the hit.
+  uint16_t hit_pc = 0;
+  bool watch = false;
+  server.consume_breakpoint_hit(hit_pc, watch);
+
+  cpc_pause();
+  uint64_t const epoch = cpc_resume();
+  ASSERT_TRUE(commit_exec_stop(epoch, z80_breakpoint_generation(), 0x0038));
+  {
+    CpcPauseLease lease;
+    lease.restore_run_state();
+  }
+  ASSERT_TRUE(CPC.paused);
+  EXPECT_TRUE(server.breakpoint_hit_pending());
+  EXPECT_TRUE(server.consume_breakpoint_hit(hit_pc, watch));
+  EXPECT_EQ(hit_pc, 0x0038);
+  cpc_resume();
 }
 
 TEST_F(IpcServerTest, BreakpointMutationInvalidatesClassifiedStop) {
@@ -575,8 +1143,7 @@ TEST_F(IpcServerTest, BreakpointMutationInvalidatesClassifiedStop) {
   uint64_t const old_generation = z80_breakpoint_generation();
   z80_add_breakpoint(0x1234);
 
-  EXPECT_FALSE(
-      cpc_commit_breakpoint_stop(epoch, old_generation, 0x1234, false));
+  EXPECT_FALSE(commit_exec_stop(epoch, old_generation, 0x1234));
   EXPECT_FALSE(CPC.paused);
   EXPECT_FALSE(server.consume_breakpoint_hit(hit_pc, watch));
   z80_clear_breakpoints();
@@ -610,8 +1177,7 @@ TEST_F(IpcServerTest, ResumeCannotInterleaveWithExecutionEpochStamp) {
 
   resume_thread.join();
   EXPECT_TRUE(resume_finished.load(std::memory_order_acquire));
-  EXPECT_FALSE(cpc_commit_breakpoint_stop(stamped_epoch, stamped_generation,
-                                          0x1234, false));
+  EXPECT_FALSE(commit_exec_stop(stamped_epoch, stamped_generation, 0x1234));
 }
 
 TEST_F(IpcServerTest, BreakpointMutationCannotRaceStopCommit) {
@@ -725,7 +1291,9 @@ TEST_F(IpcServerTest, NestedPauseLeasesKeepResumeDeferred) {
     CpcPauseLease outer;
     {
       CpcPauseLease inner;
-      EXPECT_TRUE(inner.was_paused());
+      // The run state from before the outer lease, not "paused" because the
+      // outer lease paused it (beads-3o1.1; test/pause_lease_chain_test.cpp).
+      EXPECT_FALSE(inner.was_paused());
       EXPECT_EQ(cpc_resume(), epoch);
       EXPECT_TRUE(CPC.paused);
     }
@@ -749,6 +1317,204 @@ TEST_F(IpcServerTest, ResumeAppliedReportsLeaseDeferral) {
   EXPECT_TRUE(cpc_resume_applied());
 }
 
+// beads-csl7.5: the quiescence wait is bounded. A Z80 thread that never
+// leaves its frame (g_z80_idle stuck false) used to hang the lease holder --
+// the IPC thread or the UI -- forever. Now the wait gives up, the lease reports
+// not-idle, and the holder must leave the machine alone.
+//
+// The production bound is kCpcIdleTimeoutMs (5 s); these tests lower it so
+// they prove the cap without waiting it out, and put everything back after.
+namespace {
+using koncpc_test::StuckZ80Thread;
+
+long long ms_since(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - t)
+      .count();
+}
+}  // namespace
+
+TEST_F(IpcServerTest, PauseLeaseWaitGivesUpOnAStuckZ80Thread) {
+  cpc_resume();
+  {
+    StuckZ80Thread const stuck(100);
+    auto const started = std::chrono::steady_clock::now();
+    CpcPauseLease lease;
+    EXPECT_LT(ms_since(started), 1000);
+    EXPECT_TRUE(lease.active());
+    EXPECT_FALSE(lease.idle());
+    EXPECT_FALSE(lease.wait()) << "still stuck";
+    EXPECT_TRUE(CPC.paused) << "the lease must still hold the pause";
+    lease.restore_run_state();
+    EXPECT_FALSE(CPC.paused) << "the caller's run state was not restored";
+  }
+  CpcPauseLease lease;
+  EXPECT_TRUE(lease.idle());
+  lease.restore_run_state();
+}
+
+// After one timeout the next holder must not pay the full bound again (a
+// frozen UI on every click); once the thread is seen idle, the full bound is
+// back for the next stall.
+TEST_F(IpcServerTest, PauseLeaseFailsFastWhileTheZ80ThreadIsKnownStuck) {
+  cpc_resume();
+  StuckZ80Thread const stuck(600);
+
+  auto t = std::chrono::steady_clock::now();
+  {
+    CpcPauseLease const first;
+  }
+  EXPECT_GE(ms_since(t), 550) << "the first stall waits the full bound";
+
+  t = std::chrono::steady_clock::now();
+  {
+    CpcPauseLease const second;
+  }
+  EXPECT_LT(ms_since(t), 450)
+      << "a known-stuck thread still cost the full bound";
+
+  g_z80_idle.store(true, std::memory_order_release);
+  {
+    CpcPauseLease const recovered;
+    EXPECT_TRUE(recovered.idle());
+  }
+  g_z80_idle.store(false, std::memory_order_release);
+  t = std::chrono::steady_clock::now();
+  {
+    CpcPauseLease const third;
+  }
+  EXPECT_GE(ms_since(t), 550) << "recovery did not re-arm the full bound";
+  // Hand the next test an idle runner, not the simulated stuck one: this
+  // suite has no per-test TearDown, and --gtest_shuffle can run anything next.
+  g_z80_idle.store(true, std::memory_order_release);
+  cpc_resume();
+}
+
+// Every IPC command that takes a pause lease answers the same way when the
+// thread is stuck: ERR 409 z80-not-idle (the code `step` always used), no
+// change, and the machine handed back running.
+TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
+  std::filesystem::path const bin = "test/.ipc_stuck_z80.bin";
+  {
+    std::ofstream(bin, std::ios::binary) << std::string(16, '\x5A');
+  }
+  std::filesystem::path const sna = "test/.ipc_stuck_z80.sna";
+  std::filesystem::remove(sna);
+
+  const char* const commands[] = {
+      "reset",
+      "snapshot save test/.ipc_stuck_z80.sna",
+      "snapshot load test/.ipc_stuck_z80.sna",
+      "load test/.ipc_stuck_z80.sna",
+      "load test/.ipc_stuck_z80.bin",
+      "disk format A data",
+      "disk status A",
+      "disk save A test/.ipc_stuck_z80.dsk dsk",
+      "disk eject A",
+      "disk ls A",
+      "profile load no-such-profile",
+      "step",
+      "cart status",
+  };
+  unsigned int const saved_ram_size = CPC.ram_size;
+  CPC.ram_size = 128;  // so `load x.bin` gets as far as the lease
+  z80_write_mem(0x6000, 0x00);
+  for (const char* cmd : commands) {
+    SCOPED_TRACE(cmd);
+    cpc_resume();
+    StuckZ80Thread const stuck(50);
+    auto const started = std::chrono::steady_clock::now();
+    std::string const resp = send_command(cmd);
+    EXPECT_EQ(0u, resp.rfind("ERR 409 z80-not-idle", 0)) << resp;
+    EXPECT_LT(ms_since(started), 1500);
+    EXPECT_FALSE(CPC.paused) << "the machine was left paused";
+  }
+  EXPECT_FALSE(std::filesystem::exists(sna)) << "snapshot written anyway";
+  EXPECT_EQ(0x00, z80_read_mem(0x6000)) << ".bin copied under a stuck frame";
+  CPC.ram_size = saved_ram_size;
+  std::filesystem::remove(bin);
+  std::filesystem::remove("test/.ipc_stuck_z80.dsk");
+}
+
+// The configuration keys that change the machine (the CRTC type, the Silicon
+// Disc's banking) take a pause lease too, and fail closed like the commands
+// above; the others touch no machine and are answered as before
+// (beads-7h32).
+TEST_F(IpcServerTest, ConfigSetOfAMachineKeyFailsClosedOnAStuckZ80Thread) {
+  unsigned char const saved_crtc = CRTC.crtc_type;
+  bool const saved_sdisc = g_silicon_disc.enabled;
+  CRTC.crtc_type = 0;
+  g_silicon_disc.enabled = false;
+  for (const char* cmd :
+       {"config set crtc_type 1", "config set silicon_disc 1"}) {
+    SCOPED_TRACE(cmd);
+    cpc_resume();
+    StuckZ80Thread const stuck(50);
+    std::string const resp = send_command(cmd);
+    EXPECT_EQ(0u, resp.rfind("ERR 409 z80-not-idle", 0)) << resp;
+    EXPECT_FALSE(CPC.paused) << "the machine was left paused";
+  }
+  EXPECT_EQ(0, CRTC.crtc_type) << "CRTC type changed under a stuck frame";
+  EXPECT_FALSE(g_silicon_disc.enabled) << "banking changed under a stuck frame";
+  {
+    cpc_resume();
+    StuckZ80Thread const stuck(50);
+    EXPECT_EQ("OK (reset required)\n", send_command("config set m4board 0"));
+  }
+  CRTC.crtc_type = saved_crtc;
+  g_silicon_disc.enabled = saved_sdisc;
+}
+
+// Nor beside another lease holder, who may be rebuilding the machine.
+TEST_F(IpcServerTest, ConfigSetOfAMachineKeyWaitsToBeTheOnlyLeaseHolder) {
+  unsigned char const saved_crtc = CRTC.crtc_type;
+  CRTC.crtc_type = 0;
+  cpc_resume();
+  {
+    CpcPauseLease other;
+    ASSERT_TRUE(other.idle());
+    std::string const resp = send_command("config set crtc_type 2");
+    EXPECT_EQ(0u, resp.rfind("ERR 409 z80-not-idle", 0)) << resp;
+    EXPECT_EQ(0, CRTC.crtc_type) << "CRTC type changed beside another holder";
+    other.restore_run_state();
+  }
+  EXPECT_FALSE(CPC.paused);
+  EXPECT_EQ("OK\n", send_command("config set crtc_type 2"));
+  EXPECT_EQ(2, CRTC.crtc_type);
+  EXPECT_FALSE(CPC.paused) << "the lease was not given back";
+  CRTC.crtc_type = saved_crtc;
+}
+
+// A rebuild refused for the same reason tears nothing down and says why, so
+// callers (Options, config apply) can tell it from a ROM failure.
+TEST_F(IpcServerTest, RebuildRefusesOnAStuckZ80Thread) {
+  cpc_resume();
+  StuckZ80Thread const stuck(100);
+  EXPECT_EQ(ERR_Z80_NOT_IDLE, koncpc_rebuild_machine());
+  EXPECT_FALSE(CPC.paused);
+}
+
+// The helper itself must not leak a paused machine into the next test: its
+// clear-lease used to release() (which never resumes) instead of restoring
+// the run state, so every test after one of these inherited CPC.paused=true
+// under --gtest_shuffle.
+TEST_F(IpcServerTest, TheStuckThreadHelperHandsTheMachineBackRunning) {
+  cpc_resume();
+  ASSERT_FALSE(CPC.paused);
+  {
+    StuckZ80Thread const stuck(50);
+    CpcPauseLease lease;
+    EXPECT_FALSE(lease.idle());
+    lease.restore_run_state();
+  }
+  EXPECT_FALSE(CPC.paused) << "the helper left the machine paused";
+}
+
+TEST_F(IpcServerTest, LoadBinReportsAnUnreadableFile) {
+  std::string const resp = send_command("load test/.no_such_file.bin");
+  EXPECT_EQ("ERR 500 load-bin\n", resp);
+}
+
 TEST_F(IpcServerTest, RunReportsPauseLeaseHeld) {
   cpc_resume();
   CpcPauseLease lease;
@@ -760,12 +1526,188 @@ TEST_F(IpcServerTest, RunReportsPauseLeaseHeld) {
   EXPECT_OK(send_command("run"));
 }
 
-TEST_F(IpcServerTest, ScreenshotReturnsErrorWithoutSurface) {
-  back_surface = nullptr;
-  auto screenshotPath =
-      (std::filesystem::temp_directory_path() / "kaprys_test.png").string();
-  auto resp = send_command("screenshot " + screenshotPath);
-  EXPECT_EQ(resp, "ERR 503 no-surface\n");
+// --- Lease holders that used to release and resume by hand (beads-mk1w) ---
+//
+// Every command below takes a CpcPauseLease. Each used to end with
+// `lease.release(); if (!was_paused) cpc_resume();`, or simply let the lease
+// go out of scope, which is only right while nobody else acts on the machine.
+// These tests add the second actor: a frame that ends in a real stop while
+// the command's lease waits it out, or another holder's lease overlapping it.
+
+namespace {
+// What the frame runner looks like to a lease when the frame it has to wait
+// out ends in a real stop: a breakpoint, or the last frame of a frame step.
+// Busy until a lease pauses the machine, then it stops the machine the way
+// the runner does (cpc_pause(), as emu_handle_stop() and the frame-step
+// epilogue do) and goes idle.
+class FrameThatEndsInAStop {
+ public:
+  FrameThatEndsInAStop() {
+    g_z80_idle.store(false, std::memory_order_seq_cst);
+    thread_ = std::thread([] {
+      while (!g_emu_paused.load(std::memory_order_seq_cst))
+        std::this_thread::yield();
+      cpc_pause();
+      g_z80_idle.store(true, std::memory_order_seq_cst);
+    });
+  }
+  ~FrameThatEndsInAStop() {
+    thread_.join();
+    g_z80_idle.store(true, std::memory_order_seq_cst);
+  }
+  FrameThatEndsInAStop(const FrameThatEndsInAStop&) = delete;
+  FrameThatEndsInAStop& operator=(const FrameThatEndsInAStop&) = delete;
+
+ private:
+  std::thread thread_;
+};
+}  // namespace
+
+// Class 1, "put back what you found": reg set, snapshot, load, the disk
+// commands, the DevTools pokes. A breakpoint that fires in the frame the
+// command waited out stopped the machine for real; the command resumed over
+// it and the stop was lost.
+TEST_F(IpcServerTest, ARestoringCommandDoesNotResumeOverAStopItWaitedOut) {
+  cpc_resume();
+  ASSERT_FALSE(CPC.paused);
+  {
+    FrameThatEndsInAStop const frame;
+    EXPECT_OK(send_command("reg set A 0x42"));
+  }
+  EXPECT_TRUE(cpc_stopped())
+      << "reg set resumed over the stop that ended the frame it waited for";
+  cpc_resume();
+}
+
+// The same class, single actor: nothing changes for it.
+TEST_F(IpcServerTest, ARestoringCommandLeavesTheRunStateItFound) {
+  cpc_resume();
+  EXPECT_OK(send_command("reg set A 0x42"));
+  EXPECT_FALSE(CPC.paused) << "running before, running after";
+  cpc_pause();
+  EXPECT_OK(send_command("reg set A 0x43"));
+  EXPECT_TRUE(cpc_stopped()) << "stopped before, stopped after";
+  cpc_resume();
+}
+
+// Class 1 again, the other half of the bug: between release() and
+// cpc_resume() the machine was paused with no lease held, which is what a
+// real stop looks like. Anything asking cpc_stopped() at that instant (a
+// frame step waiting for its frames) took it for one. A running machine must
+// never be seen stopped while commands merely borrow it.
+TEST_F(IpcServerTest, ARestoringCommandNeverLooksLikeAStop) {
+  cpc_resume();
+  std::atomic<bool> quit{false};
+  std::atomic<int> seen_stopped{0};
+  std::thread observer([&] {
+    while (!quit.load(std::memory_order_relaxed)) {
+      if (cpc_stopped()) seen_stopped.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  for (int i = 0; i < 300; ++i) EXPECT_OK(send_command("reg set A 0x42"));
+  quit.store(true);
+  observer.join();
+  EXPECT_EQ(0, seen_stopped.load())
+      << "a running machine looked stopped between a command's release and "
+         "its resume";
+  EXPECT_FALSE(CPC.paused);
+}
+
+// Class 2, "leave it stopped": the step commands. A step is a stop somebody
+// asked for, so another holder that found the machine running must not run
+// it again when it lets go.
+TEST_F(IpcServerTest, AStepStaysStoppedWhenAnotherHolderLetsGo) {
+  cpc_resume();
+  ASSERT_FALSE(CPC.paused);
+  // A holder that has paused the machine without taking it (a window
+  // screenshot waiting for the render). One that had taken it would keep the
+  // step out until it let go (beads-nhfy).
+  CpcPauseLease other(CpcPauseLeaseMode::PauseOnly);
+  EXPECT_OK(send_command("step"));
+  other.restore_run_state();
+  EXPECT_TRUE(cpc_stopped())
+      << "the other holder resumed a machine the debugger had just stepped";
+  cpc_resume();
+}
+
+// Class 3, "run it": step frame (and reset without --no-resume) promise a
+// running machine. cpc_resume() does nothing while another lease is held, so
+// with one overlapping the step never ran: the other holder put back
+// "paused", the wait took that for a stop and answered OK after 0 frames.
+TEST_F(IpcServerTest, AFrameStepRunsItsFramesAcrossAnotherHoldersLease) {
+  cpc_pause();
+  FakeFrameLoop loop(server);
+  std::atomic<bool> held{false};
+  std::thread other([&] {
+    CpcPauseLease lease;
+    held.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    lease.restore_run_state();
+  });
+  while (!held.load()) std::this_thread::yield();
+  EXPECT_OK(send_command("step frame 5"));
+  other.join();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(5, loop.frames()) << "step frame 5 must run 5 frames";
+  EXPECT_TRUE(cpc_stopped()) << "and end stopped";
+  cpc_resume();
+}
+
+// `screenshot window` holds the machine while the main loop renders a frame.
+// It used to pause and resume by hand (`if (!was_paused) cpc_resume();`):
+// announced to everybody as a stop and a resume, and the resume was dropped
+// when another actor's lease overlapped it (beads-jlbg).
+namespace {
+std::atomic<int> g_screenshot_run_events{0};
+void count_run_event(const CpcRunEvent&) { ++g_screenshot_run_events; }
+
+// A file that is already there: the command polls for the path to appear.
+std::string existing_screenshot_file() {
+  auto const path =
+      std::filesystem::temp_directory_path() / "koncepcja-ipc-window-shot.png";
+  std::ofstream(path) << "x";
+  return path.string();
+}
+}  // namespace
+
+TEST_F(IpcServerTest, AWindowScreenshotIsNotAnnouncedAsAStop) {
+  std::string const path = existing_screenshot_file();
+  cpc_resume();
+  ASSERT_FALSE(cpc_announced_stopped());
+  g_screenshot_run_events = 0;
+  cpc_set_run_state_observer(&count_run_event);
+  EXPECT_OK(send_command("screenshot window " + path));
+  cpc_set_run_state_observer(nullptr);
+  video_request_window_screenshot("");
+  std::filesystem::remove(path);
+  EXPECT_EQ(0, g_screenshot_run_events.load())
+      << "borrowing the machine for a frame is not a stop";
+  EXPECT_FALSE(CPC.paused);
+}
+
+TEST_F(IpcServerTest, AWindowScreenshotResumesUnderAnothersLease) {
+  std::string const path = existing_screenshot_file();
+  cpc_resume();
+  ASSERT_FALSE(CPC.paused);
+  // The second actor: takes a lease as soon as the screenshot has the machine
+  // paused, and is still holding it when the screenshot lets go.
+  std::atomic<bool> give_up{false};
+  std::thread other([&give_up] {
+    while (!g_emu_paused.load(std::memory_order_seq_cst)) {
+      if (give_up.load()) return;
+      std::this_thread::yield();
+    }
+    CpcPauseLease lease;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    lease.restore_run_state();
+  });
+  EXPECT_OK(send_command("screenshot window " + path));
+  give_up = true;
+  other.join();
+  video_request_window_screenshot("");
+  std::filesystem::remove(path);
+  EXPECT_FALSE(CPC.paused) << "running before the screenshot, stopped after";
+  cpc_resume();
 }
 
 TEST_F(IpcServerTest, DiskNewCanCreateFluxBacking) {
@@ -783,6 +1725,173 @@ TEST_F(IpcServerTest, DiskNewCanCreateFluxBacking) {
   EXPECT_EQ(std::string(signature, sizeof(signature)), "SCP");
   file.close();
   std::filesystem::remove(path);
+}
+
+// `disk put` takes an optional type after the optional CPC name, and guesses
+// it from the host file without one (beads-otjf).
+TEST_F(IpcServerTest, DiskPutTypeArgumentAndAutoDetect) {
+  EXPECT_OK(send_command("disk format A data"));
+  auto const dir = std::filesystem::temp_directory_path();
+  auto const tok = dir / "koncepcja-ipc-put-tok.bas";
+  auto const bin = dir / "koncepcja-ipc-put.bin";
+  {
+    std::ofstream(tok, std::ios::binary)
+        .write("\x0A\x00\x0A\x00\xBF\x20\x22\x48\x22\x00", 10);
+    std::ofstream(bin, std::ios::binary).write("\xC9", 1);
+  }
+  // Auto: a tokenised .bas gets a BASIC header, anything else BINARY.
+  EXPECT_OK(send_command("disk put A " + tok.string()));
+  EXPECT_EQ(send_command("disk info A KONCEPCJ.BAS").rfind("OK type=basic", 0),
+            0u);
+  EXPECT_OK(send_command("disk put A " + bin.string() + " CODE.BIN"));
+  EXPECT_EQ(send_command("disk info A CODE.BIN").rfind("OK type=binary", 0),
+            0u);
+  // A lone type word is the type, not a CPC name; the name is derived.
+  EXPECT_OK(send_command("disk put A " + bin.string() + " basic"));
+  EXPECT_EQ(send_command("disk info A KONCEPCJ.BIN").rfind("OK type=basic", 0),
+            0u);
+  // Name and type together; ascii writes no header at all.
+  EXPECT_OK(send_command("disk put A " + tok.string() + " RAW.TXT ascii"));
+  EXPECT_EQ(send_command("disk info A RAW.TXT"),
+            "ERR no valid AMSDOS header\n");
+  // Two extra words where the last is not a type is a usage error.
+  EXPECT_EQ(send_command("disk put A " + bin.string() + " X.BIN Y.BIN")
+                .rfind("ERR 400 usage: disk put", 0),
+            0u);
+  std::filesystem::remove(tok);
+  std::filesystem::remove(bin);
+}
+
+// A successful IPC `load` lands on the Recent list like a File-menu or
+// drag-drop load (beads-00jf). The IPC thread only stages it -- the menu reads
+// CPC.mru_* every frame -- and the main thread's drain applies it; a failed
+// load stages nothing.
+TEST_F(IpcServerTest, LoadPushesTheRecentList) {
+  auto const dsk =
+      std::filesystem::temp_directory_path() / "koncepcja-ipc-mru.dsk";
+  std::filesystem::remove(dsk);
+  EXPECT_OK(send_command("disk format A data"));
+  EXPECT_OK(send_command("disk save A " + dsk.string() + " dsk"));
+  ipc_mru_apply_staged(false);  // start from an empty queue
+
+  std::vector<std::string> const saved_disks = CPC.mru_disks;
+  CPC.mru_disks.clear();
+  EXPECT_OK(send_command("load " + dsk.string()));
+  EXPECT_TRUE(CPC.mru_disks.empty())
+      << "the IPC thread must not touch the list the menu is reading";
+  ipc_mru_apply_staged(false);
+  ASSERT_FALSE(CPC.mru_disks.empty());
+  EXPECT_EQ(dsk.string(), CPC.mru_disks.front());
+
+  CPC.mru_disks.clear();
+  EXPECT_NE("OK",
+            send_command("load " + dsk.string() + ".missing.dsk").substr(0, 2));
+  ipc_mru_apply_staged(false);
+  EXPECT_TRUE(CPC.mru_disks.empty()) << "a failed load went on the list";
+
+  CPC.mru_disks = saved_disks;
+  EXPECT_OK(send_command("disk eject A"));
+  std::filesystem::remove(dsk);
+}
+
+// imgui_state is a process-wide global these tests READ through production
+// code: ipc_mru_apply_staged() applies nothing while show_options is set. Any
+// suite that leaves a dialog flag behind would otherwise turn every apply here
+// into a silent no-op, which is what the coverage job's suite order exposed.
+// Own the precondition rather than inheriting whatever ran before.
+class IpcMruTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    saved_options_ = imgui_state.show_options;
+    imgui_state.show_options = false;
+    ipc_mru_apply_staged(false);  // start from an empty stage queue
+    saved_disks_ = CPC.mru_disks;
+    saved_tapes_ = CPC.mru_tapes;
+    saved_snaps_ = CPC.mru_snaps;
+  }
+  void TearDown() override {
+    imgui_state.show_options = saved_options_;
+    CPC.mru_disks = saved_disks_;
+    CPC.mru_tapes = saved_tapes_;
+    CPC.mru_snaps = saved_snaps_;
+  }
+
+ private:
+  bool saved_options_ = false;
+  std::vector<std::string> saved_disks_;
+  std::vector<std::string> saved_tapes_;
+  std::vector<std::string> saved_snaps_;
+};
+
+// While Settings is open, CPC holds the dialog's uncommitted edits: a save
+// would persist them, and Cancel (CPC = old_cpc_settings) would drop the new
+// entry. Staged entries wait for the dialog to close (review of PR #63).
+TEST_F(IpcMruTest, EntriesWaitWhileTheOptionsDialogIsOpen) {
+  std::vector<std::string> const saved = CPC.mru_snaps;
+  CPC.mru_snaps.clear();
+  ipc_mru_stage(&t_CPC::mru_snaps, "/x/game.sna");
+  imgui_state.show_options = true;
+  ipc_mru_apply_staged(true);
+  EXPECT_TRUE(CPC.mru_snaps.empty()) << "applied under an open dialog";
+  imgui_state.show_options = false;
+  ipc_mru_apply_staged(false);
+  ASSERT_EQ(1u, CPC.mru_snaps.size());
+  EXPECT_EQ(ipc_mru_canonical_path("/x/game.sna"), CPC.mru_snaps.front());
+  CPC.mru_snaps = saved;
+}
+
+// A cwd-relative `load game.dsk` used to persist the literal string. Every
+// other producer of these lists (the file dialog, drag-drop) supplies an
+// absolute path, so the menu's consumers assume one and a relative entry
+// opened nothing the next time the emulator started elsewhere (beads-qm5z).
+TEST_F(IpcMruTest, StagedPathsAreAbsolute) {
+  std::vector<std::string> const saved = CPC.mru_disks;
+  CPC.mru_disks.clear();
+  ipc_mru_stage(&t_CPC::mru_disks, "game.dsk");
+  ipc_mru_apply_staged(false);
+  ASSERT_EQ(1u, CPC.mru_disks.size());
+  std::filesystem::path const entry(CPC.mru_disks.front());
+  EXPECT_TRUE(entry.is_absolute()) << CPC.mru_disks.front();
+  EXPECT_EQ("game.dsk", entry.filename().string());
+
+  // An absolute path is normalised, not rewritten.
+  CPC.mru_disks.clear();
+  auto const dotted =
+      std::filesystem::temp_directory_path() / "x" / ".." / "a.dsk";
+  ipc_mru_stage(&t_CPC::mru_disks, dotted.string());
+  ipc_mru_apply_staged(false);
+  ASSERT_EQ(1u, CPC.mru_disks.size());
+  EXPECT_EQ((std::filesystem::temp_directory_path() / "a.dsk").string(),
+            CPC.mru_disks.front());
+  CPC.mru_disks = saved;
+}
+
+TEST_F(IpcMruTest, EachEntryLandsOnItsOwnList) {
+  std::vector<std::string> const disks = CPC.mru_disks;
+  std::vector<std::string> const tapes = CPC.mru_tapes;
+  CPC.mru_disks.clear();
+  CPC.mru_tapes.clear();
+  ipc_mru_stage(&t_CPC::mru_tapes, "t.cdt");
+  ipc_mru_stage(&t_CPC::mru_disks, "d.dsk");
+  ipc_mru_apply_staged(false);
+  EXPECT_EQ(std::vector<std::string>{ipc_mru_canonical_path("t.cdt")},
+            CPC.mru_tapes);
+  EXPECT_EQ(std::vector<std::string>{ipc_mru_canonical_path("d.dsk")},
+            CPC.mru_disks);
+  CPC.mru_disks = disks;
+  CPC.mru_tapes = tapes;
+}
+
+// A directory opens as a stream on POSIX and reads as empty: `disk put` used
+// to write it to the disc as an empty file and answer OK.
+TEST_F(IpcServerTest, DiskPutOfADirectoryIsAnError) {
+  EXPECT_OK(send_command("disk format A data"));
+  auto const dir = std::filesystem::temp_directory_path();
+  EXPECT_EQ(send_command("disk put A " + dir.string() + " DIR.BIN")
+                .rfind("ERR cannot open", 0),
+            0u);
+  EXPECT_EQ(send_command("disk info A DIR.BIN").rfind("ERR", 0), 0u)
+      << "nothing may have been written";
 }
 
 TEST_F(IpcServerTest, DiskStatusSaveEjectAndCaps) {
@@ -1012,7 +2121,7 @@ TEST_F(IpcServerTest, WatchpointRange) {
 }
 
 TEST_F(IpcServerTest, StepOutWithoutMachineReportsNoProgressPromptly) {
-  // The unit-test binary never calls subcycle_bridge_start(), so
+  // No test leaves a subcycle_bridge_start() machine running, so
   // z80_step_instruction() is a no-op and SP can never move. The walk used to
   // discover that by hot-spinning to its 5s deadline -- on every suite run.
   // It must now say so immediately, and say the *right* thing: 409, not a 408
@@ -1031,6 +2140,50 @@ TEST_F(IpcServerTest, StepOutWithoutMachineReportsNoProgressPromptly) {
   EXPECT_LT(
       std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
       1000);
+}
+
+// beads-2myi: `serial send` feeds the card the board clocks, through the
+// host-side queue the bridge pumps into its RX FIFO -- not a DART model the
+// CPU never addresses. With no card on the host wire there is nowhere for
+// the bytes to go, and the command says so instead of claiming it sent them.
+TEST_F(IpcServerTest, SerialSendQueuesForTheCardOnlyWhenItIsOnTheHostWire) {
+  SerialConfig const saved = g_serial_interface.get_config();
+  SerialConfig off = saved;
+  off.enabled = false;
+  g_serial_interface.set_config(off);
+  g_serial_interface.apply_config();
+
+  auto resp = send_command("serial send 0x41");
+  EXPECT_NE(resp.find("ERR 409"), std::string::npos) << resp;
+  EXPECT_EQ(0u, g_serial_interface.rx_pending());
+
+  SerialConfig on = off;
+  on.enabled = true;
+  on.backend_type = SerialBackendType::Null;
+  g_serial_interface.set_config(on);
+  g_serial_interface.apply_config();
+
+  EXPECT_EQ(send_command("serial send 0x41"), "OK sent byte 0x41\n");
+  EXPECT_EQ(send_command("serial send_string BCD"), "OK sent 3 bytes\n");
+  EXPECT_EQ(4u, g_serial_interface.rx_pending());
+  resp = send_command("serial status");
+  EXPECT_NE(resp.find(" rx_pending=4 "), std::string::npos) << resp;
+  EXPECT_NE(resp.find(" rx_fifo=0 "), std::string::npos)
+      << "no board built: nothing has reached a FIFO\n"
+      << resp;
+  EXPECT_NE(send_command("serial send 256").find("ERR 400"), std::string::npos);
+  EXPECT_NE(send_command("serial send zz").find("ERR 400"), std::string::npos);
+
+  on.backend_type = SerialBackendType::Plotter;  // the plotter owns the wire
+  g_serial_interface.set_config(on);
+  resp = send_command("serial send 0x41");
+  EXPECT_NE(resp.find("ERR 409"), std::string::npos) << resp;
+
+  g_serial_interface.set_config(off);
+  g_serial_interface.apply_config();  // also drops the queued bytes
+  EXPECT_EQ(0u, g_serial_interface.rx_pending());
+  g_serial_interface.set_config(saved);
+  g_serial_interface.apply_config();
 }
 
 TEST_F(IpcServerTest, SymbolLoad) {
@@ -1381,3 +2534,545 @@ TEST_F(IpcServerTest, KeyJoyInjectionRequiresInputMapper) {
 }
 
 }  // namespace
+
+// beads-uj1c: pc= / mem= events armed and never fired, because nothing called
+// their checks. The bridge now arms their addresses on the bus probe from
+// ipc_event_*_addresses() and calls the checks on a hit; this pins the IPC
+// half of that contract.
+TEST_F(IpcServerTest, PcAndMemEventsFeedTheProbeAndRunTheirCommand) {
+  auto id_of = [](const std::string& resp) {
+    return std::stoi(resp.substr(resp.find("id=") + 3));
+  };
+  uint16_t addrs[8] = {};
+  ASSERT_EQ(ipc_event_pc_addresses(addrs, 8), 0) << "a stale event leaked in";
+  ASSERT_EQ(ipc_event_mem_addresses(addrs, 8), 0);
+
+  const int pc_a = id_of(send_command("event on pc=0x6002 mem write 0x100 AA"));
+  const int pc_b = id_of(send_command("event once pc=0x6002 ping"));
+  const int mem = id_of(send_command("event on mem=0x5000:0x42 ping"));
+
+  // One probe comparator per distinct address.
+  ASSERT_EQ(ipc_event_pc_addresses(addrs, 8), 1);
+  EXPECT_EQ(addrs[0], 0x6002);
+  ASSERT_EQ(ipc_event_mem_addresses(addrs, 8), 1);
+  EXPECT_EQ(addrs[0], 0x5000);
+
+  ipc_check_pc_events(0x6002);
+  EXPECT_EQ(z80_read_mem(0x100), 0xAA);
+  EXPECT_EQ(send_command("event off " + std::to_string(pc_b)),
+            "ERR 404 event-not-found\n")
+      << "a one-shot outlived its fire";
+
+  // A command that removes its own event: the event lock must be free while
+  // the command runs, or this call never returns.
+  const int self = pc_b + 2;  // ids are sequential; `mem` took pc_b + 1
+  ASSERT_EQ(mem, pc_b + 1);
+  ASSERT_EQ(id_of(send_command("event on pc=0x7000 event off " +
+                               std::to_string(self))),
+            self);
+  ipc_check_pc_events(0x7000);
+  EXPECT_EQ(send_command("event off " + std::to_string(self)),
+            "ERR 404 event-not-found\n");
+
+  EXPECT_EQ(send_command("event off " + std::to_string(pc_a)), "OK\n");
+  EXPECT_EQ(send_command("event off " + std::to_string(mem)), "OK\n");
+  EXPECT_EQ(ipc_event_pc_addresses(addrs, 8), 0);
+  EXPECT_EQ(ipc_event_mem_addresses(addrs, 8), 0);
+}
+
+// 'tape seek' range-checks against the host-owned block table (beads-cv2.4),
+// so it works on a board with no DevTools installed.  The board must run:
+// without one the command is a 409 before it looks at the table.
+class IpcServerBoardTest : public IpcServerTest {
+ protected:
+  void SetUp() override {
+    IpcServerTest::SetUp();
+    dir_ = std::filesystem::temp_directory_path() / "koncepcja-ipc-tape-seek";
+    std::filesystem::create_directories(dir_);
+    std::vector<char> const rom(0x8000, 0);
+    FILE* f = fopen((dir_ / "cpc6128.rom").string().c_str(), "wb");
+    ASSERT_NE(nullptr, f);
+    ASSERT_EQ(rom.size(), fwrite(rom.data(), 1, rom.size(), f));
+    ASSERT_EQ(0, fclose(f));
+    saved_rom_path_ = CPC.rom_path;
+    saved_model_ = CPC.model;
+    saved_ram_ = CPC.ram_size;
+    CPC.rom_path = dir_.string();
+    CPC.model = 2;  // chROMFile[2] == "cpc6128.rom"
+    CPC.ram_size = 128;
+    started_ = subcycle_bridge_start();
+    ASSERT_TRUE(started_);
+    saved_tape_ = g_host_tape;
+  }
+
+  void TearDown() override {
+    g_host_tape = saved_tape_;
+    if (started_) subcycle_bridge_stop();
+    CPC.rom_path = saved_rom_path_;
+    CPC.model = saved_model_;
+    CPC.ram_size = saved_ram_;
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+    IpcServerTest::TearDown();
+  }
+
+  std::filesystem::path dir_;
+  std::string saved_rom_path_;
+  unsigned int saved_model_ = 0;
+  unsigned int saved_ram_ = 0;
+  bool started_ = false;
+  HostTapeView saved_tape_;
+};
+
+TEST_F(IpcServerBoardTest, TapeSeekWorksWithoutDevTools) {
+  UiHostOverride const none(nullptr);
+  byte blocks[3] = {};
+
+  g_host_tape.block_offsets.clear();
+  EXPECT_EQ("ERR 409 no-tape\n", send_command("tape seek 0"));
+
+  g_host_tape.block_offsets = {&blocks[0], &blocks[1], &blocks[2]};
+  EXPECT_OK(send_command("tape seek 2"));
+  EXPECT_EQ("ERR 400 block-out-of-range\n", send_command("tape seek 3"));
+  EXPECT_EQ("ERR 400 block-out-of-range\n", send_command("tape seek -1"));
+}
+
+// beads-0ir.1: `hash frame` and `hash vram` hash the machine's own frame
+// (RGB24, 768x272), copied through the KCPC gate, not the scaled host surface
+// the frame runner blits into. The test binary has no back_surface at all, so
+// the old `hash vram` answered ERR 503 no-surface here.
+class IpcCanonicalFrameTest : public IpcServerTest {
+ protected:
+  void SetUp() override {
+    IpcServerTest::SetUp();
+    saved_paused_ = CPC.paused;
+    saved_emu_paused_ = g_emu_paused.load();
+    bridge_.emplace(rom());
+    ASSERT_TRUE(bridge_->started());
+    // The first frame after reset is a short warm-up; after it every frame
+    // of this ROM is the same picture.
+    for (int i = 0; i < 3; ++i)
+      ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame());
+  }
+
+  void TearDown() override {
+    bridge_.reset();
+    CPC.paused = saved_paused_;
+    g_emu_paused.store(saved_emu_paused_);
+    IpcServerTest::TearDown();
+  }
+
+  virtual std::vector<unsigned char> rom() const {
+    return test_rom_red_border();
+  }
+
+  // Stopped the way cpc_pause() leaves it, without announcing anything.
+  static void stop_machine() {
+    CPC.paused = true;
+    g_emu_paused.store(true);
+  }
+
+  // The CRC32 of the machine's frame as it stands, as `hash` prints it. Only
+  // while no frame runs.
+  static std::string machine_frame_crc() {
+    const uint8_t* fb = subcycle_bridge_framebuffer();
+    if (fb == nullptr) return "no-frame";
+    uLong crc = crc32(0L, nullptr, 0);
+    crc = crc32(crc, fb, static_cast<uInt>(kFrameBytes));
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%08lX", crc);
+    return buf;
+  }
+
+  // Waits until somebody has let the machine run (a frame step armed), so
+  // the calling thread, standing in for the frame runner, can turn a frame.
+  static bool wait_until_running() {
+    auto const deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (g_emu_paused.load()) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::this_thread::yield();
+    }
+    return true;
+  }
+
+  // Turns the one frame of a frame step and ends the step the way the frame
+  // loop does. Stood in for: in this binary the loop counts frame steps on a
+  // server of its own, not on the one under test.
+  static bool finish_frame_step() {
+    if (!emu_headless_turn().has_value()) return false;
+    if (!server.frame_step_tick(UINT64_MAX)) return false;
+    stop_machine();
+    server.notify_frame_step_done();
+    return true;
+  }
+
+  // The crc32= field of a `hash frame` reply.
+  static std::string reply_crc(const std::string& reply) {
+    if (reply.rfind("OK crc32=", 0) != 0) return "bad-reply";
+    return reply.substr(9, 8);
+  }
+
+  static constexpr size_t kFrameBytes =
+      static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3;
+
+  std::optional<TestBridgeRom> bridge_;
+  bool saved_paused_ = false;
+  bool saved_emu_paused_ = false;
+};
+
+TEST_F(IpcCanonicalFrameTest, HashFrameIsTheMachineFrame) {
+  stop_machine();
+  const uint8_t* fb = subcycle_bridge_framebuffer();
+  ASSERT_NE(nullptr, fb);
+  // Row 0, column 0 is border: the ROM painted it bright red, so the frame
+  // being hashed is a real picture, not an empty buffer.
+  EXPECT_GT(fb[0], 0xC0);
+  EXPECT_LT(fb[1], 0x40);
+  EXPECT_LT(fb[2], 0x40);
+
+  std::string const crc = machine_frame_crc();
+  std::string const reply = send_command("hash frame");
+  EXPECT_EQ(0u, reply.rfind("OK crc32=" + crc + " frame=", 0)) << reply;
+  EXPECT_NE(std::string::npos,
+            reply.find(" paused=1 width=768 height=272 stride=2304 "
+                       "format=rgb24\n"))
+      << reply;
+  // The old name answers the same hash, in its old one-field reply.
+  EXPECT_EQ("OK crc32=" + crc + "\n", send_command("hash vram"));
+}
+
+// On a running machine the copy is taken by the frame runner between two
+// frames: the reply says the machine was running, and it is the picture the
+// machine shows once it stops.
+TEST_F(IpcCanonicalFrameTest, HashFrameOfARunningMachineIsTakenBetweenFrames) {
+  CPC.paused = false;
+  g_emu_paused.store(false);
+  std::atomic<bool> stop{false};
+  std::atomic<unsigned> turns{0};
+  std::thread runner([&] {
+    while (!stop.load()) {
+      if (emu_headless_turn())
+        turns.fetch_add(1);
+      else
+        std::this_thread::yield();
+    }
+  });
+  auto const deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (turns.load() < 3 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  std::string const reply = send_command("hash frame");
+  unsigned const turns_before_stop = turns.load();
+  stop.store(true);
+  runner.join();
+  ASSERT_GE(turns_before_stop, 3u) << "the runner turned no frames";
+
+  EXPECT_EQ(0u, reply.rfind("OK crc32=" + machine_frame_crc() + " frame=", 0))
+      << reply;
+  EXPECT_NE(std::string::npos, reply.find(" paused=0 ")) << reply;
+}
+
+// A frame the GIF recording cannot copy is a failure, not a short recording:
+// the machine goes away between frame 1 and frame 2 of 3, and the reply says
+// so and how far the recording got, with no GIF written.
+TEST_F(IpcCanonicalFrameTest, GifDumpThatLosesTheMachineSaysHowFarItGot) {
+  stop_machine();
+  std::filesystem::path const gif =
+      std::filesystem::temp_directory_path() / "koncepcja-test-lost.gif";
+  std::error_code ec;
+  std::filesystem::remove(gif, ec);
+  std::string reply;
+  std::thread client(
+      [&] { reply = send_command("frames dump " + gif.string() + " 3"); });
+  // This thread is the frame runner: it turns frame 1 of the recording...
+  bool const first_armed = wait_until_running();
+  bool const first_ran = first_armed && finish_frame_step();
+  // ...and before frame 2 runs, the machine is taken down and stopped.
+  bool const second_armed = first_ran && wait_until_running();
+  bridge_->stop();
+  stop_machine();
+  client.join();
+  ASSERT_TRUE(first_armed && first_ran && second_armed) << reply;
+
+  EXPECT_EQ("ERR 503 no-machine frames=1 of 3\n", reply);
+  EXPECT_FALSE(std::filesystem::exists(gif));
+  std::filesystem::remove(gif, ec);
+}
+
+TEST_F(IpcCanonicalFrameTest, GifDumpWithoutAMachineIsRefused) {
+  stop_machine();
+  bridge_->stop();
+  EXPECT_EQ("ERR 503 no-machine\n",
+            send_command("frames dump " +
+                         (std::filesystem::temp_directory_path() /
+                          "koncepcja-test-none.gif")
+                             .string() +
+                         " 1"));
+}
+
+// A `hash frame` that an IPC event runs is run by the frame runner inside its
+// frame turn. It copies the frame there and then: through the gate it would
+// wait for a boundary only this thread can reach, and stall the frame for the
+// gate's fallback (250 ms) every time.
+TEST_F(IpcCanonicalFrameTest, HashFrameInAnEventDoesNotStallTheFrame) {
+  std::string const once = send_command("event once vbl=1 hash frame");
+  std::string const every = send_command("event on vbl=1 hash frame");
+  ASSERT_EQ(0u, once.rfind("OK id=", 0)) << once;
+  ASSERT_EQ(0u, every.rfind("OK id=", 0)) << every;
+  CPC.paused = false;
+  g_emu_paused.store(false);
+  constexpr int kTurns = 4;
+  int turned = 0;
+  auto const start = std::chrono::steady_clock::now();
+  for (int i = 0; i < kTurns; ++i)
+    if (emu_headless_turn().has_value()) ++turned;
+  auto const took = std::chrono::steady_clock::now() - start;
+  stop_machine();
+  // The one-shot fired, so the events did run on these frames.
+  EXPECT_EQ("ERR 404 event-not-found\n",
+            send_command("event off " + once.substr(6)));
+  EXPECT_EQ("OK\n", send_command("event off " + every.substr(6)));
+  EXPECT_EQ(kTurns, turned);
+  EXPECT_LT(took, std::chrono::milliseconds(800))
+      << "a frame waited for its own boundary";
+}
+
+// beads-0ir.1: a copy of a running machine's frame is one whole frame, never
+// rows of two. This ROM flips the border every frame, so a copy taken while
+// the runner writes the next frame matches none of the frames it shows.
+class IpcFlashingFrameTest : public IpcCanonicalFrameTest {
+ protected:
+  std::vector<unsigned char> rom() const override {
+    return test_rom_flashing_border();
+  }
+};
+
+TEST_F(IpcFlashingFrameTest, EveryCopyOfARunningMachineIsOneWholeFrame) {
+  // The frames this machine shows, turned one by one on this thread.
+  std::set<std::string> whole;
+  std::string previous;
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame());
+    std::string const crc = machine_frame_crc();
+    EXPECT_NE(previous, crc) << "frame " << i << " is the one before it";
+    whole.insert(crc);
+    previous = crc;
+  }
+  ASSERT_GE(whole.size(), 2u);
+
+  CPC.paused = false;
+  g_emu_paused.store(false);
+  std::atomic<bool> stop{false};
+  std::atomic<unsigned> turns{0};
+  std::thread runner([&] {
+    while (!stop.load()) {
+      if (emu_headless_turn())
+        turns.fetch_add(1);
+      else
+        std::this_thread::yield();
+    }
+  });
+  std::vector<std::string> replies;
+  for (int i = 0; i < 40; ++i) replies.push_back(send_command("hash frame"));
+  unsigned const turned = turns.load();
+  stop.store(true);
+  runner.join();
+  ASSERT_GE(turned, 40u) << "the runner did not run beside the copies";
+
+  std::set<std::string> seen;
+  for (const std::string& reply : replies) {
+    EXPECT_EQ(1u, whole.count(reply_crc(reply))) << "a torn copy: " << reply;
+    EXPECT_NE(std::string::npos, reply.find(" paused=0 ")) << reply;
+    seen.insert(reply_crc(reply));
+  }
+  // The copies caught the machine on both pictures: the frames really did
+  // change under them.
+  EXPECT_GE(seen.size(), 2u);
+}
+
+TEST_F(IpcServerTest, HashFrameWithoutAMachineIsRefused) {
+  ASSERT_EQ(nullptr, subcycle_bridge_framebuffer());
+  bool const saved_paused = CPC.paused;
+  bool const saved_emu_paused = g_emu_paused.load();
+  CPC.paused = true;
+  g_emu_paused.store(true);
+  EXPECT_EQ("ERR 503 no-machine\n", send_command("hash frame"));
+  EXPECT_EQ("ERR 503 no-machine\n", send_command("hash vram"));
+  CPC.paused = saved_paused;
+  g_emu_paused.store(saved_emu_paused);
+}
+
+// beads-2hoi: `screenshot <path>` and the PNG series of `frames dump` save the
+// machine's own frame, each row shown twice (768x544), copied through the
+// KCPC gate like `hash frame`. Not the host surface: the frame runner blits
+// into that beside the IPC thread (-H) or takes the published ring buffer
+// back as its next target (GUI), so a running machine gave torn pictures.
+namespace {
+
+// The RGB24 frame a 768x544 screenshot shows, or empty when `path` is not
+// such a PNG or an odd row is not the row above it.
+std::vector<uint8_t> screenshot_frame(const std::filesystem::path& path) {
+  png_image image{};
+  image.version = PNG_IMAGE_VERSION;
+  if (png_image_begin_read_from_file(&image, path.string().c_str()) == 0)
+    return {};
+  image.format = PNG_FORMAT_RGB;
+  std::vector<uint8_t> rgb(PNG_IMAGE_SIZE(image));
+  bool const read =
+      png_image_finish_read(&image, nullptr, rgb.data(), 0, nullptr) != 0;
+  if (!read || image.width != static_cast<png_uint_32>(subcycle::kFbWidth) ||
+      image.height != static_cast<png_uint_32>(subcycle::kFbHeight * 2))
+    return {};
+  size_t const row = static_cast<size_t>(subcycle::kFbWidth) * 3;
+  std::vector<uint8_t> frame(row * subcycle::kFbHeight);
+  for (int y = 0; y < subcycle::kFbHeight; ++y) {
+    const uint8_t* even = rgb.data() + (static_cast<size_t>(y) * 2 * row);
+    if (!std::equal(even, even + row, even + row)) return {};
+    std::copy(even, even + row, frame.data() + (static_cast<size_t>(y) * row));
+  }
+  return frame;
+}
+
+std::string frame_crc(const std::vector<uint8_t>& frame) {
+  if (frame.empty()) return "not-a-screenshot";
+  uLong crc = crc32(0L, nullptr, 0);
+  crc = crc32(crc, frame.data(), static_cast<uInt>(frame.size()));
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%08lX", crc);
+  return buf;
+}
+
+std::filesystem::path shot_path(const char* name) {
+  return std::filesystem::temp_directory_path() / name;
+}
+
+}  // namespace
+
+TEST_F(IpcCanonicalFrameTest, ScreenshotIsTheMachineFrameRowsDoubled) {
+  stop_machine();
+  std::filesystem::path const png = shot_path("koncepcja-test-shot.png");
+  std::error_code ec;
+  std::filesystem::remove(png, ec);
+  EXPECT_EQ("OK\n", send_command("screenshot " + png.string()));
+  EXPECT_EQ(machine_frame_crc(), frame_crc(screenshot_frame(png)));
+  std::filesystem::remove(png, ec);
+}
+
+TEST_F(IpcServerTest, ScreenshotWithoutAMachineIsRefused) {
+  ASSERT_EQ(nullptr, subcycle_bridge_framebuffer());
+  bool const saved_paused = CPC.paused;
+  bool const saved_emu_paused = g_emu_paused.load();
+  CPC.paused = true;
+  g_emu_paused.store(true);
+  std::filesystem::path const png = shot_path("koncepcja-test-none.png");
+  EXPECT_EQ("ERR 503 no-machine\n", send_command("screenshot " + png.string()));
+  EXPECT_FALSE(std::filesystem::exists(png));
+  CPC.paused = saved_paused;
+  g_emu_paused.store(saved_emu_paused);
+}
+
+// Each PNG of the series is the frame its step stopped on: this ROM flips the
+// border every frame, so a picture of any other frame does not match.
+TEST_F(IpcFlashingFrameTest, FramesDumpPngSeriesIsEachStepsFrame) {
+  stop_machine();
+  std::filesystem::path const dir =
+      std::filesystem::temp_directory_path() / "koncepcja-test-series";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir);
+  std::string reply;
+  std::thread client([&] {
+    reply = send_command("frames dump " + (dir / "f_%d.png").string() + " 3");
+  });
+  // This thread is the frame runner: it turns each step's frame, and notes
+  // the picture the machine stopped on.
+  std::vector<std::string> stopped_on;
+  for (int i = 0; i < 3; ++i) {
+    if (!wait_until_running() || !finish_frame_step()) break;
+    stopped_on.push_back(machine_frame_crc());
+  }
+  client.join();
+  ASSERT_EQ(3u, stopped_on.size()) << reply;
+  EXPECT_EQ("OK saved=3\n", reply);
+  EXPECT_NE(stopped_on[0], stopped_on[1]);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(
+        stopped_on[i],
+        frame_crc(screenshot_frame(dir / ("f_" + std::to_string(i) + ".png"))))
+        << "frame " << i;
+  }
+  std::filesystem::remove_all(dir, ec);
+}
+
+// A frame the series cannot copy fails the dump, as for the GIF: the machine
+// goes away between frame 1 and frame 2 of 3.
+TEST_F(IpcCanonicalFrameTest, FramesDumpPngThatLosesTheMachineSaysHowFarItGot) {
+  stop_machine();
+  std::filesystem::path const base = shot_path("koncepcja-test-lost");
+  std::error_code ec;
+  std::string reply;
+  std::thread client(
+      [&] { reply = send_command("frames dump " + base.string() + " 3"); });
+  bool const first_armed = wait_until_running();
+  bool const first_ran = first_armed && finish_frame_step();
+  bool const second_armed = first_ran && wait_until_running();
+  bridge_->stop();
+  stop_machine();
+  client.join();
+  ASSERT_TRUE(first_armed && first_ran && second_armed) << reply;
+  EXPECT_EQ("ERR 503 no-machine frames=1 of 3\n", reply);
+  std::filesystem::remove(base.string() + "_0000.png", ec);
+}
+
+// A copy of a running machine's frame is one whole frame, never rows of two.
+TEST_F(IpcFlashingFrameTest, ScreenshotOfARunningMachineIsOneWholeFrame) {
+  std::set<std::string> whole;
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame());
+    whole.insert(machine_frame_crc());
+  }
+  ASSERT_GE(whole.size(), 2u);
+
+  CPC.paused = false;
+  g_emu_paused.store(false);
+  std::atomic<bool> stop{false};
+  std::atomic<unsigned> turns{0};
+  std::thread runner([&] {
+    while (!stop.load()) {
+      if (emu_headless_turn())
+        turns.fetch_add(1);
+      else
+        std::this_thread::yield();
+    }
+  });
+  std::filesystem::path const png = shot_path("koncepcja-test-running.png");
+  std::vector<std::string> shots;
+  for (int i = 0; i < 12; ++i) {
+    std::string const reply = send_command("screenshot " + png.string());
+    shots.push_back(reply == "OK\n" ? frame_crc(screenshot_frame(png)) : reply);
+  }
+  unsigned const turned = turns.load();
+  stop.store(true);
+  runner.join();
+  ASSERT_GE(turned, 12u) << "the runner did not run beside the screenshots";
+  // Which of the frames each one caught is up to timing: a steady two
+  // frames per PNG catches the same one every time, so only wholeness is
+  // asserted. That the frames change under the copies is shown above.
+  for (const std::string& shot : shots)
+    EXPECT_EQ(1u, whole.count(shot)) << "a torn screenshot: " << shot;
+  std::error_code ec;
+  std::filesystem::remove(png, ec);
+}
+
+// The text IPC's `disasm` output, byte for byte: the decoder grew a reader
+// form for --connect (beads-3sp.6), and a normal instance's text is pinned.
+TEST_F(IpcServerTest, DisasmTextIsUnchanged) {
+  send_command("mem write 0x9000 CD05403E42DDCB7F061805");
+  EXPECT_EQ(send_command("disasm 0x9000 4"),
+            "OK\n"
+            "9000:   cd0540 call $4005\n"
+            "9003:     3e42 ld a,$42\n"
+            "9005: ddcb7f06 rlc (ix+$7f)\n"
+            "9009:     1805 jr $05  ; $9010\n");
+}

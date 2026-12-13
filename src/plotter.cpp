@@ -6,9 +6,11 @@
 
 #include "plotter.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <string>
 
 #include "log.h"
 
@@ -491,17 +493,26 @@ void HpglPlotter::cmd_IW(const std::vector<float>& p) {
 
 // ── SVG Export ────────────────────────────────────────────────────────
 
-bool HpglPlotter::export_svg(const std::string& path) const {
-  return plotter_export_svg_segments(segments_, char_height_, path);
+bool HpglPlotter::export_svg(const std::string& path,
+                             PlotExportError& err) const {
+  return plotter_export_svg_segments(segments_, char_height_, path, err);
 }
 
-// Free-function SVG writer over a segment list — shared by the legacy
+// Free-function SVG writer over a segment list — shared by
 // HpglPlotter above and the sub-cycle plotter Device's page (plotter_view).
 bool plotter_export_svg_segments(const std::vector<PlotSegment>& segments,
-                                 float char_height_cm,
-                                 const std::string& path) {
+                                 float char_height_cm, const std::string& path,
+                                 PlotExportError& err) {
+  err = PlotExportError{};
   FILE* f = fopen(path.c_str(), "w");
-  if (!f) return false;
+  if (!f) {
+    err.kind = PlotExportError::Kind::CannotOpen;
+    err.reason = std::strerror(errno);
+    LOG_ERROR("HP-GL: SVG export to " << path << " failed: " << err.text());
+    return false;
+  }
+  // Start clean so a failed write reports its own errno, not a stale one.
+  errno = 0;
 
   // SVG coordinate system: Y is flipped (HP-GL Y-up → SVG Y-down)
   // Viewbox covers the full plotter area
@@ -597,7 +608,18 @@ bool plotter_export_svg_segments(const std::vector<PlotSegment>& segments,
   }
 
   fprintf(f, "</svg>\n");
-  fclose(f);
+  // One check covers every fprintf above: the stream's error flag is sticky,
+  // and fclose() flushes the tail (where a full disk usually shows up).
+  bool const write_failed = ferror(f) != 0;
+  int const write_errno = errno;  // set by the failed fprintf, if any
+  int const close_rc = fclose(f);
+  if (close_rc != 0 || write_failed) {
+    int const e = close_rc != 0 ? errno : write_errno;
+    err.kind = PlotExportError::Kind::WriteError;
+    err.reason = e != 0 ? std::strerror(e) : "unknown error";
+    LOG_ERROR("HP-GL: SVG export to " << path << " failed: " << err.text());
+    return false;
+  }
   LOG_INFO("HP-GL: exported SVG to " << path);
   return true;
 }

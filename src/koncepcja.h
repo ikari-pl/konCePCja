@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #ifdef _MSC_VER
 #include "compat/msvc_compat.h"
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "phazer_type.h"
+#include "serial_config.h"
 #include "types.h"
 
 class InputMapper;
@@ -179,9 +181,14 @@ struct t_slot {
 
 enum class JoystickEmulation : std::uint8_t {
   None = 0,
+  // Host keys drive the CPC joystick (arrows + Z/X).
   Keyboard = 1,
+  // Host mouse drives the CJoy (AMX-style); see CPCscancodeFromMouse.
   Mouse = 2,
-  Last = 3,
+  // A physical stick presses CPC keyboard keys instead of joystick bits,
+  // for games that never read the joystick port.
+  JoystickToKeys = 3,
+  Last = 4,
 };
 
 enum class KeyboardSupportMode : std::uint8_t {
@@ -193,6 +200,56 @@ enum class KeyboardSupportMode : std::uint8_t {
 
 JoystickEmulation nextJoystickEmulation(JoystickEmulation current);
 std::string JoystickEmulationToString(JoystickEmulation value);
+
+// Press/release one control (one vjoy::VJOY_* bit) of controller `slot`
+// (0 or 1). Every SDL gamepad/joystick event ends here; the joystick
+// emulation mode decides what the control presses (kon_cpc_ja.cpp).
+void controller_apply_bit(int slot, unsigned bit, bool pressed);
+
+// Release every CPC key the controllers hold, as the current mode and
+// bindings pressed them, and forget them. Call it before anything changes
+// what a control presses (the mode, a binding).
+void controller_release_all();
+
+// The one way to change the joystick emulation mode (F7, the Settings combo,
+// Revert): releases what the old mode pressed, sets the mode and rebuilds the
+// host key map, which depends on it.
+void set_joystick_emulation_mode(JoystickEmulation mode);
+
+// Config keys for the six CPC keys a stick presses in
+// JoystickEmulation::JoystickToKeys, in the order up, down, left, right,
+// fire1, fire2. One list, so the loader and the writer cannot drift.
+inline constexpr const char* kJoyToKeySlots[6] = {
+    "joy_to_keys_up",    "joy_to_keys_down",  "joy_to_keys_left",
+    "joy_to_keys_right", "joy_to_keys_fire1", "joy_to_keys_fire2",
+};
+// Their defaults: cursor keys, Space and Return.
+inline constexpr const char* kJoyToKeyDefaults[6] = {
+    "CPC_CUR_UP",    "CPC_CUR_DOWN", "CPC_CUR_LEFT",
+    "CPC_CUR_RIGHT", "CPC_SPACE",    "CPC_RETURN",
+};
+
+// Expansion-device settings from the config file. loadConfiguration() fills
+// this and saveConfiguration() writes it back; neither touches the device
+// globals (g_silicon_disc, g_amdrum, ...), which is what lets a test load a
+// config without switching devices on or off for every test after it.
+// apply_device_config() pushes it into the globals at startup and
+// capture_device_config() pulls the live state back before a save.
+struct t_DeviceConfig {
+  bool silicon_disc = false;  // [system] silicon_disc
+  bool smartwatch = false;    // [system] smartwatch
+  bool picogx = false;        // [system] picogx - PicoGX cart save channel
+  int picogx_busy_ms = 100;   // [system] picogx_busy_ms
+  bool amdrum = false;        // [sound] amdrum
+  bool disk_sounds = false;   // [sound] disk_sounds
+  bool tape_sounds = false;   // [sound] tape_sounds
+  bool amx_mouse = false;     // [input] amx_mouse
+  bool symbiface = false;     // [peripheral] symbiface
+  // [peripheral] ide_master / ide_slave: attached only when symbiface is on.
+  std::string ide_master;
+  std::string ide_slave;
+  SerialConfig serial;  // [peripheral] serial_*
+};
 
 class t_CPC {
  public:
@@ -217,6 +274,10 @@ class t_CPC {
   unsigned int keyboard;
   KeyboardSupportMode keyboard_support_mode = KeyboardSupportMode::Direct;
   JoystickEmulation joystick_emulation;
+  // CPC keys a physical stick presses in JoystickEmulation::JoystickToKeys,
+  // as CPC_KEYS values: {up, down, left, right, fire1, fire2}. Filled by
+  // loadConfiguration() from system.joy_to_keys_* (defaults: cursor + space).
+  int joy_to_keys[6] = {0, 0, 0, 0, 0, 0};
   unsigned int joysticks;
   unsigned int joystick_menu_button;
   unsigned int joystick_vkeyboard_button;
@@ -257,8 +318,6 @@ class t_CPC {
                                // (2*scr_bps if doubling Y)
   unsigned int scr_green_mode;
   unsigned int scr_green_blue_percent;
-  unsigned char* scr_base;  // begining of current line in the SDL back_surface
-  unsigned char* scr_pos;   // current position in the SDL back_surface
   bool scr_is_ogl;
 
   int devtools_scale;
@@ -278,7 +337,6 @@ class t_CPC {
   unsigned int snd_volume;
   unsigned int snd_pp_device;
   unsigned int snd_buffersize;
-  unsigned char* snd_bufferptr;
   union {
     struct {
       unsigned int low;
@@ -288,6 +346,11 @@ class t_CPC {
   } snd_cycle_count_init;
 
   std::string kbd_layout;
+  // [input] host_chords: 1 = Cmd/Ctrl+K/O/S drive the host UI (default); 0 on
+  // Linux/Windows returns Ctrl+K/O/S to the CPC. See host_chords.h.
+  unsigned int host_chords;
+
+  t_DeviceConfig devices;
 
   unsigned int max_tracksize;
 
@@ -323,12 +386,26 @@ class t_CPC {
   std::vector<std::string> mru_snaps;
   std::vector<std::string> mru_carts;
 
+  // [ipc] binary_port_enabled: whether the KCPC binary server (port 6545,
+  // docs/protocol/kcpc-binary-v1.md) is started. Read once at startup.
+  bool binary_port_enabled = true;
+
   // M4 Board HTTP server config
   int m4_http_port = 8080;
   std::string m4_bind_ip = "127.0.0.1";
 
   class InputMapper* InputMapper;
 };
+
+// The board's audio is always interleaved s16 stereo at 44.1 kHz
+// (subcycle::kAudioHz), so the [sound] format fields are fixed at that: the
+// SDL stream and the WAV/AVI headers read them. Every path that sets them
+// from a file (the config, a profile) ends here.
+inline void cpc_force_board_audio_format(t_CPC& cpc) {
+  cpc.snd_playback_rate = 2;  // 44100
+  cpc.snd_bits = 1;           // 16-bit
+  cpc.snd_stereo = 1;
+}
 
 struct t_CRTC {
   unsigned int requested_addr;
@@ -474,7 +551,6 @@ struct PsgScopeCapture {
 extern PsgScopeCapture g_psg_scope;
 
 struct t_VDU {
-  int scrln;
   int scanline;
   unsigned int flag_drawing;
   unsigned int frame_completed;
@@ -550,12 +626,6 @@ extern std::atomic<bool> g_emu_paused;  // true while Z80 thread is halted
 extern std::atomic<bool>
     g_z80_idle;  // true when Z80 thread is NOT inside z80_execute()
 extern FrameSignal g_frame_signal;  // back_surface handoff between threads
-// Protects imgui_state stats fields written by Z80 thread, read by render
-// thread. Lock before reading/writing: frame_time_*_us, z80_time_avg_us,
-// display_time_avg_us, sleep_time_avg_us, audio_underruns,
-// audio_near_underruns, audio_pushes, audio_queue_*_ms,
-// audio_push_interval_max_us.
-extern std::mutex g_imgui_stats_mutex;
 
 // kon_cpc_ja.cpp
 void set_osd_message(const std::string& message,
@@ -566,6 +636,9 @@ void ga_memory_manager();
 void memory_set_read_bank(int slot, byte* ptr);
 void memory_set_write_bank(int slot, byte* ptr);
 bool driveAltered();
+// What the quit dialog asks about: driveAltered(), or a Symbiface II IDE
+// image with unsaved writes (beads-nfz8). The other prompts use driveAltered().
+bool quitLosesWrites();
 
 // True once koncpc_main() has read the configuration file into CPC.  Guards
 // every write-back of the real config, so a process that never loaded it --
@@ -599,17 +672,187 @@ class CpcStopCoordinationGuard {
   uint64_t breakpoint_generation_ = 0;
 };
 
+// How long a pause lease (and cpc_wait_until_idle() by default) waits for the
+// Z80 thread to leave z80_execute(). A frame is at most tens of ms even on the
+// Faithful tier, so reaching this means the thread is stuck; waiting longer
+// would only hang the IPC server or the UI along with it.
+constexpr int kCpcIdleTimeoutMs = 5000;
+// Once a wait has timed out, later waits give up after this instead, until
+// the thread is seen idle again: a stuck thread must not cost the UI another
+// full kCpcIdleTimeoutMs freeze on every click. Still several frames long, so
+// a thread that was only slow recovers on the next attempt.
+constexpr int kCpcIdleRetryMs = 250;
+// The bound in force (kCpcIdleTimeoutMs unless a test lowers it, so a
+// fail-closed test proves the cap without waiting out the production value).
+int cpc_idle_timeout_ms();
+void cpc_set_idle_timeout_ms(int timeout_ms);
+
 // RAII ownership of a destructive pause critical section.
 //
 // Acquires a pause lease, pauses the machine, and (by default) waits until the
 // Z80 thread is idle. While any lease is held, cpc_resume() is deferred:
-// it neither clears CPC.paused nor advances the resume epoch. Nested leases
-// are refcounted. Call release() before an intentional cpc_resume() that must
-// take effect while this scope is still alive.
+// it neither clears CPC.paused nor advances the resume epoch. Leases overlap
+// and are counted.
 //
-// Prefer this over bare cpc_pause_and_wait() whenever the caller then touches
-// shared machine/video state (reset, rebuild, snapshot, fullscreen, video
-// reinit, stepped Z80 state).
+// Hold one whenever the caller touches shared machine/video state (reset,
+// rebuild, snapshot, fullscreen, video reinit, stepped Z80 state), and check
+// idle() before doing so.
+//
+// A holder says how it lets go, with exactly one of three calls (beads-mk1w):
+//
+//   restore_run_state()  the operation borrowed the machine: put back what
+//                        was there (reg set, snapshot, disk, video reinit).
+//   release_stopped()    the operation is a stop somebody asked for: a step,
+//                        a machine that failed to build.
+//   release_running()    the operation promises a running machine: reset,
+//                        the start of a frame step.
+//
+// Never by hand (`release(); if (!was_paused) cpc_resume();`). That resumes
+// over a breakpoint that fired in the frame the lease waited out, leaves an
+// instant in which the machine is paused with no lease held (a real stop, to
+// cpc_stopped()), and does nothing at all while another lease is held. A
+// lease that just goes out of scope drops its count and nothing else: the
+// machine stays as it is and nobody is told why, which is right only for a
+// process on its way out.
+
+// Why the machine stopped, as it is announced. The numbers are the `reason` of
+// EVT_STOPPED in docs/protocol/kcpc-binary-v1.md.
+enum class CpcStopReason : uint8_t {
+  Paused = 1,        // somebody paused: a client, the text IPC, the GUI
+  Breakpoint = 2,    // execution reached a breakpoint
+  Watchpoint = 3,    // a watched memory range was read or written
+  IoBreakpoint = 4,  // a port comparator matched
+  StepDone = 5,      // a step finished where it was meant to
+  StepTimeout = 6,   // a walk hit its deadline
+  StepStalled = 7,   // a walk could make no progress
+};
+
+// Who asked for a stop or a run, and why: what the announcement of the run
+// state (below) says about it. Every pause, resume and lease exit takes one;
+// the default is "somebody, no KCPC request".
+struct CpcRunCause {
+  CpcStopReason reason = CpcStopReason::Paused;  // stops only
+  uint32_t client = 0;   // KCPC client_id whose request this is, or 0
+  uint32_t request = 0;  // that request's id, or 0
+  // The request is a step. On a run: a step starts, and the next stop ends
+  // it, whatever causes that stop. On a stop: a step ends here, which is
+  // announced even when the machine was stopped before it (a single step of
+  // a paused machine changes no run state, and still moved the registers).
+  bool step = false;
+  bool has_pc = false;  // stops: `pc` is where the machine stopped
+  word pc = 0;
+  // Stops at a breakpoint, a watchpoint or an I/O breakpoint: what was hit.
+  // `addr` is the breakpoint's address, the watched address or the port;
+  // `access` is 1 for a read (or IN) and 2 for a write (or OUT), 0 for an
+  // execution breakpoint; `value` is the data bus at a watch or I/O hit and
+  // `old_value` the byte a watched write replaced.
+  word addr = 0;
+  uint8_t access = 0;
+  byte value = 0;
+  byte old_value = 0;
+};
+
+enum class CpcRunEventKind : uint8_t { Stopped, Resumed, Reset };
+
+struct CpcRunEvent {
+  CpcRunEventKind kind = CpcRunEventKind::Stopped;
+  CpcStopReason reason = CpcStopReason::Paused;  // Stopped only
+  uint32_t cause_client = 0;
+  uint32_t cause_request = 0;
+  // Stopped: the KCPC client whose step this stop ends, or 0.
+  uint32_t step_client = 0;
+  word pc = 0;  // Stopped: the program counter at the stop
+  // Stopped at a breakpoint, watchpoint or I/O breakpoint: as in CpcRunCause.
+  word addr = 0;
+  uint8_t access = 0;
+  byte value = 0;
+  byte old_value = 0;
+};
+
+// The run state is announced, not sampled. Three things settle it, all under
+// the pause mutex: cpc_pause(), a resume that is applied, and the last pause
+// lease letting go. At each of them the state that now holds is compared with
+// the one last announced and the observer is called only when they differ.
+// A lease that pauses a running machine and runs it again is therefore never
+// announced: while any lease is held the state is not settled.
+//
+// A stop is announced once it has happened, not when it was asked for: a
+// pause from another thread leaves the frame in flight to finish, and the
+// announcement waits until the frame runner is parked, so that its `pc` and
+// the frame count are the ones a read that follows it sees.
+//
+// The observer runs under the pause mutex, on whichever thread settled the
+// state (the frame runner included). It must not block, allocate, or call
+// anything that pauses, resumes or takes a lease. One observer; nullptr for
+// none.
+using CpcRunStateObserver = void (*)(const CpcRunEvent&);
+void cpc_set_run_state_observer(CpcRunStateObserver observer);
+// The state last announced, and whether a step is in progress. Lock-free:
+// safe on paths a running machine hits per request.
+bool cpc_announced_stopped();
+bool cpc_step_active();
+// The frame runner calls this whenever it finds the machine paused and has
+// parked: a stop that was asked for while a frame ran is announced here.
+void cpc_runner_parked();
+// Tells the observer the CPC was reset. emulator_reset() calls it.
+void cpc_announce_reset(const CpcRunCause& cause);
+
+// A walk: a step that runs and stops the machine as often as it needs to on
+// its way (step over a call, step out of a routine, run to an address). It
+// is one step to everybody else. While a walk is open:
+//
+//   - the stops it passes through are not announced. cpc_announced_stopped()
+//     still follows them, so the walk itself can wait for one without taking
+//     the pause mutex: that is the lock-free "stopped, not merely leased"
+//     signal (beads-pja3). g_emu_paused is not it: a pause lease sets that
+//     for the length of somebody's memory write, and a walk that took it for
+//     a stop ended half way with the machine still running;
+//   - the first time it runs a stopped machine is announced as a resume that
+//     names the step;
+//   - when the last walk closes, the step ends with one stop, announced with
+//     the verdict the walk gave last: it finished, timed out, stalled, or was
+//     stopped by something else (a breakpoint, somebody's pause), which is
+//     then announced as what it was.
+//
+// Walks nest (the step-out walk runs to an address for every call it skips)
+// and only the outermost one announces. `step` names the request, for the
+// events; a walk that opens while a step is already in progress joins it.
+// Somebody's pause during a walk (cpc_pause(), a lease let go with
+// release_stopped()) also sets cpc_walk_interrupted(), which every walk
+// polls: the machine may be stopped already at that moment, and then there
+// is no stop to wait for.
+void cpc_walk_begin(const CpcRunCause& step = {});
+void cpc_walk_end();
+// How the step ended, unless something says otherwise later: the latest
+// verdict stands. `outcome.reason` is StepDone, StepTimeout or StepStalled,
+// or Breakpoint with `pc` and `addr` for a breakpoint the walk met while it
+// was single-stepping (the probe is blind there, so nobody else noted it).
+void cpc_walk_verdict(const CpcRunCause& outcome);
+void cpc_walk_verdict(CpcStopReason reason);
+// The step ended because something else stopped the machine. The stop is
+// announced as what it was: the breakpoint that was hit, the pause. This is
+// also what a walk that gave no verdict ends with.
+void cpc_walk_stopped_by_other();
+// One walk, for the length of a scope.
+class CpcWalk {
+ public:
+  explicit CpcWalk(const CpcRunCause& step = {}) { cpc_walk_begin(step); }
+  ~CpcWalk() { cpc_walk_end(); }
+  CpcWalk(const CpcWalk&) = delete;
+  CpcWalk& operator=(const CpcWalk&) = delete;
+};
+// Whether somebody asked for a stop since the outermost walk opened.
+// Lock-free.
+bool cpc_walk_interrupted();
+// Ends the walk in progress, if there is one, as a pause would, without
+// pausing anything: for a core that is shutting down.
+void cpc_walk_interrupt();
+// Runs the machine for a walk and gives the resume epoch the run belongs to.
+// Not while a pause lease is held (the walk tries again shortly: a lease is
+// one operation long), and not once the walk has been interrupted.
+enum class CpcWalkRun : uint8_t { Running, LeaseHeld, Interrupted };
+CpcWalkRun cpc_walk_run(uint64_t& epoch);
+
 enum class CpcPauseLeaseMode {
   WaitImmediately,  // pause + wait for g_z80_idle (default)
   PauseOnly,        // pause under lease; caller must call wait() after any
@@ -619,35 +862,132 @@ enum class CpcPauseLeaseMode {
 class CpcPauseLease {
  public:
   explicit CpcPauseLease(
-      CpcPauseLeaseMode mode = CpcPauseLeaseMode::WaitImmediately);
+      CpcPauseLeaseMode mode = CpcPauseLeaseMode::WaitImmediately,
+      int idle_timeout_ms = -1);  // -1: cpc_idle_timeout_ms()
   ~CpcPauseLease();
   CpcPauseLease(const CpcPauseLease&) = delete;
   CpcPauseLease& operator=(const CpcPauseLease&) = delete;
   CpcPauseLease(CpcPauseLease&& other) noexcept;
   CpcPauseLease& operator=(CpcPauseLease&&) = delete;
 
+  // Whether the machine was paused before this lease, or, when other leases
+  // were already held, before the first of them: never "paused" merely
+  // because another holder's lease had paused it. For reporting (a KCPC read
+  // stamps its reply with it). Not for deciding whether to resume: that is
+  // restore_run_state()'s job, and it knows about stops that came later.
   bool was_paused() const { return was_paused_; }
   bool active() const { return active_; }
-  void wait();     // spin until g_z80_idle (idempotent if already waited)
-  void release();  // drop the lease early; machine stays paused
-  // Drop the lease and resume if this holder found the machine running.
-  // Error paths that return before the success-path resume must call this
-  // (the destructor only releases the count — it never resumes).
+  // True once the Z80 thread is known idle. False after a wait that timed
+  // out: the machine is paused (the lease still holds it) but a frame may be
+  // running, so the holder must NOT touch machine state. Fail closed: call
+  // restore_run_state() and report the failure (IPC: ERR 409 z80-not-idle).
+  //
+  // Idle also means alone among the holders that may change the machine
+  // (beads-nhfy): a holder on another thread that went idle first keeps it
+  // until it lets go, and this one waits for that within the same bound. A
+  // thread that already holds the machine does not wait for itself, nor does
+  // the frame runner inside its own turn.
+  bool idle() const { return idle_; }
+  // Wait (bounded) for g_z80_idle, then for any holder on another thread to
+  // let go; returns idle(). Idempotent once idle.
+  bool wait();
+  // For a holder that waits for another thread which takes a lease of its
+  // own (IPC `profile load` waits for the main thread's rebuild): lets that
+  // thread have the machine while wait_for_it() runs, keeping it paused, and
+  // takes it back afterwards. False when it could not be taken back within
+  // the bound: idle() is then false and the holder must not touch the
+  // machine.
+  bool lend(const std::function<void()>& wait_for_it);
+  // Drop the lease and put the run state back: run the machine if it was
+  // running before the first of the leases now held and nobody has stopped
+  // it since. With other leases still held the machine stays theirs, and the
+  // last one to let go does this.
   void restore_run_state();
+  // Drop the lease and leave the machine stopped, as a stop somebody asked
+  // for: other holders will not run it again when they let go.
+  void release_stopped(const CpcRunCause& cause = {});
+  // Drop the lease and run the machine, whatever state it was found in. With
+  // other leases still held it runs when the last of them lets go (unless
+  // somebody stops it first).
+  void release_running(const CpcRunCause& cause = {});
+  // Runs read() while this is the only lease held, and keeps it the only one
+  // until read() returns: a new lease waits for the pause mutex this holds.
+  // For a holder that only copies out of the machine and must not do so
+  // while another holder is changing it (a KCPC read that fell back to a
+  // lease, against a machine rebuild reallocating the RAM it is copying).
+  // Waits up to timeout_ms for the other holders to let go; false when they
+  // did not, or the lease is not idle, and read() was then not called.
+  // read() must only copy: every pause, resume and lease waits for it.
+  bool read_alone(const std::function<void()>& read, int timeout_ms);
+  // The same for a holder that changes the machine and must not do so while
+  // another holder is changing or rebuilding it (a KCPC write, against a
+  // rebuild reallocating the RAM it writes to). change() has to be short and
+  // must not pause, resume or take a lease: all of those wait for it.
+  bool change_alone(const std::function<void()>& change, int timeout_ms) {
+    return read_alone(change, timeout_ms);
+  }
 
  private:
   void acquire(CpcPauseLeaseMode mode);
+  void release();  // drop the count only; what the destructor does
+  bool claim_machine(int timeout_ms);
+  void let_go_of_machine_locked();
   bool was_paused_ = false;
   bool active_ = false;
-  bool waited_ = false;
+  bool idle_ = false;
+  bool owns_ = false;  // counted in the machine's holder (claim_machine())
+  uint64_t hold_id_ = 0;
+  int idle_timeout_ms_ = -1;
 };
 
-void emulator_reset();
-void cpc_pause();
+// Announced as a reset to the run-state observer, with `cause`.
+void emulator_reset(const CpcRunCause& cause = {});
+// True when the machine is paused and no CpcPauseLease is held: somebody
+// stopped it and nobody is about to put the run state back. A lease pauses
+// the machine for the length of one operation; code that waits for emulated
+// time to pass (a frame step) must not take that for the machine having been
+// stopped under it, and asks this instead of reading CPC.paused.
+bool cpc_stopped();
+// Calls read() if the machine is stopped right now -- paused, no pause lease
+// held, the frame runner idle -- and keeps it stopped until read() returns: a
+// resume, a pause lease and the frame runner all wait for the pause mutex this
+// holds. False when the machine is not in that state; read() was then not
+// called and nothing waited.
+//
+// This is how a tool reads a stopped machine without becoming a reason for a
+// Run to be refused. A CpcPauseLease would do for the read itself, but
+// cpc_resume() does nothing while any lease is held, so a client polling a
+// paused machine through leases swallows the user's Run now and then. read()
+// must only copy: every pause and resume in the process waits for it.
+bool cpc_read_while_stopped(const std::function<void()>& read);
+
+// True on the frame runner while it is inside a frame turn (EmuFrameTurn):
+// the IPC events it runs, at a watched write or in the frame epilogue. Such a
+// caller already has the machine; waiting for a frame boundary would be
+// waiting for itself.
+bool cpc_in_frame_turn();
+void cpc_pause(const CpcRunCause& cause = {});
 uint64_t cpc_resume();
 // Like cpc_resume(), but reports whether a pause lease deferred the call.
 // False means the machine is still paused because a CpcPauseLease is held.
-bool cpc_resume_applied();
+bool cpc_resume_applied(const CpcRunCause& cause = {});
+// Runs the machine, and is never dropped. cpc_resume() does nothing while a
+// pause lease is held, which is right for a caller that only undoes its own
+// pause and wrong for one that was asked to run the machine: its request
+// vanished whenever another actor happened to hold a lease (beads-pja3).
+// Here the run is recorded for the lease chain instead, and the machine runs
+// when the last holder lets go, unless somebody stops it first. True when
+// the machine is running on return, false when a lease deferred it.
+bool cpc_run(const CpcRunCause& cause = {});
+// system.auto_pause: what the main window tells the machine. Left: the
+// window lost focus or the pointer, or was minimised. Returned: it got focus
+// or the pointer back. No-op while CPC.auto_pause is 0. Main thread only.
+enum class CpcAutoPauseSignal : uint8_t { Left, Returned };
+void cpc_auto_pause(CpcAutoPauseSignal signal);
+// The resume epoch: a number that changes whenever somebody runs a stopped
+// machine. A pause lease that pauses a running machine and puts it back does
+// not change it (the run it interrupted goes on), so the holder of an epoch
+// can tell "my run is still the run" across other actors' leases. Lock-free.
 uint64_t cpc_resume_epoch();
 bool cpc_pause_if_epoch(uint64_t expected_epoch);
 // Spin until the Z80 thread has left z80_execute(). cpc_pause_if_epoch() only
@@ -655,24 +995,51 @@ bool cpc_pause_if_epoch(uint64_t expected_epoch);
 // transitions, NOT execution — so a caller that then touches Z80 state from
 // another thread must wait here first. No-op in headless mode.
 //
-// Returns false if `timeout_ms` elapsed first (0 = wait forever, the legacy
-// behaviour). A deadline-bounded caller must pass a bound: an unbounded spin
-// nested inside a bounded walk can outlive the walk's own deadline with no
-// diagnostic if the Z80 thread never goes idle.
-bool cpc_wait_until_idle(int timeout_ms = 0);
+// Returns false if `timeout_ms` elapsed first. Always bounded: a Z80 thread
+// that never goes idle must not take the IPC server or the UI down with it.
+// -1 (the default) means cpc_idle_timeout_ms().
+bool cpc_wait_until_idle(int timeout_ms = -1);
+// Wait until a stop asked for has happened: cpc_announced_stopped(). A pause
+// only stops the machine between frames, so in the threaded loop the frame
+// in flight runs on after the request, and a reply sent then calls a running
+// machine stopped (beads-wrkg, beads-veb0). The stop is announced when the
+// frame runner parks. Bounded by cpc_idle_timeout_ms(), since a pause lease
+// another actor holds delays the announcement until it lets go, and ended at
+// once when `should_abort` says so (a server shutting down). False if it
+// ended before the stop was announced.
+bool cpc_wait_announced_stopped(const std::function<bool()>& should_abort = {});
 // Atomically commits a staged engine breakpoint only if no later resume has
 // invalidated it. Publishes the hit after the paused state is visible.
+//
+// `hit` says what is announced (reason, and the address, access and values
+// of the hit); `hook_pc` and `watchpoint` are what the breakpoint hit hook is
+// given, as before.
 bool cpc_commit_breakpoint_stop(uint64_t hit_epoch, uint64_t arming_generation,
-                                word pc, bool watchpoint);
-// cpc_pause() + spin until the Z80 thread is not inside z80_execute().
-// Holds a pause lease only for the duration of the wait (so concurrent Resume
-// cannot defeat going idle). The lease is released before return — callers that
-// then enter a destructive critical section must hold CpcPauseLease across that
-// section. No-op wait in headless mode (single-threaded; pause is sufficient).
-void cpc_pause_and_wait();
-void bin_load(const std::string& filename, const size_t offset);
-bool dumpScreenTo(const std::string& path);
+                                const CpcRunCause& hit, word hook_pc,
+                                bool watchpoint);
+namespace kcpc {
+enum class Status : std::uint16_t;
+}  // namespace kcpc
+enum class BinLoadResult : std::uint8_t {
+  Ok,
+  FileError,  // missing, unreadable, empty or too big
+  NotIdle,    // the Z80 thread would not stop; nothing was written
+};
+// Copy a raw binary into RAM at `offset` and launch it through MC START
+// PROGRAM.
+BinLoadResult bin_load(const std::string& filename, const size_t offset);
+// Save the machine's canonical frame to `path` as a PNG, each row shown twice
+// (768x544 RGBA), copied through the KCPC gate like `hash frame`
+// (kcpc_host_frame_copy()), so it is one whole frame from any thread and the
+// same picture in every build (beads-2hoi). kOk when saved, kInternal when the
+// file could not be written, else why the copy was refused (kNotPresent with
+// no machine, kBusy, kShuttingDown).
+kcpc::Status dumpScreenTo(const std::string& path);
 void dumpScreen();
+// Save an RGB24 frame (768x272, packed) to `path` the way dumpScreenTo()
+// does. kOk, or kInternal when the file could not be written.
+kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb24,
+                                   const std::string& path);
 int emulator_init();
 
 // Rebuild the emulated machine safely, and report whether it worked.
@@ -687,6 +1054,26 @@ int emulator_init();
 // Restores whatever run state the caller was in. Returns emulator_init()'s
 // code; non-zero means the machine is NOT usable and is left paused.
 int koncpc_rebuild_machine();
+
+// Put another cartridge in the port of the built machine. THE way to load a
+// cartridge after boot: the menus, drag and drop and the text IPC all come
+// here. Loading frees the image the board reads through a raw pointer, so it
+// is done with the machine held, the board is pointed at the new image, and
+// the machine is reset to boot it. A file that is refused changes nothing:
+// the cartridge that was in the port stays, as does CPC.cartridge.file.
+// Returns 0, the loader's ERR_* code, or ERR_Z80_NOT_IDLE. Restores the
+// caller's run state.
+int cpc_cartridge_insert(const std::string& path);
+// The load and the re-attach alone, without the reset, for a caller that
+// holds the machine itself (a pause lease that is idle).
+int cpc_cartridge_swap(const std::string& path);
+// Called after every rebuild that worked, on the thread that rebuilt, while
+// that thread still holds its pause lease: nothing clocks the new machine
+// yet, so the hook may read it. `was_paused` is the run state the rebuild is
+// about to put back. It must not pause, resume or take a lease. One hook;
+// nullptr removes it.
+using CpcMachineRebuiltHook = void (*)(bool was_paused);
+void cpc_set_machine_rebuilt_hook(CpcMachineRebuiltHook hook);
 int video_set_palette();
 void video_update_palette_entry(int index, uint8_t r, uint8_t g, uint8_t b);
 void init_joystick_emulation();
@@ -700,6 +1087,8 @@ unsigned int koncpc_fullscreen_toggle_target(
     std::optional<bool> window_is_fullscreen);
 // Whether the main window is fullscreen right now; nullopt without a window.
 std::optional<bool> koncpc_main_window_is_fullscreen();
+// The main window's size in window coordinates; 0x0 without a window.
+void koncpc_main_window_size(int& w, int& h);
 // Registers that hand a RAM program at `entry` to the firmware's MC START
 // PROGRAM (&BD16) — the launch RUN" performs. Used by -i/--inject.
 class t_z80regs;
@@ -707,6 +1096,10 @@ void koncpc_firmware_launch_regs(t_z80regs& regs, word entry);
 // True when the byte at &BD16 is a firmware jumpblock entry (RST 1 or JP):
 // MC START PROGRAM is there to be called.
 bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16);
+// The three bytes at &BD16 `now` and as the power-on fill left them: the
+// jumpblock is built when it has an entry opcode there that the fill did not
+// put there.
+bool koncpc_firmware_jumpblock_built(const byte* now, const byte* at_power_on);
 bool koncpc_firmware_jumpblock_ready();
 // The -i launch: through the firmware when its jumpblock is present, else a
 // direct entry (a prepared ROM without firmware).
@@ -727,6 +1120,22 @@ void mouse_init();
 int video_init();
 void video_shutdown();
 void cleanExit(int returnCode, bool askIfUnsaved = true);
+// The main loop's share of quitting, for a loop of its own (--connect): a
+// SIGTERM/SIGINT ends the process without a dialog; an SDL_EVENT_QUIT carries
+// the exit code an off-main cleanExit() posted, or is a gesture.
+void koncpc_quit_on_signal();
+void koncpc_quit_from_sdl_event();
+#ifdef KONCPC_SDL
+// The window's display scale changed, or it moved (off every display, say).
+union SDL_Event;
+void koncpc_handle_window_geometry_event(const SDL_Event& event);
+// A gamepad or raw joystick event (hotplug, button, axis): what it presses
+// goes through controller_apply_bit() and the input sink.
+void koncpc_handle_controller_event(const SDL_Event& event);
+#endif
+// Main thread only: the user answered a quit dialog of the UI's own with
+// "Quit anyway", so the unsaved disc and IDE writes are dropped.
+void cleanExitQuitAnyway(int returnCode);
 
 extern bool g_headless;
 
@@ -754,8 +1163,22 @@ std::string getConfigurationFilename(bool forWrite = false);
 // missing file or a non-CPC ROM clears the slot and still returns 0.
 int load_expansion_rom_slot(int slot, const std::string& rom_file);
 
+// Fill CPC from the config file. Expansion-device settings land in
+// CPC.devices only; apply_device_config() makes them live.
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename);
+// Write CPC (including CPC.devices) back to the file, as is: the serializer.
+// Runtime saves go through koncpc_save_live_configuration().
 bool saveConfiguration(t_CPC& CPC, const std::string& configFilename);
+// CPC.devices -> the device globals (enables, Silicon Disc init, IDE images,
+// serial backend). Startup runs it once after loadConfiguration().
+void apply_device_config(const t_CPC& CPC);
+// The device globals -> CPC.devices, so a save persists runtime toggles.
+void capture_device_config(t_CPC& CPC);
+// The save every runtime path uses: capture_device_config(CPC), then
+// saveConfiguration(CPC, path). `serial_override`, when set, is written
+// instead of the live serial config (Options "save without restart").
+bool koncpc_save_live_configuration(
+    const std::string& path, const SerialConfig* serial_override = nullptr);
 
 void set_cursor_visibility(bool show);
 

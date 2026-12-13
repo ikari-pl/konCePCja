@@ -6,10 +6,13 @@
 #include <cctype>
 #include <chrono>
 #include <climits>
+#include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -24,31 +27,38 @@
 /* clang-format on */
 #endif
 
+#ifdef KONCPC_SDL
 #include "SDL3/SDL.h"
-
-namespace {
-inline Uint32 MapRGBSurface(SDL_Surface* surface, Uint8 r, Uint8 g, Uint8 b) {
-  const SDL_PixelFormatDetails* fmt =
-      SDL_GetPixelFormatDetails(surface->format);
-  SDL_Palette const* pal = SDL_GetSurfacePalette(surface);
-  return SDL_MapRGB(fmt, pal, r, g, b);
-}
-}  // namespace
+#include "drm_present.h"
+#include "macos_menu.h"
+#include "test_window.h"
+#include "video_gpu.h"
+#include "video_host.h"
+#endif
 
 #include "amdrum.h"
 #include "amx_mouse.h"
 #include "autotype.h"
 #include "avi_recorder.h"
 #include "configuration.h"
+#include "connect_mode.h"
 #include "cpc_key_tables.h"
 #include "cpc_machine.h"
 #include "crtc_types.h"
 #include "data_areas.h"
-#include "devtools_ui.h"
 #include "drive_sounds.h"
+#include "emu_frame.h"
+#include "fifo_mutex.h"
+#include "host_clock.h"
+#include "host_state.h"  // g_host_tape / g_host_status / frame metrics
+#include "host_surface.h"
 #include "hw_views.h"
+#include "input_sink.h"
 #include "io_bus.h"
 #include "io_dispatch.h"
+#include "joy_key_capture.h"
+#include "kcpc/fb_publish.h"
+#include "kcpc/kcpc_host.h"
 #include "keyboard.h"
 #include "keyboard_manager.h"
 #include "koncepcja.h"
@@ -56,9 +66,9 @@ inline Uint32 MapRGBSurface(SDL_Surface* surface, Uint8 r, Uint8 g, Uint8 b) {
 #include "launch_echo.h"
 #include "m4board.h"
 #include "m4board_http.h"
-#include "macos_menu.h"
 #include "memory_bus.h"
 #include "memutils.h"
+#include "quit_policy.h"
 #include "serial_interface.h"
 #include "smartwatch.h"
 #include "startup_manifest.h"
@@ -67,9 +77,7 @@ inline Uint32 MapRGBSurface(SDL_Surface* surface, Uint8 r, Uint8 g, Uint8 b) {
 #include "symfile.h"
 #include "telnet_console.h"
 #include "trace.h"
-#include "video_gpu.h"
-#include "drm_present.h"
-#include "video_host.h"
+#include "video_plugin.h"
 #include "vjoystick_map.h"
 #include "wav_recorder.h"
 #include "window_rescue.h"
@@ -77,14 +85,13 @@ inline Uint32 MapRGBSurface(SDL_Surface* surface, Uint8 r, Uint8 g, Uint8 b) {
 #include "z80_view.h"
 #include "zip_archive.h"
 
-// imgui.h / imgui_impl_sdl3.h are intentionally NOT included here.
-// The main loop talks to the UI through IUiHost only (P1.5.1).
-// imgui_ui.h is still included because the global `imgui_state` struct
-// (telemetry / flag bus) is defined there and is a public data
-// contract — see iui_host.h header for why imgui_state stays free-
-// standing instead of being absorbed into the host interface.
-#include "command_palette.h"
-#include "imgui_ui.h"
+// No ImGui or DevTools header here: the main loop talks to the UI through
+// IUiHost only (P1.5.1, beads-cv2.6).  imgui_state.h carries the UI request
+// flags (show_devtools, fullscreen_request, ...) and links in every build;
+// see iui_host.h for why those stay outside the host interface.
+#include "host_chords.h"
+#include "imgui_state.h"
+#include "ipc_mru.h"
 #include "iui_host.h"
 #ifdef KONCPC_MODERN_UI
 #include "imgui_ui_host.h"
@@ -107,6 +114,7 @@ KoncepcjaIpcServer* g_ipc = new KoncepcjaIpcServer();
 #include "imgui_ui_testable.h"
 #include "log.h"
 #include "portable-file-dialogs.h"
+#include "ram_fill.h"
 #include "savepng.h"
 #include "session_recording.h"
 #include "silicon_disc.h"
@@ -129,6 +137,7 @@ extern t_disk_format disk_format[];
 
 extern byte* pbCartridgePages[];
 
+#ifdef KONCPC_SDL
 extern SDL_Window* mainSDLWindow;
 extern SDL_Renderer* renderer;
 
@@ -143,8 +152,9 @@ SDL_AudioStream* audio_stream = nullptr;
 namespace {
 SDL_AudioStream* drive_audio_stream = nullptr;
 }  // namespace
-extern SDL_Surface* back_surface;
-SDL_Surface* back_surface = nullptr;
+#endif
+extern HostSurface* back_surface;
+HostSurface* back_surface = nullptr;
 extern video_plugin* vid_plugin;
 video_plugin* vid_plugin;
 
@@ -199,15 +209,18 @@ const int kAutotypeScanTimeoutFrames =
     10;  // inject anyway after N frames without a scan
 }  // namespace
 
+#ifdef KONCPC_SDL
 namespace {
 int topbar_height_px = 24;
 }  // namespace
+#endif
 
 extern t_CPC CPC;
 // Two device slots -> CPC joystick 0 and 1.  A slot holds EITHER a high-level
 // SDL_Gamepad (preferred) OR a raw SDL_Joystick (fallback for non-gamepad
 // devices); device_instance[] maps an SDL event's instance id back to its slot
 // for hotplug and per-slot input routing.
+#ifdef KONCPC_SDL
 namespace {
 SDL_Joystick* joysticks[MAX_NB_JOYSTICKS];
 }  // namespace
@@ -217,6 +230,7 @@ SDL_Gamepad* gamepads[MAX_NB_JOYSTICKS] = {nullptr};
 namespace {
 SDL_JoystickID device_instance[MAX_NB_JOYSTICKS] = {0};
 }  // namespace
+#endif
 
 // Emulation/render thread split (P1.2a)
 // g_emu_paused: authoritative pause flag shared between threads.
@@ -228,9 +242,31 @@ std::atomic<bool> g_emu_paused{false};
 namespace {
 std::atomic<bool> g_z80_thread_quit{false};
 }  // namespace
-// Exit code to use when the Z80 thread requests quit via SDL_EVENT_QUIT.
+// A quit requested off the main thread (IPC `quit`, the Z80 thread, HTTP,
+// telnet): exit code plus whether it may raise the unsaved-disk dialog. IPC
+// `quit` and the break/exit-after paths pass askIfUnsaved=false, and that has
+// to survive the hop to the main thread or the main thread re-asks.
 namespace {
-std::atomic<int> g_z80_requested_exit_code{0};
+QuitMailbox g_quit_mailbox;
+}  // namespace
+// SIGTERM/SIGINT land here (SDL's own handlers are disabled). A signal is a
+// programmatic exit: the main loop polls this and quits without a dialog. A
+// second signal before that happens restores the default action and re-raises
+// it, so a wedged main thread can still be killed with another Ctrl+C.
+namespace {
+std::atomic<int> g_signal_quit{0};
+static_assert(std::atomic<int>::is_always_lock_free,
+              "the signal handler needs a lock-free flag");
+void on_terminate_signal(int sig) {
+  if (g_signal_quit.exchange(sig) != 0) {
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+  }
+}
+}  // namespace
+// KONCPC_NO_DIALOGS=1: never raise a native modal (test harnesses set it).
+namespace {
+bool g_no_dialogs = false;
 }  // namespace
 // Captured at the top of koncpc_main() so cleanExit() can tell whether it's
 // running on the main (render) thread vs. an auxiliary thread (IPC / HTTP /
@@ -244,26 +280,24 @@ std::thread::id g_main_thread_id{};
 namespace {
 std::thread g_z80_thread;
 }  // namespace
-// Protects the imgui_state stats fields written by the Z80 thread and read by
-// the render thread (frame_time_avg_us, z80_time_avg_us, audio_*, etc.).
-std::mutex g_imgui_stats_mutex;
-// True when the Z80 thread is NOT inside z80_execute() (i.e. safe to touch Z80
-// state from another thread).  Starts true because the thread hasn't spawned
-// yet.
+// True when no thread is running a frame (i.e. safe to touch Z80 state from
+// another thread). Starts true because no frame has run yet. The frame runner
+// -- the GUI's Z80 thread, or the main thread under -H -- clears it for each
+// frame through EmuFrameTurn (emu_frame.h: the handshake with the pausers).
 std::atomic<bool> g_z80_idle{true};
+namespace {
+// True on the frame runner for the length of its turn (EmuFrameTurn). A pause
+// lease the runner takes on itself -- an autotype ~KONCPC_RESET~ handled in the
+// frame epilogue -- must not wait for its own frame to end.
+thread_local bool t_frame_turn = false;
+}  // namespace
 // Frame handoff: Z80 signals after asic_draw_sprites(); render signals after
 // Phase A.
 FrameSignal g_frame_signal;
 
-// High-resolution timing using SDL_GetPerformanceCounter (nanosecond-class)
+// High-resolution timing using host_perf_counter (nanosecond-class)
 namespace {
-uint64_t perfFreq;  // SDL_GetPerformanceFrequency() — ticks per second
-}  // namespace
-namespace {
-uint64_t perfTicksOffset;  // frame period in perf-counter ticks
-}  // namespace
-namespace {
-uint64_t perfTicksTarget;  // next frame deadline in perf-counter ticks
+uint64_t perfFreq;  // host_perf_frequency() — ticks per second
 }  // namespace
 namespace {
 uint64_t perfTicksTargetFPS;  // next 1-second FPS sample point
@@ -306,9 +340,10 @@ uint64_t lastFrameStart =
 }  // namespace
 
 namespace {
+// set_osd_message() is called from any thread (a reset over the text IPC
+// sets "Machine reset"); the render thread draws the text (beads-um90).
+std::mutex osd_mutex;
 dword osd_timing;
-}  // namespace
-namespace {
 std::string osd_message;
 }  // namespace
 
@@ -321,16 +356,8 @@ dword dwMF2ExitAddr;
 }  // namespace
 extern dword dwMF2Flags;
 dword dwMF2Flags = 0;
-// Audio buffer: PSG writes samples here, pushed to SDL stream on
-// EC_SOUND_BUFFER.
-namespace {
-std::unique_ptr<byte[]> pbSndBuffer;  // PSG write buffer
-}  // namespace
 extern byte* pbGPBuffer;
 byte* pbGPBuffer = nullptr;
-namespace {
-byte* pbSndBufferEnd = nullptr;
-}  // namespace
 extern byte *membank_read[4], *membank_write[4], *memmap_ROM[256];
 byte *membank_read[4], *membank_write[4], *memmap_ROM[256];
 extern byte* pbRAM;
@@ -369,6 +396,7 @@ std::vector<byte> pbTapeImage;
 std::atomic<byte> keyboard_matrix[16];
 std::atomic<byte> keyboard_matrix_live[16];
 std::mutex g_kbd_matrix_mutex;
+std::atomic<uint64_t> g_kbd_publish_serial{0};
 
 extern dword dwFrameCountOverall;
 dword dwFrameCountOverall = 0;
@@ -394,8 +422,11 @@ dword freq_table[MAX_FREQ_ENTRIES] = {11025, 22050, 44100, 48000, 96000};
 #include "font.h"
 
 void set_osd_message(const std::string& message, uint32_t for_milliseconds) {
-  osd_timing = SDL_GetTicks() + for_milliseconds;
-  osd_message = " " + message;
+  {
+    std::scoped_lock const lock(osd_mutex);
+    osd_timing = host_ticks_ms() + for_milliseconds;
+    osd_message = " " + message;
+  }
   // Unify feedback channels (beads-49l): in GUI mode also surface the message
   // as a toast, so the same action gives consistent feedback whether it was
   // triggered by a shortcut/menu (this OSD path) or a file dialog (which
@@ -446,7 +477,7 @@ double* video_get_green_palette(int mode) {
 double* video_get_rgb_color(int color) { return colours_rgb[color]; }
 
 namespace {
-SDL_Color colours[32];
+HostColor colours[32];
 }  // namespace
 
 extern byte bit_values[8];
@@ -475,9 +506,11 @@ std::string JoystickEmulationToString(JoystickEmulation value) {
     case JoystickEmulation::None:
       return "off";
     case JoystickEmulation::Keyboard:
-      return "keyboard";
+      return "keys-press-joystick";
     case JoystickEmulation::Mouse:
       return "mouse";
+    case JoystickEmulation::JoystickToKeys:
+      return "joystick-presses-keys";
     case JoystickEmulation::Last:
       return "<invalid joystick emulation: last>";
   }
@@ -493,17 +526,26 @@ t_CPC::t_CPC() {
 }
 
 t_CPC CPC;
+// The Settings stick-to-keys capture (joy_key_capture.h).
+JoyKeyCapture g_joy_key_capture;
 
 // True once loadConfiguration() has populated CPC.  Gates every write-back
 // of the real config, so a process that never read it leaves the user file
 // alone.
 bool g_config_loaded = false;
 
-// The config-file values of the two fields that later hold runtime state.
+// The config-file values of the fields that later hold runtime state.
 // Captured at load, written back on exit so a failed printer start or a live
 // fullscreen toggle cannot rewrite the user's intent.
 unsigned int g_cfg_intent_printer = 0;
 unsigned int g_cfg_intent_scr_window = 1;
+// The serial settings the user last meant to persist: the file's values, or
+// the staged ones Options wrote on "save without restart". The live config
+// can differ from both (a backend that failed to open, a session-scoped
+// `serial config set` over IPC), and an incidental write-back — an MRU push
+// on the next file open, or clean exit — must not promote that difference
+// into the file, nor undo the deliberate save.
+SerialConfig g_cfg_intent_serial;
 
 namespace {
 // Every value as loaded from the config file this session. saveConfiguration
@@ -514,6 +556,12 @@ config::ConfigMap g_config_baseline;
 // The file loadConfiguration() last read (main thread; the IPC thread gets
 // its own published copy).
 std::string g_config_file;
+// Serializes every configuration write-back (MRU drain, Options Save, IPC
+// `config save` drained on the main thread, autosave-on-exit): same global
+// state (g_config_baseline, CPC.printer/...) and the same INI file. Recursive
+// because koncpc_save_configuration_preserving_intent() calls
+// koncpc_save_live_configuration().
+std::recursive_mutex g_config_save_mutex;
 }  // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
@@ -525,12 +573,17 @@ bool koncpc_config_loaded() { return g_config_loaded; }
 void koncpc_capture_config_intent() {
   g_cfg_intent_printer = CPC.printer;
   g_cfg_intent_scr_window = CPC.scr_window;
+  // CPC.devices.serial holds what the save just wrote: the override when
+  // Options staged one, otherwise the live config.
+  g_cfg_intent_serial = CPC.devices.serial;
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 bool koncpc_save_configuration_preserving_intent() {
   if (!g_config_loaded) return false;
+  // Serialize against every other save path — see g_config_save_mutex.
+  std::scoped_lock const save_lock(g_config_save_mutex);
   // printer / scr_window hold runtime state; write the captured intent so a
   // failed printer_start() or a live fullscreen toggle cannot poison the file.
   // Still required alongside Config::setBaseline(): that guard only skips a
@@ -540,8 +593,15 @@ bool koncpc_save_configuration_preserving_intent() {
   unsigned int const live_scr_window = CPC.scr_window;
   CPC.printer = g_cfg_intent_printer;
   CPC.scr_window = g_cfg_intent_scr_window;
-  std::string const cfg = getConfigurationFilename(true);
-  bool const ok = saveConfiguration(CPC, cfg);
+  // Target the file this session loaded, not a re-resolved candidate:
+  // getConfigurationFilename() walks the lookup list again (and can print /
+  // chdir), and its first readable hit need not be g_config_file.
+  std::string const cfg =
+      g_config_file.empty() ? getConfigurationFilename(true) : g_config_file;
+  // The serial settings get the same treatment through the override: a
+  // "save without restart" edit would otherwise be overwritten by the live
+  // (still old) config the next time anything writes the file.
+  bool const ok = koncpc_save_live_configuration(cfg, &g_cfg_intent_serial);
   CPC.printer = live_printer;
   CPC.scr_window = live_scr_window;
   if (!ok) {
@@ -717,6 +777,7 @@ void mf2_register_io() {  // NOLINT(misc-use-internal-linkage): registered from
 // CPC.scr_bpp (RGBA32 and RGB565 are the live plugin formats), replacing
 // four hand-unrolled copies whose 8-bit variant clobbered its own second
 // scanline.
+#ifdef KONCPC_SDL  // the OSD text; only the GUI draws it
 namespace {
 void print(byte* pbAddr, const char* pchStr, bool bolColour) {
   const unsigned int px = (CPC.scr_bpp + 7) / 8;  // bytes per pixel
@@ -728,8 +789,8 @@ void print(byte* pbAddr, const char* pchStr, bool bolColour) {
   // (out-param/compound-assign/loop/reference)
   uint32_t colour = bolColour ? 0xffffffffu : 0u;
   if (CPC.scr_bpp == 8) {
-    colour = bolColour ? MapRGBSurface(back_surface, 255, 255, 255)
-                       : MapRGBSurface(back_surface, 0, 0, 0);
+    colour = bolColour ? host_surface_map_rgb(back_surface, 255, 255, 255)
+                       : host_surface_map_rgb(back_surface, 0, 0, 0);
   }
 
   // Little-endian partial store: paints one pixel of any byte width.
@@ -766,6 +827,7 @@ void print(byte* pbAddr, const char* pchStr, bool bolColour) {
   }
 }
 }  // namespace
+#endif
 
 namespace {
 
@@ -831,7 +893,18 @@ int emulator_patch_ROM() {
 }
 }  // namespace
 
-void emulator_reset() {
+// system.ram_fill (ram_fill.h), parsed by loadConfiguration().
+namespace {
+RamFill g_ram_fill;
+// What RAM held at &BD16..&BD18 right after the power-on fill: a fill of &C3 or
+// &CF looks like a jumpblock entry before the firmware has built one.
+constexpr size_t kJumpblockProbe = 3;
+constexpr word kMcStartProgram =
+    0xBD16;  // firmware jumpblock: MC START PROGRAM
+byte g_jumpblock_at_power_on[kJumpblockProbe] = {};
+}  // namespace
+
+void emulator_reset(const CpcRunCause& cause) {
   // Reset mutates the entire board. Under engine=1 the Z80 runs on its own
   // thread, so board_reset() must not race a concurrent run_frame() — a torn
   // reset can leave the machine unable to complete a frame, and the Fast tier
@@ -847,7 +920,14 @@ void emulator_reset() {
   // Hold a pause lease for the whole destructive section so a concurrent
   // IPC/UI Run cannot restart the Z80 while we wipe board state.
   CpcPauseLease lease;
+  if (!lease.idle()) {
+    // Fail closed: never wipe board state under a frame still running.
+    lease.restore_run_state();
+    set_osd_message("Reset skipped: Z80 thread is not responding", 3000);
+    return;
+  }
   subcycle_bridge_reset();  // no-op unless the sub-cycle engine is active
+  g_telnet.clear_output();  // drop pre-reset console output (beads-dr4)
   if (CPC.model > 2) {
     if (pbCartridgePages[0] != nullptr) {
       pbROMlo = pbCartridgePages[0];
@@ -923,10 +1003,10 @@ void emulator_reset() {
     set_osd_message("Machine reset");
   }
 
-  if (!lease.was_paused()) {
-    lease.release();
-    cpc_resume();  // a running caller keeps running post-reset
-  }
+  // Before the lease lets go: a client hears of the reset first and of the
+  // run state it left behind second.
+  cpc_announce_reset(cause);
+  lease.restore_run_state();  // a running caller keeps running post-reset
 }
 
 namespace {
@@ -959,8 +1039,10 @@ void koncpc_reload_host_keymap() {
 namespace {
 int input_init() {
   reload_input_mapper();
+#ifdef KONCPC_SDL
   SDL_SetWindowRelativeMouseMode(
       mainSDLWindow, CPC.joystick_emulation == JoystickEmulation::Mouse);
+#endif
   return 0;
 }
 }  // namespace
@@ -1200,6 +1282,14 @@ int emulator_init() {
   io_dispatch_init();
 
   emulator_reset();
+  // RAM at power-on: system.ram_fill (ram_fill.h). Real hardware powers up with
+  // arbitrary contents; a program that reads RAM it never wrote shows up under
+  // a non-zero fill. Only here, at power-on and machine rebuild: a reset keeps
+  // RAM, as on hardware. subcycle_bridge_start() (the caller's next step)
+  // copies this image into the machine's own RAM, which the CPU runs on.
+  ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * size_t{1024});
+  std::memcpy(g_jumpblock_at_power_on, &pbRAM[kMcStartProgram],
+              kJumpblockProbe);
   CPC.paused = false;
   // The cartridge was reloaded above, which freed the image the board was
   // attached to. Point it at the new one — the board holds it raw, and nothing
@@ -1229,6 +1319,14 @@ void emulator_shutdown() {
 }
 }  // namespace
 
+namespace {
+std::atomic<CpcMachineRebuiltHook> g_machine_rebuilt_hook{nullptr};
+}  // namespace
+
+void cpc_set_machine_rebuilt_hook(CpcMachineRebuiltHook hook) {
+  g_machine_rebuilt_hook.store(hook, std::memory_order_release);
+}
+
 int koncpc_rebuild_machine() {
   // Quiesce first. cpc_pause() only raises a flag; the Z80 thread may still be
   // inside a frame until it observes it, and emulator_init() frees memory that
@@ -1236,8 +1334,11 @@ int koncpc_rebuild_machine() {
   // I/O dispatch table underneath it. Hold a pause lease so concurrent Resume
   // cannot restart execution while we tear down and rebuild.
   CpcPauseLease lease;
-  const bool was_paused = lease.was_paused();
-
+  if (!lease.idle()) {
+    // Fail closed: emulator_init() would free memory the stuck frame reads.
+    lease.restore_run_state();
+    return ERR_Z80_NOT_IDLE;
+  }
   subcycle_bridge_stop();
   // Serial backends are raw callback contexts in the Machine. Replace them
   // only after the bridge has been stopped, then let bridge_start() attach the
@@ -1249,56 +1350,100 @@ int koncpc_rebuild_machine() {
   if (!g_serial_interface.config_applied()) g_serial_interface.apply_config();
 
   int err = emulator_init();
-  if (err == 0 && !subcycle_bridge_start()) {
+  if (err == 0 && !subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
     err = ERR_CPC_ROM_MISSING;
   }
 
   // emulator_init() ends with CPC.paused = false without touching g_emu_paused,
-  // so the two flags that are meant to agree no longer do. Restore the run
-  // state through the functions that set both, rather than trusting what it
-  // left behind. A machine that failed to build stays stopped: it never reached
-  // emulator_reset() and must not be run.
-  lease.release();
-  if (err != 0 || was_paused) {
-    cpc_pause();
+  // so the two flags that are meant to agree no longer do. The lease puts
+  // both back, rather than trusting what it left behind. A machine that
+  // failed to build stays stopped, and as a real stop, so that no other
+  // holder runs it: it never reached emulator_reset() and must not be run.
+  if (err != 0) {
+    lease.release_stopped();
   } else {
-    cpc_resume();
+    // Whoever shows the machine (a KCPC frontend) is told now, while it is
+    // still held: what the hook reads is the machine the next frame runs.
+    if (CpcMachineRebuiltHook const hook =
+            g_machine_rebuilt_hook.load(std::memory_order_acquire)) {
+      hook(lease.was_paused());
+    }
+    lease.restore_run_state();
   }
   return err;
 }
 
-namespace {
-constexpr word kMcStartProgram =
-    0xBD16;  // firmware jumpblock: MC START PROGRAM
-}  // namespace
+int cpc_cartridge_swap(const std::string& path) {
+  const t_slot previous = CPC.cartridge;
+  CPC.cartridge.file = path;
+  CPC.cartridge.zip_index = 0;
+  int const rc = file_load(CPC.cartridge);
+  if (rc != 0) {
+    // Nothing was swapped. The slot must go on naming the cartridge that is
+    // in the port: a rebuild loads what it names and exits when that fails.
+    CPC.cartridge = previous;
+    media_note(MediaSlot::Cartridge, !previous.file.empty(), previous.file);
+    media_changed(MediaSlot::Cartridge);
+    return rc;
+  }
+  subcycle_bridge_attach_cartridge();
+  return 0;
+}
 
-void bin_load(const std::string& filename, const size_t offset) {
+int cpc_cartridge_insert(const std::string& path) {
+  CpcPauseLease lease;
+  if (!lease.idle()) {
+    // Fail closed: the load frees the image the stuck frame is reading.
+    lease.restore_run_state();
+    return ERR_Z80_NOT_IDLE;
+  }
+  int const rc = cpc_cartridge_swap(path);
+  if (rc == 0) emulator_reset();
+  lease.restore_run_state();
+  return rc;
+}
+
+BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   LOG_INFO("Load " << filename << " in memory at offset 0x" << std::hex
                    << offset);
   FILE* file;
   if ((file = fopen(filename.c_str(), "rb")) == nullptr) {
     LOG_ERROR("File not found: " << filename);
-    return;
+    return BinLoadResult::FileError;
   }
 
   auto closure = [&]() { fclose(file); };
   memutils::scope_exit<decltype(closure)> const cs(closure);
 
   size_t const ram_size = static_cast<size_t>(CPC.ram_size) * 1024;
+  if (offset >= ram_size) {  // the subtraction below would wrap
+    LOG_ERROR("Bin load offset 0x" << std::hex << offset
+                                   << " is beyond the end of RAM");
+    return BinLoadResult::FileError;
+  }
   size_t const max_size = ram_size - offset;
   std::vector<uint8_t> chunk(max_size);
   size_t const read = fread(chunk.data(), 1, max_size, file);
   if (!feof(file)) {
     LOG_ERROR("Bin file too big to fit in memory");
-    return;
+    return BinLoadResult::FileError;
   }
   if (ferror(file)) {
     LOG_ERROR("Error reading the bin file: " << ferror(file));
-    return;
+    return BinLoadResult::FileError;
   }
   if (read == 0) {
     LOG_ERROR("Empty bin file");
-    return;
+    return BinLoadResult::FileError;
+  }
+  // The Z80 thread must not be mid-frame while RAM and the registers are
+  // rewritten and pushed to the machine (same contract as
+  // koncpc_toggle_fullscreen()).
+  CpcPauseLease lease;
+  if (!lease.idle()) {
+    lease.restore_run_state();
+    LOG_ERROR("Binary not loaded: Z80 thread is not responding");
+    return BinLoadResult::NotIdle;
   }
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
@@ -1307,17 +1452,16 @@ void bin_load(const std::string& filename, const size_t offset) {
   } else {
     std::memcpy(&pbRAM[offset], chunk.data(), read);
   }
-  // The Z80 thread must not be mid-frame while the registers are rewritten
-  // and pushed to the machine (same contract as koncpc_toggle_fullscreen()).
-  CpcPauseLease lease;
-  bool const was_paused = lease.was_paused();
+  // Decide with the same test the readiness wait uses: a bare opcode at &BD16
+  // is faked by a &C3/&CF ram_fill, so on the grace-period path (no firmware)
+  // report "no jumpblock" (0) instead of the lookalike byte.
   koncpc_inject_launch_regs(z80, static_cast<word>(offset),
-                            z80_read_mem(kMcStartProgram));
+                            koncpc_firmware_jumpblock_ready()
+                                ? z80_read_mem(kMcStartProgram)
+                                : byte{0});
   if (subcycle_bridge_active()) subcycle_bridge_regs_to_machine();
-  if (!was_paused) {
-    lease.release();
-    cpc_resume();
-  }
+  lease.restore_run_state();
+  return BinLoadResult::Ok;
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
@@ -1331,10 +1475,24 @@ bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16) {
   return opcode_at_bd16 == kRst1LowJump || opcode_at_bd16 == kJp;
 }
 
+// External API consumed by other translation units/tests; internal linkage
+// would break the link.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+bool koncpc_firmware_jumpblock_built(const byte* now, const byte* at_power_on) {
+  // A fill of &C3 or &CF (or a seeded one) can leave an entry opcode at &BD16
+  // before the firmware has run. The firmware's entry is opcode + address, so
+  // the three bytes are never the power-on ones: require them to have changed.
+  return koncpc_firmware_jumpblock_present(now[0]) &&
+         std::memcmp(now, at_power_on, kJumpblockProbe) != 0;
+}
+
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 bool koncpc_firmware_jumpblock_ready() {
-  return koncpc_firmware_jumpblock_present(z80_read_mem(kMcStartProgram));
+  byte now[kJumpblockProbe];
+  for (size_t i = 0; i < kJumpblockProbe; ++i)
+    now[i] = z80_read_mem(static_cast<word>(kMcStartProgram + i));
+  return koncpc_firmware_jumpblock_built(now, g_jumpblock_at_power_on);
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
@@ -1387,9 +1545,11 @@ void printer_stop() {
 }
 
 // ── Audio diagnostics ──
+#ifdef KONCPC_SDL
 namespace {
 uint64_t audio_last_push_tick = 0;  // perf counter of last push
 }  // namespace
+#endif
 namespace {
 int audio_underrun_count = 0;  // underruns: queue was empty
 }  // namespace
@@ -1410,14 +1570,15 @@ uint64_t audio_push_interval_max =
     0;  // longest gap between pushes (perf ticks)
 }  // namespace
 
-// Push completed audio buffer into SDL stream (called from main loop on
-// EC_SOUND_BUFFER). SDL handles internal queuing and feeds the hardware at the
+#ifdef KONCPC_SDL
+// Push one frame of board audio (subcycle_bridge_frame's samples) into the SDL
+// stream. SDL handles internal queuing and feeds the hardware at the
 // correct rate.
 namespace {
 void audio_push_buffer(const byte* data, int len) {
   if (!audio_stream || !CPC.snd_ready || len <= 0) return;
 
-  uint64_t const now = SDL_GetPerformanceCounter();
+  uint64_t const now = host_perf_counter();
 
   // Measure queue depth BEFORE pushing.
   int queued = SDL_GetAudioStreamQueued(audio_stream);
@@ -1489,14 +1650,6 @@ void audio_push_buffer(const byte* data, int len) {
   }
   audio_last_push_tick = now;
   audio_push_count++;
-  if (g_wav_recorder.is_recording()) {
-    g_wav_recorder.write_samples(data, static_cast<uint32_t>(len));
-  }
-  if (g_avi_recorder.is_recording()) {
-    g_avi_recorder.capture_audio_samples(
-        reinterpret_cast<const int16_t*>(data),
-        static_cast<size_t>(len) / sizeof(int16_t));
-  }
 }
 }  // namespace
 
@@ -1562,9 +1715,6 @@ int audio_init() {
               << ", Frames: " << sample_frames);
 
   CPC.snd_buffersize = sample_frames * SDL_AUDIO_FRAMESIZE(desired);
-  pbSndBuffer = std::make_unique<byte[]>(CPC.snd_buffersize);
-  pbSndBufferEnd = pbSndBuffer.get() + CPC.snd_buffersize;
-  CPC.snd_bufferptr = pbSndBuffer.get();
 
   // Pre-buffer 2 silent buffers (~46ms at 44100Hz) so the SDL queue has
   // enough margin to absorb occasional compositor stalls (~69ms observed).
@@ -1682,37 +1832,289 @@ void audio_enable() {
   audio_resume();
   audio_apply_volume();
 }
+#else
+// The SDL-free build opens no audio device: `koncepcja -H` never did
+// (audio_init was not called), so every entry point is the no-op the GUI
+// build's would be with no stream open. CPC.snd_enabled stays the user's
+// config intent.
+namespace {
+void audio_push_buffer(const byte* /*data*/, int /*len*/) {}
+}  // namespace
+int audio_init() { return 1; }
+void audio_shutdown() {}
+void audio_pause() {}
+void audio_resume() {}
+void audio_apply_volume() {}
+void audio_enable() {}
+#endif
 
 namespace {
-std::mutex g_pause_mutex;
-uint64_t g_resume_epoch = 0;
-unsigned g_pause_lease_count = 0;
+std::atomic<int> g_idle_timeout_ms{kCpcIdleTimeoutMs};
+// Set when a lease wait times out, cleared when the thread is next seen idle.
+std::atomic<bool> g_z80_unresponsive{false};
 }  // namespace
+
+int cpc_idle_timeout_ms() {
+  return g_idle_timeout_ms.load(std::memory_order_relaxed);
+}
+
+void cpc_set_idle_timeout_ms(int timeout_ms) {
+  g_idle_timeout_ms.store(timeout_ms > 0 ? timeout_ms : kCpcIdleTimeoutMs,
+                          std::memory_order_relaxed);
+}
+
+namespace {
+// FIFO, not std::mutex: the frame runner takes it again microseconds after
+// every frame, and an unfair mutex let it starve a pauser (beads-m1lz).
+FifoMutex g_pause_mutex;
+// Written under g_pause_mutex. Atomic for cpc_resume_epoch(), which the step
+// walks poll beside a running machine and which must not wait for the mutex
+// the frame runner holds for the whole of every frame.
+std::atomic<uint64_t> g_resume_epoch{0};
+unsigned g_pause_lease_count = 0;
+// The thread whose holders have the machine to change it, and how many of
+// its leases count (beads-nhfy). Leases overlap, and each used to find the
+// runner idle and go ahead: the text IPC loading a snapshot beside a rebuild
+// on the main thread. A holder that went idle claims the machine; a holder
+// on another thread waits for it (CpcPauseLease::wait()). Per thread, not
+// per lease: one holder nests another (a cartridge insert resets under its
+// own lease). Written and read under g_pause_mutex.
+std::thread::id g_machine_holder;
+unsigned g_machine_holds = 0;
+// Names each hold: a lease lets go only of the hold it counted in, never of
+// one somebody else took after its own was lent away (CpcPauseLease::lend()).
+uint64_t g_machine_hold_id = 0;
+uint64_t g_machine_hold_ids = 0;
+// How many of the leases counted in g_pause_lease_count are still waiting in
+// claim_machine() for a holder on another thread. They change nothing until
+// that holder lets go, so read_alone() does not count them: it waited for
+// them while they waited for it (beads-0nj8).
+unsigned g_machine_claim_waiters = 0;
+// Whether the machine was paused before the first of the leases now held was
+// taken. Leases overlap (two KCPC clients, a client and the text IPC, IPC and
+// the UI), and a holder that arrives while another holds one finds
+// CPC.paused set by that other lease, not by anyone who wanted the machine
+// stopped. Every holder of the chain is given this value instead, so whoever
+// lets go last puts back the run state that existed before the first.
+//
+// A real stop that lands while leases are held (a breakpoint in the frame a
+// lease is waiting out, the end of a frame step, somebody's Pause) also sets
+// it: the machine is then meant to stay stopped, and
+// CpcPauseLease::restore_run_state() must not run it again.
+bool g_lease_chain_was_paused = false;
+// Somebody asked for the machine to run while the leases now held kept it
+// (cpc_run(), release_running()). The holder that lets go last then starts a
+// new run. Without it that holder only puts back a run that was in progress
+// before the leases, which is not a new one: the resume epoch stays, so a
+// step walk that started the run does not take another actor's memory write
+// for somebody having stopped and restarted the machine (beads-pja3).
+bool g_lease_chain_run_requested = false;
+uint64_t cpc_resume_unlocked(bool new_epoch = true);
+// Counts the stops somebody asked for (cpc_stop_requested_locked()), as
+// g_resume_epoch counts the runs. Written and read under g_pause_mutex.
+uint64_t g_stop_epoch = 0;
+// The pause system.auto_pause applied (cpc_auto_pause()): the epochs it left
+// behind. It still holds while neither has moved: nobody has stopped or run
+// the machine since.
+struct AutoPauseClaim {
+  bool held = false;
+  uint64_t stop_epoch = 0;
+  uint64_t resume_epoch = 0;
+};
+AutoPauseClaim g_auto_pause_claim;
+
+// The announced run state (koncepcja.h). Everything here is written under
+// g_pause_mutex; the atomics are there for the lock-free readers.
+std::atomic<bool> g_announced_stopped{false};
+// A stop that was asked for while a frame was running: the runner announces
+// it when it parks (cpc_runner_parked()).
+std::atomic<bool> g_stop_unannounced{false};
+std::atomic<bool> g_step_active{false};
+// What the observer was last told. The same as g_announced_stopped except
+// inside a walk (CpcWalk in koncepcja.h), whose stops on the way settle the
+// state without being announced.
+bool g_told_stopped = false;
+CpcRunStateObserver g_run_state_observer = nullptr;
+// What the latest stop request and the latest run request said about
+// themselves. The latest one stands, as it does for the lease chain.
+CpcRunCause g_stop_note;
+CpcRunCause g_run_note;
+// The step in progress: who is told when it ends.
+uint32_t g_step_client = 0;
+uint32_t g_step_request = 0;
+
+// Walks (koncepcja.h). How many are open, what stopped the machine inside
+// the outermost one (a stop that was not the walk's own doing), and the
+// verdict the walk gave last.
+unsigned g_walk_depth = 0;
+std::atomic<bool> g_walk_interrupted{false};
+CpcRunCause g_walk_stop;
+bool g_walk_stop_valid = false;
+CpcRunCause g_walk_verdict;
+bool g_walk_verdict_other = true;
+
+void cpc_reconcile_run_state_locked();
+}  // namespace
+
+bool cpc_in_frame_turn() { return t_frame_turn; }
 
 // External API consumed by other translation units (the step-out walk in
 // z80_view.cpp waits here after each callee skip); internal linkage would
 // break the link.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 bool cpc_wait_until_idle(int timeout_ms) {
-  // Spin until the Z80 thread has exited z80_execute() and entered its sleep
-  // loop. g_z80_idle is set true by z80_thread_main before sleeping, false
-  // before entering z80_execute().  In headless mode the Z80 runs on the
-  // calling thread, so g_z80_idle stays true and we return immediately.
+  if (timeout_ms < 0) timeout_ms = cpc_idle_timeout_ms();
+  // The frame runner asking: it cannot race its own frame, and whatever asks
+  // runs after the machine frame returned (the epilogue). Waiting would only
+  // time out (beads-b0bj; it stalled 5 s and skipped the reset in the GUI).
+  if (t_frame_turn) return true;
+  // Spin until the frame runner is between frames or parked by the pause.
+  // seq_cst pairs with EmuFrameTurn (emu_frame.h).
   auto const deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  while (!g_z80_idle.load(std::memory_order_acquire)) {
-    if (timeout_ms > 0 && std::chrono::steady_clock::now() > deadline)
-      return false;
+  while (!g_z80_idle.load(std::memory_order_seq_cst)) {
+    if (std::chrono::steady_clock::now() > deadline) return false;
     std::this_thread::sleep_for(std::chrono::microseconds(100));
   }
   return true;
 }
 
+// External API: the text IPC's replies and the walks of z80_view.cpp wait
+// here before saying the machine has stopped.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+bool cpc_wait_announced_stopped(const std::function<bool()>& should_abort) {
+  auto const deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(cpc_idle_timeout_ms());
+  while (!cpc_announced_stopped()) {
+    if (should_abort && should_abort()) return false;
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  return true;
+}
+
 namespace {
+// A stop somebody asked for, as opposed to the pause a lease applies for the
+// length of its own operation.
+//
+// `by_walk`: the walk in progress stops the machine itself (its deadline).
+// Any other stop inside a walk is remembered as what ended it, unless it is
+// part of the step (the lease a step request lets go of before its walk).
+void cpc_stop_requested_locked(const CpcRunCause& cause, bool by_walk = false) {
+  ++g_stop_epoch;
+  if (g_pause_lease_count > 0) g_lease_chain_was_paused = true;
+  g_lease_chain_run_requested = false;
+  g_stop_note = cause;
+  g_run_note = {};
+  if (cause.step && !g_step_active.load(std::memory_order_relaxed)) {
+    g_step_client = cause.client;
+    g_step_request = cause.request;
+    g_step_active.store(true, std::memory_order_release);
+  }
+  if (g_walk_depth > 0 && !by_walk && !cause.step) {
+    g_walk_stop = cause;
+    g_walk_stop_valid = true;
+  }
+}
+
+// Somebody's pause: the walk in progress, if any, is over. The walks poll
+// this because the machine may be stopped already (a walk single-steps a
+// stopped machine), and then no stop follows that they could wait for.
+void cpc_interrupt_walk_locked(const CpcRunCause& cause) {
+  if (g_walk_depth > 0 && !cause.step) {
+    g_walk_interrupted.store(true, std::memory_order_release);
+  }
+}
+
+// A run somebody asked for.
+void cpc_run_requested_locked(const CpcRunCause& cause) {
+  g_run_note = cause;
+  g_stop_note = {};
+  if (cause.step) {
+    g_step_client = cause.client;
+    g_step_request = cause.request;
+    g_step_active.store(true, std::memory_order_release);
+  }
+}
+
+void cpc_emit_run_event(const CpcRunEvent& event) {
+  if (g_run_state_observer != nullptr) g_run_state_observer(event);
+}
+
+// Compares the run state that now holds with the one last announced and
+// tells the observer when they differ. Called wherever the state settles.
+void cpc_reconcile_run_state_locked() {
+  // A lease holds the machine: whatever CPC.paused says is the lease's, and
+  // the holder that lets go last settles the state.
+  if (g_pause_lease_count > 0) return;
+  if (!CPC.paused) {
+    g_stop_unannounced.store(false, std::memory_order_release);
+    g_stop_note = {};
+    g_walk_stop_valid = false;
+    g_announced_stopped.store(false, std::memory_order_release);
+    if (g_told_stopped) {
+      g_told_stopped = false;
+      CpcRunEvent event;
+      event.kind = CpcRunEventKind::Resumed;
+      event.cause_client = g_run_note.client;
+      event.cause_request = g_run_note.request;
+      cpc_emit_run_event(event);
+    }
+    g_run_note = {};
+    return;
+  }
+  bool const step = g_step_active.load(std::memory_order_relaxed);
+  if (g_told_stopped && !step) {
+    g_stop_note = {};
+    return;
+  }
+  // Stopped, but has it happened? A frame that was in flight when the stop
+  // was asked for holds g_z80_idle false until it has ended (the handshake
+  // of emu_frame.h, as in cpc_read_while_stopped()). On the runner itself
+  // the machine is not being clocked whenever this code runs.
+  if (!t_frame_turn && !g_z80_idle.load(std::memory_order_seq_cst)) {
+    g_stop_unannounced.store(true, std::memory_order_release);
+    return;
+  }
+  g_stop_unannounced.store(false, std::memory_order_release);
+  g_announced_stopped.store(true, std::memory_order_release);
+  // A stop on a walk's way: the state is settled, which is what the walk
+  // waits for, and the observer hears of the step when the walk closes.
+  if (g_walk_depth > 0) return;
+  g_told_stopped = true;
+  CpcRunEvent event;
+  event.kind = CpcRunEventKind::Stopped;
+  event.reason = g_stop_note.reason;
+  event.cause_client = g_stop_note.client;
+  event.cause_request = g_stop_note.request;
+  event.pc =
+      g_stop_note.has_pc ? g_stop_note.pc : subcycle_bridge_shown_regs().pc;
+  event.addr = g_stop_note.addr;
+  event.access = g_stop_note.access;
+  event.value = g_stop_note.value;
+  event.old_value = g_stop_note.old_value;
+  if (step) {
+    event.step_client = g_step_client;
+    // A step that ran into a breakpoint, or simply finished: the stop is
+    // the step's. Somebody's pause is the pauser's.
+    if (event.reason != CpcStopReason::Paused && event.cause_client == 0) {
+      event.cause_client = g_step_client;
+      event.cause_request = g_step_request;
+    }
+    g_step_client = 0;
+    g_step_request = 0;
+    g_step_active.store(false, std::memory_order_release);
+  }
+  g_stop_note = {};
+  g_run_note = {};
+  cpc_emit_run_event(event);
+}
+
 void cpc_pause_locked() {
   audio_pause();
   CPC.paused = true;
-  g_emu_paused.store(true, std::memory_order_release);
+  // seq_cst: the pauser's half of the EmuFrameTurn handshake.
+  g_emu_paused.store(true, std::memory_order_seq_cst);
 }
 }  // namespace
 
@@ -1729,32 +2131,145 @@ CpcStopCoordinationGuard::~CpcStopCoordinationGuard() {
 void CpcPauseLease::acquire(CpcPauseLeaseMode mode) {
   {
     std::scoped_lock const lock(g_pause_mutex);
-    was_paused_ = CPC.paused;
+    if (g_pause_lease_count == 0) {
+      g_lease_chain_was_paused = CPC.paused;
+      g_lease_chain_run_requested = false;
+    }
+    was_paused_ = g_lease_chain_was_paused;
     ++g_pause_lease_count;
     active_ = true;
     cpc_pause_locked();
   }
-  if (mode == CpcPauseLeaseMode::WaitImmediately) {
-    cpc_wait_until_idle();
-    waited_ = true;
-  }
+  if (mode == CpcPauseLeaseMode::WaitImmediately) wait();
 }
 
-CpcPauseLease::CpcPauseLease(CpcPauseLeaseMode mode) { acquire(mode); }
+CpcPauseLease::CpcPauseLease(CpcPauseLeaseMode mode, int idle_timeout_ms)
+    : idle_timeout_ms_(idle_timeout_ms) {
+  acquire(mode);
+}
 
 CpcPauseLease::CpcPauseLease(CpcPauseLease&& other) noexcept
     : was_paused_(other.was_paused_),
       active_(other.active_),
-      waited_(other.waited_) {
+      idle_(other.idle_),
+      owns_(other.owns_),
+      hold_id_(other.hold_id_),
+      idle_timeout_ms_(other.idle_timeout_ms_) {
   other.active_ = false;
+  other.owns_ = false;
 }
 
 CpcPauseLease::~CpcPauseLease() { release(); }
 
-void CpcPauseLease::wait() {
-  if (!active_ || waited_) return;
-  cpc_wait_until_idle();
-  waited_ = true;
+bool CpcPauseLease::wait() {
+  if (!active_ || idle_) return idle_;
+  int bound = idle_timeout_ms_ < 0 ? cpc_idle_timeout_ms() : idle_timeout_ms_;
+  bool const known_stuck = g_z80_unresponsive.load(std::memory_order_relaxed);
+  if (known_stuck) bound = std::min(bound, kCpcIdleRetryMs);
+  auto const start = std::chrono::steady_clock::now();
+  idle_ = cpc_wait_until_idle(bound);
+  g_z80_unresponsive.store(!idle_, std::memory_order_relaxed);
+  if (!idle_) {
+    LOG_ERROR("Z80 thread did not go idle within "
+              << bound
+              << " ms; not touching machine state (the holder restores the "
+                 "run state it found)");
+    return idle_;
+  }
+  auto const spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+  idle_ = claim_machine(std::max(0, bound - static_cast<int>(spent.count())));
+  if (!idle_) {
+    LOG_ERROR("Another pause-lease holder kept the machine for "
+              << bound
+              << " ms; not touching machine state (the holder restores the "
+                 "run state it found)");
+  }
+  return idle_;
+}
+
+// Called once the runner is idle, so whoever holds the machine is not
+// running it: they are changing it, and this waits for them to let go.
+bool CpcPauseLease::claim_machine(int timeout_ms) {
+  // The frame runner inside its own turn (an autotype ~KONCPC_RESET~): no
+  // holder on another thread can be idle while that turn runs, and the
+  // runner must never wait for one (beads-b0bj).
+  if (t_frame_turn) return true;
+  auto const me = std::this_thread::get_id();
+  auto const deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  bool waiting = false;
+  for (;;) {
+    {
+      std::scoped_lock const lock(g_pause_mutex);
+      if (g_machine_holds == 0 || g_machine_holder == me) {
+        if (waiting) --g_machine_claim_waiters;
+        if (g_machine_holds == 0) {
+          g_machine_holder = me;
+          g_machine_hold_id = ++g_machine_hold_ids;
+        }
+        ++g_machine_holds;
+        hold_id_ = g_machine_hold_id;
+        owns_ = true;
+        return true;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        if (waiting) --g_machine_claim_waiters;
+        return false;
+      }
+      if (!waiting) ++g_machine_claim_waiters;
+      waiting = true;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+}
+
+void CpcPauseLease::let_go_of_machine_locked() {
+  if (!owns_) return;
+  owns_ = false;
+  if (hold_id_ != g_machine_hold_id || g_machine_holds == 0) return;
+  if (--g_machine_holds == 0) g_machine_holder = std::thread::id();
+}
+
+bool CpcPauseLease::lend(const std::function<void()>& wait_for_it) {
+  unsigned lent = 0;
+  if (owns_) {
+    std::scoped_lock const lock(g_pause_mutex);
+    // Every lease of this thread is waiting here with this one, so the
+    // machine is lent on behalf of all of them. Still paused: the count
+    // stays.
+    if (hold_id_ == g_machine_hold_id) {
+      lent = g_machine_holds;
+      g_machine_holds = 0;
+      g_machine_holder = std::thread::id();
+    }
+  }
+  wait_for_it();
+  if (lent == 0) return idle_;
+  int const bound =
+      idle_timeout_ms_ < 0 ? cpc_idle_timeout_ms() : idle_timeout_ms_;
+  auto const deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(bound);
+  for (;;) {
+    {
+      std::scoped_lock const lock(g_pause_mutex);
+      if (g_machine_holds == 0) {
+        g_machine_holder = std::this_thread::get_id();
+        g_machine_holds = lent;
+        g_machine_hold_id = hold_id_;
+        return idle_;
+      }
+    }
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  LOG_ERROR("Another pause-lease holder kept the machine for "
+            << bound << " ms after it was lent; not touching machine state");
+  // Not this thread's any more. Its other leases, if any, still name the
+  // lent hold and so let go of nothing.
+  owns_ = false;
+  idle_ = false;
+  return false;
 }
 
 void CpcPauseLease::release() {
@@ -1762,27 +2277,220 @@ void CpcPauseLease::release() {
   std::scoped_lock const lock(g_pause_mutex);
   if (g_pause_lease_count > 0) --g_pause_lease_count;
   active_ = false;
+  let_go_of_machine_locked();
+  cpc_reconcile_run_state_locked();
 }
 
 void CpcPauseLease::restore_run_state() {
   if (!active_) return;
-  bool const resume = !was_paused_;
-  release();
-  if (resume) cpc_resume();
+  // One critical section for both halves. Released and resumed separately,
+  // there is an instant in which the machine is paused and nobody holds a
+  // lease, which is what a real stop looks like to cpc_stopped().
+  std::scoped_lock const lock(g_pause_mutex);
+  if (g_pause_lease_count > 0) --g_pause_lease_count;
+  active_ = false;
+  let_go_of_machine_locked();
+  // With other leases still held the machine stays theirs, and the last
+  // holder does this. The chain's flag, not what this holder was told when
+  // it arrived: a stop that landed since stands, and so does a
+  // release_running().
+  //
+  // A lease holds the machine paused, so CPC.paused is true here whatever
+  // the holder's own work did to it: emulator_init() clears it during a
+  // rebuild, and cpc_resume_unlocked() would take that for a machine that is
+  // already running and leave g_emu_paused set.
+  CPC.paused = true;
+  if (!g_lease_chain_was_paused && g_pause_lease_count == 0) {
+    cpc_resume_unlocked(/*new_epoch=*/g_lease_chain_run_requested);
+    g_lease_chain_run_requested = false;
+  }
+  cpc_reconcile_run_state_locked();
+}
+
+void CpcPauseLease::release_stopped(const CpcRunCause& cause) {
+  if (!active_) return;
+  std::scoped_lock const lock(g_pause_mutex);
+  if (g_pause_lease_count > 0) --g_pause_lease_count;
+  active_ = false;
+  let_go_of_machine_locked();
+  cpc_stop_requested_locked(cause);
+  cpc_interrupt_walk_locked(cause);
+  cpc_pause_locked();
+  cpc_reconcile_run_state_locked();
+}
+
+void CpcPauseLease::release_running(const CpcRunCause& cause) {
+  if (!active_) return;
+  std::scoped_lock const lock(g_pause_mutex);
+  if (g_pause_lease_count > 0) --g_pause_lease_count;
+  active_ = false;
+  let_go_of_machine_locked();
+  cpc_run_requested_locked(cause);
+  if (g_pause_lease_count > 0) {
+    // Not ours to run yet. The last holder's restore_run_state() will.
+    g_lease_chain_was_paused = false;
+    g_lease_chain_run_requested = true;
+    return;
+  }
+  CPC.paused = true;  // as in restore_run_state()
+  cpc_resume_unlocked();
+  cpc_reconcile_run_state_locked();
+}
+
+bool CpcPauseLease::read_alone(const std::function<void()>& read,
+                               int timeout_ms) {
+  if (!active_ || !idle_) return false;
+  auto const deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    {
+      // Paused and idle already (this lease). Under the mutex nobody can
+      // take another lease, so being the only holder now is being the only
+      // holder until read() returns. A lease waiting for the machine this
+      // one has is not a holder yet, and cannot become one before this
+      // lease lets go.
+      std::scoped_lock const lock(g_pause_mutex);
+      if (g_pause_lease_count - g_machine_claim_waiters == 1) {
+        read();
+        return true;
+      }
+    }
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+}
+
+bool cpc_stopped() {
+  std::scoped_lock const lock(g_pause_mutex);
+  return CPC.paused && g_pause_lease_count == 0;
+}
+
+bool cpc_read_while_stopped(const std::function<void()>& read) {
+  std::scoped_lock const lock(g_pause_mutex);
+  if (!CPC.paused || g_pause_lease_count != 0) return false;
+  // Paused, and under this mutex it stays paused, so no frame can start. What
+  // is left is a frame that was already in flight when the stop landed: it
+  // holds g_z80_idle false until it has ended (seq_cst: emu_frame.h).
+  if (!g_z80_idle.load(std::memory_order_seq_cst)) return false;
+  read();
+  return true;
 }
 
 uint64_t cpc_resume_epoch() {
-  std::scoped_lock const lock(g_pause_mutex);
-  return g_resume_epoch;
-}
-
-void cpc_pause() {
-  std::scoped_lock const lock(g_pause_mutex);
-  cpc_pause_locked();
+  // Lock-free on purpose: see g_resume_epoch.
+  return g_resume_epoch.load(std::memory_order_acquire);
 }
 
 namespace {
-uint64_t cpc_resume_unlocked() {
+void cpc_pause_requested_locked(const CpcRunCause& cause) {
+  cpc_stop_requested_locked(cause);
+  cpc_interrupt_walk_locked(cause);
+  cpc_pause_locked();
+  cpc_reconcile_run_state_locked();
+}
+}  // namespace
+
+void cpc_pause(const CpcRunCause& cause) {
+  std::scoped_lock const lock(g_pause_mutex);
+  cpc_pause_requested_locked(cause);
+}
+
+void cpc_walk_begin(const CpcRunCause& step) {
+  std::scoped_lock const lock(g_pause_mutex);
+  if (g_walk_depth++ > 0) return;
+  g_walk_interrupted.store(false, std::memory_order_release);
+  g_walk_stop_valid = false;
+  g_walk_verdict = {};
+  g_walk_verdict_other = true;
+  // A walk is a step. One that opens while a step is in progress (a frame
+  // step somebody armed) joins it: that step's owner is told how it ends.
+  if (!g_step_active.load(std::memory_order_relaxed)) {
+    g_step_client = step.client;
+    g_step_request = step.request;
+    g_step_active.store(true, std::memory_order_release);
+  }
+}
+
+void cpc_walk_end() {
+  std::scoped_lock const lock(g_pause_mutex);
+  if (g_walk_depth == 0 || --g_walk_depth > 0) return;
+  g_walk_interrupted.store(false, std::memory_order_release);
+  // The stop the step ends with. With the machine running (somebody else
+  // ran it under the walk) there is none yet: the step stays in progress and
+  // whatever stops the machine next ends it, as it does for a frame step.
+  if (CPC.paused) {
+    if (!g_walk_verdict_other) {
+      g_stop_note = g_walk_verdict;
+    } else if (g_walk_stop_valid) {
+      g_stop_note = g_walk_stop;
+    } else {
+      g_stop_note = {};
+    }
+  }
+  g_walk_stop_valid = false;
+  cpc_reconcile_run_state_locked();
+}
+
+void cpc_walk_verdict(const CpcRunCause& outcome) {
+  std::scoped_lock const lock(g_pause_mutex);
+  if (g_walk_depth == 0) return;
+  g_walk_verdict = outcome;
+  g_walk_verdict_other = false;
+  // Whatever stopped the machine before this was the walk's own doing.
+  g_walk_stop_valid = false;
+}
+
+void cpc_walk_verdict(CpcStopReason reason) {
+  CpcRunCause outcome;
+  outcome.reason = reason;
+  cpc_walk_verdict(outcome);
+}
+
+void cpc_walk_stopped_by_other() {
+  std::scoped_lock const lock(g_pause_mutex);
+  g_walk_verdict_other = true;
+}
+
+bool cpc_walk_interrupted() {
+  return g_walk_interrupted.load(std::memory_order_acquire);
+}
+
+void cpc_walk_interrupt() {
+  std::scoped_lock const lock(g_pause_mutex);
+  if (g_walk_depth > 0) {
+    g_walk_interrupted.store(true, std::memory_order_release);
+  }
+}
+
+void cpc_set_run_state_observer(CpcRunStateObserver observer) {
+  std::scoped_lock const lock(g_pause_mutex);
+  g_run_state_observer = observer;
+}
+
+bool cpc_announced_stopped() {
+  return g_announced_stopped.load(std::memory_order_acquire);
+}
+
+bool cpc_step_active() { return g_step_active.load(std::memory_order_acquire); }
+
+void cpc_announce_reset(const CpcRunCause& cause) {
+  std::scoped_lock const lock(g_pause_mutex);
+  CpcRunEvent event;
+  event.kind = CpcRunEventKind::Reset;
+  event.cause_client = cause.client;
+  event.cause_request = cause.request;
+  cpc_emit_run_event(event);
+}
+
+void cpc_runner_parked() {
+  if (!g_stop_unannounced.load(std::memory_order_relaxed)) return;
+  std::scoped_lock const lock(g_pause_mutex);
+  cpc_reconcile_run_state_locked();
+}
+
+namespace {
+// `new_epoch` false: a pause lease puts back the run it interrupted.
+uint64_t cpc_resume_unlocked(bool new_epoch) {
   // A resume issued while the machine is already running is not a real
   // pause->run transition -- bumping the epoch here would invalidate a
   // breakpoint stop that was legitimately classified moments ago (between
@@ -1792,7 +2500,7 @@ uint64_t cpc_resume_unlocked() {
   // cpc_resume_epoch() for that; this only guards the two real transition
   // side effects (lastFrameStart reset, audio_resume) from re-firing too.
   if (!CPC.paused) return g_resume_epoch;
-  ++g_resume_epoch;
+  if (new_epoch) ++g_resume_epoch;
   CPC.paused = false;
   g_emu_paused.store(false, std::memory_order_release);
   lastFrameStart =
@@ -1808,55 +2516,122 @@ uint64_t cpc_resume() {
   // finishes. Concurrent IPC/UI Run must not clear pause mid-wait (unbounded
   // idle spin) or mid-teardown (use-after-free on shared state).
   if (g_pause_lease_count > 0) return g_resume_epoch;
-  return cpc_resume_unlocked();
+  uint64_t const epoch = cpc_resume_unlocked();
+  cpc_reconcile_run_state_locked();
+  return epoch;
 }
 
-bool cpc_resume_applied() {
+bool cpc_resume_applied(const CpcRunCause& cause) {
   std::scoped_lock const lock(g_pause_mutex);
   if (g_pause_lease_count > 0) return false;
+  cpc_run_requested_locked(cause);
   cpc_resume_unlocked();
+  cpc_reconcile_run_state_locked();
   return true;
+}
+
+namespace {
+bool cpc_run_locked(const CpcRunCause& cause) {
+  cpc_run_requested_locked(cause);
+  if (g_pause_lease_count > 0) {
+    // As release_running(): the last holder's restore_run_state() runs it.
+    g_lease_chain_was_paused = false;
+    g_lease_chain_run_requested = true;
+    return false;
+  }
+  cpc_resume_unlocked();
+  cpc_reconcile_run_state_locked();
+  return true;
+}
+}  // namespace
+
+bool cpc_run(const CpcRunCause& cause) {
+  std::scoped_lock const lock(g_pause_mutex);
+  return cpc_run_locked(cause);
+}
+
+// Getting the window back runs the machine only when losing it was what
+// stopped it, and nothing has stopped or run it since: a breakpoint, the
+// user's Pause or a KCPC PAUSE stands (beads-z6yz).
+void cpc_auto_pause(CpcAutoPauseSignal signal) {
+  if (!CPC.auto_pause) return;
+  std::scoped_lock const lock(g_pause_mutex);
+  bool const ours = g_auto_pause_claim.held &&
+                    g_auto_pause_claim.stop_epoch == g_stop_epoch &&
+                    g_auto_pause_claim.resume_epoch == g_resume_epoch;
+  if (signal == CpcAutoPauseSignal::Returned) {
+    g_auto_pause_claim.held = false;
+    if (ours) cpc_run_locked({});
+    return;
+  }
+  // FOCUS_LOST and MOUSE_LEAVE come in pairs: the second finds its own stop.
+  if (ours) return;
+  g_auto_pause_claim.held = false;
+  // Under leases CPC.paused is theirs; the chain knows whether it is a stop.
+  bool const stopped =
+      g_pause_lease_count > 0 ? g_lease_chain_was_paused : CPC.paused;
+  if (stopped) return;
+  cpc_pause_requested_locked({});
+  g_auto_pause_claim = {true, g_stop_epoch, g_resume_epoch};
+}
+
+CpcWalkRun cpc_walk_run(uint64_t& epoch) {
+  std::scoped_lock const lock(g_pause_mutex);
+  if (g_walk_interrupted.load(std::memory_order_relaxed)) {
+    return CpcWalkRun::Interrupted;
+  }
+  // Not recorded for the lease chain, as cpc_run() would: the walk needs the
+  // epoch its run belongs to, and a run the last holder applies later has
+  // one the walk never sees.
+  if (g_pause_lease_count > 0) return CpcWalkRun::LeaseHeld;
+  CpcRunCause run;
+  run.client = g_step_client;
+  run.request = g_step_request;
+  g_run_note = run;
+  g_stop_note = {};
+  epoch = cpc_resume_unlocked();
+  cpc_reconcile_run_state_locked();
+  return CpcWalkRun::Running;
 }
 
 bool cpc_pause_if_epoch(uint64_t expected_epoch) {
   std::scoped_lock const lock(g_pause_mutex);
   if (expected_epoch != g_resume_epoch) return false;
 
+  cpc_stop_requested_locked({}, /*by_walk=*/true);
   cpc_pause_locked();
+  cpc_reconcile_run_state_locked();
   return true;
 }
 
 bool cpc_commit_breakpoint_stop(uint64_t hit_epoch, uint64_t arming_generation,
-                                word pc, bool watchpoint) {
+                                const CpcRunCause& hit, word hook_pc,
+                                bool watchpoint) {
   std::scoped_lock const lock(g_pause_mutex);
   if (hit_epoch != g_resume_epoch ||
       arming_generation != z80_breakpoint_generation())
     return false;
 
+  cpc_stop_requested_locked(hit);
   cpc_pause_locked();
-  z80_call_breakpoint_hit_hook(pc, watchpoint, arming_generation);
+  // The hit before the announcement: a walk reads both without this mutex,
+  // and one that saw the stop first took it for an arrival with no hit, so
+  // `step to` onto its own breakpoint answered stopped-elsewhere
+  // (beads-1meo).
+  z80_call_breakpoint_hit_hook(hook_pc, watchpoint, arming_generation);
+  cpc_reconcile_run_state_locked();
   return true;
-}
-
-void cpc_pause_and_wait() {
-  // Lease covers the wait only — concurrent Resume cannot defeat going idle.
-  // Callers with a destructive critical section after this must hold
-  // CpcPauseLease across that section.
-  CpcPauseLease lease;
 }
 
 void video_update_palette_entry(int index, uint8_t r, uint8_t g, uint8_t b) {
   if (index < 0 || index >= 34) return;
   if (!back_surface) return;
-  const SDL_PixelFormatDetails* fmt =
-      SDL_GetPixelFormatDetails(back_surface->format);
-  SDL_Palette const* pal = SDL_GetSurfacePalette(back_surface);
-  GateArray.palette[index] = SDL_MapRGB(fmt, pal, r, g, b);
+  GateArray.palette[index] = host_surface_map_rgb(back_surface, r, g, b);
 
   unsigned int const clamped = std::clamp(CPC.scr_oglscanlines, 0u, 100u);
   float const factor = (100 - clamped) / 100.0f;
-  GateArray.dark_palette[index] = SDL_MapRGB(
-      fmt, pal, static_cast<uint8_t>(r * factor),
+  GateArray.dark_palette[index] = host_surface_map_rgb(
+      back_surface, static_cast<uint8_t>(r * factor),
       static_cast<uint8_t>(g * factor), static_cast<uint8_t>(b * factor));
 }
 
@@ -1923,6 +2698,7 @@ void mouse_init() {
   set_cursor_visibility(CPC.phazer_emulation);
 }
 
+#ifdef KONCPC_SDL
 // Pull `win` back onto a display if it has ended up (almost) entirely off every
 // monitor's usable area — windows drift off-screen from a saved position on a
 // now-disconnected display, or from OS window-management nudges. `min_visible`
@@ -2020,11 +2796,8 @@ int video_init() {
     back_surface = video_ring_init(back_surface);
   }
 
-  {
-    const SDL_PixelFormatDetails* fmt =
-        SDL_GetPixelFormatDetails(back_surface->format);
-    CPC.scr_bpp = fmt ? fmt->bits_per_pixel : 0;  // bit depth of the surface
-  }
+  // bit depth of the surface
+  CPC.scr_bpp = host_surface_bits_per_pixel(back_surface);
   video_set_style();  // select rendering style
 
   int const iErrCode = video_set_palette();  // init CPC colours
@@ -2034,8 +2807,6 @@ int video_init() {
 
   CPC.scr_bps = back_surface->pitch;  // rendered screen line length in bytes
   CPC.scr_line_offs = CPC.scr_bps * dwYScale;
-  CPC.scr_pos = CPC.scr_base = static_cast<byte*>(
-      back_surface->pixels);  // memory address of back buffer
 
   // Size the window.  The plugin always creates it at the surface's own
   // 768x540 — video_init() inits every plugin at scale 2 — which is a 2.84:1
@@ -2080,6 +2851,11 @@ void video_shutdown() {
   vid_plugin->close();
   video_gpu_shutdown();  // safety net — idempotent no-op after plugin close
 }
+#else
+// The SDL-free build only ever runs the headless plugin, which main() sets up
+// directly; there is no window to (re)build, so no video_init().
+void video_shutdown() { vid_plugin->close(); }
+#endif
 
 void video_display() {  // NOLINT(misc-use-internal-linkage): called from
                         // video_host (cross-TU)
@@ -2093,6 +2869,75 @@ void video_display_b() {
 }
 }  // namespace
 
+// The CPC keys controller `slot` presses for `mask` in the current joystick
+// emulation mode: the bound keys in JoystickToKeys, else the joystick bits.
+namespace {
+vjoy::VJoyKeys controller_keys(int slot, unsigned mask) {
+  bool const to_keys =
+      CPC.joystick_emulation == JoystickEmulation::JoystickToKeys;
+  return vjoy::vjoy_controller_keys(slot, mask,
+                                    to_keys ? CPC.joy_to_keys : nullptr);
+}
+
+// The controls (vjoy::VJOY_* bits) each controller slot holds down. In
+// JoystickToKeys both slots press the same keys, so a key goes up only when
+// no slot holds a control bound to it any more.
+unsigned controller_held[MAX_NB_JOYSTICKS] = {};
+
+// Whether any slot still holds a control that presses `key`.
+bool controller_key_still_held(CPC_KEYS key) {
+  for (int s = 0; s < MAX_NB_JOYSTICKS; ++s) {
+    if (vjoy::vjoy_keys_contain(controller_keys(s, controller_held[s]), key))
+      return true;
+  }
+  return false;
+}
+}  // namespace
+
+// Press/release one direction/fire (single bit) for a slot, via the shared
+// vjoystick mapping — the same keyboard-matrix row-9/row-6 path the on-screen
+// virtual joystick and IPC `input joy` drive, or the bound keys in
+// JoystickToKeys mode.  applyKeypress() respects the pause guard, matching the
+// historic raw-joystick handlers.
+void controller_apply_bit(int slot, unsigned bit, bool pressed) {
+  if (slot < 0 || slot >= MAX_NB_JOYSTICKS) return;
+  if (pressed) {
+    controller_held[slot] |= bit;
+  } else {
+    controller_held[slot] &= ~bit;
+  }
+  // controller_keys() drops a binding that is not a CPC key, so k.keys[0]
+  // always indexes the CPC key table.
+  vjoy::VJoyKeys const k = controller_keys(slot, bit);
+  if (k.count != 1) return;
+  if (!pressed && controller_key_still_held(k.keys[0])) return;
+  input_sink().key(CPC.InputMapper->CPCscancodeFromCPCkey(k.keys[0]), pressed,
+                   true);
+}
+
+void controller_release_all() {
+  for (int s = 0; s < MAX_NB_JOYSTICKS; ++s) {
+    vjoy::VJoyKeys const held = controller_keys(s, controller_held[s]);
+    controller_held[s] = 0;
+    // Direct: the Settings window that changes the mode pauses the CPC, and
+    // applyKeypress() drops keys while paused.
+    for (int i = 0; i < held.count; ++i) {
+      input_sink().key_direct(
+          CPC.InputMapper->CPCscancodeFromCPCkey(held.keys[i]), false, true);
+    }
+  }
+}
+
+void set_joystick_emulation_mode(JoystickEmulation mode) {
+  if (mode == CPC.joystick_emulation) return;
+  controller_release_all();  // as the old mode pressed them
+  CPC.joystick_emulation = mode;
+  // The host map is built from the mode (cursor keys and Z/X become joystick
+  // bits in one of them).
+  if (CPC.InputMapper != nullptr) CPC.InputMapper->set_joystick_emulation();
+}
+
+#ifdef KONCPC_SDL
 // ── Controller device tracking (gamepad + raw joystick, hotplug-aware) ──────
 // Return the slot (0/1) a given SDL instance id is mapped to, or -1 if unknown.
 namespace {
@@ -2164,11 +3009,14 @@ void controller_close(SDL_JoystickID id) {
     joysticks[slot] = nullptr;
   }
   device_instance[slot] = 0;
-  // Release every direction/fire this slot could have been holding down.
-  vjoy::VJoyKeys const all = vjoy::vjoy_all_keys(slot);
+  // Release every direction/fire this slot could have been holding down,
+  // except a key the other slot still holds (JoystickToKeys shares them).
+  controller_held[slot] = 0;
+  vjoy::VJoyKeys const all = controller_keys(slot, vjoy::VJOY_ALL);
   for (int i = 0; i < all.count; i++) {
-    applyKeypressDirect(CPC.InputMapper->CPCscancodeFromCPCkey(all.keys[i]),
-                        keyboard_matrix, false);
+    if (controller_key_still_held(all.keys[i])) continue;
+    input_sink().key_direct(CPC.InputMapper->CPCscancodeFromCPCkey(all.keys[i]),
+                            false, true);
   }
   fprintf(stderr, "Closed controller in slot %d\n", slot);
 }
@@ -2218,6 +3066,115 @@ int joysticks_init() {
 }
 }  // namespace
 
+// Gamepads and raw joysticks: hotplug, buttons and axes, for the local main
+// loop and a --connect frontend's alike. What they press goes through
+// controller_apply_bit(), hence the input sink (input_sink.h).
+void koncpc_handle_controller_event(const SDL_Event& event) {
+  switch (event.type) {
+    // ── Hotplug ──────────────────────────────────────────────────────
+    case SDL_EVENT_GAMEPAD_ADDED:
+      controller_open(event.gdevice.which);
+      break;
+    case SDL_EVENT_GAMEPAD_REMOVED:
+      controller_close(event.gdevice.which);
+      break;
+    case SDL_EVENT_JOYSTICK_ADDED:
+      // Gamepad-capable devices are opened via GAMEPAD_ADDED (both events
+      // fire for them); only take raw joysticks here.
+      if (!SDL_IsGamepad(event.jdevice.which)) {
+        controller_open(event.jdevice.which);
+      }
+      break;
+    case SDL_EVENT_JOYSTICK_REMOVED:
+      controller_close(event.jdevice.which);  // idempotent if already gone
+      break;
+
+    // ── High-level gamepad input (auto-mapped) ───────────────────────
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+      int const slot = controller_slot_of_instance(event.gbutton.which);
+      if (slot < 0) break;
+      bool const pressed = (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+      switch (event.gbutton.button) {
+        case SDL_GAMEPAD_BUTTON_SOUTH:  // A -> Fire 1
+          controller_apply_bit(slot, vjoy::VJOY_FIRE1, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_EAST:  // B -> Fire 2
+          controller_apply_bit(slot, vjoy::VJOY_FIRE2, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_DPAD_UP:
+          controller_apply_bit(slot, vjoy::VJOY_UP, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+          controller_apply_bit(slot, vjoy::VJOY_DOWN, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+          controller_apply_bit(slot, vjoy::VJOY_LEFT, pressed);
+          break;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+          controller_apply_bit(slot, vjoy::VJOY_RIGHT, pressed);
+          break;
+        default:
+          break;
+      }
+    } break;
+
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+      int const slot = controller_slot_of_instance(event.gaxis.which);
+      if (slot < 0) break;
+      Sint16 const v = event.gaxis.value;
+      // Left stick past the threshold -> directions (opposite bit released
+      // when centered — idempotent, no per-axis state needed).
+      if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
+        controller_apply_bit(slot, vjoy::VJOY_LEFT,
+                             v < -JOYSTICK_AXIS_THRESHOLD);
+        controller_apply_bit(slot, vjoy::VJOY_RIGHT,
+                             v > JOYSTICK_AXIS_THRESHOLD);
+      } else if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+        controller_apply_bit(slot, vjoy::VJOY_UP, v < -JOYSTICK_AXIS_THRESHOLD);
+        controller_apply_bit(slot, vjoy::VJOY_DOWN,
+                             v > JOYSTICK_AXIS_THRESHOLD);
+      }
+    } break;
+
+    // ── Raw joystick fallback (non-gamepad devices only) ─────────────
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP: {
+      int const slot = controller_slot_of_instance(event.jbutton.which);
+      if (slot < 0 || joysticks[slot] == nullptr) break;  // gamepad-managed
+      bool const pressed = (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN);
+      if (pressed && event.jbutton.button == CPC.joystick_menu_button) {
+        koncpc_menu_action(KONCPC_GUI);
+      } else if (pressed &&
+                 event.jbutton.button == CPC.joystick_vkeyboard_button) {
+        koncpc_menu_action(KONCPC_VKBD);
+      } else if (event.jbutton.button == 0) {
+        controller_apply_bit(slot, vjoy::VJOY_FIRE1, pressed);
+      } else if (event.jbutton.button == 1) {
+        controller_apply_bit(slot, vjoy::VJOY_FIRE2, pressed);
+      }
+    } break;
+
+    case SDL_EVENT_JOYSTICK_AXIS_MOTION: {
+      int const slot = controller_slot_of_instance(event.jaxis.which);
+      if (slot < 0 || joysticks[slot] == nullptr) break;  // gamepad-managed
+      Sint16 const v = event.jaxis.value;
+      if (event.jaxis.axis == 0) {  // X
+        controller_apply_bit(slot, vjoy::VJOY_LEFT,
+                             v < -JOYSTICK_AXIS_THRESHOLD);
+        controller_apply_bit(slot, vjoy::VJOY_RIGHT,
+                             v > JOYSTICK_AXIS_THRESHOLD);
+      } else if (event.jaxis.axis == 1) {  // Y
+        controller_apply_bit(slot, vjoy::VJOY_UP, v < -JOYSTICK_AXIS_THRESHOLD);
+        controller_apply_bit(slot, vjoy::VJOY_DOWN,
+                             v > JOYSTICK_AXIS_THRESHOLD);
+      }
+    } break;
+    default:
+      break;
+  }
+}
+
 namespace {
 void joysticks_shutdown() {
   for (int i = 0; i < MAX_NB_JOYSTICKS; i++) {
@@ -2234,36 +3191,15 @@ void joysticks_shutdown() {
   SDL_QuitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK);
 }
 }  // namespace
-
-// Press/release one direction/fire (single bit) for a slot, via the shared
-// vjoystick mapping — the same keyboard-matrix row-9/row-6 path the on-screen
-// virtual joystick and IPC `input joy` drive.  applyKeypress() respects the
-// pause guard, matching the historic raw-joystick handlers.
-namespace {
-void controller_apply_bit(int slot, unsigned bit, bool pressed) {
-  vjoy::VJoyKeys const k = vjoy::vjoy_active_keys(slot, bit);
-  if (k.count == 1) {
-    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(k.keys[0]),
-                  keyboard_matrix, pressed);
-  }
-}
-}  // namespace
+#endif  // KONCPC_SDL: controllers
 
 namespace {
+// The frame deadline itself lives in the bridge's pacer
+// (subcycle_bridge_frame); this only restarts the 1-second FPS sample window.
 void update_timings() {
-  perfFreq = SDL_GetPerformanceFrequency();
-  // Frame period in perf-counter ticks: (FRAME_PERIOD_MS / 1000) * freq /
-  // speed_ratio
-  double const speed_ratio = CPC.speed / CPC_BASE_FREQUENCY_MHZ;
-  perfTicksOffset = static_cast<uint64_t>((FRAME_PERIOD_MS / 1000.0) *
-                                          perfFreq / speed_ratio);
-  uint64_t const now = SDL_GetPerformanceCounter();
-  perfTicksTarget = now + perfTicksOffset;
-  perfTicksTargetFPS = now + perfFreq;  // 1 second from now
-  LOG_VERBOSE("Timing: perfFreq="
-              << perfFreq << " perfTicksOffset=" << perfTicksOffset << " ("
-              << (perfTicksOffset * 1000.0 / perfFreq) << "ms/frame)"
-              << " speed_ratio=" << speed_ratio);
+  perfFreq = host_perf_frequency();
+  perfTicksTargetFPS = host_perf_counter() + perfFreq;  // 1 s from now
+  LOG_VERBOSE("Timing: perfFreq=" << perfFreq);
 }
 }  // namespace
 
@@ -2295,7 +3231,10 @@ std::string getConfigurationFilename(bool forWrite) {
       {binPathStr.c_str(),
        "/koncepcja.cfg"},  // koncepcja.cfg next to the binary (Finder launch)
       {DESTDIR, "/etc/koncepcja.cfg"},
-      {binPath.string().c_str(),
+      // binPathStr, not binPath.string().c_str(): that temporary is gone by
+      // the time the list is read, and the bundled app then found no config
+      // and no ROMs (beads-7f0u).
+      {binPathStr.c_str(),
        "/../Resources/koncepcja.cfg"},  // To find the configuration from the
                                         // bundle on MacOS
   };
@@ -2329,6 +3268,58 @@ std::string getConfigurationFilename(bool forWrite) {
 // translation units/tests; internal linkage would break the link
 const std::string& koncpc_config_file() { return g_config_file; }
 
+void apply_device_config(const t_CPC& CPC) {
+  const t_DeviceConfig& d = CPC.devices;
+  g_silicon_disc.enabled = d.silicon_disc;
+  if (g_silicon_disc.enabled) {
+    silicon_disc_init(g_silicon_disc);
+  }
+  g_amdrum.enabled = d.amdrum;
+  g_drive_sounds.disk_enabled = d.disk_sounds;
+  g_drive_sounds.tape_enabled = d.tape_sounds;
+  g_smartwatch.enabled = d.smartwatch;
+  g_amx_mouse.enabled = d.amx_mouse;
+  g_symbiface.enabled = d.symbiface;
+  if (g_symbiface.enabled) {
+    if (!d.ide_master.empty()) symbiface_ide_attach(0, d.ide_master);
+    if (!d.ide_slave.empty()) symbiface_ide_attach(1, d.ide_slave);
+  }
+  g_serial_interface.set_config(d.serial);
+  g_serial_interface.apply_config();
+}
+
+void capture_device_config(t_CPC& CPC) {
+  t_DeviceConfig& d = CPC.devices;
+  d.silicon_disc = g_silicon_disc.enabled;
+  d.amdrum = g_amdrum.enabled;
+  d.disk_sounds = g_drive_sounds.disk_enabled;
+  d.tape_sounds = g_drive_sounds.tape_enabled;
+  d.smartwatch = g_smartwatch.enabled;
+  d.amx_mouse = g_amx_mouse.enabled;
+  d.symbiface = g_symbiface.enabled;
+  // The configured images are only mounted while the Symbiface is on; with it
+  // off, with the board switched on at runtime, or after a mount that failed
+  // (symbiface_ide_attach() detaches first, so the live path is left empty)
+  // there is no live path to copy, and copying the empty one would erase the
+  // user's image choice on the next save. `present` is set only after the
+  // image really opened, so it is the flag that matches the intent.
+  if (g_symbiface.ide_master.present)
+    d.ide_master = g_symbiface.ide_master.image_path;
+  if (g_symbiface.ide_slave.present)
+    d.ide_slave = g_symbiface.ide_slave.image_path;
+  d.serial = g_serial_interface.get_config();
+}
+
+bool koncpc_save_live_configuration(const std::string& path,
+                                    const SerialConfig* serial_override) {
+  // Same serialization as the intent-preserving path; recursive because that
+  // path calls this one while holding the mutex.
+  std::scoped_lock const save_lock(g_config_save_mutex);
+  capture_device_config(CPC);
+  if (serial_override != nullptr) CPC.devices.serial = *serial_override;
+  return saveConfiguration(CPC, path);
+}
+
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   config::Config conf;
   conf.parseFile(configFilename);
@@ -2358,6 +3349,20 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.jumpers = conf.getIntValue("system", "jumpers", 0x1e) &
                 0x1e;  // OEM is Amstrad, video refresh is 50Hz
   CPC.ram_size = conf.getIntValue("system", "ram_size", 128);
+  asic_set_dma_psg_restore(conf.getIntValue("asic", "dma_psg_restore", 1));
+  {
+    const std::string fill = conf.getStringValue("system", "ram_fill", "0");
+    if (const auto parsed = ram_fill_parse(fill)) {
+      g_ram_fill = *parsed;
+    } else {
+      LOG_WARNING("system.ram_fill=" << fill
+                                     << " is not understood; using 0 (RAM "
+                                        "starts zeroed). Expected a byte (255 "
+                                        "or 0xFF), aa55, rand:<seed> or "
+                                        "sparse:<seed>[:<per mille>]");
+      g_ram_fill = RamFill{};
+    }
+  }
   if (!is_valid_ram_size(CPC.ram_size)) {
     CPC.ram_size = 128;  // default to 128KB
   }
@@ -2365,10 +3370,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     CPC.ram_size = 128;  // minimum RAM size for CPC 6128 is 128KB
   }
   // Silicon Disc: battery-backed 256K RAM (banks 4-7)
-  g_silicon_disc.enabled = conf.getIntValue("system", "silicon_disc", 0) != 0;
-  if (g_silicon_disc.enabled) {
-    silicon_disc_init(g_silicon_disc);
-  }
+  CPC.devices.silicon_disc = conf.getIntValue("system", "silicon_disc", 0) != 0;
 
   CPC.speed = read_clamped("system", "speed", DEF_SPEED_SETTING,
                            MIN_SPEED_SETTING, MAX_SPEED_SETTING);
@@ -2404,6 +3406,25 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     }
     CPC.joystick_emulation = static_cast<JoystickEmulation>(joy_emu_val);
   }
+  {
+    // Which CPC keys a stick presses in JoystickToKeys mode. Any name from
+    // the keyboard layout's CPC key table works (the same names the .map
+    // layout files use).
+    for (int i = 0; i < 6; ++i) {
+      std::string const name = conf.getStringValue("system", kJoyToKeySlots[i],
+                                                   kJoyToKeyDefaults[i]);
+      int key = InputMapper::CPCkeyFromName(name);
+      // The name table also holds the emulator commands (KONCPC_*); a stick
+      // can only press a CPC key.
+      if (!isCPCKey(key)) {
+        LOG_WARNING("'" << name << "' is not a CPC key name, for system."
+                        << kJoyToKeySlots[i] << "; using "
+                        << kJoyToKeyDefaults[i]);
+        key = InputMapper::CPCkeyFromName(kJoyToKeyDefaults[i]);
+      }
+      if (isCPCKey(key)) CPC.joy_to_keys[i] = key;
+    }
+  }
   CPC.joysticks = read_flag("system", "joysticks", 1);
   CPC.joystick_menu_button =
       conf.getIntValue("system", "joystick_menu_button", 9) - 1;
@@ -2412,6 +3433,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.resources_path =
       conf.getStringValue("system", "resources_path", appPath + "/resources");
 
+  g_trace_default_size = std::clamp(
+      conf.getIntValue("devtools", "trace_buffer_size", 65536), 1, 16777216);
   CPC.devtools_scale = conf.getIntValue("devtools", "scale", 1);
   CPC.devtools_max_stack_size =
       conf.getIntValue("devtools", "max_stack_size", 50);
@@ -2451,6 +3474,11 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   //
   // Indices 0-16 in older configs already point at the right plugin
   // (just GPU-backed now instead of GL-backed) so no remap needed.
+  //
+  // The SDL-free build has no presentation plugins to choose from (its list
+  // holds only the headless one), so it keeps scr_style as read: it is the
+  // user's config intent for the GUI build, like snd_enabled.
+#ifdef KONCPC_SDL
   {
     unsigned int const s = CPC.scr_style;
     unsigned int remapped = s;
@@ -2480,6 +3508,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     LOG_ERROR("Unsupported video plugin specified - defaulting to plugin "
               << video_plugin_list[DEFAULT_VIDEO_PLUGIN].name);
   }
+#endif
   CPC.scr_oglfilter = read_flag("video", "scr_oglfilter", 1);
   CPC.scr_oglscanlines = read_clamped("video", "scr_oglscanlines", 30, 0, 100);
   CPC.scr_scanlines = read_flag("video", "scr_scanlines", 0);
@@ -2514,14 +3543,12 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     if (pol < 0 || pol > 4) pol = 0;
     subcycle_bridge_set_tier_policy(static_cast<BridgeTierPolicy>(pol));
   }
-  CPC.snd_playback_rate = 2;  // 44100 — the board's fixed output format
-  CPC.snd_bits = 1;
-  CPC.snd_stereo = 1;
+  cpc_force_board_audio_format(CPC);
   CPC.snd_volume = read_clamped("sound", "volume", 80, 0, 100);
   CPC.snd_pp_device = read_flag("sound", "pp_device", 0);
-  g_amdrum.enabled = read_flag("sound", "amdrum", 0) != 0;
-  g_drive_sounds.disk_enabled = read_flag("sound", "disk_sounds", 0) != 0;
-  g_drive_sounds.tape_enabled = read_flag("sound", "tape_sounds", 0) != 0;
+  CPC.devices.amdrum = read_flag("sound", "amdrum", 0) != 0;
+  CPC.devices.disk_sounds = read_flag("sound", "disk_sounds", 0) != 0;
+  CPC.devices.tape_sounds = read_flag("sound", "tape_sounds", 0) != 0;
   tape_line_out_set_volume(conf.getIntValue("sound", "tape_data_volume", 35) /
                            100.0f);
   // Drive Sound Lab tuning (params + volume/pan). Applied to
@@ -2529,8 +3556,11 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   // in audio_init().
   drive_sounds_params_from_string(
       conf.getStringValue("sound", "drivesnd_params", ""));
-  g_smartwatch.enabled = read_flag("system", "smartwatch", 0) != 0;
-  g_amx_mouse.enabled = read_flag("input", "amx_mouse", 0) != 0;
+  CPC.devices.smartwatch = read_flag("system", "smartwatch", 0) != 0;
+  CPC.devices.picogx = read_flag("system", "picogx", 0) != 0;
+  CPC.devices.picogx_busy_ms =
+      conf.getIntValue("system", "picogx_busy_ms", 100);
+  CPC.devices.amx_mouse = read_flag("input", "amx_mouse", 0) != 0;
   // Light gun selection (0=off, 1=Amstrad Magnum Phaser, 2=Trojan Light
   // Phazer). Mirrors the F-key toggle; lets headless/CI runs and config files
   // enable a gun (the IPC 'input gun' contract keys off phazer_emulation).
@@ -2540,12 +3570,20 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       std::clamp(conf.getIntValue("input", "lightgun", 0), 0,
                  static_cast<int>(PhazerType::TrojanLightPhazer)));
   if (!CPC.phazer_emulation) CPC.phazer_pressed = false;
+  // Cmd/Ctrl+K/O/S as host chords (host_chords.h); 0 gives Ctrl+K/O/S back
+  // to the CPC on Linux/Windows (CP/M software uses them).
+  CPC.host_chords = read_flag("input", "host_chords", 1);
 
-  g_symbiface.enabled = read_flag("peripheral", "symbiface", 0) != 0;
+  CPC.devices.symbiface = read_flag("peripheral", "symbiface", 0) != 0;
+  // The IPC `input mouse`/`input gun` gates must be right from here, not from
+  // the main loop's first drain: a client can reach a running Z80 before it.
+  ipc_publish_device_gates(CPC.devices.amx_mouse || CPC.devices.symbiface,
+                           static_cast<bool>(CPC.phazer_emulation));
   g_m4board.enabled = read_flag("peripheral", "m4board", 0) != 0;
   g_m4board.sd_root_path = conf.getStringValue("peripheral", "m4_sd_path", "");
   g_m4board.rom_slot = conf.getIntValue("peripheral", "m4_rom_slot", 6);
   CPC.m4_http_port = conf.getIntValue("peripheral", "m4_http_port", 8080);
+  CPC.binary_port_enabled = read_flag("ipc", "binary_port_enabled", 1) != 0;
   CPC.m4_bind_ip = conf.getStringValue("peripheral", "m4_bind_ip", "127.0.0.1");
   // Load port mappings (m4_port_map_N = cpc_port:host_port:user_override)
   for (int i = 0; i < 16; i++) {
@@ -2561,20 +3599,13 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       g_m4_http.set_port_mapping(cpc_port, host_port, user_override != 0);
     }
   }
-  {
-    std::string ide_path = conf.getStringValue("peripheral", "ide_master", "");
-    if (!ide_path.empty() && g_symbiface.enabled) {
-      symbiface_ide_attach(0, ide_path);
-    }
-    ide_path = conf.getStringValue("peripheral", "ide_slave", "");
-    if (!ide_path.empty() && g_symbiface.enabled) {
-      symbiface_ide_attach(1, ide_path);
-    }
-  }
+  CPC.devices.ide_master = conf.getStringValue("peripheral", "ide_master", "");
+  CPC.devices.ide_slave = conf.getStringValue("peripheral", "ide_slave", "");
 
   // Serial Interface config
   {
-    SerialConfig scfg;
+    SerialConfig& scfg = CPC.devices.serial;
+    scfg = SerialConfig{};
     scfg.enabled = conf.getIntValue("peripheral", "serial_enabled", 0) != 0;
     scfg.backend_type = static_cast<SerialBackendType>(
         conf.getIntValue("peripheral", "serial_backend", 0));
@@ -2588,8 +3619,6 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     scfg.tcp_port = static_cast<uint16_t>(
         conf.getIntValue("peripheral", "serial_tcp_port", 23));
     scfg.baud_rate = conf.getIntValue("peripheral", "serial_baud", 9600);
-    g_serial_interface.set_config(scfg);
-    g_serial_interface.apply_config();
   }
 
   CPC.kbd_layout =
@@ -2660,7 +3689,9 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   // Record the live window size, so both "Save" and the save-on-exit keep
   // whatever the user last dragged the window to.  In fullscreen the stored
   // value stands, since that size belongs to the display.
+#ifdef KONCPC_SDL
   video_capture_windowed_geometry(mainSDLWindow, CPC.win_w, CPC.win_h);
+#endif
   config::Config conf;
   // Read before write. Building a fresh Config here deleted every comment in
   // the file and every key this build does not set — and because the MRU list
@@ -2683,7 +3714,7 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("system", "model", CPC.model);
   conf.setIntValue("system", "jumpers", CPC.jumpers);
   conf.setIntValue("system", "ram_size", CPC.ram_size);
-  conf.setIntValue("system", "silicon_disc", g_silicon_disc.enabled ? 1 : 0);
+  conf.setIntValue("system", "silicon_disc", CPC.devices.silicon_disc ? 1 : 0);
   conf.setIntValue("system", "run_tier",
                    static_cast<int>(subcycle_bridge_tier_policy()));
   conf.setIntValue("system", "limit_speed", CPC.limit_speed);
@@ -2698,6 +3729,11 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("system", "boot_time", CPC.boot_time);
   conf.setIntValue("system", "joystick_emulation",
                    static_cast<int>(CPC.joystick_emulation));
+  for (int i = 0; i < 6; ++i) {
+    conf.setStringValue("system", kJoyToKeySlots[i],
+                        InputMapper::CPCkeyToString(
+                            static_cast<CapriceKey>(CPC.joy_to_keys[i])));
+  }
   conf.setIntValue("system", "joysticks", CPC.joysticks);
   conf.setIntValue("system", "joystick_menu_button",
                    CPC.joystick_menu_button + 1);
@@ -2741,34 +3777,37 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("sound", "stereo", CPC.snd_stereo);
   conf.setIntValue("sound", "volume", CPC.snd_volume);
   conf.setIntValue("sound", "pp_device", CPC.snd_pp_device);
-  conf.setIntValue("sound", "amdrum", g_amdrum.enabled ? 1 : 0);
-  conf.setIntValue("sound", "disk_sounds", g_drive_sounds.disk_enabled ? 1 : 0);
-  conf.setIntValue("sound", "tape_sounds", g_drive_sounds.tape_enabled ? 1 : 0);
+  conf.setIntValue("sound", "amdrum", CPC.devices.amdrum ? 1 : 0);
+  conf.setIntValue("sound", "disk_sounds", CPC.devices.disk_sounds ? 1 : 0);
+  conf.setIntValue("sound", "tape_sounds", CPC.devices.tape_sounds ? 1 : 0);
   conf.setIntValue("sound", "tape_data_volume",
                    static_cast<int>((tape_line_out_volume() * 100.0f) + 0.5f));
   conf.setStringValue("sound", "drivesnd_params",
                       drive_sounds_params_to_string());
-  conf.setIntValue("system", "smartwatch", g_smartwatch.enabled ? 1 : 0);
-  conf.setIntValue("input", "amx_mouse", g_amx_mouse.enabled ? 1 : 0);
+  conf.setIntValue("system", "smartwatch", CPC.devices.smartwatch ? 1 : 0);
+  conf.setIntValue("system", "picogx", CPC.devices.picogx ? 1 : 0);
+  conf.setIntValue("system", "picogx_busy_ms", CPC.devices.picogx_busy_ms);
+  conf.setIntValue("input", "amx_mouse", CPC.devices.amx_mouse ? 1 : 0);
   // Via Value, not int: PhazerType converts implicitly to both Value and
   // bool, so a direct static_cast<int> is ambiguous.
   conf.setIntValue("input", "lightgun",
                    static_cast<PhazerType::Value>(CPC.phazer_emulation));
+  conf.setIntValue("input", "host_chords", CPC.host_chords);
 
-  conf.setIntValue("peripheral", "symbiface", g_symbiface.enabled ? 1 : 0);
-  conf.setStringValue("peripheral", "ide_master",
-                      g_symbiface.ide_master.image_path);
-  conf.setStringValue("peripheral", "ide_slave",
-                      g_symbiface.ide_slave.image_path);
+  conf.setIntValue("peripheral", "symbiface", CPC.devices.symbiface ? 1 : 0);
+  conf.setStringValue("peripheral", "ide_master", CPC.devices.ide_master);
+  conf.setStringValue("peripheral", "ide_slave", CPC.devices.ide_slave);
   conf.setIntValue("peripheral", "m4board", g_m4board.enabled ? 1 : 0);
   conf.setStringValue("peripheral", "m4_sd_path", g_m4board.sd_root_path);
   conf.setIntValue("peripheral", "m4_rom_slot", g_m4board.rom_slot);
   conf.setIntValue("peripheral", "m4_http_port", CPC.m4_http_port);
+  conf.setIntValue("ipc", "binary_port_enabled",
+                   CPC.binary_port_enabled ? 1 : 0);
   conf.setStringValue("peripheral", "m4_bind_ip", CPC.m4_bind_ip);
 
   // Serial Interface config
   {
-    auto cfg = g_serial_interface.get_config();
+    const SerialConfig& cfg = CPC.devices.serial;
     conf.setIntValue("peripheral", "serial_enabled", cfg.enabled ? 1 : 0);
     conf.setIntValue("peripheral", "serial_backend",
                      static_cast<int>(cfg.backend_type));
@@ -2879,11 +3918,11 @@ void register_launch_files(const std::vector<std::string>& slot_list) {
   // Generous: the echo arrives within the first frames. Anything later is the
   // user dropping a file they also passed on the command line, which is an
   // ordinary thing to do and must behave like any other drop.
-  g_launch_echo.arm(canonical, SDL_GetTicks(), 5000);
+  g_launch_echo.arm(canonical, host_ticks_ms(), 5000);
 }
 
 bool drop_is_launch_echo(const std::string& drop_path) {
-  return g_launch_echo.consume(canonical_path(drop_path), SDL_GetTicks());
+  return g_launch_echo.consume(canonical_path(drop_path), host_ticks_ms());
 }
 
 // As long as a GUI is enabled, we must show the cursor.
@@ -2897,18 +3936,22 @@ void set_cursor_visibility(bool show) {
     shows_count--;
   }
   shows_count = std::max(shows_count, 0);
+#ifdef KONCPC_SDL
   if (shows_count > 0) {
     SDL_ShowCursor();
   } else {
     SDL_HideCursor();
   }
+#endif
 }
 
 namespace {
 bool userConfirmsQuitWithoutSaving() {
-  auto result = pfd::message("Unsaved Changes",
-                             "You have unsaved changes to a disk. Quit anyway?",
-                             pfd::choice::yes_no, pfd::icon::warning)
+  std::string const text = koncpc_quit_unsaved_message(
+                               driveAltered(), subcycle_bridge_ide_altered()) +
+                           " Quit anyway?";
+  auto result = pfd::message("Unsaved Changes", text, pfd::choice::yes_no,
+                             pfd::icon::warning)
                     .result();
   return result == pfd::button::yes;
 }
@@ -2940,11 +3983,22 @@ void showVJoystick() {
 }
 }  // namespace
 
+namespace {
+// F12 / Tools ▸ DevTools: verbose logging and the debugger UI go together.
+// Hiding the debugger also closes its windows.
+void toggle_debug_mode() {
+  imgui_state.show_devtools = !imgui_state.show_devtools;
+  log_verbose = imgui_state.show_devtools;
+  ui_host().set_debugger_visible(imgui_state.show_devtools);
+  set_osd_message(imgui_state.show_devtools ? "Debug mode: on"
+                                            : "Debug mode: off");
+}
+}  // namespace
+
 void koncpc_queue_virtual_keys(const std::string& text) {
-  // Single scan-synced path: feed the legacy \a/\f encoding into the
-  // AutoTypeQueue, which the Z80 thread drains in sync with the firmware's
-  // keyboard scans (speed-independent).
-  g_autotype_queue.enqueue_legacy(text);
+  // The autocmd \a/\f encoding, typed in step with the firmware's keyboard
+  // scans: the local AutoTypeQueue, or a remote core's (input_sink.h).
+  input_sink().type_autocmd(text);
 }
 
 // Toggle windowed/fullscreen.
@@ -2979,14 +4033,32 @@ unsigned int koncpc_fullscreen_toggle_target(
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 std::optional<bool> koncpc_main_window_is_fullscreen() {
+#ifdef KONCPC_SDL
   if (mainSDLWindow == nullptr) return std::nullopt;
   return (SDL_GetWindowFlags(mainSDLWindow) & SDL_WINDOW_FULLSCREEN) != 0;
+#else
+  return std::nullopt;
+#endif
 }
 
+void koncpc_main_window_size(int& w, int& h) {
+  w = 0;
+  h = 0;
+#ifdef KONCPC_SDL
+  if (mainSDLWindow != nullptr) SDL_GetWindowSize(mainSDLWindow, &w, &h);
+#endif
+}
+
+#ifdef KONCPC_SDL
 void koncpc_toggle_fullscreen() {
   CpcPauseLease lease;
-  bool const was_paused = lease.was_paused();
-
+  if (!lease.idle()) {
+    // Fail closed: video_shutdown() frees buffers the stuck frame writes.
+    lease.restore_run_state();
+    set_osd_message("Fullscreen toggle skipped: Z80 thread is not responding",
+                    3000);
+    return;
+  }
   // Read the window before video_shutdown() destroys it.
   std::optional<bool> const fullscreen_now = koncpc_main_window_is_fullscreen();
   audio_pause();
@@ -3006,13 +4078,13 @@ void koncpc_toggle_fullscreen() {
   ipc_publish_window_state();
   audio_resume();
 
-  if (!was_paused) {
-    lease.release();
-    cpc_resume();
-  }
+  lease.restore_run_state();
 }
+#endif
 
 void koncpc_menu_action(int action) {
+  // A --connect frontend has no machine for most of these to act on.
+  if (koncpc_connect_mode() && !koncpc_connect_menu_action(action)) return;
   switch (action) {
     case KONCPC_GUI: {
       showGui();
@@ -3029,17 +4101,9 @@ void koncpc_menu_action(int action) {
       break;
     }
 
-    case KONCPC_DEVTOOLS: {
-      imgui_state.show_devtools = !imgui_state.show_devtools;
-      log_verbose = imgui_state.show_devtools;
-      if (imgui_state.show_devtools) {
-        set_osd_message("Debug mode: on");
-      } else {
-        g_devtools_ui.close_all_windows();
-        set_osd_message("Debug mode: off");
-      }
+    case KONCPC_DEVTOOLS:
+      toggle_debug_mode();
       break;
-    }
 
     case KONCPC_FULLSCRN:
       // Fullscreen transitions destroy/recreate video (and the whole ImGui
@@ -3108,10 +4172,12 @@ void koncpc_menu_action(int action) {
       break;
 
     case KONCPC_JOY:
-      CPC.joystick_emulation = nextJoystickEmulation(CPC.joystick_emulation);
-      CPC.InputMapper->set_joystick_emulation();
+      set_joystick_emulation_mode(
+          nextJoystickEmulation(CPC.joystick_emulation));
+#ifdef KONCPC_SDL
       SDL_SetWindowRelativeMouseMode(
           mainSDLWindow, CPC.joystick_emulation == JoystickEmulation::Mouse);
+#endif
       set_osd_message(std::string("Joystick emulation: ") +
                       JoystickEmulationToString(CPC.joystick_emulation));
       break;
@@ -3125,6 +4191,7 @@ void koncpc_menu_action(int action) {
       break;
 
     case KONCPC_PASTE:
+#ifdef KONCPC_SDL
       set_osd_message("Pasting...");
       {
         auto content = std::string(SDL_GetClipboardText());
@@ -3132,9 +4199,15 @@ void koncpc_menu_action(int action) {
         koncpc_queue_virtual_keys(content);
         break;
       }
+#else
+      break;  // no host clipboard without SDL
+#endif
 
     case KONCPC_EXIT:
-      cleanExit(0);
+      // F10 / the menus run here on the main thread and ask; a scripted
+      // `-a KONCPC_EXIT` arrives on the Z80 thread and must not.
+      cleanExit(0, koncpc_exit_action_asks(std::this_thread::get_id() ==
+                                           g_main_thread_id));
       break;
 
     case KONCPC_FPS:
@@ -3147,9 +4220,9 @@ void koncpc_menu_action(int action) {
       // koncpc_menu_action() runs on the main thread and the IPC thread, so the
       // debounce timestamp must be atomic to avoid a data race.
       static std::atomic<uint64_t> last_speed_toggle{0};
-      uint64_t const now = SDL_GetPerformanceCounter();
+      uint64_t const now = host_perf_counter();
       if (now - last_speed_toggle.load(std::memory_order_relaxed) >
-          SDL_GetPerformanceFrequency() / 10) {
+          host_perf_frequency() / 10) {
         CPC.limit_speed = CPC.limit_speed ? 0 : 1;
         set_osd_message(std::string("Limit speed: ") +
                         (CPC.limit_speed ? "on" : "off"));
@@ -3256,27 +4329,51 @@ void loadBreakpoints() {
     breakpoints.emplace_back(breakpoint);
   }
   // Populate global symbol table from symfile
-  for (const auto& [addr, name] : symfile.Symbols()) {
-    g_symfile.addSymbol(addr, name);
-  }
+  g_symfile.addSymbols(symfile);
 }
 }  // namespace
 
-bool dumpScreenTo(const std::string& path) {
-  // Read the latest PUBLISHED frame — the emulation's actual output. The
-  // presented surface (video_render_surface) can go stale when the present
-  // path stalls (occluded macOS window / remote desktop) even though the
-  // emulation keeps producing frames; screenshots must not photograph that.
-  // Falls back to the presented surface, then back_surface (headless).
-  SDL_Surface* surf = video_ring_published_peek();
-  if (!surf) surf = video_render_surface();
-  if (!surf) surf = back_surface;
-  if (!surf) return false;
-  if (SDL_SavePNG(surf, path)) {
-    LOG_ERROR("Could not write screenshot file to " + path);
-    return false;
+kcpc::Status dumpScreenTo(const std::string& path) {
+  std::vector<uint8_t> rgb;
+  if (koncpc_connect_mode()) {
+    // A frontend's frame is the one it shows (the remote core's).
+    std::uint64_t seq = 0;
+    bool paused = false;
+    if (!koncpc_connect_copy_shown(rgb, seq, paused)) {
+      return kcpc::Status::kNotPresent;
+    }
+    return koncpc_save_frame_png(rgb, path);
   }
-  return true;
+  // The machine's own frame, copied between two frames (beads-2hoi). Never
+  // back_surface or the ring's published buffer: the frame runner blits into
+  // the one and takes the other back as its next target beside the caller.
+  kcpc::Stamp stamp;
+  if (kcpc::Status const copied = kcpc_host_frame_copy(rgb, stamp);
+      copied != kcpc::Status::kOk) {
+    return copied;
+  }
+  return koncpc_save_frame_png(rgb, path);
+}
+
+kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb,
+                                   const std::string& path) {
+  if (rgb.size() !=
+      static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3) {
+    return kcpc::Status::kInternal;
+  }
+  constexpr int kWidth = subcycle::kFbWidth;
+  constexpr int kHeight = subcycle::kFbHeight * 2;
+  std::vector<uint8_t> rgba(static_cast<size_t>(kWidth) * kHeight * 4);
+  host_blit_rgb24_to_rgba32_nearest(
+      rgb.data(), subcycle::kFbWidth, subcycle::kFbWidth * 3, 0,
+      subcycle::kFbHeight, rgba.data(), kWidth, kHeight, kWidth * 4);
+  std::string error;
+  if (save_png_rgba32(rgba.data(), kWidth, kHeight, kWidth * 4, path, error) !=
+      0) {
+    LOG_ERROR("Could not write screenshot file to " + path + ": " + error);
+    return kcpc::Status::kInternal;
+  }
+  return kcpc::Status::kOk;
 }
 
 namespace {
@@ -3302,7 +4399,7 @@ void dumpScreen() {
   const std::string path =
       timestamped_dump_path(CPC.sdump_dir, "screenshot", "screenshot", ".png");
   LOG_INFO("Dumping screen to " + path);
-  if (!dumpScreenTo(path)) {
+  if (dumpScreenTo(path) != kcpc::Status::kOk) {
     LOG_ERROR("Could not write screenshot file to " + path);
     set_osd_message("Screenshot failed");
   } else {
@@ -3344,8 +4441,33 @@ void loadSnapshot() {
 
 bool driveAltered() { return driveA.altered || driveB.altered; }
 
+bool quitLosesWrites() {
+  return koncpc_quit_has_unsaved(driveAltered(), subcycle_bridge_ide_altered());
+}
+
 namespace {
-void doCleanUp() {
+void finish_recordings() {
+  struct Rec {
+    const char* name;
+    RecordingStopResult result;
+  };
+  Rec const recs[] = {
+      {"WAV", g_wav_recorder.stop_and_report()},
+      {"YM", g_ym_recorder.stop_and_report()},
+      {"AVI", g_avi_recorder.stop_and_report()},
+  };
+  for (const Rec& r : recs) {
+    if (!r.result.was_recording) continue;
+    if (!r.result.error.empty()) {
+      LOG_ERROR(r.name << " recording " << r.result.path
+                       << " not fully written: " << r.result.error);
+    } else {
+      LOG_INFO(r.name << " recording " << r.result.path << " finished at exit");
+    }
+  }
+}
+
+void doCleanUp(bool write_back_discs, bool save_config) {
 #ifdef _WIN32
   timeEndPeriod(1);
 #endif
@@ -3353,7 +4475,13 @@ void doCleanUp() {
   // still touches z80/CPC state; wait for it (bounded by its own 5s
   // timeout) before the teardown below starts pausing/joining the Z80
   // thread out from under it.
-  dbg_step_walk_await_shutdown();
+  ui_host().await_background_work();
+  // A --connect frontend's session presents into the video torn down below.
+  koncpc_connect_stop();
+  // The binary server goes first, while the frame runner is still alive: a
+  // client request may hold a pause lease that waits for the runner to go
+  // idle. stop() tells the clients and joins every server thread.
+  kcpc_host_stop();
   // Shutdown ordering — three constraints that together force this dance:
   //
   //  1. Z80 thread reads pbRAM/pbROM/MF2ROM and disk buffers from inside
@@ -3371,15 +4499,15 @@ void doCleanUp() {
   // set.  When KONCPC_EXIT is processed inside the Z80 thread, cleanExit()
   // sets g_z80_thread_quit and pushes SDL_EVENT_QUIT before returning; by
   // the time the render thread reaches doCleanUp(), the Z80 has typically
-  // already exited its loop.  In that case cpc_pause_and_wait() would block
-  // forever (it spins until g_z80_idle goes true, which the now-dead
-  // Z80 thread will never set).  Skip it and join directly.
+  // already exited its loop.  In that case a lease wait would only time out
+  // (it spins until g_z80_idle goes true, which the now-dead Z80 thread will
+  // never set).  Skip it and join directly.
   //
   // For the "render thread initiated quit" path (e.g. SDL_QUIT from the
   // window close button or F10 menu), the Z80 is still actively running
   // inside z80_execute() and we DO need pause+going idle before join.
   //
-  //  4. Plain cpc_pause_and_wait() is NOT sufficient: the Z80 thread sets
+  //  4. A plain WaitImmediately lease is NOT sufficient: the Z80 thread sets
   //     g_z80_idle=false before z80_execute() and only re-enters the
   //     paused/idle branch at the top of its loop.  abort() makes
   //     signal_ready a no-op and releases the render thread's wait so neither
@@ -3393,7 +4521,12 @@ void doCleanUp() {
         CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly);
         g_frame_signal
             .abort();  // make signal_ready a no-op + release render wait
-        lease.wait();
+        if (!lease.wait()) {
+          // Still join below: freeing the machine under a thread that is
+          // mid-frame would crash, so a stuck thread hangs exit instead --
+          // now with the reason in the log.
+          LOG_ERROR("Shutdown: Z80 thread is not responding; waiting to join");
+        }
         g_z80_thread_quit.store(true, std::memory_order_relaxed);
       }
       cpc_resume();
@@ -3408,6 +4541,33 @@ void doCleanUp() {
     g_z80_thread.detach();
   }
 
+  // The frame runner has ended (or is this thread): nothing publishes now.
+  // The ring's name goes here on every exit path that cleans up, a signal's
+  // included; one that skips cleanup leaves a name the next process with
+  // this pid replaces.
+  fb_publish_stop();
+
+  // A recording still running is finished like a stop: the WAV's and AVI's
+  // sizes and index written, the YM (held until now) saved. Every exit that
+  // cleans up comes here, a quit, -E, a first signal or a window close
+  // included; quitNow() ends in _exit(), so no destructor would do it
+  // (beads-vtww). The frame runner has ended, so nothing captures while
+  // they stop. A stop waits for the AVI's writer to drain at most four
+  // queued frames; a disc that hangs it hangs the exit, as it would have
+  // hung the frame runner before, and a second signal still ends the
+  // process at once.
+  finish_recordings();
+
+  // The machine is stopped for good: the eject below is only queued and is
+  // never applied, so a disc's unsaved writes are written back here or not
+  // at all (beads-lgul).
+  if (write_back_discs) subcycle_bridge_write_back_discs();
+  // Saved after the write-back: a zipped disc's writes went to a DSK beside
+  // the archive, staged for the Recent list as on an eject (beads-8c1o).
+  if (save_config) {
+    ipc_mru_apply_staged(false);
+    koncpc_save_configuration_preserving_intent();
+  }
   printer_stop();
   emulator_shutdown();
   dsk_eject(&driveA);
@@ -3417,12 +4577,16 @@ void doCleanUp() {
   g_m4_http.stop();
   symbiface_cleanup();
   m4board_cleanup();
+#ifdef KONCPC_SDL
   joysticks_shutdown();
+#endif
   // Before audio_shutdown()/SDL_Quit(): the tape line I/O owns SDL audio
   // streams and an audio-device event watch that neither of them knows about.
   tape_line_audio_shutdown();
   audio_shutdown();
+#ifdef KONCPC_SDL
   video_clear_topbar();
+#endif
   video_shutdown();
 
 #ifdef DEBUG
@@ -3431,8 +4595,16 @@ void doCleanUp() {
   }
 #endif
 
+#ifdef KONCPC_SDL
   SDL_Quit();
+#endif
 }
+}  // namespace
+
+namespace {
+// The main thread's teardown: writes back every unsaved write unless the user
+// was asked and chose to drop them.
+[[noreturn]] void quitNow(int returnCode, bool user_was_asked);
 }  // namespace
 
 void cleanExit(int returnCode, bool askIfUnsaved) {
@@ -3451,7 +4623,8 @@ void cleanExit(int returnCode, bool askIfUnsaved) {
   // The render thread's SDL_EVENT_QUIT handler calls cleanExit() recursively,
   // at which point we land in the main-thread branch and do the real
   // teardown (including the confirm dialog if askIfUnsaved was set — the
-  // returnCode carries through via g_z80_requested_exit_code).
+  // returnCode and askIfUnsaved carry through g_quit_mailbox). Headless mode
+  // polls no SDL events, so its main loop takes the mailbox directly.
   //
   // `is_not_main` is framed defensively: if g_main_thread_id hasn't been
   // captured yet (early-init path), we *assume* we're on main.  That
@@ -3465,35 +4638,48 @@ void cleanExit(int returnCode, bool askIfUnsaved) {
       (g_main_thread_id != std::thread::id{}) && (tid != g_main_thread_id);
 
   if (is_z80_self || is_not_main) {
-    g_z80_requested_exit_code.store(returnCode, std::memory_order_relaxed);
+    g_quit_mailbox.post(returnCode, askIfUnsaved);
     if (is_z80_self) {
       // Z80 self-quit also has to break its own loop.  Aux threads don't
       // need this bit — the main thread handles shutdown orchestration.
       g_z80_thread_quit.store(true, std::memory_order_relaxed);
     }
+#ifdef KONCPC_SDL
     SDL_Event qe = {};
     qe.type = SDL_EVENT_QUIT;
     SDL_PushEvent(&qe);
+#endif
     return;
   }
 
   // Main thread (or early-init pre-capture): safe to prompt and tear down.
-  if (!g_headless && askIfUnsaved && driveAltered() &&
-      !userConfirmsQuitWithoutSaving()) {
+  const bool asked = koncpc_quit_should_prompt(g_headless, askIfUnsaved,
+                                               quitLosesWrites(), g_no_dialogs);
+  if (asked && !userConfirmsQuitWithoutSaving()) {
     return;
   }
+  quitNow(returnCode, asked);
+}
+
+void cleanExitQuitAnyway(int returnCode) { quitNow(returnCode, true); }
+
+namespace {
+[[noreturn]] void quitNow(int returnCode, bool user_was_asked) {
   // Persist settings on a clean exit, so a change survives without an
   // explicit Options▸Save.  Restricted to a successful GUI exit: that is the
   // state worth recording.  printer / scr_window are restored to the
   // captured intent (refreshed by Options▸Save via
   // koncpc_capture_config_intent) so runtime mutations cannot poison the file.
-  if (returnCode == 0 && !g_headless && g_config_loaded) {
-    koncpc_save_configuration_preserving_intent();
-  }
-  doCleanUp();
+  // A --connect frontend keeps its config as it found it: which keys are its
+  // own and which the core's is beads-3sp.5 (decision D-E).
+  doCleanUp(koncpc_quit_writes_back_discs(user_was_asked),
+            returnCode == 0 && !g_headless && g_config_loaded &&
+                !koncpc_connect_mode());
   _exit(returnCode);
 }
+}  // namespace
 
+#ifdef KONCPC_SDL
 namespace {
 void handle_mouse_joystick_button(const SDL_MouseButtonEvent& event,
                                   std::atomic<byte> keyboard_matrix[],
@@ -3508,6 +4694,7 @@ void handle_mouse_joystick_button(const SDL_MouseButtonEvent& event,
   }
 }
 }  // namespace
+#endif
 
 // Publish a consistent snapshot of the pending keyboard matrix into the live
 // matrix that the CPC firmware actually scans.  Called once per frame, before
@@ -3524,546 +4711,605 @@ void publish_keyboard_snapshot() {
         keyboard_matrix[i].load(std::memory_order_relaxed),
         std::memory_order_relaxed);
   }
+  g_kbd_publish_serial.fetch_add(1, std::memory_order_release);
 }
 }  // namespace
 
-// Z80 emulation thread — runs z80_execute() and handles all emulation side
-// effects. Used only in non-headless (GUI) mode; headless runs the original
-// single-threaded path.
+// ---- One emulated frame, shared by both loops (beads-cv2.2) ----
 //
-// At EC_FRAME_COMPLETE:
-//   1. Completes per-frame work (autotype, session, IPC, etc.)
-//   2. Calls asic_draw_sprites() — finalises the write buffer's pixels
-//   3. Calls video_ring_publish() — publishes the frame + advances back_surface
-//   4. Calls g_frame_signal.signal_ready() — wakes the render thread (no wait)
-//   5. Immediately starts the next frame — the render thread reads the latest
+// The GUI's Z80 thread (z80_thread_main) and the -H main loop used to carry
+// two near-identical copies of everything below, and they drifted. Each
+// per-frame duty now exists once; the loops keep only what differs (see
+// emu_frame.h).
+namespace {
+// The previous frame's exit condition: frameskip decides only on frame
+// boundaries, never mid-frame. Both loops never run at once.
+dword g_last_exit_condition = EC_FRAME_COMPLETE;
+// Residual "render-wait" metric (from the U1 baseline): time the Z80 thread
+// spends in signal_ready() — now just a mutex+notify, so the [fps] log reads
+// ~0, confirming the decouple holds (it was 15-45% before the ring). Always 0
+// under -H, which has no render thread.
+uint64_t g_render_wait_accum = 0;
+
+// FPS counter: publish stats once per second.
+void publish_frame_stats() {
+  uint64_t const perfNow = host_perf_counter();
+  if (perfNow < perfTicksTargetFPS) return;
+  dwFPS = dwFrameCount;
+  dwFrameCount = 0;
+  perfTicksTargetFPS = perfNow + perfFreq;
+
+  // U1 baseline: average time/frame the Z80 was blocked in
+  // wait_consumed() waiting for render, and the % of wall-clock spent
+  // blocked. Both fall to ~0 once the Z80 no longer waits on render.
+  double const render_wait_ms =
+      dwFPS ? static_cast<double>(g_render_wait_accum) * 1000.0 /
+                  static_cast<double>(perfFreq) / dwFPS
+            : 0.0;
+  double const render_wait_pct = static_cast<double>(g_render_wait_accum) *
+                                 100.0 / static_cast<double>(perfFreq);
+  g_render_wait_accum = 0;
+
+  // Opt-in once-per-second FPS log (run with --fps, or --debug) — a
+  // passive, tail-able steady-FPS readout that doesn't perturb the
+  // emulation the way an IPC `wait vbl` probe does.
+  if (g_log_fps || g_debug) {
+    // Split the frame: machine = subcycle_bridge_frame (Z80+devices+blit+
+    // debug_sync, the z80Start..z80End region) minus the pacer's sleep;
+    // total = whole emu-loop iteration, sleep included. machine≈total
+    // localizes the cost inside the machine frame; total>>machine on an
+    // unpaced run points at the wrapper (audio/keyboard/signal/timing).
+    double const machine_ms =
+        frameTimeSamples ? static_cast<double>(z80TimeAccum) * 1000.0 /
+                               static_cast<double>(perfFreq) / frameTimeSamples
+                         : 0.0;
+    double const total_ms =
+        frameTimeSamples ? static_cast<double>(frameTimeAccum) * 1000.0 /
+                               static_cast<double>(perfFreq) / frameTimeSamples
+                         : 0.0;
+    printf(
+        "[fps] %3u FPS  %3u%% speed  | render-wait %.1f ms/f (%2.0f%%)  "
+        "| "
+        "machine %.1f ms/f  total %.1f ms/f\n",
+        dwFPS, dwFPS * 100u / static_cast<unsigned>(1000.0 / FRAME_PERIOD_MS),
+        render_wait_ms, render_wait_pct, machine_ms, total_ms);
+    fflush(stdout);
+  }
+
+  // The frame runner is the only writer: read, update, publish.
+  HostFrameMetrics metrics = host_frame_metrics();
+  if (frameTimeSamples > 0) {
+    double const ticksToUs = 1000000.0 / static_cast<double>(perfFreq);
+    metrics.frame_time_avg_us = static_cast<float>(
+        static_cast<double>(frameTimeAccum) / frameTimeSamples * ticksToUs);
+    metrics.frame_time_min_us =
+        static_cast<float>(static_cast<double>(frameTimeMin) * ticksToUs);
+    metrics.frame_time_max_us =
+        static_cast<float>(static_cast<double>(frameTimeMax) * ticksToUs);
+    metrics.display_time_avg_us =
+        static_cast<float>(static_cast<double>(displayTimeAccum.exchange(
+                               0, std::memory_order_relaxed)) /
+                           frameTimeSamples * ticksToUs);
+    metrics.sleep_time_avg_us = static_cast<float>(
+        static_cast<double>(sleepTimeAccum) / frameTimeSamples * ticksToUs);
+    metrics.z80_time_avg_us = static_cast<float>(
+        static_cast<double>(z80TimeAccum) / frameTimeSamples * ticksToUs);
+  }
+  frameTimeAccum = 0;
+  frameTimeMin = UINT64_MAX;
+  frameTimeMax = 0;
+  sleepTimeAccum = 0;
+  z80TimeAccum = 0;
+  frameTimeSamples = 0;
+
+  metrics.audio_underruns = audio_underrun_count;
+  metrics.audio_near_underruns = audio_near_underrun_count;
+  metrics.audio_pushes = audio_push_count;
+  if (audio_push_count == 0) {
+    metrics.audio_queue_avg_ms = 0;
+    metrics.audio_queue_min_ms = 0;
+    metrics.audio_push_interval_max_us = 0;
+  } else {
+    // Convert queue depth from bytes to milliseconds
+    double const avg_bytes = audio_queue_sum_bytes / audio_push_count;
+    int frame_size = CPC.snd_stereo ? 4 : 2;  // 16-bit stereo=4, mono=2
+    if (CPC.snd_bits == 0) frame_size /= 2;   // 8-bit halves it
+    int const sample_rate = freq_table[CPC.snd_playback_rate];
+    double const bytes_per_ms = sample_rate * frame_size / 1000.0;
+    metrics.audio_queue_avg_ms = static_cast<float>(avg_bytes / bytes_per_ms);
+    metrics.audio_queue_min_ms =
+        static_cast<float>(audio_queue_min_bytes / bytes_per_ms);
+    metrics.audio_push_interval_max_us = static_cast<float>(
+        static_cast<double>(audio_push_interval_max) * 1000000.0 / perfFreq);
+  }
+  host_frame_metrics_publish(metrics);
+  audio_underrun_count = 0;
+  audio_near_underrun_count = 0;
+  audio_push_count = 0;
+  audio_queue_sum_bytes = 0;
+  audio_queue_min_bytes = INT_MAX;
+  audio_push_interval_max = 0;
+}
+
+// Run one whole frame of the pin-level board and return its exit condition.
+// Keyboard comes from the published matrix (so autotype/IPC/session all work);
+// audio uses the existing SDL push path.
+dword run_machine_frame(bool limit_now) {
+  if (!subcycle_bridge_active()) {
+    // The sub-cycle board is the only engine; without it there is no
+    // frame to run (start failure is fatal at init).
+    host_delay_ms(1);
+    return EC_FRAME_COMPLETE;
+  }
+  subcycle_bridge_sync_probe();  // list edits made while paused reach
+                                 // the probe before this frame runs
+  uint8_t rows[16];
+  for (int i = 0; i < 16; i++)
+    rows[i] = keyboard_matrix_live[i].load(std::memory_order_relaxed);
+  if (tape_line_in_active())  // mic -> Schmitt -> the deck's line queue
+    tape_line_in_pump(*subcycle_bridge_machine());
+  // Blit at presentation rate, not emulation rate: the bridge's scaled
+  // blit is a second full-frame format conversion (the machine's video
+  // device already rendered into its own fb — that cost is inherent,
+  // like the legacy renderer's). An uncapped run emits thousands of
+  // frames a second while the render side consumes ~60; converting
+  // every one of them was measured at ~2 ms/frame — a 6× cap on the
+  // Fast tier under §8.3. Capped (50 Hz) sessions blit every frame as
+  // before; consumers (display, screenshots, recorders) see a surface
+  // at most one presentation period stale.
+  static uint64_t s_last_blit = 0;
+  const uint64_t blit_now = host_perf_counter();
+  // A frame auto frameskip drops is never published, so its blit would be
+  // wasted: skipping the conversion is the time frameskip wins back.
+  const bool blit_due =
+      !CPC.skip_rendering &&
+      (limit_now || blit_now - s_last_blit >= host_perf_frequency() / 60);
+  if (blit_due) s_last_blit = blit_now;
+  const std::vector<int16_t>& frame_audio =
+      subcycle_bridge_frame(rows, blit_due ? back_surface : nullptr, limit_now);
+  // The recorders take every frame's samples here, before any of the audio
+  // device's gates (sound on, not paused, a device open, its queue not full):
+  // a recording is the machine's output, on a headless core too (beads-vtww).
+  if (g_wav_recorder.is_recording() && !frame_audio.empty()) {
+    g_wav_recorder.write_samples(
+        reinterpret_cast<const uint8_t*>(frame_audio.data()),
+        static_cast<uint32_t>(frame_audio.size() * sizeof(int16_t)));
+  }
+  if (g_avi_recorder.is_recording()) {
+    g_avi_recorder.capture_audio_samples(frame_audio.data(),
+                                         frame_audio.size());
+  }
+  if (!frame_audio.empty() && CPC.snd_enabled &&
+      !g_emu_paused.load(std::memory_order_relaxed)) {
+    audio_push_buffer(reinterpret_cast<const byte*>(frame_audio.data()),
+                      static_cast<int>(frame_audio.size() * sizeof(int16_t)));
+  }
+  if (tape_line_out_active())  // wires -> jack (data + motor carrier)
+    tape_line_out_pump(*subcycle_bridge_machine());
+  // Signal autotype only when the firmware ACTUALLY read the keyboard
+  // this frame (machine-side PSG port-A read detection — the engine=1
+  // equivalent of the legacy PPI read handler). Treating every
+  // completed frame as a scan made autotype type blindly during BOOT,
+  // before the firmware listens — eating the leading autocmd
+  // characters (`run"hello` arrived as `un3hello` in the e2e dsk test).
+  g_engine1_scanned_rows = subcycle_bridge_scanned_key_rows();
+  if (g_engine1_scanned_rows != 0) g_keyboard_scanned = true;
+  // Wave-1 debug shim: mirror bench lists into the probe, publish the
+  // machine's registers into the legacy view struct, and surface a
+  // latched probe hit as the legacy breakpoint flow (pause, DevTools,
+  // IPC "wait bp") — all existing debug UX, pin-level truth.
+  return subcycle_bridge_debug_sync() ? EC_BREAKPOINT : EC_FRAME_COMPLETE;
+}
+
+// Engine=1: the sub-cycle PPI/PSG read the keyboard directly and bypass
+// the legacy PPI I/O handler that calls notify_scanned(). Relay the rows
+// the firmware actually scanned this frame so the KeyboardManager's
+// BufferedUntilRead mode can release a held key once its row was read
+// (matches the legacy per-read notify).
+void relay_scanned_rows() {
+  if (!subcycle_bridge_active()) return;
+  // Captured once at frame run (read-and-clear source) — see
+  // g_engine1_scanned_rows; a second take here would always read 0.
+  uint16_t const scanned = g_engine1_scanned_rows;
+  for (int krow = 0; krow < 16; ++krow)
+    if (scanned & (1u << krow))
+      // Value-aware: confirm only keys actually present in the snapshot
+      // the firmware read this frame (keyboard_matrix_live is stable
+      // between this frame's publish and here), so a key set mid-frame
+      // stays held.
+      g_keyboard_manager.notify_scanned(
+          krow, keyboard_matrix_live[krow].load(std::memory_order_relaxed));
+}
+
+void record_frame_timing() {
+  uint64_t const now = host_perf_counter();
+  if (lastFrameStart > 0) {
+    uint64_t const elapsed = now - lastFrameStart;
+    frameTimeAccum += elapsed;
+    frameTimeMin = std::min(elapsed, frameTimeMin);
+    frameTimeMax = std::max(elapsed, frameTimeMax);
+    frameTimeSamples++;
+  }
+  lastFrameStart = now;
+}
+
+// Session recording: keyboard snapshot per frame. Session playback: replay
+// this frame's events.
+void session_frame() {
+  if (g_session.state() == SessionState::RECORDING) {
+    static uint8_t prev_matrix[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                      0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                      0xFF, 0xFF, 0xFF, 0xFF};
+    for (int row = 0; row < 16; row++) {
+      byte const cur = keyboard_matrix[row].load(std::memory_order_relaxed);
+      if (cur != prev_matrix[row]) {
+        // Encode as row in high byte, value in low byte
+        g_session.record_event(SessionEventType::KEY_DOWN,
+                               static_cast<uint16_t>((row << 8) | cur));
+        prev_matrix[row] = cur;
+      }
+    }
+    g_session.record_frame_sync();
+  }
+
+  if (g_session.state() == SessionState::PLAYING) {
+    SessionEvent evt;
+    while (g_session.next_event(evt)) {
+      if (evt.type == SessionEventType::KEY_DOWN) {
+        int const row = (evt.data >> 8) & 0x0F;
+        keyboard_matrix[row].store(static_cast<byte>(evt.data & 0xFF),
+                                   std::memory_order_relaxed);
+      }
+    }
+    if (!g_session.advance_frame()) { /* recording finished */
+    }
+  }
+}
+
+// Auto-type: drain the queue, synchronized with CPC keyboard scans. Only
+// inject key changes after the firmware has read the matrix, so keys aren't
+// changed mid-scan. Fallback after kAutotypeScanTimeoutFrames for programs
+// that don't scan the keyboard (e.g. during loading).
+void autotype_frame() {
+  if (!g_autotype_queue.is_active()) return;
+  bool do_tick = false;
+  if (g_keyboard_scanned) {
+    g_keyboard_scanned = false;
+    g_keyboard_scan_timeout = 0;
+    do_tick = true;
+  } else if (++g_keyboard_scan_timeout >= kAutotypeScanTimeoutFrames) {
+    g_keyboard_scan_timeout = 0;
+    do_tick = true;
+  }
+  if (!do_tick) return;
+  g_autotype_queue.tick(
+      [](uint16_t cpc_key, bool pressed) {
+        // A break only satisfies a WAITBREAK when it fired AFTER the
+        // last typed keystroke (i.e. was caused by what autotype just
+        // typed) — clear the latch on every key PRESS so a boot-time
+        // break can't pre-satisfy a later WAITBREAK. Releases don't
+        // clear: `call 0`'s break can land between RETURN's press and
+        // its release tick, and must survive to the WAITBREAK.
+        if (pressed) g_waitbreak_latch = false;
+        CPCScancode const scancode = CPC.InputMapper->CPCscancodeFromCPCkey(
+            static_cast<CPC_KEYS>(cpc_key));
+        if (static_cast<byte>(scancode) == 0xff) return;
+        if (pressed) {
+          keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_and(
+              ~bit_values[static_cast<byte>(scancode) & 7],
+              std::memory_order_relaxed);
+          if (scancode & MOD_CPC_SHIFT)
+            keyboard_matrix[0x25 >> 4].fetch_and(~bit_values[0x25 & 7],
+                                                 std::memory_order_relaxed);
+          else if (static_cast<byte>(scancode) != 0x25)
+            keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
+                                                std::memory_order_relaxed);
+          if (scancode & MOD_CPC_CTRL)
+            keyboard_matrix[0x27 >> 4].fetch_and(~bit_values[0x27 & 7],
+                                                 std::memory_order_relaxed);
+          else if (static_cast<byte>(scancode) != 0x27)
+            keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
+                                                std::memory_order_relaxed);
+        } else {
+          keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_or(
+              bit_values[static_cast<byte>(scancode) & 7],
+              std::memory_order_relaxed);
+          keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
+                                              std::memory_order_relaxed);
+          keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
+                                              std::memory_order_relaxed);
+        }
+      },
+      [](uint16_t cmd) -> bool {
+        koncpc_menu_action(static_cast<int>(cmd));
+        // KONCPC_WAITBREAK blocks the queue until the next breakpoint
+        // fires (emu_handle_stop() then calls g_autotype_queue.resume()).
+        // A break that already fired while the WAITBREAK was still
+        // queued (latched there) satisfies it immediately.
+        if (cmd == KONCPC_WAITBREAK && g_waitbreak_latch) {
+          g_waitbreak_latch = false;
+          return false;
+        }
+        return cmd == KONCPC_WAITBREAK;
+      });
+}
+
+// Everything that follows a completed frame, in this order.
+void frame_epilogue() {
+  dwFrameCountOverall++;
+  dwFrameCount++;
+
+  relay_scanned_rows();
+  g_keyboard_manager.update(keyboard_matrix, dwFrameCountOverall);
+
+  record_frame_timing();
+
+  // Exit-after checks (--exit-after N frames or N ms)
+  if (g_exit_mode == EXIT_FRAMES && dwFrameCountOverall >= g_exit_target) {
+    cleanExit(0, false);
+  }
+  if (g_exit_mode == EXIT_MS &&
+      (host_ticks_ms() - g_exit_start_ticks) >= g_exit_target) {
+    cleanExit(0, false);
+  }
+
+  ipc_check_vbl_events();
+
+  // M4 Board activity LED countdown (1 per frame at 50fps)
+  if (g_m4board.activity_frames > 0) g_m4board.activity_frames--;
+
+  // YM register recording: capture PSG state once per VBL
+  if (g_ym_recorder.is_recording()) {
+    g_ym_recorder.capture_frame(PSG.RegisterAY.Index);
+  }
+
+  // AVI video: the machine's own frame, which stays still until the next
+  // frame starts, copied for the recorder's thread to encode (beads-vtww).
+  // Every frame has one, frameskip or not.
+  static_assert(AviRecorder::kDefaultSourceWidth == subcycle::kFbWidth &&
+                AviRecorder::kDefaultSourceHeight == subcycle::kFbHeight);
+  if (g_avi_recorder.is_recording()) {
+    g_avi_recorder.capture_video_frame(subcycle_bridge_framebuffer());
+  }
+
+  session_frame();
+  autotype_frame();
+
+  g_telnet.drain_input();
+
+  // KCPC: count the frame and run the reads clients queued for this boundary.
+  kcpc_service_frame();
+
+  // IPC frame step. This thread published the snapshot this frame began
+  // with, so the current serial is that frame's.
+  if (g_ipc->frame_step_tick(
+          g_kbd_publish_serial.load(std::memory_order_relaxed))) {
+    CpcRunCause done;
+    done.reason = CpcStopReason::StepDone;
+    cpc_pause(done);
+    g_ipc->notify_frame_step_done();
+  }
+}
+}  // namespace
+
+bool emu_frame_step_active() { return g_ipc->frame_step_active.load(); }
+
+uint64_t emu_arm_frame_step(int frames) {
+  return g_ipc->arm_frame_step(frames);
+}
+
+void emu_cancel_frame_step(uint64_t ticket) {
+  g_ipc->cancel_frame_step(ticket);
+}
+
+EmuFrameResult emu_handle_stop() {
+  if (z80.breakpoint_reached || z80.watchpoint_reached) {
+    g_trace.dump_if_crash();
+    if (g_exit_on_break) {
+      cleanExit(1, false);
+    }
+    imgui_state.show_devtools = true;
+    // No cpc_pause() here: engine breakpoints are committed atomically in
+    // debug_sync before their hit is published. Re-pausing here would let
+    // this older stop overtake a newer IPC `run`.
+    z80.step_in = 0;
+    return EmuFrameResult::kStopped;
+  }
+  if (z80.step_in >= 2) {
+    // Step In or Step Out finished. cpc_pause(), not a bare CPC.paused write:
+    // it settles g_emu_paused, the audio pause and the announced state
+    // together.
+    CpcRunCause done;
+    done.reason = CpcStopReason::StepDone;
+    cpc_pause(done);
+    z80.step_in = 0;
+    return EmuFrameResult::kStopped;
+  }
+  // An old flavour breakpoint: clear it to let the Z80 move on, and make
+  // sure we'll be here to rearm it at the next instruction.
+  z80.break_point = Z80_BREAKPOINT_NONE;
+  z80.trace = 1;
+  // Release an autotype KONCPC_WAITBREAK that was waiting for this
+  // break — or latch the break for a WAITBREAK still queued behind the
+  // command that caused it (e.g. `call 0` executing before the queue
+  // reaches its WAITBREAK).
+  g_waitbreak_latch = true;
+  g_autotype_queue.resume();
+  return EmuFrameResult::kBreakAbsorbed;
+}
+
+EmuFrameResult emu_run_frame() {
+  // Publish a consistent snapshot of the pending keyboard state for this
+  // frame's firmware scan (see publish_keyboard_snapshot).
+  publish_keyboard_snapshot();
+
+  publish_frame_stats();
+
+  // Real-time pacing is forced on while autotype is active so the Z80 stays
+  // at real time: the autotype is paced by the firmware's keyboard scans
+  // (with a frame-based timeout fallback), which is only meaningful at
+  // real-time speed — an uncapped Z80 would drain the queue during a busy CPU
+  // stretch (e.g. while BASIC executes a typed command) and drop the keys it
+  // isn't reading. The pacing itself is the bridge's own 50 Hz deadline.
+  const bool limit_now = CPC.limit_speed || g_autotype_queue.is_active();
+
+  // Auto frameskip keys on the pacer's verdict on the previous frame
+  // (beads-af0k): skip this one's render only if that frame ran late.
+  static unsigned consecutive_skips = 0;
+  CPC.skip_rendering = frameskip_should_skip(
+      g_last_exit_condition == EC_FRAME_COMPLETE, limit_now, CPC.frameskip,
+      subcycle_bridge_frame_was_late(), consecutive_skips);
+  consecutive_skips = CPC.skip_rendering ? consecutive_skips + 1 : 0;
+
+  uint64_t const z80Start = host_perf_counter();
+  dword const exit_condition = run_machine_frame(limit_now);
+  // The pacer sleeps inside the machine frame; book it as sleep, not machine.
+  uint64_t const slept = subcycle_bridge_take_sleep_ticks();
+  sleepTimeAccum += slept;
+  z80TimeAccum += host_perf_counter() - z80Start - slept;
+  g_last_exit_condition = exit_condition;
+
+  // Tape wave sample (sub-frame resolution, render thread reads this under
+  // condvar)
+  if (CPC.tape_motor && CPC.tape_play_button) {
+    host_tape_push_wave(bTapeLevel);
+  }
+
+  if (exit_condition == EC_BREAKPOINT) return emu_handle_stop();
+
+  if (z80.break_point == Z80_BREAKPOINT_NONE) {
+    LOG_DEBUG("Rearming EC_BREAKPOINT.");
+    z80.break_point = 0;  // set break point for next time
+  }
+  frame_epilogue();
+  return EmuFrameResult::kFrameComplete;
+}
+
+namespace {
+// The frame runner is parked. Time spent in a stop somebody was told about (a
+// pause, a breakpoint, the end of a step) is not caught up afterwards: it was
+// repaid as a burst of unpaced frames when the stop was shorter than the
+// pacer's quarter second (beads-drzi). A pause lease alone is not such a
+// stop: the frames it holds up are made up, so a client that writes all the
+// time does not slow the machine down.
+void emu_note_stop_for_pacing() {
+  if (cpc_announced_stopped()) subcycle_bridge_pacing_stopped();
+}
+}  // namespace
+
+EmuFrameTurn::EmuFrameTurn(bool idle_after) : idle_after_(idle_after) {
+  // seq_cst on both sides of the handshake: see emu_frame.h.
+  g_z80_idle.store(false, std::memory_order_seq_cst);
+  if (g_emu_paused.load(std::memory_order_seq_cst)) {
+    g_z80_idle.store(true, std::memory_order_release);
+    cpc_runner_parked();  // a stop asked for mid-frame has happened now
+    emu_note_stop_for_pacing();
+    return;
+  }
+  entered_ = true;
+  t_frame_turn = true;
+}
+
+EmuFrameTurn::~EmuFrameTurn() {
+  if (!entered_) return;
+  t_frame_turn = false;
+  if (idle_after_) g_z80_idle.store(true, std::memory_order_release);
+}
+
+std::optional<EmuFrameResult> emu_headless_turn() {
+  EmuFrameTurn const turn(/*idle_after=*/true);
+  if (!turn.entered()) return std::nullopt;
+  EmuFrameResult const result = emu_run_frame();
+  if (result == EmuFrameResult::kFrameComplete) {
+#if defined(__APPLE__) && defined(KONCPC_SDL)
+    // Update Dock icon with CPC screen preview (~1fps at 50fps emulation)
+    // back_surface is already sized to CPC_VISIBLE_SCR_WIDTH/HEIGHT * scale
+    if (back_surface && (dwFrameCountOverall % 50) == 0) {
+      koncpc_update_dock_icon_preview(back_surface->pixels, back_surface->w,
+                                      back_surface->h, back_surface->pitch, 0,
+                                      0, back_surface->w, back_surface->h);
+    }
+#endif
+    if (g_take_screenshot) {
+      dumpScreen();
+      g_take_screenshot = false;
+    }
+  }
+  return result;
+}
+
+// The threaded GUI loop: the Z80 thread, the render thread's frame and the
+// native-menu tick. The SDL-free build only runs the headless loop.
+#ifdef KONCPC_SDL
+// Z80 emulation thread — runs emu_run_frame() and hands each finished frame
+// to the render thread. Used only in non-headless (GUI) mode; headless calls
+// emu_run_frame() from the main loop.
+//
+// At EC_FRAME_COMPLETE (after emu_run_frame's epilogue):
+//   1. Calls video_ring_publish() — publishes the frame + advances back_surface
+//   2. Calls g_frame_signal.signal_ready() — wakes the render thread (no wait)
+//   3. Immediately starts the next frame — the render thread reads the latest
 //   published buffer independently and never blocks the Z80.
 namespace {
 void z80_thread_main() {
-  dword iExitCondition = EC_FRAME_COMPLETE;
-  static int consecutive_skips = 0;
-  // Residual "render-wait" metric (from the U1 baseline): time the Z80 spends
-  // in signal_ready() — now just a mutex+notify, so the [fps] log reads ~0,
-  // confirming the decouple holds (it was 15-45% before the ring).
-  static uint64_t s_render_wait_accum = 0;
-
   while (!g_z80_thread_quit.load(std::memory_order_relaxed)) {
     if (g_emu_paused.load(std::memory_order_relaxed)) {
-      // Mark idle so cpc_pause_and_wait() callers know we are safe to
+      // Mark idle so pause-lease holders know we are safe to
       // inspect.
       g_z80_idle.store(true, std::memory_order_release);
+      cpc_runner_parked();  // a stop asked for mid-frame has happened now
+      emu_note_stop_for_pacing();
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
-    // About to enter z80_execute() — mark non-idle.
-    g_z80_idle.store(false, std::memory_order_release);
+    EmuFrameTurn const turn(/*idle_after=*/false);
+    if (!turn.entered()) continue;  // a pause landed; idle again
 
-    // Publish a consistent snapshot of the pending keyboard state for this
-    // frame's firmware scan (see publish_keyboard_snapshot).
-    publish_keyboard_snapshot();
+    EmuFrameResult const result = emu_run_frame();
 
-    // FPS counter: publish stats once per second
-    {
-      uint64_t const perfNow = SDL_GetPerformanceCounter();
-      if (perfNow >= perfTicksTargetFPS) {
-        dwFPS = dwFrameCount;
-        dwFrameCount = 0;
-        perfTicksTargetFPS = perfNow + perfFreq;
-
-        // U1 baseline: average time/frame the Z80 was blocked in
-        // wait_consumed() waiting for render, and the % of wall-clock spent
-        // blocked. Both fall to ~0 once the Z80 no longer waits on render.
-        double const render_wait_ms =
-            dwFPS ? static_cast<double>(s_render_wait_accum) * 1000.0 /
-                        static_cast<double>(perfFreq) / dwFPS
-                  : 0.0;
-        double const render_wait_pct =
-            static_cast<double>(s_render_wait_accum) * 100.0 /
-            static_cast<double>(perfFreq);
-        s_render_wait_accum = 0;
-
-        // Opt-in once-per-second FPS log (run with --fps, or --debug) — a
-        // passive, tail-able steady-FPS readout that doesn't perturb the
-        // emulation the way an IPC `wait vbl` probe does.
-        if (g_log_fps || g_debug) {
-          // Split the frame: machine = subcycle_bridge_frame (Z80+devices+blit+
-          // debug_sync, the z80Start..z80End region); total = whole emu-loop
-          // iteration. machine≈total localizes the cost inside the machine
-          // frame; total>>machine points at the wrapper
-          // (audio/keyboard/signal/timing).
-          double const machine_ms =
-              frameTimeSamples
-                  ? static_cast<double>(z80TimeAccum) * 1000.0 /
-                        static_cast<double>(perfFreq) / frameTimeSamples
-                  : 0.0;
-          double const total_ms =
-              frameTimeSamples
-                  ? static_cast<double>(frameTimeAccum) * 1000.0 /
-                        static_cast<double>(perfFreq) / frameTimeSamples
-                  : 0.0;
-          printf(
-              "[fps] %3u FPS  %3u%% speed  | render-wait %.1f ms/f (%2.0f%%)  "
-              "| "
-              "machine %.1f ms/f  total %.1f ms/f\n",
-              dwFPS,
-              dwFPS * 100u / static_cast<unsigned>(1000.0 / FRAME_PERIOD_MS),
-              render_wait_ms, render_wait_pct, machine_ms, total_ms);
-          fflush(stdout);
-        }
-
-        {
-          std::scoped_lock const stats_lock(g_imgui_stats_mutex);
-          if (frameTimeSamples > 0) {
-            double const ticksToUs = 1000000.0 / static_cast<double>(perfFreq);
-            imgui_state.frame_time_avg_us =
-                static_cast<float>(static_cast<double>(frameTimeAccum) /
-                                   frameTimeSamples * ticksToUs);
-            imgui_state.frame_time_min_us = static_cast<float>(
-                static_cast<double>(frameTimeMin) * ticksToUs);
-            imgui_state.frame_time_max_us = static_cast<float>(
-                static_cast<double>(frameTimeMax) * ticksToUs);
-            imgui_state.display_time_avg_us = static_cast<float>(
-                static_cast<double>(
-                    displayTimeAccum.exchange(0, std::memory_order_relaxed)) /
-                frameTimeSamples * ticksToUs);
-            imgui_state.sleep_time_avg_us =
-                static_cast<float>(static_cast<double>(sleepTimeAccum) /
-                                   frameTimeSamples * ticksToUs);
-            imgui_state.z80_time_avg_us =
-                static_cast<float>(static_cast<double>(z80TimeAccum) /
-                                   frameTimeSamples * ticksToUs);
-          }
-          frameTimeAccum = 0;
-          frameTimeMin = UINT64_MAX;
-          frameTimeMax = 0;
-          sleepTimeAccum = 0;
-          z80TimeAccum = 0;
-          frameTimeSamples = 0;
-
-          imgui_state.audio_underruns = audio_underrun_count;
-          imgui_state.audio_near_underruns = audio_near_underrun_count;
-          imgui_state.audio_pushes = audio_push_count;
-          if (audio_push_count == 0) {
-            imgui_state.audio_queue_avg_ms = 0;
-            imgui_state.audio_queue_min_ms = 0;
-            imgui_state.audio_push_interval_max_us = 0;
-          } else {
-            double const avg_bytes = audio_queue_sum_bytes / audio_push_count;
-            int frame_size = CPC.snd_stereo ? 4 : 2;
-            if (CPC.snd_bits == 0) frame_size /= 2;
-            int const sample_rate = freq_table[CPC.snd_playback_rate];
-            double const bytes_per_ms = sample_rate * frame_size / 1000.0;
-            imgui_state.audio_queue_avg_ms =
-                static_cast<float>(avg_bytes / bytes_per_ms);
-            imgui_state.audio_queue_min_ms =
-                static_cast<float>(audio_queue_min_bytes / bytes_per_ms);
-            imgui_state.audio_push_interval_max_us = static_cast<float>(
-                static_cast<double>(audio_push_interval_max) * 1000000.0 /
-                perfFreq);
-          }
-          audio_underrun_count = 0;
-          audio_near_underrun_count = 0;
-          audio_push_count = 0;
-          audio_queue_sum_bytes = 0;
-          audio_queue_min_bytes = INT_MAX;
-          audio_push_interval_max = 0;
-        }  // g_imgui_stats_mutex
-      }
+    if (result == EmuFrameResult::kStopped) {
+      // Mid-frame stop: the render thread may be waiting in
+      // try_wait_ready_for() for a frame that will never arrive (we stopped
+      // before EC_FRAME_COMPLETE).  Send a skip wake-up so it unblocks, then
+      // sees g_emu_paused=true and shows the paused overlay on its next
+      // iteration.
+      g_frame_signal.signal_ready(true);
+      continue;
     }
+    if (result != EmuFrameResult::kFrameComplete) continue;
 
-    // Speed limiter: spin/sleep until deadline on audio-driven cycle
-    // boundaries. Forced on while autotype is active so the Z80 stays at real
-    // time: the autotype is paced by the firmware's keyboard scans (with a
-    // frame-based timeout fallback), which is only meaningful at real-time
-    // speed — an uncapped Z80 would drain the queue during a busy CPU stretch
-    // (e.g. while BASIC executes a typed command) and drop the keys it isn't
-    // reading.
-    static constexpr int MAX_CONSECUTIVE_SKIPS = 5;
-    const bool limit_now = CPC.limit_speed || g_autotype_queue.is_active();
-    if (limit_now && iExitCondition == EC_CYCLE_COUNT) {
-      uint64_t const sleepStart = SDL_GetPerformanceCounter();
-      if (sleepStart < perfTicksTarget) {
-        uint64_t const remaining_ticks = perfTicksTarget - sleepStart;
-        uint64_t const remaining_ms = (remaining_ticks * 1000) / perfFreq;
-        if (remaining_ms > 2) {
-          SDL_Delay(static_cast<Uint32>(remaining_ms - 2));
-        }
-        while (SDL_GetPerformanceCounter() < perfTicksTarget) {
-          SDL_Delay(0);
-        }
-      }
-      sleepTimeAccum += SDL_GetPerformanceCounter() - sleepStart;
-      perfTicksTarget += perfTicksOffset;
-      uint64_t const now = SDL_GetPerformanceCounter();
-      if (!CPC.frameskip && perfTicksTarget + (3 * perfTicksOffset) < now) {
-        perfTicksTarget = now + perfTicksOffset;
-      }
-    } else if (iExitCondition != EC_CYCLE_COUNT) {
-      CPC.skip_rendering = false;
-      consecutive_skips = 0;
-    }
-
-    // Frameskip decision at frame boundaries
-    if (iExitCondition == EC_FRAME_COMPLETE && limit_now) {
-      uint64_t const now = SDL_GetPerformanceCounter();
-      if (CPC.frameskip && now > perfTicksTarget) {
-        if (consecutive_skips < MAX_CONSECUTIVE_SKIPS) {
-          CPC.skip_rendering = true;
-          consecutive_skips++;
-        } else {
-          CPC.skip_rendering = false;
-          consecutive_skips = 0;
-          perfTicksTarget = now + perfTicksOffset;
-        }
-      } else {
-        CPC.skip_rendering = false;
-        consecutive_skips = 0;
-      }
-    } else if (iExitCondition == EC_FRAME_COMPLETE && !CPC.limit_speed) {
-      CPC.skip_rendering = false;
-      consecutive_skips = 0;
-    }
-
-    // Update screen buffer base pointer for this frame's scanline
-    {
-      dword const dwOffset = CPC.scr_pos - CPC.scr_base;
-      if (VDU.scrln > 0) {
-        CPC.scr_base = static_cast<byte*>(back_surface->pixels) +
-                       (VDU.scrln * CPC.scr_line_offs);
-      } else {
-        CPC.scr_base = static_cast<byte*>(back_surface->pixels);
-      }
-      CPC.scr_pos = CPC.scr_base + dwOffset;
-    }
-
-    {
-      uint64_t const z80Start = SDL_GetPerformanceCounter();
-      if (subcycle_bridge_active()) {
-        subcycle_bridge_sync_probe();  // list edits made while paused reach
-                                       // the probe before this frame runs
-        // Sub-cycle engine: one whole frame of the pin-level board. Keyboard
-        // comes from the published matrix (so autotype/IPC/session all work);
-        // audio uses the existing SDL push path; pacing is the bridge's own
-        // 50 Hz deadline (the legacy limiter below only acts on
-        // EC_CYCLE_COUNT, which this engine never emits).
-        uint8_t rows[16];
-        for (int i = 0; i < 16; i++)
-          rows[i] = keyboard_matrix_live[i].load(std::memory_order_relaxed);
-        if (tape_line_in_active())  // mic -> Schmitt -> the deck's line queue
-          tape_line_in_pump(*subcycle_bridge_machine());
-        // Blit at presentation rate, not emulation rate: the bridge's scaled
-        // blit is a second full-frame format conversion (the machine's video
-        // device already rendered into its own fb — that cost is inherent,
-        // like the legacy renderer's). An uncapped run emits thousands of
-        // frames a second while the render side consumes ~60; converting
-        // every one of them was measured at ~2 ms/frame — a 6× cap on the
-        // Fast tier under §8.3. Capped (50 Hz) sessions blit every frame as
-        // before; consumers (display, screenshots, recorders) see a surface
-        // at most one presentation period stale.
-        static uint64_t s_last_blit = 0;
-        const uint64_t blit_now = SDL_GetPerformanceCounter();
-        const bool blit_due =
-            limit_now ||
-            blit_now - s_last_blit >= SDL_GetPerformanceFrequency() / 60;
-        if (blit_due) s_last_blit = blit_now;
-        const std::vector<int16_t>& frame_audio = subcycle_bridge_frame(
-            rows, blit_due ? back_surface : nullptr, limit_now);
-        if (!frame_audio.empty() && CPC.snd_enabled &&
-            !g_emu_paused.load(std::memory_order_relaxed)) {
-          audio_push_buffer(
-              reinterpret_cast<const byte*>(frame_audio.data()),
-              static_cast<int>(frame_audio.size() * sizeof(int16_t)));
-        }
-        if (tape_line_out_active())  // wires -> jack (data + motor carrier)
-          tape_line_out_pump(*subcycle_bridge_machine());
-        // Signal autotype only when the firmware ACTUALLY read the keyboard
-        // this frame (machine-side PSG port-A read detection — the engine=1
-        // equivalent of the legacy PPI read handler). Treating every
-        // completed frame as a scan made autotype type blindly during BOOT,
-        // before the firmware listens — eating the leading autocmd
-        // characters (`run"hello` arrived as `un3hello` in the e2e dsk test).
-        g_engine1_scanned_rows = subcycle_bridge_scanned_key_rows();
-        if (g_engine1_scanned_rows != 0) g_keyboard_scanned = true;
-        // Wave-1 debug shim: mirror bench lists into the probe, publish the
-        // machine's registers into the legacy view struct, and surface a
-        // latched probe hit as the legacy breakpoint flow (pause, DevTools,
-        // IPC "wait bp") — all existing debug UX, pin-level truth.
-        iExitCondition =
-            subcycle_bridge_debug_sync() ? EC_BREAKPOINT : EC_FRAME_COMPLETE;
-      } else {
-        // The sub-cycle board is the only engine; without it there is no
-        // frame to run (start failure is fatal at init).
-        SDL_Delay(1);
-        iExitCondition = EC_FRAME_COMPLETE;
-      }
-      z80TimeAccum += SDL_GetPerformanceCounter() - z80Start;
-    }
-
-    // Tape wave sample (sub-frame resolution, render thread reads this under
-    // condvar)
-    if (CPC.tape_motor && CPC.tape_play_button) {
-      imgui_state.tape_wave_buf[imgui_state.tape_wave_head] = bTapeLevel;
-      imgui_state.tape_wave_head =
-          (imgui_state.tape_wave_head + 1) % ImGuiUIState::TAPE_WAVE_SAMPLES;
-    }
-
-    // Audio: PSG filled buffer — push to SDL
-    if (iExitCondition == EC_SOUND_BUFFER) {
-      if (!g_emu_paused.load(std::memory_order_relaxed)) {
-        audio_push_buffer(pbSndBuffer.get(),
-                          static_cast<int>(CPC.snd_buffersize));
-      }
-      CPC.snd_bufferptr = pbSndBuffer.get();
-    }
-
-    // Breakpoint / step
-    if (iExitCondition == EC_BREAKPOINT) {
-      if (z80.breakpoint_reached || z80.watchpoint_reached) {
-        g_trace.dump_if_crash();
-        if (g_exit_on_break) {
-          cleanExit(1, false);
-        }
-        imgui_state.show_devtools = true;
-        // Engine breakpoints are committed atomically in debug_sync before
-        // their hit is published. Re-pausing here would let this older stop
-        // overtake a newer IPC `run`.
-        if (!subcycle_bridge_active()) cpc_pause();
-        // Mid-frame pause: the render thread may be waiting in
-        // try_wait_ready_for() for a frame that will never arrive (we stopped
-        // before EC_FRAME_COMPLETE).  Send a skip wake-up so it unblocks, then
-        // sees g_emu_paused=true and shows the paused overlay on its next
-        // iteration.
-        g_frame_signal.signal_ready(true);
-        z80.step_in = 0;
-      } else if (z80.step_in >= 2) {
-        cpc_pause();
-        g_frame_signal.signal_ready(true);  // same: unblock render thread
-        z80.step_in = 0;
-      } else {
-        z80.break_point = Z80_BREAKPOINT_NONE;
-        z80.trace = 1;
-        // Release an autotype KONCPC_WAITBREAK that was waiting for this
-        // break — or latch the break for a WAITBREAK still queued behind the
-        // command that caused it (e.g. `call 0` executing before the queue
-        // reaches its WAITBREAK).
-        g_waitbreak_latch = true;
-        g_autotype_queue.resume();
-      }
+    // Drive LED state and FPS text — written before signal_ready() so the
+    // condvar's happens-before ensures render thread sees them after
+    // wait_ready() returns. The sub-cycle FDC Device is the only FDC.
+    subcycle_bridge_disk_leds(g_host_status.drive_a_led,
+                              g_host_status.drive_b_led);
+    if (CPC.scr_fps) {
+      char chStr[15];
+      snprintf(chStr, sizeof(chStr), "%3dFPS %3d%%", static_cast<int>(dwFPS),
+               static_cast<int>(dwFPS) * 100 /
+                   static_cast<int>(1000.0 / FRAME_PERIOD_MS));
+      g_host_status.fps_text = chStr;
     } else {
-      if (z80.break_point == Z80_BREAKPOINT_NONE) {
-        LOG_DEBUG("Rearming EC_BREAKPOINT.");
-        z80.break_point = 0;
-      }
+      g_host_status.fps_text.clear();
     }
 
-    if (iExitCondition == EC_FRAME_COMPLETE) {
-      dwFrameCountOverall++;
-      dwFrameCount++;
-
-      // Engine=1: the sub-cycle PPI/PSG read the keyboard directly and bypass
-      // the legacy PPI I/O handler that calls notify_scanned(). Relay the rows
-      // the firmware actually scanned this frame so the KeyboardManager's
-      // BufferedUntilRead mode can release a held key once its row was read
-      // (matches the legacy per-read notify; no-op on engine=0).
-      if (subcycle_bridge_active()) {
-        // Captured once at frame run (read-and-clear source) — see
-        // g_engine1_scanned_rows; a second take here would always read 0.
-        uint16_t const scanned = g_engine1_scanned_rows;
-        for (int krow = 0; krow < 16; ++krow)
-          if (scanned & (1u << krow))
-            // Value-aware: confirm only keys actually present in the snapshot
-            // the firmware read this frame (keyboard_matrix_live is stable
-            // between this frame's publish and here), so a key set mid-frame
-            // stays held.
-            g_keyboard_manager.notify_scanned(
-                krow,
-                keyboard_matrix_live[krow].load(std::memory_order_relaxed));
-      }
-      g_keyboard_manager.update(keyboard_matrix, dwFrameCountOverall);
-
-      // Frame-to-frame timing
-      {
-        uint64_t const now = SDL_GetPerformanceCounter();
-        if (lastFrameStart > 0) {
-          uint64_t const elapsed = now - lastFrameStart;
-          frameTimeAccum += elapsed;
-          frameTimeMin = std::min(elapsed, frameTimeMin);
-          frameTimeMax = std::max(elapsed, frameTimeMax);
-          frameTimeSamples++;
-        }
-        lastFrameStart = now;
-      }
-
-      // Exit-after checks (--exit-after N frames or N ms)
-      if (g_exit_mode == EXIT_FRAMES && dwFrameCountOverall >= g_exit_target) {
-        cleanExit(0, false);
-      }
-      if (g_exit_mode == EXIT_MS &&
-          (SDL_GetTicks() - g_exit_start_ticks) >= g_exit_target) {
-        cleanExit(0, false);
-      }
-
-      ipc_check_vbl_events();
-
-      if (g_m4board.activity_frames > 0) g_m4board.activity_frames--;
-
-      if (g_ym_recorder.is_recording()) {
-        g_ym_recorder.capture_frame(PSG.RegisterAY.Index);
-      }
-
-      // AVI video capture — reads back_surface; must be before signal_ready()
-      if (!CPC.skip_rendering && g_avi_recorder.is_recording()) {
-        g_avi_recorder.capture_video_frame(
-            static_cast<const uint8_t*>(back_surface->pixels), back_surface->w,
-            back_surface->h, back_surface->pitch);
-      }
-
-      // Session recording: keyboard snapshot per frame
-      if (g_session.state() == SessionState::RECORDING) {
-        static uint8_t prev_matrix[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                                          0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                                          0xFF, 0xFF, 0xFF, 0xFF};
-        for (int row = 0; row < 16; row++) {
-          byte const cur = keyboard_matrix[row].load(std::memory_order_relaxed);
-          if (cur != prev_matrix[row]) {
-            g_session.record_event(SessionEventType::KEY_DOWN,
-                                   static_cast<uint16_t>((row << 8) | cur));
-            prev_matrix[row] = cur;
-          }
-        }
-        g_session.record_frame_sync();
-      }
-
-      // Session playback: replay frame events
-      if (g_session.state() == SessionState::PLAYING) {
-        SessionEvent evt;
-        while (g_session.next_event(evt)) {
-          if (evt.type == SessionEventType::KEY_DOWN) {
-            int const row = (evt.data >> 8) & 0x0F;
-            keyboard_matrix[row].store(static_cast<byte>(evt.data & 0xFF),
-                                       std::memory_order_relaxed);
-          }
-        }
-        if (!g_session.advance_frame()) { /* recording finished */
-        }
-      }
-
-      // Auto-type: drain queue, synchronized with CPC keyboard scans
-      if (g_autotype_queue.is_active()) {
-        bool do_tick = false;
-        if (g_keyboard_scanned) {
-          g_keyboard_scanned = false;
-          g_keyboard_scan_timeout = 0;
-          do_tick = true;
-        } else if (++g_keyboard_scan_timeout >= kAutotypeScanTimeoutFrames) {
-          g_keyboard_scan_timeout = 0;
-          do_tick = true;
-        }
-        if (do_tick) {
-          g_autotype_queue.tick(
-              [](uint16_t cpc_key, bool pressed) {
-                // A break only satisfies a WAITBREAK when it fired AFTER the
-                // last typed keystroke (i.e. was caused by what autotype just
-                // typed) — clear the latch on every key PRESS so a boot-time
-                // break can't pre-satisfy a later WAITBREAK. Releases don't
-                // clear: `call 0`'s break can land between RETURN's press and
-                // its release tick, and must survive to the WAITBREAK.
-                if (pressed) g_waitbreak_latch = false;
-                CPCScancode const scancode =
-                    CPC.InputMapper->CPCscancodeFromCPCkey(
-                        static_cast<CPC_KEYS>(cpc_key));
-                if (static_cast<byte>(scancode) == 0xff) return;
-                if (pressed) {
-                  keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_and(
-                      ~bit_values[static_cast<byte>(scancode) & 7],
-                      std::memory_order_relaxed);
-                  if (scancode & MOD_CPC_SHIFT)
-                    keyboard_matrix[0x25 >> 4].fetch_and(
-                        ~bit_values[0x25 & 7], std::memory_order_relaxed);
-                  else if (static_cast<byte>(scancode) != 0x25)
-                    keyboard_matrix[0x25 >> 4].fetch_or(
-                        bit_values[0x25 & 7], std::memory_order_relaxed);
-                  if (scancode & MOD_CPC_CTRL)
-                    keyboard_matrix[0x27 >> 4].fetch_and(
-                        ~bit_values[0x27 & 7], std::memory_order_relaxed);
-                  else if (static_cast<byte>(scancode) != 0x27)
-                    keyboard_matrix[0x27 >> 4].fetch_or(
-                        bit_values[0x27 & 7], std::memory_order_relaxed);
-                } else {
-                  keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_or(
-                      bit_values[static_cast<byte>(scancode) & 7],
-                      std::memory_order_relaxed);
-                  keyboard_matrix[0x25 >> 4].fetch_or(
-                      bit_values[0x25 & 7], std::memory_order_relaxed);
-                  keyboard_matrix[0x27 >> 4].fetch_or(
-                      bit_values[0x27 & 7], std::memory_order_relaxed);
-                }
-              },
-              [](uint16_t cmd) -> bool {
-                koncpc_menu_action(static_cast<int>(cmd));
-                // KONCPC_WAITBREAK blocks the queue until the next breakpoint
-                // fires (the Z80 thread then calls g_autotype_queue.resume()).
-                // A break that already fired while the WAITBREAK was still
-                // queued (latched below) satisfies it immediately.
-                if (cmd == KONCPC_WAITBREAK && g_waitbreak_latch) {
-                  g_waitbreak_latch = false;
-                  return false;
-                }
-                return cmd == KONCPC_WAITBREAK;
-              });
-        }
-      }
-
-      g_telnet.drain_input();
-
-      // IPC frame step
-      if (g_ipc->frame_step_active.load()) {
-        int const remaining = g_ipc->frame_step_remaining.fetch_sub(1) - 1;
-        if (remaining <= 0) {
-          cpc_pause();
-          g_ipc->notify_frame_step_done();
-        }
-      }
-
-      // Drive LED state and FPS text — written before signal_ready() so the
-      // condvar's happens-before ensures render thread sees them after
-      // wait_ready() returns. Under engine=1 the legacy FDC struct is dormant;
-      // read the sub-cycle FDC Device instead.
-      if (subcycle_bridge_active()) {
-        subcycle_bridge_disk_leds(imgui_state.drive_a_led,
-                                  imgui_state.drive_b_led);
-      } else {
-        imgui_state.drive_a_led = FDC.led && (FDC.command[1] & 1) == 0;
-        imgui_state.drive_b_led = FDC.led && (FDC.command[1] & 1) == 1;
-      }
-      if (CPC.scr_fps) {
-        char chStr[15];
-        snprintf(chStr, sizeof(chStr), "%3dFPS %3d%%", static_cast<int>(dwFPS),
-                 static_cast<int>(dwFPS) * 100 /
-                     static_cast<int>(1000.0 / FRAME_PERIOD_MS));
-        imgui_state.topbar_fps = chStr;
-      } else {
-        imgui_state.topbar_fps.clear();
-      }
-
-      // Finalise the write buffer (ASIC sprites must be drawn before publish)
-      // then publish it to the ring and advance back_surface to a free buffer.
-      // The Z80 keeps writing the new buffer; the render thread reads the
-      // published one.  On a skipped frame nothing is published (the previous
-      // frame stays current) and the same write buffer is reused next frame.
-      if (!CPC.skip_rendering) {
-        back_surface = video_ring_publish();
-      }
-
-      // Wake the render thread (it reads the latest published buffer) WITHOUT
-      // blocking: the triple-buffer ring gives the Z80 a free buffer to write,
-      // so it never waits for render.  render-wait now measures ~0 (the
-      // coupling this refactor removes).  The render thread reads
-      // g_ring_published and drops intermediate frames if it falls behind.
-      uint64_t const render_wait_t0 = SDL_GetPerformanceCounter();
-      g_frame_signal.signal_ready(CPC.skip_rendering);
-      s_render_wait_accum += SDL_GetPerformanceCounter() - render_wait_t0;
+    // Finalise the write buffer (ASIC sprites must be drawn before publish)
+    // then publish it to the ring and advance back_surface to a free buffer.
+    // The Z80 keeps writing the new buffer; the render thread reads the
+    // published one.  On a skipped frame nothing is published (the previous
+    // frame stays current) and the same write buffer is reused next frame.
+    if (!CPC.skip_rendering) {
+      back_surface = video_ring_publish();
     }
+
+    // Wake the render thread (it reads the latest published buffer) WITHOUT
+    // blocking: the triple-buffer ring gives the Z80 a free buffer to write,
+    // so it never waits for render.  render-wait now measures ~0 (the
+    // coupling this refactor removes).  The render thread reads
+    // g_ring_published and drops intermediate frames if it falls behind.
+    uint64_t const render_wait_t0 = host_perf_counter();
+    g_frame_signal.signal_ready(CPC.skip_rendering);
+    g_render_wait_accum += host_perf_counter() - render_wait_t0;
   }
 }
 }  // namespace
@@ -4095,17 +5341,8 @@ bool render_one_frame() {
   // GPU call (CRT Basic/Full with GL shaders, SDL swscale with pixel
   // filters).
   bool skip = false;
-  // TEMP instrumentation: how much of the frame is spent in this wait loop,
-  // and how much of THAT is SDL_PumpEvents?
-  static double dbg_wait_ms = 0, dbg_pump_ms = 0;
-  static unsigned long dbg_iters = 0;
-  uint64_t const dbg_freq = SDL_GetPerformanceFrequency();
-  uint64_t const dbg_wait0 = SDL_GetPerformanceCounter();
   while (!g_frame_signal.try_wait_ready_for(1, skip)) {
-    dbg_iters++;
-    uint64_t const dbg_pump0 = SDL_GetPerformanceCounter();
     SDL_PumpEvents();  // keep macOS/Metal run loop alive
-    dbg_pump_ms += (double)(SDL_GetPerformanceCounter() - dbg_pump0) * 1000.0 / dbg_freq;
     // Escape hatch: if the emulator got paused (e.g. focus loss /
     // auto_pause, IPC pause) or a quit was requested while we were
     // waiting, the Z80 thread stops producing frames and this loop
@@ -4115,11 +5352,11 @@ bool render_one_frame() {
     // which re-reads g_emu_paused and takes the paused-overlay branch
     // that both pumps AND polls events.
     if (g_emu_paused.load(std::memory_order_relaxed) ||
-        g_z80_thread_quit.load(std::memory_order_relaxed)) {
+        g_z80_thread_quit.load(std::memory_order_relaxed) ||
+        g_signal_quit.load(std::memory_order_relaxed) != 0) {
       return false;
     }
   }
-  dbg_wait_ms += (double)(SDL_GetPerformanceCounter() - dbg_wait0) * 1000.0 / dbg_freq;
   // Pace the present pipeline to display rate (F8): an uncapped emulation
   // publishes thousands of frames a second, and running the full present
   // (ring copy + texture upload + ImGui + scaled software blits) for each
@@ -4129,17 +5366,10 @@ bool render_one_frame() {
   // everything a real display could. A blocking-vsync present self-paces
   // below the threshold (60 Hz ≈ 16.7 ms > 1/70 s) and is unaffected.
   static uint64_t s_last_present = 0;
-  const uint64_t present_now = SDL_GetPerformanceCounter();
-  // TEMP instrumentation: why is the present rate far below the 50 Hz the
-  // emulation reports? Count outcomes per second.
-  static unsigned long dbg_calls = 0, dbg_skip_sig = 0, dbg_skip_pace = 0, dbg_present = 0;
-  static uint64_t dbg_t0 = 0;
-  dbg_calls++;
-  if (skip) dbg_skip_sig++;
+  const uint64_t present_now = host_perf_counter();
   if (!skip && s_last_present != 0 &&
-      present_now - s_last_present < SDL_GetPerformanceFrequency() / 70) {
+      present_now - s_last_present < host_perf_frequency() / 70) {
     skip = true;
-    dbg_skip_pace++;
   }
   if (skip) {
     // Skipped frame: nothing to present this time; just service pending
@@ -4153,50 +5383,29 @@ bool render_one_frame() {
     return false;
   }
   s_last_present = present_now;
-  dbg_present++;
-  static double dbg_body_ms = 0, dbg_ring_ms = 0, dbg_ab_ms = 0, dbg_tail_ms = 0;
-  uint64_t const dbg_body0 = SDL_GetPerformanceCounter();
-  if (dbg_t0 == 0) dbg_t0 = present_now;
-  if (present_now - dbg_t0 >= SDL_GetPerformanceFrequency()) {
-    {
-      char b[256];
-      snprintf(b, sizeof(b),
-               "render_one_frame/s: calls=%lu presented=%lu | wait %.1f | body %.1f "
-               "= ring %.1f + AB %.1f + rest %.1f ms/f",
-               dbg_calls, dbg_present,
-               dbg_wait_ms / (dbg_present ? dbg_present : 1),
-               dbg_body_ms / (dbg_present ? dbg_present : 1),
-               dbg_ring_ms / (dbg_present ? dbg_present : 1),
-               dbg_ab_ms / (dbg_present ? dbg_present : 1),
-               (dbg_body_ms - dbg_ring_ms - dbg_ab_ms) / (dbg_present ? dbg_present : 1));
-      LOG_INFO(std::string(b));
-    }
-    dbg_calls = dbg_present = dbg_skip_sig = dbg_skip_pace = 0;
-    dbg_wait_ms = dbg_pump_ms = 0; dbg_iters = 0;
-    dbg_body_ms = dbg_ring_ms = dbg_ab_ms = dbg_tail_ms = 0;
-    dbg_t0 = present_now;
-  }
   // Copy the latest published frame into the surface the flip reads.
-  uint64_t const dbg_ring0 = SDL_GetPerformanceCounter();
   video_ring_present();
-  dbg_ring_ms += (double)(SDL_GetPerformanceCounter() - dbg_ring0) * 1000.0 /
-                 SDL_GetPerformanceFrequency();
-  // OSD text — render thread owns osd_message/osd_timing, no race.
-  // Write onto the presented frame (video_render_surface()), not the
-  // Z80's live write buffer.
-  if (SDL_GetTicks() < osd_timing) {
+  // OSD text, copied under its lock: any thread may set it. Write onto the
+  // presented frame (video_render_surface()), not the Z80's live write
+  // buffer.
+  std::string osd_text;
+  {
+    std::scoped_lock const lock(osd_mutex);
+    if (host_ticks_ms() < osd_timing) osd_text = osd_message;
+  }
+  if (!osd_text.empty()) {
     print(
         static_cast<byte*>(video_render_surface()->pixels) + CPC.scr_line_offs,
-        osd_message.c_str(), true);
+        osd_text.c_str(), true);
   }
-  uint64_t const displayStart = SDL_GetPerformanceCounter();
+  uint64_t const displayStart = host_perf_counter();
   video_display();  // Phase A: texture upload + ImGui render (~3ms)
   // NOTE: the old "partial audio push before the Phase B stall" lived here. It
   // was safe only because the blocking handshake parked the Z80 during render;
-  // post-decouple the Z80 runs free and owns CPC.snd_bufferptr / pbSndBuffer,
-  // so touching them here would be a data race. It is also redundant — the Z80
-  // feeds the audio queue itself at a steady 50 Hz (EC_SOUND_BUFFER) and never
-  // stalls on present. Removed.
+  // post-decouple the Z80 runs free and owns the audio buffer, so touching it
+  // here would be a data race. It is also redundant — the Z80 feeds the audio
+  // queue itself once per frame at a steady 50 Hz and never stalls on present.
+  // Removed.
   // Main-thread-only housekeeping
   if (g_m4_http.is_running()) g_m4_http.drain_pending();
   ipc_drain_input();
@@ -4220,9 +5429,7 @@ bool render_one_frame() {
     return true;
   }
   video_display_b();  // Phase B: 0-60ms, Z80 runs concurrently!
-  uint64_t const displayEnd = SDL_GetPerformanceCounter();
-  dbg_ab_ms += (double)(displayEnd - displayStart) * 1000.0 / SDL_GetPerformanceFrequency();
-  dbg_tail_ms += 0;  // filled at end of body
+  uint64_t const displayEnd = host_perf_counter();
   displayTimeAccum.fetch_add(displayEnd - displayStart,
                              std::memory_order_relaxed);
   if (audio_stream && CPC.snd_ready) {
@@ -4242,8 +5449,6 @@ bool render_one_frame() {
     dumpScreen();
     g_take_screenshot = false;
   }
-  dbg_body_ms += (double)(SDL_GetPerformanceCounter() - dbg_body0) * 1000.0 /
-                 SDL_GetPerformanceFrequency();
   return false;
 }
 }  // namespace
@@ -4267,6 +5472,119 @@ void koncpc_render_tracking_tick() {
   video_display();    // Phase A: upload + ImGui (incl. viewport windows)
   video_display_b();  // Phase B
   s_in_tick = false;
+}
+#endif  // KONCPC_SDL: threaded GUI loop
+
+namespace {
+// The startup manifest (startup_manifest.h), once every server this process
+// runs has bound. A --connect frontend runs only the text IPC and has no
+// machine of its own: it names the core's port instead.
+void emit_startup_manifest(const std::string& config_file) {
+  StartupManifest manifest;
+#ifdef KONCPC_VERSION_STRING
+  manifest.version = KONCPC_VERSION_STRING;
+#endif
+#ifdef HASH
+  manifest.build = HASH;
+#endif
+  manifest.pid = startup_manifest_self_pid();
+  manifest.headless = g_headless;
+  constexpr int kPortWaitMs = 2000;
+  manifest.ipc_port =
+      startup_manifest_await_port([] { return g_ipc->port(); }, kPortWaitMs);
+  manifest.config_file = config_file;
+  if (koncpc_connect_mode()) {
+    manifest.connect_port = koncpc_connect_port();
+    manifest.has_machine = false;
+    startup_manifest_emit(manifest);
+    return;
+  }
+  manifest.telnet_port =
+      startup_manifest_await_port([] { return g_telnet.port(); }, kPortWaitMs);
+  // Bound synchronously by kcpc_host_start(); 0 when the server is off.
+  manifest.binary_port = kcpc_host_port();
+  if (g_m4_http.is_running()) {
+    manifest.m4_http_port = startup_manifest_await_port(
+        [] { return g_m4_http.port(); }, kPortWaitMs);
+    manifest.m4_bind_ip = g_m4_http.bind_ip();
+  }
+  manifest.model = CPC.model;
+  manifest.ram_size_kb = CPC.ram_size;
+  manifest.run_tier =
+      subcycle_bridge_tier_policy_name(subcycle_bridge_tier_policy());
+  manifest.effective_tier = subcycle_bridge_effective_tier_name();
+  startup_manifest_emit(manifest);
+}
+}  // namespace
+
+#ifdef KONCPC_SDL
+void koncpc_handle_window_geometry_event(const SDL_Event& event) {
+  switch (event.type) {
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
+      // The desktop scale changed (Settings → Display → Scale, or the
+      // window moved to a display with a different setting).  Rescale the
+      // ImGui chrome to match, so it keeps its physical size.
+      if (!mainSDLWindow ||
+          event.window.windowID != SDL_GetWindowID(mainSDLWindow)) {
+        break;
+      }
+      float const density = SDL_GetWindowPixelDensity(mainSDLWindow);
+      float const display_scale = SDL_GetWindowDisplayScale(mainSDLWindow);
+      if (!(density > 0.0F) || !(display_scale > 0.0F)) break;
+      // SDL_GetWindowDisplayScale is pixel density * content scale, so
+      // dividing recovers the content scale — the part expressed in window
+      // coordinates.  On macOS the Retina factor sits in the density,
+      // making this 1.0 there.
+      float const content_scale = display_scale / density;
+
+      // Hold the window at its current size across the resize the new
+      // chrome heights would trigger.  At a fixed scr_scale the CPC image
+      // stays pixel-exact: compute_scale() crops and centres it.  Fit mode
+      // cannot derive a fixed size, so remember chrome+window and grow by
+      // the chrome delta after the bars settle instead of holding.
+      if (CPC.scr_scale == 0) {
+        video_begin_fit_chrome_preserve();
+      } else {
+        video_hold_window_size(750);
+      }
+      ui_host().set_display_scale(content_scale);
+      LOG_INFO("Display scale changed — content scale now "
+               << content_scale << " (display " << display_scale
+               << ", pixel density " << density << ")");
+      break;
+    }
+    case SDL_EVENT_WINDOW_MOVED:
+      // A move — often an OS window-management nudge rather than the user —
+      // may push the main window fully off every display. Rescue it, but
+      // with min_visible=1 so an intentional partial drag is never fought
+      // (only a truly-lost, zero-overlap window is pulled back). Our own
+      // SDL_SetWindowPosition re-fires MOVED once; the next pass sees the
+      // window on-screen and no-ops, so this cannot loop.
+      if (mainSDLWindow &&
+          event.window.windowID == SDL_GetWindowID(mainSDLWindow)) {
+        koncpc_rescue_window_onscreen(mainSDLWindow, 1);
+      }
+      break;
+    default:
+      break;
+  }
+}
+#endif
+
+void koncpc_quit_on_signal() {
+  if (const int sig = g_signal_quit.load(); sig != 0) {
+    cleanExit(koncpc_signal_exit_code(sig), false);
+  }
+}
+
+void koncpc_quit_from_sdl_event() {
+  // Posted by an off-main cleanExit(), or nothing: SDL raised the QUIT on its
+  // own (the last window closing), which is a gesture.
+  if (auto quit = g_quit_mailbox.take()) {
+    cleanExit(quit->code, quit->ask_if_unsaved);
+  } else {
+    cleanExit(0);
+  }
 }
 
 int koncpc_main(int argc, char** argv) {
@@ -4293,9 +5611,10 @@ int koncpc_main(int argc, char** argv) {
     ~Win32TimerGuard() { timeEndPeriod(1); }
   } win32TimerGuard;
 #endif
-  int iExitCondition;
   bool bin_loaded = false;
+#ifdef KONCPC_SDL
   SDL_Event event;
+#endif
   std::vector<std::string> slot_list;
 
   try {
@@ -4307,7 +5626,21 @@ int koncpc_main(int argc, char** argv) {
     binPath = std::filesystem::absolute(".");
   }
   parseArguments(argc, argv, slot_list, args);
-  g_headless = args.headless;
+  if (std::string const conflict = koncpc_connect_conflict(args, slot_list);
+      !conflict.empty()) {
+    fprintf(stderr, "ERROR: %s\n", conflict.c_str());
+    return 1;
+  }
+  // --connect builds no machine: past the window, koncpc_connect_main_loop()
+  // takes over from the local machine's setup and loop (beads-3sp.3).
+  koncpc_connect_set_port(args.connectPort);
+  bool const connect = koncpc_connect_mode();
+  g_headless = koncpc_runs_headless(args);
+  g_no_dialogs =
+      koncpc_dialogs_suppressed_by_env(std::getenv("KONCPC_NO_DIALOGS"));
+#ifdef KONCPC_SDL
+  koncpc_test_window_init_from_env();  // before SDL_Init: sets a hint
+#endif
   g_debug = args.debug;
   g_log_fps = args.fps;
   g_exit_on_break = args.exitOnBreak;
@@ -4331,6 +5664,17 @@ int koncpc_main(int argc, char** argv) {
     }
   }
 
+  // Own the termination signals: SDL would turn them into SDL_EVENT_QUIT,
+  // which the main loop cannot tell from a user closing the window and so
+  // would answer with the unsaved-disk dialog. A harness's terminate() must
+  // never block on a modal.
+#ifdef KONCPC_SDL
+  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#endif
+  std::signal(SIGTERM, on_terminate_signal);
+  std::signal(SIGINT, on_terminate_signal);
+
+#ifdef KONCPC_SDL
   if (g_headless) {
     // SDL3: timer is always available, init core only for headless
     if (!SDL_Init(0)) {
@@ -4338,19 +5682,22 @@ int koncpc_main(int argc, char** argv) {
       _exit(-1);
     }
   } else {
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
+    // No audio for a --connect frontend (decision D4).
+    if (!SDL_Init(connect ? SDL_INIT_VIDEO
+                          : (SDL_INIT_VIDEO | SDL_INIT_AUDIO))) {
       fprintf(stderr, "SDL_Init() failed: %s\n", SDL_GetError());
       _exit(-1);
     }
   }
+#endif
 
   // PNG loader uses libpng; no SDL_image init required
 
   // konCePCja IPC server (stub)
   g_ipc->start();
 
-  // Telnet console — CPC text mirror on IPC+1
-  g_telnet.start();
+  // Telnet console — CPC text mirror on IPC+1. A frontend has no CPC text.
+  if (!connect) g_telnet.start();
 
   // M4 Board HTTP server — started later after config is loaded (see below)
 
@@ -4365,9 +5712,14 @@ int koncpc_main(int argc, char** argv) {
 
   std::string const config_file = getConfigurationFilename();
   loadConfiguration(CPC, config_file);  // retrieve the emulator configuration
+  // The devices open what the config names (a serial output file is opened
+  // "wb", an IDE image created if missing, a TCP or tty backend connected):
+  // a --connect frontend has no machine for them, and the core started from
+  // the same config owns those files.
+  if (!connect) apply_device_config(CPC);
   g_config_loaded = true;
   koncpc_capture_config_intent();
-  if (CPC.printer) {
+  if (CPC.printer && !connect) {
     if (!printer_start()) {  // start capturing printer output, if enabled
       CPC.printer = 0;
     }
@@ -4383,11 +5735,7 @@ int koncpc_main(int argc, char** argv) {
       fprintf(stderr, "headless video_init() failed. Aborting.\n");
       _exit(-1);
     }
-    {
-      const SDL_PixelFormatDetails* fmt =
-          SDL_GetPixelFormatDetails(back_surface->format);
-      CPC.scr_bpp = fmt ? fmt->bits_per_pixel : 0;
-    }
+    CPC.scr_bpp = host_surface_bits_per_pixel(back_surface);
     video_set_style();
     if (video_set_palette()) {
       fprintf(stderr, "headless video_set_palette() failed. Aborting.\n");
@@ -4395,7 +5743,6 @@ int koncpc_main(int argc, char** argv) {
     }
     CPC.scr_bps = back_surface->pitch;
     CPC.scr_line_offs = CPC.scr_bps * dwYScale;
-    CPC.scr_pos = CPC.scr_base = static_cast<byte*>(back_surface->pixels);
     // No audio in headless mode: audio_init() is simply never called, so
     // audio_push_buffer() no-ops (audio_stream null, snd_ready false).
     // CPC.snd_enabled is deliberately NOT cleared — it is the user's config
@@ -4403,13 +5750,16 @@ int koncpc_main(int argc, char** argv) {
     // headless run could write sound=off into the user's cfg and permanently
     // silence every later GUI session (the config-poisoning variant of the
     // engine=1 host-state gaps).
-  } else {
+  }
+#ifdef KONCPC_SDL
+  else {
     if (video_init()) {
       fprintf(stderr, "video_init() failed. Aborting.\n");
       cleanExit(-1);
     }
 #ifdef __APPLE__
-    koncpc_setup_macos_menu();
+    // The native menu is built further down, once the InputMapper exists:
+    // built here it had no bindings to read and showed no shortcuts.
     koncpc_disable_app_nap();
     // Set the Dock icon (fixes generic icon when running outside .app bundle).
     // koncepcja-icon.png serves as both the icon and CRT overlay — its screen
@@ -4451,20 +5801,45 @@ int koncpc_main(int argc, char** argv) {
     }
     mouse_init();
 
-    if (CPC.snd_enabled && audio_init()) {
+    if (CPC.snd_enabled && !connect && audio_init()) {
       fprintf(stderr, "audio_init() failed. Sound unavailable this session.\n");
       // Do NOT clear CPC.snd_enabled: it is persisted config intent, and
       // zeroing it turned one bad boot into a permanently silenced cfg.
       // audio_push_buffer() already no-ops while snd_ready is false.
     }
 
+    // A --connect frontend reads the joysticks too: what they press goes to
+    // the core through the input sink.
     if (joysticks_init()) {
       fprintf(stderr, "joysticks_init() failed. Joysticks won't work.\n");
     }
   }
+#endif
 
 #ifdef DEBUG
   pfoDebug = fopen("./debug.txt", "wt");
+#endif
+
+#ifdef KONCPC_SDL
+  if (connect) {
+    if (g_headless) {
+      // video_init() fell back to the headless plugin: no window to show
+      // the core in.
+      fprintf(stderr, "ERROR: --connect needs a window, and none opened.\n");
+      cleanExit(-1, false);
+    }
+    // The keymap resolves the emulator-command keys (F1, F2, ...), and the
+    // menus print their shortcuts from it: built from CPC.kbd_layout as
+    // emulator_init() builds it for a local machine.
+    CPC.InputMapper = new InputMapper(&CPC);
+    koncpc_reload_host_keymap();
+#ifdef __APPLE__
+    koncpc_setup_macos_menu();
+#endif
+    koncpc_connect_start();
+    emit_startup_manifest(config_file);
+    koncpc_connect_main_loop();
+  }
 #endif
 
   // Extract files to be loaded from the command line args
@@ -4484,6 +5859,12 @@ int koncpc_main(int argc, char** argv) {
     cleanExit(-1);
   }
 
+#if defined(__APPLE__) && defined(KONCPC_SDL)
+  // After emulator_init(): the menu prints each action's shortcut from the
+  // live InputMapper bindings, which do not exist before it (beads-bqx).
+  if (!g_headless) koncpc_setup_macos_menu();
+#endif
+
   // Really load the various drives, if needed
   loadSlots();
 
@@ -4492,36 +5873,11 @@ int koncpc_main(int argc, char** argv) {
     g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip);
   }
 
-  // Machine-consumable startup manifest. Emitted here because this is the first
-  // point at which every server has bound, so the ports it reports are the ones
-  // actually in use — each server probes forward when its default is taken, so
-  // a harness must never assume 6543/6544/8080.
-  {
-    StartupManifest manifest;
-#ifdef KONCPC_VERSION_STRING
-    manifest.version = KONCPC_VERSION_STRING;
-#endif
-#ifdef HASH
-    manifest.build = HASH;
-#endif
-    manifest.pid = startup_manifest_self_pid();
-    manifest.headless = g_headless;
-    constexpr int kPortWaitMs = 2000;
-    manifest.ipc_port =
-        startup_manifest_await_port([] { return g_ipc->port(); }, kPortWaitMs);
-    manifest.telnet_port = startup_manifest_await_port(
-        [] { return g_telnet.port(); }, kPortWaitMs);
-    if (g_m4_http.is_running()) {
-      manifest.m4_http_port = startup_manifest_await_port(
-          [] { return g_m4_http.port(); }, kPortWaitMs);
-      manifest.m4_bind_ip = g_m4_http.bind_ip();
-    }
-    manifest.model = CPC.model;
-    manifest.ram_size_kb = CPC.ram_size;
-    manifest.run_tier = subcycle_bridge_effective_tier_name();
-    manifest.config_file = config_file;
-    startup_manifest_emit(manifest);
-  }
+  // KCPC binary frontend server (docs/protocol/kcpc-binary-v1.md). Started
+  // here rather than next to the text IPC: the config has been read, so
+  // [ipc] binary_port_enabled is known, and the machine is built, so the
+  // first HELLO describes a real one.
+  kcpc_host_start(CPC.binary_port_enabled);
 
   // Fill the autotype queue with the autocmd if provided.  A single
   // scan-synced path drives all keyboard injection:
@@ -4551,8 +5907,7 @@ int koncpc_main(int argc, char** argv) {
 
   loadBreakpoints();
 
-  g_exit_start_ticks = SDL_GetTicks();
-  iExitCondition = EC_FRAME_COMPLETE;
+  g_exit_start_ticks = host_ticks_ms();
 
   // Keyboard matrices start RELEASED. Both are std::atomic arrays with static
   // (zero) init — and 0x00 means ALL KEYS PRESSED (CPC matrix: bit clear =
@@ -4575,21 +5930,52 @@ int koncpc_main(int argc, char** argv) {
   // Bring the pin-level board up before the emulation loop starts —
   // threaded AND headless. There is no other engine: failure to load the
   // system ROM is fatal.
-  if (!subcycle_bridge_start()) {
+  if (!subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
     fprintf(stderr,
             "ERROR: cannot start the emulation core (system ROM missing? "
             "check rom_path=%s)\n",
             CPC.rom_path.c_str());
     cleanExit(ERR_CPC_ROM_MISSING, false);
   }
+  // The frame ring (beads-0ir.2): up before the frame runner publishes into
+  // it, and before the manifest, so a harness that read the pid finds it.
+  fb_publish_start();
+  // Re-seed the IPC `input mouse`/`input gun` gates from the flags the built
+  // machine is actually running with, before the Z80 starts and before the
+  // main loop's first drain publishes them. loadConfiguration() seeds them
+  // too, but it runs after g_ipc->start() and anything between the two that
+  // re-reads or rebuilds the machine (a profile, a staged model) would leave
+  // the gates describing a machine that is no longer the one running: a
+  // client then gets ERR 409 no-mouse-device / no-light-gun on a session
+  // launched with the device enabled (beads-0n59, same class as beads-i834).
+  ipc_publish_device_gates(g_amx_mouse.enabled || g_symbiface.enabled,
+                           static_cast<bool>(CPC.phazer_emulation));
+
+  // Machine-consumable startup manifest. Emitted here because every server has
+  // bound by now, so the ports it reports are the ones actually in use — each
+  // server probes forward when its default is taken, so a harness must never
+  // assume 6543/6544/8080 — and the machine is built and in the tier its
+  // first frame runs, which effective_tier reports (beads-m9dq).
+  emit_startup_manifest(config_file);
+
+#ifdef KONCPC_SDL
   if (!g_headless) {
     g_z80_thread = std::thread(z80_thread_main);
   }
+#endif
 
   dword nextMouseReset = 0;
   // Whether this loop of emulation should release the joystick axis for mouse
   // emulation.
   while (true) {
+    if (const int sig = g_signal_quit.load(); sig != 0) {
+      cleanExit(koncpc_signal_exit_code(sig), false);
+    }
+    if (g_headless) {
+      if (auto quit = g_quit_mailbox.take()) {
+        cleanExit(quit->code, quit->ask_if_unsaved);
+      }
+    }
     // We can only load bin files after the CPC finished the init: boot_time
     // frames at least, and — since the launch goes through the firmware's
     // MC START PROGRAM — once the firmware has built its jumpblock. A ROM
@@ -4618,14 +6004,38 @@ int koncpc_main(int argc, char** argv) {
       applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_UP),
                     keyboard_matrix, false, false);
     }
+#ifdef KONCPC_SDL
     while (!g_headless && SDL_PollEvent(&event)) {
+      // A test window (KONCPC_TEST_WINDOW) ignores whoever sits at the host:
+      // their keys and clicks must never reach the CPC mid-test.
+      if (koncpc_test_window_drops_event(event.type)) continue;
       // Handle main window close before ImGui consumes the event
       if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
         SDL_WindowID const main_id =
             mainSDLWindow ? SDL_GetWindowID(mainSDLWindow) : 0;
         if (event.window.windowID == main_id) {
           cleanExit(0);
+          // Reaching here means the user declined the unsaved-disk dialog:
+          // cleanExit() returns instead of tearing down. SDL follows the
+          // close request of the last window with a QUIT of its own, and the
+          // SDL_EVENT_QUIT branch below finds an empty mailbox and reads it
+          // as a fresh gesture — so the dialog would come straight back a
+          // second time. Drop that trailing QUIT.
+          SDL_FlushEvent(SDL_EVENT_QUIT);
         }
+      }
+
+      // The Settings stick-to-keys capture takes key events while armed,
+      // ahead of the UI (Space/Return would press the focused slot button
+      // again, Esc would close Settings) and of the CPC.
+      if (event.type == SDL_EVENT_KEY_DOWN &&
+          g_joy_key_capture.on_key_down(event.key.scancode, event.key.mod,
+                                        event.key.repeat)) {
+        continue;
+      }
+      if (event.type == SDL_EVENT_KEY_UP &&
+          g_joy_key_capture.on_key_up(event.key.scancode)) {
+        continue;
       }
 
       // Feed event to the UI host (Dear ImGui in modern builds, no-op
@@ -4662,20 +6072,18 @@ int koncpc_main(int argc, char** argv) {
           // a hand-kept copy — a dropped .hfe used to hit the unknown-file
           // toast because this list had drifted from the loaders.
           if (extension_in_dotted_list(drive_extensions(DRIVE::DSK_A), ext)) {
-            CPC.driveA.file = drop_path;
-            if (file_load(CPC.driveA) == 0) {
+            if (disc_insert(CPC.driveA, drop_path) == 0) {
               ui_host().toast(UiToastLevel::Success, "Drive A: " + drop_fname);
-              imgui_mru_push(CPC.mru_disks, drop_path);
+              koncpc_mru_push(CPC.mru_disks, drop_path);
             } else {
               ui_host().toast(UiToastLevel::Error,
                               "Failed to load disk: " + drop_fname);
             }
           } else if (ext == ".cdt" || ext == ".voc") {
-            CPC.tape.file = drop_path;
-            if (file_load(CPC.tape) == 0) {
+            if (tape_deck_insert(CPC.tape, drop_path) == 0) {
               ui_host().toast(UiToastLevel::Success,
                               "Tape loaded: " + drop_fname);
-              imgui_mru_push(CPC.mru_tapes, drop_path);
+              koncpc_mru_push(CPC.mru_tapes, drop_path);
               tape_scan_blocks();
             } else {
               ui_host().toast(UiToastLevel::Error,
@@ -4686,28 +6094,25 @@ int koncpc_main(int argc, char** argv) {
             if (file_load(CPC.snapshot) == 0) {
               ui_host().toast(UiToastLevel::Success,
                               "Snapshot loaded: " + drop_fname);
-              imgui_mru_push(CPC.mru_snaps, drop_path);
+              koncpc_mru_push(CPC.mru_snaps, drop_path);
             } else {
               ui_host().toast(UiToastLevel::Error,
                               "Failed to load snapshot: " + drop_fname);
             }
-          } else if (ext == ".cpr") {
-            CPC.cartridge.file = drop_path;
-            if (file_load(CPC.cartridge) == 0) {
+          } else if (ext == ".cpr" || ext == ".xpr") {
+            if (cpc_cartridge_insert(drop_path) == 0) {
               ui_host().toast(UiToastLevel::Success,
                               "Cartridge loaded: " + drop_fname);
-              imgui_mru_push(CPC.mru_carts, drop_path);
-              emulator_reset();
+              koncpc_mru_push(CPC.mru_carts, drop_path);
             } else {
               ui_host().toast(UiToastLevel::Error,
                               "Failed to load cartridge: " + drop_fname);
             }
           } else if (ext == ".zip") {
             // Try as disk first (most common zip content)
-            CPC.driveA.file = drop_path;
-            if (file_load(CPC.driveA) == 0) {
+            if (disc_insert(CPC.driveA, drop_path) == 0) {
               ui_host().toast(UiToastLevel::Success, "Drive A: " + drop_fname);
-              imgui_mru_push(CPC.mru_disks, drop_path);
+              koncpc_mru_push(CPC.mru_disks, drop_path);
             } else {
               ui_host().toast(UiToastLevel::Error,
                               "Unsupported ZIP content: " + drop_fname);
@@ -4720,13 +6125,32 @@ int koncpc_main(int argc, char** argv) {
         continue;
       }
 
-      // Check for command palette shortcut (Cmd+K / Ctrl+K)
-      if (event.type == SDL_EVENT_KEY_DOWN) {
+      // Host-UI chords (Cmd on macOS, Ctrl elsewhere): the palette, Load
+      // Disk A..., Save Snapshot... — resolved by host_chord_for() so the
+      // menus' shortcut labels and this dispatch cannot disagree. This is the
+      // only dispatcher on every platform: the native macOS menu shows the
+      // chords as text and registers no key equivalent (see host_chords.h).
+      // Not on auto-repeat: a held Cmd+O would open a file dialog per repeat.
+      if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
         bool const ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
         bool const cmd_key = (event.key.mod & SDL_KMOD_GUI) != 0;
-        if (g_command_palette.handle_key(event.key.key, ctrl, cmd_key)) {
-          continue;
+        bool handled = true;
+        switch (host_chord_for(event.key.key, ctrl, cmd_key, kHostChordApple,
+                               CPC.host_chords != 0)) {
+          case HostChord::CommandPalette:
+            ui_host().toggle_command_palette();
+            break;
+          case HostChord::OpenDisk:
+            ui_host().request_file_dialog(FileDialogAction::LoadDiskA);
+            break;
+          case HostChord::SaveSnapshot:
+            ui_host().request_file_dialog(FileDialogAction::SaveSnapshot);
+            break;
+          case HostChord::None:
+            handled = false;
+            break;
         }
+        if (handled) continue;
       }
 
       // If the UI wants input, skip emulator processing.
@@ -4790,17 +6214,9 @@ int koncpc_main(int argc, char** argv) {
               case KONCPC_VJOY:
                 showVJoystick();
                 break;
-              case KONCPC_DEVTOOLS: {
-                imgui_state.show_devtools = !imgui_state.show_devtools;
-                log_verbose = imgui_state.show_devtools;
-                if (imgui_state.show_devtools) {
-                  set_osd_message("Debug mode: on");
-                } else {
-                  g_devtools_ui.close_all_windows();
-                  set_osd_message("Debug mode: off");
-                }
+              case KONCPC_DEVTOOLS:
+                toggle_debug_mode();
                 break;
-              }
               case KONCPC_FULLSCRN:
                 koncpc_toggle_fullscreen();
                 break;
@@ -4824,9 +6240,8 @@ int koncpc_main(int argc, char** argv) {
                 // F5 is how people actually reset, so it must ask too.
                 // Headless and IPC keep the unconditional path — there is no
                 // one to answer a modal.
-                if (!g_headless && driveAltered()) {
-                  imgui_request_reset_confirmation();
-                } else {
+                if (g_headless || !driveAltered() ||
+                    !ui_host().request_reset_confirmation()) {
                   koncpc_menu_action(KONCPC_RESET);
                 }
                 break;
@@ -4883,107 +6298,19 @@ int koncpc_main(int argc, char** argv) {
           }
         } break;
 
-        // ── Hotplug ──────────────────────────────────────────────────────
+        // ── Gamepads and joysticks: hotplug, buttons, axes ──────────────
         case SDL_EVENT_GAMEPAD_ADDED:
-          controller_open(event.gdevice.which);
-          break;
         case SDL_EVENT_GAMEPAD_REMOVED:
-          controller_close(event.gdevice.which);
-          break;
         case SDL_EVENT_JOYSTICK_ADDED:
-          // Gamepad-capable devices are opened via GAMEPAD_ADDED (both events
-          // fire for them); only take raw joysticks here.
-          if (!SDL_IsGamepad(event.jdevice.which)) {
-            controller_open(event.jdevice.which);
-          }
-          break;
         case SDL_EVENT_JOYSTICK_REMOVED:
-          controller_close(event.jdevice.which);  // idempotent if already gone
-          break;
-
-        // ── High-level gamepad input (auto-mapped) ───────────────────────
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-        case SDL_EVENT_GAMEPAD_BUTTON_UP: {
-          int const slot = controller_slot_of_instance(event.gbutton.which);
-          if (slot < 0) break;
-          bool const pressed = (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
-          switch (event.gbutton.button) {
-            case SDL_GAMEPAD_BUTTON_SOUTH:  // A -> Fire 1
-              controller_apply_bit(slot, vjoy::VJOY_FIRE1, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_EAST:  // B -> Fire 2
-              controller_apply_bit(slot, vjoy::VJOY_FIRE2, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_DPAD_UP:
-              controller_apply_bit(slot, vjoy::VJOY_UP, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
-              controller_apply_bit(slot, vjoy::VJOY_DOWN, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
-              controller_apply_bit(slot, vjoy::VJOY_LEFT, pressed);
-              break;
-            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
-              controller_apply_bit(slot, vjoy::VJOY_RIGHT, pressed);
-              break;
-            default:
-              break;
-          }
-        } break;
-
-        case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
-          int const slot = controller_slot_of_instance(event.gaxis.which);
-          if (slot < 0) break;
-          Sint16 const v = event.gaxis.value;
-          // Left stick past the threshold -> directions (opposite bit released
-          // when centered — idempotent, no per-axis state needed).
-          if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
-            controller_apply_bit(slot, vjoy::VJOY_LEFT,
-                                 v < -JOYSTICK_AXIS_THRESHOLD);
-            controller_apply_bit(slot, vjoy::VJOY_RIGHT,
-                                 v > JOYSTICK_AXIS_THRESHOLD);
-          } else if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
-            controller_apply_bit(slot, vjoy::VJOY_UP,
-                                 v < -JOYSTICK_AXIS_THRESHOLD);
-            controller_apply_bit(slot, vjoy::VJOY_DOWN,
-                                 v > JOYSTICK_AXIS_THRESHOLD);
-          }
-        } break;
-
-        // ── Raw joystick fallback (non-gamepad devices only) ─────────────
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
         case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
-        case SDL_EVENT_JOYSTICK_BUTTON_UP: {
-          int const slot = controller_slot_of_instance(event.jbutton.which);
-          if (slot < 0 || joysticks[slot] == nullptr) break;  // gamepad-managed
-          bool const pressed = (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN);
-          if (pressed && event.jbutton.button == CPC.joystick_menu_button) {
-            showGui();
-          } else if (pressed &&
-                     event.jbutton.button == CPC.joystick_vkeyboard_button) {
-            showVKeyboard();
-          } else if (event.jbutton.button == 0) {
-            controller_apply_bit(slot, vjoy::VJOY_FIRE1, pressed);
-          } else if (event.jbutton.button == 1) {
-            controller_apply_bit(slot, vjoy::VJOY_FIRE2, pressed);
-          }
-        } break;
-
-        case SDL_EVENT_JOYSTICK_AXIS_MOTION: {
-          int const slot = controller_slot_of_instance(event.jaxis.which);
-          if (slot < 0 || joysticks[slot] == nullptr) break;  // gamepad-managed
-          Sint16 const v = event.jaxis.value;
-          if (event.jaxis.axis == 0) {  // X
-            controller_apply_bit(slot, vjoy::VJOY_LEFT,
-                                 v < -JOYSTICK_AXIS_THRESHOLD);
-            controller_apply_bit(slot, vjoy::VJOY_RIGHT,
-                                 v > JOYSTICK_AXIS_THRESHOLD);
-          } else if (event.jaxis.axis == 1) {  // Y
-            controller_apply_bit(slot, vjoy::VJOY_UP,
-                                 v < -JOYSTICK_AXIS_THRESHOLD);
-            controller_apply_bit(slot, vjoy::VJOY_DOWN,
-                                 v > JOYSTICK_AXIS_THRESHOLD);
-          }
-        } break;
+        case SDL_EVENT_JOYSTICK_BUTTON_UP:
+        case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+          koncpc_handle_controller_event(event);
+          break;
 
         case SDL_EVENT_MOUSE_MOTION: {
           {
@@ -5077,55 +6404,12 @@ int koncpc_main(int argc, char** argv) {
         //       the right thing to do here is to restore focus but keep
         //       paused... implementing this require keeping track of pause
         //       source, which will be a pain.
-        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
-          // The desktop scale changed (Settings → Display → Scale, or the
-          // window moved to a display with a different setting).  Rescale the
-          // ImGui chrome to match, so it keeps its physical size.
-          if (!mainSDLWindow ||
-              event.window.windowID != SDL_GetWindowID(mainSDLWindow)) {
-            break;
-          }
-          float const density = SDL_GetWindowPixelDensity(mainSDLWindow);
-          float const display_scale = SDL_GetWindowDisplayScale(mainSDLWindow);
-          if (!(density > 0.0F) || !(display_scale > 0.0F)) break;
-          // SDL_GetWindowDisplayScale is pixel density * content scale, so
-          // dividing recovers the content scale — the part expressed in window
-          // coordinates.  On macOS the Retina factor sits in the density,
-          // making this 1.0 there.
-          float const content_scale = display_scale / density;
-
-          // Hold the window at its current size across the resize the new
-          // chrome heights would trigger.  At a fixed scr_scale the CPC image
-          // stays pixel-exact: compute_scale() crops and centres it.  Fit mode
-          // cannot derive a fixed size, so remember chrome+window and grow by
-          // the chrome delta after the bars settle instead of holding.
-          if (CPC.scr_scale == 0) {
-            video_begin_fit_chrome_preserve();
-          } else {
-            video_hold_window_size(750);
-          }
-          ui_host().set_display_scale(content_scale);
-          LOG_INFO("Display scale changed — content scale now "
-                   << content_scale << " (display " << display_scale
-                   << ", pixel density " << density << ")");
-          break;
-        }
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
         case SDL_EVENT_WINDOW_MOVED:
-          // A move — often an OS window-management nudge rather than the user —
-          // may push the main window fully off every display. Rescue it, but
-          // with min_visible=1 so an intentional partial drag is never fought
-          // (only a truly-lost, zero-overlap window is pulled back). Our own
-          // SDL_SetWindowPosition re-fires MOVED once; the next pass sees the
-          // window on-screen and no-ops, so this cannot loop.
-          if (mainSDLWindow &&
-              event.window.windowID == SDL_GetWindowID(mainSDLWindow)) {
-            koncpc_rescue_window_onscreen(mainSDLWindow, 1);
-          }
+          koncpc_handle_window_geometry_event(event);
           break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
-          if (CPC.auto_pause) {
-            cpc_resume();
-          }
+          cpc_auto_pause(CpcAutoPauseSignal::Returned);
           // In docked mode, refocus CPC Screen so keyboard routes to emulator
           // Only on app focus gain — not mouse enter, which fires during
           // normal UI interaction and would steal focus from popups/menus.
@@ -5134,20 +6418,16 @@ int koncpc_main(int argc, char** argv) {
           }
           break;
         case SDL_EVENT_WINDOW_MOUSE_ENTER:
-          if (CPC.auto_pause) {
-            cpc_resume();
-          }
+          cpc_auto_pause(CpcAutoPauseSignal::Returned);
           break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
         case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         case SDL_EVENT_WINDOW_MINIMIZED:
-          if (CPC.auto_pause) {
-            cpc_pause();
-          }
+          cpc_auto_pause(CpcAutoPauseSignal::Left);
           break;
 
         case SDL_EVENT_QUIT:
-          cleanExit(g_z80_requested_exit_code.load(std::memory_order_relaxed));
+          koncpc_quit_from_sdl_event();
       }
     }
     // ---- Non-headless: Z80 thread (z80_thread_main) handles emulation ----
@@ -5159,500 +6439,21 @@ int koncpc_main(int argc, char** argv) {
       // loop body (the deferred video-reinit check below).
       if (render_one_frame()) continue;
     }
-
-    // ---- Headless: original single-threaded emulation (unchanged) ----
-    if (g_headless && !CPC.paused) {  // run the emulation
-      uint64_t const perfNow = SDL_GetPerformanceCounter();
-
-      if (perfNow >= perfTicksTargetFPS) {  // update FPS counter every second
-        dwFPS = dwFrameCount;
-        dwFrameCount = 0;
-        perfTicksTargetFPS = perfNow + perfFreq;  // next sample in 1 second
-
-        // Publish frame timing stats (use double to avoid integer division
-        // precision loss)
-        if (frameTimeSamples > 0) {
-          double const ticksToUs = 1000000.0 / static_cast<double>(perfFreq);
-          imgui_state.frame_time_avg_us =
-              static_cast<float>(static_cast<double>(frameTimeAccum) /
-                                 frameTimeSamples * ticksToUs);
-          imgui_state.frame_time_min_us =
-              static_cast<float>(static_cast<double>(frameTimeMin) * ticksToUs);
-          imgui_state.frame_time_max_us =
-              static_cast<float>(static_cast<double>(frameTimeMax) * ticksToUs);
-          imgui_state.display_time_avg_us =
-              static_cast<float>(static_cast<double>(displayTimeAccum.load(
-                                     std::memory_order_relaxed)) /
-                                 frameTimeSamples * ticksToUs);
-          imgui_state.sleep_time_avg_us =
-              static_cast<float>(static_cast<double>(sleepTimeAccum) /
-                                 frameTimeSamples * ticksToUs);
-          imgui_state.z80_time_avg_us = static_cast<float>(
-              static_cast<double>(z80TimeAccum) / frameTimeSamples * ticksToUs);
-        }
-        frameTimeAccum = 0;
-        frameTimeMin = UINT64_MAX;
-        frameTimeMax = 0;
-        displayTimeAccum.store(0, std::memory_order_relaxed);
-        sleepTimeAccum = 0;
-        z80TimeAccum = 0;
-        frameTimeSamples = 0;
-
-        // Publish audio diagnostics
-        imgui_state.audio_underruns = audio_underrun_count;
-        imgui_state.audio_near_underruns = audio_near_underrun_count;
-        imgui_state.audio_pushes = audio_push_count;
-        if (audio_push_count == 0) {
-          imgui_state.audio_queue_avg_ms = 0;
-          imgui_state.audio_queue_min_ms = 0;
-          imgui_state.audio_push_interval_max_us = 0;
-        } else if (audio_push_count > 0) {
-          // Convert queue depth from bytes to milliseconds
-          double const avg_bytes = audio_queue_sum_bytes / audio_push_count;
-          int frame_size = CPC.snd_stereo ? 4 : 2;  // 16-bit stereo=4, mono=2
-          if (CPC.snd_bits == 0) frame_size /= 2;   // 8-bit halves it
-          int const sample_rate = freq_table[CPC.snd_playback_rate];
-          double const bytes_per_ms = sample_rate * frame_size / 1000.0;
-          imgui_state.audio_queue_avg_ms =
-              static_cast<float>(avg_bytes / bytes_per_ms);
-          imgui_state.audio_queue_min_ms =
-              static_cast<float>(audio_queue_min_bytes / bytes_per_ms);
-          imgui_state.audio_push_interval_max_us =
-              static_cast<float>(static_cast<double>(audio_push_interval_max) *
-                                 1000000.0 / perfFreq);
-        }
-        audio_underrun_count = 0;
-        audio_near_underrun_count = 0;
-        audio_push_count = 0;
-        audio_queue_sum_bytes = 0;
-        audio_queue_min_bytes = INT_MAX;
-        audio_push_interval_max = 0;
-      }
-
-      static constexpr int MAX_CONSECUTIVE_SKIPS = 5;
-      static int consecutive_skips = 0;
-      if (CPC.limit_speed && iExitCondition == EC_CYCLE_COUNT) {
-        // Absolute deadline: sleep until perfTicksTarget, then advance by one
-        // frame. Multiple EC_CYCLE_COUNTs may fire per frame (audio-driven
-        // cycle boundaries); only the first one sleeps — subsequent ones see
-        // the deadline already passed.
-        uint64_t const sleepStart = SDL_GetPerformanceCounter();
-        if (sleepStart < perfTicksTarget) {
-          uint64_t const remaining_ticks = perfTicksTarget - sleepStart;
-          uint64_t const remaining_ms = (remaining_ticks * 1000) / perfFreq;
-          if (remaining_ms > 2) {
-            SDL_Delay(static_cast<Uint32>(remaining_ms - 2));
-          }
-          while (SDL_GetPerformanceCounter() < perfTicksTarget) {
-            SDL_Delay(0);
-          }
-        }
-        sleepTimeAccum += SDL_GetPerformanceCounter() - sleepStart;
-        perfTicksTarget += perfTicksOffset;
-        // Catch-up: if more than 3 frames behind, reset the deadline.
-        uint64_t const now = SDL_GetPerformanceCounter();
-        if (!CPC.frameskip && perfTicksTarget + (3 * perfTicksOffset) < now) {
-          perfTicksTarget = now + perfTicksOffset;
-        }
-      } else if (iExitCondition != EC_CYCLE_COUNT) {
-        // Speed limiter not active and not a mid-frame audio slice.
-        CPC.skip_rendering = false;
-        consecutive_skips = 0;
-      }
-
-      // Frameskip decision: only on frame boundaries to avoid mid-frame
-      // toggles.
-      if (iExitCondition == EC_FRAME_COMPLETE && CPC.limit_speed) {
-        uint64_t const now = SDL_GetPerformanceCounter();
-        if (CPC.frameskip && now > perfTicksTarget) {
-          if (consecutive_skips < MAX_CONSECUTIVE_SKIPS) {
-            CPC.skip_rendering = true;
-            consecutive_skips++;
-          } else {
-            CPC.skip_rendering = false;
-            consecutive_skips = 0;
-            perfTicksTarget = now + perfTicksOffset;
-          }
-        } else {
-          CPC.skip_rendering = false;
-          consecutive_skips = 0;
-        }
-      } else if (iExitCondition == EC_FRAME_COMPLETE && !CPC.limit_speed) {
-        CPC.skip_rendering = false;
-        consecutive_skips = 0;
-      }
-
-      dword const dwOffset =
-          CPC.scr_pos - CPC.scr_base;  // offset in current surface row
-      if (VDU.scrln > 0) {
-        CPC.scr_base =
-            static_cast<byte*>(back_surface->pixels) +
-            (VDU.scrln * CPC.scr_line_offs);  // determine current position
-      } else {
-        CPC.scr_base =
-            static_cast<byte*>(back_surface->pixels);  // reset to surface start
-      }
-      CPC.scr_pos =
-          CPC.scr_base + dwOffset;  // update current rendering position
-
-      // Headless runs single-threaded, but the firmware still scans the live
-      // matrix — refresh it from pending each frame (uncontended here).
-      publish_keyboard_snapshot();
-
-      {
-        uint64_t const z80Start = SDL_GetPerformanceCounter();
-        if (subcycle_bridge_active()) {
-          // Headless flavour of the threaded loop's bridge branch
-          // (beads-iymn: this loop used to call z80_execute unconditionally,
-          // silently running the LEGACY core under engine=1). Differences
-          // from the threaded branch: the bridge's own 50 Hz pacer stays OFF
-          // (this loop's pacing keys on EC_FRAME_COMPLETE — one pacer only),
-          // and the audio gate reads CPC.paused (single-threaded).
-          subcycle_bridge_sync_probe();
-          uint8_t rows[16];
-          for (int i = 0; i < 16; i++)
-            rows[i] = keyboard_matrix_live[i].load(std::memory_order_relaxed);
-          if (tape_line_in_active())
-            tape_line_in_pump(*subcycle_bridge_machine());
-          static uint64_t s_last_blit_hl = 0;
-          const uint64_t blit_now = SDL_GetPerformanceCounter();
-          const bool blit_due =
-              CPC.limit_speed != 0 ||
-              blit_now - s_last_blit_hl >= SDL_GetPerformanceFrequency() / 60;
-          if (blit_due) s_last_blit_hl = blit_now;
-          const std::vector<int16_t>& frame_audio = subcycle_bridge_frame(
-              rows, blit_due ? back_surface : nullptr, false);
-          if (!frame_audio.empty() && CPC.snd_enabled && !CPC.paused) {
-            audio_push_buffer(
-                reinterpret_cast<const byte*>(frame_audio.data()),
-                static_cast<int>(frame_audio.size() * sizeof(int16_t)));
-          }
-          if (tape_line_out_active())
-            tape_line_out_pump(*subcycle_bridge_machine());
-          // Real-scan gate, same as the threaded branch: autotype must wait
-          // for the firmware's first matrix read (boot!) or it types into
-          // the void — the CI e2e dsk hang.
-          g_engine1_scanned_rows = subcycle_bridge_scanned_key_rows();
-          if (g_engine1_scanned_rows != 0) g_keyboard_scanned = true;
-          iExitCondition =
-              subcycle_bridge_debug_sync() ? EC_BREAKPOINT : EC_FRAME_COMPLETE;
-        } else {
-          SDL_Delay(1);  // no engine without the board (start failure is fatal)
-          iExitCondition = EC_FRAME_COMPLETE;
-        }
-        z80TimeAccum += SDL_GetPerformanceCounter() - z80Start;
-      }
-
-      // Sample tape level into waveform ring buffer (sub-frame rate)
-      if (CPC.tape_motor && CPC.tape_play_button) {
-        imgui_state.tape_wave_buf[imgui_state.tape_wave_head] = bTapeLevel;
-        imgui_state.tape_wave_head =
-            (imgui_state.tape_wave_head + 1) % ImGuiUIState::TAPE_WAVE_SAMPLES;
-      }
-
-      // Audio push: PSG finished filling the back buffer — push it to SDL.
-      if (iExitCondition == EC_SOUND_BUFFER) {
-        if (!CPC.paused) {
-          audio_push_buffer(pbSndBuffer.get(),
-                            static_cast<int>(CPC.snd_buffersize));
-        }
-        CPC.snd_bufferptr = pbSndBuffer.get();  // reset write position
-      }
-
-      if (iExitCondition == EC_BREAKPOINT) {
-        if (z80.breakpoint_reached || z80.watchpoint_reached) {
-          g_trace.dump_if_crash();
-          if (g_exit_on_break) {
-            cleanExit(1, false);
-          }
-          // This is a breakpoint from DevTools or symbol file
-          imgui_state.show_devtools = true;
-          if (!subcycle_bridge_active()) cpc_pause();
-          z80.step_in = 0;
-        } else if (z80.step_in >= 2) {
-          // Step In completed (one instruction) or Step Out completed (RET
-          // reached)
-          CPC.paused = true;
-          z80.step_in = 0;
-        } else {
-          // This is an old flavour breakpoint
-          // We have to clear breakpoint to let the z80 emulator move on.
-          z80.break_point = Z80_BREAKPOINT_NONE;
-          z80.trace = 1;  // make sure we'll be here to rearm break point at the
-                          // next z80 instruction.
-
-          // Release an autotype KONCPC_WAITBREAK waiting for this break — or
-          // latch it for a WAITBREAK still queued (early `call 0`).
-          g_waitbreak_latch = true;
-          g_autotype_queue.resume();
-        }
-      } else {
-        if (z80.break_point == Z80_BREAKPOINT_NONE) {
-          LOG_DEBUG("Rearming EC_BREAKPOINT.");
-          z80.break_point = 0;  // set break point for next time
-        }
-      }
-
-      if (iExitCondition == EC_FRAME_COMPLETE) {  // emulation finished
-                                                  // rendering a complete frame?
-        dwFrameCountOverall++;
-        dwFrameCount++;
-
-        g_keyboard_manager.update(keyboard_matrix, dwFrameCountOverall);
-
-        // Measure frame-to-frame time (only on actual completed frames)
-        {
-          uint64_t const now = SDL_GetPerformanceCounter();
-          if (lastFrameStart > 0) {
-            uint64_t const elapsed = now - lastFrameStart;
-            frameTimeAccum += elapsed;
-            frameTimeMin = std::min(elapsed, frameTimeMin);
-            frameTimeMax = std::max(elapsed, frameTimeMax);
-            frameTimeSamples++;
-          }
-          lastFrameStart = now;
-        }
-
-        // Check --exit-after condition
-        if (g_exit_mode == EXIT_FRAMES &&
-            dwFrameCountOverall >= g_exit_target) {
-          cleanExit(0, false);
-        }
-        if (g_exit_mode == EXIT_MS &&
-            (SDL_GetTicks() - g_exit_start_ticks) >= g_exit_target) {
-          cleanExit(0, false);
-        }
-
-        // Check IPC VBL events
-        ipc_check_vbl_events();
-
-        // M4 Board activity LED countdown (1 per frame at 50fps)
-        if (g_m4board.activity_frames > 0) g_m4board.activity_frames--;
-
-        // M4 HTTP server — drain deferred actions (reset, pause toggle)
-        if (g_m4_http.is_running()) g_m4_http.drain_pending();
-
-        // IPC mouse input — flush staged deltas/buttons into the devices
-        ipc_drain_input();
-
-#ifdef __APPLE__
-        // Update Dock icon with CPC screen preview (~1fps at 50fps emulation)
-        // back_surface is already sized to CPC_VISIBLE_SCR_WIDTH/HEIGHT * scale
-        if (back_surface && (dwFrameCountOverall % 50) == 0) {
-          koncpc_update_dock_icon_preview(
-              back_surface->pixels, back_surface->w, back_surface->h,
-              back_surface->pitch, 0, 0, back_surface->w, back_surface->h);
-        }
 #endif
 
-        // YM register recording: capture PSG state once per VBL
-        if (g_ym_recorder.is_recording()) {
-          g_ym_recorder.capture_frame(PSG.RegisterAY.Index);
-        }
-
-        // AVI video recording: capture frame once per VBL
-        if (g_avi_recorder.is_recording()) {
-          g_avi_recorder.capture_video_frame(
-              static_cast<const uint8_t*>(back_surface->pixels),
-              back_surface->w, back_surface->h, back_surface->pitch);
-        }
-
-        // Session recording: capture keyboard state per frame
-        if (g_session.state() == SessionState::RECORDING) {
-          // Record changed keyboard matrix bytes as key events
-          static uint8_t prev_matrix[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                                            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                                            0xFF, 0xFF, 0xFF, 0xFF};
-          for (int row = 0; row < 16; row++) {
-            byte const cur =
-                keyboard_matrix[row].load(std::memory_order_relaxed);
-            if (cur != prev_matrix[row]) {
-              // Encode as row in high byte, value in low byte
-              uint16_t const data = static_cast<uint16_t>((row << 8) | cur);
-              g_session.record_event(SessionEventType::KEY_DOWN, data);
-              prev_matrix[row] = cur;
-            }
-          }
-          g_session.record_frame_sync();
-        }
-
-        // Session playback: replay events for this frame
-        if (g_session.state() == SessionState::PLAYING) {
-          SessionEvent evt;
-          while (g_session.next_event(evt)) {
-            if (evt.type == SessionEventType::KEY_DOWN) {
-              int const row = (evt.data >> 8) & 0x0F;
-              keyboard_matrix[row].store(static_cast<byte>(evt.data & 0xFF),
-                                         std::memory_order_relaxed);
-            }
-          }
-          if (!g_session.advance_frame()) {
-            // Recording finished, session goes back to IDLE
-          }
-        }
-
-        // Auto-type: drain queue synchronized with keyboard scans.
-        // Only inject key changes after the firmware has read the matrix,
-        // so keys aren't changed mid-scan. Fallback after 10 frames for
-        // programs that don't scan the keyboard (e.g. during loading).
-        if (g_autotype_queue.is_active()) {
-          bool do_tick = false;
-          if (g_keyboard_scanned) {
-            g_keyboard_scanned = false;
-            g_keyboard_scan_timeout = 0;
-            do_tick = true;
-          } else if (++g_keyboard_scan_timeout >= kAutotypeScanTimeoutFrames) {
-            g_keyboard_scan_timeout = 0;
-            do_tick = true;
-          }
-          if (do_tick) {
-            g_autotype_queue.tick(
-                [](uint16_t cpc_key, bool pressed) {
-                  // Same latch scoping as the threaded loop: only a break
-                  // after the last key PRESS can satisfy a WAITBREAK
-                  // (releases don't clear — the break can land mid-keystroke).
-                  if (pressed) g_waitbreak_latch = false;
-                  CPCScancode const scancode =
-                      CPC.InputMapper->CPCscancodeFromCPCkey(
-                          static_cast<CPC_KEYS>(cpc_key));
-                  // Direct matrix manipulation (same as ipc_apply_keypress)
-                  if (static_cast<byte>(scancode) == 0xff) return;
-                  if (pressed) {
-                    keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_and(
-                        ~bit_values[static_cast<byte>(scancode) & 7],
-                        std::memory_order_relaxed);
-                    if (scancode & MOD_CPC_SHIFT) {
-                      keyboard_matrix[0x25 >> 4].fetch_and(
-                          ~bit_values[0x25 & 7], std::memory_order_relaxed);
-                    } else if (static_cast<byte>(scancode) != 0x25) {
-                      keyboard_matrix[0x25 >> 4].fetch_or(
-                          bit_values[0x25 & 7], std::memory_order_relaxed);
-                    }
-                    if (scancode & MOD_CPC_CTRL) {
-                      keyboard_matrix[0x27 >> 4].fetch_and(
-                          ~bit_values[0x27 & 7], std::memory_order_relaxed);
-                    } else if (static_cast<byte>(scancode) != 0x27) {
-                      keyboard_matrix[0x27 >> 4].fetch_or(
-                          bit_values[0x27 & 7], std::memory_order_relaxed);
-                    }
-                  } else {
-                    keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_or(
-                        bit_values[static_cast<byte>(scancode) & 7],
-                        std::memory_order_relaxed);
-                    keyboard_matrix[0x25 >> 4].fetch_or(
-                        bit_values[0x25 & 7], std::memory_order_relaxed);
-                    keyboard_matrix[0x27 >> 4].fetch_or(
-                        bit_values[0x27 & 7], std::memory_order_relaxed);
-                  }
-                },
-                [](uint16_t cmd) -> bool {
-                  koncpc_menu_action(static_cast<int>(cmd));
-                  // Same early-break latch consumption as the threaded loop.
-                  if (cmd == KONCPC_WAITBREAK && g_waitbreak_latch) {
-                    g_waitbreak_latch = false;
-                    return false;
-                  }
-                  return cmd == KONCPC_WAITBREAK;
-                });
-          }
-        }
-
-        // Telnet console: drain input into autotype queue
-        g_telnet.drain_input();
-
-        // Handle IPC "step frame" — decrement remaining, pause when done
-        if (g_ipc->frame_step_active.load()) {
-          int const remaining = g_ipc->frame_step_remaining.fetch_sub(1) - 1;
-          if (remaining <= 0) {
-            cpc_pause();
-            g_ipc->notify_frame_step_done();
-          }
-        }
-
-        if (!g_headless) {
-          if (SDL_GetTicks() < osd_timing) {
-            print(static_cast<byte*>(back_surface->pixels) + CPC.scr_line_offs,
-                  osd_message.c_str(), true);
-          }
-          std::string fpsText;
-          if (CPC.scr_fps) {
-            char chStr[15];
-            snprintf(chStr, sizeof(chStr), "%3dFPS %3d%%",
-                     static_cast<int>(dwFPS),
-                     static_cast<int>(dwFPS) * 100 /
-                         static_cast<int>(1000.0 / FRAME_PERIOD_MS));
-            fpsText = chStr;
-          }
-          imgui_state.topbar_fps = fpsText;
-          if (subcycle_bridge_active()) {
-            subcycle_bridge_disk_leds(imgui_state.drive_a_led,
-                                      imgui_state.drive_b_led);
-          } else {
-            imgui_state.drive_a_led = FDC.led && (FDC.command[1] & 1) == 0;
-            imgui_state.drive_b_led = FDC.led && (FDC.command[1] & 1) == 1;
-          }
-        }
-        if (!g_headless) {
-          if (!CPC.skip_rendering) {
-            uint64_t const displayStart = SDL_GetPerformanceCounter();
-
-            video_display();  // phase A: texture upload + ImGui render (~3ms)
-
-            // Push any partial audio buffer accumulated since the last
-            // EC_SOUND_BUFFER. This tops up the audio queue before the
-            // expensive phase B stall (floating viewports + GL context
-            // switches, 0-60ms).
-            {
-              int const partial =
-                  static_cast<int>(CPC.snd_bufferptr - pbSndBuffer.get());
-              if (!CPC.paused && partial > 0) {
-                audio_push_buffer(pbSndBuffer.get(), partial);
-                CPC.snd_bufferptr = pbSndBuffer.get();
-              }
-            }
-
-            video_display_b();  // phase B: floating viewports + window swap
-
-            uint64_t const displayEnd = SDL_GetPerformanceCounter();
-            displayTimeAccum.fetch_add(displayEnd - displayStart,
-                                       std::memory_order_relaxed);
-
-            // Check audio queue after display (GL viewport stalls drain it)
-            // Sample audio queue depth after display — catches GL stalls.
-            // Only updates min (underrun counting is done in audio_push_buffer
-            // to avoid double-counting).
-            if (audio_stream && CPC.snd_ready) {
-              int queued = SDL_GetAudioStreamQueued(audio_stream);
-              queued = std::max(queued, 0);
-              audio_queue_min_bytes = std::min(queued, audio_queue_min_bytes);
-              if (queued < static_cast<int>(CPC.snd_buffersize) / 2 &&
-                  audio_push_count > 0) {
-                [[maybe_unused]] double const display_ms =
-                    static_cast<double>(displayEnd - displayStart) * 1000.0 /
-                    perfFreq;
-                LOG_DEBUG("Audio low queue after display: "
-                          << queued << "B, display took " << display_ms
-                          << "ms");
-              }
-            }
-          }
-          video_take_pending_window_screenshot();
-        }
-
-        if (g_take_screenshot) {
-          dumpScreen();
-          g_take_screenshot = false;
-        }
-      }
-    } else if (g_headless) {  // Headless paused: sleep (non-headless handled
-                              // above)
-      // Drain HTTP deferred actions even while paused (otherwise resume won't
-      // work)
+    // ---- Headless: the main thread runs the emulation itself ----
+    if (g_headless) {
+      // Main-thread-only housekeeping, done by render_one_frame() in GUI
+      // mode. It runs while paused too, or an HTTP resume would never land.
       if (g_m4_http.is_running()) g_m4_http.drain_pending();
       ipc_drain_input();
-      std::this_thread::sleep_for(std::chrono::milliseconds(POLL_INTERVAL_MS));
+      if (!emu_headless_turn()) {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(POLL_INTERVAL_MS));
+      }
     }
 
+#ifdef KONCPC_SDL
     // Fullscreen transitions destroy/recreate video resources, so an Options
     // checkbox cannot perform one from inside the active ImGui frame.
     if (imgui_state.fullscreen_request != -1) {
@@ -5685,38 +6486,45 @@ int koncpc_main(int argc, char** argv) {
         // Z80 runs is a use-after-free → segfault on renderer switch. Hold a
         // pause lease so concurrent Resume cannot restart mid-reinit.
         CpcPauseLease lease;
-        bool const z80_was_paused = lease.was_paused();
-        audio_pause();
-        // Free cached save-state thumbnail textures while the OLD render device
-        // is still alive — video_shutdown() destroys it, leaving stale GPU
-        // handles that would be used/freed against a dead device on next use.
-        imgui_invalidate_slot_thumbs();
-        SDL_Delay(20);
-        video_shutdown();
-        if (video_init()) {
-          fprintf(stderr,
-                  "video_init() failed after plugin change. Aborting.\n");
-          cleanExit(-1);
-        }
-        // Only restore window geometry if the output size didn't change
-        // (i.e. only the plugin changed, not scale/fullscreen)
-        bool const size_changed =
-            (CPC.scr_scale != imgui_state.old_cpc_settings.scr_scale) ||
-            (CPC.scr_window != imgui_state.old_cpc_settings.scr_window);
-        if (saved_w > 0 && mainSDLWindow && !size_changed) {
-          SDL_SetWindowSize(mainSDLWindow, saved_w, saved_h);
-          SDL_SetWindowPosition(mainSDLWindow, saved_x, saved_y);
-        }
+        if (!lease.idle()) {
+          // Fail closed: video_shutdown() frees buffers the stuck frame
+          // writes.
+          lease.restore_run_state();
+          set_osd_message("Video switch skipped: Z80 thread is not responding",
+                          3000);
+        } else {
+          audio_pause();
+          // Free cached save-state thumbnail textures while the OLD render
+          // device is still alive — video_shutdown() destroys it, leaving stale
+          // GPU handles that would be used/freed against a dead device on next
+          // use.
+          ui_host().release_video_textures();
+          host_delay_ms(20);
+          video_shutdown();
+          if (video_init()) {
+            fprintf(stderr,
+                    "video_init() failed after plugin change. Aborting.\n");
+            cleanExit(-1);
+          }
+          // Only restore window geometry if the output size didn't change
+          // (i.e. only the plugin changed, not scale/fullscreen)
+          bool const size_changed =
+              (CPC.scr_scale != imgui_state.old_cpc_settings.scr_scale) ||
+              (CPC.scr_window != imgui_state.old_cpc_settings.scr_window);
+          if (saved_w > 0 && mainSDLWindow && !size_changed) {
+            SDL_SetWindowSize(mainSDLWindow, saved_w, saved_h);
+            SDL_SetWindowPosition(mainSDLWindow, saved_x, saved_y);
+          }
 #ifdef __APPLE__
-        koncpc_setup_macos_menu();
+          koncpc_setup_macos_menu();
 #endif
-        audio_resume();
-        if (!z80_was_paused) {
-          lease.release();
-          cpc_resume();
+          audio_resume();
+          lease.restore_run_state();
         }
       }
     }
+
+#endif  // KONCPC_SDL: fullscreen and video-plugin switches
 
     // Handle IPC "repaint" — re-render frame from RAM without Z80 advancement
     // Checked every loop (paused or unpaused)
@@ -5731,9 +6539,10 @@ int koncpc_main(int argc, char** argv) {
       subcycle_bridge_repaint(back_surface);
 
       if (!shot_path.empty()) {
-        if (SDL_SavePNG(back_surface, shot_path)) {
+        std::string error;
+        if (!host_surface_save_png(back_surface, shot_path, error)) {
           std::scoped_lock const lock(g_repaint_mutex);
-          g_repaint_error = "SDL_SavePNG failed for " + shot_path;
+          g_repaint_error = "PNG write failed for " + shot_path + ": " + error;
         } else {
           LOG_INFO("Repaint screenshot saved to " + shot_path);
         }
@@ -5746,6 +6555,7 @@ int koncpc_main(int argc, char** argv) {
     }
   }
 
+  kcpc_host_stop();
   g_m4_http.stop();
   g_telnet.stop();
   g_ipc->stop();

@@ -10,6 +10,8 @@
 
 #include <string>
 
+#include "subcycle_bridge.h"
+
 namespace {
 
 StartupManifest sample() {
@@ -20,6 +22,7 @@ StartupManifest sample() {
   m.headless = false;
   m.ipc_port = 6545;
   m.telnet_port = 6546;
+  m.binary_port = 6547;
   m.m4_http_port = 8080;
   m.m4_bind_ip = "127.0.0.1";
   m.model = 2;
@@ -39,13 +42,37 @@ TEST(StartupManifest, IsFramedAsOneYamlDocument) {
   // A consumer slices the manifest out of interleaved log output using these.
   EXPECT_EQ(y.rfind("--- # koncepcja", 0), 0u) << "must start with the marker";
   EXPECT_TRUE(contains(y, "\n...\n")) << "must close the YAML document";
-  EXPECT_TRUE(contains(y, "manifest_version: 1"));
+  // 2: machine.run_tier changed meaning (effective tier -> policy) and
+  // effective_tier was added (beads-tt7v). A consumer keyed on run_tier must
+  // be able to tell which reading it has.
+  // 3: ports.binary was added (the KCPC binary server, beads-3o1.1).
+  // 4: connect was added (a --connect frontend, beads-3sp.3).
+  EXPECT_TRUE(contains(y, "manifest_version: 4"));
+}
+
+TEST(StartupManifest, AnEmulatorConnectsToNothingAndHasAMachine) {
+  std::string const y = startup_manifest_yaml(sample());
+  EXPECT_TRUE(contains(y, "\nconnect: null\n"));
+  EXPECT_TRUE(contains(y, "\nmachine:\n  model: "));
+}
+
+// A --connect frontend names the core's port and has no machine to describe:
+// `machine: null`, not the model of a config it never built.
+TEST(StartupManifest, AConnectFrontendNamesTheCoreAndHasNoMachine) {
+  StartupManifest m = sample();
+  m.connect_port = 6547;
+  m.has_machine = false;
+  std::string const y = startup_manifest_yaml(m);
+  EXPECT_TRUE(contains(y, "\nconnect: 6547\n"));
+  EXPECT_TRUE(contains(y, "\nmachine: null\n"));
+  EXPECT_FALSE(contains(y, "model:"));
 }
 
 TEST(StartupManifest, ReportsActualPorts) {
   std::string const y = startup_manifest_yaml(sample());
   EXPECT_TRUE(contains(y, "ipc: 6545"));
   EXPECT_TRUE(contains(y, "telnet: 6546"));
+  EXPECT_TRUE(contains(y, "binary: 6547"));
   EXPECT_TRUE(contains(y, "m4_http: 8080"));
 }
 
@@ -55,11 +82,13 @@ TEST(StartupManifest, AbsentServersAreNullNotZero) {
   StartupManifest m = sample();
   m.ipc_port = 0;
   m.telnet_port = -1;
+  m.binary_port = 0;  // [ipc] binary_port_enabled=0
   m.m4_http_port = 0;
 
   std::string const y = startup_manifest_yaml(m);
   EXPECT_TRUE(contains(y, "ipc: null"));
   EXPECT_TRUE(contains(y, "telnet: null"));
+  EXPECT_TRUE(contains(y, "binary: null"));
   EXPECT_TRUE(contains(y, "m4_http: null"));
   EXPECT_FALSE(contains(y, ": 0\n")) << "no port should be emitted as 0";
 }
@@ -145,4 +174,32 @@ TEST(StartupManifest, ReportsRunTier) {
   EXPECT_TRUE(contains(startup_manifest_yaml(m), "run_tier: 'fast'"));
   m.run_tier.clear();
   EXPECT_TRUE(contains(startup_manifest_yaml(m), "run_tier: null"));
+}
+
+// run_tier names the [system] POLICY key, so it must carry the policy; the
+// tier the machine resolved to is a different reading with its own key. The
+// manifest used to put the effective tier under run_tier: configured wake,
+// reported 'faithful' (beads-tt7v). Same pair as IPC `tier`.
+TEST(StartupManifest, ReportsPolicyAndEffectiveTierSeparately) {
+  StartupManifest m = sample();
+  m.run_tier = "auto";
+  m.effective_tier = "wake";
+  std::string const y = startup_manifest_yaml(m);
+  EXPECT_TRUE(contains(y, "  run_tier: 'auto'\n"));
+  EXPECT_TRUE(contains(y, "  effective_tier: 'wake'\n"));
+  m.effective_tier.clear();
+  EXPECT_TRUE(contains(startup_manifest_yaml(m), "effective_tier: null"));
+}
+
+TEST(StartupManifest, PolicyNamesMatchTheConfigAndIpcSpelling) {
+  EXPECT_STREQ("auto",
+               subcycle_bridge_tier_policy_name(BridgeTierPolicy::Auto));
+  EXPECT_STREQ("fast",
+               subcycle_bridge_tier_policy_name(BridgeTierPolicy::Fast));
+  EXPECT_STREQ("wake",
+               subcycle_bridge_tier_policy_name(BridgeTierPolicy::Wake));
+  EXPECT_STREQ("soldered",
+               subcycle_bridge_tier_policy_name(BridgeTierPolicy::Soldered));
+  EXPECT_STREQ("faithful",
+               subcycle_bridge_tier_policy_name(BridgeTierPolicy::Faithful));
 }

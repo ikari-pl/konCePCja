@@ -3,6 +3,7 @@
 #include "plotter_view.h"
 
 #include <cstring>
+#include <string>
 
 #include "hw/plotter_hp7470a.h"
 #include "subcycle/machine.h"
@@ -69,8 +70,9 @@ const std::vector<PlotSegment>& device_segments(const Device* dev) {
 
 }  // namespace
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
+// external API consumed by other translation units/tests; internal linkage
+// would break the link.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
 const std::vector<PlotSegment>& plotter_view_segments() {
   if (const Device* dev = live_device()) return device_segments(dev);
   return g_plotter.segments();
@@ -103,11 +105,11 @@ void plotter_view_clear() {
   g_plotter.clear();
 }
 
-bool plotter_view_export_svg(const std::string& path) {
+bool plotter_view_export_svg(const std::string& path, PlotExportError& err) {
   if (const Device* dev = live_device()) {
     // The Device carries no character-size state host-side; labels export at
     // the power-on default height (0.269 cm), matching a fresh HpglPlotter.
-    return plotter_export_svg_segments(device_segments(dev), 0.269f, path);
+    return plotter_export_svg_segments(device_segments(dev), 0.269f, path, err);
   }
-  return g_plotter.export_svg(path);
+  return g_plotter.export_svg(path, err);
 }

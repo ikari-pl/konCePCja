@@ -2,16 +2,18 @@
 
 #include "probe.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 
 #include "buses.h"
+#include "state_load.h"
 
 namespace {
 
-constexpr int kMaxExec = 32;
-constexpr int kMaxWatch = 16;
-constexpr int kMaxIo = 8;
+constexpr int kMaxExec = PROBE_MAX_EXEC;
+constexpr int kMaxWatch = PROBE_MAX_WATCH;
+constexpr int kMaxIo = PROBE_MAX_IO;
 
 struct WatchEntry {
   uint16_t addr;
@@ -143,11 +145,16 @@ void probe_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   }
 }
 
+// Clears the latch. Not `p->hit = ProbeHit{}`: ProbeHit has interior padding,
+// the save blob is the whole struct, and an aggregate temporary's padding is
+// indeterminate (MSVC copies it in; see psg_reset). PROBE_HIT_NONE is 0.
+void clear_hit(probe_state* p) { std::memset(&p->hit, 0, sizeof(p->hit)); }
+
 // A CPC reset does not reconfigure the bench: comparators stay, the latch
 // clears (the run the hit belonged to is gone).
 void probe_reset(void* self) {
   probe_state* p = self_of(self);
-  p->hit = ProbeHit{};
+  clear_hit(p);
   p->prev_fetch = p->prev_mrd = p->prev_mwr = p->prev_iord = p->prev_iowr = 0;
 }
 
@@ -167,6 +174,16 @@ void probe_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 1) return;
   std::memcpy(self, b + 1, sizeof(probe_state));
+  // The blob can come from a file (the .SNA KCDV chunk): the counts bound
+  // loops over their tables, and a hit latched in the file is not a stop
+  // this session's debugger asked for — drop it.
+  probe_state* p = self_of(self);
+  p->exec_count = std::min<uint8_t>(p->exec_count, kMaxExec);
+  p->watch_count = std::min<uint8_t>(p->watch_count, kMaxWatch);
+  p->io_count = std::min<uint8_t>(p->io_count, kMaxIo);
+  p->tap_count = std::min<uint8_t>(p->tap_count, 4);
+  clear_hit(p);
+  p->tap_hit = 0;
 }
 
 }  // namespace
@@ -176,8 +193,8 @@ extern "C" {
 size_t probe_state_size(void) { return sizeof(probe_state); }
 
 Device probe_init(void* storage) {
-  // NOLINTNEXTLINE(misc-const-correctness): pointer is stored in Device::self
-  // (void*), cannot be const
+  // The pointer is stored in Device::self (void*), so it cannot be const.
+  // NOLINTNEXTLINE(misc-const-correctness)
   probe_state* p = new (storage) probe_state();
   Device dev = {};
   dev.self = p;
@@ -263,9 +280,16 @@ int probe_list_watch(const Device* dev, uint16_t* out, int max) {
 int probe_add_io(const Device* dev, uint16_t value, uint16_t mask,
                  uint8_t on_read, uint8_t on_write) {
   probe_state* p = self_of(dev->self);
-  for (int i = 0; i < p->io_count; ++i)
-    if (p->io[i].value == value && p->io[i].mask == mask) return -1;
-  if (p->io_count >= kMaxIo || (!on_read && !on_write)) return -1;
+  if (!on_read && !on_write) return -1;
+  for (int i = 0; i < p->io_count; ++i) {
+    if (p->io[i].value != value || p->io[i].mask != mask) continue;
+    // Same port and mask added again: merge directions instead of dropping
+    // the second breakpoint (an IN and an OUT break may share a port).
+    p->io[i].on_read |= on_read;
+    p->io[i].on_write |= on_write;
+    return 0;
+  }
+  if (p->io_count >= kMaxIo) return -1;
   p->io[p->io_count++] = IoEntry{value, mask, on_read, on_write};
   return 0;
 }
@@ -313,7 +337,7 @@ int probe_pending(const Device* dev, ProbeHit* out) {
   return 1;
 }
 
-void probe_ack(const Device* dev) { self_of(dev->self)->hit = ProbeHit{}; }
+void probe_ack(const Device* dev) { clear_hit(self_of(dev->self)); }
 
 int probe_armed(const Device* dev) {
   probe_state const* p = self_of(dev->self);

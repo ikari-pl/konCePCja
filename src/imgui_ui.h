@@ -11,6 +11,9 @@
 // headless-safe.  This header re-exports `imgui_state.h` so existing
 // modern-UI callers keep compiling unchanged.
 
+#include <string>
+#include <vector>
+
 #include "imgui.h"
 #include "imgui_state.h"
 
@@ -34,9 +37,31 @@ void imgui_render_ui();
 void dbg_step_walk_await_shutdown();
 bool dbg_step_walk_running();
 void dbg_run_to_address(word target);
+// The debugger step group, shared by the DevTools toolbar, the Disassembly
+// window's menu bar and the F5/F7 shortcuts (see debug_step_controls() in
+// imgui_ui_testable.h for what is enabled when).
+void dbg_step_in();
+void dbg_step_over();
+void dbg_step_out();
+void dbg_run_pause_toggle();
+// Whether the GUI shows the machine as stopped: every Run/Pause toggle and
+// label asks this. It is cpc_announced_stopped() (lock-free), not
+// g_emu_paused, which another actor's pause lease also sets on a running
+// machine: a Pause clicked then was taken for a Run (beads-wwz8).
+bool dbg_machine_stopped();
+// Toast how the last step walk ended (once); a no-op while one is running.
+void dbg_step_walk_poll_outcome();
 int imgui_topbar_height();
 void imgui_open_menu();
 void imgui_close_menu();
+// The F1 pause hub (Transport / Status / Save States). Drawn by
+// imgui_render_ui() while imgui_state.show_menu; exposed for the headless
+// render tests.
+void imgui_render_menu();
+// The hub's Eject A/B/Tape + DevTools row (see imgui_ui_testable.h's
+// hub_media_buttons for the enable logic); exposed for the render tests.
+struct HubMediaButtons;
+void imgui_render_hub_media_row(const HubMediaButtons& media, float width);
 // Free every cached save-state slot thumbnail GPU texture.  Must be called
 // before video_shutdown() (e.g. on a renderer switch) so stale texture handles
 // are never used or freed against a destroyed render device.
@@ -52,10 +77,12 @@ bool imgui_any_keyboard_ui_active();
 void imgui_toast(
     const std::string& message,
     ImGuiUIState::ToastLevel level = ImGuiUIState::ToastLevel::Info);
+// The render thread's half of imgui_toast(), which any thread may call: ages
+// the toasts by `dt` seconds, drops the expired ones and copies the rest into
+// `shown`, oldest first, all under the toasts' lock.
+void imgui_toasts_tick(float dt, std::vector<ImGuiUIState::Toast>& shown);
 
-// MRU (recent files) helper — pushes path to front, deduplicates, caps at
-// MRU_MAX
-void imgui_mru_push(std::vector<std::string>& list, const std::string& path);
+// MRU (recent files): koncpc_mru_push() in ipc_mru.h.
 
 // tape_scan_blocks() moved to tape.h (callable from headless builds).
 
@@ -63,9 +90,15 @@ void imgui_toast_info(const std::string& message);
 void imgui_toast_success(const std::string& message);
 void imgui_toast_error(const std::string& message);
 
+class CpcPauseLease;
+// For a UI holder of a pause lease: true when the Z80 thread went idle. When
+// the wait timed out, restores the run state the lease found, tells the user
+// nothing was changed, and returns false -- the caller must then skip its
+// work.
+bool imgui_lease_ready(CpcPauseLease& lease);
+
 // Serial Terminal window
 void imgui_render_serial_terminal();
-void serial_terminal_feed_byte(uint8_t byte);
 
 // Plotter Preview window
 void imgui_render_plotter_preview();

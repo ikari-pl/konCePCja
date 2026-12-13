@@ -4,6 +4,7 @@
 
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 class CapriceArgs {
@@ -20,13 +21,57 @@ class CapriceArgs {
   bool exitOnBreak = false;
   bool debug = false;
   bool fps = false;  // --fps: log once-per-second FPS to stdout
+  // --connect <port>: build no machine and show the core on this KCPC port
+  // (beads-3sp.3). 0 = run a machine of our own.
+  int connectPort = 0;
 };
+
+// A build without the modern UI (make KONCPC_MODERN_UI=0, cmake
+// -DKONCPC_BUILD_MODERN_UI=OFF) has no window to open, so it IS
+// `koncepcja -H`: it runs the headless loop with or without the flag
+// (beads-6oa, beads-cv2 decision D3).
+#ifdef KONCPC_MODERN_UI
+inline constexpr bool kBuiltWithModernUi = true;
+#else
+inline constexpr bool kBuiltWithModernUi = false;
+#endif
+
+// What -H asked for, combined with what the build can do.
+inline bool koncpc_runs_headless(const CapriceArgs& args) {
+  return args.headless || !kBuiltWithModernUi;
+}
 
 // Expands KONCPC_*/CPC_* keywords in an autocmd string into the internal
 // keystroke escape sequences understood by the autotype queue.
 std::string replaceKoncpcKeys(std::string command);
 
+// One command-line option: the short flag, the long name, and whether it
+// takes a value.
+struct CliOption {
+  char short_name;
+  std::string_view long_name;
+  bool takes_value;
+};
+
+// Every option parseArguments() accepts. Exposed so the docs that copy the
+// option list (AGENTS.md) can be checked against it (beads-5bcr).
+const std::vector<CliOption>& cli_options();
+// The option a long name means: an exact name, or a prefix of exactly one
+// (getopt_long's rule); nullptr when it is unknown or ambiguous. `--c` is
+// ambiguous since --connect joined --cfg_file.
+const CliOption* cli_find_long(std::string_view name);
+
 // Parses argv into `args`; every non-option argument lands in `slot_list`.
 // Exits the process for --help/--version/--list-plugins and on bad usage.
 void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
                     CapriceArgs& args);
+
+// A TCP port in decimal, 1..65535 and nothing else; false leaves `port`.
+bool koncpc_parse_port(const std::string& text, int& port);
+
+// Why these arguments cannot start a --connect frontend, or "" when they can
+// (or when --connect was not given). A frontend builds no machine, so every
+// option that acts on one is refused rather than silently dropped, and so is
+// a build without a window.
+std::string koncpc_connect_conflict(const CapriceArgs& args,
+                                    const std::vector<std::string>& slot_list);

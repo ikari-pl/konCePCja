@@ -6,6 +6,63 @@ commands separated by `;` — each runs in order and gets its own response.
 
 Connect with `nc`: `echo "ping" | nc -w 1 localhost 6543`
 
+A connection stays open for as many lines as the client sends, until it sends
+`disconnect`, closes, or is silent for 60 s. A last command without a newline
+runs when the client closes its side. One connection is served at a time: a
+second client waits until the first is done, then is served.
+
+A second, binary protocol for out-of-process frontends (several clients,
+pushed events, bulk memory) is specified in
+[protocol/kcpc-binary-v1.md](protocol/kcpc-binary-v1.md), and implemented
+in full. Its server listens on its own port (6545 by default, `ports.binary`
+in the manifest below; `[ipc] binary_port_enabled=0` turns it off). It pushes
+run-state, breakpoint, symbol, media and machine changes to its clients
+whoever caused them, a `pause`, `step`, `bp add` or `load` sent here
+included, and it reads and changes the machine through the same tables and
+loaders as this protocol: `config` keys, the breakpoint lists, the symbol
+table, `load`. It does not replace this protocol. Its layouts may change
+until the remote GUI has shipped (major version 0): a client must be built
+from the same checkout as the core.
+
+The port is only the default: every server probes forward when its port is
+taken, so a stale instance can hold 6543 and the new one lands elsewhere. Read
+the real ports from the **startup manifest**, one YAML document the emulator
+prints on stdout once its servers are up:
+
+```yaml
+--- # koncepcja
+manifest_version: 4        # 4 added connect; 3 ports.binary; 2 split run_tier / effective_tier
+version: 'v6.3.1'
+build: 'dba77141'
+pid: 4242
+mode: headless            # or gui
+connect: null             # a `--connect` frontend: the core's KCPC port it shows
+ports:
+  ipc: 6545
+  telnet: 6546
+  binary: 6547            # the KCPC binary server; null with [ipc] binary_port_enabled=0
+  m4_http: null           # null = that server is not running
+m4_bind_ip: null
+machine:
+  model: 2                # 0=464, 1=664, 2=6128, 3=6128+
+  ram_size_kb: 128
+  run_tier: 'auto'        # the [system] run_tier POLICY, as `tier` reports policy=
+  effective_tier: 'fast'  # the tier the machine resolved to, as `tier` reports effective=
+config_file: '/home/u/.config/koncepcja/koncepcja.cfg'
+...
+```
+
+Slice it out of the log between `--- # koncepcja` and `...`. Version 4 added `connect`: a GUI started with `--connect <port>` builds no machine, so its manifest has `connect: <port>`, `machine: null`, its own `ports.ipc` and no other server (see *--connect frontends* below). Version 3 added `ports.binary`. Version 2 split the tier into `run_tier` (policy) and `effective_tier`; a version-1 manifest carried the effective tier under `run_tier`.
+
+Commands that change machine state — `reset`, `load` of a snapshot or a
+`.bin`, `snapshot save|load`, the `disk` family, `profile load`,
+`config apply`, `session play` and `step` — first pause the CPC and wait for
+the Z80 thread to leave the frame it is in. That wait is bounded (5 s; `step`
+uses its own 1 s). If the thread is stuck, the command answers
+`ERR 409 z80-not-idle`, changes nothing, and leaves the machine running or
+paused exactly as it found it. After one such timeout, later commands give up
+after 250 ms until the thread is seen idle again.
+
 ## Companion: Telnet Console (port 6544)
 
 A separate persistent TCP connection on **port 6544** provides a text terminal
@@ -34,6 +91,195 @@ See CLAUDE.md § Telnet Console for architecture details and key mappings.
 > how well typing works, and has repeatedly been mistaken for a keyboard bug.
 > To confirm input landed, read the screen back (`screenshot`) instead.
 
+## --connect frontends
+
+`koncepcja --connect <port>` starts the GUI as the frontend of a core that
+is already running (`koncepcja -H`, or a UI-free build): `<port>` is the
+core's `ports.binary`. It builds no machine. It connects over the KCPC
+binary protocol, asks for control without forcing it, shows the core's
+frames from its shared-memory frame ring, and mirrors its run state. When
+the core goes away the window stays, says it is disconnected and tries the
+same port again. Frames are shown by a thread of their own, woken by
+`EVT_FRAME` (and every 100 ms, for a frame no event announced): a request
+the core is slow to answer (a step, a refresh, `pause`, `remote take`, a
+key) never holds up the picture (beads-o24c). It shows every frame, or every
+second one while the core runs unpaced or showing falls behind (`interval=2`
+in `remote`).
+
+Input (beads-3sp.4): the window's keys go through the frontend's own keymap
+and reach the core as KCPC `KEY` lines (SHIFT and CONTROL as keys of their
+own, as the local path drives them); joysticks (gamepads, the keyboard's
+joystick emulation, joystick-presses-keys mode, the virtual joystick) as
+`KEY` lines in rows 9 and 6; paste and the virtual keyboard as `TEXT`, which
+the core's typing queue types in step with its keyboard scans. Host chords
+(Cmd/Ctrl+K/O/S) and emulator-command keys (F1, F2, ...) stay in the
+frontend. A press sends its SHIFT and CONTROL lines before the key line, a
+release the key line first, so the core never scans a key without its
+modifiers. A line already as asked (a gamepad stick held past its threshold
+repeats its press) is not sent again. The frontend knows only the lines it
+pressed: a line it holds that the core's own text IPC or typing queue lets go
+of is not noticed, and stays up on the core until the key is released and
+pressed again in the window. A release is sent at once, never held
+back as the local keyboard manager may: a key held for less than a CPC frame
+may go unseen, as on the real keyboard. When the window loses focus the
+frontend lets go of the keys it holds, and only those (one `KEY` up per
+line; nothing when it holds none): a key another client, the core's text
+IPC or its typing queue holds stays down, and the core is not paused. As an observer it
+sends nothing and says why. Input waits in a bounded queue for the session
+thread, the lines of one key all or none: what does not fit, or comes while
+the link is down, is dropped. A release dropped from a full queue, or one the
+core did not answer, is made good with one `KEYS_RELEASE`; nothing is owed
+when the link went down, since the core lets go of a lost controller's keys.
+One paste sends at most 64 KiB of text; a chunk of it the core refuses or
+does not answer ends that paste, and the window says so. The mouse and the
+light gun are not sent yet.
+
+The frontend runs a text IPC of its own (its manifest's `ports.ipc`), which
+answers only this:
+
+| Command | Reply |
+|---------|-------|
+| `ping`, `version`, `gui`, `quit [code]` | As on a core |
+| `pause`, `run` | Sent to the core as KCPC `PAUSE`/`RUN`. `OK <status>`, or `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 504 timeout` |
+| `remote` | `OK link=connected\|connecting\|disconnected port= client= controller= role=controller\|observer paused= ring= shown= pump= seq= interval= failures= pid= input_sent= input_dropped= [why=...]`. `shown` counts frames shown, `pump` the frame pump's looks at the ring (each event, and every 100 ms without one): it keeps moving while the core is paused, so a `pump` that stands still means the frontend's frame pump is stuck. Without a ring the session asks FB_INFO again about once a second. `input_sent` counts input requests the core took, `input_dropped` input not sent, and `last_drop=none\|observer\|not-connected\|queue-full\|refused\|timeout\|skipped-text` says why the last was not (`skipped-text`: keys a paste or the virtual keyboard asked for that `TEXT` cannot carry) |
+| `remote take` | Takes control by force (KCPC `CONTROL`) |
+| `remote fullscreen [on\|off\|toggle]` | The window to fullscreen, back, or the other way (default); answers `OK fullscreen=0\|1` once the main loop applied it. The last frame is drawn again, connected or not |
+| `remote key <name>` | Presses and releases a host key (SDL key name, e.g. `F1`) in the window, through its own keymap and actions, as if typed. A test window (`KONCPC_TEST_WINDOW`) drops it like any host key |
+| `remote keydown <name> [shift\|ctrl\|alt\|gui]...`, `remote keyup <name> [...]` | One host key event in the window, down or up, with modifiers: the same path as `remote key`, so a script can hold a key on the core. `OK` means the event was handed to the window's event loop; what reached the core is read from `remote` (`input_sent`, `input_dropped`, `last_drop`). `ERR 409 not-controller` as an observer, `ERR 503 not-connected` without a link, `ERR 400 unknown-key`/`unknown-modifier` |
+| `remote type <text>` | Types the rest of the line, spaces included, as paste and the virtual keyboard do (KCPC `TEXT`); `\n` is RETURN. A `~` is left out, as the CPC cannot type it, so `~KEY~` tokens cannot be sent this way. `OK` once queued, `OK truncated=<bytes>` when the text passed 64 KiB and only that much was queued; `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 503 busy` (the input queue is full) |
+| `remote joy <0\|1> <up\|down\|left\|right\|fire1\|fire2> <down\|up>` | A joystick control, as a gamepad presses it (joystick-presses-keys mode applies). Answers as `remote keydown` |
+| `remote focus lost` | The window loses the keyboard focus: the frontend lets go of the keys it holds (`KEY` ups), and only those. Answers as `remote keydown` |
+| `remote wait connected\|disconnected [ms]` | Waits for the link; `ERR 504 timeout <status>` |
+| `devtools [on\|off\|show\|hide] [name]` | As on a core. `show` of a window whose data is not on the wire (all but `registers`, `disassembly`, `memory_hex`, `stack`, `breakpoints`, `symbols`) is `ERR 409 not-on-the-wire` |
+| `remote dbg state` | `OK generation= regs=0\|1 step=0\|1 refreshes= breakpoint_stops= failures= age_ms= refresh_ms= requests= control=0\|1 list_reads= bp_generation= sym_generation= bp_list= sym_list= [last_error="..."] [list_error="..."] [why="..."]`: the DevTools cache. The free-text fields come last, in double quotes (a `"` or `\` in them escaped with a `\`, a line break written `\n` or `\r`, so the reply is one line). To parse: the `key=value` pairs up to the first `last_error=`, `list_error=` or `why=` hold no blanks and split on blanks; each of those three is a quoted string, read up to its closing unescaped `"`. `age_ms` since the last refresh landed (-1: none), `refresh_ms`/`requests` of the last refresh, `failures` in a row and the last one's reason, `why` this frontend may not step or edit; `list_reads` the copies of the core's breakpoint lists and symbol table read so far, `bp_generation`/`sym_generation` the core's generation of the newest copy of each; `bp_list`/`sym_list` the state of each copy, `ok`, `unread` (not read yet), `failed` (the last read failed: `list_error` says why) or `offline` |
+| `remote dbg wanted` | `OK count=N <view>:<anchor><offset>+<len>=<0\|1> ...`: the ranges the open windows asked for last frame (`cpu`/`ram`; `abs`, `pc`, `sp`) and whether the newest refresh holds each |
+| `remote dbg live on\|off` | As if every open window had its Live box ticked (for measuring) |
+| `remote dbg regs` | A refresh of the cache the Registers window draws, as the core's `regs` prints it |
+| `remote dbg reg set <R> <V>` | The Registers window's edit (`AF BC DE HL IX IY SP PC AF' BC' DE' HL' I R`; Set PC here is `reg set PC <addr>`), waited for. `ERR 400 bad-reg`, `ERR 400 bad-args` (value over 16 bits, 8 for I and R), `ERR 409 <why>` (refused by the core) |
+| `remote dbg mem <addr> <len> [ram]` | A refresh of those bytes (CPU view, or the RAM under the ROMs), as the core's `mem read` prints them. `addr` ≤ &FFFF, 1 ≤ `len` ≤ 65536, else `ERR 400 bad-range` |
+| `remote dbg disasm <addr> <count> [labels]` | `OK aaaa mnemonic\|aaaa mnemonic...`, disassembled from the cache as the Disassembly window does; 1 ≤ `count` ≤ 256, else `ERR 400 bad-range`. With `labels`, a line the Disassembly window puts a symbol above reads `aaaa name: mnemonic`, from a fresh copy of the core's symbol table |
+| `remote dbg step [in\|over\|out]`, `remote dbg step to <addr>` | The step buttons' and Run to here's call, then waits for the step's `EVT_STOPPED`: `OK`, `ERR 409 busy` (a step under way), `ERR 409 <how it ended>` (refused, timed out, `another client controls the core`), `ERR 400 bad-args` (`to` without an address), `ERR 400 usage` (another mode) |
+| `remote dbg poke <addr> <byte>` | The Memory Hex byte edit (KCPC `MEM_WRITE`, space `CPU_RAM`), waited for: `OK`, `ERR 400 bad-args`, `ERR 409 <why>` |
+| `remote dbg bp list` | A fresh copy of the core's lists (KCPC `BP_LIST`), the one the Breakpoints window draws: `OK count=N generation=G edit=0\|1 <entry>\|<entry>...`, each entry `bp aaaa`, `wp aaaa len=N r\|w\|rw` or `io pppp mask=mmmm r\|w\|rw` (r: in, w: out), then `hits=H pass=P` and ` if <condition>` when it has one. `edit=0`: this frontend may not edit them (`remote dbg state` says why) |
+| `remote dbg bp add <addr> [if <expr>] [pass <N>]` | The Breakpoints window's Add BP (KCPC `BP_ADD`, an execution breakpoint), in the core's `bp add` grammar: `if` and `pass` in either order, in any case, the expression running to `pass` or the end; the core parses it. Always sent; the core replaces an entry of that name. Waited for: `OK` (the frontend's current copy showed none there), `OK replaced=1` (it showed one: that one was replaced), `OK may-have-replaced=1` (the copy is not current, so it cannot say: never read, a re-read owed, or an edit of the frontend's own on its way), `ERR 400 usage`, `ERR 400 bad-args`, `ERR 409 <why>` (`another client controls the core`, the core's message for a condition it cannot parse, `the core's probe has no comparator left ...` for `LIMIT_REACHED`), `ERR 504 timeout ... (the edit may still be applied)` |
+| `remote dbg wp add <addr> [len] [r\|w\|rw] [if <expr>] [pass <N>]`, `remote dbg iobp add <port> [mask] [in\|out\|both] [if <expr>]` | Add WP and Add IOBP, in the core's `wp add` / `iobp add` grammar (length 1 and `rw`, mask `&FFFF` and `both` when left out; a port such as `BCXX` is port `&BC00` mask `&FF00`). Answers as `bp add` |
+| `remote dbg bp del <addr>`, `remote dbg wp del <addr>`, `remote dbg iobp del <port> [mask]` | A row's X (KCPC `BP_DEL`). Unlike the core's `wp del` / `iobp del`, which take a list index, these name the entry by address (an I/O one by port and mask, `&FFFF` when left out, or a `BCXX` port): all KCPC names one by, so every entry of that name goes. So `wp del 0` deletes the watchpoints at &0000, where the core's deletes its first watchpoint. Waited for: `OK`, `ERR 409 <why>` (`no such breakpoint`: nothing of that name, and nothing changed) |
+| `remote dbg bp clear [all]`, `remote dbg wp clear`, `remote dbg iobp clear` | The Clear buttons (KCPC `BP_CLEAR`): one list, as the core's `bp clear` etc.; `bp clear all` the three. Any other word after `clear` is `ERR 400 usage` |
+| `remote dbg sym list [filter]` | A fresh copy of the core's symbol table (KCPC `SYM_LIST`), the one the Symbols window draws and the Disassembly, Stack and Breakpoints windows label with: `OK count=N generation=G edit=0\|1 aaaa name\|aaaa name...`, the names that contain `filter` |
+| `remote dbg sym lookup <addr\|name>` | From a fresh copy, as the core's `sym lookup`: an address first (the core's number syntax, bare hex included), then a name. `OK name` / `OK aaaa`, `ERR 404 no-symbol` |
+| `remote dbg sym add <addr> <name>`, `remote dbg sym del <name>` | The Symbols window's Add and a row's X (KCPC `SYM_ADD`, `SYM_DEL`), waited for: `OK`, `ERR 400 bad-args`, `ERR 409 <why>` |
+| `remote dbg sym load <path>` | The Symbols window's Load .sym (KCPC `SYM_LOAD`): the core reads the file, by the path made absolute against the frontend's working directory (a loopback core is on the same machine). A path with a `..` in it is `ERR 403 path-traversal-blocked`, checked before anything else, as the window and the core's `sym load` do. `OK`, `ERR 409 <why>` |
+| `remote dbg sym save <name>` | The Symbols window's table (a fresh copy of the core's), written to `<name>` under the dump directory (`[file] sdump_dir` when it is a directory, else SDL's preference directory for konCePCja, else the working directory: where user exports go). `<name>` is relative to it: an absolute path, or one with a `..` in it, is `ERR 403 path-traversal-blocked`, and nothing is written outside it; a file there is overwritten. `OK saved=N path=<the full path written>`, `ERR 409 cannot write <path>`. (The window's own Save .sym writes the path typed into it.) |
+
+Every `remote dbg` command that waits for the core gives up after 8 s with
+`ERR 504 timeout`; for an edit that means it may still be applied (it was
+sent or queued, and the core has not answered). The edits (`bp|wp|iobp
+add|del|clear`, `sym ...`) do not read the list first: they have the whole
+8 s. A command that needs a copy of a list answers `ERR 503
+list-read-failed <why>` at once when the read failed, and `ERR 503
+not-connected` without a link. Text from the core in a reply (a refusal, a
+read's error, a breakpoint's condition, a symbol's name, a label) has its
+line breaks turned into blanks: a reply is always one line. Every `remote dbg` number is read as the core's text IPC
+reads one: `$`, `&` or `#` before hex digits; else `0x` hex, a leading `0`
+octal when every digit is octal (`010` is 8), or decimal; else bare hex
+(`C004`, `beef`, and `018` is &18, `09` is 9). One difference: after `$`,
+`&` or `#` the frontend refuses trailing characters (`$12zz`), where the
+core reads up to them. There is no
+`remote dbg wp list` or `iobp list`: `remote dbg bp list` lists the three.
+Where the core's grammar ignores a word, these commands refuse it
+(`ERR 400 bad-args`): an extra word after `bp add <addr>`, a `pass` with no
+number after it outside an expression, a pass count above 2147483647, a mask
+or length out of range. A condition never holds a `|` (the expression
+grammar has none, and the core refuses a condition it cannot parse), so
+`bp list` can join entries with one.
+| `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
+| `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |
+| `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the window as drawn |
+| `help` | This list |
+
+Everything else is refused with `ERR 409 no-local-machine`: it would act on
+a machine, and the frontend has none. Ask the core.
+
+### DevTools in a frontend
+
+F12, Tools ▸ DevTools and `devtools` open the frontend's DevTools against the
+core (beads-3sp.6). Registers, Disassembly, Memory Hex, Stack, Breakpoints,
+Symbols and the step group (toolbar, Disassembly menu bar, F5/F7) read and
+change the core over KCPC; the other windows are greyed out in the menus
+until their data is on the wire (beads-3sp.8, beads-3sp.9). The windows draw
+from a cache the frontend's session thread refreshes, so a window never waits
+for the core:
+
+- after every stop (`EVT_STOPPED`), reset, change of control and edit, and
+  when a window shows bytes the cache does not have yet (it scrolled or
+  opened);
+- ten times a second while the core runs, once a second while it is paused
+  (another client, or the core's own text IPC, may change it without an
+  event);
+- fifty times a second, running or paused, while a window with its **Live**
+  box ticked is open.
+
+A refresh sends its requests together without waiting for each: `REGS_GET`,
+`MEM_INFO` and one `MEM_READ` per merged absolute range the open windows show
+(visible rows only), then, with the registers back, one `MEM_READ` per range
+anchored to PC or SP. The frontend goes on presenting frames meanwhile. The
+core's server answers one read of a connection per frame boundary while it
+runs, so a running refresh costs one frame period per request: while the
+core runs, the reads are merged into at most two per view and phase, and
+`MEM_INFO` is read every fifth refresh. One refresh is given up after 2 s;
+a failed refresh is retried with backoff, the windows show **STALE** with the
+reason, and an edit sent while a refresh is in flight drops that refresh.
+Nothing is fetched while no window shows anything. A breakpoint stop on the core opens DevTools,
+as a local one does. Edits (a register, a byte, Set PC) and steps are KCPC
+requests; while another client holds control they are disabled, and the
+reason shows on them. The instruction trace (Registers ▸ Trace) records on
+the core's own machine: use the core's text IPC (`trace on`,
+`trace dump <path>`). The T-state counter is not on the wire. ROM tinting
+follows `MEM_INFO`: the lower ROM over &0000-&3FFF, the upper over
+&C000-&FFFF (a 6128+ cartridge mapping elsewhere is not shown).
+
+The breakpoint lists and the symbol table (beads-3sp.7) are copies of the
+core's, read with `BP_LIST` and `SYM_LIST` (sent without waiting, like a
+refresh) while a window shows them: the Breakpoints and Symbols windows, the
+Disassembly's breakpoint markers and labels, the Memory Hex's watchpoint
+tint and the Stack's labels. A copy is read again after the core's
+`EVT_BREAKPOINTS_CHANGED` or `EVT_SYMBOLS_CHANGED` (the frontend subscribes
+to the `DEBUG` event class), after the frontend's own edit, after a
+reconnect, and the breakpoints after every stop, since the hit counts move
+without an event; never on a timer. So an entry set on the core by its text
+IPC or another client shows in the frontend, and a running breakpoint's hit
+count shows at the next stop. The windows' edits (Add BP with its condition
+and pass count, Add WP, Add IOBP, a row's X, the Clear buttons, the
+Disassembly gutter and Ctrl+click, quick add by symbol name, Add symbol, a
+symbol's X, Load .sym) are KCPC `BP_ADD`, `BP_DEL`, `BP_CLEAR`, `SYM_ADD`,
+`SYM_DEL` and `SYM_LOAD` requests; while another client holds control they
+are disabled with the reason, and a refusal (a condition the core cannot
+parse, `LIMIT_REACHED` when the probe has no comparator left) shows as a
+toast. The core parses a condition, not the frontend. The Add BP and Add
+symbol forms keep what was typed until the core took the edit, so a refused
+one can be corrected. Load .sym sends the path, made absolute, for the core
+to read; Save .sym writes the copy the window shows to a file on the
+frontend's side; both refuse a path with `..` in it. A lost connection
+empties both copies. Until a copy has been read, and while its reads fail,
+the window says so on a line of its own ("Reading the core's
+breakpoints...", "STALE: ..." over an older copy).
+
+The core names a breakpoint by its kind and address, an I/O breakpoint by
+its port and mask (KCPC `BP_*`), where the frontend's own lists keep every
+entry added and delete a watchpoint by its row. So in a frontend:
+
+- an add is always sent, and replaces the entry of that name on the core,
+  condition, pass count and hits included. Its note says so: "replaced the
+  breakpoint at &4000 (if a = 1, pass 3)" when the window's copy is current
+  (read, no re-read owed, no edit of the frontend's own on its way) and
+  shows one there (`remote dbg ... add` answers `OK replaced=1`); "if the
+  core held a breakpoint at &4000, this replaced it" when the copy is not
+  current, so it cannot know (`OK may-have-replaced=1`); nothing when the
+  current copy shows none there (`OK`). This holds for the Add form, quick
+  add, the gutter, Add WP, Add IOBP and `remote dbg bp|wp|iobp add`;
+- deleting one row deletes every entry of that name (two watchpoints at one
+  address, set with the core's `wp add`, both go), and the note says so.
+
 ## Lifecycle
 
 | Command | Description |
@@ -41,7 +287,7 @@ See CLAUDE.md § Telnet Console for architecture details and key mappings.
 | `ping` | Returns `OK pong` |
 | `version` | Returns version string |
 | `help` | Lists all commands |
-| `quit [code]` | Exit emulator with given code (default 0) |
+| `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are written back to its own file, as an eject writes them (a disc loaded from an archive goes to a DSK beside it) |
 | `pause` | Pause emulation |
 | `run` | Resume emulation. `ERR 409 pause-lease-held` if a pause lease still owns the machine |
 | `reset` | Hard reset the CPC |
@@ -57,7 +303,7 @@ See CLAUDE.md § Telnet Console for architecture details and key mappings.
 
 | Command | Description |
 |---------|-------------|
-| `load <path>` | Load file by extension: `.dsk`/`.ipf`/`.raw` and the flux images `.scp`/`.hfe`/`.a2r` (all drive A — flux is drive-A only), `.cdt`/`.voc` (tape), `.sna` (snapshot), `.cpr` (cartridge), `.bin` (IPC binary injection at 0x6000; the CLI equivalent is `--inject`), or the first supported media member in a `.zip`. An unrecognised extension returns `ERR 415 unsupported` |
+| `load <path>` | Load file by extension: `.dsk`/`.ipf`/`.raw` and the flux images `.scp`/`.hfe`/`.a2r` (all drive A — flux is drive-A only), `.cdt`/`.voc` (tape), `.sna` (snapshot), `.cpr`/`.xpr` (cartridge; `.xpr` = a PicoGX cart of up to 1.5 MB), `.bin` (IPC binary injection at 0x6000; the CLI equivalent is `--inject`; `ERR 500 load-bin` if the file is missing, empty or too big), or the first supported media member in a `.zip`. An unrecognised extension returns `ERR 415 unsupported`. A cartridge is swapped with the machine held and the machine is then reset to boot it, as the File menu does; one that is refused (`ERR 500 load-cpr`) leaves the cartridge in the port, and the machine, as they were. A disc that is refused (`ERR 500 load-disk`: no image, or a flux file with no flux in it) leaves drive A as it was too, the disc and its unsaved writes included; the binary protocol's `MEDIA_INSERT` does the same. A successful disk, tape, snapshot or cartridge load goes on the matching Recent list, as a File-menu load does, with the path made absolute first (a cwd-relative `load game.dsk` would otherwise persist an entry that opens nothing from another directory); the GUI then saves the config (as the menu does), a `--headless` run never rewrites the config file. While the Settings dialog is open the entry waits until it closes (saving then would persist the dialog's uncommitted edits) |
 
 ## Registers
 
@@ -67,14 +313,14 @@ See CLAUDE.md § Telnet Console for architecture details and key mappings.
 |---------|----------|
 | `regs` | `OK A=xx F=xx B=xx C=xx D=xx E=xx H=xx L=xx IX=xxxx IY=xxxx SP=xxxx PC=xxxx IM=x HALT=x` |
 | `reg get <name>` | `OK xxxx` — names: A B C D E H L F I R IM HALT IFF1 IFF2 AF BC DE HL IX IY SP PC AF' BC' DE' HL' |
-| `reg set <name> <value>` | `OK` |
+| `reg set <name> <value>` | `OK`. Every name `reg get` takes except `HALT`, which is `ERR 400 reg-read-only`: whether the CPU is halted is where it is in an instruction, not a register, and nothing in the core can change it without restarting the CPU. An unknown name is `ERR 400 bad-reg` |
 
 ### Hardware registers
 
 | Command | Response |
 |---------|----------|
 | `regs crtc` | `OK R0=xx..R17=xx VCC=xx VLC=xx HCC=xx HSC=xx VSC=xx VMA=xxxx R52=xx SL=xx` — CRTC 6845 registers and internal counters. `SL` is the frame scanline; `R52` is the Gate Array 6-bit HSYNC line counter that raster interrupts fire from, not CRTC register 5 |
-| `regs ga` | `OK MODE=x PEN=xx INK0=xx..INK16=xx ROM_CFG=xx RAM_CFG=xx SL=xx INT_DELAY=xx` — Gate Array state |
+| `regs ga` | `OK MODE=x PEN=xx INK0=xx..INK16=xx ROM_CFG=xx RAM_CFG=xx SL=xx INT_DELAY=xx` — Gate Array state. `INT_DELAY` is the HSYNC countdown after a VSYNC (2, 1, 0) |
 | `regs psg` | `OK R0=xx..R15=xx SELECT=xx CONTROL=xx` — AY-3-8912 sound chip registers |
 
 ## Memory
@@ -141,6 +387,8 @@ Break on Z80 IN/OUT port access. Port matching uses a mask to support the CPC's 
 | `iobp clear` | Remove all IO breakpoints |
 | `iobp list` | `OK count=N PORT/MASK/DIR ...` |
 
+When an IO breakpoint triggers, `wait bp` answers `OK PC=XXXX WATCH=0 IO=1 PORT=XXXX DIR=OUT VAL=XX`, or `... DIR=IN` with no `VAL` for an `IN` (the device has not answered yet when the breakpoint latches). `PORT` is the full 16-bit port the instruction addressed (`B` is its high byte for `IN r,(C)`/`OUT (C),r`), and `PC` is the CPU's program counter as `reg get PC` then shows it: just past the `IN`/`OUT` that made the access, not the port. The step and wait commands that report a stop elsewhere (`breakpoint-hit ...`) carry the same fields. This is what KCPC's `EVT_STOPPED` reports for the same stop (`reason` 4, the port as `addr`, `access` 1 for IN and 2 for OUT, the PC the registers show).
+
 ### Port shorthand
 
 Use `X` in a 4-character hex port spec to wildcard nibbles:
@@ -172,8 +420,8 @@ echo "iobp add 0xF400 0xFF00 in" | nc -w 1 localhost 6543
 | `step [N]` | Single-step N instructions (default 1). Pauses first. |
 | `step over [N]` | Execute N instructions, skipping over calls. A `CALL` is skipped with an ephemeral breakpoint at `pc+len`; an `RST` is stepped into and its frame finished instead, because the CPC firmware restarts (`&08`/`&10`/`&18`/`&28`) carry inline operands and do not resume at `pc+1`. Timeout: 5s. A breakpoint/watchpoint hit inside the skipped callee returns `OK breakpoint-hit`. `ERR 409 no-progress` when no machine is attached (both the CALL and RST paths); a callee that never returns is `ERR 408 timeout`. The `breakpoint-hit` body carries `WATCH=0`, or `WATCH=1 WP_ADDR=.. WP_VAL=.. WP_OLD=..` when a watchpoint caused the stop. |
 | `step out` | Finish the current stack frame: run until a **taken** return (`RET`/`RET cc`/`RETI`/`RETN`, or a `POP rr : JP (rr)` computed return) fires at the frame depth the walk started from. Depth counting — not a stack-pointer threshold — is what makes a `POP` before the `RET`, an **untaken** `RET cc`, and an interrupt arriving mid-walk all safe. `CALL` callees are skipped at full speed via an ephemeral breakpoint; `RST` vectors are stepped through. Timeout: 5s. A breakpoint/watchpoint inside a skipped callee returns `OK breakpoint-hit` with `WATCH=0`, or `WATCH=1 WP_ADDR=.. WP_VAL=.. WP_OLD=..`, plus the usual debug context. Watchpoints are NOT evaluated on the single-stepped path, only inside skipped callees. `ERR 409 no-progress` only when no sub-cycle machine is attached, so nothing can retire. A frame that never returns is an honest `ERR 408 timeout` — deciding in advance whether it *would* return is undecidable, so the command does not pretend to. Code that unwinds by manual stack surgery (`LD SP,nn` mid-frame) is not tracked. |
-| `step to <addr>` | Run until PC reaches addr (ephemeral breakpoint). Timeout: 5s. If a different breakpoint or a watchpoint fires on the way, returns `OK breakpoint-hit` (with `WATCH=`/`WP_*` as above) instead of reporting a successful run-to-cursor. `ERR 409 no-progress` when no machine is attached. |
-| `step frame [N]` | Advance N complete frames (default 1), then pause. Blocks until done. |
+| `step to <addr>` | Run until PC reaches addr (ephemeral breakpoint). Timeout: 5s. A breakpoint of your own armed AT `addr` is an arrival, not an interruption: `OK breakpoint-hit` (with `WATCH=`/`WP_*` as above). Any other breakpoint or watchpoint firing on the way returns `ERR 409 stopped-elsewhere breakpoint-hit ...` — the same polarity `wait pc` uses, so a client whose success test is "the reply starts with OK" cannot mistake an intervening stop for reaching `addr`. `ERR 409 no-progress` when no machine is attached; `ERR 503 shutting-down` if the server is torn down mid-walk. |
+| `step frame [N]` | Advance N complete frames (default 1), then pause. Blocks until done. If something else stops the machine first (a breakpoint, a pause) the step is abandoned and the command returns. A pause lease held by another client for the length of one operation (a binary-protocol request, a GUI action) is not such a stop: the step waits it out and still runs exactly N frames. `ERR 409 frame-step-busy` while another frame step holds the one frame-step counter (another connection's `step frame`/`wait vbl`/key tap, or a binary-protocol `STEP` frames); the other step is left as it was |
 
 ## Waiting
 
@@ -181,10 +429,10 @@ All wait commands resume emulation, block until condition or timeout, then pause
 
 | Command | Description |
 |---------|-------------|
-| `wait pc <addr> [timeout_ms]` | Wait until PC reaches address |
+| `wait pc <addr> [timeout_ms]` | Run until the CPU reaches `addr`, then pause there. Exact: a one-shot breakpoint stops on the instruction, so code that only passes through `addr` is caught every time. `ERR 408 timeout` if it is not reached; `ERR 409 stopped-elsewhere` (with the `WATCH=` detail) when a breakpoint or watchpoint stops the machine somewhere else first — a breakpoint of your own armed AT `addr` is an arrival and returns `OK breakpoint-hit`. `ERR 503 shutting-down` if the server is torn down mid-wait, so a long wait never holds up process exit. A pause and resume by someone else (the `-i` injection) does not end the wait; a pause that leaves the CPU standing on `addr` ends it with `OK` |
 | `wait mem <addr> <value> [mask=0xFF] [timeout_ms]` | Wait until memory matches |
-| `wait bp [timeout_ms]` | Wait for any breakpoint hit. Returns `OK PC=xxxx WATCH=0\|1` only after the epoch-validated pause transaction has committed. A later `run` invalidates an older staged stop. Only hits from the current arming are reported |
-| `wait vbl <count> [timeout_ms]` | Wait for N vertical blanks (~20ms each). Without `timeout_ms` the deadline is `count × 20ms + 5000ms`, so a long count completes instead of hitting the 5s default every other `wait` uses |
+| `wait bp [timeout_ms]` | Wait for any breakpoint hit. Returns `OK PC=xxxx WATCH=0\|1` (an IO breakpoint stop: `WATCH=0 IO=1 PORT=xxxx DIR=IN\|OUT [VAL=xx]`) only after the epoch-validated pause transaction has committed. A later `run` invalidates an older staged stop, and drops the hit of a stop nobody collected: the answer is never for a stop the machine has been run out of. Only hits from the current arming are reported |
+| `wait vbl <count> [timeout_ms]` | Run until N vertical blanks (frames of emulation) have passed, then pause at the frame boundary — from a paused machine exactly the frames `step frame <count>` runs; from a running one the frame in flight is the first blank. Counted in emulated frames, not wall time, so an unpaced (`system.limit_speed=0`) machine finishes sooner and a loaded host later. `count` must be ≥ 1 (`ERR 400`). Without `timeout_ms` the deadline is `count × 20ms + 5000ms` (the real-time length plus slack). `ERR 409 stopped-elsewhere` (with the `WATCH=` detail) when a breakpoint or watchpoint stops the machine first; the hit stays latched for `wait bp`. A pause and resume by someone else only delays the count. `ERR 409 frame-step-busy` while another frame step runs (see `step frame`) |
 
 Default timeout: 5000ms. Returns `ERR 408 timeout` on expiry.
 
@@ -194,7 +442,8 @@ CRC32 hashes for CI regression testing.
 
 | Command | Response |
 |---------|----------|
-| `hash vram` | `OK crc32=DEADBEEF` — CRC32 of visible screen surface |
+| `hash frame` | `OK crc32=DEADBEEF frame=N paused=0\|1 width=768 height=272 stride=2304 format=rgb24` — CRC32 of the machine's canonical frame: the RGB24 bytes KCPC `FB_INFO` describes, 272 rows of 2304 bytes, top row first, before any scaling, scanlines or video style. The copy is taken between two frames (on a running machine by the frame runner at the next frame boundary, on a stopped one at once), never beside a running frame. `frame` is the count of frames completed when it was taken (the `frame` of KCPC stamps and `EVT_FRAME`), `paused` whether the machine was stopped. The same machine state hashes the same in the GUI build, `-H` and the UI-free build, whatever the window scale. Run by an `event` (on the frame runner, inside its frame) it copies the frame there and then, without waiting for a boundary. `ERR 503 no-machine` before the machine is built, `ERR 503 shutting-down` while the core shuts down, `ERR 503 busy` when no boundary came and the machine could not be borrowed either |
+| `hash vram` | `OK crc32=DEADBEEF` — the same CRC32 as `hash frame`, in the old one-field reply. (Before beads-0ir.1 it hashed the host surface the frame is blitted into, which depended on the window scale and the build.) |
 | `hash mem <addr> <len>` | `OK crc32=DEADBEEF` — CRC32 of memory range |
 | `hash regs` | `OK crc32=DEADBEEF` — CRC32 of packed register state |
 
@@ -202,10 +451,10 @@ CRC32 hashes for CI regression testing.
 
 | Command | Description |
 |---------|-------------|
-| `screenshot [path]` | Save the CPC screen as PNG (default path when omitted) |
-| `screenshot window <path>` | Capture the emulator window on the next rendered frame |
+| `screenshot [path]` | Save the machine's canonical frame (the bytes `hash frame` hashes) as a PNG, each row shown twice: 768x544 RGBA in every build, whatever the window scale, scanline setting or video plugin. Copied between two frames, so a running machine gives one whole frame, never rows of two. With no path, the file goes to the screenshot directory under a timestamped name (as F3). `ERR 503 <why>` when the frame cannot be copied (`no-machine`, `shutting-down` or `busy`, as for `hash frame`), `ERR 500 write-failed` when the file cannot be written |
+| `screenshot window <path>` | Capture the emulator window on the next rendered frame. The UI-free build has no window: `ERR 503 no-window` |
 | `snapshot save <path>` | Save emulator state (.sna) |
-| `snapshot load <path>` | Load emulator state (.sna) |
+| `snapshot load <path>` | Load emulator state (.sna). A successful load goes on the snapshot Recent list, as `load` does |
 
 ## Watchpoints
 
@@ -218,9 +467,9 @@ Memory access breakpoints. Trigger on read, write, or both within an address ran
 | `wp clear` | Remove all watchpoints |
 | `wp list` | `OK count=N idx:ADDR+LEN/TYPE[if ...][pass N] ...` |
 
-When a watchpoint triggers, the breakpoint hit response includes: `OK PC=XXXX WATCH=1 WP_ADDR=XXXX WP_VAL=XX WP_OLD=XX`
+When a watchpoint triggers, the breakpoint hit response includes: `OK PC=XXXX WATCH=1 WP_ADDR=XXXX WP_VAL=XX WP_OLD=XX`. `WP_ADDR` is the watched address the access hit; `PC` is the CPU's program counter, just past the instruction that made the access (as `reg get PC` shows it), never the watched address. Further watched accesses the same instruction makes are absorbed into that one stop and are not counted toward pass counts. An IO breakpoint stop is `WATCH=0 IO=1 ...` (see IO breakpoints above), not a watchpoint.
 
-Watchpoint conditions can use the special variables `address`, `value`, and `previous` to inspect the access that triggered.
+Watchpoint conditions can use the special variables `address`, `value`, and `previous` to inspect the access that triggered. For a write, `value` is the byte being written and `previous` the byte it replaces; for a read, `value` is the byte read. An IO breakpoint's condition sees the port as `address` and, for an `OUT`, the byte sent as `value` (an `IN` has no value yet when the breakpoint is judged).
 
 ```bash
 # Break on any write to screen memory (first 256 bytes)
@@ -303,7 +552,8 @@ Single characters work directly: `A`-`Z`, `a`-`z`, `0`-`9`, punctuation.
 |---------|-------------|
 | `input keydown <key>` | Press and hold key in matrix. Works even when paused. |
 | `input keyup <key>` | Release key from matrix. |
-| `input key <key>` | Tap: press, hold 2 frames, release. Blocks. |
+| `input key <key> [hold=N]` | Tap: press, hold N frames (default 2), release. Blocks. The hold counts only frames that *began* with the key down, i.e. frames whose keyboard scan could see it — the frame already running when the tap arrives does not count — so the firmware scans a default tap at least twice. The hold rides on the frame-step counter: `ERR 409 frame-step-busy`, with nothing pressed, while another frame step runs (see `step frame`). |
+| `input chord <M+K> [hold=N]` | Atomic modified tap (`CTRL`/`SHIFT` modifiers and one key, all down in one write), held the same way as `input key`. |
 | `input type <text>` | Queue text through the AutoTypeQueue (same path as `autotype`). Returns `OK` at once; drains over subsequent keyboard scans (see `autotype status`). `~KEY~` tokens and newlines supported. |
 | `input joy <n> <dir>` | Joystick N (0 or 1). Directions: `U`/`UP` `D`/`DOWN` `L`/`LEFT` `R`/`RIGHT` `F`/`F1`/`FIRE1` `F2`/`FIRE2`. Prefix `-` to release. `0` releases all. |
 | `input mouse move <dx> <dy>` | Relative mouse motion (mickeys) fed to the AMX/Symbiface mouse. Requires a mouse device enabled (`input.amx_mouse=1` or `peripheral.symbiface=1`), else `ERR 409`. |
@@ -335,12 +585,13 @@ Ring-buffer recording of Z80 instruction execution.
 | `trace status` | `OK active=0\|1 entries=N` |
 | `trace dump <path>` | Write trace to text file. Format: `ADDR OPCODE A=xx F=xx BC=xxxx DE=xxxx HL=xxxx SP=xxxx` |
 | `trace on_crash <path>` | Enable tracing and auto-dump on breakpoint hit. |
+| `trace <n>` | Step-trace (max 65536): pause, execute N instructions one at a time, print one line per retired instruction, then leave the machine stopped. Reply: `OK count=N` (the lines that follow, which is fewer than asked when ` truncated=1` is also present), then one line each: `  PC: BYTES MNEMONIC SP=xxxx (+d) A=xx F=xx BC=xxxx DE=xxxx HL=xxxx IX=xxxx IY=xxxx banks[ROMlo,RAM1,RAM2,ROMup]`. Registers and `banks[...]` are post-step; the SP delta annotates stack changes (e.g. `(-2)` on PUSH, signed 16-bit so wraparound still reads correctly). `banks[...]` labels each 16K slot by what a CPU read there answers from, decoded by the memory device itself: `ROMlo` (firmware), `ROMup` (built-in upper ROM), `ROM<n>` (expansion ROM n, e.g. `ROM7` = AMSDOS), `CART<n>` (Plus cartridge page n, including the RMR2-relocated low ROM: the bank, 0-31, on a `.cpr`; 32 × block + bank, 0-95, on a PicoGX `.xpr` of more than 32 pages, so `CART33` is bank 1 of the second block), `ASIC` (Plus register page at &4000), or `RAM<page>` (the PAL page, 0-7: pages 4-7 are the selected expansion bank's, and the bank itself is not shown, so two 512K banks label alike). Expansion overlays that answer reads on top of this decode (Multiface II RAM/ROM, the M4 board's ROM windows) are not shown in `banks[...]`. A step that was an interrupt entry rather than the instruction at PC prints `<INT IM0>`/`<INT IM1>`/`<INT IM2>`/`<NMI>` in the mnemonic column with no bytes; its PC is the address interrupted, and the next line starts at the handler. Bounded by count and by a 5 s wall-clock budget (the server is single-connection and the pause lease is held throughout): on expiry the lines traced so far come back with `truncated=1`. Worst case is ~65536 lines of ~130 bytes (~8.5 MB). Breakpoints are not honored mid-trace (same as `step in`). `<n>` must start with a digit, `+`, `-` or a `$`/`#`/`&` prefix, so a keyword made only of hex letters is never read as a count; extra arguments are `ERR 400 usage`. After `$`/`#`/`&` the rest is hex (trailing non-hex characters are ignored). Otherwise `0x` is hex, a leading `0` is octal (`010` is 8), and anything else is decimal; if that does not consume the whole token it is re-read as bare hex, so `1A` is 26 and `1e3` is 0x1E3. A sign is accepted (`+5` is 5); a count below 1 or too big for an int is `ERR 400 bad-count`, above 65536 is `ERR 400 too-many`. Unlike `trace on`, it does not touch the trace ring buffer (`trace status`/`trace dump` are unaffected), and its line format is its own: `trace dump` writes `ADDR OPCODE A=.. F=.. BC=.. DE=.. HL=.. SP=..` with registers as captured by the recorder, without bytes, disassembly, IX/IY, SP delta or bank map. |
 
 ## Frame Dumps
 
 | Command | Description |
 |---------|-------------|
-| `frames dump <pattern> <count> [delay_cs]` | Advance N frames, saving output. If pattern ends in `.gif`, produces an animated GIF. Otherwise, saves a PNG per frame. Max 10000 frames. |
+| `frames dump <pattern> <count> [delay_cs]` | Advance N frames, saving output. If pattern ends in `.gif`, produces an animated GIF of the machine's canonical frame (the bytes `hash frame` hashes), each row shown twice: 768x544 in every build. Otherwise, saves a PNG per frame, as `screenshot` does (768x544, the frame that step stopped on). Max 10000 frames. A breakpoint that fires mid-recording ends it there: the reply counts the frames actually recorded (`OK frames=N` / `OK saved=N`) and the machine stays stopped for `wait bp`. A frame that cannot be copied is a failure, not a short recording: no GIF is written (the PNGs already saved stay) and the reply is `ERR 503 <why> frames=N of M` (N frames recorded of the M asked for; `<why>` is `no-machine`, `shutting-down` or `busy`, as for `hash frame`), and the same reasons without the count refuse a recording before its first frame. `ERR 409 frame-step-busy` while another frame step runs (see `step frame`); one that takes the counter mid-recording ends the recording there. |
 
 **PNG mode** (default): Pattern uses printf `%d`/`%04d` for frame number, or `_NNNN.png` is appended. Returns `OK saved=N`.
 
@@ -359,6 +610,20 @@ echo "frames dump /tmp/recording.gif 100" | nc -w 60 localhost 6543
 echo "frames dump /tmp/slowmo.gif 50 10" | nc -w 30 localhost 6543
 ```
 
+## DevTools
+
+| Command | Description |
+|---------|-------------|
+| `devtools` | Open the developer tools. Idempotent: sending it again leaves them open, so it never toggles them shut (the F12 key does toggle). `devtools off` closes them |
+| `devtools on\|off` | Show or hide them explicitly |
+| `devtools show <name>` / `devtools hide <name>` | Open or close one window: `registers`, `disassembly`, `memory_hex`, `stack`, `breakpoints`, `symbols`, `session_recording`, `gfx_finder`, `silicon_disc`, `asic`, `disc_tools`, `data_areas`, `disasm_export`, `video_state`, `audio_state`, `recording_controls`, `assembler`, `drive_sound_lab`. `ERR 404 unknown window` otherwise |
+
+A build without the developer tools (`make KONCPC_MODERN_UI=0`, the UI-free
+core) answers `ERR 503 no-ui` to every form of `devtools`, since there is no
+window to open. Everything else the DevTools show stays reachable over IPC:
+`regs`, `disasm`, `mem`, `sym`, `bp`/`wp`, and `asm`, whose source text is
+owned by the emulator, not by the Assembler window.
+
 ## Event System
 
 Register IPC commands to execute automatically on triggers.
@@ -371,6 +636,17 @@ Register IPC commands to execute automatically on triggers.
 | Memory write | `mem=0xADDR` or `mem=0xADDR:VAL` | Fires on write to address (optionally matching value) |
 | VBL interval | `vbl=N` | Fires every N vertical blanks |
 
+`pc=` and `mem=` ride the board's bus probe, the comparators breakpoints and
+watchpoints use: `pc=` matches the opcode fetch at the address, `mem=` a CPU
+write to it (an IPC `mem write` is not a CPU write and does not trigger it).
+The command runs on the emulation thread while the machine is parked at that
+access, mid-frame, so `regs` or `mem read` see the CPU where it fired. The
+machine is not paused: a `pause` command stops it at the end of that frame,
+and a breakpoint is the way to stop at the address itself.
+While any such event is armed the board runs per-cycle, at the same cost as a
+breakpoint; with none armed it costs nothing. The probe holds 32 exec and 16
+watch addresses in total, shared with breakpoints and watchpoints.
+
 ### Commands
 
 | Command | Description |
@@ -379,6 +655,13 @@ Register IPC commands to execute automatically on triggers.
 | `event once <trigger> <command>` | Add one-shot event (removed after first fire). |
 | `event off <id>` | Remove event by ID. |
 | `event list` | List all events with triggers and commands. |
+
+An event command runs on the frame runner, mid-frame, and its reply goes
+nowhere. `config save`, `config apply` and `profile load` need the main loop
+to run between frames, so as event commands they are refused with
+`ERR 409 not-from-event` (logged to stderr as
+`IPC event command '<cmd>' refused: …`) instead of freezing the machine for
+their whole timeout.
 
 ### Examples
 
@@ -531,12 +814,12 @@ File-level and sector-level access to DSK disc images.
 | `disk ls <A\|B>` | List AMSDOS files on drive. Returns `name size [R/O] [SYS]` per line |
 | `disk cat <A\|B> <filename>` | Read file contents as hex (strips AMSDOS header). Returns `OK size=N\nhex...` |
 | `disk get <A\|B> <filename> <local_path>` | Extract file to local filesystem |
-| `disk put <A\|B> <local_path> [cpc_name]` | Write local file to disc (auto-generates CPC name if omitted). Failed live-FDC push rolls the host view back |
+| `disk put <A\|B> <local_path> [cpc_name] [auto\|basic\|binary\|ascii]` | Write local file to disc (auto-generates CPC name if omitted; host files over 1 MiB are refused). The last word picks the file type: `basic` = AMSDOS header type 0 (tokenised program), `binary` = header type 2 (load/exec 0), `ascii` = no header, as `SAVE"x",A` writes it (bare LF becomes CR LF, a leading UTF-8 BOM is dropped, the text ends at the first ^Z and one ^Z is written after it), so `RUN"` tokenises it. Default `auto`: a file that already starts with a plausible AMSDOS header — valid checksum, a real file type, and a length that fits the bytes after the header — is written unchanged (the checksum alone accepts 69 zero bytes, so a zero-prefixed binary is NOT mistaken for a headered one); otherwise the extension decides (the host file's, or the CPC name's when the host one is not `.bas`/`.txt`/`.asc`): `.txt`/`.asc` → ascii; `.bas` → basic if it holds any 0x00 byte (every tokenised program does), ascii if not (a listing); anything else → binary. A lone type word is the type, not a CPC name. Failed live-FDC push rolls the host view back |
 | `disk rm <A\|B> <filename>` | Delete file from disc. Failed live-FDC push rolls the host view back |
 | `disk info <A\|B> <filename>` | `OK type=basic\|binary\|protected load=XXXX exec=XXXX size=N` — AMSDOS header info |
 | `disk status <A\|B>` | `OK present=0\|1 backing=empty\|sector\|flux can_dsk=0\|1 can_scp=0\|1 can_hfe=0\|1` — same save caps the File menu uses |
 | `disk save <A\|B> <path> [dsk\|scp\|hfe]` | Write the **live FDC medium** (not a stale host `t_drive`). Default `dsk`. `ERR 409 save-format-unavailable` when caps forbid the format (flux is drive-A-only). `ERR 404 empty-drive` for `dsk` on an empty drive. `ERR 500 <reason>` on a genuine write failure (bad path, disk full, I/O error). Traversal (`..`) rejected |
-| `disk eject <A\|B>` | Unmount the drive (`dsk_eject`). No GUI confirm. Dirty media follows the File-menu flush-on-eject path |
+| `disk eject <A\|B>` | Unmount the drive (`dsk_eject`). No GUI confirm. Dirty media follows the File-menu flush-on-eject path: the disc's unsaved writes go back to the file it was loaded from. A disc loaded out of a `.zip` is written as a DSK beside the archive instead (`<entry name>.dsk` in the archive's directory, or `<entry name>-2.dsk`, `-3` ... when that name is taken); the archive is never written, and the new file goes on the Recent list |
 
 ### Sector Commands
 
@@ -545,6 +828,23 @@ File-level and sector-level access to DSK disc images.
 | `disk sector read <drive> <track> <side> <sector_id>` | Read raw sector data as hex |
 | `disk sector write <drive> <track> <side> <sector_id> <hex>` | Write raw hex data to sector |
 | `disk sector info <drive> <track> <side>` | List sectors on track: `C=xx H=xx R=xx N=xx size=N` per sector |
+
+## Tape
+
+The cassette deck the Media menu, the F4 key and the pause hub's Eject Tape
+button drive. `help tape` on the port shows the same usage.
+
+| Command | Description |
+|---------|-------------|
+| `tape play` / `tape stop` | Start / stop the deck (F4) |
+| `tape rewind` | Rewind to the first block |
+| `tape eject` | Eject the tape — the pause hub's Eject Tape and the Media menu's Eject Tape, without the confirmation |
+| `tape status` | `OK` plus the deck state (motor, playing, position) |
+| `tape seek <block>` | Jump to a block of the loaded image. `ERR 409 no-tape` with nothing loaded; `ERR 400 block-out-of-range` |
+| `tape volume [0-100]` | Get or set the line-out volume — `OK volume=<n>` |
+| `tape lineout on\|off` | Route the deck's audio to the host's playback device (`OK ramping`; `ERR 503 no-playback-device`) |
+| `tape linein on [left\|right\|mix]` / `tape linein off` | Record from the host's line/mic input as if from tape (`ERR 503 no-recording-device`) |
+
 
 ```bash
 # List files on drive A
@@ -562,17 +862,56 @@ echo "disk save A /tmp/out.dsk" | nc -w 1 localhost 6543
 echo "disk eject A" | nc -w 1 localhost 6543
 ```
 
+## Cartridge
+
+The Plus cartridge port. `help cart` on the port shows the same usage.
+
+| Command | Description |
+|---------|-------------|
+| `cart status` | `OK present=<0 or 1> block=<n> banks=<n> file="<path>"` — `block` is the PicoGX `.xpr` block the cartridge banks index (0-2; always 0 for a `.cpr` or with nothing loaded), `banks` the 16K pages the loaded image was allocated with (32 for a `.cpr` or a one-block `.xpr`, 96 for a larger one, 0 when none; with no machine built, `block`/`banks` read 0); read off the memory device under the same pause lease as `present`/`file`. `present`/`file` are what the host last put in the port; in the quoted `file` field `\"` and `\\` are backslash-escaped and bytes below 0x20, and 0x7F itself, are written as `\xNN`, so the reply stays one line |
+
+```bash
+# What cartridge is in the port, and which .xpr block it is on
+echo "cart status" | nc -w 1 localhost 6543
+```
+
 ## Recording
 
-Capture audio and video output.
+Capture audio and video output. A recording is the machine's own output, so
+it is the same on every core: the GUI build with or without an audio device,
+`-H`, and the UI-free build. Every frame the machine runs is recorded,
+whether or not sound is enabled, the machine is paused between `step frame`s,
+or the speed limiter is off.
+
+A start that cannot open or write its file fails with the reason
+(`ERR cannot open file: <why>`). A stop whose file could not be written in
+full answers `ERR 500 write-failed: <why> (<path>)` instead of `OK`.
+The recorder is stopped even when its stop answers `ERR 500`: the file is
+left on disk (an AVI is finished as far as it can be, with the frames that
+were written), and a second stop answers `ERR not-recording`. After a stop,
+`status` answers `OK idle`: the stop's reply is the only report of how the
+file ended.
+
+Every exit that cleans up (IPC `quit`, `-E`/`--exit-after`, a first
+SIGTERM/SIGINT, a window close) finishes a recording still running, as a
+stop would; a failure is logged. A second signal ends the process at once
+and leaves the files as they are.
+
+WAV and AVI files have 32-bit sizes, so a recording ends at 4 GB: the file
+stops growing there and is finished complete and playable. Its stop answers
+`OK` with ` truncated=size-limit` after the usual fields. Once a file has
+stopped growing (that limit, or a write that failed), `status` still says
+`recording` until the stop, with ` truncated=size-limit` or ` write-failed`
+at the end of its line, and the frame or byte count holds at what the file
+has.
 
 ### WAV Recording
 
 | Command | Description |
 |---------|-------------|
-| `record wav start <path>` | Start recording audio to WAV file |
-| `record wav stop` | Stop recording. Returns `OK <path> <bytes>` |
-| `record wav status` | `OK recording <path> <bytes>` or `OK idle` |
+| `record wav start <path>` | Start recording audio to WAV file: the board's samples, every frame |
+| `record wav stop` | Stop recording. Returns `OK <path> <bytes>`, `OK <path> <bytes> truncated=size-limit` when the file ended at the size limit |
+| `record wav status` | `OK recording <path> <bytes>` (then ` truncated=size-limit` or ` write-failed` once the file has stopped growing) or `OK idle` |
 
 ### YM Recording
 
@@ -586,9 +925,18 @@ Capture audio and video output.
 
 | Command | Description |
 |---------|-------------|
-| `record avi start <path> [quality]` | Start recording video+audio to AVI (default quality: 85) |
-| `record avi stop` | Stop recording. Returns `OK <path> <frames>` |
-| `record avi status` | `OK recording <path> frames=N bytes=N` or `OK idle` |
+| `record avi start <path> [quality]` | Start recording video+audio to AVI (default quality: 85). `ERR AVI recording requires libjpeg ...` in a build without libjpeg |
+| `record avi stop` | Stop recording. Returns `OK <path> <frames>` (the frames in the file), `OK <path> <frames> truncated=size-limit` when the file ended at the size limit |
+| `record avi status` | `OK recording <path> frames=N bytes=N` (then ` truncated=size-limit` or ` write-failed` once the file has stopped growing) or `OK idle` |
+
+The AVI is MJPEG at 50 frames a second with the board's PCM audio. Its
+picture is the machine's canonical frame, the bytes `hash frame` hashes, each
+row shown twice: 768x544 in every build, as `screenshot` saves it. It does
+not show what the window adds to that frame (scanlines, the window's size or
+the render style). The frame is copied at the end of each machine frame and
+compressed and written on a thread of its own; when that thread falls behind
+(the speed limiter off), a frame is written as an empty video chunk, which
+players show as the previous picture, so the video keeps the audio's length.
 
 ```bash
 # Record 5 seconds of audio
@@ -623,7 +971,7 @@ Save and switch between named config presets.
 |---------|-------------|
 | `profile list` | List profiles. Active profile marked with `*`. |
 | `profile current` | Show active profile name |
-| `profile load <name>` | Switch to named profile. Soft settings apply under a pause lease; when `model` or `ram_size` changes, rebuilds the machine on the main thread (same idle path as `config apply`). Load/rebuild failures restore the caller's run state, except `ERR 504 rebuild-still-running` which leaves the machine paused under the in-flight identity |
+| `profile load <name>` | Switch to named profile. Soft settings apply under a pause lease; when `model` or `ram_size` changes, rebuilds the machine on the main thread (same idle path as `config apply`). Load/rebuild failures restore the caller's run state, except `ERR 504 rebuild-still-running` which leaves the machine paused under the in-flight identity; `ERR 409 not-from-event` as an `event` command |
 | `profile save <name>` | Save current config as named profile |
 | `profile delete <name>` | Remove a profile |
 
@@ -637,7 +985,7 @@ Read and write emulator settings.
 | `config get crtc_info` | `OK type=N chip=<name> manufacturer=<name>` |
 | `config get ram_size` | `OK <kb>` — current RAM in KB |
 | `config get silicon_disc` | `OK 0\|1` — Silicon Disc enabled |
-| `config get kbd_layout` | `OK <file>` — the host keymap in use (`resources/*.map`). While a `config set kbd_layout` awaits the next frame, appends ` pending=<file>` |
+| `config get kbd_layout` | `OK <file>` — the host keymap in use (`resources/keymaps/*.map`). While a `config set kbd_layout` awaits the next frame, appends ` pending=<file>` |
 | `config get kbd_layouts` | `OK` then one `*.map` filename per line — the choices the Settings ▸ Input combo offers |
 | `config set kbd_layout <file>` | Switch the host keymap live, the same way the Settings combo does: applied on the main thread on the next frame (`OK (applied on next frame)`). `ERR 400 unknown-kbd-layout` if the file is not one of `config get kbd_layouts`. A switch applied while the Settings dialog is open survives its Cancel |
 | `config get fullscreen` | `OK <0\|1>` — whether the main window is fullscreen right now (the inverse of `[video] scr_window`). While a `config set fullscreen` awaits the next frame, appends ` pending=<0\|1>`. `ERR 503 no-window` when there is no main window (headless) |
@@ -652,7 +1000,8 @@ is read, so a client connecting at launch may see it briefly.
 | `config set ram_size <kb>` | Set RAM size (reset required) |
 | `config get model` | `OK 0`-`3` — live CPC model (0=464, 1=664, 2=6128, 3=6128+). While a `config set model` is staged but not yet applied, appends ` pending=<n>` |
 | `config set model <0-3>` | Stage a model change. Returns `OK (apply required)` — it needs `config apply`, **not** plain `reset`: `reset` only resets the board and will NOT reload the model's ROMs or refit its devices |
-| `config apply` | Rebuild the machine with the staged settings. Runs on the main thread (the request is drained once per frame), so it is safe from any connection. `ERR 500 rebuild-failed code=<n>` if the rebuild fails, `ERR 504 rebuild-not-drained` if the main loop never claimed the request, `ERR 504 rebuild-still-running` if a claimed rebuild outlasted the wait |
+| `config apply` | Rebuild the machine with the staged settings. Runs on the main thread (the request is drained once per frame), so it is safe from any connection. `ERR 500 rebuild-failed code=<n>` if the rebuild fails, `ERR 504 rebuild-not-drained` if the main loop never claimed the request, `ERR 504 rebuild-still-running` if a claimed rebuild outlasted the wait; `ERR 409 not-from-event` as an `event` command |
+| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` ("reset required") and everything applied are. `OK saved to <path>`; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file (or, for one that does not exist yet, its directory) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
 | `config set silicon_disc <0\|1>` | Enable/disable Silicon Disc |
 
 ## Status
@@ -719,13 +1068,25 @@ echo "rom list" | nc -w 1 localhost 6543
 echo "rom load 7 maxam.rom" | nc -w 1 localhost 6543
 ```
 
+## Plotter
+
+HP 7470A plotter emulation. The `export` path is relative to the emulator's
+working directory.
+
+| Command | Description |
+|---------|-------------|
+| `plotter status` | `OK pen=<n> pen_down=0\|1 x=<x> y=<y> segments=<n>` |
+| `plotter export [path]` | Write the current drawing as SVG (default `plotter_output.svg`). Reply `OK exported to <path>`. Errors: `ERR 403 path-traversal-blocked` (absolute path or `..`); `ERR 500 export-failed cannot-open <reason>` (the file could not be created); `ERR 500 export-failed write-error <reason>` (opened, but a write or the final flush failed, e.g. disk full). The token after `export-failed` is stable; `<reason>` is the OS's `strerror` text (locale-dependent, for humans) and runs to the end of the line |
+| `plotter clear` | Discard all drawn segments. `OK` |
+| `plotter` (no or unknown subcommand) | `ERR 400 usage: plotter (status\|export [path]\|clear)` |
+
 ## Serial Interface
 
 | Command | Description |
 |---------|-------------|
-| `serial status` | Report interface/backend configuration and counters |
-| `serial send <byte>` | Inject one received byte |
-| `serial send_string <text>` | Inject text into the receive path |
+| `serial status` | Report interface/backend configuration and counters. `tx_empty`, `rx_available`, `rx_fifo=0-3` and `rx_overrun` are read off the board's serial card (DART channel A RR0/RR1, what the CPC sees at `&FADE`); `rx_pending=N` counts bytes `serial send` and the Serial Terminal queued that are still waiting for room in that three-byte FIFO. `tx_dropped=N` counts bytes the CPC sent that the backend could not deliver (not connected, peer gone, disk full). `backend_connected=0\|1` is the resolved state; for a TCP backend `backend_status` reads `Connecting to host:port` while the connect is in flight, `Connected to …` once it completes and `Disconnected from …` after a refusal or hang-up |
+| `serial send <byte>` | Queue one byte for the CPC to receive. The bridge moves queued bytes into the card's RX FIFO as it has room (at most three per frame, never an overrun). `ERR 409 serial-card-not-on-host-wire` while the card is disabled or the plotter backend owns its wire; `ERR 507 rx-queue-full` past 64 KiB queued |
+| `serial send_string <text>` | Queue text for the CPC to receive, like `serial send` |
 | `serial config get` | Report serial configuration |
 | `serial config set <key> <value>` | Change a serial configuration field |
 
@@ -863,7 +1224,7 @@ echo "input key RETURN" | nc -w 2 localhost 6543
 echo "step frame 500" | nc -w 30 localhost 6543
 
 # Verify screen content
-HASH=$(echo "hash vram" | nc -w 1 localhost 6543)
+HASH=$(echo "hash frame" | nc -w 1 localhost 6543)
 echo "Screen hash: $HASH"
 
 # Take screenshot

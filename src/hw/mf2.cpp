@@ -11,6 +11,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 // The golden master's shadow cells, as offsets into the 8K RAM (its 16K
@@ -148,7 +150,9 @@ void mf2_save(const void* self, void* buf) {
 }
 void mf2_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, kSaveBytes);
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, kSaveBytes);
+  hw_load::norm_bool(static_cast<mf2_state*>(self)->io_prev);
 }
 
 }  // namespace
@@ -158,8 +162,8 @@ extern "C" {
 size_t mf2_state_size(void) { return sizeof(mf2_state); }
 
 Device mf2_init(void* storage) {
-  // NOLINTNEXTLINE(misc-const-correctness): pointer is stored in Device::self
-  // (void*), cannot be const
+  // The pointer is stored in Device::self (void*), so it cannot be const.
+  // NOLINTNEXTLINE(misc-const-correctness)
   mf2_state* f = new (storage) mf2_state();
   return Device{f,        "mf2",   mf2_tick, mf2_dev_reset, mf2_dev_state_size,
                 mf2_save, mf2_load};

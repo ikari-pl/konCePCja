@@ -37,6 +37,24 @@ typedef struct AsicRegs {
 } AsicRegs;
 
 size_t asic_state_size(void);
+// asic.dma_psg_restore (config): re-latch the CPU's PSG register after a DMA
+// LOAD (see asic.cpp g_dma_psg_restore).
+void asic_set_dma_psg_restore(int on);
+/* The SNA v3 "CPC+" chunk `p` (ASIC_PLUS_CHUNK_SIZE bytes): build (RMR2 left
+ * for the caller) / apply (all but RMR2; leaves the ASIC unlocked). The layout
+ * is described at asic_plus_chunk_save in asic.cpp. */
+/* A C header: a C enum cannot name its underlying type. */
+// NOLINTNEXTLINE(performance-enum-size)
+enum {
+  ASIC_PLUS_CHUNK_SIZE = 0x8F8,     /* the whole chunk payload */
+  ASIC_PLUS_CHUNK_RMR2 = 0x8F5,     /* RMR2 as last written (caller-filled) */
+  ASIC_PLUS_CHUNK_UNLOCKED = 0x8F6, /* 1 = the register page is unlocked */
+  ASIC_PLUS_CHUNK_LOCKPOS = 0x8F7   /* the unlock sequence position */
+};
+void asic_plus_chunk_save(const Device* dev, uint8_t* p);
+void asic_plus_chunk_load(const Device* dev, const uint8_t* p);
+void asic_set_locked(const Device* dev, int locked);
+int asic_page_on(const Device* dev);
 Device asic_init(void* storage);
 
 /* model==3 puts the ASIC on the board (gates all decode). A hardware strap set
@@ -88,6 +106,9 @@ uint16_t asic_vid_palette(const Device* dev, int index);
  * byte-identical snapshot, so the video device may skip its per-line
  * re-read (F8 R17). */
 uint32_t asic_vid_gen(const Device* dev);
+/* The pixel (0..15) of the on-screen character a palette write shows from;
+ * 16 = unknown. */
+int asic_vid_pal_offset(const Device* dev);
 
 /* Whether palette entry `index` has been programmed by the Plus. Unset entries
  * read as the classic ink colour in the video Device (one palette RAM, Plus
@@ -112,6 +133,12 @@ void asic_peek(const Device* dev, AsicRegs* out);
 
 /* One raw byte of the register page; offset 0..0x3FFF. */
 uint8_t asic_page_peek(const Device* dev, uint16_t offset);
+
+/* `len` raw bytes of the register page from `offset`, in one copy: the whole
+ * page is 16K, and a frontend's view reads all of it at a frame boundary. The
+ * range must lie within the page (offset + len <= 0x4000). */
+void asic_page_copy(const Device* dev, uint16_t offset, uint8_t* dst,
+                    size_t len);
 
 /* Position in the unlock-knock FSM (debug display). */
 int asic_lock_pos(const Device* dev);
@@ -138,14 +165,18 @@ void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
 
 /* One I/O WRITE event: the unlock-knock snoop (CRTC-select decode, one FSM
  * feed per access), the classic Gate-Array palette snoop, and the RMR2
- * register-page map — asic_tick's three iorq-write arms. */
-void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val);
+ * register-page map — asic_tick's three iorq-write arms. `phase` is the
+ * write's master phase (0..15) from the fast path's T-state timing, -1 =
+ * unknown: a palette / ink write's pixel (asic_vid_pal_offset). */
+void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val,
+                        int phase);
 /* The register-page overlay as a memory event: nonzero = the ASIC claims the
  * access (unlocked, paged in, &4000-&7FFF) — reads answer from the page,
  * writes decode once and veto the RAM underneath (the caller skips the
  * memory seam). */
 int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out);
-int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val);
+int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
+                        int phase);
 /* Nonzero when the register page would claim &4000-&7FFF accesses right now
  * (plugged, unlocked, paged in) — the cheap pre-test the Fast tier's write
  * filter uses before deciding whether a write needs render catch-up. */

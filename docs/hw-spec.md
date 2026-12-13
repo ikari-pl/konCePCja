@@ -408,7 +408,8 @@ tick/reset/state_size/save/load.
   firmware keyboard scan.
 - **PSG AY-3-8912** ([`hardware/psg-device.md`](hardware/psg-device.md)) — reached
   ONLY via `ay.*` (BDIR/BC1 latch/write/read); 16-register file with write masks;
-  tone ÷8-toggle (= f/16·period), 17-bit LFSR noise ÷16, 10-shape envelope ÷256;
+  tone ÷8-toggle (= f/16·period), 17-bit LFSR noise ÷16, 10-shape envelope ÷8 (one 5-bit level step
+  per 8·EP clocks, so a 32-level ramp takes the datasheet's 256·EP);
   reg-14 keyboard column read-back for `ay.kbd_row`. Oracle: legacy synth rates +
   WAV capture measurement (261.6 Hz middle C).
 - **memory** ([`hardware/memory-device.md`](hardware/memory-device.md)) — answers

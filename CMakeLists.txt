@@ -24,6 +24,12 @@ set(KONCPC_VERSION "${CMAKE_MATCH_1}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_SOURCE_DIR}/.release-please-manifest.json")
 project(koncepcja VERSION ${KONCPC_VERSION} LANGUAGES C CXX)
+# Objective-C++ (src/*.mm) must be enabled here, at the top level and before
+# vendor/SDL is added. Enabled later, next to the .mm glob, CMake 4 never set
+# CMAKE_OBJCXX_CREATE_STATIC_LIBRARY and the macOS generate step failed.
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,13 +39,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(WITH_CURL  "Enable libcurl (M4 HTTP)"  OFF)
 option(WITH_JPEG  "Enable libjpeg (AVI rec)"  OFF)
 
-# Modern UI gate (P1.5.1 step 4).  ON = the current ImGui + SDL_GPU
-# build.  OFF = exclude UI-only sources from compilation, leaving the
-# core ready for a future headless main (P1.5.2) to wire up.  OFF is
-# an in-progress state: kon_cpc_ja.cpp still references imgui_state
-# from imgui_ui.h, so a full link with OFF will fail until P1.5.2
-# splits that header.  Defaulting ON keeps every existing build
-# (CI matrix, distro packages, local dev) bit-identical to today.
+# Modern UI gate (P1.5.1 step 4).  ON = the ImGui + SDL_GPU build.  OFF =
+# leave the UI sources out and link a binary that always runs the headless
+# loop, as if -H were given (beads-6oa); test_runner is not built then.
+# Defaulting ON keeps every existing build (CI matrix, distro packages,
+# local dev) as it was.  Mirror of the makefile's KONCPC_MODERN_UI.
 option(KONCPC_BUILD_MODERN_UI "Build the ImGui + SDL_GPU modern UI" ON)
 
 # ── Git hash ─────────────────────────────────────────────
@@ -53,6 +57,16 @@ execute_process(
 
 # ── SDL3 from vendor submodule ───────────────────────────
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+# A vcpkg -static triplet (what CI and the release zips use) builds freetype,
+# libpng and zlib as static libraries against the static C++ runtime. Link
+# ours, SDL and googletest the same way, so koncepcja.exe needs no DLL beside
+# it. With a dynamic triplet everything stays on the DLL runtime as before.
+set(KONCPC_STATIC_CRT OFF)
+if(MSVC AND VCPKG_TARGET_TRIPLET MATCHES "-static$")
+    set(KONCPC_STATIC_CRT ON)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 set(SDL_STATIC ON  CACHE BOOL "" FORCE)
 set(SDL_TEST   OFF CACHE BOOL "" FORCE)
 add_subdirectory(vendor/SDL EXCLUDE_FROM_ALL)
@@ -86,7 +100,6 @@ else()
         LANGUAGE OBJCXX
         COMPILE_FLAGS "-x objective-c++"
     )
-    enable_language(OBJCXX)
 endif()
 
 # ── UI-only source files (P1.5.1 step 4) ─────────────────
@@ -99,16 +112,26 @@ endif()
 # regressions because the modern build still compiles them as today.
 # Keep this list in sync with MODERN_UI_FILES in the makefile.
 set(MODERN_UI_FILES
-    imgui_ui imgui_ui_host devtools_ui command_palette workspace_layout
-    video
+    imgui_ui imgui_ui_host devtools_ui debug_target_local command_palette
+    workspace_layout
 )
 list(JOIN MODERN_UI_FILES "|" MODERN_UI_FILES_JOINED)
 set(MODERN_UI_SOURCES_REGEX "src/(${MODERN_UI_FILES_JOINED})\\.cpp$")
 
+# The UI-free build is also SDL-free (beads-29zx, decision D5 on beads-cv2):
+# it links no SDL library, only SDL's headers for the types the shared input
+# code still names. These files are nothing but SDL host code (window, GPU,
+# test window) and leave with the UI, as does the native macOS menu.
+# Keep this list in sync with SDL_HOST_FILES in the makefile.
+set(SDL_HOST_FILES video_host video_gpu test_window)
+list(JOIN SDL_HOST_FILES "|" SDL_HOST_FILES_JOINED)
+set(SDL_HOST_SOURCES_REGEX "src/(${SDL_HOST_FILES_JOINED})\\.cpp$")
+
 if(NOT KONCPC_BUILD_MODERN_UI)
-    message(STATUS "KONCPC_BUILD_MODERN_UI=OFF — excluding modern UI sources from koncepcja_lib")
-    message(STATUS "  Note: full link will fail until P1.5.2 lands a headless main and an ImGui-free imgui_ui.h split.")
+    message(STATUS "KONCPC_BUILD_MODERN_UI=OFF — excluding modern UI and SDL host sources from koncepcja_lib; no SDL is linked")
     list(FILTER APP_SOURCES EXCLUDE REGEX "${MODERN_UI_SOURCES_REGEX}")
+    list(FILTER APP_SOURCES EXCLUDE REGEX "${SDL_HOST_SOURCES_REGEX}")
+    list(FILTER APP_SOURCES EXCLUDE REGEX ".*\\.mm$")
 endif()
 
 # ── Vendored ImGui sources ───────────────────────────────
@@ -154,8 +177,12 @@ target_include_directories(koncepcja_lib PUBLIC
     ${CMAKE_SOURCE_DIR}/vendor/portable-file-dialogs
 )
 
+if(KONCPC_BUILD_MODERN_UI)
+    target_link_libraries(koncepcja_lib PUBLIC SDL3::SDL3-static)
+else()
+    target_link_libraries(koncepcja_lib PUBLIC SDL3::Headers)
+endif()
 target_link_libraries(koncepcja_lib PUBLIC
-    SDL3::SDL3-static
     Freetype::Freetype
     PNG::PNG
     ZLIB::ZLIB
@@ -192,8 +219,10 @@ target_compile_definitions(koncepcja_lib PUBLIC KONCPC_VERSION_STRING="v${PROJEC
 # Modern-UI guard define (P1.5.1 step 4).  Source files that have
 # optional ImGui paths (currently: macos_menu.mm) check this to skip
 # ImGui-only code in headless builds.
+# KONCPC_SDL marks the code that talks to SDL (beads-29zx); only the UI
+# build has it.
 if(KONCPC_BUILD_MODERN_UI)
-    target_compile_definitions(koncepcja_lib PUBLIC KONCPC_MODERN_UI)
+    target_compile_definitions(koncepcja_lib PUBLIC KONCPC_MODERN_UI KONCPC_SDL)
 endif()
 
 if(WIN32)
@@ -231,6 +260,11 @@ if(MSVC)
         /wd4201 /wd4244 /wd4267 /wd4100
         /utf-8
         /permissive-
+        # Compile a target's files in parallel. Without it MSBuild builds one
+        # file at a time per project, and `cmake --build -j` only overlaps
+        # whole projects (7-10 min builds on 4-core CI runners). PUBLIC, so
+        # the test runner and the executable get it too.
+        /MP
     )
     # msvc_compat.h is included via koncepcja.h (#ifdef _MSC_VER)
     # NOT force-included via /FI — that pollutes Windows SDK headers
@@ -267,11 +301,24 @@ set_source_files_properties(${VENDOR_TEXTEDITOR_SOURCES} PROPERTIES
 add_executable(koncepcja main.cpp)
 target_link_libraries(koncepcja PRIVATE koncepcja_lib)
 
+# tools/fb_dump: copies the latest frame out of a running core's frame ring
+# (beads-0ir.3, docs/protocol/fb-ring-v1.md). Plain C, no emulator headers;
+# test/integrated/kcpc/test_fb_ring.py runs it.
+add_executable(fb_dump tools/fb_dump.c)
+set_target_properties(fb_dump PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(fb_dump PRIVATE rt)
+endif()
+
 if(WIN32)
-    # Link as a Windows GUI app (no console window) for Release
-    set_target_properties(koncepcja PROPERTIES
-        WIN32_EXECUTABLE $<NOT:$<CONFIG:Debug>>
-    )
+    # Link as a Windows GUI app (no console window) for Release. The UI-free
+    # build has no window at all: it stays a console program, so the startup
+    # manifest and the logs reach the terminal that started it.
+    if(KONCPC_BUILD_MODERN_UI)
+        set_target_properties(koncepcja PROPERTIES
+            WIN32_EXECUTABLE $<NOT:$<CONFIG:Debug>>
+        )
+    endif()
     # Embed the application icon.  Without an ICON resource the executable
     # shows the generic Windows binary icon in Explorer, the taskbar and
     # Alt-Tab.  The .rc references koncepcja.ico relative to its own
@@ -306,46 +353,62 @@ if(WIN32)
 endif()
 
 # ── Test executable ──────────────────────────────────────
-# googletest: use local directory if present, otherwise fetch from GitHub
-set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
-set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-if(EXISTS "${CMAKE_SOURCE_DIR}/googletest/CMakeLists.txt")
-    add_subdirectory(googletest EXCLUDE_FROM_ALL)
+# The unit tests cover the modern UI too (DevTools render tests, the pause
+# hub, the command palette), so they link only into a UI build. A
+# KONCPC_BUILD_MODERN_UI=OFF build is the `koncepcja -H` binary alone; CI
+# checks it end to end (headless_smoke --ui-free, ipc_harness under -H).
+if(NOT KONCPC_BUILD_MODERN_UI)
+    message(STATUS "KONCPC_BUILD_MODERN_UI=OFF — test_runner not built")
 else()
-    include(FetchContent)
-    FetchContent_Declare(
-        googletest
-        GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG        v1.15.2
-        GIT_SHALLOW    TRUE
+    # googletest: use local directory if present, otherwise fetch from GitHub
+    if(KONCPC_STATIC_CRT)
+        set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
+    else()
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    endif()
+    set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/googletest/CMakeLists.txt")
+        add_subdirectory(googletest EXCLUDE_FROM_ALL)
+    else()
+        include(FetchContent)
+        FetchContent_Declare(
+            googletest
+            GIT_REPOSITORY https://github.com/google/googletest.git
+            GIT_TAG        v1.15.2
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(googletest)
+    endif()
+
+    # Recursive: the makefile uses find, so test/hw (board_smoke, crtc, asic,
+    # fuse/sst conformance, ...) must be in too — a plain GLOB silently dropped
+    # them from the MSVC test_runner (beads-r9b2). No fixture .cpp live under
+    # test/ (only test/main.cpp has main()).
+    file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS test/*.cpp)
+
+    add_executable(test_runner ${TEST_SOURCES})
+    target_include_directories(test_runner PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/test
     )
-    FetchContent_MakeAvailable(googletest)
+    target_link_libraries(test_runner PRIVATE
+        koncepcja_lib
+        gtest
+        gmock
+    )
+
+    # Absolute source-tree path so version_source_test can find the manifest whatever
+    # directory ctest launches from.  TEST-ONLY: as a PUBLIC define on koncepcja_lib
+    # it baked the build machine's path into every shipped object.
+    target_compile_definitions(test_runner PRIVATE KONCPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+
+    if(MSVC)
+        # Relax warnings for test code
+        target_compile_options(test_runner PRIVATE /W3 /wd4201 /wd4244 /wd4267 /wd4100)
+    endif()
+
+    # Register tests with CTest
+    include(CTest)
+    add_test(NAME unit_tests COMMAND test_runner --gtest_shuffle)
 endif()
-
-file(GLOB TEST_SOURCES CONFIGURE_DEPENDS test/*.cpp)
-
-add_executable(test_runner ${TEST_SOURCES})
-target_include_directories(test_runner PRIVATE
-    ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/test
-)
-target_link_libraries(test_runner PRIVATE
-    koncepcja_lib
-    gtest
-    gmock
-)
-
-# Absolute source-tree path so version_source_test can find the manifest whatever
-# directory ctest launches from.  TEST-ONLY: as a PUBLIC define on koncepcja_lib
-# it baked the build machine's path into every shipped object.
-target_compile_definitions(test_runner PRIVATE KONCPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-
-if(MSVC)
-    # Relax warnings for test code
-    target_compile_options(test_runner PRIVATE /W3 /wd4201 /wd4244 /wd4267 /wd4100)
-endif()
-
-# Register tests with CTest
-include(CTest)
-add_test(NAME unit_tests COMMAND test_runner --gtest_shuffle)

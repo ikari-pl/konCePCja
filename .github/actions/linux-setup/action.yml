@@ -1,0 +1,100 @@
+name: Linux build setup
+description: >-
+  Submodules, apt packages (downloads cached), vendored SDL3 (patched, cached)
+  and ccache, for every job that builds konCePCja on ubuntu. Run it right
+  after actions/checkout.
+inputs:
+  ccache-key:
+    description: One ccache per job kind, so jobs with different flags do not evict each other.
+    required: true
+  extra-packages:
+    description: apt packages this job needs beyond the build dependencies.
+    default: ''
+runs:
+  using: composite
+  steps:
+    # actions/checkout has no retry for submodule fetches, and a transient
+    # "Empty reply from server" from the SDL host used to redden a run
+    # (run 30524543939, passed on re-run with no code change). Retry the fetch
+    # instead of the whole job (beads-rbtp).
+    - name: Fetch submodules (retried)
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          git submodule update --init --recursive --depth=1 && exit 0
+          echo "submodule fetch attempt $i failed; retrying in 15s" >&2
+          sleep 15
+        done
+        echo "submodule fetch failed after 3 attempts" >&2
+        exit 1
+
+    # The .deb downloads are cached because the Ubuntu mirror is sometimes
+    # very slow: one Coverage run spent 8m45s fetching 28.7 MB at 54 kB/s.
+    # apt still runs `update` and installs whatever version is current; the
+    # cache only saves downloading a .deb it already has.
+    - name: Compute the apt cache key
+      id: apt-key
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.extra-packages }}
+      run: |
+        sum=$( { printf '%s' "$PACKAGES"; cat .github/actions/linux-setup/action.yml; } | sha256sum | cut -c1-12)
+        echo "key=apt-debs-$ImageOS-$ImageVersion-$sum" >> "$GITHUB_OUTPUT"
+        echo "prefix=apt-debs-$ImageOS-" >> "$GITHUB_OUTPUT"
+    - name: Restore the apt download cache
+      id: apt-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/apt-debs
+        key: ${{ steps.apt-key.outputs.key }}
+        restore-keys: ${{ steps.apt-key.outputs.prefix }}
+    - name: Install dependencies
+      shell: bash
+      run: |
+        mkdir -p ~/apt-debs/partial
+        sudo apt-get -o Acquire::Retries=5 update
+        sudo apt-get -o Acquire::Retries=5 -o Dir::Cache::Archives="$HOME/apt-debs" install -y \
+          pkg-config cmake libfreetype6-dev zlib1g-dev libpng-dev \
+          libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+          libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
+          libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev libdecor-0-dev \
+          ${{ inputs.extra-packages }}
+        sudo rm -rf ~/apt-debs/partial ~/apt-debs/lock
+    - name: Save the apt download cache
+      if: steps.apt-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/apt-debs
+        key: ${{ steps.apt-key.outputs.key }}
+
+    - name: Apply SDL patches
+      shell: bash
+      run: |
+        for p in vendor/sdl-patches/*.patch; do
+          [ -f "$p" ] && git -C vendor/SDL apply "../../$p"
+        done
+    - name: Cache vendored SDL3
+      id: cache-sdl
+      uses: actions/cache@v4
+      with:
+        path: vendor/SDL/install
+        key: sdl3-linux-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch') }}
+    - name: Build vendored SDL3
+      if: steps.cache-sdl.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        cd vendor/SDL
+        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
+        cmake --build build -j 3
+        cmake --install build
+
+    # After the SDL build on purpose: CMake would read CXX="ccache g++" as a
+    # compiler named ccache. The makefile honours CXX from the environment.
+    - name: Set up ccache
+      uses: hendrikmuhs/ccache-action@v1.2
+      with:
+        key: ${{ inputs.ccache-key }}
+        max-size: 400M
+    - name: Compile through ccache
+      shell: bash
+      run: echo "CXX=ccache g++" >> "$GITHUB_ENV"

@@ -3,6 +3,7 @@
 #include "keyboard.h"
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -656,7 +657,8 @@ void InputMapper::init() {
   CPCkeysFromSDLkeysym.clear();
   SDLkeysFromChars.clear();
 
-  std::string const layout_file = CPC->resources_path + "/" + CPC->kbd_layout;
+  std::string const layout_file =
+      keymap_dir(CPC->resources_path) + "/" + CPC->kbd_layout;
   load_layout(layout_file);
 
   for (const auto& [caprice_key, pc_key] : SDLkeysymFromCPCkeys) {
@@ -674,12 +676,18 @@ void InputMapper::init() {
   }
 }
 
+std::string InputMapper::keymap_dir(const std::string& resources_path) {
+  const std::string dir = resources_path + "/keymaps";
+  std::error_code ec;
+  return std::filesystem::is_directory(dir, ec) ? dir : resources_path;
+}
+
 std::vector<std::string> InputMapper::host_layout_files(
     const std::string& resources_path) {
   std::vector<std::string> files;
   std::error_code ec;
   for (const auto& entry :
-       std::filesystem::directory_iterator(resources_path, ec)) {
+       std::filesystem::directory_iterator(keymap_dir(resources_path), ec)) {
     if (!entry.is_regular_file(ec)) continue;
     if (entry.path().extension() != ".map") continue;
     files.push_back(entry.path().filename().string());
@@ -697,8 +705,12 @@ namespace {
 // Folds an SDL keysym + live modifier state into the PCKey lookup form.
 PCKey pckey_from_keysym(SDL_Keycode key, SDL_Keymod mod) {
   PCKey sdl_key = key;
-  if (mod & SDL_KMOD_SHIFT) sdl_key |= MOD_PC_SHIFT;
-  if (mod & SDL_KMOD_CTRL) sdl_key |= MOD_PC_CTRL;
+  // A modifier on its own is that key (LSHIFT → CPC_LSHIFT, LCTRL →
+  // CPC_CONTROL); only other keys carry its modifier bit.
+  bool const is_shift_key = (key == SDLK_LSHIFT || key == SDLK_RSHIFT);
+  bool const is_ctrl_key = (key == SDLK_LCTRL || key == SDLK_RCTRL);
+  if ((mod & SDL_KMOD_SHIFT) != 0 && !is_shift_key) sdl_key |= MOD_PC_SHIFT;
+  if ((mod & SDL_KMOD_CTRL) != 0 && !is_ctrl_key) sdl_key |= MOD_PC_CTRL;
   // Map right alt to Mode (AltGr). Not clear what determines whether SDL uses
   // one or the other and if both can happen together.
   if (mod & (SDL_KMOD_MODE | SDL_KMOD_RALT)) sdl_key |= MOD_PC_MODE;
@@ -737,6 +749,11 @@ CapriceKey InputMapper::CPCkeyFromKeysym(SDL_Keycode key, SDL_Keymod mod) {
   return cpc_key->second;
 }
 
+int InputMapper::CPCkeyFromName(const std::string& name) {
+  auto const it = CPCkeysFromStrings.find(name);
+  return it == CPCkeysFromStrings.end() ? -1 : static_cast<int>(it->second);
+}
+
 std::string InputMapper::CPCkeyToString(const CapriceKey cpc_key) {
   if (cpc_key == kNoScancode) return "UNKNOWN";
   for (const auto& [str, keycode] : CPCkeysFromStrings) {
@@ -756,8 +773,21 @@ std::string format_pckey(PCKey pckey) {
   std::string s;
   if (mod & SDL_KMOD_CTRL) s += "Ctrl+";
   if (mod & SDL_KMOD_SHIFT) s += "Shift+";
+#ifdef KONCPC_SDL
   const char* name = SDL_GetKeyName(key);
   s += (name != nullptr && *name != '\0') ? name : "?";
+#else
+  // The SDL-free build (beads-29zx) has no keymap to ask, and nothing that
+  // shows these labels but IPC text. Name the keys a binding uses most, the
+  // way SDL_GetKeyName does: F-keys, and printable keys upper-cased.
+  if (key >= SDLK_F1 && key <= SDLK_F12) {
+    s += "F" + std::to_string(key - SDLK_F1 + 1);
+  } else if (key > 0x20 && key < 0x7F) {
+    s += static_cast<char>(std::toupper(static_cast<int>(key)));
+  } else {
+    s += "?";
+  }
+#endif
   return s;
 }
 }  // namespace
@@ -803,44 +833,6 @@ void InputMapper::set_joystick_emulation() {
   }
 }
 
-CPCScancode InputMapper::CPCscancodeFromJoystickButton(
-    SDL_JoyButtonEvent jbutton) {
-  static constexpr CPC_KEYS fire[2][2] = {
-      {CPC_J0_FIRE1, CPC_J0_FIRE2},
-      {CPC_J1_FIRE1, CPC_J1_FIRE2},
-  };
-  if (jbutton.which > 1 || jbutton.button > 1) return kNoScancode;
-  return cpc_kbd[CPC->keyboard][fire[jbutton.which][jbutton.button]];
-}
-
-void InputMapper::CPCscancodeFromJoystickAxis(SDL_JoyAxisEvent jaxis,
-                                              CPCScancode* cpc_key,
-                                              bool& release) {
-  // Axes 0/2 steer left-right, axes 1/3 up-down; two joysticks supported.
-  static constexpr CPC_KEYS dir_neg[2][2] = {
-      {CPC_J0_LEFT, CPC_J0_UP},
-      {CPC_J1_LEFT, CPC_J1_UP},
-  };
-  static constexpr CPC_KEYS dir_pos[2][2] = {
-      {CPC_J0_RIGHT, CPC_J0_DOWN},
-      {CPC_J1_RIGHT, CPC_J1_DOWN},
-  };
-  if (jaxis.which > 1 || jaxis.axis > 3) return;
-  const int joy = jaxis.which;
-  const int dir = jaxis.axis & 1;  // 0 = horizontal, 1 = vertical
-
-  if (jaxis.value < -JOYSTICK_AXIS_THRESHOLD) {
-    cpc_key[0] = cpc_kbd[CPC->keyboard][dir_neg[joy][dir]];
-  } else if (jaxis.value > JOYSTICK_AXIS_THRESHOLD) {
-    cpc_key[0] = cpc_kbd[CPC->keyboard][dir_pos[joy][dir]];
-  } else {
-    // Centered: release both directions of this axis.
-    cpc_key[0] = cpc_kbd[CPC->keyboard][dir_neg[joy][dir]];
-    cpc_key[1] = cpc_kbd[CPC->keyboard][dir_pos[joy][dir]];
-    release = true;
-  }
-}
-
 InputMapper::InputMapper(t_CPC* CPC) : CPC(CPC) {}
 
 #include "keyboard_manager.h"
@@ -864,6 +856,29 @@ constexpr byte kShiftScancode = 0x25;
 constexpr byte kControlScancode = 0x27;
 
 }  // namespace
+
+void kbd_matrix_set_line(std::atomic<byte> keyboard_matrix[], int row, int bit,
+                         bool pressed) {
+  if (row < 0 || row >= kKbdMatrixRows || bit < 0 || bit > 7) return;
+  std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
+  set_matrix_line(keyboard_matrix, static_cast<byte>((row << 4) | bit),
+                  pressed);
+}
+
+void kbd_matrix_release_all(std::atomic<byte> keyboard_matrix[]) {
+  std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
+  for (int row = 0; row < 16; ++row) {
+    keyboard_matrix[row].store(0xFF, std::memory_order_relaxed);
+  }
+}
+
+void kbd_matrix_read(const std::atomic<byte> keyboard_matrix[],
+                     byte rows[kKbdMatrixRows]) {
+  std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
+  for (int row = 0; row < kKbdMatrixRows; ++row) {
+    rows[row] = keyboard_matrix[row].load(std::memory_order_relaxed);
+  }
+}
 
 void applyKeypressDirect(CPCScancode cpc_key,
                          std::atomic<byte> keyboard_matrix[], bool pressed,

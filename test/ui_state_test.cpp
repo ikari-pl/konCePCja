@@ -1,7 +1,16 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "host_state.h"
+#include "host_surface.h"
 #include "imgui.h"
 #include "imgui_ui.h"
+#include "ipc_mru.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "video_host.h"
@@ -9,7 +18,7 @@
 extern t_CPC CPC;
 extern ImGuiUIState imgui_state;
 extern video_plugin* vid_plugin;
-extern SDL_Surface* back_surface;
+extern HostSurface* back_surface;
 extern SDL_Window* mainSDLWindow;
 
 // Uses the real imgui_close_menu() — no duplication of logic.
@@ -18,6 +27,17 @@ class UIStateTest : public ::testing::Test {
  protected:
   void SetUp() override {
     // Reset all UI state to defaults
+    imgui_state = ImGuiUIState{};
+    CPC.paused = false;
+  }
+  // imgui_state is a process-wide global that production code READS: while
+  // show_options is set, ipc_mru_apply_staged() applies nothing, because the
+  // Settings dialog then holds uncommitted edits a config save would persist.
+  // Resetting only in SetUp leaves whichever of these tests ran last holding
+  // a dialog open for every suite that runs after it — which is how IpcMru.*
+  // failed in the coverage job, whose suite order differs from the default.
+  // Own the global on the way out as well as on the way in.
+  void TearDown() override {
     imgui_state = ImGuiUIState{};
     CPC.paused = false;
   }
@@ -207,6 +227,31 @@ TEST_F(UIStateTest, ToastErrorAddsToQueueWithLongerDuration) {
                   ImGuiUIState::TOAST_DURATION * 1.5f);
 }
 
+// A reset over the text IPC toasts "Machine reset" from the IPC thread while
+// the render thread ages and drops the toasts. Unguarded, the two tore the
+// deque and the GUI core died under a KCPC client (beads-um90).
+TEST_F(UIStateTest, ToastsFromAnotherThreadWhileTheRenderThreadTicks) {
+  constexpr int kToasts = 200000;
+  std::atomic<bool> done{false};
+  std::thread ipc([&done] {
+    for (int i = 0; i < kToasts; ++i) imgui_toast_info("Machine reset");
+    done.store(true, std::memory_order_release);
+  });
+  std::vector<ImGuiUIState::Toast> shown;
+  std::size_t most = 0;
+  while (!done.load(std::memory_order_acquire)) {
+    // Half the time every toast expires, so the tick erases while the other
+    // thread pushes and pops.
+    imgui_toasts_tick(ImGuiUIState::TOAST_DURATION * 0.6f, shown);
+    most = std::max(most, shown.size());
+    for (auto const& t : shown) ASSERT_EQ(t.message, "Machine reset");
+  }
+  ipc.join();
+  imgui_toasts_tick(0.0f, shown);
+  EXPECT_LE(most, static_cast<std::size_t>(ImGuiUIState::MAX_TOASTS));
+  EXPECT_LE(shown.size(), static_cast<std::size_t>(ImGuiUIState::MAX_TOASTS));
+}
+
 TEST_F(UIStateTest, ToastsCappedAtMax) {
   for (int i = 0; i < ImGuiUIState::MAX_TOASTS + 3; i++) {
     imgui_toast_info("Toast " + std::to_string(i));
@@ -281,8 +326,8 @@ TEST_F(UIStateTest, FileDialogActionsAreDistinct) {
 // ─── Drive LEDs ──────────────────────────────────
 
 TEST_F(UIStateTest, DriveLEDsStartOff) {
-  EXPECT_FALSE(imgui_state.drive_a_led);
-  EXPECT_FALSE(imgui_state.drive_b_led);
+  EXPECT_FALSE(g_host_status.drive_a_led);
+  EXPECT_FALSE(g_host_status.drive_b_led);
 }
 
 // ─── Memory tool defaults ────────────────────────
@@ -299,8 +344,8 @@ TEST_F(UIStateTest, MemoryToolDefaultFilterOff) {
 // ─── Tape state ──────────────────────────────────
 
 TEST_F(UIStateTest, TapeBlocksStartEmpty) {
-  EXPECT_TRUE(imgui_state.tape_block_offsets.empty());
-  EXPECT_EQ(imgui_state.tape_current_block, 0);
+  EXPECT_TRUE(g_host_tape.block_offsets.empty());
+  EXPECT_EQ(g_host_tape.current_block, 0);
 }
 
 TEST_F(UIStateTest, TapeWaveformModeDefault) {
@@ -353,20 +398,20 @@ TEST_F(UIStateTest, AllDialogsCanBeClosed) {
   EXPECT_FALSE(imgui_state.show_vkeyboard);
 }
 
-// ─── MRU (recent files) via imgui_mru_push ───────
+// ─── MRU (recent files) via koncpc_mru_push ───────
 
 TEST_F(UIStateTest, MruPushAddsPath) {
   std::vector<std::string> list;
-  imgui_mru_push(list, "/path/to/game.dsk");
+  koncpc_mru_push(list, "/path/to/game.dsk");
   EXPECT_EQ(list.size(), 1u);
   EXPECT_EQ(list[0], "/path/to/game.dsk");
 }
 
 TEST_F(UIStateTest, MruPushDuplicateMovesToFront) {
   std::vector<std::string> list;
-  imgui_mru_push(list, "/a.dsk");
-  imgui_mru_push(list, "/b.dsk");
-  imgui_mru_push(list, "/a.dsk");
+  koncpc_mru_push(list, "/a.dsk");
+  koncpc_mru_push(list, "/b.dsk");
+  koncpc_mru_push(list, "/a.dsk");
   EXPECT_EQ(list.size(), 2u);
   EXPECT_EQ(list[0], "/a.dsk");
   EXPECT_EQ(list[1], "/b.dsk");

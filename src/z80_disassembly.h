@@ -45,6 +45,13 @@ std::ostream& operator<<(std::ostream& os, const DisassembledCode& code);
 
 DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
                                  std::vector<dword>& called_points);
+// The same, reading the instruction's bytes through `read` instead of the
+// machine's memory: a --connect frontend disassembles its copy of a remote
+// core's memory (beads-3sp.6). `read` gets `context` back.
+using Z80ByteReader = byte (*)(const void* context, word addr);
+DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
+                                 std::vector<dword>& called_points,
+                                 Z80ByteReader read, const void* context);
 DisassembledCode disassemble(const std::vector<word>& entry_points);
 
 // konCePCja debug helpers

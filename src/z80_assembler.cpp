@@ -4,7 +4,9 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <sstream>
+#include <string>
 
 #include "log.h"
 #include "z80_opcode_table.h"
@@ -323,8 +325,9 @@ bool Z80Assembler::eval_expr(const std::string& expr,
         return true;
       }
       if (t.type == ExprTokenType::SYMBOL) {
-        // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-        // mutated (out-param/compound-assign/loop/reference)
+        // clang-tidy FP — variable is mutated
+        // (out-param/compound-assign/loop/reference)
+        // NOLINTNEXTLINE(misc-const-correctness)
         std::string upper;
         for (auto c : t.text)
           upper += static_cast<char>(toupper(static_cast<unsigned char>(c)));
@@ -548,11 +551,13 @@ bool Z80Assembler::is_directive(const std::string& mnemonic) {
 namespace {
 int count_defb_bytes(const std::string& operands) {
   int count = 0;
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool in_string = false;
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   int item_count = 0;
 
   for (char const c : operands) {
@@ -581,11 +586,13 @@ int count_defb_bytes(const std::string& operands) {
 // Count commas outside strings to determine DEFW item count
 namespace {
 int count_comma_items(const std::string& operands) {
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   int count = 1;
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool in_string = false;
   for (char const c : operands) {
     if (c == '"') in_string = !in_string;
@@ -666,8 +673,8 @@ bool Z80Assembler::encode_directive(const Line& line,
         if (!eval_expr(expr, symbols,
                        current_addr + static_cast<word>(output.size()), val,
                        error)) {
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation):
-          // one-shot error-message prefix; += offers no measurable benefit
+          // one-shot error-message prefix; += offers no measurable benefit.
+          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
           error = "in DEFB: " + error;
           return false;
         }
@@ -693,8 +700,8 @@ bool Z80Assembler::encode_directive(const Line& line,
         if (!eval_expr(expr, symbols,
                        current_addr + static_cast<word>(output.size()), val,
                        error)) {
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation):
-          // one-shot error-message prefix; += offers no measurable benefit
+          // one-shot error-message prefix; += offers no measurable benefit.
+          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
           error = "in DEFW: " + error;
           return false;
         }
@@ -1001,8 +1008,9 @@ bool Z80Assembler::encode_instruction(
     const std::string& mnemonic, const std::string& operands,
     const std::map<std::string, word>& symbols, word current_addr,
     std::vector<byte>& output, std::string& error) {
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   OperandMatch match;
   if (!try_match_opcode(mnemonic, operands, symbols, current_addr, match,
                         error))
@@ -1099,11 +1107,13 @@ bool Z80Assembler::encode_instruction(
 bool Z80Assembler::pass1(std::vector<Line>& lines,
                          std::map<std::string, word>& symbols,
                          std::vector<AsmError>& errors) {
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   word current_addr = 0;
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool hit_end = false;
 
   for (auto& line : lines) {
@@ -1188,19 +1198,23 @@ bool Z80Assembler::pass1(std::vector<Line>& lines,
 
 bool Z80Assembler::pass2(const std::vector<Line>& lines,
                          const std::map<std::string, word>& symbols,
-                         std::vector<AsmError>& errors, bool write_memory,
+                         std::vector<AsmError>& errors,
+                         std::vector<std::pair<word, byte>>* writes,
                          word& start_addr, word& end_addr, int& bytes_written) {
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   word current_addr = 0;
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool first_byte = true;
   start_addr = 0;
   end_addr = 0;
   bytes_written = 0;
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool hit_end = false;
 
   for (auto& line : lines) {
@@ -1255,9 +1269,7 @@ bool Z80Assembler::pass2(const std::vector<Line>& lines,
         first_byte = false;
       }
       for (byte const b : output) {
-        if (write_memory) {
-          z80_write_mem(current_addr, b);
-        }
+        if (writes != nullptr) writes->emplace_back(current_addr, b);
         current_addr++;
         bytes_written++;
       }
@@ -1270,7 +1282,8 @@ bool Z80Assembler::pass2(const std::vector<Line>& lines,
 
 // ── Public API ──
 
-AsmResult Z80Assembler::assemble(const std::string& source) {
+AsmResult Z80Assembler::assemble(const std::string& source,
+                                 const AsmCommit& commit) {
   z80_opcode_table_init();
 
   AsmResult result;
@@ -1290,11 +1303,20 @@ AsmResult Z80Assembler::assemble(const std::string& source) {
     return result;
   }
 
-  // Pass 2: encode and write
-  if (!pass2(lines, result.symbols, result.errors, true, result.start_addr,
-             result.end_addr, result.bytes_written)) {
+  // Pass 2: encode, then write what was encoded as one change
+  std::vector<std::pair<word, byte>> writes;
+  bool const encoded =
+      pass2(lines, result.symbols, result.errors, &writes, result.start_addr,
+            result.end_addr, result.bytes_written);
+  if (!writes.empty() && !commit(writes.size(), [&writes] {
+        for (auto const& [addr, b] : writes) z80_write_mem(addr, b);
+      })) {
+    result.bytes_written = 0;
+    result.machine_busy = true;
+    result.errors.push_back({0, "the machine is busy: nothing was written"});
     return result;
   }
+  if (!encoded) return result;
 
   result.success = true;
   return result;
@@ -1319,7 +1341,7 @@ AsmResult Z80Assembler::check(const std::string& source) {
     return result;
   }
 
-  if (!pass2(lines, result.symbols, result.errors, false, result.start_addr,
+  if (!pass2(lines, result.symbols, result.errors, nullptr, result.start_addr,
              result.end_addr, result.bytes_written)) {
     return result;
   }

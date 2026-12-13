@@ -6,6 +6,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 struct printer_state {
@@ -69,7 +71,9 @@ void printer_save(const void* self, void* buf) {
 }
 void printer_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, kSaveBytes);
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, kSaveBytes);
+  hw_load::norm_bool(static_cast<printer_state*>(self)->access_prev);
 }
 
 }  // namespace
@@ -79,8 +83,8 @@ extern "C" {
 size_t printer_state_size(void) { return sizeof(printer_state); }
 
 Device printer_init(void* storage) {
-  // NOLINTNEXTLINE(misc-const-correctness): pointer is stored in Device::self
-  // (void*), cannot be const
+  // The pointer is stored in Device::self (void*), so it cannot be const.
+  // NOLINTNEXTLINE(misc-const-correctness)
   printer_state* p = new (storage) printer_state();
   return Device{p,
                 "printer",

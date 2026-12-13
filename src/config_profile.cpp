@@ -6,6 +6,7 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 
 #include "imgui_ui_testable.h"  // RAM_SIZES / SAMPLE_RATE_COUNT: the one list
 #include "koncepcja.h"
@@ -171,9 +172,10 @@ std::string ConfigProfileManager::load(const std::string& name) {
   CPC.scr_scale = p.scr_scale;
   CPC.scr_oglscanlines = p.scr_scanlines;
   CPC.snd_enabled = p.snd_enabled;
-  CPC.snd_playback_rate = p.snd_playback_rate;  // sanitize() bounded it
-  CPC.snd_bits = p.snd_bits;
-  CPC.snd_stereo = p.snd_stereo;
+  // The profile's playback_rate/bits/stereo are kept in the file but not
+  // applied: the board makes one audio format, and the SDL stream (opened
+  // already) and the WAV/AVI headers must say that one (beads-lltf).
+  cpc_force_board_audio_format(CPC);
   CPC.snd_volume = p.snd_volume;
   audio_apply_volume();  // gain lives on the SDL stream — push the new value
   CPC.joystick_emulation = static_cast<JoystickEmulation>(p.joystick_emulation);

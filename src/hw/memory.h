@@ -36,6 +36,8 @@ typedef struct MemRegs {
 size_t mem_state_size(void);
 Device mem_init(void* storage);
 void mem_peek(const Device* dev, MemRegs* out);
+/* RMR2 as last written, without the register-page membank (see asic). */
+uint8_t mem_cart_rmr2(const Device* dev);
 
 /* Load ROM contents (up to 16K each). Persist across reset (they are the
  * firmware). */
@@ -59,11 +61,45 @@ void mem_attach_expansion(const Device* dev, uint8_t* buf, size_t len);
 void mem_attach_rom(const Device* dev, uint8_t n, const uint8_t* data);
 
 /* Plus (6128+) cartridge: overlay the low/high ROM windows with a parsed CPR
- * image (`bytes` = whole 16K banks, caller-owned, up to 32 banks). Enables
+ * image (`bytes` = whole 16K banks, caller-owned: up to 32 banks, or a PicoGX
+ * .xpr of 96 = three 512K blocks that a read of bank 0 at 0x3FFC-0x3FFF
+ * switches - docs/hardware/picogx.md §6). Enables
  * cartridge banking — low ROM = RMR2-selected bank (boots bank 0 = OS), high
  * ROM = ROM-select-mapped bank (boots bank 1 = BASIC). Live wiring; bytes < 16K
  * (or a non-Plus machine) leaves it a plain ROM box. */
 void mem_load_cartridge(const Device* dev, const uint8_t* image, size_t bytes);
+/* The .xpr block the cartridge banks index (0-2; 0 for a .cpr). */
+uint8_t mem_cart_block(const Device* dev);
+/* 16K pages the loaded cartridge image was allocated with: 0 when none,
+ * 32 for a .cpr or a one-block .xpr, 96 for a larger one. */
+int mem_cart_banks(const Device* dev);
+
+/* PicoGX cartridge save channel (docs/hardware/picogx.md): plug with a
+ * host-owned 16K buffer (the .SAV contents), nullptr unplugs.  The commit
+ * counter bumps on every stop that ends a write - the host then writes the
+ * buffer to the .SAV file. */
+void mem_attach_picogx(const Device* dev, uint8_t* save16k);
+uint32_t mem_picogx_commits(const Device* dev);
+/* After a commit the PicoGX is busy (its SD write) for `frames` frames:
+ * commands are ignored, the ROM is served.  The host calls
+ * mem_picogx_frame once a frame to count it down. */
+void mem_picogx_set_busy_frames(const Device* dev, uint16_t frames);
+void mem_picogx_frame(const Device* dev);
+
+/* The PicoGX recogniser's state, for tests and debug views. */
+typedef struct PgxRegs {
+  uint8_t seq;  /* 0 idle, 1 = #133C seen, 2 = #25C4 seen */
+  uint8_t mode; /* 0 normal, 5 read, 6 write */
+  uint16_t wpos;
+  uint16_t busy; /* frames left after a commit */
+  uint32_t commits;
+} PgxRegs;
+void mem_picogx_peek(const Device* dev, PgxRegs* out);
+
+/* How many bytes of the Device struct a save blob of `version` carries
+ * (before the appended expansion RAM); 0 for a version mem_load refuses.
+ * v1 predates the PicoGX tail, v2 predates its busy time. */
+size_t mem_blob_state_size(uint8_t version);
 
 /* Wire the ASIC handle whose asic_unlocked() gates the RMR2 low-ROM remap. Live
  * wiring (like the attach_* above); no-op effect until a cartridge is loaded.
@@ -85,6 +121,41 @@ void mem_poke_cpu(const Device* dev, uint16_t addr, uint8_t val);
  * the OS pages the lower ROM in and out. Unlike mem_read_ram this honours RAM
  * banking, so it is correct in the 0x4000-0x7FFF window too. */
 uint8_t mem_peek_ram(const Device* dev, uint16_t addr);
+
+/* Bulk debug reads: copy `len` bytes starting at `addr` out of a view, as if
+ * by one mem_peek_cpu / mem_peek_ram per byte, but a 16K slot at a time (a
+ * view is one flat run of bytes per slot whatever is banked or overlaid).
+ * `addr + len` must not pass 0x10000; nothing wraps. For tools that read whole
+ * views (the KCPC MEM_READ spaces CPU and CPU_RAM). */
+void mem_peek_cpu_range(const Device* dev, uint16_t addr, uint8_t* dst,
+                        size_t len);
+void mem_peek_ram_range(const Device* dev, uint16_t addr, uint8_t* dst,
+                        size_t len);
+
+/* The 16K a read of the lower / upper ROM window would see if the Gate Array
+ * had that ROM paged in, whether or not it has. `n` is the upper-ROM number an
+ * A13-low I/O write would latch: an unattached number answers with the onboard
+ * BASIC, as on the bus. On a Plus cartridge these are the cartridge banks the
+ * current RMR2 value / that ROM number map to. */
+const uint8_t* mem_lower_rom(const Device* dev);
+const uint8_t* mem_upper_rom(const Device* dev, uint8_t n);
+
+/* What a CPU READ of 16K slot (0-3) answers from right now, resolved through
+ * the same predicates the read path uses (lower/upper ROM enables, the Plus
+ * RMR2 low-ROM slot, the ASIC register page, the PAL banking). Pure peek. */
+typedef enum MemSlotKind : uint8_t {
+  MEM_SLOT_RAM = 0,       /* number = physical RAM page (PAL table, 0-7) */
+  MEM_SLOT_LOWER_ROM = 1, /* number = 0 (the firmware) */
+  MEM_SLOT_UPPER_ROM = 2, /* number = ROM serving it (0 = the built-in one) */
+  MEM_SLOT_CART = 3,      /* Plus: number = the cartridge image page serving
+                             it (the bank; on a .xpr 32 x block + bank) */
+  MEM_SLOT_ASIC = 4       /* Plus: the ASIC register page (&4000-&7FFF) */
+} MemSlotKind;
+typedef struct MemSlotSource {
+  MemSlotKind kind;
+  uint8_t number;
+} MemSlotSource;
+MemSlotSource mem_slot_source(const Device* dev, uint8_t slot);
 
 /* --- Fast-tier batch seam (memory-device.md §batch, plan §4.3) ---
  *

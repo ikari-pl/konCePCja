@@ -5,6 +5,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 struct amdrum_state {
@@ -44,7 +46,9 @@ void amdrum_save(const void* self, void* buf) {
 }
 void amdrum_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, sizeof(amdrum_state));
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, sizeof(amdrum_state));
+  hw_load::norm_bool(static_cast<amdrum_state*>(self)->access_prev);
 }
 
 }  // namespace
@@ -54,8 +58,8 @@ extern "C" {
 size_t amdrum_state_size(void) { return sizeof(amdrum_state); }
 
 Device amdrum_init(void* storage) {
-  // NOLINTNEXTLINE(misc-const-correctness): pointer is stored in Device::self
-  // (void*), cannot be const
+  // The pointer is stored in Device::self (void*), so it cannot be const.
+  // NOLINTNEXTLINE(misc-const-correctness)
   amdrum_state* a = new (storage) amdrum_state();
   return Device{a,
                 "amdrum",

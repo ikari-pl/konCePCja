@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "hw/amdrum.h"
@@ -87,6 +88,11 @@ class Machine {
   // Plus (6128+) cartridge: the parsed CPR image (caller-owned, 16K banks)
   // drives the low/high ROM banking (RMR2 + ROM-select). No-op on models 0-2.
   void attach_cartridge(const uint8_t* image, size_t bytes);
+  // PicoGX save channel: a host-owned 16K buffer, nullptr unplugs.
+  void attach_picogx(uint8_t* save16k);
+  uint32_t picogx_commits() const;
+  void picogx_set_busy_frames(uint16_t frames);
+  void picogx_frame();
 
   // Drive media — caller-owned buffers, parsed in place (see fdc.h). `unit`
   // picks the drive: 0 = A (default), 1 = B. MUTABLE: FDC writes/FORMAT edit
@@ -142,8 +148,18 @@ class Machine {
   // tier benchmark): save, run frames, load, and the machine is byte-
   // identical to never having run them. Wiring/media pointers are untouched
   // (each device's load keeps them, per the Device contract).
-  std::vector<uint8_t> save_devices() const;
-  void load_devices(const std::vector<uint8_t>& blob);
+  // The blob is self-describing (format version, device count, each device's
+  // name and state size): load_devices checks the whole of it against this
+  // board first and, on any mismatch, changes nothing, returns false and puts
+  // the reason in *why (when given). devices_blob_size() is the exact size
+  // save_devices() returns for the board as it is now wired.
+  // `skip_unplugged` (the .SNA KCDV chunk) leaves out every peripheral that
+  // is not plugged in; load_devices leaves a device the blob has no record
+  // for exactly as it is.
+  std::vector<uint8_t> save_devices(bool skip_unplugged = false) const;
+  bool load_devices(const std::vector<uint8_t>& blob,
+                    std::string* why = nullptr);
+  size_t devices_blob_size() const;
 
   // Cold-boot the whole board (media and ROMs persist — they are wiring).
   void reset();
@@ -209,6 +225,16 @@ class Machine {
         return RunTier::Faithful;
     }
   }
+  // Rebuild board_.tick_order/active_count to skip structurally-dormant devices
+  // (an unplugged peripheral whose tick early-returns). Called at frame start —
+  // dormancy only changes at composition/plug points. Observation-neutral by
+  // construction: a dormant device drives nothing and mutates nothing. Public
+  // so a host that plugs devices after build() can settle effective_run_tier()
+  // before the first frame (the startup manifest reports it, beads-m9dq).
+  void recompose_active();
+  // A peripheral with a plug flag that is off (its tick drives nothing). The
+  // core chips, the probe, tape and printer have none: never unplugged.
+  bool unplugged(const void* self) const;
   // Is the soldered path valid for the current board? True when the count
   // matches its frozen call list and the active set was not manually
   // overridden (KONCPC_ACTIVE). Automatic dormancy (recompose_active) does NOT
@@ -295,15 +321,50 @@ class Machine {
   // Architectural Z80 state (pin-level truth via z80_peek/z80_poke).
   Z80Regs regs() const;
   void set_regs(const Z80Regs& regs);
+  // Debugger edits (beads-3yl2): set_regs() restarts the CPU at a fresh
+  // instruction boundary, which drops whatever a pause or breakpoint parked
+  // mid-flight. set_regfile() writes only the registers and leaves the
+  // instruction in flight running; finish_instruction() ticks the board to
+  // the next boundary (no-op at one) and returns false when its bound ran out
+  // first; abandon_instruction() drops the instruction in flight and
+  // refetches from PC.
+  //
+  // With `absorbed`, every probe hit that latches on the way is acknowledged
+  // and appended there: the rest of an instruction stopped by a watch hit
+  // can make another watched access (the second byte of a PUSH, an LDIR's
+  // write after its watched read), and that access belongs to the same stop.
+  // No EXEC hit can latch here: the next opcode fetch is past the boundary.
+  void set_regfile(const Z80Regs& regs);
+  bool at_instruction_boundary() const;
+  bool finish_instruction(std::vector<ProbeHit>* absorbed = nullptr);
+  void abandon_instruction();
 
   // The CPU-visible memory view (active ROM overlays + RAM banking); writes
   // land in the banked RAM byte, never ROM — like a real mreq cycle.
   uint8_t peek_mem(uint16_t addr) const;
   void poke_mem(uint16_t addr, uint8_t val);
 
+  // Bulk reads for tools that copy a whole view at once (the KCPC MEM_READ
+  // spaces): `len` bytes from `addr`, byte for byte what peek_mem() (the CPU
+  // view) or mem_peek_ram() (the banked RAM, ROMs ignored) return, one
+  // memcpy per 16K slot. addr + len must not pass 0x10000.
+  void peek_mem_range(uint16_t addr, uint8_t* dst, size_t len) const;
+  void peek_ram_range(uint16_t addr, uint8_t* dst, size_t len) const;
+  // The 16K of the lower ROM, and of upper ROM number `n` (the onboard BASIC
+  // where no ROM is fitted), paged in or not: see mem_lower_rom().
+  const uint8_t* lower_rom() const;
+  const uint8_t* upper_rom(uint8_t n) const;
+
   // Run until exactly one more instruction completes (bounded; ignores the
   // probe — stepping past a breakpoint must not immediately re-trip it).
   void step_instruction();
+
+  // From an instruction boundary, clock the board the way a run would until
+  // the probe latches the opcode fetch at `addr`: the machine then stands
+  // where a breakpoint stop at `addr` leaves it, the hit left latched for the
+  // caller. False when an instruction completed first (an accepted interrupt
+  // counts as one); a hit of another kind met on the way is acked.
+  bool run_to_fetch(uint16_t addr);
 
   // Firmware-vector taps: fn(ctx, addr) runs synchronously the master cycle
   // an M1 fetch lands on addr — registers still hold the caller's values
@@ -333,6 +394,9 @@ class Machine {
   void set_ram_size(size_t total_bytes);
   uint8_t ram_read(size_t addr) const;
   void ram_write(size_t addr, uint8_t val);
+  // `len` bytes of physical RAM from `addr`; addr + len must not pass
+  // ram_size().
+  void ram_copy(size_t addr, uint8_t* dst, size_t len) const;
 
   // DK'Tronics Silicon Disc (silicon-disc-device.md): battery-backed RAM at
   // expansion banks 4-7 — a sizing + persistence policy, NOT a bus Device.
@@ -341,6 +405,7 @@ class Machine {
   static constexpr size_t kSiliconStart = 256u * 1024;                 // bank 4
   static constexpr size_t kSiliconEnd = kSiliconStart + kSiliconSize;  // 512K
   void enable_silicon_disc(bool on);
+  bool silicon_disc_enabled() const { return silicon_; }
   void silicon_disc_load(const uint8_t* src, size_t len);
   void silicon_disc_save(uint8_t* dst, size_t len) const;
 
@@ -438,6 +503,7 @@ class Machine {
   }
   void set_serial_card(bool plugged) { rs232_set_plugged(&rsdev_, plugged); }
   void serial_host_rx(uint8_t byte) { rs232_host_rx(&rsdev_, byte); }
+  int serial_rx_room() const { return rs232_rx_room(&rsdev_); }
   void set_serial_host_tx(void (*fn)(uint8_t, void*), void* ctx) {
     rs232_set_host_tx(&rsdev_, fn, ctx);
   }
@@ -460,8 +526,8 @@ class Machine {
   // buffers; the RTC clock and mouse packets are host-fed.
   const Device* symbiface() const { return &sfdev_; }
   void set_symbiface(bool plugged) { sf2_set_plugged(&sfdev_, plugged); }
-  // NOLINTNEXTLINE(readability-non-const-parameter): pointer written through a
-  // cast or passed to a non-const callee
+  // pointer written through a cast or passed to a non-const callee.
+  // NOLINTNEXTLINE(readability-non-const-parameter)
   void symbiface_attach_ide(int drive, uint8_t* img, size_t len) {
     sf2_ide_attach(&sfdev_, drive, img, len);
   }
@@ -522,12 +588,6 @@ class Machine {
   // both automatic dormancy (recompose_active) and the soldered fast path,
   // since an arbitrary manual prefix may drop a non-inert device.
   bool active_override_ = false;
-
-  // Rebuild board_.tick_order/active_count to skip structurally-dormant devices
-  // (an unplugged peripheral whose tick early-returns). Called at frame start —
-  // dormancy only changes at composition/plug points. Observation-neutral by
-  // construction: a dormant device drives nothing and mutates nothing.
-  void recompose_active();
 
   // --- Wake tier (Gate B6, beads-708f) -----------------------------------
   // One master cycle under clock-wake scheduling: same devices, same two-phase

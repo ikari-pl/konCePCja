@@ -1,23 +1,30 @@
 #include "koncepcja_ipc_server.h"
 
 #include "autotype.h"
+#include "connect_mode.h"
+#include "errors.h"
 #include "gfx_finder.h"
+#include "host_state.h"
+#include "hw/memory.h"
 #include "hw/tape.h"
+#include "hw/z80.h"
 #include "hw_views.h"
-#include "imgui_state.h"
 #include "log.h"
 #include "search_engine.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "tape_line_in.h"
+#include "trace_step_testable.h"
 // `video.h` (defining video_plugin_list) is already included via the
 // project-internal include block below.
 
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,28 +37,18 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <netinet/in.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
-
-#include "SDL3/SDL.h"
 #include "amx_mouse.h"
 #include "asic_debug.h"
+#include "asm_source.h"
 #include "avi_recorder.h"
 #include "config_profile.h"
 #include "cpc_key_tables.h"
 #include "crtc_types.h"
 #include "data_areas.h"
 #include "debug_timers.h"
-#include "devtools_ui.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
 #include "disk_sector_editor.h"
@@ -59,11 +56,18 @@
 #include "expr_parser.h"
 #include "flux_save.h"
 #include "gif_recorder.h"
+#include "host_surface.h"
 #include "imgui_ui_testable.h"
+#include "ipc_config_save_testable.h"
+#include "ipc_mru.h"
+#include "iui_host.h"
+#include "kcpc/kcpc_host.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "m4board.h"
 #include "m4board_http.h"
+#include "main_thread_request.h"
+#include "net_socket.h"
 #include "phazer_type.h"
 #include "plotter.h"
 #include "plotter_view.h"
@@ -76,7 +80,10 @@
 #include "symfile.h"
 #include "telnet_console.h"
 #include "trace.h"
+#ifdef KONCPC_SDL
 #include "video_host.h"
+#endif
+#include "video_plugin.h"
 #include "wav_recorder.h"
 #include "ym_recorder.h"
 #include "z80_assembler.h"
@@ -89,7 +96,6 @@ extern t_CPC CPC;
 extern t_CRTC CRTC;
 extern t_GateArray GateArray;
 extern t_PSG PSG;
-extern SDL_Surface* back_surface;
 extern byte* pbRAM;
 extern video_plugin* vid_plugin;
 
@@ -164,6 +170,9 @@ bool is_safe_path(const std::string& path_str) {
   return true;
 }
 }  // namespace
+
+// NOLINTNEXTLINE(misc-use-internal-linkage): the KCPC binary server calls it
+bool ipc_is_safe_path(const std::string& path) { return is_safe_path(path); }
 
 // Build a compact debug context string for IPC response trailers.
 // All fields are O(1) struct reads — safe for every response.
@@ -241,14 +250,30 @@ constexpr int kStepIdleWaitMs = 1000;
 // exactly that detail for the same underlying event all along. The fields are
 // still valid here: the bridge sets them on the hit and only clears them on a
 // failed commit.
+//
+// An I/O breakpoint is not a watchpoint: it says IO=1, the port, the direction
+// and, for an OUT, the byte written (an IN has no byte yet when the probe
+// latches). Reported as WATCH=1 with the port as WP_ADDR, it named a
+// watchpoint nobody set (beads-llnn).
 namespace {
-std::string breakpoint_hit_body() {
-  if (z80.watchpoint_reached == 0) return "breakpoint-hit WATCH=0";
+std::string stop_detail(bool watch) {
+  if (!watch || z80.watchpoint_reached == 0) return "WATCH=0";
   char buf[96];
-  snprintf(buf, sizeof(buf),
-           "breakpoint-hit WATCH=1 WP_ADDR=%04X WP_VAL=%02X WP_OLD=%02X",
-           z80.watchpoint_addr, z80.watchpoint_value, z80.watchpoint_old);
+  if (z80.watchpoint_io == 1) {
+    snprintf(buf, sizeof(buf), "WATCH=0 IO=1 PORT=%04X DIR=IN",
+             z80.watchpoint_addr);
+  } else if (z80.watchpoint_io == 2) {
+    snprintf(buf, sizeof(buf), "WATCH=0 IO=1 PORT=%04X DIR=OUT VAL=%02X",
+             z80.watchpoint_addr, z80.watchpoint_value);
+  } else {
+    snprintf(buf, sizeof(buf), "WATCH=1 WP_ADDR=%04X WP_VAL=%02X WP_OLD=%02X",
+             z80.watchpoint_addr, z80.watchpoint_value, z80.watchpoint_old);
+  }
   return {buf};
+}
+
+std::string breakpoint_hit_body() {
+  return "breakpoint-hit " + stop_detail(true);
 }
 }  // namespace
 
@@ -257,6 +282,150 @@ namespace {
 std::string err_with_context(int code, const std::string& msg) {
   return "ERR " + std::to_string(code) + " " + msg + " " +
          build_debug_context() + "\n";
+}
+}  // namespace
+
+// Why a copy of the machine's frame (kcpc_host_frame_copy()) was refused, as
+// the `ERR 503` replies name it, or nullptr when it was taken.
+namespace {
+const char* frame_copy_refusal(kcpc::Status status) {
+  switch (status) {
+    case kcpc::Status::kOk:
+      return nullptr;
+    case kcpc::Status::kNotPresent:
+      return "no-machine";
+    case kcpc::Status::kShuttingDown:
+      return "shutting-down";
+    default:
+      return "busy";
+  }
+}
+}  // namespace
+
+// A pause lease whose bounded wait timed out: the Z80 thread is stuck inside a
+// frame, so the command must not touch machine state. Give the machine back
+// in the run state the lease found it in and say why.
+namespace {
+std::string z80_not_idle(CpcPauseLease& lease) {
+  lease.restore_run_state();
+  return err_with_context(409, "z80-not-idle");
+}
+}  // namespace
+
+// Every way out of a step-style command (`step`, `trace <n>`) leaves the
+// machine stopped (a refused argument included), and as a stop somebody asked
+// for: another holder that found the machine running must not run it again
+// behind the debugger. The paths that run the machine themselves let go
+// earlier; this then does nothing.
+namespace {
+struct StopOnExit {
+  CpcPauseLease& lease;
+  ~StopOnExit() { lease.release_stopped(); }
+};
+
+// A step that finished: announced as one even though a paused machine stays
+// paused, so that a frontend watching the run state re-reads what the step
+// moved.
+void release_step_done(CpcPauseLease& lease) {
+  CpcRunCause stepped;
+  stepped.reason = CpcStopReason::StepDone;
+  stepped.step = true;
+  lease.release_stopped(stepped);
+}
+}  // namespace
+
+// trace <n> — the step-trace. Bounded twice: by count (kTraceMaxCount) and by
+// wall clock (kTraceBudget), because the server handles one connection at a
+// time with handle_command() inline and holds the pause lease throughout.
+// Worst case is ~65536 lines of ~130 bytes (~8.5 MB) and kTraceBudget of
+// stepping; on expiry the lines traced so far come back with truncated=1.
+namespace {
+constexpr int kTraceMaxCount = 65536;
+constexpr auto kTraceBudget = std::chrono::seconds(5);
+constexpr int kTraceClockStride = 256;
+
+// One 16K slot's label, from the memory Device's own read decode.
+std::string slot_label(MemSlotSource src) {
+  switch (src.kind) {
+    case MEM_SLOT_LOWER_ROM:
+      return "ROMlo";
+    case MEM_SLOT_UPPER_ROM:
+      // The built-in upper ROM, or an expansion ROM by its number.
+      return src.number == 0 ? "ROMup" : "ROM" + std::to_string(src.number);
+    case MEM_SLOT_CART:
+      return "CART" + std::to_string(src.number);
+    case MEM_SLOT_ASIC:
+      return "ASIC";
+    default:
+      return "RAM" + std::to_string(src.number);
+  }
+}
+
+// Pause, execute `count` instructions one at a time, and dump one line per
+// retired instruction: PC, raw bytes, disassembly, the post-step registers
+// (SP annotated with its delta) and the 16K-slot bank map. An interrupt
+// accepted mid-trace is its own line (<INT IMn> / <NMI>). Leaves the machine
+// stopped, like step.
+std::string trace_step(int count) {
+  CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly, kStepIdleWaitMs);
+  if (!lease.wait()) return z80_not_idle(lease);
+  StopOnExit const stop_on_exit{lease};
+  const subcycle::Machine* const mach = subcycle_bridge_machine();
+  if (mach == nullptr) return "ERR 503 no-machine\n";
+  const Device* mem = mach->mem();
+  const Device* cpu = mach->z80();
+  // Copy raw per-instruction records under the lease, format the reply after
+  // releasing it (the pause mutex must not be held while building a
+  // potentially 65536-line response).
+  std::vector<TraceRec> recs;
+  recs.reserve(static_cast<size_t>(count));
+  DisassembledCode dummy;
+  std::vector<dword> called;
+  bool truncated = false;
+  auto const deadline = std::chrono::steady_clock::now() + kTraceBudget;
+  for (int i = 0; i < count; i++) {
+    if (i > 0 && (i % kTraceClockStride) == 0 &&
+        std::chrono::steady_clock::now() > deadline) {
+      truncated = true;
+      break;
+    }
+    Z80Regs before{};
+    z80_peek(cpu, &before);
+    TraceRec r{};
+    r.pc = before.pc;
+    int const size = z80_instruction_length(r.pc);
+    r.nbytes = static_cast<uint8_t>(size < 4 ? size : 4);
+    for (int j = 0; j < r.nbytes; j++)
+      r.bytes[j] = z80_read_mem(static_cast<word>(r.pc + j));
+    called.clear();  // per-instruction, not cumulative across the trace
+    r.mnemonic = disassemble_one(r.pc, dummy, called).instruction_;
+    z80_step_instruction();
+    Z80Regs after{};
+    z80_peek(cpu, &after);
+    if (const char* marker = trace_interrupt_marker(
+            before, after,
+            [mem](uint16_t addr) { return mem_peek_ram(mem, addr); })) {
+      r.nbytes = 0;
+      r.mnemonic = marker;
+    }
+    r.sp = after.sp;
+    // Signed 16-bit delta: a PUSH at SP=0x0001 wraps to 0xFFFF and is still
+    // (-2), not (+65534).
+    r.sp_delta = static_cast<int16_t>(after.sp - before.sp);
+    r.a = static_cast<uint8_t>(after.af >> 8);
+    r.f = static_cast<uint8_t>(after.af & 0xFF);
+    r.bc = after.bc;
+    r.de = after.de;
+    r.hl = after.hl;
+    r.ix = after.ix;
+    r.iy = after.iy;
+    for (uint8_t slot = 0; slot < 4; slot++)
+      std::snprintf(r.banks[slot], sizeof(r.banks[slot]), "%s",
+                    slot_label(mem_slot_source(mem, slot)).c_str());
+    recs.push_back(std::move(r));
+  }
+  release_step_done(lease);
+  return format_trace(recs, truncated);
 }
 }  // namespace
 
@@ -315,7 +484,7 @@ namespace {
 // Machine-rebuild staging. koncpc_rebuild_machine() tears down and reallocates
 // the board (pbRAMbuffer/pbROM/pbGPBuffer) and the Bridge. Running that from
 // the IPC server thread was unsafe twice over:
-//   * in HEADLESS mode cpc_pause_and_wait() is a no-op -- g_z80_idle is
+//   * in HEADLESS mode a pause-lease wait is a no-op -- g_z80_idle is
 //     only toggled inside z80_thread_main(), which is spawned only when
 //     !g_headless -- so the IPC thread could free memory the main thread was
 //     still executing a frame out of;
@@ -325,15 +494,40 @@ namespace {
 // Both go away by doing the rebuild where every other caller already does it:
 // the main thread, drained once per frame by ipc_drain_input(). The requesting
 // connection blocks until the main loop reports the result, so `config apply`
-// stays synchronous from the client's point of view.
-struct IpcRebuildPending {
-  std::mutex mutex;
-  std::condition_variable cv;
-  bool requested{false};
-  bool done{false};
-  int result{0};
-};
-IpcRebuildPending g_rebuild_pending;
+// stays synchronous from the client's point of view. The result is
+// koncpc_rebuild_machine()'s error code.
+MainThreadRequest<int> g_rebuild_request;
+
+// `config save` staging. The save swaps CPC.printer / CPC.scr_window for the
+// captured intent, reads the MRU lists and asks SDL for the window geometry —
+// all main-thread state a menu toggle or a file open changes under it. So,
+// like `config apply`, the socket thread only asks; ipc_drain_config_save()
+// runs the save on the main thread (no pause lease: nothing here touches the
+// board). The result is whether the save succeeded.
+MainThreadRequest<bool> g_config_save_request;
+
+// The thread ipc_drain_input() runs on (the main thread), recorded by every
+// drain. A request/wait command issued on that thread would wait on a drain
+// only it can run, so there the work runs inline instead.
+std::atomic<std::thread::id> g_ipc_drain_thread{};
+
+// True while execute_event_command() runs an `event` command. That is the
+// frame runner, mid-frame: the Z80 thread in the GUI build (the render loop
+// waits for the frame it has not finished, so it never reaches the drain),
+// the main thread itself under -H. A command that waits for
+// ipc_drain_input() (`config save`, `config apply`, `profile load`) must
+// refuse there instead of freezing the machine for its whole timeout, through
+// refuse_event_command().
+thread_local bool t_in_event_command = false;
+
+// The refusal of a command that may not run as an `event` command. Nobody
+// reads an event command's reply, so it is logged here as well.
+std::string refuse_event_command(const std::string& line) {
+  std::string reply = "ERR 409 not-from-event\n";
+  fprintf(stderr, "IPC event command '%s' refused: %s", line.c_str(),
+          reply.c_str());
+  return reply;
+}
 
 // Model staged by `config set model`, committed into CPC.model only by the
 // rebuild itself. Writing CPC.model directly made "(apply required)" a lie:
@@ -372,6 +566,9 @@ struct IpcGunPending {
   // a multi-monitor setup) is a valid aim and must not read as "untouched".
   std::optional<int32_t> x;  // staged window px (motion.x equivalent)
   std::optional<int32_t> y;
+  // x/y are already frame pixels (CPC.phazer_x/y's own units: KCPC's GUN),
+  // not window pixels to map through the video plugin.
+  bool aim_in_frame = false;
   std::optional<int> trigger;  // 0 = released, 1 = pressed; nullopt = untouched
   std::atomic<bool> dirty{false};  // fast-path: skip the lock when idle
   // Published by the main thread each frame (phazer_emulation != None) so the
@@ -416,11 +613,10 @@ void ipc_publish_host_keymap(const std::string& layout,
 // Window state — the main window's live geometry, published by the drain
 // every frame so `config get window|fullscreen` can answer without touching
 // SDL or CPC.* from the IPC thread — and the fullscreen staging: a `config
-// set fullscreen` is applied by the drain by posting imgui_state's
-// fullscreen_request, the same deferral the menu item and the Options
-// checkbox use (a fullscreen transition tears down video and ImGui, so only
-// the main loop may perform it, between frames).
-extern SDL_Window* mainSDLWindow;
+// set fullscreen` is applied by the drain through ui_host().request_fullscreen,
+// the same deferral the menu item and the Options checkbox use (a fullscreen
+// transition tears down video and ImGui, so only the main loop may perform it,
+// between frames).
 
 namespace {
 struct IpcWindowPending {
@@ -445,7 +641,7 @@ void ipc_publish_window_state() {
     return;
   }
   g_ipc_window.known = true;
-  SDL_GetWindowSize(mainSDLWindow, &g_ipc_window.w, &g_ipc_window.h);
+  koncpc_main_window_size(g_ipc_window.w, g_ipc_window.h);
   g_ipc_window.scale = CPC.scr_scale;
   g_ipc_window.is_fullscreen = *fullscreen;
 }
@@ -466,10 +662,22 @@ void ipc_publish_config_file(const std::string& path) {
 }
 
 namespace {
-// `wait vbl` sleeps this long per requested blank (it is a paced sleep with
-// the machine running, not a real blank wait).
+// One 50Hz frame of emulated time. `wait vbl` counts real frames, so this only
+// sizes its default deadline: a machine held to real time needs this long per
+// blank (an unpaced one needs less).
 constexpr int kWaitVblMsPerBlank = 20;
 constexpr int kWaitDefaultTimeoutMs = 5000;
+// How often a frame-step wait looks at its stop conditions.
+constexpr int kFrameStepPollMs = 10;
+
+bool ipc_server_stopping();
+
+// Pause the machine and return once the stop has happened, not just been
+// asked for (cpc_wait_announced_stopped(), beads-wrkg).
+void pause_until_announced() {
+  cpc_pause();
+  cpc_wait_announced_stopped(ipc_server_stopping);
+}
 }  // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
@@ -492,62 +700,385 @@ std::chrono::milliseconds ipc_wait_vbl_default_timeout(int count) {
 // Called from ipc_drain_input(), which every main-loop flavour (GUI render
 // path, emulation loop, headless loop) already ticks once per frame.
 static void ipc_drain_rebuild() {
-  std::unique_lock<std::mutex> lock(g_rebuild_pending.mutex);
-  if (!g_rebuild_pending.requested) return;
-  g_rebuild_pending.requested = false;
-  lock.unlock();
-  // Commit the staged model only for this attempt. On failure, restore both
-  // CPC.model and g_pending_model so `config get model` still shows
-  // pending=<n> and a bare `config apply` retries the same change.
-  const int staged = g_pending_model.exchange(-1);
-  const unsigned int previous_model = CPC.model;
-  if (staged >= 0) CPC.model = static_cast<unsigned int>(staged);
-  const int err = koncpc_rebuild_machine();  // main thread: same as the GUI
-  if (err != 0 && staged >= 0) {
-    CPC.model = previous_model;
-    g_pending_model.store(staged);
-  }
-  lock.lock();
-  g_rebuild_pending.result = err;
-  g_rebuild_pending.done = true;
-  g_rebuild_pending.cv.notify_all();
+  g_rebuild_request.drain([] {
+    // Commit the staged model only for this attempt. On failure, restore both
+    // CPC.model and g_pending_model so `config get model` still shows
+    // pending=<n> and a bare `config apply` retries the same change.
+    const int staged = g_pending_model.exchange(-1);
+    const unsigned int previous_model = CPC.model;
+    if (staged >= 0) CPC.model = static_cast<unsigned int>(staged);
+    const int err = koncpc_rebuild_machine();  // main thread: same as the GUI
+    if (err != 0 && staged >= 0) {
+      CPC.model = previous_model;
+      g_pending_model.store(staged);
+    }
+    return err;
+  });
 }
 
-// Hand a machine rebuild to the main thread and wait for the drain.
-// Never call koncpc_rebuild_machine() from the IPC server thread (see
-// IpcRebuildPending). Returns an empty string on success, otherwise a full
-// `ERR …\n` response ready to send to the client.
-static std::string ipc_request_rebuild_and_wait() {
-  std::unique_lock<std::mutex> lock(g_rebuild_pending.mutex);
-  g_rebuild_pending.done = false;
-  g_rebuild_pending.requested = true;
-  if (!g_rebuild_pending.cv.wait_for(lock, std::chrono::seconds(10),
-                                     [] { return g_rebuild_pending.done; })) {
-    // The main thread clears `requested` before running the rebuild, so a
-    // slow rebuild can still finish after we time out. Prefer that result
-    // over a lying 504; only cancel when the drain never claimed the work.
-    if (g_rebuild_pending.done) {
-      // Fall through to the result below.
-    } else if (g_rebuild_pending.requested) {
-      g_rebuild_pending.requested = false;
-      return "ERR 504 rebuild-not-drained (main loop did not run)\n";
-    } else {
-      // Drain claimed it; wait a bit more for completion rather than
-      // reporting "main loop did not run" while a rebuild is in flight.
-      if (!g_rebuild_pending.cv.wait_for(lock, std::chrono::seconds(30), [] {
-            return g_rebuild_pending.done;
-          })) {
-        return "ERR 504 rebuild-still-running\n";
-      }
-    }
+// Runs the save requested by `config save` on the MAIN thread. Called from
+// ipc_drain_input() once per frame, paused or not, in every main loop.
+namespace {
+void ipc_drain_config_save() {
+  g_config_save_request.drain(
+      [] { return koncpc_save_configuration_preserving_intent(); });
+}
+
+enum class IpcConfigSaveResult : uint8_t {
+  Ok,
+  Failed,
+  NotDrained,
+  StillRunning
+};
+
+// Hand a configuration save to the main thread and wait for the drain.
+IpcConfigSaveResult ipc_request_config_save_and_wait() {
+  bool ok = false;
+  switch (g_config_save_request.request_and_wait(ok)) {
+    case MainThreadWait::NotDrained:
+      return IpcConfigSaveResult::NotDrained;
+    case MainThreadWait::StillRunning:
+      return IpcConfigSaveResult::StillRunning;
+    case MainThreadWait::Done:
+      break;
   }
-  int const err = g_rebuild_pending.result;
-  if (err != 0)
-    return "ERR 500 rebuild-failed code=" + std::to_string(err) + "\n";
+  return ok ? IpcConfigSaveResult::Ok : IpcConfigSaveResult::Failed;
+}
+}  // namespace
+
+// Hand a machine rebuild to the main thread and wait for the drain.
+// Never call koncpc_rebuild_machine() from a server thread (see
+// g_rebuild_request).
+// NOLINTNEXTLINE(misc-use-internal-linkage): the KCPC binary server calls it
+IpcRebuildResult ipc_config_apply(int& code) {
+  code = 0;
+  switch (g_rebuild_request.request_and_wait(code)) {
+    case MainThreadWait::NotDrained:
+      return IpcRebuildResult::NotDrained;
+    case MainThreadWait::StillRunning:
+      return IpcRebuildResult::StillRunning;
+    case MainThreadWait::Done:
+      break;
+  }
+  // Refused before anything was torn down: same condition, same answer as
+  // every other lease holder.
+  if (code == ERR_Z80_NOT_IDLE) return IpcRebuildResult::NotIdle;
+  return code != 0 ? IpcRebuildResult::Failed : IpcRebuildResult::Ok;
+}
+
+// The text IPC's answer to a rebuild: an empty string on success, otherwise
+// a full `ERR …\n` response ready to send to the client.
+static std::string ipc_request_rebuild_and_wait() {
+  int code = 0;
+  switch (ipc_config_apply(code)) {
+    case IpcRebuildResult::Ok:
+      break;
+    case IpcRebuildResult::NotDrained:
+      return "ERR 504 rebuild-not-drained (main loop did not run)\n";
+    case IpcRebuildResult::StillRunning:
+      return "ERR 504 rebuild-still-running\n";
+    case IpcRebuildResult::NotIdle:
+      return err_with_context(409, "z80-not-idle");
+    case IpcRebuildResult::Failed:
+      return "ERR 500 rebuild-failed code=" + std::to_string(code) + "\n";
+  }
   return {};
 }
 
+// The configuration keys: one table for the text IPC and the binary server.
+// NOLINTNEXTLINE(misc-use-internal-linkage): the KCPC binary server calls it
+IpcConfigMachine ipc_config_machine() {
+  IpcConfigMachine m;
+  m.model = CPC.model;
+  m.crtc_type = CRTC.crtc_type;
+  m.ram_size = CPC.ram_size;
+  m.silicon_disc = g_silicon_disc.enabled;
+  m.m4board = g_m4board.enabled;
+  m.m4_rom_slot = g_m4board.rom_slot;
+  m.m4_sd_path_len =
+      std::min(g_m4board.sd_root_path.size(), m.m4_sd_path.size());
+  std::memcpy(m.m4_sd_path.data(), g_m4board.sd_root_path.data(),
+              m.m4_sd_path_len);
+  return m;
+}
+
+// NOLINTNEXTLINE(misc-use-internal-linkage): the KCPC binary server calls it
+IpcConfigStatus ipc_config_get(const std::string& key,
+                               const IpcConfigMachine& machine,
+                               IpcConfigValue& out) {
+  out = IpcConfigValue{};
+  if (key == "model") {
+    // The live board's model, plus the staged one when they differ, so a
+    // client can see that a rebuild is still owed.
+    out.value = std::to_string(machine.model);
+    const int staged = g_pending_model.load();
+    if (staged >= 0 && static_cast<unsigned int>(staged) != machine.model) {
+      out.has_pending = true;
+      out.pending = std::to_string(staged);
+    }
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "crtc_type") {
+    out.value = std::to_string(machine.crtc_type);
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "crtc_info") {
+    char buf[128];
+    snprintf(buf, sizeof(buf), "type=%d chip=%s manufacturer=%s",
+             machine.crtc_type, crtc_type_chip_name(machine.crtc_type),
+             crtc_type_manufacturer(machine.crtc_type));
+    out.value = buf;
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "ram_size") {
+    out.value = std::to_string(machine.ram_size);
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "silicon_disc") {
+    out.value = machine.silicon_disc ? "1" : "0";
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "m4board") {
+    out.value = machine.m4board ? "1" : "0";
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "m4_sd_path") {
+    out.value.assign(machine.m4_sd_path.data(), machine.m4_sd_path_len);
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "m4_rom_slot") {
+    out.value = std::to_string(machine.m4_rom_slot);
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "kbd_layout") {
+    // The live map, plus the staged one while a `set` awaits the drain.
+    std::scoped_lock const lock(g_ipc_keymap.mutex);
+    if (g_ipc_keymap.live.empty()) return IpcConfigStatus::NotReady;
+    out.value = g_ipc_keymap.live;
+    if (g_ipc_keymap.name) {
+      out.has_pending = true;
+      out.pending = *g_ipc_keymap.name;
+    }
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "kbd_layouts") {
+    std::string resources_path;
+    {
+      std::scoped_lock const lock(g_ipc_keymap.mutex);
+      if (g_ipc_keymap.live.empty()) return IpcConfigStatus::NotReady;
+      resources_path = g_ipc_keymap.resources_path;
+    }
+    for (const auto& f : InputMapper::host_layout_files(resources_path)) {
+      if (!out.value.empty()) out.value += "\n";
+      out.value += f;
+    }
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "fullscreen") {
+    std::scoped_lock const lock(g_ipc_window.mutex);
+    if (!g_ipc_window.known) return IpcConfigStatus::NoWindow;
+    out.value = g_ipc_window.is_fullscreen ? "1" : "0";
+    if (g_ipc_window.fullscreen) {
+      out.has_pending = true;
+      out.pending = std::to_string(*g_ipc_window.fullscreen);
+    }
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "window") {
+    std::scoped_lock const lock(g_ipc_window.mutex);
+    if (!g_ipc_window.known) return IpcConfigStatus::NoWindow;
+    out.value = "w=" + std::to_string(g_ipc_window.w) +
+                " h=" + std::to_string(g_ipc_window.h) +
+                " scale=" + std::to_string(g_ipc_window.scale) +
+                " fullscreen=" + (g_ipc_window.is_fullscreen ? "1" : "0");
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "file") {
+    std::scoped_lock const lock(g_ipc_config_file.mutex);
+    if (g_ipc_config_file.path.empty()) return IpcConfigStatus::NotReady;
+    out.value = g_ipc_config_file.path;
+    return IpcConfigStatus::Ok;
+  }
+  return IpcConfigStatus::UnknownKey;
+}
+
+namespace {
+// A number for a configuration key. False for text that is not one.
+bool config_number(const std::string& text, int& out) {
+  try {
+    out = parse_int(text);
+    return true;
+  } catch (const std::invalid_argument&) {
+    return false;
+  } catch (const std::out_of_range&) {
+    return false;
+  }
+}
+
+// Runs change() with the machine held still as `hold` says: nothing clocking
+// it and no other lease holder beside it (the main thread rebuilds the
+// machine under a lease of its own). False when that could not be had, and
+// change() was not called; the run state is put back either way.
+bool config_change_machine(IpcConfigHold hold,
+                           const std::function<void()>& change) {
+  if (hold == IpcConfigHold::Caller) {
+    change();
+    return true;
+  }
+  // How long to wait for other holders: they hold the machine for one
+  // operation each (the KCPC server waits as long for its writes).
+  constexpr int kAloneWaitMs = 250;
+  CpcPauseLease lease;
+  bool const changed = lease.change_alone(change, kAloneWaitMs);
+  lease.restore_run_state();
+  return changed;
+}
+}  // namespace
+
+// NOLINTNEXTLINE(misc-use-internal-linkage): the KCPC binary server calls it
+IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
+                               IpcConfigEffect& effect, std::string& note,
+                               IpcConfigHold hold) {
+  effect = IpcConfigEffect::Now;
+  note.clear();
+  if (key == "model") {
+    int model = 0;
+    if (!config_number(value, model) || model < 0 || model > 3) {
+      note = "model must be 0-3";
+      return IpcConfigStatus::BadValue;
+    }
+    g_pending_model.store(model);  // staged; `config apply` commits it
+    effect = IpcConfigEffect::Staged;
+    note = "apply required";
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "crtc_type") {
+    int t = 0;
+    if (!config_number(value, t) || t < 0 || t > 3) {
+      note = "crtc_type must be 0-3";
+      return IpcConfigStatus::BadValue;
+    }
+    bool const changed = config_change_machine(hold, [t] {
+      CRTC.crtc_type = static_cast<unsigned char>(t);
+      if (subcycle::Machine* m = subcycle_bridge_machine())
+        m->set_crtc_type(static_cast<uint8_t>(t));
+    });
+    return changed ? IpcConfigStatus::Ok : IpcConfigStatus::NotIdle;
+  }
+  if (key == "ram_size") {
+    int sz = 0;
+    if (!config_number(value, sz) ||
+        !is_valid_ram_size(static_cast<unsigned int>(sz))) {
+      note = "invalid ram_size";
+      return IpcConfigStatus::BadValue;
+    }
+    CPC.ram_size = static_cast<unsigned int>(sz);
+    effect = IpcConfigEffect::Staged;
+    note = "reset required";
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "silicon_disc") {
+    int v = 0;
+    if (!config_number(value, v)) {
+      note = "bad-value";
+      return IpcConfigStatus::BadValue;
+    }
+    bool const changed = config_change_machine(hold, [v] {
+      subcycle_bridge_silicon_disc_fit(v != 0);
+      ga_memory_manager();
+    });
+    return changed ? IpcConfigStatus::Ok : IpcConfigStatus::NotIdle;
+  }
+  if (key == "m4board") {
+    int v = 0;
+    if (!config_number(value, v)) {
+      note = "bad-value";
+      return IpcConfigStatus::BadValue;
+    }
+    g_m4board.enabled = (v != 0);
+    effect = IpcConfigEffect::Staged;
+    note = "reset required";
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "m4_sd_path") {
+    g_m4board.sd_root_path = value;
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "kbd_layout") {
+    std::string resources_path;
+    {
+      std::scoped_lock const lock(g_ipc_keymap.mutex);
+      if (g_ipc_keymap.live.empty()) return IpcConfigStatus::NotReady;
+      resources_path = g_ipc_keymap.resources_path;
+    }
+    const auto files = InputMapper::host_layout_files(resources_path);
+    if (std::find(files.begin(), files.end(), value) == files.end()) {
+      note = "unknown-kbd-layout (see config get kbd_layouts)";
+      return IpcConfigStatus::BadValue;
+    }
+    {
+      std::scoped_lock const lock(g_ipc_keymap.mutex);
+      g_ipc_keymap.name = value;
+    }
+    effect = IpcConfigEffect::NextFrame;
+    note = "applied on next frame";
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "fullscreen") {
+    if (value != "0" && value != "1") {
+      note = "fullscreen must be 0 or 1";
+      return IpcConfigStatus::BadValue;
+    }
+    std::scoped_lock const lock(g_ipc_window.mutex);
+    if (!g_ipc_window.known) return IpcConfigStatus::NoWindow;
+    g_ipc_window.fullscreen = value == "1" ? 1 : 0;
+    effect = IpcConfigEffect::NextFrame;
+    note = "applied on next frame";
+    return IpcConfigStatus::Ok;
+  }
+  return IpcConfigStatus::UnknownKey;
+}
+
+void ipc_publish_device_gates(bool mouse_fitted, bool gun_fitted) {
+  g_ipc_mouse.device_active.store(mouse_fitted, std::memory_order_relaxed);
+  g_ipc_gun.device_active.store(gun_fitted, std::memory_order_relaxed);
+}
+
+bool ipc_mouse_gate_open() {
+  return g_ipc_mouse.device_active.load(std::memory_order_relaxed);
+}
+
+bool ipc_gun_gate_open() {
+  return g_ipc_gun.device_active.load(std::memory_order_relaxed);
+}
+
+bool ipc_stage_gun(std::optional<IpcGunAim> frame_aim,
+                   std::optional<bool> pulled) {
+  if (!ipc_gun_gate_open()) return false;
+  std::scoped_lock const lock(g_ipc_gun.mutex);
+  if (frame_aim) {
+    g_ipc_gun.x = frame_aim->x;
+    g_ipc_gun.y = frame_aim->y;
+    g_ipc_gun.aim_in_frame = true;
+  }
+  if (pulled) g_ipc_gun.trigger = *pulled ? 1 : 0;
+  g_ipc_gun.dirty.store(true, std::memory_order_release);
+  return true;
+}
+
+bool ipc_stage_mouse(int dx, int dy, std::optional<uint32_t> buttons) {
+  if (!ipc_mouse_gate_open()) return false;
+  std::scoped_lock const lock(g_ipc_mouse.mutex);
+  g_ipc_mouse.dx += dx;
+  g_ipc_mouse.dy += dy;
+  if (buttons) g_ipc_mouse.buttons = *buttons;
+  g_ipc_mouse.dirty.store(true, std::memory_order_release);
+  return true;
+}
+
 void ipc_drain_input() {
+  g_ipc_drain_thread.store(std::this_thread::get_id(),
+                           std::memory_order_relaxed);
   ipc_drain_rebuild();
   {
     std::optional<std::string> name;
@@ -561,9 +1092,7 @@ void ipc_drain_input() {
       // Settings ▸ Cancel restores the CPC snapshot taken when the dialog
       // opened.  A switch applied while it is open must become part of that
       // baseline, or Cancel silently undoes it after the client was told OK.
-      if (imgui_state.show_options) {
-        imgui_state.old_cpc_settings.kbd_layout = *name;
-      }
+      ui_host().settings_baseline_set_kbd_layout(*name);
     }
   }
   {
@@ -571,30 +1100,29 @@ void ipc_drain_input() {
     // A request the menu, F2 or the Options checkbox posted this frame is
     // applied first; the staged IPC value waits for the next drain rather
     // than overwriting it (last-writer-wins would swallow the user's click).
-    if (imgui_state.fullscreen_request == -1) {
+    if (!ui_host().fullscreen_request_pending()) {
       std::scoped_lock const lock(g_ipc_window.mutex);
       fullscreen.swap(g_ipc_window.fullscreen);
     }
-    if (fullscreen && mainSDLWindow != nullptr) {
+    if (fullscreen && koncpc_main_window_is_fullscreen().has_value()) {
       // scr_window is 1 for windowed; the main loop compares the request
       // against the window's real flags and toggles only on a difference.
       CPC.scr_window = *fullscreen ? 0u : 1u;
-      imgui_state.fullscreen_request = static_cast<int>(CPC.scr_window);
+      ui_host().request_fullscreen(CPC.scr_window);
       // Settings ▸ Cancel restores the snapshot taken when the dialog opened
       // and re-posts its scr_window; fold the switch into that snapshot or
       // Cancel silently undoes it (as for kbd_layout above).
-      if (imgui_state.show_options) {
-        imgui_state.old_cpc_settings.scr_window = CPC.scr_window;
-      }
+      ui_host().settings_baseline_set_scr_window(CPC.scr_window);
     }
     ipc_publish_window_state();
   }
   // Publish device-enabled state for the IPC thread's gates (read of the plain
   // bool flags is safe here — this runs on the main thread that writes them).
-  g_ipc_mouse.device_active.store(g_amx_mouse.enabled || g_symbiface.enabled,
-                                  std::memory_order_relaxed);
-  g_ipc_gun.device_active.store(static_cast<bool>(CPC.phazer_emulation),
-                                std::memory_order_relaxed);
+  ipc_publish_device_gates(g_amx_mouse.enabled || g_symbiface.enabled,
+                           static_cast<bool>(CPC.phazer_emulation));
+  // A headless run is automation (CI, an agent's scratch session): its loads
+  // go on the Recent list but never rewrite the user's config file.
+  ipc_mru_apply_staged(!g_headless);
 
   if (g_ipc_mouse.dirty.load(std::memory_order_acquire)) {
     int32_t dx = 0;
@@ -621,34 +1149,46 @@ void ipc_drain_input() {
   if (g_ipc_gun.dirty.load(std::memory_order_acquire)) {
     std::optional<int32_t> gx, gy;
     std::optional<int> trig;
+    bool in_frame = false;
     {
       std::scoped_lock const lock(g_ipc_gun.mutex);
       if (g_ipc_gun.dirty.load(std::memory_order_relaxed)) {
         gx = g_ipc_gun.x;
         gy = g_ipc_gun.y;
         trig = g_ipc_gun.trigger;
+        in_frame = g_ipc_gun.aim_in_frame;
         g_ipc_gun.x.reset();
         g_ipc_gun.y.reset();
         g_ipc_gun.trigger.reset();
         g_ipc_gun.dirty.store(false, std::memory_order_relaxed);
       }
     }
-    // vid_plugin is set up by video_init on this same main thread, but a drain
-    // can land before that (or in a headless/test context) — never deref null.
-    if (CPC.phazer_emulation && vid_plugin != nullptr) {
-      // Same window-px -> CPC-frame mapping the SDL mouse-motion path uses.
-      // Clamp at 0: a point left/above the offset (off the active window) maps
-      // negative, and a negative float -> unsigned int cast is undefined.
-      if (gx)
-        CPC.phazer_x = static_cast<unsigned int>(
-            std::max(0.0f, (*gx - vid_plugin->x_offset) * vid_plugin->x_scale));
-      if (gy)
-        CPC.phazer_y = static_cast<unsigned int>(
-            std::max(0.0f, (*gy - vid_plugin->y_offset) * vid_plugin->y_scale));
+    if (CPC.phazer_emulation) {
+      if (in_frame) {
+        // Frame pixels, which the KCPC server has checked against the frame:
+        // there is no window to map them through.
+        if (gx) CPC.phazer_x = static_cast<unsigned int>(std::max(0, *gx));
+        if (gy) CPC.phazer_y = static_cast<unsigned int>(std::max(0, *gy));
+      } else if (vid_plugin != nullptr) {
+        // vid_plugin is set up by video_init on this same main thread, but a
+        // drain can land before that (or in a headless/test context) — never
+        // deref null.
+        // Same window-px -> CPC-frame mapping the SDL mouse-motion path uses.
+        // Clamp at 0: a point left/above the offset (off the active window)
+        // maps negative, and a negative float -> unsigned int cast is
+        // undefined.
+        if (gx)
+          CPC.phazer_x = static_cast<unsigned int>(std::max(
+              0.0f, (*gx - vid_plugin->x_offset) * vid_plugin->x_scale));
+        if (gy)
+          CPC.phazer_y = static_cast<unsigned int>(std::max(
+              0.0f, (*gy - vid_plugin->y_offset) * vid_plugin->y_scale));
+      }
       if (trig) {
         // Trojan wires the trigger to joystick Fire 1 (see the SDL button
         // path).
-        if (CPC.phazer_emulation == PhazerType::TrojanLightPhazer) {
+        if (CPC.phazer_emulation == PhazerType::TrojanLightPhazer &&
+            CPC.InputMapper != nullptr) {
           auto scancode = CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_FIRE1);
           ipc_apply_keypress(scancode, keyboard_matrix, *trig == 1);
         }
@@ -656,6 +1196,9 @@ void ipc_drain_input() {
       }
     }
   }
+  // Last, so a `config save` sent after a `config set` that applies on the
+  // next frame (kbd_layout) writes the applied value.
+  ipc_drain_config_save();
 }
 
 namespace {
@@ -671,6 +1214,54 @@ namespace {
 constexpr int kBasePort = 6543;
 constexpr int kMaxPortAttempts = 10;  // try 6543..6552
 KoncepcjaIpcServer* g_ipc_instance = nullptr;
+
+// The server handles commands on its one thread and stop() joins it, so every
+// bounded wait must give up when the server is stopping or process exit hangs
+// for the rest of that wait's deadline. One definition, shared by the polling
+// waits and by the run-to-address walks they hand to z80_run_until_ephemeral().
+bool ipc_server_stopping() {
+  return g_ipc_instance != nullptr && !g_ipc_instance->is_running();
+}
+
+// What stopped a z80_run_until_ephemeral() walk, remembered on the way past.
+// The walk consumes the hit itself, so the handler that has to describe the
+// stop can only learn of it here.
+//
+// `step to` and `wait pc` both need the same distinction: a user breakpoint
+// armed at the very address being run to is a LANDING (run_until reports it as
+// OtherBreak because the user's stop wins over its own bookkeeping), while a
+// breakpoint or watchpoint anywhere else is a stop somewhere else.
+struct RunUntilStop {
+  bool hit_seen = false;
+  uint16_t last_pc = 0;
+  bool last_watch = false;
+  int consumes = 0;
+
+  void reset() {
+    hit_seen = false;
+    last_pc = 0;
+    last_watch = false;
+    consumes = 0;
+  }
+
+  // run_until's first call only drains a hit latched before it armed; that
+  // stale hit belongs to whatever ran last, not to this walk.
+  BreakpointHitConsumer consumer() {
+    return [this](uint16_t& pc, bool& watch) {
+      bool const hit = g_ipc_instance->consume_breakpoint_hit(pc, watch);
+      if (consumes++ > 0 && hit) {
+        hit_seen = true;
+        last_pc = pc;
+        last_watch = watch;
+      }
+      return hit;
+    };
+  }
+
+  bool landed_at(word target) const {
+    return hit_seen && !last_watch && last_pc == target;
+  }
+};
 
 struct IpcCommand {
   std::string name;
@@ -736,8 +1327,8 @@ void init_command_registry() {
   register_command(
       "gui", "CORE", "gui", "Report whether this instance has a GUI window",
       "Returns 'gui=1' for a windowed instance, 'gui=0' for a headless one\n"
-      "(started with --headless or running under a dummy/offscreen SDL "
-      "driver).\n"
+      "(started with --headless, or a video init that fell back to the\n"
+      "headless loop). SDL's dummy driver still runs the GUI build: gui=1.\n"
       "Lets a client discover, before driving an instance, whether it can see\n"
       "the screen — useful when several emulators share the host and a tool\n"
       "must pick the windowed one.",
@@ -762,27 +1353,17 @@ void init_command_registry() {
         // Snapshot under the lock, format outside — avoids holding the
         // mutex during string formatting and keeps the render thread
         // unblocked.
-        float f_avg, d_avg, z_avg, s_avg, aq_avg, aq_min;
-        int underruns, near_underruns;
-        {
-          std::scoped_lock const lock(g_imgui_stats_mutex);
-          f_avg = imgui_state.frame_time_avg_us;
-          d_avg = imgui_state.display_time_avg_us;
-          z_avg = imgui_state.z80_time_avg_us;
-          s_avg = imgui_state.sleep_time_avg_us;
-          aq_avg = imgui_state.audio_queue_avg_ms;
-          aq_min = imgui_state.audio_queue_min_ms;
-          underruns = imgui_state.audio_underruns;
-          near_underruns = imgui_state.audio_near_underruns;
-        }
+        HostFrameMetrics const m = host_frame_metrics();
         char buf[512];
         std::snprintf(buf, sizeof(buf),
                       "OK frame_time_avg_us=%.1f display_time_avg_us=%.1f "
                       "z80_time_avg_us=%.1f sleep_time_avg_us=%.1f "
                       "audio_queue_avg_ms=%.1f audio_queue_min_ms=%.1f "
                       "audio_underruns=%d audio_near_underruns=%d\n",
-                      f_avg, d_avg, z_avg, s_avg, aq_avg, aq_min, underruns,
-                      near_underruns);
+                      m.frame_time_avg_us, m.display_time_avg_us,
+                      m.z80_time_avg_us, m.sleep_time_avg_us,
+                      m.audio_queue_avg_ms, m.audio_queue_min_ms,
+                      m.audio_underruns, m.audio_near_underruns);
         return std::string(buf);
       });
 
@@ -859,6 +1440,18 @@ void init_command_registry() {
       "deck; 'tape lineout on [left|right] [rdata|wdata]' renders the deck "
       "(or the CPC's SAVE) + the 19 kHz motor-REMOTE carrier to the jack — "
       "opt-in, soft-ramped, auto-disarmed on device change (sub-cycle only).");
+
+  register_command(
+      "cart", "MEDIA", "cart status", "Report the Plus cartridge in the port",
+      "status: OK present=<0|1> block=<n> banks=<n> file=\"<path>\". block is "
+      "the PicoGX .xpr block the cartridge banks index (0-2; always 0 for a "
+      ".cpr or with no cartridge), banks the 16K pages the loaded image was "
+      "allocated with (32 for a .cpr or a one-block .xpr, 96 for a larger one, "
+      "0 when none; with no machine built, block/banks read 0). "
+      "block/banks are read off the memory device under the same pause lease "
+      "as present/file, which are what the host last put in the port. In the "
+      "quoted file= field \\\" and \\\\ are backslash-escaped; bytes below "
+      "0x20, and 0x7F itself, are \\xNN.");
   register_command(
       "tier", "CORE",
       "tier [get|status] | tier set auto|fast|wake|soldered|faithful",
@@ -899,10 +1492,8 @@ void init_command_registry() {
               "ERR 400 usage: tier [get|status] | tier set "
               "auto|fast|wake|soldered|faithful\n");
         }
-        static const char* const kPolicyNames[] = {"auto", "fast", "wake",
-                                                   "soldered", "faithful"};
-        int const policy = static_cast<int>(subcycle_bridge_tier_policy());
-        return std::string("OK policy=") + kPolicyNames[policy] +
+        return std::string("OK policy=") +
+               subcycle_bridge_tier_policy_name(subcycle_bridge_tier_policy()) +
                " effective=" + subcycle_bridge_effective_tier_name() +
                " pinned=" + (subcycle_bridge_tier_env_pinned() ? "1\n" : "0\n");
       });
@@ -914,7 +1505,7 @@ void init_command_registry() {
       "Drive A.\n"
       "          Flux formats are Drive A only — the FDC's flux capture is "
       "side-0/drive-A.\n"
-      "  Tapes   (.cdt .voc), snapshots (.sna), cartridges (.cpr), raw "
+      "  Tapes   (.cdt .voc), snapshots (.sna), cartridges (.cpr .xpr), raw "
       "binaries (.bin at 0x6000).\n"
       "  Archives (.zip) load their first supported media member, matching the "
       "CLI and drag/drop paths.");
@@ -1018,6 +1609,9 @@ void init_command_registry() {
       "  list:  Shows all IO breakpoints with index, port, mask, direction and "
       "conditions.\n"
       "  clear: Removes all IO breakpoints.\n"
+      "When an IO breakpoint triggers, 'wait bp' returns: OK PC=XXXX WATCH=0 "
+      "IO=1 PORT=XXXX DIR=IN|OUT [VAL=XX] (VAL, the byte written, for an "
+      "OUT only)\n"
       "Conditions: same dialect as 'help bp' (registers, flags, "
       "address/value/previous/mode, peek()/…, 0x/&/$/#/% literals, "
       "and/or/xor/not; '&'/'%' after an operand mean and/mod). "
@@ -1029,16 +1623,28 @@ void init_command_registry() {
       "wait bp [timeout] | wait vbl <N> [timeout]",
       "Wait for a condition before returning",
       "Blocks until a condition is met or timeout (default 5000ms).\n"
-      "  pc:  Resumes and waits until PC equals <addr>.\n"
+      "  pc:  Resumes and waits until PC equals <addr>, stopping on it "
+      "exactly with a one-shot breakpoint. A breakpoint of your own AT <addr> "
+      "is an arrival (OK breakpoint-hit); one that fires earlier is ERR 409 "
+      "stopped-elsewhere. A server shutdown mid-wait answers ERR 503 "
+      "shutting-down rather than holding exit for the rest of the timeout.\n"
       "  mem: Resumes and waits until memory at <addr> equals <val> (with "
       "optional mask).\n"
       "  bp:  Waits for a committed breakpoint or watchpoint stop. Only "
       "reports hits from the CURRENT arming — a hit left uncollected from a "
-      "previous bp/wp/IO-bp change is dropped (timeout). Watchpoint hits "
-      "include WP_ADDR/WP_VAL/WP_OLD.\n"
-      "  vbl: Waits for N vertical blanks (1/50th second each). Without an "
-      "explicit timeout the deadline is N x 20ms plus 5000ms, so a long "
-      "count completes instead of timing out at 5s.");
+      "previous bp/wp/IO-bp change is dropped (timeout), and so is the hit "
+      "of a stop the machine has since been run out of. Watchpoint hits "
+      "include WP_ADDR/WP_VAL/WP_OLD; an I/O breakpoint stop is WATCH=0 "
+      "IO=1 PORT=XXXX DIR=IN|OUT (VAL=XX for an OUT). PC is where the CPU "
+      "is: for a watch or I/O hit, just past the instruction that made the "
+      "access. Further accesses the same instruction makes are part of that "
+      "one stop and do not count toward pass counts.\n"
+      "  vbl: Resumes, runs until N vertical blanks (frames of emulation, "
+      "not wall time) have passed, then pauses -- from a paused machine the "
+      "same N frames `step frame N` runs. A breakpoint stopping it first is "
+      "ERR 409 stopped-elsewhere. Without an explicit timeout the deadline "
+      "is N x 20ms plus 5000ms, so a long count completes instead of timing "
+      "out at 5s.");
 
   register_command(
       "step", "DEBUG",
@@ -1058,8 +1664,12 @@ void init_command_registry() {
       "before the RET, an untaken RET cc, and an interrupt mid-walk all safe. "
       "ERR 409 no-progress only if no machine is attached; a frame that never "
       "returns is ERR 408 timeout.\n"
-      "  to <addr>: Run-to-cursor via an ephemeral breakpoint.\n"
-      "  frame [N]: Steps exactly N video frames (1/50th of a second).");
+      "  to <addr>: Run-to-cursor via an ephemeral breakpoint. A breakpoint "
+      "of your own AT <addr> is an arrival (OK breakpoint-hit); any other "
+      "breakpoint or watchpoint firing first is ERR 409 stopped-elsewhere, "
+      "the same polarity wait pc uses.\n"
+      "  frame [N]: Steps exactly N video frames (1/50th of a second). "
+      "ERR 409 frame-step-busy while another frame step runs.");
 
   register_command(
       "input", "INPUT",
@@ -1074,7 +1684,9 @@ void init_command_registry() {
       "  keydown: Presses and holds <name> (matrix bit stays set).\n"
       "  keyup:   Releases <name>.\n"
       "  key:     Taps <name> (press, hold, release). Optional hold=<frames> "
-      "overrides the default 2-frame hold.\n"
+      "overrides the default 2-frame hold. The hold counts frames that began "
+      "with the key down, so the firmware's keyboard scan sees it that many "
+      "times.\n"
       "  chord:   Atomic modified tap, e.g. 'chord CTRL+SHIFT+ESC'. Leading "
       "modifier tokens (CTRL|SHIFT) then one base key; all rows go down in one "
       "atomic write. Optional hold=<frames>.\n"
@@ -1104,7 +1716,7 @@ void init_command_registry() {
       "disk formats | format <A|B> <format> | new <path> [format] "
       "[sector|flux] | status|eject <A|B> | save <A|B> <path> [dsk|scp|hfe] | "
       "ls|info <A|B> | cat|rm <A|B> <file> | get <A|B> <file> <path> | put "
-      "<A|B> <path> [file] | sector ...",
+      "<A|B> <path> [file] [auto|basic|binary|ascii] | sector ...",
       "Manage emulated floppy disks",
       "High-level disk management. Mutations (format/put/rm/sector write) "
       "push to the live FDC; a failed push rolls the host view back so "
@@ -1118,7 +1730,16 @@ void init_command_registry() {
       "  eject: Unmount the drive (no GUI confirm). Dirty media follows the "
       "same flush-on-eject path as the File menu.\n"
       "  ls: Lists files on the disk currently in the specified drive.\n"
-      "  put: Copies a file from the host machine onto the emulated disk.");
+      "  put: Copies a file from the host machine onto the emulated disk. "
+      "The optional last word picks how: basic (AMSDOS header type 0, a "
+      "tokenised program), binary (header type 2, load/exec 0), ascii (no "
+      "header, as SAVE\"x\",A writes it: bare LF becomes CR LF and the "
+      "text ends at the first ^Z, so RUN\" tokenises it). Without it (auto): "
+      "a file that already has an AMSDOS header is written unchanged; "
+      ".txt/.asc are ascii; a .bas is basic when it holds a 0x00 byte (it is "
+      "tokenised) and ascii otherwise; anything else is binary. The host "
+      "extension decides, or the CPC name's when the host one is none of "
+      "these.");
 
   register_command(
       "repaint", "DEBUG", "repaint [--screenshot PATH]",
@@ -1143,12 +1764,24 @@ void init_command_registry() {
       "Manage machine snapshots",
       "Saves or loads the entire state of the emulated CPC into a .SNA file.");
 
-  register_command("record", "MEDIA", "record wav|ym|avi <start|stop> [path]",
-                   "Record audio or video",
-                   "Records the emulator output to various file formats.\n"
-                   "  wav:  Record audio to a WAV file.\n"
-                   "  ym:   Record PSG registers to a YM file.\n"
-                   "  avi:  Record video and audio to an AVI file.");
+  register_command(
+      "record", "MEDIA",
+      "record wav|ym start <path> | record avi start <path> [quality] | "
+      "record wav|ym|avi stop|status",
+      "Record audio or video",
+      "Records the machine's output on any core (GUI, -H, UI-free).\n"
+      "  wav:  the board's audio, every frame, to a WAV file.\n"
+      "  ym:   the PSG registers once a frame, to a YM5 file (written at "
+      "stop).\n"
+      "  avi:  the machine's frame (768x544, rows doubled) as MJPEG at 50 fps "
+      "with the audio; quality 1-100, default 85. Needs libjpeg.\n"
+      "Replies: start -> OK | ERR <why>. stop -> OK <path> <bytes|frames>, "
+      "with ' truncated=size-limit' added when the file ended at its 4 GB "
+      "limit; ERR 500 write-failed: <why> (<path>) when it could not be "
+      "written in full (the recording is stopped and the file left on disk "
+      "either way); ERR not-recording. status -> OK idle | OK recording <path> "
+      "<bytes|frames> (avi: frames=N bytes=N), with ' truncated=size-limit' "
+      "or ' write-failed' once the file has stopped growing.");
 
   register_command(
       "frames", "MEDIA", "frames dump <pattern> <count>",
@@ -1173,11 +1806,12 @@ void init_command_registry() {
       "ram_size changes, rebuilds the machine on the main thread (same "
       "idle path as `config apply`) so mid-run switches cannot race the "
       "Z80 thread. Failed load/rebuild resumes the caller; "
-      "`ERR 504 rebuild-still-running` leaves the machine paused.");
+      "`ERR 504 rebuild-still-running` leaves the machine paused. Refused "
+      "as an `event` command: ERR 409 not-from-event.");
 
   register_command(
       "config", "TOOLS",
-      "config get <key> | config set <key> <val> | config apply",
+      "config get <key> | config set <key> <val> | config apply | config save",
       "Access emulator settings",
       "Reads or modifies internal emulator configuration variables.\n"
       "  Keys include model (0-3), crtc_type, ram_size, silicon_disc, "
@@ -1191,7 +1825,18 @@ void init_command_registry() {
       "board and will not reload the model's ROMs. Until apply, `config get "
       "model` reports the live model plus `pending=<n>`.\n"
       "  apply: rebuild the machine with the staged settings (main-thread, "
-      "drained once per frame).");
+      "drained once per frame). Refused as an `event` command:\n"
+      "         ERR 409 not-from-event.\n"
+      "  save:  Write the configuration to the loaded config file (see\n"
+      "         `config get file`) via the autosave-on-exit path: printer/\n"
+      "         scr_window/serial come from the captured intent. Runs on the\n"
+      "         main thread; works in --headless too, where nothing saves\n"
+      "         on its own. A staged `config set model` is NOT saved until\n"
+      "         `config apply`; ram_size/m4board (reset required) are.\n"
+      "         OK saved to <path> | ERR 404 no-config-file |\n"
+      "         ERR 403 config-not-writable <path> |\n"
+      "         ERR 500 config-save-failed <path> | ERR 504 |\n"
+      "         ERR 409 not-from-event (as an `event` command).");
 
   register_command(
       "search", "TOOLS",
@@ -1285,7 +1930,7 @@ void init_command_registry() {
   register_command(
       "trace", "DEBUG",
       "trace on [buffer_size] | trace off | trace dump <path> | trace on_crash "
-      "<path> | trace status",
+      "<path> | trace status | trace <n>",
       "Z80 instruction trace",
       "Ring-buffer execution trace (default 65536 entries). Records every\n"
       "retired instruction (PC + A/F/BC/DE/HL/SP + opcode) under BOTH the\n"
@@ -1294,7 +1939,23 @@ void init_command_registry() {
       "  off:      Disable tracing.\n"
       "  dump:     Write trace buffer to text file.\n"
       "  on_crash: Auto-dump to file on breakpoint/watchpoint hit.\n"
-      "  status:   Show active state and entry count.");
+      "  status:   Show active state and entry count.\n"
+      "  <n>:      Step-trace (max 65536): pause, execute N instructions one\n"
+      "            at a time, print one line per retired instruction — PC,\n"
+      "            raw bytes, disassembly, the post-step registers with the\n"
+      "            SP delta, and the 16K-slot bank map (ROMlo, ROMup, ROM<n>,\n"
+      "            CART<n>, ASIC, RAM<page> = PAL page 0-7, expansion\n"
+      "            bank not shown; Multiface/M4 overlays not shown). An\n"
+      "            interrupt taken mid-trace is its own line: <INT IMn> or\n"
+      "            <NMI>. Replies OK count=<lines>, plus truncated=1 when the\n"
+      "            5 s budget ran out first. Leaves the machine stopped.\n"
+      "            Breakpoints are NOT honored mid-trace (same as step in).\n"
+      "            Does not touch the trace ring buffer.\n"
+      "            <n> must start with a digit, + or -, or a $/#/& prefix\n"
+      "            (hex after it). Otherwise 0x is hex, a leading 0 is octal\n"
+      "            (010 is 8), else decimal; if that leaves characters over,\n"
+      "            the whole token is re-read as bare hex (1A is 26, 1e3 is\n"
+      "            0x1E3). Below 1 is bad-count.");
 
   register_command("timer", "DEBUG", "timer list | timer clear", "Debug timers",
                    "List debug timers with hit count, last/min/max/average "
@@ -1312,10 +1973,15 @@ void init_command_registry() {
                    "  list: Show all registered events.");
 
   register_command("hash", "DEBUG",
-                   "hash vram | hash mem <addr> <len> | hash regs",
+                   "hash frame | hash vram | hash mem <addr> <len> | hash regs",
                    "CRC32 hashes for CI assertions",
-                   "Compute CRC32 of screen surface, memory range, or packed "
-                   "register state.\n"
+                   "Compute CRC32 of the machine's frame, a memory range, or "
+                   "packed register state.\n"
+                   "frame: the canonical frame (RGB24 768x272, stride 2304), "
+                   "the bytes FB_INFO\n"
+                   "describes, copied between two frames; the reply names the "
+                   "frame it was taken\n"
+                   "after. vram: the same hash, in the one-field reply.\n"
                    "Useful for deterministic regression testing.");
 
   register_command(
@@ -1375,6 +2041,8 @@ void init_command_registry() {
       "Query and control the HP 7470A plotter emulation.\n"
       "  status: Show pen position, pen up/down, selected pen, segment count.\n"
       "  export: Export current drawing to SVG (default: plotter_output.svg).\n"
+      "          On failure: ERR 500 export-failed <cannot-open|write-error> "
+      "<OS reason>.\n"
       "  clear:  Clear all drawn segments.");
 
   register_command(
@@ -1445,7 +2113,9 @@ std::vector<std::string> split_semicolons(const std::string& s) {
     // (not a race -- confirmed via direct single-call repro, beads-u00m).
     bool const is_raw_text_command =
         s.compare(seg_start, 11, "input type ") == 0 ||
-        s.compare(seg_start, 9, "autotype ") == 0;
+        s.compare(seg_start, 9, "autotype ") == 0 ||
+        // A --connect frontend's own (connect_mode.cpp).
+        s.compare(seg_start, 12, "remote type ") == 0;
     size_t seg_end = pos;
     if (!is_raw_text_command) {
       while (seg_end > seg_start &&
@@ -1484,6 +2154,12 @@ std::string handle_command(const std::string& line) {
 
   try {
     const auto& cmd = parts[0];
+
+    // A --connect frontend has no machine: it answers its own few commands
+    // and refuses the rest, before anything here reaches for one.
+    if (koncpc_connect_mode()) {
+      if (auto reply = koncpc_connect_ipc(parts, line)) return *reply;
+    }
 
     // Dispatch to registered handler if available
     auto cmd_it = g_ipc_commands.find(cmd);
@@ -1554,14 +2230,30 @@ std::string handle_command(const std::string& line) {
     }
     if (cmd == "hash" && parts.size() >= 2) {
       char buf[64];
-      if (parts[1] == "vram") {
-        // Hash the visible video memory (back_surface pixels)
-        if (!back_surface) return "ERR 503 no-surface\n";
+      if (parts[1] == "frame" || parts[1] == "vram") {
+        // The machine's own frame, copied between two frames (beads-0ir.1):
+        // never the host surface the runner blits it into, which is scaled
+        // to the window and written beside this thread.
+        std::vector<uint8_t> rgb;
+        kcpc::Stamp stamp;
+        if (const char* why =
+                frame_copy_refusal(kcpc_host_frame_copy(rgb, stamp))) {
+          return std::string("ERR 503 ") + why + "\n";
+        }
         uLong crc = crc32(0L, nullptr, 0);
-        crc = crc32(crc, static_cast<const Bytef*>(back_surface->pixels),
-                    static_cast<uInt>(back_surface->h * back_surface->pitch));
-        snprintf(buf, sizeof(buf), "OK crc32=%08lX\n", crc);
-        return {buf};
+        crc = crc32(crc, rgb.data(), static_cast<uInt>(rgb.size()));
+        if (parts[1] == "vram") {
+          snprintf(buf, sizeof(buf), "OK crc32=%08lX\n", crc);
+          return {buf};
+        }
+        char reply[160];
+        snprintf(reply, sizeof(reply),
+                 "OK crc32=%08lX frame=%llu paused=%d width=%d height=%d "
+                 "stride=%d format=rgb24\n",
+                 crc, static_cast<unsigned long long>(stamp.frame),
+                 stamp.paused ? 1 : 0, subcycle::kFbWidth, subcycle::kFbHeight,
+                 subcycle::kFbWidth * 3);
+        return {reply};
       }
       if (parts[1] == "mem" && parts.size() >= 4) {
         unsigned int addr, len;
@@ -1628,11 +2320,11 @@ std::string handle_command(const std::string& line) {
         snprintf(buf, sizeof(buf), "OK crc32=%08lX\n", crc);
         return {buf};
       }
-      return "ERR 400 bad-args (hash vram|mem|regs)\n";
+      return "ERR 400 bad-args (hash frame|vram|mem|regs)\n";
     }
 
     if (cmd == "pause") {
-      cpc_pause();
+      pause_until_announced();
       return ok_with_context();
     }
     if (cmd == "run") {
@@ -1641,17 +2333,18 @@ std::string handle_command(const std::string& line) {
     }
     if (cmd == "reset") {
       CpcPauseLease lease;
-      bool const was_paused = lease.was_paused();
+      if (!lease.idle()) return z80_not_idle(lease);
       emulator_reset();
       bool no_resume = false;
       for (size_t i = 1; i < parts.size(); i++) {
         if (parts[i] == "--no-resume") no_resume = true;
       }
-      if (!no_resume) {
-        lease.release();
-        cpc_resume();
-      } else if (was_paused) {
-        // Was already paused and user wants no-resume, keep paused
+      // `reset` promises a running machine and `reset --no-resume` a stopped
+      // one, whichever it was before.
+      if (no_resume) {
+        lease.release_stopped();
+      } else {
+        lease.release_running();
       }
       return ok_with_context();
     }
@@ -1722,39 +2415,65 @@ std::string handle_command(const std::string& line) {
       // though the loader handles it — the same front-door drift the drop
       // handler had.
       if (extension_in_dotted_list(drive_extensions(DRIVE::DSK_A), ext)) {
-        CPC.driveA.file = path;
-        CPC.driveA.zip_index = 0;
-        return file_load(CPC.driveA) == 0 ? ok_with_context()
-                                          : "ERR 500 load-disk\n";
+        // Hold the machine still for the load, like the .sna arm below: the
+        // render thread's Disc Tools pull takes the same lease, so a load
+        // interleaved with it would be listed as the outgoing disc while the
+        // new one is still only queued. Fail closed like every other lease
+        // holder: a lease that timed out means the Z80 thread is stuck inside
+        // a frame, and swapping the medium under it would corrupt the drive.
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
+        int const rc = disc_insert(CPC.driveA, path);
+        lease.restore_run_state();
+        if (rc != 0) return "ERR 500 load-disk\n";
+        // Only a load that actually happened goes on the Recent list, and it
+        // goes on after the lease has restored the run state -- staging is
+        // just a queue for the main thread, so it must not sit inside the
+        // window where the machine is still held still.
+        ipc_mru_stage(&t_CPC::mru_disks, path);
+        return ok_with_context();
       }
       if (ext == ".sna") {
         CpcPauseLease lease;
-        bool const was_paused = lease.was_paused();
+        if (!lease.idle()) return z80_not_idle(lease);
         CPC.snapshot.file = path;
         CPC.snapshot.zip_index = 0;
         int const rc = file_load(CPC.snapshot);
-        if (!was_paused) {
-          lease.release();
-          cpc_resume();
-        }
-        return rc == 0 ? ok_with_context() : "ERR 500 load-sna\n";
+        lease.restore_run_state();
+        if (rc != 0) return "ERR 500 load-sna\n";
+        ipc_mru_stage(&t_CPC::mru_snaps, path);
+        return ok_with_context();
       }
       if (ext == ".cdt" || ext == ".voc") {
-        CPC.tape.file = path;
-        CPC.tape.zip_index = 0;
-        if (file_load(CPC.tape) != 0) return "ERR 500 load-tape\n";
+        if (tape_deck_insert(CPC.tape, path) != 0) {
+          return "ERR 500 load-tape\n";
+        }
         tape_scan_blocks();  // build the block table (parity with the GUI load)
+        ipc_mru_stage(&t_CPC::mru_tapes, path);
         return ok_with_context();
       }
-      if (ext == ".cpr") {
-        CPC.cartridge.file = path;
-        CPC.cartridge.zip_index = 0;
-        return file_load(CPC.cartridge) == 0 ? ok_with_context()
-                                             : "ERR 500 load-cpr\n";
+      if (ext == ".cpr" || ext == ".xpr") {
+        // Through the one function that swaps a cartridge under a built
+        // machine: it holds the machine, points the board at the new image
+        // and resets, as the menu and a dropped file do.
+        int const rc = cpc_cartridge_insert(path);
+        if (rc == ERR_Z80_NOT_IDLE) {
+          return err_with_context(409, "z80-not-idle");
+        }
+        if (rc != 0) return "ERR 500 load-cpr\n";
+        ipc_mru_stage(&t_CPC::mru_carts, path);
+        return ok_with_context();
       }
       if (ext == ".bin") {
-        bin_load(path, 0x6000);
-        return ok_with_context();
+        switch (bin_load(path, 0x6000)) {
+          case BinLoadResult::Ok:
+            return ok_with_context();
+          case BinLoadResult::NotIdle:
+            return err_with_context(409, "z80-not-idle");
+          case BinLoadResult::FileError:
+            break;
+        }
+        return "ERR 500 load-bin\n";
       }
       return "ERR 415 unsupported\n";
     }
@@ -1766,70 +2485,77 @@ std::string handle_command(const std::string& line) {
         c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
       unsigned int value = parse_number(parts[3]);
 
-      auto set8 = [&](byte& target) {
-        target = static_cast<byte>(value);
-        subcycle_bridge_regs_to_machine();  // Wave-1: the machine is the truth
-      };
-      auto set16 = [&](word& target) {
-        target = static_cast<word>(value);
-        subcycle_bridge_regs_to_machine();
-      };
-
+      byte* target8 = nullptr;
+      word* target16 = nullptr;
       if (reg == "A")
-        set8(z80.AF.b.h);
+        target8 = &z80.AF.b.h;
       else if (reg == "F")
-        set8(z80.AF.b.l);
+        target8 = &z80.AF.b.l;
       else if (reg == "B")
-        set8(z80.BC.b.h);
+        target8 = &z80.BC.b.h;
       else if (reg == "C")
-        set8(z80.BC.b.l);
+        target8 = &z80.BC.b.l;
       else if (reg == "D")
-        set8(z80.DE.b.h);
+        target8 = &z80.DE.b.h;
       else if (reg == "E")
-        set8(z80.DE.b.l);
+        target8 = &z80.DE.b.l;
       else if (reg == "H")
-        set8(z80.HL.b.h);
+        target8 = &z80.HL.b.h;
       else if (reg == "L")
-        set8(z80.HL.b.l);
+        target8 = &z80.HL.b.l;
       else if (reg == "I")
-        set8(z80.I);
+        target8 = &z80.I;
       else if (reg == "R")
-        set8(z80.R);
+        target8 = &z80.R;
       else if (reg == "IM")
-        set8(z80.IM);
+        target8 = &z80.IM;
       else if (reg == "HALT")
-        set8(z80.HALT);
+        // Whether the CPU is halted is where it is in an instruction, not a
+        // register: nothing carries an edit of it to the machine, so this
+        // used to answer OK and change nothing (beads-gpx7). KCPC's REGS_SET
+        // refuses it too (BAD_PAYLOAD).
+        return "ERR 400 reg-read-only\n";
       else if (reg == "IFF1")
-        set8(z80.IFF1);
+        target8 = &z80.IFF1;
       else if (reg == "IFF2")
-        set8(z80.IFF2);
+        target8 = &z80.IFF2;
       else if (reg == "AF")
-        set16(z80.AF.w.l);
+        target16 = &z80.AF.w.l;
       else if (reg == "BC")
-        set16(z80.BC.w.l);
+        target16 = &z80.BC.w.l;
       else if (reg == "DE")
-        set16(z80.DE.w.l);
+        target16 = &z80.DE.w.l;
       else if (reg == "HL")
-        set16(z80.HL.w.l);
+        target16 = &z80.HL.w.l;
       else if (reg == "IX")
-        set16(z80.IX.w.l);
+        target16 = &z80.IX.w.l;
       else if (reg == "IY")
-        set16(z80.IY.w.l);
+        target16 = &z80.IY.w.l;
       else if (reg == "SP")
-        set16(z80.SP.w.l);
+        target16 = &z80.SP.w.l;
       else if (reg == "PC")
-        set16(z80.PC.w.l);
+        target16 = &z80.PC.w.l;
       else if (reg == "AF'" || reg == "AFX")
-        set16(z80.AFx.w.l);
+        target16 = &z80.AFx.w.l;
       else if (reg == "BC'" || reg == "BCX")
-        set16(z80.BCx.w.l);
+        target16 = &z80.BCx.w.l;
       else if (reg == "DE'" || reg == "DEX")
-        set16(z80.DEx.w.l);
+        target16 = &z80.DEx.w.l;
       else if (reg == "HL'" || reg == "HLX")
-        set16(z80.HLx.w.l);
+        target16 = &z80.HLx.w.l;
       else
         return "ERR 400 bad-reg\n";
 
+      // The machine is the truth (Wave-1), so the edit goes into it -- with
+      // the Z80 thread idle, not racing a frame in progress (beads-3yl2).
+      CpcPauseLease lease;
+      if (!lease.idle()) return z80_not_idle(lease);
+      if (target8 != nullptr)
+        *target8 = static_cast<byte>(value);
+      else
+        *target16 = static_cast<word>(value);
+      subcycle_bridge_regs_to_machine();
+      lease.restore_run_state();
       return ok_with_context();
     }
     if ((cmd == "reg" || cmd == "regs") && parts.size() >= 2 &&
@@ -1917,10 +2643,13 @@ std::string handle_command(const std::string& line) {
         snprintf(buf, sizeof(buf), " INK%d=%02X", i, GateArray.ink_values[i]);
         resp << buf;
       }
+      // INT_DELAY is the Gate Array's hs_count, the HSYNC countdown after a
+      // VSYNC. It used to print GateArray.int_delay, a field nothing has
+      // written since the Devices took over: always 00.
       snprintf(buf, sizeof(buf),
                " ROM_CFG=%02X RAM_CFG=%02X SL=%02X INT_DELAY=%02X",
                GateArray.ROM_config, GateArray.RAM_config, GateArray.sl_count,
-               GateArray.int_delay);
+               GateArray.hs_count & 0xFFU);
       resp << buf << "\n";
       return resp.str();
     }
@@ -2005,30 +2734,86 @@ std::string handle_command(const std::string& line) {
     }
     if (cmd == "screenshot") {
       if (parts.size() >= 3 && parts[1] == "window") {
+#ifndef KONCPC_SDL
+        // The SDL-free build has no window to photograph; `screenshot <path>`
+        // writes the CPC frame.
+        return "ERR 503 no-window\n";
+#else
         const std::string& path = parts[2];
-        // Force z80_execute to return so the main loop can render a frame
-        bool const was_paused = CPC.paused;
+        // Force z80_execute to return so the main loop can render a frame.
+        // Under a lease: the machine is borrowed, not stopped, and goes back
+        // to what it was even with another actor's lease overlapping.
         z80_stop_requested.store(true, std::memory_order_relaxed);
-        if (!was_paused) cpc_pause();
+        CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly);
         video_request_window_screenshot(path);
         // Wait for the main loop to render a frame and capture (up to 5
         // seconds)
         for (int i = 0; i < 500; i++) {
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
           if (access(path.c_str(), F_OK) == 0) {
-            if (!was_paused) cpc_resume();
+            lease.restore_run_state();
             return "OK\n";
           }
         }
-        if (!was_paused) cpc_resume();
+        lease.restore_run_state();
         return "ERR 504 timeout\n";
+#endif
       }
       if (parts.size() >= 2) {
-        if (dumpScreenTo(parts[1])) return "OK\n";
-        return "ERR 503 no-surface\n";
+        kcpc::Status const saved = dumpScreenTo(parts[1]);
+        if (saved == kcpc::Status::kInternal) return "ERR 500 write-failed\n";
+        if (const char* why = frame_copy_refusal(saved)) {
+          return std::string("ERR 503 ") + why + "\n";
+        }
+        return "OK\n";
       }
       dumpScreen();
       return "OK\n";
+    }
+    if (cmd == "cart") {
+      if (parts.size() != 2 || parts[1] != "status")
+        return "ERR 400 bad-args\n";
+      // Both halves of the reply under one lease, so no frame — and no
+      // cartridge load, which takes a lease of its own — runs while they are
+      // read and the pair cannot mix. Copy under the lease, format after it
+      // lets go.
+      CpcPauseLease lease;
+      if (!lease.idle()) return z80_not_idle(lease);
+      int block = 0;
+      int banks = 0;
+      if (const subcycle::Machine* mach = subcycle_bridge_machine()) {
+        const Device* mem = mach->memory();
+        block = mem_cart_block(mem);
+        banks = mem_cart_banks(mem);
+      }
+      // What the host last put in the port: a leaf lock, taken in the same
+      // lease-then-notes order the loaders take.
+      MediaState const held = media_state(MediaSlot::Cartridge);
+      lease.restore_run_state();
+      // The wire field is a u8; the loaders cap the image at 96 pages, but
+      // mem_load_cartridge is public and computes bytes/16K unbounded.
+      banks = banks > 255 ? 255 : banks;
+      // A path goes into a quoted, line-oriented field: escape what would
+      // break out of it.
+      std::string quoted;
+      quoted.reserve(held.path.size() * 4);  // every byte can expand to \xNN
+      static const char* hex = "0123456789abcdef";
+      for (char const c : held.path) {
+        if (c == '"' || c == '\\') {
+          quoted += '\\';
+          quoted += c;
+        } else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
+          quoted += "\\x";
+          quoted += hex[(static_cast<unsigned char>(c) >> 4) & 0xF];
+          quoted += hex[static_cast<unsigned char>(c) & 0xF];
+        } else {
+          quoted += c;
+        }
+      }
+      std::ostringstream os;
+      os << "OK present=" << (held.present ? 1 : 0) << " block=" << block
+         << " banks=" << banks << " file=\"" << quoted << "\"\n";
+      return os.str();
     }
     if (cmd == "tape") {
       if (parts.size() < 2) return "ERR 400 bad-args\n";
@@ -2046,8 +2831,16 @@ std::string handle_command(const std::string& line) {
         return ok_with_context();
       }
       if (parts[1] == "eject") {
-        if (mach) mach->eject_tape();
+        // Through the loader's eject, like the File menu: the host's copy of
+        // the tape goes with the deck's, and the change is announced. It
+        // only queues the deck's half for the next frame; apply it now, with
+        // the Z80 idle, as `disk eject` does.
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
+        tape_eject();
+        subcycle_bridge_apply_pending_media();
         CPC.tape.file = "";
+        lease.restore_run_state();
         return ok_with_context();
       }
       if (parts[1] == "seek" && parts.size() >= 3) {
@@ -2056,11 +2849,10 @@ std::string handle_command(const std::string& line) {
         // Z80 thread at the frame boundary. Range-checked against the host
         // block table.
         if (!mach) return "ERR 409 subcycle-engine-only\n";
-        if (imgui_state.tape_block_offsets.empty()) return "ERR 409 no-tape\n";
+        if (g_host_tape.block_offsets.empty()) return "ERR 409 no-tape\n";
         try {
           const int blk = std::stoi(parts[2]);
-          const int nblk =
-              static_cast<int>(imgui_state.tape_block_offsets.size());
+          const int nblk = static_cast<int>(g_host_tape.block_offsets.size());
           if (blk < 0 || blk >= nblk) return "ERR 400 block-out-of-range\n";
           subcycle_bridge_request_tape_seek(static_cast<uint32_t>(blk));
           return ok_with_context();
@@ -2160,25 +2952,22 @@ std::string handle_command(const std::string& line) {
       return "ERR 400 bad-args\n";
     }
     if (cmd == "devtools") {
+      IUiHost& ui = ui_host();
+      // A build or run without the debugger UI says so rather than
+      // answering OK for a window nobody will ever see.
+      if (!ui.has_debugger_ui()) return "ERR 503 no-ui\n";
       if (parts.size() == 1) {
-        imgui_state.show_devtools = true;
+        ui.set_debugger_visible(true);
         return "OK\n";
       }
       if (parts.size() == 2 && (parts[1] == "on" || parts[1] == "off")) {
-        imgui_state.show_devtools = parts[1] == "on";
-        if (!imgui_state.show_devtools) g_devtools_ui.close_all_windows();
+        ui.set_debugger_visible(parts[1] == "on");
         return "OK\n";
       }
-      if (parts.size() >= 3 && parts[1] == "show") {
-        bool* ptr = g_devtools_ui.window_ptr(parts[2]);
-        if (!ptr) return "ERR 404 unknown window\n";
-        *ptr = true;
-        return "OK\n";
-      }
-      if (parts.size() >= 3 && parts[1] == "hide") {
-        bool* ptr = g_devtools_ui.window_ptr(parts[2]);
-        if (!ptr) return "ERR 404 unknown window\n";
-        *ptr = false;
+      if (parts.size() >= 3 && (parts[1] == "show" || parts[1] == "hide")) {
+        if (!ui.set_debugger_window_open(parts[2], parts[1] == "show")) {
+          return "ERR 404 unknown window\n";
+        }
         return "OK\n";
       }
       return "ERR 400 usage: devtools (on|off|show|hide) [name]\n";
@@ -2188,25 +2977,21 @@ std::string handle_command(const std::string& line) {
         if (parts.size() < 3) return "ERR 400 bad-args\n";
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         CpcPauseLease lease;
-        bool const was_paused = lease.was_paused();
+        if (!lease.idle()) return z80_not_idle(lease);
         int const rc = snapshot_save(parts[2]);
-        if (!was_paused) {
-          lease.release();
-          cpc_resume();
-        }
+        lease.restore_run_state();
         return rc == 0 ? ok_with_context() : "ERR 500 snapshot-save\n";
       }
       if (parts[1] == "load") {
         if (parts.size() < 3) return "ERR 400 bad-args\n";
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         CpcPauseLease lease;
-        bool const was_paused = lease.was_paused();
+        if (!lease.idle()) return z80_not_idle(lease);
         int const rc = snapshot_load(parts[2]);
-        if (!was_paused) {
-          lease.release();
-          cpc_resume();
-        }
-        return rc == 0 ? ok_with_context() : "ERR 500 snapshot-load\n";
+        lease.restore_run_state();
+        if (rc != 0) return "ERR 500 snapshot-load\n";
+        ipc_mru_stage(&t_CPC::mru_snaps, parts[2]);
+        return ok_with_context();
       }
     }
     if (cmd == "snapshot")
@@ -2271,12 +3056,18 @@ std::string handle_command(const std::string& line) {
       std::string hex;
       for (size_t i = 3; i < parts.size(); i++) hex += parts[i];
       if (hex.size() % 2 != 0) return "ERR 400 bad-hex\n";
+      std::vector<byte> bytes;
       for (size_t i = 0; i < hex.size(); i += 2) {
         std::string const byte_str = hex.substr(i, 2);
-        byte const v = static_cast<byte>(std::stoul(byte_str, nullptr, 16));
-        z80_write_mem(static_cast<word>(addr + (i / 2)), v);
+        bytes.push_back(static_cast<byte>(std::stoul(byte_str, nullptr, 16)));
       }
-      g_devtools_ui.disasm_cache_invalidate();
+      // One change, never beside a running frame or a rebuild (beads-nlho).
+      if (!kcpc_host_write_machine(bytes.size(), [&] {
+            for (size_t i = 0; i < bytes.size(); i++)
+              z80_write_mem(static_cast<word>(addr + i), bytes[i]);
+          }))
+        return err_with_context(409, "z80-not-idle");
+      ui_host().debugger_memory_changed();
       return ok_with_context();
     }
     if (cmd == "mem" && parts.size() >= 5 && parts[1] == "fill") {
@@ -2290,10 +3081,13 @@ std::string handle_command(const std::string& line) {
         pattern.push_back(
             static_cast<byte>(std::stoul(hex.substr(i, 2), nullptr, 16)));
       }
-      for (unsigned int i = 0; i < len; i++) {
-        z80_write_mem(static_cast<word>(addr + i), pattern[i % pattern.size()]);
-      }
-      g_devtools_ui.disasm_cache_invalidate();
+      if (!kcpc_host_write_machine(len, [&] {
+            for (unsigned int i = 0; i < len; i++)
+              z80_write_mem(static_cast<word>(addr + i),
+                            pattern[i % pattern.size()]);
+          }))
+        return err_with_context(409, "z80-not-idle");
+      ui_host().debugger_memory_changed();
       return ok_with_context();
     }
     if (cmd == "mem" && parts.size() >= 5 && parts[1] == "compare") {
@@ -2367,11 +3161,16 @@ std::string handle_command(const std::string& line) {
         for (size_t i = 3; i < parts.size(); i++) hex += parts[i];
         if (hex.size() % 2 != 0) return "ERR 400 bad-hex\n";
         if (hex.size() / 2 > 0x10000) return "ERR 400 len exceeds 64K\n";
+        std::vector<byte> bytes;
         for (size_t i = 0; i < hex.size(); i += 2) {
           std::string const byte_str = hex.substr(i, 2);
-          byte const v = static_cast<byte>(std::stoul(byte_str, nullptr, 16));
-          z80_cpu_write_mem(static_cast<word>(addr + (i / 2)), v);
+          bytes.push_back(static_cast<byte>(std::stoul(byte_str, nullptr, 16)));
         }
+        if (!kcpc_host_write_machine(bytes.size(), [&] {
+              for (size_t i = 0; i < bytes.size(); i++)
+                z80_cpu_write_mem(static_cast<word>(addr + i), bytes[i]);
+            }))
+          return err_with_context(409, "z80-not-idle");
         return "OK\n";
       } catch (const std::exception&) {
         return "ERR 400 bad-number\n";
@@ -2797,14 +3596,16 @@ std::string handle_command(const std::string& line) {
     if (cmd == "iobp") return "ERR 400 usage: iobp (add|del|clear|list)\n";
     if (cmd == "step") {
       // Pause and own the machine through the destructive step work — but
-      // wait for the Z80 thread to go idle WITH A BOUND. A plain lease waits
-      // forever, and this server handles one connection at a time with
+      // wait for the Z80 thread to go idle with a SHORT bound. A plain lease
+      // waits up to kCpcIdleTimeoutMs, and this server handles one
+      // connection at a time with
       // handle_command() inline: a Z80 thread stuck for any reason would hang
       // the entire IPC surface here, before any per-step deadline had even
       // started, with no way for the caller to send `pause` or anything else.
-      CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly);
-      if (!cpc_wait_until_idle(kStepIdleWaitMs))
-        return err_with_context(409, "z80-not-idle");
+      CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly, kStepIdleWaitMs);
+      if (!lease.wait()) return z80_not_idle(lease);
+      // Every way out of `step` leaves the machine stopped (StopOnExit).
+      StopOnExit const stop_on_exit{lease};
       // "step in [N]" or "step [N]" — single-step instructions
       if (parts.size() == 1 ||
           (parts.size() >= 2 &&
@@ -2825,6 +3626,7 @@ std::string handle_command(const std::string& line) {
         for (int i = 0; i < count; i++) {
           z80_step_instruction();
         }
+        release_step_done(lease);
         return ok_with_context();
       }
       // "step frame [N]" — advance N complete frames, then pause
@@ -2832,11 +3634,15 @@ std::string handle_command(const std::string& line) {
         int n = 1;
         if (parts.size() >= 3) n = parse_int(parts[2]);
         if (n < 1) return "ERR 400 bad-args\n";
-        g_ipc_instance->frame_step_remaining.store(n);
-        g_ipc_instance->frame_step_active.store(true);
-        lease.release();
-        cpc_resume();
-        g_ipc_instance->wait_frame_step_done();
+        uint64_t const ticket = g_ipc_instance->arm_frame_step(n);
+        if (ticket == 0) {
+          lease.restore_run_state();
+          return err_with_context(409, "frame-step-busy");
+        }
+        // Not release-then-cpc_resume(): that does nothing while another
+        // lease is held, and the step then never ran.
+        lease.release_running();
+        g_ipc_instance->wait_frame_step_done(ticket);
         return ok_with_context();
       }
       // "step over [N]" — step over CALL/RST (or single-step if not a call)
@@ -2853,14 +3659,17 @@ std::string handle_command(const std::string& line) {
           if (z80_is_call(pc)) {
             word const next_pc =
                 static_cast<word>(pc + z80_instruction_length(pc));
-            lease.release();
-            switch (z80_run_until_ephemeral(next_pc, deadline, consume_hit)) {
+            lease.release_stopped();
+            switch (z80_run_until_ephemeral(next_pc, deadline, consume_hit,
+                                            ipc_server_stopping)) {
               case Z80RunUntilResult::Landed:
                 break;
               case Z80RunUntilResult::OtherBreak:
                 return ok_with_context(breakpoint_hit_body());
               case Z80RunUntilResult::Timeout:
                 return err_with_context(408, "timeout");
+              case Z80RunUntilResult::Aborted:
+                return "ERR 503 shutting-down\n";
               case Z80RunUntilResult::Stalled:
                 return err_with_context(409, "no-progress");
             }
@@ -2874,7 +3683,7 @@ std::string handle_command(const std::string& line) {
             // hard-coded here. Nested CALLs inside the handler still skip at
             // full speed.
             z80_step_instruction();
-            lease.release();
+            lease.release_stopped();
             switch (z80_step_out_finish(5000, consume_hit)) {
               case Z80StepOutResult::Done:
                 break;
@@ -2902,7 +3711,9 @@ std::string handle_command(const std::string& line) {
         auto consume_hit = [](uint16_t& pc, bool& watch) {
           return g_ipc_instance->consume_breakpoint_hit(pc, watch);
         };
-        lease.release();  // z80_step_out_finish resumes under its own control
+        // Stopped, as far as anyone else is concerned: z80_step_out_finish
+        // resumes under its own control.
+        lease.release_stopped();
         switch (z80_step_out_finish(5000, consume_hit)) {
           case Z80StepOutResult::Done:
             return ok_with_context();
@@ -2919,23 +3730,29 @@ std::string handle_command(const std::string& line) {
       // "step to <addr>" — run-to-cursor (ephemeral breakpoint)
       if (parts.size() >= 3 && parts[1] == "to") {
         unsigned int const addr = parse_number(parts[2]);
-        auto consume_hit = [](uint16_t& pc, bool& watch) {
-          return g_ipc_instance->consume_breakpoint_hit(pc, watch);
-        };
+        RunUntilStop stop;
         auto const deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        lease.release();
+        lease.release_stopped();
         switch (z80_run_until_ephemeral(static_cast<word>(addr), deadline,
-                                        consume_hit)) {
+                                        stop.consumer(), ipc_server_stopping)) {
           case Z80RunUntilResult::Landed:
             return ok_with_context();
           case Z80RunUntilResult::OtherBreak:
-            // Previously indistinguishable: any hit ended the wait and was
-            // reported as a successful run-to-cursor, even a watchpoint or an
-            // unrelated breakpoint that fired on the way.
-            return ok_with_context(breakpoint_hit_body());
+            // A user breakpoint armed at `addr` fired as we arrived: the CPU
+            // is standing where the caller asked, so this is a landing.
+            if (stop.landed_at(static_cast<word>(addr)))
+              return ok_with_context(breakpoint_hit_body());
+            // Anything else stopped us short of `addr`. Reported as an error,
+            // not `OK breakpoint-hit`: a client whose success test is "the
+            // reply starts with OK" would otherwise believe it reached the
+            // address. Same polarity as `wait pc`, which shares this walk.
+            return err_with_context(
+                409, "stopped-elsewhere " + breakpoint_hit_body());
           case Z80RunUntilResult::Timeout:
             return err_with_context(408, "timeout");
+          case Z80RunUntilResult::Aborted:
+            return "ERR 503 shutting-down\n";
           case Z80RunUntilResult::Stalled:
             return err_with_context(409, "no-progress");
         }
@@ -2948,32 +3765,65 @@ std::string handle_command(const std::string& line) {
     }
 
     // Trace commands: trace on [size], trace off, trace dump <path>, trace
-    // on_crash <path>
+    // on_crash <path>, trace <n> (step-trace)
     if (cmd == "trace" && parts.size() >= 2) {
+      // trace <n> — step-trace (trace_step). A count must start with a
+      // digit, a sign or a $/#/& hex prefix, so a keyword made of hex letters
+      // (`add`) is never read as a number.
+      auto const c0 = static_cast<unsigned char>(parts[1][0]);
+      if (std::isdigit(c0) || c0 == '$' || c0 == '#' || c0 == '&' ||
+          c0 == '-' || c0 == '+') {
+        if (parts.size() != 2) return "ERR 400 usage: trace <n>\n";
+        int count = 0;
+        try {
+          count = parse_int(parts[1]);
+        } catch (const std::exception&) {
+          return "ERR 400 bad-count\n";
+        }
+        if (count < 1) return "ERR 400 bad-count\n";
+        if (count > kTraceMaxCount) return "ERR 400 too-many (max 65536)\n";
+        return trace_step(count);
+      }
       if (parts[1] == "on") {
-        int size = 65536;
+        int size = g_trace_default_size;
         if (parts.size() >= 3) size = parse_int(parts[2]);
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         g_trace.enable(size);
         subcycle_bridge_set_instr_trace(true);  // engine=1 feed (no-op legacy)
+        lease.restore_run_state();
         return "OK\n";
       }
       if (parts[1] == "off") {
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         subcycle_bridge_set_instr_trace(false);
         g_trace.disable();
+        lease.restore_run_state();
         return "OK\n";
       }
       if (parts[1] == "dump" && parts.size() >= 3) {
-        if (g_trace.dump(parts[2])) {
+        std::vector<TraceEntry> entries;
+        {
+          CpcPauseLease lease;
+          if (!lease.idle()) return z80_not_idle(lease);
+          g_trace.snapshot(entries);
+          lease.restore_run_state();
+        }
+        if (TraceRecorder::write_entries(entries, parts[2])) {
           char buf[64];
-          snprintf(buf, sizeof(buf), "OK entries=%d\n", g_trace.entry_count());
+          snprintf(buf, sizeof(buf), "OK entries=%zu\n", entries.size());
           return {buf};
         }
         return "ERR 500 trace-dump-failed\n";
       }
       if (parts[1] == "on_crash" && parts.size() >= 3) {
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         g_trace.set_crash_path(parts[2]);
-        if (!g_trace.is_active()) g_trace.enable();
+        if (!g_trace.is_active()) g_trace.enable(g_trace_default_size);
         subcycle_bridge_set_instr_trace(true);  // engine=1 feed (no-op legacy)
+        lease.restore_run_state();
         return "OK\n";
       }
       if (parts[1] == "status") {
@@ -2982,10 +3832,10 @@ std::string handle_command(const std::string& line) {
                  g_trace.is_active() ? 1 : 0, g_trace.entry_count());
         return {buf};
       }
-      return "ERR 400 bad-trace-cmd (on|off|dump|on_crash|status)\n";
+      return "ERR 400 bad-trace-cmd (on|off|dump|on_crash|status|<n>)\n";
     }
     if (cmd == "trace")
-      return "ERR 400 usage: trace (on|off|dump|on_crash|status)\n";
+      return "ERR 400 usage: trace (on|off|dump|on_crash|status|<n>)\n";
 
     // Frame dumps: frames dump <path_pattern> <count> [delay_cs]
     // If path ends in .gif → animated GIF; otherwise → PNG series
@@ -3003,31 +3853,67 @@ std::string handle_command(const std::string& line) {
           (lower_pattern.size() >= 4 &&
            lower_pattern.substr(lower_pattern.size() - 4) == ".gif");
 
+      // Advance one frame. False when a breakpoint stopped the machine
+      // mid-step: the frame never completes, and the old unbounded spin on
+      // frame_step_active wedged this connection for good. The recording
+      // ends there with what it has; the stop is the caller's `wait bp`.
+      auto step_one_frame = [&]() -> bool {
+        if (!g_ipc_instance) return true;
+        uint64_t const ticket = g_ipc_instance->arm_frame_step(1);
+        // Another actor's frame step: the recording ends here, as at a stop.
+        if (ticket == 0) return false;
+        // cpc_run(), not cpc_resume(): the latter is dropped while another
+        // actor holds a pause lease, and the frame then never came
+        // (beads-pja3).
+        cpc_run();
+        g_ipc_instance->wait_frame_step_done(ticket);
+        return !g_ipc_instance->breakpoint_hit_pending();
+      };
+      if (g_ipc_instance && g_ipc_instance->frame_step_active.load()) {
+        return err_with_context(409, "frame-step-busy");
+      }
       if (is_gif) {
-        // Animated GIF output
-        if (!back_surface) return "ERR 503 no-surface\n";
+        // Animated GIF of the machine's own frame, each row shown twice so
+        // the picture keeps its shape (768x544), copied once the step has
+        // stopped the machine (beads-0ir.1). Not the host surface: that is
+        // the window's size, and the runner has moved on to its next buffer.
         int delay_cs = 2;  // default: 50fps (matches CPC VBL rate)
         if (parts.size() >= 5) delay_cs = parse_int(parts[4]);
+        int const gif_w = subcycle::kFbWidth;
+        int const gif_h = subcycle::kFbHeight * 2;
+        std::vector<uint8_t> rgb;
+        std::vector<uint8_t> rgba(static_cast<size_t>(gif_w) * gif_h * 4);
+        kcpc::Stamp stamp;
+        if (const char* why =
+                frame_copy_refusal(kcpc_host_frame_copy(rgb, stamp))) {
+          return std::string("ERR 503 ") + why + "\n";
+        }
         GifRecorder gif;
-        if (!gif.begin(back_surface->w, back_surface->h, delay_cs)) {
+        if (!gif.begin(gif_w, gif_h, delay_cs)) {
           return "ERR 500 gif-begin-failed\n";
         }
+        int recorded = 0;
         for (int i = 0; i < frame_count; i++) {
-          // Advance one frame
-          if (g_ipc_instance) {
-            g_ipc_instance->frame_step_remaining.store(1);
-            g_ipc_instance->frame_step_active.store(true);
-            cpc_resume();
-            while (g_ipc_instance->frame_step_active.load()) {
-              std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
+          if (!step_one_frame()) break;
+          // A frame that could not be copied is not a short recording: the
+          // GIF is dropped and the reply says how far it got.
+          if (const char* why =
+                  frame_copy_refusal(kcpc_host_frame_copy(rgb, stamp))) {
+            gif.abort();
+            char buf[96];
+            snprintf(buf, sizeof(buf), "ERR 503 %s frames=%d of %d\n", why,
+                     recorded, frame_count);
+            return {buf};
           }
-          gif.add_frame(static_cast<const uint8_t*>(back_surface->pixels),
-                        back_surface->pitch);
+          host_blit_rgb24_to_rgba32_nearest(
+              rgb.data(), subcycle::kFbWidth, subcycle::kFbWidth * 3, 0,
+              subcycle::kFbHeight, rgba.data(), gif_w, gif_h, gif_w * 4);
+          gif.add_frame(rgba.data(), gif_w * 4);
+          ++recorded;
         }
         if (gif.end(pattern)) {
           char buf[64];
-          snprintf(buf, sizeof(buf), "OK frames=%d\n", frame_count);
+          snprintf(buf, sizeof(buf), "OK frames=%d\n", recorded);
           return {buf};
         }
         return "ERR 500 gif-write-failed\n";
@@ -3036,14 +3922,7 @@ std::string handle_command(const std::string& line) {
       // PNG series output
       int saved = 0;
       for (int i = 0; i < frame_count; i++) {
-        if (g_ipc_instance) {
-          g_ipc_instance->frame_step_remaining.store(1);
-          g_ipc_instance->frame_step_active.store(true);
-          cpc_resume();
-          while (g_ipc_instance->frame_step_active.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          }
-        }
+        if (!step_one_frame()) break;
         char fname[512];
         if (pattern.find('%') != std::string::npos) {
           // Safe replacement for common patterns
@@ -3062,7 +3941,17 @@ std::string handle_command(const std::string& line) {
         } else {
           snprintf(fname, sizeof(fname), "%s_%04d.png", pattern.c_str(), i);
         }
-        if (dumpScreenTo(fname)) saved++;
+        // A frame that could not be copied ends the series, as for the GIF;
+        // a file that could not be written is left out of the count.
+        kcpc::Status const status = dumpScreenTo(fname);
+        if (status == kcpc::Status::kOk) {
+          ++saved;
+        } else if (status != kcpc::Status::kInternal) {
+          char buf[96];
+          snprintf(buf, sizeof(buf), "ERR 503 %s frames=%d of %d\n",
+                   frame_copy_refusal(status), saved, frame_count);
+          return {buf};
+        }
       }
       char buf[64];
       snprintf(buf, sizeof(buf), "OK saved=%d\n", saved);
@@ -3112,7 +4001,12 @@ std::string handle_command(const std::string& line) {
       // matrix rows atomically in the same locked ipc_apply_keypress call),
       // hold hold_frames frames via the frame-step counter so the CPC firmware
       // scans the chord, then release every row it set.
-      auto tap_scancode = [&](CPCScancode scancode, int hold_frames) {
+      // False, with nothing pressed, while another actor's frame step holds
+      // the counter the hold is measured on.
+      auto tap_scancode = [&](CPCScancode scancode, int hold_frames) -> bool {
+        if (g_ipc_instance && g_ipc_instance->frame_step_active.load()) {
+          return false;
+        }
         // A tap must not change whether the emulator is running. The frame
         // step it rides on ends with cpc_pause() (kon_cpc_ja.cpp, "IPC frame
         // step"), so without this the machine is left STOPPED even when the
@@ -3122,12 +4016,25 @@ std::string handle_command(const std::string& line) {
         bool const was_paused = CPC.paused;
         ipc_apply_keypress(scancode, keyboard_matrix, true);
         if (g_ipc_instance) {
-          g_ipc_instance->frame_step_remaining.store(hold_frames);
-          g_ipc_instance->frame_step_active.store(true);
-          cpc_resume();
+          // Count the hold from the first keyboard snapshot published after
+          // the press, not from whatever frame happens to be running: that
+          // frame began with the old matrix, so counting it let the release
+          // land before the firmware ever scanned the key (beads-cjej). The
+          // serial is read AFTER the press — a publish racing in between
+          // only makes the hold one frame longer, never shorter.
+          uint64_t const ticket = g_ipc_instance->arm_frame_step(
+              hold_frames,
+              g_kbd_publish_serial.load(std::memory_order_acquire));
+          if (ticket == 0) {
+            ipc_apply_keypress(scancode, keyboard_matrix, false);
+            return false;
+          }
+          // A run that is not lost to another actor's pause lease
+          // (beads-pja3): the hold needs its frames.
+          cpc_run();
           // Block on the frame-step condvar until the hold completes — no
           // busy-wait.
-          g_ipc_instance->wait_frame_step_done();
+          g_ipc_instance->wait_frame_step_done(ticket);
         }
         ipc_apply_keypress(scancode, keyboard_matrix, false);
         // Resume only if the tap itself stopped us. If a breakpoint fired
@@ -3135,8 +4042,9 @@ std::string handle_command(const std::string& line) {
         // straight through it.
         if (!was_paused && g_ipc_instance != nullptr &&
             !g_ipc_instance->breakpoint_hit_pending()) {
-          cpc_resume();
+          cpc_run();
         }
+        return true;
       };
 
       // Parse optional trailing "hold=<frames>" args (start = index of the
@@ -3229,7 +4137,9 @@ std::string handle_command(const std::string& line) {
         if (hold < 0)
           return "ERR 400 bad-hold (usage: input key <name> "
                  "[hold=<frames>=1+])\n";
-        tap_scancode(scancode, hold);
+        if (!tap_scancode(scancode, hold)) {
+          return err_with_context(409, "frame-step-busy");
+        }
         return "OK\n";
       }
       if (parts[1] == "chord" && parts.size() >= 3) {
@@ -3261,7 +4171,9 @@ std::string handle_command(const std::string& line) {
         if (hold < 0)
           return "ERR 400 bad-hold (usage: input chord <MOD+KEY> "
                  "[hold=<frames>=1+])\n";
-        tap_scancode(static_cast<CPCScancode>(scancode | mods), hold);
+        if (!tap_scancode(static_cast<CPCScancode>(scancode | mods), hold)) {
+          return err_with_context(409, "frame-step-busy");
+        }
         return "OK\n";
       }
       if (parts[1] == "type") {
@@ -3323,13 +4235,12 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "mouse" && parts.size() >= 3) {
         // Mouse input is staged here and flushed on the main thread by
         // ipc_drain_input() — see the IpcMousePending comment above.
-        if (!g_ipc_mouse.device_active.load(std::memory_order_relaxed))
+        if (!ipc_mouse_gate_open())
           return "ERR 409 no-mouse-device (enable AMX or Symbiface mouse)\n";
         if (parts[2] == "move" && parts.size() >= 5) {
-          std::scoped_lock const lock(g_ipc_mouse.mutex);
-          g_ipc_mouse.dx += parse_int(parts[3]);
-          g_ipc_mouse.dy += parse_int(parts[4]);
-          g_ipc_mouse.dirty.store(true, std::memory_order_release);
+          int const dx = parse_int(parts[3]);
+          int const dy = parse_int(parts[4]);
+          ipc_stage_mouse(dx, dy, std::nullopt);
           return "OK\n";
         }
         if (parts[2] == "button" && parts.size() >= 5) {
@@ -3358,9 +4269,8 @@ std::string handle_command(const std::string& line) {
           return "OK\n";
         }
         if (parts[2] == "buttons" && parts.size() >= 4) {
-          std::scoped_lock const lock(g_ipc_mouse.mutex);
-          g_ipc_mouse.buttons = static_cast<uint32_t>(parse_int(parts[3]));
-          g_ipc_mouse.dirty.store(true, std::memory_order_release);
+          auto const mask = static_cast<uint32_t>(parse_int(parts[3]));
+          ipc_stage_mouse(0, 0, mask);
           return "OK\n";
         }
         return "ERR 400 bad-mouse-cmd (move <dx> <dy> | button <L|M|R> "
@@ -3369,12 +4279,13 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "gun" && parts.size() >= 3) {
         // Light-gun (phazer) input is staged here and flushed on the main
         // thread by ipc_drain_input() — see the IpcGunPending comment above.
-        if (!g_ipc_gun.device_active.load(std::memory_order_relaxed))
+        if (!ipc_gun_gate_open())
           return "ERR 409 no-light-gun (enable a phazer type)\n";
         if (parts[2] == "move" && parts.size() >= 5) {
           std::scoped_lock const lock(g_ipc_gun.mutex);
           g_ipc_gun.x = parse_int(parts[3]);
           g_ipc_gun.y = parse_int(parts[4]);
+          g_ipc_gun.aim_in_frame = false;
           g_ipc_gun.dirty.store(true, std::memory_order_release);
           return "OK\n";
         }
@@ -3439,18 +4350,72 @@ std::string handle_command(const std::string& line) {
     if (cmd == "wait" && parts.size() >= 2) {
       auto timeout_ms = std::chrono::milliseconds(kWaitDefaultTimeoutMs);
       auto deadline = std::chrono::steady_clock::now() + timeout_ms;
-      // The server handles commands on its one thread and stop() joins it:
-      // a wait must give up when the server is stopping, or exit hangs for
+      // A wait must give up when the server is stopping, or exit hangs for
       // the rest of the deadline (up to n x 20ms + 5s for `wait vbl`).
-      auto const server_stopping = []() {
-        return g_ipc_instance != nullptr && !g_ipc_instance->is_running();
-      };
+      auto const server_stopping = []() { return ipc_server_stopping(); };
 
       if (parts[1] == "pc") {
         unsigned int const addr = parse_number(parts[2]);
         if (parts.size() >= 4)
           deadline = std::chrono::steady_clock::now() +
                      std::chrono::milliseconds(parse_int(parts[3]));
+        // Exact, not sampled. The host register view is published once per
+        // frame, so polling z80.PC only ever saw the PC a frame happened to
+        // end on: code that passes through `addr` but spends its time
+        // elsewhere (a loop around a firmware call) was caught by luck, and a
+        // slow host that fit fewer frames into the deadline missed it
+        // outright. Stop there with a one-shot probe breakpoint instead, as
+        // `step to` does.
+        RunUntilStop stop;
+        bool stalled = false;
+        while (!stalled) {
+          stop.reset();
+          switch (z80_run_until_ephemeral(static_cast<word>(addr), deadline,
+                                          stop.consumer(), server_stopping)) {
+            case Z80RunUntilResult::Landed:
+              return ok_with_context();
+            case Z80RunUntilResult::Timeout:
+              return err_with_context(408, "timeout");
+            case Z80RunUntilResult::Aborted:
+              // The server is being torn down while we waited. Answering now
+              // is the difference between a clean exit and one that hangs for
+              // the rest of this deadline -- harnesses use 15-30s ones.
+              return "ERR 503 shutting-down\n";
+            case Z80RunUntilResult::Stalled:
+              stalled = true;  // no machine: only the register view to watch
+              break;
+            case Z80RunUntilResult::OtherBreak:
+              // A user breakpoint sitting AT `addr` is a landing, not a stop
+              // somewhere else: the machine is standing exactly where the
+              // caller asked. `step to` reports it the same way.
+              if (stop.landed_at(static_cast<word>(addr)))
+                return ok_with_context(breakpoint_hit_body());
+              // A breakpoint or watchpoint stopped the machine before `addr`:
+              // report it (the hit was consumed here, so this is the only
+              // place its detail can go).
+              if (stop.hit_seen) {
+                return err_with_context(
+                    409, "stopped-elsewhere " + breakpoint_hit_body());
+              }
+              // Someone else paused and resumed the machine under us -- the
+              // -i injection does, to rewrite the registers. Keep waiting once
+              // it runs again; a pause that stays (a client's `pause`) is not
+              // ours to undo, so that runs out the deadline as before -- but
+              // if that pause left us standing on `addr`, the wait is over.
+              while (CPC.paused) {
+                if (z80.PC.w.l == addr) return ok_with_context();
+                if (server_stopping()) return "ERR 503 shutting-down\n";
+                if (std::chrono::steady_clock::now() > deadline)
+                  return err_with_context(408, "timeout");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+              }
+              break;
+          }
+        }
+        // Test-only fallback. Stalled means no machine is attached, which
+        // outside the unit-test binary cannot happen; there the register view
+        // is all there is, so sample it rather than answer no-progress and
+        // lose the coverage `wait pc` has in that binary.
         cpc_resume();
         while (z80.PC.w.l != addr) {
           if (server_stopping()) {
@@ -3486,7 +4451,7 @@ std::string handle_command(const std::string& line) {
                        std::chrono::milliseconds(parse_int(parts[4]));
           }
         }
-        cpc_resume();
+        cpc_run();  // not lost to another actor's pause lease (beads-pja3)
         while (true) {
           byte const memv = z80_read_mem(static_cast<word>(addr));
           if ((memv & static_cast<byte>(mask)) ==
@@ -3517,17 +4482,9 @@ std::string handle_command(const std::string& line) {
               // Publication happens inside the epoch-validated pause
               // transaction, so consuming a hit proves the machine stopped
               // before this response became observable.
-              char resp[128];
-              if (watch) {
-                snprintf(
-                    resp, sizeof(resp),
-                    "OK PC=%04X WATCH=1 WP_ADDR=%04X WP_VAL=%02X WP_OLD=%02X\n",
-                    pc, z80.watchpoint_addr, z80.watchpoint_value,
-                    z80.watchpoint_old);
-              } else {
-                snprintf(resp, sizeof(resp), "OK PC=%04X WATCH=0\n", pc);
-              }
-              return {resp};
+              char resp[16];
+              snprintf(resp, sizeof(resp), "OK PC=%04X ", pc);
+              return resp + stop_detail(watch) + "\n";
             }
           }
           if (server_stopping()) return "ERR 503 shutting-down\n";
@@ -3538,26 +4495,58 @@ std::string handle_command(const std::string& line) {
         }
       }
       if (parts[1] == "vbl") {
+        if (parts.size() < 3) return "ERR 400 usage: wait vbl <N> [timeout]\n";
         int const count = parse_int(parts[2]);
+        if (count < 1) return "ERR 400 bad-args\n";
         deadline =
             std::chrono::steady_clock::now() +
             (parts.size() >= 4 ? std::chrono::milliseconds(parse_int(parts[3]))
                                : ipc_wait_vbl_default_timeout(count));
-        cpc_resume();
-        for (int i = 0; i < count; i++) {
-          if (server_stopping()) {
+        if (!g_ipc_instance) return "ERR 503 no-server\n";
+        // Count real frames, the way `step frame` does: the emulation loop
+        // ticks the frame step at every completed frame and pauses the machine
+        // on the last one. This used to sleep 20ms per blank with the machine
+        // running, so the frame count was whatever the host fit in -- 143-182
+        // frames for `wait vbl 50` on an unpaced machine (beads-71pg). The
+        // frame in flight when this arms counts: its end is the next blank.
+        //
+        // Drop a hit latched before we armed (as `wait pc` does): it belongs
+        // to whatever ran last and would read as a stop during this wait.
+        uint16_t stale_pc = 0;
+        bool stale_watch = false;
+        g_ipc_instance->consume_breakpoint_hit(stale_pc, stale_watch);
+        // Resume only a paused machine. A running one can finish the counted
+        // frames -- and pause itself -- before this thread gets to a resume,
+        // which would then set it running again behind an OK (seen in the
+        // unpaced -H loop, ~1800 frames/s). A paused one can still complete
+        // the frame it was in when the pause landed, so check afterwards too.
+        bool const was_paused = CPC.paused;
+        uint64_t const ticket = g_ipc_instance->arm_frame_step(count);
+        if (ticket == 0) return err_with_context(409, "frame-step-busy");
+        if (was_paused) {
+          // cpc_run(): with a bare resume the frames never came when another
+          // actor held a pause lease at this instant, and the wait timed out
+          // on a machine nobody had started (beads-pja3).
+          cpc_run();
+          if (!g_ipc_instance->frame_step_running(ticket)) cpc_pause();
+        }
+        switch (g_ipc_instance->wait_frame_step_until(ticket, deadline,
+                                                      server_stopping)) {
+          case KoncepcjaIpcServer::FrameStepWait::Done:
+            return ok_with_context();
+          case KoncepcjaIpcServer::FrameStepWait::Breakpoint:
+            // The machine is already stopped there; the hit stays latched
+            // for `wait bp`, as a stopped `step frame` leaves it.
+            return err_with_context(
+                409, "stopped-elsewhere " + breakpoint_hit_body());
+          case KoncepcjaIpcServer::FrameStepWait::Timeout:
+            pause_until_announced();
+            return err_with_context(408, "timeout");
+          case KoncepcjaIpcServer::FrameStepWait::Aborted:
             cpc_pause();
             return "ERR 503 shutting-down\n";
-          }
-          if (std::chrono::steady_clock::now() > deadline) {
-            cpc_pause();
-            return err_with_context(408, "timeout");
-          }
-          std::this_thread::sleep_for(
-              std::chrono::milliseconds(kWaitVblMsPerBlank));
         }
-        cpc_pause();
-        return ok_with_context();
+        return "ERR 500 internal\n";
       }
     }
     if (cmd == "wait") return "ERR 400 usage: wait (pc|mem|bp|vbl) ...\n";
@@ -3803,14 +4792,9 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "load" && parts.size() >= 3) {
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         Symfile const loaded(parts[2]);
-        // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-        // mutated (out-param/compound-assign/loop/reference)
-        int count = 0;
-        for (const auto& [addr, name] : loaded.Symbols()) {
-          g_symfile.addSymbol(addr, name);
-          count++;
-        }
-        g_devtools_ui.symtable_mark_dirty();
+        // One change of the table, however many symbols the file holds.
+        int const count = static_cast<int>(g_symfile.addSymbols(loaded));
+        ui_host().debugger_symbols_changed();
         char buf[32];
         snprintf(buf, sizeof(buf), "OK loaded=%d\n", count);
         return {buf};
@@ -3818,12 +4802,12 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "add" && parts.size() >= 4) {
         unsigned int const addr = parse_number(parts[2]);
         g_symfile.addSymbol(static_cast<word>(addr), parts[3]);
-        g_devtools_ui.symtable_mark_dirty();
+        ui_host().debugger_symbols_changed();
         return "OK\n";
       }
       if (parts[1] == "del" && parts.size() >= 3) {
         g_symfile.delSymbol(parts[2]);
-        g_devtools_ui.symtable_mark_dirty();
+        ui_host().debugger_symbols_changed();
         return "OK\n";
       }
       if (parts[1] == "list") {
@@ -4117,12 +5101,9 @@ std::string handle_command(const std::string& line) {
         // mutated (out-param/compound-assign/loop/reference)
         char drive = parts[2][0];
         CpcPauseLease lease;  // idle before replacing the live medium
-        bool const was_paused = lease.was_paused();
+        if (!lease.idle()) return z80_not_idle(lease);
         std::string const err = disk_format_drive(drive, parts[3]);
-        if (!was_paused) {
-          lease.release();
-          cpc_resume();
-        }
+        lease.restore_run_state();
         if (!err.empty()) return "ERR " + err + "\n";
         return "OK\n";
       }
@@ -4171,7 +5152,7 @@ std::string handle_command(const std::string& line) {
         if (unit < 0) return "ERR 400 invalid drive letter\n";
         t_drive* drv = unit == 0 ? &driveA : &driveB;
         CpcPauseLease lease;
-        bool const was_paused = lease.was_paused();
+        if (!lease.idle()) return z80_not_idle(lease);
         if (subcycle_bridge_active()) {
           subcycle_bridge_pull_drive_view(static_cast<uint8_t>(unit));
         }
@@ -4187,10 +5168,7 @@ std::string handle_command(const std::string& line) {
             result = "ERR failed to update live FDC medium\n";
           }
         }
-        if (!was_paused) {
-          lease.release();
-          cpc_resume();
-        }
+        lease.restore_run_state();
         return result;
       };
 
@@ -4273,13 +5251,24 @@ std::string handle_command(const std::string& line) {
             });
       }
       if (parts[1] == "put") {
-        if (parts.size() < 4)
-          return "ERR 400 usage: disk put <A|B> <local_path> [cpc_filename]\n";
+        static const char* const kPutUsage =
+            "ERR 400 usage: disk put <A|B> <local_path> [cpc_filename] "
+            "[auto|basic|binary|ascii]\n";
+        if (parts.size() < 4 || parts.size() > 6) return kPutUsage;
+        // The trailing type word is optional and so is the name before it:
+        // `disk put A prog.bas ascii` names the type, not a file "ASCII".
+        DiskPutMode mode = DiskPutMode::AUTO;
+        size_t name_args = parts.size() - 4;
+        if (name_args > 0 && disk_parse_put_mode(parts.back(), mode)) {
+          --name_args;
+        } else if (name_args > 1) {
+          return kPutUsage;  // two extra words, the last not a type
+        }
         return with_synced_drive(
             parts[2], true, [&](t_drive* drv) -> std::string {
               const std::string& local_path = parts[3];
               std::string cpc_name;
-              if (parts.size() >= 5) {
+              if (name_args == 1) {
                 cpc_name = parts[4];
                 // Uppercase it
                 for (auto& c : cpc_name)
@@ -4290,14 +5279,28 @@ std::string handle_command(const std::string& line) {
                 if (cpc_name.empty())
                   return "ERR cannot derive CPC filename from path\n";
               }
+              // A directory opens as a stream on POSIX and reads as empty, so
+              // it used to land on the disc as an empty file with an OK.
+              std::error_code ec;
+              if (!std::filesystem::is_regular_file(local_path, ec))
+                return "ERR cannot open " + local_path + "\n";
+              // Read after a size check, not before: the biggest thing that
+              // can fit on a CPC disc is ~200K, so a mistyped path pointing at
+              // a DVD image should be refused, not pulled into memory first.
+              constexpr uintmax_t kMaxPutBytes = 1024u * 1024u;
+              auto const size = std::filesystem::file_size(local_path, ec);
+              if (!ec && size > kMaxPutBytes)
+                return "ERR file too large (" + std::to_string(size) +
+                       " bytes, max " + std::to_string(kMaxPutBytes) + ")\n";
               std::ifstream in(local_path, std::ios::binary);
               if (!in) return "ERR cannot open " + local_path + "\n";
               std::vector<uint8_t> const data(
                   (std::istreambuf_iterator<char>(in)),
                   std::istreambuf_iterator<char>());
+              if (in.bad()) return "ERR cannot read " + local_path + "\n";
               in.close();
               std::string const err =
-                  disk_write_file(drv, cpc_name, data, true);
+                  disk_put_file(drv, cpc_name, local_path, data, mode);
               if (!err.empty()) return "ERR " + err + "\n";
               return "OK\n";
             });
@@ -4471,6 +5474,7 @@ std::string handle_command(const std::string& line) {
         const int unit = resolve_unit(parts[2]);
         if (unit < 0) return "ERR 400 invalid drive letter\n";
         CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         // A just-issued `load` only queues the FDC insert. Apply it while
         // idle so caps match the disc the agent thinks is mounted.
         subcycle_bridge_apply_pending_media();
@@ -4506,6 +5510,7 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 format must be dsk, scp, or hfe\n";
         }
         CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         subcycle_bridge_apply_pending_media();
         const FluxSaveCaps caps = disk_caps(unit);
         const bool allowed = (fmt == SaveFormat::Dsk && caps.can_dsk) ||
@@ -4534,6 +5539,7 @@ std::string handle_command(const std::string& line) {
         const int unit = resolve_unit(parts[2]);
         if (unit < 0) return "ERR 400 invalid drive letter\n";
         CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         dsk_eject(unit == 0 ? &driveA : &driveB);
         // dsk_eject only queues FDC unmount for the next frame. Apply now
         // while the Z80 is idle so the next IPC command cannot pull
@@ -4559,7 +5565,12 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 missing-action (start|stop|status)\n";
         if (parts[2] == "start") {
           if (parts.size() < 4) return "ERR 400 missing-path\n";
-          uint32_t const rate = SAMPLE_RATES[CPC.snd_playback_rate];
+          // Clamped like DevTools' Recording Controls: the index is a
+          // config value.
+          uint32_t const rate =
+              SAMPLE_RATES[CPC.snd_playback_rate < SAMPLE_RATE_COUNT
+                               ? CPC.snd_playback_rate
+                               : 2];
           uint16_t const bits = CPC.snd_bits ? 16 : 8;
           uint16_t const channels = CPC.snd_stereo ? 2 : 1;
           auto err = g_wav_recorder.start(parts[3], rate, bits, channels);
@@ -4567,15 +5578,15 @@ std::string handle_command(const std::string& line) {
           return "ERR " + err + "\n";
         }
         if (parts[2] == "stop") {
-          if (!g_wav_recorder.is_recording()) return "ERR not-recording\n";
-          std::string const path = g_wav_recorder.current_path();
-          uint32_t const bytes = g_wav_recorder.stop();
-          return "OK " + path + " " + std::to_string(bytes) + "\n";
+          return record_stop_reply(g_wav_recorder.stop_and_report());
         }
         if (parts[2] == "status") {
           if (g_wav_recorder.is_recording()) {
             return "OK recording " + g_wav_recorder.current_path() + " " +
-                   std::to_string(g_wav_recorder.bytes_written()) + "\n";
+                   std::to_string(g_wav_recorder.bytes_written()) +
+                   record_status_note(g_wav_recorder.truncated(),
+                                      g_wav_recorder.error()) +
+                   "\n";
           }
           return "OK idle\n";
         }
@@ -4591,10 +5602,7 @@ std::string handle_command(const std::string& line) {
           return "ERR " + err + "\n";
         }
         if (parts[2] == "stop") {
-          if (!g_ym_recorder.is_recording()) return "ERR not-recording\n";
-          std::string const path = g_ym_recorder.current_path();
-          uint32_t const frames = g_ym_recorder.stop();
-          return "OK " + path + " " + std::to_string(frames) + "\n";
+          return record_stop_reply(g_ym_recorder.stop_and_report());
         }
         if (parts[2] == "status") {
           if (g_ym_recorder.is_recording()) {
@@ -4617,7 +5625,12 @@ std::string handle_command(const std::string& line) {
             } catch (const std::exception&) {
             }
           }
-          uint32_t const rate = SAMPLE_RATES[CPC.snd_playback_rate];
+          // Clamped like DevTools' Recording Controls: the index is a
+          // config value.
+          uint32_t const rate =
+              SAMPLE_RATES[CPC.snd_playback_rate < SAMPLE_RATE_COUNT
+                               ? CPC.snd_playback_rate
+                               : 2];
           uint16_t const bits = CPC.snd_bits ? 16 : 8;
           uint16_t const channels = CPC.snd_stereo ? 2 : 1;
           auto err =
@@ -4626,16 +5639,15 @@ std::string handle_command(const std::string& line) {
           return "ERR " + err + "\n";
         }
         if (parts[2] == "stop") {
-          if (!g_avi_recorder.is_recording()) return "ERR not-recording\n";
-          std::string const path = g_avi_recorder.current_path();
-          uint32_t const frames = g_avi_recorder.stop();
-          return "OK " + path + " " + std::to_string(frames) + "\n";
+          return record_stop_reply(g_avi_recorder.stop_and_report());
         }
         if (parts[2] == "status") {
           if (g_avi_recorder.is_recording()) {
             return "OK recording " + g_avi_recorder.current_path() +
                    " frames=" + std::to_string(g_avi_recorder.frame_count()) +
                    " bytes=" + std::to_string(g_avi_recorder.bytes_written()) +
+                   record_status_note(g_avi_recorder.truncated(),
+                                      g_avi_recorder.error()) +
                    "\n";
           }
           return "OK idle\n";
@@ -4644,7 +5656,8 @@ std::string handle_command(const std::string& line) {
       }
       return "ERR 400 bad-record-cmd (wav|ym|avi)\n";
     }
-    if (cmd == "record") return "ERR 400 usage: record (wav|ym|avi)\n";
+    if (cmd == "record")
+      return "ERR 400 usage: record (wav|ym|avi) (start|stop|status) [path]\n";
 
     // --- Poke commands ---
     if (cmd == "poke" && parts.size() >= 2) {
@@ -4694,15 +5707,20 @@ std::string handle_command(const std::string& line) {
         }
         if (parts.size() >= 4 && parts[3] == "all") {
           int total_vals = 0;
-          int const n = g_poke_manager.apply_all(
-              game_idx,
-              [](uint16_t a, uint8_t v) {
-                z80_write_mem(static_cast<word>(a), v);
-              },
-              [](uint16_t a) -> uint8_t {
-                return z80_read_mem(static_cast<word>(a));
-              },
-              &total_vals);
+          int n = 0;
+          // Under a lease alone, like every write (beads-nlho).
+          if (!config_change_machine(IpcConfigHold::Lease, [&] {
+                n = g_poke_manager.apply_all(
+                    game_idx,
+                    [](uint16_t a, uint8_t v) {
+                      z80_write_mem(static_cast<word>(a), v);
+                    },
+                    [](uint16_t a) -> uint8_t {
+                      return z80_read_mem(static_cast<word>(a));
+                    },
+                    &total_vals);
+              }))
+            return err_with_context(409, "z80-not-idle");
           if (n < 0) return "ERR invalid game index\n";
           return "OK applied " + std::to_string(n) + " pokes (" +
                  std::to_string(total_vals) + " values total)\n";
@@ -4716,14 +5734,18 @@ std::string handle_command(const std::string& line) {
           } catch (const std::out_of_range&) {
             return "ERR 400 poke index out of range\n";
           }
-          int const n = g_poke_manager.apply(
-              game_idx, poke_idx,
-              [](uint16_t a, uint8_t v) {
-                z80_write_mem(static_cast<word>(a), v);
-              },
-              [](uint16_t a) -> uint8_t {
-                return z80_read_mem(static_cast<word>(a));
-              });
+          int n = 0;
+          if (!config_change_machine(IpcConfigHold::Lease, [&] {
+                n = g_poke_manager.apply(
+                    game_idx, poke_idx,
+                    [](uint16_t a, uint8_t v) {
+                      z80_write_mem(static_cast<word>(a), v);
+                    },
+                    [](uint16_t a) -> uint8_t {
+                      return z80_read_mem(static_cast<word>(a));
+                    });
+              }))
+            return err_with_context(409, "z80-not-idle");
           if (n < 0) return "ERR invalid index\n";
           return "OK applied " + std::to_string(n) + " values\n";
         }
@@ -4739,10 +5761,14 @@ std::string handle_command(const std::string& line) {
         } catch (const std::out_of_range&) {
           return "ERR 400 index out of range\n";
         }
-        int const n = g_poke_manager.unapply(
-            game_idx, poke_idx, [](uint16_t a, uint8_t v) {
-              z80_write_mem(static_cast<word>(a), v);
-            });
+        int n = 0;
+        if (!config_change_machine(IpcConfigHold::Lease, [&] {
+              n = g_poke_manager.unapply(
+                  game_idx, poke_idx, [](uint16_t a, uint8_t v) {
+                    z80_write_mem(static_cast<word>(a), v);
+                  });
+            }))
+          return err_with_context(409, "z80-not-idle");
         if (n < 0) return "ERR unapply failed (not applied or invalid index)\n";
         return "OK restored " + std::to_string(n) + " values\n";
       }
@@ -4758,7 +5784,10 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 bad-args (poke write <addr> <value>)\n";
         }
         if (val > 255) return "ERR 400 value must be 0-255\n";
-        z80_write_mem(static_cast<word>(addr), static_cast<byte>(val));
+        if (!kcpc_host_write_machine(1, [addr, val] {
+              z80_write_mem(static_cast<word>(addr), static_cast<byte>(val));
+            }))
+          return err_with_context(409, "z80-not-idle");
         return "OK\n";
       }
       return "ERR 400 bad-poke-cmd (load|list|apply|unapply|write)\n";
@@ -4789,6 +5818,9 @@ std::string handle_command(const std::string& line) {
       }
       if (parts[1] == "load") {
         if (parts.size() < 3) return "ERR 400 missing profile name\n";
+        // See t_in_event_command: a model/ram change waits for the same
+        // main-thread drain as `config apply`.
+        if (t_in_event_command) return refuse_event_command(line);
         // ConfigProfileManager::load() is pure state application — it writes
         // CPC.model/ram_size/etc with no idle and no rebuild. At runtime
         // that races the Z80 thread and leaves banks/ASIC/ROMs on the old
@@ -4796,6 +5828,7 @@ std::string handle_command(const std::string& line) {
         // the machine identity actually changed, rebuild on the main thread
         // like `config apply` / Options Apply.
         CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         unsigned int const old_model = CPC.model;
         unsigned int const old_ram = CPC.ram_size;
 
@@ -4812,7 +5845,11 @@ std::string handle_command(const std::string& line) {
           // the live CPC.model, and ipc_drain_rebuild would otherwise
           // overwrite it with a stale pending value.
           g_pending_model.store(-1);
-          std::string const rebuild_err = ipc_request_rebuild_and_wait();
+          // The rebuild takes a lease of its own on the main thread, which
+          // would wait for this one to let go of the machine (beads-nhfy).
+          std::string rebuild_err;
+          bool const held_again =
+              lease.lend([&] { rebuild_err = ipc_request_rebuild_and_wait(); });
           if (!rebuild_err.empty()) {
             // An in-flight rebuild may still finish after 504
             // rebuild-still-running. Leave the target identity in CPC.*
@@ -4822,8 +5859,12 @@ std::string handle_command(const std::string& line) {
             const bool in_flight =
                 rebuild_err.find("rebuild-still-running") != std::string::npos;
             if (!in_flight) {
-              CPC.model = old_model;
-              CPC.ram_size = old_ram;
+              // Not while another holder has the machine: the board reads
+              // CPC.model.
+              if (held_again) {
+                CPC.model = old_model;
+                CPC.ram_size = old_ram;
+              }
               lease.restore_run_state();
             }
             return rebuild_err;
@@ -4868,176 +5909,113 @@ std::string handle_command(const std::string& line) {
     // --- Config commands ---
     if (cmd == "config" && parts.size() >= 2) {
       if (parts[1] == "apply") {
+        // See t_in_event_command: the wait below would block the frame
+        // runner on a drain it is itself holding up.
+        if (t_in_event_command) return refuse_event_command(line);
         std::string const rebuild_err = ipc_request_rebuild_and_wait();
         if (!rebuild_err.empty()) return rebuild_err;
         return "OK\n";
       }
       if (parts[1] == "get" && parts.size() >= 3) {
-        if (parts[2] == "model") {
-          // The live board's model, plus the staged one when they differ, so a
-          // client can see that a rebuild is still owed.
-          const int staged = g_pending_model.load();
-          if (staged >= 0 && static_cast<unsigned int>(staged) != CPC.model) {
-            return "OK " + std::to_string(CPC.model) +
-                   " pending=" + std::to_string(staged) + "\n";
-          }
-          return "OK " + std::to_string(CPC.model) + "\n";
-        }
-        if (parts[2] == "crtc_type") {
-          return "OK " + std::to_string(CRTC.crtc_type) + "\n";
-        }
-        if (parts[2] == "crtc_info") {
-          char buf[128];
-          snprintf(buf, sizeof(buf), "OK type=%d chip=%s manufacturer=%s",
-                   CRTC.crtc_type, crtc_type_chip_name(CRTC.crtc_type),
-                   crtc_type_manufacturer(CRTC.crtc_type));
-          return std::string(buf) + "\n";
-        }
-        if (parts[2] == "ram_size") {
-          return "OK " + std::to_string(CPC.ram_size) + "\n";
-        }
-        if (parts[2] == "silicon_disc") {
-          return std::string("OK ") + (g_silicon_disc.enabled ? "1" : "0") +
-                 "\n";
-        }
-        if (parts[2] == "m4board") {
-          return std::string("OK ") + (g_m4board.enabled ? "1" : "0") + "\n";
-        }
-        if (parts[2] == "m4_sd_path") {
-          return "OK " + g_m4board.sd_root_path + "\n";
-        }
-        if (parts[2] == "m4_rom_slot") {
-          return "OK " + std::to_string(g_m4board.rom_slot) + "\n";
-        }
-        if (parts[2] == "kbd_layout") {
-          // The live map, plus the staged one while a `set` awaits the drain.
-          std::scoped_lock const lock(g_ipc_keymap.mutex);
-          if (g_ipc_keymap.live.empty()) return "ERR 503 not-ready\n";
-          std::string resp = "OK " + g_ipc_keymap.live;
-          if (g_ipc_keymap.name) resp += " pending=" + *g_ipc_keymap.name;
-          return resp + "\n";
+        IpcConfigValue got;
+        switch (ipc_config_get(parts[2], ipc_config_machine(), got)) {
+          case IpcConfigStatus::Ok:
+            break;
+          case IpcConfigStatus::NotReady:
+            return "ERR 503 not-ready\n";
+          case IpcConfigStatus::NoWindow:
+            return "ERR 503 no-window\n";
+          case IpcConfigStatus::UnknownKey:
+          case IpcConfigStatus::BadValue:
+          case IpcConfigStatus::NotIdle:  // set only
+            return "ERR 400 unknown-config-key\n";
         }
         if (parts[2] == "kbd_layouts") {
-          std::string resources_path;
-          {
-            std::scoped_lock const lock(g_ipc_keymap.mutex);
-            if (g_ipc_keymap.live.empty()) return "ERR 503 not-ready\n";
-            resources_path = g_ipc_keymap.resources_path;
-          }
-          std::string resp = "OK\n";
-          for (const auto& f : InputMapper::host_layout_files(resources_path))
-            resp += f + "\n";
-          return resp;
+          // One file per line, after the OK.
+          return got.value.empty() ? "OK\n" : "OK\n" + got.value + "\n";
         }
-        if (parts[2] == "fullscreen") {
-          std::scoped_lock const lock(g_ipc_window.mutex);
-          if (!g_ipc_window.known) return "ERR 503 no-window\n";
-          std::string resp =
-              "OK " + std::string(g_ipc_window.is_fullscreen ? "1" : "0");
-          if (g_ipc_window.fullscreen) {
-            resp += " pending=" + std::to_string(*g_ipc_window.fullscreen);
-          }
-          return resp + "\n";
-        }
-        if (parts[2] == "window") {
-          std::scoped_lock const lock(g_ipc_window.mutex);
-          if (!g_ipc_window.known) return "ERR 503 no-window\n";
-          return "OK w=" + std::to_string(g_ipc_window.w) +
-                 " h=" + std::to_string(g_ipc_window.h) +
-                 " scale=" + std::to_string(g_ipc_window.scale) +
-                 " fullscreen=" + (g_ipc_window.is_fullscreen ? "1" : "0") +
-                 "\n";
-        }
-        if (parts[2] == "file") {
-          std::scoped_lock const lock(g_ipc_config_file.mutex);
-          if (g_ipc_config_file.path.empty()) return "ERR 503 not-ready\n";
-          return "OK " + g_ipc_config_file.path + "\n";
-        }
-        return "ERR 400 unknown-config-key\n";
+        std::string resp = "OK " + got.value;
+        if (got.has_pending) resp += " pending=" + got.pending;
+        return resp + "\n";
       }
       if (parts[1] == "set" && parts.size() >= 4) {
-        if (parts[2] == "model") {
-          int const model = parse_int(parts[3]);
-          if (model < 0 || model > 3) return "ERR 400 model must be 0-3\n";
-          g_pending_model.store(model);  // staged; `config apply` commits it
-          return "OK (apply required)\n";
-        }
-        if (parts[2] == "crtc_type") {
-          int const t = parse_int(parts[3]);
-          if (t < 0 || t > 3) return "ERR 400 crtc_type must be 0-3\n";
-          CRTC.crtc_type = static_cast<unsigned char>(t);
-          if (subcycle::Machine* m = subcycle_bridge_machine())
-            m->set_crtc_type(static_cast<uint8_t>(t));
-          return "OK\n";
-        }
-        if (parts[2] == "ram_size") {
-          int const sz = parse_int(parts[3]);
-          if (!is_valid_ram_size(static_cast<unsigned int>(sz))) {
-            return "ERR 400 invalid ram_size\n";
-          }
-          CPC.ram_size = static_cast<unsigned int>(sz);
-          return "OK (reset required)\n";
-        }
-        if (parts[2] == "silicon_disc") {
-          int v;
-          try {
-            v = parse_int(parts[3]);
-          } catch (const std::exception&) {
-            return "ERR 400 bad-value\n";
-          }
-          g_silicon_disc.enabled = (v != 0);
-          if (g_silicon_disc.enabled && !g_silicon_disc.data) {
-            silicon_disc_init(g_silicon_disc);
-          }
-          ga_memory_manager();
-          return "OK\n";
-        }
-        if (parts[2] == "m4board") {
-          int v;
-          try {
-            v = parse_int(parts[3]);
-          } catch (const std::exception&) {
-            return "ERR 400 bad-value\n";
-          }
-          g_m4board.enabled = (v != 0);
-          return "OK (reset required)\n";
-        }
+        std::string value = parts[3];
         if (parts[2] == "m4_sd_path") {
-          // Collect rest of line after "config set m4_sd_path "
+          // The rest of the line: a path may hold blanks.
           size_t const pos = line.find("m4_sd_path ");
           if (pos == std::string::npos) return "ERR 400 bad-args\n";
-          g_m4board.sd_root_path = line.substr(pos + 11);
-          return "OK\n";
+          value = line.substr(pos + 11);
         }
-        if (parts[2] == "kbd_layout") {
-          std::string resources_path;
-          {
-            std::scoped_lock const lock(g_ipc_keymap.mutex);
-            if (g_ipc_keymap.live.empty()) return "ERR 503 not-ready\n";
-            resources_path = g_ipc_keymap.resources_path;
-          }
-          const auto files = InputMapper::host_layout_files(resources_path);
-          if (std::find(files.begin(), files.end(), parts[3]) == files.end()) {
-            return "ERR 400 unknown-kbd-layout (see config get kbd_layouts)\n";
-          }
-          {
-            std::scoped_lock const lock(g_ipc_keymap.mutex);
-            g_ipc_keymap.name = parts[3];
-          }
-          return "OK (applied on next frame)\n";
+        IpcConfigEffect effect = IpcConfigEffect::Now;
+        std::string note;
+        switch (ipc_config_set(parts[2], value, effect, note,
+                               IpcConfigHold::Lease)) {
+          case IpcConfigStatus::Ok:
+            break;
+          case IpcConfigStatus::NotIdle:
+            return err_with_context(409, "z80-not-idle");
+          case IpcConfigStatus::NotReady:
+            return "ERR 503 not-ready\n";
+          case IpcConfigStatus::NoWindow:
+            return "ERR 503 no-window\n";
+          case IpcConfigStatus::BadValue:
+            return "ERR 400 " + note + "\n";
+          case IpcConfigStatus::UnknownKey:
+            return "ERR 400 unknown-config-key\n";
         }
-        if (parts[2] == "fullscreen") {
-          if (parts[3] != "0" && parts[3] != "1") {
-            return "ERR 400 fullscreen must be 0 or 1\n";
-          }
-          std::scoped_lock const lock(g_ipc_window.mutex);
-          if (!g_ipc_window.known) return "ERR 503 no-window\n";
-          g_ipc_window.fullscreen = parts[3] == "1" ? 1 : 0;
-          return "OK (applied on next frame)\n";
-        }
-        return "ERR 400 unknown-config-key\n";
+        return note.empty() ? "OK\n" : "OK (" + note + ")\n";
       }
-      return "ERR 400 bad-config-cmd (get|set|apply)\n";
+      if (parts[1] == "save") {
+        // See t_in_event_command: waiting for the drain from the frame
+        // runner would freeze the machine for the whole timeout.
+        if (t_in_event_command) return refuse_event_command(line);
+        // Persist the configuration via the autosave-on-exit write-back
+        // (printer/scr_window/serial from the captured intent). The target is
+        // the file this session loaded, read from the copy published for this
+        // thread (as `config get file` does). The save itself runs on the
+        // main thread — see g_config_save_request.
+        std::string path;
+        {
+          std::scoped_lock const lock(g_ipc_config_file.mutex);
+          path = g_ipc_config_file.path;
+        }
+        switch (config_save_preflight(
+            path,
+            [](const std::string& p) { return access(p.c_str(), F_OK) == 0; },
+            [](const std::string& p) {
+              return access(p.c_str(), W_OK) == 0;
+            })) {
+          case ConfigSavePreflight::Ok:
+            break;
+          case ConfigSavePreflight::NoConfigFile:
+            return "ERR 404 no-config-file\n";
+          case ConfigSavePreflight::NotWritable:
+            return "ERR 403 config-not-writable " + path + "\n";
+        }
+        // On the main thread (no caller today, but the wait would then be on
+        // this very thread) save inline; anywhere else ask the drain.
+        IpcConfigSaveResult result = IpcConfigSaveResult::Failed;
+        if (std::this_thread::get_id() ==
+            g_ipc_drain_thread.load(std::memory_order_relaxed)) {
+          result = koncpc_save_configuration_preserving_intent()
+                       ? IpcConfigSaveResult::Ok
+                       : IpcConfigSaveResult::Failed;
+        } else {
+          result = ipc_request_config_save_and_wait();
+        }
+        switch (result) {
+          case IpcConfigSaveResult::Ok:
+            return "OK saved to " + path + "\n";
+          case IpcConfigSaveResult::Failed:
+            return "ERR 500 config-save-failed " + path + "\n";
+          case IpcConfigSaveResult::NotDrained:
+            return "ERR 504 config-save-not-drained (main loop did not run)\n";
+          case IpcConfigSaveResult::StillRunning:
+            return "ERR 504 config-save-still-running\n";
+        }
+        return "ERR 500 config-save-failed " + path + "\n";
+      }
+      return "ERR 400 bad-config-cmd (get|set|apply|save)\n";
     }
 
     // --- Silicon Disc commands ---
@@ -5052,7 +6030,12 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "clear") {
         if (!g_silicon_disc.enabled)
           return "ERR 400 silicon-disc-not-enabled\n";
-        silicon_disc_clear(g_silicon_disc);
+        // The disc the CPC sees, not only the copy the next build loads
+        // (beads-mtfy): the board's, changed with the machine held still.
+        if (!config_change_machine(IpcConfigHold::Lease, [] {
+              subcycle_bridge_silicon_disc_copy_in(nullptr);
+            }))
+          return err_with_context(409, "z80-not-idle");
         return "OK cleared 256K\n";
       }
       if (parts[1] == "save" && parts.size() >= 3) {
@@ -5062,8 +6045,18 @@ std::string handle_command(const std::string& line) {
         for (const auto& comp : std::filesystem::path(parts[2])) {
           if (comp == "..") return "ERR 403 path-traversal\n";
         }
-        if (silicon_disc_save(g_silicon_disc, parts[2]))
-          return "OK saved to " + parts[2] + "\n";
+        SiliconDisc image;  // copied out under the lease, written after it
+        silicon_disc_init(image);
+        bool saved = config_change_machine(IpcConfigHold::Lease, [&image] {
+          subcycle_bridge_silicon_disc_copy_out(image.data);
+        });
+        if (!saved) {
+          silicon_disc_free(image);
+          return err_with_context(409, "z80-not-idle");
+        }
+        saved = silicon_disc_save(image, parts[2]);
+        silicon_disc_free(image);
+        if (saved) return "OK saved to " + parts[2] + "\n";
         return "ERR 500 save-failed\n";
       }
       if (parts[1] == "load" && parts.size() >= 3) {
@@ -5071,15 +6064,20 @@ std::string handle_command(const std::string& line) {
         for (const auto& comp : std::filesystem::path(parts[2])) {
           if (comp == "..") return "ERR 403 path-traversal\n";
         }
-        if (!g_silicon_disc.enabled) {
-          g_silicon_disc.enabled = true;
-          silicon_disc_init(g_silicon_disc);
+        SiliconDisc image;  // read before the lease, copied in under it
+        if (!silicon_disc_load(image, parts[2])) {
+          silicon_disc_free(image);
+          return "ERR 500 load-failed\n";
         }
-        if (silicon_disc_load(g_silicon_disc, parts[2])) {
-          ga_memory_manager();
-          return "OK loaded from " + parts[2] + "\n";
-        }
-        return "ERR 500 load-failed\n";
+        bool const loaded =
+            config_change_machine(IpcConfigHold::Lease, [&image] {
+              subcycle_bridge_silicon_disc_fit(true);  // a disabled disc too
+              subcycle_bridge_silicon_disc_copy_in(image.data);
+              ga_memory_manager();
+            });
+        silicon_disc_free(image);
+        if (!loaded) return err_with_context(409, "z80-not-idle");
+        return "OK loaded from " + parts[2] + "\n";
       }
       return "ERR 400 usage: sdisc (status|clear|save|load) [path]\n";
     }
@@ -5092,39 +6090,59 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "status") {
         auto cfg = g_serial_interface.get_config();
         std::stringstream ss;
+        // The card's own registers, read off the board (the `tape status`
+        // precedent): what the CPC sees at $FADE, not a host-side model.
+        Rs232Regs card{};
+        card.rr0 = 0x04;  // no board yet: nothing in flight, nothing received
+        if (subcycle::Machine* mach = subcycle_bridge_machine())
+          rs232_peek(mach->rs232_card(), &card);
         ss << "OK enabled=" << (cfg.enabled ? 1 : 0)
            << " backend=" << static_cast<int>(cfg.backend_type)
-           << " tx_empty=" << (g_serial_interface.dart.tx_empty() ? 1 : 0)
-           << " rx_available="
-           << (g_serial_interface.dart.rx_available() ? 1 : 0)
+           << " tx_empty=" << ((card.rr0 & 0x04) ? 1 : 0)
+           << " rx_available=" << ((card.rr0 & 0x01) ? 1 : 0)
+           << " rx_fifo=" << static_cast<int>(card.fifo_depth)
+           << " rx_pending=" << g_serial_interface.rx_pending()
+           << " rx_overrun=" << ((card.rr1 & 0x10) ? 1 : 0)
            << " baud=" << cfg.baud_rate;
-        if (g_serial_interface.backend) {
-          ss << " backend_name=" << g_serial_interface.backend->name();
-          ss << " backend_status=" << g_serial_interface.backend->status();
+        ss << " tx_dropped=" << g_serial_interface.tx_dropped();
+        if (const auto backend = g_serial_interface.backend()) {
+          ss << " backend_name=" << backend->name();
+          ss << " backend_connected=" << (backend->connected() ? 1 : 0);
+          ss << " backend_status=" << backend->status();
         }
         ss << "\n";
         return ss.str();
       }
-      if (parts[1] == "send" && parts.size() >= 3) {
-        try {
-          int const byte = parse_int(parts[2]);
-          if (byte < 0 || byte > 255) {
-            return "ERR 400 byte must be 0-255\n";
+      if ((parts[1] == "send" || parts[1] == "send_string") &&
+          parts.size() >= 3) {
+        // Queued for the card's RX FIFO; the bridge feeds it as the FIFO
+        // has room.
+        if (!g_serial_interface.host_wired())
+          return "ERR 409 serial-card-not-on-host-wire\n";
+        std::string bytes;
+        if (parts[1] == "send") {
+          int byte = 0;
+          try {
+            byte = parse_int(parts[2]);
+          } catch (const std::invalid_argument&) {
+            return "ERR 400 bad-byte\n";
+          } catch (const std::out_of_range&) {
+            return "ERR 400 bad-byte\n";
           }
-          g_serial_interface.dart.enqueue_rx(static_cast<uint8_t>(byte));
-          return "OK sent byte " + parts[2] + "\n";
-        } catch (const std::exception&) {
-          return "ERR 400 bad-byte\n";
+          if (byte < 0 || byte > 255) return "ERR 400 byte must be 0-255\n";
+          bytes.push_back(static_cast<char>(byte));
+        } else {
+          size_t const pos = line.find("send_string ");
+          if (pos == std::string::npos) return "ERR 400 bad-args\n";
+          bytes = line.substr(pos + 12);
         }
-      }
-      if (parts[1] == "send_string" && parts.size() >= 3) {
-        size_t const pos = line.find("send_string ");
-        if (pos == std::string::npos) return "ERR 400 bad-args\n";
-        std::string const str = line.substr(pos + 12);
-        for (char const c : str) {
-          g_serial_interface.dart.enqueue_rx(static_cast<uint8_t>(c));
-        }
-        return "OK sent " + std::to_string(str.size()) + " bytes\n";
+        size_t const queued = g_serial_interface.queue_rx(
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+        if (queued < bytes.size())
+          return "ERR 507 rx-queue-full queued=" + std::to_string(queued) +
+                 "\n";
+        if (parts[1] == "send") return "OK sent byte " + parts[2] + "\n";
+        return "OK sent " + std::to_string(bytes.size()) + " bytes\n";
       }
       if (parts[1] == "config") {
         if (parts.size() == 3 && parts[2] == "get") {
@@ -5188,12 +6206,14 @@ std::string handle_command(const std::string& line) {
         // Reject path traversal and absolute paths
         if (std::filesystem::path(path).is_absolute() ||
             path.find("..") != std::string::npos) {
-          return "ERR 403 path-traversal-rejected\n";
+          return "ERR 403 path-traversal-blocked\n";
         }
-        if (plotter_view_export_svg(path)) {
+        PlotExportError err;
+        if (plotter_view_export_svg(path, err)) {
           return "OK exported to " + path + "\n";
         }
-        return "ERR 500 export-failed\n";
+        return std::string("ERR 500 export-failed ") + err.token() + " " +
+               err.reason + "\n";
       }
       if (parts[1] == "clear") {
         plotter_view_clear();
@@ -5660,12 +6680,12 @@ std::string handle_command(const std::string& line) {
         // Load the embedded snapshot to restore state
         {
           CpcPauseLease lease;
-          bool const was_paused = lease.was_paused();
-          int const rc = snapshot_load(snap_path);
-          if (!was_paused) {
-            lease.release();
-            cpc_resume();
+          if (!lease.idle()) {
+            g_session.stop_playback();
+            return z80_not_idle(lease);
           }
+          int const rc = snapshot_load(snap_path);
+          lease.restore_run_state();
           if (rc != 0) {
             g_session.stop_playback();
             return "ERR 500 snapshot-load-failed\n";
@@ -5710,10 +6730,7 @@ std::string handle_command(const std::string& line) {
         // text ")
         size_t const offset = line.find("text ");
         if (offset == std::string::npos) return "ERR 400 bad-args\n";
-        std::string source = line.substr(offset + 5);
-        size_t const max_len = g_devtools_ui.asm_source_buf_size() - 1;
-        if (source.size() > max_len) source.resize(max_len);
-        g_devtools_ui.asm_set_source(source.c_str());
+        g_asm_source.set(line.substr(offset + 5));
         return "OK\n";
       }
       if (parts[1] == "load" && parts.size() >= 3) {
@@ -5723,19 +6740,25 @@ std::string handle_command(const std::string& line) {
         if (!f.good()) return "ERR 404 file-not-found\n";
         std::string content((std::istreambuf_iterator<char>(f)),
                             std::istreambuf_iterator<char>());
-        size_t const max_len = g_devtools_ui.asm_source_buf_size() - 1;
-        if (content.size() > max_len) content.resize(max_len);
-        g_devtools_ui.asm_set_source(content.c_str());
+        g_asm_source.set(std::move(content));
         return "OK\n";
       }
       if (parts[1] == "assemble") {
-        AsmResult r = g_assembler.assemble(g_devtools_ui.asm_source_buf());
+        // One change, never beside a running frame or a rebuild (beads-tddf).
+        AsmResult r =
+            g_assembler.assemble(g_asm_source.text(), kcpc_host_write_machine);
+        if (r.machine_busy) return err_with_context(409, "z80-not-idle");
         if (r.success) {
           char buf[128];
           snprintf(buf, sizeof(buf), "OK bytes=%d start=%04X end=%04X\n",
                    r.bytes_written, r.start_addr, r.end_addr);
           // Export symbols
-          for (auto& [name, addr] : r.symbols) g_symfile.addSymbol(addr, name);
+          std::vector<std::pair<word, std::string>> exported;
+          exported.reserve(r.symbols.size());
+          for (auto& [name, addr] : r.symbols) {
+            exported.emplace_back(addr, name);
+          }
+          g_symfile.addSymbols(exported);
           return {buf};
         }
         char buf[64];
@@ -5745,7 +6768,7 @@ std::string handle_command(const std::string& line) {
       }
       if (parts[1] == "errors") {
         // Run check without writing and report errors
-        AsmResult const r = g_assembler.check(g_devtools_ui.asm_source_buf());
+        AsmResult const r = g_assembler.check(g_asm_source.text());
         std::string resp = "OK";
         for (auto& e : r.errors) {
           resp += " line=" + std::to_string(e.line) + " " + e.message + "\n";
@@ -5754,7 +6777,7 @@ std::string handle_command(const std::string& line) {
         return resp + "\n";
       }
       if (parts[1] == "symbols") {
-        AsmResult r = g_assembler.check(g_devtools_ui.asm_source_buf());
+        AsmResult r = g_assembler.check(g_asm_source.text());
         std::string resp = "OK";
         for (auto& [name, addr] : r.symbols) {
           char buf[64];
@@ -5764,7 +6787,7 @@ std::string handle_command(const std::string& line) {
         return resp + "\n";
       }
       if (parts[1] == "source") {
-        return "OK " + std::string(g_devtools_ui.asm_source_buf()) + "\n";
+        return "OK " + g_asm_source.text() + "\n";
       }
       return "ERR 400 usage: asm (text|load|assemble|errors|symbols|source)\n";
     }
@@ -6049,25 +7072,34 @@ void KoncepcjaIpcServer::notify_breakpoint_hit(uint16_t pc, bool watchpoint,
   breakpoint_pc.store(pc);
   breakpoint_watchpoint.store(watchpoint);
   breakpoint_hit_generation.store(arming_generation);
+  // Called from cpc_commit_breakpoint_stop(), under the pause mutex and after
+  // the stop was checked against this epoch: no run can slip in between.
+  breakpoint_hit_epoch.store(cpc_resume_epoch());
   breakpoint_hit.store(true);
+}
+
+bool KoncepcjaIpcServer::latched_hit_is_current() const {
+  return breakpoint_hit_generation.load() == z80_breakpoint_generation() &&
+         breakpoint_hit_epoch.load() == cpc_resume_epoch();
 }
 
 bool KoncepcjaIpcServer::breakpoint_hit_pending() const {
   // Agrees with consume_breakpoint_hit() on purpose: a hit stamped under a
   // previous arming is one the consumer would drop, so it must not count as
   // "a breakpoint is pending" and suppress `input key`'s resume.
-  return breakpoint_hit.load() &&
-         breakpoint_hit_generation.load() == z80_breakpoint_generation();
+  return breakpoint_hit.load() && latched_hit_is_current();
 }
 
 bool KoncepcjaIpcServer::consume_breakpoint_hit(uint16_t& pc,
                                                 bool& watchpoint) {
   if (!breakpoint_hit.load()) return false;
-  if (breakpoint_hit_generation.load() != z80_breakpoint_generation()) {
+  if (!latched_hit_is_current()) {
     // Fired under a breakpoint set that has since changed. Reporting it would
     // answer "did the breakpoint I just armed fire?" with someone else's hit,
     // which is how test_conditional_debug_matrix's carry step could pass while
-    // measuring nothing (beads-6561). Drop it and say no.
+    // measuring nothing (beads-6561). Or the machine was run out of the stop
+    // it made, and an OK would be for a machine that is running (beads-1ew8).
+    // Drop it and say no.
     breakpoint_hit.store(false);
     return false;
   }
@@ -6079,12 +7111,44 @@ bool KoncepcjaIpcServer::consume_breakpoint_hit(uint16_t& pc,
 
 // --- Frame step synchronization ---
 
+uint64_t KoncepcjaIpcServer::arm_frame_step(int n, uint64_t after_serial) {
+  std::lock_guard<std::mutex> const owner(frame_step_owner_mutex);
+  if (frame_step_active.load()) return 0;
+  frame_step_after_serial.store(after_serial);
+  frame_step_remaining.store(n);
+  uint64_t const ticket = frame_step_ticket.load() + 1;
+  frame_step_ticket.store(ticket);
+  // Last: the frame runner counts nothing until the step is whole.
+  frame_step_active.store(true);
+  return ticket;
+}
+
+bool KoncepcjaIpcServer::frame_step_running(uint64_t ticket) const {
+  std::lock_guard<std::mutex> const owner(frame_step_owner_mutex);
+  return frame_step_active.load() && frame_step_ticket.load() == ticket;
+}
+
+void KoncepcjaIpcServer::cancel_frame_step(uint64_t ticket) {
+  std::lock_guard<std::mutex> const owner(frame_step_owner_mutex);
+  if (frame_step_ticket.load() != ticket) return;
+  frame_step_active.store(false);
+  frame_step_remaining.store(0);
+}
+
+bool KoncepcjaIpcServer::frame_step_tick(uint64_t frame_kbd_serial) {
+  if (!frame_step_active.load()) return false;
+  // A frame that was already running when the step was armed began with an
+  // older snapshot; it does not count (see frame_step_after_serial).
+  if (frame_kbd_serial <= frame_step_after_serial.load()) return false;
+  return frame_step_remaining.fetch_sub(1) - 1 <= 0;
+}
+
 void KoncepcjaIpcServer::notify_frame_step_done() {
   frame_step_active.store(false);
   frame_step_cv.notify_all();
 }
 
-void KoncepcjaIpcServer::wait_frame_step_done() {
+void KoncepcjaIpcServer::wait_frame_step_done(uint64_t ticket) {
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
   std::unique_lock<std::mutex> lock(frame_step_mutex);
@@ -6096,16 +7160,48 @@ void KoncepcjaIpcServer::wait_frame_step_done() {
   // poll) wedged the socket and every later command on it (beads-7983).
   // Poll instead, and abandon the step if the machine stopped under us; the
   // breakpoint's own pause is the caller's to observe via `wait bp`.
-  while (frame_step_active.load()) {
-    if (frame_step_cv.wait_for(lock, std::chrono::milliseconds(50),
-                               [this] { return !frame_step_active.load(); })) {
+  auto const done = [this, ticket] { return !frame_step_running(ticket); };
+  while (!done()) {
+    if (frame_step_cv.wait_for(lock, std::chrono::milliseconds(50), done)) {
       return;
     }
-    if (CPC.paused) {
-      frame_step_active.store(false);
-      frame_step_remaining.store(0);
+    // cpc_stopped(), not CPC.paused: a pause lease held by another client
+    // (a KCPC request, a UI action) pauses the machine for a moment and then
+    // lets it run on. Taking that for a stop abandoned the step after a few
+    // frames and left the machine running (beads-3o1.1).
+    if (cpc_stopped()) {
+      cancel_frame_step(ticket);
       return;
     }
+  }
+}
+
+KoncepcjaIpcServer::FrameStepWait KoncepcjaIpcServer::wait_frame_step_until(
+    uint64_t ticket, std::chrono::steady_clock::time_point deadline,
+    const std::function<bool()>& should_abort) {
+  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // (out-param/compound-assign/loop/reference)
+  std::unique_lock<std::mutex> lock(frame_step_mutex);
+  auto const done = [this, ticket] { return !frame_step_running(ticket); };
+  for (;;) {
+    // Sliced: notify_frame_step_done() signals without the mutex, so a wakeup
+    // can be missed, and the stop conditions below are not signalled at all.
+    auto const slice =
+        std::min(deadline, std::chrono::steady_clock::now() +
+                               std::chrono::milliseconds(kFrameStepPollMs));
+    if (frame_step_cv.wait_until(lock, slice, done)) return FrameStepWait::Done;
+    FrameStepWait why = FrameStepWait::Done;
+    if (CPC.paused && breakpoint_hit_pending()) {
+      why = FrameStepWait::Breakpoint;
+    } else if (should_abort && should_abort()) {
+      why = FrameStepWait::Aborted;
+    } else if (std::chrono::steady_clock::now() >= deadline) {
+      why = FrameStepWait::Timeout;
+    } else {
+      continue;
+    }
+    cancel_frame_step(ticket);
+    return why;
   }
 }
 
@@ -6157,7 +7253,7 @@ std::vector<IpcEvent> KoncepcjaIpcServer::list_events() const {
   return events;
 }
 
-void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) {
+void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) const {
   // Guard against infinite recursion (e.g. event triggers command that
   // re-triggers the same event: "event on mem=0xC000 mem write 0xC000 1")
   static thread_local int recursion_depth = 0;
@@ -6167,68 +7263,108 @@ void KoncepcjaIpcServer::execute_event_command(const std::string& cmd) {
     return;
   }
   recursion_depth++;
-  handle_command(cmd);
+  {
+    // Restored however handle_command() leaves (refusals log themselves:
+    // see refuse_event_command()).
+    struct InEventCommand {
+      bool const outer = t_in_event_command;
+      InEventCommand() { t_in_event_command = true; }
+      ~InEventCommand() { t_in_event_command = outer; }
+      InEventCommand(const InEventCommand&) = delete;
+      InEventCommand& operator=(const InEventCommand&) = delete;
+    } const in_event;
+    handle_command(cmd);
+  }
   recursion_depth--;
 }
 
+// The three checks below share one shape: decide under events_mutex which
+// commands are due (and drop the one-shots), then run them with the lock
+// released. A command runs through handle_command(), and holding the lock
+// across it deadlocked any command that edits the list, `event off` first.
 void KoncepcjaIpcServer::check_pc_events(uint16_t pc) {
   if (!has_pc_events.load(std::memory_order_relaxed)) return;
-  std::scoped_lock const lock(events_mutex);
-  bool removed = false;
-  for (auto it = events.begin(); it != events.end();) {
-    if (it->trigger == EventTrigger::PC && it->address == pc) {
-      execute_event_command(it->command);
-      if (it->one_shot) {
-        it = events.erase(it);
-        removed = true;
-        continue;
+  std::vector<std::string> due;
+  {
+    std::scoped_lock const lock(events_mutex);
+    bool removed = false;
+    for (auto it = events.begin(); it != events.end();) {
+      if (it->trigger == EventTrigger::PC && it->address == pc) {
+        due.push_back(it->command);
+        if (it->one_shot) {
+          it = events.erase(it);
+          removed = true;
+          continue;
+        }
       }
+      ++it;
     }
-    ++it;
+    if (removed) update_event_flags();
   }
-  if (removed) update_event_flags();
+  for (const auto& cmd : due) execute_event_command(cmd);
 }
 
 void KoncepcjaIpcServer::check_mem_write_events(uint16_t addr, uint8_t val) {
   if (!has_mem_events.load(std::memory_order_relaxed)) return;
-  std::scoped_lock const lock(events_mutex);
-  bool removed = false;
-  for (auto it = events.begin(); it != events.end();) {
-    if (it->trigger == EventTrigger::MEM_WRITE && it->address == addr) {
-      if (!it->match_value || it->value == val) {
-        execute_event_command(it->command);
+  std::vector<std::string> due;
+  {
+    std::scoped_lock const lock(events_mutex);
+    bool removed = false;
+    for (auto it = events.begin(); it != events.end();) {
+      if (it->trigger == EventTrigger::MEM_WRITE && it->address == addr &&
+          (!it->match_value || it->value == val)) {
+        due.push_back(it->command);
         if (it->one_shot) {
           it = events.erase(it);
           removed = true;
           continue;
         }
       }
+      ++it;
     }
-    ++it;
+    if (removed) update_event_flags();
   }
-  if (removed) update_event_flags();
+  for (const auto& cmd : due) execute_event_command(cmd);
 }
 
 void KoncepcjaIpcServer::check_vbl_events() {
   if (!has_vbl_events.load(std::memory_order_relaxed)) return;
-  std::scoped_lock const lock(events_mutex);
-  bool removed = false;
-  for (auto it = events.begin(); it != events.end();) {
-    if (it->trigger == EventTrigger::VBL) {
-      it->vbl_counter--;
-      if (it->vbl_counter <= 0) {
-        execute_event_command(it->command);
-        if (it->one_shot) {
-          it = events.erase(it);
-          removed = true;
-          continue;
+  std::vector<std::string> due;
+  {
+    std::scoped_lock const lock(events_mutex);
+    bool removed = false;
+    for (auto it = events.begin(); it != events.end();) {
+      if (it->trigger == EventTrigger::VBL) {
+        it->vbl_counter--;
+        if (it->vbl_counter <= 0) {
+          due.push_back(it->command);
+          if (it->one_shot) {
+            it = events.erase(it);
+            removed = true;
+            continue;
+          }
+          it->vbl_counter = it->vbl_interval;  // reset for next fire
         }
-        it->vbl_counter = it->vbl_interval;  // reset for next fire
       }
+      ++it;
     }
-    ++it;
+    if (removed) update_event_flags();
   }
-  if (removed) update_event_flags();
+  for (const auto& cmd : due) execute_event_command(cmd);
+}
+
+int KoncepcjaIpcServer::event_addresses(EventTrigger trigger, uint16_t* out,
+                                        int max) const {
+  const std::atomic<bool>& armed =
+      trigger == EventTrigger::PC ? has_pc_events : has_mem_events;
+  if (!armed.load(std::memory_order_relaxed)) return 0;
+  std::scoped_lock const lock(events_mutex);
+  int n = 0;
+  for (const auto& e : events) {
+    if (e.trigger != trigger || n >= max) continue;
+    if (std::find(out, out + n, e.address) == out + n) out[n++] = e.address;
+  }
+  return n;
 }
 
 // Free functions for z80.cpp / main loop
@@ -6241,150 +7377,60 @@ void ipc_check_mem_write_events(uint16_t addr, uint8_t val) {
 void ipc_check_vbl_events() {
   if (g_ipc_instance) g_ipc_instance->check_vbl_events();
 }
-
-#ifdef _WIN32
-
-void KoncepcjaIpcServer::run() {
-  WSADATA wsa;
-  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
-
-  SOCKET server_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (server_fd == INVALID_SOCKET) {
-    WSACleanup();
-    return;
-  }
-
-  // SO_EXCLUSIVEADDRUSE, not SO_REUSEADDR: on Windows SO_REUSEADDR lets a
-  // second process bind a port another process is already listening on, and
-  // connections are then handed out between them unpredictably.  That makes
-  // the 6543..6552 scan below silently useless — a second instance, or the
-  // unit tests run while the emulator is open, would "bind" 6543 and then
-  // answer, or be answered by, the wrong process.  SO_EXCLUSIVEADDRUSE makes
-  // bind() fail on a port in use, so the scan moves to the next one.
-  int opt = 1;
-  setsockopt(server_fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-             reinterpret_cast<const char*>(&opt), sizeof(opt));
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-  int bound_port = 0;
-  for (int p = kBasePort; p < kBasePort + kMaxPortAttempts; p++) {
-    addr.sin_port = htons(static_cast<uint16_t>(p));
-    if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
-        SOCKET_ERROR) {
-      bound_port = p;
-      break;
-    }
-  }
-  if (bound_port == 0) {
-    LOG_ERROR("IPC: could not bind to any port in range "
-              << kBasePort << "-" << (kBasePort + kMaxPortAttempts - 1));
-    closesocket(server_fd);
-    WSACleanup();
-    return;
-  }
-
-  if (listen(server_fd, 1) == SOCKET_ERROR) {
-    closesocket(server_fd);
-    WSACleanup();
-    return;
-  }
-
-  actual_port.store(bound_port);
-  LOG_INFO("IPC: listening on port " << bound_port);
-
-  while (running.load()) {
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    FD_SET(server_fd, &readfds);
-    timeval tv{0, 200000};  // 200ms
-
-    int ready = select(0, &readfds, nullptr, nullptr, &tv);
-    if (ready <= 0) continue;
-
-    sockaddr_in client{};
-    int len = sizeof(client);
-    SOCKET client_fd =
-        accept(server_fd, reinterpret_cast<sockaddr*>(&client), &len);
-    if (client_fd == INVALID_SOCKET) continue;
-
-    // Persistent connection: read lines until client disconnects, sends
-    // "disconnect", or idle timeout.
-    std::string buffer;
-    char buf[1024];
-    bool client_quit = false;
-    while (running.load() && !client_quit) {
-      fd_set cfds;
-      FD_ZERO(&cfds);
-      FD_SET(client_fd, &cfds);
-      timeval ctv{60, 0};  // 60s idle timeout
-
-      int cready = select(0, &cfds, nullptr, nullptr, &ctv);
-      if (cready <= 0) break;  // timeout or error
-
-      int n = recv(client_fd, buf, sizeof(buf) - 1, 0);
-      if (n <= 0) break;  // client disconnected or error
-      buf[n] = 0;
-      buffer.append(buf);
-
-      // Extract and dispatch complete lines
-      size_t pos;
-      while ((pos = buffer.find('\n')) != std::string::npos) {
-        std::string raw_line = buffer.substr(0, pos);
-        buffer.erase(0, pos + 1);
-        if (!raw_line.empty() && raw_line.back() == '\r') raw_line.pop_back();
-
-        // Split on semicolons for command chaining
-        auto cmds = split_semicolons(raw_line);
-        for (const auto& cmd : cmds) {
-          if (cmd == "disconnect") {
-            client_quit = true;
-            break;
-          }
-          auto reply = handle_command(cmd);
-          send(client_fd, reply.c_str(), static_cast<int>(reply.size()), 0);
-        }
-        if (client_quit) break;
-      }
-    }
-    // Dispatch any trailing data without newline (for single-shot clients like
-    // echo|nc)
-    if (!client_quit && !buffer.empty()) {
-      if (!buffer.empty() && buffer.back() == '\r') buffer.pop_back();
-      auto cmds = split_semicolons(buffer);
-      for (const auto& cmd : cmds) {
-        if (cmd == "disconnect") break;
-        auto reply = handle_command(cmd);
-        send(client_fd, reply.c_str(), static_cast<int>(reply.size()), 0);
-      }
-    }
-    closesocket(client_fd);
-  }
-
-  closesocket(server_fd);
-  WSACleanup();
+int ipc_event_pc_addresses(uint16_t* out, int max) {
+  return g_ipc_instance
+             ? g_ipc_instance->event_addresses(EventTrigger::PC, out, max)
+             : 0;
+}
+int ipc_event_mem_addresses(uint16_t* out, int max) {
+  return g_ipc_instance ? g_ipc_instance->event_addresses(
+                              EventTrigger::MEM_WRITE, out, max)
+                        : 0;
 }
 
-#else  // POSIX
+namespace {
+// How long a wait on a socket lasts before the server looks at its stop flag.
+constexpr int kStopCheckMs = 200;
+// A client that sends nothing for this long is dropped.
+constexpr auto kClientIdleTimeout = std::chrono::seconds(60);
+// Connections the kernel holds while the server serves another.
+constexpr int kListenBacklog = 16;
+
+// Sends all of `reply`. The client socket is non-blocking, so a reply larger
+// than what the socket buffers hold goes out in pieces as the client reads.
+// False when the connection failed or the server is stopping.
+bool send_reply(net::Socket s, const std::string& reply,
+                const std::atomic<bool>& running) {
+  auto const* p = reinterpret_cast<const std::uint8_t*>(reply.data());
+  std::size_t left = reply.size();
+  while (left > 0) {
+    net::IoResult const r = net::send_some(s, p, left);
+    if (r.status == net::IoStatus::kOk) {
+      p += r.bytes;
+      left -= r.bytes;
+    } else if (r.status == net::IoStatus::kWouldBlock) {
+      if (!running.load()) return false;
+      net::wait_writable(s, kStopCheckMs);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
 
 void KoncepcjaIpcServer::run() {
-  int const server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (server_fd < 0) return;
+  if (!net::startup()) return;
 
-  int opt = 1;
-  setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
+  net::Socket listener = net::kInvalidSocket;
   int bound_port = 0;
   for (int p = kBasePort; p < kBasePort + kMaxPortAttempts; p++) {
-    addr.sin_port = htons(static_cast<uint16_t>(p));
-    if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
-        0) {
+    // Room for a few connections waiting their turn: the server serves one at
+    // a time, and with a backlog of 1 macOS reset a client's connection after
+    // accepting its handshake whenever a second one was already waiting
+    // (beads-x7ar).
+    listener = net::listen_loopback(p, kListenBacklog);
+    if (listener != net::kInvalidSocket) {
       bound_port = p;
       break;
     }
@@ -6392,12 +7438,7 @@ void KoncepcjaIpcServer::run() {
   if (bound_port == 0) {
     LOG_ERROR("IPC: could not bind to any port in range "
               << kBasePort << "-" << (kBasePort + kMaxPortAttempts - 1));
-    ::close(server_fd);
-    return;
-  }
-
-  if (listen(server_fd, 1) < 0) {
-    ::close(server_fd);
+    net::cleanup();
     return;
   }
 
@@ -6405,40 +7446,29 @@ void KoncepcjaIpcServer::run() {
   LOG_INFO("IPC: listening on port " << bound_port);
 
   while (running.load()) {
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    FD_SET(server_fd, &readfds);
-    timeval tv{0, 200000};  // 200ms
-
-    int const ready = select(server_fd + 1, &readfds, nullptr, nullptr, &tv);
-    if (ready <= 0) continue;
-
-    sockaddr_in client{};
-    socklen_t len = sizeof(client);
-    int const client_fd =
-        accept(server_fd, reinterpret_cast<sockaddr*>(&client), &len);
-    if (client_fd < 0) continue;
+    if (!net::wait_readable(listener, kStopCheckMs)) continue;
+    net::Socket const client = net::accept_client(listener);
+    if (client == net::kInvalidSocket) continue;
 
     // Persistent connection: read lines until client disconnects, sends
     // "disconnect", or idle timeout.
     std::string buffer;
-    char buf[1024];
+    std::uint8_t buf[1024];
     // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
     // mutated (out-param/compound-assign/loop/reference)
     bool client_quit = false;
+    auto idle_deadline = std::chrono::steady_clock::now() + kClientIdleTimeout;
     while (running.load() && !client_quit) {
-      fd_set cfds;
-      FD_ZERO(&cfds);
-      FD_SET(client_fd, &cfds);
-      timeval ctv{60, 0};  // 60s idle timeout
-
-      int const cready = select(client_fd + 1, &cfds, nullptr, nullptr, &ctv);
-      if (cready <= 0) break;  // timeout or error
-
-      ssize_t const n = read(client_fd, buf, sizeof(buf) - 1);
-      if (n <= 0) break;  // client disconnected or error
-      buf[n] = 0;
-      buffer.append(buf);
+      // Waits in short slices, so stop() is not held up by a quiet client.
+      if (!net::wait_readable(client, kStopCheckMs)) {
+        if (std::chrono::steady_clock::now() >= idle_deadline) break;
+        continue;
+      }
+      net::IoResult const r = net::recv_some(client, buf, sizeof(buf));
+      if (r.status == net::IoStatus::kWouldBlock) continue;
+      if (r.status != net::IoStatus::kOk) break;  // disconnected or error
+      idle_deadline = std::chrono::steady_clock::now() + kClientIdleTimeout;
+      buffer.append(reinterpret_cast<const char*>(buf), r.bytes);
 
       // Extract and dispatch complete lines
       size_t pos;
@@ -6455,7 +7485,7 @@ void KoncepcjaIpcServer::run() {
             break;
           }
           auto reply = handle_command(cmd);
-          (void)write(client_fd, reply.c_str(), reply.size());
+          (void)send_reply(client, reply, running);
         }
         if (client_quit) break;
       }
@@ -6468,13 +7498,12 @@ void KoncepcjaIpcServer::run() {
       for (const auto& cmd : cmds) {
         if (cmd == "disconnect") break;
         auto reply = handle_command(cmd);
-        (void)write(client_fd, reply.c_str(), reply.size());
+        (void)send_reply(client, reply, running);
       }
     }
-    ::close(client_fd);
+    net::close_socket(client);
   }
 
-  ::close(server_fd);
+  net::close_socket(listener);
+  net::cleanup();
 }
-
-#endif  // _WIN32

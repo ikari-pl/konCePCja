@@ -40,7 +40,7 @@ binary (`0b` or `%` prefix) throughout.
   [`pause` / `run`], [Pause or resume emulation],
   [`reset`], [Hard reset the CPC],
   [`quit [code]`], [Exit the emulator (default code 0)],
-  [`load <path>`], [Load by extension: `.dsk` (drive A), `.sna`, `.cpr`, or `.bin` (loaded at #port[0x6000])],
+  [`load <path>`], [Load by extension: `.dsk` (drive A), `.sna`, `.cpr` / `.xpr`, or `.bin` (loaded at #port[0x6000])],
 )
 
 == Registers

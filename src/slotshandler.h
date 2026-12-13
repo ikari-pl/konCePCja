@@ -2,6 +2,7 @@
 
 // konCePCja — media manager: file-to-slot routing (see slotshandler.cpp).
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -21,6 +22,11 @@ FILE* extractFile(const std::string& zipfile, const std::string& filename,
 // dispatch, the zip prefilter, the drag-&-drop routing and its drift-guard
 // test all consume this. Add a format here, not at the call sites.
 std::string drive_extensions(DRIVE drive);
+
+// The zip member file_load() takes for this slot (the slot's zip_index among
+// the members drive_extensions() accepts), or empty when the slot's file is
+// not a zip or holds none. The PicoGX names its save file after it.
+std::string slot_archive_entry(const t_slot& slot);
 
 int snapshot_load(FILE* pfile);
 int snapshot_load(const std::string& filename);
@@ -43,12 +49,52 @@ int dsk_to_bytes(t_drive* drive, std::vector<uint8_t>& out);
 void dsk_eject_host(t_drive* drive);
 // Host eject + queue a sub-cycle media eject for drive A/B.
 void dsk_eject(t_drive* drive);
+// A counter per drive (0 = A, 1 = B) that moves whenever that drive gets a
+// different medium: a load, an eject, or the board applying a queued swap.
+// Readers such as Disc Tools compare it with the value they last saw; the
+// number itself means nothing. The pull path (dsk_load_bytes /
+// dsk_eject_host) only re-reads the same medium and leaves it alone.
+uint64_t dsk_media_generation(uint8_t unit);
+void dsk_media_changed(uint8_t unit);
+
+// The same for every slot a medium goes into, the tape deck and the
+// cartridge port included, with what the host last put there. The drives'
+// counters are the two above.
+enum class MediaSlot : uint8_t {
+  DriveA = 0,
+  DriveB = 1,
+  Tape = 2,
+  Cartridge = 3,
+};
+inline constexpr int kMediaSlotCount = 4;
+
+struct MediaState {
+  bool present = false;
+  std::string path;  // absolute; empty when nothing is in, or it has no file
+  uint64_t generation = 0;
+};
+uint64_t media_generation(MediaSlot slot);
+// What the slot holds, as the loaders last said. Takes a lock: callable from
+// any thread, but not for the frame runner's hot path.
+MediaState media_state(MediaSlot slot);
+// Records what `slot` holds from now on; a relative path is made absolute.
+// Call it before media_changed(), so that whoever the change wakes reads the
+// new state.
+void media_note(MediaSlot slot, bool present, const std::string& path);
+// Moves the slot's counter and calls the hook.
+void media_changed(MediaSlot slot);
+// Called after every change, on the thread that made it, the frame runner
+// included (the board applying a queued swap): it must not block. One hook;
+// nullptr removes it.
+using MediaChangedHook = void (*)(MediaSlot slot, uint64_t generation);
+void media_set_changed_hook(MediaChangedHook hook);
 int dsk_format(t_drive* drive, int iFormat);
 
 int tape_insert(FILE* pfile);
 int tape_insert(const std::string& filename);
 int tape_insert_cdt(FILE* pfile);
 int tape_insert_voc(FILE* pfile);
+// Empties the deck and says so (media_changed()).
 void tape_eject();
 
 void cartridge_load();
@@ -56,8 +102,19 @@ int cartridge_load(const std::string& filepath);
 int cartridge_load(FILE* file);
 
 // Smart load: DSK, SNA, CDT, VOC, CPR, or a zip containing one of these.
-// slot.drive must match the type of file being loaded.
+// slot.drive must match the type of file being loaded. A disc that is refused
+// (no such file, not an image, no flux in it) changes neither drive: the host's
+// view and the machine keep the disc they had, and nothing is announced. A
+// tape that is refused leaves the deck the same way.
 int file_load(t_slot& slot);
+// Loads `path` into the drive `slot` is (CPC.driveA or CPC.driveB). A file
+// that is refused changes nothing, the slot's file included: it still names
+// the disc in the drive. Every way to put a disc in goes through here.
+int disc_insert(t_slot& slot, const std::string& path);
+// The same for the tape deck (`slot` is CPC.tape): a file that is refused
+// changes nothing, the slot's file included. Every way to put a tape in goes
+// through here.
+int tape_deck_insert(t_slot& slot, const std::string& path);
 
 /* SNA <-> the sub-cycle machine (Wave 1); the plain snapshot_load/save route
  * here automatically when the engine is active. Exposed for tests. */

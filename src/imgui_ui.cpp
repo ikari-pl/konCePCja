@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "host_chords.h"
+#include "host_state.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 
@@ -35,14 +37,19 @@ bool g_speedtest_open = false;
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <initializer_list>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 
 #include "amdrum.h"
 #include "amx_mouse.h"
 #include "command_palette.h"
+#include "connect_mode.h"
 #include "crtc_types.h"
 #include "devtools_ui.h"
 #include "disk_format.h"
@@ -53,6 +60,9 @@ bool g_speedtest_open = false;
 #include "hw_views.h"
 #include "imgui.h"
 #include "imgui_ui_testable.h"
+#include "input_sink.h"
+#include "ipc_mru.h"  // koncpc_mru_push
+#include "joy_key_capture.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "log.h"
@@ -63,6 +73,7 @@ bool g_speedtest_open = false;
 #include "menu_bridge.h"
 #include "plotter.h"
 #include "plotter_view.h"
+#include "quit_policy.h"
 #include "rom_identify.h"
 #include "serial_interface.h"
 #include "slotshandler.h"
@@ -100,6 +111,18 @@ extern dword dwFrameCountOverall;
 // present in both MODERN_UI=ON and OFF builds — the core writes telemetry
 // into it from headless TUs that don't link imgui_ui.cpp.
 
+namespace {
+// The serial card's registers off the board, as the CPC reads them; an idle,
+// empty card while no board is built.
+Rs232Regs serial_card_regs() {
+  Rs232Regs card{};
+  card.rr0 = 0x04;  // TX empty, nothing received
+  if (subcycle::Machine* mach = subcycle_bridge_machine())
+    rs232_peek(mach->rs232_card(), &card);
+  return card;
+}
+}  // namespace
+
 // Forward declarations
 namespace {
 void imgui_render_menubar();
@@ -110,9 +133,9 @@ void imgui_render_topbar();
 }  // namespace
 namespace {
 void imgui_render_statusbar();
+void render_connect_overlay();
 }  // namespace
 namespace {
-void imgui_render_menu();
 void imgui_render_about();
 }  // namespace
 namespace {
@@ -254,8 +277,7 @@ void create_new_disk(const std::string& path, const std::string& fname) {
     imgui_toast_error("Failed to create disk: " + err);
     return;
   }
-  CPC.driveA.file = path;
-  if (file_load(CPC.driveA) == 0) {
+  if (disc_insert(CPC.driveA, path) == 0) {
     imgui_toast_success("New disk in A: " + fname);
     mru_push(CPC.mru_disks, path);
   } else {
@@ -282,8 +304,7 @@ void process_pending_dialog() {
   switch (action) {
     case FileDialogAction::LoadDiskA:
     case FileDialogAction::LoadDiskA_LED:
-      CPC.driveA.file = path;
-      if (file_load(CPC.driveA) == 0) {
+      if (disc_insert(CPC.driveA, path) == 0) {
         imgui_toast_success("Drive A: " + fname);
         mru_push(CPC.mru_disks, path);
       } else {
@@ -293,8 +314,7 @@ void process_pending_dialog() {
       break;
     case FileDialogAction::LoadDiskB:
     case FileDialogAction::LoadDiskB_LED:
-      CPC.driveB.file = path;
-      if (file_load(CPC.driveB) == 0) {
+      if (disc_insert(CPC.driveB, path) == 0) {
         imgui_toast_success("Drive B: " + fname);
         mru_push(CPC.mru_disks, path);
       } else {
@@ -340,8 +360,7 @@ void process_pending_dialog() {
       CPC.current_snap_path = dir;
       break;
     case FileDialogAction::LoadTape:
-      CPC.tape.file = path;
-      if (file_load(CPC.tape) == 0) {
+      if (tape_deck_insert(CPC.tape, path) == 0) {
         imgui_toast_success("Tape loaded: " + fname);
         mru_push(CPC.mru_tapes, path);
         tape_scan_blocks();
@@ -351,8 +370,7 @@ void process_pending_dialog() {
       CPC.current_tape_path = dir;
       break;
     case FileDialogAction::LoadTape_LED:
-      CPC.tape.file = path;
-      if (file_load(CPC.tape) == 0) {
+      if (tape_deck_insert(CPC.tape, path) == 0) {
         imgui_toast_success("Tape loaded: " + fname);
         mru_push(CPC.mru_tapes, path);
         tape_scan_blocks();
@@ -362,19 +380,17 @@ void process_pending_dialog() {
       CPC.current_tape_path = dir;
       break;
     case FileDialogAction::LoadCartridge:
-      CPC.cartridge.file = path;
-      if (file_load(CPC.cartridge) == 0) {
+      if (cpc_cartridge_insert(path) == 0) {
         imgui_toast_success("Cartridge loaded: " + fname);
         mru_push(CPC.mru_carts, path);
       } else {
         imgui_toast_error("Failed to load cartridge: " + fname);
       }
       CPC.current_cart_path = dir;
-      emulator_reset();
       break;
     case FileDialogAction::LoadROM:
-      // Record it AND fit it: setting rom_file alone only took effect at the
-      // next full init, so picking a ROM here appeared to do nothing.
+      // CPC.rom_file is read when the machine is built, so load the slot now
+      // too.
       if (rom_slot >= 0 && rom_slot < MAX_ROM_SLOTS) {
         CPC.rom_file[rom_slot] = path;
         if (load_expansion_rom_slot(rom_slot, path) != 0) {
@@ -395,17 +411,20 @@ void process_pending_dialog() {
       if (g_m4board.enabled) {
         if (driveAltered()) {
           imgui_state.confirm_m4_rebuild = true;
-        } else if (koncpc_rebuild_machine() != 0) {
-          imgui_toast_error("Could not restart the CPC for the new SD folder");
+        } else if (int const rc = koncpc_rebuild_machine(); rc != 0) {
+          imgui_toast_error(rebuild_failure_text(
+              rc, "Could not restart the CPC for the new SD folder"));
         }
       }
       break;
-    case FileDialogAction::SavePlotterSVG:
-      if (plotter_view_export_svg(path))
+    case FileDialogAction::SavePlotterSVG: {
+      PlotExportError err;
+      if (plotter_view_export_svg(path, err))
         imgui_toast_success("SVG exported to " + fname);
       else
-        imgui_toast_error("Failed to export SVG");
+        imgui_toast_error("Failed to export SVG: " + err.text());
       break;
+    }
     default:
       break;
   }
@@ -536,13 +555,8 @@ void imgui_init_ui() {
     });
   }
   // Extra commands
-  g_command_palette.register_command(
-      "Pause / Resume", "Toggle emulation pause", "Pause", []() {
-        if (g_emu_paused.load(std::memory_order_relaxed))
-          cpc_resume();
-        else
-          cpc_pause();
-      });
+  g_command_palette.register_command("Pause / Resume", "Toggle emulation pause",
+                                     "Pause", []() { dbg_run_pause_toggle(); });
   g_command_palette.register_command(
       "Registers", "Show CPU registers", "",
       []() { g_devtools_ui.toggle_window("registers"); });
@@ -688,7 +702,7 @@ void imgui_render_handheld_panels() {
     // so draw it as a solid block beside the row rather than relying on text.
     for (int drv = 0; drv < 2; drv++) {
       bool const active =
-          drv == 0 ? imgui_state.drive_a_led : imgui_state.drive_b_led;
+          drv == 0 ? g_host_status.drive_a_led : g_host_status.drive_b_led;
       DriveMedium const medium = drive_medium(drv);
       // A full-width bar directly above its button: the LED is what you watch
       // while a game loads, so give it the whole column rather than a dot
@@ -713,7 +727,7 @@ void imgui_render_handheld_panels() {
   ImGui::SetNextWindowSize(ImVec2(right_w, vp->WorkSize.y));
   if (ImGui::Begin("##hh_right", nullptr, flags)) {
     float const w = ImGui::GetContentRegionAvail().x;
-    std::string const fps = imgui_state.topbar_fps;
+    std::string const fps = g_host_status.fps_text;
     if (!fps.empty()) {
       float const tw = ImGui::CalcTextSize(fps.c_str()).x;
       ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (w - tw > 0 ? w - tw : 0));
@@ -745,6 +759,28 @@ void imgui_render_handheld_panels() {
   ImGui::End();
 }
 
+// The windows of the local machine, in the order they are drawn.
+namespace {
+void imgui_render_local_windows() {
+  if (imgui_state.show_menu) imgui_render_menu();
+  imgui_render_about();
+  if (imgui_state.show_options) imgui_render_options();
+  // Settings may have closed during that render, after the slot buttons were
+  // drawn; a key pressed next frame must not land on a closed window.
+  if (!imgui_state.show_options) g_joy_key_capture.disarm();
+  g_joy_key_capture.end_frame();
+  if (imgui_state.show_serial_terminal) imgui_render_serial_terminal();
+  if (imgui_state.show_plotter_preview) imgui_render_plotter_preview();
+  if (imgui_state.show_devtools) imgui_render_devtools();
+  if (imgui_state.show_memory_tool) imgui_render_memory_tool();
+  if (imgui_state.show_vkeyboard) imgui_render_vkeyboard();
+  imgui_render_vjoystick();  // self-gates on show_vjoystick; always ticks so a
+                             // closing window can release held matrix bits
+  // Phase 2 debug windows (extracted to DevToolsUI)
+  g_devtools_ui.render();
+  g_command_palette.render();
+}
+}  // namespace
 
 void imgui_render_ui() {
   // Reconcile ImGui mouse state with hardware — defense against stuck buttons.
@@ -791,24 +827,26 @@ void imgui_render_ui() {
   // A horizontal menu bar is unusable on a handheld: at UI scale the eight top
   // level items overflow the panel width and each is a few pixels tall. In
   // wide mode the menu is reached from a button in the side column instead.
-  if (!video_wide_layout()) imgui_render_menubar();
-  if (video_wide_layout() && !SDL_getenv("KONCPC_NOPANELS"))
-    imgui_render_handheld_panels();
-  if (!video_wide_layout()) imgui_render_topbar();
-  if (!video_wide_layout()) imgui_render_statusbar();
-  if (imgui_state.show_menu) imgui_render_menu();
-  imgui_render_about();
-  if (imgui_state.show_options) imgui_render_options();
-  if (imgui_state.show_serial_terminal) imgui_render_serial_terminal();
-  if (imgui_state.show_plotter_preview) imgui_render_plotter_preview();
-  if (imgui_state.show_devtools) imgui_render_devtools();
-  if (imgui_state.show_memory_tool) imgui_render_memory_tool();
-  if (imgui_state.show_vkeyboard) imgui_render_vkeyboard();
-  imgui_render_vjoystick();  // self-gates on show_vjoystick; always ticks so a
-                             // closing window can release held matrix bits
-  // Phase 2 debug windows (extracted to DevToolsUI)
-  g_devtools_ui.render();
-  g_command_palette.render();
+  if (video_wide_layout()) {
+    if (!SDL_getenv("KONCPC_NOPANELS")) imgui_render_handheld_panels();
+  } else {
+    imgui_render_menubar();
+    imgui_render_topbar();
+    imgui_render_statusbar();
+  }
+  // A --connect frontend builds no machine: every window the local machine
+  // has reads or changes it, so none is drawn, whatever a saved layout left
+  // open, except the DevTools that read the core over the wire
+  // (beads-3sp.6; later slices bring the rest, beads-3sp.4 to .9).
+  if (koncpc_connect_mode()) {
+    imgui_render_about();
+    koncpc_connect_debug_frame();
+    if (imgui_state.show_devtools) imgui_render_devtools();
+    g_devtools_ui.render();
+    render_connect_overlay();
+  } else {
+    imgui_render_local_windows();
+  }
 
   // ── Toast notifications ──
   {
@@ -818,22 +856,28 @@ void imgui_render_ui() {
     float const xMargin = 16.0f;
     float const maxWidth = 360.0f;
 
-    // Tick timers and remove expired
-    for (auto it = imgui_state.toasts.begin();
-         it != imgui_state.toasts.end();) {
-      it->timer -= dt;
-      if (it->timer <= 0.0f) {
-        it = imgui_state.toasts.erase(it);
-      } else {
-        ++it;
-      }
-    }
+    // Any thread may add a toast (a reset over the text IPC does): age them
+    // and take a copy under the lock, then draw the copy (beads-um90).
+    static std::vector<ImGuiUIState::Toast> shown;
+    imgui_toasts_tick(dt, shown);
 
-    // Render from bottom of viewport, stacking upward
-    ImVec2 const vpPos = ImGui::GetMainViewport()->Pos;
-    ImVec2 const vpSize = ImGui::GetMainViewport()->Size;
-    for (int i = static_cast<int>(imgui_state.toasts.size()) - 1; i >= 0; --i) {
-      auto& t = imgui_state.toasts[i];
+    // Render from the bottom of the viewport the user is looking at,
+    // stacking upward. With floating DevTools a toast on the main viewport
+    // hid behind the debugger or landed on another screen (beads-ar4). The
+    // viewport and its draw list are resolved only when there is a toast.
+    ImGuiViewport* vp = nullptr;
+    ImDrawList* dl = nullptr;
+    if (!shown.empty()) {
+      ImGuiPlatformIO const& pio = ImGui::GetPlatformIO();
+      int const idx = toast_viewport_index(pio.Viewports.Size, [&pio](int i) {
+        return (pio.Viewports[i]->Flags & ImGuiViewportFlags_IsFocused) != 0;
+      });
+      vp = (idx < pio.Viewports.Size) ? pio.Viewports[idx]
+                                      : ImGui::GetMainViewport();
+      dl = ImGui::GetForegroundDrawList(vp);
+    }
+    for (int i = static_cast<int>(shown.size()) - 1; i >= 0; --i) {
+      auto const& t = shown[i];
 
       // Fade in/out
       float alpha = 1.0f;
@@ -868,10 +912,12 @@ void imgui_render_ui() {
       float const boxW = textSize.x + 16.0f;
       float const boxH = textSize.y + 12.0f;
 
-      float const x = vpPos.x + vpSize.x - boxW - xMargin;
-      float const y = vpPos.y + vpSize.y - yOffset - boxH;
+      ToastPos const pos =
+          toast_pos(vp->WorkPos.x, vp->WorkPos.y, vp->WorkSize.x,
+                    vp->WorkSize.y, boxW, boxH, yOffset, xMargin);
+      float const x = pos.x;
+      float const y = pos.y;
 
-      ImDrawList* dl = ImGui::GetForegroundDrawList();
       ImVec2 const p0(x, y);
       ImVec2 const p1(x + boxW, y + boxH);
       dl->AddRectFilled(p0, p1, bgCol, 4.0f);
@@ -891,12 +937,15 @@ void imgui_render_ui() {
   }
   if (ImGui::BeginPopupModal("Confirm Quit", nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize)) {
-    // P0: warn about unsaved disk changes here, since this GUI quit path passes
-    // askIfUnsaved=false to cleanExit() and so skips the native unsaved-disk
-    // guard that the OS window-close path enforces (beads-bgs).
-    if (driveAltered()) {
-      ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.2f, 1.0f),
-                         "You have unsaved changes to a disk.");
+    // P0: warn about unsaved disk and IDE changes here, since this GUI quit
+    // path does not go through the native unsaved-changes guard that the OS
+    // window-close path enforces (beads-bgs, beads-nfz8).
+    bool const loses_writes = quitLosesWrites();
+    if (loses_writes) {
+      ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.2f, 1.0f), "%s",
+                         koncpc_quit_unsaved_message(
+                             driveAltered(), subcycle_bridge_ide_altered())
+                             .c_str());
       ImGui::TextUnformatted("Quit anyway? Those changes will be lost.");
     } else {
       ImGui::TextUnformatted("Are you sure you want to quit?");
@@ -907,12 +956,17 @@ void imgui_render_ui() {
     ImGui::SetItemDefaultFocus();  // focus the safe button by default
     ImGui::SameLine();
     if (ImGui::Button("Quit", ImVec2(ui_dpi_px(90), ui_dpi_px(0)))) {
-      cleanExit(0, false);
+      // The warning said the changes will be lost: they are.
+      if (loses_writes) {
+        cleanExitQuitAnyway(0);
+      } else {
+        cleanExit(0, false);
+      }
     }
     if (cancel || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       ImGui::CloseCurrentPopup();
       if (!imgui_state.show_menu && !imgui_state.show_options) {
-        cpc_resume();
+        cpc_run();
       }
     }
     ImGui::EndPopup();
@@ -1005,37 +1059,47 @@ void imgui_render_ui() {
 
 namespace {
 void mru_push(std::vector<std::string>& list, const std::string& path) {
-  mru_list_push(list, path, t_CPC::MRU_MAX);
-  // Persist immediately so a load followed by quit/crash keeps the entry.
-  // Opening a file is a rare, explicit user action, so a full config
-  // write-back here is cheap. Use the intent-preserving path so a failed
-  // printer_start() or live fullscreen toggle cannot poison the file
-  // (Options▸Save is the deliberate path that captures new intent).
-  koncpc_save_configuration_preserving_intent();
+  koncpc_mru_push(list, path);
 }
 }  // namespace
-
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
-void imgui_mru_push(std::vector<std::string>& list, const std::string& path) {
-  mru_push(list, path);
-}
 
 // ─────────────────────────────────────────────────
 // Toast notification API
 // ─────────────────────────────────────────────────
 
+namespace {
+// Guards imgui_state.toasts: imgui_toast() is called from any thread (the
+// text IPC's reset, the Z80 thread's media errors), the toasts are drawn on
+// the render thread. An unguarded push_back beside the render thread's erase
+// tore the deque (beads-um90).
+std::mutex g_toast_mutex;
+}  // namespace
+
 void imgui_toast(const std::string& message, ImGuiUIState::ToastLevel level) {
+  float const duration =
+      (level == ImGuiUIState::ToastLevel::Error)
+          ? ImGuiUIState::TOAST_DURATION * 1.5f  // errors stay longer
+          : ImGuiUIState::TOAST_DURATION;
+  std::scoped_lock const lock(g_toast_mutex);
   // Cap queue size
   while (static_cast<int>(imgui_state.toasts.size()) >=
          ImGuiUIState::MAX_TOASTS) {
     imgui_state.toasts.pop_front();
   }
-  float const duration =
-      (level == ImGuiUIState::ToastLevel::Error)
-          ? ImGuiUIState::TOAST_DURATION * 1.5f  // errors stay longer
-          : ImGuiUIState::TOAST_DURATION;
   imgui_state.toasts.push_back({message, level, duration, duration});
+}
+
+void imgui_toasts_tick(float dt, std::vector<ImGuiUIState::Toast>& shown) {
+  std::scoped_lock const lock(g_toast_mutex);
+  for (auto it = imgui_state.toasts.begin(); it != imgui_state.toasts.end();) {
+    it->timer -= dt;
+    if (it->timer <= 0.0f) {
+      it = imgui_state.toasts.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  shown.assign(imgui_state.toasts.begin(), imgui_state.toasts.end());
 }
 
 void imgui_toast_info(const std::string& message) {
@@ -1044,6 +1108,13 @@ void imgui_toast_info(const std::string& message) {
 void imgui_toast_success(const std::string& message) {
   imgui_toast(message, ImGuiUIState::ToastLevel::Success);
 }
+bool imgui_lease_ready(CpcPauseLease& lease) {
+  if (lease.idle()) return true;
+  lease.restore_run_state();
+  imgui_toast_error(rebuild_failure_text(ERR_Z80_NOT_IDLE, ""));
+  return false;
+}
+
 void imgui_toast_error(const std::string& message) {
   imgui_toast(message, ImGuiUIState::ToastLevel::Error);
 }
@@ -1104,8 +1175,13 @@ void imgui_close_menu() {
   // they may have just been set by the menu action that triggered
   // imgui_close_menu(). Each dialog is responsible for clearing its own flag on
   // close. Only unpause if no dialog is keeping the emulator paused.
+  //
+  // cpc_run(), here and wherever the user's gesture means "run the machine"
+  // (Resume, the DevTools Run, a dialog closing): a bare cpc_resume() does
+  // nothing while another actor holds a pause lease, and the gesture was
+  // lost with the machine left paused (beads-jlbg).
   if (!imgui_state.show_options && !imgui_state.show_quit_confirm) {
-    cpc_resume();
+    cpc_run();
   }
 }
 
@@ -1116,29 +1192,6 @@ void imgui_close_menu() {
 // Main Menu Bar
 // ─────────────────────────────────────────────────
 
-// Live toggle state for a toggle-kind action (drives menu checkmarks across the
-// ImGui menus and the native macOS menu).  This is the GUI-side half of the
-// action registry — menu_actions.cpp holds the labels, the binding map holds
-// the shortcuts, and this reads the live emulator/UI state.
-bool koncpc_action_is_active(KONCPC_KEYS action) {
-  switch (action) {
-    case KONCPC_FPS:
-      return CPC.scr_fps != 0;
-    case KONCPC_SPEED:
-      return CPC.limit_speed != 0;
-    case KONCPC_JOY:
-      return CPC.joystick_emulation != JoystickEmulation::None;
-    case KONCPC_PHAZER:
-      return static_cast<bool>(CPC.phazer_emulation);
-    case KONCPC_DEVTOOLS:
-      return imgui_state.show_devtools;
-    case KONCPC_DEBUG:
-      return log_verbose;
-    default:
-      return false;
-  }
-}
-
 // Render one ImGui menu item for an action, pulling its canonical label,
 // derived shortcut hint and live checkmark from the single source of truth, and
 // routing the click through the one koncpc_menu_action() sink.  Every
@@ -1148,23 +1201,33 @@ namespace {
 // `defer` returns the click without dispatching, so a caller can interpose a
 // confirmation while label, shortcut and placement still come from the
 // registry. Everything else keeps the fire-and-forget behaviour.
+// Whether a menu made only of these actions offers any of them: the shared
+// availability list (connect_mode.h), so a --connect frontend opens the menus
+// that hold something it can do.
+bool any_action_available(std::initializer_list<KONCPC_KEYS> actions) {
+  for (KONCPC_KEYS const action : actions) {
+    if (koncpc_action_available(action)) return true;
+  }
+  return false;
+}
+
 bool RenderMenuItem(KONCPC_KEYS action, bool enabled = true,
                     bool defer = false) {
   const MenuAction* meta = koncpc_find_action(action);
   if (meta == nullptr) return false;
   std::string const sc = koncpc_action_shortcut(action);
   const char* shortcut = sc.empty() ? nullptr : sc.c_str();
-  bool const clicked =
-      ImGui::MenuItem(meta->title, shortcut,
-                      meta->toggle && koncpc_action_is_active(action), enabled);
+  bool const clicked = ImGui::MenuItem(
+      meta->title, shortcut, meta->toggle && koncpc_action_is_active(action),
+      enabled && koncpc_action_available(action));
   if (clicked && !defer) koncpc_menu_action(action);
   return clicked;
 }
 }  // namespace
 
-// Shared debugger step actions, so the DevTools toolbar buttons and the
-// keyboard shortcuts invoke identical behavior (beads-fa5).
-namespace {
+// Shared debugger step actions, so the DevTools toolbar buttons, the
+// Disassembly window's menu bar and the keyboard shortcuts invoke identical
+// behavior (beads-fa5, beads-4i4).
 void dbg_step_in() {
   if (subcycle_bridge_active()) {
     cpc_pause();
@@ -1174,7 +1237,17 @@ void dbg_step_in() {
   z80.step_in = 1;
   cpc_resume();
 }
-}  // namespace
+
+bool dbg_machine_stopped() { return cpc_announced_stopped(); }
+
+void dbg_run_pause_toggle() {
+  if (dbg_machine_stopped()) {
+    cpc_run();
+  } else {
+    cpc_pause();
+  }
+}
+
 namespace {
 // Which GUI command asked for a bounded walk. Defined here rather than with
 // the worker below because a scoped enum's enumerators are unusable until the
@@ -1185,6 +1258,7 @@ enum class StepWalkAction : std::uint8_t { StepOut, StepOver, RunToHere };
 void dispatch_run_to(StepWalkAction action, word target);
 void dispatch_step_walk(StepWalkAction action,
                         std::function<Z80StepOutResult()> walk);
+}  // namespace
 
 void dbg_step_over() {
   if (!subcycle_bridge_active()) {
@@ -1197,11 +1271,13 @@ void dbg_step_over() {
   word pc = 0;
   Z80StepClass cls;
   {
-    CpcPauseLease const lease;
+    CpcPauseLease lease;
+    if (!imgui_lease_ready(lease)) return;
     pc = z80.PC.w.l;
     cls = z80_classify_at(pc);
     if (!cls.is_call && !cls.is_rst) {
       z80_step_instruction();
+      lease.release_stopped();
       return;
     }
     if (cls.is_rst) {
@@ -1211,6 +1287,9 @@ void dbg_step_over() {
       // into the vector; the walk below finishes the frame it opened.
       z80_step_instruction();
     }
+    // A step is a stop somebody asked for. The walk below runs the machine
+    // under its own control.
+    lease.release_stopped();
   }
   if (cls.is_rst) {
     dispatch_step_walk(StepWalkAction::StepOver,
@@ -1223,7 +1302,6 @@ void dbg_step_over() {
   // still armed.
   dispatch_run_to(StepWalkAction::StepOver, static_cast<word>(pc + cls.length));
 }
-}  // namespace
 // The bounded step walks (z80_step_out_finish, z80_run_until_ephemeral) block
 // on 1ms-polled cpc_resume()/cpc_pause_if_epoch() loops for up to their
 // deadline -- exactly what the IPC handlers do from the server thread. Running
@@ -1261,13 +1339,15 @@ void dispatch_step_walk(StepWalkAction action,
   if (g_step_walk_running.exchange(true, std::memory_order_acq_rel)) {
     return;  // a walk is already in flight; ignore the repeated click/shortcut
   }
-  // Pause, then wait for the Z80 thread to go idle WITH A BOUND. A plain
-  // CpcPauseLease waits forever, and this runs on the render thread -- an
-  // unbounded wait here would freeze the GUI, which is the exact failure this
-  // worker exists to prevent.
+  // Pause, then wait for the Z80 thread to go idle with a SHORT bound. A
+  // plain CpcPauseLease waits up to kCpcIdleTimeoutMs, and this runs on the
+  // render thread -- a long wait here would freeze the GUI, which is the
+  // exact failure this worker exists to prevent.
   {
-    CpcPauseLease const lease(CpcPauseLeaseMode::PauseOnly);
-    if (!cpc_wait_until_idle(kStepWalkIdleWaitMs)) {
+    CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly);
+    bool const idle = cpc_wait_until_idle(kStepWalkIdleWaitMs);
+    lease.release_stopped();  // stopped either way, as before
+    if (!idle) {
       g_step_walk_running.store(false, std::memory_order_release);
       set_osd_message("Z80 thread is not responding", 3000);
       return;
@@ -1319,6 +1399,8 @@ void dispatch_run_to(StepWalkAction action, word target) {
         return Z80StepOutResult::Timeout;
       case Z80RunUntilResult::Stalled:
         return Z80StepOutResult::Stalled;
+      case Z80RunUntilResult::Aborted:  // no predicate passed: unreachable
+        return Z80StepOutResult::Stalled;
     }
     return Z80StepOutResult::Timeout;
   });
@@ -1336,7 +1418,6 @@ void dbg_run_to_address(word target) {
   dispatch_run_to(StepWalkAction::RunToHere, target);
 }
 
-namespace {
 void dbg_step_out() {
   if (!subcycle_bridge_active()) {
     // No sub-cycle machine (the legacy interpreter is gone, so this is only
@@ -1347,7 +1428,34 @@ void dbg_step_out() {
   dispatch_step_walk(StepWalkAction::StepOut,
                      []() { return z80_step_out_finish(5000); });
 }
-}  // namespace
+
+// Report how the last walk ended, once. Called by every surface that draws
+// the step group, so a walk started from the Disassembly window still gets
+// its toast when the DevTools toolbar is not on screen.
+void dbg_step_walk_poll_outcome() {
+  if (g_step_walk_running.load(std::memory_order_acquire)) return;
+  int const outcome = g_step_walk_outcome.exchange(kStepWalkNoOutcome,
+                                                   std::memory_order_acq_rel);
+  if (outcome == kStepWalkNoOutcome) return;
+  // Name the command the user actually invoked: Step Over on an RST runs the
+  // same walk, and reporting that as "Step Out" is simply wrong.
+  char const* what = "Step Out";
+  switch (g_step_walk_action.load(std::memory_order_acquire)) {
+    case StepWalkAction::StepOver:
+      what = "Step Over";
+      break;
+    case StepWalkAction::RunToHere:
+      what = "Run to here";
+      break;
+    case StepWalkAction::StepOut:
+      break;
+  }
+  if (outcome == static_cast<int>(Z80StepOutResult::Timeout)) {
+    set_osd_message(std::string(what) + " timed out", 3000);
+  } else if (outcome == static_cast<int>(Z80StepOutResult::Stalled)) {
+    set_osd_message(std::string(what) + ": this never returns", 3000);
+  }
+}
 
 // Apply a window-scale choice (0 = Fit window, 1..4 = 1x/1.5x/2x/3x): set
 // CPC.scr_scale and resize the SDL window to match.  Shared by the Settings
@@ -1512,7 +1620,7 @@ extern "C" void koncpc_request_file_dialog(int action) {
       break;
     }
     case FileDialogAction::LoadCartridge: {
-      static const SDL_DialogFileFilter f[] = {{"Cartridges", "cpr;zip"}};
+      static const SDL_DialogFileFilter f[] = {{"Cartridges", "cpr;xpr;zip"}};
       SDL_ShowOpenFileDialog(file_dialog_callback, ud, mainSDLWindow, f, 1,
                              CPC.current_cart_path.c_str(), false);
       break;
@@ -1563,6 +1671,11 @@ extern "C" void koncpc_set_scale(int idx) { apply_scr_scale(idx); }
 extern "C" int koncpc_current_scale() { return CPC.scr_scale; }
 
 extern "C" void koncpc_set_renderer(int plugin_idx) {
+  // An out-of-range index must not become scr_style (it is unsigned): a
+  // huge wrapped value would index nowhere and crash the plugin flip.
+  if (plugin_idx < 0 ||
+      plugin_idx >= static_cast<int>(video_plugin_list.size()))
+    return;
   CPC.scr_style = plugin_idx;
   imgui_state.video_reinit_pending = true;
 }
@@ -1598,12 +1711,16 @@ namespace {
 // draws the same entries inside a popup opened from the side column.
 void imgui_menu_contents() {
 
+  // A --connect frontend builds no machine: the menus that act on one are
+  // off until the slices that send them to the core (beads-3sp.4 to .6).
+  bool const local = !koncpc_connect_mode();
+
   // ── konCePCja ──
   if (ImGui::BeginMenu("konCePCja")) {
     if (ImGui::MenuItem("About konCePCja")) {
       koncpc_show_about_dialog();
     }
-    if (ImGui::MenuItem("Settings...")) {
+    if (ImGui::MenuItem("Settings...", nullptr, false, local)) {
       koncpc_open_settings_tab(static_cast<int>(OptionsTab::General));
     }
     ImGui::Separator();
@@ -1614,7 +1731,7 @@ void imgui_menu_contents() {
   // ── Machine ── deep-links straight to a Settings tab + Reset.  Each item
   // opens the Options window and asks it to select that tab for one frame.
   // The tab list is single-sourced via koncpc_settings_tab_items().
-  if (ImGui::BeginMenu("Machine")) {
+  if (ImGui::BeginMenu("Machine", local)) {
     for (const SettingsTabItem& it : koncpc_settings_tab_items()) {
       if (it.separator_before) ImGui::Separator();
       if (ImGui::MenuItem(it.label)) {
@@ -1715,14 +1832,15 @@ void imgui_menu_contents() {
   }
 
   // ── Edit ──
-  if (ImGui::BeginMenu("Edit")) {
+  if (ImGui::BeginMenu("Edit", any_action_available({KONCPC_PASTE}))) {
     RenderMenuItem(KONCPC_PASTE);
     ImGui::EndMenu();
   }
 
   // ── Media ── (loaders/savers single-sourced via koncpc_request_file_dialog)
-  if (ImGui::BeginMenu("Media")) {
-    if (ImGui::MenuItem("Load Disk A...")) {
+  if (ImGui::BeginMenu("Media", local)) {
+    if (ImGui::MenuItem("Load Disk A...",
+                        host_chord_label(HostChord::OpenDisk).c_str())) {
       koncpc_request_file_dialog(static_cast<int>(FileDialogAction::LoadDiskA));
     }
     if (ImGui::MenuItem("Load Disk B...")) {
@@ -1786,7 +1904,8 @@ void imgui_menu_contents() {
       koncpc_request_file_dialog(
           static_cast<int>(FileDialogAction::LoadSnapshot));
     }
-    if (ImGui::MenuItem("Save Snapshot...")) {
+    if (ImGui::MenuItem("Save Snapshot...",
+                        host_chord_label(HostChord::SaveSnapshot).c_str())) {
       koncpc_request_file_dialog(
           static_cast<int>(FileDialogAction::SaveSnapshot));
     }
@@ -1821,9 +1940,8 @@ void imgui_menu_contents() {
             }
           };
       render_mru_section("Disks", CPC.mru_disks, [](const std::string& p) {
-        CPC.driveA.file = p;
         auto f = std::filesystem::path(p).filename().string();
-        if (file_load(CPC.driveA) == 0) {
+        if (disc_insert(CPC.driveA, p) == 0) {
           imgui_toast_success("Drive A: " + f);
           mru_push(CPC.mru_disks, p);
         } else {
@@ -1831,9 +1949,8 @@ void imgui_menu_contents() {
         }
       });
       render_mru_section("Tapes", CPC.mru_tapes, [](const std::string& p) {
-        CPC.tape.file = p;
         auto f = std::filesystem::path(p).filename().string();
-        if (file_load(CPC.tape) == 0) {
+        if (tape_deck_insert(CPC.tape, p) == 0) {
           imgui_toast_success("Tape: " + f);
           tape_scan_blocks();
           mru_push(CPC.mru_tapes, p);
@@ -1852,11 +1969,9 @@ void imgui_menu_contents() {
         }
       });
       render_mru_section("Cartridges", CPC.mru_carts, [](const std::string& p) {
-        CPC.cartridge.file = p;
         auto f = std::filesystem::path(p).filename().string();
-        if (file_load(CPC.cartridge) == 0) {
+        if (cpc_cartridge_insert(p) == 0) {
           imgui_toast_success("Cartridge: " + f);
-          emulator_reset();
           mru_push(CPC.mru_carts, p);
         } else {
           imgui_toast_error("Failed: " + f);
@@ -1911,7 +2026,7 @@ void imgui_menu_contents() {
 
     // Scale ▸ — window scale factor (mirrors Settings ▸ Video ▸ Scale, same
     // apply path via the bridge).  Checkmark on the current factor.
-    if (ImGui::BeginMenu("Scale")) {
+    if (ImGui::BeginMenu("Scale", local)) {
       const auto& labels = koncpc_scale_labels();
       for (int i = 0; i < static_cast<int>(labels.size()); i++) {
         if (ImGui::MenuItem(labels[i], nullptr, koncpc_current_scale() == i)) {
@@ -1923,7 +2038,7 @@ void imgui_menu_contents() {
 
     // Renderer ▸ — video plugin (mirrors Settings ▸ Video ▸ Video Plugin),
     // grouped GPU/CPU via the bridge so the two stay in sync.
-    if (ImGui::BeginMenu("Renderer")) {
+    if (ImGui::BeginMenu("Renderer", local)) {
       const char* prev_group = nullptr;
       for (int i = 0; i < koncpc_renderer_count(); i++) {
         if (koncpc_renderer_hidden(i)) continue;
@@ -1947,18 +2062,23 @@ void imgui_menu_contents() {
   }
 
   // ── Input ──
-  if (ImGui::BeginMenu("Input")) {
+  if (ImGui::BeginMenu("Input",
+                       any_action_available({KONCPC_JOY, KONCPC_PHAZER}))) {
     RenderMenuItem(KONCPC_JOY);
     RenderMenuItem(KONCPC_PHAZER);
     ImGui::EndMenu();
   }
 
-  // ── Tools ──
-  if (ImGui::BeginMenu("Tools")) {
+  // ── Tools ── open when any of its actions is (the shared list,
+  // koncpc_action_available()): in --connect, DevTools and Diagnostics.
+  if (ImGui::BeginMenu("Tools",
+                       local || koncpc_action_available(KONCPC_DEVTOOLS))) {
     RenderMenuItem(KONCPC_DEVTOOLS);
     // beads-qnf: surface the Cmd+K command palette (previously only mentioned
     // in the About box) as a discoverable menu entry.
-    if (ImGui::MenuItem("Command Palette", "Cmd+K")) {
+    if (ImGui::MenuItem("Command Palette",
+                        host_chord_label(HostChord::CommandPalette).c_str(),
+                        false, local)) {
       koncpc_open_command_palette();
     }
     RenderMenuItem(KONCPC_MF2STOP);
@@ -1984,7 +2104,8 @@ void imgui_menu_contents() {
   // ── Window ── single-sourced via koncpc_window_menu_items().  The section
   // labels under each separator are added here for the in-window bar's denser
   // layout (the native bar shows the separators alone).
-  if (ImGui::BeginMenu("Window")) {
+  if (ImGui::BeginMenu("Window",
+                       local || koncpc_debug_window_available("registers"))) {
     static const char* const kSectionLabel[] = {"Debug Windows", "Hardware",
                                                 "Analysis", "Recording"};
     // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -2009,7 +2130,8 @@ void imgui_menu_contents() {
         shortcut = "Shift+F1";
       else if (strcmp(it.key, "$vjoy") == 0)
         shortcut = "Shift+F6";
-      if (ImGui::MenuItem(it.label, shortcut, koncpc_window_is_open(it.key))) {
+      if (ImGui::MenuItem(it.label, shortcut, koncpc_window_is_open(it.key),
+                          koncpc_debug_window_available(it.key))) {
         koncpc_window_toggle(it.key);
       }
     }
@@ -2269,10 +2391,16 @@ void imgui_render_topbar() {
         s_topbar_height_dirty = true;
       }
     }
-    // Label reflects live pause state (atomic flag — CPC.paused is written by
-    // the Z80 thread). When paused, the button resumes; when running, it opens
-    // the F1 menu and pauses, exactly as before.
-    const bool is_paused = g_emu_paused.load(std::memory_order_relaxed);
+    // Label reflects the announced run state (dbg_machine_stopped(), not
+    // g_emu_paused: another actor's lease sets that on a running machine).
+    // When paused, the button resumes; when running, it opens the F1 menu and
+    // pauses, exactly as before.
+    // A --connect frontend shows the core's announced state, and pauses or
+    // runs the core; only its controller may (decision D-H).
+    bool const remote = koncpc_connect_mode();
+    remote::Status const link =
+        remote ? koncpc_connect_status() : remote::Status();
+    const bool is_paused = remote ? link.paused : dbg_machine_stopped();
     // beads-uvo: reserve the gold/amber accent for the PAUSED state. While
     // running, the Pause button gets a flat neutral fill so the gold only
     // means "something is halted"; when paused, the Resume button keeps the
@@ -2284,14 +2412,20 @@ void imgui_render_topbar() {
       ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                             ImVec4(0.34f, 0.34f, 0.38f, 1.0f));
     }
-    if (ImGui::Button(is_paused ? "Resume (Esc)" : "Pause (F1)")) {
-      if (is_paused) {
-        cpc_resume();
+    ImGui::BeginDisabled(remote && !link.is_controller());
+    const char* run_label = is_paused ? "Resume (Esc)" : "Pause (F1)";
+    if (remote && is_paused) run_label = "Run (F1)";
+    if (ImGui::Button(run_label)) {
+      if (remote) {
+        koncpc_connect_post(remote::Command::kTogglePause);
+      } else if (is_paused) {
+        cpc_run();
         imgui_state.show_menu = false;
       } else {
         imgui_open_menu();
       }
     }
+    ImGui::EndDisabled();
     if (!is_paused) ImGui::PopStyleColor(3);
     // (Tape waveform moved to bottom status bar)
 
@@ -2300,8 +2434,8 @@ void imgui_render_topbar() {
     // legibility. Done here at the display site because the producer lives in
     // another translation unit.
     std::string fps_display;
-    if (!imgui_state.topbar_fps.empty()) {
-      const std::string& raw = imgui_state.topbar_fps;
+    if (!g_host_status.fps_text.empty()) {
+      const std::string& raw = g_host_status.fps_text;
       size_t const fpos = raw.find("FPS");
       if (fpos != std::string::npos) {
         // Left part = digits before "FPS"; right part = remainder after "FPS".
@@ -2346,10 +2480,23 @@ void imgui_render_topbar() {
       } else if (!fps_display.empty()) {
         right_w = ImGui::CalcTextSize(fps_display.c_str()).x + 16.0f;
       }
-      float const btn_w = ImGui::CalcTextSize("Layout").x +
-                          (ImGui::GetStyle().FramePadding.x * 2.0f);
-      ImGui::SameLine(ImGui::GetWindowWidth() - right_w - btn_w - 12.0f);
+      float const pad = ImGui::GetStyle().FramePadding.x * 2.0f;
+      float const gap = ImGui::GetStyle().ItemSpacing.x;
+      float const layout_w = ImGui::CalcTextSize("Layout").x + pad;
+      float const shot_w = ImGui::CalcTextSize("Screenshot").x + pad;
+      float const full_w = ImGui::CalcTextSize("Fullscreen").x + pad;
+      // Right-aligned, but never left of where the row already is: on a
+      // narrow window the cluster would otherwise draw over Pause.
+      float const cluster_x = ImGui::GetWindowWidth() - right_w - layout_w -
+                              gap - shot_w - gap - full_w - 12.0f;
+      ImGui::SameLine(std::max(cluster_x, ImGui::GetCursorPosX() + gap));
 
+      // Two frequent one-click actions with no fast path before (beads-flt):
+      // the same deferred toggle the View menu posts, and the same screenshot.
+      if (ImGui::Button("Fullscreen")) koncpc_menu_action(KONCPC_FULLSCRN);
+      ImGui::SameLine();
+      if (ImGui::Button("Screenshot")) koncpc_menu_action(KONCPC_SCRNSHOT);
+      ImGui::SameLine();
       if (!video_wide_layout() && ImGui::Button("Layout")) {
         imgui_state.show_layout_dropdown = !imgui_state.show_layout_dropdown;
       }
@@ -2463,6 +2610,71 @@ void draw_status_led(ImDrawList* dl, ImVec2 p0, ImVec2 p1, bool active, int r,
 // ─────────────────────────────────────────────────
 
 namespace {
+// The --connect status bar: which core, the link, the role, and "Take
+// control" while another client holds it (decision D-H).
+void render_connect_status() {
+  remote::Status const st = koncpc_connect_status();
+  ImGui::AlignTextToFramePadding();
+  ImU32 const color = st.link == remote::Link::kConnected
+                          ? IM_COL32(0x00, 0xFF, 0x80, 0xFF)
+                          : IM_COL32(0xFF, 0xB0, 0x40, 0xFF);
+  ImGui::PushStyleColor(ImGuiCol_Text, color);
+  ImGui::Text("CORE  port %d", st.port);
+  ImGui::PopStyleColor();
+  ImGui::SameLine();
+  if (st.link == remote::Link::kConnected) {
+    ImGui::Text("pid %u  %s  %s%s", st.core_pid,
+                st.is_controller() ? "controller" : "observer",
+                st.paused ? "paused" : "running",
+                st.interval > 1 ? "  every 2nd frame" : "");
+    if (!st.is_controller()) {
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Take control")) {
+        koncpc_connect_post(remote::Command::kTakeControl);
+      }
+    }
+  } else {
+    ImGui::TextUnformatted(remote::link_name(st.link));
+  }
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextDisabled("%s", st.why.empty() ? "Input, media and DevTools "
+                                             "reach a core in later releases"
+                                           : st.why.c_str());
+}
+
+// Over the picture while the core is not connected: the window stays, says
+// so, and the session tries the same port again (decision D-G).
+void render_connect_overlay() {
+  remote::Status const st = koncpc_connect_status();
+  if (st.link == remote::Link::kConnected) return;
+  char line[160];
+  if (st.link == remote::Link::kConnecting && st.failures == 0) {
+    std::snprintf(line, sizeof(line), "Connecting to the core on port %d...",
+                  st.port);
+  } else {
+    std::snprintf(line, sizeof(line),
+                  "Disconnected from the core on port %d: retrying (%d)",
+                  st.port, st.failures);
+  }
+  ImGuiViewport const* vp = ImGui::GetMainViewport();
+  ImDrawList* dl = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+  ImVec2 const a = ImGui::CalcTextSize(line);
+  ImVec2 const b = ImGui::CalcTextSize(st.why.c_str());
+  float const pad = ui_dpi_px(12.0f);
+  float const w = std::max(a.x, b.x) + (pad * 2.0f);
+  float const h = a.y + b.y + (pad * 2.0f) + ui_dpi_px(4.0f);
+  ImVec2 const p0(vp->Pos.x + ((vp->Size.x - w) * 0.5f),
+                  vp->Pos.y + ((vp->Size.y - h) * 0.5f));
+  dl->AddRectFilled(p0, ImVec2(p0.x + w, p0.y + h),
+                    IM_COL32(0x10, 0x10, 0x14, 0xE0), 6.0f);
+  dl->AddRect(p0, ImVec2(p0.x + w, p0.y + h), IM_COL32(0xFF, 0xB0, 0x40, 0xC0),
+              6.0f);
+  dl->AddText(ImVec2(p0.x + pad, p0.y + pad), IM_COL32(0xFF, 0xD0, 0x80, 0xFF),
+              line);
+  dl->AddText(ImVec2(p0.x + pad, p0.y + pad + a.y + ui_dpi_px(4.0f)),
+              IM_COL32(0xC0, 0xC0, 0xC0, 0xFF), st.why.c_str());
+}
+
 void imgui_render_statusbar() {
   // These are hand-tuned pixel sizes, so they must follow the DPI scale.
   // Without this the font grows at high DPI while the bar stays 22px and
@@ -2511,6 +2723,16 @@ void imgui_render_statusbar() {
     if (h != s_statusbar_h) {
       s_statusbar_h = h;
       s_bottombar_height_dirty = true;
+    }
+
+    // A --connect frontend has no tape or drives of its own: its status bar
+    // is its link to the core.
+    if (koncpc_connect_mode()) {
+      render_connect_status();
+      ImGui::End();
+      ImGui::PopStyleColor();
+      ImGui::PopStyleVar(4);
+      return;
     }
 
     // ── TAPE section ──
@@ -2573,20 +2795,20 @@ void imgui_render_statusbar() {
         ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                               ImVec4(0.15f, 0.15f, 0.15f, 1.0f));
 
-        bool const at_start =
-            !tape_loaded || imgui_state.tape_current_block <= 0;
-        bool const at_end =
-            !tape_loaded || imgui_state.tape_block_offsets.empty();
+        bool const at_start = !tape_loaded || g_host_tape.current_block <= 0;
+        bool const at_end = !tape_loaded || g_host_tape.block_offsets.empty();
         bool const is_playing = tape_loaded && CPC.tape_play_button;
 
         // |◀ Prev block
         ImGui::BeginDisabled(at_start);
-        if (ImGui::SmallButton((std::string(ui_glyph(9664, "\xe2\x97\x80", "|<")) + "##sb_prev").c_str())) {  // ◀
-          int const prev = imgui_state.tape_current_block - 1;
+        if (ImGui::SmallButton(
+                (std::string(ui_glyph(9664, "\xe2\x97\x80", "|<")) + "##sb_prev")
+                    .c_str())) {  // ◀
+          int const prev = g_host_tape.current_block - 1;
           if (prev >= 0 &&
-              prev < static_cast<int>(imgui_state.tape_block_offsets.size())) {
+              prev < static_cast<int>(g_host_tape.block_offsets.size())) {
             CPC.tape_play_button = 0;
-            imgui_state.tape_current_block = prev;
+            g_host_tape.current_block = prev;
             // engine=1: the sub-cycle deck is a separate device — request the
             // same block seek by ordinal (applied on the Z80 thread at the
             // frame boundary; the deck walks its own cdt to that block).
@@ -2638,13 +2860,15 @@ void imgui_render_statusbar() {
         // ▷| Next block
         ImGui::BeginDisabled(
             at_end ||
-            imgui_state.tape_current_block >=
-                static_cast<int>(imgui_state.tape_block_offsets.size()) - 1);
-        if (ImGui::SmallButton((std::string(ui_glyph(9654, "\xe2\x96\xb6", ">|")) + "##sb_next").c_str())) {  // ▶
-          int const next = imgui_state.tape_current_block + 1;
-          if (next < static_cast<int>(imgui_state.tape_block_offsets.size())) {
+            g_host_tape.current_block >=
+                static_cast<int>(g_host_tape.block_offsets.size()) - 1);
+        if (ImGui::SmallButton(
+                (std::string(ui_glyph(9654, "\xe2\x96\xb6", ">|")) + "##sb_next")
+                    .c_str())) {  // ▶
+          int const next = g_host_tape.current_block + 1;
+          if (next < static_cast<int>(g_host_tape.block_offsets.size())) {
             CPC.tape_play_button = 0;
-            imgui_state.tape_current_block = next;
+            g_host_tape.current_block = next;
             // engine=1: mirror the seek onto the sub-cycle deck by ordinal (see
             // Prev).
             subcycle_bridge_request_tape_seek(static_cast<uint32_t>(next));
@@ -2657,8 +2881,8 @@ void imgui_render_statusbar() {
           float const pad = (rmax.y - rmin.y) * 0.15f;
           bool const dis =
               at_end ||
-              imgui_state.tape_current_block >=
-                  static_cast<int>(imgui_state.tape_block_offsets.size()) - 1;
+              g_host_tape.current_block >=
+                  static_cast<int>(g_host_tape.block_offsets.size()) - 1;
           ImU32 const barCol = dis ? IM_COL32(0x50, 0x50, 0x50, 0xFF)
                                    : IM_COL32(0xFF, 0xFF, 0xFF, 0xFF);
           ImGui::GetWindowDrawList()->AddLine(
@@ -2679,12 +2903,12 @@ void imgui_render_statusbar() {
       }
 
       // ── Block counter ──
-      if (tape_loaded && !imgui_state.tape_block_offsets.empty()) {
+      if (tape_loaded && !g_host_tape.block_offsets.empty()) {
         ImGui::SameLine(0, ui_dpi_px(4));
         char blockStr[32];
         snprintf(blockStr, sizeof(blockStr), "%d/%d",
-                 imgui_state.tape_current_block + 1,
-                 static_cast<int>(imgui_state.tape_block_offsets.size()));
+                 g_host_tape.current_block + 1,
+                 static_cast<int>(g_host_tape.block_offsets.size()));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.45f, 0.45f, 1.0f));
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(blockStr);
@@ -2695,9 +2919,7 @@ void imgui_render_statusbar() {
       {
         // Reset state when tape is ejected
         if (!tape_loaded) {
-          imgui_state.tape_decoded_head = 0;
-          memset(imgui_state.tape_decoded_buf, 0,
-                 sizeof(imgui_state.tape_decoded_buf));
+          host_tape_clear_decoded();
         }
 
         ImGui::SameLine(0, ui_dpi_px(4));
@@ -2719,24 +2941,24 @@ void imgui_render_statusbar() {
                                  : IM_COL32(0x00, 0x30, 0x18, 0x60));
 
         ImU32 const wave_color = tape_playing ? color_active : color_dim;
-        constexpr int N = ImGuiUIState::TAPE_WAVE_SAMPLES;
+        constexpr int N = HostTapeView::kWaveSamples;
         float const stepX = waveW / static_cast<float>(N - 1);
         int const mode = imgui_state.tape_wave_mode;
 
         float yBot = p1.y - 2.0f;
         float yTop = p0.y + 2.0f;
         auto yForSample = [&](byte val) -> float { return val ? yTop : yBot; };
-        int const oldest = imgui_state.tape_wave_head;
+        int const oldest = g_host_tape.wave_head;
 
         if (mode == 0) {
           ImVec2 points[(N * 2) + 2];
           int nPoints = 0;
-          float prevY = yForSample(imgui_state.tape_wave_buf[oldest]);
+          float prevY = yForSample(g_host_tape.wave_buf[oldest]);
           points[nPoints++] = ImVec2(p0.x, prevY);
           for (int i = 1; i < N; i++) {
             int const idx = (oldest + i) % N;
             float const curX = p0.x + (i * stepX);
-            float const curY = yForSample(imgui_state.tape_wave_buf[idx]);
+            float const curY = yForSample(g_host_tape.wave_buf[idx]);
             if (curY != prevY) {
               points[nPoints++] = ImVec2(curX, prevY);
               points[nPoints++] = ImVec2(curX, curY);
@@ -2746,8 +2968,8 @@ void imgui_render_statusbar() {
           points[nPoints++] = ImVec2(p1.x, prevY);
           dl->AddPolyline(points, nPoints, wave_color, 0, 1.0f);
         } else {
-          int const dN = ImGuiUIState::TAPE_DECODED_SAMPLES;
-          int const dHead = imgui_state.tape_decoded_head;
+          int const dN = HostTapeView::kDecodedSamples;
+          int const dHead = g_host_tape.decoded_head;
           int visCount = static_cast<int>(waveW);
           visCount = std::min(visCount, dN);
           int const startIdx = (dHead - visCount + dN) % dN;
@@ -2759,8 +2981,7 @@ void imgui_render_statusbar() {
           for (int i = 0; i < visCount; i++) {
             int const idx = (startIdx + i) % dN;
             float const x = p0.x + (waveW - visCount) + i;
-            ImU32 const c =
-                imgui_state.tape_decoded_buf[idx] ? col_one : col_zero;
+            ImU32 const c = g_host_tape.decoded_buf[idx] ? col_one : col_zero;
             dl->AddRectFilled(ImVec2(x, p0.y), ImVec2(x + 1.0f, p1.y), c);
           }
         }
@@ -2803,7 +3024,7 @@ void imgui_render_statusbar() {
       float const frameH = ImGui::GetFrameHeight();
       for (int drv = 0; drv < 2; drv++) {
         bool const active =
-            drv == 0 ? imgui_state.drive_a_led : imgui_state.drive_b_led;
+            drv == 0 ? g_host_status.drive_a_led : g_host_status.drive_b_led;
         t_drive const& drive = drv == 0 ? driveA : driveB;
         auto& driveFile = drv == 0 ? CPC.driveA.file : CPC.driveB.file;
         const char* driveLabel = drv == 0 ? "A:" : "B:";
@@ -2978,8 +3199,9 @@ void imgui_render_statusbar() {
       ImGui::SetItemDefaultFocus();
       ImGui::SameLine();
       if (ImGui::Button("Restart", ImVec2(ui_dpi_px(90), ui_dpi_px(0)))) {
-        if (koncpc_rebuild_machine() != 0) {
-          imgui_toast_error("Could not restart the CPC for the new SD folder");
+        if (int const rc = koncpc_rebuild_machine(); rc != 0) {
+          imgui_toast_error(rebuild_failure_text(
+              rc, "Could not restart the CPC for the new SD folder"));
         }
         ImGui::CloseCurrentPopup();
       }
@@ -3059,14 +3281,17 @@ void imgui_render_statusbar() {
             popup_eject_drive == 0 ? CPC.driveA.file : CPC.driveB.file;
         {
           CpcPauseLease lease;  // idle so the flush below is synchronous
-          dsk_eject(&drive);
-          // dsk_eject only queues the FDC unmount; apply it now, while
-          // driveFile still names the outgoing disc, so any dirty sectors
-          // are flushed back to it before we clear the path below (see
-          // flush_dirty_media_unit — clearing first makes the flush a
-          // silent no-op and drops unsaved writes).
-          subcycle_bridge_apply_pending_media();
-          driveFile.clear();
+          if (imgui_lease_ready(lease)) {
+            dsk_eject(&drive);
+            // dsk_eject only queues the FDC unmount; apply it now, while
+            // driveFile still names the outgoing disc, so any dirty sectors
+            // are flushed back to it before we clear the path below (see
+            // flush_dirty_media_unit — clearing first makes the flush a
+            // silent no-op and drops unsaved writes).
+            subcycle_bridge_apply_pending_media();
+            driveFile.clear();
+            lease.restore_run_state();
+          }
         }
         popup_eject_drive = -1;
         ImGui::CloseCurrentPopup();
@@ -3091,8 +3316,8 @@ void imgui_render_statusbar() {
       if (ImGui::Button("Eject", ImVec2(ui_dpi_px(80), ui_dpi_px(0)))) {
         tape_eject();
         CPC.tape.file.clear();
-        imgui_state.tape_block_offsets.clear();
-        imgui_state.tape_current_block = 0;
+        g_host_tape.block_offsets.clear();
+        g_host_tape.current_block = 0;
         imgui_state.eject_confirm_tape = false;
         ImGui::CloseCurrentPopup();
       }
@@ -3128,22 +3353,24 @@ std::string state_slots_dir() {
 }  // namespace
 
 namespace {
-std::string state_slot_path(int i) {
-  return state_slots_dir() + "state" + std::to_string(i) + ".sna";
+std::string state_slot_file(int i, const char* ext) {
+  return (std::filesystem::path(state_slots_dir()) /
+          ("state" + std::to_string(i) + ext))
+      .string();
 }
 }  // namespace
 
 namespace {
-std::string state_slot_png(int i) {
-  return state_slots_dir() + "state" + std::to_string(i) + ".png";
-}
+std::string state_slot_path(int i) { return state_slot_file(i, ".sna"); }
+}  // namespace
+
+namespace {
+std::string state_slot_png(int i) { return state_slot_file(i, ".png"); }
 }  // namespace
 
 // Raw RGBA thumbnail (".kthm") captured at save time for the pause-screen grid.
 namespace {
-std::string state_slot_thumb(int i) {
-  return state_slots_dir() + "state" + std::to_string(i) + ".kthm";
-}
+std::string state_slot_thumb(int i) { return state_slot_file(i, ".kthm"); }
 }  // namespace
 
 // Per-slot thumbnail texture cache (slots 1..8 -> index 1..8; index 0 unused).
@@ -3239,7 +3466,33 @@ void load_state_slot(int i) {
 // Menu
 // ─────────────────────────────────────────────────
 
-namespace {
+// The hub's media row: Eject A / B / Tape, enabled per `media`, raising the
+// same confirmation the Media menu and the status-bar LEDs do; then DevTools,
+// which opens beside the hub (the machine stays paused). External linkage so
+// the headless render test can draw the row on its own.
+void imgui_render_hub_media_row(const HubMediaButtons& media, float width) {
+  float const third = (width - (ImGui::GetStyle().ItemSpacing.x * 2)) / 3.0f;
+  for (int i = 0; i < 3; ++i) {
+    if (i > 0) ImGui::SameLine();
+    ImGui::BeginDisabled(!media.button[i].enabled);
+    if (ImGui::Button(media.button[i].label, ImVec2(third, 0))) {
+      if (i == 2) {
+        imgui_state.eject_confirm_tape = true;
+      } else {
+        imgui_state.eject_confirm_drive = i;
+      }
+    }
+    ImGui::EndDisabled();
+  }
+  std::string const devtools_lbl =
+      "DevTools (" + koncpc_action_shortcut(KONCPC_DEVTOOLS) + ")";
+  if (ImGui::Button(devtools_lbl.c_str(), ImVec2(width, 0))) {
+    koncpc_menu_action(KONCPC_DEVTOOLS);
+  }
+}
+
+// The F1 pause hub — external linkage: imgui_ui.h exposes it for the
+// headless render tests.
 void imgui_render_menu() {
   ImGuiViewport* mvp = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(mvp->GetCenter(), ImGuiCond_Appearing,
@@ -3329,11 +3582,21 @@ void imgui_render_menu() {
       // mutated (out-param/compound-assign/loop/reference)
       std::error_code ec;
       if (dir.empty() || !std::filesystem::is_directory(dir, ec)) dir = ".";
-      std::string const shot = dir + "/screenshot_" + getDateString() + ".png";
+      std::string const shot = (std::filesystem::path(dir) /
+                                ("screenshot_" + getDateString() + ".png"))
+                                   .string();
       video_request_window_screenshot(shot);
       set_osd_message("Screenshot saved");
     }
   }
+  // The hub is where a paused user reaches for the debugger and for the
+  // media they want out (beads-7sh). Ejects raise the same confirmation the
+  // Media menu and the status-bar LEDs do; DevTools opens beside the hub, the
+  // machine stays paused.
+  imgui_render_hub_media_row(
+      hub_media_buttons(flux_save_caps(0).present, flux_save_caps(1).present,
+                        !pbTapeImage.empty()),
+      bw);
 
   // ── Section 2: Status dashboard ─────────────────────────────────────
   ImGui::Separator();
@@ -3528,6 +3791,8 @@ void imgui_render_menu() {
   if (action) imgui_close_menu();
 }
 
+namespace {
+
 // The About box renders every frame, not from inside imgui_render_menu():
 // OpenPopup and BeginPopupModal only run on frames where their host
 // renders, so hosting it in the F1 overlay meant the menubar item did
@@ -3554,11 +3819,12 @@ void imgui_render_about() {
     ImGui::BulletText("%s - Quit", koncpc_action_shortcut(KONCPC_EXIT).c_str());
     ImGui::BulletText("%s - Screenshot",
                       koncpc_action_shortcut(KONCPC_SCRNSHOT).c_str());
-#ifdef __APPLE__
-    ImGui::BulletText("Cmd+K - Command Palette");
-#else
-    ImGui::BulletText("Ctrl+K - Command Palette");
-#endif
+    ImGui::BulletText("%s - Command Palette",
+                      host_chord_label(HostChord::CommandPalette).c_str());
+    ImGui::BulletText("%s - Load Disk A...",
+                      host_chord_label(HostChord::OpenDisk).c_str());
+    ImGui::BulletText("%s - Save Snapshot...",
+                      host_chord_label(HostChord::SaveSnapshot).c_str());
     ImGui::Spacing();
     if (ImGui::Button("OK", ImVec2(ui_dpi_px(120), ui_dpi_px(0)))) {
       ImGui::CloseCurrentPopup();
@@ -3600,6 +3866,10 @@ namespace {
 void imgui_render_options() {
   static bool first_open = true;
   static unsigned char old_crtc_type = 0;
+  // The window's size when Options opened: what Cancel restores when the old
+  // scale was Fit, which has no size of its own to recompute.
+  static int old_win_w = 0;
+  static int old_win_h = 0;
   static bool old_m4_enabled = false;
   // Peripheral enable flags that Options only ever captures-on-open and
   // restores-on-revert (no auto-start or other side logic, unlike M4 above);
@@ -3624,6 +3894,15 @@ void imgui_render_options() {
     }
     imgui_state.old_cpc_settings = CPC;
     old_crtc_type = CRTC.crtc_type;
+    old_win_w = 0;
+    old_win_h = 0;
+    // Fullscreen reports the display size, and Cancel with the old scale at
+    // Fit would park that as the floating window size. Capture nothing then:
+    // the revert skips the resize on a zero.
+    if (mainSDLWindow &&
+        !koncpc_main_window_is_fullscreen().value_or(CPC.scr_window == 0)) {
+      SDL_GetWindowSize(mainSDLWindow, &old_win_w, &old_win_h);
+    }
     old_m4_enabled = g_m4board.enabled;
     capture_toggle_values(kPeripheralToggles, old_peripheral_toggles,
                           kPeripheralToggleCount);
@@ -3642,7 +3921,9 @@ void imgui_render_options() {
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
   bool open = true;
-  if (!ImGui::Begin("Options", &open, ImGuiWindowFlags_NoCollapse)) {
+  // "Settings", as the menus call it — the window was the last place still
+  // titled "Options" after the rename (beads-59j).
+  if (!ImGui::Begin("Settings", &open, ImGuiWindowFlags_NoCollapse)) {
     if (!open) {
       imgui_state.show_options = false;
       first_open = true;
@@ -3801,7 +4082,8 @@ void imgui_render_options() {
           ImGui::TableSetColumnIndex(0);
           ImVec4 const dot_color = loaded ? ImVec4(0.2f, 0.8f, 0.2f, 1.0f)
                                           : ImVec4(0.5f, 0.5f, 0.5f, 0.5f);
-          ImGui::TextColored(dot_color, loaded ? ui_glyph(0x25CF, "\xe2\x97\x8f", "*")
+          ImGui::TextColored(dot_color, "%s",
+                             loaded ? ui_glyph(0x25CF, "\xe2\x97\x8f", "*")
                                     : ui_glyph(0x25CB, "\xe2\x97\x8b", "o"));
 
           // Slot number
@@ -4141,10 +4423,82 @@ void imgui_render_options() {
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
-      bool joy_emu = CPC.joystick_emulation != JoystickEmulation::None;
-      if (ImGui::Checkbox("Joystick Emulation", &joy_emu)) {
-        CPC.joystick_emulation =
-            joy_emu ? JoystickEmulation::Keyboard : JoystickEmulation::None;
+      // Three-way, not a checkbox: "keys drive the joystick" and "the stick
+      // presses keys" are different things (see JoystickEmulation). Mouse
+      // emulation keeps its own toggle below.
+      static constexpr JoystickEmulation kJoyModes[] = {
+          JoystickEmulation::None,
+          JoystickEmulation::Keyboard,
+          JoystickEmulation::JoystickToKeys,
+      };
+      static const char* const kJoyModeNames[] = {
+          "Off",
+          "Keys press joystick",
+          "Stick presses keys",
+      };
+      int joy_mode = 0;
+      for (int i = 0; i < 3; ++i) {
+        if (CPC.joystick_emulation == kJoyModes[i]) joy_mode = i;
+      }
+      if (ImGui::Combo("Joystick Emulation", &joy_mode, kJoyModeNames, 3)) {
+        // Releases what the old mode pressed and rebuilds the host map.
+        set_joystick_emulation_mode(kJoyModes[joy_mode]);
+      }
+      // Which keys the stick presses, for games that never read the joystick
+      // port. Editable here so the config file is not the only way in.
+      if (CPC.joystick_emulation == JoystickEmulation::JoystickToKeys &&
+          ImGui::TreeNode("Stick presses these keys")) {
+        static const char* const kSlotLabels[6] = {
+            "Up", "Down", "Left", "Right", "Fire 1", "Fire 2",
+        };
+        // The key events reach g_joy_key_capture straight from the event
+        // pump; here the slots arm it and the finished binding lands.
+        g_joy_key_capture.mark_shown();
+        if (std::optional<JoyKeyBinding> const b =
+                g_joy_key_capture.take_binding()) {
+          // Base keysym (modifier not folded in) plus the modifiers held
+          // when the key went down: the layout table is keyed by the pair.
+          SDL_Keycode const code =
+              SDL_GetKeyFromScancode(b->scancode, SDL_KMOD_NONE, true);
+          CapriceKey const unmapped = static_cast<CapriceKey>(0xff);
+          CapriceKey const key =
+              CPC.InputMapper != nullptr
+                  ? CPC.InputMapper->CPCkeyFromKeysym(code, b->mods)
+                  : unmapped;
+          if (isCPCKey(key)) {
+            // A pad may hold the slot's old key: let it go first.
+            controller_release_all();
+            CPC.joy_to_keys[b->slot] = static_cast<int>(key);
+          } else if (key != unmapped) {
+            // An emulator command (F-keys and the like), not a CPC key: keep
+            // waiting for a key the CPC has.
+            g_joy_key_capture.arm(b->slot);
+          }
+        }
+        // A click anywhere but on a slot button gives up the capture.
+        bool const clicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+        bool on_slot = false;
+        for (int i = 0; i < 6; ++i) {
+          ImGui::PushID(i);
+          bool const capturing = (g_joy_key_capture.slot() == i);
+          std::string const shown =
+              capturing ? std::string("press a key...")
+                        : InputMapper::CPCkeyToString(
+                              static_cast<CapriceKey>(CPC.joy_to_keys[i]));
+          if (ImGui::Button(shown.c_str(), ImVec2(ui_dpi_px(180), 0))) {
+            g_joy_key_capture.arm(i);
+          }
+          on_slot = on_slot || ImGui::IsItemHovered();
+          ImGui::SameLine();
+          ImGui::TextUnformatted(kSlotLabels[i]);
+          ImGui::PopID();
+        }
+        if (clicked && !on_slot) g_joy_key_capture.disarm();
+        ImGui::TextDisabled(
+            "Click a slot, then press the key, with Shift or Ctrl held if "
+            "the CPC key needs it. A modifier on its own binds when "
+            "released. Esc cancels.");
+        ImGui::TreePop();
       }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -4575,13 +4929,12 @@ void imgui_render_options() {
       ImGui::Spacing();
       ImGui::Separator();
       ImGui::TextDisabled("Status");
-      if (g_serial_interface.backend) {
-        ImGui::Text("Backend: %s", g_serial_interface.backend->name().c_str());
-        ImGui::Text("Status: %s", g_serial_interface.backend->status().c_str());
-        ImGui::Text("TX Empty: %s",
-                    g_serial_interface.dart.tx_empty() ? "Yes" : "No");
-        ImGui::Text("RX Available: %s",
-                    g_serial_interface.dart.rx_available() ? "Yes" : "No");
+      if (auto backend = g_serial_interface.backend()) {
+        const Rs232Regs card = serial_card_regs();
+        ImGui::Text("Backend: %s", backend->name().c_str());
+        ImGui::Text("Status: %s", backend->status().c_str());
+        ImGui::Text("TX Empty: %s", (card.rr0 & 0x04) ? "Yes" : "No");
+        ImGui::Text("RX Available: %s", (card.rr0 & 0x01) ? "Yes" : "No");
       } else {
         ImGui::TextColored(ImVec4(0.8f, 0.8f, 0.8f, 1.0f),
                            "Serial interface disabled");
@@ -4626,10 +4979,8 @@ void imgui_render_options() {
   // Serialize the staged serial values without applying/reopening the backend.
   // This is used when Save is requested but a destructive restart is declined.
   auto save_edited_configuration = [&]() {
-    SerialConfig const runtime_serial = g_serial_interface.get_config();
-    g_serial_interface.set_config(edited_serial_config);
-    bool const saved = saveConfiguration(CPC, getConfigurationFilename(true));
-    g_serial_interface.set_config(runtime_serial);
+    bool const saved = koncpc_save_live_configuration(
+        getConfigurationFilename(true), &edited_serial_config);
     if (saved) koncpc_capture_config_intent();
     return saved;
   };
@@ -4638,17 +4989,24 @@ void imgui_render_options() {
   auto commit_options = [&](bool save_to_file) {
     SerialConfig const previous_serial = g_serial_interface.get_config();
     g_serial_interface.set_config(edited_serial_config);
-    if (needs_restart && koncpc_rebuild_machine() != 0) {
+    int const rc = needs_restart ? koncpc_rebuild_machine() : 0;
+    if (rc != 0) {
       g_serial_interface.set_config(previous_serial);
-      g_serial_interface.apply_config();
+      // A refusal (Z80 thread stuck) returned before the bridge was stopped:
+      // the old backend is still wired into the live machine, so it must not
+      // be replaced. Any other failure happened after the teardown and needs
+      // the previous backend reopened.
+      if (rc != ERR_Z80_NOT_IDLE) g_serial_interface.apply_config();
       // A half-built machine — a missing ROM, say — must not be reported as
       // success and must not be resumed. Leave the dialog open on it.
-      imgui_toast_error(
-          "Could not rebuild the CPC with these settings; check the ROM paths");
+      imgui_toast_error(rebuild_failure_text(
+          rc,
+          "Could not rebuild the CPC with these settings; check the ROM "
+          "paths"));
       return;
     }
     if (save_to_file) {
-      saveConfiguration(CPC, getConfigurationFilename(true));
+      koncpc_save_live_configuration(getConfigurationFilename(true));
       // Options▸Save is a deliberate persist of printer/scr_window — refresh
       // the intent snapshot so cleanExit / MRU write-backs do not undo it.
       koncpc_capture_config_intent();
@@ -4665,7 +5023,7 @@ void imgui_render_options() {
     update_cpc_speed();
     video_set_palette();
     imgui_state.show_options = false;
-    cpc_resume();
+    cpc_run();
     first_open = true;
   };
 
@@ -4673,30 +5031,37 @@ void imgui_render_options() {
   enum class PendingCommit : std::uint8_t { None, Save, Apply };
   static PendingCommit s_pending_commit = PendingCommit::None;
 
-  // Bottom buttons
-  if (ImGui::Button("Save", ImVec2(ui_dpi_px(80), ui_dpi_px(0)))) {
-    if (needs_restart && driveAltered()) {
-      s_pending_commit = PendingCommit::Save;  // confirm before losing edits
-    } else {
-      commit_options(true);
-    }
-  }
-  ImGui::SetItemDefaultFocus();  // Save is the default action (Enter)
-  if (ImGui::IsItemHovered()) {
-    ImGui::SetTooltip("Apply changes and save to config file");
-  }
-  ImGui::SameLine();
   // Discard the edits and put back what was live when the dialog opened. Three
   // routes need this — the button, Escape, and the window's X — and each used
   // to carry its own copy.
   auto revert_options = [&]() {
-    unsigned int const prev_style = CPC.scr_style;
-    std::string const prev_kbd_layout = CPC.kbd_layout;
+    OptionsRevertPlan const plan = options_revert_plan(
+        CPC.scr_scale, imgui_state.old_cpc_settings.scr_scale, CPC.scr_style,
+        imgui_state.old_cpc_settings.scr_style, CPC.kbd_layout,
+        imgui_state.old_cpc_settings.kbd_layout);
     imgui_state.fullscreen_request = imgui_state.old_cpc_settings.scr_window;
+    // The joystick mode combo rebuilt the host map live; a reverted mode has
+    // to rebuild it again, and let go of what the edited mode or bindings
+    // pressed, before the copy below changes them.
+    t_CPC const& old_cpc = imgui_state.old_cpc_settings;
+    if (old_cpc.joystick_emulation != CPC.joystick_emulation) {
+      set_joystick_emulation_mode(old_cpc.joystick_emulation);
+    } else if (!std::equal(std::begin(CPC.joy_to_keys),
+                           std::end(CPC.joy_to_keys),
+                           std::begin(old_cpc.joy_to_keys))) {
+      controller_release_all();
+    }
     CPC = imgui_state.old_cpc_settings;
     // The host keymap was reloaded live when the combo changed; a reverted
     // kbd_layout has to reach the live map the same way.
-    if (CPC.kbd_layout != prev_kbd_layout) koncpc_reload_host_keymap();
+    if (plan.reload_host_keymap) koncpc_reload_host_keymap();
+    // The Scale combo resized the window live; copying scr_scale back does
+    // not shrink it again (beads-ydkw).
+    if (plan.rescale_window) apply_scr_scale(static_cast<int>(CPC.scr_scale));
+    if (plan.restore_window_size && mainSDLWindow && old_win_w > 0 &&
+        old_win_h > 0) {
+      SDL_SetWindowSize(mainSDLWindow, old_win_w, old_win_h);
+    }
     CRTC.crtc_type = old_crtc_type;
     if (subcycle::Machine* m = subcycle_bridge_machine())
       m->set_crtc_type(static_cast<uint8_t>(old_crtc_type));
@@ -4706,10 +5071,10 @@ void imgui_render_options() {
     edited_serial_config = old_serial_config;
     g_serial_interface.set_config(old_serial_config);
     // Revert video plugin if it was changed live
-    if (CPC.scr_style != prev_style) imgui_state.video_reinit_pending = true;
+    if (plan.reinit_video) imgui_state.video_reinit_pending = true;
     video_set_palette();
     imgui_state.show_options = false;
-    cpc_resume();
+    cpc_run();
     audio_apply_volume();
     if (CPC.snd_enabled)
       audio_enable();
@@ -4717,20 +5082,34 @@ void imgui_render_options() {
       audio_pause();
     first_open = true;
   };
-  if (ImGui::Button("Cancel", ImVec2(ui_dpi_px(80), ui_dpi_px(0)))) {
-    revert_options();
-  }
-  ImGui::SameLine();
-  if (ImGui::Button("Apply", ImVec2(ui_dpi_px(80), ui_dpi_px(0)))) {
-    if (needs_restart && driveAltered()) {
-      s_pending_commit = PendingCommit::Apply;
-    } else {
-      commit_options(false);
+  // Bottom buttons, in Mac order: Cancel | Apply | Save, the default commit
+  // on the right (beads-3v8). options_button_row() owns order, labels and
+  // tooltips.
+  for (const OptionsButtonSpec& spec : options_button_row()) {
+    if (spec.id != options_button_row().front().id) ImGui::SameLine();
+    bool const clicked =
+        ImGui::Button(spec.label, ImVec2(ui_dpi_px(80), ui_dpi_px(0)));
+    if (spec.is_default) ImGui::SetItemDefaultFocus();  // Enter
+    if (spec.tooltip != nullptr && ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("%s", spec.tooltip);
     }
-  }
-  if (ImGui::IsItemHovered()) {
-    ImGui::SetTooltip(
-        "Apply changes for this session only\n(not saved to config file)");
+    if (!clicked) continue;
+    switch (spec.id) {
+      case OptionsButton::Cancel:
+        revert_options();
+        break;
+      case OptionsButton::Apply:
+      case OptionsButton::Save: {
+        bool const save = spec.id == OptionsButton::Save;
+        if (needs_restart && driveAltered()) {
+          // confirm before losing edits
+          s_pending_commit = save ? PendingCommit::Save : PendingCommit::Apply;
+        } else {
+          commit_options(save);
+        }
+        break;
+      }
+    }
   }
 
   // The same guard the quit paths use: a restart is not worth a silent loss of
@@ -4859,6 +5238,16 @@ bool devbar_readout(const char* text, const char* widest) {
 }  // namespace
 
 namespace {
+// A DevTools window's entry in the bar's menus: greyed out against a target
+// that cannot draw it (a --connect core, beads-3sp.6), with why.
+void devtools_window_item(const char* label, const char* key) {
+  bool const available = g_devtools_ui.window_available(key);
+  ImGui::MenuItem(label, nullptr, g_devtools_ui.window_ptr(key), available);
+  if (!available && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+    ImGui::SetTooltip("Not over the wire yet: open it on the core's own GUI");
+  }
+}
+
 void imgui_render_devtools() {
   // Auto-open core windows on first DevTools open
   if (devtools_first_open) {
@@ -4896,55 +5285,48 @@ void imgui_render_devtools() {
     // ── Window dropdown buttons ──
     if (ImGui::Button("CPU")) ImGui::OpenPopup("##dt_cpu");
     if (ImGui::BeginPopup("##dt_cpu")) {
-      ImGui::MenuItem("Registers", nullptr,
-                      g_devtools_ui.window_ptr("registers"));
-      ImGui::MenuItem("Disassembly", nullptr,
-                      g_devtools_ui.window_ptr("disassembly"));
-      ImGui::MenuItem("Stack", nullptr, g_devtools_ui.window_ptr("stack"));
-      ImGui::MenuItem("Breakpoints/WP/IO", nullptr,
-                      g_devtools_ui.window_ptr("breakpoints"));
+      devtools_window_item("Registers", "registers");
+      devtools_window_item("Disassembly", "disassembly");
+      devtools_window_item("Stack", "stack");
+      devtools_window_item("Breakpoints/WP/IO", "breakpoints");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Memory")) ImGui::OpenPopup("##dt_mem");
     if (ImGui::BeginPopup("##dt_mem")) {
-      ImGui::MenuItem("Memory Hex", nullptr,
-                      g_devtools_ui.window_ptr("memory_hex"));
-      ImGui::MenuItem("Data Areas", nullptr,
-                      g_devtools_ui.window_ptr("data_areas"));
-      ImGui::MenuItem("Symbols", nullptr, g_devtools_ui.window_ptr("symbols"));
+      devtools_window_item("Memory Hex", "memory_hex");
+      devtools_window_item("Data Areas", "data_areas");
+      devtools_window_item("Symbols", "symbols");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Hardware")) ImGui::OpenPopup("##dt_hw");
     if (ImGui::BeginPopup("##dt_hw")) {
-      ImGui::MenuItem("Video State", nullptr,
-                      g_devtools_ui.window_ptr("video_state"));
-      ImGui::MenuItem("Audio State", nullptr,
-                      g_devtools_ui.window_ptr("audio_state"));
-      ImGui::MenuItem("Drive Sound Lab", nullptr,
-                      g_devtools_ui.window_ptr("drive_sound_lab"));
-      ImGui::MenuItem("ASIC Registers", nullptr,
-                      g_devtools_ui.window_ptr("asic"));
-      ImGui::MenuItem("Silicon Disc", nullptr,
-                      g_devtools_ui.window_ptr("silicon_disc"));
+      devtools_window_item("Video State", "video_state");
+      devtools_window_item("Audio State", "audio_state");
+      devtools_window_item("Drive Sound Lab", "drive_sound_lab");
+      devtools_window_item("ASIC Registers", "asic");
+      devtools_window_item("Silicon Disc", "silicon_disc");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Media")) ImGui::OpenPopup("##dt_media");
     if (ImGui::BeginPopup("##dt_media")) {
-      ImGui::MenuItem("Disc Tools", nullptr,
-                      g_devtools_ui.window_ptr("disc_tools"));
-      ImGui::MenuItem("Graphics Finder", nullptr,
-                      g_devtools_ui.window_ptr("gfx_finder"));
+      devtools_window_item("Disc Tools", "disc_tools");
+      devtools_window_item("Graphics Finder", "gfx_finder");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
-    if (ImGui::Button("ASM")) g_devtools_ui.toggle_window("assembler");
+    {
+      bool const asm_off = !g_devtools_ui.window_available("assembler");
+      if (asm_off) ImGui::BeginDisabled();
+      if (ImGui::Button("ASM")) g_devtools_ui.toggle_window("assembler");
+      if (asm_off) ImGui::EndDisabled();
+    }
 
     // Layout controls reachable from where the windows are (beads-p0e/pv7):
     // a rescue for windows that drifted off-screen in Classic mode, plus the
@@ -4970,12 +5352,9 @@ void imgui_render_devtools() {
     ImGui::SameLine();
     if (ImGui::Button("Export")) ImGui::OpenPopup("##dt_export");
     if (ImGui::BeginPopup("##dt_export")) {
-      ImGui::MenuItem("Disasm Export", nullptr,
-                      g_devtools_ui.window_ptr("disasm_export"));
-      ImGui::MenuItem("Session Recording", nullptr,
-                      g_devtools_ui.window_ptr("session_recording"));
-      ImGui::MenuItem("Recording Controls", nullptr,
-                      g_devtools_ui.window_ptr("recording_controls"));
+      devtools_window_item("Disasm Export", "disasm_export");
+      devtools_window_item("Session Recording", "session_recording");
+      devtools_window_item("Recording Controls", "recording_controls");
       ImGui::EndPopup();
     }
 
@@ -4992,65 +5371,52 @@ void imgui_render_devtools() {
 
     // ── Step/Pause controls ──
     // Capture paused state once so BeginDisabled/EndDisabled stay balanced
-    // even when a button handler calls cpc_resume() mid-frame.
+    // even when a button handler calls cpc_resume() mid-frame. The machine
+    // is the DevTools' target: this process's, or a --connect core
+    // (beads-3sp.6).
     ImGui::SameLine(0, 12.0f);
-    // Use the atomic flag — CPC.paused is a plain bool written by the Z80
-    // thread.
-    bool const was_paused = g_emu_paused.load(std::memory_order_relaxed);
-    // A Step Out in flight on its background thread is still resuming and
+    dbg::IDebugTarget& target = g_devtools_ui.debug_target();
+    // The announced run state, not g_emu_paused (dbg_machine_stopped()).
+    bool const was_paused = target.stopped();
+    // A step walk in flight on its background thread is still resuming and
     // re-pausing the machine to skip nested CALLs -- Step In/Over issued
     // from this same toolbar while that's happening would race it over the
     // same ephemeral-breakpoint and pause/resume state, so the whole group
     // stays disabled until it reports back.
-    bool const step_out_running =
-        g_step_walk_running.load(std::memory_order_acquire);
-    if (!step_out_running) {
-      int const outcome = g_step_walk_outcome.exchange(
-          kStepWalkNoOutcome, std::memory_order_acq_rel);
-      // Name the command the user actually invoked: Step Over on an RST runs
-      // the same walk, and reporting that as "Step Out" is simply wrong.
-      char const* what = "Step Out";
-      switch (g_step_walk_action.load(std::memory_order_acquire)) {
-        case StepWalkAction::StepOver:
-          what = "Step Over";
-          break;
-        case StepWalkAction::RunToHere:
-          what = "Run to here";
-          break;
-        case StepWalkAction::StepOut:
-          break;
-      }
-      if (outcome == static_cast<int>(Z80StepOutResult::Timeout)) {
-        set_osd_message(std::string(what) + " timed out", 3000);
-      } else if (outcome == static_cast<int>(Z80StepOutResult::Stalled)) {
-        set_osd_message(std::string(what) + ": this never returns", 3000);
-      }
-    }
-    if (!was_paused || step_out_running) ImGui::BeginDisabled();
-    if (ImGui::Button("Step In")) dbg_step_in();
-    if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("Execute one instruction, entering CALLs (F7)");
+    bool const step_out_running = target.step_running();
+    target.poll_step_outcome();
+    DebugStepControls const ctl =
+        debug_step_controls(was_paused, step_out_running, false);
+    // A remote core another client controls: no step, no run or pause.
+    const char* refused = nullptr;
+    bool const control = target.can_control(refused);
+    // Locally the tooltips show on enabled buttons only, as before; the
+    // reason for a refused group shows on the disabled ones.
+    ImGuiHoveredFlags const hover =
+        control ? ImGuiHoveredFlags_None : ImGuiHoveredFlags_AllowWhenDisabled;
+    if (!control) ImGui::BeginDisabled();
+    if (!ctl.step_enabled) ImGui::BeginDisabled();
+    if (ImGui::Button(ctl.step_in_label)) target.step_in();
+    if (ImGui::IsItemHovered(hover)) {
+      ImGui::SetTooltip("%s", control ? ctl.step_in_tooltip : refused);
     }
     ImGui::SameLine();
-    if (ImGui::Button("Step Over")) dbg_step_over();
-    if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("Execute one instruction, over CALLs/RSTs (Shift+F7)");
+    if (ImGui::Button(ctl.step_over_label)) target.step_over();
+    if (ImGui::IsItemHovered(hover)) {
+      ImGui::SetTooltip("%s", control ? ctl.step_over_tooltip : refused);
     }
     ImGui::SameLine();
-    if (ImGui::Button(step_out_running ? "Stepping out..." : "Step Out"))
-      dbg_step_out();
-    if (ImGui::IsItemHovered()) {
-      ImGui::SetTooltip("Run until the current subroutine returns (Shift+F11)");
+    if (ImGui::Button(ctl.step_out_label)) target.step_out();
+    if (ImGui::IsItemHovered(hover)) {
+      ImGui::SetTooltip("%s", control ? ctl.step_out_tooltip : refused);
     }
-    if (!was_paused || step_out_running) ImGui::EndDisabled();
+    if (!ctl.step_enabled) ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button(was_paused ? "Resume" : "Pause")) {
-      if (was_paused)
-        cpc_resume();
-      else
-        cpc_pause();
+    if (ImGui::Button(ctl.run_pause_label)) target.run_pause_toggle();
+    if (ImGui::IsItemHovered(hover)) {
+      ImGui::SetTooltip("%s", control ? ctl.run_pause_tooltip : refused);
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Run / halt the CPU (F5)");
+    if (!control) ImGui::EndDisabled();
 
     // Keyboard shortcuts for the debugger inner loop.  Active only when an
     // ImGui (DevTools) window holds keyboard focus and no text field is being
@@ -5064,17 +5430,19 @@ void imgui_render_devtools() {
         // used to check only was_paused -- and the machine IS paused for most
         // of a walk, so Shift+F7 / F7 drove the Z80 from the render thread
         // while the worker was driving it too.
-        if (was_paused && !step_out_running) {
+        if (!control) {
+          // Another client controls the remote core.
+        } else if (was_paused && !step_out_running) {
           if (ImGui::IsKeyChordPressed(ImGuiMod_Shift | ImGuiKey_F7))
-            dbg_step_over();
+            target.step_over();
           else if (ImGui::IsKeyChordPressed(ImGuiMod_Shift | ImGuiKey_F11))
-            dbg_step_out();
+            target.step_out();
           else if (ImGui::IsKeyPressed(ImGuiKey_F7, false))
-            dbg_step_in();
+            target.step_in();
           else if (ImGui::IsKeyPressed(ImGuiKey_F5, false))
-            cpc_resume();
+            target.run();
         } else if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
-          cpc_pause();
+          target.pause();
         }
       }
     }
@@ -5104,27 +5472,26 @@ void imgui_render_devtools() {
 
     // ── Frame timing + audio diagnostics (--debug only) ──
     if (g_debug) {
-      // Snapshot stats under the mutex — Z80 thread writes these once/second.
-      // Take the snapshot first, then render from it (never hold the mutex
-      // during ImGui calls).
+      // host_frame_metrics() snapshots under the stats lock (the frame runner
+      // publishes once a second); render from the copy.
       float s_frame_avg_ms, s_frame_min_ms, s_frame_max_ms;
       float s_z80_ms, s_disp_ms, s_sleep_ms;
       int s_underruns, s_near_underruns, s_pushes;
       float s_queue_avg_ms, s_queue_min_ms, s_push_interval_max_us;
       {
-        std::scoped_lock const stats_lock(g_imgui_stats_mutex);
-        s_frame_avg_ms = imgui_state.frame_time_avg_us / 1000.0f;
-        s_frame_min_ms = imgui_state.frame_time_min_us / 1000.0f;
-        s_frame_max_ms = imgui_state.frame_time_max_us / 1000.0f;
-        s_z80_ms = imgui_state.z80_time_avg_us / 1000.0f;
-        s_disp_ms = imgui_state.display_time_avg_us / 1000.0f;
-        s_sleep_ms = imgui_state.sleep_time_avg_us / 1000.0f;
-        s_underruns = imgui_state.audio_underruns;
-        s_near_underruns = imgui_state.audio_near_underruns;
-        s_pushes = imgui_state.audio_pushes;
-        s_queue_avg_ms = imgui_state.audio_queue_avg_ms;
-        s_queue_min_ms = imgui_state.audio_queue_min_ms;
-        s_push_interval_max_us = imgui_state.audio_push_interval_max_us;
+        HostFrameMetrics const m = host_frame_metrics();
+        s_frame_avg_ms = m.frame_time_avg_us / 1000.0f;
+        s_frame_min_ms = m.frame_time_min_us / 1000.0f;
+        s_frame_max_ms = m.frame_time_max_us / 1000.0f;
+        s_z80_ms = m.z80_time_avg_us / 1000.0f;
+        s_disp_ms = m.display_time_avg_us / 1000.0f;
+        s_sleep_ms = m.sleep_time_avg_us / 1000.0f;
+        s_underruns = m.audio_underruns;
+        s_near_underruns = m.audio_near_underruns;
+        s_pushes = m.audio_pushes;
+        s_queue_avg_ms = m.audio_queue_avg_ms;
+        s_queue_min_ms = m.audio_queue_min_ms;
+        s_push_interval_max_us = m.audio_push_interval_max_us;
       }
 
       ImGui::SameLine(0, 8.0f);
@@ -5724,11 +6091,12 @@ void imgui_render_vkeyboard() {
 
 // Write a CPC_J{n}_* key into keyboard-matrix row 9/6.  Uses the direct matrix
 // path (like the IPC `input joy` handler) so it still works while the emulator
-// is paused — the F1 menu / options dialogs pause the CPC.
+// is paused — the F1 menu / options dialogs pause the CPC. Through the input
+// sink, so in --connect it reaches the remote core's matrix.
 namespace {
 void vjoy_actuate(CPC_KEYS key, bool pressed) {
   CPCScancode const sc = CPC.InputMapper->CPCscancodeFromCPCkey(key);
-  applyKeypressDirect(sc, keyboard_matrix, pressed);
+  input_sink().key_direct(sc, pressed, true);
 }
 }  // namespace
 
@@ -5909,11 +6277,19 @@ void render_hex_line(const uint8_t* data, int len) {
 }
 }  // namespace
 
-void serial_terminal_feed_byte(uint8_t byte) {
-  if (s_serial_term.rx_buffer.size() < SerialTerminalState::BUFFER_SIZE) {
-    s_serial_term.rx_buffer.push_back(byte);
+namespace {
+// Typed bytes go to the CPC: queued for the card's RX FIFO, and listed in
+// the TX buffer the window shows.
+void serial_terminal_send(const char* text) {
+  if (!g_serial_interface.host_wired()) return;
+  size_t const n = strlen(text);
+  g_serial_interface.queue_rx(reinterpret_cast<const uint8_t*>(text), n);
+  for (size_t i = 0; i < n; i++) {
+    if (s_serial_term.tx_buffer.size() < SerialTerminalState::BUFFER_SIZE)
+      s_serial_term.tx_buffer.push_back(static_cast<uint8_t>(text[i]));
   }
 }
+}  // namespace
 
 void imgui_render_serial_terminal() {
   ImGui::SetNextWindowSize(ImVec2(ui_dpi_px(700), ui_dpi_px(500)),
@@ -5923,13 +6299,20 @@ void imgui_render_serial_terminal() {
     return;
   }
 
-  // Status bar
-  ImGui::Text("DART: TX=%s RX=%s | Backend: %s",
-              g_serial_interface.dart.tx_empty() ? "Empty" : "Busy",
-              g_serial_interface.dart.rx_available() ? "Data" : "Empty",
-              g_serial_interface.backend
-                  ? g_serial_interface.backend->name().c_str()
-                  : "None");
+  // What the CPC sent since last frame (SerialInterface::host_tx mirrors it).
+  g_serial_interface.drain_monitor(s_serial_term.rx_buffer);
+  if (s_serial_term.rx_buffer.size() > SerialTerminalState::BUFFER_SIZE)
+    s_serial_term.rx_buffer.resize(SerialTerminalState::BUFFER_SIZE);
+
+  // Status bar: the board's card, as the CPC sees it at $FADE
+  const Rs232Regs card = serial_card_regs();
+  const auto backend = g_serial_interface.backend();
+  ImGui::Text("DART: TX=%s RX=%s (%d in FIFO, %zu queued) | Backend: %s",
+              (card.rr0 & 0x04) ? "Empty" : "Busy",
+              (card.rr0 & 0x01) ? "Data" : "Empty",
+              static_cast<int>(card.fifo_depth),
+              g_serial_interface.rx_pending(),
+              backend ? backend->name().c_str() : "None");
 
   ImGui::Separator();
 
@@ -5951,10 +6334,6 @@ void imgui_render_serial_terminal() {
   ImGui::PopButtonRepeat();
 
   ImGui::Separator();
-
-  // Data is fed via serial_terminal_feed_byte() from the DART TX callback
-  // (see apply_config in serial_interface.cpp) — no direct backend polling
-  // here.
 
   // Data display
   {
@@ -6000,26 +6379,12 @@ void imgui_render_serial_terminal() {
   if (ImGui::InputText("##serial_input", s_serial_term.input_buf,
                        sizeof(s_serial_term.input_buf),
                        ImGuiInputTextFlags_EnterReturnsTrue)) {
-    // Send input
-    for (const char* p = s_serial_term.input_buf; *p; p++) {
-      if (s_serial_term.tx_buffer.size() < SerialTerminalState::BUFFER_SIZE) {
-        s_serial_term.tx_buffer.push_back(*p);
-        // Send to backend
-        if (g_serial_interface.backend) {
-          // This would send to the DART, which then calls backend->send()
-          g_serial_interface.dart.enqueue_rx(*p);  // Echo locally for now
-        }
-      }
-    }
+    serial_terminal_send(s_serial_term.input_buf);
     s_serial_term.input_buf[0] = '\0';
   }
   ImGui::SameLine();
   if (ImGui::Button("Send", ImVec2(ui_dpi_px(60), ui_dpi_px(0)))) {
-    for (const char* p = s_serial_term.input_buf; *p; p++) {
-      if (s_serial_term.tx_buffer.size() < SerialTerminalState::BUFFER_SIZE) {
-        s_serial_term.tx_buffer.push_back(*p);
-      }
-    }
+    serial_terminal_send(s_serial_term.input_buf);
     s_serial_term.input_buf[0] = '\0';
   }
 

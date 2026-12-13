@@ -144,3 +144,21 @@ TEST(Ppi, PortCBitSetResetTogglesTapeMotor) {
   ppi_peek(&rig.dev, &r);
   EXPECT_EQ(r.tape_motor, 0);
 }
+
+// The jumpers (manufacturer links, 50/60 Hz) are a strap that a reset keeps
+// and nothing re-applies: a state blob from another machine, or a crafted
+// one, never replaces the live machine's.
+TEST(Ppi, StateLoadKeepsTheLiveJumpers) {
+  PpiRig a;
+  make_ppi(a);
+  ppi_set_jumpers(&a.dev, 0x00);  // id 0 + 60 Hz
+  std::vector<uint8_t> blob(a.dev.state_size(a.dev.self));
+  a.dev.save(a.dev.self, blob.data());
+
+  PpiRig b;
+  make_ppi(b);
+  b.dev.load(b.dev.self, blob.data());
+  io_write(b, 3, kCfg);  // Port B is input under 0x82
+  EXPECT_EQ(io_read(b, 1, /*vsync=*/false) & 0x1E, 0x1E)
+      << "the blob's jumpers replaced the live ones";
+}

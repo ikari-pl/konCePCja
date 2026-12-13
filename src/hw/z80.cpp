@@ -26,6 +26,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 /* Flag bits. */
@@ -140,8 +142,8 @@ struct z80_state {
   // The active index register (HL, or IX/IY under a DD/FD prefix) as a pair and
   // as high/low halves.
   uint16_t idx_hl() const {
-    // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator): nested
-    // conditional kept intentionally; no clang-tidy auto-fix
+    // nested conditional kept intentionally; no clang-tidy auto-fix.
+    // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
     return index == IndexReg::IX ? ix.v : index == IndexReg::IY ? iy.v : hl.v;
   }
   void set_idx_hl(uint16_t v) {
@@ -154,15 +156,15 @@ struct z80_state {
   }
   uint8_t idx_h() const {
     return index == IndexReg::IX ? ix.hi()
-           // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-           // nested conditional kept intentionally; no clang-tidy auto-fix
+           // nested conditional kept intentionally; no clang-tidy auto-fix.
+           // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
            : index == IndexReg::IY ? iy.hi()
                                    : hl.hi();
   }
   uint8_t idx_l() const {
     return index == IndexReg::IX ? ix.lo()
-           // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-           // nested conditional kept intentionally; no clang-tidy auto-fix
+           // nested conditional kept intentionally; no clang-tidy auto-fix.
+           // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
            : index == IndexReg::IY ? iy.lo()
                                    : hl.lo();
   }
@@ -2327,6 +2329,26 @@ void z80_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 1) return;
   std::memcpy(self, b + 1, sizeof(z80_state));
+  // The blob can come from a file (the .SNA KCDV chunk): every enum back
+  // inside its set, every bool 0/1. An odd step/prefix pairing is safe as
+  // it stands: the micro-op dispatch falls to `unimplemented` + finish().
+  z80_state* z = static_cast<z80_state*>(self);
+  using Z = z80_state;
+  hw_load::norm_enum(z->mc, 6, Z::MC::M1);
+  hw_load::norm_enum(z->im, 3, Z::IntMode::IM0);
+  hw_load::norm_enum(z->servicing, 3, Z::Servicing::NONE);
+  hw_load::norm_enum(z->index, 3, Z::IndexReg::HL);
+  if (z->prefix != 0 && z->prefix != 0xCB && z->prefix != 0xED) z->prefix = 0;
+  z->iff1 = z->iff1 != 0 ? 1 : 0;
+  z->iff2 = z->iff2 != 0 ? 1 : 0;
+  hw_load::norm_bool(z->halted);
+  hw_load::norm_bool(z->mc_io_read);
+  hw_load::norm_bool(z->held_valid);
+  hw_load::norm_bool(z->nmi_prev);
+  hw_load::norm_bool(z->nmi_pending);
+  hw_load::norm_bool(z->ei_delay);
+  hw_load::norm_bool(z->unimplemented);
+  hw_load::norm_cpu_bus(z->held);
 }
 
 // ---------------------------------------------------------------------------
@@ -2587,6 +2609,55 @@ void z80_peek(const Device* dev, Z80Regs* out) {
   out->instr_count = z->instr_count;
   out->last_opcode = z->opcode;
   out->unimplemented = z->unimplemented ? 1 : 0;
+}
+
+void z80_poke_regfile(const Device* dev, const Z80Regs* in) {
+  z80_state* z = static_cast<z80_state*>(dev->self);
+  z->af.v = in->af;
+  z->bc.v = in->bc;
+  z->de.v = in->de;
+  z->hl.v = in->hl;
+  z->af2.v = in->af_;
+  z->bc2.v = in->bc_;
+  z->de2.v = in->de_;
+  z->hl2.v = in->hl_;
+  z->ix.v = in->ix;
+  z->iy.v = in->iy;
+  z->sp.v = in->sp;
+  z->pc.v = in->pc;
+  z->wz.v = in->wz;
+  z->i = in->i;
+  z->r = in->r;
+  z->im = static_cast<z80_state::IntMode>(in->im & 3);
+  z->iff1 = in->iff1;
+  z->iff2 = in->iff2;
+}
+
+int z80_at_instruction_boundary(const Device* dev) {
+  const z80_state* z = static_cast<const z80_state*>(dev->self);
+  // finish() leaves exactly this: M1 with no T-state counted, no micro-step,
+  // no prefix pending, no interrupt sequence running. HALT finishes too, so a
+  // halted CPU is at a boundary.
+  return (z->mc == z80_state::MC::M1 && z->t == 0 && z->step == 0 &&
+          z->prefix == 0 && z->servicing == z80_state::Servicing::NONE)
+             ? 1
+             : 0;
+}
+
+void z80_abandon_instruction(const Device* dev) {
+  z80_state* z = static_cast<z80_state*>(dev->self);
+  z->qq = 0;
+  z->mc = z80_state::MC::M1;
+  z->t = z->step = 0;
+  z->opcode = z->tmp = z->tmpl = z->prefix = 0;
+  z->mc_addr = z->mc_wval = z->mc_ilen = 0;
+  z->mc_io_read = false;
+  z->index = z80_state::IndexReg::HL;
+  z->mem_addr = 0;
+  z->servicing = z80_state::Servicing::NONE;
+  z->int_vec = 0;
+  z->held = CpuBus{};
+  z->held_valid = false;
 }
 
 void z80_poke(const Device* dev, const Z80Regs* in) {

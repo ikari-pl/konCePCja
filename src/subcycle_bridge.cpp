@@ -2,7 +2,9 @@
 
 #include "subcycle_bridge.h"
 
+#ifdef KONCPC_SDL
 #include <SDL3/SDL.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -12,14 +14,25 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <ios>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "amdrum.h"        // legacy g_amdrum: the UI toggles its enabled flag
 #include "amx_mouse.h"     // legacy g_amx_mouse: SDL events fill its counters
+#include "cartridge.h"     // cpr_image_bytes: the parsed image's size
+#include "crtc_types.h"    // crtc_type_for_model: the model decides the chip
 #include "drive_sounds.h"  // host audio overlay: motor hum / seek clicks
 #include "flux_ingest.h"   // flux::to_scp: unified flux-container dispatcher
+#include "frame_pacer.h"   // the 50 Hz deadline subcycle_bridge_frame paces to
+#include "host_clock.h"    // pacing clock + sleep (SDL-free in the -H build)
+#include "host_present.h"  // the canonical frame -> host surface conversion
+#include "host_state.h"  // g_host_tape: the deck ordinal + the BITS scope ring
+#include "host_surface.h"  // back_surface: SDL_Surface, or the SDL-free one
 #include "hw/asic.h"
 #include "hw/crtc.h"
 #include "hw/device.h"  // Device (Save-As FDC handle)
@@ -29,16 +42,20 @@
 #include "hw/ppi.h"      // ppi_set_printer_ready: the /BUSY strap
 #include "hw/printer.h"  // printer_drain_events -> the pfoPrinter capture
 #include "hw/psg.h"
-#include "hw_views.h"     // TAPE_LEVEL_HIGH/LOW for the mirrored scope level
-#include "imgui_state.h"  // tape_decoded_buf: the BITS-view scope ring
+#include "hw_views.h"  // TAPE_LEVEL_HIGH/LOW for the mirrored scope level
+#include "ipc_mru.h"   // ipc_mru_stage: a DSK written beside an archive
+#include "kcpc/fb_publish.h"  // fb_publish_frame: the shared-memory ring
 #include "koncepcja.h"
+#include "koncepcja_ipc_server.h"  // pc= / mem= events armed on the probe
 #include "log.h"
 #include "m4board.h"  // legacy g_m4board: the deferred command executor
+#include "picogx_save_path.h"  // <cart dir>/saves/<cart>.SAV
 #include "serial_interface.h"  // g_serial_interface config → the serial pair
 #include "silicon_disc.h"  // legacy g_silicon_disc: the battery buffer anchor
 #include "slotshandler.h"  // dsk_load_bytes / dsk_to_bytes (host↔medium sync)
 #include "smartwatch.h"  // legacy g_smartwatch: the UI toggles its enabled flag
-#include "symbiface.h"   // legacy g_symbiface: FIFO fill (SDL/IPC) + config
+#include "startup_manifest.h"  // startup_manifest_self_pid: the .SAV temp name
+#include "symbiface.h"     // legacy g_symbiface: FIFO fill (SDL/IPC) + config
 #include "tape_line_in.h"  // auto-route the tape data signal to its own stream
 #include "trace.h"  // g_trace: per-instruction debug recorder (engine=1 seam)
 #include "zip_archive.h"  // read_media_file: first media entry of a .zip slot
@@ -74,6 +91,12 @@ namespace {
 // let the next frame carry on, which is exactly the old behaviour and so can
 // only be as slow as before, never slower.
 constexpr int kMaxProbeContinues = 20000;
+
+// What the frame runner tells the OS it computes of each 20 ms period while
+// it is a pacing thread (host_pacing_thread). Wake computes ~5 ms, Faithful
+// ~14 and Soldered ~17: a frame past it was measured neither demoted nor late
+// (40 s of each), so this is a hint, not a limit.
+constexpr uint32_t kPacingBusyUs = 10000;
 }  // namespace
 
 namespace {
@@ -89,22 +112,19 @@ enum class PendingMedia : std::uint8_t {
 
 struct Bridge {
   subcycle::Machine machine;
-  std::vector<uint8_t> fb;        // RGB24 native frame the machine renders into
-  SDL_Surface* fbsurf = nullptr;  // SDL view of fb for the scaled blit
-  // Fully-dimmed copy of `fb`, native RGB24. Composited onto only the
-  // trailing destination sub-row of each source scanline's replicated span
-  // (see blit_fb) -- the dark "gap" a real CRT shows between bright lines.
-  std::vector<uint8_t> scanline_fb;
-  SDL_Surface* scanline_surface = nullptr;  // native RGB24 view of it
-  SDL_Surface* scanline_fbconv = nullptr;   // dst-format staging for it
-  SDL_Surface* fbconv = nullptr;  // dst-format staging: convert-then-stretch
-                                  // keeps SDL on its fast blit paths (F8: the
-                                  // one-pass scale+convert fell into
-                                  // SDL_Blit_Slow — ~10 ms/frame on E-cores)
+  std::vector<uint8_t> fb;  // RGB24 native frame the machine renders into
+  HostPresenter presenter;  // the frame -> host surface conversion's caches
   std::vector<uint8_t> rom, amsdos, media;  // machine wiring: must outlive it
   std::vector<uint8_t>
-      media_b;                  // drive B DSK image (unit 1): also must outlive
-  std::vector<uint8_t> mf2rom;  // Multiface II 8K ROM (optional)
+      media_b;  // drive B DSK image (unit 1): also must outlive
+  // The file each drive's medium was read from, and so where its writes go
+  // back to. Not CPC.driveA/B.file: a load names the NEW file there before
+  // the swap is applied (or fails), while the drive still holds the old disc.
+  std::string media_path[2];
+  // The entry of media_path the disc is, when that file is an archive
+  // (empty for a plain image): where its writes go, see dsk_beside_archive().
+  std::string media_entry[2];
+  std::vector<uint8_t> mf2rom;        // Multiface II 8K ROM (optional)
   std::atomic<bool> mf2_stop{false};  // deferred STOP (UI -> Z80 thread)
   // Disposition of a probe hit already judged inside subcycle_bridge_frame's
   // continue loop, waiting for the debug sync to report it. -1 = none pending.
@@ -118,6 +138,13 @@ struct Bridge {
   // afterwards or the debugger reports the mid-fetch PC instead of the
   // breakpoint address.
   ProbeHit pending_hit{};
+  // The registers the host view (z80.*) was last given, so an edit can tell
+  // which fields the user actually changed (beads-3yl2). `parked_on_fetch`:
+  // published.pc is a breakpoint's address, not the machine's PC -- the
+  // machine stopped right after that opcode's M1 fetch, so the instruction
+  // the debugger shows has not run yet.
+  Z80Regs published{};
+  bool parked_on_fetch = false;
   // A listed breakpoint/watchpoint stop is classified while the machine is
   // parked, then committed at debug_sync after register publication. The
   // resume epoch prevents an older staged stop from overtaking a later Run.
@@ -130,6 +157,18 @@ struct Bridge {
   // actually happens -- an uninterrupted frame still returns machine.audio()
   // directly and pays nothing.
   std::vector<int16_t> spliced_audio;
+  // IPC pc= / mem= events (beads-uj1c): the addresses sync_probe armed for
+  // them this frame, and the hits waiting for their commands to run. A hit is
+  // judged inside a CpcStopCoordinationGuard, and a command takes pause
+  // leases (the same mutex), so commands run only once the guard is gone --
+  // see dispatch_event_hits(). Sized to the probe's own comparator counts.
+  std::array<uint16_t, 32> event_exec{};
+  int event_exec_count = 0;
+  std::array<uint16_t, 16> event_watch{};
+  int event_watch_count = 0;
+  std::vector<ProbeHit> event_hits;
+  // sync_probe mirrored the old-flavour z80.break_point into the probe.
+  bool waitbreak_armed = false;
   std::vector<uint8_t> ide_img[2];  // Symbiface IDE images (owned)
   std::string ide_path[2];          // their files, for write-back
   bool sf2_ide_loaded = false;
@@ -137,7 +176,14 @@ struct Bridge {
   bool m4_loaded = false;
   std::vector<uint8_t> serialrom;   // SI card serial BIOS 16K ROM (owned)
   std::vector<uint8_t> tape_media;  // cassette in the deck (owner)
-  uint64_t next_deadline = 0;       // 50 Hz pacing (performance-counter ticks)
+  FramePacer pacer;                 // 50 Hz pacing (performance-counter ticks)
+  uint64_t sleep_ticks = 0;         // pacer sleep since the last take
+  // Whether the frame runner is a pacing thread (host_pacing_thread), the
+  // rule that decides it, and which thread was asked: a new runner thread
+  // starts as an ordinary one.
+  PacingThreadRule pacing_rule;
+  bool pacing_thread = false;
+  std::thread::id pacing_owner;
   bool active = false;
 
   // Tape host-side mirror (engine=1): each frame debug_sync mirrors the deck's
@@ -164,16 +210,37 @@ struct Bridge {
   int bench_frames = 0;
   double bench_secs = 0.0;
   std::vector<uint8_t> bench_snap;  // disposable-run state snapshot
+  // The PicoGX save is host memory, outside save_devices(): the bench keeps
+  // its own copy, or a bench-slice write would reach the next real commit.
+  std::vector<uint8_t> bench_pgx;
+  std::string bench_pgx_cart;  // whose save bench_pgx is
 
   // Hot-swap handoff (UI thread → Z80 thread): the FDC's media is live wiring
   // and must not change mid-tick, so swaps land here and the emulation thread
   // applies them at its next frame boundary.
   std::mutex swap_mutex;
   std::vector<uint8_t> swap_bytes;
+  std::string swap_path;   // the file swap_bytes came from (-> media_path)
+  std::string swap_entry;  // its entry in that file (-> media_entry)
   std::atomic<PendingMedia> swap_kind{PendingMedia::kNone};
   std::atomic<uint8_t> swap_unit{0};
 };
 Bridge g_bridge;
+// The board's "IDE image written" flag as of the last frame boundary, for
+// threads that must not read the board (subcycle_bridge_ide_altered()).
+std::atomic<bool> g_ide_altered{false};
+// Whether the last frame was paced, for threads off the runner
+// (subcycle_bridge_paced()).
+std::atomic<bool> g_paced{true};
+
+// A breakpoint stop shows the halted instruction's address (probe spec §3),
+// not the machine's PC, which is already past the opcode it just fetched.
+void publish_halt_pc(Bridge& b, uint16_t addr) {
+  z80.PC.w.l = addr;
+  b.published.pc = addr;
+  b.parked_on_fetch = true;
+}
+
 void sync_m4_command(Bridge& b);  // defined below; installed as the machine's
                                   // coprocessor service at build
 const std::vector<int16_t> g_empty_audio;
@@ -209,8 +276,10 @@ bool is_flux_ext(const std::string& ext) {
 // entry (the same classification the legacy slot loader applies) and `ext`
 // is rewritten to the inner entry's extension so the flux/DSK dispatch sees
 // the real container — the raw archive bytes would just fail insert_disk.
-std::vector<uint8_t> read_media_file(const std::string& path,
-                                     std::string& ext) {
+// `entry` is that entry's name, empty for a file that is no archive.
+std::vector<uint8_t> read_media_file(const std::string& path, std::string& ext,
+                                     std::string& entry) {
+  entry.clear();
   ext = lower_ext(path);
   if (ext != ".zip") return read_file(path);
 
@@ -236,6 +305,7 @@ std::vector<uint8_t> read_media_file(const std::string& path,
     out.insert(out.end(), buf, buf + n);
   fclose(f);
   ext = lower_ext(zi.filesOffsets[0].first);
+  entry = zi.filesOffsets[0].first;
   LOG_INFO("subcycle engine: " << path << " -> " << zi.filesOffsets[0].first
                                << " (" << out.size() << " bytes)");
   return out;
@@ -272,7 +342,7 @@ DriveSoundOverlay g_drive_overlay;
 
 // Scaled blit of the machine's framebuffer into the app surface (defined with
 // the frame path below; also serves the paused "repaint").
-void blit_fb(Bridge& b, SDL_Surface* dst);
+void blit_fb(Bridge& b, HostSurface* dst);
 
 // One-line note on whether the drive-A disc is flux and, if so, whether it got
 // a writable DSK overlay (Stage 2) or fell back to read-only (non-standard
@@ -287,9 +357,69 @@ void log_flux_writability(Bridge& b) {
                         : "read-only (non-standard flux; not synthesizable)"));
 }
 
+// Auto's input: a breakpoint, watchpoint or I/O breakpoint is set, or an
+// autotype WAITBREAK is armed.
+bool debug_lists_engaged(bool waitbreak_armed) {
+  return waitbreak_armed || !z80_list_breakpoints_ref().empty() ||
+         !z80_list_watchpoints_ref().empty() ||
+         !z80_list_io_breakpoints_ref().empty();
+}
+
+// Request the tier the run-tier policy chooses. Every frame applies it on
+// entry, and subcycle_bridge_start() once, so a machine that has just been
+// built is already in it (the startup manifest reports it, beads-m9dq).
+void apply_tier_policy(Bridge& b) {
+  if (b.tier_env_pinned) return;  // env pins the tier for bench/harness runs
+  using RT = subcycle::Machine::RunTier;
+  RT want = RT::Fast;
+  switch (b.tier_policy) {
+    case BridgeTierPolicy::Auto:
+      want = b.debug_engaged ? RT::Wake : RT::Fast;
+      break;
+    case BridgeTierPolicy::Fast:
+      want = RT::Fast;
+      break;
+    case BridgeTierPolicy::Wake:
+      want = RT::Wake;
+      break;
+    case BridgeTierPolicy::Soldered:
+      want = RT::Soldered;
+      break;
+    case BridgeTierPolicy::Faithful:
+      want = RT::Faithful;
+      break;
+  }
+  if (b.machine.run_tier() != want) b.machine.set_run_tier(want);
+}
+
+// Copy a host RAM image (`len` bytes from physical address 0: the base 64K,
+// then the expansion) into the machine's RAM. The Silicon Disc's banks are
+// battery-backed: a power-on image must not overwrite them, so while it is
+// fitted its range keeps what it holds.
+void load_ram(Bridge& b, const unsigned char* src, size_t len) {
+  if (src == nullptr) return;
+  size_t const n = std::min(len, b.machine.ram_size());
+  auto copy = [&](size_t from, size_t to) {
+    for (size_t i = from; i < to; i++) b.machine.ram_write(i, src[i]);
+  };
+  if (!b.machine.silicon_disc_enabled()) {
+    copy(0, n);
+    return;
+  }
+  // Physical addresses: the expansion starts after the base 64K.
+  constexpr size_t kSiliconFirst = 0x10000 + subcycle::Machine::kSiliconStart;
+  constexpr size_t kSiliconEnd = 0x10000 + subcycle::Machine::kSiliconEnd;
+  copy(0, std::min(n, kSiliconFirst));
+  if (n > kSiliconEnd) copy(kSiliconEnd, n);
+}
 }  // namespace
 
-bool subcycle_bridge_start() {
+namespace {
+void pgx_plug(Bridge& b);  // the PicoGX save channel (defined below)
+}  // namespace
+
+bool subcycle_bridge_start(const unsigned char* power_on_ram,
+                           size_t power_on_ram_len) {
   g_bridge.tier_env_pinned = std::getenv("KONCPC_TIER") != nullptr ||
                              std::getenv("KONCPC_WAKE") != nullptr;
   Bridge& b = g_bridge;
@@ -313,14 +443,28 @@ bool subcycle_bridge_start() {
               << rom_file << " (" << b.rom.size() << " bytes)");
     return false;
   }
+  // KC-RAM-FILL: emulator_init() filled the host's RAM image
+  // (system.ram_fill) before this machine existed; its RAM starts as that
+  // image, not zeros. Power-on and rebuild only: a reset keeps RAM.
+  load_ram(b, power_on_ram, power_on_ram_len);
+  // The model decides which CRTC the board gets: the ASIC's own on a 6128+,
+  // a UM6845R on a 6128, an HD6845S on a 464/664. Without this the Device
+  // keeps its default type 0, so a `model=3` machine ran a Plus with an
+  // HD6845S while `config get crtc_info` reported the wrong chip — faithfully,
+  // because it reads the Device. The legacy mirror is set from the model at
+  // reset (kon_cpc_ja), but subcycle_bridge_sync_chip_views copies the value
+  // back OUT of the Device, so the Device is the one that matters and no
+  // amount of correct configuration could fix it.
+  b.machine.set_crtc_type(crtc_type_for_model(CPC.model));
   b.machine.set_overlay(&g_drive_overlay);  // drive sounds (self-gated on cfg)
   if (model == 3 && pbCartridgeImage != nullptr) {
-    // Plus: hand the memory device the WHOLE parsed CPR (32 x 16K banks, the
-    // unused ones zeroed) so RMR2 / ROM-select can page any bank — not just the
-    // flat 0+1 loaded above. Lower ROM boots bank 0 (OS), upper bank 1 (BASIC).
-    b.machine.attach_cartridge(pbCartridgeImage.get(),
-                               static_cast<size_t>(32) * 0x4000);
+    // Plus: hand the memory device the WHOLE parsed image (32 x 16K banks, the
+    // unused ones zeroed; 96 for a PicoGX .xpr) so RMR2 / ROM-select can page
+    // any bank — not just the flat 0+1 loaded above. Lower ROM boots bank 0
+    // (OS), upper bank 1 (BASIC).
+    b.machine.attach_cartridge(pbCartridgeImage.get(), cpr_image_bytes());
   }
+  pgx_plug(b);  // the PicoGX save channel, when enabled
   b.amsdos = read_file(CPC.rom_path + "/amsdos.rom");
   b.machine.attach_amsdos(b.amsdos.data(), b.amsdos.size());
   // Expansion ROM slots the USER asked for ([rom] slotNN, the ROMs dialog,
@@ -412,12 +556,11 @@ bool subcycle_bridge_start() {
               0);
   b.machine.attach_framebuffer(b.fb.data(), subcycle::kFbWidth,
                                subcycle::kFbHeight);
-  b.fbsurf = SDL_CreateSurfaceFrom(subcycle::kFbWidth, subcycle::kFbHeight,
-                                   SDL_PIXELFORMAT_RGB24, b.fb.data(),
-                                   subcycle::kFbWidth * 3);
-  if (b.fbsurf == nullptr)
-    LOG_ERROR("subcycle engine: SDL_CreateSurfaceFrom: " << SDL_GetError());
 
+  b.media_path[0].clear();
+  b.media_path[1].clear();
+  b.media_entry[0].clear();
+  b.media_entry[1].clear();
   if (!CPC.driveA.file.empty()) {
     // Every flux container (.ipf/.raw/.scp/.hfe/.a2r) goes through the unified
     // content-sniffing dispatcher (flux::to_scp) into an in-memory SCP capture
@@ -426,7 +569,8 @@ bool subcycle_bridge_start() {
     // CAPS-encoder IPF, to_scp mirrors the legacy driveA the slot loader
     // already ipf_load-ed (loadSlots ran before subcycle_bridge_start).
     std::string ext;  // the INNER extension when the slot file is a .zip
-    std::vector<uint8_t> raw = read_media_file(CPC.driveA.file, ext);
+    std::string entry;
+    std::vector<uint8_t> raw = read_media_file(CPC.driveA.file, ext, entry);
     const bool flux = is_flux_ext(ext);
     if (flux) {
       b.media = flux::to_scp(raw.data(), raw.size(), ext);
@@ -438,6 +582,8 @@ bool subcycle_bridge_start() {
         (flux ? b.machine.insert_flux(b.media.data(), b.media.size())
               : b.machine.insert_disk(b.media.data(), b.media.size()));
     if (ok) {
+      b.media_path[0] = CPC.driveA.file;
+      b.media_entry[0] = entry;
       LOG_INFO("subcycle engine: drive A <- " << CPC.driveA.file);
       log_flux_writability(b);  // self-gating: silent unless drive A is flux
     } else {
@@ -452,9 +598,12 @@ bool subcycle_bridge_start() {
   // follow-up (PendingMedia carries no unit yet — beads-xsdc).
   if (!CPC.driveB.file.empty() && !ends_with(CPC.driveB.file, ".scp")) {
     std::string ext_b;
-    b.media_b = read_media_file(CPC.driveB.file, ext_b);
+    std::string entry_b;
+    b.media_b = read_media_file(CPC.driveB.file, ext_b, entry_b);
     if (!b.media_b.empty() &&
         b.machine.insert_disk(b.media_b.data(), b.media_b.size(), 1)) {
+      b.media_path[1] = CPC.driveB.file;
+      b.media_entry[1] = entry_b;
       LOG_INFO("subcycle engine: drive B <- " << CPC.driveB.file);
     } else {
       LOG_ERROR("subcycle engine: cannot attach " << CPC.driveB.file
@@ -493,8 +642,16 @@ bool subcycle_bridge_start() {
         reinterpret_cast<void*>(bdos_hook));
   }
 
-  b.next_deadline = 0;
+  // The first frame's tier, now: the composition as plugged above, and the
+  // policy with the breakpoints already loaded.
+  b.machine.recompose_active();
+  b.debug_engaged = debug_lists_engaged(b.waitbreak_armed);
+  apply_tier_policy(b);
+
+  b.pacer.unpaced();
+  b.sleep_ticks = 0;
   b.active = true;
+  subcycle_bridge_sync_regs_view();  // the baseline a register edit diffs
   LOG_INFO("subcycle engine: running the pin-level board ("
            << rom_file << ", model " << model << ")");
   return true;
@@ -588,6 +745,21 @@ const char* subcycle_bridge_effective_tier_name() {
   return "?";
 }
 
+int subcycle_bridge_effective_tier_index() {
+  using RT = subcycle::Machine::RunTier;
+  switch (g_bridge.machine.effective_run_tier()) {
+    case RT::Fast:
+      return 0;
+    case RT::Wake:
+      return 1;
+    case RT::Soldered:
+      return 2;
+    case RT::Faithful:
+      return 3;
+  }
+  return 3;
+}
+
 const char* subcycle_bridge_effective_tier_label() {
   using RT = subcycle::Machine::RunTier;
   switch (g_bridge.machine.effective_run_tier()) {
@@ -619,6 +791,40 @@ subcycle::Machine* subcycle_bridge_machine() {
   return g_bridge.active ? &g_bridge.machine : nullptr;
 }
 
+const uint8_t* subcycle_bridge_framebuffer() {
+  return g_bridge.active ? g_bridge.fb.data() : nullptr;
+}
+
+void subcycle_bridge_silicon_disc_copy_out(uint8_t* dst) {
+  Bridge& b = g_bridge;
+  if (b.active && b.machine.silicon_disc_enabled())
+    b.machine.silicon_disc_save(dst, SILICON_DISC_SIZE);
+  else
+    std::memcpy(dst, g_silicon_disc.data, SILICON_DISC_SIZE);
+}
+
+void subcycle_bridge_silicon_disc_copy_in(const uint8_t* src) {
+  Bridge& b = g_bridge;
+  if (src != nullptr)
+    std::memcpy(g_silicon_disc.data, src, SILICON_DISC_SIZE);
+  else
+    std::memset(g_silicon_disc.data, 0, SILICON_DISC_SIZE);
+  if (b.active && b.machine.silicon_disc_enabled())
+    b.machine.silicon_disc_load(g_silicon_disc.data, SILICON_DISC_SIZE);
+}
+
+void subcycle_bridge_silicon_disc_fit(bool on) {
+  Bridge& b = g_bridge;
+  if (on) silicon_disc_init(g_silicon_disc);  // idempotent
+  if (b.active && b.machine.silicon_disc_enabled() != on) {
+    if (!on && g_silicon_disc.data != nullptr)
+      b.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);
+    b.machine.enable_silicon_disc(on);
+    if (on) b.machine.silicon_disc_load(g_silicon_disc.data, SILICON_DISC_SIZE);
+  }
+  g_silicon_disc.enabled = on;
+}
+
 const Device* subcycle_bridge_fdc() {
   return g_bridge.active ? g_bridge.machine.fdc() : nullptr;
 }
@@ -626,6 +832,8 @@ const Device* subcycle_bridge_fdc() {
 void subcycle_bridge_sync_regs_view() {
   if (!g_bridge.active) return;
   const Z80Regs r = g_bridge.machine.regs();
+  g_bridge.published = r;
+  g_bridge.parked_on_fetch = false;
   z80.AF.w.l = r.af;
   z80.BC.w.l = r.bc;
   z80.DE.w.l = r.de;
@@ -647,27 +855,115 @@ void subcycle_bridge_sync_regs_view() {
   g_tstate_counter = r.tstates;  // the DevTools T-state readout
 }
 
+void subcycle_bridge_write_regs(const Z80Regs& values, uint32_t fields) {
+  Bridge& b = g_bridge;
+  if (!b.active) return;
+  // A pause or a breakpoint parks the board mid-instruction, so this must
+  // neither drop nor replay part of the instruction in flight (beads-3yl2;
+  // z80_poke() used to restart the CPU at a fresh boundary on every edit,
+  // losing e.g. the second half of a PUSH).
+  subcycle::Machine& m = b.machine;
+  const uint16_t halt_pc = b.published.pc;
+  const bool redirect = (fields & kSubcycleRegPC) != 0 && values.pc != halt_pc;
+  const bool keep_halt_pc = b.parked_on_fetch && !redirect;
+  if (b.parked_on_fetch) {
+    // Stopped on a breakpoint: the instruction shown there has only been
+    // fetched and has not run. An edit lands before it runs, so it carries on
+    // with the new values (restarting it would fetch its opcode twice); a new
+    // PC drops it. Writing the PC that is shown is no edit: the machine's own
+    // PC is already past the opcode.
+    if (redirect) {
+      m.abandon_instruction();
+    } else {
+      fields &= ~kSubcycleRegPC;
+    }
+  } else {
+    // Anywhere else the instruction in flight may have begun to commit (SP
+    // moved once, one byte written). Let it end, so the edit lands between
+    // two instructions: `reg set SP` then `reg set PC` launches code with
+    // exactly that SP. A no-op at a boundary.
+    m.finish_instruction();
+  }
+  Z80Regs r = m.regs();
+  auto take = [fields](uint32_t field, auto value, auto& out) {
+    if ((fields & field) != 0) out = value;
+  };
+  take(kSubcycleRegAF, values.af, r.af);
+  take(kSubcycleRegBC, values.bc, r.bc);
+  take(kSubcycleRegDE, values.de, r.de);
+  take(kSubcycleRegHL, values.hl, r.hl);
+  take(kSubcycleRegIX, values.ix, r.ix);
+  take(kSubcycleRegIY, values.iy, r.iy);
+  take(kSubcycleRegSP, values.sp, r.sp);
+  take(kSubcycleRegPC, values.pc, r.pc);
+  take(kSubcycleRegAFx, values.af_, r.af_);
+  take(kSubcycleRegBCx, values.bc_, r.bc_);
+  take(kSubcycleRegDEx, values.de_, r.de_);
+  take(kSubcycleRegHLx, values.hl_, r.hl_);
+  take(kSubcycleRegI, values.i, r.i);
+  take(kSubcycleRegR, values.r, r.r);
+  take(kSubcycleRegIFF1, values.iff1, r.iff1);
+  take(kSubcycleRegIFF2, values.iff2, r.iff2);
+  take(kSubcycleRegIM, values.im, r.im);
+  m.set_regfile(r);
+  // Re-publish, so the view and `published` match the machine again (a
+  // finished instruction moved other registers too). A breakpoint stop that
+  // was not redirected keeps showing the breakpoint's address.
+  subcycle_bridge_sync_regs_view();
+  if (keep_halt_pc) publish_halt_pc(b, halt_pc);
+}
+
 void subcycle_bridge_regs_to_machine() {
-  if (!g_bridge.active) return;
-  Z80Regs r = g_bridge.machine.regs();
-  r.af = z80.AF.w.l;
-  r.bc = z80.BC.w.l;
-  r.de = z80.DE.w.l;
-  r.hl = z80.HL.w.l;
-  r.af_ = z80.AFx.w.l;
-  r.bc_ = z80.BCx.w.l;
-  r.de_ = z80.DEx.w.l;
-  r.hl_ = z80.HLx.w.l;
-  r.ix = z80.IX.w.l;
-  r.iy = z80.IY.w.l;
-  r.sp = z80.SP.w.l;
-  r.pc = z80.PC.w.l;
-  r.i = z80.I;
-  r.r = z80.R;
-  r.im = z80.IM;
-  r.iff1 = z80.IFF1;
-  r.iff2 = z80.IFF2;
-  g_bridge.machine.set_regs(r);
+  Bridge const& b = g_bridge;
+  if (!b.active) return;
+  // An explicit edit of the host view: the fields that differ from what the
+  // view was last given are the ones the user changed.
+  const Z80Regs shown = b.published;
+  Z80Regs edited = shown;
+  uint32_t fields = 0;
+  auto take = [&fields](uint32_t field, auto mirror, auto& out) {
+    if (mirror == out) return;
+    out = mirror;
+    fields |= field;
+  };
+  take(kSubcycleRegAF, z80.AF.w.l, edited.af);
+  take(kSubcycleRegBC, z80.BC.w.l, edited.bc);
+  take(kSubcycleRegDE, z80.DE.w.l, edited.de);
+  take(kSubcycleRegHL, z80.HL.w.l, edited.hl);
+  take(kSubcycleRegAFx, z80.AFx.w.l, edited.af_);
+  take(kSubcycleRegBCx, z80.BCx.w.l, edited.bc_);
+  take(kSubcycleRegDEx, z80.DEx.w.l, edited.de_);
+  take(kSubcycleRegHLx, z80.HLx.w.l, edited.hl_);
+  take(kSubcycleRegIX, z80.IX.w.l, edited.ix);
+  take(kSubcycleRegIY, z80.IY.w.l, edited.iy);
+  take(kSubcycleRegSP, z80.SP.w.l, edited.sp);
+  take(kSubcycleRegPC, z80.PC.w.l, edited.pc);
+  take(kSubcycleRegI, z80.I, edited.i);
+  take(kSubcycleRegR, z80.R, edited.r);
+  take(kSubcycleRegIM, z80.IM, edited.im);
+  take(kSubcycleRegIFF1, z80.IFF1, edited.iff1);
+  take(kSubcycleRegIFF2, z80.IFF2, edited.iff2);
+  subcycle_bridge_write_regs(edited, fields);
+}
+
+Z80Regs subcycle_bridge_shown_regs() {
+  Bridge const& b = g_bridge;
+  if (!b.active) return Z80Regs{};
+  Z80Regs r = b.machine.regs();
+  if (b.parked_on_fetch) r.pc = b.published.pc;
+  return r;
+}
+
+bool subcycle_bridge_park_on_fetch(uint16_t addr) {
+  Bridge& b = g_bridge;
+  if (!b.active) return false;
+  // Armed already when the breakpoint is listed; a duplicate is refused.
+  probe_add_exec(b.machine.probe(), addr);
+  const bool parked = b.machine.run_to_fetch(addr);
+  if (parked) b.machine.probe_resume();  // this stop is the walk's to report
+  subcycle_bridge_sync_regs_view();
+  if (parked) publish_halt_pc(b, addr);
+  return parked;
 }
 
 namespace {
@@ -677,16 +973,20 @@ uint8_t to_bcd(int v) {
 }
 
 void serial_host_tx_byte(uint8_t byte, void* ctx) {
-  auto* backend = static_cast<SerialBackend*>(ctx);
-  if (backend) backend->send(byte);
+  static_cast<SerialInterface*>(ctx)->host_tx(byte);
 }
 
+void serial_card_rx_byte(uint8_t byte, void* ctx) {
+  static_cast<subcycle::Machine*>(ctx)->serial_host_rx(byte);
+}
+
+// Host -> CPC: IPC/terminal bytes, then the backend's, into the card's RX
+// FIFO -- never more than it has room for, so nothing overruns. The CPC
+// drains the FIFO by reading the DART data port; the rest wait a frame.
 void sync_serial_backend(Bridge& b) {
-  const SerialConfig sc = g_serial_interface.get_config();
-  if (!sc.enabled || sc.backend_type == SerialBackendType::Plotter) return;
-  if (g_serial_interface.backend == nullptr) return;
-  while (g_serial_interface.backend->has_data())
-    b.machine.serial_host_rx(g_serial_interface.backend->recv());
+  if (!g_serial_interface.host_wired()) return;
+  g_serial_interface.pump_rx(static_cast<size_t>(b.machine.serial_rx_room()),
+                             serial_card_rx_byte, &b.machine);
 }
 
 // Enable/plugged flags mirrored from the legacy UI toggles each frame, so the
@@ -719,16 +1019,17 @@ void sync_peripheral_flags(Bridge& b) {
     const SerialConfig sc = g_serial_interface.get_config();
     if (sc.enabled && sc.backend_type == SerialBackendType::Plotter) {
       b.machine.set_serial_plotter(true, sc.baud_rate);
-      // Drop any host_tx left from a non-plotter backend: apply_config()
-      // deletes that backend object, so a stale ctx here is a use-after-free
-      // on the next DART data write.
+      // The plotter Device consumes the bytes itself; detach the rs232 host
+      // bridge left from a non-plotter backend.
       b.machine.set_serial_host_tx(nullptr, nullptr);
     } else {
       b.machine.set_serial_plotter(false, 0);
       b.machine.set_serial_card(sc.enabled);
-      if (sc.enabled && g_serial_interface.backend) {
-        b.machine.set_serial_host_tx(serial_host_tx_byte,
-                                     g_serial_interface.backend);
+      // The ctx is the SerialInterface, which outlives the Machine; host_tx()
+      // takes a counted reference to the current backend per byte, so an
+      // apply_config() from the IPC or UI thread can swap it at any moment.
+      if (sc.enabled && g_serial_interface.backend()) {
+        b.machine.set_serial_host_tx(serial_host_tx_byte, &g_serial_interface);
       } else {
         b.machine.set_serial_host_tx(nullptr, nullptr);
       }
@@ -791,6 +1092,223 @@ void sync_symbiface(Bridge& b) {
     b.machine.symbiface_mouse_packet(mo.fifo[mo.tail]);
     mo.tail = (mo.tail + 1) % SF2_Mouse::FIFO_SIZE;
   }
+}
+
+// ---- PicoGX save channel (docs/hardware/picogx.md) ----------------------
+// The cartridge keeps one 16K save per CPR: <cart dir>/saves/<name>.SAV,
+// loaded when the cart is plugged (absent: a blank save, all 0x00 - the
+// real cart's blank contents are undocumented), written back whenever the
+// program ends a write with the stop command.
+struct PicoGxHost {
+  std::vector<uint8_t> save;    // the Device reads/writes it: live wiring
+  std::string primary;          // <cart dir>/saves/<name>.SAV
+  std::string fallback;         // its pref-path twin (empty: no pref path)
+  uint32_t seen = 0;            // the Device's commit count last written
+  bool pending = false;         // a commit is in the buffer but on no disk
+  uint32_t failed_at = 0;       // the commit count whose write failed (logged)
+  int retry_in = 0;             // frames until that write is tried again
+  bool primary_warned = false;  // the primary's failure was logged once
+};
+PicoGxHost g_pgx;
+std::string g_pgx_pref_override;  // tests: the pref dir, instead of SDL's
+
+// A failed write is tried again after this many frames (~1 s), or at once
+// when the program commits again.
+constexpr int kPgxRetryFrames = 50;
+
+std::string pgx_pref_dir() {
+  if (!g_pgx_pref_override.empty()) return g_pgx_pref_override;
+#ifdef KONCPC_SDL
+  if (char* pref = SDL_GetPrefPath("konCePCja", "konCePCja")) {
+    std::string dir = pref;
+    SDL_free(pref);
+    return dir;
+  }
+#endif
+  return {};
+}
+
+// The pref-path save of this cartridge (empty when there is no pref path),
+// named after where the cartridge is so same-named carts keep their own.
+std::string pgx_fallback_for(const std::string& cart_file,
+                             const std::string& archive_entry) {
+  const std::string dir = pgx_pref_dir();
+  if (dir.empty()) return {};
+  // weakly_canonical: the same cartridge reached through a symlinked
+  // directory names the same fallback (case is left alone).
+  std::error_code ec;
+  std::filesystem::path abs = std::filesystem::absolute(cart_file, ec);
+  if (ec) abs = cart_file;
+  const std::filesystem::path canon =
+      std::filesystem::weakly_canonical(abs, ec);
+  if (!ec) abs = canon;
+  return picogx_fallback_path(dir, abs.lexically_normal().generic_string(),
+                              archive_entry);
+}
+
+// `path` is a regular file (not a symlink, a directory, or missing).
+bool pgx_is_regular(const std::string& path) {
+  if (path.empty()) return false;
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(path, ec);
+  return !ec && std::filesystem::is_regular_file(st);
+}
+
+// Read `path` into the save buffer when it is a regular file. A symlink or a
+// directory planted there is refused (and later replaced, not written
+// through: the write renames a new file over it).
+bool pgx_read_save(const std::string& path) {
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(path, ec);
+  if (ec || !std::filesystem::exists(st)) return false;
+  if (!std::filesystem::is_regular_file(st)) {
+    LOG_ERROR("PicoGX: " << path << " is not a regular file; not loading it");
+    return false;
+  }
+  FILE* f = fopen(path.c_str(), "rb");
+  if (f == nullptr) {
+    LOG_ERROR("PicoGX: cannot read " << path);
+    return false;
+  }
+  const size_t n = fread(g_pgx.save.data(), 1, g_pgx.save.size(), f);
+  (void)n;  // a short file leaves the rest blank
+  fclose(f);
+  return true;
+}
+
+// Write the save buffer to `path` atomically: a temp file beside it, flushed
+// and closed, then renamed over it - a crash or a full disk leaves the
+// previous save whole. The temp name carries the pid: two emulators on one
+// cartridge never write the same temp file.
+bool pgx_write_save(const std::string& path) {
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(path).parent_path(),
+                                      ec);
+  const std::string tmp =
+      path + "." + std::to_string(startup_manifest_self_pid()) + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (f == nullptr) return false;
+  const bool written =
+      fwrite(g_pgx.save.data(), 1, g_pgx.save.size(), f) == g_pgx.save.size();
+  const bool flushed = fflush(f) == 0;
+  const bool closed = fclose(f) == 0;
+  if (written && flushed && closed) {
+    std::filesystem::rename(tmp, path, ec);
+    if (!ec) return true;
+  }
+  std::filesystem::remove(tmp, ec);
+  return false;
+}
+
+// Write the buffer: to the primary, or when that fails to the fallback. A
+// primary write removes the fallback twin, so the primary is the one source
+// of truth again. False when neither could be written.
+bool pgx_write_both() {
+  if (pgx_write_save(g_pgx.primary)) {
+    if (pgx_is_regular(g_pgx.fallback)) {
+      std::error_code ec;
+      std::filesystem::remove(g_pgx.fallback, ec);
+    }
+    g_pgx.primary_warned = false;
+    LOG_INFO("PicoGX: save committed to " << g_pgx.primary);
+    return true;
+  }
+  if (!g_pgx.primary_warned) {
+    LOG_ERROR("PicoGX: cannot write "
+              << g_pgx.primary << (g_pgx.fallback.empty() ? "" : "; trying ")
+              << g_pgx.fallback);
+    g_pgx.primary_warned = true;
+  }
+  if (!g_pgx.fallback.empty() && pgx_write_save(g_pgx.fallback)) {
+    LOG_INFO("PicoGX: save committed to " << g_pgx.fallback);
+    return true;
+  }
+  return false;
+}
+
+// Write the .SAV if the program committed since the last write. A failed
+// write is logged once per commit and tried again every kPgxRetryFrames
+// frames, or at once on a new commit; `force` tries now (an unplug, a stop).
+void pgx_write_pending(Bridge& b, bool force) {
+  if (g_pgx.save.empty()) return;
+  const uint32_t c = b.machine.picogx_commits();
+  if (c == g_pgx.seen && !g_pgx.pending) return;
+  if (!force && g_pgx.pending && c == g_pgx.failed_at && g_pgx.retry_in > 0) {
+    --g_pgx.retry_in;
+    return;
+  }
+  if (pgx_write_both()) {
+    g_pgx.seen = c;
+    g_pgx.pending = false;
+    g_pgx.retry_in = 0;
+    return;
+  }
+  if (!g_pgx.pending || c != g_pgx.failed_at)
+    LOG_ERROR("PicoGX: the save is not on disk (cannot write "
+              << g_pgx.primary << (g_pgx.fallback.empty() ? "" : " nor ")
+              << g_pgx.fallback << "); retrying");
+  g_pgx.pending = true;
+  g_pgx.failed_at = c;
+  g_pgx.retry_in = kPgxRetryFrames;
+}
+
+// Before the buffer goes (a swap, a rebuild, the PicoGX switched off): one
+// last write of a commit that is on no disk, and if that fails too, say so -
+// the save is lost and nothing else will tell the user.
+void pgx_release(Bridge& b) {
+  if (!g_pgx.pending) return;  // (never set without a save buffer)
+  pgx_write_pending(b, true);
+  if (g_pgx.pending)
+    LOG_ERROR(
+        "PicoGX: SAVE LOST - the cartridge's last save could not be "
+        "written to "
+        << g_pgx.primary << (g_pgx.fallback.empty() ? "" : " nor ")
+        << g_pgx.fallback);
+}
+
+void pgx_unplug(Bridge& b) {
+  pgx_release(b);
+  b.machine.attach_picogx(nullptr);  // first: the Device holds g_pgx.save
+  g_pgx = PicoGxHost{};
+}
+
+void pgx_plug(Bridge& b) {
+  pgx_unplug(b);  // the outgoing buffer, if any, is about to be replaced
+  if (!CPC.devices.picogx || CPC.model != 3 || pbCartridgeImage == nullptr)
+    return;
+  g_pgx.save.assign(0x4000, 0x00);
+  const std::string entry = slot_archive_entry(CPC.cartridge);
+  g_pgx.primary = picogx_save_path(CPC.cartridge.file, entry);
+  g_pgx.fallback = pgx_fallback_for(CPC.cartridge.file, entry);
+  // A fallback exists only when the last write could not reach the primary:
+  // a primary write removes it. So it is the save whenever it is there - no
+  // mtimes compared across two filesystems (network mounts, FAT's 2 s local
+  // stamps, clock skew).
+  if (!pgx_is_regular(g_pgx.fallback) || !pgx_read_save(g_pgx.fallback))
+    pgx_read_save(g_pgx.primary);
+  b.machine.attach_picogx(g_pgx.save.data());
+  // The real busy time is unmeasured (docs/hardware/picogx.md §2).
+  b.machine.picogx_set_busy_frames(
+      picogx_busy_frames(CPC.devices.picogx_busy_ms));
+  g_pgx.seen = b.machine.picogx_commits();
+}
+
+// The tier bench's start-of-run PicoGX save, taken (`take`) or put back in
+// place (the Device holds the buffer's address) after load_devices().
+void pgx_bench_snapshot(Bridge& b, bool take) {
+  if (take) {
+    b.bench_pgx = g_pgx.save;
+    b.bench_pgx_cart = g_pgx.primary;
+  } else if (b.bench_pgx.size() == g_pgx.save.size() &&
+             b.bench_pgx_cart == g_pgx.primary) {
+    std::copy(b.bench_pgx.begin(), b.bench_pgx.end(), g_pgx.save.begin());
+  }
+}
+
+void sync_picogx(Bridge& b) {
+  if (g_pgx.save.empty()) return;
+  b.machine.picogx_frame();  // the busy time after a commit
+  pgx_write_pending(b, false);
 }
 
 // Refresh the DS1216 SmartWatch clock from the host (smartwatch-device.md §4).
@@ -859,9 +1377,19 @@ void subcycle_bridge_sync_probe() {
   for (const auto& io : z80_list_io_breakpoints_ref())
     probe_add_io(pr, io.port, io.mask, (io.dir & IO_IN) ? 1 : 0,
                  (io.dir & IO_OUT) ? 1 : 0);
-  b.debug_engaged = waitbreak_armed || !z80_list_breakpoints_ref().empty() ||
-                    !z80_list_watchpoints_ref().empty() ||
-                    !z80_list_io_breakpoints_ref().empty();
+  // IPC events ride the same comparators but never stop the machine
+  // (process_probe_hit filters them). One atomic load each while none exist,
+  // so an event-free frame keeps the probe -- and the Fast tier -- untouched.
+  b.waitbreak_armed = waitbreak_armed;
+  b.event_exec_count = ipc_event_pc_addresses(
+      b.event_exec.data(), static_cast<int>(b.event_exec.size()));
+  for (int i = 0; i < b.event_exec_count; ++i)
+    probe_add_exec(pr, b.event_exec[i]);  // -1 on a shared address is fine
+  b.event_watch_count = ipc_event_mem_addresses(
+      b.event_watch.data(), static_cast<int>(b.event_watch.size()));
+  for (int i = 0; i < b.event_watch_count; ++i)
+    probe_add_watch(pr, b.event_watch[i], 1, /*on_read=*/0, /*on_write=*/1);
+  b.debug_engaged = debug_lists_engaged(waitbreak_armed);
 }
 
 void subcycle_bridge_request_tape_seek(uint32_t block_ordinal) {
@@ -869,6 +1397,53 @@ void subcycle_bridge_request_tape_seek(uint32_t block_ordinal) {
 }
 
 namespace {
+
+// Was this hit armed for an IPC event (sync_probe's event lists)?
+bool event_armed_for(const Bridge& b, const ProbeHit& hit) {
+  if (hit.kind == PROBE_HIT_EXEC) {
+    const uint16_t* end = b.event_exec.data() + b.event_exec_count;
+    return std::find(b.event_exec.data(), end, hit.addr) != end;
+  }
+  if (hit.kind == PROBE_HIT_MEM_WRITE) {
+    const uint16_t* end = b.event_watch.data() + b.event_watch_count;
+    return std::find(b.event_watch.data(), end, hit.addr) != end;
+  }
+  return false;
+}
+
+// Did the debugger also arm a stop that this hit can trip? The predicates
+// behind process_probe_hit answer "break" for an address no list knows (the
+// step machinery relies on that), so an event-only hit must be told apart
+// before they see it.
+bool debugger_armed_for(const Bridge& b, const ProbeHit& hit) {
+  if (hit.kind == PROBE_HIT_EXEC) {
+    if (b.waitbreak_armed && hit.addr == z80.break_point) return true;
+    for (const auto& bp : z80_list_breakpoints_ref())
+      if (bp.address == hit.addr) return true;
+    return false;
+  }
+  for (const auto& wp : z80_list_watchpoints_ref()) {
+    const unsigned len = wp.length ? wp.length : 1;
+    if (static_cast<uint16_t>(hit.addr - wp.address) < len) return true;
+  }
+  return false;
+}
+
+// Run the commands of the event hits process_probe_hit queued. Called with no
+// CpcStopCoordinationGuard held, on the frame runner while the machine is
+// parked at the hit, so a command sees the CPU exactly where it fired.
+void dispatch_event_hits(Bridge& b) {
+  if (b.event_hits.empty()) return;
+  // Taken first: a command that runs the machine queues hits of its own.
+  std::vector<ProbeHit> hits;
+  hits.swap(b.event_hits);
+  for (const ProbeHit& hit : hits) {
+    if (hit.kind == PROBE_HIT_EXEC)
+      ipc_check_pc_events(hit.addr);
+    else
+      ipc_check_mem_write_events(hit.addr, hit.data);
+  }
+}
 
 // Sole authority on what a latched probe hit MEANS. Returns 0 when the hit was
 // filtered out (already acked -- the caller may keep running), 1 when it is a
@@ -879,6 +1454,13 @@ namespace {
 // be a second side effect (beads-6561).
 int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
                       uint64_t breakpoint_generation) {
+  if (event_armed_for(b, hit)) {
+    b.event_hits.push_back(hit);
+    if (!debugger_armed_for(b, hit)) {
+      b.machine.probe_resume();
+      return 0;
+    }
+  }
   if (hit.kind == PROBE_HIT_EXEC && hit.addr == z80.break_point) {
     // The old-flavour single breakpoint (z80.break_point, mirrored into
     // the probe only while a KONCPC_WAITBREAK is in flight): report
@@ -900,6 +1482,10 @@ int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
     }
   }
   bool user_breakpoint_fired = hit.kind != PROBE_HIT_EXEC;
+  // The byte a watch hit is about. For a write it is on the data bus when
+  // the probe latches. For a read it is not there yet (the memory has not
+  // answered; the bus floats at &FF), so it is the byte at the address.
+  uint8_t watch_value = hit.data;
   if (hit.kind == PROBE_HIT_EXEC) {
     if (!z80_probe_exec_should_break(hit.addr, user_breakpoint_fired)) {
       b.machine.probe_resume();
@@ -912,13 +1498,52 @@ int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
     // master cycle (one-tick write latch), and run_frame parks on the tick
     // the probe latched — peek_mem still reads the pre-write value here.
     const uint8_t old_val = b.machine.peek_mem(hit.addr);
-    if (!z80_probe_watch_should_break(hit.addr, hit.data, is_write, old_val)) {
+    if (!is_write) watch_value = old_val;
+    if (!z80_probe_watch_should_break(hit.addr, watch_value, is_write,
+                                      old_val)) {
       b.machine.probe_resume();
       return 0;
     }
     z80.watchpoint_old = old_val;
   }
+  if (hit.kind == PROBE_HIT_IO_READ || hit.kind == PROBE_HIT_IO_WRITE) {
+    // The comparator knows the port and the direction; the condition and
+    // the pass count of the I/O breakpoint are the host's to judge. Until
+    // this filter existed a condition on an I/O breakpoint was accepted and
+    // then ignored: every access to the port stopped the machine.
+    if (!z80_probe_io_should_break(hit.addr, hit.data,
+                                   hit.kind == PROBE_HIT_IO_WRITE)) {
+      b.machine.probe_resume();
+      return 0;
+    }
+  }
   b.machine.probe_resume();  // edge consumed: resume continues mid-instruction
+  if (hit.kind != PROBE_HIT_EXEC) {
+    // A watch / I/O hit latches mid-instruction: the access itself is still
+    // in flight (a write reaches RAM a tick later) and so is the rest of the
+    // instruction, while PC already points past it.  Stopping there showed
+    // memory without the very write that stopped it (WP_VAL=22 beside a RAM
+    // byte still 01) and registers half-updated (an LDIR's BC / DE before the
+    // byte moved).  Finish the instruction - for a repeating block
+    // instruction, the iteration - so the stop is a clean boundary, as the
+    // `wait bp` help promises ("just past the instruction that made the
+    // access").
+    //
+    // The rest of the instruction can make another watched access (PUSH or
+    // LD (nn),HL into a 2-byte watch, an LDIR with source and destination
+    // both watched). It is part of this one stop, which keeps the first
+    // hit's address, value and pre-write OLD: left latched, it came back
+    // after the resume as a second stop, one instruction late, with an OLD
+    // that was the byte just written. An event armed on it still fires.
+    std::vector<ProbeHit> same_instruction;
+    if (!b.machine.finish_instruction(&same_instruction))
+      LOG_ERROR("watch stop at " << std::hex << hit.addr
+                                 << ": the instruction did not finish within "
+                                    "the tick bound; stopping mid-instruction");
+    for (const ProbeHit& more : same_instruction)
+      if (event_armed_for(b, more)) b.event_hits.push_back(more);
+    b.machine.probe_resume();  // no latch survives the committed stop
+  }
   if (hit.kind == PROBE_HIT_EXEC) {
     z80.breakpoint_reached = 1;
     // Clear the watchpoint flag: it was only ever set, never cleared on a
@@ -926,12 +1551,14 @@ int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
     // still read as "a watchpoint did this" -- and any consumer reporting
     // WATCH= from it published stale WP_ADDR/VAL/OLD forever after.
     z80.watchpoint_reached = 0;
-    z80.PC.w.l =
-        hit.addr;  // the halted instruction's identity (spec: probe §3)
+    publish_halt_pc(b, hit.addr);
   } else {
     z80.watchpoint_reached = 1;
     z80.watchpoint_addr = hit.addr;
-    z80.watchpoint_value = hit.data;
+    z80.watchpoint_value = watch_value;
+    z80.watchpoint_io = hit.kind == PROBE_HIT_IO_READ    ? 1
+                        : hit.kind == PROBE_HIT_IO_WRITE ? 2
+                                                         : 0;
   }
   z80_record_probe_hit_source(user_breakpoint_fired);
   z80_remove_ephemeral_breakpoints_while_coordinated();
@@ -943,12 +1570,76 @@ int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
 
 }  // namespace
 
+// Chip-state views: CRTC / Gate Array / PSG windows, the topbar mode readout
+// and the IPC context line (rom:LO,...) read these legacy structs; publish the
+// Devices' pin-level truth. debug_sync runs it once per frame, and every path
+// that moves the machine while it is paused (a step, a snapshot load) must run
+// it too, or those views keep describing the state before the move
+// (beads-szc0: after stepping the firmware's ROM-switching OUT, rom:LO still
+// showed the pre-pause latch while the CPU view had the RAM paged in).
+void subcycle_bridge_sync_chip_views() {
+  if (!g_bridge.active) return;
+  Bridge& b = g_bridge;
+  CrtcRegs cr{};
+  crtc_peek(b.machine.crtc(), &cr);
+  std::memcpy(CRTC.registers, cr.reg, sizeof(cr.reg));
+  CRTC.reg_select = cr.reg_select;
+  CRTC.crtc_type = cr.type;
+  // The deep 6845 counters the IPC chip-state query prints (Wave-1 peek
+  // cutover): every one is real chip state, straight off the Device.
+  CRTC.char_count = cr.hcc;
+  CRTC.line_count = cr.vcc;
+  CRTC.raster_count = cr.ra;
+  CRTC.hsw_count = cr.hsw;
+  CRTC.vsw_count = cr.vsw;
+  CRTC.addr = cr.ma;
+  CRTC.reg5 = cr.vta;
+  CRTC.sl_count = static_cast<unsigned char>(cr.scanline);
+  // Plus PRI scanline (asic_debug reads CRTC.interrupt_sl; 0 = PRI off,
+  // matching the legacy semantics and the classic machines).
+  {
+    AsicRegs ar{};
+    asic_peek(b.machine.asic(), &ar);
+    CRTC.interrupt_sl = ar.pri_line;
+  }
+  // Drive mechanics for the status surfaces (drive LED / IPC drive query):
+  // the physical head position per unit and the motor latch, off the FDC.
+  {
+    FdcRegs fr{};
+    fdc_peek(b.machine.fdc(), &fr);
+    driveA.current_track = fr.track[0];
+    driveB.current_track = fr.track[1];
+    FDC.motor = fr.motor;
+  }
+  GateArrayRegs ga{};
+  ga_peek(b.machine.gate_array(), &ga);
+  GateArray.pen = ga.pen;
+  std::memcpy(GateArray.ink_values, ga.ink, sizeof(ga.ink));
+  GateArray.scr_mode = ga.mode;
+  GateArray.requested_scr_mode = ga.req_mode;
+  GateArray.ROM_config = ga.rom_config;
+  GateArray.RAM_config = ga.ram_config;
+  GateArray.sl_count = ga.sl_count;
+  GateArray.hs_count = ga.hs_count;
+  GateArray.RAM_bank = ga.ram_config & 7;  // the banking field of &7Fxx fn 3
+  {
+    MemRegs mr{};
+    mem_peek(b.machine.mem(), &mr);
+    GateArray.upper_ROM = mr.rom_select;  // the &DFxx upper-ROM latch
+  }
+  PsgRegs ps{};
+  psg_peek(b.machine.psg(), &ps);
+  std::memcpy(PSG.RegisterAY.Index, ps.reg, sizeof(ps.reg));
+  PSG.reg_select = ps.sel;
+}
+
 int subcycle_bridge_debug_sync() {
   Bridge& b = g_bridge;
   // Media truth for the UI (fdc-device.md §10): the legacy save-on-eject and
   // "disc altered" indicators read driveA.altered.
   driveA.altered = b.machine.disk_dirty();
   driveB.altered = fdc_media_dirty_unit(b.machine.fdc(), 1) != 0;
+  g_ide_altered.store(b.machine.symbiface_dirty(), std::memory_order_relaxed);
   // Each peripheral's once-per-frame host<->Device sync, named (each inlines
   // at -O2). Order is independent — they touch disjoint Devices.
   sync_peripheral_flags(b);  // enable/plugged flags from the legacy UI toggles
@@ -956,6 +1647,7 @@ int subcycle_bridge_debug_sync() {
   sync_m4_command(b);        // execute a latched M4 command host-side (§3)
   sync_symbiface(b);         // DS12887 clock + PS/2 FIFO drain
   sync_smartwatch(b);        // DS1216 clock refresh
+  sync_picogx(b);            // PicoGX: write the .SAV after a commit
   sync_amx_mouse(b);         // drain the mickey accumulator into the Device
   if (!b.active) return 0;
 
@@ -1014,18 +1706,14 @@ int subcycle_bridge_debug_sync() {
     if (seek != ~uint32_t{0}) b.machine.tape_seek(seek);
   }
 
-  // Decoded-bits scope (BITS mode): drain the deck's decoded data bits into the
-  // UI ring. The sub-cycle deck knows each bit (hw/tape.cpp pulse_done); the
-  // legacy tape.cpp path that used to fill tape_decoded_buf never runs here.
+  // Decoded-bits scope (BITS mode): drain the deck's decoded data bits into
+  // g_host_tape's ring. The sub-cycle deck knows each bit (hw/tape.cpp
+  // pulse_done).
   {
     uint8_t bits[256];
     const int nbits =
         b.machine.tape_drain_bits(bits, static_cast<int>(sizeof(bits)));
-    for (int i = 0; i < nbits; ++i) {
-      imgui_state.tape_decoded_buf[imgui_state.tape_decoded_head] = bits[i];
-      imgui_state.tape_decoded_head = (imgui_state.tape_decoded_head + 1) %
-                                      ImGuiUIState::TAPE_DECODED_SAMPLES;
-    }
+    for (int i = 0; i < nbits; ++i) host_tape_push_decoded(bits[i]);
   }
 
   // Current-block counter: the legacy pbTapeBlock the tape UI tracks never
@@ -1035,70 +1723,21 @@ int subcycle_bridge_debug_sync() {
   // ordinal so it follows playback and the buttons enable/seek correctly. Both
   // the deck and tape_scan_blocks count CDT blocks in the same order, so the
   // ordinal indexes the host offsets table directly (clamped for safety).
-  if (!imgui_state.tape_block_offsets.empty()) {
+  if (!g_host_tape.block_offsets.empty()) {
     TapeRegs tr{};
     tape_peek(b.machine.tape(), &tr);
     if (tr.attached) {
-      const int nblk = static_cast<int>(imgui_state.tape_block_offsets.size());
-      imgui_state.tape_current_block = static_cast<int>(tr.block) >= nblk
-                                           ? nblk - 1
-                                           : static_cast<int>(tr.block);
+      const int nblk = static_cast<int>(g_host_tape.block_offsets.size());
+      g_host_tape.current_block = static_cast<int>(tr.block) >= nblk
+                                      ? nblk - 1
+                                      : static_cast<int>(tr.block);
     }
   }
 
-  // Chip-state views: CRTC / Gate Array / PSG windows (and the topbar mode
-  // readout) read these legacy structs; publish the Devices' pin-level truth.
-  CrtcRegs cr{};
-  crtc_peek(b.machine.crtc(), &cr);
-  std::memcpy(CRTC.registers, cr.reg, sizeof(cr.reg));
-  CRTC.reg_select = cr.reg_select;
-  CRTC.crtc_type = cr.type;
-  // The deep 6845 counters the IPC chip-state query prints (Wave-1 peek
-  // cutover): every one is real chip state, straight off the Device.
-  CRTC.char_count = cr.hcc;
-  CRTC.line_count = cr.vcc;
-  CRTC.raster_count = cr.ra;
-  CRTC.hsw_count = cr.hsw;
-  CRTC.vsw_count = cr.vsw;
-  CRTC.addr = cr.ma;
-  CRTC.reg5 = cr.vta;
-  CRTC.sl_count = static_cast<unsigned char>(cr.scanline);
-  // Plus PRI scanline (asic_debug reads CRTC.interrupt_sl; 0 = PRI off,
-  // matching the legacy semantics and the classic machines).
-  {
-    AsicRegs ar{};
-    asic_peek(b.machine.asic(), &ar);
-    CRTC.interrupt_sl = ar.pri_line;
-  }
-  // Drive mechanics for the status surfaces (drive LED / IPC drive query):
-  // the physical head position per unit and the motor latch, off the FDC.
-  {
-    FdcRegs fr{};
-    fdc_peek(b.machine.fdc(), &fr);
-    driveA.current_track = fr.track[0];
-    driveB.current_track = fr.track[1];
-    FDC.motor = fr.motor;
-  }
-  GateArrayRegs ga{};
-  ga_peek(b.machine.gate_array(), &ga);
-  GateArray.pen = ga.pen;
-  std::memcpy(GateArray.ink_values, ga.ink, sizeof(ga.ink));
-  GateArray.scr_mode = ga.mode;
-  GateArray.requested_scr_mode = ga.req_mode;
-  GateArray.ROM_config = ga.rom_config;
-  GateArray.RAM_config = ga.ram_config;
-  GateArray.sl_count = ga.sl_count;
-  GateArray.hs_count = ga.hs_count;
-  GateArray.RAM_bank = ga.ram_config & 7;  // the banking field of &7Fxx fn 3
-  {
-    MemRegs mr{};
-    mem_peek(b.machine.mem(), &mr);
-    GateArray.upper_ROM = mr.rom_select;  // the &DFxx upper-ROM latch
-  }
+  subcycle_bridge_sync_chip_views();
+
   PsgRegs ps{};
   psg_peek(b.machine.psg(), &ps);
-  std::memcpy(PSG.RegisterAY.Index, ps.reg, sizeof(ps.reg));
-  PSG.reg_select = ps.sel;
 
   // Feed the DevTools PSG oscilloscope. g_psg_scope had NO writer at all --
   // the legacy core used to fill it, engine=1 never did, so the Audio State
@@ -1115,9 +1754,44 @@ int subcycle_bridge_debug_sync() {
 
   auto commit_real_stop = [&](const ProbeHit& hit) {
     if (!b.pending_real_stop) return true;  // legacy KONCPC_WAITBREAK
+    // What the stop is announced as: the hit itself. An execution breakpoint
+    // stops at its own address. A watch or an I/O hit stops inside the
+    // instruction that made the access, and its PC is whatever the registers
+    // then show, so it is left for the announcement to read.
+    CpcRunCause stop;
+    stop.addr = hit.addr;
+    switch (hit.kind) {
+      case PROBE_HIT_EXEC:
+        stop.reason = CpcStopReason::Breakpoint;
+        stop.has_pc = true;
+        stop.pc = hit.addr;
+        break;
+      case PROBE_HIT_MEM_READ:
+      case PROBE_HIT_MEM_WRITE:
+        stop.reason = CpcStopReason::Watchpoint;
+        stop.access = hit.kind == PROBE_HIT_MEM_READ ? 1 : 2;
+        // As process_probe_hit() published it: the byte written, or the
+        // byte the read returns.
+        stop.value = z80.watchpoint_value;
+        if (hit.kind == PROBE_HIT_MEM_WRITE)
+          stop.old_value = z80.watchpoint_old;
+        break;
+      default:  // PROBE_HIT_IO_READ, PROBE_HIT_IO_WRITE
+        stop.reason = CpcStopReason::IoBreakpoint;
+        stop.access = hit.kind == PROBE_HIT_IO_READ ? 1 : 2;
+        // An OUT has its byte on the bus when the probe latches. An IN does
+        // not: the device has not answered, and there is nothing to report.
+        if (hit.kind == PROBE_HIT_IO_WRITE) stop.value = hit.data;
+        break;
+    }
+    // The hit hook (`wait bp`) is given the PC the announcement reads, never
+    // the watched address or the port: those are not where the CPU is.
+    word const hook_pc = hit.kind == PROBE_HIT_EXEC
+                             ? static_cast<word>(hit.addr)
+                             : subcycle_bridge_shown_regs().pc;
     bool const committed = cpc_commit_breakpoint_stop(
-        b.pending_stop_epoch, b.pending_stop_generation,
-        static_cast<word>(hit.addr), hit.kind != PROBE_HIT_EXEC);
+        b.pending_stop_epoch, b.pending_stop_generation, stop, hook_pc,
+        hit.kind != PROBE_HIT_EXEC);
     b.pending_real_stop = false;
     b.pending_stop_epoch = 0;
     b.pending_stop_generation = 0;
@@ -1138,7 +1812,7 @@ int subcycle_bridge_debug_sync() {
     // live mid-fetch PC. Re-publish the halted instruction's identity, the
     // same value process_probe_hit() set (probe spec §3) — otherwise `reg get
     // PC` and the disassembly view point one fetch past the breakpoint.
-    if (hit.kind == PROBE_HIT_EXEC) z80.PC.w.l = hit.addr;
+    if (hit.kind == PROBE_HIT_EXEC) publish_halt_pc(b, hit.addr);
     if (disposition != ProbeDisposition::kBreak) return 0;
     return commit_real_stop(hit) ? 1 : 0;
   }
@@ -1153,6 +1827,7 @@ int subcycle_bridge_debug_sync() {
                                       coordination.breakpoint_generation());
     }
   }
+  dispatch_event_hits(b);
   if (has_hit) {
     if (disposition == 0) return 0;
     return commit_real_stop(hit) ? 1 : 0;
@@ -1166,7 +1841,11 @@ void subcycle_bridge_reset() {
 
 namespace {
 // defined with the media swap machinery
-void flush_dirty_media_unit(Bridge& b, uint8_t unit);
+enum class DiscFate : uint8_t {
+  kLeaves,  // swapped out or ejected
+  kStays,   // the machine is rebuilt around it and reads its file again
+};
+void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate);
 void flush_sf2_ide(Bridge& b);
 }  // namespace
 
@@ -1186,33 +1865,39 @@ void flush_sf2_ide(Bridge& b) {
       LOG_ERROR("subcycle engine: short write saving IDE " << b.ide_path[d]);
   }
   b.machine.symbiface_mark_clean();
+  g_ide_altered.store(false, std::memory_order_relaxed);
 }
 }  // namespace
 
+bool subcycle_bridge_ide_altered() {
+  return g_ide_altered.load(std::memory_order_relaxed);
+}
+
+void subcycle_bridge_write_back_discs() {
+  Bridge& b = g_bridge;
+  if (!b.active) return;
+  // a commit made while debugger-stepping never ran debug_sync: pick it up
+  // (as subcycle_bridge_stop does) before pgx_release looks at `pending`
+  pgx_write_pending(b, true);
+  // the discs leave with the process, as on an eject
+  flush_dirty_media_unit(b, 0, DiscFate::kLeaves);
+  flush_dirty_media_unit(b, 1, DiscFate::kLeaves);
+  flush_sf2_ide(b);  // and the IDE images theirs (beads-ssqd)
+  // and the PicoGX a commit still on no disk: one last write, SAVE LOST if
+  // that fails too - the buffer goes with the process
+  pgx_release(b);
+}
+
 void subcycle_bridge_stop() {
   Bridge& b = g_bridge;
-  flush_dirty_media_unit(b, 0);  // shutdown: both discs keep their writes
-  flush_dirty_media_unit(b, 1);
+  pgx_write_pending(b, true);  // a commit the last frame's sync has not written
+  // a rebuild: both discs keep their writes
+  flush_dirty_media_unit(b, 0, DiscFate::kStays);
+  flush_dirty_media_unit(b, 1, DiscFate::kStays);
   flush_sf2_ide(b);  // and the IDE images keep theirs
   if (g_silicon_disc.enabled && g_silicon_disc.data != nullptr)
     b.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);
-  if (b.fbsurf != nullptr) {
-    SDL_DestroySurface(b.fbsurf);
-    b.fbsurf = nullptr;
-  }
-  if (b.scanline_surface != nullptr) {
-    SDL_DestroySurface(b.scanline_surface);
-    b.scanline_surface = nullptr;
-  }
-  if (b.scanline_fbconv != nullptr) {
-    SDL_DestroySurface(b.scanline_fbconv);
-    b.scanline_fbconv = nullptr;
-  }
-  b.scanline_fb.clear();
-  if (b.fbconv != nullptr) {
-    SDL_DestroySurface(b.fbconv);
-    b.fbconv = nullptr;
-  }
+  b.presenter.reset();
   // A restart builds a fresh Machine, so every one-shot "already fitted" latch
   // has to fall with it. Left set, they silently unfit the M4 and the Symbiface
   // IDE on the next subcycle_bridge_start() -- the gates there are
@@ -1226,6 +1911,9 @@ void subcycle_bridge_stop() {
   b.pending_real_stop = false;
   b.pending_stop_epoch = 0;
   b.pending_stop_generation = 0;
+  b.event_hits.clear();  // their commands target the old machine too
+  b.published = Z80Regs{};
+  b.parked_on_fetch = false;
   b.machine.clear_taps();
   b.active = false;
 }
@@ -1233,11 +1921,14 @@ void subcycle_bridge_stop() {
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
-                                  uint8_t unit) {
+                                  uint8_t unit, std::string path,
+                                  std::string archive_entry) {
   Bridge& b = g_bridge;
   if (!b.active || bytes.empty()) return;
   std::scoped_lock const lock(b.swap_mutex);
   b.swap_bytes = std::move(bytes);
+  b.swap_path = std::move(path);
+  b.swap_entry = std::move(archive_entry);
   b.swap_unit.store(unit & 1, std::memory_order_release);
   b.swap_kind.store(flux ? PendingMedia::kFlux : PendingMedia::kDisk,
                     std::memory_order_release);
@@ -1314,10 +2005,16 @@ void subcycle_bridge_mf2_stop() {
   g_bridge.mf2_stop.store(true, std::memory_order_release);
 }
 
+void subcycle_bridge_set_picogx_pref_dir_for_test(const std::string& dir) {
+  g_pgx_pref_override = dir;
+}
+
 void subcycle_bridge_attach_cartridge() {
   if (!g_bridge.active || pbCartridgeImage == nullptr) return;
-  g_bridge.machine.attach_cartridge(pbCartridgeImage.get(),
-                                    static_cast<size_t>(32) * 0x4000);
+  // the outgoing cartridge's last commit, before its save buffer goes
+  pgx_write_pending(g_bridge, true);
+  g_bridge.machine.attach_cartridge(pbCartridgeImage.get(), cpr_image_bytes());
+  pgx_plug(g_bridge);
 }
 
 void subcycle_bridge_attach_rom_slot(int slot, const uint8_t* rom16k) {
@@ -1331,13 +2028,25 @@ void subcycle_bridge_eject_media(uint8_t unit) {
   if (!b.active) return;
   std::scoped_lock const lock(b.swap_mutex);
   b.swap_bytes.clear();
+  b.swap_path.clear();
+  b.swap_entry.clear();
   b.swap_unit.store(unit & 1, std::memory_order_release);
   b.swap_kind.store(PendingMedia::kEject, std::memory_order_release);
 }
 
+namespace {
+void apply_pending_media(Bridge& b);  // defined with the frame loop below
+}  // namespace
+
 bool subcycle_bridge_pull_drive_view(uint8_t unit) {
   Bridge& b = g_bridge;
   if (!b.active) return false;
+  // A load or eject made while the machine is paused is only queued: the Z80
+  // thread applies it at its next frame boundary, which never comes while
+  // paused. Pulling now would read the outgoing disc over the host view the
+  // load just filled, and a later push would cancel the queued swap and lose
+  // the load. The caller holds the pause lease, so apply it here first.
+  apply_pending_media(b);
   unit = unit & 1;
   t_drive* drive = unit == 0 ? &driveA : &driveB;
   size_t len = 0;
@@ -1368,6 +2077,8 @@ bool subcycle_bridge_push_drive_view(uint8_t unit) {
       b.swap_kind.load(std::memory_order_acquire) != PendingMedia::kNone) {
     b.swap_kind.store(PendingMedia::kNone, std::memory_order_release);
     b.swap_bytes.clear();
+    b.swap_path.clear();
+    b.swap_entry.clear();
   }
 
   size_t cur_len = 0;
@@ -1425,14 +2136,50 @@ namespace {
 // place; when it diverged, write it back to its file — a real CPC's writes
 // land on the real disc. Called before the buffer is replaced or dropped.
 
+// Where the writes to a disc read out of an archive go: a DSK named after
+// the entry, in the archive's directory. The archive is never written; it
+// holds other entries, and a raw image under its name is no archive at all
+// (beads-lels). A file already there is somebody's disc, possibly this
+// entry's writes from an earlier session, so the first free name of
+// NAME.dsk, NAME-2.dsk, NAME-3.dsk ... is taken. Empty: none is free.
+std::string dsk_beside_archive(const std::string& archive,
+                               const std::string& entry) {
+  namespace fs = std::filesystem;
+  // The entry's own name only: an archive's directories (with either
+  // separator) and any ".." in them say nothing about where to write.
+  const size_t slash = entry.find_last_of("/\\");
+  std::string stem =
+      fs::path(slash == std::string::npos ? entry : entry.substr(slash + 1))
+          .stem()
+          .string();
+  if (stem.empty() || stem == "." || stem == "..")
+    stem = fs::path(archive).stem().string();
+  const fs::path dir = fs::path(archive).parent_path();
+  constexpr int kMaxNames = 999;
+  for (int n = 1; n <= kMaxNames; ++n) {
+    const fs::path candidate =
+        dir /
+        (n == 1 ? stem + ".dsk" : stem + "-" + std::to_string(n) + ".dsk");
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(candidate, ec)))
+      return candidate.string();
+  }
+  return {};
+}
+
 // Shared write-back core for drive A and drive B.
-void flush_dirty_media_unit(Bridge& b, uint8_t unit) {
+void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate) {
+  unit &= 1;
   std::vector<uint8_t>& buf = unit == 0 ? b.media : b.media_b;
-  const std::string& path = unit == 0 ? CPC.driveA.file : CPC.driveB.file;
+  // The disc's own file, not CPC.driveA/B.file: by the time a load's swap
+  // is applied that names the incoming disc, and this one's bytes would be
+  // written over it (beads-11us).
+  const std::string& source = b.media_path[unit];
+  const bool archived = !b.media_entry[unit].empty();
   bool& altered = unit == 0 ? driveA.altered : driveB.altered;
   const char* label = unit == 0 ? "drive A" : "drive B";
   if (fdc_media_dirty_unit(b.machine.fdc(), unit) == 0) return;
-  if (buf.empty() || path.empty()) return;
+  if (buf.empty() || source.empty()) return;
   // A dirty writable-flux disc (drive A) must be re-encoded to a flux container
   // (scp_from_disk over the dirty map) before write-back — the format-picker UI
   // is Stage 4. `buf` here is the pristine SCP, so writing it back would
@@ -1445,6 +2192,14 @@ void flush_dirty_media_unit(Bridge& b, uint8_t unit) {
           "(Stage 4) — writes are live in the overlay");
       return;
     }
+  }
+  const std::string path =
+      archived ? dsk_beside_archive(source, b.media_entry[unit]) : source;
+  if (path.empty()) {
+    LOG_ERROR("subcycle engine: no free name beside "
+              << source << " for the written " << label
+              << " DSK; its writes are not saved");
+    return;
   }
   FILE* f = fopen(path.c_str(), "wb");
   if (f == nullptr) {
@@ -1461,6 +2216,23 @@ void flush_dirty_media_unit(Bridge& b, uint8_t unit) {
   fdc_media_mark_clean_unit(b.machine.fdc(), unit);
   altered = false;
   LOG_INFO("subcycle engine: " << label << " DSK written back to " << path);
+  if (!archived) return;
+  LOG_INFO("subcycle engine: " << source << " is an archive and was not "
+                               << "written; its disc now lives in " << path);
+  // Any thread may stage; the main thread puts it on the Recent list.
+  ipc_mru_stage(&t_CPC::mru_disks, path);
+  if (fate != DiscFate::kStays) return;
+  // The disc stays in the drive and the rebuilt machine reads the drive's
+  // file again: from the archive that would be the disc without its writes.
+  std::string& slot_file = unit == 0 ? CPC.driveA.file : CPC.driveB.file;
+  const bool slot_names_it = slot_file == source;
+  b.media_path[unit] = path;  // `source` is this string: last use is above
+  b.media_entry[unit].clear();
+  if (!slot_names_it) return;
+  slot_file = path;
+  const MediaSlot slot = unit == 0 ? MediaSlot::DriveA : MediaSlot::DriveB;
+  media_note(slot, true, path);
+  media_changed(slot);
 }
 
 void apply_pending_media(Bridge& b) {
@@ -1481,8 +2253,13 @@ void apply_pending_media(Bridge& b) {
         b.swap_bytes.clear();
         break;
       }
-      flush_dirty_media_unit(b, unit);  // the outgoing disc keeps its writes
+      // the outgoing disc keeps its writes
+      flush_dirty_media_unit(b, unit, DiscFate::kLeaves);
       buf = std::move(b.swap_bytes);
+      b.media_path[unit] = std::move(b.swap_path);
+      b.media_entry[unit] = std::move(b.swap_entry);
+      b.swap_path.clear();
+      b.swap_entry.clear();
       const bool ok = (kind == PendingMedia::kFlux)
                           ? b.machine.insert_flux(buf.data(), buf.size())
                           : b.machine.insert_disk(buf.data(), buf.size(), unit);
@@ -1494,12 +2271,22 @@ void apply_pending_media(Bridge& b) {
         LOG_ERROR("subcycle engine: drive "
                   << drive << " hot-swap rejected (bad image)");
         b.machine.eject_disk(unit);
+        b.media_path[unit].clear();
+        b.media_entry[unit].clear();
       }
+      // The host announced the load when it queued it; this is the moment the
+      // FDC actually holds the new disc. A listing pulled in between saw the
+      // outgoing medium, so readers must look again.
+      dsk_media_changed(unit);
       break;
     }
     case PendingMedia::kEject:
-      flush_dirty_media_unit(b, unit);  // the outgoing disc keeps its writes
+      // the outgoing disc keeps its writes
+      flush_dirty_media_unit(b, unit, DiscFate::kLeaves);
       b.machine.eject_disk(unit);
+      b.media_path[unit].clear();
+      b.media_entry[unit].clear();
+      dsk_media_changed(unit);
       LOG_INFO("subcycle engine: drive " << drive << " ejected");
       break;
     case PendingMedia::kTape: {
@@ -1530,13 +2317,38 @@ void subcycle_bridge_apply_pending_media() {
   apply_pending_media(g_bridge);
 }
 
+namespace {
+
+// Applies PacingThreadRule to the frame runner, the calling thread: the GUI's
+// Z80 thread in one loop and the main thread in the other. Calls the host
+// only when the answer changes.
+void pacing_thread(Bridge& b, bool paced, uint64_t busy_us) {
+  std::thread::id const self = std::this_thread::get_id();
+  if (b.pacing_owner != self) {
+    b.pacing_owner = self;
+    b.pacing_rule = PacingThreadRule{};
+    b.pacing_thread = false;
+  }
+  bool const want = b.pacing_rule.frame(paced, busy_us);
+  if (want == b.pacing_thread) return;
+  b.pacing_thread = want;
+  host_pacing_thread(want, PacingThreadRule::kPeriodUs, kPacingBusyUs);
+}
+
+}  // namespace
+
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
-                                                  SDL_Surface* dst,
+                                                  HostSurface* dst,
                                                   bool limit) {
   Bridge& b = g_bridge;
   if (!b.active) return g_empty_audio;
+  if (g_paced.load(std::memory_order_relaxed) != limit) {
+    g_paced.store(limit, std::memory_order_relaxed);
+  }
+  // When the frame began, for pacing_thread (a paced frame only).
+  const uint64_t frame_start = limit ? host_perf_counter() : 0;
 
   // Tier benchmark slice (before the real frame: last frame's audio is
   // consumed, and the real frame repaints the whole framebuffer after us).
@@ -1551,19 +2363,19 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
       b.bench_frames = 0;
       b.bench_secs = 0.0;
       b.bench_snap = b.machine.save_devices();
+      pgx_bench_snapshot(b, true);
     }
-    const uint64_t freq = SDL_GetPerformanceFrequency();
-    const uint64_t slice_end = SDL_GetPerformanceCounter() + (freq * 12 / 1000);
+    const uint64_t freq = host_perf_frequency();
+    const uint64_t slice_end = host_perf_counter() + (freq * 12 / 1000);
     b.machine.set_run_tier(kBench[b.bench_tier]);
     // Per tier: up to 100 frames or 1.0 s of accumulated bench time,
     // whichever first — fast tiers finish in a few slices, the Microscope
     // tiers spread over ~1.5 s of real frames each; ~3.5-5 s total.
     while (b.bench_frames < 100 && b.bench_secs < 1.0 &&
-           SDL_GetPerformanceCounter() < slice_end) {
-      const uint64_t t0 = SDL_GetPerformanceCounter();
+           host_perf_counter() < slice_end) {
+      const uint64_t t0 = host_perf_counter();
       b.machine.run_frame();
-      b.bench_secs +=
-          static_cast<double>(SDL_GetPerformanceCounter() - t0) / freq;
+      b.bench_secs += static_cast<double>(host_perf_counter() - t0) / freq;
       b.bench_frames++;
     }
     if (b.bench_frames >= 100 ||
@@ -1573,15 +2385,19 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
                              : -1,
           std::memory_order_relaxed);
       b.machine.load_devices(b.bench_snap);
+      pgx_bench_snapshot(b, false);
       b.bench_frames = 0;
       b.bench_secs = 0.0;
       if (++b.bench_tier >= 4) {
         b.bench_tier = -1;  // done; state restored, policy re-resolves below
         b.bench_snap.clear();
         b.bench_snap.shrink_to_fit();
+        b.bench_pgx.clear();
+        b.bench_pgx.shrink_to_fit();
       }
     } else {
       b.machine.load_devices(b.bench_snap);  // partial slice: restore, resume
+      pgx_bench_snapshot(b, false);
     }  // this tier next frame
   }
 
@@ -1593,28 +2409,7 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   // input for free — they all end in the app's published matrix.
   for (uint8_t row = 0; row < 16; ++row) b.machine.set_key_row(row, rows[row]);
 
-  if (!b.tier_env_pinned) {  // env pins the tier for bench/harness runs
-    using RT = subcycle::Machine::RunTier;
-    RT want = RT::Fast;
-    switch (b.tier_policy) {
-      case BridgeTierPolicy::Auto:
-        want = b.debug_engaged ? RT::Wake : RT::Fast;
-        break;
-      case BridgeTierPolicy::Fast:
-        want = RT::Fast;
-        break;
-      case BridgeTierPolicy::Wake:
-        want = RT::Wake;
-        break;
-      case BridgeTierPolicy::Soldered:
-        want = RT::Soldered;
-        break;
-      case BridgeTierPolicy::Faithful:
-        want = RT::Faithful;
-        break;
-    }
-    if (b.machine.run_tier() != want) b.machine.set_run_tier(want);
-  }
+  apply_tier_policy(b);
 
   // The probe stops run_frame EARLY on every candidate hit, and machine.h's
   // contract is "ack + run again to continue the frame". That continuation was
@@ -1630,7 +2425,8 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   // are not pure (z80_bp_should_fire increments hit_count, so pass counts
   // would double-count) and z80_probe_exec_should_break republishes the PC.
   // A hit that breaks is recorded here and handed to the sync unre-evaluated.
-  bool spliced = false;  // did a filtered hit force a mid-frame re-entry?
+  bool spliced = false;    // did a filtered hit force a mid-frame re-entry?
+  bool completed = false;  // did the frame run to its end?
   for (int guard = 0; guard < kMaxProbeContinues; ++guard) {
     ProbeHit hit{};
     bool has_hit = false;
@@ -1651,7 +2447,11 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
                                         coordination.breakpoint_generation());
       }
     }
-    if (!has_hit) break;  // frame ran to completion
+    dispatch_event_hits(b);
+    if (!has_hit) {  // frame ran to completion
+      completed = true;
+      break;
+    }
     if (disposition != 0) {
       b.pending_hit_disposition = ProbeDisposition::kBreak;  // sync reports it
       b.pending_hit = hit;
@@ -1668,23 +2468,30 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
     }
   }
 
+  // Every whole frame goes to the frame ring, read or not (beads-0ir.2): the
+  // canonical frame as the machine drew it, before the host blit and before
+  // the pacer's sleep, so a reader gets it as early as the core has it. A
+  // frame a breakpoint stopped is published when a later call finishes it.
+  if (completed) fb_publish_frame(b.fb.data());
+
   blit_fb(b, dst);
 
-  if (limit) {  // drift-corrected 50 Hz deadline (the legacy limiter only
-                // paces EC_CYCLE_COUNT exits, which this engine never emits)
-    const uint64_t freq = SDL_GetPerformanceFrequency();
-    const uint64_t tick = freq / 50;
-    uint64_t now = SDL_GetPerformanceCounter();
-    if (b.next_deadline == 0 || now > b.next_deadline + (freq / 4))
-      b.next_deadline = now;  // (re)sync after start, pause, or a long stall
-    while (now < b.next_deadline) {
-      const uint64_t remaining_ms = (b.next_deadline - now) * 1000 / freq;
-      SDL_Delay(remaining_ms > 2 ? static_cast<Uint32>(remaining_ms - 1) : 0);
-      now = SDL_GetPerformanceCounter();
+  if (limit) {  // drift-corrected 50 Hz deadline (the emulation's only pacer)
+    const uint64_t freq = host_perf_frequency();
+    uint64_t now = host_perf_counter();
+    pacing_thread(b, true, (now - frame_start) * 1000000ULL / freq);
+    const uint64_t release = b.pacer.arrive(now, freq);
+    const uint64_t sleep_start = now;
+    while (now < release) {
+      const uint64_t remaining_ms = (release - now) * 1000 / freq;
+      host_delay_ms(remaining_ms > 2 ? static_cast<uint32_t>(remaining_ms - 1)
+                                     : 0);
+      now = host_perf_counter();
     }
-    b.next_deadline += tick;
+    b.sleep_ticks += now - sleep_start;
   } else {
-    b.next_deadline = 0;
+    if (b.pacing_thread) pacing_thread(b, false, 0);
+    b.pacer.unpaced();
   }
 
   if (spliced) {  // stitch the final segment onto the earlier ones
@@ -1695,130 +2502,37 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   return b.machine.audio();
 }
 
+bool subcycle_bridge_frame_was_late() { return g_bridge.pacer.late(); }
+
+bool subcycle_bridge_paced() { return g_paced.load(std::memory_order_relaxed); }
+
+void subcycle_bridge_pacing_stopped() { g_bridge.pacer.stopped(); }
+
+uint64_t subcycle_bridge_take_sleep_ticks() {
+  const uint64_t ticks = g_bridge.sleep_ticks;
+  g_bridge.sleep_ticks = 0;
+  return ticks;
+}
+
 /* Re-blit the machine's CURRENT framebuffer without running a frame (the IPC
  * "repaint" path: refresh the presented picture while paused). */
-void subcycle_bridge_repaint(SDL_Surface* dst) {
+void subcycle_bridge_repaint(HostSurface* dst) {
   Bridge& b = g_bridge;
   if (b.active) blit_fb(b, dst);
 }
 
-bool subcycle_bridge_scanline_gap_row(int dst_row, int src_h, int dst_h,
-                                      int* source_row) {
-  if (src_h <= 0 || dst_h <= 0 || dst_row < 0 || dst_row >= dst_h) return false;
-  int const s = (dst_row * src_h) / dst_h;
-  bool const first_of_span =
-      dst_row == 0 || (((dst_row - 1) * src_h) / dst_h) != s;
-  bool const last_of_span =
-      dst_row + 1 == dst_h || (((dst_row + 1) * src_h) / dst_h) != s;
-  if (!last_of_span || first_of_span) return false;  // no spare row here
-  if (source_row != nullptr) *source_row = s;
-  return true;
-}
-
-void subcycle_bridge_apply_scanlines_rgb24(uint8_t* pixels, int width,
-                                           int height, unsigned int intensity) {
-  if (pixels == nullptr || width <= 0 || height <= 0) return;
-  unsigned int const factor = 100u - std::min(intensity, 100u);
-  std::array<uint8_t, 256> dim{};
-  for (size_t value = 0; value < dim.size(); ++value) {
-    dim[value] = static_cast<uint8_t>(
-        (static_cast<unsigned int>(value) * factor) / 100u);
-  }
-  size_t const row_bytes = static_cast<size_t>(width) * 3;
-  for (int y = 0; y < height; ++y) {
-    uint8_t* row = pixels + (static_cast<size_t>(y) * row_bytes);
-    for (size_t x = 0; x < row_bytes; ++x) {
-      row[x] = dim[row[x]];
-    }
-  }
-}
+static_assert(kHostFrameWidth == subcycle::kFbWidth &&
+                  kHostFrameHeight == subcycle::kFbHeight,
+              "host_present.h presents the machine's canonical frame");
 
 namespace {
-void blit_fb(Bridge& b, SDL_Surface* dst) {
-  if (dst == nullptr || b.fbsurf == nullptr) return;
-
-  // Two passes, each on an SDL fast path: unscaled RGB24→dst-format
-  // convert, then a same-format nearest stretch. The one-pass
-  // SDL_BlitSurfaceScaled(convert+scale) takes SDL's generic per-pixel
-  // fallback — measured ~2 ms/frame on P-cores and ~10 ms on E-cores,
-  // 39% of the Z80 thread's time under §8.3 (F8).
-  if (b.fbconv == nullptr) {
-    b.fbconv =
-        SDL_CreateSurface(subcycle::kFbWidth, subcycle::kFbHeight, dst->format);
-    // Alpha formats default to SDL_BLENDMODE_BLEND — the stretch would
-    // alpha-blend every pixel (SDL_Blit_..._Blend_Scale, the E-core
-    // profile's top entry). The frame is opaque; copy it.
-    if (b.fbconv != nullptr)
-      SDL_SetSurfaceBlendMode(b.fbconv, SDL_BLENDMODE_NONE);
-  }
-  // Integer-exact vertical mapping: the legacy plugins' input surfaces
-  // are built around CPC_VISIBLE_SCR_HEIGHT=270 (540 when line-doubled)
-  // while the machine's monitor window is 272 lines. A raw full-surface
-  // stretch resamples 272→540/270 at a non-integer ratio — nearest drops
-  // and doubles lines unevenly, visibly under the CRT styles (Lottes).
-  // Crop the fb to the largest centered window the dst holds at an
-  // integer factor; the stretch is then exact (270 → clean 2× or 1:1).
-  SDL_Rect src{0, 0, b.fbsurf->w, b.fbsurf->h};
-  {
-    const int fbh = b.fbsurf->h;
-    int factor = (dst->h + (fbh / 2)) / fbh;
-    factor = std::max(factor, 1);
-    int src_h = dst->h / factor;
-    src_h = std::min(src_h, fbh);
-    src_h = std::max(src_h, 1);
-    src.y = (fbh - src_h) / 2;
-    src.h = src_h;
-  }
-
-  if (b.fbconv != nullptr) {
-    SDL_BlitSurface(b.fbsurf, nullptr, b.fbconv, nullptr);
-    SDL_BlitSurfaceScaled(b.fbconv, &src, dst, nullptr, SDL_SCALEMODE_NEAREST);
-  } else {
-    SDL_BlitSurfaceScaled(b.fbsurf, &src, dst, nullptr, SDL_SCALEMODE_NEAREST);
-  }
-
-  // Scanlines: a real CRT's dark gap is a destination row nearest-neighbour
-  // upscaling never produces on its own -- every row it emits is a bright
-  // copy of source content, never a duplicate free to darken. So this
-  // composites a fully-dimmed copy of the native frame onto only the LAST
-  // destination row each source scanline expands into (computed the same
-  // way SDL's own nearest mapping would pick a source row per destination
-  // row, so it lines up exactly with what was just blitted above). A
-  // source row that maps to exactly one destination row (no spare row,
-  // e.g. an unscaled 1:1 window) has no gap to show and is left alone.
-  unsigned int const intensity = std::clamp(CPC.scr_oglscanlines, 0u, 100u);
-  if (CPC.scr_scanlines && intensity > 0 && b.fbconv != nullptr &&
-      dst->h > src.h) {
-    if (b.scanline_fb.size() != b.fb.size()) {
-      if (b.scanline_surface != nullptr) SDL_DestroySurface(b.scanline_surface);
-      b.scanline_fb.resize(b.fb.size());
-      b.scanline_surface = SDL_CreateSurfaceFrom(
-          subcycle::kFbWidth, subcycle::kFbHeight, SDL_PIXELFORMAT_RGB24,
-          b.scanline_fb.data(), subcycle::kFbWidth * 3);
-    }
-    if (b.scanline_fbconv == nullptr) {
-      b.scanline_fbconv = SDL_CreateSurface(subcycle::kFbWidth,
-                                            subcycle::kFbHeight, dst->format);
-      if (b.scanline_fbconv != nullptr)
-        SDL_SetSurfaceBlendMode(b.scanline_fbconv, SDL_BLENDMODE_NONE);
-    }
-    if (b.scanline_surface != nullptr && b.scanline_fbconv != nullptr) {
-      std::copy(b.fb.begin(), b.fb.end(), b.scanline_fb.begin());
-      subcycle_bridge_apply_scanlines_rgb24(b.scanline_fb.data(),
-                                            subcycle::kFbWidth,
-                                            subcycle::kFbHeight, intensity);
-      SDL_BlitSurface(b.scanline_surface, nullptr, b.scanline_fbconv, nullptr);
-
-      for (int d = 0; d < dst->h; ++d) {
-        int source_row = 0;
-        if (!subcycle_bridge_scanline_gap_row(d, src.h, dst->h, &source_row))
-          continue;  // no spare row here
-        SDL_Rect src_row{src.x, src.y + source_row, src.w, 1};
-        SDL_Rect dst_row{0, d, dst->w, 1};
-        SDL_BlitSurfaceScaled(b.scanline_fbconv, &src_row, dst, &dst_row,
-                              SDL_SCALEMODE_NEAREST);
-      }
-    }
-  }
+// The canonical frame onto the host surface: host_present_frame() does it, so
+// a frame from another process goes through the same code.
+void blit_fb(Bridge& b, HostSurface* dst) {
+  if (b.fb.empty()) return;
+  PresentParams params;
+  params.scanlines = CPC.scr_scanlines != 0;
+  params.scanline_intensity = CPC.scr_oglscanlines;
+  host_present_frame(b.presenter, b.fb.data(), dst, params);
 }
 }  // namespace

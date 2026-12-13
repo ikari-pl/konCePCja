@@ -9,6 +9,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 struct ppi_state {
@@ -161,7 +163,16 @@ void ppi_save(const void* self, void* buf) {
 }
 void ppi_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, sizeof(ppi_state));
+  if (b[0] != 1) return;
+  ppi_state* p = static_cast<ppi_state*>(self);
+  // The jumpers (manufacturer links, 50/60 Hz) are a strap: a reset keeps
+  // them and nothing re-applies them, so the blob's never replace the live
+  // machine's.
+  const uint8_t jumpers = p->jumpers;
+  std::memcpy(self, b + 1, sizeof(ppi_state));
+  p->jumpers = jumpers;
+  hw_load::norm_bool(p->printer_ready);  // file bytes (.SNA KCDV): 0/1
+  hw_load::norm_bool(p->tape_motor);
 }
 
 }  // namespace
@@ -171,8 +182,8 @@ extern "C" {
 size_t ppi_state_size(void) { return sizeof(ppi_state); }
 
 Device ppi_init(void* storage) {
-  // NOLINTNEXTLINE(misc-const-correctness): pointer is stored in Device::self
-  // (void*), cannot be const
+  // The pointer is stored in Device::self (void*), so it cannot be const.
+  // NOLINTNEXTLINE(misc-const-correctness)
   ppi_state* p = new (storage) ppi_state();
   return Device{p,        "ppi",   ppi_tick, ppi_reset, ppi_dev_state_size,
                 ppi_save, ppi_load};

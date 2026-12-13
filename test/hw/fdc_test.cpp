@@ -632,6 +632,136 @@ TEST(Fdc, WriteDataRoundTripMutatesTheImage) {
   EXPECT_EQ(fdc_media_dirty(&rig.dev), 0);
 }
 
+namespace {
+
+// Byte offsets into an FDC state blob (version byte first, then the
+// uint8_t/bool-only head of fdc_state): phase, cmd[0], dir_to_cpu.
+constexpr size_t kBlobPhase = 1;
+constexpr size_t kBlobOpcode = 2;
+constexpr size_t kBlobDirToCpu = 1 + 1 + 9 + 2 + 3 + 7 + 2;
+
+std::vector<uint8_t> fdc_blob(const FdcRig& rig) {
+  std::vector<uint8_t> blob(rig.dev.state_size(rig.dev.self));
+  rig.dev.save(rig.dev.self, blob.data());
+  return blob;
+}
+
+// Load `blob` next to a fresh disc, then let the CPU push data bytes at the
+// FDC for several revolutions the way a snapshot's own code would: every
+// CPU-to-FDC request is fed, every result byte drained. Returns true when the
+// inserted disc came through untouched.
+bool disc_survives(const std::vector<uint8_t>& blob) {
+  FdcRig b;
+  make_fdc(b);
+  std::vector<uint8_t> dsk = build_dsk();
+  const std::vector<uint8_t> pristine = dsk;
+  if (fdc_attach_disk(&b.dev, dsk.data(), dsk.size()) != 0) return false;
+  motor_on_ready(b);
+  b.dev.load(b.dev.self, blob.data());
+  int fed = 0;
+  for (int i = 0; i < 300000 && fed < 1200; ++i) {
+    FdcRegs f{};
+    fdc_peek(&b.dev, &f);
+    if ((f.msr & 0xC0) == 0x80) {  // RQM, CPU to FDC
+      io_write(b, kData, 0xA5);
+      ++fed;
+    } else if ((f.msr & 0xC0) == 0xC0) {  // RQM, FDC to CPU
+      io_read(b, kData);
+    } else {
+      spin(b, 64);
+    }
+  }
+  return fdc_media_dirty(&b.dev) == 0 && dsk == pristine;
+}
+
+}  // namespace
+
+// A state blob taken in the middle of WRITE DATA carries the transfer's byte
+// offsets but not the disc they belong to (the blob can come from a file, the
+// .SNA KCDV chunk). Loading it next to another disc must not write the rest
+// of the transfer into that disc: the write is aborted on load. The FDC
+// writes whenever its execution phase runs CPU-to-FDC, so a crafted blob
+// that pairs any opcode with that direction is aborted too.
+TEST(Fdc, LoadMidWriteNeverWritesTheInsertedDisc) {
+  FdcRig a;
+  make_fdc(a);
+  std::vector<uint8_t> dsk_a = build_dsk();
+  ASSERT_EQ(fdc_attach_disk(&a.dev, dsk_a.data(), dsk_a.size()), 0);
+  motor_on_ready(a);
+
+  // Mid-sector WRITE DATA: EXEC, CPU to FDC.
+  command(a, {0x45, 0x00, 0x00, 0x00, 0xC1, 0x02, 0xC2, 0x2A, 0xFF});
+  feed_bytes(a, std::vector<uint8_t>(16, 0x5A));
+  const std::vector<uint8_t> exec = fdc_blob(a);
+  ASSERT_EQ(exec[kBlobPhase], 1) << "blob layout: phase EXEC";
+  ASSERT_EQ(exec[kBlobOpcode], 0x05) << "blob layout: cmd[0]";
+  ASSERT_EQ(exec[kBlobDirToCpu], 0) << "blob layout: dir_to_cpu";
+  EXPECT_TRUE(disc_survives(exec)) << "genuine mid-write blob";
+  for (const uint8_t op : {0x06, 0x0C, 0x02, 0x05, 0x09, 0x0D, 0x0A}) {
+    std::vector<uint8_t> bad = exec;
+    bad[kBlobOpcode] = op;
+    EXPECT_TRUE(disc_survives(bad))
+        << "EXEC, CPU to FDC, opcode 0x" << std::hex << int{op};
+  }
+  {  // A write opcode with the direction flag claiming FDC to CPU.
+    std::vector<uint8_t> bad = exec;
+    bad[kBlobDirToCpu] = 1;
+    EXPECT_TRUE(disc_survives(bad)) << "WRITE DATA, dir_to_cpu = 1";
+    bad[kBlobDirToCpu] = 0x80;  // not a bool: normalised before the check
+    EXPECT_TRUE(disc_survives(bad)) << "WRITE DATA, dir_to_cpu = 0x80";
+  }
+  feed_bytes(a, std::vector<uint8_t>(1024 - 16, 0x5A));
+  read_result(a, 7);
+
+  // WRITE DATA still waiting for its sector: BUSY, P_DATA_START, CPU to FDC.
+  command(a, {0x45, 0x00, 0x00, 0x00, 0xC1, 0x02, 0xC1, 0x2A, 0xFF});
+  const std::vector<uint8_t> busy = fdc_blob(a);
+  ASSERT_EQ(busy[kBlobPhase], 3) << "blob layout: phase BUSY";
+  ASSERT_EQ(busy[kBlobDirToCpu], 0);
+  EXPECT_TRUE(disc_survives(busy)) << "genuine pre-data WRITE blob";
+  {
+    std::vector<uint8_t> bad = busy;
+    bad[kBlobOpcode] = 0x06;
+    EXPECT_TRUE(disc_survives(bad)) << "BUSY READ DATA, CPU to FDC";
+  }
+  feed_bytes(a, std::vector<uint8_t>(512, 0x5A));
+  read_result(a, 7);
+
+  // Mid-FORMAT: the ID stream half fed.
+  command(a, {0x4D, 0x00, 0x02, 0x09, 0x2A, 0x77});
+  feed_bytes(a, {0x00, 0x00, 0xD1, 0x02, 0x00, 0x00, 0xD2, 0x02});
+  const std::vector<uint8_t> fmt = fdc_blob(a);
+  ASSERT_EQ(fmt[kBlobOpcode], 0x0D);
+  EXPECT_TRUE(disc_survives(fmt)) << "genuine mid-FORMAT blob";
+}
+
+// A mid-READ blob still loads as a read: the transfer carries on serving
+// bytes to the CPU and the disc is never written.
+TEST(Fdc, LoadMidReadKeepsReading) {
+  FdcRig a;
+  make_fdc(a);
+  std::vector<uint8_t> dsk_a = build_dsk();
+  ASSERT_EQ(fdc_attach_disk(&a.dev, dsk_a.data(), dsk_a.size()), 0);
+  motor_on_ready(a);
+  command(a, {0x46, 0x00, 0x00, 0x00, 0xC1, 0x02, 0xC1, 0x2A, 0xFF});
+  read_result(a, 16);
+  const std::vector<uint8_t> blob = fdc_blob(a);
+  ASSERT_EQ(blob[kBlobPhase], 1);
+  ASSERT_EQ(blob[kBlobDirToCpu], 1);
+
+  FdcRig b;
+  make_fdc(b);
+  std::vector<uint8_t> dsk_b = build_dsk();
+  ASSERT_EQ(fdc_attach_disk(&b.dev, dsk_b.data(), dsk_b.size()), 0);
+  motor_on_ready(b);
+  b.dev.load(b.dev.self, blob.data());
+  FdcRegs f{};
+  fdc_peek(&b.dev, &f);
+  EXPECT_EQ(f.phase, 1) << "the read was kept";
+  EXPECT_EQ(f.msr & 0x40, 0x40) << "FDC to CPU";
+  EXPECT_TRUE(disc_survives(blob));
+}
+
 TEST(Fdc, WriteUnderfeedOverruns) {
   FdcRig rig;
   make_fdc(rig);

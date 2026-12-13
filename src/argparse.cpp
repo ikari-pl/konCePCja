@@ -9,9 +9,11 @@
 
 #include "argparse.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <string_view>
@@ -25,21 +27,18 @@
 
 namespace {
 
-struct OptionSpec {
-  char short_name;  // unique key, also the short flag
-  std::string_view long_name;
-  bool takes_value;
-};
+// short_name is the unique key and also the short flag.
+using OptionSpec = CliOption;
 
 constexpr OptionSpec kOptions[] = {
-    {'a', "autocmd", true},    {'B', "exit-on-break", false},
-    {'c', "cfg_file", true},   {'D', "debug", false},
-    {'E', "exit-after", true}, {'F', "fps", false},
-    {'H', "headless", false},  {'h', "help", false},
-    {'i', "inject", true},     {'L', "list-plugins", false},
-    {'o', "offset", true},     {'O', "override", true},
-    {'s', "sym_file", true},   {'V', "version", false},
-    {'v', "verbose", false},
+    {'a', "autocmd", true},       {'B', "exit-on-break", false},
+    {'c', "cfg_file", true},      {'C', "connect", true},
+    {'D', "debug", false},        {'E', "exit-after", true},
+    {'F', "fps", false},          {'H', "headless", false},
+    {'h', "help", false},         {'i', "inject", true},
+    {'L', "list-plugins", false}, {'o', "offset", true},
+    {'O', "override", true},      {'s', "sym_file", true},
+    {'V', "version", false},      {'v', "verbose", false},
 };
 
 const OptionSpec* findShort(char name) {
@@ -63,6 +62,18 @@ const OptionSpec* findLong(std::string_view name) {
   return ambiguous ? nullptr : prefix_match;
 }
 
+}  // namespace
+
+const CliOption* cli_find_long(std::string_view name) { return findLong(name); }
+
+const std::vector<CliOption>& cli_options() {
+  static const std::vector<CliOption> options(std::begin(kOptions),
+                                              std::end(kOptions));
+  return options;
+}
+
+namespace {
+
 void usage(std::ostream& os, const char* progPath, int errcode) {
   std::string progname, dirname;
 
@@ -82,10 +93,17 @@ void usage(std::ostream& os, const char* progPath, int errcode) {
         "(instead of pausing).\n";
   os << "   -c/--cfg_file=<file>:   use <file> as the emulator configuration "
         "file instead of the default.\n";
+  os << "   -C/--connect=<port>:    build no machine: show the core listening "
+        "on this KCPC port\n"
+        "                           (`ports.binary` of its startup manifest) "
+        "and pause/run it.\n";
   os << "   -E/--exit-after=<spec>: exit after N frames (e.g. 100f), seconds "
         "(5s), or milliseconds (3000ms).\n";
   os << "   -H/--headless:          run without display or audio (IPC and "
         "emulation only).\n";
+  if (!kBuiltWithModernUi) {
+    os << "                           Always on: this build has no UI.\n";
+  }
   os << "   -h/--help:              shows this help\n";
   os << "   -i/--inject=<file>:     inject a binary in memory after the CPC "
         "startup finishes\n";
@@ -101,15 +119,15 @@ void usage(std::ostream& os, const char* progPath, int errcode) {
   os << "   -v/--verbose:           be talkative\n";
   os << "   -D/--debug:             show frame timing and audio diagnostics in "
         "DevTools bar\n";
-  os << "   --fps:                  log once-per-second FPS to stdout (e.g. "
+  os << "   -F/--fps:               log once-per-second FPS to stdout (e.g. "
         "'[fps] 50 FPS 100% speed')\n";
   os << "\nslotfiles is an optional list of files giving the content of the "
         "various CPC ports.\n";
   os << "Ports files are identified by their extension. Supported formats are "
         ".dsk, .ipf or .raw (disk), .scp, .hfe or .a2r (flux disk, drive A "
-        "only), .cdt or .voc (tape), .cpr (cartridge), .sna (snapshot), "
-        "or .zip (archive containing one or more of the supported ports "
-        "files).\n";
+        "only), .cdt or .voc (tape), .cpr or .xpr (cartridge), .sna "
+        "(snapshot), or .zip (archive containing one or more of the supported "
+        "ports files).\n";
   os << "\nExample: " << progname << " sorcery.dsk\n";
   os << "\nPress F1 when the emulator is running to show the in-application "
         "option menu.\n";
@@ -199,6 +217,12 @@ void applyOption(char name, const std::string& value, char* progname,
       break;
     case 'c':
       args.cfgFilePath = value;
+      break;
+    case 'C':
+      if (!koncpc_parse_port(value, args.connectPort)) {
+        LOG_ERROR("Invalid --connect port: '" << value << "'");
+        usage(std::cerr, progname, 1);
+      }
       break;
     case 'D':
       args.debug = true;
@@ -367,4 +391,48 @@ void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
   }
 
   LOG_DEBUG("slot_list: " << stringutils::join(slot_list, ","))
+}
+
+bool koncpc_parse_port(const std::string& text, int& port) {
+  char* end = nullptr;
+  long const value = std::strtol(text.c_str(), &end, 10);
+  if (text.empty() || end == text.c_str() || *end != '\0' || value < 1 ||
+      value > 65535 || !std::isdigit(static_cast<unsigned char>(text[0]))) {
+    return false;
+  }
+  port = static_cast<int>(value);
+  return true;
+}
+
+std::string koncpc_connect_conflict(const CapriceArgs& args,
+                                    const std::vector<std::string>& slot_list) {
+  if (args.connectPort == 0) return {};
+  if (!kBuiltWithModernUi) {
+    return "--connect needs a window, and this build has none "
+           "(KONCPC_MODERN_UI=0): run the GUI build";
+  }
+  if (args.headless) return "--connect needs a window: it cannot be run -H";
+  // Everything below acts on the machine this process would build, and a
+  // --connect frontend builds none.
+  if (!slot_list.empty()) {
+    return "--connect builds no machine to load '" + slot_list.front() +
+           "' into: load it into the core";
+  }
+  const char* machine_option = nullptr;
+  if (!args.autocmd.empty()) {
+    machine_option = "-a/--autocmd";
+  } else if (!args.binFile.empty()) {
+    machine_option = "-i/--inject";
+  } else if (!args.symFilePath.empty()) {
+    machine_option = "-s/--sym_file";
+  } else if (args.exitOnBreak) {
+    machine_option = "-B/--exit-on-break";
+  } else if (!args.exitAfter.empty()) {
+    machine_option = "-E/--exit-after";
+  }
+  if (machine_option != nullptr) {
+    return std::string("--connect builds no machine for ") + machine_option +
+           " to act on: give it to the core";
+  }
+  return {};
 }

@@ -1,4 +1,4 @@
-// konCePCja — media manager: routes .dsk/.cdt/.voc/.sna/.cpr/.ipf/.raw
+// konCePCja — media manager: routes .dsk/.cdt/.voc/.sna/.cpr/.xpr/.ipf/.raw
 // (optionally inside .zip archives) into the machine's drive, tape, snapshot
 // and cartridge slots, and keeps the host-side t_drive/t_track views (the
 // disc tools' parse target) in sync with what the sub-cycle engine plays.
@@ -12,14 +12,19 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 #include "cartridge.h"
 #include "errors.h"
 #include "fileutils.h"
 #include "flux_ingest.h"
+#include "hw/asic.h"
 #include "hw/crtc.h"
 #include "hw/fdc.h"
 #include "hw/gate_array.h"
@@ -112,6 +117,8 @@ file_loader files_loader_list[] = {
     {DRIVE::TAPE, ".voc", &tape_insert, &tape_insert},
 
     {DRIVE::CARTRIDGE, ".cpr", &cartridge_load, &cartridge_load},
+
+    {DRIVE::CARTRIDGE, ".xpr", &cartridge_load, &cartridge_load},
 };
 }  // namespace
 
@@ -142,18 +149,18 @@ t_disk_format disk_format[MAX_DISK_FORMAT] = {
 void fillSlots(std::vector<std::string> slot_list, t_CPC& CPC) {
   struct SlotTarget {
     t_slot& slot;
-    const char* extensions;  // dot-separated list, e.g. ".dsk.ipf.raw"
+    std::string extensions;  // dot-separated list, e.g. ".dsk.ipf.raw"
     const char* description;
     bool filled = false;
   };
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
   SlotTarget targets[] = {
-      {CPC.driveA, ".dsk.ipf.raw.scp.hfe.a2r", "drive A disk"},
-      {CPC.driveB, ".dsk.ipf.raw", "drive B disk"},
-      {CPC.snapshot, ".sna", "CPC state snapshot"},
-      {CPC.tape, ".cdt.voc", "tape"},
-      {CPC.cartridge, ".cpr", "cartridge"},
+      {CPC.driveA, drive_extensions(DRIVE::DSK_A), "drive A disk"},
+      {CPC.driveB, drive_extensions(DRIVE::DSK_B), "drive B disk"},
+      {CPC.snapshot, drive_extensions(DRIVE::SNAPSHOT), "CPC state snapshot"},
+      {CPC.tape, drive_extensions(DRIVE::TAPE), "tape"},
+      {CPC.cartridge, drive_extensions(DRIVE::CARTRIDGE), "cartridge"},
   };
 
   for (const auto& arg : slot_list) {
@@ -307,9 +314,88 @@ void dsk_eject_host(t_drive* drive) {
   drive->current_track = head_position;
 }
 
+namespace {
+std::atomic<uint64_t> g_media_generation[kMediaSlotCount] = {};
+std::atomic<MediaChangedHook> g_media_changed_hook{nullptr};
+
+// What each slot holds, as the loaders last said. The loaders run on several
+// threads (the main loop, the text IPC's), so the paths are behind a lock.
+struct MediaNotes {
+  std::mutex mutex;
+  bool present[kMediaSlotCount] = {};
+  std::string path[kMediaSlotCount];
+};
+MediaNotes& media_notes() {
+  static MediaNotes notes;
+  return notes;
+}
+
+int media_index(MediaSlot slot) {
+  return static_cast<int>(slot) % kMediaSlotCount;
+}
+}  // namespace
+
+uint64_t media_generation(MediaSlot slot) {
+  return g_media_generation[media_index(slot)].load(std::memory_order_acquire);
+}
+
+MediaState media_state(MediaSlot slot) {
+  MediaNotes& notes = media_notes();
+  MediaState state;
+  std::scoped_lock const lock(notes.mutex);
+  state.present = notes.present[media_index(slot)];
+  state.path = notes.path[media_index(slot)];
+  state.generation = media_generation(slot);
+  return state;
+}
+
+void media_note(MediaSlot slot, bool present, const std::string& path) {
+  std::string absolute;
+  if (present && !path.empty()) {
+    std::error_code ec;
+    absolute = std::filesystem::absolute(path, ec).string();
+    if (ec) absolute = path;
+  }
+  MediaNotes& notes = media_notes();
+  std::scoped_lock const lock(notes.mutex);
+  notes.present[media_index(slot)] = present;
+  notes.path[media_index(slot)] = std::move(absolute);
+}
+
+void media_changed(MediaSlot slot) {
+  uint64_t const generation = g_media_generation[media_index(slot)].fetch_add(
+                                  1, std::memory_order_acq_rel) +
+                              1;
+  if (MediaChangedHook const hook =
+          g_media_changed_hook.load(std::memory_order_acquire)) {
+    hook(slot, generation);
+  }
+}
+
+void media_set_changed_hook(MediaChangedHook hook) {
+  g_media_changed_hook.store(hook, std::memory_order_release);
+}
+
+uint64_t dsk_media_generation(uint8_t unit) {
+  return media_generation((unit & 1) != 0 ? MediaSlot::DriveB
+                                          : MediaSlot::DriveA);
+}
+
+void dsk_media_changed(uint8_t unit) {
+  media_changed((unit & 1) != 0 ? MediaSlot::DriveB : MediaSlot::DriveA);
+}
+
 void dsk_eject(t_drive* drive) {
-  if (drive == &driveA) subcycle_bridge_eject_media(0);  // mirror to engine
-  if (drive == &driveB) subcycle_bridge_eject_media(1);
+  if (drive == &driveA) {
+    subcycle_bridge_eject_media(0);  // mirror to engine
+    media_note(MediaSlot::DriveA, false, "");
+    dsk_media_changed(0);
+  }
+  if (drive == &driveB) {
+    subcycle_bridge_eject_media(1);
+    media_note(MediaSlot::DriveB, false, "");
+    dsk_media_changed(1);
+  }
   if (drive->eject_hook) drive->eject_hook(drive);  // additional cleanup
   dsk_eject_host(drive);
 }
@@ -632,16 +718,60 @@ int dsk_format(t_drive* drive, int iFormat) {
   return 0;
 }
 
-void tape_eject() {
+namespace {
+// Empties the deck without saying so: the first step of an insert, which
+// announces the tape it ends with.
+void tape_eject_quiet() {
   pbTapeImage.clear();
   pbTapeImageEnd = nullptr;
   subcycle_bridge_eject_tape();  // the deck side (frame-boundary deferred)
+}
+
+// Puts a block stream that was read and checked into the deck, in place of
+// the tape there. Nothing touches the deck before this: a file that is
+// refused leaves it as it was (beads-ow6r).
+int tape_take(std::vector<byte>&& image) {
+  tape_eject_quiet();
+  pbTapeImage = std::move(image);
+  pbTapeImageEnd = pbTapeImage.data() + pbTapeImage.size();
+  return 0;
+}
+}  // namespace
+
+void tape_eject() {
+  tape_eject_quiet();
+  media_note(MediaSlot::Tape, false, "");
+  media_changed(MediaSlot::Tape);
 }
 
 // --- SNA <-> subcycle::Machine (Wave 1) -------------------------------------
 // The legacy loader replayed chip state through z80_OUT_handler; the machine
 // version replays it the same way through DMA-style io_write cycles, so any
 // engine implementing the bus contract restores identically.
+
+namespace {
+
+// Build the "CPC+" chunk payload (ASIC_PLUS_CHUNK_SIZE bytes) at `p`. RMR2
+// as last written: the memory Device keeps the cartridge page and the low-ROM
+// slot, the ASIC whether the register page (membank 3) is paged in.
+void plus_chunk_build(subcycle::Machine& m, uint8_t* p) {
+  asic_plus_chunk_save(m.asic(), p);
+  const uint8_t rmr2 = mem_cart_rmr2(m.memory());
+  p[ASIC_PLUS_CHUNK_RMR2] =
+      asic_page_on(m.asic()) ? static_cast<uint8_t>(rmr2 | 0x18) : rmr2;
+}
+
+// Apply a "CPC+" chunk payload: the ASIC state, then RMR2 replayed through
+// the Gate Array port (the ASIC is unlocked so it is honoured), then the
+// saved lock state.
+void plus_chunk_apply(subcycle::Machine& m, const uint8_t* p) {
+  asic_plus_chunk_load(m.asic(), p);  // leaves the ASIC unlocked
+  if ((p[ASIC_PLUS_CHUNK_RMR2] & 0xE0) == 0xA0)
+    m.io_write(0x7F00, p[ASIC_PLUS_CHUNK_RMR2]);
+  asic_set_locked(m.asic(), p[ASIC_PLUS_CHUNK_UNLOCKED] == 0);
+}
+
+}  // namespace
 
 int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
   t_SNA_header sh{};
@@ -723,12 +853,91 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
                      sh.z80_int_pending);
   }
 
+  // Chunks after the RAM dump (SNA v3: 4-char id, 32-bit LE length, data).
+  // KCDV (zakcpc): konCePCja's whole-board device state - exact, preferred.
+  // "CPC+": the standard Plus chunk (cpcwiki SNA format; what other
+  // emulators write) - applied when there is no usable KCDV.  Unknown chunks
+  // are skipped; a file without either loads as before.  A CPC+ chunk is
+  // read only when its length is the standard one, and no chunk is ever
+  // read past the end of the file.
+  std::vector<uint8_t> kcdv, plus;
+  uint64_t left = 0;
+  {
+    const long here = ftell(pfile);
+    if (here >= 0 && fseek(pfile, 0, SEEK_END) == 0) {
+      const long end = ftell(pfile);
+      if (end > here) left = static_cast<uint64_t>(end - here);
+    }
+    if (here < 0 || fseek(pfile, here, SEEK_SET) != 0) left = 0;
+  }
+  while (left >= 8) {
+    uint8_t ch[8];
+    if (fread(ch, 8, 1, pfile) != 1) break;
+    left -= 8;
+    const uint32_t len = static_cast<uint32_t>(ch[4]) |
+                         (static_cast<uint32_t>(ch[5]) << 8) |
+                         (static_cast<uint32_t>(ch[6]) << 16) |
+                         (static_cast<uint32_t>(ch[7]) << 24);
+    const std::string id(reinterpret_cast<const char*>(ch), 4);
+    if (len > left) {
+      LOG_ERROR("snapshot: chunk \"" << id << "\" (" << len
+                                     << " bytes) runs past the end of the "
+                                        "file - ignored");
+      break;
+    }
+    std::vector<uint8_t>* want = nullptr;
+    if (id == "KCDV") {
+      want = &kcdv;  // its size varies; load_devices checks every record
+    } else if (id == "CPC+") {
+      if (len == ASIC_PLUS_CHUNK_SIZE) {
+        want = &plus;
+      } else {
+        LOG_ERROR("snapshot: CPC+ chunk is " << len << " bytes, not "
+                                             << ASIC_PLUS_CHUNK_SIZE
+                                             << " - ignored");
+      }
+    }
+    if (want != nullptr) {
+      want->resize(len);
+      if (fread(want->data(), len, 1, pfile) != 1) {
+        want->clear();
+        break;
+      }
+    } else if (fseek(pfile, static_cast<long>(len), SEEK_CUR) != 0) {
+      break;  // len <= the bytes left, which ftell measured as a long
+    }
+    left -= len;
+  }
+  bool board_restored = false;
+  if (!kcdv.empty()) {
+    std::string why;
+    if (sh.cpc_model != CPC.model) {
+      LOG_ERROR("snapshot: KCDV chunk is for model "
+                << static_cast<int>(sh.cpc_model) << ", machine is model "
+                << CPC.model << " - ignored");
+    } else if (m.load_devices(kcdv, &why)) {
+      board_restored = true;
+    } else {
+      LOG_ERROR("snapshot: KCDV chunk refused (" << why << ")");
+    }
+  }
+  if (!board_restored && !plus.empty()) {
+    AsicRegs ar{};
+    asic_peek(m.asic(), &ar);
+    if (CPC.model == 3 && ar.plugged) {
+      plus_chunk_apply(m, plus.data());
+    } else {
+      LOG_ERROR("snapshot: CPC+ chunk on a non-Plus machine - ignored");
+    }
+  }
+
   if (sh.version > 1 && sh.cpc_model != CPC.model) {
     LOG_ERROR("snapshot: saved for model " << static_cast<int>(sh.cpc_model)
                                            << ", machine is model " << CPC.model
                                            << " — state loaded as-is");
   }
   subcycle_bridge_sync_regs_view();
+  subcycle_bridge_sync_chip_views();
   set_osd_message("Snapshot loaded (sub-cycle engine)");
   return 0;
 }
@@ -835,7 +1044,31 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
   }
   std::vector<uint8_t> ram(ram_bytes);
   for (size_t i = 0; i < ram.size(); i++) ram[i] = m.ram_read(i);
-  const int ok = fwrite(ram.data(), ram.size(), 1, f) == 1 ? 0 : ERR_SNA_WRITE;
+  int ok = fwrite(ram.data(), ram.size(), 1, f) == 1 ? 0 : ERR_SNA_WRITE;
+  if (ok == 0 && CPC.model == 3) {  // "CPC+": the standard Plus chunk
+    uint8_t ch[8 + ASIC_PLUS_CHUNK_SIZE];
+    std::memcpy(ch, "CPC+", 4);
+    ch[4] = ASIC_PLUS_CHUNK_SIZE & 0xFF;
+    ch[5] = (ASIC_PLUS_CHUNK_SIZE >> 8) & 0xFF;
+    ch[6] = 0;
+    ch[7] = 0;
+    plus_chunk_build(m, ch + 8);
+    if (fwrite(ch, sizeof(ch), 1, f) != 1) ok = ERR_SNA_WRITE;
+  }
+  if (ok == 0) {  // KCDV: the board, peripherals that are plugged in only
+    const std::vector<uint8_t> blob = m.save_devices(true);
+    const uint32_t len = static_cast<uint32_t>(blob.size());
+    const uint8_t ch[8] = {'K',
+                           'C',
+                           'D',
+                           'V',
+                           static_cast<uint8_t>(len),
+                           static_cast<uint8_t>(len >> 8),
+                           static_cast<uint8_t>(len >> 16),
+                           static_cast<uint8_t>(len >> 24)};
+    if (fwrite(ch, 8, 1, f) != 1 || fwrite(blob.data(), blob.size(), 1, f) != 1)
+      ok = ERR_SNA_WRITE;
+  }
   if (fclose(f) != 0) return ERR_SNA_WRITE;
   set_osd_message(ok == 0 ? "Snapshot saved (sub-cycle engine)"
                           : "Snapshot save FAILED");
@@ -860,7 +1093,6 @@ int snapshot_load(const std::string& filename) {
 }
 
 int tape_insert(FILE* pfile) {
-  tape_eject();
   byte header[10];
   if (fread(header, sizeof(header), 1, pfile) != 1) {
     LOG_ERROR("Error loading tape: couldn't read header");
@@ -918,37 +1150,32 @@ int tape_insert_cdt(FILE* pfile) {
     LOG_ERROR("Invalid CDT file size");
     return ERR_TAP_INVALID;
   }
-  pbTapeImage.resize(lFileSize);
-  if (fread(pbTapeImage.data(), lFileSize, 1, pfile) != 1) {
+  std::vector<byte> image(static_cast<size_t>(lFileSize));
+  if (fread(image.data(), lFileSize, 1, pfile) != 1) {
     LOG_ERROR("Couldn't read CDT file");
-    tape_eject();
     return ERR_TAP_INVALID;
   }
-  pbTapeImageEnd = pbTapeImage.data() + lFileSize;
   // Validate: the deck's own block sizing must land exactly on end-of-file.
   {
     const uint32_t len = static_cast<uint32_t>(lFileSize);
     uint32_t pos = 0;
     while (pos < len) {
-      const uint32_t sz = tape_cdt_block_len(pbTapeImage.data(), len, pos);
+      const uint32_t sz = tape_cdt_block_len(image.data(), len, pos);
       if (sz == 0 || sz > len - pos) {
-        LOG_ERROR("CDT block 0x"
-                  << std::hex << static_cast<int>(pbTapeImage[pos]) << std::dec
-                  << " extends past end of file");
-        tape_eject();
+        LOG_ERROR("CDT block 0x" << std::hex << static_cast<int>(image[pos])
+                                 << std::dec << " extends past end of file");
         return ERR_TAP_INVALID;
       }
       pos += sz;
     }
   }
-  return 0;
+  return tape_take(std::move(image));
 }
 
 int tape_insert_voc(FILE* pfile) {
   // .voc rides the clean VOC->TZX converter (voc_import.cpp); the host keeps
   // the converted block stream so the tape UI table matches what the deck
   // plays (file_load runs the same conversion for the deck).
-  tape_eject();
   const long lFileSize = file_size(fileno(pfile));
   if (lFileSize <= 0) {
     LOG_ERROR("Reading VOC file: empty file");
@@ -964,9 +1191,8 @@ int tape_insert_voc(FILE* pfile) {
     LOG_ERROR("Reading VOC file: invalid VOC file");
     return ERR_TAP_BAD_VOC;
   }
-  pbTapeImage.assign(tzx.begin() + 10, tzx.end());  // strip the TZX header
-  pbTapeImageEnd = pbTapeImage.data() + pbTapeImage.size();
-  return 0;
+  // Strip the TZX header.
+  return tape_take(std::vector<byte>(tzx.begin() + 10, tzx.end()));
 }
 
 void cartridge_load() {
@@ -1010,10 +1236,21 @@ std::string drive_extensions(const DRIVE drive) {
     case DRIVE::SNAPSHOT:
       return ".sna";
     case DRIVE::CARTRIDGE:
-      return ".cpr";
+      return ".cpr.xpr";
   }
   LOG_ERROR("Unsupported drive type: " << static_cast<int>(drive))
   return "";
+}
+
+std::string slot_archive_entry(const t_slot& slot) {
+  const std::string& f = slot.file;
+  if (f.size() < 4) return {};
+  if (stringutils::lower(f.substr(f.size() - 4)) != ".zip") return {};
+  zip::t_zip_info zi;
+  zi.filename = f;
+  zi.extensions = drive_extensions(slot.drive);
+  if (zip::dir(&zi) != 0 || zi.filesOffsets.empty()) return {};
+  return zi.filesOffsets[slot.zip_index % zi.filesOffsets.size()].first;
 }
 
 // Read a whole file into memory — for mirroring media into the sub-cycle
@@ -1038,6 +1275,62 @@ std::vector<uint8_t> read_file_bytes(const std::string& path) {
 }  // namespace
 
 // Still some duplication there... but it cannot really be helped
+namespace {
+
+// Whether drive `drive` would take this image, decided on copies so that a
+// refusal leaves both drives as they were: 0, or the error the load would end
+// in. In drive A the flux formats are the disc (the sub-cycle FDC reads
+// flux), so their transcoded capture is left in `scp` for the load to use.
+int disc_image_check(DRIVE drive, const std::string& extension, bool from_file,
+                     const std::string& file, const std::vector<uint8_t>& bytes,
+                     std::vector<uint8_t>& scp) {
+  if (bytes.empty()) {
+    std::error_code ec;
+    bool const missing = from_file && !std::filesystem::exists(file, ec);
+    LOG_ERROR((missing ? "File not found: " : "Empty disc image: ") << file);
+    return missing ? ERR_FILE_NOT_FOUND : ERR_DSK_INVALID;
+  }
+  auto scratch = std::make_unique<t_drive>();
+  int rc = 0;
+  if (extension == ".dsk") {
+    rc = dsk_load_bytes(bytes.data(), bytes.size(), scratch.get());
+  } else if (drive == DRIVE::DSK_A) {
+    scp = flux::to_scp(bytes.data(), bytes.size(), extension);
+    if (scp.empty()) rc = ERR_DSK_INVALID;
+  } else {
+    // .ipf and .raw in drive B, where the sector view is the disc.
+    rc = ipf_load_bytes(bytes.data(), bytes.size(), scratch.get());
+  }
+  dsk_eject_host(scratch.get());
+  return rc;
+}
+
+}  // namespace
+
+namespace {
+// Loads `path` into `slot`, which names it only if it is taken.
+int slot_insert(t_slot& slot, const std::string& path) {
+  std::string const was_file = slot.file;
+  unsigned int const was_zip_index = slot.zip_index;
+  slot.file = path;
+  slot.zip_index = 0;
+  int const rc = file_load(slot);
+  if (rc != 0) {
+    slot.file = was_file;
+    slot.zip_index = was_zip_index;
+  }
+  return rc;
+}
+}  // namespace
+
+int disc_insert(t_slot& slot, const std::string& path) {
+  return slot_insert(slot, path);
+}
+
+int tape_deck_insert(t_slot& slot, const std::string& path) {
+  return slot_insert(slot, path);
+}
+
 int file_load(t_slot& slot) {
   if (slot.file.empty()) {
     // Special casing because this is not an error if called from loadSlots
@@ -1091,13 +1384,7 @@ int file_load(t_slot& slot) {
 
   for (const auto& loader : files_loader_list) {
     if (slot.drive != loader.drive || extension != loader.extension) continue;
-    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-    // mutated (out-param/compound-assign/loop/reference)
-    int ret = file ? loader.load_from_file(file)
-                   : loader.load_from_filename(slot.file);
-    if (file) fclose(file);
-
-    // Flux containers only use the loader above to fill the best-effort legacy
+    // Flux containers only use the loader below to fill the best-effort legacy
     // sector view (disc-tools/DSK-export). The real medium is the flux
     // transcoded below, so a sector-view failure must NOT abort the load — e.g.
     // ipf_load returns an error for a CAPS-encoder IPF, yet a mainstream SPS
@@ -1105,27 +1392,86 @@ int file_load(t_slot& slot) {
     const bool is_flux = extension == ".ipf" || extension == ".raw" ||
                          extension == ".scp" || extension == ".hfe" ||
                          extension == ".a2r";
-    if (!subcycle_bridge_active()) return ret;
-    if (ret != 0 && !is_flux) return ret;
+    // A disc is tried on copies before either drive is touched: the loaders
+    // below empty the drive first, and a file that is then refused would
+    // leave it empty (beads-3o1.8). The bytes are read once, for the check
+    // and for the machine.
+    std::vector<uint8_t> disc_bytes;
+    std::vector<uint8_t> disc_scp;
+    if (slot.drive == DRIVE::DSK_A || slot.drive == DRIVE::DSK_B) {
+      disc_bytes = slot_bytes();
+      int const refused =
+          disc_image_check(slot.drive, extension, zip_inner.empty(), slot.file,
+                           disc_bytes, disc_scp);
+      if (refused != 0) {
+        if (file) fclose(file);
+        LOG_ERROR("Refused " << slot.file << ": the drive keeps its disc");
+        return refused;
+      }
+    }
+    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
+    // mutated (out-param/compound-assign/loop/reference)
+    int ret = file ? loader.load_from_file(file)
+                   : loader.load_from_filename(slot.file);
+    if (file) fclose(file);
+    // The tape loaders read and check the whole file before they touch the
+    // deck: a tape that is refused leaves the one there, and is no change.
+    if (ret != 0 && slot.drive == DRIVE::TAPE) {
+      LOG_ERROR("Refused " << slot.file << ": the deck keeps its tape");
+      return ret;
+    }
+    // Whatever the outcome, the drive no longer holds what it held: a zip
+    // member parsed from a FILE* and the flux formats never pass dsk_eject.
+    // The bump must land AFTER the swap is queued below, next to the queue
+    // write (the way dsk_eject bumps next to subcycle_bridge_eject_media):
+    // announced earlier, a render-thread pull landing in the gap would list
+    // the outgoing disc and then record this generation as the one it listed.
+    // `loaded` is what the slot ends up holding: this file, or nothing. The
+    // tape deck and the cartridge port are announced the same way.
+    auto announce = [&slot](bool loaded) {
+      MediaSlot which = MediaSlot::DriveA;
+      switch (slot.drive) {
+        case DRIVE::DSK_A:
+          break;
+        case DRIVE::DSK_B:
+          which = MediaSlot::DriveB;
+          break;
+        case DRIVE::TAPE:
+          which = MediaSlot::Tape;
+          break;
+        case DRIVE::CARTRIDGE:
+          which = MediaSlot::Cartridge;
+          break;
+        case DRIVE::SNAPSHOT:
+          return;  // a snapshot is not a medium
+      }
+      media_note(which, loaded, slot.file);
+      media_changed(which);
+    };
+
+    if (!subcycle_bridge_active()) {
+      announce(ret == 0);
+      return ret;
+    }
+    if (ret != 0 && !is_flux) {
+      announce(false);
+      return ret;
+    }
 
     if (slot.drive == DRIVE::TAPE) {
       std::vector<uint8_t> bytes = slot_bytes();
       // .voc: the deck speaks TZX — convert (clean-room, voc_import.cpp).
       if (extension == ".voc") bytes = voc_to_tzx(bytes.data(), bytes.size());
       if (!bytes.empty()) subcycle_bridge_insert_tape(std::move(bytes));
+      announce(true);
     } else if (extension == ".dsk" &&
                (slot.drive == DRIVE::DSK_A || slot.drive == DRIVE::DSK_B)) {
       // Mirror the new disc into the sub-cycle engine (the Z80 thread
-      // applies it at the next frame boundary). Re-read the image bytes:
-      // the track-structure loader consumed its copy.
+      // applies it at the next frame boundary): the bytes the check read.
       const int unit = (slot.drive == DRIVE::DSK_B) ? 1 : 0;
-      std::vector<uint8_t> bytes = slot_bytes();
-      if (bytes.empty()) {
-        LOG_ERROR("subcycle engine: could not re-read "
-                  << slot.file << " for drive " << (unit ? 'B' : 'A'));
-      } else {
-        subcycle_bridge_insert_media(std::move(bytes), false, unit);
-      }
+      subcycle_bridge_insert_media(std::move(disc_bytes), false, unit,
+                                   slot.file, zip_inner);
+      announce(true);
     } else if (is_flux) {
       // The sub-cycle FDC eats flux: run the raw file bytes through the unified
       // content-sniffing dispatcher (flux::to_scp) into an in-memory SCP
@@ -1134,24 +1480,21 @@ int file_load(t_slot& slot) {
       // mirror only for CAPS-encoder IPFs. Flux is drive-A-only (fdc.cpp
       // sel_media), so drive B keeps the legacy path.
       if (slot.drive == DRIVE::DSK_A) {
-        std::vector<uint8_t> raw = slot_bytes();
-        std::vector<uint8_t> scp =
-            flux::to_scp(raw.data(), raw.size(), extension);
-        if (scp.empty()) {
-          LOG_ERROR("subcycle engine: could not transcode " << slot.file
-                                                            << " into flux");
-          // The flux medium IS the disk for the sub-cycle FDC — no flux, no
-          // load. Surface the sector-view error if we had one, else generic.
-          return ret != 0 ? ret : ERR_DSK_INVALID;
-        }
-        subcycle_bridge_insert_media(std::move(scp), true, 0);
+        // Transcoded by the check above: no flux, no load, and nothing
+        // changed.
+        subcycle_bridge_insert_media(std::move(disc_scp), true, 0, slot.file,
+                                     zip_inner);
+        announce(true);
         return 0;  // flux transcode is the authority: a successful decode is a
                    // successful load even when the sector-view loader
                    // (ipf_load) failed or was stubbed out in a clean build.
       }
       LOG_INFO(
           "subcycle engine: flux is drive-A-only — IPF/RAW in "
-          "drive B stays on the legacy path");
+          "drive B keeps the host sector view");
+      announce(ret == 0);
+    } else if (slot.drive == DRIVE::CARTRIDGE) {
+      announce(true);
     }
     return ret;
   }

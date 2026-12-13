@@ -38,6 +38,38 @@ struct PlotSegment {
   int line_type = 0;         // 0=solid, 1-6=patterns
 };
 
+// Why an SVG export failed. `kind` is the stable, machine-readable part;
+// `reason` is the OS text (strerror, locale-dependent) for humans.
+struct PlotExportError {
+  enum class Kind : uint8_t { None, CannotOpen, WriteError };
+  Kind kind = Kind::None;
+  std::string reason;
+  // Stable protocol token for `kind` ("" for None).
+  const char* token() const {
+    switch (kind) {
+      case Kind::CannotOpen:
+        return "cannot-open";
+      case Kind::WriteError:
+        return "write-error";
+      case Kind::None:
+        break;
+    }
+    return "";
+  }
+  // Human text: "<token words>: <reason>".
+  std::string text() const {
+    switch (kind) {
+      case Kind::CannotOpen:
+        return "cannot open: " + reason;
+      case Kind::WriteError:
+        return "write error: " + reason;
+      case Kind::None:
+        break;
+    }
+    return {};
+  }
+};
+
 class HpglPlotter {
  public:
   HpglPlotter();
@@ -49,7 +81,7 @@ class HpglPlotter {
   void reset();
 
   // Export accumulated drawing to SVG file
-  bool export_svg(const std::string& path) const;
+  bool export_svg(const std::string& path, PlotExportError& err) const;
 
   // Get drawing segments for ImGui preview
   const std::vector<PlotSegment>& segments() const { return segments_; }
@@ -134,8 +166,11 @@ class HpglPlotter {
 
 // Free-function SVG writer over a segment list — shared by HpglPlotter and
 // the sub-cycle plotter Device's page (plotter_view.cpp).
+// Clears `err` first; on failure returns false and fills it with the failure
+// kind and the OS-level reason (open/write/close errno text).
 bool plotter_export_svg_segments(const std::vector<PlotSegment>& segments,
-                                 float char_height_cm, const std::string& path);
+                                 float char_height_cm, const std::string& path,
+                                 PlotExportError& err);
 
 // Global plotter instance
 extern HpglPlotter g_plotter;

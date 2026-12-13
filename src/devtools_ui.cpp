@@ -5,22 +5,26 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "SDL3/SDL.h"
 #include "TextEditor.h"
+#include "asm_source.h"
 #include "avi_recorder.h"
+#include "connect_mode.h"
 #include "data_areas.h"
+#include "devtools_windows.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
 #include "disk_sector_editor.h"
 #include "drive_sounds.h"
-#include "expr_parser.h"
 #include "gfx_finder.h"
 #include "hw_views.h"
 #include "imgui.h"
@@ -33,6 +37,8 @@
 #include "slotshandler.h"
 #include "subcycle_bridge.h"
 #include "symfile.h"
+#include "trace.h"
+#include "user_export_dir.h"
 #include "wav_recorder.h"
 #include "ym_recorder.h"
 #include "z80_assembler.h"
@@ -41,9 +47,6 @@
 #include "z80_view.h"
 
 extern SDL_Window* mainSDLWindow;
-extern t_CPC CPC;
-// Banking tables owned by the memory subsystem (kon_cpc_ja.cpp).
-extern byte *membank_read[4], *membank_write[4];
 extern t_z80regs z80;
 extern byte* pbRAM;
 extern t_drive driveA;
@@ -56,10 +59,40 @@ extern t_PSG PSG;
 // Reject paths containing ".." to prevent path traversal
 namespace {
 bool has_path_traversal(const char* path) {
-  for (const auto& comp : std::filesystem::path(path)) {
-    if (comp == "..") return true;
+  return dbg::path_has_traversal(path);
+}
+
+// A form's add the target answers later (a remote core): true once it was
+// taken, so the form clears its fields; false while it waits, and after a
+// refusal (the text stays to correct). Locally the ticket is always 0.
+bool form_add_taken(dbg::IDebugTarget& t, dbg::EditTicket& ticket) {
+  if (ticket == 0) return false;
+  dbg::EditOutcome const outcome = t.edit_outcome(ticket);
+  if (outcome == dbg::EditOutcome::kPending) return false;
+  ticket = 0;
+  return outcome == dbg::EditOutcome::kDone;
+}
+
+// The line a window that lists a target's breakpoints or symbols draws when
+// the list shown is not the machine's (not read yet, a failed read, no
+// connection): `status` is the target's, null when the list is.
+void render_list_status(const char* status) {
+  if (status == nullptr) return;
+  if (std::strncmp(status, "STALE", 5) == 0) {
+    ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "%s", status);
+  } else {
+    ImGui::TextDisabled("%s", status);
   }
-  return false;
+}
+}  // namespace
+
+// Runs change() with the machine held still and alone (beads-mtfy): the way
+// every DevTools window changes the machine, a write to memory included
+// (beads-tddf). False, with a toast, when that could not be had and change()
+// was not called.
+namespace {
+bool change_machine_alone(const std::function<void()>& change) {
+  return dbg::change_local_machine_alone(change);
 }
 }  // namespace
 
@@ -72,8 +105,8 @@ constexpr ImVec4 kLinkColor(0.4f, 0.8f, 1.0f, 1.0f);
 // paused. Rendered at the top of detachable debug windows so a user with a
 // floating window can tell at a glance if the machine is live. (beads-rj4)
 namespace {
-void render_run_state_chip() {
-  if (!g_emu_paused.load()) {
+void render_run_state_chip(const dbg::IDebugTarget& target) {
+  if (!target.stopped()) {
     ImGui::TextColored(ImVec4(0.3f, 0.85f, 0.3f, 1.0f), "RUNNING");
   } else {
     ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.2f, 1.0f), "PAUSED");
@@ -97,30 +130,84 @@ byte DevToolsUI::memhex_read(word addr) const {
   // z80_cpu_read_mem() is NOT the other half of this choice — it is a plain
   // alias for z80_read_mem(), so the toggle used to select between two
   // identical reads and had no observable effect at all.
-  if (memhex_cpu_view_) return z80_read_mem(addr);
-  return z80_read_mem_via_write_bank(addr);
+  return t_->read(memhex_cpu_view_ ? dbg::View::kCpu : dbg::View::kCpuRam,
+                  addr);
+}
+
+dbg::IDebugTarget& DevToolsUI::debug_target() const {
+  if (target_override_ != nullptr) return *target_override_;
+  if (koncpc_connect_mode()) return koncpc_connect_debug_target();
+  return dbg::local_debug_target();
+}
+
+bool DevToolsUI::window_available(const std::string& name) const {
+  int const i = devtools_window_index(name.c_str());
+  return i >= 0 &&
+         (debug_target().has_local_state() || kDevToolsWindows[i].on_the_wire);
+}
+
+bool DevToolsUI::render_no_state() {
+  const char* why = nullptr;
+  if (t_->has_state(why)) {
+    // A refresh failed: what is shown is older than it looks.
+    if (const char* stale = t_->stale_reason()) {
+      ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "STALE: %s", stale);
+    }
+    return false;
+  }
+  ImGui::TextDisabled("%s", why != nullptr ? why : "No machine state yet");
+  // A window waiting for state asks for it: the registers, at least, so
+  // the first refresh happens with nothing else shown yet.
+  t_->want({dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, false});
+  return true;
+}
+
+// Remote only: the window's "Live" toggle (decision D-A). Off, the cache is
+// refreshed after every stop or edit and ten times a second while the core
+// runs; on, fifty times a second while this window is open.
+void DevToolsUI::render_live_toggle(bool& live) {
+  ImGui::SameLine();
+  ImGui::Checkbox("Live", &live);
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip(
+        "Refresh from the core 50 times a second while it runs.\n"
+        "Off: after every stop or edit, and 10 times a second.");
+  }
+}
+
+// Each window of kDevToolsWindows (devtools_windows.h), in that order: its
+// open flag and what draws it.
+const DevToolsUI::Slot* DevToolsUI::slots() {
+  static const Slot table[] = {
+      {&DevToolsUI::show_registers_, &DevToolsUI::render_registers},
+      {&DevToolsUI::show_disassembly_, &DevToolsUI::render_disassembly},
+      {&DevToolsUI::show_memory_hex_, &DevToolsUI::render_memory_hex},
+      {&DevToolsUI::show_stack_, &DevToolsUI::render_stack},
+      {&DevToolsUI::show_breakpoints_, &DevToolsUI::render_breakpoints},
+      {&DevToolsUI::show_symbols_, &DevToolsUI::render_symbols},
+      {&DevToolsUI::show_silicon_disc_, &DevToolsUI::render_silicon_disc},
+      {&DevToolsUI::show_asic_, &DevToolsUI::render_asic},
+      {&DevToolsUI::show_disc_tools_, &DevToolsUI::render_disc_tools},
+      {&DevToolsUI::show_data_areas_, &DevToolsUI::render_data_areas},
+      {&DevToolsUI::show_disasm_export_, &DevToolsUI::render_disasm_export},
+      {&DevToolsUI::show_session_recording_,
+       &DevToolsUI::render_session_recording},
+      {&DevToolsUI::show_gfx_finder_, &DevToolsUI::render_gfx_finder},
+      {&DevToolsUI::show_video_state_, &DevToolsUI::render_video_state},
+      {&DevToolsUI::show_audio_state_, &DevToolsUI::render_audio_state},
+      {&DevToolsUI::show_recording_controls_,
+       &DevToolsUI::render_recording_controls},
+      {&DevToolsUI::show_assembler_, &DevToolsUI::render_assembler},
+      {&DevToolsUI::show_drive_sound_lab_, &DevToolsUI::render_drive_sound_lab},
+  };
+  static_assert(sizeof(table) / sizeof(table[0]) == kDevToolsWindowCount,
+                "one slot per kDevToolsWindows entry");
+  return table;
 }
 
 bool* DevToolsUI::window_ptr(const std::string& name) {
-  if (name == "registers") return &show_registers_;
-  if (name == "disassembly") return &show_disassembly_;
-  if (name == "memory_hex") return &show_memory_hex_;
-  if (name == "stack") return &show_stack_;
-  if (name == "breakpoints") return &show_breakpoints_;
-  if (name == "symbols") return &show_symbols_;
-  if (name == "session_recording") return &show_session_recording_;
-  if (name == "gfx_finder") return &show_gfx_finder_;
-  if (name == "silicon_disc") return &show_silicon_disc_;
-  if (name == "asic") return &show_asic_;
-  if (name == "disc_tools") return &show_disc_tools_;
-  if (name == "data_areas") return &show_data_areas_;
-  if (name == "disasm_export") return &show_disasm_export_;
-  if (name == "video_state") return &show_video_state_;
-  if (name == "audio_state") return &show_audio_state_;
-  if (name == "recording_controls") return &show_recording_controls_;
-  if (name == "assembler") return &show_assembler_;
-  if (name == "drive_sound_lab") return &show_drive_sound_lab_;
-  return nullptr;
+  int const i = devtools_window_index(name.c_str());
+  return i < 0 ? nullptr : &(this->*slots()[i].shown);
 }
 
 void DevToolsUI::toggle_window(const std::string& name) {
@@ -132,55 +219,25 @@ void DevToolsUI::toggle_window(const std::string& name) {
 }
 
 bool DevToolsUI::is_window_open(const std::string& name) const {
-  if (name == "registers") return show_registers_;
-  if (name == "disassembly") return show_disassembly_;
-  if (name == "memory_hex") return show_memory_hex_;
-  if (name == "stack") return show_stack_;
-  if (name == "breakpoints") return show_breakpoints_;
-  if (name == "symbols") return show_symbols_;
-  if (name == "session_recording") return show_session_recording_;
-  if (name == "gfx_finder") return show_gfx_finder_;
-  if (name == "silicon_disc") return show_silicon_disc_;
-  if (name == "asic") return show_asic_;
-  if (name == "disc_tools") return show_disc_tools_;
-  if (name == "data_areas") return show_data_areas_;
-  if (name == "disasm_export") return show_disasm_export_;
-  if (name == "video_state") return show_video_state_;
-  if (name == "audio_state") return show_audio_state_;
-  if (name == "recording_controls") return show_recording_controls_;
-  if (name == "assembler") return show_assembler_;
-  if (name == "drive_sound_lab") return show_drive_sound_lab_;
-  return false;
+  int const i = devtools_window_index(name.c_str());
+  return i >= 0 && this->*slots()[i].shown;
 }
 
 bool DevToolsUI::any_window_open() const {
-  return show_registers_ || show_disassembly_ || show_memory_hex_ ||
-         show_stack_ || show_breakpoints_ || show_symbols_ ||
-         show_session_recording_ || show_gfx_finder_ || show_silicon_disc_ ||
-         show_asic_ || show_disc_tools_ || show_data_areas_ ||
-         show_disasm_export_ || show_video_state_ || show_audio_state_ ||
-         show_recording_controls_ || show_assembler_ || show_drive_sound_lab_;
+  for (int i = 0; i < kDevToolsWindowCount; ++i) {
+    if (this->*slots()[i].shown) return true;
+  }
+  return false;
 }
 
 void DevToolsUI::close_all_windows() {
-  show_registers_ = false;
-  show_disassembly_ = false;
-  show_memory_hex_ = false;
-  show_stack_ = false;
-  show_breakpoints_ = false;
-  show_symbols_ = false;
-  show_session_recording_ = false;
-  show_gfx_finder_ = false;
-  show_silicon_disc_ = false;
-  show_asic_ = false;
-  show_disc_tools_ = false;
-  show_data_areas_ = false;
-  show_disasm_export_ = false;
-  show_video_state_ = false;
-  show_audio_state_ = false;
-  show_recording_controls_ = false;
-  show_assembler_ = false;
-  show_drive_sound_lab_ = false;
+  for (int i = 0; i < kDevToolsWindowCount; ++i)
+    this->*slots()[i].shown = false;
+}
+
+bool DevToolsUI::window_drawn(const std::string& name) const {
+  int const i = devtools_window_index(name.c_str());
+  return i >= 0 && drawn_[i];
 }
 
 const char* const* DevToolsUI::all_window_keys(int* count) {
@@ -280,6 +337,14 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
 // -----------------------------------------------
 
 void DevToolsUI::render() {
+  t_ = &debug_target();
+  t_->begin_frame();
+  // Without the machine in this process only the windows whose data comes
+  // over the wire are drawn (kDevToolsWindows): the others read state the
+  // wire does not carry yet (beads-3sp.7 to .9), whatever a saved layout left
+  // open.
+  bool const all = t_->has_local_state();
+
   // Detect disasm_export opening via MenuItem (bypasses toggle_window)
   static bool prev_disasm_export = false;
   if (show_disasm_export_ && !prev_disasm_export) dex_prefill_pending_ = true;
@@ -298,33 +363,14 @@ void DevToolsUI::render() {
     }
   };
 
-  time_window(0, "Registers", show_registers_, [&] { render_registers(); });
-  time_window(1, "Disassembly", show_disassembly_,
-              [&] { render_disassembly(); });
-  time_window(2, "Memory Hex", show_memory_hex_, [&] { render_memory_hex(); });
-  time_window(3, "Stack", show_stack_, [&] { render_stack(); });
-  time_window(4, "Breakpoints", show_breakpoints_,
-              [&] { render_breakpoints(); });
-  time_window(5, "Symbols", show_symbols_, [&] { render_symbols(); });
-  time_window(6, "Silicon Disc", show_silicon_disc_,
-              [&] { render_silicon_disc(); });
-  time_window(7, "ASIC", show_asic_, [&] { render_asic(); });
-  time_window(8, "Disc Tools", show_disc_tools_, [&] { render_disc_tools(); });
-  time_window(9, "Data Areas", show_data_areas_, [&] { render_data_areas(); });
-  time_window(10, "Disasm Export", show_disasm_export_,
-              [&] { render_disasm_export(); });
-  time_window(11, "Session Rec", show_session_recording_,
-              [&] { render_session_recording(); });
-  time_window(12, "GFX Finder", show_gfx_finder_, [&] { render_gfx_finder(); });
-  time_window(13, "Video State", show_video_state_,
-              [&] { render_video_state(); });
-  time_window(14, "Audio State", show_audio_state_,
-              [&] { render_audio_state(); });
-  time_window(15, "Recording", show_recording_controls_,
-              [&] { render_recording_controls(); });
-  time_window(16, "Assembler", show_assembler_, [&] { render_assembler(); });
-  time_window(17, "Drive Sound Lab", show_drive_sound_lab_,
-              [&] { render_drive_sound_lab(); });
+  static_assert(kDevToolsWindowCount == NUM_WINDOWS, "one timing per window");
+  const Slot* const slot = slots();
+  for (int i = 0; i < kDevToolsWindowCount; ++i) {
+    drawn_[i] =
+        this->*slot[i].shown && (all || kDevToolsWindows[i].on_the_wire);
+    time_window(i, kDevToolsWindows[i].timing_name, drawn_[i],
+                [&] { (this->*slot[i].render)(); });
+  }
 
   // Per-window reset latches are cleared inside apply_default_window_layout()
   // as each window lays out, so no global clear is needed here — closed
@@ -338,25 +384,123 @@ void DevToolsUI::render() {
 void DevToolsUI::render_registers() {
   apply_default_window_layout(0, 340, 420);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Registers", &open)) {
     if (!open) show_registers_ = false;
     ImGui::End();
     return;
   }
+  if (render_no_state()) {
+    if (!open) show_registers_ = false;
+    ImGui::End();
+    return;
+  }
 
-  render_run_state_chip();  // beads-rj4
+  render_run_state_chip(*t_);  // beads-rj4
+  ImGui::SameLine();
+  if (t_->has_live_refresh()) render_live_toggle(live_registers_);
+  t_->want({dbg::View::kCpu, dbg::Anchor::kPc, 0, 1, live_registers_});
+  if (!t_->has_trace()) {
+    // The trace recorder is the local machine's; KCPC has no opcode for it.
+    // ImGui takes it by pointer.
+    // NOLINTNEXTLINE(misc-const-correctness)
+    bool trace_off = false;
+    ImGui::BeginDisabled();
+    ImGui::Checkbox("Trace", &trace_off);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip(
+          "The instruction trace records on the core's own machine:\n"
+          "use the core's text IPC ('trace on', 'trace dump <path>').");
+    }
+  } else {
+    bool trace_on = g_trace.is_active();
+    if (ImGui::Checkbox("Trace", &trace_on)) {
+      // enable() resizes the buffer and disable() frees it, while the Z80
+      // thread may be inside record(): take the machine idle for the change.
+      CpcPauseLease lease;
+      if (imgui_lease_ready(lease)) {
+        if (trace_on) {
+          g_trace.enable(g_trace_default_size);
+          subcycle_bridge_set_instr_trace(true);
+        } else {
+          subcycle_bridge_set_instr_trace(false);
+          g_trace.disable();
+        }
+        lease.restore_run_state();
+      }
+    }
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip(
+          "Record every executed instruction (PC, opcode, A, F, BC, DE, HL, "
+          "SP)\n"
+          "into a ring buffer; the oldest entries are overwritten when full.\n"
+          "Same as the IPC commands 'trace on' / 'trace off'. Unticking frees\n"
+          "the buffer. Size: [devtools] trace_buffer_size in the config.\n"
+          "Write it out with the IPC command 'trace dump <path>'.");
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!trace_on);
+    if (ImGui::SmallButton("Save")) {
+      // Copy the ring while the machine is idle, then release the lease before
+      // formatting and writing the file so large buffers never stall emulation.
+      std::vector<TraceEntry> entries;
+      bool ready = false;
+      {
+        CpcPauseLease lease;
+        if (imgui_lease_ready(lease)) {
+          g_trace.snapshot(entries);
+          lease.restore_run_state();
+          ready = true;
+        }
+      }
+      if (!ready) {
+        imgui_toast_error("Cannot save the trace: the machine is busy");
+      } else if (entries.empty()) {
+        imgui_toast_error("Trace is empty: nothing recorded yet");
+      } else {
+        char stamp[32];
+        std::time_t now = std::time(nullptr);
+        std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S",
+                      std::localtime(&now));
+        std::filesystem::path const dir = koncpc_user_export_dir();
+        std::filesystem::path const path =
+            dir / (std::string("trace ") + stamp + ".txt");
+        if (TraceRecorder::write_entries(entries, path.string())) {
+          imgui_toast_success("Trace saved: " + path.string());
+        } else {
+          imgui_toast_error("Cannot write trace: " + path.string());
+        }
+      }
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip(
+          "Write the trace buffer to 'trace <date time>.txt' next to the\n"
+          "executable. Tracing keeps running. Enabled only while Trace is on.");
+    }
+  }
   ImGui::Separator();
 
-  bool locked = !CPC.paused;
+  t_z80regs& regs = t_->regs();
+  bool locked = !t_->regs_editable();
+  // Set by a real edit below. Only an edit is pushed to the machine. Pushing
+  // every rendered frame once restarted the CPU at a fresh instruction
+  // boundary each time, and a pause parks the board mid-instruction -- a
+  // half-done PUSH BC in the firmware kernel then lost its saved Gate Array
+  // port, the next ROM-switch OUT landed on the PPI control register and the
+  // keyboard read all keys down (beads-vwwq). regs_to_machine() now writes
+  // only changed fields and keeps the instruction in flight (beads-3yl2).
+  bool edited = false;
   ImGuiInputTextFlags hex_flags = ImGuiInputTextFlags_CharsHexadecimal |
                                   (locked ? ImGuiInputTextFlags_ReadOnly : 0);
 
   // beads-pra: make the disabled state visible while running.
   if (locked) {
-    ImGui::TextDisabled("(pause to edit registers)");
+    ImGui::TextDisabled("%s", t_->regs_locked_hint());
   }
   ImGui::BeginDisabled(locked);
 
@@ -373,8 +517,9 @@ void DevToolsUI::render_registers() {
   };
 
   auto RegField16 = [&](const char* label, reg_pair& rp) {
-    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-    // mutated (out-param/compound-assign/loop/reference)
+    // clang-tidy FP — variable is mutated
+    // (out-param/compound-assign/loop/reference)
+    // NOLINTNEXTLINE(misc-const-correctness)
     unsigned short val = rp.w.l;
     // The register NAME goes on the LEFT: ImGui renders an InputScalar's own
     // label to the right of the item, so a full-width (-FLT_MIN) field leaves
@@ -388,7 +533,10 @@ void DevToolsUI::render_registers() {
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::InputScalar(id, ImGuiDataType_U16, &val, nullptr, nullptr,
                            "%04X", hex_flags)) {
-      if (!locked) rp.w.l = val;
+      if (!locked && rp.w.l != val) {
+        rp.w.l = val;
+        edited = true;
+      }
     }
     // Context menu uses the live register value (rp.w.l), so it stays correct
     // even while the field is disabled and editing is blocked.
@@ -397,12 +545,16 @@ void DevToolsUI::render_registers() {
 
   auto RegField8 = [&](const char* label, byte& val) {
     ImGui::SetNextItemWidth(ui_dpi_px(40));
-    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-    // mutated (out-param/compound-assign/loop/reference)
+    // clang-tidy FP — variable is mutated
+    // (out-param/compound-assign/loop/reference)
+    // NOLINTNEXTLINE(misc-const-correctness)
     unsigned char v = val;
     if (ImGui::InputScalar(label, ImGuiDataType_U8, &v, nullptr, nullptr,
                            "%02X", hex_flags)) {
-      if (!locked) val = v;
+      if (!locked && val != v) {
+        val = v;
+        edited = true;
+      }
     }
   };
 
@@ -418,10 +570,10 @@ void DevToolsUI::render_registers() {
       RegField16(shadow_label, shadow_rp);
     };
     // Main vs shadow (AF/AF' ...) pairs.
-    reg_row("AF", z80.AF, "AF'", z80.AFx);
-    reg_row("BC", z80.BC, "BC'", z80.BCx);
-    reg_row("DE", z80.DE, "DE'", z80.DEx);
-    reg_row("HL", z80.HL, "HL'", z80.HLx);
+    reg_row("AF", regs.AF, "AF'", regs.AFx);
+    reg_row("BC", regs.BC, "BC'", regs.BCx);
+    reg_row("DE", regs.DE, "DE'", regs.DEx);
+    reg_row("HL", regs.HL, "HL'", regs.HLx);
     ImGui::EndTable();
   }
 
@@ -430,41 +582,44 @@ void DevToolsUI::render_registers() {
   if (ImGui::BeginTable("regs_idx", 2, ImGuiTableFlags_SizingStretchProp)) {
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
-    RegField16("IX", z80.IX);
+    RegField16("IX", regs.IX);
     ImGui::TableSetColumnIndex(1);
-    RegField16("IY", z80.IY);
+    RegField16("IY", regs.IY);
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
-    RegField16("SP", z80.SP);
+    RegField16("SP", regs.SP);
     ImGui::TableSetColumnIndex(1);
-    RegField16("PC", z80.PC);
+    RegField16("PC", regs.PC);
     ImGui::EndTable();
   }
 
   ImGui::Spacing();
-  RegField8("I", z80.I);
+  RegField8("I", regs.I);
   ImGui::SameLine();
-  RegField8("R", z80.R);
+  RegField8("R", regs.R);
 
   ImGui::EndDisabled();  // beads-pra: re-enable read-only info below
 
   // Interrupt state
   ImGui::Spacing();
   ImGui::Separator();
-  ImGui::Text("IFF1: %d  IFF2: %d  IM: %d  HALT: %d", z80.IFF1, z80.IFF2,
-              z80.IM, z80.HALT);
-  ImGui::Text("T-states: %llu",
-              static_cast<unsigned long long>(g_tstate_counter));
+  ImGui::Text("IFF1: %d  IFF2: %d  IM: %d  HALT: %d", regs.IFF1, regs.IFF2,
+              regs.IM, regs.HALT);
+  if (std::uint64_t tstates = 0; t_->tstates(tstates)) {
+    ImGui::Text("T-states: %llu", static_cast<unsigned long long>(tstates));
+  } else {
+    ImGui::TextDisabled("T-states: (not on the wire)");
+  }
 
   // Flags
   ImGui::Spacing();
   ImGui::Separator();
   ImGui::Text("Flags");
-  byte const f = z80.AF.b.l;
+  byte const f = regs.AF.b.l;
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   bool s = f & Sflag;
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — &var passed to
-  // ImGui as a mutable in/out pointer
+  // clang-tidy FP — &var passed to ImGui as a mutable in/out pointer.
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool zf = f & Zflag, h = f & Hflag, pv = f & Pflag, n = f & Nflag,
        cf = f & Cflag;
   ImGui::BeginDisabled(locked);  // beads-pra: flags editable only when paused
@@ -488,10 +643,13 @@ void DevToolsUI::render_registers() {
     if (pv) new_f |= Pflag;
     if (n) new_f |= Nflag;
     if (cf) new_f |= Cflag;
-    z80.AF.b.l = new_f | (f & Xflags);
-    subcycle_bridge_regs_to_machine();  // the edit must reach the machine —
-                                        // the shim re-publishes next frame
+    new_f |= f & Xflags;
+    if (new_f != f) {
+      regs.AF.b.l = new_f;
+      edited = true;
+    }
   }
+  if (edited) t_->commit_regs();
 
   if (!open) show_registers_ = false;
   ImGui::End();
@@ -502,9 +660,10 @@ void DevToolsUI::render_registers() {
 // -----------------------------------------------
 
 void DevToolsUI::disasm_cache_record_pc() {
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
-  word pc = z80.PC.w.l;
+  // NOLINTNEXTLINE(misc-const-correctness)
+  word const pc = t_->regs().PC.w.l;
 
   // Push into PC history ring buffer (always, even if instruction is cached)
   // Skip if same as last entry (avoid filling the buffer with repeated PCs when
@@ -519,38 +678,78 @@ void DevToolsUI::disasm_cache_record_pc() {
       disasm_pc_history_count_++;
   }
 
-  // Cache the disassembled instruction at PC
+  // Cache the disassembled instruction at PC. A remote core's PC is
+  // recorded as each refresh brings it (after every stop, and while it
+  // runs), from the bytes fetched with it: never from bytes not fetched yet.
   if (disasm_cache_.count(pc)) return;
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  if (!t_->known(dbg::View::kCpu, pc, 4)) return;
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   DisassembledCode dc;
   std::vector<dword> eps;
-  auto line = disassemble_one(pc, dc, eps);
+  auto line = t_->disassemble(pc, dc, eps);
   int len = line.Size();
   if (len <= 0) len = 1;
   disasm_cache_[pc] = {line.instruction_, static_cast<uint8_t>(len)};
 }
 
 void DevToolsUI::refresh_breakpoint_snapshots() {
-  uint64_t const generation = z80_breakpoint_generation();
+  uint64_t const generation = t_->breakpoint_generation();
   if (generation == bp_snapshot_generation_) return;
-  bp_snapshot_cache_ = z80_breakpoints_snapshot();
-  wp_snapshot_cache_ = z80_watchpoints_snapshot();
-  iobp_snapshot_cache_ = z80_io_breakpoints_snapshot();
+  t_->breakpoint_snapshots(bp_snapshot_cache_, wp_snapshot_cache_,
+                           iobp_snapshot_cache_);
   bp_snapshot_generation_ = generation;
+}
+
+// In / Over / Out / Run-Pause, in the Disassembly menu bar where the eyes are
+// while stepping (beads-4i4). Same helpers and the same enable rule as the
+// DevTools toolbar, so the two groups cannot drift apart.
+void DevToolsUI::render_disasm_step_controls() {
+  dbg::IDebugTarget& t = *t_;
+  bool const paused = t.stopped();
+  bool const walking = t.step_running();
+  t.poll_step_outcome();
+  DebugStepControls const ctl = debug_step_controls(paused, walking, true);
+  // A remote core another client controls: no step, no run or pause.
+  const char* refused = nullptr;
+  bool const control = t.can_control(refused);
+  if (!control) ImGui::BeginDisabled();
+  if (!ctl.step_enabled) ImGui::BeginDisabled();
+  if (ImGui::SmallButton(ctl.step_in_label)) t.step_in();
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    ImGui::SetTooltip("%s", control ? ctl.step_in_tooltip : refused);
+  if (ImGui::SmallButton(ctl.step_over_label)) t.step_over();
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    ImGui::SetTooltip("%s", control ? ctl.step_over_tooltip : refused);
+  if (ImGui::SmallButton(ctl.step_out_label)) t.step_out();
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    ImGui::SetTooltip("%s", control ? ctl.step_out_tooltip : refused);
+  if (!ctl.step_enabled) ImGui::EndDisabled();
+  if (ImGui::SmallButton(ctl.run_pause_label)) t.run_pause_toggle();
+  if (ImGui::IsItemHovered(control ? ImGuiHoveredFlags_None
+                                   : ImGuiHoveredFlags_AllowWhenDisabled))
+    ImGui::SetTooltip("%s", control ? ctl.run_pause_tooltip : refused);
+  if (!control) ImGui::EndDisabled();
 }
 
 void DevToolsUI::render_disassembly() {
   apply_default_window_layout(1, 440, 500);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Disassembly", &open, ImGuiWindowFlags_MenuBar)) {
     if (!open) show_disassembly_ = false;
     ImGui::End();
     return;
   }
+  dbg::IDebugTarget& t = *t_;
+  bool const lacks = t.may_lack_bytes();
+  // Editing breakpoints needs control of a remote core; locally always.
+  const char* bp_refused = nullptr;
+  bool const edit_bps = t.can_edit_breakpoints() && t.can_control(bp_refused);
 
   // Toolbar
   if (ImGui::BeginMenuBar()) {
@@ -568,6 +767,8 @@ void DevToolsUI::render_disassembly() {
       }
     }
     ImGui::Separator();
+    render_disasm_step_controls();
+    ImGui::Separator();
     ImGui::TextDisabled("(?)");
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip(
@@ -575,15 +776,38 @@ void DevToolsUI::render_disassembly() {
     ImGui::EndMenuBar();
   }
 
-  render_run_state_chip();  // beads-rj4
+  if (render_no_state()) {
+    if (!open) show_disassembly_ = false;
+    ImGui::End();
+    return;
+  }
+  render_run_state_chip(*t_);  // beads-rj4
+  if (t.has_live_refresh()) render_live_toggle(live_disassembly_);
   ImGui::SameLine();
   ImGui::TextDisabled("|");
   ImGui::SameLine();
 
   // Determine the center address
-  word center_pc = z80.PC.w.l;
+  word center_pc = t.regs().PC.w.l;
+  bool const follow = disasm_follow_pc_ || disasm_goto_value_ < 0;
   if (!disasm_follow_pc_ && disasm_goto_value_ >= 0) {
     center_pc = static_cast<word>(disasm_goto_value_);
+  }
+  {
+    // What a cached target fetches (a no-op locally): 48 lines from 16 bytes
+    // before the centre, at most 4 bytes each, and a text data area reads
+    // 64. Following PC, the range moves with the PC of the refresh; the
+    // bytes at PC feed the execution-trace cache.
+    constexpr std::uint32_t kShownBytes = 16 + (48 * 4) + 64;
+    if (follow) {
+      t.want({dbg::View::kCpu, dbg::Anchor::kPc, -16, kShownBytes,
+              live_disassembly_});
+    } else {
+      t.want({dbg::View::kCpu, dbg::Anchor::kAbsolute,
+              static_cast<int>(static_cast<word>(center_pc - 16)), kShownBytes,
+              live_disassembly_});
+      t.want({dbg::View::kCpu, dbg::Anchor::kPc, 0, 4, live_disassembly_});
+    }
   }
 
   // Drain deferred cache invalidation (set from IPC/HTTP threads)
@@ -593,11 +817,11 @@ void DevToolsUI::render_disassembly() {
   // Invalidate cache on banking change (track each config separately to avoid
   // XOR collisions)
 
-  if (GateArray.RAM_config != disasm_cache_ram_config_ ||
-      GateArray.ROM_config != disasm_cache_rom_config_) {
+  if (t.ram_config() != disasm_cache_ram_config_ ||
+      t.rom_config() != disasm_cache_rom_config_) {
     disasm_cache_.clear();
-    disasm_cache_ram_config_ = GateArray.RAM_config;
-    disasm_cache_rom_config_ = GateArray.ROM_config;
+    disasm_cache_ram_config_ = t.ram_config();
+    disasm_cache_rom_config_ = t.rom_config();
   }
 
   // Record current PC into the execution-trace cache
@@ -619,8 +843,9 @@ void DevToolsUI::render_disassembly() {
   word const start_addr = center_pc - 16;
 
   word addr = start_addr;
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   DisassembledCode dummy_dc;
   std::vector<dword> dummy_eps;
 
@@ -629,11 +854,15 @@ void DevToolsUI::render_disassembly() {
     entry.addr = addr;
 
     // Check for symbol at this address
-    entry.label = g_symfile.lookupAddr(addr);
+    entry.label = t.symbol_at(addr);
 
     // Check if this address is in a data area
     const DataArea* da = g_data_areas.find(addr);
-    if (da) {
+    if (da && lacks && !t.known(dbg::View::kCpu, addr, 1)) {
+      // Not fetched from the core yet (the window just moved).
+      entry.text = "...";
+      addr = (addr + 1) & 0xFFFF;
+    } else if (da) {
       entry.is_data_area = true;
       int const remaining =
           static_cast<int>(da->end) - static_cast<int>(addr) + 1;
@@ -641,7 +870,7 @@ void DevToolsUI::render_disassembly() {
       int const buf_len = std::min(remaining, max_bytes);
       uint8_t membuf[64];
       for (int mi = 0; mi < buf_len; mi++)
-        membuf[mi] = z80_read_mem(static_cast<word>(addr + mi));
+        membuf[mi] = t.read(dbg::View::kCpu, static_cast<word>(addr + mi));
       int line_bytes = 0;
       entry.text = g_data_areas.format_at(addr, membuf, buf_len, &line_bytes);
       if (line_bytes <= 0) line_bytes = 1;
@@ -654,10 +883,14 @@ void DevToolsUI::render_disassembly() {
         int len = it->second.length;
         if (len <= 0) len = 1;
         addr = (addr + len) & 0xFFFF;
+      } else if (lacks && !t.known(dbg::View::kCpu, addr, 4)) {
+        // Not fetched from the core yet (the window just moved).
+        entry.text = "...";
+        addr = (addr + 1) & 0xFFFF;
       } else {
         // Cache miss — disassemble (but don't cache: we only cache PC-visited
         // addrs)
-        auto line = disassemble_one(addr, dummy_dc, dummy_eps);
+        auto line = t.disassemble(addr, dummy_dc, dummy_eps);
         entry.text = line.instruction_;
         int len = line.Size();
         if (len <= 0) len = 1;
@@ -667,6 +900,7 @@ void DevToolsUI::render_disassembly() {
     lines.push_back(std::move(entry));
   }
 
+  // The target's lists: this process's, or a remote core's copy.
   refresh_breakpoint_snapshots();
   const auto& breakpoints = bp_snapshot_cache_;
 
@@ -676,21 +910,20 @@ void DevToolsUI::render_disassembly() {
   // Displayed above the scrolling list so it's always visible.
   {
     word const pc_slot = (center_pc >> 14) & 3;
-    bool const pc_in_rom = (membank_read[pc_slot] != membank_write[pc_slot]);
+    bool const pc_in_rom = t.slot_in_rom(pc_slot);
     char bank_hdr[64];
     if (pc_in_rom) {
       const char* rom_name =
           (pc_slot == 0) ? "Lower ROM"
-          // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-          // nested conditional kept intentionally; no clang-tidy auto-fix
+          // nested conditional kept intentionally; no clang-tidy auto-fix.
+          // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
           : (pc_slot == 3) ? "Upper ROM"
                            : "ROM";  // expansion ROM in unusual slot
       snprintf(bank_hdr, sizeof(bank_hdr), "%04X-%04X: %s", pc_slot * 0x4000,
                (pc_slot * 0x4000) + 0x3FFF, rom_name);
-    } else if (pc_slot == 1 && GateArray.RAM_bank > 0) {
+    } else if (pc_slot == 1 && t.ram_bank() > 0) {
       snprintf(bank_hdr, sizeof(bank_hdr), "%04X-%04X: RAM (expansion bank %d)",
-               pc_slot * 0x4000, (pc_slot * 0x4000) + 0x3FFF,
-               GateArray.RAM_bank);
+               pc_slot * 0x4000, (pc_slot * 0x4000) + 0x3FFF, t.ram_bank());
     } else {
       snprintf(bank_hdr, sizeof(bank_hdr), "%04X-%04X: RAM (bank %d)",
                pc_slot * 0x4000, (pc_slot * 0x4000) + 0x3FFF, pc_slot);
@@ -714,11 +947,13 @@ void DevToolsUI::render_disassembly() {
     // Fixed-width gutter so rows never reflow whether or not a BP marker shows.
     const float gutter_w = ImGui::GetFrameHeight();
 
+    word const pc_now = t.regs().PC.w.l;
     for (int i = 0; i < static_cast<int>(lines.size()); i++) {
       const auto& entry = lines[i];
-      bool const is_pc = (entry.addr == z80.PC.w.l);
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
+      bool const is_pc = (entry.addr == pc_now);
+      // clang-tidy FP — variable is mutated
+      // (out-param/compound-assign/loop/reference)
+      // NOLINTNEXTLINE(misc-const-correctness)
       bool is_bp = false;
       for (const auto& bp : breakpoints) {
         if (bp.address == entry.addr && bp.type != EPHEMERAL) {
@@ -729,7 +964,7 @@ void DevToolsUI::render_disassembly() {
 
       // --- ROM background tint (dark purple, matching memory hex viewer) ---
       int const slot = (entry.addr >> 14) & 3;
-      bool const in_rom = (membank_read[slot] != membank_write[slot]);
+      bool const in_rom = t.slot_in_rom(slot);
       if (in_rom) {
         ImVec2 const rpos = ImGui::GetCursorScreenPos();
         float const row_h = ImGui::GetTextLineHeightWithSpacing();
@@ -762,16 +997,21 @@ void DevToolsUI::render_disassembly() {
       bool const gutter_clicked =
           ImGui::Selectable("##bpgutter", false, ImGuiSelectableFlags_None,
                             ImVec2(gutter_w, ImGui::GetTextLineHeight()));
-      if (!entry.is_data_area && ImGui::IsItemHovered()) {
+      if (!edit_bps) {
+        // A remote core another client controls (or not connected).
+        if (ImGui::IsItemHovered() && bp_refused != nullptr) {
+          ImGui::SetTooltip("%s", bp_refused);
+        }
+      } else if (!entry.is_data_area && ImGui::IsItemHovered()) {
         ImGui::SetTooltip(is_bp ? "Click: remove breakpoint"
                                 : "Click: add breakpoint");
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
       }
-      if (gutter_clicked && !entry.is_data_area) {
+      if (gutter_clicked && !entry.is_data_area && edit_bps) {
         if (is_bp)
-          z80_del_breakpoint(entry.addr);
+          t.del_breakpoint(entry.addr);
         else
-          z80_add_breakpoint(entry.addr);
+          t.add_breakpoint(entry.addr);
       }
       if (is_bp) {
         ImVec2 const tsz = ImGui::CalcTextSize(kBreakpointMarker);
@@ -810,11 +1050,11 @@ void DevToolsUI::render_disassembly() {
         // convenience shortcut that also toggles the breakpoint (mirrors the
         // gutter).
         disasm_selected_addr = static_cast<int>(entry.addr);
-        if (!entry.is_data_area && ImGui::GetIO().KeyCtrl) {
+        if (!entry.is_data_area && ImGui::GetIO().KeyCtrl && edit_bps) {
           if (is_bp)
-            z80_del_breakpoint(entry.addr);
+            t.del_breakpoint(entry.addr);
           else
-            z80_add_breakpoint(entry.addr);
+            t.add_breakpoint(entry.addr);
         }
       }
       if (ImGui::IsItemHovered()) {
@@ -831,16 +1071,16 @@ void DevToolsUI::render_disassembly() {
       if (ImGui::BeginPopupContextItem()) {
         const DataArea* ctx_da = g_data_areas.find(entry.addr);
         if (!entry.is_data_area) {
-          if (ImGui::MenuItem("Run to here")) {
+          const char* refused = nullptr;
+          bool const control = t.can_control(refused);
+          if (ImGui::MenuItem("Run to here", nullptr, false, control)) {
             // Shares the bounded, off-render-thread walk the step commands
             // use. The old arm-and-resume had no deadline, no stale-hit drain
             // and no way to report that it never arrived.
-            dbg_run_to_address(static_cast<word>(entry.addr));
+            t.run_to(static_cast<word>(entry.addr));
           }
-          if (ImGui::MenuItem("Set PC here")) {
-            z80.PC.w.l = entry.addr;
-            subcycle_bridge_regs_to_machine();  // reach the machine (shim
-                                                // re-publishes next frame)
+          if (ImGui::MenuItem("Set PC here", nullptr, false, control)) {
+            t.set_pc(static_cast<word>(entry.addr));
           }
         }
         if (ImGui::MenuItem("Goto this address")) {
@@ -860,8 +1100,9 @@ void DevToolsUI::render_disassembly() {
             snprintf(da_end_, sizeof(da_end_), "%04X", ctx_da->end);
             da_type_ =
                 (ctx_da->type == DataType::BYTES) ? 0
-                // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-                // nested conditional kept intentionally; no clang-tidy auto-fix
+                // nested conditional kept intentionally; no clang-tidy
+                // auto-fix.
+                // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
                 : (ctx_da->type == DataType::WORDS) ? 1
                                                     : 2;
             if (!ctx_da->label.empty())
@@ -902,7 +1143,7 @@ void DevToolsUI::render_disassembly() {
       }
     }
 
-    // One-shot scroll to goto target
+    // one-shot scroll to goto target
     if (disasm_scroll_pending_ && scroll_to_idx >= 0) {
       float const item_height = ImGui::GetTextLineHeightWithSpacing();
       ImGui::SetScrollY((scroll_to_idx * item_height) -
@@ -920,17 +1161,46 @@ void DevToolsUI::render_disassembly() {
 // Debug Window 3: Memory Hex Dump
 // -----------------------------------------------
 
+void DevToolsUI::memhex_run_search(const std::vector<byte>& pattern) {
+  // Linear scan
+  memhex_matches_.clear();
+  memhex_match_idx_ = -1;
+  if (pattern.empty()) return;
+  int const plen = static_cast<int>(pattern.size());
+  for (int addr = 0; addr <= 0xFFFF - plen + 1; addr++) {
+    bool match = true;
+    for (int j = 0; j < plen; j++) {
+      word const sa = static_cast<word>(addr + j);
+      byte const m = memhex_read(sa);
+      if (m != pattern[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) memhex_matches_.push_back(static_cast<word>(addr));
+  }
+  if (!memhex_matches_.empty()) {
+    memhex_match_idx_ = 0;
+    memhex_goto_value_ = memhex_matches_[0];
+  }
+}
+
 void DevToolsUI::render_memory_hex() {
   apply_default_window_layout(2, 520, 400);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Memory Hex", &open, ImGuiWindowFlags_MenuBar)) {
     if (!open) show_memory_hex_ = false;
     ImGui::End();
     return;
   }
+  dbg::IDebugTarget& t = *t_;
+  bool const lacks = t.may_lack_bytes();
+  dbg::View const view =
+      memhex_cpu_view_ ? dbg::View::kCpu : dbg::View::kCpuRam;
 
   // Toolbar
   if (ImGui::BeginMenuBar()) {
@@ -948,8 +1218,9 @@ void DevToolsUI::render_memory_hex() {
     ImGui::Text("W:");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(ui_dpi_px(40));
-    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-    // mutated (out-param/compound-assign/loop/reference)
+    // clang-tidy FP — variable is mutated
+    // (out-param/compound-assign/loop/reference)
+    // NOLINTNEXTLINE(misc-const-correctness)
     int bpr = memhex_bytes_per_row_;
     if (ImGui::InputInt("##bpr", &bpr, 0, 0)) {
       if (bpr >= 4 && bpr <= 32) memhex_bytes_per_row_ = bpr;
@@ -972,7 +1243,18 @@ void DevToolsUI::render_memory_hex() {
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip(
           "Right-click for navigation options.\nDouble-click a byte to edit.");
+    if (t.has_live_refresh()) {
+      ImGui::Separator();
+      render_live_toggle(live_memory_hex_);
+    }
     ImGui::EndMenuBar();
+  }
+  if (render_no_state()) {
+    // A Find waiting for a core that went away must not run on the next.
+    memhex_search_pending_ = false;
+    if (!open) show_memory_hex_ = false;
+    ImGui::End();
+    return;
   }
 
   // ── Search bar ──
@@ -1035,27 +1317,24 @@ void DevToolsUI::render_memory_hex() {
         for (const char* p = memhex_search_; *p; p++)
           pattern.push_back(static_cast<byte>(*p));
       }
-      // Linear scan
-      memhex_matches_.clear();
-      memhex_match_idx_ = -1;
-      if (!pattern.empty()) {
-        int const plen = static_cast<int>(pattern.size());
-        for (int addr = 0; addr <= 0xFFFF - plen + 1; addr++) {
-          bool match = true;
-          for (int j = 0; j < plen; j++) {
-            word const sa = static_cast<word>(addr + j);
-            byte const m = memhex_read(sa);
-            if (m != pattern[j]) {
-              match = false;
-              break;
-            }
-          }
-          if (match) memhex_matches_.push_back(static_cast<word>(addr));
-        }
-        if (!memhex_matches_.empty()) {
-          memhex_match_idx_ = 0;
-          memhex_goto_value_ = memhex_matches_[0];
-        }
+      if (lacks) {
+        // The scan needs all 64 KiB of the view: it runs when they are here.
+        memhex_matches_.clear();
+        memhex_match_idx_ = -1;
+        memhex_pending_pattern_ = std::move(pattern);
+        memhex_search_pending_ = !memhex_pending_pattern_.empty();
+      } else {
+        memhex_run_search(pattern);
+      }
+    }
+    if (memhex_search_pending_) {
+      t.want({view, dbg::Anchor::kAbsolute, 0, 0x10000, false});
+      if (t.known(view, 0, 0x10000)) {
+        memhex_search_pending_ = false;
+        memhex_run_search(memhex_pending_pattern_);
+      } else {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(reading the core's memory)");
       }
     }
   }
@@ -1063,7 +1342,7 @@ void DevToolsUI::render_memory_hex() {
   int const bytes_per_row = memhex_bytes_per_row_;
   int const total_rows = (0x10000 + bytes_per_row - 1) / bytes_per_row;
 
-  // Collect watchpoint ranges for highlighting
+  // Collect watchpoint ranges for highlighting (the target's lists).
   refresh_breakpoint_snapshots();
   const auto& watchpoints = wp_snapshot_cache_;
 
@@ -1102,12 +1381,18 @@ void DevToolsUI::render_memory_hex() {
     // overlaid
 
     while (clipper.Step()) {
+      // Only the rows on screen are asked of a remote core.
+      t.want({view, dbg::Anchor::kAbsolute,
+              clipper.DisplayStart * bytes_per_row,
+              static_cast<std::uint32_t>(
+                  (clipper.DisplayEnd - clipper.DisplayStart) * bytes_per_row),
+              live_memory_hex_});
       for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
         unsigned int const base_addr = row * bytes_per_row;
 
         // Check if this row overlaps any ROM-overlaid 16K slot
         int const slot = (base_addr >> 14) & 3;
-        bool const in_rom = (membank_read[slot] != membank_write[slot]);
+        bool const in_rom = t.slot_in_rom(slot);
 
         // ROM row background tint (dark purple)
         if (in_rom) {
@@ -1135,11 +1420,12 @@ void DevToolsUI::render_memory_hex() {
           ImGui::SameLine();
 
           // Check watchpoint highlighting
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-          // mutated
+          //
+          // clang-tidy FP — variable is mutated.
+          // NOLINTNEXTLINE(misc-const-correctness)
           bool wp_r = false;
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-          // mutated
+          // clang-tidy FP — variable is mutated.
+          // NOLINTNEXTLINE(misc-const-correctness)
           bool wp_w = false;
           for (const auto& wp : watchpoints) {
             if (wp.length > 0 && a >= wp.address &&
@@ -1167,6 +1453,9 @@ void DevToolsUI::render_memory_hex() {
             bool const is_selected = (memhex_sel_addr_ == static_cast<int>(a));
             char hex_label[8];
             snprintf(hex_label, sizeof(hex_label), "%02X", val);
+            if (lacks && !t.known(view, a, 1)) {
+              snprintf(hex_label, sizeof(hex_label), "--");
+            }
 
             if (is_editing) {
               // Compact inline edit — fixed width matching "FF"
@@ -1193,7 +1482,7 @@ void DevToolsUI::render_memory_hex() {
               if (committed) {
                 unsigned long nv;
                 if (parse_hex(memhex_edit_buf_, &nv, 0xFF)) {
-                  z80_write_mem(a, static_cast<byte>(nv));
+                  t.write(a, static_cast<byte>(nv));
                 }
                 memhex_edit_addr_ = -1;
                 memhex_sel_addr_ = -1;
@@ -1242,7 +1531,8 @@ void DevToolsUI::render_memory_hex() {
                   }
                 }
               }
-              if (start_edit && !in_rom) {
+              const char* refused = nullptr;
+              if (start_edit && !in_rom && t.can_control(refused)) {
                 memhex_edit_addr_ = static_cast<int>(a);
                 if (memhex_edit_buf_[0] == '\0')  // double-click: prefill
                   snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%02X",
@@ -1350,43 +1640,63 @@ void DevToolsUI::render_memory_hex() {
 void DevToolsUI::render_stack() {
   apply_default_window_layout(3, 260, 400);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Stack", &open)) {
     if (!open) show_stack_ = false;
     ImGui::End();
     return;
   }
-
-  render_run_state_chip();  // beads-rj4
+  if (render_no_state()) {
+    if (!open) show_stack_ = false;
+    ImGui::End();
+    return;
+  }
+  dbg::IDebugTarget& t = *t_;
+  render_run_state_chip(*t_);  // beads-rj4
+  if (t.has_live_refresh()) render_live_toggle(live_stack_);
   ImGui::SameLine();
-  word const sp = z80.SP.w.l;
+  word const sp = t.regs().SP.w.l;
   ImGui::Text("| SP = %04X", sp);
   ImGui::Separator();
 
   if (ImGui::BeginChild("##stack_entries", ImVec2(0, 0),
                         ImGuiChildFlags_Borders)) {
     constexpr int MAX_DEPTH = 32;
+    // A cached target fetches the slots, and the three bytes before the
+    // first kProbedSlots values (the likely return addresses): asking for
+    // all 32 sprayed up to ~30 KB of arbitrary ranges over each refresh.
+    constexpr int kProbedSlots = 8;
+    t.want({dbg::View::kCpu, dbg::Anchor::kSp, 0, MAX_DEPTH * 2, live_stack_});
     for (int i = 0; i < MAX_DEPTH; i++) {
       word const addr = (sp + (i * 2)) & 0xFFFF;
-      byte const lo = z80_read_mem(addr);
-      byte const hi = z80_read_mem((addr + 1) & 0xFFFF);
+      byte const lo = t.read(dbg::View::kCpu, addr);
+      byte const hi = t.read(dbg::View::kCpu, (addr + 1) & 0xFFFF);
       word const value = (hi << 8) | lo;
 
-      // Heuristic: check if the instruction before `value` is a CALL or RST
+      // Heuristic: check if the instruction before `value` is a CALL or RST.
+      // A remote core is asked for those three bytes too; the marker shows
+      // once they are here.
+      if (i < kProbedSlots && value >= 1) {
+        word const from = value >= 3 ? value - 3 : 0;
+        t.want({dbg::View::kCpu, dbg::Anchor::kAbsolute, from,
+                static_cast<std::uint32_t>(value - from), live_stack_,
+                /*derived=*/true});
+      }
       bool is_ret_addr = false;
       if (value >= 3) {
-        byte const op3 = z80_read_mem((value - 3) & 0xFFFF);
+        byte const op3 = t.read(dbg::View::kCpu, (value - 3) & 0xFFFF);
         if (op3 == 0xCD || (op3 & 0xC7) == 0xC4) is_ret_addr = true;
       }
       if (value >= 1 && !is_ret_addr) {
-        byte const op1 = z80_read_mem((value - 1) & 0xFFFF);
+        byte const op1 = t.read(dbg::View::kCpu, (value - 1) & 0xFFFF);
         if ((op1 & 0xC7) == 0xC7) is_ret_addr = true;
       }
 
       // Look up symbol
-      std::string const sym = g_symfile.lookupAddr(value);
+      std::string const sym = t.symbol_at(value);
 
       if (is_ret_addr) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 1.0f, 0.5f, 1.0f));
@@ -1433,8 +1743,9 @@ void DevToolsUI::render_stack() {
 void DevToolsUI::render_breakpoints() {
   apply_default_window_layout(4, 500, 300);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Breakpoints & Watchpoints & IO###BPWindow", &open)) {
     if (!open) show_breakpoints_ = false;
@@ -1442,42 +1753,76 @@ void DevToolsUI::render_breakpoints() {
     return;
   }
 
+  dbg::IDebugTarget& t = *t_;
+  // A remote core another client controls: the lists show, the edits are
+  // disabled with the reason. Locally always allowed.
+  const char* refused = nullptr;
+  bool const control = t.can_control(refused);
+  render_list_status(t.breakpoints_status());
+  // The forms' adds a remote core has answered since the last frame, read
+  // whether or not their headers are open.
+  if (form_add_taken(t, quick_add_ticket_)) quick_bp_addr_[0] = '\0';
+  if (form_add_taken(t, bp_add_ticket_)) {
+    bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
+  }
+  if (form_add_taken(t, wp_add_ticket_)) wp_addr_[0] = '\0';
+  if (form_add_taken(t, iobp_add_ticket_)) iobp_port_[0] = '\0';
+  if (!control) {
+    ImGui::TextDisabled("%s", refused != nullptr ? refused : "");
+    ImGui::BeginDisabled();
+  }
   // Clear all buttons
-  if (ImGui::Button("Clear All BPs")) z80_clear_breakpoints();
+  if (ImGui::Button("Clear All BPs")) t.clear_breakpoints(dbg::BpList::kExec);
   ImGui::SameLine();
-  if (ImGui::Button("Clear All WPs")) z80_clear_watchpoints();
+  if (ImGui::Button("Clear All WPs")) t.clear_breakpoints(dbg::BpList::kWatch);
   ImGui::SameLine();
-  if (ImGui::Button("Clear All IOBPs")) z80_clear_io_breakpoints();
+  if (ImGui::Button("Clear All IOBPs")) t.clear_breakpoints(dbg::BpList::kIo);
 
   // beads-w38: quick inline "add breakpoint by address" row. Accepts a hex
   // address or a known symbol name (resolved via the symbol file).
   {
-    static char quick_bp_addr[16] = "";
     auto add_quick_bp = [&]() {
-      if (quick_bp_addr[0] == '\0') return;
+      if (quick_bp_addr_[0] == '\0') return;
       unsigned long addr;
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
+      // clang-tidy FP — variable is mutated
+      // (out-param/compound-assign/loop/reference)
+      // NOLINTNEXTLINE(misc-const-correctness)
       word sym_addr = 0;
-      if (parse_hex(quick_bp_addr, &addr, 0xFFFF)) {
-        z80_add_breakpoint(static_cast<word>(addr));
-        quick_bp_addr[0] = '\0';
-      } else if (g_symfile.lookupName(quick_bp_addr, sym_addr) == 0) {
-        // Symbol name resolved to an address.
-        z80_add_breakpoint(sym_addr);
-        quick_bp_addr[0] = '\0';
-      } else {
+      bool resolved = false;
+      if (parse_hex(quick_bp_addr_, &addr, 0xFFFF)) {
+        sym_addr = static_cast<word>(addr);
+        resolved = true;
+      } else if (t.symbol_address(quick_bp_addr_, sym_addr)) {
+        resolved = true;  // a symbol name resolved to an address
+      }
+      if (!resolved) {
         imgui_toast_error("Bad breakpoint address/symbol");
+        return;
+      }
+      // A plain breakpoint (locally z80_add_breakpoint, as before); the text
+      // stays until a remote core took it.
+      std::string err;
+      dbg::EditTicket ticket = 0;
+      if (!t.add_breakpoint_cond(sym_addr, "", 0, err, ticket)) {
+        imgui_toast_error(err);
+      } else if (ticket == 0) {
+        quick_bp_addr_[0] = '\0';
+      } else {
+        quick_add_ticket_ = ticket;
       }
     };
+    bool const waiting = quick_add_ticket_ != 0;
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(90));
-    if (ImGui::InputText("##quickbp", quick_bp_addr, sizeof(quick_bp_addr),
+    if (ImGui::InputText("##quickbp", quick_bp_addr_, sizeof(quick_bp_addr_),
                          ImGuiInputTextFlags_EnterReturnsTrue))
       add_quick_bp();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hex address or symbol name");
     ImGui::SameLine();
     if (ImGui::Button("Add BP##quick")) add_quick_bp();
+    if (waiting) ImGui::EndDisabled();
   }
+  if (!control) ImGui::EndDisabled();
 
   refresh_breakpoint_snapshots();
   const auto& bps = bp_snapshot_cache_;
@@ -1485,8 +1830,10 @@ void DevToolsUI::render_breakpoints() {
   const auto& iobps = iobp_snapshot_cache_;
 
   // Count visible (non-ephemeral) breakpoints
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  //
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   int bp_visible = 0;
   for (const auto& bp : bps) {
     if (bp.type != EPHEMERAL) bp_visible++;
@@ -1517,7 +1864,7 @@ void DevToolsUI::render_breakpoints() {
       ImGui::TableSetColumnIndex(1);
       ImGui::PushID(static_cast<int>(i));
       {
-        std::string const sym = g_symfile.lookupAddr(bp.address);
+        std::string const sym = t.symbol_at(static_cast<word>(bp.address));
         ImGui::PushStyleColor(ImGuiCol_Text, kLinkColor);
         char bp_label[80];
         if (!sym.empty())
@@ -1540,9 +1887,11 @@ void DevToolsUI::render_breakpoints() {
       ImGui::TableSetColumnIndex(3);
       ImGui::Text("%d", bp.hit_count);
       ImGui::TableSetColumnIndex(4);
+      if (!control) ImGui::BeginDisabled();
       if (ImGui::SmallButton("X")) {
-        z80_del_breakpoint(bp.address);
+        t.del_breakpoint(static_cast<word>(bp.address));
       }
+      if (!control) ImGui::EndDisabled();
       ImGui::PopID();
     }
 
@@ -1553,8 +1902,8 @@ void DevToolsUI::render_breakpoints() {
       ImGui::TableSetColumnIndex(0);
       const char* wp_type =
           (wp.type == READ) ? "WP/R"
-          // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-          // nested conditional kept intentionally; no clang-tidy auto-fix
+          // nested conditional kept intentionally; no clang-tidy auto-fix.
+          // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
           : (wp.type == WRITE) ? "WP/W"
                                : "WP/RW";
       ImGui::Text("%s", wp_type);
@@ -1584,9 +1933,11 @@ void DevToolsUI::render_breakpoints() {
       ImGui::TableSetColumnIndex(3);
       ImGui::Text("%d", wp.hit_count);
       ImGui::TableSetColumnIndex(4);
+      if (!control) ImGui::BeginDisabled();
       if (ImGui::SmallButton("X")) {
-        z80_del_watchpoint(static_cast<int>(i));
+        t.del_watchpoint(static_cast<int>(i), wp);
       }
+      if (!control) ImGui::EndDisabled();
       ImGui::PopID();
     }
 
@@ -1597,8 +1948,8 @@ void DevToolsUI::render_breakpoints() {
       ImGui::TableSetColumnIndex(0);
       const char* dir_str =
           (iobp.dir == IO_IN) ? "IO/IN"
-          // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-          // nested conditional kept intentionally; no clang-tidy auto-fix
+          // nested conditional kept intentionally; no clang-tidy auto-fix.
+          // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
           : (iobp.dir == IO_OUT) ? "IO/OUT"
                                  : "IO/RW";
       ImGui::Text("%s", dir_str);
@@ -1611,9 +1962,11 @@ void DevToolsUI::render_breakpoints() {
       ImGui::Text("-");
       ImGui::TableSetColumnIndex(4);
       ImGui::PushID(2000 + static_cast<int>(i));
+      if (!control) ImGui::BeginDisabled();
       if (ImGui::SmallButton("X")) {
-        z80_del_io_breakpoint(static_cast<int>(i));
+        t.del_io_breakpoint(static_cast<int>(i), iobp);
       }
+      if (!control) ImGui::EndDisabled();
       ImGui::PopID();
     }
 
@@ -1622,8 +1975,14 @@ void DevToolsUI::render_breakpoints() {
 
   // Add Breakpoint form
   ImGui::Spacing();
+  if (!control) ImGui::BeginDisabled();
   if (ImGui::CollapsingHeader("Add Breakpoint",
                               ImGuiTreeNodeFlags_DefaultOpen)) {
+    // A remote core answers later: the fields stay, and take no typing,
+    // until it took the breakpoint, so a refusal (a condition it cannot
+    // parse, no comparator left) leaves the text to correct.
+    bool const waiting = bp_add_ticket_ != 0;
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(60));
     ImGui::InputText("Addr##bp", bp_addr_, sizeof(bp_addr_),
                      ImGuiInputTextFlags_CharsHexadecimal);
@@ -1643,36 +2002,32 @@ void DevToolsUI::render_breakpoints() {
     if (ImGui::Button("Add BP")) {
       unsigned long addr;
       if (parse_hex(bp_addr_, &addr, 0xFFFF)) {
-        // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-        // mutated (out-param/compound-assign/loop/reference)
-        std::string cond_str(bp_cond_);
+        // clang-tidy FP — variable is mutated
+        // (out-param/compound-assign/loop/reference)
+        // NOLINTNEXTLINE(misc-const-correctness)
+        std::string const cond_str(bp_cond_);
         int pass = (bp_pass_[0] != '\0') ? std::atoi(bp_pass_) : 0;
         pass = std::max(pass, 0);
-        if (cond_str.empty() && pass == 0) {
-          z80_add_breakpoint(static_cast<word>(addr));
+        // The target parses the condition (locally) or the core does.
+        std::string err;
+        dbg::EditTicket ticket = 0;
+        if (!t.add_breakpoint_cond(static_cast<word>(addr), cond_str, pass, err,
+                                   ticket)) {
+          imgui_toast_error(err);
+        } else if (ticket == 0) {
+          bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
         } else {
-          std::unique_ptr<ExprNode> cond;
-          if (!cond_str.empty()) {
-            // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable
-            // is mutated (out-param/compound-assign/loop/reference)
-            std::string err;
-            cond = expr_parse(cond_str, err);
-            if (!cond) {
-              imgui_toast_error("Bad condition: " + err);
-              goto bp_form_end;
-            }
-          }
-          z80_add_breakpoint_cond(static_cast<word>(addr), std::move(cond),
-                                  cond_str, pass);
+          bp_add_ticket_ = ticket;
         }
-        bp_addr_[0] = bp_cond_[0] = bp_pass_[0] = '\0';
       }
     }
-  bp_form_end:;
+    if (waiting) ImGui::EndDisabled();
   }
 
   // Add Watchpoint form
   if (ImGui::CollapsingHeader("Add Watchpoint")) {
+    bool const waiting = wp_add_ticket_ != 0;  // as the Add BP form
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(60));
     ImGui::InputText("Addr##wp", wp_addr_, sizeof(wp_addr_),
                      ImGuiInputTextFlags_CharsHexadecimal);
@@ -1693,18 +2048,29 @@ void DevToolsUI::render_breakpoints() {
             (len_val > 0 && len_val <= 0xFFFF) ? static_cast<int>(len_val) : 1;
         WatchpointType const wt =
             (wp_type_ == 0) ? READ
-            // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-            // nested conditional kept intentionally; no clang-tidy auto-fix
+            // nested conditional kept intentionally; no clang-tidy auto-fix.
+            // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
             : (wp_type_ == 1) ? WRITE
                               : READWRITE;
-        z80_add_watchpoint(static_cast<word>(addr), static_cast<word>(len), wt);
-        wp_addr_[0] = '\0';
+        std::string err;
+        dbg::EditTicket ticket = 0;
+        if (!t.add_watchpoint(static_cast<word>(addr), static_cast<word>(len),
+                              wt, err, ticket)) {
+          imgui_toast_error(err);
+        } else if (ticket == 0) {
+          wp_addr_[0] = '\0';
+        } else {
+          wp_add_ticket_ = ticket;
+        }
       }
     }
+    if (waiting) ImGui::EndDisabled();
   }
 
   // Add IO Breakpoint form
   if (ImGui::CollapsingHeader("Add IO Breakpoint")) {
+    bool const waiting = iobp_add_ticket_ != 0;  // as the Add BP form
+    if (waiting) ImGui::BeginDisabled();
     ImGui::SetNextItemWidth(ui_dpi_px(60));
     ImGui::InputText("Port##iobp", iobp_port_, sizeof(iobp_port_),
                      ImGuiInputTextFlags_CharsHexadecimal);
@@ -1723,16 +2089,25 @@ void DevToolsUI::render_breakpoints() {
           parse_hex(iobp_mask_, &mask, 0xFFFF)) {
         IOBreakpointDir const dir =
             (iobp_dir_ == 0) ? IO_IN
-            // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-            // nested conditional kept intentionally; no clang-tidy auto-fix
+            // nested conditional kept intentionally; no clang-tidy auto-fix.
+            // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
             : (iobp_dir_ == 1) ? IO_OUT
                                : IO_BOTH;
-        z80_add_io_breakpoint(static_cast<word>(port), static_cast<word>(mask),
-                              dir);
-        iobp_port_[0] = '\0';
+        std::string err;
+        dbg::EditTicket ticket = 0;
+        if (!t.add_io_breakpoint(static_cast<word>(port),
+                                 static_cast<word>(mask), dir, err, ticket)) {
+          imgui_toast_error(err);
+        } else if (ticket == 0) {
+          iobp_port_[0] = '\0';
+        } else {
+          iobp_add_ticket_ = ticket;
+        }
       }
     }
+    if (waiting) ImGui::EndDisabled();
   }
+  if (!control) ImGui::EndDisabled();
 
   if (!open) show_breakpoints_ = false;
   ImGui::End();
@@ -1743,12 +2118,19 @@ void DevToolsUI::render_breakpoints() {
 // -----------------------------------------------
 
 void DevToolsUI::render_symbols() {
-  // Cache the filtered symbol list — only rebuild when filter changes or marked
-  // dirty
+  // clang-tidy FP — add_symbol(), del_symbol() and load_symbols() change it
+  // NOLINTNEXTLINE(misc-const-correctness)
+  dbg::IDebugTarget& t = *t_;
+  // Cache the filtered symbol list — only rebuild when the filter changes,
+  // the table changes (whoever changed it: the text IPC, another client of
+  // a remote core) or it is marked dirty.
   std::string const current_filter(symtable_filter_);
-  if (symtable_dirty_ || current_filter != symtable_filter_cached_) {
-    symtable_cached_ = g_symfile.listSymbols(symtable_filter_);
+  std::uint64_t const generation = t.symbol_generation();
+  if (symtable_dirty_ || current_filter != symtable_filter_cached_ ||
+      generation != symtable_generation_) {
+    symtable_cached_ = t.symbols(current_filter);
     symtable_filter_cached_ = current_filter;
+    symtable_generation_ = generation;
     symtable_dirty_ = false;
   }
   const auto& syms = symtable_cached_;
@@ -1759,8 +2141,9 @@ void DevToolsUI::render_symbols() {
 
   apply_default_window_layout(5, 340, 400);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin(title, &open)) {
     if (!open) show_symbols_ = false;
@@ -1768,20 +2151,26 @@ void DevToolsUI::render_symbols() {
     return;
   }
 
+  // A remote core another client controls: Load and the edits are
+  // disabled with the reason (Save writes what this window shows).
+  const char* refused = nullptr;
+  bool const control = t.can_control(refused);
+  render_list_status(t.symbols_status());
+  if (!control) ImGui::TextDisabled("%s", refused != nullptr ? refused : "");
+
   // Load / Save buttons
+  if (!control) ImGui::BeginDisabled();
   if (ImGui::Button("Load .sym")) {
     if (sym_path_[0] != '\0' && !has_path_traversal(sym_path_)) {
-      Symfile const loaded(sym_path_);
-      for (const auto& [addr, name] : loaded.Symbols()) {
-        g_symfile.addSymbol(addr, name);
-      }
+      t.load_symbols(sym_path_);
       symtable_dirty_ = true;
     }
   }
+  if (!control) ImGui::EndDisabled();
   ImGui::SameLine();
   if (ImGui::Button("Save .sym")) {
     if (sym_path_[0] != '\0' && !has_path_traversal(sym_path_)) {
-      g_symfile.SaveTo(sym_path_);
+      t.save_symbols(sym_path_);
     }
   }
   ImGui::SameLine();
@@ -1789,7 +2178,15 @@ void DevToolsUI::render_symbols() {
   ImGui::InputTextWithHint("##sympath", "Symbol file path...", sym_path_,
                            sizeof(sym_path_));
 
-  // Add Symbol form
+  // Add Symbol form. As the Add BP form: the fields stay, and take no
+  // typing, until a remote core took it.
+  if (form_add_taken(t, sym_add_ticket_)) {
+    sym_addr_[0] = '\0';
+    sym_name_[0] = '\0';
+  }
+  bool const waiting = sym_add_ticket_ != 0;
+  if (!control) ImGui::BeginDisabled();
+  if (waiting) ImGui::BeginDisabled();
   ImGui::SetNextItemWidth(ui_dpi_px(60));
   ImGui::InputText("Addr##addsym", sym_addr_, sizeof(sym_addr_),
                    ImGuiInputTextFlags_CharsHexadecimal);
@@ -1800,12 +2197,19 @@ void DevToolsUI::render_symbols() {
   if (ImGui::Button("Add##addsym")) {
     unsigned long addr;
     if (parse_hex(sym_addr_, &addr, 0xFFFF) && sym_name_[0] != '\0') {
-      g_symfile.addSymbol(static_cast<word>(addr), sym_name_);
+      dbg::EditTicket const ticket =
+          t.add_symbol(static_cast<word>(addr), sym_name_);
       symtable_dirty_ = true;
-      sym_addr_[0] = '\0';
-      sym_name_[0] = '\0';
+      if (ticket == 0) {
+        sym_addr_[0] = '\0';
+        sym_name_[0] = '\0';
+      } else {
+        sym_add_ticket_ = ticket;
+      }
     }
   }
+  if (waiting) ImGui::EndDisabled();
+  if (!control) ImGui::EndDisabled();
 
   ImGui::Separator();
   ImGui::SetNextItemWidth(-1);
@@ -1823,32 +2227,41 @@ void DevToolsUI::render_symbols() {
     ImGui::TableSetupColumn("##del", ImGuiTableColumnFlags_WidthFixed, 20);
     ImGui::TableHeadersRow();
 
-    for (const auto& [addr, name] : syms) {
-      ImGui::PushID(static_cast<int>(addr));
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      // Invisible full-row hit target; the address text is drawn after it with
-      // SameLine(). The label must be non-null — Selectable hashes it for the
-      // item ID and measures it — so use a "##" label that renders nothing.
-      if (ImGui::Selectable("##symrow", false,
-                            ImGuiSelectableFlags_SpanAllColumns)) {
-        // Navigate disassembly to this address
-        navigate_disassembly(addr);
+    // Only the visible rows: a table of thousands draws a screenful.
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(syms.size()));
+    while (clipper.Step()) {
+      for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+        const auto& [addr, name] = syms[static_cast<std::size_t>(row)];
+        ImGui::PushID(static_cast<int>(addr));
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        // Invisible full-row hit target; the address text is drawn after it
+        // with SameLine(). The label must be non-null — Selectable hashes it
+        // for the item ID and measures it — so use a "##" label that renders
+        // nothing.
+        if (ImGui::Selectable("##symrow", false,
+                              ImGuiSelectableFlags_SpanAllColumns)) {
+          // Navigate disassembly to this address
+          navigate_disassembly(addr);
+        }
+        if (ImGui::IsItemHovered()) {
+          ImGui::SetTooltip("Click to view in Disassembly");
+          ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+        ImGui::SameLine();
+        ImGui::Text("%04X", addr);
+        ImGui::TableSetColumnIndex(1);
+        ImGui::TextUnformatted(name.c_str());
+        ImGui::TableSetColumnIndex(2);
+        if (!control) ImGui::BeginDisabled();
+        if (ImGui::SmallButton("X")) {
+          t.del_symbol(name);
+          symtable_dirty_ = true;
+        }
+        if (!control) ImGui::EndDisabled();
+        ImGui::PopID();
       }
-      if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Click to view in Disassembly");
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-      }
-      ImGui::SameLine();
-      ImGui::Text("%04X", addr);
-      ImGui::TableSetColumnIndex(1);
-      ImGui::TextUnformatted(name.c_str());
-      ImGui::TableSetColumnIndex(2);
-      if (ImGui::SmallButton("X")) {
-        g_symfile.delSymbol(name);
-        symtable_dirty_ = true;
-      }
-      ImGui::PopID();
     }
 
     ImGui::EndTable();
@@ -1865,8 +2278,9 @@ void DevToolsUI::render_symbols() {
 void DevToolsUI::render_silicon_disc() {
   apply_default_window_layout(6, 380, 280);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Silicon Disc", &open)) {
     if (!open) show_silicon_disc_ = false;
@@ -1874,15 +2288,28 @@ void DevToolsUI::render_silicon_disc() {
     return;
   }
 
-  ImGui::Checkbox("Enabled", &g_silicon_disc.enabled);
+  // Fitted on, or taken off, the running board (beads-t9vs)
+  bool fitted = g_silicon_disc.enabled;
+  if (ImGui::Checkbox("Enabled", &fitted)) {
+    change_machine_alone([fitted] {
+      subcycle_bridge_silicon_disc_fit(fitted);
+      ga_memory_manager();
+    });
+    sd_usage_dirty_ = true;
+  }
   ImGui::Separator();
 
   // Bank usage bars (% non-zero bytes per 64K bank) — cached to avoid 256K scan
   // every frame
   if (g_silicon_disc.data) {
     if (sd_usage_dirty_) {
-      for (int bank = 0; bank < SILICON_DISC_BANKS; bank++) {
-        const uint8_t* ptr = g_silicon_disc.bank_ptr(bank);
+      // What the CPC sees, read off the board (beads-mtfy)
+      SiliconDisc seen;
+      silicon_disc_init(seen);
+      bool const read = change_machine_alone(
+          [&seen] { subcycle_bridge_silicon_disc_copy_out(seen.data); });
+      for (int bank = 0; read && bank < SILICON_DISC_BANKS; bank++) {
+        const uint8_t* ptr = seen.bank_ptr(bank);
         int used = 0;
         for (size_t i = 0; i < SILICON_DISC_BANK_SIZE; i++) {
           if (ptr[i] != 0) used++;
@@ -1890,7 +2317,8 @@ void DevToolsUI::render_silicon_disc() {
         sd_bank_usage_[bank] =
             static_cast<float>(used) / SILICON_DISC_BANK_SIZE;
       }
-      sd_usage_dirty_ = false;
+      silicon_disc_free(seen);
+      sd_usage_dirty_ = false;  // once: Refresh Usage tries again
     }
     for (int bank = 0; bank < SILICON_DISC_BANKS; bank++) {
       char overlay[32];
@@ -1901,7 +2329,7 @@ void DevToolsUI::render_silicon_disc() {
     }
     if (ImGui::SmallButton("Refresh Usage")) sd_usage_dirty_ = true;
   } else {
-    ImGui::TextDisabled("Not initialized (enable and reset to allocate)");
+    ImGui::TextDisabled("Not initialized (enable to allocate)");
   }
 
   ImGui::Separator();
@@ -1909,19 +2337,29 @@ void DevToolsUI::render_silicon_disc() {
   ImGui::InputTextWithHint("##sdpath", "File path for save/load...", sd_path_,
                            sizeof(sd_path_));
 
-  if (ImGui::Button("Save")) {
-    if (sd_path_[0] != '\0') silicon_disc_save(g_silicon_disc, sd_path_);
+  // Save, Load and Clear act on the disc the CPC sees (beads-mtfy), copied
+  // out of or into the board with the machine held still; the file is read
+  // and written outside the lease.
+  if (ImGui::Button("Save") && sd_path_[0] != '\0' && g_silicon_disc.data) {
+    SiliconDisc image;
+    silicon_disc_init(image);
+    if (change_machine_alone(
+            [&image] { subcycle_bridge_silicon_disc_copy_out(image.data); }))
+      silicon_disc_save(image, sd_path_);
+    silicon_disc_free(image);
   }
   ImGui::SameLine();
-  if (ImGui::Button("Load")) {
-    if (sd_path_[0] != '\0') {
-      silicon_disc_load(g_silicon_disc, sd_path_);
-      sd_usage_dirty_ = true;
-    }
+  if (ImGui::Button("Load") && sd_path_[0] != '\0' && g_silicon_disc.data) {
+    SiliconDisc image;
+    if (silicon_disc_load(image, sd_path_))
+      change_machine_alone(
+          [&image] { subcycle_bridge_silicon_disc_copy_in(image.data); });
+    silicon_disc_free(image);
+    sd_usage_dirty_ = true;
   }
   ImGui::SameLine();
-  if (ImGui::Button("Clear")) {
-    silicon_disc_clear(g_silicon_disc);
+  if (ImGui::Button("Clear") && g_silicon_disc.data) {
+    change_machine_alone([] { subcycle_bridge_silicon_disc_copy_in(nullptr); });
     sd_usage_dirty_ = true;
   }
 
@@ -1936,8 +2374,9 @@ void DevToolsUI::render_silicon_disc() {
 void DevToolsUI::render_asic() {
   apply_default_window_layout(7, 520, 500);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("ASIC Registers", &open)) {
     if (!open) show_asic_ = false;
@@ -1984,8 +2423,8 @@ void DevToolsUI::render_asic() {
 
   // DMA Channels
   if (ImGui::CollapsingHeader("DMA Channels", ImGuiTreeNodeFlags_DefaultOpen)) {
-    // NOLINTNEXTLINE(modernize-loop-convert): loop index is used in the body;
-    // range-for would drop it (clang-tidy FP)
+    // loop index is used in the body; range-for would drop it (clang-tidy FP)
+    // NOLINTNEXTLINE(modernize-loop-convert)
     for (int ch = 0; ch < NB_DMA_CHANNELS; ch++) {
       const auto& dma_ch = asic.dma.ch[ch];
       ImGui::PushID(ch);
@@ -2007,8 +2446,8 @@ void DevToolsUI::render_asic() {
   // Palette
   if (ImGui::CollapsingHeader("Palette")) {
     float const sz = 20.0f;
-    // NOLINTNEXTLINE(modernize-loop-convert): loop index is used in the body;
-    // range-for would drop it (clang-tidy FP)
+    // loop index is used in the body; range-for would drop it (clang-tidy FP)
+    // NOLINTNEXTLINE(modernize-loop-convert)
     for (int i = 0; i < 17; i++) {
       int const hw_color = GateArray.ink_values[i];
       float const r = static_cast<float>(colours_rgb[hw_color][0]);
@@ -2050,8 +2489,9 @@ void DevToolsUI::render_asic() {
 void DevToolsUI::render_disc_tools() {
   apply_default_window_layout(8, 520, 500);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Disc Tools", &open)) {
     if (!open) show_disc_tools_ = false;
@@ -2068,18 +2508,21 @@ void DevToolsUI::render_disc_tools() {
   const uint8_t dt_unit = static_cast<uint8_t>(dt_drive_ == 0 ? 0 : 1);
   // beads-lly6: refresh the host sector view from the live FDC medium before
   // any Disc Tools read so listings match what the CPC sees.
-  auto sync_pull = [&] {
-    if (!subcycle_bridge_active()) return;
+  // Returns false when the pull could not happen because the pause lease timed
+  // out (the Z80 thread is stuck inside a frame). Callers that cache what the
+  // pull produced must not mark that cache fresh in that case.
+  auto sync_pull = [&]() -> bool {
+    if (!subcycle_bridge_active()) return true;
     CpcPauseLease lease;
+    if (!imgui_lease_ready(lease)) return false;
     subcycle_bridge_pull_drive_view(dt_unit);
-    if (!lease.was_paused()) {
-      lease.release();
-      cpc_resume();
-    }
+    lease.restore_run_state();
+    return true;
   };
   // Mutating helpers: pause, pull, run body, push.
   auto with_disk_mutation = [&](const std::function<void(t_drive*)>& body) {
     CpcPauseLease lease;
+    if (!imgui_lease_ready(lease)) return;
     if (subcycle_bridge_active()) {
       subcycle_bridge_pull_drive_view(dt_unit);
     }
@@ -2093,10 +2536,7 @@ void DevToolsUI::render_disc_tools() {
       subcycle_bridge_rollback_host_view(dt_unit, snapshot);
       imgui_toast_error("Could not update live FDC medium");
     }
-    if (!lease.was_paused()) {
-      lease.release();
-      cpc_resume();
-    }
+    lease.restore_run_state();
   };
   t_drive* drv = (dt_drive_ == 0) ? &driveA : &driveB;
 
@@ -2124,12 +2564,11 @@ void DevToolsUI::render_disc_tools() {
         char const letter = (dt_drive_ == 0) ? 'A' : 'B';
         if (dt_format_ >= 0 && dt_format_ < static_cast<int>(formats.size())) {
           CpcPauseLease lease;
-          disk_format_drive(letter, formats[dt_format_]);
-          if (!lease.was_paused()) {
-            lease.release();
-            cpc_resume();
+          if (imgui_lease_ready(lease)) {
+            disk_format_drive(letter, formats[dt_format_]);
+            lease.restore_run_state();
+            dt_files_dirty_ = true;
           }
-          dt_files_dirty_ = true;
         }
       }
     }
@@ -2137,11 +2576,27 @@ void DevToolsUI::render_disc_tools() {
 
   // File browser
   if (ImGui::CollapsingHeader("Files", ImGuiTreeNodeFlags_DefaultOpen)) {
-    if (dt_files_dirty_) {
-      sync_pull();
+    // Two atomic loads a frame: cheap enough to ask every time whether the
+    // drive now holds a different medium than the listing was built from
+    // (beads-p5t: a swapped or ejected disc used to keep its old listing).
+    DiscToolsMediaKey const live_media{dt_drive_,
+                                       dsk_media_generation(dt_unit)};
+    if (disc_tools_listing_stale(dt_listed_media_, live_media)) {
+      dt_files_dirty_ = true;
+    }
+    // A failed pull leaves the host view showing the outgoing medium: keep the
+    // listing dirty rather than caching that and calling it current.
+    if (dt_files_dirty_ && sync_pull()) {
       drv = (dt_drive_ == 0) ? &driveA : &driveB;
       dt_file_cache_ = disk_list_files(drv, dt_file_error_);
       dt_files_dirty_ = false;
+      // Re-read the generation AFTER the pull: the pull applies a swap queued
+      // while paused, which bumps it again. Keying on the pre-pull value left
+      // the listing stale on the very next frame, so every swap rebuilt twice
+      // and took two pause/resume cycles of a running machine.
+      dt_listed_media_ =
+          DiscToolsMediaKey{dt_drive_, dsk_media_generation(dt_unit)};
+      ++dt_listing_rebuilds_;
     }
     if (ImGui::Button("Refresh##files")) dt_files_dirty_ = true;
     ImGui::SameLine();
@@ -2164,22 +2619,25 @@ void DevToolsUI::render_disc_tools() {
               imgui_toast_error("Cannot open: " + host_path);
               return;
             }
-            // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable
-            // is mutated (out-param/compound-assign/loop/reference)
-            std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)),
-                                      std::istreambuf_iterator<char>());
+            // clang-tidy FP — variable is mutated
+            // (out-param/compound-assign/loop/reference)
+            // NOLINTNEXTLINE(misc-const-correctness)
+            std::vector<uint8_t> const data((std::istreambuf_iterator<char>(f)),
+                                            std::istreambuf_iterator<char>());
 
             // Convert filename to CPC 8.3
             auto fname = std::filesystem::path(host_path).filename().string();
-            // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable
-            // is mutated (out-param/compound-assign/loop/reference)
-            std::string cpc_name = disk_to_cpc_filename(fname);
+            // clang-tidy FP — variable is mutated
+            // (out-param/compound-assign/loop/reference)
+            // NOLINTNEXTLINE(misc-const-correctness)
+            std::string const cpc_name = disk_to_cpc_filename(fname);
             if (cpc_name.empty()) {
               imgui_toast_error("Cannot convert filename: " + fname);
               return;
             }
 
             CpcPauseLease lease;
+            if (!imgui_lease_ready(lease)) return;
             if (subcycle_bridge_active()) {
               subcycle_bridge_pull_drive_view(unit);
             }
@@ -2188,18 +2646,16 @@ void DevToolsUI::render_disc_tools() {
             if (subcycle_bridge_active() && d->tracks > 0) {
               (void)dsk_to_bytes(d, snapshot);
             }
-            // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable
-            // is mutated (out-param/compound-assign/loop/reference)
+            // clang-tidy FP — variable is mutated
+            // (out-param/compound-assign/loop/reference)
+            // NOLINTNEXTLINE(misc-const-correctness)
             std::string err = disk_write_file(d, cpc_name, data, false);
             if (err.empty() && subcycle_bridge_active() &&
                 !subcycle_bridge_push_drive_view(unit)) {
               subcycle_bridge_rollback_host_view(unit, snapshot);
               err = "could not update live FDC medium";
             }
-            if (!lease.was_paused()) {
-              lease.release();
-              cpc_resume();
-            }
+            lease.restore_run_state();
             if (err.empty()) {
               imgui_toast_success("Imported: " + fname);
               self->dt_files_dirty_ = true;
@@ -2252,22 +2708,20 @@ void DevToolsUI::render_disc_tools() {
                 const uint8_t unit =
                     static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
                 CpcPauseLease lease;
+                if (!imgui_lease_ready(lease)) return;
                 if (subcycle_bridge_active()) {
                   subcycle_bridge_pull_drive_view(unit);
                 }
-                // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-                // variable is mutated
+                // clang-tidy FP — variable is mutated
                 // (out-param/compound-assign/loop/reference)
+                // NOLINTNEXTLINE(misc-const-correctness)
                 t_drive* d = (self->dt_dialog_drive_ == 0) ? &driveA : &driveB;
-                // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-                // variable is mutated
+                // clang-tidy FP — variable is mutated
                 // (out-param/compound-assign/loop/reference)
+                // NOLINTNEXTLINE(misc-const-correctness)
                 std::string err;
                 auto data = disk_read_file(d, self->dt_export_filename_, err);
-                if (!lease.was_paused()) {
-                  lease.release();
-                  cpc_resume();
-                }
+                lease.restore_run_state();
                 if (!err.empty()) {
                   imgui_toast_error("Export failed: " + err);
                   return;
@@ -2410,8 +2864,9 @@ void DevToolsUI::render_disc_tools() {
 void DevToolsUI::render_data_areas() {
   apply_default_window_layout(9, 560, 350);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Data Areas", &open)) {
     if (!open) show_data_areas_ = false;
@@ -2432,11 +2887,11 @@ void DevToolsUI::render_data_areas() {
     bool const has_areas = !areas_tmp.empty();
     if (!has_areas) ImGui::BeginDisabled();
     if (ImGui::SmallButton("Export Marked Range")) {
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated
+      // clang-tidy FP — variable is mutated.
+      // NOLINTNEXTLINE(misc-const-correctness)
       uint16_t lo = 0xFFFF;
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated
+      // clang-tidy FP — variable is mutated.
+      // NOLINTNEXTLINE(misc-const-correctness)
       uint16_t hi = 0x0000;
       for (const auto& a : areas_tmp) {
         lo = std::min(a.start, lo);
@@ -2477,8 +2932,8 @@ void DevToolsUI::render_data_areas() {
         s <= e) {
       DataType const dt =
           (da_type_ == 0) ? DataType::BYTES
-          // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-          // nested conditional kept intentionally; no clang-tidy auto-fix
+          // nested conditional kept intentionally; no clang-tidy auto-fix.
+          // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
           : (da_type_ == 1) ? DataType::WORDS
                             : DataType::TEXT;
       g_data_areas.mark(static_cast<uint16_t>(s), static_cast<uint16_t>(e), dt,
@@ -2561,8 +3016,8 @@ void DevToolsUI::render_disasm_export() {
     word const start =
         disasm_follow_pc_
             ? z80.PC.w.l
-            // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-            // nested conditional kept intentionally; no clang-tidy auto-fix
+            // nested conditional kept intentionally; no clang-tidy auto-fix.
+            // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
             : (disasm_goto_value_ >= 0 ? static_cast<word>(disasm_goto_value_)
                                        : z80.PC.w.l);
     word const end = start + 0xFF;
@@ -2573,8 +3028,9 @@ void DevToolsUI::render_disasm_export() {
 
   apply_default_window_layout(10, 420, 450);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Disassembly Export", &open)) {
     if (!open) show_disasm_export_ = false;
@@ -2590,6 +3046,8 @@ void DevToolsUI::render_disasm_export() {
   ImGui::InputText("End##dex", dex_end_, sizeof(dex_end_),
                    ImGuiInputTextFlags_CharsHexadecimal);
   ImGui::SameLine();
+  // The labels come from the target's table (symbol_at()); when this window
+  // comes on the wire, show t_->symbols_status() here too.
   ImGui::Checkbox("Symbols", &dex_symbols_);
 
   // Data areas summary within selected range
@@ -2598,14 +3056,14 @@ void DevToolsUI::render_disasm_export() {
     if (parse_hex(dex_start_, &s_addr, 0xFFFF) &&
         parse_hex(dex_end_, &e_addr, 0xFFFF) && s_addr <= e_addr) {
       auto all_areas = g_data_areas.list();
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated
+      // clang-tidy FP — variable is mutated.
+      // NOLINTNEXTLINE(misc-const-correctness)
       int byte_count = 0;
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated
+      // clang-tidy FP — variable is mutated.
+      // NOLINTNEXTLINE(misc-const-correctness)
       int word_count = 0;
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated
+      // clang-tidy FP — variable is mutated.
+      // NOLINTNEXTLINE(misc-const-correctness)
       int text_count = 0;
       for (const auto& a : all_areas) {
         if (a.end >= s_addr && a.start <= e_addr) {
@@ -2663,8 +3121,9 @@ void DevToolsUI::render_disasm_export() {
       oss << "; Disassembly export from konCePCja\n";
       oss << "org " << hexbuf << "\n\n";
 
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
+      // clang-tidy FP — variable is mutated
+      // (out-param/compound-assign/loop/reference)
+      // NOLINTNEXTLINE(misc-const-correctness)
       DisassembledCode code;
       std::vector<dword> entry_points;
       word pos = static_cast<word>(start_addr);
@@ -2672,7 +3131,7 @@ void DevToolsUI::render_disasm_export() {
 
       while (pos <= end_pos) {
         if (dex_symbols_) {
-          std::string const sym = g_symfile.lookupAddr(pos);
+          std::string const sym = t_->symbol_at(pos);
           if (!sym.empty()) oss << sym << ":\n";
         }
 
@@ -2691,9 +3150,10 @@ void DevToolsUI::render_disasm_export() {
               g_data_areas.format_at(pos, membuf, buf_len, &line_bytes);
           oss << "  " << formatted << "\n";
           if (line_bytes == 0) line_bytes = 1;
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-          // mutated (out-param/compound-assign/loop/reference)
-          unsigned int next = static_cast<unsigned int>(pos) + line_bytes;
+          // clang-tidy FP — variable is mutated
+          // (out-param/compound-assign/loop/reference)
+          // NOLINTNEXTLINE(misc-const-correctness)
+          unsigned int const next = static_cast<unsigned int>(pos) + line_bytes;
           if (next > 0xFFFF || next > end_addr + 1u) break;
           pos = static_cast<word>(next);
         } else {
@@ -2701,7 +3161,7 @@ void DevToolsUI::render_disasm_export() {
           code.lines.insert(line);
           std::string instr = line.instruction_;
           if (dex_symbols_ && !line.ref_address_string_.empty()) {
-            std::string const sym = g_symfile.lookupAddr(line.ref_address_);
+            std::string const sym = t_->symbol_at(line.ref_address_);
             if (!sym.empty()) {
               auto ref_pos = instr.find(line.ref_address_string_);
               if (ref_pos != std::string::npos)
@@ -2765,8 +3225,8 @@ void DevToolsUI::render_disasm_export() {
           parse_hex(dex_mark_end_, &me, 0xFFFF) && ms <= me) {
         DataType const dt =
             (dex_mark_type_ == 0) ? DataType::BYTES
-            // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-            // nested conditional kept intentionally; no clang-tidy auto-fix
+            // nested conditional kept intentionally; no clang-tidy auto-fix.
+            // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
             : (dex_mark_type_ == 1) ? DataType::WORDS
                                     : DataType::TEXT;
         g_data_areas.mark(static_cast<uint16_t>(ms), static_cast<uint16_t>(me),
@@ -2786,8 +3246,9 @@ void DevToolsUI::render_disasm_export() {
       ImGui::Separator();
       ImGui::Text("Preview:");
       ImGui::BeginChild("##dex_preview", ImVec2(0, 0), ImGuiChildFlags_Borders);
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
+      // clang-tidy FP — variable is mutated
+      // (out-param/compound-assign/loop/reference)
+      // NOLINTNEXTLINE(misc-const-correctness)
       DisassembledCode preview_code;
       std::vector<dword> preview_eps;
       word pos = static_cast<word>(s_addr);
@@ -2813,9 +3274,10 @@ void DevToolsUI::render_disasm_export() {
           ImGui::Text("%04X  %s", pos, formatted.c_str());
           ImGui::PopStyleColor();
           if (line_bytes == 0) line_bytes = 1;
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-          // mutated (out-param/compound-assign/loop/reference)
-          unsigned int next = static_cast<unsigned int>(pos) + line_bytes;
+          // clang-tidy FP — variable is mutated
+          // (out-param/compound-assign/loop/reference)
+          // NOLINTNEXTLINE(misc-const-correctness)
+          unsigned int const next = static_cast<unsigned int>(pos) + line_bytes;
           if (next > 0xFFFF || next > e_addr + 1u) break;
           pos = static_cast<word>(next);
         } else {
@@ -2847,8 +3309,9 @@ void DevToolsUI::render_disasm_export() {
 void DevToolsUI::render_session_recording() {
   apply_default_window_layout(11, 400, 200);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Session Recording", &open)) {
     if (!open) show_session_recording_ = false;
@@ -2892,7 +3355,6 @@ void DevToolsUI::render_session_recording() {
     if (ImGui::Button("Record")) {
       if (sr_path_[0] != '\0') {
         std::string const snap_path = std::string(sr_path_) + ".sna";
-        extern int snapshot_save(const std::string&);
         if (snapshot_save(snap_path) == 0) {
           if (g_session.start_recording(sr_path_, snap_path))
             sr_status_ = "Recording started";
@@ -2908,11 +3370,11 @@ void DevToolsUI::render_session_recording() {
     ImGui::SameLine();
     if (ImGui::Button("Play")) {
       if (sr_path_[0] != '\0') {
-        // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-        // mutated (out-param/compound-assign/loop/reference)
+        // clang-tidy FP — variable is mutated
+        // (out-param/compound-assign/loop/reference)
+        // NOLINTNEXTLINE(misc-const-correctness)
         std::string snap_path;
         if (g_session.start_playback(sr_path_, snap_path)) {
-          extern int snapshot_load(const std::string&);
           snapshot_load(snap_path);
           sr_status_ = "Playback started";
         } else {
@@ -2953,8 +3415,9 @@ void DevToolsUI::render_session_recording() {
 void DevToolsUI::render_gfx_finder() {
   apply_default_window_layout(12, 500, 500);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Graphics Finder", &open)) {
     if (!open) show_gfx_finder_ = false;
@@ -3059,16 +3522,22 @@ void DevToolsUI::render_gfx_finder() {
       int const mx = static_cast<int>((mouse.x - canvas_pos.x) / zoom);
       int const my = static_cast<int>((mouse.y - canvas_pos.y) / zoom);
       if (mx >= 0 && mx < pixel_w && my >= 0 && my < pixel_h) {
-        // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator): nested
-        // conditional kept intentionally; no clang-tidy auto-fix
+        // nested conditional kept intentionally; no clang-tidy auto-fix.
+        // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
         int const ppb = (gfx_mode_ == 0) ? 2 : (gfx_mode_ == 1) ? 4 : 8;
         int const byte_col = mx / ppb;
         size_t const byte_offset =
             (static_cast<size_t>(my) * gfx_width_) + byte_col;
+        uint8_t const was =
+            byte_offset < mem_buf.size() ? mem_buf[byte_offset] : 0;
+        // Only a byte that changed is written: the button held still paints
+        // the same pixel every frame, and each write takes the machine.
         if (gfx_paint(mem_buf.data(), mem_buf.size(), params, mx, my,
-                      static_cast<uint8_t>(gfx_paint_color_))) {
-          z80_write_mem(static_cast<word>((base_addr + byte_offset) & 0xFFFF),
-                        mem_buf[byte_offset]);
+                      static_cast<uint8_t>(gfx_paint_color_)) &&
+            mem_buf[byte_offset] != was) {
+          word const at = static_cast<word>((base_addr + byte_offset) & 0xFFFF);
+          byte const painted = mem_buf[byte_offset];
+          change_machine_alone([at, painted] { z80_write_mem(at, painted); });
         }
       }
     }
@@ -3121,8 +3590,9 @@ void DevToolsUI::render_gfx_finder() {
 void DevToolsUI::render_video_state() {
   apply_default_window_layout(13, 340, 420);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Video State", &open)) {
     if (!open) show_video_state_ = false;
@@ -3142,11 +3612,12 @@ void DevToolsUI::render_video_state() {
       "R12: Start Addr H", "R13: Start Addr L", "R14: Cursor H",
       "R15: Cursor L",     "R16: LPEN H",       "R17: LPEN L"};
 
-  // NOLINTNEXTLINE(modernize-loop-convert): loop index is used in the body;
-  // range-for would drop it (clang-tidy FP)
+  // loop index is used in the body; range-for would drop it (clang-tidy FP)
+  // NOLINTNEXTLINE(modernize-loop-convert)
   for (int i = 0; i < 18; i++) {
-    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-    // mutated (out-param/compound-assign/loop/reference)
+    // clang-tidy FP — variable is mutated
+    // (out-param/compound-assign/loop/reference)
+    // NOLINTNEXTLINE(misc-const-correctness)
     unsigned char val = CRTC.registers[i];
     ImGui::SetNextItemWidth(ui_dpi_px(50));
     ImGui::InputScalar(crtc_names[i], ImGuiDataType_U8, &val, nullptr, nullptr,
@@ -3252,8 +3723,9 @@ void draw_scope_strip(const char* label, ImU32 color,
 void DevToolsUI::render_audio_state() {
   apply_default_window_layout(14, 420, 600);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Audio State", &open)) {
     if (!open) show_audio_state_ = false;
@@ -3365,8 +3837,9 @@ void DevToolsUI::render_audio_state() {
 void DevToolsUI::render_drive_sound_lab() {
   apply_default_window_layout(17, 440, 640);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Drive Sound Lab", &open)) {
     if (!open) show_drive_sound_lab_ = false;
@@ -3447,11 +3920,13 @@ void DevToolsUI::render_drive_sound_lab() {
       g_drive_sounds.seek_playing = true;
     }
     ImGui::SameLine();
-    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-    // mutated (out-param/compound-assign/loop/reference)
+    // clang-tidy FP — variable is mutated
+    // (out-param/compound-assign/loop/reference)
+    // NOLINTNEXTLINE(misc-const-correctness)
     static bool auto_seek = false;
-    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-    // mutated (out-param/compound-assign/loop/reference)
+    // clang-tidy FP — variable is mutated
+    // (out-param/compound-assign/loop/reference)
+    // NOLINTNEXTLINE(misc-const-correctness)
     static int auto_every = 6;
     static int auto_ctr = 0;
     ImGui::Checkbox("Auto-repeat", &auto_seek);
@@ -3544,8 +4019,9 @@ std::string format_size(uint64_t bytes) {
 void DevToolsUI::render_recording_controls() {
   apply_default_window_layout(15, 420, 400);
 
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Recording Controls", &open)) {
     if (!open) show_recording_controls_ = false;
@@ -3557,7 +4033,8 @@ void DevToolsUI::render_recording_controls() {
   if (ImGui::IsItemHovered())
     ImGui::SetTooltip(
         "Records audio/video output to files.\nWAV = raw PCM audio, YM = PSG "
-        "music, AVI = MJPEG video+audio.");
+        "music, AVI = MJPEG video+audio.\nAVI pictures are the machine's own "
+        "frame (768x544), without\nthe display's scanlines or scaling.");
   ImGui::Separator();
 
   // Audio config from CPC state
@@ -3577,11 +4054,25 @@ void DevToolsUI::render_recording_controls() {
     if (g_wav_recorder.is_recording()) {
       if (ImGui::Button("Stop##wav")) {
         uint32_t const written = g_wav_recorder.stop();
-        rc_status_ = "WAV stopped (" + format_size(written) + " written)";
+        std::string const err = g_wav_recorder.error();
+        rc_status_ =
+            err.empty()
+                ? "WAV stopped (" + format_size(written) + " written" +
+                      (g_wav_recorder.truncated() ? ", cut at the size limit"
+                                                  : "") +
+                      ")"
+                : "WAV file incomplete: " + err;
       }
-      ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-                         "Recording (%uHz, %d-bit %s)", sample_rate, bits,
-                         channels == 2 ? "stereo" : "mono");
+      if (g_wav_recorder.stopped_writing()) {
+        std::string const err = g_wav_recorder.error();
+        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f),
+                           "Stopped writing (%s): Stop ends it",
+                           err.empty() ? "file size limit" : err.c_str());
+      } else {
+        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
+                           "Recording (%uHz, %d-bit %s)", sample_rate, bits,
+                           channels == 2 ? "stereo" : "mono");
+      }
       ImGui::Text("Written: %s",
                   format_size(g_wav_recorder.bytes_written()).c_str());
     } else {
@@ -3607,7 +4098,10 @@ void DevToolsUI::render_recording_controls() {
     if (g_ym_recorder.is_recording()) {
       if (ImGui::Button("Stop##ym")) {
         uint32_t const frames = g_ym_recorder.stop();
-        rc_status_ = "YM stopped (" + std::to_string(frames) + " frames)";
+        std::string const err = g_ym_recorder.error();
+        rc_status_ = err.empty()
+                         ? "YM stopped (" + std::to_string(frames) + " frames)"
+                         : "YM file not written: " + err;
       }
       uint32_t const fc = g_ym_recorder.frame_count();
       ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
@@ -3634,12 +4128,26 @@ void DevToolsUI::render_recording_controls() {
     if (g_avi_recorder.is_recording()) {
       if (ImGui::Button("Stop##avi")) {
         uint32_t const frames = g_avi_recorder.stop();
-        rc_status_ = "AVI stopped (" + std::to_string(frames) + " frames)";
+        std::string const err = g_avi_recorder.error();
+        rc_status_ =
+            err.empty()
+                ? "AVI stopped (" + std::to_string(frames) + " frames" +
+                      (g_avi_recorder.truncated() ? ", cut at the size limit"
+                                                  : "") +
+                      ")"
+                : "AVI file incomplete: " + err;
       }
       uint32_t const fc = g_avi_recorder.frame_count();
-      ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-                         "Recording (%u frames, %s)", fc,
-                         format_size(g_avi_recorder.bytes_written()).c_str());
+      if (g_avi_recorder.stopped_writing()) {
+        std::string const err = g_avi_recorder.error();
+        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f),
+                           "Stopped writing after %u frames (%s): Stop ends it",
+                           fc, err.empty() ? "file size limit" : err.c_str());
+      } else {
+        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
+                           "Recording (%u frames, %s)", fc,
+                           format_size(g_avi_recorder.bytes_written()).c_str());
+      }
     } else {
       ImGui::SetNextItemWidth(ui_dpi_px(120));
       ImGui::SliderInt("Quality##avi", &rc_avi_quality_, 1, 100);
@@ -3663,10 +4171,21 @@ void DevToolsUI::render_recording_controls() {
                              g_avi_recorder.is_recording();
   if (!any_recording) ImGui::BeginDisabled();
   if (ImGui::Button("Stop All")) {
-    if (g_wav_recorder.is_recording()) g_wav_recorder.stop();
-    if (g_ym_recorder.is_recording()) g_ym_recorder.stop();
-    if (g_avi_recorder.is_recording()) g_avi_recorder.stop();
-    rc_status_ = "All recordings stopped";
+    std::string failed;
+    if (g_wav_recorder.is_recording()) {
+      g_wav_recorder.stop();
+      if (!g_wav_recorder.error().empty()) failed += " WAV";
+    }
+    if (g_ym_recorder.is_recording()) {
+      g_ym_recorder.stop();
+      if (!g_ym_recorder.error().empty()) failed += " YM";
+    }
+    if (g_avi_recorder.is_recording()) {
+      g_avi_recorder.stop();
+      if (!g_avi_recorder.error().empty()) failed += " AVI";
+    }
+    rc_status_ = failed.empty() ? "All recordings stopped"
+                                : "Stopped; not fully written:" + failed;
   }
   if (!any_recording) ImGui::EndDisabled();
 
@@ -3732,7 +4251,7 @@ std::string asm_upper_registers(const std::string& ops) {
 }
 }  // namespace
 
-// ── IPC compatibility for TextEditor ──
+// ── Assembler editor <-> host source store ──
 
 // Ensure the TextEditor exists (lazy creation to avoid ImGui context crash at
 // static init)
@@ -3743,18 +4262,26 @@ TextEditor& ensure_editor(std::unique_ptr<TextEditor>& ptr) {
 }
 }  // namespace
 
-char* DevToolsUI::asm_source_buf() {
-  auto& ed = ensure_editor(asm_editor_);
-  std::string const text = ed.GetText();
-  size_t const len = std::min(text.size(), sizeof(asm_source_shadow_) - 1);
-  memcpy(asm_source_shadow_, text.c_str(), len);
-  asm_source_shadow_[len] = '\0';
-  return asm_source_shadow_;
+// The host store (g_asm_source) is the source of truth.  Load its text when
+// another writer (IPC 'asm text' / 'asm load') moved the generation.
+void DevToolsUI::asm_pull_source(TextEditor& ed) {
+  if (g_asm_source.generation() == asm_store_generation_) return;
+  uint64_t generation = 0;
+  std::string const text = g_asm_source.text(generation);
+  ed.SetText(text);
+  asm_store_generation_ = generation;
+  asm_editor_serial_ = ed.GetChangeSerial();
 }
 
-void DevToolsUI::asm_set_source(const char* text) {
-  auto& ed = ensure_editor(asm_editor_);
-  ed.SetText(text ? text : "");
+// Write this frame's edits back.  If another writer got in since the pull,
+// its text wins and the next frame loads it, as an IPC 'asm text' always
+// replaced the editor's text before.
+void DevToolsUI::asm_push_source(TextEditor& ed) {
+  if (ed.GetChangeSerial() == asm_editor_serial_) return;
+  asm_editor_serial_ = ed.GetChangeSerial();
+  uint64_t const generation =
+      g_asm_source.set_if_generation(ed.GetText(), asm_store_generation_);
+  if (generation != 0) asm_store_generation_ = generation;
 }
 
 // Format one line into Maxam columns: label@0, mnemonic@16, operands@24,
@@ -3892,9 +4419,10 @@ std::string asm_build_source_with_org(const char* source,
     if (nsp == std::string::npos) continue;  // empty line
     if (line[nsp] == ';') continue;          // pure comment
     // Check if this line starts with org (possibly after a label)
-    // NOLINTNEXTLINE(misc-const-correctness,performance-unnecessary-copy-initialization):
+    //
     // clang-tidy FP — variable is mutated
     // (out-param/compound-assign/loop/reference)
+    // NOLINTNEXTLINE(misc-const-correctness,performance-unnecessary-copy-initialization)
     std::string upper_line = line;
     for (auto& c : upper_line)
       c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
@@ -3912,8 +4440,9 @@ std::string asm_build_source_with_org(const char* source,
 
 void DevToolsUI::render_assembler() {
   apply_default_window_layout(16, 700, 550);
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
+  // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
   bool open = true;
   if (!ImGui::Begin("Assembler##devtools", &open)) {
     ImGui::End();
@@ -3931,6 +4460,7 @@ void DevToolsUI::render_assembler() {
     ed.SetTabSize(8);
     asm_editor_initialized_ = true;
   }
+  asm_pull_source(ed);
 
   // Helper lambda to get source text for assembler
   auto get_source = [&]() -> std::string {
@@ -3945,7 +4475,10 @@ void DevToolsUI::render_assembler() {
   if (ImGui::Button("Assemble")) {
     size_t const orig_len = source_len();
     std::string const src = get_source();
-    AsmResult const r = g_assembler.assemble(src);
+    AsmResult const r = g_assembler.assemble(
+        src, [](std::size_t, const std::function<void()>& write) {
+          return change_machine_alone(write);
+        });
     asm_errors_ = r.errors;
     // Adjust line numbers if we prepended org
     if (src.size() > orig_len && !asm_errors_.empty()) {
@@ -3957,9 +4490,10 @@ void DevToolsUI::render_assembler() {
       snprintf(buf, sizeof(buf), "OK: %d bytes at $%04X-$%04X", r.bytes_written,
                r.start_addr, r.end_addr);
       asm_status_ = buf;
-      for (auto& [name, addr] : r.symbols) {
-        g_symfile.addSymbol(addr, name);
-      }
+      std::vector<std::pair<word, std::string>> exported;
+      exported.reserve(r.symbols.size());
+      for (auto& [name, addr] : r.symbols) exported.emplace_back(addr, name);
+      g_symfile.addSymbols(exported);
     } else {
       char buf[64];
       snprintf(buf, sizeof(buf), "%d error(s)",
@@ -4162,6 +4696,7 @@ void DevToolsUI::render_assembler() {
     ImGui::EndChild();
   }
 
+  asm_push_source(ed);
   if (!open) show_assembler_ = false;
   ImGui::End();
 

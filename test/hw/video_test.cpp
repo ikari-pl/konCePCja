@@ -720,10 +720,13 @@ Device vram_device(Vram* s) {
 }
 }  // namespace
 
-// Plus horizontal soft scroll: it shifts the BACKGROUND right by hscroll,
-// pulling the reset carry (palette entry 0) in at the active left edge, while
-// leaving sprites alone.
-TEST(Video, PlusHscrollShiftsBackgroundCarry) {
+// Plus horizontal soft scroll: it shifts the BACKGROUND right by hscroll.
+// The strip it uncovers at the active left edge shows the character fetched
+// just before the display (the cell before the first active one), not
+// palette entry 0 - photographed on a GX4000 (two test cartridges: the strip
+// showed that character's colours, never pen 0).  Every byte of VRAM is
+// pen 3 here, so the strip is pen 3 too.
+TEST(Video, PlusHscrollEdgeShowsThePrefetchedCharacter) {
   const uint8_t seq[] = {0x81};  // GA: mode 1
 
   auto vram = std::make_unique<Vram>();
@@ -782,7 +785,359 @@ TEST(Video, PlusHscrollShiftsBackgroundCarry) {
       yellow++;
   }
   EXPECT_GT(yellow, 0) << "the active background is pen 3 (yellow)";
-  EXPECT_GT(magenta, 0)
-      << "hscroll pulled the reset carry (entry 0 = magenta) in at the edge";
-  EXPECT_LT(magenta, yellow) << "the carry is only the left-edge strip";
+  EXPECT_EQ(magenta, 0)
+      << "the uncovered strip is the prefetched character (pen 3), not "
+         "palette entry 0 (magenta)";
+}
+
+// ---- Plus timing: splits, palette writes, soft-scroll and border edges ----
+
+namespace {
+// A Plus board with the video device: mode 1, VRAM answering the fetch bus
+// (filled per test), the ASIC unlocked with the register page paged in.
+// Palette: entry 0 = red, 3 = yellow, 16 (border) = blue.
+struct PlusRig {
+  static constexpr int kW = 768, kH = 272;
+  const uint8_t seq[1] = {0x81};  // GA: mode 1
+  std::unique_ptr<Vram> vram = std::make_unique<Vram>();
+  std::vector<uint8_t> gmem, cmem, vmem, amem;
+  std::vector<uint8_t> fb;
+  Device gdev{}, cdev{}, vdev{}, adev{};
+  Injector inj{seq, 1, 1};
+  Board board{};
+
+  PlusRig(const PlusRig&) = delete;
+  PlusRig& operator=(const PlusRig&) = delete;
+  explicit PlusRig(uint8_t r6804) {
+    std::memset(vram->cells, 0xFF, sizeof(vram->cells));
+    gmem.resize(ga_state_size());
+    cmem.resize(crtc_state_size());
+    vmem.resize(video_state_size());
+    amem.resize(asic_state_size());
+    gdev = ga_init(gmem.data());
+    cdev = crtc_init(cmem.data());
+    vdev = video_init(vmem.data());
+    adev = asic_init(amem.data());
+    board_init(&board);
+    board_add(&board, gdev);
+    board_add(&board, inj_device(&inj));
+    board_add(&board, cdev);
+    board_add(&board, vram_device(vram.get()));
+    board_add(&board, adev);
+    board_add(&board, vdev);
+    board_reset(&board);
+    asic_set_plugged(&adev, 1);
+    crtc_attach_asic(&cdev, &adev);
+    const uint8_t std_regs[10] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+    for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(&cdev, i, std_regs[i]);
+    crtc_poke_reg(&cdev, 12, 0x30);
+    bus_unlock(&board);
+    bus_set_palette(&board, 0, 0xF, 0x0, 0x0);   // red
+    bus_set_palette(&board, 3, 0xF, 0xF, 0x0);   // yellow
+    bus_set_palette(&board, 16, 0x0, 0x0, 0xF);  // border: blue
+    bus_pgwrite(&board, 0x6804, r6804);
+    fb.assign(static_cast<size_t>(kW) * kH * 3, 0);
+    video_attach(&vdev, &gdev, fb.data(), kW, kH);
+    video_attach_asic(&vdev, &adev);
+    inj.tick = 0;
+  }
+  VideoRegs peek() const {
+    VideoRegs vr{};
+    video_peek(&vdev, &vr);
+    return vr;
+  }
+  // Run until the renderer has completed `frames` frames in all.
+  void run_to_frame(uint32_t frames) {
+    for (int t = 0; t < 1400000 && peek().frames < frames; ++t)
+      board_tick(&board);
+    ASSERT_GE(peek().frames, frames);
+  }
+  uint32_t px(int x, int y) const {
+    const size_t o = ((static_cast<size_t>(y) * kW) + x) * 3;
+    return (static_cast<uint32_t>(fb[o]) << 16) |
+           (static_cast<uint32_t>(fb[o + 1]) << 8) | fb[o + 2];
+  }
+};
+// A register-page write on the running board: the CPU lines for one tick on
+// top of the committed bus (bus_pgwrite starts from a resting bus, which
+// resets the master clock phase the ASIC records), then a tick without them
+// (the decode is edge-triggered).
+void bus_pgwrite_live(Board* bd, uint16_t addr, uint8_t val) {
+  bd->bus.cpu.mreq = true;
+  bd->bus.cpu.wr = true;
+  bd->bus.cpu.addr = addr;
+  bd->bus.cpu.data = val;
+  board_tick(bd);
+  board_tick(bd);
+}
+constexpr uint32_t kRed = 0xFF0000, kYellow = 0xFFFF00, kCyan = 0x00FFFF,
+                   kBlue = 0x0000FF;
+
+struct Transition {
+  int row = -1;
+  int x = -1;  // first cyan pixel of the row with both colours
+  int rows_with_both = 0;
+  bool ordered = true;  // every yellow pixel of that row lies left of x
+};
+// Run frame 1 up to the middle of a display line, `extra` board ticks (one
+// T-state, four master phases, each) further, and return the transition row/x
+// of a palette write made there by `write`: entry 3 (yellow) becomes cyan. *k
+// gets asic_vid_pal_offset.
+template <typename Write>
+Transition palette_write_mid_line(int extra, Write write, int* k) {
+  PlusRig rig(0);
+  rig.run_to_frame(1);
+  for (int t = 0; t < 400000 && rig.peek().cur_row < 100; ++t)
+    board_tick(&rig.board);
+  for (int t = 0; t < 640 + extra; ++t) board_tick(&rig.board);  // mid-line
+  write(rig);
+  *k = asic_vid_pal_offset(&rig.adev);
+  rig.run_to_frame(2);
+  Transition tr;
+  for (int y = 0; y < PlusRig::kH; ++y) {
+    int first_cyan = -1, last_yellow = -1;
+    for (int x = 0; x < PlusRig::kW; ++x) {
+      const uint32_t c = rig.px(x, y);
+      if (c == kCyan && first_cyan < 0) first_cyan = x;
+      if (c == kYellow) last_yellow = x;
+    }
+    if (first_cyan >= 0 && last_yellow >= 0) {
+      tr.rows_with_both++;
+      tr.row = y;
+      tr.x = first_cyan;
+      tr.ordered = last_yellow < first_cyan;
+    }
+  }
+  return tr;
+}
+}  // namespace
+
+// A Plus palette write made by the per-cycle bus shows from the pixel it
+// lands on (GX4000 HW-35), at each of the four T-state alignments: the
+// character on screen at the write turns cyan from pixel k on.
+TEST(Video, PlusPaletteWriteRepaintsFromItsPixelPerCycle) {
+  std::set<int> ks;
+  for (int a = 0; a < 4; ++a) {
+    int k = -1;
+    const Transition tr = palette_write_mid_line(
+        a, [](PlusRig& r) { bus_pgwrite_live(&r.board, 0x6406, 0x0F); }, &k);
+    ASSERT_EQ(tr.rows_with_both, 1) << "alignment " << a;
+    EXPECT_TRUE(tr.ordered) << "alignment " << a;
+    ASSERT_LT(k, 16) << "a bus write has a known phase";
+    EXPECT_EQ(tr.x % 16, k) << "alignment " << a << ": x=" << tr.x;
+    ks.insert(k);
+  }
+  EXPECT_EQ(ks.size(), 4u) << "the four alignments land on four pixels";
+}
+
+// The same through the Fast tier's entry (asic_fast_mem_write with the
+// write's phase), and a write of unknown phase (-1) repaints nothing: it
+// shows from the next character.
+TEST(Video, PlusPaletteWriteRepaintsFromItsPixelFastEntry) {
+  for (int phase : {0, 4, 8, 12}) {
+    int k = -1;
+    const Transition tr = palette_write_mid_line(
+        0,
+        [phase](PlusRig& r) {
+          ASSERT_EQ(asic_fast_mem_write(&r.adev, 0x6406, 0x0F, phase), 1);
+        },
+        &k);
+    ASSERT_EQ(tr.rows_with_both, 1) << "phase " << phase;
+    EXPECT_TRUE(tr.ordered);
+    EXPECT_EQ(k, (phase + 3) & 15);
+    EXPECT_EQ(tr.x % 16, k) << "phase " << phase << ": x=" << tr.x;
+  }
+  int k = -1;
+  const Transition tr = palette_write_mid_line(
+      0,
+      [](PlusRig& r) {
+        ASSERT_EQ(asic_fast_mem_write(&r.adev, 0x6406, 0x0F, -1), 1);
+      },
+      &k);
+  EXPECT_EQ(k, 16) << "unknown phase";
+  ASSERT_EQ(tr.rows_with_both, 1);
+  EXPECT_TRUE(tr.ordered);
+  EXPECT_EQ(tr.x % 16, 0) << "no repaint: the change starts a character";
+}
+
+// hscroll is latched at HSYNC fall: a &6804 write in the middle of a line
+// moves the scroll from the next line, and that line is drawn whole with the
+// old scroll (no strip of a stale carry mid-line).
+TEST(Video, PlusHscrollWriteMidLineTakesEffectNextLine) {
+  PlusRig rig(0);
+  // Alternate characters: pen 3 (yellow) / pen 0 (red). Address bit 1 is
+  // MA bit 0, the character's parity.
+  for (int a = 0; a < 0x10000; ++a)
+    rig.vram->cells[a] = ((a >> 1) & 1) != 0 ? 0xFF : 0x00;
+  rig.run_to_frame(1);
+  for (int t = 0; t < 400000 && rig.peek().cur_row < 100; ++t)
+    board_tick(&rig.board);
+  const int row = rig.peek().cur_row;
+  for (int t = 0; t < 640; ++t) board_tick(&rig.board);
+  bus_pgwrite_live(&rig.board, 0x6804, 4);  // hscroll = 4 from here
+  rig.run_to_frame(2);
+  int same_as_above = 0, shifted_below = 0, active = 0;
+  for (int x = 0; x < PlusRig::kW; ++x) {
+    const uint32_t c = rig.px(x, row);
+    if (c == kBlue) continue;  // border
+    active++;
+    if (c == rig.px(x, row - 1)) same_as_above++;
+    if (c != rig.px(x, row + 1)) shifted_below++;
+  }
+  ASSERT_GT(active, 600);
+  EXPECT_EQ(same_as_above, active) << "the write's line keeps its scroll";
+  EXPECT_GT(shifted_below, 0) << "the next line is scrolled";
+}
+
+namespace {
+// The x of the first and one-past-last non-border pixel of a display row.
+void active_span(const PlusRig& rig, int y, int* x0, int* x1) {
+  *x0 = -1;
+  *x1 = -1;
+  for (int x = 0; x < PlusRig::kW; ++x) {
+    if (rig.px(x, y) == kBlue) continue;
+    if (*x0 < 0) *x0 = x;
+    *x1 = x + 1;
+  }
+}
+}  // namespace
+
+// The scrolled band's right edge stays where the unscrolled one ends: the
+// pixels a soft scroll pushes right leave the window, never the border.
+TEST(Video, PlusHscrollRightEdgeStays) {
+  int ref0 = 0, ref1 = 0;
+  {
+    PlusRig rig(0);
+    rig.run_to_frame(3);
+    active_span(rig, 100, &ref0, &ref1);
+  }
+  ASSERT_GT(ref1 - ref0, 600);
+  for (uint8_t hs : {1, 4, 15}) {
+    PlusRig rig(hs);
+    rig.run_to_frame(3);
+    int x0 = 0, x1 = 0;
+    active_span(rig, 100, &x0, &x1);
+    EXPECT_EQ(x0, ref0) << "hscroll " << int{hs};
+    EXPECT_EQ(x1, ref1) << "hscroll " << int{hs};
+    EXPECT_EQ(rig.px(x1 - 1, 100), kYellow);
+  }
+}
+
+// Extend border (&6804 bit 7): the first displayed character shows the
+// border (pen 16) and the window does not move - the right edge stays, and
+// the CRTC's display enable starts on the same tick of the line.
+TEST(Video, PlusExtendBorderCoversFirstCharacterOnly) {
+  int ref0 = 0, ref1 = 0;
+  long ref_first_dispen = -1;
+  for (int ext = 0; ext < 2; ++ext) {
+    PlusRig rig(ext != 0 ? 0x80 : 0x00);
+    rig.run_to_frame(2);
+    // The CRTC side: the tick of the line (from HSYNC fall) at which dispen
+    // rises on scanline 100.
+    CrtcRegs cr{};
+    long since_hsync = 0, first_dispen = -1;
+    bool prev_hs = false, prev_de = false;
+    for (int t = 0; t < 400000 && first_dispen < 0; ++t) {
+      board_tick(&rig.board);
+      crtc_peek(&rig.cdev, &cr);
+      const bool hs = rig.board.bus.vid.hsync;
+      if (prev_hs && !hs) since_hsync = 0;
+      ++since_hsync;
+      if (cr.scanline == 100 && cr.dispen && !prev_de)
+        first_dispen = since_hsync;
+      prev_hs = hs;
+      prev_de = cr.dispen != 0;
+    }
+    ASSERT_GE(first_dispen, 0);
+    rig.run_to_frame(4);
+    int x0 = 0, x1 = 0;
+    active_span(rig, 100, &x0, &x1);
+    if (ext == 0) {
+      ref0 = x0;
+      ref1 = x1;
+      ref_first_dispen = first_dispen;
+      continue;
+    }
+    EXPECT_EQ(first_dispen, ref_first_dispen) << "CRTC window unmoved";
+    EXPECT_EQ(x0, ref0 + 16) << "the first 16 active pixels are border";
+    EXPECT_EQ(x1, ref1) << "the right edge stays";
+    for (int x = ref0; x < ref0 + 16; ++x)
+      EXPECT_EQ(rig.px(x, 100), kBlue) << "x=" << x;
+    EXPECT_EQ(rig.px(ref0 + 16, 100), kYellow);
+  }
+}
+
+namespace {
+// The line start address of each frame scanline (0..311): crtc_peek shows it
+// at hcc 1 (at hcc 0 it still holds the previous line's last address)
+// in the frame after the split is programmed; `rearm` runs at scanline 120.
+template <typename Rearm>
+std::vector<int> split_line_ma(uint8_t split_line, uint16_t split_addr,
+                               Rearm rearm) {
+  std::vector<uint8_t> gmem(ga_state_size()), cmem(crtc_state_size()),
+      mmem(mem_state_size()), amem(asic_state_size());
+  Device gdev = ga_init(gmem.data());
+  Device cdev = crtc_init(cmem.data());
+  Device mdev = mem_init(mmem.data());
+  Device adev = asic_init(amem.data());
+  Board board;
+  board_init(&board);
+  board_add(&board, gdev);
+  board_add(&board, cdev);
+  board_add(&board, mdev);
+  board_add(&board, adev);
+  board_reset(&board);
+  crtc_attach_asic(&cdev, &adev);
+  asic_set_plugged(&adev, 1);
+  const uint8_t std_regs[10] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+  for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(&cdev, i, std_regs[i]);
+  crtc_poke_reg(&cdev, 12, 0x30);
+  crtc_poke_reg(&cdev, 13, 0x00);
+  bus_unlock(&board);
+  bus_pgwrite(&board, 0x6801, split_line);
+  bus_pgwrite(&board, 0x6802, static_cast<uint8_t>(split_addr >> 8));
+  bus_pgwrite(&board, 0x6803, static_cast<uint8_t>(split_addr & 0xFF));
+  std::vector<int> ma(400, -1);
+  CrtcRegs cr{};
+  int frame = 0;
+  uint16_t prev_sl = 0;
+  bool rearmed = false;
+  for (int t = 0; t < 1200000 && frame < 2; ++t) {
+    board_tick(&board);
+    crtc_peek(&cdev, &cr);
+    if (cr.scanline < prev_sl) frame++;
+    prev_sl = cr.scanline;
+    if (frame != 1 || cr.scanline >= ma.size()) continue;
+    if (!rearmed && cr.scanline == 120) {
+      rearm(&board);
+      rearmed = true;
+    }
+    if (cr.hcc == 1 && ma[cr.scanline] < 0) ma[cr.scanline] = cr.ma;
+  }
+  return ma;
+}
+}  // namespace
+
+// The split takes effect on the line AFTER split_line (GX4000 HW-26); the
+// registers are read at every scanline, so re-arming &6801-&6803 mid-frame
+// splits again at the new line + 1.
+TEST(Video, PlusSplitLandsOnTheNextLineAndRearms) {
+  const std::vector<int> ma = split_line_ma(100, 0x2000, [](Board* bd) {
+    bus_pgwrite_live(bd, 0x6801, 150);
+    bus_pgwrite_live(bd, 0x6802, 0x10);
+    bus_pgwrite_live(bd, 0x6803, 0x00);
+  });
+  EXPECT_GE(ma[100], 0x3000) << "line N keeps the old base";
+  EXPECT_EQ(ma[101], 0x2000) << "line N + 1 starts at split_addr";
+  EXPECT_GE(ma[150], 0x2000) << "re-armed: line 150 still the first split";
+  EXPECT_LT(ma[150], 0x3000);
+  EXPECT_EQ(ma[151], 0x1000) << "re-armed: a second swap at 150 + 1";
+}
+
+// split_line = 255 splits at scanline 256 (no 8-bit wrap to line 0).
+TEST(Video, PlusSplitAtLine255) {
+  const std::vector<int> ma = split_line_ma(255, 0x2000, [](Board*) {});
+  EXPECT_NE(ma[0], 0x2000);
+  EXPECT_NE(ma[255], 0x2000) << "line 255 keeps the old base";
+  EXPECT_EQ(ma[256], 0x2000) << "line 256 starts at split_addr";
 }

@@ -21,19 +21,35 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "asm_source.h"
 #include "data_areas.h"
 #include "devtools_ui.h"
+#include "disk_file_editor.h"
+#include "disk_format.h"
+#include "headless_imgui.h"
+#include "hw/probe.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "koncepcja.h"
+#include "slotshandler.h"
+#include "subcycle/machine.h"
+#include "subcycle_bridge.h"
 #include "symfile.h"
 #include "z80_view.h"
 
+extern t_z80regs z80;
+
 extern byte *membank_read[4], *membank_write[4];
 extern t_CPC CPC;
+extern t_drive driveA;
 
 namespace {
 
@@ -108,67 +124,7 @@ class TestRam {
   std::string saved_resources_;
 };
 
-// A headless ImGui context — no platform or renderer backend at all.
-//
-// ImGui needs a backend for input and for uploading the font texture, neither
-// of which a test cares about. Because we deliberately do NOT set
-// ImGuiBackendFlags_RendererHasTextures, ImGui takes its legacy path, so all
-// the logic that actually breaks — layout, clipping, ID hashing, label
-// handling, draw-list emission — runs exactly as it does in the shipping app.
-class HeadlessImGui {
- public:
-  HeadlessImGui() {
-    ctx_ = ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = ImVec2(1600.0f, 1000.0f);
-    io.DeltaTime = 1.0f / 60.0f;
-    // A test must never read or clobber the developer's real imgui.ini.
-    io.IniFilename = nullptr;
-    io.LogFilename = nullptr;
-    io.Fonts->AddFontDefault();
-
-    // Stand in for the renderer backend: on the legacy path ImGui asserts that
-    // the atlas was rasterised by the backend (imgui_draw.cpp:2772).
-    unsigned char* pixels = nullptr;
-    int tex_w = 0;
-    int tex_h = 0;
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &tex_w, &tex_h);
-    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
-  }
-
-  HeadlessImGui(const HeadlessImGui&) = delete;
-  HeadlessImGui& operator=(const HeadlessImGui&) = delete;
-  HeadlessImGui(HeadlessImGui&&) = delete;
-  HeadlessImGui& operator=(HeadlessImGui&&) = delete;
-
-  ~HeadlessImGui() { ImGui::DestroyContext(ctx_); }
-
-  // Runs one frame and returns how many vertices it emitted.
-  //
-  // The vertex count is what keeps these tests honest. An ImGui window that is
-  // collapsed, clipped or off-screen silently draws nothing — Selectable() and
-  // friends early-return on window->SkipItems before touching their arguments
-  // (imgui_widgets.cpp:7308). So "it did not crash" would also pass when no
-  // widget ran at all. Asserting vertices were produced proves the code under
-  // test actually executed.
-  int frame(const std::function<void()>& body) {
-    ImGui::NewFrame();
-    body();
-    ImGui::Render();
-    return ImGui::GetDrawData()->TotalVtxCount;
-  }
-
-  // ImGui needs a couple of frames to settle a newly created window
-  // (appearing, auto-fit, table column widths). Returns the last frame's count.
-  int settled_frames(const std::function<void()>& body, int n = 3) {
-    int vtx = 0;
-    for (int i = 0; i < n; i++) vtx = frame(body);
-    return vtx;
-  }
-
- private:
-  ImGuiContext* ctx_ = nullptr;
-};
+using koncpc_test::HeadlessImGui;
 
 // Every window name accepted by DevToolsUI::window_ptr().
 const std::vector<std::string>& all_window_names() {
@@ -368,4 +324,868 @@ TEST_F(DevToolsRenderTest, CpuViewAndRamViewDivergeUnderARomOverlay) {
             z80_read_mem_via_write_bank(TestRam::kRomShadowAddr))
       << "the two views are indistinguishable, so nothing here can cover the "
          "Memory Hex view toggle";
+}
+
+// -----------------------------------------------
+// Disassembly: the step group sits in its own menu bar (beads-4i4)
+// -----------------------------------------------
+
+namespace {
+
+// Sweep the mouse along the Disassembly menu bar, one frame per position, and
+// report whether an item with this label (inside the menu bar's ID scope) ever
+// became the hovered item. Hovering proves the button was really submitted in
+// that menu bar, where a vertex count could not tell it from the neighbours.
+bool disasm_menubar_has_item(HeadlessImGui& gui, DevToolsUI& dt,
+                             const char* label) {
+  gui.settled_frames([&dt] { dt.render(); });
+  ImGuiWindow* win = ImGui::FindWindowByName("Disassembly");
+  if (win == nullptr) return false;
+  ImRect const bar = win->MenuBarRect();
+  ImGuiID const bar_id = ImHashStr("##MenuBar", 0, win->ID);
+  ImGuiID const target = ImHashStr(label, 0, bar_id);
+  float const y = (bar.Min.y + bar.Max.y) * 0.5f;
+  for (float x = bar.Min.x + 1.0f; x < bar.Max.x; x += 4.0f) {
+    ImGui::GetIO().AddMousePosEvent(x, y);
+    gui.frame([&dt] { dt.render(); });
+    if (ImGui::GetCurrentContext()->HoveredId == target) return true;
+  }
+  return false;
+}
+
+// Stops or runs the machine for the test and puts it back. Through
+// cpc_pause() / cpc_resume(), not g_emu_paused: the buttons follow the
+// announced run state, which a bare flag does not change (beads-wwz8).
+// Saves CPC.paused, the flag those two act on: the announced state can
+// disagree with it (a test that writes CPC.paused announces nothing), and
+// putting that back paused a machine that had been running for every test
+// after this one (beads-uykx).
+class PausedFlag {
+ public:
+  explicit PausedFlag(bool paused) : saved_(CPC.paused) { set(paused); }
+  PausedFlag(const PausedFlag&) = delete;
+  PausedFlag& operator=(const PausedFlag&) = delete;
+  PausedFlag(PausedFlag&&) = delete;
+  PausedFlag& operator=(PausedFlag&&) = delete;
+  ~PausedFlag() { set(saved_); }
+
+ private:
+  static void set(bool paused) {
+    if (paused) {
+      cpc_pause();
+    } else {
+      cpc_resume();
+    }
+  }
+
+ private:
+  bool saved_;
+};
+
+}  // namespace
+
+TEST_F(DevToolsRenderTest, DisassemblyMenuBarCarriesTheStepGroup) {
+  PausedFlag const paused(true);
+  dt_.toggle_window("disassembly");
+  EXPECT_TRUE(disasm_menubar_has_item(gui_, dt_, "In"));
+  EXPECT_TRUE(disasm_menubar_has_item(gui_, dt_, "Over"));
+  EXPECT_TRUE(disasm_menubar_has_item(gui_, dt_, "Out"));
+  EXPECT_TRUE(disasm_menubar_has_item(gui_, dt_, "Run"))
+      << "paused: the Run-Pause button offers Run";
+}
+
+TEST_F(DevToolsRenderTest, DisassemblyRunPauseFollowsTheMachine) {
+  PausedFlag const running(false);
+  dt_.toggle_window("disassembly");
+  EXPECT_TRUE(disasm_menubar_has_item(gui_, dt_, "Pause"));
+  EXPECT_FALSE(disasm_menubar_has_item(gui_, dt_, "Run"));
+}
+
+// beads-uykx: a running machine whose last announcement was a stop (a test
+// that cleared CPC.paused itself announces nothing) must be left running.
+// PausedFlag put back the announced state, so it paused the machine for the
+// tests after it, and a pause lease test hung for its whole budget.
+TEST_F(DevToolsRenderTest, PausedFlagPutsBackTheMachineItFound) {
+  bool const saved = CPC.paused;
+  cpc_pause();
+  CPC.paused = false;
+  g_emu_paused.store(false);
+  {
+    PausedFlag const running(false);
+  }
+  EXPECT_FALSE(CPC.paused);
+  EXPECT_FALSE(g_emu_paused.load());
+  if (saved) cpc_pause();
+}
+
+// -----------------------------------------------
+// Disc Tools: the Files listing follows a disk swap (beads-p5t)
+// -----------------------------------------------
+
+namespace {
+
+// Two discs on the host, one file and two files, to swap between.
+class SwapDiscs {
+ public:
+  SwapDiscs() {
+    dir_ = std::filesystem::temp_directory_path() / "koncepcja-disc-tools-swap";
+    std::filesystem::create_directories(dir_);
+    one_ = write_disc("one.dsk", {"ONE.BIN"});
+    two_ = write_disc("two.dsk", {"TWO.BIN", "THREE.BIN"});
+  }
+  SwapDiscs(const SwapDiscs&) = delete;
+  SwapDiscs& operator=(const SwapDiscs&) = delete;
+  SwapDiscs(SwapDiscs&&) = delete;
+  SwapDiscs& operator=(SwapDiscs&&) = delete;
+  ~SwapDiscs() {
+    dsk_eject_host(&driveA);
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+  const std::string& one() const { return one_; }
+  const std::string& two() const { return two_; }
+
+ private:
+  std::string write_disc(const char* name,
+                         const std::vector<std::string>& files) {
+    dsk_eject_host(&driveA);
+    EXPECT_EQ("", disk_format_drive('A', "data"));
+    for (const std::string& f : files) {
+      EXPECT_EQ("", disk_write_file(&driveA, f, {'x', 'y'}, true));
+    }
+    std::string const path = (dir_ / name).string();
+    EXPECT_EQ(0, dsk_save(path, &driveA));
+    dsk_eject_host(&driveA);
+    return path;
+  }
+
+  std::filesystem::path dir_;
+  std::string one_;
+  std::string two_;
+};
+
+}  // namespace
+
+TEST_F(DevToolsRenderTest, DiscToolsListingFollowsADiskSwap) {
+  SwapDiscs const discs;
+  dt_.toggle_window("disc_tools");
+
+  ASSERT_EQ(0, dsk_load(discs.one(), &driveA));
+  gui_.settled_frames([this] { dt_.render(); });
+  ASSERT_EQ(1u, dt_.disc_tools_listed_file_count());
+
+  // The user rebuilds and re-mounts: no Refresh click.
+  ASSERT_EQ(0, dsk_load(discs.two(), &driveA));
+  gui_.settled_frames([this] { dt_.render(); });
+  EXPECT_EQ(2u, dt_.disc_tools_listed_file_count())
+      << "Disc Tools still lists the disc that was swapped out";
+
+  dsk_eject(&driveA);
+  gui_.settled_frames([this] { dt_.render(); });
+  EXPECT_EQ(0u, dt_.disc_tools_listed_file_count())
+      << "an ejected drive still shows the old listing";
+}
+
+namespace {
+
+// Brings the sub-cycle board up on a synthetic 32K system ROM, so Disc Tools
+// takes the board path: its pull applies the swap that a load queued while the
+// machine is paused, which moves the medium generation a second time.
+class LiveBoard {
+ public:
+  // `rom` is the synthetic 32K system ROM (default: all NOPs).
+  explicit LiveBoard(std::vector<char> const& rom = std::vector<char>(0x8000,
+                                                                      0)) {
+    dir_ =
+        std::filesystem::temp_directory_path() / "koncepcja-disc-tools-board";
+    std::filesystem::create_directories(dir_);
+    std::filesystem::path const rom_file = dir_ / "cpc6128.rom";
+    FILE* f = fopen(rom_file.string().c_str(), "wb");
+    EXPECT_NE(nullptr, f);
+    if (f != nullptr) {
+      EXPECT_EQ(rom.size(), fwrite(rom.data(), 1, rom.size(), f));
+      EXPECT_EQ(0, fclose(f));
+    }
+    saved_rom_path_ = CPC.rom_path;
+    saved_model_ = CPC.model;
+    saved_ram_ = CPC.ram_size;
+    CPC.rom_path = dir_.string();
+    CPC.model = 2;  // chROMFile[2] == "cpc6128.rom"
+    CPC.ram_size = 128;
+    started_ = subcycle_bridge_start();
+    EXPECT_TRUE(started_);
+  }
+  LiveBoard(const LiveBoard&) = delete;
+  LiveBoard& operator=(const LiveBoard&) = delete;
+  LiveBoard(LiveBoard&&) = delete;
+  LiveBoard& operator=(LiveBoard&&) = delete;
+  ~LiveBoard() {
+    if (started_) subcycle_bridge_stop();
+    CPC.rom_path = saved_rom_path_;
+    CPC.model = saved_model_;
+    CPC.ram_size = saved_ram_;
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+ private:
+  std::filesystem::path dir_;
+  std::string saved_rom_path_;
+  unsigned int saved_model_ = 0;
+  unsigned int saved_ram_ = 0;
+  bool started_ = false;
+};
+
+void load_drive_a(const std::string& path) {
+  t_slot slot{};
+  slot.drive = DRIVE::DSK_A;
+  slot.file = path;
+  ASSERT_EQ(0, file_load(slot));
+}
+
+}  // namespace
+
+TEST_F(DevToolsRenderTest, DiscToolsRelistsOncePerSwapWithTheBoardRunning) {
+  SwapDiscs const discs;
+  LiveBoard const board;
+  dt_.toggle_window("disc_tools");
+
+  load_drive_a(discs.one());
+  gui_.settled_frames([this] { dt_.render(); });
+  ASSERT_EQ(1u, dt_.disc_tools_listed_file_count());
+  uint64_t const after_first = dt_.disc_tools_listing_rebuilds();
+
+  load_drive_a(discs.two());
+  gui_.settled_frames([this] { dt_.render(); });
+  EXPECT_EQ(2u, dt_.disc_tools_listed_file_count());
+  EXPECT_EQ(after_first + 1, dt_.disc_tools_listing_rebuilds())
+      << "the listing was keyed on the pre-pull generation, so the swap the "
+         "pull applied made it stale again: two directory walks and two "
+         "pause/resume cycles for one disc";
+}
+
+// -----------------------------------------------
+// Registers window: a paused render never writes to the machine (beads-vwwq)
+// -----------------------------------------------
+
+TEST_F(DevToolsRenderTest, PausedRegistersWindowLeavesTheMachineAlone) {
+  // Every ROM byte is PUSH BC: 11 T-states, SP drops by 2 per instruction. SP
+  // comes out of reset at 0xFFFF, so it stays odd as long as every PUSH runs
+  // whole. A frame ends wherever the frame boundary falls, which is almost
+  // always mid-instruction, and the window then renders against that parked
+  // CPU; the check runs once that instruction has finished. The window used
+  // to push the host register mirror on every paused frame, and z80_poke()
+  // restarts the CPU at a fresh instruction boundary, so a PUSH cut between
+  // its two SP decrements left SP even. That is the half-done PUSH BC in the
+  // firmware kernel that corrupted the keyboard read (beads-vwwq).
+  std::vector<char> rom(0x8000, static_cast<char>(0xC5));  // PUSH BC ...
+  rom[0x3FFD] = static_cast<char>(0xC3);  // ... JP &0000: loop for ever,
+  rom[0x3FFE] = 0;                        // never touching SP
+  rom[0x3FFF] = 0;
+  LiveBoard const board(rom);
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  m->set_run_tier(subcycle::Machine::RunTier::Faithful);
+  // The window unlocks its editors on CPC.paused; pin both pause flags.
+  PausedFlag const paused(true);
+  bool const saved_cpc_paused = CPC.paused;
+  CPC.paused = true;
+  dt_.toggle_window("registers");
+
+  for (int frame = 0; frame < 20; ++frame) {
+    m->run_frame();
+    ASSERT_EQ(0x0000u, m->regs().pc & 0xC000u)
+        << "the CPU left the PUSH BC ROM; the test no longer measures anything";
+    gui_.settled_frames([this] { dt_.render(); });
+    // The frame may have parked between the two SP decrements, where an even
+    // SP is honest. Let the in-flight instruction finish before judging.
+    m->step_instruction();
+    ASSERT_EQ(1, m->regs().sp & 1) << "frame " << frame
+                                   << ": SP went even -- rendering the paused "
+                                      "Registers window cut a PUSH BC in half";
+  }
+  CPC.paused = saved_cpc_paused;
+}
+
+// -----------------------------------------------
+// Register edits never drop or replay the instruction in flight (beads-3yl2)
+// -----------------------------------------------
+
+namespace {
+
+// A ROM of PUSH BC (SP drops by 2 per instruction, so from reset's 0xFFFF it
+// stays odd while every PUSH runs whole), ending in JP &0000.
+std::vector<char> push_bc_rom() {
+  std::vector<char> rom(0x8000, static_cast<char>(0xC5));
+  rom[0x3FFD] = static_cast<char>(0xC3);
+  rom[0x3FFE] = 0;
+  rom[0x3FFF] = 0;
+  return rom;
+}
+
+// Runs frames until one parks between a PUSH's two SP decrements (SP even),
+// then publishes the registers the way the per-frame debug sync does.
+bool park_mid_push(subcycle::Machine& m) {
+  for (int frame = 0; frame < 400; ++frame) {
+    m.run_frame();
+    if ((m.regs().sp & 1) == 0) {
+      subcycle_bridge_sync_regs_view();
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(RegisterEditTest, EditMidInstructionLetsThePushFinish) {
+  LiveBoard const board(push_bc_rom());
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  m->set_run_tier(subcycle::Machine::RunTier::Faithful);
+  ASSERT_TRUE(park_mid_push(*m)) << "no frame ended between two SP decrements";
+
+  // The DevTools field / IPC `reg set DE` path: edit the host view, push it.
+  z80.DE.w.l = 0x1234;
+  subcycle_bridge_regs_to_machine();
+  EXPECT_EQ(0x1234, m->regs().de) << "the edit never reached the machine";
+  EXPECT_EQ(0x1234, z80.DE.w.l) << "the view lost the edit";
+
+  // Let whatever is in flight end, then judge: an edit that restarted the CPU
+  // at a fresh boundary dropped the PUSH's second half and left SP even.
+  m->step_instruction();
+  EXPECT_EQ(1, m->regs().sp & 1)
+      << "SP went even -- editing DE cut the PUSH BC in flight in half";
+  EXPECT_EQ(0x1234, m->regs().de);
+}
+
+TEST(RegisterEditTest, PcEditMidInstructionRedirectsAfterThePushEnds) {
+  LiveBoard const board(push_bc_rom());
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  m->set_run_tier(subcycle::Machine::RunTier::Faithful);
+  ASSERT_TRUE(park_mid_push(*m)) << "no frame ended between two SP decrements";
+
+  // "Set PC here" / `reg set PC`: the next instruction comes from the new PC,
+  // and the half-done PUSH still completes first.
+  z80.PC.w.l = 0x0100;
+  subcycle_bridge_regs_to_machine();
+  EXPECT_EQ(0x0100, m->regs().pc);
+  EXPECT_EQ(0x0100, z80.PC.w.l);
+  EXPECT_EQ(1, m->regs().sp & 1)
+      << "SP is even -- the redirect dropped the second half of the PUSH";
+  m->step_instruction();
+  EXPECT_EQ(0x0101, m->regs().pc) << "the PUSH at the new PC did not run";
+  EXPECT_EQ(1, m->regs().sp & 1);
+}
+
+namespace {
+
+// Runs until the probe stops the machine on the exec breakpoint at `addr`,
+// then lets the debug sync judge the hit and publish the halted PC.
+bool stop_on_breakpoint(subcycle::Machine& m, uint16_t addr) {
+  probe_add_exec(m.probe(), addr);
+  for (int frame = 0; frame < 20; ++frame) {
+    m.run_frame();
+    ProbeHit hit{};
+    if (m.probe_hit(&hit)) return subcycle_bridge_debug_sync() == 1;
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(RegisterEditTest, EditAtABreakpointRunsTheShownInstructionOnce) {
+  LiveBoard const board(push_bc_rom());
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  m->set_run_tier(subcycle::Machine::RunTier::Faithful);
+  PausedFlag const paused(true);  // the stop pauses the emulator
+  bool const saved_cpc_paused = CPC.paused;
+  ASSERT_TRUE(stop_on_breakpoint(*m, 0x0010));
+  ASSERT_EQ(0x0010, z80.PC.w.l) << "the debugger shows the breakpoint address";
+  Z80Regs const at_stop = m->regs();
+  ASSERT_EQ(0x0011, at_stop.pc) << "the machine parks after the opcode fetch";
+
+  z80.DE.w.l = 0xBEEF;
+  subcycle_bridge_regs_to_machine();
+  EXPECT_EQ(0xBEEF, m->regs().de);
+  EXPECT_EQ(0x0010, z80.PC.w.l) << "the edit lost the halted instruction's PC";
+  EXPECT_EQ(at_stop.pc, m->regs().pc)
+      << "the edit restarted the instruction at the breakpoint";
+
+  // Resuming carries on with the PUSH that was fetched, with no second fetch,
+  // and must not stop on the same breakpoint again: the ROM loops back to
+  // &0010 only every ~3 frames, so a whole frame runs without a hit.
+  uint64_t const fetched = m->regs().instr_count;
+  m->step_instruction();
+  EXPECT_EQ(0x0011, m->regs().pc);
+  EXPECT_EQ(static_cast<uint16_t>(at_stop.sp - 2), m->regs().sp)
+      << "the PUSH at the breakpoint did not run exactly once";
+  EXPECT_EQ(fetched + 1, m->regs().instr_count);
+  m->run_frame();
+  ProbeHit hit{};
+  EXPECT_FALSE(m->probe_hit(&hit))
+      << "the same breakpoint tripped again right after the edit (hit at &"
+      << std::hex << hit.addr << ")";
+  probe_clear_exec(m->probe());
+  CPC.paused = saved_cpc_paused;
+}
+
+TEST(RegisterEditTest, PcEditAtABreakpointDropsTheUnrunInstruction) {
+  LiveBoard const board(push_bc_rom());
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  m->set_run_tier(subcycle::Machine::RunTier::Faithful);
+  PausedFlag const paused(true);
+  bool const saved_cpc_paused = CPC.paused;
+  ASSERT_TRUE(stop_on_breakpoint(*m, 0x0010));
+  probe_clear_exec(m->probe());
+  Z80Regs const at_stop = m->regs();
+
+  // The PUSH at the breakpoint has only been fetched; jumping away from it
+  // must not run it.
+  z80.PC.w.l = 0x0200;
+  subcycle_bridge_regs_to_machine();
+  EXPECT_EQ(0x0200, m->regs().pc);
+  EXPECT_EQ(0x0200, z80.PC.w.l);
+  EXPECT_EQ(at_stop.sp, m->regs().sp) << "the PUSH at the breakpoint ran";
+  m->step_instruction();
+  EXPECT_EQ(0x0201, m->regs().pc);
+  EXPECT_EQ(static_cast<uint16_t>(at_stop.sp - 2), m->regs().sp)
+      << "the PUSH at the new PC did not run whole";
+  CPC.paused = saved_cpc_paused;
+}
+
+// The masked form behind KCPC's REGS_SET (beads-3o1.3). It is told which
+// registers to set and sets exactly those, between two instructions.
+TEST(RegisterEditTest, MaskedWriteSetsExactlyTheSelectedRegisters) {
+  LiveBoard const board(push_bc_rom());
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  m->set_run_tier(subcycle::Machine::RunTier::Faithful);
+  ASSERT_TRUE(park_mid_push(*m)) << "no frame ended between two SP decrements";
+  Z80Regs before = m->regs();
+  ASSERT_EQ(0, before.sp & 1);
+
+  // Every field of this block is junk the mask has to keep out.
+  Z80Regs values{};
+  values.de = static_cast<uint16_t>(before.de ^ 0xFFFF);
+  values.af = static_cast<uint16_t>(before.af ^ 0xFFFF);
+  values.sp = 0x1234;
+
+  // Nothing selected: nothing is set, and the PUSH in flight ends.
+  subcycle_bridge_write_regs(values, 0);
+  EXPECT_EQ(static_cast<uint16_t>(before.sp - 1), m->regs().sp);
+  EXPECT_EQ(before.de, m->regs().de);
+  EXPECT_EQ(before.af, m->regs().af);
+  EXPECT_EQ(before.pc, m->regs().pc);
+
+  // Write SP the value it shows, halfway through a PUSH. A diff of the view
+  // sees no edit there and SP ends one lower, where the PUSH left it; the
+  // mask says SP, so SP it is.
+  ASSERT_TRUE(park_mid_push(*m));
+  before = m->regs();
+  values.sp = before.sp;
+  subcycle_bridge_write_regs(values, kSubcycleRegSP);
+  EXPECT_EQ(before.sp, m->regs().sp)
+      << "the selected register does not hold the value that was written";
+  EXPECT_EQ(before.de, m->regs().de) << "a register the mask left out changed";
+  EXPECT_EQ(before.af, m->regs().af);
+  EXPECT_EQ(before.pc, m->regs().pc)
+      << "the PUSH in flight was dropped or replayed";
+  EXPECT_EQ(before.sp, z80.SP.w.l) << "the view was not republished";
+}
+
+TEST(RegisterEditTest, ShownRegistersCarryTheBreakpointAddress) {
+  LiveBoard const board(push_bc_rom());
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  m->set_run_tier(subcycle::Machine::RunTier::Faithful);
+  PausedFlag const paused(true);
+  bool const saved_cpc_paused = CPC.paused;
+  ASSERT_TRUE(stop_on_breakpoint(*m, 0x0010));
+  probe_clear_exec(m->probe());
+  Z80Regs const at_stop = m->regs();
+  ASSERT_EQ(0x0011, at_stop.pc) << "the machine parks after the opcode fetch";
+  EXPECT_EQ(0x0010, subcycle_bridge_shown_regs().pc)
+      << "a client would be shown the PC one past the breakpoint";
+  EXPECT_EQ(at_stop.sp, subcycle_bridge_shown_regs().sp);
+
+  // Writing back everything that is shown, PC included, is no edit: the
+  // fetched instruction is neither dropped nor fetched again.
+  subcycle_bridge_write_regs(subcycle_bridge_shown_regs(), kSubcycleRegAll);
+  EXPECT_EQ(0x0011, m->regs().pc)
+      << "writing the shown PC restarted the instruction at the breakpoint";
+  EXPECT_EQ(0x0010, subcycle_bridge_shown_regs().pc);
+  uint64_t const fetched = m->regs().instr_count;
+  m->step_instruction();
+  EXPECT_EQ(0x0011, m->regs().pc);
+  EXPECT_EQ(static_cast<uint16_t>(at_stop.sp - 2), m->regs().sp)
+      << "the PUSH at the breakpoint did not run exactly once";
+  EXPECT_EQ(fetched + 1, m->regs().instr_count);
+
+  // Away from a breakpoint the shown registers are the machine's own.
+  subcycle_bridge_sync_regs_view();
+  EXPECT_EQ(m->regs().pc, subcycle_bridge_shown_regs().pc);
+  CPC.paused = saved_cpc_paused;
+}
+
+// The Assembler window mirrors the host-owned source (beads-cv2.4).  Opening
+// it loads the text without writing it back, and a later IPC write is picked
+// up the same way: an echo would bump the generation and could clobber a
+// concurrent IPC 'asm text'.
+TEST_F(DevToolsRenderTest, AssemblerMirrorsTheHostSourceWithoutEchoingIt) {
+  auto const before = g_asm_source.set("org &4000\nld a,1\nret\n");
+  dt_.toggle_window("assembler");
+
+  int const vtx = gui_.settled_frames([this] { dt_.render(); });
+  EXPECT_GT(vtx, 0);
+  EXPECT_EQ(before, g_asm_source.generation())
+      << "loading the text into the editor wrote it back";
+  EXPECT_EQ("org &4000\nld a,1\nret\n", g_asm_source.text());
+
+  auto const ipc = g_asm_source.set("nop\n");
+  gui_.settled_frames([this] { dt_.render(); });
+  EXPECT_EQ(ipc, g_asm_source.generation());
+  EXPECT_EQ("nop\n", g_asm_source.text());
+  g_asm_source.set("");
+}
+
+// -----------------------------------------------
+// DevTools writes to memory wait their turn with the machine (beads-tddf)
+// -----------------------------------------------
+
+namespace {
+
+// The 64 KiB the CPU sees, read the way the windows read it.
+std::vector<byte> memory_image() {
+  std::vector<byte> image(0x10000);
+  for (unsigned a = 0; a < image.size(); ++a)
+    image[a] = z80_read_mem(static_cast<word>(a));
+  return image;
+}
+
+// Holds the machine on another thread, alone, the way a KCPC write or the
+// text IPC's `mem write` holds it, long enough for a write made beside it to
+// show. seen() is memory as it was just before this holder let go: a DevTools
+// write that waited its turn has not landed in it yet.
+class OtherHolder {
+ public:
+  OtherHolder() {
+    thread_ = std::thread([this] {
+      CpcPauseLease lease;
+      lease.change_alone(
+          [this] {
+            entered_.store(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            seen_ = memory_image();
+          },
+          /*timeout_ms=*/1000);
+      lease.restore_run_state();
+      done_.store(true);
+    });
+    while (!entered_.load() && !done_.load()) std::this_thread::yield();
+  }
+  OtherHolder(const OtherHolder&) = delete;
+  OtherHolder& operator=(const OtherHolder&) = delete;
+  OtherHolder(OtherHolder&&) = delete;
+  OtherHolder& operator=(OtherHolder&&) = delete;
+  ~OtherHolder() {
+    if (thread_.joinable()) thread_.join();
+  }
+
+  bool holding() const { return entered_.load(); }
+  const std::vector<byte>& seen() {
+    if (thread_.joinable()) thread_.join();
+    return seen_;
+  }
+
+ private:
+  std::thread thread_;
+  std::atomic<bool> entered_{false};
+  std::atomic<bool> done_{false};
+  std::vector<byte> seen_;
+};
+
+// Sweeps the mouse over `win`, one frame per position, until the item `id`
+// is hovered. Leaves the mouse there; false when it never was.
+bool hover_item(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
+                const char* label) {
+  gui.settled_frames([&dt] { dt.render(); });
+  ImGuiWindow* win = ImGui::FindWindowByName(window);
+  if (win == nullptr) return false;
+  ImGuiID const target = ImHashStr(label, 0, win->ID);
+  for (float y = win->Pos.y + 2.0f; y < win->Pos.y + win->Size.y; y += 6.0f) {
+    for (float x = win->Pos.x + 2.0f; x < win->Pos.x + win->Size.x; x += 6.0f) {
+      ImGui::GetIO().AddMousePosEvent(x, y);
+      gui.frame([&dt] { dt.render(); });
+      if (ImGui::GetCurrentContext()->HoveredId == target) return true;
+    }
+  }
+  return false;
+}
+
+// Double-clicks along the first row of the Memory Hex view until a byte
+// opens for editing. False when none did.
+bool open_memhex_cell(HeadlessImGui& gui, DevToolsUI& dt) {
+  gui.settled_frames([&dt] { dt.render(); });
+  ImGuiWindow* hex = ImGui::FindWindowByName("Memory Hex");
+  if (hex == nullptr) return false;
+  ImGuiWindow* view = nullptr;
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (w->ParentWindow == hex && (w->Flags & ImGuiWindowFlags_ChildWindow))
+      view = w;
+  }
+  if (view == nullptr) return false;
+  ImGuiIO& io = ImGui::GetIO();
+  float const y = view->DC.CursorStartPos.y + ImGui::GetTextLineHeight() / 2;
+  auto const render = [&dt] { dt.render(); };
+  for (float x = view->Pos.x + 4.0f; x < view->Pos.x + view->Size.x;
+       x += 8.0f) {
+    io.AddMousePosEvent(x, y);
+    for (int click = 0; click < 2; ++click) {
+      io.AddMouseButtonEvent(0, true);
+      gui.frame(render);
+      io.AddMouseButtonEvent(0, false);
+      gui.frame(render);
+    }
+    gui.frame(render);  // the editor takes keyboard focus
+    gui.frame(render);
+    ImGuiContext const& g = *ImGui::GetCurrentContext();
+    if (g.ActiveId != 0 && g.InputTextState.ID == g.ActiveId) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST_F(DevToolsRenderTest, MemoryHexEditWaitsForAnotherHolder) {
+  membank_read[0] = membank_write[0];  // no ROM overlay: row 0 is editable
+  dt_.toggle_window("memory_hex");
+  ASSERT_TRUE(open_memhex_cell(gui_, dt_)) << "no byte opened for editing";
+  ImGui::GetIO().AddInputCharacter('5');
+  ImGui::GetIO().AddInputCharacter('A');
+  gui_.frame([this] { dt_.render(); });
+
+  std::vector<byte> const before = memory_image();
+  OtherHolder other;
+  ASSERT_TRUE(other.holding());
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true);
+  gui_.frame([this] { dt_.render(); });
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false);
+  EXPECT_TRUE(before == other.seen())
+      << "the edit was written while another holder had the machine alone";
+  EXPECT_FALSE(before == memory_image()) << "the edit was never written";
+}
+
+TEST_F(DevToolsRenderTest, GraphicsFinderPaintWaitsForAnotherHolder) {
+  dt_.toggle_window("gfx_finder");
+  ASSERT_TRUE(hover_item(gui_, dt_, "Graphics Finder", "##gfxcanvas"));
+
+  std::vector<byte> const before = memory_image();
+  OtherHolder other;
+  ASSERT_TRUE(other.holding());
+  ImGui::GetIO().AddMouseButtonEvent(0, true);
+  gui_.frame([this] { dt_.render(); });
+  ImGui::GetIO().AddMouseButtonEvent(0, false);
+  EXPECT_TRUE(before == other.seen())
+      << "the paint was written while another holder had the machine alone";
+  EXPECT_FALSE(before == memory_image()) << "the paint was never written";
+}
+
+TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {
+  g_asm_source.set("org &8000\nld a,&42\nld (&c000),a\nret\n");
+  dt_.toggle_window("assembler");
+  ASSERT_TRUE(hover_item(gui_, dt_, "Assembler##devtools", "Assemble"));
+  ImGui::GetIO().AddMouseButtonEvent(0, true);
+  gui_.frame([this] { dt_.render(); });
+
+  std::vector<byte> const before = memory_image();
+  OtherHolder other;
+  ASSERT_TRUE(other.holding());
+  ImGui::GetIO().AddMouseButtonEvent(0, false);  // a button fires on release
+  gui_.frame([this] { dt_.render(); });
+  EXPECT_TRUE(before == other.seen())
+      << "the program was written while another holder had the machine alone";
+  EXPECT_EQ(0x3E, z80_read_mem(0x8000)) << "the program was never written";
+  EXPECT_EQ(0x42, z80_read_mem(0x8001));
+  g_asm_source.set("");
+}
+
+// -----------------------------------------------
+// The DevTools data seam (beads-3sp.6) changes nothing in-process
+// -----------------------------------------------
+
+namespace {
+
+// A fixed register file, so every number the Registers window prints, and
+// with it the vertex count, is the same on every run.
+void pin_registers() {
+  z80.AF.w.l = 0x1234;
+  z80.BC.w.l = 0x5678;
+  z80.DE.w.l = 0x9ABC;
+  z80.HL.w.l = 0xDEF0;
+  z80.AFx.w.l = 0x1111;
+  z80.BCx.w.l = 0x2222;
+  z80.DEx.w.l = 0x3333;
+  z80.HLx.w.l = 0x4444;
+  z80.IX.w.l = 0x5555;
+  z80.IY.w.l = 0x6666;
+  z80.SP.w.l = 0x0010;
+  z80.PC.w.l = 0x0002;
+  z80.I = 0x77;
+  z80.R = 0x08;
+  z80.IFF1 = 1;
+  z80.IFF2 = 0;
+  z80.IM = 1;
+  z80.HALT = 0;
+  g_tstate_counter = 123456;
+}
+
+}  // namespace
+
+// The vertices each core window draws for one fixed machine state, measured
+// on master before the windows read through IDebugTarget. The local target
+// makes the same calls, so the windows must draw exactly what they drew.
+TEST_F(DevToolsRenderTest, CoreWindowsDrawWhatTheyDrewBeforeTheSeam) {
+  populate_debug_state();
+  pin_registers();
+  PausedFlag const paused(true);
+  bool const saved_cpc_paused = CPC.paused;
+  CPC.paused = true;
+  struct Case {
+    const char* window;
+    int vertices;
+  };
+  const Case cases[] = {
+      {"registers", 784},
+      {"disassembly", 1252},
+      {"memory_hex", 4156},
+      {"stack", 960},
+      // Measured on master before beads-3sp.7 moved them onto the target.
+      {"breakpoints", 1054},
+      {"symbols", 580},
+  };
+  for (const Case& c : cases) {
+    DevToolsUI dt;
+    dt.toggle_window(c.window);
+    int const vtx = gui_.settled_frames([&dt] { dt.render(); }, 4);
+    EXPECT_EQ(c.vertices, vtx) << c.window;
+  }
+  CPC.paused = saved_cpc_paused;
+}
+
+// -----------------------------------------------
+// The local IDebugTarget hands the windows this process's machine, value for
+// value (beads-3sp.6)
+// -----------------------------------------------
+
+TEST_F(DevToolsRenderTest, LocalTargetReadsTheMachineOfThisProcess) {
+  dbg::IDebugTarget& t = dbg::local_debug_target();
+  pin_registers();
+  EXPECT_EQ(&t.regs(), &z80) << "the register file is the z80 view itself";
+  EXPECT_FALSE(t.may_lack_bytes());
+  EXPECT_TRUE(t.has_local_state());
+  EXPECT_TRUE(t.has_trace());
+  EXPECT_FALSE(t.has_live_refresh());
+  EXPECT_TRUE(t.can_edit_breakpoints());
+  for (word const a : {word{0x0000}, word{0x0002}, TestRam::kRomShadowAddr,
+                       word{0x4000}, word{0xC123}}) {
+    EXPECT_EQ(t.read(dbg::View::kCpu, a), z80_read_mem(a)) << a;
+    EXPECT_EQ(t.read(dbg::View::kCpuRam, a), z80_read_mem_via_write_bank(a))
+        << a;
+  }
+  EXPECT_EQ(t.read(dbg::View::kCpu, TestRam::kRomShadowAddr),
+            TestRam::kRomByte);
+  EXPECT_EQ(t.read(dbg::View::kCpuRam, TestRam::kRomShadowAddr),
+            TestRam::kRamByte);
+  for (int slot = 0; slot < 4; ++slot) {
+    EXPECT_EQ(t.slot_in_rom(slot), membank_read[slot] != membank_write[slot])
+        << slot;
+  }
+  EXPECT_TRUE(t.slot_in_rom(0)) << "TestRam overlays a ROM on slot 0";
+  std::uint64_t ts = 0;
+  ASSERT_TRUE(t.tstates(ts));
+  EXPECT_EQ(ts, g_tstate_counter);
+  for (dword const a : {dword{0x0000}, dword{0x0002}, dword{0x0003}}) {
+    DisassembledCode c1;
+    DisassembledCode c2;
+    std::vector<dword> e1;
+    std::vector<dword> e2;
+    DisassembledLine const mine = t.disassemble(a, c1, e1);
+    DisassembledLine const theirs = disassemble_one(a, c2, e2);
+    EXPECT_EQ(mine.instruction_, theirs.instruction_) << a;
+    EXPECT_EQ(mine.Size(), theirs.Size()) << a;
+  }
+  z80_clear_breakpoints();
+  std::uint64_t const g0 = t.breakpoint_generation();
+  t.add_breakpoint(0x1234);
+  EXPECT_NE(t.breakpoint_generation(), g0);
+  std::vector<BreakpointSnapshot> bps;
+  std::vector<WatchpointSnapshot> wps;
+  std::vector<IOBreakpointSnapshot> iobps;
+  t.breakpoint_snapshots(bps, wps, iobps);
+  ASSERT_EQ(bps.size(), 1u);
+  EXPECT_EQ(bps[0].address, 0x1234u);
+  t.del_breakpoint(0x1234);
+  t.breakpoint_snapshots(bps, wps, iobps);
+  EXPECT_TRUE(bps.empty());
+}
+
+TEST(LocalDebugTargetWrites, EditsLandOnTheMachine) {
+  LiveBoard const board;
+  subcycle::Machine* m = subcycle_bridge_machine();
+  ASSERT_NE(nullptr, m);
+  PausedFlag const paused(true);
+  dbg::IDebugTarget& t = dbg::local_debug_target();
+  subcycle_bridge_sync_regs_view();
+  t.regs().HL.w.l = 0xBEEF;
+  t.commit_regs();
+  EXPECT_EQ(m->regs().hl, 0xBEEF);
+  t.set_pc(0x4321);
+  EXPECT_EQ(m->regs().pc, 0x4321);
+  EXPECT_TRUE(t.write(0x8000, 0x5A));
+  EXPECT_EQ(z80_read_mem(0x8000), 0x5A);
+  EXPECT_EQ(t.read(dbg::View::kCpuRam, 0x8000), 0x5A);
+}
+
+// The Disassembly gutter adds and removes a breakpoint through the target,
+// on the machine of this process (z80's list).
+TEST_F(DevToolsRenderTest, DisassemblyGutterTogglesALocalBreakpoint) {
+  z80_clear_breakpoints();
+  pin_registers();
+  dt_.toggle_window("disassembly");
+  gui_.settled_frames([this] { dt_.render(); });
+  ImGuiWindow* win = ImGui::FindWindowByName("Disassembly");
+  ASSERT_NE(win, nullptr);
+  auto click = [this](float x, float y) {
+    ImGui::GetIO().AddMousePosEvent(x, y);
+    gui_.frame([this] { dt_.render(); });
+    ImGui::GetIO().AddMouseButtonEvent(0, true);
+    gui_.frame([this] { dt_.render(); });
+    ImGui::GetIO().AddMouseButtonEvent(0, false);
+    gui_.frame([this] { dt_.render(); });
+  };
+  // Down the gutter column until a click lands on a line's gutter.
+  // The window's padding, the child's, then the middle of the gutter.
+  float const x = win->WorkRect.Min.x + ImGui::GetStyle().WindowPadding.x +
+                  (ImGui::GetFrameHeight() * 0.5f);
+  float hit_y = -1;
+  for (float y = win->InnerRect.Min.y + 40; y < win->InnerRect.Max.y - 4;
+       y += 4) {
+    click(x, y);
+    if (!z80_breakpoints_snapshot().empty()) {
+      hit_y = y;
+      break;
+    }
+  }
+  ASSERT_GE(hit_y, 0.0f) << "no click on the gutter added a breakpoint "
+                         << win->InnerRect.Min.x << "," << win->InnerRect.Min.y
+                         << " " << win->InnerRect.Max.x << ","
+                         << win->InnerRect.Max.y;
+  ASSERT_EQ(z80_breakpoints_snapshot().size(), 1u);
+  click(x, hit_y);
+  EXPECT_TRUE(z80_breakpoints_snapshot().empty())
+      << "a second click on the same gutter did not remove it";
 }

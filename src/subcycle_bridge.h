@@ -11,15 +11,23 @@
 #ifndef KONCPC_SUBCYCLE_BRIDGE_H
 #define KONCPC_SUBCYCLE_BRIDGE_H
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
-struct SDL_Surface;
+#include "host_surface.h"
+#include "hw/z80.h"
 
 /* Build the machine from the app's configuration (CPC.rom_path + model ROM,
  * amsdos.rom, CPC.driveA.file when set). Returns false if the system ROM
- * cannot be loaded — fatal: there is no other engine. */
-bool subcycle_bridge_start();
+ * cannot be loaded — fatal: there is no other engine. `power_on_ram`, when
+ * given, is the host's power-on RAM image (system.ram_fill, `power_on_ram_len`
+ * bytes from physical address 0); the machine's RAM starts as it instead of
+ * zeros. Only a start (power-on, machine rebuild) loads it: a reset keeps
+ * RAM. */
+bool subcycle_bridge_start(const unsigned char* power_on_ram = nullptr,
+                           size_t power_on_ram_len = 0);
 
 /* True after a successful start (the Z80 thread's dispatch check). */
 bool subcycle_bridge_active();
@@ -40,24 +48,61 @@ void subcycle_bridge_reset();
 
 void subcycle_bridge_stop();
 
+/* Exit: write each disc's unsaved writes back to the file it came from, as an
+ * eject does (a disc read out of an archive to a DSK beside it), and the
+ * Symbiface IDE images' writes back to theirs. The frame
+ * runner must be gone or between frames. No-op when the engine is inactive. */
+void subcycle_bridge_write_back_discs();
+
+/* Whether a Symbiface IDE image has writes not yet in its file, as of the last
+ * subcycle_bridge_debug_sync(): the host copy of the board's flag, which any
+ * thread may read (the quit dialog does, beside driveAltered()). */
+bool subcycle_bridge_ide_altered();
+
 /* Run one emulated frame: rows[16] is the published keyboard matrix (bit
  * clear = pressed); dst receives the picture (scaled blit, may be null);
  * limit paces to the 50 Hz wall clock with drift correction. Returns the
  * frame's interleaved stereo s16 44 100 Hz samples. */
 const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
-                                                  SDL_Surface* dst, bool limit);
+                                                  HostSurface* dst, bool limit);
+
+/* The pacer's report on the last subcycle_bridge_frame() call. Late: the frame
+ * finished more than one 50 Hz period after its deadline, so the emulation
+ * cannot keep up with real time (false when unpaced, and after the pacer
+ * resyncs from a pause or a stall longer than 250 ms; see FramePacer). Drives
+ * auto frameskip. */
+bool subcycle_bridge_frame_was_late();
+
+/* Whether the last subcycle_bridge_frame() call was paced to 50 Hz (true
+ * before the first). Any thread: a socket thread reads it to judge what a
+ * pause of the machine costs it. */
+bool subcycle_bridge_paced();
+
+/* The frame runner found the machine in an announced stop: the pacer does not
+ * make up the time (FramePacer::stopped()). Frame runner only, like the frame
+ * itself. */
+void subcycle_bridge_pacing_stopped();
+
+/* Performance-counter ticks the pacer has slept since the last call, then
+ * resets the count (the DevTools sleep-time stat). */
+uint64_t subcycle_bridge_take_sleep_ticks();
 
 /* Re-blit the CURRENT framebuffer without running a frame (IPC "repaint"). */
-void subcycle_bridge_repaint(SDL_Surface* dst);
+void subcycle_bridge_repaint(HostSurface* dst);
 
 /* Media hot-swap. Thread-safe: callable from the main/UI thread
  * while the emulation runs — the swap is deferred and applied by the Z80
  * thread at the next frame boundary (the FDC's media is live wiring; it must
  * not change mid-tick). `flux` selects SCP interpretation; bytes are moved
- * into the bridge, which keeps them alive for the machine. No-ops when the
- * engine is inactive. */
+ * into the bridge, which keeps them alive for the machine. `path` is the file
+ * the bytes came from: the disc's unsaved writes are written back there when
+ * it leaves the drive (empty: nowhere, they are dropped). When `path` is an
+ * archive, `archive_entry` names the entry the bytes are: the archive is
+ * never written, the writes go to a DSK named after the entry beside it.
+ * No-ops when the engine is inactive. */
 void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
-                                  uint8_t unit = 0);
+                                  uint8_t unit = 0, std::string path = {},
+                                  std::string archive_entry = {});
 void subcycle_bridge_eject_media(uint8_t unit = 0);
 // Apply a queued insert/eject now. Safe only while the Z80 thread is
 // idle (hold CpcPauseLease). IPC disk eject uses this so the next
@@ -66,7 +111,9 @@ void subcycle_bridge_apply_pending_media();
 
 // Disc Tools / IPC disk family: the FDC medium is authoritative; driveA/driveB
 // are a host tooling view. Pull copies the live sector image into the view;
-// push serializes the view back onto the FDC (and marks dirty). Both require
+// push serializes the view back onto the FDC (and marks dirty). Pull first
+// applies any queued insert/eject, so it reads the disc the user last
+// loaded even while the machine is paused. Both require
 // the Z80 thread idle (hold CpcPauseLease). No-op / false when the bridge
 // is inactive or the unit has no writable sector image (empty / read-only
 // flux).
@@ -91,6 +138,10 @@ void subcycle_bridge_attach_rom_slot(int slot, const uint8_t* rom16k);
  * pointer raw (attach_cartridge does not copy), so it must be told about the
  * new one or it keeps reading released memory. */
 void subcycle_bridge_attach_cartridge();
+
+/* Tests: the preferences directory the PicoGX save falls back to (instead of
+ * SDL_GetPrefPath); empty restores SDL's. */
+void subcycle_bridge_set_picogx_pref_dir_for_test(const std::string& dir);
 
 /* The Multiface II STOP button (deferred to the frame boundary). */
 void subcycle_bridge_mf2_stop();
@@ -118,11 +169,33 @@ class Machine;
 }
 /* The live machine, or null when the engine is inactive. */
 subcycle::Machine* subcycle_bridge_machine();
+/* The machine's canonical frame: RGB24, subcycle::kFbWidth x kFbHeight, stride
+ * kFbWidth * 3, every row of the monitor window (FB_INFO describes it). Null
+ * when the engine is inactive. The frame runner writes it during each frame
+ * and a rebuild reallocates it: read it only where no frame runs, which off
+ * the runner means through kcpc_host_frame_copy(). */
+const uint8_t* subcycle_bridge_framebuffer();
 
 /* The live FDC Device (drive media truth for Save-As), or null when the engine
  * is inactive. A lean handle so flux_save.cpp need not pull in machine.h. */
 struct Device;
 const Device* subcycle_bridge_fdc();
+
+/* The Silicon Disc the CPC sees (beads-mtfy): the board's banks 4-7 while
+ * the machine has one fitted, else g_silicon_disc.data, which the next build
+ * loads. Copies SILICON_DISC_SIZE bytes out, or in (copy_in(nullptr)
+ * clears); copy_in fills g_silicon_disc.data too, so a rebuild keeps it.
+ * g_silicon_disc.data must be allocated. The caller holds the machine still
+ * and alone (CpcPauseLease::change_alone): the CPU writes the board's copy. */
+void subcycle_bridge_silicon_disc_copy_out(uint8_t* dst);
+void subcycle_bridge_silicon_disc_copy_in(const uint8_t* src);
+
+/* Fits the Silicon Disc on the running board, or takes it out (beads-t9vs),
+ * and sets g_silicon_disc.enabled to match. Fitted, the board's banks 4-7
+ * get g_silicon_disc.data (allocated here); taken out, the board's copy goes
+ * back to it first, as the battery keeps it. The caller holds the machine
+ * still and alone (CpcPauseLease::change_alone): the CPU banks that RAM. */
+void subcycle_bridge_silicon_disc_fit(bool on);
 
 // --- Run-tier policy (F9, beads-3wyl; user decision 2026-07-10) -----------
 // Auto = RunTier::Fast, dropping to Wake for as long as the debugger is
@@ -140,6 +213,23 @@ enum class BridgeTierPolicy : std::uint8_t {
 };
 void subcycle_bridge_set_tier_policy(BridgeTierPolicy policy);
 BridgeTierPolicy subcycle_bridge_tier_policy();
+// The policy's name as `[system] run_tier`, IPC `tier` and the startup
+// manifest spell it: auto/fast/wake/soldered/faithful.
+inline const char* subcycle_bridge_tier_policy_name(BridgeTierPolicy policy) {
+  switch (policy) {
+    case BridgeTierPolicy::Auto:
+      return "auto";
+    case BridgeTierPolicy::Fast:
+      return "fast";
+    case BridgeTierPolicy::Wake:
+      return "wake";
+    case BridgeTierPolicy::Soldered:
+      return "soldered";
+    case BridgeTierPolicy::Faithful:
+      return "faithful";
+  }
+  return "auto";
+}
 // engine=1 CPU trace: attach/detach the per-instruction record hook that feeds
 // g_trace. No-op sink when the sub-cycle engine is inactive (legacy uses its
 // own z80.cpp call site). Setting the hook also suppresses the µs-chunk elision
@@ -150,6 +240,9 @@ int subcycle_bridge_tier_env_pinned();
 // The tier the machine resolved for the CURRENT frame, as a display name
 // ("fast", "wake", ...), after policy, env, and composition degradation.
 const char* subcycle_bridge_effective_tier_name();
+// The same as a number: 0 fast, 1 wake, 2 soldered, 3 faithful (the order of
+// the tier benchmark below and of the KCPC protocol's MACHINE_INFO).
+int subcycle_bridge_effective_tier_index();
 // The same, as the user-facing display label ("Performance", "Balanced",
 // "Microscope", "Microscope, socketed chips"). IPC keeps the short tokens.
 const char* subcycle_bridge_effective_tier_label();
@@ -187,26 +280,66 @@ void subcycle_bridge_refresh_asic_view();
 /* Machine registers -> the legacy view struct only (used after stepping). */
 void subcycle_bridge_sync_regs_view();
 
-/* The legacy struct -> machine (after IPC/DevTools write a register). */
+/* Chip state (CRTC, Gate Array incl. the ROM enables, PSG registers, FDC head
+ * and motor) -> the legacy view structs. Runs every frame inside debug_sync;
+ * call it after anything that moves a paused machine (step, snapshot load). */
+void subcycle_bridge_sync_chip_views();
+
+/* The legacy struct -> machine (after IPC/DevTools write a register). Writes
+ * only the fields that differ from what the view was last given, and never
+ * drops or replays part of the instruction in flight: the edit waits for it to
+ * finish, unless the machine is stopped on a breakpoint's opcode fetch -- that
+ * instruction has not run, so it runs with the edit, or is dropped when PC
+ * itself is edited. Hold a pause lease (Z80 idle) around the call. */
 void subcycle_bridge_regs_to_machine();
 
-// True when `dst_row` (0-based, in [0, dst_h)) is the trailing row of a
-// >1-row span that nearest-neighbour upscaling maps back to the same
-// source row -- the one spare destination row scanline dimming is free to
-// darken without touching real picture content. On true, `source_row` (may
-// be null) receives that source row, 0-based in [0, src_h). Mirrors
-// exactly how SDL_BlitSurfaceScaled's own NEAREST mapping picks a source
-// row per destination row, so the composite in blit_fb lines up with what
-// was already blitted. Shared with the regression test.
-bool subcycle_bridge_scanline_gap_row(int dst_row, int src_h, int dst_h,
-                                      int* source_row);
+/* One bit per register subcycle_bridge_write_regs() can set. The order is
+ * that of the KCPC register block (kcpc_proto.h), whose REGS_SET mask is
+ * passed straight through. */
+enum : uint32_t {
+  kSubcycleRegAF = 1U << 0,
+  kSubcycleRegBC = 1U << 1,
+  kSubcycleRegDE = 1U << 2,
+  kSubcycleRegHL = 1U << 3,
+  kSubcycleRegIX = 1U << 4,
+  kSubcycleRegIY = 1U << 5,
+  kSubcycleRegSP = 1U << 6,
+  kSubcycleRegPC = 1U << 7,
+  kSubcycleRegAFx = 1U << 8,
+  kSubcycleRegBCx = 1U << 9,
+  kSubcycleRegDEx = 1U << 10,
+  kSubcycleRegHLx = 1U << 11,
+  kSubcycleRegI = 1U << 12,
+  kSubcycleRegR = 1U << 13,
+  kSubcycleRegIFF1 = 1U << 14,
+  kSubcycleRegIFF2 = 1U << 15,
+  kSubcycleRegIM = 1U << 16,
+  kSubcycleRegAll = (1U << 17) - 1,
+};
 
-// Dim every row of an RGB24 framebuffer in place, producing a fully-dark
-// variant the renderer composites onto only the trailing destination
-// sub-row of each source scanline's replicated span (see blit_fb) -- not
-// used as a final image on its own. Shared with the regression test;
-// intensity is clamped to 0..100.
-void subcycle_bridge_apply_scanlines_rgb24(uint8_t* pixels, int width,
-                                           int height, unsigned int intensity);
+/* Sets the registers `fields` selects to their `values`, by the rules of
+ * subcycle_bridge_regs_to_machine() (which calls this with the fields that
+ * were edited in the view): nothing of the instruction in flight is dropped
+ * or replayed. On a machine stopped on a breakpoint, writing the PC that is
+ * shown (the breakpoint's address) changes nothing; any other PC drops the
+ * fetched instruction. A selected register ends up holding its value even
+ * when the instruction that was finished first moved it, which a diff of the
+ * view cannot promise. Hold a pause lease (Z80 idle) around the call. */
+void subcycle_bridge_write_regs(const Z80Regs& values, uint32_t fields);
+
+/* The registers as the debugger shows them: the machine's own, except that a
+ * machine stopped on a breakpoint reports the breakpoint's address as PC (it
+ * has fetched that opcode and not run it, so its own PC is one further).
+ * Call with the machine not being clocked. */
+Z80Regs subcycle_bridge_shown_regs();
+
+/* A step that walks onto a breakpoint at `addr` (the machine stopped at the
+ * instruction boundary before it): clock the machine through that opcode's
+ * fetch and publish the stop the way a breakpoint stop through the probe is,
+ * so the next run carries on with the instruction instead of fetching it
+ * again and stopping at the breakpoint a second time (beads-w88g). False,
+ * with the view synced, when the machine took an interrupt instead. Call
+ * with the machine stopped, under the stop coordination lock. */
+bool subcycle_bridge_park_on_fetch(uint16_t addr);
 
 #endif /* KONCPC_SUBCYCLE_BRIDGE_H */

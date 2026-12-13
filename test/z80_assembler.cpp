@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
+#include <string>
+
 #include "koncepcja.h"
 #include "z80_opcode_table.h"
 
@@ -147,7 +150,11 @@ class Z80AssemblerTest : public ::testing::Test {
   }
 
   AsmResult assemble(const std::string& source) {
-    return asm_.assemble(source);
+    return asm_.assemble(source,
+                         [](std::size_t, const std::function<void()>& write) {
+                           write();
+                           return true;
+                         });
   }
 
   AsmResult check(const std::string& source) { return asm_.check(source); }

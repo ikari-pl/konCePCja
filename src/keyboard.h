@@ -33,6 +33,11 @@
 extern std::atomic<byte> keyboard_matrix[16];
 extern std::atomic<byte> keyboard_matrix_live[16];
 extern std::mutex g_kbd_matrix_mutex;
+// Bumped by every pending->live publish (once per emulated frame). A frame's
+// firmware scan sees exactly the snapshot with the serial read at its start,
+// so waiting for the serial to move past a press is how a caller knows the
+// key has become visible (IPC key taps, beads-cjej).
+extern std::atomic<uint64_t> g_kbd_publish_serial;
 
 // PCKey packs one host key combination: SDL modifier mask in the high dword,
 // SDL keysym in the low dword.
@@ -332,6 +337,10 @@ enum CPC_KEYS : std::uint8_t {
 // Number of different keys on a CPC keyboard.
 inline constexpr int CPC_KEY_NUM = CPC_FR_uGRAVE + 1;
 static_assert(CPC_KEY_NUM == 209, "CPC_KEYS_LIST changed size");
+// True for a key of the CPC keyboard (a CPC_KEYS value), false for an
+// emulator command (KONCPC_KEYS, above MOD_EMU_KEY) or anything else. Only a
+// CPC key can index the CPC key table (InputMapper::CPCscancodeFromCPCkey).
+constexpr bool isCPCKey(long long key) { return key >= 0 && key < CPC_KEY_NUM; }
 // Number of different keyboards supported (English, French, Spanish).
 inline constexpr int CPC_KEYBOARD_NUM = 3;
 
@@ -340,6 +349,24 @@ void applyKeypressDirect(CPCScancode cpc_key,
                          bool release_modifiers = true);
 void applyKeypress(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
                    bool pressed, bool release_modifiers = true);
+
+// The matrix by position, for a frontend that maps its own keys (KCPC's KEY,
+// KEYS_RELEASE and INPUT_STATE). Unlike the functions above these know
+// nothing of modifiers: SHIFT and CONTROL are lines like any other, pressed
+// and released by whoever wants them. Each takes g_kbd_matrix_mutex, so the
+// frame's snapshot sees a change whole, and none of them minds a paused
+// machine.
+//
+// Rows the CPC scans: 0 to 9, of 8 lines each. Row 9 is joystick 0.
+inline constexpr int kKbdMatrixRows = 10;
+// Presses (or releases) the one line at `row`, `bit`. Out of range: nothing.
+void kbd_matrix_set_line(std::atomic<byte> keyboard_matrix[], int row, int bit,
+                         bool pressed);
+// Releases every line of the matrix, whoever pressed it.
+void kbd_matrix_release_all(std::atomic<byte> keyboard_matrix[]);
+// Copies rows 0 to 9 into `rows`: a clear bit is a line that is down.
+void kbd_matrix_read(const std::atomic<byte> keyboard_matrix[],
+                     byte rows[kKbdMatrixRows]);
 
 class LineParsingResult {
  public:
@@ -371,18 +398,22 @@ class InputMapper {
   InputMapper(t_CPC* CPC);
   bool load_layout(const std::string& filename);
   void init();
-  // The host keymap files (*.map) under `resources_path`, sorted by name —
-  // the choices the Settings dialog offers for CPC.kbd_layout. Empty when
-  // the directory is missing.
+  // Where the host keymap files (*.map) are: `resources_path`/keymaps, or
+  // `resources_path` itself when it has no keymaps directory (a
+  // resources_path of the user's own, laid out as before they moved).
+  static std::string keymap_dir(const std::string& resources_path);
+  // The host keymap files in keymap_dir(), sorted by name — the choices the
+  // Settings dialog offers for CPC.kbd_layout. Empty when the directory is
+  // missing.
   static std::vector<std::string> host_layout_files(
       const std::string& resources_path);
   CPCScancode CPCscancodeFromCPCkey(CPC_KEYS cpc_key);
   CPCScancode CPCscancodeFromKeysym(SDL_Keycode key, SDL_Keymod mod);
   CapriceKey CPCkeyFromKeysym(SDL_Keycode key, SDL_Keymod mod);
-  std::string CPCkeyToString(const CapriceKey cpc_key);
-  CPCScancode CPCscancodeFromJoystickButton(SDL_JoyButtonEvent jbutton);
-  void CPCscancodeFromJoystickAxis(SDL_JoyAxisEvent jaxis, CPCScancode* cpc_key,
-                                   bool& release);
+  static std::string CPCkeyToString(const CapriceKey cpc_key);
+  // CPC key by its layout-file name (e.g. "CPC_COLON"): -1 when the name is
+  // not in the table. The config loader uses it for stick-to-key bindings.
+  static int CPCkeyFromName(const std::string& name);
   void set_joystick_emulation();
   // Human-readable host shortcut(s) currently bound to an emulator command,
   // derived from the live binding map so menu/UI hints can never drift from the

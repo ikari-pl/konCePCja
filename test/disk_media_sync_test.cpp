@@ -3,19 +3,31 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "disk_file_editor.h"
 #include "disk_format.h"
+#include "flux_encode_util.h"  // fluxtest::build_standard_dsk
 #include "hw/fdc.h"
+#include "hw/flux_synth.h"  // fluxsynth::amsdos_content / scp_from_sectors
+#include "ipc_mru.h"
 #include "koncepcja.h"
+#include "m4board.h"
+#include "silicon_disc.h"
 #include "slotshandler.h"
 #include "subcycle_bridge.h"
+#include "symbiface.h"
 
 extern t_drive driveA;
 extern t_drive driveB;
+extern t_CPC CPC;
 
 namespace {
 
@@ -166,6 +178,248 @@ TEST(DiskMediaSyncBridge, PullPushNoopWhenInactive) {
   EXPECT_FALSE(subcycle_bridge_active());
   EXPECT_FALSE(subcycle_bridge_pull_drive_view(0));
   EXPECT_FALSE(subcycle_bridge_push_drive_view(0));
+}
+
+// beads-csl7.4: the push guard added in 13db3b7c. With a writable flux disc in
+// drive A, the FDC serves clean tracks from the SCP and written tracks from a
+// synthesized DSK overlay. A host edit is pushed by copying into that overlay,
+// which only works when the sizes match; anything else used to fall through
+// to insert_disk(), which replaces the medium and silently drops the SCP (and
+// with it every weak/protection bit on the clean tracks). The push must be
+// refused instead, with the flux backing still attached.
+class FluxPushGuardTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    saved_rom_path_ = CPC.rom_path;
+    saved_model_ = CPC.model;
+    saved_ram_size_ = CPC.ram_size;
+    saved_drive_a_file_ = CPC.driveA.file;
+    saved_drive_b_file_ = CPC.driveB.file;
+    saved_m4_ = g_m4board.enabled;
+    saved_silicon_disc_ = g_silicon_disc.enabled;
+    saved_symbiface_ = g_symbiface.enabled;
+    CPC.rom_path = "rom";
+    CPC.model = 2;
+    CPC.ram_size = 128;
+    // stop() writes dirty discs, the Silicon Disc and IDE images back to
+    // wherever these point; whatever an earlier test left here must not be
+    // attached, or written to.
+    CPC.driveA.file.clear();
+    CPC.driveB.file.clear();
+    g_m4board.enabled = false;
+    g_silicon_disc.enabled = false;
+    g_symbiface.enabled = false;
+    dsk_eject_host(&driveA);
+    started_ = subcycle_bridge_start();
+  }
+
+  void TearDown() override {
+    if (started_) subcycle_bridge_stop();
+    dsk_eject_host(&driveA);
+    CPC.rom_path = saved_rom_path_;
+    CPC.model = saved_model_;
+    CPC.ram_size = saved_ram_size_;
+    CPC.driveA.file = saved_drive_a_file_;
+    CPC.driveB.file = saved_drive_b_file_;
+    g_m4board.enabled = saved_m4_;
+    g_silicon_disc.enabled = saved_silicon_disc_;
+    g_symbiface.enabled = saved_symbiface_;
+  }
+
+  // Attach a writable 2-cylinder flux disc to drive A, now.
+  void attach_writable_flux() {
+    subcycle_bridge_insert_media(
+        fluxsynth::scp_from_sectors(fluxsynth::amsdos_content(2)),
+        /*flux=*/true, 0);
+    subcycle_bridge_apply_pending_media();
+  }
+
+  static const uint8_t* scp() {
+    size_t len = 0;
+    return fdc_media_flux_scp(subcycle_bridge_fdc(), len);
+  }
+  static size_t overlay_size() {
+    size_t len = 0;
+    return fdc_media_image_unit(subcycle_bridge_fdc(), 0, len) ? len : 0;
+  }
+
+  bool started_ = false;
+  std::string saved_rom_path_;
+  unsigned int saved_model_ = 0;
+  unsigned int saved_ram_size_ = 0;
+  std::string saved_drive_a_file_;
+  std::string saved_drive_b_file_;
+  bool saved_m4_ = false;
+  bool saved_silicon_disc_ = false;
+  bool saved_symbiface_ = false;
+};
+
+TEST_F(FluxPushGuardTest, SameSizeEditLandsInTheOverlayAndKeepsTheScp) {
+  ASSERT_TRUE(started_) << "bridge did not start from rom/";
+  attach_writable_flux();
+  ASSERT_NE(nullptr, scp()) << "the synthetic SCP did not attach";
+  ASSERT_GT(overlay_size(), 0u) << "flux attached read-only (no DSK overlay)";
+
+  // The Disc Tools path: pull the live overlay, edit, push back.
+  ASSERT_TRUE(subcycle_bridge_pull_drive_view(0));
+  ASSERT_EQ("", disk_write_file(&driveA, "HI.BIN", {'H', 'I'}, true));
+  EXPECT_TRUE(subcycle_bridge_push_drive_view(0));
+  EXPECT_NE(nullptr, scp()) << "an in-place overlay edit dropped the SCP";
+}
+
+TEST_F(FluxPushGuardTest, DifferentSizeHostDiscIsRefusedAndKeepsTheScp) {
+  ASSERT_TRUE(started_) << "bridge did not start from rom/";
+  attach_writable_flux();
+  const uint8_t* const scp_before = scp();
+  ASSERT_NE(nullptr, scp_before) << "the synthetic SCP did not attach";
+  size_t const overlay_before = overlay_size();
+  ASSERT_GT(overlay_before, 0u) << "flux attached read-only (no DSK overlay)";
+
+  // A 3-track host disc against the 2-cylinder overlay. Loaded straight
+  // into the host view: disk_format_drive() would push on its own (and is
+  // refused by the same guard — it reports "could not update the live FDC
+  // medium").
+  std::vector<std::vector<fluxtest::SectorSpec>> tracks(3);
+  for (int t = 0; t < 3; ++t) {
+    for (int r = 0; r < 9; ++r) {
+      fluxtest::SectorSpec sec;
+      sec.chrn[0] = static_cast<uint8_t>(t);
+      sec.chrn[2] = static_cast<uint8_t>(0xC1 + r);
+      sec.payload = fluxtest::make_payload(t, r, 512);
+      tracks[t].push_back(sec);
+    }
+  }
+  std::vector<uint8_t> host = fluxtest::build_standard_dsk(tracks);
+  ASSERT_EQ(0, dsk_load_bytes(host.data(), host.size(), &driveA));
+  std::vector<uint8_t> serialized;
+  ASSERT_EQ(0, dsk_to_bytes(&driveA, serialized));
+  ASSERT_NE(overlay_before, serialized.size());
+
+  EXPECT_FALSE(subcycle_bridge_push_drive_view(0));
+  EXPECT_EQ(scp_before, scp()) << "the push replaced the flux backing";
+  EXPECT_EQ(overlay_before, overlay_size()) << "the overlay was replaced";
+}
+
+// beads-lels: a disc read out of an archive is written back as a DSK beside
+// the archive, never into it. The e2e suite covers the loaders; these cover
+// what it cannot see: the Recent list, the announcement, and an entry name
+// that tries to choose the directory.
+class ZippedDiscWriteBackTest : public FluxPushGuardTest {
+ protected:
+  void SetUp() override {
+    FluxPushGuardTest::SetUp();
+    saved_mru_disks_ = CPC.mru_disks;
+    ipc_mru_apply_staged(false);  // start from an empty queue
+    dir_ = std::filesystem::temp_directory_path() /
+           ("koncpc_zipped_disc_" +
+            std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir_ / "inner");
+    // The bridge is handed the disc's bytes and never opens the archive, so
+    // any bytes will do for it: what matters is that they are still there.
+    archive_ = (dir_ / "inner" / "pack.zip").string();
+    write_file(archive_, kArchiveBytes);
+
+    std::vector<std::vector<fluxtest::SectorSpec>> tracks(2);
+    for (int t = 0; t < 2; ++t) {
+      for (int r = 0; r < 9; ++r) {
+        fluxtest::SectorSpec sec;
+        sec.chrn[0] = static_cast<uint8_t>(t);
+        sec.chrn[2] = static_cast<uint8_t>(0xC1 + r);
+        sec.payload = fluxtest::make_payload(t, r, 512);
+        tracks[t].push_back(sec);
+      }
+    }
+    disc_ = fluxtest::build_standard_dsk(tracks);
+  }
+
+  void TearDown() override {
+    FluxPushGuardTest::TearDown();
+    ipc_mru_apply_staged(false);
+    CPC.mru_disks = saved_mru_disks_;
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+  // What a loader does: name the file in the slot, hand over the bytes.
+  void load_from_archive(const std::string& entry) {
+    CPC.driveA.file = archive_;
+    subcycle_bridge_insert_media(disc_, /*flux=*/false, 0, archive_, entry);
+    subcycle_bridge_apply_pending_media();
+  }
+
+  static void write_file(const std::string& path, const std::string& bytes) {
+    std::ofstream out(path, std::ios::binary);
+    out << bytes;
+  }
+  static std::string read_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in),
+            std::istreambuf_iterator<char>()};
+  }
+
+  static constexpr const char* kArchiveBytes = "PK: the archive, untouched";
+  std::filesystem::path dir_;
+  std::string archive_;
+  std::vector<uint8_t> disc_;
+  std::vector<std::string> saved_mru_disks_;
+};
+
+TEST_F(ZippedDiscWriteBackTest, LeavingDiscIsWrittenBesideTheArchive) {
+  ASSERT_TRUE(started_) << "bridge did not start from rom/";
+  // The entry's directories, and the ".." in them, must not pick the place.
+  load_from_archive("..\\..\\elsewhere/../Side A.DSK");
+  fdc_media_mark_dirty_unit(subcycle_bridge_fdc(), 0);
+
+  // The same archive loaded again: the written disc leaves the drive and the
+  // unwritten one comes back, so the slot keeps naming the archive.
+  load_from_archive("..\\..\\elsewhere/../Side A.DSK");
+
+  EXPECT_EQ(kArchiveBytes, read_file(archive_));
+  const std::filesystem::path beside = dir_ / "inner" / "Side A.dsk";
+  EXPECT_EQ(std::string(disc_.begin(), disc_.end()), read_file(beside));
+  EXPECT_EQ(std::filesystem::path(archive_),
+            std::filesystem::path(CPC.driveA.file));
+  size_t files = 0;
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(dir_)) {
+    if (entry.is_regular_file()) ++files;
+  }
+  EXPECT_EQ(2u, files) << "something was written outside inner/";
+
+  ipc_mru_apply_staged(false);
+  ASSERT_FALSE(CPC.mru_disks.empty());
+  EXPECT_EQ(std::filesystem::path(ipc_mru_canonical_path(beside.string())),
+            std::filesystem::path(CPC.mru_disks.front()));
+}
+
+TEST_F(ZippedDiscWriteBackTest, StayingDiscPointsTheDriveAtTheDsk) {
+  ASSERT_TRUE(started_) << "bridge did not start from rom/";
+  load_from_archive("Game.dsk");
+  fdc_media_mark_dirty_unit(subcycle_bridge_fdc(), 0);
+  const uint64_t generation = media_generation(MediaSlot::DriveA);
+
+  subcycle_bridge_stop();  // a machine rebuild: start() reads the slot again
+  started_ = false;
+
+  EXPECT_EQ(kArchiveBytes, read_file(archive_));
+  const std::filesystem::path beside = dir_ / "inner" / "Game.dsk";
+  EXPECT_EQ(std::string(disc_.begin(), disc_.end()), read_file(beside));
+  EXPECT_EQ(beside, std::filesystem::path(CPC.driveA.file));
+  const MediaState state = media_state(MediaSlot::DriveA);
+  EXPECT_TRUE(state.present);
+  EXPECT_EQ(beside, std::filesystem::path(state.path));
+  EXPECT_GT(state.generation, generation) << "the change was not announced";
+}
+
+TEST_F(ZippedDiscWriteBackTest, CleanDiscWritesNothing) {
+  ASSERT_TRUE(started_) << "bridge did not start from rom/";
+  load_from_archive("Game.dsk");
+  subcycle_bridge_eject_media(0);
+  subcycle_bridge_apply_pending_media();
+
+  EXPECT_EQ(kArchiveBytes, read_file(archive_));
+  EXPECT_FALSE(std::filesystem::exists(dir_ / "inner" / "Game.dsk"));
 }
 
 }  // namespace

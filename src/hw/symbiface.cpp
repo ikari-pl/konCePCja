@@ -10,6 +10,8 @@
 #include <cstring>
 #include <new>
 
+#include "state_load.h"
+
 namespace {
 
 constexpr uint8_t kSrDrdy = 0x40;
@@ -396,7 +398,16 @@ void sf2_save(const void* self, void* buf) {
 }
 void sf2_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 1) std::memcpy(self, b + 1, kSaveBytes);
+  if (b[0] != 1) return;
+  std::memcpy(self, b + 1, kSaveBytes);
+  // The blob can come from a file (the .SNA KCDV chunk): indices stay in
+  // range.
+  sf2_state* f = static_cast<sf2_state*>(self);
+  if (f->active_drive > 1) f->active_drive = 0;
+  if (f->fifo_head >= kFifoSize || f->fifo_tail >= kFifoSize)
+    f->fifo_head = f->fifo_tail = 0;
+  for (ide_drive& d : f->ide) d.buf_pos = std::min<uint16_t>(d.buf_pos, 512);
+  hw_load::norm_bool(f->access_prev);
 }
 
 }  // namespace
@@ -406,8 +417,8 @@ extern "C" {
 size_t sf2_state_size(void) { return sizeof(sf2_state); }
 
 Device sf2_init(void* storage) {
-  // NOLINTNEXTLINE(misc-const-correctness): pointer is stored in Device::self
-  // (void*), cannot be const
+  // The pointer is stored in Device::self (void*), so it cannot be const.
+  // NOLINTNEXTLINE(misc-const-correctness)
   sf2_state* f = new (storage) sf2_state();
   return Device{
       f,        "symbiface", sf2_tick, sf2_dev_reset, sf2_dev_state_size,
@@ -459,16 +470,16 @@ void sf2_mouse_feed(const Device* dev, int dx, int dy, uint8_t buttons) {
   // relative to the host's screen-down-positive convention.
   int x = dx;
   while (x != 0) {
-    // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator): nested
-    // conditional kept intentionally; no clang-tidy auto-fix
+    // nested conditional kept intentionally; no clang-tidy auto-fix.
+    // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
     int const step = x > 31 ? 31 : (x < -32 ? -32 : x);
     fifo_push(f, static_cast<uint8_t>(0x40 | (step & 0x3F)));
     x -= step;
   }
   int y = -dy;
   while (y != 0) {
-    // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator): nested
-    // conditional kept intentionally; no clang-tidy auto-fix
+    // nested conditional kept intentionally; no clang-tidy auto-fix.
+    // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
     int const step = y > 31 ? 31 : (y < -32 ? -32 : y);
     fifo_push(f, static_cast<uint8_t>(0x80 | (step & 0x3F)));
     y -= step;
