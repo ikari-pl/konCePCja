@@ -40,6 +40,7 @@
 #include "hw/tape.h"
 #include "hw/video.h"
 #include "hw/z80.h"
+#include "psg_output.h"
 
 namespace subcycle {
 
@@ -58,7 +59,8 @@ constexpr long kMasterPerFrame = 16000000L / 50;
 constexpr uint64_t kMaxFastChars = (kMasterPerFrame * 2) / 16;
 constexpr long kPsgHz = 1000000;
 constexpr long kAudioHz = 44100;
-constexpr int kAudioGain = 280;  // psg level 0..93 -> int16 with headroom
+// A channel at full volume -> int16, with headroom for two channels and a DAC.
+constexpr double kAudioGain = 8680.0 / static_cast<double>(kPsgFullScale);
 
 // Optional host audio overlay (drive sounds): the machine feeds it the FDC's
 // mechanical events (motor/seek) so a host layer can react. It is events-only —
@@ -543,8 +545,6 @@ class Machine {
   Board* board() { return &board_; }
 
  private:
-  int16_t emit_sample(long acc, double& dc_x, double& dc_y) const;
-
   // run_frame's per-master-cycle work, split into named steps (each inlines
   // at -O2). They read/write the machine's live state directly.
   void capture_tape_output();  // sample the cassette wires at the audio rate
@@ -773,9 +773,8 @@ class Machine {
   int line_rate_ = 44100;
 
   std::vector<int16_t> audio_;
-  long au_phase_ = 0, au_accL_ = 0, au_accR_ = 0;
-  int au_n_ = 0;
-  double dcL_x_ = 0, dcL_y_ = 0, dcR_x_ = 0, dcR_y_ = 0;
+  long au_phase_ = 0;  // 0..kPsgHz-1: through the output sample being built
+  PsgOutput au_left_, au_right_;
   AudioOverlay* overlay_ = nullptr;
 
   CycleHook cycle_hook_ = nullptr;  // per-cycle input-replay seam (Gate B2)
