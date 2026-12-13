@@ -6471,14 +6471,9 @@ std::string handle_command(const std::string& line) {
         // loaded the old pointer keeps valid memory until the next build
         // (beads-nzhe review r4).
         subcycle_bridge_attach_rom_slot(slot, rom_data);  // fit it in the CPC
-        byte* const old = memmap_ROM[slot];
-        // Slots 0/1 hold system ROMs that may point into pbROM — but a
-        // `rom load 0/1` replaces that with a heap image, so only release
-        // when the slot does not point into pbROM.
-        if (old != nullptr && (slot >= 2 || pbROMlo == nullptr ||
-                               old < pbROMlo || old >= pbROMlo + (32 * 1024))) {
-          cpc_defer_free(old);
-        }
+        // Every slot holds a heap image of its own (system ROMs live in pbROM,
+        // never here), so the old one is always ours to release.
+        cpc_defer_free(memmap_ROM[slot]);
         memmap_ROM[slot] = rom_data;
         CPC.rom_file[slot] = path;
         if (GateArray.upper_ROM == static_cast<unsigned char>(slot) &&
@@ -6616,6 +6611,11 @@ std::string handle_command(const std::string& line) {
       // Only view/paint read the raw host pbRAM; gate those on the init flag
       // alone (a bridge-active unit test has no host buffers). decode/palette
       // touch only globals and stay available pre-init.
+      // gfx view <addr> <w> <h> <mode> <path> writes a BMP to path: same
+      // traversal rule as every other file-writing command. Checked first, as
+      // it needs no machine.
+      if (parts[1] == "view" && parts.size() >= 7 && !is_safe_path(parts[6]))
+        return "ERR 403 path-traversal-blocked\n";
       bool const needs_host_mem = parts[1] == "view" || parts[1] == "paint";
       if (needs_host_mem && !cpc_host_memory_ready())
         return err_with_context(409,
@@ -6632,11 +6632,6 @@ std::string handle_command(const std::string& line) {
           if (mode < 0 || mode > 2) return "ERR 400 mode must be 0-2\n";
           if (w <= 0 || w > 256) return "ERR 400 width must be 1-256 bytes\n";
           if (h <= 0 || h > 256) return "ERR 400 height must be 1-256 rows\n";
-          // gfx view <addr> <w> <h> <mode> <path> writes a BMP to path: same
-          // traversal rule as every other file-writing command (beads-nzhe
-          // review r5 - this arm used to fopen() anything).
-          if (parts.size() >= 7 && !is_safe_path(parts[6]))
-            return "ERR 403 path-traversal-blocked\n";
 
           GfxViewParams params;
           params.address = static_cast<uint16_t>(addr & 0xFFFF);
@@ -6658,8 +6653,8 @@ std::string handle_command(const std::string& line) {
               lease.restore_run_state();
               return err_with_context(409, "machine-not-ready");
             }
-            pixel_width =
-                gfx_decode(pbRAM, CPC.ram_size * 1024, params, palette, pixels);
+            pixel_width = gfx_decode(pbRAM, cpc_host_ram_bytes(), params,
+                                     palette, pixels);
             lease.restore_run_state();
           }
           if (pixel_width == 0) return "ERR 500 decode failed\n";
@@ -6734,7 +6729,7 @@ std::string handle_command(const std::string& line) {
               lease.restore_run_state();
               return err_with_context(409, "machine-not-ready");
             }
-            if (!gfx_paint(pbRAM, CPC.ram_size * 1024, params, x, y,
+            if (!gfx_paint(pbRAM, cpc_host_ram_bytes(), params, x, y,
                            static_cast<uint8_t>(color))) {
               lease.restore_run_state();
               return "ERR 400 paint failed (out of bounds?)\n";
@@ -7568,6 +7563,9 @@ void KoncepcjaIpcServer::run() {
     // Persistent connection: read lines until client disconnects, sends
     // "disconnect", or idle timeout.
     std::string buffer;
+    // Set when a line outgrew the cap: its remaining bytes, through the next
+    // newline, are dropped rather than run as a command of their own.
+    bool discarding_line = false;
     std::uint8_t buf[1024];
     // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
     // mutated (out-param/compound-assign/loop/reference)
@@ -7584,11 +7582,29 @@ void KoncepcjaIpcServer::run() {
       if (r.status != net::IoStatus::kOk) break;  // disconnected or error
       idle_deadline = std::chrono::steady_clock::now() + kClientIdleTimeout;
       buffer.append(reinterpret_cast<const char*>(buf), r.bytes);
-      // A client that never sends a newline used to grow this without bound
-      // (memory DoS on the single-threaded server; beads-nzhe review r4).
-      if (buffer.size() > 4 * 1024 * 1024) {
+      if (discarding_line) {
+        size_t const nl = buffer.find('\n');
+        if (nl == std::string::npos) {
+          buffer.clear();
+          continue;
+        }
+        buffer.erase(0, nl + 1);
+        discarding_line = false;
+      }
+      // A line is capped at 4 MiB, so a client that never sends a newline
+      // cannot grow this without bound on the single-threaded server. The
+      // line is measured, not the buffer: its newline may already be here.
+      constexpr size_t kMaxLineBytes = 4 * 1024 * 1024;
+      size_t const first_nl = buffer.find('\n');
+      if ((first_nl == std::string::npos ? buffer.size() : first_nl) >
+          kMaxLineBytes) {
         (void)send_reply(client, "ERR 400 line-too-long\n", running);
-        buffer.clear();
+        if (first_nl == std::string::npos) {
+          buffer.clear();
+          discarding_line = true;
+          continue;
+        }
+        buffer.erase(0, first_nl + 1);
       }
 
       // Extract and dispatch complete lines

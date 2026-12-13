@@ -783,8 +783,9 @@ void z80_write_mem(word addr, byte val) {
     m->poke_mem(addr, val);
     return;
   }
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — the pointee must
-  // stay mutable, this path writes through the bank
+  // clang-tidy FP: the pointee must stay mutable, this path writes through
+  // the bank.
+  // NOLINTNEXTLINE(misc-const-correctness)
   byte* const bank = membank_write[addr >> 14];
   if (bank == nullptr) return;  // pre-init: nowhere to land (beads-nzhe)
   bank[addr & 0x3fff] = val;
@@ -810,18 +811,17 @@ byte z80_read_mem_via_write_bank(word addr) {
 
 byte z80_read_mem_raw_bank(word addr, int bank) {
   // One physical 16K page (base 64K then expansion), independent of banking.
-  if (subcycle::Machine const* m = subcycle_bridge_machine()) {
-    const size_t phys = (static_cast<size_t>(bank) * 16384) + (addr % 16384);
-    if (phys < m->ram_size()) return m->ram_read(phys);
-  }
-  // Clamp to the configured RAM size like the bridge branch: an unvalidated
-  // --bank=N must not read past pbRAM (host fallback path). Load pbRAM once
-  // and index the local — re-reading the global after the null check could
-  // observe a different value mid-rebuild (beads-nzhe review r4).
+  const size_t phys = (static_cast<size_t>(bank) * 16384) + (addr % 16384);
+  if (subcycle::Machine const* m = subcycle_bridge_machine())
+    return phys < m->ram_size() ? m->ram_read(phys) : 0xFF;
+  // Host fallback: an unvalidated --bank=N must not read past pbRAM. Bound it
+  // by what was allocated, not CPC.ram_size (`config set ram_size` stages a
+  // bigger size before any rebuild). The size is loaded before the pointer
+  // (published first, cleared last), and pbRAM once into a local, so a
+  // rebuild in between can only shrink the bound, never outgrow the buffer.
+  const size_t ram_bytes = cpc_host_ram_bytes();
   byte const* const ram = pbRAM;
   if (ram == nullptr) return 0xFF;
-  const size_t ram_bytes = static_cast<size_t>(CPC.ram_size) * 1024;
-  const size_t phys = (static_cast<size_t>(bank) * 16384) + (addr % 16384);
   return phys < ram_bytes ? ram[phys] : 0xFF;
 }
 

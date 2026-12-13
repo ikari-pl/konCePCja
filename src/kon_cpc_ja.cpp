@@ -361,6 +361,12 @@ extern byte *membank_read[4], *membank_write[4], *memmap_ROM[256];
 byte *membank_read[4], *membank_write[4], *memmap_ROM[256];
 extern byte* pbRAM;
 byte* pbRAM = nullptr;
+// Bytes actually allocated behind pbRAM (0 while it is null). CPC.ram_size is
+// the staged setting (`config set ram_size` changes it before any rebuild),
+// so bounds checks on the host buffer use this instead.
+// External linkage on purpose: test/ipc_server.cpp plants a buffer size.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+std::atomic<size_t> g_host_ram_bytes{0};
 namespace {
 // True once emulator_init() has allocated the machine's memory, cleared by
 // release_previous_machine(). The IPC/KCPC servers start listening before
@@ -1228,10 +1234,13 @@ std::vector<byte*> s_deferred_free;
 // graveyard buys is unaffected (beads-nzhe review r5: unbounded growth).
 void cpc_defer_free(byte* ptr) {
   if (ptr == nullptr) return;
-  if (s_deferred_free.size() >= 4096) {
-    for (size_t i = 0; i < 2048; i++) delete[] s_deferred_free[i];
+  constexpr size_t kDeferredFreeCap = 4096;
+  constexpr size_t kDeferredFreeEvict = kDeferredFreeCap / 2;
+  if (s_deferred_free.size() >= kDeferredFreeCap) {
+    for (size_t i = 0; i < kDeferredFreeEvict; i++) delete[] s_deferred_free[i];
     s_deferred_free.erase(s_deferred_free.begin(),
-                          s_deferred_free.begin() + 2048);
+                          s_deferred_free.begin() +
+                              static_cast<std::ptrdiff_t>(kDeferredFreeEvict));
   }
   s_deferred_free.push_back(ptr);
 }
@@ -1250,9 +1259,6 @@ static void release_previous_machine() {
   for (byte const* const p : s_deferred_free) delete[] p;
   s_deferred_free.clear();
 
-  // Capture the system-ROM range before nulling pbROMlo: slots pointing into
-  // it must not be (defer-)freed alongside pbROM itself.
-  byte const* const rom_lo = pbROMlo;
   // Clear the ready flag and null the bank tables BEFORE anything they point
   // at is released: lock-free IPC readers (mem read/write, disasm, ...) go
   // through z80_view's host-bank fallback, which guards on a null bank — with
@@ -1267,16 +1273,14 @@ static void release_previous_machine() {
     membank_write[n] = nullptr;
   }
   pbRAM = nullptr;
+  g_host_ram_bytes.store(0, std::memory_order_release);  // after pbRAM
   pbROMlo = pbROMhi = pbExpansionROM = nullptr;
+  // Every memmap_ROM entry is a heap image of its own (load_expansion_rom_slot,
+  // IPC `rom load`, the M4/SI loaders); the system ROMs live in pbROM and are
+  // never stored here, so each slot is ours to release.
   for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
     if (memmap_ROM[slot] == nullptr) continue;
     subcycle_bridge_attach_rom_slot(slot, nullptr);
-    // A slot pointing into the system ROM range is not ours to free.
-    if (slot < 2 && rom_lo != nullptr && memmap_ROM[slot] >= rom_lo &&
-        memmap_ROM[slot] < rom_lo + (32 * 1024)) {
-      memmap_ROM[slot] = nullptr;
-      continue;
-    }
     cpc_defer_free(memmap_ROM[slot]);
     memmap_ROM[slot] = nullptr;
   }
@@ -1313,6 +1317,11 @@ int emulator_init() {
   pbGPBuffer = new byte[128 * 1024]();  // general-purpose scratch buffer
   // One guard byte sits before pbRAM: prerender_normal*_plus may read it.
   pbRAMbuffer = new byte[(CPC.ram_size * 1024) + 1]();
+  // The size before the pointer (and the pointer cleared before the size on
+  // release): a lock-free reader loads the size first, so it never pairs a
+  // buffer with a bound larger than that buffer.
+  g_host_ram_bytes.store(static_cast<size_t>(CPC.ram_size) * 1024,
+                         std::memory_order_release);
   pbRAM = pbRAMbuffer + 1;
   pbROM = new byte[32 * 1024]();  // system ROM: OS + BASIC
   pbRegisterPage = new byte[16 * 1024]();
@@ -1382,15 +1391,13 @@ void emulator_shutdown() {
   // Unpublish before freeing: doCleanUp stops the IPC/telnet/M4-HTTP servers
   // before this runs, so no command can land in between; the unpublish here
   // is defense-in-depth for any other caller (beads-nzhe invariant).
-  // Capture the system-ROM range first: the slot guard below reads it, and
-  // pbROMlo is nulled right after.
-  byte const* const rom_lo = pbROMlo;
   g_machine_memory_ready.store(false, std::memory_order_release);
   for (int n = 0; n < 4; n++) {
     membank_read[n] = nullptr;
     membank_write[n] = nullptr;
   }
   pbRAM = nullptr;
+  g_host_ram_bytes.store(0, std::memory_order_release);
   pbROMlo = pbROMhi = pbExpansionROM = nullptr;
   delete[] pbMF2ROMbackup;
   delete[] pbMF2ROM;
@@ -1400,16 +1407,10 @@ void emulator_shutdown() {
       memmap_ROM);  // free auto-loaded SI ROM before general cleanup
   m4board_unload_rom(
       memmap_ROM);  // free auto-loaded M4 ROM before general cleanup
-  // Slots 0/1 can hold a heap image planted by `rom load 0/1` — free those
-  // too; anything inside the system ROM range is not ours, skipped like in
-  // `rom load` (checked against the rom_lo captured above).
+  // Every remaining slot is a heap image of its own (see
+  // release_previous_machine), slots 0/1 included.
   for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
     if (memmap_ROM[slot] == nullptr) continue;
-    if (slot < 2 && rom_lo != nullptr && memmap_ROM[slot] >= rom_lo &&
-        memmap_ROM[slot] < rom_lo + (32 * 1024)) {
-      memmap_ROM[slot] = nullptr;
-      continue;
-    }
     delete[] memmap_ROM[slot];
     memmap_ROM[slot] = nullptr;
   }
@@ -2493,11 +2494,17 @@ bool cpc_stopped() {
 }
 
 bool cpc_machine_ready() {
-  // A machine exists once emulator_init() has built it (the flag) — or, in
-  // unit tests, once a bridge machine is up without init. During the boot
-  // window and mid-rebuild both are false and IPC commands are refused.
-  return g_machine_memory_ready.load(std::memory_order_acquire) ||
-         subcycle_bridge_active();
+  // The board is running. At boot that is after subcycle_bridge_start(), not
+  // when emulator_init() sets the memory flag: koncpc_main releases its init
+  // lease and then runs loadSlots() and the bridge start without one, so a
+  // reset let through on the flag alone would run beside them. A rebuild stops
+  // the bridge under its own lease; a unit test may run a bridge machine
+  // without init, which counts too.
+  return subcycle_bridge_active();
+}
+
+size_t cpc_host_ram_bytes() {
+  return g_host_ram_bytes.load(std::memory_order_acquire);
 }
 
 bool cpc_host_memory_ready() {

@@ -381,10 +381,7 @@ void process_pending_dialog() {
       // are lease-serialized against this, and load_expansion_rom_slot routes
       // the old image's free through cpc_defer_free (beads-nzhe r5).
       CpcPauseLease lease;
-      if (!lease.idle()) {
-        imgui_toast_error("Z80 thread busy - ROM not fitted, try again");
-        break;
-      }
+      if (!imgui_lease_ready(lease)) break;
       // CPC.rom_file is read when the machine is built, so load the slot now
       // too.
       if (rom_slot >= 0 && rom_slot < MAX_ROM_SLOTS) {
@@ -3951,7 +3948,7 @@ void imgui_render_options() {
               // board, defer the free (a lock-free IPC reader may still hold
               // the old pointer), repoint BASIC first (beads-nzhe r5).
               CpcPauseLease lease;
-              if (lease.idle()) {
+              if (imgui_lease_ready(lease)) {
                 if (GateArray.upper_ROM == static_cast<unsigned char>(i)) {
                   pbExpansionROM = pbROMhi;
                   if (!(GateArray.ROM_config & 0x08)) {
@@ -3963,9 +3960,6 @@ void imgui_render_options() {
                 memmap_ROM[i] = nullptr;
                 CPC.rom_file[i] = "";
                 lease.restore_run_state();
-              } else {
-                imgui_toast_error(
-                    "Z80 thread busy - ROM not removed, try again");
               }
             }
             if (ImGui::IsItemHovered()) {
