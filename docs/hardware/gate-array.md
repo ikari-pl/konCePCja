@@ -1209,16 +1209,19 @@ The full register map:
 
 | Range | Size | Function |
 |-------|------|----------|
-| &4000-&43FF | 1024 bytes | Sprite pixel data (16 sprites × 16×16 pixels × 4 bits) |
-| &4400-&4FFF | — | (unused, reads as &00) |
-| &6400-&6421 | 34 bytes | Sprite attributes (X, Y, magnification per sprite) |
-| &6422-&67FF | — | (unused) |
-| &6800-&6801 | 2 bytes | Programmable raster interrupt (PRI) scan line |
-| &6802-&6803 | 2 bytes | Split screen scan line + address |
+| &4000-&4FFF | 4096 bytes | Sprite pixel data (16 sprites × 16×16 pixels, one 4-bit pen a byte) |
+| &6000-&607F | 128 bytes | Sprite attributes (X, Y, magnification; 8 bytes a sprite) |
+| &6400-&643F | 64 bytes | Palette (32 entries × 2 bytes, 12-bit colour) |
+| &6800 | 1 byte | Programmable raster interrupt (PRI) scan line |
+| &6801 | 1 byte | Split screen scan line |
+| &6802-&6803 | 2 bytes | Split screen address |
 | &6804 | 1 byte | Soft scroll control (X/Y pixel offset) |
-| &6805-&680F | — | (reserved) |
-| &6C00-&6C0F | 16 bytes | DMA channel 0/1/2 address and prescaler |
-| &6C10-&6C1F | 16 bytes | DMA sound control |
+| &6805 | 1 byte | Interrupt vector (IM2) |
+| &6808-&680F | 8 bytes | Analogue joystick inputs |
+| &6C00-&6C0B | 12 bytes | DMA channel 0/1/2 address and prescaler |
+| &6C0F | 1 byte | DMA control and status (DCSR) |
+
+(The emulator's full map, with sources: `asic-device.md` §2.)
 
 ### Hardware sprites
 
@@ -1277,11 +1280,16 @@ The old Gate Array fires interrupts on a rigid 52-HSYNC grid. The Plus ASIC
 adds a **programmable raster interrupt** that fires at any specific scan line:
 
 ```
-  PRI register (&6800-&6801): 16-bit scan line number
+  PRI register (&6800): scan line number, counted from the top of the frame
 
-  When the CRTC's vertical counter reaches this value, an interrupt fires.
-  This is independent of (and in addition to) the regular 52-HSYNC interrupts.
+  0 = off: the regular 52-HSYNC interrupts run.
+  Otherwise the interrupt fires as HSYNC begins on that scan line, and it
+  replaces the 52-HSYNC interrupts while it is set.
 ```
+
+On a GX4000 the interrupt comes at the HSYNC, not at the start of the line:
+a palette write in the handler lands that much further along the line
+(`test/hw/carts/raster_phase`, photographed).
 
 This eliminates the need for busy-wait loops to time raster effects. A demo
 that needs a palette change at line 150 simply programs PRI = 150, and the
@@ -1682,33 +1690,25 @@ bank ownership.
 
 ### Interrupt generation implementation
 
-The interrupt counter logic lives in `crtc.cpp:673` (inside `match_hsw()`):
+The interrupt counter logic is `ga_raster_count()` in `src/hw/gate_array.cpp`,
+run at each HSYNC fall:
 
 ```c
-// At each HSYNC completion:
-GateArray.sl_count++;
-if (GateArray.sl_count == 52) {
-   if (CRTC.interrupt_sl == 0) {
-      z80.int_pending = 1;     // queue interrupt for Z80
-   }
-   GateArray.sl_count = 0;
+g->sl_count = (g->sl_count + 1) & 0x3F;
+if (g->sl_count == 52) {                 // ~300 Hz
+  if (ga_owns_int) g->irq_line = true;
+  g->sl_count = 0;
 }
-
-// VSYNC synchronisation:
-if (GateArray.hs_count) {       // counting down from VSYNC start?
-   GateArray.hs_count--;
-   if (!GateArray.hs_count) {   // reached zero?
-      if (GateArray.sl_count >= 32 && CRTC.interrupt_sl == 0) {
-         z80.int_pending = 1;   // fire early interrupt
-      }
-      GateArray.sl_count = 0;   // reset counter
-   }
+if (g->hs_count != 0 && --g->hs_count == 0) {  // 2 HSYNCs after VSYNC
+  if (g->sl_count >= 32 && ga_owns_int) g->irq_line = true;
+  g->sl_count = 0;
 }
 ```
 
-The `CRTC.interrupt_sl` field supports the Plus ASIC's programmable raster
-interrupt — when non-zero, the regular 52-HSYNC interrupt is suppressed
-in favour of the programmed scan line.
+`ga_owns_int` is false while the Plus ASIC's programmable raster interrupt is
+set (`asic_vid_pri_active()`): the counter keeps running, but the 52-HSYNC
+interrupt is suppressed in favour of the programmed scan line, which the ASIC
+raises at that line's HSYNC rise (`asic_irq()` in `src/hw/asic.cpp`).
 
 ### I/O dispatch
 

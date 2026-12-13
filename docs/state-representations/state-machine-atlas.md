@@ -376,7 +376,7 @@ stateDiagram-v2
     GA --> GA : sl_count == 52 → irq_line (or hs_count→0 && sl_count>=32)
     GA --> Z80 : cpu.irq → Z80 accepts at next M1 T1 (iff1 && !ei_delay)
     Z80 --> GA : IACK (m1 && iorq) → sl_count &= 0x1F, irq_line=false
-    CRTC --> ASIC : vid.hsync edge clocks the DMA sequencer
+    CRTC --> ASIC : vid.hsync rise clocks the DMA sequencer and the PRI compare
     ASIC --> Z80 : busrq → Z80 grants busak at t==0, DMA becomes bus master
     ASIC --> CRTC : split_line / split_addr → ma_row swap (attach ref)
     ASIC --> Z80 : PRI raster → cpu.irq (defers the GA's fixed counter, Plus)
