@@ -6,8 +6,10 @@
 #include "subcycle/psg_output.h"
 
 #include <gtest/gtest.h>
-#include <math.h>    // (with string.h: what ayumi.c includes, here outside
-#include <string.h>  // its namespace)
+// What ayumi.c includes, included here first so it lands outside the
+// namespace below.
+#include <math.h>
+#include <string.h>
 
 #include <algorithm>
 #include <cmath>
@@ -24,13 +26,14 @@ namespace ayumi_ref {
 
 namespace {
 
+using subcycle::kPsgChannelPeak;
 using subcycle::kPsgDac;
 using subcycle::kPsgFullScale;
 using subcycle::PsgOutput;
 
 constexpr long kPsgHz = 1000000;
 constexpr long kHostHz = 44100;
-constexpr double kGain = 8680.0 / kPsgFullScale;
+constexpr double kGain = kPsgChannelPeak / kPsgFullScale;
 constexpr int kSettle = 8820;  // the DC blocks of both need a moment
 
 // Channel A alone on both emulations, one second after settling; `each` may
@@ -72,7 +75,7 @@ struct Pair {
       phase += kHostHz;
       if (phase < kPsgHz) continue;
       phase -= kPsgHz;
-      return out.take(kGain) / 8680.0;
+      return out.take(kGain) / kPsgChannelPeak;
     }
   }
   double theirs() {
@@ -134,7 +137,8 @@ TEST(PsgOutput, NoiseIsAsLoudAsTheReference) {
     for (int v : {6, 10, 15}) {
       Pair p;
       p.setup(142, period, 0x37, v);
-      EXPECT_NEAR(db(measure(p)), 0, 1.0)  // (1: the same)
+      // 1 dB, not 0.3: noise is random, its loudness over a second varies.
+      EXPECT_NEAR(db(measure(p)), 0, 1.0)
           << "noise " << period << " volume " << v;
     }
 }

@@ -59,8 +59,9 @@ constexpr long kMasterPerFrame = 16000000L / 50;
 constexpr uint64_t kMaxFastChars = (kMasterPerFrame * 2) / 16;
 constexpr long kPsgHz = 1000000;
 constexpr long kAudioHz = 44100;
-// A channel at full volume -> int16, with headroom for two channels and a DAC.
-constexpr double kAudioGain = 8680.0 / static_cast<double>(kPsgFullScale);
+// PSG output units -> int16 (psg_output.h: kPsgChannelPeak).
+constexpr double kAudioGain =
+    kPsgChannelPeak / static_cast<double>(kPsgFullScale);
 
 // Optional host audio overlay (drive sounds): the machine feeds it the FDC's
 // mechanical events (motor/seek) so a host layer can react. It is events-only —
@@ -773,7 +774,7 @@ class Machine {
   int line_rate_ = 44100;
 
   std::vector<int16_t> audio_;
-  long au_phase_ = 0;  // 0..kPsgHz-1: through the output sample being built
+  long au_phase_ = 0;  // 0..kPsgHz-1: how far into the sample being built
   PsgOutput au_left_, au_right_;
   AudioOverlay* overlay_ = nullptr;
 

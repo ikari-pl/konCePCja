@@ -107,14 +107,16 @@ Clocked by `clk.psg` (1 MHz). Three dividers run off it:
 **Per-channel output**: a channel is audible when `(tone_out OR tone_disabled) AND
 (noise_out OR noise_disabled)` — i.e. mixer bit clear enables that source. The gated
 bit then selects amplitude: fixed 4-bit level (doubled to the 5-bit scale) or the live
-envelope level. Level → DAC output via the chip's
-measured volume curve (`kPsgDac`, 16 distinct steps of roughly 3 dB), in the bridge.
+envelope level. The machine turns the level into the DAC's output through the chip's
+measured volume curve (`kPsgDac`: 16 distinct levels, steps of 1.4 to 4.4 dB, about
+3 dB on average).
 
 **Output**: `psg_out()` returns the summed 3-channel level for the current tick.
 Board-specific stereo panning + the digiblaster/tape mix are *outside* the AY core
 (they belong to the audio bridge); this Device emits the mono AY level. Sample-rate
-resampling from 1 MHz to the host rate is the bridge's job (`src/subcycle/psg_output.h`:
-band-limited steps; checked against ayumi by `test/hw/psg_output_test.cpp`).
+resampling from 1 MHz to the host rate is the machine's output stage
+(`src/subcycle/psg_output.h`: band-limited steps; checked against ayumi by
+`test/hw/psg_output_test.cpp`).
 
 ---
 

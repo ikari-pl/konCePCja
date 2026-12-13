@@ -2,10 +2,10 @@
  * chip's volume curve, the resampling from 1 MHz, the DC block.
  *
  * The curve is the AY-3-8910's as measured (the same table as ayumi's, MIT,
- * vendor/ayumi): each volume step is roughly 3 dB, so a 4-bit sample replayed
- * through the volume register is only right through it.
+ * vendor/ayumi): about 3 dB a volume step, not a straight line. A 4-bit sample
+ * replayed through a volume register sounds right only through this curve.
  *
- * The input is a staircase that can only change on a 1 us step. Every change
+ * The input is a staircase that can only change on a 1 µs step. Every change
  * is added to the output as a band-limited step placed at its exact time, so
  * nothing above the host rate's half folds back as hiss, and nothing is
  * rounded before the final conversion to 16 bits. */
@@ -23,6 +23,10 @@ namespace subcycle {
 // One channel at full volume = kPsgFullScale; a side of the stereo pair is the
 // sum of two channels.
 constexpr long kPsgFullScale = 65536;
+
+// A channel at full volume in the 16-bit output: room for a side's two
+// channels and a DAC (3 × 8680 = 26040) below 32767.
+constexpr double kPsgChannelPeak = 8680.0;
 
 // The PSG device's 0..31 level (volume v = 2v + 1, the envelope's own 32
 // steps) -> the DAC's output. The AY has 16 distinct levels: pairs are equal.
@@ -65,7 +69,7 @@ class PsgOutput {
 
  private:
   static constexpr size_t kTaps = 32;
-  static constexpr size_t kPhases = 128;   // a line between two rows
+  static constexpr size_t kPhases = 128;   // rows, a straight line between two
   static constexpr int kParts = 32;        // to integrate the kernel
   static constexpr double kCutoff = 0.42;  // of the host rate (18.5 kHz)
   static constexpr double kDcPole = 0.9975;
@@ -101,7 +105,7 @@ class PsgOutput {
     return k;
   }
 
-  std::array<double, kTaps> pending_{};  // the steps' still to come
+  std::array<double, kTaps> pending_{};  // the steps still to come
   size_t head_ = 0;
   long level_ = 0;
   double sum_ = 0;
