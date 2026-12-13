@@ -66,13 +66,13 @@ written by people and is kept when the guides are regenerated.
 - **Gate Array** — Palette, screen mode, ROM banking, interrupt generation
 - **CRTC** — Types 0-3 (HD6845S, UM6845R, MC6845, AMS40489)
 - **PPI 8255** — Keyboard matrix, PSG control, tape motor
-- **PSG AY-3-8912** — 3-channel sound + envelope generator
+- **PSG AY-3-8912** — 3-channel sound + envelope generator. Output stage (`src/subcycle/psg_output.h`): the AY's measured volume curve (`kPsgDac`), A left, C right, B both, resampled from 1 MHz to 44.1 kHz with band-limited steps
 - **FDC uPD765A** — Floppy disk controller with standard/extended DSK support
 - **ASIC (6128+)** — Plus-specific features: DMA, programmable raster, sprites
 
 ### Peripheral Expansions
-- **Digiblaster** — Printer port 8-bit DAC. Uses `CPC.printer_port` value and a 256-level lookup table (`Level_PP[]`) mixed into the PSG audio output
-- **AmDrum (Cheetah)** — 8-bit DAC on port `&FFxx` (the "uncontested" I/O space where all upper address bits are high). Same mixing pattern as Digiblaster via `Level_AmDrum[]`
+- **Digiblaster** — Printer port 8-bit DAC, linear. `subcycle::Machine` reads the printer latch (`printer_peek`) at each 1 MHz PSG step and adds `(latch − 128) × kPsgFullScale / 128` (one PSG channel's full swing) to the LEFT channel (`docs/hardware/printer-device.md` §3)
+- **AmDrum (Cheetah)** — 8-bit DAC on port `&FFxx` (the "uncontested" I/O space where all upper address bits are high). Same linear mix as the Digiblaster, LEFT channel (`docs/hardware/amdrum-device.md`)
 - **Dobbertin SmartWatch** — Dallas DS1216 phantom RTC in upper ROM socket. Intercepts ROM reads using a 64-bit recognition pattern sent via address lines A0 (data) and A2 (mode). Returns BCD-encoded host system time via data bit D0
 - **AMX Mouse** — Joystick port mouse on keyboard matrix row 9. Direction bits pulse LOW for one "mickey" per deselect/reselect cycle of row 9. Uses monostable reset tracking
 - **Symbiface II** — Multi-function expansion board:
@@ -80,7 +80,7 @@ written by people and is kept when the guides are regenerated.
   - **RTC (DS12887)** at `&FD14`/`&FD15` — 14 time registers (BCD from host clock) + 50 bytes CMOS NVRAM
   - **PS/2 Mouse** at `&FD10`/`&FD18` — Multiplexed FIFO protocol: status byte with 2-bit mode (X/Y offset, buttons) + 6-bit payload
 - **M4 Board** — Virtual filesystem expansion via command/response protocol. OUTs to `&FE00` accumulate command bytes, OUT to `&FC00` triggers execution. Response written to ROM overlay at `&E800`. Backs virtual SD card with a host directory (path traversal protected). Includes embedded HTTP server on port 8080 for web-based file management, compatible with `cpcxfer` and the M4 Board Android app
-- **Drive/Tape Sounds** — Procedurally generated audio effects for FDC motor hum, head seek clicks, and tape loading hiss, mixed into the PSG audio output
+- **Drive/Tape Sounds** — Procedurally generated audio effects for FDC motor hum, head seek clicks, and tape loading hiss. They play on their own SDL audio stream; the machine only hands the host the FDC's motor and seek events and never sums them into the emulated PSG output
 - **Multiface II** — ROM-based debugging interface (original Caprice32 implementation)
 - **Amstrad Magnum Phaser** — Light gun via CRTC register intercept
 
@@ -707,7 +707,7 @@ vsync=1           # 1=VSYNC (default, required on VRR displays). 0=MAILBOX/IMMED
 
 [sound]
 enabled=1         # INI keys are enabled/playback_rate/bits/stereo/volume (not snd_*).
-playback_rate=2   # 0=11025, 1=22050, 2=44100, 3=48000, 4=96000
+playback_rate=2   # fixed at 2 (44100): cpc_force_board_audio_format() resets any other value
 volume=80         # 0-100
 
 [input]
