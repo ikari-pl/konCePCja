@@ -2,13 +2,13 @@
 ; Ten bands, 20 lines each; in each, every 3rd line interrupts and pen 0 turns
 ; red / blue in turn.  The handler is a raster-colour screen's: own stack, RMR2, a jump into
 ; NOPs, LD (0x6400),HL.  US = the end of that write, us into the handler.  The ruler: a grey tick a character (1 us), a wide one each 10.
-;   band 1-4  US 80: the write falls INSIDE the next line, so the colour's edge
-;             shows its place.  The program under it: 1 HALT, 2 NOPs, 3 EX (SP),HL
-;             (6 us, the longest wait), 4 PUSHes (the filler)
-;   band 5    US 46 under HALT
-;   band 6-9  US 43, 46, 47, 55 under PUSHes
-;   band 10   US 64 under PUSHes
-; (bands numbered from 1, as in README.md)
+;   band 0-3  US 80: the write falls INSIDE the next line, so the colour's edge
+;             shows its place.  The program under it: 0 HALT, 1 NOPs, 2 EX (SP),HL
+;             (6 us, the longest wait), 3 PUSHes (the filler)
+;   band 4    US 46 under HALT
+;   band 5-8  US 43, 46, 47, 55 under PUSHes
+;   band 9    US 64 under PUSHes
+; (numbered as the BAND macro's argument; README.md's table counts from 1)
 PAL     equ 0x6400
 PRI     equ 0x6800
 ISTACK  equ 0xBF00
