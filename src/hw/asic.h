@@ -86,6 +86,9 @@ void asic_vid_split(const Device* dev, uint8_t* line, uint16_t* addr);
  * set). The Gate Array reads this to defer its fixed 52-line interrupt to the
  * ASIC's programmable one (asic-device.md §5). */
 int asic_vid_pri_active(const Device* dev);
+/* The programmable raster interrupt's line (&6800), 0 when it is off or the
+ * ASIC is unplugged. */
+uint8_t asic_vid_pri_line(const Device* dev);
 
 /* Soft scroll (&6804): horizontal fine-scroll delay (0-15 pixels) and vertical
  * fine-scroll offset (0-7 scanlines). The CRTC applies vscroll to the fetch

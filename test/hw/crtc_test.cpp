@@ -300,8 +300,8 @@ TEST(Crtc, IrqHorizonNeverSkipsAnIntPathEvent) {
   EXPECT_EQ(polls, events);  // every event char was a scheduler stop
 }
 
-// With the Plus raster interrupt active the HSYNC rise, where it fires, is a
-// stop point too.
+// The HSYNC rise of the Plus raster interrupt's line, where it fires, is a
+// stop point too; the rise of any other line is not.
 TEST(Crtc, IrqHorizonStopsAtTheHsyncRiseForThePlusRasterInterrupt) {
   CrtcRig rig;
   make_crtc(rig);
@@ -310,10 +310,15 @@ TEST(Crtc, IrqHorizonStopsAtTheHsyncRiseForThePlusRasterInterrupt) {
   asic_set_plugged(&asic, 1);
   crtc_attach_asic(&rig.dev, &asic);
 
+  // To the start of frame scanline 1 (pri_line 0 is "off").
+  CrtcCharView line0[64];
+  crtc_advance_view(&rig.dev, 64, line0);
   CrtcRegs cr{};
   crtc_peek(&rig.dev, &cr);
   ASSERT_EQ(cr.hcc, 0);
+  ASSERT_EQ(cr.scanline, 1);
   const uint32_t without = crtc_irq_horizon_chars(&rig.dev);
+  EXPECT_GT(without, 47u);
 
   const uint8_t knock[17] = {0xFF, 0x00, 0xFF, 0x77, 0xB3, 0x51,
                              0xA8, 0xD4, 0x62, 0x39, 0x9C, 0x46,
@@ -321,13 +326,16 @@ TEST(Crtc, IrqHorizonStopsAtTheHsyncRiseForThePlusRasterInterrupt) {
   for (uint8_t const k : knock) asic_fast_io_write(&asic, 0xBC00, k, -1);
   asic_fast_io_write(&asic, 0x7F00, 0xB8, -1);  // the register page in
   ASSERT_EQ(asic_fast_mem_write(&asic, 0x6800, 100, -1), 1);
+  EXPECT_EQ(crtc_irq_horizon_chars(&rig.dev), without)
+      << "another line's rise is no stop";
+  ASSERT_EQ(asic_fast_mem_write(&asic, 0x6800, 1, -1), 1);
   EXPECT_EQ(crtc_irq_horizon_chars(&rig.dev), 47u);
-  EXPECT_GT(without, 47u);
 
   CrtcCharView views[47];
   crtc_advance_view(&rig.dev, 47, views);
   EXPECT_EQ(views[45].edges, 0);
   EXPECT_NE(views[46].edges & (1u << CRTC_EDGE_HSYNC_RISE), 0);
+  EXPECT_EQ(views[46].frame_line, 1);
 }
 
 // F8 R14 differential oracle: crtc_advance_view's closed-form span fill must

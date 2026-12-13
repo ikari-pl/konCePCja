@@ -77,8 +77,8 @@ struct asic_state {
   uint8_t dma_lo = 0;     // latched low byte of the current instruction
   uint8_t dma_psg_r = 0;  // pending PSG register (LOAD)
   uint8_t dma_psg_v = 0;  // pending PSG value (LOAD)
-  // HSYNC level last cycle: the rise edge for the raster interrupt (asic_irq)
-  // and the DMA sequencer. dma_service writes it, after asic_irq has read it.
+  // HSYNC level last cycle: asic_tick finds the rise the raster interrupt and
+  // the DMA sequencer both take.
   bool hsync_prev = false;
   uint8_t dma_prev_hsw = 0;
   bool dma_fired_this_line = false;
@@ -486,10 +486,7 @@ bool dma_seek(asic_state* a) {
 // ASIC is bus-mastering (BUSAK granted, CPU tristated) — the caller then skips
 // the register-page overlay, since the bus activity it would see is the ASIC's
 // own.
-bool dma_service(asic_state* a, const Bus* in, Bus* out) {
-  const bool hsync = in->vid.hsync;
-  const bool hsync_rise = hsync && !a->hsync_prev;
-  a->hsync_prev = hsync;
+bool dma_service(asic_state* a, const Bus* in, Bus* out, bool hsync_rise) {
   if (hsync_rise) a->dma_fired_this_line = false;
   // Track hsw continuously (also while bus-mastering): the CRTC freezes the
   // counter at its final value when HSYNC ends — an HSYNC width of 3 parks
@@ -609,9 +606,8 @@ void asic_pri_hsync(asic_state* a, uint16_t line) {
 // interrupt-acknowledge cycle (m1+iorq) the ASIC drives the IM2 vector on the
 // data bus and clears its sources. Runs every cycle, independent of the
 // register-page lock and the DMA.
-void asic_irq(asic_state* a, const Bus* in, Bus* out) {
-  // hsync_prev is still the previous cycle's level (dma_service updates it).
-  if (in->vid.hsync && !a->hsync_prev) asic_pri_hsync(a, in->vid.frame_line);
+void asic_irq(asic_state* a, const Bus* in, Bus* out, bool hsync_rise) {
+  if (hsync_rise) asic_pri_hsync(a, in->vid.frame_line);
 
   bool dma_int = false;
   for (unsigned char const c : a->dma_int)
@@ -672,13 +668,17 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
       (in->cpu.data & 0x20))
     a->page_on = (((in->cpu.data >> 3) & 3) == 3) ? 1 : 0;
 
+  // The HSYNC rise: the raster interrupt's moment and a DMA burst's.
+  const bool hsync_rise = in->vid.hsync && !a->hsync_prev;
+  a->hsync_prev = in->vid.hsync;
+
   // Raster/DMA interrupts + the IM2 vector — independent of the lock and the
   // DMA burst (an ack can land any cycle; the two use disjoint bus lines).
-  asic_irq(a, in, out);
+  asic_irq(a, in, out, hsync_rise);
 
   // The DMA sound engine runs whether or not the page is locked. While it holds
   // the bus (BUSAK granted), the ASIC is the master and the overlay is skipped.
-  if (dma_service(a, in, out)) return;
+  if (dma_service(a, in, out, hsync_rise)) return;
 
   // The register page is invisible unless it is both unlocked AND paged in by
   // RMR2 (page_on). Either condition off → RAM/low-ROM shows through at &4000.
@@ -984,6 +984,11 @@ void asic_vid_split(const Device* dev, uint8_t* line, uint16_t* addr) {
 int asic_vid_pri_active(const Device* dev) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   return a->plugged && a->pri_line != 0;
+}
+
+uint8_t asic_vid_pri_line(const Device* dev) {
+  const asic_state* a = static_cast<const asic_state*>(dev->self);
+  return a->plugged ? a->pri_line : 0;
 }
 
 void asic_vid_scroll(const Device* dev, uint8_t* hscroll, uint8_t* vscroll) {
