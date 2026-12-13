@@ -8,8 +8,23 @@ Connect with `nc`: `echo "ping" | nc -w 1 localhost 6543`
 
 A connection stays open for as many lines as the client sends, until it sends
 `disconnect`, closes, or is silent for 60 s. A last command without a newline
-runs when the client closes its side. One connection is served at a time: a
+runs when the client closes its side. A line longer than 4 MiB is refused
+once with `ERR 400 line-too-long`, and the rest of it, up to its newline, is
+dropped rather than run as a command. One connection is served at a time: a
 second client waits until the first is done, then is served.
+
+The server starts listening before the machine is built (`emulator_init()` runs
+afterwards), so there is a short startup window in which machine state does not
+exist yet (beads-nzhe: commands touching it used to SIGSEGV on the null machine).
+Now `reset` waits up to 1 s for the machine to be built (a reset sent the
+moment the port opens usually needs only milliseconds of that) and is refused
+with `ERR 409 machine-not-ready` if it still is not; `gfx view|paint` (the arms
+reading raw host RAM) are refused with `ERR 409 machine-not-ready` at once; memory reads return open bus (`FF`) and memory
+writes are dropped; `load` of a `.bin` is refused with `ERR 500 load-bin`.
+Machine-free commands (`ping`, `quit`, …) answer as always. `mem read` caps
+`len` at 4 MiB and `mem fill`/`mem compare` at 64K (`ERR 400 len …`), since
+addresses wrap at 64K and an unbounded len only meant an unbounded reply
+blocking the single-threaded server.
 
 A second, binary protocol for out-of-process frontends (several clients,
 pushed events, bulk memory) is specified in
@@ -56,7 +71,9 @@ Slice it out of the log between `--- # koncepcja` and `...`. Version 4 added `co
 
 Commands that change machine state — `reset`, `load` of a snapshot or a
 `.bin`, `snapshot save|load`, the `disk` family, `profile load`,
-`config apply`, `session play` and `step` — first pause the CPC and wait for
+`config apply`, `session play`, `step`, and the `rom` family
+(`list`|`load`|`unload`|`info`, which read or change the live ROM table) —
+first pause the CPC and wait for
 the Z80 thread to leave the frame it is in. That wait is bounded (5 s; `step`
 uses its own 1 s). If the thread is stuck, the command answers
 `ERR 409 z80-not-idle`, changes nothing, and leaves the machine running or
@@ -290,7 +307,7 @@ entry added and delete a watchpoint by its row. So in a frontend:
 | `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are written back to its own file, as an eject writes them (a disc loaded from an archive goes to a DSK beside it) |
 | `pause` | Pause emulation |
 | `run` | Resume emulation. `ERR 409 pause-lease-held` if a pause lease still owns the machine |
-| `reset` | Hard reset the CPC |
+| `reset` | Hard reset the CPC (see the startup-window note above: before the machine is built it waits up to 1 s for it, then answers `ERR 409 machine-not-ready`) |
 
 ## Run tier
 
@@ -327,7 +344,7 @@ entry added and delete a watchpoint by its row. So in a frontend:
 
 | Command | Response |
 |---------|----------|
-| `mem read <addr> <len> [--view=read\|ram] [--bank=N] [ascii]` | `OK <hex> [\|ascii\|]` — reads through Z80 banking |
+| `mem read <addr> <len> [--view=read\|ram] [--bank=N] [ascii]` | `OK <hex> [\|ascii\|]` — reads through Z80 banking; `len` is capped at 4 MiB (`ERR 400 len exceeds 4M`); `--bank=N` reads one physical 16K page, clamped to the configured RAM size |
 | `mem write <addr> <hex>` | `OK` — writes the **banked RAM byte, never a paged-in ROM** (a real `mreq` write). This is NOT symmetric with `mem read`/`disasm`, which show the ROM overlay: writing under a mapped ROM (`0000-3FFF`, or `C000-FFFF` with upper ROM paged in) returns `OK` and changes nothing the CPU will execute. Verify with `disasm` at the same address. |
 | `mem cpu-read <addr> <len>` | Read through the CPU-visible memory path |
 | `mem cpu-write <addr> <hex>` | Write through the CPU-visible memory path |
@@ -534,7 +551,7 @@ echo "stack 8" | nc -w 1 localhost 6543
 
 | Command | Response |
 |---------|----------|
-| `disasm <addr> <count> [--symbols]` | `OK\n<line1>\n<line2>\n...` — disassemble N instructions. With `--symbols`, show labels and replace hex targets with symbol names. |
+| `disasm <addr> <count> [--symbols]` | `OK\n<line1>\n<line2>\n...` — disassemble N instructions (`count` capped at 64K, else `ERR 400 count exceeds 64K`). With `--symbols`, show labels and replace hex targets with symbol names. |
 | `disasm follow <addr>` | Recursive disassembly following jumps and calls from entry point. Includes symbol labels. |
 | `disasm refs <addr>` | Cross-reference search: find all CALL/JP/JR instructions targeting addr. Max 100 results. |
 
@@ -1059,9 +1076,9 @@ Load and unload ROM images in 32 expansion ROM slots.
 | Command | Description |
 |---------|-------------|
 | `rom list` | List all 32 slots with loaded ROM paths |
-| `rom load <slot> <path>` | Load ROM file into slot (0-31). Validates ROM header. |
-| `rom unload <slot>` | Unload ROM from slot (2-31; system ROMs 0-1 cannot be unloaded) |
-| `rom info <slot>` | `OK slot=N loaded=true\|false size=16384 crc=XXXXXXXX path=...` |
+| `rom load <slot> <path>` | Load ROM file into slot (0-31). Validates ROM header. Pauses the machine first (`ERR 409 z80-not-idle` if the Z80 thread is stuck); the file is read before the pause, the ROM table mutation under it. |
+| `rom unload <slot>` | Unload ROM from slot (2-31; system ROMs 0-1 cannot be unloaded). Same pause-lease contract as `rom load`. |
+| `rom info <slot>` | `OK slot=N loaded=true\|false size=16384 crc=XXXXXXXX path=...` Same pause-lease contract as `rom load`. |
 
 ```bash
 echo "rom list" | nc -w 1 localhost 6543
@@ -1112,7 +1129,7 @@ Decode and manipulate CPC pixel data at arbitrary memory addresses.
 
 | Command | Description |
 |---------|-------------|
-| `gfx view <addr> <w_bytes> <h> <mode> [path]` | Decode pixels. If path given, export as BMP. Returns dimensions. |
+| `gfx view <addr> <w_bytes> <h> <mode> [path]` | Decode pixels under a pause lease. If path given, export as BMP (path traversal-checked, `ERR 403`). Returns dimensions. |
 | `gfx decode <byte_hex> <mode>` | Decode a single byte to palette indices |
 | `gfx paint <addr> <w> <h> <mode> <x> <y> <color>` | Set pixel colour at (x,y) in the decoded region |
 | `gfx palette` | Show current 16-colour palette as RGBA hex |

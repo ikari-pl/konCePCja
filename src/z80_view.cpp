@@ -760,11 +760,22 @@ Z80StepOutResult step_out_until(std::chrono::steady_clock::time_point deadline,
 // that plant bytes in membank_read/pbRAM keep working.
 
 extern byte* pbRAM;
+extern byte *membank_read[4], *membank_write[4];
+extern t_CPC CPC;
 
 byte z80_read_mem(word addr) {
   if (subcycle::Machine const* m = subcycle_bridge_machine())
     return m->peek_mem(addr);
-  return g_memory_bus.read_raw(addr);
+  // No machine yet (unit tests, or the app's pre-init window where the IPC
+  // server already listens): a null bank must read as open bus, not crash
+  // (beads-nzhe). Unit-test fixtures plant their banks and keep working.
+  // Load the bank pointer once and index the local: re-reading the table
+  // mid-access (as g_memory_bus.read_raw does) could observe a different
+  // value between the null check and the dereference while a rebuild frees
+  // the banks (beads-nzhe review round 3).
+  byte const* const bank = membank_read[addr >> 14];
+  if (bank == nullptr) return 0xFF;
+  return bank[addr & 0x3fff];
 }
 
 void z80_write_mem(word addr, byte val) {
@@ -772,7 +783,12 @@ void z80_write_mem(word addr, byte val) {
     m->poke_mem(addr, val);
     return;
   }
-  g_memory_bus.write_raw(addr, val);
+  // clang-tidy FP: the pointee must stay mutable, this path writes through
+  // the bank.
+  // NOLINTNEXTLINE(misc-const-correctness)
+  byte* const bank = membank_write[addr >> 14];
+  if (bank == nullptr) return;  // pre-init: nowhere to land (beads-nzhe)
+  bank[addr & 0x3fff] = val;
 }
 
 byte z80_cpu_read_mem(word addr) { return z80_read_mem(addr); }
@@ -788,16 +804,25 @@ byte z80_read_mem_via_write_bank(word addr) {
   // read_raw_via_write_bank for the banked 0x4000-0x7FFF window.
   if (subcycle::Machine const* m = subcycle_bridge_machine())
     return mem_peek_ram(m->mem(), addr);
-  return g_memory_bus.read_raw_via_write_bank(addr);
+  byte const* const bank = membank_write[addr >> 14];
+  if (bank == nullptr) return 0xFF;  // pre-init (beads-nzhe)
+  return bank[addr & 0x3fff];
 }
 
 byte z80_read_mem_raw_bank(word addr, int bank) {
   // One physical 16K page (base 64K then expansion), independent of banking.
-  if (subcycle::Machine const* m = subcycle_bridge_machine()) {
-    const size_t phys = (static_cast<size_t>(bank) * 16384) + (addr % 16384);
-    if (phys < m->ram_size()) return m->ram_read(phys);
-  }
-  return pbRAM != nullptr ? pbRAM[(bank * 16384) + (addr % 16384)] : 0xFF;
+  const size_t phys = (static_cast<size_t>(bank) * 16384) + (addr % 16384);
+  if (subcycle::Machine const* m = subcycle_bridge_machine())
+    return phys < m->ram_size() ? m->ram_read(phys) : 0xFF;
+  // Host fallback: an unvalidated --bank=N must not read past pbRAM. Bound it
+  // by what was allocated, not CPC.ram_size (`config set ram_size` stages a
+  // bigger size before any rebuild). The size is loaded before the pointer
+  // (published first, cleared last), and pbRAM once into a local, so a
+  // rebuild in between can only shrink the bound, never outgrow the buffer.
+  const size_t ram_bytes = cpc_host_ram_bytes();
+  byte const* const ram = pbRAM;
+  if (ram == nullptr) return 0xFF;
+  return phys < ram_bytes ? ram[phys] : 0xFF;
 }
 
 // The Multiface II STOP button (the hw/mf2 Device rides the bridge).

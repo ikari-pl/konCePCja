@@ -60,6 +60,8 @@ extern t_CRTC CRTC;
 extern HostSurface* back_surface;
 extern byte* membank_read[4];
 extern byte* membank_write[4];
+extern byte* pbRAM;
+extern std::atomic<size_t> g_host_ram_bytes;
 extern video_plugin* vid_plugin;
 extern SDL_Window* mainSDLWindow;
 
@@ -715,8 +717,134 @@ TEST_F(IpcServerTest, AReplyLargerThanTheSocketBuffersArrivesWhole) {
       << "the connection must still be usable after a large reply";
 }
 
+TEST_F(IpcServerTest, AnOverlongLineIsRefusedOnceAndItsTailIsNotRun) {
+  IpcTestClient client(server.port());
+  ASSERT_TRUE(client.connected());
+  // Past the 4 MiB line cap with no newline: refused once. What follows, up
+  // to the newline, is still that line and must not run as a command ("ping"
+  // here would answer OK pong).
+  ASSERT_TRUE(client.send(std::string((4 * 1024 * 1024) + 16, 'x')));
+  ASSERT_TRUE(client.send("ping\n"));
+  EXPECT_EQ("ERR 400 line-too-long\n", client.read_lines(1, 10000));
+  ASSERT_TRUE(client.send("version\n"));
+  std::string const next = client.read_lines(1, 5000);
+  EXPECT_EQ(0u, next.rfind("OK koncepcja-", 0))
+      << "the tail of the refused line was run: " << next;
+}
+
 // Not the fixture: these start and stop servers of their own, while the
 // fixture's server is down.
+TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
+  // beads-nzhe: the IPC server binds before emulator_init() builds the
+  // machine. With no machine up, machine-touching commands must fail closed
+  // instead of dereferencing null pbRAM/membank_* (the 2026-12-11 SIGSEGVs).
+  // The fixture plants non-null bank tables, so null them to reproduce the
+  // real pre-init state, and give ram_size a value so `load .bin` walks past
+  // its offset check into the null-pbRAM branch; restore both after.
+  byte* saved_read[4];
+  byte* saved_write[4];
+  for (int i = 0; i < 4; i++) {
+    saved_read[i] = membank_read[i];
+    saved_write[i] = membank_write[i];
+    membank_read[i] = nullptr;
+    membank_write[i] = nullptr;
+  }
+  int const saved_ram_size = CPC.ram_size;
+  CPC.ram_size = 128;
+  struct Restore {
+    ~Restore() {
+      for (int i = 0; i < 4; i++) {
+        membank_read[i] = saved_read[i];
+        membank_write[i] = saved_write[i];
+      }
+      CPC.ram_size = saved_ram_size;
+    }
+    byte** saved_read;
+    byte** saved_write;
+    int saved_ram_size;
+  } restore{&saved_read[0], &saved_write[0], saved_ram_size};
+  // reset first waits up to 1 s for the boot to build the machine, then
+  // refuses; gfx is refused outright:
+  auto const reset_sent = std::chrono::steady_clock::now();
+  std::string const reset_resp = send_command("reset");
+  auto const reset_waited =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - reset_sent);
+  EXPECT_TRUE(reset_resp.rfind("ERR 409 machine-not-ready", 0) == 0)
+      << reset_resp;
+  EXPECT_GE(reset_waited.count(), 900) << "reset must wait for the boot";
+  EXPECT_LT(reset_waited.count(), 4000) << "reset must give up after ~1 s";
+  std::string const gfx_resp = send_command("gfx view");
+  EXPECT_TRUE(gfx_resp.rfind("ERR 409 machine-not-ready", 0) == 0) << gfx_resp;
+  // An export path is checked before anything else, machine or not:
+  std::string const gfx_escape = send_command("gfx view 0 1 1 0 ../x.bmp");
+  EXPECT_TRUE(gfx_escape.rfind("ERR 403 path-traversal-blocked", 0) == 0)
+      << gfx_escape;
+  // Memory access through null bank tables reads as open bus and drops
+  // writes - no crash. Assert the open-bus bytes, not just OK, and cover
+  // the raw-bank path (--bank=7 clamps to ram_size, pbRAM is null here):
+  std::string const mem_resp = send_command("mem read 0 8");
+  EXPECT_TRUE(mem_resp.find("FFFFFFFFFFFFFFFF") != std::string::npos)
+      << mem_resp;
+  EXPECT_OK(send_command("mem write 0 00"));
+  std::string const bank_resp = send_command("mem read 0 4 --bank=7");
+  EXPECT_TRUE(bank_resp.find("FFFFFFFF") != std::string::npos) << bank_resp;
+  // The --bank clamp with a NON-null pbRAM, bounded by what was allocated:
+  // bank 7 (phys 0x1C000) is inside a 128K buffer and reads it; bank 8
+  // (0x20000) is past it and clamps to FF. A staged `config set ram_size`
+  // larger than the buffer must not widen the bound (it only changes
+  // CPC.ram_size until a rebuild).
+  {
+    static byte fake_ram[128 * 1024];
+    struct RamRestore {
+      byte* ram = pbRAM;
+      size_t bytes = g_host_ram_bytes.load();
+      unsigned int ram_size = CPC.ram_size;
+      ~RamRestore() {
+        pbRAM = ram;
+        g_host_ram_bytes.store(bytes);
+        CPC.ram_size = ram_size;
+      }
+    } const ram_restore;
+    g_host_ram_bytes.store(sizeof(fake_ram));
+    pbRAM = fake_ram;
+    std::string const in_bank = send_command("mem read 0 4 --bank=7");
+    EXPECT_TRUE(in_bank.find("00000000") != std::string::npos) << in_bank;
+    std::string const out_bank = send_command("mem read 0 4 --bank=8");
+    EXPECT_TRUE(out_bank.find("FFFFFFFF") != std::string::npos) << out_bank;
+    CPC.ram_size = 4160;  // staged, not allocated
+    std::string const staged = send_command("mem read 0 4 --bank=200");
+    EXPECT_TRUE(staged.find("FFFFFFFF") != std::string::npos) << staged;
+  }
+  // Absurd lengths are refused, not streamed (0x400000 is the cap):
+  std::string const big = send_command("mem read 0 0x400001");
+  EXPECT_TRUE(big.rfind("ERR 400", 0) == 0) << big;
+  std::string const big_disasm = send_command("disasm 0 0x10001");
+  EXPECT_TRUE(big_disasm.rfind("ERR 400", 0) == 0) << big_disasm;
+  std::string const big_fill = send_command("mem fill 0 0x10001 00");
+  EXPECT_TRUE(big_fill.rfind("ERR 400", 0) == 0) << big_fill;
+  std::string const big_compare = send_command("mem compare 0 0 0x10001");
+  EXPECT_TRUE(big_compare.rfind("ERR 400", 0) == 0) << big_compare;
+  // A readable .bin is refused (no pbRAM to memcpy into) rather than crashing:
+  auto const dir =
+      std::filesystem::temp_directory_path() / "koncepcja-ipc-preinit";
+  std::filesystem::create_directories(dir);
+  auto const bin = dir / "x.bin";
+  {
+    FILE* f = fopen(bin.string().c_str(), "wb");
+    ASSERT_NE(nullptr, f);
+    ASSERT_EQ(4, fwrite("\xC3\x00\x40\x00", 1, 4, f));
+    ASSERT_EQ(0, fclose(f));
+  }
+  std::string const load_resp = send_command("load " + bin.string());
+  EXPECT_TRUE(load_resp.rfind("ERR 500 load-bin", 0) == 0) << load_resp;
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  // Machine-free commands answer as always:
+  EXPECT_OK(send_command("ping"));
+  EXPECT_OK(send_command("version"));
+}
+
 class IpcServerLifecycle : public testing::Test {
  protected:
   void SetUp() override { ASSERT_TRUE(net::startup()); }
@@ -1415,6 +1543,9 @@ TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
       "profile load no-such-profile",
       "step",
       "cart status",
+      "rom list",
+      "rom info 7",
+      "rom unload 7",
   };
   unsigned int const saved_ram_size = CPC.ram_size;
   CPC.ram_size = 128;  // so `load x.bin` gets as far as the lease

@@ -375,7 +375,13 @@ void process_pending_dialog() {
       }
       CPC.current_cart_path = dir;
       break;
-    case FileDialogAction::LoadROM:
+    case FileDialogAction::LoadROM: {
+      // Mutates memmap_ROM/rom_file like the IPC `rom load` handler, so hold
+      // the same pause lease: the IPC thread's rom handlers and the rebuild
+      // are lease-serialized against this, and load_expansion_rom_slot routes
+      // the old image's free through cpc_defer_free (beads-nzhe r5).
+      CpcPauseLease lease;
+      if (!imgui_lease_ready(lease)) break;
       // CPC.rom_file is read when the machine is built, so load the slot now
       // too.
       if (rom_slot >= 0 && rom_slot < MAX_ROM_SLOTS) {
@@ -390,7 +396,9 @@ void process_pending_dialog() {
                               ": " + fname);
         }
       }
+      lease.restore_run_state();
       break;
+    }
     case FileDialogAction::SelectM4SDFolder:
       g_m4board.sd_root_path = path;
       // Fitting a new SD folder rebuilds the whole machine. This route had no
@@ -3936,18 +3944,22 @@ void imgui_render_options() {
             ImGui::TextDisabled("system");
           } else if (loaded) {
             if (ImGui::SmallButton("X")) {
-              // Unfit it in the CPC before freeing: the board holds this
-              // pointer until told otherwise.
-              subcycle_bridge_attach_rom_slot(i, nullptr);
-              delete[] memmap_ROM[i];
-              memmap_ROM[i] = nullptr;
-              CPC.rom_file[i] = "";
-              // If this was the active upper ROM, revert to BASIC ROM
-              if (GateArray.upper_ROM == static_cast<unsigned char>(i)) {
-                pbExpansionROM = pbROMhi;
-                if (!(GateArray.ROM_config & 0x08)) {
-                  memory_set_read_bank(3, pbExpansionROM);
+              // Same contract as the IPC `rom unload`: pause lease, unfit the
+              // board, defer the free (a lock-free IPC reader may still hold
+              // the old pointer), repoint BASIC first (beads-nzhe r5).
+              CpcPauseLease lease;
+              if (imgui_lease_ready(lease)) {
+                if (GateArray.upper_ROM == static_cast<unsigned char>(i)) {
+                  pbExpansionROM = pbROMhi;
+                  if (!(GateArray.ROM_config & 0x08)) {
+                    memory_set_read_bank(3, pbExpansionROM);
+                  }
                 }
+                subcycle_bridge_attach_rom_slot(i, nullptr);
+                cpc_defer_free(memmap_ROM[i]);
+                memmap_ROM[i] = nullptr;
+                CPC.rom_file[i] = "";
+                lease.restore_run_state();
               }
             }
             if (ImGui::IsItemHovered()) {

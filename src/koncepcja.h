@@ -948,6 +948,29 @@ void emulator_reset(const CpcRunCause& cause = {});
 // time to pass (a frame step) must not take that for the machine having been
 // stopped under it, and asks this instead of reading CPC.paused.
 bool cpc_stopped();
+// True when the board is running: after subcycle_bridge_start() at boot (not
+// merely once emulator_init() has allocated memory: the slots are loaded and
+// the board started after init, outside its lease), or in unit tests when a
+// bridge machine is up without init. The text IPC server listens before init,
+// so commands can arrive in the startup window; while this is false the
+// commands that would dereference null machine state are refused
+// with ERR 409 machine-not-ready (reset; gfx view/paint via
+// cpc_host_memory_ready() below), and the memory views fall back
+// to open-bus reads / dropped writes instead of touching null banks
+// (beads-nzhe). emulator_reset() itself fails closed on the init flag too.
+bool cpc_machine_ready();
+// The init flag alone: true only once emulator_init() has allocated the host
+// buffers (pbRAM/pbROM), even when a bridge machine is up (unit tests).
+// Commands reading raw host memory (gfx view/paint) gate on this.
+bool cpc_host_memory_ready();
+// Bytes allocated behind pbRAM (0 while it is null): the bound for any index
+// into the host RAM buffer. CPC.ram_size is only the staged setting. Lock-free
+// readers load this BEFORE pbRAM (it is published first and cleared last).
+size_t cpc_host_ram_bytes();
+// Queue a buffer for deferred release: freed at the next machine build (top of
+// release_previous_machine) or at shutdown, never at the replace site —
+// lock-free IPC readers may still hold the old pointer (beads-nzhe).
+void cpc_defer_free(byte* ptr);
 // Calls read() if the machine is stopped right now -- paused, no pause lease
 // held, the frame runner idle -- and keeps it stopped until read() returns: a
 // resume, a pause lease and the frame runner all wait for the pause mutex this

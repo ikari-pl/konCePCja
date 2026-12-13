@@ -300,8 +300,13 @@ class EmulatorRunner:
             time.sleep(0.05)
         return False
 
-    def start(self, *args, headless: bool = True, engine: Optional[int] = None) -> bool:
-        """Start emulator with given arguments."""
+    def start(self, *args, headless: bool = True, engine: Optional[int] = None,
+              wait_ready: bool = True) -> bool:
+        """Start emulator with given arguments.
+
+        wait_ready=False returns as soon as the IPC port is known, without
+        waiting for the core to run — for tests that exercise the startup window
+        itself (beads-nzhe)."""
         env = os.environ.copy()
         # A test must never raise a native modal: stop() terminates the
         # emulator, possibly with a disk the test itself dirtied, and the
@@ -387,7 +392,7 @@ class EmulatorRunner:
         # returns 503, input devices aren't constructed yet, and key/joy
         # injection can touch a null InputMapper. Block until the core is
         # running before handing the instance to a test.
-        if not self._await_ready():
+        if wait_ready and not self._await_ready():
             print("Failed to start emulator: core did not become ready "
                   "(Z80 PC never advanced)")
             self.stop()
@@ -6121,6 +6126,184 @@ def test_m4_cat_lists_the_sd_card():
         shutil.rmtree(sd, ignore_errors=True)
 
 
+
+def test_reset_during_boot_never_crashes():
+    """beads-nzhe: commands arriving before emulator_init() must not crash.
+
+    The IPC server binds before emulator_init() allocates pbRAM. A command
+    touching machine state in that window used to SIGSEGV (crash reports
+    2026-12-11: __bzero <- emulator_reset via 'reset'; mem read/write and
+    friends crashed the same way through null membank_*/pbRAM). This test
+    hammers 'reset' and 'mem read' blind from t=0 - so connections land in
+    the window - and requires the emulator to survive, answer ping, and
+    quit cleanly; refusals with ERR 409 machine-not-ready are counted and
+    reported. A reset in the window waits up to 1 s for the boot to build the
+    machine and then succeeds, so zero 409s is the expected result here - the
+    unit test PreInitCommandsNeverCrashOnANullMachine covers the refusal (and
+    the wait before it) deterministically.
+    Pre-fix the same hammer SIGSEGV'd roughly half of the launches.
+    """
+    print("Running boot-window crash test...")
+    total_409 = 0
+    skipped = 0
+    for attempt in range(3):
+        env = os.environ.copy()
+        env['KONCPC_NO_DIALOGS'] = '1'
+        env['KONCPC_TEST_WINDOW'] = '1'
+        env['SDL_VIDEODRIVER'] = 'dummy'
+        env['SDL_AUDIODRIVER'] = 'dummy'
+        exe = os.environ.get('KONCPC_EXE') or str(PROJECT_ROOT / 'koncepcja')
+        example = PROJECT_ROOT / 'koncepcja.cfg.example'
+        cfg = tempfile.NamedTemporaryFile(mode='w', suffix='.cfg', delete=False)
+        cfg.write(example.read_text())
+        cfg.close()
+        cmd = [exe, '-H', '-c', cfg.name]
+        if EmulatorRunner.test_engine is not None:
+            cmd += ['-O', f'system.engine={EmulatorRunner.test_engine}']
+        # The hammer below fires at 6543 blind from t=0. If some other
+        # process (a developer's koncepcja) already holds 6543, this instance
+        # probes to 6544+ and the hammer would reset the FOREIGN listener —
+        # skip the attempt instead.
+        try:
+            probe = socket.create_connection(('127.0.0.1', 6543), timeout=0.2)
+            probe.close()
+            print(f"  attempt {attempt}: port 6543 already held by another "
+                  f"process; skipping (hammer must not touch a foreign listener)")
+            os.unlink(cfg.name)
+            skipped += 1
+            continue
+        except OSError:
+            pass
+        try:
+            proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True, bufsize=1)
+        except Exception as e:
+            print(f"FAIL: attempt {attempt}: could not start emulator: {e}")
+            os.unlink(cfg.name)
+            return False
+        lines_q = queue.Queue()
+        def pump():
+            for line in proc.stderr:
+                lines_q.put(line)
+            lines_q.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        port = None
+        try:
+            delivered = 0
+            saw_409 = 0
+            hammer_end = time.monotonic() + 1.5
+            port_deadline = time.monotonic() + 20
+            # Hammer blind from t=0 on 6543 only: the server binds before
+            # emulator_init() (beads-nzhe), so some connections land in the
+            # not-ready window and must be refused, not crash the process.
+            # 6544 is the telnet console and 6545+ the KCPC binary server -
+            # hammering those would reset foreign listeners, so leave them.
+            held = None  # one long-lived connection: its early replies are the 409s
+            held_buf = bytearray()  # count tokens over accumulated bytes: a
+            # 'machine-not-ready' can straddle two recv() chunks
+            while time.monotonic() < hammer_end and proc.poll() is None:
+                try:
+                    s = socket.create_connection(('127.0.0.1', 6543), timeout=0.2)
+                    if held is None:
+                        held = s  # keep it; read replies below
+                        s.sendall(b'reset\n' * 25)
+                    else:
+                        s.sendall(b'reset\n' * 25 + b'mem read 0 16\n' * 25)
+                        s.close()
+                        delivered += 1
+                except OSError:
+                    pass
+                if held is not None:
+                    try:
+                        held.settimeout(0.05)
+                        held.sendall(b'reset\n')
+                        data = held.recv(65536)
+                        held_buf += data
+                        delivered += 1
+                    except OSError:
+                        held = None
+                time.sleep(0.01)
+                while True:
+                    try:
+                        line = lines_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if line is None:
+                        break
+                    m = re.search(r'\bIPC: listening on port (\d+)', line)
+                    if m:
+                        port = int(m.group(1))
+            while port is None and time.monotonic() < port_deadline:
+                try:
+                    line = lines_q.get(timeout=0.2)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                if line is None:
+                    break
+                m = re.search(r'\bIPC: listening on port (\d+)', line)
+                if m:
+                    port = int(m.group(1))
+            if delivered == 0:
+                print(f"FAIL: attempt {attempt}: no hammer connection landed")
+                return False
+            if proc.poll() is not None:
+                print(f"FAIL: attempt {attempt}: emulator died rc={proc.returncode} "
+                      f"during the boot hammer ({delivered} connections)")
+                return False
+            saw_409 = held_buf.count(b'machine-not-ready')
+            total_409 += saw_409
+            print(f"  attempt {attempt}: {delivered} connections, "
+                  f"{saw_409} machine-not-ready replies, still alive")
+            if port is None:
+                print(f"FAIL: attempt {attempt}: never saw the IPC port line")
+                return False
+            if port != 6543:
+                # The pre-probe said 6543 was free but somebody grabbed it
+                # before our child bound: the blind hammer may have hit that
+                # foreign listener. Discard the attempt and retry.
+                print(f"  attempt {attempt}: bound port {port}, not 6543 - "
+                      f"discarding attempt (hammer may have hit a foreign listener)")
+                skipped += 1
+                continue
+            if held is not None:
+                try:
+                    held.close()
+                except OSError:
+                    pass
+            ipc = KoncepcjaIPC(host='127.0.0.1', port=port)
+            if not ipc.ping():
+                print(f"FAIL: attempt {attempt}: no pong after the hammer")
+                return False
+            ipc.send_command('quit')
+            try:
+                rc = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                print(f"FAIL: attempt {attempt}: did not exit on quit")
+                return False
+            if rc != 0:
+                print(f"FAIL: attempt {attempt}: quit rc={rc}")
+                return False
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            try:
+                os.unlink(cfg.name)
+            except OSError:
+                pass
+    if skipped == 3:
+        print("FAIL: all 3 attempts skipped - port 6543 was held the whole "
+              "time, the boot window was never exercised")
+        return False
+    if total_409:
+        print(f"  note: {total_409} machine-not-ready replies (a reset waits up "
+              f"to 1 s for the boot, so these mean the machine took longer)")
+    print("PASS: boot-window commands never crash")
+    return True
+
 def main():
     """Run all IPC tests."""
     print("=" * 50)
@@ -6141,6 +6324,7 @@ def main():
         test_run_to_address_breakpoint_polarity,
         test_inject_launches_like_run,
         test_boots_to_basic_with_peripherals,
+        test_reset_during_boot_never_crashes,
         test_serial_ipc_drives_the_live_card,
         test_conditional_debug_matrix,
         test_iobp_second_entry_on_same_port_fires,

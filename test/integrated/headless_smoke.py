@@ -112,7 +112,11 @@ class Connection:
         return resp
 
     def pc(self) -> int:
-        resp = self.expect_ok('reg get PC')
+        # `reg` is not gated on machine readiness: pre-init it answers
+        # OK 0000, and the caller's `pc() == 0` wait loop handles that.
+        resp = self.command('reg get PC')
+        if not resp.startswith('OK'):
+            fail(f"'reg get PC' -> {resp!r}")
         return int(resp.split()[1], 16)
 
 
