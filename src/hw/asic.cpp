@@ -982,8 +982,7 @@ void asic_vid_split(const Device* dev, uint8_t* line, uint16_t* addr) {
 }
 
 int asic_vid_pri_active(const Device* dev) {
-  const asic_state* a = static_cast<const asic_state*>(dev->self);
-  return a->plugged && a->pri_line != 0;
+  return asic_vid_pri_line(dev) != 0;
 }
 
 uint8_t asic_vid_pri_line(const Device* dev) {

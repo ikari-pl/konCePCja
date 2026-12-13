@@ -196,10 +196,9 @@ uint8_t asic_batch_int_ack(const Device* dev);
 /* Nonzero while any DMA channel is enabled — the Fast tier's degrade/bail
  * signal (see the scope note above). */
 int asic_dma_active(const Device* dev);
-/* Tier handover: land the edge-detector shadows (the HSYNC level, which both
- * the DMA sequencer and the raster interrupt edge-detect, and the strobe edges
- * clear)
- * so the first per-cycle tick after a batch run sees no false edge. */
+/* Tier handover: land the edge-detector shadows (the HSYNC level, whose rise
+ * both the DMA sequencer and the raster interrupt take, and the strobe edges
+ * clear) so the first per-cycle tick after a batch run sees no false edge. */
 void asic_batch_set_sync(const Device* dev, int hsync);
 
 #ifdef __cplusplus
