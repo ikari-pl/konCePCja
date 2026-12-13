@@ -182,7 +182,7 @@ int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
  * filter uses before deciding whether a write needs render catch-up. */
 int asic_page_armed(const Device* dev);
 /* HSYNC begins on frame scanline `line`: fires the programmable raster
- * interrupt when that is its line, as asic_tick does per cycle. */
+ * interrupt when that is its line, as asic_irq does per cycle. */
 void asic_batch_hsync_rise(const Device* dev, uint16_t line);
 /* Current INT assertion (PRI or a DMA channel flag). */
 int asic_irq_asserted(const Device* dev);
@@ -193,8 +193,9 @@ uint8_t asic_batch_int_ack(const Device* dev);
 /* Nonzero while any DMA channel is enabled — the Fast tier's degrade/bail
  * signal (see the scope note above). */
 int asic_dma_active(const Device* dev);
-/* Tier handover: land the edge-detector shadows (HSYNC level for the DMA
- * sequencer, the current frame line for the PRI, and the strobe edges clear)
+/* Tier handover: land the edge-detector shadows (the HSYNC level, which both
+ * the DMA sequencer and the raster interrupt edge-detect, and the strobe edges
+ * clear)
  * so the first per-cycle tick after a batch run sees no false edge. */
 void asic_batch_set_sync(const Device* dev, int hsync);
 

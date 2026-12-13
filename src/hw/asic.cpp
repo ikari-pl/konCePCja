@@ -77,15 +77,17 @@ struct asic_state {
   uint8_t dma_lo = 0;     // latched low byte of the current instruction
   uint8_t dma_psg_r = 0;  // pending PSG register (LOAD)
   uint8_t dma_psg_v = 0;  // pending PSG value (LOAD)
-  bool dma_hsync_prev = false;
+  // HSYNC level last cycle: the rise edge for the raster interrupt (asic_irq)
+  // and the DMA sequencer. dma_service writes it, after asic_irq has read it.
+  bool hsync_prev = false;
   uint8_t dma_prev_hsw = 0;
   bool dma_fired_this_line = false;
 
-  // Interrupts (increment D): the programmable raster interrupt counts frame
-  // scanlines and fires at pri_line; the DMA INT flags and the IM2 vector round
-  // it out. cpu.irq is wired-OR; the ASIC only ever asserts.
-  uint16_t pri_prev_line = 0xFFFF;  // unused since the PRI fires at the HSYNC
-                                    // rise; kept for the state blob's layout
+  // Interrupts (increment D): the programmable raster interrupt fires as HSYNC
+  // begins on frame scanline pri_line; the DMA INT flags and the IM2 vector
+  // round it out. cpu.irq is wired-OR; the ASIC only ever asserts.
+  uint16_t pri_prev_line = 0xFFFF;  // unused: holds its place in the state
+                                    // blob's layout
   bool pri_pending = false;  // a raster/DMA interrupt is awaiting acknowledge
   // Write generation of the per-line video snapshot's inputs (sprite attrs,
   // palette incl. classic-ink snoops, scroll/config) — F8 R17. The video
@@ -486,8 +488,8 @@ bool dma_seek(asic_state* a) {
 // own.
 bool dma_service(asic_state* a, const Bus* in, Bus* out) {
   const bool hsync = in->vid.hsync;
-  const bool hsync_rise = hsync && !a->dma_hsync_prev;
-  a->dma_hsync_prev = hsync;
+  const bool hsync_rise = hsync && !a->hsync_prev;
+  a->hsync_prev = hsync;
   if (hsync_rise) a->dma_fired_this_line = false;
   // Track hsw continuously (also while bus-mastering): the CRTC freezes the
   // counter at its final value when HSYNC ends — an HSYNC width of 3 parks
@@ -597,7 +599,7 @@ bool dma_service(asic_state* a, const Bus* in, Bus* out) {
 
 // The programmable raster interrupt fires as HSYNC begins on the programmed
 // line (VidBus.frame_line, the frame-top reference the Plus split counts off),
-// not at the line's start: on a GX4000 a handler's palette write lands ~47 us
+// not at the line's start: on a GX4000 a handler's palette write lands ~47 µs
 // later than the line start would give (test/hw/carts/raster_phase).
 void asic_pri_hsync(asic_state* a, uint16_t line) {
   if (a->pri_line != 0 && line == a->pri_line) a->pri_pending = true;
@@ -608,9 +610,8 @@ void asic_pri_hsync(asic_state* a, uint16_t line) {
 // data bus and clears its sources. Runs every cycle, independent of the
 // register-page lock and the DMA.
 void asic_irq(asic_state* a, const Bus* in, Bus* out) {
-  // dma_hsync_prev is still the previous cycle's level: dma_service runs after.
-  if (in->vid.hsync && !a->dma_hsync_prev)
-    asic_pri_hsync(a, in->vid.frame_line);
+  // hsync_prev is still the previous cycle's level (dma_service updates it).
+  if (in->vid.hsync && !a->hsync_prev) asic_pri_hsync(a, in->vid.frame_line);
 
   bool dma_int = false;
   for (unsigned char const c : a->dma_int)
@@ -721,7 +722,7 @@ void asic_dev_reset(void* self) {
     a->dma_pause_ticks[c] = 0;
     a->dma_tick_cycles[c] = 0;
   }
-  a->dma_hsync_prev = false;
+  a->hsync_prev = false;
   a->pri_prev_line = 0xFFFF;
   a->pri_pending = false;
   a->raster_acked = 0;
@@ -806,7 +807,7 @@ void asic_load(void* self, const void* buf) {
   a->cpu_psg_reg &= 0x0F;
   hw_load::norm_bool(a->knock_prev);
   hw_load::norm_bool(a->pgwr_prev);
-  hw_load::norm_bool(a->dma_hsync_prev);
+  hw_load::norm_bool(a->hsync_prev);
   hw_load::norm_bool(a->dma_fired_this_line);
   hw_load::norm_bool(a->pri_pending);
   hw_load::norm_bool(a->pal_wr_prev);
@@ -1136,7 +1137,7 @@ int asic_dma_active(const Device* dev) {
 
 void asic_batch_set_sync(const Device* dev, int hsync) {
   asic_state* a = static_cast<asic_state*>(dev->self);
-  a->dma_hsync_prev = hsync != 0;
+  a->hsync_prev = hsync != 0;
   // Outside HSYNC the CRTC's hsw counter sits frozen at its final value;
   // seed prev at 3 so the handover can't synthesize a spurious 2->3 edge.
   a->dma_prev_hsw = hsync != 0 ? 0 : 3;

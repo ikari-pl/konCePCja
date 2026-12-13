@@ -354,7 +354,7 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
 }
 
 // It fires as the line's HSYNC begins, not at the line's start: on a GX4000 an
-// ink written by a raster interrupt handler lands ~47 us later than the line
+// ink written by a raster interrupt handler lands ~47 µs later than the line
 // start would give (test/hw/carts/raster_phase, R2 = 46).
 TEST(AsicDma, PriFiresAtTheLinesHsync) {
   Ram ram;
