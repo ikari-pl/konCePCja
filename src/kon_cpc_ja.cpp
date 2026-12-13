@@ -29,6 +29,7 @@
 
 #ifdef KONCPC_SDL
 #include "SDL3/SDL.h"
+#include "drm_present.h"
 #include "macos_menu.h"
 #include "test_window.h"
 #include "video_gpu.h"
@@ -2835,6 +2836,7 @@ int video_init() {
 }
 
 void video_shutdown() {
+  drm_present_shutdown();  // release DRM master before SDL tears the video down
   // Remember the windowed geometry before the plugin destroys the window: the
   // next video_init() creates a brand-new one and, in Fit mode, this is the
   // only record of the size the user chose.  A fullscreen window's size belongs
