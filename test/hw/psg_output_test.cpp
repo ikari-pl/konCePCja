@@ -27,18 +27,17 @@ namespace ayumi_ref {
 
 namespace {
 
+using subcycle::kAudioGain;
 using subcycle::kPsgChannelPeak;
 using subcycle::kPsgDac;
-using subcycle::kPsgFullScale;
+using subcycle::kPsgHz;
 using subcycle::PsgOutput;
 
-using subcycle::kPsgHz;
 constexpr long kHostHz = subcycle::kAudioHz;  // what the Machine puts out
-constexpr double kGain = kPsgChannelPeak / kPsgFullScale;
-constexpr int kSettle = 8820;  // the DC blocks of both need a moment
+constexpr int kSettle = 8820;  // 0.2 s: the DC blocks of both settle
 
-// Channel A alone on both emulations, one second after settling; `each` may
-// change the volume before every output sample.
+// Channel A alone on both emulations. ours() and theirs() each return the next
+// output sample, as a fraction of a channel at full volume.
 struct Pair {
   std::vector<uint8_t> mem = std::vector<uint8_t>(psg_state_size());
   Device dev = psg_init(mem.data());
@@ -76,7 +75,7 @@ struct Pair {
       phase += kHostHz;
       if (phase < kPsgHz) continue;
       phase -= kPsgHz;
-      return out.take(kGain) / kPsgChannelPeak;
+      return out.take(kAudioGain) / kPsgChannelPeak;
     }
   }
   double theirs() {
