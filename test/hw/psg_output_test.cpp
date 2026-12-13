@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "hw/psg.h"
+#include "subcycle/machine.h"
 
 // The reference, in this file only: its names stay out of the program.
 namespace ayumi_ref {
@@ -31,8 +32,8 @@ using subcycle::kPsgDac;
 using subcycle::kPsgFullScale;
 using subcycle::PsgOutput;
 
-constexpr long kPsgHz = 1000000;
-constexpr long kHostHz = 44100;
+using subcycle::kPsgHz;
+constexpr long kHostHz = subcycle::kAudioHz;  // what the Machine puts out
 constexpr double kGain = kPsgChannelPeak / kPsgFullScale;
 constexpr int kSettle = 8820;  // the DC blocks of both need a moment
 
