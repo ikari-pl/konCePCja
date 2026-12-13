@@ -6,9 +6,10 @@
  * replayed through a volume register sounds right only through this curve.
  *
  * The input is a staircase that can only change on a 1 µs step. Every change
- * is added to the output as a band-limited step placed at its exact time, so
- * nothing above the host rate's half folds back as hiss, and nothing is
- * rounded before the final conversion to 16 bits. */
+ * is added to the output as a band-limited step placed at its exact time:
+ * flat to 16 kHz (-0.7 dB at 16.8 kHz), and anything at or above the host
+ * rate's half is at least 63 dB down before it can fold back as hiss. Nothing
+ * is rounded before the final conversion to 16 bits. */
 #ifndef KONCPC_SUBCYCLE_PSG_OUTPUT_H
 #define KONCPC_SUBCYCLE_PSG_OUTPUT_H
 
@@ -40,6 +41,10 @@ inline constexpr std::array<long, 32> kPsgDac = {
 // One side of the stereo pair.
 class PsgOutput {
  public:
+  // The kernel is built here, once per process, not at the first sound on the
+  // emulation thread (about 2 ms).
+  PsgOutput() { kernel(); }
+
   // The input becomes `level` at `phase` / `phase_max` of the way through the
   // output sample being built. Call before the time at that level elapses.
   void set_level(long level, long phase, long phase_max) {
@@ -73,7 +78,7 @@ class PsgOutput {
   static constexpr size_t kTaps = 32;
   static constexpr size_t kPhases = 128;   // rows, a straight line between two
   static constexpr int kParts = 32;        // to integrate the kernel
-  static constexpr double kCutoff = 0.42;  // of the host rate (18.5 kHz)
+  static constexpr double kCutoff = 0.42;  // x host rate: -6 dB, 18.5 kHz
   static constexpr double kDcPole = 0.9975;
   using Kernel = std::array<std::array<double, kTaps>, kPhases + 1>;
 

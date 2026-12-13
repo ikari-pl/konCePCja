@@ -125,11 +125,14 @@ TEST(PsgOutput, TonesOverTheWholeRange) {
   EXPECT_NEAR(measure(p).ours, std::sqrt(2.0) / std::acos(-1.0), 0.005);
 }
 
-// What lies above the host's range must vanish, not fold back: 62.5 kHz.
+// What lies above the host's range must vanish, not fold back: 62.5 kHz
+// (would land on 18.4 kHz) and 31.25 kHz (would land on 12.85 kHz).
 TEST(PsgOutput, AToneAboveTheHostRateIsSilent) {
-  Pair p;
-  p.setup(1, 0, 0x3E, 15);
-  EXPECT_LT(measure(p).ours, 0.0005);
+  for (int period : {1, 2}) {
+    Pair p;
+    p.setup(period, 0, 0x3E, 15);
+    EXPECT_LT(measure(p).ours, 0.0005) << "period " << period;
+  }
 }
 
 TEST(PsgOutput, NoiseIsAsLoudAsTheReference) {
