@@ -747,12 +747,19 @@ TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
     byte** saved_write;
     int saved_ram_size;
   } restore{&saved_read[0], &saved_write[0], saved_ram_size};
-  // reset/gfx are refused outright:
-  for (const char* cmd : {"reset", "gfx view"}) {
-    std::string const resp = send_command(cmd);
-    EXPECT_TRUE(resp.rfind("ERR 409 machine-not-ready", 0) == 0)
-        << cmd << " -> " << resp;
-  }
+  // reset first waits up to 1 s for the boot to build the machine, then
+  // refuses; gfx is refused outright:
+  auto const reset_sent = std::chrono::steady_clock::now();
+  std::string const reset_resp = send_command("reset");
+  auto const reset_waited =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - reset_sent);
+  EXPECT_TRUE(reset_resp.rfind("ERR 409 machine-not-ready", 0) == 0)
+      << reset_resp;
+  EXPECT_GE(reset_waited.count(), 900) << "reset must wait for the boot";
+  EXPECT_LT(reset_waited.count(), 4000) << "reset must give up after ~1 s";
+  std::string const gfx_resp = send_command("gfx view");
+  EXPECT_TRUE(gfx_resp.rfind("ERR 409 machine-not-ready", 0) == 0) << gfx_resp;
   // Memory access through null bank tables reads as open bus and drops
   // writes - no crash. Assert the open-bus bytes, not just OK, and cover
   // the raw-bank path (--bank=7 clamps to ram_size, pbRAM is null here):

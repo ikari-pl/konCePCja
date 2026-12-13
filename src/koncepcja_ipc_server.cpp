@@ -2334,11 +2334,21 @@ std::string handle_command(const std::string& line) {
       return ok_with_context();
     }
     if (cmd == "reset") {
+      // A reset sent the moment the port opens usually beats emulator_init()
+      // by milliseconds: give the boot up to 1 s to build the machine before
+      // refusing. The wait holds no lease (init needs none of ours), and the
+      // check under the lease below stays the one that decides.
+      auto const ready_by =
+          std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      while (!cpc_machine_ready() && !ipc_server_stopping() &&
+             std::chrono::steady_clock::now() < ready_by) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      if (ipc_server_stopping()) return "ERR 503 shutting-down\n";
       CpcPauseLease lease;
       if (!lease.idle()) return z80_not_idle(lease);
       if (!cpc_machine_ready()) {
-        // The server listens before emulator_init() builds the machine; a
-        // reset in that window has nothing to reset (beads-nzhe).
+        // Still not built after the wait: nothing to reset (beads-nzhe).
         lease.restore_run_state();
         return err_with_context(409, "machine-not-ready");
       }

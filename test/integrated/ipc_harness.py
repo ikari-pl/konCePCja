@@ -6137,9 +6137,10 @@ def test_reset_during_boot_never_crashes():
     hammers 'reset' and 'mem read' blind from t=0 - so connections land in
     the window - and requires the emulator to survive, answer ping, and
     quit cleanly; refusals with ERR 409 machine-not-ready are counted and
-    reported (the window is sub-millisecond under -H, so zero 409s across
-    attempts is warned about, not failed - the unit test
-    PreInitCommandsNeverCrashOnANullMachine covers the 409 deterministically).
+    reported. A reset in the window waits up to 1 s for the boot to build the
+    machine and then succeeds, so zero 409s is the expected result here - the
+    unit test PreInitCommandsNeverCrashOnANullMachine covers the refusal (and
+    the wait before it) deterministically.
     Pre-fix the same hammer SIGSEGV'd roughly half of the launches.
     """
     print("Running boot-window crash test...")
@@ -6297,10 +6298,9 @@ def test_reset_during_boot_never_crashes():
         print("FAIL: all 3 attempts skipped - port 6543 was held the whole "
               "time, the boot window was never exercised")
         return False
-    if total_409 == 0:
-        print(f"WARNING: no machine-not-ready reply seen across the attempts "
-              f"(the -H boot window is sub-millisecond; the 409 refusal is "
-              f"covered deterministically by the PreInitCommandsNeverCrashOnANullMachine unit test)")
+    if total_409:
+        print(f"  note: {total_409} machine-not-ready replies (a reset waits up "
+              f"to 1 s for the boot, so these mean the machine took longer)")
     print("PASS: boot-window commands never crash")
     return True
 
