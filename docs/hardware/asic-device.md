@@ -163,7 +163,8 @@ list from RAM over `CpuBus` (`source_address` as a Z80-space address — the
 memory Device applies the banking, so the ASIC needs no `RAM_config` back-
 channel), and writes the PSG over `AyBus`. Two deviations from the
 `src/asic.cpp` oracle, both toward real hardware: LOOP **decrements** the loop
-counter (the oracle omits it, near issue #40) and REPEAT remembers the
+counter (the oracle omits it, near issue #40), so `REPEAT NNN` runs the block
+NNN times (GX4000), and REPEAT remembers the
 instruction **after** it. The DMA INT flag is set + mirrored in the DCSR here;
 raising `cpu.irq` from it is increment D.
 
