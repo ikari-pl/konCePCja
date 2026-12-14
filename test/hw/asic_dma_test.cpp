@@ -836,6 +836,34 @@ TEST(AsicDmaPause, NextFetchLandsOnThePausesLastLine) {
     EXPECT_EQ(int_lines[i] - int_lines[i - 1], 39) << "step " << i;
 }
 
+// What a GX4000 reads back (a photo): not always what was written.
+TEST(AsicReadBack, AsAGx4000) {
+  DmaRig r;
+  const auto check = [&r](uint16_t addr, std::initializer_list<int> written,
+                          std::initializer_list<int> read) {
+    uint16_t a = addr;
+    for (const int v : written) pgwrite(&r.board, a++, static_cast<uint8_t>(v));
+    a = addr;
+    for (const int v : read) {
+      uint8_t fast = 0;
+      EXPECT_EQ(pgread(&r.board, a), v) << std::hex << a;
+      asic_fast_mem_read(&r.adev, a, &fast);
+      EXPECT_EQ(fast, v) << std::hex << a << " fast";
+      ++a;
+    }
+  };
+  check(0x6000, {0x23, 0xFD, 0x45, 0xFF, 0x00},
+        {0x23, 0x01, 0x45, 0xFF, 0x23, 0x01, 0x45, 0xFF});
+  check(0x6008, {0x67, 0x02, 0x89, 0x01},
+        {0x67, 0x02, 0x89, 0xFF, 0x67, 0x02, 0x89, 0xFF});
+  check(0x6400, {0xC3, 0xF9, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC},
+        {0xC3, 0x09, 0x12, 0x04, 0x56, 0x08, 0x9A, 0x0C});
+  check(0x6808, {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88},
+        {0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x00, 0x3F, 0x00});
+  const uint8_t dcsr = pgread(&r.board, 0x6C0F);
+  check(0x6C00, {0x10, 0x82, 0x05, 0x99}, {dcsr, dcsr, dcsr, dcsr});
+}
+
 // A v2 or v3 save blob predates the newer state: those fields take their
 // power-up values (and, for v2, IVR bit 0 comes from the blob's IVR byte),
 // never what the live machine held before the load.
