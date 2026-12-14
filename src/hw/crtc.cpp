@@ -173,23 +173,21 @@ void crtc_newframe(crtc_state* c) {
   check_vsync_start(c);  // R7 == 0 edge case
 }
 
-// Advance to the next char row. Returns true if this restarted the frame (so
-// the caller must not then override the freshly-reloaded base).
-bool crtc_newrow(crtc_state* c) {
+// Advance to the next char row, or restart the frame.
+void crtc_newrow(crtc_state* c) {
   c->ma_row =
       static_cast<uint16_t>((c->ma_row + c->reg[1]) & 0x3FFF);  // += R1 per row
   if (c->vcc == c->reg[4]) {  // end of vertical total
     if (c->reg[5] != 0) {
       c->in_vta = true;
       c->vta = 0;
-      return false;
+      return;
     }  // run R5 adjust scanlines
     crtc_newframe(c);
-    return true;
+    return;
   }
   c->vcc = static_cast<uint8_t>((c->vcc + 1) & 0x7F);  // 7-bit row counter
   check_vsync_start(c);                                // VSYNC starts at row R7
-  return false;
 }
 
 void crtc_newscanline(crtc_state* c) {
@@ -202,7 +200,9 @@ void crtc_newscanline(crtc_state* c) {
   // The split takes effect on the line AFTER the programmed one (a GX4000
   // photo, zakcpc tools/emu/tests/split_line_photo.asm: a split at line 96
   // leaves line 96 showing the old address; AceDL agrees).
-  const bool split_here = c->plus_split && c->scanline == c->split_sl_snap + 1;
+  // Eight bits are compared: of 312 lines the last, 311, is 55 again.
+  const bool split_here =
+      c->plus_split && ((c->scanline - 1) & 0xFF) == c->split_sl_snap;
 
   if (c->in_vsync) {  // VSYNC width is measured in scanlines (per-type,
                       // §helpers)
@@ -212,10 +212,9 @@ void crtc_newscanline(crtc_state* c) {
     if (++c->vta >= c->reg[5]) crtc_newframe(c);
     return;
   }
-  bool restarted = false;
   if (c->ra == c->reg[9]) {  // last scanline of the char row
     c->ra = 0;
-    restarted = crtc_newrow(c);
+    crtc_newrow(c);
   } else {
     c->ra = static_cast<uint8_t>((c->ra + 1) & 0x1F);  // 5-bit raster counter:
     // writing R9 below the current RA makes it run to 31 and wrap before
@@ -228,9 +227,10 @@ void crtc_newscanline(crtc_state* c) {
   if (c->type == 1 && c->vcc == 0)
     c->ma_row =
         static_cast<uint16_t>(((c->reg[12] << 8) | c->reg[13]) & 0x3FFF);
-  // The split base wins over the per-row += R1 (and the type-1 reload), but not
-  // over a genuine frame restart, which has already reloaded R12/R13.
-  if (split_here && !restarted) c->ma_row = c->split_addr_snap;
+  // The split base wins over the per-row += R1, the type-1 reload and a frame
+  // restart: with the split on a frame's last line a GX4000 begins the next
+  // frame at the split's address, not at R12/R13 (a video).
+  if (split_here) c->ma_row = c->split_addr_snap;
 }
 
 // One 1 MHz character cycle.

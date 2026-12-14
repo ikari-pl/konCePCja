@@ -1141,3 +1141,15 @@ TEST(Video, PlusSplitAtLine255) {
   EXPECT_NE(ma[255], 0x2000) << "line 255 keeps the old base";
   EXPECT_EQ(ma[256], 0x2000) << "line 256 starts at split_addr";
 }
+
+// The ASIC compares eight bits: of 312 lines the last, 311, is 55 again, and a
+// split there gives the next frame its start instead of R12/R13 (a GX4000, a
+// video).  54 is line 310 again: the next frame starts at R12/R13.
+TEST(Video, PlusSplitOnTheFramesLastLineStartsTheNextFrame) {
+  std::vector<int> ma = split_line_ma(55, 0x2000, [](Board*) {});
+  EXPECT_EQ(ma[0], 0x2000);
+  EXPECT_EQ(ma[56], 0x2000);
+  ma = split_line_ma(54, 0x2000, [](Board*) {});
+  EXPECT_EQ(ma[0], 0x3000);
+  EXPECT_EQ(ma[55], 0x2000);
+}
