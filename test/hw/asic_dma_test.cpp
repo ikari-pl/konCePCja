@@ -836,6 +836,38 @@ TEST(AsicDmaPause, NextFetchLandsOnThePausesLastLine) {
     EXPECT_EQ(int_lines[i] - int_lines[i - 1], 39) << "step " << i;
 }
 
+// LOOP goes back to the instruction right after REPEAT, so every pass runs the
+// whole body: REPEAT 3 / LOAD R8,15 / LOAD R8,0 / LOOP / STOP is a square wave.
+// With the target one instruction further, R8 is 15 only once.
+TEST(AsicDmaLoop, GoesBackToTheInstructionAfterRepeat) {
+  DmaRig r;
+  r.put16(0x8000, 0x2003);
+  r.put16(0x8002, 0x080F);
+  r.put16(0x8004, 0x0800);
+  r.put16(0x8006, 0x4001);
+  r.put16(0x8008, 0x4020);
+  r.start_ch0(0x8000);
+
+  uint16_t target = 0;
+  int rises = 0;
+  int falls = 0;
+  uint8_t was = 0;
+  for (int i = 0; i < 40 * 64; ++i) {
+    board_tick(&r.board);
+    PsgRegs pr;
+    psg_peek(&r.pdev, &pr);
+    const uint8_t vol = pr.reg[8];
+    rises += (vol == 15 && was != 15) ? 1 : 0;
+    falls += (vol == 0 && was == 15) ? 1 : 0;
+    was = vol;
+  }
+  asic_dma_debug(&r.adev, 0, &target, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_EQ(target, 0x8002);
+  EXPECT_EQ(asic_dma_active(&r.adev), 0) << "the list came to its STOP";
+  EXPECT_GT(rises, 1) << "the first LOAD of the body runs on every pass";
+  EXPECT_EQ(rises, falls);
+}
+
 // A v2 or v3 save blob predates the newer state: those fields take their
 // power-up values (and, for v2, IVR bit 0 comes from the blob's IVR byte),
 // never what the live machine held before the load.
