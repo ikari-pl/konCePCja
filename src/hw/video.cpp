@@ -171,6 +171,7 @@ namespace {
 // and the border width is mode-independent.
 constexpr int kVisChars = 48;
 constexpr int kVBackPorch = 36;
+constexpr int kNoActiveRow = -kVBackPorch - 1;  // no displayed line yet
 
 struct video_state {
   const Device* gate_array = nullptr;
@@ -206,8 +207,10 @@ struct video_state {
   // Plus mode, refreshed once per scanline (plus_refresh_line) so mid-frame
   // register changes take effect on the next line — the raster-trick path.
   bool plus_active = false;
-  int disp_char = 0;          // active char index within the current line
-  int first_active_row = -1;  // beam_row of the frame's first active line
+  int disp_char = 0;  // active char index within the current line
+  // beam_row of the frame's first displayed line, the sprites' Y origin: from
+  // -kVBackPorch on (an overscan display begins above the canvas).
+  int first_active_row = kNoActiveRow;
   uint16_t spr_x[16] = {0}, spr_y[16] = {0};
   uint8_t spr_mx[16] = {0}, spr_my[16] = {0};
   uint8_t pal_r[32] = {0}, pal_g[32] = {0}, pal_b[32] = {0}, pal_set[32] = {0};
@@ -310,8 +313,9 @@ void plus_refresh_line(video_state* v) {
   // moves with beam_row. px_y is line-constant: when first_active_row is
   // established mid-line it lands on THIS beam_row, and
   // beam_row - first_active_row is 0 either way.
-  const int py =
-      (v->first_active_row < 0) ? 0 : v->beam_row - v->first_active_row;
+  const int py = (v->first_active_row == kNoActiveRow)
+                     ? 0
+                     : v->beam_row - v->first_active_row;
   v->lc_n = 0;
   for (int i = 0; i < 16; ++i) {
     const int mx = v->spr_mx[i], my = v->spr_my[i];
@@ -445,6 +449,16 @@ void paint_border_cell(video_state* v, const GateArrayRegs* g, uint8_t* px,
   }
 }
 
+// The sprites' Y origin: the frame's first displayed line, on the canvas or
+// above it. Called for every displayed character, seen or not. Above the
+// canvas the line must belong to the frame begun since the VSYNC (its number
+// is at most the lines gone by since): with R6 > R7 the old frame displays on.
+void plus_note_active_line(video_state* v, int frame_line) {
+  if (v->first_active_row != kNoActiveRow) return;
+  if (v->beam_row >= 0 || frame_line <= v->beam_row + kVBackPorch)
+    v->first_active_row = v->beam_row;
+}
+
 void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
                       bool dispen, uint8_t byte1, int x0, int char_w) {
   // A register write since the line's snapshot (a mid-line ink or palette
@@ -482,8 +496,6 @@ void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
   }
   v->last_x0 = x0;  // this character becomes the one on screen next
   v->last_row = v->beam_row;
-  if (dispen && v->first_active_row < 0)
-    v->first_active_row = v->beam_row;  // sprite Y origin: first active line
   uint8_t* px =
       v->fb + (((static_cast<size_t>(v->beam_row) * v->fb_w) + x0) * 3);
   if (!dispen) {  // border — palette entry 16 (no sprites over border)
@@ -661,9 +673,13 @@ void render_char(video_state* v, const Bus* in, uint8_t byte1) {
   const bool visible = !in->vid.hsync && !in->vid.vsync && v->beam_col >= 0 &&
                        v->beam_col < kVisChars && v->beam_row >= 0 &&
                        v->beam_row < v->fb_h;
-  if (v->plus_active && !in->vid.dispen) {  // the pre-display fetch latch
-    v->pre0 = v->fetch0;
-    v->pre1 = byte1;
+  if (v->plus_active) {
+    if (in->vid.dispen) {
+      plus_note_active_line(v, in->vid.frame_line);
+    } else {  // the pre-display fetch latch
+      v->pre0 = v->fetch0;
+      v->pre1 = byte1;
+    }
   }
   if (!visible) return;
   GateArrayRegs g{};
@@ -692,7 +708,7 @@ void video_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   if (vs_rise) {
     v->frames++;
     v->beam_row = -kVBackPorch;
-    v->first_active_row = -1;  // sprite Y origin re-established each frame
+    v->first_active_row = kNoActiveRow;  // re-established each frame
   }  // new frame
   else if (hs_rise) {
     v->beam_row++;
@@ -723,7 +739,7 @@ void video_reset(void* self) {
   v->frames = 0;
   v->plus_active = false;
   v->disp_char = 0;
-  v->first_active_row = -1;
+  v->first_active_row = kNoActiveRow;
   // fb / device pointers persist (set by video_attach / video_attach_asic).
 }
 
@@ -772,7 +788,7 @@ void video_load(void* self, const void* buf) {
   if (v->beam_row < -kVBackPorch || v->beam_row > (1 << 20))
     v->beam_row = -kVBackPorch;
   if (v->disp_char < 0 || v->disp_char > (1 << 20)) v->disp_char = 0;
-  v->first_active_row = std::max(v->first_active_row, -1);
+  v->first_active_row = std::max(v->first_active_row, kNoActiveRow);
   hw_load::norm_bool(v->hsync_prev);
   hw_load::norm_bool(v->vsync_prev);
   hw_load::norm_bool(v->plus_active);
@@ -853,7 +869,7 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
       if (view.edges & (1u << CRTC_EDGE_VSYNC_RISE)) {
         v->frames++;
         v->beam_row = -kVBackPorch;
-        v->first_active_row = -1;
+        v->first_active_row = kNoActiveRow;
       } else if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
         v->beam_row++;
       }
@@ -869,9 +885,13 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
       }
     }
 
-    if (v->plus_active && !(view.levels & CRTC_LVL_DISPEN)) {
-      v->pre0 = ram[vid_byte_addr(view.ma, view.ra, 0)];  // pre-display fetch
-      v->pre1 = ram[vid_byte_addr(view.ma, view.ra, 1)];
+    if (v->plus_active) {
+      if (view.levels & CRTC_LVL_DISPEN) {
+        plus_note_active_line(v, view.frame_line);
+      } else {  // pre-display fetch
+        v->pre0 = ram[vid_byte_addr(view.ma, view.ra, 0)];
+        v->pre1 = ram[vid_byte_addr(view.ma, view.ra, 1)];
+      }
     }
     const bool visible = !(view.levels & CRTC_LVL_HSYNC) &&
                          !(view.levels & CRTC_LVL_VSYNC) && v->beam_col >= 0 &&

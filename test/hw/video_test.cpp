@@ -960,6 +960,35 @@ TEST(Video, PlusPaletteWriteRepaintsFromItsPixelFastEntry) {
   EXPECT_EQ(tr.x % 16, 0) << "no repaint: the change starts a character";
 }
 
+// A sprite's Y counts from the first displayed line of the frame, also when
+// that line lies above the canvas: the overscan shape (R6 = 34, R7 = 35) begins
+// its display 4 lines over the first canvas row, so the sprite sits 4 rows
+// higher on the canvas than its Y (GX4000). The second shape displays on
+// through the VSYNC (R6 = 39): its last lines are not the next frame's first.
+TEST(Video, PlusSpriteYCountsFromAFirstLineAboveTheCanvas) {
+  for (const uint8_t r6 : {34, 39}) {
+    PlusRig rig(0);
+    crtc_poke_reg(&rig.cdev, 6, r6);
+    crtc_poke_reg(&rig.cdev, 7, 35);
+    bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);  // sprite pen 1: cyan
+    for (int i = 0; i < 256; ++i)
+      bus_pgwrite(&rig.board, static_cast<uint16_t>(0x4000 | i), 1);
+    bus_pgwrite(&rig.board, 0x6000, 100);  // X
+    bus_pgwrite(&rig.board, 0x6002, 20);   // Y
+    bus_pgwrite(&rig.board, 0x6004, 0x05);
+    rig.run_to_frame(4);
+    int first = -1, last = -1;
+    for (int y = 0; y < PlusRig::kH; ++y)
+      for (int x = 0; x < PlusRig::kW; ++x)
+        if (rig.px(x, y) == kCyan) {
+          if (first < 0) first = y;
+          last = y;
+        }
+    EXPECT_EQ(first, 16) << "R6 = " << int{r6};
+    EXPECT_EQ(last, 31) << "R6 = " << int{r6};
+  }
+}
+
 // hscroll is latched at HSYNC fall: a &6804 write in the middle of a line
 // moves the scroll from the next line, and that line is drawn whole with the
 // old scroll (no strip of a stale carry mid-line).
