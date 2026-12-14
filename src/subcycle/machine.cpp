@@ -1540,6 +1540,17 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
       // irq visible and serviceable: fall through — the wake consumes no time.
     }
     const uint64_t b_al = (rel + 3) & ~3ULL;
+    // INT is sampled in an instruction's last T-state. Only for one that ends
+    // 1 T-state past the grid (EX (SP),HL) is that a char earlier than b_al's
+    // poll: take its answer before the chars advance.
+    const bool early = (rel & 3) == 1;
+    if (early && rel - 1 > fs_irq_tmax_) {
+      fs_advance_chars(fs_visible(rel - 1));
+      if (fs_cut_) break;
+      fs_irq_cache_ = fs_irq() ? 1 : 0;
+      fs_irq_tmax_ = 4 * (fs_chars_ + crtc_irq_horizon_chars(&cdev_) - 1);
+    }
+    const int irq_early = fs_irq_cache_;
     if (b_al > fs_irq_tmax_) {
       fs_advance_chars(fs_visible(b_al));
       if (fs_cut_) break;  // per-cycle stops before this instruction could run
@@ -1551,7 +1562,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
       // lands past tmax and re-polls — the cache is never consulted stale.
       fs_irq_tmax_ = 4 * (fs_chars_ + crtc_irq_horizon_chars(&cdev_) - 1);
     }
-    const int irq_now = fs_irq_cache_;
+    const int irq_now = early ? irq_early : fs_irq_cache_;
     if (tap_count_ != 0 && z80_batch_will_accept(&zdev_, irq_now) == 0) {
       // Firmware-vector taps (console TXT/BDOS): per-cycle the probe latches
       // the M1 fetch at the tap address — here the boundary IS that fetch

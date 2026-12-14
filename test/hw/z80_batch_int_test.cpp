@@ -276,6 +276,39 @@ TEST(Z80BatchInt, EiDelayShadowsOneInstruction) {
   run_dual(c);
 }
 
+// The acknowledge is an IORQ cycle with Tw of its own, not a memory cycle held
+// to the µs grid: after an instruction that ends 1 or 2 T-states past the grid
+// it starts there, and the interrupt is served 1 µs sooner (a GX4000; the
+// instruction alone is not shorter). After one that ends 3 T-states past it,
+// or on it, nothing is gained.
+TEST(Z80BatchInt, AcceptAfterInternalTStates) {
+  struct Op {
+    const char* name;
+    std::vector<uint8_t> code;
+    int us;  // of the instruction before an interrupt
+  };
+  // EI; op; then the acceptance and the HALT at 0x38.
+  const auto total = [](const Op& op) {
+    IntCase c;
+    c.name = op.name;
+    c.prog = {0xFB};
+    c.prog.insert(c.prog.end(), op.code.begin(), op.code.end());
+    c.prog.push_back(0x76);
+    c.init = base_init();
+    c.init.im = 1;
+    c.irq = true;
+    run_dual(c);
+    Z80Regs r{};
+    auto ram = std::make_unique<Ram>();
+    return run_batch(c, &r, ram.get());
+  };
+  const int64_t nop = total({"NOP", {0x00}, 1});
+  for (const Op& op : {Op{"EX (SP),HL", {0xE3}, 5}, Op{"INC HL", {0x23}, 1},
+                       Op{"LD SP,HL", {0xF9}, 1}, Op{"ADD HL,DE", {0x19}, 3},
+                       Op{"PUSH HL", {0xE5}, 4}, Op{"INC (HL)", {0x34}, 3}})
+    EXPECT_EQ(total(op) - nop, 4 * (op.us - 1)) << op.name;
+}
+
 // HALT wake: EI's shadow lets the HALT execute despite the asserted INT; the
 // halted CPU then wakes at the next boundary and vectors out — the wake tick
 // IS the acceptance M1 T1 (no extra T-state), in both engines. The scenario
