@@ -960,6 +960,33 @@ TEST(Video, PlusPaletteWriteRepaintsFromItsPixelFastEntry) {
   EXPECT_EQ(tr.x % 16, 0) << "no repaint: the change starts a character";
 }
 
+// A sprite may begin left of or above the display: X is a 10-bit, Y a 9-bit
+// two's complement number there, and the part inside the display shows.
+TEST(Video, PlusSpritePartlyOffTheLeftAndTopEdges) {
+  struct Case {
+    uint16_t x, y;
+    int w, h;  // what is left of the 16 x 16 pixels
+  };
+  for (const Case& c : {Case{100, 20, 16, 16}, Case{0x3FC, 20, 12, 16},
+                        Case{100, 0x1FB, 16, 11}, Case{0x3F1, 0x1F1, 1, 1},
+                        Case{0x3F0, 20, 0, 0}, Case{100, 0x1F0, 0, 0}}) {
+    PlusRig rig(0);
+    bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);  // sprite pen 1: cyan
+    for (int i = 0; i < 256; ++i)
+      bus_pgwrite(&rig.board, static_cast<uint16_t>(0x4000 | i), 1);
+    bus_pgwrite(&rig.board, 0x6000, static_cast<uint8_t>(c.x));
+    bus_pgwrite(&rig.board, 0x6001, static_cast<uint8_t>(c.x >> 8));
+    bus_pgwrite(&rig.board, 0x6002, static_cast<uint8_t>(c.y));
+    bus_pgwrite(&rig.board, 0x6003, static_cast<uint8_t>(c.y >> 8));
+    bus_pgwrite(&rig.board, 0x6004, 0x05);
+    rig.run_to_frame(4);
+    int n = 0;
+    for (int y = 0; y < PlusRig::kH; ++y)
+      for (int x = 0; x < PlusRig::kW; ++x) n += rig.px(x, y) == kCyan;
+    EXPECT_EQ(n, c.w * c.h) << "X " << c.x << " Y " << c.y;
+  }
+}
+
 // hscroll is latched at HSYNC fall: a &6804 write in the middle of a line
 // moves the scroll from the next line, and that line is drawn whole with the
 // old scroll (no strip of a stale carry mid-line).
