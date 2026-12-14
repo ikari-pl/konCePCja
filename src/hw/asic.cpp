@@ -445,14 +445,11 @@ bool dma_exec(asic_state* a, int c, uint16_t instr) {
         static_cast<uint16_t>(a->dma_source[c] + 2);
   }
   if (opcode & 0x4) {
-    // LOOP: jump back and DECREMENT while iterations remain — so the block runs
-    // NNN+1 times (cpcwiki Plus DMA). NB the src/asic.cpp oracle omits the
-    // decrement (a bug it flags near issue #40); we implement the real
-    // hardware.
-    if ((instr & 0x0001) && a->dma_loops[c] > 0) {
+    // LOOP: count down, and jump back unless that was the last pass - so the
+    // block runs NNN times, not NNN+1: a GX4000 draws 9 stripes for REPEAT 9
+    // (a video; AceDL agrees).
+    if ((instr & 0x0001) && a->dma_loops[c] > 0 && --a->dma_loops[c] > 0)
       a->dma_source[c] = a->dma_loop_addr[c];
-      a->dma_loops[c]--;
-    }
     if (instr & 0x0010) a->dma_int[c] = 1;      // INT: raise the channel flag
     if (instr & 0x0020) a->dma_enabled[c] = 0;  // STOP
   }

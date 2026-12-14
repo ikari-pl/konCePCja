@@ -836,6 +836,32 @@ TEST(AsicDmaPause, NextFetchLandsOnThePausesLastLine) {
     EXPECT_EQ(int_lines[i] - int_lines[i - 1], 39) << "step " << i;
 }
 
+// REPEAT n runs the body n times, not n + 1 (a GX4000 draws nine stripes for
+// REPEAT 9, a video); 0 and 1 both once.
+TEST(AsicDmaLoop, RepeatCountsThePasses) {
+  for (const int n : {0, 1, 2, 9}) {
+    DmaRig r;
+    r.put16(0x8000, static_cast<uint16_t>(0x2000 | n));
+    r.put16(0x8002, 0x080F);  // LOAD R8,15
+    r.put16(0x8004, 0x4010);  // INT
+    r.put16(0x8006, 0x1002);  // PAUSE 2
+    r.put16(0x8008, 0x4001);  // LOOP
+    r.put16(0x800A, 0x4020);  // STOP
+    pgwrite(&r.board, 0x6805, 0x30);
+    r.start_ch0(0x8000);
+    int passes = 0;
+    for (int i = 0; i < 64 * 100; ++i) {
+      board_tick(&r.board);
+      if (r.dma_int0()) {
+        ++passes;
+        asic_batch_int_ack(&r.adev);  // IVR bit 0 = 0: the ack clears it
+      }
+    }
+    EXPECT_EQ(passes, n == 0 ? 1 : n) << "REPEAT " << n;
+    EXPECT_EQ(asic_dma_active(&r.adev), 0);
+  }
+}
+
 // A v2 or v3 save blob predates the newer state: those fields take their
 // power-up values (and, for v2, IVR bit 0 comes from the blob's IVR byte),
 // never what the live machine held before the load.
