@@ -219,7 +219,8 @@ void decode_sprite_pixel(asic_state* a, uint16_t addr, uint8_t val) {
 }
 
 // &6000-&607F: sprite attributes, 8 bytes each. type 0/1 = X lo/hi (10-bit),
-// 2/3 = Y lo/hi (9-bit), 4 = per-axis magnification (asic.cpp).
+// 2/3 = Y lo/hi (9-bit), 4 = per-axis magnification, 5-7 = the same register
+// again (address bits 1-0 are not decoded there).
 void decode_sprite_attr(asic_state* a, uint16_t addr, uint8_t val) {
   const int id = (addr - 0x6000) >> 3;
   if (id >= 16) return;
@@ -239,6 +240,9 @@ void decode_sprite_attr(asic_state* a, uint16_t addr, uint8_t val) {
                                               ((val & 0x01) << 8));
       break;
     case 4:
+    case 5:
+    case 6:
+    case 7:
       a->sprite_mx[id] = decode_mag(val >> 2);
       a->sprite_my[id] = decode_mag(val);
       break;
