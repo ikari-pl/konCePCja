@@ -185,9 +185,11 @@ unverified, `asic.cpp:121-123`).
 
 ## 5. Interrupts
 
-**Status (increment D, implemented):** live in `src/hw/asic` (`asic_irq`). The
-ASIC counts frame scanlines off the `VidBus` sync edges and asserts `cpu.irq`
-(wired-OR) at `pri_line`; a DMA `INT` opcode asserts it too. On the CPU's
+**Status (increment D, implemented):** live in `src/hw/asic` (`asic_irq`). At
+each HSYNC rise the ASIC compares the CRTC's frame scanline
+(`VidBus.frame_line`) with `pri_line` and on a match asserts `cpu.irq`
+(wired-OR), so the interrupt comes as HSYNC begins on that line (measured on a GX4000:
+`test/hw/carts/raster_phase`); a DMA `INT` opcode asserts it too. On the CPU's
 interrupt-acknowledge cycle (`m1`+`iorq`) the ASIC drives `cpu.data` with
 `int_vector` — the Z80 already latches that as the IM2 vector low byte — and
 clears its sources. The Gate Array defers its fixed 52-line interrupt to the
@@ -196,9 +198,9 @@ two never double-fire. This closes the last functional gap; the `src/asic.cpp`
 oracle is now fully superseded (ledger §1 delete).
 
 
-- **Programmable raster (PRI):** the ASIC counts scanlines (off `VidBus`)
-  and asserts `cpu.irq` at `interrupt_sl` instead of the classic GA's
-  fixed 52-line cadence. In Plus mode the GA's interrupt counter defers to
+- **Programmable raster (PRI):** the ASIC reads the frame scanline off
+  `VidBus` and asserts `cpu.irq` at the HSYNC rise of the `pri_line` (&6800)
+  scanline instead of the classic GA's fixed 52-line cadence. In Plus mode the GA's interrupt counter defers to
   the ASIC's programmable one.
 - **DMA channel INT:** an `INT` instruction raises `cpu.irq` and sets the
   channel's DCSR flag.
@@ -240,8 +242,9 @@ raster_line, dma_active }`.
 
 ## Batch contract (RunTier::Fast)
 
-- **Raster events (per scanline)**: PRI compare + split-screen apply consume
-  the CRTC's frame_line events; the PRI contributes to the scheduler's
+- **Raster events (per scanline)**: the PRI compares the CRTC's frame_line
+  at each HSYNC rise, the split screen consumes the frame_line events; the
+  PRI contributes to the scheduler's
   `next_irq_at` horizon (wired-OR with the GA — the scheduler owns the OR).
 - **DMA sound**: executed as ONE burst per HSYNC event (the documented
   model, §4, and the legacy oracle's behavior): fetch/decode/execute the
@@ -263,8 +266,9 @@ Implementation (F7): the register page, PRI, split/scroll, palette, sprites
 and the unlock knock run under RunTier::Fast as events — `asic_fast_io_write`
 (knock/classic-palette/RMR2, asic_tick's three iorq-write arms),
 `asic_fast_mem_read/write` (the &4000-&7FFF overlay: one decode per access,
-RAM vetoed), `asic_batch_frame_line` (the PRI reach-edge, fed per chain
-view; CPU-visible at rel T-state 4k+1 like every chain edge),
+RAM vetoed), `asic_batch_hsync_rise` (the PRI, fed each chain view's
+HSYNC rise; CPU-visible at rel T-state 4k+1 like every chain edge, and the
+rise on the PRI's line is a stop of `crtc_irq_horizon_chars`),
 `asic_batch_int_ack` (the IM2 vector by priority + source clear, returned
 through Z80BatchIO.int_ack), `asic_batch_set_sync` (handover shadows). The
 compositor batches through the shared `render_cell_plus` with the same
@@ -278,4 +282,6 @@ per-cycle tiers (run_frame's frame-start gate) and a mid-frame enable BAILS
 the fast frame through the exit materializer — byte-exact either way. A
 steal-aware batch driver is the F8-adjacent follow-up.
 ORACLES: PlusCartBoot.FastTierMatchesWakeIncludingAudio (boot→menu→F2→title,
-fb per frame + concatenated audio), the Plus bench CKSUM.
+fb per frame + concatenated audio), PlusCartBoot.RasterPhaseCartFastTierMatchesWake
+(the PRI at the HSYNC rise, `test/hw/carts/raster_phase`), the Plus bench
+CKSUM.

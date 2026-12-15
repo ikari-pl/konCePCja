@@ -1117,25 +1117,18 @@ void Machine::fs_advance_chars(uint64_t target) {
     fs_pend_cap_ = cap;
   }
   CrtcCharView* views = fs_pend_buf_.get() + fs_pend_tail_;
-  uint32_t last_line = 0xFFFFFFFF;  // 16-bit frame_line: the first view always
-                                    // relays (asic_batch_frame_line dedupes)
   // Per-view work shared between the bulk (closed-form) and light-gun
   // (char-by-char) paths.  Kept as a local lambda so both arms stay in sync.
-  auto apply_view = [this, &last_line](CrtcCharView& view) {
+  auto const apply_view = [this](CrtcCharView& view) {
     if (view.edges & (1u << CRTC_EDGE_VSYNC_RISE)) {
       ga_batch_vsync_rise(&gdev_);
       if (++fs_frames_seen_ >= fs_target_) fs_cut_ = true;
     }
-    if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) ga_batch_hsync_rise(&gdev_);
-    if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(&gdev_);
-    if (fs_asic_on_ && view.frame_line != last_line) {
-      // The PRI counts the same frame-line reference. It moves once per
-      // scanline, and the ASIC edge-detects on pri_prev_line anyway (a repeat
-      // call is a contract no-op) — relaying changes only drops ~64 Device
-      // hops per line from the Plus hot path.
-      asic_batch_frame_line(&adev_, view.frame_line);
-      last_line = view.frame_line;
+    if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
+      ga_batch_hsync_rise(&gdev_);
+      if (fs_asic_on_) asic_batch_hsync_rise(&adev_, view.frame_line);
     }
+    if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(&gdev_);
     view.mode = ga_current_mode(&gdev_);  // the latch as of THIS char —
                                           // stamped in edge order
     fs_vpages_ |= static_cast<uint8_t>(1u << ((view.ma >> 12) & 3));
@@ -1632,7 +1625,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   z80_batch_release_bus(&zdev_);
   ga_batch_set_sync(&gdev_, cr.hsync, cr.vsync);
   video_batch_set_sync(&vdev_, cr.hsync, cr.vsync);
-  if (fs_asic_on_) asic_batch_set_sync(&adev_, cr.hsync, cr.scanline);
+  if (fs_asic_on_) asic_batch_set_sync(&adev_, cr.hsync);
   video_peek(&vdev_, &vr);
   // On a bail the frame is NOT complete: the caller's per-cycle loop resumes
   // from the state materialized above and finishes it exactly.

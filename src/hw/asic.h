@@ -86,6 +86,9 @@ void asic_vid_split(const Device* dev, uint8_t* line, uint16_t* addr);
  * set). The Gate Array reads this to defer its fixed 52-line interrupt to the
  * ASIC's programmable one (asic-device.md §5). */
 int asic_vid_pri_active(const Device* dev);
+/* The programmable raster interrupt's line (&6800), 0 when it is off or the
+ * ASIC is unplugged. */
+uint8_t asic_vid_pri_line(const Device* dev);
 
 /* Soft scroll (&6804): horizontal fine-scroll delay (0-15 pixels) and vertical
  * fine-scroll offset (0-7 scanlines). The CRTC applies vscroll to the fetch
@@ -181,10 +184,9 @@ int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
  * (plugged, unlocked, paged in) — the cheap pre-test the Fast tier's write
  * filter uses before deciding whether a write needs render catch-up. */
 int asic_page_armed(const Device* dev);
-/* Apply one CRTC frame-line value (the chain feeds every per-char view):
- * fires the programmable raster interrupt on the reach-edge, mirroring
- * asic_irq's per-cycle detection. */
-void asic_batch_frame_line(const Device* dev, uint16_t line);
+/* HSYNC begins on frame scanline `line`: fires the programmable raster
+ * interrupt when that is its line, as asic_irq does per cycle. */
+void asic_batch_hsync_rise(const Device* dev, uint16_t line);
 /* Current INT assertion (PRI or a DMA channel flag). */
 int asic_irq_asserted(const Device* dev);
 /* The CPU's interrupt acknowledge: returns the IM2 vector the ASIC drives
@@ -194,10 +196,10 @@ uint8_t asic_batch_int_ack(const Device* dev);
 /* Nonzero while any DMA channel is enabled — the Fast tier's degrade/bail
  * signal (see the scope note above). */
 int asic_dma_active(const Device* dev);
-/* Tier handover: land the edge-detector shadows (HSYNC level for the DMA
- * sequencer, the current frame line for the PRI, and the strobe edges clear)
- * so the first per-cycle tick after a batch run sees no false edge. */
-void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line);
+/* Tier handover: land the edge-detector shadows (the HSYNC level, whose rise
+ * both the DMA sequencer and the raster interrupt take, and the strobe edges
+ * clear) so the first per-cycle tick after a batch run sees no false edge. */
+void asic_batch_set_sync(const Device* dev, int hsync);
 
 #ifdef __cplusplus
 }
