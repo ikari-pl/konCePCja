@@ -112,8 +112,11 @@ correctly when the matching type is selected.
 controls the PSG, and drives the cassette motor.
 
 #idx("PSG")*PSG AY-3-8912.* Three channels of square-wave tone plus a noise
-generator and a hardware envelope generator. Its state is visible in the audio
-developer tools and can be captured to a YM file (Chapter 12).
+generator and a hardware envelope generator. Each channel's 16 volume steps
+follow the real chip's measured curve, about 3 dB apart, so the quiet steps are
+much quieter than a straight line would make them. Channel A is heard on the
+left, C on the right, and B on both. Its state is visible in the audio developer
+tools and can be captured to a YM file (Chapter 12).
 
 #idx("FDC")*FDC uPD765A.* The floppy disc controller, reading and writing both
 standard and extended `.dsk` images, including copy-protected formats.

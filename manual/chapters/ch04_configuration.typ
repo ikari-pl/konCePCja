@@ -74,7 +74,8 @@ vsync=1           ; 1=VSYNC on (default)
 ```ini
 [sound]
 enabled=1
-playback_rate=2   ; 0=11025, 1=22050, 2=44100, 3=48000, 4=96000 Hz
+volume=80         ; 0-100
+playback_rate=2   ; fixed: the emulated machine's sound is 44100 Hz stereo
 ```
 
 == Overriding settings on the command line
