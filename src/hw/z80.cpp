@@ -2043,6 +2043,15 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
           static_cast<uint16_t>(z->pc.v + 1);  // step past the HALT opcode
       z->mc = z80_state::MC::M1;
       z->t = 0;  // fall through to run M1 T1 (acceptance) this tick
+    } else if (z->halt_t == 0 && in->cpu.busrq) {
+      // A halted Z80 goes on running NOP M1 cycles, and BUSRQ is honoured at
+      // the end of any of them: the sound DMA gets the bus while the CPU waits
+      // in HALT (otherwise a HALT that waits for a DMA INT would never end).
+      out->cpu.halt = true;
+      out->cpu.busak = true;
+      z->held = out->cpu;
+      z->held_valid = true;
+      return;
     } else {
       z->tstates++;
       if (++z->halt_t >= 4) {
