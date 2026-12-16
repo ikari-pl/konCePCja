@@ -236,3 +236,50 @@ TEST(Z80Busrq, GrantsBusakFreezesThenResumes) {
   EXPECT_GT(after.tstates, frozen_t) << "the CPU resumes after BUSRQ deasserts";
   EXPECT_FALSE(board.bus.cpu.busak) << "BUSAK released with BUSRQ";
 }
+
+// A halted Z80 goes on running NOP M1 cycles, and BUSRQ is honoured at the end
+// of each: the DMA gets the bus while the CPU waits in HALT, and the CPU is
+// still halted when it is given back. (A HALT that waits for a DMA INT on the
+// Plus would otherwise never end.)
+TEST(Z80Busrq, GrantedWhileHalted) {
+  auto ram = std::make_unique<Ram>();
+  std::memset(ram->cells, 0, sizeof(Ram::cells));
+  ram->cells[0] = 0x76;  // HALT
+
+  std::vector<uint8_t> zmem(z80_state_size());
+  Device zdev = z80_init(zmem.data());
+  BusrqInjector inj{false};
+
+  Board board;
+  board_init(&board);
+  board_add(&board, tclk_device());
+  board_add(&board, tram_device(ram.get()));
+  board_add(&board, busrq_device(&inj));
+  board_add(&board, zdev);
+  board_reset(&board);
+  Z80Regs init{};
+  init.af = 0xFFFF;
+  z80_poke(&zdev, &init);
+
+  for (int i = 0; i < 200; ++i) board_tick(&board);  // into the HALT
+  ASSERT_TRUE(board.bus.cpu.halt) << "the CPU is halted";
+
+  inj.on = true;
+  for (int i = 0; i < 100; ++i) board_tick(&board);
+  Z80Regs held{};
+  z80_peek(&zdev, &held);
+  EXPECT_TRUE(board.bus.cpu.busak) << "BUSAK granted while halted";
+  for (int i = 0; i < 200; ++i) board_tick(&board);
+  Z80Regs still{};
+  z80_peek(&zdev, &still);
+  EXPECT_EQ(still.tstates, held.tstates)
+      << "no T-state advances while BUSAK held";
+
+  inj.on = false;
+  for (int i = 0; i < 200; ++i) board_tick(&board);
+  Z80Regs after{};
+  z80_peek(&zdev, &after);
+  EXPECT_FALSE(board.bus.cpu.busak) << "BUSAK released with BUSRQ";
+  EXPECT_TRUE(board.bus.cpu.halt) << "still in the HALT";
+  EXPECT_GT(after.tstates, held.tstates) << "HALT's cycles go on";
+}
