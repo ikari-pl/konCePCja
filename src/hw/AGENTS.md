@@ -10,7 +10,7 @@ The hardware itself: one **Device** per chip or expansion board, modelled at the
 | File | Description |
 |------|-------------|
 | `device.h` | The one interface every chip implements: a `Device` is `self` (caller-owned state), `name`, and function pointers `tick`, `reset`, `state_size`, `save`, `load`. The Z80 is an ordinary Device. |
-| `buses.h` | The pin-level bus structs (`CpuBus`, `VidBus`, `RamBus`, `AyBus`, `TapeBus`, `SerialBus`, `PenBus`, `Clocks`) bundled as `Bus`. Lines are active-high; the resting data value is `0xFF` (floating). |
+| `buses.h` | The pin-level bus structs (`CpuBus`, `VidBus`, `RamBus`, `AyBus`, `TapeBus`, `SerialBus`, `PenBus`, `Clocks`) bundled as `Bus`, plus `ay_dma` (the Plus DMA's AY-bus claim). Lines are active-high; the resting data value is `0xFF` (floating). |
 | `board.h`, `board.cpp` | `Board`: the device list plus the committed `Bus`. `board_tick()` advances one master cycle; `BOARD_MAX_DEVICES` is 24. |
 | `z80.*`, `crtc.*`, `gate_array.*`, `ppi.*`, `psg.*`, `memory.*`, `fdc.*`, `tape.*`, `asic.*` | The core chips: CPU, CRTC 6845, Gate Array, PPI 8255, AY-3-8912, memory map and banking, uPD765A, cassette deck, 6128+ ASIC. |
 | `video.*` | Pixel path (pure functions: MA/RA to address, per-mode decode, palette, line renderer); also exposed as a Device. |

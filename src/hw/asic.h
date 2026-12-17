@@ -61,6 +61,15 @@ Device asic_init(void* storage);
  * at board build, like crtc_set_type. */
 void asic_set_plugged(const Device* dev, int on);
 
+/* Wire how the DMA sound sequencer reads its lists: `read(ctx, addr)` for each
+ * byte, a Z80-space address (the board attaches the memory Device's
+ * CPU-visible view). The DMA never takes the CPU's bus for them. Live wiring
+ * (like crtc_attach_asic), kept across reset and load, never saved; with none
+ * attached the lists read 0xFF. */
+void asic_attach_dma_read(const Device* dev,
+                          uint8_t (*read)(const void* ctx, uint16_t addr),
+                          const void* ctx);
+
 /* --- Intra-chip video interface -----------------------------------------
  * The Plus integrates the Gate Array, CRTC, video pixel path and these ASIC
  * extras onto ONE die, so the video and CRTC Devices read this state directly
@@ -159,9 +168,9 @@ void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
  *
  * F7 scope: the register page, PRI, split/scroll/palette/sprites and the
  * unlock knock run under the Fast tier as events; the DMA sound sequencer
- * does NOT (it steals bus masters from the CPU at M-cycle boundaries the
- * batch driver does not retro-track) — frames with a DMA channel enabled run
- * on the per-cycle tiers, and a mid-frame enable bails the fast frame. */
+ * does NOT (it runs cycle by cycle beside the CPU and claims the AY bus) —
+ * frames with a DMA channel enabled run on the per-cycle tiers, and a
+ * mid-frame enable bails the fast frame. */
 
 /* One I/O WRITE event: the unlock-knock snoop (CRTC-select decode, one FSM
  * feed per access), the classic Gate-Array palette snoop, and the RMR2

@@ -232,7 +232,11 @@ The scope makes the classic CPC interrupt subtlety legible: the GA's
 on the `m1&&iorq` signature and you can watch `cpu.irq` fall exactly one handoff
 later, confirming the acknowledge wiring end-to-end.
 
-### 4d. A DMA cycle — ASIC BUSRQ → Z80 BUSAK → ASIC drives the bus
+### 4d. A bus-master cycle — BUSRQ → Z80 BUSAK → the master drives the bus
+
+(The Plus ASIC's sound DMA used this handshake until it was found to take no
+CPU time on a GX4000; it now claims only the AY bus, `Bus.ay_dma`. The trace
+below is the Z80's side, for any master that raises BUSRQ.)
 
 BUSRQ/BUSAK arbitration was just implemented in the Z80 (`z80.cpp:2046`): at a
 machine-cycle boundary (`t==0`) if `in->cpu.busrq`, the CPU asserts `busak`,
