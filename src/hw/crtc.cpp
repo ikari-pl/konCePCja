@@ -39,6 +39,11 @@ struct crtc_state {
   bool lpen_prev = false;  // previous cycle's LPEN strobe (edge detect)
   uint16_t ma_row = 0;     // char-row base address
   uint16_t ma = 0;         // current memory address
+  // Plus vertical soft scroll: the value this scanline took at its start, and
+  // the ASIC's own count of rows it has moved past the CRTC's (vscroll_fetch).
+  // (In the padding before `asic`: the state keeps its size and layout.)
+  uint8_t vs_line = 0;
+  int8_t vs_rows = 0;
 
   // Plus split screen (Amstrad Plus / ASIC "type-4"). The ASIC decodes
   // split_line/split_addr from &6800-&6803; the CRTC reads them via an attach
@@ -144,22 +149,25 @@ void snapshot_split(crtc_state* c) {
   c->split_addr_snap = addr;
 }
 
-// Plus vertical soft scroll (&6804 bits 4-6): the displayed scanline fetches
-// from vscroll lines further down, wrapping into the next character row past R9
-// (asic.cpp prerender_*_plus). Adjusts only the (ma, ra) driven for the fetch —
-// the beam position, HSYNC/VSYNC timing and sprites are untouched.
+// Plus vertical soft scroll (&6804 bits 4-6), taken at each scanline's start:
+// the line shows raster line RA + vscroll, wrapped at R9, of the row the ASIC
+// counts. That row moves on only when a shown raster line passes R9, and the
+// CRTC's own row change is taken back, so a scroll changed within a row shows
+// the same row's lines again or skips them; the frame top and a split start
+// the count again (a GX4000 video, and AceDL line for line in four cases).
+// Adjusts only the (ma, ra) driven for the fetch: the beam position,
+// HSYNC/VSYNC timing and sprites are untouched.
+uint8_t vscroll_ra(const crtc_state* c) {
+  return static_cast<uint8_t>((c->ra + c->vs_line) % (c->reg[9] + 1));
+}
+void vscroll_fetch(const crtc_state* c, uint8_t* ra, uint16_t* ma_bump) {
+  *ra = vscroll_ra(c);
+  *ma_bump = static_cast<uint16_t>(c->vs_rows * c->reg[1]);
+}
 void apply_vscroll(const crtc_state* c, uint16_t* ma, uint8_t* ra) {
-  if (!c->asic || !asic_vid_active(c->asic)) return;
-  uint8_t vscroll = 0;
-  asic_vid_scroll(c->asic, nullptr, &vscroll);
-  if (vscroll == 0) return;
-  const int ra_eff = *ra + vscroll;
-  if (ra_eff <= c->reg[9]) {
-    *ra = static_cast<uint8_t>(ra_eff);
-  } else {  // spilled past the char row → the next row's data
-    *ra = static_cast<uint8_t>(ra_eff - (c->reg[9] + 1));
-    *ma = static_cast<uint16_t>((*ma + c->reg[1]) & 0x3FFF);
-  }
+  uint16_t bump = 0;
+  vscroll_fetch(c, ra, &bump);
+  *ma = static_cast<uint16_t>((*ma + bump) & 0x3FFF);
 }
 
 void crtc_newframe(crtc_state* c) {
@@ -168,6 +176,7 @@ void crtc_newframe(crtc_state* c) {
   c->in_vta = false;
   c->vta = 0;
   c->scanline = 0;
+  c->vs_rows = 0;
   c->ma_row = static_cast<uint16_t>(((c->reg[12] << 8) | c->reg[13]) & 0x3FFF);
   snapshot_split(c);
   check_vsync_start(c);  // R7 == 0 edge case
@@ -212,8 +221,13 @@ void crtc_newscanline(crtc_state* c) {
     if (++c->vta >= c->reg[5]) crtc_newframe(c);
     return;
   }
+  // The soft scroll's row count: on when the line that ends showed raster line
+  // R9, back when the CRTC's row moves on (a frame restart clears it).
+  const bool row_step = c->ra == c->reg[9];
+  c->vs_rows = static_cast<int8_t>(c->vs_rows + (vscroll_ra(c) == c->reg[9]) -
+                                   (row_step ? 1 : 0));
   bool restarted = false;
-  if (c->ra == c->reg[9]) {  // last scanline of the char row
+  if (row_step) {  // last scanline of the char row
     c->ra = 0;
     restarted = crtc_newrow(c);
   } else {
@@ -230,7 +244,16 @@ void crtc_newscanline(crtc_state* c) {
         static_cast<uint16_t>(((c->reg[12] << 8) | c->reg[13]) & 0x3FFF);
   // The split base wins over the per-row += R1 (and the type-1 reload), but not
   // over a genuine frame restart, which has already reloaded R12/R13.
-  if (split_here && !restarted) c->ma_row = c->split_addr_snap;
+  if (split_here && !restarted) {
+    c->ma_row = c->split_addr_snap;
+    c->vs_rows = 0;
+  }
+  uint8_t vscroll = 0;
+  if (c->asic && asic_vid_active(c->asic))
+    asic_vid_scroll(c->asic, nullptr, &vscroll);
+  else
+    c->vs_rows = 0;
+  c->vs_line = vscroll;
 }
 
 // One 1 MHz character cycle.
@@ -356,6 +379,8 @@ void crtc_reset(void* self) {
   c->ma_row = c->ma = 0;
   c->scanline = 0;
   c->plus_split = false;
+  c->vs_line = 0;
+  c->vs_rows = 0;
   c->split_sl_snap = c->split_addr_snap = 0;
   // c->asic persists: the ASIC attachment is board wiring, not machine state.
 }
@@ -391,6 +416,9 @@ void crtc_load(void* self, const void* buf) {
   c->reg_select &= 0x1F;
   c->ra &= 0x1F;
   c->vcc &= 0x7F;
+  // (A blob from before the soft scroll's row count has padding there.)
+  c->vs_line &= 0x07;
+  if (c->vs_rows < -8 || c->vs_rows > 8) c->vs_rows = 0;
   hw_load::norm_bool(c->in_hsync);
   hw_load::norm_bool(c->in_vsync);
   hw_load::norm_bool(c->in_vta);
@@ -524,23 +552,10 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
         const bool row_active = (skew != 0xFF) && (c->vcc < c->reg[6]);
         const int w0 = skew;
         const int w1 = static_cast<int>(skew) + c->reg[1];
-        // apply_vscroll, hoisted: ra is span-constant, so the adjusted ra and
-        // the +R1 row spill are too.
+        // apply_vscroll, hoisted: ra and the row count are span-constant.
         uint16_t ma_bump = 0;
         uint8_t ra_out = c->ra;
-        if (c->asic && asic_vid_active(c->asic)) {
-          uint8_t vscroll = 0;
-          asic_vid_scroll(c->asic, nullptr, &vscroll);
-          if (vscroll != 0) {
-            const int ra_eff = c->ra + vscroll;
-            if (ra_eff <= c->reg[9]) {
-              ra_out = static_cast<uint8_t>(ra_eff);
-            } else {
-              ra_out = static_cast<uint8_t>(ra_eff - (c->reg[9] + 1));
-              ma_bump = c->reg[1];
-            }
-          }
-        }
+        vscroll_fetch(c, &ra_out, &ma_bump);
         const uint8_t base_levels =
             static_cast<uint8_t>(c->in_vsync ? CRTC_LVL_VSYNC : 0);
         const uint16_t line = c->scanline;
