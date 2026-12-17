@@ -107,6 +107,13 @@ bool Machine::build(const uint8_t* rom, size_t rom_len) {
   ga_attach_asic(&gdev_, &adev_);    // Plus PRI deference (no-op on models 0-2)
   mem_attach_asic(&mdev_,
                   &adev_);  // Plus RMR2 low-ROM remap gate (no-op sans cart)
+  // The Plus DMA reads its lists as the CPU would, without its bus.
+  asic_attach_dma_read(
+      &adev_,
+      [](const void* mem, uint16_t addr) {
+        return mem_peek_cpu(static_cast<const Device*>(mem), addr);
+      },
+      &mdev_);
 
   mem_load_lower_rom(&mdev_, rom, 0x4000);           // OS at 0x0000
   mem_load_upper_rom(&mdev_, rom + 0x4000, 0x4000);  // BASIC at 0xC000
@@ -678,6 +685,13 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // sequencer in its BUSAK slot), so a PPI-chain heuristic would sleep through
   // DMA PSG writes.
   bool ay_edge = false;
+  // The ASIC's AY claim: the PPI yields while it is up and must re-drive its
+  // lines the cycle it drops (ppi_tick reads it from the committed bus).
+  bool ay_dma = false;
+  if (wk_asic_on_) {
+    ay_dma = cur.ay_dma || wk_ay_dma_;
+    wk_ay_dma_ = cur.ay_dma;
+  }
   if (wk_ppi_ran_ || wk_psg_ran_ || wk_asic_on_) {
     const uint16_t ay_in =
         static_cast<uint16_t>((cur.ay.bdir ? 0x1000 : 0) |
@@ -699,7 +713,7 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // itself would feed the predicate back into itself and hold the device
   // awake forever (found by profile: PPI+PSG were ~11% of the frame).
   const bool ppi_cause =
-      io || busak_edge ||
+      io || busak_edge || ay_dma ||
       (cur.cpu.iorq && cur.cpu.rd && (wk_crtc_woke_ || wk_tape_woke_));
   bool w_ppi = ppi_cause || wk_ppi_woke_;
   // `|| w_ppi` keeps the shared ay.da single-held (the da hold below assumes

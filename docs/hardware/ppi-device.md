@@ -190,8 +190,8 @@ then pulse BDIR-only (0x80).
 
 ## Batch contract (RunTier::Fast)
 
-- **Pure event device**: runs only on its I/O accesses (and BUSAK handovers
-  on a Plus). Port writes apply immediately — the per-cycle drive-then-latch
+- **Pure event device**: runs only on its I/O accesses (and, on a Plus,
+  the ASIC DMA's AY claims and BUSAK handovers). Port writes apply immediately — the per-cycle drive-then-latch
   publish (outputs driven from pre-write state for one tick, bestiary class
   a) is a bus-pipeline artifact with no observable counterpart at
   instruction granularity: the next possible consumer is a later

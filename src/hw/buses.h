@@ -135,6 +135,11 @@ typedef struct Bus {
   SerialBus serial;
   PenBus pen;
   Clocks clk;
+  /* The Plus ASIC's DMA claims the AY bus (bdir/bc1/da): the PPI does not
+   * drive them on the cycles after this is asserted. The ASIC asserts it one
+   * cycle before it drives the AY lines, and on each cycle it drives them.
+   * (Last, in what was padding: the bus keeps its size and layout.) */
+  bool ay_dma;
 } Bus;
 
 #ifdef __cplusplus

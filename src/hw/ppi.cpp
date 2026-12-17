@@ -117,17 +117,21 @@ void ppi_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
 
   // Publish the AY-bus outputs every cycle so the PSG sees a stable bus.
   // Port C upper drives BDIR/BC1; the lower nibble selects the keyboard row.
-  // EXCEPT while BUSAK is granted: a DMA master (the Plus ASIC sound sequencer)
-  // has taken the bus and drives the AY bus in its slot. The PPI yields so the
-  // two never contend — the arbitration rule for the AY bus's second master
-  // (asic-device.md §1, §4). The CPU is halted during BUSAK, so the PPI's Port
-  // C is not changing and nothing is lost by not driving it.
+  // EXCEPT while the Plus ASIC's DMA sound sequencer claims the AY bus
+  // (Bus.ay_dma) or a DMA master holds BUSAK: it drives the AY bus in its
+  // slot, and the PPI yields so the two never contend — the arbitration rule
+  // for the AY bus's second master (asic-device.md §1, §4). The CPU keeps
+  // running through the ASIC's slot; a write to Port C then still latches
+  // here and reaches the AY when the claim ends.
   if (!in->cpu.busak) {
-    out->ay.bdir = (p->portC & 0x80) != 0;
-    out->ay.bc1 = (p->portC & 0x40) != 0;
+    // (The keyboard row is not the AY bus's: the DMA's claim leaves it.)
     out->ay.kbd_row = static_cast<uint8_t>(p->portC & 0x0F);
-    if (!portA_input(p))
-      out->ay.da = p->portA;  // Port A output → present data to AY
+    if (!in->ay_dma) {
+      out->ay.bdir = (p->portC & 0x80) != 0;
+      out->ay.bc1 = (p->portC & 0x40) != 0;
+      if (!portA_input(p))
+        out->ay.da = p->portA;  // Port A output → present data to AY
+    }
   }
 
   // Cassette wires: PC4 = motor relay, PC5 = write data (Port C upper output).

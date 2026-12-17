@@ -236,7 +236,11 @@ device logic reads as plain boolean (`if (in.cpu.mreq && in.cpu.rd)`).
 | `kbd_row` | 4 | PPI (Port C bits 0..3) | selected keyboard row |
 | `row_ext` | 8 | wired-AND, connector devices | external column lines of the selected row, idle 0xFF — joystick-port peripherals pull bits LOW, the PSG ANDs them into the port-A read (amx-mouse-device.md §1) |
 
-`Bus = { CpuBus cpu; VidBus vid; RamBus ram; AyBus ay; TapeBus tape; Clocks clk; }`
+On a Plus the ASIC's DMA is a second driver of `da`/`bdir`/`bc1`: it asserts
+`Bus.ay_dma` (a line of its own, after `clk`) to claim them, and the PPI does
+not drive them while the committed bus carries the claim (asic-device.md §1).
+
+`Bus = { CpuBus cpu; VidBus vid; RamBus ram; AyBus ay; TapeBus tape; SerialBus serial; PenBus pen; Clocks clk; bool ay_dma; }`
 
 ---
 

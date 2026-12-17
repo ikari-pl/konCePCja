@@ -316,8 +316,9 @@ stateDiagram-v2
     Fetch --> Stopped : opcode == STOP
     Fetch --> Disabled : dma_enabled[c] cleared (&6C0F)
     note right of Fetch
-      To read RAM it raises busrq → Z80 grants busak
-      at t==0 (z80.cpp:2052). THE bus-master interlock.
+      It reads RAM through its attached read, beside
+      the CPU (no busrq), and claims the AY bus
+      (Bus.ay_dma) between the CPU's PPI cycles.
     end note
 ```
 
@@ -377,7 +378,7 @@ stateDiagram-v2
     GA --> Z80 : cpu.irq → Z80 accepts at next M1 T1 (iff1 && !ei_delay)
     Z80 --> GA : IACK (m1 && iorq) → sl_count &= 0x1F, irq_line=false
     CRTC --> ASIC : vid.hsync edge clocks the DMA sequencer
-    ASIC --> Z80 : busrq → Z80 grants busak at t==0, DMA becomes bus master
+    ASIC --> PPI : ay_dma claim → the PPI leaves the AY bus to the DMA
     ASIC --> CRTC : split_line / split_addr → ma_row swap (attach ref)
     ASIC --> Z80 : PRI raster → cpu.irq (defers the GA's fixed counter, Plus)
 ```
@@ -403,9 +404,10 @@ stateDiagram-v2
 6. **Z80 IACK → GA counter reset.** on interrupt acknowledge the GA does
    `sl_count &= 0x1F` (`gate_array.cpp:120`) — the acknowledge feeds *back* into
    the counter FSM.
-7. **ASIC DMA → Z80 bus.** the sequencer raises `busrq`; the Z80 grants `busak`
-   at `t == 0` and holds (`z80.cpp:2046-2058`). The comment there names the
-   master explicitly: "a DMA master — the Plus ASIC's sound sequencer".
+7. **ASIC DMA → AY bus.** the sequencer claims the AY bus (`Bus.ay_dma`)
+   between the CPU's PPI cycles and the PPI yields it (`ppi_tick`). It does
+   not take the CPU's bus: the Z80's BUSRQ/BUSAK hold (`z80.cpp`) stays for
+   other masters.
 8. **ASIC split → CRTC address.** `crtc_attach_asic` gives the CRTC an ASIC
    reference; `snapshot_split()` latches `split_line/split_addr` per frame
    (`crtc.cpp:124-134`), applied at `scanline == split_sl_snap`.

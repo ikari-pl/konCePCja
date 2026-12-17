@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>
@@ -329,5 +330,64 @@ TEST(FastTierMachine, PlusDmaIntClearedByPageWriteIsNotTakenStale) {
     EXPECT_EQ(t.m.peek_mem(0x9003) & 0x40, 0) << "DCSR bit 6 cleared";
     EXPECT_EQ(t.m.peek_mem(0x9001), 0)
         << "an interrupt was accepted after the DCSR write released it";
+  }
+}
+
+// The Plus DMA takes no time from the CPU (a GX4000 runs a timed loop at the
+// same speed with the DMA playing or not). A synthetic cartridge: channel 0
+// plays REPEAT 4095 / LOAD 8,&0F / LOOP (a LOAD every other line), or is left
+// off, while the CPU counts round a fixed loop. The counts after ten frames
+// must be the same.
+namespace {
+
+std::vector<uint8_t> dma_free_cart(bool play) {
+  std::vector<uint8_t> c = dma_clear_cart();  // the same start-up
+  auto put = [&c](uint16_t at, std::initializer_list<uint8_t> b) {
+    for (uint8_t v : b) c[at++] = v;
+  };
+  std::fill(c.begin() + 0x0038, c.begin() + 0x0042, 0);  // no handler needed
+  std::fill(c.begin() + 0x0200, c.begin() + 0x0300, 0);
+  const uint8_t on = play ? 1 : 0;
+  put(0x0200, {0x21, 0xFF, 0x2F, 0x22, 0x00, 0x80,  // &8000: REPEAT 4095
+               0x21, 0x0F, 0x08, 0x22, 0x02, 0x80,  // &8002: LOAD 8,&0F
+               0x21, 0x01, 0x40, 0x22, 0x04, 0x80,  // &8004: LOOP
+               0xAF, 0x32, 0x00, 0x6C,              // SAR0 low = 0
+               0x32, 0x02, 0x6C,                    // prescaler 0
+               0x3E, 0x80, 0x32, 0x01, 0x6C,        // SAR0 high = &80
+               0x3E, on,   0x32, 0x0F, 0x6C,        // DCSR: channel 0 or none
+               0x21, 0x00, 0x00,                    // LD HL,0
+               0x23, 0x22, 0x00, 0x90,              // loop: INC HL
+               0x18, 0xFA});                        //   (&9000)=HL : JR loop
+  return c;
+}
+
+}  // namespace
+
+// Per-cycle tiers only: a frame with the DMA on runs per cycle even under
+// Fast, and a batched frame ends with the CPU a step ahead, so a Fast run of
+// the DMA-off cart would count one more without any time taken.
+TEST(FastTierMachine, PlusDmaTakesNoTimeFromTheCpu) {
+  for (const auto tier : {subcycle::Machine::RunTier::Faithful,
+                          subcycle::Machine::RunTier::Wake}) {
+    SCOPED_TRACE(tier == subcycle::Machine::RunTier::Wake ? "Wake"
+                                                          : "Faithful");
+    int count[2] = {0, 0};
+    for (const bool play : {false, true}) {
+      const std::vector<uint8_t> cart = dma_free_cart(play);
+      Twin t;
+      ASSERT_TRUE(t.m.build(cart.data(), 0x8000));
+      t.m.attach_cartridge(cart.data(), cart.size());
+      t.m.set_asic(true);
+      t.m.attach_framebuffer(t.fb.data(), subcycle::kFbWidth,
+                             subcycle::kFbHeight);
+      t.m.set_run_tier(tier);
+      for (int f = 0; f < 10; ++f) t.frame();
+      PsgRegs pr{};
+      psg_peek(t.m.psg(), &pr);
+      EXPECT_EQ(pr.reg[8], play ? 0x0F : 0x00) << "the DMA played or not";
+      count[play ? 1 : 0] = t.m.peek_mem(0x9000) | (t.m.peek_mem(0x9001) << 8);
+    }
+    EXPECT_GT(count[0], 1000) << "the CPU's loop ran";
+    EXPECT_EQ(count[1], count[0]) << "the DMA took time from the CPU";
   }
 }
