@@ -690,12 +690,68 @@ TEST(Video, PlusVscrollOffsetsFetchRa) {
   for (int t = 0; t < 400000 && !checked; ++t) {
     board_tick(&board);
     crtc_peek(&cdev, &cr);
-    if (cr.ra == 0 && board.bus.vid.dispen && !board.bus.vid.hsync) {
+    // (taken at a scanline's start: the row after the first)
+    if (cr.ra == 0 && cr.vcc != 0 && board.bus.vid.dispen &&
+        !board.bus.vid.hsync) {
       EXPECT_EQ(board.bus.vid.ra, 2u) << "vscroll offsets the fetched RA";
       checked = true;
     }
   }
   EXPECT_TRUE(checked) << "reached an active RA=0 cell";
+}
+
+// Plus vertical soft scroll changed within a char row: the ASIC moves to the
+// next row only when a shown raster line passes R9, not where RA + vscroll
+// does (a GX4000 video, AceDL). vscroll 5 from RA 4 shows RA 1-4 of the same
+// row, then, from the CRTC's next row, RA 5-7 of the row before, then RA 0 of
+// the CRTC's row.
+TEST(Video, PlusVscrollChangedInARowKeepsTheRow) {
+  std::vector<uint8_t> gmem(ga_state_size());
+  Device gdev = ga_init(gmem.data());
+  std::vector<uint8_t> cmem(crtc_state_size());
+  Device cdev = crtc_init(cmem.data());
+  std::vector<uint8_t> amem(asic_state_size());
+  Device adev = asic_init(amem.data());
+
+  Board board;
+  board_init(&board);
+  board_add(&board, gdev);
+  board_add(&board, cdev);
+  board_add(&board, adev);
+  board_reset(&board);
+  crtc_attach_asic(&cdev, &adev);
+  asic_set_plugged(&adev, 1);
+
+  const uint8_t std_regs[10] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+  for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(&cdev, i, std_regs[i]);
+  crtc_poke_reg(&cdev, 12, 0x30);
+  bus_unlock(&board);
+
+  // RA 3 of row 1, after its display: vscroll 5 for the lines that follow.
+  CrtcRegs cr{};
+  int t = 0;
+  for (; t < 400000; ++t) {
+    board_tick(&board);
+    crtc_peek(&cdev, &cr);
+    if (cr.vcc == 1 && cr.ra == 3 && cr.hcc == 50) break;
+  }
+  ASSERT_LT(t, 400000) << "reached row 1, RA 3";
+  bus_pgwrite(&board, 0x6804, 5 << 4);
+
+  int seen = 0;
+  for (; t < 400000 && seen != 0xFF; ++t) {
+    board_tick(&board);
+    crtc_peek(&cdev, &cr);
+    if (!board.bus.vid.dispen || board.bus.vid.hsync || cr.hcc != 10) continue;
+    const int line = (cr.vcc - 1) * 8 + cr.ra;  // 4..11: RA 4 of row 1 on
+    if (line < 4 || line > 11 || (seen >> (line - 4) & 1)) continue;
+    seen |= 1 << (line - 4);
+    const int back = ((cr.ma - board.bus.vid.ma) & 0x3FFF) / 40;
+    EXPECT_EQ(board.bus.vid.ra, (cr.ra + 5) % 8) << "line " << line;
+    EXPECT_EQ(back, line >= 8 && line < 11 ? 1 : 0)
+        << "line " << line << ": rows back";
+  }
+  EXPECT_EQ(seen, 0xFF) << "saw RA 4 of row 1 to RA 3 of row 2";
 }
 
 namespace {
