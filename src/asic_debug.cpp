@@ -142,6 +142,10 @@ std::string asic_dump_all() {
   out << "locked=" << (asic.locked ? 1 : 0) << "\n";
   out << "hscroll=" << asic.hscroll << " vscroll=" << asic.vscroll
       << " extend_border=" << (asic.extend_border ? 1 : 0) << "\n";
+  char split[48];
+  snprintf(split, sizeof(split), "split_line=%d split_addr=%04X\n",
+           static_cast<int>(asic.split_line), asic.split_addr & 0x3FFF);
+  out << split;
   out << "[sprites]\n" << asic_dump_sprites() << "\n";
   out << "[dma]\n" << asic_dump_dma() << "\n";
   out << "[interrupts]\n" << asic_dump_interrupts() << "\n";
