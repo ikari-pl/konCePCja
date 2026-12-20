@@ -2504,6 +2504,13 @@ struct BatchEngine {
     for (;;) {
       z->run_micro();
       if (z->mc == z80_state::MC::M1) return;
+      if (z->mc == z80_state::MC::WRITE && io->defer_write &&
+          io->defer_write(io->ctx, z->mc_addr, z->mc_wval)) {
+        // req_write has already set up the per-cycle state (including
+        // t = 0). Leave step alone until that engine completes the write.
+        align_mem();
+        return;
+      }
       satisfy();
       z->step++;
     }

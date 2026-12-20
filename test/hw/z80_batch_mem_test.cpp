@@ -247,3 +247,58 @@ TEST(Z80BatchMem, GridOriginAfterBusGrant) {
     EXPECT_EQ(z80_batch_tstates(&zdev), origin + 20);
   }
 }
+
+// An enable can be either byte of LD (nn),HL. The batch driver must leave
+// that byte pending and the board must finish exactly the remaining cycles.
+TEST(Z80BatchMem, PendingWriteResumesOnTheBoard) {
+  constexpr uint16_t kEnable = 0x6C0F;
+  for (int first = 0; first <= 1; ++first) {
+    SCOPED_TRACE(first);
+    MemSide side;
+    seed_side(side);
+    const uint16_t address = static_cast<uint16_t>(kEnable - first);
+    mem_write_ram(&side.dev, kProg, 0x22);
+    mem_write_ram(&side.dev, kProg + 1, static_cast<uint8_t>(address));
+    mem_write_ram(&side.dev, kProg + 2, static_cast<uint8_t>(address >> 8));
+    mem_write_ram(&side.dev, kProg + 3, 0x76);  // HALT
+    std::vector<uint8_t> zmem(z80_state_size()), gmem(ga_state_size());
+    Device zdev = z80_init(zmem.data());
+    Device gdev = ga_init(gmem.data());
+    Board board;
+    board_init(&board);
+    board_add(&board, gdev);
+    board_add(&board, side.dev);
+    board_add(&board, zdev);
+    board_reset(&board);
+    Z80Regs init = start_regs();
+    init.hl = 0x0201;
+    z80_poke(&zdev, &init);
+
+    const Z80BatchIO bio{
+        &side.dev,
+        fmem_read,
+        fmem_write,
+        fio_read,
+        fio_write,
+        nullptr,
+        0,
+        [](void*, uint16_t addr, uint8_t) -> int { return addr == kEnable; }};
+    const uint32_t elapsed = z80_batch_step(&zdev, &bio, 0, 0xFF, 1);
+    EXPECT_EQ(elapsed, 12u + 4u * first);
+    ASSERT_FALSE(z80_batch_ready(&zdev));
+    EXPECT_EQ(mem_read_ram(&side.dev, kEnable), 0xA1);
+    if (first) EXPECT_EQ(mem_read_ram(&side.dev, address), 1);
+
+    Z80Regs r{};
+    for (int tick = 0; tick < 100; ++tick) {
+      board_tick(&board);
+      z80_peek(&zdev, &r);
+      if (r.halted) break;
+    }
+    ASSERT_TRUE(r.halted);
+    EXPECT_EQ(r.instr_count, 2u);
+    EXPECT_EQ(r.tstates, 24u);
+    EXPECT_EQ(mem_read_ram(&side.dev, address), 1);
+    EXPECT_EQ(mem_read_ram(&side.dev, address + 1), 2);
+  }
+}
