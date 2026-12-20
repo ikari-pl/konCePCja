@@ -1309,7 +1309,15 @@ def test_silent_controller_is_dropped() -> None:
         # Silence. The server says why, then closes.
         frame = a.read_frame()
         waited = time.monotonic() - last_frame
-        assert frame.opcode == kc.OP_ERROR and frame.id == 0, frame
+        # The server frees control before it stops sending events to this
+        # client. Its own departure can reach it just before the final ERROR.
+        if (frame.kind, frame.opcode) == (kc.KIND_EVENT, kc.EVT_CONTROL_CHANGED):
+            event = kc.Event.decode(frame)
+            assert (event.controller, event.previous, event.reason) == (
+                0, hello_a.client_id, kc.CONTROL_LEFT), event
+            frame = a.read_frame()
+        assert (frame.kind, frame.opcode, frame.id) == (
+            kc.KIND_RESPONSE, kc.OP_ERROR, 0), frame
         assert frame.status == kc.IDLE_TIMEOUT, kc.status_name(frame.status)
         assert frame.message
         assert waited >= timeout_s - 0.05, (
@@ -1317,7 +1325,7 @@ def test_silent_controller_is_dropped() -> None:
         try:
             a.read_frame()
             raise AssertionError('the connection stayed open')
-        except (KcpcClosed, OSError):
+        except (KcpcClosed, ConnectionError):
             pass
 
         # The observer said nothing for all that time and is still there;
