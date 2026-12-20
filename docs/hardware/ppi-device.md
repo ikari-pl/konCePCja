@@ -188,10 +188,16 @@ indexed by `ay.kbd_row`. See `psg-device.md` §keyboard. Writing an AY register 
 mirror image: keep Port A **output**, latch the address (0xC0), set Port A to the value,
 then pulse BDIR-only (0x80).
 
+During a Plus DMA claim the PPI continues to drive the keyboard row and
+holds the last AY input in `dma.held_da`. Port A reads see this byte during
+`dma.ay_drive` and through the first cycle after release, while the PSG
+responds. Port writes still update the PPI latches (asic-device.md §1).
+
 ## Batch contract (RunTier::Fast)
 
-- **Pure event device**: runs only on its I/O accesses (and, on a Plus,
-  the ASIC DMA's AY claims and BUSAK handovers). Port writes apply immediately — the per-cycle drive-then-latch
+- **Pure event device**: the batch driver visits the PPI on I/O accesses.
+  Active DMA uses the per-cycle loop. Port writes apply immediately — the
+  per-cycle drive-then-latch
   publish (outputs driven from pre-write state for one tick, bestiary class
   a) is a bus-pipeline artifact with no observable counterpart at
   instruction granularity: the next possible consumer is a later

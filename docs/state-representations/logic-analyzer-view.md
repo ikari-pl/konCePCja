@@ -35,8 +35,8 @@ The truths that only exist *between* the register snapshots:
   doesn't see it until the *next* cycle. That one-cycle overlay-latch settle is
   a real hardware race the scope shows and a register table erases.
 - **Exact sub-µs ordering of BUSRQ→BUSAK→drive.** DMA arbitration is a
-  three-cycle handshake (ASIC asserts, CPU grants next cycle, ASIC drives the
-  cycle after). Nowhere in a register dump does that ordering survive.
+  three-cycle handshake at a machine-cycle boundary (a master requests,
+  the CPU grants, the master drives). Nowhere in a register dump does that ordering survive.
 
 The instrument that matches this data is a **logic analyzer**: signal names down
 the left, time (master cycles, gridded into the 0..15 phase window) across the
@@ -246,18 +246,18 @@ star example of sub-µs ordering:
 
 ```
 cycle     │ N   N+1  N+2  N+3  N+4  ...  M   M+1  M+2 │
-cpu.busrq │▁▁▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▁▁▁▁▁▁│ ASIC drives (sound DMA)
+cpu.busrq │▁▁▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▁▁▁▁▁▁│ external master requests
 cpu.busak │▁▁▁▁▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▁▁▁▁│ Z80 grants 1 hop later, holds
-cpu.addr  │ Z80 │·tri·│ ASIC-drives-A ──── │·tri·│ Z80 │
-cpu.mreq  │▁▁▁▁▁▁▁▁▁▁▔▔▔▔▔▔▔▔▔▁▁▁▁▁▁▁▁▁▁▁▁│ ASIC's transfer strobes
+cpu.addr  │ Z80 │·tri·│ master addr   ──── │·tri·│ Z80 │
+cpu.mreq  │▁▁▁▁▁▁▁▁▁▁▔▔▔▔▔▔▔▔▔▁▁▁▁▁▁▁▁▁▁▁▁│ master's transfer strobes
 cpu.wr    │▁▁▁▁▁▁▁▁▁▁▁▔▔▔▔▔▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁│
-          │ ▲busrq   ▲busak  ▲ASIC now owns    ▲busrq drops  ▲Z80 resumes
+          │ ▲busrq   ▲busak  ▲master owns      ▲busrq drops  ▲Z80 resumes
           │  seen     granted  the bus          →CPU reclaims  its next M-cycle
 ```
 
 Read the ordering straight off the columns: `busrq` rises at cycle N, the CPU
 (which reads the *committed previous* bus) can only respond at N+1 by raising
-`busak`, and the ASIC (seeing `busak` on its own next tick) only starts driving
+`busak`, and the master (seeing `busak` on its own next tick) only starts driving
 `addr/mreq/wr` at N+2. That two-cycle latency **is** the bus-mastering
 handshake, and it is invisible to any snapshot-based view. Set the trigger to
 "`busak` rising, 512 pre / 512 post" and this whole exchange lands centred in

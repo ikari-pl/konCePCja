@@ -22,6 +22,8 @@
 #include <initializer_list>
 #include <vector>
 
+#include "hw/asic.h"
+#include "hw/crtc.h"
 #include "hw/psg.h"
 #include "subcycle/machine.h"
 
@@ -389,5 +391,80 @@ TEST(FastTierMachine, PlusDmaTakesNoTimeFromTheCpu) {
     }
     EXPECT_GT(count[0], 1000) << "the CPU's loop ran";
     EXPECT_EQ(count[1], count[0]) << "the DMA took time from the CPU";
+  }
+}
+
+// Drive PPI cycles at a precise offset from the committed claim, with the
+// CPU parked in HALT. Read the joystick through the real PPI and PSG in
+// one slot, switch to another keyboard row during the next LOAD.
+TEST(FastTierMachine, PlusDmaHandsTheAyBusBackToThePpi) {
+  using Tier = subcycle::Machine::RunTier;
+  for (auto tier : {Tier::Faithful, Tier::Wake}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    std::vector<uint8_t> rom(0x8000, 0x76);  // HALT
+    Twin t;
+    boot(t, rom, tier);
+    auto& m = t.m;
+    m.set_asic(true);
+    m.recompose_active();
+    ASSERT_EQ(m.effective_run_tier(), tier);
+    const uint8_t regs[] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+    for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(m.crtc(), i, regs[i]);
+    m.set_key_row(9, 0xDE);
+    m.set_key_row(8, 0x7E);
+    m.psg_select(14);
+    m.io_write(0xF700, 0x92);
+    m.io_write(0xF600, 0x49);
+    const Device* asic = m.asic();
+    asic_set_locked(asic, 0);
+    asic_fast_io_write(asic, 0x7F00, 0xB8, -1);
+    asic_fast_io_write(asic, 0xF400, 14, -1);
+    asic_fast_io_write(asic, 0xF600, 0xC0, -1);
+    asic_fast_io_write(asic, 0xF600, 0x49, -1);
+    m.poke_mem(0x8000, 0x0F);  // LOAD 8,15
+    m.poke_mem(0x8001, 8);
+    m.poke_mem(0x8002, 0x0B);  // LOAD 9,11
+    m.poke_mem(0x8003, 9);
+    m.poke_mem(0x8004, 0x20);  // STOP
+    m.poke_mem(0x8005, 0x40);
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6C00, 0, -1));
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6C01, 0x80, -1));
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6C0F, 1, -1));
+
+    struct Probe {
+      Board* board;
+      int slot = 0;
+      int tick = -1;
+      uint8_t samples[12]{};
+    } probe{m.board()};
+    m.set_cycle_hook(
+        [](void* ctx, uint64_t) {
+          auto& p = *static_cast<Probe*>(ctx);
+          auto& bus = p.board->bus;
+          if (bus.ay_dma && !bus.dma.ay_drive) {
+            ++p.slot;
+            p.tick = 0;
+          }
+          if (p.tick < 0 || p.tick > 12) return;
+          if (p.slot == 1 && p.tick > 0) p.samples[p.tick - 1] = bus.cpu.data;
+          if (p.tick++ == 12) return;
+          bus.cpu.iorq = true;
+          bus.cpu.rd = p.slot == 1;
+          bus.cpu.wr = p.slot == 2;
+          bus.cpu.addr = bus.cpu.rd ? 0xF400 : 0xF600;
+          if (bus.cpu.wr) bus.cpu.data = 0x48;
+        },
+        &probe);
+    t.frame();
+    m.set_cycle_hook(nullptr, nullptr);
+    ASSERT_EQ(probe.slot, 2);
+    for (uint8_t v : probe.samples) EXPECT_EQ(v, 0xDE);
+    EXPECT_EQ(m.board()->bus.ay.kbd_row, 8);
+    EXPECT_EQ(m.board()->bus.ay.da, 0x7E);
+    PsgRegs pr{};
+    psg_peek(m.psg(), &pr);
+    EXPECT_EQ(pr.sel, 14);
+    EXPECT_EQ(pr.reg[8], 15);
+    EXPECT_EQ(pr.reg[9], 11);
   }
 }

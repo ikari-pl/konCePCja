@@ -71,7 +71,7 @@ struct asic_state {
   uint16_t dma_tick_cycles[3] = {0};  // prescaler sub-counter within a PAUSE
   uint8_t dma_int[3] = {0};           // channel raised an INT
 
-  // DMA engine FSM (drives the bus as a master, one burst per scanline).
+  // DMA engine FSM (one burst per scanline).
   uint8_t dma_phase = 0;  // DmaPhase
   uint8_t dma_cur = 0;    // channel being serviced this burst
   uint8_t dma_lo = 0;     // latched low byte of the current instruction
@@ -121,16 +121,7 @@ struct asic_state {
   // screen at that moment from the matching pixel (zakcpc HW-35).
   uint8_t pal_phase = 0xFF;
   bool pal_wr_prev = false;  // the palette write strobe's previous cycle (edge)
-
-  // Caller-attached live wiring, never saved (the blob ends before it, so the
-  // saved state keeps its size): how the DMA reads its lists
-  // (asic_attach_dma_read).
-  uint8_t (*dma_read)(const void* ctx, uint16_t addr) = nullptr;
-  const void* dma_read_ctx = nullptr;
 };
-
-// The saved part of asic_state: everything before the live wiring.
-constexpr size_t kAsicSavedSize = offsetof(asic_state, dma_read);
 
 // The pixel offset of a palette write inside the character being shown: one
 // master phase = one 768-wide pixel; calibrated so a Gate Array ink OUT lands
@@ -172,29 +163,24 @@ void snoop_psg_select(asic_state* a, uint16_t port, uint8_t val) {
 // of the AY bus and a 2-cycle PSG write over it. The DMA takes no time from
 // the CPU: a GX4000 runs a timed loop at the same speed with the DMA playing
 // or not, not a microsecond a line lost (a test cartridge), so the lists are
-// read without the CPU's bus (dma_read: memory as the CPU would read it) and
+// read through the banked DMA port without using the CPU bus and
 // BUSRQ is never raised.
 enum DmaPhase : uint8_t {
   DMA_IDLE = 0,
-  DMA_WAIT_BUSAK,  // (the name kept for saved blobs) the cycle the burst starts
-  DMA_FETCH0,      // the low byte's address
-  DMA_FETCH0_W,    // memory is responding
-  DMA_FETCH1,      // latch low, the high byte's address
-  DMA_FETCH1_W,    // memory is responding
-  DMA_EXEC,        // latch high, decode + execute
-  DMA_PSG_SEL,     // AY bus: latch the register address (bdir & bc1)
-  DMA_PSG_WR,      // AY bus: write the value (bdir & !bc1)
-  DMA_ADVANCE,     // writeback, then next channel or release the bus
+  DMA_START,     // slot 1 was WAIT_BUSAK in older saved states
+  DMA_FETCH0,    // the low byte's address
+  DMA_FETCH0_W,  // memory is responding
+  DMA_FETCH1,    // latch low, the high byte's address
+  DMA_FETCH1_W,  // memory is responding
+  DMA_EXEC,      // latch high, decode + execute
+  DMA_PSG_SEL,   // AY bus: latch the register address (bdir & bc1)
+  DMA_PSG_WR,    // AY bus: write the value (bdir & !bc1)
+  DMA_ADVANCE,   // writeback, then the next channel or idle
   // Appended, not inserted: dma_phase is saved, so the values above keep the
   // numbers older save blobs hold.
   DMA_PSG_RESEL,  // AY bus: latch the CPU's register again (dma_psg_restore)
   DMA_PSG_CLAIM,  // claim the AY bus (Bus.ay_dma): the PPI yields next cycle
 };
-
-// A byte of the DMA's list: the attached read, or the floating bus if none.
-uint8_t dma_byte(const asic_state* a, uint16_t addr) {
-  return a->dma_read != nullptr ? a->dma_read(a->dma_read_ctx, addr) : 0xFF;
-}
 
 asic_state* self_of(void* self) { return static_cast<asic_state*>(self); }
 
@@ -545,10 +531,10 @@ void dma_service(asic_state* a, const Bus* in, Bus* out) {
     }
     if (!need_bus) return;
     a->dma_cur = 0;
-    a->dma_phase = DMA_WAIT_BUSAK;
+    a->dma_phase = DMA_START;
   }
 
-  if (a->dma_phase == DMA_WAIT_BUSAK) {  // the burst's first cycle
+  if (a->dma_phase == DMA_START) {  // the burst's first cycle
     a->dma_phase = dma_seek(a) ? DMA_FETCH0 : DMA_IDLE;
     return;
   }
@@ -556,19 +542,25 @@ void dma_service(asic_state* a, const Bus* in, Bus* out) {
   const uint16_t src = a->dma_source[a->dma_cur];
   switch (a->dma_phase) {
     case DMA_FETCH0:
+      out->dma.addr = src;
+      out->dma.fetch = true;
+      a->dma_phase = DMA_FETCH0_W;
+      break;
     case DMA_FETCH0_W:
-      a->dma_phase = (a->dma_phase == DMA_FETCH0) ? DMA_FETCH0_W : DMA_FETCH1;
+      a->dma_phase = DMA_FETCH1;
       break;
     case DMA_FETCH1:
-      a->dma_lo = dma_byte(a, src);
+      a->dma_lo = in->dma.data;
+      out->dma.addr = static_cast<uint16_t>(src + 1);
+      out->dma.fetch = true;
       a->dma_phase = DMA_FETCH1_W;
       break;
     case DMA_FETCH1_W:
       a->dma_phase = DMA_EXEC;
       break;
     case DMA_EXEC: {
-      const uint16_t instr = static_cast<uint16_t>(
-          a->dma_lo | (dma_byte(a, static_cast<uint16_t>(src + 1)) << 8));
+      const uint16_t instr =
+          static_cast<uint16_t>(a->dma_lo | (in->dma.data << 8));
       a->dma_source[a->dma_cur] =
           static_cast<uint16_t>(a->dma_source[a->dma_cur] + 2);
       const bool load = dma_exec(a, a->dma_cur, instr);
@@ -586,20 +578,22 @@ void dma_service(asic_state* a, const Bus* in, Bus* out) {
       break;
     case DMA_PSG_SEL:  // AY bus: latch the register address (the PPI yields)
       out->ay_dma = true;
+      out->dma.ay_drive = true;
       out->ay.bdir = true;
       out->ay.bc1 = true;
       out->ay.da = a->dma_psg_r;
       a->dma_phase = DMA_PSG_WR;
       break;
     case DMA_PSG_WR:  // AY bus: write the value
-      out->ay_dma = true;
+      out->ay_dma = g_dma_psg_restore;
+      out->dma.ay_drive = true;
       out->ay.bdir = true;
       out->ay.bc1 = false;
       out->ay.da = a->dma_psg_v;
       a->dma_phase = g_dma_psg_restore ? DMA_PSG_RESEL : DMA_ADVANCE;
       break;
     case DMA_PSG_RESEL:  // AY bus: the CPU's selection back
-      out->ay_dma = true;
+      out->dma.ay_drive = true;
       out->ay.bdir = true;
       out->ay.bc1 = true;
       out->ay.da = a->cpu_psg_reg;
@@ -747,14 +741,14 @@ void asic_dev_reset(void* self) {
 }
 
 size_t asic_dev_state_size(const void* /*unused*/) {
-  return kAsicSavedSize + 1;
+  return sizeof(asic_state) + 1;
 }
 void asic_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
   // v5 appends the palette write phase, v4 the PSG selection snoop, v3 the
   // acknowledge state.
   b[0] = 5;
-  std::memcpy(b + 1, self, kAsicSavedSize);
+  std::memcpy(b + 1, self, sizeof(asic_state));
   // vid_gen is a session-local cache key, not machine state: zero it in the
   // blob so saves stay canonical (byte-identical for identical hardware
   // state); every load re-keys it below.
@@ -765,7 +759,7 @@ void asic_load(void* self, const void* buf) {
   const uint32_t live_gen = a->vid_gen;
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] == 5) {
-    std::memcpy(self, b + 1, kAsicSavedSize);
+    std::memcpy(self, b + 1, sizeof(asic_state));
   } else if (b[0] == 4) {
     std::memcpy(self, b + 1, offsetof(asic_state, pal_phase));
   } else if (b[0] >= 1 && b[0] <= 3) {
@@ -802,10 +796,10 @@ void asic_load(void* self, const void* buf) {
   // The blob can come from a file (the .SNA KCDV chunk): keep every field
   // used as an index inside its array.
   if (a->lockpos < 0 || a->lockpos > kLockLen) a->lockpos = 0;
-  if (a->dma_phase > DMA_PSG_RESEL) a->dma_phase = DMA_IDLE;
+  if (a->dma_phase > DMA_PSG_CLAIM) a->dma_phase = DMA_IDLE;
   if (a->dma_cur > 3) a->dma_cur = 0;
-  if (a->dma_cur == 3 && a->dma_phase > DMA_WAIT_BUSAK)
-    a->dma_phase = DMA_IDLE;  // the phases past the grant index dma_cur
+  if (a->dma_cur == 3 && a->dma_phase > DMA_START)
+    a->dma_phase = DMA_IDLE;  // phases after DMA_START index dma_cur
   if (a->classic_pen > 16) a->classic_pen = 0;
   // Sprite pixels are 4-bit palette indices (16 + pixel) and magnifications
   // are 0/1/2/4, exactly as the register-page writes decode them.
@@ -969,14 +963,6 @@ void asic_peek(const Device* dev, AsicRegs* out) {
   out->vscroll = a->vscroll;
   out->extend_border = a->extend_border;
   out->int_vector = a->int_vector;
-}
-
-void asic_attach_dma_read(const Device* dev,
-                          uint8_t (*read)(const void* ctx, uint16_t addr),
-                          const void* ctx) {
-  asic_state* a = static_cast<asic_state*>(dev->self);
-  a->dma_read = read;
-  a->dma_read_ctx = ctx;
 }
 
 void asic_set_plugged(const Device* dev, int on) {
@@ -1156,7 +1142,10 @@ uint8_t asic_batch_int_ack(const Device* dev) {
 int asic_dma_active(const Device* dev) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   if (!a->plugged) return 0;
-  return (a->dma_enabled[0] | a->dma_enabled[1] | a->dma_enabled[2]) != 0;
+  // Disabling a channel can leave the final LOAD in flight. Do not enter
+  // the batch tier until the sequencer has finished driving its lines.
+  return a->dma_phase != DMA_IDLE ||
+         (a->dma_enabled[0] | a->dma_enabled[1] | a->dma_enabled[2]) != 0;
 }
 
 void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line) {

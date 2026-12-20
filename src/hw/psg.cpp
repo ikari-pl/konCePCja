@@ -245,9 +245,17 @@ void ay_bus(psg_state* p, const Bus* in, Bus* out) {
   const bool bc1 = in->ay.bc1;
   const uint8_t da = in->ay.da;
 
+  // A DMA command is one complete AY strobe. Preserve the CPU's edge
+  // history so resuming a held Port C write cannot retrigger register 13.
+  if (in->dma.ay_drive) {
+    ay_apply(p, bdir, bc1, da);
+    return;
+  }
   if (bdir != p->bdir_prev || bc1 != p->bc1_prev || da != p->da_prev)
     ay_apply(p, bdir, bc1, da);  // one operation per line-state change
-  if (!bdir && bc1) {            // read: drive the data bus (level)
+  // The claim takes effect on the next bus. A pending CPU read must
+  // leave DA free for the ASIC's register select on that cycle.
+  if (!bdir && bc1 && !in->ay_dma) {
     out->ay.da = ay_read_value(p, in->ay.kbd_row, in->ay.row_ext);
     if (p->sel == 14 && !(p->reg[7] & 0x40))  // port-A input = a keyboard scan
       p->scanned_rows |= static_cast<uint16_t>(1u << (in->ay.kbd_row & 0x0F));

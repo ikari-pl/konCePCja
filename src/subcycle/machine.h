@@ -630,7 +630,6 @@ class Machine {
   bool wk_motor_ = false;   // previous committed tape.motor
   uint16_t wk_ay_ = 0;      // previous committed AY control pack (bdir/bc1/row)
   uint8_t wk_ay_da_ = 0;    // previous committed ay.da
-  bool wk_ay_dma_ = false;  // previous committed ay_dma (the ASIC's AY claim)
   bool wk_z80_ran_ = true;  // Z80 ran last cycle (cpu lines may have moved;
                             // starts true so the first cycle checks)
   bool wk_crtc_woke_ = false;  // CRTC ran last cycle (vid.* may have changed)

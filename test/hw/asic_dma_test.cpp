@@ -1,6 +1,5 @@
 /* asic_dma_test.cpp — the Plus ASIC DMA sound sequencer (increment C-1). The
- * ASIC reads the DMA list through its attached read (asic_attach_dma_read: the
- * board attaches memory as the CPU sees it; here a flat RAM), never raising
+ * ASIC reads the DMA list via its own banked memory port, never raising
  * BUSRQ, and writes the PSG over the AY bus as the second master, claiming it
  * (Bus.ay_dma) so the PPI yields, once per scanline off the HSYNC leading
  * edge. See docs/hardware/asic-device.md §4. */
@@ -10,21 +9,26 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hw/asic.h"
 #include "hw/board.h"
+#include "hw/memory.h"
+#include "hw/ppi.h"
 #include "hw/psg.h"
 
 namespace {
 
-// Flat 64K RAM answering CpuBus reads/writes (banking is the memory Device's
-// job; a flat RAM suffices to prove the DMA drives the address and reads back).
+// Flat 64K RAM answering DmaBus and CpuBus requests (banking is the memory
+// Device's job; a flat RAM suffices to prove the DMA drives the address and
+// reads back).
 struct Ram {
   uint8_t cells[0x10000];
 };
 void ram_tick(void* self, const Bus* in, Bus* out) {
   Ram* r = static_cast<Ram*>(self);
+  if (in->dma.fetch) out->dma.data = r->cells[in->dma.addr];
   if (in->cpu.mreq && in->cpu.wr)
     r->cells[in->cpu.addr] = in->cpu.data;
   else if (in->cpu.mreq && in->cpu.rd)
@@ -36,17 +40,6 @@ void ram_save(const void* s, void* b) { std::memcpy(b, s, sizeof(Ram)); }
 void ram_load(void* s, const void* b) { std::memcpy(s, b, sizeof(Ram)); }
 Device ram_device(Ram* s) {
   return Device{s, "ram", ram_tick, noreset, ram_size, ram_save, ram_load};
-}
-
-// The DMA reads its lists from the flat RAM (the board attaches the memory
-// Device's CPU view the same way).
-void attach_ram(const Device* adev, const Ram* ram) {
-  asic_attach_dma_read(
-      adev,
-      [](const void* r, uint16_t addr) {
-        return static_cast<const Ram*>(r)->cells[addr];
-      },
-      ram);
 }
 
 // HSYNC generator: a rising edge every `period` master cycles (a "scanline").
@@ -135,7 +128,6 @@ TEST(AsicDma, FetchesListWritesPsgAdvancesSource) {
 
   std::vector<uint8_t> amem(asic_state_size());
   Device adev = asic_init(amem.data());
-  attach_ram(&adev, &ram);
   std::vector<uint8_t> pmem(psg_state_size());
   Device pdev = psg_init(pmem.data());
   Hsync hs{0, 64};
@@ -188,7 +180,6 @@ TEST(AsicDma, PauseDelaysTheNextFetch) {
 
   std::vector<uint8_t> amem(asic_state_size());
   Device adev = asic_init(amem.data());
-  attach_ram(&adev, &ram);
   std::vector<uint8_t> pmem(psg_state_size());
   Device pdev = psg_init(pmem.data());
   Hsync hs{0, 64};
@@ -240,7 +231,6 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
 
   std::vector<uint8_t> amem(asic_state_size());
   Device adev = asic_init(amem.data());
-  attach_ram(&adev, &ram);
   std::vector<uint8_t> pmem(psg_state_size());
   Device pdev = psg_init(pmem.data());
   Hsync hs{0, 64};
@@ -289,7 +279,6 @@ TEST(AsicDma, PriRaisesIrqAtScanline) {
 
   std::vector<uint8_t> amem(asic_state_size());
   Device adev = asic_init(amem.data());
-  attach_ram(&adev, &ram);
   Hsync hs{0, 64};
 
   Board board;
@@ -326,7 +315,6 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
   std::memset(ram.cells, 0, sizeof(ram.cells));
   std::vector<uint8_t> amem(asic_state_size());
   Device adev = asic_init(amem.data());
-  attach_ram(&adev, &ram);
   Hsync hs{0, 64};
   Board board;
   board_init(&board);
@@ -360,7 +348,6 @@ TEST(AsicDma, PriLineZeroDefersToGateArray) {
   std::memset(ram.cells, 0, sizeof(ram.cells));
   std::vector<uint8_t> amem(asic_state_size());
   Device adev = asic_init(amem.data());
-  attach_ram(&adev, &ram);
   Hsync hs{0, 64};
   Board board;
   board_init(&board);
@@ -386,7 +373,6 @@ TEST(AsicDma, PriReArmsEachFrame) {
   std::memset(ram.cells, 0, sizeof(ram.cells));
   std::vector<uint8_t> amem(asic_state_size());
   Device adev = asic_init(amem.data());
-  attach_ram(&adev, &ram);
   Hsync hs{0, 64, 8};  // 8 scanlines per frame
   Board board;
   board_init(&board);
@@ -435,7 +421,6 @@ struct DmaRig {
 
   DmaRig() {
     adev = asic_init(amem.data());
-    attach_ram(&adev, &ram);
     pdev = psg_init(pmem.data());
     board_init(&board);
     board_add(&board, ram_device(&ram));
@@ -898,8 +883,102 @@ TEST(AsicDmaPsg, ClaimWaitsForTheCpusPpiCycle) {
   PsgRegs pr{};
   psg_peek(&r.pdev, &pr);
   EXPECT_EQ(pr.reg[8], 0) << "the LOAD waited";
+  // A save here is past the source increment but before the AY write.
+  // Restoring as idle would skip the LOAD and go straight to STOP.
+  std::vector<uint8_t> blob(r.adev.state_size(r.adev.self));
+  r.adev.save(r.adev.self, blob.data());
+  r.adev.load(r.adev.self, blob.data());
   r.board.bus = bus_resting();
   r.run(300);
   psg_peek(&r.pdev, &pr);
   EXPECT_EQ(pr.reg[8], 0x0F) << "and landed after the cycle";
+}
+
+// Issue a real CPU write on the DMA address tick, or one tick later.
+// Memory commits the former before answering the fetch. The latter must
+// miss it, regardless of which device the scheduler calls first.
+TEST(AsicDma, FetchAndCpuWriteHaveTheSameOrderInBothTickOrders) {
+  for (bool memory_first : {false, true}) {
+    for (bool high : {false, true}) {
+      for (bool late : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "memory first " << memory_first << " high " << high
+                     << " late " << late);
+        std::vector<uint8_t> amem(asic_state_size()), mmem(mem_state_size()),
+            pmem(psg_state_size());
+        Device asic = asic_init(amem.data());
+        Device ram = mem_init(mmem.data());
+        Device psg = psg_init(pmem.data());
+        Board board{};
+        board_init(&board);
+        board_add(&board, memory_first ? ram : asic);
+        board_add(&board, memory_first ? asic : ram);
+        board_add(&board, psg);
+        board_reset(&board);
+        asic_set_plugged(&asic, 1);
+        unlock(&board);
+        // Config 2 places the whole list in expansion RAM. A fetch from
+        // the unbanked video view would read zero for both bytes.
+        std::vector<uint8_t> expansion(0x10000);
+        mem_attach_expansion(&ram, expansion.data(), expansion.size());
+        mem_fast_io_write(&ram, 0x7F00, 0xC2);
+        mem_poke_cpu(&ram, 0x8000, 7);
+        mem_poke_cpu(&ram, 0x8001, 8);
+        pgwrite(&board, 0x6C00, 0);
+        pgwrite(&board, 0x6C01, 0x80);
+        pgwrite(&board, 0x6C0F, 1);
+        board.bus.vid.hsync = true;
+        for (int tick = 0; tick < 16; ++tick) {
+          if (tick == (high ? 3 : 1) + late) {
+            board.bus.cpu.mreq = board.bus.cpu.wr = true;
+            board.bus.cpu.addr = high ? 0x8001 : 0x8000;
+            board.bus.cpu.data = high ? 9 : 11;
+          }
+          board_tick(&board);
+          ASSERT_FALSE(board.bus.cpu.busrq);
+        }
+        PsgRegs pr{};
+        psg_peek(&psg, &pr);
+        EXPECT_EQ(mem_read_ram(&ram, 0x8000), 0);
+        EXPECT_EQ(mem_read_ram(&ram, 0x8001), 0);
+        EXPECT_EQ(mem_peek_cpu(&ram, high ? 0x8001 : 0x8000), high ? 9 : 11);
+        EXPECT_EQ(pr.reg[high && !late ? 9 : 8], high || late ? 7 : 11);
+      }
+    }
+  }
+}
+
+// Start an input cycle just after the claim. The CPU sees the joystick
+// while the ASIC selects and writes a completely different AY register.
+TEST(AsicDmaPsg, PortAStaysOnTheJoystickThroughoutALoad) {
+  for (bool asic_first : {false, true}) {
+    SCOPED_TRACE(asic_first);
+    DmaRig r;
+    std::vector<uint8_t> piomem(ppi_state_size());
+    board_add(&r.board, ppi_init(piomem.data()));
+    if (asic_first) std::swap(r.board.tick_order[1], r.board.tick_order[2]);
+    psg_set_key_row(&r.pdev, 9, 0xDE);
+    io_write(&r.board, 0xF700, 0x82);  // Port A output
+    io_write(&r.board, 0xF400, 14);
+    io_write(&r.board, 0xF600, 0xC0);
+    r.run(3);
+    io_write(&r.board, 0xF700, 0x92);  // Port A input
+    io_write(&r.board, 0xF600, 0x49);  // read row 9
+    r.put16(0x8000, 0x080F);
+    r.put16(0x8002, kIntStop);
+    r.start_ch0(0x8000);
+    for (int i = 0; i < 128 && !r.board.bus.ay_dma; ++i) r.run(1);
+    ASSERT_TRUE(r.board.bus.ay_dma);
+    ASSERT_EQ(r.board.bus.ay.da, 0xDE);
+    for (int i = 0; i < 12; ++i) {
+      r.board.bus.cpu.iorq = r.board.bus.cpu.rd = true;
+      r.board.bus.cpu.addr = 0xF400;
+      r.run(1);
+      EXPECT_EQ(r.board.bus.cpu.data, 0xDE) << i;
+    }
+    PsgRegs pr{};
+    psg_peek(&r.pdev, &pr);
+    EXPECT_EQ(pr.reg[8], 0x0F);
+    EXPECT_EQ(pr.sel, 14);
+  }
 }

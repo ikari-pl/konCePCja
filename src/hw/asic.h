@@ -9,8 +9,9 @@
  * The DMA sequencer, sprite compositing and 12-bit palette rendering consume
  * this state in later increments (video seam, DMA sound).
  *
- * No new bus lines: the register page rides the memory Device's /RAMDIS
- * overlay + one-tick write latch (memory-device.md §4b), like the Multiface. */
+ * The register page uses the memory Device's /RAMDIS overlay and one-tick
+ * write latch (memory-device.md §4b). DMA reads through DmaBus and claims
+ * the AY bus for PSG writes. */
 #ifndef KONCPC_HW_ASIC_H
 #define KONCPC_HW_ASIC_H
 
@@ -60,15 +61,6 @@ Device asic_init(void* storage);
 /* model==3 puts the ASIC on the board (gates all decode). A hardware strap set
  * at board build, like crtc_set_type. */
 void asic_set_plugged(const Device* dev, int on);
-
-/* Wire how the DMA sound sequencer reads its lists: `read(ctx, addr)` for each
- * byte, a Z80-space address (the board attaches the memory Device's
- * CPU-visible view). The DMA never takes the CPU's bus for them. Live wiring
- * (like crtc_attach_asic), kept across reset and load, never saved; with none
- * attached the lists read 0xFF. */
-void asic_attach_dma_read(const Device* dev,
-                          uint8_t (*read)(const void* ctx, uint16_t addr),
-                          const void* ctx);
 
 /* --- Intra-chip video interface -----------------------------------------
  * The Plus integrates the Gate Array, CRTC, video pixel path and these ASIC
@@ -200,8 +192,8 @@ int asic_irq_asserted(const Device* dev);
  * (priority: raster > DMA2 > DMA1 > DMA0) and clears the sources — exactly
  * asic_irq's m1+iorq arm. Call only when plugged. */
 uint8_t asic_batch_int_ack(const Device* dev);
-/* Nonzero while any DMA channel is enabled — the Fast tier's degrade/bail
- * signal (see the scope note above). */
+/* Nonzero while a channel is enabled or a transfer is still in flight.
+ * The Fast tier leaves those cycles to the per-cycle engine. */
 int asic_dma_active(const Device* dev);
 /* Tier handover: land the edge-detector shadows (HSYNC level for the DMA
  * sequencer, the current frame line for the PRI, and the strobe edges clear)

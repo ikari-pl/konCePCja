@@ -15,8 +15,8 @@ and the µPD765 floppy controller cycles `PH_CMD → PH_EXEC → PH_RESULT → P
 
 A register table shows you *values*. It cannot show you that the Z80 is in
 `MC::WRITE` T-state 2 of the second of two bus cycles, held by the Gate Array's
-`/WAIT` because `clk.phase != 0`, about to be pre-empted at the next M-cycle
-boundary by the ASIC's DMA sound sequencer asserting `busrq`. That is the truth
+`/WAIT` because `clk.phase != 0`, while the ASIC's DMA sound sequencer
+claims the AY bus independently. That is the truth
 the machine holds, and it is *shaped like a state diagram*. The Atlas draws it.
 
 **The Atlas** is a zoomable set of live state-diagram views — one per chip FSM —
@@ -123,8 +123,7 @@ stateDiagram-v2
   (`z80.cpp:2022-2032`); on wake `pc++`, `mc = MC::M1`, `t = 0`.
 - **BUSRQ/BUSAK hold:** only at a machine-cycle boundary `t == 0`
   (`z80.cpp:2052`); grants `out.busak`, sets `held.busak`, advances *no*
-  T-state until `busrq` deasserts. This is the seam where the Plus ASIC sound
-  DMA becomes bus master (§7).
+  T-state until `busrq` deasserts. Plus sound DMA runs beside the CPU (§7).
 - **The GA µs-quantiser Tw:** `t == 1 && mc != INTERNAL && mc != IO &&
   in->clk.phase != 0` consumes a wait T-state (`z80.cpp:2082-2089`). Memory
   M-cycles can only start their T1 on the 1 µs grid; `INTERNAL` and `IO` are
@@ -316,8 +315,8 @@ stateDiagram-v2
     Fetch --> Stopped : opcode == STOP
     Fetch --> Disabled : dma_enabled[c] cleared (&6C0F)
     note right of Fetch
-      It reads RAM through its attached read, beside
-      the CPU (no busrq), and claims the AY bus
+      It reads banked memory over DmaBus while
+      the CPU runs and claims the AY bus
       (Bus.ay_dma) between the CPU's PPI cycles.
     end note
 ```

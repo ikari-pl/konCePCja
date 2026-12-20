@@ -12,35 +12,28 @@ spec describes a *chipset variant*, not an expansion Device: on `model=3`
 the classic GA/CRTC/video Devices enter Plus mode and a new `src/hw/asic`
 Device joins the board; on models 0-2 nothing changes.
 
-## 1. The headline: one new bus line
+## 1. Bus connections
 
-The single most useful conclusion for planning — **the ASIC needs one new
-`Bus` field, `ay_dma`** (its claim of the AY bus, below). Every other
-board-level signal it uses already exists, several added this session:
+On the Plus, `Bus.dma` carries a list read and the AY handover state.
+`Bus.ay_dma` reserves the AY lines for the next master cycle.
 
-| ASIC function | Existing wiring it rides |
+| ASIC function | Wiring |
 |---|---|
 | Register page overlay (`&4000-&7FFF` when unlocked) | `cpu.romdis` + `cpu.ramdis` + the memory Device's one-tick write latch (multiface-device.md §1, memory-device.md §4b) |
-| DMA sound — RAM read | none: the ASIC reads the lists through an attached read (`asic_attach_dma_read`, the memory Device's CPU view), never the CPU's bus — no `busrq` |
+| DMA sound — RAM read | `DmaBus` (`addr`, `fetch`, `data`) through the memory Device’s banked read path |
 | DMA sound — PSG write | `AyBus` (`bdir`/`bc1`/`da`), the ASIC as a **second master** alongside the PPI, claimed with `ay_dma` |
 | Programmable raster + DMA interrupts | `cpu.irq` (wired-OR) |
 | IM2 vectored interrupt | ASIC drives `cpu.data` during the IACK cycle (`m1`+`iorq`) |
 | Split screen / scroll / sprites / palette | **internal to the video pixel path** — no board bus (see §3) |
 
-Two caveats behind that clean table:
-
-- **`AyBus` gains a second master.** The PPI drives `bdir`/`bc1`/`da` today;
-  the ASIC drives them during its DMA slots. Because the board threads one
-  `Bus` per master cycle, this is safe *as long as the two never drive in the
-  same cycle*. The CPU keeps running through the DMA's slots, so the ASIC
-  claims the AY bus first: it asserts `Bus.ay_dma` one cycle before it drives
-  the lines and on every cycle it drives them, and the PPI does not drive
-  `bdir`/`bc1`/`da` on a cycle that reads the claim committed (it still
-  drives `kbd_row`). The ASIC does not claim during a CPU I/O cycle on the
-  PPI (A11 low), so a CPU read of the AY never sees the DMA's register. A
-  CPU write to Port C during the claim latches in the PPI and reaches the AY
-  when the claim ends. (An alternative — a private ASIC→PSG poke path — is
-  rejected: it would hide a real bus master from the pin-level truth.)
+- **`AyBus` has two masters.** The ASIC waits for a gap in CPU access to
+  the PPI (A11 low), then asserts `ay_dma` one cycle before driving
+  `bdir`/`bc1`/`da`. It keeps the claim through the penultimate command.
+  The PPI yields those lines while the committed claim is high, continues
+  to drive `kbd_row`, and latches CPU writes for release. Each DMA command
+  carries `dma.ay_drive`. A Port A input read during a command returns
+  `dma.held_da`, the last CPU input. The PSG processes each command once
+  and preserves the CPU's strobe history across the transfer.
 - **The video seam is Device-internal, not a bus.** Sprites, the 12-bit
   palette, split and scroll all live inside the video pixel stage. That
   stage needs a genuine new internal structure (§3), but it is *not* a
@@ -161,11 +154,10 @@ ASIC breaks three assumptions, and each maps to a concrete change:
 ## 4. DMA sound
 
 **Status (increment C, implemented):** live in `src/hw/asic` (`dma_service` +
-the `DmaPhase` FSM). Per scanline the ASIC reads the list through its
-attached read (`source_address` as a Z80-space address — the board attaches
-the memory Device's CPU view, which applies the banking, so the ASIC needs no
-`RAM_config` back-channel) and writes the PSG over `AyBus` as a second master
-(§1's claim). It takes no time from the CPU: it never raises `cpu.busrq`. A
+the `DmaPhase` FSM). Each byte of the list takes a request on `DmaBus` and
+a reply from the memory Device. It resolves the bank and commits any pending
+CPU write before reading the byte (memory-device.md §4b). The ASIC writes
+the PSG over `AyBus` (§1) without raising `cpu.busrq`. A
 GX4000 runs a timed loop at the same speed with the DMA playing or not (a
 test cartridge); taking the CPU's bus for the fetches cost it about 1.6% of
 its time (`FastTierMachine.PlusDmaTakesNoTimeFromTheCpu`). The fetch phases
@@ -225,6 +217,10 @@ cartridge's 32×16K banks.
 
 ## 7. State, serialization, host API
 
+The KCDV board format v4 saves the DMA request, reply and AY handover on
+the committed bus. A v3 load ignores the former padding byte and transfers
+any pending CPU-bus DMA fetch or response onto the dedicated port.
+
 Device state (serialized): lock FSM + position, the register page contents
 (sprites, palette, config, scroll, split, PRI, vector), the three DMA
 channels (source/loop address, prescaler, enabled, paused, loop counter,
@@ -238,8 +234,8 @@ raster_line, dma_active }`.
 
 - The exact I/O port carrying the unlock knock (assumed `&BCxx` CRTC
   register-select — confirm against the `asic_poke_lock_sequence` caller).
-- Whether DMA `LOAD`↔CPU PSG contention (`cpu.wait` stall) is observable
-  enough to require modelling (`asic.cpp:121`; gate on `testplus.cpr`).
+- The precise value read on a physical Plus when a Port A input strobe
+  overlaps a DMA write. The model holds the preceding input (§1).
 - Sprite/border geometry edge cases the oracle marks TODO (`asic.cpp:470` —
   border width vs CRTC R1/R2/R6); pin them against real Plus output.
 
@@ -277,7 +273,7 @@ its per-cycle snapshot timing exactly.
 
 SCOPE NOTE — DMA sound does NOT batch: the sequencer runs cycle by cycle
 beside the CPU and claims the AY bus between its PPI cycles, which the batch
-driver does not model, so a frame with any DMA channel enabled runs on the
+driver does not model. A frame with DMA enabled or in flight runs on the
 per-cycle tiers (run_frame's frame-start gate) and a mid-frame enable BAILS
 the fast frame through the exit materializer — byte-exact either way. (The
 DMA no longer takes the CPU's bus, so a batched DMA is now possible; that is

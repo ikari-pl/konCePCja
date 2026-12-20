@@ -226,7 +226,7 @@ device logic reads as plain boolean (`if (in.cpu.mreq && in.cpu.rd)`).
 | `psg` | Gate Array | 1 MHz PSG enable |
 | `phase` | Gate Array | `0..15` master-cycle phase in the 1 µs window |
 
-### 4.4 AyBus — the PPI ⇆ PSG point-to-point bus (+ the keyboard connector)
+### 4.4 AyBus — the PPI, PSG and keyboard connector
 
 | Field | Bits | Driver | Meaning |
 |------|------|--------|---------|
@@ -240,7 +240,17 @@ On a Plus the ASIC's DMA is a second driver of `da`/`bdir`/`bc1`: it asserts
 `Bus.ay_dma` (a line of its own, after `clk`) to claim them, and the PPI does
 not drive them while the committed bus carries the claim (asic-device.md §1).
 
-`Bus = { CpuBus cpu; VidBus vid; RamBus ram; AyBus ay; TapeBus tape; SerialBus serial; PenBus pen; Clocks clk; bool ay_dma; }`
+### 4.5 DmaBus — Plus sound list reads and AY handover
+
+| Field | Bits | Driver | Meaning |
+|------|------|--------|---------|
+| `addr` | 16 | ASIC | banked list address |
+| `fetch` | 1 | ASIC | request a byte at `addr` |
+| `data` | 8 | memory | reply on the following cycle, idle 0xFF |
+| `ay_drive` | 1 | ASIC | current AY command comes from DMA |
+| `held_da` | 8 | PPI | Port A input held through the command |
+
+`Bus = { CpuBus cpu; VidBus vid; RamBus ram; AyBus ay; TapeBus tape; SerialBus serial; PenBus pen; Clocks clk; bool ay_dma; DmaBus dma; }`
 
 ---
 

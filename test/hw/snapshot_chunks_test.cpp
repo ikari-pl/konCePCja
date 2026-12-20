@@ -348,6 +348,84 @@ TEST_F(SnapshotChunks, KcdvResumesIdenticallyOnFaithfulAndFast) {
   }
 }
 
+// Save after every master clock of a LOAD, including both memory
+// round-trips, the claim and the handover to the PPI. Each restored board
+// must issue the write exactly as the board that ran straight through.
+TEST_F(SnapshotChunks, KcdvResumesEveryDmaPhase) {
+  subcycle::Machine a, b;
+  build_plus(a);
+  build_plus(b);
+  a.recompose_active();  // direct board ticks bypass run_frame
+  b.recompose_active();
+  unlock(a, 0xB8);
+  a.poke_mem(0x8000, 0x0F);
+  a.poke_mem(0x8001, 0x08);
+  reg(a, 0x6C00, 0);
+  reg(a, 0x6C01, 0x80);
+  reg(a, 0x6C0F, 1);
+  a.board()->bus.vid.hsync = true;
+  std::vector<std::vector<uint8_t>> states;
+  for (int tick = 0; tick < 12; ++tick) {
+    states.push_back(a.save_devices());
+    board_tick(a.board());
+  }
+  PsgRegs pr{};
+  psg_peek(a.psg(), &pr);
+  ASSERT_EQ(pr.reg[8], 0x0F);
+  const auto expected = a.save_devices();
+  for (size_t tick = 0; tick < states.size(); ++tick) {
+    SCOPED_TRACE(tick);
+    ASSERT_TRUE(b.load_devices(states[tick]));
+    for (size_t j = tick; j < states.size(); ++j) board_tick(b.board());
+    EXPECT_TRUE(b.save_devices() == expected);
+  }
+}
+
+// v3 has the old bus tail ending at the master clock phase plus one
+// padding byte. Check both a quiet board and a DMA read in flight.
+TEST_F(SnapshotChunks, KcdvV3MigratesTheOldBus) {
+  subcycle::Machine a, b;
+  build_plus(a);
+  build_plus(b);
+  a.recompose_active();  // direct board ticks bypass run_frame
+  b.recompose_active();
+  unlock(a, 0xB8);
+  a.poke_mem(0x8000, 0x0B);
+  a.poke_mem(0x8001, 0x08);
+  reg(a, 0x6C00, 0);
+  reg(a, 0x6C01, 0x80);
+  reg(a, 0x6C0F, 1);
+  a.board()->bus.vid.hsync = true;
+  for (int tick = 0; tick <= 5; ++tick) {
+    SCOPED_TRACE(tick);
+    auto old = a.save_devices();
+    old[4] = 3;
+    ASSERT_EQ(offsetof(Bus, dma), 48u);
+    const auto at = old.size() - sizeof(Bus) - 8;
+    Bus bus = a.board()->bus;
+    if (tick >= 2) {  // old sequencer held the address for two ticks
+      bus.cpu.busrq = bus.cpu.busak = true;
+      bus.cpu.mreq = bus.cpu.rd = true;
+      bus.cpu.addr = tick < 4 ? 0x8000 : 0x8001;
+      bus.cpu.data = bus.dma.data;
+    }
+    std::memcpy(old.data() + at, &bus, 48);
+    old[at + 47] = 0xFF;  // arbitrary old padding must not claim the AY
+    old.erase(old.begin() + static_cast<std::ptrdiff_t>(at + 48),
+              old.end() - 8);
+    ASSERT_TRUE(b.load_devices(old));
+    EXPECT_EQ(b.master_cycle(), a.master_cycle());
+    if (tick < 2) EXPECT_FALSE(b.board()->bus.ay_dma);
+    for (int j = tick; j < 12; ++j) board_tick(b.board());
+    PsgRegs p{};
+    psg_peek(b.psg(), &p);
+    EXPECT_EQ(p.reg[8], 0x0B);
+    old.pop_back();
+    EXPECT_FALSE(b.load_devices(old));
+    board_tick(a.board());
+  }
+}
+
 // Each corrupt file loads (rc 0, no crash, no hang) and falls back to the
 // CPC+ chunk, which precedes KCDV in the file.
 TEST_F(SnapshotChunks, CorruptKcdvFallsBackToThePlusChunk) {
