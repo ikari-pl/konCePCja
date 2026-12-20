@@ -108,6 +108,14 @@ Register map (`asic_register_page_write`, offsets within the page):
 | `&6C00-&6C0B` | DMA per channel: source address (word-aligned) + prescaler |
 | `&6C0F` | DCSR: enable ch0/1/2 = bits 0/1/2; INT flags ch0/1/2 = bits 6/5/4; raster INT = bit 7 (cpcwiki). NB: bit 7 live-readback + full per-channel readback test are a scoped gap (beads-t3t7). |
 
+What the CPU reads is not always what was written (GX4000, a photo of a table
+of both). A sprite's bytes 0-3 give X low, X high (2 bits), Y low, Y high (`00`
+or `FF`), and bytes 4-7 the same four again, not the magnification. The second
+byte of a colour has its upper nibble 0. `&6800-&6807` do not read back: the
+GX4000 gave bytes unrelated to those written, the Device gives 0. `&6808-&680F`
+with nothing connected give `3F 3F 3F 3F 3F 00 3F 00`. All of `&6C00-&6C0F`
+give the DCSR. `asic_page_peek` still shows the bytes as written.
+
 ## 3. The video half — the real work
 
 **Status (increment B-1, implemented):** the 12-bit palette path and the

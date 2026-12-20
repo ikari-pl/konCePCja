@@ -432,6 +432,30 @@ void decode_write(asic_state* a, uint16_t addr, uint8_t val) {
   }
 }
 
+// What the CPU reads from the register page. page[] keeps the bytes as written
+// (the snapshot and the debugger want those); a GX4000 gives back (a photo):
+uint8_t page_read(const asic_state* a, uint16_t addr) {
+  const uint16_t offset = addr & 0x3FFF;
+  const uint8_t raw = a->page[offset];
+  if (addr >= 0x6000 && addr < 0x6080) {  // a sprite: X, Y, and the same again
+    const uint8_t pos = a->page[offset & ~4];
+    if ((addr & 3) == 1) return pos & 0x03;          // X, bits 8-9
+    if ((addr & 3) == 3) return pos & 1 ? 0xFF : 0;  // Y, bit 8 extended
+    return pos;
+  }
+  if (addr >= 0x6400 && addr < 0x6440 && (addr & 1))
+    return raw & 0x0F;  // green
+  // &6800-&6807 cannot be read: there the GX4000 gave what was on the bus, not
+  // what was written. Never the written value, so 0.
+  if (addr >= 0x6800 && addr < 0x6808) return 0;
+  // the analogue inputs with nothing connected
+  if (addr >= 0x6808 && addr < 0x6810)
+    return addr == 0x680D || addr == 0x680F ? 0x00 : 0x3F;
+  // the DMA's block is the status register all over
+  if (addr >= 0x6C00 && addr < 0x6C10) return a->page[0x2C0F];
+  return raw;
+}
+
 // Execute one decoded 16-bit sequencer instruction on channel `c`. Returns true
 // if a PSG LOAD is pending (dma_psg_r/dma_psg_v set). Opcode = bits 12-14; the
 // non-LOAD sub-ops (PAUSE/REPEAT and LOOP/INT/STOP) are OR-combinable.
@@ -694,7 +718,7 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   const bool in_page = in->cpu.addr >= 0x4000 && in->cpu.addr < 0x8000;
   if (in->cpu.mreq && in->cpu.rd && !in->cpu.rfsh && in_page) {
     out->cpu.ramdis = true;
-    out->cpu.data = a->page[in->cpu.addr & 0x3FFF];
+    out->cpu.data = page_read(a, in->cpu.addr);
   }
   const bool pgwr = in->cpu.mreq && in->cpu.wr && in_page;
   if (pgwr) out->cpu.ramdis = true;  // veto the internal RAM write
@@ -1100,7 +1124,7 @@ int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   if (!a->plugged || a->locked || !a->page_on) return 0;
   if (addr < 0x4000 || addr >= 0x8000) return 0;
-  *out = a->page[addr & 0x3FFF];
+  *out = page_read(a, addr);
   return 1;
 }
 
