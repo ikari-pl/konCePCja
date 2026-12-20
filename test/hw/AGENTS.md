@@ -25,6 +25,7 @@ run on real hardware.
 | `m4_test.cpp`, `m4_service_latency_test.cpp`, `symbiface_test.cpp`, `amx_test.cpp`, `dac_test.cpp`, `smartwatch_test.cpp`, `mf2_test.cpp`, `rs232_test.cpp`, `plotter_hp7470a_test.cpp`, `light_gun_test.cpp`, `silicon_disc_test.cpp`, `serial_pair_machine_test.cpp` | Expansion devices. |
 | `board_smoke_test.cpp`, `machine_test.cpp`, `boot_test.cpp`, `probe_test.cpp`, `instr_trace_hook_test.cpp` | The board and the `Machine` object: boot, key and video/audio API, the bus probe (breakpoints and watches), the instruction trace hook. |
 | `state_roundtrip_test.cpp`, `snapshot_chunks_test.cpp`, `record_replay_test.cpp`, `differential_harness_test.cpp`, `diff_harness.h` | Saved-state and determinism guards. `diff_harness.h` hashes the framebuffer and all device state so two machines can be compared. |
+| `asic_dma_v3.kcdv.z` | Zlib-compressed bus handover from 6280d2fa. `SnapshotChunks.KcdvV3MigratesTheOldBus` loads each of 15 consecutive v3 board states, from before BUSRQ through BUSAK release. |
 | `fast_tier_machine_test.cpp`, `fast_video_chain_test.cpp`, `fast_video_render_test.cpp`, `tier_peripheral_matrix_test.cpp`, `irq_banking_invariants_test.cpp` | The run tiers (Faithful, Wake, Fast, Soldered): lockstep with the per-cycle board, and invariants across tiers. |
 
 ## Subdirectories
