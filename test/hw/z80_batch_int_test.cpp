@@ -311,6 +311,70 @@ TEST(Z80BatchInt, AcceptAfterInternalTStates) {
     EXPECT_EQ(total(op) - nop, 4 * (op.us - 1)) << op.name;
 }
 
+// Change INT exactly between an instruction's last T-state and the next
+// M1. Check both edges on a grid boundary (NOP) and off it (INC HL).
+// The Fast entry poll and a save/load must preserve the sampled level too.
+TEST(Z80BatchInt, LastClockDecidesEvenIfIntChangesBeforeM1) {
+  for (bool aligned : {false, true}) {
+    for (bool pulse : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "aligned " << aligned << " pulse " << pulse);
+      std::vector<uint8_t> mem(z80_state_size());
+      Device cpu = z80_init(mem.data());
+      Z80Regs regs{};
+      regs.iff1 = 1;
+      regs.im = 1;
+      regs.sp = kStack;
+      z80_poke(&cpu, &regs);
+      Bus in = bus_resting();
+      in.clk.cpu = true;
+      in.cpu.data = aligned ? 0x00 : 0x23;  // NOP or INC HL
+      const int end = aligned ? 4 : 6;
+      for (int t = 0; t < end; ++t) {
+        in.clk.phase = static_cast<uint8_t>(4 * (t & 3));
+        in.cpu.irq = pulse && t == end - 1;
+        Bus out = bus_resting();
+        cpu.tick(cpu.self, &in, &out);
+      }
+      ASSERT_TRUE(z80_batch_ready(&cpu));
+      std::vector<uint8_t> saved(cpu.state_size(cpu.self));
+      cpu.save(cpu.self, saved.data());
+      cpu.reset(cpu.self);
+      cpu.load(cpu.self, saved.data());
+      EXPECT_EQ(z80_batch_will_accept(&cpu, !pulse), pulse);
+      in.cpu.irq = !pulse;
+      for (int t = end; t <= (pulse ? end : ((end + 3) & ~3)); ++t) {
+        in.clk.phase = static_cast<uint8_t>(4 * (t & 3));
+        Bus out = bus_resting();
+        cpu.tick(cpu.self, &in, &out);
+      }
+      z80_peek(&cpu, &regs);
+      EXPECT_EQ(regs.iff1, pulse ? 0 : 1);
+      EXPECT_EQ(regs.pc, pulse ? 1 : 2);
+
+      // Switch to the instruction engine at the same boundary. Its
+      // firmware hook poll and the executed instruction must agree.
+      cpu.load(cpu.self, saved.data());
+      auto ram = std::make_unique<Ram>();
+      const Z80BatchIO io{ram.get(), bmem_read, bmem_write, bio_read,
+                          bio_write};
+      ASSERT_GT(z80_batch_step(&cpu, &io, !pulse, 0xFF, 1), 0u);
+      z80_peek(&cpu, &regs);
+      EXPECT_EQ(regs.pc, pulse ? 0x38 : 2);
+
+      // A v1 snapshot carried padding here. Ignore either saved level
+      // and use the incoming pin until the first instruction completes.
+      ASSERT_EQ(saved[0], 2);
+      saved[0] = 1;
+      cpu.load(cpu.self, saved.data());
+      EXPECT_FALSE(z80_batch_will_accept(&cpu, 0));
+      EXPECT_TRUE(z80_batch_will_accept(&cpu, 1));
+      z80_batch_release_bus(&cpu, pulse);
+      EXPECT_EQ(z80_batch_will_accept(&cpu, !pulse), pulse);
+    }
+  }
+}
+
 // EI followed by EX (SP),HL ends after 25 T-states. Its last T-state
 // samples INT at T=24. Make the first HSYNC fall on either side of that
 // sample. The stacked PC tells whether INC A ran before the interrupt.

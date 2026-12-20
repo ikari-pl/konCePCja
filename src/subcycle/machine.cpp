@@ -1517,10 +1517,12 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
                        &Machine::fsb_io_write,
                        &Machine::fsb_int_ack};
 
+  int exit_irq = -1;  // sample retained if a frame ends during the poll below
   const long bound = kMasterPerFrame;  // instruction-count safety bound
   for (long guard = 0; guard < bound && !fs_cut_ && !fs_bail_; ++guard) {
     const uint64_t rel = z80_batch_tstates(&zdev_) - fs_t0_;
-    if (z80_batch_halted(&zdev_) != 0) {
+    const bool halted = z80_batch_halted(&zdev_) != 0;
+    if (halted) {
       fs_irq_tmax_ = 0;  // this path polls fs_irq() directly per hop — force
                          // the fall-through boundary to re-poll too
       fs_advance_chars(fs_visible(rel));
@@ -1543,7 +1545,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
     // INT is sampled in an instruction's last T-state. Only for one that ends
     // 1 T-state past the grid (EX (SP),HL) is that a char earlier than b_al's
     // poll: take its answer before the chars advance.
-    const bool early = (rel & 3) == 1;
+    const bool early = !halted && (rel & 3) == 1;
     if (early && rel - 1 > fs_irq_tmax_) {
       fs_advance_chars(fs_visible(rel - 1));
       if (fs_cut_) break;
@@ -1553,7 +1555,10 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
     const int irq_early = fs_irq_cache_;
     if (b_al > fs_irq_tmax_) {
       fs_advance_chars(fs_visible(b_al));
-      if (fs_cut_) break;  // per-cycle stops before this instruction could run
+      if (fs_cut_) {
+        if (early) exit_irq = irq_early;
+        break;  // per-cycle stops before this instruction could run
+      }
       fs_irq_cache_ = fs_irq() ? 1 : 0;
       // Boundaries whose visible-char count stays below the next INT-path
       // event char reuse this poll: fs_visible(t) <= C+h-1  ⟺  t <= 4(C+h-1).
@@ -1593,6 +1598,12 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   const uint64_t relB = z80_batch_tstates(&zdev_) - fs_t0_;
   if (relB == 0) return false;  // nothing ran — caller keeps the frame
   const uint64_t m_next = (4 * (relB - 1)) + 2;  // next per-cycle master
+  // Materialize the final clock's sample before the next character
+  // can change INT. A boundary one T past the grid can straddle the cut.
+  if (exit_irq < 0) {
+    fs_advance_chars(fs_visible(relB - 1));
+    exit_irq = fs_irq() ? 1 : 0;
+  }
   fs_advance_chars(fs_visible(relB));  // == chars a per-cycle run reaches
   fs_render_below(fs_chars_);  // CPU-ahead cells sit inside VSYNC: no pixels
   // Audio: all sound steps a per-cycle run reaches (== the char count), then
@@ -1640,7 +1651,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   }
   if (fs_irq()) bus.cpu.irq = true;
   board_.bus = bus;
-  z80_batch_release_bus(&zdev_);
+  z80_batch_release_bus(&zdev_, exit_irq);
   ga_batch_set_sync(&gdev_, cr.hsync, cr.vsync);
   video_batch_set_sync(&vdev_, cr.hsync, cr.vsync);
   if (fs_asic_on_) asic_batch_set_sync(&adev_, cr.hsync, cr.scanline);
