@@ -22,8 +22,10 @@
 #include <vector>
 
 #include "hw/board.h"
+#include "hw/crtc.h"
 #include "hw/gate_array.h"
 #include "hw/z80.h"
+#include "subcycle/machine.h"
 
 namespace {
 
@@ -307,6 +309,46 @@ TEST(Z80BatchInt, AcceptAfterInternalTStates) {
                        Op{"LD SP,HL", {0xF9}, 1}, Op{"ADD HL,DE", {0x19}, 3},
                        Op{"PUSH HL", {0xE5}, 4}, Op{"INC (HL)", {0x34}, 3}})
     EXPECT_EQ(total(op) - nop, 4 * (op.us - 1)) << op.name;
+}
+
+// EI followed by EX (SP),HL ends after 25 T-states. Its last T-state
+// samples INT at T=24. Make the first HSYNC fall on either side of that
+// sample. The stacked PC tells whether INC A ran before the interrupt.
+TEST(Z80BatchInt, IrqOnEitherSideOfTheLastTState) {
+  std::vector<uint8_t> rom(0x8000, 0);
+  rom[0] = 0xFB;  // EI
+  rom[1] = 0xE3;  // EX (SP),HL
+  rom[2] = 0x3C;  // INC A
+  rom[3] = 0x76;  // HALT
+  rom[0x38] = 0x76;
+  using Tier = subcycle::Machine::RunTier;
+  for (const auto tier :
+       {Tier::Faithful, Tier::Soldered, Tier::Wake, Tier::Fast}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    for (const uint8_t hsync : {4, 5}) {
+      SCOPED_TRACE(static_cast<int>(hsync));
+      subcycle::Machine m;
+      ASSERT_TRUE(m.build(rom.data(), rom.size()));
+      m.set_run_tier(tier);
+      ASSERT_EQ(m.effective_run_tier(), tier);
+      const uint8_t regs[] = {63, 40, hsync, 0x81, 38, 0, 25, 30, 0, 7};
+      for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(m.crtc(), i, regs[i]);
+      ga_poke_counters(m.gate_array(), 0, 51, 0);
+      Z80Regs cpu{};
+      cpu.im = 1;
+      cpu.sp = 0xA000;
+      z80_poke(m.z80(), &cpu);
+      m.run_frame();
+      cpu = m.regs();
+      ASSERT_TRUE(cpu.halted);
+      ASSERT_EQ(cpu.pc, 0x38);
+      ASSERT_EQ(cpu.sp, 0x9FFE);
+      EXPECT_EQ(m.peek_mem(cpu.sp), hsync == 4 ? 2 : 3);
+      EXPECT_EQ(m.peek_mem(cpu.sp + 1), 0);
+      EXPECT_EQ(cpu.af >> 8, hsync == 4 ? 0 : 1);
+      if (tier == Tier::Fast) EXPECT_GT(m.fast_frames_run(), 0u);
+    }
+  }
 }
 
 // HALT wake: EI's shadow lets the HALT execute despite the asserted INT; the
