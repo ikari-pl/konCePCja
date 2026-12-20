@@ -1053,7 +1053,19 @@ TEST(Video, PlusVscrollLegacyStateAndInactiveAsic) {
   crtc_advance_view(&crtc, 1, &view);
   EXPECT_EQ(view.ra, 3);
   EXPECT_EQ(view.ma, 1);
+  // Cross two line boundaries unplugged. Neither the old row offset nor
+  // the old scroll latch should return when the ASIC becomes active.
+  crtc_advance_chars(&crtc, 2 * 64 - 2, nullptr, 0);
   asic_set_plugged(&rig.adev, 1);
+  crtc_advance_view(&crtc, 1, &view);
+  EXPECT_EQ(view.ra, 5);
+  EXPECT_EQ(view.ma, 0);
+  crtc_advance_chars(&crtc, 63, nullptr, 0);
+  crtc_advance_view(&crtc, 1, &view);
+  EXPECT_EQ(view.ra, 3) << "scroll sampled again at the next line";
+  EXPECT_EQ(view.ma, 0);
+  // Reload the displaced v2 state first so v1 must clear live scroll.
+  crtc.load(crtc.self, blob.data());
   blob[0] = 1;
   crtc.load(crtc.self, blob.data());
   crtc_advance_view(&crtc, 1, &view);
