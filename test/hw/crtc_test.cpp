@@ -420,6 +420,27 @@ void make_asic(AsicRig& rig) {
   asic_bus(rig, false, 0x6803, 0x00);
 }
 
+// Saving after display end must keep the captured address, even if the
+// program has already written a different one for the following split.
+TEST(Crtc, PlusSplitKeepsTheCapturedAddressOnRestore) {
+  CrtcRig crtc;
+  AsicRig asic;
+  make_crtc(crtc);
+  make_asic(asic);
+  crtc_attach_asic(&crtc.dev, &asic.dev);
+  asic_bus(asic, false, 0x6801, 1);
+  for (int i = 0; i < 64 + 40; ++i) crtc_char_tick(crtc);
+  asic_bus(asic, false, 0x6802, 0x10);
+  std::vector<uint8_t> blob(crtc.dev.state_size(crtc.dev.self));
+  crtc.dev.save(crtc.dev.self, blob.data());
+  board_reset(&crtc.board);
+  crtc.dev.load(crtc.dev.self, blob.data());
+  for (int i = 0; i < 24; ++i) crtc_char_tick(crtc);
+  CrtcRegs r = crtc_char_tick(crtc);
+  EXPECT_EQ(r.scanline, 2);
+  EXPECT_EQ(r.ma, 0x2000);
+}
+
 // A GX4000 decides about the split as the display ends (HCC == R1), for the
 // line and the address alike; R2 does not matter. (Photos of 31 bands, each
 // with the write one character further right: 4 take it with R1 = 40, 8 with

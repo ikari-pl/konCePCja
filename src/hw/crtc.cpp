@@ -40,15 +40,12 @@ struct crtc_state {
   uint16_t ma_row = 0;     // char-row base address
   uint16_t ma = 0;         // current memory address
 
-  // Plus split screen (Amstrad Plus / ASIC "type-4"). The ASIC decodes
-  // split_line/split_addr from &6800-&6803; the CRTC reads them via an attach
-  // reference and, at the frame scanline == split_line, swaps the display base
-  // to split_addr (crtc.cpp:1342). Decided on every scanline as its display
-  // ends (latch_split): a program may re-arm the split mid-frame for a second
-  // one.
+  // The Plus ASIC supplies the split line and address at display end.
+  // Check the latched line at the scanline boundary, so
+  // a program may re-arm the split mid-frame for a second one.
   const Device* asic = nullptr;
   uint16_t scanline = 0;         // frame scanline counter (reset at frame top)
-  bool plus_split = false;       // this scanline is split_line: swap at its end
+  bool plus_split = false;       // a nonzero split line was latched
   uint16_t split_sl_snap = 0;    // latched split_line
   uint16_t split_addr_snap = 0;  // latched split_addr
 };
@@ -143,13 +140,13 @@ uint8_t split_char(const crtc_state* c) {
 // MAME and a GX4000 honour it).  A write after the display's end is too late
 // for this line: on a GX4000 the last one in time moves with R1 (40: 39, 44:
 // 43) and not with R2, for the line and the address alike.
-void latch_split(crtc_state* c) {
+void snapshot_split(crtc_state* c) {
   c->plus_split = false;
   if (!c->asic || !asic_vid_active(c->asic)) return;
   uint8_t line = 0;
   uint16_t addr = 0;
   asic_vid_split(c->asic, &line, &addr);
-  if (line == 0 || line != c->scanline) return;
+  if (line == 0) return;
   c->plus_split = true;
   c->split_sl_snap = line;
   c->split_addr_snap = addr;
@@ -204,16 +201,12 @@ bool crtc_newrow(crtc_state* c) {
 
 void crtc_newscanline(crtc_state* c) {
   // Plus split: newscanline sets up the NEXT scanline, so advance the frame
-  // counter first, then fire the swap if the line that ends here was
-  // split_line (latch_split, at its display's end).
+  // counter and apply the split if the line that just finished matched.
   c->scanline = static_cast<uint16_t>(c->scanline + 1);
   // The split takes effect on the line AFTER the programmed one (a GX4000
   // photo, zakcpc tools/emu/tests/split_line_photo.asm: a split at line 96
   // leaves line 96 showing the old address; AceDL agrees).
-  // (The line is compared again for snapshots of before latch_split: there the
-  // flag only said that a split was set.)
   const bool split_here = c->plus_split && c->scanline == c->split_sl_snap + 1;
-  c->plus_split = false;
 
   if (c->in_vsync) {  // VSYNC width is measured in scanlines (per-type,
                       // §helpers)
@@ -246,7 +239,7 @@ void crtc_newscanline(crtc_state* c) {
 
 // One 1 MHz character cycle.
 void crtc_char(crtc_state* c) {
-  if (c->hcc == split_char(c)) latch_split(c);  // Plus: the display ends
+  if (c->hcc == split_char(c)) snapshot_split(c);  // Plus: the display ends
 
   const uint8_t hwidth = hsync_width(c);  // 0 on types 0/1 → HSYNC never starts
   if (c->hcc == c->reg[2] && hwidth != 0) {  // HSYNC starts at char R2
@@ -267,6 +260,7 @@ void crtc_char(crtc_state* c) {
   if (c->hcc == c->reg[0]) {  // end of scanline (equality, not >=!)
     c->hcc = 0;
     crtc_newscanline(c);
+    c->plus_split = false;  // consume the captured pair exactly once
   } else {
     // 8-bit counter: writing R0 BELOW the current count makes the line run to
     // the 256 wrap and around to R0 — the mid-line stretch demos use for
@@ -518,14 +512,13 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
     // !in_hsync-gated, but the span never reaches it) and the line-end char
     // (HCC == R0 runs crtc_newscanline) both take the per-char step below, as
     // does the whole in-HSYNC stretch (hsw counts per char) and the HCC > R0
-    // wrap-around stretch. With an ASIC the char that decides about the split
-    // (split_char) is one more such event. Inside the span every per-char
-    // quantity is affine in HCC: MA = ma_row + HCC, RA/scanline/VSYNC constant,
-    // DISPEN a window compare, no edges. Registers and ASIC state are frozen
-    // for the whole call (catch-up-then-apply), so the vscroll adjustment
-    // collapses to one span-constant (ra', +R1-or-0) pair. Byte-identical to
-    // the per-char step by construction —
-    // Crtc.AdvanceViewMatchesPerCycleTickCharForChar guards.
+    // wrap-around stretch. The Plus split latch also ends a span.
+    // Inside the span every per-char quantity is affine
+    // in HCC: MA = ma_row + HCC, RA/scanline/VSYNC constant, DISPEN a window
+    // compare, no edges. Registers and ASIC state are frozen for the whole
+    // call (catch-up-then-apply), so the vscroll adjustment collapses to one
+    // span-constant (ra', +R1-or-0) pair. Byte-identical to the per-char step
+    // by construction — Crtc.AdvanceViewMatchesPerCycleTickCharForChar guards.
     if (!c->in_hsync && c->hcc < c->reg[0]) {
       uint32_t n = static_cast<uint32_t>(c->reg[0] - c->hcc);
       if (hsync_width(c) != 0 && c->hcc <= c->reg[2] &&
