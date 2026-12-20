@@ -81,6 +81,50 @@ TEST_F(CrtcScroll, ChangedInARowKeepsTheRow) {
   EXPECT_EQ(seen, 0xFF) << "saw RA 4 of row 1 to RA 3 of row 2";
 }
 
+// Neither enabling nor disabling scroll after character 12 may change
+// the remaining displayed cells. The next line sees the new setting.
+TEST_F(CrtcScroll, MidDisplayWritesWaitForTheNextLine) {
+  std::array<CrtcCharView, 64> line{};
+  for (int row = 0; row < 2; ++row) {
+    crtc_advance_view(&crtc, 12, line.data());
+    write_reg(0x6804, row == 0 ? 0x50 : 0);
+    crtc_advance_view(&crtc, 52, line.data() + 12);
+    for (int ch = 0; ch < 40; ++ch) {
+      ASSERT_EQ(line[ch].frame_line, row) << ch;
+      EXPECT_EQ(line[ch].ra, row == 0 ? 0 : 6) << ch;
+      EXPECT_EQ(line[ch].ma, ch);
+    }
+  }
+  crtc_advance_view(&crtc, 1, line.data());
+  EXPECT_EQ(line[0].ra, 2);
+  EXPECT_EQ(line[0].ma, 0);
+}
+
+// A one-row frame, with and without vertical total adjust. Make the
+// ASIC advance on line 2 then clear the scroll, retaining a whole row
+// of displacement. The next frame must start exactly at R12/R13.
+TEST_F(CrtcScroll, FrameRestartDiscardsAccumulatedRows) {
+  crtc_poke_reg(&crtc, 4, 0);
+  CrtcCharView view{};
+  crtc_advance_view(&crtc, 1, &view);
+  for (int adjust : {0, 2}) {
+    SCOPED_TRACE(adjust);
+    const uint16_t start = view.ma;
+    crtc_poke_reg(&crtc, 5, static_cast<uint8_t>(adjust));
+    write_reg(0x6804, 0x50);
+    crtc_advance_chars(&crtc, 3 * 64 - 1, nullptr, 0);
+    write_reg(0x6804, 0);
+    crtc_advance_view(&crtc, 1, &view);
+    ASSERT_EQ(view.ma, start + 40);
+    ASSERT_EQ(view.ra, 0);
+    crtc_advance_chars(&crtc, (5 + adjust) * 64 - 1, nullptr, 0);
+    crtc_advance_view(&crtc, 1, &view);
+    ASSERT_EQ(view.frame_line, 0);
+    EXPECT_EQ(view.ma, 0x3000);
+    EXPECT_EQ(view.ra, 0);
+  }
+}
+
 // Force a displayed raster 7 on each successive line, so the ASIC
 // advances a whole row every line while the CRTC advances every eight.
 // This passes both the old snapshot clamp (8) and the signed-byte limit.
