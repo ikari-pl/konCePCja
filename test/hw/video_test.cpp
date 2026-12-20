@@ -960,6 +960,83 @@ TEST(Video, PlusPaletteWriteRepaintsFromItsPixelFastEntry) {
   EXPECT_EQ(tr.x % 16, 0) << "no repaint: the change starts a character";
 }
 
+namespace {
+void cyan_sprite(PlusRig& rig, uint16_t y) {
+  bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);
+  for (int i = 0; i < 256; ++i)
+    bus_pgwrite(&rig.board, static_cast<uint16_t>(0x4000 | i), 1);
+  bus_pgwrite(&rig.board, 0x6000, 100);
+  bus_pgwrite(&rig.board, 0x6002, static_cast<uint8_t>(y));
+  bus_pgwrite(&rig.board, 0x6003, static_cast<uint8_t>(y >> 8));
+  bus_pgwrite(&rig.board, 0x6004, 0x05);
+}
+
+void expect_sprite_at(const PlusRig& rig, int top) {
+  for (int y = 0; y < PlusRig::kH; ++y) {
+    int cyan = 0;
+    for (int x = 0; x < PlusRig::kW; ++x) cyan += rig.px(x, y) == kCyan;
+    EXPECT_EQ(cyan, y >= top && y < top + 16 ? 16 : 0) << "row " << y;
+  }
+}
+}  // namespace
+
+// The overscan shape (R6 = 34, R7 = 35) starts four lines above the
+// canvas (GX4000). With R6 > R7 the old frame can display through VSYNC,
+// even onto the canvas. Its lines must not establish the next Y origin.
+TEST(Video, PlusSpriteYCountsFromAFirstLineAboveTheCanvas) {
+  struct Case {
+    uint8_t r6, r7;
+    uint16_t sprite_y;
+    int top;
+  };
+  for (const Case& c : {Case{34, 35, 20, 16}, Case{39, 35, 20, 16},
+                        Case{39, 30, 0, 36}, Case{39, 30, 280, 4}}) {
+    SCOPED_TRACE(int{c.r7});
+    for (const bool batch : {false, true}) {
+      SCOPED_TRACE(batch);
+      PlusRig rig(0);
+      crtc_poke_reg(&rig.cdev, 6, c.r6);
+      crtc_poke_reg(&rig.cdev, 7, c.r7);
+      cyan_sprite(rig, c.sprite_y);
+      if (batch) {
+        std::array<CrtcCharView, 64> line{};
+        for (int i = 0; i < 4 * 312; ++i) {
+          crtc_advance_view(&rig.cdev, line.size(), line.data());
+          video_batch_cells(&rig.vdev, rig.vram->cells, line.data(),
+                            line.size());
+        }
+      } else {
+        rig.run_to_frame(4);
+      }
+      expect_sprite_at(rig, c.top);
+    }
+  }
+}
+
+// R5 adds three lines to a display starting at -4. Thus the saved origin
+// is -1, a real row in v3 but the "no display yet" marker in v1 and v2.
+TEST(Video, PlusSpriteOriginAcrossSnapshotVersions) {
+  for (const uint8_t version : {1, 2, 3}) {
+    SCOPED_TRACE(int{version});
+    PlusRig rig(0);
+    crtc_poke_reg(&rig.cdev, 5, 3);
+    crtc_poke_reg(&rig.cdev, 6, 34);
+    crtc_poke_reg(&rig.cdev, 7, 35);
+    cyan_sprite(rig, 20);
+    rig.run_to_frame(1);
+    for (int i = 0; i < 50000 && rig.peek().cur_row < 0; ++i)
+      board_tick(&rig.board);
+    ASSERT_EQ(rig.peek().cur_row, 0);
+    std::vector<uint8_t> blob(rig.vdev.state_size(rig.vdev.self));
+    rig.vdev.save(rig.vdev.self, blob.data());
+    EXPECT_EQ(blob[0], 3);
+    blob[0] = version;
+    rig.vdev.load(rig.vdev.self, blob.data());
+    rig.run_to_frame(2);
+    expect_sprite_at(rig, version < 3 ? 20 : 19);
+  }
+}
+
 // hscroll is latched at HSYNC fall: a &6804 write in the middle of a line
 // moves the scroll from the next line, and that line is drawn whole with the
 // old scroll (no strip of a stale carry mid-line).
