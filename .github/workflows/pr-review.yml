@@ -41,8 +41,8 @@ env:
   # Pinned tool versions. Bump them deliberately, together with a test run.
   PIN_CLAUDE_CODE: 2.1.308
   PIN_LITELLM: 1.81.7
-  # compound-engineering-v3.19.0 of github.com/EveryInc/compound-engineering-plugin
-  PIN_CE_PLUGIN_SHA: 1756c0b9f3cf94493f287ea29ae766ad668fb7cf
+  # compound-engineering-v3.41.0 of github.com/EveryInc/compound-engineering-plugin
+  PIN_CE_PLUGIN_SHA: 6ac8fc35e542f97f803031191513d17d99ba4999
   REVIEW_LABEL: review
 
 jobs:
@@ -112,7 +112,10 @@ jobs:
       - name: Fetch the PR head for git show
         env:
           PR: ${{ needs.gate.outputs.pr }}
-        run: git fetch --no-tags origin "pull/$PR/head:refs/review/pr-$PR-head"
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+        run: |
+          git fetch --no-tags origin "pull/$PR/head:refs/review/pr-$PR-head"
+          test "$(git rev-parse "refs/review/pr-$PR-head")" = "$HEAD_SHA"
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
@@ -197,6 +200,32 @@ jobs:
           fi
           echo "sudo and docker are gone"
 
+      # v3.41 needs a private per-user scratch root, deterministic scope data,
+      # a stage log and a findings merger. Run scope here. Give the agent two
+      # fixed commands for the remaining helpers, never a Python interpreter.
+      - name: Prepare the review directory and pinned helpers
+        env:
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="/tmp/compound-engineering-$(id -u)"
+          mkdir "$root"
+          run="$root/ce-code-review/$(date +%Y%m%d-%H%M%S)-$(openssl rand -hex 4)"
+          mkdir -p "$run"
+          echo "REVIEW_RUN_DIR=$run" >> "$GITHUB_ENV"
+          scripts="$RUNNER_TEMP/ce-plugin/skills/ce-code-review/scripts"
+          py=$(command -v python3)
+          "$py" -I "$scripts/review-scope.py" --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --docs-root docs > "$run/scope.json"
+          printf '#!/bin/bash\nexec %q -I %q "$@" --run-dir %q\n' \
+            "$py" "$scripts/run-log.py" "$run" > "$RUNNER_TEMP/ce-log"
+          printf '#!/bin/bash\nexec %q -I %q\n' \
+            "$py" "$scripts/findings-mechanics.py" > "$RUNNER_TEMP/ce-merge"
+          chmod 500 "$RUNNER_TEMP/ce-log" "$RUNNER_TEMP/ce-merge"
+          "$RUNNER_TEMP/ce-log" event --start scope
+
       - name: Run ce-code-review
         id: review
         timeout-minutes: 50
@@ -219,20 +248,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/review-out"
           # dontAsk: whatever the list below does not allow is refused, never
           # prompted for. No Edit, no Write outside the run directory, no
-          # network tools, no shell beyond read-only git and gh.
+          # network tools. The two wrappers run only the pinned helpers.
           allowed=(
             Read Grep Glob Agent Task TodoWrite Skill
-            "Write(//tmp/compound-engineering/**)"
-            "Edit(//tmp/compound-engineering/**)"
-            "Bash(mkdir -p /tmp/compound-engineering/*)"
-            "Bash(mkdir -p \"/tmp/compound-engineering/*)"
+            "Write(/$REVIEW_RUN_DIR/**)" "Edit(/$REVIEW_RUN_DIR/**)"
+            "Bash($RUNNER_TEMP/ce-log:*)" "Bash($RUNNER_TEMP/ce-merge)"
             "Bash(date:*)" "Bash(head:*)" "Bash(od:*)" "Bash(tr:*)"
             "Bash(echo:*)" "Bash(ls:*)" "Bash(cat:*)" "Bash(wc:*)" "Bash(jq:*)"
             "Bash(git diff:*)" "Bash(git show:*)" "Bash(git log:*)" "Bash(git blame:*)"
             "Bash(git rev-parse:*)" "Bash(git merge-base:*)" "Bash(git ls-files:*)"
             "Bash(git ls-tree:*)" "Bash(git cat-file:*)" "Bash(git grep:*)"
             "Bash(git status:*)" "Bash(git branch --show-current:*)"
-            "Bash(git fetch --no-tags origin:*)"
             "Bash(gh pr view:*)" "Bash(gh pr diff:*)" "Bash(gh api:*)"
           )
           # Claude Code lets some commands it judges read-only (curl, an
@@ -250,20 +276,25 @@ jobs:
           status=0
           claude -p "/compound-engineering:ce-code-review $PR_URL" \
             --plugin-dir "$RUNNER_TEMP/ce-plugin" \
+            --append-system-prompt "Use pr-remote scope. The PR head has already been fetched.
+          The private run directory is $REVIEW_RUN_DIR. Use it for every artifact.
+          The scope stage has started and review-scope.py output is in $REVIEW_RUN_DIR/scope.json.
+          Use $RUNNER_TEMP/ce-log in place of run-log.py, omitting --run-dir (already fixed).
+          Pipe the reviewer returns array into $RUNNER_TEMP/ce-merge for findings-mechanics.py.
+          Give these exact commands and paths to the finish agents. Do not invoke an interpreter." \
             --permission-mode dontAsk \
             --allowedTools "${allowed[@]}" \
             --disallowedTools "${denied[@]}" \
             --output-format json \
             --no-session-persistence \
             < /dev/null > "$RUNNER_TEMP/review-out/claude-result.json" || status=$?
-          # The rendered report the skill saved; fall back to the reply text.
-          report=$(find /tmp/compound-engineering/ce-code-review -name report.md -printf '%T@ %p\n' 2>/dev/null \
-                     | sort -n | tail -1 | cut -d' ' -f2- || true)
-          if [ -n "$report" ]; then
-            cp "$report" "$RUNNER_TEMP/review-out/report.md"
+          # A permission prompt or an interrupted reply is not a review.
+          if [ -s "$REVIEW_RUN_DIR/report.md" ] && \
+              jq -e '.cost.status == "complete"' "$REVIEW_RUN_DIR/metadata.json" >/dev/null; then
+            cp "$REVIEW_RUN_DIR/report.md" "$RUNNER_TEMP/review-out/report.md"
           else
-            jq -r '.result // empty' "$RUNNER_TEMP/review-out/claude-result.json" \
-              > "$RUNNER_TEMP/review-out/report.md" || true
+            echo "::error::ce-code-review did not finish its report and stage log"
+            status=1
           fi
           if [ "$(jq -r '.is_error // false' "$RUNNER_TEMP/review-out/claude-result.json" 2>/dev/null || echo true)" = "true" ]; then
             status=1
@@ -274,8 +305,8 @@ jobs:
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/review-out/run"
-          if [ -d /tmp/compound-engineering/ce-code-review ]; then
-            cp -R /tmp/compound-engineering/ce-code-review/. "$RUNNER_TEMP/review-out/run/"
+          if [ -d "${REVIEW_RUN_DIR:-}" ]; then
+            cp -R "$REVIEW_RUN_DIR" "$RUNNER_TEMP/review-out/run/"
           fi
 
       - name: Upload the review
