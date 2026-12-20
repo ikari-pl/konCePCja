@@ -1486,7 +1486,8 @@ uint8_t Machine::fsb_int_ack(void* ctx, uint64_t now) {
 bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   // ENTRY CONTRACT (checked by the caller): the Z80 sits at a clean boundary
   // (z80_batch_ready) with the committed bus at clk.phase == 0, every device
-  // per-cycle-synced. The grid invariant then puts tstates ≡ 0 mod 4.
+  // per-cycle-synced. Anchor the CPU grid here, even after a bus grant
+  // has paused the executed T-state count for part of a microsecond.
   fs_t0_ = z80_batch_tstates(&zdev_);
   fs_chars_ = fs_cells_ = 0;
   fs_audio_steps_ = fs_audio_accs_ = 0;
@@ -1515,7 +1516,8 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
                        &Machine::fsb_mem_write,
                        &Machine::fsb_io_read,
                        &Machine::fsb_io_write,
-                       &Machine::fsb_int_ack};
+                       &Machine::fsb_int_ack,
+                       fs_t0_};
 
   const long bound = kMasterPerFrame;  // instruction-count safety bound
   for (long guard = 0; guard < bound && !fs_cut_ && !fs_bail_; ++guard) {

@@ -2365,9 +2365,8 @@ void z80_load(void* self, const void* buf) {
 //   - INTERNAL cycles run free;
 //   - I/O cycles free-run T1 and stretch their automatic Tw until the released
 //     /WAIT slot — T-slot 1 of the µs (gate_array.h: wait = (phase>>2) != 1).
-// Grid phase is `tstates & 3`, valid while the caller keeps tstates µs-locked
-// (true from reset/poke; frame boundaries are µs multiples; a DMA bus steal
-// must re-establish it — the ASIC scheduler's problem, not the driver's).
+// Both alignments use the phase-0 timestamp supplied by the scheduler.
+// During BUSAK the CPU's T-state counter can stop while the GA keeps going.
 // ---------------------------------------------------------------------------
 
 struct BatchEngine {
@@ -2379,7 +2378,11 @@ struct BatchEngine {
   // µs-quantiser: hold a memory-class T1 to the grid. The held T-states count
   // (the per-cycle hold branch increments tstates per held tick).
   void align_mem() const {
-    if (grid) z->tstates += (4 - (z->tstates & 3)) & 3;
+    if (grid) z->tstates += (io->grid_origin - z->tstates) & 3;
+  }
+  // The GA releases /WAIT at T-slot 1. Only the low two bits matter.
+  uint64_t io_wait(uint64_t sample) const {
+    return grid ? (io->grid_origin + 1 - sample) & 3 : 0;
   }
   // One M1 fetch: aligned, 4 T-states, opcode sampled, one refresh bump.
   uint8_t fetch_m1() const {
@@ -2416,7 +2419,7 @@ struct BatchEngine {
         // slot (what the CPU's sample latches). z80.h §batch.
         const uint64_t t1 = z->tstates;
         uint64_t sample = t1 + 2;
-        if (grid) sample += (1 - static_cast<int>(sample & 3)) & 3;
+        sample += io_wait(sample);
         z->tstates = sample + 2;
         if (z->mc_io_read)
           z->tmp = io->io_read(io->ctx, z->mc_addr, sample);
