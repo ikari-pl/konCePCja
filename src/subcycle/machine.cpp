@@ -5,6 +5,7 @@
 #include "machine.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -247,8 +248,28 @@ namespace {
 
 constexpr uint8_t kDevBlobMagic[4] = {'K', 'B', 'R', 'D'};
 // 2: + the host byte-order byte. 3: records only for the devices saved, and
-// the plotter's record holds only the segments drawn.
-constexpr uint16_t kDevBlobVersion = 3;
+// the plotter's record holds only the segments drawn. 4: the DMA read port
+// and AY handover. The byte before the port used to be trailing padding.
+constexpr uint16_t kDevBlobVersion = 4;
+constexpr size_t kV3BusSize = offsetof(Bus, dma);
+
+void restore_v3_bus(Bus& bus) {
+  bus.ay_dma = false;
+  if (!bus.cpu.busak) return;
+  // The old sequencer used the CPU bus for both address and response
+  // cycles. A pending fetch needs the address, a ready byte needs data.
+  if (bus.cpu.mreq && bus.cpu.rd) {
+    bus.dma.addr = bus.cpu.addr;
+    bus.dma.fetch = true;
+    bus.dma.data = bus.cpu.data;
+    bus.cpu.mreq = bus.cpu.rd = false;
+  }
+  // With the CPU parked the PPI was silent. Give any in-flight AY
+  // command to the ASIC and let the next tick settle ownership.
+  bus.ay_dma = true;
+  bus.dma.ay_drive = bus.ay.bdir;
+  bus.cpu.busrq = bus.cpu.busak = false;
+}
 
 uint8_t host_byte_order() {
   const uint16_t probe = 1;
@@ -326,9 +347,10 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
   if (size < sizeof(kDevBlobMagic) + 5 ||
       std::memcmp(p, kDevBlobMagic, sizeof(kDevBlobMagic)) != 0)
     return refuse("not a device-state blob");
-  if (get_le(p + 4, 2) != kDevBlobVersion)
-    return refuse("device-state format version " +
-                  std::to_string(get_le(p + 4, 2)));
+  const uint64_t version = get_le(p + 4, 2);
+  if (version != 3 && version != kDevBlobVersion)
+    return refuse("device-state format version " + std::to_string(version));
+  const size_t bus_size = version == 3 ? kV3BusSize : sizeof(Bus);
   const uint64_t records = get_le(p + 6, 2);
   if (records > static_cast<uint64_t>(board_.count))
     return refuse("holds " + std::to_string(records) +
@@ -373,15 +395,17 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
     at += static_cast<size_t>(n);
     ++next;
   }
-  if (size - at != sizeof(Bus) + 8) return refuse("bad bus/clock tail");
+  if (size - at != bus_size + 8) return refuse("bad bus/clock tail");
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
     const size_t from = state_at[static_cast<size_t>(i)];
     if (from != 0) dev.load(dev.self, p + from);
   }
-  std::memcpy(&board_.bus, p + at, sizeof(Bus));
+  board_.bus = bus_resting();
+  std::memcpy(&board_.bus, p + at, bus_size);
   hw_load::norm_bus(board_.bus);  // file bytes: every line 0/1
-  board_.master_cycles = get_le(p + at + sizeof(Bus), 8);
+  if (version == 3) restore_v3_bus(board_.bus);
+  board_.master_cycles = get_le(p + at + bus_size, 8);
   return true;
 }
 
@@ -632,8 +656,8 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   const bool strobe = cur.cpu.mreq || cur.cpu.iorq;
 
   // --- change detection, only where change is possible: CPU lines move on the
-  //     cycle after the Z80 ran (or any cycle on a Plus — the ASIC is a second
-  //     bus master); tape.motor after a PPI run; AY lines after a PPI/PSG/ASIC
+  //     cycle after the Z80 ran, tape.motor after a PPI run, AY lines after
+  //     a PPI/PSG/ASIC
   //     run. Elsewhere the shadow still equals the line and the compare (and
   //     its shadow update) is skipped whole. ---
   bool tuple_changed = false;
@@ -658,10 +682,10 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
     wk_motor_ = cur.tape.motor;
   }
 
-  // PSG inputs: wake on ANY movement of its AY-bus lines, compared directly —
-  // the bus has TWO masters (the PPI, and on a Plus the ASIC's DMA sound
-  // sequencer in its BUSAK slot), so a PPI-chain heuristic would sleep through
-  // DMA PSG writes.
+  // Both the lead cycle of the AY claim and the last driven cycle must
+  // wake the PPI and PSG. The PPI resumes driving on the latter, while
+  // the PSG consumes the ASIC's final command on the committed bus.
+  const bool ay_dma = cur.ay_dma || cur.dma.ay_drive;
   bool ay_edge = false;
   if (wk_ppi_ran_ || wk_psg_ran_ || wk_asic_on_) {
     const uint16_t ay_in =
@@ -684,16 +708,13 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // itself would feed the predicate back into itself and hold the device
   // awake forever (found by profile: PPI+PSG were ~11% of the frame).
   const bool ppi_cause =
-      io || busak_edge ||
+      io || busak_edge || ay_dma ||
       (cur.cpu.iorq && cur.cpu.rd && (wk_crtc_woke_ || wk_tape_woke_));
   bool w_ppi = ppi_cause || wk_ppi_woke_;
   // `|| w_ppi` keeps the shared ay.da single-held (the da hold below assumes
   // PSG awake ⊇ PPI awake); a PPI publish that moved the lines re-arms the
-  // PSG through ay_edge the cycle after. The held-WRITE term is the ONE
-  // idempotency exception in the contracts: ay_bus re-applies the register
-  // write every cycle the (bdir, /bc1) state is held, and a reg-13 write
-  // RESTARTS THE ENVELOPE each time — the faithful run pins the envelope for
-  // the whole strobe, so the PSG must stay awake through it.
+  // PSG through ay_edge the cycle after. On a held WRITE the PSG keeps
+  // its CPU edge history through a DMA slot.
   const bool psg_cause =
       kClk0 || w_ppi || ay_edge || (cur.ay.bdir && !cur.ay.bc1);
   bool w_psg = psg_cause || wk_psg_woke_;
@@ -703,7 +724,8 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // memory awake for every cycle of a write strobe, so the armed commit lands
   // under the same per-cycle /RAMDIS the faithful run sees (the ASIC's
   // register-page overlay varies it on a Plus).
-  bool w_mem = kFetch || (tuple_changed && strobe) || wk_mem_woke_;
+  bool w_mem =
+      kFetch || cur.dma.fetch || (tuple_changed && strobe) || wk_mem_woke_;
   bool w_vid = kVid || wk_crtc_woke_;
   bool w_tape = wk_tape_live_ || motor_edge;
   bool w_prt = cur.cpu.iorq && cur.cpu.wr;

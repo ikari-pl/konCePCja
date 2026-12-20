@@ -2091,8 +2091,8 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
     }
   }
 
-  // BUSRQ / BUSAK: at a machine-cycle boundary (t == 0), a DMA master — the
-  // Plus ASIC's sound sequencer — can request the bus. Grant BUSAK, tristate
+  // BUSRQ / BUSAK: honour an external bus request at a machine-cycle
+  // boundary (t == 0). Grant BUSAK, tristate
   // the CPU bus, and hold (advancing no T-state) until BUSRQ deasserts; the
   // gated-clock path above keeps BUSAK asserted via held.busak. The CPU resumes
   // its next M-cycle when the bus is returned. FUSE runs never assert busrq, so

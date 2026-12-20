@@ -55,7 +55,8 @@ inline void norm_bus(Bus& bus) {
        {&bus.vid.hsync, &bus.vid.vsync, &bus.vid.dispen, &bus.vid.cursor,
         &bus.ram.fetch, &bus.ay.bdir, &bus.ay.bc1, &bus.tape.rdata,
         &bus.tape.motor, &bus.tape.wdata, &bus.serial.txd, &bus.serial.rxd,
-        &bus.pen.strobe, &bus.clk.cpu, &bus.clk.crtc, &bus.clk.psg})
+        &bus.pen.strobe, &bus.clk.cpu, &bus.clk.crtc, &bus.clk.psg, &bus.ay_dma,
+        &bus.dma.fetch, &bus.dma.ay_drive})
     norm_bool(*b);
   bus.vid.ra &= 0x1F;
   bus.vid.hsw &= 0x0F;

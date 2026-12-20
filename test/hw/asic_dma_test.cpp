@@ -1,10 +1,8 @@
 /* asic_dma_test.cpp — the Plus ASIC DMA sound sequencer (increment C-1). The
- * ASIC drives the bus as a master: raises BUSRQ, takes BUSAK, reads the DMA
- * list from RAM over CpuBus, and writes the PSG over the AY bus as the second
- * master, once per scanline off the HSYNC leading edge. See
- * docs/hardware/asic-device.md §4. (The real Z80's BUSRQ/BUSAK arbitration is
- * proven separately by Z80Busrq.GrantsBusakFreezesThenResumes; here a minimal
- * grant arbiter stands in so the DMA engine can be exercised in isolation.) */
+ * ASIC reads the DMA list via its own banked memory port, never raising
+ * BUSRQ, and writes the PSG over the AY bus as the second master, claiming it
+ * (Bus.ay_dma) so the PPI yields, once per scanline off the HSYNC leading
+ * edge. See docs/hardware/asic-device.md §4. */
 
 #include <gtest/gtest.h>
 
@@ -19,13 +17,15 @@
 
 namespace {
 
-// Flat 64K RAM answering CpuBus reads/writes (banking is the memory Device's
-// job; a flat RAM suffices to prove the DMA drives the address and reads back).
+// Flat 64K RAM answering DmaBus and CpuBus requests (banking is the memory
+// Device's job; a flat RAM suffices to prove the DMA drives the address and
+// reads back).
 struct Ram {
   uint8_t cells[0x10000];
 };
 void ram_tick(void* self, const Bus* in, Bus* out) {
   Ram* r = static_cast<Ram*>(self);
+  if (in->dma.fetch) out->dma.data = r->cells[in->dma.addr];
   if (in->cpu.mreq && in->cpu.wr)
     r->cells[in->cpu.addr] = in->cpu.data;
   else if (in->cpu.mreq && in->cpu.rd)
@@ -37,18 +37,6 @@ void ram_save(const void* s, void* b) { std::memcpy(b, s, sizeof(Ram)); }
 void ram_load(void* s, const void* b) { std::memcpy(s, b, sizeof(Ram)); }
 Device ram_device(Ram* s) {
   return Device{s, "ram", ram_tick, noreset, ram_size, ram_save, ram_load};
-}
-
-// Minimal bus arbiter: grant BUSAK whenever BUSRQ is asserted.
-void grant_tick(void*, const Bus* in, Bus* out) {
-  out->cpu.busak = in->cpu.busrq;
-}
-size_t one_size(const void*) { return 1; }
-void one_save(const void*, void* b) { *static_cast<uint8_t*>(b) = 0; }
-void one_load(void*, const void*) {}
-Device grant_device() {
-  static uint8_t d = 0;
-  return Device{&d, "grant", grant_tick, noreset, one_size, one_save, one_load};
 }
 
 // HSYNC generator: a rising edge every `period` master cycles (a "scanline").
@@ -148,7 +136,6 @@ TEST(AsicDma, FetchesListWritesPsgAdvancesSource) {
   board_add(&board, ram_device(&ram));
   board_add(&board, pdev);
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -158,15 +145,18 @@ TEST(AsicDma, FetchesListWritesPsgAdvancesSource) {
   pgwrite(&board, 0x6C01, 0x80);  // channel 0 source high → 0x8000
   pgwrite(&board, 0x6C0F, 0x01);  // enable channel 0
 
-  bool saw_busak = false;
+  bool saw_busrq = false;
+  bool saw_claim = false;
   for (int i = 0; i < 300; ++i) {  // ~4.5 scanlines: LOAD then STOP
     board_tick(&board);
-    if (board.bus.cpu.busak) saw_busak = true;
+    if (board.bus.cpu.busrq) saw_busrq = true;
+    if (board.bus.ay_dma) saw_claim = true;
   }
 
   PsgRegs pr{};
   psg_peek(&pdev, &pr);
-  EXPECT_TRUE(saw_busak) << "the ASIC took the bus (BUSRQ → BUSAK)";
+  EXPECT_FALSE(saw_busrq) << "the DMA takes no time from the CPU: no BUSRQ";
+  EXPECT_TRUE(saw_claim) << "the LOAD claimed the AY bus";
   EXPECT_EQ(pr.reg[8], 0x0F) << "LOAD wrote 0x0F to PSG register 8";
 
   uint16_t src = 0;
@@ -198,7 +188,6 @@ TEST(AsicDma, PauseDelaysTheNextFetch) {
   board_add(&board, ram_device(&ram));
   board_add(&board, pdev);
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -250,7 +239,6 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
   board_add(&board, ram_device(&ram));
   board_add(&board, pdev);
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -295,7 +283,6 @@ TEST(AsicDma, PriRaisesIrqAtScanline) {
   board_init(&board);
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -331,7 +318,6 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
   board_init(&board);
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -392,7 +378,6 @@ TEST(AsicDma, PriLineZeroDefersToGateArray) {
   board_init(&board);
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -418,7 +403,6 @@ TEST(AsicDma, PriReArmsEachFrame) {
   board_init(&board);
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -450,7 +434,7 @@ TEST(AsicDma, PriReArmsEachFrame) {
 
 namespace {
 
-// One ASIC + PSG + flat RAM + bus grant + HSYNC rig (the tests above, packed).
+// One ASIC + PSG + flat RAM + HSYNC rig (the tests above, packed).
 struct DmaRig {
   Ram ram{};
   std::vector<uint8_t> amem = std::vector<uint8_t>(asic_state_size());
@@ -467,7 +451,6 @@ struct DmaRig {
     board_add(&board, ram_device(&ram));
     board_add(&board, pdev);
     board_add(&board, adev);
-    board_add(&board, grant_device());
     board_add(&board, hsync_device(&hs));
     board_reset(&board);
     asic_set_plugged(&adev, 1);

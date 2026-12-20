@@ -125,6 +125,18 @@ typedef struct Clocks {
   uint8_t phase; /* 0..15 master-cycle phase within the 1 µs window     */
 } Clocks;
 
+/* The Plus DMA sequencer has a read port into the banked memory map.
+ * A request and its reply each take one master clock, like a video fetch.
+ * The AY signals below distinguish a DMA transfer from a CPU operation
+ * and keep the CPU's last input visible while the ASIC owns the AY bus. */
+typedef struct DmaBus {
+  uint16_t addr;   /* ASIC drives */
+  uint8_t data;    /* memory drives, floats high */
+  bool fetch;      /* ASIC drives */
+  bool ay_drive;   /* ASIC drives the committed AY command */
+  uint8_t held_da; /* PPI holds its input across the command */
+} DmaBus;
+
 /* The whole bus, threaded through every device each master cycle. */
 typedef struct Bus {
   CpuBus cpu;
@@ -135,6 +147,8 @@ typedef struct Bus {
   SerialBus serial;
   PenBus pen;
   Clocks clk;
+  bool ay_dma; /* ASIC claims the NEXT AY cycle. In v3 this was padding. */
+  DmaBus dma;
 } Bus;
 
 #ifdef __cplusplus

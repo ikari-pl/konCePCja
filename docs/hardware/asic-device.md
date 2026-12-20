@@ -12,30 +12,28 @@ spec describes a *chipset variant*, not an expansion Device: on `model=3`
 the classic GA/CRTC/video Devices enter Plus mode and a new `src/hw/asic`
 Device joins the board; on models 0-2 nothing changes.
 
-## 1. The headline: no new bus lines
+## 1. Bus connections
 
-The single most useful conclusion for planning — **the ASIC needs no new
-`Bus` struct fields.** Every board-level signal it uses already exists,
-several added this session:
+On the Plus, `Bus.dma` carries a list read and the AY handover state.
+`Bus.ay_dma` reserves the AY lines for the next master cycle.
 
-| ASIC function | Existing wiring it rides |
+| ASIC function | Wiring |
 |---|---|
 | Register page overlay (`&4000-&7FFF` when unlocked) | `cpu.romdis` + `cpu.ramdis` + the memory Device's one-tick write latch (multiface-device.md §1, memory-device.md §4b) |
-| DMA sound — RAM read | `cpu.busrq`/`cpu.busak` bus-master arbitration + normal `CpuBus` memory read |
-| DMA sound — PSG write | `AyBus` (`bdir`/`bc1`/`da`), the ASIC as a **second master** alongside the PPI |
+| DMA sound — RAM read | `DmaBus` (`addr`, `fetch`, `data`) through the memory Device’s banked read path |
+| DMA sound — PSG write | `AyBus` (`bdir`/`bc1`/`da`), the ASIC as a **second master** alongside the PPI, claimed with `ay_dma` |
 | Programmable raster + DMA interrupts | `cpu.irq` (wired-OR) |
 | IM2 vectored interrupt | ASIC drives `cpu.data` during the IACK cycle (`m1`+`iorq`) |
 | Split screen / scroll / sprites / palette | **internal to the video pixel path** — no board bus (see §3) |
 
-Two caveats behind that clean table:
-
-- **`AyBus` gains a second master.** The PPI drives `bdir`/`bc1`/`da` today;
-  the ASIC drives them during its DMA slots. Because the board threads one
-  `Bus` per master cycle, this is safe *as long as the two never drive in the
-  same cycle* — which they don't, the DMA sequencer runs in scheduled
-  post-HSYNC slots. The spec formalises that as an arbitration rule, not a
-  new wire. (An alternative — a private ASIC→PSG poke path — is rejected: it
-  would hide a real bus master from the pin-level truth.)
+- **`AyBus` has two masters.** The ASIC waits for a gap in CPU access to
+  the PPI (A11 low), then asserts `ay_dma` one cycle before driving
+  `bdir`/`bc1`/`da`. It keeps the claim through the penultimate command.
+  The PPI yields those lines while the committed claim is high, continues
+  to drive `kbd_row`, and latches CPU writes for release. Each DMA command
+  carries `dma.ay_drive`. A Port A input read during a command returns
+  `dma.held_da`, the last CPU input. The PSG processes each command once
+  and preserves the CPU's strobe history across the transfer.
 - **The video seam is Device-internal, not a bus.** Sprites, the 12-bit
   palette, split and scroll all live inside the video pixel stage. That
   stage needs a genuine new internal structure (§3), but it is *not* a
@@ -166,12 +164,14 @@ ASIC breaks three assumptions, and each maps to a concrete change:
 ## 4. DMA sound
 
 **Status (increment C, implemented):** live in `src/hw/asic` (`dma_service` +
-the `DmaPhase` FSM). The Z80 now honours BUSRQ/BUSAK (increment C-0), and the
-PPI yields the AY bus while BUSAK is granted (C-1a), so the ASIC is a genuine
-second master: per scanline it raises `cpu.busrq`, takes `cpu.busak`, reads the
-list from RAM over `CpuBus` (`source_address` as a Z80-space address — the
-memory Device applies the banking, so the ASIC needs no `RAM_config` back-
-channel), and writes the PSG over `AyBus`. Two deviations from the
+the `DmaPhase` FSM). Each byte of the list takes a request on `DmaBus` and
+a reply from the memory Device. It resolves the bank and commits any pending
+CPU write before reading the byte (memory-device.md §4b). The ASIC writes
+the PSG over `AyBus` (§1) without raising `cpu.busrq`. A
+GX4000 runs a timed loop at the same speed with the DMA playing or not (a
+test cartridge); taking the CPU's bus for the fetches cost it about 1.6% of
+its time (`FastTierMachine.PlusDmaTakesNoTimeFromTheCpu`). The fetch phases
+are kept as timing, so the DMA's interrupt lands where it did. Two deviations from the
 `src/asic.cpp` oracle, both toward real hardware: LOOP **decrements** the loop
 counter (the oracle omits it, near issue #40), so `REPEAT NNN` runs the block
 NNN times (GX4000), and REPEAT remembers the
@@ -187,12 +187,9 @@ decode and execute — `LOAD R,DD` (write PSG register R), `PAUSE N`
 interrupt), `STOP`, `NOP` (the last four OR-combinable) — then advance the
 source address and mirror it + the DCSR back into the register page.
 
-Pin-level shape: the ASIC raises `busrq`, takes `busak`, performs its RAM
-reads as a bus master on `CpuBus`, and drives the PSG over `AyBus` in its
-scheduled slot (§1's second-master rule). `LOAD` to the PSG while the CPU
-also wants it stalls the CPU on the real board — model the contention via
-`cpu.wait` if `testplus.cpr`'s RAM test demands it (the oracle notes this is
-unverified, `asic.cpp:121-123`).
+Pin-level shape: the ASIC reads its lists beside the CPU, claims the AY bus
+(`ay_dma`) between the CPU's PPI cycles, and drives the PSG over `AyBus` in
+its slot (§1's second-master rule). The CPU is never stalled.
 
 ## 5. Interrupts
 
@@ -233,6 +230,10 @@ cartridge's 32×16K banks.
 
 ## 7. State, serialization, host API
 
+The KCDV board format v4 saves the DMA request, reply and AY handover on
+the committed bus. A v3 load ignores the former padding byte and transfers
+any pending CPU-bus DMA fetch or response onto the dedicated port.
+
 Device state (serialized): lock FSM + position, the register page contents
 (sprites, palette, config, scroll, split, PRI, vector), the three DMA
 channels (source/loop address, prescaler, enabled, paused, loop counter,
@@ -246,8 +247,8 @@ raster_line, dma_active }`.
 
 - The exact I/O port carrying the unlock knock (assumed `&BCxx` CRTC
   register-select — confirm against the `asic_poke_lock_sequence` caller).
-- Whether DMA `LOAD`↔CPU PSG contention (`cpu.wait` stall) is observable
-  enough to require modelling (`asic.cpp:121`; gate on `testplus.cpr`).
+- The precise value read on a physical Plus when a Port A input strobe
+  overlaps a DMA write. The model holds the preceding input (§1).
 - Sprite/border geometry edge cases the oracle marks TODO (`asic.cpp:470` —
   border width vs CRTC R1/R2/R6); pin them against real Plus output.
 
@@ -261,8 +262,7 @@ raster_line, dma_active }`.
   model, §4, and the legacy oracle's behavior): fetch/decode/execute the
   channels' instructions for that scanline, forwarding PSG register LOADs as
   AY events (catch the PSG up first). PAUSE/REPEAT counters are exact
-  per-scanline arithmetic. BUSAK bus stealing is subsumed into the burst's
-  time accounting on the master clock.
+  per-scanline arithmetic. The burst takes no CPU time.
 - **Register page**: map/unmap (RMR2) are banking events (memory-device.md
   §batch rebuilds the tables + /RAMDIS veto); page WRITES catch the video
   renderer up first (palette/sprite/config are raster-trick state), then

@@ -16,11 +16,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>
 #include <vector>
 
+#include "hw/asic.h"
+#include "hw/crtc.h"
 #include "hw/psg.h"
 #include "subcycle/machine.h"
 
@@ -329,5 +332,139 @@ TEST(FastTierMachine, PlusDmaIntClearedByPageWriteIsNotTakenStale) {
     EXPECT_EQ(t.m.peek_mem(0x9003) & 0x40, 0) << "DCSR bit 6 cleared";
     EXPECT_EQ(t.m.peek_mem(0x9001), 0)
         << "an interrupt was accepted after the DCSR write released it";
+  }
+}
+
+// The Plus DMA takes no time from the CPU (a GX4000 runs a timed loop at the
+// same speed with the DMA playing or not). A synthetic cartridge: channel 0
+// plays REPEAT 4095 / LOAD 8,&0F / LOOP (a LOAD every other line), or is left
+// off, while the CPU counts round a fixed loop. The counts after ten frames
+// must be the same.
+namespace {
+
+std::vector<uint8_t> dma_free_cart(bool play) {
+  std::vector<uint8_t> c = dma_clear_cart();  // the same start-up
+  auto put = [&c](uint16_t at, std::initializer_list<uint8_t> b) {
+    for (uint8_t v : b) c[at++] = v;
+  };
+  std::fill(c.begin() + 0x0038, c.begin() + 0x0042, 0);  // no handler needed
+  std::fill(c.begin() + 0x0200, c.begin() + 0x0300, 0);
+  const uint8_t on = play ? 1 : 0;
+  put(0x0200, {0x21, 0xFF, 0x2F, 0x22, 0x00, 0x80,  // &8000: REPEAT 4095
+               0x21, 0x0F, 0x08, 0x22, 0x02, 0x80,  // &8002: LOAD 8,&0F
+               0x21, 0x01, 0x40, 0x22, 0x04, 0x80,  // &8004: LOOP
+               0xAF, 0x32, 0x00, 0x6C,              // SAR0 low = 0
+               0x32, 0x02, 0x6C,                    // prescaler 0
+               0x3E, 0x80, 0x32, 0x01, 0x6C,        // SAR0 high = &80
+               0x3E, on,   0x32, 0x0F, 0x6C,        // DCSR: channel 0 or none
+               0x21, 0x00, 0x00,                    // LD HL,0
+               0x23, 0x22, 0x00, 0x90,              // loop: INC HL
+               0x18, 0xFA});                        //   (&9000)=HL : JR loop
+  return c;
+}
+
+}  // namespace
+
+// Per-cycle tiers only: a frame with the DMA on runs per cycle even under
+// Fast, and a batched frame ends with the CPU a step ahead, so a Fast run of
+// the DMA-off cart would count one more without any time taken.
+TEST(FastTierMachine, PlusDmaTakesNoTimeFromTheCpu) {
+  for (const auto tier : {subcycle::Machine::RunTier::Faithful,
+                          subcycle::Machine::RunTier::Wake}) {
+    SCOPED_TRACE(tier == subcycle::Machine::RunTier::Wake ? "Wake"
+                                                          : "Faithful");
+    int count[2] = {0, 0};
+    for (const bool play : {false, true}) {
+      const std::vector<uint8_t> cart = dma_free_cart(play);
+      Twin t;
+      ASSERT_TRUE(t.m.build(cart.data(), 0x8000));
+      t.m.attach_cartridge(cart.data(), cart.size());
+      t.m.set_asic(true);
+      t.m.attach_framebuffer(t.fb.data(), subcycle::kFbWidth,
+                             subcycle::kFbHeight);
+      t.m.set_run_tier(tier);
+      for (int f = 0; f < 10; ++f) t.frame();
+      PsgRegs pr{};
+      psg_peek(t.m.psg(), &pr);
+      EXPECT_EQ(pr.reg[8], play ? 0x0F : 0x00) << "the DMA played or not";
+      count[play ? 1 : 0] = t.m.peek_mem(0x9000) | (t.m.peek_mem(0x9001) << 8);
+    }
+    EXPECT_GT(count[0], 1000) << "the CPU's loop ran";
+    EXPECT_EQ(count[1], count[0]) << "the DMA took time from the CPU";
+  }
+}
+
+// Drive PPI cycles at a precise offset from the committed claim, with the
+// CPU parked in HALT. Read the joystick through the real PPI and PSG in
+// one slot, switch to another keyboard row during the next LOAD.
+TEST(FastTierMachine, PlusDmaHandsTheAyBusBackToThePpi) {
+  using Tier = subcycle::Machine::RunTier;
+  for (auto tier : {Tier::Faithful, Tier::Wake}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    std::vector<uint8_t> rom(0x8000, 0x76);  // HALT
+    Twin t;
+    boot(t, rom, tier);
+    auto& m = t.m;
+    m.set_asic(true);
+    m.recompose_active();
+    ASSERT_EQ(m.effective_run_tier(), tier);
+    const uint8_t regs[] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+    for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(m.crtc(), i, regs[i]);
+    m.set_key_row(9, 0xDE);
+    m.set_key_row(8, 0x7E);
+    m.psg_select(14);
+    m.io_write(0xF700, 0x92);
+    m.io_write(0xF600, 0x49);
+    const Device* asic = m.asic();
+    asic_set_locked(asic, 0);
+    asic_fast_io_write(asic, 0x7F00, 0xB8, -1);
+    asic_fast_io_write(asic, 0xF400, 14, -1);
+    asic_fast_io_write(asic, 0xF600, 0xC0, -1);
+    asic_fast_io_write(asic, 0xF600, 0x49, -1);
+    m.poke_mem(0x8000, 0x0F);  // LOAD 8,15
+    m.poke_mem(0x8001, 8);
+    m.poke_mem(0x8002, 0x0B);  // LOAD 9,11
+    m.poke_mem(0x8003, 9);
+    m.poke_mem(0x8004, 0x20);  // STOP
+    m.poke_mem(0x8005, 0x40);
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6C00, 0, -1));
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6C01, 0x80, -1));
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6C0F, 1, -1));
+
+    struct Probe {
+      Board* board;
+      int slot = 0;
+      int tick = -1;
+      uint8_t samples[12]{};
+    } probe{m.board()};
+    m.set_cycle_hook(
+        [](void* ctx, uint64_t) {
+          auto& p = *static_cast<Probe*>(ctx);
+          auto& bus = p.board->bus;
+          if (bus.ay_dma && !bus.dma.ay_drive) {
+            ++p.slot;
+            p.tick = 0;
+          }
+          if (p.tick < 0 || p.tick > 12) return;
+          if (p.slot == 1 && p.tick > 0) p.samples[p.tick - 1] = bus.cpu.data;
+          if (p.tick++ == 12) return;
+          bus.cpu.iorq = true;
+          bus.cpu.rd = p.slot == 1;
+          bus.cpu.wr = p.slot == 2;
+          bus.cpu.addr = bus.cpu.rd ? 0xF400 : 0xF600;
+          if (bus.cpu.wr) bus.cpu.data = 0x48;
+        },
+        &probe);
+    t.frame();
+    m.set_cycle_hook(nullptr, nullptr);
+    ASSERT_EQ(probe.slot, 2);
+    for (uint8_t v : probe.samples) EXPECT_EQ(v, 0xDE);
+    EXPECT_EQ(m.board()->bus.ay.kbd_row, 8);
+    EXPECT_EQ(m.board()->bus.ay.da, 0x7E);
+    PsgRegs pr{};
+    psg_peek(m.psg(), &pr);
+    EXPECT_EQ(pr.sel, 14);
+    EXPECT_EQ(pr.reg[8], 15);
+    EXPECT_EQ(pr.reg[9], 11);
   }
 }

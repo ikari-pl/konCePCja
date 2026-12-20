@@ -35,8 +35,8 @@ The truths that only exist *between* the register snapshots:
   doesn't see it until the *next* cycle. That one-cycle overlay-latch settle is
   a real hardware race the scope shows and a register table erases.
 - **Exact sub-µs ordering of BUSRQ→BUSAK→drive.** DMA arbitration is a
-  three-cycle handshake (ASIC asserts, CPU grants next cycle, ASIC drives the
-  cycle after). Nowhere in a register dump does that ordering survive.
+  three-cycle handshake at a machine-cycle boundary (a master requests,
+  the CPU grants, the master drives). Nowhere in a register dump does that ordering survive.
 
 The instrument that matches this data is a **logic analyzer**: signal names down
 the left, time (master cycles, gridded into the 0..15 phase window) across the
@@ -232,7 +232,11 @@ The scope makes the classic CPC interrupt subtlety legible: the GA's
 on the `m1&&iorq` signature and you can watch `cpu.irq` fall exactly one handoff
 later, confirming the acknowledge wiring end-to-end.
 
-### 4d. A DMA cycle — ASIC BUSRQ → Z80 BUSAK → ASIC drives the bus
+### 4d. A bus-master cycle — BUSRQ → Z80 BUSAK → the master drives the bus
+
+(The Plus ASIC's sound DMA used this handshake until it was found to take no
+CPU time on a GX4000; it now claims only the AY bus, `Bus.ay_dma`. The trace
+below is the Z80's side, for any master that raises BUSRQ.)
 
 BUSRQ/BUSAK arbitration was just implemented in the Z80 (`z80.cpp:2046`): at a
 machine-cycle boundary (`t==0`) if `in->cpu.busrq`, the CPU asserts `busak`,
@@ -242,18 +246,18 @@ star example of sub-µs ordering:
 
 ```
 cycle     │ N   N+1  N+2  N+3  N+4  ...  M   M+1  M+2 │
-cpu.busrq │▁▁▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▁▁▁▁▁▁│ ASIC drives (sound DMA)
+cpu.busrq │▁▁▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▁▁▁▁▁▁│ external master requests
 cpu.busak │▁▁▁▁▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▁▁▁▁│ Z80 grants 1 hop later, holds
-cpu.addr  │ Z80 │·tri·│ ASIC-drives-A ──── │·tri·│ Z80 │
-cpu.mreq  │▁▁▁▁▁▁▁▁▁▁▔▔▔▔▔▔▔▔▔▁▁▁▁▁▁▁▁▁▁▁▁│ ASIC's transfer strobes
+cpu.addr  │ Z80 │·tri·│ master addr   ──── │·tri·│ Z80 │
+cpu.mreq  │▁▁▁▁▁▁▁▁▁▁▔▔▔▔▔▔▔▔▔▁▁▁▁▁▁▁▁▁▁▁▁│ master's transfer strobes
 cpu.wr    │▁▁▁▁▁▁▁▁▁▁▁▔▔▔▔▔▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁│
-          │ ▲busrq   ▲busak  ▲ASIC now owns    ▲busrq drops  ▲Z80 resumes
+          │ ▲busrq   ▲busak  ▲master owns      ▲busrq drops  ▲Z80 resumes
           │  seen     granted  the bus          →CPU reclaims  its next M-cycle
 ```
 
 Read the ordering straight off the columns: `busrq` rises at cycle N, the CPU
 (which reads the *committed previous* bus) can only respond at N+1 by raising
-`busak`, and the ASIC (seeing `busak` on its own next tick) only starts driving
+`busak`, and the master (seeing `busak` on its own next tick) only starts driving
 `addr/mreq/wr` at N+2. That two-cycle latency **is** the bus-mastering
 handshake, and it is invisible to any snapshot-based view. Set the trigger to
 "`busak` rising, 512 pre / 512 post" and this whole exchange lands centred in

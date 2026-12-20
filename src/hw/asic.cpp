@@ -1,6 +1,6 @@
 /* asic.cpp — the Plus / 6128+ ASIC Device: unlock knock + register-page
  * overlay, sprite/palette/config decode, the split screen, the DMA sound
- * sequencer (bus master), and the raster/DMA interrupts with the IM2 vector.
+ * sequencer, and the raster/DMA interrupts with the IM2 vector.
  * See docs/hardware/asic-device.md. Behavioural oracle: src/asic.cpp (the §1
  * replace-and-delete target — now fully superseded). */
 
@@ -71,7 +71,7 @@ struct asic_state {
   uint16_t dma_tick_cycles[3] = {0};  // prescaler sub-counter within a PAUSE
   uint8_t dma_int[3] = {0};           // channel raised an INT
 
-  // DMA engine FSM (drives the bus as a master, one burst per scanline).
+  // DMA engine FSM (one burst per scanline).
   uint8_t dma_phase = 0;  // DmaPhase
   uint8_t dma_cur = 0;    // channel being serviced this burst
   uint8_t dma_lo = 0;     // latched low byte of the current instruction
@@ -159,23 +159,28 @@ void snoop_psg_select(asic_state* a, uint16_t port, uint8_t val) {
   if (a->ppi_c_psg == 0xC0) a->cpu_psg_reg = a->ppi_a & 0x0F;
 }
 
-// The DMA engine's cycle-by-cycle state. A burst: request the bus, wait for the
-// grant, then per active channel a 4-cycle banked-RAM fetch of one 16-bit
-// instruction, execute it, and (for LOAD) a 2-cycle PSG write over the AY bus.
+// The DMA engine's cycle-by-cycle state. A burst, per active channel: a
+// 4-cycle fetch of one 16-bit instruction, execute it, and (for LOAD) a claim
+// of the AY bus and a 2-cycle PSG write over it. The DMA takes no time from
+// the CPU: a GX4000 runs a timed loop at the same speed with the DMA playing
+// or not, not a microsecond a line lost (a test cartridge), so the lists are
+// read through the banked DMA port without using the CPU bus and
+// BUSRQ is never raised.
 enum DmaPhase : uint8_t {
   DMA_IDLE = 0,
-  DMA_WAIT_BUSAK,  // busrq raised, CPU still finishing its M-cycle
-  DMA_FETCH0,      // drive addr = source (low byte)
-  DMA_FETCH0_W,    // hold — memory is responding
-  DMA_FETCH1,      // latch low, drive addr = source+1 (high byte)
-  DMA_FETCH1_W,    // hold
-  DMA_EXEC,        // latch high, decode + execute
-  DMA_PSG_SEL,     // AY bus: latch the register address (bdir & bc1)
-  DMA_PSG_WR,      // AY bus: write the value (bdir & !bc1)
-  DMA_ADVANCE,     // writeback, then next channel or release the bus
+  DMA_START,     // slot 1 was WAIT_BUSAK in older saved states
+  DMA_FETCH0,    // the low byte's address
+  DMA_FETCH0_W,  // memory is responding
+  DMA_FETCH1,    // latch low, the high byte's address
+  DMA_FETCH1_W,  // memory is responding
+  DMA_EXEC,      // latch high, decode + execute
+  DMA_PSG_SEL,   // AY bus: latch the register address (bdir & bc1)
+  DMA_PSG_WR,    // AY bus: write the value (bdir & !bc1)
+  DMA_ADVANCE,   // writeback, then the next channel or idle
   // Appended, not inserted: dma_phase is saved, so the values above keep the
   // numbers older save blobs hold.
   DMA_PSG_RESEL,  // AY bus: latch the CPU's register again (dma_psg_restore)
+  DMA_PSG_CLAIM,  // claim the AY bus (Bus.ay_dma): the PPI yields next cycle
 };
 
 asic_state* self_of(void* self) { return static_cast<asic_state*>(self); }
@@ -508,16 +513,14 @@ bool dma_seek(asic_state* a) {
 }
 
 // The DMA sound engine. Runs regardless of the register-page lock (the lock
-// only hides the page from the CPU, not the sequencer). Returns true while the
-// ASIC is bus-mastering (BUSAK granted, CPU tristated) — the caller then skips
-// the register-page overlay, since the bus activity it would see is the ASIC's
-// own.
-bool dma_service(asic_state* a, const Bus* in, Bus* out) {
+// only hides the page from the CPU, not the sequencer), and beside the CPU:
+// it never takes the CPU's bus.
+void dma_service(asic_state* a, const Bus* in, Bus* out) {
   const bool hsync = in->vid.hsync;
   const bool hsync_rise = hsync && !a->dma_hsync_prev;
   a->dma_hsync_prev = hsync;
   if (hsync_rise) a->dma_fired_this_line = false;
-  // Track hsw continuously (also while bus-mastering): the CRTC freezes the
+  // Track hsw continuously (also mid-burst): the CRTC freezes the
   // counter at its final value when HSYNC ends — an HSYNC width of 3 parks
   // hsw at 3 for the rest of the line — so only the 2->3 EDGE is a once-
   // per-line event; a level check would re-fire DMA on every char clock.
@@ -532,7 +535,7 @@ bool dma_service(asic_state* a, const Bus* in, Bus* out) {
     // CRTC char clock is on the bus; isolated ASIC unit tests (no CRTC device)
     // keep the HSYNC-rise trigger from the pre-parity engine.
     const bool trigger = in->clk.crtc ? hsw3_edge : hsync_rise;
-    if (!trigger || a->dma_fired_this_line) return false;
+    if (!trigger || a->dma_fired_this_line) return;
     a->dma_fired_this_line = true;
     // Once per scanline: paused channels count down (no bus needed); if any
     // channel is ready to fetch, start a bus burst for it.
@@ -553,61 +556,71 @@ bool dma_service(asic_state* a, const Bus* in, Bus* out) {
         need_bus = true;
       }
     }
-    if (!need_bus) return false;
+    if (!need_bus) return;
     a->dma_cur = 0;
-    a->dma_phase = DMA_WAIT_BUSAK;
+    a->dma_phase = DMA_START;
   }
 
-  out->cpu.busrq = true;  // hold the request through the whole burst
-
-  if (a->dma_phase == DMA_WAIT_BUSAK) {
-    if (!in->cpu.busak) return false;  // CPU still master → overlay stays live
+  if (a->dma_phase == DMA_START) {  // the burst's first cycle
     a->dma_phase = dma_seek(a) ? DMA_FETCH0 : DMA_IDLE;
-    return a->dma_phase != DMA_IDLE;  // a dead cycle after the grant
+    return;
   }
 
   const uint16_t src = a->dma_source[a->dma_cur];
   switch (a->dma_phase) {
     case DMA_FETCH0:
+      out->dma.addr = src;
+      out->dma.fetch = true;
+      a->dma_phase = DMA_FETCH0_W;
+      break;
     case DMA_FETCH0_W:
-      out->cpu.addr = src;
-      out->cpu.mreq = out->cpu.rd = true;
-      a->dma_phase = (a->dma_phase == DMA_FETCH0) ? DMA_FETCH0_W : DMA_FETCH1;
+      a->dma_phase = DMA_FETCH1;
       break;
     case DMA_FETCH1:
-      a->dma_lo = in->cpu.data;  // RAM[source], banked by the memory Device
-      out->cpu.addr = static_cast<uint16_t>(src + 1);
-      out->cpu.mreq = out->cpu.rd = true;
+      a->dma_lo = in->dma.data;
+      out->dma.addr = static_cast<uint16_t>(src + 1);
+      out->dma.fetch = true;
       a->dma_phase = DMA_FETCH1_W;
       break;
     case DMA_FETCH1_W:
-      out->cpu.addr = static_cast<uint16_t>(src + 1);
-      out->cpu.mreq = out->cpu.rd = true;
       a->dma_phase = DMA_EXEC;
       break;
     case DMA_EXEC: {
       const uint16_t instr =
-          static_cast<uint16_t>(a->dma_lo | (in->cpu.data << 8));
+          static_cast<uint16_t>(a->dma_lo | (in->dma.data << 8));
       a->dma_source[a->dma_cur] =
           static_cast<uint16_t>(a->dma_source[a->dma_cur] + 2);
       const bool load = dma_exec(a, a->dma_cur, instr);
       dma_writeback(a, a->dma_cur);
-      a->dma_phase = load ? DMA_PSG_SEL : DMA_ADVANCE;
+      a->dma_phase = load ? DMA_PSG_CLAIM : DMA_ADVANCE;
       break;
     }
-    case DMA_PSG_SEL:  // AY bus: latch the register address (PPI yields, §C-1a)
+    case DMA_PSG_CLAIM:
+      // Not while the CPU is in an I/O cycle on the PPI (A11 low): taking the
+      // AY bus then would hand a CPU read of the AY the DMA's register (a
+      // joypad read as every button down).
+      if (in->cpu.iorq && !in->cpu.m1 && !(in->cpu.addr & 0x0800)) break;
+      out->ay_dma = true;
+      a->dma_phase = DMA_PSG_SEL;
+      break;
+    case DMA_PSG_SEL:  // AY bus: latch the register address (the PPI yields)
+      out->ay_dma = true;
+      out->dma.ay_drive = true;
       out->ay.bdir = true;
       out->ay.bc1 = true;
       out->ay.da = a->dma_psg_r;
       a->dma_phase = DMA_PSG_WR;
       break;
     case DMA_PSG_WR:  // AY bus: write the value
+      out->ay_dma = g_dma_psg_restore;
+      out->dma.ay_drive = true;
       out->ay.bdir = true;
       out->ay.bc1 = false;
       out->ay.da = a->dma_psg_v;
       a->dma_phase = g_dma_psg_restore ? DMA_PSG_RESEL : DMA_ADVANCE;
       break;
     case DMA_PSG_RESEL:  // AY bus: the CPU's selection back
+      out->dma.ay_drive = true;
       out->ay.bdir = true;
       out->ay.bc1 = true;
       out->ay.da = a->cpu_psg_reg;
@@ -620,7 +633,6 @@ bool dma_service(asic_state* a, const Bus* in, Bus* out) {
     default:
       break;
   }
-  return true;  // bus-mastering
 }
 
 // The programmable raster interrupt fires as HSYNC begins on the programmed
@@ -704,9 +716,9 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   // DMA burst (an ack can land any cycle; the two use disjoint bus lines).
   asic_irq(a, in, out);
 
-  // The DMA sound engine runs whether or not the page is locked. While it holds
-  // the bus (BUSAK granted), the ASIC is the master and the overlay is skipped.
-  if (dma_service(a, in, out)) return;
+  // The DMA sound engine runs whether or not the page is locked, beside the
+  // CPU (it never takes the CPU's bus).
+  dma_service(a, in, out);
 
   // The register page is invisible unless it is both unlocked AND paged in by
   // RMR2 (page_on). Either condition off → RAM/low-ROM shows through at &4000.
@@ -817,10 +829,10 @@ void asic_load(void* self, const void* buf) {
   // The blob can come from a file (the .SNA KCDV chunk): keep every field
   // used as an index inside its array.
   if (a->lockpos < 0 || a->lockpos > kLockLen) a->lockpos = 0;
-  if (a->dma_phase > DMA_PSG_RESEL) a->dma_phase = DMA_IDLE;
+  if (a->dma_phase > DMA_PSG_CLAIM) a->dma_phase = DMA_IDLE;
   if (a->dma_cur > 3) a->dma_cur = 0;
-  if (a->dma_cur == 3 && a->dma_phase > DMA_WAIT_BUSAK)
-    a->dma_phase = DMA_IDLE;  // the phases past the grant index dma_cur
+  if (a->dma_cur == 3 && a->dma_phase > DMA_START)
+    a->dma_phase = DMA_IDLE;  // phases after DMA_START index dma_cur
   if (a->classic_pen > 16) a->classic_pen = 0;
   // Sprite pixels are 4-bit palette indices (16 + pixel) and magnifications
   // are 0/1/2/4, exactly as the register-page writes decode them.
@@ -1170,7 +1182,10 @@ uint8_t asic_batch_int_ack(const Device* dev) {
 int asic_dma_active(const Device* dev) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   if (!a->plugged) return 0;
-  return (a->dma_enabled[0] | a->dma_enabled[1] | a->dma_enabled[2]) != 0;
+  // Disabling a channel can leave the final LOAD in flight. Do not enter
+  // the batch tier until the sequencer has finished driving its lines.
+  return a->dma_phase != DMA_IDLE ||
+         (a->dma_enabled[0] | a->dma_enabled[1] | a->dma_enabled[2]) != 0;
 }
 
 void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line) {

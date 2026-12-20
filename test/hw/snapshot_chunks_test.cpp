@@ -7,6 +7,7 @@
  * KCDV first, then the CPC+ chunk, then the header alone. */
 
 #include <gtest/gtest.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <cmath>
@@ -377,6 +378,94 @@ TEST_F(SnapshotChunks, KcdvResumesIdenticallyOnFaithfulAndFast) {
     }
     EXPECT_EQ(b.master_cycle(), a.master_cycle());
     EXPECT_EQ(b.save_devices(), a.save_devices());
+  }
+}
+
+// Save after every master clock of a LOAD, including both memory
+// round-trips, the claim and the handover to the PPI. Each restored board
+// must issue the write exactly as the board that ran straight through.
+TEST_F(SnapshotChunks, KcdvResumesEveryDmaPhase) {
+  subcycle::Machine a, b;
+  build_plus(a);
+  build_plus(b);
+  a.recompose_active();  // direct board ticks bypass run_frame
+  b.recompose_active();
+  unlock(a, 0xB8);
+  a.poke_mem(0x8000, 0x0F);
+  a.poke_mem(0x8001, 0x08);
+  reg(a, 0x6C00, 0);
+  reg(a, 0x6C01, 0x80);
+  reg(a, 0x6C0F, 1);
+  a.board()->bus.vid.hsync = true;
+  std::vector<std::vector<uint8_t>> states;
+  for (int tick = 0; tick < 12; ++tick) {
+    states.push_back(a.save_devices());
+    board_tick(a.board());
+  }
+  PsgRegs pr{};
+  psg_peek(a.psg(), &pr);
+  ASSERT_EQ(pr.reg[8], 0x0F);
+  const auto expected = a.save_devices();
+  for (size_t tick = 0; tick < states.size(); ++tick) {
+    SCOPED_TRACE(tick);
+    ASSERT_TRUE(b.load_devices(states[tick]));
+    for (size_t j = tick; j < states.size(); ++j) board_tick(b.board());
+    EXPECT_TRUE(b.save_devices() == expected);
+  }
+}
+
+// Captured at 6280d2fa (board v3) before BUSRQ, then after each of 14
+// board_tick calls through BUSAK release. A NOP cartridge, PSG register
+// 14 selected, DMA 0 at &8000 enabled just before the HSYNC rise. The
+// fixture retains GA, CRTC, PPI, PSG, CPU, ASIC and the committed bus.
+// Fill memory separately so no ROM or RAM image needs to travel with it.
+TEST_F(SnapshotChunks, KcdvV3MigratesTheOldBus) {
+  constexpr size_t kSize = 21215;  // one little-endian 64-bit KCDV payload
+  constexpr size_t kCount = 15;
+  const uint16_t endian = 1;
+  if (sizeof(void*) != 8 || *reinterpret_cast<const uint8_t*>(&endian) != 1)
+    GTEST_SKIP() << "KCDV v3 is a native-layout snapshot";
+  std::ifstream file(std::filesystem::path(KONCPC_SOURCE_DIR) / "test" / "hw" /
+                         "asic_dma_v3.kcdv.z",
+                     std::ios::binary);
+  ASSERT_TRUE(file);
+  const std::vector<uint8_t> packed((std::istreambuf_iterator<char>(file)), {});
+  std::vector<uint8_t> frames(kSize * kCount);
+  uLongf length = static_cast<uLongf>(frames.size());
+  ASSERT_EQ(uncompress(frames.data(), &length, packed.data(),
+                       static_cast<uLong>(packed.size())),
+            Z_OK);
+  ASSERT_EQ(length, frames.size());
+  std::fill(cart_.begin(), cart_.end(), 0);  // NOP
+  subcycle::Machine m;
+  build_plus(m);
+  m.recompose_active();
+  m.poke_mem(0x8000, 0x0B);  // LOAD 8,11
+  m.poke_mem(0x8001, 0x08);
+  for (size_t tick = 0; tick < kCount; ++tick) {
+    SCOPED_TRACE(tick);
+    const auto* start = frames.data() + tick * kSize;
+    std::vector<uint8_t> old(start, start + kSize);
+    old[kSize - 9] = 0xFF;  // arbitrary v3 padding must not claim the AY
+    std::string why;
+    ASSERT_TRUE(m.load_devices(old, &why)) << why;
+    EXPECT_EQ(m.master_cycle(), tick);
+    if (tick == 0 || tick == kCount - 1) EXPECT_FALSE(m.board()->bus.ay_dma);
+    const auto before = m.regs();
+    for (int j = 0; j < 100; ++j) board_tick(m.board());
+    EXPECT_GT(m.regs().pc, before.pc);
+    EXPECT_FALSE(m.board()->bus.cpu.busak);
+    EXPECT_FALSE(m.board()->bus.cpu.busrq);
+    EXPECT_FALSE(m.board()->bus.ay_dma);
+    PsgRegs p{};
+    psg_peek(m.psg(), &p);
+    EXPECT_EQ(p.reg[8], 0x0B);
+    EXPECT_EQ(p.sel, 14);
+    uint16_t source = 0;
+    asic_dma_regs(m.asic(), 0, &source, nullptr, nullptr);
+    EXPECT_EQ(source, 0x8002);
+    old.pop_back();
+    EXPECT_FALSE(m.load_devices(old));
   }
 }
 

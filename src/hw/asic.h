@@ -9,8 +9,9 @@
  * The DMA sequencer, sprite compositing and 12-bit palette rendering consume
  * this state in later increments (video seam, DMA sound).
  *
- * No new bus lines: the register page rides the memory Device's /RAMDIS
- * overlay + one-tick write latch (memory-device.md §4b), like the Multiface. */
+ * The register page uses the memory Device's /RAMDIS overlay and one-tick
+ * write latch (memory-device.md §4b). DMA reads through DmaBus and claims
+ * the AY bus for PSG writes. */
 #ifndef KONCPC_HW_ASIC_H
 #define KONCPC_HW_ASIC_H
 
@@ -162,9 +163,9 @@ void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
  *
  * F7 scope: the register page, PRI, split/scroll/palette/sprites and the
  * unlock knock run under the Fast tier as events; the DMA sound sequencer
- * does NOT (it steals bus masters from the CPU at M-cycle boundaries the
- * batch driver does not retro-track) — frames with a DMA channel enabled run
- * on the per-cycle tiers, and a mid-frame enable bails the fast frame. */
+ * does NOT (it runs cycle by cycle beside the CPU and claims the AY bus) —
+ * frames with a DMA channel enabled run on the per-cycle tiers, and a
+ * mid-frame enable bails the fast frame. */
 
 /* One I/O WRITE event: the unlock-knock snoop (CRTC-select decode, one FSM
  * feed per access), the classic Gate-Array palette snoop, and the RMR2
@@ -196,8 +197,8 @@ int asic_irq_asserted(const Device* dev);
  * (priority: raster > DMA2 > DMA1 > DMA0) and clears the sources — exactly
  * asic_irq's m1+iorq arm. Call only when plugged. */
 uint8_t asic_batch_int_ack(const Device* dev);
-/* Nonzero while any DMA channel is enabled — the Fast tier's degrade/bail
- * signal (see the scope note above). */
+/* Nonzero while a channel is enabled or a transfer is still in flight.
+ * The Fast tier leaves those cycles to the per-cycle engine. */
 int asic_dma_active(const Device* dev);
 /* Tier handover: land the edge-detector shadows (the HSYNC level, whose rise
  * both the DMA sequencer and the raster interrupt take, and the strobe edges
