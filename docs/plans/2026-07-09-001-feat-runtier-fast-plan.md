@@ -4,6 +4,9 @@
 **Prerequisite for**: Gate C (legacy deletion) — *Gate C MUST NOT proceed until this
 tier exists and measurably beats the legacy engine* (user decision, 2026-07-09).
 
+**2026-12-20 update to §4.8.** The programmable raster interrupt now uses
+HSYNC rises on the programmed line. See the [ASIC batch contract](../hardware/asic-device.md#batch-contract-runtierfast).
+
 ---
 
 ## 1. Mission

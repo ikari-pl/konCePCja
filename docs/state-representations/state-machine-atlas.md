@@ -379,7 +379,7 @@ stateDiagram-v2
     CRTC --> ASIC : vid.hsync edge clocks the DMA sequencer
     ASIC --> Z80 : busrq → Z80 grants busak at t==0, DMA becomes bus master
     ASIC --> CRTC : split_line / split_addr → ma_row swap (attach ref)
-    ASIC --> Z80 : PRI raster → cpu.irq (defers the GA's fixed counter, Plus)
+    ASIC --> Z80 : HSYNC rise on the PRI line → cpu.irq (defers the GA's fixed counter, Plus)
 ```
 
 **Each interlock, cited to the line:**

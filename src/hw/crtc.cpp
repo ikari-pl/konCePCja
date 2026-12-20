@@ -602,20 +602,26 @@ uint32_t crtc_irq_horizon_chars(const Device* dev) {
   // 256 wrap — geometry is per-char until it resolves.
   if (c->hcc > r0) return 1;
   // The line-end char (HCC == R0 runs crtc_newscanline): frame_line advances
-  // (ASIC PRI edge-detect reference) and VSYNC can rise (frame cut) — always a
-  // stop point. Inclusive: advancing h chars from HCC executes the chars
-  // entering at HCC .. HCC+h-1, so h = R0 - HCC + 1 includes the R0 char.
+  // and VSYNC can rise (frame cut) — always a stop point. Inclusive: advancing
+  // h chars from HCC executes the chars entering at HCC .. HCC+h-1, so h = R0 -
+  // HCC + 1 includes the R0 char.
   uint32_t h = static_cast<uint32_t>(r0 - c->hcc) + 1;
-  // The HSYNC-fall char clocks the Gate Array's R52 raster counter. If a line
-  // end comes first, stop there and recompute: HSYNC can legally span the wrap.
+  // The HSYNC-fall char clocks the Gate Array's R52 raster counter, and on the
+  // Plus raster interrupt's line the rise char fires it. If a line end comes
+  // first, stop there and recompute: HSYNC can legally span the wrap.
   const uint8_t width = hsync_width(c);
   if (c->in_hsync && width != 0) {
     const uint32_t h_fall =
         c->hsw >= width ? 1u : static_cast<uint32_t>(width - c->hsw);
     h = std::min(h_fall, h);
   } else if (c->hcc <= r2 && r2 <= r0 && width != 0) {
-    const uint32_t h_fall = static_cast<uint32_t>(r2 - c->hcc) + 1u + width;
-    h = std::min(h_fall, h);
+    const uint32_t h_rise = static_cast<uint32_t>(r2 - c->hcc) + 1u;
+    // Only this line's rise can fire it (the ASIC compares frame_line, which
+    // is c->scanline until the line end, itself a stop); a page write that
+    // moves &6800 re-polls the horizon.
+    const uint8_t pri = c->asic ? asic_vid_pri_line(c->asic) : 0;
+    const bool pri_here = pri != 0 && c->scanline == pri;
+    h = std::min(pri_here ? h_rise : h_rise + width, h);
   }
   return h;
 }

@@ -124,6 +124,11 @@ A 6-bit line counter, `sl_count` (legacy `GateArray.sl_count`), driven by HSYNC:
 - **Mode-register bit 4** (§5, function 2): writing it clears any pending interrupt and
   resets `sl_count = 0` (software interrupt-rearm / "interrupt delay").
 
+Both tick and batch call `ga_raster_count()` on HSYNC fall. When
+`asic_vid_pri_active()` is true the counter advances and resets as usual,
+but `ga_owns_int` is false at both interrupt checks. The ASIC asserts the
+programmed interrupt on HSYNC rise (see [the ASIC device](asic-device.md)).
+
 The GA holds `cpu.irq` until the CPU acknowledges; the Z80 side already gates
 acceptance on `IFF1` and an instruction boundary (see z80.md §6).
 

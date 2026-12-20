@@ -66,6 +66,56 @@ std::vector<uint8_t> parse_cpr(const std::vector<uint8_t>& raw) {
 
 }  // namespace
 
+// The raster handler enables channel 0 mid-frame. Four DMA interrupts
+// change pen 3. Check every pixel, including the character in which Fast
+// gives the bus back to the per-cycle board and the frames after STOP.
+TEST(PlusCartBoot, DmaStepCartFastTierMatchesWake) {
+  const auto raw = read_file(KONCPC_SOURCE_DIR
+                             "/test/hw/carts/dma_step_photo/dma_step_photo.cpr",
+                             "test/hw/carts/dma_step_photo/dma_step_photo.cpr");
+  ASSERT_FALSE(raw.empty());
+  const auto cart = parse_cpr(raw);
+  ASSERT_FALSE(cart.empty());
+
+  using Machine = subcycle::Machine;
+  constexpr size_t kFbLen =
+      static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3;
+  struct Side {
+    Machine m;
+    std::vector<uint8_t> fb = std::vector<uint8_t>(kFbLen);
+  };
+  Side fast, wake;
+  for (Side* s : {&fast, &wake}) {
+    ASSERT_TRUE(s->m.build(cart.data(), 0x8000));
+    s->m.attach_cartridge(cart.data(), cart.size());
+    s->m.set_asic(true);
+    s->m.attach_framebuffer(s->fb.data(), subcycle::kFbWidth,
+                            subcycle::kFbHeight);
+  }
+  fast.m.set_run_tier(Machine::RunTier::Fast);
+  wake.m.set_run_tier(Machine::RunTier::Wake);
+  for (int frame = 1; frame <= 24; ++frame) {
+    fast.m.run_frame();
+    wake.m.run_frame();
+    const auto diff =
+        std::mismatch(fast.fb.begin(), fast.fb.end(), wake.fb.begin());
+    ASSERT_TRUE(diff.first == fast.fb.end())
+        << "dma_step_photo frame " << frame << ", pixel "
+        << (diff.first - fast.fb.begin()) / 3;
+  }
+  EXPECT_GT(fast.m.fast_frames_run(), 0u);
+  // A pair of blank frames would also match. Red is only set by the
+  // DMA interrupt handler. The other half of the bands stays blue.
+  int red = 0, blue = 0;
+  for (size_t i = 0; i < kFbLen; i += 3) {
+    const uint8_t r = fast.fb[i], g = fast.fb[i + 1], b = fast.fb[i + 2];
+    if (r > 0xC0 && g < 0x40 && b < 0x40) ++red;
+    if (b > 0xC0 && g < 0x40 && r < 0x40) ++blue;
+  }
+  EXPECT_GT(red, 10000);
+  EXPECT_GT(blue, 10000);
+}
+
 // The whole boot: no keys, just power-on. A healthy machine reaches the
 // cartridge menu and its firmware sweeps a wide PC range every frame. A frozen
 // one collapses to a HALT or a tight spin (the derail-to-low-memory signature).
@@ -567,4 +617,58 @@ TEST(PlusCartBoot, FastTierMatchesWakeOnMidFrameModeSplits) {
       FAIL() << dump.str();
     }
   }
+}
+
+// The Plus raster interrupt fires at the HSYNC rise of its line
+// (test/hw/carts/raster_phase, photographed on a GX4000). Under RunTier::Fast
+// the rise is a stop of the interrupt horizon while the interrupt is active;
+// were it not, the CPU would take the interrupt at the next stop (the HSYNC
+// fall, 14 chars later with this cartridge's R3) and every band whose handler
+// is not woken from HALT would paint its edge that much further right. The
+// cartridge, booted on Fast and Wake twins, must paint the same frames.
+TEST(PlusCartBoot, RasterPhaseCartFastTierMatchesWake) {
+  std::vector<uint8_t> raw =
+      read_file("test/hw/carts/raster_phase/raster_phase.cpr",
+                "../test/hw/carts/raster_phase/raster_phase.cpr");
+  if (raw.size() < 0x4000) GTEST_SKIP() << "raster_phase.cpr not found";
+  std::vector<uint8_t> cart = parse_cpr(raw);
+  ASSERT_FALSE(cart.empty());
+
+  constexpr size_t kFbLen =
+      static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3;
+  struct Side {
+    subcycle::Machine m;
+    std::vector<uint8_t> fb = std::vector<uint8_t>(kFbLen, 0);
+  };
+  Side fast, wake;
+  for (Side* s : {&fast, &wake}) {
+    ASSERT_TRUE(s->m.build(cart.data(), 0x8000));
+    s->m.attach_cartridge(cart.data(), cart.size());
+    s->m.set_asic(true);
+    s->m.attach_framebuffer(s->fb.data(), subcycle::kFbWidth,
+                            subcycle::kFbHeight);
+  }
+  fast.m.set_run_tier(subcycle::Machine::RunTier::Fast);
+  wake.m.set_run_tier(subcycle::Machine::RunTier::Wake);
+  ASSERT_EQ(fast.m.effective_run_tier(), subcycle::Machine::RunTier::Fast);
+
+  for (int f = 0; f < 30; ++f) {
+    for (Side* s : {&fast, &wake}) {
+      for (uint8_t row = 0; row < 16; ++row) s->m.set_key_row(row, 0xFF);
+      s->m.run_frame();
+    }
+    ASSERT_EQ(fnv1a_fb(fast.fb.data(), kFbLen),
+              fnv1a_fb(wake.fb.data(), kFbLen))
+        << "raster_phase diverged at frame " << f;
+  }
+
+  // The bands painted: pen 0 turns red and blue in turn, so both show.
+  int red = 0, blue = 0;
+  for (size_t i = 0; i < kFbLen; i += 3) {
+    const uint8_t r = fast.fb[i], g = fast.fb[i + 1], b = fast.fb[i + 2];
+    if (r > 0xC0 && g < 0x40 && b < 0x40) ++red;
+    if (b > 0xC0 && r < 0x40 && g < 0x40) ++blue;
+  }
+  EXPECT_GT(red, 10000) << "no red bands: the raster interrupt never fired";
+  EXPECT_GT(blue, 10000);
 }

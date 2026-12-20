@@ -1117,25 +1117,18 @@ void Machine::fs_advance_chars(uint64_t target) {
     fs_pend_cap_ = cap;
   }
   CrtcCharView* views = fs_pend_buf_.get() + fs_pend_tail_;
-  uint32_t last_line = 0xFFFFFFFF;  // 16-bit frame_line: the first view always
-                                    // relays (asic_batch_frame_line dedupes)
   // Per-view work shared between the bulk (closed-form) and light-gun
   // (char-by-char) paths.  Kept as a local lambda so both arms stay in sync.
-  auto apply_view = [this, &last_line](CrtcCharView& view) {
+  auto const apply_view = [this](CrtcCharView& view) {
     if (view.edges & (1u << CRTC_EDGE_VSYNC_RISE)) {
       ga_batch_vsync_rise(&gdev_);
       if (++fs_frames_seen_ >= fs_target_) fs_cut_ = true;
     }
-    if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) ga_batch_hsync_rise(&gdev_);
-    if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(&gdev_);
-    if (fs_asic_on_ && view.frame_line != last_line) {
-      // The PRI counts the same frame-line reference. It moves once per
-      // scanline, and the ASIC edge-detects on pri_prev_line anyway (a repeat
-      // call is a contract no-op) — relaying changes only drops ~64 Device
-      // hops per line from the Plus hot path.
-      asic_batch_frame_line(&adev_, view.frame_line);
-      last_line = view.frame_line;
+    if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
+      ga_batch_hsync_rise(&gdev_);
+      if (fs_asic_on_) asic_batch_hsync_rise(&adev_, view.frame_line);
     }
+    if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(&gdev_);
     view.mode = ga_current_mode(&gdev_);  // the latch as of THIS char —
                                           // stamped in edge order
     fs_vpages_ |= static_cast<uint8_t>(1u << ((view.ma >> 12) & 3));
@@ -1416,6 +1409,15 @@ uint8_t Machine::fsb_mem_read(void* ctx, uint16_t addr, uint64_t /*unused*/) {
   return mem_fast_read(&m->mdev_, addr);
 }
 
+int Machine::fsb_defer_write(void* ctx, uint16_t addr, uint8_t val) {
+  Machine* m = static_cast<Machine*>(ctx);
+  if (!asic_dma_enable_write(&m->adev_, addr, val)) return 0;
+  // Finish the entire write on the board, including its position against
+  // HSYNC. A second write in this instruction may follow on the next line.
+  m->fs_bail_ = true;
+  return 1;
+}
+
 void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
                             uint64_t now) {
   Machine* m = static_cast<Machine*>(ctx);
@@ -1454,10 +1456,6 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
   // DMA interrupt (IVR bit 0 = 1), IVR/PRI change its sources. Re-poll at
   // the next boundary, or the CPU takes the cleared interrupt from the cache.
   m->fs_irq_tmax_ = 0;
-  // A page write can enable a DMA channel; the sequencer steals bus
-  // masters the batch driver cannot model — leave the frame's remainder
-  // to the per-cycle loop (F7 scope note in asic.h).
-  if (asic_dma_active(&m->adev_) != 0) m->fs_bail_ = true;
   // The RAM underneath is vetoed.
 }
 
@@ -1486,7 +1484,8 @@ uint8_t Machine::fsb_int_ack(void* ctx, uint64_t now) {
 bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   // ENTRY CONTRACT (checked by the caller): the Z80 sits at a clean boundary
   // (z80_batch_ready) with the committed bus at clk.phase == 0, every device
-  // per-cycle-synced. The grid invariant then puts tstates ≡ 0 mod 4.
+  // per-cycle-synced. Anchor the CPU grid here, even after a bus grant
+  // has paused the executed T-state count for part of a microsecond.
   fs_t0_ = z80_batch_tstates(&zdev_);
   fs_chars_ = fs_cells_ = 0;
   fs_audio_steps_ = fs_audio_accs_ = 0;
@@ -1515,7 +1514,9 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
                        &Machine::fsb_mem_write,
                        &Machine::fsb_io_read,
                        &Machine::fsb_io_write,
-                       &Machine::fsb_int_ack};
+                       &Machine::fsb_int_ack,
+                       fs_t0_,
+                       fs_asic_on_ ? &Machine::fsb_defer_write : nullptr};
 
   const long bound = kMasterPerFrame;  // instruction-count safety bound
   for (long guard = 0; guard < bound && !fs_cut_ && !fs_bail_; ++guard) {
@@ -1578,10 +1579,13 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
     z80_batch_step(&zdev_, &bio, irq_now, 0xFF, /*grid=*/1);
   }
 
-  // EXIT: materialize a per-cycle-resumable machine at the CPU's boundary.
+  // A deferred DMA enable resumes just before T1 on a character boundary.
+  // Ending after the write would paint a partial cell here, then paint it
+  // again when the per-cycle video device sees phase 15.
+  const bool deferred = z80_batch_ready(&zdev_) == 0;
   const uint64_t relB = z80_batch_tstates(&zdev_) - fs_t0_;
   if (relB == 0) return false;  // nothing ran — caller keeps the frame
-  const uint64_t m_next = (4 * (relB - 1)) + 2;  // next per-cycle master
+  const uint64_t m_next = deferred ? 4 * relB : (4 * (relB - 1)) + 2;
   fs_advance_chars(fs_visible(relB));  // == chars a per-cycle run reaches
   fs_render_below(fs_chars_);  // CPU-ahead cells sit inside VSYNC: no pixels
   // Audio: all sound steps a per-cycle run reaches (== the char count), then
@@ -1599,7 +1603,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   board_.master_cycles += m_next;
 
   // Synthesize the committed bus of master m_next-1: the GA's clock fabric
-  // (phase = m_next mod 16 — always ≡ 2 mod 4, so never a fetch-data commit),
+  // (phase 0 on a deferred write, otherwise ≡ 2 mod 4),
   // the CRTC's driven levels, the PPI's published lines, the deck's rdata,
   // the GA's INT. The CPU is idle at a boundary: rest lines, hold released.
   Bus bus = bus_resting();
@@ -1607,6 +1611,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   crtc_peek(&cdev_, &cr);
   ga_clock_out(static_cast<uint8_t>(m_next & 0x0F), cr.ma, cr.ra, &bus);
   bus.vid.hsync = cr.hsync != 0;
+  bus.vid.hsw = cr.hsw;
   bus.vid.vsync = cr.vsync != 0;
   bus.vid.dispen = cr.dispen != 0;
   bus.vid.ma = cr.ma;
