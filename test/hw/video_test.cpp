@@ -968,6 +968,69 @@ Transition palette_write_mid_line(int extra, Write write, int* k) {
 }
 }  // namespace
 
+// Force a displayed raster 7 on each successive line, so the ASIC
+// advances a whole row every line while the CRTC advances every eight.
+// This passes both the old snapshot clamp (8) and the signed-byte limit.
+TEST(Video, PlusVscrollKeepsLargeOffsetsUntilASplit) {
+  PlusRig rig(0);
+  Device& crtc = rig.cdev;
+  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0);
+  auto write = [&rig](uint16_t addr, uint8_t value) {
+    ASSERT_EQ(asic_fast_mem_write(&rig.adev, addr, value, -1), 1);
+  };
+  std::array<CrtcCharView, 64> line{};
+  for (int next = 1; next <= 161; ++next) {
+    write(0x6804, static_cast<uint8_t>((7 - (next % 8)) << 4));
+    crtc_advance_view(&crtc, line.size(), line.data());
+    if (next == 17) {
+      // The CRTC has stepped twice. The ASIC is fourteen rows ahead.
+      std::vector<uint8_t> blob(crtc.state_size(crtc.self));
+      crtc.save(crtc.self, blob.data());
+      crtc.load(crtc.self, blob.data());
+    }
+    if (next > 1) {
+      EXPECT_EQ(line[0].ra, 7) << next;
+      ASSERT_EQ(line[0].ma, (next - 2) * 40) << next;
+    }
+  }
+
+  // At line 161 the offset is 140 rows. Split after that line with
+  // scroll still enabled. The next line starts exactly at the split base.
+  write(0x6801, 161);
+  write(0x6802, 0x20);
+  write(0x6803, 0);
+  crtc_advance_view(&crtc, line.size(), line.data());
+  EXPECT_EQ(line[0].ma, 160 * 40);
+  crtc_advance_view(&crtc, line.size(), line.data());
+  EXPECT_EQ(line[0].ma, 0x2000);
+  EXPECT_EQ(line[0].ra, 0);
+}
+
+// A v1 CRTC blob saved only the CRTC counters and a zeroed pointer slot.
+// Restoring one must not import scroll state from padding or the live chip.
+TEST(Video, PlusVscrollLegacyStateAndInactiveAsic) {
+  PlusRig rig(0x50);
+  Device& crtc = rig.cdev;
+  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0);
+  crtc_advance_chars(&crtc, 3 * 64, nullptr, 0);
+  std::vector<uint8_t> blob(crtc.state_size(crtc.self));
+  crtc.save(crtc.self, blob.data());
+  CrtcCharView view{};
+  crtc_advance_view(&crtc, 1, &view);
+  EXPECT_EQ(view.ra, 0);
+  EXPECT_EQ(view.ma, 40);
+  asic_set_plugged(&rig.adev, 0);
+  crtc_advance_view(&crtc, 1, &view);
+  EXPECT_EQ(view.ra, 3);
+  EXPECT_EQ(view.ma, 1);
+  asic_set_plugged(&rig.adev, 1);
+  blob[0] = 1;
+  crtc.load(crtc.self, blob.data());
+  crtc_advance_view(&crtc, 1, &view);
+  EXPECT_EQ(view.ra, 3);
+  EXPECT_EQ(view.ma, 0);
+}
+
 // A Plus palette write made by the per-cycle bus shows from the pixel it
 // lands on (GX4000 HW-35), at each of the four T-state alignments: the
 // character on screen at the write turns cyan from pixel k on.

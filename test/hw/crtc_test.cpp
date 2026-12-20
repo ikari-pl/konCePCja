@@ -96,6 +96,26 @@ void expect_regs_eq(const CrtcRegs& a, const CrtcRegs& b, int at) {
 
 }  // namespace
 
+// A mid-row R9 write can leave the raster counter above its new limit.
+// Until it wraps at 32 the classic bus still carries all five RA bits.
+TEST(Crtc, LoweringR9DoesNotWrapTheFetchAtTheNewLimit) {
+  CrtcRig cycle{}, batch{};
+  for (CrtcRig* rig : {&cycle, &batch}) {
+    make_crtc(*rig);
+    for (int i = 0; i < 5 * 64; ++i) crtc_char_tick(*rig);
+    crtc_poke_reg(&rig->dev, 9, 1);
+  }
+  CrtcCharView views[64]{};
+  crtc_advance_view(&batch.dev, 64, views);
+  for (const CrtcCharView& view : views) {
+    const auto r = crtc_char_tick(cycle);
+    ASSERT_GE(r.ra, 5);
+    EXPECT_EQ(cycle.board.bus.vid.ra, r.ra);
+    EXPECT_EQ(view.ra, r.ra);
+    EXPECT_EQ(view.ma, r.ma);
+  }
+}
+
 TEST(Crtc, StandardScreenTiming) {
   CrtcRig rig;
   make_crtc(rig);
