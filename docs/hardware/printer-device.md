@@ -38,9 +38,9 @@ the full 8 bits. There is no additional state and no bus behaviour beyond
 the latch above; the mixing into the sound output happens in the ANALOG
 domain, outside every chip. Accordingly the emulation mixes it ABOVE the hw
 layer (the doctrine for jack/audio features): `subcycle::Machine` reads the
-latch via `printer_peek` at its audio sample rate and, when the user enables
-Digiblaster, adds `(latch − 128) × 31 / 128` (one PSG channel's swing) to
-the LEFT channel — the golden master mixes `Level_PP[]` into LevL.
+latch via `printer_peek` at each 1 MHz PSG step and, when the user enables
+Digiblaster, adds `(latch − 128) × kPsgFullScale / 128` (one PSG channel's
+full-scale swing, `src/subcycle/psg_output.h`) to the LEFT channel — the golden master mixes `Level_PP[]` into LevL.
 
 ## 4. Host API
 

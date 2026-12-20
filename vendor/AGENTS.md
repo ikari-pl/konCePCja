@@ -19,6 +19,7 @@ Third-party libraries kept verbatim with their upstream provenance, so they coun
 | `imgui/` | Dear ImGui (MIT), version string `1.92.6 WIP`, with the SDL3 / OpenGL3 / SDL renderer / SDL GPU backends. |
 | `ImGuiColorTextEdit/` | Text editor widget (MIT), santaclose fork of BalazsJako's; konCePCja adds a `Z80Assembly()` language definition in `LanguageDefinitions.cpp`. Used by the DevTools assembler editor. |
 | `msf_gif/` | `msf_gif.h`, single-header GIF encoder (MIT or Unlicense) for the session GIF recorder (`src/gif_recorder.cpp`). |
+| `ayumi/` | ayumi (MIT), an AY-3-8910/YM2149 emulator. Test only: `test/hw/psg_output_test.cpp` includes `ayumi.c` as its reference; nothing in the program links it. |
 | `portable-file-dialogs/` | `portable-file-dialogs.h`, native file open/save dialogs (WTFPL). |
 
 ## For AI Agents

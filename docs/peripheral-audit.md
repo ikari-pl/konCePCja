@@ -129,8 +129,8 @@ The phaser implementation increments CRTC R17 on every OUT to `&FBFE` when the p
 - **Source**: CPCWiki SYMBiFACE_II:PS/2_mouse documentation ✓
 
 ### Digiblaster
-- **Mixing**: Via `Level_PP[CPC.printer_port]` lookup table in PSG output ✓
-- **DAC curve**: Inverted scale (index 0=loudest, 255=silent) — matches Caprice32 behavior, verified working with Digiblaster software ✓
+- **Mixing**: `subcycle::Machine` adds `(latch − 128) × kPsgFullScale / 128` to the left channel at each 1 MHz PSG step (`docs/hardware/printer-device.md` §3) ✓
+- **DAC curve**: Linear, centred on 128. (At the time of this audit the core used Caprice32's `Level_PP[]` table, an inverted scale with index 0 loudest; that table is gone.)
 
 ### Drive/Tape Sounds
 - **Procedural generation**: No hardware reference needed — cosmetic audio effects ✓

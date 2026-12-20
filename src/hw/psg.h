@@ -51,13 +51,14 @@ void psg_poke_env(const Device* dev, uint8_t half_level, uint8_t direction);
 void psg_set_key_row(const Device* dev, uint8_t row, uint8_t columns);
 
 /* Mono AY output level for the current tick: sum of the 3 channel levels
- * (0..93). Board-specific stereo/DAC mixing lives in the audio bridge, not the
- * AY core. */
+ * (0..93), before the volume curve. Board-specific stereo/DAC mixing lives in
+ * the audio bridge, not the AY core. */
 int psg_out(const Device* dev);
 
 /* The three channel amplitudes (A, B, C) for the current tick, each 0..31. The
- * audio bridge pans these per the CPC's stereo wiring (A → left, C → right, B →
- * both). */
+ * audio bridge puts these through the AY's volume curve and pans them per the
+ * CPC's stereo wiring, A → left, C → right, B → both
+ * (src/subcycle/psg_output.h). */
 void psg_levels(const Device* dev, uint8_t out[3]);
 
 /* --- Fast-tier batch seam (psg-device.md §batch, plan §4.6) ---

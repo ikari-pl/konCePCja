@@ -13,6 +13,7 @@ intact. They are relocated, not rewritten.
 | msf_gif | `vendor/msf_gif/` | https://github.com/notnullnotvoid/msf_gif | MIT OR Unlicense | Single-header GIF encoder used by the session GIF recorder (`src/gif_recorder.cpp`) |
 | ImGuiColorTextEdit | `vendor/ImGuiColorTextEdit/` | https://github.com/santaclose/ImGuiColorTextEdit (fork of https://github.com/BalazsJako/ImGuiColorTextEdit) | MIT | Colorizing text editor widget backing the DevTools Z80 assembler editor (`src/devtools_ui.cpp`); konCePCja adds a `Z80Assembly()` language definition downstream in `LanguageDefinitions.cpp`, following the file's own pattern |
 | portable-file-dialogs | `vendor/portable-file-dialogs/` | https://github.com/samhocevar/portable-file-dialogs | WTFPL | Native OS file-open/save dialogs used by the DevTools menus (`src/devtools_ui.cpp`, `src/kon_cpc_ja.cpp`) |
+| ayumi | `vendor/ayumi/` | https://github.com/true-grue/ayumi (07c08b4) | MIT | AY-3-8910 emulation, test-only: the reference of `test/hw/psg_output_test.cpp` (`kPsgDac` in `src/subcycle/psg_output.h` is its volume table) |
 
 ## What does NOT belong here
 

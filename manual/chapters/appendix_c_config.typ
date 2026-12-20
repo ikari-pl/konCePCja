@@ -34,8 +34,13 @@ also be set for one run with #cmd[-O section.key=value].
   columns: (auto, 1fr),
   stroke: 0.4pt + rule-grey, inset: 4.5pt,
   [*Key*], [*Meaning*],
-  [#cfg-key[snd_enabled]], [Enable sound],
-  [#cfg-key[snd_playback_rate]], [0 = 11025, 1 = 22050, 2 = 44100, 3 = 48000, 4 = 96000 Hz],
+  [#cfg-key[enabled]], [Enable sound],
+  [#cfg-key[volume]], [Output volume, 0--100 (default 80)],
+  [#cfg-key[playback_rate]], [Fixed at 2 (44100 Hz): the emulated machine's sound is 16-bit stereo at 44.1 kHz, and another value is put back to 2 when the file is read],
+  [#cfg-key[pp_device]], [1 = Digiblaster on the printer port],
+  [#cfg-key[amdrum]], [1 = AmDrum plugged in],
+  [#cfg-key[disk_sounds]], [1 = drive motor and seek sounds],
+  [#cfg-key[tape_sounds]], [1 = tape loading sounds],
 )
 
 == [peripheral]

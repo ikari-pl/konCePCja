@@ -32,6 +32,7 @@ under its own upstream license:
 | Dear ImGui | `vendor/imgui/` | https://github.com/ocornut/imgui | MIT |
 | SDL3 | `vendor/SDL/` | https://github.com/libsdl-org/SDL | zlib |
 | msf_gif | `vendor/msf_gif/` | https://github.com/notnullnotvoid/msf_gif | MIT OR Unlicense |
+| ayumi | `vendor/ayumi/` | https://github.com/true-grue/ayumi (07c08b4) | MIT |
 | ImGuiColorTextEdit | `vendor/ImGuiColorTextEdit/` | https://github.com/santaclose/ImGuiColorTextEdit (fork of BalazsJako/ImGuiColorTextEdit) | MIT |
 | portable-file-dialogs | `vendor/portable-file-dialogs/` | https://github.com/samhocevar/portable-file-dialogs | WTFPL |
 

@@ -418,17 +418,6 @@ int Machine::drain_fdc_events(FdcEvent* out, int max) {
   return fdc_drain_events(&fdev_, out, max);
 }
 
-int16_t Machine::emit_sample(long acc, double& dc_x, double& dc_y) const {
-  // Average the accumulated 1 MHz inputs, DC-block (the AY level is unipolar),
-  // scale, clamp.
-  const double raw =
-      static_cast<double>((au_n_ ? acc / au_n_ : 0) * kAudioGain);
-  dc_y = (raw - dc_x) + (0.9975 * dc_y);
-  dc_x = raw;
-  return static_cast<int16_t>(
-      std::clamp<long>(static_cast<long>(dc_y), -32768, 32767));
-}
-
 // Live cassette wires for the host-side scope + drive-sound overlay
 // (machine.h).
 bool Machine::tape_motor() const { return board_.bus.tape.motor; }
@@ -481,19 +470,20 @@ void Machine::service_taps(const Bus& committed) {
     }
 }
 
-// One PSG output sample: accumulate the channels, mix the analog-domain DACs
-// (Digiblaster/AmDrum) into the left, and at the host rate emit one stereo pair
-// with the drive-sound overlay panned right.
+// One 1 MHz step of sound: the channels through the chip's volume curve, the
+// analog-domain DACs (Digiblaster/AmDrum) into the left, one stereo pair each
+// time the host rate comes round.
 void Machine::accumulate_audio() { accumulate_audio_bulk(1); }
 
-// k steps' worth of level-stable accumulation — the k=1 case IS the original
-// per-step accumulate (integer sums of a constant commute), and every
-// host-rate boundary inside the window emits at its exact step.
+// k steps at one level. The output only hears changes, each at its own step
+// (PsgOutput), so cutting a stretch differently gives the same samples, and
+// every host-rate boundary inside the window emits at its exact step.
 void Machine::accumulate_audio_bulk(uint32_t k) {
   uint8_t lv[3];
   psg_levels(&sdev_, lv);
-  long addL = lv[0] + lv[1];        // channel A + B -> left
-  long const addR = lv[2] + lv[1];  // channel C + B -> right
+  const long mid = kPsgDac[lv[1]];
+  long left = kPsgDac[lv[0]] + mid;         // channel A + B -> left
+  const long right = kPsgDac[lv[2]] + mid;  // channel C + B -> right
   // Analog-domain DACs (printer-device.md §3, amdrum-device.md §2): a DAC
   // swings like one PSG channel, mixed LEFT per the golden master. Their
   // latches are constant across a bulk window: any write drains audio first
@@ -501,15 +491,17 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
   if (digiblaster_) {
     PrinterRegs pr;
     printer_peek(&prtdev_, &pr);
-    addL += (static_cast<int>(pr.latch) - 128) * 31 / 128;
+    left += (static_cast<long>(pr.latch) - 128) * kPsgFullScale / 128;
   }
   // amdrum_on_ is refreshed each frame (plug state changes only between frames
   // via the host) — skips a 1 MHz-rate peek on the common unplugged machine.
   if (amdrum_on_) {
     AmdrumRegs ar;
     amdrum_peek(&addev_, &ar);
-    addL += (static_cast<int>(ar.dac) - 128) * 31 / 128;
+    left += (static_cast<long>(ar.dac) - 128) * kPsgFullScale / 128;
   }
+  au_left_.set_level(left, au_phase_, kPsgHz);
+  au_right_.set_level(right, au_phase_, kPsgHz);
   while (k > 0) {
     // Steps until au_phase_ crosses the host-rate boundary (≥ 1 by the
     // au_phase_ < kPsgHz loop invariant).
@@ -517,15 +509,10 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
     const uint32_t c = k < static_cast<uint32_t>(to_boundary)
                            ? k
                            : static_cast<uint32_t>(to_boundary);
-    au_accL_ += addL * c;
-    au_accR_ += addR * c;
-    au_n_ += static_cast<int>(c);
     au_phase_ += kAudioHz * static_cast<long>(c);
     k -= c;
     if (au_phase_ < kPsgHz) continue;  // not yet a host-rate sample boundary
     au_phase_ -= kPsgHz;
-    int32_t const left = emit_sample(au_accL_, dcL_x_, dcL_y_);
-    int32_t const right = emit_sample(au_accR_, dcR_x_, dcR_y_);
     if (overlay_ != nullptr) {
       // Forward the FDC's mechanical events to the host drive-sound layer. The
       // cosmetic audio itself is NOT summed here — it renders on its own SDL
@@ -536,10 +523,8 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
       while ((n = fdc_drain_events(&fdev_, ev, 16)) > 0)
         overlay_->events(ev, n);
     }
-    audio_.push_back(static_cast<int16_t>(std::clamp(left, -32768, 32767)));
-    audio_.push_back(static_cast<int16_t>(std::clamp(right, -32768, 32767)));
-    au_accL_ = au_accR_ = 0;
-    au_n_ = 0;
+    audio_.push_back(au_left_.take(kAudioGain));
+    audio_.push_back(au_right_.take(kAudioGain));
   }
 }
 

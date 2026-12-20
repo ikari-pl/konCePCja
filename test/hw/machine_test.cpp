@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
@@ -18,6 +19,7 @@
 #include "hw/gate_array.h"
 #include "hw/memory.h"
 #include "hw/probe.h"
+#include "hw/psg.h"
 
 namespace {
 
@@ -419,4 +421,48 @@ TEST(SubcycleMachine, BulkReadsMatchThePerByteAccessors) {
             std::vector<uint8_t>(rom.begin(), rom.begin() + 0x4000));
   EXPECT_EQ(std::vector<uint8_t>(m.upper_rom(0), m.upper_rom(0) + 0x4000),
             std::vector<uint8_t>(rom.begin() + 0x4000, rom.begin() + 0x8000));
+}
+
+// The stereo wiring through the output stage: channel A is heard on the left
+// only, C on the right only, B on both at the same level.
+TEST(SubcycleMachine, EachPsgChannelReachesItsSideOfTheStereoPair) {
+  std::vector<uint8_t> rom = read_file("rom/cpc6128.rom");
+  if (rom.size() < 0x8000) rom = read_file("../rom/cpc6128.rom");
+  if (rom.size() < 0x8000) GTEST_SKIP() << "rom/cpc6128.rom not found";
+
+  struct Side {
+    double left, right;
+  };
+  auto play = [&rom](int chan) {
+    subcycle::Machine m;
+    EXPECT_TRUE(m.build(rom.data(), rom.size()));
+    // Past the firmware's own PSG set-up.
+    for (int i = 0; i < 20; ++i) m.run_frame();
+    const Device* psg = m.psg();
+    for (uint8_t r = 0; r < 6; ++r) psg_poke_reg(psg, r, r % 2 ? 1 : 0);
+    psg_poke_reg(psg, 7, static_cast<uint8_t>(0x3F & ~(1 << chan)));
+    for (int c = 0; c < 3; ++c)
+      psg_poke_reg(psg, static_cast<uint8_t>(8 + c), c == chan ? 15 : 0);
+    for (int i = 0; i < 10; ++i) m.run_frame();  // the DC block settles
+    double l = 0, r = 0;
+    size_t n = 0;
+    for (int i = 0; i < 10; ++i) {
+      m.run_frame();
+      const std::vector<int16_t>& a = m.audio();
+      for (size_t k = 0; k + 1 < a.size(); k += 2, ++n) {
+        l += static_cast<double>(a[k]) * a[k];
+        r += static_cast<double>(a[k + 1]) * a[k + 1];
+      }
+    }
+    return Side{std::sqrt(l / static_cast<double>(n)),
+                std::sqrt(r / static_cast<double>(n))};
+  };
+  // A square wave at full volume: 8680 peak to peak, RMS 4340.
+  const Side a = play(0), b = play(1), c = play(2);
+  EXPECT_NEAR(a.left, 4340, 200);
+  EXPECT_LT(a.right, 50);
+  EXPECT_NEAR(c.right, 4340, 200);
+  EXPECT_LT(c.left, 50);
+  EXPECT_NEAR(b.left, 4340, 200);
+  EXPECT_NEAR(b.left, b.right, 1);
 }
