@@ -49,10 +49,12 @@ run on real hardware.
   (`test/hw/fuse/tests.in`, `test/hw/sst/*.json`, also `../test/...`); the
   tests skip when they are not found.
 - The `carts/` files are hardware probes. They were built for real-console
-  comparison (their READMEs cite photos and issue #170). No `.cpp` under
-  `test/` loads them. Assemble with `sjasmplus --raw=<name>.bin <name>.asm`
-  (command from each README); the `.cpr` is the `.bin` padded to 16 KB and
-  repeated in all 32 cartridge blocks.
+  comparison (their READMEs cite photos and issue #170). The Fast and Wake
+  tiers play `dma_step_photo.cpr` in `plus_cart_boot_test.cpp` to check DMA
+  timing against the visible picture. Assemble the probes with
+  `sjasmplus --raw=<name>.bin <name>.asm` (command from each README).
+  The `.cpr` holds the `.bin` padded to 16 KB, in one block or repeated in
+  all 32 cartridge blocks.
 
 ### Testing Requirements
 - From the repository root, after building `test_runner` (see

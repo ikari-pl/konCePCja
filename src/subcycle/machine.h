@@ -737,13 +737,15 @@ class Machine {
   uint8_t fs_io_read_event(uint16_t port, uint64_t rel_sample);
   // Z80BatchIO trampolines (ctx = this).
   static uint8_t fsb_mem_read(void* ctx, uint16_t addr, uint64_t now);
+  static int fsb_defer_write(void* ctx, uint16_t addr, uint8_t val);
   static void fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
                             uint64_t now);
   static uint8_t fsb_io_read(void* ctx, uint16_t port, uint64_t now);
   static void fsb_io_write(void* ctx, uint16_t port, uint8_t val, uint64_t now);
   static uint8_t fsb_int_ack(void* ctx, uint64_t now);
   // Run the frame's remainder under the Fast tier from a clean entry point.
-  // Returns false (leaving state per-cycle-consistent) only if nothing ran.
+  // Returns false when the board must finish the frame, including a
+  // handover before a DMA enable.
   bool run_frame_fast(VideoRegs& vr, uint32_t target);
 
   struct Tap {

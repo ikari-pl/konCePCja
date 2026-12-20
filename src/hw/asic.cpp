@@ -1101,6 +1101,10 @@ int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out) {
   return 1;
 }
 
+int asic_dma_enable_write(const Device* dev, uint16_t addr, uint8_t val) {
+  return addr == 0x6C0F && (val & 7) != 0 && asic_page_armed(dev);
+}
+
 int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
                         int phase) {
   asic_state* a = static_cast<asic_state*>(dev->self);
@@ -1154,7 +1158,9 @@ void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line) {
   // Outside HSYNC the CRTC's hsw counter sits frozen at its final value;
   // seed prev at 3 so the handover can't synthesize a spurious 2->3 edge.
   a->dma_prev_hsw = hsync != 0 ? 0 : 3;
-  a->dma_fired_this_line = false;
+  // A high HSYNC at handover means this line's rising edge has already
+  // passed. Counting the width-3 edge as well starts DMA a line early.
+  a->dma_fired_this_line = hsync != 0;
   a->pri_prev_line = frame_line;
   a->knock_prev = false;  // no strobes on the synthesized resting bus
   a->pgwr_prev = false;
