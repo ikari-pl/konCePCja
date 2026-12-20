@@ -960,33 +960,6 @@ TEST(Video, PlusPaletteWriteRepaintsFromItsPixelFastEntry) {
   EXPECT_EQ(tr.x % 16, 0) << "no repaint: the change starts a character";
 }
 
-// A sprite may begin left of or above the display: X is a 10-bit, Y a 9-bit
-// two's complement number there, and the part inside the display shows.
-TEST(Video, PlusSpritePartlyOffTheLeftAndTopEdges) {
-  struct Case {
-    uint16_t x, y;
-    int w, h;  // what is left of the 16 x 16 pixels
-  };
-  for (const Case& c : {Case{100, 20, 16, 16}, Case{0x3FC, 20, 12, 16},
-                        Case{100, 0x1FB, 16, 11}, Case{0x3F1, 0x1F1, 1, 1},
-                        Case{0x3F0, 20, 0, 0}, Case{100, 0x1F0, 0, 0}}) {
-    PlusRig rig(0);
-    bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);  // sprite pen 1: cyan
-    for (int i = 0; i < 256; ++i)
-      bus_pgwrite(&rig.board, static_cast<uint16_t>(0x4000 | i), 1);
-    bus_pgwrite(&rig.board, 0x6000, static_cast<uint8_t>(c.x));
-    bus_pgwrite(&rig.board, 0x6001, static_cast<uint8_t>(c.x >> 8));
-    bus_pgwrite(&rig.board, 0x6002, static_cast<uint8_t>(c.y));
-    bus_pgwrite(&rig.board, 0x6003, static_cast<uint8_t>(c.y >> 8));
-    bus_pgwrite(&rig.board, 0x6004, 0x05);
-    rig.run_to_frame(4);
-    int n = 0;
-    for (int y = 0; y < PlusRig::kH; ++y)
-      for (int x = 0; x < PlusRig::kW; ++x) n += rig.px(x, y) == kCyan;
-    EXPECT_EQ(n, c.w * c.h) << "X " << c.x << " Y " << c.y;
-  }
-}
-
 // hscroll is latched at HSYNC fall: a &6804 write in the middle of a line
 // moves the scroll from the next line, and that line is drawn whole with the
 // old scroll (no strip of a stale carry mid-line).
@@ -1091,6 +1064,73 @@ TEST(Video, PlusExtendBorderCoversFirstCharacterOnly) {
     for (int x = ref0; x < ref0 + 16; ++x)
       EXPECT_EQ(rig.px(x, 100), kBlue) << "x=" << x;
     EXPECT_EQ(rig.px(ref0 + 16, 100), kYellow);
+  }
+}
+
+// A sprite may begin left of or above the display. X wraps at 1024 and
+// Y at 512, leaving only the part inside the display visible.
+TEST(Video, PlusSpritePartlyOffTheLeftAndTopEdges) {
+  struct Case {
+    uint16_t x, y;
+    int w, h;  // visible pixels after magnification and clipping
+    uint8_t zoom = 0x05;
+  };
+  for (const Case& c :
+       {Case{100, 20, 16, 16}, Case{0x3FC, 20, 12, 16},
+        Case{100, 0x1FB, 16, 11}, Case{0x3F1, 0x1F1, 1, 1},
+        Case{0x3F0, 20, 0, 0}, Case{100, 0x1F0, 0, 0},
+        Case{0x3F0, 0x1F0, 16, 16, 0x0A},                             // x2, y2
+        Case{0x3E0, 20, 0, 0, 0x0A}, Case{0x3C1, 0x1C1, 1, 1, 0x0F},  // x4, y4
+        Case{100, 0x1C0, 0, 0, 0x0F}, Case{0x3E1, 0x1E0, 1, 32, 0x0B}}) {
+    PlusRig rig(0);
+    bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);  // sprite pen 1: cyan
+    for (int i = 0; i < 256; ++i)
+      bus_pgwrite(&rig.board, static_cast<uint16_t>(0x4000 | i), 1);
+    bus_pgwrite(&rig.board, 0x6000, static_cast<uint8_t>(c.x));
+    bus_pgwrite(&rig.board, 0x6001, static_cast<uint8_t>(c.x >> 8));
+    bus_pgwrite(&rig.board, 0x6002, static_cast<uint8_t>(c.y));
+    bus_pgwrite(&rig.board, 0x6003, static_cast<uint8_t>(c.y >> 8));
+    bus_pgwrite(&rig.board, 0x6004, c.zoom);
+    rig.run_to_frame(4);
+    int n = 0;
+    for (int y = 0; y < PlusRig::kH; ++y)
+      for (int x = 0; x < PlusRig::kW; ++x) n += rig.px(x, y) == kCyan;
+    EXPECT_EQ(n, c.w * c.h) << "X " << c.x << " Y " << c.y;
+  }
+}
+
+// A clipped sprite has to start partway through the source image, even
+// partway through a magnified pixel. Use two dots on a transparent sprite
+// so moving the right number of pixels to the wrong place fails as well.
+TEST(Video, PlusClippedSpriteKeepsItsSourceCoordinates) {
+  PlusRig rig(0);
+  bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);  // cyan
+  bus_pgwrite(&rig.board, 0x4011, 1);              // (1, 1)
+  bus_pgwrite(&rig.board, 0x40FF, 1);              // (15, 15)
+  bus_pgwrite(&rig.board, 0x6000, 0xFD);           // X = -3
+  bus_pgwrite(&rig.board, 0x6001, 3);
+  bus_pgwrite(&rig.board, 0x6002, 0xFB);  // Y = -5
+  bus_pgwrite(&rig.board, 0x6003, 1);
+  bus_pgwrite(&rig.board, 0x6004, 0x0B);  // x2, y4
+  rig.inj.tick = 0;  // the register writes used the bus during setup
+  rig.run_to_frame(4);
+
+  int left = 0, right = 0;
+  active_span(rig, 100, &left, &right);
+  ASSERT_GE(left, 0);
+  ASSERT_GE(right - left, 30);
+  int top = 0;
+  while (top < PlusRig::kH && rig.px(left, top) == kBlue) ++top;
+  ASSERT_LT(top + 59, PlusRig::kH);
+  for (int y = 0; y < 60; ++y) {
+    for (int x = 0; x < 30; ++x) {
+      // Only a 1 by 3 sliver of the first dot survives. The last dot
+      // fills a 2 by 4 rectangle at (15 * 2 - 3, 15 * 4 - 5).
+      const bool dot =
+          (x == 0 && y < 3) || (x >= 27 && x < 29 && y >= 55 && y < 59);
+      ASSERT_EQ(rig.px(left + x, top + y), dot ? kCyan : kYellow)
+          << x << ", " << y;
+    }
   }
 }
 
