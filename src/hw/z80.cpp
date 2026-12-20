@@ -136,8 +136,11 @@ struct z80_state {
     return irq_sample == IrqSample::Live ? line : irq_sample == IrqSample::High;
   }
   void sample_irq(bool line) {
-    irq_sample =
-        halted ? IrqSample::Live : (line ? IrqSample::High : IrqSample::Low);
+    if (halted) {
+      irq_sample = IrqSample::Live;
+      return;
+    }
+    irq_sample = line ? IrqSample::High : IrqSample::Low;
   }
 
   uint64_t tstates = 0;
