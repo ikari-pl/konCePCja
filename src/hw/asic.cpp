@@ -441,9 +441,8 @@ bool dma_exec(asic_state* a, int c, uint16_t instr) {
     a->dma_tick_cycles[c] = 0;
   }
   if (opcode & 0x2) {  // REPEAT NNN — remember the NEXT instruction as the loop
-    a->dma_loops[c] = instr & 0x0FFF;  // target (source is advanced past this
-    a->dma_loop_addr[c] =              // REPEAT in DMA_EXEC before we run).
-        static_cast<uint16_t>(a->dma_source[c] + 2);
+    a->dma_loops[c] = instr & 0x0FFF;  // target: the source is already advanced
+    a->dma_loop_addr[c] = a->dma_source[c];  // past this REPEAT (DMA_EXEC).
   }
   if (opcode & 0x4) {
     // LOOP: jump back and DECREMENT while iterations remain — so the block runs

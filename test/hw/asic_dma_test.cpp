@@ -834,6 +834,43 @@ TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
   }
 }
 
+// LOOP goes back to the instruction right after REPEAT, so every pass runs the
+// whole body: REPEAT 3 / LOAD R8,15 / LOAD R8,0 / LOOP / STOP is a square wave.
+// With the target one instruction further, R8 is 15 only once.
+TEST(AsicDmaLoop, GoesBackToTheInstructionAfterRepeat) {
+  // At &FFFE the first instruction of the body wraps to address zero.
+  for (const uint16_t start : {0x8000, 0xFFFE}) {
+    SCOPED_TRACE(start);
+    DmaRig r;
+    const auto body = static_cast<uint16_t>(start + 2);
+    r.put16(start, 0x2003);
+    r.put16(body, 0x080F);
+    r.put16(body + 2, 0x0800);
+    r.put16(body + 4, 0x4001);
+    r.put16(body + 6, 0x4020);
+    r.start_ch0(start);
+
+    uint16_t target = 0;
+    int rises = 0;
+    int falls = 0;
+    uint8_t was = 0;
+    for (int i = 0; i < 40 * 64; ++i) {
+      board_tick(&r.board);
+      PsgRegs pr;
+      psg_peek(&r.pdev, &pr);
+      const uint8_t vol = pr.reg[8];
+      rises += (vol == 15 && was != 15) ? 1 : 0;
+      falls += (vol == 0 && was == 15) ? 1 : 0;
+      was = vol;
+    }
+    asic_dma_debug(&r.adev, 0, &target, nullptr, nullptr, nullptr, nullptr);
+    EXPECT_EQ(target, body);
+    EXPECT_EQ(asic_dma_active(&r.adev), 0) << "the list came to its STOP";
+    EXPECT_GT(rises, 1) << "the first LOAD of the body runs on every pass";
+    EXPECT_EQ(rises, falls);
+  }
+}
+
 // PAUSE ends on its last line: the line the countdown reaches 0 fetches the
 // next instruction. LOAD + PAUSE 37 + INT is 39 lines, the step a GX4000
 // shows (PR #170: 39, 39, 40 measured on the console; 40 before the fix).
