@@ -1212,12 +1212,12 @@ TEST(Video, PlusClippedSpriteKeepsItsSourceCoordinates) {
 }
 
 namespace {
-// The line start address of each frame scanline (0..311): crtc_peek shows it
-// at hcc 1 (at hcc 0 it still holds the previous line's last address)
+// The line start address of each frame scanline (312 plus R5 lines): crtc_peek
+// shows it at hcc 1 (at hcc 0 it still holds the previous line's last address)
 // in the frame after the split is programmed; `rearm` runs at scanline 120.
 template <typename Rearm>
 std::vector<int> split_line_ma(uint8_t split_line, uint16_t split_addr,
-                               Rearm rearm) {
+                               Rearm rearm, uint8_t adjust = 0) {
   std::vector<uint8_t> gmem(ga_state_size()), cmem(crtc_state_size()),
       mmem(mem_state_size()), amem(asic_state_size());
   Device gdev = ga_init(gmem.data());
@@ -1233,7 +1233,7 @@ std::vector<int> split_line_ma(uint8_t split_line, uint16_t split_addr,
   board_reset(&board);
   crtc_attach_asic(&cdev, &adev);
   asic_set_plugged(&adev, 1);
-  const uint8_t std_regs[10] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+  const uint8_t std_regs[10] = {63, 40, 46, 0x8E, 38, adjust, 25, 30, 0, 7};
   for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(&cdev, i, std_regs[i]);
   crtc_poke_reg(&cdev, 12, 0x30);
   crtc_poke_reg(&cdev, 13, 0x00);
@@ -1284,4 +1284,28 @@ TEST(Video, PlusSplitAtLine255) {
   EXPECT_NE(ma[0], 0x2000);
   EXPECT_NE(ma[255], 0x2000) << "line 255 keeps the old base";
   EXPECT_EQ(ma[256], 0x2000) << "line 256 starts at split_addr";
+}
+
+// The ASIC compares eight bits: of 312 lines the last, 311, is 55 again, and a
+// split there gives the next frame its start instead of R12/R13 (a GX4000, a
+// video).  54 is line 310 again: the next frame starts at R12/R13.
+TEST(Video, PlusSplitOnTheFramesLastLineStartsTheNextFrame) {
+  std::vector<int> ma = split_line_ma(55, 0x2000, [](Board*) {});
+  EXPECT_EQ(ma[0], 0x2000);
+  EXPECT_EQ(ma[56], 0x2000);
+  ma = split_line_ma(54, 0x2000, [](Board*) {});
+  EXPECT_EQ(ma[0], 0x3000);
+  EXPECT_EQ(ma[55], 0x2000);
+}
+
+// R5 adds scanlines after the last character row. With two extra lines,
+// 312 and 313 are compared as 56 and 57, respectively.
+TEST(Video, PlusSplitDuringVerticalTotalAdjust) {
+  const auto no_rearm = [](Board*) {};
+  auto ma = split_line_ma(57, 0x2000, no_rearm, 2);
+  EXPECT_EQ(ma[0], 0x2000);
+  EXPECT_EQ(ma[58], 0x2000);
+  ma = split_line_ma(56, 0x2000, no_rearm, 2);
+  EXPECT_EQ(ma[313], 0x2000);
+  EXPECT_EQ(ma[0], 0x3000);
 }

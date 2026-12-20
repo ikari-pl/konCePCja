@@ -100,7 +100,7 @@ Register map (`asic_register_page_write`, offsets within the page):
 | `&6000-&607F` | sprite attributes, 8 bytes each: X (**10-bit**, 0-1023 / -256..+767 signed), Y (9-bit), magnification (×0/1/2/4 per axis) — cpctech cpcplus; bytes 5-7 write the magnification too (GX4000) |
 | `&6400-&643F` | palette: 32 entries × 2 bytes, 12-bit RGB (`RRRR_BBBB`, `0000_GGGG`) |
 | `&6800` | programmable raster interrupt scanline |
-| `&6801` | split-screen scanline |
+| `&6801` | split-screen scanline, compared with the low 8 bits of the line: of 312 lines, 55 is the last one (311) too, and a split there gives the next frame its start address instead of R12/R13 (GX4000) |
 | `&6802-&6803` | split-screen display address (14-bit MA base) |
 | `&6804` | soft scroll: H delay (bits 0-3), V offset (bits 4-6), extend-border (bit 7) |
 | `&6805` | IM2 interrupt vector: `(vector & 0xF8) \| source`. On the IACK the low 3 bits carry the source — raster=6, DMA ch0=4, ch1=2, ch2=0 — chosen by priority raster > ch2 > ch1 > ch0 (cpcwiki ASIC). Real HW has the "Plus Vectored Interrupt Bug" (raster ack sometimes drives 4); we drive the intended value. |
