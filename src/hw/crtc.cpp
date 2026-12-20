@@ -191,13 +191,17 @@ void crtc_newrow(crtc_state* c) {
 }
 
 void crtc_newscanline(crtc_state* c) {
-  // The split takes effect after the programmed line (GX4000 HW-26).
-  // Only eight bits are compared, so line 311 is 55 again.
-  snapshot_split(c);
-  const bool split_here =
-      c->plus_split && (c->scanline & 0xFF) == c->split_sl_snap;
-  const uint16_t split_addr = c->split_addr_snap;
+  const uint8_t last_line = static_cast<uint8_t>(c->scanline);
+  // Plus split: newscanline sets up the NEXT scanline, so advance the frame
+  // counter and apply the split if the line that just finished matched.
   c->scanline = static_cast<uint16_t>(c->scanline + 1);
+  snapshot_split(c);  // the live registers (a mid-frame re-arm counts)
+  // The split takes effect on the line AFTER the programmed one (a GX4000
+  // photo, zakcpc tools/emu/tests/split_line_photo.asm: a split at line 96
+  // leaves line 96 showing the old address; AceDL agrees).
+  // Retain the captured address even if this line restarts the frame.
+  const bool split_here = c->plus_split && last_line == c->split_sl_snap;
+  const uint16_t split_addr = c->split_addr_snap;
 
   if (c->in_vsync) {  // VSYNC width is measured in scanlines (per-type,
                       // §helpers)
