@@ -2033,7 +2033,10 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   }
 
   const bool int_ready =
-      z->nmi_pending || (z->iff1 && in->cpu.irq && !z->ei_delay);
+      // BUSRQ takes priority over a HALT wake. Sample IRQ on release.
+      // An NMI edge stays latched through the loan.
+      !in->cpu.busrq &&
+      (z->nmi_pending || (z->iff1 && in->cpu.irq && !z->ei_delay));
 
   if (z->halted) {
     if (int_ready) {  // an accepted interrupt wakes the CPU; resume at M1

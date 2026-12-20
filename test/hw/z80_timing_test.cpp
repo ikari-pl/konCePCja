@@ -18,9 +18,12 @@
 #include <memory>
 #include <vector>
 
+#include "hw/asic.h"
 #include "hw/board.h"
+#include "hw/crtc.h"
 #include "hw/gate_array.h"
 #include "hw/z80.h"
+#include "subcycle/machine.h"
 
 namespace {
 
@@ -282,4 +285,118 @@ TEST(Z80Busrq, GrantedWhileHalted) {
   EXPECT_FALSE(board.bus.cpu.busak) << "BUSAK released with BUSRQ";
   EXPECT_TRUE(board.bus.cpu.halt) << "still in the HALT";
   EXPECT_GT(after.tstates, held.tstates) << "HALT's cycles go on";
+}
+
+// An IRQ must still be high on release. An NMI edge during BUSAK survives
+// the loan, but neither interrupt can advance the CPU while the bus is away.
+TEST(Z80Busrq, HaltSamplesInterruptsAfterTheLoan) {
+  enum class Signal { kPulse, kHeld, kNmi };
+  for (Signal signal : {Signal::kPulse, Signal::kHeld, Signal::kNmi}) {
+    SCOPED_TRACE(static_cast<int>(signal));
+    const bool wake = signal != Signal::kPulse;
+    std::vector<uint8_t> mem(z80_state_size());
+    Device cpu = z80_init(mem.data());
+    Z80Regs regs{};
+    regs.halted = 1;
+    regs.iff1 = 1;
+    regs.pc = 0x1234;
+    z80_poke(&cpu, &regs);
+    Bus in{};
+    in.clk.cpu = true;
+    in.cpu.busrq = true;
+    for (int i = 0; i < 3; ++i) {
+      in.cpu.irq = (signal == Signal::kPulse && i == 1) ||
+                   (signal == Signal::kHeld && i >= 1);
+      in.cpu.nmi = signal == Signal::kNmi && i == 1;
+      Bus out{};
+      cpu.tick(cpu.self, &in, &out);
+      EXPECT_TRUE(out.cpu.busak);
+      EXPECT_TRUE(out.cpu.halt);
+      z80_peek(&cpu, &regs);
+      EXPECT_EQ(regs.pc, 0x1234);
+      EXPECT_EQ(regs.tstates, 0u);
+    }
+
+    in.cpu.busrq = false;
+    Bus out{};
+    cpu.tick(cpu.self, &in, &out);
+    z80_peek(&cpu, &regs);
+    EXPECT_FALSE(out.cpu.busak);
+    EXPECT_EQ(out.cpu.halt, !wake);
+    EXPECT_EQ(regs.pc, wake ? 0x1235 : 0x1234);
+    EXPECT_EQ(regs.iff1, wake ? 0 : 1);
+  }
+}
+
+// A request arriving between HALT refreshes must finish that four-T cycle.
+// Drive the committed input directly so there is no injector latency.
+TEST(Z80Busrq, HaltGrantsOnlyAtTheRefreshBoundary) {
+  for (int phase = 0; phase < 4; ++phase) {
+    SCOPED_TRACE(phase);
+    std::vector<uint8_t> mem(z80_state_size());
+    Device cpu = z80_init(mem.data());
+    Z80Regs regs{};
+    regs.halted = 1;
+    z80_poke(&cpu, &regs);
+    Bus in = bus_resting();
+    in.clk.cpu = true;
+    const int grant = phase == 0 ? 0 : 4;
+    for (int t = 0; t <= grant; ++t) {
+      in.cpu.busrq = t >= phase;
+      Bus out = bus_resting();
+      cpu.tick(cpu.self, &in, &out);
+      ASSERT_TRUE(out.cpu.halt);
+      ASSERT_EQ(out.cpu.busak, t == grant) << "T=" << t;
+    }
+    z80_peek(&cpu, &regs);
+    EXPECT_EQ(regs.tstates, static_cast<uint64_t>(grant));
+    EXPECT_EQ(regs.r, grant / 4);
+  }
+}
+
+// Run a real DMA INT+STOP while the Z80 waits in HALT. Two lines leave
+// time for the first HSYNC and interrupt entry, but no periodic GA IRQ.
+TEST(Z80Busrq, PlusDmaInterruptWakesHalt) {
+  subcycle::Machine m;
+  std::vector<uint8_t> rom(0x8000, 0x76);  // HALT at reset and at IM 1
+  ASSERT_TRUE(m.build(rom.data(), rom.size()));
+  m.set_asic(true);
+  m.recompose_active();
+  const uint8_t regs[] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+  for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(m.crtc(), i, regs[i]);
+  Z80Regs cpu{};
+  cpu.iff1 = 1;
+  cpu.im = 1;
+  cpu.sp = 0xA000;
+  z80_poke(m.z80(), &cpu);
+  m.poke_mem(0x8000, 0x30);  // DMA channel 0, INT + STOP
+  m.poke_mem(0x8001, 0x40);
+  const Device* asic = m.asic();
+  asic_set_locked(asic, 0);
+  asic_fast_io_write(asic, 0x7F00, 0xB8, -1);
+  ASSERT_TRUE(asic_fast_mem_write(asic, 0x6C00, 0, -1));
+  ASSERT_TRUE(asic_fast_mem_write(asic, 0x6C01, 0x80, -1));
+  ASSERT_TRUE(asic_fast_mem_write(asic, 0x6C0F, 1, -1));
+
+  bool waiting = false, acknowledged = false;
+  for (int tick = 0; tick < 2 * 64 * 16; ++tick) {
+    board_tick(m.board());
+    const auto& bus = m.board()->bus.cpu;
+    if (bus.halt && !bus.irq && !acknowledged) waiting = true;
+    if (bus.m1 && bus.iorq) {
+      ASSERT_TRUE(waiting);
+      EXPECT_FALSE(bus.busak);
+      acknowledged = true;
+    }
+  }
+  EXPECT_TRUE(acknowledged);
+  uint16_t source = 0;
+  asic_dma_regs(asic, 0, &source, nullptr, nullptr);
+  EXPECT_EQ(source, 0x8002);
+  cpu = m.regs();
+  ASSERT_TRUE(cpu.halted);
+  EXPECT_EQ(cpu.pc, 0x38);
+  ASSERT_EQ(cpu.sp, 0x9FFE);
+  EXPECT_EQ(m.peek_mem(cpu.sp), 1);  // return just after HALT
+  EXPECT_EQ(m.peek_mem(cpu.sp + 1), 0);
 }
