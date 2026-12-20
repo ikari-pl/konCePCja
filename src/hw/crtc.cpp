@@ -191,28 +191,22 @@ void crtc_newrow(crtc_state* c) {
 }
 
 void crtc_newscanline(crtc_state* c) {
-  // Plus split: newscanline sets up the NEXT scanline, so advance the frame
-  // counter first, then fire the swap when it reaches split_line — that
-  // scanline then renders from split_addr (the legacy addr==split_addr at
-  // sl_count == split_sl, crtc.cpp:1342).
-  c->scanline = static_cast<uint16_t>(c->scanline + 1);
-  snapshot_split(c);  // the live registers (a mid-frame re-arm counts)
-  // The split takes effect on the line AFTER the programmed one (a GX4000
-  // photo, zakcpc tools/emu/tests/split_line_photo.asm: a split at line 96
-  // leaves line 96 showing the old address; AceDL agrees).
-  // Eight bits are compared: of 312 lines the last, 311, is 55 again.
+  // The split takes effect after the programmed line (GX4000 HW-26).
+  // Only eight bits are compared, so line 311 is 55 again.
+  snapshot_split(c);
   const bool split_here =
-      c->plus_split && ((c->scanline - 1) & 0xFF) == c->split_sl_snap;
+      c->plus_split && (c->scanline & 0xFF) == c->split_sl_snap;
+  const uint16_t split_addr = c->split_addr_snap;
+  c->scanline = static_cast<uint16_t>(c->scanline + 1);
 
   if (c->in_vsync) {  // VSYNC width is measured in scanlines (per-type,
                       // §helpers)
     if (++c->vsw >= vsync_width(c)) c->in_vsync = false;
   }
-  if (c->in_vta) {  // vertical total adjust: R5 extra scanlines, then restart
+  const bool adjusting = c->in_vta;
+  if (adjusting) {  // vertical total adjust: R5 extra scanlines, then restart
     if (++c->vta >= c->reg[5]) crtc_newframe(c);
-    return;
-  }
-  if (c->ra == c->reg[9]) {  // last scanline of the char row
+  } else if (c->ra == c->reg[9]) {  // last scanline of the char row
     c->ra = 0;
     crtc_newrow(c);
   } else {
@@ -224,13 +218,13 @@ void crtc_newscanline(crtc_state* c) {
   // the start address is re-read from R12/R13 at every scanline — mid-row-0
   // writes shift the rest of the row. Other types latch it once, at frame
   // start.
-  if (c->type == 1 && c->vcc == 0)
+  if (c->type == 1 && c->vcc == 0 && !adjusting)
     c->ma_row =
         static_cast<uint16_t>(((c->reg[12] << 8) | c->reg[13]) & 0x3FFF);
   // The split base wins over the per-row += R1, the type-1 reload and a frame
   // restart: with the split on a frame's last line a GX4000 begins the next
   // frame at the split's address, not at R12/R13 (a video).
-  if (split_here) c->ma_row = c->split_addr_snap;
+  if (split_here) c->ma_row = split_addr;
 }
 
 // One 1 MHz character cycle.
