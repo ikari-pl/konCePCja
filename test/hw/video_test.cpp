@@ -690,7 +690,9 @@ TEST(Video, PlusVscrollOffsetsFetchRa) {
   for (int t = 0; t < 400000 && !checked; ++t) {
     board_tick(&board);
     crtc_peek(&cdev, &cr);
-    if (cr.ra == 0 && board.bus.vid.dispen && !board.bus.vid.hsync) {
+    // (taken at a scanline's start: the row after the first)
+    if (cr.ra == 0 && cr.vcc != 0 && board.bus.vid.dispen &&
+        !board.bus.vid.hsync) {
       EXPECT_EQ(board.bus.vid.ra, 2u) << "vscroll offsets the fetched RA";
       checked = true;
     }
