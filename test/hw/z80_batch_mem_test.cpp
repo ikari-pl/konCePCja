@@ -221,3 +221,29 @@ TEST(Z80BatchMem, BankingProgramLockstep) {
   EXPECT_EQ(mem_read_ram(&b_side.dev, 0xC000), 0x33);  // cfg-3 aliased write
   EXPECT_EQ(b_side.expansion[0xC000], 0x44);           // cfg-1 slot3 write
 }
+
+// An earlier bus loan can leave any of the four CPU count residues on a
+// phase-0 clock. Both the memory quantiser and the I/O wait must follow it.
+TEST(Z80BatchMem, GridOriginAfterBusGrant) {
+  for (uint64_t origin = 0; origin < 4; ++origin) {
+    SCOPED_TRACE(origin);
+    MemSide side;
+    seed_side(side);
+    mem_write_ram(&side.dev, kProg, 0xED);  // OUT (C),C
+    mem_write_ram(&side.dev, kProg + 1, 0x49);
+    mem_write_ram(&side.dev, kProg + 2, 0x00);  // NOP
+    std::vector<uint8_t> zmem(z80_state_size());
+    Device zdev = z80_init(zmem.data());
+    const Z80Regs init = start_regs();
+    z80_poke(&zdev, &init);
+
+    const Z80BatchIO bio{&side.dev, fmem_read, fmem_write, fio_read,
+                         fio_write, nullptr,   origin};
+    z80_batch_step(&zdev, &bio, 0, 0xFF, 1);
+    // M1 waits for the origin, the two fetches take 8T, the I/O
+    // cycle samples at 13T and ends at 15T.
+    EXPECT_EQ(z80_batch_tstates(&zdev), origin + 15);
+    z80_batch_step(&zdev, &bio, 0, 0xFF, 1);
+    EXPECT_EQ(z80_batch_tstates(&zdev), origin + 20);
+  }
+}

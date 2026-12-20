@@ -1486,7 +1486,8 @@ uint8_t Machine::fsb_int_ack(void* ctx, uint64_t now) {
 bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   // ENTRY CONTRACT (checked by the caller): the Z80 sits at a clean boundary
   // (z80_batch_ready) with the committed bus at clk.phase == 0, every device
-  // per-cycle-synced. The grid invariant then puts tstates ≡ 0 mod 4.
+  // per-cycle-synced. Anchor the CPU grid here, even after a bus grant
+  // has paused the executed T-state count for part of a microsecond.
   fs_t0_ = z80_batch_tstates(&zdev_);
   fs_chars_ = fs_cells_ = 0;
   fs_audio_steps_ = fs_audio_accs_ = 0;
@@ -1515,7 +1516,8 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
                        &Machine::fsb_mem_write,
                        &Machine::fsb_io_read,
                        &Machine::fsb_io_write,
-                       &Machine::fsb_int_ack};
+                       &Machine::fsb_int_ack,
+                       fs_t0_};
 
   int exit_irq = -1;  // sample retained if a frame ends during the poll below
   const long bound = kMasterPerFrame;  // instruction-count safety bound
@@ -1596,15 +1598,16 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
 
   // EXIT: materialize a per-cycle-resumable machine at the CPU's boundary.
   const uint64_t relB = z80_batch_tstates(&zdev_) - fs_t0_;
-  if (relB == 0) return false;  // nothing ran — caller keeps the frame
-  const uint64_t m_next = (4 * (relB - 1)) + 2;  // next per-cycle master
-  // Materialize the final clock's sample before the next character
-  // can change INT. A boundary one T past the grid can straddle the cut.
-  if (exit_irq < 0) {
+  // Only a boundary one T past the grid sees an extra character
+  // between the final clock's sample and the handover.
+  if (exit_irq < 0 && (relB & 3) == 1) {
     fs_advance_chars(fs_visible(relB - 1));
     exit_irq = fs_irq() ? 1 : 0;
   }
+  if (relB == 0) return false;  // nothing ran — caller keeps the frame
+  const uint64_t m_next = (4 * (relB - 1)) + 2;  // next per-cycle master
   fs_advance_chars(fs_visible(relB));  // == chars a per-cycle run reaches
+  if (exit_irq < 0) exit_irq = fs_irq() ? 1 : 0;
   fs_render_below(fs_chars_);  // CPU-ahead cells sit inside VSYNC: no pixels
   // Audio: all sound steps a per-cycle run reaches (== the char count), then
   // the final trailing accumulate ONLY if its master (rel 16k+15) has passed

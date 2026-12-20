@@ -79,6 +79,9 @@ typedef struct Z80BatchIO {
   uint8_t (*io_read)(void* ctx, uint16_t port, uint64_t now);
   void (*io_write)(void* ctx, uint16_t port, uint8_t val, uint64_t now);
   uint8_t (*int_ack)(void* ctx, uint64_t now);
+  /* CPU timestamp of a phase-0 clock. After a bus grant, the CPU's
+   * executed T-state count can lag the board by a nonintegral µs. */
+  uint64_t grid_origin;
 } Z80BatchIO;
 
 /* Execute ONE instruction (or one accepted interrupt) in batch mode and
@@ -93,10 +96,9 @@ typedef struct Z80BatchIO {
  * exactly mirroring the per-cycle quantiser (z80.cpp): memory-class M-cycles
  * (M1/READ/WRITE/NMI ack) hold T1 to the 4 T-state µs grid; INTERNAL cycles
  * run free; I/O cycles and maskable acks stretch the automatic Tw to the
- * released /WAIT slot (T-slot 1 of the µs — gate_array.h). This requires the
- * caller to keep `tstates` µs-locked: tstates % 4 == the machine's T-slot
- * (true from reset/poke; frame boundaries are µs multiples; a DMA bus steal
- * must re-establish it). With `cpc_grid` false, raw datasheet timing (FUSE).
+ * released /WAIT slot (T-slot 1 of the µs — gate_array.h). The T-slot is
+ * (tstates - io->grid_origin) % 4. An uninterrupted CPU can use origin 0.
+ * With `cpc_grid` false, raw datasheet timing (FUSE).
  *
  * When halted with no acceptable interrupt this returns 0 and consumes
  * nothing — advance halted time explicitly with z80_batch_halt(), which

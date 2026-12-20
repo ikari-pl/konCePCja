@@ -431,6 +431,31 @@ TEST(Z80BatchInt, HaltWakeOnInterrupt) {
 
 // Halted time: with no interrupt ever arriving, the per-cycle engine burns
 // T-states in place, bumping R once per 4 (the halt_t cadence).
+// An earlier bus grant can leave the CPU timestamp off the board grid.
+// A maskable acknowledge stretches to the same /WAIT release as an I/O.
+TEST(Z80BatchInt, AcknowledgeUsesTheBoardGridAfterBusGrant) {
+  for (uint64_t origin = 0; origin < 4; ++origin) {
+    SCOPED_TRACE(origin);
+    auto ram = std::make_unique<Ram>();
+    ram->cells[kProg] = 0x00;  // NOP
+    auto init = base_init();
+    init.im = 1;
+    init.iff1 = init.iff2 = 1;
+    std::vector<uint8_t> zmem(z80_state_size());
+    Device cpu = z80_init(zmem.data());
+    z80_poke(&cpu, &init);
+    const Z80BatchIO io{ram.get(), bmem_read, bmem_write, bio_read,
+                        bio_write, nullptr,   origin};
+    z80_batch_step(&cpu, &io, 0, 0xFF, 1);
+    ASSERT_EQ(z80_batch_tstates(&cpu), origin + 4);
+    // 1T for acceptance, a 6T acknowledge plus 2T wait, then aligned
+    // stack writes at relative T=16 and T=20.
+    z80_batch_step(&cpu, &io, 1, 0xFF, 1);
+    EXPECT_EQ(z80_batch_pc(&cpu), 0x38);
+    EXPECT_EQ(z80_batch_tstates(&cpu), origin + 23);
+  }
+}
+
 // z80_batch_halt must reproduce the same R and tstates in closed form,
 // including a cadence remainder (target deliberately not a multiple of 4).
 TEST(Z80BatchInt, HaltedRefreshCadence) {
