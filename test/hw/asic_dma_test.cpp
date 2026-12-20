@@ -357,17 +357,13 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
 // ink written by a raster interrupt handler lands ~47 µs later than the line
 // start would give (test/hw/carts/raster_phase, R2 = 46).
 TEST(AsicDma, PriFiresAtTheLinesHsync) {
-  Ram ram;
-  std::memset(ram.cells, 0, sizeof(ram.cells));
   std::vector<uint8_t> amem(asic_state_size());
   Device adev = asic_init(amem.data());
   Hsync hs{0, 64};
   hs.start = 46;
   Board board;
   board_init(&board);
-  board_add(&board, ram_device(&ram));
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);

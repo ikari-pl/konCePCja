@@ -4,6 +4,9 @@
 **Prerequisite for**: Gate C (legacy deletion) — *Gate C MUST NOT proceed until this
 tier exists and measurably beats the legacy engine* (user decision, 2026-07-09).
 
+**2026-12-20 update to §4.8.** The programmable raster interrupt now uses
+HSYNC rises on the programmed line. See the [ASIC batch contract](../hardware/asic-device.md#batch-contract-runtierfast).
+
 ---
 
 ## 1. Mission
@@ -163,8 +166,6 @@ tiers** — Fast adds *batch execution contracts*, it does not fork chips.
 
 ### 4.8 Plus ASIC (F7)
 - PRI + split: per-scanline (frame_line events from the CRTC engine).
-  (Since PR #218 the PRI takes the CRTC's HSYNC-rise events instead, as a
-  GX4000 does; see `asic-device.md`, batch contract.)
 - DMA sound: per-HSYNC burst execution exactly as `asic-device.md` documents
   (legacy runs it per-HSYNC too); PSG writes go through the same
   catch-up-then-apply path.

@@ -1221,7 +1221,7 @@ The full register map:
 | &6C00-&6C0B | 12 bytes | DMA channel 0/1/2 address and prescaler |
 | &6C0F | 1 byte | DMA control and status (DCSR) |
 
-(The emulator's full map, with sources: `asic-device.md` §2.)
+See the [register map and sources](asic-device.md#2-unlock-and-the-register-page).
 
 ### Hardware sprites
 
@@ -1688,27 +1688,15 @@ The function handles 8 memory configurations via a pre-computed table
 ROM, cartridge pages), the ASIC register page (Plus), and Silicon Disc
 bank ownership.
 
-### Interrupt generation implementation
+### Raster interrupt timing
 
-The interrupt counter logic is `ga_raster_count()` in `src/hw/gate_array.cpp`,
-run at each HSYNC fall:
+The six-bit line counter advances at the falling edge of HSYNC. It resets
+at 52 and again two HSYNCs after the start of VSYNC. The latter reset
+triggers an interrupt if the counter has reached 32.
 
-```c
-g->sl_count = (g->sl_count + 1) & 0x3F;
-if (g->sl_count == 52) {                 // ~300 Hz
-  if (ga_owns_int) g->irq_line = true;
-  g->sl_count = 0;
-}
-if (g->hs_count != 0 && --g->hs_count == 0) {  // 2 HSYNCs after VSYNC
-  if (g->sl_count >= 32 && ga_owns_int) g->irq_line = true;
-  g->sl_count = 0;
-}
-```
-
-`ga_owns_int` is false while the Plus ASIC's programmable raster interrupt is
-set (`asic_vid_pri_active()`): the counter keeps running, but the 52-HSYNC
-interrupt is suppressed in favour of the programmed scan line, which the ASIC
-raises at that line's HSYNC rise (`asic_irq()` in `src/hw/asic.cpp`).
+With a nonzero PRI on a Plus the counter keeps running, but neither reset
+triggers an interrupt. Instead, the ASIC raises the interrupt at the
+rising edge of HSYNC on the programmed line.
 
 ### I/O dispatch
 
