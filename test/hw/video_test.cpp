@@ -690,7 +690,9 @@ TEST(Video, PlusVscrollOffsetsFetchRa) {
   for (int t = 0; t < 400000 && !checked; ++t) {
     board_tick(&board);
     crtc_peek(&cdev, &cr);
-    if (cr.ra == 0 && board.bus.vid.dispen && !board.bus.vid.hsync) {
+    // (taken at a scanline's start: the row after the first)
+    if (cr.ra == 0 && cr.vcc != 0 && board.bus.vid.dispen &&
+        !board.bus.vid.hsync) {
       EXPECT_EQ(board.bus.vid.ra, 2u) << "vscroll offsets the fetched RA";
       checked = true;
     }
@@ -960,6 +962,83 @@ TEST(Video, PlusPaletteWriteRepaintsFromItsPixelFastEntry) {
   EXPECT_EQ(tr.x % 16, 0) << "no repaint: the change starts a character";
 }
 
+namespace {
+void cyan_sprite(PlusRig& rig, uint16_t y) {
+  bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);
+  for (int i = 0; i < 256; ++i)
+    bus_pgwrite(&rig.board, static_cast<uint16_t>(0x4000 | i), 1);
+  bus_pgwrite(&rig.board, 0x6000, 100);
+  bus_pgwrite(&rig.board, 0x6002, static_cast<uint8_t>(y));
+  bus_pgwrite(&rig.board, 0x6003, static_cast<uint8_t>(y >> 8));
+  bus_pgwrite(&rig.board, 0x6004, 0x05);
+}
+
+void expect_sprite_at(const PlusRig& rig, int top) {
+  for (int y = 0; y < PlusRig::kH; ++y) {
+    int cyan = 0;
+    for (int x = 0; x < PlusRig::kW; ++x) cyan += rig.px(x, y) == kCyan;
+    EXPECT_EQ(cyan, y >= top && y < top + 16 ? 16 : 0) << "row " << y;
+  }
+}
+}  // namespace
+
+// The overscan shape (R6 = 34, R7 = 35) starts four lines above the
+// canvas (GX4000). With R6 > R7 the old frame can display through VSYNC,
+// even onto the canvas. Its lines must not establish the next Y origin.
+TEST(Video, PlusSpriteYCountsFromAFirstLineAboveTheCanvas) {
+  struct Case {
+    uint8_t r6, r7;
+    uint16_t sprite_y;
+    int top;
+  };
+  for (const Case& c : {Case{34, 35, 20, 16}, Case{39, 35, 20, 16},
+                        Case{39, 30, 0, 36}, Case{39, 30, 280, 4}}) {
+    SCOPED_TRACE(int{c.r7});
+    for (const bool batch : {false, true}) {
+      SCOPED_TRACE(batch);
+      PlusRig rig(0);
+      crtc_poke_reg(&rig.cdev, 6, c.r6);
+      crtc_poke_reg(&rig.cdev, 7, c.r7);
+      cyan_sprite(rig, c.sprite_y);
+      if (batch) {
+        std::array<CrtcCharView, 64> line{};
+        for (int i = 0; i < 4 * 312; ++i) {
+          crtc_advance_view(&rig.cdev, line.size(), line.data());
+          video_batch_cells(&rig.vdev, rig.vram->cells, line.data(),
+                            line.size());
+        }
+      } else {
+        rig.run_to_frame(4);
+      }
+      expect_sprite_at(rig, c.top);
+    }
+  }
+}
+
+// R5 adds three lines to a display starting at -4. Thus the saved origin
+// is -1, a real row in v3 but the "no display yet" marker in v1 and v2.
+TEST(Video, PlusSpriteOriginAcrossSnapshotVersions) {
+  for (const uint8_t version : {1, 2, 3}) {
+    SCOPED_TRACE(int{version});
+    PlusRig rig(0);
+    crtc_poke_reg(&rig.cdev, 5, 3);
+    crtc_poke_reg(&rig.cdev, 6, 34);
+    crtc_poke_reg(&rig.cdev, 7, 35);
+    cyan_sprite(rig, 20);
+    rig.run_to_frame(1);
+    for (int i = 0; i < 50000 && rig.peek().cur_row < 0; ++i)
+      board_tick(&rig.board);
+    ASSERT_EQ(rig.peek().cur_row, 0);
+    std::vector<uint8_t> blob(rig.vdev.state_size(rig.vdev.self));
+    rig.vdev.save(rig.vdev.self, blob.data());
+    EXPECT_EQ(blob[0], 3);
+    blob[0] = version;
+    rig.vdev.load(rig.vdev.self, blob.data());
+    rig.run_to_frame(2);
+    expect_sprite_at(rig, version < 3 ? 20 : 19);
+  }
+}
+
 // hscroll is latched at HSYNC fall: a &6804 write in the middle of a line
 // moves the scroll from the next line, and that line is drawn whole with the
 // old scroll (no strip of a stale carry mid-line).
@@ -1067,13 +1146,80 @@ TEST(Video, PlusExtendBorderCoversFirstCharacterOnly) {
   }
 }
 
+// A sprite may begin left of or above the display. X wraps at 1024 and
+// Y at 512, leaving only the part inside the display visible.
+TEST(Video, PlusSpritePartlyOffTheLeftAndTopEdges) {
+  struct Case {
+    uint16_t x, y;
+    int w, h;  // visible pixels after magnification and clipping
+    uint8_t zoom = 0x05;
+  };
+  for (const Case& c :
+       {Case{100, 20, 16, 16}, Case{0x3FC, 20, 12, 16},
+        Case{100, 0x1FB, 16, 11}, Case{0x3F1, 0x1F1, 1, 1},
+        Case{0x3F0, 20, 0, 0}, Case{100, 0x1F0, 0, 0},
+        Case{0x3F0, 0x1F0, 16, 16, 0x0A},                             // x2, y2
+        Case{0x3E0, 20, 0, 0, 0x0A}, Case{0x3C1, 0x1C1, 1, 1, 0x0F},  // x4, y4
+        Case{100, 0x1C0, 0, 0, 0x0F}, Case{0x3E1, 0x1E0, 1, 32, 0x0B}}) {
+    PlusRig rig(0);
+    bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);  // sprite pen 1: cyan
+    for (int i = 0; i < 256; ++i)
+      bus_pgwrite(&rig.board, static_cast<uint16_t>(0x4000 | i), 1);
+    bus_pgwrite(&rig.board, 0x6000, static_cast<uint8_t>(c.x));
+    bus_pgwrite(&rig.board, 0x6001, static_cast<uint8_t>(c.x >> 8));
+    bus_pgwrite(&rig.board, 0x6002, static_cast<uint8_t>(c.y));
+    bus_pgwrite(&rig.board, 0x6003, static_cast<uint8_t>(c.y >> 8));
+    bus_pgwrite(&rig.board, 0x6004, c.zoom);
+    rig.run_to_frame(4);
+    int n = 0;
+    for (int y = 0; y < PlusRig::kH; ++y)
+      for (int x = 0; x < PlusRig::kW; ++x) n += rig.px(x, y) == kCyan;
+    EXPECT_EQ(n, c.w * c.h) << "X " << c.x << " Y " << c.y;
+  }
+}
+
+// A clipped sprite has to start partway through the source image, even
+// partway through a magnified pixel. Use two dots on a transparent sprite
+// so moving the right number of pixels to the wrong place fails as well.
+TEST(Video, PlusClippedSpriteKeepsItsSourceCoordinates) {
+  PlusRig rig(0);
+  bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);  // cyan
+  bus_pgwrite(&rig.board, 0x4011, 1);              // (1, 1)
+  bus_pgwrite(&rig.board, 0x40FF, 1);              // (15, 15)
+  bus_pgwrite(&rig.board, 0x6000, 0xFD);           // X = -3
+  bus_pgwrite(&rig.board, 0x6001, 3);
+  bus_pgwrite(&rig.board, 0x6002, 0xFB);  // Y = -5
+  bus_pgwrite(&rig.board, 0x6003, 1);
+  bus_pgwrite(&rig.board, 0x6004, 0x0B);  // x2, y4
+  rig.inj.tick = 0;  // the register writes used the bus during setup
+  rig.run_to_frame(4);
+
+  int left = 0, right = 0;
+  active_span(rig, 100, &left, &right);
+  ASSERT_GE(left, 0);
+  ASSERT_GE(right - left, 30);
+  int top = 0;
+  while (top < PlusRig::kH && rig.px(left, top) == kBlue) ++top;
+  ASSERT_LT(top + 59, PlusRig::kH);
+  for (int y = 0; y < 60; ++y) {
+    for (int x = 0; x < 30; ++x) {
+      // Only a 1 by 3 sliver of the first dot survives. The last dot
+      // fills a 2 by 4 rectangle at (15 * 2 - 3, 15 * 4 - 5).
+      const bool dot =
+          (x == 0 && y < 3) || (x >= 27 && x < 29 && y >= 55 && y < 59);
+      ASSERT_EQ(rig.px(left + x, top + y), dot ? kCyan : kYellow)
+          << x << ", " << y;
+    }
+  }
+}
+
 namespace {
-// The line start address of each frame scanline (0..311): crtc_peek shows it
-// at hcc 1 (at hcc 0 it still holds the previous line's last address)
+// The line start address of each frame scanline (312 plus R5 lines): crtc_peek
+// shows it at hcc 1 (at hcc 0 it still holds the previous line's last address)
 // in the frame after the split is programmed; `rearm` runs at scanline 120.
 template <typename Rearm>
 std::vector<int> split_line_ma(uint8_t split_line, uint16_t split_addr,
-                               Rearm rearm) {
+                               Rearm rearm, uint8_t adjust = 0) {
   std::vector<uint8_t> gmem(ga_state_size()), cmem(crtc_state_size()),
       mmem(mem_state_size()), amem(asic_state_size());
   Device gdev = ga_init(gmem.data());
@@ -1089,7 +1235,7 @@ std::vector<int> split_line_ma(uint8_t split_line, uint16_t split_addr,
   board_reset(&board);
   crtc_attach_asic(&cdev, &adev);
   asic_set_plugged(&adev, 1);
-  const uint8_t std_regs[10] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+  const uint8_t std_regs[10] = {63, 40, 46, 0x8E, 38, adjust, 25, 30, 0, 7};
   for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(&cdev, i, std_regs[i]);
   crtc_poke_reg(&cdev, 12, 0x30);
   crtc_poke_reg(&cdev, 13, 0x00);
@@ -1140,4 +1286,28 @@ TEST(Video, PlusSplitAtLine255) {
   EXPECT_NE(ma[0], 0x2000);
   EXPECT_NE(ma[255], 0x2000) << "line 255 keeps the old base";
   EXPECT_EQ(ma[256], 0x2000) << "line 256 starts at split_addr";
+}
+
+// The ASIC compares eight bits: of 312 lines the last, 311, is 55 again, and a
+// split there gives the next frame its start instead of R12/R13 (a GX4000, a
+// video).  54 is line 310 again: the next frame starts at R12/R13.
+TEST(Video, PlusSplitOnTheFramesLastLineStartsTheNextFrame) {
+  std::vector<int> ma = split_line_ma(55, 0x2000, [](Board*) {});
+  EXPECT_EQ(ma[0], 0x2000);
+  EXPECT_EQ(ma[56], 0x2000);
+  ma = split_line_ma(54, 0x2000, [](Board*) {});
+  EXPECT_EQ(ma[0], 0x3000);
+  EXPECT_EQ(ma[55], 0x2000);
+}
+
+// R5 adds scanlines after the last character row. With two extra lines,
+// 312 and 313 are compared as 56 and 57, respectively.
+TEST(Video, PlusSplitDuringVerticalTotalAdjust) {
+  const auto no_rearm = [](Board*) {};
+  auto ma = split_line_ma(57, 0x2000, no_rearm, 2);
+  EXPECT_EQ(ma[0], 0x2000);
+  EXPECT_EQ(ma[58], 0x2000);
+  ma = split_line_ma(56, 0x2000, no_rearm, 2);
+  EXPECT_EQ(ma[313], 0x2000);
+  EXPECT_EQ(ma[0], 0x3000);
 }

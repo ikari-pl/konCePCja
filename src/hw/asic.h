@@ -9,8 +9,9 @@
  * The DMA sequencer, sprite compositing and 12-bit palette rendering consume
  * this state in later increments (video seam, DMA sound).
  *
- * No new bus lines: the register page rides the memory Device's /RAMDIS
- * overlay + one-tick write latch (memory-device.md §4b), like the Multiface. */
+ * The register page uses the memory Device's /RAMDIS overlay and one-tick
+ * write latch (memory-device.md §4b). DMA reads through DmaBus and claims
+ * the AY bus for PSG writes. */
 #ifndef KONCPC_HW_ASIC_H
 #define KONCPC_HW_ASIC_H
 
@@ -86,6 +87,9 @@ void asic_vid_split(const Device* dev, uint8_t* line, uint16_t* addr);
  * set). The Gate Array reads this to defer its fixed 52-line interrupt to the
  * ASIC's programmable one (asic-device.md §5). */
 int asic_vid_pri_active(const Device* dev);
+/* The programmable raster interrupt's line (&6800), 0 when it is off or the
+ * ASIC is unplugged. */
+uint8_t asic_vid_pri_line(const Device* dev);
 
 /* Soft scroll (&6804): horizontal fine-scroll delay (0-15 pixels) and vertical
  * fine-scroll offset (0-7 scanlines). The CRTC applies vscroll to the fetch
@@ -159,9 +163,9 @@ void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
  *
  * F7 scope: the register page, PRI, split/scroll/palette/sprites and the
  * unlock knock run under the Fast tier as events; the DMA sound sequencer
- * does NOT (it steals bus masters from the CPU at M-cycle boundaries the
- * batch driver does not retro-track) — frames with a DMA channel enabled run
- * on the per-cycle tiers, and a mid-frame enable bails the fast frame. */
+ * does NOT (it runs cycle by cycle beside the CPU and claims the AY bus) —
+ * frames with a DMA channel enabled run on the per-cycle tiers, and a
+ * mid-frame enable bails the fast frame. */
 
 /* One I/O WRITE event: the unlock-knock snoop (CRTC-select decode, one FSM
  * feed per access), the classic Gate-Array palette snoop, and the RMR2
@@ -170,6 +174,9 @@ void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
  * unknown: a palette / ink write's pixel (asic_vid_pal_offset). */
 void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val,
                         int phase);
+/* Would this write enable a DMA channel? The Fast driver must hand the
+ * pending bus cycle back to the board before applying it. */
+int asic_dma_enable_write(const Device* dev, uint16_t addr, uint8_t val);
 /* The register-page overlay as a memory event: nonzero = the ASIC claims the
  * access (unlocked, paged in, &4000-&7FFF) — reads answer from the page,
  * writes decode once and veto the RAM underneath (the caller skips the
@@ -181,22 +188,21 @@ int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
  * (plugged, unlocked, paged in) — the cheap pre-test the Fast tier's write
  * filter uses before deciding whether a write needs render catch-up. */
 int asic_page_armed(const Device* dev);
-/* Apply one CRTC frame-line value (the chain feeds every per-char view):
- * fires the programmable raster interrupt on the reach-edge, mirroring
- * asic_irq's per-cycle detection. */
-void asic_batch_frame_line(const Device* dev, uint16_t line);
+/* HSYNC begins on frame scanline `line`: fires the programmable raster
+ * interrupt when that is its line, as asic_irq does per cycle. */
+void asic_batch_hsync_rise(const Device* dev, uint16_t line);
 /* Current INT assertion (PRI or a DMA channel flag). */
 int asic_irq_asserted(const Device* dev);
 /* The CPU's interrupt acknowledge: returns the IM2 vector the ASIC drives
  * (priority: raster > DMA2 > DMA1 > DMA0) and clears the sources — exactly
  * asic_irq's m1+iorq arm. Call only when plugged. */
 uint8_t asic_batch_int_ack(const Device* dev);
-/* Nonzero while any DMA channel is enabled — the Fast tier's degrade/bail
- * signal (see the scope note above). */
+/* Nonzero while a channel is enabled or a transfer is still in flight.
+ * The Fast tier leaves those cycles to the per-cycle engine. */
 int asic_dma_active(const Device* dev);
-/* Tier handover: land the edge-detector shadows (HSYNC level for the DMA
- * sequencer, the current frame line for the PRI, and the strobe edges clear)
- * so the first per-cycle tick after a batch run sees no false edge. */
+/* Tier handover: land the edge-detector shadows (the HSYNC level, whose rise
+ * both the DMA sequencer and the raster interrupt take, and the strobe edges
+ * clear) so the first per-cycle tick after a batch run sees no false edge. */
 void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line);
 
 #ifdef __cplusplus

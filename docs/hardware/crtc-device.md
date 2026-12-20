@@ -172,6 +172,14 @@ compendium surface, which needs its own oracle corpus.
   `tick`/`reset`/`state_size`/`save`/`load`. `crtc_peek()` exposes the counters +
   registers for tests; `crtc_set_type()` selects the variant.
 
+On a Plus the ASIC latches bits 4–6 of `&6804` at each scanline start.
+Its displayed row advances when the displayed raster reaches R9. Changing
+the scroll within a row can repeat or skip lines. The CRTC still counts its
+own rows and supplies the beam timing. Both paths apply the difference in
+row counts only to fetches, resetting it at frame start and at a split.
+CRTC state v2 saves that difference modulo 16384 and the scroll latch in
+the slot v1 reserved for a cleared pointer. Loading v1 starts both at zero.
+
 ## Batch contract (RunTier::Fast)
 
 - **Advance**: whole characters (1 µs steps), batched per scanline:

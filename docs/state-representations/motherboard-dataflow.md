@@ -464,13 +464,13 @@ register table can produce that sentence, because the sentence *is the path*.
 
 ### 7.2 Worked trace — "where did this sound sample come from?"
 
-A stereo sample pushed by `accumulate_audio` (`machine.cpp:198`) traces back
+A stereo sample pushed by `Machine::accumulate_audio` (`machine.cpp`) traces back
 through the PSG's channel levels to whoever last wrote the AY register — over
 `AyBus`, driven by the PPI, written by the Z80:
 
 ```mermaid
 flowchart RL
-  smp["audio sample<br/>(machine emit_sample)"]
+  smp["audio sample<br/>(machine PsgOutput::take)"]
   psg["psg<br/>psg_levels(): chan A/B/C"]
   regs["AY tone/volume regs<br/>(psg_peek)"]
   aybus["AyBus.da (write)<br/>+ bdir/bc1 = latch"]

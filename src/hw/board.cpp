@@ -9,6 +9,7 @@ Bus bus_resting(void) {
   Bus bus{};              // all lines deasserted, addresses 0, phase 0
   bus.cpu.data = 0xFF;    // data bus floats high (pull-up)
   bus.ram.data = 0xFF;    // RAM-side data floats high too
+  bus.dma.data = 0xFF;    // unconnected DMA fetch port
   bus.ay.row_ext = 0xFF;  // external matrix columns idle high (pull-ups)
   bus.serial.txd = true;  // serial line idles at mark (rs232-device.md §1)
   bus.serial.rxd = true;

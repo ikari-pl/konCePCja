@@ -54,7 +54,7 @@ typedef struct VidBus {
   uint16_t frame_line; /* frame scanline, 0 = frame top — CRTC drives. The
                         * single raster reference the Plus hardware split and
                         * the ASIC programmable raster interrupt both count off
-                        * (the legacy shares one CRTC.sl_count for both). */
+                        * (the interrupt compares it at each HSYNC rise). */
 } VidBus;
 
 /* The RAM-side port: the Gate Array owns the DRAM address multiplexer (on the
@@ -125,6 +125,18 @@ typedef struct Clocks {
   uint8_t phase; /* 0..15 master-cycle phase within the 1 µs window     */
 } Clocks;
 
+/* The Plus DMA sequencer has a read port into the banked memory map.
+ * A request and its reply each take one master clock, like a video fetch.
+ * The AY signals below distinguish a DMA transfer from a CPU operation
+ * and keep the CPU's last input visible while the ASIC owns the AY bus. */
+typedef struct DmaBus {
+  uint16_t addr;   /* ASIC drives */
+  uint8_t data;    /* memory drives, floats high */
+  bool fetch;      /* ASIC drives */
+  bool ay_drive;   /* ASIC drives the committed AY command */
+  uint8_t held_da; /* PPI holds its input across the command */
+} DmaBus;
+
 /* The whole bus, threaded through every device each master cycle. */
 typedef struct Bus {
   CpuBus cpu;
@@ -135,6 +147,8 @@ typedef struct Bus {
   SerialBus serial;
   PenBus pen;
   Clocks clk;
+  bool ay_dma; /* ASIC claims the NEXT AY cycle. In v3 this was padding. */
+  DmaBus dma;
 } Bus;
 
 #ifdef __cplusplus

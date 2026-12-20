@@ -64,10 +64,16 @@ void portC_latched(ppi_state* p) {
   if (!portC_upper_input(p)) p->tape_motor = (p->portC & 0x10) != 0;
 }
 
+// Only the AY input from before the takeover is visible through Port A.
+// A CPU read may start after the claim and span the whole short DMA burst.
+uint8_t ay_input(const Bus* in) {
+  return in->dma.ay_drive ? in->dma.held_da : in->ay.da;
+}
+
 void ppi_read(ppi_state* p, const Bus* in, Bus* out, uint8_t port) {
   switch (port) {
     case 0:  // Port A: AY drove the bus (input) or the last latch (output)
-      out->cpu.data = portA_input(p) ? in->ay.da : p->portA;
+      out->cpu.data = portA_input(p) ? ay_input(in) : p->portA;
       break;
     case 1:  // Port B status inputs (VSYNC OR'd in live), or the latch
       out->cpu.data = portB_input(p)
@@ -117,17 +123,25 @@ void ppi_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
 
   // Publish the AY-bus outputs every cycle so the PSG sees a stable bus.
   // Port C upper drives BDIR/BC1; the lower nibble selects the keyboard row.
-  // EXCEPT while BUSAK is granted: a DMA master (the Plus ASIC sound sequencer)
-  // has taken the bus and drives the AY bus in its slot. The PPI yields so the
-  // two never contend — the arbitration rule for the AY bus's second master
-  // (asic-device.md §1, §4). The CPU is halted during BUSAK, so the PPI's Port
-  // C is not changing and nothing is lost by not driving it.
+  // EXCEPT while the Plus ASIC's DMA sound sequencer claims the AY bus
+  // (Bus.ay_dma) or a DMA master holds BUSAK: it drives the AY bus in its
+  // slot, and the PPI yields so the two never contend — the arbitration rule
+  // for the AY bus's second master (asic-device.md §1, §4). The CPU keeps
+  // running through the ASIC's slot; a write to Port C then still latches
+  // here and reaches the AY when the claim ends.
   if (!in->cpu.busak) {
-    out->ay.bdir = (p->portC & 0x80) != 0;
-    out->ay.bc1 = (p->portC & 0x40) != 0;
+    // (The keyboard row is not the AY bus's: the DMA's claim leaves it.)
     out->ay.kbd_row = static_cast<uint8_t>(p->portC & 0x0F);
-    if (!portA_input(p))
-      out->ay.da = p->portA;  // Port A output → present data to AY
+    if (in->ay_dma) {
+      out->dma.held_da = ay_input(in);
+    } else {
+      out->ay.bdir = (p->portC & 0x80) != 0;
+      out->ay.bc1 = (p->portC & 0x40) != 0;
+      if (!portA_input(p))
+        out->ay.da = p->portA;  // Port A output → present data to AY
+      else if (in->dma.ay_drive)
+        out->ay.da = in->dma.held_da;  // one hop until the PSG can reply
+    }
   }
 
   // Cassette wires: PC4 = motor relay, PC5 = write data (Port C upper output).

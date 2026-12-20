@@ -87,7 +87,9 @@ into a framebuffer. Caller-owned framebuffer + no-heap state.
   sufficient; catch-up-on-write is.
 - **Inputs at render time**: CRTC edge/geometry events (crtc-device.md),
   GA mode/ink state, RAM read directly (video port ignores overlays).
-- **Plus compositing**: per-scanline, SPRITE-MAJOR with a per-line active
+- **Plus compositing**: sprite positions wrap (X 10 bits, Y 9), so one that would
+  run past the end of the range begins left of or above the display (GX4000);
+  per-scanline, SPRITE-MAJOR with a per-line active
   list (the measured lesson: pixel-major × 16 was the hot path we culled;
   SIMD there was 28% slower — beads-hvgg). 12-bit palette + hscroll carry
   per the sections above.

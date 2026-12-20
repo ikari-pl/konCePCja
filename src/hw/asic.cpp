@@ -1,6 +1,6 @@
 /* asic.cpp — the Plus / 6128+ ASIC Device: unlock knock + register-page
  * overlay, sprite/palette/config decode, the split screen, the DMA sound
- * sequencer (bus master), and the raster/DMA interrupts with the IM2 vector.
+ * sequencer, and the raster/DMA interrupts with the IM2 vector.
  * See docs/hardware/asic-device.md. Behavioural oracle: src/asic.cpp (the §1
  * replace-and-delete target — now fully superseded). */
 
@@ -71,22 +71,23 @@ struct asic_state {
   uint16_t dma_tick_cycles[3] = {0};  // prescaler sub-counter within a PAUSE
   uint8_t dma_int[3] = {0};           // channel raised an INT
 
-  // DMA engine FSM (drives the bus as a master, one burst per scanline).
+  // DMA engine FSM (one burst per scanline).
   uint8_t dma_phase = 0;  // DmaPhase
   uint8_t dma_cur = 0;    // channel being serviced this burst
   uint8_t dma_lo = 0;     // latched low byte of the current instruction
   uint8_t dma_psg_r = 0;  // pending PSG register (LOAD)
   uint8_t dma_psg_v = 0;  // pending PSG value (LOAD)
+  // Shared HSYNC history for the raster interrupt and the DMA sequencer.
   bool dma_hsync_prev = false;
   uint8_t dma_prev_hsw = 0;
   bool dma_fired_this_line = false;
 
-  // Interrupts (increment D): the programmable raster interrupt counts frame
-  // scanlines and fires at pri_line; the DMA INT flags and the IM2 vector round
-  // it out. cpu.irq is wired-OR; the ASIC only ever asserts.
-  uint16_t pri_prev_line =
-      0xFFFF;                // last CRTC frame_line seen — edge-detect so
-                             // the PRI fires once as the line is reached
+  // Interrupts (increment D): the programmable raster interrupt fires as HSYNC
+  // begins on frame scanline pri_line; the DMA INT flags and the IM2 vector
+  // round it out. cpu.irq is wired-OR; the ASIC only ever asserts.
+  // Retain the last frame line for readers of the old snapshot layout.
+  // The raster comparison itself uses the HSYNC edge.
+  uint16_t pri_prev_line = 0xFFFF;
   bool pri_pending = false;  // a raster/DMA interrupt is awaiting acknowledge
   // Write generation of the per-line video snapshot's inputs (sprite attrs,
   // palette incl. classic-ink snoops, scroll/config) — F8 R17. The video
@@ -158,23 +159,28 @@ void snoop_psg_select(asic_state* a, uint16_t port, uint8_t val) {
   if (a->ppi_c_psg == 0xC0) a->cpu_psg_reg = a->ppi_a & 0x0F;
 }
 
-// The DMA engine's cycle-by-cycle state. A burst: request the bus, wait for the
-// grant, then per active channel a 4-cycle banked-RAM fetch of one 16-bit
-// instruction, execute it, and (for LOAD) a 2-cycle PSG write over the AY bus.
+// The DMA engine's cycle-by-cycle state. A burst, per active channel: a
+// 4-cycle fetch of one 16-bit instruction, execute it, and (for LOAD) a claim
+// of the AY bus and a 2-cycle PSG write over it. The DMA takes no time from
+// the CPU: a GX4000 runs a timed loop at the same speed with the DMA playing
+// or not, not a microsecond a line lost (a test cartridge), so the lists are
+// read through the banked DMA port without using the CPU bus and
+// BUSRQ is never raised.
 enum DmaPhase : uint8_t {
   DMA_IDLE = 0,
-  DMA_WAIT_BUSAK,  // busrq raised, CPU still finishing its M-cycle
-  DMA_FETCH0,      // drive addr = source (low byte)
-  DMA_FETCH0_W,    // hold — memory is responding
-  DMA_FETCH1,      // latch low, drive addr = source+1 (high byte)
-  DMA_FETCH1_W,    // hold
-  DMA_EXEC,        // latch high, decode + execute
-  DMA_PSG_SEL,     // AY bus: latch the register address (bdir & bc1)
-  DMA_PSG_WR,      // AY bus: write the value (bdir & !bc1)
-  DMA_ADVANCE,     // writeback, then next channel or release the bus
+  DMA_START,     // slot 1 was WAIT_BUSAK in older saved states
+  DMA_FETCH0,    // the low byte's address
+  DMA_FETCH0_W,  // memory is responding
+  DMA_FETCH1,    // latch low, the high byte's address
+  DMA_FETCH1_W,  // memory is responding
+  DMA_EXEC,      // latch high, decode + execute
+  DMA_PSG_SEL,   // AY bus: latch the register address (bdir & bc1)
+  DMA_PSG_WR,    // AY bus: write the value (bdir & !bc1)
+  DMA_ADVANCE,   // writeback, then the next channel or idle
   // Appended, not inserted: dma_phase is saved, so the values above keep the
   // numbers older save blobs hold.
   DMA_PSG_RESEL,  // AY bus: latch the CPU's register again (dma_psg_restore)
+  DMA_PSG_CLAIM,  // claim the AY bus (Bus.ay_dma): the PPI yields next cycle
 };
 
 asic_state* self_of(void* self) { return static_cast<asic_state*>(self); }
@@ -209,6 +215,8 @@ uint8_t decode_mag(uint8_t val) {
   return mag == 3 ? 4 : mag;
 }
 
+uint8_t encode_mag(uint8_t mag) { return mag == 4 ? 3 : mag; }
+
 // &4000-&4FFF: 16 sprites, 16×16 pixels, 4-bit palette index (0 transparent).
 // addr = 010S SSSS YYYY XXXX — id in bits 8-11, y in 4-7, x in 0-3.
 void decode_sprite_pixel(asic_state* a, uint16_t addr, uint8_t val) {
@@ -219,7 +227,8 @@ void decode_sprite_pixel(asic_state* a, uint16_t addr, uint8_t val) {
 }
 
 // &6000-&607F: sprite attributes, 8 bytes each. type 0/1 = X lo/hi (10-bit),
-// 2/3 = Y lo/hi (9-bit), 4 = per-axis magnification (asic.cpp).
+// 2/3 = Y lo/hi (9-bit), 4 = per-axis magnification, 5-7 = the same register
+// again (address bits 1-0 are not decoded there).
 void decode_sprite_attr(asic_state* a, uint16_t addr, uint8_t val) {
   const int id = (addr - 0x6000) >> 3;
   if (id >= 16) return;
@@ -239,6 +248,9 @@ void decode_sprite_attr(asic_state* a, uint16_t addr, uint8_t val) {
                                               ((val & 0x01) << 8));
       break;
     case 4:
+    case 5:
+    case 6:
+    case 7:
       a->sprite_mx[id] = decode_mag(val >> 2);
       a->sprite_my[id] = decode_mag(val);
       break;
@@ -425,6 +437,30 @@ void decode_write(asic_state* a, uint16_t addr, uint8_t val) {
   }
 }
 
+// What the CPU reads from the register page. page[] keeps the bytes as written
+// (the snapshot and the debugger want those); a GX4000 gives back (a photo):
+uint8_t page_read(const asic_state* a, uint16_t addr) {
+  const uint16_t offset = addr & 0x3FFF;
+  const uint8_t raw = a->page[offset];
+  if (addr >= 0x6000 && addr < 0x6080) {  // a sprite: X, Y, and the same again
+    const uint8_t pos = a->page[offset & ~4];
+    if ((addr & 3) == 1) return pos & 0x03;          // X, bits 8-9
+    if ((addr & 3) == 3) return pos & 1 ? 0xFF : 0;  // Y, bit 8 extended
+    return pos;
+  }
+  if (addr >= 0x6400 && addr < 0x6440 && (addr & 1))
+    return raw & 0x0F;  // green
+  // &6800-&6807 cannot be read: there the GX4000 gave what was on the bus, not
+  // what was written. Never the written value, so 0.
+  if (addr >= 0x6800 && addr < 0x6808) return 0;
+  // the analogue inputs with nothing connected
+  if (addr >= 0x6808 && addr < 0x6810)
+    return addr == 0x680D || addr == 0x680F ? 0x00 : 0x3F;
+  // the DMA's block is the status register all over
+  if (addr >= 0x6C00 && addr < 0x6C10) return a->page[0x2C0F];
+  return raw;
+}
+
 // Execute one decoded 16-bit sequencer instruction on channel `c`. Returns true
 // if a PSG LOAD is pending (dma_psg_r/dma_psg_v set). Opcode = bits 12-14; the
 // non-LOAD sub-ops (PAUSE/REPEAT and LOOP/INT/STOP) are OR-combinable.
@@ -440,19 +476,15 @@ bool dma_exec(asic_state* a, int c, uint16_t instr) {
     a->dma_tick_cycles[c] = 0;
   }
   if (opcode & 0x2) {  // REPEAT NNN — remember the NEXT instruction as the loop
-    a->dma_loops[c] = instr & 0x0FFF;  // target (source is advanced past this
-    a->dma_loop_addr[c] =              // REPEAT in DMA_EXEC before we run).
-        static_cast<uint16_t>(a->dma_source[c] + 2);
+    a->dma_loops[c] = instr & 0x0FFF;  // target: the source is already advanced
+    a->dma_loop_addr[c] = a->dma_source[c];  // past this REPEAT (DMA_EXEC).
   }
   if (opcode & 0x4) {
-    // LOOP: jump back and DECREMENT while iterations remain — so the block runs
-    // NNN+1 times (cpcwiki Plus DMA). NB the src/asic.cpp oracle omits the
-    // decrement (a bug it flags near issue #40); we implement the real
-    // hardware.
-    if ((instr & 0x0001) && a->dma_loops[c] > 0) {
+    // LOOP: count down, and jump back unless that was the last pass - so the
+    // block runs NNN times, not NNN+1: a GX4000 draws 9 stripes for REPEAT 9
+    // (a video; AceDL agrees).
+    if ((instr & 0x0001) && a->dma_loops[c] > 0 && --a->dma_loops[c] > 0)
       a->dma_source[c] = a->dma_loop_addr[c];
-      a->dma_loops[c]--;
-    }
     if (instr & 0x0010) a->dma_int[c] = 1;      // INT: raise the channel flag
     if (instr & 0x0020) a->dma_enabled[c] = 0;  // STOP
   }
@@ -481,16 +513,14 @@ bool dma_seek(asic_state* a) {
 }
 
 // The DMA sound engine. Runs regardless of the register-page lock (the lock
-// only hides the page from the CPU, not the sequencer). Returns true while the
-// ASIC is bus-mastering (BUSAK granted, CPU tristated) — the caller then skips
-// the register-page overlay, since the bus activity it would see is the ASIC's
-// own.
-bool dma_service(asic_state* a, const Bus* in, Bus* out) {
+// only hides the page from the CPU, not the sequencer), and beside the CPU:
+// it never takes the CPU's bus.
+void dma_service(asic_state* a, const Bus* in, Bus* out) {
   const bool hsync = in->vid.hsync;
   const bool hsync_rise = hsync && !a->dma_hsync_prev;
   a->dma_hsync_prev = hsync;
   if (hsync_rise) a->dma_fired_this_line = false;
-  // Track hsw continuously (also while bus-mastering): the CRTC freezes the
+  // Track hsw continuously (also mid-burst): the CRTC freezes the
   // counter at its final value when HSYNC ends — an HSYNC width of 3 parks
   // hsw at 3 for the rest of the line — so only the 2->3 EDGE is a once-
   // per-line event; a level check would re-fire DMA on every char clock.
@@ -505,7 +535,7 @@ bool dma_service(asic_state* a, const Bus* in, Bus* out) {
     // CRTC char clock is on the bus; isolated ASIC unit tests (no CRTC device)
     // keep the HSYNC-rise trigger from the pre-parity engine.
     const bool trigger = in->clk.crtc ? hsw3_edge : hsync_rise;
-    if (!trigger || a->dma_fired_this_line) return false;
+    if (!trigger || a->dma_fired_this_line) return;
     a->dma_fired_this_line = true;
     // Once per scanline: paused channels count down (no bus needed); if any
     // channel is ready to fetch, start a bus burst for it.
@@ -526,61 +556,71 @@ bool dma_service(asic_state* a, const Bus* in, Bus* out) {
         need_bus = true;
       }
     }
-    if (!need_bus) return false;
+    if (!need_bus) return;
     a->dma_cur = 0;
-    a->dma_phase = DMA_WAIT_BUSAK;
+    a->dma_phase = DMA_START;
   }
 
-  out->cpu.busrq = true;  // hold the request through the whole burst
-
-  if (a->dma_phase == DMA_WAIT_BUSAK) {
-    if (!in->cpu.busak) return false;  // CPU still master → overlay stays live
+  if (a->dma_phase == DMA_START) {  // the burst's first cycle
     a->dma_phase = dma_seek(a) ? DMA_FETCH0 : DMA_IDLE;
-    return a->dma_phase != DMA_IDLE;  // a dead cycle after the grant
+    return;
   }
 
   const uint16_t src = a->dma_source[a->dma_cur];
   switch (a->dma_phase) {
     case DMA_FETCH0:
+      out->dma.addr = src;
+      out->dma.fetch = true;
+      a->dma_phase = DMA_FETCH0_W;
+      break;
     case DMA_FETCH0_W:
-      out->cpu.addr = src;
-      out->cpu.mreq = out->cpu.rd = true;
-      a->dma_phase = (a->dma_phase == DMA_FETCH0) ? DMA_FETCH0_W : DMA_FETCH1;
+      a->dma_phase = DMA_FETCH1;
       break;
     case DMA_FETCH1:
-      a->dma_lo = in->cpu.data;  // RAM[source], banked by the memory Device
-      out->cpu.addr = static_cast<uint16_t>(src + 1);
-      out->cpu.mreq = out->cpu.rd = true;
+      a->dma_lo = in->dma.data;
+      out->dma.addr = static_cast<uint16_t>(src + 1);
+      out->dma.fetch = true;
       a->dma_phase = DMA_FETCH1_W;
       break;
     case DMA_FETCH1_W:
-      out->cpu.addr = static_cast<uint16_t>(src + 1);
-      out->cpu.mreq = out->cpu.rd = true;
       a->dma_phase = DMA_EXEC;
       break;
     case DMA_EXEC: {
       const uint16_t instr =
-          static_cast<uint16_t>(a->dma_lo | (in->cpu.data << 8));
+          static_cast<uint16_t>(a->dma_lo | (in->dma.data << 8));
       a->dma_source[a->dma_cur] =
           static_cast<uint16_t>(a->dma_source[a->dma_cur] + 2);
       const bool load = dma_exec(a, a->dma_cur, instr);
       dma_writeback(a, a->dma_cur);
-      a->dma_phase = load ? DMA_PSG_SEL : DMA_ADVANCE;
+      a->dma_phase = load ? DMA_PSG_CLAIM : DMA_ADVANCE;
       break;
     }
-    case DMA_PSG_SEL:  // AY bus: latch the register address (PPI yields, §C-1a)
+    case DMA_PSG_CLAIM:
+      // Not while the CPU is in an I/O cycle on the PPI (A11 low): taking the
+      // AY bus then would hand a CPU read of the AY the DMA's register (a
+      // joypad read as every button down).
+      if (in->cpu.iorq && !in->cpu.m1 && !(in->cpu.addr & 0x0800)) break;
+      out->ay_dma = true;
+      a->dma_phase = DMA_PSG_SEL;
+      break;
+    case DMA_PSG_SEL:  // AY bus: latch the register address (the PPI yields)
+      out->ay_dma = true;
+      out->dma.ay_drive = true;
       out->ay.bdir = true;
       out->ay.bc1 = true;
       out->ay.da = a->dma_psg_r;
       a->dma_phase = DMA_PSG_WR;
       break;
     case DMA_PSG_WR:  // AY bus: write the value
+      out->ay_dma = g_dma_psg_restore;
+      out->dma.ay_drive = true;
       out->ay.bdir = true;
       out->ay.bc1 = false;
       out->ay.da = a->dma_psg_v;
       a->dma_phase = g_dma_psg_restore ? DMA_PSG_RESEL : DMA_ADVANCE;
       break;
     case DMA_PSG_RESEL:  // AY bus: the CPU's selection back
+      out->dma.ay_drive = true;
       out->ay.bdir = true;
       out->ay.bc1 = true;
       out->ay.da = a->cpu_psg_reg;
@@ -593,20 +633,25 @@ bool dma_service(asic_state* a, const Bus* in, Bus* out) {
     default:
       break;
   }
-  return true;  // bus-mastering
 }
 
-// Interrupts. The programmable raster interrupt fires when the CRTC's frame
-// scanline (VidBus.frame_line) reaches pri_line — the SAME frame-top reference
-// the Plus split counts off, exactly as the legacy shares one CRTC.sl_count for
-// both. The DMA INT flags fire too. On the CPU's interrupt-acknowledge cycle
-// (m1+iorq) the ASIC drives the IM2 vector on the data bus and clears its
-// sources. Runs every cycle, independent of the register-page lock and the DMA.
+// The programmable raster interrupt fires as HSYNC begins on the programmed
+// line (VidBus.frame_line, the frame-top reference the Plus split counts off),
+// not at the line's start: on a GX4000 a handler's palette write lands ~47 µs
+// later than the line start would give (test/hw/carts/raster_phase).
+void asic_pri_hsync(asic_state* a, uint16_t line) {
+  if (a->pri_line != 0 && line == a->pri_line) a->pri_pending = true;
+}
+
+// Interrupts. The raster interrupt (above) and the DMA INT flags. On the CPU's
+// interrupt-acknowledge cycle (m1+iorq) the ASIC drives the IM2 vector on the
+// data bus and clears its sources. Runs every cycle, independent of the
+// register-page lock and the DMA.
 void asic_irq(asic_state* a, const Bus* in, Bus* out) {
-  const uint16_t line = in->vid.frame_line;
-  if (a->pri_line != 0 && line == a->pri_line && a->pri_prev_line != line)
-    a->pri_pending = true;  // fire once as the target line is reached
-  a->pri_prev_line = line;
+  a->pri_prev_line = in->vid.frame_line;
+  // Compare before dma_service records this cycle's HSYNC level.
+  if (in->vid.hsync && !a->dma_hsync_prev)
+    asic_pri_hsync(a, in->vid.frame_line);
 
   bool dma_int = false;
   for (unsigned char const c : a->dma_int)
@@ -671,9 +716,9 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   // DMA burst (an ack can land any cycle; the two use disjoint bus lines).
   asic_irq(a, in, out);
 
-  // The DMA sound engine runs whether or not the page is locked. While it holds
-  // the bus (BUSAK granted), the ASIC is the master and the overlay is skipped.
-  if (dma_service(a, in, out)) return;
+  // The DMA sound engine runs whether or not the page is locked, beside the
+  // CPU (it never takes the CPU's bus).
+  dma_service(a, in, out);
 
   // The register page is invisible unless it is both unlocked AND paged in by
   // RMR2 (page_on). Either condition off → RAM/low-ROM shows through at &4000.
@@ -685,7 +730,7 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   const bool in_page = in->cpu.addr >= 0x4000 && in->cpu.addr < 0x8000;
   if (in->cpu.mreq && in->cpu.rd && !in->cpu.rfsh && in_page) {
     out->cpu.ramdis = true;
-    out->cpu.data = a->page[in->cpu.addr & 0x3FFF];
+    out->cpu.data = page_read(a, in->cpu.addr);
   }
   const bool pgwr = in->cpu.mreq && in->cpu.wr && in_page;
   if (pgwr) out->cpu.ramdis = true;  // veto the internal RAM write
@@ -784,10 +829,10 @@ void asic_load(void* self, const void* buf) {
   // The blob can come from a file (the .SNA KCDV chunk): keep every field
   // used as an index inside its array.
   if (a->lockpos < 0 || a->lockpos > kLockLen) a->lockpos = 0;
-  if (a->dma_phase > DMA_PSG_RESEL) a->dma_phase = DMA_IDLE;
+  if (a->dma_phase > DMA_PSG_CLAIM) a->dma_phase = DMA_IDLE;
   if (a->dma_cur > 3) a->dma_cur = 0;
-  if (a->dma_cur == 3 && a->dma_phase > DMA_WAIT_BUSAK)
-    a->dma_phase = DMA_IDLE;  // the phases past the grant index dma_cur
+  if (a->dma_cur == 3 && a->dma_phase > DMA_START)
+    a->dma_phase = DMA_IDLE;  // phases after DMA_START index dma_cur
   if (a->classic_pen > 16) a->classic_pen = 0;
   // Sprite pixels are 4-bit palette indices (16 + pixel) and magnifications
   // are 0/1/2/4, exactly as the register-page writes decode them.
@@ -843,7 +888,9 @@ void asic_plus_chunk_save(const Device* dev, uint8_t* p) {
     s[1] = static_cast<uint8_t>(a->sprite_x[i] >> 8);
     s[2] = static_cast<uint8_t>(a->sprite_y[i]);
     s[3] = static_cast<uint8_t>(a->sprite_y[i] >> 8);
-    s[4] = a->page[0x2004 + (i * 8)];  // the magnification register as written
+    // Bytes 4-7 all set the zoom. The raw page retains individual writes.
+    s[4] = static_cast<uint8_t>((encode_mag(a->sprite_mx[i]) << 2) |
+                                encode_mag(a->sprite_my[i]));
   }
   for (int n = 0; n < 32; n++) {
     p[0x880 + (n * 2)] = static_cast<uint8_t>((a->pal_r[n] << 4) | a->pal_b[n]);
@@ -977,8 +1024,12 @@ void asic_vid_split(const Device* dev, uint8_t* line, uint16_t* addr) {
 }
 
 int asic_vid_pri_active(const Device* dev) {
+  return asic_vid_pri_line(dev) != 0;
+}
+
+uint8_t asic_vid_pri_line(const Device* dev) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
-  return a->plugged && a->pri_line != 0;
+  return a->plugged ? a->pri_line : 0;
 }
 
 void asic_vid_scroll(const Device* dev, uint8_t* hscroll, uint8_t* vscroll) {
@@ -1085,8 +1136,12 @@ int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   if (!a->plugged || a->locked || !a->page_on) return 0;
   if (addr < 0x4000 || addr >= 0x8000) return 0;
-  *out = a->page[addr & 0x3FFF];
+  *out = page_read(a, addr);
   return 1;
+}
+
+int asic_dma_enable_write(const Device* dev, uint16_t addr, uint8_t val) {
+  return addr == 0x6C0F && (val & 7) != 0 && asic_page_armed(dev);
 }
 
 int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
@@ -1105,11 +1160,8 @@ int asic_page_armed(const Device* dev) {
   return (a->plugged && !a->locked && a->page_on) ? 1 : 0;
 }
 
-void asic_batch_frame_line(const Device* dev, uint16_t line) {
-  asic_state* a = static_cast<asic_state*>(dev->self);
-  if (a->pri_line != 0 && line == a->pri_line && a->pri_prev_line != line)
-    a->pri_pending = true;  // fire once as the target line is reached
-  a->pri_prev_line = line;
+void asic_batch_hsync_rise(const Device* dev, uint16_t line) {
+  asic_pri_hsync(static_cast<asic_state*>(dev->self), line);
 }
 
 int asic_irq_asserted(const Device* dev) {
@@ -1130,7 +1182,10 @@ uint8_t asic_batch_int_ack(const Device* dev) {
 int asic_dma_active(const Device* dev) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   if (!a->plugged) return 0;
-  return (a->dma_enabled[0] | a->dma_enabled[1] | a->dma_enabled[2]) != 0;
+  // Disabling a channel can leave the final LOAD in flight. Do not enter
+  // the batch tier until the sequencer has finished driving its lines.
+  return a->dma_phase != DMA_IDLE ||
+         (a->dma_enabled[0] | a->dma_enabled[1] | a->dma_enabled[2]) != 0;
 }
 
 void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line) {
@@ -1139,7 +1194,9 @@ void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line) {
   // Outside HSYNC the CRTC's hsw counter sits frozen at its final value;
   // seed prev at 3 so the handover can't synthesize a spurious 2->3 edge.
   a->dma_prev_hsw = hsync != 0 ? 0 : 3;
-  a->dma_fired_this_line = false;
+  // A high HSYNC at handover means this line's rising edge has already
+  // passed. Counting the width-3 edge as well starts DMA a line early.
+  a->dma_fired_this_line = hsync != 0;
   a->pri_prev_line = frame_line;
   a->knock_prev = false;  // no strobes on the synthesized resting bus
   a->pgwr_prev = false;

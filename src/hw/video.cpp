@@ -171,6 +171,7 @@ namespace {
 // and the border width is mode-independent.
 constexpr int kVisChars = 48;
 constexpr int kVBackPorch = 36;
+constexpr int kNoActiveRow = -kVBackPorch - 1;  // no displayed line yet
 
 struct video_state {
   const Device* gate_array = nullptr;
@@ -206,8 +207,10 @@ struct video_state {
   // Plus mode, refreshed once per scanline (plus_refresh_line) so mid-frame
   // register changes take effect on the next line — the raster-trick path.
   bool plus_active = false;
-  int disp_char = 0;          // active char index within the current line
-  int first_active_row = -1;  // beam_row of the frame's first active line
+  int disp_char = 0;  // active char index within the current line
+  // beam_row of the frame's first displayed line, the sprites' Y origin: from
+  // -kVBackPorch on (an overscan display begins above the canvas).
+  int first_active_row = kNoActiveRow;
   uint16_t spr_x[16] = {0}, spr_y[16] = {0};
   uint8_t spr_mx[16] = {0}, spr_my[16] = {0};
   uint8_t pal_r[32] = {0}, pal_g[32] = {0}, pal_b[32] = {0}, pal_set[32] = {0};
@@ -278,6 +281,8 @@ void plus_read_regs(video_state* v, uint32_t gen) {
   plus_read_palette(v, gen);
 }
 
+void plus_cull_sprites(video_state* v, int py);
+
 // Refresh the per-scanline Plus snapshot (sprite attributes + 12-bit palette).
 // Reading once per line means mid-frame register changes land on the next line
 // — the pin-level analog of a raster split.
@@ -310,15 +315,26 @@ void plus_refresh_line(video_state* v) {
   // moves with beam_row. px_y is line-constant: when first_active_row is
   // established mid-line it lands on THIS beam_row, and
   // beam_row - first_active_row is 0 either way.
-  const int py =
-      (v->first_active_row < 0) ? 0 : v->beam_row - v->first_active_row;
+  const int py = (v->first_active_row == kNoActiveRow)
+                     ? 0
+                     : v->beam_row - v->first_active_row;
+  plus_cull_sprites(v, py);
+}
+
+// Only the scanline changes during display. Use the registers latched at
+// HSYNC even when the previous frame continues onto the canvas.
+void plus_cull_sprites(video_state* v, int py) {
   v->lc_n = 0;
   for (int i = 0; i < 16; ++i) {
     const int mx = v->spr_mx[i], my = v->spr_my[i];
     if (mx == 0 || my == 0) continue;  // disabled
-    const int sy = v->spr_y[i];
+    // The positions wrap (X 10 bits, Y 9): a sprite that would run past the end
+    // of the range begins left of / above the display (X = 0x3F0 is -16).
+    int sy = v->spr_y[i];
+    if (sy + (16 * my) > 0x200) sy -= 0x200;
     if (py < sy || py >= sy + (16 * my)) continue;  // scanline outside sprite
-    const int sx = v->spr_x[i];
+    int sx = v->spr_x[i];
+    if (sx + (16 * mx) > 0x400) sx -= 0x400;
     v->lc_sx[v->lc_n] = static_cast<int16_t>(sx);
     v->lc_xend[v->lc_n] = static_cast<int16_t>(sx + (16 * mx));
     v->lc_id[v->lc_n] = static_cast<int8_t>(i);
@@ -445,6 +461,20 @@ void paint_border_cell(video_state* v, const GateArrayRegs* g, uint8_t* px,
   }
 }
 
+// A displayed line can establish the new Y origin only if its CRTC line
+// number fits the time since VSYNC. With R6 > R7, the tail of the old
+// frame can extend even onto the visible canvas.
+void plus_note_active_line(video_state* v, int frame_line) {
+  if (v->first_active_row != kNoActiveRow) return;
+  if (frame_line <= v->beam_row + kVBackPorch) {
+    v->first_active_row = v->beam_row;
+  } else if (v->beam_row >= 0 && v->beam_row < v->fb_h && v->disp_char == 0) {
+    // At HSYNC we assumed line zero. The first displayed cell tells us
+    // this is still the old frame, so use its actual raster number.
+    plus_cull_sprites(v, frame_line);
+  }
+}
+
 void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
                       bool dispen, uint8_t byte1, int x0, int char_w) {
   // A register write since the line's snapshot (a mid-line ink or palette
@@ -482,8 +512,6 @@ void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
   }
   v->last_x0 = x0;  // this character becomes the one on screen next
   v->last_row = v->beam_row;
-  if (dispen && v->first_active_row < 0)
-    v->first_active_row = v->beam_row;  // sprite Y origin: first active line
   uint8_t* px =
       v->fb + (((static_cast<size_t>(v->beam_row) * v->fb_w) + x0) * 3);
   if (!dispen) {  // border — palette entry 16 (no sprites over border)
@@ -661,9 +689,13 @@ void render_char(video_state* v, const Bus* in, uint8_t byte1) {
   const bool visible = !in->vid.hsync && !in->vid.vsync && v->beam_col >= 0 &&
                        v->beam_col < kVisChars && v->beam_row >= 0 &&
                        v->beam_row < v->fb_h;
-  if (v->plus_active && !in->vid.dispen) {  // the pre-display fetch latch
-    v->pre0 = v->fetch0;
-    v->pre1 = byte1;
+  if (v->plus_active) {
+    if (in->vid.dispen) {
+      plus_note_active_line(v, in->vid.frame_line);
+    } else {  // the pre-display fetch latch
+      v->pre0 = v->fetch0;
+      v->pre1 = byte1;
+    }
   }
   if (!visible) return;
   GateArrayRegs g{};
@@ -692,7 +724,7 @@ void video_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   if (vs_rise) {
     v->frames++;
     v->beam_row = -kVBackPorch;
-    v->first_active_row = -1;  // sprite Y origin re-established each frame
+    v->first_active_row = kNoActiveRow;  // re-established each frame
   }  // new frame
   else if (hs_rise) {
     v->beam_row++;
@@ -723,7 +755,7 @@ void video_reset(void* self) {
   v->frames = 0;
   v->plus_active = false;
   v->disp_char = 0;
-  v->first_active_row = -1;
+  v->first_active_row = kNoActiveRow;
   // fb / device pointers persist (set by video_attach / video_attach_asic).
 }
 
@@ -740,13 +772,13 @@ size_t video_dev_state_size(const void* /*unused*/) {
 void video_save(const void* self, void* buf) {
   const video_state* v = static_cast<const video_state*>(self);
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 2;  // v2 appends the scroll latch + extend border (v1 loads)
+  b[0] = 3;  // v3 permits a sprite origin above the canvas, including -1
   std::memcpy(b + 1, &v->beam_col, kVideoLogicalLen);
 }
 void video_load(void* self, const void* buf) {
   video_state* v = static_cast<video_state*>(self);
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] == 2) {
+  if (b[0] == 3 || b[0] == 2) {
     std::memcpy(&v->beam_col, b + 1, kVideoLogicalLen);  // wiring untouched
   } else if (b[0] == 1) {  // v1 predates pre0 / pre1 / ext_border
     std::memcpy(&v->beam_col, b + 1,
@@ -772,7 +804,9 @@ void video_load(void* self, const void* buf) {
   if (v->beam_row < -kVBackPorch || v->beam_row > (1 << 20))
     v->beam_row = -kVBackPorch;
   if (v->disp_char < 0 || v->disp_char > (1 << 20)) v->disp_char = 0;
-  v->first_active_row = std::max(v->first_active_row, -1);
+  if (v->first_active_row < (b[0] < 3 ? 0 : -kVBackPorch) ||
+      v->first_active_row > v->beam_row)
+    v->first_active_row = kNoActiveRow;
   hw_load::norm_bool(v->hsync_prev);
   hw_load::norm_bool(v->vsync_prev);
   hw_load::norm_bool(v->plus_active);
@@ -853,7 +887,7 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
       if (view.edges & (1u << CRTC_EDGE_VSYNC_RISE)) {
         v->frames++;
         v->beam_row = -kVBackPorch;
-        v->first_active_row = -1;
+        v->first_active_row = kNoActiveRow;
       } else if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
         v->beam_row++;
       }
@@ -869,9 +903,13 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
       }
     }
 
-    if (v->plus_active && !(view.levels & CRTC_LVL_DISPEN)) {
-      v->pre0 = ram[vid_byte_addr(view.ma, view.ra, 0)];  // pre-display fetch
-      v->pre1 = ram[vid_byte_addr(view.ma, view.ra, 1)];
+    if (v->plus_active) {
+      if (view.levels & CRTC_LVL_DISPEN) {
+        plus_note_active_line(v, view.frame_line);
+      } else {  // pre-display fetch
+        v->pre0 = ram[vid_byte_addr(view.ma, view.ra, 0)];
+        v->pre1 = ram[vid_byte_addr(view.ma, view.ra, 1)];
+      }
     }
     const bool visible = !(view.levels & CRTC_LVL_HSYNC) &&
                          !(view.levels & CRTC_LVL_VSYNC) && v->beam_col >= 0 &&

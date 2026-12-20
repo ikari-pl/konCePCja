@@ -2,17 +2,21 @@
  * FSM and the &4000-&7FFF register-page overlay. Proves the page is invisible
  * (RAM shows through) until the knock unlocks it, that writes then land in the
  * ASIC (vetoing the internal RAM via /RAMDIS), that the config block decodes,
- * and that reads answer from the page. See docs/hardware/asic-device.md. */
+ * and that reads answer from the page. Also checks DMA transfers against
+ * real memory, PSG and PPI devices. See docs/hardware/asic-device.md. */
 
 #include "hw/asic.h"
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "hw/board.h"
 #include "hw/memory.h"
+#include "hw/ppi.h"
+#include "hw/psg.h"
 
 namespace {
 
@@ -75,17 +79,18 @@ void map_page(AsicRig& rig, bool on) {
   idle(rig);
 }
 
-// A raw RMR2 / Gate-Array function-2 write with an explicit data byte (port
-// &7Fxx). Used to exercise the membank (bits 4-3) and page (bits 0-2) fields.
-void rmr2_write(AsicRig& rig, uint8_t data) {
+void io_write(AsicRig& rig, uint16_t port, uint8_t data) {
   rig.board.bus = bus_resting();
   rig.board.bus.cpu.iorq = true;
   rig.board.bus.cpu.wr = true;
-  rig.board.bus.cpu.addr = 0x7F00;
+  rig.board.bus.cpu.addr = port;
   rig.board.bus.cpu.data = data;
   board_tick(&rig.board);
   idle(rig);
 }
+
+// A raw RMR2 write with explicit membank (bits 4-3) and page (bits 0-2).
+void rmr2_write(AsicRig& rig, uint8_t data) { io_write(rig, 0x7F00, data); }
 
 // The usual bring-up: knock to unlock, then RMR2-map the register page in.
 void unlock_and_map(AsicRig& rig) {
@@ -125,6 +130,33 @@ uint8_t cpu_read(AsicRig& rig, uint16_t addr) {
   idle(rig);
   return v;
 }
+
+// Real memory and sound devices for CPU/DMA arbitration. Drive one
+// HSYNC by hand so the tests can check each master tick of the transfer.
+struct DmaBusRig : AsicRig {
+  std::vector<uint8_t> pmem = std::vector<uint8_t>(psg_state_size());
+  Device psg = psg_init(pmem.data());
+
+  DmaBusRig() {
+    make_rig(*this);
+    board_add(&board, psg);
+    unlock_and_map(*this);
+  }
+
+  DmaBusRig(const DmaBusRig&) = delete;
+  DmaBusRig& operator=(const DmaBusRig&) = delete;
+
+  void start(uint8_t channels = 1) {
+    cpu_write(*this, 0x6C00, 0);
+    cpu_write(*this, 0x6C01, 0x80);
+    cpu_write(*this, 0x6C0F, channels);
+    board.bus.vid.hsync = true;
+  }
+
+  void run(int ticks) {
+    for (int i = 0; i < ticks; ++i) board_tick(&board);
+  }
+};
 
 }  // namespace
 
@@ -255,6 +287,15 @@ TEST(Asic, RegisterDecodeSpritesPaletteDma) {
   EXPECT_EQ(sy, 0x1AB);
   EXPECT_EQ(mx, 2);
   EXPECT_EQ(my, 4) << "magnification field 3 means ×4";
+
+  // Bytes 5-7 are the magnification register again.
+  for (uint16_t i = 5; i < 8; ++i) {
+    cpu_write(rig, 0x6000 + 3 * 8 + 4, 0x00);
+    cpu_write(rig, 0x6000 + 3 * 8 + i, (3 << 2) | 1);
+    asic_vid_sprite_attr(&rig.asic, 3, &sx, &sy, &mx, &my);
+    EXPECT_EQ(mx, 4) << "byte " << i;
+    EXPECT_EQ(my, 1) << "byte " << i;
+  }
 
   // X is 10-bit (cpctech: range 0-1023, or -256..+767 signed): bit 9 must
   // survive the decode. (The spec previously mislabelled X as 9-bit.)
@@ -454,4 +495,150 @@ TEST(Asic, OnTheMachineGatedByModel3) {
   m.set_asic(false);
   asic_peek(m.asic(), &r);
   EXPECT_EQ(r.plugged, 0);
+}
+
+// The DMA claims the AY bus only between the CPU's I/O cycles on the PPI
+// (A11 low): taking it during one would hand the CPU's AY read the DMA's
+// register. A PPI I/O cycle held on the bus holds the LOAD back; it lands
+// when the cycle ends.
+TEST(AsicDmaBus, ClaimWaitsForTheCpusPpiCycle) {
+  DmaBusRig r;
+  cpu_write(r, 0x8000, 0x0F);  // LOAD reg 8 = 0x0F
+  cpu_write(r, 0x8001, 0x08);
+  r.start();
+  for (int i = 0; i < 64; ++i) {  // a CPU read of PPI port A, held
+    r.board.bus.cpu.iorq = true;
+    r.board.bus.cpu.rd = true;
+    r.board.bus.cpu.addr = 0xF400;
+    board_tick(&r.board);
+    ASSERT_FALSE(r.board.bus.ay_dma) << "claimed in a PPI cycle, tick " << i;
+  }
+  PsgRegs pr{};
+  psg_peek(&r.psg, &pr);
+  EXPECT_EQ(pr.reg[8], 0) << "the LOAD waited";
+  // A save here is past the source increment but before the AY write.
+  // Restoring as idle would lose the LOAD.
+  std::vector<uint8_t> blob(r.asic.state_size(r.asic.self));
+  r.asic.save(r.asic.self, blob.data());
+  r.asic.load(r.asic.self, blob.data());
+  r.board.bus = bus_resting();
+  r.run(12);
+  psg_peek(&r.psg, &pr);
+  EXPECT_EQ(pr.reg[8], 0x0F) << "and landed after the cycle";
+}
+
+// Master ticks from HSYNC, with no CPU bus grant. An INT alone is visible
+// one tick after the first instruction executes. With a LOAD in front it
+// waits for the AY claim, the commands and the next channel's fetch.
+TEST(AsicDmaBus, NextChannelInterruptFollowsTheAyHandover) {
+  struct RestoreDefault {
+    ~RestoreDefault() { asic_set_dma_psg_restore(1); }
+  } guard;
+  for (const bool restore : {false, true}) {
+    asic_set_dma_psg_restore(restore ? 1 : 0);
+    for (const int held : {-1, 0, 1, 12}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "restore " << restore << " held " << held);
+      DmaBusRig r;
+      cpu_write(r, 0x8000, 0x0F);  // channel 0: LOAD 8,15
+      cpu_write(r, 0x8001, 0x08);
+      cpu_write(r, 0x8100, 0x30);  // channel 1: INT + STOP
+      cpu_write(r, 0x8101, 0x40);
+      cpu_write(r, 0x6C04, 0);
+      cpu_write(r, 0x6C05, 0x81);
+      r.start(held < 0 ? 2 : 3);
+      // At tick 6 the first LOAD can claim the AY bus. The two command
+      // cycles, optional reselect and advance precede the next five
+      // fetch/execute ticks. INT then takes one hop to reach cpu.irq.
+      const int irq = held < 0 ? 6 : 15 + restore + held;
+      for (int tick = 0; tick <= irq; ++tick) {
+        if (tick >= 6 && tick < 6 + held) {
+          r.board.bus.cpu.iorq = r.board.bus.cpu.rd = true;
+          r.board.bus.cpu.addr = 0xF400;
+        }
+        board_tick(&r.board);
+        ASSERT_FALSE(r.board.bus.cpu.busrq);
+        ASSERT_EQ(r.board.bus.cpu.irq, tick == irq) << "tick " << tick;
+      }
+      PsgRegs pr{};
+      psg_peek(&r.psg, &pr);
+      EXPECT_EQ(pr.reg[8], held < 0 ? 0 : 15);
+    }
+  }
+}
+
+// Issue a real CPU write on the DMA address tick, or one tick later.
+// Memory commits the former before answering the fetch. The latter must
+// miss it, regardless of which device the scheduler calls first.
+TEST(AsicDmaBus, FetchAndCpuWriteHaveTheSameOrderInBothTickOrders) {
+  for (bool memory_first : {false, true}) {
+    for (bool high : {false, true}) {
+      for (bool late : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "memory first " << memory_first << " high " << high
+                     << " late " << late);
+        DmaBusRig r;
+        auto& board = r.board;
+        if (!memory_first) std::swap(board.tick_order[0], board.tick_order[1]);
+        // Config 2 places the whole list in expansion RAM. A fetch from
+        // the unbanked video view would read zero for both bytes.
+        std::vector<uint8_t> expansion(0x10000);
+        mem_attach_expansion(&r.mem, expansion.data(), expansion.size());
+        io_write(r, 0x7F00, 0xC2);
+        mem_poke_cpu(&r.mem, 0x8000, 7);
+        mem_poke_cpu(&r.mem, 0x8001, 8);
+        r.start();
+        for (int tick = 0; tick < 16; ++tick) {
+          if (tick == (high ? 3 : 1) + late) {
+            board.bus.cpu.mreq = board.bus.cpu.wr = true;
+            board.bus.cpu.addr = high ? 0x8001 : 0x8000;
+            board.bus.cpu.data = high ? 9 : 11;
+          }
+          board_tick(&board);
+          ASSERT_FALSE(board.bus.cpu.busrq);
+        }
+        PsgRegs pr{};
+        psg_peek(&r.psg, &pr);
+        EXPECT_EQ(mem_read_ram(&r.mem, 0x8000), 0);
+        EXPECT_EQ(mem_read_ram(&r.mem, 0x8001), 0);
+        EXPECT_EQ(mem_peek_cpu(&r.mem, high ? 0x8001 : 0x8000), high ? 9 : 11);
+        EXPECT_EQ(pr.reg[high && !late ? 9 : 8], high || late ? 7 : 11);
+      }
+    }
+  }
+}
+
+// Start an input cycle just after the claim. The CPU sees the joystick
+// while the ASIC selects and writes a completely different AY register.
+TEST(AsicDmaBus, PortAStaysOnTheJoystickThroughoutALoad) {
+  for (bool asic_first : {false, true}) {
+    SCOPED_TRACE(asic_first);
+    DmaBusRig r;
+    std::vector<uint8_t> piomem(ppi_state_size());
+    board_add(&r.board, ppi_init(piomem.data()));
+    if (!asic_first) std::swap(r.board.tick_order[1], r.board.tick_order[2]);
+    psg_set_key_row(&r.psg, 9, 0xDE);
+    io_write(r, 0xF700, 0x82);  // Port A output
+    io_write(r, 0xF400, 14);
+    io_write(r, 0xF600, 0xC0);
+    r.run(3);
+    io_write(r, 0xF700, 0x92);  // Port A input
+    io_write(r, 0xF600, 0x49);  // read row 9
+    cpu_write(r, 0x8000, 0x0F);
+    cpu_write(r, 0x8001, 0x08);
+    r.start();
+    for (int i = 0; i < 16 && !r.board.bus.ay_dma; ++i) r.run(1);
+    ASSERT_TRUE(r.board.bus.ay_dma);
+    ASSERT_EQ(r.board.bus.ay.da, 0xDE);
+    for (int i = 0; i < 12; ++i) {
+      r.board.bus.cpu.iorq = r.board.bus.cpu.rd = true;
+      r.board.bus.cpu.addr = 0xF400;
+      r.run(1);
+      EXPECT_EQ(r.board.bus.cpu.data, 0xDE) << i;
+    }
+    PsgRegs pr{};
+    psg_peek(&r.psg, &pr);
+    EXPECT_EQ(pr.reg[8], 0x0F);
+    EXPECT_EQ(pr.sel, 14);
+  }
 }

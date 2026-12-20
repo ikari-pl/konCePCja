@@ -15,8 +15,8 @@ and the µPD765 floppy controller cycles `PH_CMD → PH_EXEC → PH_RESULT → P
 
 A register table shows you *values*. It cannot show you that the Z80 is in
 `MC::WRITE` T-state 2 of the second of two bus cycles, held by the Gate Array's
-`/WAIT` because `clk.phase != 0`, about to be pre-empted at the next M-cycle
-boundary by the ASIC's DMA sound sequencer asserting `busrq`. That is the truth
+`/WAIT` because `clk.phase != 0`, while the ASIC's DMA sound sequencer
+claims the AY bus independently. That is the truth
 the machine holds, and it is *shaped like a state diagram*. The Atlas draws it.
 
 **The Atlas** is a zoomable set of live state-diagram views — one per chip FSM —
@@ -123,8 +123,7 @@ stateDiagram-v2
   (`z80.cpp:2022-2032`); on wake `pc++`, `mc = MC::M1`, `t = 0`.
 - **BUSRQ/BUSAK hold:** only at a machine-cycle boundary `t == 0`
   (`z80.cpp:2052`); grants `out.busak`, sets `held.busak`, advances *no*
-  T-state until `busrq` deasserts. This is the seam where the Plus ASIC sound
-  DMA becomes bus master (§7).
+  T-state until `busrq` deasserts. Plus sound DMA runs beside the CPU (§7).
 - **The GA µs-quantiser Tw:** `t == 1 && mc != INTERNAL && mc != IO &&
   in->clk.phase != 0` consumes a wait T-state (`z80.cpp:2082-2089`). Memory
   M-cycles can only start their T1 on the 1 µs grid; `INTERNAL` and `IO` are
@@ -154,7 +153,7 @@ nesting (`src/hw/crtc.cpp`):
 - `crtc_newrow()` (`crtc.cpp:149`) — advances `vcc` (7-bit); at `vcc == R4` ends
   the vertical total, and either enters VTA (if `R5 != 0`) or calls…
 - `crtc_newframe()` (`crtc.cpp:136`) — resets `vcc/ra/scanline`, reloads the base
-  address from R12/R13, snapshots the Plus split, re-checks VSYNC.
+  address from R12/R13 and re-checks VSYNC.
 
 ```mermaid
 stateDiagram-v2
@@ -190,7 +189,7 @@ stateDiagram-v2
 
     state "Frame boundary" as Frame {
         [*] --> NewFrame
-        state "reload R12/R13 base, snapshot split" as NewFrame
+        state "reload R12/R13 base" as NewFrame
     }
 
     CharTick --> Scan : hcc == R0 / crtc_newscanline()
@@ -199,9 +198,9 @@ stateDiagram-v2
     Frame --> CharTick : base reloaded, scanline = 0
     Scan --> CharTick : ra != R9 (stay in row)
 
-    note right of Frame
-      Plus split: at scanline == split_line
-      ma_row = split_addr_snap (crtc.cpp:200)
+    note right of Scan
+      Capture the Plus split at display end.
+      Apply a match to the next scanline.
     end note
 ```
 
@@ -217,8 +216,9 @@ stateDiagram-v2
   detector, not a level.
 - **Row end / VTA fork:** `vcc == R4`; if `R5 != 0` go to VTA else new frame
   (`crtc.cpp:152-160`).
-- **Plus split:** `plus_split && scanline == split_sl_snap` swaps `ma_row` to
-  `split_addr_snap` (`crtc.cpp:172, 200`) — the ASIC-fed nesting (§7).
+- On a Plus, `snapshot_split()` captures the line and address at
+  `split_char()`. A matching line makes the next one use the captured
+  address (§7).
 
 **Peek surface.** `crtc_peek()` already exposes everything the Atlas needs:
 `hcc, ra, vcc, ma, hsync, vsync, dispen, reg_select, type, scanline, reg[18]`
@@ -316,8 +316,9 @@ stateDiagram-v2
     Fetch --> Stopped : opcode == STOP
     Fetch --> Disabled : dma_enabled[c] cleared (&6C0F)
     note right of Fetch
-      To read RAM it raises busrq → Z80 grants busak
-      at t==0 (z80.cpp:2052). THE bus-master interlock.
+      It reads banked memory over DmaBus while
+      the CPU runs and claims the AY bus
+      (Bus.ay_dma) between the CPU's PPI cycles.
     end note
 ```
 
@@ -377,9 +378,9 @@ stateDiagram-v2
     GA --> Z80 : cpu.irq → Z80 accepts at next M1 T1 (iff1 && !ei_delay)
     Z80 --> GA : IACK (m1 && iorq) → sl_count &= 0x1F, irq_line=false
     CRTC --> ASIC : vid.hsync edge clocks the DMA sequencer
-    ASIC --> Z80 : busrq → Z80 grants busak at t==0, DMA becomes bus master
+    ASIC --> PPI : ay_dma claim → the PPI leaves the AY bus to the DMA
     ASIC --> CRTC : split_line / split_addr → ma_row swap (attach ref)
-    ASIC --> Z80 : PRI raster → cpu.irq (defers the GA's fixed counter, Plus)
+    ASIC --> Z80 : HSYNC rise on the PRI line → cpu.irq (defers the GA's fixed counter, Plus)
 ```
 
 **Each interlock, cited to the line:**
@@ -403,12 +404,13 @@ stateDiagram-v2
 6. **Z80 IACK → GA counter reset.** on interrupt acknowledge the GA does
    `sl_count &= 0x1F` (`gate_array.cpp:120`) — the acknowledge feeds *back* into
    the counter FSM.
-7. **ASIC DMA → Z80 bus.** the sequencer raises `busrq`; the Z80 grants `busak`
-   at `t == 0` and holds (`z80.cpp:2046-2058`). The comment there names the
-   master explicitly: "a DMA master — the Plus ASIC's sound sequencer".
+7. **ASIC DMA → AY bus.** the sequencer claims the AY bus (`Bus.ay_dma`)
+   between the CPU's PPI cycles and the PPI yields it (`ppi_tick`). It does
+   not take the CPU's bus: the Z80's BUSRQ/BUSAK hold (`z80.cpp`) stays for
+   other masters.
 8. **ASIC split → CRTC address.** `crtc_attach_asic` gives the CRTC an ASIC
-   reference; `snapshot_split()` latches `split_line/split_addr` per frame
-   (`crtc.cpp:124-134`), applied at `scanline == split_sl_snap`.
+   reference. `snapshot_split()` latches the pair at each display end.
+   A write after that point can only affect a later split.
 
 This is what the Atlas reveals that nothing else can: **the machine as a mesh of
 clocks-for-each-other.** Pause on a scanline-timed raster split and you can watch

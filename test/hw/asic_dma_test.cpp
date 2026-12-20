@@ -1,10 +1,8 @@
 /* asic_dma_test.cpp — the Plus ASIC DMA sound sequencer (increment C-1). The
- * ASIC drives the bus as a master: raises BUSRQ, takes BUSAK, reads the DMA
- * list from RAM over CpuBus, and writes the PSG over the AY bus as the second
- * master, once per scanline off the HSYNC leading edge. See
- * docs/hardware/asic-device.md §4. (The real Z80's BUSRQ/BUSAK arbitration is
- * proven separately by Z80Busrq.GrantsBusakFreezesThenResumes; here a minimal
- * grant arbiter stands in so the DMA engine can be exercised in isolation.) */
+ * ASIC reads the DMA list via its own banked memory port, never raising
+ * BUSRQ, and writes the PSG over the AY bus as the second master, claiming it
+ * (Bus.ay_dma) so the PPI yields, once per scanline off the HSYNC leading
+ * edge. See docs/hardware/asic-device.md §4. */
 
 #include <gtest/gtest.h>
 
@@ -19,13 +17,15 @@
 
 namespace {
 
-// Flat 64K RAM answering CpuBus reads/writes (banking is the memory Device's
-// job; a flat RAM suffices to prove the DMA drives the address and reads back).
+// Flat 64K RAM answering DmaBus and CpuBus requests (banking is the memory
+// Device's job; a flat RAM suffices to prove the DMA drives the address and
+// reads back).
 struct Ram {
   uint8_t cells[0x10000];
 };
 void ram_tick(void* self, const Bus* in, Bus* out) {
   Ram* r = static_cast<Ram*>(self);
+  if (in->dma.fetch) out->dma.data = r->cells[in->dma.addr];
   if (in->cpu.mreq && in->cpu.wr)
     r->cells[in->cpu.addr] = in->cpu.data;
   else if (in->cpu.mreq && in->cpu.rd)
@@ -39,27 +39,17 @@ Device ram_device(Ram* s) {
   return Device{s, "ram", ram_tick, noreset, ram_size, ram_save, ram_load};
 }
 
-// Minimal bus arbiter: grant BUSAK whenever BUSRQ is asserted.
-void grant_tick(void*, const Bus* in, Bus* out) {
-  out->cpu.busak = in->cpu.busrq;
-}
-size_t one_size(const void*) { return 1; }
-void one_save(const void*, void* b) { *static_cast<uint8_t*>(b) = 0; }
-void one_load(void*, const void*) {}
-Device grant_device() {
-  static uint8_t d = 0;
-  return Device{&d, "grant", grant_tick, noreset, one_size, one_save, one_load};
-}
-
 // HSYNC generator: a rising edge every `period` master cycles (a "scanline").
 struct Hsync {
   int t;
   int period;
   int lines_per_frame = 0;  // 0 = no wrap (frame_line grows monotonically)
+  int start = 0;            // where in the line HSYNC begins
 };
 void hsync_tick(void* self, const Bus*, Bus* out) {
   Hsync* h = static_cast<Hsync*>(self);
-  out->vid.hsync = (h->t % h->period) < 4;
+  const int at = h->t % h->period;
+  out->vid.hsync = at >= h->start && at < h->start + 4;
   // Drive the frame scanline too, as the real CRTC does — the ASIC's PRI counts
   // off VidBus.frame_line (one per scanline from frame top), not raw HSYNCs.
   const int lpf = h->lines_per_frame > 0 ? h->lines_per_frame : 1000000;
@@ -146,7 +136,6 @@ TEST(AsicDma, FetchesListWritesPsgAdvancesSource) {
   board_add(&board, ram_device(&ram));
   board_add(&board, pdev);
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -156,15 +145,18 @@ TEST(AsicDma, FetchesListWritesPsgAdvancesSource) {
   pgwrite(&board, 0x6C01, 0x80);  // channel 0 source high → 0x8000
   pgwrite(&board, 0x6C0F, 0x01);  // enable channel 0
 
-  bool saw_busak = false;
+  bool saw_busrq = false;
+  bool saw_claim = false;
   for (int i = 0; i < 300; ++i) {  // ~4.5 scanlines: LOAD then STOP
     board_tick(&board);
-    if (board.bus.cpu.busak) saw_busak = true;
+    if (board.bus.cpu.busrq) saw_busrq = true;
+    if (board.bus.ay_dma) saw_claim = true;
   }
 
   PsgRegs pr{};
   psg_peek(&pdev, &pr);
-  EXPECT_TRUE(saw_busak) << "the ASIC took the bus (BUSRQ → BUSAK)";
+  EXPECT_FALSE(saw_busrq) << "the DMA takes no time from the CPU: no BUSRQ";
+  EXPECT_TRUE(saw_claim) << "the LOAD claimed the AY bus";
   EXPECT_EQ(pr.reg[8], 0x0F) << "LOAD wrote 0x0F to PSG register 8";
 
   uint16_t src = 0;
@@ -196,7 +188,6 @@ TEST(AsicDma, PauseDelaysTheNextFetch) {
   board_add(&board, ram_device(&ram));
   board_add(&board, pdev);
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -248,7 +239,6 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
   board_add(&board, ram_device(&ram));
   board_add(&board, pdev);
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -280,8 +270,7 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
   EXPECT_FALSE(board.bus.cpu.irq) << "the ack cleared the interrupt source";
 }
 
-// The programmable raster interrupt fires when the frame scanline reaches
-// pri_line.
+// The programmable raster interrupt fires on scanline pri_line.
 TEST(AsicDma, PriRaisesIrqAtScanline) {
   Ram ram;
   std::memset(ram.cells, 0, sizeof(ram.cells));
@@ -294,7 +283,6 @@ TEST(AsicDma, PriRaisesIrqAtScanline) {
   board_init(&board);
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -330,7 +318,6 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
   board_init(&board);
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -352,6 +339,33 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
   EXPECT_TRUE(fired) << "PRI fires when frame_line == pri_line (5)";
 }
 
+// It fires as the line's HSYNC begins, not at the line's start: on a GX4000 an
+// ink written by a raster interrupt handler lands ~47 µs later than the line
+// start would give (test/hw/carts/raster_phase, R2 = 46).
+TEST(AsicDma, PriFiresAtTheLinesHsync) {
+  std::vector<uint8_t> amem(asic_state_size());
+  Device adev = asic_init(amem.data());
+  Hsync hs{0, 64};
+  hs.start = 46;
+  Board board;
+  board_init(&board);
+  board_add(&board, adev);
+  board_add(&board, hsync_device(&hs));
+  board_reset(&board);
+  asic_set_plugged(&adev, 1);
+  unlock(&board);
+  pgwrite(&board, 0x6800, 5);  // pri_line = 5
+  hs.t = 0;
+
+  int at = -1;
+  for (int i = 0; i < 7 * 64 && at < 0; ++i) {
+    board_tick(&board);
+    if (board.bus.cpu.irq) at = i;
+  }
+  // The generator drives HSYNC in tick 5 * 64 + 46; the ASIC sees it one later.
+  EXPECT_EQ(at, (5 * 64) + 46 + 1);
+}
+
 // pri_line = 0 disables the ASIC PRI (the Gate Array's fixed 52-line interrupt
 // owns the raster interrupt instead).
 TEST(AsicDma, PriLineZeroDefersToGateArray) {
@@ -364,7 +378,6 @@ TEST(AsicDma, PriLineZeroDefersToGateArray) {
   board_init(&board);
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -390,7 +403,6 @@ TEST(AsicDma, PriReArmsEachFrame) {
   board_init(&board);
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
-  board_add(&board, grant_device());
   board_add(&board, hsync_device(&hs));
   board_reset(&board);
   asic_set_plugged(&adev, 1);
@@ -422,7 +434,7 @@ TEST(AsicDma, PriReArmsEachFrame) {
 
 namespace {
 
-// One ASIC + PSG + flat RAM + bus grant + HSYNC rig (the tests above, packed).
+// One ASIC + PSG + flat RAM + HSYNC rig (the tests above, packed).
 struct DmaRig {
   Ram ram{};
   std::vector<uint8_t> amem = std::vector<uint8_t>(asic_state_size());
@@ -439,7 +451,6 @@ struct DmaRig {
     board_add(&board, ram_device(&ram));
     board_add(&board, pdev);
     board_add(&board, adev);
-    board_add(&board, grant_device());
     board_add(&board, hsync_device(&hs));
     board_reset(&board);
     asic_set_plugged(&adev, 1);
@@ -728,6 +739,45 @@ struct PsgRestoreGuard {
 
 }  // namespace
 
+// What a GX4000 reads back (a photo): not always what was written.
+TEST(AsicReadBack, AsAGx4000) {
+  DmaRig r;
+  const auto expect_read = [&r](uint16_t addr, int expected) {
+    SCOPED_TRACE(addr);
+    uint8_t fast = 0;
+    EXPECT_EQ(pgread(&r.board, addr), expected);
+    ASSERT_EQ(asic_fast_mem_read(&r.adev, addr, &fast), 1);
+    EXPECT_EQ(fast, expected);
+  };
+  const auto check = [&r, &expect_read](uint16_t addr,
+                                        std::initializer_list<int> written,
+                                        std::initializer_list<int> read) {
+    uint16_t a = addr;
+    for (const int v : written) pgwrite(&r.board, a++, static_cast<uint8_t>(v));
+    a = addr;
+    for (const int v : read) expect_read(a++, v);
+  };
+  check(0x6000, {0x23, 0xFD, 0x45, 0xFF, 0x00},
+        {0x23, 0x01, 0x45, 0xFF, 0x23, 0x01, 0x45, 0xFF});
+  check(0x6008, {0x67, 0x02, 0x89, 0x01},
+        {0x67, 0x02, 0x89, 0xFF, 0x67, 0x02, 0x89, 0xFF});
+  check(0x6400, {0xC3, 0xF9, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC},
+        {0xC3, 0x09, 0x12, 0x04, 0x56, 0x08, 0x9A, 0x0C});
+  check(0x6800, {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xFF},
+        {0, 0, 0, 0, 0, 0, 0, 0});
+  EXPECT_EQ(asic_page_peek(&r.adev, 0x2800), 0x12);  // debugger sees the write
+  check(0x6808, {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88},
+        {0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x00, 0x3F, 0x00});
+  // Enable channels 0 and 2. Every byte must return their status, even
+  // where the underlying page contains the DMA address or prescaler.
+  pgwrite(&r.board, 0x6C00, 0x10);
+  pgwrite(&r.board, 0x6C01, 0x82);
+  pgwrite(&r.board, 0x6C02, 0x03);
+  pgwrite(&r.board, 0x6C0F, 0x05);
+  for (uint16_t a = 0x6C00; a < 0x6C10; ++a) expect_read(a, 0x05);
+  EXPECT_EQ(asic_page_peek(&r.adev, 0x2C01), 0x82);
+}
+
 // After a DMA LOAD the AY bus's last cycle latches the CPU's register again,
 // so the CPU's selection survives sound DMA. asic_set_dma_psg_restore(0)
 // drops that cycle (the LOAD's register stays latched).
@@ -806,6 +856,43 @@ TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
   }
 }
 
+// LOOP goes back to the instruction right after REPEAT, so every pass runs the
+// whole body: REPEAT 3 / LOAD R8,15 / LOAD R8,0 / LOOP / STOP is a square wave.
+// With the target one instruction further, R8 is 15 only once.
+TEST(AsicDmaLoop, GoesBackToTheInstructionAfterRepeat) {
+  // At &FFFE the first instruction of the body wraps to address zero.
+  for (const uint16_t start : {0x8000, 0xFFFE}) {
+    SCOPED_TRACE(start);
+    DmaRig r;
+    const auto body = static_cast<uint16_t>(start + 2);
+    r.put16(start, 0x2003);
+    r.put16(body, 0x080F);
+    r.put16(body + 2, 0x0800);
+    r.put16(body + 4, 0x4001);
+    r.put16(body + 6, 0x4020);
+    r.start_ch0(start);
+
+    uint16_t target = 0;
+    int rises = 0;
+    int falls = 0;
+    uint8_t was = 0;
+    for (int i = 0; i < 40 * 64; ++i) {
+      board_tick(&r.board);
+      PsgRegs pr;
+      psg_peek(&r.pdev, &pr);
+      const uint8_t vol = pr.reg[8];
+      rises += (vol == 15 && was != 15) ? 1 : 0;
+      falls += (vol == 0 && was == 15) ? 1 : 0;
+      was = vol;
+    }
+    asic_dma_debug(&r.adev, 0, &target, nullptr, nullptr, nullptr, nullptr);
+    EXPECT_EQ(target, body);
+    EXPECT_EQ(asic_dma_active(&r.adev), 0) << "the list came to its STOP";
+    EXPECT_GT(rises, 1) << "the first LOAD of the body runs on every pass";
+    EXPECT_EQ(rises, falls);
+  }
+}
+
 // PAUSE ends on its last line: the line the countdown reaches 0 fetches the
 // next instruction. LOAD + PAUSE 37 + INT is 39 lines, the step a GX4000
 // shows (PR #170: 39, 39, 40 measured on the console; 40 before the fix).
@@ -834,6 +921,32 @@ TEST(AsicDmaPause, NextFetchLandsOnThePausesLastLine) {
   ASSERT_EQ(int_lines.size(), 4u);
   for (size_t i = 1; i < int_lines.size(); ++i)
     EXPECT_EQ(int_lines[i] - int_lines[i - 1], 39) << "step " << i;
+}
+
+// REPEAT n runs the body n times, not n + 1 (a GX4000 draws nine stripes for
+// REPEAT 9, a video); 0 and 1 both once.
+TEST(AsicDmaLoop, RepeatCountsThePasses) {
+  for (const int n : {0, 1, 2, 9}) {
+    DmaRig r;
+    r.put16(0x8000, static_cast<uint16_t>(0x2000 | n));
+    r.put16(0x8002, 0x080F);  // LOAD R8,15
+    r.put16(0x8004, 0x4010);  // INT
+    r.put16(0x8006, 0x1002);  // PAUSE 2
+    r.put16(0x8008, 0x4001);  // LOOP
+    r.put16(0x800A, 0x4020);  // STOP
+    pgwrite(&r.board, 0x6805, 0x30);
+    r.start_ch0(0x8000);
+    int passes = 0;
+    for (int i = 0; i < 64 * 100; ++i) {
+      board_tick(&r.board);
+      if (r.dma_int0()) {
+        ++passes;
+        asic_batch_int_ack(&r.adev);  // IVR bit 0 = 0: the ack clears it
+      }
+    }
+    EXPECT_EQ(passes, n == 0 ? 1 : n) << "REPEAT " << n;
+    EXPECT_EQ(asic_dma_active(&r.adev), 0);
+  }
 }
 
 // A v2 or v3 save blob predates the newer state: those fields take their

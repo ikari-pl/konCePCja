@@ -11,6 +11,7 @@
 #include <memory>
 #include <vector>
 
+#include "hw/asic.h"
 #include "hw/board.h"
 #include "hw/gate_array.h"
 #include "hw/z80.h"
@@ -95,6 +96,26 @@ void expect_regs_eq(const CrtcRegs& a, const CrtcRegs& b, int at) {
 }
 
 }  // namespace
+
+// A mid-row R9 write can leave the raster counter above its new limit.
+// Until it wraps at 32 the classic bus still carries all five RA bits.
+TEST(Crtc, LoweringR9DoesNotWrapTheFetchAtTheNewLimit) {
+  CrtcRig cycle{}, batch{};
+  for (CrtcRig* rig : {&cycle, &batch}) {
+    make_crtc(*rig);
+    for (int i = 0; i < 5 * 64; ++i) crtc_char_tick(*rig);
+    crtc_poke_reg(&rig->dev, 9, 1);
+  }
+  CrtcCharView views[64]{};
+  crtc_advance_view(&batch.dev, 64, views);
+  for (const CrtcCharView& view : views) {
+    const auto r = crtc_char_tick(cycle);
+    ASSERT_GE(r.ra, 5);
+    EXPECT_EQ(cycle.board.bus.vid.ra, r.ra);
+    EXPECT_EQ(view.ra, r.ra);
+    EXPECT_EQ(view.ma, r.ma);
+  }
+}
 
 TEST(Crtc, StandardScreenTiming) {
   CrtcRig rig;
@@ -299,6 +320,44 @@ TEST(Crtc, IrqHorizonNeverSkipsAnIntPathEvent) {
   EXPECT_EQ(polls, events);  // every event char was a scheduler stop
 }
 
+// The HSYNC rise of the Plus raster interrupt's line, where it fires, is a
+// stop point too; the rise of any other line is not.
+TEST(Crtc, IrqHorizonStopsAtTheHsyncRiseForThePlusRasterInterrupt) {
+  CrtcRig rig;
+  make_crtc(rig);
+  std::vector<uint8_t> amem(asic_state_size());
+  Device asic = asic_init(amem.data());
+  asic_set_plugged(&asic, 1);
+  crtc_attach_asic(&rig.dev, &asic);
+
+  // To the start of frame scanline 1 (pri_line 0 is "off").
+  CrtcCharView line0[64];
+  crtc_advance_view(&rig.dev, 64, line0);
+  CrtcRegs cr{};
+  crtc_peek(&rig.dev, &cr);
+  ASSERT_EQ(cr.hcc, 0);
+  ASSERT_EQ(cr.scanline, 1);
+  const uint32_t without = crtc_irq_horizon_chars(&rig.dev);
+  EXPECT_EQ(without, 47u + 14u) << "the HSYNC fall (R2 = 46, width 14)";
+
+  const uint8_t knock[17] = {0xFF, 0x00, 0xFF, 0x77, 0xB3, 0x51,
+                             0xA8, 0xD4, 0x62, 0x39, 0x9C, 0x46,
+                             0x2B, 0x15, 0x8A, 0xCD, 0xEE};
+  for (uint8_t const k : knock) asic_fast_io_write(&asic, 0xBC00, k, -1);
+  asic_fast_io_write(&asic, 0x7F00, 0xB8, -1);  // the register page in
+  ASSERT_EQ(asic_fast_mem_write(&asic, 0x6800, 100, -1), 1);
+  EXPECT_EQ(crtc_irq_horizon_chars(&rig.dev), without)
+      << "another line's rise is no stop";
+  ASSERT_EQ(asic_fast_mem_write(&asic, 0x6800, 1, -1), 1);
+  EXPECT_EQ(crtc_irq_horizon_chars(&rig.dev), 47u);
+
+  CrtcCharView views[47];
+  crtc_advance_view(&rig.dev, 47, views);
+  EXPECT_EQ(views[45].edges, 0);
+  EXPECT_NE(views[46].edges & (1u << CRTC_EDGE_HSYNC_RISE), 0);
+  EXPECT_EQ(views[46].frame_line, 1);
+}
+
 // F8 R14 differential oracle: crtc_advance_view's closed-form span fill must
 // be char-for-char identical to the per-cycle tick — same levels, same fetch
 // address, same raster line, same frame scanline, and edges exactly where the
@@ -378,6 +437,145 @@ TEST(Crtc, AdvanceViewMatchesPerCycleTickCharForChar) {
             << "type " << int(prog.type) << " char " << at;
         prev_hs = ref.hsync;
         prev_vs = ref.vsync;
+      }
+      done += n;
+    }
+  }
+}
+
+// The Plus split. An ASIC on a board of its own, so that a register write costs
+// the CRTC no character.
+struct AsicRig {
+  std::vector<uint8_t> mem = std::vector<uint8_t>(asic_state_size());
+  Board board;
+  Device dev;
+};
+
+void asic_bus(AsicRig& rig, bool io, uint16_t addr, uint8_t val) {
+  rig.board.bus = bus_resting();
+  rig.board.bus.cpu.iorq = io;
+  rig.board.bus.cpu.mreq = !io;
+  rig.board.bus.cpu.wr = true;
+  rig.board.bus.cpu.addr = addr;
+  rig.board.bus.cpu.data = val;
+  board_tick(&rig.board);
+  rig.board.bus = bus_resting();
+  board_tick(&rig.board);
+}
+
+void make_asic(AsicRig& rig) {
+  rig.dev = asic_init(rig.mem.data());
+  board_init(&rig.board);
+  board_add(&rig.board, rig.dev);
+  board_reset(&rig.board);
+  asic_set_plugged(&rig.dev, 1);
+  const uint8_t knock[17] = {0xFF, 0x00, 0xFF, 0x77, 0xB3, 0x51,
+                             0xA8, 0xD4, 0x62, 0x39, 0x9C, 0x46,
+                             0x2B, 0x15, 0x8A, 0xCD, 0x01};
+  for (uint8_t b : knock) asic_bus(rig, true, 0xBC00, b);
+  asic_bus(rig, true, 0x7F00, 0xB8);  // RMR2: the register page in
+  asic_bus(rig, false, 0x6802, 0x20);
+  asic_bus(rig, false, 0x6803, 0x00);
+}
+
+// Saving after display end must keep the captured address, even if the
+// program has already written a different one for the following split.
+TEST(Crtc, PlusSplitKeepsTheCapturedAddressOnRestore) {
+  CrtcRig crtc;
+  AsicRig asic;
+  make_crtc(crtc);
+  make_asic(asic);
+  crtc_attach_asic(&crtc.dev, &asic.dev);
+  asic_bus(asic, false, 0x6801, 1);
+  for (int i = 0; i < 64 + 40; ++i) crtc_char_tick(crtc);
+  asic_bus(asic, false, 0x6802, 0x10);
+  std::vector<uint8_t> blob(crtc.dev.state_size(crtc.dev.self));
+  crtc.dev.save(crtc.dev.self, blob.data());
+  board_reset(&crtc.board);
+  crtc.dev.load(crtc.dev.self, blob.data());
+  for (int i = 0; i < 24; ++i) crtc_char_tick(crtc);
+  CrtcRegs r = crtc_char_tick(crtc);
+  EXPECT_EQ(r.scanline, 2);
+  EXPECT_EQ(r.ma, 0x2000);
+}
+
+// A GX4000 decides about the split as the display ends (HCC == R1), for the
+// line and the address alike; R2 does not matter. (Photos of 31 bands, each
+// with the write one character further right: 4 take it with R1 = 40, 8 with
+// 44, 4 with R1 = 40 and R2 = 48.)
+TEST(Crtc, PlusSplitIsDecidedAtTheDisplaysEnd) {
+  enum { kLine, kAddr, kOff };  // SPLT last, SSA last, a ready SPLT taken away
+  const uint8_t geometries[][2] = {{40, 46}, {44, 46}, {40, 48}, {32, 46}};
+  for (const auto& geo : geometries) {
+    for (int what : {kLine, kAddr, kOff}) {
+      for (int at = 30; at < 64; ++at) {
+        CrtcRig crtc;
+        AsicRig asic;
+        make_crtc(crtc);
+        make_asic(asic);
+        crtc_attach_asic(&crtc.dev, &asic.dev);
+        crtc_poke_reg(&crtc.dev, 1, geo[0]);
+        crtc_poke_reg(&crtc.dev, 2, geo[1]);
+        if (what == kAddr) asic_bus(asic, false, 0x6802, 0x10);
+        if (what != kLine) asic_bus(asic, false, 0x6801, 20);
+        CrtcRegs r{};
+        while (crtc_char_tick(crtc).scanline < 300) {
+        }  // the next frame begins at R12/R13
+        do {  // up to line 20, the character `at` still to come
+          r = crtc_char_tick(crtc);
+        } while (r.scanline != 20 || r.hcc != at);
+        if (what == kLine) asic_bus(asic, false, 0x6801, 20);
+        if (what == kAddr) asic_bus(asic, false, 0x6802, 0x20);
+        if (what == kOff) asic_bus(asic, false, 0x6801, 0);
+        do {
+          r = crtc_char_tick(crtc);
+        } while (r.scanline != 21 || r.hcc != 10);
+        const bool in_time = at < geo[0];
+        const int base = r.ma & 0x3000;
+        const int want = what == kLine   ? (in_time ? 0x2000 : 0x3000)
+                         : what == kAddr ? (in_time ? 0x2000 : 0x1000)
+                                         : (in_time ? 0x3000 : 0x2000);
+        ASSERT_EQ(base, want) << "R1 " << int(geo[0]) << " R2 " << int(geo[1])
+                              << " write " << what << " before char " << at;
+      }
+    }
+  }
+}
+
+// The Fast tier's spans stop for that decision: the same as per cycle, with the
+// split moved on while the frame runs.
+TEST(Crtc, AdvanceViewMatchesPerCycleTickWithPlusSplits) {
+  const uint8_t r1s[] = {40, 0, 46, 50, 63, 64};  // before, at, after the HSYNC
+  for (uint8_t r1 : r1s) {
+    CrtcRig a;
+    CrtcRig b;
+    AsicRig asic;
+    make_crtc(a);
+    make_crtc(b);
+    make_asic(asic);
+    for (auto* rig : {&a, &b}) {
+      crtc_attach_asic(&rig->dev, &asic.dev);
+      crtc_poke_reg(&rig->dev, 1, r1);
+    }
+    const uint32_t kChunks[] = {1, 3, 17, 64, 313, 40, 5};
+    std::vector<CrtcCharView> views(400);
+    uint32_t done = 0;
+    for (uint32_t i = 0; done < 45000; ++i) {
+      const uint32_t n = kChunks[i % (sizeof(kChunks) / sizeof(kChunks[0]))];
+      if (i % 3 == 0) {  // a line or two ahead of the beam
+        CrtcRegs now{};
+        crtc_peek(&b.dev, &now);
+        asic_bus(asic, false, 0x6801,
+                 static_cast<uint8_t>(now.scanline + i % 2));
+        asic_bus(asic, false, 0x6803, static_cast<uint8_t>(i));
+      }
+      crtc_advance_view(&a.dev, n, views.data());
+      for (uint32_t k = 0; k < n; ++k) {
+        const CrtcRegs ref = crtc_char_tick(b);
+        ASSERT_EQ(views[k].ma, ref.ma)
+            << "R1 " << int(r1) << " at " << done + k;
+        ASSERT_EQ(views[k].frame_line, ref.scanline)
+            << "R1 " << int(r1) << " at " << done + k;
       }
       done += n;
     }

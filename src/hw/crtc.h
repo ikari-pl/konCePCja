@@ -110,10 +110,10 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out);
 
 /* IRQ horizon (Fast scheduler): the number of characters h >= 1 such that
  * advancing h-1 chars from the CURRENT state produces no INT-path event — no
- * HSYNC fall (the GA's 52-line counter step) and no scanline end (frame_line
- * advance: the ASIC PRI edge-detect reference, and the char VSYNC rises on).
- * Char h-1 (the h-th) is the next candidate event char, inclusive. Any CRTC
- * register write invalidates a previously returned horizon (R0/R2/R7 moves
+ * HSYNC fall (the GA's 52-line counter step), no scanline end (the char VSYNC
+ * rises on) and no HSYNC rise on the line the ASIC's PRI is set to (it fires
+ * there). Char h-1 (the h-th) is the next candidate event char, inclusive. Any
+ * CRTC register write invalidates a previously returned horizon (R0/R2/R7 moves
  * the geometry) — recompute after every applied I/O event. */
 uint32_t crtc_irq_horizon_chars(const Device* dev);
 

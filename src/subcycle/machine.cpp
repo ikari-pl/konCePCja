@@ -5,6 +5,7 @@
 #include "machine.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -247,8 +248,28 @@ namespace {
 
 constexpr uint8_t kDevBlobMagic[4] = {'K', 'B', 'R', 'D'};
 // 2: + the host byte-order byte. 3: records only for the devices saved, and
-// the plotter's record holds only the segments drawn.
-constexpr uint16_t kDevBlobVersion = 3;
+// the plotter's record holds only the segments drawn. 4: the DMA read port
+// and AY handover. The byte before the port used to be trailing padding.
+constexpr uint16_t kDevBlobVersion = 4;
+constexpr size_t kV3BusSize = offsetof(Bus, dma);
+
+void restore_v3_bus(Bus& bus) {
+  bus.ay_dma = false;
+  if (!bus.cpu.busak) return;
+  // The old sequencer used the CPU bus for both address and response
+  // cycles. A pending fetch needs the address, a ready byte needs data.
+  if (bus.cpu.mreq && bus.cpu.rd) {
+    bus.dma.addr = bus.cpu.addr;
+    bus.dma.fetch = true;
+    bus.dma.data = bus.cpu.data;
+    bus.cpu.mreq = bus.cpu.rd = false;
+  }
+  // With the CPU parked the PPI was silent. Give any in-flight AY
+  // command to the ASIC and let the next tick settle ownership.
+  bus.ay_dma = true;
+  bus.dma.ay_drive = bus.ay.bdir;
+  bus.cpu.busrq = bus.cpu.busak = false;
+}
 
 uint8_t host_byte_order() {
   const uint16_t probe = 1;
@@ -326,9 +347,10 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
   if (size < sizeof(kDevBlobMagic) + 5 ||
       std::memcmp(p, kDevBlobMagic, sizeof(kDevBlobMagic)) != 0)
     return refuse("not a device-state blob");
-  if (get_le(p + 4, 2) != kDevBlobVersion)
-    return refuse("device-state format version " +
-                  std::to_string(get_le(p + 4, 2)));
+  const uint64_t version = get_le(p + 4, 2);
+  if (version != 3 && version != kDevBlobVersion)
+    return refuse("device-state format version " + std::to_string(version));
+  const size_t bus_size = version == 3 ? kV3BusSize : sizeof(Bus);
   const uint64_t records = get_le(p + 6, 2);
   if (records > static_cast<uint64_t>(board_.count))
     return refuse("holds " + std::to_string(records) +
@@ -373,15 +395,17 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
     at += static_cast<size_t>(n);
     ++next;
   }
-  if (size - at != sizeof(Bus) + 8) return refuse("bad bus/clock tail");
+  if (size - at != bus_size + 8) return refuse("bad bus/clock tail");
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
     const size_t from = state_at[static_cast<size_t>(i)];
     if (from != 0) dev.load(dev.self, p + from);
   }
-  std::memcpy(&board_.bus, p + at, sizeof(Bus));
+  board_.bus = bus_resting();
+  std::memcpy(&board_.bus, p + at, bus_size);
   hw_load::norm_bus(board_.bus);  // file bytes: every line 0/1
-  board_.master_cycles = get_le(p + at + sizeof(Bus), 8);
+  if (version == 3) restore_v3_bus(board_.bus);
+  board_.master_cycles = get_le(p + at + bus_size, 8);
   return true;
 }
 
@@ -416,17 +440,6 @@ void Machine::key(uint8_t code, bool down) {
 
 int Machine::drain_fdc_events(FdcEvent* out, int max) {
   return fdc_drain_events(&fdev_, out, max);
-}
-
-int16_t Machine::emit_sample(long acc, double& dc_x, double& dc_y) const {
-  // Average the accumulated 1 MHz inputs, DC-block (the AY level is unipolar),
-  // scale, clamp.
-  const double raw =
-      static_cast<double>((au_n_ ? acc / au_n_ : 0) * kAudioGain);
-  dc_y = (raw - dc_x) + (0.9975 * dc_y);
-  dc_x = raw;
-  return static_cast<int16_t>(
-      std::clamp<long>(static_cast<long>(dc_y), -32768, 32767));
 }
 
 // Live cassette wires for the host-side scope + drive-sound overlay
@@ -481,19 +494,20 @@ void Machine::service_taps(const Bus& committed) {
     }
 }
 
-// One PSG output sample: accumulate the channels, mix the analog-domain DACs
-// (Digiblaster/AmDrum) into the left, and at the host rate emit one stereo pair
-// with the drive-sound overlay panned right.
+// One 1 MHz step of sound: the channels through the chip's volume curve, the
+// analog-domain DACs (Digiblaster/AmDrum) into the left, one stereo pair each
+// time the host rate comes round.
 void Machine::accumulate_audio() { accumulate_audio_bulk(1); }
 
-// k steps' worth of level-stable accumulation — the k=1 case IS the original
-// per-step accumulate (integer sums of a constant commute), and every
-// host-rate boundary inside the window emits at its exact step.
+// k steps at one level. The output only hears changes, each at its own step
+// (PsgOutput), so cutting a stretch differently gives the same samples, and
+// every host-rate boundary inside the window emits at its exact step.
 void Machine::accumulate_audio_bulk(uint32_t k) {
   uint8_t lv[3];
   psg_levels(&sdev_, lv);
-  long addL = lv[0] + lv[1];        // channel A + B -> left
-  long const addR = lv[2] + lv[1];  // channel C + B -> right
+  const long mid = kPsgDac[lv[1]];
+  long left = kPsgDac[lv[0]] + mid;         // channel A + B -> left
+  const long right = kPsgDac[lv[2]] + mid;  // channel C + B -> right
   // Analog-domain DACs (printer-device.md §3, amdrum-device.md §2): a DAC
   // swings like one PSG channel, mixed LEFT per the golden master. Their
   // latches are constant across a bulk window: any write drains audio first
@@ -501,15 +515,17 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
   if (digiblaster_) {
     PrinterRegs pr;
     printer_peek(&prtdev_, &pr);
-    addL += (static_cast<int>(pr.latch) - 128) * 31 / 128;
+    left += (static_cast<long>(pr.latch) - 128) * kPsgFullScale / 128;
   }
   // amdrum_on_ is refreshed each frame (plug state changes only between frames
   // via the host) — skips a 1 MHz-rate peek on the common unplugged machine.
   if (amdrum_on_) {
     AmdrumRegs ar;
     amdrum_peek(&addev_, &ar);
-    addL += (static_cast<int>(ar.dac) - 128) * 31 / 128;
+    left += (static_cast<long>(ar.dac) - 128) * kPsgFullScale / 128;
   }
+  au_left_.set_level(left, au_phase_, kPsgHz);
+  au_right_.set_level(right, au_phase_, kPsgHz);
   while (k > 0) {
     // Steps until au_phase_ crosses the host-rate boundary (≥ 1 by the
     // au_phase_ < kPsgHz loop invariant).
@@ -517,15 +533,10 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
     const uint32_t c = k < static_cast<uint32_t>(to_boundary)
                            ? k
                            : static_cast<uint32_t>(to_boundary);
-    au_accL_ += addL * c;
-    au_accR_ += addR * c;
-    au_n_ += static_cast<int>(c);
     au_phase_ += kAudioHz * static_cast<long>(c);
     k -= c;
     if (au_phase_ < kPsgHz) continue;  // not yet a host-rate sample boundary
     au_phase_ -= kPsgHz;
-    int32_t const left = emit_sample(au_accL_, dcL_x_, dcL_y_);
-    int32_t const right = emit_sample(au_accR_, dcR_x_, dcR_y_);
     if (overlay_ != nullptr) {
       // Forward the FDC's mechanical events to the host drive-sound layer. The
       // cosmetic audio itself is NOT summed here — it renders on its own SDL
@@ -536,10 +547,8 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
       while ((n = fdc_drain_events(&fdev_, ev, 16)) > 0)
         overlay_->events(ev, n);
     }
-    audio_.push_back(static_cast<int16_t>(std::clamp(left, -32768, 32767)));
-    audio_.push_back(static_cast<int16_t>(std::clamp(right, -32768, 32767)));
-    au_accL_ = au_accR_ = 0;
-    au_n_ = 0;
+    audio_.push_back(au_left_.take(kAudioGain));
+    audio_.push_back(au_right_.take(kAudioGain));
   }
 }
 
@@ -647,8 +656,8 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   const bool strobe = cur.cpu.mreq || cur.cpu.iorq;
 
   // --- change detection, only where change is possible: CPU lines move on the
-  //     cycle after the Z80 ran (or any cycle on a Plus — the ASIC is a second
-  //     bus master); tape.motor after a PPI run; AY lines after a PPI/PSG/ASIC
+  //     cycle after the Z80 ran, tape.motor after a PPI run, AY lines after
+  //     a PPI/PSG/ASIC
   //     run. Elsewhere the shadow still equals the line and the compare (and
   //     its shadow update) is skipped whole. ---
   bool tuple_changed = false;
@@ -673,10 +682,10 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
     wk_motor_ = cur.tape.motor;
   }
 
-  // PSG inputs: wake on ANY movement of its AY-bus lines, compared directly —
-  // the bus has TWO masters (the PPI, and on a Plus the ASIC's DMA sound
-  // sequencer in its BUSAK slot), so a PPI-chain heuristic would sleep through
-  // DMA PSG writes.
+  // Both the lead cycle of the AY claim and the last driven cycle must
+  // wake the PPI and PSG. The PPI resumes driving on the latter, while
+  // the PSG consumes the ASIC's final command on the committed bus.
+  const bool ay_dma = cur.ay_dma || cur.dma.ay_drive;
   bool ay_edge = false;
   if (wk_ppi_ran_ || wk_psg_ran_ || wk_asic_on_) {
     const uint16_t ay_in =
@@ -699,16 +708,13 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // itself would feed the predicate back into itself and hold the device
   // awake forever (found by profile: PPI+PSG were ~11% of the frame).
   const bool ppi_cause =
-      io || busak_edge ||
+      io || busak_edge || ay_dma ||
       (cur.cpu.iorq && cur.cpu.rd && (wk_crtc_woke_ || wk_tape_woke_));
   bool w_ppi = ppi_cause || wk_ppi_woke_;
   // `|| w_ppi` keeps the shared ay.da single-held (the da hold below assumes
   // PSG awake ⊇ PPI awake); a PPI publish that moved the lines re-arms the
-  // PSG through ay_edge the cycle after. The held-WRITE term is the ONE
-  // idempotency exception in the contracts: ay_bus re-applies the register
-  // write every cycle the (bdir, /bc1) state is held, and a reg-13 write
-  // RESTARTS THE ENVELOPE each time — the faithful run pins the envelope for
-  // the whole strobe, so the PSG must stay awake through it.
+  // PSG through ay_edge the cycle after. On a held WRITE the PSG keeps
+  // its CPU edge history through a DMA slot.
   const bool psg_cause =
       kClk0 || w_ppi || ay_edge || (cur.ay.bdir && !cur.ay.bc1);
   bool w_psg = psg_cause || wk_psg_woke_;
@@ -718,7 +724,8 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // memory awake for every cycle of a write strobe, so the armed commit lands
   // under the same per-cycle /RAMDIS the faithful run sees (the ASIC's
   // register-page overlay varies it on a Plus).
-  bool w_mem = kFetch || (tuple_changed && strobe) || wk_mem_woke_;
+  bool w_mem =
+      kFetch || cur.dma.fetch || (tuple_changed && strobe) || wk_mem_woke_;
   bool w_vid = kVid || wk_crtc_woke_;
   bool w_tape = wk_tape_live_ || motor_edge;
   bool w_prt = cur.cpu.iorq && cur.cpu.wr;
@@ -1117,25 +1124,18 @@ void Machine::fs_advance_chars(uint64_t target) {
     fs_pend_cap_ = cap;
   }
   CrtcCharView* views = fs_pend_buf_.get() + fs_pend_tail_;
-  uint32_t last_line = 0xFFFFFFFF;  // 16-bit frame_line: the first view always
-                                    // relays (asic_batch_frame_line dedupes)
   // Per-view work shared between the bulk (closed-form) and light-gun
   // (char-by-char) paths.  Kept as a local lambda so both arms stay in sync.
-  auto apply_view = [this, &last_line](CrtcCharView& view) {
+  auto const apply_view = [this](CrtcCharView& view) {
     if (view.edges & (1u << CRTC_EDGE_VSYNC_RISE)) {
       ga_batch_vsync_rise(&gdev_);
       if (++fs_frames_seen_ >= fs_target_) fs_cut_ = true;
     }
-    if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) ga_batch_hsync_rise(&gdev_);
-    if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(&gdev_);
-    if (fs_asic_on_ && view.frame_line != last_line) {
-      // The PRI counts the same frame-line reference. It moves once per
-      // scanline, and the ASIC edge-detects on pri_prev_line anyway (a repeat
-      // call is a contract no-op) — relaying changes only drops ~64 Device
-      // hops per line from the Plus hot path.
-      asic_batch_frame_line(&adev_, view.frame_line);
-      last_line = view.frame_line;
+    if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
+      ga_batch_hsync_rise(&gdev_);
+      if (fs_asic_on_) asic_batch_hsync_rise(&adev_, view.frame_line);
     }
+    if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(&gdev_);
     view.mode = ga_current_mode(&gdev_);  // the latch as of THIS char —
                                           // stamped in edge order
     fs_vpages_ |= static_cast<uint8_t>(1u << ((view.ma >> 12) & 3));
@@ -1416,6 +1416,15 @@ uint8_t Machine::fsb_mem_read(void* ctx, uint16_t addr, uint64_t /*unused*/) {
   return mem_fast_read(&m->mdev_, addr);
 }
 
+int Machine::fsb_defer_write(void* ctx, uint16_t addr, uint8_t val) {
+  Machine* m = static_cast<Machine*>(ctx);
+  if (!asic_dma_enable_write(&m->adev_, addr, val)) return 0;
+  // Finish the entire write on the board, including its position against
+  // HSYNC. A second write in this instruction may follow on the next line.
+  m->fs_bail_ = true;
+  return 1;
+}
+
 void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
                             uint64_t now) {
   Machine* m = static_cast<Machine*>(ctx);
@@ -1454,10 +1463,6 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
   // DMA interrupt (IVR bit 0 = 1), IVR/PRI change its sources. Re-poll at
   // the next boundary, or the CPU takes the cleared interrupt from the cache.
   m->fs_irq_tmax_ = 0;
-  // A page write can enable a DMA channel; the sequencer steals bus
-  // masters the batch driver cannot model — leave the frame's remainder
-  // to the per-cycle loop (F7 scope note in asic.h).
-  if (asic_dma_active(&m->adev_) != 0) m->fs_bail_ = true;
   // The RAM underneath is vetoed.
 }
 
@@ -1486,7 +1491,8 @@ uint8_t Machine::fsb_int_ack(void* ctx, uint64_t now) {
 bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   // ENTRY CONTRACT (checked by the caller): the Z80 sits at a clean boundary
   // (z80_batch_ready) with the committed bus at clk.phase == 0, every device
-  // per-cycle-synced. The grid invariant then puts tstates ≡ 0 mod 4.
+  // per-cycle-synced. Anchor the CPU grid here, even after a bus grant
+  // has paused the executed T-state count for part of a microsecond.
   fs_t0_ = z80_batch_tstates(&zdev_);
   fs_chars_ = fs_cells_ = 0;
   fs_audio_steps_ = fs_audio_accs_ = 0;
@@ -1515,12 +1521,16 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
                        &Machine::fsb_mem_write,
                        &Machine::fsb_io_read,
                        &Machine::fsb_io_write,
-                       &Machine::fsb_int_ack};
+                       &Machine::fsb_int_ack,
+                       fs_t0_,
+                       fs_asic_on_ ? &Machine::fsb_defer_write : nullptr};
 
+  int exit_irq = -1;  // sample retained if a frame ends during the poll below
   const long bound = kMasterPerFrame;  // instruction-count safety bound
   for (long guard = 0; guard < bound && !fs_cut_ && !fs_bail_; ++guard) {
     const uint64_t rel = z80_batch_tstates(&zdev_) - fs_t0_;
-    if (z80_batch_halted(&zdev_) != 0) {
+    const bool halted = z80_batch_halted(&zdev_) != 0;
+    if (halted) {
       fs_irq_tmax_ = 0;  // this path polls fs_irq() directly per hop — force
                          // the fall-through boundary to re-poll too
       fs_advance_chars(fs_visible(rel));
@@ -1540,9 +1550,23 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
       // irq visible and serviceable: fall through — the wake consumes no time.
     }
     const uint64_t b_al = (rel + 3) & ~3ULL;
+    // INT is sampled in an instruction's last T-state. Only for one that ends
+    // 1 T-state past the grid (EX (SP),HL) is that a char earlier than b_al's
+    // poll: take its answer before the chars advance.
+    const bool early = !halted && (rel & 3) == 1;
+    if (early && rel - 1 > fs_irq_tmax_) {
+      fs_advance_chars(fs_visible(rel - 1));
+      if (fs_cut_) break;
+      fs_irq_cache_ = fs_irq() ? 1 : 0;
+      fs_irq_tmax_ = 4 * (fs_chars_ + crtc_irq_horizon_chars(&cdev_) - 1);
+    }
+    const int irq_early = fs_irq_cache_;
     if (b_al > fs_irq_tmax_) {
       fs_advance_chars(fs_visible(b_al));
-      if (fs_cut_) break;  // per-cycle stops before this instruction could run
+      if (fs_cut_) {
+        if (early) exit_irq = irq_early;
+        break;  // per-cycle stops before this instruction could run
+      }
       fs_irq_cache_ = fs_irq() ? 1 : 0;
       // Boundaries whose visible-char count stays below the next INT-path
       // event char reuse this poll: fs_visible(t) <= C+h-1  ⟺  t <= 4(C+h-1).
@@ -1551,7 +1575,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
       // lands past tmax and re-polls — the cache is never consulted stale.
       fs_irq_tmax_ = 4 * (fs_chars_ + crtc_irq_horizon_chars(&cdev_) - 1);
     }
-    const int irq_now = fs_irq_cache_;
+    const int irq_now = early ? irq_early : fs_irq_cache_;
     if (tap_count_ != 0 && z80_batch_will_accept(&zdev_, irq_now) == 0) {
       // Firmware-vector taps (console TXT/BDOS): per-cycle the probe latches
       // the M1 fetch at the tap address — here the boundary IS that fetch
@@ -1578,11 +1602,21 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
     z80_batch_step(&zdev_, &bio, irq_now, 0xFF, /*grid=*/1);
   }
 
-  // EXIT: materialize a per-cycle-resumable machine at the CPU's boundary.
+  // A deferred DMA enable resumes just before T1 on a character boundary.
+  // Ending after the write would paint a partial cell here, then paint it
+  // again when the per-cycle video device sees phase 15.
+  const bool deferred = z80_batch_ready(&zdev_) == 0;
   const uint64_t relB = z80_batch_tstates(&zdev_) - fs_t0_;
+  // Only a boundary one T past the grid sees an extra character
+  // between the final clock's sample and the handover.
+  if (exit_irq < 0 && (relB & 3) == 1) {
+    fs_advance_chars(fs_visible(relB - 1));
+    exit_irq = fs_irq() ? 1 : 0;
+  }
   if (relB == 0) return false;  // nothing ran — caller keeps the frame
-  const uint64_t m_next = (4 * (relB - 1)) + 2;  // next per-cycle master
+  const uint64_t m_next = deferred ? 4 * relB : (4 * (relB - 1)) + 2;
   fs_advance_chars(fs_visible(relB));  // == chars a per-cycle run reaches
+  if (exit_irq < 0) exit_irq = fs_irq() ? 1 : 0;
   fs_render_below(fs_chars_);  // CPU-ahead cells sit inside VSYNC: no pixels
   // Audio: all sound steps a per-cycle run reaches (== the char count), then
   // the final trailing accumulate ONLY if its master (rel 16k+15) has passed
@@ -1599,7 +1633,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   board_.master_cycles += m_next;
 
   // Synthesize the committed bus of master m_next-1: the GA's clock fabric
-  // (phase = m_next mod 16 — always ≡ 2 mod 4, so never a fetch-data commit),
+  // (phase 0 on a deferred write, otherwise ≡ 2 mod 4),
   // the CRTC's driven levels, the PPI's published lines, the deck's rdata,
   // the GA's INT. The CPU is idle at a boundary: rest lines, hold released.
   Bus bus = bus_resting();
@@ -1607,6 +1641,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   crtc_peek(&cdev_, &cr);
   ga_clock_out(static_cast<uint8_t>(m_next & 0x0F), cr.ma, cr.ra, &bus);
   bus.vid.hsync = cr.hsync != 0;
+  bus.vid.hsw = cr.hsw;
   bus.vid.vsync = cr.vsync != 0;
   bus.vid.dispen = cr.dispen != 0;
   bus.vid.ma = cr.ma;
@@ -1629,7 +1664,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   }
   if (fs_irq()) bus.cpu.irq = true;
   board_.bus = bus;
-  z80_batch_release_bus(&zdev_);
+  z80_batch_release_bus(&zdev_, exit_irq);
   ga_batch_set_sync(&gdev_, cr.hsync, cr.vsync);
   video_batch_set_sync(&vdev_, cr.hsync, cr.vsync);
   if (fs_asic_on_) asic_batch_set_sync(&adev_, cr.hsync, cr.scanline);

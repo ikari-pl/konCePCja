@@ -22,8 +22,10 @@
 #include <vector>
 
 #include "hw/board.h"
+#include "hw/crtc.h"
 #include "hw/gate_array.h"
 #include "hw/z80.h"
+#include "subcycle/machine.h"
 
 namespace {
 
@@ -276,6 +278,143 @@ TEST(Z80BatchInt, EiDelayShadowsOneInstruction) {
   run_dual(c);
 }
 
+// The acknowledge is an IORQ cycle with Tw of its own, not a memory cycle held
+// to the µs grid: after an instruction that ends 1 or 2 T-states past the grid
+// it starts there, and the interrupt is served 1 µs sooner (a GX4000; the
+// instruction alone is not shorter). After one that ends 3 T-states past it,
+// or on it, nothing is gained.
+TEST(Z80BatchInt, AcceptAfterInternalTStates) {
+  struct Op {
+    const char* name;
+    std::vector<uint8_t> code;
+    int us;  // of the instruction before an interrupt
+  };
+  // EI; op; then the acceptance and the HALT at 0x38.
+  const auto total = [](const Op& op) {
+    IntCase c;
+    c.name = op.name;
+    c.prog = {0xFB};
+    c.prog.insert(c.prog.end(), op.code.begin(), op.code.end());
+    c.prog.push_back(0x76);
+    c.init = base_init();
+    c.init.im = 1;
+    c.irq = true;
+    run_dual(c);
+    Z80Regs r{};
+    auto ram = std::make_unique<Ram>();
+    return run_batch(c, &r, ram.get());
+  };
+  const int64_t nop = total({"NOP", {0x00}, 1});
+  for (const Op& op : {Op{"EX (SP),HL", {0xE3}, 5}, Op{"INC HL", {0x23}, 1},
+                       Op{"LD SP,HL", {0xF9}, 1}, Op{"ADD HL,DE", {0x19}, 3},
+                       Op{"PUSH HL", {0xE5}, 4}, Op{"INC (HL)", {0x34}, 3}})
+    EXPECT_EQ(total(op) - nop, 4 * (op.us - 1)) << op.name;
+}
+
+// Change INT exactly between an instruction's last T-state and the next
+// M1. Check both edges on a grid boundary (NOP) and off it (INC HL).
+// The Fast entry poll and a save/load must preserve the sampled level too.
+TEST(Z80BatchInt, LastClockDecidesEvenIfIntChangesBeforeM1) {
+  for (bool aligned : {false, true}) {
+    for (bool pulse : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "aligned " << aligned << " pulse " << pulse);
+      std::vector<uint8_t> mem(z80_state_size());
+      Device cpu = z80_init(mem.data());
+      Z80Regs regs{};
+      regs.iff1 = 1;
+      regs.im = 1;
+      regs.sp = kStack;
+      z80_poke(&cpu, &regs);
+      Bus in = bus_resting();
+      in.clk.cpu = true;
+      in.cpu.data = aligned ? 0x00 : 0x23;  // NOP or INC HL
+      const int end = aligned ? 4 : 6;
+      for (int t = 0; t < end; ++t) {
+        in.clk.phase = static_cast<uint8_t>(4 * (t & 3));
+        in.cpu.irq = pulse && t == end - 1;
+        Bus out = bus_resting();
+        cpu.tick(cpu.self, &in, &out);
+      }
+      ASSERT_TRUE(z80_batch_ready(&cpu));
+      std::vector<uint8_t> saved(cpu.state_size(cpu.self));
+      cpu.save(cpu.self, saved.data());
+      cpu.reset(cpu.self);
+      cpu.load(cpu.self, saved.data());
+      EXPECT_EQ(z80_batch_will_accept(&cpu, !pulse), pulse);
+      in.cpu.irq = !pulse;
+      for (int t = end; t <= (pulse ? end : ((end + 3) & ~3)); ++t) {
+        in.clk.phase = static_cast<uint8_t>(4 * (t & 3));
+        Bus out = bus_resting();
+        cpu.tick(cpu.self, &in, &out);
+      }
+      z80_peek(&cpu, &regs);
+      EXPECT_EQ(regs.iff1, pulse ? 0 : 1);
+      EXPECT_EQ(regs.pc, pulse ? 1 : 2);
+
+      // Switch to the instruction engine at the same boundary. Its
+      // firmware hook poll and the executed instruction must agree.
+      cpu.load(cpu.self, saved.data());
+      auto ram = std::make_unique<Ram>();
+      const Z80BatchIO io{ram.get(), bmem_read, bmem_write, bio_read,
+                          bio_write};
+      ASSERT_GT(z80_batch_step(&cpu, &io, !pulse, 0xFF, 1), 0u);
+      z80_peek(&cpu, &regs);
+      EXPECT_EQ(regs.pc, pulse ? 0x38 : 2);
+
+      // A v1 snapshot carried padding here. Ignore either saved level
+      // and use the incoming pin until the first instruction completes.
+      ASSERT_EQ(saved[0], 2);
+      saved[0] = 1;
+      cpu.load(cpu.self, saved.data());
+      EXPECT_FALSE(z80_batch_will_accept(&cpu, 0));
+      EXPECT_TRUE(z80_batch_will_accept(&cpu, 1));
+      z80_batch_release_bus(&cpu, pulse);
+      EXPECT_EQ(z80_batch_will_accept(&cpu, !pulse), pulse);
+    }
+  }
+}
+
+// EI followed by EX (SP),HL ends after 25 T-states. Its last T-state
+// samples INT at T=24. Make the first HSYNC fall on either side of that
+// sample. The stacked PC tells whether INC A ran before the interrupt.
+TEST(Z80BatchInt, IrqOnEitherSideOfTheLastTState) {
+  std::vector<uint8_t> rom(0x8000, 0);
+  rom[0] = 0xFB;  // EI
+  rom[1] = 0xE3;  // EX (SP),HL
+  rom[2] = 0x3C;  // INC A
+  rom[3] = 0x76;  // HALT
+  rom[0x38] = 0x76;
+  using Tier = subcycle::Machine::RunTier;
+  for (const auto tier :
+       {Tier::Faithful, Tier::Soldered, Tier::Wake, Tier::Fast}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    for (const uint8_t hsync : {4, 5}) {
+      SCOPED_TRACE(static_cast<int>(hsync));
+      subcycle::Machine m;
+      ASSERT_TRUE(m.build(rom.data(), rom.size()));
+      m.set_run_tier(tier);
+      ASSERT_EQ(m.effective_run_tier(), tier);
+      const uint8_t regs[] = {63, 40, hsync, 0x81, 38, 0, 25, 30, 0, 7};
+      for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(m.crtc(), i, regs[i]);
+      ga_poke_counters(m.gate_array(), 0, 51, 0);
+      Z80Regs cpu{};
+      cpu.im = 1;
+      cpu.sp = 0xA000;
+      z80_poke(m.z80(), &cpu);
+      m.run_frame();
+      cpu = m.regs();
+      ASSERT_TRUE(cpu.halted);
+      ASSERT_EQ(cpu.pc, 0x38);
+      ASSERT_EQ(cpu.sp, 0x9FFE);
+      EXPECT_EQ(m.peek_mem(cpu.sp), hsync == 4 ? 2 : 3);
+      EXPECT_EQ(m.peek_mem(cpu.sp + 1), 0);
+      EXPECT_EQ(cpu.af >> 8, hsync == 4 ? 0 : 1);
+      if (tier == Tier::Fast) EXPECT_GT(m.fast_frames_run(), 0u);
+    }
+  }
+}
+
 // HALT wake: EI's shadow lets the HALT execute despite the asserted INT; the
 // halted CPU then wakes at the next boundary and vectors out — the wake tick
 // IS the acceptance M1 T1 (no extra T-state), in both engines. The scenario
@@ -292,6 +431,31 @@ TEST(Z80BatchInt, HaltWakeOnInterrupt) {
 
 // Halted time: with no interrupt ever arriving, the per-cycle engine burns
 // T-states in place, bumping R once per 4 (the halt_t cadence).
+// An earlier bus grant can leave the CPU timestamp off the board grid.
+// A maskable acknowledge stretches to the same /WAIT release as an I/O.
+TEST(Z80BatchInt, AcknowledgeUsesTheBoardGridAfterBusGrant) {
+  for (uint64_t origin = 0; origin < 4; ++origin) {
+    SCOPED_TRACE(origin);
+    auto ram = std::make_unique<Ram>();
+    ram->cells[kProg] = 0x00;  // NOP
+    auto init = base_init();
+    init.im = 1;
+    init.iff1 = init.iff2 = 1;
+    std::vector<uint8_t> zmem(z80_state_size());
+    Device cpu = z80_init(zmem.data());
+    z80_poke(&cpu, &init);
+    const Z80BatchIO io{ram.get(), bmem_read, bmem_write, bio_read,
+                        bio_write, nullptr,   origin};
+    z80_batch_step(&cpu, &io, 0, 0xFF, 1);
+    ASSERT_EQ(z80_batch_tstates(&cpu), origin + 4);
+    // 1T for acceptance, a 6T acknowledge plus 2T wait, then aligned
+    // stack writes at relative T=16 and T=20.
+    z80_batch_step(&cpu, &io, 1, 0xFF, 1);
+    EXPECT_EQ(z80_batch_pc(&cpu), 0x38);
+    EXPECT_EQ(z80_batch_tstates(&cpu), origin + 23);
+  }
+}
+
 // z80_batch_halt must reproduce the same R and tstates in closed form,
 // including a cadence remainder (target deliberately not a multiple of 4).
 TEST(Z80BatchInt, HaltedRefreshCadence) {

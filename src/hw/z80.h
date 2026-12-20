@@ -79,24 +79,33 @@ typedef struct Z80BatchIO {
   uint8_t (*io_read)(void* ctx, uint16_t port, uint64_t now);
   void (*io_write)(void* ctx, uint16_t port, uint8_t val, uint64_t now);
   uint8_t (*int_ack)(void* ctx, uint64_t now);
+  /* CPU timestamp of a phase-0 clock. After a bus grant, the CPU's
+   * executed T-state count can lag the board by a nonintegral µs. */
+  uint64_t grid_origin;
+  /* Optional. A nonzero return hands the pending WRITE to the per-cycle
+   * engine at its aligned T1. The caller must switch to the board then.
+   * Neither the write nor the remaining micro-ops have run yet. */
+  int (*defer_write)(void* ctx, uint16_t addr, uint8_t val);
 } Z80BatchIO;
 
 /* Execute ONE instruction (or one accepted interrupt) in batch mode and
  * return the T-states consumed (also added to the peekable `tstates`).
  *
- * `irq` is the INT line level sampled at this instruction boundary;
+ * `irq` is the final-clock INT sample for this boundary. On entry from
+ * a per-cycle instruction, the CPU already holds its own sample.
  * `irq_vector` is the data-bus byte an acknowledge would latch (the CPC
  * floats 0xFF). NMI is edge-triggered: latch it with z80_batch_nmi().
  *
  * `cpc_grid` applies the Gate Array timing fabric as closed-form arithmetic,
  * exactly mirroring the per-cycle quantiser (z80.cpp): memory-class M-cycles
- * (M1/READ/WRITE/int-ack) hold T1 to the 4 T-state µs grid; INTERNAL cycles
- * run free; I/O cycles free-run T1 and stretch their automatic Tw to the
- * released /WAIT slot (T-slot 1 of the µs — gate_array.h). This requires the
- * caller to keep `tstates` µs-locked: tstates % 4 == the machine's T-slot
- * (true from reset/poke; frame boundaries are µs multiples; a DMA bus steal
- * must re-establish it). With `cpc_grid` false, raw datasheet timing (FUSE).
+ * (M1, READ and WRITE) hold T1 to the 4 T-state µs grid. INTERNAL cycles
+ * run free. I/O cycles stretch their automatic Tw to the
+ * released /WAIT slot (T-slot 1 of the µs — gate_array.h). The T-slot is
+ * (tstates - io->grid_origin) % 4. An uninterrupted CPU can use origin 0.
+ * With `cpc_grid` false, raw datasheet timing (FUSE).
  *
+ * A deferred write ends the batch step inside the instruction and leaves
+ * z80_batch_ready() false. All timings still count the wait up to T1.
  * When halted with no acceptable interrupt this returns 0 and consumes
  * nothing — advance halted time explicitly with z80_batch_halt(), which
  * keeps the R-refresh cadence (one bump per 4 halted T-states). */
@@ -130,9 +139,9 @@ uint16_t z80_batch_pc(const Device* dev);
  * in z80_batch_step exactly. */
 int z80_batch_will_accept(const Device* dev, int irq);
 
-/* Hand the bus back after a batch run: clears the drive-and-hold latch so a
- * resuming per-cycle tick re-drives nothing stale from before the batch. */
-void z80_batch_release_bus(const Device* dev);
+/* Release drive-and-hold after a batch run. Carry the last instruction's
+ * final-clock INT sample into the next per-cycle M1. */
+void z80_batch_release_bus(const Device* dev, int last_irq);
 
 #ifdef __cplusplus
 }

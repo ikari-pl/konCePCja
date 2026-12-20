@@ -11,6 +11,7 @@ The board: the layer that builds the `src/hw` Devices into a complete CPC and cl
 |------|-------------|
 | `machine.h` | `subcycle::Machine`, the embeddable CPC. Constants for the framebuffer (768x272 RGB24), master cycles per frame, PSG and audio rates. Declares `RunTier`, the hooks and the peek surface. |
 | `machine.cpp` | `build()` wires the chips (one `add(...)` line per chip), the four tier loops, composition and plug handling, frame and audio production. |
+| `psg_output.h` | The PSG's output stage: the AY's measured volume curve (`kPsgDac`) and `PsgOutput`, which resamples the 1 MHz channel levels to 44 100 Hz with band-limited steps and blocks DC. Tested against ayumi in `test/hw/psg_output_test.cpp`. |
 | `record_replay.h`, `record_replay.cpp` | `Recorder`, `Player` and `apply_deterministic_device_set()`. Trace format: magic `KRPL`, a 12-byte header, then 15-byte little-endian records. |
 
 ## For AI Agents
