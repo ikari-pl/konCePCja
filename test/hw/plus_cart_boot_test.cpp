@@ -66,6 +66,56 @@ std::vector<uint8_t> parse_cpr(const std::vector<uint8_t>& raw) {
 
 }  // namespace
 
+// The raster handler enables channel 0 mid-frame. Four DMA interrupts
+// change pen 3. Check every pixel, including the character in which Fast
+// gives the bus back to the per-cycle board and the frames after STOP.
+TEST(PlusCartBoot, DmaStepCartFastTierMatchesWake) {
+  const auto raw = read_file(KONCPC_SOURCE_DIR
+                             "/test/hw/carts/dma_step_photo/dma_step_photo.cpr",
+                             "test/hw/carts/dma_step_photo/dma_step_photo.cpr");
+  ASSERT_FALSE(raw.empty());
+  const auto cart = parse_cpr(raw);
+  ASSERT_FALSE(cart.empty());
+
+  using Machine = subcycle::Machine;
+  constexpr size_t kFbLen =
+      static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3;
+  struct Side {
+    Machine m;
+    std::vector<uint8_t> fb = std::vector<uint8_t>(kFbLen);
+  };
+  Side fast, wake;
+  for (Side* s : {&fast, &wake}) {
+    ASSERT_TRUE(s->m.build(cart.data(), 0x8000));
+    s->m.attach_cartridge(cart.data(), cart.size());
+    s->m.set_asic(true);
+    s->m.attach_framebuffer(s->fb.data(), subcycle::kFbWidth,
+                            subcycle::kFbHeight);
+  }
+  fast.m.set_run_tier(Machine::RunTier::Fast);
+  wake.m.set_run_tier(Machine::RunTier::Wake);
+  for (int frame = 1; frame <= 24; ++frame) {
+    fast.m.run_frame();
+    wake.m.run_frame();
+    const auto diff =
+        std::mismatch(fast.fb.begin(), fast.fb.end(), wake.fb.begin());
+    ASSERT_TRUE(diff.first == fast.fb.end())
+        << "dma_step_photo frame " << frame << ", pixel "
+        << (diff.first - fast.fb.begin()) / 3;
+  }
+  EXPECT_GT(fast.m.fast_frames_run(), 0u);
+  // A pair of blank frames would also match. Red is only set by the
+  // DMA interrupt handler. The other half of the bands stays blue.
+  int red = 0, blue = 0;
+  for (size_t i = 0; i < kFbLen; i += 3) {
+    const uint8_t r = fast.fb[i], g = fast.fb[i + 1], b = fast.fb[i + 2];
+    if (r > 0xC0 && g < 0x40 && b < 0x40) ++red;
+    if (b > 0xC0 && g < 0x40 && r < 0x40) ++blue;
+  }
+  EXPECT_GT(red, 10000);
+  EXPECT_GT(blue, 10000);
+}
+
 // The whole boot: no keys, just power-on. A healthy machine reaches the
 // cartridge menu and its firmware sweeps a wide PC range every frame. A frozen
 // one collapses to a HALT or a tight spin (the derail-to-low-memory signature).

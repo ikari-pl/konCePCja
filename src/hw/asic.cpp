@@ -85,8 +85,9 @@ struct asic_state {
   // Interrupts (increment D): the programmable raster interrupt fires as HSYNC
   // begins on frame scanline pri_line; the DMA INT flags and the IM2 vector
   // round it out. cpu.irq is wired-OR; the ASIC only ever asserts.
-  uint16_t pri_prev_line = 0xFFFF;  // unused: holds its place in the state
-                                    // blob's layout
+  // Retain the last frame line for readers of the old snapshot layout.
+  // The raster comparison itself uses the HSYNC edge.
+  uint16_t pri_prev_line = 0xFFFF;
   bool pri_pending = false;  // a raster/DMA interrupt is awaiting acknowledge
   // Write generation of the per-line video snapshot's inputs (sprite attrs,
   // palette incl. classic-ink snoops, scroll/config) — F8 R17. The video
@@ -609,6 +610,7 @@ void asic_pri_hsync(asic_state* a, uint16_t line) {
 // data bus and clears its sources. Runs every cycle, independent of the
 // register-page lock and the DMA.
 void asic_irq(asic_state* a, const Bus* in, Bus* out) {
+  a->pri_prev_line = in->vid.frame_line;
   // Compare before dma_service records this cycle's HSYNC level.
   if (in->vid.hsync && !a->dma_hsync_prev)
     asic_pri_hsync(a, in->vid.frame_line);
@@ -1098,6 +1100,10 @@ int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out) {
   return 1;
 }
 
+int asic_dma_enable_write(const Device* dev, uint16_t addr, uint8_t val) {
+  return addr == 0x6C0F && (val & 7) != 0 && asic_page_armed(dev);
+}
+
 int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
                         int phase) {
   asic_state* a = static_cast<asic_state*>(dev->self);
@@ -1139,13 +1145,16 @@ int asic_dma_active(const Device* dev) {
   return (a->dma_enabled[0] | a->dma_enabled[1] | a->dma_enabled[2]) != 0;
 }
 
-void asic_batch_set_sync(const Device* dev, int hsync) {
+void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line) {
   asic_state* a = static_cast<asic_state*>(dev->self);
   a->dma_hsync_prev = hsync != 0;
   // Outside HSYNC the CRTC's hsw counter sits frozen at its final value;
   // seed prev at 3 so the handover can't synthesize a spurious 2->3 edge.
   a->dma_prev_hsw = hsync != 0 ? 0 : 3;
-  a->dma_fired_this_line = false;
+  // A high HSYNC at handover means this line's rising edge has already
+  // passed. Counting the width-3 edge as well starts DMA a line early.
+  a->dma_fired_this_line = hsync != 0;
+  a->pri_prev_line = frame_line;
   a->knock_prev = false;  // no strobes on the synthesized resting bus
   a->pgwr_prev = false;
 }

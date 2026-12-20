@@ -48,11 +48,12 @@ run on real hardware.
   (`test/hw/fuse/tests.in`, `test/hw/sst/*.json`, also `../test/...`); the
   tests skip when they are not found.
 - The `carts/` files are hardware probes. They were built for real-console
-  comparison (their READMEs cite photos and issue #170). One is also a unit
-  test: `plus_cart_boot_test.cpp` boots `raster_phase.cpr` on the Fast and
-  Wake tiers. Assemble with `sjasmplus --raw=<name>.bin <name>.asm` (command
-  from each README); the `.cpr` is the `.bin` padded to 16 KB, in all 32
-  cartridge blocks or (`raster_phase`, `sprram_readback`) in one.
+  comparison (their READMEs cite photos and issue #170). The Fast and Wake
+  tiers play `dma_step_photo.cpr` in `plus_cart_boot_test.cpp` to check DMA
+  timing against the visible picture. Assemble the probes with
+  `sjasmplus --raw=<name>.bin <name>.asm` (command from each README).
+  The `.cpr` holds the `.bin` padded to 16 KB, in one block or repeated in
+  all 32 cartridge blocks.
 
 ### Testing Requirements
 - From the repository root, after building `test_runner` (see
@@ -66,6 +67,8 @@ run on real hardware.
   once; run the whole `hw` set, not one file.
 - MSVC CI runs `test/hw` too (comment in `.github/workflows/msvc.yml`), so
   avoid POSIX-only code.
+- `PlusCartBoot.RasterPhaseCartFastTierMatchesWake` checks the position of
+  raster interrupt colour changes with `raster_phase.cpr`.
 
 ### Common Patterns
 - A file opens with a block comment naming the issue (`beads-xxxx`), the

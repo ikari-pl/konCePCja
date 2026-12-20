@@ -275,12 +275,15 @@ compositor batches through the shared `render_cell_plus` with the same
 per-scanline `plus_refresh_line` snapshot — catch-up-then-apply preserves
 its per-cycle snapshot timing exactly.
 
-SCOPE NOTE — DMA sound does NOT batch: the sequencer steals bus masters from
-the CPU at M-cycle boundaries the batch driver cannot retro-track (the
-CPU-ahead margin), so a frame with any DMA channel enabled runs on the
-per-cycle tiers (run_frame's frame-start gate) and a mid-frame enable BAILS
-the fast frame through the exit materializer — byte-exact either way. A
-steal-aware batch driver is the F8-adjacent follow-up.
+Sound DMA runs on the per-cycle board. The Fast tier starts a batch
+only when the sequencer is idle. A mapped write enabling a channel
+returns control to the board at T1 of the write itself. The Z80 retains
+the pending bus cycle and its micro-op index. All previous video characters
+are complete. If HSYNC is already high, this line's DMA opportunity has
+passed. The control write and the rest of the instruction run on the board.
+`PlusCartBoot.DmaStepCartFastTierMatchesWake` checks the resulting colour
+boundaries in the DMA timing cartridge.
+
 ORACLES: PlusCartBoot.FastTierMatchesWakeIncludingAudio (boot→menu→F2→title,
 fb per frame + concatenated audio), PlusCartBoot.RasterPhaseCartFastTierMatchesWake
 (the PRI at the HSYNC rise, `test/hw/carts/raster_phase`), the Plus bench

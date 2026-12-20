@@ -173,6 +173,9 @@ void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
  * unknown: a palette / ink write's pixel (asic_vid_pal_offset). */
 void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val,
                         int phase);
+/* Would this write enable a DMA channel? The Fast driver must hand the
+ * pending bus cycle back to the board before applying it. */
+int asic_dma_enable_write(const Device* dev, uint16_t addr, uint8_t val);
 /* The register-page overlay as a memory event: nonzero = the ASIC claims the
  * access (unlocked, paged in, &4000-&7FFF) — reads answer from the page,
  * writes decode once and veto the RAM underneath (the caller skips the
@@ -199,7 +202,7 @@ int asic_dma_active(const Device* dev);
 /* Tier handover: land the edge-detector shadows (the HSYNC level, whose rise
  * both the DMA sequencer and the raster interrupt take, and the strobe edges
  * clear) so the first per-cycle tick after a batch run sees no false edge. */
-void asic_batch_set_sync(const Device* dev, int hsync);
+void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line);
 
 #ifdef __cplusplus
 }
