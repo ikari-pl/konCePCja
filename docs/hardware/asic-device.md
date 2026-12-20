@@ -118,9 +118,9 @@ index through the 32-entry 12-bit palette, with unprogrammed entries falling
 through to the classic ink colour (one palette RAM, `asic_set_palette`
 semantics). Sprite attributes + palette are latched once per scanline so
 mid-frame register changes act like a raster split. **Split screen (increment
-B-2, implemented):** the CRTC Device reads split_line/split_addr from the ASIC
-(`crtc_attach_asic`, latched once per frame) and swaps the display base at the
-split scanline, then continues += R1 per row from there (matching the legacy
+B-2, implemented):** the CRTC reads the split line and address from the ASIC
+at display end on each scanline. A match sets the base for the next line.
+The base then advances by R1 per row (matching the legacy
 `crtc.cpp` sl_count/next_addr behaviour). **Soft scroll (increment B-3,
 implemented):** `vscroll` lives in the CRTC (`apply_vscroll` adjusts the driven
 fetch `(ma, ra)` with the char-row wrap past R9); `hscroll` lives in the video
@@ -145,13 +145,13 @@ ASIC breaks three assumptions, and each maps to a concrete change:
   post-pass over the surface; the pin-level model composites per beam pixel
   as the raster scans (so raster-split sprite tricks work). The seam is
   internal to the video Device — no `VidBus` field is added.
-- **Split screen + soft scroll → Plus CRTC registers.** At the split
-  scanline the display MA base switches to the split address; `hscroll`
-  skews the line by pixels and `vscroll` offsets it by lines. These are new
-  registers on the CRTC Device (it already carries `split_sl`/`split_addr`/
-  `interrupt_sl` in the legacy `t_CRTC`; the hw CRTC — types 0-3 today —
-  gains the ASIC/"type-4" behaviour). The CRTC keeps driving `VidBus.ma`;
-  it simply computes a different MA after the split line.
+- **Split screen and soft scroll.** The last displayed character samples
+  both registers (HCC = R1 − 1). The Fast tier stops its batch there.
+  A later write first affects the next decision. For R1 = 0 the emulator
+  uses the first character, and for R1 > R0 it uses the final character of
+  the line. Those two cases still need hardware measurements. Horizontal
+  scroll shifts the pixels. Vertical scroll changes the fetch address and
+  raster on the video bus.
 
 ## 4. DMA sound
 

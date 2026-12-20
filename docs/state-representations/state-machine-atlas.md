@@ -154,7 +154,7 @@ nesting (`src/hw/crtc.cpp`):
 - `crtc_newrow()` (`crtc.cpp:149`) — advances `vcc` (7-bit); at `vcc == R4` ends
   the vertical total, and either enters VTA (if `R5 != 0`) or calls…
 - `crtc_newframe()` (`crtc.cpp:136`) — resets `vcc/ra/scanline`, reloads the base
-  address from R12/R13, snapshots the Plus split, re-checks VSYNC.
+  address from R12/R13 and re-checks VSYNC.
 
 ```mermaid
 stateDiagram-v2
@@ -190,7 +190,7 @@ stateDiagram-v2
 
     state "Frame boundary" as Frame {
         [*] --> NewFrame
-        state "reload R12/R13 base, snapshot split" as NewFrame
+        state "reload R12/R13 base" as NewFrame
     }
 
     CharTick --> Scan : hcc == R0 / crtc_newscanline()
@@ -199,9 +199,9 @@ stateDiagram-v2
     Frame --> CharTick : base reloaded, scanline = 0
     Scan --> CharTick : ra != R9 (stay in row)
 
-    note right of Frame
-      Plus split: at scanline == split_line
-      ma_row = split_addr_snap (crtc.cpp:200)
+    note right of Scan
+      Capture the Plus split at display end.
+      Apply a match to the next scanline.
     end note
 ```
 
@@ -217,8 +217,9 @@ stateDiagram-v2
   detector, not a level.
 - **Row end / VTA fork:** `vcc == R4`; if `R5 != 0` go to VTA else new frame
   (`crtc.cpp:152-160`).
-- **Plus split:** `plus_split && scanline == split_sl_snap` swaps `ma_row` to
-  `split_addr_snap` (`crtc.cpp:172, 200`) — the ASIC-fed nesting (§7).
+- On a Plus, `snapshot_split()` captures the line and address at
+  `split_char()`. A matching line makes the next one use the captured
+  address (§7).
 
 **Peek surface.** `crtc_peek()` already exposes everything the Atlas needs:
 `hcc, ra, vcc, ma, hsync, vsync, dispen, reg_select, type, scanline, reg[18]`
@@ -407,8 +408,8 @@ stateDiagram-v2
    at `t == 0` and holds (`z80.cpp:2046-2058`). The comment there names the
    master explicitly: "a DMA master — the Plus ASIC's sound sequencer".
 8. **ASIC split → CRTC address.** `crtc_attach_asic` gives the CRTC an ASIC
-   reference; `snapshot_split()` latches `split_line/split_addr` per frame
-   (`crtc.cpp:124-134`), applied at `scanline == split_sl_snap`.
+   reference. `snapshot_split()` latches the pair at each display end.
+   A write after that point can only affect a later split.
 
 This is what the Atlas reveals that nothing else can: **the machine as a mesh of
 clocks-for-each-other.** Pause on a scanline-timed raster split and you can watch
