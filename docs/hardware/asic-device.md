@@ -277,5 +277,13 @@ CPU-ahead margin), so a frame with any DMA channel enabled runs on the
 per-cycle tiers (run_frame's frame-start gate) and a mid-frame enable BAILS
 the fast frame through the exit materializer — byte-exact either way. A
 steal-aware batch driver is the F8-adjacent follow-up.
+
+A mapped write enabling a channel returns control to the board at T1 of
+the write itself. The Z80 retains the pending bus cycle and its micro-op
+index. All previous video characters are complete. If HSYNC is already
+high, this line's DMA opportunity has passed. The control write and the
+rest of the instruction run on the board. `PlusCartBoot.DmaStepCartFastTierMatchesWake`
+checks the resulting colour boundaries in the DMA timing cartridge.
+
 ORACLES: PlusCartBoot.FastTierMatchesWakeIncludingAudio (boot→menu→F2→title,
 fb per frame + concatenated audio), the Plus bench CKSUM.

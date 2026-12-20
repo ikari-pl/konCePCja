@@ -82,6 +82,10 @@ typedef struct Z80BatchIO {
   /* CPU timestamp of a phase-0 clock. After a bus grant, the CPU's
    * executed T-state count can lag the board by a nonintegral µs. */
   uint64_t grid_origin;
+  /* Optional. A nonzero return hands the pending WRITE to the per-cycle
+   * engine at its aligned T1. The caller must switch to the board then.
+   * Neither the write nor the remaining micro-ops have run yet. */
+  int (*defer_write)(void* ctx, uint16_t addr, uint8_t val);
 } Z80BatchIO;
 
 /* Execute ONE instruction (or one accepted interrupt) in batch mode and
@@ -99,6 +103,8 @@ typedef struct Z80BatchIO {
  * (tstates - io->grid_origin) % 4. An uninterrupted CPU can use origin 0.
  * With `cpc_grid` false, raw datasheet timing (FUSE).
  *
+ * A deferred write ends the batch step inside the instruction and leaves
+ * z80_batch_ready() false. All timings still count the wait up to T1.
  * When halted with no acceptable interrupt this returns 0 and consumes
  * nothing — advance halted time explicitly with z80_batch_halt(), which
  * keeps the R-refresh cadence (one bump per 4 halted T-states). */
