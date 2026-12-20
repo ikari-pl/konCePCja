@@ -166,21 +166,29 @@ def tone_power(x, rate, hz, hop):
 
 def find_syncs(x, rate):
     """Start times of the first and last sync bursts (the 2016 Hz tone)."""
-    mono = x.mean(axis=1)
+    # The three oscillators need not be in phase. Summing left and right
+    # before measuring can cancel a sync burst even when both sides have it.
+    def strength(samples, hop):
+        hz = tone_hz(SYNC_PERIOD)
+        return np.maximum(tone_power(samples[:, 0], rate, hz, hop),
+                          tone_power(samples[:, 1], rate, hz, hop))
+
     hop = rate // 200  # 5 ms
-    p = tone_power(mono, rate, tone_hz(SYNC_PERIOD), hop)
+    p = strength(x, hop)
     on = p > 0.25 * p.max()
     starts = np.flatnonzero(on[1:] & ~on[:-1]) + 1
     # A burst is 1 s: keep onsets that stay on for most of it.
     starts = [s for s in starts if on[s : s + 150].mean() > 0.8]
-    if len(starts) < 2:
+    # The frequency sweep also plays this tone, near the end. Mistaking
+    # that for the opening burst compresses the whole run to 31 seconds.
+    span = rate * FRAME * schedule()[-1][0]
+    if len(starts) < 2 or (starts[-1] - starts[0]) * hop < span / 2:
         sys.exit("could not find both sync bursts (the 2016 Hz tone at the "
                  "start and the end): is this a whole recording of the program?")
 
     def refine(i):  # to 0.5 ms: where the 2016 Hz tone appears
         lo = max(0, (starts[i] - 2) * hop)
-        q = tone_power(mono[lo : lo + 4 * hop], rate, tone_hz(SYNC_PERIOD),
-                       rate // 2000)
+        q = strength(x[lo : lo + 4 * hop], rate // 2000)
         return (lo + np.argmax(q > 0.5 * q.max()) * (rate // 2000)) / rate
 
     return refine(0), refine(-1)
@@ -197,11 +205,14 @@ def fit(x, rate, hz):
 
 
 def plateaus(levels, tol_db=0.25, min_len=3):
-    """Runs of at least min_len consecutive levels within tol_db of the run's
-    first, i.e. the steps of a staircase sampled faster than it steps."""
+    """Find the flat steps of a staircase sampled faster than it steps.
+
+    A window straddling a change can fall just inside the new step's
+    tolerance. Compare to the run's mean so that first window cannot
+    split a steady step in two when the samples vary slightly."""
     out, run = [], []
     for e in levels:
-        if run and (e <= 0 or abs(db(e / run[0])) > tol_db):
+        if run and (e <= 0 or abs(db(e / np.mean(run))) > tol_db):
             if len(run) >= min_len:
                 out.append(float(np.mean(run)))
             run = []
