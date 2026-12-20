@@ -209,6 +209,8 @@ uint8_t decode_mag(uint8_t val) {
   return mag == 3 ? 4 : mag;
 }
 
+uint8_t encode_mag(uint8_t mag) { return mag == 4 ? 3 : mag; }
+
 // &4000-&4FFF: 16 sprites, 16×16 pixels, 4-bit palette index (0 transparent).
 // addr = 010S SSSS YYYY XXXX — id in bits 8-11, y in 4-7, x in 0-3.
 void decode_sprite_pixel(asic_state* a, uint16_t addr, uint8_t val) {
@@ -847,7 +849,9 @@ void asic_plus_chunk_save(const Device* dev, uint8_t* p) {
     s[1] = static_cast<uint8_t>(a->sprite_x[i] >> 8);
     s[2] = static_cast<uint8_t>(a->sprite_y[i]);
     s[3] = static_cast<uint8_t>(a->sprite_y[i] >> 8);
-    s[4] = a->page[0x2004 + (i * 8)];  // the magnification register as written
+    // Bytes 4-7 all set the zoom. The raw page retains individual writes.
+    s[4] = static_cast<uint8_t>((encode_mag(a->sprite_mx[i]) << 2) |
+                                encode_mag(a->sprite_my[i]));
   }
   for (int n = 0; n < 32; n++) {
     p[0x880 + (n * 2)] = static_cast<uint8_t>((a->pal_r[n] << 4) | a->pal_b[n]);
