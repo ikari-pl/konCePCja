@@ -268,6 +268,38 @@ TEST_F(SnapshotChunks, PlusChunkHasTheStandardLayout) {
   EXPECT_EQ(p[ASIC_PLUS_CHUNK_UNLOCKED], 1);
 }
 
+// The portable CPC+ chunk has one zoom field per sprite. An emulator
+// without KCDV must see the latest write through any of the four aliases.
+TEST_F(SnapshotChunks, PlusChunkRestoresMirroredSpriteMagnification) {
+  subcycle::Machine a;
+  build_plus(a);
+  unlock(a, 0xB8);
+  reg(a, 0x6004, 0x0A);
+  reg(a, 0x6005, 0x07);  // x1, y4
+  reg(a, 0x600C, 0x0F);
+  reg(a, 0x600E, 0x00);  // disabled
+  reg(a, 0x607F, 0x0E);  // sprite 15, x4, y2
+
+  const auto f = without_chunk(save(a), "KCDV");
+  const auto chunks = chunks_of(f);
+  const Chunk* c = find_chunk(chunks, "CPC+");
+  ASSERT_NE(c, nullptr);
+  ASSERT_EQ(c->len, static_cast<uint32_t>(ASIC_PLUS_CHUNK_SIZE));
+  const uint8_t* p = &f[c->at + 8];
+  EXPECT_EQ(p[0x804], 0x07);
+  EXPECT_EQ(p[0x80C], 0);
+  EXPECT_EQ(p[0x87C], 0x0E);
+
+  subcycle::Machine b;
+  build_plus(b);
+  ASSERT_EQ(load(b, f), 0);
+  uint16_t x = 0, y = 0;
+  uint8_t mx = 0, my = 0;
+  asic_vid_sprite_attr(b.asic(), 15, &x, &y, &mx, &my);
+  EXPECT_EQ(mx, 4);
+  EXPECT_EQ(my, 2);
+}
+
 // No KCDV: the CPC+ chunk alone brings the ASIC back, register page mapped.
 TEST_F(SnapshotChunks, PlusChunkAloneRestoresTheAsic) {
   subcycle::Machine a;

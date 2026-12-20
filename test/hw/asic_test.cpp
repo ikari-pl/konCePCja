@@ -256,6 +256,15 @@ TEST(Asic, RegisterDecodeSpritesPaletteDma) {
   EXPECT_EQ(mx, 2);
   EXPECT_EQ(my, 4) << "magnification field 3 means ×4";
 
+  // Bytes 5-7 are the magnification register again.
+  for (uint16_t i = 5; i < 8; ++i) {
+    cpu_write(rig, 0x6000 + 3 * 8 + 4, 0x00);
+    cpu_write(rig, 0x6000 + 3 * 8 + i, (3 << 2) | 1);
+    asic_vid_sprite_attr(&rig.asic, 3, &sx, &sy, &mx, &my);
+    EXPECT_EQ(mx, 4) << "byte " << i;
+    EXPECT_EQ(my, 1) << "byte " << i;
+  }
+
   // X is 10-bit (cpctech: range 0-1023, or -256..+767 signed): bit 9 must
   // survive the decode. (The spec previously mislabelled X as 9-bit.)
   cpu_write(rig, 0x6000 + 3 * 8 + 1, 0x02);  // X high = bit 9 only
