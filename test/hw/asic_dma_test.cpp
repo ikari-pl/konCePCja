@@ -894,6 +894,45 @@ TEST(AsicDmaPsg, ClaimWaitsForTheCpusPpiCycle) {
   EXPECT_EQ(pr.reg[8], 0x0F) << "and landed after the cycle";
 }
 
+// Master ticks from HSYNC, with the CPU running. An INT alone is visible
+// one tick after the first instruction executes. With a LOAD in front it
+// waits for the AY claim, the commands and the next channel's fetch.
+TEST(AsicDma, NextChannelInterruptFollowsTheAyHandover) {
+  const PsgRestoreGuard guard;
+  for (const bool restore : {false, true}) {
+    asic_set_dma_psg_restore(restore ? 1 : 0);
+    for (const int held : {-1, 0, 1, 12}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "restore " << restore << " held " << held);
+      DmaRig r;
+      r.hs.t = 8;  // leave the HSYNC generator low throughout this burst
+      r.put16(0x8000, 0x080F);    // channel 0: LOAD 8,15
+      r.put16(0x8100, kIntStop);  // channel 1: INT + STOP
+      r.start_ch0(0x8000);
+      pgwrite(&r.board, 0x6C04, 0);
+      pgwrite(&r.board, 0x6C05, 0x81);
+      pgwrite(&r.board, 0x6C0F, held < 0 ? 2 : 3);
+      r.board.bus.vid.hsync = true;
+      // At tick 6 the first LOAD can claim the AY bus. The two command
+      // cycles, optional reselect and advance precede the next five
+      // fetch/execute ticks. INT then takes one hop to reach cpu.irq.
+      const int irq = held < 0 ? 6 : 15 + restore + held;
+      for (int tick = 0; tick <= irq; ++tick) {
+        if (tick >= 6 && tick < 6 + held) {
+          r.board.bus.cpu.iorq = r.board.bus.cpu.rd = true;
+          r.board.bus.cpu.addr = 0xF400;
+        }
+        board_tick(&r.board);
+        ASSERT_FALSE(r.board.bus.cpu.busrq);
+        ASSERT_EQ(r.board.bus.cpu.irq, tick == irq) << "tick " << tick;
+      }
+      PsgRegs pr{};
+      psg_peek(&r.pdev, &pr);
+      EXPECT_EQ(pr.reg[8], held < 0 ? 0 : 15);
+    }
+  }
+}
+
 // Issue a real CPU write on the DMA address tick, or one tick later.
 // Memory commits the former before answering the fetch. The latter must
 // miss it, regardless of which device the scheduler calls first.
