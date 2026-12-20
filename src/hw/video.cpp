@@ -328,9 +328,13 @@ void plus_cull_sprites(video_state* v, int py) {
   for (int i = 0; i < 16; ++i) {
     const int mx = v->spr_mx[i], my = v->spr_my[i];
     if (mx == 0 || my == 0) continue;  // disabled
-    const int sy = v->spr_y[i];
+    // The positions wrap (X 10 bits, Y 9): a sprite that would run past the end
+    // of the range begins left of / above the display (X = 0x3F0 is -16).
+    int sy = v->spr_y[i];
+    if (sy + (16 * my) > 0x200) sy -= 0x200;
     if (py < sy || py >= sy + (16 * my)) continue;  // scanline outside sprite
-    const int sx = v->spr_x[i];
+    int sx = v->spr_x[i];
+    if (sx + (16 * mx) > 0x400) sx -= 0x400;
     v->lc_sx[v->lc_n] = static_cast<int16_t>(sx);
     v->lc_xend[v->lc_n] = static_cast<int16_t>(sx + (16 * mx));
     v->lc_id[v->lc_n] = static_cast<int8_t>(i);
