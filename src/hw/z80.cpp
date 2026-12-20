@@ -126,6 +126,22 @@ struct z80_state {
   uint8_t tmpl = 0;    // low-byte latch (16-bit immediate assembly)
   uint8_t halt_t = 0;  // 4T HALT cadence sub-counter
   bool unimplemented = false;
+  // One former padding byte. The last T-state decides even if INT
+  // changes before M1 or the GA delays the fetch. At reset, after a
+  // debugger poke or while halted, there is no instruction sample.
+  enum class IrqSample : uint8_t { Live, Low, High };
+  IrqSample irq_sample = IrqSample::Live;
+
+  bool boundary_irq(bool line) const {
+    return irq_sample == IrqSample::Live ? line : irq_sample == IrqSample::High;
+  }
+  void sample_irq(bool line) {
+    if (halted) {
+      irq_sample = IrqSample::Live;
+      return;
+    }
+    irq_sample = line ? IrqSample::High : IrqSample::Low;
+  }
 
   uint64_t tstates = 0;
   uint64_t instr_count = 0;  // completed instructions (one finish() each)
@@ -2036,6 +2052,13 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
       z->nmi_pending || (z->iff1 && in->cpu.irq && !z->ei_delay);
 
   if (z->halted) {
+    if (int_ready && in->clk.phase != 0) {
+      z->tstates++;  // HALT's own cycles keep to the µs grid: wait for it
+      out->cpu.halt = true;
+      z->held = out->cpu;
+      z->held_valid = true;
+      return;
+    }
     if (int_ready) {  // an accepted interrupt wakes the CPU; resume at M1
       z->halted = false;
       z->halt_t = 0;  // clear the HALT refresh sub-counter for determinism
@@ -2063,6 +2086,7 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   // its next M-cycle when the bus is returned. FUSE runs never assert busrq, so
   // this is inert there (like the WAIT quantiser below).
   if (z->t == 0 && in->cpu.busrq) {
+    z->irq_sample = z80_state::IrqSample::Live;  // poll again on release
     out->cpu.busak = true;  // out is otherwise resting → the CPU drives nothing
     z->held = out->cpu;
     z->held.busak = true;  // hold BUSAK through the gated (÷4) master cycles
@@ -2074,7 +2098,7 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   z->t++;
 
   // GA µs-quantiser: every MEMORY machine cycle (M1 fetch, read, write,
-  // interrupt ack) begins only on a 1 µs boundary — the Gate Array holds the
+  // NMI ack) begins only on a 1 µs boundary — the Gate Array holds the
   // CPU with WAIT for 3 of each µs's 4 T-states, so a bus M-cycle's T1 can only
   // land on the µs grid; internal cycles touch no bus and run freely. This
   // per-M-cycle alignment is what produces the CPC's instruction timings
@@ -2092,8 +2116,23 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   // With the always-on test clock the phase is always 0 and nothing drives
   // cpu.wait, so both mechanisms are no-ops there (raw timing preserved; FUSE
   // unaffected).
+  //
+  // So is the acknowledge of a maskable interrupt: it is an IORQ cycle with two
+  // automatic Tw, and the GA's /WAIT stretches the second one. After an
+  // instruction that ends 1 or 2 T-states past the grid (INC rr, EX (SP),HL)
+  // it starts in what is left of that µs and the interrupt is served 1 µs
+  // sooner than from the next µs on (GX4000). INT is sampled in the last
+  // T-state of an instruction: one that comes just after it waits for the next
+  // instruction's end, like one in EI's shadow.
+  const bool int_accept =
+      z->t == 1 && z->mc == z80_state::MC::M1 && z->prefix == 0 &&
+      z->index == z80_state::IndexReg::HL && !z->nmi_pending && z->iff1 &&
+      !z->ei_delay && z->boundary_irq(in->cpu.irq);
+  const bool int_ack = z->mc == z80_state::MC::IOACK &&
+                       z->servicing == z80_state::Servicing::MASKABLE;
   if (z->t == 1 && z->mc != z80_state::MC::INTERNAL &&
-      z->mc != z80_state::MC::IO && in->clk.phase != 0) {
+      z->mc != z80_state::MC::IO && !int_accept && !int_ack &&
+      in->clk.phase != 0) {
     z->t = 0;  // consume a wait T-state, re-check next enable
     out->cpu.halt = z->halted;
     z->held = out->cpu;
@@ -2109,7 +2148,7 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
           // Accept a pending interrupt only at a true instruction boundary
           // (prefix==0 && index==0 — never between a prefix and its opcode).
           if (z->prefix == 0 && z->index == z80_state::IndexReg::HL) {
-            const bool was_ei = z->ei_delay;
+            z->irq_sample = z80_state::IrqSample::Live;
             z->ei_delay = false;
             // A repeat-taken block-I/O iteration now commits its corrected
             // mid-loop F directly (Banks 2018 — see block_in/block_out), so an
@@ -2125,7 +2164,7 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
               z->run_micro();  // issue the first sequence M-cycle
               break;
             }
-            if (z->iff1 && in->cpu.irq && !was_ei) {
+            if (int_accept) {
               z->bump_refresh();
               z->iff1 = z->iff2 = 0;
               z->servicing =
@@ -2269,6 +2308,10 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
         out->cpu.iorq = true;
       else
         out->cpu.mreq = true;
+      // t = 3 is the cycle's second automatic Tw (T1 was the acceptance).
+      if (z->t == 3 && in->cpu.wait &&
+          z->servicing == z80_state::Servicing::MASKABLE)
+        z->t = 2;
       if (z->t >= z->mc_ilen) {
         if (z->servicing == z80_state::Servicing::MASKABLE)
           z->int_vec = in->cpu.data;
@@ -2277,6 +2320,10 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
       }
       break;
   }
+
+  // Capture on the final clock, never on a pre-T1 wait. Prefix M1s
+  // cannot accept an interrupt and the next byte replaces the sample.
+  if (z->t == 0 && z->mc == z80_state::MC::M1) z->sample_irq(in->cpu.irq);
 
   // Latch what we drove this T-state so drive-and-hold can re-assert it across
   // the ÷4 clock's idle master cycles until the next advance.
@@ -2304,6 +2351,7 @@ void z80_reset(void* self) {
   z->index = z80_state::IndexReg::HL;
   z->mem_addr = 0;
   z->nmi_prev = z->nmi_pending = z->ei_delay = false;
+  z->irq_sample = z80_state::IrqSample::Live;
   z->servicing = z80_state::Servicing::NONE;
   z->int_vec = 0;
   z->held = CpuBus{};
@@ -2322,12 +2370,12 @@ void z80_save(const void* self, void* buf) {
   // prefix/held bus) + interrupt latches — all of which a mid-execution save
   // must preserve. Version byte, then the struct.
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 1;
+  b[0] = 2;  // v2 uses a former padding byte for the INT sample
   std::memcpy(b + 1, self, sizeof(z80_state));
 }
 void z80_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] != 1) return;
+  if (b[0] != 1 && b[0] != 2) return;
   std::memcpy(self, b + 1, sizeof(z80_state));
   // The blob can come from a file (the .SNA KCDV chunk): every enum back
   // inside its set, every bool 0/1. An odd step/prefix pairing is safe as
@@ -2348,6 +2396,10 @@ void z80_load(void* self, const void* buf) {
   hw_load::norm_bool(z->nmi_pending);
   hw_load::norm_bool(z->ei_delay);
   hw_load::norm_bool(z->unimplemented);
+  if (b[0] == 1 || z->halted)
+    z->irq_sample = Z::IrqSample::Live;
+  else
+    hw_load::norm_enum(z->irq_sample, 3, Z::IrqSample::Live);
   hw_load::norm_cpu_bus(z->held);
 }
 
@@ -2360,7 +2412,7 @@ void z80_load(void* self, const void* buf) {
 // seams and advances `tstates` by closed-form arithmetic that mirrors the
 // per-cycle timing fabric exactly (ORACLES: the FUSE corpus in batch mode and
 // the ccop dual-mode sweep — z80.md §batch):
-//   - memory-class cycles (M1 4T, READ/WRITE 3T, int-ack mc_ilen T) hold their
+//   - memory-class cycles (M1 4T, READ/WRITE 3T, NMI ack) hold their
 //     T1 to the 4 T-state µs grid (the GA quantiser in z80_tick);
 //   - INTERNAL cycles run free;
 //   - I/O cycles free-run T1 and stretch their automatic Tw until the released
@@ -2428,14 +2480,17 @@ struct BatchEngine {
         return;
       }
       case z80_state::MC::IOACK:
-        // Interrupt/NMI acknowledge: memory-class (T1 grid-held), mc_ilen
-        // T-states; a maskable ack latches the data-bus vector (CPC: 0xFF)
-        // and notifies the scheduler (the GA clears its counter on the
-        // M1+IORQ signature this cycle drives).
-        align_mem();
+        // Interrupt/NMI acknowledge, mc_ilen T-states. A maskable ack latches
+        // the data-bus vector (CPC: 0xFF) and notifies the scheduler (the GA
+        // clears its counter on the M1+IORQ signature this cycle drives); it
+        // free-runs and stretches its second automatic Tw to the released
+        // /WAIT slot, as an I/O cycle does. An NMI's is memory-class.
         if (z->servicing == z80_state::Servicing::MASKABLE) {
           z->int_vec =
               io->int_ack ? io->int_ack(io->ctx, z->tstates) : irq_vector;
+          z->tstates += io_wait(z->tstates + 2);
+        } else {
+          align_mem();
         }
         z->tstates += z->mc_ilen;
         return;
@@ -2474,8 +2529,11 @@ uint32_t z80_batch_step(const Device* dev, const Z80BatchIO* io, int irq,
   const BatchEngine e{z, io, irq_vector, cpc_grid != 0};
   const uint64_t t0 = z->tstates;
 
-  const bool int_ready =
-      z->nmi_pending || (z->iff1 && irq != 0 && !z->ei_delay);
+  // A per-cycle instruction can hand us its pending sample. Subsequent
+  // batch boundaries receive their sample from the scheduler.
+  const bool int_ready = z80_batch_will_accept(dev, irq) != 0;
+  z->irq_sample = z80_state::IrqSample::Live;
+  const bool woken = z->halted;  // HALT's own cycles keep to the grid
   if (z->halted) {
     if (!int_ready) return 0;  // caller advances halted time (z80_batch_halt)
     // Wake: per-cycle consumes no extra T-state — the wake tick IS the M1 T1
@@ -2489,10 +2547,11 @@ uint32_t z80_batch_step(const Device* dev, const Z80BatchIO* io, int irq,
   // cleared, EI's one-instruction INT shadow consumed, a pending interrupt
   // accepted with one refresh bump (the acknowledge is an M1 cycle).
   z->qq = 0;
-  const bool was_ei = z->ei_delay;
   z->ei_delay = false;
-  if (z->nmi_pending || (z->iff1 && irq != 0 && !was_ei)) {
-    e.align_mem();    // the acceptance tick is a memory-class M1 T1
+  if (int_ready) {
+    // An NMI's acceptance tick is a memory-class M1 T1; a maskable one starts
+    // at once, in what the last instruction left of its µs.
+    if (z->nmi_pending || woken) e.align_mem();
     z->tstates += 1;  // ...and costs that one T-state before the ack cycle
     z->bump_refresh();
     if (z->nmi_pending) {
@@ -2576,14 +2635,15 @@ uint16_t z80_batch_pc(const Device* dev) {
 }
 
 int z80_batch_will_accept(const Device* dev, int irq) {
-  // Keep in sync with z80_batch_step's acceptance branch (was_ei = the EI
-  // shadow as it stands at the boundary, before the step consumes it).
   const z80_state* z = static_cast<const z80_state*>(dev->self);
-  return (z->nmi_pending || (z->iff1 && irq != 0 && !z->ei_delay)) ? 1 : 0;
+  return z->nmi_pending ||
+         (z->iff1 && !z->ei_delay && z->boundary_irq(irq != 0));
 }
 
-void z80_batch_release_bus(const Device* dev) {
-  static_cast<z80_state*>(dev->self)->held_valid = false;
+void z80_batch_release_bus(const Device* dev, int last_irq) {
+  z80_state* z = static_cast<z80_state*>(dev->self);
+  z->held_valid = false;
+  z->sample_irq(last_irq != 0);
 }
 
 Device z80_init(void* storage) {
@@ -2656,6 +2716,7 @@ int z80_at_instruction_boundary(const Device* dev) {
 
 void z80_abandon_instruction(const Device* dev) {
   z80_state* z = static_cast<z80_state*>(dev->self);
+  z->irq_sample = z80_state::IrqSample::Live;
   z->qq = 0;
   z->mc = z80_state::MC::M1;
   z->t = z->step = 0;
@@ -2705,6 +2766,7 @@ void z80_poke(const Device* dev, const Z80Regs* in) {
   z->index = z80_state::IndexReg::HL;
   z->mem_addr = 0;
   z->nmi_prev = z->nmi_pending = z->ei_delay = false;
+  z->irq_sample = z80_state::IrqSample::Live;
   z->servicing = z80_state::Servicing::NONE;
   z->int_vec = 0;
   z->held = CpuBus{};

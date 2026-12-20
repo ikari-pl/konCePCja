@@ -91,7 +91,8 @@ typedef struct Z80BatchIO {
 /* Execute ONE instruction (or one accepted interrupt) in batch mode and
  * return the T-states consumed (also added to the peekable `tstates`).
  *
- * `irq` is the INT line level sampled at this instruction boundary;
+ * `irq` is the final-clock INT sample for this boundary. On entry from
+ * a per-cycle instruction, the CPU already holds its own sample.
  * `irq_vector` is the data-bus byte an acknowledge would latch (the CPC
  * floats 0xFF). NMI is edge-triggered: latch it with z80_batch_nmi().
  *
@@ -138,9 +139,9 @@ uint16_t z80_batch_pc(const Device* dev);
  * in z80_batch_step exactly. */
 int z80_batch_will_accept(const Device* dev, int irq);
 
-/* Hand the bus back after a batch run: clears the drive-and-hold latch so a
- * resuming per-cycle tick re-drives nothing stale from before the batch. */
-void z80_batch_release_bus(const Device* dev);
+/* Release drive-and-hold after a batch run. Carry the last instruction's
+ * final-clock INT sample into the next per-cycle M1. */
+void z80_batch_release_bus(const Device* dev, int last_irq);
 
 #ifdef __cplusplus
 }

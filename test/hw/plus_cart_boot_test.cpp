@@ -577,11 +577,24 @@ TEST(PlusCartBoot, FastTierMatchesWakeOnMidFrameModeSplits) {
       0x10, 0xFE,        // DJNZ $        (~3.6 scanlines — co-prime drift)
       0x18, 0xEC,        // JR -20        (back to the mode-0 OUT)
   };
+  // At a frame's end the batch tier stands between two instructions, the
+  // per-cycle tier may be inside one, which set_regs() gives up: it goes on 1
+  // µs after that µs. The side that would begin first gets NOPs before the
+  // loop.
+  const auto start = [](const Side* s) {
+    const uint64_t t = s->m.regs().tstates;
+    return (t & 3) == 0 ? t : (t | 3) + 5;
+  };
+  const uint64_t begin = std::max(start(&fast), start(&wake));
   for (Side* s : {&fast, &wake}) {
+    const uint64_t nops = (begin - start(s)) / 4;
+    ASSERT_LT(nops, 16u);
+    const uint16_t entry = static_cast<uint16_t>(0xA000 - nops);
+    for (uint16_t a = entry; a < 0xA000; ++a) s->m.poke_mem(a, 0x00);
     for (size_t i = 0; i < sizeof(prog); ++i)
       s->m.poke_mem(static_cast<uint16_t>(0xA000 + i), prog[i]);
     Z80Regs r = s->m.regs();
-    r.pc = 0xA000;
+    r.pc = entry;
     s->m.set_regs(r);
   }
 
