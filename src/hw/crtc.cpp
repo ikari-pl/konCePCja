@@ -25,6 +25,9 @@ namespace {
 struct alignas(const Device*) Scroll {
   uint16_t rows = 0;  // modulo the 14-bit MA address space
   uint8_t line = 0;
+  // Reset copies the entire slot into the replay hash. Make the spare
+  // bytes explicit so MSVC cannot copy padding from a temporary.
+  uint8_t reserved[sizeof(const Device*) - sizeof(rows) - sizeof(line)]{};
 };
 static_assert(sizeof(Scroll) == sizeof(const Device*));
 
@@ -181,7 +184,17 @@ FetchOffset vscroll_fetch(const crtc_state* c) {
     return {0, c->ra};
   return {static_cast<uint16_t>(c->scroll.rows * c->reg[1]), vscroll_ra(c)};
 }
-void latch_vscroll(crtc_state* c) {
+// Finish the old line with its latched scroll before sampling the next.
+void advance_vscroll(crtc_state* c, bool split_here) {
+  if (split_here) {
+    c->scroll.rows = 0;
+  } else if (!c->in_vta && c->scroll.line) {
+    // Count the displayed R9, then subtract the CRTC's own row change.
+    const bool shown_step = vscroll_ra(c) == c->reg[9];
+    const bool row_step = c->ra == c->reg[9];
+    c->scroll.rows = static_cast<uint16_t>(
+        (c->scroll.rows + shown_step - row_step) & 0x3FFF);
+  }
   if (c->asic && asic_vid_active(c->asic))
     asic_vid_scroll(c->asic, nullptr, &c->scroll.line);
   else
@@ -231,6 +244,7 @@ void crtc_newscanline(crtc_state* c) {
   // leaves line 96 showing the old address; AceDL agrees).
   const bool split_here = c->plus_split && c->scanline == c->split_sl_snap + 1;
 
+  advance_vscroll(c, split_here);
   if (c->in_vsync) {  // VSYNC width is measured in scanlines (per-type,
                       // §helpers)
     if (++c->vsw >= vsync_width(c)) c->in_vsync = false;
@@ -239,16 +253,8 @@ void crtc_newscanline(crtc_state* c) {
     if (++c->vta >= c->reg[5]) crtc_newframe(c);
     return;
   }
-  // The ASIC advances on the displayed R9. Subtract the CRTC's own step.
-  // With zero scroll the steps cancel, preserving any earlier displacement.
-  const bool row_step = c->ra == c->reg[9];
-  if (c->scroll.line) {
-    const bool shown_step = vscroll_ra(c) == c->reg[9];
-    c->scroll.rows = static_cast<uint16_t>(
-        (c->scroll.rows + shown_step - row_step) & 0x3FFF);
-  }
   bool restarted = false;
-  if (row_step) {  // last scanline of the char row
+  if (c->ra == c->reg[9]) {  // last scanline of the char row
     c->ra = 0;
     restarted = crtc_newrow(c);
   } else {
@@ -265,10 +271,7 @@ void crtc_newscanline(crtc_state* c) {
         static_cast<uint16_t>(((c->reg[12] << 8) | c->reg[13]) & 0x3FFF);
   // The split base wins over the per-row += R1 (and the type-1 reload), but not
   // over a genuine frame restart, which has already reloaded R12/R13.
-  if (split_here && !restarted) {
-    c->ma_row = c->split_addr_snap;
-    c->scroll.rows = 0;
-  }
+  if (split_here && !restarted) c->ma_row = c->split_addr_snap;
 }
 
 // One 1 MHz character cycle.
@@ -292,7 +295,6 @@ void crtc_char(crtc_state* c) {
   if (c->hcc == c->reg[0]) {  // end of scanline (equality, not >=!)
     c->hcc = 0;
     crtc_newscanline(c);
-    latch_vscroll(c);
   } else {
     // 8-bit counter: writing R0 BELOW the current count makes the line run to
     // the 256 wrap and around to R0 — the mid-line stretch demos use for
@@ -424,6 +426,7 @@ void crtc_load(void* self, const void* buf) {
   if (b[0] == 1) c->scroll = {};
   c->scroll.line &= 0x07;
   c->scroll.rows &= 0x3FFF;
+  std::memset(c->scroll.reserved, 0, sizeof(c->scroll.reserved));
   hw_load::norm_bool(c->in_hsync);
   hw_load::norm_bool(c->in_vsync);
   hw_load::norm_bool(c->in_vta);

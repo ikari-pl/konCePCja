@@ -1006,6 +1006,36 @@ TEST(Video, PlusVscrollKeepsLargeOffsetsUntilASplit) {
   EXPECT_EQ(line[0].ra, 0);
 }
 
+// Some compilers copy the padding of an aggregate temporary on reset.
+// The bytes after the two row bytes and the scroll latch in the old
+// pointer slot must never affect the replay hash, even on a v2 reload.
+TEST(Video, PlusVscrollSaveIgnoresTheRestOfThePointerSlot) {
+  PlusRig rig(0x50);
+  Device& crtc = rig.cdev;
+  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0);
+  crtc_advance_chars(&crtc, 3 * 64, nullptr, 0);
+  std::vector<uint8_t> blob(crtc.state_size(crtc.self));
+  crtc.save(crtc.self, blob.data());
+  ASSERT_EQ(blob[0], 2);
+  // Eight bytes follow the slot: scanline, split flag, one byte of
+  // alignment, split line and split address.
+  ASSERT_GE(blob.size(), 8u + sizeof(const Device*));
+  const size_t slot = blob.size() - 8 - sizeof(const Device*);
+  ASSERT_EQ(blob[slot + 2], 5);
+  std::vector<uint8_t> dirty = blob;
+  for (size_t i = 3; i < sizeof(const Device*); ++i) {
+    EXPECT_EQ(blob[slot + i], 0);
+    dirty[slot + i] = 0xA5;
+  }
+  crtc.load(crtc.self, dirty.data());
+  crtc.save(crtc.self, dirty.data());
+  EXPECT_EQ(dirty, blob);
+  CrtcCharView view{};
+  crtc_advance_view(&crtc, 1, &view);
+  EXPECT_EQ(view.ma, 40);
+  EXPECT_EQ(view.ra, 0);
+}
+
 // A v1 CRTC blob saved only the CRTC counters and a zeroed pointer slot.
 // Restoring one must not import scroll state from padding or the live chip.
 TEST(Video, PlusVscrollLegacyStateAndInactiveAsic) {

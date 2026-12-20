@@ -122,8 +122,10 @@ B-2, implemented):** the CRTC Device reads split_line/split_addr from the ASIC
 (`crtc_attach_asic`, latched once per frame) and swaps the display base at the
 split scanline, then continues += R1 per row from there (matching the legacy
 `crtc.cpp` sl_count/next_addr behaviour). **Soft scroll (increment B-3,
-implemented):** `vscroll` lives in the CRTC (`apply_vscroll` adjusts the driven
-fetch `(ma, ra)` with the char-row wrap past R9); `hscroll` lives in the video
+implemented):** the CRTC latches vertical scroll at scanline start.
+`advance_vscroll` tracks the difference between displayed and beam rows.
+`vscroll_fetch` applies it to the address and raster on the video bus
+(see [the CRTC device](crtc-device.md)). Horizontal scroll lives in the video
 Device (`render_char_plus` shifts the background pens right, pulling the reset
 carry from a one-cell history at the left edge, leaving sprites unscrolled).
 This completes the Plus video half.
