@@ -728,6 +728,45 @@ struct PsgRestoreGuard {
 
 }  // namespace
 
+// What a GX4000 reads back (a photo): not always what was written.
+TEST(AsicReadBack, AsAGx4000) {
+  DmaRig r;
+  const auto expect_read = [&r](uint16_t addr, int expected) {
+    SCOPED_TRACE(addr);
+    uint8_t fast = 0;
+    EXPECT_EQ(pgread(&r.board, addr), expected);
+    ASSERT_EQ(asic_fast_mem_read(&r.adev, addr, &fast), 1);
+    EXPECT_EQ(fast, expected);
+  };
+  const auto check = [&r, &expect_read](uint16_t addr,
+                                        std::initializer_list<int> written,
+                                        std::initializer_list<int> read) {
+    uint16_t a = addr;
+    for (const int v : written) pgwrite(&r.board, a++, static_cast<uint8_t>(v));
+    a = addr;
+    for (const int v : read) expect_read(a++, v);
+  };
+  check(0x6000, {0x23, 0xFD, 0x45, 0xFF, 0x00},
+        {0x23, 0x01, 0x45, 0xFF, 0x23, 0x01, 0x45, 0xFF});
+  check(0x6008, {0x67, 0x02, 0x89, 0x01},
+        {0x67, 0x02, 0x89, 0xFF, 0x67, 0x02, 0x89, 0xFF});
+  check(0x6400, {0xC3, 0xF9, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC},
+        {0xC3, 0x09, 0x12, 0x04, 0x56, 0x08, 0x9A, 0x0C});
+  check(0x6800, {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xFF},
+        {0, 0, 0, 0, 0, 0, 0, 0});
+  EXPECT_EQ(asic_page_peek(&r.adev, 0x2800), 0x12);  // debugger sees the write
+  check(0x6808, {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88},
+        {0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x00, 0x3F, 0x00});
+  // Enable channels 0 and 2. Every byte must return their status, even
+  // where the underlying page contains the DMA address or prescaler.
+  pgwrite(&r.board, 0x6C00, 0x10);
+  pgwrite(&r.board, 0x6C01, 0x82);
+  pgwrite(&r.board, 0x6C02, 0x03);
+  pgwrite(&r.board, 0x6C0F, 0x05);
+  for (uint16_t a = 0x6C00; a < 0x6C10; ++a) expect_read(a, 0x05);
+  EXPECT_EQ(asic_page_peek(&r.adev, 0x2C01), 0x82);
+}
+
 // After a DMA LOAD the AY bus's last cycle latches the CPU's register again,
 // so the CPU's selection survives sound DMA. asic_set_dma_psg_restore(0)
 // drops that cycle (the LOAD's register stays latched).
@@ -834,34 +873,6 @@ TEST(AsicDmaPause, NextFetchLandsOnThePausesLastLine) {
   ASSERT_EQ(int_lines.size(), 4u);
   for (size_t i = 1; i < int_lines.size(); ++i)
     EXPECT_EQ(int_lines[i] - int_lines[i - 1], 39) << "step " << i;
-}
-
-// What a GX4000 reads back (a photo): not always what was written.
-TEST(AsicReadBack, AsAGx4000) {
-  DmaRig r;
-  const auto check = [&r](uint16_t addr, std::initializer_list<int> written,
-                          std::initializer_list<int> read) {
-    uint16_t a = addr;
-    for (const int v : written) pgwrite(&r.board, a++, static_cast<uint8_t>(v));
-    a = addr;
-    for (const int v : read) {
-      uint8_t fast = 0;
-      EXPECT_EQ(pgread(&r.board, a), v) << std::hex << a;
-      asic_fast_mem_read(&r.adev, a, &fast);
-      EXPECT_EQ(fast, v) << std::hex << a << " fast";
-      ++a;
-    }
-  };
-  check(0x6000, {0x23, 0xFD, 0x45, 0xFF, 0x00},
-        {0x23, 0x01, 0x45, 0xFF, 0x23, 0x01, 0x45, 0xFF});
-  check(0x6008, {0x67, 0x02, 0x89, 0x01},
-        {0x67, 0x02, 0x89, 0xFF, 0x67, 0x02, 0x89, 0xFF});
-  check(0x6400, {0xC3, 0xF9, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC},
-        {0xC3, 0x09, 0x12, 0x04, 0x56, 0x08, 0x9A, 0x0C});
-  check(0x6808, {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88},
-        {0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x00, 0x3F, 0x00});
-  const uint8_t dcsr = pgread(&r.board, 0x6C0F);
-  check(0x6C00, {0x10, 0x82, 0x05, 0x99}, {dcsr, dcsr, dcsr, dcsr});
 }
 
 // A v2 or v3 save blob predates the newer state: those fields take their
