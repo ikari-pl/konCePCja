@@ -38,7 +38,7 @@ site: $(HTML)
 	cp $(HTML) $(SITE)/koncepcja_manual.html
 	sed -e 's#\.\./fonts/#fonts/#g' -e 's#\.\./images/#images/#g' -e 's#\.\./koncepcja_manual\.html#koncepcja_manual.html#g' web/index.html > $(SITE)/index.html
 	cp fonts/*.ttf fonts/*.otf $(SITE)/fonts/ 2>/dev/null || true
-	cp images/*.png images/*.svg $(SITE)/images/ 2>/dev/null || true
+	cp images/*.png images/*.svg images/*.webp $(SITE)/images/ 2>/dev/null || true
 	touch $(SITE)/.nojekyll
 	@echo "Built $(SITE)/ — open $(SITE)/index.html, or deploy the directory to GitHub Pages."
 
