@@ -123,6 +123,12 @@ int asic_vid_palette_set(const Device* dev, int index);
  * transparent. The compositing seam maps a non-zero index n to palette entry
  * 16+n (the sprite palette bank). */
 uint8_t asic_vid_sprite_pixel(const Device* dev, int id, int x, int y);
+// CPU writes to sprite pixel RAM so far (a count; it changes with each one)
+// and the sprite the last one wrote (0..15).  A Plus loses that sprite's
+// pixels on screen while the write lands: they show transparent, a quarter
+// microsecond's worth (pixels 4 to 7 of the character).  AceDL the same;
+// seen on a GX4000 (black specks in a white sprite the CPU rewrites).
+uint32_t asic_vid_sprite_write(const Device* dev, int* id);
 
 /* Sprite `id` attributes: X (10-bit), Y (9-bit), per-axis magnification
  * (0/1/2/4). Any out-pointer may be null. */

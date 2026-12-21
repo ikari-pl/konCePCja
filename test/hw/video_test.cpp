@@ -12,6 +12,7 @@
 #include <cstring>
 #include <memory>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -960,6 +961,95 @@ TEST(Video, PlusPaletteWriteRepaintsFromItsPixelFastEntry) {
   ASSERT_EQ(tr.rows_with_both, 1);
   EXPECT_TRUE(tr.ordered);
   EXPECT_EQ(tr.x % 16, 0) << "no repaint: the change starts a character";
+}
+
+namespace {
+// Ten cyan sprites side by side across the display (X 64 i, magnified 4 x 4:
+// 64 x 64 pixels each, display lines 40 to 103), over the yellow screen.  Run
+// frame 1 to the middle of a line inside them, make one CPU write to sprite
+// `id`'s pixel RAM there (`write`), finish the frame and return the yellow
+// pixels inside the sprites' band: the pixels the write lost.
+template <typename Write>
+std::vector<std::pair<int, int>> sprite_write_mid_line(int id, int extra,
+                                                       Write write) {
+  PlusRig rig(0);
+  bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);  // sprite pen 1: cyan
+  for (int i = 0; i < 10 * 256; ++i)
+    bus_pgwrite(&rig.board, static_cast<uint16_t>(0x4000 + i), 1);
+  for (int i = 0; i < 10; ++i) {
+    const uint16_t a = static_cast<uint16_t>(0x6000 + (i * 8));
+    bus_pgwrite(&rig.board, a + 0, static_cast<uint8_t>(64 * i));
+    bus_pgwrite(&rig.board, a + 1, static_cast<uint8_t>((64 * i) >> 8));
+    bus_pgwrite(&rig.board, a + 2, 40);
+    bus_pgwrite(&rig.board, a + 3, 0);
+    bus_pgwrite(&rig.board, a + 4, 0x0F);  // x4 across, x4 down
+  }
+  rig.run_to_frame(1);
+  for (int t = 0; t < 400000 && rig.peek().cur_row < 100; ++t)
+    board_tick(&rig.board);
+  for (int t = 0; t < 640 + extra; ++t) board_tick(&rig.board);  // mid-line
+  write(rig, static_cast<uint16_t>(0x4000 + (id * 256) + 0x55));
+  rig.run_to_frame(2);
+  std::vector<std::pair<int, int>> lost;
+  for (int y = 0; y < PlusRig::kH; ++y) {
+    int first = -1, last = -1;
+    for (int x = 0; x < PlusRig::kW; ++x) {
+      if (rig.px(x, y) != kCyan) continue;
+      if (first < 0) first = x;
+      last = x;
+    }
+    for (int x = first; first >= 0 && x <= last; ++x)
+      if (rig.px(x, y) != kCyan) lost.emplace_back(x, y);
+  }
+  return lost;
+}
+
+// The pixels one write lost: none, or 4 on one line, pixels 4 to 7 of a
+// character (*hits counts the writes that lost any).
+void expect_lost_quarter(const std::vector<std::pair<int, int>>& lost,
+                         int* hits) {
+  if (lost.empty()) return;
+  ++*hits;
+  ASSERT_EQ(lost.size(), 4u);
+  for (const auto& p : lost) {
+    EXPECT_EQ(p.second, lost[0].second) << "one line";
+    EXPECT_EQ(p.first % 16, 4 + (&p - lost.data())) << "pixels 4 to 7";
+  }
+}
+}  // namespace
+
+// A CPU write to sprite pixel RAM costs the sprite being written the pixels it
+// shows while the write lands: transparent for a quarter of the character
+// (pixels 4 to 7), one line (a GX4000 and AceDL; issue #253).  Only the
+// written sprite, wherever its byte is: of ten sprites side by side, a write
+// to the one under the beam leaves a gap, writes to the others none.
+TEST(Video, PlusSpriteWriteLosesTheShownPixelsPerCycle) {
+  for (int a = 0; a < 4; ++a) {
+    SCOPED_TRACE(a);
+    int hits = 0;
+    for (int id = 0; id < 10; ++id)
+      expect_lost_quarter(sprite_write_mid_line(id, a,
+                                                [](PlusRig& r, uint16_t addr) {
+                                                  bus_pgwrite_live(&r.board,
+                                                                   addr, 1);
+                                                }),
+                          &hits);
+    EXPECT_EQ(hits, 1) << "only the sprite under the beam";
+  }
+}
+
+// The same through the Fast tier's entry (asic_fast_mem_write).
+TEST(Video, PlusSpriteWriteLosesTheShownPixelsFastEntry) {
+  int hits = 0;
+  for (int id = 0; id < 10; ++id)
+    expect_lost_quarter(sprite_write_mid_line(
+                            id, 0,
+                            [](PlusRig& r, uint16_t addr) {
+                              ASSERT_EQ(
+                                  asic_fast_mem_write(&r.adev, addr, 1, 0), 1);
+                            }),
+                        &hits);
+  EXPECT_EQ(hits, 1) << "only the sprite under the beam";
 }
 
 namespace {
