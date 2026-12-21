@@ -237,6 +237,8 @@ TEST(IpcWaitVbl, DefaultTimeoutCoversTheRequestedCount) {
       << "a nonsense count keeps the plain default";
 }
 
+std::string send_before_window_publication(const std::string& command);
+
 // The main window over IPC: an agent can read the live geometry back
 // (`config get window`), and enter or leave fullscreen (`config set
 // fullscreen`) through the same deferred request the View menu posts — a
@@ -244,7 +246,9 @@ TEST(IpcWaitVbl, DefaultTimeoutCoversTheRequestedCount) {
 TEST_F(IpcServerTest, ConfigWindowAndFullscreenNeedAMainWindow) {
   SDL_Window* const saved = mainSDLWindow;
   mainSDLWindow = nullptr;
-  ipc_drain_input();  // publishes "no window"
+  // Falling back to headless releases the waiting client immediately.
+  EXPECT_EQ("ERR 503 no-window\n",
+            send_before_window_publication("config get fullscreen"));
 
   auto resp = send_command("config get window");
   EXPECT_EQ(0u, resp.find("ERR 503 no-window")) << resp;
@@ -276,8 +280,7 @@ TEST_F(IpcServerTest, ConfigWindowReportsAndFullscreenStagesForTheDrain) {
   CPC.scr_window = 1;
   imgui_state.fullscreen_request = -1;
 
-  ipc_drain_input();  // publishes the window once per frame
-  auto resp = send_command("config get window");
+  auto resp = send_before_window_publication("config get window");
   EXPECT_EQ("OK w=800 h=600 scale=2 fullscreen=0\n", resp);
   resp = send_command("config get fullscreen");
   EXPECT_EQ("OK 0\n", resp);
@@ -294,7 +297,7 @@ TEST_F(IpcServerTest, ConfigWindowReportsAndFullscreenStagesForTheDrain) {
 
   // Stage fullscreen: nothing happens until the drain, which posts the same
   // deferred request the View menu does (scr_window 0 = fullscreen).
-  resp = send_command("config set fullscreen 1");
+  resp = send_before_window_publication("config set fullscreen 1");
   EXPECT_EQ("OK (applied on next frame)\n", resp);
   EXPECT_EQ(-1, imgui_state.fullscreen_request);
   resp = send_command("config get fullscreen");
@@ -662,6 +665,31 @@ class IpcTestClient {
   net::Socket s_;
 };
 
+// Send the request on the real socket while video setup is still in flight.
+// The ping confirms the server is serving this connection.
+std::string send_before_window_publication(const std::string& command) {
+  IpcTestClient client(g_test_server->port());
+  ipc_expect_window();
+  EXPECT_TRUE(client.send("ping; " + command + "\n"));
+  EXPECT_EQ("OK pong\n", client.read_lines(1, 5000));
+  EXPECT_EQ("", client.read_lines(1, 100));
+  ipc_publish_window_state();
+  return client.read_lines(1, 2000);
+}
+
+TEST_F(IpcServerTest, WindowStartupWaitIsBounded) {
+  IpcTestClient client(server.port());
+  ASSERT_TRUE(client.connected());
+  ipc_expect_window();
+  EXPECT_TRUE(client.send("config set fullscreen 2\n"));
+  EXPECT_EQ("ERR 400 fullscreen must be 0 or 1\n", client.read_lines(1, 2000));
+  auto const start = std::chrono::steady_clock::now();
+  EXPECT_TRUE(client.send("config get window\n"));
+  EXPECT_EQ("ERR 503 no-window\n", client.read_lines(1, 5000));
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::seconds(3));
+  ipc_publish_window_state();
+}
+
 TEST_F(IpcServerTest, OneConnectionCarriesLinesAndChainsUntilDisconnect) {
   IpcTestClient client(server.port());
   ASSERT_TRUE(client.connected());
@@ -885,6 +913,22 @@ TEST_F(IpcServerLifecycle, TheProbeMovesPastAPortSomebodyElseHolds) {
   }
   server.stop();
   net::close_socket(held);
+}
+
+TEST_F(IpcServerLifecycle, StopInterruptsWindowStartup) {
+  KoncepcjaIpcServer server;
+  ipc_expect_window();
+  server.start();
+  int const port = wait_for_port(server);
+  ASSERT_GT(port, 0);
+  IpcTestClient client(port);
+  ASSERT_TRUE(client.connected());
+  ASSERT_TRUE(client.send("ping; config get window\n"));
+  ASSERT_EQ("OK pong\n", client.read_lines(1, 5000));
+  EXPECT_EQ("", client.read_lines(1, 100));
+  auto const start = std::chrono::steady_clock::now();
+  server.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
 }
 
 TEST_F(IpcServerLifecycle, StopDoesNotWaitOutAnIdleClient) {

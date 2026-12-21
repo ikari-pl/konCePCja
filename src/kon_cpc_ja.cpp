@@ -5850,7 +5850,8 @@ int koncpc_main(int argc, char** argv) {
 
   // PNG loader uses libpng; no SDL_image init required
 
-  // konCePCja IPC server (stub)
+  // The text port can accept window requests before video_init() starts.
+  if (!g_headless && !connect) ipc_expect_window();
   g_ipc->start();
 
   // Telnet console — CPC text mirror on IPC+1. A frontend has no CPC text.
@@ -5956,6 +5957,10 @@ int koncpc_main(int argc, char** argv) {
       SDL_SetWindowSize(mainSDLWindow, w, h);
       video_hold_window_size(750);
     }
+    // Resolve the first window request as soon as its size is known, even
+    // if video_init() fell back to headless. The Z80 can run before the
+    // first render thread drain (beads-d2km).
+    if (!connect) ipc_publish_window_state();
     mouse_init();
 
     if (CPC.snd_enabled && !connect && audio_init()) {
