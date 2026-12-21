@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "hw/board.h"
@@ -237,6 +238,33 @@ TEST(Memory, VideoFetchPortIgnoresRomOverlays) {
   rig.board.bus.ram.addr = 0xC123;
   board_tick(&rig.board);
   EXPECT_EQ(rig.board.bus.ram.data, 0x55) << "the video fetch always reads RAM";
+}
+
+// The Plus sound DMA reads its lists from RAM. A GX4000 plays a list in RAM
+// while a cartridge page is paged over its address (issue #256): the ROM the
+// CPU sees there is not what the DMA reads.
+TEST(Memory, DmaFetchPortIgnoresRomOverlays) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> cart(2 * 0x4000);
+  for (size_t i = 0; i < cart.size(); ++i)
+    cart[i] = static_cast<uint8_t>(0xB0 + (i >> 14));
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  mem_write_ram(&rig.dev, 0x0123, 0x55);  // under the lower ROM (cart bank 0)
+  mem_write_ram(&rig.dev, 0xC123, 0x66);  // under the upper ROM (cart bank 1)
+
+  EXPECT_EQ(rd(rig, 0x0123), 0xB0) << "the CPU sees the cartridge's page";
+  EXPECT_EQ(rd(rig, 0xC123), 0xB1) << "the CPU sees the cartridge's page";
+
+  for (auto [addr, ram] : {std::pair<uint16_t, uint8_t>{0x0123, 0x55},
+                           std::pair<uint16_t, uint8_t>{0xC123, 0x66}}) {
+    rig.board.bus = bus_resting();
+    rig.board.bus.dma.fetch = true;
+    rig.board.bus.dma.addr = addr;
+    board_tick(&rig.board);
+    EXPECT_EQ(rig.board.bus.dma.data, ram)
+        << "the DMA reads RAM at " << addr << ", not the ROM paged over it";
+  }
 }
 
 // ---- 6128 PAL RAM banking (docs/hardware/memory-device.md §2b) ----

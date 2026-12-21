@@ -150,9 +150,10 @@ The one-tick delay is unobservable to the CPU (its next access samples
 many cycles later) and does not touch the GA's video fetch path.
 
 The Plus ASIC fetches sound commands over `DmaBus`. On `dma.fetch`, the
-memory Device reads `dma.addr` with the current CPU bank and ROM mapping
-after committing the pending write above, then drives `dma.data`. This read
-does not advance cartridge command state. The GA still uses base RAM for
+memory Device reads `dma.addr` from RAM, with the current CPU bank mapping
+and never through a ROM overlay (a lower ROM or cartridge page paged over the
+list's address does not hide it), after committing the pending write above,
+then drives `dma.data`. This read does not advance cartridge command state. The GA still uses base RAM for
 video.
 
 ## Batch contract (RunTier::Fast)
