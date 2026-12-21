@@ -1,7 +1,7 @@
 # tools
 
 **Parent context:** `../AGENTS.md`
-**Generated:** 2026-12-08 · **Updated:** 2026-12-08
+**Generated:** 2026-12-08 · **Updated:** 2026-12-15
 
 ## Purpose
 Lint gates, macOS signing and bundling helpers, a standalone frame-ring reader, and the generators for the drive sound effects. Build helpers are in `scripts/`; the `makefile` calls most of the shell scripts here.
@@ -20,6 +20,7 @@ Lint gates, macOS signing and bundling helpers, a standalone frame-ring reader, 
 ## Subdirectories
 | Directory | Purpose |
 |-----------|---------|
+| `ay-measure/` | Measures a real CPC's AY-3-8912 volume curve and stereo mix (see its `README.md`): `AYMEASUR.BAS` plays a fixed schedule of tones, timed to the frame by a frame-flyback counter; `ay_measure.py` makes the `.dsk` (`dsk`), analyses a WAV recording of it (`analyze`), and `check`s itself by running the program in a headless konCePCja, which must give back its own `kPsgDac` |
 | `drive-sounds/` | Python generators for the reference sound files in `resources/drive-sounds/` (see its `README.md`): `foley.py` (insert, eject, head load), `motor.py` (spin-up, hum, spin-down), `stepper.py` (head steps), `composite.py` (reference `cat` mix), `dsp_common.py` (shared case-acoustics chain) |
 
 ## For AI Agents
@@ -27,6 +28,7 @@ Lint gates, macOS signing and bundling helpers, a standalone frame-ring reader, 
 - `fb_dump` must keep building without any emulator header. Do not include files from `src/`; follow `docs/protocol/fb-ring-v1.md` only. Exit codes: 0 ok, 1 usage, 2 ring cannot be opened, 3 picture cannot be written. Its output line (`seq=N crc32=... width=W height=H`) uses the same CRC32 as the text IPC `hash frame`.
 - The drive-sound generators are deterministic (fixed RNG seeds): rerunning one reproduces the committed WAV byte for byte. If a regenerated file differs, the code or the numpy/scipy version changed. Regenerate with `python3 tools/drive-sounds/foley.py` and `python3 tools/drive-sounds/composite.py`, then commit the WAVs together with the generator change. Requires numpy, scipy and matplotlib.
 - The lint scripts are the CI gates, so keep them runnable with the macOS defaults (BSD tools, bash 3.2).
+- `ay-measure/`: `schedule()` in `ay_measure.py` mirrors `AYMEASUR.BAS` line for line; change both together and run `python3 tools/ay-measure/ay_measure.py check ./koncepcja` (needs numpy and a build with `kPsgDac`; about 15 s). It is not run in CI.
 - `check_includes.sh` only knows the token pairs listed in its `pairs` variable; extend with care, because a token must not be a prefix of another type (`std::map` also matches `std::multimap`).
 
 ### Testing Requirements
