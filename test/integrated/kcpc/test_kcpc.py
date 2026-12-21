@@ -1301,8 +1301,10 @@ def test_silent_controller_is_dropped() -> None:
             a.ping()
             pings += 1
             time.sleep(0.1)
-        held = a.acquire_control()
+        # The server counts silence from dispatch, before we may have read
+        # its reply. The send gives us a lower bound on the start time.
         last_frame = time.monotonic()
+        held = a.acquire_control()
         assert held.is_controller, (
             f'{pings} pings in {2 * timeout_s:.0f}s did not keep control')
 
