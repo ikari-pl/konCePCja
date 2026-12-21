@@ -371,12 +371,10 @@ Multiface II ROM.
 
 konCePCja is written by Cezar “ikari” Pokorski, with thanks to:
 
-  * **[ASiC666](https://github.com/asic79)** — much of the Plus Range
-    accuracy: interrupt, DMA, split-screen, palette and soft-scroll behaviour
-    checked against a real GX4000, the hardware test cartridges that prove
-    it, the PicoGX save channel (measured on a real PicoGX), the snapshot
-    Plus chunk, power-on memory contents, and a debugger fix so a watchpoint
-    stops after the instruction that tripped it
+  * **[ASiC666](https://github.com/asic79)** — hardware tests and measurements
+    on the GX4000 and PicoGX, more accurate Plus graphics, DMA and Z80 timing,
+    and improvements to AY sound, cartridge saves, snapshots, power-on state
+    and debugger watchpoints
   * **[lmkz](https://github.com/lmkz)** — the trace file interface in
     DevTools, and Windows build fixes
 
