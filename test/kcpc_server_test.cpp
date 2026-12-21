@@ -1347,8 +1347,10 @@ TEST_F(KcpcControlTest, ASilentControllerIsDroppedAndControlBecomesFree) {
   auto last_ping = begin;
   std::uint32_t id = 2;
   while (Clock::now() - begin < std::chrono::milliseconds(2 * kIdleMs)) {
-    expect_ping_ok(*a, id++);
+    // The server starts counting silence after dispatch. The client can
+    // receive the reply much later, so time the lower bound from the send.
     last_ping = Clock::now();
+    expect_ping_ok(*a, id++);
     std::this_thread::sleep_for(std::chrono::milliseconds(kPingEveryMs));
   }
   ASSERT_EQ(server_.controller(), a_hello.client_id);
