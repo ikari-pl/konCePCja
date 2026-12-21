@@ -219,9 +219,13 @@ void ipc_publish_host_keymap(const std::string& layout,
 // `config get file`.
 void ipc_publish_config_file(const std::string& path);
 
+// Main thread, before starting the text server on a local GUI launch only.
+// Window requests can wait up to 3 s for the first publication.
+void ipc_expect_window();
+
 // Main thread: publish the main window's live geometry and fullscreen state
-// for `config get window|fullscreen`. ipc_drain_input() does it once per
-// frame; a fullscreen toggle re-publishes right after the transition.
+// after video setup (including fallback to headless), on each input drain
+// and right after a fullscreen transition.
 void ipc_publish_window_state();
 
 // The rule every path a client names must pass (`load`, `snapshot save`, the

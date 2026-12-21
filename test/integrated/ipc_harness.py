@@ -2103,6 +2103,22 @@ def _cfg_value(content, key):
     return m.group(1).strip() if m else None
 
 
+def test_window_at_startup():
+    """Ask as soon as the text port opens, before waiting for a running CPU."""
+    with EmulatorRunner() as emu:
+        if not emu.start(wait_ready=False):
+            return False
+        ok, window = emu.ipc.send_command('config get window')
+        # Check the mode afterwards so video setup can still fall back to -H.
+        _, mode = emu.ipc.send_command('gui')
+        if mode == 'OK gui=1' and ok and window.startswith('OK w='):
+            return True
+        if mode == 'OK gui=0' and window == 'ERR 503 no-window':
+            return True
+        print(f"FAIL: startup config get window: {window!r} ({mode!r})")
+        return False
+
+
 def test_config_save_ipc():
     """config save writes live settings, keeps intent, names its errors.
 
@@ -6372,6 +6388,7 @@ def main():
         test_reg_set_halt_is_refused,
         test_step_in_accuracy,
         test_plotter_export_reason,
+        test_window_at_startup,
         test_config_save_ipc,
         test_config_save_creates_new_file,
         test_config_save_apply_refused_from_event,

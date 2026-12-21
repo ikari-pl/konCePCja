@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -622,30 +623,55 @@ void ipc_publish_host_keymap(const std::string& layout,
 
 namespace {
 struct IpcWindowPending {
+  enum class State : uint8_t { Absent, Starting, Ready };
   std::mutex mutex;
+  std::condition_variable published;
+  State state = State::Absent;
   std::optional<int> fullscreen;  // staged: 1 = go fullscreen, 0 = windowed
-  bool known = false;             // a main window has been published
   int w = 0;
   int h = 0;
   unsigned int scale = 0;
   bool is_fullscreen = false;
+
+  // Called with mutex held. Only the first publication can have waiters.
+  void publish(bool present) {
+    bool const starting = state == State::Starting;
+    state = present ? State::Ready : State::Absent;
+    if (starting) published.notify_all();
+  }
+
+  bool ready(std::unique_lock<std::mutex>& lock, bool may_wait = true) {
+    // Never hold up the frame runner or a KCPC mutation under its lease.
+    if (state == State::Starting && may_wait && !t_in_event_command) {
+      published.wait_for(lock, std::chrono::seconds(3),
+                         [this] { return state != State::Starting; });
+    }
+    return state == State::Ready;
+  }
 };
 IpcWindowPending g_ipc_window;
+
+bool is_window_key(const std::string& key) {
+  return key == "window" || key == "fullscreen";
+}
 }  // namespace
+
+void ipc_expect_window() {
+  std::scoped_lock const lock(g_ipc_window.mutex);
+  g_ipc_window.state = IpcWindowPending::State::Starting;
+}
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 void ipc_publish_window_state() {
   std::optional<bool> const fullscreen = koncpc_main_window_is_fullscreen();
   std::scoped_lock const lock(g_ipc_window.mutex);
-  if (!fullscreen.has_value()) {
-    g_ipc_window.known = false;
-    return;
+  if (fullscreen.has_value()) {
+    koncpc_main_window_size(g_ipc_window.w, g_ipc_window.h);
+    g_ipc_window.scale = CPC.scr_scale;
+    g_ipc_window.is_fullscreen = *fullscreen;
   }
-  g_ipc_window.known = true;
-  koncpc_main_window_size(g_ipc_window.w, g_ipc_window.h);
-  g_ipc_window.scale = CPC.scr_scale;
-  g_ipc_window.is_fullscreen = *fullscreen;
+  g_ipc_window.publish(fullscreen.has_value());
 }
 
 namespace {
@@ -876,19 +902,17 @@ IpcConfigStatus ipc_config_get(const std::string& key,
     }
     return IpcConfigStatus::Ok;
   }
-  if (key == "fullscreen") {
-    std::scoped_lock const lock(g_ipc_window.mutex);
-    if (!g_ipc_window.known) return IpcConfigStatus::NoWindow;
-    out.value = g_ipc_window.is_fullscreen ? "1" : "0";
-    if (g_ipc_window.fullscreen) {
-      out.has_pending = true;
-      out.pending = std::to_string(*g_ipc_window.fullscreen);
+  if (is_window_key(key)) {
+    std::unique_lock lock(g_ipc_window.mutex);
+    if (!g_ipc_window.ready(lock)) return IpcConfigStatus::NoWindow;
+    if (key == "fullscreen") {
+      out.value = g_ipc_window.is_fullscreen ? "1" : "0";
+      if (g_ipc_window.fullscreen) {
+        out.has_pending = true;
+        out.pending = std::to_string(*g_ipc_window.fullscreen);
+      }
+      return IpcConfigStatus::Ok;
     }
-    return IpcConfigStatus::Ok;
-  }
-  if (key == "window") {
-    std::scoped_lock const lock(g_ipc_window.mutex);
-    if (!g_ipc_window.known) return IpcConfigStatus::NoWindow;
     out.value = "w=" + std::to_string(g_ipc_window.w) +
                 " h=" + std::to_string(g_ipc_window.h) +
                 " scale=" + std::to_string(g_ipc_window.scale) +
@@ -1031,8 +1055,9 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
       note = "fullscreen must be 0 or 1";
       return IpcConfigStatus::BadValue;
     }
-    std::scoped_lock const lock(g_ipc_window.mutex);
-    if (!g_ipc_window.known) return IpcConfigStatus::NoWindow;
+    std::unique_lock lock(g_ipc_window.mutex);
+    if (!g_ipc_window.ready(lock, hold == IpcConfigHold::Lease))
+      return IpcConfigStatus::NoWindow;
     g_ipc_window.fullscreen = value == "1" ? 1 : 0;
     effect = IpcConfigEffect::NextFrame;
     note = "applied on next frame";
@@ -5946,8 +5971,12 @@ std::string handle_command(const std::string& line) {
         return "OK\n";
       }
       if (parts[1] == "get" && parts.size() >= 3) {
+        // The window mirror needs no machine fields. At startup the main
+        // thread can still be writing them as it loads the configuration.
+        auto const machine =
+            is_window_key(parts[2]) ? IpcConfigMachine{} : ipc_config_machine();
         IpcConfigValue got;
-        switch (ipc_config_get(parts[2], ipc_config_machine(), got)) {
+        switch (ipc_config_get(parts[2], machine, got)) {
           case IpcConfigStatus::Ok:
             break;
           case IpcConfigStatus::NotReady:
@@ -7170,6 +7199,11 @@ void KoncepcjaIpcServer::start() {
 
 void KoncepcjaIpcServer::stop() {
   running.store(false);
+  if (g_ipc_instance == this) {
+    // Video setup may have aborted before the first publication.
+    std::scoped_lock const lock(g_ipc_window.mutex);
+    g_ipc_window.publish(false);
+  }
   if (server_thread.joinable()) server_thread.join();
   if (g_ipc_instance == this) {
     g_ipc_instance = nullptr;

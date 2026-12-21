@@ -26,6 +26,11 @@ Machine-free commands (`ping`, `quit`, …) answer as always. `mem read` caps
 addresses wrap at 64K and an unbounded len only meant an unbounded reply
 blocking the single-threaded server.
 
+On a local GUI launch, `config get window`, `config get fullscreen` and
+`config set fullscreen 0|1` wait up to 3 seconds for the main window.
+They return `ERR 503 no-window` if that time expires or video setup falls
+back to headless. With `--headless` they return that error immediately.
+
 A second, binary protocol for out-of-process frontends (several clients,
 pushed events, bulk memory) is specified in
 [protocol/kcpc-binary-v1.md](protocol/kcpc-binary-v1.md), and implemented
