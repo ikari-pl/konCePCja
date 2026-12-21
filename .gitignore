@@ -58,3 +58,6 @@ koncepcja.cfg
 __pycache__/
 /.vs
 /koncepcja.exe
+
+# riscv64 cross/emulated build output
+build-rv64/

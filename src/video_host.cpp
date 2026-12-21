@@ -6,6 +6,8 @@
  * (docs/replacement-ledger.md).
  */
 
+#include "drm_present.h"
+#include "touch_evdev.h"
 #include "video_host.h"
 
 #include <math.h>
@@ -183,6 +185,12 @@ void video_ring_present() {
     int const prev =
         g_ring_shared.exchange(g_ring_front, std::memory_order_acq_rel);
     g_ring_front = prev & RING_INDEX_MASK;
+  }
+  // Same trap as the CPC texture: a surface with an alpha channel blits
+  // *blended* by default, so this straight frame handoff was alpha-compositing
+  // every pixel for no visible effect. The ring holds opaque CPC frames.
+  if (!SDL_getenv("KONCPC_BLEND")) {
+    SDL_SetSurfaceBlendMode(g_cpc_ring[g_ring_front], SDL_BLENDMODE_NONE);
   }
   SDL_BlitSurface(g_cpc_ring[g_ring_front], nullptr, g_frontend, nullptr);
 }
@@ -458,9 +466,82 @@ int renderer_bpp(SDL_Renderer* sdl_renderer) {
 
 // TODO: Cleanup sw_scaling if really not needed
 namespace {
+// Wide-and-short panels (handhelds): the classic layout stacks full-width
+// chrome above and below the CPC, which on a 2.17:1 panel leaves the screen
+// height-limited and forces a non-integer downscale -- expensive in software
+// and soft to look at. In wide mode the chrome moves to a right-hand column
+// instead, so the CPC keeps its full height and lands pixel-exact.
+//
+// Enabled with KONCPC_WIDE=1. Geometry only: the ImGui bars still draw where
+// they always did until the vertical layout lands.
+// Pixels to keep clear at every edge on a rounded-corner panel.
+int wide_safe_inset() {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* v = SDL_getenv("KONCPC_SAFE_INSET");
+    cached = v ? SDL_atoi(v) : 16;
+    if (cached < 0) cached = 0;
+  }
+  return cached;
+}
+
+bool wide_layout_enabled() {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* v = SDL_getenv("KONCPC_WIDE");
+    cached = (v && v[0] == '1') ? 1 : 0;
+  }
+  return cached == 1;
+}
+
+}  // namespace
+
+bool video_wide_layout() { return wide_layout_enabled(); }
+
+// Handheld panels are physically tiny but high-DPI (4.1" at 568x1232 is roughly
+// 336 dpi), so desktop-sized controls are unusably small and untappable.
+// KONCPC_UI_SCALE overrides; 3.0 is the default in wide mode.
+static int g_cpc_x = 0, g_cpc_y = 0, g_cpc_w = 0, g_cpc_h = 0;
+void video_cpc_rect(int& x, int& y, int& w, int& h) {
+  x = g_cpc_x; y = g_cpc_y; w = g_cpc_w; h = g_cpc_h;
+}
+
+int video_safe_inset() { return wide_layout_enabled() ? wide_safe_inset() : 0; }
+
+float video_ui_scale() {
+  if (!wide_layout_enabled()) return 0.0f;  // 0 = leave the host scale alone
+  static float cached = -1.0f;
+  if (cached < 0.0f) {
+    const char* v = SDL_getenv("KONCPC_UI_SCALE");
+    cached = v ? static_cast<float>(SDL_atof(v)) : 3.0f;
+    if (cached < 0.5f) cached = 0.5f;
+  }
+  return cached;
+}
+int video_side_panel_width() {
+  return wide_layout_enabled() ? devtools_panel_width : 0;
+}
+
+namespace {
+
 void compute_scale(video_plugin* t, int w, int h) {
   int win_width, win_height;
   SDL_GetWindowSize(mainSDLWindow, &win_width, &win_height);
+  if (wide_layout_enabled()) {
+    // Rounded corners clip the outermost pixels. Keep a safe inset so nothing
+    // meaningful lands in the curve.
+    int const inset = wide_safe_inset();
+    win_width = max(1, win_width - 2 * inset);
+    win_height = max(1, win_height - 2 * inset);
+    // Reserve everything the CPC does not need as a side column, and drop the
+    // horizontal bars. h is the source height (540 with doubled scanlines), so
+    // asking for exactly that keeps the vertical scale at 1:1.
+    // The CPC is height-fitted and centred; the space left over at each side
+    // becomes a control column, so nothing is reserved asymmetrically here.
+    devtools_panel_width = 0;
+    topbar_height = 0;
+    bottombar_height = 0;
+  }
   if (devtools_panel_width > 0) {
     win_width = max(1, win_width - devtools_panel_width);
   }
@@ -505,10 +586,26 @@ void compute_scale(video_plugin* t, int w, int h) {
     // Center in available area — offset can be negative (cropping)
     float x_offset = 0.5f * (win_width - t->width);
     float y_offset = 0.5f * (win_height - t->height);
-    if (devtools_panel_width > 0) x_offset = 0;
+    // Flush-left is right for a DevTools dock on a desktop, but a handheld
+    // panel has rounded corners that eat the extreme edges, so centre the
+    // image in whatever the chrome left over.
+    if (devtools_panel_width > 0 && !wide_layout_enabled()) x_offset = 0;
     if (topbar_height > 0) y_offset += static_cast<float>(topbar_height);
+    if (wide_layout_enabled()) {
+      // The available area was reduced by the safe inset, so shift back inside
+      // it -- otherwise centring lands the image partly under the bezel.
+      float const inset = static_cast<float>(wide_safe_inset());
+      x_offset += inset;
+      y_offset += inset;
+      if (x_offset < inset) x_offset = inset;
+      if (y_offset < inset) y_offset = inset;
+    }
     t->x_offset = x_offset;
     t->y_offset = y_offset;
+    g_cpc_x = static_cast<int>(x_offset);
+    g_cpc_y = static_cast<int>(y_offset);
+    g_cpc_w = disp_w;
+    g_cpc_h = disp_h;
     t->x_scale = w / static_cast<float>(disp_w);
     t->y_scale = h / static_cast<float>(disp_h);
   } else {
@@ -623,7 +720,7 @@ SDL_Surface* gpu_direct_init(video_plugin* t, int scale, bool fs) {
 
   // UI chrome on the SDL_GPU device, with detached windows (viewports).
   if (!ui_host().gpu_attach(mainSDLWindow, /*viewports=*/true,
-                            koncpc_window_content_scale(mainSDLWindow))) {
+                            video_ui_scale() > 0.0f ? video_ui_scale() : koncpc_window_content_scale(mainSDLWindow))) {
     video_gpu_shutdown();
     SDL_DestroyWindow(mainSDLWindow);
     mainSDLWindow = nullptr;
@@ -1639,14 +1736,24 @@ void sdlr_present(const video_plugin* t) {
   video_capture_if_pending();
 
   SDL_RenderPresent(renderer);
+  drm_present_frame(renderer);  // scan out to /dev/dri/card0 when KONCPC_DRM=1
 }
 }  // namespace
 
 namespace {
 SDL_Surface* sdlr_init(video_plugin* t, int scale, bool fs) {
+  // Initial creation normally derives the size from the scale factor; only
+  // reinit honours CPC.win_w/win_h. On a fixed-size panel that is wrong -- the
+  // scale-derived window is larger than the display, so everything downstream
+  // renders extra pixels and the presenter then has to scale them back down.
+  int init_w = CPC_RENDER_WIDTH * scale;
+  int init_h = CPC_VISIBLE_SCR_HEIGHT * scale;
+  if (wide_layout_enabled() && CPC.win_w > 0 && CPC.win_h > 0) {
+    init_w = static_cast<int>(CPC.win_w);
+    init_h = static_cast<int>(CPC.win_h);
+  }
   mainSDLWindow =
-      SDL_CreateWindow("konCePCja " VERSION_STRING, CPC_RENDER_WIDTH * scale,
-                       CPC_VISIBLE_SCR_HEIGHT * scale,
+      SDL_CreateWindow("konCePCja " VERSION_STRING, init_w, init_h,
                        (fs ? SDL_WINDOW_FULLSCREEN : 0) |
                            koncpc_test_window_flags() | SDL_WINDOW_RESIZABLE);
   if (!mainSDLWindow) return nullptr;
@@ -1661,7 +1768,7 @@ SDL_Surface* sdlr_init(video_plugin* t, int scale, bool fs) {
 
   // UI chrome on the SDL_Renderer (no detached windows on this backend).
   if (!ui_host().renderer_attach(mainSDLWindow, renderer,
-                                 koncpc_window_content_scale(mainSDLWindow))) {
+                                 video_ui_scale() > 0.0f ? video_ui_scale() : koncpc_window_content_scale(mainSDLWindow))) {
     SDL_DestroyRenderer(renderer);
     renderer = nullptr;
     SDL_DestroyWindow(mainSDLWindow);
@@ -1709,9 +1816,24 @@ void sdlr_flip(video_plugin* t) {
   SDL_SetTextureScaleMode(cpc_sdl_texture, CPC.scr_crt_aspect
                                                ? SDL_SCALEMODE_LINEAR
                                                : SDL_SCALEMODE_NEAREST);
+  // The CPC framebuffer is fully opaque, but RGBA32 textures default to
+  // SDL_BLENDMODE_BLEND — which makes a software renderer alpha-blend every
+  // pixel of a full-screen quad for no visible effect. Measured on the K230:
+  // this is the difference between ~10 and ~40+ Mpx/s.
+  if (!SDL_getenv("KONCPC_BLEND")) {
+    SDL_SetTextureBlendMode(cpc_sdl_texture, SDL_BLENDMODE_NONE);
+  }
 
   // Upload CPC framebuffer to SDL texture
   SDL_UpdateTexture(cpc_sdl_texture, nullptr, vid->pixels, vid->pitch);
+
+  // SDL's offscreen driver produces no input events, so the touchscreen is
+  // read directly and injected before the frame is built.
+  {
+    int tw = 0, th = 0;
+    SDL_GetWindowSize(mainSDLWindow, &tw, &th);
+    touch_evdev_poll(tw, th);
+  }
 
   sdlr_present(t);
 }
@@ -1744,9 +1866,18 @@ void sdlr_close() {
  * -------------------------------------------------------- */
 namespace {
 SDL_Surface* sdlr_swscale_init(video_plugin* t, int scale, bool fs) {
+  // Initial creation normally derives the size from the scale factor; only
+  // reinit honours CPC.win_w/win_h. On a fixed-size panel that is wrong -- the
+  // scale-derived window is larger than the display, so everything downstream
+  // renders extra pixels and the presenter then has to scale them back down.
+  int init_w = CPC_RENDER_WIDTH * scale;
+  int init_h = CPC_VISIBLE_SCR_HEIGHT * scale;
+  if (wide_layout_enabled() && CPC.win_w > 0 && CPC.win_h > 0) {
+    init_w = static_cast<int>(CPC.win_w);
+    init_h = static_cast<int>(CPC.win_h);
+  }
   mainSDLWindow =
-      SDL_CreateWindow("konCePCja " VERSION_STRING, CPC_RENDER_WIDTH * scale,
-                       CPC_VISIBLE_SCR_HEIGHT * scale,
+      SDL_CreateWindow("konCePCja " VERSION_STRING, init_w, init_h,
                        (fs ? SDL_WINDOW_FULLSCREEN : 0) |
                            koncpc_test_window_flags() | SDL_WINDOW_RESIZABLE);
   if (!mainSDLWindow) return nullptr;
@@ -1761,7 +1892,7 @@ SDL_Surface* sdlr_swscale_init(video_plugin* t, int scale, bool fs) {
 
   // UI chrome on the SDL_Renderer (no detached windows on this backend).
   if (!ui_host().renderer_attach(mainSDLWindow, renderer,
-                                 koncpc_window_content_scale(mainSDLWindow))) {
+                                 video_ui_scale() > 0.0f ? video_ui_scale() : koncpc_window_content_scale(mainSDLWindow))) {
     SDL_DestroyRenderer(renderer);
     renderer = nullptr;
     SDL_DestroyWindow(mainSDLWindow);
@@ -2053,6 +2184,10 @@ Uint64 s_fit_chrome_preserve_deadline = 0;
 // is honoured identically by topbar/bottombar set and clear.
 void resize_window_for_chrome() {
   if (!mainSDLWindow) return;
+  // On a fixed panel the window size is the display size; letting chrome
+  // changes resize it makes the render target mismatch the scanout and forces
+  // the presenter to resample every frame.
+  if (wide_layout_enabled()) return;
   if (SDL_GetTicks() < s_hold_window_size_until) return;
   int w = 0;
   int h = 0;
@@ -2223,6 +2358,11 @@ void video_fit_window_to_screen() {
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 void video_set_topbar(SDL_Surface* surface, int height) {
+  // Wide mode keeps the chrome in a side column, so the horizontal bars must
+  // stay at zero height. ImGui writes these every frame from its measured bar
+  // sizes; letting that through fought compute_scale's zeroing and made the
+  // CPC y-offset alternate between frames -- a visible vertical jump.
+  if (wide_layout_enabled()) return;
   if (!mainSDLWindow) return;
   topbar_surface = surface;
   topbar_height = height;
@@ -2231,6 +2371,11 @@ void video_set_topbar(SDL_Surface* surface, int height) {
 }
 
 void video_clear_topbar() {
+  // Wide mode keeps the chrome in a side column, so the horizontal bars must
+  // stay at zero height. ImGui writes these every frame from its measured bar
+  // sizes; letting that through fought compute_scale's zeroing and made the
+  // CPC y-offset alternate between frames -- a visible vertical jump.
+  if (wide_layout_enabled()) return;
   topbar_surface = nullptr;
   topbar_height = 0;
   if (mainSDLWindow) {
@@ -2242,6 +2387,11 @@ void video_clear_topbar() {
 int video_get_topbar_height() { return topbar_height; }
 
 void video_set_bottombar(int height) {
+  // Wide mode keeps the chrome in a side column, so the horizontal bars must
+  // stay at zero height. ImGui writes these every frame from its measured bar
+  // sizes; letting that through fought compute_scale's zeroing and made the
+  // CPC y-offset alternate between frames -- a visible vertical jump.
+  if (wide_layout_enabled()) return;
   if (!mainSDLWindow) return;
   bottombar_height = height;
   resize_window_for_chrome();
@@ -2457,9 +2607,18 @@ void dotmat_flip([[maybe_unused]] video_plugin* t) {
 
 namespace {
 SDL_Surface* swscale_gpu_init(video_plugin* t, int scale, bool fs) {
+  // Initial creation normally derives the size from the scale factor; only
+  // reinit honours CPC.win_w/win_h. On a fixed-size panel that is wrong -- the
+  // scale-derived window is larger than the display, so everything downstream
+  // renders extra pixels and the presenter then has to scale them back down.
+  int init_w = CPC_RENDER_WIDTH * scale;
+  int init_h = CPC_VISIBLE_SCR_HEIGHT * scale;
+  if (wide_layout_enabled() && CPC.win_w > 0 && CPC.win_h > 0) {
+    init_w = static_cast<int>(CPC.win_w);
+    init_h = static_cast<int>(CPC.win_h);
+  }
   mainSDLWindow =
-      SDL_CreateWindow("konCePCja " VERSION_STRING, CPC_RENDER_WIDTH * scale,
-                       CPC_VISIBLE_SCR_HEIGHT * scale,
+      SDL_CreateWindow("konCePCja " VERSION_STRING, init_w, init_h,
                        (fs ? SDL_WINDOW_FULLSCREEN : 0) |
                            koncpc_test_window_flags() | SDL_WINDOW_RESIZABLE);
   if (!mainSDLWindow) return nullptr;
@@ -2489,7 +2648,7 @@ SDL_Surface* swscale_gpu_init(video_plugin* t, int scale, bool fs) {
   // UI chrome on the SDL_GPU device — viewports disabled (see Phase 4
   // rationale).
   if (!ui_host().gpu_attach(mainSDLWindow, /*viewports=*/false,
-                            koncpc_window_content_scale(mainSDLWindow))) {
+                            video_ui_scale() > 0.0f ? video_ui_scale() : koncpc_window_content_scale(mainSDLWindow))) {
     video_gpu_shutdown();
     SDL_DestroyWindow(mainSDLWindow);
     mainSDLWindow = nullptr;
