@@ -1,9 +1,8 @@
-<img width="100%" alt="konCePCja - Amstrad CPC and Plus emulator - image features an amstrad computer displayed on a 90s PC screen" src="https://github.com/user-attachments/assets/d13b404a-bb2a-47cf-a096-9839a943fb77" />
-<!-- <img alt="konCePCja logo" width="300" src="resources/koncepcja-logo.png" /> -->
+<img alt="konCePCja logo" width="300" src="resources/koncepcja-logo.png" />
 
 # konCePCja — Amstrad CPC Emulator
 
-&copy; 2026 Cezar "ikari" Pokorski
+&copy; 2026 Cezar “ikari” Pokorski
 
 https://github.com/ikari-pl/konCePCja
 
@@ -16,7 +15,7 @@ https://github.com/ikari-pl/konCePCja
 konCePCja runs Amstrad CPC software on Linux, macOS and Windows. The CPC was
 an 8-bit home computer sold from 1984; konCePCja imitates the CPC464, CPC664,
 CPC6128 and the 6128 Plus, and plays the Plus Range cartridges, the GX4000
-console's games included.
+console’s games included.
 
 It is for two kinds of people:
 
@@ -68,7 +67,7 @@ machine and its BASIC.
 
   * **CPC464, CPC664, CPC6128**, with 64 KB to 576 KB of RAM, or a 4 MB
     expansion (Yarek-compatible)
-  * **6128 Plus**, with the Plus Range's extra hardware: 16 hardware sprites,
+  * **6128 Plus**, with the Plus Range’s extra hardware: 16 hardware sprites,
     the 4096-colour palette, DMA sound channels and programmable raster
     interrupts. GX4000 cartridges run on it. The Plus behaviour is checked
     against photographs and measurements of real hardware
@@ -83,7 +82,7 @@ machine and its BASIC.
 ### Add-ons
 
   * **M4 Board** — the Wi-Fi/SD-card board. A folder on your computer stands
-    in for the SD card, and the board's web interface runs on
+    in for the SD card, and the board’s web interface runs on
     `http://localhost:8080` (file browser, ROM management, reset and pause, a
     live picture of the screen). Works with `cpcxfer` and the M4 Board Android
     app
@@ -96,12 +95,12 @@ machine and its BASIC.
   * **AMX Mouse**
   * **Light guns** — Amstrad Magnum Phaser and Trojan Light Phazer, aimed with
     your mouse
-  * **Dobbertin SmartWatch** — a clock chip that reports your computer's time
+  * **Dobbertin SmartWatch** — a clock chip that reports your computer’s time
   * **RS-232 serial card**, with a terminal window
   * **HP 7470A pen plotter** on the serial port, with a live preview window
     and SVG export
   * **Printer port** — what the CPC prints is captured to a file
-  * **Multiface II** — the "stop button" freezer
+  * **Multiface II** — the “stop button” freezer
   * **Drive and tape sounds** — the motor hum, head clicks and loading
     screech, if you miss them
 
@@ -128,7 +127,7 @@ Tools that come with it:
     disc image
   * **Sector editor** — read and write single sectors
   * **Disc formatting** — blank discs in standard CPC, IBM and custom formats
-  * **Recording** — sound to WAV, the sound chip's registers to YM chiptune
+  * **Recording** — sound to WAV, the sound chip’s registers to YM chiptune
     files, video with sound to AVI, plus PNG frame sequences and animated GIFs
   * **Pokes** — game cheats in `.pok` format
   * **Session recording** — record everything you did and replay it later
@@ -172,7 +171,7 @@ What the debugger can do:
   * **IO breakpoints** — stop when the program talks to a hardware port
   * **Step in, over, out, and run-to** — by whole subroutine, not only one
     instruction at a time
-  * **Expressions** in WinAPE's syntax: registers, `peek()`, `ay()`, `crtc()`,
+  * **Expressions** in WinAPE’s syntax: registers, `peek()`, `ay()`, `crtc()`,
     bitwise operators
   * **Timers** — measure how long a stretch of code takes, in CPU cycles
   * **Memory search** — hex patterns with `??` wildcards, text, or
@@ -293,8 +292,8 @@ Pick one:
 
 | File | For | How |
 |---|---|---|
-| `koncepcja_<version>-1_amd64.deb` (Intel/AMD PCs), `koncepcja_<version>-1_arm64.deb` (ARM, e.g. Raspberry Pi 4/5 with a 64-bit OS) | Debian 12 or newer, Ubuntu 22.04 or newer, and distributions built on them (Linux Mint, Pop!_OS, Raspberry Pi OS 64-bit, ...) | `sudo apt install ./koncepcja_<version>-1_amd64.deb`, then start konCePCja from the applications menu or type `koncepcja` |
-| `konCePCja-<version>-x86_64.AppImage`, `konCePCja-<version>-aarch64.AppImage` | Any other distribution (Fedora, Arch, openSUSE, ...) with glibc 2.35 or newer, or when you don't want to install anything | `chmod +x konCePCja-*.AppImage` and run it. Nothing is installed; deleting the file removes it |
+| `koncepcja_<version>-1_amd64.deb` (Intel/AMD PCs), `koncepcja_<version>-1_arm64.deb` (ARM, e.g. Raspberry Pi 4/5 with a 64-bit OS) | Debian 12 or newer, Ubuntu 22.04 or newer, and distributions built on them (Linux Mint, Pop!_OS, Raspberry Pi OS 64-bit, …) | `sudo apt install ./koncepcja_<version>-1_amd64.deb`, then start konCePCja from the applications menu or type `koncepcja` |
+| `konCePCja-<version>-x86_64.AppImage`, `konCePCja-<version>-aarch64.AppImage` | Any other distribution (Fedora, Arch, openSUSE, …) with glibc 2.35 or newer, or when you don’t want to install anything | `chmod +x konCePCja-*.AppImage` and run it. Nothing is installed; deleting the file removes it |
 | `koncepcja-v<version>.tar.bz2` | Building it yourself | See [INSTALL.md](INSTALL.md) |
 
 To keep the settings you change in the app, give yourself a config file of
@@ -370,7 +369,7 @@ Multiface II ROM.
 
 ## Contributors
 
-konCePCja is written by Cezar "ikari" Pokorski, with thanks to:
+konCePCja is written by Cezar “ikari” Pokorski, with thanks to:
 
   * **[ASiC666](https://github.com/asic79)** — much of the Plus Range
     accuracy: interrupt, DMA, split-screen, palette and soft-scroll behaviour
