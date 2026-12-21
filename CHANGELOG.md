@@ -1,5 +1,33 @@
 # Changelog
 
+## [6.10.0](https://github.com/ikari-pl/konCePCja/compare/v6.9.1...v6.10.0) (2026-12-21)
+
+
+### Features
+
+* **ipc:** cart status reports the cartridge's .xpr block (beads-lfh8, beads-d5nw) ([916317a](https://github.com/ikari-pl/konCePCja/commit/916317a648a9ade5c6e75d5f4b2684389d8c5113))
+* **picogx:** .xpr carts up to 1.5 MB and the block switch, measured on a GX4000 ([#213](https://github.com/ikari-pl/konCePCja/issues/213)) ([aaa3fe4](https://github.com/ikari-pl/konCePCja/commit/aaa3fe4cdc0ce9a81a25edad013dce24c35e937b))
+
+
+### Bug Fixes
+
+* **asic:** bytes 5 to 7 of a Plus sprite write its magnification too ([#231](https://github.com/ikari-pl/konCePCja/issues/231)) ([c36f217](https://github.com/ikari-pl/konCePCja/commit/c36f217f885590cede2ef5a7cc1f11092b44b989))
+* **asic:** the Plus registers read back what a GX4000 gives ([#237](https://github.com/ikari-pl/konCePCja/issues/237)) ([b7b8da0](https://github.com/ikari-pl/konCePCja/commit/b7b8da0cacb30b1d9eee1674b8a039f02a5ac2ae))
+* **asic:** the Plus sound DMA takes no time from the CPU ([#247](https://github.com/ikari-pl/konCePCja/issues/247)) ([5ab0739](https://github.com/ikari-pl/konCePCja/commit/5ab0739a3c7d488aa16efc1a692ff3cb338f2a5b))
+* **asic:** the raster interrupt fires at the programmed line's HSYNC, as a GX4000 ([#218](https://github.com/ikari-pl/konCePCja/issues/218)) ([1a938b9](https://github.com/ikari-pl/konCePCja/commit/1a938b9dbf9debc9cc05303998eeac3fadea7cbb))
+* **asic:** the sound DMA's LOOP goes back to the instruction after REPEAT ([#227](https://github.com/ikari-pl/konCePCja/issues/227)) ([71c9aee](https://github.com/ikari-pl/konCePCja/commit/71c9aeef72f14592b00a059a8ce34ac92b829ef3))
+* **asic:** the sound DMA's REPEAT n runs the loop n times, not n + 1 ([#235](https://github.com/ikari-pl/konCePCja/issues/235)) ([0690c91](https://github.com/ikari-pl/konCePCja/commit/0690c91e9f3ff49f4749b1415581fb91c42393da)), closes [#234](https://github.com/ikari-pl/konCePCja/issues/234)
+* **asic:** the vertical soft scroll counts its own rows, as a GX4000 ([#245](https://github.com/ikari-pl/konCePCja/issues/245)) ([00a689f](https://github.com/ikari-pl/konCePCja/commit/00a689f39a825e5caa85d55772428bcf2e98b890))
+* **audio:** the AY's measured volume curve and a band-limited resampling ([#221](https://github.com/ikari-pl/konCePCja/issues/221)) ([f06fcc2](https://github.com/ikari-pl/konCePCja/commit/f06fcc25e703cdc3cfde8c37dccf60214e8c1fec))
+* **crtc:** a Plus split has to be set before the display of its line ends, as on a GX4000 ([#225](https://github.com/ikari-pl/konCePCja/issues/225)) ([9905bb2](https://github.com/ikari-pl/konCePCja/commit/9905bb21cd429d22849706028a1a39ac9913d8a1))
+* **crtc:** a Plus split on the frame's last line starts the next frame ([#239](https://github.com/ikari-pl/konCePCja/issues/239)) ([872d245](https://github.com/ikari-pl/konCePCja/commit/872d2457298ada9e0c4b99403fa8c4f08ea7e8bc))
+* **ipc:** refuse reset before the machine is built (beads-nzhe) ([#216](https://github.com/ikari-pl/konCePCja/issues/216)) ([6280d2f](https://github.com/ikari-pl/konCePCja/commit/6280d2fa1f6ed846819695c12f0ad5fba2f61e17))
+* **ipc:** wait for the first GUI window during startup ([#251](https://github.com/ikari-pl/konCePCja/issues/251)) ([18e2329](https://github.com/ikari-pl/konCePCja/commit/18e2329d0f817c7d4dad3bf43dff2231e775f143))
+* **video:** show Plus sprites that begin left of or above the display ([#229](https://github.com/ikari-pl/konCePCja/issues/229)) ([6557694](https://github.com/ikari-pl/konCePCja/commit/6557694869f5c2e9be533be12b26c30b30cea435))
+* **video:** sprites keep their Y when the display begins above the canvas ([#224](https://github.com/ikari-pl/konCePCja/issues/224)) ([1b29eda](https://github.com/ikari-pl/konCePCja/commit/1b29edaa2c21d5e5afaf9bba467557f07235e7dc))
+* **z80:** a halted Z80 grants BUSRQ, so the Plus DMA runs during HALT ([#243](https://github.com/ikari-pl/konCePCja/issues/243)) ([29d3938](https://github.com/ikari-pl/konCePCja/commit/29d393888e74096ba0db0cf672c882fad08174ea))
+* **z80:** an interrupt after EX (SP),HL or INC rr is served 1 us sooner ([#233](https://github.com/ikari-pl/konCePCja/issues/233)) ([800656e](https://github.com/ikari-pl/konCePCja/commit/800656e883217fcc7a634281db03e4978f5cddd3))
+
 ## [6.9.1](https://github.com/ikari-pl/konCePCja/compare/v6.9.0...v6.9.1) (2026-12-08)
 
 
