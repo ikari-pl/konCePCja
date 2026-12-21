@@ -1,6 +1,6 @@
 # konCePCja - Agent Instructions
 
-Amstrad CPC emulator based on Caprice32, with Dear ImGui interface and IPC debugging support.
+Amstrad CPC emulator with a Dear ImGui interface and IPC debugging support. It began as a fork of Caprice32; every inherited file has since been replaced (see `NOTICE.md`).
 
 ## Project Structure
 
