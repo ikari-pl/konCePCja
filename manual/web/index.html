@@ -62,8 +62,8 @@ img{max-width:100%; display:block}
 .headline .em{ color:var(--red) }
 .subhead{ font-style:italic; font-size:clamp(16px,2.4vw,22px); max-width:740px;
   margin:.4em auto 1em; color:#3a3327; }
-.hero img.logo{ width:min(360px,72%); margin:6px auto 0;
-  filter:drop-shadow(8px 8px 0 rgba(0,0,0,.25)); }
+.hero img.hero-shot{ width:min(100%,860px); height:auto; margin:8px auto 0;
+  border:3px solid var(--ink); box-shadow:8px 8px 0 rgba(0,0,0,.3); }
 
 /* starburst NEW! badge */
 .burst{ position:absolute; top:-12px; right:-19px; width:118px; height:118px;
@@ -198,38 +198,38 @@ img{max-width:100%; display:block}
     <p class="kicker">The complete CPC, faithfully reborn for your modern machine</p>
     <h1 class="headline">The Amstrad CPC<br><span class="em">Lives Again!</span></h1>
     <p class="subhead">Every chip. Every quirk. Every colour. Plus a debugger that would have made 1985 weep with joy.</p>
-    <img class="logo" src="../images/koncepcja-logo.png" alt="konCePCja — an Amstrad CPC on screen">
+    <img class="hero-shot" src="../images/hero.webp" width="1600" height="900" alt="Pixel-art desk with a 1990s PC, its monitor showing an Amstrad CPC running in konCePCja">
   </section>
 
   <section class="article">
-    <h2>Stone me — it's the whole machine!</h2>
+    <h2>Stone me — it’s the whole machine!</h2>
     <div class="body">
-      <p class="lead"><strong>konCePCja</strong> is a from-the-silicon-up emulator of the Amstrad CPC — the 464, the 664, the 6128, and the snazzy 6128 Plus — built on the venerable Caprice32 core and dragged kicking and screaming into the present day with a modern interface and a developer's toolkit that is, frankly, the dog's danglies.</p>
+      <p class="lead"><strong>konCePCja</strong> is a from-the-silicon-up emulator of the Amstrad CPC — the 464, the 664, the 6128, and the snazzy 6128 Plus — begun as a Caprice32 fork, since rebuilt clean-room with every inherited file replaced, and dragged kicking and screaming into the present day with a modern interface and a developer’s toolkit that is, frankly, the dog’s danglies.</p>
 
-      <p>It doesn't just <em>pretend</em> to be a CPC. The Z80A runs the full instruction set. The Gate Array does its palette and ROM-banking conjuring. The CRTC — all four flavours, 6845 through to the AMS40489 — keeps the raster honest. The PSG sings through three channels and an envelope generator, and the uPD765 floppy controller spins your discs exactly as cantankerously as the real thing.</p>
+      <p>It doesn’t just <em>pretend</em> to be a CPC. The Z80A runs the full instruction set. The Gate Array does its palette and ROM-banking conjuring. The CRTC — all four flavours, 6845 through to the AMS40489 — keeps the raster honest. The PSG sings through three channels and an envelope generator, and the uPD765 floppy controller spins your discs exactly as cantankerously as the real thing.</p>
 
       <figure class="plate tilt">
         <img src="../images/main-display.png" alt="konCePCja running a BASIC colour demo">
         <figcaption>&gt; BASIC 1.1, Ready. A few lines of FOR/PEN/PRINT and the borders are dancing — just like 1985.</figcaption>
       </figure>
 
-      <p class="pull">"A debugger that would have made 1985 weep with joy."</p>
+      <p class="pull">“A debugger that would have made 1985 weep with joy.”</p>
 
-      <p>Press <strong>F12</strong> and the curtain lifts. A full debugger swings into view: live Z80 registers, a disassembler that follows the program counter, a hex editor over all 64K, breakpoints and watchpoints, an I/O-port trap, and live windows onto the video and audio hardware. There's even an integrated Z80 assembler — type your code, hit Assemble, and watch it run.</p>
+      <p>Press <strong>F12</strong> and the curtain lifts. A full debugger swings into view: live Z80 registers, a disassembler that follows the program counter, a hex editor over all 64K, breakpoints and watchpoints, an I/O-port trap, and live windows onto the video and audio hardware. There’s even an integrated Z80 assembler — type your code, hit Assemble, and watch it run.</p>
 
       <figure class="plate tilt2">
         <img src="../images/devtools-assembler.png" alt="The built-in Z80 assembler with code">
         <figcaption>&gt; The built-in assembler — write Z80, assemble straight into memory, with syntax highlighting and a two-pass symbol table.</figcaption>
       </figure>
 
-      <p>Want to drive it from a script? An IPC protocol on a TCP port lets you pause, poke, step, set breakpoints, and grab screenshots from the outside — perfect for automated testing or a cheeky bit of reverse-engineering. There's a telnet console that mirrors the CPC's text output, and an M4 Board with its own web file-manager.</p>
+      <p>Want to drive it from a script? An IPC protocol on a TCP port lets you pause, poke, step, set breakpoints, and grab screenshots from the outside — perfect for automated testing or a cheeky bit of reverse-engineering. There’s a telnet console that mirrors the CPC’s text output, and an M4 Board with its own web file-manager.</p>
 
       <figure class="plate tilt">
         <img src="../images/devtools-video-state.png" alt="The video-state window showing CRTC and Gate Array registers">
         <figcaption>&gt; Live video state: every CRTC register, the Gate Array mode, ROM/RAM config and selected pen — updated frame by frame.</figcaption>
       </figure>
 
-      <p>And the peripherals! The Digiblaster and AmDrum DACs, the Dobbertin SmartWatch, the AMX and Symbiface II mice, an IDE hard disc, a real-time clock, the M4 Board, a light gun — even procedurally-generated disc-drive clatter for that authentic <em>whirr-chunk</em>. It loads DSK, CDT, SNA, CPR and IPF, runs on Mac, Linux and Windows, and costs precisely nothing.</p>
+      <p>And the peripherals! The Digiblaster and AmDrum DACs, the Dobbertin SmartWatch, the AMX and Symbiface II mice, an IDE hard disc, a real-time clock, the M4 Board, a light gun — even procedurally generated disc-drive clatter for that authentic <em>whirr-chunk</em>. It loads discs, tapes, cartridges and snapshots — flux images and ZIP archives too — runs on Mac, Linux and Windows, and costs precisely nothing.</p>
     </div>
   </section>
 
@@ -242,7 +242,7 @@ img{max-width:100%; display:block}
         <li><b>Built-in Z80 assembler</b> — two-pass, with symbols, straight into memory</li>
         <li><b>Scripting &amp; automation</b> — IPC protocol, telnet console, M4 web file-manager</li>
         <li><b>Heaps of peripherals</b> — DACs, mice, RTCs, IDE, light gun, Multiface II</li>
-        <li><b>All the formats</b> — DSK, EDSK, CDT, SNA, CPR, IPF</li>
+        <li><b>All the formats</b> — DSK, EDSK, IPF, SCP, HFE, KryoFlux STREAM, A2R, CDT, VOC, SNA, CPR, ZIP</li>
       </ul></div>
     </aside>
     <aside class="box spex">
@@ -254,7 +254,7 @@ img{max-width:100%; display:block}
         <div class="row"><span>Modes</span><b>0 / 1 / 2</b></div>
         <div class="row"><span>Colours</span><b>27 (4096 on Plus)</b></div>
         <div class="row"><span>Sound</span><b>AY-3-8912, 3ch</b></div>
-        <div class="row"><span>Disc</span><b>uPD765A, 3"</b></div>
+        <div class="row"><span>Disc</span><b>uPD765A, 3″</b></div>
         <div class="row"><span>Licence</span><b><a href="https://github.com/ikari-pl/konCePCja/blob/master/LICENSE.md">Source-available</a></b></div>
       </div>
     </aside>
@@ -277,7 +277,7 @@ img{max-width:100%; display:block}
   </section>
 
   <div class="price">
-    <span><b>Price:</b> Nowt (it's free!)</span>
+    <span><b>Price:</b> Nowt (it’s free!)</span>
     <span><b>Machines:</b> 464 · 664 · 6128 · Plus</span>
     <span><b>Host:</b> Mac · Linux · Windows</span>
     <span><b>Out:</b> Now</span>
@@ -313,12 +313,13 @@ img{max-width:100%; display:block}
       </a>
       <a class="dl" href="https://github.com/ikari-pl/konCePCja/releases/latest">
         <span class="os">Linux <span class="arr">&#9656;</span></span>
-        <span class="file">source tarball &middot; build with make</span>
+        <span class="file">.deb &middot; AppImage &middot; x86-64 and ARM64</span>
       </a>
       </div>
       <p class="dlnote">Every link points at the latest release, so they never go
-      stale. Linux ships as source for now &mdash; <code>make</code> and you are
-      away. <a href="https://github.com/ikari-pl/konCePCja/releases">All releases and release notes &#9656;</a></p>
+      stale. The Linux packages carry the version in their names, so that link
+      opens the release page: take the <code>.deb</code> for Debian and Ubuntu, the
+      AppImage for anything else. <a href="https://github.com/ikari-pl/konCePCja/releases">All releases and release notes &#9656;</a></p>
     </div>
   </section>
 
@@ -340,7 +341,7 @@ img{max-width:100%; display:block}
 // Fetched at runtime rather than baked in at build time on purpose: the Pages
 // site rebuilds on push, but releases are cut separately, so a baked-in version
 // would silently go stale between the two. The download links above do not
-// depend on this -- they use GitHub's /releases/latest/download/ permalinks and
+// depend on this — they use GitHub’s /releases/latest/download/ permalinks and
 // resolve correctly with JavaScript disabled or the API rate-limited.
 //
 // sessionStorage cache avoids burning the unauthenticated API rate limit
@@ -350,7 +351,7 @@ img{max-width:100%; display:block}
   var date = document.getElementById('reldate');
   if (!ver) return;
 
-  var CACHE_KEY = 'koncepcja-releast-meta';
+  var CACHE_KEY = 'koncepcja-release-meta';
   var CACHE_TTL  = 10 * 60 * 1000;  // 10 min
 
   function render(tag, publishedAt) {
