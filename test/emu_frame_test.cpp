@@ -239,6 +239,11 @@ TEST_F(EmuFramePacingTest, FrameskipOffNeverSkips) {
 TEST_F(EmuFramePacingTest, PacedFramesReportTheirSleep) {
   uint8_t rows[16];
   for (auto& r : rows) r = 0xFF;
+  // The first frame ends just after reset. The next one starts while
+  // kIdle is still programming the CRTC. Measure three full frames, like
+  // the ones the pacer will see (beads-uzkd).
+  for (int i = 0; i < 2; ++i)
+    subcycle_bridge_frame(rows, nullptr, /*limit=*/false);
   // The pacer only sleeps for the part of each 20 ms period a frame leaves
   // unused. A -O0 or MSVC Debug runner can take most of a period to emulate
   // one frame, so assuming headroom made this test flaky there (beads-6tr9).
