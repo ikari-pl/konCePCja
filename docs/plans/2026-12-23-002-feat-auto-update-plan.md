@@ -15,7 +15,7 @@
 - Feed URL, compiled in and in `Info.plist`: `https://koncepcja.link/appcast.xml`. It never changes.
 - The updater exists only when the build has `KONCPC_RELEASE_BUILD=1`. That sets `-DKONCPC_UPDATER`, and only the release jobs of `macos.yml`, `msvc.yml` and `linux-packages.yml` set it. The UI-free build (`KONCPC_MODERN_UI=0`) never compiles it in.
 - Hard off, even in a release build: `g_headless`, `-E`, `-B`, `-a KONCPC_EXIT`, `KONCPC_NO_DIALOGS=1`, `--connect`, `KONCPC_NO_UPDATE_CHECK=1`.
-- At most one automatic check per 86400 s. The first automatic check comes no earlier than 30 s after startup.
+- Automatic check schedule (owner, 2026-12-23): one check 30 s after each launch, then two more that day at S + (M−S)/3 and S + 2(M−S)/3 (S = launch-check time, M = next local midnight). Running across midnight: the new day starts with a check at midnight, then its thirds. A slot less than 1800 s after the previous check, or past M, is dropped. A failed check waits for the next slot. Same schedule on macOS (drives Sparkle's `checkForUpdatesInBackground`).
 - Consent is asked once, on the second launch. Until the user answers "yes", nothing is fetched automatically. "Check now" always works, and does not count as consent.
 - The feed response is capped at 256 KiB, and a fetch times out after 15 s.
 - Feed and release-page links are opened only when they start with `https://github.com/ikari-pl/konCePCja/` or `https://koncepcja.link/`.
@@ -26,7 +26,7 @@
 
 ## Review Focus
 
-1. **Wall clock set backwards** (`now < last_check`): the check is due, not suppressed for years. → Task 1 `CheckDueWhenClockWentBackwards`.
+1. **Wall clock set backwards, or a saved `last_check` in the future:** the schedule ignores `last_check`, so checks still happen, and a failing check never loops. → Task 3 `FutureLastCheckDoesNotSpin`.
 2. **Captive portal or HTML error page with HTTP 200:** it parses to no items. The result is "couldn't check", with no offer and no crash. → Task 1 `HtmlPageIsNotAFeed`, Task 3 `PortalPageReportsCouldNotCheck`.
 3. **A feed link pointing elsewhere** (`http://`, a foreign host, `javascript:`): it is never opened. The release-page URL built from the version is used instead. → Task 1 `ForeignLinkFallsBackToReleasePage`.
 4. **A skipped version superseded by a newer one** (skipped 6.11.0, feed has 6.11.1): 6.11.1 is offered. → Task 1 `NewerThanSkippedIsOffered`.
@@ -50,9 +50,9 @@
   - `std::string safe_link(const std::string& link, const Version& v)`: returns `link` if it is on the allow list, otherwise `https://github.com/ikari-pl/konCePCja/releases/tag/v{v}`.
   - `enum class Consent : int { NotAsked = -1, No = 0, Yes = 1 };`
   - `struct Gate { bool release_build, headless, scripted_exit, no_dialogs, connect_frontend, env_no_update; };` and `bool updates_allowed(const Gate&)`.
-  - `bool check_due(Consent c, int64_t last_check, int64_t now)`: true only when `c == Yes` and (`now - last_check >= kCheckIntervalSec` or `now < last_check`).
+  - Schedule (replaces `check_due`, changed 2026-12-23): `std::vector<int64_t> day_slots(int64_t start, int64_t next_midnight)` — `start` plus up to two more at the thirds of `[start, next_midnight)`, each dropped if under `kMinCheckGapSec = 1800` after the previous slot. Automatic checks still need `Consent::Yes`.
   - `bool should_ask_consent(Consent c, int launches)`: true only when `c == NotAsked && launches >= 2`.
-  - `constexpr std::size_t kMaxFeedBytes = 256 * 1024; constexpr int64_t kCheckIntervalSec = 86400; constexpr int kStartupDelaySec = 30; inline constexpr const char* kFeedUrl = "https://koncepcja.link/appcast.xml";`
+  - `constexpr std::size_t kMaxFeedBytes = 256 * 1024; constexpr int64_t kMinCheckGapSec = 1800; constexpr int kStartupDelaySec = 30; inline constexpr const char* kFeedUrl = "https://koncepcja.link/appcast.xml";`
 
 - [ ] **Step 1: Write the failing tests** in `test/update_core_test.cpp`, suite `UpdateCore`. Fixture strings sit inline:
   - `ParsesPlainAndVPrefixed`: `parse_version("6.10.0")` and `parse_version("v6.10.0")` both give `{6,10,0}`. `"latest"`, `"6.10"`, `"6.10.0-rc1"` and `" 6.10.0"` give `nullopt`.
@@ -66,8 +66,7 @@
   - `NewerThanSkippedIsOffered`: skipped 6.11.0, items 6.11.0 and 6.11.1 → 6.11.1.
   - `ForeignLinkFallsBackToReleasePage`: `safe_link` on `http://github.com/ikari-pl/konCePCja/x`, `https://evil.example/`, `javascript:alert(1)` and `https://github.com/ikari-pl/konCePCjaX/` gives `https://github.com/ikari-pl/konCePCja/releases/tag/v6.11.1`. `https://koncepcja.link/notes` is kept.
   - `GateEachSwitchTurnsItOff`: a `Gate` with only `release_build = true` is allowed. Each other flag set alone (with `release_build = true`) gives false. `release_build = false` alone gives false.
-  - `CheckDueRules`: `Yes` and 86400 s elapsed → true. 86399 s → false. `No` → false. `NotAsked` → false.
-  - `CheckDueWhenClockWentBackwards`: `Yes`, last_check = now + 1000 → true.
+  - `DaySlots`: launch 09:00:30 → three slots ending before midnight at the thirds; launch 23:50 → one slot; midnight start → 00:00, 08:00, 16:00.
   - `ConsentAskedOnSecondLaunch`: `(NotAsked, 1)` → false. `(NotAsked, 2)` → true. `(Yes, 5)` and `(No, 5)` → false.
 - [ ] **Step 2:** Run `make -j$(sysctl -n hw.ncpu) ARCH=macos test_runner && ./test_runner --gtest_filter='UpdateCore*'`. Expected: the build fails, because `update_core.h` doesn't exist yet.
 - [ ] **Step 3:** Implement `src/update_core.{h,cpp}`. Parse with a small tag scanner over `std::string_view` (find `<item>`…`</item>`, then attributes or child text within it), with no XML library. "Not an RSS document" means no `<rss` occurs in the first 512 bytes.
@@ -172,7 +171,7 @@
 - Create: `scripts/fetch-sparkle.sh`. It downloads Sparkle 2.x (pin the latest 2.x at implementation time: version + sha256 in the script) into `vendor/Sparkle/`, and is git-ignored like the SDL install.
 - Create: `src/updater_sparkle.mm` (`#if defined(KONCPC_UPDATER) && defined(__APPLE__)`)
 - Modify: `src/macos_menu.mm` (`wire_app_menu` inserts "Check for Updates…" after About, only when `updater_enabled()`)
-- Modify: `Makefile` (with `KONCPC_UPDATER` on macOS: `-F vendor/Sparkle -framework Sparkle`, rpath `@executable_path/../Frameworks`; in `macos_bundle`: copy `Sparkle.framework` into `Contents/Frameworks`; stamp `CFBundleShortVersionString` and `CFBundleVersion` from `$(KONCPC_VERSION)` with `plutil -replace` always; stamp `SUFeedURL`, `SUPublicEDKey` (from `$(SPARKLE_PUBLIC_KEY)`) and `SUScheduledCheckInterval=86400` only when `KONCPC_RELEASE_BUILD=1`; sign Sparkle inside-out before the app, without `--deep`)
+- Modify: `Makefile` (with `KONCPC_UPDATER` on macOS: `-F vendor/Sparkle -framework Sparkle`, rpath `@executable_path/../Frameworks`; in `macos_bundle`: copy `Sparkle.framework` into `Contents/Frameworks`; stamp `CFBundleShortVersionString` and `CFBundleVersion` from `$(KONCPC_VERSION)` with `plutil -replace` always; stamp `SUFeedURL`, `SUPublicEDKey` (from `$(SPARKLE_PUBLIC_KEY)`) and `SUScheduledCheckInterval=604800` (backstop; `updater_sparkle.mm` calls `checkForUpdatesInBackground` at each `day_slots` slot while `automaticallyChecksForUpdates` is on) only when `KONCPC_RELEASE_BUILD=1`; sign Sparkle inside-out before the app, without `--deep`)
 - Modify: `tools/macos_bundle_libs.sh` (skip `Sparkle.framework`)
 - Modify: `test/integrated/macos_package_smoke.sh` (when the bundle holds `Sparkle.framework`: run `codesign --verify --strict` on it, and check that `Info.plist` has a numeric `CFBundleVersion`, plus the `SUFeedURL` and `SUPublicEDKey` keys)
 

@@ -33,8 +33,12 @@ anything that phase C would have to undo.
 
 **Anti-goals (failure even if it technically works)**
 - **Nagging.** With several releases a day, a prompt per release is spam.
-  At most one check a day, one notice that covers every release since the
-  installed one, and a "Skip this version" button.
+  Checks are quiet (no prompt, only the notice), one notice covers every
+  release since the installed one, and there is a "Skip this version"
+  button. **Schedule (owner's call, 2026-12-23):** one check at each launch,
+  then two more that day, evenly spaced between the launch check and local
+  midnight; a session still running at midnight starts the next day the
+  same way (see §5.3).
 - **Any network traffic from scripted, headless or test runs.** That includes
   `-H`, `-E`, `-B`, `KONCPC_NO_DIALOGS=1`, the e2e suite and CI.
 - **A notice that interrupts.** No modal window over the emulator in the
@@ -79,7 +83,7 @@ anything that phase C would have to undo.
 
 | | What | Trade-off |
 |---|---|---|
-| **A (chosen now)** | Sparkle on macOS; on Windows and Linux the app reads the same appcast once a day and shows a notice in the topbar that links to the release | Every user is notified. Only Mac users get one-click installs. Moderate work |
+| **A (chosen now)** | Sparkle on macOS; on Windows and Linux the app reads the same appcast on the schedule of §5.3 and shows a notice in the topbar that links to the release | Every user is notified. Only Mac users get one-click installs. Moderate work |
 | B | Notice only, everywhere (no Sparkle) | Least work, but Mac users still install by hand |
 | C (target) | Sparkle + WinSparkle with a new Windows installer + AppImage update info | Every platform updates itself in place, but this is three projects |
 
@@ -147,7 +151,9 @@ of C that notifies everyone, and it puts the shared feed in place.
   seam in `src/updater.h` (§5.4), not Sparkle.
 - Native macOS menu (`macos_menu.mm`): **konCePCja ▸ Check for Updates…**
 - `Info.plist`: `SUFeedURL`, `SUPublicEDKey`, `SUScheduledCheckInterval =
-  86400`, `SUEnableAutomaticChecks` left unset. Sparkle then asks once, on
+  604800` (Sparkle's own timer is only a backstop: the app's day schedule,
+  §5.3, calls `checkForUpdatesInBackground` at each slot while automatic
+  checks are on), `SUEnableAutomaticChecks` left unset. Sparkle then asks once, on
   the second launch, whether to check automatically. **My call:** that is
   the conventional, polite default for something that contacts the network.
   The setting lives in Sparkle's defaults, and Settings shows the same
@@ -162,8 +168,14 @@ of C that notifies everyone, and it puts the shared feed in place.
 ### 5.3 Windows and Linux: the notice
 
 - **Checker** (`src/update_check.{h,cpp}`): it runs on its own thread at
-  most once every 24 h, a short time after startup (builder's call, ~30 s)
-  so it never competes with boot. It fetches the appcast, takes the newest
+  each launch, 30 s after startup so it never competes with boot, and then
+  twice more that day, at one third and two thirds of the time left between
+  the launch check and local midnight. A slot closer than 30 min to the
+  previous check, or past midnight, is dropped (a launch at 23:50 gets one
+  check). Still running at midnight: the new day begins with a check at
+  midnight and two more at its thirds (≈08:00, ≈16:00). A failed check does
+  not retry early; it waits for the next slot. The same schedule drives
+  Sparkle on macOS. It fetches the appcast, takes the newest
   `<item>` whose version is greater than the running version (numeric
   `X.Y.Z` comparison) and not the skipped version, and publishes
   `{version, link, notes link}` for the UI to read.
