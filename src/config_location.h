@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -72,7 +73,7 @@ inline std::string config_save_path(const std::string& loaded,
 //             __SHARE_PATH__ in the template.
 //  kOther     files the user names and the template leaves empty: the IDE
 //             images, the M4 SD folder, the serial capture files.
-enum class ConfigPathKind { kNotAPath, kUserData, kShipped, kOther };
+enum class ConfigPathKind : uint8_t { kNotAPath, kUserData, kShipped, kOther };
 
 inline ConfigPathKind config_path_kind(const std::string& section,
                                        const std::string& key) {
@@ -228,13 +229,19 @@ inline void move_user_files(const std::filesystem::path& src,
       return;
     }
     fs::create_directories(dst, ec);
-    if (ec) return fail(dst, ec);
+    if (ec) {
+      fail(dst, ec);
+      return;
+    }
     std::vector<fs::path> entries;
     for (fs::directory_iterator it(src, ec), end; !ec && it != end;
          it.increment(ec)) {
       entries.push_back(it->path());
     }
-    if (ec) return fail(src, ec);
+    if (ec) {
+      fail(src, ec);
+      return;
+    }
     for (const fs::path& e : entries) {
       move_user_files(e, dst / e.filename(), out);
     }
@@ -250,15 +257,24 @@ inline void move_user_files(const std::filesystem::path& src,
     return;
   }
   fs::create_directories(dst.parent_path(), ec);
-  if (ec) return fail(dst.parent_path(), ec);
+  if (ec) {
+    fail(dst.parent_path(), ec);
+    return;
+  }
   if (fs::is_symlink(st)) {
     fs::copy_symlink(src, dst, ec);
   } else {
     fs::copy_file(src, dst, fs::copy_options::none, ec);
   }
-  if (ec) return fail(src, ec);
+  if (ec) {
+    fail(src, ec);
+    return;
+  }
   fs::remove(src, ec);
-  if (ec) return fail(src, ec);
+  if (ec) {
+    fail(src, ec);
+    return;
+  }
   out.moved.push_back(src.string() + " -> " + dst.string());
 }
 
@@ -273,7 +289,7 @@ inline bool dir_is_writable(const std::string& dir) {
   if (!fs::is_directory(dir, ec) || ec) return false;
   const fs::path probe = fs::path(dir) / ".koncepcja-write-probe";
   {
-    std::ofstream f(probe, std::ios::binary);
+    const std::ofstream f(probe, std::ios::binary);
     if (!f) return false;
   }
   fs::remove(probe, ec);
