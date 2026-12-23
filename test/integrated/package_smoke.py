@@ -137,14 +137,24 @@ def main():
     with tempfile.TemporaryDirectory() as top:
         # An empty home and an empty working directory, apart: the program
         # looks for a config in both before it looks beside itself.
-        home = os.path.join(top, "home")
         work = os.path.join(top, "cwd")
-        os.makedirs(home)
         os.makedirs(work)
-        env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, "xdg"))
-        if os.name == "nt":
-            env.update(USERPROFILE=home, APPDATA=os.path.join(home, "AppData"))
 
+        # Each run gets a home of its own: a GUI exit saves the settings, and
+        # on macOS a config read from the app bundle is saved to the profile
+        # (config_location.h), which the next run would then load instead.
+        def fresh_home(name):
+            home = os.path.join(top, name)
+            os.makedirs(home)
+            run_env = dict(env)
+            run_env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, "xdg"))
+            if os.name == "nt":
+                run_env.update(
+                    USERPROFILE=home, APPDATA=os.path.join(home, "AppData")
+                )
+            return run_env
+
+        env = fresh_home("home")
         code, out = run(exe, ["--version"], work, env, 60)
         print(f"--version: {out.strip()}")
         if code != 0:
@@ -154,7 +164,7 @@ def main():
             fail(f"--version does not print 'konCePCja v{version}'", out)
 
         run_basic("GUI build, dummy drivers", exe, [], work, env, root)
-        run_basic("headless (-H)", exe, ["-H"], work, env, root)
+        run_basic("headless (-H)", exe, ["-H"], work, fresh_home("home-h"), root)
 
     print(f"PASS: {exe}")
 
