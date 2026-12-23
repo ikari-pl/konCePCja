@@ -1,0 +1,247 @@
+#include "update_core.h"
+
+#include <climits>
+#include <tuple>
+#include <utility>
+
+namespace update {
+
+namespace {
+
+constexpr std::string_view kAllowedPrefixes[] = {
+    "https://github.com/ikari-pl/konCePCja/",
+    "https://koncepcja.link/",
+};
+
+// How far into the input "<rss" must appear for it to count as a feed.
+constexpr std::size_t kRssSniffBytes = 512;
+
+bool is_space(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+std::string_view trim(std::string_view s) {
+  while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
+  while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
+  return s;
+}
+
+// Reads one run of decimal digits from the front of `s` into `out`.
+bool take_number(std::string_view& s, int& out) {
+  std::size_t i = 0;
+  long long value = 0;
+  while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+    value = (value * 10) + (s[i] - '0');
+    if (value > INT_MAX) return false;
+    ++i;
+  }
+  if (i == 0) return false;
+  out = static_cast<int>(value);
+  s.remove_prefix(i);
+  return true;
+}
+
+// The five predefined XML entities; anything else is left as written.
+std::string decode_entities(std::string_view s) {
+  static constexpr std::pair<std::string_view, char> kEntities[] = {
+      {"&amp;", '&'},  {"&lt;", '<'},    {"&gt;", '>'},
+      {"&quot;", '"'}, {"&apos;", '\''},
+  };
+  std::string out;
+  out.reserve(s.size());
+  while (!s.empty()) {
+    bool replaced = false;
+    if (s.front() == '&') {
+      for (const auto& [name, ch] : kEntities) {
+        if (s.substr(0, name.size()) == name) {
+          out.push_back(ch);
+          s.remove_prefix(name.size());
+          replaced = true;
+          break;
+        }
+      }
+    }
+    if (!replaced) {
+      out.push_back(s.front());
+      s.remove_prefix(1);
+    }
+  }
+  return out;
+}
+
+// The text of the first <name ...>text</name> in `body`. A self-closing
+// <name/> counts as absent.
+std::optional<std::string_view> element_text(std::string_view body,
+                                             std::string_view name) {
+  const std::string open = "<" + std::string(name);
+  const std::string close = "</" + std::string(name) + ">";
+  std::size_t pos = 0;
+  while ((pos = body.find(open, pos)) != std::string_view::npos) {
+    const std::size_t after = pos + open.size();
+    if (after >= body.size()) return std::nullopt;
+    const char c = body[after];
+    if (c != '>' && !is_space(c)) {  // a longer name, e.g. <linkx>
+      pos = after;
+      continue;
+    }
+    const std::size_t gt = body.find('>', after);
+    if (gt == std::string_view::npos) return std::nullopt;
+    if (body[gt - 1] == '/') return std::nullopt;
+    const std::size_t end = body.find(close, gt + 1);
+    if (end == std::string_view::npos) return std::nullopt;
+    return trim(body.substr(gt + 1, end - gt - 1));
+  }
+  return std::nullopt;
+}
+
+// The value of the first name="..." (or '...') attribute in `body`.
+std::optional<std::string_view> attribute_value(std::string_view body,
+                                                std::string_view name) {
+  std::size_t pos = 0;
+  while ((pos = body.find(name, pos)) != std::string_view::npos) {
+    std::size_t i = pos + name.size();
+    const bool starts_name = pos > 0 && is_space(body[pos - 1]);
+    pos = i;
+    if (!starts_name) continue;
+    while (i < body.size() && is_space(body[i])) ++i;
+    if (i >= body.size() || body[i] != '=') continue;
+    ++i;
+    while (i < body.size() && is_space(body[i])) ++i;
+    if (i >= body.size() || (body[i] != '"' && body[i] != '\'')) continue;
+    const char quote = body[i];
+    const std::size_t end = body.find(quote, i + 1);
+    if (end == std::string_view::npos) return std::nullopt;
+    return body.substr(i + 1, end - i - 1);
+  }
+  return std::nullopt;
+}
+
+// Sparkle writes these either as an <enclosure> attribute or as an element.
+std::optional<std::string_view> sparkle_field(std::string_view body,
+                                              std::string_view name) {
+  if (auto v = attribute_value(body, name)) return v;
+  return element_text(body, name);
+}
+
+std::optional<FeedItem> parse_item(std::string_view body) {
+  std::optional<std::string_view> ver =
+      sparkle_field(body, "sparkle:shortVersionString");
+  if (!ver) ver = sparkle_field(body, "sparkle:version");
+  if (!ver) return std::nullopt;
+  const std::optional<Version> version = parse_version(decode_entities(*ver));
+  if (!version) return std::nullopt;
+
+  FeedItem item;
+  item.version = *version;
+  if (auto link = element_text(body, "link")) {
+    item.link = decode_entities(*link);
+  }
+  if (auto notes = element_text(body, "sparkle:releaseNotesLink")) {
+    item.notes_link = decode_entities(*notes);
+  }
+  return item;
+}
+
+}  // namespace
+
+bool Version::operator<(const Version& o) const {
+  return std::tie(major, minor, patch) < std::tie(o.major, o.minor, o.patch);
+}
+
+bool Version::operator==(const Version& o) const {
+  return major == o.major && minor == o.minor && patch == o.patch;
+}
+
+std::string Version::to_string() const {
+  return std::to_string(major) + "." + std::to_string(minor) + "." +
+         std::to_string(patch);
+}
+
+std::optional<Version> parse_version(std::string_view s) {
+  if (!s.empty() && s.front() == 'v') s.remove_prefix(1);
+  Version v;
+  if (!take_number(s, v.major)) return std::nullopt;
+  if (s.empty() || s.front() != '.') return std::nullopt;
+  s.remove_prefix(1);
+  if (!take_number(s, v.minor)) return std::nullopt;
+  if (s.empty() || s.front() != '.') return std::nullopt;
+  s.remove_prefix(1);
+  if (!take_number(s, v.patch)) return std::nullopt;
+  if (!s.empty()) return std::nullopt;
+  return v;
+}
+
+std::vector<FeedItem> parse_appcast(std::string_view xml) {
+  std::vector<FeedItem> items;
+  if (xml.size() > kMaxFeedBytes) return items;
+  if (xml.substr(0, kRssSniffBytes).find("<rss") == std::string_view::npos) {
+    return items;
+  }
+
+  constexpr std::string_view kOpen = "<item";
+  constexpr std::string_view kClose = "</item>";
+  std::size_t pos = 0;
+  while ((pos = xml.find(kOpen, pos)) != std::string_view::npos) {
+    const std::size_t after = pos + kOpen.size();
+    if (after >= xml.size()) break;
+    if (xml[after] != '>' && !is_space(xml[after])) {  // e.g. <items>
+      pos = after;
+      continue;
+    }
+    const std::size_t end = xml.find(kClose, after);
+    if (end == std::string_view::npos) break;
+    if (auto item = parse_item(xml.substr(after, end - after))) {
+      items.push_back(std::move(*item));
+    }
+    pos = end + kClose.size();
+  }
+  return items;
+}
+
+std::optional<FeedItem> newest_offer(const std::vector<FeedItem>& items,
+                                     const Version& running,
+                                     const std::optional<Version>& skipped) {
+  std::optional<FeedItem> best;
+  for (const FeedItem& item : items) {
+    if (!(running < item.version)) continue;
+    if (skipped && item.version == *skipped) continue;
+    if (!best || best->version < item.version) best = item;
+  }
+  return best;
+}
+
+std::string safe_link(const std::string& link, const Version& v) {
+  bool printable = true;
+  for (const char c : link) {
+    const auto u = static_cast<unsigned char>(c);
+    if (u <= 0x20 || u == 0x7f) printable = false;
+  }
+  if (printable) {
+    const std::string_view view = link;
+    for (const std::string_view prefix : kAllowedPrefixes) {
+      if (view.substr(0, prefix.size()) == prefix) return link;
+    }
+  }
+  return "https://github.com/ikari-pl/konCePCja/releases/tag/v" + v.to_string();
+}
+
+bool updates_allowed(const Gate& g) {
+  return g.release_build && !g.headless && !g.scripted_exit && !g.no_dialogs &&
+         !g.connect_frontend && !g.env_no_update;
+}
+
+bool check_due(Consent c, int64_t last_check, int64_t now) {
+  if (c != Consent::Yes) return false;
+  if (now < last_check) return true;
+  // now >= last_check, so the unsigned difference is exact even when the
+  // signed one would overflow (a corrupt last_check far in the past).
+  const uint64_t elapsed =
+      static_cast<uint64_t>(now) - static_cast<uint64_t>(last_check);
+  return elapsed >= static_cast<uint64_t>(kCheckIntervalSec);
+}
+
+bool should_ask_consent(Consent c, int launches) {
+  return c == Consent::NotAsked && launches >= 2;
+}
+
+}  // namespace update

@@ -1,0 +1,200 @@
+/* The pure core of the update check: version parsing, the Sparkle appcast
+ * reader, which release to offer, the link allow list and the rules that
+ * decide whether a check may run at all. No test here touches the network;
+ * every feed is an inline string.
+ */
+
+#include "update_core.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
+
+namespace {
+
+using update::Consent;
+using update::FeedItem;
+using update::Gate;
+using update::Version;
+
+constexpr const char* kTwoItemFeed =
+    R"(<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>konCePCja</title>
+    <item>
+      <title>6.10.0</title>
+      <link>https://github.com/ikari-pl/konCePCja/releases/tag/v6.10.0</link>
+      <sparkle:releaseNotesLink>https://koncepcja.link/notes/6.10.0</sparkle:releaseNotesLink>
+      <enclosure url="https://example.invalid/a.dmg" sparkle:version="6.10.0" sparkle:shortVersionString="6.10.0" length="1" type="application/octet-stream"/>
+    </item>
+    <item>
+      <title>6.9.1</title>
+      <link>https://github.com/ikari-pl/konCePCja/releases/tag/v6.9.1</link>
+      <sparkle:releaseNotesLink>https://koncepcja.link/notes/6.9.1?a=1&amp;b=2</sparkle:releaseNotesLink>
+      <sparkle:version>6.9.1</sparkle:version>
+    </item>
+  </channel>
+</rss>
+)";
+
+std::vector<FeedItem> items(std::initializer_list<Version> versions) {
+  std::vector<FeedItem> out;
+  for (const Version& v : versions) out.push_back(FeedItem{v, "", ""});
+  return out;
+}
+
+TEST(UpdateCore, ParsesPlainAndVPrefixed) {
+  const auto plain = update::parse_version("6.10.0");
+  const auto prefixed = update::parse_version("v6.10.0");
+  ASSERT_TRUE(plain.has_value());
+  ASSERT_TRUE(prefixed.has_value());
+  EXPECT_EQ(*plain, (Version{6, 10, 0}));
+  EXPECT_EQ(*prefixed, (Version{6, 10, 0}));
+  EXPECT_EQ(plain->to_string(), "6.10.0");
+
+  EXPECT_FALSE(update::parse_version("latest").has_value());
+  EXPECT_FALSE(update::parse_version("6.10").has_value());
+  EXPECT_FALSE(update::parse_version("6.10.0-rc1").has_value());
+  EXPECT_FALSE(update::parse_version(" 6.10.0").has_value());
+  EXPECT_FALSE(update::parse_version("6.10.0 ").has_value());
+  EXPECT_FALSE(update::parse_version("").has_value());
+  EXPECT_FALSE(update::parse_version("6..0").has_value());
+  EXPECT_FALSE(update::parse_version("99999999999.0.0").has_value());
+}
+
+TEST(UpdateCore, ComparesNumerically) {
+  EXPECT_TRUE((Version{6, 9, 1} < Version{6, 10, 0}));
+  EXPECT_FALSE((Version{6, 10, 0} < Version{6, 9, 1}));
+  EXPECT_FALSE((Version{6, 10, 0} < Version{6, 10, 0}));
+}
+
+TEST(UpdateCore, ParsesTwoItemFeed) {
+  const auto feed = update::parse_appcast(kTwoItemFeed);
+  ASSERT_EQ(feed.size(), 2u);
+  EXPECT_EQ(feed[0].version, (Version{6, 10, 0}));
+  EXPECT_EQ(feed[0].link,
+            "https://github.com/ikari-pl/konCePCja/releases/tag/v6.10.0");
+  EXPECT_EQ(feed[0].notes_link, "https://koncepcja.link/notes/6.10.0");
+  EXPECT_EQ(feed[1].version, (Version{6, 9, 1}));
+  EXPECT_EQ(feed[1].link,
+            "https://github.com/ikari-pl/konCePCja/releases/tag/v6.9.1");
+  EXPECT_EQ(feed[1].notes_link, "https://koncepcja.link/notes/6.9.1?a=1&b=2");
+}
+
+TEST(UpdateCore, SkipsItemWithoutVersionAndLatestTag) {
+  const std::string xml =
+      "<rss version='2.0'><channel>"
+      "<item><link>https://koncepcja.link/a</link>"
+      "<enclosure sparkle:shortVersionString='latest' url='x'/></item>"
+      "<item><link>https://koncepcja.link/b</link></item>"
+      "<item><link>https://koncepcja.link/c</link>"
+      "<enclosure sparkle:shortVersionString='v6.11.0'/></item>"
+      "</channel></rss>";
+  const auto feed = update::parse_appcast(xml);
+  ASSERT_EQ(feed.size(), 1u);
+  EXPECT_EQ(feed[0].version, (Version{6, 11, 0}));
+  EXPECT_EQ(feed[0].link, "https://koncepcja.link/c");
+}
+
+TEST(UpdateCore, HtmlPageIsNotAFeed) {
+  EXPECT_TRUE(update::parse_appcast("<html><body>Login to Wi-Fi</body></html>")
+                  .empty());
+}
+
+TEST(UpdateCore, OversizedFeedIsRejected) {
+  std::string xml = kTwoItemFeed;
+  ASSERT_FALSE(update::parse_appcast(xml).empty());
+  xml.append(update::kMaxFeedBytes + 1 - xml.size(), ' ');
+  ASSERT_EQ(xml.size(), update::kMaxFeedBytes + 1);
+  EXPECT_TRUE(update::parse_appcast(xml).empty());
+}
+
+TEST(UpdateCore, NewestAboveRunning) {
+  const auto feed = items({{6, 9, 0}, {6, 10, 0}, {6, 9, 2}});
+  const auto offer = update::newest_offer(feed, Version{6, 9, 1}, std::nullopt);
+  ASSERT_TRUE(offer.has_value());
+  EXPECT_EQ(offer->version, (Version{6, 10, 0}));
+
+  EXPECT_FALSE(
+      update::newest_offer(feed, Version{6, 10, 0}, std::nullopt).has_value());
+}
+
+TEST(UpdateCore, SkippedIsNotOffered) {
+  const auto feed = items({{6, 9, 0}, {6, 10, 0}});
+  EXPECT_FALSE(update::newest_offer(feed, Version{6, 9, 1}, Version{6, 10, 0})
+                   .has_value());
+}
+
+TEST(UpdateCore, NewerThanSkippedIsOffered) {
+  const auto feed = items({{6, 11, 0}, {6, 11, 1}});
+  const auto offer =
+      update::newest_offer(feed, Version{6, 10, 0}, Version{6, 11, 0});
+  ASSERT_TRUE(offer.has_value());
+  EXPECT_EQ(offer->version, (Version{6, 11, 1}));
+}
+
+TEST(UpdateCore, ForeignLinkFallsBackToReleasePage) {
+  const Version v{6, 11, 1};
+  const std::string fallback =
+      "https://github.com/ikari-pl/konCePCja/releases/tag/v6.11.1";
+  EXPECT_EQ(update::safe_link("http://github.com/ikari-pl/konCePCja/x", v),
+            fallback);
+  EXPECT_EQ(update::safe_link("https://evil.example/", v), fallback);
+  EXPECT_EQ(update::safe_link("javascript:alert(1)", v), fallback);
+  EXPECT_EQ(update::safe_link("https://github.com/ikari-pl/konCePCjaX/", v),
+            fallback);
+  EXPECT_EQ(update::safe_link("", v), fallback);
+  EXPECT_EQ(update::safe_link("https://koncepcja.link/a b", v), fallback);
+  EXPECT_EQ(update::safe_link("https://koncepcja.link/a\nb", v), fallback);
+  EXPECT_EQ(update::safe_link("https://koncepcja.link/notes", v),
+            "https://koncepcja.link/notes");
+}
+
+TEST(UpdateCore, GateEachSwitchTurnsItOff) {
+  const Gate base{true, false, false, false, false, false};
+  EXPECT_TRUE(update::updates_allowed(base));
+
+  Gate g = base;
+  g.headless = true;
+  EXPECT_FALSE(update::updates_allowed(g));
+  g = base;
+  g.scripted_exit = true;
+  EXPECT_FALSE(update::updates_allowed(g));
+  g = base;
+  g.no_dialogs = true;
+  EXPECT_FALSE(update::updates_allowed(g));
+  g = base;
+  g.connect_frontend = true;
+  EXPECT_FALSE(update::updates_allowed(g));
+  g = base;
+  g.env_no_update = true;
+  EXPECT_FALSE(update::updates_allowed(g));
+
+  g = base;
+  g.release_build = false;
+  EXPECT_FALSE(update::updates_allowed(g));
+}
+
+TEST(UpdateCore, CheckDueRules) {
+  const int64_t last = 1'700'000'000;
+  EXPECT_TRUE(update::check_due(Consent::Yes, last, last + 86400));
+  EXPECT_FALSE(update::check_due(Consent::Yes, last, last + 86399));
+  EXPECT_FALSE(update::check_due(Consent::No, last, last + 86400));
+  EXPECT_FALSE(update::check_due(Consent::NotAsked, last, last + 86400));
+}
+
+TEST(UpdateCore, CheckDueWhenClockWentBackwards) {
+  const int64_t now = 1'700'000'000;
+  EXPECT_TRUE(update::check_due(Consent::Yes, now + 1000, now));
+}
+
+TEST(UpdateCore, ConsentAskedOnSecondLaunch) {
+  EXPECT_FALSE(update::should_ask_consent(Consent::NotAsked, 1));
+  EXPECT_TRUE(update::should_ask_consent(Consent::NotAsked, 2));
+  EXPECT_FALSE(update::should_ask_consent(Consent::Yes, 5));
+  EXPECT_FALSE(update::should_ask_consent(Consent::No, 5));
+}
+
+}  // namespace

@@ -28,6 +28,7 @@ The emulator program itself. The chips live in the subdirectories `hw/` (one `De
 | `m4board.*`, `m4board_http.*`, `m4board_web_assets.h`, `serial_interface.*`, `serial_config.h`, `plotter*.{h,cpp}`, `smartwatch.*`, `symbiface.*`, `amdrum.*`, `io_dispatch.*` | Peripherals that remain host code, and the I/O port handler registry. |
 | `z80_assembler.*`, `z80_disassembly.*`, `z80_opcode_table.*`, `asm_source.*`, `expr_parser.*`, `symfile.*`, `data_areas.*`, `search_engine.*`, `pokes.*`, `gfx_finder.*`, `debug_timers.*` | Debugger back ends: one master opcode table feeds both assembler and disassembler; expressions, symbols, memory search, pokes. |
 | `avi_recorder.*`, `wav_recorder.*`, `ym_recorder.*`, `gif_recorder.*`, `session_recording.*`, `savepng.*`, `tape_line_in.*` | Recording and capture: AVI, WAV, YM, GIF, PNG, `.ksr` session files, live tape input. |
+| `update_core.{h,cpp}` | The pure core of the update check (no network, files or clock): release version parsing, the Sparkle appcast reader, which release to offer, the feed-link allow list, and the gate, throttle and consent rules. |
 | `*_testable.h` (`imgui_ui_testable.h`, `trace_step_testable.h`, `ipc_config_save_testable.h`) | Pure logic split out of a UI or IPC file so a unit test can include it without ImGui, SDL or a machine. |
 | `si_rom.asm`, `si_rsx.asm`, `si_serial.asm`, `serial_com.asm` | Z80 sources for the emulated Serial Interface ROM and the CP/M `SERIAL.COM` tool (build notes are in each file's header). `si_rom.bin` is the assembled ROM. |
 

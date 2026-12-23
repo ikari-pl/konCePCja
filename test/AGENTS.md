@@ -23,6 +23,7 @@ the sub-cycle board live in `hw/`.
 | `frame_pacer_test.cpp`, `host_pacing_thread_test.cpp`, `remote_pacing_test.cpp` | The 50 Hz pacing decisions (own clock, no real sleeping, except the OS thread-wake measurement in `host_pacing_thread_test.cpp`). |
 | `stuck_z80_thread.h`, `test_bridge_rom.h` | Fixtures: a Z80 thread that never ends its frame, and a board brought up on a synthetic 32 KB ROM. |
 | `flux_encode_util.h`, `file_size_limit.h`, `timing_data.h` | Header-only helpers: synthetic disc builders, a scoped file-size limit for disk-full cases, Z80 timing tables. |
+| `update_core_test.cpp` | The update check's pure core: versions, appcast parsing from inline feeds, offer choice, link allow list, gate/throttle/consent rules. Nothing reaches the network. |
 | `version_source_test.cpp`, `licence_files_test.cpp` | Guard tests on repository files (version manifest, licence text), not on emulation. |
 
 ## Subdirectories
