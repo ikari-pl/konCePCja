@@ -23,6 +23,10 @@ set(KONCPC_VERSION "${CMAKE_MATCH_1}")
 # without this line CMake was the half of the fix that silently did nothing.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_SOURCE_DIR}/.release-please-manifest.json")
+# The oldest macOS the app runs on: the makefile's MACOSX_DEPLOYMENT_TARGET.
+# Must be set before project(); ignored on other platforms. vendor/SDL, added
+# below, inherits it.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 project(koncepcja VERSION ${KONCPC_VERSION} LANGUAGES C CXX)
 # Objective-C++ (src/*.mm) must be enabled here, at the top level and before
 # vendor/SDL is added. Enabled later, next to the .mm glob, CMake 4 never set

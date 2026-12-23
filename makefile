@@ -58,6 +58,19 @@ else ifeq ($(ARCH),macos)
 PLATFORM=linux
 WARN_SUPPRESS = -Wno-error=old-style-cast -Wno-error=zero-as-null-pointer-constant -Wno-error=missing-braces -Wno-error=deprecated-declarations -Wno-error=self-assign -Wno-error=vla-cxx-extension
 LDFLAGS += -framework Cocoa
+# The oldest macOS the app runs on. Exported, so every compile and link make
+# runs (the C tools, gtest, the bench and sim rigs too) targets it, and passed
+# explicitly to the main compile and link lines below. The bundle's
+# LSMinimumSystemVersion is read back from the binary (macos_bundle), and
+# vendor/SDL must be built for the same target (scripts/build-sdl.sh, CI's
+# macos-setup action), or it would be the library that refuses to load.
+MACOSX_DEPLOYMENT_TARGET ?= 13.0
+export MACOSX_DEPLOYMENT_TARGET
+MACOS_MIN_FLAG = -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
+LDFLAGS += $(MACOS_MIN_FLAG)
+# A call to an API newer than the target must be guarded (@available /
+# __builtin_available); these say where one is not.
+MACOS_AVAILABILITY_WARNINGS = -Wunguarded-availability -Wunguarded-availability-new
 else
 $(error Unknown ARCH. Supported ones are linux, win32 and win64.)
 endif
@@ -472,7 +485,7 @@ endif
 # gtest doesn't build with warnings flags, hence the COMMON_CFLAGS
 # WARN_SUPPRESS and CFLAGS come last so platform defaults and user overrides
 # can disable specific warnings triggered by vendor code
-ALL_CFLAGS=$(COMMON_CFLAGS) $(WARNINGS) $(WARN_AS_ERRORS) $(WARN_SUPPRESS) $(CFLAGS)
+ALL_CFLAGS=$(COMMON_CFLAGS) $(MACOS_MIN_FLAG) $(WARNINGS) $(MACOS_AVAILABILITY_WARNINGS) $(WARN_AS_ERRORS) $(WARN_SUPPRESS) $(CFLAGS)
 
 ####################################
 ### Coverage support
@@ -685,7 +698,7 @@ endif
 googletest:
 	@[ -d googletest ] || git clone https://github.com/google/googletest.git
 
-TEST_CFLAGS = $(COMMON_CFLAGS) -I$(GTEST_DIR)/include -I$(GTEST_DIR) -I$(GMOCK_DIR)/include -I$(GMOCK_DIR)
+TEST_CFLAGS = $(COMMON_CFLAGS) $(MACOS_MIN_FLAG) -I$(GTEST_DIR)/include -I$(GTEST_DIR) -I$(GMOCK_DIR)/include -I$(GMOCK_DIR)
 # Absolute source-tree path, so version_source_test can find the manifest no
 # matter what directory the runner is launched from.  TEST-ONLY on purpose: as a
 # COMMON_CFLAGS define it baked the build machine's path into every shipped
@@ -772,7 +785,7 @@ ifeq ($(ARCH),linux)
 FB_DUMP_LIBS = -lrt
 endif
 $(FB_DUMP): tools/fb_dump.c
-	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ $< $(FB_DUMP_LIBS)
+	$(CC) -std=c11 -O2 -Wall -Wextra $(MACOS_MIN_FLAG) -o $@ $< $(FB_DUMP_LIBS)
 .PHONY: fb_dump_tool
 fb_dump_tool: $(FB_DUMP)
 
@@ -897,7 +910,7 @@ macos_bundle: all
 	# Bring in every library the executable loads, and every library those
 	# load, and point all of them inside the bundle (beads-9ejk). SDL3 is named
 	# as @rpath/..., so say where it is.
-	tools/macos_bundle_libs.sh $(BUNDLE_DIR) $(TARGET) vendor/SDL/install/lib
+	tools/macos_bundle_libs.sh $(BUNDLE_DIR) $(TARGET) $(SDL_VENDOR_BUILD)/lib
 ifeq ($(HAVE_SPARKLE),1)
 	# Sparkle, with the feed, its public key and a weekly backstop for its
 	# own timer (the day schedule in updater_sparkle.mm does the checking).

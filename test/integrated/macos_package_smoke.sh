@@ -100,6 +100,42 @@ bundle_version=$(plist_get CFBundleVersion || true)
   echo "!! Info.plist has no LSMinimumSystemVersion" >&2
   exit 1
 }
+# Nothing in the bundle may need a newer macOS than the bundle says: one
+# library built for a newer system stops the app loading there, whatever the
+# executable's own minimum. Each Mach-O's minos (LC_BUILD_VERSION, or
+# LC_VERSION_MIN_MACOSX in an older file) against LSMinimumSystemVersion.
+min_os=$(plist_get LSMinimumSystemVersion)
+# 0 when version $1 <= $2, numerically, component by component.
+version_le() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    n = split(a, x, "."); m = split(b, y, ".");
+    for (i = 1; i <= (n > m ? n : m); i++) {
+      if (x[i] + 0 < y[i] + 0) exit 0;
+      if (x[i] + 0 > y[i] + 0) exit 1;
+    }
+    exit 0 }'
+}
+too_new=0
+while IFS= read -r -d '' f; do
+  file -b "$f" | grep -q '^Mach-O' || continue
+  minos=$(otool -l "$f" | awk '
+    $1 == "cmd" { cmd = $2 }
+    cmd == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
+    cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2 }' |
+    sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+  if [ -z "$minos" ]; then
+    echo "!! ${f#"$app"/} has no minimum macOS version" >&2
+    too_new=1
+  elif ! version_le "$minos" "$min_os"; then
+    echo "!! ${f#"$app"/} needs macOS $minos, the bundle says $min_os" >&2
+    too_new=1
+  fi
+done < <(find "$app" -type f -print0)
+[ "$too_new" = 0 ] || {
+  echo "!! the bundle holds code for a newer macOS than LSMinimumSystemVersion $min_os" >&2
+  exit 1
+}
+echo "every Mach-O in the bundle runs on macOS $min_os"
 # A bundle with Sparkle (a release build) must be able to update itself:
 # the framework signed as part of the app, and the feed and its key set.
 if [ -d "$app/Contents/Frameworks/Sparkle.framework" ]; then

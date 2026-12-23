@@ -42,13 +42,15 @@ runs:
       uses: actions/cache@v4
       with:
         path: vendor/SDL/install
-        key: sdl3-macos-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch') }}
+        key: sdl3-macos13-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch') }}
     - name: Build vendored SDL3
       if: steps.cache-sdl.outputs.cache-hit != 'true'
       shell: bash
       run: |
         cd vendor/SDL
-        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
+        # The makefile's MACOSX_DEPLOYMENT_TARGET: a newer SDL would stop the
+        # app loading on the oldest macOS it claims (the cache key says 13).
+        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
         cmake --build build -j 3
         cmake --install build
 

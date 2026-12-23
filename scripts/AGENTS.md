@@ -11,7 +11,7 @@ Small build, packaging and data helper scripts that a developer or a packaging j
 |------|-------------|
 | `build-macos.sh` | `make -j<ncpu> ARCH=macos "$@"`. The preferred macOS build entry point (root `AGENTS.md`). |
 | `build-win64.bat` | Builds `koncepcja.exe` with MSYS2 MINGW64 (`make ARCH=win64`). Set `MSYS2_ROOT` if MSYS2 is not in `C:\msys64`; an optional argument is a make target such as `distrib`. |
-| `build-sdl.sh` | Configures and builds `vendor/SDL` with CMake into `vendor/SDL/build` (shared and static, tests off, Release). |
+| `build-sdl.sh` | Configures and builds `vendor/SDL` with CMake into `vendor/SDL/build` (shared and static, tests off, Release), for `CMAKE_OSX_DEPLOYMENT_TARGET` `$MACOSX_DEPLOYMENT_TARGET` (default 13.0, the makefile's). |
 | `apply-sdl-patches.sh`, `update-sdl.sh` | Apply a patch file / move the SDL submodule to the newest `release-*` tag. See the warning below. |
 | `compile_shaders.sh` | Developer tool, not run by CI: compiles `src/shaders/` sources into SPIR-V / DXBC blobs under `src/shaders/blobs`. |
 | `blob_to_header.py` | Rewrites `src/shaders/{blit,crt}_{dxbc,spirv}_blobs.h` from the compiled blobs; run after `compile_shaders.sh`. Also run by `.github/workflows/shader-blobs.yml`. |

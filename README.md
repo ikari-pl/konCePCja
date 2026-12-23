@@ -273,7 +273,8 @@ All downloads are on the
 
 ### macOS
 
-Download `konCePCja.dmg`, open it and drag konCePCja to Applications.
+Download `konCePCja.dmg`, open it and drag konCePCja to Applications. It
+needs macOS 13 (Ventura) or newer.
 
 ### Windows
 

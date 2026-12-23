@@ -90,7 +90,12 @@ written by people and is kept when the guides are regenerated.
 # macOS (preferred — use the wrapper script to avoid command-substitution prompts)
 scripts/build-macos.sh
 
-# macOS (manual)
+# macOS (manual). Targets macOS 13: the makefile exports
+# MACOSX_DEPLOYMENT_TARGET=13.0 and passes -mmacosx-version-min, with
+# -Wunguarded-availability(-new) on, so an API newer than 13 needs an
+# @available guard. Build vendor/SDL with -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+# (scripts/build-sdl.sh, CI's macos-setup): the package smoke test fails a
+# bundle holding any Mach-O whose minos is above LSMinimumSystemVersion.
 make -j$(nproc) ARCH=macos
 
 # Linux
