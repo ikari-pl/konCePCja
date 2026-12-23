@@ -205,11 +205,15 @@ void refresh_from_sparkle() {
 }
 
 // A check Sparkle is about to run (ours, not its own timer's) shows as
-// "checking" until a delegate callback says what it found.
-void begin_check() {
+// "checking" until a delegate callback says what it found. Only when Sparkle
+// will take one (canCheckForUpdates: no session running, the updater
+// started): a check it declines would never be answered, and the state would
+// stay at Checking.
+bool begin_check() {
   SPUUpdater* u = updater();
-  if (u == nil || u.sessionInProgress) return;
+  if (u == nil || !u.canCheckForUpdates) return false;
   set_state(UpdateStatus::State::Checking);
+  return true;
 }
 
 }  // namespace
@@ -269,8 +273,11 @@ void updater_poll() {
   }
 
   if (g_check_requested.exchange(false)) {
+    // User-initiated: Sparkle's UI. One it cannot start brings the session
+    // already running to the front, so it is asked either way; the state
+    // says Checking only for a check that runs.
     begin_check();
-    [g_controller checkForUpdates:nil];  // user-initiated: Sparkle's UI
+    [g_controller checkForUpdates:nil];
   }
 
   const int64_t now = now_unix();
@@ -279,11 +286,11 @@ void updater_poll() {
     refresh_from_sparkle();
   }
   // As UpdateChecker: the schedule runs only while automatic checks are on,
-  // so turning them on takes a slot already due at once.
-  if (now >= g_next_slot && u.automaticallyChecksForUpdates) {
+  // so turning them on takes a slot already due at once. A slot due while
+  // Sparkle cannot check (a session is running) waits for it, not lost.
+  if (now >= g_next_slot && u.automaticallyChecksForUpdates && u.canCheckForUpdates) {
     const std::optional<int64_t> wait = g_schedule->next_slot_in(now);
-    if (!wait) {
-      begin_check();
+    if (!wait && begin_check()) {
       [u checkForUpdatesInBackground];
       g_next_slot = now + 1;  // the schedule says how long on the next pass
     } else {

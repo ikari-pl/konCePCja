@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #ifndef _MSC_VER
 #include <unistd.h>
 #endif
@@ -271,8 +272,9 @@ bool g_no_dialogs = false;
 // The user's answer to an update's quit (koncpc_confirm_update_quit()).
 // Main thread only.
 struct UpdateQuitAnswer {
-  bool asked;  // the dialog was shown and answered "Quit anyway"
-  std::chrono::steady_clock::time_point until;
+  bool asked;        // the dialog was shown and answered "Quit anyway"
+  unsigned unsaved;  // koncpc_unsaved_mask() when the user answered
+  std::chrono::steady_clock::time_point when;
 };
 std::optional<UpdateQuitAnswer> g_update_quit_answered;
 }  // namespace
@@ -4612,6 +4614,14 @@ void loadSnapshot() {
 
 bool driveAltered() { return driveA.altered || driveB.altered; }
 
+namespace {
+// What a quit would lose now, as koncpc_unsaved_mask() spells it.
+unsigned unsavedMask() {
+  return koncpc_unsaved_mask(driveA.altered, driveB.altered,
+                             subcycle_bridge_ide_altered());
+}
+}  // namespace
+
 bool quitLosesWrites() {
   return koncpc_quit_has_unsaved(driveAltered(), subcycle_bridge_ide_altered());
 }
@@ -4834,10 +4844,19 @@ void cleanExit(int returnCode, bool askIfUnsaved) {
   }
 
   // Main thread (or early-init pre-capture): safe to prompt and tear down.
-  // An update's quit the user has already answered is not asked again.
-  if (g_update_quit_answered &&
-      std::chrono::steady_clock::now() < g_update_quit_answered->until) {
-    quitNow(returnCode, g_update_quit_answered->asked);
+  // The updater's quit the user has just answered is not asked again
+  // (koncpc_update_quit_answer_holds() says when an answer still stands).
+  // Used once: any other quit forgets it and asks as usual.
+  if (const std::optional<UpdateQuitAnswer> answer =
+          std::exchange(g_update_quit_answered, std::nullopt)) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - answer->when);
+    if (koncpc_update_quit_answer_holds(askIfUnsaved, answer->unsaved,
+                                        unsavedMask(), elapsed.count())) {
+      LOG_INFO("updater: the quit to install, answered " << elapsed.count()
+                                                         << " ms ago");
+      quitNow(returnCode, answer->asked);
+    }
   }
   const bool asked = koncpc_quit_should_prompt(g_headless, askIfUnsaved,
                                                quitLosesWrites(), g_no_dialogs);
@@ -4853,12 +4872,18 @@ bool koncpc_confirm_update_quit() {
   // The question a gesture's quit asks (cleanExit(0) on the main thread).
   const bool asked = koncpc_quit_should_prompt(g_headless, true,
                                                quitLosesWrites(), g_no_dialogs);
-  if (asked && !userConfirmsQuitWithoutSaving()) return false;
-  // The updater quits the app a moment later; if it never does (the install
-  // failed), a later quit asks again.
-  constexpr auto kAnswerHolds = std::chrono::minutes(2);
+  if (asked && !userConfirmsQuitWithoutSaving()) {
+    LOG_INFO("updater: quit to install declined at the unsaved-changes dialog");
+    return false;
+  }
+  LOG_INFO(
+      "updater: quit to install agreed ("
+      << (asked ? "answered at the unsaved-changes dialog" : "nothing unsaved")
+      << ")");
+  // The updater quits the app a moment later. If it never does, or the
+  // discs change first, the next quit asks again.
   g_update_quit_answered =
-      UpdateQuitAnswer{asked, std::chrono::steady_clock::now() + kAnswerHolds};
+      UpdateQuitAnswer{asked, unsavedMask(), std::chrono::steady_clock::now()};
   return true;
 }
 

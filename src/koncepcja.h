@@ -1173,9 +1173,10 @@ void koncpc_handle_controller_event(const SDL_Event& event);
 void cleanExitQuitAnyway(int returnCode);
 // Main thread only: an update asks to quit and relaunch (Sparkle on macOS).
 // Asks the gesture's question first, as cleanExit() would, and returns
-// whether the quit may go ahead. On true, the quit that the updater sends
-// next (within a couple of minutes) is taken as answered, so it does not ask
-// a second time; on false nothing changes.
+// whether the quit may go ahead. On true, the updater's quit that follows
+// within a few seconds, with nothing more left unsaved, is taken as answered
+// and not asked again (koncpc_update_quit_answer_holds()); on false nothing
+// changes.
 bool koncpc_confirm_update_quit();
 
 extern bool g_headless;

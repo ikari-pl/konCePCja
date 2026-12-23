@@ -37,10 +37,14 @@ tar -xJf "$work/sparkle.tar.xz" -C "$work/unpacked"
   exit 1
 }
 
-rm -rf "$dest"
-mkdir -p "$dest"
+# Put the whole result together beside the download, then swap it in: a copy
+# that fails half way must not leave a vendor/Sparkle the makefile accepts.
 # ditto keeps the framework's symlinks and its signature intact.
-ditto "$work/unpacked/Sparkle.framework" "$dest/Sparkle.framework"
-ditto "$work/unpacked/bin" "$dest/bin"
-printf '%s\n' "$SPARKLE_VERSION" >"$dest/VERSION"
+staged="$work/Sparkle"
+mkdir "$staged"
+ditto "$work/unpacked/Sparkle.framework" "$staged/Sparkle.framework"
+ditto "$work/unpacked/bin" "$staged/bin"
+printf '%s\n' "$SPARKLE_VERSION" >"$staged/VERSION"
+mkdir -p "$(dirname "$dest")"
+rm -rf "$dest" && mv "$staged" "$dest"
 echo "Sparkle $SPARKLE_VERSION is in $dest"

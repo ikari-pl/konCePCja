@@ -301,6 +301,7 @@ static void wire_app_menu(NSMenu* appMenu, KoncepcjaMenuTarget* target) {
                                             keyEquivalent:@""];
     [check setTarget:target];
     [appMenu insertItem:check atIndex:about + 1];
+    [check release];  // the menu holds it (MRC)
   }
 }
 

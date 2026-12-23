@@ -222,3 +222,47 @@ TEST(QuitPolicy, TheDialogNamesWhatWouldBeLost) {
   EXPECT_NE(std::string::npos, both.find("a disk"));
   EXPECT_NE(std::string::npos, both.find("Symbiface II IDE"));
 }
+
+// The answer to an update's quit covers only the updater's own quit, the one
+// that follows within a few seconds with nothing more left unsaved.
+TEST(UpdateQuitAnswer, HoldsForTheUpdatersQuitThatFollows) {
+  const unsigned dirty_a = koncpc_unsaved_mask(true, false, false);
+  EXPECT_TRUE(koncpc_update_quit_answer_holds(true, dirty_a, dirty_a, 0));
+  EXPECT_TRUE(koncpc_update_quit_answer_holds(true, dirty_a, dirty_a,
+                                              kUpdateQuitAnswerMs));
+  EXPECT_TRUE(koncpc_update_quit_answer_holds(true, 0, 0, 1200));
+}
+
+TEST(UpdateQuitAnswer, AScriptedQuitIsNeverCovered) {
+  // A scripted quit writes the discs back; an answer to drop them must not
+  // reach it.
+  const unsigned dirty_a = koncpc_unsaved_mask(true, false, false);
+  EXPECT_FALSE(koncpc_update_quit_answer_holds(false, dirty_a, dirty_a, 10));
+  EXPECT_FALSE(koncpc_update_quit_answer_holds(false, 0, 0, 10));
+}
+
+TEST(UpdateQuitAnswer, AnythingWrittenSinceAsksAgain) {
+  const unsigned none = koncpc_unsaved_mask(false, false, false);
+  const unsigned a = koncpc_unsaved_mask(true, false, false);
+  const unsigned a_and_ide = koncpc_unsaved_mask(true, false, true);
+  EXPECT_FALSE(koncpc_update_quit_answer_holds(true, none, a, 10));
+  EXPECT_FALSE(koncpc_update_quit_answer_holds(true, a, a_and_ide, 10));
+}
+
+TEST(UpdateQuitAnswer, ALaterQuitAsksAgain) {
+  const unsigned a = koncpc_unsaved_mask(true, false, false);
+  EXPECT_FALSE(
+      koncpc_update_quit_answer_holds(true, a, a, kUpdateQuitAnswerMs + 1));
+  EXPECT_FALSE(koncpc_update_quit_answer_holds(true, a, a, 120000));
+  // A clock that went backwards proves nothing about how long it was.
+  EXPECT_FALSE(koncpc_update_quit_answer_holds(true, a, a, -1));
+}
+
+TEST(UpdateQuitAnswer, TheMaskNamesEachMediumApart) {
+  EXPECT_EQ(0U, koncpc_unsaved_mask(false, false, false));
+  EXPECT_NE(koncpc_unsaved_mask(true, false, false),
+            koncpc_unsaved_mask(false, true, false));
+  EXPECT_NE(koncpc_unsaved_mask(false, true, false),
+            koncpc_unsaved_mask(false, false, true));
+  EXPECT_EQ(7U, koncpc_unsaved_mask(true, true, true));
+}

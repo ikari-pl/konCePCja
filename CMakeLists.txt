@@ -44,10 +44,16 @@ option(WITH_CURL  "Enable libcurl (M4 HTTP)"  OFF)
 option(WITH_JPEG  "Enable libjpeg (AVI rec)"  OFF)
 # Release builds carry the updater (defines KONCPC_UPDATER); it needs a
 # window, so it is ignored when KONCPC_BUILD_MODERN_UI is OFF.  Mirror of the
-# makefile's KONCPC_RELEASE_BUILD=1.  On macOS CMake does not link Sparkle
-# (KONCPC_HAVE_SPARKLE stays undefined), so updater_off.cpp is the back end
-# there: the macOS release bundle is built by the makefile (macos_bundle).
+# makefile's KONCPC_RELEASE_BUILD=1.  CMake does not link Sparkle, and a
+# macOS release build without it would quietly carry no updater, so it is
+# refused: the macOS release bundle is built by the makefile (macos_bundle).
 option(KONCPC_RELEASE_BUILD "Build with the updater" OFF)
+if(APPLE AND KONCPC_RELEASE_BUILD)
+    message(FATAL_ERROR
+        "A macOS release build needs Sparkle, which only the makefile links: "
+        "run scripts/fetch-sparkle.sh, then "
+        "make ARCH=macos KONCPC_RELEASE_BUILD=1 macos_bundle")
+endif()
 
 # Modern UI gate (P1.5.1 step 4).  ON = the ImGui + SDL_GPU build.  OFF =
 # leave the UI sources out and link a binary that always runs the headless

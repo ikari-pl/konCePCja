@@ -54,6 +54,31 @@ inline bool koncpc_quit_writes_back_discs(bool user_was_asked) {
   return !user_was_asked;
 }
 
+// What is unsaved at a moment, as a mask: drive A, drive B, the IDE image.
+inline unsigned koncpc_unsaved_mask(bool drive_a, bool drive_b, bool ide) {
+  return (drive_a ? 1U : 0U) | (drive_b ? 2U : 0U) | (ide ? 4U : 0U);
+}
+
+// How long the answer to an update's quit stands. The updater quits the app
+// a moment after it is told to go ahead (Sparkle's installer sends the quit
+// within a second or two); anything later is some other quit.
+inline constexpr int64_t kUpdateQuitAnswerMs = 5000;
+
+// Whether the answer the user gave to an update's quit (asked before the
+// installer was told to go ahead) also covers this quit, so it is not asked
+// again. Only a quit that would ask (`ask_if_unsaved`: a gesture, or the
+// updater's own quit; never a scripted one, which writes the discs back),
+// only while what is unsaved is what it was when the user answered, and only
+// within kUpdateQuitAnswerMs of the answer. The answer is used once: whatever
+// this returns, the caller forgets it.
+inline bool koncpc_update_quit_answer_holds(bool ask_if_unsaved,
+                                            unsigned unsaved_then,
+                                            unsigned unsaved_now,
+                                            int64_t elapsed_ms) {
+  return ask_if_unsaved && unsaved_then == unsaved_now && elapsed_ms >= 0 &&
+         elapsed_ms <= kUpdateQuitAnswerMs;
+}
+
 // A boolean KONCPC_* environment switch: unset, empty, or one of the usual
 // off spellings ("0", "false", "no", "off", any case) is off; anything else is
 // on. Spelling `KONCPC_NO_DIALOGS=false` and getting dialogs suppressed is the
