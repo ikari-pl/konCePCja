@@ -77,6 +77,7 @@
 #include "telnet_console.h"
 #include "trace.h"
 #include "update_core.h"
+#include "updater.h"
 #include "video_plugin.h"
 #include "vjoystick_map.h"
 #include "wav_recorder.h"
@@ -4641,6 +4642,8 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   ui_host().await_background_work();
   // A --connect frontend's session presents into the video torn down below.
   koncpc_connect_stop();
+  // Before the config save below: it copies the last check into CPC.updates.
+  updater_stop();
   // The binary server goes first, while the frame runner is still alive: a
   // client request may hold a pause lease that waits for the runner to go
   // idle. stop() tells the clients and joins every server thread.
@@ -6000,6 +6003,21 @@ int koncpc_main(int argc, char** argv) {
   }
 #endif
 
+  // The updater: after the window is up (and the launch counted), before
+  // any machine runs. Every mode calls it; the gate turns it off for -H,
+  // --connect, scripted runs and KONCPC_NO_DIALOGS/KONCPC_NO_UPDATE_CHECK.
+  {
+    UpdaterLaunch launch;
+    launch.headless = g_headless;
+    launch.connect_frontend = connect;
+    launch.exit_after = g_exit_mode != EXIT_NONE;
+    launch.exit_on_break = g_exit_on_break;
+    launch.autocmd_exits = koncpc_autocmd_exits(args.autocmd);
+    launch.no_dialogs_env = std::getenv("KONCPC_NO_DIALOGS");
+    launch.no_update_env = std::getenv("KONCPC_NO_UPDATE_CHECK");
+    updater_start(updater_gate(launch));
+  }
+
 #ifdef DEBUG
   pfoDebug = fopen("./debug.txt", "wt");
 #endif
@@ -6173,6 +6191,7 @@ int koncpc_main(int argc, char** argv) {
     if (const int sig = g_signal_quit.load(); sig != 0) {
       cleanExit(koncpc_signal_exit_code(sig), false);
     }
+    updater_poll();  // the checker's findings into CPC.updates
     if (g_headless) {
       if (auto quit = g_quit_mailbox.take()) {
         cleanExit(quit->code, quit->ask_if_unsaved);

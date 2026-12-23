@@ -316,6 +316,10 @@ std::string replaceKoncpcKeys(std::string command) {
   return command;
 }
 
+bool koncpc_autocmd_exits(const std::string& autocmd) {
+  return autocmd.find(koncpc_keystroke(KONCPC_EXIT)) != std::string::npos;
+}
+
 void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
                     CapriceArgs& args) {
   slot_list.clear();

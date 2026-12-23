@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "updater.h"
+
 namespace {
 
 using update::Consent;
@@ -297,6 +299,78 @@ TEST(UpdateCore, CountLaunchSaturates) {
   EXPECT_EQ(update::count_launch(std::numeric_limits<int>::max()),
             std::numeric_limits<int>::max());
   EXPECT_EQ(update::count_launch(-7), 1);
+}
+
+// The gate a launch assembles (updater.h): a release GUI launch with no
+// script and no switches set may check; each switch alone turns it off.
+TEST(UpdaterGate, ReleaseGuiLaunchMayCheck) {
+  UpdaterLaunch l;
+  l.release_build = true;
+  EXPECT_TRUE(update::updates_allowed(updater_gate(l)));
+  // Off spellings of both switches leave it on.
+  l.no_dialogs_env = "0";
+  l.no_update_env = "false";
+  EXPECT_TRUE(update::updates_allowed(updater_gate(l)));
+  l.no_update_env = "";
+  EXPECT_TRUE(update::updates_allowed(updater_gate(l)));
+}
+
+TEST(UpdaterGate, EachSwitchTurnsItOff) {
+  const auto off_with = [](void (*set)(UpdaterLaunch&)) {
+    UpdaterLaunch l;
+    l.release_build = true;
+    set(l);
+    return !update::updates_allowed(updater_gate(l));
+  };
+  EXPECT_TRUE(off_with([](UpdaterLaunch& l) { l.release_build = false; }));
+  EXPECT_TRUE(off_with([](UpdaterLaunch& l) { l.headless = true; }));
+  EXPECT_TRUE(off_with([](UpdaterLaunch& l) { l.connect_frontend = true; }));
+  EXPECT_TRUE(off_with([](UpdaterLaunch& l) { l.exit_after = true; }));
+  EXPECT_TRUE(off_with([](UpdaterLaunch& l) { l.exit_on_break = true; }));
+  EXPECT_TRUE(off_with([](UpdaterLaunch& l) { l.autocmd_exits = true; }));
+  EXPECT_TRUE(off_with([](UpdaterLaunch& l) { l.no_dialogs_env = "1"; }));
+  EXPECT_TRUE(off_with([](UpdaterLaunch& l) { l.no_update_env = "1"; }));
+  EXPECT_TRUE(off_with([](UpdaterLaunch& l) { l.no_update_env = "YES"; }));
+}
+
+TEST(UpdaterGate, FieldsLandWhereTheyBelong) {
+  UpdaterLaunch l;
+  l.exit_on_break = true;
+  l.no_update_env = "on";
+  const Gate g = updater_gate(l);
+  EXPECT_TRUE(g.scripted_exit);
+  EXPECT_TRUE(g.env_no_update);
+  EXPECT_FALSE(g.no_dialogs);
+  EXPECT_FALSE(g.headless);
+  EXPECT_FALSE(g.connect_frontend);
+  EXPECT_EQ(g.release_build, kUpdaterBuilt);
+}
+
+TEST(UpdaterGate, RunningVersionIsThisBuilds) {
+#ifdef KONCPC_VERSION_STRING
+  EXPECT_EQ(update::parse_version(KONCPC_VERSION_STRING),
+            updater_running_version());
+#else
+  EXPECT_EQ(Version{}, updater_running_version());
+#endif
+}
+
+// A build without the updater still answers every seam call.
+TEST(UpdaterGate, OffBackEndIsInert) {
+  if (kUpdaterBuilt) GTEST_SKIP() << "this build links an updater back end";
+  updater_start(Gate{});
+  EXPECT_FALSE(updater_enabled());
+  updater_check_now();
+  updater_set_automatic(true);
+  updater_skip_offer();
+  updater_dismiss_offer();
+  updater_poll();
+  const UpdaterView v = updater_view();
+  EXPECT_FALSE(v.enabled);
+  EXPECT_EQ(v.state, UpdateStatus::State::Idle);
+  EXPECT_TRUE(v.offered_version.empty());
+  EXPECT_FALSE(v.ask_consent);
+  updater_stop();
 }
 
 }  // namespace

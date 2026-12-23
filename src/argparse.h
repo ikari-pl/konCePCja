@@ -45,6 +45,10 @@ inline bool koncpc_runs_headless(const CapriceArgs& args) {
 // keystroke escape sequences understood by the autotype queue.
 std::string replaceKoncpcKeys(std::string command);
 
+// Whether an autocmd (as replaceKoncpcKeys() expanded it) ends the run with
+// KONCPC_EXIT.
+bool koncpc_autocmd_exits(const std::string& autocmd);
+
 // One command-line option: the short flag, the long name, and whether it
 // takes a value.
 struct CliOption {

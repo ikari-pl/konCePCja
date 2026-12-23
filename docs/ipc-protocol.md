@@ -321,6 +321,19 @@ entry added and delete a watchpoint by its row. So in a frontend:
 | `tier [get\|status]` | Report requested/effective sub-cycle run tier and environment pin state |
 | `tier set <auto\|fast\|wake\|soldered\|faithful>` | Change run-tier policy; rejected when `KONCPC_TIER`/`KONCPC_WAKE` pins it |
 
+## Update check
+
+The release check (`src/updater.h`) runs only in a release build's GUI
+launch: `-H`, `--connect`, a scripted exit (`-E`, `-B`, `-a KONCPC_EXIT`),
+`KONCPC_NO_DIALOGS` and `KONCPC_NO_UPDATE_CHECK` (the same truthiness rule:
+unset, empty, `0`, `false`, `no` and `off` are off) each turn it off for that
+launch. macOS has no back end yet, so it is always off there.
+
+| Command | Description |
+|---------|-------------|
+| `update status` | `OK enabled=<0\|1> current=<X.Y.Z> consent=<-1\|0\|1> state=<idle\|checking\|uptodate\|offer\|couldnotcheck> latest=<X.Y.Z\|-> last_check=<unix>`. `current` is this build's version, `consent` the `[updates] check` setting (`-1` not asked yet), `latest` the release on offer (`-` when none), `last_check` the last successful check (0 if never) |
+| `update check` | Starts one check now, whatever the consent, and answers `OK` at once; read the result with `update status`. A check already running is not started twice. `ERR 409 updates-off` when `enabled=0` |
+
 ## Loading
 
 | Command | Description |

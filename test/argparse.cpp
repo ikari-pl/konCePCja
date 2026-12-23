@@ -81,6 +81,18 @@ TEST(argParseTest, cfgOverrideInvalid) {
   ASSERT_TRUE(args.cfgOverrides.empty());
 }
 
+// -a KONCPC_EXIT makes a launch scripted (the updater stays off); the
+// keyword anywhere in the autocmd counts, other keywords do not.
+TEST(argParseTest, autocmdExitsFindsKoncpcExit) {
+  EXPECT_FALSE(koncpc_autocmd_exits(""));
+  EXPECT_FALSE(koncpc_autocmd_exits(replaceKoncpcKeys("run\"game\n")));
+  EXPECT_FALSE(koncpc_autocmd_exits(replaceKoncpcKeys("KONCPC_WAITBREAK")));
+  EXPECT_FALSE(koncpc_autocmd_exits("KONCPC_EXIT"));  // not expanded
+  EXPECT_TRUE(koncpc_autocmd_exits(replaceKoncpcKeys("KONCPC_EXIT")));
+  EXPECT_TRUE(koncpc_autocmd_exits(
+      replaceKoncpcKeys("print 1\nKONCPC_WAITBREAK\nKONCPC_EXIT\n")));
+}
+
 TEST(argParseTest, replaceKoncpcKeysNoKeyword) {
   std::string command = "print \"Hello, world !\"";
 
