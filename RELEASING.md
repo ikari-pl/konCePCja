@@ -91,6 +91,47 @@ Repository settings the pipeline needs, once:
 - Pages: source "GitHub Actions", custom domain `koncepcja.link`, HTTPS
   enforced (`manual/web/CNAME` names the same domain).
 
+### Setup record: signing key and feed domain
+
+All of this is done and in place. It is written down so each step can be
+redone, for example on a new Mac or after a lost key. No key material
+belongs in this file or anywhere in the repository.
+
+EdDSA is the signature scheme Sparkle (the macOS update framework) uses: a
+private key signs each DMG and the public key inside the app checks it.
+
+1. **Generate the key.** Run `scripts/fetch-sparkle.sh`, then
+   `vendor/Sparkle/bin/generate_keys --account koncepcja`. It stores the
+   private key in the login Keychain under the account `koncepcja` (not
+   Sparkle's default account) and prints the public key. A new key means
+   installed Macs no longer trust new releases: they only accept updates
+   signed by the key their copy of the app carries. Replace it only if the
+   old one is lost or leaked, and say so in the release notes.
+2. **Set the secret and the variable.** Export the private key with
+   `vendor/Sparkle/bin/generate_keys --account koncepcja -x <file>` and
+   `gh secret set SPARKLE_ED_PRIVATE_KEY --repo ikari-pl/konCePCja < <file>`,
+   then delete `<file>`. Print the public key with
+   `vendor/Sparkle/bin/generate_keys --account koncepcja -p` and
+   `gh variable set SPARKLE_PUBLIC_KEY --repo ikari-pl/konCePCja --body <key>`.
+   The build writes the repo variable `SPARKLE_PUBLIC_KEY` into the app's
+   `Info.plist` as `SUPublicEDKey`.
+3. **Back the key up.** Keep a copy of the exported private key in the
+   owner's Bitwarden vault. Without it, a lost Keychain means no Mac can be
+   updated again.
+4. **DNS at OVH** for `koncepcja.link`: four `A` records on the apex,
+   `185.199.108.153`, `185.199.109.153`, `185.199.110.153` and
+   `185.199.111.153` (GitHub Pages), and `www` as a `CNAME` to
+   `ikari-pl.github.io`.
+5. **Pages custom domain.** In the repository's Settings ▸ Pages, set the
+   custom domain to `koncepcja.link` and tick "Enforce HTTPS" once GitHub has
+   issued the certificate. `manual/web/CNAME` must keep naming the same
+   domain, or a deploy resets it.
+6. **Auto-renew the domain** at OVH. The feed address is compiled into every
+   released app; if `koncepcja.link` lapses, those copies stop finding
+   updates, and whoever registers the name next could serve them a feed.
+   (Sparkle still refuses a DMG the key did not sign; the Windows and Linux
+   notice only links to the GitHub repository and `koncepcja.link`.)
+
 The first release that carries the updater cannot update anyone; updates
 start with the release after it. Say so in its release notes.
 

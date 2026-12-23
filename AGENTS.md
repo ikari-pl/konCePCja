@@ -255,6 +255,8 @@ OK available commands (usage: help <command>):
 | `autotype <text>` | Queue text via AutoTypeQueue (supports WinAPE `~KEY~`) | `autotype run"game~RETURN~` |
 | `autotype status` | Show pending queue length | `autotype status` |
 | `autotype clear` | Cancel pending input | `autotype clear` |
+| `update status` | Release-check state: `OK enabled=<0\|1> current=<X.Y.Z> consent=<-1\|0\|1> state=<idle\|checking\|uptodate\|offer\|couldnotcheck> latest=<X.Y.Z\|-> last_check=<unix>` | `update status` |
+| `update check` | Start one background check now and answer `OK` at once; poll `update status` until `state` leaves `checking`. `ERR 409 updates-off` when `enabled=0` | `update check` |
 
 `<name>` is a friendly key name (`RETURN`, `SPACE`, `ESC`, `F1`, `UP`, ...) or a
 single character (`a`, `A`, `1`). For multi-line entry or special keys inside a
@@ -694,6 +696,30 @@ in `src/quit_policy.h`). Non-interactive exits (IPC `quit`, SIGTERM/SIGINT,
 to disk automatically (archive-backed discs save to `<entry>.dsk` beside the
 archive). Signals exit with `128+signo` without saving settings; a second
 signal kills the process immediately.
+Those same launches, `-H/--headless`, `--connect`, and
+`KONCPC_NO_UPDATE_CHECK=1` in the environment also turn the release check
+off (see *Auto-update* below).
+
+### Auto-update
+
+Only a release build (`KONCPC_RELEASE_BUILD=1`, a `vX.Y.Z` tag in CI) has an
+updater; every other build gets the no-op back end in `src/updater_off.cpp`.
+It reads the
+appcast (an RSS feed of releases) at `update::kFeedUrl`,
+`https://koncepcja.link/appcast.xml`. On macOS Sparkle 2 (`src/updater_sparkle.mm`)
+downloads, checks the EdDSA signature and installs, and keeps its settings in
+its own user defaults; "Check for Updates…" sits in the app menu. On Windows
+and Linux (`src/updater_generic*.cpp`, `src/update_check.cpp`) a topbar
+notice links to the release page and nothing installs itself; the `.deb`
+build (`KONCPC_PACKAGED_DEB`) offers "Download the .deb". Schedule
+(`update::day_slots()`): first check 30 s after launch, then at 1/3 and 2/3
+of the way from it to local midnight, the same again for a session that runs
+past midnight; a slot under 1800 s after the previous check is dropped, and
+a failed check waits for the next slot. Consent is
+asked on the second launch; Settings ▸ General ▸ Updates holds the switch and
+"Check now". `[updates]` keeps `check` (-1 not asked, 0, 1), `skipped`,
+`last_check`, `launches`. Pipeline, keys and DNS: `RELEASING.md`; design:
+`docs/plans/2026-12-23-001-feat-auto-update-design.md`.
 
 ### Key Config Options
 
