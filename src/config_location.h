@@ -217,11 +217,17 @@ inline void move_user_files(const std::filesystem::path& src,
                             UserFileMoves& out) {
   namespace fs = std::filesystem;
   std::error_code ec;
-  const fs::file_status st = fs::symlink_status(src, ec);
-  if (ec || !fs::exists(st)) return;
   const auto fail = [&out](const fs::path& p, const std::error_code& e) {
     out.failed.push_back(p.string() + ": " + e.message());
   };
+  const fs::file_status st = fs::symlink_status(src, ec);
+  // Nothing there is the normal case (moved already, or never written); any
+  // other error (no permission to look) is a failure worth reporting.
+  if (ec) {
+    if (ec != std::errc::no_such_file_or_directory) fail(src, ec);
+    return;
+  }
+  if (!fs::exists(st)) return;
   if (fs::is_directory(st)) {
     const fs::file_status dst_st = fs::symlink_status(dst, ec);
     if (fs::exists(dst_st) && !fs::is_directory(dst_st)) {
@@ -261,13 +267,23 @@ inline void move_user_files(const std::filesystem::path& src,
     fail(dst.parent_path(), ec);
     return;
   }
+  // Copied under a temporary name and renamed into place: a copy that fails
+  // partway must not leave a truncated file at `dst`, which the next launch
+  // would take for the moved file (and then the next update deletes the
+  // original). A temporary left by a crashed run is replaced.
+  fs::path tmp = dst;
+  tmp += ".koncepcja-tmp";
   if (fs::is_symlink(st)) {
-    fs::copy_symlink(src, dst, ec);
+    fs::remove(tmp, ec);
+    fs::copy_symlink(src, tmp, ec);
   } else {
-    fs::copy_file(src, dst, fs::copy_options::none, ec);
+    fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
   }
+  if (!ec) fs::rename(tmp, dst, ec);
   if (ec) {
     fail(src, ec);
+    std::error_code ignored;
+    fs::remove(tmp, ignored);
     return;
   }
   fs::remove(src, ec);
@@ -297,11 +313,37 @@ inline bool dir_is_writable(const std::string& dir) {
 }
 
 // The folder a user export (screenshot, snapshot) goes to: `dir` when it is
-// writable, else `fallback` (the SDL pref path) when that is, else "."
-// (what the exports used before there was a fallback).
-inline std::string writable_dir_or(const std::string& dir,
-                                   const std::string& fallback) {
+// writable, else what `fallback()` names (the SDL pref path; only asked
+// when `dir` will not do) when that is, else "" -- nowhere: the caller
+// reports it instead of writing. Not ".", which inside a macOS bundle is
+// Contents/MacOS. Each call creates and removes a probe file, so a caller
+// that runs every frame keeps the answer (WritableDirCache).
+template <typename Fallback>
+std::string writable_dir_or(const std::string& dir, Fallback&& fallback) {
   if (dir_is_writable(dir)) return dir;
-  if (dir_is_writable(fallback)) return fallback;
-  return ".";
+  std::string other = fallback();
+  if (dir_is_writable(other)) return other;
+  return {};
 }
+
+// writable_dir_or()'s answer for one `key`, worked out again only when the
+// key changes: the save-state grid asks for its folder for every slot on
+// every frame. `resolve(key)` is called once per new key.
+class WritableDirCache {
+ public:
+  template <typename Resolve>
+  const std::string& get(const std::string& key, Resolve&& resolve) {
+    if (!valid_ || key != key_) {
+      value_ = resolve(key);
+      key_ = key;
+      valid_ = true;
+    }
+    return value_;
+  }
+  void reset() { valid_ = false; }
+
+ private:
+  bool valid_ = false;
+  std::string key_;
+  std::string value_;
+};

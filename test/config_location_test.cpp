@@ -365,14 +365,110 @@ TEST(WritableDir, FallsBackWhenTheFolderCannotBeWritten) {
   fs::create_directories(t.root / "ro");
   fs::permissions(t.root / "ro", fs::perms::owner_read | fs::perms::owner_exec);
   const std::string pref = (t.root / "pref").string();
-  EXPECT_EQ(pref, writable_dir_or((t.root / "ro").string(), pref));
-  EXPECT_EQ(pref, writable_dir_or((t.root / "ro/sub").string(), pref));
-  EXPECT_EQ(pref, writable_dir_or("", pref));
-  EXPECT_EQ(".", writable_dir_or((t.root / "ro").string(), ""));
+  const auto pref_dir = [&pref] { return pref; };
+  EXPECT_EQ(pref, writable_dir_or((t.root / "ro").string(), pref_dir));
+  EXPECT_EQ(pref, writable_dir_or((t.root / "ro/sub").string(), pref_dir));
+  EXPECT_EQ(pref, writable_dir_or("", pref_dir));
   // A missing folder that can be made is made and used.
   const std::string fresh = (t.root / "user/screenshots").string();
-  EXPECT_EQ(fresh, writable_dir_or(fresh, pref));
+  EXPECT_EQ(fresh, writable_dir_or(fresh, pref_dir));
   EXPECT_TRUE(fs::is_directory(fresh));
   EXPECT_FALSE(fs::exists(fs::path(fresh) / ".koncepcja-write-probe"));
+}
+#endif
+
+// ── Follow-up: lazy fallback, cached answer, safer moves ──────────────────
+
+#ifndef _WIN32
+TEST(WritableDir, AsksForTheFallbackOnlyWhenNeededAndNeverAnswersDot) {
+  if (geteuid() == 0) GTEST_SKIP() << "root writes anywhere";
+  TempTree t;
+  int asked = 0;
+  const auto pref = [&] {
+    ++asked;
+    return (t.root / "pref").string();
+  };
+  const std::string ok = (t.root / "ok").string();
+  EXPECT_EQ(ok, writable_dir_or(ok, pref));
+  EXPECT_EQ(0, asked);
+  fs::create_directories(t.root / "ro");
+  fs::permissions(t.root / "ro", fs::perms::owner_read | fs::perms::owner_exec);
+  EXPECT_EQ((t.root / "pref").string(),
+            writable_dir_or((t.root / "ro").string(), pref));
+  EXPECT_EQ(1, asked);
+  // Neither: nowhere, not "." (Contents/MacOS inside a bundle).
+  EXPECT_EQ("", writable_dir_or((t.root / "ro").string(),
+                                [] { return std::string(); }));
+  EXPECT_EQ("", writable_dir_or((t.root / "ro").string(), [&] {
+              return (t.root / "ro" / "sub").string();
+            }));
+}
+#endif
+
+TEST(WritableDirCache, ResolvesOncePerKey) {
+  WritableDirCache cache;
+  int resolved = 0;
+  const auto resolve = [&](const std::string& key) {
+    ++resolved;
+    return key + "/states/";
+  };
+  // The save-state grid: 8 slots a frame, many frames.
+  for (int frame = 0; frame < 60; ++frame) {
+    for (int slot = 1; slot <= 8; ++slot) {
+      EXPECT_EQ("/a/snap/states/", cache.get("/a/snap", resolve));
+    }
+  }
+  EXPECT_EQ(1, resolved);
+  EXPECT_EQ("/b/states/", cache.get("/b", resolve));
+  EXPECT_EQ(2, resolved);
+  cache.reset();
+  cache.get("/b", resolve);
+  EXPECT_EQ(3, resolved);
+}
+
+TEST(MoveUserFiles, AStaleTemporaryFromACrashedRunIsReplaced) {
+  TempTree t;
+  t.write("app/imgui.ini", "whole");
+  t.write("profile/imgui.ini.koncepcja-tmp", "trunc");
+  UserFileMoves r;
+  move_user_files(t.root / "app/imgui.ini", t.root / "profile/imgui.ini", r);
+  EXPECT_EQ("whole", t.read("profile/imgui.ini"));
+  EXPECT_FALSE(fs::exists(t.root / "profile/imgui.ini.koncepcja-tmp"));
+  EXPECT_FALSE(fs::exists(t.root / "app/imgui.ini"));
+  EXPECT_EQ(1u, r.moved.size());
+}
+
+#ifndef _WIN32
+TEST(MoveUserFiles, AFailedCopyLeavesNothingAtTheDestination) {
+  if (geteuid() == 0) GTEST_SKIP() << "root reads anything";
+  TempTree t;
+  t.write("app/snap/a.sna", "A");
+  fs::permissions(t.root / "app/snap/a.sna", fs::perms::none);
+  UserFileMoves r;
+  move_user_files(t.root / "app/snap", t.root / "user/snap", r);
+  fs::permissions(t.root / "app/snap/a.sna",
+                  fs::perms::owner_read | fs::perms::owner_write);
+  EXPECT_EQ(1u, r.failed.size());
+  EXPECT_FALSE(fs::exists(t.root / "user/snap/a.sna"));
+  EXPECT_FALSE(fs::exists(t.root / "user/snap/a.sna.koncepcja-tmp"));
+  EXPECT_EQ("A", t.read("app/snap/a.sna"));  // still there, to try again
+  // The next launch moves it once it can be read.
+  UserFileMoves again;
+  move_user_files(t.root / "app/snap", t.root / "user/snap", again);
+  EXPECT_EQ(1u, again.moved.size());
+  EXPECT_EQ("A", t.read("user/snap/a.sna"));
+}
+
+TEST(MoveUserFiles, AnErrorLookingAtTheSourceIsReported) {
+  if (geteuid() == 0) GTEST_SKIP() << "root searches anything";
+  TempTree t;
+  t.write("ro/snap/a.sna", "A");
+  fs::permissions(t.root / "ro", fs::perms::none);  // no search permission
+  UserFileMoves r;
+  move_user_files(t.root / "ro/snap", t.root / "user/snap", r);
+  fs::permissions(t.root / "ro", fs::perms::owner_all);
+  ASSERT_EQ(1u, r.failed.size());
+  EXPECT_NE(std::string::npos, r.failed[0].find("ro/snap"));
+  EXPECT_TRUE(r.moved.empty());
 }
 #endif

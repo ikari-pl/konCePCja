@@ -4702,12 +4702,18 @@ kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb,
 
 namespace {
 
-// Build "<dir>/<prefix>_<timestamp><ext>", falling back to the current
-// directory when the configured target directory is missing. Shared by the
-// screenshot and machine-snapshot dumpers.
+// Build "<dir>/<prefix>_<timestamp><ext>", falling back to the pref path
+// when the configured directory cannot be written; empty when neither can
+// (the caller says so and writes nothing). Shared by the screenshot and
+// machine-snapshot dumpers.
 std::string timestamped_dump_path(const std::string& dir, const char* what,
                                   const char* prefix, const char* ext) {
-  const std::string target = writable_dir_or(dir, koncpc_pref_dir());
+  const std::string target = writable_dir_or(dir, koncpc_pref_dir);
+  if (target.empty()) {
+    LOG_ERROR("Unable to write to directory " + dir + " or the pref path " +
+              "when trying to take a " + what + "; nothing saved.")
+    return {};
+  }
   if (target != dir) {
     LOG_ERROR("Unable to write to directory " + dir +
               " when trying to take a " + what + ". Saving to " + target +
@@ -4723,6 +4729,10 @@ std::string timestamped_dump_path(const std::string& dir, const char* what,
 void dumpScreen() {
   const std::string path =
       timestamped_dump_path(CPC.sdump_dir, "screenshot", "screenshot", ".png");
+  if (path.empty()) {
+    set_osd_message("Screenshot failed: no folder can be written");
+    return;
+  }
   LOG_INFO("Dumping screen to " + path);
   if (dumpScreenTo(path) != kcpc::Status::kOk) {
     LOG_ERROR("Could not write screenshot file to " + path);
@@ -4736,6 +4746,10 @@ namespace {
 void dumpSnapshot() {
   const std::string path = timestamped_dump_path(
       CPC.snap_path, "machine snapshot", "snapshot", ".sna");
+  if (path.empty()) {
+    set_osd_message("Snapshot save failed: no folder can be written");
+    return;
+  }
   LOG_INFO("Dumping machine snapshot to " + path);
   if (snapshot_save(path)) {
     LOG_ERROR("Could not write machine snapshot to " + path);

@@ -3345,24 +3345,28 @@ void imgui_render_statusbar() {
 // Directory holding numbered save-state slots, derived from CPC.snap_path.
 // CPC.snap_path may or may not end in a separator, so normalise it.
 namespace {
+// Under the pref path when the snapshot folder cannot be written (an
+// installed app's own folder, a read-only volume); empty when neither can.
+// The grid asks for every slot on every frame, so the probe runs once per
+// CPC.snap_path, not per call.
+WritableDirCache g_state_slots_dir;
+
 std::string state_slots_dir() {
-  // Under the pref path when the snapshot folder cannot be written (an
-  // installed app's own folder, a read-only volume).
-  std::string base = writable_dir_or(CPC.snap_path, koncpc_pref_dir());
-  if (base.back() != '/' && base.back() != '\\') base += '/';
-  std::string dir = base + "states/";
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-  return dir;
+  return g_state_slots_dir.get(CPC.snap_path, [](const std::string& snap) {
+    std::string base = writable_dir_or(snap, koncpc_pref_dir);
+    if (base.empty()) return base;
+    if (base.back() != '/' && base.back() != '\\') base += '/';
+    return base + "states/";
+  });
 }
 }  // namespace
 
 namespace {
+// Empty when there is no slot folder (nothing could be written anywhere).
 std::string state_slot_file(int i, const char* ext) {
-  return (std::filesystem::path(state_slots_dir()) /
-          ("state" + std::to_string(i) + ext))
+  const std::string dir = state_slots_dir();
+  if (dir.empty()) return {};
+  return (std::filesystem::path(dir) / ("state" + std::to_string(i) + ext))
       .string();
 }
 }  // namespace
@@ -3446,7 +3450,18 @@ std::string state_slot_time(int i) {
 
 namespace {
 void save_state_slot(int i) {
-  std::string const path = state_slot_path(i);  // also creates the directory
+  std::string const path = state_slot_path(i);
+  if (path.empty()) {
+    set_osd_message("Save state " + std::to_string(i) +
+                    " failed: no folder can be written");
+    return;
+  }
+  // The folder was made when it was chosen; made again in case it has been
+  // removed since.
+  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — out-param
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(path).parent_path(),
+                                      ec);
   int const rc = snapshot_save(path);
   if (rc == 0) {
     video_request_window_screenshot(state_slot_png(i));
@@ -3584,12 +3599,16 @@ void imgui_render_menu() {
     }
     ImGui::SameLine();
     if (ImGui::Button("Screenshot", ImVec2(half, 0))) {
-      std::string const dir = writable_dir_or(CPC.sdump_dir, koncpc_pref_dir());
-      std::string const shot = (std::filesystem::path(dir) /
-                                ("screenshot_" + getDateString() + ".png"))
-                                   .string();
-      video_request_window_screenshot(shot);
-      set_osd_message("Screenshot saved");
+      std::string const dir = writable_dir_or(CPC.sdump_dir, koncpc_pref_dir);
+      if (dir.empty()) {
+        set_osd_message("Screenshot failed: no folder can be written");
+      } else {
+        std::string const shot = (std::filesystem::path(dir) /
+                                  ("screenshot_" + getDateString() + ".png"))
+                                     .string();
+        video_request_window_screenshot(shot);
+        set_osd_message("Screenshot saved");
+      }
     }
   }
   // The hub is where a paused user reaches for the debugger and for the
