@@ -73,6 +73,8 @@ class UpdateChecker {
   // more than once. start() and stop() belong to the owner's thread.
   void stop();
   UpdateStatus status() const;
+  // status().generation, without copying the status.
+  uint64_t generation() const;
 
  private:
   void run();

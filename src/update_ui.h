@@ -115,3 +115,34 @@ inline std::string update_open_target(const std::string& link,
   const auto v = update::parse_version(version);
   return update::safe_link(link, v ? *v : update::Version{});
 }
+
+// The view and the notice parts the topbar draws every frame, rebuilt only
+// when the updater's generation moves (updater_generation()), so a frame
+// with nothing new copies no strings and takes no updater lock beyond the
+// generation read.
+class UpdateViewCache {
+ public:
+  // Re-reads the view with `fetch` when nothing is cached yet or
+  // `generation` differs from the cached one. True when it did.
+  template <class Fetch>
+  bool refresh(uint64_t generation, Fetch&& fetch, bool deb_build) {
+    if (valid_ && generation == generation_ && deb_build == deb_build_) {
+      return false;
+    }
+    view_ = fetch();
+    parts_ = update_notice_parts(view_, deb_build);
+    generation_ = generation;
+    deb_build_ = deb_build;
+    valid_ = true;
+    return true;
+  }
+  const UpdaterView& view() const { return view_; }
+  const std::vector<std::string>& notice_parts() const { return parts_; }
+
+ private:
+  bool valid_ = false;
+  bool deb_build_ = false;
+  uint64_t generation_ = 0;
+  UpdaterView view_;
+  std::vector<std::string> parts_;
+};

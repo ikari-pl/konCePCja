@@ -104,6 +104,9 @@ void updater_stop() {
   {
     const std::scoped_lock lock(g_mu);
     checker = std::move(g_checker);
+    // The checker's share of the generation leaves with it; fold it in, plus
+    // one for "enabled" going false, so the sum never goes back.
+    if (checker) g_local_generation += checker->generation() + 1;
   }
   if (!checker) return;
   checker->stop();
@@ -168,6 +171,11 @@ void updater_dismiss_offer() {
   if (!s.offer) return;
   g_dismissed = s.offer->version;
   ++g_local_generation;
+}
+
+uint64_t updater_generation() {
+  const std::scoped_lock lock(g_mu);
+  return g_local_generation + (g_checker ? g_checker->generation() : 0);
 }
 
 UpdaterView updater_view() {

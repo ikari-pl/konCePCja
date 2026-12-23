@@ -2256,23 +2256,28 @@ void update_open(const std::string& link, const std::string& version) {
 }
 }  // namespace
 
-void imgui_render_update_notice(const UpdaterView& v, float max_width) {
-  std::vector<std::string> parts = update_notice_parts(v, kUpdateDebBuild);
-  if (parts.empty()) return;
+namespace {
+// Draws the notice from its parts (update_notice_parts). Narrow rooms get a
+// compacted copy; the common case draws `all` as it is.
+void render_update_notice_parts(const UpdaterView& v,
+                                const std::vector<std::string>& all,
+                                float max_width) {
+  if (all.empty()) return;
   const char* const dash = update_notice_dash();
-  if (max_width > 0.0f && update_notice_width(parts, dash) > max_width) {
+  std::vector<std::string> compact;
+  const std::vector<std::string>* shown = &all;
+  if (max_width > 0.0f && update_notice_width(all, dash) > max_width) {
     // A narrow window: keep the sentence, Download and the ✕.
-    parts.erase(std::remove_if(parts.begin() + 1, parts.end(),
-                               [](const std::string& p) {
-                                 return p == kUpdateWhatsNew ||
-                                        p == kUpdateSkip;
-                               }),
-                parts.end());
-    if (update_notice_width(parts, dash) > max_width) {
-      parts[0] = v.offered_version;
+    for (const std::string& p : all) {
+      if (p != kUpdateWhatsNew && p != kUpdateSkip) compact.push_back(p);
     }
-    if (update_notice_width(parts, dash) > max_width) return;
+    if (update_notice_width(compact, dash) > max_width) {
+      compact[0] = v.offered_version;
+    }
+    if (update_notice_width(compact, dash) > max_width) return;
+    shown = &compact;
   }
+  const std::vector<std::string>& parts = *shown;
 
   ImGui::PushID("update-notice");
   ImGui::AlignTextToFramePadding();
@@ -2301,6 +2306,12 @@ void imgui_render_update_notice(const UpdaterView& v, float max_width) {
   ImGui::SameLine();
   if (update_dismiss_button()) updater_dismiss_offer();
   ImGui::PopID();
+}
+}  // namespace
+
+void imgui_render_update_notice(const UpdaterView& v, float max_width) {
+  render_update_notice_parts(v, update_notice_parts(v, kUpdateDebBuild),
+                             max_width);
 }
 
 void imgui_render_update_consent(const UpdaterView& v, float max_width) {
@@ -2483,11 +2494,15 @@ void imgui_render_topbar() {
       if (kUpdateNoticeInApp) {
         float const room = cluster_x - ImGui::GetCursorPosX() - gap;
         if (room > 0.0f) {
-          UpdaterView const uv = updater_view();
-          if (uv.ask_consent) {
-            imgui_render_update_consent(uv, room);
+          // Rebuilt only when the updater's generation moves: this runs
+          // every frame.
+          static UpdateViewCache cache;
+          cache.refresh(updater_generation(), updater_view, kUpdateDebBuild);
+          if (cache.view().ask_consent) {
+            imgui_render_update_consent(cache.view(), room);
           } else {
-            imgui_render_update_notice(uv, room);
+            render_update_notice_parts(cache.view(), cache.notice_parts(),
+                                       room);
           }
           ImGui::SameLine();
         }

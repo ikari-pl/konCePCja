@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -239,4 +240,42 @@ TEST(UpdateUi, PaletteEntryFollowsTheDisabledRule) {
   EXPECT_EQ(update_controls_available(updater_view()), it->available());
   EXPECT_FALSE(it->available());
   EXPECT_EQ(kUpdateNotAvailable, it->disabled_note);
+}
+
+TEST(UpdateUi, ViewCacheRebuildsOnlyWhenTheGenerationMoves) {
+  int fetches = 0;
+  UpdaterView next = offer_view();
+  auto fetch = [&] {
+    ++fetches;
+    return next;
+  };
+  UpdateViewCache cache;
+  // Nothing cached yet: even generation 0 fetches.
+  EXPECT_TRUE(cache.refresh(0, fetch, false));
+  EXPECT_EQ(1, fetches);
+  EXPECT_EQ(5u, cache.notice_parts().size());
+
+  // Same generation: no fetch, nothing rebuilt.
+  next.dismissed = true;
+  EXPECT_FALSE(cache.refresh(0, fetch, false));
+  EXPECT_EQ(1, fetches);
+  EXPECT_FALSE(cache.view().dismissed);
+  EXPECT_EQ(5u, cache.notice_parts().size());
+
+  // The generation moved: view and parts follow.
+  EXPECT_TRUE(cache.refresh(1, fetch, false));
+  EXPECT_EQ(2, fetches);
+  EXPECT_TRUE(cache.view().dismissed);
+  EXPECT_TRUE(cache.notice_parts().empty());
+
+  // The .deb wording is part of what is cached.
+  next.dismissed = false;
+  EXPECT_TRUE(cache.refresh(2, fetch, true));
+  ASSERT_EQ(5u, cache.notice_parts().size());
+  EXPECT_EQ("Download the .deb", cache.notice_parts()[2]);
+}
+
+TEST(UpdateUi, OffBackEndGenerationMatchesItsView) {
+  // The test build links updater_off.cpp.
+  EXPECT_EQ(updater_view().generation, updater_generation());
 }

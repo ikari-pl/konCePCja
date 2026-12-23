@@ -124,3 +124,6 @@ void updater_skip_offer();
 // Hide the notice for the current offer, for this session.
 void updater_dismiss_offer();
 UpdaterView updater_view();
+// updater_view().generation, cheaply: no strings copied. A UI that draws
+// every frame rebuilds what it shows only when this moves. Any thread.
+uint64_t updater_generation();

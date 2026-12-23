@@ -35,6 +35,9 @@ void updater_set_automatic(bool /*on*/) {}
 void updater_skip_offer() {}
 void updater_dismiss_offer() {}
 
+// Nothing here ever offers or asks, so the topbar has nothing to redraw.
+uint64_t updater_generation() { return 0; }
+
 UpdaterView updater_view() {
   UpdaterView v;
   v.fetch_available = update_fetch_available();

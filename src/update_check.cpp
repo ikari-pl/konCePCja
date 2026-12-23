@@ -110,6 +110,11 @@ UpdateStatus UpdateChecker::status() const {
   return status_;
 }
 
+uint64_t UpdateChecker::generation() const {
+  const std::scoped_lock lock(mu_);
+  return status_.generation;
+}
+
 std::optional<int64_t> UpdateChecker::next_slot_in(int64_t now) {
   // Into a new day (or several, after a sleep): its slots start at midnight.
   while (now >= day_end_) {
