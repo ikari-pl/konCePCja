@@ -294,7 +294,7 @@ void updater_poll() {
       // session already running to the front, so it is asked either way.
       [g_controller checkForUpdates:nil];
     } else if (started) {
-      // IPC: no window; the result shows only in updater_view().
+      // IPC: no window unless an update is found (then Sparkle's own alert).
       [u checkForUpdatesInBackground];
     }
     if (!started && before) {
