@@ -59,7 +59,7 @@ TEST_F(UpdateConfig, RoundTrips) {
   loadConfiguration(loaded[1], second);
 
   for (const t_CPC& cpc : loaded) {
-    EXPECT_EQ(1, cpc.updates.check);
+    EXPECT_EQ(update::Consent::Yes, cpc.updates.check);
     EXPECT_EQ("6.11.0", cpc.updates.skipped);
     EXPECT_EQ(int64_t{1766491200}, cpc.updates.last_check);
     EXPECT_EQ(3, cpc.updates.launches);
@@ -71,7 +71,7 @@ TEST_F(UpdateConfig, RoundTrips) {
 TEST_F(UpdateConfig, LastCheckKeepsAllSixtyFourBits) {
   const std::string path = tmpFile("wide");
   t_CPC written;
-  written.updates.check = 0;
+  written.updates.check = update::Consent::No;
   written.updates.last_check = int64_t{4102444800};  // 2100-01-01
   ASSERT_TRUE(saveConfiguration(written, path));
 
@@ -82,7 +82,7 @@ TEST_F(UpdateConfig, LastCheckKeepsAllSixtyFourBits) {
   t_CPC read;
   loadConfiguration(read, path);
   EXPECT_EQ(int64_t{4102444800}, read.updates.last_check);
-  EXPECT_EQ(0, read.updates.check);
+  EXPECT_EQ(update::Consent::No, read.updates.check);
 }
 
 TEST_F(UpdateConfig, SkippedSavesEmptyWhenUnset) {
@@ -111,7 +111,7 @@ TEST_F(UpdateConfig, OutOfRangeValuesFallBack) {
 
   t_CPC cpc;
   loadConfiguration(cpc, path);
-  EXPECT_EQ(-1, cpc.updates.check);
+  EXPECT_EQ(update::Consent::NotAsked, cpc.updates.check);
   EXPECT_EQ(0, cpc.updates.launches);
 }
 
@@ -125,7 +125,7 @@ TEST_F(UpdateConfig, DefaultsWhenAbsent) {
 
   t_CPC cpc;
   loadConfiguration(cpc, path);
-  EXPECT_EQ(-1, cpc.updates.check);
+  EXPECT_EQ(update::Consent::NotAsked, cpc.updates.check);
   EXPECT_EQ("", cpc.updates.skipped);
   EXPECT_EQ(int64_t{0}, cpc.updates.last_check);
   EXPECT_EQ(0, cpc.updates.launches);

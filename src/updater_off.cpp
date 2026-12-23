@@ -21,12 +21,11 @@ extern t_CPC CPC;
 
 namespace {
 // Copied from CPC.updates.check at start, so other threads never read CPC.
-std::atomic<int> g_consent{static_cast<int>(update::Consent::NotAsked)};
+std::atomic<update::Consent> g_consent{update::Consent::NotAsked};
 }  // namespace
 
 void updater_start(const update::Gate& /*gate*/) {
-  const int c = CPC.updates.check;
-  g_consent = (c >= -1 && c <= 1) ? c : -1;
+  g_consent = CPC.updates.check;
 }
 void updater_stop() {}
 void updater_poll() {}
@@ -42,7 +41,7 @@ uint64_t updater_generation() { return 0; }
 UpdaterView updater_view() {
   UpdaterView v;
   v.fetch_available = update_fetch_available();
-  v.consent = static_cast<update::Consent>(g_consent.load());
+  v.consent = g_consent.load();
   return v;
 }
 

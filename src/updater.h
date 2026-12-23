@@ -2,9 +2,10 @@
 // run the update check, whatever back end the build has.
 //
 // Every build links exactly one back end:
-//  - updater_generic.cpp (a release build that is not macOS) runs an
-//    UpdateChecker (update_check.h) and copies what it finds into
-//    CPC.updates on the main thread;
+//  - updater_generic.cpp (a release build that is not macOS) forwards to a
+//    GenericUpdater (updater_generic_core.h, compiled and unit-tested in
+//    every build), which runs an UpdateChecker (update_check.h) and copies
+//    what it finds into CPC.updates on the main thread;
 //  - updater_sparkle.mm (a release build on macOS with vendor/Sparkle,
 //    KONCPC_HAVE_SPARKLE) drives Sparkle 2, which shows the offer and the
 //    consent prompt itself (ask_consent is always false there);
@@ -119,7 +120,7 @@ void updater_poll();
 bool updater_enabled();
 void updater_check_now();
 // The user's answer to "check automatically?": stored in CPC.updates.check
-// and handed to the checker. Ends the consent prompt.
+// (an update::Consent) and handed to the checker. Ends the consent prompt.
 void updater_set_automatic(bool on);
 // Never offer the current offer's version (or anything older) again;
 // stored in CPC.updates.skipped.

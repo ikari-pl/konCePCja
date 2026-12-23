@@ -67,6 +67,20 @@ std::string safe_link(const std::string& link, const Version& v);
 // NOLINTNEXTLINE(performance-enum-size)
 enum class Consent : int { NotAsked = -1, No = 0, Yes = 1 };
 
+// The config file's int (-1, 0, 1) as a Consent; anything else is NotAsked.
+Consent consent_from_int(int v);
+inline int consent_to_int(Consent c) { return static_cast<int>(c); }
+
+// The [updates] config section (CPC.updates). `skipped` is the version the
+// user chose to skip ("" for none); `last_check` unix seconds, 64-bit so it
+// survives 2038; `launches` the GUI starts a release build has counted.
+struct Settings {
+  Consent check = Consent::NotAsked;  // stored as consent_to_int()
+  std::string skipped;
+  int64_t last_check = 0;
+  int launches = 0;
+};
+
 // Every switch that turns update checks off. Only a release build with all
 // the others false may check.
 struct Gate {

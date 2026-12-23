@@ -3810,7 +3810,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   g_m4board.rom_slot = conf.getIntValue("peripheral", "m4_rom_slot", 6);
   CPC.m4_http_port = conf.getIntValue("peripheral", "m4_http_port", 8080);
   CPC.binary_port_enabled = read_flag("ipc", "binary_port_enabled", 1) != 0;
-  CPC.updates.check = read_clamped("updates", "check", -1, -1, 1);
+  CPC.updates.check =
+      update::consent_from_int(read_clamped("updates", "check", -1, -1, 1));
   CPC.updates.skipped = conf.getStringValue("updates", "skipped", "");
   // getIntValue is an int: unix seconds go through the string reader so they
   // keep all 64 bits. strtoll keeps atoi's no-throw, garbage-is-0 semantics.
@@ -4037,7 +4038,8 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("peripheral", "m4_http_port", CPC.m4_http_port);
   conf.setIntValue("ipc", "binary_port_enabled",
                    CPC.binary_port_enabled ? 1 : 0);
-  conf.setIntValue("updates", "check", CPC.updates.check);
+  conf.setIntValue("updates", "check",
+                   update::consent_to_int(CPC.updates.check));
   conf.setStringValue("updates", "skipped", CPC.updates.skipped);
   conf.setStringValue("updates", "last_check",
                       std::to_string(CPC.updates.last_check));

@@ -21,6 +21,7 @@
 #include "phazer_type.h"
 #include "serial_config.h"
 #include "types.h"
+#include "update_core.h"
 
 class InputMapper;
 
@@ -391,16 +392,9 @@ class t_CPC {
   bool binary_port_enabled = true;
 
   // [updates]: the updater's state (docs/plans/2026-12-23-001-feat-auto-
-  // update-design.md). `check` holds an update::Consent (-1 not asked, 0 no,
-  // 1 yes); `skipped` the version the user chose to skip ("" for none);
-  // `last_check` unix seconds, 64-bit so it survives 2038; `launches` the GUI
-  // starts a release build (KONCPC_UPDATER) has counted.
-  struct UpdateSettings {
-    int check = -1;
-    std::string skipped;
-    int64_t last_check = 0;
-    int launches = 0;
-  } updates;
+  // update-design.md); see update::Settings.
+  using UpdateSettings = update::Settings;
+  UpdateSettings updates;
 
   // M4 Board HTTP server config
   int m4_http_port = 8080;

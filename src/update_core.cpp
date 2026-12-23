@@ -334,6 +334,17 @@ std::vector<int64_t> day_slots(int64_t start, int64_t next_midnight) {
   return slots;
 }
 
+Consent consent_from_int(int v) {
+  switch (v) {
+    case 0:
+      return Consent::No;
+    case 1:
+      return Consent::Yes;
+    default:
+      return Consent::NotAsked;
+  }
+}
+
 bool should_ask_consent(Consent c, int launches) {
   return c == Consent::NotAsked && launches >= 2;
 }

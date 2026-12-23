@@ -202,14 +202,14 @@ TEST(OptionsRevertSettings, KeepsTheLiveUpdateSettings) {
   t_CPC live;
   t_CPC saved;
   saved.model = 2;
-  saved.updates = {-1, "", 100, 1};
+  saved.updates = {update::Consent::NotAsked, "", 100, 1};
   live.model = 3;  // an edit Cancel must undo
-  live.updates = {1, "6.11.0", 200, 2};
+  live.updates = {update::Consent::Yes, "6.11.0", 200, 2};
 
   options_revert_settings(live, saved);
 
   EXPECT_EQ(2u, live.model);
-  EXPECT_EQ(1, live.updates.check);
+  EXPECT_EQ(update::Consent::Yes, live.updates.check);
   EXPECT_EQ("6.11.0", live.updates.skipped);
   EXPECT_EQ(int64_t{200}, live.updates.last_check);
   EXPECT_EQ(2, live.updates.launches);

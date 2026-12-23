@@ -200,7 +200,7 @@ void refresh_from_sparkle() {
     v.consent = consent;
     v.last_check = last_check;
   });
-  CPC.updates.check = static_cast<int>(consent);
+  CPC.updates.check = consent;
   CPC.updates.last_check = last_check;
 }
 
@@ -225,10 +225,8 @@ void updater_start(const update::Gate& gate) {
   if (!update::updates_allowed(gate)) {
     // No controller at all: Sparkle never starts, so nothing reaches the
     // network. Settings still shows the stored consent.
-    const int c = CPC.updates.check;
-    change_view([c](UpdaterView& v) {
-      v.consent = (c >= -1 && c <= 1) ? static_cast<update::Consent>(c) : update::Consent::NotAsked;
-    });
+    const update::Consent c = CPC.updates.check;
+    change_view([c](UpdaterView& v) { v.consent = c; });
     return;
   }
   g_delegate = [[KoncpcSparkleDelegate alloc] init];
