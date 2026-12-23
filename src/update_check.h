@@ -42,6 +42,28 @@ struct UpdateStatus {
 // C library's local time, so a DST change is taken into account.
 int64_t next_local_midnight(int64_t now);
 
+// The automatic checks still to come: update::day_slots() of the launch
+// day, then of each day the app runs into. Pure bookkeeping over the times
+// it is given, shared by UpdateChecker and the macOS back end (which drives
+// Sparkle with it).
+class CheckSchedule {
+ public:
+  // `launch` is the launch check's time.
+  CheckSchedule(int64_t launch, std::function<int64_t(int64_t)> next_midnight);
+  // Seconds until the next slot, or nullopt when a slot is due at `now`
+  // (and takes it: every slot already passed counts as that one check).
+  // The midnight check is dropped when it comes less than
+  // update::kMinCheckGapSec after the previous day's last taken one.
+  std::optional<int64_t> next_slot_in(int64_t now);
+
+ private:
+  std::function<int64_t(int64_t)> next_midnight_;
+  std::vector<int64_t> slots_;  // today's automatic checks still to come
+  int64_t day_end_ = 0;         // the midnight that ends today
+  int64_t last_taken_ = 0;      // when the last automatic check was taken
+  bool taken_any_ = false;
+};
+
 class UpdateChecker {
  public:
   // `next_midnight` maps a time to the next local midnight; tests pass a
@@ -78,9 +100,6 @@ class UpdateChecker {
 
  private:
   void run();
-  // Seconds until the next slot, or nullopt when a slot is due now (and
-  // takes it). mu_ held, consent Yes.
-  std::optional<int64_t> next_slot_in(int64_t now);
   void set_state(UpdateStatus::State s);  // mu_ held; no-op if unchanged
   void apply(const FetchResult& r);       // mu_ held
   void publish_offer();                   // mu_ held
@@ -99,11 +118,8 @@ class UpdateChecker {
   UpdateStatus status_;
   update::Consent consent_ = update::Consent::NotAsked;
   std::optional<update::Version> skipped_;
-  std::vector<update::FeedItem> items_;  // the last feed read
-  std::vector<int64_t> slots_;  // today's automatic checks still to come
-  int64_t day_end_ = 0;         // the midnight that ends today
-  int64_t last_taken_ = 0;      // when the last automatic check was taken
-  bool taken_any_ = false;
+  std::vector<update::FeedItem> items_;    // the last feed read
+  std::optional<CheckSchedule> schedule_;  // set by start()
   bool started_ = false;
   bool check_requested_ = false;
   bool stopping_ = false;

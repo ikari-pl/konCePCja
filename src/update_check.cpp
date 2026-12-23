@@ -54,8 +54,7 @@ void UpdateChecker::start(update::Consent consent, int64_t last_check,
   status_.last_check = last_check;
   skipped_ = skipped;
   const int64_t launch = now_unix_() + std::max(0, startup_delay_sec);
-  day_end_ = next_midnight_(launch);
-  slots_ = update::day_slots(launch, day_end_);
+  schedule_.emplace(launch, next_midnight_);
   worker_ = std::thread(&UpdateChecker::run, this);
 }
 
@@ -115,7 +114,15 @@ uint64_t UpdateChecker::generation() const {
   return status_.generation;
 }
 
-std::optional<int64_t> UpdateChecker::next_slot_in(int64_t now) {
+CheckSchedule::CheckSchedule(int64_t launch,
+                             std::function<int64_t(int64_t)> next_midnight)
+    : next_midnight_(std::move(next_midnight)) {
+  day_end_ = next_midnight_(launch);
+  if (day_end_ <= launch) day_end_ = launch + kDaySec;  // a broken rule
+  slots_ = update::day_slots(launch, day_end_);
+}
+
+std::optional<int64_t> CheckSchedule::next_slot_in(int64_t now) {
   // Into a new day (or several, after a sleep): its slots start at midnight.
   while (now >= day_end_) {
     const int64_t start = day_end_;
@@ -149,7 +156,7 @@ void UpdateChecker::run() {
     int64_t sleep_sec = kMaxSleepSec;
     bool check = check_requested_;
     if (!check && consent_ == update::Consent::Yes) {
-      const std::optional<int64_t> wait = next_slot_in(now_unix_());
+      const std::optional<int64_t> wait = schedule_->next_slot_in(now_unix_());
       if (wait) {
         sleep_sec = std::min(sleep_sec, *wait);
       } else {

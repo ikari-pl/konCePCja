@@ -463,6 +463,34 @@ TEST(UpdateChecker, MidnightCheckTooSoonAfterTheLastOneIsDropped) {
   EXPECT_EQ(fake.calls.load(), 3);
 }
 
+// The schedule on its own, as the macOS back end uses it: no thread, the
+// times given by hand.
+TEST(CheckSchedule, LaunchThenTheThirdsThenEachMidnight) {
+  const int64_t midnight = kDay + (24 * kHour);
+  const int64_t launch = kDay + (6 * kHour);  // 06:00: thirds at 12:00, 18:00
+  CheckSchedule s(launch, utc_midnight);
+  ASSERT_TRUE(s.next_slot_in(launch - 30).has_value());
+  EXPECT_EQ(*s.next_slot_in(launch - 30), 30);
+  EXPECT_FALSE(s.next_slot_in(launch).has_value());  // the launch check
+  EXPECT_EQ(*s.next_slot_in(launch + 1), (6 * kHour) - 1);
+  EXPECT_FALSE(s.next_slot_in(kDay + (12 * kHour)).has_value());
+  // Late for 18:00 (a sleeping laptop): one check, not one per slot missed.
+  EXPECT_FALSE(s.next_slot_in(kDay + (20 * kHour)).has_value());
+  EXPECT_EQ(*s.next_slot_in(kDay + (20 * kHour)), 4 * kHour);  // to 00:00
+  EXPECT_FALSE(s.next_slot_in(midnight).has_value());
+  EXPECT_EQ(*s.next_slot_in(midnight), 8 * kHour);
+}
+
+TEST(CheckSchedule, MidnightTooSoonAfterTheLastCheckIsDropped) {
+  const int64_t midnight = kDay + (24 * kHour);
+  const int64_t launch = midnight - (10 * 60);  // 23:50
+  CheckSchedule s(launch, utc_midnight);
+  EXPECT_FALSE(s.next_slot_in(launch).has_value());
+  // 00:00 is 10 minutes on: dropped, the next is 08:00.
+  ASSERT_TRUE(s.next_slot_in(midnight).has_value());
+  EXPECT_EQ(*s.next_slot_in(midnight), 8 * kHour);
+}
+
 TEST(UpdateChecker, NextLocalMidnightIsTheStartOfTomorrow) {
   const int64_t m = next_local_midnight(kNow);
   EXPECT_GT(m, kNow);
