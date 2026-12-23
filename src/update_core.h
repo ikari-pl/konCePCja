@@ -19,10 +19,10 @@ namespace update {
 
 // The feed is refused unread past this size.
 constexpr std::size_t kMaxFeedBytes = 256 * 1024;
-// At most one check per day.
-constexpr int64_t kCheckIntervalSec = 86400;
-// The first check waits this long after startup.
+// The launch check waits this long after startup.
 constexpr int kStartupDelaySec = 30;
+// A scheduled check closer than this to the previous one is dropped.
+constexpr int64_t kMinCheckGapSec = 1800;
 inline constexpr const char* kFeedUrl = "https://koncepcja.link/appcast.xml";
 
 struct Version {
@@ -78,9 +78,13 @@ struct Gate {
 
 bool updates_allowed(const Gate& g);
 
-// True when the user said yes and a day has passed since `last_check`, or
-// the clock went backwards past it. Times are seconds since the epoch.
-bool check_due(Consent c, int64_t last_check, int64_t now);
+// The automatic checks of one day, in order: `start` (the launch check, or
+// local midnight when the app runs into a new day), then two more at a third
+// and two thirds of the way from `start` to `next_midnight`. A slot less
+// than kMinCheckGapSec after the one before it, or past `next_midnight`, is
+// dropped, so a launch at 23:50 gives the launch check alone. Times are
+// seconds since the epoch.
+std::vector<int64_t> day_slots(int64_t start, int64_t next_midnight);
 
 // Ask from the second launch on, and only until the user has answered.
 bool should_ask_consent(Consent c, int launches);

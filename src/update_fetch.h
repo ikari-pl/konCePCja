@@ -21,7 +21,8 @@ struct FetchResult {
 };
 
 // What the checker calls to fetch the feed. `cancel` turns true when the
-// checker stops; a fetch should give up soon after.
+// checker stops; a fetch should give up soon after. It must not throw: it
+// runs on the checker's thread, where an exception ends the process.
 using FetchFn = std::function<FetchResult(const std::string& url,
                                           const std::atomic<bool>& cancel)>;
 
@@ -29,6 +30,38 @@ using FetchFn = std::function<FetchResult(const std::string& url,
 // update::kMaxFeedBytes + 1 bytes of body. Checks `cancel` while it waits.
 FetchResult update_fetch_https(const std::string& url,
                                const std::atomic<bool>& cancel);
+
+// Cuts short every update_fetch_https() running with `cancel`: closes the
+// handle its current blocking step waits on, so the step fails at once.
+// Call after setting `cancel`. Does nothing when no such fetch runs (and on
+// libcurl, which checks `cancel` from its progress callback instead).
+void update_fetch_abort(const std::atomic<bool>& cancel);
+
+// Hands a fetch's blocking handle to update_fetch_abort(). The fetch makes
+// one slot per handle and asks begin_step() for the handle before each
+// blocking call. The handle is closed exactly once: by abort, or by the
+// destructor if abort never came. Once aborted (or once `cancel` is set),
+// begin_step() returns nullptr and the fetch must not touch the handle
+// again. Platform-neutral (the handle is a void*), so the unit tests cover
+// it on every build.
+class FetchAbortSlot {
+ public:
+  using CloseFn = void (*)(void* handle);
+  FetchAbortSlot(const std::atomic<bool>& cancel, void* handle, CloseFn close);
+  ~FetchAbortSlot();
+  FetchAbortSlot(const FetchAbortSlot&) = delete;
+  FetchAbortSlot& operator=(const FetchAbortSlot&) = delete;
+
+  void* begin_step();
+  // Closes the handle of every slot registered with `cancel`.
+  static void abort_all(const std::atomic<bool>& cancel);
+
+ private:
+  const std::atomic<bool>& cancel_;
+  void* const handle_;
+  const CloseFn close_;
+  bool closed_ = false;  // under the registry mutex
+};
 
 // Whether this build has a fetcher at all.
 bool update_fetch_available();

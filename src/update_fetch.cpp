@@ -2,15 +2,18 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mutex>
 #include <utility>
+#include <vector>
 
 #include "update_core.h"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <winhttp.h>
-
-#include <vector>
 #elif defined(HAS_LIBCURL)
 #include <curl/curl.h>
 #endif
@@ -20,7 +23,53 @@ namespace {
 constexpr long kTimeoutMs = 15000;
 constexpr const char* kUserAgent = "konCePCja-update-check";
 
+// Every live FetchAbortSlot. Normally zero or one.
+std::mutex& slots_mutex() {
+  static std::mutex m;
+  return m;
+}
+std::vector<FetchAbortSlot*>& slots() {
+  static std::vector<FetchAbortSlot*> v;
+  return v;
+}
+
 }  // namespace
+
+FetchAbortSlot::FetchAbortSlot(const std::atomic<bool>& cancel, void* handle,
+                               CloseFn close)
+    : cancel_(cancel), handle_(handle), close_(close) {
+  const std::scoped_lock lock(slots_mutex());
+  slots().push_back(this);
+}
+
+FetchAbortSlot::~FetchAbortSlot() {
+  const std::scoped_lock lock(slots_mutex());
+  auto& v = slots();
+  v.erase(std::remove(v.begin(), v.end(), this), v.end());
+  if (!closed_) {
+    close_(handle_);
+    closed_ = true;
+  }
+}
+
+void* FetchAbortSlot::begin_step() {
+  const std::scoped_lock lock(slots_mutex());
+  if (closed_ || cancel_.load()) return nullptr;
+  return handle_;
+}
+
+void FetchAbortSlot::abort_all(const std::atomic<bool>& cancel) {
+  const std::scoped_lock lock(slots_mutex());
+  for (FetchAbortSlot* slot : slots()) {
+    if (&slot->cancel_ != &cancel || slot->closed_) continue;
+    slot->close_(slot->handle_);
+    slot->closed_ = true;
+  }
+}
+
+void update_fetch_abort(const std::atomic<bool>& cancel) {
+  FetchAbortSlot::abort_all(cancel);
+}
 
 bool update_fetch_append(std::string& body, const char* data, std::size_t n) {
   const std::size_t limit = update::kMaxFeedBytes + 1;
@@ -79,12 +128,36 @@ std::string win_error(const char* what) {
          std::to_string(GetLastError()) + ")";
 }
 
+void close_winhttp(void* handle) {
+  WinHttpCloseHandle(static_cast<HINTERNET>(handle));
+}
+
+// Milliseconds left before `deadline`, at least 1; 0 once it has passed.
+DWORD ms_left(std::chrono::steady_clock::time_point deadline) {
+  const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now())
+                        .count();
+  return left <= 0 ? 0 : static_cast<DWORD>(left);
+}
+
 }  // namespace
 
 bool update_fetch_available() { return true; }
 
+// Synchronous WinHTTP. The whole fetch, from name lookup to the last byte,
+// has one 15 s budget: before each blocking step the request's timeouts are
+// set to the time left. stop() cuts a blocked step short through
+// update_fetch_abort(), which closes the request handle (WinHttpCloseHandle
+// from another thread makes a blocked synchronous call on it fail at once).
+// The slot hands the handle out per step and never after the close. The
+// only gap is between begin_step() and the call entering WinHTTP; a call
+// that lands on the just-closed handle fails with ERROR_INVALID_HANDLE, and
+// nothing else in the process opens WinHTTP handles, so the value cannot
+// have been reused by then.
 FetchResult update_fetch_https(const std::string& url,
                                const std::atomic<bool>& cancel) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kTimeoutMs);
   const std::wstring wurl = widen(url);
   URL_COMPONENTS uc = {};
   uc.dwStructSize = sizeof(uc);
@@ -108,50 +181,69 @@ FetchResult update_fetch_https(const std::string& url,
   if (session.h == nullptr) {
     return update_fetch_result(cancel, win_error("WinHttpOpen"), 0, {});
   }
-  WinHttpSetTimeouts(session.h, kTimeoutMs, kTimeoutMs, kTimeoutMs, kTimeoutMs);
+  // WinHttpConnect does no network I/O; the request carries the timeouts.
   const WinHttpHandle connection(
       WinHttpConnect(session.h, host.c_str(), uc.nPort, 0));
   if (connection.h == nullptr) {
     return update_fetch_result(cancel, win_error("WinHttpConnect"), 0, {});
   }
-  const WinHttpHandle request(WinHttpOpenRequest(
+  HINTERNET opened = WinHttpOpenRequest(
       connection.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
-  if (request.h == nullptr) {
+      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+  if (opened == nullptr) {
     return update_fetch_result(cancel, win_error("WinHttpOpenRequest"), 0, {});
   }
-  if (cancel.load()) return update_fetch_result(cancel, {}, 0, {});
-  if (!WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+  // From here the slot owns the request handle (destroyed before
+  // `connection` and `session`, as WinHTTP wants children closed first).
+  FetchAbortSlot slot(cancel, opened, close_winhttp);
+
+  std::string error;
+  // The request handle for the next blocking step, its timeouts cut to the
+  // time left; nullptr when cancelled, aborted or out of time.
+  auto step = [&]() -> HINTERNET {
+    const DWORD left = ms_left(deadline);
+    if (left == 0) {
+      error = "timed out";
+      return nullptr;
+    }
+    auto* const h = static_cast<HINTERNET>(slot.begin_step());
+    if (h == nullptr) return nullptr;
+    const int t = static_cast<int>(left);
+    WinHttpSetTimeouts(h, t, t, t, t);
+    return h;
+  };
+
+  HINTERNET h = step();
+  if (h == nullptr) return update_fetch_result(cancel, error, 0, {});
+  if (!WinHttpSendRequest(h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                           WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
     return update_fetch_result(cancel, win_error("WinHttpSendRequest"), 0, {});
   }
-  if (!WinHttpReceiveResponse(request.h, nullptr)) {
+  h = step();
+  if (h == nullptr) return update_fetch_result(cancel, error, 0, {});
+  if (!WinHttpReceiveResponse(h, nullptr)) {
     return update_fetch_result(cancel, win_error("WinHttpReceiveResponse"), 0,
                                {});
   }
+  h = step();
+  if (h == nullptr) return update_fetch_result(cancel, error, 0, {});
   DWORD status = 0;
   DWORD status_size = sizeof(status);
   if (!WinHttpQueryHeaders(
-          request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+          h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
           WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
           WINHTTP_NO_HEADER_INDEX)) {
     return update_fetch_result(cancel, win_error("WinHttpQueryHeaders"), 0, {});
   }
 
-  // WinHTTP's timeouts are per operation; this bounds the whole body.
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(kTimeoutMs);
   std::string body;
   std::vector<char> chunk(16 * 1024);
-  std::string error;
-  while (!cancel.load()) {
-    if (std::chrono::steady_clock::now() > deadline) {
-      error = "timed out";
-      break;
-    }
+  for (;;) {
+    h = step();
+    if (h == nullptr) break;
     DWORD got = 0;
-    if (!WinHttpReadData(request.h, chunk.data(),
-                         static_cast<DWORD>(chunk.size()), &got)) {
+    if (!WinHttpReadData(h, chunk.data(), static_cast<DWORD>(chunk.size()),
+                         &got)) {
       error = win_error("WinHttpReadData");
       break;
     }

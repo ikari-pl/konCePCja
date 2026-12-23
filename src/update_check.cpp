@@ -1,6 +1,7 @@
 #include "update_check.h"
 
 #include <algorithm>
+#include <ctime>
 #include <utility>
 
 namespace {
@@ -9,13 +10,37 @@ namespace {
 // wall-clock jump (or a laptop waking up) is noticed within the hour.
 constexpr int64_t kMaxSleepSec = 3600;
 
+constexpr int64_t kDaySec = 86400;
+
 }  // namespace
 
+int64_t next_local_midnight(int64_t now) {
+  const auto t = static_cast<std::time_t>(now);
+  std::tm tm{};
+#ifdef _WIN32
+  if (localtime_s(&tm, &t) != 0) return now + kDaySec;
+#else
+  if (localtime_r(&t, &tm) == nullptr) return now + kDaySec;
+#endif
+  tm.tm_mday += 1;  // mktime() normalises the 32nd into the next month
+  tm.tm_hour = 0;
+  tm.tm_min = 0;
+  tm.tm_sec = 0;
+  tm.tm_isdst = -1;  // let mktime() decide whether DST is in force
+  const std::time_t midnight = std::mktime(&tm);
+  if (midnight == static_cast<std::time_t>(-1) || midnight <= t) {
+    return now + kDaySec;
+  }
+  return static_cast<int64_t>(midnight);
+}
+
 UpdateChecker::UpdateChecker(FetchFn fetch, std::function<int64_t()> now_unix,
-                             update::Version running)
+                             update::Version running,
+                             std::function<int64_t(int64_t)> next_midnight)
     : fetch_(std::move(fetch)),
       now_unix_(std::move(now_unix)),
-      running_(running) {}
+      running_(running),
+      next_midnight_(std::move(next_midnight)) {}
 
 UpdateChecker::~UpdateChecker() { stop(); }
 
@@ -23,19 +48,21 @@ void UpdateChecker::start(update::Consent consent, int64_t last_check,
                           std::optional<update::Version> skipped,
                           int startup_delay_sec) {
   const std::scoped_lock lock(mu_);
-  if (worker_.joinable() || stopping_) return;
+  if (started_ || stopping_) return;
+  started_ = true;
   consent_ = consent;
   status_.last_check = last_check;
   skipped_ = skipped;
-  const auto delay_until = std::chrono::steady_clock::now() +
-                           std::chrono::seconds(std::max(0, startup_delay_sec));
-  worker_ = std::thread(&UpdateChecker::run, this, delay_until);
+  const int64_t launch = now_unix_() + std::max(0, startup_delay_sec);
+  day_end_ = next_midnight_(launch);
+  slots_ = update::day_slots(launch, day_end_);
+  worker_ = std::thread(&UpdateChecker::run, this);
 }
 
 void UpdateChecker::check_now() {
   {
     const std::scoped_lock lock(mu_);
-    if (!worker_.joinable() || stopping_) return;
+    if (!started_ || stopping_) return;
     if (status_.state == UpdateStatus::State::Checking) return;
     check_requested_ = true;
   }
@@ -72,6 +99,8 @@ void UpdateChecker::stop() {
     stopping_ = true;
   }
   cancel_ = true;
+  // A real fetch may be blocked in a network call; cut it short.
+  update_fetch_abort(cancel_);
   cv_.notify_all();
   if (worker_.joinable()) worker_.join();
 }
@@ -81,29 +110,46 @@ UpdateStatus UpdateChecker::status() const {
   return status_;
 }
 
-void UpdateChecker::run(std::chrono::steady_clock::time_point delay_until) {
+std::optional<int64_t> UpdateChecker::next_slot_in(int64_t now) {
+  // Into a new day (or several, after a sleep): its slots start at midnight.
+  while (now >= day_end_) {
+    const int64_t start = day_end_;
+    day_end_ = next_midnight_(start);
+    if (day_end_ <= start) day_end_ = start + kDaySec;  // a broken rule
+    slots_ = update::day_slots(start, day_end_);
+  }
+  // Every slot already passed is taken by one check.
+  bool due = false;
+  while (!slots_.empty() && slots_.front() <= now) {
+    slots_.erase(slots_.begin());
+    due = true;
+  }
+  if (due) return std::nullopt;
+  return (slots_.empty() ? day_end_ : slots_.front()) - now;
+}
+
+void UpdateChecker::run() {
   std::unique_lock<std::mutex> lock(mu_);
-  cv_.wait_until(lock, delay_until,
-                 [this] { return stopping_ || check_requested_; });
   while (!stopping_) {
-    const int64_t now = now_unix_();
-    const int64_t last = std::max(status_.last_check, last_attempt_);
-    if (check_requested_ || update::check_due(consent_, last, now)) {
+    int64_t sleep_sec = kMaxSleepSec;
+    bool check = check_requested_;
+    if (!check && consent_ == update::Consent::Yes) {
+      const std::optional<int64_t> wait = next_slot_in(now_unix_());
+      if (wait) {
+        sleep_sec = std::min(sleep_sec, *wait);
+      } else {
+        check = true;
+      }
+    }
+    if (check) {
       check_requested_ = false;
       set_state(UpdateStatus::State::Checking);
       lock.unlock();
       const FetchResult result = fetch_(update::kFeedUrl, cancel_);
       lock.lock();
       if (stopping_) break;
-      last_attempt_ = now_unix_();
       apply(result);
       continue;
-    }
-    // Not due: sleep until it is (check_due() was false, so with consent
-    // the remaining time is positive), or until woken.
-    int64_t sleep_sec = kMaxSleepSec;
-    if (consent_ == update::Consent::Yes && now >= last) {
-      sleep_sec = std::min(sleep_sec, update::kCheckIntervalSec - (now - last));
     }
     cv_.wait_for(lock, std::chrono::seconds(std::max<int64_t>(1, sleep_sec)));
   }

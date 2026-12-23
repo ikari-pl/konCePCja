@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <initializer_list>
@@ -116,6 +117,13 @@ UpdateStatus check_and_wait(UpdateChecker& checker, const FakeFetch& fake,
   });
 }
 
+// Midnight in UTC, so the schedule does not depend on the machine's zone.
+int64_t utc_midnight(int64_t t) { return ((t / 86400) + 1) * 86400; }
+
+// 2023-11-14 00:00:00 UTC.
+constexpr int64_t kDay = 1'699'920'000;
+constexpr int64_t kHour = 3600;
+
 std::function<int64_t()> clock_at(int64_t t) {
   return [t] { return t; };
 }
@@ -123,7 +131,8 @@ std::function<int64_t()> clock_at(int64_t t) {
 TEST(UpdateChecker, OfferFromFeed) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
   checker.check_now();
 
@@ -138,7 +147,8 @@ TEST(UpdateChecker, OfferFromFeed) {
 TEST(UpdateChecker, UpToDate) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 10, 0});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 10, 0},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
   checker.check_now();
 
@@ -151,7 +161,8 @@ TEST(UpdateChecker, UpToDate) {
 TEST(UpdateChecker, PortalPageReportsCouldNotCheck) {
   FakeFetch fake;
   fake.result = feed("<html><body>Log in to the Wi-Fi</body></html>");
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
   checker.check_now();
 
@@ -164,7 +175,8 @@ TEST(UpdateChecker, PortalPageReportsCouldNotCheck) {
 TEST(UpdateChecker, NetworkErrorReportsCouldNotCheck) {
   FakeFetch fake;
   fake.result = FetchResult{false, 0, "", "timeout"};
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
   checker.check_now();
 
@@ -177,7 +189,8 @@ TEST(UpdateChecker, NetworkErrorReportsCouldNotCheck) {
 TEST(UpdateChecker, NoAutomaticFetchWithoutConsent) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
   std::this_thread::sleep_for(milliseconds(200));
   EXPECT_EQ(fake.calls.load(), 0);
@@ -187,7 +200,8 @@ TEST(UpdateChecker, NoAutomaticFetchWithoutConsent) {
 TEST(UpdateChecker, AutomaticFetchWhenDue) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::Yes, 0, std::nullopt, 0);
 
   const UpdateStatus s = wait_for(checker, settled, milliseconds(1000));
@@ -197,20 +211,22 @@ TEST(UpdateChecker, AutomaticFetchWhenDue) {
   EXPECT_EQ(fake.calls.load(), 1);
 }
 
-TEST(UpdateChecker, NotDueWhenCheckedRecently) {
+TEST(UpdateChecker, LaunchCheckRunsWhateverLastCheckSays) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::Yes, kNow - 60, std::nullopt, 0);
-  std::this_thread::sleep_for(milliseconds(100));
-  EXPECT_EQ(fake.calls.load(), 0);
-  EXPECT_EQ(checker.status().last_check, kNow - 60);
+  const UpdateStatus s = wait_for(checker, settled);
+  EXPECT_EQ(s.state, State::Offer);
+  EXPECT_EQ(fake.calls.load(), 1);
 }
 
 TEST(UpdateChecker, ConsentGivenLaterStartsTheCheck) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
   checker.set_consent(Consent::Yes);
 
@@ -222,7 +238,8 @@ TEST(UpdateChecker, ConsentGivenLaterStartsTheCheck) {
 TEST(UpdateChecker, SkipHidesOffer) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
   checker.check_now();
   const UpdateStatus before = wait_for(checker, settled);
@@ -239,7 +256,8 @@ TEST(UpdateChecker, FailedRecheckKeepsEarlierOffer) {
   FakeFetch fake;
   fake.then(feed(feed_of({"6.11.0"})));
   fake.result = FetchResult{false, 0, "", "timeout"};
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 10, 0});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 10, 0},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
 
   const UpdateStatus first = check_and_wait(checker, fake, 1);
@@ -258,7 +276,8 @@ TEST(UpdateChecker, SkipHidesOlderVersionsUntilNewerArrives) {
   FakeFetch fake;
   fake.then(feed(feed_of({"6.10.0", "6.10.1"})));
   fake.result = feed(feed_of({"6.10.0", "6.10.1", "6.10.2"}));
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 0});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 0},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
 
   const UpdateStatus first = check_and_wait(checker, fake, 1);
@@ -278,7 +297,8 @@ TEST(UpdateChecker, SkipHidesOlderVersionsUntilNewerArrives) {
 TEST(UpdateChecker, PersistedSkipHidesOlderVersions) {
   FakeFetch fake;
   fake.result = feed(feed_of({"6.10.0", "6.10.1"}));
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 0});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 0},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, Version{6, 10, 1}, 0);
   EXPECT_EQ(check_and_wait(checker, fake, 1).state, State::UpToDate);
 }
@@ -286,22 +306,171 @@ TEST(UpdateChecker, PersistedSkipHidesOlderVersions) {
 TEST(UpdateChecker, SkippedAtStartIsNotOffered) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::NotAsked, 0, Version{6, 10, 0}, 0);
   checker.check_now();
   EXPECT_EQ(wait_for(checker, settled).state, State::UpToDate);
 }
 
 TEST(UpdateChecker, GenerationMovesOnEveryChange) {
-  FakeFetch fake;
-  fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  // The fetch holds until released, so the Checking state can be seen.
+  std::atomic<bool> release{false};
+  FetchFn gated = [&release](const std::string&,
+                             const std::atomic<bool>& cancel) {
+    while (!release.load() && !cancel.load()) {
+      std::this_thread::sleep_for(milliseconds(1));
+    }
+    return feed(kTwoItemFeed);
+  };
+  UpdateChecker checker(gated, clock_at(kNow), Version{6, 9, 1}, utc_midnight);
   const uint64_t g0 = checker.status().generation;
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
+  EXPECT_EQ(checker.status().generation, g0);  // start() shows nothing new
+
   checker.check_now();
+  const UpdateStatus checking = wait_for(checker, [](const UpdateStatus& s) {
+    return s.state == State::Checking;
+  });
+  ASSERT_EQ(checking.state, State::Checking);
+  EXPECT_EQ(checking.generation, g0 + 1);
+
+  release = true;
+  const UpdateStatus offer = wait_for(checker, settled);
+  ASSERT_EQ(offer.state, State::Offer);
+  EXPECT_EQ(offer.generation, g0 + 2);
+
+  checker.skip(Version{6, 9, 0});  // older than the offer: nothing visible
+  EXPECT_EQ(checker.status().generation, g0 + 2);
+  checker.skip(Version{6, 10, 0});
+  EXPECT_EQ(checker.status().state, State::UpToDate);
+  EXPECT_EQ(checker.status().generation, g0 + 3);
+}
+
+TEST(UpdateChecker, FutureLastCheckDoesNotRefetchInALoop) {
+  FakeFetch fake;
+  fake.result = FetchResult{false, 0, "", "timeout"};
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
+  // A saved last_check ahead of the clock makes the first check due...
+  checker.start(Consent::Yes, kNow + 100000, std::nullopt, 0);
   const UpdateStatus s = wait_for(checker, settled);
-  // Idle -> Checking -> Offer: two changes.
-  EXPECT_GE(s.generation, g0 + 2);
+  EXPECT_EQ(s.state, State::CouldNotCheck);
+  // ...but its failure must not leave it due.
+  std::this_thread::sleep_for(milliseconds(200));
+  EXPECT_EQ(fake.calls.load(), 1);
+}
+
+// Moves the fake clock to `t` and wakes the worker to look at it.
+void move_clock(UpdateChecker& checker, std::atomic<int64_t>& now, int64_t t) {
+  now = t;
+  checker.set_consent(Consent::Yes);
+}
+
+// Waits until the fetch has been called `n` times and the check settled.
+void wait_calls(const UpdateChecker& checker, const FakeFetch& fake, int n) {
+  wait_for(checker, [&fake, n](const UpdateStatus& s) {
+    return fake.calls.load() >= n && settled(s);
+  });
+}
+
+TEST(UpdateChecker, FailedCheckWaitsForTheNextSlot) {
+  FakeFetch fake;
+  fake.result = FetchResult{false, 0, "", "timeout"};
+  std::atomic<int64_t> now{kDay + (9 * kHour)};  // launched at 09:00
+  UpdateChecker checker(
+      fake.fn(), [&now] { return now.load(); }, Version{6, 9, 1}, utc_midnight);
+  checker.start(Consent::Yes, 0, std::nullopt, 30);
+  std::this_thread::sleep_for(milliseconds(50));
+  EXPECT_EQ(fake.calls.load(), 0);  // the launch check waits 30 s
+
+  move_clock(checker, now, kDay + (9 * kHour) + 30);
+  wait_calls(checker, fake, 1);
+  ASSERT_EQ(fake.calls.load(), 1);
+  EXPECT_EQ(checker.status().state, State::CouldNotCheck);
+
+  // Failed: no retry before the next slot at 14:00:20.
+  move_clock(checker, now, kDay + (14 * kHour) + 19);
+  std::this_thread::sleep_for(milliseconds(100));
+  EXPECT_EQ(fake.calls.load(), 1);
+
+  move_clock(checker, now, kDay + (14 * kHour) + 20);
+  wait_calls(checker, fake, 2);
+  EXPECT_EQ(fake.calls.load(), 2);
+}
+
+TEST(UpdateChecker, RunningIntoANewDayStartsItsSlotsAtMidnight) {
+  FakeFetch fake;
+  fake.result = feed(kTwoItemFeed);
+  const int64_t midnight = kDay + (24 * kHour);
+  std::atomic<int64_t> now{midnight - (10 * 60)};  // launched at 23:50
+  UpdateChecker checker(
+      fake.fn(), [&now] { return now.load(); }, Version{6, 9, 1}, utc_midnight);
+  checker.start(Consent::Yes, 0, std::nullopt, 0);
+  wait_calls(checker, fake, 1);  // the launch check, the day's only one
+  ASSERT_EQ(fake.calls.load(), 1);
+
+  move_clock(checker, now, midnight - 1);
+  std::this_thread::sleep_for(milliseconds(50));
+  EXPECT_EQ(fake.calls.load(), 1);
+
+  move_clock(checker, now, midnight);  // 00:00, no extra delay
+  wait_calls(checker, fake, 2);
+  EXPECT_EQ(fake.calls.load(), 2);
+
+  move_clock(checker, now, midnight + (8 * kHour) - 1);
+  std::this_thread::sleep_for(milliseconds(50));
+  EXPECT_EQ(fake.calls.load(), 2);
+  move_clock(checker, now, midnight + (8 * kHour));  // 08:00
+  wait_calls(checker, fake, 3);
+  EXPECT_EQ(fake.calls.load(), 3);
+
+  move_clock(checker, now, midnight + (16 * kHour));  // 16:00
+  wait_calls(checker, fake, 4);
+  EXPECT_EQ(fake.calls.load(), 4);
+}
+
+TEST(UpdateChecker, NextLocalMidnightIsTheStartOfTomorrow) {
+  const int64_t m = next_local_midnight(kNow);
+  EXPECT_GT(m, kNow);
+  EXPECT_LE(m, kNow + (25 * kHour));  // a DST day can last 25 hours
+  const auto t = static_cast<std::time_t>(m);
+  std::tm tm{};
+#ifdef _WIN32
+  ASSERT_EQ(localtime_s(&tm, &t), 0);
+#else
+  ASSERT_NE(localtime_r(&t, &tm), nullptr);
+#endif
+  EXPECT_EQ(tm.tm_hour, 0);
+  EXPECT_EQ(tm.tm_min, 0);
+  EXPECT_EQ(tm.tm_sec, 0);
+  // A time just before midnight belongs to the day that midnight ends.
+  EXPECT_EQ(next_local_midnight(m - 1), m);
+}
+
+TEST(UpdateChecker, StopClosesTheHandleABlockedFetchWaitsOn) {
+  // Like a real fetcher blocked in a network call: it ignores `cancel` and
+  // returns only when its handle is closed, which only stop() can do.
+  static std::atomic<bool> closed;
+  closed = false;
+  FetchFn blocked = [](const std::string&, const std::atomic<bool>& cancel) {
+    int handle = 0;
+    const FetchAbortSlot slot(cancel, &handle,
+                              [](void* /*h*/) { closed = true; });
+    while (!closed.load()) std::this_thread::sleep_for(milliseconds(1));
+    return FetchResult{false, 0, "", "closed"};
+  };
+  UpdateChecker checker(blocked, clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
+  checker.start(Consent::NotAsked, 0, std::nullopt, 0);
+  checker.check_now();
+  wait_for(checker,
+           [](const UpdateStatus& s) { return s.state == State::Checking; });
+
+  const auto t0 = std::chrono::steady_clock::now();
+  checker.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, milliseconds(500));
+  EXPECT_TRUE(closed.load());
 }
 
 TEST(UpdateChecker, StopDoesNotWaitForHungFetch) {
@@ -312,7 +481,7 @@ TEST(UpdateChecker, StopDoesNotWaitForHungFetch) {
     while (!cancel.load()) std::this_thread::sleep_for(milliseconds(1));
     return FetchResult{false, 0, "", "cancelled"};
   };
-  UpdateChecker checker(hung, clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(hung, clock_at(kNow), Version{6, 9, 1}, utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
 
   const auto t0 = std::chrono::steady_clock::now();
@@ -328,7 +497,8 @@ TEST(UpdateChecker, StopDoesNotWaitForHungFetch) {
 TEST(UpdateChecker, StopDuringStartupDelayIsPrompt) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::Yes, 0, std::nullopt, 3600);
   const auto t0 = std::chrono::steady_clock::now();
   checker.stop();
@@ -339,7 +509,8 @@ TEST(UpdateChecker, StopDuringStartupDelayIsPrompt) {
 TEST(UpdateChecker, CheckNowSkipsTheStartupDelay) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1});
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
   checker.start(Consent::Yes, 0, std::nullopt, 3600);
   checker.check_now();
   EXPECT_EQ(wait_for(checker, settled).state, State::Offer);
@@ -376,6 +547,56 @@ TEST(UpdateCheckerFetch, ResultOkOnlyFor200UnderTheCap) {
   EXPECT_FALSE(big.ok);
   EXPECT_EQ(big.error, "response too large");
   EXPECT_TRUE(big.body.empty());
+}
+
+int g_closes = 0;
+void count_close(void* /*handle*/) { ++g_closes; }
+
+TEST(UpdateCheckerFetch, AbortClosesOnceAndEndsTheSteps) {
+  g_closes = 0;
+  std::atomic<bool> cancel{false};
+  int handle = 0;
+  {
+    FetchAbortSlot slot(cancel, &handle, count_close);
+    EXPECT_EQ(slot.begin_step(), &handle);
+    cancel = true;
+    EXPECT_EQ(slot.begin_step(), nullptr);  // cancelled: no further step
+    update_fetch_abort(cancel);
+    EXPECT_EQ(g_closes, 1);
+    update_fetch_abort(cancel);
+    EXPECT_EQ(g_closes, 1);
+    EXPECT_EQ(slot.begin_step(), nullptr);
+  }
+  EXPECT_EQ(g_closes, 1);  // the destructor does not close it again
+}
+
+TEST(UpdateCheckerFetch, SlotClosesItsHandleWhenNeverAborted) {
+  g_closes = 0;
+  const std::atomic<bool> cancel{false};
+  int handle = 0;
+  {
+    FetchAbortSlot slot(cancel, &handle, count_close);
+    EXPECT_EQ(slot.begin_step(), &handle);
+    EXPECT_EQ(g_closes, 0);
+  }
+  EXPECT_EQ(g_closes, 1);
+}
+
+TEST(UpdateCheckerFetch, AbortTouchesOnlyFetchesWithThatFlag) {
+  g_closes = 0;
+  const std::atomic<bool> mine{false};
+  const std::atomic<bool> other{false};
+  int a = 0;
+  int b = 0;
+  {
+    FetchAbortSlot slot_a(mine, &a, count_close);
+    FetchAbortSlot slot_b(other, &b, count_close);
+    update_fetch_abort(mine);
+    EXPECT_EQ(g_closes, 1);
+    EXPECT_EQ(slot_a.begin_step(), nullptr);
+    EXPECT_EQ(slot_b.begin_step(), &b);
+  }
+  EXPECT_EQ(g_closes, 2);
 }
 
 TEST(UpdateCheckerFetch, CancelledTransferIsNotOk) {

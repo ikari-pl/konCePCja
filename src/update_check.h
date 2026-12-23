@@ -1,10 +1,11 @@
 // The update checker: one worker thread that fetches the appcast when a
 // check is due (or asked for) and publishes what it found.
 //
-// The fetch and the wall clock are injected, so tests run it with a fake
-// feed and a fixed time. Every decision (which release, when a check is due)
-// comes from update_core.h. The worker never touches config or UI: the
-// owner reads status() and persists last_check / skipped itself.
+// The fetch and the wall clock are injected (the fetch must not throw), so
+// tests run it with a fake feed and a fixed time. Every decision (which
+// release, when a check is due) comes from update_core.h. The worker never
+// touches config or UI: the owner reads status() and persists last_check /
+// skipped itself.
 
 #pragma once
 
@@ -37,17 +38,27 @@ struct UpdateStatus {
   uint64_t generation = 0;
 };
 
+// The first local midnight after `now` (seconds since the epoch), from the
+// C library's local time, so a DST change is taken into account.
+int64_t next_local_midnight(int64_t now);
+
 class UpdateChecker {
  public:
-  UpdateChecker(FetchFn fetch, std::function<int64_t()> now_unix,
-                update::Version running);
+  // `next_midnight` maps a time to the next local midnight; tests pass a
+  // fixed rule, the way they pass a fixed clock.
+  UpdateChecker(
+      FetchFn fetch, std::function<int64_t()> now_unix, update::Version running,
+      std::function<int64_t(int64_t)> next_midnight = next_local_midnight);
   ~UpdateChecker();
   UpdateChecker(const UpdateChecker&) = delete;
   UpdateChecker& operator=(const UpdateChecker&) = delete;
 
-  // Starts the worker. The first automatic check waits `startup_delay_sec`
-  // and then runs only when update::check_due() says so. A second call is
-  // ignored.
+  // Starts the worker. With consent Yes, automatic checks run at the
+  // update::day_slots() of the day: the launch check `startup_delay_sec`
+  // from now (whatever `last_check` says), two more before midnight, and
+  // the same again from each midnight the app runs into. A failed check is
+  // not retried early: the next try is the next slot. `last_check` is only
+  // reported back in status(). A second call is ignored.
   void start(update::Consent consent, int64_t last_check,
              std::optional<update::Version> skipped, int startup_delay_sec);
   // Check once now, whatever the consent and the delay: the user asked.
@@ -62,7 +73,10 @@ class UpdateChecker {
   UpdateStatus status() const;
 
  private:
-  void run(std::chrono::steady_clock::time_point delay_until);
+  void run();
+  // Seconds until the next slot, or nullopt when a slot is due now (and
+  // takes it). mu_ held, consent Yes.
+  std::optional<int64_t> next_slot_in(int64_t now);
   void set_state(UpdateStatus::State s);  // mu_ held; no-op if unchanged
   void apply(const FetchResult& r);       // mu_ held
   void publish_offer();                   // mu_ held
@@ -70,6 +84,7 @@ class UpdateChecker {
   const FetchFn fetch_;
   const std::function<int64_t()> now_unix_;
   const update::Version running_;
+  const std::function<int64_t(int64_t)> next_midnight_;
 
   mutable std::mutex mu_;
   std::condition_variable cv_;
@@ -81,7 +96,9 @@ class UpdateChecker {
   update::Consent consent_ = update::Consent::NotAsked;
   std::optional<update::Version> skipped_;
   std::vector<update::FeedItem> items_;  // the last feed read
-  int64_t last_attempt_ = 0;  // when the last check of any outcome ended
+  std::vector<int64_t> slots_;  // today's automatic checks still to come
+  int64_t day_end_ = 0;         // the midnight that ends today
+  bool started_ = false;
   bool check_requested_ = false;
   bool stopping_ = false;
 };

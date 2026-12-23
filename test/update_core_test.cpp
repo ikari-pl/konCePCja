@@ -227,16 +227,48 @@ TEST(UpdateCore, GateEachSwitchTurnsItOff) {
   EXPECT_FALSE(update::updates_allowed(g));
 }
 
-TEST(UpdateCore, CheckDueRules) {
-  const int64_t last = 1'700'000'000;
-  EXPECT_TRUE(update::check_due(Consent::Yes, last, last + 86400));
-  EXPECT_FALSE(update::check_due(Consent::Yes, last, last + 86399));
-  EXPECT_FALSE(update::check_due(Consent::No, last, last + 86400));
-  EXPECT_FALSE(update::check_due(Consent::NotAsked, last, last + 86400));
+// 2023-11-14 00:00:00 UTC; the schedule only needs a day boundary.
+constexpr int64_t kDay = 1'699'920'000;
+constexpr int64_t kHour = 3600;
+
+TEST(UpdateCore, LaunchAt9GivesThreeEvenSlots) {
+  const int64_t start = kDay + (9 * kHour) + 30;  // 09:00:30
+  const auto slots = update::day_slots(start, kDay + (24 * kHour));
+  ASSERT_EQ(slots.size(), 3u);
+  EXPECT_EQ(slots[0], start);
+  EXPECT_EQ(slots[1], kDay + (14 * kHour) + 20);  // 14:00:20
+  EXPECT_EQ(slots[2], kDay + (19 * kHour) + 10);  // 19:00:10
 }
 
-TEST(UpdateCore, CheckDueOnFirstCheck) {
-  EXPECT_TRUE(update::check_due(Consent::Yes, 0, 1'700'000'000));
+TEST(UpdateCore, LaunchLateInTheDayGivesTheLaunchSlotOnly) {
+  const int64_t start = kDay + (23 * kHour) + (50 * 60) + 30;  // 23:50:30
+  EXPECT_EQ(update::day_slots(start, kDay + (24 * kHour)),
+            (std::vector<int64_t>{start}));
+}
+
+TEST(UpdateCore, NewDayFromMidnightGivesThirds) {
+  const int64_t midnight = kDay + (24 * kHour);
+  EXPECT_EQ(update::day_slots(midnight, midnight + (24 * kHour)),
+            (std::vector<int64_t>{midnight, midnight + (8 * kHour),
+                                  midnight + (16 * kHour)}));
+}
+
+TEST(UpdateCore, SlotsCloserThanTheMinimumGapAreDropped) {
+  const int64_t midnight = kDay + (24 * kHour);
+  // 3 * kMinCheckGapSec before midnight: each third is exactly the gap.
+  const int64_t at_gap = midnight - (3 * update::kMinCheckGapSec);
+  EXPECT_EQ(update::day_slots(at_gap, midnight).size(), 3u);
+  // Three seconds later a third is 1799 s: the first extra slot is dropped,
+  // and the second is measured from the launch slot, so it stays.
+  const int64_t short_start = at_gap + 3;
+  EXPECT_EQ(update::day_slots(short_start, midnight),
+            (std::vector<int64_t>{short_start, short_start + (2 * 1799)}));
+  // Under 1.5 gaps to midnight even the second third is too close.
+  const int64_t late = midnight - (3 * update::kMinCheckGapSec / 2) + 3;
+  EXPECT_EQ(update::day_slots(late, midnight), (std::vector<int64_t>{late}));
+  // A start at or past midnight (a clock oddity) keeps the start alone.
+  EXPECT_EQ(update::day_slots(midnight + 5, midnight),
+            (std::vector<int64_t>{midnight + 5}));
 }
 
 TEST(UpdateCore, GateDefaultsToAllOff) {
@@ -245,11 +277,6 @@ TEST(UpdateCore, GateDefaultsToAllOff) {
   EXPECT_FALSE(g.headless);
   EXPECT_FALSE(g.env_no_update);
   EXPECT_FALSE(update::updates_allowed(g));
-}
-
-TEST(UpdateCore, CheckDueWhenClockWentBackwards) {
-  const int64_t now = 1'700'000'000;
-  EXPECT_TRUE(update::check_due(Consent::Yes, now + 1000, now));
 }
 
 TEST(UpdateCore, ConsentAskedOnSecondLaunch) {

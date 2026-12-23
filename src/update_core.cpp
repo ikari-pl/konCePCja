@@ -1,6 +1,7 @@
 #include "update_core.h"
 
 #include <climits>
+#include <initializer_list>
 #include <tuple>
 #include <utility>
 
@@ -283,14 +284,17 @@ bool updates_allowed(const Gate& g) {
          !g.connect_frontend && !g.env_no_update;
 }
 
-bool check_due(Consent c, int64_t last_check, int64_t now) {
-  if (c != Consent::Yes) return false;
-  if (now < last_check) return true;
-  // now >= last_check, so the unsigned difference is exact even when the
-  // signed one would overflow (a corrupt last_check far in the past).
-  const uint64_t elapsed =
-      static_cast<uint64_t>(now) - static_cast<uint64_t>(last_check);
-  return elapsed >= static_cast<uint64_t>(kCheckIntervalSec);
+std::vector<int64_t> day_slots(int64_t start, int64_t next_midnight) {
+  std::vector<int64_t> slots{start};
+  if (next_midnight <= start) return slots;
+  const int64_t third = (next_midnight - start) / 3;
+  for (const int64_t slot : {start + third, start + (2 * third)}) {
+    if (slot - slots.back() < kMinCheckGapSec || slot > next_midnight) {
+      continue;
+    }
+    slots.push_back(slot);
+  }
+  return slots;
 }
 
 bool should_ask_consent(Consent c, int launches) {
