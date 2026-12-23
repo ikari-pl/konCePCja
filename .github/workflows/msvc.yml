@@ -133,12 +133,14 @@ jobs:
         run: cmake --build build --config ${{ matrix.config }} -j 4
 
       # The updater (KONCPC_UPDATER) is compiled only into release builds,
-      # and the build above has it off. One leg (x64-Release, the cheapest
-      # with a warm vcpkg cache) also builds koncepcja with it on, so
-      # updater_generic.cpp and the WinHTTP fetcher compile and link on every
-      # pull request. Nothing runs it.
+      # and the build above has it off (its test_runner is what the tests
+      # below run). One leg (x64-Release, the cheapest with a warm vcpkg
+      # cache) also builds koncepcja with it on, so updater_generic.cpp and
+      # the WinHTTP fetcher compile and link on every pull request; nothing
+      # runs it there. On a vX.Y.Z release every Release leg builds it, and
+      # that koncepcja.exe is the one packaged into the zip.
       - name: Compile the release-flag build (updater)
-        if: needs.changes.outputs.code != 'false' && matrix.arch == 'x64' && matrix.config == 'Release' && github.event_name != 'release'
+        if: needs.changes.outputs.code != 'false' && matrix.config == 'Release' && ((matrix.arch == 'x64' && github.event_name != 'release') || (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')))
         env:
           VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite
         run: |
@@ -173,16 +175,20 @@ jobs:
       - name: Package Windows release
         if: needs.changes.outputs.code != 'false' && (matrix.config == 'Release')
         shell: pwsh
+        env:
+          # A vX.Y.Z release ships the build with the updater (step above).
+          EXE_BUILD_DIR: ${{ (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) && 'build-release-flag' || 'build' }}
         run: |
           $stageName = "koncepcja-windows-${{ matrix.arch }}"
           $stage = "release/$stageName"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          $exe = Get-ChildItem -Path build -Recurse -Filter koncepcja.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          $exe = Get-ChildItem -Path $env:EXE_BUILD_DIR -Recurse -Filter koncepcja.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $exe) {
-            Write-Error "koncepcja.exe not found under build/"
+            Write-Error "koncepcja.exe not found under $env:EXE_BUILD_DIR/"
             exit 1
           }
+          Write-Host "Packaging $($exe.FullName)"
           Copy-Item $exe.FullName $stage
 
           # No DLLs: the -static vcpkg triplet links freetype, libpng and
@@ -429,7 +435,8 @@ jobs:
         # Prepend in the shell: ${{ env.PATH }} is empty in a step's env:
         # block, so setting PATH there drops python from it.
         run: |
-          export PATH="$(cygpath -u '${{ github.workspace }}')/build/vcpkg_installed/x64-windows/bin:$PATH"
+          vcpkg_bin="$(cygpath -u '${{ github.workspace }}')/build/vcpkg_installed/x64-windows/bin"
+          export PATH="$vcpkg_bin:$PATH"
           python test/integrated/headless_smoke.py --ui-free
           python test/integrated/ipc_harness.py
           python test/integrated/kcpc/test_exit_criterion.py --ui-free

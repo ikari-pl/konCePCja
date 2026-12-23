@@ -28,6 +28,7 @@ the emulator.
 | `ipc/` | `test.sh` runs `ipc_harness.py`. |
 | `headless_smoke/` | `test.sh` runs `headless_smoke.py`. |
 | `update_ipc/` | `test.sh` runs `test_update_ipc.py`. |
+| `make_appcast/` | `test.sh` runs `tools/test_make_appcast.py` (the update feed generator; no emulator, no network). |
 | `kcpc/` | The KCPC protocol suite (see `kcpc/AGENTS.md`). |
 | `recording/` | `test_recording.py` (WAV, AVI, YM recording over IPC) and `test.sh`, which runs it twice: `-H` and `--gui`. |
 | `dsk/` | Loads `hello.zip`, runs `hello`, and diffs `output/printer.dat` with `expected.dat`. |

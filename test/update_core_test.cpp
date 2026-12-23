@@ -1,7 +1,8 @@
 /* The pure core of the update check: version parsing, the Sparkle appcast
  * reader, which release to offer, the link allow list and the rules that
  * decide whether a check may run at all. No test here touches the network;
- * every feed is an inline string.
+ * every feed is an inline string, except the one tools/make_appcast.py
+ * generates (tools/testdata/appcast/expected.xml).
  */
 
 #include "update_core.h"
@@ -10,7 +11,9 @@
 
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -443,4 +446,38 @@ TEST(UpdateCore, FeedUrlIsOnOneLineTheMakefileCanRead) {
     EXPECT_EQ(expected, line);
   }
   EXPECT_EQ(1, found);
+}
+
+// tools/make_appcast.py's output for its fixture (tools/testdata/appcast/),
+// read by this side's parser. tools/test_make_appcast.py regenerates the
+// file and fails when it differs, so the generator and the parser are tested
+// against one feed: what CI publishes is what the app reads.
+TEST(UpdateCore, ParsesGeneratedFeed) {
+  std::ifstream in(std::string(KONCPC_SOURCE_DIR) +
+                   "/tools/testdata/appcast/expected.xml");
+  ASSERT_TRUE(in.is_open());
+  const std::string xml((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+  const std::vector<FeedItem> feed = update::parse_appcast(xml);
+  ASSERT_EQ(2u, feed.size());
+  const std::string page =
+      "https://github.com/ikari-pl/konCePCja/releases/tag/v";
+  EXPECT_EQ((Version{6, 10, 0}), feed[0].version);
+  EXPECT_EQ(page + "6.10.0", feed[0].link);
+  EXPECT_EQ(page + "6.10.0", feed[0].notes_link);
+  EXPECT_EQ((Version{6, 9, 0}), feed[1].version);
+  EXPECT_EQ(page + "6.9.0", feed[1].link);
+  for (const FeedItem& item : feed) {
+    EXPECT_EQ(item.link, update::safe_link(item.link, item.version));
+    EXPECT_EQ(item.notes_link,
+              update::safe_link(item.notes_link, item.version));
+  }
+
+  const std::optional<FeedItem> offer =
+      update::newest_offer(feed, Version{6, 9, 1}, std::nullopt);
+  ASSERT_TRUE(offer.has_value());
+  EXPECT_EQ((Version{6, 10, 0}), offer->version);
+  EXPECT_EQ(page + "6.10.0", offer->link);
+  EXPECT_FALSE(
+      update::newest_offer(feed, Version{6, 10, 0}, std::nullopt).has_value());
 }

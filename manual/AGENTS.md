@@ -24,7 +24,7 @@ The source of the konCePCja User Manual, for end users (not agents or emulator d
 | `tools/` | Python scripts that generate the SVG figures (see `tools/AGENTS.md`) |
 | `images/` | SVG and PNG figures used by the chapters (no `AGENTS.md`) |
 | `fonts/` | Free fonts committed so the build is reproducible; `LICENSES.md` lists the licences (no `AGENTS.md`) |
-| `web/` | `index.html` homepage and `style.css` theme for the HTML build (no `AGENTS.md`) |
+| `web/` | `index.html` homepage, `style.css` theme for the HTML build, and `CNAME` (`koncepcja.link`, copied to `site/` by `make site`) (no `AGENTS.md`) |
 
 ## For AI Agents
 ### Working In This Directory

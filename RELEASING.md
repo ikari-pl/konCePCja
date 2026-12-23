@@ -37,6 +37,50 @@ GitHub Actions then builds and packages for Linux, macOS (with notarization) and
 Windows (MSVC) automatically on tag push. The release artifacts appear on the
 GitHub Releases page.
 
+## What a vX.Y.Z release produces
+
+Each platform workflow attaches its own files when the release is published.
+For a `vX.Y.Z` tag (not the rolling `latest`) they are release builds:
+`KONCPC_RELEASE_BUILD=1` (`-DKONCPC_RELEASE_BUILD=ON` on Windows) compiles the
+updater in. Any other build, local or from the source tarball, has none.
+
+| Workflow | Files on the release |
+|----------|----------------------|
+| `macos.yml` | `konCePCja.dmg` (the app with Sparkle 2 embedded, signed with Developer ID, notarized, stapled), `koncepcja-macos.zip` (the bare binary, no updater), and `konCePCja.dmg.edsig` |
+| `msvc.yml` | `koncepcja-windows-{x64,Win32,ARM64}.zip`, each only after its smoke test passed |
+| `linux-packages.yml` | `koncepcja_X.Y.Z-1_{amd64,arm64}.deb` and `konCePCja-X.Y.Z-{x86_64,aarch64}.AppImage` |
+| `linux.yml` | the source tarball |
+
+`konCePCja.dmg.edsig` is the update signature of the DMG exactly as it ships:
+one line, `sparkle:edSignature="…" length="…" sparkle:minimumSystemVersion="…"`,
+written by Sparkle's `sign_update` after stapling succeeds and checked against
+the public key the app carries. A release whose notarization or stapling
+failed gets no `.edsig`.
+
+### The update feed
+
+Every installed release build reads `https://koncepcja.link/appcast.xml`
+(`update::kFeedUrl` in `src/update_core.h`; the address is permanent). When
+the macOS workflow's release run finishes, `pages.yml` rebuilds the site and
+the feed: `tools/make_appcast.py` lists the newest ten `vX.Y.Z` releases that
+are neither drafts nor prereleases and have a valid `.edsig` matching their
+DMG. A release without one is left out, so a half-finished release is never
+offered. Windows and Linux users get a notice that links to the release
+page; the zip, `.deb` and AppImage may be attached a few minutes after the
+feed lists the release.
+
+Repository settings the pipeline needs, once:
+
+- secret `SPARKLE_ED_PRIVATE_KEY`: the EdDSA private key (from
+  `generate_keys -x`; a copy is kept outside the repository, losing it means
+  no Mac can update again);
+- variable `SPARKLE_PUBLIC_KEY`: its public key (`generate_keys -p`);
+- Pages: source "GitHub Actions", custom domain `koncepcja.link`, HTTPS
+  enforced (`manual/web/CNAME` names the same domain).
+
+The first release that carries the updater cannot update anyone; updates
+start with the release after it. Say so in its release notes.
+
 # Creating a minor release
 
 Create a branch from the existing tag:

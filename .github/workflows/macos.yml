@@ -70,7 +70,29 @@ jobs:
       # the makefile. The -H loop's smoke runs inside e2e_test
       # (test/integrated/headless_smoke).
       - run: make -j 3 ARCH=macos board_only
-      - run: make -j 3 ARCH=macos macos_bundle
+      - name: Build the app bundle
+        if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'v')
+        run: make -j 3 ARCH=macos macos_bundle
+      # A vX.Y.Z release ships the updater: KONCPC_RELEASE_BUILD=1 compiles
+      # it in, Sparkle is embedded, and Info.plist gets the feed URL and the
+      # EdDSA public key (the repo variable SPARKLE_PUBLIC_KEY, the key the
+      # signature step below checks against). Its own OBJDIR: the objects
+      # above were compiled without the flag, and make does not track flags.
+      # The rolling `latest` build stays a dev build with no updater.
+      # macos_bundle also remakes release/koncepcja-macos.zip (distrib), but
+      # a bare binary built with the updater cannot start without
+      # Sparkle.framework beside it, so the zip built above (no updater) is
+      # kept and put back.
+      - name: Build the release app bundle (with the updater)
+        if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
+        env:
+          SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+        run: |
+          [ -n "$SPARKLE_PUBLIC_KEY" ] || { echo "the repo variable SPARKLE_PUBLIC_KEY is not set" >&2; exit 1; }
+          scripts/fetch-sparkle.sh
+          cp release/koncepcja-macos.zip "$RUNNER_TEMP/koncepcja-macos.zip"
+          make -j 3 ARCH=macos KONCPC_RELEASE_BUILD=1 OBJDIR=obj/macos-release SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY" macos_bundle
+          cp "$RUNNER_TEMP/koncepcja-macos.zip" release/koncepcja-macos.zip
       # The disk image as a user gets it: mounted, the app copied out and
       # started from an empty directory, with Homebrew renamed away so a
       # library the bundle forgot is missing here too (beads-7f0u). This
@@ -100,13 +122,13 @@ jobs:
         run: |
           CERT_PATH=$RUNNER_TEMP/certificate.p12
           KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
-          echo -n "$APPLE_CERTIFICATE_BASE64" | base64 --decode -o $CERT_PATH
-          security create-keychain -p "" $KEYCHAIN_PATH
-          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p "" $KEYCHAIN_PATH
-          security import $CERT_PATH -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security set-key-partition-list -S apple-tool:,apple: -k "" $KEYCHAIN_PATH
-          security list-keychains -d user -s $KEYCHAIN_PATH login.keychain
+          echo -n "$APPLE_CERTIFICATE_BASE64" | base64 --decode -o "$CERT_PATH"
+          security create-keychain -p "" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain
 
       - name: Sign the app bundle with Developer ID
         if: github.event_name == 'release'
@@ -173,7 +195,49 @@ jobs:
 
       - name: Staple notarization ticket
         if: github.event_name == 'release' && steps.notarize.outcome == 'success'
+        id: staple
         run: xcrun stapler staple release/koncepcja-macos-bundle/konCePCja.dmg
+
+      # The update feed's signature of the DMG exactly as it ships (after
+      # stapling, which changes the file). The feed (pages.yml, through
+      # tools/make_appcast.py) lists only releases that have this asset, so
+      # a release whose notarization or stapling failed is never offered.
+      # The private key goes to sign_update on stdin (printf is a shell
+      # builtin, so it is on no command line), never into a file or the
+      # keychain. The signature is then checked against the public key the
+      # bundle carries: a secret that does not match the variable would
+      # publish an update every Mac refuses.
+      - name: Sign the DMG for the update feed
+        id: edsig
+        if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && steps.staple.outcome == 'success'
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          dir=release/koncepcja-macos-bundle
+          dmg=$dir/konCePCja.dmg
+          [ -n "$SPARKLE_ED_PRIVATE_KEY" ] || { echo "the repo secret SPARKLE_ED_PRIVATE_KEY is not set" >&2; exit 1; }
+          xcrun stapler validate "$dmg"
+          out=$(printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | vendor/Sparkle/bin/sign_update --ed-key-file - "$dmg")
+          length=$(wc -c < "$dmg" | tr -d ' ')
+          re='^sparkle:edSignature="([A-Za-z0-9+/]+=*)" length="([0-9]+)"$'
+          [[ "$out" =~ $re ]] || { echo "unexpected sign_update output: $out" >&2; exit 1; }
+          sig=${BASH_REMATCH[1]}
+          [ "${BASH_REMATCH[2]}" = "$length" ] || { echo "sign_update signed ${BASH_REMATCH[2]} bytes, the DMG is $length" >&2; exit 1; }
+          # Ed25519 verify with the public key (raw 32 bytes behind the
+          # fixed DER header of an Ed25519 SubjectPublicKeyInfo).
+          openssl="$(brew --prefix openssl@3)/bin/openssl"
+          [ -x "$openssl" ] || { brew install openssl@3 && openssl="$(brew --prefix openssl@3)/bin/openssl"; }
+          { printf '302a300506032b6570032100' | xxd -r -p; printf '%s' "$SPARKLE_PUBLIC_KEY" | base64 --decode; } > "$RUNNER_TEMP/sparkle-pub.der"
+          printf '%s' "$sig" | base64 --decode > "$RUNNER_TEMP/dmg.sig"
+          "$openssl" pkeyutl -verify -pubin -keyform DER -inkey "$RUNNER_TEMP/sparkle-pub.der" \
+            -rawin -in "$dmg" -sigfile "$RUNNER_TEMP/dmg.sig"
+          # The oldest macOS this release starts on, as its bundle says; the
+          # feed copies it into sparkle:minimumSystemVersion.
+          minos=$(plutil -extract LSMinimumSystemVersion raw "$dir/konCePCja.app/Contents/Info.plist")
+          printf '%s sparkle:minimumSystemVersion="%s"\n' "$out" "$minos" > "$dmg.edsig"
+          cat "$dmg.edsig"
 
       - name: Publish latest
         uses: softprops/action-gh-release@v2
@@ -192,6 +256,17 @@ jobs:
           files: |
             release/koncepcja-macos-bundle/konCePCja.dmg
             release/koncepcja-macos.zip
+          fail_on_unmatched_files: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Last, and only when the signing step ran: the feed lists a release
+      # once this asset is there, and by then the DMG it signs is uploaded.
+      # pages.yml rebuilds the feed when this run completes.
+      - name: Publish the DMG's update signature
+        uses: softprops/action-gh-release@v2
+        if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && steps.edsig.outcome == 'success'
+        with:
+          files: release/koncepcja-macos-bundle/konCePCja.dmg.edsig
           fail_on_unmatched_files: true
           token: ${{ secrets.GITHUB_TOKEN }}
 

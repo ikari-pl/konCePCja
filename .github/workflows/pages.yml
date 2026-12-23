@@ -1,29 +1,46 @@
 name: Deploy manual & homepage to GitHub Pages
 
-# Builds the Typst manual (HTML) and the homepage into manual/site/ and
-# publishes it to GitHub Pages. Enable once in the repo:
+# Builds the Typst manual (HTML) and the homepage into manual/site/, adds the
+# update feed (appcast.xml), and publishes it to GitHub Pages at
+# https://koncepcja.link/ (manual/web/CNAME; the custom domain is set in the
+# repo's Pages settings, HTTPS enforced). Enable once in the repo:
 #   Settings → Pages → Build and deployment → Source: "GitHub Actions".
+#
+# The feed is rebuilt from the GitHub releases API on every deploy, so a
+# manual/** push never drops it, and after each release: the macOS job
+# uploads the DMG's update signature (konCePCja.dmg.edsig) as its last step,
+# and this workflow runs when that job's run completes. Not on
+# `release: published`, which fires before any asset exists.
+# tools/make_appcast.py lists only releases with that signature.
 
 on:
   push:
     branches: [master]
     paths:
       - 'manual/**'
+      - 'tools/make_appcast.py'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
+  workflow_run:
+    workflows: ['MacOS build']
+    types: [completed]
 
+# The build job reads the repository and its releases and nothing else; only
+# the deploy job can publish.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
-# Allow one concurrent deployment; cancel in-progress runs for newer pushes.
+# One deployment at a time; a newer run cancels an older one (each rebuilds
+# the whole site and the feed). A MacOS build that was not a successful
+# release run starts a run here too, which builds nothing: it gets a group
+# of its own, or it would cancel a deployment in progress.
 concurrency:
-  group: pages
+  group: ${{ (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'release')) && 'pages' || format('pages-skip-{0}', github.run_id) }}
   cancel-in-progress: true
 
 jobs:
   build:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'release')
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +56,28 @@ jobs:
       - name: Build site (manual HTML + homepage)
         run: make -C manual site
 
+      # The job's token (contents: read) lists the releases and downloads
+      # each signature asset. Drafts are invisible to it and skipped anyway.
+      - name: Build the update feed (appcast.xml)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/appcast"
+          mkdir -p "$work/sigs"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > "$work/releases.json"
+          jq -r '.[] | select((.draft or .prerelease) | not)
+                     | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                     | select(any(.assets[]; .name == "konCePCja.dmg.edsig"))
+                     | .tag_name' "$work/releases.json" |
+            while read -r tag; do
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+                --pattern konCePCja.dmg.edsig --output "$work/sigs/$tag.edsig"
+            done
+          python3 tools/make_appcast.py --releases "$work/releases.json" \
+            --sigs "$work/sigs" --out manual/site/appcast.xml
+          cat manual/site/appcast.xml
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
@@ -47,6 +86,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-26.04
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
