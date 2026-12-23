@@ -132,6 +132,20 @@ jobs:
         if: needs.changes.outputs.code != 'false'
         run: cmake --build build --config ${{ matrix.config }} -j 4
 
+      # The updater (KONCPC_UPDATER) is compiled only into release builds,
+      # and the build above has it off. One leg (x64-Release, the cheapest
+      # with a warm vcpkg cache) also builds koncepcja with it on, so
+      # updater_generic.cpp and the WinHTTP fetcher compile and link on every
+      # pull request. Nothing runs it.
+      - name: Compile the release-flag build (updater)
+        if: needs.changes.outputs.code != 'false' && matrix.arch == 'x64' && matrix.config == 'Release' && github.event_name != 'release'
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite
+        run: |
+          cmake -B build-release-flag -G "Visual Studio 17 2022" -A ${{ matrix.arch }} -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DKONCPC_RELEASE_BUILD=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-release-flag --config Release --target koncepcja -j 4
+
       # ── Test (skip ARM64 — can't run on x64 host) ─────
       - name: Run tests
         if: needs.changes.outputs.code != 'false' && (matrix.arch != 'ARM64')

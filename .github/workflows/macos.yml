@@ -44,6 +44,18 @@ jobs:
           ccache-max-size: 800M
 
       - run: make -j 3 ARCH=macos
+      # The Sparkle back end (src/updater_sparkle.mm) is compiled only into
+      # a release build. Compiling the whole tree a third time with the
+      # release flag would cost this job another full build, and the Linux
+      # and MSVC jobs already compile every #ifdef KONCPC_UPDATER block with
+      # it; so here only the one file only macOS has, after fetching Sparkle
+      # (a checksummed download of a few MB). Not on release events, which
+      # build the real release bundle.
+      - name: Compile the Sparkle updater (release flag, that file only)
+        if: github.event_name != 'release'
+        run: |
+          scripts/fetch-sparkle.sh
+          make -j 3 ARCH=macos KONCPC_RELEASE_BUILD=1 OBJDIR=obj/macos-release obj/macos-release/src/updater_sparkle.o
       - run: make -j 3 ARCH=macos unit_test
       # The per-test cap (run_tests.sh) must cover the kcpc group's five
       # cold-boot scripts, which need ~350s on these shared runners; at the
