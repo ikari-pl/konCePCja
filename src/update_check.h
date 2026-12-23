@@ -27,10 +27,13 @@ struct UpdateStatus {
   // NOLINTNEXTLINE(performance-enum-size)
   enum class State { Idle, Checking, UpToDate, Offer, CouldNotCheck };
   State state = State::Idle;
-  std::optional<update::FeedItem> offer;  // set in Offer (kept while Checking)
+  // Set in Offer. Kept while a recheck runs, and through a recheck that
+  // fails (the state then stays Offer).
+  std::optional<update::FeedItem> offer;
   int64_t last_check = 0;  // last successful check, seconds since the epoch
   std::string error;       // set only in CouldNotCheck
-  // Goes up on every change, so the UI can redraw only when it moves.
+  // Goes up on every visible change, so the UI can redraw only when it
+  // moves.
   uint64_t generation = 0;
 };
 
@@ -51,7 +54,7 @@ class UpdateChecker {
   // Ignored while a check runs or before start().
   void check_now();
   void set_consent(update::Consent consent);
-  // Never offer `v`; an offer of `v` goes away at once.
+  // Never offer `v` or anything older; such an offer goes away at once.
   void skip(update::Version v);
   // Cancels a running fetch, wakes the worker and joins it. Safe to call
   // more than once. start() and stop() belong to the owner's thread.
@@ -60,7 +63,7 @@ class UpdateChecker {
 
  private:
   void run(std::chrono::steady_clock::time_point delay_until);
-  void set_state(UpdateStatus::State s);  // mu_ held
+  void set_state(UpdateStatus::State s);  // mu_ held; no-op if unchanged
   void apply(const FetchResult& r);       // mu_ held
   void publish_offer();                   // mu_ held
 

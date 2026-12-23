@@ -257,7 +257,7 @@ std::optional<FeedItem> newest_offer(const std::vector<FeedItem>& items,
   std::optional<FeedItem> best;
   for (const FeedItem& item : items) {
     if (!(running < item.version)) continue;
-    if (skipped && item.version == *skipped) continue;
+    if (skipped && !(*skipped < item.version)) continue;
     if (!best || best->version < item.version) best = item;
   }
   return best;

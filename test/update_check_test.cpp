@@ -11,10 +11,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <initializer_list>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "update_fetch.h"
 
@@ -43,17 +47,31 @@ constexpr const char* kTwoItemFeed =
 </rss>
 )";
 
-// A fetch that answers with a fixed result and counts its calls.
+// A fetch that answers with `result` and counts its calls. `then()` queues
+// answers for the next calls; `result` answers once the queue is empty.
 struct FakeFetch {
   FetchResult result;
   std::atomic<int> calls{0};
 
+  void then(FetchResult r) {
+    const std::scoped_lock lock(mu);
+    queued.push_back(std::move(r));
+  }
+
   FetchFn fn() {
     return [this](const std::string& /*url*/, const std::atomic<bool>&) {
+      const std::scoped_lock lock(mu);
       ++calls;
-      return result;
+      if (queued.empty()) return result;
+      FetchResult r = std::move(queued.front());
+      queued.pop_front();
+      return r;
     };
   }
+
+ private:
+  std::mutex mu;
+  std::deque<FetchResult> queued;
 };
 
 FetchResult feed(const std::string& body) {
@@ -76,6 +94,26 @@ UpdateStatus wait_for(const UpdateChecker& checker,
 
 bool settled(const UpdateStatus& s) {
   return s.state != State::Idle && s.state != State::Checking;
+}
+
+// A feed listing exactly `versions`.
+std::string feed_of(std::initializer_list<const char*> versions) {
+  std::string xml = "<rss version='2.0'><channel>";
+  for (const char* v : versions) {
+    xml += "<item><link>https://koncepcja.link/v</link><sparkle:version>";
+    xml += v;
+    xml += "</sparkle:version></item>";
+  }
+  return xml + "</channel></rss>";
+}
+
+// Asks for a check and waits until fetch call number `n` has finished.
+UpdateStatus check_and_wait(UpdateChecker& checker, const FakeFetch& fake,
+                            int n) {
+  checker.check_now();
+  return wait_for(checker, [&fake, n](const UpdateStatus& s) {
+    return fake.calls.load() >= n && settled(s);
+  });
 }
 
 std::function<int64_t()> clock_at(int64_t t) {
@@ -195,6 +233,54 @@ TEST(UpdateChecker, SkipHidesOffer) {
   EXPECT_EQ(after.state, State::UpToDate);
   EXPECT_FALSE(after.offer.has_value());
   EXPECT_GT(after.generation, before.generation);
+}
+
+TEST(UpdateChecker, FailedRecheckKeepsEarlierOffer) {
+  FakeFetch fake;
+  fake.then(feed(feed_of({"6.11.0"})));
+  fake.result = FetchResult{false, 0, "", "timeout"};
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 10, 0});
+  checker.start(Consent::NotAsked, 0, std::nullopt, 0);
+
+  const UpdateStatus first = check_and_wait(checker, fake, 1);
+  ASSERT_EQ(first.state, State::Offer);
+  ASSERT_EQ(first.offer->version, (Version{6, 11, 0}));
+
+  const UpdateStatus second = check_and_wait(checker, fake, 2);
+  EXPECT_EQ(fake.calls.load(), 2);
+  EXPECT_EQ(second.state, State::Offer);
+  ASSERT_TRUE(second.offer.has_value());
+  EXPECT_EQ(second.offer->version, (Version{6, 11, 0}));
+  EXPECT_EQ(second.last_check, kNow);
+}
+
+TEST(UpdateChecker, SkipHidesOlderVersionsUntilNewerArrives) {
+  FakeFetch fake;
+  fake.then(feed(feed_of({"6.10.0", "6.10.1"})));
+  fake.result = feed(feed_of({"6.10.0", "6.10.1", "6.10.2"}));
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 0});
+  checker.start(Consent::NotAsked, 0, std::nullopt, 0);
+
+  const UpdateStatus first = check_and_wait(checker, fake, 1);
+  ASSERT_EQ(first.state, State::Offer);
+  ASSERT_EQ(first.offer->version, (Version{6, 10, 1}));
+
+  checker.skip(Version{6, 10, 1});
+  const UpdateStatus skipped = checker.status();
+  EXPECT_EQ(skipped.state, State::UpToDate);
+  EXPECT_FALSE(skipped.offer.has_value());
+
+  const UpdateStatus later = check_and_wait(checker, fake, 2);
+  ASSERT_EQ(later.state, State::Offer);
+  EXPECT_EQ(later.offer->version, (Version{6, 10, 2}));
+}
+
+TEST(UpdateChecker, PersistedSkipHidesOlderVersions) {
+  FakeFetch fake;
+  fake.result = feed(feed_of({"6.10.0", "6.10.1"}));
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 0});
+  checker.start(Consent::NotAsked, 0, Version{6, 10, 1}, 0);
+  EXPECT_EQ(check_and_wait(checker, fake, 1).state, State::UpToDate);
 }
 
 TEST(UpdateChecker, SkippedAtStartIsNotOffered) {

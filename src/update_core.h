@@ -51,7 +51,8 @@ struct FeedItem {
 // its first 512 bytes (a captive-portal page, say), gives an empty vector.
 std::vector<FeedItem> parse_appcast(std::string_view xml);
 
-// The greatest version above `running` that is not `skipped`.
+// The greatest version above `running` and above `skipped`: skipping a
+// version also skips every older one, until a newer release appears.
 std::optional<FeedItem> newest_offer(const std::vector<FeedItem>& items,
                                      const Version& running,
                                      const std::optional<Version>& skipped);

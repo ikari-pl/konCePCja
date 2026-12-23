@@ -53,7 +53,17 @@ void UpdateChecker::set_consent(update::Consent consent) {
 void UpdateChecker::skip(update::Version v) {
   const std::scoped_lock lock(mu_);
   skipped_ = v;
-  if (status_.state == UpdateStatus::State::Offer) publish_offer();
+  if (status_.state == UpdateStatus::State::Offer) {
+    publish_offer();
+  } else if (status_.offer) {
+    // The offer is kept while a recheck runs; drop it there too, or a
+    // failed recheck would bring it back.
+    const update::Version was = status_.offer->version;
+    status_.offer = update::newest_offer(items_, running_, skipped_);
+    if (!status_.offer || !(status_.offer->version == was)) {
+      ++status_.generation;
+    }
+  }
 }
 
 void UpdateChecker::stop() {
@@ -100,6 +110,7 @@ void UpdateChecker::run(std::chrono::steady_clock::time_point delay_until) {
 }
 
 void UpdateChecker::set_state(UpdateStatus::State s) {
+  if (status_.state == s) return;
   status_.state = s;
   ++status_.generation;
 }
@@ -108,7 +119,11 @@ void UpdateChecker::apply(const FetchResult& r) {
   std::vector<update::FeedItem> items;
   if (r.ok) items = update::parse_appcast(r.body);
   if (items.empty()) {
-    status_.offer.reset();
+    // A failed recheck keeps an offer found earlier in this run.
+    if (status_.offer) {
+      set_state(UpdateStatus::State::Offer);
+      return;
+    }
     if (r.ok) {
       status_.error = "the reply was not an update feed";
     } else {
@@ -124,7 +139,14 @@ void UpdateChecker::apply(const FetchResult& r) {
 }
 
 void UpdateChecker::publish_offer() {
+  const std::optional<update::FeedItem> before = status_.offer;
   status_.offer = update::newest_offer(items_, running_, skipped_);
-  set_state(status_.offer ? UpdateStatus::State::Offer
-                          : UpdateStatus::State::UpToDate);
+  const auto next = status_.offer ? UpdateStatus::State::Offer
+                                  : UpdateStatus::State::UpToDate;
+  const bool same_offer =
+      before.has_value() == status_.offer.has_value() &&
+      (!before || before->version == status_.offer->version);
+  if (status_.state == next && same_offer) return;
+  status_.state = next;
+  ++status_.generation;
 }

@@ -166,6 +166,17 @@ TEST(UpdateCore, SkippedIsNotOffered) {
                    .has_value());
 }
 
+TEST(UpdateCore, SkipHidesOlderVersionsToo) {
+  const auto feed = items({{6, 10, 0}, {6, 10, 1}});
+  EXPECT_FALSE(update::newest_offer(feed, Version{6, 9, 0}, Version{6, 10, 1})
+                   .has_value());
+  const auto later = items({{6, 10, 0}, {6, 10, 1}, {6, 10, 2}});
+  const auto offer =
+      update::newest_offer(later, Version{6, 9, 0}, Version{6, 10, 1});
+  ASSERT_TRUE(offer.has_value());
+  EXPECT_EQ(offer->version, (Version{6, 10, 2}));
+}
+
 TEST(UpdateCore, NewerThanSkippedIsOffered) {
   const auto feed = items({{6, 11, 0}, {6, 11, 1}});
   const auto offer =
