@@ -117,6 +117,12 @@ std::optional<int64_t> UpdateChecker::next_slot_in(int64_t now) {
     day_end_ = next_midnight_(start);
     if (day_end_ <= start) day_end_ = start + kDaySec;  // a broken rule
     slots_ = update::day_slots(start, day_end_);
+    // The minimum gap holds across midnight: a late check yesterday drops
+    // the midnight one (day_slots() spaces the later ones far enough).
+    if (taken_any_ && !slots_.empty() &&
+        slots_.front() - last_taken_ < update::kMinCheckGapSec) {
+      slots_.erase(slots_.begin());
+    }
   }
   // Every slot already passed is taken by one check.
   bool due = false;
@@ -124,7 +130,11 @@ std::optional<int64_t> UpdateChecker::next_slot_in(int64_t now) {
     slots_.erase(slots_.begin());
     due = true;
   }
-  if (due) return std::nullopt;
+  if (due) {
+    taken_any_ = true;
+    last_taken_ = now;
+    return std::nullopt;
+  }
   return (slots_.empty() ? day_end_ : slots_.front()) - now;
 }
 

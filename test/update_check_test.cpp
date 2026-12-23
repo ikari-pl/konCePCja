@@ -399,11 +399,13 @@ TEST(UpdateChecker, FailedCheckWaitsForTheNextSlot) {
   EXPECT_EQ(fake.calls.load(), 2);
 }
 
+// A launch at 23:30 is the day's only check, and 00:00 is exactly
+// kMinCheckGapSec after it, so the new day's first check runs at midnight.
 TEST(UpdateChecker, RunningIntoANewDayStartsItsSlotsAtMidnight) {
   FakeFetch fake;
   fake.result = feed(kTwoItemFeed);
   const int64_t midnight = kDay + (24 * kHour);
-  std::atomic<int64_t> now{midnight - (10 * 60)};  // launched at 23:50
+  std::atomic<int64_t> now{midnight - (30 * 60)};  // launched at 23:30
   UpdateChecker checker(
       fake.fn(), [&now] { return now.load(); }, Version{6, 9, 1}, utc_midnight);
   checker.start(Consent::Yes, 0, std::nullopt, 0);
@@ -430,6 +432,37 @@ TEST(UpdateChecker, RunningIntoANewDayStartsItsSlotsAtMidnight) {
   EXPECT_EQ(fake.calls.load(), 4);
 }
 
+// The minimum gap holds across midnight too: a launch check at 23:50:30
+// drops the 00:00 check, and the new day goes on with its later slots.
+TEST(UpdateChecker, MidnightCheckTooSoonAfterTheLastOneIsDropped) {
+  FakeFetch fake;
+  fake.result = feed(kTwoItemFeed);
+  const int64_t midnight = kDay + (24 * kHour);
+  std::atomic<int64_t> now{midnight - (10 * 60)};  // launched at 23:50
+  UpdateChecker checker(
+      fake.fn(), [&now] { return now.load(); }, Version{6, 9, 1}, utc_midnight);
+  checker.start(Consent::Yes, 0, std::nullopt, 30);
+
+  move_clock(checker, now, midnight - (10 * 60) + 30);  // 23:50:30
+  wait_calls(checker, fake, 1);
+  ASSERT_EQ(fake.calls.load(), 1);
+
+  move_clock(checker, now, midnight);  // 00:00: 9.5 minutes later
+  std::this_thread::sleep_for(milliseconds(100));
+  EXPECT_EQ(fake.calls.load(), 1);
+  move_clock(checker, now, midnight + (8 * kHour) - 1);
+  std::this_thread::sleep_for(milliseconds(50));
+  EXPECT_EQ(fake.calls.load(), 1);
+
+  move_clock(checker, now, midnight + (8 * kHour));  // 08:00
+  wait_calls(checker, fake, 2);
+  EXPECT_EQ(fake.calls.load(), 2);
+
+  move_clock(checker, now, midnight + (16 * kHour));  // 16:00
+  wait_calls(checker, fake, 3);
+  EXPECT_EQ(fake.calls.load(), 3);
+}
+
 TEST(UpdateChecker, NextLocalMidnightIsTheStartOfTomorrow) {
   const int64_t m = next_local_midnight(kNow);
   EXPECT_GT(m, kNow);
@@ -451,12 +484,20 @@ TEST(UpdateChecker, NextLocalMidnightIsTheStartOfTomorrow) {
 TEST(UpdateChecker, StopClosesTheHandleABlockedFetchWaitsOn) {
   // Like a real fetcher blocked in a network call: it ignores `cancel` and
   // returns only when its handle is closed, which only stop() can do.
+  // It says when its slot exists, and the test waits for that: a stop()
+  // that came first would find no handle to close and the join would hang.
+  // (Waiting for State::Checking is not enough: it is set before the fetch
+  // is called.) The loop does not watch begin_step(), so only the abort
+  // can end it: that is what this test proves.
   static std::atomic<bool> closed;
+  static std::atomic<bool> registered;
   closed = false;
+  registered = false;
   FetchFn blocked = [](const std::string&, const std::atomic<bool>& cancel) {
     int handle = 0;
     const FetchAbortSlot slot(cancel, &handle,
                               [](void* /*h*/) { closed = true; });
+    registered = true;
     while (!closed.load()) std::this_thread::sleep_for(milliseconds(1));
     return FetchResult{false, 0, "", "closed"};
   };
@@ -464,8 +505,11 @@ TEST(UpdateChecker, StopClosesTheHandleABlockedFetchWaitsOn) {
                         utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
   checker.check_now();
-  wait_for(checker,
-           [](const UpdateStatus& s) { return s.state == State::Checking; });
+  const auto deadline = std::chrono::steady_clock::now() + milliseconds(2000);
+  while (!registered.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(milliseconds(1));
+  }
+  ASSERT_TRUE(registered.load());
 
   const auto t0 = std::chrono::steady_clock::now();
   checker.stop();

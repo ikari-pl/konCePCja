@@ -56,7 +56,9 @@ class UpdateChecker {
   // Starts the worker. With consent Yes, automatic checks run at the
   // update::day_slots() of the day: the launch check `startup_delay_sec`
   // from now (whatever `last_check` says), two more before midnight, and
-  // the same again from each midnight the app runs into. A failed check is
+  // the same again from each midnight the app runs into. The midnight check
+  // is dropped when it comes less than update::kMinCheckGapSec after the
+  // previous day's last automatic one. A failed check is
   // not retried early: the next try is the next slot. `last_check` is only
   // reported back in status(). A second call is ignored.
   void start(update::Consent consent, int64_t last_check,
@@ -98,6 +100,8 @@ class UpdateChecker {
   std::vector<update::FeedItem> items_;  // the last feed read
   std::vector<int64_t> slots_;  // today's automatic checks still to come
   int64_t day_end_ = 0;         // the midnight that ends today
+  int64_t last_taken_ = 0;      // when the last automatic check was taken
+  bool taken_any_ = false;
   bool started_ = false;
   bool check_requested_ = false;
   bool stopping_ = false;
