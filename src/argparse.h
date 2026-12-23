@@ -77,11 +77,12 @@ void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
 // path is not normalised, so a "..", or a symlink in it, means what it meant.
 std::string koncpc_launch_path(const std::string& path,
                                const std::filesystem::path& base);
-// Makes every file the command line names (the slot files, -i and -s)
-// absolute against `base` with koncpc_launch_path(). Called right after
-// parseArguments(), before anything may change the working directory
-// (getConfigurationFilename() moves it to the binary's directory for a config
-// it finds next to the binary or in a macOS bundle).
+// Makes every file the command line names (the slot files, -i and -s, and
+// the value of each path key given with -O, config_key_is_path(), unless it
+// starts with "~") absolute against `base` with koncpc_launch_path(). Called
+// right after parseArguments(), before anything may change the working
+// directory (getConfigurationFilename() moves it to the binary's directory for
+// a config it finds next to the binary or in a macOS bundle).
 void koncpc_absolutize_launch_paths(std::vector<std::string>& slot_list,
                                     CapriceArgs& args,
                                     const std::filesystem::path& base);

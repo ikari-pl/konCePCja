@@ -401,3 +401,24 @@ TEST(LaunchPaths, EmptyAbsoluteAndQuotedPaths) {
   EXPECT_TRUE(args.binFile.empty());
   EXPECT_TRUE(args.symFilePath.empty());
 }
+
+TEST(LaunchPaths, PathOverridesAreMadeAbsolute) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() / "base";
+  std::vector<std::string> slots;
+  CapriceArgs args;
+  args.cfgOverrides["file"]["snap_path"] = "snaps";
+  args.cfgOverrides["file"]["sdump_dir"] = "~/shots";
+  args.cfgOverrides["peripheral"]["ide_master"] = "hd.img";
+  args.cfgOverrides["peripheral"]["serial_input_file"] = "";
+  args.cfgOverrides["system"]["model"] = "2";
+  args.cfgOverrides["rom"]["slot07"] = "amsdos.rom";  // a name in rom_path
+  koncpc_absolutize_launch_paths(slots, args, base);
+  EXPECT_EQ(fs::path(args.cfgOverrides["file"]["snap_path"]), base / "snaps");
+  EXPECT_EQ("~/shots", args.cfgOverrides["file"]["sdump_dir"]);
+  EXPECT_EQ(fs::path(args.cfgOverrides["peripheral"]["ide_master"]),
+            base / "hd.img");
+  EXPECT_EQ("", args.cfgOverrides["peripheral"]["serial_input_file"]);
+  EXPECT_EQ("2", args.cfgOverrides["system"]["model"]);
+  EXPECT_EQ("amsdos.rom", args.cfgOverrides["rom"]["slot07"]);
+}

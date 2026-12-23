@@ -28,6 +28,10 @@
 /* clang-format on */
 #endif
 
+#ifdef HAS_LIBCURL
+#include <curl/curl.h>
+#endif
+
 #ifdef KONCPC_SDL
 #include "SDL3/SDL.h"
 #include "macos_menu.h"
@@ -4796,6 +4800,32 @@ void finish_recordings() {
   }
 }
 
+// libcurl wants curl_global_init() once, on one thread, before any other
+// call: the update checker's thread and the M4 board's HTTPGET (which would
+// otherwise make it implicitly, which is not thread-safe) both use it. So it
+// is the first thing koncpc_main() does, before any thread starts, and
+// doCleanUp() makes the matching curl_global_cleanup() once the checker is
+// stopped and the Z80 thread joined (or is the thread cleaning up). Not at
+// exit(): quitNow() ends in _exit(), which runs no atexit handler.
+bool g_fetch_library_ready = false;
+
+void init_fetch_library() {
+#ifdef HAS_LIBCURL
+  if (g_fetch_library_ready) return;
+  g_fetch_library_ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+  if (!g_fetch_library_ready) {
+    LOG_ERROR("curl_global_init failed: no update checks or M4 HTTPGET");
+  }
+#endif
+}
+
+void cleanup_fetch_library() {
+#ifdef HAS_LIBCURL
+  if (!g_fetch_library_ready) return;
+  g_fetch_library_ready = false;
+  curl_global_cleanup();
+#endif
+}
 void doCleanUp(bool write_back_discs, bool save_config) {
 #ifdef _WIN32
   timeEndPeriod(1);
@@ -4933,6 +4963,8 @@ void doCleanUp(bool write_back_discs, bool save_config) {
     fclose(pfoDebug);
   }
 #endif
+
+  cleanup_fetch_library();
 
 #ifdef KONCPC_SDL
   SDL_Quit();
@@ -5960,6 +5992,7 @@ void koncpc_quit_from_sdl_event() {
 }
 
 int koncpc_main(int argc, char** argv) {
+  init_fetch_library();
 #ifdef KONCPC_MODERN_UI
   // Install the ImGui UI host before anything can call ui_host().  This
   // call is also what keeps imgui_ui_host.obj in the link — see the

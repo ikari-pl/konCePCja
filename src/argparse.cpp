@@ -19,6 +19,7 @@
 #include <string_view>
 #include <vector>
 
+#include "config_location.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "log.h"
@@ -459,4 +460,14 @@ void koncpc_absolutize_launch_paths(std::vector<std::string>& slot_list,
   for (std::string& slot : slot_list) slot = koncpc_launch_path(slot, base);
   args.binFile = koncpc_launch_path(args.binFile, base);
   args.symFilePath = koncpc_launch_path(args.symFilePath, base);
+  // `-O file.snap_path=snaps` names a folder where it was typed, too. "~/"
+  // is the config's own home shorthand (config_expand_home()).
+  for (auto& [section, items] : args.cfgOverrides) {
+    for (auto& [key, value] : items) {
+      if (config_key_is_path(section, key) && !value.empty() &&
+          value[0] != '~') {
+        value = koncpc_launch_path(value, base);
+      }
+    }
+  }
 }

@@ -13,10 +13,6 @@
 
 #include <ctime>
 
-#if defined(HAS_LIBCURL) && !defined(_WIN32)
-#include <curl/curl.h>
-#endif
-
 #include "koncepcja.h"
 #include "log.h"
 #include "update_fetch.h"
@@ -37,25 +33,9 @@ GenericUpdater& the_updater() {
   return u;
 }
 
-// libcurl wants curl_global_init() once, on one thread, before any other
-// call. Nothing else in the program makes it (the M4 board's curl_easy_init()
-// would otherwise do it implicitly, which is not thread-safe), so it is done
-// here, on the main thread, before the checker thread or the machine runs.
-// There is no matching curl_global_cleanup(): the M4 board may still use
-// libcurl until exit, and the process exit frees it.
-void init_fetch_library() {
-#if defined(HAS_LIBCURL) && !defined(_WIN32)
-  static const bool ok = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
-  if (!ok) LOG_ERROR("updater: curl_global_init failed");
-#endif
-}
-
 }  // namespace
 
-void updater_start(const update::Gate& gate) {
-  if (update::updates_allowed(gate)) init_fetch_library();
-  the_updater().start(gate);
-}
+void updater_start(const update::Gate& gate) { the_updater().start(gate); }
 void updater_stop() { the_updater().stop(); }
 void updater_poll() { the_updater().poll(); }
 bool updater_enabled() { return the_updater().enabled(); }
