@@ -64,6 +64,10 @@ void UpdateChecker::check_now() {
     if (!started_ || stopping_) return;
     if (status_.state == UpdateStatus::State::Checking) return;
     check_requested_ = true;
+    // Checking at once, not when the worker wakes: a caller that polls
+    // status() right after (IPC `update check`, then `update status`) must
+    // not read the state from before the request.
+    set_state(UpdateStatus::State::Checking);
   }
   cv_.notify_all();
 }

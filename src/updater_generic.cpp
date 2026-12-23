@@ -60,6 +60,7 @@ void updater_stop() { the_updater().stop(); }
 void updater_poll() { the_updater().poll(); }
 bool updater_enabled() { return the_updater().enabled(); }
 void updater_check_now() { the_updater().check_now(); }
+void updater_check_now_background() { the_updater().check_now(); }
 void updater_set_automatic(bool on) { the_updater().set_automatic(on); }
 void updater_skip_offer() { the_updater().skip_offer(); }
 void updater_dismiss_offer() { the_updater().dismiss_offer(); }

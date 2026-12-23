@@ -1361,22 +1361,23 @@ void init_command_registry() {
       "build has no updater or this launch turned it off (-H, --connect, "
       "a scripted exit, KONCPC_NO_DIALOGS, KONCPC_NO_UPDATE_CHECK). consent "
       "is the [updates] check setting (-1 not asked). latest is the release "
-      "on offer, or '-'. update check starts a check and answers OK at once "
-      "(read the result with update status); with updates off it answers "
+      "on offer, or '-'. update check starts a background check (no window), "
+      "sets state=checking and answers OK at once; poll update status until "
+      "state leaves checking. With updates off it answers "
       "'ERR 409 updates-off'.",
       [](const auto& parts, const auto&) {
         const char* const usage = "ERR 400 usage: update status|check\n";
         if (parts.size() != 2) return std::string(usage);
         if (parts[1] == "check") {
           if (!updater_enabled()) return std::string("ERR 409 updates-off\n");
-          updater_check_now();
+          updater_check_now_background();
           return std::string("OK\n");
         }
         if (parts[1] != "status") return std::string(usage);
         const UpdaterView v = updater_view();
         return "OK enabled=" + std::string(v.enabled ? "1" : "0") +
                " current=" + updater_running_version().to_string() +
-               " consent=" + std::to_string(static_cast<int>(v.consent)) +
+               " consent=" + std::to_string(update::consent_to_int(v.consent)) +
                " state=" + updater_state_name(v.state) + " latest=" +
                (v.offered_version.empty() ? "-" : v.offered_version) +
                " last_check=" + std::to_string(v.last_check) + "\n";

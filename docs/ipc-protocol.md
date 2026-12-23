@@ -327,14 +327,24 @@ The release check (`src/updater.h`) runs only in a release build's GUI
 launch: `-H`, `--connect`, a scripted exit (`-E`, `-B`, `-a KONCPC_EXIT`),
 `KONCPC_NO_DIALOGS` and `KONCPC_NO_UPDATE_CHECK` (the same truthiness rule:
 unset, empty, `0`, `false`, `no` and `off` are off) each turn it off for that
-launch. macOS has no back end yet, so it is always off there. The IPC
+launch. On Windows and Linux the release build runs its own checker; on
+macOS release builds use Sparkle, and there `consent` and `last_check` come
+from Sparkle's user defaults (`SUEnableAutomaticChecks`, the last check
+date) rather than the `[updates]` section, which only mirrors them. The IPC
 server is up before the updater starts, so shortly after launch `update
 status` reports `enabled=0 consent=-1` until it does.
+
+The check is asynchronous. `update check` moves `state` to `checking` before
+it answers `OK`, so poll `update status` until `state` leaves `checking`
+(to `uptodate`, `offer` or `couldnotcheck`; on macOS also back to `idle` when
+Sparkle ends the cycle without a result). From IPC the check is always a
+background one: on macOS it never opens Sparkle's window (the menu and the
+Settings "Check now" button do), and an offer found shows as `state=offer`.
 
 | Command | Description |
 |---------|-------------|
 | `update status` | `OK enabled=<0\|1> current=<X.Y.Z> consent=<-1\|0\|1> state=<idle\|checking\|uptodate\|offer\|couldnotcheck> latest=<X.Y.Z\|-> last_check=<unix>`. `current` is this build's version, `consent` the `[updates] check` setting (`-1` not asked yet), `latest` the release on offer (`-` when none), `last_check` the last successful check (0 if never) |
-| `update check` | Starts one check now, whatever the consent, and answers `OK` at once; read the result with `update status`. A check already running is not started twice. `ERR 409 updates-off` when `enabled=0` |
+| `update check` | Starts one background check now, whatever the consent, sets `state=checking` and answers `OK` at once; poll `update status` until `state` is no longer `checking`. A check already running is not started twice. `ERR 409 updates-off` when `enabled=0` |
 
 ## Loading
 

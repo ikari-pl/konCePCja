@@ -86,7 +86,8 @@ class UpdateChecker {
   void start(update::Consent consent, int64_t last_check,
              std::optional<update::Version> skipped, int startup_delay_sec);
   // Check once now, whatever the consent and the delay: the user asked.
-  // Ignored while a check runs or before start().
+  // The state is Checking when this returns. Ignored while a check runs or
+  // before start().
   void check_now();
   void set_consent(update::Consent consent);
   // Never offer `v` or anything older; such an offer goes away at once.

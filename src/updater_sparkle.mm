@@ -30,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "koncepcja.h"
 #include "log.h"
@@ -50,9 +51,17 @@ constexpr int64_t kRefreshSec = 1;
 std::mutex g_mu;
 // Under g_mu: what updater_view() returns.
 UpdaterView g_view;
+// Under g_mu: the state a check request replaced with Checking, put back
+// when Sparkle then cannot start the check. Empty when the request found a
+// check already running (the state was Checking before it).
+std::optional<UpdateStatus::State> g_state_before_request;
+
+// A check asked for on any thread (updater_check_now*), run by
+// updater_poll(). A window request outranks a background one still pending.
+enum CheckRequest : int { kNoRequest = 0, kBackgroundRequest = 1, kWindowRequest = 2 };
+std::atomic<int> g_check_request{kNoRequest};
 
 // The rest is main thread only.
-std::atomic<bool> g_check_requested{false};
 std::optional<CheckSchedule> g_schedule;
 int64_t g_next_slot = 0;     // when g_schedule's next slot falls due
 int64_t g_next_refresh = 0;  // when to reread consent and last check
@@ -270,12 +279,28 @@ void updater_poll() {
     Block_release(handler);
   }
 
-  if (g_check_requested.exchange(false)) {
-    // User-initiated: Sparkle's UI. One it cannot start brings the session
-    // already running to the front, so it is asked either way; the state
-    // says Checking only for a check that runs.
-    begin_check();
-    [g_controller checkForUpdates:nil];
+  if (const int request = g_check_request.exchange(kNoRequest); request != kNoRequest) {
+    std::optional<UpdateStatus::State> before;
+    {
+      const std::scoped_lock lock(g_mu);
+      before = std::exchange(g_state_before_request, std::nullopt);
+    }
+    const bool started = begin_check();
+    if (request == kWindowRequest) {
+      // User-initiated: Sparkle's UI. One it cannot start brings the
+      // session already running to the front, so it is asked either way.
+      [g_controller checkForUpdates:nil];
+    } else if (started) {
+      // IPC: no window; the result shows only in updater_view().
+      [u checkForUpdatesInBackground];
+    }
+    if (!started && before) {
+      // The request said Checking at once, but no check runs: put back
+      // what it replaced. (A check already running keeps its Checking.)
+      change_view([&before](UpdaterView& v) {
+        if (v.state == UpdateStatus::State::Checking) v.state = *before;
+      });
+    }
   }
 
   const int64_t now = now_unix();
@@ -306,9 +331,29 @@ bool updater_enabled() {
   return g_view.enabled;
 }
 
-void updater_check_now() {
-  if (updater_enabled()) g_check_requested = true;
+namespace {
+// Says Checking at once (so a poll right after an IPC `update check` never
+// reads the state from before it) and leaves the check to updater_poll().
+void request_check(int kind) {
+  {
+    const std::scoped_lock lock(g_mu);
+    if (!g_view.enabled) return;
+    if (g_view.state != UpdateStatus::State::Checking) {
+      g_state_before_request = g_view.state;
+      g_view.state = UpdateStatus::State::Checking;
+      g_view.error.clear();
+      ++g_view.generation;
+    }
+  }
+  int pending = g_check_request.load();
+  while (kind > pending && !g_check_request.compare_exchange_weak(pending, kind)) {
+  }
 }
+}  // namespace
+
+void updater_check_now() { request_check(kWindowRequest); }
+
+void updater_check_now_background() { request_check(kBackgroundRequest); }
 
 void updater_set_automatic(bool on) {
   SPUUpdater* u = updater();

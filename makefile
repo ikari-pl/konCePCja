@@ -910,6 +910,12 @@ e2e_test_slow: $(TARGET) $(FB_DUMP)
 endif
 
 BUNDLE_DIR=release/koncepcja-macos-bundle/konCePCja.app
+# The appcast address, read from its one definition (update::kFeedUrl in
+# src/update_core.h) so Sparkle's SUFeedURL and the Windows/Linux checker
+# cannot drift apart. UpdateCore.FeedUrlIsOnOneLineTheMakefileCanRead keeps
+# that line in the shape this sed expects.
+UPDATE_FEED_URL := $(shell sed -n 's/^inline constexpr const char\* kFeedUrl = "\([^"]*\)";$$/\1/p' src/update_core.h)
+
 macos_bundle: all
 	rm -rf $(BUNDLE_DIR)
 	mkdir -p $(BUNDLE_DIR)/Contents/MacOS
@@ -942,8 +948,9 @@ ifeq ($(HAVE_SPARKLE),1)
 	# own timer (the day schedule in updater_sparkle.mm does the checking).
 	# SUEnableAutomaticChecks stays unset: Sparkle asks on the second launch.
 	[ -n "$(SPARKLE_PUBLIC_KEY)" ] || { echo "a release bundle needs SPARKLE_PUBLIC_KEY (the EdDSA public key)" >&2; exit 1; }
+	[ -n "$(UPDATE_FEED_URL)" ] || { echo "could not read update::kFeedUrl from src/update_core.h" >&2; exit 1; }
 	ditto $(SPARKLE_DIR)/Sparkle.framework $(BUNDLE_DIR)/Contents/Frameworks/Sparkle.framework
-	plutil -replace SUFeedURL -string "https://koncepcja.link/appcast.xml" $(BUNDLE_DIR)/Contents/Info.plist
+	plutil -replace SUFeedURL -string "$(UPDATE_FEED_URL)" $(BUNDLE_DIR)/Contents/Info.plist
 	plutil -replace SUPublicEDKey -string "$(SPARKLE_PUBLIC_KEY)" $(BUNDLE_DIR)/Contents/Info.plist
 	plutil -replace SUScheduledCheckInterval -integer 604800 $(BUNDLE_DIR)/Contents/Info.plist
 endif

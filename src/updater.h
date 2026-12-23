@@ -118,7 +118,15 @@ void updater_stop();
 void updater_poll();
 
 bool updater_enabled();
+// Check once now, whatever the consent. The state reads Checking before this
+// returns (a poll of updater_view() right after never sees the state from
+// before the request). updater_check_now() is the user's "Check now" (menu,
+// Settings, palette): on macOS Sparkle shows its own window with the
+// result. updater_check_now_background() is for scripts (IPC `update
+// check`): it opens no window, and the result shows only in updater_view().
+// The two are the same call in the other back ends, which have no window.
 void updater_check_now();
+void updater_check_now_background();
 // The user's answer to "check automatically?": stored in CPC.updates.check
 // (an update::Consent) and handed to the checker. Ends the consent prompt.
 void updater_set_automatic(bool on);

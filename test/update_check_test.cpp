@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <ctime>
 #include <deque>
@@ -564,8 +565,8 @@ TEST(UpdateChecker, StopDoesNotWaitForHungFetch) {
 
   const auto t0 = std::chrono::steady_clock::now();
   checker.check_now();
-  wait_for(checker,
-           [](const UpdateStatus& s) { return s.state == State::Checking; });
+  // check_now() says Checking at once; wait for the fetch itself.
+  wait_for(checker, [&entered](const UpdateStatus&) { return entered.load(); });
   checker.stop();
   const auto took = std::chrono::steady_clock::now() - t0;
   EXPECT_TRUE(entered.load());
@@ -592,6 +593,100 @@ TEST(UpdateChecker, CheckNowSkipsTheStartupDelay) {
   checker.start(Consent::Yes, 0, std::nullopt, 3600);
   checker.check_now();
   EXPECT_EQ(wait_for(checker, settled).state, State::Offer);
+}
+
+// A fetch whose calls after the first block until release(), answering
+// `later`; the first answers `first` at once.
+struct GatedFetch {
+  FetchResult first;
+  FetchResult later;
+  std::atomic<int> calls{0};
+  std::atomic<int> waiting{0};
+
+  void release() {
+    {
+      const std::scoped_lock lock(mu);
+      open = true;
+    }
+    cv.notify_all();
+  }
+
+  FetchFn fn() {
+    return [this](const std::string& /*url*/, const std::atomic<bool>&) {
+      if (++calls == 1) return first;
+      std::unique_lock<std::mutex> lock(mu);
+      ++waiting;
+      cv.wait(lock, [this] { return open; });
+      return later;
+    };
+  }
+
+ private:
+  std::mutex mu;
+  std::condition_variable cv;
+  bool open = false;
+};
+
+TEST(UpdateChecker, CheckNowReportsCheckingBeforeItReturns) {
+  FakeFetch fake;
+  fake.result = feed(kTwoItemFeed);
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
+  checker.start(Consent::NotAsked, 0, std::nullopt, 3600);
+  const UpdateStatus before = checker.status();
+  ASSERT_EQ(before.state, State::Idle);
+
+  checker.check_now();
+  // No wait: the worker may not have woken yet.
+  const UpdateStatus at_once = checker.status();
+  EXPECT_EQ(at_once.state, State::Checking);
+  EXPECT_GT(at_once.generation, before.generation);
+  EXPECT_EQ(wait_for(checker, settled).state, State::Offer);
+}
+
+TEST(UpdateChecker, CheckNowAfterAnOfferReportsChecking) {
+  FakeFetch fake;
+  fake.result = feed(kTwoItemFeed);
+  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+                        utc_midnight);
+  checker.start(Consent::NotAsked, 0, std::nullopt, 3600);
+  ASSERT_EQ(check_and_wait(checker, fake, 1).state, State::Offer);
+  checker.check_now();
+  // Not the Offer from before the request.
+  EXPECT_EQ(checker.status().state, State::Checking);
+  EXPECT_EQ(check_and_wait(checker, fake, 2).state, State::Offer);
+}
+
+TEST(UpdateChecker, SkipDuringARecheckDropsTheKeptOffer) {
+  GatedFetch gated;
+  gated.first = feed(feed_of({"6.11.0"}));
+  gated.later = FetchResult{false, 0, "", "timeout"};
+  UpdateChecker checker(gated.fn(), clock_at(kNow), Version{6, 10, 0},
+                        utc_midnight);
+  checker.start(Consent::NotAsked, 0, std::nullopt, 3600);
+  checker.check_now();
+  ASSERT_EQ(wait_for(checker, settled).state, State::Offer);
+
+  // The recheck blocks in its fetch; the offer is kept meanwhile.
+  checker.check_now();
+  const UpdateStatus during = wait_for(
+      checker, [&gated](const UpdateStatus&) { return gated.waiting > 0; });
+  ASSERT_EQ(gated.waiting.load(), 1);
+  ASSERT_EQ(during.state, State::Checking);
+  ASSERT_TRUE(during.offer.has_value());
+
+  checker.skip(Version{6, 11, 0});
+  const UpdateStatus skipped = checker.status();
+  EXPECT_EQ(skipped.state, State::Checking);
+  EXPECT_FALSE(skipped.offer.has_value());
+  EXPECT_GT(skipped.generation, during.generation);
+
+  // The recheck fails: the skipped offer does not come back with it.
+  gated.release();
+  const UpdateStatus after = wait_for(checker, settled);
+  EXPECT_EQ(after.state, State::CouldNotCheck);
+  EXPECT_FALSE(after.offer.has_value());
+  checker.stop();
 }
 
 // --- What every real fetcher does with the bytes and status it got. ---

@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <string>
@@ -423,3 +424,23 @@ TEST(UpdaterGate, OffBackEndIsInert) {
 }
 
 }  // namespace
+
+// The makefile reads update::kFeedUrl from src/update_core.h with sed (for
+// the bundle's SUFeedURL). That works only while the definition stays on
+// one line, in this shape, with the value the code uses.
+TEST(UpdateCore, FeedUrlIsOnOneLineTheMakefileCanRead) {
+  std::ifstream header(std::string(KONCPC_SOURCE_DIR) + "/src/update_core.h");
+  ASSERT_TRUE(header.is_open());
+  const std::string expected = std::string(
+                                   "inline constexpr const char* "
+                                   "kFeedUrl = \"") +
+                               update::kFeedUrl + "\";";
+  int found = 0;
+  std::string line;
+  while (std::getline(header, line)) {
+    if (line.find("kFeedUrl =") == std::string::npos) continue;
+    ++found;
+    EXPECT_EQ(expected, line);
+  }
+  EXPECT_EQ(1, found);
+}
