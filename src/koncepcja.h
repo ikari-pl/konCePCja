@@ -1199,6 +1199,10 @@ std::string getConfigurationFilename(bool forWrite = false);
 // from then on koncpc_config_file() names the profile file. Elsewhere, and
 // when the copy fails, `path` itself. Main thread.
 std::string koncpc_config_write_path(const std::string& path);
+// The file a save of `path` will write, as koncpc_config_write_path() decides
+// it, without copying anything or changing koncpc_config_file(). Any thread
+// (it reads only binPath and the environment).
+std::string koncpc_config_save_target(const std::string& path);
 // The config file the sidecars (imgui.ini, layouts/) sit next to: the one
 // getConfigurationFilename() finds, or on macOS the profile config when that
 // one is in the app bundle (its directory is created). Empty without a

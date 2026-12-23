@@ -2,6 +2,7 @@
 
 // konCePCja — command-line parsing for the emulator binary.
 
+#include <filesystem>
 #include <map>
 #include <string>
 #include <string_view>
@@ -69,6 +70,21 @@ const CliOption* cli_find_long(std::string_view name);
 // Exits the process for --help/--version/--list-plugins and on bad usage.
 void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
                     CapriceArgs& args);
+
+// `path` made absolute against `base` (the directory the process was launched
+// in): an empty path and an absolute one are returned as given, and a path in
+// double quotes (which fillSlots() strips) keeps them around the result. The
+// path is not normalised, so a "..", or a symlink in it, means what it meant.
+std::string koncpc_launch_path(const std::string& path,
+                               const std::filesystem::path& base);
+// Makes every file the command line names (the slot files, -i and -s)
+// absolute against `base` with koncpc_launch_path(). Called right after
+// parseArguments(), before anything may change the working directory
+// (getConfigurationFilename() moves it to the binary's directory for a config
+// it finds next to the binary or in a macOS bundle).
+void koncpc_absolutize_launch_paths(std::vector<std::string>& slot_list,
+                                    CapriceArgs& args,
+                                    const std::filesystem::path& base);
 
 // A TCP port in decimal, 1..65535 and nothing else; false leaves `port`.
 bool koncpc_parse_port(const std::string& text, int& port);

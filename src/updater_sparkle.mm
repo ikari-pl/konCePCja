@@ -26,6 +26,7 @@
 #import <Sparkle/Sparkle.h>
 
 #include <atomic>
+#include <cstdint>
 #include <ctime>
 #include <mutex>
 #include <optional>
@@ -58,8 +59,9 @@ std::optional<UpdateStatus::State> g_state_before_request;
 
 // A check asked for on any thread (updater_check_now*), run by
 // updater_poll(). A window request outranks a background one still pending.
-enum CheckRequest : int { kNoRequest = 0, kBackgroundRequest = 1, kWindowRequest = 2 };
-std::atomic<int> g_check_request{kNoRequest};
+// Ordered: a greater value outranks a smaller one.
+enum class CheckRequest : uint8_t { None = 0, Background = 1, Window = 2 };
+std::atomic<CheckRequest> g_check_request{CheckRequest::None};
 
 // The rest is main thread only.
 std::optional<CheckSchedule> g_schedule;
@@ -279,14 +281,15 @@ void updater_poll() {
     Block_release(handler);
   }
 
-  if (const int request = g_check_request.exchange(kNoRequest); request != kNoRequest) {
+  if (const CheckRequest request = g_check_request.exchange(CheckRequest::None);
+      request != CheckRequest::None) {
     std::optional<UpdateStatus::State> before;
     {
       const std::scoped_lock lock(g_mu);
       before = std::exchange(g_state_before_request, std::nullopt);
     }
     const bool started = begin_check();
-    if (request == kWindowRequest) {
+    if (request == CheckRequest::Window) {
       // User-initiated: Sparkle's UI. One it cannot start brings the
       // session already running to the front, so it is asked either way.
       [g_controller checkForUpdates:nil];
@@ -334,7 +337,7 @@ bool updater_enabled() {
 namespace {
 // Says Checking at once (so a poll right after an IPC `update check` never
 // reads the state from before it) and leaves the check to updater_poll().
-void request_check(int kind) {
+void request_check(CheckRequest kind) {
   {
     const std::scoped_lock lock(g_mu);
     if (!g_view.enabled) return;
@@ -345,15 +348,15 @@ void request_check(int kind) {
       ++g_view.generation;
     }
   }
-  int pending = g_check_request.load();
+  CheckRequest pending = g_check_request.load();
   while (kind > pending && !g_check_request.compare_exchange_weak(pending, kind)) {
   }
 }
 }  // namespace
 
-void updater_check_now() { request_check(kWindowRequest); }
+void updater_check_now() { request_check(CheckRequest::Window); }
 
-void updater_check_now_background() { request_check(kBackgroundRequest); }
+void updater_check_now_background() { request_check(CheckRequest::Background); }
 
 void updater_set_automatic(bool on) {
   SPUUpdater* u = updater();

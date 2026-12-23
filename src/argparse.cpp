@@ -440,3 +440,23 @@ std::string koncpc_connect_conflict(const CapriceArgs& args,
   }
   return {};
 }
+
+std::string koncpc_launch_path(const std::string& path,
+                               const std::filesystem::path& base) {
+  const bool quoted =
+      path.size() >= 2 && path.front() == '"' && path.back() == '"';
+  const std::string bare = quoted ? path.substr(1, path.size() - 2) : path;
+  if (bare.empty()) return path;
+  const std::filesystem::path p(bare);
+  if (p.is_absolute()) return path;
+  const std::string joined = (base / p).string();
+  return quoted ? '"' + joined + '"' : joined;
+}
+
+void koncpc_absolutize_launch_paths(std::vector<std::string>& slot_list,
+                                    CapriceArgs& args,
+                                    const std::filesystem::path& base) {
+  for (std::string& slot : slot_list) slot = koncpc_launch_path(slot, base);
+  args.binFile = koncpc_launch_path(args.binFile, base);
+  args.symFilePath = koncpc_launch_path(args.symFilePath, base);
+}

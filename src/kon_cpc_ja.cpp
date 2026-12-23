@@ -3456,9 +3456,12 @@ std::string getConfigurationFilename(bool forWrite) {
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 const std::string& koncpc_config_file() { return g_config_file; }
+std::string koncpc_config_save_target(const std::string& path) {
+  return config_save_path(path, bundle_resources_dir(), profile_config_path());
+}
+
 std::string koncpc_config_write_path(const std::string& path) {
-  std::string target =
-      config_save_path(path, bundle_resources_dir(), profile_config_path());
+  std::string target = koncpc_config_save_target(path);
   if (target == path) return path;
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -3472,6 +3475,14 @@ std::string koncpc_config_write_path(const std::string& path) {
                 << target << "' (" << ec.message() << "); saving to '" << path
                 << "'");
       return path;
+    }
+    // copy_file() keeps the bundle file's mode, and an app installed by
+    // another user can ship it read-only: the copy is the user's own file.
+    fs::permissions(target, fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::add, ec);
+    if (ec) {
+      LOG_ERROR("Could not make '" << target << "' writable (" << ec.message()
+                                   << ")");
     }
     LOG_INFO("Configuration moved out of the app bundle to '" << target << "'");
   }
@@ -5918,6 +5929,14 @@ int koncpc_main(int argc, char** argv) {
     binPath = std::filesystem::absolute(".");
   }
   parseArguments(argc, argv, slot_list, args);
+  // Before getConfigurationFilename(), which may move the working directory
+  // (to Contents/MacOS for a macOS bundle): `koncepcja game.dsk` run from a
+  // terminal must still find game.dsk where it was typed.
+  {
+    std::error_code ec;
+    const std::filesystem::path launch_dir = std::filesystem::current_path(ec);
+    if (!ec) koncpc_absolutize_launch_paths(slot_list, args, launch_dir);
+  }
   if (std::string const conflict = koncpc_connect_conflict(args, slot_list);
       !conflict.empty()) {
     fprintf(stderr, "ERROR: %s\n", conflict.c_str());

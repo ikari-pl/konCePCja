@@ -1361,7 +1361,9 @@ void init_command_registry() {
       "build has no updater or this launch turned it off (-H, --connect, "
       "a scripted exit, KONCPC_NO_DIALOGS, KONCPC_NO_UPDATE_CHECK). consent "
       "is the [updates] check setting (-1 not asked). latest is the release "
-      "on offer, or '-'. update check starts a background check (no window), "
+      "on offer, or '-'. update check starts a background check (it opens no "
+      "window unless an update is found; then Sparkle shows its own alert, as "
+      "for a scheduled check), "
       "sets state=checking and answers OK at once; poll update status until "
       "state leaves checking. With updates off it answers "
       "'ERR 409 updates-off'.",
@@ -6069,19 +6071,24 @@ std::string handle_command(const std::string& line) {
           std::scoped_lock const lock(g_ipc_config_file.mutex);
           path = g_ipc_config_file.path;
         }
+        // On macOS a config read from inside the app bundle is saved to the
+        // profile config (koncpc_config_save_target), whose directories the
+        // save creates: check that file, not the bundle's.
+        const std::string target =
+            path.empty() ? path : koncpc_config_save_target(path);
         switch (config_save_preflight(
-            path,
+            target,
             [](const std::string& p) { return access(p.c_str(), F_OK) == 0; },
-            [](const std::string& p) {
-              return access(p.c_str(), W_OK) == 0;
-            })) {
+            [](const std::string& p) { return access(p.c_str(), W_OK) == 0; },
+            target != path)) {
           case ConfigSavePreflight::Ok:
             break;
           case ConfigSavePreflight::NoConfigFile:
             return "ERR 404 no-config-file\n";
           case ConfigSavePreflight::NotWritable:
-            return "ERR 403 config-not-writable " + path + "\n";
+            return "ERR 403 config-not-writable " + target + "\n";
         }
+        path = target;
         // On the main thread (no caller today, but the wait would then be on
         // this very thread) save inline; anywhere else ask the drain.
         IpcConfigSaveResult result = IpcConfigSaveResult::Failed;

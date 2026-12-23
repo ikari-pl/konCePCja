@@ -123,7 +123,9 @@ bool updater_enabled();
 // before the request). updater_check_now() is the user's "Check now" (menu,
 // Settings, palette): on macOS Sparkle shows its own window with the
 // result. updater_check_now_background() is for scripts (IPC `update
-// check`): it opens no window, and the result shows only in updater_view().
+// check`): it opens no window unless an update is found; then Sparkle shows
+// its own alert, as for a scheduled check. The result also shows in
+// updater_view().
 // The two are the same call in the other back ends, which have no window.
 void updater_check_now();
 void updater_check_now_background();

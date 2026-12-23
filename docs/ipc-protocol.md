@@ -338,13 +338,15 @@ The check is asynchronous. `update check` moves `state` to `checking` before
 it answers `OK`, so poll `update status` until `state` leaves `checking`
 (to `uptodate`, `offer` or `couldnotcheck`; on macOS also back to `idle` when
 Sparkle ends the cycle without a result). From IPC the check is always a
-background one: on macOS it never opens Sparkle's window (the menu and the
-Settings "Check now" button do), and an offer found shows as `state=offer`.
+background one: on macOS it opens no window unless an update is found; then
+Sparkle shows its own alert, as for a scheduled check (the menu and the
+Settings "Check now" button open Sparkle's window from the start). An offer
+found also shows as `state=offer`.
 
 | Command | Description |
 |---------|-------------|
 | `update status` | `OK enabled=<0\|1> current=<X.Y.Z> consent=<-1\|0\|1> state=<idle\|checking\|uptodate\|offer\|couldnotcheck> latest=<X.Y.Z\|-> last_check=<unix>`. `current` is this build's version, `consent` the `[updates] check` setting (`-1` not asked yet), `latest` the release on offer (`-` when none), `last_check` the last successful check (0 if never) |
-| `update check` | Starts one background check now, whatever the consent, sets `state=checking` and answers `OK` at once; poll `update status` until `state` is no longer `checking`. A check already running is not started twice. `ERR 409 updates-off` when `enabled=0` |
+| `update check` | Starts one background check now (on macOS it opens no window unless an update is found; then Sparkle shows its own alert, as for a scheduled check), whatever the consent, sets `state=checking` and answers `OK` at once; poll `update status` until `state` is no longer `checking`. A check already running is not started twice. `ERR 409 updates-off` when `enabled=0` |
 
 ## Loading
 
@@ -1048,7 +1050,7 @@ is read, so a client connecting at launch may see it briefly.
 | `config get model` | `OK 0`-`3` — live CPC model (0=464, 1=664, 2=6128, 3=6128+). While a `config set model` is staged but not yet applied, appends ` pending=<n>` |
 | `config set model <0-3>` | Stage a model change. Returns `OK (apply required)` — it needs `config apply`, **not** plain `reset`: `reset` only resets the board and will NOT reload the model's ROMs or refit its devices |
 | `config apply` | Rebuild the machine with the staged settings. Runs on the main thread (the request is drained once per frame), so it is safe from any connection. `ERR 500 rebuild-failed code=<n>` if the rebuild fails, `ERR 504 rebuild-not-drained` if the main loop never claimed the request, `ERR 504 rebuild-still-running` if a claimed rebuild outlasted the wait; `ERR 409 not-from-event` as an `event` command |
-| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` ("reset required") and everything applied are. `OK saved to <path>`; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file (or, for one that does not exist yet, its directory) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
+| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` ("reset required") and everything applied are. On macOS a config read from inside the app bundle (`Contents/Resources`) is saved to the profile path (`$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg`, or `~/.config/koncepcja/koncepcja.cfg`; the first save copies the bundle file there and creates the directories), and from then on `config get file` names that file. `OK saved to <path>` names the file written; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file it would write (or, for one that does not exist yet, its directory; for the profile path, the nearest directory that exists) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
 | `config set silicon_disc <0\|1>` | Enable/disable Silicon Disc |
 
 ## Status
