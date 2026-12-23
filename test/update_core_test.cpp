@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -111,6 +112,44 @@ TEST(UpdateCore, OversizedFeedIsRejected) {
   EXPECT_TRUE(update::parse_appcast(xml).empty());
 }
 
+TEST(UpdateCore, FeedOfExactlyMaxBytesIsAccepted) {
+  std::string xml = kTwoItemFeed;
+  xml.append(update::kMaxFeedBytes - xml.size(), ' ');
+  ASSERT_EQ(xml.size(), update::kMaxFeedBytes);
+  EXPECT_EQ(update::parse_appcast(xml).size(), 2u);
+}
+
+TEST(UpdateCore, CommentedOutItemIsIgnored) {
+  const std::string xml =
+      "<rss version='2.0'><channel>"
+      "<!-- <item><link>https://koncepcja.link/hidden</link>"
+      "<sparkle:version>9.0.0</sparkle:version></item> -->"
+      "<item><link>https://koncepcja.link/a</link>"
+      "<!-- <sparkle:version>8.0.0</sparkle:version> -->"
+      "<sparkle:version>6.11.0</sparkle:version></item>"
+      "</channel></rss>";
+  const auto feed = update::parse_appcast(xml);
+  ASSERT_EQ(feed.size(), 1u);
+  EXPECT_EQ(feed[0].version, (Version{6, 11, 0}));
+  EXPECT_FALSE(
+      update::newest_offer(feed, Version{6, 11, 0}, std::nullopt).has_value());
+}
+
+TEST(UpdateCore, CdataTextIsTakenAsWritten) {
+  const std::string xml =
+      "<rss version='2.0'><channel><item>"
+      "<link><![CDATA[https://koncepcja.link/a?x=1&amp;y=<2>]]></link>"
+      "<sparkle:releaseNotesLink><![CDATA[https://koncepcja.link/n]]>"
+      "</sparkle:releaseNotesLink>"
+      "<sparkle:version><![CDATA[6.11.0]]></sparkle:version>"
+      "</item></channel></rss>";
+  const auto feed = update::parse_appcast(xml);
+  ASSERT_EQ(feed.size(), 1u);
+  EXPECT_EQ(feed[0].version, (Version{6, 11, 0}));
+  EXPECT_EQ(feed[0].link, "https://koncepcja.link/a?x=1&amp;y=<2>");
+  EXPECT_EQ(feed[0].notes_link, "https://koncepcja.link/n");
+}
+
 TEST(UpdateCore, NewestAboveRunning) {
   const auto feed = items({{6, 9, 0}, {6, 10, 0}, {6, 9, 2}});
   const auto offer = update::newest_offer(feed, Version{6, 9, 1}, std::nullopt);
@@ -183,6 +222,18 @@ TEST(UpdateCore, CheckDueRules) {
   EXPECT_FALSE(update::check_due(Consent::Yes, last, last + 86399));
   EXPECT_FALSE(update::check_due(Consent::No, last, last + 86400));
   EXPECT_FALSE(update::check_due(Consent::NotAsked, last, last + 86400));
+}
+
+TEST(UpdateCore, CheckDueOnFirstCheck) {
+  EXPECT_TRUE(update::check_due(Consent::Yes, 0, 1'700'000'000));
+}
+
+TEST(UpdateCore, GateDefaultsToAllOff) {
+  const Gate g{};
+  EXPECT_FALSE(g.release_build);
+  EXPECT_FALSE(g.headless);
+  EXPECT_FALSE(g.env_no_update);
+  EXPECT_FALSE(update::updates_allowed(g));
 }
 
 TEST(UpdateCore, CheckDueWhenClockWentBackwards) {

@@ -123,6 +123,57 @@ std::optional<std::string_view> sparkle_field(std::string_view body,
   return element_text(body, name);
 }
 
+// `xml` with every <!-- comment --> removed and every <![CDATA[text]]>
+// replaced by `text` with & < > escaped, so the scanner never sees markup
+// inside a comment and decode_entities() gives CDATA text back as written.
+// An unterminated comment or CDATA section runs to the end of the input.
+std::string strip_comments_and_cdata(std::string_view xml) {
+  constexpr std::string_view kCommentOpen = "<!--";
+  constexpr std::string_view kCommentClose = "-->";
+  constexpr std::string_view kCdataOpen = "<![CDATA[";
+  constexpr std::string_view kCdataClose = "]]>";
+  std::string out;
+  out.reserve(xml.size());
+  while (!xml.empty()) {
+    const std::size_t lt = xml.find('<');
+    out.append(xml.substr(0, lt));
+    if (lt == std::string_view::npos) break;
+    xml.remove_prefix(lt);
+    if (xml.substr(0, kCommentOpen.size()) == kCommentOpen) {
+      const std::size_t end = xml.find(kCommentClose, kCommentOpen.size());
+      if (end == std::string_view::npos) break;
+      xml.remove_prefix(end + kCommentClose.size());
+    } else if (xml.substr(0, kCdataOpen.size()) == kCdataOpen) {
+      const std::size_t end = xml.find(kCdataClose, kCdataOpen.size());
+      const std::string_view text =
+          xml.substr(kCdataOpen.size(), end == std::string_view::npos
+                                            ? std::string_view::npos
+                                            : end - kCdataOpen.size());
+      for (const char c : text) {
+        switch (c) {
+          case '&':
+            out += "&amp;";
+            break;
+          case '<':
+            out += "&lt;";
+            break;
+          case '>':
+            out += "&gt;";
+            break;
+          default:
+            out.push_back(c);
+        }
+      }
+      if (end == std::string_view::npos) break;
+      xml.remove_prefix(end + kCdataClose.size());
+    } else {
+      out.push_back('<');
+      xml.remove_prefix(1);
+    }
+  }
+  return out;
+}
+
 std::optional<FeedItem> parse_item(std::string_view body) {
   std::optional<std::string_view> ver =
       sparkle_field(body, "sparkle:shortVersionString");
@@ -177,20 +228,22 @@ std::vector<FeedItem> parse_appcast(std::string_view xml) {
   if (xml.substr(0, kRssSniffBytes).find("<rss") == std::string_view::npos) {
     return items;
   }
+  const std::string cleaned = strip_comments_and_cdata(xml);
+  const std::string_view doc = cleaned;
 
   constexpr std::string_view kOpen = "<item";
   constexpr std::string_view kClose = "</item>";
   std::size_t pos = 0;
-  while ((pos = xml.find(kOpen, pos)) != std::string_view::npos) {
+  while ((pos = doc.find(kOpen, pos)) != std::string_view::npos) {
     const std::size_t after = pos + kOpen.size();
-    if (after >= xml.size()) break;
-    if (xml[after] != '>' && !is_space(xml[after])) {  // e.g. <items>
+    if (after >= doc.size()) break;
+    if (doc[after] != '>' && !is_space(doc[after])) {  // e.g. <items>
       pos = after;
       continue;
     }
-    const std::size_t end = xml.find(kClose, after);
+    const std::size_t end = doc.find(kClose, after);
     if (end == std::string_view::npos) break;
-    if (auto item = parse_item(xml.substr(after, end - after))) {
+    if (auto item = parse_item(doc.substr(after, end - after))) {
       items.push_back(std::move(*item));
     }
     pos = end + kClose.size();

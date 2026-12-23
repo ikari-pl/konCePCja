@@ -46,9 +46,9 @@ struct FeedItem {
 
 // Each <item>'s sparkle:shortVersionString (attribute or element; only when
 // it is absent, sparkle:version), <link> and <sparkle:releaseNotesLink>.
-// Items without a valid version are skipped. Input over kMaxFeedBytes, or
-// with no "<rss" in its first 512 bytes (a captive-portal page, say), gives
-// an empty vector.
+// Items without a valid version are skipped. Comments are ignored and CDATA
+// text is taken as written. Input over kMaxFeedBytes, or with no "<rss" in
+// its first 512 bytes (a captive-portal page, say), gives an empty vector.
 std::vector<FeedItem> parse_appcast(std::string_view xml);
 
 // The greatest version above `running` that is not `skipped`.
@@ -67,8 +67,12 @@ enum class Consent : int { NotAsked = -1, No = 0, Yes = 1 };
 // Every switch that turns update checks off. Only a release build with all
 // the others false may check.
 struct Gate {
-  bool release_build, headless, scripted_exit, no_dialogs, connect_frontend,
-      env_no_update;
+  bool release_build = false;
+  bool headless = false;
+  bool scripted_exit = false;
+  bool no_dialogs = false;
+  bool connect_frontend = false;
+  bool env_no_update = false;
 };
 
 bool updates_allowed(const Gate& g);
