@@ -98,6 +98,23 @@ TEST_F(UpdateConfig, SkippedSavesEmptyWhenUnset) {
   EXPECT_NE(std::string::npos, text.find("\nskipped=\n")) << text;
 }
 
+// Out-of-range values from a hand-edited file: a consent other than -1, 0
+// or 1 means "not asked", and a negative launch count reads as none.
+TEST_F(UpdateConfig, OutOfRangeValuesFallBack) {
+  const std::string path = tmpFile("range");
+  {
+    std::ofstream cfg(path);
+    cfg << "[updates]\n"
+        << "check=2\n"
+        << "launches=-5\n";
+  }
+
+  t_CPC cpc;
+  loadConfiguration(cpc, path);
+  EXPECT_EQ(-1, cpc.updates.check);
+  EXPECT_EQ(0, cpc.updates.launches);
+}
+
 TEST_F(UpdateConfig, DefaultsWhenAbsent) {
   const std::string path = tmpFile("absent");
   {

@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -284,6 +285,18 @@ TEST(UpdateCore, ConsentAskedOnSecondLaunch) {
   EXPECT_TRUE(update::should_ask_consent(Consent::NotAsked, 2));
   EXPECT_FALSE(update::should_ask_consent(Consent::Yes, 5));
   EXPECT_FALSE(update::should_ask_consent(Consent::No, 5));
+}
+
+// The launch count only grows, and stops at INT_MAX instead of wrapping to
+// a negative count. A negative count from a hand-edited file starts at 1.
+TEST(UpdateCore, CountLaunchSaturates) {
+  EXPECT_EQ(update::count_launch(0), 1);
+  EXPECT_EQ(update::count_launch(1), 2);
+  EXPECT_EQ(update::count_launch(std::numeric_limits<int>::max() - 1),
+            std::numeric_limits<int>::max());
+  EXPECT_EQ(update::count_launch(std::numeric_limits<int>::max()),
+            std::numeric_limits<int>::max());
+  EXPECT_EQ(update::count_launch(-7), 1);
 }
 
 }  // namespace

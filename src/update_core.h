@@ -89,4 +89,8 @@ std::vector<int64_t> day_slots(int64_t start, int64_t next_midnight);
 // Ask from the second launch on, and only until the user has answered.
 bool should_ask_consent(Consent c, int launches);
 
+// The launch count after one more GUI launch: never below 1, and it stops
+// at INT_MAX rather than wrapping.
+int count_launch(int launches);
+
 }  // namespace update

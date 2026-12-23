@@ -301,4 +301,10 @@ bool should_ask_consent(Consent c, int launches) {
   return c == Consent::NotAsked && launches >= 2;
 }
 
+int count_launch(int launches) {
+  if (launches < 0) return 1;
+  if (launches == INT_MAX) return launches;
+  return launches + 1;
+}
+
 }  // namespace update

@@ -76,6 +76,7 @@
 #include "symfile.h"
 #include "telnet_console.h"
 #include "trace.h"
+#include "update_core.h"
 #include "video_plugin.h"
 #include "vjoystick_map.h"
 #include "wav_recorder.h"
@@ -5932,7 +5933,9 @@ int koncpc_main(int argc, char** argv) {
     // One more GUI start for the updater, which asks for consent from the
     // second one on. The -H loop never gets here, and a --connect frontend
     // never saves its config, so neither counts.
-    if (!connect && !g_headless) ++CPC.updates.launches;
+    if (!connect && !g_headless) {
+      CPC.updates.launches = update::count_launch(CPC.updates.launches);
+    }
 #endif
 #ifdef __APPLE__
     // The native menu is built further down, once the InputMapper exists:
