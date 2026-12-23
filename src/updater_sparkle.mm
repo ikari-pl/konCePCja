@@ -290,9 +290,13 @@ void updater_poll() {
   // Sparkle cannot check (a session is running) waits for it, not lost.
   if (now >= g_next_slot && u.automaticallyChecksForUpdates && u.canCheckForUpdates) {
     const std::optional<int64_t> wait = g_schedule->next_slot_in(now);
-    if (!wait && begin_check()) {
-      [u checkForUpdatesInBackground];
-      g_next_slot = now + 1;  // the schedule says how long on the next pass
+    if (!wait) {
+      // Due now. Whether or not the check could start, look again on the
+      // next pass: the schedule says how long then.
+      if (begin_check()) {
+        [u checkForUpdatesInBackground];
+      }
+      g_next_slot = now + 1;
     } else {
       g_next_slot = now + *wait;
     }

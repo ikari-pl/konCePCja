@@ -4,7 +4,8 @@
 #   scripts/fetch-sparkle.sh
 #
 # Downloads the pinned release, checks its SHA-256 and unpacks it in a fresh
-# temporary directory, then moves Sparkle.framework and the bin/ tools
+# staging directory under vendor/ (the same volume, so the swap is a rename),
+# then moves Sparkle.framework and the bin/ tools
 # (sign_update, generate_keys, generate_appcast) into vendor/Sparkle/. The
 # release build on macOS links the framework and embeds it in the bundle;
 # CI signs the disk image with bin/sign_update. vendor/Sparkle/ is
@@ -19,7 +20,8 @@ SPARKLE_URL="https://github.com/sparkle-project/Sparkle/releases/download/${SPAR
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 dest="$ROOT/vendor/Sparkle"
 
-work=$(mktemp -d)
+mkdir -p "$ROOT/vendor"
+work=$(mktemp -d "$ROOT/vendor/.sparkle-stage.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 echo "Fetching Sparkle $SPARKLE_VERSION"
