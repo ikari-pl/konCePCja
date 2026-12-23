@@ -125,10 +125,20 @@ endif
 # ahead of Homebrew; FreeType is not linked on macOS (ImGui rasterises with
 # stb_truetype, IMGUI_ENABLE_FREETYPE is off), and zlib is macOS's. Without
 # it a development build falls back to Homebrew; a release build stops.
+# A prefix with only some of it (an interrupted copy, a hand edit) or built
+# for another target stops the build with what is wrong, rather than linking
+# half of it and Homebrew for the rest.
 ifeq ($(ARCH),macos)
 MACOS_DEPS ?= vendor/macos-deps/install
-ifneq ($(wildcard $(MACOS_DEPS)/lib/libpng16.a),)
+MACOS_DEPS_FOUND := $(wildcard $(MACOS_DEPS)/lib/libpng16.a $(MACOS_DEPS)/lib/libjpeg.a)
+ifeq ($(words $(MACOS_DEPS_FOUND)),2)
+MACOS_DEPS_TARGET := $(shell sed -n 's/^target //p' $(MACOS_DEPS)/VERSIONS 2>/dev/null)
+ifneq ($(MACOS_DEPS_TARGET),$(MACOSX_DEPLOYMENT_TARGET))
+$(error $(MACOS_DEPS) was built for macOS '$(MACOS_DEPS_TARGET)' (its VERSIONS file), not $(MACOSX_DEPLOYMENT_TARGET): rerun scripts/build-macos-deps.sh with MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET))
+endif
 HAVE_MACOS_DEPS := 1
+else ifneq ($(MACOS_DEPS_FOUND),)
+$(error $(MACOS_DEPS) is incomplete (found only $(notdir $(MACOS_DEPS_FOUND)); it needs libpng16.a and libjpeg.a): rerun scripts/build-macos-deps.sh)
 else ifeq ($(KONCPC_RELEASE_BUILD),1)
 $(error A macOS release build links libpng and libjpeg-turbo built for macOS $(MACOSX_DEPLOYMENT_TARGET): run scripts/build-macos-deps.sh)
 endif
@@ -576,7 +586,9 @@ ifeq ($(PLATFORM),linux)
 check_deps:
 	@pkg-config --cflags sdl3 >/dev/null 2>&1 || (echo "Error: missing dependency SDL3. Try installing libsdl3 development package" && false)
 	@pkg-config --version >/dev/null 2>&1 || (echo "Error: missing pkg-config. Try installing pkg-config" && false)
+ifneq ($(HAVE_MACOS_DEPS),1)
 	@pkg-config --cflags freetype2 >/dev/null 2>&1 || (echo "Error: missing dependency libfreetype. Try installing libfreetype development package (e.g: libfreetype6-dev)" && false)
+endif
 	@pkg-config --cflags zlib >/dev/null 2>&1 || (echo "Error: missing dependency zlib. Try installing zlib development package (e.g: zlib1g-dev)" && false)
 	@pkg-config --cflags libpng >/dev/null 2>&1 || (echo "Error: missing dependency libpng. Try installing libpng development package (e.g: libpng-dev)" && false)
 else

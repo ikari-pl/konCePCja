@@ -24,7 +24,6 @@ Clone and build:
 ```
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
 cd konCePCja
-scripts/build-macos-deps.sh
 cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(nproc) && cmake --install build && cd ../..
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig LD_LIBRARY_PATH=vendor/SDL/install/lib make APP_PATH="$PWD" -j$(nproc)
 ./koncepcja
@@ -114,6 +113,7 @@ Clone and build:
 ```
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
 cd konCePCja
+scripts/build-macos-deps.sh
 cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(sysctl -n hw.ncpu) && cmake --install build && cd ../..
 make ARCH=macos APP_PATH="$PWD" -j$(sysctl -n hw.ncpu)
 ./koncepcja

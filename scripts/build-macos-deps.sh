@@ -25,9 +25,11 @@
 #
 # Environment:
 #   MACOSX_DEPLOYMENT_TARGET  oldest macOS (default 13.0)
-#   MACOS_DEPS_ARCH           architecture(s) (default: this machine's, from
-#                             uname -m; CI's runners are arm64). Several are
-#                             separated by ';' as CMake expects.
+#   MACOS_DEPS_ARCH           one architecture (default: this machine's, from
+#                             uname -m; CI's runners are arm64). Only one:
+#                             libjpeg-turbo's SIMD code needs a build per
+#                             architecture joined with lipo, which this script
+#                             does not do, so a ';' list is refused.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,6 +42,10 @@ JOBS=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
 LIBPNG_VERSION=1.6.59
 LIBPNG_SHA256=d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389
 LIBPNG_URL="https://downloads.sourceforge.net/project/libpng/libpng16/$LIBPNG_VERSION/libpng-$LIBPNG_VERSION.tar.xz"
+# Tried when the first fails. The same file (same SHA-256) through
+# SourceForge's other download host; the pnggroup/libpng GitHub releases
+# carry no tarball, and the libpng.org FTP mirror stopped at 1.6.34.
+LIBPNG_MIRROR_URL="https://download.sourceforge.net/libpng/libpng-$LIBPNG_VERSION.tar.xz"
 
 JPEG_VERSION=3.2.2
 JPEG_SHA256=6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a
@@ -49,6 +55,12 @@ JPEG_URL="https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$JPEG
   echo "build-macos-deps.sh builds the macOS libraries; on $(uname -s) use the system's" >&2
   exit 1
 }
+case "$ARCHS" in
+*\;* | "")
+  echo "build-macos-deps.sh: MACOS_DEPS_ARCH must name one architecture, not '$ARCHS'" >&2
+  exit 1
+  ;;
+esac
 command -v cmake >/dev/null || {
   echo "build-macos-deps.sh needs cmake (brew install cmake)" >&2
   exit 1
@@ -58,15 +70,23 @@ mkdir -p "$BASE"
 stage=$(mktemp -d "$BASE/.stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
-# fetch <url> <sha256> <file>: download, then refuse it unless the hash matches.
+# fetch <sha256> <file> <url> [mirror url...]: download from the first URL
+# that answers with the right hash; refuse the file if none does.
 fetch() {
-  local url=$1 want=$2 out=$3 got
-  curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o "$out" "$url"
-  got=$(shasum -a 256 "$out" | awk '{ print $1 }')
-  if [ "$got" != "$want" ]; then
-    echo "build-macos-deps.sh: $(basename "$out") has SHA-256 $got, expected $want" >&2
-    exit 1
-  fi
+  local want=$1 out=$2 url got
+  shift 2
+  for url in "$@"; do
+    if curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o "$out" "$url"; then
+      got=$(shasum -a 256 "$out" | awk '{ print $1 }')
+      [ "$got" = "$want" ] && return 0
+      echo "build-macos-deps.sh: $url has SHA-256 $got, expected $want" >&2
+    else
+      echo "build-macos-deps.sh: could not download $url" >&2
+    fi
+    rm -f "$out"
+  done
+  echo "build-macos-deps.sh: no source gave $(basename "$out") with SHA-256 $want" >&2
+  exit 1
 }
 
 # build <source dir> <cmake args...>: configure, build and install into the
@@ -90,8 +110,8 @@ build() {
 
 export MACOSX_DEPLOYMENT_TARGET="$TARGET"
 
-fetch "$LIBPNG_URL" "$LIBPNG_SHA256" "$stage/libpng.tar.xz"
-fetch "$JPEG_URL" "$JPEG_SHA256" "$stage/libjpeg-turbo.tar.gz"
+fetch "$LIBPNG_SHA256" "$stage/libpng.tar.xz" "$LIBPNG_URL" "$LIBPNG_MIRROR_URL"
+fetch "$JPEG_SHA256" "$stage/libjpeg-turbo.tar.gz" "$JPEG_URL"
 tar -xf "$stage/libpng.tar.xz" -C "$stage"
 tar -xf "$stage/libjpeg-turbo.tar.gz" -C "$stage"
 
@@ -106,7 +126,7 @@ build "$stage/libjpeg-turbo-$JPEG_VERSION" \
 # Only headers and the static libraries are used; nothing may be a dylib.
 rm -rf "$stage/install/share" "$stage/install/bin" "$stage/install/lib/cmake" \
   "$stage/install/lib/pkgconfig"
-if find "$stage/install" -name '*.dylib' | grep -q .; then
+if [ -n "$(find "$stage/install" -name '*.dylib' -print -quit)" ]; then
   echo "build-macos-deps.sh: a shared library was built:" >&2
   find "$stage/install" -name '*.dylib' >&2
   exit 1

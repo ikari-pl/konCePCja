@@ -30,7 +30,10 @@ runs:
     - shell: bash
       run: brew update
     - shell: bash
-      run: brew install freetype zlib libpng gnu-sed cmake coreutils
+      # No freetype: the macOS build does not link it (ImGui rasterises with
+      # stb_truetype), and check_deps skips it when vendor/macos-deps is in
+      # place, which the step below always makes it.
+      run: brew install zlib libpng gnu-sed cmake coreutils
 
     - name: Apply SDL patches
       shell: bash
@@ -65,6 +68,10 @@ runs:
       uses: actions/cache@v4
       with:
         path: vendor/macos-deps/install
+        # "macos13" and "arm64" must match MACOSX_DEPLOYMENT_TARGET and
+        # MACOS_DEPS_ARCH in the build step below (and the runner's arch);
+        # change them together. The makefile also refuses a prefix whose
+        # VERSIONS names another target.
         key: macos-deps-macos13-arm64-${{ hashFiles('scripts/build-macos-deps.sh') }}
     - name: Build macOS image libraries
       if: steps.cache-macos-deps.outputs.cache-hit != 'true'
