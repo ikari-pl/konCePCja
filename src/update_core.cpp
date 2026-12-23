@@ -1,5 +1,6 @@
 #include "update_core.h"
 
+#include <cctype>
 #include <climits>
 #include <initializer_list>
 #include <tuple>
@@ -264,16 +265,52 @@ std::optional<FeedItem> newest_offer(const std::vector<FeedItem>& items,
   return best;
 }
 
-std::string safe_link(const std::string& link, const Version& v) {
-  bool printable = true;
-  for (const char c : link) {
+namespace {
+
+// The path after an allowed prefix is safe when a browser cannot resolve it
+// out of that prefix or read part of it as something other than a path: no
+// "." or ".." segment (nor an empty one), no percent-encoded dot, slash or
+// backslash, no backslash, no "@" (userinfo), no ":" (a port, should the
+// prefix ever end at the host), no "?" or "#", and nothing at or below space
+// or DEL.
+bool safe_path(std::string_view path) {
+  for (const char c : path) {
     const auto u = static_cast<unsigned char>(c);
-    if (u <= 0x20 || u == 0x7f) printable = false;
+    if (u <= 0x20 || u == 0x7f) return false;
+    if (c == '\\' || c == '@' || c == ':' || c == '?' || c == '#') {
+      return false;
+    }
   }
-  if (printable) {
-    const std::string_view view = link;
-    for (const std::string_view prefix : kAllowedPrefixes) {
-      if (view.substr(0, prefix.size()) == prefix) return link;
+  for (std::size_t i = 0; i + 2 < path.size(); ++i) {
+    if (path[i] != '%') continue;
+    const char hi = path[i + 1];
+    const char lo = static_cast<char>(
+        std::tolower(static_cast<unsigned char>(path[i + 2])));
+    if ((hi == '2' && (lo == 'e' || lo == 'f')) || (hi == '5' && lo == 'c')) {
+      return false;
+    }
+  }
+  std::size_t start = 0;
+  while (start <= path.size()) {
+    std::size_t end = path.find('/', start);
+    if (end == std::string_view::npos) end = path.size();
+    const std::string_view segment = path.substr(start, end - start);
+    if (segment == "." || segment == "..") return false;
+    // An empty segment in the middle ("a//b"); a trailing "/" is fine.
+    if (segment.empty() && end < path.size()) return false;
+    start = end + 1;
+  }
+  return true;
+}
+
+}  // namespace
+
+std::string safe_link(const std::string& link, const Version& v) {
+  const std::string_view view = link;
+  for (const std::string_view prefix : kAllowedPrefixes) {
+    if (view.substr(0, prefix.size()) == prefix &&
+        safe_path(view.substr(prefix.size()))) {
+      return link;
     }
   }
   return "https://github.com/ikari-pl/konCePCja/releases/tag/v" + v.to_string();

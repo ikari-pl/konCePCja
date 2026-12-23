@@ -57,8 +57,10 @@ std::optional<FeedItem> newest_offer(const std::vector<FeedItem>& items,
                                      const Version& running,
                                      const std::optional<Version>& skipped);
 
-// `link` when it starts with an allowed prefix (and holds no space or control
-// character), otherwise the GitHub release page of `v`.
+// `link` when it starts with an allowed prefix and the path after it cannot
+// leave that prefix: no "." or ".." segment, no empty one, no %2e, %2f or %5c
+// (any case), no backslash, "@", ":", "?" or "#", and no space or control
+// character. Otherwise the GitHub release page of `v`.
 std::string safe_link(const std::string& link, const Version& v);
 
 // Stored in the config file as this int, so the width is part of the format.

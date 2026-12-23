@@ -205,6 +205,55 @@ TEST(UpdateCore, ForeignLinkFallsBackToReleasePage) {
             "https://koncepcja.link/notes");
 }
 
+TEST(UpdateCore, LinkThatLeavesThePrefixFallsBack) {
+  const Version v{6, 11, 1};
+  const std::string fallback =
+      "https://github.com/ikari-pl/konCePCja/releases/tag/v6.11.1";
+  for (const char* bad : {
+           "https://github.com/ikari-pl/konCePCja/../../evil/repo",
+           "https://github.com/ikari-pl/konCePCja/releases/../../../evil",
+           "https://github.com/ikari-pl/konCePCja/./releases",
+           "https://github.com/ikari-pl/konCePCja/releases/..",
+           "https://github.com/ikari-pl/konCePCja/releases/.",
+           "https://github.com/ikari-pl/konCePCja/..",
+           "https://github.com/ikari-pl/konCePCja/%2e%2e/evil",
+           "https://github.com/ikari-pl/konCePCja/%2E%2E/evil",
+           "https://github.com/ikari-pl/konCePCja/releases%2f..%2fevil",
+           "https://github.com/ikari-pl/konCePCja/releases%2F",
+           "https://github.com/ikari-pl/konCePCja/a%5cb",
+           "https://github.com/ikari-pl/konCePCja/a%5Cb",
+           "https://github.com/ikari-pl/konCePCja/a\\b",
+           "https://github.com/ikari-pl/konCePCja/a@evil.example",
+           "https://github.com/ikari-pl/konCePCja/a\tb",
+           "https://github.com/ikari-pl/konCePCja/a\x7f",
+           "https://github.com/ikari-pl/konCePCja/releases?x=1",
+           "https://github.com/ikari-pl/konCePCja/releases#x",
+           "https://github.com/ikari-pl/konCePCja//evil.example",
+           "https://koncepcja.link/../evil",
+           "https://koncepcja.link/%2e%2e/evil",
+           "https://koncepcja.link/notes?x",
+           "https://koncepcja.link/a:8080",
+           "https://koncepcja.link:8443/notes",
+       }) {
+    EXPECT_EQ(update::safe_link(bad, v), fallback) << bad;
+  }
+}
+
+TEST(UpdateCore, PlainLinksUnderThePrefixAreKept) {
+  const Version v{6, 11, 1};
+  for (const char* good : {
+           "https://github.com/ikari-pl/konCePCja/releases/tag/v6.11.1",
+           "https://github.com/ikari-pl/konCePCja/releases/",
+           "https://github.com/ikari-pl/konCePCja/",
+           "https://github.com/ikari-pl/konCePCja/releases/tag/v6.11.1.dmg",
+           "https://koncepcja.link/notes/6.11.1.html",
+           "https://koncepcja.link/",
+           "https://koncepcja.link/a%20b",
+       }) {
+    EXPECT_EQ(update::safe_link(good, v), good);
+  }
+}
+
 TEST(UpdateCore, GateEachSwitchTurnsItOff) {
   const Gate base{true, false, false, false, false, false};
   EXPECT_TRUE(update::updates_allowed(base));
