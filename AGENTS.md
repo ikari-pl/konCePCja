@@ -96,6 +96,9 @@ scripts/build-macos.sh
 # @available guard. Build vendor/SDL with -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
 # (scripts/build-sdl.sh, CI's macos-setup): the package smoke test fails a
 # bundle holding any Mach-O whose minos is above LSMinimumSystemVersion.
+# libpng and libjpeg-turbo come from scripts/build-macos-deps.sh (static, for
+# macOS 13, in vendor/macos-deps/install); without it a plain build falls
+# back to Homebrew and KONCPC_RELEASE_BUILD=1 stops with an error.
 make -j$(nproc) ARCH=macos
 
 # Linux

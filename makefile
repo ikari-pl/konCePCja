@@ -118,8 +118,28 @@ ifeq ($(ARCH),linux)
 LDFLAGS += -Wl,-rpath,'$$ORIGIN/$(SDL_VENDOR_BUILD)/lib'
 endif
 endif
+# macOS: libpng and libjpeg-turbo built static for MACOSX_DEPLOYMENT_TARGET by
+# scripts/build-macos-deps.sh. Homebrew's are built for the machine that
+# installed them (macOS 26+), and a bundle carrying them does not load on the
+# oldest macOS the app claims. With the prefix there they are linked from it,
+# ahead of Homebrew; FreeType is not linked on macOS (ImGui rasterises with
+# stb_truetype, IMGUI_ENABLE_FREETYPE is off), and zlib is macOS's. Without
+# it a development build falls back to Homebrew; a release build stops.
+ifeq ($(ARCH),macos)
+MACOS_DEPS ?= vendor/macos-deps/install
+ifneq ($(wildcard $(MACOS_DEPS)/lib/libpng16.a),)
+HAVE_MACOS_DEPS := 1
+else ifeq ($(KONCPC_RELEASE_BUILD),1)
+$(error A macOS release build links libpng and libjpeg-turbo built for macOS $(MACOSX_DEPLOYMENT_TARGET): run scripts/build-macos-deps.sh)
+endif
+endif
+ifeq ($(HAVE_MACOS_DEPS),1)
+IPATHS = -Isrc/ -isystem vendor/imgui -isystem vendor/imgui/backends -isystem vendor/msf_gif -isystem vendor/ImGuiColorTextEdit -isystem vendor/portable-file-dialogs -isystem $(MACOS_DEPS)/include $(PKG_SDL_CFLAGS)
+LIBS = $(PKG_SDL_LIBS) $(MACOS_DEPS)/lib/libpng16.a -lz
+else
 IPATHS = -Isrc/ -isystem vendor/imgui -isystem vendor/imgui/backends -isystem vendor/msf_gif -isystem vendor/ImGuiColorTextEdit -isystem vendor/portable-file-dialogs `pkg-config --cflags freetype2` $(PKG_SDL_CFLAGS) `pkg-config --cflags libpng` `pkg-config --cflags zlib`
 LIBS = $(PKG_SDL_LIBS) `pkg-config --libs freetype2` `pkg-config --libs libpng` `pkg-config --libs zlib`
+endif
 ifeq ($(PLATFORM),windows)
 LIBS += -lws2_32 -luuid -lwinmm -lwinhttp
 else ifeq ($(ARCH),linux)
@@ -132,6 +152,11 @@ COMMON_CFLAGS += -fPIC
 # JPEG_LIB is overridable: the Debian package links libjpeg statically, because
 # its soname differs between Debian (libjpeg.so.62) and Ubuntu (libjpeg.so.8).
 JPEG_LIB ?= -ljpeg
+ifeq ($(HAVE_MACOS_DEPS),1)
+HAS_LIBJPEG := 1
+COMMON_CFLAGS += -DHAS_LIBJPEG
+LIBS += $(MACOS_DEPS)/lib/libjpeg.a
+else
 BREW := $(shell which brew 2>/dev/null)
 ifneq ($(BREW),)
 JPEG_PREFIX := $(shell $(BREW) --prefix jpeg-turbo 2>/dev/null)
@@ -152,6 +177,7 @@ HAS_LIBJPEG := $(shell printf '\043include <jpeglib.h>' | $(CXX) -x c++ -E - >/d
 ifeq ($(HAS_LIBJPEG),1)
 COMMON_CFLAGS += -DHAS_LIBJPEG
 LIBS += $(JPEG_LIB)
+endif
 endif
 endif
 
@@ -532,11 +558,11 @@ $(MM_DEPENDS:.d=.o): $(OBJDIR)/%.o: %.mm
 # of $(OBJECTS_CPP) so only this rule builds it.)
 $(VENDORED_TEXTEDITOR): $(OBJDIR)/%.o: %.cpp
 	@mkdir -p `dirname $@`
-	$(CXX) -c $(BUILD_FLAGS) $(COMMON_CFLAGS) -o $@ $<
+	$(CXX) -c $(BUILD_FLAGS) $(COMMON_CFLAGS) $(MACOS_MIN_FLAG) -o $@ $<
 
 $(IMGUI_OBJECTS): $(OBJDIR)/%.o: %.cpp
 	@mkdir -p `dirname $@`
-	$(CXX) -c $(BUILD_FLAGS) $(COMMON_CFLAGS) -o $@ $<
+	$(CXX) -c $(BUILD_FLAGS) $(COMMON_CFLAGS) $(MACOS_MIN_FLAG) -o $@ $<
 
 debug: debug_flag tags distrib unit_test
 

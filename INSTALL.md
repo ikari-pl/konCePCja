@@ -24,6 +24,7 @@ Clone and build:
 ```
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
 cd konCePCja
+scripts/build-macos-deps.sh
 cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(nproc) && cmake --install build && cd ../..
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig LD_LIBRARY_PATH=vendor/SDL/install/lib make APP_PATH="$PWD" -j$(nproc)
 ./koncepcja
@@ -131,6 +132,15 @@ with the same `CMAKE_OSX_DEPLOYMENT_TARGET`, as above: every library in the
 bundle must run on that version too, and
 `test/integrated/macos_package_smoke.sh` fails a disk image that holds one
 built for a newer macOS.
+
+`scripts/build-macos-deps.sh` builds the two image libraries the app links,
+libpng and libjpeg-turbo, from pinned and checksummed release tarballs, static
+and for `MACOSX_DEPLOYMENT_TARGET`, into `vendor/macos-deps/install`. When that
+directory is there the makefile links them from it instead of Homebrew's
+(which are built for the macOS that installed them, and would stop the bundle
+loading on 13). Without it a development build uses Homebrew's libpng and
+jpeg-turbo; a release build (`KONCPC_RELEASE_BUILD=1`) stops and names the
+script. zlib and libcurl are macOS's own; FreeType is not linked on macOS.
 
 ## Windows (MSYS2)
 
