@@ -171,13 +171,14 @@ of C that notifies everyone, and it puts the shared feed in place.
   each launch, 30 s after startup so it never competes with boot, and then
   twice more that day, at one third and two thirds of the time left between
   the launch check and local midnight. A slot closer than 30 min to the
-  previous check, or past midnight, is dropped (a launch at 23:50 gets one
+  previous check (also across midnight), or past midnight, is dropped (a launch at 23:50 gets one
   check). Still running at midnight: the new day begins with a check at
   midnight and two more at its thirds (≈08:00, ≈16:00). A failed check does
   not retry early; it waits for the next slot. The same schedule drives
   Sparkle on macOS. It fetches the appcast, takes the newest
   `<item>` whose version is greater than the running version (numeric
-  `X.Y.Z` comparison) and not the skipped version, and publishes
+  `X.Y.Z` comparison) and newer than the skipped version (a skip hides
+  that version and every older one), and publishes
   `{version, link, notes link}` for the UI to read.
 - **HTTP:** WinHTTP on Windows (part of the system; no new DLL). On Linux,
   libcurl when the build has it (`HAS_LIBCURL`). Without libcurl the checker

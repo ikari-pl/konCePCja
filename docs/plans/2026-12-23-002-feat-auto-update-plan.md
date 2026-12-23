@@ -26,7 +26,7 @@
 
 ## Review Focus
 
-1. **Wall clock set backwards, or a saved `last_check` in the future:** the schedule ignores `last_check`, so checks still happen, and a failing check never loops. → Task 3 `FutureLastCheckDoesNotSpin`.
+1. **Wall clock set backwards, or a saved `last_check` in the future:** the schedule ignores `last_check`, so checks still happen, and a failing check never loops. → Task 3 `FutureLastCheckDoesNotRefetchInALoop`.
 2. **Captive portal or HTML error page with HTTP 200:** it parses to no items. The result is "couldn't check", with no offer and no crash. → Task 1 `HtmlPageIsNotAFeed`, Task 3 `PortalPageReportsCouldNotCheck`.
 3. **A feed link pointing elsewhere** (`http://`, a foreign host, `javascript:`): it is never opened. The release-page URL built from the version is used instead. → Task 1 `ForeignLinkFallsBackToReleasePage`.
 4. **A skipped version superseded by a newer one** (skipped 6.11.0, feed has 6.11.1): 6.11.1 is offered. → Task 1 `NewerThanSkippedIsOffered`.
@@ -46,7 +46,7 @@
   - `std::optional<Version> parse_version(std::string_view s)`: accepts `6.10.0` and `v6.10.0`. Rejects anything else, including `latest`, `6.10`, `6.10.0-rc1` and surrounding whitespace.
   - `struct FeedItem { Version version; std::string link; std::string notes_link; };`
   - `std::vector<FeedItem> parse_appcast(std::string_view xml)`: reads each `<item>`'s `sparkle:shortVersionString` (falling back to `sparkle:version`), `<link>` and `sparkle:releaseNotesLink`. It skips items without a valid version. Input over `kMaxFeedBytes`, or input that is not an RSS document, gives an empty vector.
-  - `std::optional<FeedItem> newest_offer(const std::vector<FeedItem>&, const Version& running, const std::optional<Version>& skipped)`: the greatest version above `running` and not equal to `skipped`.
+  - `std::optional<FeedItem> newest_offer(const std::vector<FeedItem>&, const Version& running, const std::optional<Version>& skipped)`: the greatest version above `running` and above `skipped` (a skip hides that version and every older one; changed in Task 3).
   - `std::string safe_link(const std::string& link, const Version& v)`: returns `link` if it is on the allow list, otherwise `https://github.com/ikari-pl/konCePCja/releases/tag/v{v}`.
   - `enum class Consent : int { NotAsked = -1, No = 0, Yes = 1 };`
   - `struct Gate { bool release_build, headless, scripted_exit, no_dialogs, connect_frontend, env_no_update; };` and `bool updates_allowed(const Gate&)`.
