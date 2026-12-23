@@ -6093,8 +6093,13 @@ std::string handle_command(const std::string& line) {
           result = ipc_request_config_save_and_wait();
         }
         switch (result) {
-          case IpcConfigSaveResult::Ok:
-            return "OK saved to " + path + "\n";
+          case IpcConfigSaveResult::Ok: {
+            // A config read from the macOS app bundle is saved to the
+            // profile config (koncpc_config_write_path), which republishes
+            // the file: name the one written.
+            std::scoped_lock const lock(g_ipc_config_file.mutex);
+            return "OK saved to " + g_ipc_config_file.path + "\n";
+          }
           case IpcConfigSaveResult::Failed:
             return "ERR 500 config-save-failed " + path + "\n";
           case IpcConfigSaveResult::NotDrained:

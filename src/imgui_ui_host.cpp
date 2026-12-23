@@ -33,7 +33,7 @@
 #include "imgui_impl_sdlgpu3.h"
 #include "imgui_impl_sdlrenderer3.h"
 #include "imgui_ui.h"
-#include "koncepcja.h"  // getConfigurationFilename
+#include "koncepcja.h"  // koncpc_config_sidecar_file
 #include "menu_bridge.h"
 #include "video_gpu.h"
 
@@ -55,12 +55,13 @@ ImGuiUIState::ToastLevel to_imgui_toast_level(UiToastLevel level) {
   return ImGuiUIState::ToastLevel::Info;
 }
 
-// Path for imgui.ini in the same directory as koncepcja.cfg.  A static
-// string, so the c_str() pointer stays valid for io.IniFilename.
+// Path for imgui.ini in the same directory as koncepcja.cfg (the profile
+// config's directory when the one read is inside the macOS app bundle).  A
+// static string, so the c_str() pointer stays valid for io.IniFilename.
 const char* imgui_ini_path() {
   static std::string path;
   if (path.empty()) {
-    std::string const cfg = getConfigurationFilename();
+    std::string const cfg = koncpc_config_sidecar_file();
     if (!cfg.empty()) {
       auto slash = cfg.find_last_of('/');
       path = (slash != std::string::npos ? cfg.substr(0, slash + 1) : "") +

@@ -1199,6 +1199,17 @@ bool autotype_waitbreak_in_flight();
 //  - $HOME/.koncepcja.cfg
 //  - /etc/koncepcja.cfg
 std::string getConfigurationFilename(bool forWrite = false);
+// The file a save of `path` writes. On macOS, a config read from the running
+// app bundle (Contents/Resources) is written to the profile config instead
+// (config_location.h): the first such call copies the bundle file there, and
+// from then on koncpc_config_file() names the profile file. Elsewhere, and
+// when the copy fails, `path` itself. Main thread.
+std::string koncpc_config_write_path(const std::string& path);
+// The config file the sidecars (imgui.ini, layouts/) sit next to: the one
+// getConfigurationFilename() finds, or on macOS the profile config when that
+// one is in the app bundle (its directory is created). Empty without a
+// config.
+std::string koncpc_config_sidecar_file();
 // Load a 16K expansion ROM into `slot` and fit it in the CPC. `rom_file` is a
 // bare name resolved against CPC.rom_path, or a full path. Replaces whatever
 // occupied the slot. Returns 0 on success, an ERR_* code on a bad image; a
@@ -1217,8 +1228,9 @@ void apply_device_config(const t_CPC& CPC);
 // The device globals -> CPC.devices, so a save persists runtime toggles.
 void capture_device_config(t_CPC& CPC);
 // The save every runtime path uses: capture_device_config(CPC), then
-// saveConfiguration(CPC, path). `serial_override`, when set, is written
-// instead of the live serial config (Options "save without restart").
+// saveConfiguration(CPC, koncpc_config_write_path(path)). `serial_override`,
+// when set, is written instead of the live serial config (Options "save without
+// restart").
 bool koncpc_save_live_configuration(
     const std::string& path, const SerialConfig* serial_override = nullptr);
 

@@ -40,6 +40,7 @@
 #include "amx_mouse.h"
 #include "autotype.h"
 #include "avi_recorder.h"
+#include "config_location.h"
 #include "configuration.h"
 #include "connect_mode.h"
 #include "cpc_key_tables.h"
@@ -3366,6 +3367,25 @@ void update_timings() {
 // Recalculate emulation speed (to verify, seems to work reasonably well)
 void update_cpc_speed() { update_timings(); }
 
+namespace {
+// The running bundle's Contents/Resources, when this binary runs from a
+// macOS .app that ships a koncepcja.cfg; empty everywhere else.
+std::string bundle_resources_dir() {
+#ifdef __APPLE__
+  if (binPath.empty()) return {};
+  std::error_code ec;
+  const std::filesystem::path dir =
+      (binPath / ".." / "Resources").lexically_normal();
+  if (std::filesystem::exists(dir / "koncepcja.cfg", ec)) return dir.string();
+#endif
+  return {};
+}
+
+std::string profile_config_path() {
+  return config_profile_path(getenv("XDG_CONFIG_HOME"), getenv("HOME"));
+}
+}  // namespace
+
 std::string getConfigurationFilename(bool forWrite) {
   int const mode = R_OK | (F_OK * forWrite);
 
@@ -3415,6 +3435,15 @@ std::string getConfigurationFilename(bool forWrite) {
         snprintf(chAppPath, sizeof(chAppPath), "%s", binPath.string().c_str());
       } else if (p.second == "/../Resources/koncepcja.cfg") {
         std::filesystem::current_path(binPath);
+      } else if ((p.second == "/koncepcja/koncepcja.cfg" ||
+                  p.second == "/.config/koncepcja/koncepcja.cfg") &&
+                 !bundle_resources_dir().empty()) {
+        // A profile config, read by a binary inside a macOS .app: the
+        // first save copied it from the bundle (koncpc_config_write_path),
+        // so its paths ("../Resources/rom") are relative to Contents/MacOS,
+        // as the bundle file's are. A Finder launch starts in "/", where no
+        // relative path would work anyway.
+        std::filesystem::current_path(binPath);
       }
       return s;
     }
@@ -3427,6 +3456,43 @@ std::string getConfigurationFilename(bool forWrite) {
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 const std::string& koncpc_config_file() { return g_config_file; }
+std::string koncpc_config_write_path(const std::string& path) {
+  const std::string target =
+      config_save_path(path, bundle_resources_dir(), profile_config_path());
+  if (target == path) return path;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!fs::exists(target, ec)) {
+    fs::create_directories(fs::path(target).parent_path(), ec);
+    // The bundle file is the template: comments, keys this build does not
+    // set and the bundle's relative paths all carry over, and the save then
+    // edits the copy (saveConfiguration() reads before it writes).
+    if (ec || !fs::copy_file(path, target, ec) || ec) {
+      LOG_ERROR("Could not copy the configuration to '"
+                << target << "' (" << ec.message() << "); saving to '" << path
+                << "'");
+      return path;
+    }
+    LOG_INFO("Configuration moved out of the app bundle to '" << target << "'");
+  }
+  if (g_config_file == path) {
+    g_config_file = target;
+    ipc_publish_config_file(target);
+  }
+  return target;
+}
+
+std::string koncpc_config_sidecar_file() {
+  const std::string cfg = getConfigurationFilename();
+  const std::string target =
+      config_save_path(cfg, bundle_resources_dir(), profile_config_path());
+  if (target != cfg) {
+    std::error_code ec;
+    std::filesystem::create_directories(
+        std::filesystem::path(target).parent_path(), ec);
+  }
+  return target;
+}
 
 void apply_device_config(const t_CPC& CPC) {
   const t_DeviceConfig& d = CPC.devices;
@@ -3477,7 +3543,7 @@ bool koncpc_save_live_configuration(const std::string& path,
   std::scoped_lock const save_lock(g_config_save_mutex);
   capture_device_config(CPC);
   if (serial_override != nullptr) CPC.devices.serial = *serial_override;
-  return saveConfiguration(CPC, path);
+  return saveConfiguration(CPC, koncpc_config_write_path(path));
 }
 
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {

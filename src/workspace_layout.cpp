@@ -312,7 +312,7 @@ namespace {
 std::filesystem::path layouts_dir() {
   static std::filesystem::path dir;
   if (dir.empty()) {
-    std::string const cfg = getConfigurationFilename();
+    std::string const cfg = koncpc_config_sidecar_file();
     if (!cfg.empty()) {
       dir = std::filesystem::path(cfg).parent_path() / "layouts";
     }
