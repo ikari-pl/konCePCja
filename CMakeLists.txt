@@ -38,6 +38,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # ── Options ──────────────────────────────────────────────
 option(WITH_CURL  "Enable libcurl (M4 HTTP)"  OFF)
 option(WITH_JPEG  "Enable libjpeg (AVI rec)"  OFF)
+# Release builds carry the updater (defines KONCPC_UPDATER); it needs a
+# window, so it is ignored when KONCPC_BUILD_MODERN_UI is OFF.  Mirror of the
+# makefile's KONCPC_RELEASE_BUILD=1.
+option(KONCPC_RELEASE_BUILD "Build with the updater" OFF)
 
 # Modern UI gate (P1.5.1 step 4).  ON = the ImGui + SDL_GPU build.  OFF =
 # leave the UI sources out and link a binary that always runs the headless
@@ -206,6 +210,9 @@ target_compile_definitions(koncepcja_lib PUBLIC KONCPC_VERSION_STRING="v${PROJEC
 # build has it.
 if(KONCPC_BUILD_MODERN_UI)
     target_compile_definitions(koncepcja_lib PUBLIC KONCPC_MODERN_UI KONCPC_SDL)
+    if(KONCPC_RELEASE_BUILD)
+        target_compile_definitions(koncepcja_lib PUBLIC KONCPC_UPDATER)
+    endif()
 endif()
 
 if(WIN32)

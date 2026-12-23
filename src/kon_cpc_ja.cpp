@@ -3733,6 +3733,14 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   g_m4board.rom_slot = conf.getIntValue("peripheral", "m4_rom_slot", 6);
   CPC.m4_http_port = conf.getIntValue("peripheral", "m4_http_port", 8080);
   CPC.binary_port_enabled = read_flag("ipc", "binary_port_enabled", 1) != 0;
+  CPC.updates.check = read_clamped("updates", "check", -1, -1, 1);
+  CPC.updates.skipped = conf.getStringValue("updates", "skipped", "");
+  // getIntValue is an int: unix seconds go through the string reader so they
+  // keep all 64 bits. strtoll keeps atoi's no-throw, garbage-is-0 semantics.
+  CPC.updates.last_check = std::strtoll(
+      conf.getStringValue("updates", "last_check", "0").c_str(), nullptr, 10);
+  CPC.updates.launches =
+      std::max(0, conf.getIntValue("updates", "launches", 0));
   CPC.m4_bind_ip = conf.getStringValue("peripheral", "m4_bind_ip", "127.0.0.1");
   // Load port mappings (m4_port_map_N = cpc_port:host_port:user_override)
   for (int i = 0; i < 16; i++) {
@@ -3952,6 +3960,11 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("peripheral", "m4_http_port", CPC.m4_http_port);
   conf.setIntValue("ipc", "binary_port_enabled",
                    CPC.binary_port_enabled ? 1 : 0);
+  conf.setIntValue("updates", "check", CPC.updates.check);
+  conf.setStringValue("updates", "skipped", CPC.updates.skipped);
+  conf.setStringValue("updates", "last_check",
+                      std::to_string(CPC.updates.last_check));
+  conf.setIntValue("updates", "launches", CPC.updates.launches);
   conf.setStringValue("peripheral", "m4_bind_ip", CPC.m4_bind_ip);
 
   // Serial Interface config
@@ -5915,6 +5928,12 @@ int koncpc_main(int argc, char** argv) {
       fprintf(stderr, "video_init() failed. Aborting.\n");
       cleanExit(-1);
     }
+#ifdef KONCPC_UPDATER
+    // One more GUI start for the updater, which asks for consent from the
+    // second one on. The -H loop never gets here, and a --connect frontend
+    // never saves its config, so neither counts.
+    if (!connect && !g_headless) ++CPC.updates.launches;
+#endif
 #ifdef __APPLE__
     // The native menu is built further down, once the InputMapper exists:
     // built here it had no bindings to read and showed no shortcuts.

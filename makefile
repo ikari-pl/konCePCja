@@ -277,6 +277,11 @@ SDL_HOST_FILES := video_host video_gpu test_window
 SDL_HOST_SOURCES := $(addprefix $(SRCDIR)/,$(addsuffix .cpp,$(SDL_HOST_FILES)))
 ifeq ($(KONCPC_MODERN_UI),1)
 COMMON_CFLAGS += -DKONCPC_MODERN_UI -DKONCPC_SDL
+# Release builds carry the updater (KONCPC_UPDATER); it needs a window, so the
+# UI-free build never has it. Mirror in CMakeLists.txt (KONCPC_RELEASE_BUILD).
+ifeq ($(KONCPC_RELEASE_BUILD),1)
+COMMON_CFLAGS += -DKONCPC_UPDATER
+endif
 IMGUI_SOURCES:=vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp vendor/imgui/backends/imgui_impl_sdl3.cpp vendor/imgui/backends/imgui_impl_sdlrenderer3.cpp vendor/imgui/backends/imgui_impl_sdlgpu3.cpp
 SOURCES += $(VENDOR_TEXTEDITOR_SOURCES)
 # Their objects are built by a dedicated relaxed-warnings rule (like ImGui), so
