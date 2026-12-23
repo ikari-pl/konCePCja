@@ -94,6 +94,9 @@ void updater_start(const update::Gate& gate) {
   const std::scoped_lock lock(g_mu);
   g_ask_consent = update::should_ask_consent(consent, CPC.updates.launches);
   g_checker = std::move(checker);
+  // enabled and ask_consent just changed: a UI that redraws on a new
+  // generation must see it move.
+  ++g_local_generation;
 }
 
 void updater_stop() {

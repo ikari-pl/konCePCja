@@ -327,7 +327,9 @@ The release check (`src/updater.h`) runs only in a release build's GUI
 launch: `-H`, `--connect`, a scripted exit (`-E`, `-B`, `-a KONCPC_EXIT`),
 `KONCPC_NO_DIALOGS` and `KONCPC_NO_UPDATE_CHECK` (the same truthiness rule:
 unset, empty, `0`, `false`, `no` and `off` are off) each turn it off for that
-launch. macOS has no back end yet, so it is always off there.
+launch. macOS has no back end yet, so it is always off there. The IPC
+server is up before the updater starts, so shortly after launch `update
+status` reports `enabled=0 consent=-1` until it does.
 
 | Command | Description |
 |---------|-------------|

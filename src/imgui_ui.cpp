@@ -4859,7 +4859,9 @@ void imgui_render_options() {
                            std::begin(old_cpc.joy_to_keys))) {
       controller_release_all();
     }
-    CPC = imgui_state.old_cpc_settings;
+    // Keeps CPC.updates: the updater may have written it since Settings
+    // opened.
+    options_revert_settings(CPC, imgui_state.old_cpc_settings);
     // The host keymap was reloaded live when the combo changed; a reverted
     // kbd_layout has to reach the live map the same way.
     if (plan.reload_host_keymap) koncpc_reload_host_keymap();

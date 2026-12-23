@@ -171,6 +171,7 @@ inline int format_memory_line(char* buf, size_t buf_size,
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Push a path to the front of an MRU list, deduplicate, cap at max_size.
@@ -356,6 +357,17 @@ inline OptionsRevertPlan options_revert_plan(
   return {scale_changed && old_scr_scale != 0,
           scale_changed && old_scr_scale == 0, live_scr_style != old_scr_style,
           live_kbd_layout != old_kbd_layout};
+}
+
+// Cancel's copy of the settings back. `updates` ([updates]: consent,
+// skipped version, last check, launches) is not a Settings edit: the updater
+// writes it on the main thread while Settings is open, so the live value is
+// kept. A template so this header needs no t_CPC.
+template <class Settings>
+void options_revert_settings(Settings& live, const Settings& saved) {
+  auto updates = std::move(live.updates);
+  live = saved;
+  live.updates = std::move(updates);
 }
 
 // ── Disc Tools: when the Files listing is stale ────────────────────────────

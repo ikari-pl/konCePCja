@@ -509,7 +509,13 @@ TEST(UpdateChecker, StopClosesTheHandleABlockedFetchWaitsOn) {
   while (!registered.load() && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(milliseconds(1));
   }
-  ASSERT_TRUE(registered.load());
+  if (!registered.load()) {
+    // Let the fake go before failing: the checker's destructor stops it,
+    // and a slot made after that stop() would never be closed. No failure
+    // path may hang the suite.
+    closed = true;
+    FAIL() << "the fetch never registered its slot";
+  }
 
   const auto t0 = std::chrono::steady_clock::now();
   checker.stop();
