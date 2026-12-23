@@ -231,7 +231,7 @@ endif()
 
 # ── Platform-specific linking ────────────────────────────
 if(WIN32)
-    target_link_libraries(koncepcja_lib PUBLIC ws2_32 winmm)
+    target_link_libraries(koncepcja_lib PUBLIC ws2_32 winmm winhttp)
 elseif(APPLE)
     find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
     target_link_libraries(koncepcja_lib PUBLIC ${COCOA_FRAMEWORK})

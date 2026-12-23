@@ -108,7 +108,7 @@ endif
 IPATHS = -Isrc/ -isystem vendor/imgui -isystem vendor/imgui/backends -isystem vendor/msf_gif -isystem vendor/ImGuiColorTextEdit -isystem vendor/portable-file-dialogs `pkg-config --cflags freetype2` $(PKG_SDL_CFLAGS) `pkg-config --cflags libpng` `pkg-config --cflags zlib`
 LIBS = $(PKG_SDL_LIBS) `pkg-config --libs freetype2` `pkg-config --libs libpng` `pkg-config --libs zlib`
 ifeq ($(PLATFORM),windows)
-LIBS += -lws2_32 -luuid -lwinmm
+LIBS += -lws2_32 -luuid -lwinmm -lwinhttp
 else ifeq ($(ARCH),linux)
 endif
 CXX ?= g++

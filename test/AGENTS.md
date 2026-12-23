@@ -24,6 +24,7 @@ the sub-cycle board live in `hw/`.
 | `stuck_z80_thread.h`, `test_bridge_rom.h` | Fixtures: a Z80 thread that never ends its frame, and a board brought up on a synthetic 32 KB ROM. |
 | `flux_encode_util.h`, `file_size_limit.h`, `timing_data.h` | Header-only helpers: synthetic disc builders, a scoped file-size limit for disk-full cases, Z80 timing tables. |
 | `update_core_test.cpp` | The update check's pure core: versions, appcast parsing from inline feeds, offer choice, link allow list, gate/throttle/consent rules. Nothing reaches the network. |
+| `update_check_test.cpp` | The update checker thread with a fake fetch and fixed clock (offer, up to date, portal page, network error, consent, skip, prompt stop during a hung fetch), and the fetchers' shared size-cap/cancel/status rules. Waits poll `status()` with a deadline; nothing reaches the network. |
 | `update_config_test.cpp` | The `[updates]` config section (`CPC.updates`): consent, skipped version, 64-bit `last_check`, launch count; load, save, reload and defaults. |
 | `version_source_test.cpp`, `licence_files_test.cpp` | Guard tests on repository files (version manifest, licence text), not on emulation. |
 
