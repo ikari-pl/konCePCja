@@ -28,8 +28,11 @@ jobs:
     runs-on: macos-26
     # Cold-cache builds (fresh repo / evicted cache) exceed 15, and this job
     # compiles the tree twice (plain and hardened); warm runs are far
-    # quicker — the cap only guards against runaways.
-    timeout-minutes: 60
+    # quicker — the cap only guards against runaways. A release run adds a
+    # cold release-flag build of the tree and the notarization poll, whose
+    # worst case alone is 120 polls 30 s apart (60+ min): 150 leaves room
+    # for both on top of the build and tests.
+    timeout-minutes: ${{ github.event_name == 'release' && 150 || 60 }}
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
 

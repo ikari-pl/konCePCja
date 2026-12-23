@@ -156,6 +156,16 @@ class MakeAppcastTest(unittest.TestCase):
         bad["v6.0.0"] = sig_line(1, 1000)
         self.assertEqual(["6.0.0"], versions(build(rels, bad)))
 
+    def test_bad_published_at_is_skipped(self):
+        # One release with a date GitHub would never send must not stop the
+        # feed (and with it every Pages deploy).
+        rels = [release("v6.1.0", date="21 Dec 2026"),
+                release("v6.2.0", date=12345),
+                release("v6.3.0", date=None),
+                release("v6.0.0")]
+        sigs = {r["tag_name"]: sig_line(1, 1000) for r in rels}
+        self.assertEqual(["6.0.0"], versions(build(rels, sigs)))
+
     def test_item_fields(self):
         sig = base64.b64encode(bytes([7]) * 64).decode()
         rels = [release("v6.10.0", date="2026-12-20T18:30:05Z", size=4242)]

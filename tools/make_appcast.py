@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build appcast.xml, the update feed at https://koncepcja.link/appcast.xml.
+"""Build appcast.xml, the update feed served at the address in
+`update::kFeedUrl` (src/update_core.h).
 
   make_appcast.py --releases releases.json --sigs DIR --out appcast.xml
                   [--max-items 10] [--min-macos 13.0]
@@ -97,7 +98,8 @@ def pub_date(iso):
 
 
 def candidates(releases, sigs_dir):
-    """(version tuple, release, signature fields) for every listable release."""
+    """(version tuple, release, signature fields, RFC 822 date) for every
+    listable release."""
     out = []
     for rel in releases:
         tag = rel.get("tag_name")
@@ -123,9 +125,13 @@ def candidates(releases, sigs_dir):
             note(f"{tag}: left out, {EDSIG} signs {sig['length']} bytes but "
                  f"{DMG} is {assets[DMG].get('size')}")
             continue
-        if not isinstance(rel.get("published_at"), str):
+        try:
+            date = pub_date(rel.get("published_at"))
+        except (TypeError, ValueError) as e:
+            note(f"{tag}: left out, bad published_at "
+                 f"{rel.get('published_at')!r}: {e}")
             continue
-        out.append((tuple(int(g) for g in m.groups()), rel, sig))
+        out.append((tuple(int(g) for g in m.groups()), rel, sig, date))
     out.sort(key=lambda c: c[0], reverse=True)
     return out
 
@@ -142,7 +148,7 @@ def build_feed(releases, sigs_dir, max_items=10, min_macos="13.0"):
         "    <description>konCePCja releases</description>",
         "    <language>en</language>",
     ]
-    for version, rel, sig in candidates(releases, sigs_dir)[:max_items]:
+    for version, rel, sig, date in candidates(releases, sigs_dir)[:max_items]:
         v = ".".join(str(n) for n in version)
         tag = rel["tag_name"]
         page = f"{REPO_URL}/releases/tag/{tag}"
@@ -156,7 +162,7 @@ def build_feed(releases, sigs_dir, max_items=10, min_macos="13.0"):
             "</sparkle:shortVersionString>",
             f"      <sparkle:releaseNotesLink>{esc(page)}"
             "</sparkle:releaseNotesLink>",
-            f"      <pubDate>{esc(pub_date(rel['published_at']))}</pubDate>",
+            f"      <pubDate>{esc(date)}</pubDate>",
             "      <sparkle:minimumSystemVersion>"
             f"{esc(sig['min_macos'] or min_macos)}"
             "</sparkle:minimumSystemVersion>",
