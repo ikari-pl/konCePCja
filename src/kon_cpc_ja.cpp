@@ -3384,7 +3384,56 @@ std::string bundle_resources_dir() {
 std::string profile_config_path() {
   return config_profile_path(getenv("XDG_CONFIG_HOME"), getenv("HOME"));
 }
+
+std::string home_dir() {
+  const char* home = getenv("HOME");
+  return home != nullptr ? home : "";
+}
+
+// Where a bundled Mac app keeps the user's files (save states, screenshots,
+// the printer file); empty when this binary is not in a bundle.
+std::string bundle_user_data_dir() {
+  if (bundle_resources_dir().empty()) return {};
+  return macos_user_data_dir(getenv("HOME"));
+}
 }  // namespace
+
+void koncpc_move_user_files_out_of_bundle() {
+  const std::string bundle = bundle_resources_dir();
+  if (bundle.empty()) return;
+  const std::string profile = profile_config_path();
+  const std::string profile_dir =
+      profile.empty() ? std::string()
+                      : std::filesystem::path(profile).parent_path().string();
+  UserFileMoves report;
+  for (const auto& [from, to] :
+       bundle_user_file_moves(bundle, bundle_user_data_dir(), profile_dir)) {
+    move_user_files(from, to, report);
+  }
+  for (const std::string& m : report.moved) {
+    LOG_INFO("Moved out of the app bundle: " << m);
+  }
+  for (const std::string& k : report.kept) {
+    LOG_WARNING(
+        "Left in the app bundle (the destination already exists; an "
+        "update will delete it): "
+        << k);
+  }
+  for (const std::string& f : report.failed) {
+    LOG_ERROR("Could not move out of the app bundle: " << f);
+  }
+}
+
+std::string koncpc_pref_dir() {
+#ifdef KONCPC_SDL
+  if (char* pref = SDL_GetPrefPath("konCePCja", "konCePCja")) {
+    std::string dir = pref;
+    SDL_free(pref);
+    return dir;
+  }
+#endif
+  return {};
+}
 
 std::string getConfigurationFilename(bool forWrite) {
   int const mode = R_OK | (F_OK * forWrite);
@@ -3569,6 +3618,26 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
 
   std::string const appPath = chAppPath;
 
+  // A path key's value: "~/" is the home directory, and in a macOS bundle a
+  // folder the program writes to is moved out of the bundle, which every
+  // update replaces (config_location.h). The save then writes the new value.
+  const std::string home = home_dir();
+  const std::string bundle = bundle_resources_dir();
+  const std::string user_dir = bundle_user_data_dir();
+  const auto read_path = [&](const char* section, const char* key,
+                             const std::string& fallback) {
+    const std::string value =
+        config_expand_home(conf.getStringValue(section, key, fallback), home);
+    std::string moved =
+        config_relocate_out_of_bundle(section, key, value, bundle, user_dir);
+    if (moved != value) {
+      LOG_INFO(section << "." << key << ": '" << value
+                       << "' is inside the app bundle; using '" << moved
+                       << "'");
+    }
+    return moved;
+  };
+
   // Read helpers: read_flag keeps the classic bit-0 semantics of the on/off
   // options (any even value reads as off); read_clamped falls back to the
   // default whenever the stored value is outside the legal range — including
@@ -3668,7 +3737,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.joystick_vkeyboard_button =
       conf.getIntValue("system", "joystick_vkeyboard_button", 10) - 1;
   CPC.resources_path =
-      conf.getStringValue("system", "resources_path", appPath + "/resources");
+      read_path("system", "resources_path", appPath + "/resources");
 
   g_trace_default_size = std::clamp(
       conf.getIntValue("devtools", "trace_buffer_size", 65536), 1, 16777216);
@@ -3872,13 +3941,13 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
 
   CPC.max_tracksize = conf.getIntValue("file", "max_track_size", 6144 - 154);
   CPC.current_snap_path = CPC.snap_path =
-      conf.getStringValue("file", "snap_path", appPath + "/snap/");
+      read_path("file", "snap_path", appPath + "/snap/");
   CPC.current_cart_path = CPC.cart_path =
-      conf.getStringValue("file", "cart_path", appPath + "/cart/");
+      read_path("file", "cart_path", appPath + "/cart/");
   CPC.current_dsk_path = CPC.dsk_path =
-      conf.getStringValue("file", "dsk_path", appPath + "/disk/");
+      read_path("file", "dsk_path", appPath + "/disk/");
   CPC.current_tape_path = CPC.tape_path =
-      conf.getStringValue("file", "tape_path", appPath + "/tape/");
+      read_path("file", "tape_path", appPath + "/tape/");
 
   int iFmt = FIRST_CUSTOM_DISK_FORMAT;
   for (int i = iFmt; i < MAX_DISK_FORMAT;
@@ -3893,11 +3962,10 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     }
   }
   CPC.printer_file =
-      conf.getStringValue("file", "printer_file", appPath + "/printer.dat");
-  CPC.sdump_dir =
-      conf.getStringValue("file", "sdump_dir", appPath + "/screenshots");
+      read_path("file", "printer_file", appPath + "/printer.dat");
+  CPC.sdump_dir = read_path("file", "sdump_dir", appPath + "/screenshots");
 
-  CPC.rom_path = conf.getStringValue("rom", "rom_path", appPath + "/rom/");
+  CPC.rom_path = read_path("rom", "rom_path", appPath + "/rom/");
   for (int iRomNum = 0; iRomNum < MAX_ROM_SLOTS;
        iRomNum++) {  // loop for ROMs 0-31
     char chRomId[14];
@@ -4635,14 +4703,15 @@ namespace {
 // screenshot and machine-snapshot dumpers.
 std::string timestamped_dump_path(const std::string& dir, const char* what,
                                   const char* prefix, const char* ext) {
-  std::string target = dir;
-  if (!is_directory(target)) {
-    LOG_ERROR("Unable to find or open directory " + dir +
-              " when trying to take a " + what +
-              ". Defaulting to current directory.")
-    target = ".";
+  const std::string target = writable_dir_or(dir, koncpc_pref_dir());
+  if (target != dir) {
+    LOG_ERROR("Unable to write to directory " + dir +
+              " when trying to take a " + what + ". Saving to " + target +
+              " instead.")
   }
-  return target + "/" + prefix + "_" + getDateString() + ext;
+  return (std::filesystem::path(target) /
+          (std::string(prefix) + "_" + getDateString() + ext))
+      .string();
 }
 
 }  // namespace
@@ -6023,6 +6092,7 @@ int koncpc_main(int argc, char** argv) {
 #endif
 
   std::string const config_file = getConfigurationFilename();
+  koncpc_move_user_files_out_of_bundle();
   loadConfiguration(CPC, config_file);  // retrieve the emulator configuration
   // The devices open what the config names (a serial output file is opened
   // "wb", an IDE image created if missing, a TCP or tty backend connected):

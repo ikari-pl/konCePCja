@@ -605,7 +605,7 @@ $(HTML_DOC): $(GROFF_DOC)
 	groff -mandoc -Thtml $< > $@
 
 koncepcja.cfg: koncepcja.cfg.tmpl
-	@sed 's/__SHARE_PATH__.*//' koncepcja.cfg.tmpl > koncepcja.cfg
+	@sed -e 's/__SHARE_PATH__.*//' -e 's/__USER_PATH__.*//' koncepcja.cfg.tmpl > koncepcja.cfg
 
 ifeq ($(PLATFORM),windows)
 $(WIN_RES): resources/koncepcja.rc resources/koncepcja.ico
@@ -722,6 +722,7 @@ install: $(TARGET)
 	if [ ! -f $(DESTDIR)/etc/koncepcja.cfg ]; then \
 		install -D -m664 koncepcja.cfg.tmpl $(DESTDIR)/etc/koncepcja.cfg; \
 		sed -i "s,__SHARE_PATH__,$(SHARE_PATH)," $(DESTDIR)/etc/koncepcja.cfg; \
+		sed -i "s,__USER_PATH__,$(SHARE_PATH)," $(DESTDIR)/etc/koncepcja.cfg; \
 	fi
 	# Only what the program reads at run time; the menu entry and icons above
 	# are the rest of what resources/ holds for Linux.
@@ -943,7 +944,9 @@ macos_bundle: all
 	  [ -n "$$minos" ] || { echo "no minos in $(TARGET)'s LC_BUILD_VERSION" >&2; exit 1; }; \
 	  plutil -replace LSMinimumSystemVersion -string "$$minos" $(BUNDLE_DIR)/Contents/Info.plist
 	install -m664 koncepcja.cfg.tmpl $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
-	gsed -i "s,__SHARE_PATH__,../Resources," $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
+	# Shipped content stays in the bundle; the user's own files go to the
+	# pref path, since every update replaces the bundle (config_location.h).
+	gsed -i -e "s,__SHARE_PATH__,../Resources," -e "s,__USER_PATH__,~/Library/Application Support/konCePCja/konCePCja," $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
 	# The bundle's icon, where Info.plist's CFBundleIconFile looks for it.
 	install -m644 resources/koncepcja.icns $(BUNDLE_DIR)/Contents/Resources/
 	cp -r licenses $(BUNDLE_DIR)/Contents/Resources

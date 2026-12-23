@@ -31,6 +31,20 @@ tab shows which file is in use; over IPC, `config get file` reports it. The
 window-layout file (`imgui.ini`) and the DevTools `layouts/` folder are kept
 next to whichever configuration file is in use.
 
+#idx("macOS, where files are kept")On macOS the app bundle is read-only: every
+update replaces it whole. Settings are saved to your profile configuration, and
+everything konCePCja writes for you goes to
+`~/Library/Application Support/konCePCja/konCePCja/`: snapshots and save
+states in `snap/`, screenshots in `screenshots/`, the printer output in
+`printer.dat`, and `disk/`, `tape/` and `cart/` as the folders the file
+dialogs open in. A path setting that points inside the bundle is moved there
+when the configuration is read, and the first launch of a version that does
+this moves any files an earlier version left in the bundle (and its
+`imgui.ini` and `layouts/`, which go next to the profile configuration). If
+a folder cannot be written, screenshots and snapshots go to that same
+`Application Support` folder. A path value may start with `~/`, which is your
+home folder.
+
 The file is divided into `[section]` headings, each containing
 #cfg-key[key=value] lines.
 

@@ -169,19 +169,29 @@ pp_device=0
 kbd_layout=keymap_us.map
 
 [file]
+# Two kinds of path (config_location.h, config_path_kind()):
+#   __SHARE_PATH__  read-only content the package ships (resources_path,
+#                   rom_path). A macOS app bundle stamps ../Resources.
+#   __USER_PATH__   folders the program writes to or the user keeps their own
+#                   media in (snap_path, sdump_dir, dsk_path, tape_path,
+#                   cart_path; printer_file too). A macOS app bundle stamps
+#                   ~/Library/Application Support/konCePCja/konCePCja, since
+#                   every update replaces the bundle whole; a path inside the
+#                   bundle is moved there when the config is read.
+#   A value starting with "~/" is read against the home directory.
 max_track_size=5990
 # cart_path
 #   Path to cartridges (Plus range). Default to $APP_PATH/cart
-cart_path=__SHARE_PATH__/cart
+cart_path=__USER_PATH__/cart
 # snap_path
 #   Path to snapshots. Default to $APP_PATH/snap
-snap_path=__SHARE_PATH__/snap
+snap_path=__USER_PATH__/snap
 # dsk_path
 #   Path to disks. Default to $APP_PATH/disk
-dsk_path=__SHARE_PATH__/disk
+dsk_path=__USER_PATH__/disk
 # tape_path
 #   Path to tapes. Default to $APP_PATH/tape
-tape_path=__SHARE_PATH__/tape
+tape_path=__USER_PATH__/tape
 fmt02=
 fmt03=
 fmt04=
@@ -193,7 +203,7 @@ fmt07=
 printer_file=./printer.dat
 # sdump_dir
 #   Directory where screenshots will be found. Default to $APP_PATH/screenshots
-sdump_dir=__SHARE_PATH__/screenshots
+sdump_dir=__USER_PATH__/screenshots
 
 [rom]
 # rom_path

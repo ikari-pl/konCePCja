@@ -221,9 +221,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
           Copy-Item docs/ipc-protocol.md "$stage/docs/"
 
-          # Strip the __SHARE_PATH__ placeholder so paths resolve relative to the exe.
+          # Strip the __SHARE_PATH__ and __USER_PATH__ placeholders so paths resolve relative to the exe.
           if (Test-Path koncepcja.cfg.tmpl) {
-            (Get-Content koncepcja.cfg.tmpl) -replace '__SHARE_PATH__/?', '' |
+            (Get-Content koncepcja.cfg.tmpl) -replace '__(SHARE|USER)_PATH__/?', '' |
               Set-Content "$stage/koncepcja.cfg"
           }
 

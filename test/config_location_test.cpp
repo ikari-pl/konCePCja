@@ -5,7 +5,25 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <utility>
+#include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 namespace {
+
+std::string source_dir() {
+#ifdef KONCPC_SOURCE_DIR
+  return KONCPC_SOURCE_DIR;
+#else
+  return ".";
+#endif
+}
 
 const std::string kResources = "/Applications/konCePCja.app/Contents/Resources";
 const std::string kProfile = "/Users/a/.config/koncepcja/koncepcja.cfg";
@@ -52,3 +70,309 @@ TEST(ConfigLocation, ProfilePathFollowsTheLookupOrder) {
 }
 
 }  // namespace
+
+// ── Writable paths leave the app bundle (config_location.h) ───────────────
+
+namespace {
+
+const std::string kUser =
+    "/Users/a/Library/Application Support/konCePCja/konCePCja";
+
+std::string relocate(const std::string& section, const std::string& key,
+                     const std::string& value) {
+  return config_relocate_out_of_bundle(section, key, value, kResources, kUser);
+}
+
+}  // namespace
+
+TEST(ConfigLocation, KeysAreSortedIntoUserDataAndShipped) {
+  for (const char* key : {"snap_path", "sdump_dir", "printer_file", "dsk_path",
+                          "tape_path", "cart_path"}) {
+    EXPECT_EQ(ConfigPathKind::kUserData, config_path_kind("file", key)) << key;
+  }
+  EXPECT_EQ(ConfigPathKind::kShipped, config_path_kind("rom", "rom_path"));
+  EXPECT_EQ(ConfigPathKind::kShipped,
+            config_path_kind("system", "resources_path"));
+  EXPECT_EQ(ConfigPathKind::kOther,
+            config_path_kind("peripheral", "ide_master"));
+  EXPECT_EQ(ConfigPathKind::kNotAPath, config_path_kind("rom", "slot07"));
+  EXPECT_EQ(ConfigPathKind::kNotAPath, config_path_kind("system", "model"));
+  EXPECT_TRUE(config_key_is_path("peripheral", "m4_sd_path"));
+  EXPECT_FALSE(config_key_is_path("file", "fmt02"));
+}
+
+TEST(ConfigLocation, InsideTheBundleMovesToTheUserFolder) {
+  EXPECT_EQ(kUser + "/snap",
+            relocate("file", "snap_path", kResources + "/snap"));
+  EXPECT_EQ(kUser + "/snap/",
+            relocate("file", "snap_path", kResources + "/snap/"));
+  EXPECT_EQ(kUser + "/screenshots/old",
+            relocate("file", "sdump_dir", kResources + "/screenshots/old"));
+  // The bundle itself, or a folder elsewhere in it, keeps its name.
+  EXPECT_EQ(kUser, relocate("file", "dsk_path", kResources));
+  EXPECT_EQ(kUser + "/printer.dat",
+            relocate("file", "printer_file",
+                     "/Applications/konCePCja.app/Contents/MacOS/printer.dat"));
+}
+
+TEST(ConfigLocation, RelativePathsAreReadInContentsMacOS) {
+  // What 6.10.0's bundle config said, and the profile copy made from it.
+  EXPECT_EQ(kUser + "/snap",
+            relocate("file", "snap_path", "../Resources/snap"));
+  EXPECT_EQ(kUser + "/screenshots",
+            relocate("file", "sdump_dir", "../Resources/screenshots"));
+  EXPECT_EQ(kUser + "/tape/",
+            relocate("file", "tape_path", "../Resources/tape/"));
+  EXPECT_EQ(kUser + "/printer.dat",
+            relocate("file", "printer_file", "./printer.dat"));
+  // Up and out of the .app is outside it.
+  EXPECT_EQ("../../../snaps", relocate("file", "snap_path", "../../../snaps"));
+}
+
+TEST(ConfigLocation, OutsideTheBundleIsLeftAlone) {
+  EXPECT_EQ("/Users/a/cpc/snaps",
+            relocate("file", "snap_path", "/Users/a/cpc/snaps"));
+  EXPECT_EQ(kUser + "/snap", relocate("file", "snap_path", kUser + "/snap"));
+  // A sibling whose name starts like the bundle's is not inside it.
+  EXPECT_EQ("/Applications/konCePCja.app2/snap",
+            relocate("file", "snap_path", "/Applications/konCePCja.app2/snap"));
+  EXPECT_EQ("", relocate("file", "snap_path", ""));
+}
+
+TEST(ConfigLocation, ShippedAndOtherKeysStayInTheBundle) {
+  EXPECT_EQ("../Resources/rom",
+            relocate("rom", "rom_path", "../Resources/rom"));
+  EXPECT_EQ("../Resources/resources",
+            relocate("system", "resources_path", "../Resources/resources"));
+  EXPECT_EQ("../Resources/hd.img",
+            relocate("peripheral", "ide_master", "../Resources/hd.img"));
+}
+
+TEST(ConfigLocation, NoBundleOrNoUserFolderLeavesTheValue) {
+  EXPECT_EQ("../Resources/snap",
+            config_relocate_out_of_bundle("file", "snap_path",
+                                          "../Resources/snap", "", kUser));
+  EXPECT_EQ("../Resources/snap",
+            config_relocate_out_of_bundle("file", "snap_path",
+                                          "../Resources/snap", kResources, ""));
+}
+
+TEST(ConfigLocation, TildeIsTheHomeDirectory) {
+  EXPECT_EQ("/Users/a", config_expand_home("~", "/Users/a"));
+  EXPECT_EQ("/Users/a/Library/x",
+            config_expand_home("~/Library/x", "/Users/a"));
+  EXPECT_EQ("~bob/x", config_expand_home("~bob/x", "/Users/a"));
+  EXPECT_EQ("~/x", config_expand_home("~/x", ""));
+  EXPECT_EQ("a/~/x", config_expand_home("a/~/x", "/Users/a"));
+  EXPECT_EQ(kUser, macos_user_data_dir("/Users/a"));
+  EXPECT_EQ("", macos_user_data_dir(nullptr));
+  EXPECT_EQ("", macos_user_data_dir(""));
+}
+
+// The bundle config as `make macos_bundle` stamps it: every user-data key
+// lands outside the bundle once "~" is expanded, every shipped key stays in.
+TEST(ConfigLocation, TheBundleTemplateKeepsUserDataOutOfTheBundle) {
+  std::ifstream f(source_dir() + "/koncepcja.cfg.tmpl");
+  ASSERT_TRUE(f) << "could not read koncepcja.cfg.tmpl";
+  std::string section, line;
+  int user_keys = 0;
+  while (std::getline(f, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    if (line[0] == '[') {
+      section = line.substr(1, line.find(']') - 1);
+      continue;
+    }
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string key = line.substr(0, eq);
+    std::string value = line.substr(eq + 1);
+    const ConfigPathKind kind = config_path_kind(section, key);
+    if (kind == ConfigPathKind::kUserData) {
+      ++user_keys;
+      EXPECT_EQ(std::string::npos, value.find("__SHARE_PATH__"))
+          << section << "." << key << " is stamped as shipped content";
+    }
+    if (kind == ConfigPathKind::kShipped) {
+      EXPECT_EQ(0u, value.find("__SHARE_PATH__")) << section << "." << key;
+    }
+    // The macOS bundle's stamping (makefile, macos_bundle).
+    for (const auto& [from, to] :
+         {std::pair<std::string, std::string>{"__SHARE_PATH__", "../Resources"},
+          {"__USER_PATH__",
+           "~/Library/Application Support/konCePCja/konCePCja"}}) {
+      if (const size_t at = value.find(from); at != std::string::npos) {
+        value.replace(at, from.size(), to);
+      }
+    }
+    if (kind == ConfigPathKind::kUserData) {
+      const std::string expanded = config_expand_home(value, "/Users/a");
+      // printer_file stays "./printer.dat" (the working directory elsewhere)
+      // and is moved when the config is read; the folders are stamped out.
+      if (key != "printer_file") {
+        EXPECT_EQ(expanded, relocate(section, key, expanded))
+            << section << "." << key << " lands inside the bundle: " << value;
+      }
+      EXPECT_NE(std::string::npos,
+                relocate(section, key, expanded).find("/Users/a/"))
+          << section << "." << key << ": " << expanded;
+    }
+  }
+  EXPECT_EQ(6, user_keys);
+}
+
+TEST(ConfigLocation, MigrationNeverTouchesShippedFiles) {
+  std::ifstream f(source_dir() + "/tools/runtime_files.txt");
+  ASSERT_TRUE(f) << "could not read tools/runtime_files.txt";
+  std::vector<std::string> shipped;
+  for (std::string line; std::getline(f, line);) {
+    if (line.empty() || line[0] == '#') continue;
+    if (line.rfind("macos: ", 0) == 0) line = line.substr(7);
+    shipped.push_back(kResources + "/" + line);
+  }
+  ASSERT_FALSE(shipped.empty());
+  for (const auto& [from, to] : bundle_user_file_moves(
+           kResources, kUser, "/Users/a/.config/koncepcja")) {
+    for (const std::string& s : shipped) {
+      EXPECT_NE(0u, s.rfind(from + "/", 0)) << from << " holds " << s;
+      EXPECT_NE(s, from);
+    }
+  }
+}
+
+TEST(ConfigLocation, MigrationListsTheOldFolders) {
+  const auto moves = bundle_user_file_moves(kResources, kUser, "/p");
+  const auto has = [&](const std::string& from, const std::string& to) {
+    for (const auto& m : moves) {
+      if (m.first == from && m.second == to) return true;
+    }
+    return false;
+  };
+  EXPECT_TRUE(has(kResources + "/snap", kUser + "/snap"));
+  EXPECT_TRUE(has(kResources + "/screenshots", kUser + "/screenshots"));
+  EXPECT_TRUE(has("/Applications/konCePCja.app/Contents/MacOS/printer.dat",
+                  kUser + "/printer.dat"));
+  EXPECT_TRUE(has(kResources + "/imgui.ini", "/p/imgui.ini"));
+  EXPECT_TRUE(has(kResources + "/layouts", "/p/layouts"));
+  EXPECT_TRUE(bundle_user_file_moves("", kUser, "/p").empty());
+  EXPECT_EQ(2u, bundle_user_file_moves(kResources, "", "/p").size());
+}
+
+// ── move_user_files() on a real tree ──────────────────────────────────────
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct TempTree {
+  fs::path root;
+  TempTree() {
+    root =
+        fs::temp_directory_path() /
+        ("koncpc-move-" +
+         std::to_string(::testing::UnitTest::GetInstance()->random_seed()) +
+         "-" + ::testing::UnitTest::GetInstance()->current_test_info()->name());
+    fs::remove_all(root);
+    fs::create_directories(root);
+  }
+  ~TempTree() {
+    std::error_code ec;
+    fs::permissions(root / "ro", fs::perms::owner_all, fs::perm_options::add,
+                    ec);
+    fs::remove_all(root, ec);
+  }
+  void write(const fs::path& p, const std::string& text) const {
+    fs::create_directories((root / p).parent_path());
+    std::ofstream(root / p, std::ios::binary) << text;
+  }
+  std::string read(const fs::path& p) const {
+    std::ifstream f(root / p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  }
+};
+
+}  // namespace
+
+TEST(MoveUserFiles, MovesAFolderTreeAndRemovesTheSource) {
+  TempTree t;
+  t.write("app/snap/a.sna", "A");
+  t.write("app/snap/states/state1.sna", "S1");
+  UserFileMoves r;
+  move_user_files(t.root / "app/snap", t.root / "user/snap", r);
+  EXPECT_EQ("A", t.read("user/snap/a.sna"));
+  EXPECT_EQ("S1", t.read("user/snap/states/state1.sna"));
+  EXPECT_FALSE(fs::exists(t.root / "app/snap"));
+  EXPECT_EQ(2u, r.moved.size());
+  EXPECT_TRUE(r.kept.empty());
+  EXPECT_TRUE(r.failed.empty());
+}
+
+TEST(MoveUserFiles, NeverReplacesAFileAtTheDestination) {
+  TempTree t;
+  t.write("app/screenshots/s.png", "old");
+  t.write("app/screenshots/t.png", "T");
+  t.write("user/screenshots/s.png", "new");
+  t.write("app/imgui.ini", "bundle");
+  t.write("profile/imgui.ini", "profile");
+  UserFileMoves r;
+  move_user_files(t.root / "app/screenshots", t.root / "user/screenshots", r);
+  move_user_files(t.root / "app/imgui.ini", t.root / "profile/imgui.ini", r);
+  EXPECT_EQ("new", t.read("user/screenshots/s.png"));
+  EXPECT_EQ("T", t.read("user/screenshots/t.png"));
+  EXPECT_EQ("old", t.read("app/screenshots/s.png"));  // left where it was
+  EXPECT_EQ("profile", t.read("profile/imgui.ini"));
+  EXPECT_EQ("bundle", t.read("app/imgui.ini"));
+  EXPECT_EQ(2u, r.kept.size());
+  EXPECT_EQ(1u, r.moved.size());
+}
+
+TEST(MoveUserFiles, RunningAgainIsANoOp) {
+  TempTree t;
+  t.write("app/MacOS/printer.dat", "P");
+  t.write("app/layouts/one.ini", "L");
+  for (int run = 0; run < 2; ++run) {
+    UserFileMoves r;
+    move_user_files(t.root / "app/MacOS/printer.dat",
+                    t.root / "user/printer.dat", r);
+    move_user_files(t.root / "app/layouts", t.root / "profile/layouts", r);
+    EXPECT_EQ(run == 0 ? 2u : 0u, r.moved.size()) << "run " << run;
+    EXPECT_TRUE(r.kept.empty());
+    EXPECT_TRUE(r.failed.empty());
+  }
+  EXPECT_EQ("P", t.read("user/printer.dat"));
+  EXPECT_EQ("L", t.read("profile/layouts/one.ini"));
+  UserFileMoves r;
+  move_user_files(t.root / "missing", t.root / "user/missing", r);
+  EXPECT_TRUE(r.moved.empty() && r.kept.empty() && r.failed.empty());
+  EXPECT_FALSE(fs::exists(t.root / "user/missing"));
+}
+
+#ifndef _WIN32
+TEST(MoveUserFiles, AnUnwritableDestinationIsReportedAndKeepsTheSource) {
+  if (geteuid() == 0) GTEST_SKIP() << "root writes anywhere";
+  TempTree t;
+  t.write("app/snap/a.sna", "A");
+  fs::create_directories(t.root / "ro");
+  fs::permissions(t.root / "ro", fs::perms::owner_read | fs::perms::owner_exec);
+  UserFileMoves r;
+  move_user_files(t.root / "app/snap", t.root / "ro/snap", r);
+  EXPECT_EQ(1u, r.failed.size());
+  EXPECT_EQ("A", t.read("app/snap/a.sna"));
+}
+
+TEST(WritableDir, FallsBackWhenTheFolderCannotBeWritten) {
+  if (geteuid() == 0) GTEST_SKIP() << "root writes anywhere";
+  TempTree t;
+  fs::create_directories(t.root / "ro");
+  fs::permissions(t.root / "ro", fs::perms::owner_read | fs::perms::owner_exec);
+  const std::string pref = (t.root / "pref").string();
+  EXPECT_EQ(pref, writable_dir_or((t.root / "ro").string(), pref));
+  EXPECT_EQ(pref, writable_dir_or((t.root / "ro/sub").string(), pref));
+  EXPECT_EQ(pref, writable_dir_or("", pref));
+  EXPECT_EQ(".", writable_dir_or((t.root / "ro").string(), ""));
+  // A missing folder that can be made is made and used.
+  const std::string fresh = (t.root / "user/screenshots").string();
+  EXPECT_EQ(fresh, writable_dir_or(fresh, pref));
+  EXPECT_TRUE(fs::is_directory(fresh));
+  EXPECT_FALSE(fs::exists(fs::path(fresh) / ".koncepcja-write-probe"));
+}
+#endif

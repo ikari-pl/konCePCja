@@ -37,6 +37,7 @@ bool g_speedtest_open = false;
 #include "amdrum.h"
 #include "amx_mouse.h"
 #include "command_palette.h"
+#include "config_location.h"
 #include "connect_mode.h"
 #include "crtc_types.h"
 #include "devtools_ui.h"
@@ -3345,8 +3346,9 @@ void imgui_render_statusbar() {
 // CPC.snap_path may or may not end in a separator, so normalise it.
 namespace {
 std::string state_slots_dir() {
-  std::string base = CPC.snap_path;
-  if (base.empty()) base = ".";
+  // Under the pref path when the snapshot folder cannot be written (an
+  // installed app's own folder, a read-only volume).
+  std::string base = writable_dir_or(CPC.snap_path, koncpc_pref_dir());
   if (base.back() != '/' && base.back() != '\\') base += '/';
   std::string dir = base + "states/";
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
@@ -3582,11 +3584,7 @@ void imgui_render_menu() {
     }
     ImGui::SameLine();
     if (ImGui::Button("Screenshot", ImVec2(half, 0))) {
-      std::string dir = CPC.sdump_dir;
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
-      std::error_code ec;
-      if (dir.empty() || !std::filesystem::is_directory(dir, ec)) dir = ".";
+      std::string const dir = writable_dir_or(CPC.sdump_dir, koncpc_pref_dir());
       std::string const shot = (std::filesystem::path(dir) /
                                 ("screenshot_" + getDateString() + ".png"))
                                    .string();
