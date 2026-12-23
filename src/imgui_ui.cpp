@@ -69,6 +69,8 @@ bool g_speedtest_open = false;
 #include "symbiface.h"
 #include "symfile.h"
 #include "tape_line_in.h"
+#include "update_ui.h"
+#include "updater.h"
 #include "video_host.h"
 #include "vjoystick_map.h"
 #include "workspace_layout.h"
@@ -454,6 +456,7 @@ void imgui_init_ui() {
     merge_cfg.MergeMode = true;
     merge_cfg.PixelSnapH = true;
     static const ImWchar symbol_ranges[] = {
+        0x2014, 0x2014,  // — (the update notice)
         0x23CF, 0x23CF,  // ⏏
         0x25A0, 0x25A0,  // ■
         0x25B6, 0x25B6,  // ▶
@@ -616,6 +619,7 @@ void imgui_init_ui() {
       []() {
         imgui_state.show_plotter_preview = !imgui_state.show_plotter_preview;
       });
+  imgui_register_update_command(g_command_palette);
 }
 
 // ─────────────────────────────────────────────────
@@ -2187,6 +2191,170 @@ void render_layout_dropdown() {
 }
 }  // namespace
 
+// ─────────────────────────────────────────────────
+// Updates: topbar notice, consent prompt, Settings group, palette entry
+// ─────────────────────────────────────────────────
+
+namespace {
+// The em dash between the sentence and its links, when the font has one
+// (the default font stops at U+00FF; Windows merges a symbol font).
+const char* update_notice_dash() {
+  ImFont* f = ImGui::GetFont();
+  return (f != nullptr && f->IsGlyphInFont(0x2014)) ? " \xe2\x80\x94 " : " - ";
+}
+
+const char* const kUpdateLinkSep = " \xc2\xb7 ";  // U+00B7, in every font
+
+// The ✕: a frame-high square with two drawn strokes, so it shows whatever
+// the font holds.
+bool update_dismiss_button() {
+  float const h = ImGui::GetFrameHeight();
+  bool const clicked = ImGui::InvisibleButton("##dismiss", ImVec2(h, h));
+  bool const hovered = ImGui::IsItemHovered();
+  ImVec2 const mn = ImGui::GetItemRectMin();
+  ImVec2 const mx = ImGui::GetItemRectMax();
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  if (hovered) {
+    dl->AddRectFilled(mn, mx, ImGui::GetColorU32(ImGuiCol_ButtonHovered),
+                      ImGui::GetStyle().FrameRounding);
+    ImGui::SetTooltip("Hide until the next launch");
+  }
+  float const in = h * 0.32f;
+  ImU32 const col = ImGui::GetColorU32(ImGuiCol_Text);
+  dl->AddLine(ImVec2(mn.x + in, mn.y + in), ImVec2(mx.x - in, mx.y - in), col,
+              1.5f);
+  dl->AddLine(ImVec2(mx.x - in, mn.y + in), ImVec2(mn.x + in, mx.y - in), col,
+              1.5f);
+  return clicked;
+}
+
+bool update_is_link(const std::string& part) { return part != kUpdateDismiss; }
+
+// The width `parts` take on the line, as imgui_render_update_notice draws
+// them.
+float update_notice_width(const std::vector<std::string>& parts,
+                          const char* dash) {
+  if (parts.empty()) return 0.0f;
+  float w =
+      ImGui::CalcTextSize(parts[0].c_str()).x + ImGui::CalcTextSize(dash).x;
+  float const sep = ImGui::CalcTextSize(kUpdateLinkSep).x;
+  bool first_link = true;
+  for (size_t i = 1; i < parts.size(); i++) {
+    if (!update_is_link(parts[i])) continue;
+    if (!first_link) w += sep;
+    w += ImGui::CalcTextSize(parts[i].c_str()).x;
+    first_link = false;
+  }
+  return w + ImGui::GetStyle().ItemSpacing.x + ImGui::GetFrameHeight();
+}
+
+void update_open(const std::string& link, const std::string& version) {
+  std::string const url = update_open_target(link, version);
+  if (!SDL_OpenURL(url.c_str())) {
+    LOG_ERROR("Could not open " << url << ": " << SDL_GetError());
+  }
+}
+}  // namespace
+
+void imgui_render_update_notice(const UpdaterView& v, float max_width) {
+  std::vector<std::string> parts = update_notice_parts(v, kUpdateDebBuild);
+  if (parts.empty()) return;
+  const char* const dash = update_notice_dash();
+  if (max_width > 0.0f && update_notice_width(parts, dash) > max_width) {
+    // A narrow window: keep the sentence, Download and the ✕.
+    parts.erase(std::remove_if(parts.begin() + 1, parts.end(),
+                               [](const std::string& p) {
+                                 return p == kUpdateWhatsNew ||
+                                        p == kUpdateSkip;
+                               }),
+                parts.end());
+    if (update_notice_width(parts, dash) > max_width) {
+      parts[0] = v.offered_version;
+    }
+    if (update_notice_width(parts, dash) > max_width) return;
+  }
+
+  ImGui::PushID("update-notice");
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(parts[0].c_str());
+  ImGui::SameLine(0.0f, 0.0f);
+  ImGui::TextUnformatted(dash);
+  bool first_link = true;
+  for (size_t i = 1; i < parts.size(); i++) {
+    const std::string& part = parts[i];
+    if (!update_is_link(part)) continue;
+    if (!first_link) {
+      ImGui::SameLine(0.0f, 0.0f);
+      ImGui::TextUnformatted(kUpdateLinkSep);
+    }
+    first_link = false;
+    ImGui::SameLine(0.0f, 0.0f);
+    if (!ImGui::TextLink(part.c_str())) continue;
+    if (part == kUpdateWhatsNew) {
+      update_open(v.notes_link, v.offered_version);
+    } else if (part == kUpdateSkip) {
+      updater_skip_offer();
+    } else {  // Download, or Download the .deb
+      update_open(v.link, v.offered_version);
+    }
+  }
+  ImGui::SameLine();
+  if (update_dismiss_button()) updater_dismiss_offer();
+  ImGui::PopID();
+}
+
+void imgui_render_update_consent(const UpdaterView& v, float max_width) {
+  if (!v.ask_consent) return;
+  ImGuiStyle const& st = ImGui::GetStyle();
+  float const w = ImGui::CalcTextSize(kUpdateConsentQuestion).x +
+                  ImGui::CalcTextSize("Yes").x + ImGui::CalcTextSize("No").x +
+                  (4.0f * st.FramePadding.x) + (2.0f * st.ItemSpacing.x);
+  if (max_width > 0.0f && w > max_width) return;
+  ImGui::PushID("update-consent");
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(kUpdateConsentQuestion);
+  ImGui::SameLine();
+  if (ImGui::Button("Yes")) updater_set_automatic(true);
+  ImGui::SameLine();
+  if (ImGui::Button("No")) updater_set_automatic(false);
+  ImGui::PopID();
+}
+
+void imgui_render_update_settings(const UpdaterView& v) {
+  ImGui::PushID("updates");
+  ImGui::SeparatorText("Updates");
+  bool const available = update_controls_available(v);
+  ImGui::BeginDisabled(!available);
+  // NOLINTNEXTLINE(misc-const-correctness): Checkbox writes it
+  bool automatic = v.consent == update::Consent::Yes;
+  if (ImGui::Checkbox("Automatically check for updates", &automatic)) {
+    updater_set_automatic(automatic);
+  }
+  ImGui::BeginDisabled(v.state == UpdateStatus::State::Checking);
+  if (ImGui::Button("Check now")) updater_check_now();
+  ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  if (!available) {
+    ImGui::TextDisabled("%s", kUpdateNotAvailable);
+  } else {
+    std::string const status =
+        update_status_text(v, update_local_time(v.last_check));
+    ImGui::PushStyleColor(ImGuiCol_Text,
+                          ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", status.c_str());
+    ImGui::PopStyleColor();
+  }
+  ImGui::PopID();
+}
+
+void imgui_register_update_command(CommandPalette& palette) {
+  palette.register_command(
+      "Check for updates now", "Look for a newer konCePCja release", "",
+      [] { updater_check_now(); },
+      [] { return update_controls_available(updater_view()); },
+      kUpdateNotAvailable);
+}
+
 namespace {
 void imgui_render_topbar() {
   // Hand-tuned pixel sizes; ui_dpi_px() scales them with the display.
@@ -2308,7 +2476,23 @@ void imgui_render_topbar() {
       // narrow window the cluster would otherwise draw over Pause.
       float const cluster_x = ImGui::GetWindowWidth() - right_w - layout_w -
                               gap - shot_w - gap - full_w - 12.0f;
-      ImGui::SameLine(std::max(cluster_x, ImGui::GetCursorPosX() + gap));
+      // The update notice or consent prompt goes between Pause and the
+      // cluster, in this row: the bar keeps its height, so the CPC picture
+      // is never resized when one appears. Sparkle shows them on macOS.
+      ImGui::SameLine();
+      if (kUpdateNoticeInApp) {
+        float const room = cluster_x - ImGui::GetCursorPosX() - gap;
+        if (room > 0.0f) {
+          UpdaterView const uv = updater_view();
+          if (uv.ask_consent) {
+            imgui_render_update_consent(uv, room);
+          } else {
+            imgui_render_update_notice(uv, room);
+          }
+          ImGui::SameLine();
+        }
+      }
+      ImGui::SameLine(std::max(cluster_x, ImGui::GetCursorPosX()));
 
       // Two frequent one-click actions with no fast path before (beads-flt):
       // the same deferred toggle the View menu posts, and the same screenshot.
@@ -3852,6 +4036,8 @@ void imgui_render_options() {
             "M4 Board — Virtual WiFi/SD expansion.\nSee the M4 Board tab for "
             "full settings.");
       }
+
+      imgui_render_update_settings(updater_view());
 
       ImGui::EndTabItem();
     }

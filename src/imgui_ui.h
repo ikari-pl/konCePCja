@@ -107,3 +107,22 @@ void imgui_render_plotter_preview();
 // keyboard shortcut reach the same guard as the menu item without the SDL
 // layer reaching into ImGui state.
 void imgui_request_reset_confirmation();
+
+// ── Updates (design §5.3, §5.4); what they show is in update_ui.h ──
+struct UpdaterView;
+class CommandPalette;
+// The topbar's update notice for `v`: "konCePCja X is available — What's
+// new · Download · Skip this version · ✕", drawn on the current line. Draws
+// nothing without an undismissed offer. With `max_width` > 0 it drops
+// "What's new" and "Skip this version", then the sentence, to fit, and draws
+// nothing when even the version, Download and ✕ do not fit. The topbar
+// calls it with updater_view(); not on macOS, where Sparkle shows offers.
+void imgui_render_update_notice(const UpdaterView& v, float max_width = 0.0f);
+// "Check for new versions automatically? Yes / No" on the current line,
+// while `v.ask_consent`; nothing when it does not fit in `max_width` (> 0).
+void imgui_render_update_consent(const UpdaterView& v, float max_width = 0.0f);
+// The Settings "Updates" group (General tab).
+void imgui_render_update_settings(const UpdaterView& v);
+// Adds "Check for updates now" to `palette`, greyed out while
+// update_controls_available(updater_view()) is false.
+void imgui_register_update_command(CommandPalette& palette);

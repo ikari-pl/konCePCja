@@ -282,6 +282,11 @@ COMMON_CFLAGS += -DKONCPC_MODERN_UI -DKONCPC_SDL
 ifeq ($(KONCPC_RELEASE_BUILD),1)
 COMMON_CFLAGS += -DKONCPC_UPDATER
 endif
+# debian/rules sets KONCPC_PACKAGED_DEB=1: the package manager owns that
+# install, so the update notice offers "Download the .deb" (update_ui.h).
+ifeq ($(KONCPC_PACKAGED_DEB),1)
+COMMON_CFLAGS += -DKONCPC_PACKAGED_DEB
+endif
 IMGUI_SOURCES:=vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp vendor/imgui/backends/imgui_impl_sdl3.cpp vendor/imgui/backends/imgui_impl_sdlrenderer3.cpp vendor/imgui/backends/imgui_impl_sdlgpu3.cpp
 SOURCES += $(VENDOR_TEXTEDITOR_SOURCES)
 # Their objects are built by a dedicated relaxed-warnings rule (like ImGui), so
