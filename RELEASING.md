@@ -85,9 +85,9 @@ refuses a signature that does not verify.
 Repository settings the pipeline needs, once:
 
 - secret `SPARKLE_ED_PRIVATE_KEY`: the EdDSA private key (from
-  `generate_keys -x`; a copy is kept outside the repository, losing it means
+  `generate_keys --account koncepcja -x`; a copy is kept outside the repository, losing it means
   no Mac can update again);
-- variable `SPARKLE_PUBLIC_KEY`: its public key (`generate_keys -p`);
+- variable `SPARKLE_PUBLIC_KEY`: its public key (`generate_keys --account koncepcja -p`);
 - Pages: source "GitHub Actions", custom domain `koncepcja.link`, HTTPS
   enforced (`manual/web/CNAME` names the same domain).
 
