@@ -393,8 +393,7 @@ TEST(LaunchPaths, EmptyAbsoluteAndQuotedPaths) {
   EXPECT_EQ("\"" + absolute + "\"",
             koncpc_launch_path("\"" + absolute + "\"", base));
   EXPECT_EQ("\"\"", koncpc_launch_path("\"\"", base));
-  EXPECT_EQ((base / ".." / "x.cdt").string(),
-            koncpc_launch_path("../x.cdt", base));
+  EXPECT_EQ((base / "../x.cdt").string(), koncpc_launch_path("../x.cdt", base));
 
   std::vector<std::string> slots;
   CapriceArgs args;  // no -i, no -s: they stay empty
