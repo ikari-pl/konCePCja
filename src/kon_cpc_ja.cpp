@@ -3457,7 +3457,7 @@ std::string getConfigurationFilename(bool forWrite) {
 // translation units/tests; internal linkage would break the link
 const std::string& koncpc_config_file() { return g_config_file; }
 std::string koncpc_config_write_path(const std::string& path) {
-  const std::string target =
+  std::string target =
       config_save_path(path, bundle_resources_dir(), profile_config_path());
   if (target == path) return path;
   namespace fs = std::filesystem;
@@ -3484,7 +3484,7 @@ std::string koncpc_config_write_path(const std::string& path) {
 
 std::string koncpc_config_sidecar_file() {
   const std::string cfg = getConfigurationFilename();
-  const std::string target =
+  std::string target =
       config_save_path(cfg, bundle_resources_dir(), profile_config_path());
   if (target != cfg) {
     std::error_code ec;
