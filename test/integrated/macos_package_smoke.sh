@@ -88,6 +88,31 @@ app="$work/konCePCja.app"
 codesign --verify --deep --strict "$app"
 "$here/../../tools/macos_bundle_libs.sh" --check "$app" koncepcja
 
+# Info.plist as Sparkle and Launch Services read it.
+plist="$app/Contents/Info.plist"
+plist_get() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist" 2>/dev/null; }
+bundle_version=$(plist_get CFBundleVersion || true)
+[[ "$bundle_version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || {
+  echo "!! CFBundleVersion is '$bundle_version', not a number" >&2
+  exit 1
+}
+[ -n "$(plist_get LSMinimumSystemVersion || true)" ] || {
+  echo "!! Info.plist has no LSMinimumSystemVersion" >&2
+  exit 1
+}
+# A bundle with Sparkle (a release build) must be able to update itself:
+# the framework signed as part of the app, and the feed and its key set.
+if [ -d "$app/Contents/Frameworks/Sparkle.framework" ]; then
+  codesign --verify --strict "$app/Contents/Frameworks/Sparkle.framework"
+  for key in SUFeedURL SUPublicEDKey; do
+    [ -n "$(plist_get "$key" || true)" ] || {
+      echo "!! the bundle has Sparkle but Info.plist has no $key" >&2
+      exit 1
+    }
+  done
+  echo "Sparkle: framework signed, feed $(plist_get SUFeedURL)"
+fi
+
 if [ "${KONCPC_SMOKE_HIDE_HOMEBREW:-0}" = 1 ]; then
   brew_dir=$(brew --prefix)
   # Only the Apple-silicon prefix holds nothing but Homebrew. /usr/local on

@@ -5,6 +5,9 @@
 //  - updater_generic.cpp (a release build that is not macOS) runs an
 //    UpdateChecker (update_check.h) and copies what it finds into
 //    CPC.updates on the main thread;
+//  - updater_sparkle.mm (a release build on macOS with vendor/Sparkle,
+//    KONCPC_HAVE_SPARKLE) drives Sparkle 2, which shows the offer and the
+//    consent prompt itself (ask_consent is always false there);
 //  - updater_off.cpp (every other build) makes each call a no-op, and
 //    updater_enabled() false.
 // Each back end guards its whole body with its condition, since the build

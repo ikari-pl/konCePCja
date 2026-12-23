@@ -1,5 +1,6 @@
 // The updater back end of a build without one: a debug or development
-// build, the UI-free build, and macOS until the Sparkle back end exists.
+// build, the UI-free build, and a macOS build without vendor/Sparkle (a
+// macOS release build refuses to build without it; see the Makefile).
 // Every call is a no-op; updater_view() reports updates off, with the
 // stored consent so `update status` still shows it.
 //

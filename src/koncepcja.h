@@ -1171,6 +1171,12 @@ void koncpc_handle_controller_event(const SDL_Event& event);
 // Main thread only: the user answered a quit dialog of the UI's own with
 // "Quit anyway", so the unsaved disc and IDE writes are dropped.
 void cleanExitQuitAnyway(int returnCode);
+// Main thread only: an update asks to quit and relaunch (Sparkle on macOS).
+// Asks the gesture's question first, as cleanExit() would, and returns
+// whether the quit may go ahead. On true, the quit that the updater sends
+// next (within a couple of minutes) is taken as answered, so it does not ask
+// a second time; on false nothing changes.
+bool koncpc_confirm_update_quit();
 
 extern bool g_headless;
 

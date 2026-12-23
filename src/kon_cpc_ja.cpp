@@ -268,6 +268,13 @@ void on_terminate_signal(int sig) {
 // KONCPC_NO_DIALOGS=1: never raise a native modal (test harnesses set it).
 namespace {
 bool g_no_dialogs = false;
+// The user's answer to an update's quit (koncpc_confirm_update_quit()).
+// Main thread only.
+struct UpdateQuitAnswer {
+  bool asked;  // the dialog was shown and answered "Quit anyway"
+  std::chrono::steady_clock::time_point until;
+};
+std::optional<UpdateQuitAnswer> g_update_quit_answered;
 }  // namespace
 // Captured at the top of koncpc_main() so cleanExit() can tell whether it's
 // running on the main (render) thread vs. an auxiliary thread (IPC / HTTP /
@@ -4827,6 +4834,11 @@ void cleanExit(int returnCode, bool askIfUnsaved) {
   }
 
   // Main thread (or early-init pre-capture): safe to prompt and tear down.
+  // An update's quit the user has already answered is not asked again.
+  if (g_update_quit_answered &&
+      std::chrono::steady_clock::now() < g_update_quit_answered->until) {
+    quitNow(returnCode, g_update_quit_answered->asked);
+  }
   const bool asked = koncpc_quit_should_prompt(g_headless, askIfUnsaved,
                                                quitLosesWrites(), g_no_dialogs);
   if (asked && !userConfirmsQuitWithoutSaving()) {
@@ -4836,6 +4848,19 @@ void cleanExit(int returnCode, bool askIfUnsaved) {
 }
 
 void cleanExitQuitAnyway(int returnCode) { quitNow(returnCode, true); }
+
+bool koncpc_confirm_update_quit() {
+  // The question a gesture's quit asks (cleanExit(0) on the main thread).
+  const bool asked = koncpc_quit_should_prompt(g_headless, true,
+                                               quitLosesWrites(), g_no_dialogs);
+  if (asked && !userConfirmsQuitWithoutSaving()) return false;
+  // The updater quits the app a moment later; if it never does (the install
+  // failed), a later quit asks again.
+  constexpr auto kAnswerHolds = std::chrono::minutes(2);
+  g_update_quit_answered =
+      UpdateQuitAnswer{asked, std::chrono::steady_clock::now() + kAnswerHolds};
+  return true;
+}
 
 namespace {
 [[noreturn]] void quitNow(int returnCode, bool user_was_asked) {

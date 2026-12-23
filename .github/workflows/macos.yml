@@ -99,9 +99,10 @@ jobs:
       - name: Sign the app bundle with Developer ID
         if: github.event_name == 'release'
         run: |
-          codesign --force --deep --options runtime \
-            -s "Developer ID Application" \
-            release/koncepcja-macos-bundle/konCePCja.app
+          # Inside out, without --deep: a bundle with Sparkle must keep
+          # Downloader.xpc's entitlements (tools/macos_sign_bundle.sh).
+          tools/macos_sign_bundle.sh release/koncepcja-macos-bundle/konCePCja.app \
+            "Developer ID Application"
 
       - name: Create DMG with signed app
         if: github.event_name == 'release'

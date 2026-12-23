@@ -281,6 +281,22 @@ COMMON_CFLAGS += -DKONCPC_MODERN_UI -DKONCPC_SDL
 # UI-free build never has it. Mirror in CMakeLists.txt (KONCPC_RELEASE_BUILD).
 ifeq ($(KONCPC_RELEASE_BUILD),1)
 COMMON_CFLAGS += -DKONCPC_UPDATER
+# On macOS the updater is Sparkle 2 (src/updater_sparkle.mm), fetched into
+# vendor/Sparkle by scripts/fetch-sparkle.sh. A release Mac build without it
+# would ship with no updater, so it stops here instead.
+ifeq ($(ARCH),macos)
+SPARKLE_DIR := vendor/Sparkle
+ifeq ($(wildcard $(SPARKLE_DIR)/Sparkle.framework),)
+$(error A macOS release build needs Sparkle: run scripts/fetch-sparkle.sh)
+endif
+HAVE_SPARKLE := 1
+COMMON_CFLAGS += -DKONCPC_HAVE_SPARKLE -F $(SPARKLE_DIR)
+# In the bundle the framework sits in Contents/Frameworks; a binary run from
+# the checkout finds it in vendor/Sparkle.
+LDFLAGS += -F $(SPARKLE_DIR) -framework Sparkle \
+	-Wl,-rpath,@executable_path/../Frameworks \
+	-Wl,-rpath,@executable_path/$(SPARKLE_DIR)
+endif
 endif
 # debian/rules sets KONCPC_PACKAGED_DEB=1: the package manager owns that
 # install, so the update notice offers "Download the .deb" (update_ui.h).
@@ -861,6 +877,14 @@ macos_bundle: all
 	mkdir -p $(BUNDLE_DIR)/Contents/Resources
 	install $(TARGET) $(BUNDLE_DIR)/Contents/MacOS/$(TARGET)
 	install resources/Info.plist $(BUNDLE_DIR)/Contents/
+	# The version Sparkle compares against the feed's, and the oldest macOS
+	# the binary starts on (its LC_BUILD_VERSION minos; the feed's
+	# --min-macos says the same).
+	plutil -replace CFBundleShortVersionString -string "$(KONCPC_VERSION)" $(BUNDLE_DIR)/Contents/Info.plist
+	plutil -replace CFBundleVersion -string "$(KONCPC_VERSION)" $(BUNDLE_DIR)/Contents/Info.plist
+	minos=$$(vtool -show-build $(TARGET) | awk '$$1 == "minos" { print $$2; exit }'); \
+	  [ -n "$$minos" ] || { echo "no minos in $(TARGET)'s LC_BUILD_VERSION" >&2; exit 1; }; \
+	  plutil -replace LSMinimumSystemVersion -string "$$minos" $(BUNDLE_DIR)/Contents/Info.plist
 	install -m664 koncepcja.cfg.tmpl $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
 	gsed -i "s,__SHARE_PATH__,../Resources," $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
 	# The bundle's icon, where Info.plist's CFBundleIconFile looks for it.
@@ -874,8 +898,19 @@ macos_bundle: all
 	# load, and point all of them inside the bundle (beads-9ejk). SDL3 is named
 	# as @rpath/..., so say where it is.
 	tools/macos_bundle_libs.sh $(BUNDLE_DIR) $(TARGET) vendor/SDL/install/lib
-	# Sign the bundle if Developer ID cert is available, otherwise ad-hoc
-	$(call SIGN_MACOS,$(BUNDLE_DIR),--deep)
+ifeq ($(HAVE_SPARKLE),1)
+	# Sparkle, with the feed, its public key and a weekly backstop for its
+	# own timer (the day schedule in updater_sparkle.mm does the checking).
+	# SUEnableAutomaticChecks stays unset: Sparkle asks on the second launch.
+	[ -n "$(SPARKLE_PUBLIC_KEY)" ] || { echo "a release bundle needs SPARKLE_PUBLIC_KEY (the EdDSA public key)" >&2; exit 1; }
+	ditto $(SPARKLE_DIR)/Sparkle.framework $(BUNDLE_DIR)/Contents/Frameworks/Sparkle.framework
+	plutil -replace SUFeedURL -string "https://koncepcja.link/appcast.xml" $(BUNDLE_DIR)/Contents/Info.plist
+	plutil -replace SUPublicEDKey -string "$(SPARKLE_PUBLIC_KEY)" $(BUNDLE_DIR)/Contents/Info.plist
+	plutil -replace SUScheduledCheckInterval -integer 604800 $(BUNDLE_DIR)/Contents/Info.plist
+endif
+	# Sign inside out, without --deep (Developer ID if the keychain has one,
+	# otherwise ad-hoc).
+	tools/macos_sign_bundle.sh $(BUNDLE_DIR)
 	# After signing, so the check sees what ships.
 	tools/macos_bundle_libs.sh --check $(BUNDLE_DIR) $(TARGET)
 	codesign --verify --deep --strict $(BUNDLE_DIR)

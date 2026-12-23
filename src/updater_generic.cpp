@@ -9,7 +9,7 @@
 // taken before the checker's own lock, never the reverse.
 //
 // Compiled exactly when KONCPC_UPDATER is defined and the target is not
-// macOS (which gets updater_off.cpp until it has a Sparkle back end); the
+// macOS (which has updater_sparkle.mm, or updater_off.cpp without Sparkle); the
 // build globs every src/*.cpp, so the condition guards the whole file.
 
 #include "updater.h"

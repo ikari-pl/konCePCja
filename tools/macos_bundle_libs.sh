@@ -22,6 +22,8 @@
 #
 # Signing comes after this script: install_name_tool invalidates a signature.
 #
+# Sparkle.framework is skipped: the makefile embeds it whole (see is_sparkle).
+#
 # Written for the bash 3.2 that ships with macOS (no associative arrays).
 set -euo pipefail
 
@@ -71,6 +73,17 @@ is_system() {
   esac
 }
 
+# Sparkle.framework is not a loose library: the makefile copies it whole into
+# Contents/Frameworks, where "@rpath/Sparkle.framework/..." finds it (the
+# executable's rpath includes @executable_path/../Frameworks). Left alone
+# here; --check only makes sure it is there.
+is_sparkle() {
+  case "$1" in
+    @rpath/Sparkle.framework/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 mode=bundle
 if [ "${1:-}" = "--check" ]; then
   mode=check
@@ -95,6 +108,13 @@ if [ "$mode" = check ]; then
     fi
     while read -r dep; do
       is_system "$dep" && continue
+      if is_sparkle "$dep"; then
+        if [ ! -f "$fw/${dep#@rpath/}" ]; then
+          echo "macos_bundle_libs: $(basename "$file") loads $dep, which is not in the bundle" >&2
+          bad=1
+        fi
+        continue
+      fi
       case "$dep" in
         @executable_path/*) target="$(dirname "$exe")/${dep#@executable_path/}" ;;
         @loader_path/*) target="$here/${dep#@loader_path/}" ;;
@@ -154,6 +174,7 @@ bundle_deps() {
   read_deps "$file"
   while read -r dep; do
     is_system "$dep" && continue
+    is_sparkle "$dep" && continue
     name=$(basename "$dep")
     if ! bundled "$name"; then
       src=$(resolve "$dep" "$from")

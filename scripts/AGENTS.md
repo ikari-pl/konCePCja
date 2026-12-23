@@ -15,6 +15,7 @@ Small build, packaging and data helper scripts that a developer or a packaging j
 | `apply-sdl-patches.sh`, `update-sdl.sh` | Apply a patch file / move the SDL submodule to the newest `release-*` tag. See the warning below. |
 | `compile_shaders.sh` | Developer tool, not run by CI: compiles `src/shaders/` sources into SPIR-V / DXBC blobs under `src/shaders/blobs`. |
 | `blob_to_header.py` | Rewrites `src/shaders/{blit,crt}_{dxbc,spirv}_blobs.h` from the compiled blobs; run after `compile_shaders.sh`. Also run by `.github/workflows/shader-blobs.yml`. |
+| `fetch-sparkle.sh` | Downloads Sparkle 2.11.1 (pinned version and SHA-256), verifies it, and unpacks `Sparkle.framework` and `bin/` (`sign_update`, `generate_keys`, `generate_appcast`) into the git-ignored `vendor/Sparkle/`. A macOS release build (`KONCPC_RELEASE_BUILD=1`) stops with an error until it has run. |
 | `fetch-z80-sst.sh` | Downloads SingleStepTests Z80 JSON into `test/hw/sst/` (trimmed slice, default 100 cases per opcode). Needs `curl` and `jq`. |
 | `dsk_add_file.py` | `dsk_add_file.py <disk.dsk> <host_file> <CPM_NAME.EXT>`: adds a file to an Extended DSK in CPC Data format (sectors `$C1`-`$C9`, 1K blocks). |
 | `appimage/build-appimage.sh` | Builds `release/linux-packages/konCePCja-<version>-<arch>.AppImage`. Run through `make appimage`, which sets `VERSION`. |
