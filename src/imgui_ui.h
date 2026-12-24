@@ -123,6 +123,8 @@ void imgui_render_update_notice(const UpdaterView& v, float max_width = 0.0f);
 void imgui_render_update_consent(const UpdaterView& v, float max_width = 0.0f);
 // The Settings "Updates" group (General tab).
 void imgui_render_update_settings(const UpdaterView& v);
+// Adds every menu action to `palette`, each running what its menu item runs.
+void imgui_register_action_commands(CommandPalette& palette);
 // Adds "Check for updates now" to `palette`, greyed out while
 // update_controls_available(updater_view()) is false.
 void imgui_register_update_command(CommandPalette& palette);

@@ -436,6 +436,33 @@ void process_pending_dialog() {
 }
 }  // namespace
 
+namespace {
+// Reset, asking first when it would lose unsaved disk edits.
+void reset_from_ui() {
+  if (driveAltered()) {
+    imgui_request_reset_confirmation();
+  } else {
+    koncpc_menu_action(KONCPC_RESET);
+  }
+}
+}  // namespace
+
+void imgui_register_action_commands(CommandPalette& palette) {
+  for (const auto& ma : koncpc_menu_actions()) {
+    KONCPC_KEYS const action = ma.action;
+    if (ma.title[0] == '\0' || koncpc_action_is_scripting_only(action))
+      continue;
+    palette.register_command(ma.title, "", koncpc_action_shortcut(action),
+                             [action]() {
+                               if (action == KONCPC_RESET) {
+                                 reset_from_ui();
+                               } else {
+                                 koncpc_menu_action(action);
+                               }
+                             });
+  }
+}
+
 // ─────────────────────────────────────────────────
 // Theme setup
 // ─────────────────────────────────────────────────
@@ -542,18 +569,7 @@ void imgui_init_ui() {
 
   // Register command palette entries from menu actions
   g_command_palette.clear_commands();
-  for (const auto& ma : koncpc_menu_actions()) {
-    if (ma.title[0] == '\0') continue;  // skip empty entries
-    std::string const title = ma.title;
-    KONCPC_KEYS const action_key = ma.action;
-    std::string const shortcut = koncpc_action_shortcut(action_key);
-    g_command_palette.register_command(title, "", shortcut, [action_key]() {
-      applyKeypress(static_cast<CPCScancode>(action_key), keyboard_matrix,
-                    true);
-      applyKeypress(static_cast<CPCScancode>(action_key), keyboard_matrix,
-                    false);
-    });
-  }
+  imgui_register_action_commands(g_command_palette);
   // Extra commands
   g_command_palette.register_command("Pause / Resume", "Toggle emulation pause",
                                      "Pause", []() { dbg_run_pause_toggle(); });
@@ -1641,13 +1657,7 @@ void imgui_render_menubar() {
                           pinned ? " (pinned by env)" : "");
       ImGui::EndMenu();
     }
-    if (RenderMenuItem(KONCPC_RESET, true, /*defer=*/true)) {
-      if (driveAltered()) {
-        imgui_state.confirm_reset = true;
-      } else {
-        koncpc_menu_action(KONCPC_RESET);
-      }
-    }
+    if (RenderMenuItem(KONCPC_RESET, true, /*defer=*/true)) reset_from_ui();
     ImGui::EndMenu();
   }
 
