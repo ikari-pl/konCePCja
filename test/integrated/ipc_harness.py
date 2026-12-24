@@ -211,6 +211,7 @@ class EmulatorRunner:
         # a later probe (the telnet port) would otherwise find its line gone.
         self._stderr_lines: List[str] = []
         self._cfg_tmp = None  # throwaway config copy, removed on stop()
+        self.export_dir = None  # throwaway file.sdump_dir, removed on stop()
 
     def _pump_stderr(self) -> None:
         """Drain child stderr into _stderr_q for the process's whole life.
@@ -320,7 +321,11 @@ class EmulatorRunner:
             env['SDL_VIDEODRIVER'] = 'dummy'
             env['SDL_AUDIODRIVER'] = 'dummy'
 
-        cmd = [self.exe_path] + list(args)
+        # Exports, and discs whose own file cannot be written, go to
+        # file.sdump_dir: not into the folders of whoever runs the tests.
+        self.export_dir = tempfile.mkdtemp(prefix='koncpc-e2e-export-')
+        cmd = [self.exe_path, '-O', f'file.sdump_dir={self.export_dir}']
+        cmd += list(args)
         # KONCPC_E2E_HEADLESS=1 runs every test against the -H loop instead
         # of the GUI build (whose dummy-driver run still has a Z80 thread and
         # a render thread). Tests that need the threaded loop check
@@ -415,6 +420,9 @@ class EmulatorRunner:
             except OSError:
                 pass
             self._cfg_tmp = None
+        if self.export_dir is not None:
+            shutil.rmtree(self.export_dir, ignore_errors=True)
+            self.export_dir = None
 
     def __enter__(self):
         return self
@@ -4687,6 +4695,109 @@ def test_disk_load_over_dirty_disc_flushes_to_its_own_file():
         return True
 
 
+def test_disk_load_of_the_same_disc_keeps_its_writes():
+    """Loading the file that is in the drive already must give the disc with
+    its unsaved writes, not the bytes the file had before they were saved."""
+    print("Running load-same-disc test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        with tempfile.TemporaryDirectory() as td:
+            dirty = _dirty_disc_in_drive_a(emu, td)
+            if dirty is None:
+                return False
+            a_path, marker = dirty
+            other = os.path.join(td, 'other.bin')
+            with open(other, 'wb') as f:
+                f.write(b'SECOND')
+            for command, expected in ((f'load {a_path}', None),
+                                      ('disk ls A', 'HELLO.BIN'),
+                                      (f'disk put A {other} OTHER.BIN', None),
+                                      ('disk eject A', None)):
+                ok, resp = emu.ipc.send_command(command)
+                if not ok or (expected and expected not in resp):
+                    print(f"FAIL: {command}: {resp}")
+                    return False
+            if marker not in _read_bytes(a_path):
+                print("FAIL: the second write-back erased the first")
+                return False
+
+        print("PASS: a disc loaded again keeps its writes")
+        return True
+
+
+def test_flux_disc_writes_survive_eject_and_exit():
+    """Writes to a flux disc go back to its own .scp, on an eject and on a
+    scripted exit."""
+    print("Running flux write-back test...")
+
+    with tempfile.TemporaryDirectory() as td:
+        scp = os.path.join(td, 'flux.scp')
+        host = os.path.join(td, 'hello.bin')
+        with open(host, 'wb') as f:
+            f.write(b'FLUX')
+        runs = ((f'disk new {scp} data flux', f'load {scp}',
+                 f'disk put A {host} ONE.BIN', 'disk eject A', f'load {scp}',
+                 f'disk put A {host} TWO.BIN'),
+                (f'load {scp}',))
+        ls = ''
+        for commands in runs:
+            with EmulatorRunner() as emu:
+                if not emu.start():
+                    print("FAIL: Could not start emulator")
+                    return False
+                for command in commands:
+                    ok, resp = emu.ipc.send_command(command)
+                    if not ok:
+                        print(f"FAIL: {command}: {resp}")
+                        return False
+                ok, ls = emu.ipc.send_command('disk ls A')
+        if 'ONE.BIN' not in ls or 'TWO.BIN' not in ls:
+            print(f"FAIL: the flux disc lost a file: {ls!r}")
+            return False
+        if sorted(os.listdir(td)) != ['flux.scp', 'hello.bin']:
+            print(f"FAIL: unexpected files: {sorted(os.listdir(td))}")
+            return False
+
+    print("PASS: flux writes are saved")
+    return True
+
+
+def test_disc_and_tape_loaded_while_paused_both_arrive():
+    """Loads wait for a frame boundary, which does not come while paused: a
+    second one must not replace the first."""
+    print("Running paused disc-and-tape load test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        with tempfile.TemporaryDirectory() as td:
+            dirty = _dirty_disc_in_drive_a(emu, td)
+            if dirty is None:
+                return False
+            a_path, _ = dirty
+            tape = PROJECT_ROOT / 'test_tapes' / 'valid-minimal.cdt'
+            emu.ipc.send_command('disk eject A')
+            emu.ipc.pause()
+            for command in (f'load {a_path}', f'load {tape}', 'run'):
+                ok, resp = emu.ipc.send_command(command)
+                if not ok:
+                    print(f"FAIL: {command}: {resp}")
+                    return False
+            emu.ipc.send_command('wait vbl 3 5000')
+            ok, ls = emu.ipc.send_command('disk ls A')
+            ok2, deck = emu.ipc.send_command('tape status')
+            if 'HELLO.BIN' not in ls or 'attached=1' not in deck:
+                print(f"FAIL: ls={ls!r} deck={deck!r}")
+                return False
+
+        print("PASS: both media arrived")
+        return True
+
+
 def test_tape_from_the_command_line_is_in_the_deck():
     """A tape named on the command line is loaded before the machine is
     built, and a rebuild empties the deck: it must be put in both times."""
@@ -4966,8 +5077,9 @@ def test_zipped_disc_from_the_command_line_writes_beside_the_archive():
 
 
 def test_zipped_disc_unwritable_directory_leaves_the_archive_alone():
-    """When the DSK cannot be created beside the archive the write-back
-    fails; it must not fall back to writing the archive (beads-lels)."""
+    """When the DSK cannot be created beside the archive it goes to the
+    export folder; it must not fall back to writing the archive
+    (beads-lels)."""
     print("Running zipped-disc unwritable-directory test...")
     if os.name == 'nt' or os.geteuid() == 0:
         print("SKIP: needs a directory the process cannot write to")
@@ -4997,6 +5109,12 @@ def test_zipped_disc_unwritable_directory_leaves_the_archive_alone():
                 return False
             if sorted(os.listdir(td)) != listing:
                 print(f"FAIL: unexpected files: {sorted(os.listdir(td))}")
+                return False
+            rescued = os.path.join(emu.export_dir, 'Game.dsk')
+            if (not os.path.exists(rescued)
+                    or b'NOWHERE-TO-GO' not in _read_bytes(rescued)):
+                print("FAIL: the disc is not in the export folder: "
+                      f"{os.listdir(emu.export_dir)}")
                 return False
 
         print("PASS: an unwritable directory never costs the archive")
@@ -6385,6 +6503,9 @@ def main():
         test_disk_status_save_eject,
         test_disk_eject_flushes_dirty_writes,
         test_disk_load_over_dirty_disc_flushes_to_its_own_file,
+        test_disk_load_of_the_same_disc_keeps_its_writes,
+        test_flux_disc_writes_survive_eject_and_exit,
+        test_disc_and_tape_loaded_while_paused_both_arrive,
         test_tape_from_the_command_line_is_in_the_deck,
         test_disk_failed_load_does_not_redirect_write_back,
         test_zipped_disc_write_back_goes_beside_the_archive,
