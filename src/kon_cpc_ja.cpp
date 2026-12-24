@@ -383,14 +383,14 @@ byte* pbRAM = nullptr;
 // External linkage on purpose: test/ipc_server.cpp plants a buffer size.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 std::atomic<size_t> g_host_ram_bytes{0};
-namespace {
 // True once emulator_init() has allocated the machine's memory, cleared by
 // release_previous_machine(). The IPC/KCPC servers start listening before
 // emulator_init() runs, so a reset (or a cart load, which resets) can arrive
 // before the machine exists; emulator_reset() fails closed on this flag
 // (beads-nzhe: the wipes below ran through a null pbRAM and SIGSEGV'd).
+// External linkage on purpose: test/ram_expansion.cpp resets a planted buffer.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
 std::atomic<bool> g_machine_memory_ready{false};
-}  // namespace
 namespace {
 byte* pbRAMbuffer = nullptr;
 }  // namespace

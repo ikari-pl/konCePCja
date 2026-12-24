@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -10,10 +11,16 @@
 #include "configuration.h"
 #include "koncepcja.h"
 #include "silicon_disc.h"
+#include "video_plugin.h"
 
 extern t_CPC CPC;
 extern t_GateArray GateArray;
 extern std::atomic<size_t> g_host_ram_bytes;
+extern std::atomic<bool> g_machine_memory_ready;
+extern byte* pbRAM;
+extern byte* membank_read[4];
+extern byte* membank_write[4];
+extern video_plugin* vid_plugin;
 
 class RamExpansionTest : public testing::Test {
  protected:
@@ -283,6 +290,47 @@ TEST_F(RamExpansionTest, AStagedRamSizeDoesNotMoveTheBankLimit) {
   GateArray.RAM_bank = 255;
   ga_memory_manager();
   EXPECT_EQ(7u, GateArray.RAM_bank) << "the machine still has its 576K";
+}
+
+// A reset clears the RAM the machine has, not the size staged for the next one.
+TEST_F(RamExpansionTest, AResetClearsOnlyTheRamThatWasBuilt) {
+  constexpr size_t kBuilt = 128 * size_t{1024};
+  constexpr size_t kStaged = 192 * size_t{1024};
+  std::vector<byte> ram(kStaged, 0xA5);
+
+  byte* const saved_ram = pbRAM;
+  bool const saved_ready = g_machine_memory_ready.load();
+  video_plugin* const saved_plugin = vid_plugin;
+  t_GateArray const saved_gate_array = GateArray;
+  byte* saved_read[4];
+  byte* saved_write[4];
+  std::copy_n(membank_read, 4, saved_read);
+  std::copy_n(membank_write, 4, saved_write);
+  video_plugin stub{};
+  stub.set_palette = [](HostColor*) {};
+
+  vid_plugin = &stub;
+  pbRAM = ram.data();
+  build_with(128);
+  CPC.ram_size = 192;
+  g_machine_memory_ready.store(true);
+  emulator_reset();
+
+  g_machine_memory_ready.store(saved_ready);
+  pbRAM = saved_ram;
+  vid_plugin = saved_plugin;
+  GateArray.RAM_bank = 255;  // rebuild the bank table: it points into `ram`
+  ga_memory_manager();
+  GateArray = saved_gate_array;
+  std::copy_n(saved_read, 4, membank_read);
+  std::copy_n(saved_write, 4, membank_write);
+
+  auto const built_end = ram.begin() + kBuilt;
+  EXPECT_EQ(static_cast<ptrdiff_t>(kBuilt),
+            std::count(ram.begin(), built_end, 0));
+  EXPECT_EQ(static_cast<ptrdiff_t>(kStaged - kBuilt),
+            std::count(built_end, ram.end(), 0xA5))
+      << "the reset wrote past the RAM the machine was built with";
 }
 
 // NOTE: the legacy ga_init_banking() membank_config pointer-table tests
