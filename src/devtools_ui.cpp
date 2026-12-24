@@ -1512,7 +1512,10 @@ void DevToolsUI::render_memory_hex() {
               bool start_edit = false;
               if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
                 start_edit = true;
-              if (is_selected) {
+              // The selection outlives the focus: a digit typed into another
+              // field, or into the CPC, is not for this byte.
+              if (is_selected && ImGui::IsWindowFocused() &&
+                  !ImGui::GetIO().WantTextInput) {
                 // Any hex digit typed while selected → start editing
                 for (ImGuiKey k = ImGuiKey_0; k <= ImGuiKey_9;
                      k = static_cast<ImGuiKey>(k + 1)) {
