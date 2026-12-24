@@ -712,25 +712,28 @@ void ga_init_banking(t_MemBankConfig& membank_config, unsigned char RAM_bank) {
 
 void ga_memory_manager() {
   dword mem_bank;
-  if (CPC.ram_size == 64) {    // 64KB of RAM?
+  // The RAM this machine was built with. CPC.ram_size may already hold the
+  // size of the next one.
+  auto const built_kb = static_cast<dword>(cpc_host_ram_bytes() / 1024);
+  if (built_kb <= 64) {        // 64KB of RAM?
     mem_bank = 0;              // no expansion memory
     GateArray.RAM_config = 0;  // the only valid configuration is 0
-  } else if (CPC.ram_size > 576) {
+  } else if (built_kb > 576) {
     // Yarek 4MB expansion: 6-bit bank number from data bits 5-3 (low) and
     // inverted port address bits 5-3 (high), stored in GateArray.RAM_ext
     mem_bank = (static_cast<dword>(GateArray.RAM_ext) << 3) |
                ((GateArray.RAM_config >> 3) & 7);
     if (((mem_bank + 2) * 64) >
-        CPC.ram_size) {  // selection is beyond available memory?
-      mem_bank = 0;      // force default mapping
+        built_kb) {  // selection is beyond available memory?
+      mem_bank = 0;  // force default mapping
     }
   } else {
     mem_bank =
         (GateArray.RAM_config >> 3) & 7;  // extract expansion memory bank
     if (!g_silicon_disc.owns_bank(mem_bank) &&
         ((mem_bank + 2) * 64) >
-            CPC.ram_size) {  // selection is beyond available memory?
-      mem_bank = 0;          // force default mapping
+            built_kb) {  // selection is beyond available memory?
+      mem_bank = 0;      // force default mapping
     }
   }
   if (mem_bank !=
@@ -1011,7 +1014,9 @@ void emulator_reset(const CpcRunCause& cause) {
   FDC.flags = STATUSDRVA_flag | STATUSDRVB_flag;
 
   // memory
-  memset(pbRAM, 0, CPC.ram_size * 1024);  // clear all memory used for CPC RAM
+  // All of the host RAM buffer, by its own size: a reset does not reallocate
+  // it, so a staged CPC.ram_size does not describe it.
+  memset(pbRAM, 0, cpc_host_ram_bytes());
   if (pbMF2ROM) {
     memset(pbMF2ROM + 8192, 0, 8192);  // clear the MF2's RAM area
   }
@@ -1332,12 +1337,12 @@ int emulator_init() {
 
   pbGPBuffer = new byte[128 * 1024]();  // general-purpose scratch buffer
   // One guard byte sits before pbRAM: prerender_normal*_plus may read it.
-  pbRAMbuffer = new byte[(CPC.ram_size * 1024) + 1]();
+  size_t const ram_bytes = CPC.ram_size * size_t{1024};
+  pbRAMbuffer = new byte[ram_bytes + 1]();
   // The size before the pointer (and the pointer cleared before the size on
   // release): a lock-free reader loads the size first, so it never pairs a
   // buffer with a bound larger than that buffer.
-  g_host_ram_bytes.store(static_cast<size_t>(CPC.ram_size) * 1024,
-                         std::memory_order_release);
+  g_host_ram_bytes.store(ram_bytes, std::memory_order_release);
   pbRAM = pbRAMbuffer + 1;
   pbROM = new byte[32 * 1024]();  // system ROM: OS + BASIC
   pbRegisterPage = new byte[16 * 1024]();
@@ -1389,7 +1394,7 @@ int emulator_init() {
   // a non-zero fill. Only here, at power-on and machine rebuild: a reset keeps
   // RAM, as on hardware. subcycle_bridge_start() (the caller's next step)
   // copies this image into the machine's own RAM, which the CPU runs on.
-  ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * size_t{1024});
+  ram_fill_apply(g_ram_fill, pbRAM, cpc_host_ram_bytes());
   std::memcpy(g_jumpblock_at_power_on, &pbRAM[kMcStartProgram],
               kJumpblockProbe);
   CPC.paused = false;
@@ -1475,7 +1480,7 @@ int koncpc_rebuild_machine() {
   if (!g_serial_interface.config_applied()) g_serial_interface.apply_config();
 
   int err = emulator_init();
-  if (err == 0 && !subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
+  if (err == 0 && !subcycle_bridge_start(pbRAM, cpc_host_ram_bytes())) {
     err = ERR_CPC_ROM_MISSING;
   }
 
@@ -1588,8 +1593,7 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
     LOG_ERROR("Binary not loaded: machine not initialized yet");
     return BinLoadResult::FileError;
   } else {
-    size_t const cur_ram = static_cast<size_t>(CPC.ram_size) * 1024;
-    if (offset + read > cur_ram) {
+    if (offset + read > cpc_host_ram_bytes()) {
       lease.restore_run_state();
       LOG_ERROR("Binary not loaded: does not fit RAM anymore");
       return BinLoadResult::FileError;
@@ -6406,7 +6410,7 @@ int koncpc_main(int argc, char** argv) {
   // Bring the pin-level board up before the emulation loop starts —
   // threaded AND headless. There is no other engine: failure to load the
   // system ROM is fatal.
-  if (!subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
+  if (!subcycle_bridge_start(pbRAM, cpc_host_ram_bytes())) {
     fprintf(stderr,
             "ERROR: cannot start the emulation core (system ROM missing? "
             "check rom_path=%s)\n",

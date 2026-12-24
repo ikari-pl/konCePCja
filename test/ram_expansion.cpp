@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +13,7 @@
 
 extern t_CPC CPC;
 extern t_GateArray GateArray;
+extern std::atomic<size_t> g_host_ram_bytes;
 
 class RamExpansionTest : public testing::Test {
  protected:
@@ -20,9 +22,17 @@ class RamExpansionTest : public testing::Test {
   unsigned char saved_RAM_bank;
   unsigned char saved_RAM_ext;
   bool saved_silicon_disc;
+  size_t saved_host_ram_bytes;
+
+  // A machine built with this much RAM.
+  static void build_with(unsigned int kb) {
+    CPC.ram_size = kb;
+    g_host_ram_bytes.store(kb * size_t{1024});
+  }
 
   void SetUp() override {
     saved_ram_size = CPC.ram_size;
+    saved_host_ram_bytes = g_host_ram_bytes.load();
     saved_RAM_config = GateArray.RAM_config;
     saved_RAM_bank = GateArray.RAM_bank;
     saved_RAM_ext = GateArray.RAM_ext;
@@ -40,6 +50,7 @@ class RamExpansionTest : public testing::Test {
 
   void TearDown() override {
     CPC.ram_size = saved_ram_size;
+    g_host_ram_bytes.store(saved_host_ram_bytes);
     GateArray.RAM_config = saved_RAM_config;
     GateArray.RAM_bank = saved_RAM_bank;
     GateArray.RAM_ext = saved_RAM_ext;
@@ -142,7 +153,7 @@ TEST_F(RamExpansionTest, CPC6128MinRamIs128K) {
 }
 
 TEST_F(RamExpansionTest, Banking64K_ForcesConfig0) {
-  CPC.ram_size = 64;
+  build_with(64);
   GateArray.RAM_config = 0xC7;
   GateArray.RAM_ext = 0;
   GateArray.RAM_bank = 0;
@@ -152,7 +163,7 @@ TEST_F(RamExpansionTest, Banking64K_ForcesConfig0) {
 }
 
 TEST_F(RamExpansionTest, Banking128K_Bank0Config0) {
-  CPC.ram_size = 128;
+  build_with(128);
   GateArray.RAM_config = 0xC0;
   GateArray.RAM_ext = 0;
   GateArray.RAM_bank = 255;
@@ -161,7 +172,7 @@ TEST_F(RamExpansionTest, Banking128K_Bank0Config0) {
 }
 
 TEST_F(RamExpansionTest, Banking128K_BankOutOfRange) {
-  CPC.ram_size = 128;
+  build_with(128);
   GateArray.RAM_config = 0xC8;
   GateArray.RAM_ext = 0;
   GateArray.RAM_bank = 255;
@@ -170,7 +181,7 @@ TEST_F(RamExpansionTest, Banking128K_BankOutOfRange) {
 }
 
 TEST_F(RamExpansionTest, Banking256K_ValidAndInvalid) {
-  CPC.ram_size = 256;
+  build_with(256);
   GateArray.RAM_ext = 0;
 
   GateArray.RAM_config = 0xD0;
@@ -185,7 +196,7 @@ TEST_F(RamExpansionTest, Banking256K_ValidAndInvalid) {
 }
 
 TEST_F(RamExpansionTest, Banking512K_Bank6Valid_Bank7Invalid) {
-  CPC.ram_size = 512;
+  build_with(512);
   GateArray.RAM_ext = 0;
 
   GateArray.RAM_config = 0xF0;
@@ -200,7 +211,7 @@ TEST_F(RamExpansionTest, Banking512K_Bank6Valid_Bank7Invalid) {
 }
 
 TEST_F(RamExpansionTest, Banking576K_AllBanks0Through7) {
-  CPC.ram_size = 576;
+  build_with(576);
   GateArray.RAM_ext = 0;
 
   GateArray.RAM_config = 0xF8;
@@ -210,7 +221,7 @@ TEST_F(RamExpansionTest, Banking576K_AllBanks0Through7) {
 }
 
 TEST_F(RamExpansionTest, Yarek4MB_StandardPortBackwardCompatible) {
-  CPC.ram_size = 4160;
+  build_with(4160);
   GateArray.RAM_config = 0xC0;
   GateArray.RAM_ext = 0;
   GateArray.RAM_bank = 255;
@@ -219,7 +230,7 @@ TEST_F(RamExpansionTest, Yarek4MB_StandardPortBackwardCompatible) {
 }
 
 TEST_F(RamExpansionTest, Yarek4MB_ExtBank1) {
-  CPC.ram_size = 4160;
+  build_with(4160);
   GateArray.RAM_config = 0xC0;
   GateArray.RAM_ext = 1;
   GateArray.RAM_bank = 255;
@@ -228,7 +239,7 @@ TEST_F(RamExpansionTest, Yarek4MB_ExtBank1) {
 }
 
 TEST_F(RamExpansionTest, Yarek4MB_MaxBank63) {
-  CPC.ram_size = 4160;
+  build_with(4160);
   GateArray.RAM_config = 0xF8;
   GateArray.RAM_ext = 7;
   GateArray.RAM_bank = 255;
@@ -237,7 +248,7 @@ TEST_F(RamExpansionTest, Yarek4MB_MaxBank63) {
 }
 
 TEST_F(RamExpansionTest, Yarek4MB_MixedBits) {
-  CPC.ram_size = 4160;
+  build_with(4160);
   GateArray.RAM_config = 0xE8;
   GateArray.RAM_ext = 3;
   GateArray.RAM_bank = 255;
@@ -246,12 +257,32 @@ TEST_F(RamExpansionTest, Yarek4MB_MixedBits) {
 }
 
 TEST_F(RamExpansionTest, Yarek4MB_ExtBitsIgnoredForSmallRam) {
-  CPC.ram_size = 128;
+  build_with(128);
   GateArray.RAM_config = 0xC0;
   GateArray.RAM_ext = 5;
   GateArray.RAM_bank = 255;
   ga_memory_manager();
   EXPECT_EQ(0u, GateArray.RAM_bank);
+}
+
+// CPC.ram_size is a setting the user may have changed since the machine was
+// built. The banks mapped must lie in the buffer that exists.
+TEST_F(RamExpansionTest, AStagedRamSizeDoesNotMoveTheBankLimit) {
+  GateArray.RAM_ext = 0;
+  for (unsigned int const staged : {256u, 576u, 4160u}) {
+    build_with(128);
+    CPC.ram_size = staged;
+    GateArray.RAM_config = 0xD0;  // bank 2, which 128K does not have
+    GateArray.RAM_bank = 255;
+    ga_memory_manager();
+    EXPECT_EQ(0u, GateArray.RAM_bank) << staged;
+  }
+  build_with(576);
+  CPC.ram_size = 64;
+  GateArray.RAM_config = 0xF8;
+  GateArray.RAM_bank = 255;
+  ga_memory_manager();
+  EXPECT_EQ(7u, GateArray.RAM_bank) << "the machine still has its 576K";
 }
 
 // NOTE: the legacy ga_init_banking() membank_config pointer-table tests
