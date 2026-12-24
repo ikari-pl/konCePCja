@@ -49,7 +49,7 @@ void subcycle_bridge_reset();
 void subcycle_bridge_stop();
 
 /* Exit: write each disc's unsaved writes back to the file it came from, as an
- * eject does (a disc read out of an archive to a DSK beside it), and the
+ * eject does (to a file beside it where disc_save.h says so), and the
  * Symbiface IDE images' writes back to theirs. The frame
  * runner must be gone or between frames. No-op when the engine is inactive. */
 void subcycle_bridge_write_back_discs();
@@ -96,18 +96,27 @@ void subcycle_bridge_repaint(HostSurface* dst);
  * not change mid-tick). `flux` selects SCP interpretation; bytes are moved
  * into the bridge, which keeps them alive for the machine. `path` is the file
  * the bytes came from: the disc's unsaved writes are written back there when
- * it leaves the drive (empty: nowhere, they are dropped). When `path` is an
- * archive, `archive_entry` names the entry the bytes are: the archive is
- * never written, the writes go to a DSK named after the entry beside it.
- * No-ops when the engine is inactive. */
+ * it leaves the drive (empty: to the folder screenshots go to). When `path` is
+ * an archive, `archive_entry` names the entry the bytes are: the archive is
+ * never written, the writes go to a DSK named after the entry beside it. The
+ * rules are in disc_save.h; a disc no file takes is kept in memory and tried
+ * again. Each drive and the deck hold one queued swap of their own.
+ * `saves_seen` is subcycle_bridge_disc_saves() from before the bytes were
+ * read: a disc saved since may have been this file, which is then read again
+ * when the swap is applied. No-ops when the engine is inactive. */
+uint64_t subcycle_bridge_disc_saves();
 void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
                                   uint8_t unit = 0, std::string path = {},
-                                  std::string archive_entry = {});
+                                  std::string archive_entry = {},
+                                  uint64_t saves_seen = UINT64_MAX);
 void subcycle_bridge_eject_media(uint8_t unit = 0);
 // Apply a queued insert/eject now. Safe only while the Z80 thread is
 // idle (hold CpcPauseLease). IPC disk eject uses this so the next
 // command cannot pull the disc back from a still-mounted FDC.
 void subcycle_bridge_apply_pending_media();
+// Save As wrote drive `unit`'s disc to `path`. When that is the disc's own
+// file, or the disc had none, later writes go back there.
+void subcycle_bridge_disc_saved_as(uint8_t unit, const std::string& path);
 
 // Disc Tools / IPC disk family: the FDC medium is authoritative; driveA/driveB
 // are a host tooling view. Pull copies the live sector image into the view;

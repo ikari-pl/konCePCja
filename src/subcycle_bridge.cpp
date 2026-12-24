@@ -21,14 +21,17 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#include "amdrum.h"        // legacy g_amdrum: the UI toggles its enabled flag
-#include "amx_mouse.h"     // legacy g_amx_mouse: SDL events fill its counters
-#include "cartridge.h"     // cpr_image_bytes: the parsed image's size
-#include "crtc_types.h"    // crtc_type_for_model: the model decides the chip
-#include "drive_sounds.h"  // host audio overlay: motor hum / seek clicks
-#include "flux_ingest.h"   // flux::to_scp: unified flux-container dispatcher
+#include "amdrum.h"     // legacy g_amdrum: the UI toggles its enabled flag
+#include "amx_mouse.h"  // legacy g_amx_mouse: SDL events fill its counters
+#include "cartridge.h"  // cpr_image_bytes: the parsed image's size
+#include "config_location.h"  // writable_dir_or
+#include "crtc_types.h"       // crtc_type_for_model: the model decides the chip
+#include "disc_save.h"        // where a disc's unsaved writes go
+#include "drive_sounds.h"     // host audio overlay: motor hum / seek clicks
+#include "flux_ingest.h"      // flux::to_scp: unified flux-container dispatcher
 #include "frame_pacer.h"   // the 50 Hz deadline subcycle_bridge_frame paces to
 #include "host_clock.h"    // pacing clock + sleep (SDL-free in the -H build)
 #include "host_present.h"  // the canonical frame -> host surface conversion
@@ -103,13 +106,16 @@ constexpr uint32_t kPacingBusyUs = 10000;
 
 namespace {
 
-enum class PendingMedia : std::uint8_t {
-  kNone,
-  kDisk,
-  kFlux,
-  kEject,
-  kTape,
-  kTapeEject
+// What is queued for a drive or for the tape deck.
+enum class PendingMedia : std::uint8_t { kNone, kDisk, kFlux, kTape, kEject };
+
+struct PendingSwap {
+  PendingMedia kind = PendingMedia::kNone;
+  std::vector<uint8_t> bytes;
+  std::string path;         // the file `bytes` came from (-> media_path)
+  std::string entry;        // its entry in that file (-> media_entry)
+  DiscFileStamp stamp;      // that file as it was (-> media_stamp)
+  uint64_t saves_seen = 0;  // g_disc_saves when `bytes` were read
 };
 
 struct Bridge {
@@ -124,8 +130,14 @@ struct Bridge {
   // the swap is applied (or fails), while the drive still holds the old disc.
   std::string media_path[2];
   // The entry of media_path the disc is, when that file is an archive
-  // (empty for a plain image): where its writes go, see dsk_beside_archive().
+  // (empty for a plain image): where its writes go, see disc_save.h.
   std::string media_entry[2];
+  // media_path as it was when the disc was read from it or last saved to it.
+  DiscFileStamp media_stamp[2];
+  // Discs that left the drives with writes no file would take: kept here and
+  // tried again (save_kept_discs).
+  std::vector<DiscToSave> kept_discs;
+  int kept_retry_in = 0;              // frames until then
   std::vector<uint8_t> mf2rom;        // Multiface II 8K ROM (optional)
   std::atomic<bool> mf2_stop{false};  // deferred STOP (UI -> Z80 thread)
   // Disposition of a probe hit already judged inside subcycle_bridge_frame's
@@ -219,15 +231,17 @@ struct Bridge {
 
   // Hot-swap handoff (UI thread → Z80 thread): the FDC's media is live wiring
   // and must not change mid-tick, so swaps land here and the emulation thread
-  // applies them at its next frame boundary.
-  std::mutex swap_mutex;
-  std::vector<uint8_t> swap_bytes;
-  std::string swap_path;   // the file swap_bytes came from (-> media_path)
-  std::string swap_entry;  // its entry in that file (-> media_entry)
-  std::atomic<PendingMedia> swap_kind{PendingMedia::kNone};
-  std::atomic<uint8_t> swap_unit{0};
+  // applies them at its next frame boundary, which never comes while paused:
+  // each drive and the deck wait on their own, or a second load would drop
+  // the first.
+  std::mutex swap_mutex;  // guards the three below
+  PendingSwap swap_disc[2];
+  PendingSwap swap_tape;
+  std::atomic<bool> swap_queued{false};  // any of them, without the lock
 };
 Bridge g_bridge;
+// Counts the discs written to files (subcycle_bridge_disc_saves()).
+std::atomic<uint64_t> g_disc_saves{0};
 // The board's "IDE image written" flag as of the last frame boundary, for
 // threads that must not read the board (subcycle_bridge_ide_altered()).
 std::atomic<bool> g_ide_altered{false};
@@ -418,6 +432,9 @@ void load_ram(Bridge& b, const unsigned char* src, size_t len) {
 
 namespace {
 void pgx_plug(Bridge& b);  // the PicoGX save channel (defined below)
+// defined with the media swap machinery
+bool take_kept_disc(Bridge& b, const std::string& path,
+                    const std::string& entry, DiscToSave& out);
 
 // The tape the host holds, in the new machine's deck: one named on the
 // command line was loaded before there was a machine, and a rebuild starts
@@ -592,7 +609,15 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     // already ipf_load-ed (loadSlots ran before subcycle_bridge_start).
     std::string ext;  // the INNER extension when the slot file is a .zip
     std::string entry;
+    b.media_stamp[0] = disc_file_stamp(CPC.driveA.file);
     std::vector<uint8_t> raw = read_media_file(CPC.driveA.file, ext, entry);
+    DiscToSave kept;  // its writes, if the old machine could not save them
+    const bool resumed = take_kept_disc(b, CPC.driveA.file, entry, kept);
+    if (resumed) {
+      raw = std::move(kept.bytes);
+      ext = kept.ext;
+      b.media_stamp[0] = kept.stamp;
+    }
     const bool flux = is_flux_ext(ext);
     if (flux) {
       b.media = flux::to_scp(raw.data(), raw.size(), ext);
@@ -606,6 +631,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     if (ok) {
       b.media_path[0] = CPC.driveA.file;
       b.media_entry[0] = entry;
+      if (resumed) fdc_media_mark_dirty_unit(b.machine.fdc(), 0);
       LOG_INFO("subcycle engine: drive A <- " << CPC.driveA.file);
       log_flux_writability(b);  // self-gating: silent unless drive A is flux
     } else {
@@ -616,16 +642,23 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // Drive B (unit 1): DSK only — the CPC's second drive has no flux path, and
   // the FDC's flux capture is drive-A-only (fdc.cpp sel_media). Loaded at
   // engine build when the app already routed a second image to CPC.driveB
-  // (two-disk CLI, config slot_b). Runtime hot-swap into B is a separate
-  // follow-up (PendingMedia carries no unit yet — beads-xsdc).
+  // (two-disk CLI, config slot_b).
   if (!CPC.driveB.file.empty() && !ends_with(CPC.driveB.file, ".scp")) {
     std::string ext_b;
     std::string entry_b;
+    b.media_stamp[1] = disc_file_stamp(CPC.driveB.file);
     b.media_b = read_media_file(CPC.driveB.file, ext_b, entry_b);
+    DiscToSave kept;
+    const bool resumed = take_kept_disc(b, CPC.driveB.file, entry_b, kept);
+    if (resumed) {
+      b.media_b = std::move(kept.bytes);
+      b.media_stamp[1] = kept.stamp;
+    }
     if (!b.media_b.empty() &&
         b.machine.insert_disk(b.media_b.data(), b.media_b.size(), 1)) {
       b.media_path[1] = CPC.driveB.file;
       b.media_entry[1] = entry_b;
+      if (resumed) fdc_media_mark_dirty_unit(b.machine.fdc(), 1);
       LOG_INFO("subcycle engine: drive B <- " << CPC.driveB.file);
     } else {
       LOG_ERROR("subcycle engine: cannot attach " << CPC.driveB.file
@@ -1655,12 +1688,21 @@ void subcycle_bridge_sync_chip_views() {
   PSG.reg_select = ps.sel;
 }
 
+namespace {
+bool holds_kept_disc(const Bridge& b, uint8_t unit) {
+  return std::any_of(b.kept_discs.begin(), b.kept_discs.end(),
+                     [unit](const DiscToSave& d) { return d.unit == unit; });
+}
+}  // namespace
+
 int subcycle_bridge_debug_sync() {
   Bridge& b = g_bridge;
   // Media truth for the UI (fdc-device.md §10): the legacy save-on-eject and
-  // "disc altered" indicators read driveA.altered.
-  driveA.altered = b.machine.disk_dirty();
-  driveB.altered = fdc_media_dirty_unit(b.machine.fdc(), 1) != 0;
+  // "disc altered" indicators read driveA.altered. A disc that left the drive
+  // and is on no disk yet counts: quitting would lose it.
+  driveA.altered = b.machine.disk_dirty() || holds_kept_disc(b, 0);
+  driveB.altered =
+      fdc_media_dirty_unit(b.machine.fdc(), 1) != 0 || holds_kept_disc(b, 1);
   g_ide_altered.store(b.machine.symbiface_dirty(), std::memory_order_relaxed);
   // Each peripheral's once-per-frame host<->Device sync, named (each inlines
   // at -O2). Order is independent — they touch disjoint Devices.
@@ -1864,10 +1906,13 @@ void subcycle_bridge_reset() {
 namespace {
 // defined with the media swap machinery
 enum class DiscFate : uint8_t {
-  kLeaves,  // swapped out or ejected
-  kStays,   // the machine is rebuilt around it and reads its file again
+  kLeaves,   // swapped out or ejected
+  kStays,    // saved while it goes on spinning
+  kRebuild,  // the machine is rebuilt around it and reads its file again
 };
 void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate);
+void save_kept_discs(Bridge& b, bool last_chance);
+void apply_pending_media(Bridge& b);
 void flush_sf2_ide(Bridge& b);
 }  // namespace
 
@@ -1904,6 +1949,7 @@ void subcycle_bridge_write_back_discs() {
   // the discs leave with the process, as on an eject
   flush_dirty_media_unit(b, 0, DiscFate::kLeaves);
   flush_dirty_media_unit(b, 1, DiscFate::kLeaves);
+  save_kept_discs(b, true);
   flush_sf2_ide(b);  // and the IDE images theirs (beads-ssqd)
   // and the PicoGX a commit still on no disk: one last write, SAVE LOST if
   // that fails too - the buffer goes with the process
@@ -1913,9 +1959,12 @@ void subcycle_bridge_write_back_discs() {
 void subcycle_bridge_stop() {
   Bridge& b = g_bridge;
   pgx_write_pending(b, true);  // a commit the last frame's sync has not written
+  // A swap still queued belongs to this machine: left waiting, it would put
+  // a disc as it was read earlier over the one the next machine starts with.
+  if (b.active) apply_pending_media(b);
   // a rebuild: both discs keep their writes
-  flush_dirty_media_unit(b, 0, DiscFate::kStays);
-  flush_dirty_media_unit(b, 1, DiscFate::kStays);
+  flush_dirty_media_unit(b, 0, DiscFate::kRebuild);
+  flush_dirty_media_unit(b, 1, DiscFate::kRebuild);
   flush_sf2_ide(b);  // and the IDE images keep theirs
   if (g_silicon_disc.enabled && g_silicon_disc.data != nullptr)
     b.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);
@@ -1940,20 +1989,28 @@ void subcycle_bridge_stop() {
   b.active = false;
 }
 
+uint64_t subcycle_bridge_disc_saves() {
+  return g_disc_saves.load(std::memory_order_acquire);
+}
+
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
                                   uint8_t unit, std::string path,
-                                  std::string archive_entry) {
+                                  std::string archive_entry,
+                                  uint64_t saves_seen) {
   Bridge& b = g_bridge;
   if (!b.active || bytes.empty()) return;
+  PendingSwap swap;
+  swap.kind = flux ? PendingMedia::kFlux : PendingMedia::kDisk;
+  swap.bytes = std::move(bytes);
+  swap.path = std::move(path);
+  swap.entry = std::move(archive_entry);
+  swap.stamp = disc_file_stamp(swap.path);
+  swap.saves_seen = std::min(saves_seen, subcycle_bridge_disc_saves());
   std::scoped_lock const lock(b.swap_mutex);
-  b.swap_bytes = std::move(bytes);
-  b.swap_path = std::move(path);
-  b.swap_entry = std::move(archive_entry);
-  b.swap_unit.store(unit & 1, std::memory_order_release);
-  b.swap_kind.store(flux ? PendingMedia::kFlux : PendingMedia::kDisk,
-                    std::memory_order_release);
+  b.swap_disc[unit & 1] = std::move(swap);
+  b.swap_queued.store(true, std::memory_order_release);
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
@@ -1962,8 +2019,10 @@ void subcycle_bridge_insert_tape(std::vector<uint8_t> bytes) {
   Bridge& b = g_bridge;
   if (!b.active || bytes.empty()) return;
   std::scoped_lock const lock(b.swap_mutex);
-  b.swap_bytes = std::move(bytes);
-  b.swap_kind.store(PendingMedia::kTape, std::memory_order_release);
+  b.swap_tape = PendingSwap{};
+  b.swap_tape.kind = PendingMedia::kTape;
+  b.swap_tape.bytes = std::move(bytes);
+  b.swap_queued.store(true, std::memory_order_release);
 }
 
 void subcycle_bridge_refresh_asic_view() {
@@ -2019,8 +2078,9 @@ void subcycle_bridge_eject_tape() {
   Bridge& b = g_bridge;
   if (!b.active) return;
   std::scoped_lock const lock(b.swap_mutex);
-  b.swap_bytes.clear();
-  b.swap_kind.store(PendingMedia::kTapeEject, std::memory_order_release);
+  b.swap_tape = PendingSwap{};
+  b.swap_tape.kind = PendingMedia::kEject;
+  b.swap_queued.store(true, std::memory_order_release);
 }
 
 void subcycle_bridge_mf2_stop() {
@@ -2049,16 +2109,10 @@ void subcycle_bridge_eject_media(uint8_t unit) {
   Bridge& b = g_bridge;
   if (!b.active) return;
   std::scoped_lock const lock(b.swap_mutex);
-  b.swap_bytes.clear();
-  b.swap_path.clear();
-  b.swap_entry.clear();
-  b.swap_unit.store(unit & 1, std::memory_order_release);
-  b.swap_kind.store(PendingMedia::kEject, std::memory_order_release);
+  b.swap_disc[unit & 1] = PendingSwap{};
+  b.swap_disc[unit & 1].kind = PendingMedia::kEject;
+  b.swap_queued.store(true, std::memory_order_release);
 }
-
-namespace {
-void apply_pending_media(Bridge& b);  // defined with the frame loop below
-}  // namespace
 
 bool subcycle_bridge_pull_drive_view(uint8_t unit) {
   Bridge& b = g_bridge;
@@ -2091,17 +2145,17 @@ bool subcycle_bridge_push_drive_view(uint8_t unit) {
   std::vector<uint8_t> bytes;
   if (dsk_to_bytes(drive, bytes) != 0 || bytes.empty()) return false;
 
-  std::scoped_lock const lock(b.swap_mutex);
-  // Cancel a deferred eject/swap for this unit so it cannot undo this push
-  // on the next frame (disk_format_drive used to queue eject then only fill
-  // the host view).
-  if (b.swap_unit.load(std::memory_order_acquire) == unit &&
-      b.swap_kind.load(std::memory_order_acquire) != PendingMedia::kNone) {
-    b.swap_kind.store(PendingMedia::kNone, std::memory_order_release);
-    b.swap_bytes.clear();
-    b.swap_path.clear();
-    b.swap_entry.clear();
+  {
+    // Cancel a deferred eject for this unit so it cannot undo this push on
+    // the next frame (disk_format_drive used to queue eject then only fill
+    // the host view).
+    std::scoped_lock const lock(b.swap_mutex);
+    if (b.swap_disc[unit].kind == PendingMedia::kEject)
+      b.swap_disc[unit] = PendingSwap{};
   }
+  // A disc still queued is the one the host shows in the drive: put it there
+  // first, or the edit would land in the outgoing disc and in its file.
+  apply_pending_media(b);
 
   size_t cur_len = 0;
   const uint8_t* cur = fdc_media_image_unit(b.machine.fdc(), unit, cur_len);
@@ -2153,166 +2207,221 @@ void subcycle_bridge_rollback_host_view(uint8_t unit,
 
 namespace {
 
-// Z80 thread, frame boundary: apply a pending hot-swap (see header).
 // Persistence (fdc-device.md §10): the machine mutates the DSK buffer in
 // place; when it diverged, write it back to its file — a real CPC's writes
 // land on the real disc. Called before the buffer is replaced or dropped.
 
-// Where the writes to a disc read out of an archive go: a DSK named after
-// the entry, in the archive's directory. The archive is never written; it
-// holds other entries, and a raw image under its name is no archive at all
-// (beads-lels). A file already there is somebody's disc, possibly this
-// entry's writes from an earlier session, so the first free name of
-// NAME.dsk, NAME-2.dsk, NAME-3.dsk ... is taken. Empty: none is free.
-std::string dsk_beside_archive(const std::string& archive,
-                               const std::string& entry) {
-  namespace fs = std::filesystem;
-  // The entry's own name only: an archive's directories (with either
-  // separator) and any ".." in them say nothing about where to write.
-  const size_t slash = entry.find_last_of("/\\");
-  std::string stem =
-      fs::path(slash == std::string::npos ? entry : entry.substr(slash + 1))
-          .stem()
-          .string();
-  if (stem.empty() || stem == "." || stem == "..")
-    stem = fs::path(archive).stem().string();
-  const fs::path dir = fs::path(archive).parent_path();
-  constexpr int kMaxNames = 999;
-  for (int n = 1; n <= kMaxNames; ++n) {
-    const fs::path candidate =
-        dir /
-        (n == 1 ? stem + ".dsk" : stem + "-" + std::to_string(n) + ".dsk");
-    std::error_code ec;
-    if (!fs::exists(fs::symlink_status(candidate, ec)))
-      return candidate.string();
-  }
-  return {};
+// A disc no file would take is tried again after this many frames (~10 s).
+constexpr int kKeptRetryFrames = 500;
+
+// The folder a disc goes to when it has no file, or neither that file nor its
+// folder can be written: the one screenshots go to, else the preferences.
+std::string disc_rescue_dir() {
+  return writable_dir_or(CPC.sdump_dir, pgx_pref_dir);
 }
 
-// Shared write-back core for drive A and drive B.
-void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate) {
-  unit &= 1;
-  std::vector<uint8_t>& buf = unit == 0 ? b.media : b.media_b;
+// What to call the disc in messages: its entry or file name.
+std::string disc_label(const DiscToSave& d) {
+  std::string name = std::filesystem::path(d.entry.empty() ? d.path : d.entry)
+                         .filename()
+                         .string();
+  if (name.empty()) name = "the disc";
+  return std::string("Drive ") + (d.unit == 0 ? "A" : "B") + ": " + name;
+}
+
+constexpr uint32_t kDiscMessageMs = 8000;  // long enough to read a path
+
+// The disc went to a file other than its own: say which one, and put it on
+// the Recent list (any thread may stage; the main thread does the rest).
+void tell_saved_elsewhere(const DiscToSave& d, const std::string& path) {
+  LOG_INFO("subcycle engine: " << disc_label(d) << " saved as " << path);
+  set_osd_message(disc_label(d) + " saved as " + path, kDiscMessageMs);
+  ipc_mru_stage(&t_CPC::mru_disks, path);
+}
+
+// The disc in drive `unit`, as it would be saved. False: nothing to save.
+bool disc_in_drive(Bridge& b, uint8_t unit, DiscToSave& d) {
   // The disc's own file, not CPC.driveA/B.file: by the time a load's swap
   // is applied that names the incoming disc, and this one's bytes would be
   // written over it (beads-11us).
-  const std::string& source = b.media_path[unit];
-  const bool archived = !b.media_entry[unit].empty();
-  bool& altered = unit == 0 ? driveA.altered : driveB.altered;
-  const char* label = unit == 0 ? "drive A" : "drive B";
+  d.unit = unit;
+  d.path = b.media_path[unit];
+  d.entry = b.media_entry[unit];
+  d.stamp = b.media_stamp[unit];
+  size_t scp_len = 0;
+  if (unit == 0 && fdc_media_flux_scp(b.machine.fdc(), scp_len) != nullptr)
+    return disc_flux_image(b.machine.fdc(), d);
+  d.bytes = unit == 0 ? b.media : b.media_b;
+  d.ext = ".dsk";
+  d.fits_its_file = !d.path.empty() && d.entry.empty();
+  return !d.bytes.empty();
+}
+
+// Shared write-back core for drive A and drive B. disc_save() picks the file.
+void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate) {
+  unit &= 1;
   if (fdc_media_dirty_unit(b.machine.fdc(), unit) == 0) return;
-  if (buf.empty() || source.empty()) return;
-  // A dirty writable-flux disc (drive A) must be re-encoded to a flux container
-  // (scp_from_disk over the dirty map) before write-back — the format-picker UI
-  // is Stage 4. `buf` here is the pristine SCP, so writing it back would
-  // clobber the file with the *unmodified* capture; skip until export lands.
-  if (unit == 0) {
-    size_t scp_len = 0;
-    if (fdc_media_flux_scp(b.machine.fdc(), scp_len) != nullptr) {
-      LOG_INFO(
-          "subcycle engine: drive A flux write-back deferred to export "
-          "(Stage 4) — writes are live in the overlay");
-      return;
-    }
-  }
-  const std::string path =
-      archived ? dsk_beside_archive(source, b.media_entry[unit]) : source;
-  if (path.empty()) {
-    LOG_ERROR("subcycle engine: no free name beside "
-              << source << " for the written " << label
-              << " DSK; its writes are not saved");
+  DiscToSave disc;
+  if (!disc_in_drive(b, unit, disc)) return;
+  const std::string saved = disc_save(disc, disc_rescue_dir);
+  bool& altered = unit == 0 ? driveA.altered : driveB.altered;
+  if (saved.empty()) {
+    LOG_ERROR("subcycle engine: " << disc_label(disc) << " (" << disc.path
+                                  << ") cannot be saved anywhere");
+    set_osd_message(disc_label(disc) +
+                        " could not be saved. Its changes are kept in memory "
+                        "and tried again: free some disk space.",
+                    kDiscMessageMs);
+    altered = true;
+    if (fate == DiscFate::kStays) return;  // still in the drive, still dirty
+    fdc_media_mark_clean_unit(b.machine.fdc(), unit);  // kept_discs has it
+    b.kept_discs.push_back(std::move(disc));
+    b.kept_retry_in = kKeptRetryFrames;
     return;
   }
-  FILE* f = fopen(path.c_str(), "wb");
-  if (f == nullptr) {
-    LOG_ERROR("subcycle engine: cannot write back " << label << " DSK to "
-                                                    << path);
-    return;
-  }
-  const size_t n = fwrite(buf.data(), 1, buf.size(), f);
-  if (fclose(f) != 0 || n != buf.size()) {
-    LOG_ERROR("subcycle engine: short write saving " << label << " DSK to "
-                                                     << path);
-    return;
-  }
+  g_disc_saves.fetch_add(1, std::memory_order_acq_rel);
   fdc_media_mark_clean_unit(b.machine.fdc(), unit);
   altered = false;
-  LOG_INFO("subcycle engine: " << label << " DSK written back to " << path);
-  if (!archived) return;
-  LOG_INFO("subcycle engine: " << source << " is an archive and was not "
-                               << "written; its disc now lives in " << path);
-  // Any thread may stage; the main thread puts it on the Recent list.
-  ipc_mru_stage(&t_CPC::mru_disks, path);
-  if (fate != DiscFate::kStays) return;
-  // The disc stays in the drive and the rebuilt machine reads the drive's
-  // file again: from the archive that would be the disc without its writes.
+  b.media_stamp[unit] = disc_file_stamp(saved);
+  if (saved == disc.path) {
+    LOG_INFO("subcycle engine: " << disc_label(disc) << " written back to "
+                                 << saved);
+    return;
+  }
+  tell_saved_elsewhere(disc, saved);
+  if (fate == DiscFate::kLeaves) return;
+  // The disc is still this drive's, and the rebuilt machine reads the
+  // drive's file again: from the old one that would be the disc without its
+  // writes.
   std::string& slot_file = unit == 0 ? CPC.driveA.file : CPC.driveB.file;
-  const bool slot_names_it = slot_file == source;
-  b.media_path[unit] = path;  // `source` is this string: last use is above
+  b.media_path[unit] = saved;
   b.media_entry[unit].clear();
-  if (!slot_names_it) return;
-  slot_file = path;
+  if (slot_file != disc.path) return;
+  slot_file = saved;
   const MediaSlot slot = unit == 0 ? MediaSlot::DriveA : MediaSlot::DriveB;
-  media_note(slot, true, path);
+  media_note(slot, true, saved);
   media_changed(slot);
 }
 
-void apply_pending_media(Bridge& b) {
-  if (b.swap_kind.load(std::memory_order_acquire) == PendingMedia::kNone)
-    return;
-  std::scoped_lock const lock(b.swap_mutex);
-  const PendingMedia kind = b.swap_kind.exchange(PendingMedia::kNone);
-  const uint8_t unit = b.swap_unit.exchange(0, std::memory_order_acq_rel);
-  const char* drive = unit == 0 ? "A" : "B";
-  std::vector<uint8_t>& buf = unit == 0 ? b.media : b.media_b;
-  switch (kind) {
-    case PendingMedia::kDisk:
-    case PendingMedia::kFlux: {
-      if (kind == PendingMedia::kFlux && unit != 0) {
-        // Reject BEFORE touching buf: the FDC still holds the current
-        // drive-B buffer, and replacing it here would dangle that pointer.
-        LOG_ERROR("subcycle engine: flux is drive-A-only — swap ignored");
-        b.swap_bytes.clear();
-        break;
-      }
-      // the outgoing disc keeps its writes
-      flush_dirty_media_unit(b, unit, DiscFate::kLeaves);
-      buf = std::move(b.swap_bytes);
-      b.media_path[unit] = std::move(b.swap_path);
-      b.media_entry[unit] = std::move(b.swap_entry);
-      b.swap_path.clear();
-      b.swap_entry.clear();
-      const bool ok = (kind == PendingMedia::kFlux)
-                          ? b.machine.insert_flux(buf.data(), buf.size())
-                          : b.machine.insert_disk(buf.data(), buf.size(), unit);
-      if (ok) {
-        LOG_INFO("subcycle engine: drive "
-                 << drive << " hot-swapped (" << buf.size() << " bytes"
-                 << (kind == PendingMedia::kFlux ? ", flux)" : ")"));
-      } else {
-        LOG_ERROR("subcycle engine: drive "
-                  << drive << " hot-swap rejected (bad image)");
-        b.machine.eject_disk(unit);
-        b.media_path[unit].clear();
-        b.media_entry[unit].clear();
-      }
-      // The host announced the load when it queued it; this is the moment the
-      // FDC actually holds the new disc. A listing pulled in between saw the
-      // outgoing medium, so readers must look again.
-      dsk_media_changed(unit);
-      break;
+// Tries the discs that found no file again. `last_chance`: they go with the
+// process.
+void save_kept_discs(Bridge& b, bool last_chance) {
+  for (auto it = b.kept_discs.begin(); it != b.kept_discs.end();) {
+    const std::string saved = disc_save(*it, disc_rescue_dir, last_chance);
+    if (saved.empty()) {
+      if (last_chance)
+        LOG_ERROR("subcycle engine: CHANGES LOST - " << disc_label(*it) << " ("
+                                                     << it->path
+                                                     << ") could not be saved");
+      ++it;
+      continue;
     }
-    case PendingMedia::kEject:
-      // the outgoing disc keeps its writes
-      flush_dirty_media_unit(b, unit, DiscFate::kLeaves);
-      b.machine.eject_disk(unit);
-      b.media_path[unit].clear();
-      b.media_entry[unit].clear();
-      dsk_media_changed(unit);
-      LOG_INFO("subcycle engine: drive " << drive << " ejected");
-      break;
-    case PendingMedia::kTape: {
-      b.tape_media = std::move(b.swap_bytes);
+    g_disc_saves.fetch_add(1, std::memory_order_acq_rel);
+    tell_saved_elsewhere(*it, saved);
+    it = b.kept_discs.erase(it);
+  }
+  b.kept_retry_in = kKeptRetryFrames;
+}
+
+// A disc kept in memory because no file took it, wanted again: it goes back
+// in the drive instead of what its file holds. Not when the file was
+// replaced since; it is another disc then.
+bool take_kept_disc(Bridge& b, const std::string& path,
+                    const std::string& entry, DiscToSave& out) {
+  const DiscFileStamp now = disc_file_stamp(path);
+  for (auto it = b.kept_discs.end(); it != b.kept_discs.begin();) {
+    --it;  // the newest first
+    if (!disc_same_file(it->path, path) || it->entry != entry) continue;
+    if (now.exists && now != it->stamp) continue;
+    out = std::move(*it);
+    b.kept_discs.erase(it);
+    return true;
+  }
+  return false;
+}
+
+// Brings a queued disc up to date with what was saved since it was read: the
+// disc that just left a drive may have been this very file.
+// Returns true when the disc has writes that are in no file yet.
+bool refresh_incoming_disc(Bridge& b, PendingSwap& in) {
+  DiscToSave kept;
+  if (take_kept_disc(b, in.path, in.entry, kept)) {
+    in.kind = kept.ext == ".dsk" ? PendingMedia::kDisk : PendingMedia::kFlux;
+    in.bytes =
+        in.kind == PendingMedia::kDisk
+            ? std::move(kept.bytes)
+            : flux::to_scp(kept.bytes.data(), kept.bytes.size(), kept.ext);
+    in.stamp = kept.stamp;
+    return true;
+  }
+  if (in.path.empty() || !in.entry.empty() ||
+      in.saves_seen == subcycle_bridge_disc_saves())
+    return false;
+  const DiscFileStamp now = disc_file_stamp(in.path);
+  std::string ext;
+  std::string entry;
+  std::vector<uint8_t> bytes = read_media_file(in.path, ext, entry);
+  if (in.kind == PendingMedia::kFlux && !bytes.empty())
+    bytes = flux::to_scp(bytes.data(), bytes.size(), ext);
+  if (bytes.empty()) return false;
+  in.bytes = std::move(bytes);
+  in.stamp = now;
+  return false;
+}
+
+void apply_disc_swap(Bridge& b, uint8_t unit, PendingSwap in) {
+  const char* drive = unit == 0 ? "A" : "B";
+  if (in.kind == PendingMedia::kNone) return;
+  if (in.kind == PendingMedia::kFlux && unit != 0) {
+    // Reject BEFORE touching the drive's buffer: the FDC still holds it, and
+    // replacing it here would dangle that pointer.
+    LOG_ERROR("subcycle engine: flux is drive-A-only — swap ignored");
+    return;
+  }
+  // the outgoing disc keeps its writes
+  flush_dirty_media_unit(b, unit, DiscFate::kLeaves);
+  if (in.kind == PendingMedia::kEject) {
+    b.machine.eject_disk(unit);
+    b.media_path[unit].clear();
+    b.media_entry[unit].clear();
+    dsk_media_changed(unit);
+    LOG_INFO("subcycle engine: drive " << drive << " ejected");
+    return;
+  }
+  // The same file in the other drive: its writes belong to this disc too.
+  if (in.entry.empty() && disc_same_file(b.media_path[unit ^ 1], in.path))
+    flush_dirty_media_unit(b, unit ^ 1, DiscFate::kStays);
+  const bool unsaved = refresh_incoming_disc(b, in);
+  std::vector<uint8_t>& buf = unit == 0 ? b.media : b.media_b;
+  buf = std::move(in.bytes);
+  b.media_path[unit] = std::move(in.path);
+  b.media_entry[unit] = std::move(in.entry);
+  b.media_stamp[unit] = in.stamp;
+  const bool flux = in.kind == PendingMedia::kFlux;
+  const bool ok = flux ? b.machine.insert_flux(buf.data(), buf.size())
+                       : b.machine.insert_disk(buf.data(), buf.size(), unit);
+  if (ok) {
+    if (unsaved) fdc_media_mark_dirty_unit(b.machine.fdc(), unit);
+    LOG_INFO("subcycle engine: drive " << drive << " hot-swapped ("
+                                       << buf.size() << " bytes"
+                                       << (flux ? ", flux)" : ")"));
+  } else {
+    LOG_ERROR("subcycle engine: drive " << drive
+                                        << " hot-swap rejected (bad image)");
+    b.machine.eject_disk(unit);
+    b.media_path[unit].clear();
+    b.media_entry[unit].clear();
+  }
+  // The host announced the load when it queued it; this is the moment the
+  // FDC actually holds the new disc. A listing pulled in between saw the
+  // outgoing medium, so readers must look again.
+  dsk_media_changed(unit);
+}
+
+void apply_tape_swap(Bridge& b, PendingSwap in) {
+  switch (in.kind) {
+    case PendingMedia::kTape:
+      b.tape_media = std::move(in.bytes);
       if (b.machine.insert_tape(b.tape_media.data(), b.tape_media.size())) {
         LOG_INFO("subcycle engine: cassette inserted (" << b.tape_media.size()
                                                         << " bytes)");
@@ -2321,18 +2430,39 @@ void apply_pending_media(Bridge& b) {
         b.machine.eject_tape();
       }
       break;
-    }
-    case PendingMedia::kTapeEject:
+    case PendingMedia::kEject:
       b.machine.eject_tape();
       b.tape_media.clear();
       LOG_INFO("subcycle engine: cassette ejected");
       break;
     case PendingMedia::kNone:
+    case PendingMedia::kDisk:
+    case PendingMedia::kFlux:
       break;
   }
 }
 
+// Z80 thread, frame boundary: apply the pending hot-swaps (see header).
+void apply_pending_media(Bridge& b) {
+  if (!b.swap_queued.load(std::memory_order_acquire)) return;
+  std::scoped_lock const lock(b.swap_mutex);
+  b.swap_queued.store(false, std::memory_order_relaxed);
+  for (const uint8_t unit : {uint8_t{0}, uint8_t{1}})
+    apply_disc_swap(b, unit, std::exchange(b.swap_disc[unit], PendingSwap{}));
+  apply_tape_swap(b, std::exchange(b.swap_tape, PendingSwap{}));
+}
+
 }  // namespace
+
+void subcycle_bridge_disc_saved_as(uint8_t unit, const std::string& path) {
+  Bridge& b = g_bridge;
+  unit &= 1;
+  if (!b.active || !b.media_entry[unit].empty()) return;
+  std::string& own = b.media_path[unit];
+  if (!own.empty() && !disc_same_file(own, path)) return;
+  own = path;
+  b.media_stamp[unit] = disc_file_stamp(path);
+}
 
 void subcycle_bridge_apply_pending_media() {
   if (!g_bridge.active) return;
@@ -2424,6 +2554,8 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   }
 
   apply_pending_media(b);  // hot-swaps land between frames, never mid-tick
+  if (!b.kept_discs.empty() && --b.kept_retry_in <= 0)
+    save_kept_discs(b, false);
   if (b.mf2_stop.exchange(false, std::memory_order_acq_rel))
     b.machine.mf2_stop_button();  // the red button, between frames
 

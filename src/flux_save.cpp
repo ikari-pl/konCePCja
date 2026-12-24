@@ -188,5 +188,7 @@ bool flux_save_to_file(int unit, SaveFormat fmt, const std::string& path,
     if (err.empty()) err = "no bytes to save";
     return false;
   }
-  return flux_write_file(bytes, path, err);
+  if (!flux_write_file(bytes, path, err)) return false;
+  subcycle_bridge_disc_saved_as(static_cast<std::uint8_t>(unit & 1), path);
+  return true;
 }

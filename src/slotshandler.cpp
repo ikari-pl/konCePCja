@@ -1398,6 +1398,9 @@ int file_load(t_slot& slot) {
     // and for the machine.
     std::vector<uint8_t> disc_bytes;
     std::vector<uint8_t> disc_scp;
+    // Before the read: the disc in the drive may be this same file, and its
+    // unsaved writes reach it only when it leaves the drive.
+    uint64_t const saves_seen = subcycle_bridge_disc_saves();
     if (slot.drive == DRIVE::DSK_A || slot.drive == DRIVE::DSK_B) {
       disc_bytes = slot_bytes();
       int const refused =
@@ -1470,7 +1473,7 @@ int file_load(t_slot& slot) {
       // applies it at the next frame boundary): the bytes the check read.
       const int unit = (slot.drive == DRIVE::DSK_B) ? 1 : 0;
       subcycle_bridge_insert_media(std::move(disc_bytes), false, unit,
-                                   slot.file, zip_inner);
+                                   slot.file, zip_inner, saves_seen);
       announce(true);
     } else if (is_flux) {
       // The sub-cycle FDC eats flux: run the raw file bytes through the unified
@@ -1483,7 +1486,7 @@ int file_load(t_slot& slot) {
         // Transcoded by the check above: no flux, no load, and nothing
         // changed.
         subcycle_bridge_insert_media(std::move(disc_scp), true, 0, slot.file,
-                                     zip_inner);
+                                     zip_inner, saves_seen);
         announce(true);
         return 0;  // flux transcode is the authority: a successful decode is a
                    // successful load even when the sector-view loader
