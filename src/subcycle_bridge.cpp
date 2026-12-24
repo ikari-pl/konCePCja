@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -70,7 +71,8 @@ extern byte* memmap_ROM[256];  // host-loaded 16K expansion ROM images
 extern t_CPC CPC;
 extern std::string chROMFile[4];  // per-model system ROM names (kon_cpc_ja.cpp)
 extern std::unique_ptr<byte[]>
-    pbCartridgeImage;  // parsed CPR banks (cartridge.cpp)
+    pbCartridgeImage;                  // parsed CPR banks (cartridge.cpp)
+extern std::vector<byte> pbTapeImage;  // the tape's blocks, header stripped
 extern t_z80regs z80;  // host view buffers, filled by debug_sync
 extern t_CRTC CRTC;
 extern t_GateArray GateArray;
@@ -416,6 +418,25 @@ void load_ram(Bridge& b, const unsigned char* src, size_t len) {
 
 namespace {
 void pgx_plug(Bridge& b);  // the PicoGX save channel (defined below)
+
+// The tape the host holds, in the new machine's deck: one named on the
+// command line was loaded before there was a machine, and a rebuild starts
+// with an empty deck.
+void attach_host_tape(Bridge& b) {
+  b.tape_media.clear();
+  if (pbTapeImage.empty()) return;
+  static const uint8_t kHeader[10] = {'Z', 'X', 'T',  'a', 'p',
+                                      'e', '!', 0x1A, 1,   20};
+  b.tape_media.assign(std::begin(kHeader), std::end(kHeader));
+  b.tape_media.insert(b.tape_media.end(), pbTapeImage.begin(),
+                      pbTapeImage.end());
+  if (b.machine.insert_tape(b.tape_media.data(), b.tape_media.size())) {
+    LOG_INFO("subcycle engine: cassette inserted (" << b.tape_media.size()
+                                                    << " bytes)");
+  } else {
+    LOG_ERROR("subcycle engine: cannot attach the tape");
+  }
+}
 }  // namespace
 
 bool subcycle_bridge_start(const unsigned char* power_on_ram,
@@ -561,6 +582,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   b.media_path[1].clear();
   b.media_entry[0].clear();
   b.media_entry[1].clear();
+  attach_host_tape(b);
   if (!CPC.driveA.file.empty()) {
     // Every flux container (.ipf/.raw/.scp/.hfe/.a2r) goes through the unified
     // content-sniffing dispatcher (flux::to_scp) into an in-memory SCP capture

@@ -4687,6 +4687,31 @@ def test_disk_load_over_dirty_disc_flushes_to_its_own_file():
         return True
 
 
+def test_tape_from_the_command_line_is_in_the_deck():
+    """A tape named on the command line is loaded before the machine is
+    built, and a rebuild empties the deck: it must be put in both times."""
+    print("Running command-line tape test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start(str(PROJECT_ROOT / 'test_tapes'
+                             / 'valid-minimal.cdt')):
+            print("FAIL: Could not start emulator")
+            return False
+        for step in ('start', 'config apply'):
+            if step != 'start':
+                ok, resp = emu.ipc.send_command(step)
+                if not ok:
+                    print(f"FAIL: {step}: {resp}")
+                    return False
+            ok, deck = emu.ipc.send_command('tape status')
+            if not ok or 'attached=1' not in deck:
+                print(f"FAIL: after {step}: {deck!r}")
+                return False
+
+    print("PASS: the tape is in the deck")
+    return True
+
+
 def test_disk_failed_load_does_not_redirect_write_back():
     """A load that fails leaves the old disc in the drive; its unsaved writes
     still belong to its own file, not to the file that failed to load
@@ -6360,6 +6385,7 @@ def main():
         test_disk_status_save_eject,
         test_disk_eject_flushes_dirty_writes,
         test_disk_load_over_dirty_disc_flushes_to_its_own_file,
+        test_tape_from_the_command_line_is_in_the_deck,
         test_disk_failed_load_does_not_redirect_write_back,
         test_zipped_disc_write_back_goes_beside_the_archive,
         test_zipped_disc_keeps_its_writes_over_a_machine_rebuild,
