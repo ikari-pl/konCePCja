@@ -407,6 +407,9 @@ bool read_exact(FILE* pfile, byte* dst, size_t size) {
   return fread(dst, size, 1, pfile) == 1;
 }
 
+// Bytes in a sector of size code N. The FDC takes every code above 7 as 8.
+dword dsk_size_from_code(byte code) { return 0x80u << std::min<int>(code, 8); }
+
 // Parses one "Track-Info" block (header + sector table + data) into `track`.
 // Standard images give every sector the same size and every track the same
 // data length (`track_size`); extended images store per-sector sizes in the
@@ -433,25 +436,49 @@ int dsk_load_track(FILE* pfile, t_track& track, dword track_size, bool extended,
     return ERR_DSK_SECTORS;
   }
 
+  if (!extended && sectors > 0 && header[0x14] > 7) {
+    LOG_ERROR("DSK track with sector size code "
+              << static_cast<int>(header[0x14]) << ", expected 7 or less");
+    return ERR_DSK_INVALID;
+  }
+  const dword standard_size =
+      sectors > 0 ? dsk_size_from_code(header[0x14]) : 0;
+
+  // Where a sector's data starts in the track. The sector table can add up to
+  // more than the track holds, so a sector past the end starts at the end.
+  dword starts[DSK_SECTORMAX] = {};
+  // The disc tools read a whole sector of the size its ID names (the M4 board
+  // 512 bytes) from any of the stored copies, and an image may store less than
+  // that: the buffer covers a read from the end of every sector.
+  dword alloc = track_size;
+  dword start = 0;
+  const byte* info = header + 0x18;
+  for (dword sector = 0; sector < sectors; sector++, info += 8) {
+    dword const stored_size =
+        extended ? (info[6] + (info[7] << 8)) : standard_size;
+    dword const read_size = std::max(dword{512}, dsk_size_from_code(info[3]));
+    starts[sector] = start;
+    alloc = std::max(alloc, start + stored_size + read_size);
+    start = std::min(start + stored_size, track_size);
+  }
+
   track.sectors = sectors;
   track.size = track_size;
-  track.data = new byte[track_size];  // sector data lives in one buffer
+  track.data = new byte[alloc]();  // sector data lives in one buffer
 
-  const dword standard_size = 0x80 << header[0x14];
-  const byte* info = header + 0x18;
-  byte* sector_data = track.data;
+  info = header + 0x18;
   for (dword sector = 0; sector < sectors; sector++, info += 8) {
     t_sector& s = track.sector[sector];
     memcpy(s.CHRN, info, 4);       // C, H, R, N
     memcpy(s.flags, info + 4, 2);  // ST1 & ST2
-    dword const real_size = extended ? (0x80 << info[3]) : standard_size;
+    dword const real_size =
+        extended ? dsk_size_from_code(info[3]) : standard_size;
     dword const stored_size =
         extended ? (info[6] + (info[7] << 8)) : standard_size;
     // NOLINTNEXTLINE(readability-suspicious-call-argument): argument order
     // verified correct
     s.setSizes(real_size, stored_size);
-    s.setData(sector_data);
-    sector_data += stored_size;
+    s.setData(track.data + starts[sector]);
     LOG_DEBUG("Sector " << sector << " size: " << stored_size << " real size: "
                         << real_size << " CHRN: " << chrn_to_string(s.CHRN));
   }
@@ -486,11 +513,15 @@ int dsk_parse(FILE* pfile, t_drive* drive) {
       std::min<unsigned int>(drive->tracks, DSK_TRACKMAX);  // limit to maximum
 
   LOG_DEBUG("with " << drive->tracks << " tracks");
+  if (drive->tracks == 0) {
+    LOG_ERROR("DSK header has no tracks");
+    return ERR_DSK_INVALID;
+  }
 
   drive->sides = extended ? (dsk_header[0x31] & 3) : dsk_header[0x31];
-  if (drive->sides > DSK_SIDEMAX) {
-    LOG_ERROR("DSK header has " << drive->sides << " sides, expected "
-                                << DSK_SIDEMAX << " or less");
+  if (drive->sides < 1 || drive->sides > DSK_SIDEMAX) {
+    LOG_ERROR("DSK header has " << drive->sides << " sides, expected 1 to "
+                                << DSK_SIDEMAX);
     return ERR_DSK_SIDES;
   }
   LOG_DEBUG("with " << drive->sides << " sides");
@@ -504,6 +535,11 @@ int dsk_parse(FILE* pfile, t_drive* drive) {
   // per-track lengths (in 256-byte units, header included) follow at 0x34.
   const dword standard_track_size = dsk_header[0x32] + (dsk_header[0x33] << 8);
   const byte* track_size_table = dsk_header + 0x34;
+  if (!extended && standard_track_size < 0x100) {
+    LOG_ERROR("DSK track size " << standard_track_size
+                                << " is smaller than its own header");
+    return ERR_DSK_INVALID;
+  }
 
   for (dword track = 0; track < drive->tracks; track++) {
     for (dword side = 0; side <= drive->sides; side++) {
