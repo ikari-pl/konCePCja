@@ -15,7 +15,8 @@ struct PendingKeyRelease {
 };
 
 // The local machine's keys between the host and the matrix: holds a release
-// back until the firmware has read the key (keyboard support mode).
+// back until the firmware has read the key (keyboard support mode), and keeps
+// SHIFT and CONTROL right while several keys are down.
 //
 // Called by the window's thread (keys) and by the frame runner (scans,
 // update()); mutex_ guards all of it. Lock order: g_pause_mutex (the frame
@@ -30,6 +31,11 @@ class KeyboardManager {
                       std::atomic<byte> keyboard_matrix[]);
   void handle_keyup(CPCScancode scancode, std::atomic<byte> keyboard_matrix[],
                     bool release_modifiers, dword current_frame);
+  // Straight into the matrix, no release held back.
+  void apply_direct(CPCScancode scancode, std::atomic<byte> keyboard_matrix[],
+                    bool pressed, bool release_modifiers);
+  // The key is down and no release of it is waiting.
+  bool is_held(CPCScancode scancode) const;
   void update(std::atomic<byte> keyboard_matrix[], dword current_frame);
   void notify_scanned(int line);
   // engine=1 variant: `read_value` is the published snapshot the firmware
@@ -39,7 +45,8 @@ class KeyboardManager {
   void notify_scanned(int line, byte read_value);
 
  private:
-  std::mutex mutex_;  // everything below
+  mutable std::mutex mutex_;  // everything below
+  ModifierLines modifiers_;
   std::vector<PendingKeyRelease> pending_releases;
 
   // For Buffered mode

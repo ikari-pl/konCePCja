@@ -10,8 +10,6 @@ namespace remote {
 namespace {
 
 constexpr int kRows = 10;  // the rows the CPC scans
-constexpr byte kShiftScancode = 0x25;
-constexpr byte kControlScancode = 0x27;
 // The same notice is not repeated sooner than this.
 constexpr std::int64_t kNoticeEveryMs = 3000;
 
@@ -48,31 +46,29 @@ std::int64_t now_ms() {
 
 }  // namespace
 
-std::vector<kcpc::KeyRequest> key_lines(CPCScancode key, bool pressed,
-                                        bool release_modifiers) {
+std::vector<kcpc::KeyRequest> key_lines_with(
+    CPCScancode key, bool pressed, std::optional<CPCScancode> modifiers) {
   std::vector<kcpc::KeyRequest> out;
   if (static_cast<byte>(key) == 0xff) return out;
   auto const line = static_cast<byte>(key);
-  // As applyKeypressDirect(): a press drives SHIFT and CONTROL to exactly
-  // what the combination needs; a release lets them go only when asked. The
-  // modifiers go before a pressed key and after a released one (see "Order"
-  // in the header).
-  if (pressed) {
-    add_line(out, kShiftScancode, (key & MOD_CPC_SHIFT) != 0);
-    add_line(out, kControlScancode, (key & MOD_CPC_CTRL) != 0);
-    // SHIFT or CONTROL itself: locally the modifier write comes last and
-    // wins, so its line is already as the local path leaves it.
-    if (line != kShiftScancode && line != kControlScancode) {
-      add_line(out, line, true);
-    }
-  } else {
-    add_line(out, line, false);
-    if (release_modifiers) {
-      if (line != kShiftScancode) add_line(out, kShiftScancode, false);
-      if (line != kControlScancode) add_line(out, kControlScancode, false);
-    }
+  // The modifiers go before a pressed key and after a released one (see
+  // "Order" in the header). When the key is SHIFT or CONTROL itself, its line
+  // is among them.
+  bool const own_line =
+      !modifiers || (line != kShiftScancode && line != kControlScancode);
+  if (own_line && !pressed) add_line(out, line, false);
+  if (modifiers) {
+    add_line(out, kShiftScancode, (*modifiers & MOD_CPC_SHIFT) != 0);
+    add_line(out, kControlScancode, (*modifiers & MOD_CPC_CTRL) != 0);
   }
+  if (own_line && pressed) add_line(out, line, true);
   return out;
+}
+
+std::vector<kcpc::KeyRequest> key_lines(CPCScancode key, bool pressed,
+                                        bool release_modifiers) {
+  return key_lines_with(key, pressed,
+                        keypress_modifiers(key, pressed, release_modifiers));
 }
 
 std::vector<std::string> autocmd_to_text(const std::string& autocmd,
@@ -143,14 +139,27 @@ void RemoteInputSink::key(CPCScancode key, bool pressed,
 
 void RemoteInputSink::key_direct(CPCScancode key, bool pressed,
                                  bool release_modifiers) {
-  std::vector<InputOp> event;
-  for (const kcpc::KeyRequest& k : key_lines(key, pressed, release_modifiers)) {
-    InputOp op;
-    op.kind = InputOp::Kind::kKey;
-    op.key = k;
-    event.push_back(op);
+  if (static_cast<byte>(key) == 0xff) return;
+  InputQueued queued = InputQueued::kQueued;
+  {
+    // Held across the queueing: two threads' keys reach the core in the
+    // order the modifiers were worked out in.
+    std::scoped_lock const lock(keys_mutex_);
+    std::optional<CPCScancode> modifiers =
+        pressed ? modifiers_.press(key) : modifiers_.release(key);
+    if (!pressed && !release_modifiers) modifiers.reset();
+    std::vector<InputOp> event;
+    for (const kcpc::KeyRequest& k : key_lines_with(key, pressed, modifiers)) {
+      InputOp op;
+      op.kind = InputOp::Kind::kKey;
+      op.key = k;
+      event.push_back(op);
+    }
+    if (event.empty()) return;
+    queued = session_.post_input(std::move(event));
   }
-  if (!event.empty()) post(std::move(event));
+  // Said for what the user did, not for each release that follows it.
+  if (queued != InputQueued::kQueued && pressed) tell(queued);
 }
 
 void RemoteInputSink::type_autocmd(const std::string& text) { type_text(text); }
@@ -204,17 +213,14 @@ InputQueued RemoteInputSink::type_text(const std::string& autocmd,
 void RemoteInputSink::release_all() {
   InputOp op;
   op.kind = kFocusRelease;
-  std::vector<InputOp> event;
-  event.push_back(op);
-  post(std::move(event));
+  std::scoped_lock const lock(keys_mutex_);
+  modifiers_.clear();
+  session_.post_input(std::move(op));
 }
 
 InputQueued RemoteInputSink::post(std::vector<InputOp> event) {
-  bool press = false;
-  for (const InputOp& op : event) press = press || !op.is_release();
   InputQueued const queued = session_.post_input(std::move(event));
-  // Said for what the user did, not for each release that follows it.
-  if (queued != InputQueued::kQueued && press) tell(queued);
+  if (queued != InputQueued::kQueued) tell(queued);
   return queued;
 }
 
