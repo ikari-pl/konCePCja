@@ -28,6 +28,7 @@
 #include "gfx_finder.h"
 #include "hw_views.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_ui.h"
 #include "imgui_ui_testable.h"
 #include "koncepcja.h"
@@ -365,12 +366,20 @@ void DevToolsUI::render() {
 
   static_assert(kDevToolsWindowCount == NUM_WINDOWS, "one timing per window");
   const Slot* const slot = slots();
+  ImGuiContext const& g = *ImGui::GetCurrentContext();
+  int const first_begun = g.WindowsActiveCount;
   for (int i = 0; i < kDevToolsWindowCount; ++i) {
     drawn_[i] =
         this->*slot[i].shown && (all || kDevToolsWindows[i].on_the_wire);
     time_window(i, kDevToolsWindows[i].timing_name, drawn_[i],
                 [&] { (this->*slot[i].render)(); });
   }
+
+  // Every window begun by the loop is one of ours, children and popups too.
+  ImGuiWindow const* const focused = g.NavWindow;
+  has_keyboard_focus_ = focused != nullptr &&
+                        focused->LastFrameActive == g.FrameCount &&
+                        focused->BeginOrderWithinContext >= first_begun;
 
   // Per-window reset latches are cleared inside apply_default_window_layout()
   // as each window lays out, so no global clear is needed here — closed

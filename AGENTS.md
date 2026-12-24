@@ -630,8 +630,11 @@ Breakpoints, Symbols, Disc Tools, …), listed in the Window menu.
   `dbg_step_*` helpers in `src/imgui_ui.cpp`), and `debug_step_controls()`
   (`src/imgui_ui_testable.h`) decides for both when stepping is allowed
   (paused, no step walk running).
-  While a DevTools window has keyboard focus: F7 Step In, Shift+F7 Step Over,
-  Shift+F11 Step Out, F5 run/pause.
+  While a DevTools window or the toolbar has keyboard focus: F7 Step In,
+  Shift+F7 Step Over, Shift+F11 Step Out, F5 run/pause. Those presses do not
+  reach the emulator's own bindings (F5 Reset, F7 joystick emulation): both
+  event loops ask `ui_host().debugger_takes_key()`, and `debugger_key_for()`
+  (`src/imgui_ui_testable.h`) is the one table of the keys.
 - **Disc Tools**: the Files listing rebuilds on its own when the drive gets a
   different medium (load, swap, eject), keyed on `dsk_media_generation()`.
 

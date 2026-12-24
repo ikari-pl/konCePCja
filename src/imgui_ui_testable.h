@@ -283,6 +283,32 @@ inline DebugStepControls debug_step_controls(bool paused, bool walk_running,
   return c;
 }
 
+// ── Debugger keys ───────────────────────────────────────────────────────────
+// Which debugger command F<f_key> is, when a DevTools window has the keyboard.
+// One table for the ImGui shortcuts that run the command and the event loops
+// that must keep the key from the emulator, so the two cannot disagree.
+enum class DebuggerKey : std::uint8_t {
+  None,
+  RunPause,
+  StepIn,
+  StepOver,
+  StepOut
+};
+inline DebuggerKey debugger_key_for(int f_key, bool shift,
+                                    bool other_modifier) {
+  if (other_modifier) return DebuggerKey::None;
+  switch (f_key) {
+    case 5:
+      return shift ? DebuggerKey::None : DebuggerKey::RunPause;
+    case 7:
+      return shift ? DebuggerKey::StepOver : DebuggerKey::StepIn;
+    case 11:
+      return shift ? DebuggerKey::StepOut : DebuggerKey::None;
+    default:
+      return DebuggerKey::None;
+  }
+}
+
 // ── Toast placement ─────────────────────────────────────────────────────────
 // Toasts stack upward from the bottom-right of the viewport the user is
 // looking at (beads-ar4). The work rect is that viewport's usable area; the

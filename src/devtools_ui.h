@@ -61,6 +61,8 @@ class DevToolsUI {
   const WindowTiming* window_timings() const { return window_timings_; }
   bool is_window_open(const std::string& name) const;
   bool any_window_open() const;
+  // Whether one of these windows was the focused one when last drawn.
+  bool has_keyboard_focus() const { return has_keyboard_focus_; }
   bool* window_ptr(const std::string& name);
   void navigate_disassembly(word addr);
   void navigate_to(word addr, NavTarget target);
@@ -124,6 +126,7 @@ class DevToolsUI {
   };
   static const Slot* slots();
   bool drawn_[NUM_WINDOWS] = {};
+  bool has_keyboard_focus_ = false;
 
   dbg::IDebugTarget* target_override_ = nullptr;
   // The target of the frame being drawn, set at the top of render().

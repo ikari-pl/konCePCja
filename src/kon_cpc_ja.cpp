@@ -6654,7 +6654,8 @@ int koncpc_main(int argc, char** argv) {
              event.type == SDL_EVENT_MOUSE_WHEEL);
         bool const is_virtual_key = is_key_event && event.key.windowID == 0;
 
-        bool const ui_wants_kbd = ui.any_keyboard_ui_active();
+        bool const ui_wants_kbd =
+            ui.any_keyboard_ui_active() || ui.debugger_takes_key(event);
 
         if (((is_key_event && !is_virtual_key) && ui_wants_kbd) ||
             (is_text_event && ui_wants_kbd) ||

@@ -18,6 +18,7 @@
 // So these tests install real RAM, populate the debugger's tables, and only
 // then render.
 
+#include <SDL3/SDL_events.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -38,6 +39,8 @@
 #include "hw/probe.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "imgui_ui.h"
+#include "imgui_ui_host.h"
 #include "koncepcja.h"
 #include "slotshandler.h"
 #include "subcycle/machine.h"
@@ -1061,6 +1064,105 @@ TEST_F(DevToolsRenderTest, SelectedByteLeavesDigitsTypedElsewhereAlone) {
   type_keys(gui_, render, "bed");
   EXPECT_FALSE(ImGui::GetIO().WantTextInput)
       << "the byte editor took the keyboard";
+}
+
+// -----------------------------------------------
+// The debugger keys against the emulator's (F5 is also Reset)
+// -----------------------------------------------
+
+namespace {
+SDL_Event key_down(SDL_Keycode key, SDL_Keymod mod = SDL_KMOD_NONE) {
+  SDL_Event ev{};
+  ev.type = SDL_EVENT_KEY_DOWN;
+  ev.key.key = key;
+  ev.key.mod = mod;
+  return ev;
+}
+
+// The application's DevTools, with only Registers open, beside one window
+// that is not DevTools'.
+class DebuggerKeys : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    bool* const shown = g_devtools_ui.window_ptr("registers");
+    saved_shown_ = *shown;
+    *shown = true;
+    frames(3);
+  }
+  void TearDown() override {
+    *g_devtools_ui.window_ptr("registers") = saved_shown_;
+    frames(1);
+  }
+  void frames(int n) {
+    gui_.settled_frames(
+        [this] {
+          g_devtools_ui.render();
+          imgui_debugger_shortcuts();
+          ImGui::Begin("Not DevTools");
+          ImGui::InputText("##text", text_, sizeof(text_));
+          ImGui::End();
+        },
+        n);
+  }
+  void focus(const char* window) {
+    ImGui::SetWindowFocus(window);
+    frames(2);
+  }
+  void press(ImGuiKey key) {
+    ImGui::GetIO().AddKeyEvent(key, true);
+    frames(1);
+    ImGui::GetIO().AddKeyEvent(key, false);
+    frames(1);
+  }
+
+  TestRam ram_;
+  HeadlessImGui gui_;
+  ImGuiUiHost host_;
+  char text_[8] = "";
+  bool saved_shown_ = false;
+};
+}  // namespace
+
+TEST_F(DebuggerKeys, AreKeptFromTheEmulatorWhileDevToolsHasTheKeyboard) {
+  focus("Registers");
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F5)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F7)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F7, SDL_KMOD_LSHIFT)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F11, SDL_KMOD_RSHIFT)));
+  // Caps Lock is a modifier to SDL, not to the user.
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F5, SDL_KMOD_CAPS)));
+
+  // Everything else still reaches the emulator, F11 (Paste) included.
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F11)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5, SDL_KMOD_LSHIFT)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5, SDL_KMOD_LCTRL)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F12)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_A)));
+  SDL_Event up = key_down(SDLK_F5);
+  up.type = SDL_EVENT_KEY_UP;
+  EXPECT_FALSE(host_.debugger_takes_key(up));
+}
+
+TEST_F(DebuggerKeys, StayTheEmulatorsWhenDevToolsIsOnlyOpen) {
+  PausedFlag const running(false);
+  focus("Not DevTools");
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5)));
+  press(ImGuiKey_F5);
+  EXPECT_FALSE(cpc_announced_stopped());
+
+  ImGui::SetWindowFocus(nullptr);
+  frames(2);
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5)));
+}
+
+TEST_F(DebuggerKeys, F5PausesAndRunsTheMachine) {
+  PausedFlag const running(false);
+  focus("Registers");
+  press(ImGuiKey_F5);
+  EXPECT_TRUE(cpc_announced_stopped());
+  press(ImGuiKey_F5);
+  EXPECT_FALSE(cpc_announced_stopped());
 }
 
 TEST_F(DevToolsRenderTest, GraphicsFinderPaintWaitsForAnotherHolder) {

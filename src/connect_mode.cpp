@@ -675,7 +675,10 @@ void toggle_fullscreen() {
 void handle_event(const SDL_Event& event) {
   switch (event.type) {
     case SDL_EVENT_KEY_DOWN: {
-      if (ui_host().any_keyboard_ui_active()) break;
+      if (ui_host().any_keyboard_ui_active() ||
+          ui_host().debugger_takes_key(event)) {
+        break;
+      }
       // The host's chords (Cmd/Ctrl+K/O/S) are the frontend's and never
       // reach the CPC, as locally; their actions need a local machine or the
       // machine-control slice (beads-3sp.5), so they do nothing here yet.
