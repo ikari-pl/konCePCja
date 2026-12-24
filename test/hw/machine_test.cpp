@@ -466,3 +466,116 @@ TEST(SubcycleMachine, EachPsgChannelReachesItsSideOfTheStereoPair) {
   EXPECT_NEAR(b.left, 4340, 200);
   EXPECT_NEAR(b.left, b.right, 1);
 }
+
+// Breakpoints keep the Fast tier: its batch hands over before an instruction
+// whose opcode fetches hit an exec breakpoint, and the per-cycle remainder
+// latches the hit. Fast and Wake twins must stop at the same master cycle with
+// the same registers: at the second opcode byte after CB and ED, at the CB of
+// DD CB d op (not at its opcode byte, a plain read), and at 0x0038 when the
+// interrupt is taken, and have painted the same frame so far. A breakpoint
+// that is never reached must leave the frames batched.
+TEST(SubcycleMachine, FastStopsAtBreakpointsWhereWakeDoes) {
+  std::vector<uint8_t> rom = read_file("rom/cpc6128.rom");
+  if (rom.size() < 0x8000) rom = read_file("../rom/cpc6128.rom");
+  if (rom.size() < 0x8000) GTEST_SKIP() << "rom/cpc6128.rom not found";
+
+  struct Side {
+    subcycle::Machine m;
+    std::vector<uint8_t> fb = std::vector<uint8_t>(
+        static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3);
+  };
+  Side fast, wake;
+  for (Side* s : {&fast, &wake}) {
+    ASSERT_TRUE(s->m.build(rom.data(), rom.size()));
+    s->m.attach_framebuffer(s->fb.data(), subcycle::kFbWidth,
+                            subcycle::kFbHeight);
+  }
+  fast.m.set_run_tier(subcycle::Machine::RunTier::Fast);
+  wake.m.set_run_tier(subcycle::Machine::RunTier::Wake);
+  for (int f = 0; f < 100; ++f)
+    for (Side* s : {&fast, &wake}) s->m.run_frame();  // to BASIC's Ready
+
+  // Armed but never reached: the Fast twin still batches its frames.
+  for (Side* s : {&fast, &wake})
+    ASSERT_EQ(probe_add_exec(s->m.probe(), 0x7000), 0);
+  const uint32_t batched = fast.m.fast_frames_run();
+  for (int f = 0; f < 10; ++f)
+    for (Side* s : {&fast, &wake}) s->m.run_frame();
+  EXPECT_GE(fast.m.fast_frames_run(), batched + 9);
+  EXPECT_FALSE(fast.m.probe_hit(nullptr));
+  EXPECT_EQ(fast.fb, wake.fb);
+
+  const uint8_t prog[] = {
+      0xDD, 0x21, 0x00, 0x90,  // 8000 LD IX,#9000
+      0xCB, 0x47,              // 8004 BIT 0,A       (M1 at 8004, 8005)
+      0xDD, 0xCB, 0x00, 0x46,  // 8006 BIT 0,(IX+0)  (M1 at 8006, 8007 only)
+      0xED, 0x44,              // 800A NEG           (M1 at 800A, 800B)
+      0x06, 0x40,              // 800C LD B,#40
+      0x10, 0xFE,              // 800E DJNZ $
+      0x18, 0xEE,              // 8010 JR #8000
+  };
+  // As PlusCartBoot.FastTierMatchesWakeOnMidFrameModeSplits: the side that
+  // would begin first gets NOPs before the program.
+  const auto start = [](const Side* s) {
+    const uint64_t t = s->m.regs().tstates;
+    return (t & 3) == 0 ? t : (t | 3) + 5;
+  };
+  const uint64_t begin = std::max(start(&fast), start(&wake));
+  for (Side* s : {&fast, &wake}) {
+    const uint64_t nops = (begin - start(s)) / 4;
+    ASSERT_LT(nops, 16u);
+    const uint16_t entry = static_cast<uint16_t>(0x8000 - nops);
+    for (uint16_t a = entry; a < 0x8000; ++a) s->m.poke_mem(a, 0x00);
+    for (size_t i = 0; i < sizeof(prog); ++i)
+      s->m.poke_mem(static_cast<uint16_t>(0x8000 + i), prog[i]);
+    Z80Regs r = s->m.regs();
+    r.pc = entry;
+    s->m.set_regs(r);
+    for (uint16_t a : {0x8005, 0x8007, 0x8009, 0x800B, 0x0038})
+      ASSERT_EQ(probe_add_exec(s->m.probe(), a), 0);
+  }
+
+  struct Stop {
+    uint16_t addr;
+    uint64_t master;
+    Z80Regs r;
+    std::vector<uint8_t> fb;  // the frame painted so far
+  };
+  const auto stops = [](Side* s, int n) {
+    std::vector<Stop> out;
+    for (int f = 0; f < 4000 && static_cast<int>(out.size()) < n; ++f) {
+      s->m.run_frame();
+      ProbeHit hit{};
+      if (!s->m.probe_hit(&hit)) continue;
+      out.push_back({hit.addr, s->m.master_cycle(), s->m.regs(), s->fb});
+      s->m.probe_resume();
+    }
+    return out;
+  };
+  const std::vector<Stop> a = stops(&fast, 40);
+  const std::vector<Stop> b = stops(&wake, 40);
+  ASSERT_EQ(a.size(), 40u);
+  ASSERT_EQ(b.size(), 40u);
+  bool seen[4] = {};
+  for (size_t i = 0; i < a.size(); ++i) {
+    EXPECT_EQ(a[i].addr, b[i].addr) << "stop " << i;
+    EXPECT_EQ(a[i].master, b[i].master) << "stop " << i;
+    // tstates is left out: set_regs zeroed it at the two sides' own
+    // starting points (a µs apart at most).
+    const Z80Regs& x = a[i].r;
+    const Z80Regs& y = b[i].r;
+    EXPECT_TRUE(x.pc == y.pc && x.sp == y.sp && x.af == y.af && x.bc == y.bc &&
+                x.de == y.de && x.hl == y.hl && x.ix == y.ix && x.iy == y.iy &&
+                x.r == y.r && x.iff1 == y.iff1 &&
+                x.instr_count - a[0].r.instr_count ==
+                    y.instr_count - b[0].r.instr_count)
+        << "stop " << i << " at " << a[i].addr;
+    EXPECT_TRUE(a[i].fb == b[i].fb) << "stop " << i << ": the frame so far";
+    EXPECT_NE(a[i].addr, 0x8009) << "an operand read is not a fetch";
+    if (a[i].addr == 0x8005) seen[0] = true;
+    if (a[i].addr == 0x8007) seen[1] = true;
+    if (a[i].addr == 0x800B) seen[2] = true;
+    if (a[i].addr == 0x0038) seen[3] = true;
+  }
+  EXPECT_TRUE(seen[0] && seen[1] && seen[2] && seen[3]);
+}

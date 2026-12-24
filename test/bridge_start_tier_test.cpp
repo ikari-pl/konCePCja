@@ -39,6 +39,7 @@ class BridgeStartTierTest : public testing::Test {
     CPC.model = 2;  // chROMFile[2] == "cpc6128.rom"
     CPC.ram_size = 128;
     z80_clear_breakpoints();
+    z80_clear_watchpoints();
     if (subcycle_bridge_tier_env_pinned() != 0)
       GTEST_SKIP() << "KONCPC_TIER / KONCPC_WAKE pins the tier";
   }
@@ -46,6 +47,7 @@ class BridgeStartTierTest : public testing::Test {
   void TearDown() override {
     if (started_) subcycle_bridge_stop();
     z80_clear_breakpoints();
+    z80_clear_watchpoints();
     subcycle_bridge_set_tier_policy(saved_policy_);
     CPC.rom_path = saved_rom_path_;
     CPC.model = saved_model_;
@@ -79,12 +81,19 @@ TEST_F(BridgeStartTierTest, AStartedMachineIsInThePolicysTier) {
   EXPECT_EQ("fast", tier_after_start(BridgeTierPolicy::Fast));
 }
 
-// Auto drops to Wake while a breakpoint is set: a breakpoint loaded before
-// the machine is built must count from the first frame, and in the manifest.
-TEST_F(BridgeStartTierTest, AutoWithABreakpointStartsInWake) {
-  z80_add_breakpoint(0x4000);
+// Auto drops to Wake while a watchpoint is set: one loaded before the
+// machine is built must count from the first frame, and in the manifest.
+TEST_F(BridgeStartTierTest, AutoWithAWatchpointStartsInWake) {
+  z80_add_watchpoint(0x4000, 1, WRITE);
   EXPECT_EQ("wake", tier_after_start(BridgeTierPolicy::Auto));
-  z80_clear_breakpoints();
+  z80_clear_watchpoints();
+  EXPECT_EQ("fast", tier_after_start(BridgeTierPolicy::Auto));
+}
+
+// A breakpoint keeps Auto on Fast: the batch hands over before its fetch
+// (SubcycleMachine.FastStopsAtBreakpointsWhereWakeDoes).
+TEST_F(BridgeStartTierTest, AutoWithABreakpointStaysFast) {
+  z80_add_breakpoint(0x4000);
   EXPECT_EQ("fast", tier_after_start(BridgeTierPolicy::Auto));
 }
 

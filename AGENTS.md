@@ -761,7 +761,7 @@ model=2           # 0=464, 1=664, 2=6128, 3=6128+
 crtc_type=-1      # -1 = the model's own; 0-3 = that type for every model, reset included
 ram_size=128      # RAM in KB: 64, 128, 192, 256, 320, 512, 576 … 4160
 speed=4           # Clock speed MHz
-run_tier=0        # 0=auto (Fast; drops to Wake while any breakpoint/watchpoint/IO-BP is set),
+run_tier=0        # 0=auto (Fast; drops to Wake while any watchpoint/IO-BP is set),
                   # 1=fast, 2=wake, 3=soldered, 4=faithful. Shift+F9 cycles auto→fast→wake;
                   # `tier` on IPC reads/sets it; KONCPC_TIER / KONCPC_WAKE pin it.
 

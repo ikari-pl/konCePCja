@@ -1681,6 +1681,33 @@ uint8_t Machine::fsb_int_ack(void* ctx, uint64_t now) {
   return vector;
 }
 
+// Whether the instruction starting at `pc` makes an opcode fetch (an M1, the
+// probe's PROBE_HIT_EXEC edge) at an exec breakpoint: its own, those of its
+// DD/FD prefixes, and the second opcode byte after CB or ED (after DD/FD CB the
+// displacement and the opcode are plain reads).
+bool Machine::fs_fetches_exec_bp(uint16_t pc) const {
+  if (probe_exec_within(&prdev_, pc, 6) == 0) return false;  // the usual case
+  uint16_t a = pc;
+  bool indexed = false;
+  for (int k = 0; k < 5; ++k, ++a) {
+    if (probe_exec_at(&prdev_, a) != 0) return true;
+    // Code under the Plus register page: no side-effect-free view of it,
+    // so hand over (the per-cycle remainder decides).
+    if (fs_asic_on_ && a >= 0x4000 && a < 0x8000 &&
+        asic_page_armed(&adev_) != 0)
+      return true;
+    const uint8_t op = mem_peek_cpu(&mdev_, a);  // no read side effects
+    if (op == 0xDD || op == 0xFD) {
+      indexed = true;
+      continue;
+    }
+    if (op == 0xED || (op == 0xCB && !indexed))
+      return probe_exec_at(&prdev_, static_cast<uint16_t>(a + 1)) != 0;
+    return false;
+  }
+  return probe_exec_at(&prdev_, a) != 0;
+}
+
 bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   // ENTRY CONTRACT (checked by the caller): the Z80 sits at a clean boundary
   // (z80_batch_ready) with the committed bus at clk.phase == 0, every device
@@ -1730,11 +1757,20 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
                        fs_t0_,
                        fs_asic_on_ ? &Machine::fsb_defer_write : nullptr};
 
+  const bool exec_bp = probe_armed(&prdev_) != 0;  // exec only: the gate
   int exit_irq = -1;  // sample retained if a frame ends during the poll below
   const long bound = kMasterPerFrame;  // instruction-count safety bound
   for (long guard = 0; guard < bound && !fs_cut_ && !fs_bail_; ++guard) {
     const uint64_t rel = z80_batch_tstates(&zdev_) - fs_t0_;
     const bool halted = z80_batch_halted(&zdev_) != 0;
+    // The next instruction fetches at an exec breakpoint: hand over before it
+    // (a halted CPU makes no fetches). Taking an interrupt here instead is
+    // the per-cycle remainder's business; it fetches what a per-cycle frame
+    // would.
+    if (exec_bp && !halted && fs_fetches_exec_bp(z80_batch_pc(&zdev_))) {
+      fs_bail_ = true;
+      break;
+    }
     if (halted) {
       fs_irq_tmax_ = 0;  // this path polls fs_irq() directly per hop — force
                          // the fall-through boundary to re-poll too
@@ -1853,6 +1889,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
       tdev_.tick(tdev_.self, &in, &out);
   }
   ga_advance(&gdev_, m_next);  // the ÷16 divider lands exactly
+  probe_batch_resume(&prdev_, m_next);
   board_.master_cycles += m_next;
 
   // Synthesize the committed bus of master m_next-1: the GA's clock fabric
@@ -2062,8 +2099,12 @@ void Machine::run_frame() {
     // instruction boundary (F8 — the GUI console taps are always armed, and
     // a tap-gated Fast tier could never engage there). A latched probe hit
     // still forces per-cycle until the host acks it.
+    // Exec breakpoints do not gate it either: the batch stops before each
+    // breakpoint's fetch (fs_fetches_exec_bp) and the per-cycle remainder
+    // latches the hit exactly where a per-cycle frame would. Watchpoints and
+    // I/O comparators match accesses inside instructions: per-cycle.
     fast_pending =
-        tape_quiet && deck.line_mode == 0 && !watch_probe &&
+        tape_quiet && deck.line_mode == 0 && probe_watch_armed(&prdev_) == 0 &&
         probe_pending(&prdev_, nullptr) == 0 && line_q_pos_ >= line_q_.size() &&
         cycle_hook_ == nullptr && !digiblaster_ &&
         asic_dma_active(&adev_) == 0 &&

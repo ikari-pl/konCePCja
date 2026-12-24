@@ -267,10 +267,12 @@ void subcycle_bridge_silicon_disc_fit(bool on);
 void subcycle_bridge_keep_silicon_disc();
 
 // --- Run-tier policy (F9, beads-3wyl; user decision 2026-07-10) -----------
-// Auto = RunTier::Fast, dropping to Wake for as long as the debugger is
-// engaged (any breakpoint / watchpoint / IO breakpoint set — the per-cycle
+// Auto = RunTier::Fast, dropping to Wake for as long as a watchpoint or IO
+// breakpoint is set (they match accesses inside instructions — the per-cycle
 // tiers own pin-level observability), returning to Fast when the last one
-// clears. Applied at frame boundaries only. A KONCPC_TIER / KONCPC_WAKE
+// clears. Breakpoints keep Fast: its batch hands over before a breakpoint's
+// opcode fetch, and the per-cycle remainder latches the hit where a per-cycle
+// frame would. Applied at frame boundaries only. A KONCPC_TIER / KONCPC_WAKE
 // environment variable pins the machine's tier and disables the policy
 // entirely (the bench and the §8.3 harness drive tiers by env).
 enum class BridgeTierPolicy : std::uint8_t {
