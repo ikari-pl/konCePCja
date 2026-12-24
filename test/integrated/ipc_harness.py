@@ -4782,7 +4782,9 @@ def test_disc_and_tape_loaded_while_paused_both_arrive():
             tape = PROJECT_ROOT / 'test_tapes' / 'valid-minimal.cdt'
             emu.ipc.send_command('disk eject A')
             emu.ipc.pause()
-            for command in (f'load {a_path}', f'load {tape}', 'run'):
+            # The tape first: its status is the machine's own, while a listing
+            # of an empty drive shows the host's copy of the disc.
+            for command in (f'load {tape}', f'load {a_path}', 'run'):
                 ok, resp = emu.ipc.send_command(command)
                 if not ok:
                     print(f"FAIL: {command}: {resp}")
