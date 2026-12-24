@@ -19,6 +19,7 @@
 #include <string_view>
 #include <vector>
 
+#include "config_location.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "log.h"
@@ -316,6 +317,10 @@ std::string replaceKoncpcKeys(std::string command) {
   return command;
 }
 
+bool koncpc_autocmd_exits(const std::string& autocmd) {
+  return autocmd.find(koncpc_keystroke(KONCPC_EXIT)) != std::string::npos;
+}
+
 void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
                     CapriceArgs& args) {
   slot_list.clear();
@@ -435,4 +440,34 @@ std::string koncpc_connect_conflict(const CapriceArgs& args,
            " to act on: give it to the core";
   }
   return {};
+}
+
+std::string koncpc_launch_path(const std::string& path,
+                               const std::filesystem::path& base) {
+  const bool quoted =
+      path.size() >= 2 && path.front() == '"' && path.back() == '"';
+  const std::string bare = quoted ? path.substr(1, path.size() - 2) : path;
+  if (bare.empty()) return path;
+  const std::filesystem::path p(bare);
+  if (p.is_absolute()) return path;
+  const std::string joined = (base / p).string();
+  return quoted ? '"' + joined + '"' : joined;
+}
+
+void koncpc_absolutize_launch_paths(std::vector<std::string>& slot_list,
+                                    CapriceArgs& args,
+                                    const std::filesystem::path& base) {
+  for (std::string& slot : slot_list) slot = koncpc_launch_path(slot, base);
+  args.binFile = koncpc_launch_path(args.binFile, base);
+  args.symFilePath = koncpc_launch_path(args.symFilePath, base);
+  // `-O file.snap_path=snaps` names a folder where it was typed, too. "~/"
+  // is the config's own home shorthand (config_expand_home()).
+  for (auto& [section, items] : args.cfgOverrides) {
+    for (auto& [key, value] : items) {
+      if (config_key_is_path(section, key) && !value.empty() &&
+          value[0] != '~') {
+        value = koncpc_launch_path(value, base);
+      }
+    }
+  }
 }

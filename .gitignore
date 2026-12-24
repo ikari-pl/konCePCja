@@ -58,3 +58,9 @@ koncepcja.cfg
 __pycache__/
 /.vs
 /koncepcja.exe
+
+# Sparkle 2 for the macOS updater (scripts/fetch-sparkle.sh)
+/vendor/Sparkle/
+/vendor/.sparkle-stage.*/
+# Static macOS image libraries (scripts/build-macos-deps.sh)
+/vendor/macos-deps/

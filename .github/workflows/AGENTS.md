@@ -1,7 +1,7 @@
 # workflows
 
 **Parent context:** `../AGENTS.md`
-**Generated:** 2026-12-08 · **Updated:** 2026-12-08
+**Generated:** 2026-12-08 · **Updated:** 2026-12-23
 
 ## Purpose
 The GitHub Actions workflows. They build and test on Linux, macOS and Windows, package the releases, enforce commit and PR-title rules, and automate releases and the optional AI-assisted PR review.
@@ -10,17 +10,17 @@ The GitHub Actions workflows. They build and test on Linux, macOS and Windows, p
 | File | Trigger | What it does / gates |
 |------|---------|----------------------|
 | `ci-changes.yml` | `workflow_call` only | Reusable "Classify changes" job. Output `code` is `'false'` when only documentation changed; callers skip their build jobs then. |
-| `linux.yml` | push to `master`, PR, merge group, release | Jobs: Linux build (`make`, `unit_test`, `e2e_test`, `board_only`, clang-tidy informational and changed-files blocking, clang-format, install smoke), UI-free build, hardened build (`HARDEN=1`), and on `master` pushes the `latest` tag. On a release it builds the source tarball (`make distrib`) and attaches it. |
-| `macos.yml` | push to `master`, PR, merge group, release | macOS build, `unit_test`, `e2e_test`, `board_only`, `macos_bundle`, disk-image smoke test, hardened unit suite (not on release), UI-free job. **Release only:** import certificate, sign with Developer ID, build DMG, smoke test it, notarize, staple, publish to the `latest` or `v*` release. |
-| `msvc.yml` | push to `master`, PR, merge group, release | CMake/vcpkg build matrix (x64, Win32, ARM64 by Release/Debug) with tests, Windows zip packaging, a zip smoke test, and a UI-free job. **Release only:** `windows-publish` (tag must start with `v`) attaches the zips that passed the smoke test. |
-| `linux-packages.yml` | release, manual, PR touching packaging files | Builds `.deb` and AppImage (x86_64 and arm64) in an `ubuntu:22.04` container, smoke-tests each on every distribution INSTALL.md promises. **Release only:** the `publish` job attaches them. |
+| `linux.yml` | push to `master`, PR, merge group, release | Jobs: Linux build (`make`, `unit_test`, `e2e_test`, `board_only`, clang-tidy informational and changed-files blocking, clang-format, install smoke), UI-free build, hardened build (`HARDEN=1`), a compile-only release-flag build (`KONCPC_RELEASE_BUILD=1` with libcurl, so the updater compiles on every PR; not on release events), and on `master` pushes the `latest` tag. On a release it builds the source tarball (`make distrib`) and attaches it. |
+| `macos.yml` | push to `master`, PR, merge group, release | macOS build, `unit_test`, `e2e_test`, `board_only`, `macos_bundle`, disk-image smoke test, a release-flag compile of `src/updater_sparkle.mm` alone after `scripts/fetch-sparkle.sh` (not on release), hardened unit suite (not on release), UI-free job. **Release only:** for a `v*` tag the bundle is rebuilt with `KONCPC_RELEASE_BUILD=1` in `obj/macos-release` (Sparkle fetched, `SPARKLE_PUBLIC_KEY` from the repo variable; the dev `koncepcja-macos.zip` is kept), then import certificate, sign with Developer ID (`tools/macos_sign_bundle.sh`: inside out, no `--deep`), build DMG, smoke test it, notarize, staple, publish to the `latest` or `v*` release. For a `v*` tag, after stapling succeeds, Sparkle's `sign_update` signs the DMG (private key `SPARKLE_ED_PRIVATE_KEY` on stdin), the signature is verified against `SPARKLE_PUBLIC_KEY` with OpenSSL, and `konCePCja.dmg.edsig` is uploaded last. |
+| `msvc.yml` | push to `master`, PR, merge group, release | CMake/vcpkg build matrix (x64, Win32, ARM64 by Release/Debug) with tests, Windows zip packaging, a `-DKONCPC_RELEASE_BUILD=ON` build of `koncepcja` in `build-release-flag` (compile-only on the x64-Release leg of a PR or push; on a `v*` release every Release leg builds it and that exe is the one zipped), a zip smoke test, and a UI-free job. Tests always run the `build/` test_runner, without the flag. **Release only:** `windows-publish` (tag must start with `v`) attaches the zips that passed the smoke test. |
+| `linux-packages.yml` | release, manual, PR touching packaging files | Builds `.deb` and AppImage (x86_64 and arm64) in an `ubuntu:22.04` container, smoke-tests each on every distribution INSTALL.md promises. For a `v*` release the build job sets `KONCPC_RELEASE_BUILD=1` (`debian/rules` and the AppImage script's `make` pass it on), so the packages carry the updater. **Release only:** the `publish` job attaches them. |
 | `coverage.yml` | push to `master`/`develop`/`feature/**`, PR, merge group | "Coverage Report" job with a 30 minute cap. |
 | `dco.yml` | `pull_request_target`, `issue_comment` | Posts the commit status `DCO` using `.github/scripts/dco-check.js`. |
 | `pr-title-lint.yml` | PR opened/edited/reopened/synchronize | "Validate PR title": Conventional Commits check, because PRs are squash-merged and the title becomes the commit that release-please reads. |
 | `release-please.yml` | push to `master`, manual | Opens or updates the release PR (version file plus changelog) when something releasable landed; merging it creates the `vX.Y.Z` tag and the GitHub release. |
 | `pr-review.yml` | `review` label on a PR, manual | Runs a code review of the PR and posts one comment. Not run on pushes; fork PRs are skipped. |
 | `shader-blobs.yml` | PR and non-`master` push touching `src/shaders/*.hlsl|*.glsl` or `scripts/blob_to_header.py` | Compiles shaders (DXBC on Windows, SPIR-V on Linux) and commits the regenerated headers back to the PR branch. Skips commits whose message starts with `chore(shaders):`, which stops it re-triggering itself. |
-| `pages.yml` | push to `master` touching `manual/**`, manual | Builds the manual and homepage into `manual/site/` and deploys to GitHub Pages. |
+| `pages.yml` | push to `master` touching `manual/**`, `tools/make_appcast.py` or itself; manual; `workflow_run` of "MacOS build" | Builds the manual and homepage into `manual/site/`, adds the update feed `appcast.xml` (`tools/make_appcast.py` over the releases API and each release's `konCePCja.dmg.edsig`, read-only token), and deploys to GitHub Pages at `https://koncepcja.link/` (`manual/web/CNAME`). The `workflow_run` trigger builds only for a successful run whose event was `release`, i.e. after the `.edsig` upload; other MacOS runs get a concurrency group of their own so they cannot cancel a deployment. |
 | `check-notarization.yml` | manual | Lists recent notarization submissions or shows one by id (macOS runner, Apple secrets). |
 
 ## For AI Agents
@@ -30,6 +30,8 @@ The GitHub Actions workflows. They build and test on Linux, macOS and Windows, p
 - The PR title types in `pr-title-lint.yml` must match `changelog-sections` in `release-please-config.json`.
 - `dco.yml` uses `pull_request_target`, which is safe only because it never checks out or runs PR code. Keep it that way. The same holds for `pr-review.yml`'s base-commit checkout.
 - `merge_group` triggers must stay on every workflow that has a required check, or merge-queue entries time out.
+- **The update feed must never list a release before its `konCePCja.dmg.edsig` exists.** That is why `pages.yml` follows the macOS run's completion and not `release: published` (which fires before any asset is attached), and why the `.edsig` upload is the macOS job's last step. The private key reaches `sign_update` only on stdin; never echo it, pass it as an argument, write it to a file or import it into a keychain.
+- `KONCPC_RELEASE_BUILD` is set only for `v*` release builds; the rolling `latest` tag and every PR or push build have no updater (compile-only release-flag checks aside).
 - Documented (not enforced by the workflow files) merge gates: add "DCO" and "Validate PR title" to the required checks in the repository ruleset if they should block.
 
 ### Testing Requirements

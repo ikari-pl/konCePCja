@@ -15,8 +15,9 @@ the emulator.
 |------|-------------|
 | `run_tests.sh` | The runner. It loops over `*/test.sh`, runs each one from its own directory under a timeout (`E2E_TEST_TIMEOUT`, default 300 s; needs `timeout` or `gtimeout`), counts passes and prints `PASSED` or `FAILED (n%)`. It exports `KONCPC_TEST_WINDOW=1` so test windows ignore the person at the keyboard. |
 | `ipc_harness.py` | The IPC test client and suite. `KoncepcjaIPC` talks to the server; `EmulatorRunner` starts and stops an emulator per test; `make_test_rom()` builds a synthetic system ROM. Runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`. |
+| `test_update_ipc.py` | The `update` IPC command with the updater off (every e2e launch sets `KONCPC_NO_DIALOGS=1`): `update status` shape and `enabled=0` with this build's version, `update check` refused with `ERR 409 updates-off`. Run by `update_ipc/test.sh`. |
 | `headless_smoke.py` | Boots `-H`, reads the ports from the startup manifest on stdout, drives ping/regs/pause/run and quits. `--ui-free` checks a `KONCPC_MODERN_UI=0` build (no ImGui and no SDL linked, SIGTERM ends with 143). |
-| `package_smoke.py`, `macos_package_smoke.sh`, `linux_package_smoke.sh` | Release package checks: `--version`, then boot and run BASIC, from an empty directory (macOS and Windows; `.dmg`; `.deb` or AppImage). Run by the packaging workflows, not by `run_tests.sh`. |
+| `package_smoke.py`, `macos_package_smoke.sh`, `linux_package_smoke.sh` | Release package checks: `--version`, then boot and run BASIC, from an empty directory and an empty home per run (macOS and Windows; `.dmg`; `.deb` or AppImage). The macOS one also checks Info.plist (a numeric `CFBundleVersion`, `LSMinimumSystemVersion`, and that no Mach-O in the bundle has a minos above it) and, when the bundle holds `Sparkle.framework`, its strict signature and the `SUFeedURL` / `SUPublicEDKey` keys. Run by the packaging workflows, not by `run_tests.sh`. |
 | `test_make_install.sh`, `test_win_deps.sh`, `test_win_package.sh` | Install and Windows package checks, used by CI with a destination or architecture argument. |
 | `cross_engine_harness.py` | Compares register and memory fingerprints of two emulator runs at frames 30, 60 and 120 after a cold boot. Nothing in the Makefile, scripts or workflows runs it. |
 | `README.md` | Early planning notes on test ROMs and coverage goals. It is not a description of what runs. |
@@ -26,6 +27,8 @@ the emulator.
 |-----------|---------|
 | `ipc/` | `test.sh` runs `ipc_harness.py`. |
 | `headless_smoke/` | `test.sh` runs `headless_smoke.py`. |
+| `update_ipc/` | `test.sh` runs `test_update_ipc.py`. |
+| `make_appcast/` | `test.sh` runs `tools/test_make_appcast.py` (the update feed generator; no emulator, no network). |
 | `kcpc/` | The KCPC protocol suite (see `kcpc/AGENTS.md`). |
 | `recording/` | `test_recording.py` (WAV, AVI, YM recording over IPC) and `test.sh`, which runs it twice: `-H` and `--gui`. |
 | `dsk/` | Loads `hello.zip`, runs `hello`, and diffs `output/printer.dat` with `expected.dat`. |
@@ -41,7 +44,7 @@ the emulator.
 - Python suites fail closed: `test.sh` exits 1 when `python3` is missing, unless
   `KONCPC_ALLOW_SKIP_IPC=1`. This is deliberate (a harness that was never
   invoked once let a step-out bug ship). Keep that behaviour.
-- `ipc/`, `headless_smoke/`, `kcpc/` and `recording/` `cd` to the repository
+- `ipc/`, `headless_smoke/`, `update_ipc/`, `kcpc/` and `recording/` `cd` to the repository
   root before running Python, because the emulator finds `rom/` and `resources/`
   relative to its working directory. `dsk/`, `scr_style/` and
   `scripted_operations_timing/` instead run `koncepcja` from the repository

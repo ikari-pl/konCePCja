@@ -63,3 +63,15 @@ also be set for one run with #cmd[-O section.key=value].
   [*Key*], [*Meaning*],
   [#cfg-key[amx_mouse]], [Enable the AMX mouse],
 )
+
+== [updates]
+
+#table(
+  columns: (auto, 1fr),
+  stroke: 0.4pt + rule-grey, inset: 4.5pt,
+  [*Key*], [*Meaning*],
+  [#cfg-key[check]], [Check for updates automatically: `1` yes, `0` no, `-1` not asked yet],
+  [#cfg-key[skipped]], [The version you chose to skip (empty for none); it and every older version are not offered],
+  [#cfg-key[last_check]], [Time of the last successful check, in seconds since 1970 (`0` for never)],
+  [#cfg-key[launches]], [How many times this build has started; the question is asked on the second],
+)

@@ -82,6 +82,7 @@
 #include "symfile.h"
 #include "telnet_console.h"
 #include "trace.h"
+#include "updater.h"
 #ifdef KONCPC_SDL
 #include "video_host.h"
 #endif
@@ -1349,6 +1350,39 @@ void init_command_registry() {
         int const p = g_ipc_instance ? g_ipc_instance->port() : 0;
         return "OK koncepcja-" VERSION_STRING " port=" + std::to_string(p) +
                " gui=" + (g_headless ? "0" : "1") + "\n";
+      });
+
+  register_command(
+      "update", "CORE", "update status|check",
+      "Update check: report its state, or check now",
+      "update status answers 'OK enabled=<0|1> current=<X.Y.Z> "
+      "consent=<-1|0|1> state=<idle|checking|uptodate|offer|couldnotcheck> "
+      "latest=<X.Y.Z|-> last_check=<unix seconds>'. enabled=0 when this "
+      "build has no updater or this launch turned it off (-H, --connect, "
+      "a scripted exit, KONCPC_NO_DIALOGS, KONCPC_NO_UPDATE_CHECK). consent "
+      "is the [updates] check setting (-1 not asked). latest is the release "
+      "on offer, or '-'. update check starts a background check (it opens no "
+      "window unless an update is found; then Sparkle shows its own alert, as "
+      "for a scheduled check), "
+      "sets state=checking and answers OK at once; poll update status until "
+      "state leaves checking. With updates off it answers "
+      "'ERR 409 updates-off'.",
+      [](const auto& parts, const auto&) {
+        const char* const usage = "ERR 400 usage: update status|check\n";
+        if (parts.size() != 2) return std::string(usage);
+        if (parts[1] == "check") {
+          if (!updater_enabled()) return std::string("ERR 409 updates-off\n");
+          updater_check_now_background();
+          return std::string("OK\n");
+        }
+        if (parts[1] != "status") return std::string(usage);
+        const UpdaterView v = updater_view();
+        return "OK enabled=" + std::string(v.enabled ? "1" : "0") +
+               " current=" + updater_running_version().to_string() +
+               " consent=" + std::to_string(update::consent_to_int(v.consent)) +
+               " state=" + updater_state_name(v.state) + " latest=" +
+               (v.offered_version.empty() ? "-" : v.offered_version) +
+               " last_check=" + std::to_string(v.last_check) + "\n";
       });
 
   register_command(
@@ -6037,19 +6071,24 @@ std::string handle_command(const std::string& line) {
           std::scoped_lock const lock(g_ipc_config_file.mutex);
           path = g_ipc_config_file.path;
         }
+        // On macOS a config read from inside the app bundle is saved to the
+        // profile config (koncpc_config_save_target), whose directories the
+        // save creates: check that file, not the bundle's.
+        const std::string target =
+            path.empty() ? path : koncpc_config_save_target(path);
         switch (config_save_preflight(
-            path,
+            target,
             [](const std::string& p) { return access(p.c_str(), F_OK) == 0; },
-            [](const std::string& p) {
-              return access(p.c_str(), W_OK) == 0;
-            })) {
+            [](const std::string& p) { return access(p.c_str(), W_OK) == 0; },
+            target != path)) {
           case ConfigSavePreflight::Ok:
             break;
           case ConfigSavePreflight::NoConfigFile:
             return "ERR 404 no-config-file\n";
           case ConfigSavePreflight::NotWritable:
-            return "ERR 403 config-not-writable " + path + "\n";
+            return "ERR 403 config-not-writable " + target + "\n";
         }
+        path = target;
         // On the main thread (no caller today, but the wait would then be on
         // this very thread) save inline; anywhere else ask the drain.
         IpcConfigSaveResult result = IpcConfigSaveResult::Failed;
@@ -6062,8 +6101,13 @@ std::string handle_command(const std::string& line) {
           result = ipc_request_config_save_and_wait();
         }
         switch (result) {
-          case IpcConfigSaveResult::Ok:
-            return "OK saved to " + path + "\n";
+          case IpcConfigSaveResult::Ok: {
+            // A config read from the macOS app bundle is saved to the
+            // profile config (koncpc_config_write_path), which republishes
+            // the file: name the one written.
+            std::scoped_lock const lock(g_ipc_config_file.mutex);
+            return "OK saved to " + g_ipc_config_file.path + "\n";
+          }
           case IpcConfigSaveResult::Failed:
             return "ERR 500 config-save-failed " + path + "\n";
           case IpcConfigSaveResult::NotDrained:

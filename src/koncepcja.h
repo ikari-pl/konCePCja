@@ -21,6 +21,7 @@
 #include "phazer_type.h"
 #include "serial_config.h"
 #include "types.h"
+#include "update_core.h"
 
 class InputMapper;
 
@@ -389,6 +390,11 @@ class t_CPC {
   // [ipc] binary_port_enabled: whether the KCPC binary server (port 6545,
   // docs/protocol/kcpc-binary-v1.md) is started. Read once at startup.
   bool binary_port_enabled = true;
+
+  // [updates]: the updater's state (docs/plans/2026-12-23-001-feat-auto-
+  // update-design.md); see update::Settings.
+  using UpdateSettings = update::Settings;
+  UpdateSettings updates;
 
   // M4 Board HTTP server config
   int m4_http_port = 8080;
@@ -1159,6 +1165,13 @@ void koncpc_handle_controller_event(const SDL_Event& event);
 // Main thread only: the user answered a quit dialog of the UI's own with
 // "Quit anyway", so the unsaved disc and IDE writes are dropped.
 void cleanExitQuitAnyway(int returnCode);
+// Main thread only: an update asks to quit and relaunch (Sparkle on macOS).
+// Asks the gesture's question first, as cleanExit() would, and returns
+// whether the quit may go ahead. On true, the updater's quit that follows
+// within a few seconds, with nothing more left unsaved, is taken as answered
+// and not asked again (koncpc_update_quit_answer_holds()); on false nothing
+// changes.
+bool koncpc_confirm_update_quit();
 
 extern bool g_headless;
 
@@ -1180,6 +1193,30 @@ bool autotype_waitbreak_in_flight();
 //  - $HOME/.koncepcja.cfg
 //  - /etc/koncepcja.cfg
 std::string getConfigurationFilename(bool forWrite = false);
+// The file a save of `path` writes. On macOS, a config read from the running
+// app bundle (Contents/Resources) is written to the profile config instead
+// (config_location.h): the first such call copies the bundle file there, and
+// from then on koncpc_config_file() names the profile file. Elsewhere, and
+// when the copy fails, `path` itself. Main thread.
+std::string koncpc_config_write_path(const std::string& path);
+// The file a save of `path` will write, as koncpc_config_write_path() decides
+// it, without copying anything or changing koncpc_config_file(). Any thread
+// (it reads only binPath and the environment).
+std::string koncpc_config_save_target(const std::string& path);
+// The config file the sidecars (imgui.ini, layouts/) sit next to: the one
+// getConfigurationFilename() finds, or on macOS the profile config when that
+// one is in the app bundle (its directory is created). Empty without a
+// config.
+std::string koncpc_config_sidecar_file();
+// On macOS, run from an app bundle: moves the user's files that 6.10.0 left
+// inside it (save states, screenshots, the printer file, imgui.ini, layouts/)
+// out to where this build reads them (config_location.h,
+// bundle_user_file_moves()). Copies, then deletes; never replaces a file;
+// logs each move. A no-op anywhere else and on every later launch.
+void koncpc_move_user_files_out_of_bundle();
+// SDL_GetPrefPath("konCePCja", "konCePCja") (created; ends in '/'), the
+// fallback for user exports; empty when SDL has none or is not linked.
+std::string koncpc_pref_dir();
 // Load a 16K expansion ROM into `slot` and fit it in the CPC. `rom_file` is a
 // bare name resolved against CPC.rom_path, or a full path. Replaces whatever
 // occupied the slot. Returns 0 on success, an ERR_* code on a bad image; a
@@ -1198,8 +1235,9 @@ void apply_device_config(const t_CPC& CPC);
 // The device globals -> CPC.devices, so a save persists runtime toggles.
 void capture_device_config(t_CPC& CPC);
 // The save every runtime path uses: capture_device_config(CPC), then
-// saveConfiguration(CPC, path). `serial_override`, when set, is written
-// instead of the live serial config (Options "save without restart").
+// saveConfiguration(CPC, koncpc_config_write_path(path)). `serial_override`,
+// when set, is written instead of the live serial config (Options "save without
+// restart").
 bool koncpc_save_live_configuration(
     const std::string& path, const SerialConfig* serial_override = nullptr);
 

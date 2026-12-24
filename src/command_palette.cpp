@@ -33,7 +33,32 @@ void CommandPalette::register_command(const std::string& name,
                                       const std::string& description,
                                       const std::string& shortcut,
                                       std::function<void()> action) {
-  commands_.push_back({name, description, shortcut, std::move(action)});
+  commands_.push_back({name, description, shortcut, std::move(action), {}, {}});
+}
+
+void CommandPalette::register_command(const std::string& name,
+                                      const std::string& description,
+                                      const std::string& shortcut,
+                                      std::function<void()> action,
+                                      std::function<bool()> enabled,
+                                      const std::string& disabled_note) {
+  commands_.push_back({
+      name,
+      description,
+      shortcut,
+      std::move(action),
+      std::move(enabled),
+      disabled_note,
+  });
+}
+
+bool CommandPalette::run(const CommandEntry& entry) {
+  if (!entry.available()) return false;
+  // A copy: the action may re-register commands and invalidate `entry`.
+  auto const action = entry.action;
+  close();
+  if (action) action();
+  return true;
 }
 
 void CommandPalette::clear_commands() { commands_.clear(); }
@@ -132,10 +157,8 @@ void CommandPalette::render() {
     }
 
     if (enter_pressed && !filtered.empty() && selected_index_ >= 0 &&
-        selected_index_ < static_cast<int>(filtered.size())) {
-      auto action = filtered[static_cast<size_t>(selected_index_)]->action;
-      close();
-      if (action) action();
+        selected_index_ < static_cast<int>(filtered.size()) &&
+        run(*filtered[static_cast<size_t>(selected_index_)])) {
       ImGui::End();
       return;
     }
@@ -145,11 +168,13 @@ void CommandPalette::render() {
       const auto* cmd = filtered[i];
       bool const is_selected = (static_cast<int>(i) == selected_index_);
 
+      bool const available = cmd->available();
+
       ImGui::PushID(static_cast<int>(i));
-      if (ImGui::Selectable("##cmd", is_selected, 0, ImVec2(0, 24))) {
-        auto action = cmd->action;
-        close();
-        if (action) action();
+      ImGui::BeginDisabled(!available);
+      if (ImGui::Selectable("##cmd", is_selected, 0, ImVec2(0, 24)) &&
+          run(*cmd)) {
+        ImGui::EndDisabled();
         ImGui::PopID();
         ImGui::EndChild();
         ImGui::End();
@@ -165,10 +190,13 @@ void CommandPalette::render() {
           ImGui::TextDisabled("%s", cmd->shortcut.c_str());
         }
       }
-      if (!cmd->description.empty()) {
+      const std::string& note =
+          available ? cmd->description : cmd->disabled_note;
+      if (!note.empty()) {
         ImGui::SameLine();
-        ImGui::TextDisabled(" - %s", cmd->description.c_str());
+        ImGui::TextDisabled(" - %s", note.c_str());
       }
+      ImGui::EndDisabled();
       ImGui::PopID();
     }
     ImGui::EndChild();

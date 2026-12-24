@@ -58,6 +58,19 @@ else ifeq ($(ARCH),macos)
 PLATFORM=linux
 WARN_SUPPRESS = -Wno-error=old-style-cast -Wno-error=zero-as-null-pointer-constant -Wno-error=missing-braces -Wno-error=deprecated-declarations -Wno-error=self-assign -Wno-error=vla-cxx-extension
 LDFLAGS += -framework Cocoa
+# The oldest macOS the app runs on. Exported, so every compile and link make
+# runs (the C tools, gtest, the bench and sim rigs too) targets it, and passed
+# explicitly to the main compile and link lines below. The bundle's
+# LSMinimumSystemVersion is read back from the binary (macos_bundle), and
+# vendor/SDL must be built for the same target (scripts/build-sdl.sh, CI's
+# macos-setup action), or it would be the library that refuses to load.
+MACOSX_DEPLOYMENT_TARGET ?= 13.0
+export MACOSX_DEPLOYMENT_TARGET
+MACOS_MIN_FLAG = -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
+LDFLAGS += $(MACOS_MIN_FLAG)
+# A call to an API newer than the target must be guarded (@available /
+# __builtin_available); these say where one is not.
+MACOS_AVAILABILITY_WARNINGS = -Wunguarded-availability -Wunguarded-availability-new
 else
 $(error Unknown ARCH. Supported ones are linux, win32 and win64.)
 endif
@@ -105,10 +118,40 @@ ifeq ($(ARCH),linux)
 LDFLAGS += -Wl,-rpath,'$$ORIGIN/$(SDL_VENDOR_BUILD)/lib'
 endif
 endif
+# macOS: libpng and libjpeg-turbo built static for MACOSX_DEPLOYMENT_TARGET by
+# scripts/build-macos-deps.sh. Homebrew's are built for the machine that
+# installed them (macOS 26+), and a bundle carrying them does not load on the
+# oldest macOS the app claims. With the prefix there they are linked from it,
+# ahead of Homebrew; FreeType is not linked on macOS (ImGui rasterises with
+# stb_truetype, IMGUI_ENABLE_FREETYPE is off), and zlib is macOS's. Without
+# it a development build falls back to Homebrew; a release build stops.
+# A prefix with only some of it (an interrupted copy, a hand edit) or built
+# for another target stops the build with what is wrong, rather than linking
+# half of it and Homebrew for the rest.
+ifeq ($(ARCH),macos)
+MACOS_DEPS ?= vendor/macos-deps/install
+MACOS_DEPS_FOUND := $(wildcard $(MACOS_DEPS)/lib/libpng16.a $(MACOS_DEPS)/lib/libjpeg.a)
+ifeq ($(words $(MACOS_DEPS_FOUND)),2)
+MACOS_DEPS_TARGET := $(shell sed -n 's/^target //p' $(MACOS_DEPS)/VERSIONS 2>/dev/null)
+ifneq ($(MACOS_DEPS_TARGET),$(MACOSX_DEPLOYMENT_TARGET))
+$(error $(MACOS_DEPS) was built for macOS '$(MACOS_DEPS_TARGET)' (its VERSIONS file), not $(MACOSX_DEPLOYMENT_TARGET): rerun scripts/build-macos-deps.sh with MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET))
+endif
+HAVE_MACOS_DEPS := 1
+else ifneq ($(MACOS_DEPS_FOUND),)
+$(error $(MACOS_DEPS) is incomplete (found only $(notdir $(MACOS_DEPS_FOUND)); it needs libpng16.a and libjpeg.a): rerun scripts/build-macos-deps.sh)
+else ifeq ($(KONCPC_RELEASE_BUILD),1)
+$(error A macOS release build links libpng and libjpeg-turbo built for macOS $(MACOSX_DEPLOYMENT_TARGET): run scripts/build-macos-deps.sh)
+endif
+endif
+ifeq ($(HAVE_MACOS_DEPS),1)
+IPATHS = -Isrc/ -isystem vendor/imgui -isystem vendor/imgui/backends -isystem vendor/msf_gif -isystem vendor/ImGuiColorTextEdit -isystem vendor/portable-file-dialogs -isystem $(MACOS_DEPS)/include $(PKG_SDL_CFLAGS)
+LIBS = $(PKG_SDL_LIBS) $(MACOS_DEPS)/lib/libpng16.a -lz
+else
 IPATHS = -Isrc/ -isystem vendor/imgui -isystem vendor/imgui/backends -isystem vendor/msf_gif -isystem vendor/ImGuiColorTextEdit -isystem vendor/portable-file-dialogs `pkg-config --cflags freetype2` $(PKG_SDL_CFLAGS) `pkg-config --cflags libpng` `pkg-config --cflags zlib`
 LIBS = $(PKG_SDL_LIBS) `pkg-config --libs freetype2` `pkg-config --libs libpng` `pkg-config --libs zlib`
+endif
 ifeq ($(PLATFORM),windows)
-LIBS += -lws2_32 -luuid -lwinmm
+LIBS += -lws2_32 -luuid -lwinmm -lwinhttp
 else ifeq ($(ARCH),linux)
 endif
 CXX ?= g++
@@ -119,6 +162,11 @@ COMMON_CFLAGS += -fPIC
 # JPEG_LIB is overridable: the Debian package links libjpeg statically, because
 # its soname differs between Debian (libjpeg.so.62) and Ubuntu (libjpeg.so.8).
 JPEG_LIB ?= -ljpeg
+ifeq ($(HAVE_MACOS_DEPS),1)
+HAS_LIBJPEG := 1
+COMMON_CFLAGS += -DHAS_LIBJPEG
+LIBS += $(MACOS_DEPS)/lib/libjpeg.a
+else
 BREW := $(shell which brew 2>/dev/null)
 ifneq ($(BREW),)
 JPEG_PREFIX := $(shell $(BREW) --prefix jpeg-turbo 2>/dev/null)
@@ -139,6 +187,7 @@ HAS_LIBJPEG := $(shell printf '\043include <jpeglib.h>' | $(CXX) -x c++ -E - >/d
 ifeq ($(HAS_LIBJPEG),1)
 COMMON_CFLAGS += -DHAS_LIBJPEG
 LIBS += $(JPEG_LIB)
+endif
 endif
 endif
 
@@ -277,6 +326,32 @@ SDL_HOST_FILES := video_host video_gpu test_window
 SDL_HOST_SOURCES := $(addprefix $(SRCDIR)/,$(addsuffix .cpp,$(SDL_HOST_FILES)))
 ifeq ($(KONCPC_MODERN_UI),1)
 COMMON_CFLAGS += -DKONCPC_MODERN_UI -DKONCPC_SDL
+# Release builds carry the updater (KONCPC_UPDATER); it needs a window, so the
+# UI-free build never has it. Mirror in CMakeLists.txt (KONCPC_RELEASE_BUILD).
+ifeq ($(KONCPC_RELEASE_BUILD),1)
+COMMON_CFLAGS += -DKONCPC_UPDATER
+# On macOS the updater is Sparkle 2 (src/updater_sparkle.mm), fetched into
+# vendor/Sparkle by scripts/fetch-sparkle.sh. A release Mac build without it
+# would ship with no updater, so it stops here instead.
+ifeq ($(ARCH),macos)
+SPARKLE_DIR := vendor/Sparkle
+ifeq ($(wildcard $(SPARKLE_DIR)/Sparkle.framework),)
+$(error A macOS release build needs Sparkle: run scripts/fetch-sparkle.sh)
+endif
+HAVE_SPARKLE := 1
+COMMON_CFLAGS += -DKONCPC_HAVE_SPARKLE -F $(SPARKLE_DIR)
+# In the bundle the framework sits in Contents/Frameworks; a binary run from
+# the checkout finds it in vendor/Sparkle.
+LDFLAGS += -F $(SPARKLE_DIR) -framework Sparkle \
+	-Wl,-rpath,@executable_path/../Frameworks \
+	-Wl,-rpath,@executable_path/$(SPARKLE_DIR)
+endif
+endif
+# debian/rules sets KONCPC_PACKAGED_DEB=1: the package manager owns that
+# install, so the update notice offers "Download the .deb" (update_ui.h).
+ifeq ($(KONCPC_PACKAGED_DEB),1)
+COMMON_CFLAGS += -DKONCPC_PACKAGED_DEB
+endif
 IMGUI_SOURCES:=vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp vendor/imgui/backends/imgui_impl_sdl3.cpp vendor/imgui/backends/imgui_impl_sdlrenderer3.cpp vendor/imgui/backends/imgui_impl_sdlgpu3.cpp
 SOURCES += $(VENDOR_TEXTEDITOR_SOURCES)
 # Their objects are built by a dedicated relaxed-warnings rule (like ImGui), so
@@ -446,7 +521,7 @@ endif
 # gtest doesn't build with warnings flags, hence the COMMON_CFLAGS
 # WARN_SUPPRESS and CFLAGS come last so platform defaults and user overrides
 # can disable specific warnings triggered by vendor code
-ALL_CFLAGS=$(COMMON_CFLAGS) $(WARNINGS) $(WARN_AS_ERRORS) $(WARN_SUPPRESS) $(CFLAGS)
+ALL_CFLAGS=$(COMMON_CFLAGS) $(MACOS_MIN_FLAG) $(WARNINGS) $(MACOS_AVAILABILITY_WARNINGS) $(WARN_AS_ERRORS) $(WARN_SUPPRESS) $(CFLAGS)
 
 ####################################
 ### Coverage support
@@ -493,11 +568,11 @@ $(MM_DEPENDS:.d=.o): $(OBJDIR)/%.o: %.mm
 # of $(OBJECTS_CPP) so only this rule builds it.)
 $(VENDORED_TEXTEDITOR): $(OBJDIR)/%.o: %.cpp
 	@mkdir -p `dirname $@`
-	$(CXX) -c $(BUILD_FLAGS) $(COMMON_CFLAGS) -o $@ $<
+	$(CXX) -c $(BUILD_FLAGS) $(COMMON_CFLAGS) $(MACOS_MIN_FLAG) -o $@ $<
 
 $(IMGUI_OBJECTS): $(OBJDIR)/%.o: %.cpp
 	@mkdir -p `dirname $@`
-	$(CXX) -c $(BUILD_FLAGS) $(COMMON_CFLAGS) -o $@ $<
+	$(CXX) -c $(BUILD_FLAGS) $(COMMON_CFLAGS) $(MACOS_MIN_FLAG) -o $@ $<
 
 debug: debug_flag tags distrib unit_test
 
@@ -511,7 +586,9 @@ ifeq ($(PLATFORM),linux)
 check_deps:
 	@pkg-config --cflags sdl3 >/dev/null 2>&1 || (echo "Error: missing dependency SDL3. Try installing libsdl3 development package" && false)
 	@pkg-config --version >/dev/null 2>&1 || (echo "Error: missing pkg-config. Try installing pkg-config" && false)
+ifneq ($(HAVE_MACOS_DEPS),1)
 	@pkg-config --cflags freetype2 >/dev/null 2>&1 || (echo "Error: missing dependency libfreetype. Try installing libfreetype development package (e.g: libfreetype6-dev)" && false)
+endif
 	@pkg-config --cflags zlib >/dev/null 2>&1 || (echo "Error: missing dependency zlib. Try installing zlib development package (e.g: zlib1g-dev)" && false)
 	@pkg-config --cflags libpng >/dev/null 2>&1 || (echo "Error: missing dependency libpng. Try installing libpng development package (e.g: libpng-dev)" && false)
 else
@@ -528,7 +605,7 @@ $(HTML_DOC): $(GROFF_DOC)
 	groff -mandoc -Thtml $< > $@
 
 koncepcja.cfg: koncepcja.cfg.tmpl
-	@sed 's/__SHARE_PATH__.*//' koncepcja.cfg.tmpl > koncepcja.cfg
+	@sed -e 's/__SHARE_PATH__.*//' -e 's/__USER_PATH__.*//' koncepcja.cfg.tmpl > koncepcja.cfg
 
 ifeq ($(PLATFORM),windows)
 $(WIN_RES): resources/koncepcja.rc resources/koncepcja.ico
@@ -645,6 +722,7 @@ install: $(TARGET)
 	if [ ! -f $(DESTDIR)/etc/koncepcja.cfg ]; then \
 		install -D -m664 koncepcja.cfg.tmpl $(DESTDIR)/etc/koncepcja.cfg; \
 		sed -i "s,__SHARE_PATH__,$(SHARE_PATH)," $(DESTDIR)/etc/koncepcja.cfg; \
+		sed -i "s,__USER_PATH__,$(SHARE_PATH)," $(DESTDIR)/etc/koncepcja.cfg; \
 	fi
 	# Only what the program reads at run time; the menu entry and icons above
 	# are the rest of what resources/ holds for Linux.
@@ -659,7 +737,7 @@ endif
 googletest:
 	@[ -d googletest ] || git clone https://github.com/google/googletest.git
 
-TEST_CFLAGS = $(COMMON_CFLAGS) -I$(GTEST_DIR)/include -I$(GTEST_DIR) -I$(GMOCK_DIR)/include -I$(GMOCK_DIR)
+TEST_CFLAGS = $(COMMON_CFLAGS) $(MACOS_MIN_FLAG) -I$(GTEST_DIR)/include -I$(GTEST_DIR) -I$(GMOCK_DIR)/include -I$(GMOCK_DIR)
 # Absolute source-tree path, so version_source_test can find the manifest no
 # matter what directory the runner is launched from.  TEST-ONLY on purpose: as a
 # COMMON_CFLAGS define it baked the build machine's path into every shipped
@@ -746,7 +824,7 @@ ifeq ($(ARCH),linux)
 FB_DUMP_LIBS = -lrt
 endif
 $(FB_DUMP): tools/fb_dump.c
-	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ $< $(FB_DUMP_LIBS)
+	$(CC) -std=c11 -O2 -Wall -Wextra $(MACOS_MIN_FLAG) -o $@ $< $(FB_DUMP_LIBS)
 .PHONY: fb_dump_tool
 fb_dump_tool: $(FB_DUMP)
 
@@ -845,14 +923,30 @@ e2e_test_slow: $(TARGET) $(FB_DUMP)
 endif
 
 BUNDLE_DIR=release/koncepcja-macos-bundle/konCePCja.app
+# The appcast address, read from its one definition (update::kFeedUrl in
+# src/update_core.h) so Sparkle's SUFeedURL and the Windows/Linux checker
+# cannot drift apart. UpdateCore.FeedUrlIsOnOneLineTheMakefileCanRead keeps
+# that line in the shape this sed expects.
+UPDATE_FEED_URL := $(shell sed -n 's/^inline constexpr const char\* kFeedUrl = "\([^"]*\)";$$/\1/p' src/update_core.h)
+
 macos_bundle: all
 	rm -rf $(BUNDLE_DIR)
 	mkdir -p $(BUNDLE_DIR)/Contents/MacOS
 	mkdir -p $(BUNDLE_DIR)/Contents/Resources
 	install $(TARGET) $(BUNDLE_DIR)/Contents/MacOS/$(TARGET)
 	install resources/Info.plist $(BUNDLE_DIR)/Contents/
+	# The version Sparkle compares against the feed's, and the oldest macOS
+	# the binary starts on (its LC_BUILD_VERSION minos; the feed's
+	# --min-macos says the same).
+	plutil -replace CFBundleShortVersionString -string "$(KONCPC_VERSION)" $(BUNDLE_DIR)/Contents/Info.plist
+	plutil -replace CFBundleVersion -string "$(KONCPC_VERSION)" $(BUNDLE_DIR)/Contents/Info.plist
+	minos=$$(vtool -show-build $(TARGET) | awk '$$1 == "minos" { print $$2; exit }'); \
+	  [ -n "$$minos" ] || { echo "no minos in $(TARGET)'s LC_BUILD_VERSION" >&2; exit 1; }; \
+	  plutil -replace LSMinimumSystemVersion -string "$$minos" $(BUNDLE_DIR)/Contents/Info.plist
 	install -m664 koncepcja.cfg.tmpl $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
-	gsed -i "s,__SHARE_PATH__,../Resources," $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
+	# Shipped content stays in the bundle; the user's own files go to the
+	# pref path, since every update replaces the bundle (config_location.h).
+	gsed -i -e "s,__SHARE_PATH__,../Resources," -e "s,__USER_PATH__,~/Library/Application Support/konCePCja/konCePCja," $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
 	# The bundle's icon, where Info.plist's CFBundleIconFile looks for it.
 	install -m644 resources/koncepcja.icns $(BUNDLE_DIR)/Contents/Resources/
 	cp -r licenses $(BUNDLE_DIR)/Contents/Resources
@@ -863,9 +957,21 @@ macos_bundle: all
 	# Bring in every library the executable loads, and every library those
 	# load, and point all of them inside the bundle (beads-9ejk). SDL3 is named
 	# as @rpath/..., so say where it is.
-	tools/macos_bundle_libs.sh $(BUNDLE_DIR) $(TARGET) vendor/SDL/install/lib
-	# Sign the bundle if Developer ID cert is available, otherwise ad-hoc
-	$(call SIGN_MACOS,$(BUNDLE_DIR),--deep)
+	tools/macos_bundle_libs.sh $(BUNDLE_DIR) $(TARGET) $(SDL_VENDOR_BUILD)/lib
+ifeq ($(HAVE_SPARKLE),1)
+	# Sparkle, with the feed, its public key and a weekly backstop for its
+	# own timer (the day schedule in updater_sparkle.mm does the checking).
+	# SUEnableAutomaticChecks stays unset: Sparkle asks on the second launch.
+	[ -n "$(SPARKLE_PUBLIC_KEY)" ] || { echo "a release bundle needs SPARKLE_PUBLIC_KEY (the EdDSA public key)" >&2; exit 1; }
+	[ -n "$(UPDATE_FEED_URL)" ] || { echo "could not read update::kFeedUrl from src/update_core.h" >&2; exit 1; }
+	ditto $(SPARKLE_DIR)/Sparkle.framework $(BUNDLE_DIR)/Contents/Frameworks/Sparkle.framework
+	plutil -replace SUFeedURL -string "$(UPDATE_FEED_URL)" $(BUNDLE_DIR)/Contents/Info.plist
+	plutil -replace SUPublicEDKey -string "$(SPARKLE_PUBLIC_KEY)" $(BUNDLE_DIR)/Contents/Info.plist
+	plutil -replace SUScheduledCheckInterval -integer 604800 $(BUNDLE_DIR)/Contents/Info.plist
+endif
+	# Sign inside out, without --deep (Developer ID if the keychain has one,
+	# otherwise ad-hoc).
+	tools/macos_sign_bundle.sh $(BUNDLE_DIR)
 	# After signing, so the check sees what ships.
 	tools/macos_bundle_libs.sh --check $(BUNDLE_DIR) $(TARGET)
 	codesign --verify --deep --strict $(BUNDLE_DIR)

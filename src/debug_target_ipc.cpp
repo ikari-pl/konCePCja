@@ -675,11 +675,15 @@ std::string debug_ipc(DebugTarget& target,
           name.has_root_directory()) {
         return "ERR 403 path-traversal-blocked\n";
       }
+      std::filesystem::path const export_dir = koncpc_user_export_dir();
+      if (export_dir.empty()) {
+        return "ERR 409 cannot write: no dump directory can be written\n";
+      }
       std::error_code ec;
       std::filesystem::path const dir =
-          std::filesystem::absolute(koncpc_user_export_dir(), ec);
+          std::filesystem::absolute(export_dir, ec);
       std::filesystem::path const file =
-          ((ec ? koncpc_user_export_dir() : dir) / name).lexically_normal();
+          ((ec ? export_dir : dir) / name).lexically_normal();
       std::shared_ptr<const DebugSymbols> syms;
       std::string why;
       DebugTarget::Fetched const fetched =

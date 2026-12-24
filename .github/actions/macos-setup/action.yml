@@ -1,6 +1,7 @@
 name: macOS build setup
 description: >-
-  Submodules, Homebrew packages, vendored SDL3 (patched, cached) and ccache,
+  Submodules, Homebrew packages, vendored SDL3 (patched, cached), the static
+  image libraries (cached) and ccache,
   for every job that builds konCePCja on macOS. Run it right after
   actions/checkout.
 inputs:
@@ -29,7 +30,10 @@ runs:
     - shell: bash
       run: brew update
     - shell: bash
-      run: brew install freetype zlib libpng gnu-sed cmake coreutils
+      # No freetype: the macOS build does not link it (ImGui rasterises with
+      # stb_truetype), and check_deps skips it when vendor/macos-deps is in
+      # place, which the step below always makes it.
+      run: brew install zlib libpng gnu-sed cmake coreutils
 
     - name: Apply SDL patches
       shell: bash
@@ -42,15 +46,40 @@ runs:
       uses: actions/cache@v4
       with:
         path: vendor/SDL/install
-        key: sdl3-macos-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch') }}
+        key: sdl3-macos13-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch') }}
     - name: Build vendored SDL3
       if: steps.cache-sdl.outputs.cache-hit != 'true'
       shell: bash
       run: |
         cd vendor/SDL
-        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
+        # The makefile's MACOSX_DEPLOYMENT_TARGET: a newer SDL would stop the
+        # app loading on the oldest macOS it claims (the cache key says 13).
+        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
         cmake --build build -j 3
         cmake --install build
+
+    # libpng and libjpeg-turbo, static and for macOS 13: Homebrew's are built
+    # for the runner's macOS and the bundle would not load on 13 (the
+    # package smoke test checks every Mach-O's minos). The key names the
+    # target and hashes the script, which holds the pinned versions; no
+    # restore-keys, so a changed pin never reuses an older build.
+    - name: Cache macOS image libraries
+      id: cache-macos-deps
+      uses: actions/cache@v4
+      with:
+        path: vendor/macos-deps/install
+        # "macos13" and "arm64" must match MACOSX_DEPLOYMENT_TARGET and
+        # MACOS_DEPS_ARCH in the build step below (and the runner's arch);
+        # change them together. The makefile also refuses a prefix whose
+        # VERSIONS names another target.
+        key: macos-deps-macos13-arm64-${{ hashFiles('scripts/build-macos-deps.sh') }}
+    - name: Build macOS image libraries
+      if: steps.cache-macos-deps.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        MACOSX_DEPLOYMENT_TARGET: '13.0'
+        MACOS_DEPS_ARCH: arm64
+      run: scripts/build-macos-deps.sh
 
     # After the SDL build on purpose: CMake would read CXX="ccache c++" as a
     # compiler named ccache. The makefile honours CXX from the environment.

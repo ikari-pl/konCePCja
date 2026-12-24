@@ -31,6 +31,20 @@ tab shows which file is in use; over IPC, `config get file` reports it. The
 window-layout file (`imgui.ini`) and the DevTools `layouts/` folder are kept
 next to whichever configuration file is in use.
 
+#idx("macOS, where files are kept")On macOS the app bundle is read-only: every
+update replaces it whole. Settings are saved to your profile configuration, and
+everything konCePCja writes for you goes to
+`~/Library/Application Support/konCePCja/konCePCja/`: snapshots and save
+states in `snap/`, screenshots in `screenshots/`, the printer output in
+`printer.dat`, and `disk/`, `tape/` and `cart/` as the folders the file
+dialogs open in. A path setting that points inside the bundle is moved there
+when the configuration is read, and the first launch of a version that does
+this moves any files an earlier version left in the bundle (and its
+`imgui.ini` and `layouts/`, which go next to the profile configuration). If
+a folder cannot be written, screenshots and snapshots go to that same
+`Application Support` folder. A path value may start with `~/`, which is your
+home folder.
+
 The file is divided into `[section]` headings, each containing
 #cfg-key[key=value] lines.
 
@@ -77,6 +91,85 @@ enabled=1
 volume=80         ; 0-100
 playback_rate=2   ; fixed: the emulated machine's sound is 44100 Hz stereo
 ```
+
+== Updates
+
+#idx("updates")The konCePCja builds published on the project's release
+page can tell you when a newer version is out. A copy you built yourself, or
+one from a development snapshot, never checks.
+
+=== Asking first
+
+konCePCja does not look for updates until you say it may. On the second
+time you start it, a short question appears in the top bar: "Check for new
+versions automatically?", with *Yes* and *No*. It does not block the window;
+you can keep using the emulator and answer later. You can change your answer
+at any time in Settings ▸ General ▸ Updates:
+
+- *Automatically check for updates* turns the regular checks on or off.
+- *Check now* looks once, straight away, whatever the switch says.
+- Below them, a line says when the last check was and what it found.
+
+=== When it checks
+
+The first check runs 30 seconds after the emulator starts. Two more follow
+during the day: one a third of the way from that first check to midnight,
+and one two thirds of the way. If you leave konCePCja running past
+midnight, the same pattern starts again for the new day. A check never runs
+within half an hour of the previous one, and a check that fails (no network,
+say) simply waits for the next one.
+
+=== What it looks at
+
+#idx("appcast")Each check downloads a small file from
+`https://koncepcja.link/appcast.xml`, the _appcast_: a list of the
+released versions, with a link to each and to its release notes. Nothing
+about you or your machine is sent, apart from what any web request carries.
+
+=== On macOS
+
+#idx("Sparkle")On a Mac the work is done by _Sparkle_, the update framework
+many Mac applications use. When a newer version is listed, Sparkle shows its
+own window with the release notes and offers to install it. If you agree, it
+downloads the new disk image, checks its _EdDSA signature_ (a digital seal
+made with a key only the project holds, so a file that was altered on the
+way, or did not come from the project, is refused), replaces the
+application and restarts it. If a disc image has changes that are not saved
+yet, konCePCja asks you first.
+
+The app menu also has *Check for Updates…*. Sparkle keeps its own settings
+for these checks, separate from #cfg-key[koncepcja.cfg].
+
+=== On Windows and Linux
+
+Nothing is installed for you. When a newer version is out, a notice appears
+in the top bar with *What's new* (the release notes), *Download* (the
+release page, where you pick the file for your system), *Skip this version*
+and a close button. The Debian and Ubuntu package says *Download the .deb*
+instead: the package was installed by your package manager, so you
+download the new `.deb` and install it the same way. The appcast is always
+fetched over HTTPS, and the notice only ever links to the project's GitHub
+page or to `koncepcja.link`.
+
+Skipping a version hides it, and every older one, until a newer release
+comes out.
+
+=== Turning checks off
+
+Besides the switch in Settings, checks never run when:
+
+- the environment variable `KONCPC_NO_UPDATE_CHECK` is set to `1`;
+- konCePCja runs without a window (#cmd[--headless], `-H`);
+- it was started to exit on its own: #cmd[--exit-after] (`-E`),
+  #cmd[--exit-on-break] (`-B`), or `-a KONCPC_EXIT`;
+- `KONCPC_NO_DIALOGS` is set to `1`;
+- it shows another instance's machine (#cmd[--connect]).
+
+The answers are stored in the `[updates]` section of the configuration
+file (Appendix C). On macOS, if konCePCja was reading a
+#cfg-key[koncepcja.cfg] from inside the application bundle, it saves your
+settings to your profile configuration instead, so installing an update does
+not wipe them.
 
 == Overriding settings on the command line
 

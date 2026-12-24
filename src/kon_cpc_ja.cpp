@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #ifndef _MSC_VER
 #include <unistd.h>
 #endif
@@ -25,6 +26,10 @@
 #include <windows.h>
 #include <timeapi.h>
 /* clang-format on */
+#endif
+
+#ifdef HAS_LIBCURL
+#include <curl/curl.h>
 #endif
 
 #ifdef KONCPC_SDL
@@ -39,6 +44,7 @@
 #include "amx_mouse.h"
 #include "autotype.h"
 #include "avi_recorder.h"
+#include "config_location.h"
 #include "configuration.h"
 #include "connect_mode.h"
 #include "cpc_key_tables.h"
@@ -76,6 +82,8 @@
 #include "symfile.h"
 #include "telnet_console.h"
 #include "trace.h"
+#include "update_core.h"
+#include "updater.h"
 #include "video_plugin.h"
 #include "vjoystick_map.h"
 #include "wav_recorder.h"
@@ -266,6 +274,14 @@ void on_terminate_signal(int sig) {
 // KONCPC_NO_DIALOGS=1: never raise a native modal (test harnesses set it).
 namespace {
 bool g_no_dialogs = false;
+// The user's answer to an update's quit (koncpc_confirm_update_quit()).
+// Main thread only.
+struct UpdateQuitAnswer {
+  bool asked;        // the dialog was shown and answered "Quit anyway"
+  unsigned unsaved;  // koncpc_unsaved_mask() when the user answered
+  std::chrono::steady_clock::time_point when;
+};
+std::optional<UpdateQuitAnswer> g_update_quit_answered;
 }  // namespace
 // Captured at the top of koncpc_main() so cleanExit() can tell whether it's
 // running on the main (render) thread vs. an auxiliary thread (IPC / HTTP /
@@ -3355,6 +3371,74 @@ void update_timings() {
 // Recalculate emulation speed (to verify, seems to work reasonably well)
 void update_cpc_speed() { update_timings(); }
 
+namespace {
+// The running bundle's Contents/Resources, when this binary runs from a
+// macOS .app that ships a koncepcja.cfg; empty everywhere else.
+std::string bundle_resources_dir() {
+#ifdef __APPLE__
+  if (binPath.empty()) return {};
+  std::error_code ec;
+  const std::filesystem::path dir =
+      (binPath / ".." / "Resources").lexically_normal();
+  if (std::filesystem::exists(dir / "koncepcja.cfg", ec)) return dir.string();
+#endif
+  return {};
+}
+
+std::string profile_config_path() {
+  return config_profile_path(getenv("XDG_CONFIG_HOME"), getenv("HOME"));
+}
+
+std::string home_dir() {
+  const char* home = getenv("HOME");
+  return home != nullptr ? home : "";
+}
+
+// Where a bundled Mac app keeps the user's files (save states, screenshots,
+// the printer file); empty when this binary is not in a bundle.
+std::string bundle_user_data_dir() {
+  if (bundle_resources_dir().empty()) return {};
+  return macos_user_data_dir(getenv("HOME"));
+}
+}  // namespace
+
+void koncpc_move_user_files_out_of_bundle() {
+  const std::string bundle = bundle_resources_dir();
+  if (bundle.empty()) return;
+  const std::string profile = profile_config_path();
+  const std::string profile_dir =
+      profile.empty() ? std::string()
+                      : std::filesystem::path(profile).parent_path().string();
+  UserFileMoves report;
+  for (const auto& [from, to] :
+       bundle_user_file_moves(bundle, bundle_user_data_dir(), profile_dir)) {
+    move_user_files(from, to, report);
+  }
+  for (const std::string& m : report.moved) {
+    LOG_INFO("Moved out of the app bundle: " << m);
+  }
+  for (const std::string& k : report.kept) {
+    LOG_WARNING(
+        "Left in the app bundle (the destination already exists; an "
+        "update will delete it): "
+        << k);
+  }
+  for (const std::string& f : report.failed) {
+    LOG_ERROR("Could not move out of the app bundle: " << f);
+  }
+}
+
+std::string koncpc_pref_dir() {
+#ifdef KONCPC_SDL
+  if (char* pref = SDL_GetPrefPath("konCePCja", "konCePCja")) {
+    std::string dir = pref;
+    SDL_free(pref);
+    return dir;
+  }
+#endif
+  return {};
+}
+
 std::string getConfigurationFilename(bool forWrite) {
   int const mode = R_OK | (F_OK * forWrite);
 
@@ -3404,6 +3488,15 @@ std::string getConfigurationFilename(bool forWrite) {
         snprintf(chAppPath, sizeof(chAppPath), "%s", binPath.string().c_str());
       } else if (p.second == "/../Resources/koncepcja.cfg") {
         std::filesystem::current_path(binPath);
+      } else if ((p.second == "/koncepcja/koncepcja.cfg" ||
+                  p.second == "/.config/koncepcja/koncepcja.cfg") &&
+                 !bundle_resources_dir().empty()) {
+        // A profile config, read by a binary inside a macOS .app: the
+        // first save copied it from the bundle (koncpc_config_write_path),
+        // so its paths ("../Resources/rom") are relative to Contents/MacOS,
+        // as the bundle file's are. A Finder launch starts in "/", where no
+        // relative path would work anyway.
+        std::filesystem::current_path(binPath);
       }
       return s;
     }
@@ -3416,6 +3509,54 @@ std::string getConfigurationFilename(bool forWrite) {
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 const std::string& koncpc_config_file() { return g_config_file; }
+std::string koncpc_config_save_target(const std::string& path) {
+  return config_save_path(path, bundle_resources_dir(), profile_config_path());
+}
+
+std::string koncpc_config_write_path(const std::string& path) {
+  std::string target = koncpc_config_save_target(path);
+  if (target == path) return path;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!fs::exists(target, ec)) {
+    fs::create_directories(fs::path(target).parent_path(), ec);
+    // The bundle file is the template: comments, keys this build does not
+    // set and the bundle's relative paths all carry over, and the save then
+    // edits the copy (saveConfiguration() reads before it writes).
+    if (ec || !fs::copy_file(path, target, ec) || ec) {
+      LOG_ERROR("Could not copy the configuration to '"
+                << target << "' (" << ec.message() << "); saving to '" << path
+                << "'");
+      return path;
+    }
+    // copy_file() keeps the bundle file's mode, and an app installed by
+    // another user can ship it read-only: the copy is the user's own file.
+    fs::permissions(target, fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::add, ec);
+    if (ec) {
+      LOG_ERROR("Could not make '" << target << "' writable (" << ec.message()
+                                   << ")");
+    }
+    LOG_INFO("Configuration moved out of the app bundle to '" << target << "'");
+  }
+  if (g_config_file == path) {
+    g_config_file = target;
+    ipc_publish_config_file(target);
+  }
+  return target;
+}
+
+std::string koncpc_config_sidecar_file() {
+  const std::string cfg = getConfigurationFilename();
+  std::string target =
+      config_save_path(cfg, bundle_resources_dir(), profile_config_path());
+  if (target != cfg) {
+    std::error_code ec;
+    std::filesystem::create_directories(
+        std::filesystem::path(target).parent_path(), ec);
+  }
+  return target;
+}
 
 void apply_device_config(const t_CPC& CPC) {
   const t_DeviceConfig& d = CPC.devices;
@@ -3466,7 +3607,7 @@ bool koncpc_save_live_configuration(const std::string& path,
   std::scoped_lock const save_lock(g_config_save_mutex);
   capture_device_config(CPC);
   if (serial_override != nullptr) CPC.devices.serial = *serial_override;
-  return saveConfiguration(CPC, path);
+  return saveConfiguration(CPC, koncpc_config_write_path(path));
 }
 
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
@@ -3480,6 +3621,26 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setOverrides(args.cfgOverrides);
 
   std::string const appPath = chAppPath;
+
+  // A path key's value: "~/" is the home directory, and in a macOS bundle a
+  // folder the program writes to is moved out of the bundle, which every
+  // update replaces (config_location.h). The save then writes the new value.
+  const std::string home = home_dir();
+  const std::string bundle = bundle_resources_dir();
+  const std::string user_dir = bundle_user_data_dir();
+  const auto read_path = [&](const char* section, const char* key,
+                             const std::string& fallback) {
+    const std::string value =
+        config_expand_home(conf.getStringValue(section, key, fallback), home);
+    std::string moved =
+        config_relocate_out_of_bundle(section, key, value, bundle, user_dir);
+    if (moved != value) {
+      LOG_INFO(section << "." << key << ": '" << value
+                       << "' is inside the app bundle; using '" << moved
+                       << "'");
+    }
+    return moved;
+  };
 
   // Read helpers: read_flag keeps the classic bit-0 semantics of the on/off
   // options (any even value reads as off); read_clamped falls back to the
@@ -3580,7 +3741,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.joystick_vkeyboard_button =
       conf.getIntValue("system", "joystick_vkeyboard_button", 10) - 1;
   CPC.resources_path =
-      conf.getStringValue("system", "resources_path", appPath + "/resources");
+      read_path("system", "resources_path", appPath + "/resources");
 
   g_trace_default_size = std::clamp(
       conf.getIntValue("devtools", "trace_buffer_size", 65536), 1, 16777216);
@@ -3733,6 +3894,15 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   g_m4board.rom_slot = conf.getIntValue("peripheral", "m4_rom_slot", 6);
   CPC.m4_http_port = conf.getIntValue("peripheral", "m4_http_port", 8080);
   CPC.binary_port_enabled = read_flag("ipc", "binary_port_enabled", 1) != 0;
+  CPC.updates.check =
+      update::consent_from_int(read_clamped("updates", "check", -1, -1, 1));
+  CPC.updates.skipped = conf.getStringValue("updates", "skipped", "");
+  // getIntValue is an int: unix seconds go through the string reader so they
+  // keep all 64 bits. strtoll keeps atoi's no-throw, garbage-is-0 semantics.
+  CPC.updates.last_check = std::strtoll(
+      conf.getStringValue("updates", "last_check", "0").c_str(), nullptr, 10);
+  CPC.updates.launches =
+      std::max(0, conf.getIntValue("updates", "launches", 0));
   CPC.m4_bind_ip = conf.getStringValue("peripheral", "m4_bind_ip", "127.0.0.1");
   // Load port mappings (m4_port_map_N = cpc_port:host_port:user_override)
   for (int i = 0; i < 16; i++) {
@@ -3775,13 +3945,13 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
 
   CPC.max_tracksize = conf.getIntValue("file", "max_track_size", 6144 - 154);
   CPC.current_snap_path = CPC.snap_path =
-      conf.getStringValue("file", "snap_path", appPath + "/snap/");
+      read_path("file", "snap_path", appPath + "/snap/");
   CPC.current_cart_path = CPC.cart_path =
-      conf.getStringValue("file", "cart_path", appPath + "/cart/");
+      read_path("file", "cart_path", appPath + "/cart/");
   CPC.current_dsk_path = CPC.dsk_path =
-      conf.getStringValue("file", "dsk_path", appPath + "/disk/");
+      read_path("file", "dsk_path", appPath + "/disk/");
   CPC.current_tape_path = CPC.tape_path =
-      conf.getStringValue("file", "tape_path", appPath + "/tape/");
+      read_path("file", "tape_path", appPath + "/tape/");
 
   int iFmt = FIRST_CUSTOM_DISK_FORMAT;
   for (int i = iFmt; i < MAX_DISK_FORMAT;
@@ -3796,11 +3966,10 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     }
   }
   CPC.printer_file =
-      conf.getStringValue("file", "printer_file", appPath + "/printer.dat");
-  CPC.sdump_dir =
-      conf.getStringValue("file", "sdump_dir", appPath + "/screenshots");
+      read_path("file", "printer_file", appPath + "/printer.dat");
+  CPC.sdump_dir = read_path("file", "sdump_dir", appPath + "/screenshots");
 
-  CPC.rom_path = conf.getStringValue("rom", "rom_path", appPath + "/rom/");
+  CPC.rom_path = read_path("rom", "rom_path", appPath + "/rom/");
   for (int iRomNum = 0; iRomNum < MAX_ROM_SLOTS;
        iRomNum++) {  // loop for ROMs 0-31
     char chRomId[14];
@@ -3952,6 +4121,12 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("peripheral", "m4_http_port", CPC.m4_http_port);
   conf.setIntValue("ipc", "binary_port_enabled",
                    CPC.binary_port_enabled ? 1 : 0);
+  conf.setIntValue("updates", "check",
+                   update::consent_to_int(CPC.updates.check));
+  conf.setStringValue("updates", "skipped", CPC.updates.skipped);
+  conf.setStringValue("updates", "last_check",
+                      std::to_string(CPC.updates.last_check));
+  conf.setIntValue("updates", "launches", CPC.updates.launches);
   conf.setStringValue("peripheral", "m4_bind_ip", CPC.m4_bind_ip);
 
   // Serial Interface config
@@ -4527,19 +4702,26 @@ kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb,
 
 namespace {
 
-// Build "<dir>/<prefix>_<timestamp><ext>", falling back to the current
-// directory when the configured target directory is missing. Shared by the
-// screenshot and machine-snapshot dumpers.
+// Build "<dir>/<prefix>_<timestamp><ext>", falling back to the pref path
+// when the configured directory cannot be written; empty when neither can
+// (the caller says so and writes nothing). Shared by the screenshot and
+// machine-snapshot dumpers.
 std::string timestamped_dump_path(const std::string& dir, const char* what,
                                   const char* prefix, const char* ext) {
-  std::string target = dir;
-  if (!is_directory(target)) {
-    LOG_ERROR("Unable to find or open directory " + dir +
-              " when trying to take a " + what +
-              ". Defaulting to current directory.")
-    target = ".";
+  const std::string target = writable_dir_or(dir, koncpc_pref_dir);
+  if (target.empty()) {
+    LOG_ERROR("Unable to write to directory " + dir + " or the pref path " +
+              "when trying to take a " + what + "; nothing saved.")
+    return {};
   }
-  return target + "/" + prefix + "_" + getDateString() + ext;
+  if (target != dir) {
+    LOG_ERROR("Unable to write to directory " + dir +
+              " when trying to take a " + what + ". Saving to " + target +
+              " instead.")
+  }
+  return (std::filesystem::path(target) /
+          (std::string(prefix) + "_" + getDateString() + ext))
+      .string();
 }
 
 }  // namespace
@@ -4547,6 +4729,10 @@ std::string timestamped_dump_path(const std::string& dir, const char* what,
 void dumpScreen() {
   const std::string path =
       timestamped_dump_path(CPC.sdump_dir, "screenshot", "screenshot", ".png");
+  if (path.empty()) {
+    set_osd_message("Screenshot failed: no folder can be written");
+    return;
+  }
   LOG_INFO("Dumping screen to " + path);
   if (dumpScreenTo(path) != kcpc::Status::kOk) {
     LOG_ERROR("Could not write screenshot file to " + path);
@@ -4560,6 +4746,10 @@ namespace {
 void dumpSnapshot() {
   const std::string path = timestamped_dump_path(
       CPC.snap_path, "machine snapshot", "snapshot", ".sna");
+  if (path.empty()) {
+    set_osd_message("Snapshot save failed: no folder can be written");
+    return;
+  }
   LOG_INFO("Dumping machine snapshot to " + path);
   if (snapshot_save(path)) {
     LOG_ERROR("Could not write machine snapshot to " + path);
@@ -4590,6 +4780,14 @@ void loadSnapshot() {
 
 bool driveAltered() { return driveA.altered || driveB.altered; }
 
+namespace {
+// What a quit would lose now, as koncpc_unsaved_mask() spells it.
+unsigned unsavedMask() {
+  return koncpc_unsaved_mask(driveA.altered, driveB.altered,
+                             subcycle_bridge_ide_altered());
+}
+}  // namespace
+
 bool quitLosesWrites() {
   return koncpc_quit_has_unsaved(driveAltered(), subcycle_bridge_ide_altered());
 }
@@ -4616,6 +4814,34 @@ void finish_recordings() {
   }
 }
 
+// libcurl wants curl_global_init() once, on one thread, before any other
+// call: the update checker's thread and the M4 board's HTTPGET (which would
+// otherwise make it implicitly, which is not thread-safe) both use it. So it
+// is the first thing koncpc_main() does, before any thread starts, and
+// doCleanUp() makes the matching curl_global_cleanup() once the checker is
+// stopped and the Z80 thread joined (or is the thread cleaning up). Not at
+// exit(): quitNow() ends in _exit(), which runs no atexit handler.
+#ifdef HAS_LIBCURL
+bool g_fetch_library_ready = false;
+#endif
+
+void init_fetch_library() {
+#ifdef HAS_LIBCURL
+  if (g_fetch_library_ready) return;
+  g_fetch_library_ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+  if (!g_fetch_library_ready) {
+    LOG_ERROR("curl_global_init failed: no update checks or M4 HTTPGET");
+  }
+#endif
+}
+
+void cleanup_fetch_library() {
+#ifdef HAS_LIBCURL
+  if (!g_fetch_library_ready) return;
+  g_fetch_library_ready = false;
+  curl_global_cleanup();
+#endif
+}
 void doCleanUp(bool write_back_discs, bool save_config) {
 #ifdef _WIN32
   timeEndPeriod(1);
@@ -4627,6 +4853,8 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   ui_host().await_background_work();
   // A --connect frontend's session presents into the video torn down below.
   koncpc_connect_stop();
+  // Before the config save below: it copies the last check into CPC.updates.
+  updater_stop();
   // The binary server goes first, while the frame runner is still alive: a
   // client request may hold a pause lease that waits for the runner to go
   // idle. stop() tells the clients and joins every server thread.
@@ -4752,6 +4980,8 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   }
 #endif
 
+  cleanup_fetch_library();
+
 #ifdef KONCPC_SDL
   SDL_Quit();
 #endif
@@ -4810,6 +5040,20 @@ void cleanExit(int returnCode, bool askIfUnsaved) {
   }
 
   // Main thread (or early-init pre-capture): safe to prompt and tear down.
+  // The updater's quit the user has just answered is not asked again
+  // (koncpc_update_quit_answer_holds() says when an answer still stands).
+  // Used once: any other quit forgets it and asks as usual.
+  if (const std::optional<UpdateQuitAnswer> answer =
+          std::exchange(g_update_quit_answered, std::nullopt)) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - answer->when);
+    if (koncpc_update_quit_answer_holds(askIfUnsaved, answer->unsaved,
+                                        unsavedMask(), elapsed.count())) {
+      LOG_INFO("updater: the quit to install, answered " << elapsed.count()
+                                                         << " ms ago");
+      quitNow(returnCode, answer->asked);
+    }
+  }
   const bool asked = koncpc_quit_should_prompt(g_headless, askIfUnsaved,
                                                quitLosesWrites(), g_no_dialogs);
   if (asked && !userConfirmsQuitWithoutSaving()) {
@@ -4819,6 +5063,25 @@ void cleanExit(int returnCode, bool askIfUnsaved) {
 }
 
 void cleanExitQuitAnyway(int returnCode) { quitNow(returnCode, true); }
+
+bool koncpc_confirm_update_quit() {
+  // The question a gesture's quit asks (cleanExit(0) on the main thread).
+  const bool asked = koncpc_quit_should_prompt(g_headless, true,
+                                               quitLosesWrites(), g_no_dialogs);
+  if (asked && !userConfirmsQuitWithoutSaving()) {
+    LOG_INFO("updater: quit to install declined at the unsaved-changes dialog");
+    return false;
+  }
+  LOG_INFO(
+      "updater: quit to install agreed ("
+      << (asked ? "answered at the unsaved-changes dialog" : "nothing unsaved")
+      << ")");
+  // The updater quits the app a moment later. If it never does, or the
+  // discs change first, the next quit asks again.
+  g_update_quit_answered =
+      UpdateQuitAnswer{asked, unsavedMask(), std::chrono::steady_clock::now()};
+  return true;
+}
 
 namespace {
 [[noreturn]] void quitNow(int returnCode, bool user_was_asked) {
@@ -5745,6 +6008,7 @@ void koncpc_quit_from_sdl_event() {
 }
 
 int koncpc_main(int argc, char** argv) {
+  init_fetch_library();
 #ifdef KONCPC_MODERN_UI
   // Install the ImGui UI host before anything can call ui_host().  This
   // call is also what keeps imgui_ui_host.obj in the link — see the
@@ -5783,6 +6047,14 @@ int koncpc_main(int argc, char** argv) {
     binPath = std::filesystem::absolute(".");
   }
   parseArguments(argc, argv, slot_list, args);
+  // Before getConfigurationFilename(), which may move the working directory
+  // (to Contents/MacOS for a macOS bundle): `koncepcja game.dsk` run from a
+  // terminal must still find game.dsk where it was typed.
+  {
+    std::error_code ec;
+    const std::filesystem::path launch_dir = std::filesystem::current_path(ec);
+    if (!ec) koncpc_absolutize_launch_paths(slot_list, args, launch_dir);
+  }
   if (std::string const conflict = koncpc_connect_conflict(args, slot_list);
       !conflict.empty()) {
     fprintf(stderr, "ERROR: %s\n", conflict.c_str());
@@ -5869,6 +6141,7 @@ int koncpc_main(int argc, char** argv) {
 #endif
 
   std::string const config_file = getConfigurationFilename();
+  koncpc_move_user_files_out_of_bundle();
   loadConfiguration(CPC, config_file);  // retrieve the emulator configuration
   // The devices open what the config names (a serial output file is opened
   // "wb", an IDE image created if missing, a TCP or tty backend connected):
@@ -5915,6 +6188,14 @@ int koncpc_main(int argc, char** argv) {
       fprintf(stderr, "video_init() failed. Aborting.\n");
       cleanExit(-1);
     }
+#ifdef KONCPC_UPDATER
+    // One more GUI start for the updater, which asks for consent from the
+    // second one on. The -H loop never gets here, and a --connect frontend
+    // never saves its config, so neither counts.
+    if (!connect && !g_headless) {
+      CPC.updates.launches = update::count_launch(CPC.updates.launches);
+    }
+#endif
 #ifdef __APPLE__
     // The native menu is built further down, once the InputMapper exists:
     // built here it had no bindings to read and showed no shortcuts.
@@ -5977,6 +6258,21 @@ int koncpc_main(int argc, char** argv) {
     }
   }
 #endif
+
+  // The updater: after the window is up (and the launch counted), before
+  // any machine runs. Every mode calls it; the gate turns it off for -H,
+  // --connect, scripted runs and KONCPC_NO_DIALOGS/KONCPC_NO_UPDATE_CHECK.
+  {
+    UpdaterLaunch launch;
+    launch.headless = g_headless;
+    launch.connect_frontend = connect;
+    launch.exit_after = g_exit_mode != EXIT_NONE;
+    launch.exit_on_break = g_exit_on_break;
+    launch.autocmd_exits = koncpc_autocmd_exits(args.autocmd);
+    launch.no_dialogs_env = std::getenv("KONCPC_NO_DIALOGS");
+    launch.no_update_env = std::getenv("KONCPC_NO_UPDATE_CHECK");
+    updater_start(updater_gate(launch));
+  }
 
 #ifdef DEBUG
   pfoDebug = fopen("./debug.txt", "wt");
@@ -6151,6 +6447,7 @@ int koncpc_main(int argc, char** argv) {
     if (const int sig = g_signal_quit.load(); sig != 0) {
       cleanExit(koncpc_signal_exit_code(sig), false);
     }
+    updater_poll();  // the checker's findings into CPC.updates
     if (g_headless) {
       if (auto quit = g_quit_mailbox.take()) {
         cleanExit(quit->code, quit->ask_if_unsaved);

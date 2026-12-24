@@ -191,7 +191,7 @@ answers only this:
 | `remote dbg sym lookup <addr\|name>` | From a fresh copy, as the core's `sym lookup`: an address first (the core's number syntax, bare hex included), then a name. `OK name` / `OK aaaa`, `ERR 404 no-symbol` |
 | `remote dbg sym add <addr> <name>`, `remote dbg sym del <name>` | The Symbols window's Add and a row's X (KCPC `SYM_ADD`, `SYM_DEL`), waited for: `OK`, `ERR 400 bad-args`, `ERR 409 <why>` |
 | `remote dbg sym load <path>` | The Symbols window's Load .sym (KCPC `SYM_LOAD`): the core reads the file, by the path made absolute against the frontend's working directory (a loopback core is on the same machine). A path with a `..` in it is `ERR 403 path-traversal-blocked`, checked before anything else, as the window and the core's `sym load` do. `OK`, `ERR 409 <why>` |
-| `remote dbg sym save <name>` | The Symbols window's table (a fresh copy of the core's), written to `<name>` under the dump directory (`[file] sdump_dir` when it is a directory, else SDL's preference directory for konCePCja, else the working directory: where user exports go). `<name>` is relative to it: an absolute path, or one with a `..` in it, is `ERR 403 path-traversal-blocked`, and nothing is written outside it; a file there is overwritten. `OK saved=N path=<the full path written>`, `ERR 409 cannot write <path>`. (The window's own Save .sym writes the path typed into it.) |
+| `remote dbg sym save <name>` | The Symbols window's table (a fresh copy of the core's), written to `<name>` under the dump directory (`[file] sdump_dir` when it can be written (it is created when missing), else SDL's preference directory for konCePCja: where user exports go). `<name>` is relative to it: an absolute path, or one with a `..` in it, is `ERR 403 path-traversal-blocked`, and nothing is written outside it; a file there is overwritten. `OK saved=N path=<the full path written>`, `ERR 409 cannot write <path>`, `ERR 409 cannot write: no dump directory can be written` when neither folder can be written. (The window's own Save .sym writes the path typed into it.) |
 
 Every `remote dbg` command that waits for the core gives up after 8 s with
 `ERR 504 timeout`; for an edit that means it may still be applied (it was
@@ -320,6 +320,33 @@ entry added and delete a watchpoint by its row. So in a frontend:
 |---------|-------------|
 | `tier [get\|status]` | Report requested/effective sub-cycle run tier and environment pin state |
 | `tier set <auto\|fast\|wake\|soldered\|faithful>` | Change run-tier policy; rejected when `KONCPC_TIER`/`KONCPC_WAKE` pins it |
+
+## Update check
+
+The release check (`src/updater.h`) runs only in a release build's GUI
+launch: `-H`, `--connect`, a scripted exit (`-E`, `-B`, `-a KONCPC_EXIT`),
+`KONCPC_NO_DIALOGS` and `KONCPC_NO_UPDATE_CHECK` (the same truthiness rule:
+unset, empty, `0`, `false`, `no` and `off` are off) each turn it off for that
+launch. On Windows and Linux the release build runs its own checker; on
+macOS release builds use Sparkle, and there `consent` and `last_check` come
+from Sparkle's user defaults (`SUEnableAutomaticChecks`, the last check
+date) rather than the `[updates]` section, which only mirrors them. The IPC
+server is up before the updater starts, so shortly after launch `update
+status` reports `enabled=0 consent=-1` until it does.
+
+The check is asynchronous. `update check` moves `state` to `checking` before
+it answers `OK`, so poll `update status` until `state` leaves `checking`
+(to `uptodate`, `offer` or `couldnotcheck`; on macOS also back to `idle` when
+Sparkle ends the cycle without a result). From IPC the check is always a
+background one: on macOS it opens no window unless an update is found; then
+Sparkle shows its own alert, as for a scheduled check (the menu and the
+Settings "Check now" button open Sparkle's window from the start). An offer
+found also shows as `state=offer`.
+
+| Command | Description |
+|---------|-------------|
+| `update status` | `OK enabled=<0\|1> current=<X.Y.Z> consent=<-1\|0\|1> state=<idle\|checking\|uptodate\|offer\|couldnotcheck> latest=<X.Y.Z\|-> last_check=<unix>`. `current` is this build's version, `consent` the `[updates] check` setting (`-1` not asked yet), `latest` the release on offer (`-` when none), `last_check` the last successful check (0 if never) |
+| `update check` | Starts one background check now (on macOS it opens no window unless an update is found; then Sparkle shows its own alert, as for a scheduled check), whatever the consent, sets `state=checking` and answers `OK` at once; poll `update status` until `state` is no longer `checking`. A check already running is not started twice. `ERR 409 updates-off` when `enabled=0` |
 
 ## Loading
 
@@ -1023,7 +1050,7 @@ is read, so a client connecting at launch may see it briefly.
 | `config get model` | `OK 0`-`3` — live CPC model (0=464, 1=664, 2=6128, 3=6128+). While a `config set model` is staged but not yet applied, appends ` pending=<n>` |
 | `config set model <0-3>` | Stage a model change. Returns `OK (apply required)` — it needs `config apply`, **not** plain `reset`: `reset` only resets the board and will NOT reload the model's ROMs or refit its devices |
 | `config apply` | Rebuild the machine with the staged settings. Runs on the main thread (the request is drained once per frame), so it is safe from any connection. `ERR 500 rebuild-failed code=<n>` if the rebuild fails, `ERR 504 rebuild-not-drained` if the main loop never claimed the request, `ERR 504 rebuild-still-running` if a claimed rebuild outlasted the wait; `ERR 409 not-from-event` as an `event` command |
-| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` ("reset required") and everything applied are. `OK saved to <path>`; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file (or, for one that does not exist yet, its directory) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
+| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` ("reset required") and everything applied are. On macOS a config read from inside the app bundle (`Contents/Resources`) is saved to the profile path (`$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg`, or `~/.config/koncepcja/koncepcja.cfg`; the first save copies the bundle file there and creates the directories), and from then on `config get file` names that file. `OK saved to <path>` names the file written; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file it would write (or, for one that does not exist yet, its directory; for the profile path, the nearest directory that exists) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
 | `config set silicon_disc <0\|1>` | Enable/disable Silicon Disc |
 
 ## Status

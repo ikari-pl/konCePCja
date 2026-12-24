@@ -23,6 +23,10 @@ set(KONCPC_VERSION "${CMAKE_MATCH_1}")
 # without this line CMake was the half of the fix that silently did nothing.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_SOURCE_DIR}/.release-please-manifest.json")
+# The oldest macOS the app runs on: the makefile's MACOSX_DEPLOYMENT_TARGET.
+# Must be set before project(); ignored on other platforms. vendor/SDL, added
+# below, inherits it.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 project(koncepcja VERSION ${KONCPC_VERSION} LANGUAGES C CXX)
 # Objective-C++ (src/*.mm) must be enabled here, at the top level and before
 # vendor/SDL is added. Enabled later, next to the .mm glob, CMake 4 never set
@@ -38,6 +42,18 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # ── Options ──────────────────────────────────────────────
 option(WITH_CURL  "Enable libcurl (M4 HTTP)"  OFF)
 option(WITH_JPEG  "Enable libjpeg (AVI rec)"  OFF)
+# Release builds carry the updater (defines KONCPC_UPDATER); it needs a
+# window, so it is ignored when KONCPC_BUILD_MODERN_UI is OFF.  Mirror of the
+# makefile's KONCPC_RELEASE_BUILD=1.  CMake does not link Sparkle, and a
+# macOS release build without it would quietly carry no updater, so it is
+# refused: the macOS release bundle is built by the makefile (macos_bundle).
+option(KONCPC_RELEASE_BUILD "Build with the updater" OFF)
+if(APPLE AND KONCPC_RELEASE_BUILD)
+    message(FATAL_ERROR
+        "A macOS release build needs Sparkle, which only the makefile links: "
+        "run scripts/fetch-sparkle.sh, then "
+        "make ARCH=macos KONCPC_RELEASE_BUILD=1 macos_bundle")
+endif()
 
 # Modern UI gate (P1.5.1 step 4).  ON = the ImGui + SDL_GPU build.  OFF =
 # leave the UI sources out and link a binary that always runs the headless
@@ -206,6 +222,9 @@ target_compile_definitions(koncepcja_lib PUBLIC KONCPC_VERSION_STRING="v${PROJEC
 # build has it.
 if(KONCPC_BUILD_MODERN_UI)
     target_compile_definitions(koncepcja_lib PUBLIC KONCPC_MODERN_UI KONCPC_SDL)
+    if(KONCPC_RELEASE_BUILD)
+        target_compile_definitions(koncepcja_lib PUBLIC KONCPC_UPDATER)
+    endif()
 endif()
 
 if(WIN32)
@@ -224,7 +243,7 @@ endif()
 
 # ── Platform-specific linking ────────────────────────────
 if(WIN32)
-    target_link_libraries(koncepcja_lib PUBLIC ws2_32 winmm)
+    target_link_libraries(koncepcja_lib PUBLIC ws2_32 winmm winhttp)
 elseif(APPLE)
     find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
     target_link_libraries(koncepcja_lib PUBLIC ${COCOA_FRAMEWORK})

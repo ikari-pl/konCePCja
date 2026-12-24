@@ -160,6 +160,37 @@ jobs:
           python3 test/integrated/kcpc/test_fb_ring.py --ui-free
           python3 test/integrated/recording/test_recording.py --ui-free
 
+  # The updater (KONCPC_UPDATER) is compiled only into release builds, and
+  # every other job builds without it, so a break in updater_generic.cpp or
+  # an #ifdef KONCPC_UPDATER block would otherwise reach master unseen. This
+  # job compiles and links the release-flag ./koncepcja with libcurl (so
+  # HAS_LIBCURL and the libcurl fetcher are in) and runs nothing. Its own
+  # ccache, since the flags differ from every other job's.
+  linux-release-compile:
+    name: Linux build (release flag, compile only)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name != 'release' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
+      LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: ./.github/actions/linux-setup
+        with:
+          ccache-key: linux-release
+          extra-packages: libcurl4-openssl-dev
+      - name: Compile the release-flag build
+        run: |
+          # The makefile turns libcurl on only when pkg-config finds it;
+          # without it this would build the no-op fetcher and miss the
+          # libcurl one.
+          pkg-config --exists libcurl || { echo "libcurl development files missing: HAS_LIBCURL would be off" >&2; exit 1; }
+          make -j 3 KONCPC_RELEASE_BUILD=1 OBJDIR=obj/linux-release koncepcja
+
   linux-harden:
     name: Linux build (hardened)
     needs: changes

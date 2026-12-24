@@ -9,6 +9,13 @@ struct CommandEntry {
   std::string description;
   std::string shortcut;
   std::function<void()> action;
+  // Empty means always available. When it answers false the entry is
+  // listed greyed out, with `disabled_note` in place of the description,
+  // and choosing it does nothing.
+  std::function<bool()> enabled;
+  std::string disabled_note;
+
+  bool available() const { return !enabled || enabled(); }
 };
 
 class CommandPalette {
@@ -25,6 +32,16 @@ class CommandPalette {
   void register_command(const std::string& name, const std::string& description,
                         const std::string& shortcut,
                         std::function<void()> action);
+  // An entry that is available only while `enabled` answers true.
+  void register_command(const std::string& name, const std::string& description,
+                        const std::string& shortcut,
+                        std::function<void()> action,
+                        std::function<bool()> enabled,
+                        const std::string& disabled_note);
+
+  // Closes the palette and runs `entry`, if it is available. Returns false,
+  // leaving the palette open, when it is not.
+  bool run(const CommandEntry& entry);
 
   // Clear all registered commands
   void clear_commands();

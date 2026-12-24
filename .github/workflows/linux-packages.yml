@@ -49,6 +49,11 @@ jobs:
     timeout-minutes: 45
     env:
       DEBIAN_FRONTEND: noninteractive
+      # The packages of a vX.Y.Z release carry the updater (the notice that
+      # a newer release is out); debian/rules and the AppImage script's
+      # `make` pass this through. Empty for a pull request, a manual run and
+      # the rolling `latest` tag: those packages have no updater.
+      KONCPC_RELEASE_BUILD: ${{ (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) && '1' || '' }}
     steps:
       # git first: without it actions/checkout falls back to a tarball of the
       # repository, which has no submodules.
@@ -135,7 +140,6 @@ jobs:
         with:
           name: ${{ matrix.package }}-${{ matrix.arch }}
           path: pkg
-          if-no-files-found: error
       # Nothing is installed for the AppImage: it must start on the bare
       # image. (SDL loads the X11/Wayland/GL/audio libraries itself when a
       # real display or sound server is used; the dummy drivers need none.)

@@ -1,0 +1,350 @@
+// Where the configuration is written, when that is not the file it was read
+// from.
+//
+// A Mac installed from the DMG has no profile config, so it reads
+// Contents/Resources/koncepcja.cfg inside the app bundle. Writing there
+// breaks the bundle's code signature, and an update (Sparkle replaces the
+// whole .app) throws the settings away. So a config read from the bundle is
+// only a template: the first save copies it to the profile path and writes
+// the copy, which outranks the bundle file on every later launch (see
+// getConfigurationFilename()). Pure, so a unit test covers it
+// (test/config_location_test.cpp); only macOS calls it, since only macOS has
+// a bundle.
+
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+// The profile config: $XDG_CONFIG_HOME/koncepcja/koncepcja.cfg, or
+// $HOME/.config/koncepcja/koncepcja.cfg without XDG_CONFIG_HOME (the first
+// two entries of getConfigurationFilename()'s lookup list). Empty when
+// neither variable is set or both are empty.
+inline std::string config_profile_path(const char* xdg_config_home,
+                                       const char* home) {
+  if (xdg_config_home != nullptr && *xdg_config_home != '\0') {
+    return std::string(xdg_config_home) + "/koncepcja/koncepcja.cfg";
+  }
+  if (home != nullptr && *home != '\0') {
+    return std::string(home) + "/.config/koncepcja/koncepcja.cfg";
+  }
+  return {};
+}
+
+// The file a save of `loaded` should write: `profile_path` when `loaded`
+// lies directly in `bundle_resources_dir` (the running bundle's
+// Contents/Resources), `loaded` otherwise. Paths are compared after
+// lexical normalisation ("MacOS/../Resources" is "Resources"). An empty
+// `bundle_resources_dir` or `profile_path` means there is no bundle or no
+// profile, and `loaded` is kept.
+inline std::string config_save_path(const std::string& loaded,
+                                    const std::string& bundle_resources_dir,
+                                    const std::string& profile_path) {
+  if (loaded.empty() || bundle_resources_dir.empty() || profile_path.empty()) {
+    return loaded;
+  }
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(loaded).lexically_normal().parent_path();
+  fs::path bundle = fs::path(bundle_resources_dir).lexically_normal();
+  // "Resources/" normalises to "Resources/" (an empty last element).
+  if (!bundle.has_filename()) bundle = bundle.parent_path();
+  return dir == bundle ? profile_path : loaded;
+}
+
+// ── Which config keys name a path, and of which kind ──────────────────────
+//
+// The app bundle is replaced whole by every update (Sparkle, or a drag from
+// the DMG) and is code-signed: nothing may be written inside it. So the path
+// keys split in two (koncepcja.cfg.tmpl stamps them with two placeholders):
+//
+//  kUserData  the program writes there, or it is where the user keeps their
+//             own media: file.snap_path (Shift+F3 snapshots, the save-state
+//             slots), file.sdump_dir (F3 screenshots), file.printer_file,
+//             and the start folders of the disc/tape/cartridge dialogs
+//             (file.dsk_path, tape_path, cart_path), where "Save as" lands.
+//             The bundle never ships these. __USER_PATH__ in the template.
+//  kShipped   read-only content the package ships: system.resources_path
+//             and rom.rom_path. In a bundle they stay on ../Resources.
+//             __SHARE_PATH__ in the template.
+//  kOther     files the user names and the template leaves empty: the IDE
+//             images, the M4 SD folder, the serial capture files.
+enum class ConfigPathKind : uint8_t { kNotAPath, kUserData, kShipped, kOther };
+
+inline ConfigPathKind config_path_kind(const std::string& section,
+                                       const std::string& key) {
+  if (section == "file") {
+    if (key == "snap_path" || key == "sdump_dir" || key == "printer_file" ||
+        key == "dsk_path" || key == "tape_path" || key == "cart_path") {
+      return ConfigPathKind::kUserData;
+    }
+  } else if (section == "system" && key == "resources_path") {
+    return ConfigPathKind::kShipped;
+  } else if (section == "rom" && key == "rom_path") {
+    return ConfigPathKind::kShipped;
+  } else if (section == "peripheral") {
+    if (key == "ide_master" || key == "ide_slave" || key == "m4_sd_path" ||
+        key == "serial_input_file" || key == "serial_output_file") {
+      return ConfigPathKind::kOther;
+    }
+  }
+  return ConfigPathKind::kNotAPath;
+}
+
+inline bool config_key_is_path(const std::string& section,
+                               const std::string& key) {
+  return config_path_kind(section, key) != ConfigPathKind::kNotAPath;
+}
+
+// Where a macOS user's own files go: SDL_GetPrefPath("konCePCja",
+// "konCePCja") on macOS, without its trailing '/'. Computed from $HOME so the
+// UI-free build (no SDL) agrees. Empty without a home.
+inline std::string macos_user_data_dir(const char* home) {
+  if (home == nullptr || *home == '\0') return {};
+  return std::string(home) + "/Library/Application Support/konCePCja/konCePCja";
+}
+
+// A value of "~" or "~/..." with the home directory in place of the "~"; any
+// other value, or an empty `home`, as given. The bundle config names the
+// user's folders this way, since no absolute path fits every user.
+inline std::string config_expand_home(const std::string& value,
+                                      const std::string& home) {
+  if (home.empty() || value.empty() || value[0] != '~') return value;
+  if (value.size() == 1) return home;
+  if (value[1] != '/') return value;  // "~user/..." is not expanded
+  return home + value.substr(1);
+}
+
+// The value a kUserData key should hold, given that this binary runs from a
+// bundle whose Contents/Resources is `bundle_resources_dir`. A value inside
+// the .app (relative values are read against Contents/MacOS, the working
+// directory a bundle runs in) moves to `user_dir`: what was under
+// Contents/Resources keeps its path below it ("../Resources/snap" becomes
+// "<user_dir>/snap"), anything else keeps its file name ("./printer.dat"
+// becomes "<user_dir>/printer.dat"). A trailing '/' is kept. Other keys,
+// values outside the bundle, and an empty `bundle_resources_dir` or
+// `user_dir` leave the value as it is.
+inline std::string config_relocate_out_of_bundle(
+    const std::string& section, const std::string& key,
+    const std::string& value, const std::string& bundle_resources_dir,
+    const std::string& user_dir) {
+  if (config_path_kind(section, key) != ConfigPathKind::kUserData) {
+    return value;
+  }
+  if (value.empty() || bundle_resources_dir.empty() || user_dir.empty()) {
+    return value;
+  }
+  namespace fs = std::filesystem;
+  fs::path resources = fs::path(bundle_resources_dir).lexically_normal();
+  if (!resources.has_filename()) resources = resources.parent_path();
+  const fs::path contents = resources.parent_path();
+  const fs::path app = contents.parent_path();
+  const fs::path macos = contents / "MacOS";
+  fs::path p(value);
+  if (p.is_relative()) p = macos / p;
+  p = p.lexically_normal();
+  if (!p.has_filename()) p = p.parent_path();
+  const auto inside = [](const fs::path& path, const fs::path& dir) {
+    const fs::path rel = path.lexically_relative(dir);
+    return !rel.empty() && *rel.begin() != "..";
+  };
+  if (!inside(p, app)) return value;
+  fs::path moved = fs::path(user_dir);
+  if (inside(p, resources)) {
+    const fs::path rel = p.lexically_relative(resources);
+    if (rel != ".") moved /= rel;
+  } else {
+    moved /= p.filename();
+  }
+  std::string out = moved.generic_string();
+  const char last = value.back();
+  if ((last == '/' || last == '\\') && out.back() != '/') out += '/';
+  return out;
+}
+
+// What the first launch of a fixed build moves out of the bundle: the
+// folders and the printer file the kUserData keys pointed at in 6.10.0
+// ("../Resources/<leaf>", and "./printer.dat" read in Contents/MacOS) to
+// `user_dir`, and the ImGui sidecars (imgui.ini, layouts/) from beside the
+// bundle config to `profile_dir`, beside the profile config that is read
+// now. An empty `user_dir` or `profile_dir` drops its entries. Never list a
+// folder the bundle ships (tools/runtime_files.txt: resources/, rom/);
+// ConfigLocation.MigrationNeverTouchesShippedFiles holds that. Paths come
+// back with '/' separators on every host (generic_string()).
+inline std::vector<std::pair<std::string, std::string>> bundle_user_file_moves(
+    const std::string& bundle_resources_dir, const std::string& user_dir,
+    const std::string& profile_dir) {
+  std::vector<std::pair<std::string, std::string>> moves;
+  if (bundle_resources_dir.empty()) return moves;
+  namespace fs = std::filesystem;
+  fs::path resources = fs::path(bundle_resources_dir).lexically_normal();
+  if (!resources.has_filename()) resources = resources.parent_path();
+  if (!user_dir.empty()) {
+    for (const char* leaf : {"snap", "screenshots", "disk", "tape", "cart"}) {
+      moves.emplace_back((resources / leaf).generic_string(),
+                         (fs::path(user_dir) / leaf).generic_string());
+    }
+    moves.emplace_back(
+        (resources.parent_path() / "MacOS" / "printer.dat").generic_string(),
+        (fs::path(user_dir) / "printer.dat").generic_string());
+  }
+  if (!profile_dir.empty()) {
+    for (const char* leaf : {"imgui.ini", "layouts"}) {
+      moves.emplace_back((resources / leaf).generic_string(),
+                         (fs::path(profile_dir) / leaf).generic_string());
+    }
+  }
+  return moves;
+}
+
+// What move_user_files() did, one line per file, for the log.
+struct UserFileMoves {
+  std::vector<std::string> moved;   // "<from> -> <to>"
+  std::vector<std::string> kept;    // left in place: the destination exists
+  std::vector<std::string> failed;  // "<path>: <error>"
+};
+
+// Moves `src` to `dst` by copying, then deleting the original. A file moves
+// only when nothing is at `dst`; a folder merges into `dst` entry by entry,
+// so a file already at the destination is never replaced (the original is
+// left where it was and reported as kept), and a source folder left empty
+// is removed. A missing `src` does nothing, so running it again is safe.
+inline void move_user_files(const std::filesystem::path& src,
+                            const std::filesystem::path& dst,
+                            UserFileMoves& out) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto fail = [&out](const fs::path& p, const std::error_code& e) {
+    out.failed.push_back(p.string() + ": " + e.message());
+  };
+  const fs::file_status st = fs::symlink_status(src, ec);
+  // Nothing there is the normal case (moved already, or never written); any
+  // other error (no permission to look) is a failure worth reporting.
+  if (ec) {
+    if (ec != std::errc::no_such_file_or_directory) fail(src, ec);
+    return;
+  }
+  if (!fs::exists(st)) return;
+  if (fs::is_directory(st)) {
+    const fs::file_status dst_st = fs::symlink_status(dst, ec);
+    if (fs::exists(dst_st) && !fs::is_directory(dst_st)) {
+      out.kept.push_back(src.string());
+      return;
+    }
+    fs::create_directories(dst, ec);
+    if (ec) {
+      fail(dst, ec);
+      return;
+    }
+    std::vector<fs::path> entries;
+    for (fs::directory_iterator it(src, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      entries.push_back(it->path());
+    }
+    if (ec) {
+      fail(src, ec);
+      return;
+    }
+    for (const fs::path& e : entries) {
+      move_user_files(e, dst / e.filename(), out);
+    }
+    if (fs::is_empty(src, ec) && !ec) {
+      fs::remove(src, ec);
+      if (ec) fail(src, ec);
+    }
+    return;
+  }
+  const fs::file_status dst_st = fs::symlink_status(dst, ec);
+  if (fs::exists(dst_st)) {
+    out.kept.push_back(src.string());
+    return;
+  }
+  fs::create_directories(dst.parent_path(), ec);
+  if (ec) {
+    fail(dst.parent_path(), ec);
+    return;
+  }
+  // Copied under a temporary name and renamed into place: a copy that fails
+  // partway must not leave a truncated file at `dst`, which the next launch
+  // would take for the moved file (and then the next update deletes the
+  // original). A temporary left by a crashed run is replaced.
+  fs::path tmp = dst;
+  tmp += ".koncepcja-tmp";
+  if (fs::is_symlink(st)) {
+    fs::remove(tmp, ec);
+    fs::copy_symlink(src, tmp, ec);
+  } else {
+    fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
+  }
+  if (!ec) fs::rename(tmp, dst, ec);
+  if (ec) {
+    fail(src, ec);
+    std::error_code ignored;
+    fs::remove(tmp, ignored);
+    return;
+  }
+  fs::remove(src, ec);
+  if (ec) {
+    fail(src, ec);
+    return;
+  }
+  out.moved.push_back(src.string() + " -> " + dst.string());
+}
+
+// True when this process can create a file in `dir` (which is created first
+// when missing). The mode bits say nothing about ACLs or a read-only volume,
+// so a probe file is written and removed.
+inline bool dir_is_writable(const std::string& dir) {
+  if (dir.empty()) return false;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  if (!fs::is_directory(dir, ec) || ec) return false;
+  const fs::path probe = fs::path(dir) / ".koncepcja-write-probe";
+  {
+    const std::ofstream f(probe, std::ios::binary);
+    if (!f) return false;
+  }
+  fs::remove(probe, ec);
+  return true;
+}
+
+// The folder a user export (screenshot, snapshot) goes to: `dir` when it is
+// writable, else what `fallback()` names (the SDL pref path; only asked
+// when `dir` will not do) when that is, else "" -- nowhere: the caller
+// reports it instead of writing. Not ".", which inside a macOS bundle is
+// Contents/MacOS. Each call creates and removes a probe file, so a caller
+// that runs every frame keeps the answer (WritableDirCache).
+template <typename Fallback>
+std::string writable_dir_or(const std::string& dir, Fallback&& fallback) {
+  if (dir_is_writable(dir)) return dir;
+  std::string other = fallback();
+  if (dir_is_writable(other)) return other;
+  return {};
+}
+
+// writable_dir_or()'s answer for one `key`, worked out again only when the
+// key changes: the save-state grid asks for its folder for every slot on
+// every frame. `resolve(key)` is called once per new key.
+class WritableDirCache {
+ public:
+  template <typename Resolve>
+  const std::string& get(const std::string& key, Resolve&& resolve) {
+    if (!valid_ || key != key_) {
+      value_ = resolve(key);
+      key_ = key;
+      valid_ = true;
+    }
+    return value_;
+  }
+  void reset() { valid_ = false; }
+
+ private:
+  bool valid_ = false;
+  std::string key_;
+  std::string value_;
+};

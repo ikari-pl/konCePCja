@@ -469,7 +469,9 @@ void DevToolsUI::render_registers() {
         std::filesystem::path const dir = koncpc_user_export_dir();
         std::filesystem::path const path =
             dir / (std::string("trace ") + stamp + ".txt");
-        if (TraceRecorder::write_entries(entries, path.string())) {
+        if (dir.empty()) {
+          imgui_toast_error("Cannot save the trace: no folder can be written");
+        } else if (TraceRecorder::write_entries(entries, path.string())) {
           imgui_toast_success("Trace saved: " + path.string());
         } else {
           imgui_toast_error("Cannot write trace: " + path.string());

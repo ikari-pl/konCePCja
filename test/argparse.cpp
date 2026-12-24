@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -79,6 +80,18 @@ TEST(argParseTest, cfgOverrideInvalid) {
 
   parseArguments(6, const_cast<char**>(argv), slot_list, args);
   ASSERT_TRUE(args.cfgOverrides.empty());
+}
+
+// -a KONCPC_EXIT makes a launch scripted (the updater stays off); the
+// keyword anywhere in the autocmd counts, other keywords do not.
+TEST(argParseTest, autocmdExitsFindsKoncpcExit) {
+  EXPECT_FALSE(koncpc_autocmd_exits(""));
+  EXPECT_FALSE(koncpc_autocmd_exits(replaceKoncpcKeys("run\"game\n")));
+  EXPECT_FALSE(koncpc_autocmd_exits(replaceKoncpcKeys("KONCPC_WAITBREAK")));
+  EXPECT_FALSE(koncpc_autocmd_exits("KONCPC_EXIT"));  // not expanded
+  EXPECT_TRUE(koncpc_autocmd_exits(replaceKoncpcKeys("KONCPC_EXIT")));
+  EXPECT_TRUE(koncpc_autocmd_exits(
+      replaceKoncpcKeys("print 1\nKONCPC_WAITBREAK\nKONCPC_EXIT\n")));
 }
 
 TEST(argParseTest, replaceKoncpcKeysNoKeyword) {
@@ -336,4 +349,76 @@ TEST(ArgParseConnect, TheBarePrefixDashDashCIsAmbiguous) {
   EXPECT_EQ(co->short_name, 'C');
   ASSERT_NE(cli_find_long("cfg_file"), nullptr);
   ASSERT_NE(cli_find_long("connect"), nullptr);
+}
+
+// A relative path on the command line names a file in the launch directory,
+// even after the working directory moves (getConfigurationFilename() moves
+// it to Contents/MacOS for a macOS bundle's config).
+TEST(LaunchPaths, RelativeSlotPathSurvivesACwdChange) {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "koncpc_launch_paths";
+  fs::remove_all(root);
+  const fs::path launch = root / "launch";
+  const fs::path elsewhere = root / "elsewhere";
+  fs::create_directories(launch / "games");
+  fs::create_directories(elsewhere);
+  std::ofstream(launch / "games" / "game.dsk") << "x";
+
+  std::vector<std::string> slots = {"games/game.dsk"};
+  CapriceArgs args;
+  args.binFile = "loader.bin";
+  args.symFilePath = "game.sym";
+  koncpc_absolutize_launch_paths(slots, args, launch);
+
+  const fs::path before = fs::current_path();
+  fs::current_path(elsewhere);
+  const bool found = fs::exists(slots[0]);
+  fs::current_path(before);
+  fs::remove_all(root);
+
+  EXPECT_TRUE(found) << slots[0];
+  EXPECT_EQ(fs::path(slots[0]), launch / "games" / "game.dsk");
+  EXPECT_EQ(fs::path(args.binFile), launch / "loader.bin");
+  EXPECT_EQ(fs::path(args.symFilePath), launch / "game.sym");
+}
+
+TEST(LaunchPaths, EmptyAbsoluteAndQuotedPaths) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() / "base";
+  const std::string absolute = (fs::temp_directory_path() / "a.dsk").string();
+  EXPECT_EQ("", koncpc_launch_path("", base));
+  EXPECT_EQ(absolute, koncpc_launch_path(absolute, base));
+  EXPECT_EQ("\"" + (base / "my game.dsk").string() + "\"",
+            koncpc_launch_path("\"my game.dsk\"", base));
+  EXPECT_EQ("\"" + absolute + "\"",
+            koncpc_launch_path("\"" + absolute + "\"", base));
+  EXPECT_EQ("\"\"", koncpc_launch_path("\"\"", base));
+  EXPECT_EQ((base / "../x.cdt").string(), koncpc_launch_path("../x.cdt", base));
+
+  std::vector<std::string> slots;
+  CapriceArgs args;  // no -i, no -s: they stay empty
+  koncpc_absolutize_launch_paths(slots, args, base);
+  EXPECT_TRUE(args.binFile.empty());
+  EXPECT_TRUE(args.symFilePath.empty());
+}
+
+TEST(LaunchPaths, PathOverridesAreMadeAbsolute) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() / "base";
+  std::vector<std::string> slots;
+  CapriceArgs args;
+  args.cfgOverrides["file"]["snap_path"] = "snaps";
+  args.cfgOverrides["file"]["sdump_dir"] = "~/shots";
+  args.cfgOverrides["peripheral"]["ide_master"] = "hd.img";
+  args.cfgOverrides["peripheral"]["serial_input_file"] = "";
+  args.cfgOverrides["system"]["model"] = "2";
+  args.cfgOverrides["rom"]["slot07"] = "amsdos.rom";  // a name in rom_path
+  koncpc_absolutize_launch_paths(slots, args, base);
+  EXPECT_EQ(fs::path(args.cfgOverrides["file"]["snap_path"]), base / "snaps");
+  EXPECT_EQ("~/shots", args.cfgOverrides["file"]["sdump_dir"]);
+  EXPECT_EQ(fs::path(args.cfgOverrides["peripheral"]["ide_master"]),
+            base / "hd.img");
+  EXPECT_EQ("", args.cfgOverrides["peripheral"]["serial_input_file"]);
+  EXPECT_EQ("2", args.cfgOverrides["system"]["model"]);
+  EXPECT_EQ("amsdos.rom", args.cfgOverrides["rom"]["slot07"]);
 }

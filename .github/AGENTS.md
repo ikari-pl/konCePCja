@@ -16,7 +16,7 @@ GitHub configuration for the repository: the CI workflows (in `workflows/`), two
 |-----------|---------|
 | `workflows/` | One YAML file per workflow: builds, packaging, release, review gates (see `workflows/AGENTS.md`) |
 | `actions/linux-setup/` | Composite action (`action.yml`): retried submodule fetch, apt packages with a download cache, applies `vendor/sdl-patches/*.patch`, caches the vendored SDL3 build, sets up ccache. Takes `ccache-key` and `extra-packages` |
-| `actions/macos-setup/` | Same job for macOS: retried submodule fetch, Homebrew packages, SDL patches, SDL3 cache, ccache. Takes `ccache-key` and `ccache-max-size` |
+| `actions/macos-setup/` | Same job for macOS: retried submodule fetch, Homebrew packages, SDL patches, SDL3 cache, the static libpng/libjpeg-turbo built for macOS 13 by `scripts/build-macos-deps.sh` (cached by key `macos-deps-macos13-arm64-<hash of the script>`, no restore-keys), ccache. Takes `ccache-key` and `ccache-max-size` |
 | `review/` | `compose_comment.py` builds the PR comment of the review workflow (marker line, report cut to GitHub's 65536-character limit, token footer); `litellm.yaml` is the config of the translating proxy that workflow starts |
 | `scripts/` | `ci-changes.sh` (docs-only classifier) and `dco-check.js` (sign-off decision) |
 

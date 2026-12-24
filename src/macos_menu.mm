@@ -6,6 +6,7 @@
 #include "menu_actions.h"
 #include "menu_bridge.h"
 #include "test_window.h"
+#include "updater.h"
 #ifdef KONCPC_MODERN_UI
 #include "imgui.h"
 #endif
@@ -59,6 +60,11 @@ static NSString* const kKoncpcActionItem = @"koncpc.action-item";
 @end
 
 @implementation KoncepcjaMenuTarget
+- (void)checkForUpdates:(id)sender {
+  (void)sender;
+  updater_check_now();
+}
+
 - (void)menuAction:(id)sender {
   NSInteger action = [sender tag];
   koncpc_menu_action(static_cast<int>(action));
@@ -263,6 +269,8 @@ static void wire_app_menu(NSMenu* appMenu, KoncepcjaMenuTarget* target) {
       [it setTag:pack_bridge_tag(BK_ABOUT, 0)];
       continue;
     }
+#endif
+#ifdef KONCPC_MODERN_UI
     if ([t hasPrefix:@"Settings"] || [t hasPrefix:@"Preferences"]) {
       [it setTarget:target];
       [it setAction:@selector(bridgeAction:)];
@@ -276,6 +284,24 @@ static void wire_app_menu(NSMenu* appMenu, KoncepcjaMenuTarget* target) {
       [it setAction:@selector(menuAction:)];
       [it setTag:static_cast<NSInteger>(KONCPC_EXIT)];
     }
+  }
+  // "Check for Updates…" right after About, when the updater runs (a
+  // release build with Sparkle, launched as a user would). No key
+  // equivalent: chords are SDL's (host_chords.h).
+  if (updater_enabled()) {
+    NSInteger about = -1;
+    for (NSInteger i = 0; i < [appMenu numberOfItems]; ++i) {
+      if ([[[appMenu itemAtIndex:i] title] hasPrefix:@"About"]) {
+        about = i;
+        break;
+      }
+    }
+    NSMenuItem* check = [[NSMenuItem alloc] initWithTitle:@"Check for Updates…"
+                                                   action:@selector(checkForUpdates:)
+                                            keyEquivalent:@""];
+    [check setTarget:target];
+    [appMenu insertItem:check atIndex:about + 1];
+    [check release];  // the menu holds it (MRC)
   }
 }
 

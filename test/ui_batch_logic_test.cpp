@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "imgui_ui_testable.h"
+#include "koncepcja.h"
 
 // ── Debugger step group ─────────────────────────────────────────────────────
 
@@ -192,4 +193,24 @@ TEST(OptionsRevertPlan, StyleAndKeymapPreviewsAreUndoneToo) {
   EXPECT_FALSE(plan.rescale_window);
   EXPECT_TRUE(plan.reinit_video);
   EXPECT_TRUE(plan.reload_host_keymap);
+}
+
+// Cancel copies the settings back, but not [updates]: the updater writes it
+// on the main thread while Settings is open (a check's time, a skip, a
+// consent answer), and the snapshot taken when Settings opened is older.
+TEST(OptionsRevertSettings, KeepsTheLiveUpdateSettings) {
+  t_CPC live;
+  t_CPC saved;
+  saved.model = 2;
+  saved.updates = {update::Consent::NotAsked, "", 100, 1};
+  live.model = 3;  // an edit Cancel must undo
+  live.updates = {update::Consent::Yes, "6.11.0", 200, 2};
+
+  options_revert_settings(live, saved);
+
+  EXPECT_EQ(2u, live.model);
+  EXPECT_EQ(update::Consent::Yes, live.updates.check);
+  EXPECT_EQ("6.11.0", live.updates.skipped);
+  EXPECT_EQ(int64_t{200}, live.updates.last_check);
+  EXPECT_EQ(2, live.updates.launches);
 }

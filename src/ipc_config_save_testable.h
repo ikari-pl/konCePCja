@@ -21,14 +21,22 @@ enum class ConfigSavePreflight : uint8_t {
 // An existing file must itself be writable. A file that does not exist yet
 // (a -c name used for the first time) is created by the save, so what must be
 // writable is its directory, and a bare relative name lives in ".".
+// With `parents_created` (a macOS bundle config saved to the profile path for
+// the first time: koncpc_config_write_path() creates the directories), the
+// nearest directory that exists is what must be writable.
 template <class Exists, class Writable>
 ConfigSavePreflight config_save_preflight(const std::string& path,
-                                          Exists&& exists,
-                                          Writable&& writable) {
+                                          Exists&& exists, Writable&& writable,
+                                          bool parents_created = false) {
   if (path.empty()) return ConfigSavePreflight::NoConfigFile;
   std::string target = path;
   if (!exists(path)) {
-    target = std::filesystem::path(path).parent_path().string();
+    std::filesystem::path dir = std::filesystem::path(path).parent_path();
+    while (parents_created && !dir.empty() && !exists(dir.string()) &&
+           dir.has_relative_path()) {
+      dir = dir.parent_path();
+    }
+    target = dir.string();
     if (target.empty()) target = ".";
   }
   return writable(target) ? ConfigSavePreflight::Ok

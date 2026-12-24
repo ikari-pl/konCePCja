@@ -1,0 +1,141 @@
+[
+  {
+    "tag_name": "latest",
+    "name": "latest",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-12-22T09:00:00Z",
+    "assets": [
+      {
+        "name": "konCePCja.dmg",
+        "size": 25000000,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/latest/konCePCja.dmg"
+      },
+      {
+        "name": "konCePCja.dmg.edsig",
+        "size": 120,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/latest/konCePCja.dmg.edsig"
+      },
+      {
+        "name": "koncepcja-macos.zip",
+        "size": 9000000,
+        "browser_download_url": "x"
+      }
+    ]
+  },
+  {
+    "tag_name": "v6.12.0",
+    "name": "v6.12.0",
+    "draft": true,
+    "prerelease": false,
+    "published_at": null,
+    "assets": [
+      {
+        "name": "konCePCja.dmg",
+        "size": 25000001,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.12.0/konCePCja.dmg"
+      },
+      {
+        "name": "konCePCja.dmg.edsig",
+        "size": 120,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.12.0/konCePCja.dmg.edsig"
+      },
+      {
+        "name": "koncepcja-macos.zip",
+        "size": 9000000,
+        "browser_download_url": "x"
+      }
+    ]
+  },
+  {
+    "tag_name": "v6.11.0-rc1",
+    "name": "v6.11.0-rc1",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-12-21T09:00:00Z",
+    "assets": [
+      {
+        "name": "konCePCja.dmg",
+        "size": 25000002,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.11.0-rc1/konCePCja.dmg"
+      },
+      {
+        "name": "konCePCja.dmg.edsig",
+        "size": 120,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.11.0-rc1/konCePCja.dmg.edsig"
+      },
+      {
+        "name": "koncepcja-macos.zip",
+        "size": 9000000,
+        "browser_download_url": "x"
+      }
+    ]
+  },
+  {
+    "tag_name": "v6.10.0",
+    "name": "v6.10.0",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-12-20T18:30:05Z",
+    "assets": [
+      {
+        "name": "konCePCja.dmg",
+        "size": 24681357,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.10.0/konCePCja.dmg"
+      },
+      {
+        "name": "konCePCja.dmg.edsig",
+        "size": 120,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.10.0/konCePCja.dmg.edsig"
+      },
+      {
+        "name": "koncepcja-macos.zip",
+        "size": 9000000,
+        "browser_download_url": "x"
+      }
+    ]
+  },
+  {
+    "tag_name": "v6.9.1",
+    "name": "v6.9.1",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-12-10T08:00:00Z",
+    "assets": [
+      {
+        "name": "konCePCja.dmg",
+        "size": 24000000,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.9.1/konCePCja.dmg"
+      },
+      {
+        "name": "koncepcja-macos.zip",
+        "size": 9000000,
+        "browser_download_url": "x"
+      }
+    ]
+  },
+  {
+    "tag_name": "v6.9.0",
+    "name": "v6.9.0",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-12-01T07:15:00Z",
+    "assets": [
+      {
+        "name": "konCePCja.dmg",
+        "size": 24000123,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.9.0/konCePCja.dmg"
+      },
+      {
+        "name": "konCePCja.dmg.edsig",
+        "size": 120,
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.9.0/konCePCja.dmg.edsig"
+      },
+      {
+        "name": "koncepcja-macos.zip",
+        "size": 9000000,
+        "browser_download_url": "x"
+      }
+    ]
+  }
+]

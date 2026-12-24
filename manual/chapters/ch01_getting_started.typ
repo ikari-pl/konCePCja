@@ -37,8 +37,8 @@ konCePCja is lightweight by modern standards. The emulated machine is an 8-bit
 computer; the host requirements come almost entirely from the build toolchain
 and the windowing layer.
 
-- *macOS* --- a recent macOS release on either Apple Silicon or Intel. Homebrew
-  is used to install the build dependencies.
+- *macOS* --- macOS 13 (Ventura) or newer. Homebrew is used to install the
+  build dependencies.
 - *Linux* --- any reasonably current distribution with a C++17 compiler.
 - *Windows* --- an #idx("MSYS2")MSYS2 / MinGW environment.
 - *Hardware* --- a few hundred megabytes of RAM and an OpenGL-capable GPU. A
@@ -69,7 +69,8 @@ emulator:
 ```
 brew install freetype zlib libpng cmake
 cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON \
-  -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
+  -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+  -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
   && cmake --build build -j$(sysctl -n hw.ncpu) && cmake --install build && cd ../..
 make ARCH=macos APP_PATH="$PWD" -j$(sysctl -n hw.ncpu)
 ./koncepcja
