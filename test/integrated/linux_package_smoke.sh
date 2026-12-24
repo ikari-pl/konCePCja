@@ -97,6 +97,7 @@ export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy KONCPC_NO_DIALOGS=1
 fail() {
   echo "!! $*" >&2
   [ -f run.log ] && cat run.log >&2
+  [ -f run.err ] && cat run.err >&2
   exit 1
 }
 
@@ -113,17 +114,20 @@ esac
 run_basic() {
   local label=$1
   shift
-  rm -f printer.dat run.log
+  rm -f printer.dat run.log run.err
   printf 'Hello, world!\r\n' > expected.dat
   if ! timeout 120 "${exe[@]}" "$@" \
       -O system.printer=1 -O "file.printer_file=$work/printer.dat" \
-      -a 'print #8,"Hello, world!"' -a KONCPC_EXIT > run.log 2>&1; then
+      -a 'print #8,"Hello, world!"' -a KONCPC_EXIT > run.log 2> run.err; then
     fail "$label: koncepcja exited non-zero"
   fi
   [ -f printer.dat ] || fail "$label: the CPC printed nothing (no printer.dat)"
   cmp -s expected.dat printer.dat ||
     fail "$label: printer output differs: $(od -c printer.dat | head -3)"
   if [ -n "$expected_cfg" ]; then
+    # stdout and stderr go to separate files: in one file, the buffered
+    # stdout can flush partway through this line and a log line from
+    # stderr (another thread) lands in its middle, so grep misses it.
     grep -q "Using configuration file: $expected_cfg" run.log ||
       fail "$label: did not load $expected_cfg"
   fi
