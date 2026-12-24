@@ -164,6 +164,74 @@ class DiscSaveTest : public testing::Test {
     return path("t.cdt");
   }
 
+  static void put(const std::string& file, const Bytes& bytes) {
+    std::ofstream(file, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+  }
+  // The MFM tracks of a blank data disc.
+  static std::vector<t_mfm_track> blank_tracks() {
+    t_drive drive{};
+    EXPECT_EQ(0, dsk_format(&drive, disk_format_index_by_name("data")));
+    Bytes dsk;
+    EXPECT_EQ(0, dsk_to_bytes(&drive, dsk));
+    dsk_eject_host(&drive);
+    return mfm_tracks_from_dsk(dsk.data(), dsk.size());
+  }
+  static constexpr int kOddTrack = 20;
+  // A one-revolution dump whose track kOddTrack holds flux but no sectors.
+  static Bytes dump_with_an_odd_track() {
+    std::vector<t_mfm_track> tracks = blank_tracks();
+    t_mfm_rev& rev = tracks[kOddTrack][0];
+    std::fill(rev.bits.begin(), rev.bits.end(), uint8_t{0xAA});
+    return scp_from_mfm_tracks(tracks);
+  }
+  // The flux of one side-0 track of a one-revolution .scp file.
+  static Bytes flux_of(const Bytes& scp, int track) {
+    const auto word = [&scp](size_t at) {
+      return at + 4 > scp.size() ? size_t{0}
+                                 : static_cast<size_t>(scp[at]) |
+                                       (static_cast<size_t>(scp[at + 1]) << 8) |
+                                       (static_cast<size_t>(scp[at + 2]) << 16);
+    };
+    const size_t at = word(0x10 + (8 * static_cast<size_t>(track)));
+    if (at == 0) return {};
+    const size_t from = at + word(at + 12);
+    const size_t to = from + (2 * word(at + 8));
+    if (to > scp.size()) return {};
+    return {scp.begin() + static_cast<std::ptrdiff_t>(from),
+            scp.begin() + static_cast<std::ptrdiff_t>(to)};
+  }
+  // What a WRITE DATA from the CPC marks: only the track it wrote.
+  static void only_written(int track) {
+    int ntracks = 0;
+    bool* written = const_cast<bool*>(
+        fdc_media_track_dirty(subcycle_bridge_fdc(), ntracks));
+    ASSERT_LT(track, ntracks);
+    std::fill_n(written, ntracks, false);
+    written[track] = true;
+  }
+  // Fills track 39, the last one, of the flux disc in drive A in the image its
+  // written tracks are served from. The host tools' push takes no disc with
+  // an unformatted track.
+  static void write_last_track(uint8_t value) {
+    size_t len = 0;
+    uint8_t* image = const_cast<uint8_t*>(
+        fdc_media_image_unit(subcycle_bridge_fdc(), 0, len));
+    ASSERT_GT(len, size_t{9 * 512});
+    std::fill_n(image + len - (9 * 512), 9 * 512, value);
+    fdc_media_mark_dirty_unit(subcycle_bridge_fdc(), 0);
+  }
+  // A write to the flux disc in drive A that no flux file can hold: a sector
+  // with a read error, which the encoders write as a good one.
+  static void write_with_a_read_error() {
+    ASSERT_TRUE(subcycle_bridge_pull_drive_view(0));
+    driveA.track[5][0].sector[0].flags[0] = 0x20;
+    driveA.track[5][0].sector[0].flags[1] = 0x20;
+    ASSERT_EQ("", disk_sector_write(&driveA, 39, 0, kSector, Bytes(512, 77)));
+    ASSERT_TRUE(subcycle_bridge_push_drive_view(0));
+  }
+
   // Nothing can be written: not the discs' folder, not the rescue one.
   void unplug_every_folder() {
     fs::rename(dir_ / "discs", dir_ / "gone");
@@ -480,6 +548,123 @@ TEST_F(DiscSaveTest, AFluxFileWithNoEncoderGetsAnScpBesideIt) {
   EXPECT_EQ(fs::path(path("f.scp")), fs::path(CPC.driveA.file));
   ASSERT_TRUE(subcycle_bridge_start());
   EXPECT_EQ(77, in_drive(0, 39));
+}
+
+TEST_F(DiscSaveTest, ADumpIsNeverOverwrittenByTheDskKeptForIt) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string scp = new_disc("f.scp", DiskBacking::Flux);
+  const Bytes dump = read(scp);
+  load(0, scp);
+  write_with_a_read_error();
+  unplug_every_folder();
+  eject(0);
+  plug_the_discs_back();
+  load(0, scp);
+  EXPECT_EQ(77, in_drive(0, 39));
+  eject(0);
+  EXPECT_EQ(dump, read(scp));
+  EXPECT_EQ(77, in_file(path("f.dsk"), 39));
+}
+
+TEST_F(DiscSaveTest, ADumpIsNotOverwrittenByItsDskAfterARebuild) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string scp = new_disc("f.scp", DiskBacking::Flux);
+  const Bytes dump = read(scp);
+  load(0, scp);
+  write_with_a_read_error();
+  {
+    const ScopedFileSizeLimit full(4096);
+    ASSERT_TRUE(full.active());
+    subcycle_bridge_stop();
+    ASSERT_TRUE(subcycle_bridge_start());
+    subcycle_bridge_write_back_discs();  // the exit, the disk still full
+  }
+  EXPECT_EQ(dump, read(scp));
+  subcycle_bridge_write_back_discs();
+  EXPECT_EQ(dump, read(scp));
+  EXPECT_EQ(77, in_file(path("f.dsk"), 39));
+}
+
+TEST_F(DiscSaveTest, AKeptDumpSavedLaterKeepsTheTracksNobodyWrote) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const Bytes dump = dump_with_an_odd_track();
+  const Bytes odd = flux_of(dump, kOddTrack);
+  ASSERT_FALSE(odd.empty());
+  put(path("d.scp"), dump);
+  load(0, path("d.scp"));
+  write_last_track(77);
+  only_written(39);
+  {
+    const ScopedFileSizeLimit full(4096);
+    ASSERT_TRUE(full.active());
+    subcycle_bridge_stop();
+  }
+  ASSERT_TRUE(subcycle_bridge_start());
+  EXPECT_NE(0, fdc_media_dirty_unit(subcycle_bridge_fdc(), 0));
+  eject(0);
+  EXPECT_EQ(odd, flux_of(read(path("d.scp")), kOddTrack));
+  load(0, path("d.scp"));
+  EXPECT_EQ(77, in_drive(0, 39));
+  EXPECT_EQ(1u, files_in(dir_ / "discs"));
+}
+
+TEST_F(DiscSaveTest, ADumpKeptBecauseItWouldLosePartsStaysLeftAlone) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  std::vector<t_mfm_track> tracks = blank_tracks();
+  for (t_mfm_track& track : tracks) track.push_back(track.front());  // 2 revs
+  const Bytes dump = scp_from_mfm_tracks(tracks);
+  put(path("d.scp"), dump);
+  load(0, path("d.scp"));
+  write(0, 39, 77);  // a host edit rewrites every track
+  {
+    const ScopedFileSizeLimit full(4096);
+    ASSERT_TRUE(full.active());
+    subcycle_bridge_stop();
+  }
+  ASSERT_TRUE(subcycle_bridge_start());
+  eject(0);
+  EXPECT_EQ(dump, read(path("d.scp")));
+  load(0, path("d-2.scp"));
+  EXPECT_EQ(77, in_drive(0, 39));
+}
+
+TEST_F(DiscSaveTest, ADumpWhoseWrittenTrackHasNoSectorsIsLeftAlone) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  put(path("d.scp"), dump_with_an_odd_track());
+  load(0, path("d.scp"));
+  std::string err;
+  ASSERT_TRUE(flux_save_to_file(0, SaveFormat::Hfe, path("h.hfe"), err)) << err;
+  for (const char* name : {"d.scp", "h.hfe"}) {
+    const Bytes dump = read(path(name));
+    load(0, path(name));
+    write_last_track(77);  // and every other track counts as written
+    eject(0);
+    EXPECT_EQ(dump, read(path(name))) << name;
+  }
+  for (const char* name : {"d-2.scp", "h-2.hfe"}) {
+    load(0, path(name));
+    EXPECT_EQ(77, in_drive(0, 39)) << name;
+  }
+}
+
+TEST_F(DiscSaveTest, AFormatAfterAQueuedEjectLeavesTheEjectedDisc) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  load(0, a);
+  write(0, 39, 77);
+  dsk_eject(&driveA);  // applied at the next frame boundary
+  ASSERT_EQ("", disk_format_drive('A', "vendor"));
+  eject(0);
+  EXPECT_EQ(77, in_file(a, 39));
 }
 
 }  // namespace

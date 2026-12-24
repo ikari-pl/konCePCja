@@ -8,7 +8,6 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
-#include <memory>
 #include <system_error>
 
 #include "flux_ingest.h"
@@ -16,12 +15,14 @@
 #include "hw/fdc.h"
 #include "hw/flux.h"
 #include "hw_views.h"
-#include "slotshandler.h"
 #include "startup_manifest.h"  // startup_manifest_self_pid: the temp name
 
 namespace fs = std::filesystem;
 
 namespace {
+
+constexpr size_t kScpTable = 0x10;  // an SCP file's track offsets
+constexpr size_t kScpSlots = 168;
 
 std::vector<uint8_t> read_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
@@ -114,25 +115,65 @@ std::string save_under_free_name(const DiscToSave& disc, const fs::path& dir) {
   return !name.empty() && replace_file(name, disc.bytes) ? name : std::string{};
 }
 
-// The sectors a drive would read, side 0 and 1, in the order they pass the
-// head. Gaps and filler bytes are free to differ.
-bool same_sectors(const t_drive& a, const t_drive& b) {
-  static const t_track kUnformatted{};
-  const unsigned tracks = std::max(a.tracks, b.tracks);
-  for (unsigned t = 0; t < tracks; ++t) {
-    for (unsigned side = 0; side < DSK_SIDEMAX; ++side) {
-      const t_track& ta = t < a.tracks ? a.track[t][side] : kUnformatted;
-      const t_track& tb = t < b.tracks ? b.track[t][side] : kUnformatted;
-      if (ta.sectors != tb.sectors || ta.size != tb.size) return false;
-      if (ta.size != 0 && std::memcmp(ta.data, tb.data, ta.size) != 0)
-        return false;
-      for (unsigned s = 0; s < ta.sectors; ++s) {
-        if (std::memcmp(ta.sector[s].CHRN, tb.sector[s].CHRN, 4) != 0 ||
-            std::memcmp(ta.sector[s].flags, tb.sector[s].flags, 2) != 0 ||
-            ta.sector[s].getTotalSize() != tb.sector[s].getTotalSize())
-          return false;
-      }
+// One side of one track of a DSK image, pointing into it.
+struct DskTrack {
+  struct Sector {
+    const uint8_t* info;  // C, H, R, N, ST1, ST2
+    const uint8_t* data;
+    size_t size;
+  };
+  std::vector<Sector> sectors;
+};
+
+// The tracks of a DSK image (cylinder * sides + side), by the rules the FDC
+// attaches it with. Empty: no such image. Read here and not with
+// dsk_load_bytes(), which goes through a temporary file: a full disk is when
+// a disc most needs saving.
+std::vector<DskTrack> dsk_tracks(const uint8_t* dsk, size_t len) {
+  constexpr size_t kHeader = 0x100;  // the disc's and each track's
+  constexpr size_t kInfo = 0x18;     // of a track: 8 bytes a sector
+  if (dsk == nullptr || len < kHeader) return {};
+  const bool extended = std::memcmp(dsk, "EXTENDED", 8) == 0;
+  const size_t count = static_cast<size_t>(dsk[0x30]) * dsk[0x31];
+  if (0x34 + count > kHeader) return {};
+  std::vector<DskTrack> tracks(count);
+  size_t at = kHeader;
+  for (size_t t = 0; t < count; ++t) {
+    const size_t block = extended ? static_cast<size_t>(dsk[0x34 + t]) << 8
+                                  : dsk[0x32] | (dsk[0x33] << 8);
+    if (block == 0) continue;  // unformatted
+    if (at + kHeader > len) return {};
+    const uint8_t* head = dsk + at;
+    if (kInfo + (8 * static_cast<size_t>(head[0x15])) > kHeader) return {};
+    size_t data = at + kHeader;
+    for (size_t s = 0; s < head[0x15]; ++s) {
+      const uint8_t* info = head + kInfo + (8 * s);
+      const size_t size = extended ? info[6] | (info[7] << 8)
+                                   : size_t{0x80} << (head[0x14] & 7);
+      if (data + size > len) return {};
+      tracks[t].sectors.push_back({info, dsk + data, size});
+      data += size;
     }
+    at += block;
+  }
+  return tracks;
+}
+
+// Whether a drive would read the same sectors from both, in the order they
+// pass the head. Gaps and filler bytes are free to differ.
+bool same_sectors(std::vector<DskTrack> a, std::vector<DskTrack> b) {
+  if (a.empty() || b.empty()) return false;
+  const size_t count = std::max(a.size(), b.size());
+  a.resize(count);  // a track that is not there has no sectors
+  b.resize(count);
+  const auto same = [](const DskTrack::Sector& x, const DskTrack::Sector& y) {
+    return x.size == y.size && std::memcmp(x.info, y.info, 6) == 0 &&
+           std::memcmp(x.data, y.data, x.size) == 0;
+  };
+  for (size_t t = 0; t < count; ++t) {
+    if (!std::equal(a[t].sectors.begin(), a[t].sectors.end(),
+                    b[t].sectors.begin(), b[t].sectors.end(), same))
+      return false;
   }
   return true;
 }
@@ -149,15 +190,9 @@ bool reads_back_as(const std::vector<uint8_t>& flux_file,
   const long back_len = flux_scp_to_dsk(scp.data(), scp.size(), back.data(),
                                         back.size(), nullptr);
   if (back_len <= 0) return false;
-  auto want = std::make_unique<t_drive>();
-  auto got = std::make_unique<t_drive>();
-  const bool same = dsk_load_bytes(dsk, dsk_len, want.get()) == 0 &&
-                    dsk_load_bytes(back.data(), static_cast<size_t>(back_len),
-                                   got.get()) == 0 &&
-                    same_sectors(*want, *got);
-  dsk_eject_host(want.get());
-  dsk_eject_host(got.get());
-  return same;
+  // Both have one side: flux is side 0 only.
+  return same_sectors(dsk_tracks(dsk, dsk_len),
+                      dsk_tracks(back.data(), static_cast<size_t>(back_len)));
 }
 
 // Whether the encoders can write this file again without dropping a part of
@@ -166,8 +201,6 @@ bool reads_back_as(const std::vector<uint8_t>& flux_file,
 // does a multi-revolution capture with every track rewritten.
 bool flux_file_can_be_rewritten(const std::vector<uint8_t>& file,
                                 const std::string& ext, bool every_track) {
-  constexpr size_t kScpTable = 0x10;
-  constexpr size_t kScpSlots = 168;
   switch (flux::sniff(file.data(), file.size(), ext)) {
     case flux::Container::Hfe:
       return ext == ".hfe" && file.size() > 0x0A && file[0x0A] == 1;
@@ -186,6 +219,49 @@ bool flux_file_can_be_rewritten(const std::vector<uint8_t>& file,
       return false;
   }
   return true;
+}
+
+uint32_t rd32le(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// Whether the SCP dump has any flux on side 0 of `cyl`.
+bool scp_track_has_flux(const uint8_t* scp, size_t len, size_t cyl) {
+  if (len < kScpTable + (4 * kScpSlots)) return false;
+  // An older single-sided layout numbers the slots by cylinder.
+  bool by_cylinder = false;
+  for (size_t slot = 1; scp[0x0A] != 0 && slot < kScpSlots; slot += 2)
+    by_cylinder |= rd32le(scp + kScpTable + (4 * slot)) != 0;
+  const size_t slot = by_cylinder ? cyl : cyl * 2;
+  if (slot >= kScpSlots) return false;
+  const size_t track = rd32le(scp + kScpTable + (4 * slot));
+  if (track == 0) return false;
+  for (size_t rev = 0; rev < scp[0x05]; ++rev) {
+    const size_t entry = track + 4 + (12 * rev);  // duration, words, offset
+    if (entry + 12 > len) return false;
+    if (rd32le(scp + entry + 4) != 0) return true;
+  }
+  return false;
+}
+
+// Whether a track that counts as written held flux in the dump but has no
+// sectors: it is encoded from its sectors, so it would come out empty.
+bool loses_a_track(const Device* fdc, const uint8_t* dsk, size_t dsk_len) {
+  int tracks = 0;
+  const bool* written = fdc_media_track_dirty(fdc, tracks);
+  size_t scp_len = 0;
+  const uint8_t* scp = fdc_media_flux_scp(fdc, scp_len);
+  if (written == nullptr || scp == nullptr) return false;
+  const std::vector<DskTrack> image = dsk_tracks(dsk, dsk_len);
+  for (int t = 0; t < tracks; ++t) {
+    const auto cyl = static_cast<size_t>(t);
+    const bool empty = cyl >= image.size() || image[cyl].sectors.empty();
+    if (written[t] && empty && scp_track_has_flux(scp, scp_len, cyl))
+      return true;
+  }
+  return false;
 }
 
 std::string lower_extension(const std::string& name) {
@@ -239,7 +315,8 @@ bool disc_flux_image(const Device* fdc, DiscToSave& disc) {
       std::all_of(written, written + tracks, [](bool w) { return w; });
   disc.fits_its_file =
       disc.entry.empty() && !disc.path.empty() &&
-      flux_file_can_be_rewritten(read_file(disc.path), ext, every_track);
+      flux_file_can_be_rewritten(read_file(disc.path), ext, every_track) &&
+      !loses_a_track(fdc, dsk, dsk_len);
   return true;
 }
 
