@@ -418,6 +418,8 @@ else()
         target_sources(test_runner PRIVATE resources/koncepcja.manifest)
         # Relax warnings for test code
         target_compile_options(test_runner PRIVATE /W3 /wd4201 /wd4244 /wd4267 /wd4100)
+    elseif(WIN32)
+        target_sources(test_runner PRIVATE resources/koncepcja.rc)
     endif()
 
     # Register tests with CTest

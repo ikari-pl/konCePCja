@@ -11,8 +11,10 @@
 #include <string>
 #include <vector>
 
+#include "configuration.h"
 #include "koncepcja_ipc_server.h"
 #include "m4board.h"
+#include "utf8.h"
 
 namespace {
 
@@ -75,5 +77,16 @@ TEST_F(Utf8Paths, ANameThatIsNotUtf8IsAnErrorNotAnException) {
   EXPECT_NO_THROW(ipc_is_safe_path(kNotUtf8 + ".dsk"));
   EXPECT_TRUE(ipc_is_safe_path(kTurtle + ".dsk"));
 }
+
+#ifdef _WIN32
+// Versions without the manifest saved paths in the ANSI code page.
+TEST_F(Utf8Paths, AConfigInTheOldCodePageIsReadAsUtf8) {
+  config::Config conf;
+  conf.parseString("[file]\nmru_disk_00=C:\\" + kNotUtf8 + ".dsk\n");
+  std::string const value = conf.getStringValue("file", "mru_disk_00", "");
+  EXPECT_NE("", value);
+  EXPECT_TRUE(utf8_is_valid(value));
+}
+#endif
 
 }  // namespace
