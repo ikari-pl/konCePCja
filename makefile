@@ -373,10 +373,10 @@ IMGUI_OBJECTS:=$(foreach file,$(IMGUI_SOURCES:.cpp=.o),$(OBJDIR)/$(file))
 
 OBJECTS:=$(OBJECTS_CPP) $(OBJECTS_MM) $(IMGUI_OBJECTS) $(VENDORED_TEXTEDITOR)
 
-# Windows resources: the embedded application icon.  Without an ICON resource
-# the executable shows the generic Windows binary icon in Explorer, the
-# taskbar and Alt-Tab.  windres ships with the MinGW toolchains used for
-# ARCH=win32 and ARCH=win64.
+# Windows resources: the embedded application icon and the manifest that makes
+# the process code page UTF-8.  Without an ICON resource the executable shows
+# the generic Windows binary icon in Explorer, the taskbar and Alt-Tab.
+# windres ships with the MinGW toolchains used for ARCH=win32 and ARCH=win64.
 ifeq ($(PLATFORM),windows)
 WINDRES?=windres
 WIN_RES:=$(OBJDIR)/resources/koncepcja.res.o
@@ -608,9 +608,9 @@ koncepcja.cfg: koncepcja.cfg.tmpl
 	@sed -e 's/__SHARE_PATH__.*//' -e 's/__USER_PATH__.*//' koncepcja.cfg.tmpl > koncepcja.cfg
 
 ifeq ($(PLATFORM),windows)
-$(WIN_RES): resources/koncepcja.rc resources/koncepcja.ico
+$(WIN_RES): resources/koncepcja.rc resources/koncepcja.ico resources/koncepcja.manifest
 	@mkdir -p `dirname $@`
-	$(WINDRES) -I resources -O coff -o $@ $<
+	$(WINDRES) -I resources -DKONCPC_RC_MANIFEST -O coff -o $@ $<
 endif
 
 $(TARGET): $(OBJECTS) $(MAIN) koncepcja.cfg $(UI_STAMP)

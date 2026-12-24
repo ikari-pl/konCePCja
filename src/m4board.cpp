@@ -7,6 +7,7 @@
 #include <ctime>
 #include <filesystem>
 #include <string>
+#include <system_error>
 
 #include "disk_file_editor.h"
 #include "hw_views.h"
@@ -154,7 +155,7 @@ std::string resolve_path(const std::string& rel_path) {
       return "";
     }
     return canonical.string();
-  } catch (const std::filesystem::filesystem_error& e) {
+  } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
     LOG_ERROR("M4: " << e.what());
     return "";
   }
@@ -2426,7 +2427,7 @@ void cmd_copyfile() {
     g_m4board.response[2] = 0;
     g_m4board.response[3] = 0;  // success
     g_m4board.response_len = 4;
-  } catch (const std::filesystem::filesystem_error& e) {
+  } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
     respond_error(e.what());
   }
 }

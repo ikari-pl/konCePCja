@@ -37,6 +37,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -160,7 +161,12 @@ int parse_int(const std::string& s) {
 namespace {
 bool is_safe_path(const std::string& path_str) {
   if (path_str.empty()) return false;
-  std::filesystem::path const p(path_str);
+  std::filesystem::path p;
+  try {
+    p = path_str;
+  } catch (const std::system_error&) {
+    return false;  // Windows only: the name is not UTF-8
+  }
   // Normalize the path to collapse "." and ".." components.
   std::filesystem::path const normalized = p.lexically_normal();
 
