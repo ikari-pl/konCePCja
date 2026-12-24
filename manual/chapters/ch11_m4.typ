@@ -54,6 +54,12 @@ Board's `config.cgi` interface, so existing M4 tooling works unchanged:
 An upload can be up to 64 MB. One that is larger, or that is cut off on the way,
 is refused with an error and leaves any file of that name as it was.
 
+Requests made by the pages of other web sites are refused, so a site you visit
+cannot read or change the SD folder. The server knows it is being addressed when
+the URL holds an IP address, `localhost`, a name without a dot, or a name ending
+in `.local`, `.localhost`, `.lan`, `.internal` or `.home.arpa`. Under any other
+name it answers `403 Forbidden`; use the IP address instead.
+
 == Controlling it over IPC
 
 #idx("m4 http")The HTTP server and its port mappings are managed through IPC

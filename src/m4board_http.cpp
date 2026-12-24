@@ -300,6 +300,31 @@ void drain_refused(sock_t client, const std::atomic<bool>& running) {
   }
 }
 
+// Whether `host` (a Host header) can only mean this server. A web site can
+// point a name of its own at this machine, but not an IP address, a name
+// without a dot, or one from the reserved local domains.
+bool is_local_host(const std::string& host) {
+  if (!host.empty() && host.front() == '[') return true;  // IPv6 address
+  std::string const name = lowercase(host.substr(0, host.find(':')));
+  if (name.find('.') == std::string::npos) return true;
+  if (name.find_first_not_of("0123456789.") == std::string::npos) return true;
+  for (const char* domain :
+       {".localhost", ".local", ".lan", ".internal", ".home.arpa"}) {
+    std::string const suffix = domain;
+    if (name.size() > suffix.size() &&
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+      return true;
+  }
+  return false;
+}
+
+bool is_page_path(const std::string& path) {
+  return path == "/" || path == "/index.html" || path == "/index.shtml" ||
+         path == "/files.shtml" || path == "/roms.shtml" ||
+         path == "/control.shtml" || path == "/settings.shtml" ||
+         path == "/upload.html";
+}
+
 }  // namespace
 
 // Send a WebSocket binary frame (opcode 0x02)
@@ -512,6 +537,12 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
   size_t const headers_end = raw.find("\r\n\r\n", line_end);
   if (headers_end == std::string::npos) return false;
 
+  req.host = header_value(raw, "host");
+  req.origin = header_value(raw, "origin");
+  req.sec_fetch_site = lowercase(header_value(raw, "sec-fetch-site"));
+  req.sec_fetch_mode = lowercase(header_value(raw, "sec-fetch-mode"));
+  req.sec_fetch_dest = lowercase(header_value(raw, "sec-fetch-dest"));
+
   std::string const headers_block =
       raw.substr(line_end, headers_end - line_end);
   // Parse Content-Type and the WebSocket headers
@@ -567,6 +598,25 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
   return true;
 }
 
+// Whether a page of another web site made this request. Browsers say so
+// themselves; cpcxfer, the Android app and curl send none of these headers.
+bool M4HttpServer::from_another_site(const HttpRequest& req) {
+  if (!req.host.empty() && !is_local_host(req.host)) return true;
+  // The server's own page has the origin "http://<Host>".
+  if (!req.origin.empty()) {
+    size_t const scheme = req.origin.find("://");
+    if (scheme == std::string::npos ||
+        lowercase(req.origin.substr(scheme + 3)) != lowercase(req.host))
+      return true;
+  }
+  if (req.sec_fetch_site.empty() || req.sec_fetch_site == "same-origin" ||
+      req.sec_fetch_site == "none")
+    return false;
+  // Following a link to the web page is harmless: loading it changes nothing.
+  return req.method != "GET" || !is_page_path(req.path) ||
+         req.sec_fetch_mode != "navigate" || req.sec_fetch_dest != "document";
+}
+
 bool M4HttpServer::admit_request(int receive_status, const std::string& raw,
                                  HttpRequest& req, HttpResponse& refusal) {
   refusal.content_type = "text/plain";
@@ -590,6 +640,16 @@ bool M4HttpServer::admit_request(int receive_status, const std::string& raw,
       refusal.status_text = "Bad Request";
       refusal.body = "Incomplete or malformed request\n";
       return false;
+  }
+  if (from_another_site(req)) {
+    LOG_INFO("M4 HTTP: refused a request from another web site (host \""
+             << req.host << "\", origin \"" << req.origin << "\")");
+    refusal.status = 403;
+    refusal.status_text = "Forbidden";
+    refusal.body =
+        "Request from another web site refused. To open this server under a "
+        "host name it does not know, use its IP address.\n";
+    return false;
   }
   return true;
 }
@@ -1341,10 +1401,7 @@ M4HttpServer::HttpResponse M4HttpServer::handle_request(
   if (req.method == "GET" || req.method == "HEAD") {
     HttpResponse resp;
     // All HTML pages served from the same SPA — JS handles navigation
-    if (req.path == "/" || req.path == "/index.html" ||
-        req.path == "/index.shtml" || req.path == "/files.shtml" ||
-        req.path == "/roms.shtml" || req.path == "/control.shtml" ||
-        req.path == "/settings.shtml" || req.path == "/upload.html") {
+    if (is_page_path(req.path)) {
       resp = handle_index(req);
     } else if (req.path == "/files") {
       resp = handle_files_api(req);
@@ -1388,7 +1445,6 @@ std::string M4HttpServer::format_response(const HttpResponse& resp) {
   out << "HTTP/1.1 " << resp.status << " " << resp.status_text << "\r\n";
   out << "Server: koncepcja-m4\r\n";
   out << "Connection: close\r\n";
-  out << "Access-Control-Allow-Origin: *\r\n";  // CORS for cpcxfer etc.
 
   if (resp.status == 302) {
     // For redirects, we need Location header — redirect to /

@@ -516,6 +516,81 @@ TEST_F(M4HttpTest, UploadFromCpcxferIsAccepted) {
   std::filesystem::remove(sd_dir_ / "xfer.bin");
 }
 
+// ── Requests another web site made ──
+
+class M4HttpSiteTest : public M4HttpTest {
+ protected:
+  int status_of(const std::string& path, const std::string& headers) {
+    return extract_status(
+        http_raw(port_, "GET " + path + " HTTP/1.1\r\n" + headers + "\r\n"));
+  }
+  std::string here() const { return "localhost:" + std::to_string(port_); }
+};
+
+TEST_F(M4HttpSiteTest, AnotherSitesRequestChangesNothing) {
+  const std::string own_host = "Host: " + here() + "\r\n";
+  const std::string foreign[] = {
+      "Host: site.example\r\n",
+      "Host: site.example:" + std::to_string(port_) + "\r\n",
+      own_host + "Origin: http://site.example\r\n",
+      own_host + "Origin: null\r\n",
+      own_host + "Origin: http://localhost:1\r\n",
+      own_host + "Sec-Fetch-Site: cross-site\r\n",
+      own_host + "Sec-Fetch-Site: same-site\r\n",
+      own_host + "sec-fetch-site:cross-site\r\n",
+  };
+  for (const std::string& h : foreign) {
+    EXPECT_EQ(403, status_of("/config.cgi?rm=/test.bas", h)) << h;
+    EXPECT_EQ(403, status_of("/sd/test.bas", h)) << h;
+    EXPECT_TRUE(std::filesystem::exists(sd_dir_ / "test.bas")) << h;
+  }
+  const std::string body = multipart("planted.bas", "10 REM");
+  auto resp =
+      http_raw(port_, "POST / HTTP/1.1\r\n" + own_host +
+                          "Origin: http://site.example\r\nContent-Type: " +
+                          kMultipartType + "\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body);
+  EXPECT_EQ(403, extract_status(resp));
+  EXPECT_FALSE(std::filesystem::exists(sd_dir_ / "planted.bas"));
+}
+
+TEST_F(M4HttpSiteTest, OwnPageAndToolsStillWork) {
+  const std::string own_host = "Host: " + here() + "\r\n";
+  const std::string fine[] = {
+      "",  // HTTP/1.0 tools may leave Host out
+      own_host,
+      "Host: 127.0.0.1\r\nUser-Agent: cpcxfer\r\n",
+      "Host: 192.168.1.20:8080\r\n",
+      "Host: [::1]:8080\r\n",
+      "Host: mymac\r\n",
+      "Host: MyMac.local:8080\r\n",
+      own_host + "Origin: http://" + here() + "\r\n",
+      own_host + "Origin: http://" + here() +
+          "\r\nSec-Fetch-Site: same-origin\r\n",
+      own_host + "Sec-Fetch-Site: none\r\n",
+  };
+  for (const std::string& h : fine)
+    EXPECT_EQ(200, status_of("/sd/test.bas", h)) << h;
+}
+
+// A link to the web page is followed; the page inside another site's frame is
+// not, nor is a link that asks for anything else.
+TEST_F(M4HttpSiteTest, ALinkOpensThePageOnly) {
+  const std::string link = "Host: " + here() +
+                           "\r\nSec-Fetch-Site: cross-site\r\n"
+                           "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: ";
+  EXPECT_EQ(200, status_of("/", link + "document\r\n"));
+  EXPECT_EQ(403, status_of("/", link + "iframe\r\n"));
+  EXPECT_EQ(403, status_of("/config.cgi?rm=/test.bas", link + "document\r\n"));
+  EXPECT_TRUE(std::filesystem::exists(sd_dir_ / "test.bas"));
+}
+
+TEST_F(M4HttpSiteTest, RepliesAreNotSharedWithOtherOrigins) {
+  auto resp = http_get(port_, "/sd/test.bas");
+  EXPECT_EQ(200, extract_status(resp));
+  EXPECT_EQ(std::string::npos, resp.find("Access-Control-Allow-Origin"));
+}
+
 TEST_F(M4HttpTest, ConfigCgiDelete) {
   // Create a file to delete
   std::ofstream(sd_dir_ / "deleteme.txt") << "delete this";
