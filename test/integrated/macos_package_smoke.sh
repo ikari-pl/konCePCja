@@ -1,13 +1,14 @@
 #!/bin/bash
-# Smoke test for the macOS disk image (beads-7f0u, GitHub #166).
+# Smoke test for the macOS disk image (beads-7f0u, GitHub #166) and for the
+# zip with the bare binary.
 #
-#   macos_package_smoke.sh <konCePCja.dmg> [version]
+#   macos_package_smoke.sh <konCePCja.dmg | koncepcja-macos.zip> [version]
 #
 # The version defaults to the one in .release-please-manifest.json, the single
 # place it is written.
 #
 # Does what a user does: mounts the image, copies konCePCja.app out of it, and
-# starts the copy. The checks are test/integrated/package_smoke.py's
+# starts the copy; or unpacks the zip and starts what is in it. The checks are test/integrated/package_smoke.py's
 # (--version, then boot and run BASIC, with a window on dummy drivers and in
 # the -H loop).
 #
@@ -25,10 +26,10 @@
 set -euo pipefail
 
 [ $# -eq 1 ] || [ $# -eq 2 ] || {
-  echo "usage: $0 <konCePCja.dmg> [version]" >&2
+  echo "usage: $0 <konCePCja.dmg | koncepcja-macos.zip> [version]" >&2
   exit 2
 }
-dmg=$1
+package=$1
 here=$(cd "$(dirname "$0")" && pwd)
 version=${2:-$(sed -n 's/.*"\."[[:space:]]*:[[:space:]]*"\([0-9][^"]*\)".*/\1/p' "$here/../../.release-please-manifest.json")}
 [ -n "$version" ] || {
@@ -62,49 +63,84 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir "$mount"
-# "Resource busy" right after the image was written is not rare.
-attached=0
-for _ in 1 2 3; do
-  if hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" >/dev/null; then
-    attached=1
-    break
-  fi
-  sleep 5
-done
-[ "$attached" = 1 ] || {
-  echo "!! could not mount $dmg" >&2
-  exit 1
-}
-[ -d "$mount/konCePCja.app" ] || {
-  echo "!! the image holds no konCePCja.app" >&2
-  exit 1
-}
-cp -R "$mount/konCePCja.app" "$work/"
-app="$work/konCePCja.app"
+case "$package" in
+  *.zip)
+    ditto -x -k "$package" "$work/zip"
+    app="$work/zip/koncepcja-macos"
+    exe="$app/koncepcja"
+    contents=$app
+    [ -f "$exe" ] || {
+      echo "!! the zip holds no koncepcja-macos/koncepcja" >&2
+      exit 1
+    }
+    ;;
+  *)
+    mkdir "$mount"
+    # "Resource busy" right after the image was written is not rare.
+    attached=0
+    for _ in 1 2 3; do
+      if hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$package" >/dev/null; then
+        attached=1
+        break
+      fi
+      sleep 5
+    done
+    [ "$attached" = 1 ] || {
+      echo "!! could not mount $package" >&2
+      exit 1
+    }
+    [ -d "$mount/konCePCja.app" ] || {
+      echo "!! the image holds no konCePCja.app" >&2
+      exit 1
+    }
+    cp -R "$mount/konCePCja.app" "$work/"
+    app="$work/konCePCja.app"
+    exe="$app/Contents/MacOS/koncepcja"
+    contents="$app/Contents/Resources"
+    ;;
+esac
 
 # The copy must carry a valid signature: an unsigned or broken one is killed
 # at launch on Apple silicon.
-codesign --verify --deep --strict "$app"
+if [ -d "$app/Contents" ]; then
+  codesign --verify --deep --strict "$app"
+else
+  codesign --verify --strict "$exe" "$app"/lib/*.dylib
+fi
 "$here/../../tools/macos_bundle_libs.sh" --check "$app" koncepcja
 
-# Info.plist as Sparkle and Launch Services read it.
-plist="$app/Contents/Info.plist"
-plist_get() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist" 2>/dev/null; }
-bundle_version=$(plist_get CFBundleVersion || true)
-[[ "$bundle_version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || {
-  echo "!! CFBundleVersion is '$bundle_version', not a number" >&2
-  exit 1
+# The oldest macOS a Mach-O file runs on (LC_BUILD_VERSION, or
+# LC_VERSION_MIN_MACOSX in an older file).
+minos_of() {
+  otool -l "$1" | awk '
+    $1 == "cmd" { cmd = $2 }
+    cmd == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
+    cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2 }' |
+    sort -t. -k1,1n -k2,2n -k3,3n | tail -1
 }
-[ -n "$(plist_get LSMinimumSystemVersion || true)" ] || {
-  echo "!! Info.plist has no LSMinimumSystemVersion" >&2
-  exit 1
-}
-# Nothing in the bundle may need a newer macOS than the bundle says: one
-# library built for a newer system stops the app loading there, whatever the
-# executable's own minimum. Each Mach-O's minos (LC_BUILD_VERSION, or
-# LC_VERSION_MIN_MACOSX in an older file) against LSMinimumSystemVersion.
-min_os=$(plist_get LSMinimumSystemVersion)
+
+if [ -d "$app/Contents" ]; then
+  # Info.plist as Sparkle and Launch Services read it.
+  plist="$app/Contents/Info.plist"
+  plist_get() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist" 2>/dev/null; }
+  bundle_version=$(plist_get CFBundleVersion || true)
+  [[ "$bundle_version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || {
+    echo "!! CFBundleVersion is '$bundle_version', not a number" >&2
+    exit 1
+  }
+  [ -n "$(plist_get LSMinimumSystemVersion || true)" ] || {
+    echo "!! Info.plist has no LSMinimumSystemVersion" >&2
+    exit 1
+  }
+  # Nothing in the bundle may need a newer macOS than the bundle says: one
+  # library built for a newer system stops the app loading there, whatever the
+  # executable's own minimum. Each Mach-O's minos against LSMinimumSystemVersion.
+  min_os=$(plist_get LSMinimumSystemVersion)
+else
+  # The zip has no Info.plist: the executable says what it runs on, and no
+  # library may need more.
+  min_os=$(minos_of "$exe")
+fi
 # 0 when version $1 <= $2, numerically, component by component.
 version_le() {
   awk -v a="$1" -v b="$2" 'BEGIN {
@@ -118,24 +154,20 @@ version_le() {
 too_new=0
 while IFS= read -r -d '' f; do
   file -b "$f" | grep -q '^Mach-O' || continue
-  minos=$(otool -l "$f" | awk '
-    $1 == "cmd" { cmd = $2 }
-    cmd == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
-    cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2 }' |
-    sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+  minos=$(minos_of "$f")
   if [ -z "$minos" ]; then
     echo "!! ${f#"$app"/} has no minimum macOS version" >&2
     too_new=1
   elif ! version_le "$minos" "$min_os"; then
-    echo "!! ${f#"$app"/} needs macOS $minos, the bundle says $min_os" >&2
+    echo "!! ${f#"$app"/} needs macOS $minos, the package says $min_os" >&2
     too_new=1
   fi
 done < <(find "$app" -type f -print0)
 [ "$too_new" = 0 ] || {
-  echo "!! the bundle holds code for a newer macOS than LSMinimumSystemVersion $min_os" >&2
+  echo "!! the package holds code for a newer macOS than $min_os" >&2
   exit 1
 }
-echo "every Mach-O in the bundle runs on macOS $min_os"
+echo "every Mach-O in the package runs on macOS $min_os"
 # A bundle with Sparkle (a release build) must be able to update itself:
 # the framework signed as part of the app, and the feed and its key set.
 if [ -d "$app/Contents/Frameworks/Sparkle.framework" ]; then
@@ -172,9 +204,9 @@ if [ "${KONCPC_SMOKE_HIDE_HOMEBREW:-0}" = 1 ]; then
   echo "Homebrew at $brew_dir is out of reach for this test"
 fi
 
-"$python" "$here/package_contents.py" "$app/Contents/Resources" macos
-[ -f "$app/Contents/Resources/koncepcja.icns" ] || {
+"$python" "$here/package_contents.py" "$contents" macos
+[ ! -d "$app/Contents" ] || [ -f "$contents/koncepcja.icns" ] || {
   echo "!! the bundle has no Contents/Resources/koncepcja.icns (its icon)" >&2
   exit 1
 }
-"$python" "$here/package_smoke.py" "$app/Contents/MacOS/koncepcja" "$version" "$app"
+"$python" "$here/package_smoke.py" "$exe" "$version" "$app"

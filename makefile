@@ -643,17 +643,31 @@ else
 
 ifeq ($(ARCH),macos)
 
-# Create a zip with a koncepcja binary that should work launched locally
+ifeq ($(HAVE_SPARKLE),1)
+# A binary with the updater starts only beside Sparkle.framework, which the app
+# bundle carries and the zip does not. Leave any zip an earlier build made.
+distrib: $(TARGET)
+	@echo "No macOS zip from a build with the updater: use macos_bundle"
+else
+# Create a zip with a koncepcja binary and, in lib/, the libraries it loads, so
+# that it starts on a Mac that built nothing. Signed ad hoc: rewriting the
+# library names breaks the signatures, and Apple silicon refuses to run
+# unsigned code. The release workflow signs it again with the Developer ID.
 distrib: $(TARGET)
 	mkdir -p $(ARCHIVE_DIR)
 	rm -f $(RELEASE_DIR)/$(ARCHIVE).zip
+	rm -rf $(ARCHIVE_DIR)/lib
 	cp $(TARGET) $(ARCHIVE_DIR)/
+	tools/macos_bundle_libs.sh $(ARCHIVE_DIR) $(TARGET) $(SDL_VENDOR_BUILD)/lib
+	tools/macos_sign_bundle.sh $(ARCHIVE_DIR) -
+	tools/macos_bundle_libs.sh --check $(ARCHIVE_DIR) $(TARGET)
 	cp -r licenses $(ARCHIVE_DIR)
 	tools/stage_runtime_files.sh $(ARCHIVE_DIR) macos
 	mkdir -p $(ARCHIVE_DIR)/doc && cp doc/man.html $(ARCHIVE_DIR)/doc/
 	cp koncepcja.cfg README.md LICENSE.md NOTICE.md $(ARCHIVE_DIR)
 	mkdir -p $(ARCHIVE_DIR)/docs && cp docs/ipc-protocol.md $(ARCHIVE_DIR)/docs/
 	cd $(RELEASE_DIR) && zip -r $(ARCHIVE).zip $(ARCHIVE)
+endif  # HAVE_SPARKLE
 
 else
 

@@ -17,7 +17,7 @@ the emulator.
 | `ipc_harness.py` | The IPC test client and suite. `KoncepcjaIPC` talks to the server; `EmulatorRunner` starts and stops an emulator per test; `make_test_rom()` builds a synthetic system ROM. Runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`. |
 | `test_update_ipc.py` | The `update` IPC command with the updater off (every e2e launch sets `KONCPC_NO_DIALOGS=1`): `update status` shape and `enabled=0` with this build's version, `update check` refused with `ERR 409 updates-off`. Run by `update_ipc/test.sh`. |
 | `headless_smoke.py` | Boots `-H`, reads the ports from the startup manifest on stdout, drives ping/regs/pause/run and quits. `--ui-free` checks a `KONCPC_MODERN_UI=0` build (no ImGui and no SDL linked, SIGTERM ends with 143). |
-| `package_smoke.py`, `macos_package_smoke.sh`, `linux_package_smoke.sh` | Release package checks: `--version`, then boot and run BASIC, from an empty directory and an empty home per run (macOS and Windows; `.dmg`; `.deb` or AppImage). The macOS one also checks Info.plist (a numeric `CFBundleVersion`, `LSMinimumSystemVersion`, and that no Mach-O in the bundle has a minos above it) and, when the bundle holds `Sparkle.framework`, its strict signature and the `SUFeedURL` / `SUPublicEDKey` keys. Run by the packaging workflows, not by `run_tests.sh`. |
+| `package_smoke.py`, `macos_package_smoke.sh`, `linux_package_smoke.sh` | Release package checks: `--version`, then boot and run BASIC, from an empty directory and an empty home per run, both with non-ASCII names in `package_smoke.py` (macOS and Windows; `.dmg` or `koncepcja-macos.zip`; `.deb` or AppImage). The macOS one also checks Info.plist (a numeric `CFBundleVersion`, `LSMinimumSystemVersion`, and that no Mach-O in the bundle has a minos above it; for the zip, above the executable's) and, when the bundle holds `Sparkle.framework`, its strict signature and the `SUFeedURL` / `SUPublicEDKey` keys. Run by the packaging workflows, not by `run_tests.sh`. |
 | `test_make_install.sh`, `test_win_deps.sh`, `test_win_package.sh` | Install and Windows package checks, used by CI with a destination or architecture argument. |
 | `cross_engine_harness.py` | Compares register and memory fingerprints of two emulator runs at frames 30, 60 and 120 after a cold boot. Nothing in the Makefile, scripts or workflows runs it. |
 | `README.md` | Early planning notes on test ROMs and coverage goals. It is not a description of what runs. |
@@ -29,6 +29,7 @@ the emulator.
 | `headless_smoke/` | `test.sh` runs `headless_smoke.py`. |
 | `update_ipc/` | `test.sh` runs `test_update_ipc.py`. |
 | `make_appcast/` | `test.sh` runs `tools/test_make_appcast.py` (the update feed generator; no emulator, no network). |
+| `release_scripts/` | `test.sh` runs `tools/test_macos_notarize.py` and `.github/scripts/dco-check.test.js` (no emulator, no network). |
 | `kcpc/` | The KCPC protocol suite (see `kcpc/AGENTS.md`). |
 | `recording/` | `test_recording.py` (WAV, AVI, YM recording over IPC) and `test.sh`, which runs it twice: `-H` and `--gui`. |
 | `dsk/` | Loads `hello.zip`, runs `hello`, and diffs `output/printer.dat` with `expected.dat`. |
