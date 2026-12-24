@@ -2593,6 +2593,10 @@ void cmd_config() {
     return;
   }
   uint8_t const config_offset = g_m4board.cmd_buf[3];
+  if (config_offset >= M4Board::CONFIG_SIZE) {
+    respond_error();
+    return;
+  }
   size_t const data_len = g_m4board.cmd_buf.size() - 4;
 
   // Store in local config buffer

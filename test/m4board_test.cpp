@@ -1104,6 +1104,23 @@ TEST_F(M4BoardTest, ReadAnswersAWholeRomChunk) {
   EXPECT_TRUE(got == data);
 }
 
+TEST_F(M4BoardTest, ConfigStaysInsideItsBuffer) {
+  std::vector<uint8_t> data(4001, 0x41);
+  data[0] = 126;  // offset: two bytes fit
+  send_command(C_CONFIG, data);
+  EXPECT_EQ(g_m4board.response[0], 0x00);
+  EXPECT_EQ(g_m4board.config_buf[125], 0);
+  EXPECT_EQ(g_m4board.config_buf[126], 0x41);
+  EXPECT_EQ(g_m4board.config_buf[127], 0x41);
+
+  for (int const offset : {128, 129, 255}) {
+    data[0] = static_cast<uint8_t>(offset);
+    send_command(C_CONFIG, data);
+    EXPECT_EQ(g_m4board.response[0], 0xFF) << offset;
+  }
+  EXPECT_TRUE(g_m4board.dir_entries.empty());
+}
+
 TEST_F(M4BoardTest, CopyFileMissingSource) {
   std::vector<uint8_t> data;
   for (char c : std::string("nonexistent.txt"))
