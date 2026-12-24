@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <optional>
 #include <thread>
 
 #include "keyboard.h"
@@ -935,4 +936,63 @@ TEST_F(KeyboardManagerTest, AKeyLetGoWhilePausedComesUp) {
   EXPECT_TRUE(is_pressed(matrix, KEY_B));
   CPC.paused = saved_paused;
   CPC.keyboard_support_mode = saved;
+}
+
+// ============================================================
+// Host keys: a release is of what went down
+// ============================================================
+
+static SDL_KeyboardEvent host_key(SDL_Scancode scancode, SDL_Keycode key,
+                                  bool repeat = false) {
+  SDL_KeyboardEvent e = {};
+  e.scancode = scancode;
+  e.key = key;
+  e.repeat = repeat;
+  return e;
+}
+
+TEST(HostKeysTest, AReleaseIsOfTheKeyThatWentDown) {
+  HostKeys keys;
+  // Shift + ' went down as '"'; let go of Shift first and the keymap would
+  // say "'", another CPC key.
+  auto const quote = host_key(SDL_SCANCODE_APOSTROPHE, SDLK_APOSTROPHE);
+  EXPECT_TRUE(keys.press(quote, 0x81 | MOD_CPC_SHIFT));
+  EXPECT_EQ(keys.release(quote), CPCScancode{0x81 | MOD_CPC_SHIFT});
+  EXPECT_EQ(keys.release(quote), std::nullopt);
+}
+
+TEST(HostKeysTest, ARepeatIsSentOnlyWhenThePressWasNot) {
+  HostKeys keys;
+  auto const a = host_key(SDL_SCANCODE_A, SDLK_A);
+  auto const again = host_key(SDL_SCANCODE_A, SDLK_A, true);
+  EXPECT_TRUE(keys.press(again, KEY_A));  // held since a dialog had the keys
+  EXPECT_FALSE(keys.press(again, KEY_A));
+  EXPECT_EQ(keys.release(a), KEY_A);
+}
+
+TEST(HostKeysTest, AnUnmappedKeyIsNotKept) {
+  HostKeys keys;
+  auto const key = host_key(SDL_SCANCODE_F13, SDLK_F13);
+  EXPECT_FALSE(keys.press(key, 0xFF | MOD_CPC_SHIFT));
+  EXPECT_EQ(keys.release(key), std::nullopt);
+}
+
+TEST(HostKeysTest, TwoHostKeysOnOneCpcKeyReleaseItOnce) {
+  HostKeys keys;
+  auto const left = host_key(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
+  auto const right = host_key(SDL_SCANCODE_RSHIFT, SDLK_RSHIFT);
+  EXPECT_TRUE(keys.press(left, KEY_SHIFT));
+  EXPECT_TRUE(keys.press(right, KEY_SHIFT));
+  EXPECT_EQ(keys.release(left), std::nullopt);
+  EXPECT_EQ(keys.release(right), KEY_SHIFT);
+}
+
+TEST(HostKeysTest, KeysWithoutAScancodeAreToldByTheirKeycode) {
+  HostKeys keys;
+  auto const a = host_key(SDL_SCANCODE_UNKNOWN, SDLK_A);
+  auto const b = host_key(SDL_SCANCODE_UNKNOWN, SDLK_B);
+  EXPECT_TRUE(keys.press(a, KEY_A));
+  EXPECT_TRUE(keys.press(b, KEY_B));
+  EXPECT_EQ(keys.release(a), KEY_A);
+  EXPECT_EQ(keys.release(b), KEY_B);
 }

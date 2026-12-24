@@ -872,6 +872,14 @@ bool same_line(CPCScancode a, CPCScancode b) {
   return static_cast<byte>(a) == static_cast<byte>(b);
 }
 
+// A physical key; one SDL has no scancode for is told by its keycode.
+std::uint64_t host_key_id(const SDL_KeyboardEvent& key) {
+  if (key.scancode != SDL_SCANCODE_UNKNOWN) {
+    return static_cast<std::uint64_t>(key.scancode);
+  }
+  return (std::uint64_t{1} << 32) | key.key;
+}
+
 }  // namespace
 
 CPCScancode ModifierLines::wanted() const {
@@ -906,6 +914,25 @@ CPCScancode ModifierLines::release(CPCScancode key) {
 bool ModifierLines::is_down(CPCScancode key) const {
   return std::any_of(down_.begin(), down_.end(),
                      [&](CPCScancode other) { return same_line(other, key); });
+}
+
+bool HostKeys::press(const SDL_KeyboardEvent& key, CPCScancode cpc_key) {
+  if (static_cast<byte>(cpc_key) == kNoScancode) return false;
+  std::uint64_t const id = host_key_id(key);
+  if (key.repeat && down_.count(id) != 0) return false;
+  down_[id] = cpc_key;
+  return true;
+}
+
+std::optional<CPCScancode> HostKeys::release(const SDL_KeyboardEvent& key) {
+  auto const it = down_.find(host_key_id(key));
+  if (it == down_.end()) return std::nullopt;
+  CPCScancode const cpc_key = it->second;
+  down_.erase(it);
+  for (const auto& [id, other] : down_) {
+    if (same_line(other, cpc_key)) return std::nullopt;
+  }
+  return cpc_key;
 }
 
 void kbd_matrix_set_line(std::atomic<byte> keyboard_matrix[], int row, int bit,

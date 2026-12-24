@@ -405,6 +405,24 @@ void kbd_matrix_release_all(std::atomic<byte> keyboard_matrix[]);
 void kbd_matrix_read(const std::atomic<byte> keyboard_matrix[],
                      byte rows[kKbdMatrixRows]);
 
+// The CPC key each host key went down as. The keymap depends on the host's
+// modifiers, which may have changed by the time the key comes up (Shift let
+// go before the symbol key), so a release looks up what was pressed, not what
+// the key would be now. Main thread only.
+class HostKeys {
+ public:
+  // True when the press is to be sent. An auto-repeat of a key already down
+  // is not (the CPC repeats a held key itself), nor is an unmapped key.
+  bool press(const SDL_KeyboardEvent& key, CPCScancode cpc_key);
+  // The CPC key to release: nullopt when the press was never sent, or when
+  // another host key still holds the same CPC key (left and right Shift).
+  std::optional<CPCScancode> release(const SDL_KeyboardEvent& key);
+  void clear() { down_.clear(); }
+
+ private:
+  std::map<std::uint64_t, CPCScancode> down_;  // by physical key
+};
+
 class LineParsingResult {
  public:
   bool valid = true;
