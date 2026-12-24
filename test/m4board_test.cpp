@@ -1076,6 +1076,34 @@ TEST_F(M4BoardTest, CopyFileSuccess) {
   EXPECT_EQ(content, "copy me");
 }
 
+// The ROM's fread asks for 0x800 bytes and copies 0x800 bytes without looking
+// at a length, so a short answer would put the wrong bytes in memory.
+TEST_F(M4BoardTest, ReadAnswersAWholeRomChunk) {
+  std::string data(9000, '\0');
+  for (size_t i = 0; i < data.size(); i++)
+    data[i] = static_cast<char>((i * 7) + (i >> 8));
+  std::ofstream(temp_dir / "big.bin", std::ios::binary) << data;
+
+  std::vector<uint8_t> open_cmd = {1};
+  for (char c : std::string("big.bin"))
+    open_cmd.push_back(static_cast<uint8_t>(c));
+  open_cmd.push_back(0);
+  send_command(C_OPEN, open_cmd);
+  ASSERT_EQ(g_m4board.response[4], 0);
+  uint8_t const fd = g_m4board.response[3];
+
+  std::string got;
+  while (got.size() < data.size()) {
+    size_t const n = std::min<size_t>(0x800, data.size() - got.size());
+    send_command(C_READ, {fd, static_cast<uint8_t>(n & 0xFF),
+                          static_cast<uint8_t>(n >> 8)});
+    ASSERT_EQ(g_m4board.response[3], 0);
+    ASSERT_EQ(g_m4board.response_len, static_cast<int>(4 + n));
+    got.append(reinterpret_cast<const char*>(g_m4board.response + 4), n);
+  }
+  EXPECT_TRUE(got == data);
+}
+
 TEST_F(M4BoardTest, CopyFileMissingSource) {
   std::vector<uint8_t> data;
   for (char c : std::string("nonexistent.txt"))

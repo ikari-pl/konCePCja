@@ -153,15 +153,22 @@ void m4_dev_reset(void* self) {
 // Serialize everything BEFORE the live ROM wiring (spec §4).
 constexpr size_t kSaveBytes = offsetof(m4_state, rom);
 
+// The version 1 blob: the same fields, with a 0x600 byte response window.
+constexpr size_t kV1Response = 0x600;
+constexpr size_t kV1Cut = M4_RESPONSE_SIZE - kV1Response;
+constexpr size_t kV1Bytes = kSaveBytes - kV1Cut;
+static_assert(kV1Cut % alignof(m4_state) == 0,
+              "the fields after the window keep their alignment");
+
 size_t m4_dev_state_size(const void* /*unused*/) { return kSaveBytes + 1; }
 void m4_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 1;
+  b[0] = 2;
   std::memcpy(b + 1, self, kSaveBytes);
 }
 void m4_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] != 1) return;
+  if (b[0] != 1 && b[0] != 2) return;
   // plugged and slot are straps the host sets once, when it attaches the M4
   // ROM (nothing re-applies them per frame): board wiring, kept across a
   // load like the ROM pointer, so a snapshot saved with the M4 off (or in
@@ -169,7 +176,15 @@ void m4_load(void* self, const void* buf) {
   m4_state* m = static_cast<m4_state*>(self);
   const uint8_t plugged = m->plugged;
   const uint8_t slot = m->slot;
-  std::memcpy(self, b + 1, kSaveBytes);
+  if (b[0] == 1) {
+    constexpr size_t kHead = offsetof(m4_state, response) + kV1Response;
+    uint8_t* to = static_cast<uint8_t*>(self);
+    std::memcpy(to, b + 1, kHead);
+    std::memset(to + kHead, 0, kV1Cut);
+    std::memcpy(to + kHead + kV1Cut, b + 1 + kHead, kV1Bytes - kHead);
+  } else {
+    std::memcpy(self, b + 1, kSaveBytes);
+  }
   m->plugged = plugged;
   m->slot = slot;
   hw_load::norm_bool(m->io_prev);
@@ -189,6 +204,13 @@ void m4_load(void* self, const void* buf) {
 extern "C" {
 
 size_t m4_state_size(void) { return sizeof(m4_state); }
+
+int m4_state_fits(const void* buf, size_t len) {
+  if (len == 0) return 0;
+  const uint8_t version = *static_cast<const uint8_t*>(buf);
+  return (version == 2 && len == kSaveBytes + 1) ||
+         (version == 1 && len == kV1Bytes + 1);
+}
 
 Device m4_init(void* storage) {
   // The pointer is stored in Device::self (void*), so it cannot be const.

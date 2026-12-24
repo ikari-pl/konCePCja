@@ -9,6 +9,7 @@
 #include <string>
 
 #include "disk_file_editor.h"
+#include "hw/m4.h"
 #include "hw_views.h"
 #include "koncepcja.h"
 #include "log.h"
@@ -103,6 +104,9 @@ static constexpr uint16_t C_ROMLOW = 0x433D;
 static constexpr uint16_t C_ROMCP = 0x43FC;
 static constexpr uint16_t C_ROMWRITE = 0x43FD;
 static constexpr uint16_t C_CONFIG = 0x43FE;
+
+// The Device serves the whole answer, so it must be as large as our buffer.
+static_assert(M4Board::RESPONSE_SIZE == M4_RESPONSE_SIZE);
 
 // Response status codes
 static constexpr uint8_t M4_OK = 0x00;
@@ -2348,7 +2352,7 @@ void cmd_copybuf() {
   // The "internal buffer" in our implementation IS the response buffer
   // (HTTPGETMEM writes data at response[5]). The CPC reads it via COPYBUF
   // with an offset into that data region.
-  // Since our response buffer is only 1.5KB, clamp the copy.
+  // Clamp the copy to what the response buffer holds.
   int const data_start = 5 + static_cast<int>(offset);
   int available = g_m4board.response_len - data_start;
   available = std::max(available, 0);
