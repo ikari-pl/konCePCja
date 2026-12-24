@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <thread>
+
 #include "keyboard.h"
 #include "koncepcja.h"
 
@@ -50,8 +53,6 @@ class KeyboardManagerTest : public ::testing::Test {
     for (int i = 0; i < 16; i++) {
       matrix[i].store(0xFF, std::memory_order_relaxed);
     }
-    // Create a fresh KeyboardManager for each test
-    km = KeyboardManager();
   }
 
   void setMode(KeyboardSupportMode mode) { CPC.keyboard_support_mode = mode; }
@@ -740,4 +741,36 @@ TEST_F(KeyboardManagerTest, KeydownOnlyAffectsTargetBit) {
           << "Line " << i << " was unexpectedly modified";
     }
   }
+}
+
+// The window thread presses keys while the frame runner reports scans and
+// lets releases go. Nothing may be lost: at the end every key is up. (Under
+// ThreadSanitizer this is also the check that the two are kept apart.)
+TEST_F(KeyboardManagerTest, KeysAndFramesOnTwoThreads) {
+  KeyboardSupportMode const saved = CPC.keyboard_support_mode;
+  setMode(KeyboardSupportMode::BufferedUntilRead);
+  std::atomic<bool> done{false};
+  std::thread runner([&] {
+    dword frame = 0;
+    while (!done.load()) {
+      for (int row = 0; row < 10; ++row) {
+        km.notify_scanned(row, matrix[row].load(std::memory_order_relaxed));
+      }
+      km.update(matrix, ++frame);
+    }
+  });
+  CPCScancode const keys[] = {KEY_A, KEY_B, KEY_S, KEY_SPACE, KEY_RETURN};
+  for (int i = 0; i < 20000; ++i) {
+    CPCScancode const key = keys[i % 5];
+    km.handle_keydown(key, matrix);
+    km.handle_keyup(key, matrix, true, 0);
+  }
+  done.store(true);
+  runner.join();
+  for (int row = 0; row < 10; ++row) {
+    km.notify_scanned(row, matrix[row].load(std::memory_order_relaxed));
+  }
+  km.update(matrix, 0);
+  for (int row = 0; row < 10; ++row) EXPECT_EQ(matrix[row], 0xFF) << row;
+  CPC.keyboard_support_mode = saved;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 #include <vector>
 
 #include "keyboard.h"
@@ -13,6 +14,14 @@ struct PendingKeyRelease {
   bool release_modifiers;
 };
 
+// The local machine's keys between the host and the matrix: holds a release
+// back until the firmware has read the key (keyboard support mode).
+//
+// Called by the window's thread (keys) and by the frame runner (scans,
+// update()); mutex_ guards all of it. Lock order: g_pause_mutex (the frame
+// runner holds it for the whole frame, a CpcPauseLease for its scope), then
+// mutex_, then g_kbd_matrix_mutex. Nothing here waits or calls out while
+// holding mutex_, and nothing reached from here takes g_pause_mutex.
 class KeyboardManager {
  public:
   KeyboardManager();
@@ -30,12 +39,14 @@ class KeyboardManager {
   void notify_scanned(int line, byte read_value);
 
  private:
+  std::mutex mutex_;  // everything below
   std::vector<PendingKeyRelease> pending_releases;
 
   // For Buffered mode
   std::map<CPCScancode, bool> key_needs_scan;
   bool line_scanned[16];
 
+  // mutex_ held.
   void release_key(CPCScancode scancode, std::atomic<byte> keyboard_matrix[],
                    bool release_modifiers);
 };

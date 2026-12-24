@@ -15,6 +15,7 @@ KeyboardManager::KeyboardManager() {
 void KeyboardManager::handle_keydown(CPCScancode scancode,
                                      std::atomic<byte> keyboard_matrix[]) {
   if (static_cast<byte>(scancode) == 0xff) return;
+  std::scoped_lock const lock(mutex_);
 
   auto it = pending_releases.begin();
   while (it != pending_releases.end()) {
@@ -39,6 +40,7 @@ void KeyboardManager::handle_keyup(CPCScancode scancode,
                                    bool release_modifiers,
                                    dword current_frame) {
   if (static_cast<byte>(scancode) == 0xff) return;
+  std::scoped_lock const lock(mutex_);
 
   if (CPC.keyboard_support_mode == KeyboardSupportMode::Direct) {
     key_needs_scan.erase(scancode);
@@ -59,6 +61,7 @@ void KeyboardManager::handle_keyup(CPCScancode scancode,
 }
 
 void KeyboardManager::notify_scanned(int line) {
+  std::scoped_lock const lock(mutex_);
   line_scanned[line] = true;
   if (CPC.keyboard_support_mode == KeyboardSupportMode::BufferedUntilRead) {
     for (auto& pair : key_needs_scan) {
@@ -78,6 +81,7 @@ void KeyboardManager::notify_scanned(int line) {
 // it stays held until the frame that really scans it, instead of being released
 // (and dropped) on the strength of an unrelated same-row scan.
 void KeyboardManager::notify_scanned(int line, byte read_value) {
+  std::scoped_lock const lock(mutex_);
   line_scanned[line] = true;
   if (CPC.keyboard_support_mode == KeyboardSupportMode::BufferedUntilRead) {
     for (auto& pair : key_needs_scan) {
@@ -92,6 +96,7 @@ void KeyboardManager::notify_scanned(int line, byte read_value) {
 
 void KeyboardManager::update(std::atomic<byte> keyboard_matrix[],
                              dword current_frame) {
+  std::scoped_lock const lock(mutex_);
   if (pending_releases.empty()) return;
 
   auto it = pending_releases.begin();
