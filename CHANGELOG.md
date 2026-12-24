@@ -1,5 +1,42 @@
 # Changelog
 
+## [6.11.0](https://github.com/ikari-pl/konCePCja/compare/v6.10.0...v6.11.0) (2026-12-24)
+
+
+### Features
+
+* auto-update (Sparkle on macOS, update notice on Windows and Linux) ([6726428](https://github.com/ikari-pl/konCePCja/commit/67264283dcdfe51aee1368d0dc25c604d1fef236))
+* **update:** [updates] config and release-build flag ([1eda004](https://github.com/ikari-pl/konCePCja/commit/1eda0042d8f69e1e04779d9f94d0bfa367cee88e))
+* **update:** checker thread with injectable fetch ([808f29b](https://github.com/ikari-pl/konCePCja/commit/808f29b3091c867782caf83d12de3131b19789c1))
+* **update:** pure version, appcast and gate logic ([d73d5c2](https://github.com/ikari-pl/konCePCja/commit/d73d5c2dd9dda00cdfba0d5dd0bad61f310fdd1c))
+* **update:** Sparkle 2 on macOS ([cdcae15](https://github.com/ikari-pl/konCePCja/commit/cdcae15fca531153b6e0bb2d856640f85435d4e2))
+* **update:** topbar notice, consent prompt, Settings and palette ([7342884](https://github.com/ikari-pl/konCePCja/commit/73428844964b0fc3bd6620822de554f9aec7c5de))
+* **update:** updater seam, startup wiring and IPC ([c770057](https://github.com/ikari-pl/konCePCja/commit/c770057498c6949a65437d08d7e5be8665e45bde))
+
+
+### Bug Fixes
+
+* **build:** macOS deps review follow-ups ([31a767e](https://github.com/ikari-pl/konCePCja/commit/31a767e014b9f50321340ec6b6fbfc940d62f687))
+* **ci:** Windows migration paths use '/'; no curl flag without curl ([3d48945](https://github.com/ikari-pl/konCePCja/commit/3d48945c1749b191dce67f9d8e6a34c1fa43ec46))
+* **macos:** clang-tidy findings in the bundle path helpers ([633c380](https://github.com/ikari-pl/konCePCja/commit/633c380df3add0f024c2076594de037a81f82c99))
+* **macos:** keep save states and screenshots out of the app bundle ([d1baf13](https://github.com/ikari-pl/konCePCja/commit/d1baf136d0f00e9f2a3fa718ec37a9da48026f9d))
+* **macos:** no per-frame probe; safer user-file moves ([a6575c6](https://github.com/ikari-pl/konCePCja/commit/a6575c6e0be46713b10dd3729d059eebb3edc231))
+* **update:** early curl init; absolute -O paths ([85606b7](https://github.com/ikari-pl/konCePCja/commit/85606b72c86f358db86b95584322251eeaf7480f))
+* **update:** harden appcast scanner ([9b04ba5](https://github.com/ikari-pl/konCePCja/commit/9b04ba5d8e62cdaea01b628981f25441de4eba4f))
+* **update:** harden safe_link against paths that leave the prefix ([108a637](https://github.com/ikari-pl/konCePCja/commit/108a6379b85e26ae6b0f9b58f44789d568752908))
+* **update:** keep offers through failed checks and skip older versions ([32f92b0](https://github.com/ikari-pl/konCePCja/commit/32f92b08d7baf82346874eb1cfe538ecd8c2d833))
+* **update:** keep the check gap across midnight; unhang the abort test ([5b0abb8](https://github.com/ikari-pl/konCePCja/commit/5b0abb81a19d7955536b79eace577941df8b8b17))
+* **update:** keep the deb recipe whole; cache the update view per generation ([0530c2e](https://github.com/ikari-pl/konCePCja/commit/0530c2e8beb401ce59c8829f1212e0947510d5f3))
+* **update:** let the config path helpers move their result ([303c925](https://github.com/ikari-pl/konCePCja/commit/303c92575450e5d14cd964e786030e4956d1407c))
+* **update:** narrow the update-quit answer; harden fetch and checks ([4cbd69f](https://github.com/ikari-pl/konCePCja/commit/4cbd69f5450074ddd7bcc712759941c8496816fd))
+* **update:** review follow-ups ([c04eafc](https://github.com/ikari-pl/konCePCja/commit/c04eafc7aada76a5d4fd1a2e1ae42501d46355e2))
+* **update:** review round 1 ([f3f71a9](https://github.com/ikari-pl/konCePCja/commit/f3f71a97e6fcde6b188ac0a1231de09c86a9f9b0))
+* **update:** saturate the launch count ([2f6382f](https://github.com/ikari-pl/konCePCja/commit/2f6382f044755d536569684ee2d30ef7dff8ab92))
+* **update:** save a config read from the app bundle to the profile ([3d5ae19](https://github.com/ikari-pl/konCePCja/commit/3d5ae1931baa3ee009b24c68ccc35fe16f43b9bd))
+* **update:** small Sparkle and fetch follow-ups ([8ae1309](https://github.com/ikari-pl/konCePCja/commit/8ae13099878f58e4bd8860b475c0fc09a4e147f7))
+* **update:** throttle failed checks and bound WinHTTP fetches ([85e0dc4](https://github.com/ikari-pl/konCePCja/commit/85e0dc47762af5f0c683d17a29dbce6451b8d279))
+* **update:** unhang the abort test for good; keep update settings through Settings Cancel ([fc42d75](https://github.com/ikari-pl/konCePCja/commit/fc42d750859ff36ecf27cbb6b389372eaaea7152))
+
 ## [6.10.0](https://github.com/ikari-pl/konCePCja/compare/v6.9.1...v6.10.0) (2026-12-21)
 
 
