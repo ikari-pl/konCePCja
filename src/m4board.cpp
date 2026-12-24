@@ -1099,16 +1099,17 @@ void cmd_rename() {
     respond_error("Read-only container");
     return;
   }
-  // Protocol: [size, cmd_lo, cmd_hi, "newname\0oldname\0"]
-  // cmd_buf[3..] = "newname\0oldname\0"
-  std::string const newname = extract_string(g_m4board.cmd_buf, 3);
+  // Protocol: [size, cmd_lo, cmd_hi, "oldname\0newname\0"]
+  // |REN takes "new","old", and the ROM (rename_file) puts the last BASIC
+  // argument first in the packet.
+  std::string const oldname = extract_string(g_m4board.cmd_buf, 3);
   // Find the second string after the first null terminator
-  size_t const old_offset = 3 + newname.size() + 1;
-  if (old_offset >= g_m4board.cmd_buf.size()) {
-    respond_error("Missing old name");
+  size_t const new_offset = 3 + oldname.size() + 1;
+  if (new_offset >= g_m4board.cmd_buf.size()) {
+    respond_error("Missing new name");
     return;
   }
-  std::string const oldname = extract_string(g_m4board.cmd_buf, old_offset);
+  std::string const newname = extract_string(g_m4board.cmd_buf, new_offset);
 
   std::string const resolved_old = resolve_path(oldname);
   std::string const resolved_new = resolve_path(newname);
@@ -1118,6 +1119,14 @@ void cmd_rename() {
   }
 
   try {
+    // rename() replaces an existing file; the board's FatFs refuses
+    // (FR_EXIST). The same file under another case is not a conflict.
+    if (std::filesystem::exists(resolved_old) &&
+        std::filesystem::exists(resolved_new) &&
+        !std::filesystem::equivalent(resolved_old, resolved_new)) {
+      respond_error("File exists");
+      return;
+    }
     std::filesystem::rename(resolved_old, resolved_new);
     respond_ok();
   } catch (const std::exception& e) {
@@ -2378,7 +2387,9 @@ void cmd_copybuf() {
 
 namespace {
 void cmd_copyfile() {
-  // Protocol: [size, cmd_lo, cmd_hi, srcfile\0destfile\0]
+  // Protocol: [size, cmd_lo, cmd_hi, destfile\0srcfile\0]
+  // |COPYF takes "src","dest", and the ROM (copy_file) puts the last BASIC
+  // argument first in the packet.
   // Returns response[3] = 0 (OK) or error string
   if (g_m4board.sd_root_path.empty()) {
     respond_error("No SD path");
@@ -2386,11 +2397,11 @@ void cmd_copyfile() {
   }
 
   // Extract two null-terminated strings
-  std::string const src = extract_string(g_m4board.cmd_buf, 3);
-  size_t const src_end = 3 + src.size() + 1;  // past the null terminator
-  std::string dst;
-  if (src_end < g_m4board.cmd_buf.size()) {
-    dst = extract_string(g_m4board.cmd_buf, static_cast<int>(src_end));
+  std::string const dst = extract_string(g_m4board.cmd_buf, 3);
+  size_t const dst_end = 3 + dst.size() + 1;  // past the null terminator
+  std::string src;
+  if (dst_end < g_m4board.cmd_buf.size()) {
+    src = extract_string(g_m4board.cmd_buf, dst_end);
   }
   if (src.empty() || dst.empty()) {
     respond_error("Missing src or dest filename");

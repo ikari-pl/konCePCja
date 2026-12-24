@@ -37,6 +37,7 @@ static constexpr uint16_t C_READDIR = 0x4306;
 static constexpr uint16_t C_EOF = 0x4307;
 static constexpr uint16_t C_CD = 0x4308;
 static constexpr uint16_t C_FTELL = 0x430A;
+static constexpr uint16_t C_RENAME = 0x430F;
 static constexpr uint16_t C_FSIZE = 0x4311;
 static constexpr uint16_t C_READ2 = 0x4312;
 static constexpr uint16_t C_FSTAT = 0x4316;
@@ -1057,12 +1058,12 @@ TEST_F(M4BoardTest, CopyFileSuccess) {
     std::ofstream f(temp_dir / "source.txt");
     f << "copy me";
   }
-  // Build command: "source.txt\0dest.txt\0"
+  // The ROM's packet for |COPYF,"source.txt","dest.txt": last argument first.
   std::vector<uint8_t> data;
-  for (char c : std::string("source.txt"))
+  for (char c : std::string("dest.txt"))
     data.push_back(static_cast<uint8_t>(c));
   data.push_back(0);
-  for (char c : std::string("dest.txt"))
+  for (char c : std::string("source.txt"))
     data.push_back(static_cast<uint8_t>(c));
   data.push_back(0);
   send_command(C_COPYFILE, data);
@@ -1074,6 +1075,48 @@ TEST_F(M4BoardTest, CopyFileSuccess) {
   std::string content((std::istreambuf_iterator<char>(ifs)),
                       std::istreambuf_iterator<char>());
   EXPECT_EQ(content, "copy me");
+}
+
+// The packet the M4 ROM sends for |REN / |COPYF,"first","second": it puts the
+// last BASIC argument in front.
+static std::vector<uint8_t> rom_two_names(const std::string& first,
+                                          const std::string& second) {
+  std::string const s = second + '\0' + first + '\0';
+  return {s.begin(), s.end()};
+}
+
+static std::string file_text(const std::filesystem::path& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(ifs),
+          std::istreambuf_iterator<char>()};
+}
+
+// |REN,"new file","old file"
+TEST_F(M4BoardTest, RenameTakesTheNewNameThenTheOld) {
+  std::ofstream(temp_dir / "a.bak") << "text";
+  send_command(C_RENAME, rom_two_names("a2.bak", "a.bak"));
+  EXPECT_EQ(g_m4board.response[3], 0);
+  EXPECT_FALSE(std::filesystem::exists(temp_dir / "a.bak"));
+  EXPECT_EQ(file_text(temp_dir / "a2.bak"), "text");
+}
+
+TEST_F(M4BoardTest, RenameNeverReplacesAnotherFile) {
+  std::ofstream(temp_dir / "keep.txt") << "hello";
+  std::ofstream(temp_dir / "new.txt") << "other";
+  send_command(C_RENAME, rom_two_names("new.txt", "keep.txt"));
+  EXPECT_NE(g_m4board.response[3], 0);
+  EXPECT_EQ(file_text(temp_dir / "keep.txt"), "hello");
+  EXPECT_EQ(file_text(temp_dir / "new.txt"), "other");
+}
+
+// On a host that ignores case, the new name can be the very file being renamed.
+TEST_F(M4BoardTest, RenameToAnotherCaseIsNoConflict) {
+  std::ofstream(temp_dir / "demo.bas") << "text";
+  send_command(C_RENAME, rom_two_names("DEMO.BAS", "demo.bas"));
+  EXPECT_EQ(g_m4board.response[3], 0);
+  auto const it = std::filesystem::directory_iterator(temp_dir);
+  ASSERT_NE(it, std::filesystem::directory_iterator());
+  EXPECT_EQ(file_text(it->path()), "text");
 }
 
 // The ROM's fread asks for 0x800 bytes and copies 0x800 bytes without looking
