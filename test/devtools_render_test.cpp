@@ -1025,6 +1025,53 @@ TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {
   g_asm_source.set("");
 }
 
+// Format lines up columns and capitalises operations and registers. It must
+// not change anything in quotes, which is the program's data.
+TEST_F(DevToolsRenderTest, AssemblerFormatLeavesQuotedTextAlone) {
+  struct Case {
+    const char* typed;
+    const char* formatted;
+  };
+  const Case cases[] = {
+      {"  db \"press a key, i said\"",
+       "                DB      \"press a key, i said\""},
+      {"msg:    db \"vitamin c or b\",a",
+       "msg             DB      \"vitamin c or b\",A"},
+      {"db \"hello  world\",0", "                DB      \"hello  world\",0"},
+      {"msg:db \"a b\"", "msg             DB      \"a b\""},
+      {"  db\"hello a\"", "                DB      \"hello a\""},
+      {"  db \"a ; b\" ; c", "                DB      \"a ; b\"         ; c"},
+      {"  ld a,'a'", "                LD      A,'a'"},
+      {"  ld a,';'", "                LD      A,';'"},
+      {"  ld a,'b : ld c,e", "                LD      A,'b : ld C,E"},
+      {"  db 'press a key'", "                DB      'press a key'"},
+      {"  ex af,af' ; load a now",
+       "                EX      AF,AF'          ; load a now"},
+      {"loop ld a,b", "loop            LD      A,B"},
+      {"  \"a b\"", "  \"a b\""},
+      {"\"a b\"", "\"a b\""},
+      {"ret", "                RET"},
+      {"inc: ld a,b", "inc:            LD      A,B"},
+  };
+  std::string typed;
+  std::string want;
+  for (const Case& c : cases) {
+    typed += std::string(c.typed) + "\n";
+    want += std::string(c.formatted) + "\n";
+  }
+  g_asm_source.set(typed);
+  dt_.toggle_window("assembler");
+  // Twice: formatted text must not change when formatted again.
+  for (int pass = 0; pass < 2; ++pass) {
+    ASSERT_TRUE(hover_item(gui_, dt_, "Assembler##devtools", "Format"));
+    click(gui_, dt_);
+    std::string got = g_asm_source.text();
+    while (!got.empty() && got.back() == '\n') got.pop_back();
+    EXPECT_EQ(want.substr(0, want.size() - 1), got) << "pass " << pass;
+  }
+  g_asm_source.set("");
+}
+
 // Record beside a frame that does not end: refused, not a torn snapshot.
 TEST_F(DevToolsRenderTest, SessionRecordNeedsTheMachineHeld) {
   std::filesystem::path const ksr =

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
@@ -4238,13 +4239,52 @@ bool asm_is_register(const std::string& w) {
 }
 }  // namespace
 
-// Uppercase register names within an operands string, leave other tokens alone
+// Whether a line that starts with this word starts with an operation, not a
+// label: the words Z80Assembler::parse() takes for one.
+namespace {
+bool asm_is_operation(const std::string& w) {
+  static const char* const directives[] = {
+      "ORG", "EQU",  "DEFL", "DEFB", "DB",   "BYTE", "DEFW",
+      "DW",  "WORD", "DEFS", "DS",   "RMEM", "END"};
+  std::string u = w;
+  asm_upper(u);
+  return z80_is_mnemonic_keyword(u) ||
+         std::find(std::begin(directives), std::end(directives), u) !=
+             std::end(directives);
+}
+}  // namespace
+
+// The end of the quoted text that opens at s[i], or i when none does. An
+// apostrophe right after a letter or digit belongs to the word (AF'), and one
+// with no partner is a character literal without its closing quote.
+namespace {
+size_t asm_quoted_end(const std::string& s, size_t i) {
+  char const q = s[i];
+  if (q == '"') {
+    size_t const close = s.find(q, i + 1);
+    return close == std::string::npos ? s.size() : close + 1;
+  }
+  if (q != '\'' || (i > 0 && isalnum(static_cast<unsigned char>(s[i - 1]))))
+    return i;
+  if (i + 2 < s.size() && s[i + 2] == q) return i + 3;  // one character
+  size_t const close = s.find(q, i + 1);
+  return close == std::string::npos ? std::min(i + 2, s.size()) : close + 1;
+}
+}  // namespace
+
+// Uppercase register names within an operands string, leave other tokens and
+// quoted text alone
 namespace {
 std::string asm_upper_registers(const std::string& ops) {
   std::string result;
   result.reserve(ops.size());
   size_t i = 0;
   while (i < ops.size()) {
+    if (size_t const end = asm_quoted_end(ops, i); end > i) {
+      result.append(ops, i, end - i);
+      i = end;
+      continue;
+    }
     // Collect an alphanumeric+apostrophe token
     if (isalpha(static_cast<unsigned char>(ops[i]))) {
       size_t const start = i;
@@ -4311,18 +4351,13 @@ std::string asm_format_line(const std::string& line) {
   // Extract trailing comment
   std::string work = line;
   size_t semi = std::string::npos;
-  bool in_quote = false;
-  char quote_char = 0;
-  for (size_t j = 0; j < work.size(); ++j) {
-    if (!in_quote && (work[j] == '\'' || work[j] == '"')) {
-      in_quote = true;
-      quote_char = work[j];
-    } else if (in_quote && work[j] == quote_char) {
-      in_quote = false;
-    } else if (!in_quote && work[j] == ';') {
+  for (size_t j = 0; j < work.size();) {
+    if (work[j] == ';') {
       semi = j;
       break;
     }
+    size_t const end = asm_quoted_end(work, j);
+    j = end > j ? end : j + 1;
   }
   if (semi != std::string::npos) {
     comment = work.substr(semi);
@@ -4333,17 +4368,27 @@ std::string asm_format_line(const std::string& line) {
     work.pop_back();
 
   // Tokenize work
-  // If first char is not whitespace, first token is label
+  // If first char is not whitespace, the first token is a label, unless it is
+  // an operation: the assembler takes those at column 0 too.
   size_t pos = 0;
   if (pos < work.size() && !isspace(static_cast<unsigned char>(work[pos]))) {
     size_t end = pos;
-    while (end < work.size() && !isspace(static_cast<unsigned char>(work[end])))
+    while (end < work.size() &&
+           !isspace(static_cast<unsigned char>(work[end])) &&
+           work[end] != '"' && work[end] != '\'' &&
+           (work[end] == ':' || end == pos || work[end - 1] != ':'))
       ++end;
     label = work.substr(pos, end - pos);
-    // Strip trailing colon from label (it's a label marker, not part of the
-    // name)
-    if (!label.empty() && label.back() == ':') label.pop_back();
-    pos = end;
+    if (asm_is_operation(label)) {
+      label.clear();
+    } else {
+      pos = end;
+      // Strip the trailing colon (a label marker, not part of the name),
+      // unless the name would then read as an operation
+      if (!label.empty() && label.back() == ':' &&
+          !asm_is_operation(label.substr(0, label.size() - 1)))
+        label.pop_back();
+    }
   }
   // Skip whitespace
   while (pos < work.size() && isspace(static_cast<unsigned char>(work[pos])))
@@ -4351,8 +4396,11 @@ std::string asm_format_line(const std::string& line) {
   // Mnemonic
   if (pos < work.size()) {
     size_t end = pos;
-    while (end < work.size() && !isspace(static_cast<unsigned char>(work[end])))
+    while (end < work.size() &&
+           !isspace(static_cast<unsigned char>(work[end])) &&
+           work[end] != '"' && work[end] != '\'')
       ++end;
+    if (end == pos) return line;  // no operation here: leave it as typed
     mnemonic = work.substr(pos, end - pos);
     pos = end;
   }
@@ -4366,21 +4414,6 @@ std::string asm_format_line(const std::string& line) {
     while (!operands.empty() &&
            (operands.back() == ' ' || operands.back() == '\t'))
       operands.pop_back();
-  }
-
-  // If we only got a label but no mnemonic, and it looks like a mnemonic
-  // keyword, treat it as one
-  if (!label.empty() && mnemonic.empty()) {
-    std::string upper_label = label;
-    asm_upper(upper_label);
-    if (z80_is_mnemonic_keyword(upper_label) || upper_label == "ORG" ||
-        upper_label == "EQU" || upper_label == "DEFL" ||
-        upper_label == "DEFB" || upper_label == "DB" || upper_label == "DEFW" ||
-        upper_label == "DW" || upper_label == "DEFS" || upper_label == "DS" ||
-        upper_label == "END") {
-      mnemonic = label;
-      label.clear();
-    }
   }
 
   // Build formatted line
