@@ -725,22 +725,28 @@ CPCScancode InputMapper::CPCscancodeFromKeysym(SDL_Keycode key,
                                                SDL_Keymod mod) {
   PCKey const sdl_key = pckey_from_keysym(key, mod);
 
-  auto cpc_key = CPCkeysFromSDLkeysym.find(sdl_key);
-  // Ctrl+key fallback: if no explicit Ctrl+key mapping, look up the base key
-  // and add MOD_CPC_CTRL to the scancode.  applyKeypressDirect will then keep
-  // the CPC Control key pressed in the matrix (without MOD_CPC_CTRL it would
-  // explicitly release Control, defeating the combination).
-  bool ctrl_fallback = false;
-  if (cpc_key == CPCkeysFromSDLkeysym.end() && (sdl_key & MOD_PC_CTRL)) {
-    cpc_key = CPCkeysFromSDLkeysym.find(sdl_key & ~MOD_PC_CTRL);
-    ctrl_fallback = true;
+  // A combination with no binding of its own is the key bound without Ctrl,
+  // without Shift, or without both. The modifiers left out go into the
+  // scancode, so the CPC sees them held with the key: a CPC takes CONTROL and
+  // SHIFT with any key (CONTROL + SHIFT + ESC resets it).
+  static constexpr std::pair<PCKey, CPCScancode> kLeftOut[] = {
+      {0, 0},
+      {MOD_PC_CTRL, MOD_CPC_CTRL},
+      {MOD_PC_SHIFT, MOD_CPC_SHIFT},
+      {MOD_PC_CTRL | MOD_PC_SHIFT, MOD_CPC_CTRL | MOD_CPC_SHIFT},
+  };
+  for (const auto& [host_mods, cpc_mods] : kLeftOut) {
+    if ((sdl_key & host_mods) != host_mods) continue;
+    auto const cpc_key = CPCkeysFromSDLkeysym.find(sdl_key & ~host_mods);
+    if (cpc_key == CPCkeysFromSDLkeysym.end()) continue;
+    if (cpc_key->second & MOD_EMU_KEY) {
+      // Shift+F10 is not F10: a command answers to the keys it is bound to.
+      if ((cpc_mods & MOD_CPC_SHIFT) != 0) return kNoScancode;
+      return cpc_key->second;
+    }
+    return cpc_kbd[CPC->keyboard][cpc_key->second] | cpc_mods;
   }
-  if (cpc_key == CPCkeysFromSDLkeysym.end()) return kNoScancode;
-
-  if (cpc_key->second & MOD_EMU_KEY) return cpc_key->second;
-  CPCScancode sc = cpc_kbd[CPC->keyboard][cpc_key->second];
-  if (ctrl_fallback) sc |= MOD_CPC_CTRL;
-  return sc;
+  return kNoScancode;
 }
 
 CapriceKey InputMapper::CPCkeyFromKeysym(SDL_Keycode key, SDL_Keymod mod) {
