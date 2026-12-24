@@ -533,6 +533,9 @@ curl http://localhost:8080/sd/m4/dir.txt  # Directory listing (M4 format)
 | `POST /reset` | Reset CPC (deferred to main thread) |
 | `POST /pause` | Toggle pause (deferred to main thread) |
 
+Uploads go up to 64 MB (413 above that) and replace the target only when the
+whole body arrived and was written.
+
 ### IPC Commands
 
 ```bash

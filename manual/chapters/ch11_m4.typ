@@ -51,6 +51,9 @@ Board's `config.cgi` interface, so existing M4 tooling works unchanged:
   [`POST /reset` / `POST /pause`], [Reset or pause the CPC (deferred to the main thread)],
 )
 
+An upload can be up to 64 MB. One that is larger, or that is cut off on the way,
+is refused with an error and leaves any file of that name as it was.
+
 == Controlling it over IPC
 
 #idx("m4 http")The HTTP server and its port mappings are managed through IPC
