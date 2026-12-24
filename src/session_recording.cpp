@@ -6,6 +6,9 @@
 #include <memory>
 #include <string>
 
+#include "koncepcja.h"
+#include "slotshandler.h"
+
 SessionRecorder g_session;
 
 // RAII wrapper for FILE*
@@ -253,4 +256,48 @@ bool SessionRecorder::stop_playback() {
   play_pos_ = 0;
   state_ = SessionState::IDLE;
   return true;
+}
+
+SessionStart session_start_recording(const std::string& path) {
+  SessionStart result = SessionStart::NotIdle;
+  cpc_with_machine_held([&] {
+    result = SessionStart::SessionFailed;
+    if (g_session.state() != SessionState::IDLE) return 0;
+    std::string const snap_path = path + ".sna";
+    if (snapshot_save(snap_path) != 0) {
+      result = SessionStart::SnapshotFailed;
+    } else if (g_session.start_recording(path, snap_path)) {
+      result = SessionStart::Ok;
+    }
+    return 0;
+  });
+  return result;
+}
+
+SessionStart session_start_playback(const std::string& path) {
+  SessionStart result = SessionStart::NotIdle;
+  cpc_with_machine_held([&] {
+    result = SessionStart::SessionFailed;
+    std::string snap_path;
+    if (!g_session.start_playback(path, snap_path)) return 0;
+    if (snapshot_load(snap_path) != 0) {
+      g_session.stop_playback();
+      result = SessionStart::SnapshotFailed;
+    } else {
+      result = SessionStart::Ok;
+    }
+    return 0;
+  });
+  return result;
+}
+
+bool session_stop() {
+  return cpc_with_machine_held([] {
+           if (g_session.state() == SessionState::RECORDING) {
+             g_session.stop_recording();
+           } else {
+             g_session.stop_playback();
+           }
+           return 0;
+         }) == 0;
 }

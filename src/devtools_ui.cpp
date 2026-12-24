@@ -3356,14 +3356,19 @@ void DevToolsUI::render_session_recording() {
   if (state == SessionState::IDLE) {
     if (ImGui::Button("Record")) {
       if (sr_path_[0] != '\0') {
-        std::string const snap_path = std::string(sr_path_) + ".sna";
-        if (snapshot_save(snap_path) == 0) {
-          if (g_session.start_recording(sr_path_, snap_path))
+        switch (session_start_recording(sr_path_)) {
+          case SessionStart::Ok:
             sr_status_ = "Recording started";
-          else
+            break;
+          case SessionStart::NotIdle:
+            sr_status_ = "Error: the machine did not stop; not recording";
+            break;
+          case SessionStart::SnapshotFailed:
+            sr_status_ = "Error: failed to save snapshot";
+            break;
+          case SessionStart::SessionFailed:
             sr_status_ = "Error: failed to start recording";
-        } else {
-          sr_status_ = "Error: failed to save snapshot";
+            break;
         }
       } else {
         sr_status_ = "Error: no path specified";
@@ -3372,15 +3377,19 @@ void DevToolsUI::render_session_recording() {
     ImGui::SameLine();
     if (ImGui::Button("Play")) {
       if (sr_path_[0] != '\0') {
-        // clang-tidy FP — variable is mutated
-        // (out-param/compound-assign/loop/reference)
-        // NOLINTNEXTLINE(misc-const-correctness)
-        std::string snap_path;
-        if (g_session.start_playback(sr_path_, snap_path)) {
-          snapshot_load(snap_path);
-          sr_status_ = "Playback started";
-        } else {
-          sr_status_ = "Error: failed to start playback";
+        switch (session_start_playback(sr_path_)) {
+          case SessionStart::Ok:
+            sr_status_ = "Playback started";
+            break;
+          case SessionStart::NotIdle:
+            sr_status_ = "Error: the machine did not stop; not playing";
+            break;
+          case SessionStart::SnapshotFailed:
+            sr_status_ = "Error: failed to load the recording's snapshot";
+            break;
+          case SessionStart::SessionFailed:
+            sr_status_ = "Error: failed to start playback";
+            break;
         }
       } else {
         sr_status_ = "Error: no path specified";
@@ -3388,11 +3397,11 @@ void DevToolsUI::render_session_recording() {
     }
   } else {
     if (ImGui::Button("Stop")) {
-      if (state == SessionState::RECORDING) {
-        g_session.stop_recording();
+      if (!session_stop()) {
+        sr_status_ = "Error: the machine did not stop; try again";
+      } else if (state == SessionState::RECORDING) {
         sr_status_ = "Recording stopped";
       } else {
-        g_session.stop_playback();
         sr_status_ = "Playback stopped";
       }
     }

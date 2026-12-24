@@ -333,8 +333,7 @@ void process_pending_dialog() {
       CPC.current_dsk_path = dir;
       break;
     case FileDialogAction::LoadSnapshot:
-      CPC.snapshot.file = path;
-      if (file_load(CPC.snapshot) == 0) {
+      if (snapshot_insert(path) == 0) {
         imgui_toast_success("Snapshot loaded: " + fname);
         mru_push(CPC.mru_snaps, path);
       } else {
@@ -343,7 +342,7 @@ void process_pending_dialog() {
       CPC.current_snap_path = dir;
       break;
     case FileDialogAction::SaveSnapshot:
-      if (snapshot_save(path) == 0)
+      if (snapshot_save_alone(path) == 0)
         imgui_toast_success("Snapshot saved: " + fname);
       else
         imgui_toast_error("Failed to save snapshot: " + fname);
@@ -1814,9 +1813,8 @@ void imgui_render_menubar() {
         }
       });
       render_mru_section("Snapshots", CPC.mru_snaps, [](const std::string& p) {
-        CPC.snapshot.file = p;
         auto f = std::filesystem::path(p).filename().string();
-        if (file_load(CPC.snapshot) == 0) {
+        if (snapshot_insert(p) == 0) {
           imgui_toast_success("Snapshot: " + f);
           mru_push(CPC.mru_snaps, p);
         } else {
@@ -3462,7 +3460,7 @@ void save_state_slot(int i) {
   std::error_code ec;
   std::filesystem::create_directories(std::filesystem::path(path).parent_path(),
                                       ec);
-  int const rc = snapshot_save(path);
+  int const rc = snapshot_save_alone(path);
   if (rc == 0) {
     video_request_window_screenshot(state_slot_png(i));
     // Capture a small raw-RGBA thumbnail for the pause-screen grid, then drop
@@ -3478,9 +3476,9 @@ void save_state_slot(int i) {
 
 namespace {
 void load_state_slot(int i) {
-  // snapshot_load pauses internally; we are already paused here.
-  snapshot_load(state_slot_path(i));
-  set_osd_message("Loaded state " + std::to_string(i));
+  int const rc = snapshot_load_alone(state_slot_path(i));
+  set_osd_message((rc == 0 ? "Loaded state " : "Could not load state ") +
+                  std::to_string(i));
 }
 }  // namespace
 

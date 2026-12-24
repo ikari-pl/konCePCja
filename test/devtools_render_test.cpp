@@ -39,10 +39,13 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "koncepcja.h"
+#include "session_recording.h"
 #include "slotshandler.h"
+#include "stuck_z80_thread.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "symfile.h"
+#include "test_bridge_rom.h"
 #include "z80_view.h"
 
 extern t_z80regs z80;
@@ -926,6 +929,15 @@ bool hover_item(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
   return false;
 }
 
+// Clicks where the mouse is.
+void click(HeadlessImGui& gui, DevToolsUI& dt) {
+  for (bool const down : {true, false}) {
+    ImGui::GetIO().AddMouseButtonEvent(0, down);
+    gui.frame([&dt] { dt.render(); });
+  }
+  gui.frame([&dt] { dt.render(); });
+}
+
 // Double-clicks along the first row of the Memory Hex view until a byte
 // opens for editing. False when none did.
 bool open_memhex_cell(HeadlessImGui& gui, DevToolsUI& dt) {
@@ -1011,6 +1023,35 @@ TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {
   EXPECT_EQ(0x3E, z80_read_mem(0x8000)) << "the program was never written";
   EXPECT_EQ(0x42, z80_read_mem(0x8001));
   g_asm_source.set("");
+}
+
+// Record beside a frame that does not end: refused, not a torn snapshot.
+TEST_F(DevToolsRenderTest, SessionRecordNeedsTheMachineHeld) {
+  std::filesystem::path const ksr =
+      std::filesystem::temp_directory_path() / "koncepcja_dt_session.ksr";
+  std::string const sna = ksr.string() + ".sna";
+  std::filesystem::remove(sna);
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  dt_.toggle_window("session_recording");
+  ASSERT_TRUE(hover_item(gui_, dt_, "Session Recording", "##srpath"));
+  click(gui_, dt_);
+  ImGui::GetIO().AddInputCharactersUTF8(ksr.string().c_str());
+  gui_.settled_frames([this] { dt_.render(); });
+  ASSERT_TRUE(hover_item(gui_, dt_, "Session Recording", "Record"));
+  {
+    koncpc_test::StuckZ80Thread const stuck(30);
+    click(gui_, dt_);
+  }
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+  EXPECT_FALSE(std::filesystem::exists(sna));
+
+  click(gui_, dt_);
+  EXPECT_EQ(SessionState::RECORDING, g_session.state());
+  EXPECT_TRUE(std::filesystem::exists(sna));
+  EXPECT_TRUE(session_stop());
+  std::filesystem::remove(sna);
+  std::filesystem::remove(ksr);
 }
 
 // -----------------------------------------------

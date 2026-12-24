@@ -1520,6 +1520,17 @@ int cpc_cartridge_swap(const std::string& path) {
   return 0;
 }
 
+int cpc_with_machine_held(const std::function<int()>& work) {
+  CpcPauseLease lease;
+  if (!lease.idle()) {
+    lease.restore_run_state();
+    return ERR_Z80_NOT_IDLE;
+  }
+  int const rc = work();
+  lease.restore_run_state();
+  return rc;
+}
+
 int cpc_cartridge_insert(const std::string& path) {
   CpcPauseLease lease;
   if (!lease.idle()) {
@@ -4755,13 +4766,13 @@ void dumpSnapshot() {
     return;
   }
   LOG_INFO("Dumping machine snapshot to " + path);
-  if (snapshot_save(path)) {
+  if (snapshot_save_alone(path)) {
     LOG_ERROR("Could not write machine snapshot to " + path);
     set_osd_message("Snapshot save failed");
   } else {
     set_osd_message("Snapshotted " + path.substr(path.find_last_of('/') + 1));
+    lastSavedSnapshot = path;
   }
-  lastSavedSnapshot = path;
 }
 }  // namespace
 
@@ -4769,7 +4780,7 @@ namespace {
 void loadSnapshot() {
   if (lastSavedSnapshot.empty()) return;
   LOG_INFO("Loading snapshot from " + lastSavedSnapshot);
-  if (snapshot_load(lastSavedSnapshot)) {
+  if (snapshot_load_alone(lastSavedSnapshot)) {
     LOG_ERROR("Could not load machine snapshot from " + lastSavedSnapshot);
     std::string dirname, filename;
     stringutils::splitPath(lastSavedSnapshot, dirname, filename);
@@ -6571,8 +6582,7 @@ int koncpc_main(int argc, char** argv) {
                               "Failed to load tape: " + drop_fname);
             }
           } else if (ext == ".sna") {
-            CPC.snapshot.file = drop_path;
-            if (file_load(CPC.snapshot) == 0) {
+            if (snapshot_insert(drop_path) == 0) {
               ui_host().toast(UiToastLevel::Success,
                               "Snapshot loaded: " + drop_fname);
               koncpc_mru_push(CPC.mru_snaps, drop_path);
