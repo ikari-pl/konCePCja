@@ -94,6 +94,20 @@ function passBody(reason) {
 ${how}. Thank you!`;
 }
 
+// Posts the "DCO" status, unless the commit already carries the same one:
+// every status is an event other integrations react to.
+async function setStatus({ github, context, core }, sha, state, description) {
+  const { data } = await github.rest.repos.getCombinedStatusForRef(
+    { ...context.repo, ref: sha, per_page: 100 });
+  const now = data.statuses.find((s) => s.context === 'DCO');
+  if (now && now.state === state && now.description === description) {
+    core.info('The DCO status is already up to date');
+    return;
+  }
+  await github.rest.repos.createCommitStatus(
+    { ...context.repo, sha, context: 'DCO', state, description });
+}
+
 async function run({ github, context, core }) {
   const pr = context.payload.pull_request ||
     (await github.rest.pulls.get({ ...context.repo, pull_number: context.payload.issue.number })).data;
@@ -104,8 +118,8 @@ async function run({ github, context, core }) {
   const d = decide({ owner: context.repo.owner, commits, comments });
   core.info(`DCO: ${d.reason}; ${d.unsigned.length} contributor(s) without a sign-off`);
   if (d.reason === 'owner') {
-    await github.rest.repos.createCommitStatus({ ...context.repo, sha: pr.head.sha,
-      context: 'DCO', state: 'success', description: "All commits are the repository owner's" });
+    await setStatus({ github, context, core }, pr.head.sha, 'success',
+      "All commits are the repository owner's");
     return;
   }
   const mine = comments.find((c) => c.body && c.body.startsWith(MARKER));
@@ -119,12 +133,9 @@ async function run({ github, context, core }) {
   // The result is a commit status on the PR head, not this job's outcome: a
   // run started by a comment is not attached to the PR's commit, so only a
   // status lets the consent comment turn the PR green. Require "DCO".
-  await github.rest.repos.createCommitStatus({
-    ...context.repo, sha: pr.head.sha, context: 'DCO',
-    state: d.ok ? 'success' : 'failure',
-    description: d.ok ? (d.reason === 'consent' ? 'Consent comment on file' : 'Every contributor signed off')
-                      : `Sign-off missing from ${d.unsigned.length} contributor(s)`,
-  });
+  await setStatus({ github, context, core }, pr.head.sha, d.ok ? 'success' : 'failure',
+    d.ok ? (d.reason === 'consent' ? 'Consent comment on file' : 'Every contributor signed off')
+         : `Sign-off missing from ${d.unsigned.length} contributor(s)`);
 }
 
 module.exports = { run, decide, failBody, passBody, CONSENT };
