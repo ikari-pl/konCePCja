@@ -26,23 +26,16 @@
 
 #include "telnet_console.h"
 
-#include <algorithm>
-#include <cstring>
+#include <cstdint>
+#include <mutex>
 #include <string>
+#include <string_view>
 
 #include "autotype.h"
+#include "http_guard.h"
 #include "log.h"
+#include "net_socket.h"
 #include "z80_view.h"
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <netinet/in.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
 
 TelnetConsole g_telnet;
 
@@ -188,166 +181,42 @@ void TelnetConsole::stop() {
 
 // ── Server thread ──────────────────────────────────────
 
-#ifdef _WIN32
+namespace {
+// How long one pass of the server loop waits for the client, or for one to
+// connect: also how often buffered output is flushed.
+constexpr int kPollMs = 50;
+constexpr int kListenBacklog = 4;
+constexpr std::string_view kBanner = "konCePCja CPC Telnet Console\r\n---\r\n";
+}  // namespace
 
-void TelnetConsole::run() {
-  WSADATA wsa;
-  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
-
-  SOCKET server_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (server_fd == INVALID_SOCKET) {
-    WSACleanup();
-    return;
-  }
-
-  // SO_EXCLUSIVEADDRUSE, not SO_REUSEADDR, for the reason given in
-  // koncepcja_ipc_server.cpp: on Windows SO_REUSEADDR lets a second process
-  // bind a port that is already being listened on, so the scan below never
-  // moved on and two emulators shared one telnet port (beads-3o1.1: the
-  // KCPC e2e test saw both report 6544).
-  int opt = 1;
-  setsockopt(server_fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-             reinterpret_cast<const char*>(&opt), sizeof(opt));
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-  int bound_port = 0;
-  for (int p = base_port_; p < base_port_ + 10; p++) {
-    addr.sin_port = htons(static_cast<uint16_t>(p));
-    if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
-        SOCKET_ERROR) {
-      bound_port = p;
-      break;
+std::string TelnetConsole::take_output() {
+  std::string out;
+  std::scoped_lock const lock(output_mutex);
+  int tail = output_tail.load(std::memory_order_relaxed);
+  int const head = output_head.load(std::memory_order_acquire);
+  while (tail != head) {
+    uint8_t const ch = output_buf[tail];
+    tail = (tail + 1) % OUTPUT_BUF_SIZE;
+    // Convert CPC carriage return to telnet CR+LF
+    if (ch == 0x0d) {
+      out += "\r\n";
+    } else if (ch == 0x0a || ch == 0x07 || (ch >= 0x20 && ch < 0x7f)) {
+      out += static_cast<char>(ch);
     }
+    // Other control chars: skip
   }
-  if (bound_port == 0) {
-    LOG_ERROR("Telnet: could not bind to any port in range "
-              << base_port_ << "-" << (base_port_ + 9));
-    closesocket(server_fd);
-    WSACleanup();
-    return;
-  }
-
-  if (listen(server_fd, 1) == SOCKET_ERROR) {
-    closesocket(server_fd);
-    WSACleanup();
-    return;
-  }
-
-  actual_port.store(bound_port);
-  LOG_INFO("Telnet console: listening on port " << bound_port);
-
-  SOCKET client_fd = INVALID_SOCKET;
-
-  while (running.load()) {
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    FD_SET(server_fd, &readfds);
-    if (client_fd != INVALID_SOCKET) FD_SET(client_fd, &readfds);
-    timeval tv{0, 50000};  // 50ms — 20Hz polling
-
-    int ready = select(0, &readfds, nullptr, nullptr, &tv);
-
-    // Accept new connection (replaces existing)
-    if (ready > 0 && FD_ISSET(server_fd, &readfds)) {
-      sockaddr_in peer{};
-      int plen = sizeof(peer);
-      SOCKET new_fd =
-          accept(server_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
-      if (new_fd != INVALID_SOCKET) {
-        if (client_fd != INVALID_SOCKET) closesocket(client_fd);
-        client_fd = new_fd;
-        client_connected.store(true);
-        const char* banner = "konCePCja CPC Telnet Console\r\n---\r\n";
-        ::send(client_fd, banner, static_cast<int>(strlen(banner)), 0);
-      }
-    }
-
-    // Read input from client
-    if (client_fd != INVALID_SOCKET && ready > 0 &&
-        FD_ISSET(client_fd, &readfds)) {
-      char buf[256];
-      int n = recv(client_fd, buf, sizeof(buf), 0);
-      if (n <= 0) {
-        closesocket(client_fd);
-        client_fd = INVALID_SOCKET;
-        client_connected.store(false);
-      } else {
-        std::lock_guard<std::mutex> lock(input_mutex);
-        static constexpr size_t MAX_PENDING_INPUT = 4096;
-        size_t space = (pending_input.size() < MAX_PENDING_INPUT)
-                           ? MAX_PENDING_INPUT - pending_input.size()
-                           : 0;
-        if (space > 0)
-          pending_input.append(buf, std::min(static_cast<size_t>(n), space));
-      }
-    }
-
-    // Flush output ring buffer to client. The ring drain takes output_mutex
-    // (shared with clear_output()); the send stays outside it so a slow
-    // client cannot block a reset.
-    if (client_fd != INVALID_SOCKET) {
-      uint8_t flush_buf[OUTPUT_BUF_SIZE];
-      int count = 0;
-      {
-        std::scoped_lock const lock(output_mutex);
-        int tail = output_tail.load(std::memory_order_relaxed);
-        int const head = output_head.load(std::memory_order_acquire);
-        while (tail != head && count < OUTPUT_BUF_SIZE - 1) {
-          uint8_t ch = output_buf[tail];
-          tail = (tail + 1) % OUTPUT_BUF_SIZE;
-          // Convert CPC carriage return to telnet CR+LF
-          if (ch == 0x0d) {
-            flush_buf[count++] = '\r';
-            if (count < OUTPUT_BUF_SIZE - 1) flush_buf[count++] = '\n';
-          } else if (ch == 0x0a) {
-            flush_buf[count++] = '\n';
-          } else if (ch >= 0x20 && ch < 0x7f) {
-            flush_buf[count++] = ch;
-          } else if (ch == 0x07) {
-            flush_buf[count++] = '\a';  // bell
-          }
-          // Other control chars: skip
-        }
-        output_tail.store(tail, std::memory_order_release);
-      }
-      if (count > 0) {
-        int sent = ::send(client_fd, reinterpret_cast<const char*>(flush_buf),
-                          count, 0);
-        if (sent < 0) {
-          closesocket(client_fd);
-          client_fd = INVALID_SOCKET;
-          client_connected.store(false);
-        }
-      }
-    }
-  }
-
-  if (client_fd != INVALID_SOCKET) closesocket(client_fd);
-  closesocket(server_fd);
-  WSACleanup();
+  output_tail.store(tail, std::memory_order_release);
+  return out;
 }
 
-#else  // POSIX
-
 void TelnetConsole::run() {
-  int const server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (server_fd < 0) return;
+  if (!net::startup()) return;
 
-  int opt = 1;
-  setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
+  net::Socket listener = net::kInvalidSocket;
   int bound_port = 0;
   for (int p = base_port_; p < base_port_ + 10; p++) {
-    addr.sin_port = htons(static_cast<uint16_t>(p));
-    if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
-        0) {
+    listener = net::listen_loopback(p, kListenBacklog);
+    if (listener != net::kInvalidSocket) {
       bound_port = p;
       break;
     }
@@ -355,109 +224,80 @@ void TelnetConsole::run() {
   if (bound_port == 0) {
     LOG_ERROR("Telnet: could not bind to any port in range "
               << base_port_ << "-" << (base_port_ + 9));
-    ::close(server_fd);
-    return;
-  }
-
-  if (listen(server_fd, 1) < 0) {
-    ::close(server_fd);
+    net::cleanup();
     return;
   }
 
   actual_port.store(bound_port);
   LOG_INFO("Telnet console: listening on port " << bound_port);
 
-  int client_fd = -1;
+  net::Socket client = net::kInvalidSocket;
+  std::string unsent;       // taken from the ring, not yet on the socket
+  bool first_read = false;  // nothing has been read from this client yet
+  auto const drop_client = [&] {
+    net::close_socket(client);
+    client = net::kInvalidSocket;
+    client_connected.store(false);
+  };
 
   while (running.load()) {
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    FD_SET(server_fd, &readfds);
-    int maxfd = server_fd;
-    if (client_fd >= 0) {
-      FD_SET(client_fd, &readfds);
-      maxfd = std::max(client_fd, maxfd);
-    }
-    timeval tv{0, 50000};  // 50ms
-
-    int const ready = select(maxfd + 1, &readfds, nullptr, nullptr, &tv);
+    bool const have_client = client != net::kInvalidSocket;
 
     // Accept new connection (replaces existing)
-    if (ready > 0 && FD_ISSET(server_fd, &readfds)) {
-      sockaddr_in peer{};
-      socklen_t plen = sizeof(peer);
-      int const new_fd =
-          accept(server_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
-      if (new_fd >= 0) {
-        if (client_fd >= 0) ::close(client_fd);
-        client_fd = new_fd;
+    if (net::wait_readable(listener, have_client ? 0 : kPollMs)) {
+      net::Socket const accepted = net::accept_client(listener);
+      if (accepted != net::kInvalidSocket) {
+        net::close_socket(client);
+        client = accepted;
         client_connected.store(true);
-        const char* banner = "konCePCja CPC Telnet Console\r\n---\r\n";
-        (void)::write(client_fd, banner, strlen(banner));
+        unsent = kBanner;
+        first_read = true;
       }
     }
+    if (client == net::kInvalidSocket) continue;
 
-    // Read input from client
-    if (client_fd >= 0 && ready > 0 && FD_ISSET(client_fd, &readfds)) {
-      char buf[256];
-      ssize_t const n = ::read(client_fd, buf, sizeof(buf));
-      if (n <= 0) {
-        ::close(client_fd);
-        client_fd = -1;
-        client_connected.store(false);
-      } else {
+    // Read input from client. One just accepted is not waited for, so that
+    // its banner goes out at once.
+    if (net::wait_readable(client, have_client ? kPollMs : 0)) {
+      std::uint8_t buf[4096];
+      net::IoResult const r = net::recv_some(client, buf, sizeof(buf));
+      if (r.status == net::IoStatus::kOk) {
+        std::string_view const text(reinterpret_cast<const char*>(buf),
+                                    r.bytes);
+        if (first_read &&
+            http_guard::is_request_line(text.substr(0, text.find('\n')))) {
+          drop_client();
+          continue;
+        }
+        first_read = false;
         std::scoped_lock const lock(input_mutex);
         static constexpr size_t MAX_PENDING_INPUT = 4096;
         size_t const space = (pending_input.size() < MAX_PENDING_INPUT)
                                  ? MAX_PENDING_INPUT - pending_input.size()
                                  : 0;
-        if (space > 0)
-          pending_input.append(buf, std::min(static_cast<size_t>(n), space));
+        pending_input.append(text.substr(0, space));
+      } else if (r.status != net::IoStatus::kWouldBlock) {
+        drop_client();
+        continue;
       }
     }
 
-    // Flush output ring buffer to client. The ring drain takes output_mutex
-    // (shared with clear_output()); the write stays outside it so a slow
-    // client cannot block a reset.
-    if (client_fd >= 0) {
-      uint8_t flush_buf[OUTPUT_BUF_SIZE];
-      int count = 0;
-      {
-        std::scoped_lock const lock(output_mutex);
-        int tail = output_tail.load(std::memory_order_relaxed);
-        int const head = output_head.load(std::memory_order_acquire);
-        while (tail != head && count < OUTPUT_BUF_SIZE - 1) {
-          uint8_t const ch = output_buf[tail];
-          tail = (tail + 1) % OUTPUT_BUF_SIZE;
-          // Convert CPC carriage return to telnet CR+LF
-          if (ch == 0x0d) {
-            flush_buf[count++] = '\r';
-            if (count < OUTPUT_BUF_SIZE - 1) flush_buf[count++] = '\n';
-          } else if (ch == 0x0a) {
-            flush_buf[count++] = '\n';
-          } else if (ch >= 0x20 && ch < 0x7f) {
-            flush_buf[count++] = ch;
-          } else if (ch == 0x07) {
-            flush_buf[count++] = '\a';  // bell
-          }
-          // Other control chars: skip
-        }
-        output_tail.store(tail, std::memory_order_release);
-      }
-      if (count > 0) {
-        ssize_t const sent =
-            ::write(client_fd, flush_buf, static_cast<size_t>(count));
-        if (sent < 0) {
-          ::close(client_fd);
-          client_fd = -1;
-          client_connected.store(false);
-        }
+    // Flush output to the client. While it does not read, the text stays in
+    // the ring, which drops what no longer fits.
+    if (unsent.empty()) unsent = take_output();
+    if (!unsent.empty()) {
+      net::IoResult const r = net::send_some(
+          client, reinterpret_cast<const std::uint8_t*>(unsent.data()),
+          unsent.size());
+      if (r.status == net::IoStatus::kOk) {
+        unsent.erase(0, r.bytes);
+      } else if (r.status != net::IoStatus::kWouldBlock) {
+        drop_client();
       }
     }
   }
 
-  if (client_fd >= 0) ::close(client_fd);
-  ::close(server_fd);
+  drop_client();
+  net::close_socket(listener);
+  net::cleanup();
 }
-
-#endif  // _WIN32
