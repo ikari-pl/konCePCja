@@ -173,7 +173,8 @@ inline std::string config_relocate_out_of_bundle(
 // bundle config to `profile_dir`, beside the profile config that is read
 // now. An empty `user_dir` or `profile_dir` drops its entries. Never list a
 // folder the bundle ships (tools/runtime_files.txt: resources/, rom/);
-// ConfigLocation.MigrationNeverTouchesShippedFiles holds that.
+// ConfigLocation.MigrationNeverTouchesShippedFiles holds that. Paths come
+// back with '/' separators on every host (generic_string()).
 inline std::vector<std::pair<std::string, std::string>> bundle_user_file_moves(
     const std::string& bundle_resources_dir, const std::string& user_dir,
     const std::string& profile_dir) {
@@ -184,17 +185,17 @@ inline std::vector<std::pair<std::string, std::string>> bundle_user_file_moves(
   if (!resources.has_filename()) resources = resources.parent_path();
   if (!user_dir.empty()) {
     for (const char* leaf : {"snap", "screenshots", "disk", "tape", "cart"}) {
-      moves.emplace_back((resources / leaf).string(),
-                         (fs::path(user_dir) / leaf).string());
+      moves.emplace_back((resources / leaf).generic_string(),
+                         (fs::path(user_dir) / leaf).generic_string());
     }
     moves.emplace_back(
-        (resources.parent_path() / "MacOS" / "printer.dat").string(),
-        (fs::path(user_dir) / "printer.dat").string());
+        (resources.parent_path() / "MacOS" / "printer.dat").generic_string(),
+        (fs::path(user_dir) / "printer.dat").generic_string());
   }
   if (!profile_dir.empty()) {
     for (const char* leaf : {"imgui.ini", "layouts"}) {
-      moves.emplace_back((resources / leaf).string(),
-                         (fs::path(profile_dir) / leaf).string());
+      moves.emplace_back((resources / leaf).generic_string(),
+                         (fs::path(profile_dir) / leaf).generic_string());
     }
   }
   return moves;

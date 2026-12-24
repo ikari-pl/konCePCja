@@ -4821,7 +4821,9 @@ void finish_recordings() {
 // doCleanUp() makes the matching curl_global_cleanup() once the checker is
 // stopped and the Z80 thread joined (or is the thread cleaning up). Not at
 // exit(): quitNow() ends in _exit(), which runs no atexit handler.
+#ifdef HAS_LIBCURL
 bool g_fetch_library_ready = false;
+#endif
 
 void init_fetch_library() {
 #ifdef HAS_LIBCURL
