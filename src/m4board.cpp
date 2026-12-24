@@ -1755,6 +1755,28 @@ void sock_set_nonblocking(M4Board::socket_t s) {
 }
 }  // namespace
 
+// A send() to a peer that went away must fail with EPIPE, not kill the
+// emulator with SIGPIPE: a flag per send, or an option per socket on macOS.
+// False when macOS refuses the option (the peer already reset the connection);
+// such a socket must not be used.
+#if defined(_WIN32) || defined(__APPLE__)
+static constexpr int kSendFlags = 0;
+#else
+static constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+
+namespace {
+bool sock_no_sigpipe(M4Board::socket_t s) {
+#ifdef __APPLE__
+  int one = 1;
+  return setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
+#else
+  (void)s;
+  return true;
+#endif
+}
+}  // namespace
+
 namespace {
 void m4_close_all_sockets() {
   // socket_t is int on POSIX but UINT_PTR-wide on Windows — never int&.
@@ -1800,7 +1822,11 @@ void cmd_netsocket() {
   }
 
   // Create a TCP socket (CPC software always wants AF_INET + SOCK_STREAM)
-  M4Board::socket_t const s = socket(AF_INET, SOCK_STREAM, 0);
+  M4Board::socket_t s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s != M4Board::INVALID_SOCK && !sock_no_sigpipe(s)) {
+    sock_close(s);
+    s = M4Board::INVALID_SOCK;
+  }
   if (s == M4Board::INVALID_SOCK) {
     g_m4board.response[0] = M4_OK;
     g_m4board.response[1] = 0;
@@ -1963,7 +1989,7 @@ void cmd_netsend() {
     int const sent =
         send(g_m4board.sockets[slot],
              reinterpret_cast<const char*>(g_m4board.cmd_buf.data() + 6),
-             static_cast<int>(to_send), 0);
+             static_cast<int>(to_send), kSendFlags);
     g_m4board.response[3] = (sent > 0) ? 0 : 0xFF;
   } else {
     g_m4board.response[3] = 0;
@@ -2261,9 +2287,13 @@ void cmd_netaccept() {
 #else
   socklen_t plen = sizeof(peer);
 #endif
-  M4Board::socket_t const client =
+  M4Board::socket_t client =
       accept(g_m4board.sockets[slot], reinterpret_cast<struct sockaddr*>(&peer),
              &plen);
+  if (client != M4Board::INVALID_SOCK && !sock_no_sigpipe(client)) {
+    sock_close(client);  // already gone: keep waiting for another
+    client = M4Board::INVALID_SOCK;
+  }
 
   if (client == M4Board::INVALID_SOCK) {
     // No client waiting — return "accept in progress"

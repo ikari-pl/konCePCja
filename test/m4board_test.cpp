@@ -3,10 +3,15 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include "net_socket.h"
 
 // Build a command buffer and execute it.
 // Format: [size_prefix, cmd_lo, cmd_hi, data...]
@@ -1162,6 +1167,40 @@ TEST_F(M4BoardTest, ConfigStaysInsideItsBuffer) {
     EXPECT_EQ(g_m4board.response[0], 0xFF) << offset;
   }
   EXPECT_TRUE(g_m4board.dir_entries.empty());
+}
+
+// The peer hangs up; what the CPC sends after that is an error it can see.
+TEST_F(M4BoardTest, NetSendToAClosedPeerIsAnError) {
+  ASSERT_TRUE(net::startup());
+  net::Socket listener = net::kInvalidSocket;
+  int port = 42600;
+  for (; port < 42700 && listener == net::kInvalidSocket; port++)
+    listener = net::listen_loopback(port, 1);
+  ASSERT_NE(listener, net::kInvalidSocket);
+  port--;
+
+  send_command(C_NETSOCKET, {0, 0, 6});
+  uint8_t const slot = g_m4board.response[3];
+  ASSERT_NE(slot, 0xFF);
+  send_command(C_NETCONNECT,
+               {slot, 127, 0, 0, 1, static_cast<uint8_t>(port >> 8),
+                static_cast<uint8_t>(port & 0xFF)});
+  ASSERT_EQ(g_m4board.response[3], 0);
+  ASSERT_TRUE(net::wait_readable(listener, 5000));
+  net::Socket const peer = net::accept_client(listener);
+  ASSERT_NE(peer, net::kInvalidSocket);
+  net::close_socket(peer);
+
+  uint8_t status = 0;
+  for (int i = 0; i < 100 && status == 0; i++) {
+    send_command(C_NETSEND, {slot, 1, 0, 'x'});
+    status = g_m4board.response[3];
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_EQ(status, 0xFF);
+  send_command(C_NETCLOSE, {slot});
+  net::close_socket(listener);
+  net::cleanup();
 }
 
 TEST_F(M4BoardTest, CopyFileMissingSource) {
