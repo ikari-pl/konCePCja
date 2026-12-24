@@ -30,6 +30,7 @@ the sub-cycle board live in `hw/`.
 | `update_config_test.cpp` | The `[updates]` config section (`CPC.updates`): consent, skipped version, 64-bit `last_check`, launch count; load, save, reload and defaults. |
 | `update_ui_render_test.cpp` | The update UI (`update_ui.h` and its ImGui drawing in `imgui_ui.cpp`): the notice's words, with and without a notes link and for the `.deb`; that the notice, consent prompt and Settings group draw (vertex counts, `headless_imgui.h`) only when the injected `UpdaterView` calls for them; the narrow-topbar fallback; the topbar's view cache refreshing only when the generation moves; the palette entry's disabled rule. `command_palette.cpp` covers the palette's disabled entries. |
 | `utf8_paths_test.cpp` | Narrow paths are UTF-8 for `fopen()` and `std::filesystem` (on Windows through the application manifest), and a name that is not UTF-8 is an error, not an exception. |
+| `stored_zip.h` | `stored_zip(name, payload)`: a one-entry .zip built in memory, for entry names no fixture has. |
 | `version_source_test.cpp`, `licence_files_test.cpp` | Guard tests on repository files (version manifest, licence text), not on emulation. |
 
 ## Subdirectories
