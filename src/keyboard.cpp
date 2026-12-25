@@ -1000,6 +1000,12 @@ void applyKeypressDirect(CPCScancode cpc_key,
   applyKeyLines(cpc_key, keyboard_matrix, pressed, modifiers);
 }
 
+CPCScancode autotype_held_modifiers(CPCScancode held, CPCScancode key,
+                                    bool pressed) {
+  CPCScancode const own = modifier_of(key);
+  return pressed ? held | own : held & ~own;
+}
+
 void applyKeypress(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
                    bool pressed, bool release_modifiers) {
   if (static_cast<byte>(cpc_key) == kNoScancode) return;

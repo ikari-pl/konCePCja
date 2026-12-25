@@ -175,6 +175,31 @@ inline int format_memory_line(char* buf, size_t buf_size,
 #include <utility>
 #include <vector>
 
+// Keeps the last `max` bytes of `log`, dropping whole 16-byte rows so that a
+// hex view of it does not shift sideways as it grows.
+inline void keep_newest(std::vector<std::uint8_t>& log, size_t max) {
+  if (log.size() <= max) return;
+  size_t const rows = (log.size() - max + 15) / 16;
+  log.erase(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(rows * 16));
+}
+
+// The folder `path` is in, ending in its separator, so that the root of a
+// drive stays a folder ("/", "C:\\"). Empty for a bare file name.
+inline std::string folder_of(const std::string& path) {
+  size_t const pos = path.find_last_of("/\\");
+  return pos == std::string::npos ? std::string() : path.substr(0, pos + 1);
+}
+
+// `folder` as a file dialog wants it: without the separator at the end SDL
+// takes the last part of it for a file name.
+inline std::string dialog_folder(const std::string& folder) {
+  if (folder.empty() || folder.back() == '/' || folder.back() == '\\') {
+    return folder;
+  }
+  bool const backslashes = folder.find('\\') != std::string::npos;
+  return folder + (backslashes ? '\\' : '/');
+}
+
 // Push a path to the front of an MRU list, deduplicate, cap at max_size.
 inline void mru_list_push(std::vector<std::string>& list,
                           const std::string& path, int max_size = 10) {

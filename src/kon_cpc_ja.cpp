@@ -122,6 +122,7 @@ KoncepcjaIpcServer* g_ipc = new KoncepcjaIpcServer();
 #include "fileutils.h"
 #include "imgui_ui_testable.h"
 #include "log.h"
+#include "media_open.h"
 #include "portable-file-dialogs.h"
 #include "ram_fill.h"
 #include "savepng.h"
@@ -4825,7 +4826,8 @@ void koncpc_menu_action(int action) {
       }
       // Advancing past the last disk returns to the first — there is no "past
       // the end" to report. The index afterwards is the disk actually loaded.
-      if (disc_insert_next(CPC.driveA) == 0) {
+      if (cpc_with_machine_held([] { return disc_insert_next(CPC.driveA); }) ==
+          0) {
         set_osd_message("Archive disk " +
                         std::to_string(slot_copy(CPC.driveA).zip_index + 1));
       } else {
@@ -5662,6 +5664,10 @@ void autotype_frame() {
     do_tick = true;
   }
   if (!do_tick) return;
+  // SHIFT and CONTROL held by ~+KEY~ go with every key typed until ~-KEY~:
+  // a key pressed on its own would let go of them.
+  static CPCScancode held = 0;
+  if (!g_autotype_queue.is_active()) held = 0;
   g_autotype_queue.tick(
       [](uint16_t cpc_key, bool pressed) {
         // A break only satisfies a WAITBREAK when it fired AFTER the
@@ -5673,7 +5679,9 @@ void autotype_frame() {
         if (pressed) g_waitbreak_latch = false;
         CPCScancode const scancode = CPC.InputMapper->CPCscancodeFromCPCkey(
             static_cast<CPC_KEYS>(cpc_key));
-        applyKeypressDirect(scancode, keyboard_matrix, pressed);
+        held = autotype_held_modifiers(held, scancode, pressed);
+        applyKeypressDirect(pressed ? scancode | held : scancode,
+                            keyboard_matrix, pressed);
       },
       [](uint16_t cmd) -> bool {
         koncpc_menu_action(static_cast<int>(cmd));
@@ -6899,49 +6907,15 @@ int koncpc_main(int argc, char** argv) {
             continue;
           }
 
-          // Route by the list slotshandler actually accepts for drive A
-          // (.dsk/.ipf/.raw + the flux containers .scp/.hfe/.a2r) instead of
-          // a hand-kept copy — a dropped .hfe used to hit the unknown-file
-          // toast because this list had drifted from the loaders.
-          if (extension_in_dotted_list(drive_extensions(DRIVE::DSK_A), ext)) {
-            if (disc_insert(CPC.driveA, drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success, "Drive A: " + drop_fname);
-              koncpc_mru_push(CPC.mru_disks, drop_path);
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Failed to load disk: " + drop_fname);
-            }
-          } else if (ext == ".cdt" || ext == ".voc") {
-            if (tape_deck_insert(CPC.tape, drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success,
-                              "Tape loaded: " + drop_fname);
-              koncpc_mru_push(CPC.mru_tapes, drop_path);
-              tape_scan_blocks();
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Failed to load tape: " + drop_fname);
-            }
-          } else if (ext == ".sna") {
-            if (snapshot_insert(drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success,
-                              "Snapshot loaded: " + drop_fname);
-              koncpc_mru_push(CPC.mru_snaps, drop_path);
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Failed to load snapshot: " + drop_fname);
-            }
-          } else if (ext == ".cpr" || ext == ".xpr") {
-            if (cpc_cartridge_insert(drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success,
-                              "Cartridge loaded: " + drop_fname);
-              koncpc_mru_push(CPC.mru_carts, drop_path);
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Failed to load cartridge: " + drop_fname);
-            }
+          // Routed by the lists the loaders accept, a ZIP by what is in it.
+          if (auto const kind = media_kind_of(drop_path)) {
+            MediaOpenResult const opened = media_open(*kind, drop_path);
+            ui_host().toast(
+                opened.ok ? UiToastLevel::Success : UiToastLevel::Error,
+                opened.message);
           } else if (ext == ".zip") {
             ui_host().toast(UiToastLevel::Error,
-                            "Unsupported ZIP content: " + drop_fname);
+                            "Nothing to load in this ZIP: " + drop_fname);
           } else {
             ui_host().toast(UiToastLevel::Error,
                             "Unknown file type: " + drop_fname);
@@ -7049,12 +7023,6 @@ int koncpc_main(int argc, char** argv) {
             if (scancode == KONCPC_FULLSCRN) {
               // Between two ImGui frames, so no need to defer it.
               koncpc_toggle_fullscreen();
-            } else if (scancode == KONCPC_RESET && !g_headless &&
-                       driveAltered() &&
-                       ui_host().request_reset_confirmation()) {
-              // The menu asks before a reset that would lose disk edits; F5
-              // is how people actually reset, so it asks too. Headless and
-              // IPC keep the unconditional path: there is no one to answer.
             } else {
               koncpc_menu_action(static_cast<int>(scancode));
             }

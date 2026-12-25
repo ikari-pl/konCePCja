@@ -97,17 +97,15 @@ struct ImGuiUIState {
   int mem_filter_value = -1;
 
   // Eject confirmation
+  bool show_shortcuts = false;        // Help > Keyboard Shortcuts asked
   int eject_confirm_drive = -1;       // -1=none, 0=A, 1=B
-  bool confirm_reset = false;         // Reset asked while a disk was dirty
   bool confirm_clear_recent = false;  // Clear Recent asked, awaiting an answer
   bool eject_confirm_tape = false;
 
   // The tape block index moved to g_host_tape (host_state.h): the IPC
   // 'tape seek' reads it too, and that is not UI state.
 
-  // File dialog async state
-  FileDialogAction pending_dialog = FileDialogAction::None;
-  std::string pending_dialog_result;
+  // The ROM slot an open ROM file dialog is for.
   int pending_rom_slot = -1;
 
   // Tape scope: which ring (g_host_tape) the top bar draws.

@@ -859,6 +859,11 @@ WinAPE-compatible auto-type with special key syntax.
 > a literal `;` on the wire — it doesn't trigger the chain-splitter and
 > doesn't affect chaining after the autotype/input type call itself.
 
+> `~+SHIFT~` and `~+CTRL~` hold the key down for every key typed after them,
+> until `~-SHIFT~` or `~-CTRL~`: `~+CTRL~~+SHIFT~~ESC~~-SHIFT~~-CTRL~` is the
+> CPC's own reset. `~ENTER~` is the RETURN key; the keypad's ENTER and full
+> stop are `~KP_ENTER~` and `~KP_DOT~`.
+
 ```bash
 echo 'autotype 10 PRINT "HELLO"~ENTER~RUN~ENTER~' | nc -w 1 localhost 6543
 

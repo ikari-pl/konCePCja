@@ -263,11 +263,6 @@ void ImGuiUiHost::request_file_dialog(FileDialogAction action) {
   koncpc_request_file_dialog(static_cast<int>(action));
 }
 
-bool ImGuiUiHost::request_reset_confirmation() {
-  imgui_request_reset_confirmation();
-  return true;
-}
-
 void ImGuiUiHost::release_video_textures() { imgui_invalidate_slot_thumbs(); }
 
 void ImGuiUiHost::await_background_work() { dbg_step_walk_await_shutdown(); }

@@ -28,6 +28,7 @@
 #include "kcpc/kcpc_proto.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
+#include "media_open.h"
 #include "mfm_encode.h"
 #include "slotshandler.h"
 #include "subcycle/machine.h"
@@ -272,6 +273,15 @@ TEST_F(DiscSaveTest, EveryMediumLoadedWhilePausedArrives) {
   EXPECT_TRUE(tape_attached());
 }
 
+// The block table is the new tape's at once, so the deck must be too.
+TEST_F(DiscSaveTest, AnOpenedTapeIsInTheDeckBeforeTheNextFrame) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  ASSERT_FALSE(tape_attached());
+  ASSERT_TRUE(media_open(MediaKind::Tape, new_tape()).ok);
+  EXPECT_TRUE(tape_attached());
+}
+
 TEST_F(DiscSaveTest, ATapeLoadedBeforeTheMachineIsInItsDeck) {
   ASSERT_EQ(0, tape_deck_insert(CPC.tape, new_tape()));
   TestBridgeRom rom({0x18, 0xFE});
@@ -299,6 +309,19 @@ TEST_F(DiscSaveTest, LoadingTheDiscInTheDriveAgainKeepsItsWrites) {
   EXPECT_EQ(77, in_file(a, 39));
   EXPECT_EQ(66, in_file(a, 38));
   EXPECT_EQ(1u, files_in(dir_ / "discs"));
+}
+
+// Why F5 and the menus reset without asking: there is nothing to lose.
+TEST_F(DiscSaveTest, AResetKeepsTheDiscAndItsWrites) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  load(0, a);
+  write(0, 39, 77);
+  emulator_reset();
+  EXPECT_EQ(77, in_drive(0, 39));
+  eject(0);
+  EXPECT_EQ(77, in_file(a, 39));
 }
 
 TEST_F(DiscSaveTest, ADiscAlsoLoadedInTheOtherDriveKeepsBothSetsOfWrites) {

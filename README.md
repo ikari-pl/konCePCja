@@ -38,8 +38,8 @@ copy protection, raster tricks) behaves as it does on a real machine.
 2. **Start it.** You get a CPC 6128 at its `Ready` prompt, as if you had just
    switched one on.
 3. **Load something.** Drag a disc image onto the window, press
-   **Cmd+O** (macOS) or **Ctrl+O** (Linux, Windows), or press **F1** for the
-   menu. From a terminal, `koncepcja game.dsk` does the same.
+   **Cmd+O** (macOS) or **Ctrl+O** (Linux, Windows), or press **F1** and
+   pick one of the Load buttons. From a terminal, `koncepcja game.dsk` does the same.
 4. **Run it.** Type `cat` to list what is on the disc and `run"name` to start
    a program, exactly as on the real thing. Cartridges and snapshots start on
    their own. A cartridge needs a 6128 Plus: named on the command line it

@@ -143,9 +143,6 @@ class IUiHost {
   // Host chords (Cmd/Ctrl+K, O, S) and menu items the UI owns.
   virtual void toggle_command_palette() {}
   virtual void request_file_dialog(FileDialogAction /*action*/) {}
-  // F5 with unsaved disk edits: true when the UI took the request and will
-  // ask the user; false means nobody can ask, so the caller resets now.
-  virtual bool request_reset_confirmation() { return false; }
   // The video plugin is about to be torn down and rebuilt: drop textures
   // the UI created on the old render device before it disappears.
   virtual void release_video_textures() {}

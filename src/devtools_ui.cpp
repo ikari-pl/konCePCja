@@ -2622,61 +2622,62 @@ void DevToolsUI::render_disc_tools() {
       static const SDL_DialogFileFilter filters[] = {{"All files", "*"}};
       SDL_ShowOpenFileDialog(
           [](void* ud, const char* const* filelist, int) {
-            if (!filelist || !filelist[0]) return;
             auto* self = static_cast<DevToolsUI*>(ud);
-            std::string const host_path(filelist[0]);
-            const uint8_t unit =
-                static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
+            imgui_dialog_closed(filelist, [self](const std::string& host_path) {
+              const uint8_t unit =
+                  static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
 
-            // Read host file
-            std::ifstream f(host_path, std::ios::binary);
-            if (!f) {
-              imgui_toast_error("Cannot open: " + host_path);
-              return;
-            }
-            // clang-tidy FP — variable is mutated
-            // (out-param/compound-assign/loop/reference)
-            // NOLINTNEXTLINE(misc-const-correctness)
-            std::vector<uint8_t> const data((std::istreambuf_iterator<char>(f)),
-                                            std::istreambuf_iterator<char>());
+              // Read host file
+              std::ifstream f(host_path, std::ios::binary);
+              if (!f) {
+                imgui_toast_error("Cannot open: " + host_path);
+                return;
+              }
+              // clang-tidy FP — variable is mutated
+              // (out-param/compound-assign/loop/reference)
+              // NOLINTNEXTLINE(misc-const-correctness)
+              std::vector<uint8_t> const data(
+                  (std::istreambuf_iterator<char>(f)),
+                  std::istreambuf_iterator<char>());
 
-            // Convert filename to CPC 8.3
-            auto fname = std::filesystem::path(host_path).filename().string();
-            // clang-tidy FP — variable is mutated
-            // (out-param/compound-assign/loop/reference)
-            // NOLINTNEXTLINE(misc-const-correctness)
-            std::string const cpc_name = disk_to_cpc_filename(fname);
-            if (cpc_name.empty()) {
-              imgui_toast_error("Cannot convert filename: " + fname);
-              return;
-            }
+              // Convert filename to CPC 8.3
+              auto fname = std::filesystem::path(host_path).filename().string();
+              // clang-tidy FP — variable is mutated
+              // (out-param/compound-assign/loop/reference)
+              // NOLINTNEXTLINE(misc-const-correctness)
+              std::string const cpc_name = disk_to_cpc_filename(fname);
+              if (cpc_name.empty()) {
+                imgui_toast_error("Cannot convert filename: " + fname);
+                return;
+              }
 
-            CpcPauseLease lease;
-            if (!imgui_lease_ready(lease)) return;
-            if (subcycle_bridge_active()) {
-              subcycle_bridge_pull_drive_view(unit);
-            }
-            t_drive* d = (self->dt_dialog_drive_ == 0) ? &driveA : &driveB;
-            std::vector<uint8_t> snapshot;
-            if (subcycle_bridge_active() && d->tracks > 0) {
-              (void)dsk_to_bytes(d, snapshot);
-            }
-            // clang-tidy FP — variable is mutated
-            // (out-param/compound-assign/loop/reference)
-            // NOLINTNEXTLINE(misc-const-correctness)
-            std::string err = disk_write_file(d, cpc_name, data, false);
-            if (err.empty() && subcycle_bridge_active() &&
-                !subcycle_bridge_push_drive_view(unit)) {
-              subcycle_bridge_rollback_host_view(unit, snapshot);
-              err = "could not update live FDC medium";
-            }
-            lease.restore_run_state();
-            if (err.empty()) {
-              imgui_toast_success("Imported: " + fname);
-              self->dt_files_dirty_ = true;
-            } else {
-              imgui_toast_error("Import failed: " + err);
-            }
+              CpcPauseLease lease;
+              if (!imgui_lease_ready(lease)) return;
+              if (subcycle_bridge_active()) {
+                subcycle_bridge_pull_drive_view(unit);
+              }
+              t_drive* d = (self->dt_dialog_drive_ == 0) ? &driveA : &driveB;
+              std::vector<uint8_t> snapshot;
+              if (subcycle_bridge_active() && d->tracks > 0) {
+                (void)dsk_to_bytes(d, snapshot);
+              }
+              // clang-tidy FP — variable is mutated
+              // (out-param/compound-assign/loop/reference)
+              // NOLINTNEXTLINE(misc-const-correctness)
+              std::string err = disk_write_file(d, cpc_name, data, false);
+              if (err.empty() && subcycle_bridge_active() &&
+                  !subcycle_bridge_push_drive_view(unit)) {
+                subcycle_bridge_rollback_host_view(unit, snapshot);
+                err = "could not update live FDC medium";
+              }
+              lease.restore_run_state();
+              if (err.empty()) {
+                imgui_toast_success("Imported: " + fname);
+                self->dt_files_dirty_ = true;
+              } else {
+                imgui_toast_error("Import failed: " + err);
+              }
+            });
           },
           this, mainSDLWindow, filters, 1, nullptr, false);
     }
@@ -2718,38 +2719,44 @@ void DevToolsUI::render_disc_tools() {
           static const SDL_DialogFileFilter ef[] = {{"All files", "*"}};
           SDL_ShowSaveFileDialog(
               [](void* ud, const char* const* filelist, int) {
-                if (!filelist || !filelist[0]) return;
                 auto* self = static_cast<DevToolsUI*>(ud);
-                const uint8_t unit =
-                    static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
-                CpcPauseLease lease;
-                if (!imgui_lease_ready(lease)) return;
-                if (subcycle_bridge_active()) {
-                  subcycle_bridge_pull_drive_view(unit);
-                }
-                // clang-tidy FP — variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                // NOLINTNEXTLINE(misc-const-correctness)
-                t_drive* d = (self->dt_dialog_drive_ == 0) ? &driveA : &driveB;
-                // clang-tidy FP — variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                // NOLINTNEXTLINE(misc-const-correctness)
-                std::string err;
-                auto data = disk_read_file(d, self->dt_export_filename_, err);
-                lease.restore_run_state();
-                if (!err.empty()) {
-                  imgui_toast_error("Export failed: " + err);
-                  return;
-                }
-                std::ofstream f(filelist[0], std::ios::binary);
-                if (!f) {
-                  imgui_toast_error("Cannot write: " +
-                                    std::string(filelist[0]));
-                  return;
-                }
-                f.write(reinterpret_cast<const char*>(data.data()),
-                        static_cast<std::streamsize>(data.size()));
-                imgui_toast_success("Exported: " + self->dt_export_display_);
+                imgui_dialog_closed(filelist, [self](const std::string& path) {
+                  const uint8_t unit =
+                      static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
+                  CpcPauseLease lease;
+                  if (!imgui_lease_ready(lease)) return;
+                  if (subcycle_bridge_active()) {
+                    subcycle_bridge_pull_drive_view(unit);
+                  }
+                  // clang-tidy FP — variable is mutated
+                  // (out-param/compound-assign/loop/reference)
+                  // NOLINTNEXTLINE(misc-const-correctness)
+                  t_drive* d =
+                      (self->dt_dialog_drive_ == 0) ? &driveA : &driveB;
+                  // clang-tidy FP — variable is mutated
+                  // (out-param/compound-assign/loop/reference)
+                  // NOLINTNEXTLINE(misc-const-correctness)
+                  std::string err;
+                  auto data = disk_read_file(d, self->dt_export_filename_, err);
+                  lease.restore_run_state();
+                  if (!err.empty()) {
+                    imgui_toast_error("Export failed: " + err);
+                    return;
+                  }
+                  std::ofstream f(path, std::ios::binary);
+                  if (!f) {
+                    imgui_toast_error("Cannot write: " + path);
+                    return;
+                  }
+                  f.write(reinterpret_cast<const char*>(data.data()),
+                          static_cast<std::streamsize>(data.size()));
+                  f.close();
+                  if (!f) {
+                    imgui_toast_error("Could not write all of: " + path);
+                    return;
+                  }
+                  imgui_toast_success("Exported: " + self->dt_export_display_);
+                });
               },
               this, mainSDLWindow, ef, 1, fe.display_name.c_str());
         }

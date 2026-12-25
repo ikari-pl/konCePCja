@@ -1285,7 +1285,9 @@ TEST_F(DebugTargetRemoteTest, EveryConsumerAgreesWhichWindowsAreOnTheWire) {
     EXPECT_EQ(!reply.has_value(), wire) << w.key;
     if (reply) EXPECT_EQ(reply->rfind("ERR 409 not-on-the-wire", 0), 0u);
   }
-  EXPECT_FALSE(koncpc_debug_window_available("$vkbd"));
+  EXPECT_TRUE(koncpc_debug_window_available("$vkbd"));
+  EXPECT_TRUE(koncpc_debug_window_available("$vjoy"));
+  EXPECT_FALSE(koncpc_debug_window_available("$serial"));
   koncpc_connect_set_port(port);
   EXPECT_TRUE(koncpc_debug_window_available("breakpoints"))
       << "locally every window is offered";

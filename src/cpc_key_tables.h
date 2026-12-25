@@ -15,6 +15,9 @@ inline const std::map<std::string, CPC_KEYS>& cpc_key_names() {
       {"ESC", CPC_ESC},
       {"RETURN", CPC_RETURN},
       {"ENTER", CPC_RETURN},
+      // The keypad's own ENTER and full stop.
+      {"KP_ENTER", CPC_ENTER},
+      {"KP_DOT", CPC_FPERIOD},
       {"SPACE", CPC_SPACE},
       {"TAB", CPC_TAB},
       {"DEL", CPC_DEL},
