@@ -2751,13 +2751,13 @@ TEST_F(IpcServerTest, TypeAndAutotypePreserveATrailingSpace) {
 // ─────────────────────────────────────────────────
 
 TEST_F(IpcServerTest, GunDrainAppliesAimAndTrigger) {
-  // Stub the video plugin so the drain's window->CPC mapping is known:
-  // phazer_x = (x - x_offset) * x_scale, phazer_y = (y - y_offset) * y_scale.
+  // Stub the video plugin so the drain's window->frame mapping is known: the
+  // 768x272 frame is drawn 384x136 points large from (10, 20).
   static video_plugin stub{};
   stub.x_offset = 10;
   stub.y_offset = 20;
-  stub.x_scale = 2.0f;
-  stub.y_scale = 4.0f;
+  stub.width = 384;
+  stub.height = 136;
   video_plugin* const saved = vid_plugin;
   vid_plugin = &stub;
 
@@ -2772,8 +2772,8 @@ TEST_F(IpcServerTest, GunDrainAppliesAimAndTrigger) {
   EXPECT_OK(send_command("input gun trigger down"));
   ipc_drain_input();
 
-  EXPECT_EQ(CPC.phazer_x, static_cast<unsigned int>((30 - 10) * 2.0f));
-  EXPECT_EQ(CPC.phazer_y, static_cast<unsigned int>((40 - 20) * 4.0f));
+  EXPECT_EQ(CPC.phazer_x, static_cast<unsigned int>((30 - 10) * 2));
+  EXPECT_EQ(CPC.phazer_y, static_cast<unsigned int>((40 - 20) * 2));
   EXPECT_TRUE(CPC.phazer_pressed);
 
   EXPECT_OK(send_command("input gun trigger up"));

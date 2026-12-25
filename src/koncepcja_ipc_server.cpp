@@ -4,6 +4,7 @@
 #include "connect_mode.h"
 #include "errors.h"
 #include "gfx_finder.h"
+#include "host_present.h"
 #include "host_state.h"
 #include "hw/memory.h"
 #include "hw/tape.h"
@@ -104,6 +105,7 @@ extern t_PSG PSG;
 extern byte* pbRAM;
 extern byte* pbROMlo;  // pbROM has internal linkage; pbROMlo == pbROM
 extern video_plugin* vid_plugin;
+extern HostSurface* back_surface;
 
 extern t_drive driveA;
 extern t_drive driveB;
@@ -1189,15 +1191,15 @@ void ipc_drain_input() {
         // drain can land before that (or in a headless/test context) — never
         // deref null.
         // Same window-px -> CPC-frame mapping the SDL mouse-motion path uses.
-        // Clamp at 0: a point left/above the offset (off the active window)
-        // maps negative, and a negative float -> unsigned int cast is
-        // undefined.
-        if (gx)
-          CPC.phazer_x = static_cast<unsigned int>(std::max(
-              0.0f, (*gx - vid_plugin->x_offset) * vid_plugin->x_scale));
-        if (gy)
-          CPC.phazer_y = static_cast<unsigned int>(std::max(
-              0.0f, (*gy - vid_plugin->y_offset) * vid_plugin->y_scale));
+        if (gx) {
+          CPC.phazer_x = host_frame_x_at(
+              static_cast<float>(*gx), vid_plugin->x_offset, vid_plugin->width);
+        }
+        if (gy) {
+          CPC.phazer_y = host_frame_y_at(
+              static_cast<float>(*gy), vid_plugin->y_offset, vid_plugin->height,
+              back_surface != nullptr ? back_surface->h : kHostFrameHeight);
+        }
       }
       if (trig) {
         // Trojan wires the trigger to joystick Fire 1 (see the SDL button

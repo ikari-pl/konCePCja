@@ -60,6 +60,23 @@ Crop crop_for(int dst_h) {
 
 }  // namespace
 
+unsigned int host_frame_x_at(float window_x, int drawn_left, int drawn_w) {
+  if (drawn_w <= 0) return 0;
+  float const across =
+      (window_x - static_cast<float>(drawn_left)) / static_cast<float>(drawn_w);
+  return static_cast<unsigned int>(std::max(0.0F, across * kHostFrameWidth));
+}
+
+unsigned int host_frame_y_at(float window_y, int drawn_top, int drawn_h,
+                             int surface_h) {
+  if (drawn_h <= 0) return 0;
+  const Crop crop = crop_for(surface_h);
+  float const down =
+      (window_y - static_cast<float>(drawn_top)) / static_cast<float>(drawn_h);
+  return static_cast<unsigned int>(std::max(
+      0.0F, static_cast<float>(crop.y) + (down * static_cast<float>(crop.h))));
+}
+
 #ifndef KONCPC_SDL
 
 void HostPresenter::reset() {}

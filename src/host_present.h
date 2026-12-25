@@ -67,6 +67,16 @@ class HostPresenter {
 void host_present_frame(HostPresenter& presenter, const uint8_t* rgb24,
                         HostSurface* dst, const PresentParams& params);
 
+// The canonical frame's pixel under a window point, for the light gun. The
+// window shows a `surface_h` rows high surface filled by host_present_frame(),
+// stretched over `drawn_w` x `drawn_h` points from (`drawn_left`,
+// `drawn_top`): whatever size the surface has, the whole width of the frame and
+// its cropped height are what is seen. A point left of or above the picture
+// gives 0, one past its far edges a pixel outside the frame.
+unsigned int host_frame_x_at(float window_x, int drawn_left, int drawn_w);
+unsigned int host_frame_y_at(float window_y, int drawn_top, int drawn_h,
+                             int surface_h);
+
 // True when `dst_row` (0-based, in [0, dst_h)) is the trailing row of a
 // >1-row span that nearest-neighbour upscaling maps back to the same source
 // row -- the one spare destination row scanline dimming is free to darken

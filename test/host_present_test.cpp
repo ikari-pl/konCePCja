@@ -258,6 +258,23 @@ TEST(HostPresentFree, ADestinationOfAnotherFormatLooksTheSame) {
 }
 #endif
 
+// The light gun aims at a pixel of the frame, whatever surface the video
+// plugin draws it through and however large the window shows it.
+TEST(HostPresentFree, AWindowPointFindsItsFramePixel) {
+  EXPECT_EQ(host_frame_x_at(10, 10, 1152), 0U);
+  EXPECT_EQ(host_frame_x_at(10 + 576, 10, 1152), 384U);
+  EXPECT_EQ(host_frame_x_at(0, 10, 1152), 0U) << "left of the picture";
+  EXPECT_GE(host_frame_x_at(10 + 1152, 10, 1152), 768U) << "right of it";
+  for (int surface_h : {270, 272, 540, 544, 816}) {
+    EXPECT_NEAR(host_frame_y_at(20, 20, 864, surface_h), 0, 1) << surface_h;
+    EXPECT_NEAR(host_frame_y_at(20 + 432, 20, 864, surface_h), 136, 1)
+        << surface_h;
+    EXPECT_NEAR(host_frame_y_at(20 + 863, 20, 864, surface_h), 271, 1)
+        << surface_h;
+  }
+  EXPECT_EQ(host_frame_y_at(0, 20, 864, 272), 0U) << "above the picture";
+}
+
 TEST(HostPresentFree, NullArgumentsAreIgnored) {
   HostPresenter presenter;
   const std::vector<uint8_t> frame = synthetic_frame();

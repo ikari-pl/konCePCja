@@ -55,6 +55,7 @@
 #include "emu_frame.h"
 #include "fifo_mutex.h"
 #include "host_clock.h"
+#include "host_present.h"
 #include "host_state.h"  // g_host_tape / g_host_status / frame metrics
 #include "host_surface.h"
 #include "hw_views.h"
@@ -6804,10 +6805,10 @@ int koncpc_main(int argc, char** argv) {
               topbar_cursor_visible = false;
             }
           }
-          CPC.phazer_x =
-              (event.motion.x - vid_plugin->x_offset) * vid_plugin->x_scale;
-          CPC.phazer_y =
-              (event.motion.y - vid_plugin->y_offset) * vid_plugin->y_scale;
+          CPC.phazer_x = host_frame_x_at(event.motion.x, vid_plugin->x_offset,
+                                         vid_plugin->width);
+          CPC.phazer_y = host_frame_y_at(event.motion.y, vid_plugin->y_offset,
+                                         vid_plugin->height, back_surface->h);
           if (g_amx_mouse.enabled) {
             amx_mouse_update(event.motion.xrel, event.motion.yrel,
                              SDL_GetMouseState(nullptr, nullptr));
