@@ -6238,10 +6238,11 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "set" && parts.size() >= 4) {
         std::string value = parts[3];
         if (parts[2] == "m4_sd_path") {
-          // The rest of the line: a path may hold blanks.
+          // The rest of the line, as a path may hold blanks; one word may be
+          // in quotes, which are not part of it.
           size_t const pos = line.find("m4_sd_path ");
           if (pos == std::string::npos) return "ERR 400 bad-args\n";
-          value = line.substr(pos + 11);
+          if (parts.size() > 4) value = line.substr(pos + 11);
         }
         IpcConfigEffect effect = IpcConfigEffect::Now;
         std::string note;
@@ -7024,6 +7025,7 @@ std::string handle_command(const std::string& line) {
     // --- Session recording/playback ---
     if (cmd == "session" && parts.size() >= 2) {
       if (parts[1] == "record" && parts.size() >= 3) {
+        if (parts.size() > 3) return kSurplusWords;
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
         // Saves a snapshot first, then starts recording
@@ -7039,6 +7041,7 @@ std::string handle_command(const std::string& line) {
         }
       }
       if (parts[1] == "play" && parts.size() >= 3) {
+        if (parts.size() > 3) return kSurplusWords;
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
         // Loads the embedded snapshot, then starts the replay

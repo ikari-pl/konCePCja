@@ -3565,6 +3565,23 @@ TEST_F(IpcServerTest, APathWithSpacesIsQuotedOrRefused) {
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_OK(send_command("disasm export 0x4000 0x4010 \"" + path + "\""));
   EXPECT_TRUE(std::filesystem::exists(path));
+
+  std::string const session = dir.file("my game.ksr");
+  std::string const cut = session.substr(0, session.find(' '));
+  for (const char* verb : {"record ", "play "}) {
+    EXPECT_TRUE(refused(send_command(std::string("session ") + verb + session),
+                        "400 too-many-words"));
+  }
+  EXPECT_FALSE(std::filesystem::exists(cut + ".sna"));
+}
+
+TEST_F(IpcServerTest, TheM4FolderMayBeQuotedOrNot) {
+  std::string const before = g_m4board.sd_root_path;
+  for (const char* typed : {"/x/My Games/sd", "\"/x/My Games/sd\""}) {
+    EXPECT_OK(send_command(std::string("config set m4_sd_path ") + typed));
+    EXPECT_EQ("/x/My Games/sd", g_m4board.sd_root_path) << typed;
+  }
+  g_m4board.sd_root_path = before;
 }
 
 TEST_F(IpcServerTest, ALongNameDoesNotCutAReplyShort) {

@@ -13,9 +13,10 @@ Words are separated by blanks. A path (or any other word) with a blank or a
 word only at its beginning, and only when a closing one ends it; anywhere else
 it is a character, so `autotype run"game` types what it says. A command that
 gets more words than it takes refuses (`ERR 400 too-many-words`), so a path
-whose quotes were forgotten is not cut at the blank. `config set m4_sd_path`
-and the commands that take text (`autotype`, `input type`, `asm text`, ...)
-use the rest of the line as it is.
+whose quotes were forgotten is not cut at the blank. The commands that take
+text (`autotype`, `input type`, `asm text`, ...) use the rest of the line as it
+is. `config set m4_sd_path` does too, except that a path in double quotes is
+stored without them.
 
 A number is hex after `$`, `&`, `#` or `0x`, else decimal, else bare hex
 (`C004`); one with anything else in it (`$BB5Q`) is `ERR 400 bad-number`. Data
