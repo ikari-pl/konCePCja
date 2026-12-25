@@ -13,6 +13,7 @@
 
 #include "hw/asic.h"
 #include "hw/board.h"
+#include "hw/gate_array.h"
 #include "hw/psg.h"
 
 namespace {
@@ -681,6 +682,45 @@ TEST(AsicAck, RasterFirstThenDmaOnTheNextAck) {
     EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0)
         << "a DMA ack resets DCSR bit 7";
     EXPECT_FALSE(r.irq_on(fast));
+  }
+}
+
+// The Gate Array's 52-line interrupt is a raster source too: with a DMA
+// interrupt waiting beside it, the acknowledge serves the raster (vector | 6,
+// DCSR bit 7) and leaves the DMA one, so neither is lost.
+TEST(AsicAck, The52LineRequestIsServedBeforeADma) {
+  for (const bool fast : {false, true}) {
+    SCOPED_TRACE(fast ? "fast" : "per-cycle");
+    std::vector<uint8_t> gmem(ga_state_size());
+    Device gdev = ga_init(gmem.data());
+    DmaRig r;
+    ga_attach_asic(&gdev, &r.adev);
+    // The Gate Array before the ASIC, as on the machine's board.
+    board_init(&r.board);
+    board_add(&r.board, ram_device(&r.ram));
+    board_add(&r.board, gdev);
+    board_add(&r.board, r.pdev);
+    board_add(&r.board, r.adev);
+    r.put16(0x8000, kIntStop);
+    pgwrite(&r.board, 0x6805, 0x31);
+    r.start_ch0(0x8000);
+    // One HSYNC by hand runs the list; then the 52-line request.
+    r.board.bus.vid.hsync = true;
+    r.run(40);
+    ASSERT_TRUE(r.dma_int0());
+    ga_poke_counters(&gdev, 0, 0, 1);
+    auto acknowledge = [&]() -> uint8_t {
+      if (!fast) return ack(&r.board);
+      ga_batch_int_ack(&gdev);
+      return asic_batch_int_ack(&r.adev);
+    };
+    EXPECT_EQ(acknowledge(), 0x36) << "raster first";
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0x80);
+    EXPECT_TRUE(r.dma_int0()) << "the DMA source still waits";
+    r.board.bus = bus_resting();
+    r.run(2);
+    EXPECT_EQ(acknowledge(), 0x34) << "then DMA channel 0";
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0);
   }
 }
 

@@ -32,8 +32,8 @@ struct asic_state {
                         // low-ROM bank / RAM there) to bulk-copy through &6xxx
                         // without scribbling the ASIC registers.
   int lockpos = 0;      // position in the knock FSM
-  bool knock_prev = false;  // previous cycle was a CRTC-select write (edge)
-  bool pgwr_prev = false;   // previous cycle was a register-page write (edge)
+  bool io_write_prev = false;  // previous cycle was an I/O write (edge)
+  bool pgwr_prev = false;  // previous cycle was a register-page write (edge)
   uint8_t classic_pen =
       0;  // pen latched by the classic Gate Array palette port
           // — on a Plus those ink writes land in the ASIC's
@@ -313,6 +313,14 @@ void snoop_classic_palette(asic_state* a, uint16_t addr, uint8_t data) {
     default:
       break;  // mode / ROM / RAM selects don't touch the palette
   }
+}
+
+// Writing 1 to bit 4 of the mode and ROM enable register discards a raster
+// interrupt that is waiting, the programmable one as well (Arnold V spec).
+// Unlocked, bit 5 makes the byte RMR2, where bit 4 means something else.
+void snoop_int_reset(asic_state* a, uint16_t addr, uint8_t data) {
+  if ((addr & 0xC000) != 0x4000 || (data >> 6) != 2) return;
+  if ((data & 0x10) && (a->locked || !(data & 0x20))) a->pri_pending = false;
 }
 
 // DCSR (&6C0F) as a CPU read sees it: bits 2-0 the channel enables, 6-4 the
@@ -678,12 +686,17 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   asic_state* a = self_of(self);
   if (!a->plugged) return;
 
-  // Snoop the unlock knock: writes to the CRTC register-select decode (A14
-  // low, A9..A8 = 0 — the same decode the CRTC Device uses).
-  const bool knock = in->cpu.iorq && !in->cpu.m1 && in->cpu.wr &&
-                     !(in->cpu.addr & 0x4000) && ((in->cpu.addr >> 8) & 3) == 0;
-  if (knock && !a->knock_prev) feed_knock(a, in->cpu.data);
-  a->knock_prev = knock;
+  // Two writes that count once, on the strobe's first cycle: the unlock knock
+  // (the CRTC register-select decode: A14 low, A9..A8 = 0) and the interrupt
+  // reset, which must not reach a raster interrupt that comes after it while
+  // the strobe is still held.
+  const bool io_write = in->cpu.iorq && !in->cpu.m1 && in->cpu.wr;
+  if (io_write && !a->io_write_prev) {
+    if (!(in->cpu.addr & 0x4000) && ((in->cpu.addr >> 8) & 3) == 0)
+      feed_knock(a, in->cpu.data);
+    snoop_int_reset(a, in->cpu.addr, in->cpu.data);
+  }
+  a->io_write_prev = io_write;
 
   // Classic Gate Array ink writes share the ASIC's one palette RAM — always
   // live, lock or no lock (see snoop_classic_palette).
@@ -751,7 +764,7 @@ void asic_dev_reset(void* self) {
   a->locked = 1;
   a->page_on = 0;  // the register page is not mapped until RMR2 pages it in
   a->lockpos = 0;
-  a->knock_prev = false;
+  a->io_write_prev = false;
   a->pgwr_prev = false;
   // The DMA engine returns to idle and every channel stops: the reset clears
   // the channel enables, their interrupt status and any PAUSE in progress
@@ -857,7 +870,7 @@ void asic_load(void* self, const void* buf) {
   }
   a->dma_psg_r &= 0x0F;
   a->cpu_psg_reg &= 0x0F;
-  hw_load::norm_bool(a->knock_prev);
+  hw_load::norm_bool(a->io_write_prev);
   hw_load::norm_bool(a->pgwr_prev);
   hw_load::norm_bool(a->dma_hsync_prev);
   hw_load::norm_bool(a->dma_fired_this_line);
@@ -1136,6 +1149,7 @@ void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val,
   // per-cycle edge detector collapses a held strobe the same way).
   if (!(port & 0x4000) && ((port >> 8) & 3) == 0) feed_knock(a, val);
   snoop_classic_palette(a, port, val);
+  snoop_int_reset(a, port, val);
   snoop_psg_select(a, port, val);
   if ((port & 0xC000) == 0x4000 && (val >> 6) == 1)
     a->pal_phase = phase < 0 ? 0xFF : static_cast<uint8_t>(phase & 15);
@@ -1176,6 +1190,11 @@ void asic_batch_hsync_rise(const Device* dev, uint16_t line) {
   asic_pri_hsync(static_cast<asic_state*>(dev->self), line);
 }
 
+void asic_raster_request(const Device* dev) {
+  asic_state* a = static_cast<asic_state*>(dev->self);
+  if (a->plugged) a->pri_pending = true;
+}
+
 int asic_irq_asserted(const Device* dev) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   if (!a->plugged) return 0;
@@ -1210,7 +1229,7 @@ void asic_batch_set_sync(const Device* dev, int hsync, uint16_t frame_line) {
   // passed. Counting the width-3 edge as well starts DMA a line early.
   a->dma_fired_this_line = hsync != 0;
   a->pri_prev_line = frame_line;
-  a->knock_prev = false;  // no strobes on the synthesized resting bus
+  a->io_write_prev = false;  // no strobes on the synthesized resting bus
   a->pgwr_prev = false;
 }
 

@@ -86,6 +86,15 @@ void ga_raster_count(ga_state* g, bool ga_owns_int) {
   }
 }
 
+// The CPU's interrupt acknowledge: the request goes, and bit 5 of the counter
+// with it. On a Plus the ASIC answers the cycle for both raster interrupts, so
+// it takes a 52-line request over and serves it as its raster source.
+void ga_int_ack(ga_state* g) {
+  if (g->irq_line && g->asic) asic_raster_request(g->asic);
+  g->sl_count &= 0x1F;
+  g->irq_line = false;
+}
+
 void ga_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   ga_state* g = self_of(self);
 
@@ -117,10 +126,7 @@ void ga_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   //     (The Z80's real IORQ-ack cycle lands with the next slice; this path is
   //     exercised
   //      by a synthetic m1+iorq in tests until then.) ---
-  if (in->cpu.m1 && in->cpu.iorq) {
-    g->sl_count &= 0x1F;
-    g->irq_line = false;
-  }
+  if (in->cpu.m1 && in->cpu.iorq) ga_int_ack(g);
 
   // --- I/O write: Gate Array select is A15=0, A14=1; function = data>>6. ---
   if (in->cpu.iorq && in->cpu.wr && (in->cpu.addr & 0xC000) == 0x4000) {
@@ -217,9 +223,7 @@ void ga_batch_vsync_rise(const Device* dev) {
 }
 
 void ga_batch_int_ack(const Device* dev) {
-  ga_state* g = static_cast<ga_state*>(dev->self);
-  g->sl_count &= 0x1F;
-  g->irq_line = false;
+  ga_int_ack(static_cast<ga_state*>(dev->self));
 }
 
 void ga_fast_io_write(const Device* dev, uint16_t port, uint8_t val) {

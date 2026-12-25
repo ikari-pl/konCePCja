@@ -78,13 +78,17 @@ into a low-memory data table. See memory-device.md and test/hw/asic_test.cpp
 
 Games unlock the ASIC to use splits/palette/sprites but page the register page
 back *out* (membank ≠ 3) to bulk-copy data through `&4000-&7FFF` into RAM
-without scribbling the ASIC registers — so the register-page overlay must gate
-on **both** `!locked` **and** `page_on`. (Conflating the two — overlaying
+without scribbling the ASIC registers — so the register-page overlay gates on
+`page_on`, which only an unlocked RMR2 write changes. (Overlaying
 whenever merely unlocked — let Burnin' Rubber's title-screen bulk copy hit the
 DMA control at `&6C0F`, spuriously enabling DMA whose INT flags derailed the
 game; the `page_on` gate is the fix.)
 
-While unlocked *and* paged in, the register page overlays RAM at `&4000-&7FFF` —
+The lock guards RMR2, not the page: when the ASIC is locked again with the page
+in, the page stays visible, and cannot be paged out until the next unlock
+(Arnold V specs, notes on the lock sequence).
+
+While paged in, the register page overlays RAM at `&4000-&7FFF` —
 the `romdis`/`ramdis` overlay pattern (reads answer from the register page or its
 RAM mirror, writes land in the Device and are vetoed on the internal RAM via the
 one-tick latch). Reads are one-per-access, edge-latched (the FDC data-register
@@ -96,7 +100,7 @@ Register map (`asic_register_page_write`, offsets within the page):
 |---|---|
 | `&4000-&4FFF` | 16 sprites × 16×16 pixels, 4-bit palette index (0 = transparent); a read gives the 4 bits with the upper nibble 0, whatever was written (GX4000, `test/hw/carts/sprram_readback`) |
 | `&6000-&607F` | sprite attributes, 8 bytes each: X (**10-bit**, 0-1023 / -256..+767 signed), Y (9-bit), magnification (×0/1/2/4 per axis) — cpctech cpcplus; bytes 5-7 write the magnification too (GX4000) |
-| `&6400-&643F` | palette: 32 entries × 2 bytes, 12-bit RGB (`RRRR_BBBB`, `0000_GGGG`) |
+| `&6400-&643F` | palette: 32 entries × 2 bytes, 12-bit RGB (`RRRR_BBBB`, `0000_GGGG`). A classic Gate Array ink (`&7Fxx`) lands in the same entry and reads back here, with the CPC's half level as 6 (CPCWiki, "ASIC colour": `&44` = `#006`) |
 | `&6800` | programmable raster interrupt scanline |
 | `&6801` | split-screen scanline, compared with the low 8 bits of the line: of 312 lines, 55 is the last one (311) too, and a split there gives the next frame its start address instead of R12/R13 (GX4000) |
 | `&6802-&6803` | split-screen display address (14-bit MA base) |
@@ -113,6 +117,11 @@ byte of a colour has its upper nibble 0. `&6800-&6807` do not read back: the
 GX4000 gave bytes unrelated to those written, the Device gives 0. `&6808-&680F`
 with nothing connected give `3F 3F 3F 3F 3F 00 3F 00`. All of `&6C00-&6C0F`
 give the DCSR. `asic_page_peek` still shows the bytes as written.
+
+**Reset.** The registers the Arnold V specs give a power-on reset go to 0: PRI
+(`&6800`), the split line, the soft scroll (`&6804`) and every sprite's
+magnification, with the DMA enables and flags. The others are undefined there
+and keep what they held.
 
 ## 3. The video half — the real work
 
@@ -210,6 +219,12 @@ oracle is now fully superseded (ledger §1 delete).
   `VidBus` and asserts `cpu.irq` at the HSYNC rise of the `pri_line` (&6800)
   scanline instead of the classic GA's fixed 52-line cadence. In Plus mode the GA's interrupt counter defers to
   the ASIC's programmable one.
+  Bit 4 of the mode/ROM register (MRER) drops a programmable interrupt that is
+  waiting, as it does the 52-line one.
+- **52-line interrupt (PRI = 0):** the Gate Array still counts it, but the ASIC
+  answers its acknowledge as the raster source: vector `| 6`, DCSR bit 7, ahead
+  of a waiting DMA interrupt (`asic_raster_request`, called by the Gate Array
+  as it sees the acknowledge). The ASIC always supplies a vector, locked or not.
 - **DMA channel INT:** an `INT` instruction raises `cpu.irq` and sets the
   channel's DCSR flag.
 - **IM2 vector:** on the interrupt-acknowledge cycle (`m1`+`iorq`), the ASIC

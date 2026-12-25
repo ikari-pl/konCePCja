@@ -1259,11 +1259,18 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   // commit after the rise and keep the late path; the CRTC keeps the
   // after-char-j contract in all cases (it samples the bus only at its
   // own clk, one char later).
+  // The Plus ASIC decodes the same writes in the same cycle, and its interrupt
+  // reset must come before that rise raises the raster interrupt.
   const bool ga_early = (port & 0xC000) == 0x4000 && (rel_t1 & 3) == 0;
+  const auto asic_write = [&] {  // knock, classic palette, RMR2 page map
+    asic_fast_io_write(&adev_, port, val,
+                       static_cast<int>(((rel_t1 & 3) * 4) + kFastPhaseIo));
+  };
   if (ga_early) {
     fs_advance_chars(j);  // the chars strictly before the write's own char
     fs_render_below(j);   // the pre-write world, exactly as the late path
     ga_fast_io_write(&gdev_, port, val);
+    if (fs_asic_on_) asic_write();
   }
   fs_advance_chars(j + 1);  // through char j (GA edges + mode stamps ride)
   fs_render_below(j);       // cells < j see the pre-write world (no-op when
@@ -1305,9 +1312,7 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   }
   if (!ga_early) ga_fast_io_write(&gdev_, port, val);
   mem_fast_io_write(&mdev_, port, val);
-  if (fs_asic_on_)  // knock snoop, classic-palette snoop, RMR2 page map
-    asic_fast_io_write(&adev_, port, val,
-                       static_cast<int>(((rel_t1 & 3) * 4) + kFastPhaseIo));
+  if (fs_asic_on_ && !ga_early) asic_write();
   PpiAyLines lines{};
   if (ppi_fast_io_write(&pdev_, port, val, &lines) != 0) {
     // Relay the AY line change as one event (edge semantics shared with the

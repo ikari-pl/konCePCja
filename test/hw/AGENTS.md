@@ -20,7 +20,7 @@ run on real hardware.
 | `z80_test.cpp`, `z80_timing_test.cpp`, `z80_ccop_sweep_test.cpp`, `z80_blockio_flags_test.cpp`, `z80_batch_int_test.cpp`, `z80_batch_mem_test.cpp` | Z80 behaviour, CPC-stretched instruction timing (a table sweep of nearly every opcode), and equivalence of the batch engine with the per-cycle board. |
 | `crtc_test.cpp`, `crtc_quirks_test.cpp`, `crtc_types_test.cpp`, `gate_array_test.cpp`, `video_test.cpp`, `memory_test.cpp`, `ppi_test.cpp`, `psg_test.cpp`, `ppi_psg_test.cpp` | The core chips. |
 | `psg_output_test.cpp` | The PSG device and its output stage (`src/subcycle/psg_output.h`) against ayumi (`vendor/ayumi/ayumi.c`, compiled into this file only, inside a namespace): loudness per volume, tone, noise and envelope, a replayed sample's waveform. |
-| `asic_test.cpp`, `asic_dma_test.cpp`, `plus_cart_boot_test.cpp`, `plus_rmr2_mode_test.cpp` | The 6128+ ASIC (the Plus's custom chip), its DMA, and booting the Plus system cartridge. |
+| `asic_test.cpp`, `asic_dma_test.cpp`, `plus_cart_boot_test.cpp`, `plus_rmr2_mode_test.cpp`, `plus_raster_int_test.cpp` | The 6128+ ASIC (the Plus's custom chip), its DMA, and booting the Plus system cartridge. |
 | `crtc_scroll_test.cpp` | Plus vertical scroll, including row timing, splits, snapshots and ASIC disable. |
 | `fdc_test.cpp`, `fdc_flux_write_test.cpp`, `flux_test.cpp`, `a2r_test.cpp`, `flux_synth.h` | Disc controller and flux media. `flux_synth.h` builds MFM tracks and SCP containers for tests. |
 | `tape_test.cpp`, `tape_acid_test.cpp`, `tape_fastload_probe_test.cpp` | Cassette deck. The acid test loads a firmware-format CDT through the real firmware. The probe file is a scratch investigation that prints PCs, not an assertion test. |

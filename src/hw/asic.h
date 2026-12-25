@@ -191,6 +191,10 @@ int asic_page_armed(const Device* dev);
 /* HSYNC begins on frame scanline `line`: fires the programmable raster
  * interrupt when that is its line, as asic_irq does per cycle. */
 void asic_batch_hsync_rise(const Device* dev, uint16_t line);
+/* The Gate Array hands its 52-line interrupt over at the acknowledge: the ASIC
+ * serves it as its raster source (vector IVR | 6, DCSR bit 7). Does nothing
+ * when unplugged. */
+void asic_raster_request(const Device* dev);
 /* Current INT assertion (PRI or a DMA channel flag). */
 int asic_irq_asserted(const Device* dev);
 /* The CPU's interrupt acknowledge: returns the IM2 vector the ASIC drives
