@@ -85,6 +85,7 @@ endif()
 
 set(SDL_STATIC ON  CACHE BOOL "" FORCE)
 set(SDL_TEST   OFF CACHE BOOL "" FORCE)
+include(scripts/apply-sdl-patches.cmake)
 add_subdirectory(vendor/SDL EXCLUDE_FROM_ALL)
 
 # ── External dependencies (vcpkg provides these on Windows) ──

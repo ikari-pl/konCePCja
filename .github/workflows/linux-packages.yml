@@ -21,6 +21,8 @@ on:
     paths:
       - 'debian/**'
       - 'scripts/appimage/**'
+      - 'scripts/apply-sdl-patches.*'
+      - 'vendor/sdl-patches/**'
       - 'test/integrated/linux_package_smoke.sh'
       - 'tools/stage_runtime_files.sh'
       - 'tools/runtime_files.txt'
