@@ -2393,6 +2393,50 @@ std::string unknown_word(const std::string& word) {
 constexpr const char* kBadPassCount = "ERR 400 pass must be 0 or more\n";
 constexpr const char* kEmptyCondition = "ERR 400 bad-expr: empty condition\n";
 
+// The clauses `bp add` and `wp add` take after the address: "if <expr>" (the
+// words up to "pass" or the end) and "pass <N>", in either order.
+struct BpClauses {
+  std::string condition;  // empty: always
+  std::unique_ptr<ExprNode> ast;
+  int pass_count = 0;
+
+  bool any() const { return ast != nullptr || pass_count > 0; }
+};
+
+// Reads parts[3] onwards. A word outside the clauses goes to `other_word`,
+// which returns "" or the reply that refuses it. Returns "" or such a reply.
+template <typename OtherWord>
+std::string parse_bp_clauses(const std::vector<std::string>& parts,
+                             BpClauses& out, OtherWord other_word) {
+  bool in_expr = false;
+  for (size_t pi = 3; pi < parts.size(); pi++) {
+    const std::string& kw = parts[pi];
+    std::string kwl = kw;
+    for (auto& c : kwl)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (kwl == "if") {
+      in_expr = true;
+    } else if (kwl == "pass" && pi + 1 < parts.size()) {
+      in_expr = false;
+      out.pass_count = parse_int(parts[++pi]);
+      if (out.pass_count < 0) return kBadPassCount;
+    } else if (in_expr) {
+      if (!out.condition.empty()) out.condition += " ";
+      out.condition += kw;
+    } else {
+      std::string refusal = other_word(kw, kwl);
+      if (!refusal.empty()) return refusal;
+    }
+  }
+  if (in_expr && out.condition.empty()) return kEmptyCondition;
+  if (!out.condition.empty()) {
+    std::string err;
+    out.ast = expr_parse(out.condition, err);
+    if (!out.ast) return "ERR 400 bad-expr: " + err + "\n";
+  }
+  return "";
+}
+
 // Reads the rest of `in`. False on a read error; the stream's iterators would
 // throw it instead (libstdc++, for one, opens a directory and then fails).
 template <typename Bytes>
@@ -3749,44 +3793,17 @@ std::string handle_command(const std::string& line) {
     if (cmd == "bp" && parts.size() >= 2) {
       if (parts[1] == "add" && parts.size() >= 3) {
         unsigned int const addr = parse_number(parts[2]);
-        // Parse optional "if <expr>" and "pass <N>" in a single pass.
-        // Tokens after "if" up to "pass" (or end) form the expression.
-        std::string cond_str;
-        int pass_count = 0;
-        bool in_expr = false;
-        for (size_t pi = 3; pi < parts.size(); pi++) {
-          const std::string& kw = parts[pi];
-          std::string kwl = kw;
-          for (auto& c : kwl)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          if (kwl == "if") {
-            in_expr = true;
-            continue;
-          }
-          if (kwl == "pass" && pi + 1 < parts.size()) {
-            in_expr = false;
-            pass_count = parse_int(parts[pi + 1]);
-            if (pass_count < 0) return kBadPassCount;
-            pi++;  // skip the value
-            continue;
-          }
-          if (!in_expr) return unknown_word(kw);
-          if (!cond_str.empty()) cond_str += " ";
-          cond_str += kw;
-        }
-        if (in_expr && cond_str.empty()) return kEmptyCondition;
-        if (!cond_str.empty() || pass_count > 0) {
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-          // mutated (out-param/compound-assign/loop/reference)
-          std::string err;
-          // No condition is "always": the pass count alone decides then.
-          std::unique_ptr<ExprNode> ast;
-          if (!cond_str.empty()) {
-            ast = expr_parse(cond_str, err);
-            if (!ast) return "ERR 400 bad-expr: " + err + "\n";
-          }
-          z80_add_breakpoint_cond(static_cast<word>(addr), std::move(ast),
-                                  cond_str, pass_count);
+        BpClauses clauses;
+        std::string refusal = parse_bp_clauses(
+            parts, clauses,
+            [](const std::string& word, const std::string& /*lower*/) {
+              return unknown_word(word);
+            });
+        if (!refusal.empty()) return refusal;
+        if (clauses.any()) {
+          z80_add_breakpoint_cond(static_cast<word>(addr),
+                                  std::move(clauses.ast), clauses.condition,
+                                  clauses.pass_count);
         } else {
           z80_add_breakpoint(static_cast<word>(addr));
         }
@@ -5009,61 +5026,35 @@ std::string handle_command(const std::string& line) {
         unsigned int const addr = parse_number(parts[2]);
         word len = 1;
         WatchpointType wtype = READWRITE;
-        std::string cond_str;
-        int pass_count = 0;
-        bool in_expr = false;
-        for (size_t pi = 3; pi < parts.size(); pi++) {
-          const std::string& kw = parts[pi];
-          std::string kwl = kw;
-          for (auto& c : kwl)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          if (kwl == "if") {
-            in_expr = true;
-            continue;
-          }
-          if (kwl == "pass" && pi + 1 < parts.size()) {
-            in_expr = false;
-            pass_count = parse_int(parts[pi + 1]);
-            if (pass_count < 0) return kBadPassCount;
-            pi++;
-            continue;
-          }
-          if (in_expr) {
-            if (!cond_str.empty()) cond_str += " ";
-            cond_str += kw;
-            continue;
-          }
-          if (kwl == "r") {
+        auto const type_or_length = [&](const std::string& arg,
+                                        const std::string& lower) {
+          if (lower == "r") {
             wtype = READ;
-          } else if (kwl == "w") {
+          } else if (lower == "w") {
             wtype = WRITE;
-          } else if (kwl == "rw") {
+          } else if (lower == "rw") {
             wtype = READWRITE;
           } else {
             // Anything else is the length.
             unsigned long v = 0;
             try {
-              v = parse_number(kw);
+              v = parse_number(arg);
             } catch (const std::invalid_argument&) {
-              return unknown_word(kw);
+              return unknown_word(arg);
             }
-            if (v < 1 || v > 0xFFFF) return "ERR 400 length must be 1-65535\n";
+            if (v < 1 || v > 0xFFFF)
+              return std::string("ERR 400 length must be 1-65535\n");
             len = static_cast<word>(v);
           }
-        }
-        if (in_expr && cond_str.empty()) return kEmptyCondition;
-        if (!cond_str.empty() || pass_count > 0) {
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-          // mutated (out-param/compound-assign/loop/reference)
-          std::string err;
-          // No condition is "always": the pass count alone decides then.
-          std::unique_ptr<ExprNode> ast;
-          if (!cond_str.empty()) {
-            ast = expr_parse(cond_str, err);
-            if (!ast) return "ERR 400 bad-expr: " + err + "\n";
-          }
+          return std::string();
+        };
+        BpClauses clauses;
+        std::string refusal = parse_bp_clauses(parts, clauses, type_or_length);
+        if (!refusal.empty()) return refusal;
+        if (clauses.any()) {
           z80_add_watchpoint_cond(static_cast<word>(addr), len, wtype,
-                                  std::move(ast), cond_str, pass_count);
+                                  std::move(clauses.ast), clauses.condition,
+                                  clauses.pass_count);
         } else {
           z80_add_watchpoint(static_cast<word>(addr), len, wtype);
         }

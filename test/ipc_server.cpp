@@ -3688,6 +3688,26 @@ TEST_F(IpcServerTest, APassCountNeedsNoCondition) {
   EXPECT_NE(std::string::npos, send_command("wp list").find("count=1"));
 }
 
+// `bp add` and `wp add` read their clauses by the same rules.
+TEST_F(IpcServerTest, BreakpointAndWatchpointClausesFollowTheSameRules) {
+  for (std::string const cmd : {"bp", "wp"}) {
+    std::string const add = cmd + " add 0x4200 ";
+    EXPECT_OK(send_command(add + "IF a = 1 PASS 3"));
+    EXPECT_OK(send_command(add + "pass 4 if b = 2"));
+    std::string const list = send_command(cmd + " list");
+    EXPECT_NE(std::string::npos, list.find("count=2")) << list;
+    EXPECT_NE(std::string::npos, list.find("[if a = 1][pass 3]")) << list;
+    EXPECT_NE(std::string::npos, list.find("[if b = 2][pass 4]")) << list;
+    EXPECT_EQ("ERR 400 bad-expr: empty condition\n", send_command(add + "if"));
+    EXPECT_EQ("ERR 400 pass must be 0 or more\n",
+              send_command(add + "pass -1"));
+    EXPECT_EQ("ERR 400 unknown-word 'when'\n", send_command(add + "when a=1"));
+    EXPECT_TRUE(refused(send_command(add + "if ("), "400 bad-expr"));
+    EXPECT_EQ(list, send_command(cmd + " list"));
+    EXPECT_OK(send_command(cmd + " clear"));
+  }
+}
+
 TEST_F(IpcServerTest, WatchpointAndPortArgumentsAreNotGuessed) {
   for (char const* command :
        {"wp add 0x4000 0", "wp add 0x4000 65536", "wp add 0x4000 1z",
