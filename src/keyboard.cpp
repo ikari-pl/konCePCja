@@ -725,22 +725,28 @@ CPCScancode InputMapper::CPCscancodeFromKeysym(SDL_Keycode key,
                                                SDL_Keymod mod) {
   PCKey const sdl_key = pckey_from_keysym(key, mod);
 
-  auto cpc_key = CPCkeysFromSDLkeysym.find(sdl_key);
-  // Ctrl+key fallback: if no explicit Ctrl+key mapping, look up the base key
-  // and add MOD_CPC_CTRL to the scancode.  applyKeypressDirect will then keep
-  // the CPC Control key pressed in the matrix (without MOD_CPC_CTRL it would
-  // explicitly release Control, defeating the combination).
-  bool ctrl_fallback = false;
-  if (cpc_key == CPCkeysFromSDLkeysym.end() && (sdl_key & MOD_PC_CTRL)) {
-    cpc_key = CPCkeysFromSDLkeysym.find(sdl_key & ~MOD_PC_CTRL);
-    ctrl_fallback = true;
+  // A combination with no binding of its own is the key bound without Ctrl,
+  // without Shift, or without both. The modifiers left out go into the
+  // scancode, so the CPC sees them held with the key: a CPC takes CONTROL and
+  // SHIFT with any key (CONTROL + SHIFT + ESC resets it).
+  static constexpr std::pair<PCKey, CPCScancode> kLeftOut[] = {
+      {0, 0},
+      {MOD_PC_CTRL, MOD_CPC_CTRL},
+      {MOD_PC_SHIFT, MOD_CPC_SHIFT},
+      {MOD_PC_CTRL | MOD_PC_SHIFT, MOD_CPC_CTRL | MOD_CPC_SHIFT},
+  };
+  for (const auto& [host_mods, cpc_mods] : kLeftOut) {
+    if ((sdl_key & host_mods) != host_mods) continue;
+    auto const cpc_key = CPCkeysFromSDLkeysym.find(sdl_key & ~host_mods);
+    if (cpc_key == CPCkeysFromSDLkeysym.end()) continue;
+    if (cpc_key->second & MOD_EMU_KEY) {
+      // Shift+F10 is not F10: a command answers to the keys it is bound to.
+      if ((cpc_mods & MOD_CPC_SHIFT) != 0) return kNoScancode;
+      return cpc_key->second;
+    }
+    return cpc_kbd[CPC->keyboard][cpc_key->second] | cpc_mods;
   }
-  if (cpc_key == CPCkeysFromSDLkeysym.end()) return kNoScancode;
-
-  if (cpc_key->second & MOD_EMU_KEY) return cpc_key->second;
-  CPCScancode sc = cpc_kbd[CPC->keyboard][cpc_key->second];
-  if (ctrl_fallback) sc |= MOD_CPC_CTRL;
-  return sc;
+  return kNoScancode;
 }
 
 CapriceKey InputMapper::CPCkeyFromKeysym(SDL_Keycode key, SDL_Keymod mod) {
@@ -852,10 +858,82 @@ inline void set_matrix_line(std::atomic<byte> keyboard_matrix[], byte scancode,
   }
 }
 
-constexpr byte kShiftScancode = 0x25;
-constexpr byte kControlScancode = 0x27;
+constexpr CPCScancode kModifierFlags = MOD_CPC_SHIFT | MOD_CPC_CTRL;
+
+// The flag of the line `key` is, when it is SHIFT or CONTROL itself; else 0.
+CPCScancode modifier_of(CPCScancode key) {
+  auto const line = static_cast<byte>(key);
+  if (line == kShiftScancode) return MOD_CPC_SHIFT;
+  if (line == kControlScancode) return MOD_CPC_CTRL;
+  return 0;
+}
+
+bool same_line(CPCScancode a, CPCScancode b) {
+  return static_cast<byte>(a) == static_cast<byte>(b);
+}
+
+// A physical key; one SDL has no scancode for is told by its keycode.
+std::uint64_t host_key_id(const SDL_KeyboardEvent& key) {
+  if (key.scancode != SDL_SCANCODE_UNKNOWN) {
+    return static_cast<std::uint64_t>(key.scancode);
+  }
+  return (std::uint64_t{1} << 32) | key.key;
+}
 
 }  // namespace
+
+CPCScancode ModifierLines::wanted() const {
+  if (down_.empty()) return 0;
+  if (modifier_of(down_.back()) == 0) return down_.back() & kModifierFlags;
+  CPCScancode held = 0;
+  for (CPCScancode const key : down_) held |= modifier_of(key);
+  return held;
+}
+
+CPCScancode ModifierLines::press(CPCScancode key) {
+  down_.erase(
+      std::remove_if(down_.begin(), down_.end(),
+                     [&](CPCScancode other) { return same_line(other, key); }),
+      down_.end());
+  down_.push_back(key);
+  return wanted();
+}
+
+CPCScancode ModifierLines::release(CPCScancode key) {
+  auto const it =
+      std::find_if(down_.begin(), down_.end(),
+                   [&](CPCScancode other) { return same_line(other, key); });
+  if (it == down_.end()) return wanted();
+  down_.erase(it);
+  // SHIFT let go is up, also for the keys that were pressed with it and are
+  // still down.
+  for (CPCScancode& other : down_) other &= ~modifier_of(key);
+  return wanted();
+}
+
+bool ModifierLines::is_down(CPCScancode key) const {
+  return std::any_of(down_.begin(), down_.end(),
+                     [&](CPCScancode other) { return same_line(other, key); });
+}
+
+bool HostKeys::press(const SDL_KeyboardEvent& key, CPCScancode cpc_key) {
+  if (static_cast<byte>(cpc_key) == kNoScancode) return false;
+  std::uint64_t const id = host_key_id(key);
+  if (key.repeat && down_.count(id) != 0) return false;
+  down_[id] = cpc_key;
+  return true;
+}
+
+std::optional<CPCScancode> HostKeys::release(const SDL_KeyboardEvent& key) {
+  auto const it = down_.find(host_key_id(key));
+  if (it == down_.end()) return std::nullopt;
+  CPCScancode const cpc_key = it->second;
+  down_.erase(it);
+  for (const auto& [id, other] : down_) {
+    if (same_line(other, cpc_key)) return std::nullopt;
+  }
+  return cpc_key;
+}
 
 void kbd_matrix_set_line(std::atomic<byte> keyboard_matrix[], int row, int bit,
                          bool pressed) {
@@ -880,39 +958,48 @@ void kbd_matrix_read(const std::atomic<byte> keyboard_matrix[],
   }
 }
 
-void applyKeypressDirect(CPCScancode cpc_key,
-                         std::atomic<byte> keyboard_matrix[], bool pressed,
-                         bool release_modifiers) {
+std::optional<CPCScancode> keypress_modifiers(CPCScancode cpc_key, bool pressed,
+                                              bool release_modifiers) {
+  // Exactly what the combination needs: a required modifier is held, an
+  // unneeded one is released.
+  if (pressed) return (cpc_key & kModifierFlags) | modifier_of(cpc_key);
+  if (release_modifiers) return 0;
+  return std::nullopt;
+}
+
+void applyKeyLines(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
+                   bool pressed, std::optional<CPCScancode> modifiers) {
   // Hold the matrix mutex across the whole key+shift+ctrl write sequence so the
   // per-frame snapshot copy (Z80 thread) cannot observe a half-applied keypress
   // — otherwise a shifted key's digit line could be scanned before its SHIFT
   // line, decoding the unshifted glyph ('1'->'&').  See beads-2qg / beads-d1n.
   std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
-  if (pressed) {
-    set_matrix_line(keyboard_matrix, static_cast<byte>(cpc_key), true);
-    // Drive the SHIFT and CONTROL lines to exactly what the combination
-    // needs — a required modifier is held, an unneeded one is released.
+  set_matrix_line(keyboard_matrix, static_cast<byte>(cpc_key), pressed);
+  if (modifiers) {
     set_matrix_line(keyboard_matrix, kShiftScancode,
-                    (cpc_key & MOD_CPC_SHIFT) != 0);
+                    (*modifiers & MOD_CPC_SHIFT) != 0);
     set_matrix_line(keyboard_matrix, kControlScancode,
-                    (cpc_key & MOD_CPC_CTRL) != 0);
-  } else {
-    set_matrix_line(keyboard_matrix, static_cast<byte>(cpc_key), false);
-    if (release_modifiers) {
-      set_matrix_line(keyboard_matrix, kShiftScancode, false);
-      set_matrix_line(keyboard_matrix, kControlScancode, false);
-    }
+                    (*modifiers & MOD_CPC_CTRL) != 0);
   }
+}
+
+void applyKeypressDirect(CPCScancode cpc_key,
+                         std::atomic<byte> keyboard_matrix[], bool pressed,
+                         bool release_modifiers) {
+  applyKeyLines(cpc_key, keyboard_matrix, pressed,
+                keypress_modifiers(cpc_key, pressed, release_modifiers));
 }
 
 void applyKeypress(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
                    bool pressed, bool release_modifiers) {
-  if ((!CPC.paused) && (static_cast<byte>(cpc_key) != 0xff)) {
-    if (pressed) {
-      g_keyboard_manager.handle_keydown(cpc_key, keyboard_matrix);
-    } else {
-      g_keyboard_manager.handle_keyup(cpc_key, keyboard_matrix,
-                                      release_modifiers, dwFrameCountOverall);
-    }
+  if (static_cast<byte>(cpc_key) == kNoScancode) return;
+  // Paused: no new keys, but one that is down must still be able to come up,
+  // or it stays down once the CPC runs again.
+  if (CPC.paused && (pressed || !g_keyboard_manager.is_held(cpc_key))) return;
+  if (pressed) {
+    g_keyboard_manager.handle_keydown(cpc_key, keyboard_matrix);
+  } else {
+    g_keyboard_manager.handle_keyup(cpc_key, keyboard_matrix, release_modifiers,
+                                    dwFrameCountOverall);
   }
 }

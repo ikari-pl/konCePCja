@@ -512,6 +512,25 @@ TEST_F(RemoteSessionTest, ModifiersGoBeforeAPressAndAfterARelease) {
             (Log{"K2.5d", "K2.7d", "K8.5d", "K8.5u", "K2.5u", "K2.7u"}));
 }
 
+// SHIFT held on its own is a key like any other, and is still down when a key
+// typed with it comes up; a symbol that needs it up gets that meanwhile.
+TEST_F(RemoteSessionTest, AHeldShiftOutlivesTheKeysTypedWithIt) {
+  start_session();
+  remote::RemoteInputSink sink(session_, nullptr);
+  constexpr CPCScancode kShift = 0x25;
+  constexpr CPCScancode kAt = 0x32;  // '@', unshifted on the CPC
+  sink.key(kShift, true, true);
+  sink.key(kKeyA | MOD_CPC_SHIFT, true, true);
+  sink.key(kKeyA | MOD_CPC_SHIFT, false, true);
+  sink.key(kAt, true, true);
+  sink.key(kAt, false, true);
+  sink.key(kShift, false, true);
+  Log const want{"K2.5d", "K8.5d", "K8.5u", "K2.5u",
+                 "K3.2d", "K3.2u", "K2.5d", "K2.5u"};
+  ASSERT_TRUE(soon([&] { return input_.events().size() == want.size(); }));
+  EXPECT_EQ(input_.events(), want);
+}
+
 TEST_F(RemoteSessionTest, TheSinkSendsTheLinesTheLocalPathWrites) {
   start_session();
   remote::RemoteInputSink sink(session_, nullptr);

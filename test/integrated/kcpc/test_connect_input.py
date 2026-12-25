@@ -8,7 +8,8 @@ and keymap included); every check is made on the CORE, through its text IPC
 and a KCPC observer of its own:
 
 1. a key held in the frontend is down in the core's matrix (INPUT_STATE) and
-   up again when released; a shifted key holds SHIFT as a key of its own;
+   up again when released, Shift let go before it or not; a shifted key
+   (SPACE included) holds SHIFT as a key of its own;
 2. typed key by key, `poke 16384,123` RETURN reaches BASIC: the core runs
    frames between the presses (`wait vbl`) and memory says 123;
 3. text typed as paste and the virtual keyboard type it (`remote type`)
@@ -64,6 +65,8 @@ CONTROL = (2, 7)
 KEY_A = (8, 5)
 KEY_Q = (8, 3)
 KEY_K = (4, 5)
+KEY_2 = (8, 1)
+KEY_SPACE = (5, 7)
 CPC_F1 = (1, 5)
 JOY0_UP = (9, 0)
 KEY_DEL = (9, 7)
@@ -202,6 +205,24 @@ def connect_input(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             # Off the line again: DEL twice.
             rig.key('Backspace', {KEY_DEL})
             rig.key('Backspace', {KEY_DEL})
+
+            # Shift let go before the symbol key: '"' and "'" are different
+            # CPC keys, and what went down is what comes up. Pressed with
+            # no frame run, so nothing is typed.
+            frontend.ok("remote keydown ' shift")
+            rig.wait_lines({KEY_2, SHIFT}, 'the quote down')
+            frontend.ok("remote keyup '")
+            rig.wait_lines(set(), 'the quote up, Shift let go first')
+            # SPACE goes with SHIFT, as on a CPC, and comes up whether Shift
+            # is down by then or not.
+            frontend.ok('remote keydown Space shift')
+            rig.wait_lines({KEY_SPACE, SHIFT}, 'shifted space down')
+            frontend.ok('remote keyup Space')
+            rig.wait_lines(set(), 'shifted space up')
+            frontend.ok('remote keydown Space')
+            rig.wait_lines({KEY_SPACE}, 'space down')
+            frontend.ok('remote keyup Space shift')
+            rig.wait_lines(set(), 'space up, Shift down by then')
 
             # 2. Typed key by key, BASIC runs it.
             for name in ['p', 'o', 'k', 'e', 'Space', '1', '6', '3', '8',

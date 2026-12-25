@@ -493,7 +493,7 @@ and `g_frame_signal`, as the Z80 thread's do. The render thread never waits
 on the socket: it reads `koncpc_connect_status()` copies and posts requests.
 Pacing and reconnect decisions are pure (`src/remote_pacing.h`). Input goes
 through one seam, `input_sink()` (`src/input_sink.h`): a local machine's sink
-is today's `applyKeypress()`/`applyKeypressDirect()`/AutoTypeQueue calls, a
+is the keyboard manager (`applyKeypress()`) and the AutoTypeQueue, a
 frontend's (`src/remote_input.{h,cpp}`) queues KCPC `KEY`/`TEXT`/
 `KEYS_RELEASE` on the session, which sends them in order from its own thread
 (beads-3sp.4; the mouse and light gun are not sent yet). Everything else

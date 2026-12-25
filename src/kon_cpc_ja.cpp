@@ -6035,6 +6035,7 @@ int koncpc_main(int argc, char** argv) {
   bool bin_loaded = false;
 #ifdef KONCPC_SDL
   SDL_Event event;
+  HostKeys host_keys;
 #endif
   std::vector<std::string> slot_list;
 
@@ -6515,6 +6516,14 @@ int koncpc_main(int argc, char** argv) {
         continue;
       }
 
+      // A key that went down on the CPC comes up there whatever has the
+      // keyboard by now: Shift+F1 opens a window while Shift is still down.
+      if (event.type == SDL_EVENT_KEY_UP) {
+        if (auto const held = host_keys.release(event.key)) {
+          applyKeypress(*held, keyboard_matrix, false);
+        }
+      }
+
       // Feed event to the UI host (Dear ImGui in modern builds, no-op
       // in headless).  Was a direct ImGui_ImplSDL3_ProcessEvent call —
       // routed through IUiHost in P1.5.1 so the main loop doesn't
@@ -6677,7 +6686,10 @@ int koncpc_main(int argc, char** argv) {
                          event.key.key, static_cast<SDL_Keymod>(event.key.mod)))
               << " - CPC scancode: " << scancode);
           if (!(scancode & MOD_EMU_KEY)) {
-            applyKeypress(scancode, keyboard_matrix, true);
+            // A press the paused CPC drops is not down there.
+            if (!CPC.paused && host_keys.press(event.key, scancode)) {
+              applyKeypress(scancode, keyboard_matrix, true);
+            }
           } else if (!event.key.repeat) {
             // Emulator commands: fire on initial KEY_DOWN (not repeat, not
             // KEY_UP). One physical press = one command, no debounce needed.
@@ -6764,14 +6776,6 @@ int koncpc_main(int argc, char** argv) {
               default:
                 break;
             }
-          }
-        } break;
-
-        case SDL_EVENT_KEY_UP: {
-          CPCScancode const scancode = CPC.InputMapper->CPCscancodeFromKeysym(
-              event.key.key, event.key.mod);
-          if (!(scancode & MOD_EMU_KEY)) {
-            applyKeypress(scancode, keyboard_matrix, false);
           }
         } break;
 

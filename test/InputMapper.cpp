@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 #include "host_chords.h"
 #include "keyboard.h"
@@ -93,6 +94,63 @@ TEST_F(InputMapperTest, Keymapping) {
   ASSERT_EQ(0x35 | MOD_CPC_SHIFT,
             CPC.InputMapper->CPCscancodeFromKeysym(
                 static_cast<SDL_Keycode>(241), SDL_KMOD_LSHIFT));
+}
+
+// A CPC takes SHIFT with any key, so a host key bound without Shift only is
+// that key with SHIFT, in every shipped layout and on every CPC keyboard.
+TEST_F(InputMapperTest, ShiftWithAKeyBoundWithoutItSendsTheKeyShifted) {
+  std::pair<SDL_Keycode, CPC_KEYS> const keys[] = {
+      {SDLK_SPACE, CPC_SPACE},   {SDLK_RETURN, CPC_RETURN},
+      {SDLK_BACKSPACE, CPC_DEL}, {SDLK_TAB, CPC_TAB},
+      {SDLK_ESCAPE, CPC_ESC},    {SDLK_KP_0, CPC_F0},
+      {SDLK_KP_7, CPC_F7},       {SDLK_KP_ENTER, CPC_ENTER},
+      {SDLK_DELETE, CPC_CLR},
+  };
+  auto const mod = [](int bits) { return static_cast<SDL_Keymod>(bits); };
+  std::string const saved_layout = CPC.kbd_layout;
+  unsigned int const saved_keyboard = CPC.keyboard;
+  for (const std::string& layout :
+       InputMapper::host_layout_files(CPC.resources_path)) {
+    CPC.kbd_layout = layout;
+    CPC.InputMapper->init();
+    for (unsigned int keyboard = 0; keyboard < CPC_KEYBOARD_NUM; ++keyboard) {
+      CPC.keyboard = keyboard;
+      for (const auto& [host, cpc] : keys) {
+        SCOPED_TRACE(testing::Message() << layout << " keyboard " << keyboard
+                                        << " CPC key " << cpc);
+        InputMapper& m = *CPC.InputMapper;
+        CPCScancode const plain = m.CPCscancodeFromCPCkey(cpc);
+        EXPECT_EQ(plain, m.CPCscancodeFromKeysym(host, SDL_KMOD_NONE));
+        EXPECT_EQ(plain | MOD_CPC_SHIFT,
+                  m.CPCscancodeFromKeysym(host, SDL_KMOD_LSHIFT));
+        EXPECT_EQ(plain | MOD_CPC_CTRL,
+                  m.CPCscancodeFromKeysym(host, SDL_KMOD_LCTRL));
+        // CTRL + SHIFT + ESC is the CPC's reset.
+        EXPECT_EQ(plain | MOD_CPC_SHIFT | MOD_CPC_CTRL,
+                  m.CPCscancodeFromKeysym(
+                      host, mod(SDL_KMOD_LSHIFT | SDL_KMOD_LCTRL)));
+      }
+    }
+  }
+  CPC.keyboard = saved_keyboard;
+  CPC.kbd_layout = saved_layout;
+}
+
+// An emulator command is bound to exactly the keys its shortcut shows: F10
+// quits, Shift+F10 must not.
+TEST_F(InputMapperTest, ShiftDoesNotReachACommandBoundWithoutIt) {
+  CPC.kbd_layout = "keymap_us.map";
+  CPC.keyboard = 0;
+  CPC.InputMapper->init();
+  InputMapper& m = *CPC.InputMapper;
+  EXPECT_EQ(static_cast<CPCScancode>(KONCPC_EXIT),
+            m.CPCscancodeFromKeysym(SDLK_F10, SDL_KMOD_NONE));
+  EXPECT_EQ(0xFFu, m.CPCscancodeFromKeysym(SDLK_F10, SDL_KMOD_LSHIFT));
+  EXPECT_EQ(0xFFu, m.CPCscancodeFromKeysym(
+                       SDLK_F10, static_cast<SDL_Keymod>(SDL_KMOD_LSHIFT |
+                                                         SDL_KMOD_LCTRL)));
+  EXPECT_EQ(static_cast<CPCScancode>(KONCPC_NEXTDISKA),
+            m.CPCscancodeFromKeysym(SDLK_F5, SDL_KMOD_LSHIFT));
 }
 
 // Keystone: shortcut display strings are derived from the live binding map, so

@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,9 @@ namespace remote {
 // (low byte 0xFF); a line outside the ten rows the CPC scans is left out.
 std::vector<kcpc::KeyRequest> key_lines(CPCScancode key, bool pressed,
                                         bool release_modifiers);
+// The same for applyKeyLines(): SHIFT and CONTROL as `modifiers` says.
+std::vector<kcpc::KeyRequest> key_lines_with(
+    CPCScancode key, bool pressed, std::optional<CPCScancode> modifiers);
 
 // Text in the autocmd encoding of AutoTypeQueue::enqueue_legacy() (plain
 // characters, '\a' + a CPC key code, '\f' + an emulator command), as TEXT's
@@ -83,11 +87,14 @@ class RemoteInputSink final : public InputSink {
   void release_all();
 
  private:
+  // Queues text, and tells the user when it was not taken.
   InputQueued post(std::vector<InputOp> event);
   void tell(InputQueued why);
 
   Session& session_;
   Notice notice_;
+  std::mutex keys_mutex_;  // modifiers_, and the order keys are queued in
+  ModifierLines modifiers_;
   std::mutex mutex_;  // the three below: the window and the text IPC
   std::int64_t last_notice_ms_ = 0;
   InputQueued last_notice_ = InputQueued::kQueued;

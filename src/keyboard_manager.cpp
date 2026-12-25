@@ -1,6 +1,9 @@
 #include "keyboard_manager.h"
 
-#include "keyboard.h"  // for applyKeypressDirect
+#include <algorithm>
+#include <optional>
+
+#include "keyboard.h"  // for applyKeyLines
 
 extern t_CPC CPC;
 
@@ -15,6 +18,7 @@ KeyboardManager::KeyboardManager() {
 void KeyboardManager::handle_keydown(CPCScancode scancode,
                                      std::atomic<byte> keyboard_matrix[]) {
   if (static_cast<byte>(scancode) == 0xff) return;
+  std::scoped_lock const lock(mutex_);
 
   auto it = pending_releases.begin();
   while (it != pending_releases.end()) {
@@ -25,7 +29,7 @@ void KeyboardManager::handle_keydown(CPCScancode scancode,
     }
   }
 
-  applyKeypressDirect(scancode, keyboard_matrix, true, false);
+  applyKeyLines(scancode, keyboard_matrix, true, modifiers_.press(scancode));
 
   if (CPC.keyboard_support_mode == KeyboardSupportMode::BufferedUntilRead) {
     key_needs_scan[scancode] = true;
@@ -39,6 +43,7 @@ void KeyboardManager::handle_keyup(CPCScancode scancode,
                                    bool release_modifiers,
                                    dword current_frame) {
   if (static_cast<byte>(scancode) == 0xff) return;
+  std::scoped_lock const lock(mutex_);
 
   if (CPC.keyboard_support_mode == KeyboardSupportMode::Direct) {
     key_needs_scan.erase(scancode);
@@ -59,6 +64,7 @@ void KeyboardManager::handle_keyup(CPCScancode scancode,
 }
 
 void KeyboardManager::notify_scanned(int line) {
+  std::scoped_lock const lock(mutex_);
   line_scanned[line] = true;
   if (CPC.keyboard_support_mode == KeyboardSupportMode::BufferedUntilRead) {
     for (auto& pair : key_needs_scan) {
@@ -78,6 +84,7 @@ void KeyboardManager::notify_scanned(int line) {
 // it stays held until the frame that really scans it, instead of being released
 // (and dropped) on the strength of an unrelated same-row scan.
 void KeyboardManager::notify_scanned(int line, byte read_value) {
+  std::scoped_lock const lock(mutex_);
   line_scanned[line] = true;
   if (CPC.keyboard_support_mode == KeyboardSupportMode::BufferedUntilRead) {
     for (auto& pair : key_needs_scan) {
@@ -92,6 +99,7 @@ void KeyboardManager::notify_scanned(int line, byte read_value) {
 
 void KeyboardManager::update(std::atomic<byte> keyboard_matrix[],
                              dword current_frame) {
+  std::scoped_lock const lock(mutex_);
   if (pending_releases.empty()) return;
 
   auto it = pending_releases.begin();
@@ -123,5 +131,28 @@ void KeyboardManager::update(std::atomic<byte> keyboard_matrix[],
 void KeyboardManager::release_key(CPCScancode scancode,
                                   std::atomic<byte> keyboard_matrix[],
                                   bool release_modifiers) {
-  applyKeypressDirect(scancode, keyboard_matrix, false, release_modifiers);
+  CPCScancode const left = modifiers_.release(scancode);
+  applyKeyLines(
+      scancode, keyboard_matrix, false,
+      release_modifiers ? std::optional<CPCScancode>(left) : std::nullopt);
+}
+
+void KeyboardManager::apply_direct(CPCScancode scancode,
+                                   std::atomic<byte> keyboard_matrix[],
+                                   bool pressed, bool release_modifiers) {
+  std::scoped_lock const lock(mutex_);
+  if (pressed) {
+    applyKeyLines(scancode, keyboard_matrix, true, modifiers_.press(scancode));
+  } else {
+    release_key(scancode, keyboard_matrix, release_modifiers);
+  }
+}
+
+bool KeyboardManager::is_held(CPCScancode scancode) const {
+  std::scoped_lock const lock(mutex_);
+  if (!modifiers_.is_down(scancode)) return false;
+  return std::none_of(pending_releases.begin(), pending_releases.end(),
+                      [&](const PendingKeyRelease& pending) {
+                        return pending.scancode == scancode;
+                      });
 }
