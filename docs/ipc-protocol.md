@@ -32,9 +32,12 @@ A connection stays open for as many lines as the client sends, until it sends
 runs when the client closes its side. A line longer than 4 MiB is refused
 once with `ERR 400 line-too-long`, and the rest of it, up to its newline, is
 dropped rather than run as a command. Paths are UTF-8; on Windows a path that
-is not gets an error reply (`ERR 400 bad-path` from most commands). One connection
-is served at a time: a second client waits until the first is done, then is
-served.
+is not gets an error reply (`ERR 400 bad-path` from most commands). Up to 32
+connections are served at once; more wait until one closes. Commands still run
+one at a time, whoever sent them: the server takes one line from each client in
+turn, so the commands of one line are never mixed with another client's, and a
+command that waits (`wait`, `input key`, `step frame`) holds every client up
+until it ends. A client that leaves a reply unread for 10 s is dropped.
 
 The port is not an HTTP server, and a web page must not be able to drive the
 emulator through the browser. A line that is an HTTP request line (`GET /...`,
@@ -73,8 +76,9 @@ table, `load`. It does not replace this protocol. Its layouts may change
 until the remote GUI has shipped (major version 0): a client must be built
 from the same checkout as the core.
 
-The port is only the default: every server probes forward when its port is
-taken, so a stale instance can hold 6543 and the new one lands elsewhere. Read
+The port is only the default: every server tries the next ones when its port is
+taken (this one 6543 to 6552), so a stale instance can hold 6543 and the new
+one lands elsewhere. With the whole range taken the system picks a port. Read
 the real ports from the **startup manifest**, one YAML document the emulator
 prints on stdout once its servers are up:
 
@@ -129,7 +133,8 @@ nc localhost 6544       # connect — type to interact with the CPC
 - Input is fed through AutoTypeQueue with ANSI escape → CPC key mapping
 - Single client at a time; a new connection replaces the existing one as soon
   as it sends something, or after 300 ms of silence
-- Port probes forward up to +10 if 6544 is taken
+- When 6544 is taken it tries the next ports up to 6553, then lets the system
+  pick one
 - A connection that opens with an HTTP request (a web browser) is closed:
   nothing from it is typed, and a client that was connected stays
 - `telnet status` on the IPC port reports the actual port and whether a client
@@ -246,7 +251,7 @@ grammar has none, and the core refuses a condition it cannot parse), so
 `bp list` can join entries with one.
 | `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
 | `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |
-| `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the window as drawn |
+| `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the window as drawn. `ERR 503 no-frame` before the first frame, `ERR 500 write-failed` when the file cannot be written |
 | `help` | This list |
 
 Everything else is refused with `ERR 409 no-local-machine`: it would act on
@@ -338,7 +343,13 @@ entry added and delete a watchpoint by its row. So in a frontend:
 |---------|-------------|
 | `ping` | Returns `OK pong` |
 | `version` | Returns version string |
-| `help` | Lists all commands |
+| `help [command]` | Lists all commands, or explains one |
+| `disconnect` | Closes this connection; what follows it is not run |
+| `gui` | Whether the program draws a window: `OK gui=1 ...`, or `gui=0` with `--headless` (`SDL_VIDEODRIVER=dummy` still counts as a window) |
+| `telnet status` | The text console's port, and whether a client is connected |
+| `commands` | The command names, one per line after `OK` |
+| `metrics` | Timing averages of the last second, on one line: `frame_time_avg_us`, `display_time_avg_us`, `z80_time_avg_us`, `sleep_time_avg_us`, `audio_queue_avg_ms`, `audio_queue_min_ms`, `audio_underruns`, `audio_near_underruns` |
+| `plugins` | The video plugins: `OK count=N`, then a line `idx=I name=...` for each; `idx` is the `scr_style` value |
 | `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are saved as `disk eject` saves them |
 | `pause` | Pause emulation |
 | `run` | Resume emulation. `ERR 409 pause-lease-held` if a pause lease still owns the machine |
@@ -511,7 +522,10 @@ echo "iobp add 0xF400 0xFF00 in" | nc -w 1 localhost 6543
 
 ## Waiting
 
-All wait commands resume emulation, block until condition or timeout, then pause.
+`wait pc`, `wait mem` and `wait vbl` resume emulation, block until the condition
+or the timeout, then pause. `wait bp` changes nothing: it neither starts nor
+stops the machine, it waits for a hit of the machine as it runs, so send `run`
+first.
 
 | Command | Description |
 |---------|-------------|
@@ -537,9 +551,10 @@ CRC32 hashes for CI regression testing.
 
 | Command | Description |
 |---------|-------------|
-| `screenshot [path]` | Save the machine's canonical frame (the bytes `hash frame` hashes) as a PNG, each row shown twice: 768x544 RGBA in every build, whatever the window scale, scanline setting or video plugin. Copied between two frames, so a running machine gives one whole frame, never rows of two. With no path, the file goes to the screenshot directory under a timestamped name (as F3). `ERR 503 <why>` when the frame cannot be copied (`no-machine`, `shutting-down` or `busy`, as for `hash frame`), `ERR 500 write-failed` when the file cannot be written |
+| `screenshot [path]` | Save the machine's canonical frame (the bytes `hash frame` hashes) as a PNG, each row shown twice: 768x544 RGBA in every build, whatever the window scale, scanline setting or video plugin. Copied between two frames, so a running machine gives one whole frame, never rows of two. With no path, the file goes to the screenshot directory under a timestamped name (as F3), with the same errors. `ERR 503 <why>` when the frame cannot be copied (`no-machine`, `shutting-down` or `busy`, as for `hash frame`), `ERR 500 write-failed` when the file cannot be written |
+| `repaint [--screenshot <path>]` | Draw the screen again from the CRTC registers and video memory as they are now, without running the CPU; with a path, also save it as a PNG. `ERR 408 timeout` when no frame was drawn in time |
 | `screenshot window <path>` | Capture the emulator window on the next rendered frame. The UI-free build has no window: `ERR 503 no-window` `--headless` answers the same, at once. `OK` once the file is written; `ERR 500 write-failed` when it could not be, `ERR 504 timeout` when no frame was drawn within 5 s |
-| `snapshot save <path>` | Save emulator state (.sna) |
+| `snapshot save <path>` | Save emulator state (.sna). `ERR 500 snapshot-save` when it cannot be written, which includes a path that exists and is no file |
 | `snapshot load <path>` | Load emulator state (.sna). A successful load goes on the snapshot Recent list, as `load` does |
 
 ## Watchpoints
@@ -571,7 +586,7 @@ Load, manage, and query the global symbol table. Symbols appear in disassembly o
 
 | Command | Response |
 |---------|----------|
-| `sym load <file>` | `OK loaded=N` — merge symbols from .sym file |
+| `sym load <file>` | `OK loaded=N` — merge symbols from .sym file. `ERR 400 not-a-file` for a directory or a pipe, `ERR 400 file-too-large` above 16 MB |
 | `sym add <addr> <name>` | `OK` |
 | `sym del <name>` | `OK` |
 | `sym list [filter]` | `OK count=N\n  ADDR NAME\n ...` — optional substring filter |
@@ -624,6 +639,19 @@ echo "stack 8" | nc -w 1 localhost 6543
 | `disasm follow <addr>` | Recursive disassembly following jumps and calls from entry point. Includes symbol labels. |
 | `disasm refs <addr>` | Cross-reference search: find all CALL/JP/JR instructions targeting addr. Max 100 results. |
 
+## Assembler
+
+The source DevTools' Assembler window edits, assembled into memory.
+
+| Command | Description |
+|---------|-------------|
+| `asm text <source>` | Replace the source with the rest of the command |
+| `asm load <path>` | Replace it with a file |
+| `asm source` | Print it |
+| `asm assemble` | Assemble it and write the bytes: `OK bytes=N start=XXXX end=XXXX [warnings=N]`, where `end` is the address behind the last byte. The labels are added to the [symbols](#symbols) as they are spelt in the source; `EQU` and `DEFL` constants are not. With an error nothing is written: `ERR asm N errors` |
+| `asm errors` | Assemble without writing: `OK no-errors`, or one `line=N <message>` per error; warnings follow |
+| `asm symbols` | Every name and its value, constants included, in upper case: `OK START=4000 ...` |
+
 ## Input Replay
 
 ### Key names
@@ -645,6 +673,9 @@ Single characters work directly: `A`-`Z`, `a`-`z`, `0`-`9`, punctuation.
 | `input mouse move <dx> <dy>` | Relative mouse motion (mickeys) fed to the AMX/Symbiface mouse. Requires a mouse device enabled (`input.amx_mouse=1` or `peripheral.symbiface=1`), else `ERR 409`. |
 | `input mouse button <L\|M\|R> <down\|up>` | Press/release one mouse button. |
 | `input mouse buttons <mask>` | Set the whole SDL button mask at once (Left=1, Middle=2, Right=4). |
+| `input gun move <x> <y>` | Aim the light gun, in pixels of the window that shows the CPC screen. Requires a light gun (`input.lightgun`), else `ERR 409`. |
+| `input gun trigger <down\|up>` | Press or release the gun's trigger (with the Trojan gun, joystick 0's Fire 1 too). |
+| `input state [row]` | The keys held now: `OK held=<names>` (`(none)` for none), or for one matrix row (0-9) `OK row<N>=0x<byte> held=<names>`; a 0 bit is a pressed key. |
 
 > **Note:** `input type` routes through the same AutoTypeQueue as `autotype`, so WinAPE `~KEY~` tokens (`~ENTER~`, `~PAUSE n~`, `~SEMICOLON~`, ...) and newlines work identically in both commands.
 >
@@ -681,7 +712,7 @@ Ring-buffer recording of Z80 instruction execution.
 
 | Command | Description |
 |---------|-------------|
-| `frames dump <pattern> <count> [delay_cs]` | Advance N frames, saving output. If pattern ends in `.gif`, produces an animated GIF of the machine's canonical frame (the bytes `hash frame` hashes), each row shown twice: 768x544 in every build. Otherwise, saves a PNG per frame, as `screenshot` does (768x544, the frame that step stopped on). Max 10000 frames. A breakpoint that fires mid-recording ends it there: the reply counts the frames actually recorded (`OK frames=N` / `OK saved=N`) and the machine stays stopped for `wait bp`. A frame that cannot be copied is a failure, not a short recording: no GIF is written (the PNGs already saved stay) and the reply is `ERR 503 <why> frames=N of M` (N frames recorded of the M asked for; `<why>` is `no-machine`, `shutting-down` or `busy`, as for `hash frame`), and the same reasons without the count refuse a recording before its first frame. `ERR 409 frame-step-busy` while another frame step runs (see `step frame`); one that takes the counter mid-recording ends the recording there. A PNG that cannot be written ends the dump: `ERR 500 write-failed saved=N of M`. |
+| `frames dump <pattern> <count> [delay_cs]` | Advance N frames, saving output. If pattern ends in `.gif`, produces an animated GIF of the machine's canonical frame (the bytes `hash frame` hashes), each row shown twice: 768x544 in every build. Otherwise, saves a PNG per frame, as `screenshot` does (768x544, the frame that step stopped on). Max 10000 frames. A breakpoint that fires mid-recording ends it there: the reply counts the frames actually recorded (`OK frames=N` / `OK saved=N`) and the machine stays stopped for `wait bp`. A frame that cannot be copied is a failure, not a short recording: no GIF is written (the PNGs already saved stay) and the reply is `ERR 503 <why> frames=N of M` (N frames recorded of the M asked for; `<why>` is `no-machine`, `shutting-down` or `busy`, as for `hash frame`), and the same reasons without the count refuse a recording before its first frame. `ERR 409 frame-step-busy` while another frame step runs (see `step frame`); one that takes the counter mid-recording ends the recording there. `delay_cs` is a GIF's time per frame in 1/100 s, 1-65535 (default 2), else `ERR 400`. A frame the GIF cannot take ends it with nothing written: `ERR 500 gif-frame-failed frames=N of M`. A PNG that cannot be written ends the dump: `ERR 500 write-failed saved=N of M`. |
 
 **PNG mode** (default): Pattern uses printf `%d`/`%04d` for frame number, or `_NNNN.png` is appended. Returns `OK saved=N`.
 
@@ -1316,13 +1347,17 @@ echo "search asm jp *" | nc -w 1 localhost 6543
 
 | Code | Meaning |
 |------|---------|
-| `400` | Bad arguments or syntax |
+| `400` | Bad arguments or syntax, or an unknown command |
+| `403` | Not allowed: a path that leads out through `..`, a file that may not be written |
 | `404` | Resource not found |
 | `408` | Timeout |
+| `409` | Not possible in the state the machine or the server is in (`machine-not-ready`, `z80-not-idle`, `frame-step-busy`, `stopped-elsewhere`, a device that is not fitted, ...) |
 | `415` | Unsupported file format |
-| `500` | Internal error |
-| `501` | Command not implemented |
-| `503` | Service unavailable (e.g. no video surface) |
+| `500` | Internal error; a file that could not be written |
+| `502` | `--connect` frontends: the core's answer could not be read |
+| `503` | Service unavailable (no window, no machine, `shutting-down`) |
+| `504` | The main loop did not do the work in time |
+| `507` | No room: the serial receive queue is full |
 
 ## Typical Automation Workflow
 

@@ -5031,6 +5031,62 @@ def test_disc_and_tape_loaded_while_paused_both_arrive():
         return True
 
 
+def test_a_tape_loads_over_ipc_and_a_broken_one_is_refused():
+    """`load <tape>` puts it in the deck of the running machine; a file that
+    does not parse is an error, not an OK."""
+    print("Running tape load test...")
+    tapes = PROJECT_ROOT / 'test_tapes'
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        ok, deck = emu.ipc.send_command('tape status')
+        if not ok or 'attached=0' not in deck:
+            print(f"FAIL: a tape before any was loaded: {deck}")
+            return False
+        ok, resp = emu.ipc.send_command(f'load {tapes / "truncated-header.cdt"}')
+        if ok:
+            print(f"FAIL: a broken tape was taken: {resp}")
+            return False
+        ok, resp = emu.ipc.send_command(f'load {tapes / "valid-minimal.cdt"}')
+        emu.ipc.send_command('wait vbl 3 5000')
+        ok2, deck = emu.ipc.send_command('tape status')
+        if not ok or not ok2 or 'attached=1' not in deck:
+            print(f"FAIL: load={resp!r} deck={deck!r}")
+            return False
+    print("PASS: the tape is in the deck")
+    return True
+
+
+def test_every_command_is_in_the_protocol_document():
+    """docs/ipc-protocol.md describes each command the server registers, and
+    names every error code the server's source answers with."""
+    print("Running protocol document test...")
+    text = (PROJECT_ROOT / 'docs' / 'ipc-protocol.md').read_text(encoding='utf-8')
+    described = {m.group(1) for m in re.finditer(r'^\| `([a-z0-9]+)', text, re.M)}
+    codes = set(re.findall(r'^\| `(\d{3})` \|', text, re.M))
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        ok, resp = emu.ipc.send_command('commands')
+    commands = set(resp.split()) - {'OK'}
+    if not ok or len(commands) < 40:
+        print(f"FAIL: commands: {resp}")
+        return False
+    missing = sorted(commands - described)
+    sent = set()
+    for name in ('koncepcja_ipc_server.cpp', 'connect_mode.cpp'):
+        source = (PROJECT_ROOT / 'src' / name).read_text(encoding='utf-8')
+        sent |= set(re.findall(r'"ERR (\d{3})', source))
+    if missing or sent - codes:
+        print(f"FAIL: not in the document: commands {missing}, "
+              f"codes {sorted(sent - codes)}")
+        return False
+    print("PASS: every command and code is described")
+    return True
+
+
 def test_tape_from_the_command_line_is_in_the_deck():
     """A tape named on the command line is loaded before the machine is
     built, and a rebuild empties the deck: it must be put in both times."""
@@ -6825,6 +6881,8 @@ def main():
         test_disk_load_of_the_same_disc_keeps_its_writes,
         test_flux_disc_writes_survive_eject_and_exit,
         test_disc_and_tape_loaded_while_paused_both_arrive,
+        test_a_tape_loads_over_ipc_and_a_broken_one_is_refused,
+        test_every_command_is_in_the_protocol_document,
         test_tape_from_the_command_line_is_in_the_deck,
         test_disk_failed_load_does_not_redirect_write_back,
         test_zipped_disc_write_back_goes_beside_the_archive,

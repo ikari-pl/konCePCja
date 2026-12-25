@@ -83,10 +83,8 @@ extern t_PSG PSG;
 // legacy tape scope level (tape.cpp); engine=1 mirrors it
 
 namespace {
-// What a latched probe hit means. AGENTS.md: "enum class over int magic
-// numbers ... must use enum class, not bare int with comment-documented
-// constants." kFiltered/kBreak mirror the 0/1 the debug sync returns to the
-// main loop as EC_FRAME_COMPLETE / EC_BREAKPOINT.
+// What a latched probe hit means. kNone: there was none. kFiltered: its
+// condition or pass count says carry on. kBreak: stop the machine.
 enum class ProbeDisposition { kNone, kFiltered, kBreak };
 }  // namespace
 
