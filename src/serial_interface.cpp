@@ -841,10 +841,10 @@ void PlotterBackend::process_command() {
       response_queue_.push(static_cast<uint8_t>(c));
   }
   // OD; — Output Digitize/Dimensions: plotter responds with coordinates then
-  // '\r' HP 7470A plottable area: 0,0 to 10300,7650 (0.025mm/unit → 257×191mm ≈
+  // '\r' HP 7470A plottable area: 0,0 to 10900,7650 (0.025mm/unit → 272×191mm ≈
   // A4)
   else if (cmd.size() >= 2 && cmd[0] == 'O' && cmd[1] == 'D') {
-    for (char c : std::string("0,0,10300,7650\r"))
+    for (char c : std::string("0,0,10900,7650\r"))
       response_queue_.push(static_cast<uint8_t>(c));
   }
   // OI; — Output Identification: returns model string

@@ -74,6 +74,7 @@
 #include "m4board_http.h"
 #include "memory_bus.h"
 #include "memutils.h"
+#include "plotter_view.h"
 #include "quit_policy.h"
 #include "serial_interface.h"
 #include "smartwatch.h"
@@ -5611,18 +5612,11 @@ void record_frame_timing() {
 // this frame's events.
 void session_frame() {
   if (g_session.state() == SessionState::RECORDING) {
-    static uint8_t prev_matrix[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                                      0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                                      0xFF, 0xFF, 0xFF, 0xFF};
+    uint8_t rows[16];
     for (int row = 0; row < 16; row++) {
-      byte const cur = keyboard_matrix[row].load(std::memory_order_relaxed);
-      if (cur != prev_matrix[row]) {
-        // Encode as row in high byte, value in low byte
-        g_session.record_event(SessionEventType::KEY_DOWN,
-                               static_cast<uint16_t>((row << 8) | cur));
-        prev_matrix[row] = cur;
-      }
+      rows[row] = keyboard_matrix[row].load(std::memory_order_relaxed);
     }
+    g_session.record_keys(rows);
     g_session.record_frame_sync();
   }
 
@@ -5713,9 +5707,13 @@ void frame_epilogue() {
   // M4 Board activity LED countdown (1 per frame at 50fps)
   if (g_m4board.activity_frames > 0) g_m4board.activity_frames--;
 
+  // The page for the plotter preview, when it is open.
+  plotter_view_service_frame();
+
   // YM register recording: capture PSG state once per VBL
   if (g_ym_recorder.is_recording()) {
-    g_ym_recorder.capture_frame(PSG.RegisterAY.Index);
+    g_ym_recorder.capture_frame(PSG.RegisterAY.Index,
+                                subcycle_bridge_take_env_shape_written());
   }
 
   // AVI video: the machine's own frame, which stays still until the next

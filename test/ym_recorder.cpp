@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -80,12 +81,12 @@ TEST_F(YmRecorderTest, CaptureFrameStoresRegisters) {
   ASSERT_TRUE(err.empty());
 
   uint8_t regs1[14] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
-  recorder_.capture_frame(regs1);
+  recorder_.capture_frame(regs1, true);
   EXPECT_EQ(recorder_.frame_count(), 1u);
 
   uint8_t regs2[14] = {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6,
                        0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD};
-  recorder_.capture_frame(regs2);
+  recorder_.capture_frame(regs2, true);
   EXPECT_EQ(recorder_.frame_count(), 2u);
 
   uint32_t frames = recorder_.stop();
@@ -94,7 +95,7 @@ TEST_F(YmRecorderTest, CaptureFrameStoresRegisters) {
 
 TEST_F(YmRecorderTest, CaptureFrameIgnoredWhenNotRecording) {
   uint8_t regs[14] = {};
-  recorder_.capture_frame(regs);
+  recorder_.capture_frame(regs, true);
   EXPECT_EQ(recorder_.frame_count(), 0u);
 }
 
@@ -119,9 +120,9 @@ TEST_F(YmRecorderTest, Ym5FileHeaderFields) {
 
   // Capture 3 frames
   uint8_t regs[14] = {};
-  recorder_.capture_frame(regs);
-  recorder_.capture_frame(regs);
-  recorder_.capture_frame(regs);
+  recorder_.capture_frame(regs, true);
+  recorder_.capture_frame(regs, true);
+  recorder_.capture_frame(regs, true);
   recorder_.stop();
 
   auto data = read_file(path);
@@ -166,12 +167,12 @@ TEST_F(YmRecorderTest, Ym5FileInterleavedDataAndEndMarker) {
   // Frame 0: registers 0-13 = 0x10, 0x11, ..., 0x1D
   uint8_t regs0[14];
   for (int i = 0; i < 14; i++) regs0[i] = static_cast<uint8_t>(0x10 + i);
-  recorder_.capture_frame(regs0);
+  recorder_.capture_frame(regs0, true);
 
   // Frame 1: registers 0-13 = 0x20, 0x21, ..., 0x2D
   uint8_t regs1[14];
   for (int i = 0; i < 14; i++) regs1[i] = static_cast<uint8_t>(0x20 + i);
-  recorder_.capture_frame(regs1);
+  recorder_.capture_frame(regs1, true);
 
   recorder_.stop();
 
@@ -200,9 +201,39 @@ TEST_F(YmRecorderTest, Ym5FileInterleavedDataAndEndMarker) {
   EXPECT_EQ(data[data_start + 13 * num_frames + 0], 0x1D);
   EXPECT_EQ(data[data_start + 13 * num_frames + 1], 0x2D);
 
+  // A YM5 frame is 16 bytes: two more blocks, zero, then the end marker.
+  ASSERT_EQ(data.size(), data_start + 16 * num_frames + 4);
+  for (size_t i = 14 * num_frames; i < 16 * num_frames; ++i)
+    EXPECT_EQ(data[data_start + i], 0) << i;
+
   // End marker: "End!" at the very end
   size_t end_offset = data.size() - 4;
   EXPECT_TRUE(bytes_match(data, end_offset, "End!", 4));
+}
+
+// A player restarts the envelope at each value of register 13, and 0xFF
+// means the program did not write it in that frame.
+TEST_F(YmRecorderTest, HeldEnvelopeShapeIsStoredAsNotWritten) {
+  std::string const path = tmp_path("shape.ym");
+  ASSERT_TRUE(recorder_.start(path).empty());
+  uint8_t regs[14] = {};
+  regs[13] = 9;
+  recorder_.capture_frame(regs, false);  // no channel follows the envelope
+  regs[8] = 0x10;
+  recorder_.capture_frame(regs, false);  // one does: the player needs shape 9
+  recorder_.capture_frame(regs, false);  // held
+  recorder_.capture_frame(regs, true);   // written again, the same value
+  recorder_.capture_frame(regs, false);
+  regs[13] = 14;
+  recorder_.capture_frame(regs, true);
+  recorder_.capture_frame(regs, false);
+  ASSERT_EQ(recorder_.stop(), 7u);
+
+  auto const data = read_file(path);
+  size_t const at = 56 + (13 * 7);
+  ASSERT_GE(data.size(), at + 7);
+  std::vector<uint8_t> const shape(data.begin() + at, data.begin() + at + 7);
+  EXPECT_EQ(shape, (std::vector<uint8_t>{0xFF, 9, 0xFF, 9, 0xFF, 14, 0xFF}));
 }
 
 TEST_F(YmRecorderTest, Ym5FileEndMarkerWithZeroFrames) {
@@ -251,7 +282,7 @@ TEST_F(YmRecorderTest, DestructorStopsRecording) {
     auto err = local_rec.start(path);
     ASSERT_TRUE(err.empty());
     uint8_t regs[14] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
-    local_rec.capture_frame(regs);
+    local_rec.capture_frame(regs, true);
     // Destructor should call stop() and write the file
   }
 
@@ -287,7 +318,7 @@ TEST_F(YmRecorderTest, StopReportsAFileItCannotWrite) {
   std::string const path = (dir / "lost.ym").string();
   ASSERT_TRUE(recorder_.start(path).empty());
   uint8_t regs[14] = {};
-  recorder_.capture_frame(regs);
+  recorder_.capture_frame(regs, true);
   fs::remove_all(dir);  // the directory goes away mid-recording
   EXPECT_EQ(recorder_.stop(), 1u);
   EXPECT_FALSE(recorder_.error().empty());

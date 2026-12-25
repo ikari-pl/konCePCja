@@ -842,6 +842,10 @@ uint16_t subcycle_bridge_scanned_key_rows() {
   return g_bridge.active ? g_bridge.machine.take_key_scanned_rows() : 0;
 }
 
+bool subcycle_bridge_take_env_shape_written() {
+  return g_bridge.active && g_bridge.machine.take_env_shape_written();
+}
+
 void subcycle_bridge_disk_leds(bool& drive_a, bool& drive_b) {
   drive_a = drive_b = false;
   if (!g_bridge.active) return;

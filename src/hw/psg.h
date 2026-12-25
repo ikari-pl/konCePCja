@@ -76,6 +76,10 @@ uint8_t psg_fast_read(const Device* dev, uint8_t kbd_row, uint8_t row_ext);
  * input) since the last call — the host relays it to the KeyboardManager as
  * notify_scanned() for the BufferedUntilRead key-hold mode. */
 uint16_t psg_take_scanned_rows(const Device* dev);
+/* Take (read + clear) whether register 13, the envelope shape, was written
+ * since the last call. Each write restarts the envelope, so a recording must
+ * tell a write from the value just being held. */
+int psg_take_env_shape_written(const Device* dev);
 /* One 1 MHz sound step (tone/noise/envelope/mixer) — the clk.psg tick minus
  * the bus. The Fast audio loop pairs it with the machine's accumulator. */
 void psg_batch_step(const Device* dev);

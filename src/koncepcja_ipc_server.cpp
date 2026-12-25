@@ -2080,8 +2080,8 @@ void init_command_registry() {
       "Query and control the HP 7470A plotter emulation.\n"
       "  status: Show pen position, pen up/down, selected pen, segment count.\n"
       "  export: Export current drawing to SVG (default: plotter_output.svg).\n"
-      "          On failure: ERR 500 export-failed <cannot-open|write-error> "
-      "<OS reason>.\n"
+      "          On failure: ERR 500 export-failed "
+      "<cannot-open|write-error|machine-busy> <reason>.\n"
       "  clear:  Clear all drawn segments.");
 
   register_command(
@@ -6300,10 +6300,12 @@ std::string handle_command(const std::string& line) {
         // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
         // mutated (out-param/compound-assign/loop/reference)
         std::stringstream ss;
-        const PlotterViewStatus pv = plotter_view_status();
+        PlotterViewStatus pv;
+        if (!plotter_view_status(pv))
+          return err_with_context(409, "z80-not-idle");
         ss << "OK pen=" << pv.pen << " pen_down=" << (pv.pen_down ? 1 : 0)
-           << " x=" << pv.x << " y=" << pv.y
-           << " segments=" << plotter_view_segments().size() << "\n";
+           << " x=" << pv.x << " y=" << pv.y << " segments=" << pv.segments
+           << "\n";
         return ss.str();
       }
       if (parts[1] == "export") {
@@ -6322,7 +6324,7 @@ std::string handle_command(const std::string& line) {
                err.reason + "\n";
       }
       if (parts[1] == "clear") {
-        plotter_view_clear();
+        if (!plotter_view_clear()) return err_with_context(409, "z80-not-idle");
         return "OK\n";
       }
       return "ERR 400 usage: plotter (status|export [path]|clear)\n";
@@ -6867,6 +6869,7 @@ std::string handle_command(const std::string& line) {
     // --- Session recording/playback ---
     if (cmd == "session" && parts.size() >= 2) {
       if (parts[1] == "record" && parts.size() >= 3) {
+        if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
         // Saves a snapshot first, then starts recording
@@ -6882,6 +6885,7 @@ std::string handle_command(const std::string& line) {
         }
       }
       if (parts[1] == "play" && parts.size() >= 3) {
+        if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
         // Loads the embedded snapshot, then starts the replay
@@ -6901,6 +6905,8 @@ std::string handle_command(const std::string& line) {
         SessionState const was = g_session.state();
         if (was == SessionState::IDLE) return "ERR 400 no-active-session\n";
         if (!session_stop()) return err_with_context(409, "z80-not-idle");
+        if (was == SessionState::RECORDING && !g_session.error().empty())
+          return "ERR 500 write-failed " + g_session.error() + "\n";
         // Nothing counts any more, so these are the recording's totals.
         if (was == SessionState::RECORDING)
           return "OK stopped recording (frames=" +

@@ -1148,8 +1148,8 @@ working directory.
 
 | Command | Description |
 |---------|-------------|
-| `plotter status` | `OK pen=<n> pen_down=0\|1 x=<x> y=<y> segments=<n>` |
-| `plotter export [path]` | Write the current drawing as SVG (default `plotter_output.svg`). Reply `OK exported to <path>`. Errors: `ERR 403 path-traversal-blocked` (absolute path or `..`); `ERR 500 export-failed cannot-open <reason>` (the file could not be created); `ERR 500 export-failed write-error <reason>` (opened, but a write or the final flush failed, e.g. disk full). The token after `export-failed` is stable; `<reason>` is the OS's `strerror` text (locale-dependent, for humans) and runs to the end of the line |
+| `plotter status` | `OK pen=<n> pen_down=0\|1 x=<x> y=<y> segments=<n>`. `ERR 409 z80-not-idle` when the machine could not be read between two frames (also for `plotter clear`) |
+| `plotter export [path]` | Write the current drawing as SVG (default `plotter_output.svg`). Reply `OK exported to <path>`. Errors: `ERR 403 path-traversal-blocked` (absolute path or `..`); `ERR 500 export-failed cannot-open <reason>` (the file could not be created); `ERR 500 export-failed write-error <reason>` (opened, but a write or the final flush failed, e.g. disk full); `ERR 500 export-failed machine-busy <reason>` (the machine could not be read between two frames; no file is written). The token after `export-failed` is stable; for the first two `<reason>` is the OS's `strerror` text (locale-dependent, for humans) and runs to the end of the line |
 | `plotter clear` | Discard all drawn segments. `OK` |
 | `plotter` (no or unknown subcommand) | `ERR 400 usage: plotter (status\|export [path]\|clear)` |
 
@@ -1221,9 +1221,9 @@ Record and replay full emulator sessions (input events + state snapshots).
 
 | Command | Description |
 |---------|-------------|
-| `session record <path>` | Start recording. Saves a snapshot alongside the recording. |
+| `session record <path>` | Start recording. The file starts with a snapshot of the machine; nothing is written beside it. `ERR 403 path-traversal-blocked` for a path that leads out through `..` (also for `session play`) |
 | `session play <path>` | Start playback. Loads the embedded snapshot first. Returns `OK playing from <path> frames=N`. |
-| `session stop` | Stop recording or playback. A recording answers `OK stopped recording (frames=N events=N)` |
+| `session stop` | Stop recording or playback. A recording answers `OK stopped recording (frames=N events=N)`, or `ERR 500 write-failed <reason>` when it has ended but its file is not whole (e.g. the disc is full) |
 | `session status` | `OK state=idle\|recording\|playing frames=N events=N path=...` |
 
 ```bash

@@ -66,6 +66,12 @@ struct psg_state {
   uint32_t noise_lfsr = 1;  // seeded to 1 (never all-zero)
   uint8_t noise_out = 0;
 
+  // Register 13 was written since the last psg_take_env_shape_written(): the
+  // YM recorder needs the write itself, which restarts the envelope even when
+  // the value stays the same. Host bookkeeping like scanned_rows, in what was
+  // padding, so the saved state keeps its size and layout.
+  uint8_t env_shape_written = 0;
+
   // Envelope generator: ÷8 prescaler, 16-bit period counter, 32-step ramp.
   uint16_t env_div = 0;         // 0..kEnvPrescale-1
   uint16_t env_cnt = 0;         // counts to the envelope period
@@ -80,6 +86,9 @@ struct psg_state {
   // Keyboard columns per row (bit = 0 pressed). Live external input, not saved.
   uint8_t key_matrix[16];
 };
+
+static_assert(offsetof(psg_state, env_shape_written) + 1 ==
+              offsetof(psg_state, env_div));
 
 psg_state* self_of(void* self) { return static_cast<psg_state*>(self); }
 
@@ -223,9 +232,11 @@ void ay_apply(psg_state* p, bool bdir, bool bc1, uint8_t da) {
   } else if (bdir && !bc1) {  // write the selected register
     if (p->sel < 16) {
       p->reg[p->sel] = static_cast<uint8_t>(da & kRegMask[p->sel]);
-      if (p->sel == 13)
+      if (p->sel == 13) {
         env_restart(p);  // writing the shape restarts the envelope — ONCE per
                          // write event (edge semantics, see the shadow above)
+        p->env_shape_written = 1;
+      }
     }
   }
 }
@@ -315,6 +326,7 @@ void psg_save(const void* self, void* buf) {
   // tiers.
   std::memset(b + 1 + offsetof(psg_state, scanned_rows), 0,
               sizeof(psg_state::scanned_rows));
+  b[1 + offsetof(psg_state, env_shape_written)] = 0;  // likewise
 }
 void psg_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
@@ -432,6 +444,13 @@ uint8_t psg_fast_read(const Device* dev, uint8_t kbd_row, uint8_t row_ext) {
 // The host relays these to the KeyboardManager as notify_scanned() so
 // BufferedUntilRead releases a held key only once its row was scanned (the
 // engine=1 equivalent of the legacy per-read notify in the PPI I/O handler).
+int psg_take_env_shape_written(const Device* dev) {
+  psg_state* p = static_cast<psg_state*>(dev->self);
+  int const written = p->env_shape_written;
+  p->env_shape_written = 0;
+  return written;
+}
+
 uint16_t psg_take_scanned_rows(const Device* dev) {
   psg_state* p =
       const_cast<psg_state*>(static_cast<const psg_state*>(dev->self));

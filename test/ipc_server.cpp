@@ -33,6 +33,7 @@
 #include "devtools_ui.h"
 #include "emu_frame.h"
 #include "errors.h"
+#include "file_size_limit.h"
 #include "fileutils.h"
 #include "gfx_finder.h"
 #include "host_state.h"
@@ -1658,7 +1659,9 @@ TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   std::string const ksr = (dir / "run.ksr").string();
+  // The user's own file beside the recording: neither command touches it.
   std::string const sna = ksr + ".sna";
+  std::ofstream(sna) << "mine";
   TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
   ASSERT_TRUE(rom.started());
   ASSERT_EQ(SessionState::IDLE, g_session.state());
@@ -1672,12 +1675,11 @@ TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
   cpc_resume();
 
   refused_while_stuck("session record " + ksr);
-  EXPECT_FALSE(std::filesystem::exists(sna)) << "saved beside a running frame";
+  EXPECT_FALSE(std::filesystem::exists(ksr)) << "saved beside a running frame";
   EXPECT_EQ(SessionState::IDLE, g_session.state());
 
   EXPECT_EQ("OK recording to " + ksr + "\n",
             send_command("session record " + ksr));
-  EXPECT_TRUE(std::filesystem::exists(sna));
   EXPECT_EQ("ERR 400 session-already-active\n",
             send_command("session record " + ksr));
   g_session.record_frame_sync();
@@ -1687,20 +1689,39 @@ TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
             send_command("session stop"));
   EXPECT_EQ("ERR 400 no-active-session\n", send_command("session stop"));
 
-  std::filesystem::remove(sna);
   refused_while_stuck("session play " + ksr);
-  EXPECT_FALSE(std::filesystem::exists(sna)) << "the replay was started";
   EXPECT_EQ(SessionState::IDLE, g_session.state());
   EXPECT_EQ("OK playing from " + ksr + " frames=1\n",
             send_command("session play " + ksr));
   EXPECT_EQ("OK stopped playback\n", send_command("session stop"));
 
   std::string const missing = (dir / "none" / "run.ksr").string();
-  EXPECT_EQ("ERR 500 snapshot-save-failed\n",
+  EXPECT_EQ("ERR 500 record-start-failed\n",
             send_command("session record " + missing));
   EXPECT_EQ("ERR 500 playback-start-failed\n",
             send_command("session play " + missing));
+  EXPECT_EQ("ERR 403 path-traversal-blocked\n",
+            send_command("session record ../run.ksr"));
+  EXPECT_EQ("ERR 403 path-traversal-blocked\n",
+            send_command("session play ../run.ksr"));
   EXPECT_FALSE(CPC.paused);
+  std::string kept;
+  std::ifstream(sna) >> kept;
+  EXPECT_EQ("mine", kept);
+
+  if (ScopedFileSizeLimit::supported()) {
+    ASSERT_EQ("OK recording to " + ksr + "\n",
+              send_command("session record " + ksr));
+    std::string resp;
+    {
+      ScopedFileSizeLimit const limit(1024);  // the disc is full from here on
+      ASSERT_TRUE(limit.active());
+      g_session.record_frame_sync();
+      resp = send_command("session stop");
+    }
+    EXPECT_EQ(0u, resp.rfind("ERR 500 write-failed ", 0)) << resp;
+    EXPECT_EQ(SessionState::IDLE, g_session.state());
+  }
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }

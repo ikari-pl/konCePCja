@@ -179,6 +179,8 @@ class Machine {
   // host relays these to its KeyboardManager as notify_scanned() so a held key
   // releases only once its row was scanned (BufferedUntilRead under engine=1).
   uint16_t take_key_scanned_rows();
+  // Take whether the PSG's envelope shape was written since the last call.
+  bool take_env_shape_written();
   void key(uint8_t code, bool down);
 
   // Advance emulation until the video device completes one frame (bounded at

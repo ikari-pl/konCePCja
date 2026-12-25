@@ -24,8 +24,10 @@ class YmRecorder {
   RecordingStopResult stop_and_report();
 
   // Capture one frame of PSG register data (14 registers).
-  // Call once per VBL.
-  void capture_frame(const uint8_t* regs);
+  // Call once per VBL. `shape_written`: the program wrote register 13 during
+  // the frame. A player restarts the envelope at every value it finds there,
+  // so a frame that only holds the shape is stored as 0xFF, "not written".
+  void capture_frame(const uint8_t* regs, bool shape_written);
 
   // Lock-free: the frame runner asks this every frame.
   bool is_recording() const { return active_.load(std::memory_order_relaxed); }
@@ -38,9 +40,15 @@ class YmRecorder {
 
  private:
   static constexpr int NUM_REGISTERS = 14;
+  // A YM5 frame is 16 bytes: the last two carry timer effects of the Atari
+  // ST, which the CPC does not have. Written as zeros.
+  static constexpr int NUM_FILE_REGISTERS = 16;
+  static constexpr int ENV_SHAPE = 13;
+  static constexpr uint8_t SHAPE_NOT_WRITTEN = 0xFF;
 
   std::string path_;
   std::vector<std::array<uint8_t, 14>> frames_;
+  int stored_shape_ = -1;  // the last shape stored in frames_, -1 none yet
   bool recording_ = false;
   std::string error_;
   std::atomic<bool> active_{false};

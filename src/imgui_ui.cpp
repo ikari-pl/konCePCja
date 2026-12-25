@@ -6569,6 +6569,96 @@ void imgui_render_serial_terminal() {
 // Plotter Preview Window
 // ─────────────────────────────────────────────────
 
+namespace {
+
+// A line, circle or arc: `at(t)` is its point at t = 0..1, `length` its length
+// and `dash` its pattern, both in plotter units; `scale` is pixels per unit.
+template <typename At>
+void draw_plot_curve(ImDrawList* dl, const At& at, float length, int points,
+                     const PlotDash& dash, float scale, ImU32 col) {
+  auto const stroke = [&](float t0, float t1) {
+    int const n = std::max(
+        1, static_cast<int>(std::ceil((t1 - t0) * static_cast<float>(points))));
+    for (int i = 0; i <= n; ++i)
+      dl->PathLineTo(
+          at(t0 + ((t1 - t0) * static_cast<float>(i) / static_cast<float>(n))));
+    dl->PathStroke(col, 0, 1.5f);
+  };
+  // A pattern finer than the pixels would only cost time. So would more
+  // repeats than any curve on the paper has, and a length far beyond the
+  // pattern's would leave `pos` where it is when a dash is added.
+  constexpr float kMaxRepeats = 20000;
+  if (dash.count == 0 || length <= 0 || dash.total * scale < 3.0f ||
+      length > dash.total * kMaxRepeats) {
+    stroke(0, 1);
+    return;
+  }
+  float pos = -dash.offset;
+  while (pos < length) {
+    for (int i = 0; i < dash.count && pos < length; ++i) {
+      float const end = pos + dash.len[i];
+      if (i % 2 == 0 && end >= 0) {
+        if (dash.len[i] <= 0)
+          dl->AddCircleFilled(at(pos / length), 1.0f, col);
+        else
+          stroke(std::max(pos, 0.0f) / length, std::min(end, length) / length);
+      }
+      pos = end;
+    }
+  }
+}
+
+// The sheet with its top left corner at (ox, oy).
+void draw_plotter_page(ImDrawList* dl, const std::vector<PlotSegment>& segments,
+                       float ox, float oy, float scale) {
+  ImVec2 const p0(ox, oy);
+  ImVec2 const p1(ox + (HPGL_MAX_X * scale), oy + (HPGL_MAX_Y * scale));
+  dl->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 255));
+  dl->AddRect(p0, p1, IM_COL32(180, 180, 180, 255));
+
+  auto const at = [&](float x, float y) {
+    return ImVec2(ox + (x * scale), oy + ((HPGL_MAX_Y - y) * scale));
+  };
+  PlotDasher dashers[2];  // one for each pen, as in the SVG
+  for (const auto& seg : segments) {
+    ImU32 const col =
+        seg.pen == 2 ? IM_COL32(200, 0, 0, 255) : IM_COL32(0, 0, 0, 255);
+    PlotDash const dash = dashers[seg.pen == 2 ? 1 : 0].next(seg);
+    switch (seg.type) {
+      case PlotPrimitive::Line:
+        draw_plot_curve(
+            dl,
+            [&](float t) {
+              return at(seg.x1 + ((seg.x2 - seg.x1) * t),
+                        seg.y1 + ((seg.y2 - seg.y1) * t));
+            },
+            std::hypot(seg.x2 - seg.x1, seg.y2 - seg.y1), 1, dash, scale, col);
+        break;
+      case PlotPrimitive::Circle:
+      case PlotPrimitive::Arc: {
+        bool const circle = seg.type == PlotPrimitive::Circle;
+        float const rad = 3.14159265f / 180.0f;
+        float const from = circle ? 0.0f : seg.start_angle * rad;
+        float const turn = (circle ? 360.0f : seg.sweep_angle) * rad;
+        draw_plot_curve(
+            dl,
+            [&](float t) {
+              float const a = from + (turn * t);
+              return at(seg.x1 + (seg.radius * std::cos(a)),
+                        seg.y1 + (seg.radius * std::sin(a)));
+            },
+            std::abs(turn) * seg.radius, 64, dash, scale, col);
+        break;
+      }
+      case PlotPrimitive::Label:
+        dl->AddText(at(seg.x1, seg.y1), col, seg.text.c_str());
+        break;
+    }
+  }
+}
+
+}  // namespace
+
 void imgui_render_plotter_preview() {
   ImGui::SetNextWindowSize(ImVec2(ui_dpi_px(600), ui_dpi_px(500)),
                            ImGuiCond_FirstUseEver);
@@ -6577,8 +6667,9 @@ void imgui_render_plotter_preview() {
     return;
   }
 
-  const auto& segments = plotter_view_segments();
-  const PlotterViewStatus pv = plotter_view_status();
+  const PlotterPage& page = plotter_view_page();
+  const auto& segments = page.segments;
+  const PlotterViewStatus& pv = page.status;
 
   // Toolbar
   ImGui::Text("Segments: %zu | Pen: %d %s | Pos: %.0f, %.0f", segments.size(),
@@ -6597,7 +6688,8 @@ void imgui_render_plotter_preview() {
   }
   ImGui::SameLine();
   if (ImGui::SmallButton("Clear")) {
-    plotter_view_clear();
+    if (!plotter_view_clear())
+      imgui_toast_error("The plotter's page was not cleared: machine busy");
   }
 
   ImGui::Separator();
@@ -6635,51 +6727,7 @@ void imgui_render_plotter_preview() {
       "plotter", canvas_w, canvas_h, segments.size(),
       [&segments, fbo_ox, fbo_oy, scale](ImDrawList* fdl, int /*w*/,
                                          int /*h*/) {
-        const ImVec2 fp0(fbo_ox, fbo_oy);
-        const ImVec2 fp1(fbo_ox + (HPGL_MAX_X * scale),
-                         fbo_oy + (HPGL_MAX_Y * scale));
-        fdl->AddRectFilled(fp0, fp1, IM_COL32(255, 255, 255, 255));
-        fdl->AddRect(fp0, fp1, IM_COL32(180, 180, 180, 255));
-
-        auto pen_col = [](int pen) -> ImU32 {
-          return (pen == 2) ? IM_COL32(200, 0, 0, 255) : IM_COL32(0, 0, 0, 255);
-        };
-        for (const auto& seg : segments) {
-          ImU32 const col = pen_col(seg.pen);
-          switch (seg.type) {
-            case PlotPrimitive::Line: {
-              ImVec2 const a(fbo_ox + (seg.x1 * scale),
-                             fbo_oy + ((HPGL_MAX_Y - seg.y1) * scale));
-              ImVec2 const b(fbo_ox + (seg.x2 * scale),
-                             fbo_oy + ((HPGL_MAX_Y - seg.y2) * scale));
-              fdl->AddLine(a, b, col, 1.5f);
-              break;
-            }
-            case PlotPrimitive::Circle: {
-              ImVec2 const c(fbo_ox + (seg.x1 * scale),
-                             fbo_oy + ((HPGL_MAX_Y - seg.y1) * scale));
-              fdl->AddCircle(c, seg.radius * scale, col, 64, 1.5f);
-              break;
-            }
-            case PlotPrimitive::Arc: {
-              ImVec2 const c(fbo_ox + (seg.x1 * scale),
-                             fbo_oy + ((HPGL_MAX_Y - seg.y1) * scale));
-              float sa = -seg.start_angle * (3.14159265f / 180.0f);
-              float ea =
-                  -(seg.start_angle + seg.sweep_angle) * (3.14159265f / 180.0f);
-              if (sa > ea) std::swap(sa, ea);
-              fdl->PathArcTo(c, seg.radius * scale, sa, ea, 64);
-              fdl->PathStroke(col, 0, 1.5f);
-              break;
-            }
-            case PlotPrimitive::Label: {
-              ImVec2 const pos(fbo_ox + (seg.x1 * scale),
-                               fbo_oy + ((HPGL_MAX_Y - seg.y1) * scale));
-              fdl->AddText(pos, col, seg.text.c_str());
-              break;
-            }
-          }
-        }
+        draw_plotter_page(fdl, segments, fbo_ox, fbo_oy, scale);
       });
 
   if (fbo_tex) {
@@ -6690,59 +6738,14 @@ void imgui_render_plotter_preview() {
         ImVec2(0, 1), ImVec2(1, 0));
   } else {
     // SDL_Renderer fallback: draw per-frame (no FBO support).
-    ImVec2 const p0(ox, oy);
-    ImVec2 const p1(ox + (HPGL_MAX_X * scale), oy + (HPGL_MAX_Y * scale));
-    dl->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 255));
-    dl->AddRect(p0, p1, IM_COL32(180, 180, 180, 255));
-
-    auto pen_col = [](int pen) -> ImU32 {
-      return (pen == 2) ? IM_COL32(200, 0, 0, 255) : IM_COL32(0, 0, 0, 255);
-    };
-    for (const auto& seg : segments) {
-      ImU32 const col = pen_col(seg.pen);
-      switch (seg.type) {
-        case PlotPrimitive::Line: {
-          ImVec2 const a(ox + (seg.x1 * scale),
-                         oy + ((HPGL_MAX_Y - seg.y1) * scale));
-          ImVec2 const b(ox + (seg.x2 * scale),
-                         oy + ((HPGL_MAX_Y - seg.y2) * scale));
-          dl->AddLine(a, b, col, 1.5f);
-          break;
-        }
-        case PlotPrimitive::Circle: {
-          ImVec2 const c(ox + (seg.x1 * scale),
-                         oy + ((HPGL_MAX_Y - seg.y1) * scale));
-          dl->AddCircle(c, seg.radius * scale, col, 64, 1.5f);
-          break;
-        }
-        case PlotPrimitive::Arc: {
-          ImVec2 const c(ox + (seg.x1 * scale),
-                         oy + ((HPGL_MAX_Y - seg.y1) * scale));
-          float sa = -seg.start_angle * (3.14159265f / 180.0f);
-          float ea =
-              -(seg.start_angle + seg.sweep_angle) * (3.14159265f / 180.0f);
-          if (sa > ea) std::swap(sa, ea);
-          dl->PathArcTo(c, seg.radius * scale, sa, ea, 64);
-          dl->PathStroke(col, 0, 1.5f);
-          break;
-        }
-        case PlotPrimitive::Label: {
-          ImVec2 const pos(ox + (seg.x1 * scale),
-                           oy + ((HPGL_MAX_Y - seg.y1) * scale));
-          dl->AddText(pos, col, seg.text.c_str());
-          break;
-        }
-      }
-    }
+    draw_plotter_page(dl, segments, ox, oy, scale);
   }
 
   // Current pen position indicator
-  const PlotterViewStatus pvpen = plotter_view_status();
-  if (pvpen.pen > 0) {
-    ImVec2 const pp(ox + (pvpen.x * scale),
-                    oy + ((HPGL_MAX_Y - pvpen.y) * scale));
-    ImU32 const pc = pvpen.pen_down ? IM_COL32(0, 180, 0, 255)
-                                    : IM_COL32(100, 100, 255, 255);
+  if (pv.pen > 0) {
+    ImVec2 const pp(ox + (pv.x * scale), oy + ((HPGL_MAX_Y - pv.y) * scale));
+    ImU32 const pc =
+        pv.pen_down ? IM_COL32(0, 180, 0, 255) : IM_COL32(100, 100, 255, 255);
     dl->AddCircleFilled(pp, 3.0f, pc);
   }
 

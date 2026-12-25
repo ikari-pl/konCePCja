@@ -14,7 +14,7 @@ The hardware itself: one **Device** per chip or expansion board, modelled at the
 | `board.h`, `board.cpp` | `Board`: the device list plus the committed `Bus`. `board_tick()` advances one master cycle; `BOARD_MAX_DEVICES` is 24. |
 | `z80.*`, `crtc.*`, `gate_array.*`, `ppi.*`, `psg.*`, `memory.*`, `fdc.*`, `tape.*`, `asic.*` | The core chips: CPU, CRTC 6845, Gate Array, PPI 8255, AY-3-8912, memory map and banking, uPD765A, cassette deck, 6128+ ASIC. |
 | `video.*` | Pixel path (pure functions: MA/RA to address, per-mode decode, palette, line renderer); also exposed as a Device. |
-| `mf2.*`, `m4.*`, `symbiface.*`, `amx.*`, `amdrum.*`, `smartwatch.*`, `rs232.*`, `printer.*`, `light_gun.*`, `plotter_hp7470a.*` | Expansion boards and peripherals, each a Device with its own spec in `docs/hardware/`. |
+| `mf2.*`, `m4.*`, `symbiface.*`, `amx.*`, `amdrum.*`, `smartwatch.*`, `rs232.*`, `printer.*`, `light_gun.*`, `plotter_hp7470a.*` (`plotter_page.h` is its geometry, shared with `src/plotter.cpp`) | Expansion boards and peripherals, each a Device with its own spec in `docs/hardware/`. |
 | `probe.*`, `cpct_tap.*` | Bench equipment: the ICE-style breakpoint/watchpoint probe and the CPCT bus trace tap. They watch the committed bus and drive nothing. |
 | `flux.*`, `a2r.*` | Pure functions, no Device: SCP flux to DSK conversion, and A2R to SCP transcoding. |
 | `state_load.h` | Helpers every `load()` uses to put copied bytes back in range (see below). |
