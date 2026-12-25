@@ -1,11 +1,8 @@
 /* plotter_hp7470a.cpp — the HP 7470A plotter Device. See
  * docs/hardware/plotter-device.md and plotter_hp7470a.h.
  *
- * The HP-GL parser is transplanted logic-for-logic from the legacy
- * src/plotter.cpp HpglPlotter (the parity oracle, acid test 1): the same
- * byte filter (control chars dropped — ESC sequences fall apart into ignored
- * fragments exactly as they do on the oracle), the same handler bodies, and
- * the parameter format, clipping and label layout both take from
+ * The HP-GL parser drops control characters, so ESC sequences fall apart into
+ * fragments it ignores; the parameter format, clipping and label layout are in
  * plotter_page.h. Around it: UART engines adapted from rs232.cpp (roles
  * reversed — the plotter receives on serial.txd and transmits on serial.rxd),
  * the 255-byte input buffer, XON/XOFF, and the query responder. */
@@ -100,7 +97,7 @@ struct plotter_state {
   uint8_t error = 0;            // what OE answers and clears: 0 none, 1 unknown
                                 // instruction, 2 too few parameters
 
-  // HP-GL parser (the legacy HpglPlotter, flattened)
+  // HP-GL parser
   char cmd[CMDBUF_SIZE] = {0};
   uint16_t cmd_len = 0;
   char label[CMDBUF_SIZE] = {0};
@@ -165,7 +162,7 @@ void draw(plotter_state* s, PlotSeg seg) {
       [s](const PlotSeg& part) { seg_push(s, part); });
 }
 
-// ── coordinate transform (legacy tx/ty) ──────────────────────────────────
+// ── coordinate transform ─────────────────────────────────────────────────
 
 float txf(const plotter_state* s, float x) {
   if (!s->scaling_active) return x;
@@ -209,7 +206,7 @@ void move_to(plotter_state* s, float x, float y) {
   s->pen_y = y;
 }
 
-// ── command handlers (legacy bodies, flattened) ──────────────────────────
+// ── command handlers ─────────────────────────────────────────────────────
 
 void default_p1p2(plotter_state* s) {
   s->p1_x = plotter_page::kP1X;
@@ -582,7 +579,7 @@ int params_needed(char m0, char m1) {
   return m0 == 'C' && m1 == 'I' ? 1 : 0;
 }
 
-// ── command dispatch (legacy process_command) ────────────────────────────
+// ── command dispatch ─────────────────────────────────────────────────────
 
 void process_command(plotter_state* s, const char* cmd, uint16_t len) {
   if (len < 2) return;
@@ -605,7 +602,7 @@ void process_command(plotter_state* s, const char* cmd, uint16_t len) {
   }
   if (m0 == 'L' && m1 == 'B') {
     // Reached only via a ';'-terminated LB (the byte feed normally switches
-    // to label mode at the mnemonic) — kept for oracle fidelity.
+    // to label mode at the mnemonic).
     s->in_label = 1;
     s->label_open = 0;
     uint16_t const copy = plen < CMDBUF_SIZE ? plen : CMDBUF_SIZE - 1;
@@ -685,7 +682,7 @@ void points_so_far(plotter_state* s, char c) {
   s->cmd_len = 2;
 }
 
-// ── byte feed (legacy feed_byte) ─────────────────────────────────────────
+// ── byte feed ────────────────────────────────────────────────────────────
 
 void parser_feed(plotter_state* s, uint8_t byte) {
   char const c = static_cast<char>(byte);
@@ -717,7 +714,7 @@ void parser_feed(plotter_state* s, uint8_t byte) {
     run_command();
     return;
   }
-  // A query is also answered at a CR, LF or ':' (the legacy PlotterBackend):
+  // A query is also answered at a CR, LF or ':' since
   // the program that sent it sends nothing more until the reply is there.
   if ((c == '\r' || c == '\n' || c == ':') && s->cmd_len >= 2 &&
       toupper(static_cast<unsigned char>(s->cmd[0])) == 'O') {
@@ -759,8 +756,7 @@ uint16_t in_free(const plotter_state* s) {
 void on_receive_byte(plotter_state* s, uint8_t byte) {
   if (byte == ENQ) {
     // Buffer-space query, answered immediately (bypasses the buffer):
-    // decimal free space capped at 128 + CR — "128\r" on an idle plotter,
-    // the oracle's constant.
+    // decimal free space capped at 128 + CR — "128\r" on an idle plotter.
     char buf[8];
     unsigned free_now = in_free(s);
     free_now = std::min<unsigned int>(free_now, 128);

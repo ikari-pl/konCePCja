@@ -1,5 +1,5 @@
-/* plotter_hp7470a_test.cpp — the HP 7470A plotter Device: the parser-parity
- * oracle against the legacy HpglPlotter (acid test 1), the response protocol
+/* plotter_hp7470a_test.cpp — the HP 7470A plotter Device: the HP-GL parser
+ * against recorded pages (acid test 1), the response protocol
  * end-to-end through the RS232 card on the same board (acid 2), XON/XOFF
  * thresholds, and a mid-plot snapshot. See docs/hardware/plotter-device.md. */
 
@@ -17,7 +17,6 @@
 #include "hw/board.h"
 #include "hw/plotter_page.h"
 #include "hw/rs232.h"
-#include "plotter.h"  // the legacy oracle
 
 namespace {
 
@@ -69,37 +68,49 @@ void feed_paced(PlotterRig& rig, const std::string& bytes) {
   for (uint32_t i = 0; i < 3 * DRAIN_TIME; i++) rig.tick(true);
 }
 
-// ── the parity comparison ────────────────────────────────────────────────
+// ── the page, checked against a recorded one ─────────────────────────────
 
-void expect_parity(const std::string& hpgl) {
-  HpglPlotter oracle;
-  oracle.clear();
-  for (char c : hpgl) oracle.feed_byte(static_cast<uint8_t>(c));
+using plotter_page::kArc;
+using plotter_page::kCircle;
+using plotter_page::kLabel;
+using plotter_page::kLine;
 
+struct Want {
+  plotter_page::SegType type;
+  int pen;
+  float x1, y1, x2, y2, radius, start_angle, sweep_angle;
+  const char* text = "";
+  float char_height = 0.269f;
+};
+
+// Feeds `hpgl` and compares the page, solid lines all of it, with `want`. The
+// pages below were recorded from a second, independent HP-GL parser, the one
+// the emulator had before the Device.
+void expect_page(const std::string& hpgl, const std::vector<Want>& want) {
   PlotterRig rig;
   make_plotter_rig(rig);
   feed_paced(rig, hpgl);
-
   const PlotSeg* segs = nullptr;
   const size_t n = plotter_hp7470a_segments(&rig.dev, &segs);
-  const auto& oseg = oracle.segments();
-  ASSERT_EQ(n, oseg.size()) << "segment count diverged for: " << hpgl;
+  ASSERT_EQ(n, want.size()) << hpgl;
   for (size_t i = 0; i < n; i++) {
     SCOPED_TRACE("segment " + std::to_string(i) + " of: " + hpgl);
-    EXPECT_EQ(static_cast<int>(segs[i].type), static_cast<int>(oseg[i].type));
-    EXPECT_EQ(static_cast<int>(segs[i].pen), oseg[i].pen);
-    EXPECT_EQ(static_cast<int>(segs[i].line_type), oseg[i].line_type);
-    EXPECT_FLOAT_EQ(segs[i].x1, oseg[i].x1);
-    EXPECT_FLOAT_EQ(segs[i].y1, oseg[i].y1);
-    EXPECT_FLOAT_EQ(segs[i].x2, oseg[i].x2);
-    EXPECT_FLOAT_EQ(segs[i].y2, oseg[i].y2);
-    EXPECT_FLOAT_EQ(segs[i].radius, oseg[i].radius);
-    EXPECT_FLOAT_EQ(segs[i].start_angle, oseg[i].start_angle);
-    EXPECT_FLOAT_EQ(segs[i].sweep_angle, oseg[i].sweep_angle);
-    EXPECT_STREQ(segs[i].text, oseg[i].text.c_str());
-    EXPECT_FLOAT_EQ(segs[i].pattern_len, oseg[i].pattern_len);
-    if (oseg[i].type == PlotPrimitive::Label) {
-      EXPECT_FLOAT_EQ(segs[i].char_height, oseg[i].char_height);
+    const PlotSeg& s = segs[i];
+    const Want& w = want[i];
+    EXPECT_EQ(static_cast<int>(s.type), static_cast<int>(w.type));
+    EXPECT_EQ(static_cast<int>(s.pen), w.pen);
+    EXPECT_EQ(static_cast<int>(s.line_type), -1);
+    EXPECT_NEAR(s.x1, w.x1, 0.001f);
+    EXPECT_NEAR(s.y1, w.y1, 0.001f);
+    EXPECT_NEAR(s.x2, w.x2, 0.001f);
+    EXPECT_NEAR(s.y2, w.y2, 0.001f);
+    EXPECT_NEAR(s.radius, w.radius, 0.001f);
+    EXPECT_NEAR(s.start_angle, w.start_angle, 0.001f);
+    EXPECT_NEAR(s.sweep_angle, w.sweep_angle, 0.001f);
+    EXPECT_FLOAT_EQ(s.pattern_len, 0);
+    EXPECT_STREQ(s.text, w.text);
+    if (w.type == kLabel) {
+      EXPECT_FLOAT_EQ(s.char_height, w.char_height);
     }
   }
 }
@@ -226,26 +237,48 @@ struct Sniffer {
 
 }  // namespace
 
-// ── acid 1: the parser-parity oracle ─────────────────────────────────────
+// ── acid 1: the HP-GL parser ─────────────────────────────────────────────
 
-TEST(PlotterHp7470a, ParityFullCommandSet) {
-  expect_parity(
+TEST(PlotterHp7470a, FullCommandSet) {
+  expect_page(
       "IN;SP1;PA100,100;PD;PA500,100,500,500;PU;CI250;AA400,400,90;"
       "EA600,600;LT2;PA0,0;PR50,50;LBHello\x03"
       "DT*;SP1;PD;LBWorld*PU;SC0,100,0,100;IP100,100,900,900;"
       "IW0,0,5000,5000;DF;AR100,100,45;ER200,200;SI0.5,0.7;DI0,1;"
-      "SP2;PD;PA1000,1000;PU;");
+      "SP2;PD;PA1000,1000;PU;",
+      {
+          {kLine, 1, 100, 100, 500, 100, 0, 0, 0},
+          {kLine, 1, 500, 100, 500, 500, 0, 0, 0},
+          {kCircle, 1, 500, 500, 0, 0, 250, 0, 0},
+          {kArc, 1, 400, 400, 0, 0, 141.4214f, 45, 90},
+          {kLine, 1, 300, 500, 600, 500, 0, 0, 0},
+          {kLine, 1, 600, 500, 600, 600, 0, 0, 0},
+          {kLine, 1, 600, 600, 300, 600, 0, 0, 0},
+          {kLine, 1, 300, 600, 300, 500, 0, 0, 0},
+          {kLabel, 1, 50, 50, 0, 0, 0, 0, 0, "Hello"},
+          {kLabel, 1, 424, 50, 0, 0, 0, 0, 0, "World"},
+          {kArc, 1, 897.9999f, 150, 0, 0, 141.4214f, -135, 45},
+          {kLine, 1, 897.9999f, 8.578644f, 1098, 8.578644f, 0, 0, 0},
+          {kLine, 1, 1098, 8.578644f, 1098, 208.5786f, 0, 0, 0},
+          {kLine, 1, 1098, 208.5786f, 897.9999f, 208.5786f, 0, 0, 0},
+          {kLine, 1, 897.9999f, 208.5786f, 897.9999f, 8.578644f, 0, 0, 0},
+          {kLine, 2, 897.9999f, 8.578644f, 1000, 1000, 0, 0, 0},
+      });
 }
 
-TEST(PlotterHp7470a, ParityLowercaseAndWhitespace) {
-  expect_parity(
+TEST(PlotterHp7470a, LowercaseAndWhitespace) {
+  expect_page(
       "in;sp1;pa 200 , 300;pd;pa4000,4000;pu;PD;PA-100,-100;PU;"
-      "sp0;PD;PA50,50;CI99;SP1;LT;CI42;PA;PD;PU;");
+      "sp0;PD;PA50,50;CI99;SP1;LT;CI42;PA;PD;PU;",
+      {
+          {kLine, 1, 200, 300, 4000, 4000, 0, 0, 0},
+          {kLine, 1, 4000, 4000, 0, 0, 0, 0, 0},
+          {kCircle, 1, 50, 50, 0, 0, 42, 0, 0},
+      });
 }
 
-// What the plotter draws for `hpgl`, after checking the oracle draws the same.
+// What the plotter draws for `hpgl`.
 std::vector<PlotSeg> plot(const std::string& hpgl) {
-  expect_parity(hpgl);
   PlotterRig rig;
   make_plotter_rig(rig);
   feed_paced(rig, hpgl);
@@ -363,7 +396,6 @@ TEST(PlotterHp7470a, AnArcIsAtMostOneTurn) {
     EXPECT_EQ(s[0].sweep_angle, sweep[0] == '-' ? -360 : 360) << sweep;
     if (sweep == "450") expect_line(s[1], 6000, 4000, 5000, 4000);
     if (sweep == "-450") expect_line(s[1], 4000, 4000, 5000, 4000);
-    expect_parity(hpgl);
   }
 }
 
@@ -415,23 +447,38 @@ TEST(PlotterHp7470a, LabelDirectionAndClipping) {
   EXPECT_NEAR(s[0].x1, 1100, 0.01f);
 }
 
-TEST(PlotterHp7470a, ParityEscSequencesShedTheirEsc) {
-  // The GSX init preamble: ESC is a dropped control char on the oracle; the
+TEST(PlotterHp7470a, EscSequencesShedTheirEsc) {
+  // The GSX init preamble: ESC is a dropped control character; the
   // printable remainder parses as unknown mnemonics and is ignored.
-  expect_parity("\x1b.I81;;17:\x1b.N;19:IN;SP1;PD;PA10,10;PU;");
+  expect_page("\x1b.I81;;17:\x1b.N;19:IN;SP1;PD;PA10,10;PU;",
+              {
+                  {kLine, 1, 0, 0, 10, 10, 0, 0, 0},
+              });
 }
 
-TEST(PlotterHp7470a, ParityScalingAndRelativeMoves) {
-  expect_parity(
+TEST(PlotterHp7470a, ScalingAndRelativeMoves) {
+  expect_page(
       "IN;SC0,10,0,10;IP0,0,1000,1000;SP1;PD;PA5,5;PR1,1,2,0;PU;CI3;"
-      "AA5,5,180;SC;PD;PA100,100;PU;");
+      "AA5,5,180;SC;PD;PA100,100;PU;",
+      {
+          {kLine, 1, 0, 0, 500, 500, 0, 0, 0},
+          {kLine, 1, 500, 500, 600, 600, 0, 0, 0},
+          {kLine, 1, 600, 600, 800, 600, 0, 0, 0},
+          {kCircle, 1, 800, 600, 0, 0, 300, 0, 0},
+          {kArc, 1, 500, 500, 0, 0, 316.2278f, 18.43495f, 180},
+          {kLine, 1, 200, 399.9999f, 100, 100, 0, 0, 0},
+      });
 }
 
-TEST(PlotterHp7470a, ParityLabelsAndTerminators) {
-  expect_parity(
+TEST(PlotterHp7470a, LabelsAndTerminators) {
+  expect_page(
       "IN;SP1;LB\x03"            // empty label: no segment
       "PA100,200;LBabc def\x03"  // spaces inside label text
-      "DT#;SI1,1;DI1,0.5;LBwith#SP2;LBpen2\x03;PU;");
+      "DT#;SI1,1;DI1,0.5;LBwith#SP2;LBpen2\x03;PU;",
+      {
+          {kLabel, 1, 100, 200, 0, 0, 0, 0, 0, "abc def"},
+          {kLabel, 1, 623.6f, 200, 0, 0, 0, 26.56505f, 0, "with", 1},
+      });
 }
 
 // The layout has no heap to put a run in: a long one comes in pieces that
@@ -502,8 +549,12 @@ TEST(PlotterHp7470a, ALongLabelIsDrawnToItsEnd) {
   EXPECT_EQ(got, text);
 }
 
-TEST(PlotterHp7470a, ParityCrLfAsWhitespace) {
-  expect_parity("IN;\r\nSP1;\rPD;\nPA1,1;\r\nPA2,2;PU;");
+TEST(PlotterHp7470a, CrLfAsWhitespace) {
+  expect_page("IN;\r\nSP1;\rPD;\nPA1,1;\r\nPA2,2;PU;",
+              {
+                  {kLine, 1, 0, 0, 1, 1, 0, 0, 0},
+                  {kLine, 1, 1, 1, 2, 2, 0, 0, 0},
+              });
 }
 
 // ── acid 2: the response protocol, end-to-end through the card ───────────
@@ -574,7 +625,7 @@ TEST(PlotterHp7470a, EnqReportsBufferSpace) {
   DuoRig rig;
   make_duo_rig(rig);
   duo_set_card_divisor(rig, 1);
-  EXPECT_EQ(query(rig, "\x05"), "128\r");  // idle buffer: the oracle constant
+  EXPECT_EQ(query(rig, "\x05"), "128\r");  // idle buffer: at most 128
 }
 
 // ── flow control ─────────────────────────────────────────────────────────

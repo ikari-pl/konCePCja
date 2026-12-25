@@ -28,7 +28,6 @@ typedef int ssize_t;
 
 #include "bounded_deadline.h"
 #include "log.h"
-#include "plotter.h"
 #include "serial_interface.h"
 #include "subcycle_bridge.h"
 
@@ -701,97 +700,3 @@ SIRomManager g_si_rom;
 
 // Global serial interface instance
 SerialInterface g_serial_interface;
-
-// PlotterBackend implementation
-PlotterBackend::PlotterBackend() : open_(false), plotter_(&g_plotter) {}
-
-PlotterBackend::~PlotterBackend() { close(); }
-
-bool PlotterBackend::open() {
-  open_ = true;
-  if (plotter_) {
-    plotter_->reset();
-  }
-  return true;
-}
-
-void PlotterBackend::close() { open_ = false; }
-
-bool PlotterBackend::send(uint8_t byte) {
-  if (!open_) return false;
-
-  if (byte == 0x05) {  // ENQ — buffer-space query
-    // HP 7470A responds with available buffer space as decimal + CR.
-    // The driver reads this via the same BDOS3 read-until-CR loop used for
-    // OS;/OD;. Our emulated plotter has unlimited capacity — report maximum
-    // (128 bytes free).
-    for (char c : std::string("128\r"))
-      response_queue_.push(static_cast<uint8_t>(c));
-    return true;
-  }
-
-  if (plotter_) plotter_->feed_byte(byte & 0x7F);  // HP-GL is 7-bit ASCII
-
-  // Accumulate for query command detection
-  char const c = static_cast<char>(byte & 0x7F);
-  cmd_buf_ += c;
-
-  if (c == ';' || c == ':' || c == '\r' || c == '\n') {
-    process_command();
-    cmd_buf_.clear();
-  }
-  if (cmd_buf_.size() > 64)
-    cmd_buf_.clear();  // safety: discard runaway partial cmds
-  return true;
-}
-
-void PlotterBackend::process_command() {
-  // Uppercase and strip whitespace for matching
-  std::string cmd;
-  for (char const c : cmd_buf_) {
-    if (c >= 'a' && c <= 'z')
-      cmd += static_cast<char>(c - 32);
-    else if (static_cast<uint8_t>(c) > ' ')
-      cmd += c;
-  }
-
-  // OS; — Output Status: plotter responds with decimal status then '\r'
-  // HP 7470A status bits: bit4=Ready(16), bit3=Initialized(8). After
-  // power-on/IN: first call returns 24 (Ready+Initialized), subsequent calls
-  // return 16 (Ready). DDHP7470.PRL reads OS; response until it gets CR,
-  // checking for non-error status.
-  if (cmd.size() >= 2 && cmd[0] == 'O' && cmd[1] == 'S') {
-    for (char c : std::string("16\r"))
-      response_queue_.push(static_cast<uint8_t>(c));
-  }
-  // OD; — Output Digitize/Dimensions: plotter responds with coordinates then
-  // '\r' HP 7470A plottable area: 0,0 to 10900,7650 (0.025mm/unit → 272×191mm ≈
-  // A4)
-  else if (cmd.size() >= 2 && cmd[0] == 'O' && cmd[1] == 'D') {
-    for (char c : std::string("0,0,10900,7650\r"))
-      response_queue_.push(static_cast<uint8_t>(c));
-  }
-  // OI; — Output Identification: returns model string
-  else if (cmd.size() >= 2 && cmd[0] == 'O' && cmd[1] == 'I') {
-    for (char c : std::string("7470A\r"))
-      response_queue_.push(static_cast<uint8_t>(c));
-  }
-}
-
-bool PlotterBackend::has_data() const { return !response_queue_.empty(); }
-
-uint8_t PlotterBackend::recv() {
-  if (!response_queue_.empty()) {
-    uint8_t const b = response_queue_.front();
-    response_queue_.pop();
-    return b;
-  }
-  return 0x00;
-}
-
-std::string PlotterBackend::status() const {
-  if (plotter_ && plotter_->has_output()) {
-    return "HP-GL ready, output pending";
-  }
-  return "HP-GL ready";
-}

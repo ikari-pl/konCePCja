@@ -1,7 +1,6 @@
 /* plotter_page.h — what reaches the paper of the HP 7470A: its geometry, the
  * number format of HP-GL parameters, clipping, and the layout of a label.
- * Pure functions, shared by the plotter Device (plotter_hp7470a.cpp) and the
- * host's HpglPlotter (src/plotter.cpp), which the parity test compares.
+ * Pure functions, used by the plotter Device (plotter_hp7470a.cpp).
  * Facts from the HP 7470A Interfacing and Programming Manual (07470-90001);
  * see docs/hardware/plotter-device.md. */
 #ifndef KONCPC_HW_PLOTTER_PAGE_H
