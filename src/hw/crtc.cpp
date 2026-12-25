@@ -137,7 +137,7 @@ bool row_ends(const crtc_state* c) {
 
 // Type 2: the next scanline starts a frame, if nothing changes until then.
 bool type2_frame_ends(const crtc_state* c) {
-  if (c->in_vta) return c->vta + 1 == c->reg[5];
+  if (c->in_vta) return ((c->vta + 1) & 0x1F) == c->reg[5];  // as it counts
   return (c->slot.latches & kLastLine) != 0 && c->reg[5] == 0;
 }
 
@@ -416,9 +416,8 @@ void crtc_newscanline(crtc_state* c) {
   // counter and apply the split if the line that just finished matched.
   // The split takes effect on the line AFTER the programmed one (a GX4000
   // photo: a split at line 96 leaves line 96 showing the old address). The
-  // comparator has
-  // eight bits, so the line's number wraps at 256; past the first eight lines
-  // of the vertical adjust there is none.
+  // comparator has eight bits, so the line's number wraps at 256; past the
+  // first eight lines of the vertical adjust there is none.
   // Retain the captured address even if this line restarts the frame.
   const bool split_here = c->plus_split && (!c->in_vta || c->ra <= 7) &&
                           (asic_line(c) & 0xFF) == c->split_sl_snap;

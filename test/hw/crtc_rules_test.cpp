@@ -375,6 +375,18 @@ TEST(CrtcRules, Type2TakesTheStartAddressAtR1) {
     adj.run(44);
     EXPECT_EQ(adj.line().ma, 0x1000);
   }
+  // Also when R5 = 0, written in the adjust, is met by the count's wrap.
+  for (int const type : {0, 2}) {
+    Chip wrap(static_cast<uint8_t>(type), {63, 40, 46, 0x8E, 5, 3, 4, 9, 0, 7});
+    wrap.frame(48 + 2);
+    wrap.write(5, 0);
+    wrap.frame(29);
+    wrap.run(20);
+    wrap.write(12, 0x10);
+    wrap.run(44);
+    ASSERT_EQ(wrap.peek().scanline, 0) << "the adjust's 32nd line was the last";
+    EXPECT_EQ(wrap.line().ma, 0x1000) << type;
+  }
   Chip wide(2, {63, 70, 46, 0x8E, 5, 0, 4, 9, 0, 7});
   wide.write(12, 0x10);
   EXPECT_EQ(wide.frame((48 * 2) + 1).back().ma, 0);
