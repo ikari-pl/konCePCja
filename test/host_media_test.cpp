@@ -18,6 +18,7 @@
 #include "file_size_limit.h"
 #include "hw/fdc.h"
 #include "hw/z80.h"
+#include "keyboard.h"
 #include "koncepcja.h"
 #include "reset_host.h"
 #include "scp_write.h"
@@ -570,6 +571,52 @@ TEST_F(HostMediaTest, AReplayRunsOnTheRecordedSiliconDisc) {
   EXPECT_EQ(0x66, file[8]);
   EXPECT_EQ(0x66, file.back());
   EXPECT_TRUE(session_stop());
+}
+
+// The recording stops with SHIFT and A down, so no release of them is in it.
+TEST_F(HostMediaTest, AReplayLeavesNoKeyDownHoweverItEnds) {
+  g_silicon_disc.enabled = true;
+  TestBridgeRom rom(test_rom_red_border());
+  ASSERT_TRUE(rom.started());
+  const std::string ksr = (dir_ / "run.ksr").string();
+  const std::string sna = (dir_ / "users.sna").string();
+  ASSERT_EQ(0, snapshot_save(sna));
+  uint8_t rows[16];
+  std::fill(std::begin(rows), std::end(rows), uint8_t{0xFF});
+  rows[2] = 0xDF;
+  rows[8] = 0xDF;
+  ASSERT_EQ(SessionStart::Ok, session_start_recording(ksr));
+  g_session.record_keys(rows);
+  for (int i = 0; i < 2; ++i) g_session.record_frame_sync();
+  ASSERT_TRUE(session_stop());
+
+  kbd_matrix_release_all(keyboard_matrix);
+  const auto play_first_frame = [&] {
+    ASSERT_EQ(SessionStart::Ok, session_start_playback(ksr));
+    emu_run_frame();
+    ASSERT_EQ(SessionState::PLAYING, g_session.state());
+    ASSERT_EQ(0xDF, keyboard_matrix[2].load());
+    ASSERT_EQ(0xDF, keyboard_matrix[8].load());
+  };
+  const auto expect_no_key_down = [](const char* ending) {
+    EXPECT_EQ(SessionState::IDLE, g_session.state()) << ending;
+    byte now[kKbdMatrixRows];
+    kbd_matrix_read(keyboard_matrix, now);
+    for (const byte row : now) EXPECT_EQ(0xFF, row) << ending;
+  };
+
+  ASSERT_NO_FATAL_FAILURE(play_first_frame());
+  ASSERT_EQ(0, snapshot_load(sna));
+  expect_no_key_down("snapshot loaded");
+
+  ASSERT_NO_FATAL_FAILURE(play_first_frame());
+  ASSERT_TRUE(session_stop());
+  expect_no_key_down("stopped");
+
+  ASSERT_NO_FATAL_FAILURE(play_first_frame());
+  emu_run_frame();
+  expect_no_key_down("ran out");
+  kbd_matrix_release_all(keyboard_matrix);
 }
 
 // What the user saves after a reset or a loaded snapshot is not the replay's.

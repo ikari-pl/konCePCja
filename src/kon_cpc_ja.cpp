@@ -5681,7 +5681,7 @@ void session_frame() {
                                    std::memory_order_relaxed);
       }
     }
-    if (!g_session.advance_frame()) subcycle_bridge_silicon_disc_put_back();
+    if (!g_session.advance_frame()) session_give_back_machine();
   }
 }
 

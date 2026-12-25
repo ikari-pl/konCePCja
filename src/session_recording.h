@@ -121,3 +121,6 @@ bool session_stop();
 // Ends a replay whose machine is reset or replaced: the keys left in it belong
 // to the program that is gone. The caller holds the machine still.
 void session_end_playback();
+// What the end of every replay owes the user: no key left down whose recorded
+// release will not come, and their own Silicon Disc.
+void session_give_back_machine();

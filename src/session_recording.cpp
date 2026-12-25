@@ -10,6 +10,7 @@
 #include <string>
 #include <system_error>
 
+#include "keyboard.h"
 #include "koncepcja.h"
 #include "slotshandler.h"
 #include "startup_manifest.h"
@@ -353,6 +354,11 @@ SessionStart session_start_playback(const std::string& path) {
 void session_end_playback() {
   if (g_session.state() != SessionState::PLAYING) return;
   g_session.stop_playback();
+  session_give_back_machine();
+}
+
+void session_give_back_machine() {
+  kbd_matrix_release_all(keyboard_matrix);
   subcycle_bridge_silicon_disc_put_back();
 }
 
