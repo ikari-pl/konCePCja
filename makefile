@@ -123,9 +123,7 @@ endif
 # scripts/build-macos-deps.sh. Homebrew's are built for the machine that
 # installed them (macOS 26+), and a bundle carrying them does not load on the
 # oldest macOS the app claims. With the prefix there they are linked from it,
-# ahead of Homebrew; FreeType is not linked on macOS (ImGui rasterises with
-# stb_truetype, IMGUI_ENABLE_FREETYPE is off), and zlib is macOS's. Without
-# it a development build falls back to Homebrew; a release build stops.
+# ahead of Homebrew; zlib is macOS's. Without it a development build falls back to Homebrew; a release build stops.
 # A prefix with only some of it (an interrupted copy, a hand edit) or built
 # for another target stops the build with what is wrong, rather than linking
 # half of it and Homebrew for the rest.
@@ -148,8 +146,8 @@ ifeq ($(HAVE_MACOS_DEPS),1)
 IPATHS = -Isrc/ -isystem vendor/imgui -isystem vendor/imgui/backends -isystem vendor/msf_gif -isystem vendor/ImGuiColorTextEdit -isystem vendor/portable-file-dialogs -isystem $(MACOS_DEPS)/include $(PKG_SDL_CFLAGS)
 LIBS = $(PKG_SDL_LIBS) $(MACOS_DEPS)/lib/libpng16.a -lz
 else
-IPATHS = -Isrc/ -isystem vendor/imgui -isystem vendor/imgui/backends -isystem vendor/msf_gif -isystem vendor/ImGuiColorTextEdit -isystem vendor/portable-file-dialogs `pkg-config --cflags freetype2` $(PKG_SDL_CFLAGS) `pkg-config --cflags libpng` `pkg-config --cflags zlib`
-LIBS = $(PKG_SDL_LIBS) `pkg-config --libs freetype2` `pkg-config --libs libpng` `pkg-config --libs zlib`
+IPATHS = -Isrc/ -isystem vendor/imgui -isystem vendor/imgui/backends -isystem vendor/msf_gif -isystem vendor/ImGuiColorTextEdit -isystem vendor/portable-file-dialogs $(PKG_SDL_CFLAGS) `pkg-config --cflags libpng` `pkg-config --cflags zlib`
+LIBS = $(PKG_SDL_LIBS) `pkg-config --libs libpng` `pkg-config --libs zlib`
 endif
 ifeq ($(PLATFORM),windows)
 LIBS += -lws2_32 -luuid -lwinmm -lwinhttp
@@ -640,9 +638,6 @@ ifeq ($(PLATFORM),linux)
 check_deps:
 	@pkg-config --cflags sdl3 >/dev/null 2>&1 || (echo "Error: missing dependency SDL3. Try installing libsdl3 development package" && false)
 	@pkg-config --version >/dev/null 2>&1 || (echo "Error: missing pkg-config. Try installing pkg-config" && false)
-ifneq ($(HAVE_MACOS_DEPS),1)
-	@pkg-config --cflags freetype2 >/dev/null 2>&1 || (echo "Error: missing dependency libfreetype. Try installing libfreetype development package (e.g: libfreetype6-dev)" && false)
-endif
 	@pkg-config --cflags zlib >/dev/null 2>&1 || (echo "Error: missing dependency zlib. Try installing zlib development package (e.g: zlib1g-dev)" && false)
 	@pkg-config --cflags libpng >/dev/null 2>&1 || (echo "Error: missing dependency libpng. Try installing libpng development package (e.g: libpng-dev)" && false)
 else
@@ -675,10 +670,8 @@ endif
 	@mkdir -p obj && printf '%s' '$(BUILD_CONFIG)' > $(TARGET_CONFIG)
 
 ifeq ($(PLATFORM),windows)
-DLLS = SDL3.dll libbz2-1.dll libfreetype-6.dll libpng16-16.dll libstdc++-6.dll \
-       libwinpthread-1.dll zlib1.dll libglib-2.0-0.dll libgraphite2.dll \
-       libharfbuzz-0.dll libiconv-2.dll libintl-8.dll libpcre2-8-0.dll \
-			 libbrotlidec.dll libbrotlicommon.dll
+DLLS = SDL3.dll libpng16-16.dll libstdc++-6.dll libwinpthread-1.dll zlib1.dll \
+       libiconv-2.dll
 
 distrib: $(TARGET)
 	mkdir -p $(ARCHIVE_DIR)

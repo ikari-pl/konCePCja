@@ -104,7 +104,7 @@ jobs:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
 
       # The tools vcpkg downloads (ninja for its compiler detection, port
-      # sources) and the packages it builds (freetype, libpng,
+      # sources) and the packages it builds (libpng,
       # libjpeg-turbo, zlib): without them every job fetches from GitHub
       # releases and rebuilds from source (beads-gusy). The files binary cache is keyed by the vcpkg commit and
       # vcpkg.json; a newer compiler just misses and rebuilds.
@@ -191,7 +191,7 @@ jobs:
           Write-Host "Packaging $($exe.FullName)"
           Copy-Item $exe.FullName $stage
 
-          # No DLLs: the -static vcpkg triplet links freetype, libpng,
+          # No DLLs: the -static vcpkg triplet links libpng,
           # libjpeg-turbo and zlib into the exe, and CMakeLists.txt links the
           # Microsoft C++ runtime statically to match, so the zip's top level is the
           # program, its config and its documents. The smoke test below
@@ -391,7 +391,7 @@ jobs:
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
       # The tools vcpkg downloads (ninja for its compiler detection, port
-      # sources) and the packages it builds (freetype, libpng,
+      # sources) and the packages it builds (libpng,
       # libjpeg-turbo, zlib): without them every job fetches from GitHub
       # releases and rebuilds from source (beads-gusy). The files binary cache is keyed by the vcpkg commit and
       # vcpkg.json; a newer compiler just misses and rebuilds.

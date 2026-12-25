@@ -73,7 +73,7 @@ execute_process(
 
 # ── SDL3 from vendor submodule ───────────────────────────
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-# A vcpkg -static triplet (what CI and the release zips use) builds freetype,
+# A vcpkg -static triplet (what CI and the release zips use) builds
 # libpng and zlib as static libraries against the static C++ runtime. Link
 # ours, SDL and googletest the same way, so koncepcja.exe needs no DLL beside
 # it. With a dynamic triplet everything stays on the DLL runtime as before.
@@ -89,7 +89,6 @@ include(scripts/apply-sdl-patches.cmake)
 add_subdirectory(vendor/SDL EXCLUDE_FROM_ALL)
 
 # ── External dependencies (vcpkg provides these on Windows) ──
-find_package(Freetype REQUIRED)
 find_package(PNG REQUIRED)
 find_package(ZLIB REQUIRED)
 
@@ -201,7 +200,6 @@ else()
     target_link_libraries(koncepcja_lib PUBLIC SDL3::Headers)
 endif()
 target_link_libraries(koncepcja_lib PUBLIC
-    Freetype::Freetype
     PNG::PNG
     ZLIB::ZLIB
 )

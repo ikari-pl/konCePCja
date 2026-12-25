@@ -30,9 +30,6 @@ runs:
     - shell: bash
       run: brew update
     - shell: bash
-      # No freetype: the macOS build does not link it (ImGui rasterises with
-      # stb_truetype), and check_deps skips it when vendor/macos-deps is in
-      # place, which the step below always makes it.
       run: brew install zlib libpng gnu-sed cmake coreutils
 
     - name: Apply SDL patches
