@@ -1262,18 +1262,33 @@ TEST(DevToolsPlacement, TheFirstWindowsStandSideBySide) {
   }
 }
 
-// Without windows of their own (Wayland, the CPU renderers) they start inside
-// the main window, however small it is.
+// Without windows of their own they start inside the main window, however small
+// it is. Wayland lacks the platform's half; the scaled and the SDL_Renderer
+// styles leave the feature off, though the platform could do it.
 TEST(DevToolsPlacement, AWindowThatCannotLeaveTheMainOneStartsInsideIt) {
   TestRam const ram;
-  HeadlessImGui gui;
-  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 600.0f);
-  DevToolsUI dt;
-  *dt.window_ptr("stack") = true;
-  gui.settled_frames([&] { dt.render(); });
-  ImGuiWindow const* const stack = ImGui::FindWindowByName("Stack");
-  ASSERT_NE(nullptr, stack);
-  EXPECT_LE(stack->Pos.x + stack->Size.x, 800.0f);
+  for (bool const platform_could : {false, true}) {
+    HeadlessImGui gui;
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(768.0f, 480.0f);
+    if (platform_could) {
+      io.BackendFlags |= ImGuiBackendFlags_PlatformHasViewports;
+    } else {
+      io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+      io.BackendFlags |= ImGuiBackendFlags_RendererHasViewports;
+    }
+    DevToolsUI dt;
+    for (const char* key : {"stack", "symbols"}) {
+      *dt.window_ptr(key) = true;
+    }
+    gui.settled_frames([&] { dt.render(); });
+    for (const char* name : {"Stack", "###SymbolTable"}) {
+      ImGuiWindow const* const w = ImGui::FindWindowByName(name);
+      ASSERT_NE(nullptr, w) << name;
+      EXPECT_LE(w->Pos.x + w->Size.x, 768.0f) << name << platform_could;
+      EXPECT_LE(w->Pos.y + w->Size.y, 480.0f) << name << platform_could;
+    }
+  }
 }
 
 TEST(TextSize, ScalesTheInterfaceOnTopOfTheDisplayScale) {

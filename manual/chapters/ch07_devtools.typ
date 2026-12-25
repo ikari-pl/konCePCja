@@ -21,7 +21,9 @@ brings them up.
 You can drag the windows out of the main window, onto another screen for example.
 Linux desktops that use Wayland do not allow that: there the windows stay inside
 the main window. Start the emulator with `SDL_VIDEODRIVER=x11 koncepcja` to move
-them out.
+them out. On every system they also stay inside with a renderer from the
+_CPU --- Software Scalers_ group or one whose name ends in _(SDL)_; choose
+_Direct_ or a CRT renderer to move them out.
 
 #figure(image("../images/emulator-devtools.png", width: 95%), caption: [The developer tools in action: the toolbar across the top, with the live stack window over the running CPC display])
 

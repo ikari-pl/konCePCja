@@ -345,13 +345,14 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
   if (stagger == 3) x = 820.0f;
   w = ui_dpi_px(w);
   h = ui_dpi_px(h);
-  ImVec2 pos(vp->WorkPos.x + ui_dpi_px(x),
-             std::max(vp->WorkPos.y, imgui_bars_bottom()) + ui_dpi_px(y));
+  float const top = std::max(vp->WorkPos.y, imgui_bars_bottom());
+  ImVec2 pos(vp->WorkPos.x + ui_dpi_px(x), top + ui_dpi_px(y));
   // A window that cannot leave the main one starts where it can be reached.
-  if ((ImGui::GetIO().BackendFlags & ImGuiBackendFlags_PlatformHasViewports) ==
-      0) {
+  // NewFrame() clears this flag when either back end lacks viewports.
+  if ((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) == 0) {
     pos.x = std::max(vp->WorkPos.x,
                      std::min(pos.x, vp->WorkPos.x + vp->WorkSize.x - w));
+    pos.y = std::max(top, std::min(pos.y, vp->WorkPos.y + vp->WorkSize.y - h));
   }
 
   // Latch the reset per-window: clear this window's slot as it lays out, so a
