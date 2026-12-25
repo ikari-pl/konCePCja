@@ -487,6 +487,24 @@ TEST(ConfigLocation, WindowsKeepsTheSettingsInTheUsersProfile) {
             config_save_path("D:/mine.cfg", "C:/konCePCja", profile));
 }
 
+// The program's folder, reached by another name, is still that folder.
+TEST(ConfigLocation, AnotherNameForTheProgramFolderIsRecognised) {
+  namespace fs = std::filesystem;
+  fs::path const dir = fs::temp_directory_path() / "koncpc-config-same-folder";
+  fs::remove_all(dir);
+  fs::create_directories(dir / "program");
+  std::error_code ec;
+  fs::create_directory_symlink(dir / "program", dir / "link", ec);
+  if (ec) {
+    fs::remove_all(dir);
+    GTEST_SKIP() << "no links here: " << ec.message();
+  }
+  EXPECT_EQ("profile.cfg",
+            config_save_path((dir / "link" / "koncepcja.cfg").string(),
+                             (dir / "program").string(), "profile.cfg"));
+  fs::remove_all(dir);
+}
+
 TEST(ConfigLocation, SidecarsComeAlongAndReplaceNothing) {
   namespace fs = std::filesystem;
   fs::path const dir = fs::temp_directory_path() / "koncpc-config-sidecars";
