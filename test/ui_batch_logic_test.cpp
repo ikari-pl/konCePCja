@@ -199,8 +199,9 @@ TEST(OptionsRevertPlan, StyleAndKeymapPreviewsAreUndoneToo) {
 // on the main thread while Settings is open (a check's time, a skip, a
 // consent answer), and the snapshot taken when Settings opened is older.
 TEST(OptionsRevertSettings, KeepsTheLiveUpdateSettings) {
-  t_CPC live;
-  t_CPC saved;
+  // static, so zeroed first, as the program's own settings are.
+  static t_CPC live;
+  static t_CPC saved;
   saved.model = 2;
   saved.updates = {update::Consent::NotAsked, "", 100, 1};
   live.model = 3;  // an edit Cancel must undo
