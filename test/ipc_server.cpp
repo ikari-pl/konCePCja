@@ -761,6 +761,36 @@ TEST_F(IpcServerTest, AnOverlongLineIsRefusedOnceAndItsTailIsNotRun) {
       << "the tail of the refused line was run: " << next;
 }
 
+// A web page can make the browser send a request here, with a body the page
+// chose. Nothing of it may run: not from the path, a header or the body.
+TEST_F(IpcServerTest, AnHttpRequestIsRefusedAndNothingInItRuns) {
+  for (std::string const opening :
+       {"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: a;ping\r\n",
+        "POST /;ping; HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+        "Origin: https://a.example\r\n", "\n\nHost: 127.0.0.1\r\n"}) {
+    IpcTestClient client(server.port());
+    ASSERT_TRUE(client.connected());
+    ASSERT_TRUE(client.send(opening + "\r\nping\nping"));
+    client.finish_sending();
+    bool closed = false;
+    std::string const reply = client.read_lines(50, 5000, &closed);
+    EXPECT_TRUE(closed) << opening;
+    EXPECT_EQ(std::string::npos, reply.find("OK pong")) << reply;
+  }
+}
+
+TEST_F(IpcServerTest, AnHttpRequestLinePastTheLineCapIsRefusedToo) {
+  IpcTestClient client(server.port());
+  ASSERT_TRUE(client.connected());
+  // The server hangs up part of the way through, so the send may fail.
+  (void)client.send("GET /" + std::string((4 * 1024 * 1024) + 16, 'x'));
+  (void)client.send(" HTTP/1.1\r\nping\n");
+  bool closed = false;
+  std::string const reply = client.read_lines(50, 10000, &closed);
+  EXPECT_TRUE(closed);
+  EXPECT_EQ(std::string::npos, reply.find("OK pong")) << reply;
+}
+
 // Not the fixture: these start and stop servers of their own, while the
 // fixture's server is down.
 TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {

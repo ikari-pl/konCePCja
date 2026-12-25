@@ -60,6 +60,7 @@
 #include "flux_save.h"
 #include "gif_recorder.h"
 #include "host_surface.h"
+#include "http_guard.h"
 #include "imgui_ui_testable.h"
 #include "ipc_config_save_testable.h"
 #include "ipc_mru.h"
@@ -7617,6 +7618,9 @@ bool send_reply(net::Socket s, const std::string& reply,
   }
   return true;
 }
+
+// The answer to a web browser: said once, and the connection is closed.
+constexpr const char* kHttpRefused = "ERR 400 http-not-supported\n";
 }  // namespace
 
 void KoncepcjaIpcServer::run() {
@@ -7688,6 +7692,12 @@ void KoncepcjaIpcServer::run() {
       size_t const first_nl = buffer.find('\n');
       if ((first_nl == std::string::npos ? buffer.size() : first_nl) >
           kMaxLineBytes) {
+        if (http_guard::is_foreign_to_ipc(
+                std::string_view(buffer).substr(0, first_nl))) {
+          (void)send_reply(client, kHttpRefused, running);
+          client_quit = true;
+          break;
+        }
         (void)send_reply(client, "ERR 400 line-too-long\n", running);
         if (first_nl == std::string::npos) {
           buffer.clear();
@@ -7704,6 +7714,13 @@ void KoncepcjaIpcServer::run() {
         buffer.erase(0, pos + 1);
         if (!raw_line.empty() && raw_line.back() == '\r') raw_line.pop_back();
 
+        // Before the split: a request's path may hold semicolons.
+        if (http_guard::is_foreign_to_ipc(raw_line)) {
+          (void)send_reply(client, kHttpRefused, running);
+          client_quit = true;
+          break;
+        }
+
         // Split on semicolons for command chaining
         auto cmds = split_semicolons(raw_line);
         for (const auto& cmd : cmds) {
@@ -7719,7 +7736,8 @@ void KoncepcjaIpcServer::run() {
     }
     // Dispatch any trailing data without newline (for single-shot clients like
     // echo|nc)
-    if (!client_quit && !buffer.empty()) {
+    if (!client_quit && !buffer.empty() &&
+        !http_guard::is_foreign_to_ipc(buffer)) {
       if (!buffer.empty() && buffer.back() == '\r') buffer.pop_back();
       auto cmds = split_semicolons(buffer);
       for (const auto& cmd : cmds) {

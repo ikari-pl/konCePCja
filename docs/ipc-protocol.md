@@ -15,6 +15,13 @@ is not gets an error reply (`ERR 400 bad-path` from most commands). One connecti
 is served at a time: a second client waits until the first is done, then is
 served.
 
+The port is not an HTTP server, and a web page must not be able to drive the
+emulator through the browser. A line that is an HTTP request line (`GET /...`,
+`POST /...`, or any `<method> <target> HTTP/...`), that starts with `Host:` or
+`Origin:`, or that holds a NUL byte is answered with
+`ERR 400 http-not-supported` and the connection is closed; neither that line
+nor anything after it is run.
+
 The server starts listening before the machine is built (`emulator_init()` runs
 afterwards), so there is a short startup window in which machine state does not
 exist yet (beads-nzhe: commands touching it used to SIGSEGV on the null machine).
@@ -102,6 +109,8 @@ nc localhost 6544       # connect — type to interact with the CPC
 - Input is fed through AutoTypeQueue with ANSI escape → CPC key mapping
 - Single client at a time; new connections replace the existing one
 - Port probes forward up to +10 if 6544 is taken
+- A connection that opens with an HTTP request (a web browser) is closed, and
+  nothing from it is typed
 - `telnet status` on the IPC port reports the actual port and whether a client
   is connected
 
