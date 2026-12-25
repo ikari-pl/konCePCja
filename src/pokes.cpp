@@ -33,6 +33,10 @@ const std::vector<PokeGame>& PokeManager::games() const { return games_; }
 
 void PokeManager::clear() { games_.clear(); }
 
+// Two layouts share the letters. The usual one has one cheat per N line, and
+// its value lines are M (more follow) and Z (the last one); a bare Y ends the
+// file. The other groups cheats under a game: N is the game, M a cheat's
+// title, and its value lines are Z (more follow) and Y (the last one).
 std::string PokeManager::parse_pok(const std::string& content) {
   std::istringstream stream(content);
   std::string line;
@@ -55,23 +59,46 @@ std::string PokeManager::parse_pok(const std::string& content) {
       games_.push_back(std::move(game));
       current_game = &games_.back();
       current_poke = nullptr;
-    } else if (prefix == 'M') {
+      continue;
+    }
+    if (prefix == 'Y' && rest.find_first_not_of(" \t") == std::string::npos) {
+      break;  // end of the file
+    }
+    if (prefix != 'M' && prefix != 'Z' && prefix != 'Y') {
+      continue;  // Unknown prefix, skip (be lenient)
+    }
+
+    std::istringstream vals(rest);
+    std::vector<unsigned long long> numbers;
+    unsigned long long number = 0;
+    while (numbers.size() < 4 && vals >> number) numbers.push_back(number);
+
+    // An M line of numbers is a value line; fewer than three are a title, as
+    // in "M1942".
+    bool const is_title =
+        prefix == 'M' &&
+        (numbers.size() < 3 ||
+         rest.find_first_not_of("0123456789- \t") != std::string::npos);
+    if (is_title) {
       // New poke (cheat) within current game
       if (!current_game) return "M line before any N line";
       Poke poke;
       poke.description = rest;
       current_game->pokes.push_back(std::move(poke));
       current_poke = &current_game->pokes.back();
-    } else if (prefix == 'Z' || prefix == 'Y') {
+    } else {
       // Poke value line
-      if (!current_poke) return "Z/Y line before any M line";
+      if (!current_poke && current_game && current_game->pokes.empty()) {
+        // No M title: the N line named the cheat itself.
+        Poke poke;
+        poke.description = current_game->title;
+        current_game->pokes.push_back(std::move(poke));
+        current_poke = &current_game->pokes.back();
+      }
+      if (!current_poke) return "value line before any N or M line: " + line;
       // "bank address value original", or the same without the bank. The bank
       // is a Spectrum 128 page (8 = any), which says nothing about a CPC: the
       // poke goes to the memory that is paged in.
-      std::istringstream vals(rest);
-      std::vector<unsigned long long> numbers;
-      unsigned long long number = 0;
-      while (numbers.size() < 4 && vals >> number) numbers.push_back(number);
       if (numbers.size() < 3) return "invalid poke value line: " + line;
       size_t const first = numbers.size() - 3;
       unsigned long long const addr = numbers[first];
@@ -90,12 +117,9 @@ std::string PokeManager::parse_pok(const std::string& content) {
       }
       pv.original_value = static_cast<uint8_t>(orig);
       current_poke->values.push_back(pv);
-      // Y = last value in this poke, Z = more follow
-      if (prefix == 'Y') {
-        current_poke = nullptr;
-      }
-    } else {
-      // Unknown prefix, skip (be lenient)
+      // Y = last value in this poke. After a Z more may follow; the next N or
+      // M title starts another poke in either layout.
+      if (prefix == 'Y') current_poke = nullptr;
     }
   }
 
@@ -149,8 +173,10 @@ int PokeManager::unapply(size_t game_idx, size_t poke_idx, WriteFn write_fn) {
   auto& poke = game.pokes[poke_idx];
   if (!poke.applied) return -1;
 
-  for (const auto& val : poke.values) {
-    write_fn(val.address, val.original_value);
+  // Backwards: when a poke writes one address twice, the first value saved is
+  // the byte the game had there.
+  for (auto it = poke.values.rbegin(); it != poke.values.rend(); ++it) {
+    write_fn(it->address, it->original_value);
   }
   poke.applied = false;
   return static_cast<int>(poke.values.size());

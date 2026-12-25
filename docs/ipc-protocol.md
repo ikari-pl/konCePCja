@@ -1011,7 +1011,7 @@ Game cheat system supporting .pok format files.
 
 | Command | Description |
 |---------|-------------|
-| `poke load <path>` | Load pokes from .pok file. Returns `OK loaded N games`. A value line holds `bank address value original`, or the same without `bank`; the bank is ignored. A line that does not parse, or an address or value out of range, fails the whole file |
+| `poke load <path>` | Load pokes from .pok file. Returns `OK loaded N games`. A value line holds `bank address value original`, or the same without `bank`; the bank is ignored. Two layouts are read. One cheat per `N<title>` line: its value lines start with `M`, the last with `Z`, and a bare `Y` ends the file; each cheat is then a game of its own, with one poke of the same name. Or `N<game>`, then `M<title>` per cheat: its value lines start with `Z`, the last with `Y`. A line that does not parse, or an address or value out of range, fails the whole file |
 | `poke list` | List loaded games with their pokes and application status. `[value-required]` marks a poke that lets you choose the value (256 in the file) |
 | `poke apply <game_idx> <poke_idx> [value]` | Apply one poke. A `[value-required]` poke needs `value` (0-255), else `ERR 400 value-required` and nothing is written |
 | `poke apply <game_idx> all` | Apply all pokes for a game, except those that need a value: the reply counts them (`…, 1 skipped (value-required)`) |

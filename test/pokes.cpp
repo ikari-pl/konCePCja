@@ -389,6 +389,61 @@ TEST_F(PokesTest, ParseRefusesNumbersThatDoNotFit) {
   }
 }
 
+// --- One cheat per N line: M more values follow, Z the last, Y the end ---
+
+TEST_F(PokesTest, ParseFileWithOneCheatPerNLine) {
+  ASSERT_EQ(mgr.load_from_string("NImmunity\r\n"
+                                 "M  8 44278  58   0\r\n"
+                                 "M  8 44279 201   0\r\n"
+                                 "Z  8 44284   0   5\r\n"
+                                 "NLives\r\n"
+                                 "Z  8 16384 256   3\r\n"
+                                 "Y\r\n"
+                                 "not part of the file\r\n"
+                                 "Z\r\n"),
+            "");
+  ASSERT_EQ(mgr.games().size(), 2u);
+  ASSERT_EQ(mgr.games()[0].pokes.size(), 1u);
+  EXPECT_EQ(mgr.games()[0].pokes[0].description, "Immunity");
+  auto const& values = mgr.games()[0].pokes[0].values;
+  ASSERT_EQ(values.size(), 3u);
+  EXPECT_EQ(values[0].address, 44278);
+  EXPECT_EQ(values[0].value, 58);
+  EXPECT_EQ(values[1].address, 44279);
+  EXPECT_EQ(values[2].address, 44284);
+  EXPECT_EQ(values[2].original_value, 5);
+  ASSERT_EQ(mgr.games()[1].pokes.size(), 1u);
+  EXPECT_EQ(mgr.games()[1].pokes[0].description, "Lives");
+  ASSERT_EQ(mgr.games()[1].pokes[0].values.size(), 1u);
+  EXPECT_TRUE(mgr.games()[1].pokes[0].needs_input());
+}
+
+TEST_F(PokesTest, ParseBareYEndsAFileWithTitledCheats) {
+  ASSERT_EQ(mgr.load_from_string("NGame\nMLives\nZ 16384 99 0\nY\n"), "");
+  ASSERT_EQ(mgr.games().size(), 1u);
+  ASSERT_EQ(mgr.games()[0].pokes.size(), 1u);
+  EXPECT_EQ(mgr.games()[0].pokes[0].description, "Lives");
+  EXPECT_EQ(mgr.games()[0].pokes[0].values.size(), 1u);
+}
+
+TEST_F(PokesTest, ParseMTitleMadeOfNumbers) {
+  ASSERT_EQ(mgr.load_from_string("NGame\nM1942\nY 1000 1 0\n"
+                                 "M8 lives, 3 bombs\nY 1001 1 0\n"),
+            "");
+  ASSERT_EQ(mgr.games()[0].pokes.size(), 2u);
+  EXPECT_EQ(mgr.games()[0].pokes[0].description, "1942");
+  EXPECT_EQ(mgr.games()[0].pokes[1].description, "8 lives, 3 bombs");
+}
+
+TEST_F(PokesTest, UnapplyRestoresAnAddressWrittenTwice) {
+  ASSERT_EQ(mgr.load_from_string("NG\nMP\nZ 1000 1 0\nY 1000 2 0\n"), "");
+  mock_mem[1000] = 77;
+  EXPECT_EQ(mgr.apply(0, 0, mock_write, mock_read), 2);
+  EXPECT_EQ(mock_mem[1000], 2);
+  EXPECT_EQ(mgr.unapply(0, 0, mock_write), 2);
+  EXPECT_EQ(mock_mem[1000], 77);
+}
+
 // --- Pokes that ask for a value ---
 
 TEST_F(PokesTest, ApplyWithoutTheValueAPokeAsksForWritesNothing) {
