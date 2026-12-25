@@ -77,6 +77,7 @@ bool g_speedtest_open = false;
 #include "updater.h"
 #include "video_host.h"
 #include "vjoystick_map.h"
+#include "vkeyboard_keys.h"
 #include "workspace_layout.h"
 #include "z80_disassembly.h"
 #include "z80_view.h"
@@ -138,9 +139,6 @@ void imgui_render_devtools();
 }  // namespace
 namespace {
 void imgui_render_memory_tool();
-}  // namespace
-namespace {
-void imgui_render_vkeyboard();
 }  // namespace
 namespace {
 void imgui_render_vjoystick();
@@ -704,6 +702,9 @@ void imgui_render_ui() {
   if (koncpc_connect_mode()) {
     imgui_render_about();
     koncpc_connect_debug_frame();
+    // Their keys go through the input sink, so to the core.
+    if (imgui_state.show_vkeyboard) imgui_render_vkeyboard();
+    imgui_render_vjoystick();
     if (imgui_state.show_devtools) imgui_render_devtools();
     g_devtools_ui.render();
     imgui_debugger_shortcuts();
@@ -5819,7 +5820,6 @@ void imgui_render_memory_tool() {
 // Main keyboard left, numeric keypad (F0-F9) right, cursor keys below numpad
 // ─────────────────────────────────────────────────
 
-namespace {
 void imgui_render_vkeyboard() {
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
@@ -5834,10 +5834,10 @@ void imgui_render_vkeyboard() {
   }
 
   // Key dimensions
-  const float K = 28.0f;    // standard key width
-  const float H = 32.0f;    // key height (taller for two-line labels)
-  const float S = 2.0f;     // spacing
-  const float ROW = H + S;  // row height
+  const float K = ui_dpi_px(28.0f);  // standard key width
+  const float H = ui_dpi_px(32.0f);  // key height (taller for two-line labels)
+  const float S = ui_dpi_px(2.0f);   // spacing
+  const float ROW = H + S;           // row height
 
   // CPC brown/tan key color
   ImVec4 const key_color(0.55f, 0.45f, 0.30f, 1.0f);
@@ -5851,71 +5851,15 @@ void imgui_render_vkeyboard() {
   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
 
   bool const caps_on = imgui_state.vkeyboard_caps_lock;
-  bool shift_on =
-      imgui_state.vkeyboard_shift_next || caps_on;  // either gives shift effect
-  bool ctrl_on = imgui_state.vkeyboard_ctrl_next;
+  bool const shift_on = imgui_state.vkeyboard_shift_next;
+  bool const ctrl_on = imgui_state.vkeyboard_ctrl_next;
 
-  // Shift mapping for non-letter keys
-  static std::map<char, char> shift_map = {
-      {'1', '!'}, {'2', '"'},    {'3', '#'},  {'4', '$'}, {'5', '%'},
-      {'6', '&'}, {'7', '\''},   {'8', '('},  {'9', ')'}, {'0', '_'},
-      {'-', '='}, {'^', '\xa3'},  // £ in Latin-1
-      {';', '+'}, {':', '*'},    {'[', '{'},  {']', '}'}, {',', '<'},
-      {'.', '>'}, {'/', '?'},    {'\\', '`'}, {'@', '|'}};
-
-  // Helper to emit a key - sends directly to emulator
-  auto emit_key = [&](const char* text) {
-    if (!text) return;
-    std::string to_send = text;
-
-    // SHIFT toggle (one-shot)
-    if (strcmp(text,
-               "\x01"
-               "SHIFT") == 0) {
-      imgui_state.vkeyboard_shift_next = !imgui_state.vkeyboard_shift_next;
-      return;
-    }
-    // CAPS LOCK toggle (sticky)
-    if (strcmp(text,
-               "\x01"
-               "CAPS") == 0) {
-      imgui_state.vkeyboard_caps_lock = !imgui_state.vkeyboard_caps_lock;
-      return;
-    }
-    // CTRL toggle (one-shot)
-    if (strcmp(text,
-               "\x01"
-               "CTRL") == 0) {
-      imgui_state.vkeyboard_ctrl_next = !imgui_state.vkeyboard_ctrl_next;
-      return;
-    }
-
-    // Apply CTRL modifier
-    if (ctrl_on && to_send.length() == 1) {
-      char const c = to_send[0];
-      if (c >= 'a' && c <= 'z') {
-        to_send = std::string("\a") + static_cast<char>(CPC_CTRL_a + (c - 'a'));
-      } else if (c >= '0' && c <= '9') {
-        to_send = std::string("\a") + static_cast<char>(CPC_CTRL_0 + (c - '0'));
-      }
-      imgui_state.vkeyboard_ctrl_next = false;  // one-shot
-    }
-    // Apply SHIFT modifier
-    else if (shift_on && to_send.length() == 1) {
-      char const c = to_send[0];
-      if (c >= 'a' && c <= 'z') {
-        to_send[0] = c - 32;  // uppercase
-      } else {
-        auto it = shift_map.find(c);
-        if (it != shift_map.end()) {
-          to_send[0] = it->second;
-        }
-      }
-      imgui_state.vkeyboard_shift_next = false;  // one-shot (CAPS stays)
-    }
-
-    // Send directly to emulator
-    koncpc_queue_virtual_keys(to_send);
+  // Type a key with the modifiers that are on. SHIFT and CTRL are for one
+  // key; CAPS LOCK stays.
+  auto emit_key = [&](const char* key) {
+    input_sink().type_keys(vkeyboard_tap(key, {shift_on, ctrl_on, caps_on}));
+    imgui_state.vkeyboard_shift_next = false;
+    imgui_state.vkeyboard_ctrl_next = false;
   };
 
   // Modifier status line
@@ -5925,7 +5869,7 @@ void imgui_render_vkeyboard() {
     ImGui::TextColored(ImVec4(0, 1, 0.5f, 1), "[CAPS]");
     ImGui::SameLine();
   }
-  if (imgui_state.vkeyboard_shift_next) {
+  if (shift_on) {
     ImGui::TextColored(ImVec4(0.5f, 1, 0, 1), "[SHIFT]");
     ImGui::SameLine();
   }
@@ -5942,6 +5886,7 @@ void imgui_render_vkeyboard() {
   // CPC_KEYS enum values are NOT matrix positions — must convert via scancode
   // table.
   auto cpc_key_down = [](byte cpc_key) -> bool {
+    if (CPC.InputMapper == nullptr) return false;  // --connect: no machine
     CPCScancode const sc =
         CPC.InputMapper->CPCscancodeFromCPCkey(static_cast<CPC_KEYS>(cpc_key));
     byte const row = static_cast<byte>(sc >> 4);
@@ -5949,13 +5894,16 @@ void imgui_render_vkeyboard() {
     return row < 16 && !(keyboard_matrix[row].load(std::memory_order_relaxed) &
                          bit_values[bit]);
   };
-  // Helper: draw blue overlay on last ImGui item if CPC key is pressed
+  // Helper: tint the last ImGui item if CPC key is pressed, lightly enough
+  // to read its label through.
   auto highlight_if_pressed = [&](byte cpc_key) {
     if (cpc_key_down(cpc_key)) {
       ImVec2 const rmin = ImGui::GetItemRectMin();
       ImVec2 const rmax = ImGui::GetItemRectMax();
       ImGui::GetWindowDrawList()->AddRectFilled(
-          rmin, rmax, IM_COL32(80, 180, 255, 180), 3.0f);
+          rmin, rmax, IM_COL32(80, 180, 255, 70), 3.0f);
+      ImGui::GetWindowDrawList()->AddRect(
+          rmin, rmax, IM_COL32(120, 200, 255, 255), 3.0f, 0, ui_dpi_px(2.0f));
     }
   };
 
@@ -5977,11 +5925,6 @@ void imgui_render_vkeyboard() {
 
   // ── Key dispatch: render Button, emit keypress, highlight if held ──
   // vk() renders a single CPC key button with pressed-key overlay.
-  // Helper to build a 2-byte "\a<CPC_KEY>" emit string from enum value
-  auto cpc_emit = [](byte cpc_key) -> std::string {
-    return std::string("\a") + static_cast<char>(cpc_key);
-  };
-
   auto vk = [&](const char* label, float w, const char* es, byte cpc_key) {
     if (ImGui::Button(label, ImVec2(w, H))) emit_key(es);
     highlight_if_pressed(cpc_key);
@@ -5992,18 +5935,9 @@ void imgui_render_vkeyboard() {
     if (ImGui::Button(label, ImVec2(w, H))) emit_key(es);
     highlight_if_pressed(cpc_key);
   };
-  // vk_cpc() — emit CPC key by enum (no hardcoded hex)
-  auto vk_cpc = [&](const char* label, float w, byte cpc_key,
-                    bool end = false) {
-    std::string const es = cpc_emit(cpc_key);
-    if (ImGui::Button(label, ImVec2(w, H))) emit_key(es.c_str());
-    highlight_if_pressed(cpc_key);
-    if (!end) ImGui::SameLine(0, S);
-  };
-
   // ═══════════════════ ROW 0 ═══════════════════
   ImGui::SetCursorPos(ImVec2(x0, y0));
-  vk("ESC", K, cpc_emit(CPC_ESC).c_str(), CPC_ESC);
+  vk("ESC", K, "~ESC~", CPC_ESC);
   vk("!\n1", K, "1", CPC_1);
   vk("\"\n2", K, "2", CPC_2);
   vk("#\n3", K, "3", CPC_3);
@@ -6016,17 +5950,17 @@ void imgui_render_vkeyboard() {
   vk("_\n0", K, "0", CPC_0);
   vk("=\n-", K, "-", CPC_MINUS);
   vk("\xc2\xa3\n^", K, "^", CPC_POWER);
-  vk("CLR", K, cpc_emit(CPC_CLR).c_str(), CPC_CLR);
-  vk_end("DEL", K, "\b", CPC_DEL);
+  vk("CLR", K, "~CLR~", CPC_CLR);
+  vk_end("DEL", K, "~DEL~", CPC_DEL);
   // Numpad
   ImGui::SetCursorPos(ImVec2(np_x, y0));
-  vk_cpc("F7", K, CPC_F7);
-  vk_cpc("F8", K, CPC_F8);
-  vk_cpc("F9", K, CPC_F9, true);
+  vk("F7", K, "~F7~", CPC_F7);
+  vk("F8", K, "~F8~", CPC_F8);
+  vk_end("F9", K, "~F9~", CPC_F9);
 
   // ═══════════════════ ROW 1 ═══════════════════
   ImGui::SetCursorPos(ImVec2(x0, y0 + ROW));
-  vk("TAB", K * W_TAB, "\t", CPC_TAB);
+  vk("TAB", K * W_TAB, "~TAB~", CPC_TAB);
   vk("Q", K, "q", CPC_Q);
   vk("W", K, "w", CPC_W);
   vk("E", K, "e", CPC_E);
@@ -6051,17 +5985,15 @@ void imgui_render_vkeyboard() {
   highlight_if_pressed(CPC_RETURN);
   // Numpad
   ImGui::SetCursorPos(ImVec2(np_x, y0 + ROW));
-  vk_cpc("F4", K, CPC_F4);
-  vk_cpc("F5", K, CPC_F5);
-  vk_cpc("F6", K, CPC_F6, true);
+  vk("F4", K, "~F4~", CPC_F4);
+  vk("F5", K, "~F5~", CPC_F5);
+  vk_end("F6", K, "~F6~", CPC_F6);
 
   // ═══════════════════ ROW 2 ═══════════════════
   ImGui::SetCursorPos(ImVec2(x0, y0 + (ROW * 2)));
   if (caps_on) ImGui::PushStyleColor(ImGuiCol_Button, mod_on_color);
   if (ImGui::Button("CAPS\nLOCK", ImVec2(K * W_CAPS, H)))
-    emit_key(
-        "\x01"
-        "CAPS");
+    imgui_state.vkeyboard_caps_lock = !caps_on;
   if (caps_on) ImGui::PopStyleColor();
   highlight_if_pressed(CPC_CAPSLOCK);
   ImGui::SameLine(0, S);
@@ -6079,18 +6011,16 @@ void imgui_render_vkeyboard() {
   vk_end("}\n]", K, "]", CPC_RBRACKET);
   // Numpad
   ImGui::SetCursorPos(ImVec2(np_x, y0 + (ROW * 2)));
-  vk_cpc("F1", K, CPC_F1);
-  vk_cpc("F2", K, CPC_F2);
-  vk_cpc("F3", K, CPC_F3, true);
+  vk("F1", K, "~F1~", CPC_F1);
+  vk("F2", K, "~F2~", CPC_F2);
+  vk_end("F3", K, "~F3~", CPC_F3);
 
   // ═══════════════════ ROW 3 ═══════════════════
   ImGui::SetCursorPos(ImVec2(x0, y0 + (ROW * 3)));
-  bool const shift_highlight = imgui_state.vkeyboard_shift_next;
+  bool const shift_highlight = shift_on;
   if (shift_highlight) ImGui::PushStyleColor(ImGuiCol_Button, mod_on_color);
   if (ImGui::Button("SHIFT##L", ImVec2(K * W_LSHIFT, H)))
-    emit_key(
-        "\x01"
-        "SHIFT");
+    imgui_state.vkeyboard_shift_next = !shift_on;
   if (shift_highlight) ImGui::PopStyleColor();
   highlight_if_pressed(CPC_LSHIFT);
   ImGui::SameLine(0, S);
@@ -6110,40 +6040,35 @@ void imgui_render_vkeyboard() {
   float const rshift_w = main_end_x - rshift_x;
   if (shift_highlight) ImGui::PushStyleColor(ImGuiCol_Button, mod_on_color);
   if (ImGui::Button("SHIFT##R", ImVec2(rshift_w, H)))
-    emit_key(
-        "\x01"
-        "SHIFT");
+    imgui_state.vkeyboard_shift_next = !shift_on;
   if (shift_highlight) ImGui::PopStyleColor();
   highlight_if_pressed(CPC_RSHIFT);
   // Numpad
   ImGui::SetCursorPos(ImVec2(np_x, y0 + (ROW * 3)));
-  vk_cpc("F0", K, CPC_F0);
-  vk("\xe2\x86\x91##up", K, cpc_emit(CPC_CUR_UP).c_str(), CPC_CUR_UP);
-  vk_end(".##np", K, ".", CPC_FPERIOD);
+  vk("F0", K, "~F0~", CPC_F0);
+  vk("\xe2\x86\x91##up", K, "~UP~", CPC_CUR_UP);
+  vk_end(".##np", K, "~KP_DOT~", CPC_FPERIOD);
 
   // ═══════════════════ ROW 4 ═══════════════════
   ImGui::SetCursorPos(ImVec2(x0, y0 + (ROW * 4)));
   if (ctrl_on)
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.6f, 0.4f, 0.2f, 1.0f));
   if (ImGui::Button("CTRL", ImVec2(K * W_CTRL, H)))
-    emit_key(
-        "\x01"
-        "CTRL");
+    imgui_state.vkeyboard_ctrl_next = !ctrl_on;
   if (ctrl_on) ImGui::PopStyleColor();
   highlight_if_pressed(CPC_CONTROL);
   ImGui::SameLine(0, S);
-  vk("COPY", K * W_COPY, cpc_emit(CPC_COPY).c_str(), CPC_COPY);
+  vk("COPY", K * W_COPY, "~COPY~", CPC_COPY);
   float const space_w = K * 8.0f;
   vk("SPACE", space_w, " ", CPC_SPACE);
   float const enter_x = ImGui::GetCursorPosX();
   float const enter_w = main_end_x - enter_x;
-  vk_end("ENTER", enter_w, "\n", CPC_ENTER);
+  vk_end("ENTER", enter_w, "~KP_ENTER~", CPC_ENTER);
   // Numpad
   ImGui::SetCursorPos(ImVec2(np_x, y0 + (ROW * 4)));
-  vk("\xe2\x86\x90##left", K, cpc_emit(CPC_CUR_LEFT).c_str(), CPC_CUR_LEFT);
-  vk("\xe2\x86\x93##down", K, cpc_emit(CPC_CUR_DOWN).c_str(), CPC_CUR_DOWN);
-  vk_end("\xe2\x86\x92##right", K, cpc_emit(CPC_CUR_RIGHT).c_str(),
-         CPC_CUR_RIGHT);
+  vk("\xe2\x86\x90##left", K, "~LEFT~", CPC_CUR_LEFT);
+  vk("\xe2\x86\x93##down", K, "~DOWN~", CPC_CUR_DOWN);
+  vk_end("\xe2\x86\x92##right", K, "~RIGHT~", CPC_CUR_RIGHT);
 
   // Move cursor below keyboard for the rest
   ImGui::SetCursorPos(ImVec2(x0, y0 + (ROW * 5) + (S * 2)));
@@ -6156,25 +6081,24 @@ void imgui_render_vkeyboard() {
   // ── Quick commands ──
   ImGui::Text("Quick:");
   ImGui::SameLine();
-  if (ImGui::SmallButton("cat")) emit_key("cat\n");
+  if (ImGui::SmallButton("cat")) koncpc_queue_virtual_keys("cat\n");
   ImGui::SameLine();
-  if (ImGui::SmallButton("run\"")) emit_key("run\"\n");
+  if (ImGui::SmallButton("run\"")) koncpc_queue_virtual_keys("run\"\n");
   ImGui::SameLine();
-  if (ImGui::SmallButton("cls")) emit_key("cls\n");
+  if (ImGui::SmallButton("cls")) koncpc_queue_virtual_keys("cls\n");
   ImGui::SameLine();
-  if (ImGui::SmallButton("|tape")) emit_key("|tape\n");
+  if (ImGui::SmallButton("|tape")) koncpc_queue_virtual_keys("|tape\n");
   ImGui::SameLine();
-  if (ImGui::SmallButton("|cpm")) emit_key("|cpm\n");
+  if (ImGui::SmallButton("|cpm")) koncpc_queue_virtual_keys("|cpm\n");
   ImGui::SameLine();
-  if (ImGui::SmallButton("|a")) emit_key("|a\n");
+  if (ImGui::SmallButton("|a")) koncpc_queue_virtual_keys("|a\n");
   ImGui::SameLine();
-  if (ImGui::SmallButton("|b")) emit_key("|b\n");
+  if (ImGui::SmallButton("|b")) koncpc_queue_virtual_keys("|b\n");
 
   if (!open) imgui_state.show_vkeyboard = false;
 
   ImGui::End();
 }
-}  // namespace
 
 // ─────────────────────────────────────────────────
 // Virtual Joystick — on-screen 8-way pad + Fire1/Fire2, targets CPC joy 0/1
@@ -6275,8 +6199,8 @@ void imgui_render_vjoystick() {
     if (forced || ImGui::IsItemActive()) mask |= bit;
   };
 
-  const float B = 52.0f;  // d-pad cell size
-  const float S = 4.0f;   // spacing
+  const float B = ui_dpi_px(52.0f);  // d-pad cell size
+  const float S = ui_dpi_px(4.0f);   // spacing
   // 3x3 d-pad grid: diagonals fill the corners.
   float x0 = ImGui::GetCursorPosX();
   auto row = [&](const char* a, unsigned am, const char* b, unsigned bm,

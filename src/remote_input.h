@@ -72,6 +72,7 @@ class RemoteInputSink final : public InputSink {
   void key_direct(CPCScancode key, bool pressed,
                   bool release_modifiers) override;
   void type_autocmd(const std::string& text) override;
+  void type_keys(const std::string& text) override;
   // The same, saying how the session took the paste (the text IPC's
   // `remote type`). kQueued also when nothing was left to send. When the
   // paste was cut at kMaxPasteBytes, `cut_at` (may be null) gets the bytes

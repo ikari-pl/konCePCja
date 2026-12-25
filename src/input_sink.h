@@ -43,6 +43,9 @@ class InputSink {
   // characters, '\a' + a CPC key code, '\f' + an emulator command. Typed in
   // step with the firmware's keyboard scans.
   virtual void type_autocmd(const std::string& text) = 0;
+  // Text in the syntax of AutoTypeQueue::enqueue(): characters, ~NAME~ for a
+  // key, ~+NAME~ and ~-NAME~ to hold one and let it go.
+  virtual void type_keys(const std::string& text) = 0;
 };
 
 namespace input_sink_detail {

@@ -30,6 +30,8 @@ inline float ui_dpi_px(float px) {
 }
 
 void imgui_init_ui();
+// The on-screen CPC keyboard; exposed for the render tests.
+void imgui_render_vkeyboard();
 // The status bar; exposed for the render tests.
 void imgui_render_statusbar();
 

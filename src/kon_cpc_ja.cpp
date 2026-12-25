@@ -5428,6 +5428,10 @@ void autotype_frame() {
     do_tick = true;
   }
   if (!do_tick) return;
+  // SHIFT and CONTROL held by ~+KEY~ go with every key typed until ~-KEY~:
+  // a key pressed on its own would let go of them.
+  static CPCScancode held = 0;
+  if (!g_autotype_queue.is_active()) held = 0;
   g_autotype_queue.tick(
       [](uint16_t cpc_key, bool pressed) {
         // A break only satisfies a WAITBREAK when it fired AFTER the
@@ -5439,7 +5443,9 @@ void autotype_frame() {
         if (pressed) g_waitbreak_latch = false;
         CPCScancode const scancode = CPC.InputMapper->CPCscancodeFromCPCkey(
             static_cast<CPC_KEYS>(cpc_key));
-        applyKeypressDirect(scancode, keyboard_matrix, pressed);
+        held = autotype_held_modifiers(held, scancode, pressed);
+        applyKeypressDirect(pressed ? scancode | held : scancode,
+                            keyboard_matrix, pressed);
       },
       [](uint16_t cmd) -> bool {
         koncpc_menu_action(static_cast<int>(cmd));

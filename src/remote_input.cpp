@@ -158,6 +158,22 @@ void RemoteInputSink::key_direct(CPCScancode key, bool pressed,
 
 void RemoteInputSink::type_autocmd(const std::string& text) { type_text(text); }
 
+void RemoteInputSink::type_keys(const std::string& text) {
+  // TEXT is this syntax already.
+  if (text.empty()) return;
+  InputOp op;
+  op.kind = InputOp::Kind::kText;
+  op.text = text;
+  {
+    std::scoped_lock const lock(mutex_);
+    op.paste = ++next_paste_;
+    if (op.paste == 0) op.paste = ++next_paste_;
+  }
+  std::vector<InputOp> event;
+  event.push_back(std::move(op));
+  post(std::move(event));
+}
+
 InputQueued RemoteInputSink::type_text(const std::string& autocmd,
                                        std::size_t* cut_at) {
   // Well inside TEXT's 64 KiB string, and small enough that one request

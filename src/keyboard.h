@@ -380,6 +380,10 @@ void applyKeyLines(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
 void applyKeypressDirect(CPCScancode cpc_key,
                          std::atomic<byte> keyboard_matrix[], bool pressed,
                          bool release_modifiers = true);
+// The SHIFT/CONTROL flags typed text holds down after this key went down or
+// came up, `held` being those from before.
+CPCScancode autotype_held_modifiers(CPCScancode held, CPCScancode key,
+                                    bool pressed);
 // Through the keyboard manager. While the CPC is paused a press is dropped,
 // and so is the release of a key the manager does not hold down.
 void applyKeypress(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],

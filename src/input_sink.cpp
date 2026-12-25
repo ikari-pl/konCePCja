@@ -21,6 +21,9 @@ class LocalInputSink final : public InputSink {
     // (speed-independent).
     g_autotype_queue.enqueue_legacy(text);
   }
+  void type_keys(const std::string& text) override {
+    g_autotype_queue.enqueue(text);
+  }
 };
 
 LocalInputSink g_local_sink;
