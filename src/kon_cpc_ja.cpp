@@ -49,7 +49,6 @@
 #include "configuration.h"
 #include "connect_mode.h"
 #include "cpc_key_tables.h"
-#include "cpc_machine.h"
 #include "crtc_types.h"
 #include "data_areas.h"
 #include "drive_sounds.h"
@@ -62,7 +61,6 @@
 #include "host_surface.h"
 #include "hw_views.h"
 #include "input_sink.h"
-#include "io_bus.h"
 #include "io_dispatch.h"
 #include "joy_key_capture.h"
 #include "kcpc/fb_publish.h"
@@ -75,7 +73,6 @@
 #include "m4_net_job.h"
 #include "m4board.h"
 #include "m4board_http.h"
-#include "memory_bus.h"
 #include "memutils.h"
 #include "plotter_view.h"
 #include "quit_policy.h"
@@ -603,10 +600,6 @@ std::recursive_mutex g_config_save_mutex;
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
-bool koncpc_config_loaded() { return g_config_loaded; }
-
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void koncpc_capture_config_intent() {
   g_cfg_intent_printer = CPC.printer;
   g_cfg_intent_scr_window = CPC.scr_window;
@@ -652,31 +645,13 @@ extern t_FDC FDC;
 t_FDC FDC;
 extern t_GateArray GateArray;
 t_GateArray GateArray;
-namespace {
-t_PPI PPI;
-}  // namespace
 extern t_PSG PSG;
 t_PSG PSG;
-namespace {
-t_VDU VDU;
-}  // namespace
 
 extern t_drive driveA;
 t_drive driveA;
 extern t_drive driveB;
 t_drive driveB;
-
-// Phase 1: non-owning aggregate of core globals. Behavior is unchanged;
-// this simply provides a structured view for future refactors.
-CpcMachine g_machine{
-    &CPC, &CRTC, &GateArray, &FDC, &PPI, &PSG, &VDU, &driveA, &driveB, &z80,
-};
-
-// Phase 2: non-owning bus views over existing banking / IO dispatch.
-// Memory hot paths use g_memory_bus (wrapping membank_*); IO still goes via the
-// same dispatch.
-MemoryBus g_memory_bus{membank_read, membank_write};
-IoBus g_io_bus{};
 
 namespace {
 enum ApplicationWindowState : std::uint8_t {
@@ -1003,16 +978,11 @@ void emulator_reset(const CpcRunCause& cause) {
 
   // Chip views: value-reset to power-on state (the Devices themselves reset
   // with the machine; these are the host-side mirrors the tools read).
-  VDU = {};
-  VDU.flag_drawing = 1;
-
   CRTC.crtc_type = crtc_type_to_fit(CPC.crtc_type, CPC.model);
 
   GateArray = {};
   GateArray.scr_mode = GateArray.requested_scr_mode = 1;  // mode 1 at power-on
   ga_init_banking(membank_config, GateArray.RAM_bank);
-
-  PPI = {};
 
   PSG.control = 0;
 

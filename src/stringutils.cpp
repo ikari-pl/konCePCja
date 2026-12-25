@@ -93,10 +93,4 @@ void splitPath(std::string_view path, std::string& dirname,
   }
 }
 
-bool caseInsensitiveCompare(std::string_view str1, std::string_view str2) {
-  return std::lexicographical_compare(
-      str1.begin(), str1.end(), str2.begin(), str2.end(),
-      [](char a, char b) { return to_lower_ascii(a) < to_lower_ascii(b); });
-}
-
 }  // namespace stringutils

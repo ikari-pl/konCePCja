@@ -48,9 +48,8 @@ size_t probe_state_size(void);
 Device probe_init(void* storage);
 
 /* Exec breakpoints (up to 32 addresses). add: 0 = added, -1 = full/duplicate;
- * del: 0 = removed, -1 = not found; list returns the count copied. */
+ * list returns the count copied. */
 int probe_add_exec(const Device* dev, uint16_t addr);
-int probe_del_exec(const Device* dev, uint16_t addr);
 void probe_clear_exec(const Device* dev);
 int probe_list_exec(const Device* dev, uint16_t* out, int max);
 
@@ -58,9 +57,7 @@ int probe_list_exec(const Device* dev, uint16_t* out, int max);
  * Opcode fetches count as reads — that is what the wires do. */
 int probe_add_watch(const Device* dev, uint16_t addr, uint16_t len,
                     uint8_t on_read, uint8_t on_write);
-int probe_del_watch(const Device* dev, uint16_t addr);
 void probe_clear_watch(const Device* dev);
-int probe_list_watch(const Device* dev, uint16_t* out, int max);
 
 /* I/O comparators (up to 8): match (port & mask) == (value & mask) on the
  * selected directions; interrupt acknowledges (m1 with iorq) never match.
@@ -68,7 +65,6 @@ int probe_list_watch(const Device* dev, uint16_t* out, int max);
  * comparator (0); -1 = full, or no direction asked for. */
 int probe_add_io(const Device* dev, uint16_t value, uint16_t mask,
                  uint8_t on_read, uint8_t on_write);
-int probe_del_io(const Device* dev, uint16_t value, uint16_t mask);
 void probe_clear_io(const Device* dev);
 
 /* TAPS: notify comparators (up to 4). A tap fires on the M1 fetch edge at its

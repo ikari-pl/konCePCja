@@ -19,7 +19,6 @@ the emulator.
 | `headless_smoke.py` | Boots `-H`, reads the ports from the startup manifest on stdout, drives ping/regs/pause/run and quits. `--ui-free` checks a `KONCPC_MODERN_UI=0` build (no ImGui and no SDL linked, SIGTERM ends with 143). |
 | `package_smoke.py`, `macos_package_smoke.sh`, `linux_package_smoke.sh` | Release package checks: `--version`, then boot and run BASIC, from an empty directory and an empty home per run, both with non-ASCII names in `package_smoke.py` (macOS and Windows; `.dmg` or `koncepcja-macos.zip`; `.deb` or AppImage). The macOS one also checks Info.plist (a numeric `CFBundleVersion`, `LSMinimumSystemVersion`, and that no Mach-O in the bundle has a minos above it; for the zip, above the executable's) and, when the bundle holds `Sparkle.framework`, its strict signature and the `SUFeedURL` / `SUPublicEDKey` keys. Run by the packaging workflows, not by `run_tests.sh`. |
 | `test_make_install.sh`, `test_win_deps.sh`, `test_win_package.sh` | Install and Windows package checks, used by CI with a destination or architecture argument. |
-| `cross_engine_harness.py` | Compares register and memory fingerprints of two emulator runs at frames 30, 60 and 120 after a cold boot. Nothing in the Makefile, scripts or workflows runs it. |
 | `README.md` | Early planning notes on test ROMs and coverage goals. It is not a description of what runs. |
 
 ## Subdirectories

@@ -49,11 +49,6 @@ void psg_restart_env(const Device* dev);
  * (live external input). */
 void psg_set_key_row(const Device* dev, uint8_t row, uint8_t columns);
 
-/* Mono AY output level for the current tick: sum of the 3 channel levels
- * (0..93), before the volume curve. Board-specific stereo/DAC mixing lives in
- * the audio bridge, not the AY core. */
-int psg_out(const Device* dev);
-
 /* The three channel amplitudes (A, B, C) for the current tick, each 0..31. The
  * audio bridge puts these through the AY's volume curve and pans them per the
  * CPC's stereo wiring, A → left, C → right, B → both

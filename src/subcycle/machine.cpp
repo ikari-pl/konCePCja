@@ -177,7 +177,6 @@ bool Machine::insert_disk(std::vector<uint8_t>& dsk, uint8_t unit) {
 }
 
 bool Machine::disk_dirty() const { return fdc_media_dirty(&fdev_) != 0; }
-void Machine::mark_disk_clean() { fdc_media_mark_clean(&fdev_); }
 
 bool Machine::insert_flux(const uint8_t* scp, size_t len) {
   // Synthesize a writable DSK overlay from the flux so a flux-backed disc can
@@ -238,10 +237,6 @@ void Machine::tape_out_capture(bool on, bool source_rdata) {
   out_src_rdata_ = source_rdata;
   out_q_.clear();
   out_acc_ = 0;
-}
-
-void Machine::set_tape_line(bool level) {
-  tape_line_level(&tdev_, level ? 1 : 0);
 }
 
 void Machine::set_crtc_type(uint8_t type) { crtc_set_type(&cdev_, type); }

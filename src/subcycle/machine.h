@@ -99,13 +99,11 @@ class Machine {
 
   // Drive media — caller-owned buffers, parsed in place (see fdc.h). `unit`
   // picks the drive: 0 = A (default), 1 = B. MUTABLE: FDC writes/FORMAT edit
-  // the buffer in place (fdc-device.md §10); disk_dirty()/mark_disk_clean()
-  // carry the host's persistence decision.
+  // the buffer in place (fdc-device.md §10); disk_dirty() tells the host.
   bool insert_disk(uint8_t* dsk, size_t len, uint8_t unit = 0);
   // The same, in a buffer FORMAT may make longer. It has to stay where it is.
   bool insert_disk(std::vector<uint8_t>& dsk, uint8_t unit = 0);
   bool disk_dirty() const;
-  void mark_disk_clean();
   bool insert_flux(const uint8_t* scp, size_t len);
   // The image a flux disc in drive A takes its writes in.
   std::vector<uint8_t>& flux_overlay() { return flux_dsk_; }
@@ -113,7 +111,7 @@ class Machine {
 
   // The cassette deck (caller-owned CDT; live wiring). The firmware owns the
   // motor relay through the PPI; PLAY is the user's button. Line-in mode
-  // follows set_tape_line() — the host's Schmitt stage over mic samples.
+  // follows feed_line_levels() — the host's Schmitt stage over mic samples.
   bool insert_tape(const uint8_t* cdt, size_t len);
   void eject_tape();
   void tape_play_button(bool on);
@@ -124,7 +122,6 @@ class Machine {
   // first); returns the count copied (<= max).
   int tape_drain_bits(uint8_t* out, int max);
   void tape_line_in(bool on);
-  void set_tape_line(bool level);
 
   // Rate-clocked line-in: append one POST-SCHMITT level per audio sample; the
   // machine consumes them at sample_rate against the 16 MHz master clock

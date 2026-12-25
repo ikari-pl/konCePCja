@@ -21,7 +21,6 @@
 #include "hw/memory.h"
 #include "hw/probe.h"
 #include "koncepcja.h"
-#include "memory_bus.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "z80_disassembly.h"
@@ -770,9 +769,8 @@ byte z80_read_mem(word addr) {
   // server already listens): a null bank must read as open bus, not crash
   // (beads-nzhe). Unit-test fixtures plant their banks and keep working.
   // Load the bank pointer once and index the local: re-reading the table
-  // mid-access (as g_memory_bus.read_raw does) could observe a different
-  // value between the null check and the dereference while a rebuild frees
-  // the banks (beads-nzhe review round 3).
+  // mid-access could observe a different value between the null check and the
+  // dereference while a rebuild frees the banks (beads-nzhe review round 3).
   byte const* const bank = membank_read[addr >> 14];
   if (bank == nullptr) return 0xFF;
   return bank[addr & 0x3fff];

@@ -112,9 +112,9 @@ envelope level. The machine turns the level into the DAC's output through the ch
 measured volume curve (`kPsgDac`: 16 distinct levels, steps of 1.4 to 4.4 dB, about
 3 dB on average).
 
-**Output**: `psg_out()` returns the summed 3-channel level for the current tick.
+**Output**: `psg_levels()` gives each channel's level (0..31) for the current tick.
 Board-specific stereo panning + the digiblaster/tape mix are *outside* the AY core
-(they belong to the audio bridge); this Device emits the mono AY level. Sample-rate
+(they belong to the audio bridge); this Device only gives the three levels. Sample-rate
 resampling from 1 MHz to the host rate is the machine's output stage
 (`src/subcycle/psg_output.h`: band-limited steps; checked against ayumi by
 `test/hw/psg_output_test.cpp`).

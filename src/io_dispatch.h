@@ -1,9 +1,9 @@
 /* konCePCja - Amstrad CPC Emulator
    I/O Port Dispatch Table
 
-   Peripherals register their IN/OUT handlers here instead of being
-   hard-coded in z80_IN_handler / z80_OUT_handler.  Core CPC devices
-   (GA, CRTC, PPI, FDC) stay inline in those functions.
+   Not used by the emulation: handlers are registered here, but only the
+   tests call them. A device the CPC can reach is a Device in src/hw, wired
+   in subcycle::Machine::build() (src/subcycle/machine.cpp).
 
    The table is a flat 256-entry array indexed by port.b.h.  Each slot
    holds up to MAX_PORT_HANDLERS entries.  Handlers do their own
@@ -101,7 +101,7 @@ void io_register_fdc_motor_hook(NotifyHookBool fn, const bool* enabled);
 void io_dispatch_init();   // register all peripherals
 void io_dispatch_clear();  // zero out all tables
 
-// ── Dispatch (called from z80_IN/OUT after core devices) ──
+// ── Dispatch ───────────────────────────────────────
 
 byte io_dispatch_in(reg_pair port, byte current_val);
 void io_dispatch_out(reg_pair port, byte val);

@@ -32,7 +32,4 @@ std::string replace(std::string s, std::string_view search,
 void splitPath(std::string_view path, std::string& dirname,
                std::string& filename);
 
-// Case-insensitive "str1 < str2" (strict weak ordering for sorting).
-bool caseInsensitiveCompare(std::string_view str1, std::string_view str2);
-
 }  // namespace stringutils

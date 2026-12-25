@@ -216,17 +216,6 @@ int probe_add_exec(const Device* dev, uint16_t addr) {
   return 0;
 }
 
-int probe_del_exec(const Device* dev, uint16_t addr) {
-  probe_state* p = self_of(dev->self);
-  for (int i = 0; i < p->exec_count; ++i) {
-    if (p->exec[i] == addr) {
-      p->exec[i] = p->exec[--p->exec_count];
-      return 0;
-    }
-  }
-  return -1;
-}
-
 void probe_clear_exec(const Device* dev) { self_of(dev->self)->exec_count = 0; }
 
 int probe_list_exec(const Device* dev, uint16_t* out, int max) {
@@ -254,27 +243,8 @@ int probe_add_watch(const Device* dev, uint16_t addr, uint16_t len,
   return 0;
 }
 
-int probe_del_watch(const Device* dev, uint16_t addr) {
-  probe_state* p = self_of(dev->self);
-  for (int i = 0; i < p->watch_count; ++i) {
-    if (p->watch[i].addr == addr) {
-      p->watch[i] = p->watch[--p->watch_count];
-      return 0;
-    }
-  }
-  return -1;
-}
-
 void probe_clear_watch(const Device* dev) {
   self_of(dev->self)->watch_count = 0;
-}
-
-int probe_list_watch(const Device* dev, uint16_t* out, int max) {
-  probe_state const* p = self_of(dev->self);
-  int n = 0;
-  for (int i = 0; i < p->watch_count && n < max; ++i)
-    out[n++] = p->watch[i].addr;
-  return n;
 }
 
 int probe_add_io(const Device* dev, uint16_t value, uint16_t mask,
@@ -292,17 +262,6 @@ int probe_add_io(const Device* dev, uint16_t value, uint16_t mask,
   if (p->io_count >= kMaxIo) return -1;
   p->io[p->io_count++] = IoEntry{value, mask, on_read, on_write};
   return 0;
-}
-
-int probe_del_io(const Device* dev, uint16_t value, uint16_t mask) {
-  probe_state* p = self_of(dev->self);
-  for (int i = 0; i < p->io_count; ++i) {
-    if (p->io[i].value == value && p->io[i].mask == mask) {
-      p->io[i] = p->io[--p->io_count];
-      return 0;
-    }
-  }
-  return -1;
 }
 
 void probe_clear_io(const Device* dev) { self_of(dev->self)->io_count = 0; }
