@@ -51,6 +51,7 @@ struct ScpReader {
   const uint8_t* base = nullptr;
   std::size_t len = 0;
   uint8_t revs = 0;
+  uint32_t scale = 1;   // the source's tick length in units of 25 ns
   bool legacy = false;  // old single-sided layout: slot = cyl (docs §1.2)
   int cyls = 0;         // highest present side-0 cylinder + 1
 
@@ -78,6 +79,7 @@ bool read_scp(const uint8_t* scp, std::size_t len, ScpReader& reader) {
   reader.base = scp;
   reader.len = len;
   reader.revs = scp[0x05];
+  reader.scale = scp[0x0B] + 1u;
   reader.legacy = false;
   if (heads != 0) {  // legacy consecutive single-sided layout?
     for (std::size_t slot = 1; slot < kScpTlutSlots; slot += 2)
@@ -92,20 +94,48 @@ bool read_scp(const uint8_t* scp, std::size_t len, ScpReader& reader) {
   return reader.cyls > 0;
 }
 
-// Pull revolution `rev` of the track at `toff` out of the source SCP.
+// Flux words with every interval multiplied by `scale`. 0x0000 carries 65536
+// ticks into the next word; a trailing run of them has no transition to time.
+std::vector<uint8_t> scale_words(const uint8_t* words, std::size_t count,
+                                 uint32_t scale) {
+  std::vector<uint8_t> out;
+  out.reserve(count * 2u);
+  uint64_t ticks = 0;
+  for (std::size_t i = 0; i < count; i++) {
+    const uint32_t word = (static_cast<uint32_t>(words[2 * i]) << 8) |
+                          static_cast<uint32_t>(words[(2 * i) + 1]);
+    ticks += word != 0 ? word : 0x10000u;
+    if (word == 0) continue;
+    ticks *= scale;
+    for (; ticks > 0x10000u; ticks -= 0x10000u) out.insert(out.end(), 2, 0);
+    // An exact multiple of 65536 has no encoding: one tick (25 ns) less.
+    ticks = std::min<uint64_t>(ticks, 0xFFFFu);
+    out.push_back(static_cast<uint8_t>(ticks >> 8));
+    out.push_back(static_cast<uint8_t>(ticks & 0xFF));
+    ticks = 0;
+  }
+  return out;
+}
+
+// Pull revolution `rev` of the track at `toff` out of the source SCP, in the
+// 25 ns ticks assemble() declares.
 bool extract_rev(const ScpReader& reader, uint32_t toff, int rev,
                  FluxRev& out) {
-  const std::size_t tdh = static_cast<std::size_t>(toff) + 4 +
-                          (12u * static_cast<std::size_t>(rev));
+  // 64-bit sums: the offsets come from the file and size_t may be 32 bits.
+  const uint64_t tdh =
+      static_cast<uint64_t>(toff) + 4 + (12u * static_cast<uint64_t>(rev));
   if (tdh + 12 > reader.len) return false;
   const uint8_t* entry = reader.base + tdh;
   const uint32_t words = rd32le(entry + 4);
   const uint32_t data_off = rd32le(entry + 8);
-  const std::size_t start = static_cast<std::size_t>(toff) + data_off;
-  const std::size_t span = static_cast<std::size_t>(words) * 2u;
+  const uint64_t start = static_cast<uint64_t>(toff) + data_off;
+  const uint64_t span = static_cast<uint64_t>(words) * 2u;
   if (start + span > reader.len) return false;
-  out.duration = rd32le(entry);
-  out.words.assign(reader.base + start, reader.base + start + span);
+  out.duration = rd32le(entry) * reader.scale;
+  if (reader.scale == 1)
+    out.words.assign(reader.base + start, reader.base + start + span);
+  else
+    out.words = scale_words(reader.base + start, words, reader.scale);
   return true;
 }
 
@@ -177,7 +207,7 @@ std::vector<uint8_t> assemble(const std::vector<std::vector<FluxRev>>& cyl_revs,
 
 // Resolve one output cylinder: fill `out` with `revs` revolutions and return
 // true when the cylinder should be written. Dirty cylinders are synthesized
-// (their single revolution repeated); clean cylinders are copied verbatim.
+// (their single revolution repeated); clean cylinders are copied.
 bool resolve_cylinder(int cyl, const ScpReader& reader, uint8_t revs,
                       const std::vector<t_mfm_track>& synth,
                       const bool* track_dirty, int ntracks,
