@@ -6825,6 +6825,7 @@ std::string handle_command(const std::string& line) {
     // --- Session recording/playback ---
     if (cmd == "session" && parts.size() >= 2) {
       if (parts[1] == "record" && parts.size() >= 3) {
+        if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
         // Saves a snapshot first, then starts recording
@@ -6840,6 +6841,7 @@ std::string handle_command(const std::string& line) {
         }
       }
       if (parts[1] == "play" && parts.size() >= 3) {
+        if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
         // Loads the embedded snapshot, then starts the replay
@@ -6859,6 +6861,8 @@ std::string handle_command(const std::string& line) {
         SessionState const was = g_session.state();
         if (was == SessionState::IDLE) return "ERR 400 no-active-session\n";
         if (!session_stop()) return err_with_context(409, "z80-not-idle");
+        if (was == SessionState::RECORDING && !g_session.error().empty())
+          return "ERR 500 write-failed " + g_session.error() + "\n";
         // Nothing counts any more, so these are the recording's totals.
         if (was == SessionState::RECORDING)
           return "OK stopped recording (frames=" +

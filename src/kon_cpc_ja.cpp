@@ -5376,18 +5376,11 @@ void record_frame_timing() {
 // this frame's events.
 void session_frame() {
   if (g_session.state() == SessionState::RECORDING) {
-    static uint8_t prev_matrix[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                                      0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                                      0xFF, 0xFF, 0xFF, 0xFF};
+    uint8_t rows[16];
     for (int row = 0; row < 16; row++) {
-      byte const cur = keyboard_matrix[row].load(std::memory_order_relaxed);
-      if (cur != prev_matrix[row]) {
-        // Encode as row in high byte, value in low byte
-        g_session.record_event(SessionEventType::KEY_DOWN,
-                               static_cast<uint16_t>((row << 8) | cur));
-        prev_matrix[row] = cur;
-      }
+      rows[row] = keyboard_matrix[row].load(std::memory_order_relaxed);
     }
+    g_session.record_keys(rows);
     g_session.record_frame_sync();
   }
 

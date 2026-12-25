@@ -3412,6 +3412,9 @@ void DevToolsUI::render_session_recording() {
     if (ImGui::Button("Stop")) {
       if (!session_stop()) {
         sr_status_ = "Error: the machine did not stop; try again";
+      } else if (state == SessionState::RECORDING &&
+                 !g_session.error().empty()) {
+        sr_status_ = "Error: the recording is incomplete: " + g_session.error();
       } else if (state == SessionState::RECORDING) {
         sr_status_ = "Recording stopped";
       } else {

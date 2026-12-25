@@ -1403,8 +1403,7 @@ TEST_F(DevToolsRenderTest, SessionRecordNeedsTheMachineHeld) {
       std::filesystem::temp_directory_path() /
       ("koncepcja_dt_session-" + std::to_string(startup_manifest_self_pid()) +
        ".ksr");
-  std::string const sna = ksr.string() + ".sna";
-  std::filesystem::remove(sna);
+  std::filesystem::remove(ksr);
   TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
   ASSERT_TRUE(rom.started());
   dt_.toggle_window("session_recording");
@@ -1418,13 +1417,12 @@ TEST_F(DevToolsRenderTest, SessionRecordNeedsTheMachineHeld) {
     click(gui_, dt_);
   }
   EXPECT_EQ(SessionState::IDLE, g_session.state());
-  EXPECT_FALSE(std::filesystem::exists(sna));
+  EXPECT_FALSE(std::filesystem::exists(ksr));
 
   click(gui_, dt_);
   EXPECT_EQ(SessionState::RECORDING, g_session.state());
-  EXPECT_TRUE(std::filesystem::exists(sna));
+  EXPECT_TRUE(std::filesystem::exists(ksr));
   EXPECT_TRUE(session_stop());
-  std::filesystem::remove(sna);
   std::filesystem::remove(ksr);
 }
 
