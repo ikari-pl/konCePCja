@@ -6,6 +6,7 @@
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -14,6 +15,9 @@
 
 #include <cerrno>
 #endif
+
+#include <algorithm>
+#include <cstring>
 
 namespace net {
 
@@ -157,6 +161,45 @@ void cleanup() {
 bool is_ipv4(const std::string& address) {
   in_addr parsed{};
   return inet_pton(AF_INET, address.c_str(), &parsed) == 1;
+}
+
+bool resolve_ipv4(const std::string& host, std::uint32_t& ip) {
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  addrinfo* found = nullptr;
+  if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 ||
+      found == nullptr)
+    return false;
+  bool const ok = ipv4_in(found->ai_addr, ip);
+  freeaddrinfo(found);
+  return ok;
+}
+
+bool ipv4_in(const sockaddr* address, std::uint32_t& ip) {
+  if (address->sa_family == AF_INET) {
+    sockaddr_in in{};
+    std::memcpy(&in, address, sizeof(in));
+    ip = ntohl(in.sin_addr.s_addr);
+    return true;
+  }
+  if (address->sa_family != AF_INET6) return false;
+  sockaddr_in6 in{};
+  std::memcpy(&in, address, sizeof(in));
+  std::uint8_t b[16];
+  std::memcpy(b, &in.sin6_addr, sizeof(b));
+  bool const zeros =
+      std::all_of(b, b + 10, [](std::uint8_t v) { return v == 0; });
+  bool const mapped =
+      (b[10] == 0 && b[11] == 0) || (b[10] == 0xFF && b[11] == 0xFF);
+  if (!zeros || !mapped) return false;
+  std::uint32_t net_order = 0;
+  std::memcpy(&net_order, b + 12, sizeof(net_order));
+  ip = ntohl(net_order);
+  return true;
+}
+
+Socket open_socket(int family, int type, int protocol) {
+  return wrap(::socket(family, type, protocol));
 }
 
 ListenResult listen_ipv4(const std::string& address, int port, int backlog) {

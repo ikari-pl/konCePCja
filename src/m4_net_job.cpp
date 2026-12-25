@@ -4,7 +4,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -12,25 +11,13 @@
 #include <thread>
 #include <utility>
 
-#ifdef _WIN32
-/* clang-format off */
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-/* clang-format on */
-#else
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#endif
 #ifdef HAS_LIBCURL
 #include <curl/curl.h>
 
 #include "curl_ca_bundle.h"
 #endif
 
+#include "net_socket.h"
 #include "startup_manifest.h"
 
 namespace m4net {
@@ -113,35 +100,20 @@ int on_progress(void* user, curl_off_t /*dltotal*/, curl_off_t /*dlnow*/,
   return static_cast<Transfer*>(user)->state->cancelled ? 1 : 0;
 }
 
-bool is_this_computer(const struct sockaddr* addr) {
-  if (addr->sa_family == AF_INET) {
-    struct sockaddr_in in{};
-    std::memcpy(&in, addr, sizeof(in));
-    return m4net::is_this_computer(ntohl(in.sin_addr.s_addr));
-  }
-  if (addr->sa_family == AF_INET6) {
-    struct sockaddr_in6 in{};
-    std::memcpy(&in, addr, sizeof(in));
-    const auto* b = reinterpret_cast<const uint8_t*>(&in.sin6_addr);
-    bool const zeros = std::all_of(b, b + 10, [](uint8_t v) { return v == 0; });
-    if (!zeros) return false;
-    // ::, ::1 and IPv4 written as IPv6 (::a.b.c.d, ::ffff:a.b.c.d)
-    if ((b[10] == 0 && b[11] == 0) || (b[10] == 0xFF && b[11] == 0xFF))
-      return b[12] == 127 || b[12] == 0;
-  }
-  return false;
-}
-
 // Called with the address about to be connected to, so it holds for whatever
 // name or redirect led there.
 curl_socket_t on_open_socket(void* user, curlsocktype /*purpose*/,
                              struct curl_sockaddr* addr) {
   auto* t = static_cast<Transfer*>(user);
-  if (!t->allow_loopback && is_this_computer(&addr->addr)) {
+  uint32_t ip = 0;
+  if (!t->allow_loopback && net::ipv4_in(&addr->addr, ip) &&
+      is_this_computer(ip)) {
     t->refused = true;
     return CURL_SOCKET_BAD;
   }
-  return socket(addr->family, addr->socktype, addr->protocol);
+  // -1 is CURL_SOCKET_BAD on every platform.
+  return static_cast<curl_socket_t>(
+      net::open_socket(addr->family, addr->socktype, addr->protocol));
 }
 
 void transfer(const std::string& url, Transfer& t, Result& result) {
@@ -250,19 +222,8 @@ bool Job::download_to_memory(const std::string& /*url*/, size_t /*skip*/,
 bool Job::lookup(const std::string& host) {
   cancel();
   state_ = start(std::make_shared<State>(), [host](State&, Result& result) {
-    struct addrinfo hints{};
-    hints.ai_family = AF_INET;
-    struct addrinfo* found = nullptr;
-    if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 ||
-        found == nullptr) {
-      result.error = "Host not found";
-      return;
-    }
-    struct sockaddr_in in{};
-    std::memcpy(&in, found->ai_addr, sizeof(in));
-    freeaddrinfo(found);
-    result.ip = ntohl(in.sin_addr.s_addr);
-    result.ok = true;
+    result.ok = net::resolve_ipv4(host, result.ip);
+    if (!result.ok) result.error = "Host not found";
   });
   return active();
 }
