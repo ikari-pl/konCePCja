@@ -365,4 +365,62 @@ TEST_F(PokesTest, DoubleApplyPreservesOriginalValue) {
   EXPECT_EQ(mock_mem[1000], 77);  // correctly restored
 }
 
+// --- Lines with a bank column ---
+
+TEST_F(PokesTest, ParseFourNumbersAsBankAddressValueOriginal) {
+  ASSERT_EQ(mgr.load_from_string("NGame\nMLives\nZ  8 47196 201  33\n"
+                                 "Y  8 16384 256   0\n"),
+            "");
+  auto const& values = mgr.games()[0].pokes[0].values;
+  ASSERT_EQ(values.size(), 2u);
+  EXPECT_EQ(values[0].address, 47196);
+  EXPECT_EQ(values[0].value, 201);
+  EXPECT_EQ(values[0].original_value, 33);
+  EXPECT_EQ(values[1].address, 16384);
+  EXPECT_TRUE(values[1].needs_input);
+}
+
+TEST_F(PokesTest, ParseRefusesNumbersThatDoNotFit) {
+  for (const char* line : {"Y 65536 1 0", "Y 1000 257 0", "Y 8 65536 1 0",
+                           "Y 8 1000 257 0", "Y -1 1 0", "Y 1000 1"}) {
+    EXPECT_NE(mgr.load_from_string(std::string("NG\nMP\n") + line + "\n"), "")
+        << line;
+    EXPECT_TRUE(mgr.games().empty()) << line;
+  }
+}
+
+// --- Pokes that ask for a value ---
+
+TEST_F(PokesTest, ApplyWithoutTheValueAPokeAsksForWritesNothing) {
+  ASSERT_EQ(mgr.load_from_string("NGame\nMLives\nZ 1000 256 0\nY 1001 7 0\n"),
+            "");
+  mock_mem[1000] = 55;
+  mock_mem[1001] = 66;
+  EXPECT_TRUE(mgr.games()[0].pokes[0].needs_input());
+  EXPECT_EQ(mgr.apply(0, 0, mock_write, mock_read), PokeManager::kNeedsValue);
+  EXPECT_FALSE(mgr.games()[0].pokes[0].applied);
+  EXPECT_EQ(mock_mem[1000], 55);
+  EXPECT_EQ(mock_mem[1001], 66);
+
+  EXPECT_EQ(mgr.apply(0, 0, mock_write, mock_read, uint8_t{9}), 2);
+  EXPECT_EQ(mock_mem[1000], 9);
+  EXPECT_EQ(mock_mem[1001], 7);
+  EXPECT_EQ(mgr.unapply(0, 0, mock_write), 2);
+  EXPECT_EQ(mock_mem[1000], 55);
+}
+
+TEST_F(PokesTest, ApplyAllLeavesOutPokesThatAskForAValue) {
+  ASSERT_EQ(
+      mgr.load_from_string("NGame\nMLives\nY 1000 256 0\nMTime\nY 1001 7 0\n"),
+      "");
+  mock_mem[1000] = 55;
+  int total = 0;
+  int needing = 0;
+  EXPECT_EQ(mgr.apply_all(0, mock_write, mock_read, &total, &needing), 1);
+  EXPECT_EQ(total, 1);
+  EXPECT_EQ(needing, 1);
+  EXPECT_EQ(mock_mem[1000], 55);
+  EXPECT_EQ(mock_mem[1001], 7);
+}
+
 }  // namespace

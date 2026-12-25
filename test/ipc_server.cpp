@@ -44,6 +44,7 @@
 #include "koncepcja_ipc_server.h"
 #include "m4board.h"
 #include "net_socket.h"
+#include "pokes.h"
 #include "serial_interface.h"
 #include "session_recording.h"
 #include "silicon_disc.h"
@@ -3391,6 +3392,56 @@ TEST_F(IpcServerTest, DisasmTextIsUnchanged) {
             "9003:     3e42 ld a,$42\n"
             "9005: ddcb7f06 rlc (ix+$7f)\n"
             "9009:     1805 jr $05  ; $9010\n");
+}
+
+namespace {
+std::string load_poke(const std::string& value_line) {
+  auto const path =
+      std::filesystem::temp_directory_path() / "koncepcja-ipc-poke-test.pok";
+  {
+    std::ofstream f(path);
+    f << "NGame\nMLives\n" << value_line << "\n";
+  }
+  std::string const error = g_poke_manager.load(path.string());
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  return error;
+}
+}  // namespace
+
+// The byte a poke saves is the one it replaces, not the ROM's over it.
+TEST_F(IpcServerTest, PokeUnapplyPutsTheRamByteBackUnderARom) {
+  ASSERT_EQ("", load_poke("Y 256 1 0"));
+  std::vector<byte> rom(0x4000, 0x2F);
+  byte* const saved = membank_read[0];
+  membank_read[0] = rom.data();
+  memory[0][0x100] = 0x55;
+  EXPECT_EQ(0u, send_command("poke apply 0 0").find("OK applied 1"));
+  EXPECT_EQ(0x01, memory[0][0x100]);
+  EXPECT_EQ(0u, send_command("poke unapply 0 0").find("OK restored 1"));
+  EXPECT_EQ(0x55, memory[0][0x100]);
+  membank_read[0] = saved;
+  g_poke_manager.clear();
+}
+
+TEST_F(IpcServerTest, PokeThatAsksForAValue) {
+  ASSERT_EQ("", load_poke("Y 8 16384 256 0"));
+  memory[1][0] = 0x55;
+  EXPECT_NE(std::string::npos,
+            send_command("poke list").find("[value-required]"));
+  EXPECT_EQ(0u, send_command("poke apply 0 0").find("ERR 400 value-required"));
+  EXPECT_NE(std::string::npos,
+            send_command("poke apply 0 all").find("1 skipped"));
+  EXPECT_EQ(0u, send_command("poke apply 0 0 256").find("ERR 400 value"));
+  EXPECT_EQ(0u, send_command("poke apply 0 0 x").find("ERR 400 value"));
+  EXPECT_EQ(0x55, memory[1][0]);
+  EXPECT_EQ("OK applied 1 values\n", send_command("poke apply 0 0 9"));
+  EXPECT_EQ(0x09, memory[1][0]);
+
+  ASSERT_EQ("", load_poke("Y 16384 1 0"));
+  EXPECT_EQ("ERR 400 this poke takes no value\n",
+            send_command("poke apply 0 0 9"));
+  g_poke_manager.clear();
 }
 
 // On Windows std::filesystem throws on a path that is not UTF-8; left alone,
