@@ -2294,6 +2294,10 @@ void subcycle_bridge_stop() {
   b.published = Z80Regs{};
   b.parked_on_fetch = false;
   b.machine.clear_taps();
+  // The next machine starts with both motors off and reports no stop.
+  drive_sounds_motor(false);
+  drive_sounds_tape(false);
+  b.prev_tape_running = false;
   b.active = false;
 }
 
