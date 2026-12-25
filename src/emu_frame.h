@@ -45,9 +45,12 @@ EmuFrameResult emu_run_frame(void (*hand_over)() = nullptr);
 // does other work between frames and may take a lease itself (an M4 HTTP
 // reset). The GUI's Z80 thread stays busy until it next sees the pause, so a
 // lease also excludes the video-ring publish that follows its frame.
+//
+// before_idle: called when the pause is found, before the runner reports itself
+// idle, for work on the last frame that must not run beside a lease holder.
 class EmuFrameTurn {
  public:
-  explicit EmuFrameTurn(bool idle_after);
+  explicit EmuFrameTurn(bool idle_after, void (*before_idle)() = nullptr);
   ~EmuFrameTurn();
   EmuFrameTurn(const EmuFrameTurn&) = delete;
   EmuFrameTurn& operator=(const EmuFrameTurn&) = delete;

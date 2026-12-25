@@ -531,6 +531,34 @@ TEST_F(EmuFrameTurnTest, ATurnAfterThePauseDoesNotEnter) {
   lease.restore_run_state();
 }
 
+// A pause can land after the runner last looked and before its turn. What it
+// still has to do with the frame before happens while it counts as busy.
+TEST_F(EmuFrameTurnTest, ARefusedTurnFinishesItsWorkBeforeItGoesIdle) {
+  static int calls;
+  static bool idle_then;
+  calls = 0;
+  idle_then = true;
+  CpcPauseLease lease;
+  ASSERT_TRUE(lease.idle());
+  auto const work = [] {
+    ++calls;
+    idle_then = g_z80_idle.load();
+  };
+  {
+    EmuFrameTurn const turn(/*idle_after=*/false, work);
+    EXPECT_FALSE(turn.entered());
+  }
+  EXPECT_EQ(calls, 1);
+  EXPECT_FALSE(idle_then);
+  EXPECT_TRUE(cpc_wait_until_idle(0));
+  lease.restore_run_state();
+  {
+    EmuFrameTurn const turn(/*idle_after=*/true, work);
+    ASSERT_TRUE(turn.entered());
+  }
+  EXPECT_EQ(calls, 1) << "a turn that runs has a new frame";
+}
+
 // The GUI's Z80 thread stays busy between frames (its video-ring publish
 // follows the frame); -H goes idle as soon as the turn ends.
 TEST_F(EmuFrameTurnTest, OnlyTheHeadlessTurnGoesIdleWhenItEnds) {

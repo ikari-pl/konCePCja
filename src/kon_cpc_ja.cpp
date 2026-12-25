@@ -5653,10 +5653,12 @@ void emu_note_stop_for_pacing() {
 }
 }  // namespace
 
-EmuFrameTurn::EmuFrameTurn(bool idle_after) : idle_after_(idle_after) {
+EmuFrameTurn::EmuFrameTurn(bool idle_after, void (*before_idle)())
+    : idle_after_(idle_after) {
   // seq_cst on both sides of the handshake: see emu_frame.h.
   g_z80_idle.store(false, std::memory_order_seq_cst);
   if (g_emu_paused.load(std::memory_order_seq_cst)) {
+    if (before_idle != nullptr) before_idle();
     g_z80_idle.store(true, std::memory_order_release);
     cpc_runner_parked();  // a stop asked for mid-frame has happened now
     emu_note_stop_for_pacing();
@@ -5744,9 +5746,20 @@ void hand_frame_to_render() {
   g_render_wait_accum += host_perf_counter() - render_wait_t0;
 }
 
+// A paused window keeps showing the last frame published. If the machine
+// stopped on one that was not converted (unpaced, or frameskip), show it. Runs
+// before the runner reports itself idle: until then the frame is its own.
+void show_unblitted_frame() {
+  if (!g_frame_unblitted) return;
+  g_frame_unblitted = false;
+  subcycle_bridge_repaint(back_surface);
+  back_surface = video_ring_publish();
+}
+
 void z80_thread_main() {
   while (!g_z80_thread_quit.load(std::memory_order_relaxed)) {
     if (g_emu_paused.load(std::memory_order_relaxed)) {
+      show_unblitted_frame();
       // Mark idle so pause-lease holders know we are safe to
       // inspect.
       g_z80_idle.store(true, std::memory_order_release);
@@ -5755,10 +5768,12 @@ void z80_thread_main() {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
-    EmuFrameTurn const turn(/*idle_after=*/false);
+    EmuFrameTurn const turn(/*idle_after=*/false, show_unblitted_frame);
     if (!turn.entered()) continue;  // a pause landed; idle again
 
     EmuFrameResult const result = emu_run_frame(hand_frame_to_render);
+    // Half a frame is not shown.
+    if (result != EmuFrameResult::kFrameComplete) g_frame_unblitted = false;
 
     if (result == EmuFrameResult::kStopped) {
       // Mid-frame stop: the render thread may be waiting in
@@ -5767,16 +5782,6 @@ void z80_thread_main() {
       // sees g_emu_paused=true and shows the paused overlay on its next
       // iteration.
       g_frame_signal.signal_ready(true);
-      continue;
-    }
-    if (result != EmuFrameResult::kFrameComplete) continue;
-
-    // A paused window keeps showing the last frame published. If the machine
-    // stopped on one that was not converted (unpaced, or frameskip), show it.
-    if (g_frame_unblitted && g_emu_paused.load(std::memory_order_relaxed)) {
-      subcycle_bridge_repaint(back_surface);
-      back_surface = video_ring_publish();
-      g_frame_unblitted = false;
     }
   }
 }
