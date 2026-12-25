@@ -45,7 +45,7 @@ struct sf2_state {
   uint8_t fifo_head = 0, fifo_tail = 0;
   uint8_t last_buttons = 0;
   uint8_t plugged = 0;
-  uint8_t dirty = 0;         // an attached image diverged (spec §2)
+  uint8_t dirty = 0;         // bit n: drive n's image diverged (spec §2)
   uint8_t out_latch = 0xFF;  // read byte held across one access
   bool access_prev = false;  // an owned I/O access was in flight last tick
 
@@ -157,7 +157,7 @@ void ide_do_write_commit(sf2_state* f) {
     return;
   }
   std::memcpy(f->img[n] + (static_cast<size_t>(lba) * 512), d->sector_buf, 512);
-  f->dirty = 1;
+  f->dirty |= static_cast<uint8_t>(1U << n);
   d->write_pending = 0;
   d->sector_count--;  // multi-sector chaining, per the golden master
   if (d->sector_count > 0) {
@@ -399,7 +399,11 @@ void sf2_save(const void* self, void* buf) {
 void sf2_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 1) return;
+  // The images are not in the blob, so whether they hold writes that are in
+  // no file yet is not for it to say.
+  const uint8_t dirty = static_cast<const sf2_state*>(self)->dirty;
   std::memcpy(self, b + 1, kSaveBytes);
+  static_cast<sf2_state*>(self)->dirty = dirty;
   // The blob can come from a file (the .SNA KCDV chunk): indices stay in
   // range.
   sf2_state* f = static_cast<sf2_state*>(self);
@@ -453,7 +457,7 @@ void sf2_ide_detach(const Device* dev, int drive) {
 }
 
 int sf2_media_dirty(const Device* dev) {
-  return static_cast<const sf2_state*>(dev->self)->dirty ? 1 : 0;
+  return static_cast<const sf2_state*>(dev->self)->dirty;
 }
 
 void sf2_media_mark_clean(const Device* dev) {
