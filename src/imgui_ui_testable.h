@@ -170,6 +170,7 @@ inline int format_memory_line(char* buf, size_t buf_size,
 // ─────────────────────────────────────────────────
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -189,17 +190,18 @@ inline void mru_list_push(std::vector<std::string>& list,
 // True when the settings staged in Options require a full machine rebuild
 // (emulator_init() wipes RAM and cold-boots the CPC) rather than a live
 // apply. Model/RAM/keyboard swap the ROM map underneath the running Z80;
-// an M4 enable/disable or any serial config change re-touches expansion ROM
-// slots and the RS232 card the same way. Computed once so Save and Apply
+// an M4 enable/disable, another folder or ROM slot for an enabled M4, or any
+// serial config change re-touches expansion ROM slots and the RS232 card the
+// same way. Computed once so Save and Apply
 // can't carry their own, divergent copies of this condition.
 inline bool options_needs_restart(
     unsigned int old_model, unsigned int new_model, unsigned int old_ram_size,
     unsigned int new_ram_size, unsigned int old_keyboard,
     unsigned int new_keyboard, bool old_m4_enabled, bool new_m4_enabled,
-    bool serial_config_changed) {
+    bool m4_setup_changed, bool serial_config_changed) {
   return old_model != new_model || old_ram_size != new_ram_size ||
          old_keyboard != new_keyboard || old_m4_enabled != new_m4_enabled ||
-         serial_config_changed;
+         (new_m4_enabled && m4_setup_changed) || serial_config_changed;
 }
 
 // Snapshot each pointed-to bool into old_values[0..count), same order as
@@ -385,15 +387,48 @@ inline OptionsRevertPlan options_revert_plan(
           live_kbd_layout != old_kbd_layout};
 }
 
-// Cancel's copy of the settings back. `updates` ([updates]: consent,
-// skipped version, last check, launches) is not a Settings edit: the updater
-// writes it on the main thread while Settings is open, so the live value is
-// kept. A template so this header needs no t_CPC.
+// Cancel's copy of the settings back: the fields the Settings window edits,
+// and no others. Everything else in t_CPC goes on changing while the window is
+// open (the discs in the drives, the recent files, the updater's dates, the
+// pause flag), and an old copy of it would undo that. A field added to the
+// window is added here. ROM slots are put back by the window itself, with
+// their images. A template so this header needs no t_CPC.
 template <class Settings>
 void options_revert_settings(Settings& live, const Settings& saved) {
-  auto updates = std::move(live.updates);
-  live = saved;
-  live.updates = std::move(updates);
+  // General
+  live.model = saved.model;
+  live.ram_size = saved.ram_size;
+  live.crtc_type = saved.crtc_type;
+  live.limit_speed = saved.limit_speed;
+  live.frameskip = saved.frameskip;
+  live.speed = saved.speed;
+  live.printer = saved.printer;
+  // Video
+  live.scr_style = saved.scr_style;
+  live.scr_scale = saved.scr_scale;
+  live.scr_crt_aspect = saved.scr_crt_aspect;
+  live.scr_tube = saved.scr_tube;
+  live.scr_intensity = saved.scr_intensity;
+  live.scr_scanlines = saved.scr_scanlines;
+  live.scr_oglscanlines = saved.scr_oglscanlines;
+  live.scr_fps = saved.scr_fps;
+  live.scr_window = saved.scr_window;
+  live.scr_preserve_aspect_ratio = saved.scr_preserve_aspect_ratio;
+  // Audio
+  live.snd_enabled = saved.snd_enabled;
+  live.snd_volume = saved.snd_volume;
+  live.snd_pp_device = saved.snd_pp_device;
+  // Input
+  live.keyboard = saved.keyboard;
+  live.kbd_layout = saved.kbd_layout;
+  live.keyboard_support_mode = saved.keyboard_support_mode;
+  live.joystick_emulation = saved.joystick_emulation;
+  std::copy(std::begin(saved.joy_to_keys), std::end(saved.joy_to_keys),
+            std::begin(live.joy_to_keys));
+  live.joysticks = saved.joysticks;
+  // M4 Board
+  live.m4_http_port = saved.m4_http_port;
+  live.m4_bind_ip = saved.m4_bind_ip;
 }
 
 // ── Disc Tools: when the Files listing is stale ────────────────────────────

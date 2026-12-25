@@ -464,6 +464,7 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
   configFile << "# a hand-written note\n"
              << "[system]\n"
              << "model=2\n"
+             << "crtc_type=0\n"
              << "run_tier=2\n"
              << "silicon_disc=1\n"
              << "a_key_from_a_newer_build=keep me\n"
@@ -482,6 +483,8 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
   config::Config saved;
   saved.parseFile(getTmpFilename(1));
   EXPECT_EQ(0, saved.getIntValue("video", "vsync", 1)) << "vsync was dropped";
+  EXPECT_EQ(0, saved.getIntValue("system", "crtc_type", -1))
+      << "crtc_type was dropped";
   EXPECT_EQ(2, saved.getIntValue("system", "run_tier", 0))
       << "run_tier was dropped";
   EXPECT_EQ(2, saved.getIntValue("input", "lightgun", 0))

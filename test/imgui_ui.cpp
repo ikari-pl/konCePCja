@@ -736,29 +736,34 @@ TEST(SafeReadDword, ExactFourBytes) {
 
 TEST(OptionsNeedsRestart, NoChangeDoesNotRestart) {
   EXPECT_FALSE(
-      options_needs_restart(2, 2, 128, 128, 0, 0, false, false, false));
+      options_needs_restart(2, 2, 128, 128, 0, 0, false, false, false, false));
 }
 
 TEST(OptionsNeedsRestart, ModelChangeRestarts) {
-  EXPECT_TRUE(options_needs_restart(2, 3, 128, 128, 0, 0, false, false, false));
+  EXPECT_TRUE(
+      options_needs_restart(2, 3, 128, 128, 0, 0, false, false, false, false));
 }
 
 TEST(OptionsNeedsRestart, RamSizeChangeRestarts) {
-  EXPECT_TRUE(options_needs_restart(2, 2, 128, 256, 0, 0, false, false, false));
+  EXPECT_TRUE(
+      options_needs_restart(2, 2, 128, 256, 0, 0, false, false, false, false));
 }
 
 TEST(OptionsNeedsRestart, KeyboardChangeRestarts) {
-  EXPECT_TRUE(options_needs_restart(2, 2, 128, 128, 0, 1, false, false, false));
+  EXPECT_TRUE(
+      options_needs_restart(2, 2, 128, 128, 0, 1, false, false, false, false));
 }
 
 TEST(OptionsNeedsRestart, M4EnableChangeRestarts) {
-  EXPECT_TRUE(options_needs_restart(2, 2, 128, 128, 0, 0, false, true, false));
+  EXPECT_TRUE(
+      options_needs_restart(2, 2, 128, 128, 0, 0, false, true, false, false));
 }
 
 TEST(OptionsNeedsRestart, SerialConfigChangeAloneRestarts) {
   // The bug this guards: enabling serial without a rebuild leaves the RSX
   // ROM unmapped even though nothing else in the machine's ROM map changed.
-  EXPECT_TRUE(options_needs_restart(2, 2, 128, 128, 0, 0, false, false, true));
+  EXPECT_TRUE(
+      options_needs_restart(2, 2, 128, 128, 0, 0, false, false, false, true));
 }
 
 // ─────────────────────────────────────────────────

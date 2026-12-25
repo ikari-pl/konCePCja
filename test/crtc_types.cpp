@@ -58,3 +58,10 @@ TEST(CrtcTypes, ChipNameUnknown) {
 TEST(CrtcTypes, ManufacturerUnknown) {
   EXPECT_STREQ("Unknown", crtc_type_manufacturer(99));
 }
+
+TEST(CrtcTypes, AChosenChipBeatsTheModelsOwn) {
+  EXPECT_EQ(1, crtc_type_to_fit(-1, 2));
+  EXPECT_EQ(0, crtc_type_to_fit(0, 2));
+  EXPECT_EQ(2, crtc_type_to_fit(2, 3));
+  EXPECT_EQ(3, crtc_type_to_fit(9, 3)) << "not a chip: the model's own";
+}

@@ -58,6 +58,10 @@ void imgui_close_menu();
 // imgui_render_ui() while imgui_state.show_menu; exposed for the headless
 // render tests.
 void imgui_render_menu();
+
+// The Settings window. Drawn by imgui_render_ui() while
+// imgui_state.show_options; exposed for the headless render tests.
+void imgui_render_options();
 // The hub's Eject A/B/Tape + DevTools row (see imgui_ui_testable.h's
 // hub_media_buttons for the enable logic); exposed for the render tests.
 struct HubMediaButtons;

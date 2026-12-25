@@ -8,5 +8,7 @@
 #pragma once
 
 unsigned char crtc_type_for_model(unsigned int cpc_model);
+// The chip to fit: the one chosen (0..3), else the model's own.
+unsigned char crtc_type_to_fit(int chosen, unsigned int cpc_model);
 const char* crtc_type_chip_name(unsigned char crtc_type);
 const char* crtc_type_manufacturer(unsigned char crtc_type);

@@ -28,10 +28,10 @@
 #include "amx_mouse.h"  // legacy g_amx_mouse: SDL events fill its counters
 #include "cartridge.h"  // cpr_image_bytes: the parsed image's size
 #include "config_location.h"  // writable_dir_or
-#include "crtc_types.h"       // crtc_type_for_model: the model decides the chip
-#include "disc_save.h"        // where a disc's unsaved writes go
-#include "drive_sounds.h"     // host audio overlay: motor hum / seek clicks
-#include "flux_ingest.h"      // flux::to_scp: unified flux-container dispatcher
+#include "crtc_types.h"    // crtc_type_to_fit: the setting or the model decides
+#include "disc_save.h"     // where a disc's unsaved writes go
+#include "drive_sounds.h"  // host audio overlay: motor hum / seek clicks
+#include "flux_ingest.h"   // flux::to_scp: unified flux-container dispatcher
 #include "frame_pacer.h"   // the 50 Hz deadline subcycle_bridge_frame paces to
 #include "host_clock.h"    // pacing clock + sleep (SDL-free in the -H build)
 #include "host_present.h"  // the canonical frame -> host surface conversion
@@ -505,6 +505,7 @@ void attach_ide_images(Bridge& b) {
       b.ide_stamp[d] = disc_file_stamp(want[d]);
       b.ide_img[d] = read_file(want[d]);
       if (b.ide_img[d].size() < 512) {
+        LOG_ERROR("subcycle engine: cannot attach IDE image " << want[d]);
         b.ide_img[d].clear();
         continue;
       }
@@ -543,6 +544,43 @@ const uint8_t* board_rom(const Bridge& b, int slot, const uint8_t* rom16k) {
       b.amsdos.size() == 0x4000 &&
       std::memcmp(rom16k, b.amsdos.data(), b.amsdos.size()) == 0;
   return bundled ? nullptr : rom16k;
+}
+}  // namespace
+
+namespace {
+void flush_sf2_ide(Bridge& b, bool last_chance);
+
+// Fits the images g_symbiface names on a running board (attach_ide_images()
+// does it while one is built). A drive that has its image already is left
+// alone: the Device points into it, and it can hold writes its file has not
+// got. So is one whose old file takes no writes now. False names the image that
+// was not fitted.
+bool fit_ide_images(Bridge& b, std::string& failed) {
+  const std::string want[2] = {g_symbiface.ide_master.image_path,
+                               g_symbiface.ide_slave.image_path};
+  const auto changes = [&](int d) {
+    return !want[d].empty() && b.ide_path[d] != want[d];
+  };
+  if (!changes(0) && !changes(1)) return true;
+  // Before anything is read: a file may move from one drive to the other.
+  flush_sf2_ide(b, false);
+  bool ok = true;
+  for (int d = 0; d < 2; ++d) {
+    if (!changes(d)) continue;
+    const DiscFileStamp stamp = disc_file_stamp(want[d]);
+    std::vector<uint8_t> img = read_file(want[d]);
+    if (img.size() < 512 || b.ide_unsaved[d]) {
+      ok = false;
+      failed = want[d];
+      continue;
+    }
+    b.machine.symbiface_detach_ide(d);  // it points into the old buffer
+    b.ide_img[d] = std::move(img);
+    b.ide_path[d] = want[d];
+    b.ide_stamp[d] = stamp;
+    b.machine.symbiface_attach_ide(d, b.ide_img[d].data(), b.ide_img[d].size());
+  }
+  return ok;
 }
 }  // namespace
 
@@ -586,7 +624,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // reset (kon_cpc_ja), but subcycle_bridge_sync_chip_views copies the value
   // back OUT of the Device, so the Device is the one that matters and no
   // amount of correct configuration could fix it.
-  b.machine.set_crtc_type(crtc_type_for_model(CPC.model));
+  b.machine.set_crtc_type(crtc_type_to_fit(CPC.crtc_type, CPC.model));
   b.machine.set_overlay(&g_drive_overlay);  // drive sounds (self-gated on cfg)
   if (model == 3 && pbCartridgeImage != nullptr) {
     // Plus: hand the memory device the WHOLE parsed image (32 x 16K banks, the
@@ -1166,10 +1204,10 @@ void sync_serial_backend(Bridge& b) {
 void sync_peripheral_flags(Bridge& b) {
   b.machine.set_digiblaster(CPC.snd_pp_device != 0);  // printer-device.md §3
   // Printer /BUSY strap (PPI Port B bit 6): READY while a virtual printer is
-  // attached ([printer] config), busy like an unconnected Centronics port
-  // otherwise. Without this the firmware's print-wait loop (MC WAIT PRINTER)
-  // spins forever — the e2e dsk hang.
-  ppi_set_printer_ready(b.machine.ppi(), CPC.printer ? 1 : 0);
+  // attached (its capture file is open), busy like an unconnected Centronics
+  // port otherwise. Without this the firmware's print-wait loop (MC WAIT
+  // PRINTER) spins forever — the e2e dsk hang.
+  ppi_set_printer_ready(b.machine.ppi(), pfoPrinter != nullptr ? 1 : 0);
   // Printer capture parity: drain the strobe-clocked bytes into the legacy
   // capture file (pfoPrinter, opened by the host when [printer] is on). The
   // Digiblaster DAC is independent — the machine mixes the latch internally.
@@ -2096,7 +2134,6 @@ enum class DiscFate : uint8_t {
 };
 void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate);
 void apply_pending_media(Bridge& b);
-void flush_sf2_ide(Bridge& b, bool last_chance);
 std::string disc_rescue_dir();
 std::string disc_label(const DiscToSave& d);
 void tell_saved_elsewhere(const DiscToSave& d, const std::string& path);
@@ -2143,6 +2180,12 @@ void flush_sf2_ide(Bridge& b, bool last_chance) {
 
 bool subcycle_bridge_ide_altered() {
   return g_ide_altered.load(std::memory_order_relaxed);
+}
+
+bool subcycle_bridge_attach_ide(std::string& failed) {
+  Bridge& b = g_bridge;
+  if (!b.active || !g_symbiface.enabled) return true;
+  return fit_ide_images(b, failed);
 }
 
 void subcycle_bridge_write_back_discs() {
@@ -2992,9 +3035,6 @@ namespace {
 // a frame from another process goes through the same code.
 void blit_fb(Bridge& b, HostSurface* dst) {
   if (b.fb.empty()) return;
-  PresentParams params;
-  params.scanlines = CPC.scr_scanlines != 0;
-  params.scanline_intensity = CPC.scr_oglscanlines;
-  host_present_frame(b.presenter, b.fb.data(), dst, params);
+  host_present_frame(b.presenter, b.fb.data(), dst, koncpc_present_params());
 }
 }  // namespace

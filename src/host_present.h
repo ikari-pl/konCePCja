@@ -17,6 +17,7 @@
 // A HostPresenter belongs to one thread at a time (the caller serialises
 // calls), as the bridge's blit always did.
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -32,6 +33,13 @@ struct PresentParams {
   bool scanlines = false;
   // 0..100, how dark (values above 100 count as 100); 0 draws nothing.
   unsigned int scanline_intensity = 0;
+  // A green monitor: one of two conversions from colour to brightness, and
+  // how much of that brightness also goes to blue (0..100). SDL build only,
+  // like the scanlines, and so is the intensity.
+  bool green = false;
+  bool green_libretro = false;
+  unsigned int green_blue_percent = 0;
+  unsigned int intensity = 10;  // in tenths; 0 counts as 10
 };
 
 // What a presenter keeps between frames: staging surfaces in the destination's
@@ -54,6 +62,7 @@ class HostPresenter {
   const uint8_t* src_pixels_ = nullptr;      // what src_surface_ views
   HostSurface* src_surface_ = nullptr;       // RGB24 view of the caller's frame
   bool src_failure_logged_ = false;          // a failed view is logged once
+  std::vector<uint8_t> tube_fb_;             // the frame, monitor applied
   HostSurface* fbconv_ = nullptr;            // dst-format staging of the frame
   std::vector<uint8_t> scanline_fb_;         // the frame, fully dimmed
   HostSurface* scanline_surface_ = nullptr;  // RGB24 view of scanline_fb_
@@ -86,6 +95,9 @@ struct HostPicture {
   float height = 0;
   uint32_t window_id = 0;  // SDL_WindowID
 };
+// The monitor's effect on `pixels` RGB24 pixels: green tube and intensity.
+void host_apply_tube_rgb24(const uint8_t* src, uint8_t* dst, size_t pixels,
+                           const PresentParams& params);
 
 // True when `dst_row` (0-based, in [0, dst_h)) is the trailing row of a
 // >1-row span that nearest-neighbour upscaling maps back to the same source

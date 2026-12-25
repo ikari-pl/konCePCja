@@ -1,0 +1,318 @@
+// The Settings window, driven headlessly: widgets are activated by ID, as a
+// click or the Enter key would, and what Cancel, Apply and Escape leave behind
+// is checked. No test saves: that would write a config file.
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "headless_imgui.h"
+#include "hw_views.h"
+#include "imgui.h"
+#include "imgui_internal.h"
+#include "imgui_state.h"
+#include "imgui_ui.h"
+#include "koncepcja.h"
+#include "m4board.h"
+#include "menu_bridge.h"
+#include "symbiface.h"
+#include "video_plugin.h"
+
+extern t_CPC CPC;
+extern t_CRTC CRTC;
+extern video_plugin* vid_plugin;
+extern byte* memmap_ROM[256];
+
+namespace {
+
+using koncpc_test::HeadlessImGui;
+
+class SettingsRenderTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    // As the app runs: Escape closes a list through ImGui's keyboard use.
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    saved_state_ = imgui_state;
+    saved_cpc_ = CPC;
+    saved_plugin_ = vid_plugin;
+    saved_crtc_ = CRTC.crtc_type;
+    saved_m4_path_ = g_m4board.sd_root_path;
+    saved_m4_slot_ = g_m4board.rom_slot;
+    saved_m4_enabled_ = g_m4board.enabled;
+    saved_symbiface_ = g_symbiface.enabled;
+    stub_.set_palette = [](HostColor*) {};
+    vid_plugin = &stub_;
+    imgui_state = ImGuiUIState{};
+    imgui_state.show_options = true;
+    CPC.model = 2;
+    CPC.ram_size = 128;
+    CPC.scr_style = 0;
+    CPC.snd_enabled = 0;
+    CPC.printer = 0;
+    CPC.joysticks = 0;
+    CPC.crtc_type = -1;
+    CPC.joystick_emulation = JoystickEmulation::None;
+    CPC.paused = false;
+    dir_ = std::filesystem::temp_directory_path() / "koncepcja-settings-test";
+    std::filesystem::create_directories(dir_);
+    draw(3);
+  }
+  void TearDown() override {
+    // The window keeps what it captured on opening until it closes.
+    if (imgui_state.show_options) press("Cancel");
+    printer_stop();
+    symbiface_cleanup();
+    cpc_run();
+    imgui_state = saved_state_;
+    CPC = saved_cpc_;
+    vid_plugin = saved_plugin_;
+    CRTC.crtc_type = saved_crtc_;
+    g_m4board.sd_root_path = saved_m4_path_;
+    g_m4board.rom_slot = saved_m4_slot_;
+    g_m4board.enabled = saved_m4_enabled_;
+    g_symbiface.enabled = saved_symbiface_;
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+  void draw(int frames = 1) {
+    for (int i = 0; i < frames; ++i) {
+      gui_.frame([] {
+        if (imgui_state.show_options) imgui_render_options();
+      });
+    }
+  }
+
+  static ImGuiWindow* window() { return ImGui::FindWindowByName("Settings"); }
+  // The scrolling part of the tab drawn last.
+  static ImGuiWindow* body() {
+    for (ImGuiWindow* w : GImGui->Windows) {
+      if (w->WasActive && w->ParentWindow == window() &&
+          (w->Flags & ImGuiWindowFlags_ChildWindow) != 0) {
+        return w;
+      }
+    }
+    return nullptr;
+  }
+
+  // Where the tab's widgets live.
+  static ImGuiWindow* contents() {
+    return body() != nullptr ? body() : window();
+  }
+
+  // Activates a widget of the button row or of the open tab.
+  void press(const char* label) {
+    ImGui::ActivateItemByID(window()->GetID(label));
+    draw(2);
+  }
+  void press_in_tab(const char* label) {
+    ImGui::ActivateItemByID(contents()->GetID(label));
+    draw(2);
+  }
+  // 1 General, 2 ROMs, ... as the menus' deep links number them.
+  void open_tab(int tab) {
+    koncpc_open_settings_tab(tab);
+    draw(3);
+  }
+  void hit_escape() {
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+    draw(2);
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+    draw(2);
+  }
+
+  std::string write_file(const char* name, const std::vector<char>& bytes) {
+    std::filesystem::path const path = dir_ / name;
+    std::ofstream(path, std::ios::binary)
+        .write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return path.string();
+  }
+
+  HeadlessImGui gui_;
+  video_plugin stub_{};
+  std::filesystem::path dir_;
+  ImGuiUIState saved_state_;
+  t_CPC saved_cpc_;
+  video_plugin* saved_plugin_ = nullptr;
+  unsigned char saved_crtc_ = 0;
+  std::string saved_m4_path_;
+  int saved_m4_slot_ = 0;
+  bool saved_m4_enabled_ = false;
+  bool saved_symbiface_ = false;
+};
+
+TEST_F(SettingsRenderTest, OpensWithTheTabsAndTheButtonsInView) {
+  ASSERT_NE(nullptr, window());
+  EXPECT_FLOAT_EQ(0.0f, window()->ScrollMax.y)
+      << "the tab bar and the buttons must not scroll away";
+  EXPECT_FLOAT_EQ(0.0f, window()->Scroll.y);
+  ASSERT_NE(nullptr, body());
+  EXPECT_FLOAT_EQ(0.0f, body()->ScrollMax.y)
+      << "the General tab must fit the default size";
+}
+
+TEST_F(SettingsRenderTest, CancelLeavesTheMediaAndTheRecentFilesAlone) {
+  press_in_tab("Limit Speed");
+  unsigned int const edited = CPC.limit_speed;
+  // Loaded from the Media menu while Settings is open.
+  CPC.driveA.file = "new.dsk";
+  CPC.tape.file = "new.cdt";
+  CPC.mru_disks = {"new.dsk"};
+  CPC.current_dsk_path = "/new";
+
+  press("Cancel");
+
+  EXPECT_FALSE(imgui_state.show_options);
+  EXPECT_NE(edited, CPC.limit_speed) << "the edit itself is undone";
+  EXPECT_EQ("new.dsk", CPC.driveA.file);
+  EXPECT_EQ("new.cdt", CPC.tape.file);
+  EXPECT_EQ(std::vector<std::string>{"new.dsk"}, CPC.mru_disks);
+  EXPECT_EQ("/new", CPC.current_dsk_path);
+}
+
+TEST_F(SettingsRenderTest, ClosingLeavesABreakpointStopAlone) {
+  cpc_pause();
+  press("Cancel");
+  EXPECT_FALSE(imgui_state.show_options);
+  EXPECT_TRUE(CPC.paused) << "Cancel";
+
+  imgui_state.show_options = true;
+  draw(3);
+  press("Apply");
+  EXPECT_FALSE(imgui_state.show_options);
+  EXPECT_TRUE(CPC.paused) << "Apply";
+}
+
+TEST_F(SettingsRenderTest, ClosingEndsThePauseOfAMenuClosedMeanwhile) {
+  imgui_open_menu();
+  draw();
+  imgui_close_menu();  // leaves the pause to Settings
+  ASSERT_TRUE(CPC.paused);
+  press("Cancel");
+  EXPECT_FALSE(CPC.paused);
+}
+
+TEST_F(SettingsRenderTest, AStopAfterTheMenusPauseWasEndedIsLeftAlone) {
+  imgui_open_menu();
+  draw();
+  imgui_close_menu();
+  cpc_run();  // the topbar's Resume
+  draw();
+  cpc_pause();  // a breakpoint
+  press("Cancel");
+  EXPECT_TRUE(CPC.paused);
+}
+
+TEST_F(SettingsRenderTest, EscapeClosesAnOpenListAndNotTheWindow) {
+  press_in_tab("CPC Model");
+  ASSERT_TRUE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup));
+  hit_escape();
+  EXPECT_FALSE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup));
+  EXPECT_TRUE(imgui_state.show_options) << "the list took the key";
+  hit_escape();
+  EXPECT_FALSE(imgui_state.show_options) << "nothing else to close";
+}
+
+TEST_F(SettingsRenderTest, TheM4FolderAndSlotWaitForApply) {
+  g_m4board.sd_root_path = "old";
+  g_m4board.rom_slot = 6;
+  press("Cancel");
+  imgui_state.show_options = true;
+  draw(3);
+  EXPECT_EQ("old", imgui_state.options_m4_sd_path);
+
+  imgui_state.options_m4_sd_path = "new";
+  imgui_state.options_m4_rom_slot = 7;
+  draw();
+  EXPECT_EQ("old", g_m4board.sd_root_path);
+  EXPECT_EQ(6, g_m4board.rom_slot);
+  press("Cancel");
+  EXPECT_EQ("old", g_m4board.sd_root_path);
+  EXPECT_EQ(6, g_m4board.rom_slot);
+
+  // With the board off there is nothing to restart.
+  g_m4board.enabled = false;
+  imgui_state.show_options = true;
+  draw(3);
+  imgui_state.options_m4_sd_path = "new";
+  imgui_state.options_m4_rom_slot = 7;
+  press("Apply");
+  EXPECT_EQ("new", g_m4board.sd_root_path);
+  EXPECT_EQ(7, g_m4board.rom_slot);
+}
+
+TEST_F(SettingsRenderTest, CancelPutsAnUnloadedRomBack) {
+  constexpr int kSlot = 7;
+  ASSERT_EQ(nullptr, memmap_ROM[kSlot]);
+  std::vector<char> rom(16384, 0x5A);
+  rom[0] = 1;
+  std::string const path = write_file("slot.rom", rom);
+  press("Cancel");
+  CPC.rom_file[kSlot] = path;
+  ASSERT_EQ(0, load_expansion_rom_slot(kSlot, path));
+  imgui_state.show_options = true;
+  draw(3);
+
+  open_tab(2);
+  // The X of the slot's row: table, then the row's PushID(slot).
+  ImGuiID const table = contents()->GetID("rom_slots");
+  ImGuiTable* t = ImGui::TableFindByID(table);
+  ASSERT_NE(nullptr, t);
+  ImGuiID const row =
+      ImHashData(&kSlot, sizeof(kSlot), ImGui::TableGetInstanceID(t, 0));
+  ImGui::ActivateItemByID(ImHashStr("X", 0, row));
+  draw(2);
+  ASSERT_EQ(nullptr, memmap_ROM[kSlot]);
+  EXPECT_EQ("", CPC.rom_file[kSlot]);
+
+  press("Cancel");
+  EXPECT_EQ(path, CPC.rom_file[kSlot]);
+  ASSERT_NE(nullptr, memmap_ROM[kSlot]) << "the name is back, the ROM is not";
+  EXPECT_EQ(0x5A, memmap_ROM[kSlot][100]);
+
+  cpc_defer_free(memmap_ROM[kSlot]);
+  memmap_ROM[kSlot] = nullptr;
+}
+
+TEST_F(SettingsRenderTest, PrinterCaptureStartsWithApply) {
+  CPC.printer_file = (dir_ / "printer.dat").string();
+  press_in_tab("Printer Capture");
+  EXPECT_EQ(1u, CPC.printer);
+  press("Apply");
+  EXPECT_NE(nullptr, pfoPrinter);
+  EXPECT_TRUE(std::filesystem::exists(CPC.printer_file));
+
+  imgui_state.show_options = true;
+  draw(3);
+  press_in_tab("Printer Capture");
+  press("Apply");
+  EXPECT_EQ(nullptr, pfoPrinter);
+}
+
+TEST_F(SettingsRenderTest, APrinterFileThatCannotBeOpenedIsSaidAndUnticked) {
+  CPC.printer_file = (dir_ / "no" / "such" / "folder.dat").string();
+  press_in_tab("Printer Capture");
+  press("Apply");
+  EXPECT_EQ(0u, CPC.printer);
+  EXPECT_FALSE(imgui_state.toasts.empty());
+}
+
+TEST_F(SettingsRenderTest, SwitchingTheSymbifaceOnOpensItsImages) {
+  g_symbiface.enabled = false;
+  press("Cancel");
+  std::string const image = write_file("disc.img", std::vector<char>(1024, 0));
+  CPC.devices.ide_master = image;
+  CPC.devices.ide_slave.clear();
+  imgui_state.show_options = true;
+  draw(3);
+  press_in_tab("Symbiface II");
+  press("Apply");
+  EXPECT_TRUE(g_symbiface.ide_master.present);
+  EXPECT_EQ(image, g_symbiface.ide_master.image_path);
+  EXPECT_EQ(2u, g_symbiface.ide_master.total_sectors);
+}
+
+}  // namespace

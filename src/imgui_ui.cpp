@@ -129,9 +129,6 @@ namespace {
 void imgui_render_about();
 }  // namespace
 namespace {
-void imgui_render_options();
-}  // namespace
-namespace {
 void imgui_render_devtools();
 }  // namespace
 namespace {
@@ -387,10 +384,14 @@ void process_pending_dialog() {
       // CPC.rom_file is read when the machine is built, so load the slot now
       // too.
       if (rom_slot >= 0 && rom_slot < MAX_ROM_SLOTS) {
+        std::string const previous = CPC.rom_file[rom_slot];
+        imgui_state.options_rom_changed.set(static_cast<size_t>(rom_slot));
         CPC.rom_file[rom_slot] = path;
-        if (load_expansion_rom_slot(rom_slot, path) != 0) {
+        // A refused file leaves the slot's ROM fitted, so it keeps its name.
+        if (load_expansion_rom_slot(rom_slot, path) != 0 ||
+            CPC.rom_file[rom_slot].empty()) {
           imgui_toast_error("Not a valid 16K CPC ROM: " + fname);
-          CPC.rom_file[rom_slot] = "";
+          CPC.rom_file[rom_slot] = previous;
         } else if (memmap_ROM[rom_slot] == nullptr) {
           imgui_toast_error("Could not load ROM: " + fname);
         } else {
@@ -402,17 +403,8 @@ void process_pending_dialog() {
       break;
     }
     case FileDialogAction::SelectM4SDFolder:
-      g_m4board.sd_root_path = path;
-      // Fitting a new SD folder rebuilds the whole machine. This route had no
-      // guard of any kind: no warning, no unsaved-disk check, and no idle.
-      if (g_m4board.enabled) {
-        if (driveAltered()) {
-          imgui_state.confirm_m4_rebuild = true;
-        } else if (int const rc = koncpc_rebuild_machine(); rc != 0) {
-          imgui_toast_error(rebuild_failure_text(
-              rc, "Could not restart the CPC for the new SD folder"));
-        }
-      }
+      // Settings' Browse button: Apply or Save gives it to the board.
+      imgui_state.options_m4_sd_path = path;
       break;
     case FileDialogAction::SavePlotterSVG: {
       PlotExportError err;
@@ -3265,32 +3257,6 @@ void imgui_render_statusbar() {
     // open until the next frame, and eject_confirm_drive could be reset
     // by the else branch before BeginPopupModal succeeds.
     static int popup_eject_drive = -1;
-    // Fitting an M4 SD folder restarts the machine, so it asks like the rest.
-    if (imgui_state.confirm_m4_rebuild) {
-      imgui_state.confirm_m4_rebuild = false;
-      ImGui::OpenPopup("Restart for the SD folder?");
-    }
-    if (ImGui::BeginPopupModal("Restart for the SD folder?", nullptr,
-                               ImGuiWindowFlags_AlwaysAutoResize)) {
-      ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.2f, 1.0f),
-                         "You have unsaved changes to a disk.");
-      ImGui::TextUnformatted(
-          "Fitting the new SD folder restarts the CPC and loses them.");
-      ImGui::Spacing();
-      if (ImGui::Button("Cancel", ImVec2(ui_dpi_px(90), ui_dpi_px(0))))
-        ImGui::CloseCurrentPopup();
-      ImGui::SetItemDefaultFocus();
-      ImGui::SameLine();
-      if (ImGui::Button("Restart", ImVec2(ui_dpi_px(90), ui_dpi_px(0)))) {
-        if (int const rc = koncpc_rebuild_machine(); rc != 0) {
-          imgui_toast_error(rebuild_failure_text(
-              rc, "Could not restart the CPC for the new SD folder"));
-        }
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::EndPopup();
-    }
-
     // Reset with unsaved disk edits: the same guard the quit paths use.
     if (imgui_state.confirm_reset) {
       imgui_state.confirm_reset = false;
@@ -3955,13 +3921,60 @@ int ram_size_values[] = {64, 128, 192, 256, 320, 512, 576, 4160};
 
 namespace {
 const char* crtc_type_labels[] = {
-    "Type 0 - HD6845S (Hitachi)", "Type 1 - UM6845R (UMC)",
-    "Type 2 - MC6845 (Motorola)", "Type 3 - AMS40489 (Amstrad ASIC)"};
+    "Auto (from CPC Model)", "Type 0 - HD6845S (Hitachi)",
+    "Type 1 - UM6845R (UMC)", "Type 2 - MC6845 (Motorola)",
+    "Type 3 - AMS40489 (Amstrad ASIC)"};
 }  // namespace
 
 // find_ram_index and find_sample_rate_index moved to imgui_ui_testable.h
 
 namespace {
+// Takes the ROM out of `slot`. The caller holds the machine. Same contract as
+// the IPC `rom unload`: repoint BASIC first, unfit the board, and defer the
+// free (a lock-free IPC reader may still hold the old pointer).
+void unload_rom_slot(int slot) {
+  if (GateArray.upper_ROM == static_cast<unsigned char>(slot)) {
+    pbExpansionROM = pbROMhi;
+    if (!(GateArray.ROM_config & 0x08)) {
+      memory_set_read_bank(3, pbExpansionROM);
+    }
+  }
+  subcycle_bridge_attach_rom_slot(slot, nullptr);
+  cpc_defer_free(memmap_ROM[slot]);
+  memmap_ROM[slot] = nullptr;
+  CPC.rom_file[slot] = "";
+}
+
+// Cancel: the slots changed since Settings opened get their old ROM back.
+void restore_rom_slots(const t_CPC& old) {
+  if (imgui_state.options_rom_changed.none()) return;
+  CpcPauseLease lease;
+  if (!imgui_lease_ready(lease)) return;
+  for (int i = 0; i < MAX_ROM_SLOTS; ++i) {
+    if (!imgui_state.options_rom_changed[static_cast<size_t>(i)]) continue;
+    std::string const& name = old.rom_file[i];
+    // "DEFAULT" is AMSDOS, which a 464 does not have (emulator_init()).
+    bool const amsdos = name == "DEFAULT";
+    if (name.empty() || (amsdos && old.model == 0)) {
+      unload_rom_slot(i);
+    } else if (load_expansion_rom_slot(i, amsdos ? "amsdos.rom" : name) != 0 ||
+               memmap_ROM[i] == nullptr) {
+      imgui_toast_error("Could not put the ROM back in slot " +
+                        std::to_string(i));
+    }
+    CPC.rom_file[i] = name;
+  }
+  imgui_state.options_rom_changed.reset();
+  lease.restore_run_state();
+}
+
+// Mouse mode needs the pointer, which the window must not take while Settings
+// is open: the mode is chosen there and the pointer goes with Apply or Save.
+void capture_pointer(bool capture) {
+  if (mainSDLWindow) SDL_SetWindowRelativeMouseMode(mainSDLWindow, capture);
+}
+}  // namespace
+
 void imgui_render_options() {
   static bool first_open = true;
   static unsigned char old_crtc_type = 0;
@@ -3970,6 +3983,16 @@ void imgui_render_options() {
   static int old_win_w = 0;
   static int old_win_h = 0;
   static bool old_m4_enabled = false;
+  static std::string old_m4_sd_path;
+  static int old_m4_rom_slot = 0;
+  static bool old_symbiface = false;
+  // The F1 menu was on screen beside this window. It leaves its pause to us
+  // when it closes first.
+  static bool menu_seen = false;
+  // What the Escape key would have closed when it was pressed.
+  static bool escape_is_taken = false;
+  // Height of the notices and buttons under the tabs, as last drawn.
+  static float footer_h = 0.0f;
   // Peripheral enable flags that Options only ever captures-on-open and
   // restores-on-revert (no auto-start or other side logic, unlike M4 above);
   // table-driven so a new toggle is one array entry, not three edit sites.
@@ -4003,18 +4026,33 @@ void imgui_render_options() {
       SDL_GetWindowSize(mainSDLWindow, &old_win_w, &old_win_h);
     }
     old_m4_enabled = g_m4board.enabled;
+    old_m4_sd_path = g_m4board.sd_root_path;
+    old_m4_rom_slot = g_m4board.rom_slot;
+    imgui_state.options_m4_sd_path = old_m4_sd_path;
+    imgui_state.options_m4_rom_slot = old_m4_rom_slot;
+    imgui_state.options_rom_changed.reset();
+    old_symbiface = g_symbiface.enabled;
+    menu_seen = false;
+    escape_is_taken = false;
+    footer_h = ImGui::GetFrameHeightWithSpacing() * 2.0f;
     capture_toggle_values(kPeripheralToggles, old_peripheral_toggles,
                           kPeripheralToggleCount);
     old_serial_config = g_serial_interface.get_config();
     edited_serial_config = old_serial_config;
     first_open = false;
   }
+  if (imgui_state.show_menu) {
+    menu_seen = true;
+  } else if (!g_emu_paused.load(std::memory_order_acquire)) {
+    menu_seen = false;  // its pause is over; a later stop is not the menu's
+  }
 
   ImGuiViewport const* mvp = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(mvp->GetCenter(), ImGuiCond_Appearing,
                           ImVec2(0.5f, 0.5f));
-  ImGui::SetNextWindowSize(ImVec2(ui_dpi_px(480), ui_dpi_px(420)),
-                           ImGuiCond_Appearing);
+  ImGui::SetNextWindowSize(
+      ImVec2(ui_dpi_px(480), std::min(ui_dpi_px(500), mvp->WorkSize.y)),
+      ImGuiCond_Appearing);
   ImGui::SetNextWindowViewport(mvp->ID);
 
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
@@ -4031,12 +4069,25 @@ void imgui_render_options() {
     return;
   }
 
+  // Each tab's contents scroll on their own, between the tab bar and the
+  // buttons, so both stay in view.
+  auto begin_tab = [](const char* label, OptionsTab tab) {
+    if (!ImGui::BeginTabItem(
+            label, nullptr,
+            s_pending_options_tab == tab ? ImGuiTabItemFlags_SetSelected : 0)) {
+      return false;
+    }
+    ImGui::BeginChild("body", ImVec2(0, -footer_h));
+    return true;
+  };
+  auto end_tab = [] {
+    ImGui::EndChild();
+    ImGui::EndTabItem();
+  };
+
   if (ImGui::BeginTabBar("OptionsTabs")) {
     // ── General Tab ──
-    if (ImGui::BeginTabItem("General", nullptr,
-                            s_pending_options_tab == OptionsTab::General
-                                ? ImGuiTabItemFlags_SetSelected
-                                : 0)) {
+    if (begin_tab("General", OptionsTab::General)) {
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
       int model = static_cast<int>(CPC.model);
@@ -4055,17 +4106,20 @@ void imgui_render_options() {
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
-      int crtc = static_cast<int>(CRTC.crtc_type);
+      int crtc = CPC.crtc_type + 1;
       if (ImGui::Combo("CRTC Type", &crtc, crtc_type_labels,
                        IM_ARRAYSIZE(crtc_type_labels))) {
-        CRTC.crtc_type = static_cast<unsigned char>(crtc);
+        CPC.crtc_type = crtc - 1;
+        // The machine still is the model Settings opened with.
+        CRTC.crtc_type =
+            crtc_type_to_fit(CPC.crtc_type, imgui_state.old_cpc_settings.model);
         if (subcycle::Machine* m = subcycle_bridge_machine())
-          m->set_crtc_type(static_cast<uint8_t>(crtc));
+          m->set_crtc_type(CRTC.crtc_type);
       }
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
-            "Auto-set by CPC Model on reset.\nOverride for compatibility "
-            "testing.");
+            "The video chip. Auto is the one the CPC Model came with.\nThe "
+            "other choices stay for every model, also after a reset.");
       }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -4106,8 +4160,10 @@ void imgui_render_options() {
         CPC.printer = printer ? 1 : 0;
       }
       if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Saves CPC printer output to:\n%s",
-                          CPC.printer_file.c_str());
+        ImGui::SetTooltip(
+            "Saves CPC printer output to:\n%s\nStarts with Apply or Save, and "
+            "replaces that file each time.",
+            CPC.printer_file.c_str());
       }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -4129,9 +4185,15 @@ void imgui_render_options() {
         g_symbiface.enabled = sf2;
       }
       if (ImGui::IsItemHovered()) {
+        auto const image = [](const std::string& path) {
+          return path.empty() ? "(none)" : path.c_str();
+        };
         ImGui::SetTooltip(
-            "Symbiface II expansion (IDE + RTC + PS/2 Mouse).\nConfigure IDE "
-            "images in config file.");
+            "Symbiface II expansion (IDE + RTC + PS/2 Mouse).\nHard disc "
+            "images, set in the config file under [peripheral]:\n"
+            "ide_master: %s\nide_slave: %s\nThey are fitted with Apply or "
+            "Save.",
+            image(CPC.devices.ide_master), image(CPC.devices.ide_slave));
       }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -4148,14 +4210,11 @@ void imgui_render_options() {
 
       imgui_render_update_settings(updater_view());
 
-      ImGui::EndTabItem();
+      end_tab();
     }
 
     // ── ROMs Tab ──
-    if (ImGui::BeginTabItem("ROMs", nullptr,
-                            s_pending_options_tab == OptionsTab::ROMs
-                                ? ImGuiTabItemFlags_SetSelected
-                                : 0)) {
+    if (begin_tab("ROMs", OptionsTab::ROMs)) {
       ImGui::Text("Expansion ROM Slots:");
       ImGui::Spacing();
       if (ImGui::BeginTable(
@@ -4178,6 +4237,12 @@ void imgui_render_options() {
           ImGui::TableNextRow();
 
           bool const loaded = (memmap_ROM[i] != nullptr);
+          // The M4 and the serial card fit their own ROM. It is theirs to
+          // take out again.
+          bool const device_rom =
+              loaded &&
+              (CPC.rom_file[i].empty() ||
+               (g_m4board.rom_auto_loaded && i == g_m4board.rom_slot));
 
           // Status dot
           ImGui::TableSetColumnIndex(0);
@@ -4192,7 +4257,9 @@ void imgui_render_options() {
           // ROM filename (clickable to load)
           ImGui::TableSetColumnIndex(2);
           std::string display;
-          if (CPC.rom_file[i].empty()) {
+          if (device_rom) {
+            display = "(peripheral's own)";
+          } else if (CPC.rom_file[i].empty()) {
             display = "(empty)";
           } else if (CPC.rom_file[i] == "DEFAULT") {
             display =
@@ -4207,7 +4274,9 @@ void imgui_render_options() {
           if (display.length() > 24)
             display = "..." + display.substr(display.length() - 21);
 
-          if (ImGui::Selectable(display.c_str())) {
+          if (ImGui::Selectable(
+                  display.c_str(), false,
+                  device_rom ? ImGuiSelectableFlags_Disabled : 0)) {
             static const SDL_DialogFileFilter filters[] = {
                 {"ROM files", "rom;bin"}};
             imgui_state.pending_rom_slot = i;
@@ -4237,23 +4306,12 @@ void imgui_render_options() {
           ImGui::TableSetColumnIndex(4);
           if (i < 2) {
             ImGui::TextDisabled("system");
-          } else if (loaded) {
+          } else if (loaded && !device_rom) {
             if (ImGui::SmallButton("X")) {
-              // Same contract as the IPC `rom unload`: pause lease, unfit the
-              // board, defer the free (a lock-free IPC reader may still hold
-              // the old pointer), repoint BASIC first (beads-nzhe r5).
               CpcPauseLease lease;
               if (imgui_lease_ready(lease)) {
-                if (GateArray.upper_ROM == static_cast<unsigned char>(i)) {
-                  pbExpansionROM = pbROMhi;
-                  if (!(GateArray.ROM_config & 0x08)) {
-                    memory_set_read_bank(3, pbExpansionROM);
-                  }
-                }
-                subcycle_bridge_attach_rom_slot(i, nullptr);
-                cpc_defer_free(memmap_ROM[i]);
-                memmap_ROM[i] = nullptr;
-                CPC.rom_file[i] = "";
+                imgui_state.options_rom_changed.set(static_cast<size_t>(i));
+                unload_rom_slot(i);
                 lease.restore_run_state();
               }
             }
@@ -4266,14 +4324,11 @@ void imgui_render_options() {
         }
         ImGui::EndTable();
       }
-      ImGui::EndTabItem();
+      end_tab();
     }
 
     // ── Video Tab ──
-    if (ImGui::BeginTabItem("Video", nullptr,
-                            s_pending_options_tab == OptionsTab::Video
-                                ? ImGuiTabItemFlags_SetSelected
-                                : 0)) {
+    if (begin_tab("Video", OptionsTab::Video)) {
       // Build combo dynamically from video_plugin_list, skipping hidden
       // entries. Group plugins by type with section headers.
       const char* preview = video_plugin_list[CPC.scr_style].name;
@@ -4405,14 +4460,11 @@ void imgui_render_options() {
             "When off, the CPC screen stretches\nto fill the entire window.");
       }
 
-      ImGui::EndTabItem();
+      end_tab();
     }
 
     // ── Audio Tab ──
-    if (ImGui::BeginTabItem("Audio", nullptr,
-                            s_pending_options_tab == OptionsTab::Audio
-                                ? ImGuiTabItemFlags_SetSelected
-                                : 0)) {
+    if (begin_tab("Audio", OptionsTab::Audio)) {
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
       bool snd = CPC.snd_enabled != 0;
@@ -4470,14 +4522,11 @@ void imgui_render_options() {
         g_drive_sounds.tape_enabled = tape_snd;
       }
 
-      ImGui::EndTabItem();
+      end_tab();
     }
 
     // ── Input Tab ──
-    if (ImGui::BeginTabItem("Input", nullptr,
-                            s_pending_options_tab == OptionsTab::Input
-                                ? ImGuiTabItemFlags_SetSelected
-                                : 0)) {
+    if (begin_tab("Input", OptionsTab::Input)) {
       int keyboard = static_cast<int>(CPC.keyboard);
       const char* const cpc_langs[] = {"English", "French", "Spanish"};
       int const max_langs = IM_ARRAYSIZE(cpc_langs);
@@ -4526,25 +4575,38 @@ void imgui_render_options() {
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
       // Three-way, not a checkbox: "keys drive the joystick" and "the stick
-      // presses keys" are different things (see JoystickEmulation). Mouse
-      // emulation keeps its own toggle below.
+      // presses keys" are different things (see JoystickEmulation).
       static constexpr JoystickEmulation kJoyModes[] = {
           JoystickEmulation::None,
           JoystickEmulation::Keyboard,
+          JoystickEmulation::Mouse,
           JoystickEmulation::JoystickToKeys,
       };
       static const char* const kJoyModeNames[] = {
           "Off",
           "Keys press joystick",
+          "Mouse moves joystick",
           "Stick presses keys",
       };
       int joy_mode = 0;
-      for (int i = 0; i < 3; ++i) {
+      for (int i = 0; i < IM_ARRAYSIZE(kJoyModes); ++i) {
         if (CPC.joystick_emulation == kJoyModes[i]) joy_mode = i;
       }
-      if (ImGui::Combo("Joystick Emulation", &joy_mode, kJoyModeNames, 3)) {
+      if (ImGui::Combo("Joystick Emulation", &joy_mode, kJoyModeNames,
+                       IM_ARRAYSIZE(kJoyModeNames))) {
         // Releases what the old mode pressed and rebuilds the host map.
         set_joystick_emulation_mode(kJoyModes[joy_mode]);
+        if (kJoyModes[joy_mode] != JoystickEmulation::Mouse)
+          capture_pointer(false);
+      }
+      if (ImGui::IsItemHovered()) {
+        std::string const key = koncpc_action_shortcut(KONCPC_JOY);
+        ImGui::SetTooltip(
+            "Keys press joystick: arrow keys move, Z = Fire 1, X = Fire 2.\n"
+            "Mouse moves joystick: takes the pointer after Apply or Save.\n"
+            "Stick presses keys: for games that do not read a joystick.\n"
+            "%s steps through the modes and releases the pointer.",
+            key.empty() ? "The Machine menu" : key.c_str());
       }
       // Which keys the stick presses, for games that never read the joystick
       // port. Editable here so the config file is not the only way in.
@@ -4609,6 +4671,9 @@ void imgui_render_options() {
       if (ImGui::Checkbox("Use Real Joysticks", &joysticks)) {
         CPC.joysticks = joysticks ? 1 : 0;
       }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Takes effect with Apply or Save.");
+      }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
@@ -4622,14 +4687,11 @@ void imgui_render_options() {
             "directions + buttons.");
       }
 
-      ImGui::EndTabItem();
+      end_tab();
     }
 
     // ── M4 Board Tab ──
-    if (ImGui::BeginTabItem("M4 Board", nullptr,
-                            s_pending_options_tab == OptionsTab::M4
-                                ? ImGuiTabItemFlags_SetSelected
-                                : 0)) {
+    if (begin_tab("M4 Board", OptionsTab::M4)) {
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
       bool m4_en = g_m4board.enabled;
@@ -4659,14 +4721,13 @@ void imgui_render_options() {
 
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 80.0f);
         char sd_buf[512];
-        snprintf(sd_buf, sizeof(sd_buf), "%s", g_m4board.sd_root_path.c_str());
+        std::string const& sd_path = imgui_state.options_m4_sd_path;
+        snprintf(sd_buf, sizeof(sd_buf), "%s", sd_path.c_str());
         ImGui::InputText("##m4sd", sd_buf, sizeof(sd_buf),
                          ImGuiInputTextFlags_ReadOnly);
         ImGui::SameLine();
         if (ImGui::Button("Browse##m4sd")) {
-          const char* default_loc = g_m4board.sd_root_path.empty()
-                                        ? nullptr
-                                        : g_m4board.sd_root_path.c_str();
+          const char* default_loc = sd_path.empty() ? nullptr : sd_path.c_str();
           SDL_ShowOpenFolderDialog(
               file_dialog_callback,
               // NOLINTNEXTLINE(performance-no-int-to-ptr): intentional
@@ -4675,17 +4736,21 @@ void imgui_render_options() {
                   static_cast<intptr_t>(FileDialogAction::SelectM4SDFolder)),
               mainSDLWindow, default_loc, false);
         }
-        if (g_m4board.sd_root_path.empty()) {
+        if (sd_path.empty()) {
           ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
                              "No SD directory set");
         }
 
-        int slot = g_m4board.rom_slot;
+        int slot = imgui_state.options_m4_rom_slot;
         ImGui::SetNextItemWidth(ui_dpi_px(80.0f));
         if (ImGui::InputInt("ROM Slot##m4", &slot, 1, 1)) {
           slot = std::max(slot, 0);
           slot = std::min(slot, 31);
-          g_m4board.rom_slot = slot;
+          imgui_state.options_m4_rom_slot = slot;
+        }
+        if (!CPC.rom_file[slot].empty()) {
+          ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
+                             "Slot %d has a ROM; the M4's replaces it.", slot);
         }
 
         // ── Status ──
@@ -4862,14 +4927,11 @@ void imgui_render_options() {
         }
       }
 
-      ImGui::EndTabItem();
+      end_tab();
     }
 
     // ── Serial Interface Tab ──
-    if (ImGui::BeginTabItem("Serial Interface", nullptr,
-                            s_pending_options_tab == OptionsTab::Serial
-                                ? ImGuiTabItemFlags_SetSelected
-                                : 0)) {
+    if (begin_tab("Serial Interface", OptionsTab::Serial)) {
       SerialConfig& cfg = edited_serial_config;
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
@@ -5042,7 +5104,7 @@ void imgui_render_options() {
                            "Serial interface disabled");
       }
 
-      ImGui::EndTabItem();
+      end_tab();
     }
 
     ImGui::EndTabBar();
@@ -5050,6 +5112,7 @@ void imgui_render_options() {
   // Deep-link consumed: the target tab (if any) has been selected this frame.
   s_pending_options_tab = OptionsTab::None;
 
+  float const footer_top = ImGui::GetCursorPosY();
   ImGui::Separator();
   ImGui::Spacing();
 
@@ -5060,40 +5123,51 @@ void imgui_render_options() {
   // inside emulator_init(), so without a rebuild the backend comes up with no
   // RSX ROM mapped and the banner's claim to list what restarts is false.
   bool const serial_config_changed = edited_serial_config != old_serial_config;
+  bool const m4_setup_changed =
+      imgui_state.options_m4_sd_path != old_m4_sd_path ||
+      imgui_state.options_m4_rom_slot != old_m4_rom_slot;
   const bool needs_restart = options_needs_restart(
       imgui_state.old_cpc_settings.model, CPC.model,
       imgui_state.old_cpc_settings.ram_size, CPC.ram_size,
       imgui_state.old_cpc_settings.keyboard, CPC.keyboard, old_m4_enabled,
-      g_m4board.enabled, serial_config_changed);
+      g_m4board.enabled, m4_setup_changed, serial_config_changed);
   const ImVec4 kWarn(0.95f, 0.75f, 0.2f, 1.0f);
 
-  // Say so before it happens, rather than rebooting under the user.
+  // Say so before it happens, rather than rebooting under the user. A restart
+  // loses no disk changes: the bridge saves both discs first.
   if (needs_restart) {
     ImGui::TextColored(kWarn,
                        "These settings restart the CPC — RAM is cleared.");
     if (driveAltered()) {
-      ImGui::TextColored(kWarn,
-                         "A disk has unsaved changes that would be lost.");
+      ImGui::TextUnformatted("Changes to a disk are saved to its file first.");
     }
     ImGui::Spacing();
   }
 
-  // Serialize the staged serial values without applying/reopening the backend.
-  // This is used when Save is requested but a destructive restart is declined.
-  auto save_edited_configuration = [&]() {
-    bool const saved = koncpc_save_live_configuration(
-        getConfigurationFilename(true), &edited_serial_config);
-    if (saved) koncpc_capture_config_intent();
-    return saved;
+  // Settings never pauses the CPC, so closing it runs the CPC only to end the
+  // pause of an F1 menu that closed meanwhile; a breakpoint's stop stays.
+  auto close_options = [] {
+    imgui_state.show_options = false;
+    if (menu_seen && !imgui_state.show_menu) cpc_run();
+    first_open = true;
   };
 
   // One commit path for both buttons; `save_to_file` is the only difference.
   auto commit_options = [&](bool save_to_file) {
+    t_CPC const& old_cpc = imgui_state.old_cpc_settings;
+    if (m4_setup_changed) {
+      g_m4board.sd_root_path = imgui_state.options_m4_sd_path;
+      g_m4board.rom_slot = imgui_state.options_m4_rom_slot;
+    }
     SerialConfig const previous_serial = g_serial_interface.get_config();
     g_serial_interface.set_config(edited_serial_config);
     int const rc = needs_restart ? koncpc_rebuild_machine() : 0;
     if (rc != 0) {
       g_serial_interface.set_config(previous_serial);
+      if (m4_setup_changed) {
+        g_m4board.sd_root_path = old_m4_sd_path;
+        g_m4board.rom_slot = old_m4_rom_slot;
+      }
       // A refusal (Z80 thread stuck) returned before the bridge was stopped:
       // the old backend is still wired into the live machine, so it must not
       // be replaced. Any other failure happened after the teardown and needs
@@ -5106,6 +5180,23 @@ void imgui_render_options() {
           "Could not rebuild the CPC with these settings; check the ROM "
           "paths"));
       return;
+    }
+    if (CPC.printer != old_cpc.printer && !koncpc_apply_printer_setting()) {
+      imgui_toast_error("Could not write the printer file: " +
+                        CPC.printer_file);
+    }
+    if (g_symbiface.enabled && !old_symbiface) {
+      std::string failed;
+      if (!koncpc_mount_ide_images(failed)) {
+        imgui_toast_error("Could not use the hard disc image: " + failed);
+      }
+    }
+    if (CPC.joysticks != old_cpc.joysticks &&
+        !koncpc_apply_joysticks_setting()) {
+      imgui_toast_error("Could not start joystick support");
+    }
+    if (CPC.joystick_emulation != old_cpc.joystick_emulation) {
+      capture_pointer(CPC.joystick_emulation == JoystickEmulation::Mouse);
     }
     if (save_to_file) {
       koncpc_save_live_configuration(getConfigurationFilename(true));
@@ -5124,14 +5215,8 @@ void imgui_render_options() {
     if (!g_m4board.enabled && g_m4_http.is_running()) g_m4_http.stop();
     update_cpc_speed();
     video_set_palette();
-    imgui_state.show_options = false;
-    cpc_run();
-    first_open = true;
+    close_options();
   };
-
-  // Which button is waiting on the restart confirmation.
-  enum class PendingCommit : std::uint8_t { None, Save, Apply };
-  static PendingCommit s_pending_commit = PendingCommit::None;
 
   // Discard the edits and put back what was live when the dialog opened. Three
   // routes need this — the button, Escape, and the window's X — and each used
@@ -5148,14 +5233,14 @@ void imgui_render_options() {
     t_CPC const& old_cpc = imgui_state.old_cpc_settings;
     if (old_cpc.joystick_emulation != CPC.joystick_emulation) {
       set_joystick_emulation_mode(old_cpc.joystick_emulation);
+      capture_pointer(old_cpc.joystick_emulation == JoystickEmulation::Mouse);
     } else if (!std::equal(std::begin(CPC.joy_to_keys),
                            std::end(CPC.joy_to_keys),
                            std::begin(old_cpc.joy_to_keys))) {
       controller_release_all();
     }
-    // Keeps CPC.updates: the updater may have written it since Settings
-    // opened.
-    options_revert_settings(CPC, imgui_state.old_cpc_settings);
+    options_revert_settings(CPC, old_cpc);
+    restore_rom_slots(old_cpc);
     // The host keymap was reloaded live when the combo changed; a reverted
     // kbd_layout has to reach the live map the same way.
     if (plan.reload_host_keymap) koncpc_reload_host_keymap();
@@ -5177,14 +5262,12 @@ void imgui_render_options() {
     // Revert video plugin if it was changed live
     if (plan.reinit_video) imgui_state.video_reinit_pending = true;
     video_set_palette();
-    imgui_state.show_options = false;
-    cpc_run();
     audio_apply_volume();
     if (CPC.snd_enabled)
       audio_enable();
     else
       audio_pause();
-    first_open = true;
+    close_options();
   };
   // Bottom buttons, in Mac order: Cancel | Apply | Save, the default commit
   // on the right (beads-3v8). options_button_row() owns order, labels and
@@ -5203,69 +5286,29 @@ void imgui_render_options() {
         revert_options();
         break;
       case OptionsButton::Apply:
-      case OptionsButton::Save: {
-        bool const save = spec.id == OptionsButton::Save;
-        if (needs_restart && driveAltered()) {
-          // confirm before losing edits
-          s_pending_commit = save ? PendingCommit::Save : PendingCommit::Apply;
-        } else {
-          commit_options(save);
-        }
+      case OptionsButton::Save:
+        commit_options(spec.id == OptionsButton::Save);
         break;
-      }
     }
   }
+  footer_h = ImGui::GetCursorPosY() - footer_top;
 
-  // The same guard the quit paths use: a restart is not worth a silent loss of
-  // disk edits the user has not written back.
-  if (s_pending_commit != PendingCommit::None &&
-      !ImGui::IsPopupOpen("Restart the CPC?")) {
-    ImGui::OpenPopup("Restart the CPC?");
-  }
-  if (ImGui::BeginPopupModal("Restart the CPC?", nullptr,
-                             ImGuiWindowFlags_AlwaysAutoResize)) {
-    ImGui::TextColored(kWarn, "You have unsaved changes to a disk.");
-    ImGui::TextUnformatted(
-        "These settings restart the CPC. The changes will be lost.");
-    ImGui::Spacing();
-    if (ImGui::Button("Cancel", ImVec2(ui_dpi_px(90), ui_dpi_px(0)))) {
-      // Cancelling the RESTART must not silently discard the save: before
-      // this flow, Save always wrote the config. Persisting is harmless;
-      // only the reboot is refused.
-      if (s_pending_commit == PendingCommit::Save) {
-        save_edited_configuration();
-      }
-      s_pending_commit = PendingCommit::None;
-      ImGui::CloseCurrentPopup();
-    }
-    ImGui::SetItemDefaultFocus();  // not restarting is the safe choice
-    ImGui::SameLine();
-    if (ImGui::Button("Restart anyway", ImVec2(ui_dpi_px(130), ui_dpi_px(0)))) {
-      commit_options(s_pending_commit == PendingCommit::Save);
-      s_pending_commit = PendingCommit::None;
-      ImGui::CloseCurrentPopup();
-    }
-    ImGui::EndPopup();
-  }
-
-  // Escape is Cancel, the same as every other dialog here — but not while the
-  // restart confirmation owns the keyboard.
-  if (s_pending_commit == PendingCommit::None &&
-      !ImGui::IsPopupOpen("Restart the CPC?") &&
-      ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-    revert_options();
-  }
-  if (!open) {  // window closed via the X — treat as Cancel
-    // Drop any pending confirmation with it. A stranded value re-opened the
-    // modal unprompted on the next Options open, where "Restart anyway"
-    // would run a saveConfiguration() nobody asked for.
-    s_pending_commit = PendingCommit::None;
-    revert_options();
-  }
+  // Escape is Cancel, the same as every other dialog here, unless something
+  // nearer took the key: a list or a text field that was open when it was
+  // pressed, or another window. ImGui closes those before or while this
+  // window draws, hence last frame's state.
+  bool const escape =
+      !escape_is_taken &&
+      ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+      ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+  escape_is_taken = ImGui::IsAnyItemActive() ||
+                    ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId |
+                                               ImGuiPopupFlags_AnyPopupLevel);
+  // The window's X is Cancel too. A button above may have closed it already.
+  if (imgui_state.show_options && (escape || !open)) revert_options();
 
   ImGui::End();
 }
-}  // namespace
 
 // ─────────────────────────────────────────────────
 // DevTools

@@ -44,7 +44,7 @@ emulator:
   [#fkey[F4]], [Tape play / pause],
   [#fkey[F5]], [Reset the CPC],
   [#fkey[F6]], [Multiface II stop button],
-  [#fkey[F7]], [Toggle joystick emulation],
+  [#fkey[F7]], [Step through the joystick emulation modes: off, keys press the joystick (arrow keys, Z = Fire 1, X = Fire 2), mouse, stick presses keys],
   [#fkey[F8]], [Toggle the FPS display],
   [#fkey[F9]], [Toggle the speed limiter],
   [#fkey[F10]], [Exit konCePCja],
