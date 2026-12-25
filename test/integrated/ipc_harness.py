@@ -5440,7 +5440,7 @@ def test_serial_ipc_drives_the_live_card():
         0x28, 0xFA,        # 6009 JR Z,wait
         0x21, 0x00, 0x70,  # 600B LD HL,&7000
         0x1E, 0x05,        # 600E LD E,5
-        0x01, 0xDE, 0xFA,  # 6010 rx: LD BC,&FADE  DART ch A control
+        0x01, 0xDD, 0xFA,  # 6010 rx: LD BC,&FADD  DART ch A control
         0xED, 0x78,        # 6013 IN A,(C)         RR0
         0xE6, 0x01,        # 6015 AND 1            RX character available
         0x28, 0xF7,        # 6017 JR Z,rx
