@@ -16,6 +16,15 @@ REF=${SDL_REF:-$(git tag -l 'release-*' | sort -V | tail -n1)}
 
 echo "Updating SDL to $REF"
 
+# An SDL build leaves the patches applied, and git does not move over them.
+# Newest first; one that is not in is skipped.
+patches=("$ROOT"/vendor/sdl-patches/*.patch)
+for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+  if git apply --reverse --check "${patches[i]}" 2>/dev/null; then
+    git apply --reverse "${patches[i]}"
+  fi
+done
+
 git checkout "$REF"
 
 git status --porcelain
