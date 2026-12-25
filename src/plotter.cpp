@@ -13,6 +13,7 @@
 #include <string>
 
 #include "log.h"
+#include "recording_file.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -593,7 +594,8 @@ bool plotter_export_svg_segments(const std::vector<PlotSegment>& segments,
                                  const std::string& path,
                                  PlotExportError& err) {
   err = PlotExportError{};
-  FILE* f = fopen(path.c_str(), "w");
+  RecordingFile out;
+  FILE* f = out.open(path);
   if (!f) {
     err.kind = PlotExportError::Kind::CannotOpen;
     err.reason = std::strerror(errno);
@@ -738,6 +740,13 @@ bool plotter_export_svg_segments(const std::vector<PlotSegment>& segments,
     int const e = close_rc != 0 ? errno : write_errno;
     err.kind = PlotExportError::Kind::WriteError;
     err.reason = e != 0 ? std::strerror(e) : "unknown error";
+    LOG_ERROR("HP-GL: SVG export to " << path << " failed: " << err.text());
+    out.discard();
+    return false;
+  }
+  err.reason = out.commit();
+  if (!err.reason.empty()) {
+    err.kind = PlotExportError::Kind::WriteError;
     LOG_ERROR("HP-GL: SVG export to " << path << " failed: " << err.text());
     return false;
   }

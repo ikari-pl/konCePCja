@@ -68,7 +68,7 @@ std::string RecordingFile::commit() {
   fs::rename(work_, target_, ec);
   if (!ec) return "";
   return "cannot replace " + target_ + ": " + ec.message() +
-         "; the recording is in " + work_;
+         "; the new file is " + work_;
 }
 
 void RecordingFile::discard() {
