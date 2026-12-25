@@ -93,6 +93,17 @@ case "$package" in
       echo "!! the image holds no konCePCja.app" >&2
       exit 1
     }
+    [ "$(readlink "$mount/Applications")" = /Applications ] || {
+      echo "!! the image holds no link to /Applications" >&2
+      exit 1
+    }
+    # The window's layout and its picture (tools/make_dmg.sh).
+    if [ "${KONCPC_DMG_PLAIN:-0}" != 1 ]; then
+      [ -s "$mount/.DS_Store" ] && [ -s "$mount/.background.tiff" ] || {
+        echo "!! the image's window has no design" >&2
+        exit 1
+      }
+    fi
     cp -R "$mount/konCePCja.app" "$work/"
     app="$work/konCePCja.app"
     exe="$app/Contents/MacOS/koncepcja"

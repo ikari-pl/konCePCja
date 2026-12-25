@@ -22,8 +22,7 @@ echo "Signing $APP..."
 tools/macos_sign_bundle.sh "$APP" "Developer ID Application"
 
 echo "Creating DMG..."
-rm -f "$DMG"
-hdiutil create -volname konCePCja -srcfolder "$APP" -ov -format UDZO "$DMG"
+tools/make_dmg.sh "$APP" "$DMG"
 
 echo "Notarizing $DMG..."
 xcrun notarytool submit "$DMG" --keychain-profile "koncepcja" --wait
