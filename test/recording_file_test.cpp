@@ -277,6 +277,29 @@ TEST_F(RecordingFileTest, AFailedRecordingDoesNotReplaceTheOldFile) {
 #endif
 }
 
+// A YM file is written at the stop; what there is of it stays too.
+TEST_F(RecordingFileTest, AFailedYmRecordingIsKeptAndNamed) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  uint8_t const regs[14] = {};
+  for (bool const over_old : {false, true}) {
+    if (over_old) put(at("a.ym"), "old");
+    YmRecorder ym;
+    ASSERT_EQ(ym.start(at("a.ym")), "");
+    for (int i = 0; i < 4096; i++) ym.capture_frame(regs, false);
+    {
+      ScopedFileSizeLimit const full(8192);
+      ym.stop();
+    }
+    EXPECT_NE(ym.error().find("cannot write"), std::string::npos) << ym.error();
+    EXPECT_EQ(ym.error().find(".recording-") != std::string::npos, over_old);
+    EXPECT_EQ(files(), over_old ? 2 : 1);
+    if (over_old)
+      EXPECT_EQ(get(at("a.ym")), "old");
+    else
+      EXPECT_EQ(get(at("a.ym")).substr(0, 4), "YM5!");
+  }
+}
+
 // The recorders keep the old file until they have a whole new one.
 TEST_F(RecordingFileTest, WavAndYmLeaveTheOldFileUntilTheyStop) {
   put(at("a.wav"), "old");

@@ -72,7 +72,8 @@ RecordingStopResult YmRecorder::stop_and_report() {
   } else {
     error_ = std::string("cannot write: ") +
              (errno != 0 ? strerror(errno) : "I/O error");
-    out_.discard();
+    std::string const kept = out_.keep();
+    if (!kept.empty()) error_ += "; " + kept;
   }
 
   r.was_recording = true;
