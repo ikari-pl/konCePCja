@@ -167,9 +167,9 @@ struct Bridge {
   std::vector<uint8_t> mf2rom;        // Multiface II 8K ROM (optional)
   std::atomic<bool> mf2_stop{false};  // deferred STOP (UI -> Z80 thread)
   // Disposition of a probe hit already judged inside subcycle_bridge_frame's
-  // continue loop, waiting for the debug sync to report it. -1 = none pending.
-  // Each hit is judged exactly once: the predicates mutate (hit_count, the
-  // published PC), so re-evaluating in the sync would corrupt pass counts.
+  // continue loop, waiting for the debug sync to report it; kNone when there is
+  // none. Each hit is judged exactly once: the predicates mutate (hit_count,
+  // the published PC), so re-evaluating in the sync would corrupt pass counts.
   ProbeDisposition pending_hit_disposition = ProbeDisposition::kNone;
   // The hit that disposition belongs to. subcycle_bridge_debug_sync() runs
   // subcycle_bridge_sync_regs_view() BEFORE it reports the pending

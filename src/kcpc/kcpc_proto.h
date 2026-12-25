@@ -44,8 +44,7 @@ enum class Kind : std::uint8_t {
   kEvent = 3,
 };
 
-// Section 13. Later slices implement most of these; the numbers are fixed here
-// so every slice and the Python client agree on one table.
+// Section 13. The numbers are fixed: every client has this table too.
 enum class Opcode : std::uint16_t {
   kError = 0x0000,
   kHello = 0x0001,
