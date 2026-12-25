@@ -1,8 +1,7 @@
 // The DEBUG commands of the text IPC server: registers, memory, breakpoints,
 // stepping, waiting, disassembly, traces and events.
-// Each handler sits above the registration that names it, at the end of the file.
-#include "ipc_commands.h"
-
+// Each handler sits above the registration that names it, at the end of the
+// file.
 #include <zlib.h>
 
 #include <algorithm>
@@ -36,6 +35,7 @@
 #include "hw/psg.h"
 #include "hw/z80.h"
 #include "ipc_args_testable.h"
+#include "ipc_commands.h"
 #include "iui_host.h"
 #include "kcpc/kcpc_host.h"
 #include "koncepcja.h"
@@ -473,8 +473,7 @@ std::string cmd_hash(const Words& parts, const std::string& /*line*/) {
     } catch (const std::exception&) {
       return "ERR 400 bad-number\n";
     }
-    len =
-        std::min<unsigned int>(len, 65536);  // Clamp to full address space
+    len = std::min<unsigned int>(len, 65536);  // Clamp to full address space
     uLong crc = crc32(0L, nullptr, 0);
     // Read through direct Z80 memory (SmartWatch only, no watchpoints)
     const unsigned int CHUNK_SIZE = 4096;
@@ -528,8 +527,7 @@ std::string cmd_hash(const Words& parts, const std::string& /*line*/) {
     packed.IFF1 = cpu.IFF1;
     packed.IFF2 = cpu.IFF2;
     uLong crc = crc32(0L, nullptr, 0);
-    crc =
-        crc32(crc, reinterpret_cast<const Bytef*>(&packed), sizeof(packed));
+    crc = crc32(crc, reinterpret_cast<const Bytef*>(&packed), sizeof(packed));
     snprintf(buf, sizeof(buf), "OK crc32=%08lX\n", crc);
     return {buf};
   }
@@ -542,8 +540,7 @@ std::string cmd_repaint(const Words& parts, const std::string& /*line*/) {
     if (parts[i] == "--screenshot" && i + 1 < parts.size()) {
       if (parts.size() > i + 2) return kSurplusWords;
       shot_path = parts[i + 1];
-      if (!is_safe_path(shot_path))
-        return "ERR 403 path-traversal-blocked\n";
+      if (!is_safe_path(shot_path)) return "ERR 403 path-traversal-blocked\n";
       break;
     }
   }
@@ -557,8 +554,7 @@ std::string cmd_repaint(const Words& parts, const std::string& /*line*/) {
   }
 
   // Wait for completion (with 5s timeout)
-  auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (!g_repaint_done.load()) {
     if (std::chrono::steady_clock::now() > deadline) {
       return "ERR 408 timeout\n";
@@ -730,9 +726,9 @@ std::optional<std::string> register_group(const Words& parts) {
     snprintf(buf, sizeof(buf),
              " VCC=%02X VLC=%02X HCC=%02X HSC=%02X VSC=%02X VMA=%04X "
              "R52=%02X SL=%02X",
-             view.crtc.line_count, view.crtc.raster_count,
-             view.crtc.char_count, view.crtc.hsw_count, view.crtc.vsw_count,
-             view.crtc.addr, view.ga.sl_count, view.crtc.sl_count);
+             view.crtc.line_count, view.crtc.raster_count, view.crtc.char_count,
+             view.crtc.hsw_count, view.crtc.vsw_count, view.crtc.addr,
+             view.ga.sl_count, view.crtc.sl_count);
     resp << buf << "\n";
     return resp.str();
   }
@@ -769,12 +765,11 @@ std::optional<std::string> register_group(const Words& parts) {
     resp << "OK";
     char buf[32];
     for (int i = 0; i < 16; i++) {
-      snprintf(buf, sizeof(buf), " R%d=%02X", i,
-               view.psg.RegisterAY.Index[i]);
+      snprintf(buf, sizeof(buf), " R%d=%02X", i, view.psg.RegisterAY.Index[i]);
       resp << buf;
     }
-    snprintf(buf, sizeof(buf), " SELECT=%02X CONTROL=%02X",
-             view.psg.reg_select, view.psg.control);
+    snprintf(buf, sizeof(buf), " SELECT=%02X CONTROL=%02X", view.psg.reg_select,
+             view.psg.control);
     resp << buf << "\n";
     return resp.str();
   }
@@ -962,8 +957,8 @@ std::string cmd_mem(const Words& parts, const std::string& /*line*/) {
       resp << "OK ";
       for (unsigned int i = 0; i < len; i++) {
         byte const v = z80_cpu_read_mem(static_cast<word>(addr + i));
-        resp << std::hex << std::uppercase << std::setfill('0')
-             << std::setw(2) << static_cast<int>(v);
+        resp << std::hex << std::uppercase << std::setfill('0') << std::setw(2)
+             << static_cast<int>(v);
       }
       resp << "\n";
       return resp.str();
@@ -1069,8 +1064,7 @@ std::string cmd_mem(const Words& parts, const std::string& /*line*/) {
            addr + text.size() - 1 <= end && found < 32; addr++) {
         bool match = true;
         for (size_t j = 0; j < text.size(); j++) {
-          if (peek(static_cast<word>(addr + j)) !=
-              static_cast<byte>(text[j])) {
+          if (peek(static_cast<word>(addr + j)) != static_cast<byte>(text[j])) {
             match = false;
             break;
           }
@@ -1195,8 +1189,8 @@ std::string cmd_disasm(const Words& parts, const std::string& /*line*/) {
     if (with_symbols)
       symbol_at = [](word addr) { return g_symfile.lookupAddr(addr); };
     std::string const result = disasm_export_source(
-        static_cast<word>(start_addr), static_cast<word>(end_addr),
-        symbol_at, /*with_bytes=*/true);
+        static_cast<word>(start_addr), static_cast<word>(end_addr), symbol_at,
+        /*with_bytes=*/true);
     if (!path.empty()) {
       // Reject path traversal
       for (const auto& comp : std::filesystem::path(path)) {
@@ -1208,8 +1202,7 @@ std::string cmd_disasm(const Words& parts, const std::string& /*line*/) {
       f.close();
       if (!f) return "ERR 500 write-failed " + path + "\n";
       char buf[32];
-      snprintf(buf, sizeof(buf), "%u",
-               static_cast<unsigned>(result.size()));
+      snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(result.size()));
       return std::string("OK written ") + buf + " bytes to " + path + "\n";
     }
     return "OK\n" + result;
@@ -1260,8 +1253,8 @@ std::string cmd_disasm(const Words& parts, const std::string& /*line*/) {
         code.lines.insert(line);
         std::string instr = line.instruction_;
         if (with_symbols && name_reference(instr, line)) {
-          resp << std::setfill('0') << std::setw(4) << std::hex
-               << line.address_ << ": ";
+          resp << std::setfill('0') << std::setw(4) << std::hex << line.address_
+               << ": ";
           resp << std::setfill(' ') << std::setw(8) << line.opcode_ << " "
                << instr << "\n";
         } else {
@@ -1289,9 +1282,8 @@ std::string cmd_bp(const Words& parts, const std::string& /*line*/) {
         });
     if (!refusal.empty()) return refusal;
     if (clauses.any()) {
-      z80_add_breakpoint_cond(static_cast<word>(addr),
-                              std::move(clauses.ast), clauses.condition,
-                              clauses.pass_count);
+      z80_add_breakpoint_cond(static_cast<word>(addr), std::move(clauses.ast),
+                              clauses.condition, clauses.pass_count);
     } else {
       z80_add_breakpoint(static_cast<word>(addr));
     }
@@ -1416,10 +1408,10 @@ std::string cmd_iobp(const Words& parts, const std::string& /*line*/) {
         dir_str = "in";
       else if (bps[i].dir == IO_OUT)
         dir_str = "out";
-      resp << " " << i << ":" << std::hex << std::uppercase
-           << std::setfill('0') << std::setw(4)
-           << static_cast<unsigned>(bps[i].port) << "/" << std::setw(4)
-           << static_cast<unsigned>(bps[i].mask) << "/" << dir_str;
+      resp << " " << i << ":" << std::hex << std::uppercase << std::setfill('0')
+           << std::setw(4) << static_cast<unsigned>(bps[i].port) << "/"
+           << std::setw(4) << static_cast<unsigned>(bps[i].mask) << "/"
+           << dir_str;
       if (!bps[i].condition_str.empty()) {
         resp << "[if " << bps[i].condition_str << "]";
       }
@@ -1490,8 +1482,7 @@ std::string cmd_step(const Words& parts, const std::string& /*line*/) {
       auto const deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(5);
       if (z80_is_call(pc)) {
-        word const next_pc =
-            static_cast<word>(pc + z80_instruction_length(pc));
+        word const next_pc = static_cast<word>(pc + z80_instruction_length(pc));
         lease.release_stopped();
         switch (z80_run_until_ephemeral(next_pc, deadline, consume_hit,
                                         ipc_server_stopping)) {
@@ -1580,8 +1571,8 @@ std::string cmd_step(const Words& parts, const std::string& /*line*/) {
         // not `OK breakpoint-hit`: a client whose success test is "the
         // reply starts with OK" would otherwise believe it reached the
         // address. Same polarity as `wait pc`, which shares this walk.
-        return err_with_context(
-            409, "stopped-elsewhere " + breakpoint_hit_body());
+        return err_with_context(409,
+                                "stopped-elsewhere " + breakpoint_hit_body());
       case Z80RunUntilResult::Timeout:
         return err_with_context(408, "timeout");
       case Z80RunUntilResult::Aborted:
@@ -1597,13 +1588,14 @@ std::string cmd_step(const Words& parts, const std::string& /*line*/) {
 // Trace commands: trace on [size], trace off, trace dump <path>, trace
 // on_crash <path>, trace <n> (step-trace)
 std::string cmd_trace(const Words& parts, const std::string& /*line*/) {
-  if (parts.size() < 2) return "ERR 400 usage: trace (on|off|dump|on_crash|status|<n>)\n";
+  if (parts.size() < 2)
+    return "ERR 400 usage: trace (on|off|dump|on_crash|status|<n>)\n";
   // trace <n> — step-trace (trace_step). A count must start with a
   // digit, a sign or a $/#/& hex prefix, so a keyword made of hex letters
   // (`add`) is never read as a number.
   auto const c0 = static_cast<unsigned char>(parts[1][0]);
-  if (std::isdigit(c0) || c0 == '$' || c0 == '#' || c0 == '&' ||
-      c0 == '-' || c0 == '+') {
+  if (std::isdigit(c0) || c0 == '$' || c0 == '#' || c0 == '&' || c0 == '-' ||
+      c0 == '+') {
     if (parts.size() != 2) return "ERR 400 usage: trace <n>\n";
     int count = 0;
     try {
@@ -1690,8 +1682,7 @@ std::string cmd_wait(const Words& parts, const std::string& /*line*/) {
   auto const server_stopping = []() { return ipc_server_stopping(); };
 
   if (parts[1] == "pc") {
-    if (parts.size() < 3)
-      return "ERR 400 usage: wait pc <addr> [timeout]\n";
+    if (parts.size() < 3) return "ERR 400 usage: wait pc <addr> [timeout]\n";
     unsigned int const addr = parse_number(parts[2]);
     if (parts.size() >= 4)
       deadline = std::chrono::steady_clock::now() +
@@ -1874,8 +1865,8 @@ std::string cmd_wait(const Words& parts, const std::string& /*line*/) {
       case KoncepcjaIpcServer::FrameStepWait::Breakpoint:
         // The machine is already stopped there; the hit stays latched
         // for `wait bp`, as a stopped `step frame` leaves it.
-        return err_with_context(
-            409, "stopped-elsewhere " + breakpoint_hit_body());
+        return err_with_context(409,
+                                "stopped-elsewhere " + breakpoint_hit_body());
       case KoncepcjaIpcServer::FrameStepWait::Timeout:
         pause_until_announced();
         return err_with_context(408, "timeout");
@@ -1907,8 +1898,7 @@ std::string cmd_event(const Words& parts, const std::string& line) {
 
     if (trigger_str.rfind("pc=", 0) == 0) {
       ev.trigger = EventTrigger::PC;
-      ev.address =
-          static_cast<uint16_t>(parse_number(trigger_str.substr(3)));
+      ev.address = static_cast<uint16_t>(parse_number(trigger_str.substr(3)));
     } else if (trigger_str.rfind("mem=", 0) == 0) {
       ev.trigger = EventTrigger::MEM_WRITE;
       std::string const addr_val = trigger_str.substr(4);
@@ -2055,10 +2045,9 @@ std::string cmd_wp(const Words& parts, const std::string& /*line*/) {
         type_str = "r";
       else if (w.type == WRITE)
         type_str = "w";
-      resp << " " << i << ":" << std::hex << std::uppercase
-           << std::setfill('0') << std::setw(4)
-           << static_cast<unsigned>(w.address) << "+" << std::dec
-           << static_cast<unsigned>(w.length) << "/" << type_str;
+      resp << " " << i << ":" << std::hex << std::uppercase << std::setfill('0')
+           << std::setw(4) << static_cast<unsigned>(w.address) << "+"
+           << std::dec << static_cast<unsigned>(w.length) << "/" << type_str;
       if (!w.condition_str.empty()) {
         resp << "[if " << w.condition_str << "]";
       }
@@ -2074,7 +2063,8 @@ std::string cmd_wp(const Words& parts, const std::string& /*line*/) {
 
 // --- Symbol commands ---
 std::string cmd_sym(const Words& parts, const std::string& /*line*/) {
-  if (parts.size() < 2) return "ERR 400 usage: sym (load|add|del|list|lookup)\n";
+  if (parts.size() < 2)
+    return "ERR 400 usage: sym (load|add|del|list|lookup)\n";
   if (parts[1] == "load" && parts.size() >= 3) {
     if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
     if (parts.size() > 3) return kSurplusWords;
@@ -2120,8 +2110,7 @@ std::string cmd_sym(const Words& parts, const std::string& /*line*/) {
     // Try as address first
     try {
       unsigned int const addr = parse_number(parts[2]);
-      std::string const name =
-          g_symfile.lookupAddr(static_cast<word>(addr));
+      std::string const name = g_symfile.lookupAddr(static_cast<word>(addr));
       if (!name.empty()) {
         return "OK " + name + "\n";
       }
@@ -2173,9 +2162,8 @@ std::string cmd_stack(const Words& parts, const std::string& /*line*/) {
         // is mutated (out-param/compound-assign/loop/reference)
         word check_addr = static_cast<word>(val - back);
         auto dline = disassemble_one(check_addr, dummy, dummy_eps);
-        if (dline.Size() == back &&
-            (dline.instruction_.rfind("call", 0) == 0 ||
-             dline.instruction_.rfind("rst", 0) == 0)) {
+        if (dline.Size() == back && (dline.instruction_.rfind("call", 0) == 0 ||
+                                     dline.instruction_.rfind("rst", 0) == 0)) {
           is_ret_addr = true;
           break;
         }
@@ -2213,8 +2201,8 @@ std::string cmd_data(const Words& parts, const std::string& /*line*/) {
         label += parts[i];
       }
     }
-    g_data_areas.mark(static_cast<uint16_t>(start),
-                      static_cast<uint16_t>(end), dtype, label);
+    g_data_areas.mark(static_cast<uint16_t>(start), static_cast<uint16_t>(end),
+                      dtype, label);
     return "OK\n";
   }
   if (parts[1] == "clear") {
@@ -2312,8 +2300,8 @@ std::string cmd_gfx(const Words& parts, const std::string& /*line*/) {
           return "ERR 500 export failed\n";
         }
         char buf[128];
-        snprintf(buf, sizeof(buf), "OK exported %dx%d to %s\n", pixel_width,
-                 h, parts[6].c_str());
+        snprintf(buf, sizeof(buf), "OK exported %dx%d to %s\n", pixel_width, h,
+                 parts[6].c_str());
         return {buf};
       }
 

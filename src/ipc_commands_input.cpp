@@ -1,8 +1,7 @@
 // The INPUT commands of the text IPC server: keys, joystick, mouse, light gun
 // and typed text.
-// Each handler sits above the registration that names it, at the end of the file.
-#include "ipc_commands.h"
-
+// Each handler sits above the registration that names it, at the end of the
+// file.
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -16,6 +15,7 @@
 #include "autotype.h"
 #include "cpc_key_tables.h"
 #include "ipc_args_testable.h"
+#include "ipc_commands.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 
@@ -76,8 +76,7 @@ std::string cmd_input(const Words& parts, const std::string& line) {
     if (name.size() == 1) {
       auto charIt = cpc_char_to_key().find(name[0]);
       if (charIt != cpc_char_to_key().end()) {
-        return {true,
-                CPC.InputMapper->CPCscancodeFromCPCkey(charIt->second)};
+        return {true, CPC.InputMapper->CPCscancodeFromCPCkey(charIt->second)};
       }
     }
     return {false, 0};
@@ -109,8 +108,7 @@ std::string cmd_input(const Words& parts, const std::string& line) {
       // serial is read AFTER the press — a publish racing in between
       // only makes the hold one frame longer, never shorter.
       uint64_t const ticket = g_ipc_instance->arm_frame_step(
-          hold_frames,
-          g_kbd_publish_serial.load(std::memory_order_acquire));
+          hold_frames, g_kbd_publish_serial.load(std::memory_order_acquire));
       if (ticket == 0) {
         applyKeypressDirect(scancode, keyboard_matrix, false);
         return false;
@@ -164,8 +162,8 @@ std::string cmd_input(const Words& parts, const std::string& line) {
     static std::map<uint16_t, std::string> tbl;
     static bool initialized = false;
     if (!initialized && CPC.InputMapper) {
-      auto add = [](std::map<uint16_t, std::string>& m,
-                    const std::string& name, CPC_KEYS key) {
+      auto add = [](std::map<uint16_t, std::string>& m, const std::string& name,
+                    CPC_KEYS key) {
         const uint16_t pos = static_cast<uint16_t>(
             CPC.InputMapper->CPCscancodeFromCPCkey(key) & 0xFF);
         auto it = m.find(pos);
@@ -244,13 +242,11 @@ std::string cmd_input(const Words& parts, const std::string& line) {
           return "ERR 400 unknown-modifier (expected CTRL|SHIFT)\n";
         mods |= flag;
       } else {
-        if (flag != 0)
-          return "ERR 400 chord-needs-key (ends in a modifier)\n";
+        if (flag != 0) return "ERR 400 chord-needs-key (ends in a modifier)\n";
         base = tokens[i];
       }
     }
-    if (base.empty())
-      return "ERR 400 bad-chord (usage: input chord MOD+KEY)\n";
+    if (base.empty()) return "ERR 400 bad-chord (usage: input chord MOD+KEY)\n";
     auto [found, scancode] = resolve_key(base);
     if (!found) return "ERR 400 unknown-key\n";
     const int hold = parse_hold_args(3, 2);
@@ -303,9 +299,8 @@ std::string cmd_input(const Words& parts, const std::string& line) {
       for (auto k : {CPC_J0_UP, CPC_J0_DOWN, CPC_J0_LEFT, CPC_J0_RIGHT,
                      CPC_J0_FIRE1, CPC_J0_FIRE2}) {
         CPC_KEYS const jk =
-            (joy_num == 0)
-                ? k
-                : static_cast<CPC_KEYS>(k + (CPC_J1_UP - CPC_J0_UP));
+            (joy_num == 0) ? k
+                           : static_cast<CPC_KEYS>(k + (CPC_J1_UP - CPC_J0_UP));
         applyKeypressDirect(CPC.InputMapper->CPCscancodeFromCPCkey(jk),
                             keyboard_matrix, false);
       }
@@ -313,8 +308,7 @@ std::string cmd_input(const Words& parts, const std::string& line) {
     } else {
       return "ERR 400 bad-dir\n";
     }
-    CPCScancode const scancode =
-        CPC.InputMapper->CPCscancodeFromCPCkey(key);
+    CPCScancode const scancode = CPC.InputMapper->CPCscancodeFromCPCkey(key);
     applyKeypressDirect(scancode, keyboard_matrix, !release);
     return "OK\n";
   }

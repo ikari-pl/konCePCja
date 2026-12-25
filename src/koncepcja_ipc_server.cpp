@@ -1267,8 +1267,7 @@ std::string cmd_load(const Words& parts, const std::string& /*line*/) {
   }
   if (ext == ".sna") {
     int const rc = snapshot_insert(path);
-    if (rc == ERR_Z80_NOT_IDLE)
-      return err_with_context(409, "z80-not-idle");
+    if (rc == ERR_Z80_NOT_IDLE) return err_with_context(409, "z80-not-idle");
     if (rc != 0) return "ERR 500 load-sna\n";
     ipc_mru_stage(&t_CPC::mru_snaps, path);
     return ok_with_context();

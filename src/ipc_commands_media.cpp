@@ -1,8 +1,7 @@
 // The MEDIA commands of the text IPC server: tape, cartridge, snapshots,
 // screenshots and recordings.
-// Each handler sits above the registration that names it, at the end of the file.
-#include "ipc_commands.h"
-
+// Each handler sits above the registration that names it, at the end of the
+// file.
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -26,6 +25,7 @@
 #include "hw_views.h"
 #include "imgui_ui_testable.h"
 #include "ipc_args_testable.h"
+#include "ipc_commands.h"
 #include "ipc_mru.h"
 #include "kcpc/kcpc_host.h"
 #include "koncepcja.h"
@@ -77,9 +77,8 @@ std::string cmd_screenshot(const Words& parts, const std::string& /*line*/) {
     std::string reply = "ERR 504 timeout\n";
     while (std::chrono::steady_clock::now() < deadline) {
       if (video_window_screenshots_taken() != before) {
-        reply = video_window_screenshot_written()
-                    ? "OK\n"
-                    : "ERR 500 write-failed\n";
+        reply = video_window_screenshot_written() ? "OK\n"
+                                                  : "ERR 500 write-failed\n";
         break;
       }
       if (ipc_server_stopping()) {
@@ -100,8 +99,7 @@ std::string cmd_screenshot(const Words& parts, const std::string& /*line*/) {
 }
 
 std::string cmd_cart(const Words& parts, const std::string& /*line*/) {
-  if (parts.size() != 2 || parts[1] != "status")
-    return "ERR 400 bad-args\n";
+  if (parts.size() != 2 || parts[1] != "status") return "ERR 400 bad-args\n";
   // Both halves of the reply under one lease, so no frame — and no
   // cartridge load, which takes a lease of its own — runs while they are
   // read and the pair cannot mix. Copy under the lease, format after it
@@ -189,8 +187,7 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
       os << " attached=" << static_cast<int>(tr.attached)
          << " motor=" << static_cast<int>(tr.motor)
          << " level=" << static_cast<int>(tr.level) << " block=" << tr.block
-         << " pos=" << tr.pos
-         << " linein=" << static_cast<int>(tr.line_mode)
+         << " pos=" << tr.pos << " linein=" << static_cast<int>(tr.line_mode)
          << " lineout=" << (tape_line_out_active() ? 1 : 0)
          << " error=" << static_cast<int>(tr.error);
     }
@@ -219,8 +216,7 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
     }
     std::ostringstream os;
     os << "OK volume="
-       << static_cast<int>((tape_line_out_volume() * 100.0f) + 0.5f)
-       << "\n";
+       << static_cast<int>((tape_line_out_volume() * 100.0f) + 0.5f) << "\n";
     return os.str();
   }
   // The frame runner feeds both streams at the end of every frame, so they
@@ -306,8 +302,7 @@ std::string cmd_snapshot(const Words& parts, const std::string& /*line*/) {
     if (parts.size() > 3) return kSurplusWords;
     if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
     int const rc = snapshot_load_alone(parts[2]);
-    if (rc == ERR_Z80_NOT_IDLE)
-      return err_with_context(409, "z80-not-idle");
+    if (rc == ERR_Z80_NOT_IDLE) return err_with_context(409, "z80-not-idle");
     if (rc != 0) return "ERR 500 snapshot-load\n";
     ipc_mru_stage(&t_CPC::mru_snaps, parts[2]);
     return ok_with_context();
@@ -394,9 +389,8 @@ std::string cmd_frames(const Words& parts, const std::string& /*line*/) {
             subcycle::kFbHeight, rgba.data(), gif_w, gif_h, gif_w * 4);
         if (!gif.add_frame(rgba.data(), gif_w * 4)) {
           gif.abort();
-          return "ERR 500 gif-frame-failed frames=" +
-                 std::to_string(recorded) + " of " +
-                 std::to_string(frame_count) + "\n";
+          return "ERR 500 gif-frame-failed frames=" + std::to_string(recorded) +
+                 " of " + std::to_string(frame_count) + "\n";
         }
         ++recorded;
       }
@@ -434,8 +428,8 @@ std::string cmd_frames(const Words& parts, const std::string& /*line*/) {
       if (status == kcpc::Status::kOk) {
         ++saved;
       } else if (status == kcpc::Status::kInternal) {
-        return "ERR 500 write-failed saved=" + std::to_string(saved) +
-               " of " + std::to_string(frame_count) + "\n";
+        return "ERR 500 write-failed saved=" + std::to_string(saved) + " of " +
+               std::to_string(frame_count) + "\n";
       } else {
         char buf[96];
         snprintf(buf, sizeof(buf), "ERR 503 %s frames=%d of %d\n",
@@ -452,10 +446,10 @@ std::string cmd_frames(const Words& parts, const std::string& /*line*/) {
 
 // --- WAV audio recording ---
 std::string cmd_record(const Words& parts, const std::string& /*line*/) {
-  if (parts.size() < 2) return "ERR 400 usage: record (wav|ym|avi) (start|stop|status) [path]\n";
+  if (parts.size() < 2)
+    return "ERR 400 usage: record (wav|ym|avi) (start|stop|status) [path]\n";
   if (parts[1] == "wav") {
-    if (parts.size() < 3)
-      return "ERR 400 missing-action (start|stop|status)\n";
+    if (parts.size() < 3) return "ERR 400 missing-action (start|stop|status)\n";
     if (parts[2] == "start") {
       if (parts.size() < 4) return "ERR 400 missing-path\n";
       if (parts.size() > 4) return kSurplusWords;
@@ -487,8 +481,7 @@ std::string cmd_record(const Words& parts, const std::string& /*line*/) {
     return "ERR 400 bad-wav-cmd (start|stop|status)\n";
   }
   if (parts[1] == "ym") {
-    if (parts.size() < 3)
-      return "ERR 400 missing-action (start|stop|status)\n";
+    if (parts.size() < 3) return "ERR 400 missing-action (start|stop|status)\n";
     if (parts[2] == "start") {
       if (parts.size() < 4) return "ERR 400 missing-path\n";
       if (parts.size() > 4) return kSurplusWords;
@@ -509,8 +502,7 @@ std::string cmd_record(const Words& parts, const std::string& /*line*/) {
     return "ERR 400 bad-ym-cmd (start|stop|status)\n";
   }
   if (parts[1] == "avi") {
-    if (parts.size() < 3)
-      return "ERR 400 missing-action (start|stop|status)\n";
+    if (parts.size() < 3) return "ERR 400 missing-action (start|stop|status)\n";
     if (parts[2] == "start") {
       if (parts.size() < 4) return "ERR 400 missing-path\n";
       if (parts.size() > 5) return kSurplusWords;
@@ -532,8 +524,7 @@ std::string cmd_record(const Words& parts, const std::string& /*line*/) {
                            : 2];
       uint16_t const bits = CPC.snd_bits ? 16 : 8;
       uint16_t const channels = CPC.snd_stereo ? 2 : 1;
-      auto err =
-          g_avi_recorder.start(parts[3], quality, rate, channels, bits);
+      auto err = g_avi_recorder.start(parts[3], quality, rate, channels, bits);
       if (err.empty()) return "OK\n";
       return "ERR " + err + "\n";
     }

@@ -1,8 +1,7 @@
 // The HARDWARE commands of the text IPC server: discs, expansion ROMs, the
 // Silicon Disc, the ASIC, and the serial, plotter and M4 boards.
-// Each handler sits above the registration that names it, at the end of the file.
-#include "ipc_commands.h"
-
+// Each handler sits above the registration that names it, at the end of the
+// file.
 #include <zlib.h>
 
 #include <cctype>
@@ -27,6 +26,7 @@
 #include "flux_save.h"
 #include "hw_views.h"
 #include "ipc_args_testable.h"
+#include "ipc_commands.h"
 #include "kcpc/kcpc_host.h"
 #include "koncepcja.h"
 #include "m4board.h"
@@ -78,8 +78,7 @@ std::string cmd_asic(const Words& parts, const std::string& /*line*/) {
       } catch (const std::exception&) {
         return "ERR 400 bad-args (asic dma <0-2>)\n";
       }
-      if (ch < 0 || ch > 2)
-        return "ERR 400 DMA channel out of range (0-2)\n";
+      if (ch < 0 || ch > 2) return "ERR 400 DMA channel out of range (0-2)\n";
       return asic_reply([ch] { return asic_dump_dma_channel(ch); });
     }
     return asic_reply(asic_dump_dma);
@@ -143,8 +142,8 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
   // Helper: resolve drive letter to unit (0=A, 1=B) or -1.
   auto resolve_unit = [&](const std::string& letter) -> int {
     if (letter.empty()) return -1;
-    char const c = static_cast<char>(
-        std::toupper(static_cast<unsigned char>(letter[0])));
+    char const c =
+        static_cast<char>(std::toupper(static_cast<unsigned char>(letter[0])));
     if (c == 'A') return 0;
     if (c == 'B') return 1;
     return -1;
@@ -195,84 +194,80 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
 
   if (parts[1] == "ls") {
     if (parts.size() < 3) return "ERR 400 usage: disk ls <A|B>\n";
-    return with_synced_drive(
-        parts[2], false, [&](t_drive* drv) -> std::string {
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-          // variable is mutated (out-param/compound-assign/loop/reference)
-          std::string err;
-          auto files = disk_list_files(drv, err);
-          if (!err.empty()) return "ERR " + err + "\n";
-          std::ostringstream resp;
-          resp << "OK\n";
-          for (const auto& f : files) {
-            resp << f.display_name << " " << f.size_bytes;
-            if (f.read_only) resp << " R/O";
-            if (f.system) resp << " SYS";
-            resp << "\n";
-          }
-          return resp.str();
-        });
+    return with_synced_drive(parts[2], false, [&](t_drive* drv) -> std::string {
+      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
+      // variable is mutated (out-param/compound-assign/loop/reference)
+      std::string err;
+      auto files = disk_list_files(drv, err);
+      if (!err.empty()) return "ERR " + err + "\n";
+      std::ostringstream resp;
+      resp << "OK\n";
+      for (const auto& f : files) {
+        resp << f.display_name << " " << f.size_bytes;
+        if (f.read_only) resp << " R/O";
+        if (f.system) resp << " SYS";
+        resp << "\n";
+      }
+      return resp.str();
+    });
   }
   if (parts[1] == "cat") {
-    if (parts.size() < 4)
-      return "ERR 400 usage: disk cat <A|B> <filename>\n";
-    return with_synced_drive(
-        parts[2], false, [&](t_drive* drv) -> std::string {
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-          // variable is mutated (out-param/compound-assign/loop/reference)
-          std::string err;
-          auto raw = disk_read_file(drv, parts[3], err);
-          if (!err.empty()) return "ERR " + err + "\n";
-          // Check for AMSDOS header -- if present, skip it and report
-          // actual length
-          auto hdr_info = disk_parse_amsdos_header(raw);
-          size_t offset = 0;
-          size_t reported_size = raw.size();
-          if (hdr_info.valid && raw.size() >= 128) {
-            offset = 128;
-            reported_size = hdr_info.file_length;
-          }
-          std::ostringstream resp;
-          resp << "OK size=" << reported_size << "\n";
-          resp << std::hex << std::uppercase << std::setfill('0');
-          for (size_t i = offset;
-               i < raw.size() && (i - offset) < reported_size; i++) {
-            if (i > offset) resp << ' ';
-            resp << std::setw(2) << static_cast<unsigned>(raw[i]);
-          }
-          resp << "\n";
-          return resp.str();
-        });
+    if (parts.size() < 4) return "ERR 400 usage: disk cat <A|B> <filename>\n";
+    return with_synced_drive(parts[2], false, [&](t_drive* drv) -> std::string {
+      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
+      // variable is mutated (out-param/compound-assign/loop/reference)
+      std::string err;
+      auto raw = disk_read_file(drv, parts[3], err);
+      if (!err.empty()) return "ERR " + err + "\n";
+      // Check for AMSDOS header -- if present, skip it and report
+      // actual length
+      auto hdr_info = disk_parse_amsdos_header(raw);
+      size_t offset = 0;
+      size_t reported_size = raw.size();
+      if (hdr_info.valid && raw.size() >= 128) {
+        offset = 128;
+        reported_size = hdr_info.file_length;
+      }
+      std::ostringstream resp;
+      resp << "OK size=" << reported_size << "\n";
+      resp << std::hex << std::uppercase << std::setfill('0');
+      for (size_t i = offset; i < raw.size() && (i - offset) < reported_size;
+           i++) {
+        if (i > offset) resp << ' ';
+        resp << std::setw(2) << static_cast<unsigned>(raw[i]);
+      }
+      resp << "\n";
+      return resp.str();
+    });
   }
   if (parts[1] == "get") {
     if (parts.size() < 5)
       return "ERR 400 usage: disk get <A|B> <filename> <local_path>\n";
     if (parts.size() > 5) return kSurplusWords;
-    return with_synced_drive(
-        parts[2], false, [&](t_drive* drv) -> std::string {
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-          // variable is mutated (out-param/compound-assign/loop/reference)
-          std::string err;
-          auto raw = disk_read_file(drv, parts[3], err);
-          if (!err.empty()) return "ERR " + err + "\n";
-          // Strip AMSDOS header if present
-          auto hdr_info = disk_parse_amsdos_header(raw);
-          size_t offset = 0;
-          size_t length = raw.size();
-          if (hdr_info.valid && raw.size() >= 128) {
-            offset = 128;
-            length = hdr_info.file_length;
-          }
-          if (offset + length > raw.size()) length = raw.size() - offset;
-          std::ofstream out(parts[4], std::ios::binary);
-          if (!out) return "ERR failed to open " + parts[4] + "\n";
-          out.write(reinterpret_cast<const char*>(raw.data() + offset),
-                    static_cast<std::streamsize>(length));
-          out.close();
-          // Only the close says whether the last buffer reached the disk.
-          if (!out) return "ERR 500 write-failed " + parts[4] + "\n";
-          return "OK bytes=" + std::to_string(length) + "\n";
-        });
+    return with_synced_drive(parts[2], false, [&](t_drive* drv) -> std::string {
+      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
+      // variable is mutated (out-param/compound-assign/loop/reference)
+      std::string err;
+      auto raw = disk_read_file(drv, parts[3], err);
+      if (!err.empty()) return "ERR " + err + "\n";
+      // Strip AMSDOS header if present
+      auto hdr_info = disk_parse_amsdos_header(raw);
+      size_t offset = 0;
+      size_t length = raw.size();
+      if (hdr_info.valid && raw.size() >= 128) {
+        offset = 128;
+        length = hdr_info.file_length;
+      }
+      if (offset + length > raw.size()) length = raw.size() - offset;
+      std::ofstream out(parts[4], std::ios::binary);
+      if (!out) return "ERR failed to open " + parts[4] + "\n";
+      out.write(reinterpret_cast<const char*>(raw.data() + offset),
+                static_cast<std::streamsize>(length));
+      out.close();
+      // Only the close says whether the last buffer reached the disk.
+      if (!out) return "ERR 500 write-failed " + parts[4] + "\n";
+      return "OK bytes=" + std::to_string(length) + "\n";
+    });
   }
   if (parts[1] == "put") {
     static const char* const kPutUsage =
@@ -291,88 +286,81 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
     // Made before the machine is held: on Windows this throws on a name
     // that is not UTF-8, and a lease left that way keeps it paused.
     std::filesystem::path const local_file(parts[3]);
-    return with_synced_drive(
-        parts[2], true, [&](t_drive* drv) -> std::string {
-          const std::string& local_path = parts[3];
-          std::string cpc_name;
-          if (name_args == 1) {
-            cpc_name = parts[4];
-            // Uppercase it
-            for (auto& c : cpc_name)
-              c = static_cast<char>(
-                  std::toupper(static_cast<unsigned char>(c)));
-          } else {
-            cpc_name = disk_to_cpc_filename(local_path);
-            if (cpc_name.empty())
-              return "ERR cannot derive CPC filename from path\n";
-          }
-          // A directory opens as a stream on POSIX and reads as empty, so
-          // it used to land on the disc as an empty file with an OK.
-          std::error_code ec;
-          if (!std::filesystem::is_regular_file(local_file, ec))
-            return "ERR cannot open " + local_path + "\n";
-          // Read after a size check, not before: the biggest thing that
-          // can fit on a CPC disc is ~200K, so a mistyped path pointing at
-          // a DVD image should be refused, not pulled into memory first.
-          constexpr uintmax_t kMaxPutBytes = 1024u * 1024u;
-          auto const size = std::filesystem::file_size(local_file, ec);
-          if (!ec && size > kMaxPutBytes)
-            return "ERR file too large (" + std::to_string(size) +
-                   " bytes, max " + std::to_string(kMaxPutBytes) + ")\n";
-          std::ifstream in(local_path, std::ios::binary);
-          if (!in) return "ERR cannot open " + local_path + "\n";
-          std::vector<uint8_t> data;
-          if (!read_rest(in, data))
-            return "ERR cannot read " + local_path + "\n";
-          in.close();
-          std::string const err =
-              disk_put_file(drv, cpc_name, local_path, data, mode);
-          if (!err.empty()) return "ERR " + err + "\n";
-          return "OK\n";
-        });
+    return with_synced_drive(parts[2], true, [&](t_drive* drv) -> std::string {
+      const std::string& local_path = parts[3];
+      std::string cpc_name;
+      if (name_args == 1) {
+        cpc_name = parts[4];
+        // Uppercase it
+        for (auto& c : cpc_name)
+          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      } else {
+        cpc_name = disk_to_cpc_filename(local_path);
+        if (cpc_name.empty())
+          return "ERR cannot derive CPC filename from path\n";
+      }
+      // A directory opens as a stream on POSIX and reads as empty, so
+      // it used to land on the disc as an empty file with an OK.
+      std::error_code ec;
+      if (!std::filesystem::is_regular_file(local_file, ec))
+        return "ERR cannot open " + local_path + "\n";
+      // Read after a size check, not before: the biggest thing that
+      // can fit on a CPC disc is ~200K, so a mistyped path pointing at
+      // a DVD image should be refused, not pulled into memory first.
+      constexpr uintmax_t kMaxPutBytes = 1024u * 1024u;
+      auto const size = std::filesystem::file_size(local_file, ec);
+      if (!ec && size > kMaxPutBytes)
+        return "ERR file too large (" + std::to_string(size) + " bytes, max " +
+               std::to_string(kMaxPutBytes) + ")\n";
+      std::ifstream in(local_path, std::ios::binary);
+      if (!in) return "ERR cannot open " + local_path + "\n";
+      std::vector<uint8_t> data;
+      if (!read_rest(in, data)) return "ERR cannot read " + local_path + "\n";
+      in.close();
+      std::string const err =
+          disk_put_file(drv, cpc_name, local_path, data, mode);
+      if (!err.empty()) return "ERR " + err + "\n";
+      return "OK\n";
+    });
   }
   if (parts[1] == "rm") {
-    if (parts.size() < 4)
-      return "ERR 400 usage: disk rm <A|B> <filename>\n";
-    return with_synced_drive(
-        parts[2], true, [&](t_drive* drv) -> std::string {
-          std::string const err = disk_delete_file(drv, parts[3]);
-          if (!err.empty()) return "ERR " + err + "\n";
-          return "OK\n";
-        });
+    if (parts.size() < 4) return "ERR 400 usage: disk rm <A|B> <filename>\n";
+    return with_synced_drive(parts[2], true, [&](t_drive* drv) -> std::string {
+      std::string const err = disk_delete_file(drv, parts[3]);
+      if (!err.empty()) return "ERR " + err + "\n";
+      return "OK\n";
+    });
   }
   if (parts[1] == "info") {
-    if (parts.size() < 4)
-      return "ERR 400 usage: disk info <A|B> <filename>\n";
-    return with_synced_drive(
-        parts[2], false, [&](t_drive* drv) -> std::string {
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-          // variable is mutated (out-param/compound-assign/loop/reference)
-          std::string err;
-          auto raw = disk_read_file(drv, parts[3], err);
-          if (!err.empty()) return "ERR " + err + "\n";
-          auto info = disk_parse_amsdos_header(raw);
-          if (!info.valid) return "ERR no valid AMSDOS header\n";
-          char buf[256];
-          const char* type_str = "unknown";
-          switch (info.type) {
-            case AmsdosFileType::BASIC:
-              type_str = "basic";
-              break;
-            case AmsdosFileType::PROTECTED:
-              type_str = "protected";
-              break;
-            case AmsdosFileType::BINARY:
-              type_str = "binary";
-              break;
-            default:
-              break;
-          }
-          std::snprintf(
-              buf, sizeof(buf), "OK type=%s load=%04X exec=%04X size=%u\n",
-              type_str, info.load_addr, info.exec_addr, info.file_length);
-          return std::string{buf};
-        });
+    if (parts.size() < 4) return "ERR 400 usage: disk info <A|B> <filename>\n";
+    return with_synced_drive(parts[2], false, [&](t_drive* drv) -> std::string {
+      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
+      // variable is mutated (out-param/compound-assign/loop/reference)
+      std::string err;
+      auto raw = disk_read_file(drv, parts[3], err);
+      if (!err.empty()) return "ERR " + err + "\n";
+      auto info = disk_parse_amsdos_header(raw);
+      if (!info.valid) return "ERR no valid AMSDOS header\n";
+      char buf[256];
+      const char* type_str = "unknown";
+      switch (info.type) {
+        case AmsdosFileType::BASIC:
+          type_str = "basic";
+          break;
+        case AmsdosFileType::PROTECTED:
+          type_str = "protected";
+          break;
+        case AmsdosFileType::BINARY:
+          type_str = "binary";
+          break;
+        default:
+          break;
+      }
+      std::snprintf(buf, sizeof(buf),
+                    "OK type=%s load=%04X exec=%04X size=%u\n", type_str,
+                    info.load_addr, info.exec_addr, info.file_length);
+      return std::string{buf};
+    });
   }
   if (parts[1] == "sector") {
     if (parts.size() < 3)
@@ -478,8 +466,8 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
     const char* backing = "empty";
     if (caps.present) backing = caps.can_scp ? "flux" : "sector";
     std::ostringstream resp;
-    resp << "OK present=" << (caps.present ? 1 : 0)
-         << " backing=" << backing << " can_dsk=" << (caps.can_dsk ? 1 : 0)
+    resp << "OK present=" << (caps.present ? 1 : 0) << " backing=" << backing
+         << " can_dsk=" << (caps.can_dsk ? 1 : 0)
          << " can_scp=" << (caps.can_scp ? 1 : 0)
          << " can_hfe=" << (caps.can_hfe ? 1 : 0) << "\n";
     return resp.str();
@@ -560,15 +548,13 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
 std::string cmd_sdisc(const Words& parts, const std::string& /*line*/) {
   if (parts.size() < 2) return unknown_command(parts[0]);
   if (parts[1] == "status") {
-    std::string const status =
-        g_silicon_disc.enabled ? "enabled" : "disabled";
+    std::string const status = g_silicon_disc.enabled ? "enabled" : "disabled";
     std::string const allocated =
         g_silicon_disc.data ? "allocated" : "not-allocated";
     return "OK " + status + " " + allocated + " size=256K banks=4-7\n";
   }
   if (parts[1] == "clear") {
-    if (!g_silicon_disc.enabled)
-      return "ERR 400 silicon-disc-not-enabled\n";
+    if (!g_silicon_disc.enabled) return "ERR 400 silicon-disc-not-enabled\n";
     // The disc the CPC sees, not only the copy the next build loads
     // (beads-mtfy): the board's, changed with the machine held still.
     if (!config_change_machine(IpcConfigHold::Lease, [] {
@@ -610,12 +596,11 @@ std::string cmd_sdisc(const Words& parts, const std::string& /*line*/) {
       silicon_disc_free(image);
       return "ERR 500 load-failed\n";
     }
-    bool const loaded =
-        config_change_machine(IpcConfigHold::Lease, [&image] {
-          subcycle_bridge_silicon_disc_fit(true);  // a disabled disc too
-          subcycle_bridge_silicon_disc_copy_in(image.data);
-          ga_memory_manager();
-        });
+    bool const loaded = config_change_machine(IpcConfigHold::Lease, [&image] {
+      subcycle_bridge_silicon_disc_fit(true);  // a disabled disc too
+      subcycle_bridge_silicon_disc_copy_in(image.data);
+      ga_memory_manager();
+    });
     silicon_disc_free(image);
     if (!loaded) return err_with_context(409, "z80-not-idle");
     return "OK loaded from " + parts[2] + "\n";
@@ -654,8 +639,7 @@ std::string cmd_serial(const Words& parts, const std::string& line) {
     ss << "\n";
     return ss.str();
   }
-  if ((parts[1] == "send" || parts[1] == "send_string") &&
-      parts.size() >= 3) {
+  if ((parts[1] == "send" || parts[1] == "send_string") && parts.size() >= 3) {
     // Queued for the card's RX FIFO; the bridge feeds it as the FIFO
     // has room.
     if (!g_serial_interface.host_wired())
@@ -680,8 +664,7 @@ std::string cmd_serial(const Words& parts, const std::string& line) {
     size_t const queued = g_serial_interface.queue_rx(
         reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
     if (queued < bytes.size())
-      return "ERR 507 rx-queue-full queued=" + std::to_string(queued) +
-             "\n";
+      return "ERR 507 rx-queue-full queued=" + std::to_string(queued) + "\n";
     if (parts[1] == "send") return "OK sent byte " + parts[2] + "\n";
     return "OK sent " + std::to_string(bytes.size()) + " bytes\n";
   }
@@ -692,8 +675,7 @@ std::string cmd_serial(const Words& parts, const std::string& line) {
       ss << "OK enabled=" << (cfg.enabled ? 1 : 0)
          << " backend=" << static_cast<int>(cfg.backend_type)
          << " device=" << cfg.device_path << " tcp_host=" << cfg.tcp_host
-         << " tcp_port=" << cfg.tcp_port << " baud=" << cfg.baud_rate
-         << "\n";
+         << " tcp_port=" << cfg.tcp_port << " baud=" << cfg.baud_rate << "\n";
       return ss.str();
     }
     if (parts.size() >= 5 && parts[2] == "set") {
@@ -706,8 +688,7 @@ std::string cmd_serial(const Words& parts, const std::string& line) {
       }
       if (parts[3] == "backend") {
         auto cfg = g_serial_interface.get_config();
-        cfg.backend_type =
-            static_cast<SerialBackendType>(parse_int(parts[4]));
+        cfg.backend_type = static_cast<SerialBackendType>(parse_int(parts[4]));
         g_serial_interface.set_config(cfg);
         g_serial_interface.apply_config();
         return "OK (reset to apply backend change)\n";
@@ -736,11 +717,9 @@ std::string cmd_plotter(const Words& parts, const std::string& /*line*/) {
     // mutated (out-param/compound-assign/loop/reference)
     std::stringstream ss;
     PlotterViewStatus pv;
-    if (!plotter_view_status(pv))
-      return err_with_context(409, "z80-not-idle");
+    if (!plotter_view_status(pv)) return err_with_context(409, "z80-not-idle");
     ss << "OK pen=" << pv.pen << " pen_down=" << (pv.pen_down ? 1 : 0)
-       << " x=" << pv.x << " y=" << pv.y << " segments=" << pv.segments
-       << "\n";
+       << " x=" << pv.x << " y=" << pv.y << " segments=" << pv.segments << "\n";
     return ss.str();
   }
   if (parts[1] == "export") {
@@ -794,8 +773,7 @@ std::string cmd_rom(const Words& parts, const std::string& /*line*/) {
       slot = parse_int(parts[2]);
     } catch (const std::exception&) {
     }
-    if (slot < 0 || slot >= MAX_ROM_SLOTS)
-      return "ERR 400 slot must be 0-31\n";
+    if (slot < 0 || slot >= MAX_ROM_SLOTS) return "ERR 400 slot must be 0-31\n";
     std::string path;
     for (size_t pi = 3; pi < parts.size(); pi++) {
       if (!path.empty()) path += " ";
@@ -845,8 +823,7 @@ std::string cmd_rom(const Words& parts, const std::string& /*line*/) {
       slot = parse_int(parts[2]);
     } catch (const std::exception&) {
     }
-    if (slot < 0 || slot >= MAX_ROM_SLOTS)
-      return "ERR 400 slot must be 0-31\n";
+    if (slot < 0 || slot >= MAX_ROM_SLOTS) return "ERR 400 slot must be 0-31\n";
     if (slot < 2) return "ERR 400 cannot-unload-system-rom\n";
     // Same lease as `rom load`: free under the pause so a rebuild cannot
     // free the same image concurrently (beads-nzhe).
@@ -862,8 +839,7 @@ std::string cmd_rom(const Words& parts, const std::string& /*line*/) {
       slot = parse_int(parts[2]);
     } catch (const std::exception&) {
     }
-    if (slot < 0 || slot >= MAX_ROM_SLOTS)
-      return "ERR 400 slot must be 0-31\n";
+    if (slot < 0 || slot >= MAX_ROM_SLOTS) return "ERR 400 slot must be 0-31\n";
     // Read the image under a pause lease: `rom load/unload` frees it, and
     // a crc32 over a freed 16K is the same UAF class as beads-nzhe.
     CpcPauseLease lease;
@@ -880,9 +856,8 @@ std::string cmd_rom(const Words& parts, const std::string& /*line*/) {
     std::string const path = CPC.rom_file[slot];
     lease.restore_run_state();
     char buf[64];
-    snprintf(buf, sizeof(buf),
-             "OK slot=%d loaded=true size=16384 crc=%08lX", slot,
-             static_cast<unsigned long>(crc));
+    snprintf(buf, sizeof(buf), "OK slot=%d loaded=true size=16384 crc=%08lX",
+             slot, static_cast<unsigned long>(crc));
     return std::string(buf) + " path=" + path + "\n";
   }
   return "ERR 400 bad-rom-cmd (list|load|unload|info)\n";
@@ -930,8 +905,7 @@ std::string cmd_m4(const Words& parts, const std::string& /*line*/) {
       auto const dir = m4_sd_resolve(g_m4board.current_dir);
       if (!dir) return "ERR 403 path-traversal\n";
       std::string resp = "OK\n";
-      for (const auto& entry :
-           std::filesystem::directory_iterator(dir->host)) {
+      for (const auto& entry : std::filesystem::directory_iterator(dir->host)) {
         std::string const name = m4_host_name(entry.path());
         if (name.empty() || name[0] == '.') continue;
         if (entry.is_directory())

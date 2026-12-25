@@ -1,6 +1,7 @@
 // The TOOLS commands of the text IPC server: DevTools, profiles, settings,
 // search, the assembler, pokes, sessions and the telnet console.
-// Each handler sits above the registration that names it, at the end of the file.
+// Each handler sits above the registration that names it, at the end of the
+// file.
 #include "ipc_commands.h"
 
 #ifndef _MSC_VER
@@ -203,10 +204,10 @@ std::string cmd_poke(const Words& parts, const std::string& line) {
     }
     int n = 0;
     if (!config_change_machine(IpcConfigHold::Lease, [&] {
-          n = g_poke_manager.unapply(
-              game_idx, poke_idx, [](uint16_t a, uint8_t v) {
-                z80_write_mem(static_cast<word>(a), v);
-              });
+          n = g_poke_manager.unapply(game_idx, poke_idx,
+                                     [](uint16_t a, uint8_t v) {
+                                       z80_write_mem(static_cast<word>(a), v);
+                                     });
         }))
       return err_with_context(409, "z80-not-idle");
     if (n < 0) return "ERR unapply failed (not applied or invalid index)\n";
@@ -378,8 +379,8 @@ std::string cmd_config(const Words& parts, const std::string& line) {
     }
     IpcConfigEffect effect = IpcConfigEffect::Now;
     std::string note;
-    switch (ipc_config_set(parts[2], value, effect, note,
-                           IpcConfigHold::Lease)) {
+    switch (
+        ipc_config_set(parts[2], value, effect, note, IpcConfigHold::Lease)) {
       case IpcConfigStatus::Ok:
         break;
       case IpcConfigStatus::NotIdle:
@@ -480,8 +481,7 @@ std::string cmd_search(const Words& parts, const std::string& /*line*/) {
     pattern += parts[pi];
   }
   // Strip surrounding quotes
-  if (pattern.size() >= 2 && pattern.front() == '"' &&
-      pattern.back() == '"') {
+  if (pattern.size() >= 2 && pattern.front() == '"' && pattern.back() == '"') {
     pattern = pattern.substr(1, pattern.size() - 2);
   }
   if (pattern.empty()) return "ERR 400 empty-pattern\n";
