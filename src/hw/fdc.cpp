@@ -676,14 +676,20 @@ void start_track_field(fdc_state* f, const fdc_track* trk, uint8_t idx,
 
 // The next field after the one just transferred.
 void continue_track(fdc_state* f, uint8_t head) {
-  const fdc_track* trk = head_track(f, f->cmd[C_UNIT] & 1, head);
+  const uint8_t unit = f->cmd[C_UNIT] & 1;
+  const fdc_track* trk = head_track(f, unit, head);
   if (trk == nullptr) {  // media vanished mid-command
     finish_with_status(f);
     return;
   }
   const uint8_t idx = next_idam_index(f, trk);
-  f->serve_rev =
-      flux_backed(&f->media) ? rev_at_cell(f, trk->sec[idx].idam_at) : 0;
+  const fdc_media* m = sel_media(f, unit);
+  f->serve_rev = 0;
+  if (serve_from_flux(m, f->track_pos[unit])) {
+    f->serve_rev = rev_at_cell(f, trk->sec[idx].idam_at);
+    if (idx < m->cache_trk[f->serve_rev].sectors)
+      trk = &m->cache_trk[f->serve_rev];
+  }
   start_track_field(f, trk, idx, false);
 }
 
@@ -1633,6 +1639,11 @@ void fdc_load(void* self, const void* buf) {
   if (f->pending > P_FORMAT_DONE) f->pending = P_NONE;
   if (f->motor_st > M_READY) f->motor_st = M_OFF;
   f->raw_ready = false;  // read again from the disc that is in now
+  // Weak sectors start over, so that a replay from here reads the same.
+  for (fdc_media* m : {&f->media, &f->media1})
+    for (auto& cylinder : m->track)
+      for (fdc_track& trk : cylinder)
+        for (fdc_sector& sec : trk.sec) sec.next_copy = 0;
   hw_load::norm_bool(f->motor);
   hw_load::norm_bool(f->access_prev);
   hw_load::norm_bools(f->seek_done);
