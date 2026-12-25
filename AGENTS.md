@@ -414,7 +414,7 @@ nc localhost 6544
 - **Output (AMSDOS)**: Hooks TXT_OUTPUT (&BB5A) — when the Z80 PC hits this firmware vector, register A (the character) is pushed to a lock-free SPSC ring buffer, drained to the TCP client by the server thread.
 - **Output (CP/M)**: Hooks BDOS entry (PC=0x0005) — when C=2 (C_WRITE), register E (the character) is captured. Works automatically alongside the firmware hook.
 - **Input**: Received bytes are buffered and fed to AutoTypeQueue each frame. ANSI escape sequences are mapped to CPC keys (arrows, ESC, DEL, TAB).
-- **Connection model**: Single client at a time (new connection replaces existing). Port probes forward up to +10 if 6544 is taken.
+- **Connection model**: Single client at a time (new connection replaces existing, once its first bytes are not a web request, or after 300 ms of saying nothing). Port probes forward up to +10 if 6544 is taken.
 
 ### ANSI escape mapping
 
@@ -431,7 +431,8 @@ nc localhost 6544
 ### Source files
 
 - `src/telnet_console.h` — TelnetConsole class, ring buffer, input mutex
-- `src/telnet_console.cpp` — TCP server thread, ANSI parsing, Z80 hook callback
+- `src/telnet_console.cpp` — TCP server thread, Z80 hook callback
+- `src/telnet_keys_testable.h` — the mapping above (`test/telnet_keys_test.cpp`)
 - Z80 hooks: `z80_set_txt_output_hook()` (firmware) and `z80_set_bdos_output_hook()` (CP/M) in `src/z80_view.cpp` / `src/z80_view.h`
 - Main loop integration: `g_telnet.start()` / `drain_input()` / `stop()` in `src/kon_cpc_ja.cpp`
 
