@@ -18,6 +18,8 @@ std::string join(const std::vector<std::string>& v, std::string_view delim);
 
 // Strips any leading and trailing occurrences of `c`.
 std::string trim(std::string_view s, char c);
+// `s` without the blanks and line ends around it.
+std::string trim(std::string_view s);
 
 std::string lower(std::string_view s);
 std::string upper(std::string_view s);

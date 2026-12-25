@@ -10,6 +10,7 @@
 
 #include "imgui_ui_testable.h"  // RAM_SIZES / SAMPLE_RATE_COUNT: the one list
 #include "koncepcja.h"
+#include "stringutils.h"
 
 namespace fs = std::filesystem;
 
@@ -271,14 +272,7 @@ std::string ConfigProfileManager::write_profile(const std::string& path,
 }
 
 // --- INI reader ---
-namespace {
-std::string trim(const std::string& s) {
-  size_t const start = s.find_first_not_of(" \t\r\n");
-  if (start == std::string::npos) return "";
-  size_t const end = s.find_last_not_of(" \t\r\n");
-  return s.substr(start, end - start + 1);
-}
-}  // namespace
+using stringutils::trim;
 
 std::string ConfigProfileManager::read_profile(const std::string& path,
                                                ConfigProfile& p) {
