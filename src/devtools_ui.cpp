@@ -880,7 +880,6 @@ void DevToolsUI::render_disassembly() {
     return;
   }
   dbg::IDebugTarget& t = *t_;
-  bool const lacks = t.may_lack_bytes();
   // Editing breakpoints needs control of a remote core; locally always.
   const char* bp_refused = nullptr;
   bool const edit_bps = t.can_edit_breakpoints() && t.can_control(bp_refused);
