@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -4802,7 +4803,9 @@ void koncpc_menu_action(int action) {
 #ifdef KONCPC_SDL
       set_osd_message("Pasting...");
       {
-        auto content = std::string(SDL_GetClipboardText());
+        std::unique_ptr<char, decltype(&SDL_free)> const clipboard(
+            SDL_GetClipboardText(), &SDL_free);
+        std::string const content(clipboard ? clipboard.get() : "");
         LOG_VERBOSE("Pasting '" << content << "'");
         koncpc_queue_virtual_keys(content);
         break;
