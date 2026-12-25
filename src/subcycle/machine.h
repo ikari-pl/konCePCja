@@ -102,6 +102,8 @@ class Machine {
   // the buffer in place (fdc-device.md §10); disk_dirty()/mark_disk_clean()
   // carry the host's persistence decision.
   bool insert_disk(uint8_t* dsk, size_t len, uint8_t unit = 0);
+  // The same, in a buffer FORMAT may make longer. It has to stay where it is.
+  bool insert_disk(std::vector<uint8_t>& dsk, uint8_t unit = 0);
   bool disk_dirty() const;
   void mark_disk_clean();
   bool insert_flux(const uint8_t* scp, size_t len);

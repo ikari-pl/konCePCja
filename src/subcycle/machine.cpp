@@ -162,6 +162,20 @@ bool Machine::insert_disk(uint8_t* dsk, size_t len, uint8_t unit) {
   return fdc_attach_disk(&fdev_, dsk, len, unit) == 0;
 }
 
+namespace {
+uint8_t* grow_disk(void* buffer, size_t len) {
+  auto* dsk = static_cast<std::vector<uint8_t>*>(buffer);
+  dsk->resize(len);
+  return dsk->data();
+}
+}  // namespace
+
+bool Machine::insert_disk(std::vector<uint8_t>& dsk, uint8_t unit) {
+  if (!insert_disk(dsk.data(), dsk.size(), unit)) return false;
+  fdc_media_set_grow(&fdev_, unit, grow_disk, &dsk);
+  return true;
+}
+
 bool Machine::disk_dirty() const { return fdc_media_dirty(&fdev_) != 0; }
 void Machine::mark_disk_clean() { fdc_media_mark_clean(&fdev_); }
 
@@ -178,8 +192,10 @@ bool Machine::insert_flux(const uint8_t* scp, size_t len) {
   if (dsk_len > 0) {
     flux_dsk_.resize(static_cast<size_t>(dsk_len));
     if (fdc_attach_flux_writable(&fdev_, scp, len, flux_dsk_.data(),
-                                 flux_dsk_.size()) == 0)
+                                 flux_dsk_.size()) == 0) {
+      fdc_media_set_grow(&fdev_, 0, grow_disk, &flux_dsk_);
       return true;
+    }
   }
   // Non-standard / un-synthesizable flux: keep the disc playable read-only
   // rather than failing the insert (weak-bit protection still reads).

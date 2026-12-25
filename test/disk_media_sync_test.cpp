@@ -365,6 +365,11 @@ TEST_F(FluxPushGuardTest, SameSizeEditLandsInTheOverlayAndKeepsTheScp) {
   ASSERT_EQ("", disk_write_file(&driveA, "HI.BIN", {'H', 'I'}, true));
   EXPECT_TRUE(subcycle_bridge_push_drive_view(0));
   EXPECT_NE(nullptr, scp()) << "an in-place overlay edit dropped the SCP";
+  int ntracks = 0;
+  const bool* rewritten = fdc_media_track_dirty(subcycle_bridge_fdc(), ntracks);
+  ASSERT_EQ(2, ntracks);
+  EXPECT_TRUE(rewritten[0]) << "the directory's track";
+  EXPECT_FALSE(rewritten[1]) << "a track the edit did not touch";
 }
 
 TEST_F(FluxPushGuardTest, DifferentSizeHostDiscIsRefusedAndKeepsTheScp) {

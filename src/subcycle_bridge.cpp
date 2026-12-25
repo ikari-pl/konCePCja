@@ -643,7 +643,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     const bool ok =
         !b.media.empty() &&
         (flux ? b.machine.insert_flux(b.media.data(), b.media.size())
-              : b.machine.insert_disk(b.media.data(), b.media.size()));
+              : b.machine.insert_disk(b.media));
     if (ok) {
       b.media_path[0] = CPC.driveA.file;
       b.media_entry[0] = entry;
@@ -671,8 +671,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
       b.media_stamp[1] = kept.stamp;
       b.media_keeps_file[1] = !kept.fits_its_file;
     }
-    if (!b.media_b.empty() &&
-        b.machine.insert_disk(b.media_b.data(), b.media_b.size(), 1)) {
+    if (!b.media_b.empty() && b.machine.insert_disk(b.media_b, 1)) {
       b.media_path[1] = CPC.driveB.file;
       b.media_entry[1] = entry_b;
       if (resumed) fdc_media_mark_unsaved_unit(b.machine.fdc(), 1);
@@ -2188,8 +2187,12 @@ bool subcycle_bridge_push_drive_view(uint8_t unit) {
     if (cur != nullptr && cur_len == bytes.size()) {
       // Writable flux: edit the DSK overlay in place so clean-track flux
       // serving stays attached (insert_disk would drop the SCP backing).
-      std::memcpy(const_cast<uint8_t*>(cur), bytes.data(), bytes.size());
-      fdc_media_mark_dirty_unit(b.machine.fdc(), unit);
+      // Only the tracks that differ stop being served from the flux.
+      if (fdc_media_update_image(b.machine.fdc(), unit, bytes.data(),
+                                 bytes.size()) != 0) {
+        LOG_ERROR("subcycle engine: push drive A rejected (bad image)");
+        return false;
+      }
       drive->altered = true;
       return true;
     }
@@ -2201,7 +2204,7 @@ bool subcycle_bridge_push_drive_view(uint8_t unit) {
 
   std::vector<uint8_t>& buf = unit == 0 ? b.media : b.media_b;
   buf = std::move(bytes);
-  if (!b.machine.insert_disk(buf.data(), buf.size(), unit)) {
+  if (!b.machine.insert_disk(buf, unit)) {
     LOG_ERROR("subcycle engine: push drive " << (unit ? 'B' : 'A')
                                              << " rejected (bad image)");
     return false;
@@ -2446,7 +2449,7 @@ void apply_disc_swap(Bridge& b, uint8_t unit, PendingSwap in) {
   b.media_keeps_file[unit] = in.keeps_file;
   const bool flux = in.kind == PendingMedia::kFlux;
   const bool ok = flux ? b.machine.insert_flux(buf.data(), buf.size())
-                       : b.machine.insert_disk(buf.data(), buf.size(), unit);
+                       : b.machine.insert_disk(buf, unit);
   if (ok) {
     if (unsaved) fdc_media_mark_unsaved_unit(b.machine.fdc(), unit);
     LOG_INFO("subcycle engine: drive " << drive << " hot-swapped ("

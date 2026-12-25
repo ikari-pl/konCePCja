@@ -89,6 +89,14 @@ void fdc_poke_mechanics(const Device* dev, uint8_t motor, uint8_t track_a,
 int fdc_attach_disk(const Device* dev, uint8_t* dsk, size_t len,
                     uint8_t unit = 0);
 
+/* Let FORMAT TRACK make a drive's DSK buffer longer, for a track the image does
+ * not have yet or a layout larger than the track it has. `grow` returns the
+ * buffer with room for `len` bytes, its contents kept, or NULL to refuse. An
+ * attach or eject clears it. Without it such a FORMAT ends in Not Writable. */
+typedef uint8_t* (*FdcGrowFn)(void* ctx, size_t len);
+void fdc_media_set_grow(const Device* dev, uint8_t unit, FdcGrowFn grow,
+                        void* ctx);
+
 /* Nonzero when the attached DSK buffer has been mutated since attach (or the
  * last mark_clean). Persistence is the host's decision (docs §10). */
 int fdc_media_dirty(const Device* dev);
@@ -98,6 +106,11 @@ void fdc_media_mark_clean_unit(const Device* dev, uint8_t unit);
 // Host tooling (Disc Tools / IPC) mutated the attached image out-of-band —
 // mark dirty so flush_dirty_media_unit persists it like an FDC WRITE.
 void fdc_media_mark_dirty_unit(const Device* dev, uint8_t unit);
+// Replace a drive's image by an edited one of the same length, in the same
+// buffer. Counts as written: the medium, and on flux the tracks that differ.
+// Returns 0, or -1 with the medium as it was.
+int fdc_media_update_image(const Device* dev, uint8_t unit, const uint8_t* dsk,
+                           size_t len);
 // The attached image already holds writes that are in no file yet: dirty, but
 // no flux track counts as written.
 void fdc_media_mark_unsaved_unit(const Device* dev, uint8_t unit);
@@ -123,13 +136,13 @@ int fdc_attach_flux(const Device* dev, const uint8_t* scp, size_t len);
  * the verbatim source for unwritten tracks, while `dsk` — a standard/extended
  * DSK the caller synthesized from that same SCP (flux_scp_to_dsk) — is the
  * mutable overlay. A clean (unwritten) track keeps serving the rotating flux
- * cache (weak bits intact); the first WRITE DATA / FORMAT to a track promotes
- * it (per-track dirty map) so it serves the overlay from then on — just as a
- * real drive replaces a track's flux fuzz with fresh MFM when it writes. Both
- * buffers are caller-owned and must outlive the attachment. `dsk` is MUTABLE —
- * writes/FORMAT edit it in place (like fdc_attach_disk); `scp` stays const, the
- * pristine source. Returns 0, or -1 if the DSK overlay is malformed (nothing
- * attached). */
+ * cache (weak bits intact); the first byte WRITE DATA / FORMAT puts on a track
+ * promotes it (per-track dirty map) so it serves the overlay from then on —
+ * just as a real drive replaces a track's flux fuzz with fresh MFM when it
+ * writes. Both buffers are caller-owned and must outlive the attachment. `dsk`
+ * is MUTABLE — writes/FORMAT edit it in place (like fdc_attach_disk); `scp`
+ * stays const, the pristine source. Returns 0, or -1 if the DSK overlay is
+ * malformed (nothing attached). */
 int fdc_attach_flux_writable(const Device* dev, const uint8_t* scp,
                              size_t scp_len, uint8_t* dsk, size_t dsk_len);
 
