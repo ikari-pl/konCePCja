@@ -37,8 +37,11 @@ struct M4Board {
   uint8_t response[RESPONSE_SIZE] = {};
   int response_len = 0;
 
-  // File handles (up to 4 concurrent)
-  FILE* open_files[4] = {};
+  // Open files by descriptor: 1 reads and 2 writes, as in AMSDOS; the ten from
+  // FIRST_REAL_FILE are C_OPEN's "real mode". 0 is never given out.
+  static constexpr int FIRST_REAL_FILE = 3;
+  static constexpr int MAX_FILES = 13;
+  FILE* open_files[MAX_FILES] = {};
 
   // ROM slot and auto-load tracking
   int rom_slot = 6;
@@ -57,6 +60,7 @@ struct M4Board {
   };
   std::vector<DirEntry> dir_entries;
   size_t dir_index = 0;
+  bool dir_ready = false;  // dir_entries is a listing, even when it is empty
 
   // ── Container browsing (cd into DSK/CPR files) ──
   // The real M4 firmware lets users |cd,"game.dsk" to browse a DSK image

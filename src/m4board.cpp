@@ -134,6 +134,55 @@ static bool ensure_winsock_init() {
 // ── Path Safety ─────────────────────────────────
 
 namespace {
+std::string upper(std::string s) {
+  for (auto& c : s)
+    c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+  return s;
+}
+
+// "" for a name the host cannot give in our code page (Windows only): that one
+// file has no name on the card.
+std::string host_name(const std::filesystem::path& path) {
+  try {
+    return path.filename().string();
+  } catch (const std::system_error&) {
+    return "";
+  }
+}
+
+// Whether `path` is `root` or below it (compared by component).
+bool is_inside(const std::filesystem::path& path,
+               const std::filesystem::path& root) {
+  auto const rel =
+      path.lexically_normal().lexically_relative(root.lexically_normal());
+  return !rel.empty() && *rel.begin() != "..";
+}
+
+// The card is FAT, where case does not matter, but the host's file system may
+// tell names apart by it: spell every component below `root` as the disc does.
+std::filesystem::path match_case(const std::filesystem::path& path,
+                                 const std::filesystem::path& root) {
+  std::filesystem::path out = root;
+  for (const auto& part :
+       path.lexically_normal().lexically_relative(root.lexically_normal())) {
+    if (part.empty() || part == ".") continue;
+    std::error_code ec;
+    std::filesystem::path found = out / part;
+    if (!std::filesystem::exists(found, ec)) {
+      std::string const wanted = upper(part.string());
+      for (std::filesystem::directory_iterator it(out, ec), end;
+           !ec && it != end; it.increment(ec)) {
+        if (upper(host_name(it->path())) == wanted) {
+          found = it->path();
+          break;
+        }
+      }
+    }
+    out = std::move(found);
+  }
+  return out;
+}
+
 std::string resolve_path(const std::string& rel_path) {
   // Build full path from SD root + current dir + relative path
   std::string const base = g_m4board.sd_root_path;
@@ -150,15 +199,16 @@ std::string resolve_path(const std::string& rel_path) {
 
   // Resolve and verify it's within sd_root_path (component-aware check)
   try {
+    auto const root = std::filesystem::weakly_canonical(base);
     auto canonical = std::filesystem::weakly_canonical(full);
-    auto root_canonical = std::filesystem::weakly_canonical(base);
-    auto rel = canonical.lexically_normal().lexically_relative(
-        root_canonical.lexically_normal());
-    if (rel.empty() || (!rel.empty() && *rel.begin() == "..")) {
-      LOG_ERROR("M4: path traversal blocked: " << full);
-      return "";
+    if (is_inside(canonical, root)) {
+      // Again after the case is settled: the name found can be a link.
+      canonical =
+          std::filesystem::weakly_canonical(match_case(canonical, root));
+      if (is_inside(canonical, root)) return canonical.string();
     }
-    return canonical.string();
+    LOG_ERROR("M4: path traversal blocked: " << full);
+    return "";
   } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
     LOG_ERROR("M4: " << e.what());
     return "";
@@ -173,6 +223,47 @@ std::string extract_string(const std::vector<uint8_t>& buf, size_t offset) {
     s += static_cast<char>(buf[i]);
   }
   return s;
+}
+}  // namespace
+
+namespace {
+// Case-insensitive match of `name` against a pattern with * and ?.
+bool wildcard_match(const std::string& pattern, const std::string& name) {
+  std::string const p = upper(pattern);
+  std::string const n = upper(name);
+  size_t pi = 0;
+  size_t ni = 0;
+  size_t star = std::string::npos;  // last * seen, and where it matched up to
+  size_t star_n = 0;
+  while (ni < n.size()) {
+    if (pi < p.size() && p[pi] == '*') {
+      star = pi++;
+      star_n = ni;
+    } else if (pi < p.size() && (p[pi] == '?' || p[pi] == n[ni])) {
+      pi++;
+      ni++;
+    } else if (star != std::string::npos) {
+      pi = star + 1;
+      ni = ++star_n;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.size() && p[pi] == '*') pi++;
+  return pi == p.size();
+}
+
+// "games/*.dsk" as the folder "games/" and the pattern "*.dsk".
+void split_pattern(const std::string& arg, std::string& folder,
+                   std::string& pattern) {
+  size_t const slash = arg.rfind('/');
+  size_t const leaf = slash == std::string::npos ? 0 : slash + 1;
+  folder = arg.substr(0, leaf);
+  pattern = arg.substr(leaf);
+}
+
+bool has_wildcard(const std::string& s) {
+  return s.find_first_of("*?") != std::string::npos;
 }
 }  // namespace
 
@@ -347,7 +438,7 @@ void cmd_cd() {
         respond_error("Not a directory");
       }
     }
-  } catch (const std::filesystem::filesystem_error& e) {
+  } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
     LOG_ERROR("M4: " << e.what());
     respond_error(e.what());
   }
@@ -355,11 +446,17 @@ void cmd_cd() {
 }  // namespace
 
 // Populate the directory entry cache (called by C_DIRSETARGS or on first
-// C_READDIR)
+// C_READDIR). `arg` is |DIR's: a folder, a pattern, both ("games/*.dsk") or
+// nothing for all of the current directory.
 namespace {
-void dir_populate() {
+void dir_populate(const std::string& arg) {
   g_m4board.dir_entries.clear();
   g_m4board.dir_index = 0;
+  g_m4board.dir_ready = true;
+
+  std::string folder;
+  std::string pattern;
+  split_pattern(arg, folder, pattern);
 
   // Inside a DSK container — list CP/M directory entries
   if (in_container() && g_m4board.container_drive) {
@@ -373,25 +470,33 @@ void dir_populate() {
       return;
     }
     for (const auto& f : files) {
-      g_m4board.dir_entries.push_back({f.display_name, false, f.size_bytes});
+      if (pattern.empty() || wildcard_match(pattern, f.display_name))
+        g_m4board.dir_entries.push_back({f.display_name, false, f.size_bytes});
     }
     return;
   }
 
-  std::string const resolved = resolve_path(g_m4board.current_dir);
+  std::string resolved = resolve_path(folder);
+  std::error_code ec;
+  if (!pattern.empty() && !has_wildcard(pattern)) {
+    std::string const whole = resolve_path(arg);
+    if (!whole.empty() && std::filesystem::is_directory(whole, ec)) {
+      resolved = whole;
+      pattern.clear();
+    }
+  }
   if (resolved.empty()) return;
 
   try {
     for (auto& entry : std::filesystem::directory_iterator(resolved)) {
-      std::string name = entry.path().filename().string();
+      std::string const name = host_name(entry.path());
       if (name.empty() || name[0] == '.') continue;  // skip dotfiles
-      bool const is_dir = entry.is_directory();
+      if (!pattern.empty() && !wildcard_match(pattern, name)) continue;
+      bool const is_dir = entry.is_directory(ec);
       uint32_t fsize = 0;
       if (!is_dir) {
-        try {
-          fsize = static_cast<uint32_t>(entry.file_size());
-        } catch (const std::filesystem::filesystem_error&) {
-        }
+        auto const bytes = entry.file_size(ec);
+        if (!ec) fsize = static_cast<uint32_t>(bytes);
       }
       g_m4board.dir_entries.push_back({name, is_dir, fsize});
     }
@@ -434,12 +539,37 @@ void format_amsdos_83(const std::string& name, bool is_dir, char out[12]) {
 }
 }  // namespace
 
+// The 5 character size of a listing: " 123B", " 100K", "  15M", "   2G" or
+// "<DIR>".
+namespace {
+std::string size_text(const M4Board::DirEntry& entry) {
+  if (entry.is_dir) return "<DIR>";
+  constexpr uint32_t kKilo = 1024;
+  constexpr uint32_t kMega = kKilo * 1024;
+  constexpr uint32_t kGiga = kMega * 1024;
+  uint32_t unit = 1;
+  char letter = 'B';
+  if (entry.size >= kGiga) {
+    unit = kGiga;
+    letter = 'G';
+  } else if (entry.size >= kMega) {
+    unit = kMega;
+    letter = 'M';
+  } else if (entry.size >= kKilo) {
+    unit = kKilo;
+    letter = 'K';
+  }
+  char text[16];
+  snprintf(text, sizeof(text), "%4u%c",
+           (entry.size / unit) + (entry.size % unit != 0 ? 1 : 0), letter);
+  return text;
+}
+}  // namespace
+
 namespace {
 void cmd_readdir() {
   // If no entries cached yet (e.g. C_DIRSETARGS wasn't called), populate now
-  if (g_m4board.dir_entries.empty() && g_m4board.dir_index == 0) {
-    dir_populate();
-  }
+  if (!g_m4board.dir_ready) dir_populate("");
 
   // Check if directory listing is exhausted
   if (g_m4board.dir_index >= g_m4board.dir_entries.size()) {
@@ -461,17 +591,25 @@ void cmd_readdir() {
   g_m4board.response[2] = 0;
 
   if (ls_mode) {
-    // LS format: rom_response[3+] = null-terminated string
-    // Directories prefixed with '>'
+    // LS format: rom_response[3+] = null-terminated string, then for a file a
+    // second one, its size. Directories prefixed with '>'
+    // The extra byte is the longest name to answer with (0 = no limit).
     int pos = 3;
     if (entry.is_dir) {
       g_m4board.response[pos++] = '>';
     }
-    int const max_name = M4Board::RESPONSE_SIZE - pos - 1;
+    int max_name = M4Board::RESPONSE_SIZE - pos - 8;  // room for the size
+    if (g_m4board.cmd_buf[3] != 0)
+      max_name = std::min<int>(max_name, g_m4board.cmd_buf[3]);
     int const len = std::min(static_cast<int>(entry.name.size()), max_name);
     memcpy(g_m4board.response + pos, entry.name.c_str(), len);
     pos += len;
     g_m4board.response[pos++] = 0;
+    if (!entry.is_dir) {
+      std::string const size = size_text(entry);
+      memcpy(g_m4board.response + pos, size.c_str(), size.size() + 1);
+      pos += static_cast<int>(size.size()) + 1;
+    }
     g_m4board.response_len = pos;
   } else {
     // CAT format: rom_response[3+] = AMSDOS 8.3 directory entry (20 bytes)
@@ -487,24 +625,7 @@ void cmd_readdir() {
     memcpy(g_m4board.response + pos, name83, 12);  // FILENAME.EXT
     pos += 12;
 
-    // ASCII size field (5 chars): "1234B", " 100K", "  15M", "   2G", or
-    // "<DIR>"
-    char sizebuf[12];
-    if (entry.is_dir) {
-      memcpy(sizebuf, "<DIR>", 5);
-    } else if (entry.size < 1024) {
-      snprintf(sizebuf, sizeof(sizebuf), "%4uB", entry.size);
-    } else if (entry.size < 1024 * 1024) {
-      snprintf(sizebuf, sizeof(sizebuf), "%4uK", (entry.size + 1023) / 1024);
-    } else if (entry.size < 1024u * 1024 * 1024) {
-      snprintf(sizebuf, sizeof(sizebuf), "%4uM",
-               (entry.size + (1024 * 1024) - 1) / (1024 * 1024));
-    } else {
-      snprintf(
-          sizebuf, sizeof(sizebuf), "%4uG",
-          (entry.size + (1024u * 1024 * 1024) - 1) / (1024u * 1024 * 1024));
-    }
-    memcpy(g_m4board.response + pos, sizebuf, 5);
+    memcpy(g_m4board.response + pos, size_text(entry).c_str(), 5);
     pos += 5;
     g_m4board.response[pos++] = 0;  // null terminator
 
@@ -519,49 +640,30 @@ void cmd_readdir() {
 }
 }  // namespace
 
-// Try to open a file, searching case-insensitively and with CPC extensions.
-// CPC convention: RUN"TEST means search for TEST, TEST.BAS, TEST.BIN, etc.
+// The names to try for `filename`: itself and, without an extension, the ones
+// the CPC convention adds (RUN"TEST finds TEST.BAS or TEST.BIN).
 namespace {
-FILE* try_open_cpc(const std::string& dir_path, const std::string& filename) {
-  // Build list of names to try: exact, with extensions
-  std::vector<std::string> candidates = {filename};
-  // If no extension in the requested name, try common CPC extensions
-  if (filename.find('.') == std::string::npos) {
-    for (const char* ext : {".BAS", ".BIN", ".", ""}) {
-      candidates.push_back(filename + ext);
-    }
+std::vector<std::string> cpc_candidates(const std::string& filename) {
+  std::vector<std::string> names = {filename};
+  size_t const slash = filename.rfind('/');
+  if (filename.find('.', slash == std::string::npos ? 0 : slash) ==
+      std::string::npos) {
+    for (const char* ext : {".BAS", ".BIN", "."})
+      names.push_back(filename + ext);
   }
+  return names;
+}
 
-  // Scan directory for case-insensitive match against each candidate
-  try {
-    for (const auto& entry : std::filesystem::directory_iterator(dir_path)) {
-      std::string const entry_name = entry.path().filename().string();
-      std::string entry_upper = entry_name;
-      for (auto& c : entry_upper)
-        c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-
-      for (const auto& cand : candidates) {
-        std::string cand_upper = cand;
-        for (auto& c : cand_upper)
-          c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-        if (entry_upper == cand_upper) {
-          // one-shot path construction; operator+= would not improve this
-          // initializer.
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
-          std::string const full = dir_path + "/" + entry_name;
-          FILE* fp = fopen(full.c_str(), "r+b");
-          if (!fp) fp = fopen(full.c_str(), "rb");
-          if (fp) {
-            LOG_DEBUG("M4: C_OPEN matched '" << entry_name << "' for '"
-                                             << filename << "'");
-            return fp;
-          }
-        }
-      }
-    }
-  } catch (const std::filesystem::filesystem_error&) {
+// The host path of the existing file `filename` means, or "".
+std::string find_cpc_file(const std::string& filename) {
+  for (const auto& name : cpc_candidates(filename)) {
+    std::string path = resolve_path(name);
+    std::error_code ec;
+    if (!path.empty() && std::filesystem::exists(path, ec) &&
+        !std::filesystem::is_directory(path, ec))
+      return path;
   }
-  return nullptr;
+  return "";
 }
 }  // namespace
 
@@ -596,24 +698,13 @@ FILE* container_open_file(const std::string& filename) {
   auto data = disk_read_file(g_m4board.container_drive, filename, err);
   if (!err.empty()) {
     // Case-insensitive retry with CPC extensions
-    std::vector<std::string> candidates = {filename};
-    if (filename.find('.') == std::string::npos) {
-      for (const char* ext : {".BAS", ".BIN", ".", ""})
-        candidates.push_back(filename + ext);
-    }
     // Get file list and match case-insensitively
     auto files = disk_list_files(g_m4board.container_drive, err);
     if (files.empty()) return nullptr;
     err.clear();  // listing succeeded — clear for disk_read_file below
-    for (const auto& cand : candidates) {
-      std::string cand_upper = cand;
-      for (auto& c : cand_upper)
-        c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+    for (const auto& cand : cpc_candidates(filename)) {
       for (const auto& f : files) {
-        std::string disp_upper = f.display_name;
-        for (auto& c : disp_upper)
-          c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-        if (disp_upper == cand_upper) {
+        if (upper(f.display_name) == upper(cand)) {
           data = disk_read_file(g_m4board.container_drive, f.display_name, err);
           if (err.empty()) goto found;
         }
@@ -634,111 +725,110 @@ found:
 }
 }  // namespace
 
+// C_OPEN's mode byte: FatFs access flags, and the M4's own top bit.
 namespace {
+constexpr uint8_t kFaWrite = 0x02;
+constexpr uint8_t kFaCreateNew = 0x04;
+constexpr uint8_t kFaCreateAlways = 0x08;
+constexpr uint8_t kFaOpenAlways = 0x10;
+constexpr uint8_t kFaOpenAppend = 0x30;
+constexpr uint8_t kFaRealMode = 0x80;
+constexpr uint8_t kFaCreate = kFaCreateNew | kFaCreateAlways | kFaOpenAlways;
+
+// The descriptor for a new file. Without kFaRealMode there are two, as in
+// AMSDOS: 1 to read, 2 to write, and an open takes the place of the last one.
+// Real mode has ten more; -1 when they are all in use.
+int take_handle(uint8_t mode) {
+  if (mode & kFaRealMode) {
+    for (int i = M4Board::FIRST_REAL_FILE; i < M4Board::MAX_FILES; i++)
+      if (!g_m4board.open_files[i]) return i;
+    return -1;
+  }
+  int const handle = (mode & kFaWrite) ? 2 : 1;
+  if (g_m4board.open_files[handle]) {
+    fclose(g_m4board.open_files[handle]);
+    g_m4board.open_files[handle] = nullptr;
+  }
+  return handle;
+}
+
+// Open `name` on the card. nullptr with the FatFs error in `error`.
+FILE* open_card_file(const std::string& name, uint8_t mode, uint8_t& error) {
+  std::string path = resolve_path(name);
+  if (path.empty()) {
+    error = 6;  // FR_INVALID_NAME
+    return nullptr;
+  }
+  std::error_code ec;
+  if ((mode & kFaCreate) == 0) {
+    // Real mode takes the name as it is; the CPC's own LOAD and RUN may leave
+    // the extension out.
+    if ((mode & kFaRealMode) == 0) path = find_cpc_file(name);
+    if (path.empty() || !std::filesystem::exists(path, ec)) {
+      error = 4;  // FR_NO_FILE
+      return nullptr;
+    }
+  }
+  bool const exists = std::filesystem::exists(path, ec);
+  if (exists && std::filesystem::is_directory(path, ec)) {
+    error = (mode & kFaCreate) ? 7 : 4;  // FR_DENIED, FR_NO_FILE
+    return nullptr;
+  }
+  if (exists && (mode & kFaCreateNew)) {
+    error = 8;  // FR_EXIST
+    return nullptr;
+  }
+  if (!exists && !std::filesystem::is_directory(
+                     std::filesystem::path(path).parent_path(), ec)) {
+    error = 5;  // FR_NO_PATH
+    return nullptr;
+  }
+  const char* how = (mode & kFaWrite) ? "r+b" : "rb";
+  if (!exists || (mode & kFaCreateAlways)) how = "w+b";
+  FILE* fp = fopen(path.c_str(), how);
+  if (!fp) {
+    error = 7;  // FR_DENIED
+    return nullptr;
+  }
+  if ((mode & kFaOpenAppend) == kFaOpenAppend) fseek(fp, 0, SEEK_END);
+  return fp;
+}
+
 void cmd_open() {
   // cmd_buf layout: [size, 0x01, 0x43, mode, filename...]
-  // mode = FatFs access flags: FA_READ=0x01, FA_WRITE=0x02,
-  // FA_CREATE_ALWAYS=0x08 Read (RUN/LOAD):  mode = FA_READ (0x01) Write (SAVE):
-  // mode = FA_WRITE|FA_CREATE_ALWAYS (0x0A)
+  // Read (RUN/LOAD): mode = FA_READ (0x01)
+  // Write (SAVE): mode = FA_WRITE|FA_CREATE_ALWAYS (0x0A)
   uint8_t const mode =
       (g_m4board.cmd_buf.size() > 3) ? g_m4board.cmd_buf[3] : 0x01;
-  bool const is_write = (mode & 0x02) != 0;   // FA_WRITE
-  bool const is_create = (mode & 0x08) != 0;  // FA_CREATE_ALWAYS
   std::string raw_name = extract_string(g_m4board.cmd_buf, 4);
   if (raw_name.empty()) {
     raw_name = extract_string(g_m4board.cmd_buf, 3);
   }
+  // The ROM's |SNA sends the three bytes behind BASIC's string too. They start
+  // with a small number, and FatFs ends a name at a control character.
+  raw_name.erase(std::find_if(raw_name.begin(), raw_name.end(),
+                              [](unsigned char c) { return c < ' '; }),
+                 raw_name.end());
   LOG_DEBUG("M4: C_OPEN name='" << raw_name << "' mode=0x" << std::hex
                                 << (int)mode << std::dec);
 
-  // Inside a container — read-only, extract file to temp
-  if (in_container()) {
-    if (is_write) {
-      respond_error_code(7);  // FR_DENIED — containers are read-only
-      return;
-    }
-    int const handle = 1;  // FA_READ → handle 1
-    if (g_m4board.open_files[handle]) {
-      fclose(g_m4board.open_files[handle]);
-      g_m4board.open_files[handle] = nullptr;
-    }
-    g_m4board.open_files[handle] = container_open_file(raw_name);
-    if (!g_m4board.open_files[handle]) {
-      respond_error_code(4);  // FR_NO_FILE
-      return;
-    }
-    g_m4board.last_filename = raw_name;
-    LOG_DEBUG("M4: C_OPEN container → OK, handle=" << handle);
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = static_cast<uint8_t>(handle);
-    g_m4board.response[4] = 0;  // FR_OK
-    g_m4board.response_len = 5;
+  if (in_container() && (mode & (kFaWrite | kFaCreate))) {
+    respond_error_code(7);  // FR_DENIED — containers are read-only
     return;
   }
-
-  std::string const dir = resolve_path(g_m4board.current_dir);
-  if (dir.empty()) {
-    respond_error_code(5);  // FR_NO_PATH
-    return;
-  }
-
-  // The M4 ROM hardcodes fd=1 for CAS input, fd=2 for CAS output.
-  // Use the ROM's convention: write → fd 2, read → fd 1, else first free.
-  int handle = -1;
-  if (is_write) {
-    handle = 2;
-  } else if (mode == 0x01) {  // FA_READ only
-    handle = 1;
-  }
-  if (handle >= 0 && g_m4board.open_files[handle]) {
-    // Close previous file at this slot
-    fclose(g_m4board.open_files[handle]);
-    g_m4board.open_files[handle] = nullptr;
-  }
+  int const handle = take_handle(mode);
   if (handle < 0) {
-    // General file access: find first free handle
-    for (int i = 0; i < 4; i++) {
-      if (!g_m4board.open_files[i]) {
-        handle = i;
-        break;
-      }
-    }
-  }
-  if (handle < 0) {
-    respond_error_code(255);  // no free handles
+    respond_error_code(18);  // FR_TOO_MANY_OPEN_FILES
     return;
   }
-
-  if (is_write && is_create) {
-    // Write+create mode (SAVE): create or truncate in current directory
-    std::string const resolved = resolve_path(raw_name);
-    if (resolved.empty()) {
-      respond_error_code(6);  // FR_INVALID_NAME
-      return;
-    }
-    g_m4board.open_files[handle] = fopen(resolved.c_str(), "w+b");
-    if (!g_m4board.open_files[handle]) {
-      respond_error_code(7);  // FR_DENIED
-      return;
-    }
-  } else {
-    // Read mode (RUN/LOAD): search for existing file
-    std::string const resolved = resolve_path(raw_name);
-    if (!resolved.empty()) {
-      g_m4board.open_files[handle] =
-          fopen(resolved.c_str(), is_write ? "r+b" : "rb");
-    }
-    // Case-insensitive search with CPC extension probing
-    if (!g_m4board.open_files[handle]) {
-      g_m4board.open_files[handle] = try_open_cpc(dir, raw_name);
-    }
-    if (!g_m4board.open_files[handle]) {
-      respond_error_code(4);  // FR_NO_FILE
-      return;
-    }
+  uint8_t error = 4;  // FR_NO_FILE
+  FILE* fp = in_container() ? container_open_file(raw_name)
+                            : open_card_file(raw_name, mode, error);
+  if (!fp) {
+    respond_error_code(error);
+    return;
   }
+  g_m4board.open_files[handle] = fp;
 
   g_m4board.last_filename = raw_name;
   LOG_DEBUG("M4: C_OPEN → OK, handle=" << handle);
@@ -758,7 +848,8 @@ void cmd_close() {
     return;
   }
   int const handle = g_m4board.cmd_buf[3];
-  if (handle >= 0 && handle < 4 && g_m4board.open_files[handle]) {
+  if (handle >= 0 && handle < M4Board::MAX_FILES &&
+      g_m4board.open_files[handle]) {
     fclose(g_m4board.open_files[handle]);
     g_m4board.open_files[handle] = nullptr;
   }
@@ -779,7 +870,8 @@ void cmd_read() {
   int const handle = g_m4board.cmd_buf[3];
   uint16_t count = g_m4board.cmd_buf[4] | (g_m4board.cmd_buf[5] << 8);
 
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
+  if (handle < 0 || handle >= M4Board::MAX_FILES ||
+      !g_m4board.open_files[handle]) {
     respond_error("Bad handle");
     return;
   }
@@ -814,7 +906,8 @@ void cmd_read2() {
   int const handle = g_m4board.cmd_buf[3];
   uint16_t count = g_m4board.cmd_buf[4] | (g_m4board.cmd_buf[5] << 8);
 
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
+  if (handle < 0 || handle >= M4Board::MAX_FILES ||
+      !g_m4board.open_files[handle]) {
     respond_error("Bad handle");
     return;
   }
@@ -867,17 +960,15 @@ void cmd_readsector() {
     }
     t_track& trk = drv->track[track][0];
     // Find sector by ID
-    uint8_t const* data = nullptr;
+    memset(g_m4board.response + 4, 0xE5, 512);
     for (unsigned int s = 0; s < trk.sectors; s++) {
       if (trk.sector[s].CHRN[2] == sector) {
-        data = trk.sector[s].getDataForRead();
+        // The image says how much it holds of the sector; it can be less.
+        memcpy(g_m4board.response + 4, trk.sector[s].getDataForRead(),
+               std::min({512u, trk.sector[s].getSize(),
+                         trk.sector[s].getTotalSize()}));
         break;
       }
-    }
-    if (data) {
-      memcpy(g_m4board.response + 4, data, 512);
-    } else {
-      memset(g_m4board.response + 4, 0xE5, 512);
     }
     g_m4board.response[0] = M4_OK;
     g_m4board.response[1] = 0;
@@ -918,65 +1009,42 @@ void cmd_readsector() {
 }  // namespace
 
 namespace {
+void put_le32(uint8_t* to, uint32_t v) {
+  for (int i = 0; i < 4; i++) to[i] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+void put_le16(uint8_t* to, uint16_t v) {
+  to[0] = static_cast<uint8_t>(v & 0xFF);
+  to[1] = static_cast<uint8_t>(v >> 8);
+}
+
+uint16_t get_le16(size_t at) {  // from the command
+  return static_cast<uint16_t>(g_m4board.cmd_buf[at] |
+                               (g_m4board.cmd_buf[at + 1] << 8));
+}
+
+// Protocol: [size, cmd_lo, cmd_hi, fd]. Response: [3..6] = size in bytes.
 void cmd_fsize() {
-  std::string const path = extract_string(g_m4board.cmd_buf, 3);
-
-  // Inside a container — look up file size from CP/M directory
-  if (in_container() && g_m4board.container_drive) {
-    // clang-tidy FP — variable is mutated
-    // (out-param/compound-assign/loop/reference)
-    // NOLINTNEXTLINE(misc-const-correctness)
-    std::string err;
-    auto files = disk_list_files(g_m4board.container_drive, err);
-    // Case-insensitive search
-    //
-    // clang-tidy FP — variable is mutated
-    // (out-param/compound-assign/loop/reference)
-    // NOLINTNEXTLINE(misc-const-correctness,performance-unnecessary-copy-initialization)
-    std::string upper = path;
-    for (auto& c : upper)
-      c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-    for (const auto& f : files) {
-      std::string fu = f.display_name;
-      for (auto& c : fu)
-        c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-      if (fu == upper) {
-        uint32_t const sz = f.size_bytes;
-        g_m4board.response[0] = M4_OK;
-        g_m4board.response[1] = 0;
-        g_m4board.response[2] = 0;
-        g_m4board.response[3] = sz & 0xFF;
-        g_m4board.response[4] = (sz >> 8) & 0xFF;
-        g_m4board.response[5] = (sz >> 16) & 0xFF;
-        g_m4board.response[6] = (sz >> 24) & 0xFF;
-        g_m4board.response_len = 7;
-        return;
-      }
-    }
-    respond_error("File not found");
+  int const handle = g_m4board.cmd_buf.size() > 3 ? g_m4board.cmd_buf[3] : -1;
+  if (handle < 0 || handle >= M4Board::MAX_FILES ||
+      !g_m4board.open_files[handle]) {
+    respond_error("Bad handle");
     return;
   }
-
-  std::string const resolved = resolve_path(path);
-  if (resolved.empty()) {
-    respond_error("Invalid path");
+  FILE* f = g_m4board.open_files[handle];
+  long const at = ftell(f);
+  long size = -1;
+  if (at >= 0 && fseek(f, 0, SEEK_END) == 0) {
+    size = ftell(f);
+    if (fseek(f, at, SEEK_SET) != 0) size = -1;
+  }
+  if (size < 0) {
+    respond_error("Size failed");
     return;
   }
-
-  try {
-    auto fsize = std::filesystem::file_size(resolved);
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = fsize & 0xFF;
-    g_m4board.response[4] = (fsize >> 8) & 0xFF;
-    g_m4board.response[5] = (fsize >> 16) & 0xFF;
-    g_m4board.response[6] = (fsize >> 24) & 0xFF;
-    g_m4board.response_len = 7;
-  } catch (const std::filesystem::filesystem_error& e) {
-    LOG_ERROR("M4: " << e.what());
-    respond_error(e.what());
-  }
+  respond_ok();
+  put_le32(g_m4board.response + 3, static_cast<uint32_t>(size));
+  g_m4board.response_len = 7;
 }
 }  // namespace
 
@@ -987,19 +1055,45 @@ void cmd_erasefile() {
     return;
   }
   std::string const path = extract_string(g_m4board.cmd_buf, 3);
-  std::string const resolved = resolve_path(path);
+  std::string folder;
+  std::string pattern;
+  split_pattern(path, folder, pattern);
+  bool const many = has_wildcard(pattern);
+  std::string const resolved = resolve_path(many ? folder : path);
   if (resolved.empty()) {
     respond_error("Invalid path");
     return;
   }
 
   try {
-    if (std::filesystem::remove(resolved)) {
+    // Gather first: the folder must not change under its own listing.
+    std::vector<std::filesystem::path> victims;
+    if (many) {
+      for (const auto& entry : std::filesystem::directory_iterator(resolved)) {
+        std::string const name = host_name(entry.path());
+        if (!name.empty() && name[0] != '.' && wildcard_match(pattern, name))
+          victims.push_back(entry.path());
+      }
+    } else {
+      victims.emplace_back(resolved);
+    }
+    // One that cannot go (a folder with files in it) does not save the others.
+    bool removed = false;
+    std::error_code first_error;
+    for (const auto& victim : victims) {
+      std::error_code ec;
+      if (std::filesystem::remove(victim, ec)) removed = true;
+      if (ec && !first_error) first_error = ec;
+    }
+    if (first_error) {
+      LOG_ERROR("M4: erase " << path << ": " << first_error.message());
+      respond_error(first_error.message().c_str());
+    } else if (removed) {
       respond_ok();
     } else {
       respond_error("File not found");
     }
-  } catch (const std::filesystem::filesystem_error& e) {
+  } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
     LOG_ERROR("M4: " << e.what());
     respond_error(e.what());
   }
@@ -1043,10 +1137,9 @@ void cmd_write() {
     return;
   }
   int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
-    LOG_DEBUG("M4: C_WRITE bad handle="
-              << handle << " file="
-              << (g_m4board.open_files[handle & 3] ? "open" : "null"));
+  if (handle < 0 || handle >= M4Board::MAX_FILES ||
+      !g_m4board.open_files[handle]) {
+    LOG_DEBUG("M4: C_WRITE bad handle=" << handle);
     respond_error("Bad handle");
     return;
   }
@@ -1054,6 +1147,8 @@ void cmd_write() {
   size_t const data_len = g_m4board.cmd_buf.size() - 4;
   LOG_DEBUG("M4: C_WRITE fd=" << handle << " data_len=" << data_len
                               << " buf_size=" << g_m4board.cmd_buf.size());
+  // C wants a seek between a read and a write of the same file.
+  fseek(g_m4board.open_files[handle], 0, SEEK_CUR);
   size_t const written = fwrite(g_m4board.cmd_buf.data() + 4, 1, data_len,
                                 g_m4board.open_files[handle]);
   fflush(g_m4board.open_files[handle]);
@@ -1075,7 +1170,8 @@ void cmd_seek() {
     return;
   }
   int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
+  if (handle < 0 || handle >= M4Board::MAX_FILES ||
+      !g_m4board.open_files[handle]) {
     respond_error("Bad handle");
     return;
   }
@@ -1128,7 +1224,14 @@ void cmd_rename() {
       respond_error("File exists");
       return;
     }
-    std::filesystem::rename(resolved_old, resolved_new);
+    // The new name as typed: when it exists it is the same file, and the
+    // rename is there to change its case.
+    std::filesystem::path target(resolved_new);
+    std::filesystem::path const typed =
+        std::filesystem::path(newname).filename();
+    if (upper(target.filename().string()) == upper(typed.string()))
+      target.replace_filename(typed);
+    std::filesystem::rename(resolved_old, target);
     respond_ok();
   } catch (const std::exception& e) {
     respond_error(e.what());
@@ -2439,25 +2542,14 @@ void cmd_copyfile() {
     return;
   }
 
-  // Resolve both paths with traversal protection
-  auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
+  std::string const src_full = resolve_path(src);
+  std::string const dst_full = resolve_path(dst);
+  if (src_full.empty() || dst_full.empty()) {
+    respond_error("Invalid path");
+    return;
+  }
+
   try {
-    auto src_full = std::filesystem::weakly_canonical(
-        root / g_m4board.current_dir.substr(1) / src);
-    auto dst_full = std::filesystem::weakly_canonical(
-        root / g_m4board.current_dir.substr(1) / dst);
-
-    // Traversal check
-    auto src_rel =
-        src_full.lexically_normal().lexically_relative(root.lexically_normal());
-    auto dst_rel =
-        dst_full.lexically_normal().lexically_relative(root.lexically_normal());
-    if ((!src_rel.empty() && *src_rel.begin() == "..") ||
-        (!dst_rel.empty() && *dst_rel.begin() == "..")) {
-      respond_error("Path traversal blocked");
-      return;
-    }
-
     if (!std::filesystem::exists(src_full)) {
       respond_error("Source not found");
       return;
@@ -2588,24 +2680,87 @@ void cmd_romsupdate() {
 // ── Remaining handlers ──────────────────────────
 
 namespace {
+// `t` as FatFs gives it: date in the high word, time in the low one.
+uint32_t fat_time(std::filesystem::file_time_type t) {
+  using Clock = std::filesystem::file_time_type::clock;
+  // C++17 has no conversion between the two clocks: go by the distance to now.
+  auto const when =
+      std::chrono::system_clock::now() +
+      std::chrono::duration_cast<std::chrono::system_clock::duration>(
+          t - Clock::now());
+  time_t const secs = std::chrono::system_clock::to_time_t(when);
+  struct tm const* tm = localtime(&secs);
+  if (!tm || tm->tm_year < 80) return 0;  // FAT starts in 1980
+  uint32_t const date = static_cast<uint32_t>(
+      ((tm->tm_year - 80) << 9) | ((tm->tm_mon + 1) << 5) | tm->tm_mday);
+  uint32_t const time = static_cast<uint32_t>(
+      (tm->tm_hour << 11) | (tm->tm_min << 5) | (tm->tm_sec / 2));
+  return (date << 16) | time;
+}
+
+// Protocol: [size, cmd_lo, cmd_hi, "path"]
+// Response: [3]=0, [4..7]=size, [8..9]=FAT date, [10..11]=FAT time,
+//   [12]=attributes, [13..25]=8.3 name, [26..]=name; or [3]!=0, [4..]=message.
 void cmd_fstat() {
-  // Protocol: [size, cmd_lo, cmd_hi, fd]
-  // Returns file attributes byte at response[3]:
-  //   0x00 = normal file, 0x10 = directory
-  if (g_m4board.cmd_buf.size() < 4) {
-    respond_error();
-    return;
+  std::string const path = extract_string(g_m4board.cmd_buf, 3);
+  M4Board::DirEntry entry{};
+  uint32_t when = 0;
+  uint8_t attributes = 0;
+  std::error_code ec;
+
+  if (in_container()) {
+    std::string err;
+    auto const files = disk_list_files(g_m4board.container_drive, err);
+    auto const it = std::find_if(
+        files.begin(), files.end(),
+        [&](const auto& f) { return upper(f.display_name) == upper(path); });
+    if (it == files.end()) {
+      respond_error("File not found");
+      return;
+    }
+    entry = {it->display_name, false, it->size_bytes};
+    attributes = 0x01;  // read only
+  } else {
+    std::string const resolved = resolve_path(path);
+    if (resolved.empty() || !std::filesystem::exists(resolved, ec)) {
+      respond_error("File not found");
+      return;
+    }
+    entry.name = host_name(std::filesystem::path(resolved));
+    entry.is_dir = std::filesystem::is_directory(resolved, ec);
+    if (entry.is_dir) {
+      attributes = 0x10;
+    } else {
+      attributes = 0x20;  // archive
+      auto const bytes = std::filesystem::file_size(resolved, ec);
+      if (!ec) entry.size = static_cast<uint32_t>(bytes);
+      auto const perms = std::filesystem::status(resolved, ec).permissions();
+      if (!ec && (perms & std::filesystem::perms::owner_write) ==
+                     std::filesystem::perms::none)
+        attributes |= 0x01;
+    }
+    auto const written = std::filesystem::last_write_time(resolved, ec);
+    if (!ec) when = fat_time(written);
   }
-  int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
-    respond_error("Bad handle");
-    return;
-  }
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // attributes: normal file
-  g_m4board.response_len = 4;
+
+  respond_ok();
+  uint8_t* const out = g_m4board.response;
+  put_le32(out + 4, entry.size);
+  put_le16(out + 8, static_cast<uint16_t>(when >> 16));
+  put_le16(out + 10, static_cast<uint16_t>(when & 0xFFFF));
+  out[12] = attributes;
+  char padded[12];
+  format_amsdos_83(entry.name, entry.is_dir, padded);
+  std::string shorter(padded, 12);
+  shorter.erase(std::remove(shorter.begin(), shorter.end(), ' '),
+                shorter.end());
+  if (shorter.back() == '.') shorter.pop_back();
+  memcpy(out + 13, shorter.c_str(), shorter.size() + 1);
+  // The field is 256 bytes in FatFs, the terminator included.
+  size_t const len = std::min<size_t>(entry.name.size(), 255);
+  memcpy(out + 26, entry.name.data(), len);
+  out[26 + len] = 0;
+  g_m4board.response_len = static_cast<int>(26 + len + 1);
 }
 }  // namespace
 
@@ -2678,14 +2833,19 @@ void cmd_eof() {
     return;
   }
   int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
+  if (handle < 0 || handle >= M4Board::MAX_FILES ||
+      !g_m4board.open_files[handle]) {
     respond_error("Bad handle");
     return;
   }
   g_m4board.response[0] = M4_OK;
   g_m4board.response[1] = 0;
   g_m4board.response[2] = 0;
-  g_m4board.response[3] = feof(g_m4board.open_files[handle]) ? 1 : 0;
+  // Not feof(): that waits for a read past the end, and a seek clears it.
+  FILE* f = g_m4board.open_files[handle];
+  int const next = fgetc(f);
+  if (next != EOF) ungetc(next, f);
+  g_m4board.response[3] = next == EOF ? 1 : 0;
   g_m4board.response_len = 4;
 }
 }  // namespace
@@ -2698,7 +2858,8 @@ void cmd_ftell() {
     return;
   }
   int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
+  if (handle < 0 || handle >= M4Board::MAX_FILES ||
+      !g_m4board.open_files[handle]) {
     respond_error("Bad handle");
     return;
   }
@@ -2737,7 +2898,7 @@ namespace {
 void cmd_dirsetargs() {
   // C_DIRSETARGS is sent before C_READDIR to start a new listing.
   // Populate the directory cache now so C_READDIR can iterate one-at-a-time.
-  dir_populate();
+  dir_populate(extract_string(g_m4board.cmd_buf, 3));
   respond_ok();
 }
 }  // namespace
@@ -2788,6 +2949,7 @@ void m4board_reset() {
   memset(g_m4board.config_buf, 0, M4Board::CONFIG_SIZE);
   g_m4board.dir_entries.clear();
   g_m4board.dir_index = 0;
+  g_m4board.dir_ready = false;
   g_m4board.activity_frames = 0;
   g_m4board.last_op = M4Board::LastOp::NONE;
   g_m4board.last_filename.clear();

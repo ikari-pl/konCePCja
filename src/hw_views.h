@@ -69,6 +69,7 @@ class t_sector {
   void setSizes(unsigned int size, unsigned int total_size);
 
   unsigned int getTotalSize() const { return total_size_; }
+  unsigned int getSize() const { return size_; }  // one version of the data
 
  private:
   unsigned int size_;               // one version's size in bytes
