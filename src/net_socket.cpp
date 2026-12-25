@@ -70,6 +70,16 @@ bool wait_for(NativeSocket s, bool for_write, int timeout_ms) {
                        for_write ? &set : nullptr, &failed, &tv);
   return r != 0;
 }
+
+bool wait_for_any(const std::vector<Socket>& sockets, int timeout_ms) {
+  fd_set set;
+  FD_ZERO(&set);
+  for (Socket const s : sockets) FD_SET(native(s), &set);
+  timeval tv{};
+  tv.tv_sec = timeout_ms / 1000;
+  tv.tv_usec = (timeout_ms % 1000) * 1000;
+  return select(0, &set, nullptr, nullptr, &tv) != 0;
+}
 #else
 using NativeSocket = int;
 #ifdef __APPLE__
@@ -120,6 +130,16 @@ bool wait_for(NativeSocket s, bool for_write, int timeout_ms) {
   p.fd = s;
   p.events = for_write ? POLLOUT : POLLIN;
   int const r = ::poll(&p, 1, timeout_ms);
+  if (r < 0) return errno != EINTR;
+  return r > 0;
+}
+
+bool wait_for_any(const std::vector<Socket>& sockets, int timeout_ms) {
+  std::vector<pollfd> polled;
+  polled.reserve(sockets.size());
+  for (Socket const s : sockets) polled.push_back({native(s), POLLIN, 0});
+  int const r =
+      ::poll(polled.data(), static_cast<nfds_t>(polled.size()), timeout_ms);
   if (r < 0) return errno != EINTR;
   return r > 0;
 }
@@ -243,6 +263,15 @@ Socket listen_loopback(int port, int backlog) {
   return listen_ipv4("127.0.0.1", port, backlog).socket;
 }
 
+ListenResult listen_loopback_from(int base_port, int count, int backlog) {
+  for (int p = base_port; p < base_port + count; p++) {
+    if (p <= 0) continue;
+    ListenResult const r = listen_ipv4("127.0.0.1", p, backlog);
+    if (r.status == ListenStatus::kOk) return r;
+  }
+  return listen_ipv4("127.0.0.1", 0, backlog);
+}
+
 Socket accept_client(Socket listener) {
   NativeSocket const s = ::accept(native(listener), nullptr, nullptr);
   if (wrap(s) == kInvalidSocket) return kInvalidSocket;
@@ -290,6 +319,10 @@ Socket connect_loopback(int port, int timeout_ms) {
 
 bool wait_readable(Socket s, int timeout_ms) {
   return wait_for(native(s), false, timeout_ms);
+}
+
+bool wait_any_readable(const std::vector<Socket>& sockets, int timeout_ms) {
+  return wait_for_any(sockets, timeout_ms);
 }
 
 bool wait_writable(Socket s, int timeout_ms) {

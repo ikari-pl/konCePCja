@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct sockaddr;
 
@@ -51,6 +52,11 @@ struct ListenResult {
 // The same on an IPv4 address the user chose. Port 0 lets the system pick.
 ListenResult listen_ipv4(const std::string& address, int port, int backlog);
 
+// The first free port of 127.0.0.1:base_port .. base_port + count - 1. When
+// all of them are taken, one the system picks: a client learns the port from
+// the log or the startup manifest, so any port serves better than none.
+ListenResult listen_loopback_from(int base_port, int count, int backlog);
+
 // Whether `address` is an IPv4 address in dotted form, as listen_ipv4() needs.
 bool is_ipv4(const std::string& address);
 
@@ -78,6 +84,9 @@ Socket connect_loopback(int port, int timeout_ms);
 // True when the socket has something to read or accept, or has been closed or
 // failed (so the next recv_some() reports it); false on timeout.
 bool wait_readable(Socket s, int timeout_ms);
+// The same for several sockets at once: true when any of them is. At most 63
+// sockets, which is what select() takes on Windows.
+bool wait_any_readable(const std::vector<Socket>& sockets, int timeout_ms);
 // True when the socket can take more bytes or has failed; false on timeout.
 bool wait_writable(Socket s, int timeout_ms);
 

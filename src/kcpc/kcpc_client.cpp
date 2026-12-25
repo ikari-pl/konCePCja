@@ -122,6 +122,16 @@ bool Client::connect(int port, const ClientOptions& options, Result& result) {
     result.message = "HELLO reply too short";
   }
   if (!result.ok()) {
+    // Something listens there and never spoke this protocol: most likely
+    // another port of the core, or another program.
+    bool const unanswered =
+        result.outcome == Outcome::kTimeout ||
+        (result.outcome == Outcome::kClosed && result.status == Status::kOk);
+    if (unanswered) {
+      result.message += "; is " + std::to_string(port) +
+                        " a core's binary port? Its startup manifest names it "
+                        "(ports.binary)";
+    }
     close();
     return false;
   }
@@ -154,6 +164,11 @@ void Client::close_locked() {
 Status Client::close_status() const {
   std::scoped_lock const lock(mutex_);
   return close_status_;
+}
+
+std::string Client::close_reason() const {
+  std::scoped_lock const lock(mutex_);
+  return close_reason_;
 }
 
 void Client::set_close_reason(const std::string& why) {

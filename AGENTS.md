@@ -424,7 +424,7 @@ nc localhost 6544
 - **Output (AMSDOS)**: Hooks TXT_OUTPUT (&BB5A) — when the Z80 PC hits this firmware vector, register A (the character) is pushed to a lock-free SPSC ring buffer, drained to the TCP client by the server thread.
 - **Output (CP/M)**: Hooks BDOS entry (PC=0x0005) — when C=2 (C_WRITE), register E (the character) is captured. Works automatically alongside the firmware hook.
 - **Input**: Received bytes are buffered and fed to AutoTypeQueue each frame. ANSI escape sequences are mapped to CPC keys (arrows, ESC, DEL, TAB).
-- **Connection model**: Single client at a time (new connection replaces existing, once its first bytes are not a web request, or after 300 ms of saying nothing). Port probes forward up to +10 if 6544 is taken.
+- **Connection model**: Single client at a time (new connection replaces existing, once its first bytes are not a web request, or after 300 ms of saying nothing). When 6544 is taken it tries up to 6553, then lets the system pick a port.
 
 ### ANSI escape mapping
 
@@ -449,7 +449,7 @@ nc localhost 6544
 ## KCPC Binary Server
 
 A binary server for out-of-process frontends on **port 6545** (probes forward
-to 6554; read `ports.binary` from the startup manifest, never assume it). Up
+to 6554, then lets the system pick; read `ports.binary` from the startup manifest, never assume it). Up
 to 8 loopback clients at once; one holds `CONTROL`. Full wire specification:
 [docs/protocol/kcpc-binary-v1.md](docs/protocol/kcpc-binary-v1.md) and
 [docs/protocol/fb-ring-v1.md](docs/protocol/fb-ring-v1.md).

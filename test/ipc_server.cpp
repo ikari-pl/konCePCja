@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -42,6 +43,7 @@
 #include "imgui_ui_host.h"
 #include "ipc_mru.h"
 #include "iui_host.h"
+#include "kcpc/kcpc_host.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
@@ -615,9 +617,10 @@ TEST_F(IpcServerTest, AsmCommandsWorkWithoutDevTools) {
 //
 // What the server promises a client, pinned for its move onto net_socket:
 // one connection carries any number of lines, ';' chains commands on a line,
-// `disconnect` ends the connection, a client queued behind another is served
-// after it, a reply of any size arrives whole, the port probe moves past a
-// port somebody else holds, and stop() does not wait for an idle client.
+// `disconnect` ends the connection, an idle or busy client does not keep
+// another from being served, a reply of any size arrives whole, the port probe
+// moves past a port somebody else holds, and stop() does not wait for an idle
+// client.
 
 // A client of the server's own port, with deadlines on every wait.
 class IpcTestClient {
@@ -726,16 +729,34 @@ TEST_F(IpcServerTest, ATrailingCommandWithoutNewlineRunsWhenTheClientCloses) {
   EXPECT_TRUE(closed);
 }
 
-TEST_F(IpcServerTest, AClientWaitingBehindAnotherIsServedAfterIt) {
+TEST_F(IpcServerTest, AnIdleClientDoesNotKeepAnotherFromBeingServed) {
   IpcTestClient first(server.port());
   ASSERT_TRUE(first.connected());
-  ASSERT_TRUE(first.send("ping\n"));
-  ASSERT_EQ("OK pong\n", first.read_lines(1, 5000));  // first is being served
+  ASSERT_TRUE(first.send("ping\nversi"));
+  ASSERT_EQ("OK pong\n", first.read_lines(1, 5000));
   IpcTestClient second(server.port());
   ASSERT_TRUE(second.connected());
   ASSERT_TRUE(second.send("ping\n"));
-  ASSERT_TRUE(first.send("disconnect\n"));
   EXPECT_EQ("OK pong\n", second.read_lines(1, 5000));
+  // The first connection is still open, with its half line kept.
+  ASSERT_TRUE(first.send("on\n"));
+  EXPECT_EQ(0u, first.read_lines(1, 5000).rfind("OK koncepcja-", 0));
+}
+
+TEST_F(IpcServerTest, ALongQueueHoldsAnotherClientUpByOneLineOnly) {
+  IpcTestClient busy(server.port());
+  ASSERT_TRUE(busy.connected());
+  std::string many;
+  for (int i = 0; i < 100; i++) many += "wait vbl 1 20\n";
+  ASSERT_TRUE(busy.send(many));
+  IpcTestClient second(server.port());
+  ASSERT_TRUE(second.connected());
+  ASSERT_TRUE(second.send("ping\n"));
+  EXPECT_EQ("OK pong\n", second.read_lines(1, 1500));
+  // The server runs what a client sent even when it has gone: let it finish,
+  // or the waits run into the tests that follow.
+  std::string const rest = busy.read_lines(100, 60000);
+  EXPECT_EQ(100, std::count(rest.begin(), rest.end(), '\n'));
 }
 
 TEST_F(IpcServerTest, AReplyLargerThanTheSocketBuffersArrivesWhole) {
@@ -952,6 +973,27 @@ class IpcServerLifecycle : public testing::Test {
   }
 };
 
+TEST_F(IpcServerLifecycle, WithTheWholeRangeTakenTheSystemPicksThePort) {
+  std::vector<net::Socket> held;
+  for (int p = 6543; p <= 6552; p++) {
+    net::Socket const s = net::listen_loopback(p, 1);
+    if (s != net::kInvalidSocket) held.push_back(s);
+  }
+  KoncepcjaIpcServer server;
+  server.start();
+  int const port = wait_for_port(server);
+  EXPECT_GT(port, 0) << "the server never bound a port";
+  EXPECT_TRUE(port < 6543 || port > 6552) << port;
+  if (port > 0) {
+    IpcTestClient client(port);
+    ASSERT_TRUE(client.connected());
+    ASSERT_TRUE(client.send("ping\n"));
+    EXPECT_EQ("OK pong\n", client.read_lines(1, 5000));
+  }
+  server.stop();
+  for (net::Socket const s : held) net::close_socket(s);
+}
+
 TEST_F(IpcServerLifecycle, TheProbeMovesPastAPortSomebodyElseHolds) {
   // Hold the lowest free port of the server's range (6543..6552), so the
   // server has to probe past it.
@@ -969,8 +1011,8 @@ TEST_F(IpcServerLifecycle, TheProbeMovesPastAPortSomebodyElseHolds) {
   int const port = wait_for_port(server);
   EXPECT_GT(port, 0) << "the server never bound a port";
   EXPECT_NE(held_port, port);
+  // Above the range when other programs hold the rest of it.
   EXPECT_GE(port, 6543);
-  EXPECT_LE(port, 6552);
   if (port > 0) {
     IpcTestClient client(port);
     ASSERT_TRUE(client.connected());
@@ -3824,6 +3866,62 @@ TEST_F(IpcServerTest, TheM4FolderMayBeQuotedOrNot) {
     EXPECT_EQ("/x/My Games/sd", g_m4board.sd_root_path.get()) << typed;
   }
   g_m4board.sd_root_path = before;
+}
+
+TEST_F(IpcServerTest, AssemblingAddsItsLabelsToTheSymbolsNotItsConstants) {
+  SpacedDir const dir;
+  std::ofstream(dir.file("names.asm"))
+      << "Count equ 5\n org &4000\nMainLoop: ld a,Count\n ret\n";
+  EXPECT_OK(send_command("asm load \"" + dir.file("names.asm") + "\""));
+  EXPECT_OK(send_command("asm assemble"));
+  EXPECT_EQ(0u, send_command("sym lookup 0x4000").find("OK MainLoop"));
+  EXPECT_EQ(0u, send_command("sym lookup MAINLOOP").find("OK 4000"));
+  std::string const list = send_command("sym list");
+  EXPECT_EQ(0u, list.find("OK count=1\n")) << list;
+  EXPECT_OK(send_command("sym del MAINLOOP"));
+  EXPECT_EQ(0u, send_command("sym list").find("OK count=0\n"));
+  g_asm_source.set("");
+}
+
+TEST_F(IpcServerTest, AnAsmSearchMayHoldSeveralWildcards) {
+  EXPECT_OK(send_command("mem write 0x4000 3A3412"));  // ld a,($1234)
+  std::string const both = send_command("mem find asm 0x4000 0x4000 ld *(*)");
+  EXPECT_EQ("OK 4000\n", both);
+  EXPECT_EQ("OK 4000\n", send_command("mem find asm 0x4000 0x4000 ld a,*"));
+  EXPECT_EQ("OK\n", send_command("mem find asm 0x4000 0x4000 ld *,hl"));
+}
+
+TEST_F(IpcServerTest, ASymbolFileMustBeAFile) {
+  SpacedDir const dir;
+  std::string const folder = dir.file("folder.sym");
+  std::filesystem::create_directories(folder);
+  EXPECT_TRUE(
+      refused(send_command("sym load \"" + folder + "\""), "400 not-a-file"));
+}
+
+#ifndef _WIN32
+// Opening a pipe waits for the other end, which never comes here.
+TEST_F(IpcServerTest, ANamedPipeIsNeitherReadNorWritten) {
+  SpacedDir const dir;
+  std::string const pipe = dir.file("pipe");
+  ASSERT_EQ(0, mkfifo(pipe.c_str(), 0600));
+  EXPECT_TRUE(
+      refused(send_command("sym load \"" + pipe + "\""), "400 not-a-file"));
+  EXPECT_TRUE(refused(send_command("snapshot save \"" + pipe + "\""),
+                      "500 snapshot-save"));
+  kcpc::Stamp stamp;
+  std::string message;
+  EXPECT_EQ(kcpc::Status::kBadPayload,
+            kcpc_host_snapshot_save(pipe, stamp, message));
+  EXPECT_EQ("the path is not a file", message);
+}
+#endif
+
+TEST_F(IpcServerTest, AGifDelayOutsideTheFormatIsRefused) {
+  for (std::string const delay : {"0", "-1", "65536"}) {
+    std::string const reply = send_command("frames dump x.gif 1 " + delay);
+    EXPECT_TRUE(refused(reply, "400 delay")) << delay << ": " << reply;
+  }
 }
 
 TEST_F(IpcServerTest, ALongNameDoesNotCutAReplyShort) {

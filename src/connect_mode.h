@@ -12,14 +12,14 @@
 // frontend's own text IPC (decision D-F) and its main loop.
 //
 // What is off in --connect: every menu, key and IPC command that acts on a
-// machine (machine control is beads-3sp.5), the DevTools windows other than
-// the core four (3sp.7 to .9), the mouse and the light gun, audio (decision
-// D4) and the Settings dialog. What is on: the picture, the run state,
-// pause/run and taking control, fullscreen, screenshots, quitting, input
+// machine, the DevTools windows whose data the wire does not carry
+// (koncpc_debug_window_on_the_wire()), the mouse and the light gun, audio
+// (decision D4) and the Settings dialog. What is on: the picture, the run
+// state, pause/run and taking control, fullscreen, screenshots, quitting, input
 // (beads-3sp.4): the window's keys, the joysticks, paste and the virtual
 // keyboard go to the core through the input sink (input_sink.h,
-// remote_input.h), and DevTools with Registers, Disassembly, Memory Hex,
-// Stack and stepping over the wire (beads-3sp.6, debug_target_remote.h).
+// remote_input.h), and DevTools with stepping and the windows the wire
+// carries (beads-3sp.6, debug_target_remote.h).
 
 #include <cstdint>
 #include <optional>
@@ -40,8 +40,9 @@ void koncpc_connect_set_port(int port);
 // offers the host's own actions, pause/run and input.
 bool koncpc_action_available(int action);
 
-// The DevTools windows whose data the wire carries, which a --connect
-// frontend draws: Registers, Disassembly, Memory Hex, Stack.
+// Whether the DevTools window `key` shows data the wire carries, so that a
+// --connect frontend draws it: `on_the_wire` in kDevToolsWindows
+// (devtools_windows.h).
 bool koncpc_debug_window_on_the_wire(const char* key);
 // Whether the Window menu entry `key` (a DevTools window key, or one of the
 // "$" specials) is offered: every one locally, those above in --connect.

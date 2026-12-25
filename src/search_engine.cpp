@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "stringutils.h"
+
 namespace search_detail {
 
 std::vector<PatternElement> compile_hex_pattern(const std::string& pattern) {
@@ -259,15 +261,6 @@ std::vector<SearchResult> search_memory(const uint8_t* mem, size_t mem_size,
   return results;
 }
 
-namespace {
-std::string lower(std::string text) {
-  for (auto& c : text)
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return text;
-}
-
-// Whether all of `text` fits `pattern`: '?' is any one character, '*' any run
-// of them.
 bool glob_match(const std::string& pattern, const std::string& text) {
   size_t p = 0;
   size_t t = 0;
@@ -291,16 +284,15 @@ bool glob_match(const std::string& pattern, const std::string& text) {
   while (p < pattern.size() && pattern[p] == '*') p++;
   return p == pattern.size();
 }
-}  // namespace
 
 std::vector<SearchResult> search_instructions(
     const std::function<InstructionText(uint16_t addr)>& instruction_at,
     const std::string& pattern, size_t max_results) {
   std::vector<SearchResult> results;
-  std::string const wanted = lower(pattern);
+  std::string const wanted = stringutils::lower(pattern);
   for (uint32_t addr = 0; addr <= 0xFFFF && results.size() < max_results;) {
     InstructionText line = instruction_at(static_cast<uint16_t>(addr));
-    if (glob_match(wanted, lower(line.text)))
+    if (glob_match(wanted, stringutils::lower(line.text)))
       results.push_back(
           {static_cast<uint16_t>(addr), {}, std::move(line.text)});
     addr += static_cast<uint32_t>(std::max(line.size, 1));

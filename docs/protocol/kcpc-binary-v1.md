@@ -20,7 +20,7 @@ A *frontend* is a separate process that shows and drives the emulated CPC: a
 remote copy of the ImGui GUI (`--connect`, phase 5), a test script, a tool.
 The text IPC cannot serve one, for three reasons:
 
-- it talks to one client at a time;
+- it runs one command at a time, so a client that waits holds up the others;
 - it never sends anything unasked, so a client has to poll (`wait bp`) to
   learn that a breakpoint fired;
 - every byte of memory travels as two ASCII hex digits.
@@ -79,7 +79,8 @@ stepping, symbols, and input.
 
 - TCP, bound to the loopback address `127.0.0.1` only.
 - Default port **6545**. If it is taken the server tries the next one, up to
-  6554, exactly like the text IPC does from 6543. The text IPC and the telnet
+  6554, exactly like the text IPC does from 6543; with all of them taken it
+  lets the system pick a port. The text IPC and the telnet
   console probe through the same numbers, so on a machine with a stale
   instance 6545 may belong to another server. **Never assume the port.**
 - The startup manifest gains a line under `ports:` and `manifest_version`
@@ -1511,7 +1512,9 @@ is never `BUSY`.
   releases exactly those, so a dropped connection never leaves a key held
   down. It does not release keys another source holds: a client that only
   debugs must not let go of a key the user is holding by disconnecting. Text
-  already queued by `TEXT` is typed to its end.
+  already queued by `TEXT` is typed to its end. A key it leaves down (`~+SHIFT~`
+  with no `~-SHIFT~`) is then released too, also when the queued text is
+  cleared before it is typed.
 - **`TEXT` (`0x0402`)** — controller. Request: `str text`, then an
   optional `u8 flags` (0 when left out). Queued on the
   `AutoTypeQueue`, with the same `~KEY~` tokens as the text IPC's
@@ -1688,7 +1691,8 @@ moved name, as an entry `SYM_DEL` could never reach.)
   `u64 generation`, `u32 loaded` (the symbols the file held). Its symbols are
   added to the table as one change; breakpoints and entry points in the file
   are ignored, as `sym load` ignores them. `NOT_FOUND` when the file cannot
-  be opened; `BAD_PAYLOAD` for an empty path or one that still has a `..` in
+  be opened; `BAD_PAYLOAD` for a path that is no regular file, a file above
+  16 MB, an empty path or one that still has a `..` in
   it once it is normalised, the rule of [Media](#media).
 
 `generation` grows with every change of the table and is the value
@@ -1836,7 +1840,8 @@ of [Media](#media).
   `snapshot_save_machine()` on the live machine, under a pause lease; the run
   state is put back. It needs the controller role because it writes a file
   on the core's machine, not because it changes the CPC. `NOT_FOUND` when
-  the directory does not exist, `BAD_PAYLOAD` when the path is a directory,
+  the directory does not exist, `BAD_PAYLOAD` when the path is there and is
+  no regular file,
   `INTERNAL` when the file could not be written (the message says so).
 - **`SNAPSHOT_LOAD` (`0x0901`)** — controller. Request: `u8 flags` (bit 0:
   stay paused afterwards), 3 reserved bytes, `str path`. Reply: `stamp`.

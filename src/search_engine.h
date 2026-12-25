@@ -20,6 +20,10 @@ std::vector<SearchResult> search_memory(const uint8_t* mem, size_t mem_size,
                                         SearchMode mode,
                                         size_t max_results = 256);
 
+// Whether all of `text` fits `pattern`: '?' is any one character, '*' any run
+// of them. Case counts.
+bool glob_match(const std::string& pattern, const std::string& text);
+
 struct InstructionText {
   std::string text;
   int size = 1;  // in bytes

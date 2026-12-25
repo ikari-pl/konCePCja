@@ -4783,10 +4783,7 @@ void DevToolsUI::render_assembler() {
       snprintf(buf, sizeof(buf), "OK: %d bytes at $%04X-$%04X", r.bytes_written,
                r.start_addr, r.end_addr);
       asm_status_ = buf;
-      std::vector<std::pair<word, std::string>> exported;
-      exported.reserve(r.symbols.size());
-      for (auto& [name, addr] : r.symbols) exported.emplace_back(addr, name);
-      g_symfile.addSymbols(exported);
+      g_symfile.addSymbols(r.labels);
     } else {
       char buf[64];
       snprintf(buf, sizeof(buf), "%d error(s)",

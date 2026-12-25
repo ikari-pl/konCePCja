@@ -149,6 +149,7 @@ kcpc::Status kcpc_host_bp_clear(std::uint32_t client, std::uint32_t request,
 // client presses itself.
 kcpc::Status kcpc_host_key(std::uint8_t row, std::uint8_t bit, bool down);
 kcpc::Status kcpc_host_keys_release();
+void kcpc_host_text_release();
 // kBadPayload, with the parser's words in `message`, for text the queue does
 // not parse (an unknown ~KEY~ token), kBusy when it has no room; nothing was
 // queued or dropped then. `replace` drops what was queued before. `pending` is
