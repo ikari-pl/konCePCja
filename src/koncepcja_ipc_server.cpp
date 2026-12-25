@@ -2098,13 +2098,15 @@ void init_command_registry() {
 
   register_command(
       "poke", "TOOLS",
-      "poke load <path> | poke list | poke apply <game> <poke|all> | poke "
-      "unapply <game> <poke> | poke write <addr> <val>",
+      "poke load <path> | poke list | poke apply <game> <poke|all> [value] | "
+      "poke unapply <game> <poke> | poke write <addr> <val>",
       "Game cheats (.pok files)",
       "Load, apply and manage game cheats in .pok format.\n"
       "  load:    Load a .pok cheat file.\n"
       "  list:    List games and pokes with application status.\n"
-      "  apply:   Apply a single poke or all pokes for a game.\n"
+      "  apply:   Apply a single poke or all pokes for a game. A poke that\n"
+      "           `poke list` marks [value-required] needs a value (0-255),\n"
+      "           and `all` skips it.\n"
       "  unapply: Revert a previously applied poke.\n"
       "  write:   Direct single-byte write to memory.");
 
@@ -3348,7 +3350,7 @@ std::string handle_command(const std::string& line) {
           } else {
             auto line = disassemble_one(pos, code, entry_points);
             code.lines.insert(line);
-            std::string instr = line.instruction_;
+            std::string instr = disassembled_source(line);
             // Replace hex refs with symbol names if requested
             if (with_symbols && !line.ref_address_string_.empty()) {
               std::string const sym = g_symfile.lookupAddr(line.ref_address_);
@@ -5753,6 +5755,7 @@ std::string handle_command(const std::string& line) {
             resp << " [" << poke.values.size() << " value";
             if (poke.values.size() != 1) resp << "s";
             resp << "]";
+            if (poke.needs_input()) resp << " [value-required]";
             if (poke.applied) resp << " [applied]";
             resp << "\n";
           }
@@ -5770,6 +5773,7 @@ std::string handle_command(const std::string& line) {
         }
         if (parts.size() >= 4 && parts[3] == "all") {
           int total_vals = 0;
+          int needing_value = 0;
           int n = 0;
           // Under a lease alone, like every write (beads-nlho).
           if (!config_change_machine(IpcConfigHold::Lease, [&] {
@@ -5779,14 +5783,19 @@ std::string handle_command(const std::string& line) {
                       z80_write_mem(static_cast<word>(a), v);
                     },
                     [](uint16_t a) -> uint8_t {
-                      return z80_read_mem(static_cast<word>(a));
+                      return z80_read_mem_via_write_bank(static_cast<word>(a));
                     },
-                    &total_vals);
+                    &total_vals, &needing_value);
               }))
             return err_with_context(409, "z80-not-idle");
           if (n < 0) return "ERR invalid game index\n";
-          return "OK applied " + std::to_string(n) + " pokes (" +
-                 std::to_string(total_vals) + " values total)\n";
+          std::string reply = "OK applied " + std::to_string(n) + " pokes (" +
+                              std::to_string(total_vals) + " values total)";
+          if (needing_value > 0) {
+            reply += ", " + std::to_string(needing_value) +
+                     " skipped (value-required)";
+          }
+          return reply + "\n";
         }
         if (parts.size() >= 4) {
           size_t poke_idx;
@@ -5797,6 +5806,22 @@ std::string handle_command(const std::string& line) {
           } catch (const std::out_of_range&) {
             return "ERR 400 poke index out of range\n";
           }
+          std::optional<uint8_t> user_value;
+          if (parts.size() >= 5) {
+            unsigned int value = 256;
+            try {
+              value = parse_number(parts[4]);
+            } catch (const std::exception&) {
+              // Reported below, as a value out of range is.
+            }
+            if (value > 255) return "ERR 400 value must be 0-255\n";
+            const auto& games = g_poke_manager.games();
+            if (game_idx < games.size() &&
+                poke_idx < games[game_idx].pokes.size() &&
+                !games[game_idx].pokes[poke_idx].needs_input())
+              return "ERR 400 this poke takes no value\n";
+            user_value = static_cast<uint8_t>(value);
+          }
           int n = 0;
           if (!config_change_machine(IpcConfigHold::Lease, [&] {
                 n = g_poke_manager.apply(
@@ -5805,14 +5830,18 @@ std::string handle_command(const std::string& line) {
                       z80_write_mem(static_cast<word>(a), v);
                     },
                     [](uint16_t a) -> uint8_t {
-                      return z80_read_mem(static_cast<word>(a));
-                    });
+                      return z80_read_mem_via_write_bank(static_cast<word>(a));
+                    },
+                    user_value);
               }))
             return err_with_context(409, "z80-not-idle");
+          if (n == PokeManager::kNeedsValue)
+            return "ERR 400 value-required (poke apply <game> <poke> "
+                   "<value>)\n";
           if (n < 0) return "ERR invalid index\n";
           return "OK applied " + std::to_string(n) + " values\n";
         }
-        return "ERR 400 bad-args (poke apply <game> <poke|all>)\n";
+        return "ERR 400 bad-args (poke apply <game> <poke|all> [value])\n";
       }
       if (parts[1] == "unapply" && parts.size() >= 4) {
         size_t game_idx, poke_idx;
@@ -6922,8 +6951,13 @@ std::string handle_command(const std::string& line) {
         if (r.machine_busy) return err_with_context(409, "z80-not-idle");
         if (r.success) {
           char buf[128];
-          snprintf(buf, sizeof(buf), "OK bytes=%d start=%04X end=%04X\n",
-                   r.bytes_written, r.start_addr, r.end_addr);
+          int const len =
+              snprintf(buf, sizeof(buf), "OK bytes=%d start=%04X end=%04X",
+                       r.bytes_written, r.start_addr, r.end_addr);
+          if (!r.warnings.empty()) {
+            snprintf(buf + len, sizeof(buf) - len, " warnings=%zu",
+                     r.warnings.size());
+          }
           // Export symbols
           std::vector<std::pair<word, std::string>> exported;
           exported.reserve(r.symbols.size());
@@ -6931,7 +6965,7 @@ std::string handle_command(const std::string& line) {
             exported.emplace_back(addr, name);
           }
           g_symfile.addSymbols(exported);
-          return {buf};
+          return std::string(buf) + "\n";
         }
         char buf[64];
         snprintf(buf, sizeof(buf), "ERR asm %d errors\n",
@@ -6946,6 +6980,9 @@ std::string handle_command(const std::string& line) {
           resp += " line=" + std::to_string(e.line) + " " + e.message + "\n";
         }
         if (r.errors.empty()) resp += " no-errors";
+        for (auto& w : r.warnings) {
+          resp += "\n line=" + std::to_string(w.line) + " " + w.message;
+        }
         return resp + "\n";
       }
       if (parts[1] == "symbols") {

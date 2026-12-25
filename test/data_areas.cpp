@@ -187,4 +187,24 @@ TEST_F(DataAreaManagerTest, FindReturnsNullptrWhenEmpty) {
   EXPECT_FALSE(mgr_.find(0x1234).has_value());
 }
 
+TEST_F(DataAreaManagerTest, FormatAtWordsKeepsTheOddLastByte) {
+  mgr_.mark(0x4000, 0x4004, DataType::WORDS);
+  uint8_t mem[] = {1, 2, 3, 4, 5};
+  int consumed = 0;
+  EXPECT_EQ(mgr_.format_at(0x4000, mem, sizeof(mem), &consumed),
+            "dw $0201,$0403");
+  EXPECT_EQ(consumed, 4);
+  EXPECT_EQ(mgr_.format_at(0x4004, mem + 4, 1, &consumed), "db $05");
+  EXPECT_EQ(consumed, 1);
+  // The range asked for ends in the middle of a word.
+  EXPECT_EQ(mgr_.format_at(0x4000, mem, 1, &consumed), "db $01");
+  EXPECT_EQ(consumed, 1);
+}
+
+TEST_F(DataAreaManagerTest, FormatAtTextWritesAQuoteAsANumber) {
+  mgr_.mark(0x0000, 0x0002, DataType::TEXT);
+  uint8_t mem[] = {'"', 'A', '"'};
+  EXPECT_EQ(mgr_.format_at(0x0000, mem, sizeof(mem)), "db $22,\"A\",$22");
+}
+
 }  // namespace

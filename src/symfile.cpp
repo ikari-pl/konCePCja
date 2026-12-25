@@ -2,6 +2,7 @@
 
 #include "symfile.h"
 
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <iomanip>
@@ -40,6 +41,10 @@ Symfile::Symfile(const std::string& filename) {
   }
   std::string line;
   while (std::getline(infile, line)) {
+    // A file written on Windows ends its lines in CR LF, and some tools
+    // separate the fields with tabs.
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::replace(line.begin(), line.end(), '\t', ' ');
     // Strip any ';' comment, then tokenize.
     auto fields = stringutils::split(
         stringutils::trim(line.substr(0, line.find(';')), ' '), ' ',

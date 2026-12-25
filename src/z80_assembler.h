@@ -18,10 +18,13 @@ struct AsmError {
 struct AsmResult {
   bool success;
   std::vector<AsmError> errors;
+  // Lines that assemble but are probably not what was meant; each message
+  // starts with "warning:". They do not stop the program from being written.
+  std::vector<AsmError> warnings;
   std::map<std::string, word> symbols;
-  word start_addr;  // lowest address written
-  word end_addr;    // highest address written + 1
-  int bytes_written;
+  word start_addr;    // lowest address written
+  word end_addr;      // highest address written + 1
+  int bytes_written;  // 0 when there were errors: then nothing is written
   bool machine_busy = false;  // the commit could not have the machine
 };
 
@@ -34,7 +37,8 @@ using AsmCommit =
 
 class Z80Assembler {
  public:
-  // Assemble source text and write it to CPC memory through `commit`
+  // Assemble source text and write it to CPC memory through `commit`, unless
+  // there was an error
   AsmResult assemble(const std::string& source, const AsmCommit& commit);
 
   // Assemble but don't write to memory (dry run)
@@ -51,22 +55,40 @@ class Z80Assembler {
 
  private:
   struct Line {
-    int number;  // 1-based source line number
+    int number = 0;  // 1-based source line number
     std::string label;
-    std::string mnemonic;  // uppercased
-    std::string operands;  // raw operand string (whitespace-trimmed)
+    std::string mnemonic;     // uppercased
+    std::string operands;     // raw operand string (whitespace-trimmed)
+    bool bare_label = false;  // the label is all there is, without a ':'
+    // Set by pass 1
+    int size = 0;       // bytes; pass 2 has to emit exactly these
+    bool bad = false;   // pass 1 reported this line
+    std::string error;  // why an instruction has no size
   };
 
   std::vector<Line> parse(const std::string& source);
 
+  AsmResult build(const std::string& source,
+                  std::vector<std::pair<word, byte>>& writes);
+
+  // Measure every line and find the value of every symbol. False when they
+  // never settle; the lines with an error of their own are marked bad.
   bool pass1(std::vector<Line>& lines, std::map<std::string, word>& symbols,
              std::vector<AsmError>& errors);
 
-  bool pass2(const std::vector<Line>& lines,
-             const std::map<std::string, word>& symbols,
-             std::vector<AsmError>& errors,
-             std::vector<std::pair<word, byte>>* writes, word& start_addr,
-             word& end_addr, int& bytes_written);
+  // One round of pass 1; returns how many lines could not be resolved.
+  size_t place_lines(std::vector<Line>& lines,
+                     std::map<std::string, word>& symbols,
+                     std::vector<AsmError>& errors);
+
+  // Encode the lines. Takes its own copy of the symbols: DEFL changes them
+  // from line to line.
+  void pass2(const std::vector<Line>& lines,
+             std::map<std::string, word> symbols, AsmResult& result,
+             std::vector<std::pair<word, byte>>& writes);
+
+  static void find_stray_labels(const std::vector<Line>& lines,
+                                std::vector<AsmError>& warnings);
 
   // Instruction size calculation (pass 1) — returns byte count, 0 on error
   int instruction_size(const std::string& mnemonic, const std::string& operands,
@@ -79,7 +101,7 @@ class Z80Assembler {
                           word current_addr, std::vector<byte>& output,
                           std::string& error);
 
-  // Directive helpers
+  // Directive helpers; the size is -1 on error
   int directive_size(const Line& line,
                      const std::map<std::string, word>& symbols,
                      word current_addr, std::string& error);

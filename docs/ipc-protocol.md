@@ -1021,9 +1021,10 @@ Game cheat system supporting .pok format files.
 
 | Command | Description |
 |---------|-------------|
-| `poke load <path>` | Load pokes from .pok file. Returns `OK loaded N games` |
-| `poke list` | List loaded games with their pokes and application status |
-| `poke apply <game_idx> <poke_idx\|all>` | Apply one poke or all pokes for a game |
+| `poke load <path>` | Load pokes from .pok file. Returns `OK loaded N games`. A value line holds `bank address value original`, or the same without `bank`; the bank is ignored. Two layouts are read. One cheat per `N<title>` line: its value lines start with `M`, the last with `Z`, and a bare `Y` ends the file; each cheat is then a game of its own, with one poke of the same name. Or `N<game>`, then `M<title>` per cheat: its value lines start with `Z`, the last with `Y`. A line that does not parse, or an address or value out of range, fails the whole file |
+| `poke list` | List loaded games with their pokes and application status. `[value-required]` marks a poke that lets you choose the value (256 in the file) |
+| `poke apply <game_idx> <poke_idx> [value]` | Apply one poke. A `[value-required]` poke needs `value` (0-255), else `ERR 400 value-required` and nothing is written |
+| `poke apply <game_idx> all` | Apply all pokes for a game, except those that need a value: the reply counts them (`…, 1 skipped (value-required)`) |
 | `poke unapply <game_idx> <poke_idx>` | Restore original values for a poke |
 | `poke write <hex_addr> <value>` | Direct single-byte poke (0-255) |
 
@@ -1031,6 +1032,7 @@ Game cheat system supporting .pok format files.
 echo "poke load cheats.pok" | nc -w 1 localhost 6543
 echo "poke list" | nc -w 1 localhost 6543
 echo "poke apply 0 all" | nc -w 1 localhost 6543
+echo "poke apply 0 3 99" | nc -w 1 localhost 6543   # e.g. 99 lives
 ```
 
 ## Configuration Profiles
@@ -1207,7 +1209,7 @@ Export memory as Z80 assembly source.
 
 | Command | Description |
 |---------|-------------|
-| `disasm export <start> <end> [path] [--symbols]` | Export range as `.asm` source. Uses data areas for correct formatting. With `--symbols`, includes symbol labels. If path given, writes to file; otherwise returns in response. |
+| `disasm export <start> <end> [path] [--symbols]` | Export range as `.asm` source that assembles back to the same bytes. Uses data areas for correct formatting. With `--symbols`, includes symbol labels. If path given, writes to file; otherwise returns in response. |
 
 ```bash
 echo "disasm export 0x4000 0x5FFF /tmp/game.asm --symbols" | nc -w 1 localhost 6543
@@ -1240,7 +1242,7 @@ Full-memory search with glob-style wildcards. Searches the entire 64K address sp
 
 | Command | Description |
 |---------|-------------|
-| `search hex <pattern> [--view=read\|ram]` | Search for hex bytes. `??` = wildcard. Max 256 results. |
+| `search hex <pattern> [--view=read\|ram]` | Search for hex bytes. `??` = any one byte, `*` = 0 to 256 bytes. Max 256 results. |
 | `search text <pattern> [--view=read\|ram]` | Search for ASCII text. Case-sensitive. |
 | `search asm <pattern>` | Search for Z80 mnemonics with `?` (single char) and `*` (any sequence) glob wildcards. Always CPU view. |
 

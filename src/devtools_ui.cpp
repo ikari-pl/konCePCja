@@ -3461,7 +3461,7 @@ void DevToolsUI::render_disasm_export() {
         } else {
           auto line = disassemble_one(pos, code, entry_points);
           code.lines.insert(line);
-          std::string instr = line.instruction_;
+          std::string instr = disassembled_source(line);
           if (dex_symbols_ && !line.ref_address_string_.empty()) {
             std::string const sym = t_->symbol_at(line.ref_address_);
             if (!sym.empty()) {
@@ -3587,7 +3587,7 @@ void DevToolsUI::render_disasm_export() {
         } else {
           auto line = disassemble_one(pos, preview_code, preview_eps);
           preview_code.lines.insert(line);
-          ImGui::Text("%04X  %s", pos, line.instruction_.c_str());
+          ImGui::Text("%04X  %s", pos, disassembled_source(line).c_str());
           unsigned int const next =
               static_cast<unsigned int>(pos) + line.Size();
           if (next > 0xFFFF || next > e_addr + 1u) break;
@@ -4836,6 +4836,7 @@ void DevToolsUI::render_assembler() {
           return change_machine_alone(write);
         });
     asm_errors_ = r.errors;
+    asm_errors_.insert(asm_errors_.end(), r.warnings.begin(), r.warnings.end());
     // Adjust line numbers if we prepended org
     if (src.size() > orig_len && !asm_errors_.empty()) {
       for (auto& e : asm_errors_)
@@ -4863,6 +4864,7 @@ void DevToolsUI::render_assembler() {
     std::string const src = get_source();
     AsmResult const r = g_assembler.check(src);
     asm_errors_ = r.errors;
+    asm_errors_.insert(asm_errors_.end(), r.warnings.begin(), r.warnings.end());
     if (src.size() > orig_len && !asm_errors_.empty()) {
       for (auto& e : asm_errors_)
         if (e.line > 0) --e.line;
@@ -5071,7 +5073,7 @@ void DevToolsUI::render_asm_reference() {
         ImGui::BulletText("ORG addr     - Set assembly origin address");
         ImGui::BulletText(
             "EQU / DEFL   - Define constant / reassignable symbol");
-        ImGui::BulletText("DEFB / DB    - Define byte(s): DB 1,2,3,'A'");
+        ImGui::BulletText("DEFB / DB    - Define byte(s): DB 1,'A',\"text\"");
         ImGui::BulletText("DEFW / DW    - Define word(s): DW &C000");
         ImGui::BulletText("DEFS / DS    - Reserve N bytes: DS 10 or DS 10,&FF");
         ImGui::BulletText("END          - End of source (optional)");

@@ -17,6 +17,7 @@
 
 #include "z80_disassembly.h"
 
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <iomanip>
@@ -297,6 +298,51 @@ DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
       start,
       decode_with(start, [read, context](word a) { return read(context, a); }),
       result, called_points);
+}
+
+std::string disassembled_source(const DisassembledLine& line) {
+  int const size = line.Size();
+  byte bytes[kMaxInstrLen] = {};
+  for (int i = 0; i < size && i < kMaxInstrLen; ++i)
+    bytes[i] = static_cast<byte>(line.opcode_ >> (8 * (size - 1 - i)));
+  const RawInstr r = decode_with(
+      0, [&bytes](word a) { return a < kMaxInstrLen ? bytes[a] : byte{0}; });
+  if (r.op == nullptr) return line.instruction_;
+
+  std::string text(r.op->mnemonic);
+  std::string pattern = text;
+  for (auto& c : pattern)
+    c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+  auto const& same_text = z80_asm_lookup(pattern);
+  if (same_text.empty() || same_text[0] != r.op) {
+    // Several opcodes share this text and the assembler picks another one.
+    std::string db = "db ";
+    for (int i = 0; i < size; ++i) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), i == 0 ? "$%02x" : ",$%02x", bytes[i]);
+      db += buf;
+    }
+    return db + "  ; " + line.instruction_;
+  }
+
+  if (r.op->is_relative) {
+    text.replace(text.find('*'), 1, line.ref_address_string_);
+    return text;
+  }
+  size_t const at = text.find("+*");
+  if (at == std::string::npos) return line.instruction_;
+  int const displacement = static_cast<int8_t>(r.bytes[r.operand_offset]);
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "%c$%02x", displacement < 0 ? '-' : '+',
+                displacement < 0 ? -displacement : displacement);
+  text.replace(at, 2, buf);
+  // `ld (ix+d),n` has an immediate behind the displacement.
+  size_t const imm = text.find('*');
+  if (imm != std::string::npos) {
+    std::snprintf(buf, sizeof(buf), "$%02x", r.bytes[r.operand_offset + 1]);
+    text.replace(imm, 1, buf);
+  }
+  return text;
 }
 
 // `pos` is a dword so we can detect running off the top of memory.
