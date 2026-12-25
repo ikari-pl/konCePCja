@@ -1255,6 +1255,17 @@ void Machine::fs_advance_chars(uint64_t target) {
   fs_chars_ = target;
 }
 
+// Bring fs_vpages_ up to date for the chars before `target`, generated or not:
+// the rest of the line at a time, so that a run of writes asks once a line.
+void Machine::fs_look_ahead(uint64_t target) {
+  uint32_t left = crtc_line_pages(&cdev_, &fs_vpages_);
+  if (fs_chars_ + left < target) {  // the next line may start anywhere
+    fs_advance_chars(target);
+    left = crtc_line_pages(&cdev_, &fs_vpages_);
+  }
+  fs_ahead_ = fs_chars_ + left;
+}
+
 // The combined INT line the CPU samples (wired-OR: GA + the Plus ASIC).
 bool Machine::fs_irq() const {
   if (ga_irq_asserted(&gdev_) != 0) return true;
@@ -1309,6 +1320,7 @@ void Machine::fs_fdc_to(uint64_t rel_master) {
 void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   fs_irq_tmax_ = 0;  // a write can move the INT geometry (CRTC R0/R2/R7) or
                      // the line itself (GA RMR bit4 rearm) — re-poll next
+  fs_ahead_ = 0;     // or the rest of the CRTC's line
   const uint64_t j = rel_t1 / 4;
   // A write whose T1 opens the microsecond meets char j's sync edges in the
   // same master cycle. The Gate Array handles the edges first, so its write
@@ -1590,7 +1602,8 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
   // F8 write filter: catch-up is only OWED when the write can change a byte
   // some PENDING cell (fetch time before this write) would read — i.e. it
   // physically lands in the base-64K window on a 16K page the chain has
-  // fetched this frame (fs_vpages_, stamped per view at generation). Cells
+  // fetched this frame (fs_vpages_, stamped per view at generation), or that
+  // the chars due before the write but not generated yet will fetch. Cells
   // advanced after the write legitimately see the new byte, in batch exactly
   // as per-cycle. Plus register-page writes (sprites/palette/config) always
   // catch up: their raster effects are the snapshot surface itself.
@@ -1599,10 +1612,14 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
                              : 0;
   if (page_claim == 0) {
     const int32_t off = mem_fast_write_off(&m->mdev_, addr);
-    if (off >= 0 && ((m->fs_vpages_ >> (off >> 14)) & 1U) != 0) {
+    if (off >= 0) {
       const uint64_t j = (now - m->fs_t0_) / 4;
-      m->fs_advance_chars(j + 1);
-      m->fs_render_below(j);
+      const auto page = static_cast<uint8_t>(1u << (off >> 14));
+      if ((m->fs_vpages_ & page) == 0 && j > m->fs_ahead_) m->fs_look_ahead(j);
+      if ((m->fs_vpages_ & page) != 0) {
+        m->fs_advance_chars(j + 1);
+        m->fs_render_below(j);
+      }
     }
     mem_fast_write(&m->mdev_, addr, val);
     return;
@@ -1677,6 +1694,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   wk_fdc_skip_ = 0;
   fs_pend_head_ = fs_pend_tail_ = 0;
   fs_vpages_ = 0;
+  fs_ahead_ = 0;
   fs_vram_ = mem_video_ram(&mdev_);
   fs_target_ = target;
   video_peek(&vdev_, &vr);

@@ -750,6 +750,7 @@ class Machine {
   size_t fs_pend_head_ = 0;
   size_t fs_pend_tail_ = 0;
   uint8_t fs_vpages_ = 0;  // 16K pages the chain fetched this frame (bit/page)
+  uint64_t fs_ahead_ = 0;  // fs_vpages_ has the pages of all chars before this
   const uint8_t* fs_vram_ = nullptr;
   // IRQ horizon (F8): boundaries at rel T-state <= fs_irq_tmax_ may reuse
   // fs_irq_cache_ instead of advancing the chain and re-polling — the CRTC
@@ -763,6 +764,7 @@ class Machine {
     return tstate == 0 ? 0 : ((tstate - 1) / 4) + 1;
   }
   void fs_advance_chars(uint64_t target);
+  void fs_look_ahead(uint64_t target);
   void fs_render_below(uint64_t target);
   void fs_audio_steps(uint64_t steps);
   bool fs_irq() const;

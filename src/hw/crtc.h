@@ -118,6 +118,11 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out);
  * the geometry) — recompute after every applied I/O event. */
 uint32_t crtc_irq_horizon_chars(const Device* dev);
 
+/* The characters still to come on this scanline before its last one, without
+ * advancing. Adds the 16K pages of the base 64K they fetch from to *pages (a
+ * bit for each). Any CRTC register write invalidates the answer. */
+uint32_t crtc_line_pages(const Device* dev, uint8_t* pages);
+
 /* Apply one I/O access as an event — the identical &BC/&BD/&BE/&BF decode
  * crtc_tick snoops from the bus. The caller must have caught the CRTC up to
  * the access time first (catch-up-then-apply). The write form returns a

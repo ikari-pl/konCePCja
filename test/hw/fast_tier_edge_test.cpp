@@ -232,6 +232,26 @@ TEST(FastTierEdge, ACrtcStatusReadGivesTheSameByteOnEveryTier) {
   }
 }
 
+// The display moves between two 16K pages, and the program keeps writing to the
+// first byte of one: a byte that comes after the beam waits for the next frame,
+// also when nothing of that page has been shown in this one yet.
+TEST(FastTierEdge, AWriteBehindTheBeamWaitsOnAPageJustMovedTo) {
+  Rom rom;
+  rom.put(kBody, {0x21, 0x00, 0xC0,        // LD HL,&C000
+                  0x01, 0x0C, 0xBC,        // LD BC,&BC0C
+                  0xED, 0x49,              // OUT (C),C (R12)
+                  0x1E, 0x30,              // LD E,&30
+                  0x7B, 0xEE, 0x20, 0x5F,  // flip: LD A,E : XOR &20 : LD E,A
+                  0x06, 0xBD, 0xED, 0x79,  // LD B,&BD : OUT (C),A
+                  0x16, 0x0B,              // LD D,11
+                  0x06, 0x00,              // LD B,0
+                  0x34, 0x10, 0xFD,        // INC (HL) : DJNZ
+                  0x15, 0x20, 0xFA,        // DEC D : JR NZ
+                  0x18, 0xEC});            // JR flip
+  expect_same_pictures(rom, 200);
+  expect_same_pictures(rom, 200, /*plus=*/true);
+}
+
 // Fast hands the rest of the frame to the per-cycle board when the tape starts
 // to run or the Multiface pages in. The char on the beam is painted once.
 TEST(FastTierEdge, AMotorSwitchedOnMidPictureShiftsNothing) {
