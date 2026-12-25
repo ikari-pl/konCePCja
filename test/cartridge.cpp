@@ -63,6 +63,16 @@ TEST_F(Cartridge, RefusedCartridgeLeavesTheLoadedOneInPlace) {
   ASSERT_EQ('t', pbCartridgeImage[0]);
 }
 
+// A debugger window may be reading through the board's pointer to the image
+// while another cartridge is loaded: it is freed only by the load after that.
+TEST_F(Cartridge, TheOutgoingCartridgeStaysReadableUntilTheNextLoad) {
+  ASSERT_EQ(0, cpr_load("test/cartridge/dummy.cpr"));
+  const byte* const first = pbCartridgeImage.get();
+  ASSERT_EQ(0, cpr_load("test/cartridge/dummy.cpr"));
+  EXPECT_NE(first, pbCartridgeImage.get());
+  EXPECT_EQ('t', first[0]);
+}
+
 TEST_F(Cartridge, CprLoadOnDummyCPRFile) {
   int rc = cpr_load("test/cartridge/dummy.cpr");
 
