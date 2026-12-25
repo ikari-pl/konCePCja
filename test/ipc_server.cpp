@@ -1758,7 +1758,7 @@ TEST_F(IpcServerTest, GfxShowsAndPaintsTheRamTheCpuHasBankedIn) {
   std::filesystem::remove(bmp);
   ASSERT_EQ(54u + 16u, file.size());
   uint32_t palette[16];
-  gfx_get_palette_rgba(palette, 16);
+  gfx_get_palette_rgba(gfx_read_plus_palette(), palette, 16);
   CPC.scr_intensity = saved_intensity;
   auto const pixel = [&file](int x) { return file.substr(54 + (x * 4), 3); };
   auto const ink = [&palette](int pen) {

@@ -1,8 +1,10 @@
 #include "gfx_finder.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "hw/asic.h"
@@ -194,26 +196,54 @@ extern t_GateArray GateArray;
 extern double colours_rgb[32][3];
 extern t_CPC CPC;
 
-bool gfx_is_plus() {
-  const subcycle::Machine* const m = subcycle_bridge_machine();
-  return m != nullptr && asic_vid_active(m->asic()) != 0;
-}
-
-bool gfx_plus_colour(int index, uint16_t& rgb) {
-  const subcycle::Machine* const m = subcycle_bridge_machine();
-  if (m == nullptr || !gfx_is_plus() ||
-      asic_vid_palette_set(m->asic(), index) == 0)
-    return false;
-  rgb = asic_vid_palette(m->asic(), index);
+bool GfxPlusPalette::colour(int index, uint16_t& out) const {
+  if (!plus || index < 0 || index >= kEntries || !set[index]) return false;
+  out = rgb[index];
   return true;
 }
 
-void gfx_get_palette_rgba(uint32_t* palette_out, int num_colors) {
+GfxPlusPalette gfx_read_plus_palette() {
+  GfxPlusPalette palette;
+  const subcycle::Machine* const m = subcycle_bridge_machine();
+  if (m == nullptr || asic_vid_active(m->asic()) == 0) return palette;
+  palette.plus = true;
+  for (int i = 0; i < GfxPlusPalette::kEntries; i++) {
+    palette.set[i] = asic_vid_palette_set(m->asic(), i) != 0;
+    palette.rgb[i] = asic_vid_palette(m->asic(), i);
+  }
+  return palette;
+}
+
+// What the frame runner hands to the windows, as plotter_view.cpp does.
+namespace {
+std::atomic<bool> g_palette_wanted{false};
+std::mutex g_palette_mutex;
+GfxPlusPalette g_palette;
+}  // namespace
+
+void gfx_palette_service_frame() {
+  if (!g_palette_wanted.exchange(false, std::memory_order_acq_rel)) return;
+  GfxPlusPalette const now = gfx_read_plus_palette();
+  std::scoped_lock const lock(g_palette_mutex);
+  g_palette = now;
+}
+
+GfxPlusPalette gfx_plus_palette_view() {
+  g_palette_wanted.store(true, std::memory_order_release);
+  // No frame is coming on a stopped machine, and none is in the way.
+  if (cpc_announced_stopped())
+    cpc_read_while_stopped([] { gfx_palette_service_frame(); });
+  std::scoped_lock const lock(g_palette_mutex);
+  return g_palette;
+}
+
+void gfx_get_palette_rgba(const GfxPlusPalette& colours, uint32_t* palette_out,
+                          int num_colors) {
   num_colors = std::min(num_colors, 16);
   double const intensity = CPC.scr_intensity / 10.0;
   for (int i = 0; i < num_colors; i++) {
     uint16_t plus = 0;
-    if (gfx_plus_colour(i, plus)) {
+    if (colours.colour(i, plus)) {
       auto const level = [&](int nibble) {
         return static_cast<uint32_t>(
             std::min(255.0, ((plus >> nibble) & 0x0F) * 17 * intensity));

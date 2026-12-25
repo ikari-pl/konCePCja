@@ -1656,22 +1656,49 @@ TEST(GfxPalette, IsTheAsicsOnAPlus) {
   TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
   ASSERT_TRUE(rom.started());
   uint16_t rgb = 0;
-  EXPECT_FALSE(gfx_is_plus());
-  EXPECT_FALSE(gfx_plus_colour(3, rgb));
+  EXPECT_FALSE(gfx_read_plus_palette().plus);
+  EXPECT_FALSE(gfx_read_plus_palette().colour(3, rgb));
   subcycle::Machine* const m = subcycle_bridge_machine();
   m->set_asic(true);
-  ASSERT_TRUE(gfx_is_plus());
   asic_fast_io_write(m->asic(), 0x7FFF, 0x03, 0);         // pen 3
   asic_fast_io_write(m->asic(), 0x7FFF, 0x40 | 0x0C, 0);  // bright red
-  ASSERT_TRUE(gfx_plus_colour(3, rgb));
+  GfxPlusPalette const colours = gfx_read_plus_palette();
+  ASSERT_TRUE(colours.plus);
+  ASSERT_TRUE(colours.colour(3, rgb));
   EXPECT_EQ(0xF00, rgb);
+  EXPECT_FALSE(colours.colour(GfxPlusPalette::kEntries, rgb));
   unsigned int const saved_intensity = CPC.scr_intensity;
   CPC.scr_intensity = 10;
   uint32_t palette[16];
-  gfx_get_palette_rgba(palette, 16);
+  gfx_get_palette_rgba(colours, palette, 16);
   CPC.scr_intensity = saved_intensity;
   EXPECT_EQ(0u, (palette[3] >> 8) & 0xFFFF);
   EXPECT_EQ(255u, palette[3] & 0xFF);
+}
+
+// A window that draws every frame must not read a running machine: the frame
+// runner brings the copy.
+TEST(GfxPalette, ARunningMachineBringsTheColoursBetweenFrames) {
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  cpc_pause();
+  Device const* const asic_dev = subcycle_bridge_machine()->asic();
+  subcycle_bridge_machine()->set_asic(true);
+  auto const set_pen_3 = [asic_dev](uint8_t ink) {
+    asic_fast_io_write(asic_dev, 0x7FFF, 0x03, 0);
+    asic_fast_io_write(asic_dev, 0x7FFF, 0x40 | ink, 0);
+  };
+  uint16_t rgb = 0;
+  set_pen_3(0x0C);  // bright red
+  EXPECT_TRUE(gfx_plus_palette_view().colour(3, rgb));
+  EXPECT_EQ(0xF00, rgb) << "a stopped machine shows its colours at once";
+  cpc_resume();
+  set_pen_3(0x14);  // black
+  EXPECT_TRUE(gfx_plus_palette_view().colour(3, rgb));
+  EXPECT_EQ(0xF00, rgb);
+  gfx_palette_service_frame();
+  EXPECT_TRUE(gfx_plus_palette_view().colour(3, rgb));
+  EXPECT_EQ(0x000, rgb);
 }
 
 TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {

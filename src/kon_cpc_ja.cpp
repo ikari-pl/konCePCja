@@ -54,6 +54,7 @@
 #include "drive_sounds.h"
 #include "emu_frame.h"
 #include "fifo_mutex.h"
+#include "gfx_finder.h"
 #include "host_clock.h"
 #include "host_present.h"
 #include "host_state.h"  // g_host_tape / g_host_status / frame metrics
@@ -5758,6 +5759,8 @@ void frame_epilogue() {
   if (g_ym_recorder.is_recording()) {
     g_ym_recorder.capture_frame(PSG.RegisterAY.Index,
                                 subcycle_bridge_take_env_shape_written());
+  // And the Plus colours, for the windows that show them.
+  gfx_palette_service_frame();
   }
 
   // AVI video: the machine's own frame, which stays still until the next

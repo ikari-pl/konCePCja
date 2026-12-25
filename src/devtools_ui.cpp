@@ -2644,13 +2644,14 @@ void DevToolsUI::render_asic() {
   if (ImGui::CollapsingHeader("Palette")) {
     float const sz = 20.0f;
     // A Plus has colours of its own, for the pens, the border and the sprites.
-    bool const plus = gfx_is_plus();
+    GfxPlusPalette const colours = gfx_plus_palette_view();
+    bool const plus = colours.plus;
     int const entries = plus ? 32 : 17;
     for (int i = 0; i < entries; i++) {
       uint16_t rgb = 0;
       ImVec4 col(0, 0, 0, 1.0f);
       char value[24] = "not set";
-      if (gfx_plus_colour(i, rgb)) {
+      if (colours.colour(i, rgb)) {
         col = ImVec4(static_cast<float>((rgb >> 8) & 0x0F) / 15.0f,
                      static_cast<float>((rgb >> 4) & 0x0F) / 15.0f,
                      static_cast<float>(rgb & 0x0F) / 15.0f, 1.0f);
@@ -3802,7 +3803,7 @@ void DevToolsUI::render_gfx_finder() {
 
   // Get current palette
   uint32_t palette[27];
-  gfx_get_palette_rgba(palette, 27);
+  gfx_get_palette_rgba(gfx_plus_palette_view(), palette, 27);
 
   // Decode
   gfx_pixels_.clear();
