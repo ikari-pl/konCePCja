@@ -239,12 +239,7 @@ void save_disk_to(int unit, SaveFormat fmt, const std::string& path,
   std::string err;
   bool ok = false;
   if (subcycle_bridge_active()) {
-    // The save reads the disc and may name its file, both the frame runner's.
-    CpcPauseLease lease;
-    if (!imgui_lease_ready(lease)) return;
-    subcycle_bridge_apply_pending_media();
-    ok = flux_save_to_file(unit, fmt, path, err);
-    lease.restore_run_state();
+    ok = flux_save_as(unit, fmt, path, err);
   } else {
     ok = dsk_save(path, unit == 0 ? &driveA : &driveB) == 0;
     if (!ok) err = "write error";

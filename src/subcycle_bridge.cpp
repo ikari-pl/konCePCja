@@ -2463,12 +2463,13 @@ void apply_pending_media(Bridge& b) {
 
 }  // namespace
 
-void subcycle_bridge_disc_saved_as(uint8_t unit, const std::string& path) {
+void subcycle_bridge_disc_saved_as(uint8_t unit, const std::string& path,
+                                   bool adopt) {
   Bridge& b = g_bridge;
   unit &= 1;
   if (!b.active || !b.media_entry[unit].empty()) return;
   std::string& own = b.media_path[unit];
-  if (!own.empty() && !disc_same_file(own, path)) return;
+  if (own.empty() ? !adopt : !disc_same_file(own, path)) return;
   own = path;
   b.media_stamp[unit] = disc_file_stamp(path);
   b.media_keeps_file[unit] = false;

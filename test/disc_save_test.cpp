@@ -380,15 +380,73 @@ TEST_F(DiscSaveTest, SaveAsGivesADiscWithNoFileItsFile) {
   ASSERT_TRUE(rom.started());
   ASSERT_EQ("", disk_format_drive('A', "data"));
   std::string err;
-  ASSERT_TRUE(flux_save_to_file(0, SaveFormat::Dsk, path("mine.dsk"), err));
+  ASSERT_TRUE(flux_save_as(0, SaveFormat::Dsk, path("mine.dsk"), err));
   write(0, 39, 77);
-  ASSERT_TRUE(flux_save_to_file(0, SaveFormat::Dsk, path("mine.dsk"), err));
+  ASSERT_TRUE(flux_save_as(0, SaveFormat::Dsk, path("mine.dsk"), err));
   write(0, 38, 66);
   eject(0);
   EXPECT_EQ(77, in_file(path("mine.dsk"), 39));
   EXPECT_EQ(66, in_file(path("mine.dsk"), 38));
   EXPECT_EQ(0u, files_in(dir_ / "rescue"));
   EXPECT_EQ(1u, files_in(dir_ / "discs"));
+}
+
+TEST_F(DiscSaveTest, ACopyOfADiscIsNotWrittenToLater) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  ASSERT_EQ("", disk_format_drive('A', "data"));
+  std::string err;
+  ASSERT_TRUE(flux_save_to_file(0, SaveFormat::Dsk, path("copy.dsk"), err));
+  const Bytes copy = read(path("copy.dsk"));
+  write(0, 39, 77);
+  eject(0);
+  EXPECT_EQ(copy, read(path("copy.dsk")));
+  EXPECT_EQ(77, in_file((dir_ / "rescue" / "disk-a.dsk").string(), 39));
+}
+
+TEST_F(DiscSaveTest, ACopyOverTheDiscsOwnFileStaysItsFile) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  put(a, [&] {  // longer than the image, so the copy changes the file's size
+    Bytes bytes = read(a);
+    bytes.resize(bytes.size() + 512);
+    return bytes;
+  }());
+  load(0, a);
+  write(0, 39, 77);
+  std::string err;
+  ASSERT_TRUE(flux_save_to_file(0, SaveFormat::Dsk, a, err)) << err;
+  write(0, 38, 66);
+  eject(0);
+  EXPECT_EQ(66, in_file(a, 38));
+  EXPECT_EQ(1u, files_in(dir_ / "discs"));
+}
+
+// Nothing can be created beside the disc, so there is no temp file to rename:
+// the bytes go over the old ones, and a file that was longer is cut.
+TEST_F(DiscSaveTest, AFolderThatTakesNoNewFileStillGetsItsDiscBack) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  for (const size_t extra : {size_t{0}, size_t{512}}) {
+    const std::string a = new_disc("a.dsk");
+    Bytes bytes = read(a);
+    const size_t image = bytes.size();
+    bytes.resize(image + extra);
+    put(a, bytes);
+    load(0, a);
+    write(0, 39, 77);
+    const fs::path folder = dir_ / "discs";
+    fs::permissions(folder, fs::perms::owner_read | fs::perms::owner_exec);
+    const bool enforced = !std::ofstream(folder / "probe").is_open();
+    if (enforced) eject(0);
+    fs::permissions(folder, fs::perms::owner_all);
+    if (!enforced) GTEST_SKIP() << "this user writes to read-only folders";
+    EXPECT_EQ(77, in_file(a, 39)) << extra;
+    EXPECT_EQ(image, fs::file_size(a));
+    EXPECT_EQ(1u, files_in(folder));
+    EXPECT_EQ(0u, files_in(dir_ / "rescue"));
+  }
 }
 
 TEST_F(DiscSaveTest, ADiscNoFileTakesIsKeptAndSavedLater) {

@@ -114,9 +114,11 @@ void subcycle_bridge_eject_media(uint8_t unit = 0);
 // idle (hold CpcPauseLease). IPC disk eject uses this so the next
 // command cannot pull the disc back from a still-mounted FDC.
 void subcycle_bridge_apply_pending_media();
-// Save As wrote drive `unit`'s disc to `path`. When that is the disc's own
-// file, or the disc had none, later writes go back there.
-void subcycle_bridge_disc_saved_as(uint8_t unit, const std::string& path);
+// Drive `unit`'s disc was written to `path`. When that is the disc's own file,
+// later writes still go back there. `adopt` (Save As): a disc that had no file
+// gets this one; otherwise `path` is a copy no later write touches.
+void subcycle_bridge_disc_saved_as(uint8_t unit, const std::string& path,
+                                   bool adopt);
 
 // Disc Tools / IPC disk family: the FDC medium is authoritative; driveA/driveB
 // are a host tooling view. Pull copies the live sector image into the view;
