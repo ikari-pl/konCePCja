@@ -12,7 +12,7 @@ SHARDS=${1:-$(getconf _NPROCESSORS_ONLN)}
   echo "bad number of shards: $SHARDS" >&2
   exit 2
 }
-# A part that hangs is stopped, so that its log names the test. Stock macOS has
+# A part that hangs is stopped, so that its log names the test. Older macOS has
 # no timeout(1).
 LIMIT=()
 if command -v timeout >/dev/null; then
@@ -37,7 +37,7 @@ start() {
 }
 
 # These need a port to themselves, so they share one process.
-PORTS='*M4Http*:KcpcServer*:RemoteSession*'
+PORTS='*M4Http*:RemoteSession*'
 start ports "$PORTS"
 for ((i = 0; i < SHARDS; i++)); do
   start "shard-$i" "-$PORTS" "GTEST_TOTAL_SHARDS=$SHARDS" \
