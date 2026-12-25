@@ -4255,14 +4255,9 @@ bool asm_is_register(const std::string& w) {
 // label: the words Z80Assembler::parse() takes for one.
 namespace {
 bool asm_is_operation(const std::string& w) {
-  static const char* const directives[] = {
-      "ORG", "EQU",  "DEFL", "DEFB", "DB",   "BYTE", "DEFW",
-      "DW",  "WORD", "DEFS", "DS",   "RMEM", "END"};
   std::string u = w;
   asm_upper(u);
-  return z80_is_mnemonic_keyword(u) ||
-         std::find(std::begin(directives), std::end(directives), u) !=
-             std::end(directives);
+  return z80_is_mnemonic_keyword(u) || Z80Assembler::is_directive(u);
 }
 }  // namespace
 
