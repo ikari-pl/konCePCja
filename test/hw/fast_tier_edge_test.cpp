@@ -306,6 +306,21 @@ TEST(FastTierEdge, AMotorSwitchedOnMidPictureShiftsNothing) {
   }
 }
 
+// So it is where a frame reaches its length bound with the beam in the picture:
+// with lines of 241 us that is 165 lines after the VSYNC.
+TEST(FastTierEdge, AFrameCutOffMidPictureShiftsNothing) {
+  Rom rom;
+  rom.put(kBody, {0x01, 0x00, 0xBC, 0xED, 0x49,  // R0
+                  0x01, 0xF0, 0xBD, 0xED, 0x49,  // = 240
+                  0x01, 0x01, 0xBC, 0xED, 0x49,  // R1
+                  0x01, 0xC8, 0xBD, 0xED, 0x49,  // = 200
+                  0x21, 0x00, 0xC0,              // LD HL,&C000
+                  0x34, 0x23,                    // loop: INC (HL) : INC HL
+                  0x7C, 0xF6, 0xC0, 0x67,        // LD A,H : OR &C0 : LD H,A
+                  0x18, 0xF8});                  // JR loop
+  expect_same_pictures(rom, 30);
+}
+
 TEST(FastTierEdge, AMultifacePagedInMidPictureShiftsNothing) {
   static const std::vector<uint8_t> cartridge(0x2000, 0);
   const Rom rom = mid_picture_switch(0xFE, 0xE8, 0xEA);
