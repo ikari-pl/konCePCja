@@ -5133,7 +5133,7 @@ void finish_recordings() {
     }
   }
   if (g_session.state() != SessionState::RECORDING) return;
-  std::string const path = g_session.path();
+  std::string const& path = g_session.path();
   // Held: a `session stop` on the IPC thread may be ending it as well.
   if (!session_stop()) {
     LOG_ERROR("Session recording " << path << " not finished: machine busy");
