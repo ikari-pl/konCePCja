@@ -23,8 +23,8 @@ also be set for one run with #cmd[-O section.key=value].
   columns: (auto, 1fr),
   stroke: 0.4pt + rule-grey, inset: 4.5pt,
   [*Key*], [*Meaning*],
-  [#cfg-key[scr_scale]], [Window scale factor],
-  [#cfg-key[scr_style]], [Rendering style (0--11)],
+  [#cfg-key[scr_scale]], [Window size: 0 = fit, 1 = 1x, 2 = 1.5x, 3 = 2x, 4 = 3x],
+  [#cfg-key[scr_style]], [Rendering style (0--21; `koncepcja --list-plugins` names them)],
   [#cfg-key[vsync]], [1 = VSYNC on (default), 0 = off. Keep 1 on a variable-refresh-rate (VRR) display; 0 is only for the remote-desktop present stall],
 )
 

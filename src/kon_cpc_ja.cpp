@@ -84,6 +84,7 @@
 #include "trace.h"
 #include "update_core.h"
 #include "updater.h"
+#include "video_fallback.h"
 #include "video_plugin.h"
 #include "vjoystick_map.h"
 #include "wav_recorder.h"
@@ -2927,8 +2928,12 @@ void koncpc_rescue_window_onscreen(SDL_Window* win, int min_visible) {
 }
 }  // namespace
 
+namespace {
+koncpc::VideoStyleFallback g_style_fallback;
+}  // namespace
+
 int video_init() {
-  int const original_scr_style = CPC.scr_style;
+  unsigned int const original_scr_style = CPC.scr_style;
   vid_plugin = &video_plugin_list[CPC.scr_style];
   LOG_DEBUG("video_init: vid_plugin = " << vid_plugin->name)
 
@@ -2938,21 +2943,27 @@ int video_init() {
   back_surface = vid_plugin->init(vid_plugin, 2, CPC.scr_window == 0);
 
   if (!back_surface) {
-    // OpenGL may be unavailable (e.g. Intel HD 3000 only exposes GL 1.1).
-    // Try the SDL_Renderer backend which uses D3D11/Metal instead of OpenGL.
-    LOG_ERROR("Could not set requested video mode: "
-              << SDL_GetError() << " — trying SDL_Renderer fallback");
-    for (size_t i = 0; i < video_plugin_list.size(); i++) {
-      if (std::string(video_plugin_list[i].name).find("(SDL)") !=
-          std::string::npos) {
-        vid_plugin = &video_plugin_list[i];
-        LOG_INFO("Falling back to: " << vid_plugin->name);
-        back_surface = vid_plugin->init(vid_plugin, 2, CPC.scr_window == 0);
-        if (back_surface) {
-          CPC.scr_style = static_cast<int>(i);
-          break;
-        }
-      }
+    // The GPU device or one style's shader may be more than this computer has.
+    LOG_ERROR("Could not start the video style '" << vid_plugin->name
+                                                  << "': " << SDL_GetError());
+    std::vector<std::string> names;
+    names.reserve(video_plugin_list.size());
+    for (const video_plugin& plugin : video_plugin_list) {
+      names.emplace_back(plugin.name);
+    }
+    for (size_t const i :
+         koncpc::video_fallback_order(names, original_scr_style)) {
+      vid_plugin = &video_plugin_list[i];
+      LOG_INFO("Falling back to: " << vid_plugin->name);
+      back_surface = vid_plugin->init(vid_plugin, 2, CPC.scr_window == 0);
+      if (!back_surface) continue;
+      CPC.scr_style = static_cast<unsigned int>(i);
+      g_style_fallback.fell_back(original_scr_style, CPC.scr_style);
+      ui_host().toast(UiToastLevel::Error,
+                      "The video style '" + names[original_scr_style] +
+                          "' does not start on this computer. Using '" +
+                          names[i] + "' for now.");
+      break;
     }
   }
   if (!back_surface) {
@@ -3786,52 +3797,12 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.scr_crt_aspect = conf.getIntValue("video", "scr_crt_aspect", 1);
   CPC.scr_vsync = conf.getIntValue("video", "vsync", 1);
   CPC.scr_style = conf.getIntValue("video", "scr_style", 1);
-  // Phase 7c.1b scr_style remap — GL plugins removed and their slots
-  // (0-10) replaced in-place by the SDL3 GPU implementations.  The old
-  // explicit "(GPU)"-suffixed entries that used to sit at 17-27 are
-  // gone; the CRT (GPU) trio moved to the freed 17-19 indices.  The
-  // SDL_Renderer plugins at 11-16 are unchanged.
-  //
-  // Pre-Phase-7b configs may also reference 28/29/30 (the old CRT GPU
-  // positions before Phase 7b shifted them down to 25/26/27).
-  //
-  // Remap table:
-  //   17        -> 0   (old Direct (GPU)            -> Direct)
-  //   18..24    -> 4..10 (old swscale (GPU) family  -> swscale)
-  //   25..27    -> 17..19 (old CRT (GPU) trio       -> CRT)
-  //   28..30    -> 17..19 (pre-7b CRT (GPU) trio    -> CRT)
-  //
-  // Indices 0-16 in older configs already point at the right plugin
-  // (just GPU-backed now instead of GL-backed) so no remap needed.
-  //
   // The SDL-free build has no presentation plugins to choose from (its list
   // holds only the headless one), so it keeps scr_style as read: it is the
   // user's config intent for the GUI build, like snd_enabled.
 #ifdef KONCPC_SDL
-  {
-    unsigned int const s = CPC.scr_style;
-    unsigned int remapped = s;
-    // Indices 0..19 are ALL valid CURRENT plugins (incl. the CRT shaders at
-    // 17/18/19), so never remap an in-range value — it is the user's real
-    // choice. Only migrate genuinely-stale configs whose index is out of the
-    // current range (>= 20), left over from the pre-7c.1b GL era. (Remapping
-    // in-range CRT indices silently swapped CRT Lottes for Scale2x and broke
-    // multi-viewport, since swscale plugins don't render detached windows.)
-    if (s >= 20 && s <= 24)
-      remapped = s - 14;  // old swscale (GPU) -> swscale (6..10)
-    else if (s >= 25 && s <= 27)
-      remapped = s - 8;  // old CRT (GPU)    -> CRT (17..19)
-    else if (s >= 28 && s <= 30)
-      remapped = s - 11;  // pre-7b CRT (GPU) -> CRT (17..19)
-    if (remapped != s && remapped < video_plugin_list.size()) {
-      LOG_INFO("scr_style=" << s
-                            << " is obsolete after Phase 7c.1b — "
-                               "remapped to "
-                            << remapped << " ("
-                            << video_plugin_list[remapped].name << ")");
-      CPC.scr_style = remapped;
-    }
-  }
+  CPC.scr_style =
+      koncpc::migrate_scr_style(CPC.scr_style, video_plugin_list.size());
   if (CPC.scr_style >= video_plugin_list.size()) {
     CPC.scr_style = DEFAULT_VIDEO_PLUGIN;
     LOG_ERROR("Unsupported video plugin specified - defaulting to plugin "
@@ -4082,7 +4053,8 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("video", "scr_preserve_aspect_ratio",
                    CPC.scr_preserve_aspect_ratio);
   conf.setIntValue("video", "scr_crt_aspect", CPC.scr_crt_aspect);
-  conf.setIntValue("video", "scr_style", CPC.scr_style);
+  conf.setIntValue("video", "scr_style",
+                   g_style_fallback.to_save(CPC.scr_style));
   conf.setIntValue("video", "scr_oglfilter", CPC.scr_oglfilter);
   conf.setIntValue("video", "scr_oglscanlines", CPC.scr_oglscanlines);
   conf.setIntValue("video", "scr_scanlines", CPC.scr_scanlines);
