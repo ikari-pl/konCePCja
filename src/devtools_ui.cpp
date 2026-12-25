@@ -4668,9 +4668,13 @@ std::string asm_format_line(const std::string& line) {
     Z80Assembler::Label const found = Z80Assembler::split_label(work);
     label = found.name;
     pos = found.end;
-    // The colon goes, unless the name is not read as a label without it.
+    // The colon goes, unless the name is not read as a label without it, or
+    // stands alone, where the assembler would take it for a typing mistake.
+    std::string const rest = work.substr(pos);
+    bool const alone =
+        rest.find_first_not_of(" \t") == std::string::npos && label[0] != '.';
     if (found.colon &&
-        Z80Assembler::split_label(label + " " + work.substr(pos)).name != label)
+        (alone || Z80Assembler::split_label(label + " " + rest).name != label))
       label += ':';
   }
   // Skip whitespace

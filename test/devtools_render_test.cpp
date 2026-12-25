@@ -1754,6 +1754,10 @@ TEST_F(DevToolsRenderTest, AssemblerFormatLeavesQuotedTextAlone) {
       {"text \"a b\"", "                TEXT    \"a b\""},
       {"msg: foo b", "msg:            FOO     B"},
       {".loop : ld a,b", ".loop           LD      A,B"},
+      {"done:", "done:"},
+      {"done : ; c", "done:                                   ; c"},
+      {"done", "done"},
+      {".done:", ".done"},
   };
   std::string typed;
   std::string want;
