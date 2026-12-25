@@ -22,6 +22,7 @@
 #include "serial_config.h"
 #include "types.h"
 #include "update_core.h"
+#include "video_fallback.h"
 
 class InputMapper;
 
@@ -290,6 +291,9 @@ class t_CPC {
   std::string resources_path;
 
   unsigned int scr_style;
+  // Set while scr_style stands in for a style that did not start. Here, so
+  // that Cancel in Settings puts it back together with scr_style.
+  koncpc::VideoStyleFallback style_fallback;
   unsigned int scr_scale;
   unsigned int scr_oglfilter;
   unsigned int scr_oglscanlines;

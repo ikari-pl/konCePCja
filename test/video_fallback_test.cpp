@@ -40,6 +40,24 @@ TEST(VideoFallbackTest, TheConfigurationKeepsTheChosenStyle) {
   EXPECT_EQ(4u, fallback.to_save(4));
 }
 
+TEST(VideoFallbackTest, TheStandInCanBeChosenForGood) {
+  koncpc::VideoStyleFallback fallback;
+  fallback.fell_back(18, 0);
+  fallback.chosen();  // the user picks 0 itself
+  EXPECT_EQ(0u, fallback.to_save(0));
+
+  fallback.fell_back(18, 0);
+  fallback.chosen();  // 12, and back to 0
+  EXPECT_EQ(12u, fallback.to_save(12));
+  fallback.chosen();
+  EXPECT_EQ(0u, fallback.to_save(0));
+
+  // 18 again: it fails again, and is the choice again.
+  fallback.chosen();
+  fallback.fell_back(18, 0);
+  EXPECT_EQ(18u, fallback.to_save(0));
+}
+
 TEST(VideoFallbackTest, EveryStyleInTheListIsKept) {
   unsigned int const count =
       static_cast<unsigned int>(video_plugin_list.size());

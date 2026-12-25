@@ -802,11 +802,6 @@ void mf2_register_io() {  // NOLINT(misc-use-internal-linkage): registered from
   io_register_out(0xFE, mf2_out_handler, &s_mf2_enabled, "Multiface II");
 }
 
-// Outside the SDL block: saving the settings asks it in every build.
-namespace {
-koncpc::VideoStyleFallback g_style_fallback;
-}  // namespace
-
 // OSD text renderer: draws `pchStr` at pbAddr in the back surface with the
 // built-in 8x8 font (font.h). Each glyph pixel is doubled vertically
 // (scr_bps offsets the second half-line) and casts a one-pixel black drop
@@ -2952,8 +2947,9 @@ int video_init() {
 
   if (!back_surface) {
     // The GPU device or one style's shader may be more than this computer has.
-    LOG_ERROR("Could not start the video style '" << vid_plugin->name
-                                                  << "': " << SDL_GetError());
+    // test/integrated/scr_style/test.sh looks for the start of this message.
+    LOG_ERROR("Could not set requested video mode: the style '"
+              << vid_plugin->name << "' does not start: " << SDL_GetError());
     std::vector<std::string> names;
     names.reserve(video_plugin_list.size());
     for (const video_plugin& plugin : video_plugin_list) {
@@ -2966,7 +2962,7 @@ int video_init() {
       back_surface = vid_plugin->init(vid_plugin, 2, CPC.scr_window == 0);
       if (!back_surface) continue;
       CPC.scr_style = static_cast<unsigned int>(i);
-      g_style_fallback.fell_back(original_scr_style, CPC.scr_style);
+      CPC.style_fallback.fell_back(original_scr_style, CPC.scr_style);
       ui_host().toast(UiToastLevel::Error,
                       "The video style '" + names[original_scr_style] +
                           "' does not start on this computer. Using '" +
@@ -3861,6 +3857,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.scr_crt_aspect = conf.getIntValue("video", "scr_crt_aspect", 1);
   CPC.scr_vsync = conf.getIntValue("video", "vsync", 1);
   CPC.scr_style = conf.getIntValue("video", "scr_style", 1);
+  CPC.style_fallback.chosen();
   // The SDL-free build has no presentation plugins to choose from (its list
   // holds only the headless one), so it keeps scr_style as read: it is the
   // user's config intent for the GUI build, like snd_enabled.
@@ -4118,7 +4115,7 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
                    CPC.scr_preserve_aspect_ratio);
   conf.setIntValue("video", "scr_crt_aspect", CPC.scr_crt_aspect);
   conf.setIntValue("video", "scr_style",
-                   g_style_fallback.to_save(CPC.scr_style));
+                   CPC.style_fallback.to_save(CPC.scr_style));
   conf.setIntValue("video", "scr_oglfilter", CPC.scr_oglfilter);
   conf.setIntValue("video", "scr_oglscanlines", CPC.scr_oglscanlines);
   conf.setIntValue("video", "scr_scanlines", CPC.scr_scanlines);

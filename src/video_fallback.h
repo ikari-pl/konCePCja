@@ -29,7 +29,8 @@ inline std::vector<std::size_t> video_fallback_order(
 
 // The style in use may stand in for the one the user chose. The configuration
 // keeps the choice, so it is back once it starts again (a driver update, the
-// other graphics card), until the user chooses anew.
+// other graphics card), until the user chooses anew, which chosen() records:
+// a pick of the stand-in itself looks no different from here.
 struct VideoStyleFallback {
   bool active = false;
   unsigned int wanted = 0;
@@ -41,6 +42,7 @@ struct VideoStyleFallback {
     used = to;
     active = true;
   }
+  void chosen() { active = false; }
   unsigned int to_save(unsigned int current) const {
     return active && current == used ? wanted : current;
   }
