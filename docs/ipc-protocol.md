@@ -896,13 +896,13 @@ button drive. `help tape` on the port shows the same usage.
 
 | Command | Description |
 |---------|-------------|
-| `tape play` / `tape stop` | Start / stop the deck (F4) |
+| `tape play` / `tape stop` | Start / stop the deck (F4). PLAY lifts by itself at the end of the tape, at a "stop the tape" block and at a block that cannot be played |
 | `tape rewind` | Rewind to the first block |
 | `tape eject` | Eject the tape — the pause hub's Eject Tape and the Media menu's Eject Tape, without the confirmation |
 | `tape status` | `OK` plus the deck state (motor, playing, position) |
 | `tape seek <block>` | Jump to a block of the loaded image. `ERR 409 no-tape` with nothing loaded; `ERR 400 block-out-of-range` |
 | `tape volume [0-100]` | Get or set the line-out volume — `OK volume=<n>` |
-| `tape lineout on\|off` | Route the deck's audio to the host's playback device (`OK ramping`; `ERR 503 no-playback-device`) |
+| `tape lineout on\|off` | Route the deck's audio to the host's playback device (`OK ramping`; `ERR 503 no-playback-device`). An audio device change turns it off |
 | `tape linein on [left\|right\|mix]` / `tape linein off` | Record from the host's line/mic input as if from tape (`ERR 503 no-recording-device`) |
 
 
