@@ -1795,7 +1795,15 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   const uint64_t m_next = deferred ? 4 * relB : (4 * (relB - 1)) + 2;
   fs_advance_chars(fs_visible(relB));  // == chars a per-cycle run reaches
   if (exit_irq < 0) exit_irq = fs_irq() ? 1 : 0;
-  fs_render_below(fs_chars_);  // CPU-ahead cells sit inside VSYNC: no pixels
+  // The per-cycle video device paints a char in its last master. If that is
+  // still ahead, only the char's edges are due here.
+  if (16 * fs_chars_ > m_next) {
+    fs_render_below(fs_chars_ - 1);
+    if (fs_pend_tail_ > fs_pend_head_)
+      video_batch_take_edges(&vdev_, &fs_pend_buf_[fs_pend_head_]);
+  } else {
+    fs_render_below(fs_chars_);
+  }
   // Audio: all sound steps a per-cycle run reaches (== the char count), then
   // the final trailing accumulate ONLY if its master (rel 16k+15) has passed
   // — otherwise the resumed per-cycle loop runs it at that exact master.

@@ -20,11 +20,16 @@ namespace {
 
 using namespace tiertwins;  // NOLINT(google-build-using-namespace)
 
-void expect_same_pictures(const Rom& rom, int frames, bool plus = false) {
+void expect_same_pictures(const Rom& rom, int frames, bool plus = false,
+                          void (*plug)(subcycle::Machine&) = nullptr) {
   Side fast, wake;
   fast.start(rom, Tier::Fast, plus);
   wake.start(rom, Tier::Wake, plus);
   if (testing::Test::HasFatalFailure()) return;
+  if (plug != nullptr) {
+    plug(fast.m);
+    plug(wake.m);
+  }
   int moved = 0;
   std::vector<uint8_t> last;
   for (int f = 0; f < frames; ++f) {
@@ -36,6 +41,27 @@ void expect_same_pictures(const Rom& rom, int frames, bool plus = false) {
   }
   EXPECT_GT(fast.m.fast_frames_run(), 0U);
   EXPECT_GT(moved, 0) << "the program changed nothing on the screen";
+}
+
+// Writes `on` and then `off` to `port` once a frame, in the visible picture and
+// 7 us later each time. Runs from RAM, which the Multiface does not cover.
+Rom mid_picture_switch(uint8_t port, uint8_t on, uint8_t off) {
+  Rom rom;
+  rom.put(kBody, {0x21, 0x00, 0x03, 0x11, 0x00, 0x80,  // LD HL,&0300 : LD DE
+                  0x01, 0x40, 0x00, 0xED, 0xB0,        // LD BC,64 : LDIR
+                  0x01, 0x82, 0xF7, 0xED, 0x49,        // PPI: port C out
+                  0x21, 0x00, 0x04,                    // LD HL,&0400
+                  0xC3, 0x00, 0x80});                  // JP &8000
+  rom.put(0x0300, {0x06, 0xF5, 0xED, 0x78,             // loop: IN A,(&F5xx)
+                   0x1F, 0x30, 0xF9,                   // RRA : JR NC,loop
+                   0x7D, 0x32, 0x00, 0xC0,             // LD A,L : LD (&C000),A
+                   0x54, 0x5D,                         // LD D,H : LD E,L
+                   0x1B, 0x7A, 0xB3, 0x20, 0xFB,       // DEC DE until zero
+                   0x23,                               // INC HL
+                   0x01, on,   port, 0xED, 0x49,       // OUT (C),on
+                   0x0E, off,  0xED, 0x49,             // OUT (C),off
+                   0x18, 0xE3});                       // JR loop
+  return rom;
 }
 
 }  // namespace
@@ -203,5 +229,27 @@ TEST(FastTierEdge, ACrtcStatusReadGivesTheSameByteOnEveryTier) {
       for (size_t i = 0; i < got.size(); ++i) wrong += got[i] != faithful[i];
       EXPECT_EQ(wrong, 0) << "tier " << static_cast<int>(tier);
     }
+  }
+}
+
+// Fast hands the rest of the frame to the per-cycle board when the tape starts
+// to run or the Multiface pages in. The char on the beam is painted once.
+TEST(FastTierEdge, AMotorSwitchedOnMidPictureShiftsNothing) {
+  const Rom rom = mid_picture_switch(0xF6, 0x10, 0x00);
+  for (const bool plus : {false, true}) {
+    expect_same_pictures(rom, 60, plus, [](subcycle::Machine& m) {
+      m.tape_out_capture(true, /*source_rdata=*/false);
+    });
+  }
+}
+
+TEST(FastTierEdge, AMultifacePagedInMidPictureShiftsNothing) {
+  static const std::vector<uint8_t> cartridge(0x2000, 0);
+  const Rom rom = mid_picture_switch(0xFE, 0xE8, 0xEA);
+  for (const bool plus : {false, true}) {
+    expect_same_pictures(rom, 60, plus, [](subcycle::Machine& m) {
+      m.attach_mf2_rom(cartridge.data(), cartridge.size());
+      m.set_mf2(true);
+    });
   }
 }
