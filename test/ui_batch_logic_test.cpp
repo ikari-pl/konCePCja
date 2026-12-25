@@ -5,6 +5,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <iterator>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -224,6 +228,21 @@ TEST(OptionsRevertSettings, KeepsTheLiveUpdateSettings) {
   EXPECT_EQ("6.11.0", live.updates.skipped);
   EXPECT_EQ(int64_t{200}, live.updates.last_check);
   EXPECT_EQ(2, live.updates.launches);
+}
+
+// Settings copies the whole t_CPC, also one that was never a global: none of
+// it may be whatever the memory held.
+TEST(OptionsRevertSettings, ANewCpcHoldsNoLeftovers) {
+  alignas(t_CPC) unsigned char memory[sizeof(t_CPC)];
+  std::fill(std::begin(memory), std::end(memory), std::uint8_t{0xAA});
+  t_CPC* const cpc = new (memory) t_CPC;
+  EXPECT_EQ(0u, cpc->model);
+  EXPECT_FALSE(cpc->phazer_pressed);
+  EXPECT_FALSE(cpc->scr_is_ogl);
+  EXPECT_FALSE(cpc->snd_ready);
+  EXPECT_EQ(0u, cpc->driveA.zip_index);
+  EXPECT_EQ(nullptr, cpc->InputMapper);
+  cpc->~t_CPC();
 }
 
 // The rest of the program goes on while Settings is open. What it changed is
