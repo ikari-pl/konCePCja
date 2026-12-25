@@ -3430,6 +3430,16 @@ void invalidate_slot_thumb(int i) {
   }
   g_slot_thumb[i].sig.clear();
 }
+
+// What the save-state grid shows. Read from the disk when the hub opens and
+// after a save, not per frame: the snapshot folder may be on a slow volume.
+struct SlotInfo {
+  bool exists = false;
+  std::string when;  // "Empty" for a free slot
+};
+SlotInfo g_slot_info[9];
+std::string g_slot_info_dir;  // the folder g_slot_info was read from
+bool g_slot_info_stale = true;
 }  // namespace
 
 // Public: free ALL cached slot thumbnail textures.  Called before
@@ -3437,6 +3447,7 @@ void invalidate_slot_thumb(int i) {
 // the live device and the grid reloads fresh textures from the new backend.
 void imgui_invalidate_slot_thumbs() {
   for (int i = 0; i < 9; ++i) invalidate_slot_thumb(i);
+  g_slot_info_stale = true;
 }
 
 namespace {
@@ -3496,6 +3507,7 @@ void save_state_slot(int i) {
     // the cached texture so the grid reloads the fresh image.
     video_capture_cpc_thumbnail(state_slot_thumb(i), 160);
     invalidate_slot_thumb(i);
+    g_slot_info_stale = true;
     set_osd_message("Saved state " + std::to_string(i));
   } else {
     set_osd_message("Save state " + std::to_string(i) + " failed");
@@ -3764,8 +3776,8 @@ void imgui_render_menu() {
   // dark "empty" fill) with the label centered on top — built in the loop.
   float const cell_h = cell_w * 3.0f / 4.0f;
 
-  // Return a cached/ refreshed thumbnail texture for slot i, or 0 if none.
-  auto slot_thumb_texture = [](int i) -> uintptr_t {
+  // Brings g_slot_thumb[i] up to date with the slot's thumbnail file.
+  auto load_slot_thumb = [](int i) {
     // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
     // mutated (out-param/compound-assign/loop/reference)
     std::string tp = state_slot_thumb(i);
@@ -3774,14 +3786,14 @@ void imgui_render_menu() {
     std::error_code ec;
     if (!std::filesystem::exists(tp, ec)) {
       invalidate_slot_thumb(i);
-      return 0;
+      return;
     }
     auto wt = std::filesystem::last_write_time(tp, ec);
     std::string const sig = ec ? std::string()
                                : std::to_string(static_cast<long long>(
                                      wt.time_since_epoch().count()));
     if (g_slot_thumb[i].tex && g_slot_thumb[i].sig == sig) {
-      return g_slot_thumb[i].tex;  // cache hit
+      return;  // still this picture
     }
     // Miss or stale: free old texture, reload from disk.
     invalidate_slot_thumb(i);
@@ -3792,17 +3804,27 @@ void imgui_render_menu() {
       if (tex) {
         g_slot_thumb[i].tex = tex;
         g_slot_thumb[i].sig = sig;
-        return tex;
       }
     }
-    return 0;
   };
+
+  std::string const slots_dir = state_slots_dir();
+  if (just_opened || g_slot_info_stale || slots_dir != g_slot_info_dir) {
+    for (int i = 1; i <= 8; ++i) {
+      std::string const when = state_slot_time(i);
+      bool const exists = state_slot_exists(i);
+      g_slot_info[i] = {exists, exists ? when : "Empty"};
+      if (exists) load_slot_thumb(i);
+    }
+    g_slot_info_dir = slots_dir;
+    g_slot_info_stale = false;
+  }
 
   bool ask_overwrite = false;
   for (int i = 1; i <= 8; ++i) {
-    bool const exists = state_slot_exists(i);
-    std::string const when = exists ? state_slot_time(i) : std::string("Empty");
-    uintptr_t const thumb = exists ? slot_thumb_texture(i) : 0;
+    bool const exists = g_slot_info[i].exists;
+    const std::string& when = g_slot_info[i].when;
+    uintptr_t const thumb = exists ? g_slot_thumb[i].tex : 0;
 
     bool const disabled = (state_mode == 0 && !exists);
     if (disabled) ImGui::BeginDisabled();
@@ -3875,7 +3897,7 @@ void imgui_render_menu() {
   if (ImGui::BeginPopupModal("Overwrite state?", nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize)) {
     ImGui::Text("Slot %d holds a state from %s.", overwrite_slot,
-                state_slot_time(overwrite_slot).c_str());
+                g_slot_info[overwrite_slot].when.c_str());
     ImGui::TextUnformatted("Saving here replaces it.");
     ImGui::Spacing();
     if (ImGui::Button("Cancel", ImVec2(ui_dpi_px(90), 0)) ||

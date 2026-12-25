@@ -89,14 +89,14 @@ class UiShell : public ::testing::Test {
   // The F1 menu in Save mode with every slot taken, slot 1 clicked.
   void ask_to_overwrite_slot_1(HeadlessImGui& gui,
                                const std::function<void()>& draw) {
+    for (int i = 1; i <= 8; ++i) {
+      std::ofstream(state_file(i)) << "mine";
+    }
     imgui_state.show_menu = true;
     imgui_state.menu_just_opened = true;
     gui.settled_frames(draw);
     ASSERT_TRUE(hover(gui, draw, "konCePCja", "Save"));
     click(gui, draw);
-    for (int i = 1; i <= 8; ++i) {
-      std::ofstream(state_file(i)) << "mine";
-    }
     ASSERT_TRUE(hover(gui, draw, "konCePCja", "##slot1"));
     click(gui, draw);
     ASSERT_TRUE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup));
@@ -278,6 +278,22 @@ TEST_F(UiShell, SavingOverAStateAsksFirst) {
   auto draw = [] { imgui_render_menu(); };
   ASSERT_NO_FATAL_FAILURE(ask_to_overwrite_slot_1(gui, draw));
   expect_states_untouched();
+}
+
+// The slot files are looked up when the menu opens, not in every frame: with
+// a slow snapshot folder the menu would stutter.
+TEST_F(UiShell, TheMenuReadsTheStateSlotsWhenItOpens) {
+  HeadlessImGui gui;
+  auto draw = [] { imgui_render_menu(); };
+  imgui_state.show_menu = true;
+  imgui_state.menu_just_opened = true;
+  int const empty = gui.settled_frames(draw);
+  for (int i = 1; i <= 8; ++i) {
+    std::ofstream(state_file(i)) << "mine";
+  }
+  EXPECT_EQ(empty, gui.settled_frames(draw)) << "looked at the disk again";
+  imgui_state.menu_just_opened = true;
+  EXPECT_LT(empty, gui.settled_frames(draw)) << "missed the new states";
 }
 
 TEST_F(UiShell, EscapeOnTheOverwriteQuestionClosesOnlyTheQuestion) {
