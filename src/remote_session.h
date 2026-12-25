@@ -246,7 +246,8 @@ struct Options {
   // How much input may wait for the session thread (see "Input").
   std::size_t max_queued_input = 256;
   // Told, on the session thread, when input already queued is given up (a
-  // paste cut short). May be empty.
+  // paste cut short), and when a reconnect found another core on the port.
+  // May be empty.
   std::function<void(const std::string&)> notice;
   // Tests only: called on the session thread right after a reply that
   // carries the run state (RUN_STATE, PAUSE, RUN) and before the session

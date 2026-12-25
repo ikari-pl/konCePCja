@@ -152,6 +152,10 @@ class Client {
   // Why the connection ended: the status of the server's ERROR (SHUTTING_DOWN,
   // IDLE_TIMEOUT, ...), or kOk while it is open or when it just closed.
   Status close_status() const;
+  // The same in words, also when there was no ERROR: "the server closed", a
+  // keepalive that went unanswered, a frame that could not be read. Empty
+  // while the connection is open.
+  std::string close_reason() const;
 
   // One request; blocks until its response, the timeout (-1: the options'),
   // or the end of the connection. The timeout bounds the whole call, the
