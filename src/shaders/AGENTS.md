@@ -18,7 +18,7 @@ GPU shaders for the SDL_GPU video path: a plain "blit" that puts the CPC frame o
 
 ## For AI Agents
 ### Working In This Directory
-- **Edit the GLSL or HLSL, never a blob header.** To regenerate: `scripts/compile_shaders.sh` (needs `glslangValidator`; a DXBC compiler on Windows) then `scripts/blob_to_header.py`. `scripts/blob_to_header.py --check` prints `DIFF:` for any stale header and exits 1.
+- **Edit the GLSL or HLSL, never a blob header.** To regenerate: `scripts/compile_shaders.sh` (needs `glslangValidator`; a DXBC compiler on Windows), which regenerates the headers of the formats it could compile and leaves the others. `scripts/blob_to_header.py --check` prints `DIFF:` for any stale header and exits 1.
 - **CI rewrites the headers.** `.github/workflows/shader-blobs.yml` runs when `src/shaders/**.glsl`, `src/shaders/**.hlsl` or `scripts/blob_to_header.py` change: a Linux job builds SPIR-V, a Windows job builds DXBC, and both commit the regenerated headers back to the PR branch with a `chore(shaders):` message. Pull before pushing again.
 - **Keep the three languages the same shader.** A change to a uniform struct or a visual constant must go into the GLSL, HLSL and MSL together. The uniform layout must also match the C++ struct in `../video_host.cpp` (for example `CrtBasicUniforms`: input size, output size).
 - **Metal is the exception to the blob rule.** The text that runs on macOS is the string in `blit_shaders.h`, not the `.msl` files. The two `.msl` files that exist (`blit.msl`, `crt_basic.msl`) are not read by any script or build rule I found; if you change one, change the string in `blit_shaders.h` to match.
