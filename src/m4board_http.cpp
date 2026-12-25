@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <sstream>
@@ -63,7 +64,9 @@ constexpr int kPreviewHeight = subcycle::kFbHeight * 2;
 }  // namespace
 extern byte* memmap_ROM[256];
 
-static constexpr int MAX_REQ = 256 * 1024;  // max HTTP request body size
+// Largest request body: room for any disc, cartridge, ROM pack or flux image.
+static constexpr uint64_t MAX_BODY = 64ULL * 1024 * 1024;
+static constexpr size_t MAX_HEADERS = 64 * 1024;
 
 M4HttpServer g_m4_http;
 
@@ -219,6 +222,111 @@ int sock_recv(sock_t s, void* buf, int len) {
 }
 }  // namespace
 #endif
+
+namespace {
+
+std::string lowercase(std::string s) {
+  for (auto& c : s)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+// The value of header `name` (lower case) in the header lines of `raw`, or ""
+// when it is absent. Blanks around the value go, cpcxfer's extra CR included.
+std::string header_value(const std::string& raw, const std::string& name) {
+  size_t const end = raw.find("\r\n\r\n");
+  size_t pos = raw.find("\r\n");
+  while (pos != std::string::npos && pos < end) {
+    size_t const start = pos + 2;
+    pos = raw.find("\r\n", start);
+    std::string const line = raw.substr(start, pos - start);
+    size_t const colon = line.find(':');
+    if (colon == std::string::npos || lowercase(line.substr(0, colon)) != name)
+      continue;
+    size_t const first = line.find_first_not_of(" \t\r", colon + 1);
+    if (first == std::string::npos) return "";
+    return line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
+  }
+  return "";
+}
+
+// Reads one request into `raw`: its headers and exactly the body they
+// announce. Returns 0, or the HTTP status that refuses it. `raw` is empty when
+// the client sent nothing.
+int receive_request(sock_t client, std::string& raw,
+                    const std::atomic<bool>& running) {
+  char buf[16384];
+  size_t total = 0;  // headers and body; 0 until the headers are complete
+  while (total == 0 || raw.size() < total) {
+    int const n = running.load() ? sock_recv(client, buf, sizeof(buf)) : 0;
+    if (n <= 0) return 400;  // closed or stalled before the end
+    raw.append(buf, static_cast<size_t>(n));
+    if (total != 0) continue;
+
+    size_t const headers_end = raw.find("\r\n\r\n");
+    if (headers_end == std::string::npos) {
+      if (raw.size() > MAX_HEADERS) return 431;
+      continue;
+    }
+    uint64_t body = 0;
+    std::string const length = header_value(raw, "content-length");
+    if (length.find_first_not_of("0123456789") != std::string::npos) return 400;
+    for (char const c : length) {
+      body = (body * 10) + static_cast<uint64_t>(c - '0');
+      if (body > MAX_BODY) return 413;
+    }
+    total = headers_end + 4 + static_cast<size_t>(body);
+  }
+  raw.resize(total);
+  return 0;
+}
+
+// Reads what a refused client is still sending, for a few seconds at most:
+// closing a socket with unread input resets the connection, which can destroy
+// the reply before the client reads it.
+void drain_refused(sock_t client, const std::atomic<bool>& running) {
+  ::shutdown(client, 1);  // SHUT_WR, SD_SEND on Windows
+#ifdef _WIN32
+  DWORD const quiet = 500;
+#else
+  timeval const quiet{0, 500000};
+#endif
+  setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+             reinterpret_cast<const char*>(&quiet), sizeof(quiet));
+  auto const deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  char buf[16384];
+  while (running.load() && std::chrono::steady_clock::now() < deadline &&
+         sock_recv(client, buf, sizeof(buf)) > 0) {
+  }
+}
+
+// Whether `host` (a Host header) can only mean this server. A web site can
+// point a name of its own at this machine, but not an IP address, a name
+// without a dot, or one from the reserved local domains.
+bool is_local_host(const std::string& host) {
+  if (!host.empty() && host.front() == '[') return true;  // IPv6 address
+  std::string const name = lowercase(host.substr(0, host.find(':')));
+  if (name.find('.') == std::string::npos) return true;
+  if (name.find_first_not_of("0123456789.") == std::string::npos) return true;
+  for (const char* domain :
+       {".localhost", ".local", ".lan", ".internal", ".home.arpa"}) {
+    std::string const suffix = domain;
+    if (name.size() > suffix.size() &&
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+      return true;
+  }
+  return false;
+}
+
+bool is_page_path(const std::string& path) {
+  return path == "/" || path == "/index.html" || path == "/index.shtml" ||
+         path == "/files.shtml" || path == "/roms.shtml" ||
+         path == "/control.shtml" || path == "/settings.shtml" ||
+         path == "/upload.html";
+}
+
+}  // namespace
 
 // Send a WebSocket binary frame (opcode 0x02)
 namespace {
@@ -427,13 +535,18 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
   }
 
   // Parse headers
-  size_t const headers_start = line_end + 2;
-  size_t const headers_end = raw.find("\r\n\r\n", headers_start);
+  size_t const headers_end = raw.find("\r\n\r\n", line_end);
   if (headers_end == std::string::npos) return false;
 
+  req.host = header_value(raw, "host");
+  req.origin = header_value(raw, "origin");
+  req.sec_fetch_site = lowercase(header_value(raw, "sec-fetch-site"));
+  req.sec_fetch_mode = lowercase(header_value(raw, "sec-fetch-mode"));
+  req.sec_fetch_dest = lowercase(header_value(raw, "sec-fetch-dest"));
+
   std::string const headers_block =
-      raw.substr(headers_start, headers_end - headers_start);
-  // Parse Content-Length and Content-Type
+      raw.substr(line_end, headers_end - line_end);
+  // Parse Content-Type and the WebSocket headers
   std::istringstream hstream(headers_block);
   std::string hline;
   while (std::getline(hstream, hline)) {
@@ -446,14 +559,6 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
     std::string lower_line = hline;
     for (auto& c : lower_line)
       c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (lower_line.substr(0, 16) == "content-length: ") {
-      try {
-        int const cl = std::stoi(hline.substr(16));
-        req.content_length = (cl > 0 && cl <= MAX_REQ) ? cl : 0;
-      } catch (const std::exception&) {
-        req.content_length = 0;
-      }
-    }
     if (lower_line.substr(0, 14) == "content-type: ") {
       req.content_type = hline.substr(14);
       // Extract multipart boundary
@@ -491,6 +596,62 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
     req.body = raw.substr(body_start);
   }
 
+  return true;
+}
+
+// Whether a page of another web site made this request. Browsers say so
+// themselves; cpcxfer, the Android app and curl send none of these headers.
+bool M4HttpServer::from_another_site(const HttpRequest& req) {
+  if (!req.host.empty() && !is_local_host(req.host)) return true;
+  // The server's own page has the origin "http://<Host>".
+  if (!req.origin.empty()) {
+    size_t const scheme = req.origin.find("://");
+    if (scheme == std::string::npos ||
+        lowercase(req.origin.substr(scheme + 3)) != lowercase(req.host))
+      return true;
+  }
+  if (req.sec_fetch_site.empty() || req.sec_fetch_site == "same-origin" ||
+      req.sec_fetch_site == "none")
+    return false;
+  // Following a link to the web page is harmless: loading it changes nothing.
+  return req.method != "GET" || !is_page_path(req.path) ||
+         req.sec_fetch_mode != "navigate" || req.sec_fetch_dest != "document";
+}
+
+bool M4HttpServer::admit_request(int receive_status, const std::string& raw,
+                                 HttpRequest& req, HttpResponse& refusal) {
+  refusal.content_type = "text/plain";
+  if (receive_status == 0 && !parse_request(raw, req)) receive_status = 400;
+  switch (receive_status) {
+    case 0:
+      break;
+    case 413:
+      refusal.status = 413;
+      refusal.status_text = "Payload Too Large";
+      refusal.body = "The request is larger than " +
+                     std::to_string(MAX_BODY / (1024 * 1024)) + " MB\n";
+      return false;
+    case 431:
+      refusal.status = 431;
+      refusal.status_text = "Request Header Fields Too Large";
+      refusal.body = "Request headers too large\n";
+      return false;
+    default:
+      refusal.status = 400;
+      refusal.status_text = "Bad Request";
+      refusal.body = "Incomplete or malformed request\n";
+      return false;
+  }
+  if (from_another_site(req)) {
+    LOG_INFO("M4 HTTP: refused a request from another web site (host \""
+             << req.host << "\", origin \"" << req.origin << "\")");
+    refusal.status = 403;
+    refusal.status_text = "Forbidden";
+    refusal.body =
+        "Request from another web site refused. To open this server under a "
+        "host name it does not know, use its IP address.\n";
+    return false;
+  }
   return true;
 }
 
@@ -703,13 +864,14 @@ M4HttpServer::HttpResponse M4HttpServer::handle_upload(const HttpRequest& req) {
 
   // Find end boundary
   std::string const end_delim = "\r\n" + delim;
-  size_t content_end = req.body.find(end_delim, content_start);
+  size_t const content_end = req.body.find(end_delim, content_start);
   if (content_end == std::string::npos) {
-    content_end = req.body.size();  // Take everything
+    resp.status = 400;
+    resp.status_text = "Bad Request";
+    resp.body = "Upload has no closing boundary";
+    return resp;
   }
-
-  std::string file_data =
-      req.body.substr(content_start, content_end - content_start);
+  size_t const file_size = content_end - content_start;
 
   // Write to SD directory
   try {
@@ -728,28 +890,46 @@ M4HttpServer::HttpResponse M4HttpServer::handle_upload(const HttpRequest& req) {
     // Create parent directories if needed
     std::filesystem::create_directories(dest.parent_path());
 
-    FILE* f = fopen(dest.string().c_str(), "wb");
+    // Write beside the target and move the finished file over it, so an upload
+    // that fails leaves the old file as it was. Listings skip dotfiles.
+    auto const part =
+        dest.parent_path() / ("." + dest.filename().string() + ".upload");
+    FILE* f = fopen(part.string().c_str(), "wb");
     if (!f) {
       resp.status = 500;
       resp.status_text = "Internal Server Error";
       resp.body = "Cannot create file";
       return resp;
     }
-    size_t const written = fwrite(file_data.data(), 1, file_data.size(), f);
-    if (written != file_data.size()) {
-      LOG_ERROR("M4 HTTP: short write uploading " << filename << " (" << written
-                                                  << "/" << file_data.size()
-                                                  << ")");
+    size_t const written =
+        fwrite(req.body.data() + content_start, 1, file_size, f);
+    bool const closed = fclose(f) == 0;  // may be where a full disk shows
+    std::error_code ec;
+    if (written != file_size || !closed) {
+      LOG_ERROR("M4 HTTP: could not write all of "
+                << filename << " (" << written << "/" << file_size << ")");
+      std::filesystem::remove(part, ec);
+      resp.status = 500;
+      resp.status_text = "Internal Server Error";
+      resp.body = "Could not write the file (disk full?)";
+      return resp;
     }
-    if (fclose(f) != 0) {
-      LOG_ERROR("M4 HTTP: fclose failed uploading " << filename);
+    std::filesystem::rename(part, dest, ec);
+    if (ec) {
+      LOG_ERROR("M4 HTTP: could not store " << filename << ": "
+                                            << ec.message());
+      resp.status = 500;
+      resp.status_text = "Internal Server Error";
+      resp.body = "Could not store the file: " + ec.message();
+      std::filesystem::remove(part, ec);
+      return resp;
     }
 
-    LOG_INFO("M4 HTTP: uploaded " << filename << " (" << file_data.size()
+    LOG_INFO("M4 HTTP: uploaded " << filename << " (" << file_size
                                   << " bytes)");
 
-    resp.body = "OK " + filename + " (" + std::to_string(file_data.size()) +
-                " bytes)\n";
+    resp.body =
+        "OK " + filename + " (" + std::to_string(file_size) + " bytes)\n";
     resp.content_type = "text/plain";
   } catch (const std::filesystem::filesystem_error& e) {
     resp.status = 500;
@@ -1222,10 +1402,7 @@ M4HttpServer::HttpResponse M4HttpServer::handle_request(
   if (req.method == "GET" || req.method == "HEAD") {
     HttpResponse resp;
     // All HTML pages served from the same SPA — JS handles navigation
-    if (req.path == "/" || req.path == "/index.html" ||
-        req.path == "/index.shtml" || req.path == "/files.shtml" ||
-        req.path == "/roms.shtml" || req.path == "/control.shtml" ||
-        req.path == "/settings.shtml" || req.path == "/upload.html") {
+    if (is_page_path(req.path)) {
       resp = handle_index(req);
     } else if (req.path == "/files") {
       resp = handle_files_api(req);
@@ -1269,7 +1446,6 @@ std::string M4HttpServer::format_response(const HttpResponse& resp) {
   out << "HTTP/1.1 " << resp.status << " " << resp.status_text << "\r\n";
   out << "Server: koncepcja-m4\r\n";
   out << "Connection: close\r\n";
-  out << "Access-Control-Allow-Origin: *\r\n";  // CORS for cpcxfer etc.
 
   if (resp.status == 302) {
     // For redirects, we need Location header — redirect to /
@@ -1506,54 +1682,16 @@ void M4HttpServer::run() {
         accept(server_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
     if (client == BAD_SOCK) continue;
 
-    std::string raw;
-    raw.reserve(4096);
-
     // Set a short timeout for reading
     DWORD timeout = 5000;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
                reinterpret_cast<const char*>(&timeout), sizeof(timeout));
 
-    char buf[4096];
-    bool headers_complete = false;
-    int content_remaining = 0;
-
-    while (true) {
-      int n = sock_recv(client, buf, sizeof(buf));
-      if (n <= 0) break;
-      raw.append(buf, static_cast<size_t>(n));
-
-      // Check if we have complete headers
-      if (!headers_complete) {
-        size_t hdr_end = raw.find("\r\n\r\n");
-        if (hdr_end != std::string::npos) {
-          headers_complete = true;
-          // Parse Content-Length to know how much body to expect
-          std::string lower = raw;
-          for (auto& c : lower)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          size_t cl_pos = lower.find("content-length: ");
-          if (cl_pos != std::string::npos) {
-            try {
-              content_remaining = std::stoi(raw.substr(cl_pos + 16));
-            } catch (const std::exception&) {
-              content_remaining = 0;
-            }
-          }
-          int body_so_far = static_cast<int>(raw.size() - (hdr_end + 4));
-          content_remaining -= body_so_far;
-        }
-      } else {
-        content_remaining -= n;
-      }
-
-      if (headers_complete && content_remaining <= 0) break;
-      if (raw.size() > MAX_REQ) break;
-    }
-
-    // Parse and handle
+    std::string raw;
+    int const received = receive_request(client, raw, running);
     HttpRequest req;
-    if (parse_request(raw, req)) {
+    HttpResponse refusal;
+    if (admit_request(received, raw, req, refusal)) {
       // WebSocket upgrade for live preview
       if (req.is_websocket_upgrade && req.path == "/ws/preview" &&
           !req.websocket_key.empty()) {
@@ -1617,6 +1755,10 @@ void M4HttpServer::run() {
           fclose(f);
         }
       }
+    } else if (!raw.empty()) {  // empty: a port probe or a spare connection
+      std::string const text = format_response(refusal);
+      sock_send(client, text.data(), static_cast<int>(text.size()));
+      drain_refused(client, running);
     }
 
     close_sock(client);
@@ -1732,8 +1874,14 @@ void M4HttpServer::run() {
         accept(server_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
     if (client < 0) continue;
 #ifdef __APPLE__
-    int nosigpipe = 1;
-    setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+    // macOS refuses the option on a connection the peer already reset; a send
+    // on that one would raise SIGPIPE and end the emulator.
+    int const nosigpipe = 1;
+    if (setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe,
+                   sizeof(nosigpipe)) != 0) {
+      close_sock(client);
+      continue;
+    }
 #endif
 
     // Set a read timeout
@@ -1741,47 +1889,10 @@ void M4HttpServer::run() {
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &recv_tv, sizeof(recv_tv));
 
     std::string raw;
-    raw.reserve(4096);
-    char buf[4096];
-    bool headers_complete = false;
-    int content_remaining = 0;
-
-    while (true) {
-      int const n = sock_recv(client, buf, sizeof(buf));
-      if (n <= 0) break;
-      raw.append(buf, static_cast<size_t>(n));
-
-      if (!headers_complete) {
-        size_t const hdr_end = raw.find("\r\n\r\n");
-        if (hdr_end != std::string::npos) {
-          headers_complete = true;
-          // clang-tidy FP — variable is mutated
-          // (out-param/compound-assign/loop/reference)
-          // NOLINTNEXTLINE(misc-const-correctness,performance-unnecessary-copy-initialization)
-          std::string lower = raw;
-          for (auto& c : lower)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          size_t const cl_pos = lower.find("content-length: ");
-          if (cl_pos != std::string::npos) {
-            try {
-              content_remaining = std::stoi(raw.substr(cl_pos + 16));
-            } catch (const std::exception&) {
-              content_remaining = 0;
-            }
-          }
-          int const body_so_far = static_cast<int>(raw.size() - (hdr_end + 4));
-          content_remaining -= body_so_far;
-        }
-      } else {
-        content_remaining -= n;
-      }
-
-      if (headers_complete && content_remaining <= 0) break;
-      if (static_cast<int>(raw.size()) > MAX_REQ) break;
-    }
-
+    int const received = receive_request(client, raw, running);
     HttpRequest req;
-    if (parse_request(raw, req)) {
+    HttpResponse refusal;
+    if (admit_request(received, raw, req, refusal)) {
       // WebSocket upgrade for live preview
       if (req.is_websocket_upgrade && req.path == "/ws/preview" &&
           !req.websocket_key.empty()) {
@@ -1867,6 +1978,10 @@ void M4HttpServer::run() {
           fclose(f);
         }
       }
+    } else if (!raw.empty()) {  // empty: a port probe or a spare connection
+      std::string const text = format_response(refusal);
+      sock_send(client, text.data(), static_cast<int>(text.size()));
+      drain_refused(client, running);
     }
 
     close_sock(client);

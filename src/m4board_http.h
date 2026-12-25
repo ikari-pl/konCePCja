@@ -68,11 +68,16 @@ class M4HttpServer {
     std::string path;          // /files?path=/
     std::string query_string;  // path=/ (decoded)
     std::string body;
-    int content_length = 0;
     std::string content_type;
     std::string boundary;  // multipart boundary
     bool is_websocket_upgrade = false;
     std::string websocket_key;  // Sec-WebSocket-Key header
+    // Who the request is addressed to and who made it (see from_another_site).
+    std::string host;
+    std::string origin;
+    std::string sec_fetch_site;
+    std::string sec_fetch_mode;
+    std::string sec_fetch_dest;
   };
 
   struct HttpResponse {
@@ -87,6 +92,11 @@ class M4HttpServer {
   };
 
   bool parse_request(const std::string& raw, HttpRequest& req);
+  // Turns what receive_request() returned into a request to serve, or fills
+  // `refusal` and returns false.
+  bool admit_request(int receive_status, const std::string& raw,
+                     HttpRequest& req, HttpResponse& refusal);
+  static bool from_another_site(const HttpRequest& req);
   HttpResponse handle_request(const HttpRequest& req);
 
   // Route handlers

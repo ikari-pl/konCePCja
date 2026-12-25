@@ -3,10 +3,15 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include "net_socket.h"
 
 // Build a command buffer and execute it.
 // Format: [size_prefix, cmd_lo, cmd_hi, data...]
@@ -37,6 +42,7 @@ static constexpr uint16_t C_READDIR = 0x4306;
 static constexpr uint16_t C_EOF = 0x4307;
 static constexpr uint16_t C_CD = 0x4308;
 static constexpr uint16_t C_FTELL = 0x430A;
+static constexpr uint16_t C_RENAME = 0x430F;
 static constexpr uint16_t C_FSIZE = 0x4311;
 static constexpr uint16_t C_READ2 = 0x4312;
 static constexpr uint16_t C_FSTAT = 0x4316;
@@ -1057,12 +1063,12 @@ TEST_F(M4BoardTest, CopyFileSuccess) {
     std::ofstream f(temp_dir / "source.txt");
     f << "copy me";
   }
-  // Build command: "source.txt\0dest.txt\0"
+  // The ROM's packet for |COPYF,"source.txt","dest.txt": last argument first.
   std::vector<uint8_t> data;
-  for (char c : std::string("source.txt"))
+  for (char c : std::string("dest.txt"))
     data.push_back(static_cast<uint8_t>(c));
   data.push_back(0);
-  for (char c : std::string("dest.txt"))
+  for (char c : std::string("source.txt"))
     data.push_back(static_cast<uint8_t>(c));
   data.push_back(0);
   send_command(C_COPYFILE, data);
@@ -1074,6 +1080,127 @@ TEST_F(M4BoardTest, CopyFileSuccess) {
   std::string content((std::istreambuf_iterator<char>(ifs)),
                       std::istreambuf_iterator<char>());
   EXPECT_EQ(content, "copy me");
+}
+
+// The packet the M4 ROM sends for |REN / |COPYF,"first","second": it puts the
+// last BASIC argument in front.
+static std::vector<uint8_t> rom_two_names(const std::string& first,
+                                          const std::string& second) {
+  std::string const s = second + '\0' + first + '\0';
+  return {s.begin(), s.end()};
+}
+
+static std::string file_text(const std::filesystem::path& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(ifs),
+          std::istreambuf_iterator<char>()};
+}
+
+// |REN,"new file","old file"
+TEST_F(M4BoardTest, RenameTakesTheNewNameThenTheOld) {
+  std::ofstream(temp_dir / "a.bak") << "text";
+  send_command(C_RENAME, rom_two_names("a2.bak", "a.bak"));
+  EXPECT_EQ(g_m4board.response[3], 0);
+  EXPECT_FALSE(std::filesystem::exists(temp_dir / "a.bak"));
+  EXPECT_EQ(file_text(temp_dir / "a2.bak"), "text");
+}
+
+TEST_F(M4BoardTest, RenameNeverReplacesAnotherFile) {
+  std::ofstream(temp_dir / "keep.txt") << "hello";
+  std::ofstream(temp_dir / "new.txt") << "other";
+  send_command(C_RENAME, rom_two_names("new.txt", "keep.txt"));
+  EXPECT_NE(g_m4board.response[3], 0);
+  EXPECT_EQ(file_text(temp_dir / "keep.txt"), "hello");
+  EXPECT_EQ(file_text(temp_dir / "new.txt"), "other");
+}
+
+// On a host that ignores case, the new name can be the very file being renamed.
+TEST_F(M4BoardTest, RenameToAnotherCaseIsNoConflict) {
+  std::ofstream(temp_dir / "demo.bas") << "text";
+  send_command(C_RENAME, rom_two_names("DEMO.BAS", "demo.bas"));
+  EXPECT_EQ(g_m4board.response[3], 0);
+  auto const it = std::filesystem::directory_iterator(temp_dir);
+  ASSERT_NE(it, std::filesystem::directory_iterator());
+  EXPECT_EQ(file_text(it->path()), "text");
+}
+
+// The ROM's fread asks for 0x800 bytes and copies 0x800 bytes without looking
+// at a length, so a short answer would put the wrong bytes in memory.
+TEST_F(M4BoardTest, ReadAnswersAWholeRomChunk) {
+  std::string data(9000, '\0');
+  for (size_t i = 0; i < data.size(); i++)
+    data[i] = static_cast<char>((i * 7) + (i >> 8));
+  std::ofstream(temp_dir / "big.bin", std::ios::binary) << data;
+
+  std::vector<uint8_t> open_cmd = {1};
+  for (char c : std::string("big.bin"))
+    open_cmd.push_back(static_cast<uint8_t>(c));
+  open_cmd.push_back(0);
+  send_command(C_OPEN, open_cmd);
+  ASSERT_EQ(g_m4board.response[4], 0);
+  uint8_t const fd = g_m4board.response[3];
+
+  std::string got;
+  while (got.size() < data.size()) {
+    size_t const n = std::min<size_t>(0x800, data.size() - got.size());
+    send_command(C_READ, {fd, static_cast<uint8_t>(n & 0xFF),
+                          static_cast<uint8_t>(n >> 8)});
+    ASSERT_EQ(g_m4board.response[3], 0);
+    ASSERT_EQ(g_m4board.response_len, static_cast<int>(4 + n));
+    got.append(reinterpret_cast<const char*>(g_m4board.response + 4), n);
+  }
+  EXPECT_TRUE(got == data);
+}
+
+TEST_F(M4BoardTest, ConfigStaysInsideItsBuffer) {
+  std::vector<uint8_t> data(4001, 0x41);
+  data[0] = 126;  // offset: two bytes fit
+  send_command(C_CONFIG, data);
+  EXPECT_EQ(g_m4board.response[0], 0x00);
+  EXPECT_EQ(g_m4board.config_buf[125], 0);
+  EXPECT_EQ(g_m4board.config_buf[126], 0x41);
+  EXPECT_EQ(g_m4board.config_buf[127], 0x41);
+
+  for (int const offset : {128, 129, 255}) {
+    data[0] = static_cast<uint8_t>(offset);
+    send_command(C_CONFIG, data);
+    EXPECT_EQ(g_m4board.response[0], 0xFF) << offset;
+  }
+  EXPECT_TRUE(g_m4board.dir_entries.empty());
+}
+
+// The peer hangs up; what the CPC sends after that is an error it can see.
+TEST_F(M4BoardTest, NetSendToAClosedPeerIsAnError) {
+  ASSERT_TRUE(net::startup());
+  net::Socket listener = net::kInvalidSocket;
+  int port = 42600;
+  for (; port < 42700 && listener == net::kInvalidSocket; port++)
+    listener = net::listen_loopback(port, 1);
+  ASSERT_NE(listener, net::kInvalidSocket);
+  port--;
+
+  send_command(C_NETSOCKET, {0, 0, 6});
+  uint8_t const slot = g_m4board.response[3];
+  ASSERT_NE(slot, 0xFF);
+  send_command(C_NETCONNECT,
+               {slot, 127, 0, 0, 1, static_cast<uint8_t>(port >> 8),
+                static_cast<uint8_t>(port & 0xFF)});
+  ASSERT_EQ(g_m4board.response[3], 0);
+  ASSERT_TRUE(net::wait_readable(listener, 5000));
+  net::Socket const peer = net::accept_client(listener);
+  ASSERT_NE(peer, net::kInvalidSocket);
+  net::close_socket(peer);
+
+  uint8_t status = 0;
+  for (int i = 0; i < 100 && status == 0; i++) {
+    send_command(C_NETSEND, {slot, 1, 0, 'x'});
+    status = g_m4board.response[3];
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_EQ(status, 0xFF);
+  send_command(C_NETCLOSE, {slot});
+  net::close_socket(listener);
+  net::cleanup();
 }
 
 TEST_F(M4BoardTest, CopyFileMissingSource) {

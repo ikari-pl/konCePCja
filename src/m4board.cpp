@@ -10,6 +10,7 @@
 #include <system_error>
 
 #include "disk_file_editor.h"
+#include "hw/m4.h"
 #include "hw_views.h"
 #include "koncepcja.h"
 #include "log.h"
@@ -104,6 +105,9 @@ static constexpr uint16_t C_ROMLOW = 0x433D;
 static constexpr uint16_t C_ROMCP = 0x43FC;
 static constexpr uint16_t C_ROMWRITE = 0x43FD;
 static constexpr uint16_t C_CONFIG = 0x43FE;
+
+// The Device serves the whole answer, so it must be as large as our buffer.
+static_assert(M4Board::RESPONSE_SIZE == M4_RESPONSE_SIZE);
 
 // Response status codes
 static constexpr uint8_t M4_OK = 0x00;
@@ -1096,16 +1100,17 @@ void cmd_rename() {
     respond_error("Read-only container");
     return;
   }
-  // Protocol: [size, cmd_lo, cmd_hi, "newname\0oldname\0"]
-  // cmd_buf[3..] = "newname\0oldname\0"
-  std::string const newname = extract_string(g_m4board.cmd_buf, 3);
+  // Protocol: [size, cmd_lo, cmd_hi, "oldname\0newname\0"]
+  // |REN takes "new","old", and the ROM (rename_file) puts the last BASIC
+  // argument first in the packet.
+  std::string const oldname = extract_string(g_m4board.cmd_buf, 3);
   // Find the second string after the first null terminator
-  size_t const old_offset = 3 + newname.size() + 1;
-  if (old_offset >= g_m4board.cmd_buf.size()) {
-    respond_error("Missing old name");
+  size_t const new_offset = 3 + oldname.size() + 1;
+  if (new_offset >= g_m4board.cmd_buf.size()) {
+    respond_error("Missing new name");
     return;
   }
-  std::string const oldname = extract_string(g_m4board.cmd_buf, old_offset);
+  std::string const newname = extract_string(g_m4board.cmd_buf, new_offset);
 
   std::string const resolved_old = resolve_path(oldname);
   std::string const resolved_new = resolve_path(newname);
@@ -1115,6 +1120,14 @@ void cmd_rename() {
   }
 
   try {
+    // rename() replaces an existing file; the board's FatFs refuses
+    // (FR_EXIST). The same file under another case is not a conflict.
+    if (std::filesystem::exists(resolved_old) &&
+        std::filesystem::exists(resolved_new) &&
+        !std::filesystem::equivalent(resolved_old, resolved_new)) {
+      respond_error("File exists");
+      return;
+    }
     std::filesystem::rename(resolved_old, resolved_new);
     respond_ok();
   } catch (const std::exception& e) {
@@ -1743,6 +1756,28 @@ void sock_set_nonblocking(M4Board::socket_t s) {
 }
 }  // namespace
 
+// A send() to a peer that went away must fail with EPIPE, not kill the
+// emulator with SIGPIPE: a flag per send, or an option per socket on macOS.
+// False when macOS refuses the option (the peer already reset the connection);
+// such a socket must not be used.
+#if defined(_WIN32) || defined(__APPLE__)
+static constexpr int kSendFlags = 0;
+#else
+static constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+
+namespace {
+bool sock_no_sigpipe(M4Board::socket_t s) {
+#ifdef __APPLE__
+  int one = 1;
+  return setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
+#else
+  (void)s;
+  return true;
+#endif
+}
+}  // namespace
+
 namespace {
 void m4_close_all_sockets() {
   // socket_t is int on POSIX but UINT_PTR-wide on Windows — never int&.
@@ -1788,7 +1823,11 @@ void cmd_netsocket() {
   }
 
   // Create a TCP socket (CPC software always wants AF_INET + SOCK_STREAM)
-  M4Board::socket_t const s = socket(AF_INET, SOCK_STREAM, 0);
+  M4Board::socket_t s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s != M4Board::INVALID_SOCK && !sock_no_sigpipe(s)) {
+    sock_close(s);
+    s = M4Board::INVALID_SOCK;
+  }
   if (s == M4Board::INVALID_SOCK) {
     g_m4board.response[0] = M4_OK;
     g_m4board.response[1] = 0;
@@ -1951,7 +1990,7 @@ void cmd_netsend() {
     int const sent =
         send(g_m4board.sockets[slot],
              reinterpret_cast<const char*>(g_m4board.cmd_buf.data() + 6),
-             static_cast<int>(to_send), 0);
+             static_cast<int>(to_send), kSendFlags);
     g_m4board.response[3] = (sent > 0) ? 0 : 0xFF;
   } else {
     g_m4board.response[3] = 0;
@@ -2249,9 +2288,13 @@ void cmd_netaccept() {
 #else
   socklen_t plen = sizeof(peer);
 #endif
-  M4Board::socket_t const client =
+  M4Board::socket_t client =
       accept(g_m4board.sockets[slot], reinterpret_cast<struct sockaddr*>(&peer),
              &plen);
+  if (client != M4Board::INVALID_SOCK && !sock_no_sigpipe(client)) {
+    sock_close(client);  // already gone: keep waiting for another
+    client = M4Board::INVALID_SOCK;
+  }
 
   if (client == M4Board::INVALID_SOCK) {
     // No client waiting — return "accept in progress"
@@ -2349,7 +2392,7 @@ void cmd_copybuf() {
   // The "internal buffer" in our implementation IS the response buffer
   // (HTTPGETMEM writes data at response[5]). The CPC reads it via COPYBUF
   // with an offset into that data region.
-  // Since our response buffer is only 1.5KB, clamp the copy.
+  // Clamp the copy to what the response buffer holds.
   int const data_start = 5 + static_cast<int>(offset);
   int available = g_m4board.response_len - data_start;
   available = std::max(available, 0);
@@ -2375,7 +2418,9 @@ void cmd_copybuf() {
 
 namespace {
 void cmd_copyfile() {
-  // Protocol: [size, cmd_lo, cmd_hi, srcfile\0destfile\0]
+  // Protocol: [size, cmd_lo, cmd_hi, destfile\0srcfile\0]
+  // |COPYF takes "src","dest", and the ROM (copy_file) puts the last BASIC
+  // argument first in the packet.
   // Returns response[3] = 0 (OK) or error string
   if (g_m4board.sd_root_path.empty()) {
     respond_error("No SD path");
@@ -2383,11 +2428,11 @@ void cmd_copyfile() {
   }
 
   // Extract two null-terminated strings
-  std::string const src = extract_string(g_m4board.cmd_buf, 3);
-  size_t const src_end = 3 + src.size() + 1;  // past the null terminator
-  std::string dst;
-  if (src_end < g_m4board.cmd_buf.size()) {
-    dst = extract_string(g_m4board.cmd_buf, static_cast<int>(src_end));
+  std::string const dst = extract_string(g_m4board.cmd_buf, 3);
+  size_t const dst_end = 3 + dst.size() + 1;  // past the null terminator
+  std::string src;
+  if (dst_end < g_m4board.cmd_buf.size()) {
+    src = extract_string(g_m4board.cmd_buf, dst_end);
   }
   if (src.empty() || dst.empty()) {
     respond_error("Missing src or dest filename");
@@ -2590,6 +2635,10 @@ void cmd_config() {
     return;
   }
   uint8_t const config_offset = g_m4board.cmd_buf[3];
+  if (config_offset >= M4Board::CONFIG_SIZE) {
+    respond_error();
+    return;
+  }
   size_t const data_len = g_m4board.cmd_buf.size() - 4;
 
   // Store in local config buffer

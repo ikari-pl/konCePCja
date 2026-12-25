@@ -62,13 +62,18 @@ not need its own `romdis` for the ROM body, since it *is* a normal banked
 expansion ROM. `romdis` remains available for the response window if a build
 serves it from Device RAM rather than by mutating the attached image (below).
 
-**The response window.** Command results appear in a **1.5 KB** region
-(`RESPONSE_SIZE = 0x600`) at ROM offset **`0x2800`**, which maps to CPC
+**The response window.** Command results appear in a **2.5 KB** region
+(`RESPONSE_SIZE = 0xA00`) at ROM offset **`0x2800`**, which maps to CPC
 **`&E800`** when the M4 ROM is paged in; the ROM's link table at `&FF02` points
 there (`m4board_write_response`, `:2786`; `rom_base + 0x2800`). The ROM reads
 command-specific data from window offset **+3** (`respond_ok`, `:169`); the
 response layout is `[status, len_lo, len_hi, data…]` with `status = 0x00` OK /
-`0xFF` error at +0 and a command-level marker at +3.
+`0xFF` error at +0 and a command-level marker at +3. The size matters: the
+ROM's `fread` asks `C_READ` for up to `0x800` bytes and copies that many from
++4 without looking at a length, and `C_READ2` puts 8 bytes in front of its
+data, so a smaller window would load files wrongly. The ROM reserves `0xC00`
+bytes (`&E800-&F3FF`) but keeps its own workspace from `+0xA00` (`&F200`),
+which the overlay leaves alone.
 
 - **Busy sentinel** (`beads-315e`). While a command is latched and the host
   coprocessor has not yet answered (`busy = 1`), a read of the status byte at
@@ -81,8 +86,8 @@ response layout is `[status, len_lo, len_hi, data…]` with `status = 0x00` OK /
 - **Device RAM overlaying ROM.** The response window is **device state**, not
   part of the attached ROM image. The golden master mutates the ROM image in
   place (`memcpy(rom_base + 0x2800, response, len)`), which works only because
-  the image is writable host memory. The Device instead owns a `response[0x600]`
-  buffer and overlays it on reads to `&E800..&EDFF` while the M4 slot is
+  the image is writable host memory. The Device instead owns a `response[0xA00]`
+  buffer and overlays it on reads to `&E800..&F1FF` while the M4 slot is
   selected — asserting `romdis` for exactly that window and driving the response
   byte, the mf2-device.md §1 pattern (an expansion silencing the internal decode
   and driving its own byte; two-phase settling is safe because the read holds
@@ -130,7 +135,7 @@ CPC, precisely as the real board holds the CPC off while its MCU works.
    check).
 3. **Complete (host → Device).**
    `m4_complete_response(dev, const uint8_t* buf, uint16_t len)` copies the
-   result into the Device's `response[0x600]` window and clears `busy`. Length
+   result into the Device's `response[0xA00]` window and clears `busy`. Length
    is clamped to `RESPONSE_SIZE` (`:2791`).
 4. **Read-back (in tick).** Subsequent CPU reads of `&E800..` return the window
    bytes via the §2 overlay. The ROM then does its `LDIR` from `rom_response+3`
@@ -165,9 +170,10 @@ Free functions over caller-owned state (`m4_state_size` / `m4_init` /
 - **Peek:** `M4Regs { plugged, slot, busy, cmd_count, response_len, last_op }`.
 
 **Serialization.** Device state = the command **accumulator** bytes, the
-**pending mailbox**, the **`busy`** flag, the **`response[0x600]`** window +
+**pending mailbox**, the **`busy`** flag, the **`response[0xA00]`** window +
 `response_len`, and the **`config_buf[128]`** overlay — the in-flight protocol
-state, versioned per hw-spec §9. **NOT serialized:** the attached ROM image
+state, versioned per hw-spec §9 (version 1 had a `0x600` byte window and still
+loads, `m4_state_fits`). **NOT serialized:** the attached ROM image
 (wiring); and everything host-side — the open `FILE*` handles, the SD root
 path, `current_dir`, directory-listing cursor, DSK-container browse state, TCP
 sockets, activity/LED counters. Those live in the host bridge (the current

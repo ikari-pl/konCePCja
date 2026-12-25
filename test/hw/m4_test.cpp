@@ -8,7 +8,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "hw/board.h"
@@ -270,6 +272,68 @@ TEST(M4, BusyStatusByteReadsFfUntilTheResponseLands) {
   m4_peek(&rig.m4, &r);
   EXPECT_EQ(r.busy, 0);
   EXPECT_EQ(rom_read(rig, 0xE800), 0x00) << "answer landed: real status";
+}
+
+// The largest answer the M4 ROM asks for: C_READ2's 8 bytes and 0x800 of data.
+// Its tail is under the busy sentinel like the rest of the window.
+TEST(M4, AWholeRomChunkFitsTheResponseWindow) {
+  M4Rig rig;
+  make_rig(rig);
+  page_m4_rom(rig);
+
+  std::vector<uint8_t> resp(0x808, 0x00);
+  resp.back() = 0xA7;
+  m4_complete_response(&rig.m4, resp.data(),
+                       static_cast<uint16_t>(resp.size()));
+  EXPECT_EQ(rom_read(rig, 0xE800 + 0x807), 0xA7);
+  EXPECT_EQ(rom_read(rig, 0xE800 + 0x808), 0x5A) << "past the answer: ROM";
+
+  io_write(rig, 0xFE00, 0x02);
+  io_write(rig, 0xFE00, 0x12);
+  io_write(rig, 0xFE00, 0x43);
+  io_write(rig, 0xFC00, 0x00);
+  EXPECT_EQ(rom_read(rig, 0xE800 + 0x807), 0xFF) << "busy";
+  EXPECT_EQ(rom_read(rig, 0xF200), 0x5A) << "the ROM's own workspace";
+}
+
+// A state saved when the response window was 0x600 bytes still loads.
+TEST(M4, LoadsAStateWithTheSmallerResponseWindow) {
+  M4Rig rig;
+  make_rig(rig);
+  page_m4_rom(rig);
+  const std::vector<uint8_t> resp(M4_RESPONSE_SIZE, 0xC3);
+  m4_complete_response(&rig.m4, resp.data(), M4_RESPONSE_SIZE);
+  const uint8_t cfg[2] = {0x11, 0x22};
+  m4_write_config(&rig.m4, cfg, 2);
+
+  std::vector<uint8_t> blob(rig.m4.state_size(rig.m4.self));
+  rig.m4.save(rig.m4.self, blob.data());
+  ASSERT_TRUE(m4_state_fits(blob.data(), blob.size()));
+
+  // Rebuild the older layout: version 1, a window 0x400 bytes shorter.
+  const auto at =
+      std::search(blob.begin(), blob.end(), resp.begin(), resp.end()) -
+      blob.begin();
+  std::vector<uint8_t> old = blob;
+  old[0] = 1;
+  old.erase(old.begin() + at + 0x600, old.begin() + at + M4_RESPONSE_SIZE);
+  const uint16_t old_len = 0x600;
+  std::memcpy(&old[static_cast<size_t>(at) + 0x600], &old_len, 2);
+  ASSERT_TRUE(m4_state_fits(old.data(), old.size()));
+  EXPECT_FALSE(m4_state_fits(old.data(), old.size() - 1));
+  EXPECT_FALSE(m4_state_fits(old.data(), blob.size()));
+
+  M4Rig to;
+  make_rig(to);
+  page_m4_rom(to);
+  to.m4.load(to.m4.self, old.data());
+  M4Regs r{};
+  m4_peek(&to.m4, &r);
+  EXPECT_EQ(r.response_len, 0x600);
+  EXPECT_EQ(rom_read(to, 0xEDFF), 0xC3);
+  EXPECT_EQ(rom_read(to, 0xEE00), 0x5A);
+  EXPECT_EQ(rom_read(to, 0xF400), 0x11);
+  EXPECT_EQ(rom_read(to, 0xF401), 0x22);
 }
 
 TEST(M4, ConfigWindowOverlaysAtF400) {

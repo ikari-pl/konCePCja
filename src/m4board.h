@@ -31,7 +31,9 @@ struct M4Board {
   bool cmd_pending = false;
 
   // Response buffer (written to ROM overlay at &E800)
-  static constexpr int RESPONSE_SIZE = 0x600;  // 1.5KB
+  // The size of the M4 Device's window (M4_RESPONSE_SIZE in hw/m4.h). It must
+  // hold the 0x800 bytes the ROM asks for at a time, plus C_READ2's 8 in front.
+  static constexpr int RESPONSE_SIZE = 0xA00;
   uint8_t response[RESPONSE_SIZE] = {};
   int response_len = 0;
 

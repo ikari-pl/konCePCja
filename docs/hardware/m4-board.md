@@ -109,7 +109,7 @@ All command codes have the high byte &43.
 | 0x4308 | C_CD           | [dirname\0]                              | [status]                              |
 | 0x4309 | C_FREE         | (none)                                   | ["\r\n%iK free\r\n\r\n"]             |
 | 0x430E | C_ERASEFILE    | [filename\0]                             | [status]                              |
-| 0x430F | C_RENAME       | [newname\0oldname\0]                     | [status] [ascii_error]                |
+| 0x430F | C_RENAME       | [oldname\0newname\0]                     | [status] [ascii_error]                |
 | 0x4310 | C_MAKEDIR      | [dirname\0]                              | [status]                              |
 | 0x4313 | C_GETPATH      | (none)                                   | [ascii_path]                          |
 | 0x4316 | C_FSTAT        | [path\0]                                 | [err] [size4] [date2] [time2] [attr] [name] |
@@ -183,6 +183,16 @@ values:
 Common combinations:
 - **LOAD/RUN**: mode = 0x01 (FA_READ)
 - **SAVE**: mode = 0x0A (FA_WRITE | FA_CREATE_ALWAYS)
+
+### Order of the two names
+
+The packets carry the last BASIC argument first: the ROM's `rename_file` and
+`copy_file` read the string at `(IX+0)`, then the one at `(IX+2)`, and an RSX
+gets its arguments last to first. So `|REN,"new","old"` arrives as
+`old\0new\0`, and `|COPYF,"src","dest"` (C_COPYFILE, 0x432A) as
+`dest\0src\0`. The command table in m4info.txt lists both the other way
+round. C_RENAME refuses a new name that is already another file, as FatFs does
+(FR_EXIST).
 
 ### Error response format
 
