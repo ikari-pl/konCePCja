@@ -50,13 +50,9 @@ SDL_Surface* vid = nullptr;
 }  // namespace
 // the video surface scaled with same format as pub
 extern SDL_Surface* scaled;
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 SDL_Surface* scaled = nullptr;
 // the video surface shown by the plugin to the application
 extern SDL_Surface* pub;
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 SDL_Surface* pub = nullptr;
 
 namespace {
@@ -114,8 +110,6 @@ bool g_ring_active = false;
 // is the plugin's CPC source surface (the Z80's historical write target).  We
 // keep it as the render-private copy destination and allocate three matching
 // write buffers.  Returns the Z80's initial write surface.
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 SDL_Surface* video_ring_init(SDL_Surface* frontend) {
   video_ring_shutdown();  // free any prior ring (restyle path)
   if (!frontend) return frontend;
@@ -153,8 +147,6 @@ SDL_Surface* video_ring_init(SDL_Surface* frontend) {
 // atomic exchange keeps {write, front, shared} a permutation of {0,1,2}, so the
 // new write buffer is never the one the render thread holds.  Returns the new
 // write surface; the caller assigns back_surface to it.
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 SDL_Surface* video_ring_publish() {
   if (!g_ring_active) return g_frontend;
   int const prev = g_ring_shared.exchange(g_ring_write | RING_DIRTY,
@@ -181,8 +173,6 @@ void video_ring_present() {
 // The surface the render thread should read/write for the displayed frame
 // (OSD text, window screenshots, dock preview, thumbnails).  Equals the
 // plugin's front-end surface, now holding the most-recently-presented frame.
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 SDL_Surface* video_render_surface() { return g_frontend; }
 
 void video_ring_shutdown() {
@@ -291,8 +281,8 @@ uintptr_t video_make_rgba_texture(const unsigned char* rgba, int w, int h) {
 void video_free_rgba_texture(uintptr_t tex) {
   if (!tex) return;
   if (using_sdl_renderer && renderer) {
-    // NOLINTNEXTLINE(performance-no-int-to-ptr): intentional integer->pointer
-    // for an opaque host handle
+    // An opaque host handle.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
     SDL_DestroyTexture(reinterpret_cast<SDL_Texture*>(tex));
     return;
   }
@@ -362,8 +352,6 @@ bool video_capture_cpc_thumbnail(const std::string& path, int max_w) {
   return true;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 bool video_load_rgba_thumbnail(const std::string& path,
                                std::vector<unsigned char>& rgba, int& w,
                                int& h) {
@@ -442,8 +430,6 @@ void video_take_pending_window_screenshot() {
 #endif
 
 // Returns a bpp compatible with the renderer
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 int renderer_bpp(SDL_Renderer* sdl_renderer) {
   (void)sdl_renderer;
   return 32;
@@ -1839,12 +1825,8 @@ void headless_close() {
  *
  * Only exposed for testing purposes. Shouldn't be used outside of video.cpp
  */
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 // Test seam for compute_scale(): where the CPC image lands inside the window
 // is otherwise reachable only through a plugin flip.
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void compute_scale_for_tests(video_plugin* t, int w, int h) {
   compute_scale(t, w, h);
 }
@@ -1912,21 +1894,15 @@ void resize_window_for_chrome() {
 }
 }  // namespace
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void video_hold_window_size(int ms) {
   Uint64 const until = SDL_GetTicks() + static_cast<Uint64>(ms);
   if (until > s_hold_window_size_until) s_hold_window_size_until = until;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 bool video_window_size_held() {
   return SDL_GetTicks() < s_hold_window_size_until;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void video_begin_fit_chrome_preserve() {
   if (!mainSDLWindow) return;
   s_fit_chrome_before = topbar_height + bottombar_height;
@@ -1940,8 +1916,6 @@ void video_begin_fit_chrome_preserve() {
   s_fit_chrome_preserve_deadline = SDL_GetTicks() + 750;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void video_maybe_apply_fit_chrome_preserve() {
   if (!s_fit_chrome_preserve || !mainSDLWindow) return;
   // Wait out the settle budget so both topbar and bottombar have a chance to
@@ -1963,12 +1937,8 @@ void video_maybe_apply_fit_chrome_preserve() {
   }
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void video_apply_pending_chrome_resize() { resize_window_for_chrome(); }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 // Derived window size: the emulated screen at the current scale plus the
 // chrome.  False in Fit scale mode, where no fixed size follows from it.
 bool video_derived_window_size(int& out_w, int& out_h) {
@@ -1978,8 +1948,6 @@ bool video_derived_window_size(int& out_w, int& out_h) {
 // Fit mode (scr_scale = 0) has no derived size — the window is whatever the
 // user dragged it to.  A fresh window still needs *a* correctly-proportioned
 // size to start from, so fall back to 1x plus chrome.
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units; internal linkage would break the link
 void video_default_window_size(int& out_w, int& out_h) {
   window_size_for_factor(1.f, out_w, out_h);
 }
@@ -1998,8 +1966,6 @@ void video_default_window_size(int& out_w, int& out_h) {
 // side is bounded by height, not by ratio: wide-but-short is a squish whatever
 // its exact ratio.  The plugin-init letterbox shape itself (768:270 at any
 // scale) is rejected outright, tall or not.
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 bool video_persisted_window_size_is_sane(unsigned int w, unsigned int h) {
   constexpr double kMinAspect = 0.9;
   constexpr double kMaxAspect = 2.2;
@@ -2023,8 +1989,6 @@ bool video_persisted_window_size_is_sane(unsigned int w, unsigned int h) {
 // window's size belongs to the display, not the user, so it — like a
 // degenerate size — leaves the outputs untouched and returns false.  Pure so
 // the fullscreen branch is testable without putting a window into fullscreen.
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 bool video_windowed_geometry(Uint64 window_flags, int w, int h,
                              unsigned int& out_w, unsigned int& out_h) {
   if ((window_flags & SDL_WINDOW_FULLSCREEN) != 0) return false;
@@ -2034,8 +1998,6 @@ bool video_windowed_geometry(Uint64 window_flags, int w, int h,
   return true;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 bool video_capture_windowed_geometry(SDL_Window* win, unsigned int& out_w,
                                      unsigned int& out_h) {
   if (win == nullptr) return false;
@@ -2051,8 +2013,6 @@ bool video_capture_windowed_geometry(SDL_Window* win, unsigned int& out_w,
 // this reinit (CPC.win_w/win_h, recorded by video_shutdown() or loaded from the
 // config) when it is sane; only a genuinely fresh window — or a degenerate
 // persisted size — falls back to the 1x default.
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void video_reinit_window_size(int& out_w, int& out_h) {
   if (video_derived_window_size(out_w, out_h)) return;
   if (video_persisted_window_size_is_sane(CPC.win_w, CPC.win_h)) {
@@ -2063,8 +2023,6 @@ void video_reinit_window_size(int& out_w, int& out_h) {
   }
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void video_fit_window_to_screen() {
   if (!mainSDLWindow) return;
   int w = 0;
@@ -2072,8 +2030,6 @@ void video_fit_window_to_screen() {
   if (compute_window_size(w, h)) SDL_SetWindowSize(mainSDLWindow, w, h);
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void video_set_topbar(SDL_Surface* surface, int height) {
   if (!mainSDLWindow) return;
   topbar_surface = surface;
@@ -2302,8 +2258,6 @@ video_plugin video_headless_plugin() {
           nullptr};
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 std::vector<video_plugin> video_plugin_list = {
     // scr_style is an index into this list: append at the end and keep every
     // place. Hidden entries stay for configurations that name them; the

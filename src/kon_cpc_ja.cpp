@@ -317,8 +317,6 @@ uint64_t perfFreq;  // host_perf_frequency() — ticks per second
 
 uint64_t perfTicksTargetFPS;  // next 1-second FPS sample point
 }  // namespace
-// NOLINTNEXTLINE(misc-use-internal-linkage): dwFPS is referenced cross-TU
-// (tape_line_in.cpp); per-file check can't see the other TU
 dword dwFPS, dwFrameCount;
 namespace {
 dword dwXScale, dwYScale;
@@ -395,8 +393,6 @@ byte* pbMF2ROMbackup = nullptr;
 byte* pbMF2ROM = nullptr;
 }  // namespace
 extern std::vector<byte> pbTapeImage;
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 std::vector<byte> pbTapeImage;
 // `keyboard_matrix` is the pending/authoritative key state: every writer (main
 // thread SDL/virtual keys, IPC thread, Z80-thread autotype) mutates it.
@@ -504,8 +500,6 @@ char chAppPath[_MAX_PATH + 1];
 namespace {
 std::filesystem::path binPath;  // Where the binary is
 }  // namespace
-// NOLINTNEXTLINE(misc-use-internal-linkage): chROMFile is referenced cross-TU
-// (subcycle_bridge.cpp); per-file check can't see the other TU
 std::string chROMFile[4] = {"cpc464.rom", "cpc664.rom", "cpc6128.rom",
                             "system.cpr"};
 
@@ -579,12 +573,8 @@ std::string g_config_file;
 std::recursive_mutex g_config_save_mutex;
 }  // namespace
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 bool koncpc_config_loaded() { return g_config_loaded; }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void koncpc_capture_config_intent() {
   g_cfg_intent_printer = CPC.printer;
   g_cfg_intent_scr_window = CPC.scr_window;
@@ -593,8 +583,6 @@ void koncpc_capture_config_intent() {
   g_cfg_intent_serial = CPC.devices.serial;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 bool koncpc_save_configuration_preserving_intent() {
   if (!g_config_loaded) return false;
   // Serialize against every other save path — see g_config_save_mutex.
@@ -795,8 +783,6 @@ void print(byte* pbAddr, const char* pchStr, bool bolColour) {
 
   // White truncates to all-ones at every depth; 8-bit palettized surfaces
   // ask SDL for the palette entry instead.
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
   uint32_t colour = bolColour ? 0xffffffffu : 0u;
   if (CPC.scr_bpp == 8) {
     colour = bolColour ? host_surface_map_rgb(back_surface, 255, 255, 255)
@@ -1049,8 +1035,6 @@ void reload_input_mapper() {
 }  // namespace
 
 // Main thread only: the key-event handler that reads these maps runs there too.
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void koncpc_reload_host_keymap() {
   if (CPC.InputMapper == nullptr) return;
   // A host key held across the switch was pressed through the old map and
@@ -1657,8 +1641,6 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   return BinLoadResult::Ok;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16) {
   // The firmware builds its RAM jumpblock from RST 1 (LOW JUMP, &CF) and JP
   // (&C3) entries; zeroed or random RAM holds neither. Until the firmware has
@@ -1679,8 +1661,6 @@ bool koncpc_firmware_jumpblock_built(const byte* now, const byte* at_power_on) {
          std::memcmp(now, at_power_on, kJumpblockProbe) != 0;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 bool koncpc_firmware_jumpblock_ready() {
   byte now[kJumpblockProbe];
   for (size_t i = 0; i < kJumpblockProbe; ++i)
@@ -1688,8 +1668,6 @@ bool koncpc_firmware_jumpblock_ready() {
   return koncpc_firmware_jumpblock_built(now, g_jumpblock_at_power_on);
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void koncpc_inject_launch_regs(t_z80regs& regs, word entry,
                                byte opcode_at_bd16) {
   if (koncpc_firmware_jumpblock_present(opcode_at_bd16)) {
@@ -1712,8 +1690,6 @@ void koncpc_inject_launch_regs(t_z80regs& regs, word entry,
 // to the entry point behind the firmware's back, with a faked BASIC return
 // stack, left the interrupt-driven keyboard scan dead — a game reading keys
 // through KM READ CHAR never saw one (beads-scrl).
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 void koncpc_firmware_launch_regs(t_z80regs& regs, word entry) {
   constexpr byte kNoRomSelect = 0xFF;
   regs.HL.w.l = entry;
@@ -3653,8 +3629,6 @@ std::string getConfigurationFilename(bool forWrite) {
   return "";
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 const std::string& koncpc_config_file() { return g_config_file; }
 std::string koncpc_config_save_target(const std::string& path) {
   // A session started with -c saves to that file, also when it was not there
@@ -4563,8 +4537,6 @@ void koncpc_queue_virtual_keys(const std::string& text) {
 // then SDL_Delay(20)'d, which is a hope rather than a guarantee -- on a busy
 // frame the Z80 thread is still inside the renderer when the surface goes away.
 // Same contract emulator_reset() needs (see CpcPauseLease).
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 unsigned int koncpc_fullscreen_toggle_target(
     int pending_request, unsigned int scr_window,
     std::optional<bool> window_is_fullscreen) {
@@ -4582,8 +4554,6 @@ unsigned int koncpc_fullscreen_toggle_target(
   return current ? 0u : 1u;
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
 std::optional<bool> koncpc_main_window_is_fullscreen() {
 #ifdef KONCPC_SDL
   if (mainSDLWindow == nullptr) return std::nullopt;
