@@ -1,5 +1,5 @@
 /* video.cpp — Gate Array video pixel path. See docs/hardware/video-device.md.
- * Decode formulas + palette taken from the legacy renderer; pixel-exact. */
+ * The decode rules and the palette are those of docs/hardware/gate-array.md. */
 
 #include "video.h"
 
@@ -46,7 +46,7 @@ int vid_decode(uint8_t mode, uint8_t b, uint8_t pens_out[8]) {
   // Pen-plane bit significance follows the real Gate Array (see
   // gfx_decode_byte): in mode 1 the LOW plane is bit7-k and the HIGH plane is
   // bit3-k; in mode 0 pixel 0's pen bits are byte bit7→P0, bit3→P1, bit5→P2,
-  // bit1→P3 (pixel 1 uses bits 6/2/4/0). This matches the legacy M0Map table.
+  // bit1→P3 (pixel 1 uses bits 6/2/4/0).
   // Getting bit3/bit5 (pen bits 1↔2) swapped mis-maps half the pens — e.g. a
   // grey mode-0 fill (0xF3 → pen 13) renders black (pen 11).
   switch (mode) {
@@ -72,38 +72,6 @@ int vid_decode(uint8_t mode, uint8_t b, uint8_t pens_out[8]) {
       for (int k = 0; k < 8; ++k) pens_out[k] = bit(b, 7 - k);
       return 8;
   }
-}
-
-int vid_decode_lut(uint8_t mode, uint8_t b, uint8_t pens_out[8]) {
-  // Same result as vid_decode(), read from a table built ONCE from it — so it
-  // is byte-identical by construction (VideoDecodeLut.MatchesScalar guards the
-  // accessor). vid_decode is pure in (mode, byte), so the whole domain (4 modes
-  // × 256 bytes) folds into a ~9 KB table; the Fast-tier batch renderer (Gate
-  // B7) reads this instead of re-running the per-pixel bit-scatter, while the
-  // faithful per-cycle path keeps calling vid_decode. C++11 guarantees the
-  // static-local table is built exactly once, thread-safely.
-  struct DecodedByte {
-    uint8_t pens[8];
-    uint8_t count;
-  };
-  static const struct Lut {
-    DecodedByte e[4][256];
-    Lut() {
-      for (uint8_t m = 0; m < 4; ++m)
-        for (int i = 0; i < 256; ++i) {
-          uint8_t pens[8] = {0};
-          const int n = vid_decode(m, static_cast<uint8_t>(i), pens);
-          std::memcpy(e[m][i].pens, pens, sizeof(pens));
-          e[m][i].count = static_cast<uint8_t>(n);
-        }
-    }
-  } lut;
-  // mode 0/1/3 are distinct; mode 2 and any mode > 3 share mode-2 decode,
-  // exactly mirroring vid_decode's default arm (the 2-bit mode register never
-  // exceeds 3).
-  const DecodedByte& d = lut.e[mode > 3 ? 2 : mode][b];
-  std::memcpy(pens_out, d.pens, sizeof(d.pens));
-  return d.count;
 }
 
 void vid_hw_rgb(uint8_t colour, uint8_t* r, uint8_t* g, uint8_t* b) {
@@ -171,6 +139,8 @@ namespace {
 // and the border width is mode-independent.
 constexpr int kVisChars = 48;
 constexpr int kVBackPorch = 36;
+// Longer than any frame a CTM holds (312 lines and a margin); not measured.
+constexpr int kFreeRunLines = 352;
 constexpr int kNoActiveRow = -kVBackPorch - 1;  // no displayed line yet
 
 struct video_state {
@@ -178,7 +148,7 @@ struct video_state {
   const Device* asic = nullptr;  // Plus mode: 12-bit palette + sprites
   uint8_t* fb = nullptr;
   int fb_w = 0, fb_h = 0;
-  // Classic batch-render cache (F8 R11) — derived data, reset at every
+  // Classic batch-render cache — derived data, reset at every
   // video_batch_cells entry, so it lives HERE, above beam_col: the snapshot
   // format serializes [beam_col, end) only (kVideoLogicalOff) and a cache
   // must never enter it. Valid within one batch call because the inks are
@@ -380,10 +350,9 @@ void plus_decode_cell(uint8_t mode, uint8_t byte0, uint8_t byte1,
   while (filled < 16) cell_pen[filled++] = 0;
 }
 
-// F8: the per-(mode, byte) pen tables, built once FROM vid_decode and
+// The per-(mode, byte) pen tables, built once FROM vid_decode and
 // plus_decode_cell — the decode rules keep their single definition; this is
-// only their memoization (the F8 profiles put the per-bit extraction and the
-// per-cell expansion at ~3% of the frame each).
+// only their memoization. Both the per-cycle and the batch painters read it.
 struct VidDecodeLut {
   uint8_t pens[4][256][8] = {};
   uint8_t count[4] = {};
@@ -406,15 +375,6 @@ const VidDecodeLut& vid_lut() {
   return lut;
 }
 
-// Plus-mode character cell: border, or active display with per-pixel 12-bit
-// palette lookup and sprite compositing — the ONE definition both execution
-// shapes share (`mode` and `dispen` are parameters because the per-cycle
-// caller reads the live GA latch and bus while the batch caller reads the
-// chain-stamped view — the latch moves at HSYNCs INSIDE a batch run, so a
-// run-peeked mode goes stale: beads-agha).
-//
-// Pixels write unchecked off one row base — the same caller contract as
-// render_cell_classic below (only `visible` cells reach here).
 // Paint ONE display byte through the Plus line snapshot (8 normalized px =
 // 24 bytes). Returns true when every pixel resolved through a programmed
 // (pal_set) entry — then the bytes are a pure function of (mode, byte) and
@@ -475,6 +435,15 @@ void plus_note_active_line(video_state* v, int frame_line) {
   }
 }
 
+// Plus-mode character cell: border, or active display with per-pixel 12-bit
+// palette lookup and sprite compositing — the ONE definition both execution
+// shapes share (`mode` and `dispen` are parameters because the per-cycle
+// caller reads the live GA latch and bus while the batch caller reads the
+// chain-stamped view — the latch moves at HSYNCs INSIDE a batch run, so a
+// run-peeked mode goes stale: beads-agha).
+//
+// Pixels write unchecked off one row base — the same caller contract as
+// render_cell_classic below (only `visible` cells reach here).
 void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
                       bool dispen, uint8_t byte1, int x0, int char_w) {
   // A register write since the line's snapshot (a mid-line ink or palette
@@ -626,16 +595,6 @@ void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
   v->disp_char++;
 }
 
-// The classic (non-Plus) cell paint — the ONE definition both execution
-// shapes share: active display (two decoded display bytes through the inks)
-// or the border pen. `mode` is a parameter because the two callers source it
-// differently (per-cycle: the GA's live latch; batch: the chain-stamped view).
-//
-// Pixels write unchecked off one row base: both callers only paint `visible`
-// cells, which pins beam_row ∈ [0, fb_h) and [x0, x0 + char_w] ⊆ [0, fb_w]
-// (x0 = beam_col·char_w with beam_col < kVisChars and char_w = fb_w/kVisChars).
-// The F8 profile showed fill_run's per-pixel row multiply + bounds pair as the
-// single hottest instruction stream of the whole tier.
 // Paint ONE display byte through the inks: n decoded pens, each pw pixels
 // wide, RGB written left to right — the single pixel-layout definition. Both
 // render_cell_classic (straight to the framebuffer) and the batch renderer's
@@ -658,6 +617,14 @@ void paint_byte_classic(const GateArrayRegs* g, uint8_t m, uint8_t byte, int pw,
   }
 }
 
+// The classic (non-Plus) cell paint — the ONE definition both execution
+// shapes share: active display (two decoded display bytes through the inks)
+// or the border pen. `mode` is a parameter because the two callers source it
+// differently (per-cycle: the GA's live latch; batch: the chain-stamped view).
+//
+// Pixels write unchecked off one row base: both callers only paint `visible`
+// cells, which pins beam_row ∈ [0, fb_h) and [x0, x0 + char_w] ⊆ [0, fb_w]
+// (x0 = beam_col·char_w with beam_col < kVisChars and char_w = fb_w/kVisChars).
 void render_cell_classic(video_state* v, const GateArrayRegs* g, uint8_t mode,
                          bool dispen, uint8_t byte0, uint8_t byte1, int x0,
                          int char_w) {
@@ -737,6 +704,23 @@ void render_char(video_state* v, const Bus* in, uint8_t byte1) {
                       char_w);
 }
 
+// A VSYNC cuts the field short: what the beam has not reached is black, not
+// the last field's picture. At 308 lines and more it has passed the canvas.
+void blank_below_beam(video_state* v) {
+  const size_t cells = static_cast<size_t>(v->fb_w) * v->fb_h;
+  const int row = std::max(v->beam_row, 0);
+  const int col = v->beam_row < 0 ? 0 : std::clamp(v->beam_col, 0, kVisChars);
+  const size_t from = (static_cast<size_t>(row) * v->fb_w) +
+                      (static_cast<size_t>(col) * (v->fb_w / kVisChars));
+  if (from < cells) std::memset(v->fb + (from * 3), 0, (cells - from) * 3);
+}
+
+// The next scanline. With no VSYNC the monitor's vertical oscillator runs free
+// and the picture rolls: a field ends by itself after kFreeRunLines.
+void next_scanline(video_state* v) {
+  if (++v->beam_row >= kFreeRunLines - kVBackPorch) v->beam_row = -kVBackPorch;
+}
+
 void video_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   (void)out;
   video_state* v = vself(self);
@@ -750,12 +734,13 @@ void video_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   v->vsync_prev = vsync;
 
   if (vs_rise) {
+    blank_below_beam(v);
     v->frames++;
     v->beam_row = -kVBackPorch;
     v->first_active_row = kNoActiveRow;  // re-established each frame
   }  // new frame
   else if (hs_rise) {
-    v->beam_row++;
+    next_scanline(v);
   }  // new scanline
   if (hs_rise) v->beam_col = kHsyncCol;
   if (hs_fall) {
@@ -850,6 +835,15 @@ void video_load(void* self, const void* buf) {
 
 extern "C" {
 
+int vid_decode_lut(uint8_t mode, uint8_t byte, uint8_t pens_out[8]) {
+  // Modes 0, 1 and 3 are distinct; anything above 3 decodes as mode 2, as in
+  // vid_decode (the 2-bit mode register never exceeds 3).
+  const int m = mode > 3 ? 2 : mode;
+  std::memcpy(pens_out, vid_lut().pens[m][byte],
+              sizeof(vid_lut().pens[m][byte]));
+  return vid_lut().count[m];
+}
+
 size_t video_state_size(void) { return sizeof(video_state); }
 
 Device video_init(void* storage) {
@@ -886,11 +880,12 @@ void video_peek(const Device* vid, VideoRegs* out) {
 // (VSYNC wins).
 void batch_cell_edges(video_state* v, const CrtcCharView& view) {
   if (view.edges & (1u << CRTC_EDGE_VSYNC_RISE)) {
+    blank_below_beam(v);
     v->frames++;
     v->beam_row = -kVBackPorch;
     v->first_active_row = kNoActiveRow;
   } else if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
-    v->beam_row++;
+    next_scanline(v);
   }
   if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) v->beam_col = kHsyncCol;
   if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) {

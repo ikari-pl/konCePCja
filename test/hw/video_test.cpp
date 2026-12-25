@@ -100,11 +100,9 @@ TEST(Video, ModeDecode3Hardware) {
 }
 
 // vid_decode_lut must be byte-identical to vid_decode over the WHOLE input
-// domain — it is the Fast-tier (Gate B7) decode, and the plan requires the fast
-// path to reproduce the reference's pixels exactly. Modes 0-3 are the real
-// 2-bit register values; 4-7 exercise the "mode > 3 folds to mode 2" arm both
-// functions share (guards the accessor's indexing/count/fold, since the table
-// is generated from vid_decode and so equal by construction otherwise).
+// domain — it reads the table every painter of the Device draws from. Modes 0-3
+// are the real 2-bit register values; 4-7 exercise the "mode > 3 folds to
+// mode 2" arm both functions share.
 TEST(VideoDecodeLut, MatchesScalarOverWholeDomain) {
   for (unsigned mode = 0; mode < 8; ++mode) {
     for (int byte = 0; byte < 256; ++byte) {
