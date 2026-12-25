@@ -145,7 +145,7 @@ Two fields packed into one byte:
 | 7-4 | VSYNC width | Number of scan lines (0-15, 0 = 16) |
 
 **HSYNC width** affects interrupt timing. The Gate Array counts HSYNC edges.
-On Types 0/3, HSYNC width 0 means NO HSYNC — no interrupts fire.
+On Types 0/1, HSYNC width 0 means NO HSYNC — no interrupts fire.
 On Types 2/3, HSYNC width 0 means 16 characters wide.
 
 **VSYNC width** is programmable on Types 0/3. On Types 1/2, VSYNC is always
@@ -477,7 +477,8 @@ Has a status register at &BExx: bit 5 indicates vertical blanking (VCC ≥ R6).
 This is the only CRTC type with a readable status register.
 
 R12/R13 are write-only (reading returns 0). **Important for CRTC detection**:
-if you write &FF to R12 and read it back as 0, you know it's Type 1.
+if you write &FF to R12 and read it back as 0, it is Type 1 or Type 2. The
+status register at &BExx tells them apart.
 
 When VCC=0 (the first character row of the frame), R12/R13 are re-latched
 at the start of each scan line. On other types, the start address is latched
@@ -532,7 +533,8 @@ Visible area:
 
 The Gate Array generates interrupts based on HSYNC counting:
 1. Count HSYNCs from the CRTC
-2. When VSYNC starts, reset counter to 2 (not 0 — 2 HSYNC delay)
+2. Two HSYNCs after VSYNC starts, reset the counter to 0 (and fire if it had
+   reached 32 or more, see R7 above)
 3. Every 52 HSYNCs, fire a maskable interrupt (IM 1 → RST &38)
 4. If the Z80 acknowledges within 1 µs, clear pending; otherwise hold
 
