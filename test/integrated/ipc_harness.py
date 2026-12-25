@@ -2369,6 +2369,49 @@ def test_config_save_creates_new_file():
     return True
 
 
+def test_config_save_after_a_cartridge_start():
+    """A 64K CPC 464 config is the same after one run with a cartridge.
+
+    The cartridge makes the run a 6128 Plus with 128K. Neither the model nor
+    the RAM it needed may reach the config file.
+    """
+    print("Running IPC config save (cartridge on a 464) test...")
+    text = (PROJECT_ROOT / 'koncepcja.cfg.example').read_text()
+    for key, value in (('model', 0), ('ram_size', 64)):
+        text, found = re.subn(rf'(?m)^{key}=.*$', f'{key}={value}', text)
+        if found != 1:
+            print(f"FAIL: koncepcja.cfg.example has {found} {key}= lines")
+            return False
+    tmpdir = tempfile.mkdtemp(prefix='koncpc-cfgcart-')
+    try:
+        cfg_path = os.path.join(tmpdir, 'k.cfg')
+        Path(cfg_path).write_text(text)
+        with EmulatorRunner() as emu:
+            if not emu.start('-c', cfg_path,
+                             str(PROJECT_ROOT / 'rom' / 'system.cpr')):
+                print("FAIL: Could not start emulator")
+                return False
+            for command, want in (('config get model', 'OK 3'),
+                                  ('config get ram_size', 'OK 128')):
+                _, resp = emu.ipc.send_command(command)
+                if resp.strip() != want:
+                    print(f"FAIL: {command}: {resp!r}, not {want}")
+                    return False
+            ok, resp = emu.ipc.send_command('config save')
+            if not ok:
+                print(f"FAIL: config save: {resp!r}")
+                return False
+        lines = Path(cfg_path).read_text().splitlines()
+        if 'model=0' not in lines or 'ram_size=64' not in lines:
+            kept = [x for x in lines if x.startswith(('model=', 'ram_size='))]
+            print(f"FAIL: the save changed the machine: {kept}")
+            return False
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    print("PASS: IPC config save (cartridge on a 464)")
+    return True
+
+
 def test_config_save_apply_refused_from_event():
     """`config save` / `config apply` / `profile load` as events refuse at once.
 
@@ -6749,6 +6792,7 @@ def main():
         test_window_at_startup,
         test_config_save_ipc,
         test_config_save_creates_new_file,
+        test_config_save_after_a_cartridge_start,
         test_config_save_apply_refused_from_event,
         test_trace_step,
         test_telnet_reset_clears_buffer,

@@ -3889,6 +3889,11 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   }
   if ((CPC.model >= 2) && (CPC.ram_size < 128)) {
     CPC.ram_size = 128;  // minimum RAM size for CPC 6128 is 128KB
+    // Raised for a model of this run only, so the RAM is too: as an override
+    // it is not written to the configuration.
+    auto const system = args.cfgOverrides.find("system");
+    if (system != args.cfgOverrides.end() && system->second.count("model") != 0)
+      system->second["ram_size"] = "128";
   }
   // Silicon Disc: battery-backed 256K RAM (banks 4-7)
   CPC.devices.silicon_disc = conf.getIntValue("system", "silicon_disc", 0) != 0;
@@ -5754,13 +5759,13 @@ void frame_epilogue() {
 
   // The page for the plotter preview, when it is open.
   plotter_view_service_frame();
+  // And the Plus colours, for the windows that show them.
+  gfx_palette_service_frame();
 
   // YM register recording: capture PSG state once per VBL
   if (g_ym_recorder.is_recording()) {
     g_ym_recorder.capture_frame(PSG.RegisterAY.Index,
                                 subcycle_bridge_take_env_shape_written());
-  // And the Plus colours, for the windows that show them.
-  gfx_palette_service_frame();
   }
 
   // AVI video: the machine's own frame, which stays still until the next
