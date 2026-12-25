@@ -25,9 +25,13 @@
 #include <string>
 
 #include "expr_parser.h"
+#include "koncepcja.h"
 #include "z80_view.h"
 
 extern t_z80regs z80;
+
+extern t_CRTC CRTC;
+extern t_PSG PSG;
 
 namespace {
 
@@ -88,6 +92,23 @@ TEST_F(ProbeFilterTest, WatchConditionsSeeTheHitValues) {
       << "condition true on the hit's value";
   EXPECT_FALSE(z80_probe_watch_should_break(0xB727, 0x21, true, 0x00))
       << "condition false on a different value";
+}
+
+// crtc() and ay() read the chips in a watchpoint condition too, as they do in
+// an execution breakpoint's.
+TEST_F(ProbeFilterTest, WatchConditionsSeeTheChips) {
+  const auto r1 = CRTC.registers[1];
+  const auto r7 = PSG.RegisterAY.Index[7];
+  CRTC.registers[1] = 40;
+  PSG.RegisterAY.Index[7] = 0x3E;
+  z80_add_watchpoint_cond(0x9000, 1, WatchpointType::WRITE,
+                          parse("crtc(1) = 40"), "crtc(1) = 40", 0);
+  z80_add_watchpoint_cond(0x9001, 1, WatchpointType::WRITE,
+                          parse("ay(7) = 0"), "ay(7) = 0", 0);
+  EXPECT_TRUE(z80_probe_watch_should_break(0x9000, 0x20, true, 0x00));
+  EXPECT_FALSE(z80_probe_watch_should_break(0x9001, 0x20, true, 0x00));
+  CRTC.registers[1] = r1;
+  PSG.RegisterAY.Index[7] = r7;
 }
 
 // The identity lie: at post-filter time the view's PC is mid-fetch (past the
