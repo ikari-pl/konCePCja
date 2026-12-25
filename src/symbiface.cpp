@@ -225,10 +225,6 @@ bool symbiface_ide_attach(int drive, const std::string& path) {
 
   dev.image = fopen(path.c_str(), "r+b");
   if (!dev.image) {
-    // Try creating the file
-    dev.image = fopen(path.c_str(), "w+b");
-  }
-  if (!dev.image) {
     LOG_ERROR("Symbiface IDE: cannot open " << path);
     return false;
   }

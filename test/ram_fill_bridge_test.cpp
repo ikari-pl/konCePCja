@@ -302,6 +302,7 @@ TEST_F(IdeMountTest, AnImageCanBeFittedWhileRunning) {
     failed.clear();
     EXPECT_FALSE(koncpc_mount_ide_images(failed)) << i;
     EXPECT_EQ(CPC.devices.ide_slave, failed) << i;
+    EXPECT_FALSE(std::filesystem::exists(CPC.devices.ide_slave)) << i;
   }
 }
 
