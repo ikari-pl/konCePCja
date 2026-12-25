@@ -5113,6 +5113,9 @@ def test_zipped_disc_unwritable_directory_leaves_the_archive_alone():
                 print(f"FAIL: unexpected files: {sorted(os.listdir(td))}")
                 return False
             rescued = os.path.join(emu.export_dir, 'Game.dsk')
+            if f'saved="{os.path.abspath(rescued)}"' not in resp:
+                print(f"FAIL: the reply does not name {rescued}: {resp!r}")
+                return False
             if (not os.path.exists(rescued)
                     or b'NOWHERE-TO-GO' not in _read_bytes(rescued)):
                 print("FAIL: the disc is not in the export folder: "

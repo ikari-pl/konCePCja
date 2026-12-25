@@ -219,7 +219,7 @@ class Client {
   // Media, snapshots, configuration.
   Result media_insert(const MediaInsertRequest& request,
                       std::uint64_t& generation);
-  Result media_eject(MediaSlot slot, std::uint64_t& generation);
+  Result media_eject(MediaSlot slot, MediaEjected& out);
   Result media_info(MediaSlot slot, MediaInfo& out);
   Result tape_control(const TapeControlRequest& request, TapeState& out);
   Result snapshot_save(const std::string& path, Stamp& stamp);

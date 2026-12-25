@@ -1001,9 +1001,8 @@ TEST_F(SnapshotChunks, DeviceStateWithTheOlderM4RecordLoads) {
   const size_t size_at = static_cast<size_t>(rec - blob.begin()) + 3;
   const size_t state_at = size_at + 8;
   ASSERT_EQ(blob[state_at], 2);
-  const auto window =
-      std::search(blob.begin() + static_cast<long>(state_at), blob.end(),
-                  resp.begin(), resp.end());
+  const auto window = std::search(blob.begin() + static_cast<long>(state_at),
+                                  blob.end(), resp.begin(), resp.end());
   ASSERT_NE(window, blob.end());
   const size_t window_at = static_cast<size_t>(window - blob.begin());
   constexpr size_t kOldWindow = 0x600;

@@ -1068,6 +1068,28 @@ bool ipc_stage_mouse(int dx, int dy, std::optional<uint32_t> buttons) {
   return true;
 }
 
+namespace {
+// A path as a quoted field of a line-oriented reply: what would break out of
+// it is escaped.
+std::string quoted_path(const std::string& path) {
+  static const char* hex = "0123456789abcdef";
+  std::string quoted = "\"";
+  for (char const c : path) {
+    if (c == '"' || c == '\\') {
+      quoted += '\\';
+      quoted += c;
+    } else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
+      quoted += "\\x";
+      quoted += hex[(static_cast<unsigned char>(c) >> 4) & 0xF];
+      quoted += hex[static_cast<unsigned char>(c) & 0xF];
+    } else {
+      quoted += c;
+    }
+  }
+  return quoted + '"';
+}
+}  // namespace
+
 void ipc_drain_input() {
   g_ipc_drain_thread.store(std::this_thread::get_id(),
                            std::memory_order_relaxed);
@@ -1754,7 +1776,10 @@ void init_command_registry() {
       "empty drive. ERR 500 on a genuine write failure. Traversal "
       "rejected.\n"
       "  eject: Unmount the drive (no GUI confirm). Dirty media follows the "
-      "same flush-on-eject path as the File menu.\n"
+      "same flush-on-eject path as the File menu. Replies OK "
+      "saved=\"<path>\" when the writes went to another file than the disc's "
+      "own, OK unsaved=1 when no file took them (kept in memory and tried "
+      "again).\n"
       "  ls: Lists files on the disk currently in the specified drive.\n"
       "  put: Copies a file from the host machine onto the emulated disk. "
       "The optional last word picks how: basic (AMSDOS header type 0, a "
@@ -2835,26 +2860,9 @@ std::string handle_command(const std::string& line) {
       // The wire field is a u8; the loaders cap the image at 96 pages, but
       // mem_load_cartridge is public and computes bytes/16K unbounded.
       banks = banks > 255 ? 255 : banks;
-      // A path goes into a quoted, line-oriented field: escape what would
-      // break out of it.
-      std::string quoted;
-      quoted.reserve(held.path.size() * 4);  // every byte can expand to \xNN
-      static const char* hex = "0123456789abcdef";
-      for (char const c : held.path) {
-        if (c == '"' || c == '\\') {
-          quoted += '\\';
-          quoted += c;
-        } else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
-          quoted += "\\x";
-          quoted += hex[(static_cast<unsigned char>(c) >> 4) & 0xF];
-          quoted += hex[static_cast<unsigned char>(c) & 0xF];
-        } else {
-          quoted += c;
-        }
-      }
       std::ostringstream os;
       os << "OK present=" << (held.present ? 1 : 0) << " block=" << block
-         << " banks=" << banks << " file=\"" << quoted << "\"\n";
+         << " banks=" << banks << " file=" << quoted_path(held.path) << "\n";
       return os.str();
     }
     if (cmd == "tape") {
@@ -5608,7 +5616,12 @@ std::string handle_command(const std::string& line) {
           CPC.driveA.file.clear();
         else
           CPC.driveB.file.clear();
+        DiscWritesWent const went =
+            subcycle_bridge_disc_writes_went(static_cast<uint8_t>(unit));
         lease.restore_run_state();
+        if (went.unsaved) return "OK unsaved=1\n";
+        if (!went.saved_as.empty())
+          return "OK saved=" + quoted_path(went.saved_as) + "\n";
         return "OK\n";
       }
       return "ERR 400 unknown disk subcommand\n";

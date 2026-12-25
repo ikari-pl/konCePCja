@@ -1421,6 +1421,31 @@ inline bool read_media_slot_request(Reader& r, std::uint8_t& slot) {
   return r.skip(3);
 }
 
+// MEDIA_EJECT reply flags.
+inline constexpr std::uint8_t kMediaEjectUnsaved = 1U << 0;
+
+struct MediaEjected {
+  std::uint64_t generation = 0;
+  std::uint8_t flags = 0;
+  std::string saved_as;  // the disc's writes went here, not to its own file
+};
+
+inline void write_media_ejected(Writer& w, const MediaEjected& m) {
+  w.u64(m.generation);
+  w.u8(m.flags);
+  w.zeros(3);
+  w.str(m.saved_as);
+}
+
+inline bool read_media_ejected(Reader& r, MediaEjected& out) {
+  out = MediaEjected{};
+  if (!r.u64(out.generation)) return false;
+  if (r.remaining() == 0) return true;  // an older core
+  r.u8(out.flags);
+  r.skip(3);
+  return r.str(out.saved_as);
+}
+
 // The tape deck: the last fields of MEDIA_INFO for the tape slot, and the
 // whole reply to TAPE_CONTROL.
 struct TapeState {

@@ -1245,7 +1245,17 @@ class KcpcClient:
     def media_eject(self, slot: int) -> int:
         """Controller only. A disc with unsaved writes is written back to
         its file first. Returns the slot's generation."""
-        return self.request(OP_MEDIA_EJECT, struct.pack('<B3x', slot)).u64()
+        return self.media_eject_report(slot)[0]
+
+    def media_eject_report(self, slot: int) -> Tuple[int, bool, str]:
+        """media_eject(), with where the disc's unsaved writes went:
+        (generation, True when no file took them, the file that has them
+        when it is not the disc's own)."""
+        fields = self.request(OP_MEDIA_EJECT, struct.pack('<B3x', slot))
+        generation = fields.u64()
+        flags = fields.u8()
+        fields.skip(3)
+        return generation, bool(flags & 1), fields.string()
 
     def media_info(self, slot: int) -> MediaInfo:
         return MediaInfo.read(self.request(OP_MEDIA_INFO,

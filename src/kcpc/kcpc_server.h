@@ -199,9 +199,8 @@ using FbInfoFn = std::function<Status(FbInfo&)>;
 using MediaInsertFn =
     std::function<Status(const Cause&, const MediaInsertRequest&,
                          std::uint64_t& generation, std::string& message)>;
-using MediaEjectFn =
-    std::function<Status(const Cause&, std::uint8_t slot,
-                         std::uint64_t& generation, std::string& message)>;
+using MediaEjectFn = std::function<Status(const Cause&, std::uint8_t slot,
+                                          MediaEjected&, std::string& message)>;
 // What info.slot holds. Like the machine reads, it must not pause anything.
 using MediaInfoFn = std::function<Status(MediaInfo&)>;
 // The server has checked the action. kNotPresent with no tape in the deck,

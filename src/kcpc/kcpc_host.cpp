@@ -1419,7 +1419,8 @@ Status kcpc_host_media_insert(std::uint32_t client, std::uint32_t request,
 
 Status kcpc_host_media_eject(std::uint32_t client, std::uint32_t request,
                              std::uint8_t slot_number,
-                             std::uint64_t& generation, std::string& message) {
+                             kcpc::MediaEjected& ejected,
+                             std::string& message) {
   if (!kcpc::media_slot_known(slot_number)) return Status::kBadPayload;
   auto const slot = static_cast<kcpc::MediaSlot>(slot_number);
   if (slot == kcpc::MediaSlot::kCartridge) {
@@ -1444,9 +1445,12 @@ Status kcpc_host_media_eject(std::uint32_t client, std::uint32_t request,
     // where a disc with unsaved writes is written back to.
     subcycle_bridge_apply_pending_media();
     (drive_a ? CPC.driveA : CPC.driveB).file.clear();
+    DiscWritesWent went = subcycle_bridge_disc_writes_went(drive_a ? 0 : 1);
+    if (went.unsaved) ejected.flags |= kcpc::kMediaEjectUnsaved;
+    ejected.saved_as = std::move(went.saved_as);
     return Status::kOk;
   });
-  generation = media_generation(static_cast<::MediaSlot>(slot_number));
+  ejected.generation = media_generation(static_cast<::MediaSlot>(slot_number));
   return status;
 }
 
@@ -1849,8 +1853,8 @@ void kcpc_host_start(bool enabled) {
                                   generation, message);
   };
   config.media_eject = [](const kcpc::Cause& cause, std::uint8_t slot,
-                          std::uint64_t& generation, std::string& message) {
-    return kcpc_host_media_eject(cause.client, cause.request, slot, generation,
+                          kcpc::MediaEjected& ejected, std::string& message) {
+    return kcpc_host_media_eject(cause.client, cause.request, slot, ejected,
                                  message);
   };
   config.media_info = &kcpc_host_media_info;

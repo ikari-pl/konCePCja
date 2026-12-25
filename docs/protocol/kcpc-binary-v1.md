@@ -1773,10 +1773,15 @@ as `EVT_MEDIA_CHANGED`. A number above 3 is `BAD_PAYLOAD`.
     dump without an overlay), and `MEDIA_INFO` says so. A flag the core
     could not honour would be a lie, so the bit is reserved (beads-uxle).
 - **`MEDIA_EJECT` (`0x0801`)** — Request: `u8 slot`, 3 reserved bytes.
-  Reply: `u64 generation`. A drive with unsaved changes is written back to
-  its file first (the path the File menu's eject takes, a file beside it
-  when that one cannot take the disc) and never raises a dialog. Ejecting an empty drive or deck succeeds, and is announced like
-  any other eject. The cartridge cannot be ejected (`BAD_PAYLOAD`): a 6128+
+  Reply: `u64 generation`, `u8 flags`, 3 reserved bytes, `str saved_as`.
+  A drive with unsaved changes is written back to its file first (the path
+  the File menu's eject takes) and never raises a dialog. When another file
+  took the disc, because its own could not, `saved_as` is that file's
+  absolute path; otherwise it is empty. `flags` bit 0: no file took it, so
+  its changes are kept in memory and tried again (the rules are those of
+  `disk eject`, `docs/ipc-protocol.md`). An older core ends the reply after
+  `generation`. Ejecting an empty drive or deck succeeds, and is announced
+  like any other eject. The cartridge cannot be ejected (`BAD_PAYLOAD`): a 6128+
   does not run without one, so a cartridge is replaced, with `MEDIA_INSERT`.
 - **`MEDIA_INFO` (`0x0802`)** — anyone. Request: `u8 slot`, 3 reserved
   bytes. Reply: `u8 slot`, `u8 present`, `u8 flags`, `u8` reserved,

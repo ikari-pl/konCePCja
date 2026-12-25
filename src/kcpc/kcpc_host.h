@@ -207,11 +207,13 @@ kcpc::Status kcpc_host_media_insert(std::uint32_t client, std::uint32_t request,
                                     const kcpc::MediaInsertRequest& insert,
                                     std::uint64_t& generation,
                                     std::string& message);
-// A drive with unsaved changes is written back to its file first. The
+// A drive with unsaved changes is written back to its file first; `ejected`
+// says when another file has them, or none. The
 // cartridge cannot be ejected (kBadPayload): a 6128+ does not run without
 // one.
 kcpc::Status kcpc_host_media_eject(std::uint32_t client, std::uint32_t request,
-                                   std::uint8_t slot, std::uint64_t& generation,
+                                   std::uint8_t slot,
+                                   kcpc::MediaEjected& ejected,
                                    std::string& message);
 // What info.slot holds: read through the gate, so it pauses nothing.
 kcpc::Status kcpc_host_media_info(kcpc::MediaInfo& info);

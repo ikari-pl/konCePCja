@@ -149,6 +149,7 @@ struct Bridge {
   // tried again (save_kept_discs).
   std::vector<DiscToSave> kept_discs;
   int kept_retry_in = 0;              // frames until then
+  DiscWritesWent writes_went[2];      // of the disc that left each drive last
   std::mutex rename_mutex;            // taken last, never around a call out
   DiscRename renames[2];              // subcycle_bridge_apply_disc_renames
   std::vector<uint8_t> mf2rom;        // Multiface II 8K ROM (optional)
@@ -1984,7 +1985,7 @@ void subcycle_bridge_stop() {
   flush_dirty_media_unit(b, 0, DiscFate::kRebuild);
   flush_dirty_media_unit(b, 1, DiscFate::kRebuild);
   subcycle_bridge_apply_disc_renames();  // the next machine reads those files
-  flush_sf2_ide(b);  // and the IDE images keep theirs
+  flush_sf2_ide(b);                      // and the IDE images keep theirs
   if (g_silicon_disc.enabled && g_silicon_disc.data != nullptr)
     b.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);
   b.presenter.reset();
@@ -2314,6 +2315,7 @@ void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate) {
     altered = true;
     if (fate == DiscFate::kStays) return;  // still in the drive, still dirty
     fdc_media_mark_clean_unit(b.machine.fdc(), unit);  // kept_discs has it
+    if (fate == DiscFate::kLeaves) b.writes_went[unit].unsaved = true;
     b.kept_discs.push_back(std::move(disc));
     b.kept_retry_in = kKeptRetryFrames;
     return;
@@ -2328,7 +2330,10 @@ void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate) {
     return;
   }
   tell_saved_elsewhere(disc, saved);
-  if (fate == DiscFate::kLeaves) return;
+  if (fate == DiscFate::kLeaves) {
+    b.writes_went[unit].saved_as = ipc_mru_canonical_path(saved);
+    return;
+  }
   // The disc is still this drive's, and the rebuilt machine reads the
   // drive's file again: from the old one that would be the disc without its
   // writes.
@@ -2416,6 +2421,7 @@ void apply_disc_swap(Bridge& b, uint8_t unit, PendingSwap in) {
     return;
   }
   // the outgoing disc keeps its writes
+  b.writes_went[unit] = DiscWritesWent{};
   flush_dirty_media_unit(b, unit, DiscFate::kLeaves);
   drop_disc_rename(b, unit);
   if (in.kind == PendingMedia::kEject) {
@@ -2507,6 +2513,10 @@ void subcycle_bridge_disc_saved_as(uint8_t unit, const std::string& path,
   own = path;
   b.media_stamp[unit] = disc_file_stamp(path);
   b.media_keeps_file[unit] = false;
+}
+
+DiscWritesWent subcycle_bridge_disc_writes_went(uint8_t unit) {
+  return g_bridge.active ? g_bridge.writes_went[unit & 1] : DiscWritesWent{};
 }
 
 void subcycle_bridge_apply_disc_renames() {

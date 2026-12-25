@@ -800,10 +800,10 @@ Result Client::media_insert(const MediaInsertRequest& request,
                   [&](Reader& r) { return r.u64(generation); });
 }
 
-Result Client::media_eject(MediaSlot slot, std::uint64_t& generation) {
+Result Client::media_eject(MediaSlot slot, MediaEjected& out) {
   return exchange(Opcode::kMediaEject,
                   slot_payload(static_cast<std::uint8_t>(slot)),
-                  [&](Reader& r) { return r.u64(generation); });
+                  [&](Reader& r) { return read_media_ejected(r, out); });
 }
 
 Result Client::media_info(MediaSlot slot, MediaInfo& out) {

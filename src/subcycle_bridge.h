@@ -121,6 +121,13 @@ void subcycle_bridge_eject_media(uint8_t unit = 0);
 // idle (hold CpcPauseLease). IPC disk eject uses this so the next
 // command cannot pull the disc back from a still-mounted FDC.
 void subcycle_bridge_apply_pending_media();
+// Where the unsaved writes of the disc that last left drive `unit` went, when
+// that is not the disc's own file. Read it under the lease of the eject.
+struct DiscWritesWent {
+  std::string saved_as;  // absolute; empty: its own file, or nothing to save
+  bool unsaved = false;  // nowhere yet: kept in memory and tried again
+};
+DiscWritesWent subcycle_bridge_disc_writes_went(uint8_t unit);
 // Drive `unit`'s disc was written to `path`. When that is the disc's own file,
 // later writes still go back there. `adopt` (Save As): a disc that had no file
 // gets this one; otherwise `path` is a copy no later write touches.

@@ -393,6 +393,11 @@ TEST_F(DiscSaveTest, AReadOnlyFileIsLeftAloneAndTheDiscSavedBesideIt) {
   if (!enforced) GTEST_SKIP() << "this user writes read-only files";
   EXPECT_EQ(before, read(a));
   EXPECT_EQ(77, in_file(path("a-2.dsk"), 39));
+  EXPECT_EQ(fs::path(path("a-2.dsk")),
+            fs::path(subcycle_bridge_disc_writes_went(0).saved_as));
+  load(0, a);  // the next disc has a story of its own
+  eject(0);
+  EXPECT_EQ("", subcycle_bridge_disc_writes_went(0).saved_as);
   ipc_mru_apply_staged(false);
   ASSERT_FALSE(CPC.mru_disks.empty());
   EXPECT_EQ(fs::path(ipc_mru_canonical_path(path("a-2.dsk"))),
@@ -516,6 +521,7 @@ TEST_F(DiscSaveTest, ADiscNoFileTakesIsKeptAndSavedLater) {
   write(0, 39, 77);
   unplug_every_folder();
   eject(0);
+  EXPECT_TRUE(subcycle_bridge_disc_writes_went(0).unsaved);
   EXPECT_TRUE(driveA.altered) << "a quit must still warn";
   plug_the_discs_back();
   subcycle_bridge_write_back_discs();  // the exit
