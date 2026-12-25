@@ -273,16 +273,16 @@ void decode_palette(asic_state* a, uint16_t addr, uint8_t val) {
 }
 
 // The 32 classic CPC hardware colours as the ASIC's own 4-bit-per-channel
-// palette entries. The CPC's channel levels (0 / 0.5 / 1.0 → 0 / 128 / 255) map
-// to 4-bit 0 / 8 / 15 (video re-expands ×17). Mirrors video.cpp kPalette — the
-// shared gate-array colour set.
+// palette entries. The ASIC draws the CPC's half level as 6, not 7 or 8
+// (CPCWiki "Gate Array", the ASIC colour column: &44 = #006, &40 = #666), so a
+// Plus shows these colours darker than video.cpp's kPalette does.
 constexpr uint8_t kClassic4[32][3] = {
-    {8, 8, 8},  {8, 8, 8},   {0, 15, 8}, {15, 15, 8}, {0, 0, 8},   {15, 0, 8},
-    {0, 8, 8},  {15, 8, 8},  {15, 0, 8}, {15, 15, 8}, {15, 15, 0}, {15, 15, 15},
-    {15, 0, 0}, {15, 0, 15}, {15, 8, 0}, {15, 8, 15}, {0, 0, 8},   {0, 15, 8},
-    {0, 15, 0}, {0, 15, 15}, {0, 0, 0},  {0, 0, 15},  {0, 8, 0},   {0, 8, 15},
-    {8, 0, 8},  {8, 15, 8},  {8, 15, 0}, {8, 15, 15}, {8, 0, 0},   {8, 0, 15},
-    {8, 8, 0},  {8, 8, 15},
+    {6, 6, 6},  {6, 6, 6},   {0, 15, 6}, {15, 15, 6}, {0, 0, 6},   {15, 0, 6},
+    {0, 6, 6},  {15, 6, 6},  {15, 0, 6}, {15, 15, 6}, {15, 15, 0}, {15, 15, 15},
+    {15, 0, 0}, {15, 0, 15}, {15, 6, 0}, {15, 6, 15}, {0, 0, 6},   {0, 15, 6},
+    {0, 15, 0}, {0, 15, 15}, {0, 0, 0},  {0, 0, 15},  {0, 6, 0},   {0, 6, 15},
+    {6, 0, 6},  {6, 15, 6},  {6, 15, 0}, {6, 15, 15}, {6, 0, 0},   {6, 0, 15},
+    {6, 6, 0},  {6, 6, 15},
 };
 
 // Snoop the classic Gate Array palette port (I/O A15=0/A14=1). On a Plus the
@@ -304,6 +304,10 @@ void snoop_classic_palette(asic_state* a, uint16_t addr, uint8_t data) {
       a->pal_g[a->classic_pen] = kClassic4[hw][1];
       a->pal_b[a->classic_pen] = kClassic4[hw][2];
       a->pal_set[a->classic_pen] = 1;
+      // &6400-&643F read the colour shown, whichever port wrote it.
+      uint8_t* reg = &a->page[0x2400 + (a->classic_pen * 2)];
+      reg[0] = static_cast<uint8_t>((kClassic4[hw][0] << 4) | kClassic4[hw][2]);
+      reg[1] = kClassic4[hw][1];
       break;
     }
     default:
