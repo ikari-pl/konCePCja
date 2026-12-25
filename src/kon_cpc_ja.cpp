@@ -1953,10 +1953,7 @@ int audio_init() {
       }
     }
   }
-  SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(audio_stream));
-  CPC.snd_ready = true;
   audio_apply_volume();
-  LOG_VERBOSE("Audio: Sound buffer ready");
 
   drive_sounds_init(desired.freq);
 
@@ -1985,19 +1982,28 @@ int audio_init() {
     }
   }
 
+  // Last, with both streams open. SDL 3.2.0 gives a device's only stream a
+  // shortcut that, for a 16-bit device and a volume under 100, writes twice
+  // the size of the device's buffer. vendor/sdl-patches/0002 fixes that in our
+  // SDL; a build may use the system's.
+  SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(audio_stream));
+  CPC.snd_ready = true;
+  LOG_VERBOSE("Audio: Sound buffer ready");
+
   return 0;
 }
 
 void audio_shutdown() {
   // Each stream came from SDL_OpenAudioDeviceStream, so destroying it also
-  // closes its own logical device. Tear down the SFX stream first for tidiness.
-  if (drive_audio_stream) {
-    SDL_DestroyAudioStream(drive_audio_stream);
-    drive_audio_stream = nullptr;
-  }
+  // closes its own logical device. The AY stream goes first: it must not play
+  // as the device's only stream (see the end of audio_init()).
   if (audio_stream) {
     SDL_DestroyAudioStream(audio_stream);
     audio_stream = nullptr;
+  }
+  if (drive_audio_stream) {
+    SDL_DestroyAudioStream(drive_audio_stream);
+    drive_audio_stream = nullptr;
   }
 }
 
