@@ -891,11 +891,11 @@ TEST_F(SnapshotChunks, HostileStateIsClampedOnLoad) {
     const DevRecord asic = record(device_records(saved), "asic");
     EXPECT_LE(saved[asic.at + asic.size - 4], 1) << "pal_wr_prev";
   }
-  {  // PSG: sel indexes reg[16]; levels are 5-bit
+  {  // PSG: a sel above 15 selects no register; levels are 5-bit
     ASSERT_TRUE(b.load_devices(hostile(blob, record(recs, "psg"), 0xFF)));
     PsgRegs p{};
     psg_peek(b.psg(), &p);
-    EXPECT_LE(p.sel, 0x0F);
+    EXPECT_EQ(psg_fast_read(b.psg(), 0, 0xFF), 0xFF);
     EXPECT_LE(p.env_level, 31);
     EXPECT_LE(p.env_step, 31);
     for (uint8_t l : p.chan_level) EXPECT_LE(l, 31);

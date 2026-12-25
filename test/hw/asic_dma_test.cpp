@@ -773,7 +773,8 @@ void cpu_select_psg(DmaRig& r, Select how, uint8_t reg) {
     else
       asic_fast_io_write(&r.adev, port, val, -1);
   };
-  out(0xF400, reg);  // PPI port A = the register number
+  out(0xF700, 0x82);  // port A an output
+  out(0xF400, reg);   // PPI port A = the register number
   if (how == Select::kBusPortC || how == Select::kFastPortC) {
     out(0xF600, 0xC0);  // port C: BDIR = BC1 = 1, latch
     out(0xF600, 0x00);  // inactive
@@ -828,6 +829,10 @@ TEST(AsicReadBack, AsAGx4000) {
   pgwrite(&r.board, 0x6C0F, 0x05);
   for (uint16_t a = 0x6C00; a < 0x6C10; ++a) expect_read(a, 0x05);
   EXPECT_EQ(asic_page_peek(&r.adev, 0x2C01), 0x82);
+  // Where there is no register, what was written does not come back.
+  for (const uint16_t a : {0x5000, 0x5FFF, 0x6080, 0x63FF, 0x6440, 0x67FF,
+                           0x6810, 0x6BFF, 0x6C10, 0x7FFF})
+    check(a, {0xA5}, {0});
 }
 
 // After a DMA LOAD the AY bus's last cycle latches the CPU's register again,
@@ -873,11 +878,12 @@ TEST(AsicDmaPsg, LoadReLatchesTheCpuRegister) {
   }
 }
 
-// An 8255 mode set clears every output latch, port A included: a PSG latch
-// by bit-set right after it selects register 0, not the register port A
-// held before the mode set. The DMA's re-latch cycle replays that selection.
-TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
-  for (const bool bus : {true, false}) {
+// The Plus's PPI keeps port A over a mode set, and gives &FF there as an input
+// (Arnold V specs). The DMA's re-latch cycle replays what the PSG then latched.
+TEST(AsicDmaPsg, ModeSetLeavesPortAForTheReLatch) {
+  for (const int i : {0, 1, 2, 3}) {
+    const bool bus = (i & 1) == 0;
+    const bool input = (i & 2) != 0;
     SCOPED_TRACE(bus ? "bus" : "fast");
     const PsgRestoreGuard guard;
     asic_set_dma_psg_restore(1);
@@ -890,8 +896,8 @@ TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
       else
         asic_fast_io_write(&r.adev, port, val, -1);
     };
-    out(0xF400, 14);    // port A = 14
-    out(0xF700, 0x82);  // mode set: port A (and C) back to 0
+    out(0xF400, 14);  // port A = 14
+    out(0xF700, input ? 0x92 : 0x82);
     out(0xF700, 0x0F);  // bit-set BDIR
     out(0xF700, 0x0D);  // bit-set BC1: latch port A
     out(0xF700, 0x0C);
@@ -904,7 +910,7 @@ TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
       if (r.board.bus.ay.bdir && r.board.bus.ay.bc1)
         last_latch = r.board.bus.ay.da;
     }
-    EXPECT_EQ(last_latch, 0) << "the re-latch replays register 0, not 14";
+    EXPECT_EQ(last_latch, input ? 0xFF : 14);
   }
 }
 

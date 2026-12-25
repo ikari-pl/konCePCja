@@ -115,7 +115,7 @@ struct asic_state {
   uint8_t cpu_psg_reg = 0;
   // PPI port C bits 7-6 (the PSG's BDIR/BC1) as last written, whole-byte
   // (&F6xx) or one bit at a time (control word &F7xx, bit set/reset), so a
-  // latch made either way is seen.
+  // latch made either way is seen. Bit 4: port A is an input.
   uint8_t ppi_c_psg = 0;
   // v5: the master-clock phase (0..15) of the last palette / ink write, 0xFF
   // = unknown (a fast-path write); the renderer repaints the character on
@@ -136,27 +136,31 @@ constexpr int kPalPhaseToPixel = 3;
 // read); 0 restores the old behaviour (the LOAD's register stays latched).
 bool g_dma_psg_restore = true;
 
+constexpr uint8_t kPortAInput = 0x10;  // the control word's bit, kept in place
+
 // PPI decode (A11 low; A9..A8 = the port): port A = 0, port C = 2, the
 // control word = 3. BDIR = BC1 = 1 (port C bits 7-6) latches port A as the
-// PSG register number; while they stay 1 the latch follows port A.
+// PSG register number; while they stay 1 the latch follows port A. The Plus's
+// PPI keeps its latches over a mode set, and port A gives &FF as an input
+// (Arnold V specs, "8255").
 void snoop_psg_select(asic_state* a, uint16_t port, uint8_t val) {
   if (port & 0x0800) return;
   const unsigned sel = (port >> 8) & 3;
   if (sel == 0) {
     a->ppi_a = val;
   } else if (sel == 2) {
-    a->ppi_c_psg = val & 0xC0;
+    a->ppi_c_psg = (a->ppi_c_psg & kPortAInput) | (val & 0xC0);
   } else if (sel == 3) {
     if (val & 0x80) {
-      a->ppi_a = 0;  // a mode set clears every output latch, port A too
-      a->ppi_c_psg = 0;
+      a->ppi_c_psg = (a->ppi_c_psg & 0xC0) | (val & kPortAInput);
     } else if (((val >> 1) & 7) >= 6) {  // bit set/reset of port C bit 6/7
       const uint8_t bit = static_cast<uint8_t>(1u << ((val >> 1) & 7));
       a->ppi_c_psg = (val & 1) ? (a->ppi_c_psg | bit)
                                : static_cast<uint8_t>(a->ppi_c_psg & ~bit);
     }
   }
-  if (a->ppi_c_psg == 0xC0) a->cpu_psg_reg = a->ppi_a & 0x0F;
+  if ((a->ppi_c_psg & 0xC0) == 0xC0)
+    a->cpu_psg_reg = (a->ppi_c_psg & kPortAInput) ? 0xFF : a->ppi_a;
 }
 
 // The DMA engine's cycle-by-cycle state. A burst, per active channel: a
@@ -450,7 +454,10 @@ void decode_write(asic_state* a, uint16_t addr, uint8_t val) {
 }
 
 // What the CPU reads from the register page. page[] keeps the bytes as written
-// (the snapshot and the debugger want those); a GX4000 gives back (a photo):
+// (the snapshot and the debugger want those); a GX4000 gives back (a photo).
+// Where nothing is mapped or a register cannot be read, nothing drives the bus:
+// the last byte of the reading instruction is still on it (Arnold V specs). The
+// Device does not know that byte and gives 0.
 uint8_t page_read(const asic_state* a, uint16_t addr) {
   const uint16_t offset = addr & 0x3FFF;
   const uint8_t raw = a->page[offset];
@@ -460,17 +467,14 @@ uint8_t page_read(const asic_state* a, uint16_t addr) {
     if ((addr & 3) == 3) return pos & 1 ? 0xFF : 0;  // Y, bit 8 extended
     return pos;
   }
-  if (addr >= 0x6400 && addr < 0x6440 && (addr & 1))
-    return raw & 0x0F;  // green
-  // &6800-&6807 cannot be read: there the GX4000 gave what was on the bus, not
-  // what was written. Never the written value, so 0.
-  if (addr >= 0x6800 && addr < 0x6808) return 0;
+  if (addr >= 0x6400 && addr < 0x6440)
+    return addr & 1 ? raw & 0x0F : raw;  // green alone, or red and blue
   // the analogue inputs with nothing connected
   if (addr >= 0x6808 && addr < 0x6810)
     return addr == 0x680D || addr == 0x680F ? 0x00 : 0x3F;
   // the DMA's block is the status register all over
   if (addr >= 0x6C00 && addr < 0x6C10) return a->page[0x2C0F];
-  return raw;
+  return addr < 0x5000 ? raw : 0;  // sprite pixels, or nothing there
 }
 
 // Execute one decoded 16-bit sequencer instruction on channel `c`. Returns true
@@ -782,8 +786,8 @@ void asic_dev_reset(void* self) {
   a->raster_acked = 0;
   a->ack_prev = 0;
   a->ack_vector = 0xFF;
-  a->dma_keep_status = 1;  // IVR bit 0 powers up 1 (MAME machine_reset)
-  a->ppi_c_psg = 0;        // the PPI's reset clears its output ports
+  a->dma_keep_status = 1;      // IVR bit 0 powers up 1 (MAME machine_reset)
+  a->ppi_c_psg = kPortAInput;  // the PPI's reset: port C is 0, A an input
   // The raster interrupt line, split line, soft scroll and sprite
   // magnifications. Left set, a program's raster line would hold the firmware
   // to one interrupt a frame after the reset instead of six.
@@ -864,7 +868,6 @@ void asic_load(void* self, const void* buf) {
     if (a->sprite_my[i] != 4) a->sprite_my[i] = decode_mag(a->sprite_my[i]);
   }
   a->dma_psg_r &= 0x0F;
-  a->cpu_psg_reg &= 0x0F;
   hw_load::norm_bool(a->io_write_prev);
   hw_load::norm_bool(a->pgwr_prev);
   hw_load::norm_bool(a->dma_hsync_prev);

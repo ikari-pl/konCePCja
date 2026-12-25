@@ -418,9 +418,11 @@ TEST(FastTierMachine, PlusDmaHandsTheAyBusBackToThePpi) {
     const Device* asic = m.asic();
     asic_set_locked(asic, 0);
     asic_fast_io_write(asic, 0x7F00, 0xB8, -1);
+    asic_fast_io_write(asic, 0xF700, 0x82, -1);
     asic_fast_io_write(asic, 0xF400, 14, -1);
     asic_fast_io_write(asic, 0xF600, 0xC0, -1);
     asic_fast_io_write(asic, 0xF600, 0x49, -1);
+    asic_fast_io_write(asic, 0xF700, 0x92, -1);
     m.poke_mem(0x8000, 0x0F);  // LOAD 8,15
     m.poke_mem(0x8001, 8);
     m.poke_mem(0x8002, 0x0B);  // LOAD 9,11
