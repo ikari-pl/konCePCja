@@ -3117,9 +3117,10 @@ void controller_apply_bit(int slot, unsigned bit, bool pressed) {
                    true);
 }
 
+namespace {
 // The controller's menu button opens the menu and closes it again, so a player
 // with a gamepad and no keyboard is never stuck in it.
-static void controller_menu_button() {
+void controller_menu_button() {
   if (imgui_state.show_menu) {
     imgui_state.show_menu = false;
     if (!imgui_state.show_options && !imgui_state.show_quit_confirm) cpc_run();
@@ -3127,6 +3128,7 @@ static void controller_menu_button() {
     koncpc_menu_action(KONCPC_GUI);
   }
 }
+}  // namespace
 
 void controller_release_all() {
   for (int s = 0; s < MAX_NB_JOYSTICKS; ++s) {

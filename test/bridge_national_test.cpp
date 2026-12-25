@@ -20,7 +20,6 @@ namespace {
 class BridgeNationalTest : public testing::Test {
  protected:
   void TearDown() override {
-    subcycle_bridge_stop();
     CPC.rom_path = rom_path_;
     CPC.model = model_;
     CPC.ram_size = ram_;
@@ -94,7 +93,9 @@ TEST_F(BridgeNationalTest, TheJumpersAreOnPortB) {
     ASSERT_TRUE(board.started());
     byte rows[16];
     std::fill(std::begin(rows), std::end(rows), byte{0xFF});
-    subcycle_bridge_frame(rows, nullptr, false);
+    // The first frame after a start may end after a few cycles.
+    for (int i = 0; i < 3; ++i) subcycle_bridge_frame(rows, nullptr, false);
+    EXPECT_NE(0, subcycle_bridge_machine()->peek_mem(0x8000));
     EXPECT_EQ(jumpers, subcycle_bridge_machine()->peek_mem(0x8000) & 0x1Eu);
   }
 }
