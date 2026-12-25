@@ -1221,6 +1221,15 @@ AsmResult Z80Assembler::build(const std::string& source,
   // Pass 1: resolve labels
   if (!pass1(lines, result.symbols, result.errors)) return result;
   find_stray_labels(lines, result.warnings);
+  for (auto const& line : lines) {
+    if (!line.label.empty() && line.mnemonic != "EQU" &&
+        line.mnemonic != "DEFL") {
+      auto const at = result.symbols.find(symbol_key(line.label));
+      if (at != result.symbols.end())
+        result.labels.emplace_back(at->second, line.label);
+    }
+    if (line.mnemonic == "END") break;
+  }
 
   // Pass 2: encode. It runs after errors too, to report all of them at once.
   pass2(lines, result.symbols, result, writes);
