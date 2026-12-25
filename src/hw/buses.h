@@ -50,11 +50,9 @@ typedef struct VidBus {
   uint8_t hsw; /* chars into the current HSYNC pulse (0..15) — CRTC drives */
   bool vsync;  /* vertical sync                 — CRTC drives */
   bool dispen; /* display enable (border vs active) — CRTC drives */
-  bool cursor; /* cursor match                  — CRTC drives */
-  uint16_t frame_line; /* frame scanline, 0 = frame top — CRTC drives. The
-                        * single raster reference the Plus hardware split and
-                        * the ASIC programmable raster interrupt both count off
-                        * (the interrupt compares it at each HSYNC rise). */
+  bool raster; /* Plus: &6800 matches this scanline, valid as HSYNC rises —
+                * CRTC drives (it holds the counters the ASIC compares) */
+  uint16_t frame_line; /* frame scanline, 0 = frame top — CRTC drives. */
 } VidBus;
 
 /* The RAM-side port: the Gate Array owns the DRAM address multiplexer (on the

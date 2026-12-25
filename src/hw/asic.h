@@ -188,12 +188,9 @@ int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
  * (plugged and paged in, locked or not) — the cheap pre-test the Fast tier's
  * write filter uses before deciding whether a write needs render catch-up. */
 int asic_page_armed(const Device* dev);
-/* HSYNC begins on frame scanline `line`: fires the programmable raster
- * interrupt when that is its line, as asic_irq does per cycle. */
-void asic_batch_hsync_rise(const Device* dev, uint16_t line);
-/* The Gate Array hands its 52-line interrupt over at the acknowledge: the ASIC
- * serves it as its raster source (vector IVR | 6, DCSR bit 7). Does nothing
- * when unplugged. */
+/* Raise the raster source (vector IVR | 6, DCSR bit 7): for the Fast tier as
+ * HSYNC begins on the programmed line, and for the Gate Array, which hands its
+ * 52-line interrupt over at the acknowledge. Does nothing when unplugged. */
 void asic_raster_request(const Device* dev);
 /* Current INT assertion (PRI or a DMA channel flag). */
 int asic_irq_asserted(const Device* dev);

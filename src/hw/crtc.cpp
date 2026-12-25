@@ -132,6 +132,21 @@ bool row_ends(const crtc_state* c) {
   return c->type == 3 ? c->ra >= c->reg[9] : c->ra == c->reg[9];
 }
 
+// The scanline as the Plus ASIC's comparators see it: VC and the low three
+// bits of RC side by side (Arnold V specs, &6800 and &6801), so with R9 below 7
+// some values never come. The count goes on through the first eight lines of
+// the vertical adjust.
+int asic_line(const crtc_state* c) {
+  const int row = c->in_vta && c->type == 3 ? c->vcc + 1 : c->vcc;
+  return (row << 3) | (c->ra & 7);
+}
+
+// &6800 matches this scanline. Never within the vertical adjust.
+bool raster_matches(const crtc_state* c) {
+  const uint8_t pri = c->asic ? asic_vid_pri_line(c->asic) : 0;
+  return pri != 0 && !c->in_vta && (asic_line(c) & 0x1FF) == pri;
+}
+
 // The two status registers of the ASIC's CRTC, read as R10 and R11 (ACCC
 // 21.3.4). Most bits mark one character, HCC, by going to 0.
 uint8_t asic_status1(const crtc_state* c) {
@@ -358,7 +373,8 @@ void crtc_newscanline(crtc_state* c) {
   // eight bits, so the line's number wraps at 256; past the first eight lines
   // of the vertical adjust there is none.
   // Retain the captured address even if this line restarts the frame.
-  const bool split_here = c->plus_split && (c->scanline & 0xFF) == c->split_sl_snap;
+  const bool split_here = c->plus_split && !(c->in_vta && c->ra > 7) &&
+                          (asic_line(c) & 0xFF) == c->split_sl_snap;
   const uint16_t split_addr = c->split_addr_snap;
   c->scanline = static_cast<uint16_t>(c->scanline + 1);
 
@@ -555,6 +571,8 @@ void crtc_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   out->vid.ra = fetch.ra;
   out->vid.frame_line =
       c->scanline;  // the light gun's and the sprites' scanline
+  // The ASIC samples this as HSYNC rises.
+  out->vid.raster = c->in_hsync && c->hsw == 0 && raster_matches(c);
 }
 
 void crtc_reset(void* self) {
@@ -812,6 +830,7 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
     if (c->in_hsync != hs)
       edge_mask |= static_cast<uint8_t>(
           1u << (c->in_hsync ? CRTC_EDGE_HSYNC_RISE : CRTC_EDGE_HSYNC_FALL));
+    if (c->in_hsync && !hs && raster_matches(c)) view.levels |= CRTC_LVL_RASTER;
     view.edges = edge_mask;
     view.mode = 0;  // the chain stamps the GA's latched mode here
     view.frame_line = c->scanline;
@@ -844,9 +863,9 @@ uint32_t crtc_irq_horizon_chars(const Device* dev) {
     h = std::min(h_fall, h);
   } else if (c->hcc <= r2 && r2 <= r0 && width != 0) {
     const uint32_t h_rise = static_cast<uint32_t>(r2 - c->hcc) + 1u;
-    const uint8_t pri = c->asic ? asic_vid_pri_line(c->asic) : 0;
-    const bool pri_here = pri != 0 && c->scanline == pri;
-    h = std::min(pri_here ? h_rise : h_rise + width, h);
+    // Only this line's rise can fire it (the line end is itself a stop); a
+    // page write that moves &6800 re-polls the horizon.
+    h = std::min(raster_matches(c) ? h_rise : h_rise + width, h);
   }
   return h;
 }

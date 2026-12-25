@@ -101,8 +101,8 @@ Register map (`asic_register_page_write`, offsets within the page):
 | `&4000-&4FFF` | 16 sprites × 16×16 pixels, 4-bit palette index (0 = transparent); a read gives the 4 bits with the upper nibble 0, whatever was written (GX4000, `test/hw/carts/sprram_readback`) |
 | `&6000-&607F` | sprite attributes, 8 bytes each: X (**10-bit**, 0-1023 / -256..+767 signed), Y (9-bit), magnification (×0/1/2/4 per axis) — cpctech cpcplus; bytes 5-7 write the magnification too (GX4000) |
 | `&6400-&643F` | palette: 32 entries × 2 bytes, 12-bit RGB (`RRRR_BBBB`, `0000_GGGG`). A classic Gate Array ink (`&7Fxx`) lands in the same entry and reads back here, with the CPC's half level as 6 (CPCWiki, "ASIC colour": `&44` = `#006`) |
-| `&6800` | programmable raster interrupt scanline |
-| `&6801` | split-screen scanline, compared with the low 8 bits of the line: of 312 lines, 55 is the last one (311) too, and a split there gives the next frame its start address instead of R12/R13 (GX4000) |
+| `&6800` | programmable raster interrupt scanline, compared with the CRTC's row and raster (`VC << 3 \| RC & 7`, crtc-device.md §7c) |
+| `&6801` | split-screen scanline, compared the same way, in 8 bits: of 312 lines, 55 is the last one (311) too, and a split there gives the next frame its start address instead of R12/R13 (GX4000) |
 | `&6802-&6803` | split-screen display address (14-bit MA base) |
 | `&6804` | soft scroll: H delay (bits 0-3), V offset (bits 4-6), extend-border (bit 7) |
 | `&6805` | IM2 interrupt vector: `(vector & 0xF8) \| source`. On the IACK the low 3 bits carry the source — raster=6, DMA ch0=4, ch1=2, ch2=0 — chosen by priority raster > ch2 > ch1 > ch0 (cpcwiki ASIC). Real HW has the "Plus Vectored Interrupt Bug" (raster ack sometimes drives 4); we drive the intended value. |
@@ -203,8 +203,8 @@ its slot (§1's second-master rule). The CPU is never stalled.
 ## 5. Interrupts
 
 **Status (increment D, implemented):** live in `src/hw/asic` (`asic_irq`). At
-each HSYNC rise the ASIC compares the CRTC's frame scanline
-(`VidBus.frame_line`) with `pri_line` and on a match asserts `cpu.irq`
+each HSYNC rise the ASIC looks at `VidBus.raster` (the CRTC, which holds the
+counters, compares them with `pri_line`) and on a match asserts `cpu.irq`
 (wired-OR), so the interrupt comes as HSYNC begins on that line (measured on a GX4000:
 `test/hw/carts/raster_phase`); a DMA `INT` opcode asserts it too. On the CPU's
 interrupt-acknowledge cycle (`m1`+`iorq`) the ASIC drives `cpu.data` with
@@ -215,7 +215,7 @@ two never double-fire. This closes the last functional gap; the `src/asic.cpp`
 oracle is now fully superseded (ledger §1 delete).
 
 
-- **Programmable raster (PRI):** the ASIC reads the frame scanline off
+- **Programmable raster (PRI):** the ASIC takes the match off
   `VidBus` and asserts `cpu.irq` at the HSYNC rise of the `pri_line` (&6800)
   scanline instead of the classic GA's fixed 52-line cadence. In Plus mode the GA's interrupt counter defers to
   the ASIC's programmable one.
@@ -292,7 +292,7 @@ Implementation (F7): the register page, PRI, split/scroll, palette, sprites
 and the unlock knock run under RunTier::Fast as events — `asic_fast_io_write`
 (knock/classic-palette/RMR2, asic_tick's three iorq-write arms),
 `asic_fast_mem_read/write` (the &4000-&7FFF overlay: one decode per access,
-RAM vetoed), `asic_batch_hsync_rise` (the PRI, fed each chain view's
+RAM vetoed), `asic_raster_request` (the PRI, from the chain view's
 HSYNC rise; CPU-visible at rel T-state 4k+1 like every chain edge, and the
 rise on the PRI's line is a stop of `crtc_irq_horizon_chars`),
 `asic_batch_int_ack` (the IM2 vector by priority + source clear, returned

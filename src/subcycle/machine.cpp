@@ -784,7 +784,7 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   }
   if (strobe) next.cpu.data = cur.cpu.data;
   if (!w_crtc) {
-    next.vid = cur.vid;  // ma/ra/syncs/dispen/cursor/frame_line — all CRTC's
+    next.vid = cur.vid;  // ma/ra/syncs/dispen/raster/frame_line — all CRTC's
   }
   if (!w_ppi) {
     next.ay.bdir = cur.ay.bdir;
@@ -1135,7 +1135,7 @@ void Machine::fs_advance_chars(uint64_t target) {
     }
     if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
       ga_batch_hsync_rise(&gdev_);
-      if (fs_asic_on_) asic_batch_hsync_rise(&adev_, view.frame_line);
+      if (view.levels & CRTC_LVL_RASTER) asic_raster_request(&adev_);
     }
     if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(&gdev_);
     view.mode = ga_current_mode(&gdev_);  // the latch as of THIS char —

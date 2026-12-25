@@ -647,23 +647,18 @@ void dma_service(asic_state* a, const Bus* in, Bus* out) {
   }
 }
 
-// The programmable raster interrupt fires as HSYNC begins on the programmed
-// line (VidBus.frame_line, the frame-top reference the Plus split counts off),
-// not at the line's start: on a GX4000 a handler's palette write lands ~47 µs
-// later than the line start would give (test/hw/carts/raster_phase).
-void asic_pri_hsync(asic_state* a, uint16_t line) {
-  if (a->pri_line != 0 && line == a->pri_line) a->pri_pending = true;
-}
-
-// Interrupts. The raster interrupt (above) and the DMA INT flags. On the CPU's
+// Interrupts. The programmable raster interrupt fires as HSYNC begins on the
+// programmed line (VidBus.raster), not at the line's start: on a GX4000 a
+// handler's palette write lands ~47 µs later than the line start would give
+// (test/hw/carts/raster_phase). Beside it, the DMA INT flags. On the CPU's
 // interrupt-acknowledge cycle (m1+iorq) the ASIC drives the IM2 vector on the
 // data bus and clears its sources. Runs every cycle, independent of the
 // register-page lock and the DMA.
 void asic_irq(asic_state* a, const Bus* in, Bus* out) {
   a->pri_prev_line = in->vid.frame_line;
   // Compare before dma_service records this cycle's HSYNC level.
-  if (in->vid.hsync && !a->dma_hsync_prev)
-    asic_pri_hsync(a, in->vid.frame_line);
+  if (in->vid.hsync && !a->dma_hsync_prev && in->vid.raster)
+    a->pri_pending = true;
 
   bool dma_int = false;
   for (unsigned char const c : a->dma_int)
@@ -1184,10 +1179,6 @@ int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
 int asic_page_armed(const Device* dev) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   return (a->plugged && a->page_on) ? 1 : 0;
-}
-
-void asic_batch_hsync_rise(const Device* dev, uint16_t line) {
-  asic_pri_hsync(static_cast<asic_state*>(dev->self), line);
 }
 
 void asic_raster_request(const Device* dev) {

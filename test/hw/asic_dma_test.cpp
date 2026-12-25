@@ -44,17 +44,20 @@ Device ram_device(Ram* s) {
 struct Hsync {
   int t;
   int period;
-  int lines_per_frame = 0;  // 0 = no wrap (frame_line grows monotonically)
-  int start = 0;            // where in the line HSYNC begins
+  int lines_per_frame = 0;       // 0 = no wrap (frame_line grows monotonically)
+  int start = 0;                 // where in the line HSYNC begins
+  const Device* asic = nullptr;  // for its raster interrupt's line
 };
 void hsync_tick(void* self, const Bus*, Bus* out) {
   Hsync* h = static_cast<Hsync*>(self);
   const int at = h->t % h->period;
   out->vid.hsync = at >= h->start && at < h->start + 4;
-  // Drive the frame scanline too, as the real CRTC does — the ASIC's PRI counts
-  // off VidBus.frame_line (one per scanline from frame top), not raw HSYNCs.
+  // Drive the frame scanline too, and say when it is the raster interrupt's, as
+  // the real CRTC does.
   const int lpf = h->lines_per_frame > 0 ? h->lines_per_frame : 1000000;
   out->vid.frame_line = static_cast<uint16_t>((h->t / h->period) % lpf);
+  const int pri = h->asic ? asic_vid_pri_line(h->asic) : 0;
+  out->vid.raster = pri != 0 && out->vid.frame_line == pri;
   h->t++;
 }
 size_t hsync_size(const void*) { return sizeof(Hsync); }
@@ -138,6 +141,7 @@ TEST(AsicDma, FetchesListWritesPsgAdvancesSource) {
   board_add(&board, pdev);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -190,6 +194,7 @@ TEST(AsicDma, PauseDelaysTheNextFetch) {
   board_add(&board, pdev);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -241,6 +246,7 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
   board_add(&board, pdev);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -285,6 +291,7 @@ TEST(AsicDma, PriRaisesIrqAtScanline) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -320,6 +327,7 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);
@@ -352,6 +360,7 @@ TEST(AsicDma, PriFiresAtTheLinesHsync) {
   board_init(&board);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);
@@ -380,6 +389,7 @@ TEST(AsicDma, PriLineZeroDefersToGateArray) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);  // pri_line stays 0 (never written)
@@ -405,6 +415,7 @@ TEST(AsicDma, PriReArmsEachFrame) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);
@@ -453,6 +464,7 @@ struct DmaRig {
     board_add(&board, pdev);
     board_add(&board, adev);
     board_add(&board, hsync_device(&hs));
+    hs.asic = &adev;
     board_reset(&board);
     asic_set_plugged(&adev, 1);
     unlock(&board);

@@ -15,7 +15,8 @@ backend's job, not the CRTC's.
 ## 1. Role and bus position
 
 - Clocked at **1 MHz** (`clk.crtc`, one tick per character = 1 µs).
-- Drives the **video bus** `vid`: `hsync`, `vsync`, `dispen` (display enable), `cursor`,
+- Drives the **video bus** `vid`: `hsync`, `vsync`, `dispen` (display enable), `raster`
+  (Plus: `&6800` matches this scanline, valid as HSYNC rises),
   `ma` (14-bit memory address), `ra` (row/raster address).
 - The Gate Array counts its `hsync` for the 300 Hz raster interrupt and its `vsync` for
   the frame resync (see gate-array-device.md §4); the video backend uses `ma`/`ra`/
@@ -62,7 +63,7 @@ Three nested counters, all advancing off `clk.crtc`:
 - **Character-row counter `crow`** (0..R4): advances each char row; at `crow == R4`
   (after its last raster line, plus R5 adjust scanlines) it wraps to 0 → **new frame**.
 - **Vertical total adjust**: after `crow` passes R4, `R5` extra scanlines run before the
-  frame restarts (fine 312-line tuning).
+  frame restarts (fine 312-line tuning). The counters go on through them (§7c).
 
 A **scanline = R0+1 char ticks**; a **char row = (R9+1) scanlines**; a **frame =
 (R4+1) char rows + R5 scanlines**.
@@ -76,9 +77,12 @@ A **scanline = R0+1 char ticks**; a **char row = (R9+1) scanlines**; a **frame =
 - **VSYNC**: asserted starting when `crow` first reaches R7 (at `ra==0`), for
   `vsync_width` scanlines (`R3 >> 4`, or a fixed 16 on type 0/1 where the high nibble is
   ignored — confirm per type in §7). The Gate Array only needs the VSYNC **rising edge**.
-- **DISPEN** (display enable): `hcc < R1 && crow < R6`. True → active pixels; false →
-  border. (Refined by R6/R8 skew and the "MA overflow" border cases on real types.)
-- **CURSOR**: `ma == cursor_addr (R14/R15)` and `ra` in `[R10, R11]` — low priority.
+- **DISPEN** (display enable): two latches, not a live comparison. The side border
+  begins at the character where `hcc == R1` and lasts to the line's end; the border
+  below the picture begins where `crow == R6` and lasts to the frame's end. So R1 or R6
+  written below the counter is not met in that line or frame, and written back up
+  does not end a border that has begun (ACCC 17.1, 18.2). DISPEN is up while neither
+  latch is set.
 
 ---
 
@@ -88,8 +92,10 @@ A **scanline = R0+1 char ticks**; a **char row = (R9+1) scanlines**; a **frame =
   char row is being fetched.
 - **MA**: a per-character linear address. At the **start of each char row**, MA reloads
   to `row_base`; MA increments once per displayed character across the line. `row_base`
-  starts at the Display Start Address (R12<<8 | R13) at the top of the frame and advances
-  by **R1** each char row (so successive rows are R1 chars apart in memory).
+  starts at the Display Start Address (R12<<8 | R13) at the top of the frame. The next
+  row's address is taken from MA as `hcc` meets R1 on the row's last scanline, so
+  successive rows are R1 chars apart; a line that never meets R1 (R1 > R0) shows the
+  same row again (ACCC 17.1).
 - The CPC maps MA→RAM address non-linearly (MA bits + RA bits form the address:
   `addr = (RA & 7)<<11 | (MA & 0x3FF)<<1 | …`) — that mapping lives in the video fetch,
   not the CRTC; the CRTC just emits MA and RA. (Cross-ref hw-spec.md §3.1 MA/RA mapping.)
@@ -123,20 +129,19 @@ Modeled differences (mirrored from the validated reference implementation):
 
 | Behaviour | 0 HD6845S | 1 UM6845R | 2 MC6845 | 3 AMS40489 |
 |---|---|---|---|---|
-| &BFxx register read | R12–R17 | R14–R17; R31→0xFF | R14–R17 | R12–R17 |
-| &BExx function | none (floats 0xFF) | **status**: bit5 = vertical blanking (`vcc ≥ R6`) | none (floats) | second register-read port |
+| &BFxx register read | R12–R17 | R14–R17; R31→0xFF | R14–R17 | register number & 7: 0/1 = R16/R17, 2/3 = status 1/2, 4–7 = R12–R15 |
+| &BExx function | none (floats 0xFF) | **status**: bit5 = vertical blanking (the border below the picture has begun) | none (floats) | second register-read port |
 | R3 VSYNC width (bits 7..4) | programmed (0→16) | **fixed 16** | **fixed 16** | programmed (0→16) |
 | R3 HSYNC width 0 | **no HSYNC** (no GA interrupts) | no HSYNC | treated as 16 | treated as 16 |
 | R8 DISPTMG skew (bits 5..4) | 0..2 char delay; 3 = display off | ignored | ignored | as type 0 |
 
+The two status registers of type 3 mark single characters of a line or a frame (last
+character, R0/2, R1−1, R2, R2+R3, the ends of the frame, the picture and the row before
+VSYNC, a timer of 16 frames…): ACCC 21.3.4, `asic_status1` / `asic_status2`.
+
 Unreadable registers read 0. The skew delays only the display **enable** — MA is not
 shifted. The classic detection routine falls out: read R12 back (types 0/3), probe the
 &BE status register (type 1), else type 2.
-
-**Deferred (documented):** the deep per-type counter quirks (mid-line R0/R9 updates,
-the R4/R9 boundary cases, interlace, per-type HSYNC-position edge behaviour) from
-Longshot's CRTC Compendium — rupture-class demo fidelity is a dedicated later phase
-with its own oracle tests.
 
 ### 7b. Deep counter quirks (slice 1 — IMPLEMENTED)
 
@@ -148,18 +153,39 @@ in-repo references (the legacy engine + `crtc.md`):
   register BELOW the current count makes the counter run to its wrap and come around:
   R0 < HCC stretches the line to `(256 − hcc) + R0+1` characters (the rupture
   primitive); R9 < RA runs the raster to 31; R4 < VCC runs the row counter to 127.
+  Type 3's raster cannot overflow: at or past R9 it goes back to 0 (ACCC 10.3.4).
 - **Write masks**: registers only store their physical width — R4/R6/R7/R10 7-bit,
   R5/R9/R11 5-bit, R12/R14 6-bit. Writing 0xFF to R4 latches 0x7F.
 - **R7 write == current row starts VSYNC immediately** (edge semantics via an
   `r7match` latch — one trigger per equality edge, never while a VSYNC is running).
+  Type 0 does not count the line of the write towards the VSYNC's width, and a write in
+  a line's first two characters takes the match without starting a VSYNC. Type 3 looks
+  only where a row starts, and has no edge latch there (ACCC 16.4).
 - **Type-1 row-0 start-address re-read**: while VCC = 0, type 1 re-reads R12/R13 at
   every scanline (mid-row-0 writes shift the rest of the row); other types latch the
   start address once, at frame start.
 
-**Still deferred** (slice 2+): sub-character write timing (a register write landing
-mid-character relative to the comparison point), interlace modes, the type-specific
-R6=0 / additional-line behaviours, and HSYNC-position edge cases — the full Longshot
-compendium surface, which needs its own oracle corpus.
+### 7c. The rules at the counters' edges (IMPLEMENTED, `test/hw/crtc_rules_test.cpp`)
+
+- **Vertical adjust** (ACCC 11.2): types 0–2 number its lines as rows after R4, type 3
+  stays in row R4. Types 1 and 2 count the R5 lines apart, so the raster still wraps at
+  R9 and whole rows go by; types 0 and 3 let the raster run on, up to R5. Type 3 leaves
+  the address as it was. A VSYNC can start on these rows on types 0–2.
+- **HSYNC on short lines** (ACCC 15.3): R2 is not looked at while HSYNC runs. Where it
+  ends exactly on R2, type 0 ends it, types 1 and 2 let the width counter run on
+  through 15 and 0 to R3 again, and type 3 starts the next HSYNC without a gap.
+- **R6 = 0 on type 1** shows only border, on any row, for as long as it is 0.
+- **The Plus comparators** (`&6800`, `&6801`) see `VC << 3 | RC & 7`, not a count of
+  lines (Arnold V specs). With rows of eight lines the two are the same. With R9 below 7
+  some values never come; above 7 they come twice. `&6800` compares nine bits with bit 8
+  = 0 and never matches in the vertical adjust; `&6801` compares eight, and also matches
+  in the first eight lines of the adjust. `frame_line` stays the plain count of
+  scanlines, for the light gun and the sprites.
+
+**Still deferred**: sub-character write timing (a register write landing mid-character
+relative to the comparison point), interlace modes, type 0's reading of R4/R5/R9 in a
+line's first characters, R3 lowered during HSYNC, type 2's ghost VSYNC, the half-byte of
+border between lines, and lines of R0 < 2 — the rest of the compendium's surface.
 
 ---
 
@@ -179,6 +205,8 @@ own rows and supplies the beam timing. Both paths apply the difference in
 row counts only to fetches, resetting it at frame start and at a split.
 CRTC state v2 saves that difference modulo 16384 and the scroll latch in
 the slot v1 reserved for a cleared pointer. Loading v1 starts both at zero.
+State v3 adds the border latches, the frame timer and the next row's address in bytes v2
+left free, so the size is the same; loading an older state derives them from the counters.
 
 ## Batch contract (RunTier::Fast)
 
