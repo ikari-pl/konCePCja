@@ -922,7 +922,7 @@ File-level and sector-level access to DSK disc images.
 
 | Command | Description |
 |---------|-------------|
-| `disk sector read <drive> <track> <side> <sector_id>` | Read raw sector data as hex: the size its `N` gives, or as much of it as the image stores; `<sector_id>` is hex (`C1`) |
+| `disk sector read <drive> <track> <side> <sector_id>` | Read raw sector data as hex: the size its `N` gives, or as much of it as the image stores; `<sector_id>` is hex (`C1`), else `ERR 400 bad-sector-id` (also for `write`) |
 | `disk sector write <drive> <track> <side> <sector_id> <hex>` | Write raw hex data to sector; exactly the `size` that `disk sector info` lists |
 | `disk sector info <drive> <track> <side>` | List sectors on track: `C=xx H=xx R=xx N=xx size=N` per sector |
 
@@ -1167,6 +1167,25 @@ Load and unload ROM images in 32 expansion ROM slots.
 echo "rom list" | nc -w 1 localhost 6543
 echo "rom load 7 maxam.rom" | nc -w 1 localhost 6543
 ```
+
+## M4 Board
+
+The M4 Board's SD card is a folder on this computer (`[peripheral]
+m4_sd_path`); its HTTP server shows that folder to a browser.
+
+| Command | Description |
+|---------|-------------|
+| `m4 status` | `OK enabled=0\|1 sd_path=<path>\|(none) dir=<current> files=<open>/<max> cmds=<n>` |
+| `m4 ls` | `OK`, then one name per line of the current directory; a folder starts with `>`. Inside a `.dsk`, the files on that disc. `ERR 400 no-sd-path`; `ERR 403 path-traversal`; `ERR 409 z80-not-idle` when the disc image could not be read between two frames; `ERR 500 <reason>` |
+| `m4 cd <path>` | Change the current directory, or enter a `.dsk` file as if it were one: `OK <current>`. `/` goes back to the root, `..` leaves a disc image. `ERR 400 no-sd-path`; `ERR 400 cannot-cd-inside-container` (a disc image has no folders); `ERR 403 path-traversal` (outside the SD folder); `ERR 404 not-a-directory`; `ERR 409 z80-not-idle`; `ERR 500 cannot-open-dsk` (the file is not a readable disc image); `ERR 500 <reason>` |
+| `m4 reset` | Reset the board. `ERR 400 pause-first` while the machine runs |
+| `m4 wifi [0\|1]` | Read (`OK 0\|1`) or set whether CPC programs reach the network |
+| `m4 http [status]` | `OK running=0\|1 port=<n> bind=<ip>` |
+| `m4 http start` | Start the HTTP server at `m4_http_port`, or the first free one of the nine ports after it: `OK started`, or `OK already-running`. `ERR 500 no-free-port` when it could take none of them |
+| `m4 http stop` | `OK stopped` |
+| `m4 ports` | `OK count=<n>`, then ` <cpc>:<host>:user\|auto:active\|idle` per port mapping |
+| `m4 port set <cpc> <host>` | Map a CPC port to a port of this computer (each 1-65535, else `ERR 400`) |
+| `m4 port del <cpc>` | Remove a mapping |
 
 ## Plotter
 
