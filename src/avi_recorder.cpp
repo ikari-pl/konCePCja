@@ -28,7 +28,10 @@ constexpr uint32_t FOURCC_01wb = 0x62773130;  // "01wb" - audio data chunk
 
 constexpr uint32_t AVIF_HASINDEX = 0x00000010;
 constexpr uint32_t AVIIF_KEYFRAME = 0x00000010;
-constexpr uint32_t CPC_FPS = 50;
+// The video's time base is the microsecond. A standard CPC frame is 312
+// lines of 64 us, so 50.08 frames a second, not 50.
+constexpr uint32_t kVideoRate = 1000000;
+constexpr uint32_t kFrameUs = 312 * 64;
 // Every field patch_u32() rewrites lies in the headers, before 'movi'.
 constexpr uint32_t kMaxHeaderOffset = 4096;
 
@@ -434,6 +437,8 @@ void AviRecorder::salvage_file() {
       {movi_start_ - 4, static_cast<uint32_t>(good_end_ - movi_start_)},
       {avih_total_frames_at_, video_frames_},
       {video_length_at_, video_frames_},
+      {avih_frame_us_at_, frame_us()},
+      {video_scale_at_, frame_us()},
       {audio_length_at_, block_align > 0 ? audio_bytes_ / block_align : 0},
   };
   for (const Patch& p : patches) {
@@ -599,10 +604,11 @@ bool AviRecorder::write_headers() {
   // Main AVI header (avih) - 56 bytes
   put_fourcc("avih");
   put_u32(56);
-  put_u32(1000000 / CPC_FPS);  // dwMicroSecPerFrame (20000 for 50fps)
-  put_u32(0);                  // dwMaxBytesPerSec
-  put_u32(0);                  // dwPaddingGranularity
-  put_u32(AVIF_HASINDEX);      // dwFlags
+  avih_frame_us_at_ = static_cast<uint32_t>(pos_);
+  put_u32(kFrameUs);       // dwMicroSecPerFrame, patched by patch_sizes()
+  put_u32(0);              // dwMaxBytesPerSec
+  put_u32(0);              // dwPaddingGranularity
+  put_u32(AVIF_HASINDEX);  // dwFlags
   avih_total_frames_at_ = static_cast<uint32_t>(pos_);
   put_u32(0);       // dwTotalFrames, patched by patch_sizes()
   put_u32(0);       // dwInitialFrames
@@ -627,9 +633,10 @@ bool AviRecorder::write_headers() {
   put_u16(0);          // wPriority
   put_u16(0);          // wLanguage
   put_u32(0);          // dwInitialFrames
-  put_u32(1);          // dwScale
-  put_u32(CPC_FPS);    // dwRate (fps)
-  put_u32(0);          // dwStart
+  video_scale_at_ = static_cast<uint32_t>(pos_);
+  put_u32(kFrameUs);    // dwScale, patched by patch_sizes()
+  put_u32(kVideoRate);  // dwRate (dwRate / dwScale = frames a second)
+  put_u32(0);           // dwStart
   video_length_at_ = static_cast<uint32_t>(pos_);
   put_u32(0);           // dwLength (frames), patched by patch_sizes()
   put_u32(0);           // dwSuggestedBufferSize
@@ -722,11 +729,29 @@ void AviRecorder::write_idx1() {
   }
 }
 
+// How long each picture is shown, in microseconds: the length of the sound
+// over the number of pictures, so the two end together. A program that sets
+// the CRTC up for shorter or longer frames gets its own rate that way. The
+// standard frame when there is no sound to go by, or only a scrap of it (the
+// machine cuts a frame at twice the standard length).
+uint32_t AviRecorder::frame_us() const {
+  uint64_t const bytes_per_second =
+      uint64_t{sample_rate_} * channels_ * (bits_per_sample_ / 8);
+  if (video_frames_ == 0 || bytes_per_second == 0) return kFrameUs;
+  uint64_t const per_frame = bytes_per_second * video_frames_;
+  uint64_t const us =
+      ((uint64_t{audio_bytes_} * 1000000) + (per_frame / 2)) / per_frame;
+  if (us < kFrameUs / 2 || us > uint64_t{kFrameUs} * 2) return kFrameUs;
+  return static_cast<uint32_t>(us);
+}
+
 void AviRecorder::patch_sizes() {
   // RIFF size: the whole file but the RIFF header's 8 bytes.
   patch_u32(4, static_cast<uint32_t>(pos_ - 8));
   patch_u32(avih_total_frames_at_, video_frames_);
   patch_u32(video_length_at_, video_frames_);
+  patch_u32(avih_frame_us_at_, frame_us());
+  patch_u32(video_scale_at_, frame_us());
   uint16_t const block_align =
       static_cast<uint16_t>(channels_ * (bits_per_sample_ / 8));
   patch_u32(audio_length_at_, block_align > 0 ? audio_bytes_ / block_align : 0);

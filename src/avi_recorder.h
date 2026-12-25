@@ -145,8 +145,11 @@ class AviRecorder {
   uint64_t pos_ = 0;         // where the next write lands
   uint64_t good_end_ = 0;    // the end of the last chunk written in full
   uint32_t movi_start_ = 0;  // offset of the 'movi' fourcc
-  // Where patch_sizes() writes the frame and sample counts.
+  // Where patch_sizes() writes the frame length and the frame and sample
+  // counts.
+  uint32_t avih_frame_us_at_ = 0;
   uint32_t avih_total_frames_at_ = 0;
+  uint32_t video_scale_at_ = 0;
   uint32_t video_length_at_ = 0;
   uint32_t audio_length_at_ = 0;
   std::vector<IndexEntry> index_entries_;
@@ -178,6 +181,7 @@ class AviRecorder {
 
   bool write_headers();
   void write_idx1();
+  uint32_t frame_us() const;
   void patch_sizes();
   void close_file();
 
