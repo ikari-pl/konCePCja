@@ -112,7 +112,8 @@ enum class SessionStart : std::uint8_t {
 };
 // Records to `path`, starting with a snapshot of the machine inside it.
 SessionStart session_start_recording(const std::string& path);
-// Loads the snapshot in `path` and replays its events.
+// Loads the snapshot in `path` and replays its events. A fitted Silicon Disc
+// has the recorded contents until the replay ends, then the user's again.
 SessionStart session_start_playback(const std::string& path);
 // Ends the recording or the replay. False when the machine could not be held.
 // A recording that was not written whole has g_session.error() set.

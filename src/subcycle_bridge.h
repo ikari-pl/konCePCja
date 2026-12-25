@@ -246,6 +246,15 @@ const Device* subcycle_bridge_fdc();
 void subcycle_bridge_silicon_disc_copy_out(uint8_t* dst);
 void subcycle_bridge_silicon_disc_copy_in(const uint8_t* src);
 
+/* A session replay runs on the Silicon Disc contents it was recorded with.
+ * set_aside() copies the user's before they are loaded; put_back() gives them
+ * back when the replay is over, and does nothing when none are set aside.
+ * subcycle_bridge_keep_silicon_disc() puts them back too, so the replay's
+ * never reach the file; copy_in() makes new contents the user's. The caller
+ * holds the machine still, or is the frame runner between two frames. */
+void subcycle_bridge_silicon_disc_set_aside();
+void subcycle_bridge_silicon_disc_put_back();
+
 /* Fits the Silicon Disc on the running board, or takes it out (beads-t9vs),
  * and sets g_silicon_disc.enabled to match. Fitted, the board's banks 4-7
  * get g_silicon_disc.data (allocated here); taken out, the board's copy goes

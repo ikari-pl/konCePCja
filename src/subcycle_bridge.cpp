@@ -136,6 +136,8 @@ struct Bridge {
   std::vector<uint8_t> fb;  // RGB24 native frame the machine renders into
   HostPresenter presenter;  // the frame -> host surface conversion's caches
   std::vector<uint8_t> rom, amsdos, media;  // machine wiring: must outlive it
+  // The Silicon Disc's contents while a session replay runs on its own.
+  std::vector<uint8_t> users_silicon;
   // A cartridge was fitted to a 6128+.
   bool plus_cart = false;
   std::vector<uint8_t>
@@ -1002,6 +1004,7 @@ void subcycle_bridge_silicon_disc_copy_out(uint8_t* dst) {
 
 void subcycle_bridge_silicon_disc_copy_in(const uint8_t* src) {
   Bridge& b = g_bridge;
+  b.users_silicon.clear();
   if (src != nullptr)
     std::memcpy(g_silicon_disc.data, src, SILICON_DISC_SIZE);
   else
@@ -1010,7 +1013,20 @@ void subcycle_bridge_silicon_disc_copy_in(const uint8_t* src) {
     b.machine.silicon_disc_load(g_silicon_disc.data, SILICON_DISC_SIZE);
 }
 
+void subcycle_bridge_silicon_disc_set_aside() {
+  Bridge& b = g_bridge;
+  if (!b.active || !b.machine.silicon_disc_enabled()) return;
+  b.users_silicon.resize(SILICON_DISC_SIZE);
+  b.machine.silicon_disc_save(b.users_silicon.data(), b.users_silicon.size());
+}
+
+void subcycle_bridge_silicon_disc_put_back() {
+  const std::vector<uint8_t> contents = std::move(g_bridge.users_silicon);
+  if (!contents.empty()) subcycle_bridge_silicon_disc_copy_in(contents.data());
+}
+
 void subcycle_bridge_keep_silicon_disc() {
+  subcycle_bridge_silicon_disc_put_back();
   if (!g_silicon_disc.enabled || g_silicon_disc.data == nullptr) return;
   if (g_bridge.active)
     g_bridge.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);

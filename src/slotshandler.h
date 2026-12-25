@@ -33,8 +33,16 @@ std::string media_extension(const std::string& path);
 // not a zip or holds none. The PicoGX names its save file after it.
 std::string slot_archive_entry(const t_slot& slot);
 
-int snapshot_load(FILE* pfile);
-int snapshot_load(const std::string& filename);
+// Whose contents a fitted Silicon Disc has after a snapshot is loaded.
+enum class SnapshotSiliconDisc : std::uint8_t {
+  Keep,     // its own: a medium with a battery, like the discs in the drives
+  Restore,  // the snapshot's: a session replay needs what the program read
+};
+
+int snapshot_load(FILE* pfile,
+                  SnapshotSiliconDisc silicon_disc = SnapshotSiliconDisc::Keep);
+int snapshot_load(const std::string& filename,
+                  SnapshotSiliconDisc silicon_disc = SnapshotSiliconDisc::Keep);
 int snapshot_save(const std::string& filename);
 // The three above work on the machine as it is: the caller holds it still.
 // These hold it themselves (cpc_with_machine_held()), and are what the menus,
@@ -144,7 +152,9 @@ bool slot_rename(t_slot& slot, const std::string& from, const std::string& to);
 namespace subcycle {
 class Machine;
 }
-int snapshot_load_machine(subcycle::Machine& m, FILE* pfile);
+int snapshot_load_machine(
+    subcycle::Machine& m, FILE* pfile,
+    SnapshotSiliconDisc silicon_disc = SnapshotSiliconDisc::Keep);
 // `header_regs`: the registers for the file's header when they are not
 // m.regs(), which must be at an instruction boundary otherwise. A save that
 // fails leaves the file that was there.

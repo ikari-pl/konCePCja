@@ -13,6 +13,7 @@
 #include "koncepcja.h"
 #include "slotshandler.h"
 #include "startup_manifest.h"
+#include "subcycle_bridge.h"
 
 SessionRecorder g_session;
 
@@ -336,7 +337,9 @@ SessionStart session_start_playback(const std::string& path) {
     result = SessionStart::SessionFailed;
     std::string snap_path;
     if (!g_session.start_playback(path, snap_path)) return 0;
-    if (snapshot_load(snap_path) != 0) {
+    subcycle_bridge_silicon_disc_set_aside();
+    if (snapshot_load(snap_path, SnapshotSiliconDisc::Restore) != 0) {
+      subcycle_bridge_silicon_disc_put_back();
       g_session.stop_playback();
       result = SessionStart::SnapshotFailed;
     } else {
@@ -354,6 +357,7 @@ bool session_stop() {
              g_session.stop_recording();
            } else {
              g_session.stop_playback();
+             subcycle_bridge_silicon_disc_put_back();
            }
            return 0;
          }) == 0;

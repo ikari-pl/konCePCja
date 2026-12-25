@@ -14,11 +14,13 @@
 #include <system_error>
 #include <vector>
 
+#include "emu_frame.h"
 #include "file_size_limit.h"
 #include "hw/fdc.h"
 #include "hw/z80.h"
 #include "koncepcja.h"
 #include "scp_write.h"
+#include "session_recording.h"
 #include "silicon_disc.h"
 #include "slotshandler.h"
 #include "startup_manifest.h"
@@ -514,6 +516,59 @@ TEST_F(HostMediaTest, ASnapshotLeavesTheSiliconDiscAlone) {
   EXPECT_EQ(0x11, m->ram_read(kFirst - 1)) << "ordinary RAM is the snapshot's";
   EXPECT_EQ(0x5A, m->ram_read(kFirst));
   EXPECT_EQ(0x5A, m->ram_read(kLast));
+}
+
+// A replay reads the disc as it was recorded; the user's disc comes back
+// however the replay ends, and only that one reaches the file.
+TEST_F(HostMediaTest, AReplayRunsOnTheRecordedSiliconDisc) {
+  const std::string kept = (dir_ / "silicon-disc.ksdx").string();
+  silicon_disc_keep_in(kept);
+  g_silicon_disc.enabled = true;
+  constexpr size_t kFirst = 0x10000 + subcycle::Machine::kSiliconStart;
+  constexpr size_t kLast = 0x10000 + subcycle::Machine::kSiliconEnd - 1;
+  TestBridgeRom rom(test_rom_red_border());
+  ASSERT_TRUE(rom.started());
+  const auto fill = [](uint8_t value) {
+    for (const size_t at : {kFirst, kLast})
+      subcycle_bridge_machine()->ram_write(at, value);
+  };
+  const auto holds = [](uint8_t value) {
+    const subcycle::Machine* const m = subcycle_bridge_machine();
+    return m->ram_read(kFirst) == value && m->ram_read(kLast) == value;
+  };
+  const std::string ksr = (dir_ / "run.ksr").string();
+  fill(0xAA);
+  ASSERT_EQ(SessionStart::Ok, session_start_recording(ksr));
+  for (int i = 0; i < 2; ++i) g_session.record_frame_sync();
+  ASSERT_TRUE(session_stop());
+  fill(0x55);
+
+  ASSERT_EQ(SessionStart::Ok, session_start_playback(ksr));
+  EXPECT_TRUE(holds(0xAA));
+  fill(0x77);  // the replayed program saves a file
+  ASSERT_TRUE(session_stop());
+  EXPECT_TRUE(holds(0x55)) << "stopped";
+
+  ASSERT_EQ(SessionStart::Ok, session_start_playback(ksr));
+  emu_run_frame();
+  EXPECT_EQ(SessionState::PLAYING, g_session.state());
+  EXPECT_TRUE(holds(0xAA));
+  emu_run_frame();
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+  EXPECT_TRUE(holds(0x55)) << "ran out";
+
+  ASSERT_EQ(SessionStart::Ok, session_start_playback(ksr));
+  subcycle_bridge_silicon_disc_copy_in(Bytes(SILICON_DISC_SIZE, 0x66).data());
+  ASSERT_TRUE(session_stop());
+  EXPECT_TRUE(holds(0x66)) << "a disc loaded meanwhile is the user's";
+
+  ASSERT_EQ(SessionStart::Ok, session_start_playback(ksr));
+  subcycle_bridge_stop();  // a rebuild, or the exit
+  const Bytes file = read(kept);
+  ASSERT_EQ(8 + SILICON_DISC_SIZE, file.size());
+  EXPECT_EQ(0x66, file[8]);
+  EXPECT_EQ(0x66, file.back());
+  EXPECT_TRUE(session_stop());
 }
 
 TEST_F(HostMediaTest, ABlankSiliconDiscMakesNoFile) {

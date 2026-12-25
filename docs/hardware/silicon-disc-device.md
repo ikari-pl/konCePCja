@@ -61,7 +61,11 @@ image is left alone.
 A snapshot holds the region with the rest of the RAM, but loading one while
 the Silicon Disc is fitted leaves the region as it is, as it does the discs in
 the drives: files saved to it since the snapshot stay. `sdisc save` and
-`sdisc load` move the contents themselves.
+`sdisc load` move the contents themselves. A session replay (`session play`) is
+the exception: it runs on the contents in its embedded snapshot, or it would
+not repeat the recording. The user's contents are set aside meanwhile and come
+back when the replay ends, is stopped, or the machine is rebuilt or exits; the
+replay's are never written to the file.
 
 ## 4. Host API (Machine + bridge)
 

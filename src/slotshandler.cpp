@@ -111,7 +111,9 @@ file_loader files_loader_list[] = {
     {DRIVE::DSK_A, ".a2r", [](const std::string&) -> int { return 0; },
      [](FILE*) -> int { return 0; }},
 
-    {DRIVE::SNAPSHOT, ".sna", &snapshot_load, &snapshot_load},
+    {DRIVE::SNAPSHOT, ".sna",
+     [](const std::string& filename) -> int { return snapshot_load(filename); },
+     [](FILE* file) -> int { return snapshot_load(file); }},
 
     {DRIVE::TAPE, ".cdt", &tape_insert, &tape_insert},
 
@@ -969,7 +971,8 @@ int sna_read_body(const t_SNA_header& sh, size_t machine_ram, FILE* pfile,
 
 }  // namespace
 
-int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
+int snapshot_load_machine(subcycle::Machine& m, FILE* pfile,
+                          SnapshotSiliconDisc silicon_disc) {
   t_SNA_header sh{};
   if (fread(&sh, sizeof(sh), 1, pfile) != 1) return ERR_SNA_INVALID;
   if (memcmp(sh.id, "MV - SNA", 8) != 0) return ERR_SNA_INVALID;
@@ -980,10 +983,9 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
   const std::vector<uint8_t>& kcdv = body.kcdv;
   const std::vector<uint8_t>& plus = body.plus;
 
-  // The Silicon Disc is a medium with a battery: like the discs in the drives,
-  // it keeps what programs saved on it since the snapshot.
+  // Kept, the disc still has what programs saved on it since the snapshot.
   std::vector<uint8_t> silicon;
-  if (m.silicon_disc_enabled()) {
+  if (silicon_disc == SnapshotSiliconDisc::Keep && m.silicon_disc_enabled()) {
     silicon.resize(subcycle::Machine::kSiliconSize);
     m.silicon_disc_save(silicon.data(), silicon.size());
   }
@@ -1237,19 +1239,20 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename,
   return saved ? 0 : ERR_SNA_WRITE;
 }
 
-int snapshot_load(FILE* pfile) {
+int snapshot_load(FILE* pfile, SnapshotSiliconDisc silicon_disc) {
   if (subcycle::Machine* m = subcycle_bridge_machine())
-    return snapshot_load_machine(*m, pfile);
+    return snapshot_load_machine(*m, pfile, silicon_disc);
   return ERR_SNA_INVALID;  // machine not up yet: nothing to restore into
 }
 
-int snapshot_load(const std::string& filename) {
+int snapshot_load(const std::string& filename,
+                  SnapshotSiliconDisc silicon_disc) {
   FILE* pfile = fopen(filename.c_str(), "rb");
   if (pfile == nullptr) {
     LOG_ERROR("Error loading snapshot: file not found: '" << filename << "'");
     return ERR_FILE_NOT_FOUND;
   }
-  int const rc = snapshot_load(pfile);
+  int const rc = snapshot_load(pfile, silicon_disc);
   fclose(pfile);
   return rc;
 }
