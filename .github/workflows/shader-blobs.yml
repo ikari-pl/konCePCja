@@ -138,7 +138,7 @@ jobs:
           for try in 1 2 3; do
             git push origin "HEAD:$HEAD_REF" && exit 0
             git fetch origin "$HEAD_REF"
-            git rebase FETCH_HEAD
+            git merge -m "chore(shaders): merge the other job's headers" FETCH_HEAD
           done
           exit 1
 
@@ -224,6 +224,6 @@ jobs:
           for try in 1 2 3; do
             git push origin "HEAD:$HEAD_REF" && exit 0
             git fetch origin "$HEAD_REF"
-            git rebase FETCH_HEAD
+            git merge -m "chore(shaders): merge the other job's headers" FETCH_HEAD
           done
           exit 1
