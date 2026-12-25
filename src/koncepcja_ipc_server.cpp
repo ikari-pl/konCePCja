@@ -441,50 +441,6 @@ std::string trace_step(int count) {
 }
 }  // namespace
 
-// Direct keyboard matrix manipulation that works even when CPC.paused is true.
-// applyKeypress() refuses to act when paused, but IPC input commands need to
-// set keys before resuming emulation for frame stepping.
-namespace {
-void ipc_apply_keypress(CPCScancode cpc_key,
-                        std::atomic<byte> keyboard_matrix[], bool pressed) {
-  if (static_cast<byte>(cpc_key) == 0xff) return;
-  // Same matrix mutex as applyKeypressDirect: keep the key+shift+ctrl writes
-  // atomic vs the Z80-thread snapshot copy.  See beads-2qg / beads-d1n.
-  std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
-  if (pressed) {
-    const byte base = static_cast<byte>(cpc_key);
-    keyboard_matrix[base >> 4].fetch_and(~bit_values[base & 7],
-                                         std::memory_order_relaxed);
-    // Modifier rows: hold when the scancode carries the flag, release when it
-    // does not (clears a stuck modifier for a plain key) — EXCEPT when the
-    // base key IS that modifier (LSHIFT/RSHIFT = 0x25, LCONTROL/RCONTROL =
-    // 0x27). There the base handling above already holds the key, and the
-    // release would undo the press (keydown SHIFT/CTRL would report not-held).
-    if (cpc_key & MOD_CPC_SHIFT) {
-      keyboard_matrix[0x25 >> 4].fetch_and(~bit_values[0x25 & 7],
-                                           std::memory_order_relaxed);
-    } else if (base != 0x25) {
-      keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
-                                          std::memory_order_relaxed);
-    }
-    if (cpc_key & MOD_CPC_CTRL) {
-      keyboard_matrix[0x27 >> 4].fetch_and(~bit_values[0x27 & 7],
-                                           std::memory_order_relaxed);
-    } else if (base != 0x27) {
-      keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
-                                          std::memory_order_relaxed);
-    }
-  } else {
-    keyboard_matrix[static_cast<byte>(cpc_key) >> 4].fetch_or(
-        bit_values[static_cast<byte>(cpc_key) & 7], std::memory_order_relaxed);
-    keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
-                                        std::memory_order_relaxed);
-    keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
-                                        std::memory_order_relaxed);
-  }
-}
-}  // namespace
-
 // Mouse input staging.  IPC commands run on the server thread, but the mouse
 // devices (AMX, Symbiface PS/2) keep non-atomic accumulators that the main
 // thread reads.  So instead of poking them directly, IPC accumulates relative
@@ -1226,7 +1182,7 @@ void ipc_drain_input() {
         if (CPC.phazer_emulation == PhazerType::TrojanLightPhazer &&
             CPC.InputMapper != nullptr) {
           auto scancode = CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_FIRE1);
-          ipc_apply_keypress(scancode, keyboard_matrix, *trig == 1);
+          applyKeypressDirect(scancode, keyboard_matrix, *trig == 1);
         }
         CPC.phazer_pressed = (*trig == 1);
       }
@@ -4094,7 +4050,7 @@ std::string handle_command(const std::string& line) {
       };
 
       // Tap a scancode: press it (the modifier flags in its high byte set their
-      // matrix rows atomically in the same locked ipc_apply_keypress call),
+      // matrix rows atomically in the same locked applyKeypressDirect call),
       // hold hold_frames frames via the frame-step counter so the CPC firmware
       // scans the chord, then release every row it set.
       // False, with nothing pressed, while another actor's frame step holds
@@ -4110,7 +4066,7 @@ std::string handle_command(const std::string& line) {
         // then never scans it. That is why `input key a; wait bp` could not
         // see a carry-true hit: nothing was executing (beads-7983).
         bool const was_paused = CPC.paused;
-        ipc_apply_keypress(scancode, keyboard_matrix, true);
+        applyKeypressDirect(scancode, keyboard_matrix, true);
         if (g_ipc_instance) {
           // Count the hold from the first keyboard snapshot published after
           // the press, not from whatever frame happens to be running: that
@@ -4122,7 +4078,7 @@ std::string handle_command(const std::string& line) {
               hold_frames,
               g_kbd_publish_serial.load(std::memory_order_acquire));
           if (ticket == 0) {
-            ipc_apply_keypress(scancode, keyboard_matrix, false);
+            applyKeypressDirect(scancode, keyboard_matrix, false);
             return false;
           }
           // A run that is not lost to another actor's pause lease
@@ -4132,7 +4088,7 @@ std::string handle_command(const std::string& line) {
           // busy-wait.
           g_ipc_instance->wait_frame_step_done(ticket);
         }
-        ipc_apply_keypress(scancode, keyboard_matrix, false);
+        applyKeypressDirect(scancode, keyboard_matrix, false);
         // Resume only if the tap itself stopped us. If a breakpoint fired
         // during the hold, that pause is the user's and resuming would drive
         // straight through it.
@@ -4216,13 +4172,13 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "keydown" && parts.size() >= 3) {
         auto [found, scancode] = resolve_key(parts[2]);
         if (!found) return "ERR 400 unknown-key\n";
-        ipc_apply_keypress(scancode, keyboard_matrix, true);
+        applyKeypressDirect(scancode, keyboard_matrix, true);
         return "OK\n";
       }
       if (parts[1] == "keyup" && parts.size() >= 3) {
         auto [found, scancode] = resolve_key(parts[2]);
         if (!found) return "ERR 400 unknown-key\n";
-        ipc_apply_keypress(scancode, keyboard_matrix, false);
+        applyKeypressDirect(scancode, keyboard_matrix, false);
         return "OK\n";
       }
       if (parts[1] == "key" && parts.size() >= 3) {
@@ -4241,7 +4197,7 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "chord" && parts.size() >= 3) {
         // Chord: leading modifier tokens then one base key — "CTRL+SHIFT+ESC".
         // The modifier flags ride in the scancode's high byte, so the press
-        // sets the key AND its modifiers in one atomic ipc_apply_keypress call
+        // sets the key AND its modifiers in one atomic applyKeypressDirect call
         // (an interleaved SHIFT-then-ESC would let the firmware see ESC alone).
         const auto tokens = cpc_chord_tokens(parts[2]);
         CPCScancode mods = 0;
@@ -4316,8 +4272,8 @@ std::string handle_command(const std::string& line) {
                 (joy_num == 0)
                     ? k
                     : static_cast<CPC_KEYS>(k + (CPC_J1_UP - CPC_J0_UP));
-            ipc_apply_keypress(CPC.InputMapper->CPCscancodeFromCPCkey(jk),
-                               keyboard_matrix, false);
+            applyKeypressDirect(CPC.InputMapper->CPCscancodeFromCPCkey(jk),
+                                keyboard_matrix, false);
           }
           return "OK\n";
         } else {
@@ -4325,7 +4281,7 @@ std::string handle_command(const std::string& line) {
         }
         CPCScancode const scancode =
             CPC.InputMapper->CPCscancodeFromCPCkey(key);
-        ipc_apply_keypress(scancode, keyboard_matrix, !release);
+        applyKeypressDirect(scancode, keyboard_matrix, !release);
         return "OK\n";
       }
       if (parts[1] == "mouse" && parts.size() >= 3) {

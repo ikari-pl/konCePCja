@@ -6,13 +6,13 @@
 //
 // The keymap stays here, in the frontend (protocol decision 10): a host key
 // becomes a CPCScancode exactly as it does for a local machine, and that
-// scancode becomes the matrix lines applyKeypressDirect() would write, each
+// scancode becomes the matrix lines applyKeyLines() would write, each
 // one a KEY (SHIFT, row 2 bit 5, and CONTROL, row 2 bit 7, included: on the
 // wire they are keys like any other, so the frontend drives them as the local
 // path does). The lines of one key go as one input event, all or none.
 //
 // Order. The core applies each KEY at once, and its keyboard snapshot may be
-// taken between two of them; locally applyKeypressDirect() writes all three
+// taken between two of them; locally applyKeyLines() writes all three
 // under one lock. So a press sends the modifier lines first and the key line
 // last, and a release the key line first: the firmware never scans a key
 // without the modifiers it came with. (KCPC has no request that carries
@@ -41,12 +41,9 @@
 
 namespace remote {
 
-// The matrix lines applyKeypressDirect(key, pressed, release_modifiers)
-// writes, in the order they are sent (see "Order"). Empty for an unmapped key
-// (low byte 0xFF); a line outside the ten rows the CPC scans is left out.
-std::vector<kcpc::KeyRequest> key_lines(CPCScancode key, bool pressed,
-                                        bool release_modifiers);
-// The same for applyKeyLines(): SHIFT and CONTROL as `modifiers` says.
+// The matrix lines applyKeyLines(key, pressed, modifiers) writes, in the order
+// they are sent (see "Order"). Empty for an unmapped key (low byte 0xFF); a
+// line outside the ten rows the CPC scans is left out.
 std::vector<kcpc::KeyRequest> key_lines_with(
     CPCScancode key, bool pressed, std::optional<CPCScancode> modifiers);
 

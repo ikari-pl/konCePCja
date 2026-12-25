@@ -369,16 +369,14 @@ class ModifierLines {
   std::vector<CPCScancode> down_;  // in the order they went down
 };
 
-// The state one key press (or release) asks for on its own, with nothing
-// known of other keys; nullopt: leave SHIFT and CONTROL as they are.
-std::optional<CPCScancode> keypress_modifiers(CPCScancode cpc_key, bool pressed,
-                                              bool release_modifiers);
-
 // Writes the key's line, then SHIFT and CONTROL as `modifiers` says (nullopt:
 // untouched), all under g_kbd_matrix_mutex.
 void applyKeyLines(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
                    bool pressed, std::optional<CPCScancode> modifiers);
-// The same with keypress_modifiers(): for one key at a time.
+// One key on its own, with nothing known of other keys: SHIFT and CONTROL get
+// exactly the state it needs. Unlike applyKeypress() it works while the CPC is
+// paused, for text IPC and typed text, which set keys between frames. A key
+// with no matrix line (low byte 0xFF) is ignored.
 void applyKeypressDirect(CPCScancode cpc_key,
                          std::atomic<byte> keyboard_matrix[], bool pressed,
                          bool release_modifiers = true);

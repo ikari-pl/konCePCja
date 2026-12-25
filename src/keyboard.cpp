@@ -958,15 +958,6 @@ void kbd_matrix_read(const std::atomic<byte> keyboard_matrix[],
   }
 }
 
-std::optional<CPCScancode> keypress_modifiers(CPCScancode cpc_key, bool pressed,
-                                              bool release_modifiers) {
-  // Exactly what the combination needs: a required modifier is held, an
-  // unneeded one is released.
-  if (pressed) return (cpc_key & kModifierFlags) | modifier_of(cpc_key);
-  if (release_modifiers) return 0;
-  return std::nullopt;
-}
-
 void applyKeyLines(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
                    bool pressed, std::optional<CPCScancode> modifiers) {
   // Hold the matrix mutex across the whole key+shift+ctrl write sequence so the
@@ -986,8 +977,16 @@ void applyKeyLines(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
 void applyKeypressDirect(CPCScancode cpc_key,
                          std::atomic<byte> keyboard_matrix[], bool pressed,
                          bool release_modifiers) {
-  applyKeyLines(cpc_key, keyboard_matrix, pressed,
-                keypress_modifiers(cpc_key, pressed, release_modifiers));
+  if (static_cast<byte>(cpc_key) == kNoScancode) return;
+  // Exactly what the combination needs: a required modifier is held, an
+  // unneeded one is released.
+  std::optional<CPCScancode> modifiers;
+  if (pressed) {
+    modifiers = (cpc_key & kModifierFlags) | modifier_of(cpc_key);
+  } else if (release_modifiers) {
+    modifiers = 0;
+  }
+  applyKeyLines(cpc_key, keyboard_matrix, pressed, modifiers);
 }
 
 void applyKeypress(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],

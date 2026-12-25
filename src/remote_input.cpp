@@ -65,12 +65,6 @@ std::vector<kcpc::KeyRequest> key_lines_with(
   return out;
 }
 
-std::vector<kcpc::KeyRequest> key_lines(CPCScancode key, bool pressed,
-                                        bool release_modifiers) {
-  return key_lines_with(key, pressed,
-                        keypress_modifiers(key, pressed, release_modifiers));
-}
-
 std::vector<std::string> autocmd_to_text(const std::string& autocmd,
                                          std::size_t max_bytes, int& skipped) {
   skipped = 0;

@@ -5432,32 +5432,7 @@ void autotype_frame() {
         if (pressed) g_waitbreak_latch = false;
         CPCScancode const scancode = CPC.InputMapper->CPCscancodeFromCPCkey(
             static_cast<CPC_KEYS>(cpc_key));
-        if (static_cast<byte>(scancode) == 0xff) return;
-        if (pressed) {
-          keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_and(
-              ~bit_values[static_cast<byte>(scancode) & 7],
-              std::memory_order_relaxed);
-          if (scancode & MOD_CPC_SHIFT)
-            keyboard_matrix[0x25 >> 4].fetch_and(~bit_values[0x25 & 7],
-                                                 std::memory_order_relaxed);
-          else if (static_cast<byte>(scancode) != 0x25)
-            keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
-                                                std::memory_order_relaxed);
-          if (scancode & MOD_CPC_CTRL)
-            keyboard_matrix[0x27 >> 4].fetch_and(~bit_values[0x27 & 7],
-                                                 std::memory_order_relaxed);
-          else if (static_cast<byte>(scancode) != 0x27)
-            keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
-                                                std::memory_order_relaxed);
-        } else {
-          keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_or(
-              bit_values[static_cast<byte>(scancode) & 7],
-              std::memory_order_relaxed);
-          keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
-                                              std::memory_order_relaxed);
-          keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
-                                              std::memory_order_relaxed);
-        }
+        applyKeypressDirect(scancode, keyboard_matrix, pressed);
       },
       [](uint16_t cmd) -> bool {
         koncpc_menu_action(static_cast<int>(cmd));
