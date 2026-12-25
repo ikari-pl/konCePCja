@@ -1190,7 +1190,7 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename,
     dword dwFlags = 0;
     if (cr.vsync) dwFlags |= 1;
     if (cr.hsync) dwFlags |= 2;
-    if (cr.vta) dwFlags |= 0x80;
+    if (cr.in_vta) dwFlags |= 0x80;
     sh.crtc_flags[0] = dwFlags & 0xFF;
     sh.crtc_flags[1] = (dwFlags >> 8) & 0xFF;
   }

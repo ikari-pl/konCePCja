@@ -681,6 +681,7 @@ void crtc_peek(const Device* dev, CrtcRegs* out) {
   out->hsw = static_cast<uint8_t>(c->hsw & 0x0F);
   out->vsw = c->vsw;
   out->vta = c->vta;
+  out->in_vta = c->in_vta ? 1 : 0;
   std::memcpy(out->reg, c->reg, sizeof(out->reg));
 }
 

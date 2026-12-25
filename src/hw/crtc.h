@@ -36,6 +36,7 @@ typedef struct CrtcRegs {
   uint8_t hsw;       /* HSYNC width counter (chars into the sync) */
   uint8_t vsw;       /* VSYNC width counter (scanlines into the sync) */
   uint8_t vta;       /* vertical-total-adjust scanline counter (R5) */
+  uint8_t in_vta; /* in the vertical total adjust: on its first line vta is 0 */
 } CrtcRegs;
 
 size_t crtc_state_size(void);
