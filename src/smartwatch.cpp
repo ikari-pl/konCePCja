@@ -15,27 +15,30 @@ uint8_t to_bcd(int val) {
 }
 }  // namespace
 
+// DS1216 register map (8 bytes BCD, LSB first in the serial stream):
+//   0  hundredths of seconds (00: the host clock is read in whole seconds)
+//   1  seconds
+//   2  minutes
+//   3  hours: bit 7 set = 12h mode (bit 5 = PM), clear = 24h mode
+//   4  day of week 1-7 (bits 4-5: the OSC and RST flags, clear)
+//   5  day of month
+//   6  month 1-12
+//   7  year 00-99
+void smartwatch_encode_time(const std::tm& t, uint8_t out[8]) {
+  out[0] = 0x00;
+  out[1] = to_bcd(t.tm_sec);
+  out[2] = to_bcd(t.tm_min);
+  out[3] = to_bcd(t.tm_hour);
+  out[4] = static_cast<uint8_t>(t.tm_wday == 0 ? 7 : t.tm_wday);
+  out[5] = to_bcd(t.tm_mday);
+  out[6] = to_bcd(t.tm_mon + 1);
+  out[7] = to_bcd(t.tm_year % 100);
+}
+
 namespace {
 void smartwatch_snapshot_time() {
   time_t const now = time(nullptr);
-  struct tm const* t = localtime(&now);
-
-  // DS1216 register map (8 bytes BCD, LSB first in serial stream):
-  // Byte 0: hundredths of seconds (always 00 — host clock lacks sub-second)
-  // Byte 1: seconds (00-59)
-  // Byte 2: minutes (00-59)
-  // Byte 3: hours (bit 7: 1 = 12h mode, bit 5: AM/PM if 12h, bits 4-0: hour
-  // BCD) Byte 4: day of week (1-7), bit 4: OSC flag, bit 5: RST flag Byte 5:
-  // day of month (01-31) Byte 6: month (01-12) Byte 7: year (00-99)
-  g_smartwatch.rtc_data[0] = 0x00;                // hundredths
-  g_smartwatch.rtc_data[1] = to_bcd(t->tm_sec);   // seconds
-  g_smartwatch.rtc_data[2] = to_bcd(t->tm_min);   // minutes
-  g_smartwatch.rtc_data[3] = to_bcd(t->tm_hour);  // 24h mode: bit 7 clear
-  g_smartwatch.rtc_data[4] =
-      (t->tm_wday == 0 ? 7 : t->tm_wday);               // day of week 1-7
-  g_smartwatch.rtc_data[5] = to_bcd(t->tm_mday);        // day of month
-  g_smartwatch.rtc_data[6] = to_bcd(t->tm_mon + 1);     // month (1-12)
-  g_smartwatch.rtc_data[7] = to_bcd(t->tm_year % 100);  // year
+  smartwatch_encode_time(*localtime(&now), g_smartwatch.rtc_data);
 }
 }  // namespace
 

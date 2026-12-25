@@ -1394,16 +1394,8 @@ void sync_picogx(Bridge& b) {
 void sync_smartwatch(Bridge& b) {
   if (!g_smartwatch.enabled) return;
   const time_t now_t = time(nullptr);
-  const struct tm* lt = localtime(&now_t);
-  const uint8_t t8[8] = {
-      0x00,
-      to_bcd(lt->tm_sec),
-      to_bcd(lt->tm_min),
-      to_bcd(lt->tm_hour),
-      static_cast<uint8_t>(lt->tm_wday == 0 ? 7 : lt->tm_wday),
-      to_bcd(lt->tm_mday),
-      to_bcd(lt->tm_mon + 1),
-      to_bcd(lt->tm_year % 100)};
+  uint8_t t8[8];
+  smartwatch_encode_time(*localtime(&now_t), t8);
   b.machine.set_smartwatch_time(t8);
 }
 
