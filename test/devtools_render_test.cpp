@@ -32,6 +32,7 @@
 
 #include "asm_source.h"
 #include "data_areas.h"
+#include "debug_target.h"
 #include "devtools_ui.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
@@ -1175,6 +1176,143 @@ TEST_F(DebuggerKeys, F5PausesAndRunsTheMachine) {
   EXPECT_TRUE(cpc_announced_stopped());
   press(ImGuiKey_F5);
   EXPECT_FALSE(cpc_announced_stopped());
+}
+
+namespace {
+// Records which run-control commands it is given; there is no machine behind.
+class RecordingTarget final : public dbg::IDebugTarget {
+ public:
+  bool controllable = true;
+  bool is_stopped = true;
+  bool is_stepping = false;
+  std::vector<std::string> commands;
+
+  bool can_control(const char*& why) const override {
+    if (!controllable) why = "another client controls the core";
+    return controllable;
+  }
+  bool stopped() const override { return is_stopped; }
+  bool step_running() const override { return is_stepping; }
+  void step_in() override { commands.emplace_back("in"); }
+  void step_over() override { commands.emplace_back("over"); }
+  void step_out() override { commands.emplace_back("out"); }
+  void run() override { commands.emplace_back("run"); }
+  void pause() override { commands.emplace_back("pause"); }
+  void run_to(word) override { commands.emplace_back("run_to"); }
+  void run_pause_toggle() override { commands.emplace_back("toggle"); }
+
+  bool has_local_state() const override { return false; }
+  bool has_trace() const override { return false; }
+  bool has_live_refresh() const override { return false; }
+  bool can_edit_breakpoints() const override { return false; }
+  bool may_lack_bytes() const override { return true; }
+  bool has_state(const char*& why) const override {
+    why = "nothing to show";
+    return false;
+  }
+  t_z80regs& regs() override { return regs_; }
+  bool regs_editable() const override { return false; }
+  const char* regs_locked_hint() const override { return ""; }
+  void commit_regs() override {}
+  void set_pc(word) override {}
+  bool tstates(std::uint64_t&) const override { return false; }
+  byte read(dbg::View, word) const override { return 0; }
+  bool write(word, byte) override { return false; }
+  bool slot_in_rom(int) const override { return false; }
+  byte ram_config() const override { return 0; }
+  byte rom_config() const override { return 0; }
+  byte ram_bank() const override { return 0; }
+  DisassembledLine disassemble(dword addr, DisassembledCode&,
+                               std::vector<dword>&) override {
+    return {static_cast<word>(addr), 0, "nop"};
+  }
+  std::uint64_t breakpoint_generation() const override { return 0; }
+  void breakpoint_snapshots(std::vector<BreakpointSnapshot>&,
+                            std::vector<WatchpointSnapshot>&,
+                            std::vector<IOBreakpointSnapshot>&) override {}
+  void add_breakpoint(word) override {}
+  void del_breakpoint(word) override {}
+  bool add_breakpoint_cond(word, const std::string&, int, std::string&,
+                           dbg::EditTicket&) override {
+    return false;
+  }
+  bool add_watchpoint(word, word, WatchpointType, std::string&,
+                      dbg::EditTicket&) override {
+    return false;
+  }
+  void del_watchpoint(int, const WatchpointSnapshot&) override {}
+  bool add_io_breakpoint(word, word, IOBreakpointDir, std::string&,
+                         dbg::EditTicket&) override {
+    return false;
+  }
+  void del_io_breakpoint(int, const IOBreakpointSnapshot&) override {}
+  void clear_breakpoints(dbg::BpList) override {}
+  std::uint64_t symbol_generation() const override { return 0; }
+  std::string symbol_at(word) const override { return {}; }
+  bool symbol_address(const std::string&, word&) const override {
+    return false;
+  }
+  std::vector<std::pair<word, std::string>> symbols(
+      const std::string&) const override {
+    return {};
+  }
+  dbg::EditTicket add_symbol(word, const std::string&) override { return 0; }
+  void del_symbol(const std::string&) override {}
+  void load_symbols(const std::string&) override {}
+  bool save_symbols(const std::string&) override { return false; }
+  void poll_step_outcome() override {}
+
+ private:
+  t_z80regs regs_{};
+};
+
+class DebuggerStepKeys : public DebuggerKeys {
+ protected:
+  void SetUp() override {
+    DebuggerKeys::SetUp();
+    g_devtools_ui.set_debug_target(&target_);
+    focus("Registers");
+  }
+  void TearDown() override {
+    g_devtools_ui.set_debug_target(nullptr);
+    DebuggerKeys::TearDown();
+  }
+  void press_shifted(ImGuiKey key) {
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, true);
+    press(key);
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, false);
+    frames(1);
+  }
+  std::vector<std::string> press_every_key() {
+    target_.commands.clear();
+    press(ImGuiKey_F7);
+    press_shifted(ImGuiKey_F7);
+    press_shifted(ImGuiKey_F11);
+    press(ImGuiKey_F5);
+    return target_.commands;
+  }
+
+  RecordingTarget target_;
+};
+}  // namespace
+
+TEST_F(DebuggerStepKeys, EachKeyGivesItsOwnCommand) {
+  EXPECT_EQ((std::vector<std::string>{"in", "over", "out", "run"}),
+            press_every_key());
+}
+
+TEST_F(DebuggerStepKeys, OnlyPauseWorksWhileTheMachineRunsOrAStepIsUnderWay) {
+  std::vector<std::string> const only_pause{"pause"};
+  target_.is_stepping = true;
+  EXPECT_EQ(only_pause, press_every_key());
+  target_.is_stepping = false;
+  target_.is_stopped = false;
+  EXPECT_EQ(only_pause, press_every_key());
+}
+
+TEST_F(DebuggerStepKeys, NothingWorksWhileAnotherClientHasControl) {
+  target_.controllable = false;
+  EXPECT_TRUE(press_every_key().empty());
 }
 
 TEST_F(DevToolsRenderTest, GraphicsFinderPaintWaitsForAnotherHolder) {
