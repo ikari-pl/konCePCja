@@ -649,6 +649,18 @@ class Machine {
   bool wk_tape_live_ = false;  // frame-start cache: PLAY pressed or line-in
   bool wk_probe_on_ = false;   // frame-start cache: probe armed (taps/bps)
   bool wk_asic_on_ = false;    // frame-start cache: ASIC plugged (model 3)
+  // Expansions a tick on a moved line is enough for (tick_expansions).
+  static constexpr uint8_t kExpAmdrum = 0x01;
+  static constexpr uint8_t kExpMf2 = 0x02;
+  static constexpr uint8_t kExpAmx = 0x04;
+  static constexpr uint8_t kExpSmartwatch = 0x08;
+  static constexpr uint8_t kExpSymbiface = 0x10;
+  uint8_t wk_exp_on_ = 0;      // the plugged ones, as of recompose_active()
+  bool wk_exp_ran_ = false;    // they ran last cycle (/NMI, row_ext may move)
+  uint8_t wk_row_ext_ = 0xFF;  // last committed ay.row_ext
+  uint8_t exp_bit(const void* self) const;
+  void tick_expansions(const Bus& in, Bus& out);
+  bool mf2_paged_in() const;
   uint64_t wk_prt_skip_ = 0;   // printer cycles skipped since its last tick
   uint64_t wk_ga_skip_ = 0;    // GA cycles synthesized since its last tick
   bool wk_fdc_quiet_ = false;  // fdc_quiet() as of its last tick / frame start
@@ -733,6 +745,9 @@ class Machine {
   void fs_audio_steps(uint64_t steps);
   bool fs_irq() const;
   void fs_fdc_to(uint64_t rel_master);
+  uint8_t fs_expansion_io(uint16_t port, uint8_t data, bool write);
+  uint8_t fs_row_ext(uint8_t kbd_row) const;
+  uint8_t fs_smartwatch_read(uint16_t addr, uint8_t rom_byte) const;
   void fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1);
   uint8_t fs_io_read_event(uint16_t port, uint64_t rel_sample);
   // Z80BatchIO trampolines (ctx = this).
