@@ -89,12 +89,14 @@ holds and there is no arbiter:
 The CPU and the video fetch are in **disjoint phases**, so they never both drive
 the bus in one master cycle.
 
-**WAIT / µs alignment.** `cpu.wait` is **not** request-driven; the Gate Array
+**WAIT / µs alignment.** The Gate Array's `cpu.wait` is **not** request-driven; it
 asserts it as a free-running function of `clk.phase`, holding the Z80 until its
 memory M-cycle can begin in the CPU's slot of the µs grid. This is *the* reason
 every CPC instruction takes a multiple of 4 T-states (1 µs). The CPU gets RAM in
 **one of every four cycles**, giving an effective ~3.3 MHz. [cpcwiki Gate_Array
-"1 in 4 cycles"; `docs/hardware/gate-array.md:130-135`]
+"1 in 4 cycles"; `docs/hardware/gate-array.md:130-135`] The line is a wired OR:
+an expansion board may hold it too (the M4 does while it works on a long
+command), and the Gate Array adds its term to what is there.
 
 #### What is pinned vs. convention — read this before coding the FSM
 

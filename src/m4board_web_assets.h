@@ -390,7 +390,7 @@ function refreshStatus() {
     html += '<tr><td>M4 Board</td><td>' + (s.enabled ? 'Enabled' : 'Disabled') + '</td></tr>';
     html += '<tr><td>SD Path</td><td>' + esc(s.sd_path || '(none)') + '</td></tr>';
     html += '<tr><td>Current Dir</td><td>' + esc(s.current_dir) + '</td></tr>';
-    html += '<tr><td>Open Files</td><td>' + s.open_files + '/4</td></tr>';
+    html += '<tr><td>Open Files</td><td>' + s.open_files + '</td></tr>';
     html += '<tr><td>Commands</td><td>' + s.cmd_count + '</td></tr>';
     html += '<tr><td>Network</td><td>' + (s.network ? 'On' : 'Off') + '</td></tr>';
     html += '<tr><td>CPC</td><td>' + (s.paused ? 'Paused' : 'Running') + '</td></tr>';

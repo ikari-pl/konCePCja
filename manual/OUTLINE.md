@@ -248,6 +248,7 @@ koncepcja -O system.model=3 game.dsk
 |-----|-------------|
 | `m4_http_port` | M4 Board HTTP server port (default 8080) |
 | `m4_bind_ip` | HTTP server bind address (default 127.0.0.1) |
+| `m4_allow_loopback` | 1 = CPC programs may connect to this computer itself (default 0) |
 | `m4_port_map_N` | Port forwarding: `cpc_port:host_port:user_override` |
 
 ### 4.4 Overriding Config at Command Line

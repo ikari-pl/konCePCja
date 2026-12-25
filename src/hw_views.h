@@ -72,6 +72,7 @@ class t_sector {
   void setSizes(unsigned int size, unsigned int total_size);
 
   unsigned int getTotalSize() const { return total_size_; }
+  unsigned int getSize() const { return size_; }  // one version of the data
 
   // What a read returns: the size the ID gives, or less if the image stores
   // less.

@@ -398,8 +398,8 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
     at += 8;
     if (size - at < n) return refuse("truncated");
     // The plotter's state holds the segments drawn, so its size varies:
-    // the blob itself must say it is this long. The M4's comes in two sizes,
-    // one per version. Every other device's is fixed by this build.
+    // the blob itself must say it is this long. The M4's comes in one
+    // size per version. Every other device's is fixed by this build.
     const size_t len_n = static_cast<size_t>(n);
     bool fits = n == dev.state_size(dev.self);
     if (dev.self == pldev_.self)

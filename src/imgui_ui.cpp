@@ -4875,7 +4875,8 @@ void imgui_render_options() {
         for (auto& open_file : g_m4board.open_files) {
           if (open_file) open_count++;
         }
-        ImGui::Text("Open files: %d/4", open_count);
+        ImGui::Text("Open files: %d/%d", open_count,
+                    M4Board::MAX_FILES - 1);  // 0 is no descriptor
         if (!g_m4board.last_filename.empty()) {
           ImGui::SameLine(0, 16);
           ImGui::TextDisabled("Last: %s", g_m4board.last_filename.c_str());

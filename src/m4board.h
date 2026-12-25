@@ -22,8 +22,14 @@ struct t_drive;
 
 struct M4Board {
   bool enabled = false;
+  // |M4ROMOFF: the ROM stays out until the machine is built again. Not a
+  // setting, unlike `enabled`.
+  bool rom_off = false;
   bool network_enabled = true;  // |WIFI,0 / |WIFI,1 toggle
-  std::string sd_root_path;     // host directory = virtual SD
+  // Let CPC programs reach servers on this computer (127.0.0.1). Off: such
+  // servers, our own IPC included, let in anyone who can.
+  bool allow_loopback = false;
+  std::string sd_root_path;  // host directory = virtual SD
   std::string current_dir = "/";
 
   // Command state machine
@@ -37,8 +43,11 @@ struct M4Board {
   uint8_t response[RESPONSE_SIZE] = {};
   int response_len = 0;
 
-  // File handles (up to 4 concurrent)
-  FILE* open_files[4] = {};
+  // Open files by descriptor: 1 reads and 2 writes, as in AMSDOS; the ten from
+  // FIRST_REAL_FILE are C_OPEN's "real mode". 0 is never given out.
+  static constexpr int FIRST_REAL_FILE = 3;
+  static constexpr int MAX_FILES = 13;
+  FILE* open_files[MAX_FILES] = {};
 
   // ROM slot and auto-load tracking
   int rom_slot = 6;
@@ -57,6 +66,7 @@ struct M4Board {
   };
   std::vector<DirEntry> dir_entries;
   size_t dir_index = 0;
+  bool dir_ready = false;  // dir_entries is a listing, even when it is empty
 
   // ── Container browsing (cd into DSK/CPR files) ──
   // The real M4 firmware lets users |cd,"game.dsk" to browse a DSK image
@@ -72,7 +82,8 @@ struct M4Board {
   // The real M4 firmware exposes raw TCP sockets via the ESP8266.
   // We bridge these to host sockets so CPC software (IRC clients, etc.)
   // can make real TCP connections through the emulator.
-  static constexpr int MAX_SOCKETS = 4;
+  // The CPC numbers them 1-4; 0 stays unused, its record is C_NETHOSTIP's.
+  static constexpr int MAX_SOCKETS = 5;
 #ifdef _WIN32
   using socket_t = uintptr_t;  // SOCKET is UINT_PTR on Windows
   static constexpr socket_t INVALID_SOCK = ~static_cast<socket_t>(0);
@@ -81,7 +92,23 @@ struct M4Board {
   static constexpr socket_t INVALID_SOCK = -1;
 #endif
   socket_t sockets[MAX_SOCKETS] = {INVALID_SOCK, INVALID_SOCK, INVALID_SOCK,
-                                   INVALID_SOCK};
+                                   INVALID_SOCK, INVALID_SOCK};
+  // What the CPC reads about each at &FE00, 16 bytes a record.
+  struct SocketInfo {
+    uint8_t status = 0;
+    uint8_t last_cmd = 0;
+    uint16_t received = 0;  // bytes C_NETRECV would find
+    uint32_t ip = 0;        // the peer, or the lookup's result; first octet on
+    uint16_t port = 0;      // top
+    bool connected = false;
+    bool listening = false;
+  };
+  SocketInfo sock_info[MAX_SOCKETS];
+  static constexpr int SOCKINFO_SIZE = 16 * MAX_SOCKETS;
+
+  // C_HTTPGETMEM's buffer: it outlives the command, C_COPYBUF reads it.
+  static constexpr size_t DOWNLOAD_SIZE = 0x4000;
+  std::vector<uint8_t> download;
 
   // Activity tracking for UI display
   int activity_frames = 0;  // countdown timer for LED (frames at 50fps)
@@ -118,6 +145,19 @@ void m4board_reset();
 void m4board_cleanup();
 void m4board_data_out(byte val);
 void m4board_execute();
+
+// A download outlives m4board_execute(): m4board_busy() is then true and
+// response_len 0, until m4board_poll() returns true, once, with the answer in
+// `response`. m4board_reset() and m4board_cleanup() drop it.
+bool m4board_busy();
+bool m4board_poll();
+
+// Look at every socket and the name lookup, and write their records as the CPC
+// reads them at &FE00. Never waits.
+void m4board_socket_info(uint8_t out[M4Board::SOCKINFO_SIZE]);
+
+// True once after |M4ROMOFF: the main thread then resets the CPC.
+bool m4board_take_reset_request();
 
 // Write response into upper ROM overlay memory at given base
 void m4board_write_response(byte* rom_base);
