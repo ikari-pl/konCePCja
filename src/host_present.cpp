@@ -122,6 +122,14 @@ void host_present_frame(HostPresenter& p, const uint8_t* rgb24,
   // SDL_BlitSurfaceScaled(convert+scale) takes SDL's generic per-pixel
   // fallback -- measured ~2 ms/frame on P-cores and ~10 ms on E-cores,
   // 39% of the Z80 thread's time under §8.3 (F8).
+  // Another video plugin's surface may have another format: the stretch is
+  // only a plain copy between equal ones.
+  if (p.fbconv_ != nullptr && p.fbconv_->format != dst->format) {
+    SDL_DestroySurface(p.fbconv_);
+    p.fbconv_ = nullptr;
+    if (p.scanline_fbconv_ != nullptr) SDL_DestroySurface(p.scanline_fbconv_);
+    p.scanline_fbconv_ = nullptr;
+  }
   if (p.fbconv_ == nullptr) {
     p.fbconv_ =
         SDL_CreateSurface(kHostFrameWidth, kHostFrameHeight, dst->format);

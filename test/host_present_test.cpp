@@ -233,6 +233,31 @@ TEST(HostPresentFree, MatchesGoldens) {
   }
 }
 
+#ifdef KONCPC_SDL
+// Changing the video plugin can change the surface's pixel format under one
+// presenter; the picture must be the one a new presenter draws.
+TEST(HostPresentFree, ADestinationOfAnotherFormatLooksTheSame) {
+  const std::vector<uint8_t> frame = synthetic_frame();
+  PresentParams params;
+  params.scanlines = true;
+  params.scanline_intensity = 50;
+  const Geometry g{1536, 544};
+  HostPresenter reused;
+  for (const Format& f : kFormats) {
+    HostSurface* got = make_dst(f, g);
+    HostSurface* want = make_dst(f, g);
+    ASSERT_NE(got, nullptr);
+    ASSERT_NE(want, nullptr);
+    host_present_frame(reused, frame.data(), got, params);
+    HostPresenter fresh;
+    host_present_frame(fresh, frame.data(), want, params);
+    EXPECT_EQ(hash_surface(got), hash_surface(want)) << f.name;
+    free_dst(got);
+    free_dst(want);
+  }
+}
+#endif
+
 TEST(HostPresentFree, NullArgumentsAreIgnored) {
   HostPresenter presenter;
   const std::vector<uint8_t> frame = synthetic_frame();

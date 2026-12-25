@@ -35,9 +35,9 @@ struct PresentParams {
 };
 
 // What a presenter keeps between frames: staging surfaces in the destination's
-// format, made on the first call and reused. The format of the first
-// destination is the one they keep. reset() frees them (the next call makes
-// them again); the destructor does the same.
+// format, made on the first call, reused, and made again when a destination
+// of another format comes. reset() frees them (the next call makes them
+// again); the destructor does the same.
 class HostPresenter {
  public:
   HostPresenter() = default;
