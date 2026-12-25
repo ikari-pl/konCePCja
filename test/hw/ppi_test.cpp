@@ -61,8 +61,12 @@ constexpr uint8_t kCfg = 0x82;  // Port A output, Port B input, Port C output
 TEST(Ppi, ControlConfiguresAndClearsLatches) {
   PpiRig rig;
   make_ppi(rig);
-  io_write(rig, 2, 0x3F);  // stuff Port C
+  io_write(rig, 3, kCfg);
+  io_write(rig, 2, 0x3F);  // stuff Port C, motor on
+  board_tick(&rig.board);  // a latch reaches the wires on the next tick
+  ASSERT_TRUE(rig.board.bus.tape.motor);
   io_write(rig, 3, kCfg);  // mode-set → clears all latches
+  board_tick(&rig.board);
   PpiRegs r{};
   ppi_peek(&rig.dev, &r);
   EXPECT_EQ(r.control, kCfg);
