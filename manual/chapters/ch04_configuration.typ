@@ -47,6 +47,9 @@ home folder.
 
 The file is divided into `[section]` headings, each containing
 #cfg-key[key=value] lines.
+A `#` after a blank starts a comment; a value that holds one goes in double
+quotes, as in `file="/games/Disc #1.dsk"`. The Silicon Disc's contents are kept
+in `silicon-disc.ksdx`, next to the configuration file.
 
 == Key options
 
