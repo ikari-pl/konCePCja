@@ -285,14 +285,11 @@ class t_CPC {
   // that Cancel in Settings puts it back together with scr_style.
   koncpc::VideoStyleFallback style_fallback;
   unsigned int scr_scale;
-  unsigned int scr_oglfilter;
   unsigned int scr_oglscanlines;
   unsigned int scr_scanlines;
-  unsigned int scr_led;
   unsigned int scr_fps;
   unsigned int scr_tube;
   unsigned int scr_intensity;
-  unsigned int scr_remanency;
   unsigned int scr_window;
   // Last window size in window coordinates; 0 = derive from scr_scale.
   unsigned int win_w;
@@ -313,9 +310,6 @@ class t_CPC {
                                // (2*scr_bps if doubling Y)
   unsigned int scr_green_mode;
   unsigned int scr_green_blue_percent;
-
-  int devtools_scale;
-  unsigned int devtools_max_stack_size;
 
   enum class WorkspaceLayoutMode : std::uint8_t { Classic = 0, Docked = 1 };
   enum class ScreenScale : std::uint8_t { Fit = 0, X1 = 1, X2 = 2, X3 = 3 };
@@ -345,8 +339,6 @@ class t_CPC {
   unsigned int host_chords;
 
   t_DeviceConfig devices;
-
-  unsigned int max_tracksize;
 
   std::string dsk_path;
   std::string tape_path;
@@ -1135,15 +1127,16 @@ bool autotype_waitbreak_in_flight();
 //  - $HOME/.koncepcja.cfg
 //  - /etc/koncepcja.cfg
 std::string getConfigurationFilename(bool forWrite = false);
-// The file a save of `path` writes. On macOS, a config read from the running
-// app bundle (Contents/Resources) is written to the profile config instead
-// (config_location.h): the first such call copies the bundle file there, and
-// from then on koncpc_config_file() names the profile file. Elsewhere, and
-// when the copy fails, `path` itself. Main thread.
+// The file a save of `path` writes: the one named with -c, when there is one
+// (made from `path` when it does not exist yet). On macOS, a config read from
+// the running app bundle (Contents/Resources) is written to the profile config
+// instead (config_location.h): the first such call copies the bundle file
+// there, and from then on koncpc_config_file() names the profile file.
+// Elsewhere, and when the copy fails, `path` itself. Main thread.
 std::string koncpc_config_write_path(const std::string& path);
 // The file a save of `path` will write, as koncpc_config_write_path() decides
 // it, without copying anything or changing koncpc_config_file(). Any thread
-// (it reads only binPath and the environment).
+// (it reads only binPath, the command line and the environment).
 std::string koncpc_config_save_target(const std::string& path);
 // The config file the sidecars (imgui.ini, layouts/) sit next to: the one
 // getConfigurationFilename() finds, or on macOS the profile config when that
@@ -1190,7 +1183,14 @@ void unload_expansion_rom(int slot);
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename);
 // Write CPC (including CPC.devices) back to the file, as is: the serializer.
 // Runtime saves go through koncpc_save_live_configuration().
-bool saveConfiguration(t_CPC& CPC, const std::string& configFilename);
+// `intent`, when set, is written instead of the live printer and scr_window,
+// which hold what the session runs with rather than what the user asked for.
+struct ConfigIntent {
+  unsigned int printer;
+  unsigned int scr_window;
+};
+bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
+                       const ConfigIntent* intent = nullptr);
 // CPC.devices -> the device globals (enables, Silicon Disc init, IDE images,
 // serial backend). Startup runs it once after loadConfiguration().
 void apply_device_config(const t_CPC& CPC);
@@ -1201,7 +1201,8 @@ void capture_device_config(t_CPC& CPC);
 // when set, is written instead of the live serial config (Options "save without
 // restart").
 bool koncpc_save_live_configuration(
-    const std::string& path, const SerialConfig* serial_override = nullptr);
+    const std::string& path, const SerialConfig* serial_override = nullptr,
+    const ConfigIntent* intent = nullptr);
 
 void set_cursor_visibility(bool show);
 

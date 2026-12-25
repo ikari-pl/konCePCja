@@ -16,8 +16,6 @@
 
 struct ImDrawList;
 
-/* Only exposed for testing purposes. Do not use. */
-void compute_rects_for_tests(SDL_Rect* src, SDL_Rect* dst, Uint8 half_pixels);
 // Runs compute_scale() on `t` for a w x h CPC surface against the current
 // mainSDLWindow and chrome heights — the image placement is otherwise
 // reachable only through a plugin flip.
@@ -56,22 +54,18 @@ int video_get_topbar_height();
 void video_set_bottombar(int height);
 int video_get_bottombar_height();
 
-// Lightweight video plugin switch (Direct ↔ CRT) without window/GL/ImGui
-// teardown. Returns true if handled; false if full reinit is needed.
-bool video_try_lightweight_switch();
+// Presentation runs in two phases on the render thread: phase A is the
+// plugin's `flip` (upload the CPC picture, draw it and the UI, submit), phase
+// B its `flip_b` (detached UI windows), which some plugins do not have.
 
 // CPC framebuffer texture/size for docked workspace mode.
-// Returns the GL texture ID as uintptr_t (from GLuint) for safe cast to
-// ImTextureID.
+// Returns the backend's texture (SDL_GPUTexture* or SDL_Texture*) as an
+// ImTextureID, or 0.
 uintptr_t video_get_cpc_texture();
 void video_get_cpc_size(int& w, int& h);
 
-// Renders an ImDrawList into a cached off-screen texture via the OpenGL3
-// backend. Only re-renders when dirty_marker changes or canvas dimensions
-// change. draw_fn receives a ready-to-use ImDrawList plus the FBO canvas
-// dimensions. Returns the GL texture ID as uintptr_t, or 0 if GL is
-// unavailable. Display with ImVec2(0,1)/ImVec2(1,0) UV (FBO is stored bottom-up
-// in GL).
+// Meant to draw an ImDrawList into a cached off-screen texture; no backend
+// does, so it returns 0 without calling draw_fn.
 uintptr_t video_offscreen_texture(
     const char* key, int canvas_w, int canvas_h, size_t dirty_marker,
     const std::function<void(ImDrawList*, int, int)>& draw_fn);
@@ -115,8 +109,9 @@ SDL_Surface* video_render_surface();
 // Free the ring's write buffers (called from video_shutdown / restyle).
 void video_ring_shutdown();
 
-// Request a window screenshot (CPC display + ImGui overlay).
-// Sets path; capture happens on the next rendered frame.
+// Request a screenshot of the emulated picture, before the window's scaling,
+// CRT shader and UI are applied.
+// Sets path; it is written on the next rendered frame.
 void video_request_window_screenshot(const std::string& path);
 // How many window screenshot requests have been served (the file written,
 // or the write failed): one more than before a request means it is done.

@@ -26,7 +26,7 @@ The \fBrom_path\fR entry in the configuration file is used by the emulator to fi
 .PP
 \fBConfiguration\fR
 .RS
-When launched, konCePCja will look for a configuration file in several locations. If a configuration file was specified using the \fB\-\-cfg_file\fR command line switch, konCePCja will try and use it. If no configuration file was specified, or the configuration file specified does not exist, konCePCja will try and open, in this order:
+When launched, konCePCja will look for a configuration file in several locations. If a configuration file was specified using the \fB\-\-cfg_file\fR command line switch, konCePCja will try and use it. If it does not exist yet, the settings are read from the locations below and saved to the file specified. If no configuration file was specified, konCePCja will try and open, in this order:
 .br
   - \fB$CWD/koncepcja.cfg\fR ($CWD being the directory where the koncepcja executable resides)
 .br

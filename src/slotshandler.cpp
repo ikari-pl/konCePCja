@@ -1668,10 +1668,15 @@ int file_load(t_slot& slot) {
     int ret = file ? loader.load_from_file(file)
                    : loader.load_from_filename(slot.file);
     if (file) fclose(file);
-    // The tape loaders read and check the whole file before they touch the
-    // deck: a tape that is refused leaves the one there, and is no change.
-    if (ret != 0 && slot.drive == DRIVE::TAPE) {
-      LOG_ERROR("Refused " << slot.file << ": the deck keeps its tape");
+    // The tape and cartridge loaders read and check the whole file before they
+    // touch the deck or the port: one that is refused leaves what is there,
+    // and is no change.
+    if (ret != 0 &&
+        (slot.drive == DRIVE::TAPE || slot.drive == DRIVE::CARTRIDGE)) {
+      LOG_ERROR("Refused " << slot.file << ": the "
+                           << (slot.drive == DRIVE::TAPE
+                                   ? "deck keeps its tape"
+                                   : "port keeps its cartridge"));
       return ret;
     }
     // Whatever the outcome, the drive no longer holds what it held: a zip

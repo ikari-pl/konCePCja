@@ -6307,11 +6307,11 @@ std::string handle_command(const std::string& line) {
           std::scoped_lock const lock(g_ipc_config_file.mutex);
           path = g_ipc_config_file.path;
         }
-        // On macOS a config read from inside the app bundle is saved to the
-        // profile config (koncpc_config_save_target), whose directories the
-        // save creates: check that file, not the bundle's.
-        const std::string target =
-            path.empty() ? path : koncpc_config_save_target(path);
+        // The save may write another file than the one read: the one named
+        // with -c (also when no configuration was read), or on macOS the
+        // profile config for one inside the app bundle. It creates that
+        // file's directories: check that file.
+        const std::string target = koncpc_config_save_target(path);
         switch (config_save_preflight(
             target,
             [](const std::string& p) { return access(p.c_str(), F_OK) == 0; },
@@ -6338,9 +6338,8 @@ std::string handle_command(const std::string& line) {
         }
         switch (result) {
           case IpcConfigSaveResult::Ok: {
-            // A config read from the macOS app bundle is saved to the
-            // profile config (koncpc_config_write_path), which republishes
-            // the file: name the one written.
+            // koncpc_config_write_path() republished the file when it is not
+            // the one that was read: name the one written.
             std::scoped_lock const lock(g_ipc_config_file.mutex);
             return "OK saved to " + g_ipc_config_file.path + "\n";
           }

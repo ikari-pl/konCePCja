@@ -56,8 +56,8 @@ DriveMedium drive_medium(int unit) {
 
 std::string emulator_status_summary() {
   std::ostringstream oss;
-  oss << "paused=" << (CPC.paused ? 1 : 0) << " model=" << CPC.model
-      << " speed=" << CPC.speed;
+  oss << "paused=" << (cpc_announced_stopped() ? 1 : 0)
+      << " model=" << CPC.model << " speed=" << CPC.speed;
   return oss.str();
 }
 

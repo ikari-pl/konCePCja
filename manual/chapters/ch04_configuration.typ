@@ -15,7 +15,9 @@
 #idx("configuration file")konCePCja looks for a file named #cfg-key[koncepcja.cfg]
 in the following locations, in order of precedence (the first one found wins):
 
-+ the path given with #cmd[--cfg_file] (`-c`) on the command line;
++ the path given with #cmd[--cfg_file] (`-c`) on the command line. When that
+  file does not exist yet, the settings are read from the next place on this
+  list, and are saved to the file you named;
 + #cfg-key[\$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg] (or
   `~/.config/koncepcja/koncepcja.cfg`) — your profile configuration;
 + the older flat paths #cfg-key[\$XDG_CONFIG_HOME/koncepcja.cfg]

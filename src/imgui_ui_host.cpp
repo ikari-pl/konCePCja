@@ -386,7 +386,13 @@ bool ImGuiUiHost::renderer_prepare_frame(SDL_Texture* background,
 }
 
 void ImGuiUiHost::renderer_draw(SDL_Renderer* renderer) {
-  ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+  // ImGui lays out in points and the back end passes the vertices on as they
+  // are, so the renderer has to scale them to the window's pixels.
+  ImDrawData* const data = ImGui::GetDrawData();
+  SDL_SetRenderScale(renderer, data->FramebufferScale.x,
+                     data->FramebufferScale.y);
+  ImGui_ImplSDLRenderer3_RenderDrawData(data, renderer);
+  SDL_SetRenderScale(renderer, 1.0F, 1.0F);
 }
 
 void ImGuiUiHost::renderer_detach() {

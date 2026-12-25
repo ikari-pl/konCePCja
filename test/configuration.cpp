@@ -5,6 +5,7 @@
 
 #include "amdrum.h"
 #include "amx_mouse.h"
+#include "argparse.h"
 #include "drive_sounds.h"
 #include "file_size_limit.h"
 #include "keyboard.h"
@@ -24,10 +25,12 @@
 #endif
 #include <errno.h>
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <utility>
 
 // TODO(cpitrat): Cleaner way to handle this
@@ -39,6 +42,7 @@ extern t_disk_format disk_format[8];
 extern t_CPC CPC;
 extern bool g_config_loaded;
 extern SerialConfig g_cfg_intent_serial;
+extern CapriceArgs args;  // the command line; only -c is set here
 
 class ConfigurationTest : public testing::Test {
  public:
@@ -489,7 +493,7 @@ TEST_F(ConfigurationTest, AnM4RomSlotThatIsNoneIsTheDefault) {
 }
 
 // Every key loadConfiguration reads, saveConfiguration must write back. Five
-// did not — vsync, run_tier, lightgun, silicon_disc and max_stack_size were
+// did not — vsync, run_tier, lightgun, silicon_disc and one more were
 // read at boot and then deleted by the next save, so setting any of them
 // silently reverted to the default. The MRU list auto-saves on every file
 // open, so "the next save" was one disk load away.
@@ -505,9 +509,7 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
              << "[video]\n"
              << "vsync=0\n"
              << "[input]\n"
-             << "lightgun=2\n"
-             << "[devtools]\n"
-             << "max_stack_size=99\n";
+             << "lightgun=2\n";
   configFile.close();
 
   t_CPC CPC[2];
@@ -525,13 +527,10 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
       << "lightgun was dropped";
   EXPECT_EQ(1, saved.getIntValue("system", "silicon_disc", 0))
       << "silicon_disc was dropped";
-  EXPECT_EQ(99, saved.getIntValue("devtools", "max_stack_size", 50))
-      << "max_stack_size was dropped";
 
   // And the settings survive the full boot-edit-boot loop.
   loadConfiguration(CPC[1], getTmpFilename(1));
   EXPECT_EQ(0, CPC[1].scr_vsync);
-  EXPECT_EQ(99, CPC[1].devtools_max_stack_size);
   EXPECT_EQ(PhazerType::TrojanLightPhazer,
             static_cast<PhazerType::Value>(CPC[1].phazer_emulation));
 }
@@ -1227,6 +1226,153 @@ TEST_F(ConfigLookupTest, AStagedSerialSaveSurvivesTheNextWriteBack) {
   g_cfg_intent_serial = saved_intent;
   g_config_loaded = saved_loaded;
   CPC = saved_cpc;
+}
+
+// The emulation, render and IPC threads read these fields while the file is
+// written, so the save must not put other values in them even for a moment.
+TEST_F(ConfigLookupTest, ASaveWritesTheIntentWithoutTouchingTheLiveValues) {
+  auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  write_file(cfg, "[system]\nprinter=1\n[video]\nscr_window=1\n");
+  t_CPC const saved_cpc = CPC;
+  t_CPC live;
+  loadConfiguration(live, cfg.string());
+  live.printer = 0;     // printer_start() failed
+  live.scr_window = 0;  // a live fullscreen toggle
+
+  ConfigIntent const intent{1, 1};
+  ASSERT_TRUE(saveConfiguration(live, cfg.string(), &intent));
+  EXPECT_EQ(0u, live.printer);
+  EXPECT_EQ(0u, live.scr_window);
+  config::Config saved;
+  saved.parseFile(cfg.string());
+  EXPECT_EQ(1, saved.getIntValue("system", "printer", -1));
+  EXPECT_EQ(1, saved.getIntValue("video", "scr_window", -1));
+  CPC = saved_cpc;
+}
+
+TEST_F(ConfigLookupTest, TheIntentSaveNeverChangesTheLiveConfiguration) {
+  auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  write_file(cfg, "[video]\nscr_window=1\n");
+  t_CPC const saved_cpc = CPC;
+  bool const saved_loaded = g_config_loaded;
+  loadConfiguration(CPC, cfg.string());
+  g_config_loaded = true;
+  koncpc_capture_config_intent();
+  CPC.scr_window = 0;
+
+  std::atomic<bool> done{false};
+  std::atomic<int> seen{0};
+  std::thread watcher([&] {
+    const volatile unsigned int& window = CPC.scr_window;
+    while (!done.load()) {
+      if (window != 0) ++seen;
+    }
+  });
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_TRUE(koncpc_save_configuration_preserving_intent());
+  }
+  done.store(true);
+  watcher.join();
+  EXPECT_EQ(0, seen.load());
+  g_config_loaded = saved_loaded;
+  CPC = saved_cpc;
+}
+
+// A session started with `-c FILE` for a file that does not exist yet.
+class ConfigNamedNewFileTest : public ConfigLookupTest {
+ protected:
+  void SetUp() override {
+    ConfigLookupTest::SetUp();
+    saved_named_ = args.cfgFilePath;
+    saved_cpc_ = CPC;
+    saved_loaded_ = g_config_loaded;
+    saved_intent_ = g_cfg_intent_serial;
+  }
+  void TearDown() override {
+    args.cfgFilePath = saved_named_;
+    loadConfiguration(CPC, "");  // the baseline and the file of no session
+    CPC = saved_cpc_;
+    g_config_loaded = saved_loaded_;
+    g_cfg_intent_serial = saved_intent_;
+    ConfigLookupTest::TearDown();
+  }
+  // What koncpc_main() does with `-c named` when `found` is what it read.
+  void start(const std::filesystem::path& named, const std::string& found) {
+    args.cfgFilePath = named.string();
+    loadConfiguration(CPC, found);
+    g_config_loaded = true;
+    koncpc_capture_config_intent();
+  }
+  static int saved_model(const std::filesystem::path& file) {
+    config::Config saved;
+    saved.parseFile(file.string());
+    return saved.getIntValue("system", "model", -1);
+  }
+
+  std::string saved_named_;
+  t_CPC saved_cpc_;
+  bool saved_loaded_ = false;
+  SerialConfig saved_intent_;
+};
+
+TEST_F(ConfigNamedNewFileTest, TheProfileConfigIsReadAndNotWritten) {
+  auto const profile = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  auto const named = root_ / "cwd" / "new.cfg";
+  const char* const text = "# mine\n[system]\nmodel=1\n";
+  write_file(profile, text);
+  start(named, profile.string());
+  ASSERT_EQ(1u, CPC.model);
+
+  CPC.model = 0;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(0, saved_model(named));
+  EXPECT_EQ(named, std::filesystem::path(koncpc_config_file()));
+  std::ifstream in(profile);
+  std::string const kept((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  EXPECT_EQ(text, kept);
+}
+
+TEST_F(ConfigNamedNewFileTest, ItIsMadeWithItsFolderWhenNoConfigWasRead) {
+  auto const named = root_ / "missing" / "dir" / "new.cfg";
+  start(named, "");
+  EXPECT_EQ(named, std::filesystem::path(koncpc_config_save_target("")));
+
+  CPC.model = 1;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(1, saved_model(named));
+  EXPECT_EQ(named, std::filesystem::path(koncpc_config_file()));
+}
+
+// Options saves to the file the lookup finds, which here is none.
+TEST_F(ConfigNamedNewFileTest, OptionsSaveMakesItToo) {
+  auto const named = root_ / "missing" / "new.cfg";
+  start(named, "");
+  CPC.model = 1;
+  ASSERT_TRUE(koncpc_save_live_configuration(""));
+  EXPECT_EQ(1, saved_model(named));
+}
+
+// A hand-edited value outside its range is the default, not a wrapped or
+// endless one.
+TEST_F(ConfigurationTest, ValuesOutOfRangeReadAsTheirDefaults) {
+  std::ofstream(getTmpFilename(0))
+      << "[system]\nboot_time=-1\njoystick_menu_button=-4\n"
+         "joystick_vkeyboard_button=1000\n[video]\nscr_scale=9\n";
+  t_CPC CPC;
+  loadConfiguration(CPC, getTmpFilename(0));
+  EXPECT_EQ(5u, CPC.boot_time);
+  EXPECT_EQ(8u, CPC.joystick_menu_button);
+  EXPECT_EQ(9u, CPC.joystick_vkeyboard_button);
+  EXPECT_EQ(1u, CPC.scr_scale);
+
+  std::ofstream(getTmpFilename(0))
+      << "[system]\nboot_time=42\njoystick_menu_button=0\n"
+         "[video]\nscr_scale=0\n";
+  loadConfiguration(CPC, getTmpFilename(0));
+  EXPECT_EQ(42u, CPC.boot_time);
+  EXPECT_GT(CPC.joystick_menu_button, 255u) << "0 is no button";
+  EXPECT_EQ(0u, CPC.scr_scale);
 }
 
 // The baseline advances to what was actually persisted — only after a save

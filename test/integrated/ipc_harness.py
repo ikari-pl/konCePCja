@@ -2466,6 +2466,59 @@ def test_config_save_creates_new_file():
     return True
 
 
+def test_config_save_to_a_new_named_file():
+    """`-c FILE` with no such file: config save makes it, folder included.
+
+    Without a profile config there may be no configuration to read at all
+    (that depends on whether a koncepcja.cfg sits beside the binary or in the
+    working directory); with one, it is read and stays as it is.
+    """
+    print("Running IPC config save (new file named with -c) test...")
+    profile_text = '[system]\nmodel=1\n'
+    # The profile is looked for under %APPDATA% on Windows.
+    names = ('HOME', 'XDG_CONFIG_HOME', 'APPDATA')
+    saved_env = {name: os.environ.get(name) for name in names}
+    tmpdir = tempfile.mkdtemp(prefix='koncpc-cfgnew-')
+    try:
+        for leg in ('no-profile', 'profile'):
+            home = Path(tmpdir) / leg
+            profile = home / 'xdg' / 'koncepcja' / 'koncepcja.cfg'
+            profile.parent.mkdir(parents=True)
+            if leg == 'profile':
+                profile.write_text(profile_text)
+            os.environ['HOME'] = str(home)
+            os.environ['XDG_CONFIG_HOME'] = str(home / 'xdg')
+            os.environ['APPDATA'] = str(home / 'appdata')
+            cfg_path = home / 'missing' / 'dir' / 'new.cfg'
+            with EmulatorRunner() as emu:
+                if not emu.start('-c', str(cfg_path), '-O',
+                                 f"rom.rom_path={PROJECT_ROOT / 'rom'}"):
+                    print(f"FAIL: Could not start emulator ({leg})")
+                    return False
+                _, resp = emu.ipc.send_command('config save')
+                if resp.strip() != f'OK saved to {cfg_path}':
+                    print(f"FAIL: config save ({leg}): {resp!r}")
+                    return False
+                if not cfg_path.is_file():
+                    print(f"FAIL: config save did not make {cfg_path}")
+                    return False
+            if leg == 'profile' and profile.read_text() != profile_text:
+                print("FAIL: config save changed the profile config")
+                return False
+            if leg == 'no-profile' and profile.exists():
+                print("FAIL: config save made a profile config")
+                return False
+    finally:
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    print("PASS: IPC config save (new file named with -c)")
+    return True
+
+
 def test_config_save_after_a_cartridge_start():
     """A 64K CPC 464 config is the same after one run with a cartridge.
 
@@ -6889,6 +6942,7 @@ def main():
         test_window_at_startup,
         test_config_save_ipc,
         test_config_save_creates_new_file,
+        test_config_save_to_a_new_named_file,
         test_config_save_after_a_cartridge_start,
         test_config_save_apply_refused_from_event,
         test_trace_step,

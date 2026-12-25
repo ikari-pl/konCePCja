@@ -1553,18 +1553,20 @@ uint16_t M4HttpServer::resolve_host_port(uint16_t cpc_port) {
 
 void M4HttpServer::drain_pending() {
   // Update status snapshots for thread-safe reads from HTTP handlers
-  snapshot_paused.store(CPC.paused);
+  snapshot_paused.store(cpc_announced_stopped());
 
   if (pending_reset.exchange(false)) {
     emulator_reset();
     LOG_INFO("M4 HTTP: reset executed");
   }
   if (pending_pause_toggle.exchange(false)) {
-    if (CPC.paused)
+    // Not CPC.paused, which any lease sets for as long as it is held.
+    bool const paused = cpc_announced_stopped();
+    if (paused)
       cpc_run();  // not dropped under another actor's lease (beads-jlbg)
     else
       cpc_pause();
-    LOG_INFO("M4 HTTP: " << (CPC.paused ? "paused" : "resumed"));
+    LOG_INFO("M4 HTTP: " << (paused ? "resumed" : "paused"));
   }
   if (pending_nmi.exchange(false)) {
     if (CPC.mf2) {

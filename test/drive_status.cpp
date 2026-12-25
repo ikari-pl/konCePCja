@@ -39,7 +39,7 @@ class DriveStatusTest : public testing::Test {
 };
 
 TEST_F(DriveStatusTest, EmulatorStatusFormat) {
-  CPC.paused = false;
+  cpc_resume();
   CPC.model = 2;
   CPC.speed = 4;
   auto s = emulator_status_summary();
@@ -47,10 +47,11 @@ TEST_F(DriveStatusTest, EmulatorStatusFormat) {
 }
 
 TEST_F(DriveStatusTest, EmulatorStatusPaused) {
-  CPC.paused = true;
+  cpc_pause();
   CPC.model = 0;
   CPC.speed = 8;
   auto s = emulator_status_summary();
+  cpc_resume();
   EXPECT_EQ(s, "paused=1 model=0 speed=8");
 }
 
