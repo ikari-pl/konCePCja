@@ -107,38 +107,41 @@ std::string send_command(const std::string& command) {
     ADD_FAILURE() << "test IPC server has not bound a port";
     return "";
   }
-#ifdef _WIN32
-  SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  EXPECT_NE(fd, INVALID_SOCKET);
-  if (fd == INVALID_SOCKET) return "";
-#else
-  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  EXPECT_GE(fd, 0);
-  if (fd < 0) return "";
-#endif
-
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(static_cast<uint16_t>(port));
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
+  // A new socket for every attempt: on macOS a socket whose connect was
+  // refused never connects again, so a retry just after a server restart
+  // could not succeed.
+#ifdef _WIN32
+  SOCKET fd = INVALID_SOCKET;
+#else
+  int fd = -1;
+#endif
   bool connected = false;
   for (int attempt = 0; attempt < 100 && !connected; attempt++) {
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-      connected = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  EXPECT_TRUE(connected);
-  if (!connected) {
+    if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    fd = ::socket(AF_INET, SOCK_STREAM, 0);
+#ifdef _WIN32
+    EXPECT_NE(fd, INVALID_SOCKET);
+    if (fd == INVALID_SOCKET) return "";
+#else
+    EXPECT_GE(fd, 0);
+    if (fd < 0) return "";
+#endif
+    connected =
+        ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    if (connected) break;
 #ifdef _WIN32
     closesocket(fd);
 #else
     ::close(fd);
 #endif
-    return "";
   }
+  EXPECT_TRUE(connected);
+  if (!connected) return "";
 
   std::string line = command + "\n";
 #ifdef _WIN32
