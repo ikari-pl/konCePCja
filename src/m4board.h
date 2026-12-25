@@ -138,6 +138,9 @@ struct M4Board {
     uint16_t port = 0;      // top
     bool connected = false;
     bool listening = false;
+    // What the host's socket had no room for yet, of a C_NETSEND that was
+    // answered OK. The status says "sending" until it is gone.
+    std::vector<uint8_t> unsent;
   };
   SocketInfo sock_info[MAX_SOCKETS];
   static constexpr int SOCKINFO_SIZE = 16 * MAX_SOCKETS;

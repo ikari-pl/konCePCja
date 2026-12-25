@@ -198,6 +198,57 @@ TEST_F(M4BoardNet, ConnectSendReceiveAndTheClose) {
   EXPECT_EQ(record(s).received(), 0);
 }
 
+// A peer that reads slowly: the host's socket fills up and takes only part of
+// a send. What was answered OK arrives whole, and the record says "sending"
+// until it has gone.
+TEST_F(M4BoardNet, ASendTheSocketTakesPartOfArrivesWhole) {
+  Listener const server;
+  int const s = connect_to(server.port);
+  net::Socket const peer = server.accept();
+  ASSERT_NE(peer, net::kInvalidSocket);
+  ASSERT_TRUE(eventually([s] { return record(s).status() == 0; }));
+
+  constexpr int kSize = 60001;
+  size_t accepted = 0;
+  uint8_t next = 0;
+  bool sending = false;
+  for (int i = 0; i < 4000 && !sending; i++) {
+    std::vector<uint8_t> data = {lo(s), lo(kSize), hi(kSize)};
+    for (int n = 0; n < kSize; n++)
+      data.push_back(static_cast<uint8_t>((next + n) % 251));
+    command(kNetSend, data);
+    if (g_m4board.response[3] != 0) break;  // full, and nothing was taken
+    accepted += kSize;
+    next = static_cast<uint8_t>((next + kSize) % 251);
+    sending = !g_m4board.sock_info[s].unsent.empty();
+    if (sending) {
+      EXPECT_EQ(record(s).status(), 2);
+      command(kNetSend, {lo(s), 1, 0, 'x'});
+      EXPECT_EQ(g_m4board.response[3], 0xFF) << "no room before the rest left";
+    }
+  }
+
+  size_t got = 0;
+  bool in_order = true;
+  std::vector<uint8_t> chunk(65536);
+  EXPECT_TRUE(eventually([&] {
+    record(s);
+    while (net::wait_readable(peer, 0)) {
+      auto const r = net::recv_some(peer, chunk.data(), chunk.size());
+      if (r.status != net::IoStatus::kOk || r.bytes == 0) break;
+      for (size_t i = 0; i < r.bytes; i++)
+        in_order = in_order && chunk[i] == (got + i) % 251;
+      got += r.bytes;
+    }
+    return got >= accepted;
+  }));
+  EXPECT_EQ(got, accepted);
+  EXPECT_TRUE(in_order);
+  EXPECT_EQ(record(s).status(), 0);
+  net::close_socket(peer);
+  if (!sending) GTEST_SKIP() << "this host never took part of a send";
+}
+
 TEST_F(M4BoardNet, ARefusedConnectEndsInAnError) {
   int port = 0;
   {

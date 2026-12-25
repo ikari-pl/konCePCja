@@ -1807,6 +1807,7 @@ namespace {
 enum SockStatus : uint8_t {
   kSockIdle = 0,
   kSockConnecting = 1,
+  kSockSending = 2,
   kSockClosed = 3,  // by the peer
   kSockAccepting = 4,
   kSockLookup = 5,
@@ -1909,6 +1910,25 @@ void accept_client_into(int slot) {
   LOG_INFO("M4: slot " << slot << " accepted a client from port " << info.port);
 }
 
+// Sends what it can of the socket's unsent bytes. False when the connection is
+// broken.
+bool send_unsent(int slot) {
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  auto const sent = send(g_m4board.sockets[slot],
+                         reinterpret_cast<const char*>(info.unsent.data()),
+                         static_cast<int>(info.unsent.size()), kSendFlags);
+  if (sent < 0 && !sock_would_block()) {
+    info.unsent.clear();
+    info.status = kSockError;
+    return false;
+  }
+  if (sent > 0)
+    info.unsent.erase(info.unsent.begin(), info.unsent.begin() + sent);
+  if (info.unsent.empty() && info.status == kSockSending)
+    info.status = kSockIdle;
+  return true;
+}
+
 void poll_socket(int slot) {
   M4Board::socket_t const s = g_m4board.sockets[slot];
   M4Board::SocketInfo& info = g_m4board.sock_info[slot];
@@ -1920,6 +1940,7 @@ void poll_socket(int slot) {
     info.status = info.connected ? kSockIdle : kSockError;
   }
   if (!info.connected || info.status == kSockError) return;
+  if (!info.unsent.empty() && !send_unsent(slot)) return;
   info.received = static_cast<uint16_t>(bytes_waiting(g_m4board.sockets[slot]));
   if (info.received != 0) return;
   // Only once everything sent before the close has been read: programs stop
@@ -2078,6 +2099,11 @@ void cmd_netclose() {
         g_m4_http.set_host_port_inactive(bound_port);
       }
     }
+    M4Board::SocketInfo const& info = g_m4board.sock_info[slot];
+    if (!info.unsent.empty() && send_unsent(slot) && !info.unsent.empty()) {
+      LOG_ERROR("M4: C_NETCLOSE slot " << slot << " with " << info.unsent.size()
+                                       << " bytes still to send");
+    }
     sock_close(g_m4board.sockets[slot]);
     g_m4board.sockets[slot] = M4Board::INVALID_SOCK;
     g_m4board.sock_info[slot] = M4Board::SocketInfo{};
@@ -2107,16 +2133,27 @@ void cmd_netsend() {
     return;
   }
 
-  g_m4board.sock_info[slot].last_cmd = kSockCmdSend;
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  info.last_cmd = kSockCmdSend;
+  // The earlier bytes go first; until they have, there is no room for more.
+  if (!info.unsent.empty() && (!send_unsent(slot) || !info.unsent.empty())) {
+    respond_socket(false);
+    return;
+  }
   size_t const avail = g_m4board.cmd_buf.size() - 6;
   size_t const to_send = std::min(static_cast<size_t>(data_size), avail);
   bool ok = true;
   if (to_send > 0) {
-    int const sent =
-        send(g_m4board.sockets[slot],
-             reinterpret_cast<const char*>(g_m4board.cmd_buf.data() + 6),
+    const uint8_t* const data = g_m4board.cmd_buf.data() + 6;
+    auto const sent =
+        send(g_m4board.sockets[slot], reinterpret_cast<const char*>(data),
              static_cast<int>(to_send), kSendFlags);
     ok = sent > 0;
+    if (ok && static_cast<size_t>(sent) < to_send) {
+      // The program was told OK: the rest follows from poll_socket().
+      info.unsent.assign(data + sent, data + to_send);
+      if (info.status == kSockIdle) info.status = kSockSending;
+    }
   }
   respond_socket(ok);
 }
