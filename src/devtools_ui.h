@@ -337,10 +337,10 @@ class DevToolsUI {
   void memhex_run_search(const std::vector<byte>& pattern);
 
   // Memory Hex selection and inline editing
-  int memhex_sel_addr_ = -1;        // Selected (highlighted) byte (-1 = none)
-  int memhex_edit_addr_ = -1;       // Address being edited (-1 = none)
-  char memhex_edit_buf_[3] = "";    // 2 hex chars + null
-  bool memhex_edit_focus_ = false;  // Set focus on first frame
+  int memhex_sel_addr_ = -1;         // Selected (highlighted) byte (-1 = none)
+  int memhex_edit_addr_ = -1;        // Address being edited (-1 = none)
+  char memhex_edit_buf_[3] = "";     // 2 hex chars + null
+  bool memhex_edit_focus_ = false;   // Set focus on first frame
   bool memhex_edit_to_end_ = false;  // Cursor after the digit that opened it
   int memhex_ctx_addr_ = -1;         // Byte the context menu was opened on
   bool memhex_takes_digits_ = false;
