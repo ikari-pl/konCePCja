@@ -693,7 +693,6 @@ class Machine {
   uint64_t fs_audio_accs_ = 0;
   uint64_t fs_fdc_done_ = 0;  // FDC master-cycle cursor (rel)
   uint64_t fs_prt_done_ = 0;  // printer master-cycle cursor (rel)
-  bool fs_fdc_hot_ = false;   // FDC left its quiet contract mid-frame
   bool fs_cut_ = false;       // the frame-completing VSYNC rise was advanced
   bool fs_asic_on_ = false;   // entry cache: the ASIC is plugged (Plus)
   bool fs_bail_ = false;      // leave the frame to the per-cycle loop (a

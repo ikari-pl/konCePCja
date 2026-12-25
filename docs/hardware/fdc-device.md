@@ -496,11 +496,11 @@ convention).
   are: pure deadline math); the access edge-detector becomes one-latch-per-
   access naturally (no held-strobe re-decode exists at event granularity).
 
-Fast-tier note (F6): while `fdc_quiet`, the scheduler skips + `fdc_advance`s
-(the wake contract); an I/O access is a crafted access-tick + release-tick
-pair at the exact master. When an access leaves the FDC non-quiet, the
-machine switches it to DEFERRED BURST ticking — the skipped masters run as
-real resting-bus ticks at the next access/exit, in order, so `now` and every
-deadline decision and event timestamp are per-cycle-identical (nothing can
-observe the FDC between accesses). Frames that BEGIN non-quiet run on the
-per-cycle tiers (the frame-start gate in run_frame).
+Fast and Wake tier note: the FDC drives the bus only while it is selected, so
+between accesses its ticks are skipped and `fdc_advance` makes them up. It
+jumps from one deadline to the next (index hole, spin-up, head step, command
+timer, overrun) and runs `fdc_tick` on each, so `now` and every event timestamp
+are what a per-cycle run leaves. An access is a crafted access-tick +
+release-tick pair at the exact master: a data-register read on the strobe's
+first master, a status read on the last one before the CPU latches it. A frame
+batches whether or not a motor is on.

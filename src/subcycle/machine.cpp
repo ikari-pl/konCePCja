@@ -755,9 +755,8 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   if (!(wake_mask_ & 0x80)) w_prt = true;
   if (!(wake_mask_ & 0x100)) w_ga = true;
   // FDC: awake while its select could be on the bus (any iorq level — the
-  // decode is its own) or while it is not quiet (motor / seek / timed phase);
-  // fdc_quiet() is re-read after every real tick, so a motor-on write flips it
-  // that same cycle. Quiet skips are exactly `now++`, re-applied at wake.
+  // decode is its own) and until it has seen the access released (fdc_quiet(),
+  // re-read after every real tick). fdc_advance() re-applies the skips at wake.
   bool w_fdc = cur.cpu.iorq || !wk_fdc_quiet_ || forced;
   if (!(wake_mask_ & 0x200)) w_fdc = true;
   wk_z80_ran_ = w_z80;
@@ -1092,14 +1091,13 @@ int Machine::run_wake_us(VideoRegs& vr, uint32_t target, bool& vsync_seen) {
 // driver-let promoted into the machine. The Z80 batch engine drives the frame;
 // the CRTC+GA advance EAGERLY (the irq counter must lead the CPU), the
 // renderer and audio catch up LAZILY (writes pull them forward), the FDC and
-// printer ride master-cycle cursors (advance while quiet, burst-tick while
-// hot). Time mapping (derived and oracle-proven in fast_video_chain_test /
-// fast_video_render_test): with entry at a committed-phase-0 boundary and
-// rel = tstates - fs_t0_, CRTC char k runs at rel master 16k, its irq effect
-// is CPU-visible at rel T-state 4k+1, an access with T1 at rel tau applies
-// after char floor(tau/4), and everything with T1 in µs j lands before cell
-// j's render. Audio units are (sound_step; accumulate) pairs; an AY op with
-// T1 in µs j applies after unit j.
+// printer ride master-cycle cursors. Time mapping (derived and oracle-proven in
+// fast_video_chain_test / fast_video_render_test): with entry at a
+// committed-phase-0 boundary and rel = tstates - fs_t0_, CRTC char k runs at
+// rel master 16k, its irq effect is CPU-visible at rel T-state 4k+1, an access
+// with T1 at rel tau applies after char floor(tau/4), and everything with T1 in
+// µs j lands before cell j's render. Audio units are (sound_step; accumulate)
+// pairs; an AY op with T1 in µs j applies after unit j.
 // ===========================================================================
 
 void Machine::fs_advance_chars(uint64_t target) {
@@ -1217,23 +1215,7 @@ void Machine::fs_audio_steps(uint64_t steps) {
 
 void Machine::fs_fdc_to(uint64_t rel_master) {
   if (rel_master <= fs_fdc_done_) return;
-  uint64_t const n = rel_master - fs_fdc_done_;
-  if (fs_fdc_hot_) {
-    // Deferred burst: run the skipped masters now, in order, with a resting
-    // bus (the FDC's decode sees non-selected iorq exactly as rest). Its
-    // `now` sequence — and so every deadline decision and event timestamp —
-    // is identical to a per-cycle run; nothing could have observed the FDC
-    // between accesses. Hot frames only (quiet ones take fdc_advance).
-    const Bus rest = bus_resting();
-    Bus scratch;
-    for (uint64_t i = 0; i < n; ++i) {
-      scratch = bus_resting();
-      fdev_.tick(fdev_.self, &rest, &scratch);
-    }
-    fs_fdc_hot_ = fdc_quiet(&fdev_) == 0;
-  } else {
-    fdc_advance(&fdev_, n);
-  }
+  fdc_advance(&fdev_, rel_master - fs_fdc_done_);
   fs_fdc_done_ = rel_master;
 }
 
@@ -1300,7 +1282,7 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
     ga_fast_io_write(&gdev_, port, val);
   }
   if ((port & 0x0480) == 0) {  // FDC select (A10 = 0, A7 = 0)
-    fs_fdc_to((4 * rel_t1) + 2);
+    fs_fdc_to((4 * rel_t1) + 1);  // the master after the one that runs T1
     Bus in = bus_resting();
     in.cpu.addr = port;
     in.cpu.data = val;
@@ -1312,7 +1294,6 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
     out = bus_resting();
     fdev_.tick(fdev_.self, &rest, &out);  // release the access edge
     fs_fdc_done_ += 2;
-    fs_fdc_hot_ = fdc_quiet(&fdev_) == 0;
   }
 
   // Serial (DART $FAxx / 8253 $FBxx, low byte $DC-$DF) write under Fast. The
@@ -1361,7 +1342,11 @@ uint8_t Machine::fs_io_read_event(uint16_t port, uint64_t rel_sample) {
       value = v;
   }
   if ((port & 0x0480) == 0) {  // FDC data/status read — edge side effects
-    fs_fdc_to((4 * rel_sample) + 2);
+    // The data register hands its byte over when the strobe reaches it; the
+    // status is answered on every cycle, up to the one the CPU latches.
+    const bool data_reg = (port & 0x0101) == 0x0101;
+    fs_fdc_to(data_reg ? (4 * (z80_batch_tstates(&zdev_) - fs_t0_)) + 1
+                       : (4 * rel_sample) + 3);
     Bus in = bus_resting();
     in.cpu.addr = port;
     in.cpu.iorq = true;
@@ -1373,7 +1358,6 @@ uint8_t Machine::fs_io_read_event(uint16_t port, uint64_t rel_sample) {
     out = bus_resting();
     fdev_.tick(fdev_.self, &rest, &out);
     fs_fdc_done_ += 2;
-    fs_fdc_hot_ = fdc_quiet(&fdev_) == 0;
   }
   // Serial read under Fast: the pair is quiet (frame gate), so this is a status
   // / idle poll (e.g. RR0 TX-buffer-empty). Apply it via the double-tick — the
@@ -1497,6 +1481,8 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   fs_char_limit_ = static_cast<uint64_t>(budget / 16) - kFastTailChars;
   fs_audio_steps_ = fs_audio_accs_ = 0;
   fs_fdc_done_ = fs_prt_done_ = 0;
+  fdc_advance(&fdev_, wk_fdc_skip_);  // what the cycles before this skipped
+  wk_fdc_skip_ = 0;
   fs_pend_head_ = fs_pend_tail_ = 0;
   fs_vpages_ = 0;
   fs_vram_ = mem_video_ram(&mdev_);
@@ -1513,7 +1499,6 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   }
   fs_lpen_pending_ =
       false;  // no deferred latch carries into this frame's batch
-  fs_fdc_hot_ = fdc_quiet(&fdev_) == 0;  // gate said quiet; stay honest
   fs_irq_cache_ = fs_irq() ? 1 : 0;      // the boundary-0 poll (zero chars)
   fs_irq_tmax_ = 0;  // first real boundary computes a horizon
   const Z80BatchIO bio{this,
@@ -1811,8 +1796,7 @@ void Machine::run_frame() {
   const bool soldered = tier == RunTier::Soldered;
   // Fast tier (F6): frame-quiet gates — modes needing per-cycle attention run
   // the frame on the per-cycle path instead (the ladder's next rung is the
-  // loop below with wake=false → board_tick). The FDC must be quiet at entry
-  // (mid-frame heat is handled by the driver's burst path). Entry happens
+  // loop below with wake=false → board_tick). Entry happens
   // mid-frame at the first clean point: a per-cycle frame end usually leaves
   // the Z80 mid-instruction, so the loop ticks per-cycle until the batch
   // engine can take over.
@@ -1832,8 +1816,7 @@ void Machine::run_frame() {
         deck.playing == 0 && deck.line_mode == 0 && !watch_probe &&
         probe_pending(&prdev_, nullptr) == 0 && !out_capture_ &&
         line_q_pos_ >= line_q_.size() && cycle_hook_ == nullptr &&
-        !digiblaster_ && fdc_quiet(&fdev_) != 0 &&
-        asic_dma_active(&adev_) == 0 &&
+        !digiblaster_ && asic_dma_active(&adev_) == 0 &&
         // The serial pair has a Fast-path bail (fs_io_write_event),
         // but bit shifting itself is per-cycle: never START a batched
         // frame with a byte in flight or the plotter mid-drain.

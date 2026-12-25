@@ -15,6 +15,7 @@
 #include <cstring>
 #include <new>
 
+#include "board.h"
 #include "flux.h"  // Stage 3: per-track, per-revolution flux decode
 #include "state_load.h"
 
@@ -1168,6 +1169,25 @@ void fdc_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   }  // writes to the main status register are ignored
 }
 
+// How many of the next cycles with no access only move the counters: every
+// deadline fdc_tick compares with `now` or `rot` is listed here.
+uint64_t idle_cycles(const fdc_state* f) {
+  if (f->access_prev) return 0;  // the edge detector must see the release
+  uint64_t idle = UINT64_MAX;
+  const auto until = [&](uint64_t at) {  // acts on the cycle that makes now=at
+    idle = std::min(idle, at > f->now ? at - f->now - 1 : 0);
+  };
+  if (f->motor_st != M_OFF) {
+    idle = f->rot + 1 < kRevCycles ? kRevCycles - f->rot - 1 : 0;
+    if (f->motor_st == M_SPINUP) until(f->motor_ready_at);
+  }
+  for (int u = 0; u < 2; ++u)
+    if (f->seeking[u]) until(f->next_step_at[u]);
+  if (f->phase == PH_BUSY) until(f->due_at);
+  if (f->phase == PH_EXEC) until(f->next_byte_at + kByteCycles + 1);
+  return idle;
+}
+
 void fdc_dev_reset(void* self) {
   fdc_state* f = self_of(self);
   // Registers and FSM to cold-boot state. Head positions and the media
@@ -1443,20 +1463,24 @@ int fdc_drain_events(const Device* dev, FdcEvent* out, int max) {
 }
 
 int fdc_quiet(const Device* dev) {
-  // Mirrors fdc_tick's per-cycle body exactly (fdc.h): with the motor off the
-  // rotation/spin-up block is dead, with no seek stepping the SRT loop is
-  // dead, PH_CMD/PH_RESULT have no due_at/next_byte_at timers, and a clear
-  // access_prev means the edge detector needs no falling-edge tick. What
-  // remains is `now++` — re-appliable in bulk by fdc_advance.
-  const fdc_state* f = static_cast<const fdc_state*>(dev->self);
-  return (f->motor_st == M_OFF && !f->seeking[0] && !f->seeking[1] &&
-          (f->phase == PH_CMD || f->phase == PH_RESULT) && !f->access_prev)
-             ? 1
-             : 0;
+  return static_cast<const fdc_state*>(dev->self)->access_prev ? 0 : 1;
 }
 
 void fdc_advance(const Device* dev, uint64_t skipped_cycles) {
-  static_cast<fdc_state*>(dev->self)->now += skipped_cycles;
+  fdc_state* f = static_cast<fdc_state*>(dev->self);
+  const Bus rest = bus_resting();
+  while (skipped_cycles > 0) {
+    // Jump to just before the first cycle on which fdc_tick would do more
+    // than count, and let fdc_tick itself run that one.
+    const uint64_t idle = std::min(skipped_cycles, idle_cycles(f));
+    f->now += idle;
+    if (f->motor_st != M_OFF) f->rot += static_cast<uint32_t>(idle);
+    skipped_cycles -= idle;
+    if (skipped_cycles == 0) return;
+    Bus out = bus_resting();
+    fdc_tick(f, &rest, &out);
+    --skipped_cycles;
+  }
 }
 
 }  // extern "C"

@@ -2484,11 +2484,11 @@ struct BatchEngine {
         const uint64_t t1 = z->tstates;
         uint64_t sample = t1 + 2;
         sample += io_wait(sample);
-        z->tstates = sample + 2;
         if (z->mc_io_read)
           z->tmp = io->io_read(io->ctx, z->mc_addr, sample);
         else
           io->io_write(io->ctx, z->mc_addr, z->mc_wval, t1);
+        z->tstates = sample + 2;  // last: io_read() may ask for T1
         return;
       }
       case z80_state::MC::IOACK:
