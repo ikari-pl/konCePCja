@@ -8,6 +8,16 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 SHARDS=${1:-$(getconf _NPROCESSORS_ONLN)}
+[[ $SHARDS =~ ^[1-9][0-9]*$ ]] || {
+  echo "bad number of shards: $SHARDS" >&2
+  exit 2
+}
+# A part that hangs is stopped, so that its log names the test. Stock macOS has
+# no timeout(1).
+LIMIT=()
+if command -v timeout >/dev/null; then
+  LIMIT=(timeout -k 10 "${SHARD_TIMEOUT:-1200}")
+fi
 LOGS=$(mktemp -d)
 trap 'rm -rf "$LOGS"' EXIT
 
@@ -19,16 +29,18 @@ start() {
   shift 2
   # Tests write to the temporary directory under fixed names.
   mkdir "$LOGS/$name.tmp"
-  env "$@" TMPDIR="$LOGS/$name.tmp" ./test_runner --gtest_shuffle \
-    --gtest_filter="$filter" >"$LOGS/$name.log" 2>&1 &
+  env "$@" TMPDIR="$LOGS/$name.tmp" ${LIMIT[@]+"${LIMIT[@]}"} \
+    ./test_runner --gtest_shuffle --gtest_filter="$filter" \
+    >"$LOGS/$name.log" 2>&1 &
   names+=("$name")
   pids+=("$!")
 }
 
-# These listen on fixed ports, so they share one process.
-start m4http '*M4Http*'
+# These need a port to themselves, so they share one process.
+PORTS='*M4Http*:KcpcServer*:RemoteSession*'
+start ports "$PORTS"
 for ((i = 0; i < SHARDS; i++)); do
-  start "shard-$i" '-*M4Http*' "GTEST_TOTAL_SHARDS=$SHARDS" \
+  start "shard-$i" "-$PORTS" "GTEST_TOTAL_SHARDS=$SHARDS" \
     "GTEST_SHARD_INDEX=$i"
 done
 
