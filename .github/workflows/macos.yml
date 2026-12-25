@@ -56,7 +56,8 @@ jobs:
           # Two sets of objects (plain and HARDEN=1) share this cache.
           ccache-max-size: 800M
 
-      - run: make -j 3 ARCH=macos
+      # distrib: the zip that is tested below and that a release ships.
+      - run: make -j 3 ARCH=macos all distrib
       # The Sparkle back end (src/updater_sparkle.mm) is compiled only into
       # a release build. Compiling the whole tree a third time with the
       # release flag would cost this job another full build, and the Linux

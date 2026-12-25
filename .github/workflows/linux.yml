@@ -50,7 +50,8 @@ jobs:
         with:
           ccache-key: linux
 
-      - run: make -j 3
+      # distrib: the source tarball a release ships must still pack.
+      - run: make -j 3 all distrib
       - run: make -j 3 test_runner
       - run: scripts/unit-test-shards.sh
         env:

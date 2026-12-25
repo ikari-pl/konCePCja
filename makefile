@@ -80,12 +80,12 @@ endif
 define SIGN_MACOS
 @xattr -cr $(1) 2>/dev/null || true
 @if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then \
-	codesign --force $(2) --options runtime -s "Developer ID Application" $(1); \
+	codesign --force $(2) --options runtime -s "Developer ID Application" $(1) && \
 	echo "Signed $(1) with Developer ID"; \
 else \
-	codesign --force $(2) -s - $(1); \
+	codesign --force $(2) -s - $(1) && \
 	echo "Ad-hoc signed $(1)"; \
-fi
+fi || echo "Warning: codesign failed; $(1) has only the linker's own signature" >&2
 endef
 
 ifeq ($(PLATFORM),windows)
@@ -188,10 +188,6 @@ COMMON_CFLAGS += -DHAS_LIBJPEG
 LIBS += $(JPEG_LIB)
 endif
 endif
-endif
-
-ifneq (,$(findstring g++,$(CXX)))
-LIBS += -lstdc++fs
 endif
 
 # libcurl for M4 Board HTTP support (skip on Windows to avoid DLL bloat)
@@ -376,8 +372,8 @@ IMGUI_SOURCES :=
 PKG_SDL_LIBS :=
 endif
 
-DEPENDS:=$(foreach file,$(SOURCES:.cpp=.d),$(shell echo "$(OBJDIR)/$(file)"))
-MM_DEPENDS:=$(foreach file,$(MM_SOURCES:.mm=.d),$(shell echo "$(OBJDIR)/$(file)"))
+DEPENDS:=$(addprefix $(OBJDIR)/,$(SOURCES:.cpp=.d))
+MM_DEPENDS:=$(addprefix $(OBJDIR)/,$(MM_SOURCES:.mm=.d))
 OBJECTS_CPP:=$(filter-out $(VENDORED_TEXTEDITOR),$(DEPENDS:.d=.o))
 OBJECTS_MM:=$(MM_DEPENDS:.d=.o)
 IMGUI_OBJECTS:=$(foreach file,$(IMGUI_SOURCES:.cpp=.o),$(OBJDIR)/$(file))
@@ -397,7 +393,7 @@ endif
 
 TEST_SOURCES:=$(shell find $(TSTDIR) -name \*.cpp)
 TEST_HEADERS:=$(shell find $(TSTDIR) -name \*.h)
-TEST_DEPENDS:=$(foreach file,$(TEST_SOURCES:.cpp=.d),$(shell echo "$(OBJDIR)/$(file)"))
+TEST_DEPENDS:=$(addprefix $(OBJDIR)/,$(TEST_SOURCES:.cpp=.d))
 TEST_OBJECTS:=$(TEST_DEPENDS:.d=.o)
 
 # The version reaches the compiler as a -D flag, and make cannot see flag
@@ -501,17 +497,13 @@ endif
 # PGO (profile-guided optimization) for the GUI binary — manual 2-phase flow
 # (the `make pgo` target below covers the headless bench only).
 # Phase 1 (instrument): make clean && make PGO_GEN=1
-#   then TRAIN ON THE SHIPPING ENGINE — the sub-cycle wake tier — on both
-#   workloads (plus a short legacy run while engine=0 still exists), headless
-#   and uncapped, with a continuous-mode profile file (the %c mmaps the
+#   then train the wake tier on both workloads (6128 and Plus), without a
+#   window and uncapped, with a continuous-mode profile file (the %c mmaps the
 #   counters and flushes live — REQUIRED here because cleanExit() calls _exit(),
 #   which skips LLVM's atexit profile writer):
 #   LLVM_PROFILE_FILE="kon-%p-%c.profraw" KONCPC_WAKE=0x3FF \
 #     SDL_VIDEODRIVER=dummy ./koncepcja --fps -O system.limit_speed=0 \
-#     -O system.engine=1 [-O system.model=3 rom/system.cpr]
-#   (Measured 2026-07-09: engine=1-trained PGO buys the sub-cycle GUI +34%/+37%
-#   on 6128/Plus and the legacy path keeps its gains from one combined profile;
-#   a legacy-only profile does NOT help engine=1.)
+#     [-O system.model=3 rom/system.cpr]
 # Phase 2 (use): xcrun llvm-profdata merge -o kon.profdata kon-*.profraw
 #   then  make clean && make PGO_USE=$PWD/kon.profdata
 ifdef PGO_GEN
@@ -522,16 +514,6 @@ ifdef PGO_USE
 RELEASE_FLAGS += -fprofile-instr-use=$(PGO_USE) -Wno-error=profile-instr-out-of-date -Wno-error=profile-instr-unprofiled
 LDFLAGS += -fprofile-instr-use=$(PGO_USE)
 endif
-# Strip symbols in release builds (linker flag; skipped on macOS where it's unsupported by clang)
-ifneq ($(ARCH),macos)
-RELEASE_FLAGS += -s
-endif
-
-ifeq ($(findstring "g++",$(CXX)),"g++")
-WARNINGS += -Wlogical-op
-RELEASE_FLAGS += -fno-strength-reduce
-endif
-
 # Reports need symbols and frames, and neither LTO nor -ffast-math.
 ifdef SANITIZE
 RELEASE_FLAGS = -O1 -g
@@ -563,7 +545,7 @@ ifdef DEBUG
 BUILD_FLAGS = $(DEBUG_FLAGS)
 all: check_deps debug
 else
-all: check_deps distrib
+all: check_deps $(TARGET)
 endif
 
 # gtest doesn't build with warnings flags, hence the COMMON_CFLAGS
@@ -626,7 +608,7 @@ $(IMGUI_OBJECTS): $(OBJDIR)/%.o: %.cpp
 	@mkdir -p `dirname $@`
 	$(CXX) -c $(BUILD_FLAGS) $(COMMON_CFLAGS) $(MACOS_MIN_FLAG) -o $@ $<
 
-debug: debug_flag tags distrib unit_test
+debug: debug_flag tags $(TARGET) unit_test
 
 debug_flag:
 ifdef FORCED_DEBUG
@@ -725,9 +707,14 @@ SRC_PACKAGE_DIR=$(ARCHIVE_DIR)/koncepcja-$(VERSION)
 PKG_VERSION = $(patsubst v%,%,$(VERSION))
 
 # Regenerate debian/changelog from the release version so the source package
-# and `dpkg-buildpackage` carry the version release-please cut.
+# and `dpkg-buildpackage` carry the version release-please cut. distrib writes
+# it into the package it stages, not over the tracked file.
 debian-changelog:
-	printf 'koncepcja (%s-1) unstable; urgency=medium\n\n  * Release %s. See https://github.com/ikari-pl/konCePCja/releases/tag/v%s\n\n -- Cezar "ikari" Pokorski <cezar@pokor.ski>  %s\n' "$(PKG_VERSION)" "$(PKG_VERSION)" "$(PKG_VERSION)" "$$(date -R)" > debian/changelog
+	$(call WRITE_CHANGELOG,debian/changelog)
+
+define WRITE_CHANGELOG
+printf 'koncepcja (%s-1) unstable; urgency=medium\n\n  * Release %s. See https://github.com/ikari-pl/konCePCja/releases/tag/v%s\n\n -- Cezar "ikari" Pokorski <cezar@pokor.ski>  %s\n' "$(PKG_VERSION)" "$(PKG_VERSION)" "$(PKG_VERSION)" "$$(date -R)" > $(1)
+endef
 
 # The Linux release packages (.github/workflows/linux-packages.yml builds
 # them on the oldest supported distribution, see INSTALL.md), both written
@@ -748,11 +735,12 @@ appimage:
 
 # Create a debian source package: everything dpkg-buildpackage needs, the
 # vendored SDL3 sources included (its build products are left out).
-distrib: $(TARGET) debian-changelog
+distrib: $(TARGET)
 	mkdir -p $(SRC_PACKAGE_DIR)
 	rm -fr $(SRC_PACKAGE_DIR)/*
 	cp -r src rom resources doc debian vendor $(SRC_PACKAGE_DIR)
 	rm -rf $(SRC_PACKAGE_DIR)/vendor/SDL/build $(SRC_PACKAGE_DIR)/vendor/SDL/install
+	$(call WRITE_CHANGELOG,$(SRC_PACKAGE_DIR)/debian/changelog)
 	cp main.cpp koncepcja.cfg.tmpl koncepcja.cfg makefile README.md INSTALL.md LICENSE.md NOTICE.md .release-please-manifest.json $(SRC_PACKAGE_DIR)
 	# debian/rules patches the vendored SDL3 with this one.
 	mkdir -p $(SRC_PACKAGE_DIR)/scripts && cp scripts/apply-sdl-patches.cmake $(SRC_PACKAGE_DIR)/scripts/
@@ -770,6 +758,10 @@ endif  # ARCH =? macos
 # (SHARE_PATH=/usr/share/koncepcja) so DESTDIR is not baked into /etc.
 SHARE_PATH ?= $(DESTDIR)$(prefix)/share/koncepcja
 
+# Two steps instead of GNU's `install -D`, which macOS does not have.
+# $(1) = mode, $(2) = file, $(3) = destination file
+INSTALL_FILE = install -d "$$(dirname "$(3)")" && install -m$(1) "$(2)" "$(3)"
+
 install: $(TARGET)
 	$(call INSTALL_FILE,755,$(TARGET),$(DESTDIR)$(prefix)/bin/$(TARGET))
 	$(call INSTALL_FILE,644,resources/freedesktop/koncepcja.desktop,$(DESTDIR)$(prefix)/share/applications/koncepcja.desktop)
@@ -779,14 +771,14 @@ install: $(TARGET)
 	# the hicolor theme for desktops, share/pixmaps for anything older.
 	for d in resources/freedesktop/icons/hicolor/*/apps; do \
 		size=$$(basename $$(dirname $$d)); \
-		install -D -m644 $$d/koncepcja.png $(DESTDIR)$(prefix)/share/icons/hicolor/$$size/apps/koncepcja.png; \
+		$(call INSTALL_FILE,644,$$d/koncepcja.png,$(DESTDIR)$(prefix)/share/icons/hicolor/$$size/apps/koncepcja.png) || exit 1; \
 	done
-	install -D -m644 resources/freedesktop/icons/hicolor/256x256/apps/koncepcja.png $(DESTDIR)$(prefix)/share/pixmaps/koncepcja.png
-	install -D $(GROFF_DOC) $(DESTDIR)$(prefix)/share/man/man6/koncepcja.6
+	$(call INSTALL_FILE,644,resources/freedesktop/icons/hicolor/256x256/apps/koncepcja.png,$(DESTDIR)$(prefix)/share/pixmaps/koncepcja.png)
+	$(call INSTALL_FILE,644,$(GROFF_DOC),$(DESTDIR)$(prefix)/share/man/man6/koncepcja.6)
 	if [ ! -f $(DESTDIR)/etc/koncepcja.cfg ]; then \
-		install -D -m664 koncepcja.cfg.tmpl $(DESTDIR)/etc/koncepcja.cfg; \
-		sed -i "s,__SHARE_PATH__,$(SHARE_PATH)," $(DESTDIR)/etc/koncepcja.cfg; \
-		sed -i "s,__USER_PATH__,$(SHARE_PATH)," $(DESTDIR)/etc/koncepcja.cfg; \
+		install -d $(DESTDIR)/etc && \
+		sed -e "s,__SHARE_PATH__,$(SHARE_PATH)," -e "s,__USER_PATH__,$(SHARE_PATH)," koncepcja.cfg.tmpl > $(DESTDIR)/etc/koncepcja.cfg && \
+		chmod 664 $(DESTDIR)/etc/koncepcja.cfg; \
 	fi
 	# Only what the program reads at run time; the menu entry and icons above
 	# are the rest of what resources/ holds for Linux.
@@ -893,7 +885,7 @@ $(FB_DUMP): tools/fb_dump.c
 .PHONY: fb_dump_tool
 fb_dump_tool: $(FB_DUMP)
 
-# --- FPS benchmark + PGO 2-phase flow (beads-lcfa / plan §10-B4, risk #5) -------
+# --- FPS benchmark + PGO 2-phase flow (beads-lcfa) -----------------------------
 # A FIXED, deterministic headless cold-boot trace (sim/bench_fps.cpp) reusing the
 # sim source set (hw Devices + subcycle) — no SDL, no legacy loop — so the FPS is
 # the engine that actually ships. It is both the PGO training workload AND the
@@ -901,7 +893,7 @@ fb_dump_tool: $(FB_DUMP)
 #   make bench          → pluggable board_tick (the shipping DEFAULT path)
 #   make bench SOLDERED=1→ tick_soldered (measurement-only direct dispatch)
 # `make pgo` runs the full instrument -> train -> merge -> optimise flow and
-# prints the FPS; add SOLDERED=1 for the monomorphic ceiling that quoted "114".
+# prints the FPS; add SOLDERED=1 to measure the direct dispatch instead.
 #
 # LTO/PGO here are clang/llvm on macos+linux ONLY and are NEVER applied to the
 # MINGW toolchain: the pgo target hard-errors for win32/win64, and BENCH_OPT is
@@ -1008,10 +1000,10 @@ macos_bundle: all
 	minos=$$(vtool -show-build $(TARGET) | awk '$$1 == "minos" { print $$2; exit }'); \
 	  [ -n "$$minos" ] || { echo "no minos in $(TARGET)'s LC_BUILD_VERSION" >&2; exit 1; }; \
 	  plutil -replace LSMinimumSystemVersion -string "$$minos" $(BUNDLE_DIR)/Contents/Info.plist
-	install -m664 koncepcja.cfg.tmpl $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
 	# Shipped content stays in the bundle; the user's own files go to the
 	# pref path, since every update replaces the bundle (config_location.h).
-	gsed -i -e "s,__SHARE_PATH__,../Resources," -e "s,__USER_PATH__,~/Library/Application Support/konCePCja/konCePCja," $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
+	sed -e "s,__SHARE_PATH__,../Resources," -e "s,__USER_PATH__,~/Library/Application Support/konCePCja/konCePCja," koncepcja.cfg.tmpl > $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
+	chmod 664 $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
 	# The bundle's icon, where Info.plist's CFBundleIconFile looks for it.
 	install -m644 resources/koncepcja.icns $(BUNDLE_DIR)/Contents/Resources/
 	tools/stage_runtime_files.sh $(BUNDLE_DIR)/Contents/Resources macos
