@@ -5,6 +5,7 @@
 
 #include "amdrum.h"
 #include "amx_mouse.h"
+#include "argparse.h"
 #include "drive_sounds.h"
 #include "file_size_limit.h"
 #include "keyboard.h"
@@ -41,6 +42,7 @@ extern t_disk_format disk_format[8];
 extern t_CPC CPC;
 extern bool g_config_loaded;
 extern SerialConfig g_cfg_intent_serial;
+extern CapriceArgs args;  // the command line; only -c is set here
 
 class ConfigurationTest : public testing::Test {
  public:
@@ -1274,6 +1276,81 @@ TEST_F(ConfigLookupTest, TheIntentSaveNeverChangesTheLiveConfiguration) {
   EXPECT_EQ(0, seen.load());
   g_config_loaded = saved_loaded;
   CPC = saved_cpc;
+}
+
+// A session started with `-c FILE` for a file that does not exist yet.
+class ConfigNamedNewFileTest : public ConfigLookupTest {
+ protected:
+  void SetUp() override {
+    ConfigLookupTest::SetUp();
+    saved_named_ = args.cfgFilePath;
+    saved_cpc_ = CPC;
+    saved_loaded_ = g_config_loaded;
+    saved_intent_ = g_cfg_intent_serial;
+  }
+  void TearDown() override {
+    args.cfgFilePath = saved_named_;
+    loadConfiguration(CPC, "");  // the baseline and the file of no session
+    CPC = saved_cpc_;
+    g_config_loaded = saved_loaded_;
+    g_cfg_intent_serial = saved_intent_;
+    ConfigLookupTest::TearDown();
+  }
+  // What koncpc_main() does with `-c named` when `found` is what it read.
+  void start(const std::filesystem::path& named, const std::string& found) {
+    args.cfgFilePath = named.string();
+    loadConfiguration(CPC, found);
+    g_config_loaded = true;
+    koncpc_capture_config_intent();
+  }
+  static int saved_model(const std::filesystem::path& file) {
+    config::Config saved;
+    saved.parseFile(file.string());
+    return saved.getIntValue("system", "model", -1);
+  }
+
+  std::string saved_named_;
+  t_CPC saved_cpc_;
+  bool saved_loaded_ = false;
+  SerialConfig saved_intent_;
+};
+
+TEST_F(ConfigNamedNewFileTest, TheProfileConfigIsReadAndNotWritten) {
+  auto const profile = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  auto const named = root_ / "cwd" / "new.cfg";
+  const char* const text = "# mine\n[system]\nmodel=1\n";
+  write_file(profile, text);
+  start(named, profile.string());
+  ASSERT_EQ(1u, CPC.model);
+
+  CPC.model = 0;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(0, saved_model(named));
+  EXPECT_EQ(named, std::filesystem::path(koncpc_config_file()));
+  std::ifstream in(profile);
+  std::string const kept((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  EXPECT_EQ(text, kept);
+}
+
+TEST_F(ConfigNamedNewFileTest, ItIsMadeWithItsFolderWhenNoConfigWasRead) {
+  auto const named = root_ / "missing" / "dir" / "new.cfg";
+  start(named, "");
+  EXPECT_EQ(named, std::filesystem::path(koncpc_config_save_target("")));
+
+  CPC.model = 1;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(1, saved_model(named));
+  EXPECT_EQ(named, std::filesystem::path(koncpc_config_file()));
+}
+
+// Options saves to the file the lookup finds, which here is none.
+TEST_F(ConfigNamedNewFileTest, OptionsSaveMakesItToo) {
+  auto const named = root_ / "missing" / "new.cfg";
+  start(named, "");
+  CPC.model = 1;
+  ASSERT_TRUE(koncpc_save_live_configuration(""));
+  EXPECT_EQ(1, saved_model(named));
 }
 
 // A hand-edited value outside its range is the default, not a wrapped or

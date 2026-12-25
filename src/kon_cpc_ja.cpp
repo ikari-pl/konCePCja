@@ -647,9 +647,10 @@ enum ApplicationWindowState : std::uint8_t {
   GainedFocus,  // application window got input focus
   LostFocus     // application window lost input focus
 };
-
-CapriceArgs args;
 }  // namespace
+
+extern CapriceArgs args;  // test/configuration.cpp names a -c file here
+CapriceArgs args;
 
 void ga_init_banking(t_MemBankConfig& membank_config, unsigned char RAM_bank) {
   // Eight 16K banks feed the decode: 0-3 are base RAM, 4-7 the selected
@@ -3648,8 +3649,14 @@ std::string koncpc_config_write_path(const std::string& path) {
   if (target == path) return path;
   namespace fs = std::filesystem;
   std::error_code ec;
-  if (!path.empty() && !fs::exists(target, ec)) {
-    fs::create_directories(fs::path(target).parent_path(), ec);
+  const bool is_new = !fs::exists(target, ec);
+  if (is_new) {
+    const fs::path dir = fs::path(target).parent_path();
+    if (!dir.empty()) fs::create_directories(dir, ec);
+  }
+  // With no configuration read there is nothing to copy: the save writes a
+  // new file.
+  if (is_new && !path.empty()) {
     // The file read is the template: comments, keys this build does not
     // set and the bundle's relative paths all carry over, and the save then
     // edits the copy (saveConfiguration() reads before it writes).
