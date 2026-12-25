@@ -11,6 +11,7 @@ namespace {
 
 using ipc_args::command_end;
 using ipc_args::parse_hex_bytes;
+using ipc_args::parse_sector_id;
 using ipc_args::split_words;
 using Words = std::vector<std::string>;
 using Bytes = std::vector<int>;
@@ -55,6 +56,16 @@ TEST(IpcArgs, HexBytesAreTwoDigitsEach) {
 TEST(IpcArgs, AMistypedHexByteIsRefused) {
   for (char const* word : {"C", "C30", "4G", "0x", "ZZ", "??", ""}) {
     EXPECT_FALSE(parse_hex_bytes({word}, 0).has_value()) << word;
+  }
+}
+
+TEST(IpcArgs, ASectorIdIsOneOrTwoHexDigits) {
+  for (char const* word : {"1", "01", "0x1", "0X01", "$1", "&1", "#1"}) {
+    EXPECT_EQ(1, parse_sector_id(word).value_or(0)) << word;
+  }
+  EXPECT_EQ(0xC1, parse_sector_id("0xC1").value_or(0));
+  for (char const* word : {"", "0x", "&", "G", "0xG", "0C1", "C1C2", "$$1"}) {
+    EXPECT_FALSE(parse_sector_id(word).has_value()) << word;
   }
 }
 

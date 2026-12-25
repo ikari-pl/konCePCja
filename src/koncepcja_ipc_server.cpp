@@ -2379,14 +2379,6 @@ std::string unknown_word(const std::string& word) {
 constexpr const char* kBadPassCount = "ERR 400 pass must be 0 or more\n";
 constexpr const char* kEmptyCondition = "ERR 400 bad-expr: empty condition\n";
 
-// A sector id as the disc tools print it: hex, with or without a prefix.
-std::optional<uint8_t> parse_sector_id(const std::string& word) {
-  std::string const digits = word.size() == 1 ? "0" + word : word;
-  auto const byte_value = ipc_args::parse_hex_bytes({digits}, 0);
-  if (!byte_value || byte_value->size() != 1) return std::nullopt;
-  return static_cast<uint8_t>(byte_value->front());
-}
-
 // Reads the rest of `in`. False on a read error; the stream's iterators would
 // throw it instead (libstdc++, for one, opens a directory and then fails).
 template <typename Bytes>
@@ -5691,7 +5683,7 @@ std::string handle_command(const std::string& line) {
           // Read before the machine is held.
           auto const trk = static_cast<unsigned int>(parse_number(parts[4]));
           auto const side = static_cast<unsigned int>(parse_number(parts[5]));
-          std::optional<uint8_t> const id = parse_sector_id(parts[6]);
+          std::optional<uint8_t> const id = ipc_args::parse_sector_id(parts[6]);
           if (!id) return "ERR 400 bad-sector-id (hex, e.g. C1)\n";
           uint8_t const sector_id = *id;
           return with_synced_drive(
@@ -5721,7 +5713,7 @@ std::string handle_command(const std::string& line) {
           // Read before the machine is held.
           auto const trk = static_cast<unsigned int>(parse_number(parts[4]));
           auto const side = static_cast<unsigned int>(parse_number(parts[5]));
-          std::optional<uint8_t> const id = parse_sector_id(parts[6]);
+          std::optional<uint8_t> const id = ipc_args::parse_sector_id(parts[6]);
           if (!id) return "ERR 400 bad-sector-id (hex, e.g. C1)\n";
           uint8_t const sector_id = *id;
           auto const hex = ipc_args::parse_hex_bytes(parts, 7);

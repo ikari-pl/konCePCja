@@ -5,6 +5,7 @@
 // them.
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -77,6 +78,15 @@ inline int hex_digit(char c) {
   return -1;
 }
 
+// The length of the 0x, $, & or # that `word` starts with, or 0.
+inline std::size_t hex_prefix(const std::string& word) {
+  if (word.size() >= 2 && word[0] == '0' && (word[1] == 'x' || word[1] == 'X'))
+    return 2;
+  return !word.empty() && (word[0] == '$' || word[0] == '&' || word[0] == '#')
+             ? 1
+             : 0;
+}
+
 // The bytes that `words` from `first` on spell, two hex digits each. A word
 // may hold several bytes and may start with 0x, $, & or #. With `wildcards`,
 // ?? is any byte and comes back as -1. Nothing when a word is anything else:
@@ -87,13 +97,7 @@ inline std::optional<std::vector<int>> parse_hex_bytes(
   std::vector<int> bytes;
   for (std::size_t w = first; w < words.size(); w++) {
     const std::string& word = words[w];
-    std::size_t i = 0;
-    if (word.size() >= 2 && word[0] == '0' &&
-        (word[1] == 'x' || word[1] == 'X'))
-      i = 2;
-    else if (!word.empty() &&
-             (word[0] == '$' || word[0] == '&' || word[0] == '#'))
-      i = 1;
+    std::size_t i = hex_prefix(word);
     if (i == word.size() || (word.size() - i) % 2 != 0) return std::nullopt;
     for (; i < word.size(); i += 2) {
       if (wildcards && word[i] == '?' && word[i + 1] == '?') {
@@ -108,6 +112,16 @@ inline std::optional<std::vector<int>> parse_hex_bytes(
   }
   if (bytes.empty()) return std::nullopt;
   return bytes;
+}
+
+// A sector id as the disc tools print it: one or two hex digits, with or
+// without a prefix.
+inline std::optional<std::uint8_t> parse_sector_id(std::string word) {
+  std::size_t const prefix = hex_prefix(word);
+  if (word.size() == prefix + 1) word.insert(prefix, 1, '0');
+  auto const id = parse_hex_bytes({word}, 0);
+  if (!id || id->size() != 1) return std::nullopt;
+  return static_cast<std::uint8_t>(id->front());
 }
 
 }  // namespace ipc_args
