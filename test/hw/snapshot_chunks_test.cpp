@@ -1000,7 +1000,16 @@ TEST_F(SnapshotChunks, DeviceStateWithTheOlderM4RecordLoads) {
   ASSERT_NE(rec, blob.end());
   const size_t size_at = static_cast<size_t>(rec - blob.begin()) + 3;
   const size_t state_at = size_at + 8;
-  ASSERT_EQ(blob[state_at], 2);
+  ASSERT_EQ(blob[state_at], 3);
+  // The older ones end before the socket records.
+  size_t const now = le32(blob, size_at);
+  size_t older = now - M4_SOCKINFO_SIZE;
+  blob[state_at] = 2;
+  while (older > 0 && !m4_state_fits(&blob[state_at], older)) --older;
+  ASSERT_GT(older, 0u);
+  blob.erase(blob.begin() + static_cast<long>(state_at + older),
+             blob.begin() + static_cast<long>(state_at + now));
+  put_le32(blob, size_at, static_cast<uint32_t>(older));
   const auto window = std::search(blob.begin() + static_cast<long>(state_at),
                                   blob.end(), resp.begin(), resp.end());
   ASSERT_NE(window, blob.end());

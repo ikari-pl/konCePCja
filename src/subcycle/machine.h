@@ -469,6 +469,9 @@ class Machine {
   void m4_config(const uint8_t* buf, uint16_t len) {
     m4_write_config(&m4dev_, buf, len);
   }
+  void m4_hold_cpu() { m4_hold(&m4dev_); }
+  bool m4_cpu_held() const { return m4_held(&m4dev_) != 0; }
+  void m4_sockinfo(const uint8_t* buf) { m4_write_sockinfo(&m4dev_, buf); }
 
   // AMX mouse (amx-mouse-device.md): whole mickeys + buttons from the host.
   const Device* amx() const { return &axdev_; }

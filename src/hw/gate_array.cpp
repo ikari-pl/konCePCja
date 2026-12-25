@@ -92,7 +92,10 @@ void ga_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   // Clock generation, /WAIT quantiser, video-fetch slots — the pure-function-
   // of-phase outputs, shared with the wake scheduler's synthesized sleep
   // cycles (ga_clock_out in gate_array.h holds the documentation).
+  // /WAIT is a shared line: another board may hold it too.
+  const bool held = out->cpu.wait;
   ga_clock_out(g->phase, in->vid.ma, in->vid.ra, out);
+  out->cpu.wait = out->cpu.wait || held;
 
   g->phase = static_cast<uint8_t>((g->phase + 1) & 0x0F);
 

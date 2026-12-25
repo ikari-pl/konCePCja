@@ -93,6 +93,20 @@ which the overlay leaves alone.
   and driving its own byte; two-phase settling is safe because the read holds
   its strobes and samples at cycle end). This keeps the caller-owned ROM image
   immutable and makes the response window serialize cleanly (§4).
+- **Past the answer.** Once a command is answered the whole window belongs to
+  the board: bytes the answer does not fill read as zero, not as the ROM image
+  beneath. The ROM prints some answers up to a zero byte.
+- **Held.** The ROM reads the answer straight after the execute, without
+  polling, so a "not ready" byte would be taken for the answer. When the host
+  needs longer than the execute itself (a download), it calls `m4_hold()`: until
+  `m4_complete_response()` a CPU read of the response window, or a new execute,
+  is held with `cpu.wait`. Nothing else is: the CPU runs on until it gets
+  there, the Gate Array and the CRTC keep drawing, and the host's frame ends on
+  time. `cpu.wait` is a wired OR (hw-spec.md), so the Gate Array adds its own
+  term to it.
+- **Socket records.** 80 bytes at `&FE00` (ROM offset `0x3E00`), five records of
+  16 (m4-board.md), overlaid whenever the ROM is selected. The host writes them
+  with `m4_write_sockinfo()` once a frame.
 - **Config data area.** `C_CONFIG` (`&43FE`, `cmd_config` `:2421`) writes the
   ROM's runtime data area at offset **`0x3400`** (jump vectors, slot number,
   AMSDOS version) — on the sub-cycle Device this is a second small overlay
@@ -165,15 +179,19 @@ Free functions over caller-owned state (`m4_state_size` / `m4_init` /
 - **Wiring (never serialized):** `m4_attach_rom(dev, rom16k, len)` (the ROM
   image, live like every ROM); `m4_set_slot(dev, n)` (default 6);
   `m4_set_plugged(dev, on)` (gates all decode, like `mf2_set_plugged`).
-- **Deferred bridge:** `m4_pending_command` / `m4_complete_response` (§3), the
-  only path by which filesystem/network results enter the Device.
+- **Deferred bridge:** `m4_pending_command` / `m4_hold` /
+  `m4_complete_response` / `m4_write_sockinfo` (§2, §3), the only path by which
+  filesystem/network results enter the Device.
 - **Peek:** `M4Regs { plugged, slot, busy, cmd_count, response_len, last_op }`.
 
 **Serialization.** Device state = the command **accumulator** bytes, the
 **pending mailbox**, the **`busy`** flag, the **`response[0xA00]`** window +
-`response_len`, and the **`config_buf[128]`** overlay — the in-flight protocol
-state, versioned per hw-spec §9 (version 1 had a `0x600` byte window and still
-loads, `m4_state_fits`). **NOT serialized:** the attached ROM image
+`response_len`, the **`config_buf[128]`** overlay, the **`held`** flag and the
+**socket records** — the in-flight protocol state, versioned per hw-spec §9
+(version 1 had a `0x600` byte window, version 2 ended before the last two; both
+still load, `m4_state_fits`). A state saved while held loads as a command that
+failed: the host's half of it is not in the state, so nobody would release the
+CPU. **NOT serialized:** the attached ROM image
 (wiring); and everything host-side — the open `FILE*` handles, the SD root
 path, `current_dir`, directory-listing cursor, DSK-container browse state, TCP
 sockets, activity/LED counters. Those live in the host bridge (the current

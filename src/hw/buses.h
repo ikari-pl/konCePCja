@@ -32,7 +32,7 @@ typedef struct CpuBus {
   bool wr;       /* write strobe            — CPU drives    */
   bool rfsh;     /* refresh cycle           — CPU drives    */
   bool halt;     /* CPU halted              — CPU drives    */
-  bool wait;     /* hold the CPU (1 µs stretch) — Gate Array drives */
+  bool wait;     /* hold the CPU (1 µs stretch) — WIRED-OR: Gate Array, M4 */
   bool irq;      /* maskable /INT — WIRED-OR of sources     */
   bool nmi;      /* non-maskable interrupt                  */
   bool reset;    /* runtime reset sequence                  */
