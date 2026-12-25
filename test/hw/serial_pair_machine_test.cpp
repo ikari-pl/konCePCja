@@ -1,10 +1,10 @@
 /* serial_pair_machine_test.cpp — the RS232 card + HP 7470A plotter pair at
  * MACHINE level (beads-5q4v milestone C, plotter-device.md acid 5).
  *
- * The pair has no wake contract yet, so plugging it must degrade the
- * effective tier to Faithful (the Symbiface precedent in
- * recompose_active) — and the machine must stay byte-identical across
- * REQUESTED tiers while degraded. The plot itself is driven the honest way:
+ * The pair runs in every tier: plugging it leaves Fast and Wake in force, and
+ * a transfer over the wire must leave the machine byte-identical in all of
+ * them, with the per-cycle Faithful tier as the reference (both the picture
+ * and every device's state). The plot itself is driven the honest way:
  * a Z80 program on the bus programs the 8253 divisor and feeds HP-GL bytes
  * through the DART data port, polling RR0 TX-buffer-empty between bytes. */
 
@@ -12,8 +12,10 @@
 
 #include <cstdint>
 #include <fstream>
+#include <string>
 #include <vector>
 
+#include "diff_harness.h"
 #include "hw/plotter_hp7470a.h"
 #include "subcycle/machine.h"
 
@@ -105,6 +107,20 @@ void inject_plot_program(subcycle::Machine& m, const char* hpgl,
   m.set_regs(regs);
 }
 
+// The names of the devices whose saved state differs between two machines.
+std::string diverged_devices(const subcycle::Machine& lhs,
+                             const subcycle::Machine& rhs) {
+  const std::vector<uint64_t> a = diffharness::per_device_state_hashes(lhs);
+  const std::vector<uint64_t> b = diffharness::per_device_state_hashes(rhs);
+  const std::vector<diffharness::NamedDevice> devices =
+      diffharness::board_devices(lhs);
+  std::string out;
+  for (size_t i = 0; i < devices.size(); ++i) {
+    if (a[i] != b[i]) out += std::string(" ") + devices[i].name;
+  }
+  return out;
+}
+
 size_t plotter_segment_count(const subcycle::Machine& m) {
   const PlotSeg* segs = nullptr;
   return plotter_hp7470a_segments(m.plotter(), &segs);
@@ -142,27 +158,33 @@ TEST(SerialPairMachine, Z80PlotsOverTheWireIdenticallyAcrossRequestedTiers) {
   if (rom.size() < 0x8000) GTEST_SKIP() << "rom/cpc6128.rom not found";
   const char* kHpgl = "IN;SP1;PD;PA1000,1000;";
 
-  Rig a, b;
-  boot(a, rom, subcycle::Machine::RunTier::Fast);
-  boot(b, rom, subcycle::Machine::RunTier::Wake);
-  for (Rig* r : {&a, &b}) {
+  Rig reference, fast, wake;
+  boot(reference, rom, subcycle::Machine::RunTier::Faithful);
+  boot(fast, rom, subcycle::Machine::RunTier::Fast);
+  boot(wake, rom, subcycle::Machine::RunTier::Wake);
+  for (Rig* r : {&reference, &fast, &wake}) {
     // divisor from baud: 2e6/(125000*16) = 1 → bit time 128 cycles
     r->m.set_serial_plotter(true, 125000);
     for (int i = 0; i < 3; ++i) r->m.run_frame();  // settle the boot
     inject_plot_program(r->m, kHpgl);
   }
   for (int f = 0; f < 6; ++f) {
-    a.m.run_frame();
-    b.m.run_frame();
-    ASSERT_EQ(fnv1a(a.fb.data(), kFbLen), fnv1a(b.fb.data(), kFbLen))
-        << "framebuffer diverged across requested tiers at frame " << f;
+    reference.m.run_frame();
+    for (Rig* r : {&fast, &wake}) {
+      r->m.run_frame();
+      ASSERT_EQ(fnv1a(reference.fb.data(), kFbLen), fnv1a(r->fb.data(), kFbLen))
+          << "framebuffer diverged from Faithful at frame " << f;
+      ASSERT_EQ(diverged_devices(reference.m, r->m), "")
+          << "device state diverged from Faithful at frame " << f;
+    }
   }
-  // Both degraded runs produced the identical page: one pen-down line.
-  ASSERT_GE(plotter_segment_count(a.m), 1u) << "the plot never arrived";
-  EXPECT_EQ(plotter_segment_count(a.m), plotter_segment_count(b.m));
+  // Every run produced the identical page: one pen-down line.
+  ASSERT_GE(plotter_segment_count(reference.m), 1u) << "the plot never arrived";
+  EXPECT_EQ(plotter_segment_count(reference.m), plotter_segment_count(fast.m));
+  EXPECT_EQ(plotter_segment_count(reference.m), plotter_segment_count(wake.m));
 
   const PlotSeg* segs = nullptr;
-  plotter_hp7470a_segments(a.m.plotter(), &segs);
+  plotter_hp7470a_segments(fast.m.plotter(), &segs);
   EXPECT_EQ(segs[0].type, 0) << "a Line";
   EXPECT_EQ(segs[0].pen, 1);
   EXPECT_FLOAT_EQ(segs[0].x1, 0.0f);
