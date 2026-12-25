@@ -3172,6 +3172,9 @@ void m4board_load_rom(byte** rom_map, const std::string& rom_path,
   // The machine is being built: |M4ROMOFF ends here, as at power on.
   g_m4board.rom_off = false;
   g_reset_wanted.store(false);
+  // The ROM loaded for the last machine went with it, and its slot may now
+  // hold the user's own.
+  g_m4board.rom_auto_loaded = false;
   if (!g_m4board.enabled) return;
 
   int const slot = g_m4board.rom_slot;

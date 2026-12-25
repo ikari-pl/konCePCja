@@ -166,6 +166,20 @@ TEST(M4RomFitting, TheHostLoaderHasOnlyOneRomSearch) {
       << first;
 }
 
+// With the M4 switched off, the ROM in its slot is the user's: the ROMs tab
+// must not take it for the board's own.
+TEST(M4RomFitting, AMachineBuiltWithoutTheM4HasNoRomOfIts) {
+  const bool saved_enabled = g_m4board.enabled;
+  const bool saved_loaded = g_m4board.rom_auto_loaded;
+  g_m4board.enabled = false;
+  g_m4board.rom_auto_loaded = true;  // the machine before this one had it
+  std::vector<byte*> roms(256, nullptr);
+  m4board_load_rom(roms.data(), "/nonexistent/roms", "/nonexistent/resources");
+  EXPECT_FALSE(g_m4board.rom_auto_loaded);
+  g_m4board.enabled = saved_enabled;
+  g_m4board.rom_auto_loaded = saved_loaded;
+}
+
 // |M4ROMOFF takes the M4's ROM out at the reset it asks for. A ROM fitted in
 // the free slot after that stays through the next resets.
 TEST(M4RomFitting, ARomFittedAfterM4RomOffSurvivesAReset) {
