@@ -149,6 +149,8 @@ SDL_Surface* video_ring_init(SDL_Surface* frontend) {
       return frontend;
     }
     if (pal) SDL_SetSurfacePalette(i, pal);
+    // A finished frame is copied, not mixed with the one before it.
+    SDL_SetSurfaceBlendMode(i, SDL_BLENDMODE_NONE);
   }
   g_ring_write = 0;
   g_ring_front = 1;
