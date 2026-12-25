@@ -16,7 +16,10 @@ echo "" > "${LOGFILE}"
 
 cd "$TSTDIR"
 
-$KONCPCDIR/koncepcja -c koncepcja.cfg -a "run\"hello" -a "call 0" -a KONCPC_WAITBREAK -a KONCPC_EXIT hello.zip >> "${LOGFILE}" 2>&1
+# A copy: the emulator saves its settings into the file it was given.
+cp koncepcja.cfg ${OUTPUT_DIR}/koncepcja.cfg
+
+$KONCPCDIR/koncepcja -c ${OUTPUT_DIR}/koncepcja.cfg -a "run\"hello" -a "call 0" -a KONCPC_WAITBREAK -a KONCPC_EXIT hello.zip >> "${LOGFILE}" 2>&1
 
 if $DIFF output/printer.dat expected.dat >> "${LOGFILE}"
 then

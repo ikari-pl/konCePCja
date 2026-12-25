@@ -47,9 +47,10 @@ the emulator.
   invoked once let a step-out bug ship). Keep that behaviour.
 - `ipc/`, `headless_smoke/`, `update_ipc/`, `kcpc/` and `recording/` `cd` to the repository
   root before running Python, because the emulator finds `rom/` and `resources/`
-  relative to its working directory. `dsk/`, `scr_style/` and
-  `scripted_operations_timing/` instead run `koncepcja` from the repository
-  root from their own directory with their own `koncepcja.cfg`.
+  relative to its working directory. `dsk/` and `scr_style/` instead run
+  `koncepcja` from their own directory with a copy of their own
+  `koncepcja.cfg` in `output/`, because the emulator saves into the file it is
+  given.
 - Never assume port 6543. Read `ports.*` from the startup manifest (or "IPC:
   listening on port"): the server probes forward past a busy port.
 - Scripted launches must set `KONCPC_NO_DIALOGS=1` (the harness does).
