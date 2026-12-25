@@ -1,8 +1,8 @@
 /* mf2.h — the Multiface II as a Device. THE SPEC:
  * docs/hardware/multiface-device.md. Freeze cartridge on the expansion port:
- * STOP drives /NMI and pages 8K ROM + 8K RAM over 0x0000-0x3FFF (asserting
- * /ROMDIS + /RAMDIS), and a bus snooper shadows hardware writes into fixed
- * RAM cells so the freeze menu can read the machine's state. */
+ * STOP drives /NMI, whose &0066 fetch pages 8K ROM + 8K RAM over 0x0000-0x3FFF
+ * (asserting /ROMDIS + /RAMDIS), and a bus snooper shadows hardware writes into
+ * fixed RAM cells so the freeze menu can read the machine's state. */
 #ifndef KONCPC_HW_MF2_H
 #define KONCPC_HW_MF2_H
 
@@ -31,7 +31,7 @@ void mf2_attach_rom(const Device* dev, const uint8_t* rom8k, size_t len);
 /* Model plugging/unplugging the cartridge; unplugged, nothing decodes. */
 void mf2_set_plugged(const Device* dev, int on);
 
-/* The red STOP button: /NMI plus immediate page-in (spec §3). */
+/* The red STOP button: /NMI; the &0066 fetch pages the MF2 in (spec §3). */
 void mf2_stop(const Device* dev);
 
 /* Read the freeze RAM (tests / DevTools): offset 0..0x1FFF. */

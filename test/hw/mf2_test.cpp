@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "hw/board.h"
+#include "hw/gate_array.h"
 #include "hw/memory.h"
 #include "subcycle/machine.h"
 
@@ -75,6 +76,20 @@ uint8_t bus_read(Mf2Rig& rig, uint16_t addr) {
         },
         addr);
   const uint8_t val = rig.board.bus.cpu.data;  // sampled at the END (T3)
+  idle(rig);
+  return val;
+}
+
+uint8_t op_fetch(Mf2Rig& rig, uint16_t addr) {
+  for (int i = 0; i < 6; ++i)
+    hold_tick(
+        rig,
+        [](Bus& b, uint32_t a) {
+          b.cpu.addr = static_cast<uint16_t>(a);
+          b.cpu.m1 = b.cpu.mreq = b.cpu.rd = true;
+        },
+        addr);
+  const uint8_t val = rig.board.bus.cpu.data;
   idle(rig);
   return val;
 }
@@ -162,10 +177,17 @@ TEST(Mf2, ShadowCellsFollowHardwareWrites) {
   io_write(rig, 0xBD00, 0x19);         // CRTC: R6 = 25
   io_write(rig, 0xDF00, 0x07);         // upper-ROM select 7
 
-  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3FCF - 0x2000), 0x02);
-  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3FEF - 0x2000), 0x40 | 0x0B);
-  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3FFF - 0x2000), 0x80 | 0x01);
-  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x37FF - 0x2000), 0xC0 | 0x05);
+  io_write(rig, 0x7F00, 0x10);         // GA: the border
+  io_write(rig, 0x7F00, 0x40 | 0x14);  // GA: border ink 20
+  io_write(rig, 0xF700, 0x82);         // PPI: mode set
+  io_write(rig, 0xF700, 0x09);         // PPI: port C bit 4 set (tape motor)
+
+  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3FCF - 0x2000), 0x10);
+  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3F92 - 0x2000), 0x40 | 0x0B);
+  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3FDF - 0x2000), 0x40 | 0x14);
+  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3FEF - 0x2000), 0x80 | 0x01);
+  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3FFF - 0x2000), 0xC0 | 0x05);
+  EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x37FF - 0x2000), 0x82);
   EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3CFF - 0x2000), 0x06);
   EXPECT_EQ(mf2_ram_peek(&rig.mf2, (0x3DB0 | 6) - 0x2000), 0x19);
   EXPECT_EQ(mf2_ram_peek(&rig.mf2, 0x3AAC - 0x2000), 0x07);
@@ -181,11 +203,25 @@ TEST(Mf2, StopFreezesAndExitHidesUntilReset) {
   EXPECT_TRUE(rig.board.bus.cpu.nmi) << "STOP drives /NMI onto the bus";
   Mf2Regs r{};
   mf2_peek(&rig.mf2, &r);
-  EXPECT_EQ(r.active, 1) << "paged in for the &0066 vector fetch";
+  EXPECT_EQ(r.active, 0) << "the interrupted instruction sees its own memory";
+  EXPECT_EQ(bus_read(rig, 0x0105), rig.firmware[0x0105]);
+  EXPECT_EQ(op_fetch(rig, 0x0066), rig.rom[0x0066]);
+  mf2_peek(&rig.mf2, &r);
+  EXPECT_EQ(r.active, 1) << "paged in by the &0066 vector fetch";
   idle(rig, 32);
   EXPECT_FALSE(rig.board.bus.cpu.nmi) << "the pulse releases";
 
-  io_write(rig, 0xFEEA, 0x00);  // the freeze menu's exit path
+  op_fetch(rig, 0x0065);  // the ROM's entry
+  for (int i = 0; i < 3; ++i) {
+    io_write(rig, 0xFEEA, 0x00);  // the menu reaches the program's RAM
+    mf2_peek(&rig.mf2, &r);
+    EXPECT_EQ(r.active, 0);
+    io_write(rig, 0xFEE8, 0x00);
+    mf2_peek(&rig.mf2, &r);
+    EXPECT_EQ(r.active, 1) << "...and comes back";
+  }
+  op_fetch(rig, 0x0065);  // the ROM's exit
+  io_write(rig, 0xFEEA, 0x00);
   mf2_peek(&rig.mf2, &r);
   EXPECT_EQ(r.active, 0);
   EXPECT_EQ(r.invisible, 1) << "hidden after the session (anti-detection)";
@@ -226,4 +262,53 @@ TEST(Mf2, StopOnTheFullMachineEntersTheMf2Rom) {
   const uint16_t pc = m.regs().pc;
   EXPECT_GE(pc, 0x0066);
   EXPECT_LE(pc, 0x0068) << "the CPU took the NMI into the MF2 ROM's loop";
+}
+
+// The shipped ROM: STOP at the Ready prompt, wait for the menu, press R
+// (return). The program must carry on where it was, twice in a row.
+TEST(Mf2, ShippedRomFreezesAndReturns) {
+  const std::vector<uint8_t> rom = read_file("rom/cpc6128.rom");
+  const std::vector<uint8_t> mf2rom = read_file("rom/MF2.rom");
+  if (rom.size() < 0x8000 || mf2rom.size() < 0x2000)
+    GTEST_SKIP() << "system or MF2 ROM not found";
+  subcycle::Machine m;
+  ASSERT_TRUE(m.build(rom.data(), rom.size()));
+  m.attach_mf2_rom(mf2rom.data(), mf2rom.size());
+  m.set_mf2(true);
+  for (int i = 0; i < 120; ++i) m.run_frame();
+  // The visible bytes: the ROM leaves its last few instructions in the 48
+  // bytes past the 25 rows of a pixel line.
+  const auto screen = [&m] {
+    std::vector<uint8_t> v(0x7D0);
+    for (size_t i = 0; i < v.size(); ++i)
+      v[i] = mem_peek_ram(m.mem(), static_cast<uint16_t>(0xC000 + i));
+    return v;
+  };
+  m.poke_mem(0x8000, 0xA5);  // lost if the machine restarts
+  const std::vector<uint8_t> before = screen();
+  GateArrayRegs inks_before{};
+  ga_peek(m.gate_array(), &inks_before);
+  for (int session = 0; session < 2; ++session) {
+    SCOPED_TRACE(session);
+    Mf2Regs r{};
+    m.mf2_stop_button();
+    for (int i = 0; i < 50; ++i) m.run_frame();
+    EXPECT_TRUE(screen() != before) << "the menu is on the screen";
+    mf2_peek(m.mf2(), &r);
+    EXPECT_EQ(r.active, 1);
+    m.key(0x62, true);  // R
+    for (int i = 0; i < 5; ++i) m.run_frame();
+    m.key(0x62, false);
+    for (int i = 0; i < 50; ++i) m.run_frame();
+    mf2_peek(m.mf2(), &r);
+    EXPECT_EQ(r.active, 0);
+    EXPECT_EQ(r.invisible, 1);
+    EXPECT_EQ(m.peek_mem(0x8000), 0xA5);
+    EXPECT_TRUE(screen() == before) << "the screen came back";
+    GateArrayRegs inks{};
+    ga_peek(m.gate_array(), &inks);
+    for (const int pen : {0, 1, 2, 3, 13, 16})  // 14 and 15 flash
+      EXPECT_EQ(inks.ink[pen], inks_before.ink[pen]) << "pen " << pen;
+    EXPECT_EQ(inks.mode, inks_before.mode);
+  }
 }

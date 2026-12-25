@@ -103,8 +103,8 @@ TEST_F(ProbeFilterTest, WatchConditionsSeeTheChips) {
   PSG.RegisterAY.Index[7] = 0x3E;
   z80_add_watchpoint_cond(0x9000, 1, WatchpointType::WRITE,
                           parse("crtc(1) = 40"), "crtc(1) = 40", 0);
-  z80_add_watchpoint_cond(0x9001, 1, WatchpointType::WRITE,
-                          parse("ay(7) = 0"), "ay(7) = 0", 0);
+  z80_add_watchpoint_cond(0x9001, 1, WatchpointType::WRITE, parse("ay(7) = 0"),
+                          "ay(7) = 0", 0);
   EXPECT_TRUE(z80_probe_watch_should_break(0x9000, 0x20, true, 0x00));
   EXPECT_FALSE(z80_probe_watch_should_break(0x9001, 0x20, true, 0x00));
   CRTC.registers[1] = r1;

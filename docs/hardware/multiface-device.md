@@ -34,37 +34,38 @@ future ROM-board peripherals; the Symbiface and friends will reuse it.)
 
 ## 3. The STOP button and the freeze
 
-- STOP: assert `nmi` on the bus for one accepted NMI AND set ACTIVE (the
-  hardware pages itself in so the NMI vector at &0066 fetches MF2 ROM).
-  Host API: `mf2_stop(dev)`.
-- The legacy F6 flow (`z80.cpp`): NMI accept sets ACTIVE|RUNNING; the menu's
-  exit path clears RUNNING and sets INVISIBLE. In the Device the RUNNING
-  bookkeeping is unnecessary — ACTIVE is the paging truth; INVISIBLE (§4)
-  latches when the frozen session returns (OUT &FEEA while the NMI return
-  address is on the stack is not observable at pin level, so we latch
-  INVISIBLE on the page-out that follows a STOP, per the golden master's
-  observable behaviour).
+- STOP (`mf2_stop(dev)`) asserts `nmi` and arms the cartridge. It pages in when
+  the CPU **fetches the opcode at &0066**, not before: the instruction the NMI
+  interrupts, and the push of its return address, still see the program's memory.
+- The menu pages itself out and in again (`&FEEA`, `&FEE8`, `MF2.rom` &0998) to
+  reach the program's RAM, so a page-out alone does not end the session.
+- The ROM calls &0065 (a `RET`) twice per session: on entry (&0164) and just
+  before it returns to the program (&0C9B). The Device counts these fetches; the
+  page-out after the second one ends the session and sets INVISIBLE (§4).
+- STOP is ignored while a session is in progress.
 
 ## 4. INVISIBLE
 
 After a freeze session ends the real MF2 hides: `&FEE8` stops decoding
 until the next machine RESET (the reset line on the bus clears INVISIBLE;
-the STOP button always works). This is anti-detection hardware — games
+the STOP button always works, and makes the cartridge visible for its session). This is anti-detection hardware — games
 probing `&FEE8` must not see the ROM appear.
 
 ## 5. The hardware shadow (bus snooping)
 
 While the machine runs (ACTIVE or not), the Device watches committed I/O
 writes and mirrors them into fixed MF2-RAM cells — the layout the MF2's own
-ROM expects (offsets are within the 8K RAM, i.e. `pbMF2ROM + 0x2000..`
-in the golden master maps to RAM offset `addr - 0x2000`):
+ROM expects (offsets are within the 8K RAM, i.e. cell
+`addr` is RAM offset `addr - 0x2000`):
 
-| I/O write | RAM cell (golden master offset) |
+| I/O write | RAM cell |
 |---|---|
 | GA pen select | `0x3FCF` |
-| GA ink for the current pen | `0x3FEF` |
-| GA mode/ROM config | `0x3FFF` |
-| GA RAM config | `0x37FF` |
+| GA ink, pens 0-15 | `0x3F90 \| pen` |
+| GA ink, border (pen bit 4) | `0x3FDF` |
+| GA mode/ROM config | `0x3FEF` |
+| PAL RAM config | `0x3FFF` |
+| PPI control `&F7xx`, mode-set only (bit 7) | `0x37FF` |
 | CRTC register select | `0x3CFF` |
 | CRTC register R | `0x3DB0 \| (R & 0x0F)` |
 | Upper ROM select | `0x3AAC` |
