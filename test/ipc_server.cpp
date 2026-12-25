@@ -1,14 +1,7 @@
 #include <gtest/gtest.h>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
+#ifndef _WIN32
 #include <sys/stat.h>
-#include <unistd.h>
 #endif
 
 #include <png.h>
@@ -42,6 +35,7 @@
 #include "imgui_state.h"
 #include "imgui_ui_host.h"
 #include "ipc_mru.h"
+#include "ipc_test_client.h"
 #include "iui_host.h"
 #include "kcpc/kcpc_host.h"
 #include "keyboard.h"
@@ -96,93 +90,20 @@ constexpr size_t kBankSize = 16 * 1024;
 static KoncepcjaIpcServer* g_test_server = nullptr;
 
 std::string send_command(const std::string& command) {
-  // Always the test server's own port, never a literal.  The server scans
-  // 6543..6552 and publishes whichever it got, so a default of 6543 would
-  // send test traffic to a koncepcja instance the developer happens to be
-  // running -- which answers, so the test misbehaves instead of failing.
+  // Always the test server's own port, never a literal: a koncepcja the
+  // developer happens to be running would answer too, so the test would
+  // misbehave instead of failing.
   if (g_test_server == nullptr) {
     ADD_FAILURE() << "send_command called with no test server running";
     return "";
   }
-  int const port = g_test_server->port();
-  if (port <= 0) {
-    ADD_FAILURE() << "test IPC server has not bound a port";
-    return "";
-  }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(static_cast<uint16_t>(port));
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-  // A new socket for every attempt: on macOS a socket whose connect was
-  // refused never connects again, so a retry just after a server restart
-  // could not succeed.
-#ifdef _WIN32
-  SOCKET fd = INVALID_SOCKET;
-#else
-  int fd = -1;
-#endif
-  bool connected = false;
-  for (int attempt = 0; attempt < 100 && !connected; attempt++) {
-    if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    fd = ::socket(AF_INET, SOCK_STREAM, 0);
-#ifdef _WIN32
-    EXPECT_NE(fd, INVALID_SOCKET);
-    if (fd == INVALID_SOCKET) return "";
-#else
-    EXPECT_GE(fd, 0);
-    if (fd < 0) return "";
-#endif
-    connected =
-        ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
-    if (connected) break;
-#ifdef _WIN32
-    closesocket(fd);
-#else
-    ::close(fd);
-#endif
-  }
-  EXPECT_TRUE(connected);
-  if (!connected) return "";
-
-  std::string line = command + "\n";
-#ifdef _WIN32
-  int written = send(fd, line.data(), static_cast<int>(line.size()), 0);
-  EXPECT_EQ(written, static_cast<int>(line.size()));
-  // Half-close: signal no more data so the persistent server closes its end
-  shutdown(fd, SD_SEND);
-#else
-  ssize_t written = ::write(fd, line.data(), line.size());
-  EXPECT_EQ(written, static_cast<ssize_t>(line.size()));
-  // Half-close: signal no more data so the persistent server closes its end
-  shutdown(fd, SHUT_WR);
-#endif
-
-  std::string response;
-  char buffer[256];
-#ifdef _WIN32
-  int n = 0;
-  while ((n = recv(fd, buffer, sizeof(buffer), 0)) > 0) {
-    response.append(buffer, buffer + n);
-  }
-  closesocket(fd);
-#else
-  ssize_t n = 0;
-  while ((n = ::read(fd, buffer, sizeof(buffer))) > 0) {
-    response.append(buffer, buffer + n);
-  }
-  ::close(fd);
-#endif
-  return response;
+  return ipc_send_command(*g_test_server, command);
 }
 
 class IpcServerTest : public testing::Test {
  protected:
   static void SetUpTestSuite() {
-#ifdef _WIN32
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
+    net::startup();
     CPC.snd_enabled = 0;
     g_test_server = &server;
     server.start();
@@ -201,9 +122,7 @@ class IpcServerTest : public testing::Test {
   static void TearDownTestSuite() {
     server.stop();
     g_test_server = nullptr;
-#ifdef _WIN32
-    WSACleanup();
-#endif
+    net::cleanup();
   }
 
   void SetUp() override {
@@ -621,63 +540,6 @@ TEST_F(IpcServerTest, AsmCommandsWorkWithoutDevTools) {
 // another from being served, a reply of any size arrives whole, the port probe
 // moves past a port somebody else holds, and stop() does not wait for an idle
 // client.
-
-// A client of the server's own port, with deadlines on every wait.
-class IpcTestClient {
- public:
-  explicit IpcTestClient(int port) : s_(net::connect_loopback(port, 2000)) {}
-  ~IpcTestClient() { net::close_socket(s_); }
-  IpcTestClient(const IpcTestClient&) = delete;
-  IpcTestClient& operator=(const IpcTestClient&) = delete;
-
-  bool connected() const { return s_ != net::kInvalidSocket; }
-
-  bool send(const std::string& text) {
-    auto const* p = reinterpret_cast<const std::uint8_t*>(text.data());
-    std::size_t left = text.size();
-    auto const deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (left > 0 && std::chrono::steady_clock::now() < deadline) {
-      net::IoResult const r = net::send_some(s_, p, left);
-      if (r.status == net::IoStatus::kOk) {
-        p += r.bytes;
-        left -= r.bytes;
-      } else if (r.status == net::IoStatus::kWouldBlock) {
-        net::wait_writable(s_, 50);
-      } else {
-        return false;
-      }
-    }
-    return left == 0;
-  }
-
-  void finish_sending() { net::shutdown_send(s_); }
-
-  // Reads until `lines` newlines have arrived, the peer closes, or the
-  // deadline passes. `closed` says whether the peer closed.
-  std::string read_lines(int lines, int timeout_ms, bool* closed = nullptr) {
-    std::string out;
-    if (closed) *closed = false;
-    auto const deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeout_ms);
-    while (std::count(out.begin(), out.end(), '\n') < lines &&
-           std::chrono::steady_clock::now() < deadline) {
-      if (!net::wait_readable(s_, 50)) continue;
-      std::uint8_t buf[4096];
-      net::IoResult const r = net::recv_some(s_, buf, sizeof(buf));
-      if (r.status == net::IoStatus::kOk) {
-        out.append(reinterpret_cast<const char*>(buf), r.bytes);
-      } else if (r.status != net::IoStatus::kWouldBlock) {
-        if (closed) *closed = true;
-        break;
-      }
-    }
-    return out;
-  }
-
- private:
-  net::Socket s_;
-};
 
 // Send the request on the real socket while video setup is still in flight.
 // The ping confirms the server is serving this connection.
