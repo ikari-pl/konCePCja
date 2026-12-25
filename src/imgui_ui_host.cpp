@@ -1,21 +1,11 @@
 // ImGuiUiHost — concrete IUiHost wired to Dear ImGui and SDL3.
 //
-// Each method delegates to the existing free function or backend call
-// that the rest of the codebase used directly before P1.5.1.  Two
-// things to be careful of:
+// ImGui::GetIO() needs an active ImGui context, which gpu_attach() or
+// renderer_attach() creates. Before that, every method here that touches ImGui
+// returns a safe default, as NullUiHost does.
 //
-//   1. ImGui::GetIO() requires an active ImGui context (created in
-//      imgui_init_ui() during video plugin init).  Before that point
-//      ImGui::GetCurrentContext() is null and any GetIO call segfaults.
-//      Every method here guards with GetCurrentContext() and returns a
-//      safe default if the context isn't up yet — matches NullUiHost
-//      semantics so pre-init code paths don't crash.
-//
-//   2. This file is part of the MODERN_UI build only.  In the future
-//      headless build (P1.5.2) it won't be compiled, and the NullUiHost
-//      stays installed as the default.
-//
-// Phase: P1.5.1 sub-PR 2 (beads-1az).
+// Not compiled in the UI-free build (KONCPC_MODERN_UI=0), where NullUiHost is
+// the only host.
 
 #include "imgui_ui_host.h"
 
@@ -415,7 +405,7 @@ void ImGuiUiHost::renderer_detach() {
 // calls this explicitly; see the comment on the declaration in
 // imgui_ui_host.h for why this cannot be a file-scope static ctor.
 //
-// The headless build (P1.5.2) doesn't compile this TU, so the null host
+// The UI-free build does not compile this file, so the null host
 // stays installed there — the call site is guarded by KONCPC_MODERN_UI.
 namespace {
 ImGuiUiHost g_imgui_host_instance;

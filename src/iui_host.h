@@ -1,18 +1,10 @@
-// IUiHost — abstract contract for the emulator's UI module.
+// IUiHost: what the main loop, the IPC server and the video plugins may ask
+// of the UI, so that none of them calls ImGui itself.
 //
-// Background: kon_cpc_ja.cpp (the main loop) and the IPC servers should not
-// reference ImGui or SDL_GPU directly.  Today they do — they call
-// ImGui_ImplSDL3_ProcessEvent on every SDL event, read ImGui::GetIO() to
-// check wants-capture-keyboard, and write telemetry into a global
-// imgui_state struct.
-//
-// This header introduces a virtual interface that captures the *minimal*
-// surface those callers need.  Two concrete implementations will follow:
-//
-//   - ImGuiUiHost  — the existing modern UI, ImGui + SDL_GPU.
-//   - NullUiHost   — headless: events ignored, no capture, no rendering.
-//                    Used by the koncpc-core build (P1.5.2) which has
-//                    no ImGui linked in at all.
+//   - ImGuiUiHost  — the Dear ImGui interface (imgui_ui_host.h).
+//   - NullUiHost   — events ignored, nothing captured, nothing drawn. The
+//                    default until the other is installed, and the only one
+//                    in the UI-free build (KONCPC_MODERN_UI=0).
 //
 // What this header does NOT cover:
 //
@@ -27,10 +19,6 @@
 //     fullscreen_request, ...).  Those link in every build; the telemetry
 //     the main loop writes (frame timing, audio queue, drive LEDs, tape
 //     scopes) lives in host_state.h (beads-cv2.5).
-//
-// Phase: P1.5.1 (beads-1az).  First sub-PR is interface-only — no callers
-// rewired yet, no headless build target wired up.  Subsequent sub-PRs in
-// this phase move callsites onto IUiHost incrementally, smallest first.
 
 #pragma once
 
@@ -77,7 +65,6 @@ class IUiHost {
 
   // True when any UI element with a focused text/input field is active
   // (modal text input, command palette, address bar in devtools, etc.).
-  // Today this is the existing free function `imgui_any_keyboard_ui_active()`.
   virtual bool any_keyboard_ui_active() const = 0;
 
   // True for a key press that is a debugger command (F5, F7, Shift+F7,
@@ -195,9 +182,7 @@ class IUiHost {
   virtual void renderer_detach() {}
 };
 
-// Returns a process-wide singleton chosen at build time:
-//   - MODERN_UI build → returns the ImGui-backed host.
-//   - Headless build (P1.5.2)   → returns the null host.
+// The installed host, or the null host where none is.
 // The pointer is non-owning; the host lives for the duration of the
 // process.  Safe to call before any UI init — null host responds with
 // safe defaults until the modern host is installed.

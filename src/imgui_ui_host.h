@@ -1,14 +1,9 @@
 // ImGuiUiHost — concrete IUiHost implementation backed by Dear ImGui
 // and the SDL3 platform backend.  Compiled only in MODERN_UI builds.
 //
-// The host is a thin wrapper around existing free functions in
-// imgui_ui.cpp + the imgui_impl_sdl3 backend.  It exists to:
-//   1. Give kon_cpc_ja.cpp's event pump an interface to call so that
-//      the main loop stops referencing ImGui directly.
-//   2. Provide a single installation point (see imgui_ui_host.cpp)
-//      that replaces NullUiHost at startup.
-//
-// Phase: P1.5.1 sub-PR 2 (beads-1az).
+// A thin wrapper around the functions of imgui_ui.cpp and the ImGui back
+// ends, so the main loop never calls ImGui itself. install_imgui_ui_host()
+// puts it in place of NullUiHost at startup.
 
 #pragma once
 

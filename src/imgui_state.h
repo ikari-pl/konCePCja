@@ -7,16 +7,9 @@
 // it (show_devtools, …) that the host loop acts on.  Telemetry the core
 // produces lives in host_state.h instead (beads-cv2.5).
 //
-// Today the struct lived in `imgui_ui.h` next to function declarations
-// that pull ImGui types into every translation unit that includes the
-// header.  For the headless build target (P1.5.2) the core TUs need
-// the *struct* but must not see UI function declarations, otherwise
-// linker tries to resolve them in builds where imgui_ui.cpp is excluded.
-//
-// This header is the headless-safe extraction: just the POD-ish state +
-// the extern.  No ImGui includes.  `imgui_ui.h` now `#include`s this
-// header for backward compatibility, so modern-UI translation units keep
-// compiling unchanged.
+// The UI-free build (KONCPC_MODERN_UI=0) has this struct but no
+// imgui_ui.cpp, so this header holds the state alone: no ImGui include and
+// no UI function. `imgui_ui.h` includes it.
 //
 // Definition of the singleton `imgui_state` lives in `imgui_state.cpp`,
 // which is unconditionally compiled into `koncepcja_lib` (both MODERN_UI

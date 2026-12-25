@@ -230,12 +230,10 @@ void imgui_run_dialog_results() {
   for (auto const& result : results) result();
 }
 
-// Save a live drive medium to `path` as `fmt`. Under engine=1 the bytes come
-// from the sub-cycle FDC's live medium (so engine=1 WRITE DATA / FORMAT are
-// never dropped — the driveA/driveB structs they bypass are NOT the source);
-// only a legacy engine=0 run (no bridge) falls back to the driveA/driveB struct
-// via dsk_save, and flux formats never reach that branch (they are engine=1
-// only, gated out of the menu when the bridge is inactive).
+// Save a live drive medium to `path` as `fmt`. The bytes come from the FDC's
+// own medium: driveA/driveB are the host's view of it and miss what the CPC has
+// written since the disc went in. They are the source only while no machine is
+// built, and then only for a .dsk.
 namespace {
 void save_disk_to(int unit, SaveFormat fmt, const std::string& path,
                   const std::string& fname) {
@@ -258,9 +256,7 @@ void save_disk_to(int unit, SaveFormat fmt, const std::string& path,
 }  // namespace
 
 // Create a blank disc at `path` (Sector or Flux per the New-disk modal) and
-// load it into drive A through the normal file_load path, so both the legacy
-// struct and the sub-cycle bridge receive it (file_load transcodes .scp/.hfe to
-// writable flux for engine=1).
+// load it into drive A as any other disc.
 namespace {
 void create_new_disk(const std::string& path, const std::string& fname) {
   const DiskBacking backing =
@@ -1274,7 +1270,7 @@ void dbg_run_to_address(word target) {
 
 void dbg_step_out() {
   if (!subcycle_bridge_active()) {
-    // No sub-cycle machine (the legacy interpreter is gone, so this is only
+    // No sub-cycle machine (this is only
     // reachable before the board is up): there is nothing to step out of.
     set_osd_message("Step Out needs a running machine", 3000);
     return;
@@ -2881,9 +2877,8 @@ void imgui_render_statusbar() {
           if (prev >= 0 && prev < tape_blocks) {
             CPC.tape_play_button = 0;
             g_host_tape.current_block = prev;
-            // engine=1: the sub-cycle deck is a separate device — request the
-            // same block seek by ordinal (applied on the Z80 thread at the
-            // frame boundary; the deck walks its own cdt to that block).
+            // The machine's deck follows between two frames: it is asked for
+            // the block by number.
             subcycle_bridge_request_tape_seek(static_cast<uint32_t>(prev));
           }
         }
@@ -2942,8 +2937,6 @@ void imgui_render_statusbar() {
           if (next < tape_blocks) {
             CPC.tape_play_button = 0;
             g_host_tape.current_block = next;
-            // engine=1: mirror the seek onto the sub-cycle deck by ordinal (see
-            // Prev).
             subcycle_bridge_request_tape_seek(static_cast<uint32_t>(next));
           }
         }
