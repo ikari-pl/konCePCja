@@ -3117,6 +3117,17 @@ void controller_apply_bit(int slot, unsigned bit, bool pressed) {
                    true);
 }
 
+// The controller's menu button opens the menu and closes it again, so a player
+// with a gamepad and no keyboard is never stuck in it.
+void controller_menu_button() {
+  if (imgui_state.show_menu) {
+    imgui_state.show_menu = false;
+    if (!imgui_state.show_options && !imgui_state.show_quit_confirm) cpc_run();
+  } else if (!ui_host().any_keyboard_ui_active()) {
+    koncpc_menu_action(KONCPC_GUI);
+  }
+}
+
 void controller_release_all() {
   for (int s = 0; s < MAX_NB_JOYSTICKS; ++s) {
     vjoy::VJoyKeys const held = controller_keys(s, controller_held[s]);
@@ -3316,6 +3327,9 @@ void koncpc_handle_controller_event(const SDL_Event& event) {
         case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
           controller_apply_bit(slot, vjoy::VJOY_RIGHT, pressed);
           break;
+        case SDL_GAMEPAD_BUTTON_START:
+          if (pressed) controller_menu_button();
+          break;
         default:
           break;
       }
@@ -3346,7 +3360,7 @@ void koncpc_handle_controller_event(const SDL_Event& event) {
       if (slot < 0 || joysticks[slot] == nullptr) break;  // gamepad-managed
       bool const pressed = (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN);
       if (pressed && event.jbutton.button == CPC.joystick_menu_button) {
-        koncpc_menu_action(KONCPC_GUI);
+        controller_menu_button();
       } else if (pressed &&
                  event.jbutton.button == CPC.joystick_vkeyboard_button) {
         koncpc_menu_action(KONCPC_VKBD);
@@ -4496,6 +4510,12 @@ void koncpc_menu_action(int action) {
     case KONCPC_JOY:
       set_joystick_emulation_mode(
           nextJoystickEmulation(CPC.joystick_emulation));
+      // A --connect frontend sends keys only, so the mouse would do nothing.
+      if (koncpc_connect_mode() &&
+          CPC.joystick_emulation == JoystickEmulation::Mouse) {
+        set_joystick_emulation_mode(
+            nextJoystickEmulation(CPC.joystick_emulation));
+      }
 #ifdef KONCPC_SDL
       SDL_SetWindowRelativeMouseMode(
           mainSDLWindow, CPC.joystick_emulation == JoystickEmulation::Mouse);
@@ -5099,6 +5119,12 @@ namespace {
 
 #ifdef KONCPC_SDL
 namespace {
+// Host mouse motion and buttons, to every CPC mouse that is plugged in.
+void feed_mouse_devices(float dx, float dy, uint32_t buttons) {
+  if (g_amx_mouse.enabled) amx_mouse_update(dx, dy, buttons);
+  if (g_symbiface.enabled) symbiface_mouse_update(dx, dy, buttons);
+}
+
 void handle_mouse_joystick_button(const SDL_MouseButtonEvent& event,
                                   std::atomic<byte> keyboard_matrix[],
                                   bool pressed) {
@@ -6666,88 +6692,17 @@ int koncpc_main(int argc, char** argv) {
           } else if (!event.key.repeat) {
             // Emulator commands: fire on initial KEY_DOWN (not repeat, not
             // KEY_UP). One physical press = one command, no debounce needed.
-            switch (scancode) {
-              case KONCPC_GUI:
-                showGui();
-                break;
-              case KONCPC_VKBD:
-                showVKeyboard();
-                break;
-              case KONCPC_VJOY:
-                showVJoystick();
-                break;
-              case KONCPC_DEVTOOLS:
-                toggle_debug_mode();
-                break;
-              case KONCPC_FULLSCRN:
-                koncpc_toggle_fullscreen();
-                break;
-              case KONCPC_SCRNSHOT:
-                koncpc_menu_action(KONCPC_SCRNSHOT);
-                break;
-              case KONCPC_SNAPSHOT:
-                koncpc_menu_action(KONCPC_SNAPSHOT);
-                break;
-              case KONCPC_LD_SNAP:
-                koncpc_menu_action(KONCPC_LD_SNAP);
-                break;
-              case KONCPC_TAPEPLAY:
-                koncpc_menu_action(KONCPC_TAPEPLAY);
-                break;
-              case KONCPC_MF2STOP:
-                koncpc_menu_action(KONCPC_MF2STOP);
-                break;
-              case KONCPC_RESET:
-                // The menu asks before a reset that would lose disk edits;
-                // F5 is how people actually reset, so it must ask too.
-                // Headless and IPC keep the unconditional path — there is no
-                // one to answer a modal.
-                if (g_headless || !driveAltered() ||
-                    !ui_host().request_reset_confirmation()) {
-                  koncpc_menu_action(KONCPC_RESET);
-                }
-                break;
-              case KONCPC_JOY:
-                koncpc_menu_action(KONCPC_JOY);
-                break;
-              case KONCPC_PHAZER:
-                koncpc_menu_action(KONCPC_PHAZER);
-                break;
-              case KONCPC_PASTE:
-                koncpc_menu_action(KONCPC_PASTE);
-                break;
-              case KONCPC_EXIT:
-                koncpc_menu_action(KONCPC_EXIT);
-                break;
-              case KONCPC_SPEED:
-                // Delegate to the canonical handler (atomic debounce + OSD),
-                // like the surrounding cases — key repeats are already filtered
-                // by the outer guard, so no duplicate logic is needed here.
-                koncpc_menu_action(KONCPC_SPEED);
-                break;
-              case KONCPC_FPS:
-                CPC.scr_fps = CPC.scr_fps ? 0 : 1;
-                set_osd_message(std::string("Performances info: ") +
-                                (CPC.scr_fps ? "on" : "off"));
-                break;
-              case KONCPC_DEBUG:
-                log_verbose = !log_verbose;
-                set_osd_message(std::string("Verbose log to console: ") +
-                                (log_verbose ? "on" : "off"));
-                break;
-              case KONCPC_DELAY:
-                // Autocmd pacing commands: delegate to the canonical handler
-                // (same as every other command above).  These were left as
-                // no-op stubs in the KEY_UP->KEY_DOWN refactor, which made
-                // `-a KONCPC_WAITBREAK` do nothing in non-headless mode, so a
-                // following `-a KONCPC_EXIT` fired before the program ran.
-                koncpc_menu_action(KONCPC_DELAY);
-                break;
-              case KONCPC_WAITBREAK:
-                koncpc_menu_action(KONCPC_WAITBREAK);
-                break;
-              default:
-                break;
+            if (scancode == KONCPC_FULLSCRN) {
+              // Between two ImGui frames, so no need to defer it.
+              koncpc_toggle_fullscreen();
+            } else if (scancode == KONCPC_RESET && !g_headless &&
+                       driveAltered() &&
+                       ui_host().request_reset_confirmation()) {
+              // The menu asks before a reset that would lose disk edits; F5
+              // is how people actually reset, so it asks too. Headless and
+              // IPC keep the unconditional path: there is no one to answer.
+            } else {
+              koncpc_menu_action(static_cast<int>(scancode));
             }
           }
         } break;
@@ -6787,14 +6742,8 @@ int koncpc_main(int argc, char** argv) {
               (event.motion.x - vid_plugin->x_offset) * vid_plugin->x_scale;
           CPC.phazer_y =
               (event.motion.y - vid_plugin->y_offset) * vid_plugin->y_scale;
-          if (g_amx_mouse.enabled) {
-            amx_mouse_update(event.motion.xrel, event.motion.yrel,
+          feed_mouse_devices(event.motion.xrel, event.motion.yrel,
                              SDL_GetMouseState(nullptr, nullptr));
-          }
-          if (g_symbiface.enabled) {
-            symbiface_mouse_update(event.motion.xrel, event.motion.yrel,
-                                   SDL_GetMouseState(nullptr, nullptr));
-          }
           if (CPC.joystick_emulation == JoystickEmulation::Mouse) {
             int const threshold = 2;
             if (event.motion.yrel > threshold) {
@@ -6832,9 +6781,7 @@ int koncpc_main(int argc, char** argv) {
             }
             CPC.phazer_pressed = true;
           }
-          if (g_amx_mouse.enabled) {
-            amx_mouse_update(0, 0, SDL_GetMouseState(nullptr, nullptr));
-          }
+          feed_mouse_devices(0, 0, SDL_GetMouseState(nullptr, nullptr));
           handle_mouse_joystick_button(event.button, keyboard_matrix, true);
         } break;
 
@@ -6847,9 +6794,7 @@ int koncpc_main(int argc, char** argv) {
             }
             CPC.phazer_pressed = false;
           }
-          if (g_amx_mouse.enabled) {
-            amx_mouse_update(0, 0, SDL_GetMouseState(nullptr, nullptr));
-          }
+          feed_mouse_devices(0, 0, SDL_GetMouseState(nullptr, nullptr));
           handle_mouse_joystick_button(event.button, keyboard_matrix, false);
         } break;
 
