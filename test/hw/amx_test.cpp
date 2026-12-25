@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <vector>
 
@@ -84,6 +85,28 @@ TEST(AmxMouse, OneMickeyPerDeselectReselectCycle) {
   amx_peek(&rig.dev, &r);
   EXPECT_EQ(r.mickeys_x, 0);
   EXPECT_EQ(r.mickeys_y, 0);
+}
+
+// Slow movement: one mickey per frame, fed while the program is already
+// scanning, must arrive as one pulse per mickey.
+TEST(AmxMouse, SlowMovementArrivesWhole) {
+  AmxRig rig;
+  make_rig(rig);
+  amx_set_plugged(&rig.dev, 1);
+  for (const int per_frame : {1, -1, 2, 3}) {
+    int reads = 0;
+    const int bit = per_frame > 0 ? 3 : 2;
+    select_row(rig, 9);
+    select_row(rig, 0);
+    for (int frame = 0; frame < 20; ++frame) {
+      amx_feed(&rig.dev, per_frame, 0, 0);
+      for (int scan = 0; scan < 6; ++scan) {
+        if ((select_row(rig, 9) & (1 << bit)) == 0) reads++;
+        select_row(rig, 0);
+      }
+    }
+    EXPECT_EQ(reads, 20 * std::abs(per_frame)) << per_frame << " per frame";
+  }
 }
 
 TEST(AmxMouse, ResetClearsMotionButKeepsThePlug) {
