@@ -22,7 +22,10 @@
 #include "hw/fdc.h"
 #include "hw/tape.h"
 #include "ipc_mru.h"
+#include "kcpc/kcpc_host.h"
+#include "kcpc/kcpc_proto.h"
 #include "koncepcja.h"
+#include "koncepcja_ipc_server.h"
 #include "mfm_encode.h"
 #include "slotshandler.h"
 #include "subcycle/machine.h"
@@ -316,7 +319,7 @@ TEST_F(DiscSaveTest, ADiscSavedElsewhereInItsDriveIsRenamedByTheMainThread) {
   ASSERT_EQ("", disk_create_new(a, "vendor"));  // another disc's file now
   load(1, a);
   EXPECT_EQ(a, CPC.driveA.file);
-  subcycle_bridge_apply_disc_renames();
+  ipc_drain_input();  // what the main loop does once per frame
   EXPECT_EQ(fs::path(path("a-2.dsk")), fs::path(CPC.driveA.file));
   EXPECT_EQ(fs::path(path("a-2.dsk")),
             fs::path(media_state(MediaSlot::DriveA).path));
@@ -526,6 +529,25 @@ TEST_F(DiscSaveTest, ADiscNoFileTakesIsKeptAndSavedLater) {
   plug_the_discs_back();
   subcycle_bridge_write_back_discs();  // the exit
   EXPECT_EQ(77, in_file(path("a.dsk"), 39));
+}
+
+TEST_F(DiscSaveTest, AKcpcEjectSaysThatNoFileTookTheDisc) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  load(0, new_disc("a.dsk"));
+  write(0, 39, 77);
+  unplug_every_folder();
+  kcpc::MediaEjected ejected;
+  std::string message;
+  EXPECT_EQ(kcpc::Status::kOk,
+            kcpc_host_media_eject(
+                0, 0, static_cast<uint8_t>(kcpc::MediaSlot::kDriveA), ejected,
+                message))
+      << message;
+  EXPECT_EQ(kcpc::kMediaEjectUnsaved, ejected.flags);
+  EXPECT_EQ("", ejected.saved_as);
+  plug_the_discs_back();
+  subcycle_bridge_write_back_discs();  // or the next test finds the disc kept
 }
 
 TEST_F(DiscSaveTest, ADiscNoFileTakesIsTriedAgainWhileTheMachineRuns) {

@@ -47,6 +47,7 @@
 #include "serial_interface.h"
 #include "session_recording.h"
 #include "silicon_disc.h"
+#include "slotshandler.h"
 #include "startup_manifest.h"
 #include "stuck_z80_thread.h"
 #include "subcycle/machine.h"
@@ -2170,6 +2171,41 @@ TEST_F(IpcServerTest, DiskPutOfADirectoryIsAnError) {
             0u);
   EXPECT_EQ(send_command("disk info A DIR.BIN").rfind("ERR", 0), 0u)
       << "nothing may have been written";
+}
+
+TEST_F(IpcServerTest, DiskEjectSaysThatNoFileTookTheDisc) {
+  namespace fs = std::filesystem;
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  const fs::path dir =
+      fs::temp_directory_path() /
+      ("koncpc_ipc_eject_" + std::to_string(startup_manifest_self_pid()));
+  fs::create_directories(dir / "discs");
+  const fs::path disc = dir / "discs" / "a.dsk";
+  const fs::path blocker = dir / "blocker";  // a file where a folder would be
+  std::ofstream(blocker) << "x";
+  const t_slot saved_slot = CPC.driveA;
+  const std::string saved_dump = CPC.sdump_dir;
+  CPC.driveA = t_slot{};
+  CPC.driveA.drive = DRIVE::DSK_A;
+  CPC.sdump_dir = (blocker / "rescue").string();
+  subcycle_bridge_set_picogx_pref_dir_for_test((blocker / "pref").string());
+
+  EXPECT_OK(send_command("disk new " + disc.string() + " data sector"));
+  EXPECT_EQ(0, disc_insert(CPC.driveA, disc.string()));
+  subcycle_bridge_apply_pending_media();
+  EXPECT_OK(send_command("disk put A " + blocker.string() + " X.BIN"));
+  fs::rename(dir / "discs", dir / "gone");
+  EXPECT_EQ("OK unsaved=1\n", send_command("disk eject A"));
+
+  // Its own file takes the disc now, so nothing is left for the next test.
+  fs::rename(dir / "gone", dir / "discs");
+  subcycle_bridge_write_back_discs();
+  subcycle_bridge_set_picogx_pref_dir_for_test({});
+  CPC.sdump_dir = saved_dump;
+  CPC.driveA = saved_slot;
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 TEST_F(IpcServerTest, DiskStatusSaveEjectAndCaps) {
