@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -210,14 +211,6 @@ TEST_F(M4BoardNet, ThisComputerIsOutOfReachByDefault) {
   int const s = connect_to(server.port);
   EXPECT_EQ(g_m4board.response[3], 0xFF);
   EXPECT_EQ(record(s).status(), 0xFF);
-
-  std::vector<uint8_t> args = {0x00, 0x04};
-  auto const url = text("localhost:" + std::to_string(server.port) + "/f.bin");
-  args.insert(args.end(), url.begin(), url.end());
-  command(kHttpGetMem, args);
-  ASSERT_TRUE(m4board_busy());
-  ASSERT_TRUE(eventually([] { return m4board_poll(); }));
-  EXPECT_EQ(g_m4board.response[0], 0xFF);
   EXPECT_FALSE(net::wait_readable(server.socket, 0)) << "nobody connected";
 }
 
@@ -279,6 +272,19 @@ TEST_F(M4BoardNet, LookupAnswersInRecordZero) {
 }
 
 #ifdef HAS_LIBCURL
+
+TEST_F(M4BoardNet, DownloadsFromThisComputerAreRefusedByDefault) {
+  g_m4board.allow_loopback = false;
+  Listener const server;
+  std::vector<uint8_t> args = {0x00, 0x04};
+  auto const url = text("localhost:" + std::to_string(server.port) + "/f.bin");
+  args.insert(args.end(), url.begin(), url.end());
+  command(kHttpGetMem, args);
+  ASSERT_TRUE(m4board_busy());
+  ASSERT_TRUE(eventually([] { return m4board_poll(); }));
+  EXPECT_EQ(g_m4board.response[0], 0xFF);
+  EXPECT_FALSE(net::wait_readable(server.socket, 0)) << "nobody connected";
+}
 
 TEST_F(M4BoardNet, HttpGetSavesTheFile) {
   std::ofstream(dir_ / "OLD.BIN") << "previous";
