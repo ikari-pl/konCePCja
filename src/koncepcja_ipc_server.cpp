@@ -6698,8 +6698,6 @@ std::string handle_command(const std::string& line) {
           params.mode = mode;
 
           uint32_t palette[16];
-          gfx_get_palette_rgba(palette, 16);
-
           // Read under a pause lease: a concurrent rebuild frees the machine
           // and the gate above is check-then-use without it (beads-nzhe r4).
           std::vector<uint8_t> bytes;
@@ -6711,6 +6709,7 @@ std::string handle_command(const std::string& line) {
               return err_with_context(409, "machine-not-ready");
             }
             bytes = read_banked_ram(addr, w * h);
+            gfx_get_palette_rgba(palette, 16);
             lease.restore_run_state();
           }
           std::vector<uint32_t> pixels;
@@ -6816,7 +6815,15 @@ std::string handle_command(const std::string& line) {
         // blue channels in the text. Unpack the bytes and print them in true
         // R,G,B,A order so the hex matches what the screen actually renders.
         uint32_t palette[16];
-        gfx_get_palette_rgba(palette, 16);
+        if (cpc_machine_ready()) {
+          // A Plus's colours are read from its ASIC: hold the machine.
+          CpcPauseLease lease;
+          if (!lease.idle()) return z80_not_idle(lease);
+          gfx_get_palette_rgba(palette, 16);
+          lease.restore_run_state();
+        } else {
+          gfx_get_palette_rgba(palette, 16);
+        }
         std::ostringstream resp;
         resp << "OK\n";
         for (int i = 0; i < 16; i++) {

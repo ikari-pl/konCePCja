@@ -1177,7 +1177,7 @@ it ignored: what `mem read --view=ram` shows and `mem write` changes. Width is
 | `gfx view <addr> <w_bytes> <h> <mode> [path]` | Decode pixels under a pause lease. If path given, export as BMP (path traversal-checked, `ERR 403`). Returns dimensions. |
 | `gfx decode <byte_hex> <mode>` | Decode a single byte to palette indices |
 | `gfx paint <addr> <w> <h> <mode> <x> <y> <color>` | Set pixel colour at (x,y) in the decoded region |
-| `gfx palette` | Show current 16-colour palette as RGBA hex (on a Plus, the ASIC's pens) |
+| `gfx palette` | Show current 16-colour palette as RGBA hex (on a Plus, the ASIC's pens), read under a pause lease |
 
 Mode 0 = 2 pixels/byte (16 colours), Mode 1 = 4 pixels/byte (4 colours), Mode 2 = 8 pixels/byte (2 colours).
 

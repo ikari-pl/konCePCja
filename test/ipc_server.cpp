@@ -1753,6 +1753,13 @@ TEST_F(IpcServerTest, GfxShowsAndPaintsTheRamTheCpuHasBankedIn) {
             send_command("gfx paint 0x4000 2 1 0 4 0 15"));
   EXPECT_EQ("ERR 400 width must be 1-256 bytes\n",
             send_command("gfx paint 0x4000 100000 1 0 0 0 15"));
+
+  // The palette is the machine's too: not read beside a running frame.
+  EXPECT_EQ(0u, send_command("gfx palette").rfind("OK", 0));
+  cpc_resume();
+  StuckZ80Thread const stuck(50);
+  EXPECT_EQ(0u, send_command("gfx palette").rfind("ERR 409 z80-not-idle", 0));
+  EXPECT_FALSE(CPC.paused) << "the machine was left paused";
 }
 
 // A staged RAM size waits for a rebuild; until then replies show the RAM the
