@@ -301,8 +301,8 @@ class Machine {
   // latched command in microseconds, and the ROM's poll loops time out on an
   // answer that takes a whole frame. When installed, run_frame fires the
   // service at the cycle the mailbox raises "command waiting". Null by
-  // default → hw tests
-  // and M4-less sessions pay one predictable branch per cycle, nothing more.
+  // default: hw tests and M4-less sessions pay one predictable branch per
+  // cycle, nothing more.
   using M4Service = void (*)(void* ctx);
   void set_m4_service(M4Service fn, void* ctx) {
     m4_service_ = fn;

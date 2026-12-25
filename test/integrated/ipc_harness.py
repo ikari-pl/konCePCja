@@ -932,9 +932,10 @@ def test_bp_clear_resume():
     """beads-4gf9: clearing a hit breakpoint and resuming must truly resume.
 
     The host's breakpoint lists mirror into the probe.  The mirror must
-    refresh BEFORE the resumed frame runs — otherwise a just-cleared breakpoint re-fires off the stale probe
-    within milliseconds and re-pauses forever (the resume livelock).  PASS =
-    PC visibly advances after bp clear + run.
+    refresh BEFORE the resumed frame runs — otherwise a just-cleared
+    breakpoint re-fires off the stale probe within milliseconds and re-pauses
+    forever (the resume livelock).  PASS = PC visibly advances after bp clear
+    + run.
     """
     print("Running bp-clear-resume livelock test...")
 
@@ -2059,6 +2060,17 @@ def test_snapshot_round_trip():
             return False
 
         emu.ipc.pause()
+
+        # A path that is no file is refused at once: opening a named pipe
+        # nobody reads would hold the machine still for good.
+        if hasattr(os, 'mkfifo'):
+            with tempfile.TemporaryDirectory() as tmp:
+                pipe = os.path.join(tmp, 'pipe.sna')
+                os.mkfifo(pipe)
+                ok, resp = emu.ipc.send_command(f'snapshot save {pipe}')
+                if ok or not resp.startswith('ERR 500 snapshot-save'):
+                    print(f"FAIL: snapshot save to a named pipe: {resp}")
+                    return False
 
         # Read original bytes at a known RAM address
         ok, orig_resp = emu.ipc.read_mem(0x4000, 4)

@@ -123,7 +123,8 @@ endif
 # scripts/build-macos-deps.sh. Homebrew's are built for the machine that
 # installed them (macOS 26+), and a bundle carrying them does not load on the
 # oldest macOS the app claims. With the prefix there they are linked from it,
-# ahead of Homebrew; zlib is macOS's. Without it a development build falls back to Homebrew; a release build stops.
+# ahead of Homebrew; zlib is macOS's. Without it a development build falls back
+# to Homebrew; a release build stops.
 # A prefix with only some of it (an interrupted copy, a hand edit) or built
 # for another target stops the build with what is wrong, rather than linking
 # half of it and Homebrew for the rest.

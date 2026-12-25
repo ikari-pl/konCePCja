@@ -18,8 +18,8 @@ Everything else derives from it — do not hand-edit a version anywhere else:
 
 `test/version_source_test.cpp` fails the build if the version compiled into the
 binary disagrees with the manifest, or if `vcpkg.json` names a version of its
-own. This is not ceremony: a top-level `VERSION` file used to hold this role, release-please never updated
-it, and it silently sat at `5.10.0` while shipped releases were at `6.1.0` — so
+own. This is not ceremony: a top-level `VERSION` file used to hold this role,
+release-please never updated it, and it silently sat at `5.10.0` while shipped releases were at `6.1.0` — so
 every v6 binary misreported its own version. If that test fails, fix the
 parser or the manifest; never "fix" it by editing a second file to match.
 

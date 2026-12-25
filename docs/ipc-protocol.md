@@ -1337,7 +1337,7 @@ Full-memory search with glob-style wildcards. Searches the entire 64K address sp
 | Command | Description |
 |---------|-------------|
 | `search hex <pattern> [--view=read\|ram]` | Search for hex bytes. `??` = any one byte, `*` = 0 to 256 bytes. Max 256 results. |
-| `search text <pattern> [--view=read\|ram]` | Search for ASCII text. Case-sensitive. |
+| `search text <pattern> [--view=read\|ram]` | Search for ASCII text, in either case. |
 | `search asm <pattern>` | Search for Z80 mnemonics with `?` (single char) and `*` (any sequence) glob wildcards. Always CPU view. |
 
 Note: `search` scans 0x0000-0xFFFF. For range-limited search, use `mem find`.

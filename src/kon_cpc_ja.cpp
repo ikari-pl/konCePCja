@@ -463,7 +463,7 @@ double colours_green_classic[32] = {
 }  // namespace
 
 // added by a proposal from libretro project,
-// see https://github.com/ikari/konCePCja/issues/135
+// see https://github.com/ikari-pl/konCePCja/issues/135
 
 namespace {
 double colours_green_libretro[32] = {
@@ -1312,7 +1312,7 @@ int emulator_init() {
     if (rom_file == "DEFAULT") {
       // On 464, there's no AMSDOS by default.
       // We still allow users to override this if they want.
-      // More details: https://github.com/ikari/konCePCja/issues/227
+      // More details: https://github.com/ikari-pl/konCePCja/issues/227
       if (CPC.model == 0) continue;
       rom_file = "amsdos.rom";
     }

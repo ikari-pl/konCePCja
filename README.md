@@ -297,8 +297,9 @@ Download the zip for your computer, unpack it anywhere and double-click
 | `koncepcja-windows-ARM64.zip` | ARM PCs (Snapdragon and similar) |
 | `koncepcja-windows-Win32.zip` | 32-bit Windows |
 
-You need Windows 10 or later: nothing older is tested. Files and folders whose names have letters outside plain English (`Żółw.dsk`,
-`C:\Users\José`) need Windows 10 version 1903 or newer.
+You need Windows 10 or later: nothing older is tested. Files and folders whose
+names have letters outside plain English (`Żółw.dsk`, `C:\Users\José`) need
+Windows 10 version 1903 or newer.
 
 Your settings are kept in `%APPDATA%\konCePCja\koncepcja.cfg`, so unpacking a
 new version over the old one does not reset them. Settings an older version
