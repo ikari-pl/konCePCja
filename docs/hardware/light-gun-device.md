@@ -83,7 +83,8 @@ trigger. While it is released, D7 of writes to **&FBFE** reaches LPEN, so a
 program writes a 0 and then a 1 there and looks at R16/R17: a new address
 means released, no change means pressed. The Device strobes on a rising D7 for
 type 1 with the trigger up; the Trojan (its trigger is joystick Fire) ignores
-the port. Source: CPCWiki's Amstrad Magnum Phaser page, not measured. Whether
+the port. Source: CPCWiki's Amstrad Magnum Phaser page; **not verified on
+hardware or with a game written for the Phaser**. Whether
 the Magnum's sensor also reaches LPEN with the trigger up is not known; here
 it does not.
 
