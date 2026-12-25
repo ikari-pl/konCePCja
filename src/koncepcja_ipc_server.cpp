@@ -258,6 +258,10 @@ std::string ok_with_context(const std::string& body = "") {
 }
 }  // namespace
 
+namespace {
+bool ipc_server_stopping();  // defined with the server instance below
+}  // namespace
+
 // Upper bound on waiting for the Z80 thread to go idle before a step command
 // touches machine state. Generous (a frame is 20ms); the point is that a stuck
 // Z80 thread cannot hang the single-connection IPC server indefinitely.
@@ -352,6 +356,46 @@ void release_step_done(CpcPauseLease& lease) {
   stepped.reason = CpcStopReason::StepDone;
   stepped.step = true;
   lease.release_stopped(stepped);
+}
+
+// A dump of the ASIC view, which the frame runner rewrites every frame: made
+// while the machine is held, from the Device's state.
+std::string asic_reply(const std::function<std::string()>& dump) {
+  CpcPauseLease lease;
+  if (!lease.idle()) return z80_not_idle(lease);
+  subcycle_bridge_refresh_asic_view();
+  std::string const text = dump();
+  lease.restore_run_state();
+  return "OK\n" + text + "\n";
+}
+
+// `step in N` and `step N` run on this thread, so like the step-trace below
+// they are bounded by the clock and give up when the server is stopping. One
+// `step over` may itself run for 5 s, so a run of them has longer.
+constexpr auto kStepBudget = std::chrono::seconds(5);
+constexpr auto kStepOverBudget = std::chrono::seconds(30);
+constexpr int kStepClockStride = 256;
+
+std::string steps_timed_out(int ran, int count) {
+  return err_with_context(408, "timeout steps=" + std::to_string(ran) + " of " +
+                                   std::to_string(count));
+}
+
+std::string step_instructions(CpcPauseLease& lease, int count) {
+  if (count < 1) return "ERR 400 bad-count\n";
+  auto const give_up = std::chrono::steady_clock::now() + kStepBudget;
+  for (int i = 0; i < count; i++) {
+    if (i > 0 && i % kStepClockStride == 0) {
+      if (ipc_server_stopping()) return "ERR 503 shutting-down\n";
+      if (std::chrono::steady_clock::now() > give_up) {
+        release_step_done(lease);
+        return steps_timed_out(i, count);
+      }
+    }
+    z80_step_instruction();
+  }
+  release_step_done(lease);
+  return ok_with_context();
 }
 }  // namespace
 
@@ -497,10 +541,32 @@ std::atomic<std::thread::id> g_ipc_drain_thread{};
 // refuse_event_command().
 thread_local bool t_in_event_command = false;
 
+constexpr const char* kNotFromEvent = "ERR 409 not-from-event\n";
+
+// Whether a command waits for the machine to run frames, for the main loop to
+// draw one or to drain a request, or steps the machine itself. The frame
+// runner holds all of that up while it runs an event command, so such a
+// command would stop the machine for its whole timeout, or for good.
+bool waits_for_the_machine(const std::vector<std::string>& parts) {
+  if (parts.empty()) return false;
+  const std::string& cmd = parts[0];
+  std::string const sub = parts.size() >= 2 ? parts[1] : "";
+  if (cmd == "step" || cmd == "wait" || cmd == "repaint") return true;
+  if (cmd == "input") return sub == "key" || sub == "chord";
+  if (cmd == "frames") return sub == "dump";
+  if (cmd == "screenshot") return sub == "window";
+  if (cmd == "config") return sub == "save" || sub == "apply";
+  if (cmd == "profile") return sub == "load";
+  // `trace <n>` steps; `trace on` and the other words do not.
+  if (cmd == "trace")
+    return !sub.empty() && !std::isalpha(static_cast<unsigned char>(sub[0]));
+  return false;
+}
+
 // The refusal of a command that may not run as an `event` command. Nobody
 // reads an event command's reply, so it is logged here as well.
 std::string refuse_event_command(const std::string& line) {
-  std::string reply = "ERR 409 not-from-event\n";
+  std::string reply = kNotFromEvent;
   fprintf(stderr, "IPC event command '%s' refused: %s", line.c_str(),
           reply.c_str());
   return reply;
@@ -671,8 +737,6 @@ constexpr int kWaitVblMsPerBlank = 20;
 constexpr int kWaitDefaultTimeoutMs = 5000;
 // How often a frame-step wait looks at its stop conditions.
 constexpr int kFrameStepPollMs = 10;
-
-bool ipc_server_stopping();
 
 // Pause the machine and return once the stop has happened, not just been
 // asked for (cpc_wait_announced_stopped(), beads-wrkg).
@@ -2028,6 +2092,8 @@ void init_command_registry() {
                    "Fire IPC commands on triggers",
                    "Register commands to auto-execute on PC match (pc=ADDR), "
                    "memory write (mem=ADDR[:VAL]), or VBL interval (vbl=N).\n"
+                   "A command that waits for frames (step, wait, input key, "
+                   "frames dump, config apply, ...) is refused.\n"
                    "  on:   Register persistent event.\n"
                    "  once: Register one-shot event (deleted after firing).\n"
                    "  off:  Remove event by ID.\n"
@@ -2248,6 +2314,9 @@ std::string handle_command(const std::string& line) {
     if (koncpc_connect_mode()) {
       if (auto reply = koncpc_connect_ipc(parts, line)) return *reply;
     }
+
+    if (t_in_event_command && waits_for_the_machine(parts))
+      return refuse_event_command(line);
 
     // Dispatch to registered handler if available
     auto cmd_it = g_ipc_commands.find(cmd);
@@ -2481,6 +2550,7 @@ std::string handle_command(const std::string& line) {
         if (std::chrono::steady_clock::now() > deadline) {
           return "ERR 408 timeout\n";
         }
+        if (ipc_server_stopping()) return "ERR 503 shutting-down\n";
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
 
@@ -3714,21 +3784,12 @@ std::string handle_command(const std::string& line) {
             std::isdigit(static_cast<unsigned char>(parts[1][0]))))) {
         int count = 1;
         if (parts.size() >= 2) {
-          if (parts[1] == "in") {
-            if (parts.size() >= 3) count = parse_int(parts[2]);
-          } else {
-            try {
-              count = parse_int(parts[1]);
-            } catch (const std::exception&) {
-              count = 1;
-            }
-          }
+          if (parts[1] != "in")
+            count = parse_int(parts[1]);
+          else if (parts.size() >= 3)
+            count = parse_int(parts[2]);
         }
-        for (int i = 0; i < count; i++) {
-          z80_step_instruction();
-        }
-        release_step_done(lease);
-        return ok_with_context();
+        return step_instructions(lease, count);
       }
       // "step frame [N]" — advance N complete frames, then pause
       if (parts.size() >= 2 && parts[1] == "frame") {
@@ -3744,16 +3805,22 @@ std::string handle_command(const std::string& line) {
         // lease is held, and the step then never ran.
         lease.release_running();
         g_ipc_instance->wait_frame_step_done(ticket);
+        if (ipc_server_stopping()) return "ERR 503 shutting-down\n";
         return ok_with_context();
       }
       // "step over [N]" — step over CALL/RST (or single-step if not a call)
       if (parts.size() >= 2 && parts[1] == "over") {
         int count = 1;
         if (parts.size() >= 3) count = parse_int(parts[2]);
+        if (count < 1) return "ERR 400 bad-count\n";
         auto consume_hit = [](uint16_t& pc, bool& watch) {
           return g_ipc_instance->consume_breakpoint_hit(pc, watch);
         };
+        auto const give_up = std::chrono::steady_clock::now() + kStepOverBudget;
         for (int i = 0; i < count; i++) {
+          if (ipc_server_stopping()) return "ERR 503 shutting-down\n";
+          if (i > 0 && std::chrono::steady_clock::now() > give_up)
+            return steps_timed_out(i, count);
           word const pc = z80.PC.w.l;
           auto const deadline =
               std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -3859,10 +3926,7 @@ std::string handle_command(const std::string& line) {
         }
       }
       // "step [N]" — single-step N instructions
-      int count = 1;
-      if (parts.size() >= 2) count = parse_int(parts[1]);
-      for (int i = 0; i < count; i++) z80_step_instruction();
-      return ok_with_context();
+      return step_instructions(lease, parse_int(parts[1]));
     }
 
     // Trace commands: trace on [size], trace off, trace dump <path>, trace
@@ -3971,7 +4035,8 @@ std::string handle_command(const std::string& line) {
         // (beads-pja3).
         cpc_run();
         g_ipc_instance->wait_frame_step_done(ticket);
-        return !g_ipc_instance->breakpoint_hit_pending();
+        return !g_ipc_instance->breakpoint_hit_pending() &&
+               !ipc_server_stopping();
       };
       if (g_ipc_instance && g_ipc_instance->frame_step_active.load()) {
         return err_with_context(409, "frame-step-busy");
@@ -4659,16 +4724,19 @@ std::string handle_command(const std::string& line) {
 
     // Event system: event on <trigger> <command>, event off <id>, event list
     if (cmd == "event" && parts.size() >= 2) {
-      if (parts[1] == "on" && parts.size() >= 4) {
+      if ((parts[1] == "on" || parts[1] == "once") && parts.size() >= 4) {
         // Parse trigger: pc=0xADDR, mem=0xADDR[:VAL], vbl=N
         const std::string& trigger_str = parts[2];
         // Command is everything after the trigger
         size_t cmd_start = line.find(parts[2]) + parts[2].size();
         while (cmd_start < line.size() && line[cmd_start] == ' ') cmd_start++;
         std::string const event_cmd = line.substr(cmd_start);
+        // Refused here, where the client reads the reply, and not only when
+        // the event fires.
+        if (waits_for_the_machine(split_ws(event_cmd))) return kNotFromEvent;
 
         IpcEvent ev{};
-        ev.one_shot = false;
+        ev.one_shot = parts[1] == "once";  // removed after its first fire
 
         if (trigger_str.rfind("pc=", 0) == 0) {
           ev.trigger = EventTrigger::PC;
@@ -4691,48 +4759,8 @@ std::string handle_command(const std::string& line) {
         } else if (trigger_str.rfind("vbl=", 0) == 0) {
           ev.trigger = EventTrigger::VBL;
           ev.vbl_interval = parse_int(trigger_str.substr(4));
-          ev.vbl_counter = ev.vbl_interval;
-        } else {
-          return "ERR 400 bad-trigger (pc=ADDR|mem=ADDR[:VAL]|vbl=N)\n";
-        }
-
-        ev.command = event_cmd;
-        int const id = g_ipc_instance->add_event(ev);
-        char buf[32];
-        snprintf(buf, sizeof(buf), "OK id=%d\n", id);
-        return {buf};
-      }
-      if (parts[1] == "once" && parts.size() >= 4) {
-        // Same as "event on" but one-shot (removed after first fire)
-        const std::string& trigger_str = parts[2];
-        size_t cmd_start = line.find(parts[2]) + parts[2].size();
-        while (cmd_start < line.size() && line[cmd_start] == ' ') cmd_start++;
-        std::string const event_cmd = line.substr(cmd_start);
-
-        IpcEvent ev{};
-        ev.one_shot = true;
-
-        if (trigger_str.rfind("pc=", 0) == 0) {
-          ev.trigger = EventTrigger::PC;
-          ev.address =
-              static_cast<uint16_t>(parse_number(trigger_str.substr(3)));
-        } else if (trigger_str.rfind("mem=", 0) == 0) {
-          ev.trigger = EventTrigger::MEM_WRITE;
-          std::string const addr_val = trigger_str.substr(4);
-          auto colon = addr_val.find(':');
-          if (colon != std::string::npos) {
-            ev.address =
-                static_cast<uint16_t>(parse_number(addr_val.substr(0, colon)));
-            ev.value =
-                static_cast<uint8_t>(parse_number(addr_val.substr(colon + 1)));
-            ev.match_value = true;
-          } else {
-            ev.address = static_cast<uint16_t>(parse_number(addr_val));
-            ev.match_value = false;
-          }
-        } else if (trigger_str.rfind("vbl=", 0) == 0) {
-          ev.trigger = EventTrigger::VBL;
-          ev.vbl_interval = parse_int(trigger_str.substr(4));
+          if (ev.vbl_interval < 1)
+            return "ERR 400 bad-trigger (vbl=N needs N of 1 or more)\n";
           ev.vbl_counter = ev.vbl_interval;
         } else {
           return "ERR 400 bad-trigger (pc=ADDR|mem=ADDR[:VAL]|vbl=N)\n";
@@ -5944,9 +5972,6 @@ std::string handle_command(const std::string& line) {
       }
       if (parts[1] == "load") {
         if (parts.size() < 3) return "ERR 400 missing profile name\n";
-        // See t_in_event_command: a model/ram change waits for the same
-        // main-thread drain as `config apply`.
-        if (t_in_event_command) return refuse_event_command(line);
         // ConfigProfileManager::load() is pure state application — it writes
         // CPC.model/ram_size/etc with no idle and no rebuild. At runtime
         // that races the Z80 thread and leaves banks/ASIC/ROMs on the old
@@ -6035,9 +6060,6 @@ std::string handle_command(const std::string& line) {
     // --- Config commands ---
     if (cmd == "config" && parts.size() >= 2) {
       if (parts[1] == "apply") {
-        // See t_in_event_command: the wait below would block the frame
-        // runner on a drain it is itself holding up.
-        if (t_in_event_command) return refuse_event_command(line);
         std::string const rebuild_err = ipc_request_rebuild_and_wait();
         if (!rebuild_err.empty()) return rebuild_err;
         return "OK\n";
@@ -6096,9 +6118,6 @@ std::string handle_command(const std::string& line) {
         return note.empty() ? "OK\n" : "OK (" + note + ")\n";
       }
       if (parts[1] == "save") {
-        // See t_in_event_command: waiting for the drain from the frame
-        // runner would freeze the machine for the whole timeout.
-        if (t_in_event_command) return refuse_event_command(line);
         // Persist the configuration via the autosave-on-exit write-back
         // (printer/scr_window/serial from the captured intent). The target is
         // the file this session loaded, read from the copy published for this
@@ -7419,6 +7438,11 @@ void KoncepcjaIpcServer::wait_frame_step_done(uint64_t ticket) {
     // lets it run on. Taking that for a stop abandoned the step after a few
     // frames and left the machine running (beads-3o1.1).
     if (cpc_stopped()) {
+      cancel_frame_step(ticket);
+      return;
+    }
+    // stop() joins this thread: a long step must not hold the exit up.
+    if (!running.load()) {
       cancel_frame_step(ticket);
       return;
     }
