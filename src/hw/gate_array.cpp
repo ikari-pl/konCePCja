@@ -20,11 +20,14 @@ struct ga_state {
   bool hsync_prev = false;  // HSYNC level last cycle (rising-edge detect)
   bool vsync_prev = false;  // VSYNC level last cycle
   bool irq_line = false;    // asserting the Z80 INT line?
+  // The HSYNC's characters so far, plus one, until its mode latch; 0 = none is
+  // due. In what was padding: older states load it as 0.
+  uint8_t sync_chars = 0;
   const Device* asic = nullptr;  // Plus: defer the 52-line int to the ASIC PRI
 
   // Register side (software-visible; consumed by the video/memory later).
   uint8_t pen = 0;         // selected pen (0..15) or 16 = border
-  uint8_t mode = 1;        // active screen mode (latched at HSYNC)
+  uint8_t mode = 1;        // active screen mode (latched in HSYNC)
   uint8_t req_mode = 1;    // requested mode
   uint8_t rom_config = 0;  // mode/ROM register value (ROM enable bits 2,3)
   uint8_t ram_config = 0;  // 6128 RAM banking (function 3)
@@ -70,6 +73,22 @@ void ga_write(ga_state* g, uint8_t data) {
   }
 }
 
+// One character of an HSYNC after its first. The requested mode is taken as the
+// Gate Array's own monitor sync ends: that begins two characters into HSYNC and
+// lasts four, or until HSYNC ends. So an HSYNC of one character changes nothing
+// (ACCC 9.3). The Plus takes it a character later.
+void ga_sync_char(ga_state* g, bool hsync) {
+  constexpr uint8_t kSyncEnd = 1 + 6;
+  ++g->sync_chars;
+  if (!hsync && g->sync_chars < kSyncEnd)
+    g->sync_chars = g->sync_chars < 1 + 2 ? 0 : kSyncEnd;
+  const bool plus = g->asic && asic_plugged(g->asic);
+  if (g->sync_chars == kSyncEnd + (plus ? 1 : 0)) {
+    g->mode = g->req_mode;
+    g->sync_chars = 0;
+  }
+}
+
 // Advance the 52-line raster-interrupt counter on an HSYNC edge, firing (unless
 // the ASIC's PRI owns the interrupt) at line 52 and at the VSYNC-resync save
 // margin. See gate-array-device.md §6.
@@ -112,8 +131,11 @@ void ga_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   g->hsync_prev = in->vid.hsync;
   g->vsync_prev = in->vid.vsync;
 
+  // The CRTC's outputs change where the phase is 2.
   if (hs_rise)
-    g->mode = g->req_mode;  // screen mode latches at the start of each line
+    g->sync_chars = 1;
+  else if (g->sync_chars != 0 && g->phase == 3)
+    ga_sync_char(g, in->vid.hsync);
   if (vs_rise) g->hs_count = 2;  // arm: resync 2 HSYNCs after VSYNC
 
   // In Plus mode with a programmable raster interrupt set, the GA's fixed
@@ -181,6 +203,7 @@ void ga_load(void* self, const void* buf) {
   hw_load::norm_bool(g->hsync_prev);
   hw_load::norm_bool(g->vsync_prev);
   hw_load::norm_bool(g->irq_line);
+  if (g->sync_chars > 7) g->sync_chars = 0;
 }
 
 }  // namespace
@@ -210,7 +233,13 @@ void ga_advance(const Device* dev, uint64_t skipped_cycles) {
 
 void ga_batch_hsync_rise(const Device* dev) {
   ga_state* g = static_cast<ga_state*>(dev->self);
-  g->mode = g->req_mode;  // screen mode latches at the start of each line
+  g->sync_chars = 1;
+}
+
+int ga_batch_sync_char(const Device* dev, int hsync) {
+  ga_state* g = static_cast<ga_state*>(dev->self);
+  if (g->sync_chars != 0) ga_sync_char(g, hsync != 0);
+  return g->sync_chars != 0;
 }
 
 void ga_batch_hsync_fall(const Device* dev) {
@@ -239,6 +268,10 @@ void ga_batch_set_sync(const Device* dev, int hsync, int vsync) {
   ga_state* g = static_cast<ga_state*>(dev->self);
   g->hsync_prev = hsync != 0;
   g->vsync_prev = vsync != 0;
+  // Resumed in the very cycle in which the CRTC's outputs change, the GA meets
+  // the last character once more: let it count that one again.
+  if (g->sync_chars != 0 && g->phase == 2 && --g->sync_chars == 0)
+    g->hsync_prev = false;
 }
 
 int ga_predict_irq_hsyncs(const Device* dev) {

@@ -75,6 +75,8 @@ void asic_set_plugged(const Device* dev, int on);
 /* Is the video half live (the ASIC is plugged: model 3)? Gates the Plus path.
  */
 int asic_vid_active(const Device* dev);
+/* Is the ASIC on the board (a Plus)? */
+int asic_plugged(const Device* dev);
 
 /* Is the register page unlocked? (Plus cartridge RMR2 low-ROM remap is live
  * only once the firmware knocks the ASIC open.) Read by the memory Device. */

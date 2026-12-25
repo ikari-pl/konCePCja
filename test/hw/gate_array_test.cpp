@@ -84,6 +84,14 @@ GateArrayRegs hsync_pulse(GaRig& rig) {
   ga_step(rig, StepIn{/*hsync=*/true});
   return ga_step(rig, StepIn{/*hsync=*/false});
 }
+// An HSYNC of whole characters, 14 as the firmware sets it, then low for two.
+GateArrayRegs hsync_line(GaRig& rig, int chars = 14) {
+  while (ga_step(rig, StepIn{}).phase != 2) {  // where the CRTC's outputs move
+  }
+  for (int i = 0; i < chars * 16; ++i) ga_step(rig, StepIn{/*hsync=*/true});
+  for (int i = 0; i < 31; ++i) ga_step(rig, StepIn{/*hsync=*/false});
+  return ga_step(rig, StepIn{/*hsync=*/false});
+}
 
 }  // namespace
 
@@ -206,8 +214,8 @@ TEST(GateArray, RegisterSide) {
   GateArrayRegs m = io(0x80 | 2);
   EXPECT_EQ(m.req_mode, 2);
   EXPECT_NE(m.mode, 2) << "mode not applied until HSYNC";
-  GateArrayRegs after_hs = hsync_pulse(rig);
-  EXPECT_EQ(after_hs.mode, 2) << "mode latched at the start of the line";
+  GateArrayRegs after_hs = hsync_line(rig);
+  EXPECT_EQ(after_hs.mode, 2) << "mode latched in the line's HSYNC";
   // ROM enable bits ride in the mode register; RAM banking is function 3.
   GateArrayRegs rom = io(0x80 | 0x0C);  // upper+lower ROM disabled (bits 2,3)
   EXPECT_EQ(rom.rom_config & 0x0C, 0x0C);
@@ -216,7 +224,7 @@ TEST(GateArray, RegisterSide) {
 }
 
 // The raster-split mechanism: the screen mode register is requested immediately
-// but the ACTIVE mode only latches at each HSYNC (the start of a scanline). A
+// but the ACTIVE mode only latches in each HSYNC (between two scanlines). A
 // handler that rewrites the mode mid-scanline therefore paints the CURRENT line
 // in the old mode and the NEXT line in the new one — exactly how a game builds
 // horizontal mode bands (e.g. the Burnin' Rubber title: MODE-0 logo/fence rows,
@@ -229,7 +237,7 @@ TEST(GateArray, ModeLatchesPerScanlineForRasterSplit) {
 
   // Band 1: select MODE 0 and latch it in with an HSYNC (top of a scanline).
   io(0x80 | 0);  // fn 2, mode 0
-  GateArrayRegs a = hsync_pulse(rig);
+  GateArrayRegs a = hsync_line(rig);
   EXPECT_EQ(a.mode, 0) << "MODE 0 latched at the scanline start";
 
   // Mid-scanline (no HSYNC yet) request MODE 1: it is only REQUESTED — the
@@ -244,13 +252,13 @@ TEST(GateArray, ModeLatchesPerScanlineForRasterSplit) {
 
   // Band 2: the next HSYNC latches MODE 1 — the split takes effect exactly one
   // scanline after the write, not before and not later.
-  GateArrayRegs c = hsync_pulse(rig);
+  GateArrayRegs c = hsync_line(rig);
   EXPECT_EQ(c.mode, 1) << "MODE 1 latches at the next scanline boundary";
 
   // And a mid-line switch back to MODE 0 again defers to the following HSYNC.
   GateArrayRegs d = io(0x80 | 0);
   EXPECT_EQ(d.mode, 1) << "still mode 1 until the boundary";
-  GateArrayRegs e = hsync_pulse(rig);
+  GateArrayRegs e = hsync_line(rig);
   EXPECT_EQ(e.mode, 0) << "back to MODE 0 on the next scanline";
 }
 
@@ -405,4 +413,33 @@ TEST(GateArray, ResetLeavesTheSameBlobWhateverTheStorageHeld) {
     d.save(d.self, blob[i].data());
   }
   EXPECT_EQ(blob[0], blob[1]);
+}
+
+// ACCC 9.3: the mode is taken as the monitor sync ends, six characters into
+// HSYNC, or where a shorter one ends; an HSYNC of one character has no monitor
+// sync, and changes nothing but the interrupt counter.
+TEST(GateArray, TheModeIsTakenAtTheEndOfTheMonitorSync) {
+  for (int chars = 1; chars <= 8; ++chars) {
+    GaRig rig;
+    make_rig(rig);
+    ga_step(rig, io_write(0x7F00, 0x80 | 2));
+    const GateArrayRegs r = hsync_line(rig, chars);
+    EXPECT_EQ(r.mode, chars == 1 ? 1 : 2) << chars;
+    EXPECT_EQ(r.sl_count, 1);
+  }
+  // A write five characters into HSYNC is in time; one seven in is not.
+  for (const int at : {5, 7}) {
+    GaRig rig;
+    make_rig(rig);
+    for (int i = 0; i < 14 * 16; ++i) {
+      if (i == at * 16) {
+        StepIn w = io_write(0x7F00, 0x80 | 2);
+        w.hsync = true;
+        ga_step(rig, w);
+      } else {
+        ga_step(rig, StepIn{/*hsync=*/true});
+      }
+    }
+    EXPECT_EQ(hsync_line(rig, 0).mode, at == 5 ? 2 : 1) << at;
+  }
 }

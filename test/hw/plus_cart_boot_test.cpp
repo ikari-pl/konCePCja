@@ -578,12 +578,12 @@ TEST(PlusCartBoot, FastTierMatchesWakeOnMidFrameModeSplits) {
       0x18, 0xEC,        // JR -20        (back to the mode-0 OUT)
   };
   // At a frame's end the batch tier stands between two instructions, the
-  // per-cycle tier may be inside one, which set_regs() gives up: it goes on 1
-  // µs after that µs. The side that would begin first gets NOPs before the
+  // per-cycle tier may be inside one, which set_regs() gives up: it goes on
+  // with the next µs. The side that would begin first gets NOPs before the
   // loop.
   const auto start = [](const Side* s) {
     const uint64_t t = s->m.regs().tstates;
-    return (t & 3) == 0 ? t : (t | 3) + 5;
+    return (t & 3) == 0 ? t : (t | 3) + 1;
   };
   const uint64_t begin = std::max(start(&fast), start(&wake));
   for (Side* s : {&fast, &wake}) {

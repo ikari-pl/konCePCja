@@ -1026,6 +1026,10 @@ void asic_set_plugged(const Device* dev, int on) {
 
 // --- Intra-chip video interface (read by the video / CRTC Devices) ---
 
+int asic_plugged(const Device* dev) {
+  return static_cast<const asic_state*>(dev->self)->plugged ? 1 : 0;
+}
+
 int asic_vid_active(const Device* dev) {
   return static_cast<const asic_state*>(dev->self)->plugged;
 }

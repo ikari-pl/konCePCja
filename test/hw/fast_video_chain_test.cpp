@@ -227,6 +227,7 @@ struct FastChain {
   Device* crtc;
   Device* ga;
   uint64_t chars_done = 0;
+  bool hsync_high = false;
 
   // Edges visible to the CPU at T-state time B: chars k <= (B-1)/4.
   static uint64_t chars_visible_at(uint64_t tstate) {
@@ -244,21 +245,33 @@ struct FastChain {
     const int total = crtc_advance_chars(crtc, n, edges.data(),
                                          static_cast<int>(edges.size()));
     ASSERT_LE(total, static_cast<int>(edges.size())) << "edge buffer overflow";
+    // The characters between two HSYNC rises bring the mode latch closer.
+    uint32_t at = 0;
+    bool hsync = hsync_high;
+    auto sync_chars_to = [&](uint32_t end) {
+      for (; at < end; ++at) ga_batch_sync_char(ga, hsync ? 1 : 0);
+    };
     for (int i = 0; i < total; ++i) {
+      sync_chars_to(edges[i].at);
       switch (edges[i].kind) {
         case CRTC_EDGE_VSYNC_RISE:
           ga_batch_vsync_rise(ga);
           break;
         case CRTC_EDGE_HSYNC_RISE:
           ga_batch_hsync_rise(ga);
+          hsync = true;
+          ++at;  // the rise counts its own character
           break;
         case CRTC_EDGE_HSYNC_FALL:
           ga_batch_hsync_fall(ga);
+          hsync = false;
           break;
         default:
           break;
       }
     }
+    sync_chars_to(n);
+    hsync_high = hsync;
     chars_done = target;
   }
 };

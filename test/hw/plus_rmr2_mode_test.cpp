@@ -79,11 +79,11 @@ void ga_fn2_write(Rig& rig, uint8_t data) {
   tick(rig, bus_resting());
 }
 
-// One HSYNC rising edge — latches req_mode into the visible mode.
+// One HSYNC of 14 characters — latches req_mode into the visible mode.
 void hsync_pulse(Rig& rig) {
   Bus in = bus_resting();
   in.vid.hsync = true;
-  tick(rig, in);
+  for (int i = 0; i < 14 * 16; ++i) tick(rig, in);
   tick(rig, bus_resting());
 }
 

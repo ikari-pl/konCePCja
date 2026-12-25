@@ -1135,7 +1135,11 @@ void Machine::fs_advance_chars(uint64_t target) {
     }
     if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
       ga_batch_hsync_rise(&gdev_);
+      fs_mode_due_ = true;
       if (view.levels & CRTC_LVL_RASTER) asic_raster_request(&adev_);
+    } else if (fs_mode_due_) {
+      fs_mode_due_ =
+          ga_batch_sync_char(&gdev_, view.levels & CRTC_LVL_HSYNC) != 0;
     }
     if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(&gdev_);
     view.mode = ga_current_mode(&gdev_);  // the latch as of THIS char —
@@ -1246,31 +1250,21 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   fs_irq_tmax_ = 0;  // a write can move the INT geometry (CRTC R0/R2/R7) or
                      // the line itself (GA RMR bit4 rearm) — re-poll next
   const uint64_t j = rel_t1 / 4;
-  // GA write-vs-edge ordering (beads-agha): the GA ticks every master and
-  // decodes the I/O strobes from T1's first master (z80.cpp MC::IO drives
-  // them at t==1), one master BEFORE char j's HSYNC rise reaches it (GA
-  // clk at phase 0 → CRTC advances at +1 → rise commits at +2). So a
-  // GA-selected write whose T1 sits at T-slot 0 updates req_mode / the
-  // rearm BEFORE that char's rise latches the mode or counts the line.
-  // Apply the GA half early for exactly that alignment — but only AFTER
-  // draining the render: cells < j must still see the pre-write inks (the
-  // first cut of this fix skipped that and repainted pending cells with
-  // post-write colours — the boot-lockstep regression). Slot ≥ 1 T1s
-  // commit after the rise and keep the late path; the CRTC keeps the
-  // after-char-j contract in all cases (it samples the bus only at its
-  // own clk, one char later).
-  // The Plus ASIC decodes the same writes in the same cycle, and its interrupt
-  // reset must come before that rise raises the raster interrupt.
-  const bool ga_early = (port & 0xC000) == 0x4000 && (rel_t1 & 3) == 0;
+  // A write whose T1 opens the microsecond meets char j's sync edges in the
+  // same master cycle. The Gate Array handles the edges first there: the mode
+  // latch and the line count do not see the write (HsyncWidth.*). The Plus ASIC
+  // decodes the write first: its interrupt reset comes before that rise raises
+  // the raster interrupt (PlusRasterInt.*).
   const auto asic_write = [&] {  // knock, classic palette, RMR2 page map
     asic_fast_io_write(&adev_, port, val,
                        static_cast<int>(((rel_t1 & 3) * 4) + kFastPhaseIo));
   };
-  if (ga_early) {
+  const bool asic_early =
+      fs_asic_on_ && (port & 0xC000) == 0x4000 && (rel_t1 & 3) == 0;
+  if (asic_early) {
     fs_advance_chars(j);  // the chars strictly before the write's own char
     fs_render_below(j);   // the pre-write world, exactly as the late path
-    ga_fast_io_write(&gdev_, port, val);
-    if (fs_asic_on_) asic_write();
+    asic_write();
   }
   fs_advance_chars(j + 1);  // through char j (GA edges + mode stamps ride)
   fs_render_below(j);       // cells < j see the pre-write world (no-op when
@@ -1310,9 +1304,9 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
       view.edges |= 1u << CRTC_EDGE_VSYNC_RISE;
     }
   }
-  if (!ga_early) ga_fast_io_write(&gdev_, port, val);
+  ga_fast_io_write(&gdev_, port, val);
   mem_fast_io_write(&mdev_, port, val);
-  if (fs_asic_on_ && !ga_early) asic_write();
+  if (fs_asic_on_ && !asic_early) asic_write();
   PpiAyLines lines{};
   if (ppi_fast_io_write(&pdev_, port, val, &lines) != 0) {
     // Relay the AY line change as one event (edge semantics shared with the
@@ -1511,6 +1505,7 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   video_peek(&vdev_, &vr);
   fs_frames_seen_ = vr.frames;
   fs_cut_ = false;
+  fs_mode_due_ = true;  // the per-cycle engine may have left one pending
   fs_bail_ = false;
   fs_asic_on_ = asic_vid_active(&adev_) != 0;
   {
