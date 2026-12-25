@@ -7907,6 +7907,10 @@ void KoncepcjaIpcServer::run() {
       if (r.status == net::IoStatus::kWouldBlock) continue;
       if (r.status != net::IoStatus::kOk) break;  // disconnected or error
       idle_deadline = std::chrono::steady_clock::now() + kClientIdleTimeout;
+      // What is already here holds no newline: only the new bytes are searched.
+      // Searching a long line from its start at every read costs its length
+      // squared.
+      size_t const searched = buffer.size();
       buffer.append(reinterpret_cast<const char*>(buf), r.bytes);
       if (discarding_line) {
         size_t const nl = buffer.find('\n');
@@ -7921,7 +7925,7 @@ void KoncepcjaIpcServer::run() {
       // cannot grow this without bound on the single-threaded server. The
       // line is measured, not the buffer: its newline may already be here.
       constexpr size_t kMaxLineBytes = 4 * 1024 * 1024;
-      size_t const first_nl = buffer.find('\n');
+      size_t const first_nl = buffer.find('\n', searched);
       if ((first_nl == std::string::npos ? buffer.size() : first_nl) >
           kMaxLineBytes) {
         if (http_guard::is_foreign_to_ipc(
@@ -7938,6 +7942,7 @@ void KoncepcjaIpcServer::run() {
         }
         buffer.erase(0, first_nl + 1);
       }
+      if (first_nl == std::string::npos) continue;  // no whole line yet
 
       // Extract and dispatch complete lines
       size_t pos;
