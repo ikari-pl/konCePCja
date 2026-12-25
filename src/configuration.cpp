@@ -2,24 +2,24 @@
 
 #include "configuration.h"
 
-#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include "disc_save.h"  // disc_replace_file
 #include "log.h"
 #include "utf8.h"  // IWYU pragma: keep (Windows)
 
 namespace config {
 namespace {
 
-// Delimiter sets of the historical parser, kept for format compatibility:
-// keys stop at whitespace or '='; values stop at tab, '=' or an inline
-// '#' comment.
+// Keys stop at whitespace or '='.
 constexpr std::string_view kKeyDelims = "\t =";
-constexpr std::string_view kValueDelims = "\t=#";
+constexpr std::string_view kBlanks = "\t ";
 
 std::string_view strip_spaces(std::string_view s) {
   size_t const first = s.find_first_not_of(' ');
@@ -59,29 +59,78 @@ const std::string* find_in(const ConfigMap& map, const std::string& section,
   return entry == sec->second.end() ? nullptr : &entry->second;
 }
 
+// The value a line assigns and where it stands: the one tokenizer of the
+// reader and the writer. A value in double quotes runs to the closing one
+// ("" is a quote in it). Any other runs to a tab, or to a comment: a '#'
+// with a blank before it. One without is part of the value, as is every '='.
+struct ValueToken {
+  size_t begin = 0;  // in the line
+  size_t end = 0;    // one past the value
+  std::string text;
+};
+ValueToken parse_value(std::string_view line, size_t key_end) {
+  ValueToken token;
+  size_t const start = line.find_first_not_of(kKeyDelims, key_end);
+  if (start == std::string_view::npos) {
+    token.begin = token.end = line.size();
+    return token;
+  }
+  token.begin = token.end = start;
+  if (line[start] == '"') {
+    for (size_t i = start + 1; i < line.size(); ++i) {
+      if (line[i] == '"') {
+        if (i + 1 < line.size() && line[i + 1] == '"') {
+          ++i;
+        } else if (i + 1 == line.size() ||
+                   kBlanks.find(line[i + 1]) != std::string_view::npos) {
+          token.end = i + 1;
+          return token;
+        }
+      }
+      token.text += line[i];
+    }
+    token.text.clear();  // never closed: an ordinary value
+  }
+  size_t end = start;
+  for (; end < line.size() && line[end] != '\t'; ++end) {
+    if (line[end] == '#' &&
+        kBlanks.find(line[end - 1]) != std::string_view::npos)
+      break;
+  }
+  std::string_view const value = strip_spaces(line.substr(start, end - start));
+  token.end = start + value.size();
+  token.text = std::string(value);
+  return token;
+}
+
+// `value` as it is written: in quotes when parse_value() would otherwise not
+// give it back.
+std::string value_text(const std::string& value) {
+  bool const plain =
+      value.empty() ||
+      (value.front() != '"' && parse_value("=" + value, 0).text == value);
+  if (plain) return value;
+  std::string quoted = "\"";
+  for (char const c : value) quoted.append(c == '"' ? 2 : 1, c);
+  return quoted + '"';
+}
+
 // Rewrite `line`'s value, keeping its key spelling, its spacing around the
 // separator and any inline '#' comment.
 std::string rewrite_value(const std::string& line, const std::string& value) {
   size_t const key_end = line.find_first_of(
       kKeyDelims, line.find_first_not_of(kKeyDelims));  // past the key
-  size_t const eq = line.find('=', key_end);
-  size_t const sep_end = (eq == std::string::npos) ? key_end : eq + 1;
-  // Everything up to and including the separator plus the blanks after it.
-  size_t value_start = line.find_first_not_of(" \t", sep_end);
-  if (value_start == std::string::npos) value_start = line.size();
-  std::string out = line.substr(0, value_start);
-  if (eq == std::string::npos) out += "=";
-  out += value;
+  ValueToken const old = parse_value(line, key_end);
+  std::string out = line.substr(0, old.begin);
+  if (out.find('=', key_end) == std::string::npos) out += "=";
+  out += value_text(value);
 
-  // An empty value drops the comment: "key= # note" re-parses as the value
-  // "note", because parseStream skips '#' when hunting for the value start.
+  // An emptied value takes its comment along.
   if (value.empty()) return out;
-  size_t const hash = line.find('#', value_start);
-  if (hash != std::string::npos) {
-    // max(): guards a line that had no value at all, just "key= # note".
-    size_t const gap =
-        std::max(value_start, line.find_last_not_of(" \t", hash - 1) + 1);
-    out += line.substr(gap);
+  size_t const hash = line.find_first_not_of(kBlanks, old.end);
+  if (hash != std::string::npos && line[hash] == '#') {
+    if (hash == old.end) out += " ";  // "key= # note": there was no value
+    out += line.substr(old.end);
   }
   return out;
 }
@@ -108,7 +157,7 @@ std::istream& Config::parseStream(std::istream& configStream) {
     // rather than regenerate it. Appended, not replaced: parsing a second
     // stream adds to this Config, and its text has to come along.
     lines_.push_back(line);
-    std::string_view rest = line;
+    std::string_view const rest = line;
 
     if (!rest.empty() && rest.front() == '[') {
       std::string_view const name = parse_section_name(rest);
@@ -123,16 +172,9 @@ std::istream& Config::parseStream(std::istream& configStream) {
     if (key_end == std::string_view::npos) continue;  // no '=': not a pair
     std::string_view const key = rest.substr(key_start, key_end - key_start);
 
-    rest = rest.substr(key_end);
-    // The value begins after the '=' separator (surrounding blanks eaten)
-    // and runs until an inline '#' comment, a tab, or a second '='.
-    size_t const value_start = rest.find_first_not_of("\t=# ");
-    if (value_start == std::string_view::npos) continue;  // empty value
-    size_t const value_end = rest.find_first_of(kValueDelims, value_start);
-    std::string_view const value =
-        strip_spaces(rest.substr(value_start, value_end - value_start));
-
-    config_[section][std::string(key)] = std::string(value);
+    ValueToken const value = parse_value(rest, key_end);
+    if (value.begin == value.end) continue;  // empty value
+    config_[section][std::string(key)] = value.text;
   }
   return configStream;
 }
@@ -151,7 +193,8 @@ std::ostream& Config::toStream(std::ostream& out) const {
   auto dump_section = [&out](const std::string& section,
                              const ConfigSection& entries) {
     out << "[" << section << "]\n";
-    for (const auto& [key, value] : entries) out << key << "=" << value << "\n";
+    for (const auto& [key, value] : entries)
+      out << key << "=" << value_text(value) << "\n";
   };
 
   if (lines_.empty()) {  // nothing was parsed: generate from scratch
@@ -179,7 +222,7 @@ std::ostream& Config::toStream(std::ostream& out) const {
       for (const auto& [key, value] : sec->second) {
         std::string entry = key;
         entry += "=";
-        entry += value;
+        entry += value_text(value);
         added.push_back(std::move(entry));
       }
       buffered.insert(buffered.begin() + static_cast<long>(at), added.begin(),
@@ -224,10 +267,18 @@ std::ostream& Config::toStream(std::ostream& out) const {
 }
 
 bool Config::saveToFile(const std::string& configFilename) const {
-  std::ofstream configStream(configFilename);
-  toStream(configStream);
-  configStream.close();
-  if (!configStream.good()) {
+  std::ostringstream text;
+  toStream(text);
+  std::vector<uint8_t> bytes;
+  for (char const c : text.str()) {
+#ifdef _WIN32
+    if (c == '\n') bytes.push_back('\r');
+#endif
+    bytes.push_back(static_cast<uint8_t>(c));
+  }
+  // The file is saved again at every load of a medium: a write that fails
+  // must not cost the user the one that was there.
+  if (!disc_replace_file(configFilename, bytes)) {
     LOG_ERROR("Couldn't save configuration to '" << configFilename
                                                  << "'. Is the file writable?");
     return false;

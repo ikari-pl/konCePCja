@@ -27,10 +27,11 @@ the same discipline as the FDC data register.
 Two drives (master/slave, selected by drive/head bit 4). Each attachment
 is a caller-owned **mutable** byte buffer (`symbiface_ide_attach(dev,
 drive, uint8_t* img, size_t len)`); `total_sectors = len / 512`. WRITE
-SECTORS mutates the buffer in place and raises a per-board **dirty flag**
+SECTORS mutates the buffer in place and raises a per-drive **dirty flag**
 (`sf2_media_dirty` / `sf2_media_mark_clean`) — persistence is the host's
 job, exactly the FDC §10 story (the bridge writes the buffer back to its
-.img on detach/stop).
+.img on detach/stop, and keeps it while no file takes it). Loading a saved
+state leaves the flag alone: the images are not part of the state.
 
 Commands, verbatim from the golden master: READ SECTORS (0x20, multi-
 sector chaining on data-register exhaustion), WRITE SECTORS (0x30, 512

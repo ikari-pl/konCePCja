@@ -4,6 +4,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -24,33 +25,32 @@ namespace {
 constexpr size_t kScpTable = 0x10;  // an SCP file's track offsets
 constexpr size_t kScpSlots = 168;
 
-// False when the file cannot be read to its end. Not with a std::ifstream:
-// its iterators throw on a read error in libstdc++.
-bool read_file(const std::string& path, std::vector<uint8_t>& bytes) {
-  bytes.clear();
-  FILE* f = fopen(path.c_str(), "rb");
-  if (f == nullptr) return false;
-  std::vector<uint8_t> chunk(size_t{64} * 1024);
-  size_t got = 0;
-  while ((got = fread(chunk.data(), 1, chunk.size(), f)) > 0)
-    bytes.insert(bytes.end(), chunk.data(), chunk.data() + got);
-  const bool ok = ferror(f) == 0;
-  fclose(f);
-  return ok;
-}
-
 bool write_file(const std::string& path, const std::vector<uint8_t>& bytes) {
-  std::string err;
-  return flux_write_file(bytes, path, err);
+  FILE* f = fopen(path.c_str(), "wb");
+  if (f == nullptr) return false;
+  const bool wrote = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+  return fclose(f) == 0 && wrote;
 }
 
-// Writes over a file without truncating it first. Only when it does not have
-// to grow: that needs no new space, so a full disk cannot stop it half way.
+// Writes over a file without truncating it first. What it has to grow by is
+// written first: that is the part a full disk can stop, and cutting it off
+// again leaves the old contents.
 bool overwrite_in_place(const std::string& path,
                         const std::vector<uint8_t>& bytes) {
   std::error_code ec;
   const std::uintmax_t size = fs::file_size(path, ec);
-  if (ec || bytes.size() > size) return false;
+  if (ec) return false;
+  if (bytes.size() > size) {
+    const auto old_size = static_cast<size_t>(size);
+    const size_t more = bytes.size() - old_size;
+    FILE* f = fopen(path.c_str(), "ab");
+    if (f == nullptr) return false;
+    const bool wrote = fwrite(bytes.data() + old_size, 1, more, f) == more;
+    if (fclose(f) != 0 || !wrote) {
+      fs::resize_file(path, size, ec);
+      return false;
+    }
+  }
   FILE* f = fopen(path.c_str(), "r+b");
   if (f == nullptr) return false;
   const bool wrote = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
@@ -59,33 +59,11 @@ bool overwrite_in_place(const std::string& path,
   return !ec;
 }
 
-// Writes `path` whole or not at all: a temp file beside it, renamed over it.
-// Where the folder takes no new file the bytes go over the old ones. When it
-// did and the write failed (a full disk) the old file is worth more than a
-// gamble, except on the `last_chance`.
-bool replace_file(const std::string& path, const std::vector<uint8_t>& bytes,
-                  bool last_chance = false) {
-  std::error_code ec;
-  std::string target = path;
-  const bool exists = fs::exists(path, ec);
-  if (exists) {
-    // A rename would replace a read-only file: ask the file, not its folder.
-    FILE* f = fopen(path.c_str(), "r+b");
-    if (f == nullptr) return false;
-    fclose(f);
-    const fs::path real = fs::canonical(path, ec);  // keep a symlink a symlink
-    if (!ec) target = real.string();
-  }
-  const std::string tmp =
-      target + "." + std::to_string(startup_manifest_self_pid()) + ".tmp";
-  if (write_file(tmp, bytes)) {
-    if (exists) fs::permissions(tmp, fs::status(target, ec).permissions(), ec);
-    fs::rename(tmp, target, ec);
-    if (!ec) return true;
-  }
-  const bool folder_took_it = fs::remove(tmp, ec);
-  return exists && (last_chance || !folder_took_it) &&
-         overwrite_in_place(target, bytes);
+// Unused by any other write, of this process or another.
+std::string temp_name_for(const std::string& target) {
+  static std::atomic<unsigned> count{0};
+  return target + "." + std::to_string(startup_manifest_self_pid()) + "-" +
+         std::to_string(count.fetch_add(1)) + ".tmp";
 }
 
 // The first free name of STEM.ext, STEM-2.ext, STEM-3.ext ... in `dir`: a
@@ -122,7 +100,8 @@ std::string stem_of(const DiscToSave& disc) {
 
 std::string save_under_free_name(const DiscToSave& disc, const fs::path& dir) {
   const std::string name = free_name(dir, stem_of(disc), disc.ext);
-  return !name.empty() && replace_file(name, disc.bytes) ? name : std::string{};
+  return !name.empty() && disc_replace_file(name, disc.bytes) ? name
+                                                              : std::string{};
 }
 
 // One side of one track of a DSK image, pointing into it.
@@ -257,24 +236,67 @@ std::string lower_extension(const std::string& name) {
 
 }  // namespace
 
+bool disc_read_file(const std::string& path, std::vector<uint8_t>& bytes) {
+  bytes.clear();
+  FILE* f = fopen(path.c_str(), "rb");
+  if (f == nullptr) return false;
+  std::vector<uint8_t> chunk(size_t{64} * 1024);
+  size_t got = 0;
+  while ((got = fread(chunk.data(), 1, chunk.size(), f)) > 0)
+    bytes.insert(bytes.end(), chunk.data(), chunk.data() + got);
+  const bool ok = ferror(f) == 0;
+  fclose(f);
+  return ok;
+}
+
+bool disc_replace_file(const std::string& path,
+                       const std::vector<uint8_t>& bytes, bool last_chance) {
+  std::error_code ec;
+  std::string target = path;
+  const fs::file_status there = fs::status(path, ec);
+  const bool exists = fs::exists(there);
+  if (exists) {
+    // A device or a pipe holds nothing to keep, and must not be replaced.
+    if (!fs::is_regular_file(there))
+      return !fs::is_directory(there) && write_file(path, bytes);
+    // A rename would replace a read-only file: ask the file, not its folder.
+    FILE* f = fopen(path.c_str(), "r+b");
+    if (f == nullptr) return false;
+    fclose(f);
+    const fs::path real = fs::canonical(path, ec);  // keep a symlink a symlink
+    if (!ec) target = real.string();
+  }
+  const std::string tmp = temp_name_for(target);
+  const bool whole = write_file(tmp, bytes);
+  if (whole) {
+    if (exists) fs::permissions(tmp, there.permissions(), ec);
+    fs::rename(tmp, target, ec);
+    if (!ec) return true;
+  }
+  const bool folder_took_it = fs::remove(tmp, ec);
+  // Whole but not renamed (a file mounted on its own, or open elsewhere):
+  // there was room for it.
+  return exists && (last_chance || whole || !folder_took_it) &&
+         overwrite_in_place(target, bytes);
+}
+
 DiscFileStamp disc_file_stamp(const std::string& path) {
   DiscFileStamp stamp;
   if (path.empty()) return stamp;
   std::error_code ec;
+  if (fs::status(path, ec).type() == fs::file_type::not_found) return stamp;
+  // Anything else is a file, even one that cannot be looked at now: it stays
+  // unreadable, which matches nothing.
+  stamp.exists = true;
   stamp.size = fs::file_size(path, ec);
-  if (ec) return {};
+  if (ec) return stamp;
   stamp.mtime = fs::last_write_time(path, ec);
-  if (ec) return {};
+  if (ec) return stamp;
   std::vector<uint8_t> bytes;
-  stamp.readable = read_file(path, bytes) && bytes.size() == stamp.size;
+  stamp.readable = disc_read_file(path, bytes) && bytes.size() == stamp.size;
   stamp.crc = static_cast<std::uint32_t>(
       crc32(0L, bytes.data(), static_cast<uInt>(bytes.size())));
-  stamp.exists = true;
   return stamp;
-}
-
-bool file_replace(const std::string& path, const std::vector<uint8_t>& bytes) {
-  return replace_file(path, bytes);
 }
 
 bool disc_same_file(const std::string& a, const std::string& b) {
@@ -307,27 +329,28 @@ bool disc_flux_image(const Device* fdc, DiscToSave& disc) {
       std::all_of(written, written + tracks, [](bool w) { return w; });
   std::vector<uint8_t> old;
   disc.fits_its_file = disc.entry.empty() && !disc.path.empty() &&
-                       read_file(disc.path, old) &&
+                       disc_read_file(disc.path, old) &&
                        flux_file_can_be_rewritten(old, ext, every_track) &&
                        !loses_a_track(fdc, dsk, dsk_len);
   return true;
+}
+
+bool disc_save_to_its_file(const DiscToSave& disc, bool last_chance) {
+  if (!disc.fits_its_file) return false;
+  const DiscFileStamp now = disc_file_stamp(disc.path);
+  // Another program (or New Disk) put something else under this name since
+  // the disc was read: that is not this disc's old state to overwrite.
+  if (!now.exists || now == disc.stamp)
+    return disc_replace_file(disc.path, disc.bytes, last_chance);
+  std::vector<uint8_t> there;
+  return disc_read_file(disc.path, there) && there == disc.bytes;
 }
 
 std::string disc_save(const DiscToSave& disc,
                       const std::function<std::string()>& rescue_dir,
                       bool last_chance) {
   if (disc.bytes.empty()) return {};
-  if (disc.fits_its_file) {
-    const DiscFileStamp now = disc_file_stamp(disc.path);
-    // Another program (or New Disk) put something else under this name since
-    // the disc was read: that is not this disc's old state to overwrite.
-    const bool replaced = now.exists && now != disc.stamp;
-    if (!replaced && replace_file(disc.path, disc.bytes, last_chance))
-      return disc.path;
-    std::vector<uint8_t> there;
-    if (replaced && read_file(disc.path, there) && there == disc.bytes)
-      return disc.path;
-  }
+  if (disc_save_to_its_file(disc, last_chance)) return disc.path;
   std::string saved;
   if (!disc.path.empty())
     saved = save_under_free_name(disc, fs::path(disc.path).parent_path());

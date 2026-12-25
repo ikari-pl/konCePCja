@@ -107,6 +107,8 @@ class Machine {
   bool disk_dirty() const;
   void mark_disk_clean();
   bool insert_flux(const uint8_t* scp, size_t len);
+  // The image a flux disc in drive A takes its writes in.
+  std::vector<uint8_t>& flux_overlay() { return flux_dsk_; }
   void eject_disk(uint8_t unit = 0);
 
   // The cassette deck (caller-owned CDT; live wiring). The firmware owns the

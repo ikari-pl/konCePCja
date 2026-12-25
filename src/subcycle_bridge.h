@@ -107,6 +107,14 @@ uint64_t subcycle_bridge_take_sleep_ticks();
 /* Re-blit the CURRENT framebuffer without running a frame (IPC "repaint"). */
 void subcycle_bridge_repaint(HostSurface* dst);
 
+/* Around a save the user asked for, under a lease: _begins once the bytes are
+ * copied out, so that the disc no longer counts as unsaved (a write made while
+ * the file is written does again) - true when it did; _failed when the file
+ * was not written. The disc's own file still gets the writes when the disc
+ * leaves the drive. */
+bool subcycle_bridge_disc_save_begins(uint8_t unit);
+void subcycle_bridge_disc_save_failed(uint8_t unit);
+
 /* Media hot-swap. Thread-safe: callable from the main/UI thread
  * while the emulation runs — the swap is deferred and applied by the Z80
  * thread at the next frame boundary (the FDC's media is live wiring; it must
@@ -120,12 +128,15 @@ void subcycle_bridge_repaint(HostSurface* dst);
  * again. Each drive and the deck hold one queued swap of their own.
  * `saves_seen` is subcycle_bridge_disc_saves() from before the bytes were
  * read: a disc saved since may have been this file, which is then read again
- * when the swap is applied. No-ops when the engine is inactive. */
+ * when the swap is applied. `as_read` is disc_file_stamp(path) from before the
+ * bytes were read (null: taken now). No-ops when the engine is inactive. */
+struct DiscFileStamp;  // disc_save.h
 uint64_t subcycle_bridge_disc_saves();
 void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
                                   uint8_t unit = 0, std::string path = {},
                                   std::string archive_entry = {},
-                                  uint64_t saves_seen = UINT64_MAX);
+                                  uint64_t saves_seen = UINT64_MAX,
+                                  const DiscFileStamp* as_read = nullptr);
 void subcycle_bridge_eject_media(uint8_t unit = 0);
 // Apply a queued insert/eject now. Safe only while the Z80 thread is
 // idle (hold CpcPauseLease). IPC disk eject uses this so the next
@@ -231,6 +242,10 @@ void subcycle_bridge_silicon_disc_copy_in(const uint8_t* src);
  * back to it first, as the battery keeps it. The caller holds the machine
  * still and alone (CpcPauseLease::change_alone): the CPU banks that RAM. */
 void subcycle_bridge_silicon_disc_fit(bool on);
+/* The battery: a fitted Silicon Disc's contents, to the file they are kept in
+ * (silicon_disc_keep_in()). Taking the disc out and subcycle_bridge_stop() do
+ * it too; an exit calls it once the frame runner is gone. */
+void subcycle_bridge_keep_silicon_disc();
 
 // --- Run-tier policy (F9, beads-3wyl; user decision 2026-07-10) -----------
 // Auto = RunTier::Fast, dropping to Wake for as long as the debugger is
@@ -291,6 +306,8 @@ void subcycle_bridge_bench_request();
 int subcycle_bridge_bench_fps(int tier);
 // Tier index currently being sampled (0..3), or -1 when idle/done.
 int subcycle_bridge_bench_running();
+// Tests: end it here, or it goes on in the next test's machine.
+void subcycle_bridge_bench_drop_for_test();
 
 /* Frame-boundary sync: legacy breakpoint/watchpoint lists -> probe
  * comparators; machine registers -> the legacy view struct; a latched probe

@@ -1834,6 +1834,11 @@ int fdc_media_present_unit(const Device* dev, uint8_t unit) {
   return (m->image != nullptr || m->scp != nullptr) ? 1 : 0;
 }
 
+void fdc_media_move_image(const Device* dev, uint8_t unit, uint8_t* image) {
+  fdc_media* m = sel_media(static_cast<fdc_state*>(dev->self), unit ? 1 : 0);
+  if (m->image != nullptr) m->image = image;
+}
+
 int fdc_attach_flux(const Device* dev, const uint8_t* scp, size_t len) {
   fdc_state* f = static_cast<fdc_state*>(dev->self);
   const int cyls = flux_scp_cylinders(scp, len);

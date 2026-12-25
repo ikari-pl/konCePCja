@@ -38,11 +38,25 @@ struct DiscFileStamp {
   }
 };
 
+// `exists` is false only when there is certainly no such file.
 DiscFileStamp disc_file_stamp(const std::string& path);
+
+// Reads the whole file. False when it cannot be read to its end. Not with a
+// std::ifstream: its iterators throw on a read error in libstdc++.
+bool disc_read_file(const std::string& path, std::vector<uint8_t>& bytes);
+
+// Writes `path` whole or leaves it as it was: a temp file beside it, renamed
+// over it. A symlink stays one, a read-only file is refused. Where the folder
+// takes no new file the bytes go over the old ones. When it did and the write
+// failed (a full disk) the old file is worth more than a gamble, except on
+// the `last_chance`.
+bool disc_replace_file(const std::string& path,
+                       const std::vector<uint8_t>& bytes,
+                       bool last_chance = false);
 
 // One disc on its way to a file.
 struct DiscToSave {
-  std::uint8_t unit = 0;       // the drive it is or was in
+  std::uint8_t unit = 0;       // the drive it is or was in (2, 3: IDE)
   std::string path;            // the file it was read from (may be empty)
   std::string entry;           // its entry, when that file is an archive
   DiscFileStamp stamp;         // that file as the disc knows it
@@ -65,9 +79,8 @@ std::string disc_save(const DiscToSave& disc,
                       const std::function<std::string()>& rescue_dir,
                       bool last_chance = false);
 
-// Writes `path` whole or not at all: until every byte is on the disk the file
-// that was there stays. False when it could not be written.
-bool file_replace(const std::string& path, const std::vector<uint8_t>& bytes);
+// The first of those rules alone: true when the disc's own file holds it now.
+bool disc_save_to_its_file(const DiscToSave& disc, bool last_chance = false);
 
 // Whether the two names are the same existing file.
 bool disc_same_file(const std::string& a, const std::string& b);

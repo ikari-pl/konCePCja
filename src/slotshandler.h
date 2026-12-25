@@ -24,6 +24,10 @@ FILE* extractFile(const std::string& zipfile, const std::string& filename,
 // test all consume this. Add a format here, not at the call sites.
 std::string drive_extensions(DRIVE drive);
 
+// The lowercase extension that says what `path` is: its own, or for a .zip that
+// of the first member any slot takes (".zip" when it holds none).
+std::string media_extension(const std::string& path);
+
 // The zip member file_load() takes for this slot (the slot's zip_index among
 // the members drive_extensions() accepts), or empty when the slot's file is
 // not a zip or holds none. The PicoGX names its save file after it.
@@ -124,6 +128,16 @@ int disc_insert(t_slot& slot, const std::string& path);
 // changes nothing, the slot's file included. Every way to put a tape in goes
 // through here.
 int tape_deck_insert(t_slot& slot, const std::string& path);
+// The next disc of the archive in the drive, the first after the last. One
+// that is refused changes nothing.
+int disc_insert_next(t_slot& slot);
+
+// Loads and ejects come from several threads, and name what a drive holds in
+// CPC.driveA/B: read and change those through these.
+t_slot slot_copy(const t_slot& slot);
+void slot_clear(t_slot& slot);
+// Points the slot at `to` if it still names `from`.
+bool slot_rename(t_slot& slot, const std::string& from, const std::string& to);
 
 /* SNA <-> the sub-cycle machine (Wave 1); the plain snapshot_load/save route
  * here automatically when the engine is active. Exposed for tests. */

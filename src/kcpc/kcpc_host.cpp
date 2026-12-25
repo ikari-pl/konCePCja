@@ -1444,7 +1444,7 @@ Status kcpc_host_media_eject(std::uint32_t client, std::uint32_t request,
     // The machine's half now, before the slot forgets its file: that is
     // where a disc with unsaved writes is written back to.
     subcycle_bridge_apply_pending_media();
-    (drive_a ? CPC.driveA : CPC.driveB).file.clear();
+    slot_clear(drive_a ? CPC.driveA : CPC.driveB);
     DiscWritesWent went = subcycle_bridge_disc_writes_went(drive_a ? 0 : 1);
     if (went.unsaved) ejected.flags |= kcpc::kMediaEjectUnsaved;
     ejected.saved_as = std::move(went.saved_as);

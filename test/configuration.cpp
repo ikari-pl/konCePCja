@@ -6,6 +6,7 @@
 #include "amdrum.h"
 #include "amx_mouse.h"
 #include "drive_sounds.h"
+#include "file_size_limit.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
@@ -277,6 +278,64 @@ TEST_F(ConfigurationTest, saveToFileGeneratesFromScratchWhenNothingWasParsed) {
       "[system]\n"
       "model=2\n",
       readFile(getTmpFilename(0)));
+}
+
+// Paths hold anything: a value must come back as it went in, and leave the
+// other lines alone.
+TEST_F(ConfigurationTest, EveryValueSurvivesASaveAndALoad) {
+  const std::string values[] = {"/m/Games #1/a.dsk",
+                                "/m/G#1/x.dsk",
+                                "a=b=c",
+                                "# hash",
+                                "#hash",
+                                "=equals",
+                                " blank around ",
+                                "tab\there",
+                                "\"quoted\"",
+                                "say \"hi\" #2",
+                                "plain",
+                                "\"",
+                                "ends with #"};
+  int n = 0;
+  for (const std::string& value : values)
+    configuration_.setStringValue("file", "k" + std::to_string(n++), value);
+  // Twice: written from scratch, then over the lines of the file.
+  for (unsigned int round = 0; round < 2; ++round) {
+    ASSERT_TRUE(configuration_.saveToFile(getTmpFilename(round)));
+    configuration_ = config::Config();
+    configuration_.parseFile(getTmpFilename(round));
+    n = 0;
+    for (const std::string& value : values) {
+      const std::string key = "k" + std::to_string(n++);
+      EXPECT_EQ(value, configuration_.getStringValue("file", key, "GONE"));
+      configuration_.setStringValue("file", key, value);
+    }
+  }
+}
+
+TEST_F(ConfigurationTest, AnotherValueInALineWithAHashKeepsNothingOfTheOld) {
+  configuration_.parseString("[file]\nmru=/m/G#1/x.dsk # last\nnone= # note\n");
+  EXPECT_EQ("/m/G#1/x.dsk", configuration_.getStringValue("file", "mru", ""));
+  EXPECT_EQ("-", configuration_.getStringValue("file", "none", "-"));
+  configuration_.setStringValue("file", "mru", "/m/b.dsk");
+  configuration_.setStringValue("file", "none", "1");
+  configuration_.saveToFile(getTmpFilename(0));
+  EXPECT_EQ("[file]\nmru=/m/b.dsk # last\nnone= 1 # note\n",
+            readFile(getTmpFilename(0)));
+}
+
+TEST_F(ConfigurationTest, AFailedSaveLeavesTheFileAsItWas) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  const std::string text = "[system]\nmodel=2\n";
+  std::ofstream(getTmpFilename(0)) << text;
+  configuration_.parseString(text);
+  configuration_.setStringValue("file", "long", std::string(5000, 'x'));
+  {
+    const ScopedFileSizeLimit full(1024);
+    ASSERT_TRUE(full.active());
+    EXPECT_FALSE(configuration_.saveToFile(getTmpFilename(0)));
+  }
+  EXPECT_EQ(text, readFile(getTmpFilename(0)));
 }
 
 #ifndef _MSC_VER

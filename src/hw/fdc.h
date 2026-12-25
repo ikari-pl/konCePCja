@@ -89,8 +89,10 @@ int fdc_attach_disk(const Device* dev, uint8_t* dsk, size_t len,
 
 /* Let FORMAT TRACK make a drive's DSK buffer longer, for a track the image does
  * not have yet or a layout larger than the track it has. `grow` returns the
- * buffer with room for `len` bytes, its contents kept, or NULL to refuse. An
- * attach or eject clears it. Without it such a FORMAT ends in Not Writable. */
+ * buffer with room for `len` bytes, its contents kept, or NULL to refuse. The
+ * buffer may move, so no copy of the FDC's state (which holds its address) may
+ * outlive a FORMAT. An attach or eject clears it. Without it such a FORMAT ends
+ * in Not Writable. */
 typedef uint8_t* (*FdcGrowFn)(void* ctx, size_t len);
 void fdc_media_set_grow(const Device* dev, uint8_t unit, FdcGrowFn grow,
                         void* ctx);
@@ -164,6 +166,10 @@ const uint8_t* fdc_media_image_unit(const Device* dev, uint8_t unit,
 /* Whether a medium of any backing is in the drive (unit 0 = A, 1 = B): a DSK
  * image, a flux dump, or both. */
 int fdc_media_present_unit(const Device* dev, uint8_t unit);
+
+/* Serve a drive's DSK or overlay from `image`, a copy of the buffer it has
+ * now. A command under way carries on. Nothing on a drive without one. */
+void fdc_media_move_image(const Device* dev, uint8_t unit, uint8_t* image);
 
 /* Remove the disc from a drive. `unit`: 0 = A (default), 1 = B. */
 void fdc_eject_disk(const Device* dev, uint8_t unit = 0);

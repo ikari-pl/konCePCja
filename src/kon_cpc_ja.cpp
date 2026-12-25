@@ -3673,6 +3673,21 @@ void apply_device_config(const t_CPC& CPC) {
   g_serial_interface.apply_config();
 }
 
+namespace {
+// The Silicon Disc's battery is a file beside the configuration this session
+// saves to, or in the preferences folder when that one takes no file.
+void keep_silicon_disc_beside_config() {
+  const std::string config = koncpc_config_save_target(g_config_file);
+  if (config.empty()) return;
+  std::filesystem::path beside = std::filesystem::path(config).parent_path();
+  if (beside.empty()) beside = ".";
+  const std::string dir = writable_dir_or(beside.string(), koncpc_pref_dir);
+  if (!dir.empty())
+    silicon_disc_keep_in(
+        (std::filesystem::absolute(dir) / "silicon-disc.ksdx").string());
+}
+}  // namespace
+
 void capture_device_config(t_CPC& CPC) {
   t_DeviceConfig& d = CPC.devices;
   d.silicon_disc = g_silicon_disc.enabled;
@@ -4730,20 +4745,19 @@ void koncpc_menu_action(int action) {
     case KONCPC_NEXTDISKA: {
       // Only an archive has a next disk. On a plain image this used to reload
       // the same file and call it an archive.
-      const std::string ext = stringutils::lower(
-          std::filesystem::path(CPC.driveA.file).extension().string());
+      const std::string ext =
+          stringutils::lower(std::filesystem::path(slot_copy(CPC.driveA).file)
+                                 .extension()
+                                 .string());
       if (ext != ".zip") {
         set_osd_message("Drive A holds no archive");
         break;
       }
-      // file_load wraps zip_index modulo the entry count (slotshandler.cpp),
-      // so advancing past the last disk returns to the first — there is no
-      // "past the end" to report. Read the index back afterwards: it is the
-      // disk actually loaded, which is not necessarily the one asked for.
-      CPC.driveA.zip_index += 1;
-      if (file_load(CPC.driveA) == 0) {
+      // Advancing past the last disk returns to the first — there is no "past
+      // the end" to report. The index afterwards is the disk actually loaded.
+      if (disc_insert_next(CPC.driveA) == 0) {
         set_osd_message("Archive disk " +
-                        std::to_string(CPC.driveA.zip_index + 1));
+                        std::to_string(slot_copy(CPC.driveA).zip_index + 1));
       } else {
         set_osd_message("Could not load the next disk in the archive");
       }
@@ -5097,6 +5111,8 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   // never applied, so a disc's unsaved writes are written back here or not
   // at all (beads-lgul).
   if (write_back_discs) subcycle_bridge_write_back_discs();
+  // A battery asks nobody: also when the user gave up the discs' writes.
+  subcycle_bridge_keep_silicon_disc();
   // Saved after the write-back: a zipped disc's writes went to a DSK beside
   // the archive, staged for the Recent list as on an eject (beads-8c1o).
   if (save_config) {
@@ -6412,7 +6428,10 @@ int koncpc_main(int argc, char** argv) {
   // "wb", an IDE image created if missing, a TCP or tty backend connected):
   // a --connect frontend has no machine for them, and the core started from
   // the same config owns those files.
-  if (!connect) apply_device_config(CPC);
+  if (!connect) {
+    apply_device_config(CPC);
+    keep_silicon_disc_beside_config();
+  }
   g_config_loaded = true;
   koncpc_capture_config_intent();
   if (CPC.printer && !connect) {
@@ -6797,12 +6816,7 @@ int koncpc_main(int argc, char** argv) {
         const char* dropped = event.drop.data;
         if (dropped) {
           std::string drop_path(dropped);
-          std::string ext =
-              std::filesystem::path(drop_path).extension().string();
-          std::transform(ext.begin(), ext.end(), ext.begin(),
-                         [](unsigned char c) {
-                           return static_cast<char>(std::tolower(c));
-                         });
+          std::string const ext = media_extension(drop_path);
           auto drop_fname =
               std::filesystem::path(drop_path).filename().string();
 
@@ -6856,14 +6870,8 @@ int koncpc_main(int argc, char** argv) {
                               "Failed to load cartridge: " + drop_fname);
             }
           } else if (ext == ".zip") {
-            // Try as disk first (most common zip content)
-            if (disc_insert(CPC.driveA, drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success, "Drive A: " + drop_fname);
-              koncpc_mru_push(CPC.mru_disks, drop_path);
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Unsupported ZIP content: " + drop_fname);
-            }
+            ui_host().toast(UiToastLevel::Error,
+                            "Unsupported ZIP content: " + drop_fname);
           } else {
             ui_host().toast(UiToastLevel::Error,
                             "Unknown file type: " + drop_fname);

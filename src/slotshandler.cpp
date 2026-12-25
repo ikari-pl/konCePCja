@@ -169,19 +169,8 @@ void fillSlots(std::vector<std::string> slot_list, t_CPC& CPC) {
     std::string const fullpath =
         stringutils::trim(arg, '"');       // remove quotes if arguments quoted
     if (fullpath.length() <= 5) continue;  // minimum for a valid filename
-    std::string extension =
-        stringutils::lower(fullpath.substr(fullpath.length() - 4));
-
-    if (extension == ".zip") {  // classify by the first relevant entry inside
-      zip::t_zip_info zip_info;
-      zip_info.filename = fullpath;
-      zip_info.extensions = zip::kAllSupportedZipMediaExtensions;
-      if (zip::dir(&zip_info)) {
-        continue;  // error or nothing relevant found
-      }
-      const std::string& filename = zip_info.filesOffsets[0].first;
-      extension = stringutils::lower(filename.substr(filename.length() - 4));
-    }
+    std::string const extension = media_extension(fullpath);
+    if (extension.empty()) continue;
 
     for (auto& target : targets) {
       if (target.filled ||
@@ -708,17 +697,7 @@ int dsk_save(const std::string& filename, t_drive* drive) {
   const int status = dsk_to_bytes(drive, bytes);
   if (status != 0) return status;
 
-  FILE* pfile = fopen(filename.c_str(), "wb");
-  if (pfile == nullptr) {
-    LOG_ERROR("Error while opening the file '"
-              << filename << "' for write: " << strerror(errno));
-    return ERR_DSK_WRITE;
-  }
-  const bool wrote =
-      fwrite(bytes.data(), 1, bytes.size(), pfile) == bytes.size();
-  const bool flushed = fflush(pfile) == 0;
-  const bool closed = fclose(pfile) == 0;
-  if (!wrote || !flushed || !closed) {
+  if (!disc_replace_file(filename, bytes)) {
     LOG_ERROR("Error while writing to the file '" << filename << "'");
     return ERR_DSK_WRITE;
   }
@@ -1242,7 +1221,7 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename,
     append(ch, sizeof(ch));
     append(blob.data(), blob.size());
   }
-  const bool saved = file_replace(filename, file);
+  const bool saved = disc_replace_file(filename, file);
   if (!saved) LOG_ERROR("snapshot: cannot write " << filename);
   set_osd_message(saved ? "Snapshot saved (sub-cycle engine)"
                         : "Snapshot save FAILED");
@@ -1274,11 +1253,12 @@ int snapshot_save_alone(const std::string& filename) {
   return cpc_with_machine_held([&] { return snapshot_save(filename); });
 }
 
+namespace {
+int slot_insert(t_slot& slot, const std::string& path);  // defined below
+}  // namespace
+
 int snapshot_insert(const std::string& path) {
-  return cpc_with_machine_held([&] {
-    CPC.snapshot.file = path;
-    return file_load(CPC.snapshot);
-  });
+  return cpc_with_machine_held([&] { return slot_insert(CPC.snapshot, path); });
 }
 
 int tape_insert(FILE* pfile) {
@@ -1431,6 +1411,18 @@ std::string drive_extensions(const DRIVE drive) {
   return "";
 }
 
+std::string media_extension(const std::string& path) {
+  auto const of = [](const std::string& name) {
+    return stringutils::lower(std::filesystem::path(name).extension().string());
+  };
+  if (of(path) != ".zip") return of(path);
+  zip::t_zip_info zip_info;
+  zip_info.filename = path;
+  zip_info.extensions = zip::kAllSupportedZipMediaExtensions;
+  if (zip::dir(&zip_info) || zip_info.filesOffsets.empty()) return ".zip";
+  return of(zip_info.filesOffsets.front().first);
+}
+
 std::string slot_archive_entry(const t_slot& slot) {
   const std::string& f = slot.file;
   if (f.size() < 4) return {};
@@ -1462,6 +1454,39 @@ std::vector<uint8_t> read_file_bytes(const std::string& path) {
   return read_file_bytes(fopen(path.c_str(), "rb"));
 }
 }  // namespace
+
+namespace {
+// The slots' names are written by whoever loads or ejects (the main loop, the
+// servers' threads) and shown by the UI.
+std::mutex& slot_mutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+void slot_set(t_slot& slot, const t_slot& to) {
+  std::scoped_lock const lock(slot_mutex());
+  slot.file = to.file;
+  slot.zip_index = to.zip_index;
+}
+}  // namespace
+
+t_slot slot_copy(const t_slot& slot) {
+  std::scoped_lock const lock(slot_mutex());
+  return slot;
+}
+
+void slot_clear(t_slot& slot) {
+  std::scoped_lock const lock(slot_mutex());
+  slot.file.clear();
+}
+
+bool slot_rename(t_slot& slot, const std::string& from, const std::string& to) {
+  std::scoped_lock const lock(slot_mutex());
+  if (slot.file != from) return false;
+  slot.file = to;
+  slot.zip_index = 0;
+  return true;
+}
 
 // Still some duplication there... but it cannot really be helped
 namespace {
@@ -1499,15 +1524,11 @@ int disc_image_check(DRIVE drive, const std::string& extension, bool from_file,
 namespace {
 // Loads `path` into `slot`, which names it only if it is taken.
 int slot_insert(t_slot& slot, const std::string& path) {
-  std::string const was_file = slot.file;
-  unsigned int const was_zip_index = slot.zip_index;
-  slot.file = path;
-  slot.zip_index = 0;
-  int const rc = file_load(slot);
-  if (rc != 0) {
-    slot.file = was_file;
-    slot.zip_index = was_zip_index;
-  }
+  t_slot incoming = slot_copy(slot);
+  incoming.file = path;
+  incoming.zip_index = 0;
+  int const rc = file_load(incoming);
+  if (rc == 0) slot_set(slot, incoming);
   return rc;
 }
 }  // namespace
@@ -1518,6 +1539,14 @@ int disc_insert(t_slot& slot, const std::string& path) {
 
 int tape_deck_insert(t_slot& slot, const std::string& path) {
   return slot_insert(slot, path);
+}
+
+int disc_insert_next(t_slot& slot) {
+  t_slot next = slot_copy(slot);
+  next.zip_index += 1;  // file_load() wraps it
+  int const rc = file_load(next);
+  if (rc == 0) slot_set(slot, next);
+  return rc;
 }
 
 int file_load(t_slot& slot) {
@@ -1590,7 +1619,9 @@ int file_load(t_slot& slot) {
     // Before the read: the disc in the drive may be this same file, and its
     // unsaved writes reach it only when it leaves the drive.
     uint64_t const saves_seen = subcycle_bridge_disc_saves();
+    DiscFileStamp as_read;
     if (slot.drive == DRIVE::DSK_A || slot.drive == DRIVE::DSK_B) {
+      if (subcycle_bridge_active()) as_read = disc_file_stamp(slot.file);
       disc_bytes = slot_bytes();
       int const refused =
           disc_image_check(slot.drive, extension, zip_inner.empty(), slot.file,
@@ -1662,7 +1693,7 @@ int file_load(t_slot& slot) {
       // applies it at the next frame boundary): the bytes the check read.
       const int unit = (slot.drive == DRIVE::DSK_B) ? 1 : 0;
       subcycle_bridge_insert_media(std::move(disc_bytes), false, unit,
-                                   slot.file, zip_inner, saves_seen);
+                                   slot.file, zip_inner, saves_seen, &as_read);
       announce(true);
     } else if (is_flux) {
       // The sub-cycle FDC eats flux: run the raw file bytes through the unified
@@ -1675,7 +1706,7 @@ int file_load(t_slot& slot) {
         // Transcoded by the check above: no flux, no load, and nothing
         // changed.
         subcycle_bridge_insert_media(std::move(disc_scp), true, 0, slot.file,
-                                     zip_inner, saves_seen);
+                                     zip_inner, saves_seen, &as_read);
         announce(true);
         return 0;  // flux transcode is the authority: a successful decode is a
                    // successful load even when the sector-view loader

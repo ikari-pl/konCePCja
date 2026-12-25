@@ -2491,9 +2491,11 @@ std::string handle_command(const std::string& line) {
       if (ext == ".sna") {
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
+        const t_slot previous = CPC.snapshot;
         CPC.snapshot.file = path;
         CPC.snapshot.zip_index = 0;
         int const rc = file_load(CPC.snapshot);
+        if (rc != 0) CPC.snapshot = previous;
         lease.restore_run_state();
         if (rc != 0) return "ERR 500 load-sna\n";
         ipc_mru_stage(&t_CPC::mru_snaps, path);
@@ -5600,10 +5602,7 @@ std::string handle_command(const std::string& line) {
         // sectors back to that path (flush_dirty_media_unit), so clearing
         // it first would make the flush a silent no-op and drop the writes.
         subcycle_bridge_apply_pending_media();
-        if (unit == 0)
-          CPC.driveA.file.clear();
-        else
-          CPC.driveB.file.clear();
+        slot_clear(unit == 0 ? CPC.driveA : CPC.driveB);
         DiscWritesWent const went =
             subcycle_bridge_disc_writes_went(static_cast<uint8_t>(unit));
         lease.restore_run_state();
