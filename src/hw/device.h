@@ -9,7 +9,8 @@
  *   - `out` arrives in the resting/floating state — write ONLY the lines this
  *     device drives;
  *   - owned / tri-state lines (addr, data, mreq, hsync, …): ASSIGN;
- *   - wired-OR lines (irq): OR in (`out->cpu.irq |= mine`);
+ *   - wired-OR lines (irq, wait, romdis, ramdis): OR in
+ *     (`out->cpu.irq |= mine`);
  *   - never read `out` (except to OR a wired-OR line).
  * Signals therefore propagate one master cycle per hop (see spec §2).
  */

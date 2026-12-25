@@ -199,7 +199,7 @@ device logic reads as plain boolean (`if (in.cpu.mreq && in.cpu.rd)`).
 | `wr` | 1 | CPU | write strobe |
 | `rfsh` | 1 | CPU | refresh cycle (DRAM row on `addr`) |
 | `halt` | 1 | CPU | CPU is halted |
-| `wait` | 1 | Gate Array | hold the CPU (the 1 µs access stretch) |
+| `wait` | 1 | wired-OR: Gate Array, M4 | hold the CPU (the 1 µs access stretch; the M4 while an answer is outstanding, m4-device.md §2) |
 | `irq` | 1 | wired-OR of sources | maskable interrupt (the /INT line) |
 | `nmi` | 1 | source | non-maskable interrupt |
 | `reset` | 1 | reset source | system reset (held ≥3 CPU clocks) |
@@ -217,7 +217,7 @@ device logic reads as plain boolean (`if (in.cpu.mreq && in.cpu.rd)`).
 | `hsync` | 1 | CRTC | horizontal sync (GA counts these → /INT) |
 | `vsync` | 1 | CRTC | vertical sync |
 | `dispen` | 1 | CRTC | display enable (border vs active) |
-| `cursor` | 1 | CRTC | cursor match |
+| `raster` | 1 | CRTC | Plus: &6800 matches this scanline, valid as HSYNC rises |
 
 ### 4.3 Clocks
 
@@ -283,7 +283,7 @@ Device {
     lines this device drives.
   - **Owned / tri-state lines** (addr, data, mreq, hsync, …): **assign**. Exactly
     one device drives each in any cycle.
-  - **Wired-OR lines** (`irq`): **OR in** (`out.cpu.irq |= mine`). Order-independent
+  - **Wired-OR lines** (`irq`, `wait`, `romdis`, `ramdis`): **OR in** (`out.cpu.irq |= mine`). Order-independent
     because OR is commutative.
 - **Serialization.** `save`/`load` move **logical register state only** — never
   raw host pointers. Each device's blob begins with a 1-byte format version.
