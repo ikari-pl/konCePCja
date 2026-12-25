@@ -112,8 +112,6 @@ extern t_drive driveA;
 extern t_drive driveB;
 extern t_FDC FDC;
 extern byte* memmap_ROM[256];
-extern byte* pbExpansionROM;
-extern byte* pbROMhi;
 
 // Key tables are in cpc_key_tables.h (shared with autotype.cpp)
 // g_headless (declared in koncepcja.h) is true when running without a window
@@ -6786,25 +6784,7 @@ std::string handle_command(const std::string& line) {
         // free the same image concurrently (beads-nzhe).
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
-        // If this was the active upper ROM, repoint the bank at BASIC BEFORE
-        // freeing the image: lock-free mem readers must never see
-        // membank_read[3] dangling (beads-nzhe review r3).
-        if (GateArray.upper_ROM == static_cast<unsigned char>(slot)) {
-          pbExpansionROM = pbROMhi;
-          if (!(GateArray.ROM_config & 0x08)) {
-            memory_set_read_bank(3, pbExpansionROM);
-          }
-        }
-        subcycle_bridge_attach_rom_slot(slot, nullptr);  // unfit it next:
-        // the board must stop reading the image before it is released.
-        byte* const old = memmap_ROM[slot];
-        if (old != nullptr) {
-          // Deferred free, not delete[]: a lock-free reader may still hold
-          // this pointer (freed at the next build / shutdown).
-          cpc_defer_free(old);
-          memmap_ROM[slot] = nullptr;
-        }
-        CPC.rom_file[slot] = "";
+        unload_expansion_rom(slot);
         lease.restore_run_state();
         return "OK\n";
       }

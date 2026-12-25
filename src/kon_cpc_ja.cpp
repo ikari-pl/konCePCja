@@ -1179,8 +1179,7 @@ void fit_expansion_rom(int slot, std::unique_ptr<byte[]> image) {
   subcycle_bridge_attach_rom_slot(slot, memmap_ROM[slot]);
 
   // The host's own paging caches the selected upper ROM, so replacing the ROM
-  // that is currently selected has to move that pointer too. `rom load` and
-  // both unload paths already do this; doing it here covers every caller.
+  // that is currently selected has to move that pointer too.
   if (GateArray.upper_ROM == static_cast<unsigned char>(slot)) {
     pbExpansionROM = memmap_ROM[slot];
     if (!(GateArray.ROM_config & 0x08)) {
@@ -1191,6 +1190,23 @@ void fit_expansion_rom(int slot, std::unique_ptr<byte[]> image) {
   // Deferred, not deleted here: lock-free readers may still hold this pointer
   // (it is freed at the next machine build / shutdown).
   cpc_defer_free(previous);
+}
+
+void unload_expansion_rom(int slot) {
+  // Repoint the bank at BASIC first: a lock-free memory reader must never see
+  // membank_read[3] dangling (beads-nzhe).
+  if (GateArray.upper_ROM == static_cast<unsigned char>(slot)) {
+    pbExpansionROM = pbROMhi;
+    if (!(GateArray.ROM_config & 0x08)) {
+      memory_set_read_bank(3, pbExpansionROM);
+    }
+  }
+  // Then the board must stop reading the image, and only then is it released.
+  subcycle_bridge_attach_rom_slot(slot, nullptr);
+  // Deferred: a lock-free reader may still hold this pointer.
+  cpc_defer_free(memmap_ROM[slot]);
+  memmap_ROM[slot] = nullptr;
+  CPC.rom_file[slot] = "";
 }
 
 // Load an expansion ROM into memmap_ROM[slot] and fit it in the CPC.

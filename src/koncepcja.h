@@ -1271,6 +1271,9 @@ enum class RomImageError : std::uint8_t {
 std::unique_ptr<byte[]> read_expansion_rom(const std::string& path,
                                            RomImageError& why);
 void fit_expansion_rom(int slot, std::unique_ptr<byte[]> image);
+// Takes the ROM out of `slot` and clears its name in CPC.rom_file. The caller
+// holds the machine.
+void unload_expansion_rom(int slot);
 
 // Fill CPC from the config file. Expansion-device settings land in
 // CPC.devices only; apply_device_config() makes them live.

@@ -87,7 +87,6 @@ extern SDL_Window* mainSDLWindow;
 extern t_CPC CPC;
 extern t_z80regs z80;
 extern t_CRTC CRTC;
-extern t_GateArray GateArray;
 extern t_PSG PSG;
 extern t_drive driveA;
 extern t_drive driveB;
@@ -95,8 +94,6 @@ extern byte* pbRAM;
 extern byte* memmap_ROM[256];
 extern bool g_debug;
 extern byte bit_values[];
-extern byte* pbExpansionROM;
-extern byte* pbROMhi;
 
 extern std::vector<byte> pbTapeImage;
 extern byte* pbTapeImageEnd;
@@ -4035,22 +4032,6 @@ const char* crtc_type_labels[] = {
 // find_ram_index and find_sample_rate_index moved to imgui_ui_testable.h
 
 namespace {
-// Takes the ROM out of `slot`. The caller holds the machine. Same contract as
-// the IPC `rom unload`: repoint BASIC first, unfit the board, and defer the
-// free (a lock-free IPC reader may still hold the old pointer).
-void unload_rom_slot(int slot) {
-  if (GateArray.upper_ROM == static_cast<unsigned char>(slot)) {
-    pbExpansionROM = pbROMhi;
-    if (!(GateArray.ROM_config & 0x08)) {
-      memory_set_read_bank(3, pbExpansionROM);
-    }
-  }
-  subcycle_bridge_attach_rom_slot(slot, nullptr);
-  cpc_defer_free(memmap_ROM[slot]);
-  memmap_ROM[slot] = nullptr;
-  CPC.rom_file[slot] = "";
-}
-
 // Cancel: the slots changed since Settings opened get their old ROM back.
 void restore_rom_slots(const t_CPC& old) {
   if (imgui_state.options_rom_changed.none()) return;
@@ -4062,7 +4043,7 @@ void restore_rom_slots(const t_CPC& old) {
     // "DEFAULT" is AMSDOS, which a 464 does not have (emulator_init()).
     bool const amsdos = name == "DEFAULT";
     if (name.empty() || (amsdos && old.model == 0)) {
-      unload_rom_slot(i);
+      unload_expansion_rom(i);
     } else if (load_expansion_rom_slot(i, amsdos ? "amsdos.rom" : name) != 0 ||
                memmap_ROM[i] == nullptr) {
       imgui_toast_error("Could not put the ROM back in slot " +
@@ -4417,7 +4398,7 @@ void imgui_render_options() {
               CpcPauseLease lease;
               if (imgui_lease_ready(lease)) {
                 imgui_state.options_rom_changed.set(static_cast<size_t>(i));
-                unload_rom_slot(i);
+                unload_expansion_rom(i);
                 lease.restore_run_state();
               }
             }
