@@ -131,6 +131,8 @@ struct Bridge {
   std::vector<uint8_t> fb;  // RGB24 native frame the machine renders into
   HostPresenter presenter;  // the frame -> host surface conversion's caches
   std::vector<uint8_t> rom, amsdos, media;  // machine wiring: must outlive it
+  // A cartridge was fitted to a 6128+.
+  bool plus_cart = false;
   std::vector<uint8_t>
       media_b;  // drive B DSK image (unit 1): also must outlive
   // The file each drive's medium was read from, and so where its writes go
@@ -468,6 +470,18 @@ void attach_host_tape(Bridge& b) {
     LOG_ERROR("subcycle engine: cannot attach the tape");
   }
 }
+
+// The image to fit on the board for ROM number `slot`, or nullptr for none. A
+// Plus cartridge brings its own AMSDOS (page 3, behind number 7) and the stock
+// configuration names amsdos.rom in slot 7 for every model, so the bundled
+// image is not fitted over it.
+const uint8_t* board_rom(const Bridge& b, int slot, const uint8_t* rom16k) {
+  const bool bundled =
+      b.plus_cart && slot == 7 && rom16k != nullptr &&
+      b.amsdos.size() == 0x4000 &&
+      std::memcmp(rom16k, b.amsdos.data(), b.amsdos.size()) == 0;
+  return bundled ? nullptr : rom16k;
+}
 }  // namespace
 
 bool subcycle_bridge_start(const unsigned char* power_on_ram,
@@ -518,10 +532,8 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   }
   pgx_plug(b);  // the PicoGX save channel, when enabled
   b.amsdos = read_file(CPC.rom_path + "/amsdos.rom");
-  // A Plus cartridge brings its own AMSDOS (page 3, behind ROM number 7), so
-  // the bundled image must not be fitted over it.
-  const bool plus_cart = model == 3 && pbCartridgeImage != nullptr;
-  if (!plus_cart) b.machine.attach_amsdos(b.amsdos.data(), b.amsdos.size());
+  b.plus_cart = model == 3 && pbCartridgeImage != nullptr;
+  if (!b.plus_cart) b.machine.attach_amsdos(b.amsdos.data(), b.amsdos.size());
   // Expansion ROM slots the USER asked for ([rom] slotNN, the ROMs dialog,
   // IPC `rom load`). Without this the board's roms[] stays empty and every
   // fitted board — ParaDOS, Utopia, Maxam — falls back to BASIC, so |HELP
@@ -535,11 +547,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // own schedule, which would leave the board reading freed memory.
   for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
     if (CPC.rom_file[slot].empty() || memmap_ROM[slot] == nullptr) continue;
-    // The stock configuration names amsdos.rom in slot 7 for every model.
-    if (plus_cart && slot == 7 && b.amsdos.size() == 0x4000 &&
-        std::memcmp(memmap_ROM[slot], b.amsdos.data(), 0x4000) == 0)
-      continue;
-    b.machine.attach_rom(slot, memmap_ROM[slot]);
+    b.machine.attach_rom(slot, board_rom(b, slot, memmap_ROM[slot]));
   }
   if (!CPC.rom_mf2.empty()) {  // Multiface II (multiface-device.md §6)
     b.mf2rom = read_file(CPC.rom_path + "/" + CPC.rom_mf2);
@@ -2123,13 +2131,14 @@ void subcycle_bridge_attach_cartridge() {
   // the outgoing cartridge's last commit, before its save buffer goes
   pgx_write_pending(g_bridge, true);
   g_bridge.machine.attach_cartridge(pbCartridgeImage.get(), cpr_image_bytes());
+  g_bridge.plus_cart = true;
   pgx_plug(g_bridge);
 }
 
 void subcycle_bridge_attach_rom_slot(int slot, const uint8_t* rom16k) {
   if (!g_bridge.active) return;  // start() attaches every slot on the way up
   if (slot < 0 || slot >= MAX_ROM_SLOTS) return;
-  g_bridge.machine.attach_rom(slot, rom16k);
+  g_bridge.machine.attach_rom(slot, board_rom(g_bridge, slot, rom16k));
 }
 
 void subcycle_bridge_eject_media(uint8_t unit) {
