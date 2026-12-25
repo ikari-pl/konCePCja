@@ -17,6 +17,7 @@
 #include "log.h"
 #include "m4_net_job.h"
 #include "m4board_http.h"
+#include "stringutils.h"
 #include "z80_view.h"
 
 // Upper-ROM bank table owned by the memory subsystem (kon_cpc_ja.cpp).
@@ -154,12 +155,6 @@ std::string m4_host_name(const std::filesystem::path& path) {
 }
 
 namespace {
-std::string upper(std::string s) {
-  for (auto& c : s)
-    c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-  return s;
-}
-
 // Whether `path` is `root` or below it (compared by component).
 bool is_inside(const std::filesystem::path& path,
                const std::filesystem::path& root) {
@@ -179,10 +174,10 @@ std::filesystem::path match_case(const std::filesystem::path& path,
     std::error_code ec;
     std::filesystem::path found = out / part;
     if (!std::filesystem::exists(found, ec)) {
-      std::string const wanted = upper(part.string());
+      std::string const wanted = stringutils::upper(part.string());
       for (std::filesystem::directory_iterator it(out, ec), end;
            !ec && it != end; it.increment(ec)) {
-        if (upper(m4_host_name(it->path())) == wanted) {
+        if (stringutils::upper(m4_host_name(it->path())) == wanted) {
           found = it->path();
           break;
         }
@@ -264,8 +259,8 @@ std::string extract_string(const std::vector<uint8_t>& buf, size_t offset) {
 namespace {
 // Case-insensitive match of `name` against a pattern with * and ?.
 bool wildcard_match(const std::string& pattern, const std::string& name) {
-  std::string const p = upper(pattern);
-  std::string const n = upper(name);
+  std::string const p = stringutils::upper(pattern);
+  std::string const n = stringutils::upper(name);
   size_t pi = 0;
   size_t ni = 0;
   size_t star = std::string::npos;  // last * seen, and where it matched up to
@@ -730,7 +725,7 @@ FILE* container_open_file(const std::string& filename) {
     err.clear();  // listing succeeded — clear for disk_read_file below
     for (const auto& cand : cpc_candidates(filename)) {
       for (const auto& f : files) {
-        if (upper(f.display_name) == upper(cand)) {
+        if (stringutils::upper(f.display_name) == stringutils::upper(cand)) {
           data = disk_read_file(g_m4board.container_drive, f.display_name, err);
           if (err.empty()) goto found;
         }
@@ -1255,7 +1250,8 @@ void cmd_rename() {
     std::filesystem::path target(resolved_new);
     std::filesystem::path const typed =
         std::filesystem::path(newname).filename();
-    if (upper(target.filename().string()) == upper(typed.string()))
+    if (stringutils::upper(target.filename().string()) ==
+        stringutils::upper(typed.string()))
       target.replace_filename(typed);
     std::filesystem::rename(resolved_old, target);
     respond_ok();
@@ -1975,11 +1971,7 @@ void cmd_netsocket() {
     }
   }
   if (slot < 0) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;  // no free slot
-    g_m4board.response_len = 4;
+    respond_socket(false);  // no free slot
     return;
   }
 
@@ -1990,11 +1982,7 @@ void cmd_netsocket() {
     s = M4Board::INVALID_SOCK;
   }
   if (s == M4Board::INVALID_SOCK) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+    respond_socket(false);
     return;
   }
 
@@ -2113,29 +2101,23 @@ void cmd_netsend() {
   uint16_t const data_size = static_cast<uint16_t>(g_m4board.cmd_buf[4]) |
                              (static_cast<uint16_t>(g_m4board.cmd_buf[5]) << 8);
 
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-
   if (slot == 0) {
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+    respond_socket(false);
     return;
   }
 
   g_m4board.sock_info[slot].last_cmd = kSockCmdSend;
   size_t const avail = g_m4board.cmd_buf.size() - 6;
   size_t const to_send = std::min(static_cast<size_t>(data_size), avail);
+  bool ok = true;
   if (to_send > 0) {
     int const sent =
         send(g_m4board.sockets[slot],
              reinterpret_cast<const char*>(g_m4board.cmd_buf.data() + 6),
              static_cast<int>(to_send), kSendFlags);
-    g_m4board.response[3] = (sent > 0) ? 0 : 0xFF;
-  } else {
-    g_m4board.response[3] = 0;
+    ok = sent > 0;
   }
-  g_m4board.response_len = 4;
+  respond_socket(ok);
 }
 }  // namespace
 
@@ -2244,11 +2226,7 @@ void cmd_netbind() {
 
   int const slot = command_socket();
   if (slot == 0) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+    respond_socket(false);
     return;
   }
 
@@ -2283,11 +2261,7 @@ void cmd_netbind() {
   if (bound_port == 0) {
     LOG_ERROR("M4: C_NETBIND failed — no port available near "
               << host_port << " (CPC requested " << cpc_port << ")");
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+    respond_socket(false);
     return;
   }
 
@@ -2300,11 +2274,7 @@ void cmd_netbind() {
            << slot << " CPC port " << cpc_port << " -> host port " << bound_port
            << (was_user ? " (user override)" : " (auto)"));
 
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // success
-  g_m4board.response_len = 4;
+  respond_socket(true);
 }
 }  // namespace
 
@@ -2322,21 +2292,13 @@ void cmd_netlisten() {
 
   int const slot = command_socket();
   if (slot == 0) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+    respond_socket(false);
     return;
   }
 
   int const result = listen(g_m4board.sockets[slot], 1);
   g_m4board.sock_info[slot].listening = result == 0;
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = (result == 0) ? 0 : 0xFF;
-  g_m4board.response_len = 4;
+  respond_socket(result == 0);
   if (result == 0) {
     LOG_INFO("M4: C_NETLISTEN slot " << slot << " listening");
   } else {
@@ -2633,9 +2595,10 @@ void cmd_fstat() {
   if (in_container()) {
     std::string err;
     auto const files = disk_list_files(g_m4board.container_drive, err);
-    auto const it = std::find_if(
-        files.begin(), files.end(),
-        [&](const auto& f) { return upper(f.display_name) == upper(path); });
+    auto const it =
+        std::find_if(files.begin(), files.end(), [&](const auto& f) {
+          return stringutils::upper(f.display_name) == stringutils::upper(path);
+        });
     if (it == files.end()) {
       respond_error("File not found");
       return;
