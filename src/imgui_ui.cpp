@@ -5312,6 +5312,7 @@ void imgui_render_options() {
       // the intent snapshot so cleanExit / MRU write-backs do not undo it.
       koncpc_capture_config_intent();
     }
+    koncpc_mru_forget_deferred();
     // Auto-START only on Save, and only when M4 was just enabled, so a
     // manual "Stop" in the UI stays effective.
     if (save_to_file && g_m4board.enabled && !old_m4_enabled &&

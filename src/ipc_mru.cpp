@@ -40,6 +40,8 @@ void koncpc_mru_save_deferred() {
   koncpc_save_configuration_preserving_intent();
 }
 
+void koncpc_mru_forget_deferred() { g_save_deferred = false; }
+
 std::string ipc_mru_canonical_path(const std::string& path) {
   std::error_code ec;
   auto const abs = std::filesystem::absolute(std::filesystem::path(path), ec);

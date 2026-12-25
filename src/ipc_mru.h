@@ -22,6 +22,10 @@ void koncpc_mru_push(std::vector<std::string>& list, const std::string& path);
 // was pushed while the Settings window was open, when saving had to wait.
 void koncpc_mru_save_deferred();
 
+// Main thread, after Save (the file has the entry) and after Apply (the entry
+// goes with the next save): the next Cancel has nothing to write.
+void koncpc_mru_forget_deferred();
+
 // Which of t_CPC's Recent lists an entry goes on: &t_CPC::mru_disks, ...
 using CpcMruList = std::vector<std::string> t_CPC::*;
 

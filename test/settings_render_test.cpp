@@ -1,6 +1,6 @@
 // The Settings window, driven headlessly: widgets are activated by ID, as a
 // click or the Enter key would, and what Cancel, Apply and Escape leave behind
-// is checked. No test saves: that would write a config file.
+// is checked. What is saved goes to a config file of the test's own.
 
 #include <gtest/gtest.h>
 
@@ -9,12 +9,14 @@
 #include <string>
 #include <vector>
 
+#include "configuration.h"
 #include "headless_imgui.h"
 #include "hw_views.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_state.h"
 #include "imgui_ui.h"
+#include "ipc_mru.h"
 #include "koncepcja.h"
 #include "m4board.h"
 #include "menu_bridge.h"
@@ -25,6 +27,7 @@ extern t_CPC CPC;
 extern t_CRTC CRTC;
 extern video_plugin* vid_plugin;
 extern byte* memmap_ROM[256];
+extern bool g_config_loaded;
 
 namespace {
 
@@ -181,6 +184,50 @@ TEST_F(SettingsRenderTest, CancelLeavesTheMediaAndTheRecentFilesAlone) {
   EXPECT_EQ("new.cdt", CPC.tape.file);
   EXPECT_EQ(std::vector<std::string>{"new.dsk"}, CPC.mru_disks);
   EXPECT_EQ("/new", CPC.current_dsk_path);
+}
+
+// A file loaded beside open Settings goes into the config file at Cancel, and
+// only then: the edits must not go with it.
+TEST_F(SettingsRenderTest, CancelSavesTheRecentFileLoadedMeanwhile) {
+  bool const was_loaded = g_config_loaded;
+  std::string const cfg = write_file("settings.cfg", {'\n'});
+  auto const on_disk = [&cfg](const char* section, const char* key) {
+    config::Config c;
+    c.parseFile(cfg);
+    return c.getStringValue(section, key, "none");
+  };
+  press("Cancel");
+  loadConfiguration(CPC, cfg);
+  CPC.snd_enabled = 0;
+  g_config_loaded = true;
+  koncpc_capture_config_intent();
+
+  imgui_state.show_options = true;
+  draw(3);
+  unsigned int const limit = CPC.limit_speed;
+  press_in_tab("Limit Speed");
+  ASSERT_NE(limit, CPC.limit_speed);
+  koncpc_mru_push(CPC.mru_disks, "/games/one.dsk");
+  EXPECT_EQ("none", on_disk("file", "mru_disk_00"));
+  press("Cancel");
+  EXPECT_EQ("/games/one.dsk", on_disk("file", "mru_disk_00"));
+  EXPECT_EQ(std::to_string(limit), on_disk("system", "limit_speed"));
+
+  // After Apply the entry waits for the next save: not for a Cancel later on,
+  // which would write what was applied.
+  imgui_state.show_options = true;
+  draw(3);
+  press_in_tab("Limit Speed");
+  koncpc_mru_push(CPC.mru_disks, "/games/two.dsk");
+  press("Apply");
+  imgui_state.show_options = true;
+  draw(3);
+  press("Cancel");
+  EXPECT_EQ("/games/one.dsk", on_disk("file", "mru_disk_00"));
+  EXPECT_EQ(std::to_string(limit), on_disk("system", "limit_speed"));
+
+  loadConfiguration(CPC, "");  // the baseline and the file of no session
+  g_config_loaded = was_loaded;
 }
 
 TEST_F(SettingsRenderTest, ClosingLeavesABreakpointStopAlone) {
