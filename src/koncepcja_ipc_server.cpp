@@ -55,6 +55,7 @@
 #include "crtc_types.h"
 #include "data_areas.h"
 #include "debug_timers.h"
+#include "disasm_export.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
 #include "disk_sector_editor.h"
@@ -3609,92 +3610,12 @@ std::string handle_command(const std::string& line) {
             return kSurplusWords;
         }
 
-        std::ostringstream oss;
-        char buf[32];
-        snprintf(buf, sizeof(buf), "$%04X", start_addr);
-        oss << "; Disassembly export from konCePCja\n";
-        oss << "org " << buf << "\n\n";
-
-        // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-        // mutated (out-param/compound-assign/loop/reference)
-        DisassembledCode code;
-        std::vector<dword> entry_points;
-        word pos = static_cast<word>(start_addr);
-        word const end_pos = static_cast<word>(end_addr);
-
-        while (pos <= end_pos) {
-          // Emit symbol label if present
-          if (with_symbols) {
-            std::string const sym = g_symfile.lookupAddr(pos);
-            if (!sym.empty()) oss << sym << ":\n";
-          }
-
-          // Check data areas first
-          std::optional<DataArea> const da = g_data_areas.find(pos);
-          if (da) {
-            int const remaining =
-                static_cast<int>(da->end) - static_cast<int>(pos) + 1;
-            int const max_bytes = (da->type == DataType::TEXT) ? 64 : 8;
-            int buf_len = std::min(remaining, max_bytes);
-            // Don't exceed end of export range
-            if (pos + buf_len - 1 > end_pos) buf_len = end_pos - pos + 1;
-            std::vector<uint8_t> membuf(buf_len);
-            for (int mi = 0; mi < buf_len; mi++) {
-              membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
-            }
-            int line_bytes = 0;
-            std::string const formatted = DataAreaManager::format_area(
-                *da, pos, membuf.data(), membuf.size(), line_bytes);
-            oss << "  " << formatted;
-            // Add hex comment
-            oss << "  ; ";
-            snprintf(buf, sizeof(buf), "%04X:", static_cast<unsigned>(pos));
-            oss << buf;
-            for (int mi = 0; mi < line_bytes && mi < 8; mi++) {
-              snprintf(buf, sizeof(buf), " %02X", membuf[mi]);
-              oss << buf;
-            }
-            oss << "\n";
-            if (line_bytes == 0) line_bytes = 1;
-            // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable
-            // is mutated (out-param/compound-assign/loop/reference)
-            unsigned int next = static_cast<unsigned int>(pos) + line_bytes;
-            if (next > 0xFFFF || next > end_addr + 1u) break;
-            pos = static_cast<word>(next);
-          } else {
-            auto line = disassemble_one(pos, code, entry_points);
-            code.lines.insert(line);
-            std::string instr = disassembled_source(line);
-            // Replace hex refs with symbol names if requested
-            if (with_symbols && !line.ref_address_string_.empty()) {
-              std::string const sym = g_symfile.lookupAddr(line.ref_address_);
-              if (!sym.empty()) {
-                auto ref_pos = instr.find(line.ref_address_string_);
-                if (ref_pos != std::string::npos) {
-                  instr.replace(ref_pos, line.ref_address_string_.size(), sym);
-                }
-              }
-            }
-            oss << "  " << instr;
-            // Add hex byte comment
-            oss << "  ; ";
-            snprintf(buf, sizeof(buf), "%04X:", static_cast<unsigned>(pos));
-            oss << buf;
-            int const sz = line.Size();
-            for (int bi = 0; bi < sz; bi++) {
-              snprintf(buf, sizeof(buf), " %02X",
-                       z80_read_mem(static_cast<word>(pos + bi)));
-              oss << buf;
-            }
-            oss << "\n";
-            unsigned int const next =
-                static_cast<unsigned int>(pos) + line.Size();
-            if (next > 0xFFFF || next > end_addr + 1u) break;
-            pos = static_cast<word>(next);
-          }
-        }
-
-        std::string const result = oss.str();
+        DisasmSymbolAt symbol_at;
+        if (with_symbols)
+          symbol_at = [](word addr) { return g_symfile.lookupAddr(addr); };
+        std::string const result = disasm_export_source(
+            static_cast<word>(start_addr), static_cast<word>(end_addr),
+            symbol_at, /*with_bytes=*/true);
         if (!path.empty()) {
           // Reject path traversal
           for (const auto& comp : std::filesystem::path(path)) {
@@ -3705,6 +3626,7 @@ std::string handle_command(const std::string& line) {
           f << result;
           f.close();
           if (!f) return "ERR 500 write-failed " + path + "\n";
+          char buf[32];
           snprintf(buf, sizeof(buf), "%u",
                    static_cast<unsigned>(result.size()));
           return std::string("OK written ") + buf + " bytes to " + path + "\n";
@@ -6595,70 +6517,34 @@ std::string handle_command(const std::string& line) {
       }
       if (pattern.empty()) return "ERR 400 empty-pattern\n";
 
+      if (submode == "asm") {
+        // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
+        // mutated (out-param/compound-assign/loop/reference)
+        DisassembledCode code;
+        std::vector<dword> entry_points;
+        auto const results = search_instructions(
+            [&](uint16_t addr) {
+              auto const line = disassemble_one(addr, code, entry_points);
+              return InstructionText{line.instruction_, line.Size()};
+            },
+            pattern, 256);
+        std::ostringstream resp;
+        resp << "OK";
+        for (const auto& r : results) {
+          resp << " " << std::hex << std::uppercase << std::setfill('0')
+               << std::setw(4) << r.address << " " << r.context;
+        }
+        resp << "\n";
+        return resp.str();
+      }
+
       SearchMode mode;
       if (submode == "hex")
         mode = SearchMode::HEX;
       else if (submode == "text")
         mode = SearchMode::TEXT;
-      else if (submode == "asm")
-        mode = SearchMode::ASM;
       else
         return "ERR 400 bad-search-mode (hex|text|asm)\n";
-
-      if (mode == SearchMode::ASM) {
-        // ASM mode uses disassembly infrastructure directly
-        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): copy is
-        // mutated after initialization (clang-tidy FP)
-        std::string lower_pattern = pattern;
-        for (auto& c : lower_pattern)
-          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        std::ostringstream resp;
-        resp << "OK";
-        int found = 0;
-        // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-        // mutated (out-param/compound-assign/loop/reference)
-        DisassembledCode dummy;
-        std::vector<dword> dummy_eps;
-        for (unsigned int addr = 0; addr <= 0xFFFF && found < 256;) {
-          auto line = disassemble_one(addr, dummy, dummy_eps);
-          std::string lower_instr = line.instruction_;
-          for (auto& c : lower_instr)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          bool match = false;
-          // Glob match with ? for single char and * for any sequence
-          size_t gpi = 0, gti = 0;
-          size_t const plen = lower_pattern.size();
-          size_t const tlen = lower_instr.size();
-          size_t star_p = std::string::npos, star_t = 0;
-          while (gti < tlen) {
-            if (gpi < plen && (lower_pattern[gpi] == lower_instr[gti] ||
-                               lower_pattern[gpi] == '?')) {
-              gpi++;
-              gti++;
-            } else if (gpi < plen && lower_pattern[gpi] == '*') {
-              star_p = gpi++;
-              star_t = gti;
-            } else if (star_p != std::string::npos) {
-              gpi = star_p + 1;
-              gti = ++star_t;
-            } else {
-              break;
-            }
-          }
-          while (gpi < plen && lower_pattern[gpi] == '*') gpi++;
-          match = (gpi == plen && gti == tlen);
-          if (match) {
-            resp << " " << std::hex << std::uppercase << std::setfill('0')
-                 << std::setw(4) << addr << " " << line.instruction_;
-            found++;
-          }
-          int sz = line.Size();
-          sz = std::max(sz, 1);
-          addr += static_cast<unsigned int>(sz);
-        }
-        resp << "\n";
-        return resp.str();
-      }
 
       if (mode == SearchMode::HEX) {
         // The engine skips what it cannot read; here that is a mistake to
