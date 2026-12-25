@@ -6504,10 +6504,10 @@ def test_reset_during_boot_never_crashes():
     hammers 'reset' and 'mem read' blind from t=0 - so connections land in
     the window - and requires the emulator to survive, answer ping, and
     quit cleanly; refusals with ERR 409 machine-not-ready are counted and
-    reported. A reset in the window waits up to 1 s for the boot to build the
-    machine and then succeeds, so zero 409s is the expected result here - the
-    unit test PreInitCommandsNeverCrashOnANullMachine covers the refusal (and
-    the wait before it) deterministically.
+    reported. A command in the window waits up to 10 s for the machine and
+    then runs, so zero 409s is the expected result here - the unit tests
+    IpcServerTest.CommandsWaitForTheStart and
+    PreInitCommandsNeverCrashOnANullMachine cover the wait and the refusal.
     Pre-fix the same hammer SIGSEGV'd roughly half of the launches.
     """
     print("Running boot-window crash test...")
@@ -6667,8 +6667,8 @@ def test_reset_during_boot_never_crashes():
               "time, the boot window was never exercised")
         return False
     if total_409:
-        print(f"  note: {total_409} machine-not-ready replies (a reset waits up "
-              f"to 1 s for the boot, so these mean the machine took longer)")
+        print(f"  note: {total_409} machine-not-ready replies (a command waits "
+              f"up to 10 s for the boot, so the machine took longer)")
     print("PASS: boot-window commands never crash")
     return True
 

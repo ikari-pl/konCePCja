@@ -40,14 +40,14 @@ emulator through the browser. A line that is an HTTP request line (`GET /...`,
 `ERR 400 http-not-supported` and the connection is closed; neither that line
 nor anything after it is run.
 
-The server starts listening before the machine is built (`emulator_init()` runs
-afterwards), so there is a short startup window in which machine state does not
-exist yet (beads-nzhe: commands touching it used to SIGSEGV on the null machine).
-Now `reset` waits up to 1 s for the machine to be built (a reset sent the
-moment the port opens usually needs only milliseconds of that) and is refused
-with `ERR 409 machine-not-ready` if it still is not; `gfx view|paint` are refused with `ERR 409 machine-not-ready` at once; memory reads return open bus (`FF`) and memory
-writes are dropped; `load` of a `.bin` is refused with `ERR 500 load-bin`.
-Machine-free commands (`ping`, `quit`, …) answer as always. `mem read` caps
+The server starts listening before the configuration is loaded and the machine
+built. `ping`, `version`, `help` and `commands` answer at once. Every other
+command (`quit` too) waits until the start is over, normally well under a
+second, and then runs; one that has waited 10 s is refused with
+`ERR 409 machine-not-ready` and is not run. A machine that failed to rebuild
+later on (`config apply`) refuses `reset` (after 1 s) and `gfx view|paint` with
+the same error, reads as open bus (`FF`), drops memory writes and refuses
+`load` of a `.bin` with `ERR 500 load-bin`. `mem read` caps
 `len` at 4 MiB and `mem fill`/`mem compare` at 64K (`ERR 400 len …`), since
 addresses wrap at 64K and an unbounded len only meant an unbounded reply
 blocking the single-threaded server.
@@ -339,7 +339,7 @@ entry added and delete a watchpoint by its row. So in a frontend:
 | `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are saved as `disk eject` saves them |
 | `pause` | Pause emulation |
 | `run` | Resume emulation. `ERR 409 pause-lease-held` if a pause lease still owns the machine |
-| `reset` | Hard reset the CPC (see the startup-window note above: before the machine is built it waits up to 1 s for it, then answers `ERR 409 machine-not-ready`) |
+| `reset` | Hard reset the CPC (see the note on the start above) |
 
 ## Run tier
 

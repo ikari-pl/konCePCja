@@ -980,9 +980,10 @@ bool cpc_stopped();
 // True when the board is running: after subcycle_bridge_start() at boot (not
 // merely once emulator_init() has allocated memory: the slots are loaded and
 // the board started after init, outside its lease), or in unit tests when a
-// bridge machine is up without init. The text IPC server listens before init,
-// so commands can arrive in the startup window; while this is false the
-// commands that would dereference null machine state are refused
+// bridge machine is up without init. The text IPC server listens before init
+// but runs no command that needs the machine before it is up
+// (ipc_hold_commands()). While this is false (a machine that failed to
+// rebuild) the commands that would dereference null machine state are refused
 // with ERR 409 machine-not-ready (reset; gfx view/paint), and the memory
 // views fall back to open-bus reads / dropped writes instead of touching null
 // banks (beads-nzhe). emulator_reset() itself fails closed on the init flag

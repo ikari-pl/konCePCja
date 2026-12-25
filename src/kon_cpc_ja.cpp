@@ -2597,9 +2597,10 @@ bool cpc_stopped() {
 
 bool cpc_machine_ready() {
   // The board is running. At boot that is after subcycle_bridge_start(), not
-  // when emulator_init() sets the memory flag: koncpc_main releases its init
-  // lease and then runs loadSlots() and the bridge start without one, so a
-  // reset let through on the flag alone would run beside them. A rebuild stops
+  // when emulator_init() sets the memory flag: loadSlots() and the bridge
+  // start still follow, and no command runs beside them (ipc_hold_commands()).
+  // The answer is only good on the main thread, or under a lease that is
+  // idle: the bridge's flag is a plain bool. A rebuild stops
   // the bridge under its own lease; a unit test may run a bridge machine
   // without init, which counts too.
   return subcycle_bridge_active();
@@ -6511,6 +6512,9 @@ int koncpc_main(int argc, char** argv) {
 
   // The text port can accept window requests before video_init() starts.
   if (!g_headless && !connect) ipc_expect_window();
+  // The port answers `ping` from here on; the rest waits for
+  // ipc_release_commands(), so nothing below runs beside a command.
+  ipc_hold_commands();
   g_ipc->start();
 
   // Telnet console — CPC text mirror on IPC+1. A frontend has no CPC text.
@@ -6700,6 +6704,7 @@ int koncpc_main(int argc, char** argv) {
     koncpc_setup_macos_menu();
 #endif
     koncpc_connect_start();
+    ipc_release_commands();
     emit_startup_manifest(config_file);
     koncpc_connect_main_loop();
   }
@@ -6716,14 +6721,11 @@ int koncpc_main(int argc, char** argv) {
   CPC.InputMapper = new InputMapper(&CPC);
 
   // emulator_init must be called before loading files as they require
-  // pbGPBuffer to be initialized. The IPC server is already listening
-  // (g_ipc->start() above), so hold a pause lease across the first build: it
-  // serializes against the rom load/unload/info handlers' leases and keeps a
-  // concurrent command from freeing memmap_ROM entries this init frees, or
-  // planting a bank pointer at an image mid-free (beads-nzhe). Pre-init the
-  // Z80 thread does not exist and g_z80_idle is true, so the lease is idle
-  // immediately; the boot emulator_reset() at the end of init nests on the
-  // same thread, exactly as in koncpc_rebuild_machine().
+  // pbGPBuffer to be initialized. No server runs a command yet
+  // (ipc_hold_commands()); the lease is what emulator_init() has in
+  // koncpc_rebuild_machine() too. The Z80 thread does not exist and
+  // g_z80_idle is true, so it is idle at once, and the emulator_reset() at
+  // the end of init nests on the same thread.
   int init_err;
   {
     CpcPauseLease lease;
@@ -6839,6 +6841,7 @@ int koncpc_main(int argc, char** argv) {
     g_z80_thread = std::thread(z80_thread_main);
   }
 #endif
+  ipc_release_commands();
 
   dword nextMouseReset = 0;
   // Whether this loop of emulation should release the joystick axis for mouse

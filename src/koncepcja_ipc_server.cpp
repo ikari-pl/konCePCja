@@ -802,6 +802,20 @@ bool is_window_key(const std::string& key) {
 }
 }  // namespace
 
+namespace {
+std::atomic<bool> g_commands_held{false};
+std::atomic<std::chrono::milliseconds> g_commands_patience{kIpcStartPatience};
+}  // namespace
+
+void ipc_hold_commands(std::chrono::milliseconds patience) {
+  g_commands_patience.store(patience, std::memory_order_relaxed);
+  g_commands_held.store(true, std::memory_order_release);
+}
+
+void ipc_release_commands() {
+  g_commands_held.store(false, std::memory_order_release);
+}
+
 void ipc_expect_window() {
   std::scoped_lock const lock(g_ipc_window.mutex);
   g_ipc_window.state = IpcWindowPending::State::Starting;
@@ -2601,10 +2615,10 @@ std::string handle_command(const std::string& line) {
       return ok_with_context();
     }
     if (cmd == "reset") {
-      // A reset sent the moment the port opens usually beats emulator_init()
-      // by milliseconds: give the boot up to 1 s to build the machine before
-      // refusing. The wait holds no lease (init needs none of ours), and the
-      // check under the lease below stays the one that decides.
+      // No client gets here before the machine is built (dispatch()). One
+      // that is being rebuilt has up to 1 s before the reset is refused. The
+      // wait holds no lease (the rebuild needs none of ours), and the check
+      // under the lease below stays the one that decides.
       auto const ready_by =
           std::chrono::steady_clock::now() + std::chrono::seconds(1);
       while (!cpc_machine_ready() && !ipc_server_stopping() &&
@@ -7814,6 +7828,35 @@ int ipc_event_mem_addresses(uint16_t* out, int max) {
 }
 
 namespace {
+// The commands that touch neither the configuration nor the machine.
+bool answers_during_start(const std::string& line) {
+  auto const words = split_ws(line);
+  if (words.empty()) return true;
+  const std::string& cmd = words[0];
+  return cmd == "ping" || cmd == "version" || cmd == "help" ||
+         cmd == "commands";
+}
+}  // namespace
+
+std::string KoncepcjaIpcServer::dispatch(const std::string& line) const {
+  auto const held = [] {
+    return g_commands_held.load(std::memory_order_acquire);
+  };
+  if (held() && !answers_during_start(line)) {
+    // No lease and no lock: the start waits for nothing of ours.
+    auto const give_up = std::chrono::steady_clock::now() +
+                         g_commands_patience.load(std::memory_order_relaxed);
+    while (held()) {
+      if (!running.load()) return "ERR 503 shutting-down\n";
+      if (std::chrono::steady_clock::now() >= give_up)
+        return "ERR 409 machine-not-ready\n";
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  return handle_command(line);
+}
+
+namespace {
 // How long a wait on a socket lasts before the server looks at its stop flag.
 constexpr int kStopCheckMs = 200;
 // A client that sends nothing for this long is dropped.
@@ -7952,7 +7995,7 @@ void KoncepcjaIpcServer::run() {
             client_quit = true;
             break;
           }
-          auto reply = handle_command(cmd);
+          auto reply = dispatch(cmd);
           (void)send_reply(client, reply, running);
         }
         if (client_quit) break;
@@ -7966,7 +8009,7 @@ void KoncepcjaIpcServer::run() {
       auto cmds = split_semicolons(buffer);
       for (const auto& cmd : cmds) {
         if (cmd == "disconnect") break;
-        auto reply = handle_command(cmd);
+        auto reply = dispatch(cmd);
         (void)send_reply(client, reply, running);
       }
     }
