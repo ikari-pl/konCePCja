@@ -1296,6 +1296,22 @@ TEST_F(DebuggerKeys, DevToolsShownAgainHasTheWindowsItWasHiddenWith) {
   imgui_state.show_devtools = false;
 }
 
+// A preset chosen while DevTools is hidden shows its own windows, not the ones
+// DevTools was hidden with as well.
+TEST_F(DebuggerKeys, APresetReplacesTheWindowsDevToolsWasHiddenWith) {
+  ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+  host_.set_debugger_visible(true);
+  *g_devtools_ui.window_ptr("assembler") = true;
+  host_.set_debugger_visible(false);
+  gui_.frame([] { workspace_apply_preset(WorkspacePreset::IDE); });
+  EXPECT_TRUE(imgui_state.show_devtools);
+  g_devtools_ui.reopen_hidden_windows();  // the next frame's bar does this
+  EXPECT_TRUE(g_devtools_ui.is_window_open("symbols"));
+  EXPECT_FALSE(g_devtools_ui.is_window_open("assembler"));
+  g_devtools_ui.close_all_windows();
+  imgui_state.show_devtools = false;
+}
+
 TEST_F(DevToolsRenderTest, NewWindowsOpenBelowTheBars) {
   bool const was = imgui_state.show_devtools;
   imgui_state.show_devtools = true;

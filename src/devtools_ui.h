@@ -57,6 +57,7 @@ class DevToolsUI {
   // is as it was. Any thread, as set_debugger_visible() is.
   void hide_windows();
   void reopen_hidden_windows();
+  void forget_hidden_windows();
 
   // Per-window render timing (microseconds, updated each frame)
   static constexpr int NUM_WINDOWS = 18;

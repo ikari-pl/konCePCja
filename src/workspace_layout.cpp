@@ -284,6 +284,8 @@ void workspace_apply_preset(WorkspacePreset preset) {
       break;
   }
 
+  // The preset is the whole set: what DevTools was hidden with stays closed.
+  if (!imgui_state.show_devtools) g_devtools_ui.forget_hidden_windows();
   // Ensure DevTools toolbar is visible so windowed panels render
   imgui_state.show_devtools = true;
 

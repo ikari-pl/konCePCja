@@ -250,6 +250,8 @@ void DevToolsUI::hide_windows() {
   if (open != 0) hidden_windows_.store(open);
 }
 
+void DevToolsUI::forget_hidden_windows() { hidden_windows_.store(0); }
+
 void DevToolsUI::reopen_hidden_windows() {
   std::uint32_t const open = hidden_windows_.exchange(0);
   for (int i = 0; i < kDevToolsWindowCount; ++i)
