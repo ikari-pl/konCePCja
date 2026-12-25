@@ -13,7 +13,6 @@
 #include <functional>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -1773,16 +1772,9 @@ kcpc::Status kcpc_host_keys_release() {
   return Status::kOk;
 }
 
-namespace {
-// The keys a controller's TEXT presses with ~+KEY~ and has not released.
-std::mutex g_text_held_mutex;
-std::set<std::uint16_t> g_text_held;
-}  // namespace
-
 kcpc::Status kcpc_host_text(const std::string& text, std::uint32_t& pending,
                             std::string& message) {
-  std::scoped_lock const lock(g_text_held_mutex);
-  std::string error = g_autotype_queue.enqueue(text, &g_text_held);
+  std::string error = g_autotype_queue.enqueue(text, AutoTypeOrigin::kRemote);
   if (!error.empty()) {
     message = std::move(error);
     return Status::kBadPayload;
@@ -1791,11 +1783,7 @@ kcpc::Status kcpc_host_text(const std::string& text, std::uint32_t& pending,
   return Status::kOk;
 }
 
-void kcpc_host_text_release() {
-  std::scoped_lock const lock(g_text_held_mutex);
-  g_autotype_queue.enqueue_releases(g_text_held);
-  g_text_held.clear();
-}
+void kcpc_host_text_release() { g_autotype_queue.release_remote_keys(); }
 
 kcpc::Status kcpc_host_mouse(int dx, int dy, bool set_buttons,
                              std::uint8_t buttons) {

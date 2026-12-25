@@ -18,7 +18,14 @@ struct AutoTypeAction {
   Type type;
   uint16_t cpc_key;  // CPC_KEYS enum value; for COMMAND, the KONCPC_* code
   int pause_frames;  // for PAUSE type
+  // KEY_PRESS of a text a remote controller sent.
+  bool remote = false;
+  // KEY_RELEASE that clear() keeps while its key is down.
+  bool keep = false;
 };
+
+// Who queued a text. An enum, not a bool, so that no other argument converts.
+enum class AutoTypeOrigin : std::uint8_t { kHost, kRemote };
 
 // Callback type for applying a key press/release.
 // Parameters: cpc_key (CPC_KEYS enum value), pressed (true=press,
@@ -33,14 +40,13 @@ using AutoTypeCmdFunc = std::function<bool(uint16_t koncpc_cmd)>;
 class AutoTypeQueue {
  public:
   // Parse WinAPE ~KEY~ syntax into action queue.
-  // Returns empty string on success, error message on failure. `held`, when
-  // given, is kept up to date with the keys the text leaves down: ~+KEY~ adds
-  // one, ~-KEY~ takes it out.
+  // Returns empty string on success, error message on failure.
   std::string enqueue(const std::string& text,
-                      std::set<uint16_t>* held = nullptr);
+                      AutoTypeOrigin origin = AutoTypeOrigin::kHost);
 
-  // Queues a release of each of these keys, behind what is already queued.
-  void enqueue_releases(const std::set<uint16_t>& keys);
+  // Queues a release of each key that kRemote text holds down with ~+KEY~, or
+  // will once what is queued is typed. clear() does not drop these.
+  void release_remote_keys();
 
   // Parse the legacy autocmd encoding into the action queue: plain chars type
   // themselves, '\a'+char is a CPC special key, '\f'+char is an emulator
@@ -76,7 +82,7 @@ class AutoTypeQueue {
   bool is_active() const;
   size_t remaining() const;
 
-  // Clear queue
+  // Drops what is queued, but for the releases release_remote_keys() owes.
   void clear();
 
   // Access internal queue for testing — returns a copy for thread safety
@@ -91,6 +97,8 @@ class AutoTypeQueue {
 
  private:
   std::deque<AutoTypeAction> queue_;
+  // The keys tick() pressed for a kRemote ~+KEY~ and has not released.
+  std::set<uint16_t> remote_down_;
   int pause_counter_ = 0;
   // For CHAR_PRESS_RELEASE: press on one frame, release on next
   bool awaiting_release_ = false;

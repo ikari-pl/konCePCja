@@ -1512,7 +1512,8 @@ is never `BUSY`.
   down. It does not release keys another source holds: a client that only
   debugs must not let go of a key the user is holding by disconnecting. Text
   already queued by `TEXT` is typed to its end. A key it leaves down (`~+SHIFT~`
-  with no `~-SHIFT~`) is then released too.
+  with no `~-SHIFT~`) is then released too, also when the queued text is
+  cleared before it is typed.
 - **`TEXT` (`0x0402`)** — controller. Request: `str text`. Queued on the
   `AutoTypeQueue`, with the same `~KEY~` tokens as the text IPC's
   `input type` (`~RETURN~`, `~+SHIFT~` and `~-SHIFT~` to hold and release a

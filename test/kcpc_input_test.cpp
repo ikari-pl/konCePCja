@@ -138,6 +138,22 @@ TEST_F(KcpcHostInputTest, TextGoesOntoTheAutoTypeQueue) {
   EXPECT_EQ(pending, 11U);
 }
 
+TEST_F(KcpcHostInputTest, AKeyTextHoldsIsReleasedAfterTheQueueWasCleared) {
+  std::uint32_t pending = 0;
+  std::string message;
+  g_autotype_queue.clear();
+  ASSERT_EQ(kcpc_host_text("~+SHIFT~aaaa~-SHIFT~", pending, message),
+            Status::kOk);
+  g_autotype_queue.tick([](std::uint16_t, bool) {});  // SHIFT goes down
+  g_autotype_queue.clear();
+  kcpc_host_text_release();
+  int releases = 0;
+  while (g_autotype_queue.is_active())
+    g_autotype_queue.tick(
+        [&releases](std::uint16_t, bool pressed) { releases += !pressed; });
+  EXPECT_EQ(releases, 1);
+}
+
 TEST_F(KcpcHostInputTest, TextTheQueueCannotParseQueuesNothing) {
   std::uint32_t pending = 99;
   std::string message;

@@ -48,19 +48,60 @@ TEST_F(AutoTypeTest, BasicText) {
   EXPECT_EQ(actions[4].cpc_key, static_cast<uint16_t>(CPC_O));
 }
 
-TEST_F(AutoTypeTest, WhatATextLeavesDownIsKnownAndCanBeReleased) {
-  std::set<uint16_t> held;
-  EXPECT_EQ("", queue.enqueue("~+SHIFT~a~+CTRL~b~-CTRL~", &held));
-  ASSERT_EQ(1u, held.size());
+namespace {
+// Ticks until the queue is done and returns the keys still down.
+std::set<uint16_t> type_all(AutoTypeQueue& queue, std::set<uint16_t> down) {
+  while (queue.is_active()) {
+    queue.tick([&down](uint16_t key, bool pressed) {
+      if (pressed)
+        down.insert(key);
+      else
+        down.erase(key);
+    });
+  }
+  return down;
+}
+}  // namespace
+
+TEST_F(AutoTypeTest, WhatRemoteTextLeavesDownIsReleased) {
+  EXPECT_EQ("",
+            queue.enqueue("~+SHIFT~a~+CTRL~b~-CTRL~", AutoTypeOrigin::kRemote));
   size_t const before = queue.actions().size();
-  queue.enqueue_releases(held);
-  auto const actions = queue.actions();
-  ASSERT_EQ(before + 1, actions.size());
-  EXPECT_EQ(AutoTypeAction::KEY_RELEASE, actions.back().type);
-  EXPECT_EQ(*held.begin(), actions.back().cpc_key);
-  // A later text that lets go of it leaves nothing.
-  EXPECT_EQ("", queue.enqueue("~-SHIFT~", &held));
-  EXPECT_TRUE(held.empty());
+  queue.release_remote_keys();
+  EXPECT_EQ(before + 1, queue.actions().size()) << "CTRL needs no release";
+  queue.release_remote_keys();
+  EXPECT_EQ(before + 1, queue.actions().size()) << "released twice";
+  EXPECT_TRUE(type_all(queue, {}).empty());
+}
+
+TEST_F(AutoTypeTest, HostTextKeepsItsKeysDown) {
+  EXPECT_EQ("", queue.enqueue("~+SHIFT~a"));
+  queue.release_remote_keys();
+  EXPECT_EQ(1u, type_all(queue, {}).size());
+}
+
+// The queue may be cleared before the controller leaves, or after it.
+TEST_F(AutoTypeTest, ClearingTheQueueDoesNotLoseAReleaseOfARemoteKey) {
+  for (bool const clear_first : {true, false}) {
+    for (std::string const text : {"~+SHIFT~aaaa~-SHIFT~", "~+SHIFT~aaaa"}) {
+      EXPECT_EQ("", queue.enqueue(text, AutoTypeOrigin::kRemote));
+      std::set<uint16_t> down;
+      queue.tick([&down](uint16_t key, bool) { down.insert(key); });
+      ASSERT_EQ(1u, down.size());
+      if (clear_first) queue.clear();
+      queue.release_remote_keys();
+      if (!clear_first) queue.clear();
+      EXPECT_EQ(1u, queue.remaining()) << text;
+      EXPECT_TRUE(type_all(queue, down).empty()) << text << clear_first;
+    }
+  }
+}
+
+TEST_F(AutoTypeTest, ClearingOwesNothingForAKeyNeverPressed) {
+  EXPECT_EQ("", queue.enqueue("~+SHIFT~a", AutoTypeOrigin::kRemote));
+  queue.release_remote_keys();
+  queue.clear();
+  EXPECT_FALSE(queue.is_active());
 }
 
 TEST_F(AutoTypeTest, LowercaseText) {
