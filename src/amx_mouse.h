@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include "types.h"
@@ -26,10 +27,12 @@ struct AMXMouse {
   bool enabled = false;
   float accum_x = 0;  // sub-pixel accumulator X (float for SDL3 deltas)
   float accum_y = 0;  // sub-pixel accumulator Y
-  int mickey_x = 0;   // whole-pixel mickeys pending for CPC
-  int mickey_y = 0;
-  uint8_t buttons = 0;         // SDL button state (not CPC-inverted)
-  bool row9_selected = false;  // true when CPC is selecting row 9
+  // Whole-pixel mickeys pending for the CPC: the main thread adds, the frame
+  // runner takes them (sync_amx_mouse in subcycle_bridge.cpp).
+  std::atomic<int> mickey_x{0};
+  std::atomic<int> mickey_y{0};
+  std::atomic<uint8_t> buttons{0};  // SDL button state (not CPC-inverted)
+  bool row9_selected = false;       // true when CPC is selecting row 9
   bool row9_was_deselected =
       false;  // set when row deselected, cleared on reselect
 };

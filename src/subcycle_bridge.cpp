@@ -1351,9 +1351,11 @@ void sync_symbiface(Bridge& b) {
       to_bcd(lt->tm_year % 100)};
   b.machine.symbiface_rtc_time(regs);
   auto& mo = g_symbiface.mouse;
-  while (mo.tail != mo.head) {
-    b.machine.symbiface_mouse_packet(mo.fifo[mo.tail]);
-    mo.tail = (mo.tail + 1) % SF2_Mouse::FIFO_SIZE;
+  int tail = mo.tail;
+  while (tail != mo.head) {
+    b.machine.symbiface_mouse_packet(mo.fifo[tail]);
+    tail = (tail + 1) % SF2_Mouse::FIFO_SIZE;
+    mo.tail = tail;
   }
 }
 
@@ -1631,9 +1633,8 @@ void sync_smartwatch(Bridge& b) {
 // legacy accumulator (amx-mouse-device.md §3).
 void sync_amx_mouse(Bridge& b) {
   if (!g_amx_mouse.enabled) return;
-  const int mx = g_amx_mouse.mickey_x, my = g_amx_mouse.mickey_y;
-  g_amx_mouse.mickey_x -= mx;
-  g_amx_mouse.mickey_y -= my;
+  const int mx = g_amx_mouse.mickey_x.exchange(0);
+  const int my = g_amx_mouse.mickey_y.exchange(0);
   b.machine.amx_mouse_feed(mx, my, g_amx_mouse.buttons);
 }
 
