@@ -989,8 +989,7 @@ endif
 	# After signing, so the check sees what ships.
 	tools/macos_bundle_libs.sh --check $(BUNDLE_DIR) $(TARGET)
 	codesign --verify --deep --strict $(BUNDLE_DIR)
-	# Retry hdiutil up to 3 times: it occasionally fails with "Resource Busy"
-	for i in 1 2 3; do hdiutil create -volname konCePCja-$(VERSION) -srcfolder $(BUNDLE_DIR) -ov -format UDZO release/koncepcja-macos-bundle/konCePCja.dmg && break || sleep 5; done
+	tools/make_dmg.sh $(BUNDLE_DIR) release/koncepcja-macos-bundle/konCePCja.dmg konCePCja-$(VERSION)
 
 clang-tidy:
 	if $(CLANG_TIDY) $(FORMAT_SOURCES) -header-filter=src/* -- $(COMMON_CFLAGS) | grep "."; then false; fi
