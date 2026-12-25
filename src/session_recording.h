@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include "recording_file.h"
+
 // konCePCja Session Recording (.ksr format)
 //
 // File layout:
@@ -87,6 +89,7 @@ class SessionRecorder {
 
   // Recording state
   FILE* rec_file_ = nullptr;
+  RecordingFile out_;
   std::string error_;
   uint8_t prev_rows_[16] = {0};
   bool have_prev_rows_ = false;

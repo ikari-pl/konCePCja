@@ -82,7 +82,7 @@ std::string AviRecorder::start(const std::string& path, int quality,
     return "bad frame size";
   }
 
-  file_ = fopen(path.c_str(), "wb");
+  file_ = out_.open(path);
   if (!file_) {
     return std::string("cannot open file: ") + strerror(errno);
   }
@@ -115,7 +115,7 @@ std::string AviRecorder::start(const std::string& path, int quality,
   if (!write_headers()) {
     std::string const why = error();
     close_file();
-    std::remove(path.c_str());
+    out_.discard();
     std::scoped_lock const info(info_mutex_);
     path_.clear();
     return why;
@@ -146,7 +146,7 @@ std::string AviRecorder::start(const std::string& path, int quality,
       slots_.clear();
     }
     close_file();
-    std::remove(path.c_str());
+    out_.discard();
     std::scoped_lock const info(info_mutex_);
     path_.clear();
     return std::string("cannot start the writer thread: ") + e.what();
@@ -400,6 +400,10 @@ void AviRecorder::finish_file() {
   }
   close_file();
   if (io_failed_) salvage_file();
+  std::string const kept = out_.commit();
+  if (kept.empty()) return;
+  std::scoped_lock const info(info_mutex_);
+  error_ += error_.empty() ? kept : "; " + kept;
 }
 
 // After a failed write, make what did land playable, best effort: the index
@@ -412,7 +416,7 @@ void AviRecorder::finish_file() {
 // failed stream still buffered is written over what this writes.
 void AviRecorder::salvage_file() {
   if (movi_start_ == 0) return;  // the headers never made it
-  FILE* f = fopen(current_path().c_str(), "r+b");
+  FILE* f = fopen(out_.work_path().c_str(), "r+b");
   if (f == nullptr) return;
   uint64_t end = good_end_;
   bool index_ok =

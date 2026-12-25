@@ -276,3 +276,21 @@ TEST_F(SessionRecorderTest, Constants) {
 }
 
 }  // namespace
+
+// A start that fails leaves a file that was already there as it was.
+TEST_F(SessionRecorderTest, AFailedStartKeepsTheFileThatWasThere) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "POSIX only";
+  std::string const snap = create_fake_sna();
+  std::string const ksr = (tmp_dir_ / "old.ksr").string();
+  std::ofstream(ksr, std::ios::binary) << "old session";
+  {
+    ScopedFileSizeLimit const limit(1024);
+    ASSERT_TRUE(limit.active());
+    EXPECT_FALSE(rec_.start_recording(ksr, snap));
+  }
+  EXPECT_EQ(rec_.state(), SessionState::IDLE);
+  EXPECT_EQ(std::filesystem::file_size(ksr), 11u);
+  ASSERT_TRUE(rec_.start_recording(ksr, snap));
+  ASSERT_TRUE(rec_.stop_recording()) << rec_.error();
+  EXPECT_GT(std::filesystem::file_size(ksr), 65536u);
+}

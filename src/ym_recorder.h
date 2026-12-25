@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "recording_file.h"
 #include "recording_replies.h"
 
 class YmRecorder {
@@ -54,7 +55,7 @@ class YmRecorder {
   std::atomic<bool> active_{false};
   mutable std::mutex mutex_;
 
-  bool write_ym5_file();
+  bool write_ym5_file(RecordingFile& out);
 };
 
 // Global instance

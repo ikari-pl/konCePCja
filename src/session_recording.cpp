@@ -98,7 +98,7 @@ bool SessionRecorder::start_recording(const std::string& path,
   snap_f.reset();  // done with SNA input
 
   // Open the KSR file
-  rec_file_ = fopen(path.c_str(), "wb");
+  rec_file_ = out_.open(path);
   if (!rec_file_) return false;
 
   // Write header (32 bytes)
@@ -114,6 +114,7 @@ bool SessionRecorder::start_recording(const std::string& path,
   if (fwrite(header, 1, KSR_HEADER_SIZE, rec_file_) != KSR_HEADER_SIZE) {
     fclose(rec_file_);
     rec_file_ = nullptr;
+    out_.discard();
     return false;
   }
 
@@ -122,6 +123,7 @@ bool SessionRecorder::start_recording(const std::string& path,
       snap_data.size()) {
     fclose(rec_file_);
     rec_file_ = nullptr;
+    out_.discard();
     return false;
   }
 
@@ -187,6 +189,8 @@ bool SessionRecorder::stop_recording() {
                (errno != 0 ? strerror(errno) : "I/O error");
     }
     rec_file_ = nullptr;
+    std::string const kept = out_.commit();
+    if (!kept.empty()) error_ += error_.empty() ? kept : "; " + kept;
   }
   state_ = SessionState::IDLE;
   return error_.empty();

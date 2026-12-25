@@ -5,6 +5,8 @@
 #include <cstring>
 #include <string>
 
+#include "recording_file.h"
+
 namespace {
 
 bool write_be_u16(uint16_t val, FILE* f) {
@@ -33,13 +35,18 @@ std::string YmRecorder::start(const std::string& path) {
     return "already recording";
   }
 
-  // Verify the path is writable by opening it briefly
-  FILE* f = fopen(path.c_str(), "wb");
+  // Verify the path is writable by opening it briefly. A file already there
+  // is untouched until stop().
+  RecordingFile out;
+  FILE* f = out.open(path);
   if (!f) {
     return std::string("cannot open file: ") + strerror(errno);
   }
-  if (fclose(f) != 0) {
-    return std::string("cannot close file: ") + strerror(errno);
+  bool const closed = fclose(f) == 0;
+  int const close_error = errno;
+  out.discard();
+  if (!closed) {
+    return std::string("cannot close file: ") + strerror(close_error);
   }
 
   path_ = path;
@@ -66,10 +73,14 @@ RecordingStopResult YmRecorder::stop_and_report() {
   active_.store(false);
   uint32_t const count = static_cast<uint32_t>(frames_.size());
 
+  RecordingFile out;
   errno = 0;
-  if (!write_ym5_file()) {
+  if (write_ym5_file(out)) {
+    error_ = out.commit();
+  } else {
     error_ = std::string("cannot write: ") +
              (errno != 0 ? strerror(errno) : "I/O error");
+    out.discard();
   }
 
   r.was_recording = true;
@@ -120,8 +131,8 @@ std::string YmRecorder::current_path() const {
   return path_;
 }
 
-bool YmRecorder::write_ym5_file() {
-  FILE* f = fopen(path_.c_str(), "wb");
+bool YmRecorder::write_ym5_file(RecordingFile& out) {
+  FILE* f = out.open(path_);
   if (!f) return false;
 
   bool ok = true;

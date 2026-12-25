@@ -5,9 +5,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
+
+#include "file_size_limit.h"
 
 #ifdef HAS_LIBJPEG
 #include <cstdio>
@@ -657,6 +660,38 @@ TEST_F(AviRecorderTest, CaptureWhenNotRecordingIsIgnored) {
   recorder_.capture_video_frame(frame.data());
   recorder_.capture_audio_samples(samples.data(), samples.size());
   EXPECT_EQ(recorder_.frame_count(), 0u);
+}
+
+// A start that fails leaves a file that was already there as it was, and
+// nothing beside it.
+TEST_F(AviRecorderTest, AFailedStartKeepsTheFileThatWasThere) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "POSIX only";
+  std::ofstream(tmp_path("holiday.avi"), std::ios::binary) << "old video";
+  std::string err;
+  {
+    ScopedFileSizeLimit const limit(16);
+    ASSERT_TRUE(limit.active());
+    err = start("holiday.avi");
+  }
+  ASSERT_FALSE(err.empty());
+  EXPECT_FALSE(recorder_.is_recording());
+  auto const kept = read_file(tmp_path("holiday.avi"));
+  EXPECT_EQ(std::string(kept.begin(), kept.end()), "old video");
+  EXPECT_EQ(std::distance(fs::directory_iterator(tmp_dir_), {}), 1);
+}
+
+TEST_F(AviRecorderTest, AFinishedRecordingReplacesTheFileThatWasThere) {
+  std::ofstream(tmp_path("again.avi"), std::ios::binary) << "old video";
+  ASSERT_TRUE(start("again.avi").empty());
+  auto frame = make_frame(1, 2, 3);
+  recorder_.capture_video_frame(frame.data());
+  EXPECT_EQ(fs::file_size(tmp_path("again.avi")), 9u);
+  auto const r = recorder_.stop_and_report();
+  EXPECT_TRUE(r.error.empty()) << r.error;
+  EXPECT_EQ(r.path, tmp_path("again.avi"));
+  auto const data = read_file(tmp_path("again.avi"));
+  EXPECT_TRUE(bytes_match(data, 0, "RIFF", 4));
+  EXPECT_EQ(std::distance(fs::directory_iterator(tmp_dir_), {}), 1);
 }
 
 #ifdef __linux__

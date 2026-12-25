@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "recording_file.h"
 #include "recording_replies.h"
 
 // MJPEG + PCM AVI of the machine's own output (beads-vtww).
@@ -37,7 +38,8 @@ class AviRecorder {
   ~AviRecorder();
 
   // Start recording to `path`: the file is opened and its headers written
-  // here, so a path that cannot be written fails now. The video is
+  // here, so a path that cannot be written fails now. A file already there
+  // is replaced when the recording stops, never by a failed start. The video is
   // source_width x (2 * source_height). Returns empty string on success,
   // error message on failure.
   std::string start(const std::string& path, int quality = 85,
@@ -134,6 +136,7 @@ class AviRecorder {
 
   // --- the writer's (and start()'s, before the writer exists) ---
   FILE* file_ = nullptr;
+  RecordingFile out_;
   int quality_ = 85;
   int source_width_ = kDefaultSourceWidth;
   int source_height_ = kDefaultSourceHeight;
