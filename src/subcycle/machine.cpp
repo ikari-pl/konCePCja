@@ -650,7 +650,9 @@ uint8_t Machine::exp_bit(const void* self) const {
 //   CRTC    counts on clk.crtc (1 of 16) and decodes I/O while iorq — its
 //           outputs (vid.*) are re-driven from state each tick, so holding them
 //           while asleep is the identical value. R7-write VSYNC tricks happen
-//           on an iorq wake, so vid.* can still only change on a CRTC wake.
+//           on an iorq wake, so vid.* can still only change on a CRTC wake. A
+//           read in progress wakes it once more after clk.crtc: the byte it
+//           drives may belong to the character that has just ended.
 //   PSG     sound_step on clk.psg; the AY bus responds to PPI-held lines, which
 //           only change when the PPI runs — so the PSG wakes whenever the PPI
 //           does (also keeps the shared ay.da single-held: PSG awake ⊇ PPI
@@ -750,7 +752,9 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // --- wake predicates ---
   const bool io = tuple_changed && cur.cpu.iorq;
   bool w_z80 = kZ80Clk || z80_async;
-  bool w_crtc = kClk0 || io;
+  // P == 1: the CRTC answers a read before it advances its character, so the
+  // byte driven on clk.crtc is the old character's; replace it.
+  bool w_crtc = kClk0 || io || (P == 1 && cur.cpu.iorq && cur.cpu.rd);
   // Self-rewake (wk_*_woke_): ppi_tick drives its outputs BEFORE decoding the
   // I/O write that changes them — a one-cycle drive-then-latch pipeline. The
   // faithful run publishes the new lines on the very next tick, so a CAUSED

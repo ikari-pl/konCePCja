@@ -160,3 +160,48 @@ TEST(FastTierEdge, AFrameWithoutVsyncIsAsLongAsPerCycle) {
   }
   EXPECT_TRUE(same_sound(fast, wake));
 }
+
+// Bits of these status registers mark one character or one line, so a byte read
+// at the wrong side of the CRTC's clock is another byte.
+TEST(FastTierEdge, ACrtcStatusReadGivesTheSameByteOnEveryTier) {
+  struct Case {
+    const char* name;
+    uint8_t type, reg, port;
+  };
+  for (const Case& c : {Case{"type 3 status 1", 3, 10, 0xBF},
+                        Case{"type 3 status 2", 3, 11, 0xBE},
+                        Case{"type 1 status", 1, 0, 0xBE}}) {
+    SCOPED_TRACE(c.name);
+    Rom rom;
+    rom.put(kBody, {0x01, c.reg,  0xBC,  // LD BC,&BC00+reg
+                    0xED, 0x49,          // OUT (C),C
+                    0x06, c.port,        // LD B,port
+                    0x21, 0x00,   0x40,  // LD HL,&4000
+                    0xED, 0x78,          // IN A,(C)
+                    0x77, 0x23,   0x7C,  // LD (HL),A : INC HL : LD A,H
+                    0xFE, 0xC0,          // CP &C0
+                    0x00, 0x00,   0x00,  // NOP x3 (17 us a turn)
+                    0x20, 0xF4,          // JR NZ,IN
+                    0x3C,                // INC A
+                    0x32, 0x00,   0x00,  // LD (0),A: done
+                    0x18, 0xFE});        // JR $
+    auto const bytes_read = [&](Tier tier) {
+      Side side;
+      side.start(rom, tier, c.type == 3);
+      side.m.set_crtc_type(c.type);
+      for (int f = 0; f < 60; ++f) side.frame();
+      EXPECT_NE(side.m.ram_read(0), 0) << "the program did not finish";
+      std::vector<uint8_t> ram(0x8000);
+      side.m.ram_copy(0x4000, ram.data(), ram.size());
+      return ram;
+    };
+    std::vector<uint8_t> const faithful = bytes_read(Tier::Faithful);
+    EXPECT_NE(faithful, std::vector<uint8_t>(faithful.size(), faithful[0]));
+    for (Tier const tier : {Tier::Soldered, Tier::Wake, Tier::Fast}) {
+      std::vector<uint8_t> const got = bytes_read(tier);
+      int wrong = 0;
+      for (size_t i = 0; i < got.size(); ++i) wrong += got[i] != faithful[i];
+      EXPECT_EQ(wrong, 0) << "tier " << static_cast<int>(tier);
+    }
+  }
+}
