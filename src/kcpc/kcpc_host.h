@@ -25,8 +25,8 @@ struct WriteOp;  // kcpc_server.h
 
 // Starts the server on the first free port from 6545, unless `enabled` is
 // false ([ipc] binary_port_enabled=0): then no socket is created and no
-// thread starts. Call once the machine is built, so a client that connects at
-// once reads a real machine.
+// thread starts. Call once subcycle_bridge_start() has returned, so a client
+// that connects at once reads a real machine.
 void kcpc_host_start(bool enabled);
 
 // Tells the clients the core is shutting down and joins every server thread.

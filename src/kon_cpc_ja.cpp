@@ -6749,17 +6749,6 @@ int koncpc_main(int argc, char** argv) {
   // Really load the various drives, if needed
   loadSlots();
 
-  // M4 Board HTTP server — start after config is loaded and M4 is initialized
-  if (g_m4board.enabled && !g_m4board.sd_root_path.empty()) {
-    g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip);
-  }
-
-  // KCPC binary frontend server (docs/protocol/kcpc-binary-v1.md). Started
-  // here rather than next to the text IPC: the config has been read, so
-  // [ipc] binary_port_enabled is known, and the machine is built, so the
-  // first HELLO describes a real one.
-  kcpc_host_start(CPC.binary_port_enabled);
-
   // Fill the autotype queue with the autocmd if provided.  A single
   // scan-synced path drives all keyboard injection:
   // - ~KEY~ syntax (tilde-delimited) is parsed by enqueue() (~ENTER~, ~PAUSE
@@ -6828,6 +6817,15 @@ int koncpc_main(int argc, char** argv) {
   // launched with the device enabled (beads-0n59, same class as beads-i834).
   ipc_publish_device_gates(g_amx_mouse.enabled || g_symbiface.enabled,
                            static_cast<bool>(CPC.phazer_emulation));
+
+  // The servers that show the machine start only now: until
+  // subcycle_bridge_start() has returned there is no lease that would keep
+  // their threads off a half-built one.
+  if (g_m4board.enabled && !g_m4board.sd_root_path.empty()) {
+    g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip);
+  }
+  // KCPC binary frontend server (docs/protocol/kcpc-binary-v1.md).
+  kcpc_host_start(CPC.binary_port_enabled);
 
   // Machine-consumable startup manifest. Emitted here because every server has
   // bound by now, so the ports it reports are the ones actually in use — each
