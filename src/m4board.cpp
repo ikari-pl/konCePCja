@@ -283,36 +283,26 @@ void cmd_version() {
 }
 }  // namespace
 
-namespace {
-void cmd_cd() {
-  std::string const path = extract_string(g_m4board.cmd_buf, 3);
-
-  // cd "/" — go to root, exit any container
+M4CdResult m4board_change_dir(const std::string& path) {
+  // "/" — go to root, exit any container
   if (path == "/") {
     if (in_container()) container_exit();
     g_m4board.current_dir = "/";
-    respond_ok();
-    return;
+    return M4CdResult::Ok;
   }
 
-  // cd ".." from inside a container — exit the container
+  // ".." from inside a container — exit the container
   if ((path == ".." || path == "../") && in_container()) {
     container_exit();
-    respond_ok();
-    return;
+    return M4CdResult::Ok;
   }
 
   // Can't navigate further inside a container (no subdirectories in DSK)
-  if (in_container()) {
-    respond_error("Not a directory");
-    return;
-  }
+  if (in_container()) return M4CdResult::InsideContainer;
+  if (g_m4board.sd_root_path.empty()) return M4CdResult::NoSdPath;
 
   std::string const resolved = resolve_path(path);
-  if (resolved.empty()) {
-    respond_error("Invalid path");
-    return;
-  }
+  if (resolved.empty()) return M4CdResult::OutsideRoot;
 
   try {
     if (std::filesystem::is_directory(resolved)) {
@@ -321,37 +311,48 @@ void cmd_cd() {
       auto rel =
           std::filesystem::path(resolved).lexically_normal().lexically_relative(
               root_canonical.lexically_normal());
-      std::string rel_str;
-      if (rel == ".") {
-        rel_str = "/";
-      } else {
-        rel_str = "/" + rel.generic_string();
+      std::string rel_str = "/";
+      if (rel != ".") {
+        rel_str += rel.generic_string();
         if (rel_str.back() != '/') rel_str += '/';
       }
       g_m4board.current_dir = rel_str;
-      respond_ok();
-    } else {
-      // Check if it's a DSK file — enter as container
-      //
-      // clang-tidy FP — variable is mutated
-      // (out-param/compound-assign/loop/reference)
-      // NOLINTNEXTLINE(misc-const-correctness,performance-unnecessary-copy-initialization)
-      std::string lower = path;
-      for (auto& c : lower)
-        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-      if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".dsk") {
-        if (container_enter_dsk(resolved, g_m4board.current_dir)) {
-          respond_ok();
-        } else {
-          respond_error("Cannot open DSK");
-        }
-      } else {
-        respond_error("Not a directory");
-      }
+      return M4CdResult::Ok;
     }
-  } catch (const std::filesystem::filesystem_error& e) {
+    // Check if it's a DSK file — enter as container
+    std::string ext = std::filesystem::path(resolved).extension().string();
+    for (auto& c : ext)
+      c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (ext != ".dsk") return M4CdResult::NotADirectory;
+    return container_enter_dsk(resolved, g_m4board.current_dir)
+               ? M4CdResult::Ok
+               : M4CdResult::BadDsk;
+  } catch (const std::system_error& e) {
     LOG_ERROR("M4: " << e.what());
-    respond_error(e.what());
+    return M4CdResult::Failed;
+  }
+}
+
+namespace {
+void cmd_cd() {
+  switch (m4board_change_dir(extract_string(g_m4board.cmd_buf, 3))) {
+    case M4CdResult::Ok:
+      respond_ok();
+      return;
+    case M4CdResult::NoSdPath:
+    case M4CdResult::OutsideRoot:
+      respond_error("Invalid path");
+      return;
+    case M4CdResult::InsideContainer:
+    case M4CdResult::NotADirectory:
+      respond_error("Not a directory");
+      return;
+    case M4CdResult::BadDsk:
+      respond_error("Cannot open DSK");
+      return;
+    case M4CdResult::Failed:
+      respond_error("Cannot read directory");
+      return;
   }
 }
 }  // namespace

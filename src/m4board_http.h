@@ -142,6 +142,10 @@ class M4HttpServer {
   std::atomic<bool> pending_reset{false};
   std::atomic<bool> pending_pause_toggle{false};
   std::atomic<bool> pending_nmi{false};
+
+ private:
+  std::mutex pending_cd_mutex_;
+  std::string pending_cd_;  // the directory to change to; empty = none
 };
 
 extern M4HttpServer g_m4_http;

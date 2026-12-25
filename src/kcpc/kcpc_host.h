@@ -15,6 +15,10 @@
 
 #include "kcpc/kcpc_proto.h"
 
+namespace subcycle {
+class Machine;
+}
+
 namespace kcpc {
 struct WriteOp;  // kcpc_server.h
 }  // namespace kcpc
@@ -47,6 +51,14 @@ void kcpc_service_frame();
 // return the status the request answers with (kcpc_server.h).
 kcpc::Status kcpc_host_machine_info(kcpc::MachineInfo& info);
 kcpc::Status kcpc_host_regs_get(kcpc::Stamp& stamp, kcpc::Regs& regs);
+// For readers outside this port (the text IPC's chip replies, the plotter
+// window): read() copies up to `cost` bytes out of the machine and does
+// nothing else, for it may run on the frame runner. An IPC event command,
+// which already runs there, reads at once. kInternal, and no call, when no
+// machine is built.
+kcpc::Status kcpc_host_read_machine(
+    std::size_t cost,
+    const std::function<void(const subcycle::Machine&)>& read);
 kcpc::Status kcpc_host_mem_info(kcpc::MemInfo& info);
 kcpc::Status kcpc_host_mem_read(const kcpc::MemReadRequest& request,
                                 kcpc::Stamp& stamp, std::uint8_t* dst);
@@ -76,12 +88,6 @@ void kcpc_host_writes(std::vector<kcpc::WriteOp>& ops);
 // machine could not be had; `change` did not run then (beads-nlho).
 bool kcpc_host_write_machine(std::size_t cost,
                              const std::function<void()>& change);
-// A read of the machine from outside this port, through the gate as this
-// port's are: never beside a running frame. `cost` is the bytes it copies.
-// `read` must only copy: it may run on the frame runner. False when the
-// machine could not be had; `read` did not run then.
-bool kcpc_host_read_machine(std::size_t cost,
-                            const std::function<void()>& read);
 
 // Run control (section 12): RUN_STATE, PAUSE, RUN, RESET, STEP. None waits
 // for emulated time. `client` and `request` name the request in the events

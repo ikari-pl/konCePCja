@@ -2022,32 +2022,47 @@ namespace {
 std::atomic<int> g_screenshot_run_events{0};
 void count_run_event(const CpcRunEvent&) { ++g_screenshot_run_events; }
 
-// A file that is already there: the command polls for the path to appear.
-std::string existing_screenshot_file() {
-  auto const path =
-      std::filesystem::temp_directory_path() / "koncepcja-ipc-window-shot.png";
-  std::ofstream(path) << "x";
-  return path.string();
-}
+// Plays the render thread: serves the first request that comes, with no
+// window surface to save from.
+class WindowRequestServer {
+ public:
+  WindowRequestServer()
+      : thread_([this] {
+          std::uint64_t const before = video_window_screenshots_taken();
+          while (!stop_ && video_window_screenshots_taken() == before) {
+            video_serve_window_screenshot();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+        }) {}
+  ~WindowRequestServer() {
+    stop_ = true;
+    thread_.join();
+  }
+
+ private:
+  std::atomic<bool> stop_{false};
+  std::thread thread_;  // last: it reads the flag above
+};
 }  // namespace
 
 TEST_F(IpcServerTest, AWindowScreenshotIsNotAnnouncedAsAStop) {
-  std::string const path = existing_screenshot_file();
   cpc_resume();
   ASSERT_FALSE(cpc_announced_stopped());
   g_screenshot_run_events = 0;
   cpc_set_run_state_observer(&count_run_event);
-  EXPECT_OK(send_command("screenshot window " + path));
+  {
+    // Nothing was written, and the reply says so rather than OK.
+    WindowRequestServer const render_thread;
+    EXPECT_EQ("ERR 500 write-failed\n",
+              send_command("screenshot window x.png"));
+  }
   cpc_set_run_state_observer(nullptr);
-  video_request_window_screenshot("");
-  std::filesystem::remove(path);
   EXPECT_EQ(0, g_screenshot_run_events.load())
       << "borrowing the machine for a frame is not a stop";
   EXPECT_FALSE(CPC.paused);
 }
 
 TEST_F(IpcServerTest, AWindowScreenshotResumesUnderAnothersLease) {
-  std::string const path = existing_screenshot_file();
   cpc_resume();
   ASSERT_FALSE(CPC.paused);
   // The second actor: takes a lease as soon as the screenshot has the machine
@@ -2062,11 +2077,12 @@ TEST_F(IpcServerTest, AWindowScreenshotResumesUnderAnothersLease) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     lease.restore_run_state();
   });
-  EXPECT_OK(send_command("screenshot window " + path));
+  {
+    WindowRequestServer const render_thread;
+    send_command("screenshot window x.png");
+  }
   give_up = true;
   other.join();
-  video_request_window_screenshot("");
-  std::filesystem::remove(path);
   EXPECT_FALSE(CPC.paused) << "running before the screenshot, stopped after";
   cpc_resume();
 }
@@ -3559,4 +3575,188 @@ TEST_F(IpcServerTest, APathThatIsNotUtf8IsAnErrorReply) {
   }
   g_m4board.sd_root_path = saved_root;
   g_m4board.current_dir = saved_dir;
+}
+
+namespace {
+bool refused(const std::string& reply, const std::string& how) {
+  return reply.rfind("ERR " + how, 0) == 0;
+}
+
+// A directory of its own, with a blank in its name, gone afterwards.
+class SpacedDir {
+ public:
+  SpacedDir()
+      : path_(std::filesystem::temp_directory_path() / "koncepcja ipc test") {
+    std::filesystem::remove_all(path_);
+    std::filesystem::create_directories(path_);
+  }
+  ~SpacedDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  std::string file(const std::string& name) const {
+    return (path_ / name).string();
+  }
+
+ private:
+  std::filesystem::path path_;
+};
+}  // namespace
+
+TEST_F(IpcServerTest, AMistypedNumberIsRefusedWhateverItsPrefix) {
+  for (char const* word : {"$BB5Q", "&80zz", "#4 000x", "0x40g0", "$"}) {
+    std::string const command = std::string("bp add ") + word;
+    EXPECT_TRUE(refused(send_command(command), "400")) << command;
+  }
+  EXPECT_EQ("OK count=0\n", send_command("bp list"));
+  EXPECT_OK(send_command("bp add $BB5A"));
+  EXPECT_NE(std::string::npos, send_command("bp list").find("BB5A"));
+}
+
+TEST_F(IpcServerTest, HexBytesAreCheckedBeforeAnythingIsWritten) {
+  EXPECT_OK(send_command("mem write 0x4000 0xC3"));
+  EXPECT_OK(send_command("mem fill 0x4001 2 0xFF"));
+  EXPECT_EQ("OK C3FFFF\n", send_command("mem read 0x4000 3"));
+  for (char const* command :
+       {"mem write 0x4000 4G", "mem write 0x4000 11 2", "mem fill 0x4000 4 F",
+        "mem find hex 0 0xFFFF C3 ZZ", "search hex C3 ZZ"}) {
+    EXPECT_TRUE(refused(send_command(command), "400 bad-hex")) << command;
+  }
+  EXPECT_EQ("OK C3FFFF\n", send_command("mem read 0x4000 3"));
+  // Every byte given counts, however they are spaced.
+  EXPECT_EQ("OK 4000\n", send_command("mem find hex 0x4000 0x4010 C3 FFFF"));
+  EXPECT_EQ("OK\n", send_command("mem find hex 0x4000 0x4010 C3 00"));
+}
+
+TEST_F(IpcServerTest, APassCountNeedsNoCondition) {
+  EXPECT_OK(send_command("bp add 0x4000 pass 100"));
+  EXPECT_NE(std::string::npos, send_command("bp list").find("pass 100"));
+  EXPECT_OK(send_command("wp add 0x4000 1 rw pass 5"));
+  EXPECT_NE(std::string::npos, send_command("wp list").find("pass 5"));
+  for (char const* command :
+       {"bp add 0x4100 pass", "bp add 0x4100 pass -1", "bp add 0x4100 if",
+        "bp add 0x4100 when a=1", "wp add 0x4100 1 rw pass x"}) {
+    EXPECT_TRUE(refused(send_command(command), "400")) << command;
+  }
+  EXPECT_NE(std::string::npos, send_command("bp list").find("count=1"));
+  EXPECT_NE(std::string::npos, send_command("wp list").find("count=1"));
+}
+
+TEST_F(IpcServerTest, WatchpointAndPortArgumentsAreNotGuessed) {
+  for (char const* command :
+       {"wp add 0x4000 0", "wp add 0x4000 65536", "wp add 0x4000 1z",
+        "iobp add ZZXX", "iobp add BC00 0x10000",
+        "iobp add BC00 FF00 sideways"}) {
+    EXPECT_TRUE(refused(send_command(command), "400")) << command;
+  }
+  EXPECT_EQ("OK count=0\n", send_command("wp list"));
+  EXPECT_OK(send_command("iobp add BC00 FF00"));
+  EXPECT_NE(std::string::npos, send_command("iobp list").find("BC00/FF00"));
+  EXPECT_OK(send_command("iobp clear"));
+}
+
+TEST_F(IpcServerTest, WaitPcNeedsAnAddress) {
+  EXPECT_TRUE(refused(send_command("wait pc"), "400 usage"));
+}
+
+TEST_F(IpcServerTest, ATraceBufferSizeHasLimits) {
+  for (char const* count : {"-1", "0", "16777217"}) {
+    EXPECT_TRUE(refused(send_command(std::string("trace on ") + count), "400"))
+        << count;
+  }
+  EXPECT_OK(send_command("trace on 100"));
+  EXPECT_OK(send_command("trace off"));
+}
+
+TEST_F(IpcServerTest, AnEventThatWouldWaitForItsOwnFrameIsRefused) {
+  for (char const* what :
+       {"step 1", "step frame 1", "wait vbl 1", "input key A",
+        "input chord SHIFT+A", "config save", "config apply"}) {
+    EXPECT_TRUE(refused(send_command(std::string("event once vbl=1 ") + what),
+                        "409 not-from-event"))
+        << what;
+  }
+  EXPECT_TRUE(refused(send_command("event on vbl=0 ping"), "400"));
+  EXPECT_EQ("OK count=0\n", send_command("event list"));
+}
+
+TEST_F(IpcServerTest, DiskNewDoesNotReplaceAFileUnasked) {
+  SpacedDir const dir;
+  std::string const disc = "\"" + dir.file("a.dsk") + "\"";
+  EXPECT_OK(send_command("disk new " + disc));
+  {
+    std::ofstream(dir.file("a.dsk")) << "mine";
+  }
+  EXPECT_TRUE(refused(send_command("disk new " + disc), "409 file-exists"));
+  EXPECT_EQ(4U, std::filesystem::file_size(dir.file("a.dsk")));
+  EXPECT_OK(send_command("disk new " + disc + " data sector --force"));
+  EXPECT_LT(100000U, std::filesystem::file_size(dir.file("a.dsk")));
+}
+
+TEST_F(IpcServerTest, ABadSectorArgumentLeavesTheMachineRunning) {
+  cpc_resume();
+  for (char const* command :
+       {"disk sector read A zz 0 C1", "disk sector read A 0 0 XY",
+        "disk sector write A 0 0 C1 1", "disk sector info A 0 q"}) {
+    EXPECT_TRUE(refused(send_command(command), "400")) << command;
+    EXPECT_FALSE(CPC.paused) << command;
+  }
+}
+
+TEST_F(IpcServerTest, APathWithSpacesIsQuotedOrRefused) {
+  SpacedDir const dir;
+  std::string const path = dir.file("out file.asm");
+  EXPECT_TRUE(refused(send_command("disasm export 0x4000 0x4010 " + path),
+                      "400 too-many-words"));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_OK(send_command("disasm export 0x4000 0x4010 \"" + path + "\""));
+  EXPECT_TRUE(std::filesystem::exists(path));
+
+  std::string const session = dir.file("my game.ksr");
+  std::string const cut = session.substr(0, session.find(' '));
+  for (const char* verb : {"record ", "play "}) {
+    EXPECT_TRUE(refused(send_command(std::string("session ") + verb + session),
+                        "400 too-many-words"));
+  }
+  EXPECT_FALSE(std::filesystem::exists(cut + ".sna"));
+}
+
+TEST_F(IpcServerTest, TheM4FolderMayBeQuotedOrNot) {
+  std::string const before = g_m4board.sd_root_path;
+  for (const char* typed : {"/x/My Games/sd", "\"/x/My Games/sd\""}) {
+    EXPECT_OK(send_command(std::string("config set m4_sd_path ") + typed));
+    EXPECT_EQ("/x/My Games/sd", g_m4board.sd_root_path) << typed;
+  }
+  g_m4board.sd_root_path = before;
+}
+
+TEST_F(IpcServerTest, ALongNameDoesNotCutAReplyShort) {
+  std::string const label(200, 'x');
+  SpacedDir const dir;
+  {
+    std::ofstream(dir.file("long.asm")) << " org &4000\n" << label << " nop\n";
+  }
+  EXPECT_OK(send_command("asm load \"" + dir.file("long.asm") + "\""));
+  EXPECT_OK(send_command("asm assemble"));
+  std::string const reply = send_command("asm symbols");
+  EXPECT_NE(std::string::npos, reply.find("=4000")) << reply;
+}
+
+TEST_F(IpcServerTest, ARomShorterThan16KIsFittedAndALongerOneRefused) {
+  SpacedDir const dir;
+  auto const write_rom = [&](const std::string& name, std::size_t size) {
+    std::string image(size, '\0');
+    image[0] = 1;
+    image[1] = 7;
+    std::ofstream(dir.file(name), std::ios::binary) << image;
+    return "\"" + dir.file(name) + "\"";
+  };
+  std::string const small = write_rom("small.rom", 8192);
+  std::string const big = write_rom("big.rom", 16385);
+  EXPECT_TRUE(refused(send_command("rom load 13 " + big), "400 rom-too-big"));
+  EXPECT_OK(send_command("rom load 13 " + small));
+  std::string const info = send_command("rom info 13");
+  EXPECT_NE(std::string::npos, info.find("path=" + dir.file("small.rom")))
+      << info;
+  EXPECT_OK(send_command("rom unload 13"));
 }

@@ -1883,9 +1883,9 @@ return.
   | `model`, `ram_size`, `m4board` | 2, staged |
 
   A staged `model` shows as `pending` in `CONFIG_GET` until it is applied.
-  `ram_size` and `m4board` are settings the next rebuild reads, and
-  `CONFIG_GET` shows them as set at once; what the machine has fitted is in
-  `MACHINE_INFO`.
+  `m4board` is a setting the next rebuild reads, and `CONFIG_GET` shows it as
+  set at once. `ram_size` is staged too: `CONFIG_GET` answers with what the
+  machine was built with, and the staged size as the pending value.
 - **`CONFIG_APPLY` (`0x0A02`)** — controller. Empty. Rebuilds the machine
   with the staged settings through the main-thread rebuild request the text
   IPC's `config apply` uses (`koncpc_rebuild_machine()`, under the main

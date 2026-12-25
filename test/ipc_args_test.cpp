@@ -1,0 +1,66 @@
+// Tests for how the text IPC splits a line (src/ipc_args_testable.h).
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
+
+#include "ipc_args_testable.h"
+
+namespace {
+
+using ipc_args::command_end;
+using ipc_args::parse_hex_bytes;
+using ipc_args::split_words;
+using Words = std::vector<std::string>;
+using Bytes = std::vector<int>;
+
+TEST(IpcArgs, BlanksSeparateWords) {
+  EXPECT_EQ((Words{"bp", "add", "0x4000"}), split_words("bp  add\t0x4000 "));
+  EXPECT_EQ(Words{}, split_words("  "));
+}
+
+TEST(IpcArgs, AQuotedPathIsOneWord) {
+  EXPECT_EQ((Words{"load", "My Games/a b.dsk"}),
+            split_words("load \"My Games/a b.dsk\""));
+  EXPECT_EQ((Words{"load", ""}), split_words("load \"\""));
+}
+
+TEST(IpcArgs, OtherQuotesAreCharacters) {
+  EXPECT_EQ((Words{"autotype", "run\"game"}),
+            split_words("autotype run\"game"));
+  EXPECT_EQ((Words{"asm", "ld", "a,\"x"}), split_words("asm ld a,\"x"));
+  EXPECT_EQ((Words{"\"open", "word"}), split_words("\"open word"));
+}
+
+TEST(IpcArgs, ASemicolonEndsACommandUnlessQuoted) {
+  std::string const plain = "pause;run";
+  EXPECT_EQ(5U, command_end(plain, 0, false));
+  EXPECT_EQ(plain.size(), command_end(plain, 6, false));
+  std::string const quoted = "load \"a;b.dsk\";run";
+  EXPECT_EQ(quoted.find(";run"), command_end(quoted, 0, false));
+  // `autotype` types its line: the quote there is text.
+  std::string const typed = "autotype \"a;run";
+  EXPECT_EQ(typed.find(';'), command_end(typed, 0, true));
+}
+
+TEST(IpcArgs, HexBytesAreTwoDigitsEach) {
+  EXPECT_EQ((Bytes{0xC3, 0x00, 0x40}), parse_hex_bytes({"C30040"}, 0));
+  EXPECT_EQ((Bytes{0xC3, 0x00, 0x40}), parse_hex_bytes({"x", "C3", "0040"}, 1));
+  for (char const* word : {"0xC3", "$C3", "&c3", "#C3"}) {
+    EXPECT_EQ(Bytes{0xC3}, parse_hex_bytes({word}, 0)) << word;
+  }
+}
+
+TEST(IpcArgs, AMistypedHexByteIsRefused) {
+  for (char const* word : {"C", "C30", "4G", "0x", "ZZ", "??", ""}) {
+    EXPECT_FALSE(parse_hex_bytes({word}, 0).has_value()) << word;
+  }
+}
+
+TEST(IpcArgs, AWildcardIsAnyByte) {
+  EXPECT_EQ((Bytes{0xCD, -1, 0xBB}), parse_hex_bytes({"CD??", "BB"}, 0, true));
+  EXPECT_FALSE(parse_hex_bytes({"C?"}, 0, true).has_value());
+}
+
+}  // namespace

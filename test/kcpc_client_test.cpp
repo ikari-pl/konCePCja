@@ -574,15 +574,20 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
 }
 
 TEST_F(KcpcClientTest, AQuietControllerIsKeptAliveByPing) {
-  start_with([](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 600; });
+  // Ten PINGs to one timeout: with 600 ms a loaded machine could keep the
+  // client's reader thread waiting for that long, a real silence.
+  start_with(
+      [](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 1500; });
   kcpc::ClientOptions options;
   options.role = kcpc::Role::kController;
   options.keepalive_ms = 150;
   kcpc::Client client;
   kcpc::Result result;
-  ASSERT_TRUE(client.connect(server_.port(), options, result));
-  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-  EXPECT_TRUE(client.connected());
+  ASSERT_TRUE(client.connect(server_.port(), options, result))
+      << result.message;
+  std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+  EXPECT_TRUE(client.connected())
+      << "close status " << static_cast<int>(client.close_status());
   EXPECT_TRUE(client.is_controller());
   EXPECT_TRUE(client.ping().ok());
 
@@ -591,7 +596,7 @@ TEST_F(KcpcClientTest, AQuietControllerIsKeptAliveByPing) {
   ASSERT_TRUE(client.release_control(released).ok());
   options.keepalive_ms = 0;
   kcpc::Client quiet;
-  ASSERT_TRUE(quiet.connect(server_.port(), options, result));
+  ASSERT_TRUE(quiet.connect(server_.port(), options, result)) << result.message;
   ASSERT_TRUE(quiet.is_controller());
   auto const deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);

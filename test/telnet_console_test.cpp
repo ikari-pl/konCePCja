@@ -115,6 +115,41 @@ TEST_F(TelnetConsoleTest, ANewClientReplacesTheOldOne) {
   net::close_socket(second);
 }
 
+// A web page can open a connection here too. Its request is refused, and the
+// person at the terminal must not lose the session to it.
+TEST_F(TelnetConsoleTest, ARefusedWebRequestLeavesTheClientConnected) {
+  net::Socket const user = connect();
+  ASSERT_NE(net::kInvalidSocket, user);
+  ASSERT_EQ(kBanner, read(user, kBanner.size()));
+  net::Socket const page = connect();
+  ASSERT_NE(net::kInvalidSocket, page);
+  send(page, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  bool closed = false;
+  EXPECT_EQ("", read(page, 1, &closed));
+  EXPECT_TRUE(closed);
+  console_.on_txt_output('A');
+  EXPECT_EQ("A", read(user, 1));
+  send(user, "x");
+  EXPECT_TRUE(typed());
+  net::close_socket(page);
+  net::close_socket(user);
+}
+
+// What the new client typed first is not lost in the change.
+TEST_F(TelnetConsoleTest, ANewClientsFirstKeysAreTyped) {
+  net::Socket const first = connect();
+  ASSERT_NE(net::kInvalidSocket, first);
+  ASSERT_EQ(kBanner, read(first, kBanner.size()));
+  net::Socket const second = connect();
+  ASSERT_NE(net::kInvalidSocket, second);
+  send(second, "cat\r");
+  EXPECT_EQ(kBanner, read(second, kBanner.size()));
+  EXPECT_TRUE(typed());
+  EXPECT_EQ(4U, g_autotype_queue.remaining());
+  net::close_socket(first);
+  net::close_socket(second);
+}
+
 TEST_F(TelnetConsoleTest, AnHttpRequestIsClosedAndNotTyped) {
   net::Socket const s = connect();
   ASSERT_NE(net::kInvalidSocket, s);

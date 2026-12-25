@@ -998,9 +998,12 @@ M4HttpServer::HttpResponse M4HttpServer::handle_config_cgi(
   std::string cd_path = get_query_param(req.query_string, "cd");
   if (cd_path.empty()) cd_path = get_query_param(req.query_string, "cd2");
   if (!cd_path.empty()) {
-    // Sanitize and set on the M4 board
-    if (cd_path.back() != '/') cd_path += '/';
-    g_m4board.current_dir = cd_path;
+    // The CPC reads the board's directory while it runs, so the main thread
+    // changes it (drain_pending), and refuses one that is not there.
+    {
+      std::scoped_lock const lock(pending_cd_mutex_);
+      pending_cd_ = cd_path;
+    }
 
     // Redirect back to files page
     resp.status = 302;
@@ -1539,6 +1542,20 @@ extern dword dwMF2Flags;
 void M4HttpServer::drain_pending() {
   // Update status snapshots for thread-safe reads from HTTP handlers
   snapshot_paused.store(CPC.paused);
+
+  std::string cd_path;
+  {
+    std::scoped_lock const lock(pending_cd_mutex_);
+    cd_path.swap(pending_cd_);
+  }
+  if (!cd_path.empty()) {
+    CpcPauseLease lease;
+    bool const changed =
+        lease.idle() && m4board_change_dir(cd_path) == M4CdResult::Ok;
+    lease.restore_run_state();
+    LOG_INFO("M4 HTTP: cd '" << cd_path << "' "
+                             << (changed ? "done" : "refused"));
+  }
 
   if (pending_reset.exchange(false)) {
     emulator_reset();

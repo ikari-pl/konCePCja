@@ -126,5 +126,10 @@ void video_request_window_screenshot(const std::string& path);
 // How many window screenshot requests have been served (the file written,
 // or the write failed): one more than before a request means it is done.
 std::uint64_t video_window_screenshots_taken();
+// Whether the last one served was written to its file.
+bool video_window_screenshot_written();
+// Serves a pending request from the window's surface. The flip handlers call
+// it (render thread).
+void video_serve_window_screenshot();
 // Call from main loop after video_display() to capture pending screenshots.
 void video_take_pending_window_screenshot();

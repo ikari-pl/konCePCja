@@ -2374,11 +2374,10 @@ def test_config_save_apply_refused_from_event():
 
     An event command runs on the frame runner, mid-frame, and all three
     commands wait for the main loop's drain (`profile load` when the model
-    or RAM changes), which that frame holds up: before the
-    guard each fire froze the machine for the 10 s wait and then gave
-    ERR 504. Now each is refused with ERR 409 not-from-event (logged to
-    stderr, since nobody reads an event's reply), the machine keeps running
-    and the config file is not touched.
+    or RAM changes), which that frame holds up. The `event` command itself is
+    refused with ERR 409 not-from-event, as for every command that waits for
+    frames: nothing is registered, the machine keeps running and the config
+    file is not touched.
     """
     print("Running config save/apply event refusal test...")
     with EmulatorRunner() as emu:
@@ -2393,42 +2392,23 @@ def test_config_save_apply_refused_from_event():
         os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
         for command in ('event once vbl=1 config save',
                         'event once vbl=2 config apply',
-                        'event once vbl=3 profile load no-such-profile'):
+                        'event once vbl=3 profile load no-such-profile',
+                        'event once vbl=2 step frame 1',
+                        'event once vbl=2 input key A'):
             ok, resp = emu.ipc.send_command(command)
-            if not ok:
+            if ok or not resp.startswith('ERR 409 not-from-event'):
                 print(f"FAIL: {command!r}: {resp!r}")
                 return False
-        # Longer than the 10 s drain wait, so a regression reports a slow
-        # wait rather than a client timeout.
-        emu.ipc.timeout = 20.0
-        start = time.monotonic()
         ok, resp = emu.ipc.send_command('wait vbl 10 15000')
-        elapsed = time.monotonic() - start
         if not ok:
             print(f"FAIL: the machine froze behind an event command: {resp!r}")
-            return False
-        if elapsed > 4.0:
-            print(f"FAIL: 10 frames took {elapsed:.1f}s (event command blocked)")
-            return False
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            refused = [line for line in list(emu._stderr_lines)
-                       if 'refused: ERR 409 not-from-event' in line]
-            if len(refused) >= 3:
-                break
-            time.sleep(0.05)
-        if (not any("'config save'" in line for line in refused)
-                or not any("'config apply'" in line for line in refused)
-                or not any("'profile load no-such-profile'" in line
-                           for line in refused)):
-            print(f"FAIL: expected all three event commands refused, got {refused!r}")
             return False
         if os.path.getmtime(cfg_path) != 1_000_000_000:
             print("FAIL: a refused event `config save` still wrote the file")
             return False
         ok, listing = emu.ipc.send_command('event list')
         if not ok or 'count=0' not in listing:
-            print(f"FAIL: one-shot events should be gone: {listing!r}")
+            print(f"FAIL: a refused event was registered: {listing!r}")
             return False
     print("PASS: config save/apply event refusal")
     return True
@@ -2665,6 +2645,81 @@ def test_trace_step():
 
         print("PASS: trace <n> step-trace")
         return True
+
+
+def test_typing_over_telnet():
+    """A PRINT line typed into the telnet console runs, and prints back.
+
+    The sum is what the test looks for: the line itself never appears on the
+    console (TelnetOracle), and 91 is in nothing that was sent.
+    """
+    print("Running telnet typing test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        port = emu.await_logged_port('Telnet console', timeout=10.0)
+        if port is None:
+            print("FAIL: emulator logged no telnet port")
+            return False
+        with socket.create_connection(('127.0.0.1', port), timeout=10) as sock:
+            oracle = TelnetOracle(sock)
+            if not oracle.read_until(b'Ready', 30.0):
+                print(f"FAIL: no BASIC prompt: {oracle.data!r}")
+                return False
+            # X, DEL: the backspace has to land too, or this is no command.
+            sock.sendall(b'PRINT 13*7X\x7f\r\n')
+            if not oracle.read_until(b'91', 30.0):
+                print(f"FAIL: the line did not run: {oracle.data!r}")
+                return False
+    print("PASS: telnet typing")
+    return True
+
+
+def test_quit_during_a_long_step():
+    """SIGTERM ends the emulator while a client's step is still running."""
+    print("Running quit-during-step test...")
+    for command in ('step in 2000000000', 'step frame 200000'):
+        with EmulatorRunner() as emu:
+            if not emu.start():
+                print("FAIL: Could not start emulator")
+                return False
+            with socket.create_connection(('127.0.0.1', emu.ipc.port),
+                                          timeout=10) as sock:
+                sock.sendall(command.encode() + b'\n')
+                time.sleep(0.5)
+                emu.process.terminate()
+                try:
+                    code = emu.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    print(f"FAIL: still running 5 s after SIGTERM: {command}")
+                    return False
+                if code != 128 + signal.SIGTERM:
+                    print(f"FAIL: {command}: exit code {code}")
+                    return False
+    print("PASS: quit during a long step")
+    return True
+
+
+def test_frames_dump_reports_a_failed_write():
+    """`frames dump` into a directory that is not there is an error."""
+    print("Running frames dump write failure test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        with tempfile.TemporaryDirectory(prefix='kcpc frames ') as tmp:
+            ok, resp = emu.ipc.send_command(
+                f'frames dump "{tmp}/missing/f_%d.png" 2')
+            if ok or 'write-failed saved=0 of 2' not in resp:
+                print(f"FAIL: missing directory: {resp!r}")
+                return False
+            ok, resp = emu.ipc.send_command(f'frames dump "{tmp}/f_%d.png" 2')
+            if not ok or 'saved=2' not in resp or len(os.listdir(tmp)) != 2:
+                print(f"FAIL: quoted path: {resp!r} {os.listdir(tmp)}")
+                return False
+    print("PASS: frames dump write failure")
+    return True
 
 
 def test_telnet_reset_clears_buffer():
@@ -4635,6 +4690,14 @@ def test_disk_eject_flushes_dirty_writes():
             ok, resp = emu.ipc.send_command(f'load {disk_path}')
             if not ok:
                 print(f"FAIL: load: {resp}")
+                return False
+
+            ok, resp = emu.ipc.send_command('status drives')
+            line = resp.splitlines()[0] if resp else ''
+            if (not ok or 'present=1' not in line
+                    or 'tracks=40 ' not in line
+                    or 'image=dirty.dsk' not in line):
+                print(f"FAIL: status drives after load: {resp}")
                 return False
 
             host = os.path.join(td, 'dirty.bin')
@@ -6637,6 +6700,9 @@ def main():
         test_config_save_apply_refused_from_event,
         test_trace_step,
         test_telnet_reset_clears_buffer,
+        test_typing_over_telnet,
+        test_quit_during_a_long_step,
+        test_frames_dump_reports_a_failed_write,
         test_step_out_nested_call,
         test_step_out_gated_on_ret_not_sp,
         test_step_out_untaken_conditional_ret,

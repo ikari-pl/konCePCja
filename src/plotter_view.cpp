@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -28,6 +29,14 @@ const Device* live_device(PlotterRegs& regs) {
     return nullptr;
   }
   return dev;
+}
+
+// Without a machine there is no plotter: read() is not called, and the page
+// stays the empty one. False when the machine could not be had.
+bool read_board(size_t cost, const std::function<void()>& read) {
+  kcpc::Status const got = kcpc_host_read_machine(
+      cost, [&read](const subcycle::Machine& /*machine*/) { read(); });
+  return got == kcpc::Status::kOk || got == kcpc::Status::kInternal;
 }
 
 PlotterViewStatus status_of(const PlotterRegs& r, size_t segments) {
@@ -133,7 +142,8 @@ const PlotterPage& plotter_view_page() {
 }
 
 bool plotter_view_status(PlotterViewStatus& status) {
-  return kcpc_host_read_machine(sizeof(PlotterRegs), [&status] {
+  status = status_of(PlotterRegs{}, 0);
+  return read_board(sizeof(PlotterRegs), [&status] {
     PlotterRegs regs{};
     const PlotSeg* segs = nullptr;
     const Device* dev = live_device(regs);
@@ -158,7 +168,7 @@ bool plotter_view_export_svg(const std::string& path, PlotExportError& err) {
   std::vector<PlotSeg> segs(PLOTTER_HP7470A_MAX_SEGS);
   size_t n = 0;
   bool const read =
-      kcpc_host_read_machine(segs.size() * sizeof(PlotSeg), [&segs, &n] {
+      read_board(segs.size() * sizeof(PlotSeg), [&segs, &n] {
         PlotterRegs regs{};
         const PlotSeg* from = nullptr;
         const Device* dev = live_device(regs);

@@ -1100,33 +1100,21 @@ int input_init() {
 }
 }  // namespace
 
-// Read one expansion-ROM image (a 16K CPC ROM, optionally prefixed by a
-// 128-byte AMSDOS header) into memmap_ROM[slot] and fit it in the CPC.
-//
-// Mirrors the classic slot semantics: a missing file or a non-CPC image is a
-// SOFT failure — the slot is cleared with a message and boot continues; a
-// file that identifies as a ROM but cannot be read in full (truncated,
-// oversized, I/O error) is a HARD failure that aborts emulator_init.
-// Returns 0 on success or soft failure, an ERR_* code on hard failure.
-int load_expansion_rom_slot(int slot, const std::string& rom_file) {
-  // `rom_file` is a bare name in CPC.rom_path (the [rom] slotNN config form)
-  // or a full path, which is what the ROMs dialog and IPC `rom load` hand in.
-  const std::string path = std::filesystem::path(rom_file).is_absolute()
-                               ? rom_file
-                               : CPC.rom_path + "/" + rom_file;
+// Read one expansion-ROM image: a CPC ROM of up to 16K, optionally prefixed by
+// a 128-byte AMSDOS header.
+std::unique_ptr<byte[]> read_expansion_rom(const std::string& path,
+                                           RomImageError& why) {
+  why = RomImageError::None;
   FilePtr const f = open_file(path, "rb");
   if (!f) {
-    fprintf(stderr, "ERROR: The %s file is missing - clearing ROM slot %d.\n",
-            rom_file.c_str(), slot);
-    CPC.rom_file[slot] = "";
-    return 0;
+    why = RomImageError::Missing;
+    return nullptr;
   }
 
   auto rom = std::make_unique<byte[]>(16384);  // value-initialized (zeroed)
   if (fread(rom.get(), 128, 1, f.get()) != 1) {
-    LOG_ERROR("Invalid ROM '" << path
-                              << "': less than 128 bytes. Not a CPC ROM?");
-    return ERR_NOT_A_CPC_ROM;
+    why = RomImageError::TooShort;
+    return nullptr;
   }
 
   // Graduate Software accessory ROMs use a non-standard format: a '$'-
@@ -1145,46 +1133,43 @@ int load_expansion_rom_slot(int slot, const std::string& rom_file) {
   for (int n = 0; n < 0x43; n++) checksum += rom[n];
   const bool has_amsdos_header = checksum == ((rom[0x43] << 8) + rom[0x44]);
   if (has_amsdos_header && fread(rom.get(), 128, 1, f.get()) != 1) {
-    LOG_ERROR("Invalid ROM '" << path
-                              << "': couldn't read the 128 bytes of the "
-                                 "AMSDOS header. Not a CPC ROM?");
-    return ERR_NOT_A_CPC_ROM;
+    why = RomImageError::TooShort;
+    return nullptr;
   }
 
   const long total_size = file_size(fileno(f.get()));
   const long header_bytes = has_amsdos_header ? 128 : 0;
   if (total_size > 16384 + header_bytes) {
-    LOG_ERROR("Invalid ROM '"
-              << path
-              << "': total ROM size is greater than 16kB. Not a CPC ROM?");
-    return ERR_NOT_A_CPC_ROM;
+    why = RomImageError::TooBig;
+    return nullptr;
   }
 
   // ROM type byte: 0 = foreground, 1 = background, 2 = extension — or 'G'
   // for a Graduate accessory ROM.
   const bool valid_cpc_rom = !(rom[0] & 0xfc);
   if (!valid_cpc_rom && (rom[0] != 0x47 || !graduate)) {
-    fprintf(stderr, "ERROR: %s is not a CPC ROM file - clearing ROM slot %d.\n",
-            rom_file.c_str(), slot);
-    CPC.rom_file[slot] = "";
-    return 0;
+    why = RomImageError::NotARom;
+    return nullptr;
   }
 
   // 128 body bytes are already in the buffer; header_bytes more were
   // consumed from the file when the AMSDOS header was dropped.
   const long remaining = total_size - 128 - header_bytes;
   if (remaining > 0 && fread(rom.get() + 128, remaining, 1, f.get()) != 1) {
-    LOG_ERROR("Internal error: couldn't read the expected ROM size from "
-              << path);
-    return ERR_NOT_A_CPC_ROM;
+    why = RomImageError::ReadError;
+    return nullptr;
   }
+  return rom;
+}
+
+void fit_expansion_rom(int slot, std::unique_ptr<byte[]> image) {
   // Swap the new image in, repoint everything that was reading the old one,
   // and only then free it. Freeing first would leave a window — however
   // short — in which the board and the host's paging both point at released
   // memory, and this runs while the machine is live: the ROMs dialog fits a
   // ROM without a reset.
   byte* const previous = memmap_ROM[slot];
-  memmap_ROM[slot] = rom.release();
+  memmap_ROM[slot] = image.release();
 
   // At boot the board is not up yet and this is a no-op —
   // subcycle_bridge_start() fits every configured slot on the way up.
@@ -1203,6 +1188,53 @@ int load_expansion_rom_slot(int slot, const std::string& rom_file) {
   // Deferred, not deleted here: lock-free readers may still hold this pointer
   // (it is freed at the next machine build / shutdown).
   cpc_defer_free(previous);
+}
+
+// Load an expansion ROM into memmap_ROM[slot] and fit it in the CPC.
+//
+// Mirrors the classic slot semantics: a missing file or a non-CPC image is a
+// SOFT failure — the slot is cleared with a message and boot continues; a
+// file that identifies as a ROM but cannot be read in full (truncated,
+// oversized, I/O error) is a HARD failure that aborts emulator_init.
+// Returns 0 on success or soft failure, an ERR_* code on hard failure.
+int load_expansion_rom_slot(int slot, const std::string& rom_file) {
+  // `rom_file` is a bare name in CPC.rom_path (the [rom] slotNN config form)
+  // or a full path, which is what the ROMs dialog hands in.
+  const std::string path = std::filesystem::path(rom_file).is_absolute()
+                               ? rom_file
+                               : CPC.rom_path + "/" + rom_file;
+  RomImageError why = RomImageError::None;
+  auto image = read_expansion_rom(path, why);
+  switch (why) {
+    case RomImageError::None:
+      break;
+    case RomImageError::Missing:
+      fprintf(stderr, "ERROR: The %s file is missing - clearing ROM slot %d.\n",
+              rom_file.c_str(), slot);
+      CPC.rom_file[slot] = "";
+      return 0;
+    case RomImageError::NotARom:
+      fprintf(stderr,
+              "ERROR: %s is not a CPC ROM file - clearing ROM slot %d.\n",
+              rom_file.c_str(), slot);
+      CPC.rom_file[slot] = "";
+      return 0;
+    case RomImageError::TooShort:
+      LOG_ERROR("Invalid ROM '" << path
+                                << "': too short to hold a ROM. Not a CPC "
+                                   "ROM?");
+      return ERR_NOT_A_CPC_ROM;
+    case RomImageError::TooBig:
+      LOG_ERROR("Invalid ROM '"
+                << path
+                << "': total ROM size is greater than 16kB. Not a CPC ROM?");
+      return ERR_NOT_A_CPC_ROM;
+    case RomImageError::ReadError:
+      LOG_ERROR("Internal error: couldn't read the expected ROM size from "
+                << path);
+      return ERR_NOT_A_CPC_ROM;
+  }
+  fit_expansion_rom(slot, std::move(image));
   return 0;
 }
 
