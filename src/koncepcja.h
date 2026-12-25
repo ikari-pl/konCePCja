@@ -257,7 +257,7 @@ class t_CPC {
   t_CPC();
 
   unsigned int model;
-  unsigned int jumpers;
+  unsigned int jumpers = 0x1e;  // PPI port B: Amstrad, 50 Hz
   unsigned int ram_size;
   unsigned int speed;
   unsigned int limit_speed;
@@ -946,12 +946,18 @@ class CpcPauseLease {
   int idle_timeout_ms_ = -1;
 };
 
+// Puts the keyboard table and character set of `keyboard` (CPC.keyboard) into
+// a system ROM image of that model. False, and the image untouched, when it
+// has no such table where that firmware keeps it.
+bool rom_patch_keyboard(byte* rom, size_t rom_size, unsigned int model,
+                        unsigned int keyboard);
+
 // Runs work() with the machine held still under a pause lease, puts the run
-// state back and returns what work() returned; ERR_Z80_NOT_IDLE, with work()
-// not called, when the machine could not be had. A caller that already holds a
-// lease on this thread may use it too, as may the frame runner between frames.
-// Not for code that runs under the pause mutex (CpcPauseLease::change_alone()):
-// taking a lease there would deadlock.
+// state back (also when work() throws) and returns what it returned;
+// ERR_Z80_NOT_IDLE, with work() not called, when the machine could not be had.
+// A caller that already holds a lease on this thread may use it too, as may the
+// frame runner between frames. Not for code that runs under the pause mutex
+// (CpcPauseLease::change_alone()): taking a lease there would deadlock.
 int cpc_with_machine_held(const std::function<int()>& work);
 
 // Announced as a reset to the run-state observer, with `cause`.

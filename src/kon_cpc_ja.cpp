@@ -876,6 +876,23 @@ FilePtr open_file(const std::string& path, const char* mode) {
 
 }  // namespace
 
+bool rom_patch_keyboard(byte* rom, size_t rom_size, unsigned int model,
+                        unsigned int keyboard) {
+  if (keyboard == 0) return true;  // English firmware ships as-is
+  constexpr size_t kCharset = 0x3800;
+  if (keyboard > MAX_ROM_MODS) return false;
+  // The 464 keeps its keyboard table elsewhere than the later models.
+  size_t const table = model == 0 ? 0x1d69 : 0x1eef;
+  if (rom_size < kCharset + sizeof(cpc_charset[0])) return false;
+  // Every table, English ones included, begins with the cursor and function
+  // keys. A ROM without them there is another firmware: it stays as it is.
+  constexpr size_t kSameInAll = 16;
+  if (memcmp(rom + table, cpc_keytrans[0], kSameInAll) != 0) return false;
+  memcpy(rom + table, cpc_keytrans[keyboard - 1], sizeof(cpc_keytrans[0]));
+  memcpy(rom + kCharset, cpc_charset[keyboard - 1], sizeof(cpc_charset[0]));
+  return true;
+}
+
 // Load the system ROM and apply the configured keyboard-layout firmware
 // patch. Models 0-2 read a plain 32K OS+BASIC image from rom_path; the Plus
 // boots from cartridge bank 0 (already extracted by cartridge_load()). For a
@@ -900,27 +917,15 @@ int emulator_patch_ROM() {
     pbROMlo = pbCartridgePages[0];
   }
 
-  if (CPC.keyboard == 0) return 0;  // English firmware ships as-is
-
-  size_t table_offset = 0;  // 0 = leave this firmware untouched
-  switch (CPC.model) {
-    case 0:  // 464
-      table_offset = 0x1d69;
-      break;
-    case 1:  // 664
-    case 2:  // 6128
-      table_offset = 0x1eef;
-      break;
-    case 3:  // 6128+
-      if (CPC.cartridge.file == CPC.rom_path + "/" + chROMFile[3])
-        table_offset = 0x1eef;
-      break;
-    default:
-      break;
+  // A game cartridge is not the firmware.
+  if (CPC.model > 2 &&
+      CPC.cartridge.file != CPC.rom_path + "/" + chROMFile[3]) {
+    return 0;
   }
-  if (table_offset != 0) {
-    memcpy(pbROMlo + table_offset, cpc_keytrans[CPC.keyboard - 1], 240);
-    memcpy(pbROMlo + 0x3800, cpc_charset[CPC.keyboard - 1], 2048);
+  if (!rom_patch_keyboard(pbROMlo, 0x4000, CPC.model, CPC.keyboard)) {
+    LOG_ERROR(
+        "The system ROM holds no keyboard table to change, so the "
+        "keyboard language stays the ROM's own");
   }
   return 0;
 }
