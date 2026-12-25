@@ -213,16 +213,13 @@ TEST_F(DiskMediaSyncTest, LoadBytesRefusesAnImpossibleStandardSectorSize) {
 }
 
 // Copy-protected discs name 8K sectors on tracks that hold 6K. They load, and
-// what the image does not store reads as zeros.
-TEST_F(DiskMediaSyncTest, ASectorLargerThanItsTrackReadsZerosPastTheEnd) {
+// the disc tools see the 6K there is.
+TEST_F(DiskMediaSyncTest, ASectorLargerThanItsTrackIsAsLongAsTheImageStores) {
   ASSERT_EQ(0, load(small_dsk(true, 1, 1, 1, 6, 0x1800), &driveA));
   EXPECT_EQ(0x1800u, driveA.track[0][0].size);
   std::string err;
-  std::vector<uint8_t> const data = disk_sector_read(&driveA, 0, 0, 0xC1, err);
-  ASSERT_EQ(0x2000u, data.size()) << err;
-  EXPECT_EQ(0xAA, data[0x17FF]);
-  EXPECT_EQ(std::vector<uint8_t>(0x800, 0),
-            std::vector<uint8_t>(data.begin() + 0x1800, data.end()));
+  EXPECT_EQ(std::vector<uint8_t>(0x1800, 0xAA),
+            disk_sector_read(&driveA, 0, 0, 0xC1, err));
 }
 
 TEST_F(DiskMediaSyncTest, SectorsPastTheTracksDataStayInsideItsBuffer) {
