@@ -321,6 +321,49 @@ TEST(FastTierEdge, AFrameCutOffMidPictureShiftsNothing) {
   expect_same_pictures(rom, 30);
 }
 
+// The bound falls elsewhere in a character with every line length, also between
+// the fetch of its first byte and its paint.
+TEST(FastTierEdge, AFrameCutOffWithinACharacterPaintsItWhole) {
+  struct Machine {
+    bool plus;
+    uint8_t scroll;  // &6804
+  };
+  for (const Machine& on :
+       {Machine{false, 0}, Machine{true, 0}, Machine{true, 0x30}}) {
+    for (const uint8_t r0 : {180, 183, 189, 195, 201, 210, 225, 252}) {
+      SCOPED_TRACE(testing::Message() << "plus " << on.plus << ", scroll "
+                                      << int{on.scroll} << ", R0 " << int{r0});
+      Rom rom;
+      rom.put(kBody, {0x01, 0x00, 0xBC, 0xED, 0x49,    // R0
+                      0x01, r0,   0xBD, 0xED, 0x49,    // = r0
+                      0x01, 0x01, 0xBC, 0xED, 0x49,    // R1
+                      0x01, 0xC8, 0xBD, 0xED, 0x49});  // = 200
+      if (on.plus) {
+        rom.put(kBody + 20, {0x01, 0xB8, 0x7F,  // LD BC,&7FB8
+                             0xED, 0x49,        // OUT (C),C (page)
+                             0x3E, on.scroll,   // LD A,scroll
+                             0x32, 0x04, 0x68,  // LD (&6804),A
+                             0x18, 0xFE});      // JR $
+      } else {
+        rom.put(kBody + 20, {0x18, 0xFE});  // JR $
+      }
+      Side fast, wake;
+      fast.start(rom, Tier::Fast, on.plus);
+      wake.start(rom, Tier::Wake, on.plus);
+      if (HasFatalFailure()) return;
+      for (int f = 0; f < 16; ++f) {
+        fast.frame();
+        wake.frame();
+        // The last frame a VSYNC ends may end some characters later on Fast,
+        // and so does the first one cut off: another last character.
+        if (f < 8) continue;
+        ASSERT_TRUE(same_picture(fast, wake)) << "frame " << f;
+      }
+      EXPECT_GT(fast.m.fast_frames_run(), 0U);
+    }
+  }
+}
+
 TEST(FastTierEdge, AMultifacePagedInMidPictureShiftsNothing) {
   static const std::vector<uint8_t> cartridge(0x2000, 0);
   const Rom rom = mid_picture_switch(0xFE, 0xE8, 0xEA);

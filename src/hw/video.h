@@ -100,6 +100,10 @@ void video_batch_set_sync(const Device* vid, int hsync, int vsync);
 /* Move the beam for a pending char's edges now, ahead of its paint, and clear
  * them from `view` (a write in that char lands after its edges). */
 void video_batch_take_edges(const Device* vid, struct CrtcCharView* view);
+/* Latch a pending char's first byte: the per-cycle device that will paint it
+ * may start after the slot that fetches it. */
+void video_batch_fetch(const Device* vid, const uint8_t* ram,
+                       const struct CrtcCharView* view);
 
 #ifdef __cplusplus
 }

@@ -1823,11 +1823,14 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   fs_advance_chars(fs_visible(relB));  // == chars a per-cycle run reaches
   if (exit_irq < 0) exit_irq = fs_irq() ? 1 : 0;
   // The per-cycle video device paints a char in its last master. If that is
-  // still ahead, only the char's edges are due here.
+  // still ahead, only the char's edges and its first byte are due here.
   if (16 * fs_chars_ > m_next) {
     fs_render_below(fs_chars_ - 1);
-    if (fs_pend_tail_ > fs_pend_head_)
-      video_batch_take_edges(&vdev_, &fs_pend_buf_[fs_pend_head_]);
+    if (fs_pend_tail_ > fs_pend_head_) {
+      CrtcCharView& view = fs_pend_buf_[fs_pend_head_];
+      video_batch_take_edges(&vdev_, &view);
+      video_batch_fetch(&vdev_, fs_vram_, &view);
+    }
   } else {
     fs_render_below(fs_chars_);
   }
@@ -1859,13 +1862,15 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   Bus bus = bus_resting();
   CrtcRegs cr{};
   crtc_peek(&cdev_, &cr);
-  ga_clock_out(static_cast<uint8_t>(m_next & 0x0F), cr.ma, cr.ra, &bus);
+  CrtcCharView fetch{};  // the address with the Plus soft scroll in it
+  crtc_refresh_fetch(&cdev_, &fetch);
+  ga_clock_out(static_cast<uint8_t>(m_next & 0x0F), fetch.ma, fetch.ra, &bus);
   bus.vid.hsync = cr.hsync != 0;
   bus.vid.hsw = cr.hsw;
   bus.vid.vsync = cr.vsync != 0;
   bus.vid.dispen = cr.dispen != 0;
-  bus.vid.ma = cr.ma;
-  bus.vid.ra = cr.ra;
+  bus.vid.ma = fetch.ma;
+  bus.vid.ra = fetch.ra;
   bus.vid.frame_line = cr.scanline;
   PpiAyLines lines{};
   ppi_fast_lines(&pdev_, &lines);

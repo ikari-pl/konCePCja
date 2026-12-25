@@ -1010,4 +1010,9 @@ void video_batch_take_edges(const Device* vid, CrtcCharView* view) {
   view->edges = 0;
 }
 
+void video_batch_fetch(const Device* vid, const uint8_t* ram,
+                       const CrtcCharView* view) {
+  vself(vid->self)->fetch0 = ram[vid_byte_addr(view->ma, view->ra, 0)];
+}
+
 }  // extern "C"
