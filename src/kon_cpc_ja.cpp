@@ -4862,14 +4862,18 @@ namespace {
 std::string newest_quick_snapshot() {
   std::string newest;
   std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(
-           writable_dir_or(CPC.snap_path, koncpc_pref_dir), ec)) {
-    std::string const name = entry.path().filename().string();
-    if (name.rfind("snapshot_", 0) != 0 || entry.path().extension() != ".sna")
-      continue;
+  // increment(ec), not a range-for: its ++ throws when the folder cannot be
+  // read to the end (a network share or a stick that went away).
+  for (std::filesystem::directory_iterator
+           it(writable_dir_or(CPC.snap_path, koncpc_pref_dir), ec),
+       end;
+       !ec && it != end; it.increment(ec)) {
+    std::filesystem::path const& file = it->path();
+    std::string const name = file.filename().string();
+    if (name.rfind("snapshot_", 0) != 0 || file.extension() != ".sna") continue;
     if (newest.empty() ||
         name > std::filesystem::path(newest).filename().string()) {
-      newest = entry.path().string();
+      newest = file.string();
     }
   }
   return newest;
