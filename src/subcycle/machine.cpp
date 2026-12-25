@@ -1304,6 +1304,39 @@ void Machine::fs_fdc_to(uint64_t rel_master) {
   if (rel_master <= fs_fdc_done_) return;
   fdc_advance(&fdev_, rel_master - fs_fdc_done_);
   fs_fdc_done_ = rel_master;
+namespace {
+// One I/O access as a single device sees it: a tick with the strobe on the bus,
+// then one with it gone, which releases the device's edge detector. Returns the
+// data bus of the first.
+uint8_t fs_bus_access(const Device& dev, Bus in, uint16_t port) {
+  in.cpu.addr = port;
+  in.cpu.iorq = true;
+  Bus out = bus_resting();
+  dev.tick(dev.self, &in, &out);
+  const uint8_t value = out.cpu.data;
+  const Bus rest = bus_resting();
+  out = bus_resting();
+  dev.tick(dev.self, &rest, &out);
+  return value;
+}
+
+void fs_bus_write(const Device& dev, uint16_t port, uint8_t val) {
+  Bus in = bus_resting();
+  in.cpu.data = val;
+  in.cpu.wr = true;
+  fs_bus_access(dev, in, port);
+}
+
+uint8_t fs_bus_read(const Device& dev, uint16_t port) {
+  Bus in = bus_resting();
+  in.cpu.rd = true;
+  return fs_bus_access(dev, in, port);
+}
+
+// The RS232 card's ports: the DART at &FADC-&FADF, the 8253 at &FBDC-&FBDF.
+bool is_serial_port(uint16_t port) { return (port & 0xFEFC) == 0xFADC; }
+}  // namespace
+
 }
 
 void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
@@ -1337,16 +1370,7 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
       printer_advance(&prtdev_, at - fs_prt_done_);
       fs_prt_done_ = at;
     }
-    Bus in = bus_resting();
-    in.cpu.addr = port;
-    in.cpu.data = val;
-    in.cpu.iorq = true;
-    in.cpu.wr = true;
-    Bus out = bus_resting();
-    prtdev_.tick(prtdev_.self, &in, &out);  // the edge-detected latch update
-    const Bus rest = bus_resting();
-    out = bus_resting();
-    prtdev_.tick(prtdev_.self, &rest, &out);  // release the edge detector
+    fs_bus_write(prtdev_, port, val);
     fs_prt_done_ += 2;
   }
 
@@ -1398,16 +1422,7 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   }
   if ((port & 0x0480) == 0) {     // FDC select (A10 = 0, A7 = 0)
     fs_fdc_to((4 * rel_t1) + 1);  // the master after the one that runs T1
-    Bus in = bus_resting();
-    in.cpu.addr = port;
-    in.cpu.data = val;
-    in.cpu.iorq = true;
-    in.cpu.wr = true;
-    Bus out = bus_resting();
-    fdev_.tick(fdev_.self, &in, &out);
-    const Bus rest = bus_resting();
-    out = bus_resting();
-    fdev_.tick(fdev_.self, &rest, &out);  // release the access edge
+    fs_bus_write(fdev_, port, val);
     fs_fdc_done_ += 2;
   }
 
@@ -1423,18 +1438,8 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   // serial contract. (Only the first write of a burst reaches here — it bails
   // the rest of the frame to per-cycle; subsequent frames stay per-cycle via
   // the gate until the wire is quiet again.)
-  if (wk_serial_on_ && ((port >> 8) == 0xFA || (port >> 8) == 0xFB) &&
-      (port & 0xFF) >= 0xDC && (port & 0xFF) <= 0xDF) {
-    Bus sin = bus_resting();
-    sin.cpu.addr = port;
-    sin.cpu.data = val;
-    sin.cpu.iorq = true;
-    sin.cpu.wr = true;
-    Bus sout = bus_resting();
-    rsdev_.tick(rsdev_.self, &sin, &sout);
-    const Bus srest = bus_resting();
-    sout = bus_resting();
-    rsdev_.tick(rsdev_.self, &srest, &sout);
+  if (wk_serial_on_ && is_serial_port(port)) {
+    fs_bus_write(rsdev_, port, val);
     fs_bail_ = true;
   }
 }
@@ -1506,36 +1511,14 @@ uint8_t Machine::fs_io_read_event(uint16_t port, uint64_t rel_sample) {
     const bool data_reg = (port & 0x0101) == 0x0101;
     fs_fdc_to(data_reg ? (4 * (z80_batch_tstates(&zdev_) - fs_t0_)) + 1
                        : (4 * rel_sample) + 3);
-    Bus in = bus_resting();
-    in.cpu.addr = port;
-    in.cpu.iorq = true;
-    in.cpu.rd = true;
-    Bus out = bus_resting();
-    fdev_.tick(fdev_.self, &in, &out);
-    value = out.cpu.data;
-    const Bus rest = bus_resting();
-    out = bus_resting();
-    fdev_.tick(fdev_.self, &rest, &out);
+    value = fs_bus_read(fdev_, port);
     fs_fdc_done_ += 2;
   }
   if (wk_exp_on_ != 0) value = fs_expansion_io(port, value, /*write=*/false);
   // Serial read under Fast: the pair is quiet (frame gate), so this is a status
-  // / idle poll (e.g. RR0 TX-buffer-empty). Apply it via the double-tick — the
-  // idle tx/rx_advance are no-ops — and return the latched byte. No bail: a
-  // read starts no transmission.
-  if (wk_serial_on_ && ((port >> 8) == 0xFA || (port >> 8) == 0xFB) &&
-      (port & 0xFF) >= 0xDC && (port & 0xFF) <= 0xDF) {
-    Bus sin = bus_resting();
-    sin.cpu.addr = port;
-    sin.cpu.iorq = true;
-    sin.cpu.rd = true;
-    Bus sout = bus_resting();
-    rsdev_.tick(rsdev_.self, &sin, &sout);
-    value = sout.cpu.data;
-    const Bus srest = bus_resting();
-    sout = bus_resting();
-    rsdev_.tick(rsdev_.self, &srest, &sout);
-  }
+  // / idle poll (e.g. RR0 TX-buffer-empty): the idle tx/rx_advance are no-ops.
+  // No bail: a read starts no transmission.
+  if (wk_serial_on_ && is_serial_port(port)) value = fs_bus_read(rsdev_, port);
   return value;
 }
 
