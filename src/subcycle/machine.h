@@ -133,10 +133,10 @@ class Machine {
   void feed_line_levels(const uint8_t* levels, int count, int sample_rate);
 
   // Tape OUTPUT capture: while enabled and the motor runs, run_frame samples
-  // the cassette wires
-  // at the audio rate — bit0 = data level (rdata to re-record a playing CDT,
-  // or wdata to record the CPC's own SAVE), bit1 = motor relay. The host
-  // renders these to the jack (data square + motor carrier), tape_line_in.h.
+  // the cassette wires at the audio rate — bit0 = data level (rdata to
+  // re-record a playing CDT, or wdata to record the CPC's own SAVE), bit1 =
+  // motor relay. The host renders these to the jack (data square + motor
+  // carrier), tape_line_in.h.
   void tape_out_capture(bool on, bool source_rdata);
   const std::vector<uint8_t>& tape_out_samples() const { return out_q_; }
 
@@ -705,8 +705,9 @@ class Machine {
   // driver-let promoted). run_frame enters it mid-frame at the first clean
   // point (Z80 boundary + committed phase 0) and it covers the frame's
   // remainder; exit re-materializes a per-cycle-resumable machine. All fs_*
-  // time is relative to the entry (fs_t0_); frame-quiet gates (tape idle, no
-  // probe/taps/capture/hook, FDC quiet at entry) are checked per frame. ---
+  // time is relative to the entry (fs_t0_); frame-quiet gates (no PLAY or
+  // tape capture while the motor is on, no line-in, latched probe, cycle hook
+  // or DMA, ...: see run_frame()) are checked per frame. ---
   bool fast_valid_ = false;  // canonical composition, ASIC dormant (recompose)
   uint64_t fs_t0_ = 0;       // z80 tstates at entry (≡ 0 mod 4 on the grid)
   uint64_t fs_chars_ = 0;    // eager CRTC+GA position (µs since entry)
