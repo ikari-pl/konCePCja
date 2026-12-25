@@ -98,9 +98,8 @@ Every command walks the µPD765A's three phases through the data register:
    parameter bytes for that opcode. The opcode's **low 5 bits** select the
    command; bits 7/6/5 are the MT (multi-track), MF (MFM) and SK (skip)
    modifiers. SK decides what a read does with a sector whose data mark is of
-   the other kind (§4); the other two are stored but not modeled (the DSK
-   layer has no FM/MFM distinction; MT is meaningless on the single-sided 3"
-   layout).
+   the other kind (§4). MT lets a transfer go on with side 1 (§4). MF is stored
+   but not modeled (the DSK layer has no FM/MFM distinction).
 2. **Execution phase.** Only data-transfer commands have one. In non-DMA mode
    the CPU polls MSR and moves one byte per data-register access. Control
    commands (SPECIFY, SEEK, …) execute instantly and skip straight to the
@@ -115,7 +114,7 @@ ST0 = `0x80` (invalid command) — the real chip's behaviour.
 
 ## 4. Command set
 
-| command | opcode (low 5) | cmd bytes | result bytes | V1 status |
+| command | opcode (low 5) | cmd bytes | result bytes | status |
 |---|---|---|---|---|
 | SPECIFY | 0x03 | 3 | 0 | **implemented** (SRT drives the per-step seek timing, §7/§7b) |
 | SENSE DRIVE STATUS | 0x04 | 2 | 1 (ST3) | **implemented** |
@@ -129,7 +128,7 @@ ST0 = `0x80` (invalid command) — the real chip's behaviour.
 | WRITE DELETED DATA | 0x09 | 9 | 7 | **implemented** (§10: as WRITE DATA + sets the sector's ST2 Control Mark in the image's Track-Info) |
 | FORMAT TRACK | 0x0D | 6 | 7 | **implemented** (§10: consumes SC×4 ID bytes in the execution phase, rewrites the track, completes at the index hole) |
 | READ TRACK (diagnostic) | 0x02 | 9 | 7 | **implemented** (EOT data fields in disc order from the index hole) |
-| SCAN EQUAL / LOW / HIGH | 0x11/0x19/0x1D | 9 | 7 | **not implemented** → invalid command |
+| SCAN EQUAL / LOW / HIGH | 0x11/0x19/0x1D | 9 | 7 | implemented (§11) |
 
 ### Command details
 
@@ -150,7 +149,7 @@ legacy core's fabricated "WP + two-sided when no disc" values (`beads-7mo4`):
 |---|---|---|
 | 7 | FT (fault) | 0 — the CPC never wires the drive's fault line |
 | 6 | WP (write protect) | 1 when the media cannot be written: **no disc, or flux-backed (read-only) media**; 0 for a writable DSK |
-| 5 | RY (ready) | 1 if a disc is present **and** the motor has spun up (unit 0 only, §7) |
+| 5 | RY (ready) | 1 if a disc is present **and** the motor has spun up (§7) |
 | 4 | T0 (track 0) | 1 if the unit's head sits on physical track 0 |
 | 3 | TS (two-sided) | 0 — the CPC's 3" drive is single-sided (the 2SIDE line is never asserted) |
 | 2..0 | HD, US1, US0 | echoed from the command (the side/unit-select outputs) |
@@ -161,17 +160,18 @@ disc routines), so this datasheet-faithful ST3 is unobservable to the stock CPC
 software but correct for any program that does read it.
 
 **RECALIBRATE / SEEK** — move the unit's head (RECALIBRATE to 0, SEEK to C,
-clamped to the DSK track maximum). Instantaneous in V1. Both set the unit's
-**seek-end flag** and have **no result phase**; the CPU is expected to poll
+clamped to track 84), one track per step period (§7). Both set the unit's
+**seek-end flag** when the head has arrived and have **no result phase**; the CPU is expected to poll
 with SENSE INTERRUPT STATUS. If the drive is not ready the head still does not
-move, but the seek-end flag is set regardless (the state machine must
-terminate; ST0 from the following SENSE INTERRUPT reports the ready state).
+move, but the seek-end flag is set at once (the state machine must
+terminate; ST0 from the following SENSE INTERRUPT says Not Ready).
 
 **SENSE INTERRUPT STATUS** — the polled substitute for the unconnected /INT
-line. Priority order (mirrors the legacy core):
+line. Priority order:
 
 1. a pending **seek-end** (unit 0 checked before unit 1): ST0 = `0x20 | unit`
-   (+ `0x48` abnormal/not-ready if the drive is not ready), PCN = the unit's
+   (+ `0x48` abnormal/not-ready if the drive was not ready when the seek was
+   asked for), PCN = the unit's
    current track; clears that unit's seek-end *and* status-change flags;
 2. else a pending **status change** (motor toggled, disc attached/ejected):
    ST0 = `0xC0 | unit` (+ `0x08` if not ready), PCN = current track; clears
@@ -183,7 +183,8 @@ head position). Returns ST0 (normal), ST1 = ST2 = 0 and the **C/H/R/N of the
 next sector header under the head**: the Device keeps a rotational index per
 drive, returns that sector's ID and advances the index (wrapping). This is how
 AMSDOS detects the format (&C1 → DATA, &41 → SYSTEM, &01 → IBM). On an
-unformatted/absent track: AT + ST1 MA (missing address mark).
+unformatted/absent track: AT + ST1 MA (missing address mark) at the second
+index pulse, as for every search that finds nothing.
 
 **READ DATA** — the workhorse. After the 9 command bytes:
 
@@ -191,25 +192,28 @@ unformatted/absent track: AT + ST1 MA (missing address mark).
    ST0 with the command's CHRN, no execution phase.
 2. The requested sector is located on the **current physical track** (the head
    does *not* seek — C is only an ID-field match): starting at the rotational
-   index, scan the track's sector IDs for a full C/H/R/N match, at most two
-   index passes. While scanning, a header whose C ≠ requested C sets ST2 **NC**
+   index, scan the track's sector IDs for a full C/H/R/N match, until the
+   second index pulse. An ID that has just gone by counts when it comes round
+   again, even if its data is still ahead. While scanning, a header whose C ≠ requested C sets ST2 **NC**
    (no cylinder, `0x10`); C = 0xFF sets ST2 **BC** (bad cylinder, `0x02`, which
    suppresses NC). Not found → AT + ST1 **ND** (no data, `0x04`) + whatever
    BC/NC accumulated, result phase. An ID with **no data field** behind it (an
-   extended image stores 0 bytes and ST2 bit 0): AT + ST1 MA + ST2 MD.
+   extended image stores 0 bytes, or has ST2 bit 0 set whatever it stores): AT +
+   ST1 MA + ST2 MD, and nothing is transferred.
    READ DATA wants a normal data mark and READ DELETED DATA a deleted one. When
    the mark is of the other kind, ST2 **CM** (`0x40`) is set. With **SK** the
    sector is passed over: R is incremented and the search goes on, or the
    command ends as after R = EOT, without a transfer. Without SK the sector is
    transferred and ends the command.
 3. Found: execution phase, direction FDC→CPU. Transfer length is `128 << N`
-   (or DTL, capped at 128, when N = 0), served one byte per data-register
+   (or DTL when N = 0, with 0 and anything above 128 meaning 128), served one byte per data-register
    access from the DSK sector data. The sector's stored ST1/ST2 (from the DSK
    image — CRC-error emulation etc.) are merged into the running result.
 4. Sector exhausted: if any error bit is set (ST1 & 0x31 or ST2 & 0x21), or CM
    without SK → result phase. Else if **R ≠ EOT**: R is incremented and the next sector is
    located (step 2) — the multi-sector stream continues without the CPU doing
-   anything but reading bytes. Else (**R = EOT**, the normal AMSDOS
+   anything but reading bytes. Else, with **MT** set on side 0 of a two-sided
+   image: head 1, H toggled, R = 1, and on from step 2 there. Else (**R = EOT**, the normal AMSDOS
    termination, since the CPC has no working Terminal Count line):
    ST0 |= `0x40` (AT) and ST1 |= `0x80` (EN, end of cylinder) — then the
    status-masking rule below.
@@ -226,7 +230,7 @@ sectors: it stays set and changes nothing else.
 
 If a transfer's byte demand runs past the sector's stored data (short stored
 sectors in an extended DSK), the stream continues into the following bytes of
-the track's data block, wrapping at its end — the legacy core's behaviour.
+the track's data block, wrapping at its end.
 
 **READ TRACK** — waits for the index hole, then transfers the data fields in the
 order they pass the head, EOT of them, and ends with AT + EN. The IDs are
@@ -236,7 +240,7 @@ data mark whatever length the sector has, so a larger N continues over the CRC,
 the gap and the next sector's ID field, and sets DE/DD. A flux track gives those
 bytes as captured; for a DSK track they are the System 34 bytes of the layout in
 §7, after whatever the image stores beyond the sector's own length. IDs without
-data are passed over. No data field at all → MA after two revolutions.
+data are passed over. No data field at all → MA at the second index pulse.
 
 ### 4b. Golden-master divergences from the µPD765A datasheet
 
@@ -270,8 +274,8 @@ and the `floooh/chips` clean-room FDC.)
   ready-line event (motor spin-up READY edge, motor OFF, disc attach/eject) the
   Device raises the status-change flag for *both* units, and SENSE INTERRUPT
   drains them unit-0-first. The real chip reports a ready-change only for a
-  drive whose RY line actually *transitions*, so unit 1 (never populated in V1)
-  would never report. Ours is a **harmless superset**: AMSDOS drains SENSE
+  drive whose RY line actually *transitions*, so an empty unit 1 would never
+  report. Ours is a **harmless superset**: AMSDOS drains SENSE
   INTERRUPT until it sees `0x80` (nothing pending), so an extra unit-1 report is
   absorbed — and the µPD765's documented *post-RESET* behaviour (a SENSE
   INTERRUPT result per drive) actually favours over-reporting. (Note: the flag
@@ -293,8 +297,8 @@ and the `floooh/chips` clean-room FDC.)
 `fdc_attach_disk(dev, image, len)` parses the caller's buffer **in place** (no
 copy, no heap): the Device stores per-track/per-sector descriptors that carry
 *offsets into the caller's buffer*. Rejects (returns −1, drive left empty)
-anything that fails validation; returns 0 on success. Drive A (unit 0) only in
-V1. `fdc_eject_disk()` detaches. Both set the drive's status-change flag.
+anything that fails validation; returns 0 on success. `unit` picks the drive.
+`fdc_eject_disk()` detaches. Both set the drive's status-change flag.
 
 Accepted containers (see `floppy-disc-system.md` for the on-disc story):
 
@@ -330,9 +334,8 @@ re-attached — the same caveat every caller-owned attachment carries.
 ## 6. Motor latch and readiness
 
 One write-only latch (§1) drives the spindle motor of every drive. A drive is
-**ready** iff it is unit 0, a disc is attached, and the motor latch is on.
-Spin-up is instantaneous in V1 (deferred; the firmware's own motor-on ticker
-delay still elapses, it just waits on a drive that is already ready).
+**ready** iff a disc is attached to it and the motor is up to speed, 500 ms after
+the latch went on (§7).
 
 Each **ready-line event** — the motor spin-up READY edge (§7), motor OFF, and
 disc attach/eject — raises the **status-change** flag of *both* drives, and the
@@ -364,7 +367,7 @@ mechanical delay is exact in master cycles:
   While seeking the MSR carries the unit's **D0B/D1B busy bit**; `seek_done` (and
   thus SENSE INTERRUPT's Seek End) fires only at the ETA — before it, SENSE INT
   reports nothing pending (0x80), which AMSDOS's poll loop handles naturally. The
-  head position updates at the ETA (mid-seek granularity not modeled — documented).
+  head moves one track per step period on the way there (§7b).
 - **Angular track layout** (System 34, synthesized for sector-backed media):
   post-index preamble 146 byte-cells (GAP4a 80 + sync 12 + IAM 4 + GAP1 50); each
   sector occupies 62 + size byte-cells of structure (sync 12 + IDAM 4 + CHRN 4 +
@@ -378,7 +381,7 @@ mechanical delay is exact in master cycles:
   BUSY sub-state (MSR = CB only, RQM low) until the target passes under the head:
   READ ID completes when the next ID field arrives; READ DATA scans IDs from the
   current angle and starts its transfer at the matching sector's first-data cell.
-  No match → **No Data after two index passes** (2 revolutions), the real bound.
+  No match → **No Data at the second index pulse**, the real bound.
 - **Byte pacing + overrun**: during execution, data byte *k* becomes readable at
   `start + k×512`; RQM is low until then. If byte *k+1* arrives while *k* is still
   unread, the transfer aborts with **ST1 OR (0x10) + AT** — the CPC's real 26 µs
@@ -390,16 +393,17 @@ The FDC logs its physical events — `MOTOR_ON`, `MOTOR_READY` (the 500 ms
 spin-up completing), `MOTOR_OFF`, `STEP` (one per head step, arg = the new
 track), `INDEX` (every 200 ms while spinning) — with master-cycle timestamps
 into a small live ring (drop-oldest, never serialized), drained by the host
-via `fdc_drain_events()`. Since 16 cycles = 1 µs, `sample = cycle × rate /
+via `fdc_drain_events()`. A reset or a loaded state that stops or starts the
+motor logs that too. Since 16 cycles = 1 µs, `sample = cycle × rate /
 16 MHz` is exact math: the audio bridge schedules the physically-modeled WAV
 assets (`resources/drive-sounds/`, see their READMEs) at sample-quantized
 offsets. Seeks now STEP the head one track per SRT period (mid-seek position
-observable; same total time as before) — each step is one audible click, so a
+observable) — each step is one audible click, so a
 recalibrate is a click train at the true rate, not a sound effect.
 
 **Still simplified (documented)**: result/command-phase handshake bytes are
 immediate (real chip: ~12 µs); head-load (HLT) and unload times ignored; motor
-coast-down instant; mid-seek head position not observable. None of these change the register interface.
+coast-down instant. None of these change the register interface.
 
 ---
 
@@ -415,7 +419,7 @@ res_count              : result-phase buffer
 dir_to_cpu             : execution-phase direction (DIO while EXM)
 motor                  : the motor latch
 track_pos[2]           : physical head position per unit (survives reset — mechanics)
-sector_idx             : rotational index on the current track (unit 0)
+sector_idx             : rotational index on the current track
 seek_done[2],
 status_changed[2]      : SENSE INTERRUPT sources
 srt_hut, hlt_nd        : SPECIFY latches
@@ -462,14 +466,14 @@ save-on-eject flows keep working unchanged — parity with the golden master).
 
 **WRITE DATA (0x05) / WRITE DELETED DATA (0x09).** Mirrors READ DATA's
 machinery with the direction reversed: ready check → head_track (unformatted
-→ AT + MA, per the golden master) → rotational sector scan (two index passes
-→ AT + ND) → PH_BUSY until the sector's data field passes the head →
+→ AT + MA) → rotational sector scan (nothing by the second index pulse → AT +
+ND) → PH_BUSY until the sector's data field passes the head →
 PH_EXEC with `dir_to_cpu = false`. The CPU must FEED a byte per 32 µs cell:
 MSR raises RQM per cell (DIO = CPU→FDC), each accepted byte advances
 `next_byte_at` by one cell, and a cell arriving with the previous byte still
 unfed is an **OVERRUN** (ST1 OR, abnormal termination) — symmetric with the
 read side. Bytes land at the sector's image window and **wrap inside the
-track's data block** on overlong transfers (the golden master's rule — the
+track's data block** on overlong transfers (the
 container cannot model a write running over the next ID field, so it wraps
 like the reads do). Multi-sector chaining via EOT and the status-masking
 termination rules are shared with READ DATA. A completed sector has a new mark
@@ -494,8 +498,22 @@ that hook, above 0xFF00 bytes for the block, or on flux from cylinder 84 on (no
 flux file has more), the command ends with AT + ST1 NW and the image as it was.
 
 **Result phase.** Both writes and FORMAT report the usual 7 bytes; FORMAT's
-CHRN reflects the head position and the command's N (the golden master's
-convention).
+CHRN reflects the head position and the command's N.
+
+## 11. SCAN EQUAL / LOW OR EQUAL / HIGH OR EQUAL
+
+The CPU feeds a sector's bytes as for a write, and the chip compares each with
+the disc's; nothing is written. `&FF` on either side matches any byte. The last
+command byte is STP: 1 goes from sector to sector, 2 takes every second one. ST2
+tells how the last sector compared: **SH** (`0x08`) every byte equal, **SN**
+(`0x04`) the condition not met, neither: met, but not equal (LOW: disc <= CPU,
+HIGH: disc >= CPU, for every byte).
+
+A sector that meets the condition ends the command with ST0 normal and R = that
+sector. R = EOT without a hit is a normal end too, with SN set. A deleted sector
+is the last one compared (CM set) or, with SK, passed over. An error in the
+sector ends the command with AT, and so does STP = 2 stepping over EOT (ND, at
+the second index pulse). MT works as for a read.
 
 ## Batch contract (RunTier::Fast)
 
