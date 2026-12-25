@@ -204,6 +204,8 @@ bool GfxPlusPalette::colour(int index, uint16_t& out) const {
 
 GfxPlusPalette gfx_read_plus_palette() {
   GfxPlusPalette palette;
+  static_assert(sizeof(palette.ink) == sizeof(GateArray.ink_values));
+  std::memcpy(palette.ink, GateArray.ink_values, sizeof(palette.ink));
   const subcycle::Machine* const m = subcycle_bridge_machine();
   if (m == nullptr || asic_vid_active(m->asic()) == 0) return palette;
   palette.plus = true;
@@ -252,7 +254,7 @@ void gfx_get_palette_rgba(const GfxPlusPalette& colours, uint32_t* palette_out,
           level(8) | (level(4) << 8) | (level(0) << 16) | (0xFFu << 24);
       continue;
     }
-    int hw_color = GateArray.ink_values[i];
+    int hw_color = colours.ink[i];
     if (hw_color < 0 || hw_color > 31) hw_color = 0;
     uint8_t const r =
         static_cast<uint8_t>(colours_rgb[hw_color][0] * intensity * 255);

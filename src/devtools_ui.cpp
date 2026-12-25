@@ -17,6 +17,7 @@
 
 #include "SDL3/SDL.h"
 #include "TextEditor.h"
+#include "asic_debug.h"
 #include "asm_source.h"
 #include "avi_recorder.h"
 #include "connect_mode.h"
@@ -2582,11 +2583,11 @@ void DevToolsUI::render_asic() {
     return;
   }
 
-  // Window-open only: pull the ASIC Device's debug state into the view.
-  subcycle_bridge_refresh_asic_view();
+  // Window-open only: the frame runner copies the ASIC Device's state.
+  asic_t const view = asic_view();
 
-  ImGui::Text("Lock state: %s (pos %d)", asic.locked ? "Locked" : "Unlocked",
-              asic.lockSeqPos);
+  ImGui::Text("Lock state: %s (pos %d)", view.locked ? "Locked" : "Unlocked",
+              view.lockSeqPos);
   ImGui::Separator();
 
   // Sprites
@@ -2606,14 +2607,14 @@ void DevToolsUI::render_asic() {
         ImGui::TableSetColumnIndex(0);
         ImGui::Text("%d", i);
         ImGui::TableSetColumnIndex(1);
-        ImGui::Text("%d", asic.sprites_x[i]);
+        ImGui::Text("%d", view.sprites_x[i]);
         ImGui::TableSetColumnIndex(2);
-        ImGui::Text("%d", asic.sprites_y[i]);
+        ImGui::Text("%d", view.sprites_y[i]);
         ImGui::TableSetColumnIndex(3);
-        ImGui::Text("%dx%d", asic.sprites_mag_x[i], asic.sprites_mag_y[i]);
+        ImGui::Text("%dx%d", view.sprites_mag_x[i], view.sprites_mag_y[i]);
         ImGui::TableSetColumnIndex(4);
         bool const visible =
-            asic_sprite_drawn(asic.sprites_mag_x[i], asic.sprites_mag_y[i]);
+            asic_sprite_drawn(view.sprites_mag_x[i], view.sprites_mag_y[i]);
         ImGui::Text("%s", visible ? "Yes" : "No");
       }
       ImGui::EndTable();
@@ -2625,7 +2626,7 @@ void DevToolsUI::render_asic() {
     // loop index is used in the body; range-for would drop it (clang-tidy FP)
     // NOLINTNEXTLINE(modernize-loop-convert)
     for (int ch = 0; ch < NB_DMA_CHANNELS; ch++) {
-      const auto& dma_ch = asic.dma.ch[ch];
+      const auto& dma_ch = view.dma.ch[ch];
       ImGui::PushID(ch);
       ImGui::Text("Channel %d:", ch);
       ImGui::SameLine();
@@ -2659,7 +2660,7 @@ void DevToolsUI::render_asic() {
                      static_cast<float>(rgb & 0x0F) / 15.0f, 1.0f);
         snprintf(value, sizeof(value), "RGB &%03X", rgb);
       } else if (i < 17) {
-        int const hw_color = GateArray.ink_values[i];
+        int const hw_color = colours.ink[i];
         col = ImVec4(static_cast<float>(colours_rgb[hw_color][0]),
                      static_cast<float>(colours_rgb[hw_color][1]),
                      static_cast<float>(colours_rgb[hw_color][2]), 1.0f);
@@ -2688,15 +2689,15 @@ void DevToolsUI::render_asic() {
   // Interrupts & scroll
   if (ImGui::CollapsingHeader("Interrupts & Scroll")) {
     ImGui::Text("Raster interrupt: %s",
-                asic.raster_interrupt ? "enabled" : "disabled");
-    ImGui::Text("Interrupt vector: %02X", asic.interrupt_vector);
-    ImGui::Text("H-Scroll: %d  V-Scroll: %d", asic.hscroll, asic.vscroll);
-    ImGui::Text("Extend border: %s", asic.extend_border ? "yes" : "no");
+                view.raster_interrupt ? "enabled" : "disabled");
+    ImGui::Text("Interrupt vector: %02X", view.interrupt_vector);
+    ImGui::Text("H-Scroll: %d  V-Scroll: %d", view.hscroll, view.vscroll);
+    ImGui::Text("Extend border: %s", view.extend_border ? "yes" : "no");
 
     ImGui::Text("DMA IRQ flags:");
     for (int ch = 0; ch < NB_DMA_CHANNELS; ch++) {
       ImGui::SameLine();
-      ImGui::Text("CH%d:%s", ch, asic.dma.ch[ch].interrupt ? "IRQ" : "---");
+      ImGui::Text("CH%d:%s", ch, view.dma.ch[ch].interrupt ? "IRQ" : "---");
     }
   }
 

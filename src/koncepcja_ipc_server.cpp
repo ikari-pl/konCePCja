@@ -7040,7 +7040,7 @@ std::string handle_command(const std::string& line) {
           gfx_get_palette_rgba(gfx_read_plus_palette(), palette, 16);
           lease.restore_run_state();
         } else {
-          gfx_get_palette_rgba(GfxPlusPalette{}, palette, 16);
+          gfx_get_palette_rgba(gfx_read_plus_palette(), palette, 16);
         }
         std::ostringstream resp;
         resp << "OK\n";

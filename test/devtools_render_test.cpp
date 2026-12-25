@@ -30,6 +30,7 @@
 #include <thread>
 #include <vector>
 
+#include "asic_debug.h"
 #include "asm_source.h"
 #include "data_areas.h"
 #include "debug_target.h"
@@ -40,6 +41,7 @@
 #include "headless_imgui.h"
 #include "hw/asic.h"
 #include "hw/probe.h"
+#include "hw_views.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_state.h"
@@ -62,6 +64,7 @@ extern t_z80regs z80;
 extern byte *membank_read[4], *membank_write[4];
 extern t_CPC CPC;
 extern t_drive driveA;
+extern t_GateArray GateArray;
 
 namespace {
 
@@ -1699,6 +1702,61 @@ TEST(GfxPalette, ARunningMachineBringsTheColoursBetweenFrames) {
   gfx_palette_service_frame();
   EXPECT_TRUE(gfx_plus_palette_view().colour(3, rgb));
   EXPECT_EQ(0x000, rgb);
+}
+
+// The register page the ASIC refresh fills: other suites leave none behind.
+struct ScopedRegisterPage {
+  std::vector<byte> page = std::vector<byte>(16 * 1024);
+  byte* const saved = pbRegisterPage;
+  ScopedRegisterPage() { pbRegisterPage = page.data(); }
+  ~ScopedRegisterPage() { pbRegisterPage = saved; }
+};
+
+// The ASIC window as well, and the inks both windows show on every model.
+TEST(AsicView, ARunningMachineBringsItBetweenFrames) {
+  ScopedRegisterPage const page;
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  cpc_pause();
+  Device const* const asic_dev = subcycle_bridge_machine()->asic();
+  subcycle_bridge_machine()->set_asic(true);
+  t_GateArray const saved_ga = GateArray;
+  asic_t const saved_asic = asic;
+  AsicRegs regs{};
+  asic_peek(asic_dev, &regs);
+  bool const locked = regs.locked != 0;
+  asic.locked = !locked;  // what a window that reads the shared view would see
+  GateArray.ink_values[2] = 12;
+  EXPECT_EQ(locked, asic_view().locked)
+      << "a stopped machine shows its state at once";
+  EXPECT_EQ(12, gfx_plus_palette_view().ink[2]);
+
+  cpc_resume();
+  asic.locked = !locked;
+  GateArray.ink_values[2] = 20;
+  EXPECT_EQ(locked, asic_view().locked);
+  EXPECT_EQ(!locked, asic.locked) << "the UI thread refreshed the shared view";
+  EXPECT_EQ(12, gfx_plus_palette_view().ink[2]);
+  asic_view_service_frame();
+  gfx_palette_service_frame();
+  EXPECT_EQ(locked, asic.locked) << "the frame runner did not refresh it";
+  EXPECT_EQ(20, gfx_plus_palette_view().ink[2]);
+  asic = saved_asic;
+  GateArray = saved_ga;
+}
+
+// Drawing the window leaves the shared view to the frame runner.
+TEST_F(DevToolsRenderTest, TheAsicWindowDoesNotTouchARunningMachine) {
+  ScopedRegisterPage const page;
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  dt_.toggle_window("asic");
+  cpc_resume();
+  asic_t const saved = asic;
+  asic.lockSeqPos = 1234;
+  gui_.frame([this] { dt_.render(); });
+  EXPECT_EQ(1234, asic.lockSeqPos);
+  asic = saved;
 }
 
 TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {

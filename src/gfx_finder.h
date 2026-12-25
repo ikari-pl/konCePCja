@@ -37,12 +37,14 @@ struct GfxPlusPalette {
   bool plus = false;  // the machine has the ASIC
   bool set[kEntries] = {};
   uint16_t rgb[kEntries] = {};  // &0RGB
+  // The Gate Array's inks and border, on every model: hardware colours.
+  uint8_t ink[17] = {};
   // False on another model, and for an entry nothing has set yet: the classic
   // ink shows there.
   bool colour(int index, uint16_t& out) const;
 };
 
-// Reads the ASIC: only for whoever holds the machine.
+// Reads the ASIC and the inks: only for whoever holds the machine.
 GfxPlusPalette gfx_read_plus_palette();
 
 // For the UI thread, every frame: a copy made between two frames, at most a
@@ -53,7 +55,7 @@ GfxPlusPalette gfx_plus_palette_view();
 void gfx_palette_service_frame();
 
 // Get the current CPC palette as RGBA values (`colours` on a Plus, else
-// GateArray.ink_values + colours_rgb).
+// `colours.ink` + colours_rgb).
 void gfx_get_palette_rgba(const GfxPlusPalette& colours, uint32_t* palette_out,
                           int num_colors);
 
