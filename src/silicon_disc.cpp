@@ -1,10 +1,20 @@
 #include "silicon_disc.h"
 
-#include <cstdio>
+#include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
+#include <vector>
+
+#include "disc_save.h"  // disc_read_file, disc_replace_file
+#include "log.h"
 
 SiliconDisc g_silicon_disc;
+
+namespace {
+constexpr size_t kHeader = 8;  // of a Silicon Disc file
+}
 
 void silicon_disc_init(SiliconDisc& sd) {
   if (sd.data) return;                         // already allocated
@@ -25,36 +35,66 @@ void silicon_disc_clear(SiliconDisc& sd) {
 
 bool silicon_disc_save(const SiliconDisc& sd, const std::string& path) {
   if (!sd.data) return false;
-  FILE* f = fopen(path.c_str(), "wb");
-  if (!f) return false;
   // Header: "KSDX" + version byte + 3 reserved bytes
-  const char header[8] = {'K', 'S', 'D', 'X', 1, 0, 0, 0};
-  if (fwrite(header, 1, 8, f) != 8) {
-    fclose(f);
-    return false;
-  }
-  if (fwrite(sd.data, 1, SILICON_DISC_SIZE, f) != SILICON_DISC_SIZE) {
-    fclose(f);
-    return false;
-  }
-  fclose(f);
-  return true;
+  std::vector<uint8_t> file = {'K', 'S', 'D', 'X', 1, 0, 0, 0};
+  file.insert(file.end(), sd.data, sd.data + SILICON_DISC_SIZE);
+  return disc_replace_file(path, file);
 }
 
 bool silicon_disc_load(SiliconDisc& sd, const std::string& path) {
   if (!sd.data) silicon_disc_init(sd);
-  FILE* f = fopen(path.c_str(), "rb");
-  if (!f) return false;
-  char header[8];
-  if (fread(header, 1, 8, f) != 8 || header[0] != 'K' || header[1] != 'S' ||
-      header[2] != 'D' || header[3] != 'X') {
-    fclose(f);
+  std::vector<uint8_t> file;
+  if (!disc_read_file(path, file)) return false;
+  if (file.size() < kHeader + SILICON_DISC_SIZE ||
+      memcmp(file.data(), "KSDX", 4) != 0)
     return false;
-  }
-  if (fread(sd.data, 1, SILICON_DISC_SIZE, f) != SILICON_DISC_SIZE) {
-    fclose(f);
-    return false;
-  }
-  fclose(f);
+  memcpy(sd.data, file.data() + kHeader, SILICON_DISC_SIZE);
   return true;
+}
+
+namespace {
+struct KeptDisc {
+  std::string path;            // "": the contents go with the process
+  bool restored = false;       // the file was looked at
+  std::vector<uint8_t> saved;  // what it has; empty: blank, or no file
+};
+KeptDisc g_kept;
+}  // namespace
+
+void silicon_disc_keep_in(const std::string& path) {
+  g_kept = {path, false, {}};
+}
+
+void silicon_disc_restore(SiliconDisc& sd) {
+  if (g_kept.path.empty() || g_kept.restored || !sd.data) return;
+  g_kept.restored = true;
+  std::error_code ec;
+  if (std::filesystem::status(g_kept.path, ec).type() ==
+      std::filesystem::file_type::not_found)
+    return;
+  if (!silicon_disc_load(sd, g_kept.path)) {
+    LOG_ERROR("Silicon Disc: cannot read "
+              << g_kept.path << "; the disc starts blank and is not saved");
+    g_kept.path.clear();
+    return;
+  }
+  g_kept.saved.assign(sd.data, sd.data + SILICON_DISC_SIZE);
+  LOG_INFO("Silicon Disc: contents loaded from " << g_kept.path);
+}
+
+void silicon_disc_store(const SiliconDisc& sd) {
+  if (g_kept.path.empty() || !sd.data) return;
+  const uint8_t* const begin = sd.data;
+  const uint8_t* const end = begin + SILICON_DISC_SIZE;
+  const bool same =
+      g_kept.saved.empty()
+          ? std::all_of(begin, end, [](uint8_t v) { return v == 0; })
+          : std::equal(begin, end, g_kept.saved.begin());
+  if (same) return;
+  if (!silicon_disc_save(sd, g_kept.path)) {
+    LOG_ERROR("Silicon Disc: cannot write " << g_kept.path);
+    return;
+  }
+  g_kept.saved.assign(begin, end);
+  LOG_INFO("Silicon Disc: contents saved to " << g_kept.path);
 }

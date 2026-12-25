@@ -739,6 +739,117 @@ TEST_F(DiscSaveTest, AFullDiskLeavesTheOldFileWhole) {
   EXPECT_EQ(77, in_file(a, 39));
 }
 
+TEST_F(DiscSaveTest, ASaveOverTheDiscsOwnFileThatFailsLeavesItWhole) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string own = new_disc("a.dsk");
+  const Bytes before = read(own);
+  load(0, own);
+  write(0, 5, 55);
+  {
+    const ScopedFileSizeLimit full(4096);
+    ASSERT_TRUE(full.active());
+    std::string err;
+    EXPECT_FALSE(flux_save_as(0, SaveFormat::Dsk, own, err));
+    EXPECT_FALSE(flux_save_to_file(0, SaveFormat::Dsk, own, err));
+    EXPECT_FALSE(err.empty());
+  }
+  EXPECT_EQ(before, read(own));
+  EXPECT_EQ(1u, files_in(dir_ / "discs"));
+  EXPECT_TRUE(driveA.altered);
+  EXPECT_NE(0, fdc_media_dirty_unit(subcycle_bridge_fdc(), 0));
+}
+
+// A save says the work is safe, so a quit has nothing to ask. The disc's own
+// file still gets it when the disc leaves the drive.
+TEST_F(DiscSaveTest, ADiscSavedUnderAnotherNameIsNoLongerUnsaved) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  load(0, new_disc("a.dsk"));
+  write(0, 5, 55);
+  subcycle_bridge_debug_sync();
+  ASSERT_TRUE(driveAltered());
+  std::string err;
+  ASSERT_TRUE(flux_save_as(0, SaveFormat::Dsk, path("copy.dsk"), err)) << err;
+  EXPECT_FALSE(driveAltered());
+  subcycle_bridge_debug_sync();
+  EXPECT_FALSE(driveAltered());
+  write(0, 6, 66);
+  subcycle_bridge_debug_sync();
+  EXPECT_TRUE(driveAltered()) << "written after the save";
+  ASSERT_TRUE(flux_save_to_file(0, SaveFormat::Dsk, path("copy.dsk"), err));
+  EXPECT_FALSE(driveAltered());
+  eject(0);
+  EXPECT_EQ(55, in_file(path("a.dsk"), 5));
+  EXPECT_EQ(66, in_file(path("a.dsk"), 6));
+}
+
+TEST_F(DiscSaveTest, ARebuildKeepsTheArchivesDiscThatIsInTheDrive) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  load(0, "test/zip/test1.zip");
+  const auto image = [] {
+    size_t len = 0;
+    const uint8_t* p = fdc_media_image_unit(subcycle_bridge_fdc(), 0, len);
+    return p == nullptr ? Bytes{} : Bytes(p, p + len);
+  };
+  const Bytes first = image();
+  ASSERT_EQ(0, disc_insert_next(CPC.driveA));
+  subcycle_bridge_apply_pending_media();
+  const Bytes second = image();
+  ASSERT_NE(first, second);
+  subcycle_bridge_stop();
+  ASSERT_TRUE(subcycle_bridge_start());
+  EXPECT_EQ(second, image());
+}
+
+TEST_F(DiscSaveTest, ANextDiscThatIsRefusedLeavesTheSlotAlone) {
+  CPC.driveA.file = path("gone.zip");
+  CPC.driveA.zip_index = 3;
+  EXPECT_NE(0, disc_insert_next(CPC.driveA));
+  EXPECT_EQ(3u, CPC.driveA.zip_index);
+}
+
+// A directory opens for reading and then fails every read: any reader has to
+// say so rather than throw or take what it got.
+TEST_F(DiscSaveTest, AFileThatFailsToReadIsNoContents) {
+  Bytes bytes{1, 2, 3};
+  EXPECT_FALSE(disc_read_file((dir_ / "discs").string(), bytes));
+  CPC.driveA.file = (dir_ / "discs").string();
+  TestBridgeRom rom({0x18, 0xFE});
+  EXPECT_TRUE(rom.started());
+}
+
+TEST_F(DiscSaveTest, OnlyAMissingFileCountsAsMissing) {
+  EXPECT_FALSE(disc_file_stamp(path("none.dsk")).exists);
+  EXPECT_FALSE(disc_file_stamp(path("no/folder/none.dsk")).exists);
+#ifndef _WIN32
+  const std::string own = new_disc("a.dsk");
+  fs::permissions(dir_ / "discs", fs::perms::none);
+  const DiscFileStamp unknown = disc_file_stamp(own);
+  fs::permissions(dir_ / "discs", fs::perms::owner_all);
+  if (unknown.readable) GTEST_SKIP() << "permissions do not bind this user";
+  EXPECT_TRUE(unknown.exists);
+  EXPECT_NE(unknown, unknown) << "what cannot be read matches nothing";
+#endif
+}
+
+TEST_F(DiscSaveTest, AFileInAFolderThatTakesNoNewOneCanGrow) {
+#ifdef _WIN32
+  GTEST_SKIP() << "a read-only folder takes new files there";
+#else
+  put(path("small"), Bytes(10, 1));
+  fs::permissions(dir_ / "discs",
+                  fs::perms::owner_read | fs::perms::owner_exec);
+  const Bytes more(5000, 2);
+  const bool ok = disc_replace_file(path("small"), more);
+  fs::permissions(dir_ / "discs", fs::perms::owner_all);
+  EXPECT_TRUE(ok);
+  EXPECT_EQ(more, read(path("small")));
+#endif
+}
+
 TEST_F(DiscSaveTest, FluxDiscsGoBackToTheirOwnFile) {
   TestBridgeRom rom({0x18, 0xFE});
   ASSERT_TRUE(rom.started());

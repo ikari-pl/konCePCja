@@ -3,10 +3,10 @@
 #include "flux_save.h"
 
 #include <cstdint>
-#include <cstdio>
 #include <string>
 #include <vector>
 
+#include "disc_save.h"        // disc_replace_file
 #include "hfe.h"              // HFE_E_* codes for the error string
 #include "hfe_write.h"        // hfe_from_disk
 #include "hw/device.h"        // Device
@@ -156,17 +156,11 @@ bool flux_write_file(const std::vector<std::uint8_t>& bytes,
     err = "nothing to write (empty image)";
     return false;
   }
-  FILE* file = std::fopen(path.c_str(), "wb");
-  if (file == nullptr) {
-    err = "cannot open '" + path + "' for writing";
-    return false;
-  }
-  const bool wrote =
-      std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
-  const bool flushed = std::fflush(file) == 0;
-  const bool closed = std::fclose(file) == 0;
-  if (!wrote || !flushed || !closed) {
-    err = "write error for '" + path + "' (disk full or I/O error)";
+  // The disc may be saved over the very file it came from: that one must
+  // survive a write that fails.
+  if (!disc_replace_file(path, bytes)) {
+    err = "cannot write '" + path +
+          "' (read-only, no such folder, disk full or I/O error)";
     return false;
   }
   return true;
@@ -190,9 +184,13 @@ bool flux_save_to_file(int unit, SaveFormat fmt, const std::string& path,
     if (err.empty()) err = "no bytes to save";
     return false;
   }
-  if (!flux_write_file(bytes, path, err)) return false;
-  subcycle_bridge_disc_saved_as(static_cast<std::uint8_t>(unit & 1), path,
-                                /*adopt=*/false);
+  const auto drive = static_cast<std::uint8_t>(unit & 1);
+  const bool was_unsaved = subcycle_bridge_disc_save_begins(drive);
+  if (!flux_write_file(bytes, path, err)) {
+    if (was_unsaved) subcycle_bridge_disc_save_failed(drive);
+    return false;
+  }
+  subcycle_bridge_disc_saved_as(drive, path, /*adopt=*/false);
   return true;
 }
 
@@ -201,10 +199,12 @@ bool flux_save_as(int unit, SaveFormat fmt, const std::string& path,
   const auto drive = static_cast<std::uint8_t>(unit & 1);
   std::vector<std::uint8_t> bytes;
   std::uint64_t disc = 0;
+  bool was_unsaved = false;
   const int held = cpc_with_machine_held([&] {
     subcycle_bridge_apply_pending_media();
     bytes = flux_save_bytes(unit, fmt, err);
     disc = dsk_media_generation(drive);
+    if (!bytes.empty()) was_unsaved = subcycle_bridge_disc_save_begins(drive);
     return 0;
   });
   if (held != 0) {
@@ -215,7 +215,14 @@ bool flux_save_as(int unit, SaveFormat fmt, const std::string& path,
     if (err.empty()) err = "no bytes to save";
     return false;
   }
-  if (!flux_write_file(bytes, path, err)) return false;
+  if (!flux_write_file(bytes, path, err)) {
+    cpc_with_machine_held([&] {
+      if (was_unsaved && dsk_media_generation(drive) == disc)
+        subcycle_bridge_disc_save_failed(drive);
+      return 0;
+    });
+    return false;
+  }
   // The file is written either way: a machine that cannot be held now only
   // leaves the disc with the file it had.
   cpc_with_machine_held([&] {

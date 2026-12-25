@@ -878,7 +878,7 @@ File-level and sector-level access to DSK disc images.
 | `disk rm <A\|B> <filename>` | Delete file from disc. Failed live-FDC push rolls the host view back |
 | `disk info <A\|B> <filename>` | `OK type=basic\|binary\|protected load=XXXX exec=XXXX size=N` — AMSDOS header info |
 | `disk status <A\|B>` | `OK present=0\|1 backing=empty\|sector\|flux can_dsk=0\|1 can_scp=0\|1 can_hfe=0\|1` — same save caps the File menu uses |
-| `disk save <A\|B> <path> [dsk\|scp\|hfe]` | Write the **live FDC medium** (not a stale host `t_drive`). Default `dsk`. `ERR 409 save-format-unavailable` when caps forbid the format (flux is drive-A-only). `ERR 404 empty-drive` for `dsk` on an empty drive. `ERR 500 <reason>` on a genuine write failure (bad path, disk full, I/O error). Traversal (`..`) rejected. The file is a copy: a disc made with `disk format`, which has no file of its own, does not take this one, so its later writes go where `disk eject` saves them and never into the copy |
+| `disk save <A\|B> <path> [dsk\|scp\|hfe]` | Write the **live FDC medium** (not a stale host `t_drive`). Default `dsk`. `ERR 409 save-format-unavailable` when caps forbid the format (flux is drive-A-only). `ERR 404 empty-drive` for `dsk` on an empty drive. `ERR 500 <reason>` on a genuine write failure (bad path, disk full, I/O error), and a file already there keeps its contents. Traversal (`..`) rejected. The file is a copy: a disc made with `disk format`, which has no file of its own, does not take this one, so its later writes go where `disk eject` saves them and never into the copy |
 | `disk eject <A\|B>` | Unmount the drive (`dsk_eject`). No GUI confirm. Dirty media follows the File-menu flush-on-eject path: the disc's unsaved writes go back to the file it was loaded from, a flux `.scp` or `.hfe` included. The disc is saved under a free name beside that file instead (`<name>.dsk`, or `<name>-2.dsk`, `-3` ... when that name is taken; flux as `.scp` or `.hfe`) when the file is a `.zip`, is read-only, was replaced by another program since the load, or is a flux dump that cannot be written again without losing a part (`.ipf`, `.raw`, `.a2r`, two-sided dumps), and in the screenshot folder (`sdump_dir`) when nothing can be written there either or the disc never had a file. That new file goes on the Recent list and is named on the screen and in the log. A disc that can be saved nowhere (a full disk) is kept in memory and tried again every ten seconds and at exit; loading its file again puts it back in the drive. Reply: `OK` when there was nothing to save or the disc's own file has it, `OK saved="<path>"` (absolute, escaped as in `cart status`) when another file has it, `OK unsaved=1` when it is kept in memory only |
 
 ### Sector Commands
@@ -1103,7 +1103,8 @@ Flux discs carry no sector view, so `tracks` is the flux cylinder count and
 
 ## Silicon Disc
 
-256 KB battery-backed RAM disc in banks 4-7.
+256 KB battery-backed RAM disc in banks 4-7. Its contents are kept between
+sessions in `silicon-disc.ksdx` beside the configuration file.
 
 | Command | Description |
 |---------|-------------|

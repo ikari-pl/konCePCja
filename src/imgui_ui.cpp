@@ -1713,9 +1713,10 @@ void imgui_render_menubar() {
         g_speedtest_open = true;
       }
       ImGui::SetItemTooltip(
-          "Measures each tier's top speed on the LIVE machine state\n"
-          "(snapshot-restored around every sample — fully disposable;\n"
-          "the emulation keeps running underneath).");
+          "Measures each tier's top speed on the LIVE machine state.\n"
+          "The program and its discs are put back after every sample, and\n"
+          "nothing it sends out reaches your files; it runs on, slower,\n"
+          "until the test is done.");
       ImGui::Separator();
       ImGui::TextDisabled("Running: %s%s",
                           subcycle_bridge_effective_tier_label(),
@@ -3107,7 +3108,8 @@ void imgui_render_statusbar() {
         bool const active =
             drv == 0 ? g_host_status.drive_a_led : g_host_status.drive_b_led;
         t_drive const& drive = drv == 0 ? driveA : driveB;
-        auto& driveFile = drv == 0 ? CPC.driveA.file : CPC.driveB.file;
+        const std::string driveFile =
+            slot_copy(drv == 0 ? CPC.driveA : CPC.driveB).file;
         const char* driveLabel = drv == 0 ? "A:" : "B:";
         // Ask the medium, not the sector view: a flux-backed disc (.hfe/.scp/
         // .a2r) leaves drive.tracks at 0, which read here as "(no disk)" for a
@@ -3357,19 +3359,17 @@ void imgui_render_statusbar() {
       ImGui::SameLine();
       if (ImGui::Button("Eject", ImVec2(ui_dpi_px(80), ui_dpi_px(0)))) {
         t_drive& drive = popup_eject_drive == 0 ? driveA : driveB;
-        auto& driveFile =
-            popup_eject_drive == 0 ? CPC.driveA.file : CPC.driveB.file;
         {
           CpcPauseLease lease;  // idle so the flush below is synchronous
           if (imgui_lease_ready(lease)) {
             dsk_eject(&drive);
             // dsk_eject only queues the FDC unmount; apply it now, while
-            // driveFile still names the outgoing disc, so any dirty sectors
+            // the slot still names the outgoing disc, so any dirty sectors
             // are flushed back to it before we clear the path below (see
             // flush_dirty_media_unit — clearing first makes the flush a
             // silent no-op and drops unsaved writes).
             subcycle_bridge_apply_pending_media();
-            driveFile.clear();
+            slot_clear(popup_eject_drive == 0 ? CPC.driveA : CPC.driveB);
             lease.restore_run_state();
           }
         }
@@ -3707,11 +3707,13 @@ void imgui_render_menu() {
   ImGui::Columns(2, "pause_status", false);
   ImGui::Text("Disk A:");
   ImGui::NextColumn();
-  ImGui::TextDisabled("%s", basename_or_dash(CPC.driveA.file).c_str());
+  ImGui::TextDisabled("%s",
+                      basename_or_dash(slot_copy(CPC.driveA).file).c_str());
   ImGui::NextColumn();
   ImGui::Text("Disk B:");
   ImGui::NextColumn();
-  ImGui::TextDisabled("%s", basename_or_dash(CPC.driveB.file).c_str());
+  ImGui::TextDisabled("%s",
+                      basename_or_dash(slot_copy(CPC.driveB).file).c_str());
   ImGui::NextColumn();
   ImGui::Text("Tape:");
   ImGui::NextColumn();

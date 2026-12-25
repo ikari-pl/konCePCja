@@ -8,6 +8,7 @@
 #include "hw/fdc.h"
 #include "hw_views.h"
 #include "koncepcja.h"
+#include "slotshandler.h"  // slot_copy
 #include "subcycle_bridge.h"
 
 extern t_CPC CPC;
@@ -62,8 +63,8 @@ std::string emulator_status_summary() {
 
 std::string drive_status_summary() {
   std::ostringstream oss;
-  std::string const imgA = image_basename(CPC.driveA.file);
-  std::string const imgB = image_basename(CPC.driveB.file);
+  std::string const imgA = image_basename(slot_copy(CPC.driveA).file);
+  std::string const imgB = image_basename(slot_copy(CPC.driveB).file);
 
   oss << "driveA:"
       << " motor=" << FDC.motor << " track=" << driveA.current_track
@@ -78,8 +79,8 @@ std::string drive_status_summary() {
 
 std::string drive_status_detailed() {
   std::ostringstream oss;
-  std::string const imgA = image_basename(CPC.driveA.file);
-  std::string const imgB = image_basename(CPC.driveB.file);
+  std::string const imgA = image_basename(slot_copy(CPC.driveA).file);
+  std::string const imgB = image_basename(slot_copy(CPC.driveB).file);
 
   // Geometry comes from the medium: a flux-backed disc has no sector view,
   // so reading driveX.tracks here reports an empty drive for a mounted disc.
