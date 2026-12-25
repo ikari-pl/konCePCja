@@ -5,13 +5,15 @@
 #include <mutex>
 
 HostTapeView g_host_tape;
-HostStatusView g_host_status;
 
 namespace {
 // Guards g_metrics: the frame runner writes it once a second, the render
 // thread (--debug bar) and the IPC thread ('metrics') read it.
 std::mutex g_metrics_mutex;
 HostFrameMetrics g_metrics;
+// Guards g_status: written once a frame, read once a drawn frame.
+std::mutex g_status_mutex;
+HostStatusView g_status;
 }  // namespace
 
 void host_tape_push_wave(byte level) {
@@ -29,6 +31,16 @@ void host_tape_push_decoded(byte bit) {
 void host_tape_clear_decoded() {
   g_host_tape.decoded_head = 0;
   for (byte& b : g_host_tape.decoded_buf) b = 0;
+}
+
+HostStatusView host_status() {
+  std::scoped_lock const lock(g_status_mutex);
+  return g_status;
+}
+
+void host_status_publish(const HostStatusView& status) {
+  std::scoped_lock const lock(g_status_mutex);
+  g_status = status;
 }
 
 HostFrameMetrics host_frame_metrics() {

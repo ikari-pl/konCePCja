@@ -56,7 +56,7 @@
 #include "fifo_mutex.h"
 #include "host_clock.h"
 #include "host_present.h"
-#include "host_state.h"  // g_host_tape / g_host_status / frame metrics
+#include "host_state.h"  // g_host_tape / host_status / frame metrics
 #include "host_surface.h"
 #include "hw_views.h"
 #include "input_sink.h"
@@ -432,8 +432,8 @@ std::atomic<byte> keyboard_matrix_live[16];
 std::mutex g_kbd_matrix_mutex;
 std::atomic<uint64_t> g_kbd_publish_serial{0};
 
-extern dword dwFrameCountOverall;
-dword dwFrameCountOverall = 0;
+extern std::atomic<dword> dwFrameCountOverall;
+std::atomic<dword> dwFrameCountOverall{0};
 
 namespace {
 t_MemBankConfig membank_config;
@@ -1781,13 +1781,16 @@ namespace {
 int audio_near_underrun_count = 0;  // near-underruns: queue < half buffer
 }  // namespace
 namespace {
-int audio_push_count = 0;  // successful pushes this reporting period
+// Successful pushes this reporting period; the render thread reads it too.
+std::atomic<int> audio_push_count{0};
 }  // namespace
 namespace {
 double audio_queue_sum_bytes = 0;  // sum of queue depths (for average)
 }  // namespace
 namespace {
-int audio_queue_min_bytes = INT_MAX;  // min queue depth this period
+// Min queue depth this period: the frame runner and the render thread both
+// take a sample.
+std::atomic<int> audio_queue_min_bytes{INT_MAX};
 }  // namespace
 namespace {
 uint64_t audio_push_interval_max =
@@ -1795,10 +1798,17 @@ uint64_t audio_push_interval_max =
 }  // namespace
 
 #ifdef KONCPC_SDL
+namespace {
+void audio_note_queue_depth(int queued) {
+  int least = audio_queue_min_bytes.load(std::memory_order_relaxed);
+  while (queued < least && !audio_queue_min_bytes.compare_exchange_weak(
+                               least, queued, std::memory_order_relaxed)) {
+  }
+}
+
 // Push one frame of board audio (subcycle_bridge_frame's samples) into the SDL
 // stream. SDL handles internal queuing and feeds the hardware at the
 // correct rate.
-namespace {
 void audio_push_buffer(const byte* data, int len) {
   if (!audio_stream || !CPC.snd_ready || len <= 0) return;
 
@@ -1837,7 +1847,7 @@ void audio_push_buffer(const byte* data, int len) {
     }
   }
   audio_queue_sum_bytes += queued;
-  audio_queue_min_bytes = std::min(queued, audio_queue_min_bytes);
+  audio_note_queue_depth(queued);
 
   // Push to SDL — only update timing/count on success
   if (!SDL_PutAudioStreamData(audio_stream, data, len)) {
@@ -5960,20 +5970,17 @@ namespace {
 // The finished frame to the render thread; emu_run_frame() calls it before it
 // waits for the frame's deadline.
 void hand_frame_to_render() {
-  // Drive LED state and FPS text — written before signal_ready() so the
-  // condvar's happens-before ensures render thread sees them after
-  // wait_ready() returns. The sub-cycle FDC Device is the only FDC.
-  subcycle_bridge_disk_leds(g_host_status.drive_a_led,
-                            g_host_status.drive_b_led);
+  // Drive LED state and FPS text. The sub-cycle FDC Device is the only FDC.
+  HostStatusView status;
+  subcycle_bridge_disk_leds(status.drive_a_led, status.drive_b_led);
   if (CPC.scr_fps) {
     char chStr[15];
     snprintf(chStr, sizeof(chStr), "%3dFPS %3d%%", static_cast<int>(dwFPS),
              static_cast<int>(dwFPS) * 100 /
                  static_cast<int>(1000.0 / FRAME_PERIOD_MS));
-    g_host_status.fps_text = chStr;
-  } else {
-    g_host_status.fps_text.clear();
+    status.fps_text = chStr;
   }
+  host_status_publish(status);
 
   // Finalise the write buffer (ASIC sprites must be drawn before publish)
   // then publish it to the ring and advance back_surface to a free buffer.
@@ -6176,7 +6183,7 @@ bool render_one_frame() {
   if (audio_stream && CPC.snd_ready) {
     int queued = SDL_GetAudioStreamQueued(audio_stream);
     queued = std::max(queued, 0);
-    audio_queue_min_bytes = std::min(queued, audio_queue_min_bytes);
+    audio_note_queue_depth(queued);
     if (queued < static_cast<int>(CPC.snd_buffersize) / 2 &&
         audio_push_count > 0) {
       [[maybe_unused]] double const display_ms =

@@ -101,7 +101,7 @@ extern byte* pbROMhi;
 extern std::vector<byte> pbTapeImage;
 extern byte* pbTapeImageEnd;
 extern dword dwTapeZeroPulseCycles;
-extern dword dwFrameCountOverall;
+extern std::atomic<dword> dwFrameCountOverall;
 
 // `imgui_state` singleton lives in src/imgui_state.cpp so the symbol is
 // present in both MODERN_UI=ON and OFF builds — the core writes telemetry
@@ -2523,8 +2523,8 @@ void imgui_render_topbar() {
     // legibility. Done here at the display site because the producer lives in
     // another translation unit.
     std::string fps_display;
-    if (!g_host_status.fps_text.empty()) {
-      const std::string& raw = g_host_status.fps_text;
+    const std::string raw = host_status().fps_text;
+    if (!raw.empty()) {
       size_t const fpos = raw.find("FPS");
       if (fpos != std::string::npos) {
         // Left part = digits before "FPS"; right part = remainder after "FPS".
@@ -3127,9 +3127,9 @@ void imgui_render_statusbar() {
     // ── Drive activity LEDs ──
     {
       float const frameH = ImGui::GetFrameHeight();
+      const HostStatusView status = host_status();
       for (int drv = 0; drv < 2; drv++) {
-        bool const active =
-            drv == 0 ? g_host_status.drive_a_led : g_host_status.drive_b_led;
+        bool const active = drv == 0 ? status.drive_a_led : status.drive_b_led;
         t_drive const& drive = drv == 0 ? driveA : driveB;
         const char* driveLabel = drv == 0 ? "A:" : "B:";
         // Ask the medium, not the sector view: a flux-backed disc (.hfe/.scp/
