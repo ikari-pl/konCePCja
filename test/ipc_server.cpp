@@ -3751,10 +3751,10 @@ TEST_F(IpcServerTest, ARomShorterThan16KIsFittedAndALongerOneRefused) {
     std::ofstream(dir.file(name), std::ios::binary) << image;
     return "\"" + dir.file(name) + "\"";
   };
-  std::string const small = write_rom("small.rom", 8192);
+  std::string const short_rom = write_rom("small.rom", 8192);
   std::string const big = write_rom("big.rom", 16385);
   EXPECT_TRUE(refused(send_command("rom load 13 " + big), "400 rom-too-big"));
-  EXPECT_OK(send_command("rom load 13 " + small));
+  EXPECT_OK(send_command("rom load 13 " + short_rom));
   std::string const info = send_command("rom info 13");
   EXPECT_NE(std::string::npos, info.find("path=" + dir.file("small.rom")))
       << info;
