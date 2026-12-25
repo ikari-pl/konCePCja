@@ -56,6 +56,9 @@ using CPCScancode = dword;
 // CPC-side modifier lines encoded alongside a scancode.
 inline constexpr CPCScancode MOD_CPC_SHIFT = 0x01 << 8;
 inline constexpr CPCScancode MOD_CPC_CTRL = 0x02 << 8;
+// Any SHIFT and CONTROL state will do: a joystick contact, which must not
+// disturb the ones held on the keyboard.
+inline constexpr CPCScancode MOD_CPC_KEEP = 0x04 << 8;
 inline constexpr CPCScancode MOD_EMU_KEY = 0x10 << 8;
 
 // Host-side modifier bits of a PCKey.
@@ -355,7 +358,8 @@ inline constexpr byte kControlScancode = 0x27;
 // CONTROL itself holds whichever of the two are down; any other key gets
 // exactly the state it needs. When that key comes up, the one pressed before
 // it decides again, so a held SHIFT is back after a symbol that had to do
-// without it. Not thread safe: each owner guards its own.
+// without it. A MOD_CPC_KEEP key never decides. Not thread safe: each owner
+// guards its own.
 class ModifierLines {
  public:
   // `key` goes down, or comes up; the state to put on the lines.
@@ -442,7 +446,10 @@ class InputMapper {
   std::map<char, std::pair<SDL_Keycode, SDL_Keymod>> SDLkeysFromChars;
   static std::map<CapriceKey, PCKey> SDLkeysymFromCPCkeys_us;
   std::map<PCKey, CapriceKey> CPCkeysFromSDLkeysym;
+  // The host key of each CPC key: the first line for it in the layout file.
+  // The others only press it.
   std::map<CapriceKey, PCKey> SDLkeysymFromCPCkeys;
+  std::vector<std::pair<PCKey, CapriceKey>> other_host_keys_;
   t_CPC* CPC;
 
   LineParsingResult process_cfg_line(const std::string& line);

@@ -9,6 +9,13 @@ extern t_CPC CPC;
 
 KeyboardManager g_keyboard_manager;
 
+namespace {
+
+// The key itself, whatever SHIFT and CONTROL state it was pressed with.
+byte line_of(CPCScancode scancode) { return static_cast<byte>(scancode); }
+
+}  // namespace
+
 KeyboardManager::KeyboardManager() {
   for (bool& i : line_scanned) {
     i = false;
@@ -22,7 +29,7 @@ void KeyboardManager::handle_keydown(CPCScancode scancode,
 
   auto it = pending_releases.begin();
   while (it != pending_releases.end()) {
-    if (it->scancode == scancode) {
+    if (line_of(it->scancode) == line_of(scancode)) {
       it = pending_releases.erase(it);
     } else {
       ++it;
@@ -32,7 +39,7 @@ void KeyboardManager::handle_keydown(CPCScancode scancode,
   applyKeyLines(scancode, keyboard_matrix, true, modifiers_.press(scancode));
 
   if (CPC.keyboard_support_mode == KeyboardSupportMode::BufferedUntilRead) {
-    key_needs_scan[scancode] = true;
+    key_needs_scan[line_of(scancode)] = true;
     byte const line = static_cast<byte>(scancode) >> 4;
     line_scanned[line] = false;
   }
@@ -46,13 +53,13 @@ void KeyboardManager::handle_keyup(CPCScancode scancode,
   std::scoped_lock const lock(mutex_);
 
   if (CPC.keyboard_support_mode == KeyboardSupportMode::Direct) {
-    key_needs_scan.erase(scancode);
+    key_needs_scan.erase(line_of(scancode));
     release_key(scancode, keyboard_matrix, release_modifiers);
   } else if (CPC.keyboard_support_mode ==
              KeyboardSupportMode::BufferedUntilRead) {
-    auto it2 = key_needs_scan.find(scancode);
+    auto it2 = key_needs_scan.find(line_of(scancode));
     if (it2 == key_needs_scan.end() || !it2->second) {
-      key_needs_scan.erase(scancode);
+      key_needs_scan.erase(line_of(scancode));
       release_key(scancode, keyboard_matrix, release_modifiers);
     } else {
       pending_releases.push_back({scancode, 0, release_modifiers});
@@ -106,7 +113,7 @@ void KeyboardManager::update(std::atomic<byte> keyboard_matrix[],
   while (it != pending_releases.end()) {
     bool should_release = false;
     if (CPC.keyboard_support_mode == KeyboardSupportMode::BufferedUntilRead) {
-      auto found = key_needs_scan.find(it->scancode);
+      auto found = key_needs_scan.find(line_of(it->scancode));
       if (found == key_needs_scan.end() || !found->second) {
         should_release = true;
       }
@@ -119,7 +126,7 @@ void KeyboardManager::update(std::atomic<byte> keyboard_matrix[],
     }
 
     if (should_release) {
-      key_needs_scan.erase(it->scancode);
+      key_needs_scan.erase(line_of(it->scancode));
       release_key(it->scancode, keyboard_matrix, it->release_modifiers);
       it = pending_releases.erase(it);
     } else {
@@ -153,6 +160,6 @@ bool KeyboardManager::is_held(CPCScancode scancode) const {
   if (!modifiers_.is_down(scancode)) return false;
   return std::none_of(pending_releases.begin(), pending_releases.end(),
                       [&](const PendingKeyRelease& pending) {
-                        return pending.scancode == scancode;
+                        return line_of(pending.scancode) == line_of(scancode);
                       });
 }
