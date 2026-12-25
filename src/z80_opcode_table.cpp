@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <string>
 
@@ -1324,7 +1325,7 @@ std::unordered_map<std::string, bool> s_mnemonic_keywords;
 }  // namespace
 
 namespace {
-bool s_initialized = false;
+std::once_flag s_built;
 }  // namespace
 namespace {
 std::vector<const Z80Opcode*> s_empty_vec;
@@ -1352,12 +1353,8 @@ int prefix_to_key(OpcodePrefix p) {
 }
 }  // namespace
 
-void z80_opcode_table_init() {
-  if (s_initialized) return;
-  s_disasm_lookup.clear();
-  s_asm_lookup.clear();
-  s_mnemonic_keywords.clear();
-
+namespace {
+void build_lookup_maps() {
   for (const auto& op : g_z80_opcodes) {
     // Disassembler lookup: prefix_key | opcode
     int const key = (prefix_to_key(op.prefix) << 8) | op.opcode;
@@ -1375,9 +1372,12 @@ void z80_opcode_table_init() {
       keyword += static_cast<char>(toupper(static_cast<unsigned char>(*p)));
     s_mnemonic_keywords[keyword] = true;
   }
-
-  s_initialized = true;
 }
+}  // namespace
+
+// Any thread may be the first to decode or assemble (the IPC server, the
+// render thread's DevTools windows): one builds the maps, the others wait.
+void z80_opcode_table_init() { std::call_once(s_built, build_lookup_maps); }
 
 bool z80_is_mnemonic_keyword(const std::string& word) {
   return s_mnemonic_keywords.count(word) > 0;
