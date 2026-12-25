@@ -72,12 +72,11 @@ namespace {
 
 // Installs 64KB of real RAM behind the four 16KB bank pointers.
 //
-// g_memory_bus is statically wired to the membank_read/membank_write arrays
-// (kon_cpc_ja.cpp:518), but in a test binary the individual bank pointers are
-// null, so any window that reads emulator memory — disassembly, memory hex,
-// stack, GFX finder — dereferences null inside MemoryBus::read_raw. That is a
-// harness gap, not an emulator bug: the real app always banks memory in before
-// a frame can be drawn.
+// Memory reads go through the membank_read/membank_write arrays, but in a test
+// binary the individual bank pointers are null, so any window that reads
+// emulator memory — disassembly, memory hex, stack, GFX finder — dereferences
+// null. That is a harness gap, not an emulator bug: the real app always banks
+// memory in before a frame can be drawn.
 //
 // Saves and restores the previous pointers, because other suites
 // (test/z80_disassembly.cpp) install their own small buffers and the runner is

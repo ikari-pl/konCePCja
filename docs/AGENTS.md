@@ -13,7 +13,6 @@ Developer-facing documentation: the wire-protocol references, the hardware speci
 | `hw-spec.md` | Language-neutral specification of the pin-level `Device` model and the `board_tick` scheduler. States that it is the source of truth and `src/hw/` is one implementation of it. |
 | `cpct-tap.md` | The CPCT v0 bus-trace format and recording rule. Describes `src/hw/cpct_tap.{h,cpp}`; tests in `test/cpct_tap_test.cpp`. |
 | `board-performance.md` | Design note on the cost of the device scheduler (companion to `hw-spec.md` section 7 and `src/hw/board.{h,cpp}`). |
-| `core-refactor-roadmap.md` | Summary of the MemoryBus / IoBus / CpcMachine refactor phases. |
 | `peripheral-audit.md` | Review of each emulated peripheral against datasheets and reference implementations, with the bugs found. |
 | `replacement-ledger.md` | The doctrine and ledger for replacing inherited Caprice32 files; update it when a replacement lands. |
 

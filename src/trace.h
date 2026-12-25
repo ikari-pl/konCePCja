@@ -43,7 +43,6 @@ class TraceRecorder {
 
   // "trace on_crash <path>" — auto-dump on breakpoint/exit
   void set_crash_path(const std::string& path);
-  std::string crash_path() const { return crash_dump_path; }
   void dump_if_crash() const;
 
   int entry_count() const;

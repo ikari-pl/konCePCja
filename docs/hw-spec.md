@@ -16,8 +16,7 @@ feature beyond plain records and function pointers/closures.
 ## 1. Philosophy
 
 - **Reference-grade.** Truth is the chip datasheets and the public conformance
-  suites (FUSE, SingleStepTests/jsmoo), not the legacy emulator. We may end up
-  *more* correct than legacy.
+  suites (FUSE, SingleStepTests/jsmoo), not another emulator.
 - **Uniform.** Every chip — CPU, Gate Array, CRTC, PSG, FDC, PPI, RAM, ROM — is a
   **Device** with the identical interface. The CPU is not privileged.
 - **Cycle-exact by emergence.** Timing (interrupts, the 1 µs access stretch,
@@ -25,8 +24,18 @@ feature beyond plain records and function pointers/closures.
   the real bus lines.
 - **Pure & allocation-free.** A device tick is a pure transition over
   `(state, bus)`. No globals, no heap. This is what keeps a SPARK port tractable.
-- **Cost is accepted.** This is several× slower than an inline interpreter. It is
-  a reference, not the daily-driver core (the legacy core remains for that).
+- **Cost is accepted.** Ticking every device on every cycle is several× slower
+  than an inline interpreter. It is the only core the emulator has: the faster
+  run tiers (`src/subcycle/machine.h`, `RunTier`) call the same devices less
+  often and must give the same result.
+
+**The "golden master".** Until 2026-07-13 the emulator had an older core, derived
+from Caprice32, and the devices were checked against it while they were written.
+Where this document says *golden master* (or *legacy*), it means that core as a
+historical oracle: it is deleted, and nothing can be run against it any more. Its
+source is in the [koncepcja_v5](https://github.com/ikari-pl/koncepcja_v5)
+repository; the `z80.cpp` and `crtc.cpp` line numbers below are those of its
+commit `0ad0f6d2`.
 
 ---
 
@@ -104,13 +113,13 @@ The research (full sources in the device catalogue) found the per-µs **aggregat
 is fully hardware-documented *and* matches the legacy golden master, but **no local
 source pins the exact phase index 0..15** of the fetches/CPU-slot/WAIT edges, and
 the **golden master has no sub-µs model** (its finest quantum is 1 µs; opcode
-timings are pre-stretched to multiples of 4 in `cc_op[]`, `src/z80.cpp:889`, and
-the world advances via `crtc_cycle(Tstates>>2)`, `src/z80.cpp:1110-1141`). So:
+timings are pre-stretched to multiples of 4 in `cc_op[]`, v5 `src/z80.cpp:889`, and
+the world advances via `crtc_cycle(Tstates>>2)`, v5 `src/z80.cpp:1110-1141`). So:
 
 | Quantity | Value | Status |
 |---|---|---|
 | master÷4 → PHI (4 MHz), ÷16 → CCLK (1 MHz) | fixed | **HW-pinned** |
-| video fetches per µs | **2 sequential** bytes (`addr`, `addr+1`), in the first ~½ µs | **HW-pinned** (golden master `crtc.cpp:945-948`) |
+| video fetches per µs | **2 sequential** bytes (`addr`, `addr+1`), in the first ~½ µs | **HW-pinned** (golden master, v5 `crtc.cpp:945-948`) |
 | CPU RAM access | 1 of 4 cycles; instruction total rounds up to a multiple of 4 T-states | **HW-pinned + golden-master** |
 | split-raster mode latch | mid-character = **phase 8 (CPC)** / phase 4 (Plus) | **HW-pinned sub-µs** (the *only* one) |
 | exact phase of the 2 fetches | fetch0 ≈ phases 0–3, fetch1 ≈ 4–7 | **CONVENTION** — no source pins it |
@@ -151,12 +160,12 @@ validated; only the intra-µs *phase* at which the Tw lands stays convention.
 The GA raises `cpu.irq` (/INT) by counting CRTC HSYNC falling edges in a 6-bit
 counter `R52`:
 
-- `R52++` on each HSYNC end (`crtc.cpp:796`); **at 52 → assert /INT, reset to 0**
-  → 312/52 = **6 INT/frame = 300 Hz** (`crtc.cpp:798-802`).
+- `R52++` on each HSYNC end (v5 `crtc.cpp:796`); **at 52 → assert /INT, reset to 0**
+  → 312/52 = **6 INT/frame = 300 Hz** (v5 `crtc.cpp:798-802`).
 - **Interrupt acknowledge:** when the Z80 accepts /INT, the GA does `R52 &= 0x1F`
-  (clears bit 5), so no INT can recur within 32 lines (`src/z80.cpp:1674`).
+  (clears bit 5), so no INT can recur within 32 lines (v5 `src/z80.cpp:1674`).
 - **VSYNC sync:** 2 HSYNCs after VSYNC begins, if `R52 >= 32` fire /INT; either way
-  reset `R52 = 0` (`crtc.cpp:764, 806-813`) — the "+2 line" offset.
+  reset `R52 = 0` (v5 `crtc.cpp:764, 806-813`) — the "+2 line" offset.
 - First /INT of each frame at lines **2, 54, 106, 158, 210, 262** (the +2 form; a
   doc inconsistency with a "0,52,…" listing is resolved in favour of the golden
   master, which produces +2). RMR bit 4 clears pending INT + resets `R52`.
@@ -168,7 +177,7 @@ counter `R52`:
 The byte the GA fetches comes from MA/RA shuffled into a 16-bit address:
 `A15..A0 = MA13 MA12 · RA2 RA1 RA0 · MA9..MA0 · CCLK`; A0 = CCLK toggles to read
 the two consecutive bytes. MA10/MA11/RA3/RA4 are unconnected (the 2 KB stride).
-[`docs/hardware/crtc.md:374-401`; golden master `MAXlate[]` + `crtc.cpp:1171`.]
+[`docs/hardware/crtc.md:374-401`; golden master `MAXlate[]` + v5 `crtc.cpp:1171`.]
 
 **Producer/consumer phase skew.** Because the clock generator drives `clk` into
 `out`, consumers read it from `in` one master cycle later. A device that **both
@@ -379,11 +388,11 @@ stated here so the decision is not made ad hoc inside the first chip.
 
 - **Per chip (primary):** datasheet conformance suites. For the Z80: FUSE
   (registers/flags/memory + per-cycle bus activity) and SingleStepTests/jsmoo
-  (10k randomized cycle-exact tests/opcode). A divergence is a real bug **even if
-  the legacy core agrees**.
-- **Whole machine (secondary):** golden-master — run real CPC software headless
-  through both this board and the legacy core, diff per-frame VRAM/register/audio
-  hashes. Used where no unit oracle exists (CPC integration, video).
+  (10k randomized cycle-exact tests/opcode). A divergence is a real bug **whatever
+  another emulator does**.
+- **Whole machine (secondary):** the four run tiers against each other, frame by
+  frame (`test/hw/differential_harness_test.cpp`), and real CPC software in the
+  integration tests.
 
 ---
 

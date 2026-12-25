@@ -394,11 +394,6 @@ void psg_set_key_row(const Device* dev, uint8_t row, uint8_t columns) {
   static_cast<psg_state*>(dev->self)->key_matrix[row & 0x0F] = columns;
 }
 
-int psg_out(const Device* dev) {
-  const psg_state* p = static_cast<const psg_state*>(dev->self);
-  return p->chan_level[0] + p->chan_level[1] + p->chan_level[2];
-}
-
 void psg_levels(const Device* dev, uint8_t out[3]) {
   const psg_state* p = static_cast<const psg_state*>(dev->self);
   out[0] = p->chan_level[0];

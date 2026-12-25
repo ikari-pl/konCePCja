@@ -62,11 +62,11 @@ deterministic).
 
 ```
 int  probe_add_exec(dev, addr)            0 = added, -1 = full or duplicate
-int  probe_del_exec(dev, addr)            0 = removed, -1 = not found
 void probe_clear_exec(dev)
 int  probe_list_exec(dev, out[], max)     returns count copied
-     (same trio for watch: probe_add_watch(dev, addr, on_read, on_write), …)
-     (same trio for io:    probe_add_io(dev, port, mask, on_read, on_write), …)
+     (same for watch: probe_add_watch(dev, addr, len, on_read, on_write),
+      probe_clear_watch; and io: probe_add_io(dev, port, mask, on_read,
+      on_write), probe_clear_io)
      (a watch range or an io port+mask added again merges its directions
       into the comparator already there: 0, and no second slot is taken)
 int  probe_pending(dev, ProbeHit* out)    nonzero if latched; does not clear

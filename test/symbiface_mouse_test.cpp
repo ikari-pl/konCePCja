@@ -8,8 +8,8 @@ namespace {
 
 class SymbifaceMouseTest : public testing::Test {
  protected:
-  void SetUp() override { g_symbiface.mouse = SF2_Mouse{}; }
-  void TearDown() override { g_symbiface.mouse = SF2_Mouse{}; }
+  void SetUp() override { symbiface_reset(); }
+  void TearDown() override { symbiface_reset(); }
 
   // The motion queued for one axis (mode 1 = X, 2 = Y), summed.
   static int queued(int mode) {

@@ -251,8 +251,6 @@ void video_get_cpc_size(int& w, int& h) {
   }
 }
 
-bool video_is_sdl_renderer() { return using_sdl_renderer; }
-
 // ── Save-state slot thumbnails ──────────────────────────────────────────────
 // A ".kthm" file is a 16-byte header followed by h*w*4 RGBA8 bytes:
 //   struct { char magic[4]="KTHM"; int32_t w; int32_t h; int32_t reserved; }
@@ -454,14 +452,6 @@ void video_take_pending_window_screenshot() {
 #ifndef max
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #endif
-
-// Returns a bpp compatible with the renderer
-// NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
-// translation units/tests; internal linkage would break the link
-int renderer_bpp(SDL_Renderer* sdl_renderer) {
-  (void)sdl_renderer;
-  return 32;
-}
 
 // TODO: Cleanup sw_scaling if really not needed
 namespace {

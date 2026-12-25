@@ -29,6 +29,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -71,8 +72,9 @@ struct SF2_RTC {
 struct SF2_Mouse {
   static constexpr int FIFO_SIZE = 64;
   uint8_t fifo[FIFO_SIZE] = {};
-  int head = 0;              // write position (main thread)
-  int tail = 0;              // read position (Z80 I/O read)
+  // One writer and one reader, each moving its own end.
+  std::atomic<int> head{0};  // write position (main thread)
+  std::atomic<int> tail{0};  // read position (frame runner)
   uint8_t last_buttons = 0;  // previous button state (for change detection)
   float accum_x = 0.0f;      // sub-pixel accumulator X
   float accum_y = 0.0f;      // sub-pixel accumulator Y

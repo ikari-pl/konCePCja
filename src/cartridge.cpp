@@ -156,15 +156,6 @@ size_t cpr_image_bytes() {
   return static_cast<size_t>(cartridge_pages) * CARTRIDGE_PAGE_SIZE;
 }
 
-void cpr_eject() {
-  pbCartridgeImage = nullptr;
-  cartridge_pages = 0;
-  cartridge_paged = nullptr;
-  for (auto& page : pbCartridgePages) {
-    page = nullptr;
-  }
-}
-
 int cpr_load(const std::string& filename) {
   LOG_DEBUG("cpr_load " << filename);
   std::FILE* pfile = std::fopen(filename.c_str(), "rb");

@@ -129,7 +129,7 @@ With the trigger up, a rising D7 written to `&FBFE` makes the CRTC latch its cur
 - **Source**: CPCWiki SYMBiFACE_II:PS/2_mouse documentation ✓
 
 ### Digiblaster
-- **Mixing**: `subcycle::Machine` adds `(latch − 128) × kPsgFullScale / 128` to the left channel at each 1 MHz PSG step (`docs/hardware/printer-device.md` §3) ✓
+- **Mixing**: `subcycle::Machine` adds `(latch − 128) × kPsgFullScale / 128` to both channels at each 1 MHz PSG step (`docs/hardware/printer-device.md` §3) ✓
 - **DAC curve**: Linear, centred on 128. (At the time of this audit the core used Caprice32's `Level_PP[]` table, an inverted scale with index 0 loudest; that table is gone.)
 
 ### Drive/Tape Sounds

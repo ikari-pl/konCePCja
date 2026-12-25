@@ -23,8 +23,6 @@ void compute_rects_for_tests(SDL_Rect* src, SDL_Rect* dst, Uint8 half_pixels);
 // reachable only through a plugin flip.
 void compute_scale_for_tests(video_plugin* t, int w, int h);
 
-int renderer_bpp(SDL_Renderer* sdl_renderer);
-
 void video_set_topbar(SDL_Surface* surface, int height);
 void video_clear_topbar();
 // Hold the window at its current size against chrome-driven resizes for the
@@ -67,9 +65,6 @@ bool video_try_lightweight_switch();
 // ImTextureID.
 uintptr_t video_get_cpc_texture();
 void video_get_cpc_size(int& w, int& h);
-
-// Returns true if the SDL_Renderer backend is active (no GL FBO support).
-bool video_is_sdl_renderer();
 
 // Renders an ImDrawList into a cached off-screen texture via the OpenGL3
 // backend. Only re-renders when dirty_marker changes or canvas dimensions

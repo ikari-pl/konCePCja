@@ -655,12 +655,6 @@ bool driveAltered();
 // image with unsaved writes (beads-nfz8). The other prompts use driveAltered().
 bool quitLosesWrites();
 
-// True once koncpc_main() has read the configuration file into CPC.  Guards
-// every write-back of the real config, so a process that never loaded it --
-// the unit-test binary, or a shutdown before startup finished -- leaves the
-// user file untouched.
-bool koncpc_config_loaded();
-
 // Snapshot CPC.printer / CPC.scr_window as the user's deliberate intent.
 // Call after Options▸Save (and any other path that intentionally persists
 // those fields).  cleanExit / MRU write-backs restore this snapshot so a
@@ -1129,7 +1123,6 @@ int video_set_palette();
 struct PresentParams;
 PresentParams koncpc_present_params();
 void video_update_palette_entry(int index, uint8_t r, uint8_t g, uint8_t b);
-void init_joystick_emulation();
 // Re-read CPC.kbd_layout into the live host→CPC key map (Settings ▸ Input).
 void koncpc_reload_host_keymap();
 // The scr_window value (1 = windowed, 0 = fullscreen) a Fullscreen toggle

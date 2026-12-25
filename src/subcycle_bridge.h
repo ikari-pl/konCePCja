@@ -5,8 +5,8 @@
  * the src/subcycle machine, blitted into the app's back_surface and
  * returning the frame's audio for the SDL push path. Keyboard rows come
  * from the app's published matrix, so every input path (SDL, autotype,
- * IPC, session replay) drives the core unchanged. Since Gate C Wave 1 this
- * is the ONLY engine — the host view structs (t_z80regs, t_CRTC, ...) are
+ * IPC, session replay) drives the core unchanged. This is the
+ * only engine: the host view structs (t_z80regs, t_CRTC, ...) are
  * dumb buffers the bridge publishes Device truth into. */
 #ifndef KONCPC_SUBCYCLE_BRIDGE_H
 #define KONCPC_SUBCYCLE_BRIDGE_H
@@ -33,18 +33,18 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram = nullptr,
 bool subcycle_bridge_active();
 
 // Take (read + clear) the keyboard rows the sub-cycle firmware READ this frame,
-// so the host relays them to its KeyboardManager as notify_scanned() (the
-// engine=1 equivalent of the legacy per-read notify — powers
-// BufferedUntilRead).
+// so the host relays them to its KeyboardManager as notify_scanned(), which
+// BufferedUntilRead waits for.
 uint16_t subcycle_bridge_scanned_key_rows();
 
 // Take (read + clear) whether the PSG's envelope shape was written since the
 // last call. Frame runner only; for the YM recorder.
 bool subcycle_bridge_take_env_shape_written();
 
-/* Sub-cycle FDC drive activity LEDs: lit for the unit the last command selected
- * while the motor latch is on (mirrors the legacy FDC.led surface for the
- * status bar). Both false when the bridge is inactive. */
+/* The status bar's drive LEDs: true for a drive while the FDC is running a
+ * read, write, scan or format command on it, from the command until its result
+ * bytes are read. Seeks and a spinning motor alone do not count. Both false
+ * when the bridge is inactive. */
 void subcycle_bridge_disk_leds(bool& drive_a, bool& drive_b);
 
 /* Cold-boot the machine (media persists — it is wiring). */
@@ -266,13 +266,13 @@ void subcycle_bridge_silicon_disc_fit(bool on);
  * it too; an exit calls it once the frame runner is gone. */
 void subcycle_bridge_keep_silicon_disc();
 
-// --- Run-tier policy (F9, beads-3wyl; user decision 2026-07-10) -----------
+// --- Run-tier policy ------------------------------------------------------
 // Auto = RunTier::Fast, dropping to Wake for as long as the debugger is
 // engaged (any breakpoint / watchpoint / IO breakpoint set — the per-cycle
 // tiers own pin-level observability), returning to Fast when the last one
 // clears. Applied at frame boundaries only. A KONCPC_TIER / KONCPC_WAKE
 // environment variable pins the machine's tier and disables the policy
-// entirely (the bench and the §8.3 harness drive tiers by env).
+// entirely (benchmarks choose tiers by env).
 enum class BridgeTierPolicy : std::uint8_t {
   Auto = 0,
   Fast = 1,
@@ -299,9 +299,8 @@ inline const char* subcycle_bridge_tier_policy_name(BridgeTierPolicy policy) {
   }
   return "auto";
 }
-// engine=1 CPU trace: attach/detach the per-instruction record hook that feeds
-// g_trace. No-op sink when the sub-cycle engine is inactive (legacy uses its
-// own z80.cpp call site). Setting the hook also suppresses the µs-chunk elision
+// CPU trace: attach/detach the per-instruction record hook that feeds
+// g_trace. Setting the hook also suppresses the µs-chunk elision
 // so every retired instruction is captured under the per-cycle tiers.
 void subcycle_bridge_set_instr_trace(bool on);
 // Nonzero when an env var pins the tier (the policy UI should say so).
@@ -331,19 +330,19 @@ bool subcycle_bridge_bench_waiting();
 // Tests: end it here, or it goes on in the next test's machine.
 void subcycle_bridge_bench_drop_for_test();
 
-/* Frame-boundary sync: legacy breakpoint/watchpoint lists -> probe
- * comparators; machine registers -> the legacy view struct; a latched probe
- * hit -> legacy breakpoint/watchpoint flags + the IPC hit hook (latch acked:
- * the fetch edge is consumed, so resuming continues mid-instruction and
+/* Frame-boundary sync: breakpoint/watchpoint lists -> probe
+ * comparators; machine registers -> the host view struct; a latched probe
+ * hit -> the host's breakpoint/watchpoint flags + the IPC hit hook (latch
+ * acked: the fetch edge is consumed, so resuming continues mid-instruction and
  * never re-trips). Returns nonzero when a hit was consumed (the caller maps
  * it to EC_BREAKPOINT). */
 int subcycle_bridge_debug_sync();
 
-// Mirror the legacy breakpoint/watchpoint/IO lists into the probe (the
+// Mirror the breakpoint/watchpoint/IO lists into the probe (the
 // editing model -> the firing truth) and refresh the tier policy's
 // debug-engaged signal. debug_sync runs it after each frame; the emulation
 // loop runs it again immediately before each frame so list edits made while
-// paused at a hit take effect on the resumed frame (beads-4gf9).
+// paused at a hit take effect on the resumed frame.
 void subcycle_bridge_sync_probe();
 
 /* Pull the ASIC Device's debug state into the host asic view (the DevTools
@@ -351,15 +350,15 @@ void subcycle_bridge_sync_probe();
  * 16K register-page snapshot are too heavy for the per-frame sync. */
 void subcycle_bridge_refresh_asic_view();
 
-/* Machine registers -> the legacy view struct only (used after stepping). */
+/* Machine registers -> the host view struct only (used after stepping). */
 void subcycle_bridge_sync_regs_view();
 
 /* Chip state (CRTC, Gate Array incl. the ROM enables, PSG registers, FDC head
- * and motor) -> the legacy view structs. Runs every frame inside debug_sync;
+ * and motor) -> the host view structs. Runs every frame inside debug_sync;
  * call it after anything that moves a paused machine (step, snapshot load). */
 void subcycle_bridge_sync_chip_views();
 
-/* The legacy struct -> machine (after IPC/DevTools write a register). Writes
+/* The host view struct -> machine (after IPC/DevTools write a register). Writes
  * only the fields that differ from what the view was last given, and never
  * drops or replays part of the instruction in flight: the edit waits for it to
  * finish, unless the machine is stopped on a breakpoint's opcode fetch -- that
