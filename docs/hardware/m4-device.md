@@ -206,6 +206,11 @@ host bridge separately resets its own view (`current_dir="/"`, close handles
 and sockets, `network_enabled=true` — the `|WIFI,0` power-cycle default,
 `:2570`) when the board is reset.
 
+**`C_M4OFF`** (`&4322`) takes the ROM out and resets the CPC. The ROM stays
+out, through later resets (F5) too, until the machine is rebuilt (`config
+apply`, a changed machine setting, a restart). The setting that enables the
+board is not touched.
+
 ## 5. Explicitly out of scope for the Device
 
 These are **host consumers of the same host-side SD backend**, above the hw
@@ -222,6 +227,15 @@ layer — they are not silicon and have no place in a tick:
   the `C_NET*` family, raw curl/BSD-socket calls): they are dispatched through
   the *same* deferred bridge as filesystem commands (§3) and executed host-side.
   The Device only ferries their request frames out and their response bytes in.
+  A download runs on a worker thread while the Device is held (§2), so the
+  display, the sound and the host go on; one that fails leaves a file of that
+  name as it was.
+- **Connections to the host itself.** Connections and downloads from the
+  computer the emulator runs on (127.x.x.x, `localhost`, 0.0.0.0) are refused
+  unless `m4_allow_loopback=1` in the `[peripheral]` section: other programs
+  there trust local connections, and a CPC program is not one of them. Port
+  mappings (`m4 port set`) are for connections *to* the CPC and work either
+  way.
 - **Path-traversal protection** (`resolve_path`, `:124`) and DSK-container
   browsing (`container_enter_dsk` / `container_exit`, `:208`): host-side, where
   the real filesystem is.

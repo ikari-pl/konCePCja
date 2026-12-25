@@ -135,10 +135,7 @@ All command codes have the high byte &43.
 | 0x4329 | C_COPYBUF      | [offset_lo] [offset_hi] [size_lo] [size_hi] | [data...] (of the last C_HTTPGETMEM, from offset 3) |
 
 C_HTTPGETMEM loads at most 16K and C_COPYBUF answers with at most 2K of it.
-The ROM reads the answer of a command right after sending it, so while a
-download runs the board holds the CPU (see m4-device.md); the display, the
-sound and the rest of the emulator go on. A download that fails leaves a file
-of that name as it was.
+The ROM reads the answer of a command right after sending it, without polling.
 
 ### Socket Operations (v1.0.9+)
 
@@ -169,12 +166,6 @@ record 0 for the name lookup and 1 to 4 for the sockets:
 | +4     | address of the other side (or the name's), low byte first |
 | +8     | its port, low byte first |
 
-The emulator refuses connections and downloads from the computer it runs on
-(127.x.x.x, `localhost`, 0.0.0.0) unless `m4_allow_loopback=1` in the
-`[peripheral]` section: other programs there trust local connections, and a
-CPC program is not one of them. Port mappings (`m4 port set`) are for
-connections *to* the CPC and work either way.
-
 ### Raw SD Card Access (v1.0.9+)
 
 | Code   | Name           | Data                                     | Response                              |
@@ -203,9 +194,7 @@ the ROM's own `rom_write` sends the size's low byte where the bank goes, so
 anything else is the M4 ROM. `|SNA` uses both to move the snapshot's header and
 its loader into the ROM.
 
-C_M4OFF takes the ROM out and resets the CPC. In the emulator it stays out,
-F5 included, until the machine is rebuilt (`config apply`, a changed machine
-setting, a restart). The setting that enables the board is not touched.
+C_M4OFF takes the ROM out and resets the CPC.
 
 ## Names
 
