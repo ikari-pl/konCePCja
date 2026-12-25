@@ -50,10 +50,14 @@ start() {
 }
 
 # These need a port to themselves, so they share one process.
-PORTS='*M4Http*:RemoteSession*'
+PORTS='*M4Http*:M4BoardNet*:RemoteSession*'
+# These start the IPC server, which has only ten ports to choose from
+# (6543-6552): one process, however many shards there are.
+IPC='Ipc*:RomSlots*'
 start ports "$PORTS"
+start ipc "$IPC"
 for ((i = 0; i < SHARDS; i++)); do
-  start "shard-$i" "-$PORTS" "GTEST_TOTAL_SHARDS=$SHARDS" \
+  start "shard-$i" "-$PORTS:$IPC" "GTEST_TOTAL_SHARDS=$SHARDS" \
     "GTEST_SHARD_INDEX=$i"
 done
 
