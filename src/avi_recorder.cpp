@@ -511,8 +511,10 @@ bool AviRecorder::encode_frame(const uint8_t* rgb24) {
 #else
 // Suppress old-style-cast warnings from libjpeg macros (jpeg_create_compress,
 // etc.)
+#ifndef _MSC_VER
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wold-style-cast"
+#endif
   struct jpeg_compress_struct cinfo;
   JpegError jerr;
   JpegDest dest;
@@ -560,7 +562,9 @@ bool AviRecorder::encode_frame(const uint8_t* rgb24) {
   jpeg_finish_compress(&cinfo);
   jpeg_destroy_compress(&cinfo);
   return jpeg_size_ > 0;
+#ifndef _MSC_VER
 #pragma GCC diagnostic pop
+#endif
 #endif
 }
 

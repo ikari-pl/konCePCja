@@ -577,7 +577,9 @@ TEST_F(NullModemBackendTest, StatusShowsConnectionState) {
   backend_a->open();
   EXPECT_TRUE(backend_a->status().find("Waiting") != std::string::npos);
 
+  // Both ways, as a cable: b goes first and tells its peer.
   backend_a->connect_peer(backend_b.get());
+  backend_b->connect_peer(backend_a.get());
   EXPECT_TRUE(backend_a->status().find("Connected") != std::string::npos);
 }
 

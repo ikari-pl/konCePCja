@@ -1120,8 +1120,10 @@ void Machine::fs_advance_chars(uint64_t target) {
     size_t cap = fs_pend_cap_ != 0 ? fs_pend_cap_ * 2 : 4096;
     while (cap < fs_pend_tail_ + n) cap *= 2;
     std::unique_ptr<CrtcCharView[]> grown(new CrtcCharView[cap]);
-    std::memcpy(grown.get(), fs_pend_buf_.get(),
-                fs_pend_tail_ * sizeof(CrtcCharView));
+    if (fs_pend_tail_ != 0) {  // the first growth has no old buffer
+      std::memcpy(grown.get(), fs_pend_buf_.get(),
+                  fs_pend_tail_ * sizeof(CrtcCharView));
+    }
     fs_pend_buf_ = std::move(grown);
     fs_pend_cap_ = cap;
   }

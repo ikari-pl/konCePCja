@@ -410,8 +410,7 @@ TEST(PlusCartBoot, WakeTierMatchesFaithfulIncludingAudio) {
         << diverged_names();
     ASSERT_EQ(faithful.audio().size(), wake.audio().size())
         << "audio sample count diverged at frame " << frame;
-    ASSERT_EQ(0, std::memcmp(faithful.audio().data(), wake.audio().data(),
-                             faithful.audio().size() * sizeof(int16_t)))
+    ASSERT_TRUE(faithful.audio() == wake.audio())
         << "audio samples diverged at frame " << frame << " —"
         << diverged_names();
     frame++;

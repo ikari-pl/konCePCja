@@ -80,7 +80,8 @@ re-run the failed jobs, or run `pages.yml` by hand (Actions ▸ "Deploy manual
 & homepage to GitHub Pages" ▸ Run workflow); either rebuilds the feed from
 what is attached.
 
-Before re-running the macOS release job, delete the release's old
+If only the `macos-publish` job failed, re-run that job: it attaches the files
+`macos-build` already signed. Before re-running `macos-build` itself, delete the release's old
 `konCePCja.dmg.edsig` asset. The re-run builds and signs a new DMG, and the
 old signature does not match it. Either way it fails safe: the feed leaves
 out a release whose `.edsig` length does not match the DMG, and Sparkle

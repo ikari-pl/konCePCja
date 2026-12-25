@@ -5,6 +5,15 @@
 # In particular, we're not verifying the output. We cannot use screenshots to
 # verify the output because screenshots are taken before the application of the
 # video plugin filter.
+#
+# A style whose plugin cannot start (no usable GPU) is replaced by the emulator
+# with another one, so that run says nothing about the style. The emulator logs
+# the name of the style it uses: when that is not the name --list-plugins gives
+# this number, the style is reported as SKIPPED. KONCPC_REQUIRE_GPU=1 makes it a
+# failure, for a runner that has a GPU driver. A run that names no style always
+# fails, so the check cannot pass by finding nothing. SCR_STYLE_TIMEOUT is the
+# limit for one style in seconds: a software GPU needs more than the default 20
+# for the CRT shaders.
 
 TSTDIR=`dirname "$0"`
 OUTPUT_DIR="output"
@@ -56,6 +65,7 @@ let last_plugin=${nb_plugins}-1
 SKIP_STYLES=""
 
 rc=0
+own=0
 for style in `seq 0 $last_plugin`
 do
   for skip in $SKIP_STYLES; do
@@ -72,11 +82,29 @@ do
   # the printer file ends up empty.  This was the recurring macOS CI
   # flake on PRs #101/103/107/108/109/110.  See dsk/test.sh which uses
   # the same pattern.
-  run_with_timeout 20 "$KONCPCDIR/koncepcja" -c koncepcja.cfg \
+  STYLE_LOG="${OUTPUT_DIR}/style.${style}.log"
+  run_with_timeout "${SCR_STYLE_TIMEOUT:-20}" "$KONCPCDIR/koncepcja" -c koncepcja.cfg \
       -a "print #8,\"style=${style}\"" \
       -a "call 0" \
       -a KONCPC_WAITBREAK \
-      -a KONCPC_EXIT >> "${LOGFILE}" 2>&1
+      -a KONCPC_EXIT > "${STYLE_LOG}" 2>&1
+  cat "${STYLE_LOG}" >> "${LOGFILE}"
+  wanted=`"$KONCPCDIR/koncepcja" -L | sed -n "s/^ *${style}: //p"`
+  used=`sed -n 's/^.*Video style in use: //p' "${STYLE_LOG}" | tail -n 1`
+  if [ -z "$wanted" ] || [ -z "$used" ]
+  then
+    echo "!! scr_style=${style}: cannot tell which style ran (wanted '${wanted}', log says '${used}')"
+    rc=1
+  elif [ "$used" = "$wanted" ]
+  then
+    own=$((own + 1))
+  elif [ "${KONCPC_REQUIRE_GPU:-0}" = "1" ]
+  then
+    echo "!! scr_style=${style} (${wanted}) did not run: ${used} ran instead"
+    rc=1
+  else
+    echo " -- scr_style=${style} (${wanted}) SKIPPED: ${used} ran instead"
+  fi
 
   mv ${OUTPUT_DIR}/printer.dat ${OUTPUT_DIR}/printer.dat.${style}
   if ! $DIFF ${OUTPUT_DIR}/printer.dat.${style} model/printer.dat.${style} >> "${LOGFILE}"
@@ -86,6 +114,7 @@ do
   fi
 done
 
+echo "scr_style: ${own} of ${nb_plugins} plugins ran themselves"
 if [ $rc -ne 0 ]
 then
   cat "${LOGFILE}"

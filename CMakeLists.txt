@@ -96,7 +96,8 @@ if(WITH_CURL)
     find_package(CURL)
 endif()
 if(WITH_JPEG)
-    find_package(JPEG)
+    # REQUIRED: without it the build would quietly have no AVI recording.
+    find_package(JPEG REQUIRED)
 endif()
 
 # ── Collect main sources ─────────────────────────────────

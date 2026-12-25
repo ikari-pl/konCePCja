@@ -101,8 +101,11 @@ disassembled instruction for an assembly search, or a hex dump otherwise.
 #idx("pokes")The pokes system applies game cheats from `.pok` files. A poke file
 lists named cheats (for example "infinite lives"), each a set of memory writes.
 Apply a cheat to patch the running game and un-apply it to restore the original
-bytes. Where a cheat needs a value you choose --- a number of lives, say ---
-konCePCja prompts you for it.
+bytes. No window loads these files: use the IPC commands #ipc-cmd[poke load],
+#ipc-cmd[poke list], #ipc-cmd[poke apply] and #ipc-cmd[poke unapply] (Chapter 9).
+Some cheats leave the value for you to choose --- a number of lives, say --- and
+the file marks that with the value 256. konCePCja does not ask for it, so do not
+apply such a cheat: write the byte you want with #ipc-cmd[poke write] instead.
 
 == A debugging session
 

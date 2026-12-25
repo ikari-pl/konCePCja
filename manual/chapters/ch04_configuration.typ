@@ -178,7 +178,7 @@ not wipe them.
 #cfg-key[section.key=value], and the flag may be repeated:
 
 ```
-./koncepcja -O system.model=3 -O sound.snd_enabled=0 game.dsk
+./koncepcja -O system.model=3 -O sound.enabled=0 game.dsk
 ```
 
 This is the quickest way to try a different machine or disable sound for one

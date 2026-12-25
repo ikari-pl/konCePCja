@@ -34,6 +34,7 @@ class RamExpansionTest : public testing::Test {
   unsigned char saved_RAM_ext;
   bool saved_silicon_disc;
   size_t saved_host_ram_bytes;
+  byte* saved_pbRAM;
 
   // A machine built with this much RAM.
   static void build_with(unsigned int kb) {
@@ -57,6 +58,12 @@ class RamExpansionTest : public testing::Test {
     // Banking512K_Bank6Valid_Bank7Invalid fail with bank 7 unclamped.
     saved_silicon_disc = g_silicon_disc.enabled;
     g_silicon_disc.enabled = false;
+
+    // The banks are addresses inside the RAM, so there has to be some: the
+    // most a machine can have. Static, because the bank table keeps them.
+    static std::vector<byte> ram((4160 + 64) * size_t{1024});
+    saved_pbRAM = pbRAM;
+    pbRAM = ram.data();
   }
 
   void TearDown() override {
@@ -66,6 +73,7 @@ class RamExpansionTest : public testing::Test {
     GateArray.RAM_bank = saved_RAM_bank;
     GateArray.RAM_ext = saved_RAM_ext;
     g_silicon_disc.enabled = saved_silicon_disc;
+    pbRAM = saved_pbRAM;
   }
 };
 

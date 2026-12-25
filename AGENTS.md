@@ -120,6 +120,16 @@ python3 test/integrated/headless_smoke.py --ui-free
 # in obj/<arch>-harden. CI runs the unit suite this way on Linux and macOS.
 # Run it after touching container indexing (beads-p2qa).
 make -j$(nproc) HARDEN=1 unit_test
+
+# Sanitizers: use of freed memory, an out-of-range raw array index, signed
+# overflow and other undefined behaviour end the program (objects in
+# obj/<arch>-address-undefined). CI runs the unit suite this way on Linux.
+# SANITIZE=thread builds the data-race checker; no CI job runs it.
+make -j$(nproc) SANITIZE=address,undefined test_runner
+scripts/unit-test-shards.sh
+
+# The binaries of every configuration have the same names; make remembers
+# which one it linked and links again when the flags change.
 ```
 
 ## Command Line Arguments
