@@ -2778,10 +2778,11 @@ void DevToolsUI::render_disc_tools() {
     lease.restore_run_state();
     return true;
   };
-  // Mutating helpers: pause, pull, run body, push.
+  // Mutating helpers: pause, pull, run body, push. False, with the user told,
+  // when the change was not made or not kept.
   auto with_disk_mutation = [&](const std::function<void(t_drive*)>& body) {
     CpcPauseLease lease;
-    if (!imgui_lease_ready(lease)) return;
+    if (!imgui_lease_ready(lease)) return false;
     if (subcycle_bridge_active()) {
       subcycle_bridge_pull_drive_view(dt_unit);
     }
@@ -2791,11 +2792,14 @@ void DevToolsUI::render_disc_tools() {
       (void)dsk_to_bytes(d, snapshot);
     }
     body(d);
-    if (subcycle_bridge_active() && !subcycle_bridge_push_drive_view(dt_unit)) {
+    bool const kept =
+        !subcycle_bridge_active() || subcycle_bridge_push_drive_view(dt_unit);
+    if (!kept) {
       subcycle_bridge_rollback_host_view(dt_unit, snapshot);
       imgui_toast_error("Could not update live FDC medium");
     }
     lease.restore_run_state();
+    return kept;
   };
   t_drive* drv = (dt_drive_ == 0) ? &driveA : &driveB;
 
@@ -3037,14 +3041,14 @@ void DevToolsUI::render_disc_tools() {
       format_drive();
       return;
     }
-    std::string err = "the machine is busy";
-    with_disk_mutation(
+    std::string err;
+    bool const kept = with_disk_mutation(
         [&](t_drive* d) { err = disk_delete_file(d, dt_confirm_file_); });
     dt_files_dirty_ = true;
-    if (err.empty())
-      imgui_toast_success("Deleted " + dt_confirm_display_);
-    else
+    if (!err.empty())
       imgui_toast_error("Delete failed: " + err);
+    else if (kept)
+      imgui_toast_success("Deleted " + dt_confirm_display_);
   });
 
   // Sector browser
