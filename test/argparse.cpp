@@ -390,6 +390,7 @@ TEST(LaunchPaths, RelativeSlotPathSurvivesACwdChange) {
   CapriceArgs args;
   args.binFile = "loader.bin";
   args.symFilePath = "game.sym";
+  args.cfgFilePath = "my.cfg";
   koncpc_absolutize_launch_paths(slots, args, launch);
 
   const fs::path before = fs::current_path();
@@ -402,6 +403,7 @@ TEST(LaunchPaths, RelativeSlotPathSurvivesACwdChange) {
   EXPECT_EQ(fs::path(slots[0]), launch / "games" / "game.dsk");
   EXPECT_EQ(fs::path(args.binFile), launch / "loader.bin");
   EXPECT_EQ(fs::path(args.symFilePath), launch / "game.sym");
+  EXPECT_EQ(fs::path(args.cfgFilePath), launch / "my.cfg");
 }
 
 TEST(LaunchPaths, EmptyAbsoluteAndQuotedPaths) {

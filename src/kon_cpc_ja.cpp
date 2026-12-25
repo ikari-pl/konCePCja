@@ -3702,12 +3702,16 @@ std::string getConfigurationFilename(bool forWrite) {
 // translation units/tests; internal linkage would break the link
 const std::string& koncpc_config_file() { return g_config_file; }
 std::string koncpc_config_save_target(const std::string& path) {
+  // A session started with -c saves to that file, also when it was not there
+  // and the settings were read from another one.
+  const std::string& named = args.cfgFilePath;
 #ifdef _WIN32
-  // A file named with -c is saved in place, also beside the program: that is
-  // how a copy on a USB stick keeps its settings with it.
-  if (!args.cfgFilePath.empty() && path == args.cfgFilePath) return path;
+  // In place, also beside the program: that is how a copy on a USB stick
+  // keeps its settings with it.
+  if (!named.empty()) return named;
 #endif
-  return config_save_path(path, shipped_config_dir(), profile_config_path());
+  return config_save_path(named.empty() ? path : named, shipped_config_dir(),
+                          profile_config_path());
 }
 
 std::string koncpc_config_write_path(const std::string& path) {
@@ -3715,12 +3719,17 @@ std::string koncpc_config_write_path(const std::string& path) {
   if (target == path) return path;
   namespace fs = std::filesystem;
   std::error_code ec;
-  if (!fs::exists(target, ec)) {
+  if (!path.empty() && !fs::exists(target, ec)) {
     fs::create_directories(fs::path(target).parent_path(), ec);
-    // The bundle file is the template: comments, keys this build does not
+    // The file read is the template: comments, keys this build does not
     // set and the bundle's relative paths all carry over, and the save then
     // edits the copy (saveConfiguration() reads before it writes).
     if (ec || !fs::copy_file(path, target, ec) || ec) {
+      if (!args.cfgFilePath.empty()) {
+        LOG_ERROR("Could not copy the configuration to '"
+                  << target << "' (" << ec.message() << ")");
+        return target;  // never into a file the user did not name
+      }
       LOG_ERROR("Could not copy the configuration to '"
                 << target << "' (" << ec.message() << "); saving to '" << path
                 << "'");
@@ -6591,6 +6600,10 @@ int koncpc_main(int argc, char** argv) {
     }
   }
   loadConfiguration(CPC, config_file);  // retrieve the emulator configuration
+  if (!args.cfgFilePath.empty() && config_file != args.cfgFilePath) {
+    LOG_WARNING("No configuration at '" << args.cfgFilePath
+                                        << "' yet: settings are saved there");
+  }
   // The devices open what the config names (a serial output file is opened
   // "wb", an IDE image created if missing, a TCP or tty backend connected):
   // a --connect frontend has no machine for them, and the core started from

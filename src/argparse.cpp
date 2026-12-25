@@ -486,6 +486,7 @@ void koncpc_absolutize_launch_paths(std::vector<std::string>& slot_list,
                                     CapriceArgs& args,
                                     const std::filesystem::path& base) {
   for (std::string& slot : slot_list) slot = koncpc_launch_path(slot, base);
+  args.cfgFilePath = koncpc_launch_path(args.cfgFilePath, base);
   args.binFile = koncpc_launch_path(args.binFile, base);
   args.symFilePath = koncpc_launch_path(args.symFilePath, base);
   // `-O file.snap_path=snaps` names a folder where it was typed, too. "~/"
