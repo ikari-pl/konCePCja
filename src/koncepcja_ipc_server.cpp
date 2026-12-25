@@ -51,6 +51,7 @@
 #include "asm_source.h"
 #include "avi_recorder.h"
 #include "config_profile.h"
+#include "configuration.h"
 #include "cpc_key_tables.h"
 #include "crtc_types.h"
 #include "data_areas.h"
@@ -171,6 +172,8 @@ int parse_int(const std::string& s) {
 namespace {
 bool is_safe_path(const std::string& path_str) {
   if (path_str.empty()) return false;
+  // Neither can be saved in the configuration, and a file call stops at a NUL.
+  if (!config::fits_one_line(path_str)) return false;
   std::filesystem::path p;
   try {
     p = path_str;
@@ -1131,6 +1134,10 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
                                IpcConfigHold hold) {
   effect = IpcConfigEffect::Now;
   note.clear();
+  if (!config::fits_one_line(value)) {
+    note = "a value must be one line";
+    return IpcConfigStatus::BadValue;
+  }
   if (key == "model") {
     int model = 0;
     if (!config_number(value, model) || model < 0 || model > 3) {
