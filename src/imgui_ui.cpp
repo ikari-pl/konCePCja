@@ -118,46 +118,21 @@ Rs232Regs serial_card_regs() {
 // Forward declarations
 namespace {
 void imgui_render_menubar();
-}  // namespace
-namespace {
 void imgui_render_topbar();
-}  // namespace
-namespace {
 void render_connect_overlay();
-}  // namespace
-namespace {
 void imgui_render_about();
-}  // namespace
-namespace {
 void imgui_render_devtools();
-}  // namespace
-namespace {
-void imgui_render_memory_tool();
-}  // namespace
-namespace {
 void imgui_render_vjoystick();
 }  // namespace
 
 // Height tracking for stacked menubar + topbar + devtools bar
 namespace {
 float s_menubar_h = 19.0f;  // ImGui main menu bar default height
-}  // namespace
-namespace {
 int s_main_topbar_h = 25;
-}  // namespace
-namespace {
 int s_devtools_bar_h = 0;
-}  // namespace
-namespace {
-ImVec2 s_layout_btn_pos;  // set in topbar, read in layout dropdown
-}  // namespace
-namespace {
+ImVec2 s_layout_btn_pos;             // set in topbar, read in layout dropdown
 bool s_topbar_height_dirty = false;  // defer SDL_SetWindowSize to after render
-}  // namespace
-namespace {
 int s_statusbar_h = 0;
-}  // namespace
-namespace {
 bool s_bottombar_height_dirty =
     false;  // defer SDL_SetWindowSize to after render
 }  // namespace
@@ -177,8 +152,6 @@ enum class OptionsTab : std::uint8_t {
   M4,
   Serial,
 };
-}  // namespace
-namespace {
 OptionsTab s_pending_options_tab = OptionsTab::None;
 }  // namespace
 
@@ -256,12 +229,10 @@ void imgui_run_dialog_results() {
   for (auto const& result : results) result();
 }
 
-// Save a live drive medium to `path` as `fmt`. Under engine=1 the bytes come
-// from the sub-cycle FDC's live medium (so engine=1 WRITE DATA / FORMAT are
-// never dropped — the driveA/driveB structs they bypass are NOT the source);
-// only a legacy engine=0 run (no bridge) falls back to the driveA/driveB struct
-// via dsk_save, and flux formats never reach that branch (they are engine=1
-// only, gated out of the menu when the bridge is inactive).
+// Save a live drive medium to `path` as `fmt`. The bytes come from the FDC's
+// own medium: driveA/driveB are the host's view of it and miss what the CPC has
+// written since the disc went in. They are the source only while no machine is
+// built, and then only for a .dsk.
 namespace {
 void save_disk_to(int unit, SaveFormat fmt, const std::string& path,
                   const std::string& fname) {
@@ -284,9 +255,7 @@ void save_disk_to(int unit, SaveFormat fmt, const std::string& path,
 }  // namespace
 
 // Create a blank disc at `path` (Sector or Flux per the New-disk modal) and
-// load it into drive A through the normal file_load path, so both the legacy
-// struct and the sub-cycle bridge receive it (file_load transcodes .scp/.hfe to
-// writable flux for engine=1).
+// load it into drive A as any other disc.
 namespace {
 void create_new_disk(const std::string& path, const std::string& fname) {
   const DiskBacking backing =
@@ -325,12 +294,10 @@ void apply_dialog_choice(FileDialogAction action, const std::string& path) {
 
   switch (action) {
     case FileDialogAction::LoadDiskA:
-    case FileDialogAction::LoadDiskA_LED:
       open_media(MediaKind::DiskA, path);
       CPC.current_dsk_path = dir;
       break;
     case FileDialogAction::LoadDiskB:
-    case FileDialogAction::LoadDiskB_LED:
       open_media(MediaKind::DiskB, path);
       CPC.current_dsk_path = dir;
       break;
@@ -366,7 +333,6 @@ void apply_dialog_choice(FileDialogAction action, const std::string& path) {
       CPC.current_snap_path = dir;
       break;
     case FileDialogAction::LoadTape:
-    case FileDialogAction::LoadTape_LED:
       open_media(MediaKind::Tape, path);
       CPC.current_tape_path = dir;
       break;
@@ -434,6 +400,39 @@ void imgui_register_action_commands(CommandPalette& palette) {
       continue;
     palette.register_command(ma.title, "", koncpc_action_shortcut(action),
                              [action]() { koncpc_menu_action(action); });
+  }
+}
+
+void imgui_register_ui_commands(CommandPalette& palette) {
+  static const char* const kNotNow = "not available now";
+  palette.register_command("Pause / Resume", "Toggle emulation pause", "",
+                           []() { dbg_run_pause_toggle(); });
+  for (const MediaMenuItem& it : koncpc_media_menu_items()) {
+    if (it.command != 0) continue;  // a menu action, listed already
+    palette.register_command(
+        it.submenu == nullptr ? it.label
+                              : std::string(it.submenu) + " " + it.label,
+        "Media", host_chord_label(it.chord), it.run,
+        [&it]() { return koncpc_media_item_enabled(it); }, kNotNow);
+  }
+  for (const SettingsTabItem& it : koncpc_settings_tab_items()) {
+    palette.register_command(
+        std::string("Settings: ") + it.label, "Open this page of Settings", "",
+        [&it]() { koncpc_open_settings_tab(it.tab); },
+        []() { return !koncpc_connect_mode(); }, kNotNow);
+  }
+  for (const WindowMenuItem& it : koncpc_window_menu_items()) {
+    // Menu actions, listed already.
+    if (strcmp(it.key, "$vkbd") == 0 || strcmp(it.key, "$vjoy") == 0) continue;
+    palette.register_command(
+        it.label, it.description, "", [&it]() { koncpc_window_toggle(it.key); },
+        [&it]() { return koncpc_debug_window_available(it.key); }, kNotNow);
+  }
+  palette.register_command("About konCePCja", "Help", "",
+                           []() { koncpc_show_about_dialog(); });
+  for (int i = 0; i < koncpc_help_item_count(); ++i) {
+    palette.register_command(koncpc_help_item_label(i), "Help", "",
+                             [i]() { koncpc_help_open(i); });
   }
 }
 
@@ -550,76 +549,7 @@ void imgui_init_ui() {
   // Register command palette entries from menu actions
   g_command_palette.clear_commands();
   imgui_register_action_commands(g_command_palette);
-  // Extra commands
-  g_command_palette.register_command("Pause / Resume", "Toggle emulation pause",
-                                     "Pause", []() { dbg_run_pause_toggle(); });
-  g_command_palette.register_command(
-      "Registers", "Show CPU registers", "",
-      []() { g_devtools_ui.toggle_window("registers"); });
-  g_command_palette.register_command(
-      "Disassembly", "Show disassembly view", "",
-      []() { g_devtools_ui.toggle_window("disassembly"); });
-  g_command_palette.register_command(
-      "Memory Hex", "Show memory hex view", "",
-      []() { g_devtools_ui.toggle_window("memory_hex"); });
-  g_command_palette.register_command("Stack", "Show stack window", "", []() {
-    g_devtools_ui.toggle_window("stack");
-  });
-  g_command_palette.register_command(
-      "Breakpoints", "Show breakpoint list", "",
-      []() { g_devtools_ui.toggle_window("breakpoints"); });
-  g_command_palette.register_command(
-      "Symbol Table", "Show symbol table", "",
-      []() { g_devtools_ui.toggle_window("symbols"); });
-  g_command_palette.register_command(
-      "Session Recording", "Show session recording controls", "",
-      []() { g_devtools_ui.toggle_window("session_recording"); });
-  g_command_palette.register_command(
-      "Graphics Finder", "Show graphics finder/tile viewer", "",
-      []() { g_devtools_ui.toggle_window("gfx_finder"); });
-  g_command_palette.register_command(
-      "Silicon Disc", "Show Silicon Disc panel", "",
-      []() { g_devtools_ui.toggle_window("silicon_disc"); });
-  g_command_palette.register_command(
-      "ASIC Registers", "Show ASIC register viewer", "",
-      []() { g_devtools_ui.toggle_window("asic"); });
-  g_command_palette.register_command(
-      "Video State", "Show video hardware state", "",
-      []() { g_devtools_ui.toggle_window("video_state"); });
-  g_command_palette.register_command(
-      "Audio State", "Show audio hardware state", "",
-      []() { g_devtools_ui.toggle_window("audio_state"); });
-  g_command_palette.register_command(
-      "Disc Tools", "Show disc file/sector tools", "",
-      []() { g_devtools_ui.toggle_window("disc_tools"); });
-  g_command_palette.register_command(
-      "Data Areas", "Show data area manager", "",
-      []() { g_devtools_ui.toggle_window("data_areas"); });
-  g_command_palette.register_command(
-      "Disasm Export", "Export disassembly to file", "",
-      []() { g_devtools_ui.toggle_window("disasm_export"); });
-  g_command_palette.register_command(
-      "Recording Controls", "WAV/YM/AVI recording start/stop", "",
-      []() { g_devtools_ui.toggle_window("recording_controls"); });
-  g_command_palette.register_command(
-      "Assembler", "Z80 assembler IDE", "",
-      []() { g_devtools_ui.toggle_window("assembler"); });
-  g_command_palette.register_command(
-      "Drive Sound Lab", "Tune procedural drive/tape sound effects", "",
-      []() { g_devtools_ui.toggle_window("drive_sound_lab"); });
-  g_command_palette.register_command(
-      "Serial Terminal", "Show serial terminal window", "", []() {
-        imgui_state.show_serial_terminal = !imgui_state.show_serial_terminal;
-      });
-  g_command_palette.register_command(
-      "Plotter Preview", "HP-GL plotter output preview and SVG export", "",
-      []() {
-        imgui_state.show_plotter_preview = !imgui_state.show_plotter_preview;
-      });
-  for (int i = 0; i < koncpc_help_item_count(); ++i) {
-    g_command_palette.register_command(koncpc_help_item_label(i), "Help", "",
-                                       [i]() { koncpc_help_open(i); });
-  }
+  imgui_register_ui_commands(g_command_palette);
   imgui_register_update_command(g_command_palette);
 }
 
@@ -645,7 +575,6 @@ void imgui_render_local_windows() {
   if (imgui_state.show_serial_terminal) imgui_render_serial_terminal();
   if (imgui_state.show_plotter_preview) imgui_render_plotter_preview();
   if (imgui_state.show_devtools) imgui_render_devtools();
-  if (imgui_state.show_memory_tool) imgui_render_memory_tool();
   if (imgui_state.show_vkeyboard) imgui_render_vkeyboard();
   imgui_render_vjoystick();  // self-gates on show_vjoystick; always ticks so a
                              // closing window can release held matrix bits
@@ -1133,6 +1062,16 @@ bool RenderMenuItem(KONCPC_KEYS action, bool enabled = true) {
   if (clicked) koncpc_menu_action(action);
   return clicked;
 }
+
+void render_media_item(const MediaMenuItem& item) {
+  bool const enabled = koncpc_media_item_enabled(item);
+  if (item.command != 0) {
+    RenderMenuItem(static_cast<KONCPC_KEYS>(item.command), enabled);
+  } else if (ImGui::MenuItem(item.label, host_chord_label(item.chord).c_str(),
+                             false, enabled)) {
+    item.run();
+  }
+}
 }  // namespace
 
 // Shared debugger step actions, so the DevTools toolbar buttons, the
@@ -1330,7 +1269,7 @@ void dbg_run_to_address(word target) {
 
 void dbg_step_out() {
   if (!subcycle_bridge_active()) {
-    // No sub-cycle machine (the legacy interpreter is gone, so this is only
+    // No sub-cycle machine (this is only
     // reachable before the board is up): there is nothing to step out of.
     set_osd_message("Step Out needs a running machine", 3000);
     return;
@@ -1408,38 +1347,153 @@ const std::vector<SettingsTabItem>& koncpc_settings_tab_items() {
   return items;
 }
 
+// NOLINTNEXTLINE(misc-use-internal-linkage): declared in menu_bridge.h
+const std::vector<RunTierItem>& koncpc_run_tier_items() {
+  static std::vector<RunTierItem> const items = {
+      {"Automatic — fastest, drops in for the debugger (recommended)",
+       static_cast<int>(BridgeTierPolicy::Auto),
+       "Runs Performance, switching to Balanced for as long as any\n"
+       "breakpoint or watchpoint is set — the debugger steps at\n"
+       "cycle level. Switches back when the last one clears."},
+      {"Performance — instruction-stepped (fast)",
+       static_cast<int>(BridgeTierPolicy::Fast),
+       "Instruction-granularity catch-up scheduling over the same\n"
+       "chips — the fastest tier; byte-identical at every frame."},
+      {"Balanced — cycle-stepped, event-driven",
+       static_cast<int>(BridgeTierPolicy::Wake),
+       "Every chip stepped per clock cycle, skipping cycles where a\n"
+       "chip provably sleeps. The debugger's tier."},
+      {"Microscope", static_cast<int>(BridgeTierPolicy::Soldered),
+       "Every chip stepped on every master cycle of the fixed board\n"
+       "— full pin-level bus truth for scopes and pin watches."},
+      {"Microscope, socketed chips",
+       static_cast<int>(BridgeTierPolicy::Faithful),
+       "The same per-master-cycle stepping, but through pluggable\n"
+       "chip sockets — slowest; accepts any board composition."},
+  };
+  return items;
+}
+
+extern "C" bool koncpc_run_tier_selectable() {
+  return subcycle_bridge_active() && subcycle_bridge_tier_env_pinned() == 0;
+}
+extern "C" int koncpc_current_run_tier() {
+  return static_cast<int>(subcycle_bridge_tier_policy());
+}
+extern "C" void koncpc_set_run_tier(int policy) {
+  subcycle_bridge_set_tier_policy(static_cast<BridgeTierPolicy>(policy));
+}
+extern "C" void koncpc_run_speed_test() {
+  if (!subcycle_bridge_active()) return;
+  subcycle_bridge_bench_request();
+  g_speedtest_open = true;
+}
+
+namespace {
+template <FileDialogAction A>
+void ask_for_file() {
+  koncpc_request_file_dialog(static_cast<int>(A));
+}
+bool tape_present() { return media_state(MediaSlot::Tape).present; }
+}  // namespace
+
+// NOLINTNEXTLINE(misc-use-internal-linkage): declared in menu_bridge.h
+const std::vector<MediaMenuItem>& koncpc_media_menu_items() {
+  constexpr HostChord kNoChord = HostChord::None;
+  // The formats a disc can be saved in follow from what is in the drive, a
+  // sector image or flux: only the FDC's medium knows. An eject raises the
+  // status bar's confirmation.
+  static std::vector<MediaMenuItem> const items = {
+      {"Load Disk A...", nullptr, false, HostChord::OpenDisk, 0, nullptr,
+       ask_for_file<FileDialogAction::LoadDiskA>},
+      {"Load Disk B...", nullptr, false, kNoChord, 0, nullptr,
+       ask_for_file<FileDialogAction::LoadDiskB>},
+      {"New Disk...", nullptr, false, kNoChord, 0, nullptr,
+       [] { imgui_state.show_new_disk = true; }},
+      {"As .dsk...", "Save Disk A", false, kNoChord, 0,
+       [] { return flux_save_caps(0).can_dsk; },
+       ask_for_file<FileDialogAction::SaveDiskA>},
+      {"As .scp (flux)...", "Save Disk A", false, kNoChord, 0,
+       [] { return flux_save_caps(0).can_scp; },
+       ask_for_file<FileDialogAction::SaveDiskA_SCP>},
+      {"As .hfe (flux)...", "Save Disk A", false, kNoChord, 0,
+       [] { return flux_save_caps(0).can_hfe; },
+       ask_for_file<FileDialogAction::SaveDiskA_HFE>},
+      {"Save Disk B...", nullptr, false, kNoChord, 0,
+       [] { return flux_save_caps(1).can_dsk; },
+       ask_for_file<FileDialogAction::SaveDiskB>},
+      {"Eject Disk A", nullptr, false, kNoChord, 0,
+       [] { return flux_save_caps(0).present; },
+       [] { imgui_state.eject_confirm_drive = 0; }},
+      {"Eject Disk B", nullptr, false, kNoChord, 0,
+       [] { return flux_save_caps(1).present; },
+       [] { imgui_state.eject_confirm_drive = 1; }},
+      {"Load Tape...", nullptr, true, kNoChord, 0, nullptr,
+       ask_for_file<FileDialogAction::LoadTape>},
+      {nullptr, nullptr, false, kNoChord, KONCPC_TAPEPLAY, tape_present,
+       nullptr},
+      {"Eject Tape", nullptr, false, kNoChord, 0, tape_present,
+       [] { imgui_state.eject_confirm_tape = true; }},
+      {"Load Cartridge...", nullptr, true, kNoChord, 0, nullptr,
+       ask_for_file<FileDialogAction::LoadCartridge>},
+      {"Load Snapshot...", nullptr, true, kNoChord, 0, nullptr,
+       ask_for_file<FileDialogAction::LoadSnapshot>},
+      {"Save Snapshot...", nullptr, false, HostChord::SaveSnapshot, 0, nullptr,
+       ask_for_file<FileDialogAction::SaveSnapshot>},
+      {nullptr, nullptr, false, kNoChord, KONCPC_SNAPSHOT, nullptr, nullptr},
+      {nullptr, nullptr, false, kNoChord, KONCPC_LD_SNAP, nullptr, nullptr},
+      {nullptr, nullptr, true, kNoChord, KONCPC_NEXTDISKA, nullptr, nullptr},
+  };
+  return items;
+}
+
+// NOLINTNEXTLINE(misc-use-internal-linkage): declared in menu_bridge.h
+bool koncpc_media_item_enabled(const MediaMenuItem& item) {
+  return !koncpc_connect_mode() && (item.enabled == nullptr || item.enabled());
+}
+
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 const std::vector<WindowMenuItem>& koncpc_window_menu_items() {
-  // 3 specials + the 17 devtools windows, grouped exactly like the in-window
-  // Window menu (separator_before reproduces the section breaks).
+  // Every window of devtools_windows.h is here; a test compares the two.
   static std::vector<WindowMenuItem> const items = {
-      {"Virtual Keyboard", "$vkbd", false},
-      {"Virtual Joystick", "$vjoy", false},
-      {"Serial Terminal", "$serial", false},
-      {"Plotter Preview", "$plotter", false},
+      {"Virtual Keyboard", "$vkbd", false,
+       "Type on the CPC keyboard with the mouse"},
+      {"Virtual Joystick", "$vjoy", false, "A joystick for the mouse"},
+      {"Serial Terminal", "$serial", false,
+       "What the serial port sends and receives"},
+      {"Plotter Preview", "$plotter", false,
+       "HP-GL plotter output preview and SVG export"},
       // Debug Windows
-      {"Registers", "registers", true},
-      {"Disassembly", "disassembly", false},
-      {"Memory Hex", "memory_hex", false},
-      {"Stack", "stack", false},
-      {"Breakpoints", "breakpoints", false},
-      {"Symbols", "symbols", false},
-      {"Assembler", "assembler", false},
+      {"Registers", "registers", true, "CPU registers"},
+      {"Disassembly", "disassembly", false, "The program as Z80 instructions"},
+      {"Memory Hex", "memory_hex", false, "Memory as hexadecimal bytes"},
+      {"Stack", "stack", false, "The Z80 stack"},
+      {"Breakpoints", "breakpoints", false,
+       "Breakpoints, watchpoints and I/O breakpoints"},
+      {"Symbols", "symbols", false, "Symbol table: names for addresses"},
+      {"Assembler", "assembler", false, "Write and assemble Z80 source"},
       // Hardware
-      {"Video State", "video_state", true},
-      {"Audio State", "audio_state", false},
-      {"Drive Sound Lab", "drive_sound_lab", false},
-      {"ASIC Registers", "asic", false},
-      {"Silicon Disc", "silicon_disc", false},
-      {"Disc Tools", "disc_tools", false},
+      {"Video State", "video_state", true, "CRTC and Gate Array"},
+      {"Audio State", "audio_state", false, "The sound chip"},
+      {"Drive Sound Lab", "drive_sound_lab", false,
+       "Tune the drive and tape sound effects"},
+      {"ASIC Registers", "asic", false,
+       "The 6128+ chip: sprites, DMA, palette"},
+      {"Silicon Disc", "silicon_disc", false, "The battery-backed RAM disc"},
+      {"Disc Tools", "disc_tools", false, "Files and sectors of a disc"},
       // Analysis
-      {"GFX Finder", "gfx_finder", true},
-      {"Data Areas", "data_areas", false},
-      {"Disasm Export", "disasm_export", false},
+      {"Graphics Finder", "gfx_finder", true,
+       "Find sprites and tiles in memory"},
+      {"Data Areas", "data_areas", false,
+       "Mark memory as data, not instructions"},
+      {"Disassembly Export", "disasm_export", false,
+       "Write a disassembly to a file"},
       // Recording
-      {"Session Recording", "session_recording", true},
-      {"Recording Controls", "recording_controls", false},
+      {"Session Recording", "session_recording", true,
+       "Record input and replay it"},
+      {"Recording Controls", "recording_controls", false,
+       "WAV, YM and AVI recording"},
   };
   return items;
 }
@@ -1687,37 +1741,17 @@ void imgui_render_menubar() {
           "All tiers give identical results — they differ in\n"
           "simulation granularity (speed vs. chip-level visibility).");
       ImGui::Separator();
-      const bool pinned = subcycle_bridge_tier_env_pinned() != 0;
-      const BridgeTierPolicy pol = subcycle_bridge_tier_policy();
-      auto tier_item = [&](const char* label, BridgeTierPolicy p,
-                           const char* tip) {
-        if (ImGui::MenuItem(label, nullptr, pol == p, !pinned))
-          subcycle_bridge_set_tier_policy(p);
-        ImGui::SetItemTooltip("%s", tip);
-      };
-      tier_item("Automatic — fastest, drops in for the debugger (recommended)",
-                BridgeTierPolicy::Auto,
-                "Runs Performance, switching to Balanced for as long as any\n"
-                "breakpoint or watchpoint is set — the debugger steps at\n"
-                "cycle level. Switches back when the last one clears.");
-      tier_item("Performance — instruction-stepped (fast)",
-                BridgeTierPolicy::Fast,
-                "Instruction-granularity catch-up scheduling over the same\n"
-                "chips — the fastest tier; byte-identical at every frame.");
-      tier_item("Balanced — cycle-stepped, event-driven",
-                BridgeTierPolicy::Wake,
-                "Every chip stepped per clock cycle, skipping cycles where a\n"
-                "chip provably sleeps. The debugger's tier.");
-      tier_item("Microscope", BridgeTierPolicy::Soldered,
-                "Every chip stepped on every master cycle of the fixed board\n"
-                "— full pin-level bus truth for scopes and pin watches.");
-      tier_item("Microscope, socketed chips", BridgeTierPolicy::Faithful,
-                "The same per-master-cycle stepping, but through pluggable\n"
-                "chip sockets — slowest; accepts any board composition.");
+      const bool pinned = !koncpc_run_tier_selectable();
+      for (const RunTierItem& it : koncpc_run_tier_items()) {
+        if (ImGui::MenuItem(it.label, nullptr,
+                            koncpc_current_run_tier() == it.policy, !pinned)) {
+          koncpc_set_run_tier(it.policy);
+        }
+        ImGui::SetItemTooltip("%s", it.tip);
+      }
       ImGui::Separator();
       if (ImGui::MenuItem("Speed Test  (~5 s)")) {
-        subcycle_bridge_bench_request();
-        g_speedtest_open = true;
+        koncpc_run_speed_test();
       }
       ImGui::SetItemTooltip(
           "Measures each tier's top speed on the LIVE machine state.\n"
@@ -1778,86 +1812,29 @@ void imgui_render_menubar() {
     ImGui::EndMenu();
   }
 
-  // ── Media ── (loaders/savers single-sourced via koncpc_request_file_dialog)
+  // ── Media ── (menu_bridge.h)
   if (ImGui::BeginMenu("Media", local)) {
-    if (ImGui::MenuItem("Load Disk A...",
-                        host_chord_label(HostChord::OpenDisk).c_str())) {
-      koncpc_request_file_dialog(static_cast<int>(FileDialogAction::LoadDiskA));
-    }
-    if (ImGui::MenuItem("Load Disk B...")) {
-      koncpc_request_file_dialog(static_cast<int>(FileDialogAction::LoadDiskB));
-    }
-    if (ImGui::MenuItem("New Disk...")) {
-      imgui_state.show_new_disk = true;
-    }
-    // Save-As: the format picker's options track the drive's live backing,
-    // read from the FDC medium — the only thing that knows whether a disc is
-    // sector- or flux-backed.
-    const FluxSaveCaps caps_a = flux_save_caps(0);
-    const FluxSaveCaps caps_b = flux_save_caps(1);
-    const bool a_dsk = caps_a.can_dsk;
-    const bool b_dsk = caps_b.can_dsk;
-    if (ImGui::BeginMenu("Save Disk A", a_dsk || caps_a.can_scp)) {
-      if (ImGui::MenuItem("As .dsk...", nullptr, false, a_dsk)) {
-        koncpc_request_file_dialog(
-            static_cast<int>(FileDialogAction::SaveDiskA));
+    const auto& media = koncpc_media_menu_items();
+    for (size_t i = 0; i < media.size();) {
+      const char* const submenu = media[i].submenu;
+      if (media[i].separator_before) ImGui::Separator();
+      if (submenu == nullptr) {
+        render_media_item(media[i++]);
+        continue;
       }
-      if (ImGui::MenuItem("As .scp (flux)...", nullptr, false,
-                          caps_a.can_scp)) {
-        koncpc_request_file_dialog(
-            static_cast<int>(FileDialogAction::SaveDiskA_SCP));
+      size_t end = i;
+      bool any = false;
+      for (; end < media.size() && media[end].submenu != nullptr &&
+             strcmp(media[end].submenu, submenu) == 0;
+           ++end) {
+        any = any || koncpc_media_item_enabled(media[end]);
       }
-      if (ImGui::MenuItem("As .hfe (flux)...", nullptr, false,
-                          caps_a.can_hfe)) {
-        koncpc_request_file_dialog(
-            static_cast<int>(FileDialogAction::SaveDiskA_HFE));
+      if (ImGui::BeginMenu(submenu, any)) {
+        for (size_t k = i; k < end; ++k) render_media_item(media[k]);
+        ImGui::EndMenu();
       }
-      ImGui::EndMenu();
+      i = end;
     }
-    if (ImGui::MenuItem("Save Disk B...", nullptr, false, b_dsk)) {
-      koncpc_request_file_dialog(static_cast<int>(FileDialogAction::SaveDiskB));
-    }
-    // Ejecting was only reachable by clicking the status-bar LED — an
-    // affordance you had to already know about. Both routes raise the same
-    // confirmation, drawn by the status bar.
-    if (ImGui::MenuItem("Eject Disk A", nullptr, false, caps_a.present)) {
-      imgui_state.eject_confirm_drive = 0;
-    }
-    if (ImGui::MenuItem("Eject Disk B", nullptr, false, caps_b.present)) {
-      imgui_state.eject_confirm_drive = 1;
-    }
-    ImGui::Separator();
-    if (ImGui::MenuItem("Load Tape...")) {
-      koncpc_request_file_dialog(static_cast<int>(FileDialogAction::LoadTape));
-    }
-    bool const tape_in = media_state(MediaSlot::Tape).present;
-    RenderMenuItem(KONCPC_TAPEPLAY, tape_in);
-    // Was ejecting immediately here while the status-bar route asked first.
-    if (ImGui::MenuItem("Eject Tape", nullptr, false, tape_in)) {
-      imgui_state.eject_confirm_tape = true;
-    }
-    ImGui::Separator();
-    if (ImGui::MenuItem("Load Cartridge...")) {
-      koncpc_request_file_dialog(
-          static_cast<int>(FileDialogAction::LoadCartridge));
-    }
-    ImGui::Separator();
-    if (ImGui::MenuItem("Load Snapshot...")) {
-      koncpc_request_file_dialog(
-          static_cast<int>(FileDialogAction::LoadSnapshot));
-    }
-    if (ImGui::MenuItem("Save Snapshot...",
-                        host_chord_label(HostChord::SaveSnapshot).c_str())) {
-      koncpc_request_file_dialog(
-          static_cast<int>(FileDialogAction::SaveSnapshot));
-    }
-    // beads-5aa: group the default-slot quick snapshot actions so their labels
-    // (which read like speed adjectives in isolation) are clearly about the
-    // default slot. Canonical labels live in menu_actions.cpp (not edited).
-    RenderMenuItem(KONCPC_SNAPSHOT);
-    RenderMenuItem(KONCPC_LD_SNAP);
-    ImGui::Separator();
-    RenderMenuItem(KONCPC_NEXTDISKA);
 
     // ── Open Recent submenu ──
     bool const has_any_mru = !CPC.mru_disks.empty() || !CPC.mru_tapes.empty() ||
@@ -2734,9 +2711,10 @@ void render_connect_status() {
     ImGui::TextUnformatted(remote::link_name(st.link));
   }
   ImGui::AlignTextToFramePadding();
-  ImGui::TextDisabled("%s", st.why.empty() ? "Input, media and DevTools "
-                                             "reach a core in later releases"
-                                           : st.why.c_str());
+  ImGui::TextDisabled("%s", st.why.empty()
+                                ? "Media, Settings and reset: use the "
+                                  "core's own window or its IPC"
+                                : st.why.c_str());
 }
 
 // Over the picture while the core is not connected: the window stays, says
@@ -2744,15 +2722,8 @@ void render_connect_status() {
 void render_connect_overlay() {
   remote::Status const st = koncpc_connect_status();
   if (st.link == remote::Link::kConnected) return;
-  char line[160];
-  if (st.link == remote::Link::kConnecting && st.failures == 0) {
-    std::snprintf(line, sizeof(line), "Connecting to the core on port %d...",
-                  st.port);
-  } else {
-    std::snprintf(line, sizeof(line),
-                  "Disconnected from the core on port %d: retrying (%d)",
-                  st.port, st.failures);
-  }
+  std::string const text = remote::link_down_text(st);
+  const char* const line = text.c_str();
   ImGuiViewport const* vp = ImGui::GetMainViewport();
   ImDrawList* dl = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
   ImVec2 const a = ImGui::CalcTextSize(line);
@@ -2878,16 +2849,8 @@ void imgui_render_statusbar() {
         imgui_marquee_text(tape_name.c_str(), ui_dpi_px(120.0f));
         ImGui::PopStyleColor();
         if (!tape_loaded && ImGui::IsItemClicked()) {
-          static const SDL_DialogFileFilter tape_filters[] = {
-              {"Tape Images", "cdt;voc;zip"}};
-          SDL_ShowOpenFileDialog(
-              file_dialog_callback,
-              // NOLINTNEXTLINE(performance-no-int-to-ptr): intentional
-              // integer/pointer reinterpret for hardware/opaque handles
-              reinterpret_cast<void*>(
-                  static_cast<intptr_t>(FileDialogAction::LoadTape_LED)),
-              mainSDLWindow, tape_filters, 1,
-              dialog_folder(CPC.current_tape_path).c_str(), false);
+          koncpc_request_file_dialog(
+              static_cast<int>(FileDialogAction::LoadTape));
         }
       }
 
@@ -2913,9 +2876,8 @@ void imgui_render_statusbar() {
           if (prev >= 0 && prev < tape_blocks) {
             CPC.tape_play_button = 0;
             g_host_tape.current_block = prev;
-            // engine=1: the sub-cycle deck is a separate device — request the
-            // same block seek by ordinal (applied on the Z80 thread at the
-            // frame boundary; the deck walks its own cdt to that block).
+            // The machine's deck follows between two frames: it is asked for
+            // the block by number.
             subcycle_bridge_request_tape_seek(static_cast<uint32_t>(prev));
           }
         }
@@ -2974,8 +2936,6 @@ void imgui_render_statusbar() {
           if (next < tape_blocks) {
             CPC.tape_play_button = 0;
             g_host_tape.current_block = next;
-            // engine=1: mirror the seek onto the sub-cycle deck by ordinal (see
-            // Prev).
             subcycle_bridge_request_tape_seek(static_cast<uint32_t>(next));
           }
         }
@@ -3195,24 +3155,9 @@ void imgui_render_statusbar() {
             // Ask to confirm eject
             imgui_state.eject_confirm_drive = drv;
           } else {
-            // Load disk. Per-drive filters: drive A takes the flux
-            // containers, drive B must not (flux is drive-A-only — see
-            // drive_extensions() in slotshandler.cpp).
-            static const SDL_DialogFileFilter drive_a_filters[] = {
-                {"Disk Images", "dsk;ipf;raw;scp;hfe;a2r;zip"}};
-            static const SDL_DialogFileFilter drive_b_filters[] = {
-                {"Disk Images", "dsk;ipf;raw;zip"}};
-            const SDL_DialogFileFilter* disk_filters =
-                drv == 0 ? drive_a_filters : drive_b_filters;
-            auto act = drv == 0 ? FileDialogAction::LoadDiskA_LED
-                                : FileDialogAction::LoadDiskB_LED;
-            SDL_ShowOpenFileDialog(
-                file_dialog_callback,
-                // NOLINTNEXTLINE(performance-no-int-to-ptr): intentional
-                // integer/pointer reinterpret for hardware/opaque handles
-                reinterpret_cast<void*>(static_cast<intptr_t>(act)),
-                mainSDLWindow, disk_filters, 1,
-                dialog_folder(CPC.current_dsk_path).c_str(), false);
+            koncpc_request_file_dialog(
+                static_cast<int>(drv == 0 ? FileDialogAction::LoadDiskA
+                                          : FileDialogAction::LoadDiskB));
           }
         }
 
@@ -3274,11 +3219,18 @@ void imgui_render_statusbar() {
                                " or F1 to load";
       const char* hint = text.c_str();
       float const hint_w = ImGui::CalcTextSize(hint).x;
-      ImGui::SameLine(ImGui::GetWindowWidth() - hint_w - 10.0f);
-      ImGui::AlignTextToFramePadding();
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.60f, 1.0f));
-      ImGui::TextUnformatted(hint);
-      ImGui::PopStyleColor();
+      float const hint_x = ImGui::GetWindowWidth() - hint_w - ui_dpi_px(10.0f);
+      ImGui::SameLine();
+      // Left out where it would cover the drives: they say what is empty.
+      if (hint_x >= ImGui::GetCursorPosX()) {
+        ImGui::SameLine(hint_x);
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.60f, 1.0f));
+        ImGui::TextUnformatted(hint);
+        ImGui::PopStyleColor();
+      } else {
+        ImGui::NewLine();
+      }
     }
 
     // ── Eject Disk confirmation popup ──
@@ -3457,6 +3409,16 @@ void invalidate_slot_thumb(int i) {
   }
   g_slot_thumb[i].sig.clear();
 }
+
+// What the save-state grid shows. Read from the disk when the hub opens and
+// after a save, not per frame: the snapshot folder may be on a slow volume.
+struct SlotInfo {
+  bool exists = false;
+  std::string when;  // "Empty" for a free slot
+};
+SlotInfo g_slot_info[9];
+std::string g_slot_info_dir;  // the folder g_slot_info was read from
+bool g_slot_info_stale = true;
 }  // namespace
 
 // Public: free ALL cached slot thumbnail textures.  Called before
@@ -3464,6 +3426,7 @@ void invalidate_slot_thumb(int i) {
 // the live device and the grid reloads fresh textures from the new backend.
 void imgui_invalidate_slot_thumbs() {
   for (int i = 0; i < 9; ++i) invalidate_slot_thumb(i);
+  g_slot_info_stale = true;
 }
 
 namespace {
@@ -3523,6 +3486,7 @@ void save_state_slot(int i) {
     // the cached texture so the grid reloads the fresh image.
     video_capture_cpc_thumbnail(state_slot_thumb(i), 160);
     invalidate_slot_thumb(i);
+    g_slot_info_stale = true;
     set_osd_message("Saved state " + std::to_string(i));
   } else {
     set_osd_message("Save state " + std::to_string(i) + " failed");
@@ -3587,6 +3551,11 @@ void imgui_render_hub_media_row(const HubMediaButtons& media, float width) {
     koncpc_menu_action(KONCPC_DEVTOOLS);
   }
 }
+
+namespace {
+// By CPC.model.
+const char* const kModelNames[] = {"CPC 464", "CPC 664", "CPC 6128", "6128+"};
+}  // namespace
 
 // The F1 pause hub — external linkage: imgui_ui.h exposes it for the
 // headless render tests.
@@ -3731,8 +3700,6 @@ void imgui_render_menu() {
       "%s", basename_or_dash(media_state(MediaSlot::Cartridge).path).c_str());
   ImGui::NextColumn();
 
-  static const char* const kModelNames[] = {"CPC 464", "CPC 664", "CPC 6128",
-                                            "6128+"};
   const char* model_name =
       (CPC.model < IM_ARRAYSIZE(kModelNames)) ? kModelNames[CPC.model] : "?";
   ImGui::Text("Model:");
@@ -3791,8 +3758,8 @@ void imgui_render_menu() {
   // dark "empty" fill) with the label centered on top — built in the loop.
   float const cell_h = cell_w * 3.0f / 4.0f;
 
-  // Return a cached/ refreshed thumbnail texture for slot i, or 0 if none.
-  auto slot_thumb_texture = [](int i) -> uintptr_t {
+  // Brings g_slot_thumb[i] up to date with the slot's thumbnail file.
+  auto load_slot_thumb = [](int i) {
     // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
     // mutated (out-param/compound-assign/loop/reference)
     std::string tp = state_slot_thumb(i);
@@ -3801,14 +3768,14 @@ void imgui_render_menu() {
     std::error_code ec;
     if (!std::filesystem::exists(tp, ec)) {
       invalidate_slot_thumb(i);
-      return 0;
+      return;
     }
     auto wt = std::filesystem::last_write_time(tp, ec);
     std::string const sig = ec ? std::string()
                                : std::to_string(static_cast<long long>(
                                      wt.time_since_epoch().count()));
     if (g_slot_thumb[i].tex && g_slot_thumb[i].sig == sig) {
-      return g_slot_thumb[i].tex;  // cache hit
+      return;  // still this picture
     }
     // Miss or stale: free old texture, reload from disk.
     invalidate_slot_thumb(i);
@@ -3819,17 +3786,27 @@ void imgui_render_menu() {
       if (tex) {
         g_slot_thumb[i].tex = tex;
         g_slot_thumb[i].sig = sig;
-        return tex;
       }
     }
-    return 0;
   };
+
+  std::string const slots_dir = state_slots_dir();
+  if (just_opened || g_slot_info_stale || slots_dir != g_slot_info_dir) {
+    for (int i = 1; i <= 8; ++i) {
+      std::string const when = state_slot_time(i);
+      bool const exists = state_slot_exists(i);
+      g_slot_info[i] = {exists, exists ? when : "Empty"};
+      if (exists) load_slot_thumb(i);
+    }
+    g_slot_info_dir = slots_dir;
+    g_slot_info_stale = false;
+  }
 
   bool ask_overwrite = false;
   for (int i = 1; i <= 8; ++i) {
-    bool const exists = state_slot_exists(i);
-    std::string const when = exists ? state_slot_time(i) : std::string("Empty");
-    uintptr_t const thumb = exists ? slot_thumb_texture(i) : 0;
+    bool const exists = g_slot_info[i].exists;
+    const std::string& when = g_slot_info[i].when;
+    uintptr_t const thumb = exists ? g_slot_thumb[i].tex : 0;
 
     bool const disabled = (state_mode == 0 && !exists);
     if (disabled) ImGui::BeginDisabled();
@@ -3902,7 +3879,7 @@ void imgui_render_menu() {
   if (ImGui::BeginPopupModal("Overwrite state?", nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize)) {
     ImGui::Text("Slot %d holds a state from %s.", overwrite_slot,
-                state_slot_time(overwrite_slot).c_str());
+                g_slot_info[overwrite_slot].when.c_str());
     ImGui::TextUnformatted("Saving here replaces it.");
     ImGui::Spacing();
     if (ImGui::Button("Cancel", ImVec2(ui_dpi_px(90), 0)) ||
@@ -4008,17 +3985,9 @@ void imgui_render_about() {
 // No hardcoded video plugin list — combo is built dynamically from
 // video_plugin_list.
 namespace {
-const char* scale_items[] = {"Fit window", "1x", "1.5x", "2x", "3x"};
-}  // namespace
-namespace {
-const char* cpc_models[] = {"CPC 464", "CPC 664", "CPC 6128", "6128+"};
-}  // namespace
-namespace {
 const char* ram_sizes[] = {"64 KB",  "128 KB", "192 KB", "256 KB",
                            "320 KB", "512 KB", "576 KB", "4160 KB (Yarek 4MB)"};
-}  // namespace
-namespace {
-int ram_size_values[] = {64, 128, 192, 256, 320, 512, 576, 4160};
+static_assert(IM_ARRAYSIZE(ram_sizes) == RAM_SIZE_COUNT, "one label per size");
 }  // namespace
 
 namespace {
@@ -4136,9 +4105,9 @@ void imgui_render_options() {
   ImGuiViewport const* mvp = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(mvp->GetCenter(), ImGuiCond_Appearing,
                           ImVec2(0.5f, 0.5f));
-  ImGui::SetNextWindowSize(
-      ImVec2(ui_dpi_px(480), std::min(ui_dpi_px(500), mvp->WorkSize.y)),
-      ImGuiCond_Appearing);
+  ImGui::SetNextWindowSize(ImVec2(std::min(ui_dpi_px(480), mvp->WorkSize.x),
+                                  std::min(ui_dpi_px(500), mvp->WorkSize.y)),
+                           ImGuiCond_Appearing);
   ImGui::SetNextWindowViewport(mvp->ID);
 
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
@@ -4177,8 +4146,8 @@ void imgui_render_options() {
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
       int model = static_cast<int>(CPC.model);
-      if (ImGui::Combo("CPC Model", &model, cpc_models,
-                       IM_ARRAYSIZE(cpc_models))) {
+      if (ImGui::Combo("CPC Model", &model, kModelNames,
+                       IM_ARRAYSIZE(kModelNames))) {
         CPC.model = model;
       }
 
@@ -4187,7 +4156,7 @@ void imgui_render_options() {
       int ram_idx = find_ram_index(CPC.ram_size);
       if (ImGui::Combo("RAM Size", &ram_idx, ram_sizes,
                        IM_ARRAYSIZE(ram_sizes))) {
-        CPC.ram_size = ram_size_values[ram_idx];
+        CPC.ram_size = RAM_SIZES[ram_idx];
       }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -4422,17 +4391,7 @@ void imgui_render_options() {
         const char* prev_group = nullptr;
         for (size_t i = 0; i < video_plugin_list.size(); i++) {
           if (video_plugin_list[i].hidden) continue;
-          // Determine group from plugin name
-          const char* name = video_plugin_list[i].name;
-          const char* group;
-          if (strncmp(name, "CRT", 3) == 0)
-            group = "GPU — CRT Shaders";
-          else if (strcmp(name, "Direct") == 0 ||
-                   strcmp(name, "Direct (SDL)") == 0 ||
-                   strcmp(name, "OpenGL scaling") == 0)
-            group = "GPU — Direct";
-          else
-            group = "CPU — Software Scalers";
+          const char* group = koncpc_renderer_group(static_cast<int>(i));
           if (!prev_group || strcmp(prev_group, group) != 0) {
             if (prev_group) ImGui::Spacing();
             ImGui::SeparatorText(group);
@@ -4458,18 +4417,34 @@ void imgui_render_options() {
         ImGui::TextDisabled("CRT shaders show in the Classic layout only.");
       }
 
-      // Scale combo: 0 = Fit window, 1-4 = 1x-4x
+      // The index into koncpc_scale_labels().
       // scr_scale 0 means "fit window" (no fixed multiplier).
       int scale_idx = static_cast<int>(CPC.scr_scale);
-      if (scale_idx < 0 || scale_idx > 4) scale_idx = 0;
-      if (ImGui::Combo("Scale", &scale_idx, scale_items,
-                       IM_ARRAYSIZE(scale_items))) {
+      const auto& scale_labels = koncpc_scale_labels();
+      int const scale_count = static_cast<int>(scale_labels.size());
+      if (scale_idx < 0 || scale_idx >= scale_count) scale_idx = 0;
+      if (ImGui::Combo("Scale", &scale_idx, scale_labels.data(), scale_count)) {
         apply_scr_scale(scale_idx);
       }
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
-            "Fit window: CPC image fills available space.\n1x-4x: fixed pixel "
-            "size (cropped if window is smaller).");
+            "Fit window: CPC image fills available space.\n1x, 1.5x, 2x, 3x: "
+            "fixed pixel size (cropped if window is smaller).");
+      }
+
+      int const text_now = text_size_index(CPC.ui_text_size);
+      if (ImGui::BeginCombo("Text size", text_size_label(text_now).c_str())) {
+        for (int i = 0; i < IM_ARRAYSIZE(kTextSizes); ++i) {
+          if (ImGui::Selectable(text_size_label(i).c_str(), i == text_now)) {
+            CPC.ui_text_size = kTextSizes[i];
+          }
+        }
+        ImGui::EndCombo();
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "Size of the text, buttons and menus of this window and DevTools.\n"
+            "The CPC picture and the system menu bar keep theirs.");
       }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -5045,23 +5020,35 @@ void imgui_render_options() {
         ImGui::SetTooltip(
             "Serial Interface — AMSIf-compatible serial port emulation\n\n"
             "Emulates Z80 DART (Z8470) and Intel 8253 at ports $FADx/$FBDx.\n"
-            "Supports backends: file, host serial, null modem, TCP, plotter.\n"
+            "Supports backends: file, host serial, TCP, plotter.\n"
             "Plotter: use GSX driver DDHP7470.PRL on CPC to output SVG.");
       }
 
       ImGui::Separator();
 
       // Backend type selection
-      const char* const backend_types[] = {"Null",        "File",
-                                           "Host Serial", "Null Modem",
-                                           "TCP Socket",  "HP-GL Plotter"};
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
-      int current_backend = static_cast<int>(cfg.backend_type);
+      static constexpr struct {
+        SerialBackendType type;
+        const char* label;
+      } kBackends[] = {
+          {SerialBackendType::Null, "Null"},
+          {SerialBackendType::File, "File"},
+          {SerialBackendType::HostSerial, "Host Serial"},
+          {SerialBackendType::TcpSocket, "TCP Socket"},
+          {SerialBackendType::Plotter, "HP-GL Plotter"},
+      };
+      const char* backend_label = kBackends[0].label;
+      for (const auto& b : kBackends) {
+        if (b.type == cfg.backend_type) backend_label = b.label;
+      }
       ImGui::SetNextItemWidth(ui_dpi_px(150.0f));
-      if (ImGui::Combo("Backend", &current_backend, backend_types,
-                       IM_ARRAYSIZE(backend_types))) {
-        cfg.backend_type = static_cast<SerialBackendType>(current_backend);
+      if (ImGui::BeginCombo("Backend", backend_label)) {
+        for (const auto& b : kBackends) {
+          if (ImGui::Selectable(b.label, b.type == cfg.backend_type)) {
+            cfg.backend_type = b.type;
+          }
+        }
+        ImGui::EndCombo();
       }
 
       // Backend-specific options
@@ -5145,11 +5132,6 @@ void imgui_render_options() {
           }
           break;
         }
-
-        case SerialBackendType::NullModem:
-          ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f),
-                             "Loopback mode - connect two emulated instances");
-          break;
 
         case SerialBackendType::Null:
         default:
@@ -5368,6 +5350,7 @@ void imgui_render_options() {
     else
       audio_pause();
     close_options();
+    koncpc_mru_save_deferred();
   };
   // Bottom buttons, in Mac order: Cancel | Apply | Save, the default commit
   // on the right (beads-3v8). options_button_row() owns order, labels and
@@ -5414,42 +5397,6 @@ void imgui_render_options() {
 // DevTools
 // ─────────────────────────────────────────────────
 
-// parse_hex, safe_read_word/dword moved to imgui_ui_testable.h
-
-// Format memory line into stack buffer - zero heap allocations
-// Buffer size: 512 bytes handles up to 64 bytes/line with all formats
-
-// Shared poke input UI with proper validation
-// Returns true if poke was executed
-namespace {
-bool ui_poke_input(char* addr_buf, size_t addr_size, char* val_buf,
-                   // NOLINTNEXTLINE(misc-unused-parameters): parameter retained
-                   // for API/callback signature stability
-                   size_t val_size, const char* id_suffix) {
-  ImGui::PushID(id_suffix);
-
-  ImGui::SetNextItemWidth(ui_dpi_px(50));
-  ImGui::InputText("Addr", addr_buf, addr_size,
-                   ImGuiInputTextFlags_CharsHexadecimal);
-  ImGui::SameLine();
-  ImGui::SetNextItemWidth(ui_dpi_px(40));
-  ImGui::InputText("Val", val_buf, val_size,
-                   ImGuiInputTextFlags_CharsHexadecimal);
-  ImGui::SameLine();
-
-  bool poked = false;
-  if (ImGui::Button("Poke")) {
-    unsigned long addr, val;
-    if (parse_hex(addr_buf, &addr, 0xFFFF) && parse_hex(val_buf, &val, 0xFF)) {
-      pbRAM[addr] = static_cast<byte>(val);
-      poked = true;
-    }
-  }
-  ImGui::PopID();
-  return poked;
-}
-}  // namespace
-
 namespace {
 bool devtools_first_open = true;
 }  // namespace
@@ -5487,7 +5434,12 @@ bool devbar_readout(const char* text, const char* widest) {
 namespace {
 // A DevTools window's entry in the bar's menus: greyed out against a target
 // that cannot draw it (a --connect core, beads-3sp.6), with why.
-void devtools_window_item(const char* label, const char* key) {
+void devtools_window_item(const char* key) {
+  const auto& items = koncpc_window_menu_items();
+  auto const it = std::find_if(
+      items.begin(), items.end(),
+      [&](const WindowMenuItem& w) { return strcmp(w.key, key) == 0; });
+  const char* const label = it != items.end() ? it->label : key;
   bool const available = g_devtools_ui.window_available(key);
   ImGui::MenuItem(label, nullptr, g_devtools_ui.window_ptr(key), available);
   if (!available && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -5506,6 +5458,10 @@ void imgui_render_devtools() {
       g_devtools_ui.toggle_window("stack");
     }
     devtools_first_open = false;
+    if (const char* hint = devtools_confined_hint(SDL_GetCurrentVideoDriver());
+        hint != nullptr) {
+      imgui_toast_info(hint);
+    }
   }
 
   ImGuiViewport const* vp = ImGui::GetMainViewport();
@@ -5536,38 +5492,38 @@ void imgui_render_devtools() {
     // ── Window dropdown buttons ──
     if (ImGui::Button("CPU")) ImGui::OpenPopup("##dt_cpu");
     if (ImGui::BeginPopup("##dt_cpu")) {
-      devtools_window_item("Registers", "registers");
-      devtools_window_item("Disassembly", "disassembly");
-      devtools_window_item("Stack", "stack");
-      devtools_window_item("Breakpoints/WP/IO", "breakpoints");
+      devtools_window_item("registers");
+      devtools_window_item("disassembly");
+      devtools_window_item("stack");
+      devtools_window_item("breakpoints");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Memory")) ImGui::OpenPopup("##dt_mem");
     if (ImGui::BeginPopup("##dt_mem")) {
-      devtools_window_item("Memory Hex", "memory_hex");
-      devtools_window_item("Data Areas", "data_areas");
-      devtools_window_item("Symbols", "symbols");
+      devtools_window_item("memory_hex");
+      devtools_window_item("data_areas");
+      devtools_window_item("symbols");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Hardware")) ImGui::OpenPopup("##dt_hw");
     if (ImGui::BeginPopup("##dt_hw")) {
-      devtools_window_item("Video State", "video_state");
-      devtools_window_item("Audio State", "audio_state");
-      devtools_window_item("Drive Sound Lab", "drive_sound_lab");
-      devtools_window_item("ASIC Registers", "asic");
-      devtools_window_item("Silicon Disc", "silicon_disc");
+      devtools_window_item("video_state");
+      devtools_window_item("audio_state");
+      devtools_window_item("drive_sound_lab");
+      devtools_window_item("asic");
+      devtools_window_item("silicon_disc");
       ImGui::EndPopup();
     }
 
     ImGui::SameLine();
     if (ImGui::Button("Media")) ImGui::OpenPopup("##dt_media");
     if (ImGui::BeginPopup("##dt_media")) {
-      devtools_window_item("Disc Tools", "disc_tools");
-      devtools_window_item("Graphics Finder", "gfx_finder");
+      devtools_window_item("disc_tools");
+      devtools_window_item("gfx_finder");
       ImGui::EndPopup();
     }
 
@@ -5603,9 +5559,9 @@ void imgui_render_devtools() {
     ImGui::SameLine();
     if (ImGui::Button("Export")) ImGui::OpenPopup("##dt_export");
     if (ImGui::BeginPopup("##dt_export")) {
-      devtools_window_item("Disasm Export", "disasm_export");
-      devtools_window_item("Session Recording", "session_recording");
-      devtools_window_item("Recording Controls", "recording_controls");
+      devtools_window_item("disasm_export");
+      devtools_window_item("session_recording");
+      devtools_window_item("recording_controls");
       ImGui::EndPopup();
     }
 
@@ -5783,165 +5739,6 @@ void imgui_render_devtools() {
   ImGui::End();
   ImGui::PopStyleColor();
   ImGui::PopStyleVar(4);
-}
-}  // namespace
-
-// ─────────────────────────────────────────────────
-// Memory Tool
-// ─────────────────────────────────────────────────
-
-namespace {
-void imgui_render_memory_tool() {
-  ImGui::SetNextWindowSize(ImVec2(ui_dpi_px(400), ui_dpi_px(340)),
-                           ImGuiCond_FirstUseEver);
-
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  bool open = true;
-  if (!ImGui::Begin("Memory Tool", &open, ImGuiWindowFlags_NoCollapse)) {
-    if (!open) imgui_state.show_memory_tool = false;
-    ImGui::End();
-    return;
-  }
-
-  // Poke
-  ui_poke_input(imgui_state.mem_poke_addr, sizeof(imgui_state.mem_poke_addr),
-                imgui_state.mem_poke_val, sizeof(imgui_state.mem_poke_val),
-                "mt");
-
-  // Display address
-  ImGui::SetNextItemWidth(ui_dpi_px(50));
-  ImGui::InputText("Display##mt", imgui_state.mem_display_addr,
-                   sizeof(imgui_state.mem_display_addr),
-                   ImGuiInputTextFlags_CharsHexadecimal);
-  ImGui::SameLine();
-  if (ImGui::Button("Go##mt")) {
-    unsigned long addr;
-    if (parse_hex(imgui_state.mem_display_addr, &addr, 0xFFFF))
-      imgui_state.mem_display_value = static_cast<int>(addr);
-    else
-      imgui_state.mem_display_value = -1;
-    imgui_state.mem_filter_value = -1;
-  }
-
-  // Bytes per line
-  const char* const bpl_items[] = {"1", "4", "8", "16", "32", "64"};
-  int const bpl_values[] = {1, 4, 8, 16, 32, 64};
-  int bpl_idx = 3;
-  for (int i = 0; i < 6; i++) {
-    if (bpl_values[i] == imgui_state.mem_bytes_per_line) bpl_idx = i;
-  }
-  ImGui::SetNextItemWidth(ui_dpi_px(60));
-  if (ImGui::Combo("Bytes/Line##mt", &bpl_idx, bpl_items, 6)) {
-    imgui_state.mem_bytes_per_line = bpl_values[bpl_idx];
-  }
-
-  // Filter
-  ImGui::SetNextItemWidth(ui_dpi_px(40));
-  ImGui::InputText("Filter Byte##mt", imgui_state.mem_filter_val,
-                   sizeof(imgui_state.mem_filter_val),
-                   ImGuiInputTextFlags_CharsHexadecimal);
-  ImGui::SameLine();
-  if (ImGui::Button("Filter##mt")) {
-    unsigned long val;
-    if (parse_hex(imgui_state.mem_filter_val, &val, 0xFF)) {
-      imgui_state.mem_filter_value = static_cast<int>(val);
-      imgui_state.mem_display_value = -1;
-    } else {
-      imgui_state.mem_filter_value = -1;
-    }
-  }
-  ImGui::SameLine();
-  if (ImGui::Button("Dump to stdout##mt")) {
-    int const bpl = imgui_state.mem_bytes_per_line;
-    for (unsigned int i = 0; i < 65536u / bpl; i++) {
-      std::cout << std::uppercase << std::setfill('0') << std::setw(4)
-                << std::hex << i * bpl << " : ";
-      for (int j = 0; j < bpl; j++) {
-        std::cout << std::setw(2)
-                  << static_cast<unsigned int>(pbRAM[(i * bpl) + j]) << " ";
-      }
-      std::cout << "\n";
-    }
-    std::cout << std::flush;
-  }
-
-  // Active mode indicator
-  if (imgui_state.mem_filter_value >= 0) {
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.8f, 0.2f, 1.0f));
-    ImGui::Text("[FILTER: %02X]", imgui_state.mem_filter_value & 0xFF);
-    ImGui::PopStyleColor();
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Clear##mtclear")) {
-      imgui_state.mem_filter_value = -1;
-    }
-  } else if (imgui_state.mem_display_value >= 0) {
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 1.0f, 0.5f, 1.0f));
-    ImGui::Text("[DISPLAY: %04X]", imgui_state.mem_display_value & 0xFFFF);
-    ImGui::PopStyleColor();
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Clear##mtclear")) {
-      imgui_state.mem_display_value = -1;
-    }
-  }
-
-  // Hex dump
-  if (ImGui::BeginChild("##mtmem", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
-    int const bpl = imgui_state.mem_bytes_per_line;
-    int const total_lines = 65536 / bpl;
-    bool const filtering = imgui_state.mem_filter_value >= 0 &&
-                           imgui_state.mem_filter_value <= 255;
-    bool const displaying = imgui_state.mem_display_value >= 0 &&
-                            imgui_state.mem_display_value <= 0xFFFF;
-
-    if (filtering || displaying) {
-      // Can't use clipper with filtering — iterate all
-      for (int i = 0; i < total_lines; i++) {
-        unsigned int const base = i * bpl;
-        bool show = false;
-        if (!filtering && !displaying) {
-          show = true;
-        }
-        if (displaying) {
-          if (base <=
-                  static_cast<unsigned int>(imgui_state.mem_display_value) &&
-              static_cast<unsigned int>(imgui_state.mem_display_value) <
-                  base + bpl)
-            show = true;
-        }
-        if (filtering) {
-          for (int j = 0; j < bpl; j++) {
-            if (pbRAM[(base + j) & 0xFFFF] == imgui_state.mem_filter_value) {
-              show = true;
-              break;
-            }
-          }
-        }
-        if (!show) continue;
-
-        char line[512];
-        format_memory_line(line, sizeof(line), base, bpl, 0, pbRAM);
-        ImGui::TextUnformatted(line);
-      }
-    } else {
-      // Fast path with clipper
-      ImGuiListClipper clipper;
-      clipper.Begin(total_lines);
-      while (clipper.Step()) {
-        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++) {
-          unsigned int const base = i * bpl;
-          char line[512];
-          format_memory_line(line, sizeof(line), base, bpl, 0, pbRAM);
-          ImGui::TextUnformatted(line);
-        }
-      }
-    }
-  }
-  ImGui::EndChild();
-
-  if (!open) imgui_state.show_memory_tool = false;
-
-  ImGui::End();
 }
 }  // namespace
 
@@ -6397,8 +6194,6 @@ struct SerialTerminalState {
   bool show_hex = true;
   bool show_ascii = true;
   bool wrap_lines = true;
-  uint8_t filter_byte = 0;
-  bool use_filter = false;
   char input_buf[256] = "";
 };
 }  // namespace
@@ -6706,33 +6501,9 @@ void imgui_render_plotter_preview() {
     ox = canvas_pos.x;
     oy = canvas_pos.y + ((canvas_size.y - (HPGL_MAX_Y * scale)) * 0.5f);
   }
-  // FBO-relative offsets (same values minus canvas_pos origin).
-  const float fbo_ox = ox - canvas_pos.x;
-  const float fbo_oy = oy - canvas_pos.y;
-
   ImDrawList* dl = ImGui::GetWindowDrawList();
 
-  // Try to render segments into a cached FBO texture (only redraws when
-  // segment count or canvas size changes — avoids per-frame iteration).
-  const int canvas_w = static_cast<int>(canvas_size.x);
-  const int canvas_h = static_cast<int>(canvas_size.y);
-  uintptr_t const fbo_tex = video_offscreen_texture(
-      "plotter", canvas_w, canvas_h, segments.size(),
-      [&segments, fbo_ox, fbo_oy, scale](ImDrawList* fdl, int /*w*/,
-                                         int /*h*/) {
-        draw_plotter_page(fdl, segments, fbo_ox, fbo_oy, scale);
-      });
-
-  if (fbo_tex) {
-    // Display the cached texture (Y-flipped UV: FBO is stored bottom-up in GL).
-    dl->AddImage(
-        static_cast<ImTextureID>(fbo_tex), canvas_pos,
-        ImVec2(canvas_pos.x + canvas_size.x, canvas_pos.y + canvas_size.y),
-        ImVec2(0, 1), ImVec2(1, 0));
-  } else {
-    // SDL_Renderer fallback: draw per-frame (no FBO support).
-    draw_plotter_page(dl, segments, ox, oy, scale);
-  }
+  draw_plotter_page(dl, segments, ox, oy, scale);
 
   // Current pen position indicator
   if (pv.pen > 0) {

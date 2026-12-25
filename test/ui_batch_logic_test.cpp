@@ -170,6 +170,19 @@ TEST(OptionsButtonRow, TooltipsSaySaveWritesTheFileAndApplyDoesNot) {
   EXPECT_NE(std::string::npos, save.find("config file"));
 }
 
+TEST(TextSize, APercentageBetweenTwoSizesShowsTheNearest) {
+  EXPECT_EQ("100%", text_size_label(text_size_index(100)));
+  EXPECT_EQ("125%", text_size_label(text_size_index(130)));
+  EXPECT_EQ("200%", text_size_label(text_size_index(200)));
+}
+
+TEST(DevToolsConfinedHint, OnlyWaylandKeepsTheWindowsInside) {
+  EXPECT_NE(nullptr, devtools_confined_hint("wayland"));
+  EXPECT_EQ(nullptr, devtools_confined_hint("x11"));
+  EXPECT_EQ(nullptr, devtools_confined_hint("cocoa"));
+  EXPECT_EQ(nullptr, devtools_confined_hint(nullptr));
+}
+
 TEST(OptionsRevertPlan, CancelResizesTheWindowBackWhenScaleWasPreviewed) {
   OptionsRevertPlan const plan =
       options_revert_plan(3, 1, 1, 1, "keymap_us.map", "keymap_us.map");

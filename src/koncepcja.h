@@ -310,6 +310,7 @@ class t_CPC {
                                // (2*scr_bps if doubling Y)
   unsigned int scr_green_mode;
   unsigned int scr_green_blue_percent;
+  unsigned int ui_text_size = 100;  // percent, kTextSizes (imgui_ui_testable.h)
 
   enum class WorkspaceLayoutMode : std::uint8_t { Classic = 0, Docked = 1 };
   enum class ScreenScale : std::uint8_t { Fit = 0, X1 = 1, X2 = 2, X3 = 3 };

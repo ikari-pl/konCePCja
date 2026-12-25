@@ -767,6 +767,7 @@ run_tier=0        # 0=auto (Fast; drops to Wake while any breakpoint/watchpoint/
 
 [video]
 scr_scale=2       # Window size: 0=fit, 1=1x, 2=1.5x, 3=2x, 4=3x
+text_size=100     # Text and controls in per cent, on top of the display scale: 100-200
 scr_style=1       # Rendering style (0-21, see --list-plugins)
 scr_window=1      # 1 = windowed, 0 = fullscreen (IPC `config fullscreen` has opposite polarity).
 vsync=1           # 1=VSYNC (default, required on VRR displays). 0=MAILBOX/IMMEDIATE on the main

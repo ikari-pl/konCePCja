@@ -8,7 +8,6 @@ void koncpc_setup_macos_menu();
 // the display keeps animating while a native NSMenu is held open.
 void koncpc_render_tracking_tick();
 void koncpc_disable_app_nap();
-void koncpc_enable_app_nap();
 void koncpc_activate_app();
 // Restore the SDL view as firstResponder of mainSDLWindow.  Call after
 // dismissing a native sheet/dialog (NSOpenPanel etc.) — AppKit doesn't
@@ -28,7 +27,6 @@ void koncpc_update_dock_icon_preview(const void* pixels, int surface_w,
                                      int vis_y, int vis_w, int vis_h);
 #else
 inline void koncpc_disable_app_nap() {}
-inline void koncpc_enable_app_nap() {}
 inline void koncpc_activate_app() {}
 inline void koncpc_restore_keyboard_focus() {}
 inline void koncpc_order_viewports_above_main() {}

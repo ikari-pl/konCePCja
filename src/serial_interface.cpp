@@ -227,82 +227,6 @@ std::vector<std::string> HostSerialBackend::list_ports() {
 }
 #endif  // _WIN32
 
-// Null Modem Backend Implementation
-NullModemBackend::NullModemBackend() : open_(false), peer_(nullptr) {}
-
-NullModemBackend::~NullModemBackend() { close(); }
-
-bool NullModemBackend::open() {
-  open_ = true;
-  return true;
-}
-
-void NullModemBackend::close() {
-  if (peer_) {
-    if (peer_->peer_ == this) {
-      {
-        std::scoped_lock const lock(peer_->rx_mutex_);
-        while (!peer_->rx_buffer_.empty()) peer_->rx_buffer_.pop();
-      }
-      peer_->peer_ = nullptr;
-    }
-    peer_ = nullptr;
-  }
-  {
-    std::scoped_lock const lock(rx_mutex_);
-    while (!rx_buffer_.empty()) rx_buffer_.pop();
-  }
-  open_ = false;
-}
-
-bool NullModemBackend::send(uint8_t byte) {
-  if (!peer_ || !open_) return false;
-  std::scoped_lock const lock(peer_->rx_mutex_);
-  peer_->rx_buffer_.push(byte);
-  return true;
-}
-
-bool NullModemBackend::has_data() const {
-  std::scoped_lock const lock(rx_mutex_);
-  return !rx_buffer_.empty();
-}
-
-uint8_t NullModemBackend::recv() {
-  std::scoped_lock const lock(rx_mutex_);
-  if (rx_buffer_.empty()) return 0;
-  uint8_t const byte = rx_buffer_.front();
-  rx_buffer_.pop();
-  return byte;
-}
-
-std::string NullModemBackend::status() const {
-  if (peer_) {
-    return "Connected to peer";
-  }
-  return "Waiting for peer connection";
-}
-
-// A cable has two ends: whatever either side was on before is let go of.
-void NullModemBackend::connect_peer(NullModemBackend* peer) {
-  if (peer == peer_) return;
-  disconnect_peer();
-  if (peer == nullptr || peer == this) return;
-  peer->disconnect_peer();
-  peer_ = peer;
-  peer->peer_ = this;
-}
-
-void NullModemBackend::disconnect_peer() {
-  {
-    std::scoped_lock const lock(rx_mutex_);
-    while (!rx_buffer_.empty()) rx_buffer_.pop();
-  }
-  if (peer_ && peer_->peer_ == this) {
-    peer_->peer_ = nullptr;
-  }
-  peer_ = nullptr;
-}
-
 // TCP Socket Backend Implementation
 #ifdef _WIN32
 namespace {
@@ -742,6 +666,7 @@ void SerialInterface::apply_config() {
   std::shared_ptr<SerialBackend> next;
   switch (cfg.backend_type) {
     case SerialBackendType::Null:
+    default:  // a number from a config file that names no backend
       next = std::make_shared<NullBackend>();
       break;
 
@@ -751,10 +676,6 @@ void SerialInterface::apply_config() {
 
     case SerialBackendType::HostSerial:
       next = std::make_shared<HostSerialBackend>(cfg.device_path);
-      break;
-
-    case SerialBackendType::NullModem:
-      next = std::make_shared<NullModemBackend>();
       break;
 
     case SerialBackendType::TcpSocket:

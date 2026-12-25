@@ -8,6 +8,8 @@
 #include "argparse.h"
 #include "drive_sounds.h"
 #include "file_size_limit.h"
+#include "imgui_state.h"
+#include "ipc_mru.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
@@ -1278,6 +1280,53 @@ TEST_F(ConfigLookupTest, TheIntentSaveNeverChangesTheLiveConfiguration) {
   CPC = saved_cpc;
 }
 
+// Settings edits CPC in place. A disc loaded while it is open must not write
+// those edits: Cancel takes them back.
+TEST_F(ConfigLookupTest, ADiscLoadedBesideOpenSettingsDoesNotSaveTheEdits) {
+  auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  write_file(cfg, "[system]\nmodel=2\n");
+  ASSERT_EQ(cfg, std::filesystem::path(getConfigurationFilename(true)));
+
+  t_CPC const saved_cpc = CPC;
+  bool const saved_loaded = g_config_loaded;
+  bool const saved_options = imgui_state.show_options;
+  SerialConfig const saved_intent = g_cfg_intent_serial;
+  loadConfiguration(CPC, cfg.string());
+  g_config_loaded = true;
+  koncpc_capture_config_intent();
+
+  auto const model_on_disk = [&] {
+    config::Config on_disk;
+    on_disk.parseFile(cfg.string());
+    return on_disk.getIntValue("system", "model", -1);
+  };
+  imgui_state.show_options = true;
+  CPC.model = 0;
+  koncpc_mru_push(CPC.mru_disks, "/games/game.dsk");
+  EXPECT_EQ(2, model_on_disk());
+  EXPECT_EQ("/games/game.dsk", CPC.mru_disks.front());
+
+  // Cancel puts the settings back, closes the window and writes the list.
+  CPC.model = 2;
+  imgui_state.show_options = false;
+  koncpc_mru_save_deferred();
+  config::Config on_disk;
+  on_disk.parseFile(cfg.string());
+  EXPECT_EQ(2, on_disk.getIntValue("system", "model", -1));
+  EXPECT_EQ("/games/game.dsk",
+            on_disk.getStringValue("file", "mru_disk_00", ""));
+
+  // Nothing left over: a second call leaves the file alone.
+  write_file(cfg, "[system]\nmodel=1\n");
+  koncpc_mru_save_deferred();
+  EXPECT_EQ(1, model_on_disk());
+
+  g_cfg_intent_serial = saved_intent;
+  imgui_state.show_options = saved_options;
+  g_config_loaded = saved_loaded;
+  CPC = saved_cpc;
+}
+
 // A session started with `-c FILE` for a file that does not exist yet.
 class ConfigNamedNewFileTest : public ConfigLookupTest {
  protected:
@@ -1373,6 +1422,21 @@ TEST_F(ConfigurationTest, ValuesOutOfRangeReadAsTheirDefaults) {
   EXPECT_EQ(42u, CPC.boot_time);
   EXPECT_GT(CPC.joystick_menu_button, 255u) << "0 is no button";
   EXPECT_EQ(0u, CPC.scr_scale);
+}
+
+TEST_F(ConfigurationTest, theTextSizeIsReadBackAndKeptInRange) {
+  t_CPC cpc;
+  loadConfiguration(cpc, getTmpFilename(0));
+  EXPECT_EQ(100u, cpc.ui_text_size);
+  cpc.ui_text_size = 150;
+  ASSERT_TRUE(saveConfiguration(cpc, getTmpFilename(0)));
+  t_CPC again;
+  loadConfiguration(again, getTmpFilename(0));
+  EXPECT_EQ(150u, again.ui_text_size);
+  cpc.ui_text_size = 900;
+  ASSERT_TRUE(saveConfiguration(cpc, getTmpFilename(0)));
+  loadConfiguration(again, getTmpFilename(0));
+  EXPECT_EQ(200u, again.ui_text_size);
 }
 
 // The baseline advances to what was actually persisted — only after a save

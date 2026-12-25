@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "command_palette.h"
+#include "devtools_windows.h"
 #include "headless_imgui.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -17,6 +18,7 @@
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "menu_actions.h"
+#include "menu_bridge.h"
 #include "slotshandler.h"
 
 extern t_CPC CPC;
@@ -284,6 +286,57 @@ TEST_F(PaletteActions, EveryMenuActionIsListedAndNoScriptingOne) {
     bool const scripting =
         a.action == KONCPC_DELAY || a.action == KONCPC_WAITBREAK;
     EXPECT_EQ(!scripting, listed) << a.title;
+  }
+}
+
+// The menus and the palette are built from the same tables, so nothing can be
+// in one and missing from the other.
+TEST(UiCommands, ThePaletteOffersWhatTheMenusHold) {
+  CommandPalette palette;
+  imgui_register_action_commands(palette);
+  imgui_register_ui_commands(palette);
+  auto const listed = [&](const std::string& name) {
+    auto const& cmds = palette.commands();
+    return std::count_if(cmds.begin(), cmds.end(),
+                         [&](const auto& c) { return c.name == name; });
+  };
+  for (const WindowMenuItem& w : koncpc_window_menu_items()) {
+    EXPECT_EQ(1, listed(w.label)) << w.label;
+  }
+  for (const SettingsTabItem& t : koncpc_settings_tab_items()) {
+    EXPECT_EQ(1, listed(std::string("Settings: ") + t.label)) << t.label;
+  }
+  EXPECT_EQ(1, listed("Load Tape..."));
+  EXPECT_EQ(1, listed("Load Cartridge..."));
+  EXPECT_EQ(1, listed("Eject Disk A"));
+  EXPECT_EQ(1, listed("Save Disk A As .dsk..."));
+  EXPECT_EQ(1, listed("About konCePCja"));
+  for (const auto& c : palette.commands()) {
+    EXPECT_EQ(1, listed(c.name)) << c.name << " is listed twice";
+    EXPECT_NE("Pause", c.shortcut) << c.name << ": no key does that";
+  }
+}
+
+TEST(UiCommands, TheWindowMenuHasEveryDevToolsWindow) {
+  auto const& items = koncpc_window_menu_items();
+  for (const DevToolsWindowInfo& w : kDevToolsWindows) {
+    EXPECT_EQ(1, std::count_if(items.begin(), items.end(),
+                               [&](const WindowMenuItem& it) {
+                                 return std::string(it.key) == w.key;
+                               }))
+        << w.key;
+  }
+}
+
+TEST(UiCommands, EveryMediaRowIsACommandOrRunsItself) {
+  for (const MediaMenuItem& it : koncpc_media_menu_items()) {
+    if (it.command != 0) {
+      EXPECT_NE(nullptr,
+                koncpc_find_action(static_cast<KONCPC_KEYS>(it.command)));
+    } else {
+      EXPECT_NE(nullptr, it.label);
+      EXPECT_NE(nullptr, it.run);
+    }
   }
 }
 

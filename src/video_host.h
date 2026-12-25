@@ -6,15 +6,12 @@
 
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "SDL3/SDL.h"
 #include "video_plugin.h"
-
-struct ImDrawList;
 
 // Runs compute_scale() on `t` for a w x h CPC surface against the current
 // mainSDLWindow and chrome heights — the image placement is otherwise
@@ -64,11 +61,6 @@ int video_get_bottombar_height();
 uintptr_t video_get_cpc_texture();
 void video_get_cpc_size(int& w, int& h);
 
-// Meant to draw an ImDrawList into a cached off-screen texture; no backend
-// does, so it returns 0 without calling draw_fn.
-uintptr_t video_offscreen_texture(
-    const char* key, int canvas_w, int canvas_h, size_t dirty_marker,
-    const std::function<void(ImDrawList*, int, int)>& draw_fn);
 
 // ── Save-state slot thumbnails ──────────────────────────────────────────────
 // Backend-aware (SDL_GPU or SDL_Renderer) RGBA texture helpers + a raw

@@ -1241,6 +1241,70 @@ class DebuggerKeys : public ::testing::Test {
 };
 }  // namespace
 
+// The windows the first F12 opens, at 100 % and at 200 %.
+TEST(DevToolsPlacement, TheFirstWindowsStandSideBySide) {
+  TestRam const ram;
+  for (float const scale : {1.0f, 2.0f}) {
+    HeadlessImGui gui;
+    ImGui::GetIO().DisplaySize = ImVec2(1600.0f * scale, 1000.0f * scale);
+    ImGui::GetStyle().FontScaleDpi = scale;
+    DevToolsUI dt;
+    for (const char* key : {"registers", "disassembly", "stack"}) {
+      *dt.window_ptr(key) = true;
+    }
+    gui.settled_frames([&] { dt.render(); });
+    ImGuiWindow const* const regs = ImGui::FindWindowByName("Registers");
+    ImGuiWindow const* const code = ImGui::FindWindowByName("Disassembly");
+    ImGuiWindow const* const stack = ImGui::FindWindowByName("Stack");
+    ASSERT_TRUE(regs != nullptr && code != nullptr && stack != nullptr);
+    EXPECT_FALSE(regs->Rect().Overlaps(code->Rect())) << scale;
+    EXPECT_FALSE(code->Rect().Overlaps(stack->Rect())) << scale;
+    EXPECT_FLOAT_EQ(340.0f * scale, regs->Size.x);
+  }
+}
+
+// Without windows of their own they start inside the main window, however small
+// it is. Wayland lacks the platform's half; the scaled and the SDL_Renderer
+// styles leave the feature off, though the platform could do it.
+TEST(DevToolsPlacement, AWindowThatCannotLeaveTheMainOneStartsInsideIt) {
+  TestRam const ram;
+  for (bool const platform_could : {false, true}) {
+    HeadlessImGui gui;
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(768.0f, 480.0f);
+    if (platform_could) {
+      io.BackendFlags |= ImGuiBackendFlags_PlatformHasViewports;
+    } else {
+      io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+      io.BackendFlags |= ImGuiBackendFlags_RendererHasViewports;
+    }
+    DevToolsUI dt;
+    for (const char* key : {"stack", "symbols"}) {
+      *dt.window_ptr(key) = true;
+    }
+    gui.settled_frames([&] { dt.render(); });
+    for (const char* name : {"Stack", "###SymbolTable"}) {
+      ImGuiWindow const* const w = ImGui::FindWindowByName(name);
+      ASSERT_NE(nullptr, w) << name;
+      EXPECT_LE(w->Pos.x + w->Size.x, 768.0f) << name << platform_could;
+      EXPECT_LE(w->Pos.y + w->Size.y, 480.0f) << name << platform_could;
+    }
+  }
+}
+
+TEST(TextSize, ScalesTheInterfaceOnTopOfTheDisplayScale) {
+  HeadlessImGui const gui;
+  ImGuiUiHost host;
+  unsigned const saved = CPC.ui_text_size;
+  CPC.ui_text_size = 150;
+  host.set_display_scale(2.0f);
+  EXPECT_FLOAT_EQ(3.0f, ImGui::GetStyle().FontScaleDpi);
+  CPC.ui_text_size = 100;
+  host.set_display_scale(2.0f);
+  EXPECT_FLOAT_EQ(2.0f, ImGui::GetStyle().FontScaleDpi);
+  CPC.ui_text_size = saved;
+}
+
 TEST_F(DebuggerKeys, AreKeptFromTheEmulatorWhileDevToolsHasTheKeyboard) {
   focus("Registers");
   EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F5)));

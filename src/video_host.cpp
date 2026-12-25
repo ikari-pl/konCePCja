@@ -15,7 +15,6 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <functional>
 #include <iostream>
 #include <memory>
 
@@ -372,15 +371,6 @@ bool video_load_rgba_thumbnail(const std::string& path,
   w = hdr.w;
   h = hdr.h;
   return true;
-}
-
-// No backend draws into an off-screen texture: always 0, and the caller draws
-// its list directly.
-uintptr_t video_offscreen_texture(
-    const char* /*key*/, int /*canvas_w*/, int /*canvas_h*/,
-    size_t /*dirty_marker*/,
-    const std::function<void(ImDrawList*, int, int)>& /*draw_fn*/) {
-  return 0;
 }
 
 // Called from direct_flip_a() and swscale_blit_a() to capture the current frame

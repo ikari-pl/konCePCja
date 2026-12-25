@@ -137,35 +137,6 @@ class HostSerialBackend : public SerialBackend {
 };
 #endif
 
-// Null modem backend (loopback between two instances)
-class NullModemBackend : public SerialBackend {
- public:
-  NullModemBackend();
-  ~NullModemBackend() override;
-
-  bool open() override;
-  void close() override;
-  bool is_open() const override { return open_; }
-
-  bool send(uint8_t byte) override;
-  bool has_data() const override;
-  uint8_t recv() override;
-
-  bool connected() const override { return open_; }
-  std::string name() const override { return "NullModem"; }
-  std::string status() const override;
-
-  // Joins the two; either end going away leaves the other unconnected.
-  void connect_peer(NullModemBackend* peer);
-  void disconnect_peer();
-
- private:
-  bool open_ = false;
-  NullModemBackend* peer_ = nullptr;
-  std::queue<uint8_t> rx_buffer_;
-  mutable std::mutex rx_mutex_;
-};
-
 // TCP socket backend (client mode)
 class TcpSocketBackend : public SerialBackend {
  public:

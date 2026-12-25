@@ -1,6 +1,7 @@
 #include "devtools_ui.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -266,17 +267,15 @@ bool DevToolsUI::window_drawn(const std::string& name) const {
 }
 
 const char* const* DevToolsUI::all_window_keys(int* count) {
-  static const char* const keys[] = {"registers",         "disassembly",
-                                     "memory_hex",        "stack",
-                                     "breakpoints",       "symbols",
-                                     "session_recording", "gfx_finder",
-                                     "silicon_disc",      "asic",
-                                     "disc_tools",        "data_areas",
-                                     "disasm_export",     "video_state",
-                                     "audio_state",       "recording_controls",
-                                     "assembler",         "drive_sound_lab"};
-  *count = 18;
-  return keys;
+  static const auto keys = [] {
+    std::array<const char*, kDevToolsWindowCount> k{};
+    for (int i = 0; i < kDevToolsWindowCount; ++i) {
+      k[i] = kDevToolsWindows[i].key;
+    }
+    return k;
+  }();
+  *count = kDevToolsWindowCount;
+  return keys.data();
 }
 
 void DevToolsUI::navigate_disassembly(word addr) {
@@ -315,9 +314,8 @@ void DevToolsUI::navigate_memory(word addr) {
 // Default window layout (beads-a34 / beads-pv7)
 // -----------------------------------------------
 
-// The "core debugging window set": auto-opened on first F12 and docked by the
-// Debug workspace preset.  Defined once here so the two paths can't drift
-// (beads-igq).
+// The windows the Debug workspace preset docks. The first F12 opens three of
+// them (imgui_render_devtools()).
 const char* const* DevToolsUI::core_debug_window_keys() {
   static const char* const keys[] = {"registers",   "disassembly", "stack",
                                      "breakpoints", "memory_hex",  nullptr};
@@ -337,13 +335,26 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
   // bar, not the topbar and the DevTools bar under it.
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const int kCols = 4;
-  const float kStepX = 60.0f;
-  const float kStepY = 36.0f;
   int const col = stagger % kCols;
   int const row = stagger / kCols;
-  ImVec2 const pos(vp->WorkPos.x + 20.0f + (col * 230.0f) + (row * kStepX),
-                   std::max(vp->WorkPos.y, imgui_bars_bottom()) + 20.0f +
-                       (row * kStepY) + (col * kStepY));
+  float x = 20.0f + (col * 230.0f) + (row * 60.0f);
+  float y = 20.0f + (row * 36.0f) + (col * 36.0f);
+  // Registers, Disassembly and Stack, which the first F12 opens, stand side by
+  // side.
+  if (stagger == 0 || stagger == 1 || stagger == 3) y = 20.0f;
+  if (stagger == 1) x = 370.0f;
+  if (stagger == 3) x = 820.0f;
+  w = ui_dpi_px(w);
+  h = ui_dpi_px(h);
+  float const top = std::max(vp->WorkPos.y, imgui_bars_bottom());
+  ImVec2 pos(vp->WorkPos.x + ui_dpi_px(x), top + ui_dpi_px(y));
+  // A window that cannot leave the main one starts where it can be reached.
+  // NewFrame() clears this flag when either back end lacks viewports.
+  if ((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) == 0) {
+    pos.x = std::max(vp->WorkPos.x,
+                     std::min(pos.x, vp->WorkPos.x + vp->WorkSize.x - w));
+    pos.y = std::max(top, std::min(pos.y, vp->WorkPos.y + vp->WorkSize.y - h));
+  }
 
   // Latch the reset per-window: clear this window's slot as it lays out, so a
   // window that was closed when the reset was requested still resets when it

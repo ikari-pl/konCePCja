@@ -1402,6 +1402,20 @@ remote::Options scripted_options(int port) {
 // The session acts on the pacing (decision D-B): frames faster than a paced
 // core's make it SUBSCRIBE every second frame; paced frames again bring it
 // back to every frame; a new connection starts at every frame.
+TEST(RemoteSessionText, APortNothingEverAnsweredIsNotADisconnect) {
+  remote::Status st;
+  st.port = 6545;
+  EXPECT_EQ("Connecting to the core on port 6545...",
+            remote::link_down_text(st));
+  st.link = remote::Link::kDisconnected;
+  st.failures = 3;
+  EXPECT_EQ(0u, remote::link_down_text(st).find(
+                    "No core answers on port 6545: retrying (3)"));
+  st.ever_connected = true;
+  EXPECT_EQ("Disconnected from the core on port 6545: retrying (3)",
+            remote::link_down_text(st));
+}
+
 TEST(RemoteSessionPacing, TheSubscriptionFollowsThePacing) {
   ScriptedCore core;
   ASSERT_NE(core.port(), 0);

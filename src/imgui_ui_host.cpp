@@ -1,21 +1,11 @@
 // ImGuiUiHost — concrete IUiHost wired to Dear ImGui and SDL3.
 //
-// Each method delegates to the existing free function or backend call
-// that the rest of the codebase used directly before P1.5.1.  Two
-// things to be careful of:
+// ImGui::GetIO() needs an active ImGui context, which gpu_attach() or
+// renderer_attach() creates. Before that, every method here that touches ImGui
+// returns a safe default, as NullUiHost does.
 //
-//   1. ImGui::GetIO() requires an active ImGui context (created in
-//      imgui_init_ui() during video plugin init).  Before that point
-//      ImGui::GetCurrentContext() is null and any GetIO call segfaults.
-//      Every method here guards with GetCurrentContext() and returns a
-//      safe default if the context isn't up yet — matches NullUiHost
-//      semantics so pre-init code paths don't crash.
-//
-//   2. This file is part of the MODERN_UI build only.  In the future
-//      headless build (P1.5.2) it won't be compiled, and the NullUiHost
-//      stays installed as the default.
-//
-// Phase: P1.5.1 sub-PR 2 (beads-1az).
+// Not compiled in the UI-free build (KONCPC_MODERN_UI=0), where NullUiHost is
+// the only host.
 
 #include "imgui_ui_host.h"
 
@@ -36,6 +26,8 @@
 #include "koncepcja.h"  // koncpc_config_sidecar_file
 #include "menu_bridge.h"
 #include "video_gpu.h"
+
+extern t_CPC CPC;
 
 namespace {
 
@@ -181,6 +173,9 @@ void ImGuiUiHost::toast(UiToastLevel level, const std::string& message) {
 void ImGuiUiHost::set_display_scale(float scale) {
   if (!ImGui::GetCurrentContext()) return;
   if (!(scale > 0.0F)) return;  // also rejects NaN
+  display_scale_ = scale;
+  text_size_ = CPC.ui_text_size;
+  scale *= static_cast<float>(text_size_) / 100.0F;
 
   // Fonts: ImGui 1.92 rasterises on demand at the size actually needed, so
   // FontScaleDpi alone resizes the text.
@@ -205,6 +200,11 @@ void ImGuiUiHost::set_display_scale(float scale) {
 
   style.ScaleAllSizes(scale);
   style.FontScaleDpi = scale;
+}
+
+// Between frames: the style may not change inside one.
+void ImGuiUiHost::follow_text_size() {
+  if (CPC.ui_text_size != text_size_) set_display_scale(display_scale_);
 }
 
 int ImGuiUiHost::topbar_height() const {
@@ -323,6 +323,7 @@ void ImGuiUiHost::gpu_prepare_frame(SDL_GPUCommandBuffer* cmd) {
   ImGui_ImplSDLGPU3_NewFrame();
   ImGui_ImplSDL3_NewFrame();
   gamepad_moves_menus_only();
+  follow_text_size();
   ImGui::NewFrame();
   imgui_render_ui();
   ImGui::Render();
@@ -372,6 +373,7 @@ bool ImGuiUiHost::renderer_prepare_frame(SDL_Texture* background,
   ImGui_ImplSDLRenderer3_NewFrame();
   ImGui_ImplSDL3_NewFrame();
   gamepad_moves_menus_only();
+  follow_text_size();
   ImGui::NewFrame();
   if (background != nullptr) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -409,7 +411,7 @@ void ImGuiUiHost::renderer_detach() {
 // calls this explicitly; see the comment on the declaration in
 // imgui_ui_host.h for why this cannot be a file-scope static ctor.
 //
-// The headless build (P1.5.2) doesn't compile this TU, so the null host
+// The UI-free build does not compile this file, so the null host
 // stays installed there — the call site is guarded by KONCPC_MODERN_UI.
 namespace {
 ImGuiUiHost g_imgui_host_instance;

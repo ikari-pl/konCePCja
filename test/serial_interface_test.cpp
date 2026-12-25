@@ -455,135 +455,6 @@ TEST_F(HostSerialBackendTest, DoubleOpenIsOK) {
 #endif  // !_WIN32
 
 // ─────────────────────────────────────────────────
-// Null Modem Backend Tests
-// ─────────────────────────────────────────────────
-
-class NullModemBackendTest : public testing::Test {
- protected:
-  void SetUp() override {
-    backend_a = std::make_unique<NullModemBackend>();
-    backend_b = std::make_unique<NullModemBackend>();
-  }
-
-  std::unique_ptr<NullModemBackend> backend_a;
-  std::unique_ptr<NullModemBackend> backend_b;
-};
-
-TEST_F(NullModemBackendTest, DefaultConstruction) {
-  NullModemBackend nm;
-  EXPECT_FALSE(nm.is_open());
-  EXPECT_EQ(nm.name(), "NullModem");
-}
-
-TEST_F(NullModemBackendTest, OpenSucceeds) {
-  EXPECT_TRUE(backend_a->open());
-  EXPECT_TRUE(backend_a->is_open());
-}
-
-TEST_F(NullModemBackendTest, SendReceiveBetweenPeers) {
-  backend_a->open();
-  backend_b->open();
-
-  backend_a->connect_peer(backend_b.get());
-  backend_b->connect_peer(backend_a.get());
-
-  backend_a->send(0x42);
-
-  EXPECT_TRUE(backend_b->has_data());
-  EXPECT_EQ(backend_b->recv(), 0x42);
-}
-
-TEST_F(NullModemBackendTest, BidirectionalCommunication) {
-  backend_a->open();
-  backend_b->open();
-
-  backend_a->connect_peer(backend_b.get());
-  backend_b->connect_peer(backend_a.get());
-
-  backend_a->send(0xAA);
-  backend_b->send(0xBB);
-
-  EXPECT_EQ(backend_a->recv(), 0xBB);
-  EXPECT_EQ(backend_b->recv(), 0xAA);
-}
-
-TEST_F(NullModemBackendTest, MultipleBytes) {
-  backend_a->open();
-  backend_b->open();
-
-  backend_a->connect_peer(backend_b.get());
-  backend_b->connect_peer(backend_a.get());
-
-  backend_a->send(0x01);
-  backend_a->send(0x02);
-  backend_a->send(0x03);
-
-  EXPECT_EQ(backend_b->recv(), 0x01);
-  EXPECT_EQ(backend_b->recv(), 0x02);
-  EXPECT_EQ(backend_b->recv(), 0x03);
-}
-
-TEST_F(NullModemBackendTest, DisconnectPeer) {
-  backend_a->open();
-  backend_b->open();
-
-  backend_a->connect_peer(backend_b.get());
-  backend_b->connect_peer(backend_a.get());
-
-  // Send some data
-  backend_a->send(0x42);
-  EXPECT_TRUE(backend_b->has_data());
-
-  // Receive the data
-  uint8_t received = backend_b->recv();
-  EXPECT_EQ(received, 0x42);
-
-  // After receiving, buffer should be empty
-  EXPECT_FALSE(backend_b->has_data());
-
-  // Disconnect should clear any remaining state
-  backend_b->disconnect_peer();
-
-  // After disconnect, send should go nowhere
-  backend_a->send(0x99);
-  EXPECT_FALSE(backend_b->has_data());
-}
-
-TEST_F(NullModemBackendTest, CloseClearsBuffers) {
-  backend_a->open();
-  backend_b->open();
-
-  backend_a->connect_peer(backend_b.get());
-  backend_b->connect_peer(backend_a.get());
-
-  // First receive any data
-  backend_a->send(0x42);
-  ASSERT_TRUE(backend_b->has_data());
-  EXPECT_EQ(backend_b->recv(), 0x42);
-
-  // Now close backend_a
-  backend_a->close();
-
-  // backend_b should not receive any new data
-  EXPECT_FALSE(backend_b->has_data());
-}
-
-TEST_F(NullModemBackendTest, HasDataReturnsFalseWhenEmpty) {
-  backend_a->open();
-  EXPECT_FALSE(backend_a->has_data());
-}
-
-TEST_F(NullModemBackendTest, StatusShowsConnectionState) {
-  backend_a->open();
-  EXPECT_TRUE(backend_a->status().find("Waiting") != std::string::npos);
-
-  // Both ways, as a cable: b goes first and tells its peer.
-  backend_a->connect_peer(backend_b.get());
-  backend_b->connect_peer(backend_a.get());
-  EXPECT_TRUE(backend_a->status().find("Connected") != std::string::npos);
-}
-
-// ─────────────────────────────────────────────────
 // TCP Socket Backend Tests
 // ─────────────────────────────────────────────────
 
@@ -597,24 +468,6 @@ class TcpSocketBackendTest : public testing::Test {
   TcpSocketBackend client{"127.0.0.1", 9999};
   TcpSocketBackend server{"127.0.0.1", 9999};
 };
-
-// One call joins both, and the end that is left knows when the other is gone.
-TEST_F(NullModemBackendTest, APeerThatGoesAwayIsForgotten) {
-  backend_a->open();
-  backend_b->open();
-  backend_a->connect_peer(backend_b.get());
-  EXPECT_TRUE(backend_b->send(0x42));
-  EXPECT_EQ(backend_a->recv(), 0x42);
-  backend_b.reset();
-  EXPECT_FALSE(backend_a->send(0x42));
-  EXPECT_NE(backend_a->status().find("Waiting"), std::string::npos);
-
-  NullModemBackend c;
-  backend_b = std::make_unique<NullModemBackend>();
-  backend_a->connect_peer(backend_b.get());
-  backend_a->connect_peer(&c);  // re-plugged: b is on nothing now
-  EXPECT_NE(backend_b->status().find("Waiting"), std::string::npos);
-}
 
 TEST_F(TcpSocketBackendTest, DefaultConstruction) {
   TcpSocketBackend tcp("localhost", 8080);
@@ -728,6 +581,20 @@ TEST_F(SerialInterfaceConfigTest, ApplyMakesItTrue) {
   iface.set_config(cfg);
   iface.apply_config();
   EXPECT_TRUE(iface.config_applied());
+}
+
+// A config file or an IPC client can hold any number.
+TEST_F(SerialInterfaceConfigTest, ANumberThatNamesNoBackendDropsAllData) {
+  SerialConfig cfg;
+  cfg.enabled = true;
+  cfg.backend_type = static_cast<SerialBackendType>(3);
+  iface.set_config(cfg);
+  iface.apply_config();
+  ASSERT_NE(nullptr, iface.backend());
+  EXPECT_EQ("Null", iface.backend()->name());
+  cfg.enabled = false;
+  iface.set_config(cfg);
+  iface.apply_config();
 }
 
 TEST_F(SerialInterfaceConfigTest, SettingAnIdenticalConfigStaysApplied) {
