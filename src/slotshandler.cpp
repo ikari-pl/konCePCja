@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -1263,8 +1264,20 @@ int snapshot_load(const std::string& filename,
   return rc;
 }
 
+namespace {
+// Runs `load` with the machine held. A snapshot is another program: frontends
+// are told, as of a reset, so that they read again what they show.
+int load_and_announce(const std::function<int()>& load) {
+  return cpc_with_machine_held([&] {
+    int const rc = load();
+    if (rc == 0) cpc_announce_reset({});
+    return rc;
+  });
+}
+}  // namespace
+
 int snapshot_load_alone(const std::string& filename) {
-  return cpc_with_machine_held([&] { return snapshot_load(filename); });
+  return load_and_announce([&] { return snapshot_load(filename); });
 }
 
 int snapshot_save_alone(const std::string& filename) {
@@ -1276,7 +1289,7 @@ int slot_insert(t_slot& slot, const std::string& path);  // defined below
 }  // namespace
 
 int snapshot_insert(const std::string& path) {
-  return cpc_with_machine_held([&] { return slot_insert(CPC.snapshot, path); });
+  return load_and_announce([&] { return slot_insert(CPC.snapshot, path); });
 }
 
 int tape_insert(FILE* pfile) {

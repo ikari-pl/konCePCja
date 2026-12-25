@@ -1012,8 +1012,9 @@ DevTools):
 `u32 cause_request`.
 
 **`EVT_RESET` (`0x8003`)** — the CPC was reset, or a snapshot was loaded
-into it (`SNAPSHOT_LOAD`): either way what a client shows is another
-program's, and it re-reads. `u64 frame`, `u32 cause_client`,
+into it, by `SNAPSHOT_LOAD`, the text IPC, the GUI or a session replay:
+either way what a client shows is another program's, and it re-reads.
+`u64 frame`, `u32 cause_client`,
 `u32 cause_request`.
 
 **`EVT_FRAME` (`0x8004`)** — a frame completed. `u64 frame`, `u64 fb_seq`.

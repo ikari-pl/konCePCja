@@ -2770,14 +2770,9 @@ std::string handle_command(const std::string& line) {
         return ok_with_context();
       }
       if (ext == ".sna") {
-        CpcPauseLease lease;
-        if (!lease.idle()) return z80_not_idle(lease);
-        const t_slot previous = CPC.snapshot;
-        CPC.snapshot.file = path;
-        CPC.snapshot.zip_index = 0;
-        int const rc = file_load(CPC.snapshot);
-        if (rc != 0) CPC.snapshot = previous;
-        lease.restore_run_state();
+        int const rc = snapshot_insert(path);
+        if (rc == ERR_Z80_NOT_IDLE)
+          return err_with_context(409, "z80-not-idle");
         if (rc != 0) return "ERR 500 load-sna\n";
         ipc_mru_stage(&t_CPC::mru_snaps, path);
         return ok_with_context();
@@ -3359,10 +3354,9 @@ std::string handle_command(const std::string& line) {
         if (parts.size() < 3) return "ERR 400 bad-args\n";
         if (parts.size() > 3) return kSurplusWords;
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
-        CpcPauseLease lease;
-        if (!lease.idle()) return z80_not_idle(lease);
-        int const rc = snapshot_load(parts[2]);
-        lease.restore_run_state();
+        int const rc = snapshot_load_alone(parts[2]);
+        if (rc == ERR_Z80_NOT_IDLE)
+          return err_with_context(409, "z80-not-idle");
         if (rc != 0) return "ERR 500 snapshot-load\n";
         ipc_mru_stage(&t_CPC::mru_snaps, parts[2]);
         return ok_with_context();
