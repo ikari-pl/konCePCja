@@ -24,6 +24,8 @@ also be set for one run with #cmd[-O section.key=value].
   stroke: 0.4pt + rule-grey, inset: 4.5pt,
   [*Key*], [*Meaning*],
   [#cfg-key[scr_scale]], [Window scale factor],
+  [#cfg-key[scr_tube]], [0 = colour monitor, 1 = green monitor. Changes the picture in the window; screenshots of the machine's frame stay in colour],
+  [#cfg-key[scr_intensity]], [Picture brightness in tenths: 10 = normal],
   [#cfg-key[scr_style]], [Rendering style (0--11)],
   [#cfg-key[vsync]], [1 = VSYNC on (default), 0 = off. Keep 1 on a variable-refresh-rate (VRR) display; 0 is only for the remote-desktop present stall],
 )
@@ -53,6 +55,8 @@ also be set for one run with #cmd[-O section.key=value].
   [#cfg-key[m4_http_port]], [M4 Board web-server port (default 8080)],
   [#cfg-key[m4_bind_ip]], [M4 bind address],
   [#cfg-key[symbiface]], [Enable the Symbiface II board],
+  [#cfg-key[ide_master]], [Symbiface II hard disc image, first drive],
+  [#cfg-key[ide_slave]], [Symbiface II hard disc image, second drive],
 )
 
 == [input]

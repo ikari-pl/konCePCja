@@ -214,3 +214,33 @@ TEST(OptionsRevertSettings, KeepsTheLiveUpdateSettings) {
   EXPECT_EQ(int64_t{200}, live.updates.last_check);
   EXPECT_EQ(2, live.updates.launches);
 }
+
+// The rest of the program goes on while Settings is open. What it changed is
+// not an edit to undo.
+TEST(OptionsRevertSettings, UndoesEditsAndLeavesTheRestOfTheMachineAlone) {
+  t_CPC saved;
+  saved.model = 2;
+  saved.scr_tube = 0;
+  saved.crtc_type = -1;
+  saved.joysticks = 1;
+  t_CPC live = saved;
+  live.model = 3;
+  live.scr_tube = 1;
+  live.crtc_type = 2;
+  live.joysticks = 0;
+  live.paused = !saved.paused;
+  live.driveB.file = "new.dsk";
+  live.rom_file[5] = "new.rom";
+  live.mru_snaps = {"new.sna"};
+
+  options_revert_settings(live, saved);
+
+  EXPECT_EQ(2u, live.model);
+  EXPECT_EQ(0u, live.scr_tube);
+  EXPECT_EQ(-1, live.crtc_type);
+  EXPECT_EQ(1, live.joysticks);
+  EXPECT_NE(saved.paused, live.paused);
+  EXPECT_EQ("new.dsk", live.driveB.file);
+  EXPECT_EQ("new.rom", live.rom_file[5]) << "the window restores slots itself";
+  EXPECT_EQ(std::vector<std::string>{"new.sna"}, live.mru_snaps);
+}

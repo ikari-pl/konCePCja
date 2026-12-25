@@ -22,6 +22,7 @@
 // which is unconditionally compiled into `koncepcja_lib` (both MODERN_UI
 // ON and OFF), so the symbol is always resolvable.
 
+#include <bitset>
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -77,6 +78,12 @@ struct ImGuiUIState {
 
   // Options dialog state
   t_CPC old_cpc_settings;
+  // The M4's folder and ROM slot as edited: the board gets them on Apply or
+  // Save, with the restart they need.
+  std::string options_m4_sd_path;
+  int options_m4_rom_slot = 0;
+  // ROM slots changed since Settings opened; the change is live already.
+  std::bitset<MAX_ROM_SLOTS> options_rom_changed;
   int fullscreen_request = -1;  // desired scr_window, applied after ImGui frame
 
   // Memory tool input buffers
@@ -90,7 +97,6 @@ struct ImGuiUIState {
 
   // Eject confirmation
   int eject_confirm_drive = -1;       // -1=none, 0=A, 1=B
-  bool confirm_m4_rebuild = false;    // M4 SD folder picked; rebuild pending
   bool confirm_reset = false;         // Reset asked while a disk was dirty
   bool confirm_clear_recent = false;  // Clear Recent asked, awaiting an answer
   bool eject_confirm_tape = false;
