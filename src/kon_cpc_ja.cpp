@@ -5474,7 +5474,8 @@ void frame_epilogue() {
 
   // YM register recording: capture PSG state once per VBL
   if (g_ym_recorder.is_recording()) {
-    g_ym_recorder.capture_frame(PSG.RegisterAY.Index);
+    g_ym_recorder.capture_frame(PSG.RegisterAY.Index,
+                                subcycle_bridge_take_env_shape_written());
   }
 
   // AVI video: the machine's own frame, which stays still until the next

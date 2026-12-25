@@ -426,6 +426,10 @@ uint16_t Machine::take_key_scanned_rows() {
   return psg_take_scanned_rows(&sdev_);
 }
 
+bool Machine::take_env_shape_written() {
+  return psg_take_env_shape_written(&sdev_) != 0;
+}
+
 void Machine::key(uint8_t code, bool down) {
   // The packed (row << 4 | bit) convention used across the codebase; the
   // machine keeps a shadow matrix so single keys update without read-back.

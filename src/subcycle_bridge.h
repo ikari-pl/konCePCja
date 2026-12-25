@@ -38,6 +38,10 @@ bool subcycle_bridge_active();
 // BufferedUntilRead).
 uint16_t subcycle_bridge_scanned_key_rows();
 
+// Take (read + clear) whether the PSG's envelope shape was written since the
+// last call. Frame runner only; for the YM recorder.
+bool subcycle_bridge_take_env_shape_written();
+
 /* Sub-cycle FDC drive activity LEDs: lit for the unit the last command selected
  * while the motor latch is on (mirrors the legacy FDC.led surface for the
  * status bar). Both false when the bridge is inactive. */
