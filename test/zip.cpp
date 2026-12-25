@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "errors.h"
+#include "startup_manifest.h"
 #include "stored_zip.h"
 #include "utf8.h"
 #include "zip_archive.h"
@@ -162,7 +163,9 @@ TEST(Zip, ExtractsAStoredEntry) {
 // is UTF-8 whatever the archive has.
 TEST(Zip, EntryNamesAreUtf8) {
   namespace fs = std::filesystem;
-  const fs::path path = fs::temp_directory_path() / "koncpc_zip_names.zip";
+  const fs::path path = fs::temp_directory_path() /
+                        ("koncpc_zip_names-" +
+                         std::to_string(startup_manifest_self_pid()) + ".zip");
   const auto name_read = [&path](const std::string& stored) {
     const std::vector<uint8_t> z = stored_zip(stored, "x");
     std::ofstream(path, std::ios::binary)

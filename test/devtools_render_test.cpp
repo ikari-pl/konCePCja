@@ -45,6 +45,7 @@
 #include "koncepcja.h"
 #include "session_recording.h"
 #include "slotshandler.h"
+#include "startup_manifest.h"
 #include "stuck_z80_thread.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
@@ -1399,7 +1400,9 @@ TEST_F(DevToolsRenderTest, AssemblerFormatLeavesQuotedTextAlone) {
 // Record beside a frame that does not end: refused, not a torn snapshot.
 TEST_F(DevToolsRenderTest, SessionRecordNeedsTheMachineHeld) {
   std::filesystem::path const ksr =
-      std::filesystem::temp_directory_path() / "koncepcja_dt_session.ksr";
+      std::filesystem::temp_directory_path() /
+      ("koncepcja_dt_session-" + std::to_string(startup_manifest_self_pid()) +
+       ".ksr");
   std::string const sna = ksr.string() + ".sna";
   std::filesystem::remove(sna);
   TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $

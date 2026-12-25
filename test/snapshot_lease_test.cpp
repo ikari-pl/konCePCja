@@ -18,6 +18,7 @@
 #include "koncepcja.h"
 #include "session_recording.h"
 #include "slotshandler.h"
+#include "startup_manifest.h"
 #include "stuck_z80_thread.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
@@ -35,7 +36,9 @@ class SnapshotLeaseTest : public testing::Test {
  protected:
   void SetUp() override {
     ASSERT_TRUE(rom_.started());
-    dir_ = std::filesystem::temp_directory_path() / "koncepcja-snapshot-lease";
+    dir_ = std::filesystem::temp_directory_path() /
+           ("koncepcja-snapshot-lease-" +
+            std::to_string(startup_manifest_self_pid()));
     std::filesystem::remove_all(dir_);
     std::filesystem::create_directories(dir_);
     saved_snap_path_ = CPC.snap_path;

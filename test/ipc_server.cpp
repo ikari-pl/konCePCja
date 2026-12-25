@@ -47,6 +47,7 @@
 #include "serial_interface.h"
 #include "session_recording.h"
 #include "silicon_disc.h"
+#include "startup_manifest.h"
 #include "stuck_z80_thread.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
@@ -1648,7 +1649,8 @@ TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
 // it after every frame: each of the three commands needs the machine held.
 TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
   std::filesystem::path const dir =
-      std::filesystem::temp_directory_path() / "koncepcja-ipc-session";
+      std::filesystem::temp_directory_path() /
+      ("koncepcja-ipc-session-" + std::to_string(startup_manifest_self_pid()));
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   std::string const ksr = (dir / "run.ksr").string();

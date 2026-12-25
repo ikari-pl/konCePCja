@@ -14,6 +14,7 @@
 #include "configuration.h"
 #include "koncepcja_ipc_server.h"
 #include "m4board.h"
+#include "startup_manifest.h"
 #include "utf8.h"
 
 namespace {
@@ -28,7 +29,9 @@ class Utf8Paths : public ::testing::Test {
   std::filesystem::path dir_;
 
   void SetUp() override {
-    dir_ = std::filesystem::temp_directory_path() / "koncpc_utf8_paths_test";
+    dir_ = std::filesystem::temp_directory_path() /
+           ("koncpc_utf8_paths_test-" +
+            std::to_string(startup_manifest_self_pid()));
     std::filesystem::remove_all(dir_);
     std::filesystem::create_directories(dir_);
   }
