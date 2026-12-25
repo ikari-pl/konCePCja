@@ -139,8 +139,6 @@ namespace {
 // and the border width is mode-independent.
 constexpr int kVisChars = 48;
 constexpr int kVBackPorch = 36;
-// Longer than any frame a CTM holds (312 lines and a margin); not measured.
-constexpr int kFreeRunLines = 352;
 constexpr int kNoActiveRow = -kVBackPorch - 1;  // no displayed line yet
 
 struct video_state {
@@ -716,7 +714,9 @@ void blank_below_beam(video_state* v) {
 }
 
 // The next scanline. With no VSYNC the monitor's vertical oscillator runs free
-// and the picture rolls: a field ends by itself after kFreeRunLines.
+// and the picture rolls: a field ends by itself after kFreeRunLines, longer
+// than any frame a CTM holds (312 lines and a margin); not measured.
+constexpr int kFreeRunLines = 352;
 void next_scanline(video_state* v) {
   if (++v->beam_row >= kFreeRunLines - kVBackPorch) v->beam_row = -kVBackPorch;
 }
