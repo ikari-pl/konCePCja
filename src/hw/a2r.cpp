@@ -13,6 +13,7 @@
  */
 #include "hw/a2r.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace {
@@ -47,29 +48,61 @@ struct Cap {
   uint32_t index_ticks;
 };
 
+// How A2R ticks become SCP ticks. SCP counts in whole multiples of 25 ns; a
+// capture on another tick (Applesauce's default is 62.5 ns) is converted to 25.
+struct TickScale {
+  uint32_t mul = 1;
+  uint32_t div = 1;
+  uint8_t scp_resolution = 0;  // SCP header byte: tick = 25 ns * (n + 1)
+
+  uint64_t operator()(uint64_t ticks) const {
+    return ((ticks * mul) + (div / 2)) / div;
+  }
+};
+
+constexpr uint32_t kScpTickPs = 25000;
+constexpr uint32_t kMaxTickPs = 1000000;  // half a bitcell: too coarse for MFM
+
+bool tick_scale(uint32_t tick_ps, TickScale& scale) {
+  if (tick_ps == 0 || tick_ps > kMaxTickPs) return false;
+  if (tick_ps % kScpTickPs == 0) {
+    scale.scp_resolution = static_cast<uint8_t>((tick_ps / kScpTickPs) - 1);
+  } else {
+    scale.mul = tick_ps;
+    scale.div = kScpTickPs;
+  }
+  return true;
+}
+
 // Append `cap`'s flux to `out` as SCP big-endian words, truncated to one
-// revolution. Writes the emitted tick span (index_time) and word count.
-void emit_rev(const uint8_t* a2r, const Cap& cap, std::vector<uint8_t>& out,
-              uint32_t& index_time, uint32_t& words) {
+// revolution. Writes the emitted tick span (index_time) and word count. Times
+// are converted from the start of the capture, so rounding never adds up.
+void emit_rev(const uint8_t* a2r, const Cap& cap, const TickScale& scale,
+              std::vector<uint8_t>& out, uint32_t& index_time,
+              uint32_t& words) {
   const uint8_t* f = a2r + cap.flux_off;
-  uint32_t acc = 0, cum = 0, nwords = 0;
+  uint64_t at = 0;    // A2R ticks to the end of the bytes read so far
+  uint64_t last = 0;  // the previous transition, in SCP ticks
+  uint64_t prev = 0;  // ... and in A2R ticks
+  uint32_t nwords = 0;
   for (uint32_t i = 0; i < cap.flux_len; i++) {
-    acc += f[i];
+    at += f[i];
     if (f[i] == 0xFF) continue;  // no transition yet: keep accumulating
-    if (cap.index_ticks != 0 && cum >= cap.index_ticks) break;  // one rev done
-    uint32_t iv = acc != 0 ? acc : 1;  // 0-tick would collide with SCP overflow
-    acc = 0;
-    while (iv > 0xFFFF) {  // SCP 0x0000 word carries 65536 ticks
+    if (cap.index_ticks != 0 && prev >= cap.index_ticks) break;  // one rev done
+    prev = at;
+    // 0 ticks would collide with SCP's overflow word.
+    uint64_t iv = std::max<uint64_t>(scale(at), last + 1) - last;
+    last += iv;
+    for (; iv > 0x10000; iv -= 0x10000) {  // SCP 0x0000 carries 65536 ticks
       put_be16(out, 0);
-      iv -= 0x10000;
       nwords++;
     }
-    put_be16(out, static_cast<uint16_t>(iv));
+    put_be16(out, static_cast<uint16_t>(std::min<uint64_t>(iv, 0xFFFF)));
     nwords++;
-    cum += iv;
   }
   words = nwords;
-  index_time = cap.index_ticks != 0 ? cap.index_ticks : cum;
+  index_time = static_cast<uint32_t>(
+      cap.index_ticks != 0 ? scale(cap.index_ticks) : last);
 }
 
 }  // namespace
@@ -100,6 +133,8 @@ int a2r_to_scp(const uint8_t* a2r, size_t len, std::vector<uint8_t>& out) {
   }
   if (rwcp == nullptr) return saw_strm ? A2R_E_UNSUPPORTED : A2R_E_NO_FLUX;
   if (rwcp_size < 16) return A2R_E_TRUNCATED;
+  TickScale scale;
+  if (!tick_scale(rd32(rwcp + 1), scale)) return A2R_E_UNSUPPORTED;
 
   // Collect up to two revolutions per side-0 (even-location) timing capture.
   std::vector<std::vector<Cap>> per_slot(kSlots);
@@ -136,7 +171,7 @@ int a2r_to_scp(const uint8_t* a2r, size_t len, std::vector<uint8_t>& out) {
   out[0x08] = 0x01;                            // flags: index recorded
   out[0x09] = 0;                               // 16-bit cell width
   out[0x0A] = 0;                               // heads: both (side-0 filled)
-  out[0x0B] = 4;                               // resolution: 125 ns/tick
+  out[0x0B] = scale.scp_resolution;            // tick length
 
   for (int s = 0; s <= max_slot; s++) {
     if (per_slot[s].empty()) continue;  // absent cylinder / odd (side-1) slot
@@ -153,7 +188,7 @@ int a2r_to_scp(const uint8_t* a2r, size_t len, std::vector<uint8_t>& out) {
       const Cap& cap = per_slot[s][per_slot[s].size() >= 2 ? r : 0];
       const uint32_t doff = static_cast<uint32_t>(out.size()) - toff;
       uint32_t index_time = 0, words = 0;
-      emit_rev(a2r, cap, out, index_time, words);
+      emit_rev(a2r, cap, scale, out, index_time, words);
       wr32(out, entries_at + (12u * r) + 0, index_time);
       wr32(out, entries_at + (12u * r) + 4, words);
       wr32(out, entries_at + (12u * r) + 8, doff);
