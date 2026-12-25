@@ -11,6 +11,8 @@
 
 #ifndef _WIN32
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "startup_manifest.h"  // startup_manifest_self_pid: the work name
@@ -61,6 +63,39 @@ bool claim(FILE* f) {
 #endif
 }
 
+// A second handle on an open file; nullptr where there is none to be had.
+FILE* another_handle(FILE* f) {
+#ifdef _WIN32
+  static_cast<void>(f);
+  return nullptr;
+#else
+  int const fd = dup(fileno(f));
+  if (fd < 0) return nullptr;
+  FILE* const second = fdopen(fd, "wb");
+  if (second == nullptr) static_cast<void>(close(fd));
+  return second;
+#endif
+}
+
+// False when `path` no longer names the regular file `f` is open on. Both are
+// asked now: on FAT a file's number changes when it gets its first byte.
+bool still_names(const std::string& path, FILE* f) {
+#ifdef _WIN32
+  static_cast<void>(path);
+  static_cast<void>(f);
+  return true;
+#else
+  struct stat open_file{};
+  if (f == nullptr || fstat(fileno(f), &open_file) != 0 ||
+      !S_ISREG(open_file.st_mode)) {
+    return true;  // nothing to compare
+  }
+  struct stat named{};
+  return stat(path.c_str(), &named) == 0 && named.st_dev == open_file.st_dev &&
+         named.st_ino == open_file.st_ino;
+#endif
+}
+
 }  // namespace
 
 FILE* RecordingFile::open(const std::string& path) {
@@ -68,6 +103,7 @@ FILE* RecordingFile::open(const std::string& path) {
   target_.clear();
   created_ = false;
   claimed_.reset();
+  written_.reset();
   std::error_code ec;
   fs::file_status const there = fs::status(path, ec);
   if (fs::is_regular_file(there)) {
@@ -115,18 +151,25 @@ FILE* RecordingFile::open(const std::string& path) {
     fs::permissions(work_, there.permissions(), ec);  // best effort
   }
   static_cast<void>(claim(f));  // written in place, claimed_ has it already
+  written_.reset(another_handle(f));
   return f;
 }
 
 std::string RecordingFile::commit() {
-  auto const until_moved = std::move(claimed_);
+  auto const claimed = std::move(claimed_);  // locked until it is replaced
+  auto const written = std::move(written_);
+  bool const created = std::exchange(created_, false);
   std::error_code ec;
-  if (created_ && !fs::exists(work_, ec)) {
-    created_ = false;
+  if ((created && !fs::exists(work_, ec)) ||
+      !still_names(work_, written.get())) {
     return "the file is gone: " + work_;
   }
-  created_ = false;
   if (target_.empty()) return "";
+  if (fs::exists(fs::symlink_status(target_, ec)) &&
+      !still_names(target_, claimed.get())) {
+    return "another file is at " + target_ + " now; the recording is in " +
+           work_;
+  }
   fs::rename(work_, target_, ec);
   if (!ec) return "";
   return "cannot replace " + target_ + ": " + ec.message() +
@@ -135,6 +178,7 @@ std::string RecordingFile::commit() {
 
 std::string RecordingFile::keep() {
   claimed_.reset();
+  written_.reset();
   created_ = false;
   if (target_.empty()) return "";
   return target_ + " is as it was; what was recorded is in " + work_;
@@ -142,8 +186,9 @@ std::string RecordingFile::keep() {
 
 void RecordingFile::discard() {
   claimed_.reset();
-  if (!created_) return;
-  created_ = false;
+  auto const written = std::move(written_);
+  if (!std::exchange(created_, false)) return;
+  if (!still_names(work_, written.get())) return;
   std::error_code ec;
   fs::remove(work_, ec);
 }

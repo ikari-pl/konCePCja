@@ -198,6 +198,39 @@ TEST_F(RecordingFileTest, ARecordingWhoseFileIsGoneSaysSo) {
   fs::remove(at("a.wav"));
   EXPECT_NE(file.commit().find("gone"), std::string::npos);
 }
+
+TEST_F(RecordingFileTest, AFileMovedAsideLeavesItsNameToTheNextRecording) {
+  put(at("a.wav"), "old");
+  RecordingFile first;
+  write(first.open(at("a.wav")), "first");
+  fs::rename(at("a.wav"), at("a.bak"));
+  RecordingFile second;
+  FILE* f = second.open(at("a.wav"));
+  ASSERT_NE(f, nullptr);
+  EXPECT_NE(first.commit().find(first.work_path()), std::string::npos);
+  write(f, "second");
+  EXPECT_EQ(second.commit(), "");
+  EXPECT_EQ(get(at("a.wav")), "second");
+  EXPECT_EQ(get(at("a.bak")), "old");
+  EXPECT_EQ(get(first.work_path()), "first");
+}
+
+TEST_F(RecordingFileTest, ANewFileWhoseNameWasTakenIsGone) {
+  for (bool const whole : {true, false}) {
+    RecordingFile first;
+    FILE* f = first.open(at("a.wav"));
+    ASSERT_NE(f, nullptr);
+    fs::remove(at("a.wav"));
+    put(at("a.wav"), "other");
+    write(f, "first");
+    if (whole)
+      EXPECT_NE(first.commit().find("gone"), std::string::npos);
+    else
+      first.discard();
+    EXPECT_EQ(get(at("a.wav")), "other");
+    fs::remove(at("a.wav"));
+  }
+}
 #endif
 
 TEST_F(RecordingFileTest, ARecordingThatCannotBeMovedIsKeptAndNamed) {

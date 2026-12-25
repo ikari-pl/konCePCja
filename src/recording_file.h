@@ -27,7 +27,7 @@ class RecordingFile {
 
   // Puts the closed recording at `path`. Empty string on success, else why it
   // is not there; a recording that could not be moved is kept, and the message
-  // names it.
+  // names it. A file that took the name since open() is not replaced.
   std::string commit();
 
   // Ends a recording that failed part-way: what there is of it stays, but not
@@ -48,5 +48,8 @@ class RecordingFile {
   // next recorder looks at `path` and knows nothing of work_. Never held on
   // Windows, where an open file cannot be replaced.
   std::unique_ptr<FILE, Close> claimed_;
+  // work_, held open until the recording ends: the name can be given to
+  // another file meanwhile. Never held on Windows, which does not let it.
+  std::unique_ptr<FILE, Close> written_;
   bool created_ = false;  // work_ did not exist before open()
 };

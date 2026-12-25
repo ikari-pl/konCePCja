@@ -992,8 +992,8 @@ file ended.
 A file that is already at the path stays as it is until the stop. Until then
 a session, WAV, YM or AVI recording is in `<name>.recording-<pid>-<n>.<ext>`
 beside it, and the stop moves that over the old file. When the recording could
-not be written in full, the old file is kept and the `ERR 500` reply names the
-other one. That file also remains after a second signal or a crash. (In a
+not be written in full, or another file has taken the path since the start, the
+file there is kept and the `ERR 500` reply names the other one. That file also remains after a second signal or a crash. (In a
 folder that takes no new file, the old file is overwritten from the start.)
 A path another recorder is writing is refused. Windows does not refuse it, so
 do not give two recorders one path there: the later stop fails or replaces the
