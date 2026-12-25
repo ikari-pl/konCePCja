@@ -434,6 +434,16 @@ TEST_F(PokesTest, ParseBareYEndsAFileWithTitledCheats) {
   EXPECT_EQ(mgr.games()[0].pokes[0].values.size(), 1u);
 }
 
+// Three fields of digits are a value line even when a number does not fit.
+TEST_F(PokesTest, ParseMLineWithANumberThatDoesNotFit) {
+  for (const char* line : {"M 1000 99999999999999999999999 0",
+                           "M 99999999999999999999999 1 0", "M 1000 -1 0"}) {
+    EXPECT_EQ(mgr.load_from_string(std::string("NCheat\n") + line +
+                                   "\nZ 1001 1 0\nY\n"),
+              std::string("address or value out of range: ") + line);
+  }
+}
+
 TEST_F(PokesTest, ParseMTitleMadeOfNumbers) {
   ASSERT_EQ(mgr.load_from_string("NGame\nM1942\nY 1000 1 0\n"
                                  "M8 lives, 3 bombs\nY 1001 1 0\n"),

@@ -1,6 +1,8 @@
 #include "pokes.h"
 
 #include <algorithm>
+#include <climits>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -31,6 +33,14 @@ std::string PokeManager::load_from_string(const std::string& content) {
 const std::vector<PokeGame>& PokeManager::games() const { return games_; }
 
 void PokeManager::clear() { games_.clear(); }
+
+namespace {
+size_t field_count(const std::string& text) {
+  std::istringstream fields(text);
+  return static_cast<size_t>(
+      std::distance(std::istream_iterator<std::string>(fields), {}));
+}
+}  // namespace
 
 // Two layouts share the letters. The usual one has one cheat per N line, and
 // its value lines are M (more follow) and Z (the last one); a bare Y ends the
@@ -71,12 +81,13 @@ std::string PokeManager::parse_pok(const std::string& content) {
     std::vector<unsigned long long> numbers;
     unsigned long long number = 0;
     while (numbers.size() < 4 && vals >> number) numbers.push_back(number);
+    bool const too_long = numbers.size() < 4 && number == ULLONG_MAX;
 
-    // An M line of numbers is a value line; fewer than three are a title, as
-    // in "M1942".
+    // An M line of three numbers or more is a value line; fewer are a title,
+    // as in "M1942".
     bool const is_title =
         prefix == 'M' &&
-        (numbers.size() < 3 ||
+        ((numbers.size() < 3 && field_count(rest) < 3) ||
          rest.find_first_not_of("0123456789- \t") != std::string::npos);
     if (is_title) {
       // New poke (cheat) within current game
@@ -98,6 +109,7 @@ std::string PokeManager::parse_pok(const std::string& content) {
       // "bank address value original", or the same without the bank. The bank
       // is a Spectrum 128 page (8 = any), which says nothing about a CPC: the
       // poke goes to the memory that is paged in.
+      if (too_long) return "address or value out of range: " + line;
       if (numbers.size() < 3) return "invalid poke value line: " + line;
       size_t const first = numbers.size() - 3;
       unsigned long long const addr = numbers[first];
