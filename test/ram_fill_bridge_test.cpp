@@ -24,20 +24,12 @@
 #include "hw_views.h"
 #include "koncepcja.h"
 #include "ram_fill.h"
+#include "reset_host.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "symbiface.h"
-#include "video_plugin.h"
 
 extern t_CPC CPC;
-extern t_CRTC CRTC;
-extern t_GateArray GateArray;
-extern std::atomic<size_t> g_host_ram_bytes;
-extern std::atomic<bool> g_machine_memory_ready;
-extern byte* pbRAM;
-extern byte* membank_read[4];
-extern byte* membank_write[4];
-extern video_plugin* vid_plugin;
 
 namespace {
 
@@ -362,24 +354,8 @@ TEST_F(IdeMountTest, AnotherImageWaitsForWritesTheOldFileCannotTake) {
 // system.crtc_type outlives a reset and a rebuild of the machine.
 TEST_F(RamFillBridgeTest, AChosenCrtcTypeStaysAfterAResetAndARebuild) {
   constexpr size_t kLen = 128u * 1024;
-  std::vector<byte> host_ram(kLen);
-  byte* const saved_ram = pbRAM;
-  size_t const saved_ram_bytes = g_host_ram_bytes.load();
-  bool const saved_ready = g_machine_memory_ready.load();
-  video_plugin* const saved_plugin = vid_plugin;
   int const saved_choice = CPC.crtc_type;
-  t_CRTC const saved_crtc = CRTC;
-  t_GateArray const saved_gate_array = GateArray;
-  byte* saved_read[4];
-  byte* saved_write[4];
-  std::copy_n(membank_read, 4, saved_read);
-  std::copy_n(membank_write, 4, saved_write);
-  video_plugin stub{};
-  stub.set_palette = [](HostColor*) {};
-  vid_plugin = &stub;
-  pbRAM = host_ram.data();
-  g_host_ram_bytes.store(kLen);
-  g_machine_memory_ready.store(true);
+  ResetHost const host(kLen);
 
   CPC.crtc_type = 0;  // a 6128 has type 1 unless told otherwise
   bool const built = start(128, image("zero", kLen), RunTier::Fast) != nullptr;
@@ -397,16 +373,6 @@ TEST_F(RamFillBridgeTest, AChosenCrtcTypeStaysAfterAResetAndARebuild) {
     }
   }
 
-  g_machine_memory_ready.store(saved_ready);
-  g_host_ram_bytes.store(saved_ram_bytes);
-  pbRAM = saved_ram;
-  vid_plugin = saved_plugin;
-  GateArray.RAM_bank = 255;  // rebuild the bank table: it points into host_ram
-  ga_memory_manager();
-  GateArray = saved_gate_array;
-  std::copy_n(saved_read, 4, membank_read);
-  std::copy_n(saved_write, 4, membank_write);
-  CRTC = saved_crtc;
   CPC.crtc_type = saved_choice;
   EXPECT_TRUE(built);
 }

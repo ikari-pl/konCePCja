@@ -19,6 +19,7 @@
 #include "hw/fdc.h"
 #include "hw/z80.h"
 #include "koncepcja.h"
+#include "reset_host.h"
 #include "scp_write.h"
 #include "session_recording.h"
 #include "silicon_disc.h"
@@ -569,6 +570,47 @@ TEST_F(HostMediaTest, AReplayRunsOnTheRecordedSiliconDisc) {
   EXPECT_EQ(0x66, file[8]);
   EXPECT_EQ(0x66, file.back());
   EXPECT_TRUE(session_stop());
+}
+
+// What the user saves after a reset or a loaded snapshot is not the replay's.
+TEST_F(HostMediaTest, AResetOrALoadedSnapshotEndsTheReplay) {
+  g_silicon_disc.enabled = true;
+  constexpr size_t kAt = 0x10000 + subcycle::Machine::kSiliconStart;
+  TestBridgeRom rom(test_rom_red_border());
+  ASSERT_TRUE(rom.started());
+  subcycle::Machine* const m = subcycle_bridge_machine();
+  const std::string ksr = (dir_ / "run.ksr").string();
+  const std::string sna = (dir_ / "users.sna").string();
+  const std::string bad = (dir_ / "bad.sna").string();
+  std::ofstream(bad) << "not a snapshot";
+  ASSERT_EQ(0, snapshot_save(sna));
+  m->ram_write(kAt, 0xAA);
+  ASSERT_EQ(SessionStart::Ok, session_start_recording(ksr));
+  g_session.record_frame_sync();
+  ASSERT_TRUE(session_stop());
+
+  m->ram_write(kAt, 0x55);
+  ASSERT_EQ(SessionStart::Ok, session_start_playback(ksr));
+  ASSERT_NE(0, snapshot_load(bad));
+  EXPECT_EQ(SessionState::PLAYING, g_session.state()) << "nothing was loaded";
+  EXPECT_EQ(0xAA, m->ram_read(kAt));
+  ASSERT_EQ(0, snapshot_load(sna));
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+  EXPECT_EQ(0x55, m->ram_read(kAt));
+  m->ram_write(kAt, 0x66);
+  ASSERT_TRUE(session_stop());
+  EXPECT_EQ(0x66, m->ram_read(kAt));
+
+  ASSERT_EQ(SessionStart::Ok, session_start_playback(ksr));
+  {
+    ResetHost const host(size_t{128} * 1024);
+    emulator_reset();
+  }
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+  EXPECT_EQ(0x66, m->ram_read(kAt));
+  m->ram_write(kAt, 0x77);
+  ASSERT_TRUE(session_stop());
+  EXPECT_EQ(0x77, m->ram_read(kAt));
 }
 
 TEST_F(HostMediaTest, ABlankSiliconDiscMakesNoFile) {

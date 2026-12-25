@@ -339,8 +339,7 @@ SessionStart session_start_playback(const std::string& path) {
     if (!g_session.start_playback(path, snap_path)) return 0;
     subcycle_bridge_silicon_disc_set_aside();
     if (snapshot_load(snap_path, SnapshotSiliconDisc::Restore) != 0) {
-      subcycle_bridge_silicon_disc_put_back();
-      g_session.stop_playback();
+      session_end_playback();
       result = SessionStart::SnapshotFailed;
     } else {
       result = SessionStart::Ok;
@@ -351,13 +350,18 @@ SessionStart session_start_playback(const std::string& path) {
   return result;
 }
 
+void session_end_playback() {
+  if (g_session.state() != SessionState::PLAYING) return;
+  g_session.stop_playback();
+  subcycle_bridge_silicon_disc_put_back();
+}
+
 bool session_stop() {
   return cpc_with_machine_held([] {
            if (g_session.state() == SessionState::RECORDING) {
              g_session.stop_recording();
            } else {
-             g_session.stop_playback();
-             subcycle_bridge_silicon_disc_put_back();
+             session_end_playback();
            }
            return 0;
          }) == 0;

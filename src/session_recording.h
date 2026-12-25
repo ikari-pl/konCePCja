@@ -118,3 +118,6 @@ SessionStart session_start_playback(const std::string& path);
 // Ends the recording or the replay. False when the machine could not be held.
 // A recording that was not written whole has g_session.error() set.
 bool session_stop();
+// Ends a replay whose machine is reset or replaced: the keys left in it belong
+// to the program that is gone. The caller holds the machine still.
+void session_end_playback();

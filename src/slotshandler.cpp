@@ -37,6 +37,7 @@
 #include "ipf.h"
 #include "koncepcja.h"
 #include "log.h"
+#include "session_recording.h"
 #include "stringutils.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
@@ -1240,9 +1241,14 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename,
 }
 
 int snapshot_load(FILE* pfile, SnapshotSiliconDisc silicon_disc) {
-  if (subcycle::Machine* m = subcycle_bridge_machine())
-    return snapshot_load_machine(*m, pfile, silicon_disc);
-  return ERR_SNA_INVALID;  // machine not up yet: nothing to restore into
+  subcycle::Machine* const m = subcycle_bridge_machine();
+  // machine not up yet: nothing to restore into
+  if (m == nullptr) return ERR_SNA_INVALID;
+  int const rc = snapshot_load_machine(*m, pfile, silicon_disc);
+  // Restore is the replay's own load. One that failed changed nothing.
+  if (rc == 0 && silicon_disc == SnapshotSiliconDisc::Keep)
+    session_end_playback();
+  return rc;
 }
 
 int snapshot_load(const std::string& filename,
