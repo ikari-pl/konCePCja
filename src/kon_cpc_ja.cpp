@@ -4286,6 +4286,34 @@ bool userConfirmsQuitWithoutSaving() {
   std::string const text = koncpc_quit_unsaved_message(
                                driveAltered(), subcycle_bridge_ide_altered()) +
                            " Quit anyway?";
+#ifdef KONCPC_SDL
+  // No zenity, kdialog or the like: portable-file-dialogs would answer "ok",
+  // which is not "yes", and quitting would do nothing without a word.
+  if (!pfd::settings::available()) {
+    SDL_MessageBoxButtonData const buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "No"},
+        {0, 1, "Yes"},
+    };
+    SDL_MessageBoxData box = {};
+    box.flags = SDL_MESSAGEBOX_WARNING;
+    box.window = mainSDLWindow;
+    box.title = "Unsaved Changes";
+    box.message = text.c_str();
+    box.numbuttons = 2;
+    box.buttons = buttons;
+    int pressed = 0;
+    if (SDL_ShowMessageBox(&box, &pressed)) return pressed == 1;
+    LOG_ERROR("No way to ask about unsaved changes: " << SDL_GetError());
+    static bool warned = false;
+    if (warned) return true;
+    warned = true;
+    ui_host().toast(UiToastLevel::Error,
+                    koncpc_quit_unsaved_message(driveAltered(),
+                                                subcycle_bridge_ide_altered()) +
+                        " Quit again to quit anyway.");
+    return false;
+  }
+#endif
   auto result = pfd::message("Unsaved Changes", text, pfd::choice::yes_no,
                              pfd::icon::warning)
                     .result();
@@ -6038,7 +6066,67 @@ void koncpc_quit_from_sdl_event() {
   }
 }
 
+namespace {
+// The start failed and the program is about to end: says why, on stderr and,
+// for somebody at a screen, in a native box.
+void tell_startup_failure(const std::string& text) {
+  fprintf(stderr, "%s\n", text.c_str());
+#ifdef KONCPC_SDL
+  bool const scripted = g_exit_mode != EXIT_NONE || g_exit_on_break ||
+                        koncpc_autocmd_exits(args.autocmd);
+  const char* driver = SDL_GetCurrentVideoDriver();
+  if (driver == nullptr) driver = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+  if (koncpc_startup_failure_in_a_box(g_headless, g_no_dialogs, scripted,
+                                      driver)) {
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "konCePCja cannot start",
+                             text.c_str(), nullptr);
+  }
+#endif
+}
+
+std::string startup_failure_text(int err) {
+  if (err != ERR_CPC_ROM_MISSING && err != ERR_NOT_A_CPC_ROM) {
+    return "The CPC could not be started (error " + std::to_string(err) + ").";
+  }
+  std::error_code ec;
+  std::filesystem::path const rom = std::filesystem::absolute(
+      std::filesystem::path(CPC.rom_path) / chROMFile[CPC.model & 3], ec);
+  return std::string(err == ERR_CPC_ROM_MISSING
+                         ? "The CPC's system ROM was not found:\n"
+                         : "This file is not a CPC system ROM:\n") +
+         rom.string() +
+         "\n\nIf you opened konCePCja from inside a zip file, unpack all of "
+         "it first and start the unpacked copy.\n\nThe ROM folder is rom_path "
+         "in " +
+         (g_config_file.empty()
+              ? "koncepcja.cfg, but no configuration file was found."
+              : g_config_file);
+}
+
+#ifdef _WIN32
+// A windowed program starts without a console, so what --help and errors
+// print went nowhere. Started from a terminal, it prints there. Output that
+// was redirected to a file or a pipe stays there.
+void use_the_terminal_we_started_from() {
+  auto const goes_somewhere = [](DWORD which) {
+    HANDLE const h = GetStdHandle(which);
+    return h != nullptr && h != INVALID_HANDLE_VALUE &&
+           GetFileType(h) != FILE_TYPE_UNKNOWN;
+  };
+  bool const out = goes_somewhere(STD_OUTPUT_HANDLE);
+  bool const err = goes_somewhere(STD_ERROR_HANDLE);
+  if ((out && err) || !AttachConsole(ATTACH_PARENT_PROCESS)) return;
+  FILE* reopened = nullptr;
+  if (!out) freopen_s(&reopened, "CONOUT$", "w", stdout);
+  if (!err) freopen_s(&reopened, "CONOUT$", "w", stderr);
+}
+#endif
+}  // namespace
+
 int koncpc_main(int argc, char** argv) {
+#ifdef _WIN32
+  use_the_terminal_we_started_from();
+#endif
   init_fetch_library();
 #ifdef KONCPC_MODERN_UI
   // Install the ImGui UI host before anything can call ui_host().  This
@@ -6146,7 +6234,7 @@ int koncpc_main(int argc, char** argv) {
     // No audio for a --connect frontend (decision D4).
     if (!SDL_Init(connect ? SDL_INIT_VIDEO
                           : (SDL_INIT_VIDEO | SDL_INIT_AUDIO))) {
-      fprintf(stderr, "SDL_Init() failed: %s\n", SDL_GetError());
+      tell_startup_failure(std::string("SDL_Init() failed: ") + SDL_GetError());
       _exit(-1);
     }
   }
@@ -6217,7 +6305,8 @@ int koncpc_main(int argc, char** argv) {
 #ifdef KONCPC_SDL
   else {
     if (video_init()) {
-      fprintf(stderr, "video_init() failed. Aborting.\n");
+      tell_startup_failure(std::string("No window could be opened: ") +
+                           SDL_GetError());
       cleanExit(-1);
     }
 #ifdef KONCPC_UPDATER
@@ -6363,7 +6452,7 @@ int koncpc_main(int argc, char** argv) {
     }
   }
   if (init_err) {
-    fprintf(stderr, "emulator_init() failed. Aborting.\n");
+    tell_startup_failure(startup_failure_text(init_err));
     cleanExit(-1);
   }
 
@@ -6439,10 +6528,7 @@ int koncpc_main(int argc, char** argv) {
   // threaded AND headless. There is no other engine: failure to load the
   // system ROM is fatal.
   if (!subcycle_bridge_start(pbRAM, cpc_host_ram_bytes())) {
-    fprintf(stderr,
-            "ERROR: cannot start the emulation core (system ROM missing? "
-            "check rom_path=%s)\n",
-            CPC.rom_path.c_str());
+    tell_startup_failure(startup_failure_text(ERR_CPC_ROM_MISSING));
     cleanExit(ERR_CPC_ROM_MISSING, false);
   }
   // The frame ring (beads-0ir.2): up before the frame runner publishes into
