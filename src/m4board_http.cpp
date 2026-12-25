@@ -736,7 +736,7 @@ M4HttpServer::HttpResponse M4HttpServer::handle_files_api(
 M4HttpServer::HttpResponse M4HttpServer::handle_download(
     const HttpRequest& req) {
   HttpResponse resp;
-  std::string path = get_query_param(req.query_string, "path");
+  std::string const path = get_query_param(req.query_string, "path");
   if (path.empty()) {
     resp.status = 400;
     resp.status_text = "Bad Request";
