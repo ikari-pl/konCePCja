@@ -5958,7 +5958,8 @@ std::optional<EmuFrameResult> emu_headless_turn() {
   if (result == EmuFrameResult::kFrameComplete) {
 #if defined(__APPLE__) && defined(KONCPC_SDL)
     // Update Dock icon with CPC screen preview (~1fps at 50fps emulation)
-    // back_surface is already sized to CPC_RENDER_WIDTH x CPC_VISIBLE_SCR_HEIGHT * scale
+    // back_surface is already sized to CPC_RENDER_WIDTH x
+    // CPC_VISIBLE_SCR_HEIGHT * scale
     if (back_surface && (dwFrameCountOverall % 50) == 0) {
       koncpc_update_dock_icon_preview(back_surface->pixels, back_surface->w,
                                       back_surface->h, back_surface->pitch, 0,
