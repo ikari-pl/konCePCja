@@ -3,6 +3,9 @@
 #
 #   tools/macos_sign_bundle.sh <App.app> [identity]
 #
+# A directory without Contents/ is the unpacked macOS zip: its lib/*.dylib and
+# its koncepcja are signed instead.
+#
 # The identity defaults to "Developer ID Application" when the keychain has
 # one, and to ad-hoc ("-") otherwise, as the makefile's SIGN_MACOS does. A
 # Developer ID signature gets the hardened runtime (--options runtime); an
@@ -24,7 +27,14 @@ die() {
 
 [ $# -ge 1 ] && [ $# -le 2 ] || die "usage: $0 <App.app> [identity]"
 app=$1
-[ -d "$app/Contents" ] || die "$app is not an app bundle"
+if [ -d "$app/Contents" ]; then
+  fw="$app/Contents/Frameworks"
+  main=$app
+else
+  fw="$app/lib"
+  main="$app/koncepcja"
+  [ -f "$main" ] || die "$app is neither an app bundle nor an unpacked zip"
+fi
 if [ $# -eq 2 ]; then
   identity=$2
 elif security find-identity -v -p codesigning 2>/dev/null |
@@ -43,7 +53,6 @@ sign() {
 
 xattr -cr "$app" 2>/dev/null || true
 
-fw="$app/Contents/Frameworks"
 for lib in "$fw"/*.dylib; do
   [ -f "$lib" ] || continue
   sign "$lib"
@@ -60,7 +69,7 @@ if [ -d "$sparkle" ]; then
   sign "$sparkle"
 fi
 
-sign "$app"
+sign "$main"
 if [ "$identity" = - ]; then
   echo "Ad-hoc signed $app"
 else

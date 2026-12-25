@@ -24,14 +24,21 @@ on:
 
 permissions: {}
 
+# A bot's comment gets a group of its own: its run does nothing (the job's
+# `if`), and in the shared group it would cancel the run that does the check.
 concurrency:
-  group: dco-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: dco-${{ github.event.pull_request.number || github.event.issue.number }}${{ github.event.comment.user.type == 'Bot' && format('-bot-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   dco:
     name: DCO sign-off
-    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    # Only people sign off, so a bot's comment never changes the verdict.
+    # Codecov edits its comment whenever a commit status is posted: answering
+    # that edit with a new status made the two trigger each other for ever.
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request && github.event.comment.user.type != 'Bot')
     runs-on: ubuntu-26.04
     permissions:
       contents: read

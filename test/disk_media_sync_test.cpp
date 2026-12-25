@@ -22,6 +22,7 @@
 #include "m4board.h"
 #include "silicon_disc.h"
 #include "slotshandler.h"
+#include "stored_zip.h"
 #include "subcycle_bridge.h"
 #include "symbiface.h"
 
@@ -420,6 +421,33 @@ TEST_F(ZippedDiscWriteBackTest, CleanDiscWritesNothing) {
 
   EXPECT_EQ(kArchiveBytes, read_file(archive_));
   EXPECT_FALSE(std::filesystem::exists(dir_ / "inner" / "Game.dsk"));
+}
+
+// Older archives name their entries in a DOS code page. macOS and Windows take
+// no file name that is not UTF-8, so the disc could not be saved under one.
+TEST_F(ZippedDiscWriteBackTest, DiscWithADosEntryNameIsSaved) {
+  ASSERT_TRUE(started_) << "bridge did not start from rom/";
+  const std::vector<uint8_t> zipped = stored_zip(
+      "J\x81ger.dsk", std::string(disc_.begin(), disc_.end()));  // 81: u umlaut
+  write_file(archive_, std::string(zipped.begin(), zipped.end()));
+  CPC.driveA.file = archive_;
+  CPC.driveA.zip_index = 0;
+  ASSERT_EQ(0, file_load(CPC.driveA));
+  subcycle_bridge_apply_pending_media();
+  size_t len = 0;
+  const uint8_t* image = fdc_media_image_unit(subcycle_bridge_fdc(), 0, len);
+  ASSERT_NE(nullptr, image);
+  const std::string bytes(reinterpret_cast<const char*>(image), len);
+  fdc_media_mark_dirty_unit(subcycle_bridge_fdc(), 0);
+
+  EXPECT_NO_THROW({
+    subcycle_bridge_eject_media(0);
+    subcycle_bridge_apply_pending_media();
+  });
+
+  const std::filesystem::path beside =
+      dir_ / "inner" / std::filesystem::u8path("J\xC3\xBCger.dsk");
+  EXPECT_EQ(bytes, read_file(beside));
 }
 
 }  // namespace

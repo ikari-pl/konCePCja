@@ -15,6 +15,7 @@ Runtime data files the emulator reads from its resources directory (`system.reso
 | `koncepcja-icon.png` | Window icon; also the translucent CRT overlay (its screen area is cut out), loaded from `CPC.resources_path` (`src/kon_cpc_ja.cpp`, `src/macos_menu.mm`). |
 | `koncepcja-logo.png` | Static logo shown before the live preview starts (`src/macos_menu.mm`). |
 | `koncepcja.icns`, `Info.plist` | macOS bundle icon and plist; `make macos_bundle` installs `Info.plist` into the `.app`. |
+| `koncepcja.manifest` | Windows application manifest. Makes UTF-8 the process code page, so `fopen()` and `std::filesystem` read the UTF-8 paths SDL gives. `CMakeLists.txt` hands it to Microsoft's linker (for `koncepcja` and `test_runner`); a MinGW build takes it through `koncepcja.rc` (`KONCPC_RC_MANIFEST`). |
 | `koncepcja.ico`, `koncepcja.rc` | Windows executable icon and its resource script. Both makefile (`windres -I resources`) and `CMakeLists.txt` build it in; the `.rc` refers to the `.ico` relative to itself. |
 | `asm.bmp`, `audio.bmp`, `char.bmp`, `disk.bmp`, `general.bmp`, `input.bmp`, `memory.bmp`, `rom.bmp`, `video.bmp`, `cap32logo.bmp` | Bitmaps. I found no reference to them in `src/`, `makefile` or `CMakeLists.txt`; check before removing or relying on them. |
 

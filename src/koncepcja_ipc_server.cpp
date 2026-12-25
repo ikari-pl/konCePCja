@@ -37,6 +37,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -160,7 +161,12 @@ int parse_int(const std::string& s) {
 namespace {
 bool is_safe_path(const std::string& path_str) {
   if (path_str.empty()) return false;
-  std::filesystem::path const p(path_str);
+  std::filesystem::path p;
+  try {
+    p = path_str;
+  } catch (const std::system_error&) {
+    return false;  // Windows only: the name is not UTF-8
+  }
   // Normalize the path to collapse "." and ".." components.
   std::filesystem::path const normalized = p.lexically_normal();
 
@@ -5352,6 +5358,9 @@ std::string handle_command(const std::string& line) {
         } else if (name_args > 1) {
           return kPutUsage;  // two extra words, the last not a type
         }
+        // Made before the machine is held: on Windows this throws on a name
+        // that is not UTF-8, and a lease left that way keeps it paused.
+        std::filesystem::path const local_file(parts[3]);
         return with_synced_drive(
             parts[2], true, [&](t_drive* drv) -> std::string {
               const std::string& local_path = parts[3];
@@ -5370,13 +5379,13 @@ std::string handle_command(const std::string& line) {
               // A directory opens as a stream on POSIX and reads as empty, so
               // it used to land on the disc as an empty file with an OK.
               std::error_code ec;
-              if (!std::filesystem::is_regular_file(local_path, ec))
+              if (!std::filesystem::is_regular_file(local_file, ec))
                 return "ERR cannot open " + local_path + "\n";
               // Read after a size check, not before: the biggest thing that
               // can fit on a CPC disc is ~200K, so a mistyped path pointing at
               // a DVD image should be refused, not pulled into memory first.
               constexpr uintmax_t kMaxPutBytes = 1024u * 1024u;
-              auto const size = std::filesystem::file_size(local_path, ec);
+              auto const size = std::filesystem::file_size(local_file, ec);
               if (!ec && size > kMaxPutBytes)
                 return "ERR file too large (" + std::to_string(size) +
                        " bytes, max " + std::to_string(kMaxPutBytes) + ")\n";
@@ -7026,7 +7035,7 @@ std::string handle_command(const std::string& line) {
               resp += name + "\n";
           }
           return resp;
-        } catch (const std::filesystem::filesystem_error& e) {
+        } catch (const std::system_error& e) {
           return "ERR 500 " + std::string(e.what()) + "\n";
         }
       }
@@ -7093,7 +7102,7 @@ std::string handle_command(const std::string& line) {
           }
           g_m4board.current_dir = rel_str;
           return "OK " + rel_str + "\n";
-        } catch (const std::filesystem::filesystem_error& e) {
+        } catch (const std::system_error& e) {
           return "ERR 500 " + std::string(e.what()) + "\n";
         }
       }
@@ -7227,6 +7236,9 @@ std::string handle_command(const std::string& line) {
   } catch (const std::out_of_range&) {
     return err_with_context(
         400, "number-out-of-range (value too large for target type)");
+  } catch (const std::system_error& e) {
+    // std::filesystem's: on Windows it throws on a path that is not UTF-8.
+    return err_with_context(400, std::string("bad-path: ") + e.what());
   }
 }
 }  // namespace

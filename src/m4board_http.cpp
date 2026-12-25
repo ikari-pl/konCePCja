@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <sstream>
 #include <string>
+#include <system_error>
 
 #include "autotype.h"
 #include "kcpc/kcpc_host.h"
@@ -1590,7 +1591,15 @@ void M4HttpServer::run() {
         continue;
       }
 
-      HttpResponse resp = handle_request(req);
+      HttpResponse resp;
+      try {
+        resp = handle_request(req);
+      } catch (const std::system_error&) {
+        // std::filesystem refuses a name that is not UTF-8.
+        resp.status = 400;
+        resp.status_text = "Bad Request";
+        resp.body = "Invalid file name";
+      }
       std::string response_str = format_response(resp);
 
       sock_send(client, response_str.data(),

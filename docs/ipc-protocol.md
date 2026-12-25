@@ -10,8 +10,10 @@ A connection stays open for as many lines as the client sends, until it sends
 `disconnect`, closes, or is silent for 60 s. A last command without a newline
 runs when the client closes its side. A line longer than 4 MiB is refused
 once with `ERR 400 line-too-long`, and the rest of it, up to its newline, is
-dropped rather than run as a command. One connection is served at a time: a
-second client waits until the first is done, then is served.
+dropped rather than run as a command. Paths are UTF-8; on Windows a path that
+is not gets an error reply (`ERR 400 bad-path` from most commands). One connection
+is served at a time: a second client waits until the first is done, then is
+served.
 
 The server starts listening before the machine is built (`emulator_init()` runs
 afterwards), so there is a short startup window in which machine state does not

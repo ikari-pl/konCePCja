@@ -287,6 +287,9 @@ Download the zip for your computer, unpack it anywhere and double-click
 | `koncepcja-windows-ARM64.zip` | ARM PCs (Snapdragon and similar) |
 | `koncepcja-windows-Win32.zip` | 32-bit Windows |
 
+Files and folders whose names have letters outside plain English (`Żółw.dsk`,
+`C:\Users\José`) need Windows 10 version 1903 or newer.
+
 ### Linux
 
 Pick one:

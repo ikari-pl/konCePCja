@@ -42,6 +42,7 @@
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
+#include "m4board.h"
 #include "net_socket.h"
 #include "serial_interface.h"
 #include "silicon_disc.h"
@@ -3250,4 +3251,26 @@ TEST_F(IpcServerTest, DisasmTextIsUnchanged) {
             "9003:     3e42 ld a,$42\n"
             "9005: ddcb7f06 rlc (ix+$7f)\n"
             "9009:     1805 jr $05  ; $9010\n");
+}
+
+// On Windows std::filesystem throws on a path that is not UTF-8; left alone,
+// that would end the server thread and the emulator with it. Elsewhere the
+// directory that is not there gives the error.
+TEST_F(IpcServerTest, APathThatIsNotUtf8IsAnErrorReply) {
+  std::string const path = "koncpc-no-such-dir/\xA3";
+  std::string const saved_root = g_m4board.sd_root_path;
+  std::string const saved_dir = g_m4board.current_dir;
+  g_m4board.sd_root_path = path;
+  g_m4board.current_dir = "/";
+  bool const was_paused = CPC.paused;
+  for (std::string const& command :
+       {"disasm export 0x4000 0x4010 " + path, "sdisc load " + path,
+        "plotter export " + path + ".svg", "disk put A " + path + ".bin",
+        "load " + path + ".dsk", "m4 cd " + path, std::string("m4 ls")}) {
+    EXPECT_EQ("ERR ", send_command(command).substr(0, 4)) << command;
+    EXPECT_OK(send_command("ping"));
+    EXPECT_EQ(was_paused, CPC.paused) << command;
+  }
+  g_m4board.sd_root_path = saved_root;
+  g_m4board.current_dir = saved_dir;
 }
