@@ -980,6 +980,14 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
   const std::vector<uint8_t>& kcdv = body.kcdv;
   const std::vector<uint8_t>& plus = body.plus;
 
+  // The Silicon Disc is a medium with a battery: like the discs in the drives,
+  // it keeps what programs saved on it since the snapshot.
+  std::vector<uint8_t> silicon;
+  if (m.silicon_disc_enabled()) {
+    silicon.resize(subcycle::Machine::kSiliconSize);
+    m.silicon_disc_save(silicon.data(), silicon.size());
+  }
+
   m.reset();
   if (asic_vid_active(m.asic()) != 0) plus_page_clear(m);
   for (size_t i = 0; i < ram.size(); i++) m.ram_write(i, ram[i]);
@@ -1064,6 +1072,7 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
       LOG_ERROR("snapshot: KCDV chunk refused (" << why << ")");
     }
   }
+  if (!silicon.empty()) m.silicon_disc_load(silicon.data(), silicon.size());
   if (!board_restored && !plus.empty()) {
     AsicRegs ar{};
     asic_peek(m.asic(), &ar);

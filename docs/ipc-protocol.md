@@ -1143,7 +1143,9 @@ Flux discs carry no sector view, so `tracks` is the flux cylinder count and
 ## Silicon Disc
 
 256 KB battery-backed RAM disc in banks 4-7. Its contents are kept between
-sessions in `silicon-disc.ksdx` beside the configuration file.
+sessions in `silicon-disc.ksdx` beside the configuration file. `snapshot load`
+leaves them as they are; use `sdisc save` and `sdisc load` to go back to an
+earlier state.
 
 | Command | Description |
 |---------|-------------|

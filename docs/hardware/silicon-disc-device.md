@@ -58,6 +58,11 @@ rebuilt and at exit, and only when the contents changed, through a temporary
 file; a blank disc makes no file, and a file there that is not a Silicon Disc
 image is left alone.
 
+A snapshot holds the region with the rest of the RAM, but loading one while
+the Silicon Disc is fitted leaves the region as it is, as it does the discs in
+the drives: files saved to it since the snapshot stay. `sdisc save` and
+`sdisc load` move the contents themselves.
+
 ## 4. Host API (Machine + bridge)
 
 - `Machine::enable_silicon_disc(bool)` — grows the expansion to 512K and

@@ -20,6 +20,7 @@
 #include "koncepcja.h"
 #include "scp_write.h"
 #include "silicon_disc.h"
+#include "slotshandler.h"
 #include "startup_manifest.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
@@ -465,6 +466,23 @@ TEST_F(HostMediaTest, TheSiliconDiscOutlivesTheProcess) {
   g_silicon_disc.enabled = true;
   ASSERT_TRUE(subcycle_bridge_start());
   EXPECT_EQ(0x5A, subcycle_bridge_machine()->ram_read(kAt));
+}
+
+TEST_F(HostMediaTest, ASnapshotLeavesTheSiliconDiscAlone) {
+  g_silicon_disc.enabled = true;
+  constexpr size_t kFirst = 0x10000 + subcycle::Machine::kSiliconStart;
+  constexpr size_t kLast = 0x10000 + subcycle::Machine::kSiliconEnd - 1;
+  TestBridgeRom rom(test_rom_red_border());
+  ASSERT_TRUE(rom.started());
+  subcycle::Machine* const m = subcycle_bridge_machine();
+  const std::string sna = (dir_ / "old.sna").string();
+  m->ram_write(kFirst - 1, 0x11);
+  ASSERT_EQ(0, snapshot_save(sna));
+  for (const size_t at : {kFirst - 1, kFirst, kLast}) m->ram_write(at, 0x5A);
+  ASSERT_EQ(0, snapshot_load(sna));
+  EXPECT_EQ(0x11, m->ram_read(kFirst - 1)) << "ordinary RAM is the snapshot's";
+  EXPECT_EQ(0x5A, m->ram_read(kFirst));
+  EXPECT_EQ(0x5A, m->ram_read(kLast));
 }
 
 TEST_F(HostMediaTest, ABlankSiliconDiscMakesNoFile) {
