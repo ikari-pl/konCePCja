@@ -158,10 +158,10 @@ struct video_state {
   uint8_t cc_valid[4][32] = {};     // per-(mode, byte) fill bitmap
   uint8_t cc_border[48] = {};       // one border cell (16 px), built per call
   uint32_t snap_gen = 0xFFFFFFFF;   // asic_vid_gen of the held palette
-                                    // (F8 R17); sentinel = no snapshot held
+                                    // sentinel = no snapshot held
   uint32_t line_gen = 0xFFFFFFFF;   // asic_vid_gen of the line-latched part
                                     // (hscroll, sprites, extend border)
-  // The character painted last (zakcpc HW-35, derived render state - above
+  // The character painted last (HW-35, derived render state - above
   // beam_col, never serialized): its final palette indices and where they
   // went, so a palette write landing while it is on screen repaints it from
   // the write's pixel (asic_vid_pal_offset) instead of waiting a character.
@@ -188,7 +188,7 @@ struct video_state {
   uint8_t prev_pen[16] = {
       0};  // previous cell's background pens (hscroll carry)
 
-  // Per-line sprite cull (F8): the sprite snapshot above is line-constant by
+  // Per-line sprite cull: the sprite snapshot above is line-constant by
   // contract, so the Y-overlap test hoists out of render_cell_plus into
   // plus_refresh_line — the per-cell path only X-filters these candidates.
   // Rebuilt every HSYNC fall; ascending sprite order keeps sprite-0 priority.
@@ -198,15 +198,15 @@ struct video_state {
   int8_t lc_row[16] = {0};    // sprite pixel row at this scanline
   int8_t lc_shift[16] = {0};  // log2(mx) — the ×mx X shift
   int8_t lc_n = 0;
-  // Programmed-entry RGB, expanded once per line (F8): a pal_set entry's
+  // Programmed-entry RGB, expanded once per line: a pal_set entry's
   // colour is a pure function of the line snapshot (never the GA inks), so
   // the ×17 expansion hoists out of the pixel loop. Unset entries keep the
   // per-cell classic-ink fallback (the inks may move between cells).
   uint8_t line_rgb[32][3] = {};
-  // v2 (zakcpc, GX4000 photos HW-28 / HW-29): the soft scroll's uncovered
-  // strip shows the last character fetched BEFORE the display (the cell just
-  // before the first active one) - latched here at every non-active cell;
-  // and the extend-border bit (snapshotted with the registers) covers the
+  // v2 (HW-28, HW-29; docs/hardware/gx4000-measurements.md): the soft scroll's
+  // uncovered strip shows the last character fetched BEFORE the display (the
+  // cell just before the first active one) - latched here at every non-active
+  // cell; and the extend-border bit (snapshotted with the registers) covers the
   // first displayed character with the border, the window itself unmoved.
   uint8_t pre0 = 0, pre1 = 0;
   uint8_t ext_border = 0;
@@ -219,7 +219,7 @@ video_state* vself(void* self) { return static_cast<video_state*>(self); }
 // write, mid-line: a palette change shows from the next pixels (HW-35).
 void plus_read_palette(video_state* v, uint32_t gen) {
   v->snap_gen = gen;
-  // New palette: every cached pal_set-pure byte expansion (F8 R12) is a
+  // New palette: every cached pal_set-pure byte expansion is a
   // function of the entries refreshed below — reset it with them, in BOTH
   // execution shapes.
   std::memset(v->cc_valid, 0, sizeof(v->cc_valid));
@@ -447,8 +447,8 @@ void plus_note_active_line(video_state* v, int frame_line) {
 void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
                       bool dispen, uint8_t byte1, int x0, int char_w) {
   // A register write since the line's snapshot (a mid-line ink or palette
-  // change - the hardware shows it from the very next character; AceDL
-  // agrees, zakcpc tools/emu/tests/ink_test.asm): re-read the palette now.
+  // change - the hardware shows it from the very next character;
+  // the AceDL emulator agrees): re-read the palette now.
   // hscroll, the sprites and the extend border stay as latched at HSYNC.
   {
     const uint32_t gen = asic_vid_gen(v->asic);
@@ -519,7 +519,7 @@ void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
     cand[ncand++] = c;
   }
 
-  // Fast path (F8 R12): no sprite overlaps this cell and no soft scroll —
+  // Fast path: no sprite overlaps this cell and no soft scroll —
   // the 16 pixels are two straight byte paints. pal_set-pure halves cache
   // per line (plus_refresh_line resets cc_valid with every new snapshot);
   // impure halves (live-ink fallback) repaint every cell. hscroll is
@@ -911,7 +911,7 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
   GateArrayRegs g{};
   ga_peek(v->gate_array, &g);
   const int char_w = v->fb_w / kVisChars;
-  // Classic-cell cache (F8 R11): with the inks call-constant, (mode, byte) →
+  // Classic-cell cache: with the inks call-constant, (mode, byte) →
   // 24-byte RGB is pure for this whole run — the fill runs paint_byte_classic
   // (the one pixel-layout definition), so hits are byte-identical to the
   // uncached paint. Geometry-gated to the native 16-px cell; other canvas

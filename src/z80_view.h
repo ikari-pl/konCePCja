@@ -348,7 +348,7 @@ bool z80_bp_should_fire(Breakpoint& b, word pc);
 bool z80_wp_should_fire(Watchpoint& w, word addr, byte val, byte old_val,
                         bool is_write);
 
-// engine=1 probe post-filter: apply conditional/pass-count semantics that the
+// Probe post-filter: apply conditional/pass-count semantics that the
 // hardware probe comparators do not model. `old_val` is the pre-access byte,
 // peeked by the bridge while the machine is parked on the hit.
 bool z80_probe_exec_should_break(uint16_t pc);

@@ -42,10 +42,9 @@ struct psg_state {
   uint8_t sel = 0;
   // AY-bus shadow: latch/write operations are EDGE-triggered on this
   // (bdir, bc1, da) tuple — one op per state entry (or per data change while
-  // held), never per held cycle. F0-resolved semantics (psg-device.md §batch,
-  // beads-7kpu): "writing this register (re-)starts the envelope" is per
-  // WRITE EVENT (cpcwiki reg 0Dh) — the old per-cycle re-application pinned a
-  // held reg-13 write's envelope for the whole strobe.
+  // held), never per held cycle: "writing this register (re-)starts the
+  // envelope" (cpcwiki reg 0Dh) is per write, so a held reg-13 write must not
+  // pin the envelope (beads-7kpu).
   bool bc1_prev = false;
   bool bdir_prev = false;
   uint8_t da_prev = 0xFF;  // rest level of the floating bus

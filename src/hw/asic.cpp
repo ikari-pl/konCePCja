@@ -1,8 +1,8 @@
 /* asic.cpp — the Plus / 6128+ ASIC Device: unlock knock + register-page
  * overlay, sprite/palette/config decode, the split screen, the DMA sound
  * sequencer, and the raster/DMA interrupts with the IM2 vector.
- * See docs/hardware/asic-device.md. Behavioural oracle: src/asic.cpp (the §1
- * replace-and-delete target — now fully superseded). */
+ * See docs/hardware/asic-device.md; measurement ids (HW-nn) are those of
+ * docs/hardware/gx4000-measurements.md. */
 
 #include "asic.h"
 
@@ -14,9 +14,9 @@
 
 namespace {
 
-// The 17-byte unlock knock, written to the CRTC register-select port
-// (asic_poke_lock_sequence, asic.cpp). A full match followed by one more byte
-// unlocks; the sequence minus its last byte re-locks.
+// The 17-byte unlock knock, written to the CRTC register-select port. A full
+// match followed by one more byte unlocks; the sequence minus its last byte
+// re-locks.
 constexpr uint8_t kLockSeq[16] = {0x00, 0x00, 0xFF, 0x77, 0xB3, 0x51,
                                   0xA8, 0xD4, 0x62, 0x39, 0x9C, 0x46,
                                   0x2B, 0x15, 0x8A, 0xCD};
@@ -60,8 +60,8 @@ struct asic_state {
   uint8_t pal_set[32] = {0};
 
   // DMA channel registers (&6C00-&6C0F). source/prescaler/enabled are the
-  // programmed register view (decoded in increment A); the rest is the
-  // sequencer's live per-channel state (increment C).
+  // programmed register view; the rest is the
+  // sequencer's live per-channel state.
   uint16_t dma_source[3] = {0};
   uint8_t dma_prescaler[3] = {0};
   uint8_t dma_enabled[3] = {0};
@@ -82,7 +82,7 @@ struct asic_state {
   uint8_t dma_prev_hsw = 0;
   bool dma_fired_this_line = false;
 
-  // Interrupts (increment D): the programmable raster interrupt fires as HSYNC
+  // Interrupts: the programmable raster interrupt fires as HSYNC
   // begins on frame scanline pri_line; the DMA INT flags and the IM2 vector
   // round it out. cpu.irq is wired-OR; the ASIC only ever asserts.
   // Retain the last frame line for readers of the old snapshot layout.
@@ -90,7 +90,7 @@ struct asic_state {
   uint16_t pri_prev_line = 0xFFFF;
   bool pri_pending = false;  // a raster/DMA interrupt is awaiting acknowledge
   // Write generation of the per-line video snapshot's inputs (sprite attrs,
-  // palette incl. classic-ink snoops, scroll/config) — F8 R17. The video
+  // palette incl. classic-ink snoops, scroll/config). The video
   // device skips its per-line re-snapshot while this is unchanged (a re-read
   // of unchanged registers is idempotent, so the skip is exact). Monotonic;
   // version-1 save blobs load as offsetof(asic_state, vid_gen) bytes,
@@ -110,7 +110,7 @@ struct asic_state {
   uint8_t ack_vector = 0xFF;
   // v4: the CPU's PSG register selection, snooped from the PPI writes (port A
   // = the number, port C = 11xxxxxx latches it), re-latched after each DMA
-  // LOAD when g_dma_psg_restore is on (zakcpc KC-PHANTOM-KEY / HW-34).
+  // LOAD when g_dma_psg_restore is on (HW-34).
   uint8_t ppi_a = 0;
   uint8_t cpu_psg_reg = 0;
   // PPI port C bits 7-6 (the PSG's BDIR/BC1) as last written, whole-byte
@@ -119,19 +119,19 @@ struct asic_state {
   uint8_t ppi_c_psg = 0;
   // v5: the master-clock phase (0..15) of the last palette / ink write, 0xFF
   // = unknown (a fast-path write); the renderer repaints the character on
-  // screen at that moment from the matching pixel (zakcpc HW-35).
+  // screen at that moment from the matching pixel (HW-35).
   uint8_t pal_phase = 0xFF;
   bool pal_wr_prev = false;  // the palette write strobe's previous cycle (edge)
 };
 
 // The pixel offset of a palette write inside the character being shown: one
 // master phase = one 768-wide pixel; calibrated so a Gate Array ink OUT lands
-// 4 pixels in, as AceDL draws it and the GX4000 photo HW-35 shows.
+// 4 pixels in, as the AceDL emulator draws it and a GX4000 shows (HW-35).
 constexpr int kPalPhaseToPixel = 3;
 
 // asic.dma_psg_restore: after a DMA LOAD, latch the CPU's selected PSG
 // register again (one more AY bus cycle).  On (1) by default - a GX4000
-// keeps the CPU's selection while the DMA writes the PSG (zakcpc HW-34: a
+// keeps the CPU's selection while the DMA writes the PSG (HW-34: a
 // keyboard read every few microseconds under a LOAD every line, no bad
 // read); 0 restores the old behaviour (the LOAD's register stays latched).
 bool g_dma_psg_restore = true;
@@ -212,8 +212,7 @@ void feed_knock(asic_state* a, uint8_t val) {
   a->lockpos = (val == 0) ? 0 : 1;
 }
 
-// Magnification field: 2 bits, 0/1/2 pass through, 3 means ×4 (asic.cpp
-// decode_magnification).
+// Magnification field: 2 bits, 0/1/2 pass through, 3 means ×4.
 uint8_t decode_mag(uint8_t val) {
   const uint8_t mag = val & 0x03;
   return mag == 3 ? 4 : mag;
@@ -264,7 +263,7 @@ void decode_sprite_attr(asic_state* a, uint16_t addr, uint8_t val) {
 }
 
 // &6400-&643F: 32 palette entries, 2 bytes each. Even byte = RRRR_BBBB, odd
-// byte = 0000_GGGG (asic.cpp asic_register_page_write / asic_set_palette).
+// byte = 0000_GGGG.
 void decode_palette(asic_state* a, uint16_t addr, uint8_t val) {
   const int idx = (addr & 0x3F) >> 1;
   if (addr & 1) {
@@ -399,8 +398,7 @@ void decode_config(asic_state* a, uint16_t addr, uint8_t val) {
 }
 
 // &6C00-&6C0F: DMA. &6C0F is the control/status register (per-channel enable);
-// &6C00+4c holds channel c's source (word-aligned) lo/hi + prescaler
-// (asic.cpp).
+// &6C00+4c holds channel c's source (word-aligned) lo/hi + prescaler.
 void decode_dma(asic_state* a, uint16_t addr, uint8_t val) {
   if (addr == 0x6C0F) {
     for (int c = 0; c < 3; ++c) {
@@ -498,7 +496,7 @@ bool dma_exec(asic_state* a, int c, uint16_t instr) {
   if (opcode & 0x4) {
     // LOOP: count down, and jump back unless that was the last pass - so the
     // block runs NNN times, not NNN+1: a GX4000 draws 9 stripes for REPEAT 9
-    // (a video; AceDL agrees).
+    // (a video; the AceDL emulator agrees).
     if ((instr & 0x0001) && a->dma_loops[c] > 0 && --a->dma_loops[c] > 0)
       a->dma_source[c] = a->dma_loop_addr[c];
     if (instr & 0x0010) a->dma_int[c] = 1;      // INT: raise the channel flag
@@ -508,8 +506,8 @@ bool dma_exec(asic_state* a, int c, uint16_t instr) {
 }
 
 // Mirror a channel's advanced source address + the composite DCSR back into the
-// register page, so a CPU read of &6C00-&6C0F sees the live values (the
-// oracle's write_raw). Offsets are within the &4000 page (&6C00 → 0x2C00).
+// register page, so a CPU read of &6C00-&6C0F sees the live values.
+// Offsets are within the &4000 page (&6C00 → 0x2C00).
 void dma_writeback(asic_state* a, int c) {
   const int base = 0x2C00 + (c << 2);
   a->page[base] = static_cast<uint8_t>(a->dma_source[c] & 0xFF);
@@ -547,9 +545,8 @@ void dma_service(asic_state* a, const Bus* in, Bus* out) {
   }
 
   if (a->dma_phase == DMA_IDLE) {
-    // Legacy oracle: asic_dma_cycle() at CRTC.hsw_count==3 (crtc.cpp) when the
-    // CRTC char clock is on the bus; isolated ASIC unit tests (no CRTC device)
-    // keep the HSYNC-rise trigger from the pre-parity engine.
+    // The DMA's turn comes three characters into HSYNC. Unit tests with no
+    // CRTC on the board have no character clock: the rise starts it there.
     const bool trigger = in->clk.crtc ? hsw3_edge : hsync_rise;
     if (!trigger || a->dma_fired_this_line) return;
     a->dma_fired_this_line = true;
@@ -558,14 +555,14 @@ void dma_service(asic_state* a, const Bus* in, Bus* out) {
     bool need_bus = false;
     for (int c = 0; c < 3; ++c) {
       if (!a->dma_enabled[c]) continue;
-      if (a->dma_pause_ticks[c] > 0) {  // PAUSE ongoing (oracle branch 2)
+      if (a->dma_pause_ticks[c] > 0) {  // PAUSE ongoing
         if (a->dma_tick_cycles[c] < a->dma_prescaler[c]) {
           a->dma_tick_cycles[c]++;
         } else {
           a->dma_tick_cycles[c] = 0;
           a->dma_pause_ticks[c]--;
           // The line the pause runs out on fetches the next instruction
-          // (a GX4000: LOAD + PAUSE 37 + INT = 39 lines, zakcpc HW-32).
+          // (a GX4000: LOAD + PAUSE 37 + INT = 39 lines, HW-32).
           if (a->dma_pause_ticks[c] == 0) need_bus = true;
         }
       } else {
