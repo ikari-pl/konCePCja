@@ -67,8 +67,10 @@ void subcycle_bridge_write_back_discs();
 bool subcycle_bridge_ide_altered();
 
 /* Machine held: fits the Symbiface IDE images g_symbiface names now (the
- * board was switched on after the machine was built). */
-void subcycle_bridge_attach_ide();
+ * board was switched on after the machine was built). A drive that has its
+ * image already keeps it. False: `failed` names an image that was not fitted.
+ */
+bool subcycle_bridge_attach_ide(std::string& failed);
 
 /* Run one emulated frame: rows[16] is the published keyboard matrix (bit
  * clear = pressed); dst receives the picture (scaled blit, may be null);

@@ -471,21 +471,34 @@ void attach_host_tape(Bridge& b) {
 }  // namespace
 
 namespace {
-void attach_sf2_ide(Bridge& b) {  // symbiface-device.md §2
-  const char* const keys[2] = {g_symbiface.ide_master.image_path.c_str(),
-                               g_symbiface.ide_slave.image_path.c_str()};
+bool flush_sf2_ide(Bridge& b);
+
+// Fits the images g_symbiface names (symbiface-device.md §2). A drive that has
+// its image already is left alone: the Device points into it, and it can hold
+// writes its file has not got. False names the image that was not fitted.
+bool attach_sf2_ide(Bridge& b, std::string& failed) {
+  const std::string want[2] = {g_symbiface.ide_master.image_path,
+                               g_symbiface.ide_slave.image_path};
+  bool ok = true;
   for (int d = 0; d < 2; ++d) {
-    if (keys[d][0] == '\0') continue;
-    b.ide_img[d] = read_file(keys[d]);
-    if (b.ide_img[d].size() >= 512) {
-      b.ide_path[d] = keys[d];
-      b.machine.symbiface_attach_ide(d, b.ide_img[d].data(),
-                                     b.ide_img[d].size());
-    } else {
+    if (!b.sf2_ide_loaded) {  // a new machine: what is here was the old one's
       b.ide_img[d].clear();
+      b.ide_path[d].clear();
     }
+    if (want[d].empty() || b.ide_path[d] == want[d]) continue;
+    std::vector<uint8_t> img = read_file(want[d]);
+    if (img.size() < 512 || (!b.ide_img[d].empty() && !flush_sf2_ide(b))) {
+      ok = false;
+      failed = want[d];
+      continue;
+    }
+    b.machine.symbiface_detach_ide(d);
+    b.ide_img[d] = std::move(img);
+    b.ide_path[d] = want[d];
+    b.machine.symbiface_attach_ide(d, b.ide_img[d].data(), b.ide_img[d].size());
   }
   b.sf2_ide_loaded = true;
+  return ok;
 }
 }  // namespace
 
@@ -606,7 +619,11 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     if (g_silicon_disc.data != nullptr)
       b.machine.silicon_disc_load(g_silicon_disc.data, SILICON_DISC_SIZE);
   }
-  if (g_symbiface.enabled && !b.sf2_ide_loaded) attach_sf2_ide(b);
+  if (g_symbiface.enabled && !b.sf2_ide_loaded) {
+    std::string failed;
+    if (!attach_sf2_ide(b, failed))
+      LOG_ERROR("subcycle engine: cannot attach IDE image " << failed);
+  }
 
   b.fb.assign(static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3,
               0);
@@ -1934,26 +1951,32 @@ enum class DiscFate : uint8_t {
 void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate);
 void save_kept_discs(Bridge& b, bool last_chance);
 void apply_pending_media(Bridge& b);
-void flush_sf2_ide(Bridge& b);
 }  // namespace
 
 namespace {
-void flush_sf2_ide(Bridge& b) {
-  if (!b.machine.symbiface_dirty()) return;  // symbiface-device.md §2
+// Images that did not get into their files stay marked as unsaved.
+bool flush_sf2_ide(Bridge& b) {
+  if (!b.machine.symbiface_dirty()) return true;  // symbiface-device.md §2
+  bool ok = true;
   for (int d = 0; d < 2; ++d) {
     if (b.ide_path[d].empty() || b.ide_img[d].empty()) continue;
     FILE* f = fopen(b.ide_path[d].c_str(), "wb");
     if (f == nullptr) {
       LOG_ERROR("subcycle engine: cannot write back IDE image "
                 << b.ide_path[d]);
+      ok = false;
       continue;
     }
     const size_t n = fwrite(b.ide_img[d].data(), 1, b.ide_img[d].size(), f);
-    if (fclose(f) != 0 || n != b.ide_img[d].size())
+    if (fclose(f) != 0 || n != b.ide_img[d].size()) {
       LOG_ERROR("subcycle engine: short write saving IDE " << b.ide_path[d]);
+      ok = false;
+    }
   }
+  if (!ok) return false;
   b.machine.symbiface_mark_clean();
   g_ide_altered.store(false, std::memory_order_relaxed);
+  return true;
 }
 }  // namespace
 
@@ -1961,11 +1984,10 @@ bool subcycle_bridge_ide_altered() {
   return g_ide_altered.load(std::memory_order_relaxed);
 }
 
-void subcycle_bridge_attach_ide() {
+bool subcycle_bridge_attach_ide(std::string& failed) {
   Bridge& b = g_bridge;
-  if (!b.active || !g_symbiface.enabled) return;
-  flush_sf2_ide(b);  // the images are read again from their files
-  attach_sf2_ide(b);
+  if (!b.active || !g_symbiface.enabled) return true;
+  return attach_sf2_ide(b, failed);
 }
 
 void subcycle_bridge_write_back_discs() {

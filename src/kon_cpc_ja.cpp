@@ -3635,14 +3635,15 @@ bool open_ide_images(const t_DeviceConfig& d, std::string& failed) {
 
 bool koncpc_mount_ide_images(std::string& failed) {
   bool const opened = open_ide_images(CPC.devices, failed);
-  if (cpc_with_machine_held([] {
-        subcycle_bridge_attach_ide();
+  bool fitted = true;
+  if (cpc_with_machine_held([&fitted, &failed] {
+        fitted = subcycle_bridge_attach_ide(failed);
         return 0;
       }) != 0) {
     failed = "the hard disc images";
     return false;
   }
-  return opened;
+  return opened && fitted;
 }
 
 void apply_device_config(const t_CPC& CPC) {
