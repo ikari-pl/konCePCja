@@ -452,6 +452,61 @@ void imgui_register_action_commands(CommandPalette& palette) {
 // Theme setup
 // ─────────────────────────────────────────────────
 
+void imgui_apply_theme() {
+  ImGuiStyle& style = ImGui::GetStyle();
+  style.WindowRounding = 6.0f;
+  style.FrameRounding = 4.0f;
+  style.GrabRounding = 3.0f;
+  style.ScrollbarRounding = 4.0f;
+  style.TabRounding = 4.0f;
+  style.WindowBorderSize = 1.0f;
+  style.FrameBorderSize = 1.0f;  // fields and boxes are near the background
+  style.WindowPadding = ImVec2(10, 10);
+  style.FramePadding = ImVec2(6, 4);
+  style.ItemSpacing = ImVec2(8, 6);
+
+  ImVec4* c = style.Colors;
+  // Background: 0x1A1A1E
+  c[ImGuiCol_WindowBg] = ImVec4(0.102f, 0.102f, 0.118f, 1.00f);
+  c[ImGuiCol_PopupBg] = ImVec4(0.120f, 0.120f, 0.140f, 0.95f);
+  c[ImGuiCol_ChildBg] = ImVec4(0.090f, 0.090f, 0.105f, 1.00f);
+  // Text: 0xF0F0F0
+  c[ImGuiCol_Text] = ImVec4(0.941f, 0.941f, 0.941f, 1.00f);
+  c[ImGuiCol_TextDisabled] = ImVec4(0.600f, 0.600f, 0.600f, 1.00f);
+  // Accent amber: 0x8A6A10
+  c[ImGuiCol_Header] = ImVec4(0.541f, 0.416f, 0.063f, 0.40f);
+  c[ImGuiCol_HeaderHovered] = ImVec4(0.541f, 0.416f, 0.063f, 0.60f);
+  c[ImGuiCol_HeaderActive] = ImVec4(0.541f, 0.416f, 0.063f, 0.80f);
+  c[ImGuiCol_Button] = ImVec4(0.541f, 0.416f, 0.063f, 0.45f);
+  c[ImGuiCol_ButtonHovered] = ImVec4(0.600f, 0.480f, 0.100f, 0.70f);
+  c[ImGuiCol_ButtonActive] = ImVec4(0.650f, 0.520f, 0.130f, 0.90f);
+  // Selection blue: 0x3D5AFE
+  c[ImGuiCol_Tab] = ImVec4(0.240f, 0.353f, 0.996f, 0.30f);
+  c[ImGuiCol_TabHovered] = ImVec4(0.240f, 0.353f, 0.996f, 0.60f);
+  c[ImGuiCol_TabSelected] = ImVec4(0.240f, 0.353f, 0.996f, 0.80f);
+  c[ImGuiCol_TabSelectedOverline] = ImVec4(0.240f, 0.353f, 0.996f, 1.00f);
+  // Frame/border
+  c[ImGuiCol_FrameBg] = ImVec4(0.160f, 0.160f, 0.180f, 1.00f);
+  c[ImGuiCol_FrameBgHovered] = ImVec4(0.200f, 0.200f, 0.230f, 1.00f);
+  c[ImGuiCol_FrameBgActive] = ImVec4(0.240f, 0.240f, 0.280f, 1.00f);
+  c[ImGuiCol_Border] = ImVec4(0.430f, 0.430f, 0.490f, 1.00f);
+  c[ImGuiCol_TitleBg] = ImVec4(0.080f, 0.080f, 0.100f, 1.00f);
+  c[ImGuiCol_TitleBgActive] = ImVec4(0.120f, 0.120f, 0.150f, 1.00f);
+  c[ImGuiCol_ScrollbarBg] = ImVec4(0.080f, 0.080f, 0.100f, 0.60f);
+  c[ImGuiCol_ScrollbarGrab] = ImVec4(0.300f, 0.300f, 0.350f, 0.80f);
+  c[ImGuiCol_CheckMark] = ImVec4(0.930f, 0.740f, 0.250f, 1.00f);
+  c[ImGuiCol_SliderGrab] = ImVec4(0.780f, 0.610f, 0.180f, 1.00f);
+  c[ImGuiCol_SliderGrabActive] = ImVec4(0.930f, 0.740f, 0.250f, 1.00f);
+  c[ImGuiCol_Separator] = ImVec4(0.300f, 0.300f, 0.350f, 0.50f);
+
+  // When viewports are enabled, platform windows should not have rounded
+  // corners
+  if (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+    style.WindowRounding = 0.0f;
+    c[ImGuiCol_WindowBg].w = 1.0f;
+  }
+}
+
 void imgui_init_ui() {
   // Merge transport symbol glyphs from system font into default font
   ImGuiIO& io = ImGui::GetIO();
@@ -501,58 +556,7 @@ void imgui_init_ui() {
   // Last, so that a system font's version of a symbol wins where there is one.
   ui_symbols_merge(io.Fonts);
 
-  ImGuiStyle& style = ImGui::GetStyle();
-  style.WindowRounding = 6.0f;
-  style.FrameRounding = 4.0f;
-  style.GrabRounding = 3.0f;
-  style.ScrollbarRounding = 4.0f;
-  style.TabRounding = 4.0f;
-  style.WindowBorderSize = 1.0f;
-  style.FrameBorderSize = 0.0f;
-  style.WindowPadding = ImVec2(10, 10);
-  style.FramePadding = ImVec2(6, 4);
-  style.ItemSpacing = ImVec2(8, 6);
-
-  ImVec4* c = style.Colors;
-  // Background: 0x1A1A1E
-  c[ImGuiCol_WindowBg] = ImVec4(0.102f, 0.102f, 0.118f, 1.00f);
-  c[ImGuiCol_PopupBg] = ImVec4(0.120f, 0.120f, 0.140f, 0.95f);
-  c[ImGuiCol_ChildBg] = ImVec4(0.090f, 0.090f, 0.105f, 1.00f);
-  // Text: 0xF0F0F0
-  c[ImGuiCol_Text] = ImVec4(0.941f, 0.941f, 0.941f, 1.00f);
-  c[ImGuiCol_TextDisabled] = ImVec4(0.500f, 0.500f, 0.500f, 1.00f);
-  // Accent amber: 0x8A6A10
-  c[ImGuiCol_Header] = ImVec4(0.541f, 0.416f, 0.063f, 0.40f);
-  c[ImGuiCol_HeaderHovered] = ImVec4(0.541f, 0.416f, 0.063f, 0.60f);
-  c[ImGuiCol_HeaderActive] = ImVec4(0.541f, 0.416f, 0.063f, 0.80f);
-  c[ImGuiCol_Button] = ImVec4(0.541f, 0.416f, 0.063f, 0.45f);
-  c[ImGuiCol_ButtonHovered] = ImVec4(0.600f, 0.480f, 0.100f, 0.70f);
-  c[ImGuiCol_ButtonActive] = ImVec4(0.650f, 0.520f, 0.130f, 0.90f);
-  // Selection blue: 0x3D5AFE
-  c[ImGuiCol_Tab] = ImVec4(0.240f, 0.353f, 0.996f, 0.30f);
-  c[ImGuiCol_TabHovered] = ImVec4(0.240f, 0.353f, 0.996f, 0.60f);
-  c[ImGuiCol_TabSelected] = ImVec4(0.240f, 0.353f, 0.996f, 0.80f);
-  c[ImGuiCol_TabSelectedOverline] = ImVec4(0.240f, 0.353f, 0.996f, 1.00f);
-  // Frame/border
-  c[ImGuiCol_FrameBg] = ImVec4(0.160f, 0.160f, 0.180f, 1.00f);
-  c[ImGuiCol_FrameBgHovered] = ImVec4(0.200f, 0.200f, 0.230f, 1.00f);
-  c[ImGuiCol_FrameBgActive] = ImVec4(0.240f, 0.240f, 0.280f, 1.00f);
-  c[ImGuiCol_Border] = ImVec4(0.300f, 0.300f, 0.350f, 0.50f);
-  c[ImGuiCol_TitleBg] = ImVec4(0.080f, 0.080f, 0.100f, 1.00f);
-  c[ImGuiCol_TitleBgActive] = ImVec4(0.120f, 0.120f, 0.150f, 1.00f);
-  c[ImGuiCol_ScrollbarBg] = ImVec4(0.080f, 0.080f, 0.100f, 0.60f);
-  c[ImGuiCol_ScrollbarGrab] = ImVec4(0.300f, 0.300f, 0.350f, 0.80f);
-  c[ImGuiCol_CheckMark] = ImVec4(0.541f, 0.416f, 0.063f, 1.00f);
-  c[ImGuiCol_SliderGrab] = ImVec4(0.541f, 0.416f, 0.063f, 0.80f);
-  c[ImGuiCol_SliderGrabActive] = ImVec4(0.650f, 0.520f, 0.130f, 1.00f);
-  c[ImGuiCol_Separator] = ImVec4(0.300f, 0.300f, 0.350f, 0.50f);
-
-  // When viewports are enabled, platform windows should not have rounded
-  // corners
-  if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
-    style.WindowRounding = 0.0f;
-    c[ImGuiCol_WindowBg].w = 1.0f;
-  }
+  imgui_apply_theme();
 
   // Register command palette entries from menu actions
   g_command_palette.clear_commands();
@@ -615,7 +619,7 @@ void imgui_init_ui() {
       "Drive Sound Lab", "Tune procedural drive/tape sound effects", "",
       []() { g_devtools_ui.toggle_window("drive_sound_lab"); });
   g_command_palette.register_command(
-      "Serial Terminal", "Show serial terminal window", "F3", []() {
+      "Serial Terminal", "Show serial terminal window", "", []() {
         imgui_state.show_serial_terminal = !imgui_state.show_serial_terminal;
       });
   g_command_palette.register_command(
@@ -623,6 +627,10 @@ void imgui_init_ui() {
       []() {
         imgui_state.show_plotter_preview = !imgui_state.show_plotter_preview;
       });
+  for (int i = 0; i < koncpc_help_item_count(); ++i) {
+    g_command_palette.register_command(koncpc_help_item_label(i), "Help", "",
+                                       [i]() { koncpc_help_open(i); });
+  }
   imgui_register_update_command(g_command_palette);
 }
 
@@ -717,9 +725,9 @@ void imgui_render_ui() {
   {
     ImGuiIO const& io = ImGui::GetIO();
     float const dt = io.DeltaTime;
-    float yOffset = 40.0f;  // bottom margin
-    float const xMargin = 16.0f;
-    float const maxWidth = 360.0f;
+    float yOffset = ui_dpi_px(40.0f);  // bottom margin
+    float const xMargin = ui_dpi_px(16.0f);
+    float const maxWidth = ui_dpi_px(360.0f);
 
     // Any thread may add a toast (a reset over the text IPC does): age them
     // and take a copy under the lock, then draw the copy (beads-um90).
@@ -1462,6 +1470,30 @@ extern "C" void koncpc_open_settings_tab(int tab) {
   s_pending_options_tab = static_cast<OptionsTab>(tab);
 }
 
+namespace {
+struct HelpItem {
+  const char* label;
+  const char* url;  // nullptr: the shortcuts window
+};
+constexpr HelpItem kHelpItems[] = {
+    {"User Manual", "https://koncepcja.link/koncepcja_manual.html"},
+    {"Keyboard Shortcuts...", nullptr},
+};
+}  // namespace
+
+extern "C" int koncpc_help_item_count() { return IM_ARRAYSIZE(kHelpItems); }
+extern "C" const char* koncpc_help_item_label(int i) {
+  return i >= 0 && i < IM_ARRAYSIZE(kHelpItems) ? kHelpItems[i].label : "";
+}
+extern "C" void koncpc_help_open(int i) {
+  if (i < 0 || i >= IM_ARRAYSIZE(kHelpItems)) return;
+  if (kHelpItems[i].url == nullptr) {
+    imgui_state.show_shortcuts = true;
+  } else if (!SDL_OpenURL(kHelpItems[i].url)) {
+    imgui_toast_error(std::string("Could not open the browser. The manual: ") +
+                      kHelpItems[i].url);
+  }
+}
 
 extern "C" void koncpc_open_command_palette() { g_command_palette.open(); }
 
@@ -2029,6 +2061,14 @@ void imgui_render_menubar() {
     ImGui::EndMenu();
   }
 
+  // ── Help ──
+  if (ImGui::BeginMenu("Help")) {
+    for (int i = 0; i < koncpc_help_item_count(); ++i) {
+      if (ImGui::MenuItem(koncpc_help_item_label(i))) koncpc_help_open(i);
+    }
+    ImGui::EndMenu();
+  }
+
   ImGui::EndMainMenuBar();
 }
 }  // namespace
@@ -2041,14 +2081,13 @@ int imgui_topbar_height() {
   return static_cast<int>(s_menubar_h) + s_main_topbar_h + s_devtools_bar_h;
 }
 
-namespace {
-void render_layout_dropdown() {
+void imgui_render_layout_dropdown() {
   if (!imgui_state.show_layout_dropdown) return;
 
   // Position below the Layout button, clamped to stay within the main viewport
   {
     ImGuiViewport const* mvp = ImGui::GetMainViewport();
-    float const dd_w = 220.0f;
+    float const dd_w = ui_dpi_px(220.0f);
     float x = s_layout_btn_pos.x;
     float const right_edge = mvp->Pos.x + mvp->Size.x;
     if (x + dd_w > right_edge) x = right_edge - dd_w;
@@ -2066,9 +2105,11 @@ void render_layout_dropdown() {
                       ImVec2(ui_dpi_px(8), ui_dpi_px(6)));
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f);
   if (ImGui::Begin("##LayoutDropdown", nullptr, dd_flags)) {
-    // Close when clicking outside
+    // Close when clicking outside. A click in one of its own submenus or in
+    // the Save Layout popup is not outside.
     if (!ImGui::IsWindowHovered(
             ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) &&
         ImGui::IsMouseClicked(0)) {
       imgui_state.show_layout_dropdown = false;
     }
@@ -2165,7 +2206,7 @@ void render_layout_dropdown() {
         CPC.cpc_screen_scale = t_CPC::ScreenScale::X3;
     }
 
-    // Save Layout popup (modal, so it won't have focus issues)
+    // Save Layout popup
     {
       static char save_name[64] = "";
       static std::string save_error;
@@ -2226,7 +2267,6 @@ void render_layout_dropdown() {
   ImGui::End();
   ImGui::PopStyleVar(2);
 }
-}  // namespace
 
 // ─────────────────────────────────────────────────
 // Updates: topbar notice, consent prompt, Settings group, palette entry
@@ -2591,7 +2631,7 @@ void imgui_render_topbar() {
   ImGui::PopStyleVar(4);
 
   // ── Layout dropdown window (rendered outside topbar) ──
-  render_layout_dropdown();
+  imgui_render_layout_dropdown();
 }
 }  // namespace
 
@@ -3940,6 +3980,41 @@ void imgui_render_about() {
                       host_chord_label(HostChord::SaveSnapshot).c_str());
     ImGui::Spacing();
     if (ImGui::Button("OK", ImVec2(ui_dpi_px(120), ui_dpi_px(0)))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("User Manual", ImVec2(ui_dpi_px(120), ui_dpi_px(0)))) {
+      koncpc_help_open(0);
+    }
+    ImGui::EndPopup();
+  }
+
+  // --- Every shortcut, from the list the menus are made of ---
+  if (imgui_state.show_shortcuts) {
+    ImGui::OpenPopup("Keyboard Shortcuts");
+    imgui_state.show_shortcuts = false;
+  }
+  if (ImGui::BeginPopupModal("Keyboard Shortcuts", nullptr,
+                             ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginTable("shortcuts", 2, ImGuiTableFlags_SizingFixedFit)) {
+      auto row = [](const std::string& keys, const char* what) {
+        if (keys.empty()) return;
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(keys.c_str());
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(what);
+      };
+      for (const MenuAction& a : koncpc_menu_actions()) {
+        if (a.title[0] != '\0') row(koncpc_action_shortcut(a.action), a.title);
+      }
+      row(host_chord_label(HostChord::CommandPalette), "Command Palette");
+      row(host_chord_label(HostChord::OpenDisk), "Load Disk A...");
+      row(host_chord_label(HostChord::SaveSnapshot), "Save Snapshot...");
+      ImGui::EndTable();
+    }
+    ImGui::Spacing();
+    if (ImGui::Button("Close", ImVec2(ui_dpi_px(120), 0))) {
       ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
@@ -6299,10 +6374,8 @@ void serial_terminal_send(const char* text) {
   if (!g_serial_interface.host_wired()) return;
   size_t const n = strlen(text);
   g_serial_interface.queue_rx(reinterpret_cast<const uint8_t*>(text), n);
-  for (size_t i = 0; i < n; i++) {
-    if (s_serial_term.tx_buffer.size() < SerialTerminalState::BUFFER_SIZE)
-      s_serial_term.tx_buffer.push_back(static_cast<uint8_t>(text[i]));
-  }
+  s_serial_term.tx_buffer.insert(s_serial_term.tx_buffer.end(), text, text + n);
+  keep_newest(s_serial_term.tx_buffer, SerialTerminalState::BUFFER_SIZE);
 }
 }  // namespace
 
@@ -6316,8 +6389,7 @@ void imgui_render_serial_terminal() {
 
   // What the CPC sent since last frame (SerialInterface::host_tx mirrors it).
   g_serial_interface.drain_monitor(s_serial_term.rx_buffer);
-  if (s_serial_term.rx_buffer.size() > SerialTerminalState::BUFFER_SIZE)
-    s_serial_term.rx_buffer.resize(SerialTerminalState::BUFFER_SIZE);
+  keep_newest(s_serial_term.rx_buffer, SerialTerminalState::BUFFER_SIZE);
 
   // Status bar: the board's card, as the CPC sees it at $FADE
   const Rs232Regs card = serial_card_regs();
@@ -6352,9 +6424,11 @@ void imgui_render_serial_terminal() {
 
   // Data display
   {
-    ImGui::BeginChild("##serial_data",
-                      ImVec2(0, -ImGui::GetFrameHeightWithSpacing() - 30),
-                      true);
+    ImGui::BeginChild(
+        "##serial_data",
+        ImVec2(0, -ImGui::GetFrameHeightWithSpacing() - ui_dpi_px(30.0f)), true,
+        s_serial_term.wrap_lines ? ImGuiWindowFlags_None
+                                 : ImGuiWindowFlags_HorizontalScrollbar);
 
     // Display RX buffer
     if (s_serial_term.show_hex) {
@@ -6377,7 +6451,11 @@ void imgui_render_serial_terminal() {
         char const c = (b >= 32 && b < 127) ? b : '.';
         ascii_str += c;
       }
-      ImGui::TextWrapped("%s", ascii_str.c_str());
+      if (s_serial_term.wrap_lines) {
+        ImGui::TextWrapped("%s", ascii_str.c_str());
+      } else {
+        ImGui::TextUnformatted(ascii_str.c_str());
+      }
     }
 
     if (s_serial_term.auto_scroll) {
@@ -6390,7 +6468,7 @@ void imgui_render_serial_terminal() {
   ImGui::Separator();
   ImGui::Text("TX Buffer: %zu bytes", s_serial_term.tx_buffer.size());
 
-  ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 80.0f);
+  ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ui_dpi_px(190.0f));
   if (ImGui::InputText("##serial_input", s_serial_term.input_buf,
                        sizeof(s_serial_term.input_buf),
                        ImGuiInputTextFlags_EnterReturnsTrue)) {

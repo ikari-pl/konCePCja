@@ -5,6 +5,7 @@
 #include <string>
 
 #include "imgui.h"
+#include "imgui_ui.h"
 #include "search_engine.h"
 
 CommandPalette g_command_palette;
@@ -126,8 +127,8 @@ void CommandPalette::render() {
   ImVec2 const origin = viewport->Pos;
   ImVec2 const display_size = viewport->Size;
 
-  float const palette_w = std::min(600.0f, display_size.x * 0.8f);
-  float const palette_h = std::min(400.0f, display_size.y * 0.7f);
+  float const palette_w = std::min(ui_dpi_px(600.0f), display_size.x * 0.8f);
+  float const palette_h = std::min(ui_dpi_px(400.0f), display_size.y * 0.7f);
   ImVec2 const pos(origin.x + ((display_size.x - palette_w) * 0.5f),
                    origin.y + (display_size.y * 0.15f));
   ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
@@ -212,7 +213,8 @@ void CommandPalette::render() {
 
       ImGui::PushID(static_cast<int>(i));
       ImGui::BeginDisabled(!available);
-      if (ImGui::Selectable("##cmd", is_selected, 0, ImVec2(0, 24)) &&
+      if (ImGui::Selectable("##cmd", is_selected, 0,
+                            ImVec2(0, ui_dpi_px(24.0f))) &&
           run(*cmd)) {
         ImGui::EndDisabled();
         ImGui::PopID();
@@ -273,7 +275,7 @@ void CommandPalette::render() {
     ImGui::BeginChild("##IpcOutput", ImVec2(0, 0), ImGuiChildFlags_Borders);
     for (const auto& line : ipc_output_lines_) {
       if (line.size() > 1 && line[0] == '>') {
-        ImGui::TextColored(ImVec4(0.541f, 0.416f, 0.063f, 1.0f), "%s",
+        ImGui::TextColored(ImVec4(0.93f, 0.74f, 0.25f, 1.0f), "%s",
                            line.c_str());
       } else {
         ImGui::TextWrapped("%s", line.c_str());

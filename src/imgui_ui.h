@@ -30,10 +30,14 @@ inline float ui_dpi_px(float px) {
 }
 
 void imgui_init_ui();
+// The colours and sizes every window is drawn with; part of imgui_init_ui().
+void imgui_apply_theme();
 // The on-screen CPC keyboard; exposed for the render tests.
 void imgui_render_vkeyboard();
 // The status bar; exposed for the render tests.
 void imgui_render_statusbar();
+// The topbar's Layout menu; exposed for the render tests.
+void imgui_render_layout_dropdown();
 
 // Call from every SDL file dialog callback, with the list SDL gave it. SDL
 // may run that callback on a thread of its own, so `on_pick` is kept and runs
@@ -43,6 +47,7 @@ void imgui_dialog_closed(const char* const* filelist,
                          std::function<void(const std::string&)> on_pick);
 // Runs what the closed dialogs left; imgui_render_ui() calls it every frame.
 void imgui_run_dialog_results();
+
 void imgui_render_ui();
 // Blocks (bounded by Step Out's own 5s timeout) until a Step Out that was
 // dispatched to a background thread has finished, so the app never tears
