@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -262,3 +263,63 @@ TEST(HostPresentFree, IntensityAbove100IsFull) {
   free_dst(da);
   free_dst(db);
 }
+
+// The green tube follows the two brightness tables of the CPC's 27 colours.
+extern double colours_rgb[32][3];
+extern double* video_get_green_palette(int mode);
+
+TEST(HostPresentTube, GreenMatchesTheBrightnessTables) {
+  for (int mode = 0; mode < 2; ++mode) {
+    PresentParams p;
+    p.green = true;
+    p.green_libretro = mode == 1;
+    p.green_blue_percent = 50;
+    for (int n = 0; n < 32; ++n) {
+      uint8_t src[3];
+      for (int c = 0; c < 3; ++c)
+        src[c] = static_cast<uint8_t>((colours_rgb[n][c] * 255) + 0.5);
+      uint8_t dst[3] = {1, 1, 1};
+      host_apply_tube_rgb24(src, dst, 1, p);
+      int const want = std::min(
+          static_cast<int>(video_get_green_palette(mode)[n] * 255), 255);
+      EXPECT_EQ(0, dst[0]) << "colour " << n;
+      EXPECT_NEAR(want, dst[1], 1) << "mode " << mode << " colour " << n;
+      EXPECT_NEAR(want / 2, dst[2], 1) << "mode " << mode << " colour " << n;
+    }
+  }
+}
+
+TEST(HostPresentTube, IntensityScalesAndStopsAtFull) {
+  uint8_t const src[6] = {0, 100, 200, 10, 20, 255};
+  uint8_t dst[6] = {};
+  PresentParams p;
+  p.intensity = 5;
+  host_apply_tube_rgb24(src, dst, 2, p);
+  EXPECT_EQ((std::vector<uint8_t>{0, 50, 100, 5, 10, 127}),
+            std::vector<uint8_t>(dst, dst + 6));
+  p.intensity = 15;
+  host_apply_tube_rgb24(src, dst, 2, p);
+  EXPECT_EQ((std::vector<uint8_t>{0, 150, 255, 15, 30, 255}),
+            std::vector<uint8_t>(dst, dst + 6));
+}
+
+#ifdef KONCPC_SDL
+TEST(HostPresentTube, TheWindowPictureTurnsGreen) {
+  std::vector<uint8_t> const frame(static_cast<size_t>(kFbW) * kFbH * 3, 200);
+  SDL_Surface* dst = SDL_CreateSurface(kFbW, kFbH, SDL_PIXELFORMAT_RGBA32);
+  ASSERT_NE(nullptr, dst);
+  HostPresenter presenter;
+  PresentParams p;
+  p.green = true;
+  host_present_frame(presenter, frame.data(), dst, p);
+  Uint8 r = 1;
+  Uint8 g = 0;
+  Uint8 b = 1;
+  ASSERT_TRUE(
+      SDL_ReadSurfacePixel(dst, kFbW / 2, kFbH / 2, &r, &g, &b, nullptr));
+  EXPECT_EQ(0, r);
+  EXPECT_GT(g, 100);
+  EXPECT_EQ(0, b);
+  SDL_DestroySurface(dst);
+}
+#endif

@@ -35,6 +35,48 @@ void host_apply_scanlines_rgb24(uint8_t* pixels, int width, int height,
   }
 }
 
+void host_apply_tube_rgb24(const uint8_t* src, uint8_t* dst, size_t pixels,
+                           const PresentParams& params) {
+  double const gain =
+      params.intensity == 0 ? 1.0 : static_cast<double>(params.intensity) / 10;
+  if (!params.green) {
+    std::array<uint8_t, 256> level{};
+    for (size_t v = 0; v < level.size(); ++v) {
+      level[v] =
+          static_cast<uint8_t>(std::min(static_cast<double>(v) * gain, 255.0));
+    }
+    std::transform(src, src + (pixels * 3), dst,
+                   [&level](uint8_t v) { return level[v]; });
+    return;
+  }
+  // Brightness = base + r*R + g*G + b*B, with the channels in 0..1.
+  struct Luma {
+    double base, r, g, b;
+  };
+  constexpr Luma kClassic{0.1569, 0.1882, 0.5647, 0.0627};
+  constexpr Luma kLibretro{0.1210, 0.2184, 0.5742, 0.1164};
+  Luma const& luma = params.green_libretro ? kLibretro : kClassic;
+  // 16.16 fixed point: three look-ups and two adds per pixel.
+  std::array<std::array<uint32_t, 256>, 3> part{};
+  double const unit = gain * 65536.0;
+  for (size_t v = 0; v < 256; ++v) {
+    double const level = static_cast<double>(v) * unit;
+    part[0][v] =
+        static_cast<uint32_t>((luma.base * 255 * unit) + (luma.r * level));
+    part[1][v] = static_cast<uint32_t>(luma.g * level);
+    part[2][v] = static_cast<uint32_t>(luma.b * level);
+  }
+  uint32_t const blue = std::min(params.green_blue_percent, 100u);
+  for (size_t i = 0; i < pixels * 3; i += 3) {
+    uint32_t const sum =
+        part[0][src[i]] + part[1][src[i + 1]] + part[2][src[i + 2]];
+    uint32_t const green = std::min<uint32_t>(sum >> 16, 255);
+    dst[i] = 0;
+    dst[i + 1] = static_cast<uint8_t>(green);
+    dst[i + 2] = static_cast<uint8_t>(green * blue / 100);
+  }
+}
+
 namespace {
 
 // The largest centred window of the frame the destination holds at an
@@ -89,6 +131,7 @@ void HostPresenter::reset() {
   if (scanline_fbconv_ != nullptr) SDL_DestroySurface(scanline_fbconv_);
   scanline_fbconv_ = nullptr;
   scanline_fb_.clear();
+  tube_fb_.clear();
   if (fbconv_ != nullptr) SDL_DestroySurface(fbconv_);
   fbconv_ = nullptr;
 }
@@ -96,6 +139,14 @@ void HostPresenter::reset() {
 void host_present_frame(HostPresenter& p, const uint8_t* rgb24,
                         HostSurface* dst, const PresentParams& params) {
   if (dst == nullptr || rgb24 == nullptr) return;
+
+  if (params.green || (params.intensity != 0 && params.intensity != 10)) {
+    constexpr size_t kPixels =
+        static_cast<size_t>(kHostFrameWidth) * kHostFrameHeight;
+    p.tube_fb_.resize(kPixels * 3);
+    host_apply_tube_rgb24(rgb24, p.tube_fb_.data(), kPixels, params);
+    rgb24 = p.tube_fb_.data();
+  }
 
   if (p.src_surface_ == nullptr || p.src_pixels_ != rgb24) {
     if (p.src_surface_ != nullptr) SDL_DestroySurface(p.src_surface_);
