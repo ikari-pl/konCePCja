@@ -13,10 +13,15 @@
 == Overview
 
 #idx("DevTools")The developer tools open as a set of dockable windows over the
-CPC display. Core windows open automatically the first time you press #fkey[F12];
+CPC display. The first time you press #fkey[F12], Registers, Disassembly and Stack open;
 the rest are reached from the DevTools toolbar. Pressing #fkey[F12] again hides
 them all, and the next time they come back as they were, also when a breakpoint
 brings them up.
+
+You can drag the windows out of the main window, onto another screen for example.
+Linux desktops that use Wayland do not allow that: there the windows stay inside
+the main window. Start the emulator with `SDL_VIDEODRIVER=x11 koncepcja` to move
+them out.
 
 #figure(image("../images/emulator-devtools.png", width: 95%), caption: [The developer tools in action: the toolbar across the top, with the live stack window over the running CPC display])
 

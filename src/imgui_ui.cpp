@@ -5464,6 +5464,10 @@ void imgui_render_devtools() {
       g_devtools_ui.toggle_window("stack");
     }
     devtools_first_open = false;
+    if (const char* hint = devtools_confined_hint(SDL_GetCurrentVideoDriver());
+        hint != nullptr) {
+      imgui_toast_info(hint);
+    }
   }
 
   ImGuiViewport const* vp = ImGui::GetMainViewport();

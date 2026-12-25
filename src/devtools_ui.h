@@ -78,10 +78,7 @@ class DevToolsUI {
   // Returns the array of all window key strings (NUM_WINDOWS entries).
   static const char* const* all_window_keys(int* count);
 
-  // Returns the "core debugging window set" — the windows that DevTools
-  // auto-opens on first F12 and that the Debug workspace preset docks.
-  // Single source of truth so the auto-open path and the preset can't drift
-  // (beads-igq).  Array is null-terminated and static.
+  // The windows the Debug workspace preset docks. Null-terminated, static.
   static const char* const* core_debug_window_keys();
 
   // Open the core debugging window set (registers/disassembly/stack/...).

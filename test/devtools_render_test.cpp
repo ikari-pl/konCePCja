@@ -1240,6 +1240,55 @@ class DebuggerKeys : public ::testing::Test {
 };
 }  // namespace
 
+// The windows the first F12 opens, at 100 % and at 200 %.
+TEST(DevToolsPlacement, TheFirstWindowsStandSideBySide) {
+  TestRam const ram;
+  for (float const scale : {1.0f, 2.0f}) {
+    HeadlessImGui gui;
+    ImGui::GetIO().DisplaySize = ImVec2(1600.0f * scale, 1000.0f * scale);
+    ImGui::GetStyle().FontScaleDpi = scale;
+    DevToolsUI dt;
+    for (const char* key : {"registers", "disassembly", "stack"}) {
+      *dt.window_ptr(key) = true;
+    }
+    gui.settled_frames([&] { dt.render(); });
+    ImGuiWindow const* const regs = ImGui::FindWindowByName("Registers");
+    ImGuiWindow const* const code = ImGui::FindWindowByName("Disassembly");
+    ImGuiWindow const* const stack = ImGui::FindWindowByName("Stack");
+    ASSERT_TRUE(regs != nullptr && code != nullptr && stack != nullptr);
+    EXPECT_FALSE(regs->Rect().Overlaps(code->Rect())) << scale;
+    EXPECT_FALSE(code->Rect().Overlaps(stack->Rect())) << scale;
+    EXPECT_FLOAT_EQ(340.0f * scale, regs->Size.x);
+  }
+}
+
+// Without windows of their own (Wayland, the CPU renderers) they start inside
+// the main window, however small it is.
+TEST(DevToolsPlacement, AWindowThatCannotLeaveTheMainOneStartsInsideIt) {
+  TestRam const ram;
+  HeadlessImGui gui;
+  ImGui::GetIO().DisplaySize = ImVec2(800.0f, 600.0f);
+  DevToolsUI dt;
+  *dt.window_ptr("stack") = true;
+  gui.settled_frames([&] { dt.render(); });
+  ImGuiWindow const* const stack = ImGui::FindWindowByName("Stack");
+  ASSERT_NE(nullptr, stack);
+  EXPECT_LE(stack->Pos.x + stack->Size.x, 800.0f);
+}
+
+TEST(TextSize, ScalesTheInterfaceOnTopOfTheDisplayScale) {
+  HeadlessImGui const gui;
+  ImGuiUiHost host;
+  unsigned const saved = CPC.ui_text_size;
+  CPC.ui_text_size = 150;
+  host.set_display_scale(2.0f);
+  EXPECT_FLOAT_EQ(3.0f, ImGui::GetStyle().FontScaleDpi);
+  CPC.ui_text_size = 100;
+  host.set_display_scale(2.0f);
+  EXPECT_FLOAT_EQ(2.0f, ImGui::GetStyle().FontScaleDpi);
+  CPC.ui_text_size = saved;
+}
+
 TEST_F(DebuggerKeys, AreKeptFromTheEmulatorWhileDevToolsHasTheKeyboard) {
   focus("Registers");
   EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F5)));
