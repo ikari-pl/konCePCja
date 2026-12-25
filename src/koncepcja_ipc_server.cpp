@@ -62,6 +62,7 @@
 #include "host_surface.h"
 #include "http_guard.h"
 #include "imgui_ui_testable.h"
+#include "ipc_args_testable.h"
 #include "ipc_config_save_testable.h"
 #include "ipc_mru.h"
 #include "iui_host.h"
@@ -120,14 +121,22 @@ extern byte bit_values[];
 
 // Parse a number from an IPC argument string.
 // Accepts CPC-style hex prefixes ($, &, #), C-style 0x, bare decimal,
-// and bare hex as fallback (e.g. "C004" → 0xC004).
+// and bare hex as fallback (e.g. "C004" → 0xC004). The whole string must be the
+// number: "$BB5Q" is a typing mistake, not $BB5.
 // Throws std::invalid_argument with the original string on failure.
 namespace {
 template <typename T, T (*Conv)(const std::string&, size_t*, int)>
 T parse_num_impl(const std::string& s) {
   if (s.empty()) throw std::invalid_argument("empty string");
-  if (s[0] == '$' || s[0] == '&' || s[0] == '#')
-    return Conv(s.substr(1), nullptr, 16);
+  if (s[0] == '$' || s[0] == '&' || s[0] == '#') {
+    try {
+      size_t pos = 0;
+      T v = Conv(s.substr(1), &pos, 16);
+      if (pos == s.size() - 1) return v;
+    } catch (const std::logic_error&) {
+    }
+    throw std::invalid_argument(s);
+  }
   // Try base-0 auto-detect first (handles 0x, 0, decimal)
   try {
     size_t pos = 0;
@@ -1578,6 +1587,7 @@ void init_command_registry() {
       "Access emulated memory",
       "Allows direct manipulation of the 64K/128K RAM space.\n"
       "  read: Returns <len> bytes starting at <addr> as a hex string.\n"
+      "  Hex data is two digits per byte (C30040, C3 00 40 or 0xC3).\n"
       "  write: Writes the provided <hex> string into memory starting at "
       "<addr>. ALWAYS the banked RAM byte, never a paged-in ROM -- like a\n"
       "         real mreq write, and unlike read/disasm, which show the ROM\n"
@@ -2140,17 +2150,15 @@ void breakpoint_hit_hook(word pc, bool watchpoint, uint64_t arming_generation) {
 
 // Split a line on semicolons for command chaining (e.g. "pause; bp add $4000;
 // run"). Trims leading/trailing whitespace from each segment. Skips empty
-// segments.
+// segments. A ';' inside a double-quoted word does not split.
 std::vector<std::string> split_semicolons(const std::string& s) {
   std::vector<std::string> out;
   size_t start = 0;
   while (start < s.size()) {
-    size_t pos = s.find(';', start);
-    if (pos == std::string::npos) pos = s.size();
     // Trim leading whitespace from the segment -- harmless, and needed for
     // a consistent command-keyword match just below.
     size_t seg_start = start;
-    while (seg_start < pos && (s[seg_start] == ' ' || s[seg_start] == '\t'))
+    while (seg_start < s.size() && ipc_args::is_blank(s[seg_start]))
       seg_start++;
     // `input type <text>` and `autotype <text>` consume the REST OF THE
     // LINE verbatim as their text argument (see their handlers: they find
@@ -2167,6 +2175,7 @@ std::vector<std::string> split_semicolons(const std::string& s) {
         s.compare(seg_start, 9, "autotype ") == 0 ||
         // A --connect frontend's own (connect_mode.cpp).
         s.compare(seg_start, 12, "remote type ") == 0;
+    size_t const pos = ipc_args::command_end(s, seg_start, is_raw_text_command);
     size_t seg_end = pos;
     if (!is_raw_text_command) {
       while (seg_end > seg_start &&
@@ -2181,21 +2190,49 @@ std::vector<std::string> split_semicolons(const std::string& s) {
 }
 
 std::vector<std::string> split_ws(const std::string& s) {
-  std::vector<std::string> out;
-  std::string cur;
-  for (char const c : s) {
-    if (c == ' ' || c == '\t') {
-      if (!cur.empty()) {
-        out.push_back(cur);
-        cur.clear();
-      }
-    } else {
-      cur.push_back(c);
-    }
-  }
-  if (!cur.empty()) out.push_back(cur);
-  return out;
+  return ipc_args::split_words(s);
 }
+
+// Why a command that takes a path refuses words it has no use for: a path with
+// a space in it used to be cut there, and the command wrote to the wrong file.
+constexpr const char* kSurplusWords =
+    "ERR 400 too-many-words (put a path that has spaces in double quotes)\n";
+
+// A word an `add` command has no meaning for: refused, not skipped, so a
+// breakpoint is never armed as something other than what was typed.
+std::string unknown_word(const std::string& word) {
+  return "ERR 400 unknown-word '" + word + "'\n";
+}
+constexpr const char* kBadPassCount = "ERR 400 pass must be 0 or more\n";
+constexpr const char* kEmptyCondition = "ERR 400 bad-expr: empty condition\n";
+
+// A sector id as the disc tools print it: hex, with or without a prefix.
+std::optional<uint8_t> parse_sector_id(const std::string& word) {
+  std::string const digits = word.size() == 1 ? "0" + word : word;
+  auto const byte_value = ipc_args::parse_hex_bytes({digits}, 0);
+  if (!byte_value || byte_value->size() != 1) return std::nullopt;
+  return static_cast<uint8_t>(byte_value->front());
+}
+
+// Reads the rest of `in`. False on a read error; the stream's iterators would
+// throw it instead (libstdc++, for one, opens a directory and then fails).
+template <typename Bytes>
+bool read_rest(std::ifstream& in, Bytes& out) {
+  char chunk[4096];
+  while (in) {
+    in.read(chunk, sizeof(chunk));
+    out.insert(out.end(), chunk, chunk + in.gcount());
+  }
+  return !in.bad();
+}
+
+constexpr const char* kDiskNewUsage =
+    "ERR 400 usage: disk new <path> [format] [sector|flux] [--force]\n";
+
+constexpr const char* kBadHex =
+    "ERR 400 bad-hex (two hex digits per byte, e.g. C3 0040 or 0xC3)\n";
+constexpr const char* kBadHexPattern =
+    "ERR 400 bad-hex (two hex digits per byte, ?? for any byte)\n";
 
 std::string handle_command(const std::string& line) {
   std::call_once(g_ipc_init_once, init_command_registry);
@@ -2244,7 +2281,9 @@ std::string handle_command(const std::string& line) {
           << "  Protocol: persistent connections, ';' chains commands, "
              "'disconnect' closes.\n"
           << "  Numbers: 0x, $, &, # hex prefixes accepted (e.g. $C000, &4000, "
-             "#BB5A).\n";
+             "#BB5A).\n"
+          << "  Paths with spaces: in double quotes (load \"My "
+             "Games/a.dsk\").\n";
       static const std::vector<std::string> order = {
           "CORE", "DEBUG", "HARDWARE", "INPUT", "MEDIA", "TOOLS"};
       for (const auto& cat : order) {
@@ -2419,6 +2458,7 @@ std::string handle_command(const std::string& line) {
       std::string shot_path;
       for (size_t i = 1; i < parts.size(); i++) {
         if (parts[i] == "--screenshot" && i + 1 < parts.size()) {
+          if (parts.size() > i + 2) return kSurplusWords;
           shot_path = parts[i + 1];
           if (!is_safe_path(shot_path))
             return "ERR 403 path-traversal-blocked\n";
@@ -2457,6 +2497,7 @@ std::string handle_command(const std::string& line) {
     if (cmd == "load") {
       if (parts.size() < 2) return "ERR 400 bad-args\n";
       const std::string& path = parts[1];
+      if (parts.size() > 2) return kSurplusWords;
       if (!is_safe_path(path)) return "ERR 403 path-traversal-blocked\n";
       std::string lower = path;
       for (auto& c : lower)
@@ -2806,6 +2847,7 @@ std::string handle_command(const std::string& line) {
         // writes the CPC frame.
         return "ERR 503 no-window\n";
 #else
+        if (parts.size() > 3) return kSurplusWords;
         const std::string& path = parts[2];
         // Force z80_execute to return so the main loop can render a frame.
         // Under a lease: the machine is borrowed, not stopped, and goes back
@@ -2827,6 +2869,7 @@ std::string handle_command(const std::string& line) {
 #endif
       }
       if (parts.size() >= 2) {
+        if (parts.size() > 2) return kSurplusWords;
         kcpc::Status const saved = dumpScreenTo(parts[1]);
         if (saved == kcpc::Status::kInternal) return "ERR 500 write-failed\n";
         if (const char* why = frame_copy_refusal(saved)) {
@@ -3025,6 +3068,7 @@ std::string handle_command(const std::string& line) {
     if (cmd == "snapshot" && parts.size() >= 2) {
       if (parts[1] == "save") {
         if (parts.size() < 3) return "ERR 400 bad-args\n";
+        if (parts.size() > 3) return kSurplusWords;
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
@@ -3034,6 +3078,7 @@ std::string handle_command(const std::string& line) {
       }
       if (parts[1] == "load") {
         if (parts.size() < 3) return "ERR 400 bad-args\n";
+        if (parts.size() > 3) return kSurplusWords;
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
@@ -3108,14 +3153,9 @@ std::string handle_command(const std::string& line) {
     if (cmd == "mem" && parts.size() >= 4 && parts[1] == "write") {
       // mem write <addr> <hexbytes...>
       unsigned int const addr = parse_number(parts[2]);
-      std::string hex;
-      for (size_t i = 3; i < parts.size(); i++) hex += parts[i];
-      if (hex.size() % 2 != 0) return "ERR 400 bad-hex\n";
-      std::vector<byte> bytes;
-      for (size_t i = 0; i < hex.size(); i += 2) {
-        std::string const byte_str = hex.substr(i, 2);
-        bytes.push_back(static_cast<byte>(std::stoul(byte_str, nullptr, 16)));
-      }
+      auto const hex = ipc_args::parse_hex_bytes(parts, 3);
+      if (!hex) return kBadHex;
+      std::vector<byte> const bytes(hex->begin(), hex->end());
       // One change, never beside a running frame or a rebuild (beads-nlho).
       if (!kcpc_host_write_machine(bytes.size(), [&] {
             for (size_t i = 0; i < bytes.size(); i++)
@@ -3130,13 +3170,9 @@ std::string handle_command(const std::string& line) {
       unsigned int const addr = parse_number(parts[2]);
       unsigned int const len = parse_number(parts[3]);
       if (len > 0x10000) return "ERR 400 len exceeds 64K\n";
-      const std::string& hex = parts[4];
-      if (hex.empty() || hex.size() % 2 != 0) return "ERR 400 bad-hex\n";
-      std::vector<byte> pattern;
-      for (size_t i = 0; i < hex.size(); i += 2) {
-        pattern.push_back(
-            static_cast<byte>(std::stoul(hex.substr(i, 2), nullptr, 16)));
-      }
+      auto const hex = ipc_args::parse_hex_bytes(parts, 4);
+      if (!hex) return kBadHex;
+      std::vector<byte> const pattern(hex->begin(), hex->end());
       if (!kcpc_host_write_machine(len, [&] {
             for (unsigned int i = 0; i < len; i++)
               z80_write_mem(static_cast<word>(addr + i),
@@ -3214,15 +3250,10 @@ std::string handle_command(const std::string& line) {
       // but does NOT trigger watchpoints or IPC mem-write events.
       try {
         unsigned int const addr = parse_number(parts[2]);
-        std::string hex;
-        for (size_t i = 3; i < parts.size(); i++) hex += parts[i];
-        if (hex.size() % 2 != 0) return "ERR 400 bad-hex\n";
-        if (hex.size() / 2 > 0x10000) return "ERR 400 len exceeds 64K\n";
-        std::vector<byte> bytes;
-        for (size_t i = 0; i < hex.size(); i += 2) {
-          std::string const byte_str = hex.substr(i, 2);
-          bytes.push_back(static_cast<byte>(std::stoul(byte_str, nullptr, 16)));
-        }
+        auto const hex = ipc_args::parse_hex_bytes(parts, 3);
+        if (!hex) return kBadHex;
+        if (hex->size() > 0x10000) return "ERR 400 len exceeds 64K\n";
+        std::vector<byte> const bytes(hex->begin(), hex->end());
         if (!kcpc_host_write_machine(bytes.size(), [&] {
               for (size_t i = 0; i < bytes.size(); i++)
                 z80_cpu_write_mem(static_cast<word>(addr + i), bytes[i]);
@@ -3294,6 +3325,8 @@ std::string handle_command(const std::string& line) {
             with_symbols = true;
           else if (path.empty())
             path = parts[pi];
+          else
+            return kSurplusWords;
         }
 
         std::ostringstream oss;
@@ -3495,20 +3528,25 @@ std::string handle_command(const std::string& line) {
           if (kwl == "pass" && pi + 1 < parts.size()) {
             in_expr = false;
             pass_count = parse_int(parts[pi + 1]);
+            if (pass_count < 0) return kBadPassCount;
             pi++;  // skip the value
             continue;
           }
-          if (in_expr) {
-            if (!cond_str.empty()) cond_str += " ";
-            cond_str += kw;
-          }
+          if (!in_expr) return unknown_word(kw);
+          if (!cond_str.empty()) cond_str += " ";
+          cond_str += kw;
         }
-        if (!cond_str.empty()) {
+        if (in_expr && cond_str.empty()) return kEmptyCondition;
+        if (!cond_str.empty() || pass_count > 0) {
           // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
           // mutated (out-param/compound-assign/loop/reference)
           std::string err;
-          auto ast = expr_parse(cond_str, err);
-          if (!ast) return "ERR 400 bad-expr: " + err + "\n";
+          // No condition is "always": the pass count alone decides then.
+          std::unique_ptr<ExprNode> ast;
+          if (!cond_str.empty()) {
+            ast = expr_parse(cond_str, err);
+            if (!ast) return "ERR 400 bad-expr: " + err + "\n";
+          }
           z80_add_breakpoint_cond(static_cast<word>(addr), std::move(ast),
                                   cond_str, pass_count);
         } else {
@@ -3565,13 +3603,9 @@ std::string handle_command(const std::string& line) {
             if (ch == 'X' || ch == 'x') {
               // wildcard nibble: port bits = 0, mask bits = 0
             } else {
-              unsigned int nibble = 0;
-              if (ch >= '0' && ch <= '9')
-                nibble = ch - '0';
-              else if (ch >= 'A' && ch <= 'F')
-                nibble = ch - 'A' + 10;
-              else if (ch >= 'a' && ch <= 'f')
-                nibble = ch - 'a' + 10;
+              int const nibble = ipc_args::hex_digit(ch);
+              if (nibble < 0)
+                return "ERR 400 bad-port (four hex digits, X for any)\n";
               port_val |= static_cast<word>(nibble << shift);
               mask_val |= static_cast<word>(0xF << shift);
             }
@@ -3600,13 +3634,19 @@ std::string handle_command(const std::string& line) {
               if (!expr.empty()) expr += " ";
               expr += parts[ei];
             }
+            if (expr.empty()) return kEmptyCondition;
             cond_str = expr;
             break;
-          } else if (!arg.empty() &&
-                     (argl.rfind("0x", 0) == 0 ||
-                      (argl[0] >= '0' && argl[0] <= '9') || arg[0] == '$' ||
-                      arg[0] == '&' || arg[0] == '#')) {
-            mask_val = static_cast<word>(parse_number(arg));
+          } else {
+            // Anything else is the mask, bare hex ("FF00") included.
+            unsigned long mask = 0;
+            try {
+              mask = parse_number(arg);
+            } catch (const std::invalid_argument&) {
+              return unknown_word(arg);
+            }
+            if (mask > 0xFFFF) return "ERR 400 mask must be 0-FFFF\n";
+            mask_val = static_cast<word>(mask);
           }
         }
         if (!cond_str.empty()) {
@@ -3864,6 +3904,7 @@ std::string handle_command(const std::string& line) {
         return "OK\n";
       }
       if (parts[1] == "dump" && parts.size() >= 3) {
+        if (parts.size() > 3) return kSurplusWords;
         std::vector<TraceEntry> entries;
         {
           CpcPauseLease lease;
@@ -3879,6 +3920,7 @@ std::string handle_command(const std::string& line) {
         return "ERR 500 trace-dump-failed\n";
       }
       if (parts[1] == "on_crash" && parts.size() >= 3) {
+        if (parts.size() > 3) return kSurplusWords;
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
         g_trace.set_crash_path(parts[2]);
@@ -3903,6 +3945,7 @@ std::string handle_command(const std::string& line) {
     if (cmd == "frames" && parts.size() >= 4 && parts[1] == "dump") {
       const std::string& pattern = parts[2];
       if (!is_safe_path(pattern)) return "ERR 403 path-traversal-blocked\n";
+      if (parts.size() > 5) return kSurplusWords;
       int const frame_count = parse_int(parts[3]);
       if (frame_count < 1 || frame_count > 10000) return "ERR 400 bad-count\n";
 
@@ -4416,6 +4459,8 @@ std::string handle_command(const std::string& line) {
       auto const server_stopping = []() { return ipc_server_stopping(); };
 
       if (parts[1] == "pc") {
+        if (parts.size() < 3)
+          return "ERR 400 usage: wait pc <addr> [timeout]\n";
         unsigned int const addr = parse_number(parts[2]);
         if (parts.size() >= 4)
           deadline = std::chrono::steady_clock::now() +
@@ -4774,6 +4819,7 @@ std::string handle_command(const std::string& line) {
           if (kwl == "pass" && pi + 1 < parts.size()) {
             in_expr = false;
             pass_count = parse_int(parts[pi + 1]);
+            if (pass_count < 0) return kBadPassCount;
             pi++;
             continue;
           }
@@ -4789,20 +4835,28 @@ std::string handle_command(const std::string& line) {
           } else if (kwl == "rw") {
             wtype = READWRITE;
           } else {
-            // Try as length
+            // Anything else is the length.
+            unsigned long v = 0;
             try {
-              unsigned int const v = parse_number(kw);
-              len = static_cast<word>(v);
-            } catch (const std::exception&) {
+              v = parse_number(kw);
+            } catch (const std::invalid_argument&) {
+              return unknown_word(kw);
             }
+            if (v < 1 || v > 0xFFFF) return "ERR 400 length must be 1-65535\n";
+            len = static_cast<word>(v);
           }
         }
-        if (!cond_str.empty()) {
+        if (in_expr && cond_str.empty()) return kEmptyCondition;
+        if (!cond_str.empty() || pass_count > 0) {
           // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
           // mutated (out-param/compound-assign/loop/reference)
           std::string err;
-          auto ast = expr_parse(cond_str, err);
-          if (!ast) return "ERR 400 bad-expr: " + err + "\n";
+          // No condition is "always": the pass count alone decides then.
+          std::unique_ptr<ExprNode> ast;
+          if (!cond_str.empty()) {
+            ast = expr_parse(cond_str, err);
+            if (!ast) return "ERR 400 bad-expr: " + err + "\n";
+          }
           z80_add_watchpoint_cond(static_cast<word>(addr), len, wtype,
                                   std::move(ast), cond_str, pass_count);
         } else {
@@ -4852,6 +4906,7 @@ std::string handle_command(const std::string& line) {
     if (cmd == "sym" && parts.size() >= 2) {
       if (parts[1] == "load" && parts.size() >= 3) {
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
+        if (parts.size() > 3) return kSurplusWords;
         Symfile const loaded(parts[2]);
         // One change of the table, however many symbols the file holds.
         int const count = static_cast<int>(g_symfile.addSymbols(loaded));
@@ -4940,17 +4995,11 @@ std::string handle_command(const std::string& line) {
 
       if (find_mode == "hex") {
         // Parse hex pattern with ?? wildcards
-        const std::string& hex = args[3];
-        std::vector<int> pattern;  // -1 = wildcard, else byte value
-        for (size_t i = 0; i + 1 < hex.size(); i += 2) {
-          if (hex[i] == '?' && hex[i + 1] == '?') {
-            pattern.push_back(-1);
-          } else {
-            pattern.push_back(
-                static_cast<int>(std::stoul(hex.substr(i, 2), nullptr, 16)));
-          }
-        }
-        if (pattern.empty()) return "ERR 400 empty-pattern\n";
+        // -1 = wildcard, else byte value
+        auto const parsed =
+            ipc_args::parse_hex_bytes(args, 3, /*wildcards=*/true);
+        if (!parsed) return kBadHexPattern;
+        const std::vector<int>& pattern = *parsed;
         std::ostringstream resp;
         resp << "OK";
         int found = 0;
@@ -5287,6 +5336,7 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "get") {
         if (parts.size() < 5)
           return "ERR 400 usage: disk get <A|B> <filename> <local_path>\n";
+        if (parts.size() > 5) return kSurplusWords;
         return with_synced_drive(
             parts[2], false, [&](t_drive* drv) -> std::string {
               // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
@@ -5556,6 +5606,7 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "save") {
         if (parts.size() < 4)
           return "ERR 400 usage: disk save <A|B> <path> [dsk|scp|hfe]\n";
+        if (parts.size() > 5) return kSurplusWords;
         const int unit = resolve_unit(parts[2]);
         if (unit < 0) return "ERR 400 invalid drive letter\n";
         const std::string& path = parts[3];
@@ -5634,6 +5685,7 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 missing-action (start|stop|status)\n";
         if (parts[2] == "start") {
           if (parts.size() < 4) return "ERR 400 missing-path\n";
+          if (parts.size() > 4) return kSurplusWords;
           // Clamped like DevTools' Recording Controls: the index is a
           // config value.
           uint32_t const rate =
@@ -5666,6 +5718,7 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 missing-action (start|stop|status)\n";
         if (parts[2] == "start") {
           if (parts.size() < 4) return "ERR 400 missing-path\n";
+          if (parts.size() > 4) return kSurplusWords;
           auto err = g_ym_recorder.start(parts[3]);
           if (err.empty()) return "OK\n";
           return "ERR " + err + "\n";
@@ -5687,12 +5740,16 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 missing-action (start|stop|status)\n";
         if (parts[2] == "start") {
           if (parts.size() < 4) return "ERR 400 missing-path\n";
+          if (parts.size() > 5) return kSurplusWords;
           int quality = 85;
-          if (parts.size() >= 5) {
+          if (parts.size() == 5) {
             try {
               quality = parse_int(parts[4]);
             } catch (const std::exception&) {
+              return kSurplusWords;  // most likely the rest of a path
             }
+            if (quality < 1 || quality > 100)
+              return "ERR 400 quality must be 1-100\n";
           }
           // Clamped like DevTools' Recording Controls: the index is a
           // config value.
@@ -6124,6 +6181,7 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "save" && parts.size() >= 3) {
         if (!g_silicon_disc.enabled || !g_silicon_disc.data)
           return "ERR 400 silicon-disc-not-enabled\n";
+        if (parts.size() > 3) return kSurplusWords;
         // Reject path traversal
         for (const auto& comp : std::filesystem::path(parts[2])) {
           if (comp == "..") return "ERR 403 path-traversal\n";
@@ -6143,6 +6201,7 @@ std::string handle_command(const std::string& line) {
         return "ERR 500 save-failed\n";
       }
       if (parts[1] == "load" && parts.size() >= 3) {
+        if (parts.size() > 3) return kSurplusWords;
         // Reject path traversal
         for (const auto& comp : std::filesystem::path(parts[2])) {
           if (comp == "..") return "ERR 403 path-traversal\n";
@@ -6284,6 +6343,7 @@ std::string handle_command(const std::string& line) {
         return ss.str();
       }
       if (parts[1] == "export") {
+        if (parts.size() > 3) return kSurplusWords;
         std::string const path =
             (parts.size() >= 3) ? parts[2] : "plotter_output.svg";
         // Reject path traversal and absolute paths
@@ -6397,6 +6457,27 @@ std::string handle_command(const std::string& line) {
         }
         resp << "\n";
         return resp.str();
+      }
+
+      if (mode == SearchMode::HEX) {
+        // The engine skips what it cannot read; here that is a mistake to
+        // report. `*` and a lone `?` are its own wildcards.
+        std::string checked;
+        for (const std::string& word : split_ws(pattern)) {
+          if (word == "*" || word == "?") {
+            checked += word + " ";
+            continue;
+          }
+          auto const bytes =
+              ipc_args::parse_hex_bytes({word}, 0, /*wildcards=*/true);
+          if (!bytes) return kBadHexPattern;
+          for (int const b : *bytes) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), b < 0 ? "?? " : "%02X ", b & 0xFF);
+            checked += buf;
+          }
+        }
+        pattern = checked;
       }
 
       // HEX / TEXT mode: read full 64K into buffer
@@ -6893,6 +6974,7 @@ std::string handle_command(const std::string& line) {
         return "OK\n";
       }
       if (parts[1] == "load" && parts.size() >= 3) {
+        if (parts.size() > 3) return kSurplusWords;
         const std::string& path = parts[2];
         if (has_path_traversal(path)) return "ERR 403 path-traversal\n";
         std::ifstream f(path);
