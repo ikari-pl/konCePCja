@@ -42,7 +42,7 @@ void z80_poke(const Device* dev, const Z80Regs* in);
  * z80_poke() would throw away the rest of that instruction (half a PUSH).
  *  - z80_poke_regfile: write the register file (AF..PC, WZ, I, R, IM, IFF1/2)
  *    and nothing else; the sequencer keeps its place, so the instruction in
- *    flight carries on with the new values.
+ *    flight carries on with the new values. A changed PC ends a HALT.
  *  - z80_at_instruction_boundary: 1 when no instruction is in flight (the next
  *    tick starts an M1 fetch, or the CPU sits in HALT).
  *  - z80_abandon_instruction: drop the instruction in flight and restart at an
