@@ -4231,7 +4231,6 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
   conf.setIntValue("video", "win_h", static_cast<int>(CPC.win_h));
   conf.setIntValue("video", "vsync", CPC.scr_vsync);
 
-
   conf.setIntValue("ui", "workspace_layout",
                    static_cast<int>(CPC.workspace_layout));
   conf.setIntValue("ui", "cpc_screen_scale",
@@ -7196,47 +7195,47 @@ int koncpc_main(int argc, char** argv) {
         SDL_GetWindowSize(mainSDLWindow, &saved_w, &saved_h);
         SDL_GetWindowPosition(mainSDLWindow, &saved_x, &saved_y);
       }
-        // Quiesce the Z80 thread before tearing down video: video_shutdown()
-        // frees the triple-buffer ring, and the Z80 writes into / publishes
-        // those buffers (back_surface == a ring buffer). Freeing them while the
-        // Z80 runs is a use-after-free → segfault on renderer switch. Hold a
-        // pause lease so concurrent Resume cannot restart mid-reinit.
-        CpcPauseLease lease;
-        if (!lease.idle()) {
-          // Fail closed: video_shutdown() frees buffers the stuck frame
-          // writes.
-          lease.restore_run_state();
-          set_osd_message("Video switch skipped: Z80 thread is not responding",
-                          3000);
-        } else {
-          audio_pause();
-          // Free cached save-state thumbnail textures while the OLD render
-          // device is still alive — video_shutdown() destroys it, leaving stale
-          // GPU handles that would be used/freed against a dead device on next
-          // use.
-          ui_host().release_video_textures();
-          host_delay_ms(20);
-          video_shutdown();
-          if (video_init()) {
-            fprintf(stderr,
-                    "video_init() failed after plugin change. Aborting.\n");
-            cleanExit(-1);
-          }
-          // Only restore window geometry if the output size didn't change
-          // (i.e. only the plugin changed, not scale/fullscreen)
-          bool const size_changed =
-              (CPC.scr_scale != imgui_state.old_cpc_settings.scr_scale) ||
-              (CPC.scr_window != imgui_state.old_cpc_settings.scr_window);
-          if (saved_w > 0 && mainSDLWindow && !size_changed) {
-            SDL_SetWindowSize(mainSDLWindow, saved_w, saved_h);
-            SDL_SetWindowPosition(mainSDLWindow, saved_x, saved_y);
-          }
-#ifdef __APPLE__
-          koncpc_setup_macos_menu();
-#endif
-          audio_resume();
-          lease.restore_run_state();
+      // Quiesce the Z80 thread before tearing down video: video_shutdown()
+      // frees the triple-buffer ring, and the Z80 writes into / publishes
+      // those buffers (back_surface == a ring buffer). Freeing them while the
+      // Z80 runs is a use-after-free → segfault on renderer switch. Hold a
+      // pause lease so concurrent Resume cannot restart mid-reinit.
+      CpcPauseLease lease;
+      if (!lease.idle()) {
+        // Fail closed: video_shutdown() frees buffers the stuck frame
+        // writes.
+        lease.restore_run_state();
+        set_osd_message("Video switch skipped: Z80 thread is not responding",
+                        3000);
+      } else {
+        audio_pause();
+        // Free cached save-state thumbnail textures while the OLD render
+        // device is still alive — video_shutdown() destroys it, leaving stale
+        // GPU handles that would be used/freed against a dead device on next
+        // use.
+        ui_host().release_video_textures();
+        host_delay_ms(20);
+        video_shutdown();
+        if (video_init()) {
+          fprintf(stderr,
+                  "video_init() failed after plugin change. Aborting.\n");
+          cleanExit(-1);
         }
+        // Only restore window geometry if the output size didn't change
+        // (i.e. only the plugin changed, not scale/fullscreen)
+        bool const size_changed =
+            (CPC.scr_scale != imgui_state.old_cpc_settings.scr_scale) ||
+            (CPC.scr_window != imgui_state.old_cpc_settings.scr_window);
+        if (saved_w > 0 && mainSDLWindow && !size_changed) {
+          SDL_SetWindowSize(mainSDLWindow, saved_w, saved_h);
+          SDL_SetWindowPosition(mainSDLWindow, saved_x, saved_y);
+        }
+#ifdef __APPLE__
+        koncpc_setup_macos_menu();
+#endif
+        audio_resume();
+        lease.restore_run_state();
+      }
     }
 
 #endif  // KONCPC_SDL: fullscreen and video-plugin switches
