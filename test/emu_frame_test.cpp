@@ -223,6 +223,26 @@ TEST_F(EmuFramePacingTest, SkipFollowsThePacersVerdictOnThePreviousFrame) {
   }
 }
 
+// The window gets the picture as soon as the machine has drawn it: the wait for
+// the frame's deadline comes after, not between.
+int g_handed_over = 0;
+uint64_t g_slept_before_hand_over = 0;
+
+TEST_F(EmuFramePacingTest, APictureIsHandedOverBeforeThePacersWait) {
+  CPC.limit_speed = 1;
+  g_handed_over = 0;
+  g_slept_before_hand_over = 0;
+  (void)subcycle_bridge_take_sleep_ticks();
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame([] {
+                ++g_handed_over;
+                g_slept_before_hand_over += subcycle_bridge_take_sleep_ticks();
+              }));
+  }
+  EXPECT_EQ(g_handed_over, 4);
+  EXPECT_EQ(g_slept_before_hand_over, 0U);
+}
+
 TEST_F(EmuFramePacingTest, FrameskipOffNeverSkips) {
   CPC.limit_speed = 1;
   CPC.frameskip = 0;
@@ -276,8 +296,10 @@ TEST_F(EmuFramePacingTest, PacedFramesReportTheirSleep) {
     subcycle_bridge_frame(rows, nullptr, /*limit=*/false);
     (void)subcycle_bridge_take_sleep_ticks();
     uint64_t const start = host_perf_counter();
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 4; ++i) {
       subcycle_bridge_frame(rows, nullptr, /*limit=*/true);
+      subcycle_bridge_pace();
+    }
     double const wall_ms =
         static_cast<double>(host_perf_counter() - start) * 1000.0 / freq;
     double const slept_ms =
