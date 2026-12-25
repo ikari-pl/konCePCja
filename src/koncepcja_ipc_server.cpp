@@ -943,6 +943,7 @@ IpcConfigMachine ipc_config_machine() {
   m.model = CPC.model;
   m.crtc_type = CRTC.crtc_type;
   m.ram_size = CPC.ram_size;
+  m.ram_built = static_cast<unsigned int>(cpc_host_ram_bytes() / 1024);
   m.silicon_disc = g_silicon_disc.enabled;
   m.m4board = g_m4board.enabled;
   m.m4_rom_slot = g_m4board.rom_slot;
@@ -982,7 +983,15 @@ IpcConfigStatus ipc_config_get(const std::string& key,
     return IpcConfigStatus::Ok;
   }
   if (key == "ram_size") {
-    out.value = std::to_string(machine.ram_size);
+    // As `model`: what the machine was built with, and the staged size when
+    // it differs. With no machine built the staged one is all there is.
+    if (machine.ram_built != 0 && machine.ram_built != machine.ram_size) {
+      out.value = std::to_string(machine.ram_built);
+      out.has_pending = true;
+      out.pending = std::to_string(machine.ram_size);
+    } else {
+      out.value = std::to_string(machine.ram_size);
+    }
     return IpcConfigStatus::Ok;
   }
   if (key == "silicon_disc") {

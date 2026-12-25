@@ -254,7 +254,8 @@ enum class IpcConfigStatus : uint8_t {
 struct IpcConfigMachine {
   unsigned int model = 0;
   int crtc_type = 0;
-  unsigned int ram_size = 0;
+  unsigned int ram_size = 0;   // in KB, staged by `config set` until a rebuild
+  unsigned int ram_built = 0;  // what the machine has; 0 with none built
   bool silicon_disc = false;
   bool m4board = false;
   int m4_rom_slot = 0;
