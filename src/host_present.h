@@ -73,9 +73,19 @@ void host_present_frame(HostPresenter& presenter, const uint8_t* rgb24,
 // `drawn_top`): whatever size the surface has, the whole width of the frame and
 // its cropped height are what is seen. A point left of or above the picture
 // gives 0, one past its far edges a pixel outside the frame.
-unsigned int host_frame_x_at(float window_x, int drawn_left, int drawn_w);
-unsigned int host_frame_y_at(float window_y, int drawn_top, int drawn_h,
+unsigned int host_frame_x_at(float window_x, float drawn_left, float drawn_w);
+unsigned int host_frame_y_at(float window_y, float drawn_top, float drawn_h,
                              int surface_h);
+
+// Where a window shows the picture, in that window's own points, the ones its
+// mouse events carry.
+struct HostPicture {
+  float left = 0;
+  float top = 0;
+  float width = 0;  // 0: not drawn
+  float height = 0;
+  uint32_t window_id = 0;  // SDL_WindowID
+};
 
 // True when `dst_row` (0-based, in [0, dst_h)) is the trailing row of a
 // >1-row span that nearest-neighbour upscaling maps back to the same source

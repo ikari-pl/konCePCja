@@ -1251,6 +1251,12 @@ bool koncpc_save_live_configuration(
 
 void set_cursor_visibility(bool show);
 
+// Main thread: aims the light gun at a point of the window that shows the
+// picture, in either layout. A coordinate left out stays as it is, and a point
+// of another window (window_id; 0: the right one) is ignored.
+void cpc_aim_light_gun(std::optional<float> x, std::optional<float> y,
+                       uint32_t window_id = 0);
+
 int koncpc_main(int argc, char** argv);
 
 // fdc.c

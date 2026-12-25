@@ -249,7 +249,7 @@ OK available commands (usage: help <command>):
 | `input mouse move <dx> <dy>` | Relative mouse motion (needs AMX/Symbiface mouse enabled) | `input mouse move 10 -4` |
 | `input mouse button <L\|M\|R> <down\|up>` | Press/release a mouse button | `input mouse button L down` |
 | `input mouse buttons <mask>` | Set whole SDL button mask (L=1,M=2,R=4) | `input mouse buttons 0` |
-| `input gun move <x> <y>` | Absolute light-gun aim in window px (needs a phazer type enabled) | `input gun move 100 60` |
+| `input gun move <x> <y>` | Absolute light-gun aim in px of the window that shows the CPC screen (needs a phazer type enabled) | `input gun move 100 60` |
 | `input gun trigger <down\|up>` | Press/release the gun trigger (Trojan also pulses J0 FIRE1) | `input gun trigger down` |
 | `input state [row]` | Read back held keys (all, or one row's byte + names) | `input state`, `input state 2` |
 | `autotype <text>` | Queue text via AutoTypeQueue (supports WinAPE `~KEY~`) | `autotype run"game~RETURN~` |

@@ -76,11 +76,17 @@ void workspace_render_dockspace() {
 // ─────────────────────────────────────────────────
 
 void workspace_render_cpc_screen() {
-  if (CPC.workspace_layout != t_CPC::WorkspaceLayoutMode::Docked) return;
-
-  ImTextureID const tex = static_cast<ImTextureID>(video_get_cpc_texture());
   int tex_w, tex_h;
   video_get_cpc_size(tex_w, tex_h);
+  workspace_render_cpc_picture(video_get_cpc_texture(), tex_w, tex_h);
+}
+
+void workspace_render_cpc_picture(uintptr_t texture, int tex_w, int tex_h) {
+  imgui_state.docked_picture = {};
+  imgui_state.docked_picture_hovered = false;
+  if (CPC.workspace_layout != t_CPC::WorkspaceLayoutMode::Docked) return;
+
+  ImTextureID const tex = static_cast<ImTextureID>(texture);
   if (!tex || tex_w <= 0 || tex_h <= 0) return;
 
   // Focus CPC Screen when requested (e.g. after app switch)
@@ -138,6 +144,18 @@ void workspace_render_cpc_screen() {
     ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPos().x + offset_x,
                                ImGui::GetCursorPos().y + offset_y));
     ImGui::Image(tex, ImVec2(draw_w, draw_h));
+
+    // The light gun aims at the picture where it is drawn, which may be in a
+    // window of its own.
+    ImGuiViewport const* shown_in = ImGui::GetWindowViewport();
+    ImVec2 const drawn = ImGui::GetItemRectMin();
+    imgui_state.docked_picture = {
+        drawn.x - shown_in->Pos.x, drawn.y - shown_in->Pos.y, draw_w, draw_h,
+        static_cast<uint32_t>(
+            reinterpret_cast<uintptr_t>(shown_in->PlatformHandle))};
+    // Holding the button makes the window the active item; the gun still aims.
+    imgui_state.docked_picture_hovered =
+        ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
 
     // Focus indicator: green border when keyboard routes to CPC
     if (imgui_state.cpc_screen_focused) {

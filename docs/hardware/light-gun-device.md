@@ -83,8 +83,8 @@ released is a rendering-loop artifact, not hardware — it is NOT reproduced.)
 ## 4. Coordinate mapping (host aim → beam space)
 
 The host tracks the aim in framebuffer pixels (`CPC.phazer_x/phazer_y`, the
-mouse position within the drawn picture, `host_frame_x_at()` /
-`host_frame_y_at()`). The bridge converts once per frame into beam space using
+mouse position within the drawn picture, `cpc_aim_light_gun()`: the main
+window's picture, or in the docked layout the one in the CPC Screen window). The bridge converts once per frame into beam space using
 the machine's fixed render geometry:
 
 ```

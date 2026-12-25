@@ -4289,6 +4289,37 @@ void set_cursor_visibility(bool show) {
 #endif
 }
 
+void cpc_aim_light_gun(std::optional<float> x, std::optional<float> y,
+                       uint32_t window_id) {
+  // The video plugin is set up on this same thread, but an IPC command can
+  // come before that.
+  if (vid_plugin == nullptr) return;
+  HostPicture shown{static_cast<float>(vid_plugin->x_offset),
+                    static_cast<float>(vid_plugin->y_offset),
+                    static_cast<float>(vid_plugin->width),
+                    static_cast<float>(vid_plugin->height)};
+  // The surface the window shows, not back_surface: the Z80 thread swaps that.
+  const HostSurface* surface = nullptr;
+#ifdef KONCPC_SDL
+  if (mainSDLWindow != nullptr) {
+    shown.window_id = SDL_GetWindowID(mainSDLWindow);
+  }
+  surface = video_render_surface();
+#endif
+  if (surface == nullptr) surface = back_surface;  // no ring, nothing swaps it
+  if (CPC.workspace_layout == t_CPC::WorkspaceLayoutMode::Docked &&
+      imgui_state.docked_picture.width > 0) {
+    shown = imgui_state.docked_picture;
+  }
+  if (window_id != 0 && window_id != shown.window_id) return;
+  if (x) CPC.phazer_x = host_frame_x_at(*x, shown.left, shown.width);
+  if (y) {
+    CPC.phazer_y =
+        host_frame_y_at(*y, shown.top, shown.height,
+                        surface != nullptr ? surface->h : kHostFrameHeight);
+  }
+}
+
 namespace {
 bool userConfirmsQuitWithoutSaving() {
   std::string const text = koncpc_quit_unsaved_message(
@@ -6700,9 +6731,22 @@ int koncpc_main(int argc, char** argv) {
         bool const ui_wants_kbd =
             ui.any_keyboard_ui_active() || ui.debugger_takes_key(event);
 
+        // The docked picture is a UI window, but the gun shoots at it. A
+        // trigger that is down comes up wherever the button does.
+        if (event.type == SDL_EVENT_MOUSE_MOTION) {
+          cpc_aim_light_gun(event.motion.x, event.motion.y,
+                            event.motion.windowID);
+        }
+        bool const is_gun_shot =
+            CPC.phazer_emulation &&
+            ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+              imgui_state.docked_picture_hovered) ||
+             (event.type == SDL_EVENT_MOUSE_BUTTON_UP && CPC.phazer_pressed));
+
         if (((is_key_event && !is_virtual_key) && ui_wants_kbd) ||
             (is_text_event && ui_wants_kbd) ||
-            (is_mouse_event_imgui && ui.wants_capture_mouse())) {
+            (is_mouse_event_imgui && !is_gun_shot &&
+             ui.wants_capture_mouse())) {
           continue;
         }
       }
@@ -6845,10 +6889,6 @@ int koncpc_main(int argc, char** argv) {
               topbar_cursor_visible = false;
             }
           }
-          CPC.phazer_x = host_frame_x_at(event.motion.x, vid_plugin->x_offset,
-                                         vid_plugin->width);
-          CPC.phazer_y = host_frame_y_at(event.motion.y, vid_plugin->y_offset,
-                                         vid_plugin->height, back_surface->h);
           if (g_amx_mouse.enabled) {
             amx_mouse_update(event.motion.xrel, event.motion.yrel,
                              SDL_GetMouseState(nullptr, nullptr));

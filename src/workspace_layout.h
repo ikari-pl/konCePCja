@@ -13,6 +13,8 @@ void workspace_render_dockspace();
 // Render the CPC Screen as a dockable ImGui window.
 // Only active when CPC.workspace_layout == 1.
 void workspace_render_cpc_screen();
+// The same with the picture given (an ImTextureID and its size in pixels).
+void workspace_render_cpc_picture(uintptr_t texture, int tex_w, int tex_h);
 
 // Apply a preset layout using DockBuilder.
 // Resets dockspace splits and docks windows by title.
