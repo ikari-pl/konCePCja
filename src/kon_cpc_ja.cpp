@@ -4287,7 +4287,7 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setStringValue("peripheral", "ide_master", CPC.devices.ide_master);
   conf.setStringValue("peripheral", "ide_slave", CPC.devices.ide_slave);
   conf.setIntValue("peripheral", "m4board", g_m4board.enabled ? 1 : 0);
-  conf.setStringValue("peripheral", "m4_sd_path", g_m4board.sd_root_path);
+  conf.setStringValue("peripheral", "m4_sd_path", g_m4board.sd_root_path.get());
   conf.setIntValue("peripheral", "m4_rom_slot", g_m4board.rom_slot);
   conf.setIntValue("peripheral", "m4_allow_loopback",
                    g_m4board.allow_loopback ? 1 : 0);

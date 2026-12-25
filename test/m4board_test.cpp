@@ -187,17 +187,58 @@ TEST_F(M4BoardTest, PathTraversalInFilename) {
   EXPECT_NE(g_m4board.response[0], 0x00);
 }
 
+// A drive or a share in a path would replace the SD folder it is appended to
+// on Windows. The rule is the same everywhere.
+TEST_F(M4BoardTest, SdPathsStayBelowTheSdFolder) {
+  for (const char* path :
+       {"C:/data/x.txt", "/C:/data/x.txt", "//c:x.txt", "\\\\host\\share\\x",
+        "/\\\\host\\share\\x", "\\x", "/../x", "../../x"}) {
+    EXPECT_FALSE(m4_sd_resolve(path)) << path;
+    EXPECT_FALSE(m4_sd_resolve(path, "/games/")) << path;
+  }
+  EXPECT_FALSE(m4_sd_resolve("x.txt", "C:/data/"));
+  EXPECT_FALSE(m4_sd_resolve(".."));
+  EXPECT_FALSE(m4_sd_resolve("games/../../x"));
+
+  auto const root = std::filesystem::weakly_canonical(temp_dir);
+  auto sd = [](const std::string& path, const std::string& dir = "/") {
+    auto const found = m4_sd_resolve(path, dir);
+    return found ? found->sd : "refused";
+  };
+  EXPECT_EQ("/", sd(""));
+  EXPECT_EQ("/", sd("/"));
+  EXPECT_EQ("/games/x.txt", sd("//games//x.txt"));
+  EXPECT_EQ("/x.txt", sd("games/../x.txt"));
+  EXPECT_EQ("/games", sd("", "/games/"));
+  EXPECT_EQ("/", sd("..", "/games/"));
+  EXPECT_EQ("/games/x.txt", sd("x.txt", "/games/"));
+  EXPECT_EQ("/x.txt", sd("/x.txt", "/games/"));
+  EXPECT_EQ(root / "games" / "x.txt", m4_sd_resolve("/games/x.txt")->host);
+
+  g_m4board.sd_root_path = "";
+  EXPECT_FALSE(m4_sd_resolve("/"));
+}
+
+#ifndef _WIN32  // Windows needs a privilege to create one
+TEST_F(M4BoardTest, ALinkOutOfTheSdFolderIsNotFollowed) {
+  std::filesystem::create_directory_symlink(temp_dir.parent_path(),
+                                            temp_dir / "out");
+  EXPECT_FALSE(m4_sd_resolve("/out"));
+  EXPECT_FALSE(m4_sd_resolve("/out/new.txt"));
+}
+#endif
+
 TEST_F(M4BoardTest, NormalCdWorks) {
   std::filesystem::create_directories(temp_dir / "subdir");
   send_command_str(C_CD, "subdir");
   EXPECT_EQ(g_m4board.response[0], 0x00);  // M4_OK
-  EXPECT_NE(g_m4board.current_dir.find("subdir"), std::string::npos);
+  EXPECT_NE(g_m4board.current_dir.get().find("subdir"), std::string::npos);
 }
 
 TEST_F(M4BoardTest, CdToRoot) {
   send_command_str(C_CD, "/");
   EXPECT_EQ(g_m4board.response[0], 0x00);
-  EXPECT_EQ(g_m4board.current_dir, "/");
+  EXPECT_EQ(g_m4board.current_dir.get(), "/");
 }
 
 // ── Response Format Tests ───────────────────────
@@ -771,7 +812,8 @@ TEST_F(M4BoardTest, CdIntoDsk) {
   EXPECT_EQ(g_m4board.response[0], 0x00) << "cd into DSK should succeed";
   EXPECT_EQ(g_m4board.container_type, M4Board::ContainerType::DSK);
   EXPECT_NE(g_m4board.container_drive, nullptr);
-  EXPECT_TRUE(g_m4board.current_dir.find("game.dsk") != std::string::npos);
+  EXPECT_TRUE(g_m4board.current_dir.get().find("game.dsk") !=
+              std::string::npos);
 }
 
 TEST_F(M4BoardTest, CdDotDotExitsContainer) {
@@ -787,7 +829,7 @@ TEST_F(M4BoardTest, CdDotDotExitsContainer) {
   EXPECT_EQ(g_m4board.response[0], 0x00);
   EXPECT_EQ(g_m4board.container_type, M4Board::ContainerType::NONE);
   EXPECT_EQ(g_m4board.container_drive, nullptr);
-  EXPECT_EQ(g_m4board.current_dir, orig_dir);
+  EXPECT_EQ(g_m4board.current_dir.get(), orig_dir);
 }
 
 TEST_F(M4BoardTest, CdSlashExitsContainer) {
@@ -801,7 +843,7 @@ TEST_F(M4BoardTest, CdSlashExitsContainer) {
   send_command_str(C_CD, "/");
   EXPECT_EQ(g_m4board.response[0], 0x00);
   EXPECT_EQ(g_m4board.container_type, M4Board::ContainerType::NONE);
-  EXPECT_EQ(g_m4board.current_dir, "/");
+  EXPECT_EQ(g_m4board.current_dir.get(), "/");
 }
 
 TEST_F(M4BoardTest, DirInsideDsk) {

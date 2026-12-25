@@ -195,36 +195,59 @@ std::filesystem::path match_case(const std::filesystem::path& path,
   return out;
 }
 
-std::string resolve_path(const std::string& rel_path) {
-  // Build full path from SD root + current dir + relative path
+// `path` without its leading slashes, or nothing when it names a drive, a
+// share or an absolute host path, which would replace the SD folder it is
+// appended to. One rule on every system: the card's FAT allows neither ':' nor
+// a backslash in a name either.
+std::optional<std::string> below_sd_root(const std::string& path) {
+  size_t const first = path.find_first_not_of('/');
+  if (first == std::string::npos) return "";
+  std::string rel = path.substr(first);
+  bool const drive = rel.size() >= 2 && rel[1] == ':' &&
+                     std::isalpha(static_cast<unsigned char>(rel[0])) != 0;
+  if (drive || rel[0] == '\\' || std::filesystem::path(rel).has_root_path())
+    return std::nullopt;
+  return rel;
+}
+}  // namespace
+
+std::optional<M4SdPath> m4_sd_resolve(const std::string& path,
+                                      const std::string& dir) {
   std::string const base = g_m4board.sd_root_path;
-  if (base.empty()) return "";
+  if (base.empty()) return std::nullopt;
+  std::optional<std::string> const rel_path = below_sd_root(path);
+  std::optional<std::string> const rel_dir =
+      below_sd_root(!path.empty() && path[0] == '/' ? "/" : dir);
+  if (!rel_path || !rel_dir) return std::nullopt;
 
-  std::string full;
-  if (!rel_path.empty() && rel_path[0] == '/') {
-    full = base + rel_path;
-  } else {
-    full = base + g_m4board.current_dir;
-    if (full.back() != '/') full += '/';
-    full += rel_path;
-  }
+  auto const root = std::filesystem::weakly_canonical(base).lexically_normal();
+  auto host = std::filesystem::weakly_canonical(root / *rel_dir / *rel_path)
+                  .lexically_normal();
+  if (!is_inside(host, root)) return std::nullopt;
+  // Again after the case is settled: the name found can be a link.
+  host = std::filesystem::weakly_canonical(match_case(host, root))
+             .lexically_normal();
+  if (!is_inside(host, root)) return std::nullopt;
+  auto const rel = host.lexically_relative(root);
+  std::string sd = "/";
+  if (rel != ".") sd += rel.generic_string();
+  while (sd.size() > 1 && sd.back() == '/') sd.pop_back();
+  return M4SdPath{std::move(host), std::move(sd)};
+}
 
-  // Resolve and verify it's within sd_root_path (component-aware check)
+namespace {
+// m4_sd_resolve() from the current directory, for the command handlers; ""
+// when the path is refused.
+std::string resolve_path(const std::string& rel_path) {
+  if (g_m4board.sd_root_path.empty()) return "";
   try {
-    auto const root = std::filesystem::weakly_canonical(base);
-    auto canonical = std::filesystem::weakly_canonical(full);
-    if (is_inside(canonical, root)) {
-      // Again after the case is settled: the name found can be a link.
-      canonical =
-          std::filesystem::weakly_canonical(match_case(canonical, root));
-      if (is_inside(canonical, root)) return canonical.string();
-    }
-    LOG_ERROR("M4: path traversal blocked: " << full);
-    return "";
+    if (auto const found = m4_sd_resolve(rel_path, g_m4board.current_dir))
+      return found->host.string();
+    LOG_ERROR("M4: path outside the SD folder refused: " << rel_path);
   } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
     LOG_ERROR("M4: " << e.what());
-    return "";
   }
+  return "";
 }
 }  // namespace
 
@@ -384,76 +407,66 @@ void cmd_version() {
 }
 }  // namespace
 
-M4CdResult m4board_change_dir(const std::string& path) {
-  // "/" — go to root, exit any container
+M4CdResult m4board_change_dir(const std::string& path, std::string& error) {
+  // cd "/" — go to root, exit any container
   if (path == "/") {
     if (in_container()) container_exit();
     g_m4board.current_dir = "/";
     return M4CdResult::Ok;
   }
-
-  // ".." from inside a container — exit the container
-  if ((path == ".." || path == "../") && in_container()) {
+  if (in_container()) {
+    // No subdirectories in a DSK: ".." is the only other way.
+    if (path != ".." && path != "../") return M4CdResult::InImage;
     container_exit();
     return M4CdResult::Ok;
   }
-
-  // Can't navigate further inside a container (no subdirectories in DSK)
-  if (in_container()) return M4CdResult::InsideContainer;
   if (g_m4board.sd_root_path.empty()) return M4CdResult::NoSdPath;
 
-  std::string const resolved = resolve_path(path);
-  if (resolved.empty()) return M4CdResult::OutsideRoot;
-
   try {
-    if (std::filesystem::is_directory(resolved)) {
-      auto root_canonical =
-          std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-      auto rel =
-          std::filesystem::path(resolved).lexically_normal().lexically_relative(
-              root_canonical.lexically_normal());
-      std::string rel_str = "/";
-      if (rel != ".") {
-        rel_str += rel.generic_string();
-        if (rel_str.back() != '/') rel_str += '/';
-      }
-      g_m4board.current_dir = rel_str;
+    auto const target = m4_sd_resolve(path, g_m4board.current_dir);
+    if (!target) {
+      LOG_ERROR("M4: path outside the SD folder refused: " << path);
+      return M4CdResult::Outside;
+    }
+    if (std::filesystem::is_directory(target->host)) {
+      g_m4board.current_dir = target->sd_dir();
       return M4CdResult::Ok;
     }
-    // Check if it's a DSK file — enter as container
-    std::string ext = std::filesystem::path(resolved).extension().string();
+    std::string ext = target->host.extension().string();
     for (auto& c : ext)
       c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     if (ext != ".dsk") return M4CdResult::NotADirectory;
-    return container_enter_dsk(resolved, g_m4board.current_dir)
+    return container_enter_dsk(target->host.string(), g_m4board.current_dir)
                ? M4CdResult::Ok
-               : M4CdResult::BadDsk;
+               : M4CdResult::BadImage;
   } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
     LOG_ERROR("M4: " << e.what());
-    return M4CdResult::Failed;
+    error = e.what();
+    return M4CdResult::HostError;
   }
 }
 
 namespace {
 void cmd_cd() {
-  switch (m4board_change_dir(extract_string(g_m4board.cmd_buf, 3))) {
+  std::string error;
+  switch (m4board_change_dir(extract_string(g_m4board.cmd_buf, 3), error)) {
     case M4CdResult::Ok:
       respond_ok();
-      return;
+      break;
     case M4CdResult::NoSdPath:
-    case M4CdResult::OutsideRoot:
+    case M4CdResult::Outside:
       respond_error("Invalid path");
-      return;
-    case M4CdResult::InsideContainer:
+      break;
     case M4CdResult::NotADirectory:
+    case M4CdResult::InImage:
       respond_error("Not a directory");
-      return;
-    case M4CdResult::BadDsk:
+      break;
+    case M4CdResult::BadImage:
       respond_error("Cannot open DSK");
-      return;
-    case M4CdResult::Failed:
-      respond_error("Cannot read directory");
-      return;
+      break;
+    case M4CdResult::HostError:
+      respond_error(error.c_str());
+      break;
   }
 }
 }  // namespace
@@ -1938,9 +1951,7 @@ void m4_close_all_sockets() {
     }
   }
   // Mark all port mappings as inactive
-  for (auto& m : g_m4_http.port_mappings()) {
-    m.active = false;
-  }
+  g_m4_http.set_all_ports_inactive();
 }
 }  // namespace
 
@@ -2075,15 +2086,7 @@ void cmd_netclose() {
                     &addr_len) == 0) {
       uint16_t const bound_port = ntohs(local_addr.sin_port);
       if (bound_port > 0) {
-        for (auto& m : g_m4_http.port_mappings()) {
-          if (m.host_port == bound_port && m.active) {
-            m.active = false;
-            LOG_DEBUG("M4: port mapping CPC " << m.cpc_port << " -> host "
-                                              << m.host_port
-                                              << " now inactive");
-            break;
-          }
-        }
+        g_m4_http.set_host_port_inactive(bound_port);
       }
     }
     sock_close(g_m4board.sockets[slot]);
@@ -2291,14 +2294,7 @@ void cmd_netbind() {
   // Record in the port forwarding table (auto-assigned if not a user override)
   bool const was_user = (g_m4_http.resolve_host_port(cpc_port) != cpc_port);
   g_m4_http.set_port_mapping(cpc_port, static_cast<uint16_t>(bound_port),
-                             was_user);
-  // Mark active
-  for (auto& m : g_m4_http.port_mappings()) {
-    if (m.cpc_port == cpc_port) {
-      m.active = true;
-      break;
-    }
-  }
+                             was_user, /*active=*/true);
 
   LOG_INFO("M4: C_NETBIND slot "
            << slot << " CPC port " << cpc_port << " -> host port " << bound_port
@@ -2460,14 +2456,17 @@ void cmd_copyfile() {
     return;
   }
 
-  std::string const src_full = resolve_path(src);
-  std::string const dst_full = resolve_path(dst);
-  if (src_full.empty() || dst_full.empty()) {
-    respond_error("Invalid path");
-    return;
-  }
-
   try {
+    std::string const dir = g_m4board.current_dir;
+    auto const from = m4_sd_resolve(src, dir);
+    auto const to = m4_sd_resolve(dst, dir);
+    if (!from || !to) {
+      respond_error("Path traversal blocked");
+      return;
+    }
+    auto const& src_full = from->host;
+    auto const& dst_full = to->host;
+
     if (!std::filesystem::exists(src_full)) {
       respond_error("Source not found");
       return;
@@ -2827,7 +2826,7 @@ void cmd_getpath() {
   g_m4board.response[0] = M4_OK;
   g_m4board.response[1] = 0;
   g_m4board.response[2] = 0;
-  const std::string& dir = g_m4board.current_dir;
+  std::string const dir = g_m4board.current_dir;
   size_t const max_len = static_cast<size_t>(M4Board::RESPONSE_SIZE - 4);
   size_t const len = std::min(dir.size(), max_len);
   memcpy(g_m4board.response + 3, dir.c_str(), len);
@@ -2884,10 +2883,7 @@ void cmd_free() {
 namespace {
 void close_all_files() {
   for (auto& open_file : g_m4board.open_files) {
-    if (open_file) {
-      fclose(open_file);
-      open_file = nullptr;
-    }
+    if (FILE* f = open_file.exchange(nullptr)) fclose(f);
   }
 }
 }  // namespace

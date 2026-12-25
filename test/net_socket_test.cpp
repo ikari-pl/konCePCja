@@ -65,4 +65,22 @@ TEST(NetSocket, AConnectionResetBeforeItIsAcceptedRaisesNoSigpipe) {
 }
 #endif
 
+// inet_pton() leaves 0.0.0.0, every interface, for what it cannot read.
+TEST(NetSocketTest, ListensOnNothingButAnAddress) {
+  ASSERT_TRUE(net::startup());
+  for (const char* address : {"", "localhost", "127.0.0.", "example.com"}) {
+    EXPECT_FALSE(net::is_ipv4(address)) << address;
+    net::ListenResult const r = net::listen_ipv4(address, 0, 1);
+    EXPECT_EQ(net::ListenStatus::kBadAddress, r.status) << address;
+    EXPECT_EQ(net::kInvalidSocket, r.socket) << address;
+  }
+  net::ListenResult const r = net::listen_ipv4("127.0.0.1", 0, 1);
+  EXPECT_EQ(net::ListenStatus::kOk, r.status);
+  EXPECT_GT(r.port, 0);
+  EXPECT_EQ(net::ListenStatus::kFailed,
+            net::listen_ipv4("127.0.0.1", r.port, 1).status);
+  net::close_socket(r.socket);
+  net::cleanup();
+}
+
 }  // namespace

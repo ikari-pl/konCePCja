@@ -28,7 +28,7 @@ src/
 ├── koncepcja_ipc_server.cpp  # TCP IPC server for external debugging
 ├── telnet_console.cpp # TCP text console — mirrors CPC output, injects keyboard
 ├── kcpc/              # KCPC binary frontend server (port 6545): codec, threads, host seam
-├── net_socket.cpp     # the socket shim the KCPC server and text IPC use (the one #ifdef _WIN32 for them)
+├── net_socket.cpp     # the socket shim the KCPC server, text IPC and M4 web server use (the one #ifdef _WIN32 for them)
 └── z80_view.cpp       # host-side Z80 view + the firmware/BDOS output hooks
 ```
 
@@ -566,7 +566,9 @@ echo "m4 port del 80" | nc localhost 6543   # Remove mapping
 
 ### Thread Safety
 
-The HTTP server runs in its own thread. CPC-mutating operations (reset, pause toggle) are deferred to the main thread via atomic flags, drained each frame by `g_m4_http.drain_pending()`.
+The server has a thread that accepts clients and one short-lived thread per client (at most 16), whose sockets are non-blocking and waited on in slices: `stop()` returns within moments whatever the clients do. Reset, pause toggle and NMI are deferred to the main thread via atomic flags, drained each frame by `g_m4_http.drain_pending()`. A directory change goes through `m4board_change_dir()` with the machine held still (`cpc_with_machine_held()`), from the HTTP and the IPC thread alike.
+
+`M4Board::current_dir` and `sd_root_path` are `SharedString`s: every reader gets a copy. The port map is reached only through `M4HttpServer`'s locked methods. Every path a client or the CPC names goes through `m4_sd_resolve()`, the one check that keeps it inside the SD folder.
 
 ### Source files
 
