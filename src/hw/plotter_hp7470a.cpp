@@ -40,7 +40,16 @@ constexpr uint32_t PLOTTER_MAX_SEGS = PLOTTER_HP7470A_MAX_SEGS;
 constexpr uint16_t INBUF_SIZE = 255;
 constexpr uint8_t RESP_SIZE = 32;
 constexpr uint16_t CMDBUF_SIZE = 256;
-constexpr int MAX_PARAMS = 64;
+constexpr int MAX_PARAMS = CMDBUF_SIZE / 2;  // a digit and a comma each
+// A list of points this long is plotted as it comes in (points_so_far()).
+constexpr uint16_t POINTS_FROM = CMDBUF_SIZE / 2;
+// Label text collected before it is plotted: whole segments, so that a long
+// line does not split elsewhere.
+constexpr uint16_t LABEL_PIECE = 4 * plotter_page::kMaxRun;
+static_assert(LABEL_PIECE < CMDBUF_SIZE);
+// plotter_state::label_open: the label has been plotted up to `label`. No byte
+// of older snapshots, which have text or zeros there.
+constexpr uint8_t LABEL_OPEN = 0xA5;
 constexpr float kDefaultCharHeight = 0.269f;  // cm
 constexpr float kDefaultPatternLen = 492.9f;  // 4 % of the default P1-P2
 
@@ -85,11 +94,11 @@ struct plotter_state {
   uint8_t resp_head = 0;
   uint8_t resp_count = 0;
 
-  // Unused: the parser sees the queries itself. Kept for the layout of the
-  // saved state.
-  char qbuf[64] = {0};
-  uint8_t error = 0;  // what OE answers and clears: 0 none, 1 unknown
-                      // instruction, 2 too few parameters
+  uint8_t label_open = 0;       // LABEL_OPEN, or anything else for no
+  uint8_t label_line[8] = {0};  // then: where its line began, x and y
+  uint8_t unused[55] = {0};     // keeps the layout of the saved state
+  uint8_t error = 0;            // what OE answers and clears: 0 none, 1 unknown
+                                // instruction, 2 too few parameters
 
   // HP-GL parser (the legacy HpglPlotter, flattened)
   char cmd[CMDBUF_SIZE] = {0};
@@ -375,13 +384,21 @@ void cmd_LT(plotter_state* s, const float* p, int n) {
   }
 }
 
-void cmd_LB(plotter_state* s, const char* text, uint16_t len) {
+// Plots the text collected so far of the label the parser is in.
+void plot_label(plotter_state* s) {
+  uint16_t const len = s->label_len;
+  s->label_len = 0;
   if (s->selected_pen == 0) return;
+  plotter_page::LabelPen pen{s->pen_x, s->pen_y, s->pen_x, s->pen_y};
+  if (s->label_open == LABEL_OPEN) {
+    std::memcpy(&pen.line_x, s->label_line, 4);
+    std::memcpy(&pen.line_y, s->label_line + 4, 4);
+  }
   plotter_page::LabelStyle const style{s->char_width, s->char_height,
                                        s->char_dir_run, s->char_dir_rise};
   plotter_page::lay_out_label(
       plotter_page::Window{s->win_x1, s->win_y1, s->win_x2, s->win_y2}, style,
-      text, len, &s->pen_x, &s->pen_y,
+      s->label, len, pen,
       [&](float x, float y, const char* run, size_t run_len) {
         PlotSeg seg{};
         seg.type = 3;  // Label
@@ -391,10 +408,16 @@ void cmd_LB(plotter_state* s, const char* text, uint16_t len) {
         seg.line_type = -1;
         seg.start_angle = plotter_page::label_angle(style);
         seg.char_height = s->char_height;
-        std::memcpy(seg.text, run, std::min(run_len, sizeof(seg.text) - 1));
+        static_assert(sizeof(seg.text) == plotter_page::kMaxRun + 1);
+        std::memcpy(seg.text, run, run_len);
         seg_push(s, seg);
       });
+  s->pen_x = pen.x;
+  s->pen_y = pen.y;
   hold_pen_in_range(s);
+  s->label_open = LABEL_OPEN;
+  std::memcpy(s->label_line, &pen.line_x, 4);
+  std::memcpy(s->label_line + 4, &pen.line_y, 4);
 }
 
 void cmd_DT(plotter_state* s, const char* params, uint16_t len) {
@@ -584,6 +607,7 @@ void process_command(plotter_state* s, const char* cmd, uint16_t len) {
     // Reached only via a ';'-terminated LB (the byte feed normally switches
     // to label mode at the mnemonic) — kept for oracle fidelity.
     s->in_label = 1;
+    s->label_open = 0;
     uint16_t const copy = plen < CMDBUF_SIZE ? plen : CMDBUF_SIZE - 1;
     std::memcpy(s->label, params, copy);
     s->label_len = copy;
@@ -639,6 +663,28 @@ void process_command(plotter_state* s, const char* cmd, uint16_t len) {
   hold_pen_in_range(s);
 }
 
+// How a move takes any number of points: once the command buffer is half full,
+// `c` begins a new number and the numbers before it make whole points, those
+// are plotted and the instruction goes on with the rest.
+void points_so_far(plotter_state* s, char c) {
+  if (s->cmd_len < POINTS_FROM) return;
+  if (toupper(static_cast<unsigned char>(s->cmd[0])) != 'P' ||
+      std::strchr("UDAR", toupper(static_cast<unsigned char>(s->cmd[1]))) ==
+          nullptr) {
+    return;
+  }
+  // A digit or a point may belong to the number before it; a sign never does.
+  char const last = s->cmd[s->cmd_len - 1];
+  if (c != '+' && c != '-' && std::strchr("0123456789.+-", last) != nullptr)
+    return;
+  s->cmd[s->cmd_len] = 0;
+  float p[MAX_PARAMS];
+  int const n = parse_params(s->cmd + 2, p);
+  if (n == 0 || n % 2 != 0) return;
+  process_command(s, s->cmd, s->cmd_len);
+  s->cmd_len = 2;
+}
+
 // ── byte feed (legacy feed_byte) ─────────────────────────────────────────
 
 void parser_feed(plotter_state* s, uint8_t byte) {
@@ -647,10 +693,11 @@ void parser_feed(plotter_state* s, uint8_t byte) {
   // Inside a label: accumulate until the terminator (control chars allowed)
   if (s->in_label) {
     if (c == s->label_term) {
-      cmd_LB(s, s->label, s->label_len);
-      s->label_len = 0;
+      plot_label(s);
+      s->label_open = 0;
       s->in_label = 0;
-    } else if (s->label_len < CMDBUF_SIZE - 1) {
+    } else {
+      if (s->label_len >= LABEL_PIECE) plot_label(s);
       s->label[s->label_len++] = c;
     }
     return;
@@ -690,12 +737,14 @@ void parser_feed(plotter_state* s, uint8_t byte) {
   // an ESC. sequence leaves behind its last ';'.
   if (s->cmd_len == 0 && !letter && c != '.') return;
   if (s->cmd_len == 1 && (c == ' ' || c == ',')) return;
+  points_so_far(s, c);
   if (s->cmd_len < CMDBUF_SIZE - 1) s->cmd[s->cmd_len++] = c;
   // LB has no ';' terminator — switch to label mode at the mnemonic.
   if (s->cmd_len == 2 &&
       toupper(static_cast<unsigned char>(s->cmd[0])) == 'L' &&
       toupper(static_cast<unsigned char>(s->cmd[1])) == 'B') {
     s->in_label = 1;
+    s->label_open = 0;
     s->label_len = 0;
     s->cmd_len = 0;
   }
@@ -864,6 +913,7 @@ void plt_dev_reset(void* self) {
   s->cmd_len = 0;
   s->label_len = 0;
   s->in_label = 0;
+  s->label_open = 0;
   s->label_term = 0x03;
   s->pen_x = 0;
   s->pen_y = 0;
@@ -902,6 +952,9 @@ constexpr BlobLayout kLayout2 = {offsetof(plotter_state, pattern_percent),
                                  offsetof(PlotSeg, pattern_len)};
 constexpr BlobLayout kLayout3 = {offsetof(plotter_state, segs),
                                  sizeof(PlotSeg)};
+static_assert(offsetof(plotter_state, error) ==
+                  offsetof(plotter_state, label_open) + 64,
+              "the label's fields take the place of 64 bytes no format used");
 static_assert(kLayout2.state == offsetof(plotter_state, seg_count) + 4 &&
                   kLayout2.seg == 96,
               "a format 2 blob must stay the start of this one");
@@ -990,6 +1043,12 @@ void plt_load(void* self, const void* buf) {
                    &s->char_height, &s->char_dir_run,   &s->char_dir_rise,
                    &s->char_slant,  &s->pattern_percent})
     *v = plt_load_coord(*v);
+  for (size_t at = 0; at < sizeof(s->label_line); at += 4) {
+    float v = 0;
+    std::memcpy(&v, s->label_line + at, 4);
+    v = plt_load_coord(v);
+    std::memcpy(s->label_line + at, &v, 4);
+  }
   // SC refuses an empty range; one from the blob would divide by zero in
   // txf()/tyf() on the next plotted point.
   if (s->sc_xmax == s->sc_xmin || s->sc_ymax == s->sc_ymin)

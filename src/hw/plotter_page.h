@@ -193,28 +193,33 @@ inline float label_angle(const LabelStyle& style) {
   return static_cast<float>(std::atan2(style.rise, style.run) * 180.0 / kPi);
 }
 
-// Moves the pen (*x, *y) through a label and calls emit(x, y, text, len) for
+// The longest run of characters one segment holds (PlotSeg::text).
+constexpr size_t kMaxRun = 63;
+
+// Where the pen is in a label, and where the line it writes began.
+struct LabelPen {
+  float x, y;
+  float line_x, line_y;
+};
+
+// Moves the pen through a label and calls emit(x, y, text, len) for
 // each run of characters: a new one after a control character that moves the
 // pen, and around characters that would start outside the window. CR goes back
 // to where the line began, LF a line down, BS one character back; the plotter
 // prints no other control character. Each run is `len` characters, not
 // NUL-terminated and only good during the call; one longer than kMaxRun comes
-// in pieces.
+// in pieces. The label may come in pieces too, with the same pen.
 template <typename Emit>
 void lay_out_label(const Window& window, const LabelStyle& style,
-                   const char* text, size_t len, float* x, float* y,
-                   Emit&& emit) {
+                   const char* text, size_t len, LabelPen& pen, Emit&& emit) {
   Window const w = on_paper(window);
   float const size = std::hypot(style.run, style.rise);
   float const run = size > 0 ? style.run / size : 1.0f;
   float const rise = size > 0 ? style.rise / size : 0.0f;
   float const step = style.width * kUnitsPerCm;
   float const line = style.height * kUnitsPerCm * 2;
-  float line_x = *x;
-  float line_y = *y;
   float from_x = 0;
   float from_y = 0;
-  constexpr size_t kMaxRun = 256;  // no label the plotter takes is longer
   char printed[kMaxRun];
   size_t count = 0;
   auto const flush = [&] {
@@ -225,31 +230,31 @@ void lay_out_label(const Window& window, const LabelStyle& style,
     char const c = text[i];
     if (c == '\r') {
       flush();
-      *x = line_x;
-      *y = line_y;
+      pen.x = pen.line_x;
+      pen.y = pen.line_y;
     } else if (c == '\n') {
       flush();
-      *x += rise * line;
-      *y -= run * line;
-      line_x += rise * line;
-      line_y -= run * line;
+      pen.x += rise * line;
+      pen.y -= run * line;
+      pen.line_x += rise * line;
+      pen.line_y -= run * line;
     } else if (c == '\b') {
       flush();
-      *x -= run * step;
-      *y -= rise * step;
+      pen.x -= run * step;
+      pen.y -= rise * step;
     } else if (c >= 0x20 && c < 0x7F) {
-      if (!inside(w, *x, *y)) {
+      if (!inside(w, pen.x, pen.y)) {
         flush();
       } else {
         if (count == kMaxRun) flush();
         if (count == 0) {
-          from_x = *x;
-          from_y = *y;
+          from_x = pen.x;
+          from_y = pen.y;
         }
         printed[count++] = c;
       }
-      *x += run * step;
-      *y += rise * step;
+      pen.x += run * step;
+      pen.y += rise * step;
     }
   }
   flush();

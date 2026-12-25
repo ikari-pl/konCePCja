@@ -442,16 +442,63 @@ TEST(PlotterHp7470a, ALongLabelIsLaidOutInPieces) {
   plotter_page::Window const paper{0, 0, plotter_page::kMaxX,
                                    plotter_page::kMaxY};
   plotter_page::LabelStyle const style{0.025f, 0.05f, 1, 0};  // 10 units a step
-  float x = 100;
-  float y = 200;
+  plotter_page::LabelPen pen{100, 200, 100, 200};
   std::string got;
   plotter_page::lay_out_label(
-      paper, style, text.data(), text.size(), &x, &y,
+      paper, style, text.data(), text.size(), pen,
       [&](float at_x, float at_y, const char* run, size_t len) {
         EXPECT_FLOAT_EQ(at_x, 100 + (10.0f * static_cast<float>(got.size())));
         EXPECT_FLOAT_EQ(at_y, 200);
         got.append(run, len);
       });
+  EXPECT_EQ(got, text);
+}
+
+std::string points(int from, int to) {
+  std::string s;
+  for (int i = from; i <= to; ++i) {
+    if (!s.empty()) s += i % 7 == 0 ? " , " : ",";
+    s += std::to_string(i * 10) + (i % 5 == 0 ? "-" : ",") +
+         std::to_string(i % 2 != 0 ? 100 : 200);
+  }
+  return s;
+}
+
+// A move takes any number of points, not the 32 or so its buffer holds.
+TEST(PlotterHp7470a, AMoveOfManyPointsIsDrawnToItsEnd) {
+  std::vector<PlotSeg> s = plot("IN;SP1;PU0,0;PD" + points(1, 400) + ";PU;");
+  // Every fifth point has y < 0, off the paper: its two lines are clipped.
+  ASSERT_EQ(s.size(), 400u);
+  expect_line(s[0], 0, 0, 10, 100);
+  expect_line(s[395], 3950 + (10.0f * 100 / 300), 0, 3960, 200);
+  expect_line(s[398], 3980, 200, 3990, 100);
+  // Short numbers: over 64 of them come before the buffer is full.
+  std::string ones = "IN;SP1;PU0,0;PD;PR";
+  for (int i = 0; i < 300; ++i) ones += "1,1,";
+  s = plot(ones + ";PU1,1;");
+  ASSERT_EQ(s.size(), 300u);
+  expect_line(s[299], 299, 299, 300, 300);
+  EXPECT_EQ(plot("IN;SP1;PU" + points(1, 200) + ";PD7,7;").size(), 1u);
+}
+
+// All the text of a long label is on the page, in segments that follow each
+// other, and CR still goes back to where its line began.
+TEST(PlotterHp7470a, ALongLabelIsDrawnToItsEnd) {
+  std::string text;
+  for (int i = 0; i < 600; ++i) text += static_cast<char>('a' + (i % 26));
+  std::string const hpgl =
+      "IN;SP1;SI0.025,0.05;PU100,500;LB" + text + "\r\nnext\x03PU;";
+  std::vector<PlotSeg> const s = plot(hpgl);
+  std::string got;
+  for (const PlotSeg& seg : s) {
+    if (std::string(seg.text) == "next") {
+      EXPECT_NEAR(seg.x1, 100, 0.01f);
+      EXPECT_NEAR(seg.y1, 460, 0.01f);
+      continue;
+    }
+    EXPECT_NEAR(seg.x1, 100 + (10.0f * static_cast<float>(got.size())), 0.1f);
+    got += seg.text;
+  }
   EXPECT_EQ(got, text);
 }
 
@@ -604,6 +651,30 @@ TEST(PlotterHp7470a, SnapshotMidPlotResumesIdentically) {
   const size_t nb = plotter_hp7470a_segments(&b.dev, &sb);
   ASSERT_EQ(na, nb);
   EXPECT_EQ(std::memcmp(sa, sb, na * sizeof(PlotSeg)), 0);
+}
+
+// The same in the middle of a long move and of a long label.
+TEST(PlotterHp7470a, SnapshotInsideALongInstructionResumesIdentically) {
+  std::string const label =
+      "IN;SP1;SI0.025,0.05;PU100,500;LB" + std::string(300, 'x');
+  std::string const move = "IN;SP1;PU0,0;PD" + points(1, 60);
+  for (std::string const& begin : {label, move}) {
+    std::string const rest =
+        begin == label ? std::string(90, 'y') + "\r\nz\x03" : ",1000,1000;";
+    PlotterRig a;
+    make_plotter_rig(a);
+    feed_paced(a, begin);
+    std::vector<uint8_t> blob(a.dev.state_size(a.dev.self));
+    a.dev.save(a.dev.self, blob.data());
+    PlotterRig b;
+    make_plotter_rig(b);
+    b.dev.load(b.dev.self, blob.data());
+    feed_paced(b, rest);
+    std::vector<PlotSeg> const whole = plot(begin + rest);
+    const PlotSeg* sb = nullptr;
+    ASSERT_EQ(plotter_hp7470a_segments(&b.dev, &sb), whole.size());
+    EXPECT_EQ(std::memcmp(whole.data(), sb, whole.size() * sizeof(PlotSeg)), 0);
+  }
 }
 
 // The state blob holds the segments drawn and no more: it grows by one

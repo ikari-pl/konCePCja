@@ -49,7 +49,9 @@ flattened; both take the parameter format, the clipping and the layout of
 labels from `src/hw/plotter_page.h`:
 
 - Motion: `PU` `PD` `PA` `PR` (pen up/down, absolute/relative moves — each
-  coordinate pair emits a Line segment when the pen is down)
+  coordinate pair emits a Line segment when the pen is down). There is no limit
+  on the pairs: once the 256-byte command buffer is half full, those that are
+  complete are plotted and the instruction goes on with the rest
 - Geometry: `CI` (circle) `AA` `AR` (arcs; more than one turn is stored as one,
   the pen still ends where the whole sweep takes it) `EA` `ER` (edge rectangles)
 - Pen/line: `SP` (select 0–2) `LT` (line type: none = solid, 0 = dots at the
@@ -61,7 +63,8 @@ labels from `src/hw/plotter_page.h`:
   `SI` (char size, cm) `DI` (label direction). CR returns to the start of the
   line, LF moves a line (two character heights) down, BS a character back; the
   text on each side becomes a segment of its own. Other control characters
-  print nothing
+  print nothing. A segment holds 63 characters; a longer line of text becomes
+  several that follow each other, plotted as the text comes in
 - Setup: `IN` (initialize) `DF` (defaults) `IP` (P1/P2) `SC` (user scaling)
   `IW` (clip window)
 - Device control `ESC.` sequences (`ESC.(`, `ESC.)`, `ESC.I`, `ESC.@` …):

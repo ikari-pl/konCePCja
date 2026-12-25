@@ -423,9 +423,10 @@ void HpglPlotter::cmd_LB(const std::string& text) {
   if (selected_pen_ == 0) return;
   plotter_page::LabelStyle const style{char_width_, char_height_, char_dir_run_,
                                        char_dir_rise_};
+  plotter_page::LabelPen at{pen_x_, pen_y_, pen_x_, pen_y_};
   plotter_page::lay_out_label(
       plotter_page::Window{win_x1_, win_y1_, win_x2_, win_y2_}, style,
-      text.data(), text.size(), &pen_x_, &pen_y_,
+      text.data(), text.size(), at,
       [&](float x, float y, const char* run, size_t run_len) {
         PlotSegment seg;
         seg.type = PlotPrimitive::Label;
@@ -437,6 +438,8 @@ void HpglPlotter::cmd_LB(const std::string& text) {
         seg.text.assign(run, run_len);
         segments_.push_back(seg);
       });
+  pen_x_ = at.x;
+  pen_y_ = at.y;
 }
 
 void HpglPlotter::cmd_DT(const std::string& params) {
