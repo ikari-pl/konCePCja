@@ -68,10 +68,20 @@ void imgui_render_hub_media_row(const HubMediaButtons& media, float width);
 void imgui_invalidate_slot_thumbs();
 
 // Returns true when any keyboard-consuming UI is active (menus, dialogs,
-// text fields, popups, devtools). Single source of truth — used by both
+// text fields, popups). A focused DevTools window does not count: the CPC
+// stays playable beside it. Single source of truth — used by both
 // the keyboard capture policy in imgui_ui.cpp and the event filter in
 // kon_cpc_ja.cpp. Does NOT include the virtual keyboard (mouse-only).
 bool imgui_any_keyboard_ui_active();
+
+// The debugger's own keys: true when F<f_key> with these modifiers is a step
+// or run/pause key and a DevTools window has the keyboard. The event loops
+// ask this so the same press does not also run the emulator command bound to
+// the key (F5 is Reset).
+bool imgui_debugger_takes_key(int f_key, bool shift, bool other_modifier);
+// Runs the debugger key pressed this frame, if any. Call after the DevTools
+// windows are drawn.
+void imgui_debugger_shortcuts();
 
 // Toast notifications
 void imgui_toast(
@@ -123,6 +133,8 @@ void imgui_render_update_notice(const UpdaterView& v, float max_width = 0.0f);
 void imgui_render_update_consent(const UpdaterView& v, float max_width = 0.0f);
 // The Settings "Updates" group (General tab).
 void imgui_render_update_settings(const UpdaterView& v);
+// Adds every menu action to `palette`, each running what its menu item runs.
+void imgui_register_action_commands(CommandPalette& palette);
 // Adds "Check for updates now" to `palette`, greyed out while
 // update_controls_available(updater_view()) is false.
 void imgui_register_update_command(CommandPalette& palette);

@@ -1178,15 +1178,18 @@ class Server::Connection {
       respond_error(header, Status::kBadPayload, "unknown media slot");
       return;
     }
-    std::uint64_t generation = 0;
+    MediaEjected ejected;
     std::string said;
-    Status const status = config_.media_eject(Cause{client_id_, header.id},
-                                              slot, generation, said);
+    Status const status =
+        config_.media_eject(Cause{client_id_, header.id}, slot, ejected, said);
     if (status != Status::kOk) {
       respond_refusal(header, status, said, media_refusal(status));
       return;
     }
-    respond_generation(header, generation);
+    Writer w;
+    write_status(w, Status::kOk);
+    write_media_ejected(w, ejected);
+    respond(header, w.take());
   }
 
   void handle_media_info(const FrameHeader& header,

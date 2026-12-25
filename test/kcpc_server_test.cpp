@@ -45,6 +45,10 @@ using kcpc_fake::FakeWrites;
 // range so two test_runners at once (another worktree) do not collide.
 constexpr int kTestBasePort = 47545;
 constexpr int kTestProbeCount = 40;
+// For the test that needs the port it has just let go of: a random one of
+// these, so that another test_runner is not on it.
+constexpr int kReusedPortBase = 48345;
+constexpr int kReusedPortCount = 400;
 constexpr int kReplyTimeoutMs = 5000;
 
 // The groups of slice 7, which a fixture without them does not announce.
@@ -654,10 +658,13 @@ TEST_F(KcpcServerTest, ClientBeyondTheLimitIsRefused) {
 // Acceptance 4: the port is probed forward, like the text IPC's.
 TEST_F(KcpcServerTest, SecondServerLandsOnTheNextFreePort) {
   start(test_config());
+  // From the taken port on: another test_runner may free a lower one meanwhile.
+  kcpc::ServerConfig config = test_config();
+  config.base_port = server_.port();
   kcpc::Server second;
-  ASSERT_TRUE(second.start(test_config()));
+  ASSERT_TRUE(second.start(config));
   EXPECT_GT(second.port(), server_.port());
-  EXPECT_LT(second.port(), kTestBasePort + kTestProbeCount);
+  EXPECT_LT(second.port(), server_.port() + kTestProbeCount);
 
   // Each port reaches its own server.
   TestClient a(server_.port());
@@ -734,6 +741,8 @@ TEST_F(KcpcServerTest, StopJoinsEveryThreadWithClientsConnected) {
 TEST_F(KcpcServerTest, AStoppedServersPortTakenByAnotherIsNotItsOwn) {
   kcpc::ServerConfig config = test_config();
   config.pid = unique_pid();
+  config.base_port =
+      kReusedPortBase + static_cast<int>(unique_pid() % kReusedPortCount);
   start(config);
   int const port = server_.port();
   EXPECT_FALSE(not_served_by(port, config.pid)) << "it answers while running";

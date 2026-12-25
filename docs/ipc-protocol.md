@@ -10,8 +10,17 @@ A connection stays open for as many lines as the client sends, until it sends
 `disconnect`, closes, or is silent for 60 s. A last command without a newline
 runs when the client closes its side. A line longer than 4 MiB is refused
 once with `ERR 400 line-too-long`, and the rest of it, up to its newline, is
-dropped rather than run as a command. One connection is served at a time: a
-second client waits until the first is done, then is served.
+dropped rather than run as a command. Paths are UTF-8; on Windows a path that
+is not gets an error reply (`ERR 400 bad-path` from most commands). One connection
+is served at a time: a second client waits until the first is done, then is
+served.
+
+The port is not an HTTP server, and a web page must not be able to drive the
+emulator through the browser. A line that is an HTTP request line (`GET /...`,
+`POST /...`, or any `<method> <target> HTTP/...`), that starts with `Host:` or
+`Origin:`, or that holds a NUL byte is answered with
+`ERR 400 http-not-supported` and the connection is closed; neither that line
+nor anything after it is run.
 
 The server starts listening before the machine is built (`emulator_init()` runs
 afterwards), so there is a short startup window in which machine state does not
@@ -76,7 +85,7 @@ Slice it out of the log between `--- # koncepcja` and `...`. Version 4 added `co
 
 Commands that change machine state — `reset`, `load` of a snapshot or a
 `.bin`, `snapshot save|load`, the `disk` family, `profile load`,
-`config apply`, `session play`, `step`, and the `rom` family
+`config apply`, `session record|play|stop`, `step`, and the `rom` family
 (`list`|`load`|`unload`|`info`, which read or change the live ROM table) —
 first pause the CPC and wait for
 the Z80 thread to leave the frame it is in. That wait is bounded (5 s; `step`
@@ -100,6 +109,8 @@ nc localhost 6544       # connect — type to interact with the CPC
 - Input is fed through AutoTypeQueue with ANSI escape → CPC key mapping
 - Single client at a time; new connections replace the existing one
 - Port probes forward up to +10 if 6544 is taken
+- A connection that opens with an HTTP request (a web browser) is closed, and
+  nothing from it is typed
 - `telnet status` on the IPC port reports the actual port and whether a client
   is connected
 
@@ -167,7 +178,7 @@ answers only this:
 | `remote take` | Takes control by force (KCPC `CONTROL`) |
 | `remote fullscreen [on\|off\|toggle]` | The window to fullscreen, back, or the other way (default); answers `OK fullscreen=0\|1` once the main loop applied it. The last frame is drawn again, connected or not |
 | `remote key <name>` | Presses and releases a host key (SDL key name, e.g. `F1`) in the window, through its own keymap and actions, as if typed. A test window (`KONCPC_TEST_WINDOW`) drops it like any host key |
-| `remote keydown <name> [shift\|ctrl\|alt\|gui]...`, `remote keyup <name> [...]` | One host key event in the window, down or up, with modifiers: the same path as `remote key`, so a script can hold a key on the core. `OK` means the event was handed to the window's event loop; what reached the core is read from `remote` (`input_sent`, `input_dropped`, `last_drop`). `ERR 409 not-controller` as an observer, `ERR 503 not-connected` without a link, `ERR 400 unknown-key`/`unknown-modifier` |
+| `remote keydown <name> [shift\|ctrl\|alt\|gui]...`, `remote keyup <name> [...]` | One host key event in the window, down or up, with modifiers: the same path as `remote key`, so a script can hold a key on the core. `keyup` lets go of the CPC key that `keydown` pressed, whatever modifiers it names. `OK` means the event was handed to the window's event loop; what reached the core is read from `remote` (`input_sent`, `input_dropped`, `last_drop`). `ERR 409 not-controller` as an observer, `ERR 503 not-connected` without a link, `ERR 400 unknown-key`/`unknown-modifier` |
 | `remote type <text>` | Types the rest of the line, spaces included, as paste and the virtual keyboard do (KCPC `TEXT`); `\n` is RETURN. A `~` is left out, as the CPC cannot type it, so `~KEY~` tokens cannot be sent this way. `OK` once queued, `OK truncated=<bytes>` when the text passed 64 KiB and only that much was queued; `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 503 busy` (the input queue is full) |
 | `remote joy <0\|1> <up\|down\|left\|right\|fire1\|fire2> <down\|up>` | A joystick control, as a gamepad presses it (joystick-presses-keys mode applies). Answers as `remote keydown` |
 | `remote focus lost` | The window loses the keyboard focus: the frontend lets go of the keys it holds (`KEY` ups), and only those. Answers as `remote keydown` |
@@ -309,7 +320,7 @@ entry added and delete a watchpoint by its row. So in a frontend:
 | `ping` | Returns `OK pong` |
 | `version` | Returns version string |
 | `help` | Lists all commands |
-| `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are written back to its own file, as an eject writes them (a disc loaded from an archive goes to a DSK beside it) |
+| `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are saved as `disk eject` saves them |
 | `pause` | Pause emulation |
 | `run` | Resume emulation. `ERR 409 pause-lease-held` if a pause lease still owns the machine |
 | `reset` | Hard reset the CPC (see the startup-window note above: before the machine is built it waits up to 1 s for it, then answers `ERR 409 machine-not-ready`) |
@@ -867,8 +878,8 @@ File-level and sector-level access to DSK disc images.
 | `disk rm <A\|B> <filename>` | Delete file from disc. Failed live-FDC push rolls the host view back |
 | `disk info <A\|B> <filename>` | `OK type=basic\|binary\|protected load=XXXX exec=XXXX size=N` — AMSDOS header info |
 | `disk status <A\|B>` | `OK present=0\|1 backing=empty\|sector\|flux can_dsk=0\|1 can_scp=0\|1 can_hfe=0\|1` — same save caps the File menu uses |
-| `disk save <A\|B> <path> [dsk\|scp\|hfe]` | Write the **live FDC medium** (not a stale host `t_drive`). Default `dsk`. `ERR 409 save-format-unavailable` when caps forbid the format (flux is drive-A-only). `ERR 404 empty-drive` for `dsk` on an empty drive. `ERR 500 <reason>` on a genuine write failure (bad path, disk full, I/O error). Traversal (`..`) rejected |
-| `disk eject <A\|B>` | Unmount the drive (`dsk_eject`). No GUI confirm. Dirty media follows the File-menu flush-on-eject path: the disc's unsaved writes go back to the file it was loaded from. A disc loaded out of a `.zip` is written as a DSK beside the archive instead (`<entry name>.dsk` in the archive's directory, or `<entry name>-2.dsk`, `-3` ... when that name is taken); the archive is never written, and the new file goes on the Recent list |
+| `disk save <A\|B> <path> [dsk\|scp\|hfe]` | Write the **live FDC medium** (not a stale host `t_drive`). Default `dsk`. `ERR 409 save-format-unavailable` when caps forbid the format (flux is drive-A-only). `ERR 404 empty-drive` for `dsk` on an empty drive. `ERR 500 <reason>` on a genuine write failure (bad path, disk full, I/O error). Traversal (`..`) rejected. The file is a copy: a disc made with `disk format`, which has no file of its own, does not take this one, so its later writes go where `disk eject` saves them and never into the copy |
+| `disk eject <A\|B>` | Unmount the drive (`dsk_eject`). No GUI confirm. Dirty media follows the File-menu flush-on-eject path: the disc's unsaved writes go back to the file it was loaded from, a flux `.scp` or `.hfe` included. The disc is saved under a free name beside that file instead (`<name>.dsk`, or `<name>-2.dsk`, `-3` ... when that name is taken; flux as `.scp` or `.hfe`) when the file is a `.zip`, is read-only, was replaced by another program since the load, or is a flux dump that cannot be written again without losing a part (`.ipf`, `.raw`, `.a2r`, two-sided dumps), and in the screenshot folder (`sdump_dir`) when nothing can be written there either or the disc never had a file. That new file goes on the Recent list and is named on the screen and in the log. A disc that can be saved nowhere (a full disk) is kept in memory and tried again every ten seconds and at exit; loading its file again puts it back in the drive. Reply: `OK` when there was nothing to save or the disc's own file has it, `OK saved="<path>"` (absolute, escaped as in `cart status`) when another file has it, `OK unsaved=1` when it is kept in memory only |
 
 ### Sector Commands
 
@@ -1046,11 +1057,11 @@ All three `kbd_layout` commands answer `ERR 503 not-ready` until the host
 keymap has been loaded — the IPC server comes up before the configuration
 is read, so a client connecting at launch may see it briefly.
 | `config set crtc_type <0-3>` | Set CRTC type (0=HD6845S, 1=UM6845R, 2=MC6845, 3=ASIC) |
-| `config set ram_size <kb>` | Set RAM size (reset required) |
+| `config set ram_size <kb>` | Stage the RAM size (`OK (apply required)`). The running machine keeps the RAM it was built with, through a plain `reset` too; `config apply` rebuilds it with the new size |
 | `config get model` | `OK 0`-`3` — live CPC model (0=464, 1=664, 2=6128, 3=6128+). While a `config set model` is staged but not yet applied, appends ` pending=<n>` |
 | `config set model <0-3>` | Stage a model change. Returns `OK (apply required)` — it needs `config apply`, **not** plain `reset`: `reset` only resets the board and will NOT reload the model's ROMs or refit its devices |
 | `config apply` | Rebuild the machine with the staged settings. Runs on the main thread (the request is drained once per frame), so it is safe from any connection. `ERR 500 rebuild-failed code=<n>` if the rebuild fails, `ERR 504 rebuild-not-drained` if the main loop never claimed the request, `ERR 504 rebuild-still-running` if a claimed rebuild outlasted the wait; `ERR 409 not-from-event` as an `event` command |
-| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` ("reset required") and everything applied are. On macOS a config read from inside the app bundle (`Contents/Resources`) is saved to the profile path (`$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg`, or `~/.config/koncepcja/koncepcja.cfg`; the first save copies the bundle file there and creates the directories), and from then on `config get file` names that file. `OK saved to <path>` names the file written; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file it would write (or, for one that does not exist yet, its directory; for the profile path, the nearest directory that exists) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
+| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` (`OK (apply required)` too) and everything applied are. On macOS a config read from inside the app bundle (`Contents/Resources`) is saved to the profile path (`$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg`, or `~/.config/koncepcja/koncepcja.cfg`; the first save copies the bundle file there and creates the directories), and from then on `config get file` names that file. `OK saved to <path>` names the file written; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file it would write (or, for one that does not exist yet, its directory; for the profile path, the nearest directory that exists) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
 | `config set silicon_disc <0\|1>` | Enable/disable Silicon Disc |
 
 ## Status
@@ -1196,7 +1207,7 @@ Record and replay full emulator sessions (input events + state snapshots).
 |---------|-------------|
 | `session record <path>` | Start recording. Saves a snapshot alongside the recording. |
 | `session play <path>` | Start playback. Loads the embedded snapshot first. Returns `OK playing from <path> frames=N`. |
-| `session stop` | Stop recording or playback |
+| `session stop` | Stop recording or playback. A recording answers `OK stopped recording (frames=N events=N)` |
 | `session status` | `OK state=idle\|recording\|playing frames=N events=N path=...` |
 
 ```bash

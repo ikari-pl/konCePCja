@@ -18,6 +18,7 @@
 // So these tests install real RAM, populate the debugger's tables, and only
 // then render.
 
+#include <SDL3/SDL_events.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -31,6 +32,7 @@
 
 #include "asm_source.h"
 #include "data_areas.h"
+#include "debug_target.h"
 #include "devtools_ui.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
@@ -38,11 +40,17 @@
 #include "hw/probe.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "imgui_ui.h"
+#include "imgui_ui_host.h"
 #include "koncepcja.h"
+#include "session_recording.h"
 #include "slotshandler.h"
+#include "startup_manifest.h"
+#include "stuck_z80_thread.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "symfile.h"
+#include "test_bridge_rom.h"
 #include "z80_view.h"
 
 extern t_z80regs z80;
@@ -926,6 +934,15 @@ bool hover_item(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
   return false;
 }
 
+// Clicks where the mouse is.
+void click(HeadlessImGui& gui, DevToolsUI& dt) {
+  for (bool const down : {true, false}) {
+    ImGui::GetIO().AddMouseButtonEvent(0, down);
+    gui.frame([&dt] { dt.render(); });
+  }
+  gui.frame([&dt] { dt.render(); });
+}
+
 // Double-clicks along the first row of the Memory Hex view until a byte
 // opens for editing. False when none did.
 bool open_memhex_cell(HeadlessImGui& gui, DevToolsUI& dt) {
@@ -979,6 +996,326 @@ TEST_F(DevToolsRenderTest, MemoryHexEditWaitsForAnotherHolder) {
   EXPECT_FALSE(before == memory_image()) << "the edit was never written";
 }
 
+namespace {
+// The Memory Hex child window the bytes are drawn in, or null.
+ImGuiWindow* memhex_view() {
+  ImGuiWindow const* const hex = ImGui::FindWindowByName("Memory Hex");
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (hex != nullptr && w->ParentWindow == hex &&
+        (w->Flags & ImGuiWindowFlags_ChildWindow)) {
+      return w;
+    }
+  }
+  return nullptr;
+}
+
+void click_at(HeadlessImGui& gui, const std::function<void()>& render,
+              ImVec2 at) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(at.x, at.y);
+  gui.settled_frames(render, 2);
+  io.AddMouseButtonEvent(0, true);
+  gui.frame(render);
+  io.AddMouseButtonEvent(0, false);
+  gui.settled_frames(render, 30);  // past the double-click time
+}
+
+void type_keys(HeadlessImGui& gui, const std::function<void()>& render,
+               const std::string& text) {
+  ImGuiIO& io = ImGui::GetIO();
+  for (char const c : text) {
+    auto const key = static_cast<ImGuiKey>(ImGuiKey_A + (c - 'a'));
+    io.AddKeyEvent(key, true);
+    io.AddInputCharacter(static_cast<unsigned>(c));
+    gui.settled_frames(render, 2);
+    io.AddKeyEvent(key, false);
+    gui.settled_frames(render, 2);
+  }
+}
+}  // namespace
+
+// A selected byte used to take the first hex digit typed anywhere, and the
+// keyboard with it.
+TEST_F(DevToolsRenderTest, SelectedByteLeavesDigitsTypedElsewhereAlone) {
+  membank_read[0] = membank_write[0];  // no ROM overlay: row 0 is editable
+  dt_.toggle_window("memory_hex");
+  char other[16] = "";
+  ImVec2 other_at;
+  auto const render = [&] {
+    dt_.render();
+    ImGui::SetNextWindowPos(ImVec2(1200, 800));
+    ImGui::Begin("Other");
+    ImGui::InputText("##other", other, sizeof(other));
+    other_at = ImGui::GetItemRectMin();
+    other_at.x += 5;
+    other_at.y += 5;
+    ImGui::End();
+  };
+  gui_.settled_frames(render);
+  ImGuiWindow const* const view = memhex_view();
+  ASSERT_NE(nullptr, view);
+  ImVec2 const byte_at(
+      view->DC.CursorStartPos.x + ImGui::CalcTextSize("0000: 0").x,
+      view->DC.CursorStartPos.y + (ImGui::GetTextLineHeight() / 2));
+
+  // Selected and focused: a digit opens the editor (the click hit a byte).
+  click_at(gui_, render, byte_at);
+  type_keys(gui_, render, "b");
+  ASSERT_TRUE(ImGui::GetIO().WantTextInput) << "the click selected no byte";
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+  gui_.frame(render);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+  gui_.settled_frames(render);
+
+  click_at(gui_, render, byte_at);
+  click_at(gui_, render, other_at);
+  type_keys(gui_, render, "bed");
+  EXPECT_STREQ("bed", other);
+
+  // No window focused, as when the user types into the CPC.
+  ImGui::SetWindowFocus(nullptr);
+  gui_.settled_frames(render);
+  type_keys(gui_, render, "bed");
+  EXPECT_FALSE(ImGui::GetIO().WantTextInput)
+      << "the byte editor took the keyboard";
+}
+
+// -----------------------------------------------
+// The debugger keys against the emulator's (F5 is also Reset)
+// -----------------------------------------------
+
+namespace {
+SDL_Event key_down(SDL_Keycode key, SDL_Keymod mod = SDL_KMOD_NONE) {
+  SDL_Event ev{};
+  ev.type = SDL_EVENT_KEY_DOWN;
+  ev.key.key = key;
+  ev.key.mod = mod;
+  return ev;
+}
+
+// The application's DevTools, with only Registers open, beside one window
+// that is not DevTools'.
+class DebuggerKeys : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    bool* const shown = g_devtools_ui.window_ptr("registers");
+    saved_shown_ = *shown;
+    *shown = true;
+    frames(3);
+  }
+  void TearDown() override {
+    *g_devtools_ui.window_ptr("registers") = saved_shown_;
+    frames(1);
+  }
+  void frames(int n) {
+    gui_.settled_frames(
+        [this] {
+          g_devtools_ui.render();
+          imgui_debugger_shortcuts();
+          ImGui::Begin("Not DevTools");
+          ImGui::InputText("##text", text_, sizeof(text_));
+          ImGui::End();
+        },
+        n);
+  }
+  void focus(const char* window) {
+    ImGui::SetWindowFocus(window);
+    frames(2);
+  }
+  void press(ImGuiKey key) {
+    ImGui::GetIO().AddKeyEvent(key, true);
+    frames(1);
+    ImGui::GetIO().AddKeyEvent(key, false);
+    frames(1);
+  }
+
+  TestRam ram_;
+  HeadlessImGui gui_;
+  ImGuiUiHost host_;
+  char text_[8] = "";
+  bool saved_shown_ = false;
+};
+}  // namespace
+
+TEST_F(DebuggerKeys, AreKeptFromTheEmulatorWhileDevToolsHasTheKeyboard) {
+  focus("Registers");
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F5)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F7)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F7, SDL_KMOD_LSHIFT)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F11, SDL_KMOD_RSHIFT)));
+  // Caps Lock is a modifier to SDL, not to the user.
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F5, SDL_KMOD_CAPS)));
+
+  // Everything else still reaches the emulator, F11 (Paste) included.
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F11)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5, SDL_KMOD_LSHIFT)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5, SDL_KMOD_LCTRL)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F12)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_A)));
+  SDL_Event up = key_down(SDLK_F5);
+  up.type = SDL_EVENT_KEY_UP;
+  EXPECT_FALSE(host_.debugger_takes_key(up));
+}
+
+TEST_F(DebuggerKeys, StayTheEmulatorsWhenDevToolsIsOnlyOpen) {
+  PausedFlag const running(false);
+  focus("Not DevTools");
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5)));
+  press(ImGuiKey_F5);
+  EXPECT_FALSE(cpc_announced_stopped());
+
+  ImGui::SetWindowFocus(nullptr);
+  frames(2);
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5)));
+}
+
+TEST_F(DebuggerKeys, F5PausesAndRunsTheMachine) {
+  PausedFlag const running(false);
+  focus("Registers");
+  press(ImGuiKey_F5);
+  EXPECT_TRUE(cpc_announced_stopped());
+  press(ImGuiKey_F5);
+  EXPECT_FALSE(cpc_announced_stopped());
+}
+
+namespace {
+// Records which run-control commands it is given; there is no machine behind.
+class RecordingTarget final : public dbg::IDebugTarget {
+ public:
+  bool controllable = true;
+  bool is_stopped = true;
+  bool is_stepping = false;
+  std::vector<std::string> commands;
+
+  bool can_control(const char*& why) const override {
+    if (!controllable) why = "another client controls the core";
+    return controllable;
+  }
+  bool stopped() const override { return is_stopped; }
+  bool step_running() const override { return is_stepping; }
+  void step_in() override { commands.emplace_back("in"); }
+  void step_over() override { commands.emplace_back("over"); }
+  void step_out() override { commands.emplace_back("out"); }
+  void run() override { commands.emplace_back("run"); }
+  void pause() override { commands.emplace_back("pause"); }
+  void run_to(word) override { commands.emplace_back("run_to"); }
+  void run_pause_toggle() override { commands.emplace_back("toggle"); }
+
+  bool has_local_state() const override { return false; }
+  bool has_trace() const override { return false; }
+  bool has_live_refresh() const override { return false; }
+  bool can_edit_breakpoints() const override { return false; }
+  bool may_lack_bytes() const override { return true; }
+  bool has_state(const char*& why) const override {
+    why = "nothing to show";
+    return false;
+  }
+  t_z80regs& regs() override { return regs_; }
+  bool regs_editable() const override { return false; }
+  const char* regs_locked_hint() const override { return ""; }
+  void commit_regs() override {}
+  void set_pc(word) override {}
+  bool tstates(std::uint64_t&) const override { return false; }
+  byte read(dbg::View, word) const override { return 0; }
+  bool write(word, byte) override { return false; }
+  bool slot_in_rom(int) const override { return false; }
+  byte ram_config() const override { return 0; }
+  byte rom_config() const override { return 0; }
+  byte ram_bank() const override { return 0; }
+  DisassembledLine disassemble(dword addr, DisassembledCode&,
+                               std::vector<dword>&) override {
+    return {static_cast<word>(addr), 0, "nop"};
+  }
+  std::uint64_t breakpoint_generation() const override { return 0; }
+  void breakpoint_snapshots(std::vector<BreakpointSnapshot>&,
+                            std::vector<WatchpointSnapshot>&,
+                            std::vector<IOBreakpointSnapshot>&) override {}
+  void add_breakpoint(word) override {}
+  void del_breakpoint(word) override {}
+  bool add_breakpoint_cond(word, const std::string&, int, std::string&,
+                           dbg::EditTicket&) override {
+    return false;
+  }
+  bool add_watchpoint(word, word, WatchpointType, std::string&,
+                      dbg::EditTicket&) override {
+    return false;
+  }
+  void del_watchpoint(int, const WatchpointSnapshot&) override {}
+  bool add_io_breakpoint(word, word, IOBreakpointDir, std::string&,
+                         dbg::EditTicket&) override {
+    return false;
+  }
+  void del_io_breakpoint(int, const IOBreakpointSnapshot&) override {}
+  void clear_breakpoints(dbg::BpList) override {}
+  std::uint64_t symbol_generation() const override { return 0; }
+  std::string symbol_at(word) const override { return {}; }
+  bool symbol_address(const std::string&, word&) const override {
+    return false;
+  }
+  std::vector<std::pair<word, std::string>> symbols(
+      const std::string&) const override {
+    return {};
+  }
+  dbg::EditTicket add_symbol(word, const std::string&) override { return 0; }
+  void del_symbol(const std::string&) override {}
+  void load_symbols(const std::string&) override {}
+  bool save_symbols(const std::string&) override { return false; }
+  void poll_step_outcome() override {}
+
+ private:
+  t_z80regs regs_{};
+};
+
+class DebuggerStepKeys : public DebuggerKeys {
+ protected:
+  void SetUp() override {
+    DebuggerKeys::SetUp();
+    g_devtools_ui.set_debug_target(&target_);
+    focus("Registers");
+  }
+  void TearDown() override {
+    g_devtools_ui.set_debug_target(nullptr);
+    DebuggerKeys::TearDown();
+  }
+  void press_shifted(ImGuiKey key) {
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, true);
+    press(key);
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Shift, false);
+    frames(1);
+  }
+  std::vector<std::string> press_every_key() {
+    target_.commands.clear();
+    press(ImGuiKey_F7);
+    press_shifted(ImGuiKey_F7);
+    press_shifted(ImGuiKey_F11);
+    press(ImGuiKey_F5);
+    return target_.commands;
+  }
+
+  RecordingTarget target_;
+};
+}  // namespace
+
+TEST_F(DebuggerStepKeys, EachKeyGivesItsOwnCommand) {
+  EXPECT_EQ((std::vector<std::string>{"in", "over", "out", "run"}),
+            press_every_key());
+}
+
+TEST_F(DebuggerStepKeys, OnlyPauseWorksWhileTheMachineRunsOrAStepIsUnderWay) {
+  std::vector<std::string> const only_pause{"pause"};
+  target_.is_stepping = true;
+  EXPECT_EQ(only_pause, press_every_key());
+  target_.is_stepping = false;
+  target_.is_stopped = false;
+  EXPECT_EQ(only_pause, press_every_key());
+}
+
+TEST_F(DebuggerStepKeys, NothingWorksWhileAnotherClientHasControl) {
+  target_.controllable = false;
+  EXPECT_TRUE(press_every_key().empty());
+}
+
 TEST_F(DevToolsRenderTest, GraphicsFinderPaintWaitsForAnotherHolder) {
   dt_.toggle_window("gfx_finder");
   ASSERT_TRUE(hover_item(gui_, dt_, "Graphics Finder", "##gfxcanvas"));
@@ -1011,6 +1348,84 @@ TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {
   EXPECT_EQ(0x3E, z80_read_mem(0x8000)) << "the program was never written";
   EXPECT_EQ(0x42, z80_read_mem(0x8001));
   g_asm_source.set("");
+}
+
+// Format lines up columns and capitalises operations and registers. It must
+// not change anything in quotes, which is the program's data.
+TEST_F(DevToolsRenderTest, AssemblerFormatLeavesQuotedTextAlone) {
+  struct Case {
+    const char* typed;
+    const char* formatted;
+  };
+  const Case cases[] = {
+      {"  db \"press a key, i said\"",
+       "                DB      \"press a key, i said\""},
+      {"msg:    db \"vitamin c or b\",a",
+       "msg             DB      \"vitamin c or b\",A"},
+      {"db \"hello  world\",0", "                DB      \"hello  world\",0"},
+      {"msg:db \"a b\"", "msg             DB      \"a b\""},
+      {"  db\"hello a\"", "                DB      \"hello a\""},
+      {"  db \"a ; b\" ; c", "                DB      \"a ; b\"         ; c"},
+      {"  ld a,'a'", "                LD      A,'a'"},
+      {"  ld a,';'", "                LD      A,';'"},
+      {"  ld a,'b : ld c,e", "                LD      A,'b : ld C,E"},
+      {"  db 'press a key'", "                DB      'press a key'"},
+      {"  ex af,af' ; load a now",
+       "                EX      AF,AF'          ; load a now"},
+      {"loop ld a,b", "loop            LD      A,B"},
+      {"  \"a b\"", "  \"a b\""},
+      {"\"a b\"", "\"a b\""},
+      {"ret", "                RET"},
+      {"inc: ld a,b", "inc:            LD      A,B"},
+  };
+  std::string typed;
+  std::string want;
+  for (const Case& c : cases) {
+    typed += std::string(c.typed) + "\n";
+    want += std::string(c.formatted) + "\n";
+  }
+  g_asm_source.set(typed);
+  dt_.toggle_window("assembler");
+  // Twice: formatted text must not change when formatted again.
+  for (int pass = 0; pass < 2; ++pass) {
+    ASSERT_TRUE(hover_item(gui_, dt_, "Assembler##devtools", "Format"));
+    click(gui_, dt_);
+    std::string got = g_asm_source.text();
+    while (!got.empty() && got.back() == '\n') got.pop_back();
+    EXPECT_EQ(want.substr(0, want.size() - 1), got) << "pass " << pass;
+  }
+  g_asm_source.set("");
+}
+
+// Record beside a frame that does not end: refused, not a torn snapshot.
+TEST_F(DevToolsRenderTest, SessionRecordNeedsTheMachineHeld) {
+  std::filesystem::path const ksr =
+      std::filesystem::temp_directory_path() /
+      ("koncepcja_dt_session-" + std::to_string(startup_manifest_self_pid()) +
+       ".ksr");
+  std::string const sna = ksr.string() + ".sna";
+  std::filesystem::remove(sna);
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  dt_.toggle_window("session_recording");
+  ASSERT_TRUE(hover_item(gui_, dt_, "Session Recording", "##srpath"));
+  click(gui_, dt_);
+  ImGui::GetIO().AddInputCharactersUTF8(ksr.string().c_str());
+  gui_.settled_frames([this] { dt_.render(); });
+  ASSERT_TRUE(hover_item(gui_, dt_, "Session Recording", "Record"));
+  {
+    koncpc_test::StuckZ80Thread const stuck(30);
+    click(gui_, dt_);
+  }
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+  EXPECT_FALSE(std::filesystem::exists(sna));
+
+  click(gui_, dt_);
+  EXPECT_EQ(SessionState::RECORDING, g_session.state());
+  EXPECT_TRUE(std::filesystem::exists(sna));
+  EXPECT_TRUE(session_stop());
+  std::filesystem::remove(sna);
+  std::filesystem::remove(ksr);
 }
 
 // -----------------------------------------------

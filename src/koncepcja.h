@@ -946,6 +946,14 @@ class CpcPauseLease {
   int idle_timeout_ms_ = -1;
 };
 
+// Runs work() with the machine held still under a pause lease, puts the run
+// state back and returns what work() returned; ERR_Z80_NOT_IDLE, with work()
+// not called, when the machine could not be had. A caller that already holds a
+// lease on this thread may use it too, as may the frame runner between frames.
+// Not for code that runs under the pause mutex (CpcPauseLease::change_alone()):
+// taking a lease there would deadlock.
+int cpc_with_machine_held(const std::function<int()>& work);
+
 // Announced as a reset to the run-state observer, with `cause`.
 void emulator_reset(const CpcRunCause& cause = {});
 // True when the machine is paused and no CpcPauseLease is held: somebody

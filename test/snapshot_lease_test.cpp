@@ -1,0 +1,205 @@
+/* Every GUI way to save or load a snapshot, or to start and stop a session
+ * recording, holds the machine still while it works: beside a running frame
+ * the state read or written would be from different moments.
+ *
+ * A frame that never ends (StuckZ80Thread) shows it: the operation must give
+ * up, touch nothing and leave the run state as it was.
+ */
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <string>
+#include <system_error>
+
+#include "emu_frame.h"
+#include "errors.h"
+#include "keyboard.h"
+#include "koncepcja.h"
+#include "session_recording.h"
+#include "slotshandler.h"
+#include "startup_manifest.h"
+#include "stuck_z80_thread.h"
+#include "subcycle/machine.h"
+#include "subcycle_bridge.h"
+#include "test_bridge_rom.h"
+
+extern t_CPC CPC;
+
+namespace {
+
+using koncpc_test::StuckZ80Thread;
+
+constexpr size_t kProbe = 0x8000;
+
+class SnapshotLeaseTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(rom_.started());
+    dir_ = std::filesystem::temp_directory_path() /
+           ("koncepcja-snapshot-lease-" +
+            std::to_string(startup_manifest_self_pid()));
+    std::filesystem::remove_all(dir_);
+    std::filesystem::create_directories(dir_);
+    saved_snap_path_ = CPC.snap_path;
+    saved_slot_ = CPC.snapshot;
+    CPC.snap_path = dir_.string();
+    was_paused_ = CPC.paused;
+    if (!CPC.paused) g_emu_paused.store(false);
+    cpc_resume();
+    ASSERT_FALSE(CPC.paused);
+  }
+  void TearDown() override {
+    session_stop();
+    CPC.snap_path = saved_snap_path_;
+    CPC.snapshot = saved_slot_;
+    if (was_paused_) cpc_pause();
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+  size_t files() const {
+    size_t n = 0;
+    for ([[maybe_unused]] auto const& entry :
+         std::filesystem::directory_iterator(dir_))
+      ++n;
+    return n;
+  }
+  std::string path(const char* name) const { return (dir_ / name).string(); }
+  static uint8_t probe() { return subcycle_bridge_machine()->ram_read(kProbe); }
+  static void set_probe(uint8_t value) {
+    subcycle_bridge_machine()->ram_write(kProbe, value);
+  }
+
+  TestBridgeRom rom_{{0xF3, 0x18, 0xFE}};  // DI : JR $
+  std::filesystem::path dir_;
+  std::string saved_snap_path_;
+  t_slot saved_slot_;
+  bool was_paused_ = false;
+};
+
+TEST_F(SnapshotLeaseTest, QuickSaveAndQuickLoadDoNotTouchARunningFrame) {
+  {
+    StuckZ80Thread const stuck(30);
+    koncpc_menu_action(KONCPC_SNAPSHOT);
+    EXPECT_EQ(0u, files()) << "saved beside a running frame";
+    EXPECT_FALSE(CPC.paused);
+  }
+  set_probe(0x11);
+  koncpc_menu_action(KONCPC_SNAPSHOT);
+  EXPECT_EQ(1u, files());
+  EXPECT_FALSE(CPC.paused);
+
+  set_probe(0x22);
+  {
+    StuckZ80Thread const stuck(30);
+    // The refused save must not become what Quick Load loads.
+    koncpc_menu_action(KONCPC_SNAPSHOT);
+    koncpc_menu_action(KONCPC_LD_SNAP);
+    EXPECT_EQ(0x22, probe()) << "loaded beside a running frame";
+  }
+  koncpc_menu_action(KONCPC_LD_SNAP);
+  EXPECT_EQ(0x11, probe());
+  EXPECT_FALSE(CPC.paused);
+}
+
+TEST_F(SnapshotLeaseTest, TheHelpersFailClosedAndPutTheRunStateBack) {
+  std::string const sna = path("state.sna");
+  set_probe(0x11);
+  ASSERT_EQ(0, snapshot_save_alone(sna));
+  set_probe(0x22);
+  {
+    StuckZ80Thread const stuck(30);
+    EXPECT_EQ(ERR_Z80_NOT_IDLE, snapshot_save_alone(path("other.sna")));
+    EXPECT_EQ(ERR_Z80_NOT_IDLE, snapshot_load_alone(sna));
+    EXPECT_EQ(ERR_Z80_NOT_IDLE, snapshot_insert(sna));
+    EXPECT_FALSE(CPC.paused);
+  }
+  EXPECT_EQ(1u, files());
+  EXPECT_EQ(0x22, probe());
+
+  EXPECT_EQ(0, snapshot_load_alone(sna));
+  EXPECT_EQ(0x11, probe());
+  set_probe(0x22);
+  EXPECT_EQ(0, snapshot_insert(sna));
+  EXPECT_EQ(0x11, probe());
+  EXPECT_FALSE(CPC.paused);
+
+  cpc_pause();
+  EXPECT_EQ(0, snapshot_load_alone(sna));
+  EXPECT_TRUE(CPC.paused) << "a paused machine stays paused";
+  cpc_resume();
+}
+
+// The pause hub holds no lease but an IPC command may, and an autotype
+// ~KONCPC_SNAPSHOT~ runs on the frame runner inside its own turn.
+TEST_F(SnapshotLeaseTest, TheyWorkUnderAnOuterLeaseAndInsideAFrameTurn) {
+  cpc_set_idle_timeout_ms(200);
+  {
+    CpcPauseLease outer;
+    ASSERT_TRUE(outer.idle());
+    EXPECT_EQ(0, snapshot_save_alone(path("nested.sna")));
+    EXPECT_TRUE(CPC.paused) << "still the outer holder's";
+    outer.restore_run_state();
+  }
+  EXPECT_FALSE(CPC.paused);
+  {
+    EmuFrameTurn const turn(/*idle_after=*/true);
+    ASSERT_TRUE(turn.entered());
+    EXPECT_EQ(0, snapshot_save_alone(path("turn.sna")));
+  }
+  EXPECT_FALSE(CPC.paused);
+  cpc_set_idle_timeout_ms(kCpcIdleTimeoutMs);
+}
+
+TEST_F(SnapshotLeaseTest, ASessionStartsAndStopsOnlyWithTheMachineHeld) {
+  std::string const ksr = path("run.ksr");
+  {
+    StuckZ80Thread const stuck(30);
+    EXPECT_EQ(SessionStart::NotIdle, session_start_recording(ksr));
+    EXPECT_EQ(0u, files());
+  }
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+
+  set_probe(0x11);
+  ASSERT_EQ(SessionStart::Ok, session_start_recording(ksr));
+  EXPECT_EQ(SessionStart::SessionFailed, session_start_recording(ksr));
+  g_session.record_frame_sync();
+  {
+    StuckZ80Thread const stuck(30);
+    EXPECT_FALSE(session_stop());
+    EXPECT_EQ(SessionState::RECORDING, g_session.state());
+  }
+  EXPECT_TRUE(session_stop());
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+
+  set_probe(0x22);
+  {
+    StuckZ80Thread const stuck(30);
+    EXPECT_EQ(SessionStart::NotIdle, session_start_playback(ksr));
+    EXPECT_EQ(SessionState::IDLE, g_session.state());
+    EXPECT_EQ(0x22, probe());
+  }
+  EXPECT_EQ(SessionStart::Ok, session_start_playback(ksr));
+  EXPECT_EQ(SessionState::PLAYING, g_session.state());
+  EXPECT_EQ(0x11, probe());
+  EXPECT_FALSE(CPC.paused);
+}
+
+// A recording whose snapshot the machine refuses is not a replay.
+TEST_F(SnapshotLeaseTest, PlaybackEndsWhenItsSnapshotDoesNotLoad) {
+  std::string const sna = path("bad.sna");
+  std::string const ksr = path("bad.ksr");
+  FILE* f = fopen(sna.c_str(), "wb");
+  ASSERT_NE(nullptr, f);
+  EXPECT_EQ(1u, fwrite("not a snapshot", 14, 1, f));
+  ASSERT_EQ(0, fclose(f));
+  SessionRecorder rec;
+  ASSERT_TRUE(rec.start_recording(ksr, sna));
+  ASSERT_TRUE(rec.stop_recording());
+
+  EXPECT_EQ(SessionStart::SnapshotFailed, session_start_playback(ksr));
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+}
+
+}  // namespace

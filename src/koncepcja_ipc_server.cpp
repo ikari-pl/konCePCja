@@ -37,6 +37,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -59,6 +60,7 @@
 #include "flux_save.h"
 #include "gif_recorder.h"
 #include "host_surface.h"
+#include "http_guard.h"
 #include "imgui_ui_testable.h"
 #include "ipc_config_save_testable.h"
 #include "ipc_mru.h"
@@ -160,7 +162,12 @@ int parse_int(const std::string& s) {
 namespace {
 bool is_safe_path(const std::string& path_str) {
   if (path_str.empty()) return false;
-  std::filesystem::path const p(path_str);
+  std::filesystem::path p;
+  try {
+    p = path_str;
+  } catch (const std::system_error&) {
+    return false;  // Windows only: the name is not UTF-8
+  }
   // Normalize the path to collapse "." and ".." components.
   std::filesystem::path const normalized = p.lexically_normal();
 
@@ -219,7 +226,8 @@ std::string build_debug_context() {
       "SP=%04X|%s|mode=%u|rom:%s|ram:%u/%uK|env:%s|bp:%zu,wp:%zu,io:%zu",
       z80.PC.w.l, z80.SP.w.l, CPC.paused ? "paused" : "running",
       GateArray.scr_mode, rom_str.c_str(), GateArray.RAM_config & 7,
-      CPC.ram_size, env, bps.size(), wps.size(), ios.size());
+      static_cast<unsigned>(cpc_host_ram_bytes() / 1024), env, bps.size(),
+      wps.size(), ios.size());
 
   // Clamp to buffer size in case of truncation; n<0 would indicate encoding
   // error
@@ -430,50 +438,6 @@ std::string trace_step(int count) {
   }
   release_step_done(lease);
   return format_trace(recs, truncated);
-}
-}  // namespace
-
-// Direct keyboard matrix manipulation that works even when CPC.paused is true.
-// applyKeypress() refuses to act when paused, but IPC input commands need to
-// set keys before resuming emulation for frame stepping.
-namespace {
-void ipc_apply_keypress(CPCScancode cpc_key,
-                        std::atomic<byte> keyboard_matrix[], bool pressed) {
-  if (static_cast<byte>(cpc_key) == 0xff) return;
-  // Same matrix mutex as applyKeypressDirect: keep the key+shift+ctrl writes
-  // atomic vs the Z80-thread snapshot copy.  See beads-2qg / beads-d1n.
-  std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
-  if (pressed) {
-    const byte base = static_cast<byte>(cpc_key);
-    keyboard_matrix[base >> 4].fetch_and(~bit_values[base & 7],
-                                         std::memory_order_relaxed);
-    // Modifier rows: hold when the scancode carries the flag, release when it
-    // does not (clears a stuck modifier for a plain key) — EXCEPT when the
-    // base key IS that modifier (LSHIFT/RSHIFT = 0x25, LCONTROL/RCONTROL =
-    // 0x27). There the base handling above already holds the key, and the
-    // release would undo the press (keydown SHIFT/CTRL would report not-held).
-    if (cpc_key & MOD_CPC_SHIFT) {
-      keyboard_matrix[0x25 >> 4].fetch_and(~bit_values[0x25 & 7],
-                                           std::memory_order_relaxed);
-    } else if (base != 0x25) {
-      keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
-                                          std::memory_order_relaxed);
-    }
-    if (cpc_key & MOD_CPC_CTRL) {
-      keyboard_matrix[0x27 >> 4].fetch_and(~bit_values[0x27 & 7],
-                                           std::memory_order_relaxed);
-    } else if (base != 0x27) {
-      keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
-                                          std::memory_order_relaxed);
-    }
-  } else {
-    keyboard_matrix[static_cast<byte>(cpc_key) >> 4].fetch_or(
-        bit_values[static_cast<byte>(cpc_key) & 7], std::memory_order_relaxed);
-    keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
-                                        std::memory_order_relaxed);
-    keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
-                                        std::memory_order_relaxed);
-  }
 }
 }  // namespace
 
@@ -1001,7 +965,7 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
     }
     CPC.ram_size = static_cast<unsigned int>(sz);
     effect = IpcConfigEffect::Staged;
-    note = "reset required";
+    note = "apply required";
     return IpcConfigStatus::Ok;
   }
   if (key == "silicon_disc") {
@@ -1024,7 +988,7 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
     }
     g_m4board.enabled = (v != 0);
     effect = IpcConfigEffect::Staged;
-    note = "reset required";
+    note = "apply required";
     return IpcConfigStatus::Ok;
   }
   if (key == "m4_sd_path") {
@@ -1104,6 +1068,28 @@ bool ipc_stage_mouse(int dx, int dy, std::optional<uint32_t> buttons) {
   return true;
 }
 
+namespace {
+// A path as a quoted field of a line-oriented reply: what would break out of
+// it is escaped.
+std::string quoted_path(const std::string& path) {
+  static const char* hex = "0123456789abcdef";
+  std::string quoted = "\"";
+  for (char const c : path) {
+    if (c == '"' || c == '\\') {
+      quoted += '\\';
+      quoted += c;
+    } else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
+      quoted += "\\x";
+      quoted += hex[(static_cast<unsigned char>(c) >> 4) & 0xF];
+      quoted += hex[static_cast<unsigned char>(c) & 0xF];
+    } else {
+      quoted += c;
+    }
+  }
+  return quoted + '"';
+}
+}  // namespace
+
 void ipc_drain_input() {
   g_ipc_drain_thread.store(std::this_thread::get_id(),
                            std::memory_order_relaxed);
@@ -1151,6 +1137,7 @@ void ipc_drain_input() {
   // A headless run is automation (CI, an agent's scratch session): its loads
   // go on the Recent list but never rewrite the user's config file.
   ipc_mru_apply_staged(!g_headless);
+  subcycle_bridge_apply_disc_renames();
 
   if (g_ipc_mouse.dirty.load(std::memory_order_acquire)) {
     int32_t dx = 0;
@@ -1218,7 +1205,7 @@ void ipc_drain_input() {
         if (CPC.phazer_emulation == PhazerType::TrojanLightPhazer &&
             CPC.InputMapper != nullptr) {
           auto scancode = CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_FIRE1);
-          ipc_apply_keypress(scancode, keyboard_matrix, *trig == 1);
+          applyKeypressDirect(scancode, keyboard_matrix, *trig == 1);
         }
         CPC.phazer_pressed = (*trig == 1);
       }
@@ -1789,7 +1776,10 @@ void init_command_registry() {
       "empty drive. ERR 500 on a genuine write failure. Traversal "
       "rejected.\n"
       "  eject: Unmount the drive (no GUI confirm). Dirty media follows the "
-      "same flush-on-eject path as the File menu.\n"
+      "same flush-on-eject path as the File menu. Replies OK "
+      "saved=\"<path>\" when the writes went to another file than the disc's "
+      "own, OK unsaved=1 when no file took them (kept in memory and tried "
+      "again).\n"
       "  ls: Lists files on the disk currently in the specified drive.\n"
       "  put: Copies a file from the host machine onto the emulated disk. "
       "The optional last word picks how: basic (AMSDOS header type 0, a "
@@ -1893,7 +1883,7 @@ void init_command_registry() {
       "         scr_window/serial come from the captured intent. Runs on the\n"
       "         main thread; works in --headless too, where nothing saves\n"
       "         on its own. A staged `config set model` is NOT saved until\n"
-      "         `config apply`; ram_size/m4board (reset required) are.\n"
+      "         `config apply`; ram_size/m4board (apply required) are.\n"
       "         OK saved to <path> | ERR 404 no-config-file |\n"
       "         ERR 403 config-not-writable <path> |\n"
       "         ERR 500 config-save-failed <path> | ERR 504 |\n"
@@ -2870,26 +2860,9 @@ std::string handle_command(const std::string& line) {
       // The wire field is a u8; the loaders cap the image at 96 pages, but
       // mem_load_cartridge is public and computes bytes/16K unbounded.
       banks = banks > 255 ? 255 : banks;
-      // A path goes into a quoted, line-oriented field: escape what would
-      // break out of it.
-      std::string quoted;
-      quoted.reserve(held.path.size() * 4);  // every byte can expand to \xNN
-      static const char* hex = "0123456789abcdef";
-      for (char const c : held.path) {
-        if (c == '"' || c == '\\') {
-          quoted += '\\';
-          quoted += c;
-        } else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
-          quoted += "\\x";
-          quoted += hex[(static_cast<unsigned char>(c) >> 4) & 0xF];
-          quoted += hex[static_cast<unsigned char>(c) & 0xF];
-        } else {
-          quoted += c;
-        }
-      }
       std::ostringstream os;
       os << "OK present=" << (held.present ? 1 : 0) << " block=" << block
-         << " banks=" << banks << " file=\"" << quoted << "\"\n";
+         << " banks=" << banks << " file=" << quoted_path(held.path) << "\n";
       return os.str();
     }
     if (cmd == "tape") {
@@ -4086,7 +4059,7 @@ std::string handle_command(const std::string& line) {
       };
 
       // Tap a scancode: press it (the modifier flags in its high byte set their
-      // matrix rows atomically in the same locked ipc_apply_keypress call),
+      // matrix rows atomically in the same locked applyKeypressDirect call),
       // hold hold_frames frames via the frame-step counter so the CPC firmware
       // scans the chord, then release every row it set.
       // False, with nothing pressed, while another actor's frame step holds
@@ -4102,7 +4075,7 @@ std::string handle_command(const std::string& line) {
         // then never scans it. That is why `input key a; wait bp` could not
         // see a carry-true hit: nothing was executing (beads-7983).
         bool const was_paused = CPC.paused;
-        ipc_apply_keypress(scancode, keyboard_matrix, true);
+        applyKeypressDirect(scancode, keyboard_matrix, true);
         if (g_ipc_instance) {
           // Count the hold from the first keyboard snapshot published after
           // the press, not from whatever frame happens to be running: that
@@ -4114,7 +4087,7 @@ std::string handle_command(const std::string& line) {
               hold_frames,
               g_kbd_publish_serial.load(std::memory_order_acquire));
           if (ticket == 0) {
-            ipc_apply_keypress(scancode, keyboard_matrix, false);
+            applyKeypressDirect(scancode, keyboard_matrix, false);
             return false;
           }
           // A run that is not lost to another actor's pause lease
@@ -4124,7 +4097,7 @@ std::string handle_command(const std::string& line) {
           // busy-wait.
           g_ipc_instance->wait_frame_step_done(ticket);
         }
-        ipc_apply_keypress(scancode, keyboard_matrix, false);
+        applyKeypressDirect(scancode, keyboard_matrix, false);
         // Resume only if the tap itself stopped us. If a breakpoint fired
         // during the hold, that pause is the user's and resuming would drive
         // straight through it.
@@ -4208,13 +4181,13 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "keydown" && parts.size() >= 3) {
         auto [found, scancode] = resolve_key(parts[2]);
         if (!found) return "ERR 400 unknown-key\n";
-        ipc_apply_keypress(scancode, keyboard_matrix, true);
+        applyKeypressDirect(scancode, keyboard_matrix, true);
         return "OK\n";
       }
       if (parts[1] == "keyup" && parts.size() >= 3) {
         auto [found, scancode] = resolve_key(parts[2]);
         if (!found) return "ERR 400 unknown-key\n";
-        ipc_apply_keypress(scancode, keyboard_matrix, false);
+        applyKeypressDirect(scancode, keyboard_matrix, false);
         return "OK\n";
       }
       if (parts[1] == "key" && parts.size() >= 3) {
@@ -4233,7 +4206,7 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "chord" && parts.size() >= 3) {
         // Chord: leading modifier tokens then one base key — "CTRL+SHIFT+ESC".
         // The modifier flags ride in the scancode's high byte, so the press
-        // sets the key AND its modifiers in one atomic ipc_apply_keypress call
+        // sets the key AND its modifiers in one atomic applyKeypressDirect call
         // (an interleaved SHIFT-then-ESC would let the firmware see ESC alone).
         const auto tokens = cpc_chord_tokens(parts[2]);
         CPCScancode mods = 0;
@@ -4308,8 +4281,8 @@ std::string handle_command(const std::string& line) {
                 (joy_num == 0)
                     ? k
                     : static_cast<CPC_KEYS>(k + (CPC_J1_UP - CPC_J0_UP));
-            ipc_apply_keypress(CPC.InputMapper->CPCscancodeFromCPCkey(jk),
-                               keyboard_matrix, false);
+            applyKeypressDirect(CPC.InputMapper->CPCscancodeFromCPCkey(jk),
+                                keyboard_matrix, false);
           }
           return "OK\n";
         } else {
@@ -4317,7 +4290,7 @@ std::string handle_command(const std::string& line) {
         }
         CPCScancode const scancode =
             CPC.InputMapper->CPCscancodeFromCPCkey(key);
-        ipc_apply_keypress(scancode, keyboard_matrix, !release);
+        applyKeypressDirect(scancode, keyboard_matrix, !release);
         return "OK\n";
       }
       if (parts[1] == "mouse" && parts.size() >= 3) {
@@ -5352,6 +5325,9 @@ std::string handle_command(const std::string& line) {
         } else if (name_args > 1) {
           return kPutUsage;  // two extra words, the last not a type
         }
+        // Made before the machine is held: on Windows this throws on a name
+        // that is not UTF-8, and a lease left that way keeps it paused.
+        std::filesystem::path const local_file(parts[3]);
         return with_synced_drive(
             parts[2], true, [&](t_drive* drv) -> std::string {
               const std::string& local_path = parts[3];
@@ -5370,13 +5346,13 @@ std::string handle_command(const std::string& line) {
               // A directory opens as a stream on POSIX and reads as empty, so
               // it used to land on the disc as an empty file with an OK.
               std::error_code ec;
-              if (!std::filesystem::is_regular_file(local_path, ec))
+              if (!std::filesystem::is_regular_file(local_file, ec))
                 return "ERR cannot open " + local_path + "\n";
               // Read after a size check, not before: the biggest thing that
               // can fit on a CPC disc is ~200K, so a mistyped path pointing at
               // a DVD image should be refused, not pulled into memory first.
               constexpr uintmax_t kMaxPutBytes = 1024u * 1024u;
-              auto const size = std::filesystem::file_size(local_path, ec);
+              auto const size = std::filesystem::file_size(local_file, ec);
               if (!ec && size > kMaxPutBytes)
                 return "ERR file too large (" + std::to_string(size) +
                        " bytes, max " + std::to_string(kMaxPutBytes) + ")\n";
@@ -5640,7 +5616,12 @@ std::string handle_command(const std::string& line) {
           CPC.driveA.file.clear();
         else
           CPC.driveB.file.clear();
+        DiscWritesWent const went =
+            subcycle_bridge_disc_writes_went(static_cast<uint8_t>(unit));
         lease.restore_run_state();
+        if (went.unsaved) return "OK unsaved=1\n";
+        if (!went.saved_as.empty())
+          return "OK saved=" + quoted_path(went.saved_as) + "\n";
         return "OK\n";
       }
       return "ERR 400 unknown disk subcommand\n";
@@ -6846,49 +6827,44 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "record" && parts.size() >= 3) {
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
-        // Save a snapshot first, then start recording
-        std::string const snap_path = parts[2] + ".sna";
-        if (snapshot_save(snap_path) != 0)
-          return "ERR 500 snapshot-save-failed\n";
-        if (!g_session.start_recording(parts[2], snap_path))
-          return "ERR 500 record-start-failed\n";
-        return "OK recording to " + parts[2] + "\n";
+        // Saves a snapshot first, then starts recording
+        switch (session_start_recording(parts[2])) {
+          case SessionStart::Ok:
+            return "OK recording to " + parts[2] + "\n";
+          case SessionStart::NotIdle:
+            return err_with_context(409, "z80-not-idle");
+          case SessionStart::SnapshotFailed:
+            return "ERR 500 snapshot-save-failed\n";
+          case SessionStart::SessionFailed:
+            return "ERR 500 record-start-failed\n";
+        }
       }
       if (parts[1] == "play" && parts.size() >= 3) {
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
-        std::string snap_path;
-        if (!g_session.start_playback(parts[2], snap_path))
-          return "ERR 500 playback-start-failed\n";
-        // Load the embedded snapshot to restore state
-        {
-          CpcPauseLease lease;
-          if (!lease.idle()) {
-            g_session.stop_playback();
-            return z80_not_idle(lease);
-          }
-          int const rc = snapshot_load(snap_path);
-          lease.restore_run_state();
-          if (rc != 0) {
-            g_session.stop_playback();
+        // Loads the embedded snapshot, then starts the replay
+        switch (session_start_playback(parts[2])) {
+          case SessionStart::Ok:
+            return "OK playing from " + parts[2] +
+                   " frames=" + std::to_string(g_session.total_frames()) + "\n";
+          case SessionStart::NotIdle:
+            return err_with_context(409, "z80-not-idle");
+          case SessionStart::SnapshotFailed:
             return "ERR 500 snapshot-load-failed\n";
-          }
+          case SessionStart::SessionFailed:
+            return "ERR 500 playback-start-failed\n";
         }
-        return "OK playing from " + parts[2] +
-               " frames=" + std::to_string(g_session.total_frames()) + "\n";
       }
       if (parts[1] == "stop") {
-        if (g_session.state() == SessionState::RECORDING) {
-          g_session.stop_recording();
+        SessionState const was = g_session.state();
+        if (was == SessionState::IDLE) return "ERR 400 no-active-session\n";
+        if (!session_stop()) return err_with_context(409, "z80-not-idle");
+        // Nothing counts any more, so these are the recording's totals.
+        if (was == SessionState::RECORDING)
           return "OK stopped recording (frames=" +
                  std::to_string(g_session.frame_count()) +
                  " events=" + std::to_string(g_session.event_count()) + ")\n";
-        }
-        if (g_session.state() == SessionState::PLAYING) {
-          g_session.stop_playback();
-          return "OK stopped playback\n";
-        }
-        return "ERR 400 no-active-session\n";
+        return "OK stopped playback\n";
       }
       if (parts[1] == "status") {
         const char* state_str = "idle";
@@ -7026,7 +7002,7 @@ std::string handle_command(const std::string& line) {
               resp += name + "\n";
           }
           return resp;
-        } catch (const std::filesystem::filesystem_error& e) {
+        } catch (const std::system_error& e) {
           return "ERR 500 " + std::string(e.what()) + "\n";
         }
       }
@@ -7093,7 +7069,7 @@ std::string handle_command(const std::string& line) {
           }
           g_m4board.current_dir = rel_str;
           return "OK " + rel_str + "\n";
-        } catch (const std::filesystem::filesystem_error& e) {
+        } catch (const std::system_error& e) {
           return "ERR 500 " + std::string(e.what()) + "\n";
         }
       }
@@ -7227,6 +7203,9 @@ std::string handle_command(const std::string& line) {
   } catch (const std::out_of_range&) {
     return err_with_context(
         400, "number-out-of-range (value too large for target type)");
+  } catch (const std::system_error& e) {
+    // std::filesystem's: on Windows it throws on a path that is not UTF-8.
+    return err_with_context(400, std::string("bad-path: ") + e.what());
   }
 }
 }  // namespace
@@ -7605,6 +7584,9 @@ bool send_reply(net::Socket s, const std::string& reply,
   }
   return true;
 }
+
+// The answer to a web browser: said once, and the connection is closed.
+constexpr const char* kHttpRefused = "ERR 400 http-not-supported\n";
 }  // namespace
 
 void KoncepcjaIpcServer::run() {
@@ -7676,6 +7658,12 @@ void KoncepcjaIpcServer::run() {
       size_t const first_nl = buffer.find('\n');
       if ((first_nl == std::string::npos ? buffer.size() : first_nl) >
           kMaxLineBytes) {
+        if (http_guard::is_foreign_to_ipc(
+                std::string_view(buffer).substr(0, first_nl))) {
+          (void)send_reply(client, kHttpRefused, running);
+          client_quit = true;
+          break;
+        }
         (void)send_reply(client, "ERR 400 line-too-long\n", running);
         if (first_nl == std::string::npos) {
           buffer.clear();
@@ -7692,6 +7680,13 @@ void KoncepcjaIpcServer::run() {
         buffer.erase(0, pos + 1);
         if (!raw_line.empty() && raw_line.back() == '\r') raw_line.pop_back();
 
+        // Before the split: a request's path may hold semicolons.
+        if (http_guard::is_foreign_to_ipc(raw_line)) {
+          (void)send_reply(client, kHttpRefused, running);
+          client_quit = true;
+          break;
+        }
+
         // Split on semicolons for command chaining
         auto cmds = split_semicolons(raw_line);
         for (const auto& cmd : cmds) {
@@ -7707,7 +7702,8 @@ void KoncepcjaIpcServer::run() {
     }
     // Dispatch any trailing data without newline (for single-shot clients like
     // echo|nc)
-    if (!client_quit && !buffer.empty()) {
+    if (!client_quit && !buffer.empty() &&
+        !http_guard::is_foreign_to_ipc(buffer)) {
       if (!buffer.empty() && buffer.back() == '\r') buffer.pop_back();
       auto cmds = split_semicolons(buffer);
       for (const auto& cmd : cmds) {

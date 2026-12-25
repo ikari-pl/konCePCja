@@ -673,9 +673,13 @@ void toggle_fullscreen() {
 }
 
 void handle_event(const SDL_Event& event) {
+  static HostKeys host_keys;
   switch (event.type) {
     case SDL_EVENT_KEY_DOWN: {
-      if (ui_host().any_keyboard_ui_active()) break;
+      if (ui_host().any_keyboard_ui_active() ||
+          ui_host().debugger_takes_key(event)) {
+        break;
+      }
       // The host's chords (Cmd/Ctrl+K/O/S) are the frontend's and never
       // reach the CPC, as locally; their actions need a local machine or the
       // machine-control slice (beads-3sp.5), so they do nothing here yet.
@@ -690,7 +694,7 @@ void handle_event(const SDL_Event& event) {
       if (scancode & MOD_EMU_KEY) {
         // Emulator commands stay in the frontend: one per physical press.
         if (!event.key.repeat) koncpc_menu_action(static_cast<int>(scancode));
-      } else if (!event.key.repeat) {
+      } else if (!event.key.repeat && host_keys.press(event.key, scancode)) {
         // The CPC repeats a held key itself.
         input_sink().key(scancode, true, true);
       }
@@ -699,9 +703,9 @@ void handle_event(const SDL_Event& event) {
     case SDL_EVENT_KEY_UP: {
       // Always sent, open dialog or not: a release the core misses would
       // leave the key down there.
-      CPCScancode const scancode =
-          CPC.InputMapper->CPCscancodeFromKeysym(event.key.key, event.key.mod);
-      if (!(scancode & MOD_EMU_KEY)) input_sink().key(scancode, false, true);
+      if (auto const held = host_keys.release(event.key)) {
+        input_sink().key(*held, false, true);
+      }
       break;
     }
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
@@ -713,6 +717,7 @@ void handle_event(const SDL_Event& event) {
       // Decision D-H: release what this window held down, after the keys
       // sent before, and do not pause a core others may be watching.
       remote_input().release_all();
+      host_keys.clear();
       break;
     case SDL_EVENT_GAMEPAD_ADDED:
     case SDL_EVENT_GAMEPAD_REMOVED:

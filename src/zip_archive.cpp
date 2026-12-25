@@ -20,10 +20,12 @@
 #include <cerrno>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "errors.h"
 #include "log.h"
 #include "memutils.h"
+#include "utf8.h"
 
 namespace {
 
@@ -127,9 +129,12 @@ int dir(t_zip_info* zi) {
     const dword local_off = le32(p + 42);
     if (p + 46 + name_len > end) break;  // name runs past the directory
     if (name_matches(p + 46, name_len, zi->extensions)) {
-      zi->filesOffsets.emplace_back(
-          std::string(reinterpret_cast<const char*>(p + 46), name_len),
-          local_off);
+      std::string name(reinterpret_cast<const char*>(p + 46), name_len);
+      // Older archives hold names in a DOS code page. A disc's writes and a
+      // cartridge's save go to files named after the entry, so it has to be
+      // a name the system takes.
+      if (!utf8_is_valid(name)) name = utf8_from_cp437(name);
+      zi->filesOffsets.emplace_back(std::move(name), local_off);
       zi->dwOffset = local_off;
     }
     p += 46 + name_len + extra_len + comment_len;

@@ -14,7 +14,8 @@ the sub-cycle board live in `hw/`.
 ## Key Files
 | File | Description |
 |------|-------------|
-| `main.cpp` | The only `main()`: `InitGoogleTest` then `RUN_ALL_TESTS`. |
+| `main.cpp` | The only `main()`: `InitGoogleTest` then `RUN_ALL_TESTS`, with `CPC.sdump_dir` in the temp folder so that a disc left unsaved never lands in the user's own folders. |
+| `disc_save_test.cpp` | Nothing written to a disc is lost on a re-insert, eject, swap, rebuild or exit (`src/disc_save.*` and the bridge's media swaps). |
 | `*_test.cpp` | Newer tests, named after the unit they cover (`frame_pacer_test.cpp`, `kcpc_server_test.cpp`, `remote_session_test.cpp`, ...). |
 | `<name>.cpp` (no `_test`) | Older tests that mirror a source file name (`zip.cpp`, `symfile.cpp`, `disk.cpp`, `z80_assembler.cpp`, `ipc_server.cpp`, ...). Both naming styles are in use; either is picked up. |
 | `kcpc_*_test.cpp`, `kcpc_fake_machine.h`, `kcpc_test_wire.h` | KCPC binary protocol: codec, gate, events, server, client, input. `kcpc_fake_machine.h` is the fake machine the server and client tests both run against; `kcpc_test_wire.h` holds the socket loops they share. |
@@ -28,7 +29,10 @@ the sub-cycle board live in `hw/`.
 | `updater_generic_test.cpp` | The Windows/Linux updater back end (`GenericUpdater`) with a fake fetch, a fixed clock and its own `update::Settings`: consent from the settings, ask-on-second-launch, `set_automatic`, skip and dismiss written back (or not), `poll`/`stop` copying the check time, the generation folding across `stop()`, and `safe_link` on the view's links. |
 | `update_check_test.cpp` | The update checker thread with a fake fetch and fixed clock (offer, up to date, portal page, network error, consent, skip, prompt stop during a hung fetch), and the fetchers' shared size-cap/cancel/status rules. Waits poll `status()` with a deadline; nothing reaches the network. |
 | `update_config_test.cpp` | The `[updates]` config section (`CPC.updates`): consent, skipped version, 64-bit `last_check`, launch count; load, save, reload and defaults. |
+| `command_palette_render_test.cpp` | The command palette driven by real key events in headless frames: arrows, Enter, filtering and the IPC tab's history, that it opens over the main window with multi-viewport on, and that its menu actions run the action rather than press a CPC key. |
 | `update_ui_render_test.cpp` | The update UI (`update_ui.h` and its ImGui drawing in `imgui_ui.cpp`): the notice's words, with and without a notes link and for the `.deb`; that the notice, consent prompt and Settings group draw (vertex counts, `headless_imgui.h`) only when the injected `UpdaterView` calls for them; the narrow-topbar fallback; the topbar's view cache refreshing only when the generation moves; the palette entry's disabled rule. `command_palette.cpp` covers the palette's disabled entries. |
+| `utf8_paths_test.cpp` | Narrow paths are UTF-8 for `fopen()` and `std::filesystem` (on Windows through the application manifest), and a name that is not UTF-8 is an error, not an exception. |
+| `stored_zip.h` | `stored_zip(name, payload)`: a one-entry .zip built in memory, for entry names no fixture has. |
 | `version_source_test.cpp`, `licence_files_test.cpp` | Guard tests on repository files (version manifest, licence text), not on emulation. |
 
 ## Subdirectories

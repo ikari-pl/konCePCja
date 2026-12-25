@@ -53,6 +53,12 @@ emulator:
   [#fkey[Shift+F3]], [Save a snapshot],
 )
 
+While a developer-tools window has the keyboard, four of these belong to the
+debugger instead: #fkey[F5] runs or pauses the CPC, #fkey[F7] steps one
+instruction, #fkey[Shift+F7] steps over a call, and #fkey[Shift+F11] runs until
+the current subroutine returns. Click the CPC picture to give the keys back to
+the emulator.
+
 == Virtual keyboard
 
 #idx("virtual keyboard")Some CPC keys have no obvious host equivalent. Press

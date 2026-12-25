@@ -5,6 +5,7 @@
 
 #include "ipf_decode.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "log.h"
@@ -180,7 +181,7 @@ Status Image::open(const uint8_t* data, size_t len) {
     const uint8_t* rec = base + pos;
     uint32_t const rlen = rd32(rec + 4);
     uint32_t const rcrc = rd32(rec + 8);
-    if (rlen < kRecordHeader || pos + rlen > len) return Status::Truncated;
+    if (rlen < kRecordHeader || rlen > len - pos) return Status::Truncated;
 
     char type[5] = {0};
     std::memcpy(type, rec, 4);
@@ -246,7 +247,7 @@ Status Image::open(const uint8_t* data, size_t len) {
       uint32_t const extra_crc = rd32(b + 8);
       uint32_t const data_key = rd32(b + 12);
       size_t const extra_off = pos + kDataRecordLen;
-      if (extra_off + extra_len > len) return Status::Truncated;
+      if (extra_len > len - extra_off) return Status::Truncated;
       // Extra Data Block CRC: plain CRC32, no field zeroing (§2.6/§6).
       if (extra_len != 0 && crc32(base + extra_off, extra_len) != extra_crc) {
         LOG_ERROR("IPF: DATA extra-block CRC mismatch (dataKey " << data_key
@@ -271,12 +272,14 @@ Status Image::open(const uint8_t* data, size_t len) {
   if (!have_info) return Status::BadRecord;
 
   // Geometry validation (§5.4b) — reject an out-of-bounds "floppy".
-  if (info_.min_cyl > info_.max_cyl) {
-    LOG_ERROR("IPF: minTrack " << info_.min_cyl << " > maxTrack "
-                               << info_.max_cyl);
+  // The fields are unsigned in the file, so a value of 2^31 or more is negative
+  // here.
+  if (info_.min_cyl < 0 || info_.min_cyl > info_.max_cyl) {
+    LOG_ERROR("IPF: bad track range: minTrack "
+              << info_.min_cyl << ", maxTrack " << info_.max_cyl);
     return Status::BadGeometry;
   }
-  if (info_.max_cyl + 1 > DSK_TRACKMAX) {
+  if (info_.max_cyl >= DSK_TRACKMAX) {
     LOG_ERROR("IPF: maxTrack " << info_.max_cyl << " exceeds DSK_TRACKMAX "
                                << DSK_TRACKMAX);
     return Status::BadGeometry;
@@ -285,8 +288,8 @@ Status Image::open(const uint8_t* data, size_t len) {
     LOG_ERROR("IPF: minSide " << info_.min_head << " != 0");
     return Status::BadGeometry;
   }
-  if (info_.max_head + 1 > DSK_SIDEMAX) {
-    LOG_ERROR("IPF: maxSide " << info_.max_head << " exceeds DSK_SIDEMAX "
+  if (info_.max_head < 0 || info_.max_head >= DSK_SIDEMAX) {
+    LOG_ERROR("IPF: maxSide " << info_.max_head << " outside DSK_SIDEMAX "
                               << DSK_SIDEMAX);
     return Status::BadGeometry;
   }
@@ -322,7 +325,10 @@ bool Image::track_flakey(int cyl, int head) const {
 namespace {
 
 // Parse the block descriptors + Data-Area stream lists of one track. All
-// offsets bounds-checked against the extra block. Returns false on any OOB.
+// offsets bounds-checked against the extra block. Element sizes are checked
+// too, so nothing downstream expands more than a track can hold: data against
+// the bits the descriptor declares, a gap list (which may specify more than its
+// gap and is then cut) against the longest track. Returns false on any OOB.
 bool parse_streams(const uint8_t* extra, uint32_t extra_len, uint32_t encoder,
                    uint32_t block_count, std::vector<BlockDesc>& descs,
                    std::vector<BlockStreams>& streams) {
@@ -331,6 +337,7 @@ bool parse_streams(const uint8_t* extra, uint32_t extra_len, uint32_t encoder,
   if (static_cast<uint64_t>(block_count) * kBlockDescLen > extra_len)
     return false;
 
+  uint64_t track_bits = 0;
   for (uint32_t i = 0; i < block_count; ++i) {
     const uint8_t* d = extra + (i * kBlockDescLen);
     BlockDesc bd;
@@ -342,8 +349,10 @@ bool parse_streams(const uint8_t* extra, uint32_t extra_len, uint32_t encoder,
     bd.block_flags = rd32(d + 20);
     bd.gap_default = rd32(d + 24);
     bd.data_offset = rd32(d + 28);
+    track_bits += static_cast<uint64_t>(bd.data_bits) + bd.gap_bits;
     descs.push_back(bd);
   }
+  if (track_bits > kMaxTrackBits) return false;
 
   for (uint32_t i = 0; i < block_count; ++i) {
     const BlockDesc& bd = descs[i];
@@ -353,6 +362,7 @@ bool parse_streams(const uint8_t* extra, uint32_t extra_len, uint32_t encoder,
     // Data stream (§3.1): present iff dataBits != 0.
     if (bd.data_bits != 0 && bd.data_offset != 0) {
       uint32_t p = bd.data_offset;
+      uint64_t raw_bits = 0;  // what the elements so far render to (§3.1)
       while (true) {
         if (p >= extra_len) return false;
         uint8_t const head = extra[p++];
@@ -368,11 +378,25 @@ bool parse_streams(const uint8_t* extra, uint32_t extra_len, uint32_t encoder,
         if (type == static_cast<uint32_t>(DataType::Fuzzy)) {
           // No sample stored (§3.1, v1.5 correction) — size is the region len.
         } else {
-          uint32_t const nbytes = data_in_bit ? ((size + 7u) / 8u) : size;
-          if (p + nbytes > extra_len) return false;
+          uint32_t const nbytes =
+              data_in_bit ? (size / 8u) + (size % 8u != 0 ? 1u : 0u) : size;
+          if (nbytes > extra_len - p) return false;
           e.sample.assign(extra + p, extra + p + nbytes);
           p += nbytes;
         }
+        uint64_t const bits = data_in_bit ? size : uint64_t{size} * 8u;
+        switch (e.type) {
+          case DataType::Sync:
+          case DataType::Raw:
+            raw_bits += bits;
+            break;
+          case DataType::Data:
+          case DataType::Gap:
+          case DataType::Fuzzy:
+            raw_bits += 2u * bits;
+            break;
+        }
+        if (raw_bits > bd.data_bits) return false;
         bs.data.push_back(std::move(e));
       }
     }
@@ -388,6 +412,7 @@ bool parse_streams(const uint8_t* extra, uint32_t extra_len, uint32_t encoder,
       for (int li = 0; li < lists; ++li) {
         std::vector<GapElem>& dst =
             (li == 0 && (bd.block_flags & 0x1u)) ? bs.fwd : bs.bwd;
+        uint64_t gap_len = 0;
         while (true) {
           if (p >= extra_len) return false;
           uint8_t const head = extra[p++];
@@ -401,10 +426,13 @@ bool parse_streams(const uint8_t* extra, uint32_t extra_len, uint32_t encoder,
           g.kind = static_cast<GapKind>(kind);
           g.size = size;  // bits
           if (kind == static_cast<uint32_t>(GapKind::SampleLength)) {
-            uint32_t const nbytes = (size + 7u) / 8u;
-            if (p + nbytes > extra_len) return false;
+            uint32_t const nbytes = (size / 8u) + (size % 8u != 0 ? 1u : 0u);
+            if (nbytes > extra_len - p) return false;
             g.sample.assign(extra + p, extra + p + nbytes);
             p += nbytes;
+          } else {
+            gap_len += size;
+            if (gap_len > kMaxTrackBits) return false;
           }
           dst.push_back(std::move(g));
         }
@@ -546,12 +574,14 @@ bool Image::decode_track(const ImgeRec& imge, const DataRec& data,
                                    "timing not modelled");
   }
 
-  uint32_t const track_bits = imge.data_bits + imge.gap_bits;
-  if (track_bits == 0) return true;
-  if (track_bits > kMaxTrackBits) {
-    LOG_ERROR("IPF: trackBits " << track_bits << " exceeds sanity cap");
+  uint64_t const declared_bits =
+      static_cast<uint64_t>(imge.data_bits) + imge.gap_bits;
+  if (declared_bits == 0) return true;
+  if (declared_bits > kMaxTrackBits) {
+    LOG_ERROR("IPF: trackBits " << declared_bits << " exceeds sanity cap");
     return false;
   }
+  uint32_t const track_bits = static_cast<uint32_t>(declared_bits);
   if (imge.track_bits != 0 && imge.track_bits != track_bits) {
     LOG_ERROR("IPF: IMGE trackBits " << imge.track_bits
                                      << " != dataBits+gapBits " << track_bits);
@@ -756,6 +786,11 @@ struct Scanner {
   void crc_byte(uint8_t b) { crc = crc16_ccitt_step(crc, b); }
 };
 
+// Bitcells from `from` forward to `to` on a circular track of `nbits`.
+uint32_t cells_between(uint32_t from, uint32_t to, uint32_t nbits) {
+  return to >= from ? to - from : to + nbits - from;
+}
+
 struct SectorTmp {
   uint8_t chrn[4] = {0, 0, 0, 0};
   uint8_t flags[4] = {0, 0, 0, 0};
@@ -770,7 +805,7 @@ void scan_track(const CleanTrackMFM& mfm, std::vector<SectorTmp>& sectors,
                 std::vector<uint8_t>& decoded_out) {
   sectors.clear();
   decoded_out.clear();
-  if (mfm.nbits == 0) return;
+  if (mfm.nbits < 16) return;  // too short for even one MFM byte
 
   // Padded copy so read_byte()'s buf[off+1] never reads past the end.
   std::vector<uint8_t> padded = mfm.bits;
@@ -784,10 +819,22 @@ void scan_track(const CleanTrackMFM& mfm, std::vector<SectorTmp>& sectors,
   SectorTmp* cur = nullptr;
   size_t cur_index = 0;
   uint32_t header_off = 0;
+  uint32_t overrun = 0;
 
+  // The index can fall between an ID field and its data field, so a sector
+  // still waiting for its data keeps the scan going past the index. The data
+  // field may not exist, so the scan ends after one more revolution at most.
   while (!sc.wrapped || cur != nullptr) {
+    bool const past_index = sc.wrapped;
+    if (past_index && ++overrun > mfm.nbits) break;
     if (sc.read_word() != 0x04a1) {
-      sc.pos -= 15;
+      // Back to one cell after the word's start, which can be before the index.
+      if (sc.pos >= 15) {
+        sc.pos -= 15;
+      } else {
+        sc.pos += mfm.nbits - 15;
+        sc.wrapped = past_index;
+      }
       sc.decoded.pop_back();
       continue;
     }
@@ -799,6 +846,8 @@ void scan_track(const CleanTrackMFM& mfm, std::vector<SectorTmp>& sectors,
     sc.crc_byte(am);
 
     if (am == 0xfe) {  // ID address mark
+      // The first sector again: the last one has no data field.
+      if (past_index) break;
       if (sectors.size() >= DSK_SECTORMAX) continue;
       SectorTmp st;
       st.chrn[0] = sc.read_data_byte();
@@ -824,7 +873,8 @@ void scan_track(const CleanTrackMFM& mfm, std::vector<SectorTmp>& sectors,
       bool const data_wrapped = sc.wrapped;
       if (cur == nullptr) continue;
 
-      uint32_t const offset = (sc.last_pos - header_off) >> 4;
+      uint32_t const offset =
+          cells_between(header_off, sc.last_pos, mfm.nbits) >> 4;
       if (offset < 32 || offset >= 64) {
         cur->flags[1] &= ~0x01u;  // no data
         cur = nullptr;
@@ -896,7 +946,16 @@ Status Image::fill_drive(t_drive* drive) {
 
       pt->sectors = static_cast<unsigned int>(sectors.size());
       pt->size = static_cast<unsigned int>(decoded.size());
-      pt->data = new byte[decoded.size()];
+      // The disc tools read a whole sector of the size its ID names, also when
+      // the track ends sooner or the sector has no data: keep that inside.
+      size_t alloc = decoded.size();
+      for (const SectorTmp& st : sectors) {
+        size_t const named =
+            st.chrn[3] <= 7 ? size_t{128} << st.chrn[3] : size_t{0x8000};
+        alloc = std::max(alloc, (st.has_data ? st.data_off : 0) +
+                                    std::max<size_t>(named, 512));
+      }
+      pt->data = new byte[alloc]();
       std::memcpy(pt->data, decoded.data(), decoded.size());
       for (size_t i = 0; i < sectors.size(); ++i) {
         const SectorTmp& st = sectors[i];

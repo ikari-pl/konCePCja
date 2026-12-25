@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "log.h"
+#include "utf8.h"  // IWYU pragma: keep (Windows)
 
 namespace config {
 namespace {
@@ -98,6 +99,11 @@ std::istream& Config::parseStream(std::istream& configStream) {
   std::string section;
   while (std::getline(configStream, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();  // CRLF files
+#ifdef _WIN32
+    // Versions before the UTF-8 application manifest saved paths in the
+    // system's ANSI code page; std::filesystem would throw on those now.
+    if (!utf8_is_valid(line)) line = utf8_from_system_ansi(line);
+#endif
     // Kept verbatim (comments and all) so toStream can rewrite this file
     // rather than regenerate it. Appended, not replaced: parsing a second
     // stream adds to this Config, and its text has to come along.

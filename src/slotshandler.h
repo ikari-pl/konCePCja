@@ -31,6 +31,14 @@ std::string slot_archive_entry(const t_slot& slot);
 int snapshot_load(FILE* pfile);
 int snapshot_load(const std::string& filename);
 int snapshot_save(const std::string& filename);
+// The three above work on the machine as it is: the caller holds it still.
+// These hold it themselves (cpc_with_machine_held()), and are what the menus,
+// hotkeys, drag and drop and DevTools call. They return 0, an ERR_* code, or
+// ERR_Z80_NOT_IDLE with nothing read or written.
+int snapshot_load_alone(const std::string& filename);
+int snapshot_save_alone(const std::string& filename);
+// Loads `path` (a .sna, or a .zip holding one) through the snapshot slot.
+int snapshot_insert(const std::string& path);
 
 int dsk_load(FILE* pfile, t_drive* drive);
 int dsk_load(const std::string& filename, t_drive* drive);

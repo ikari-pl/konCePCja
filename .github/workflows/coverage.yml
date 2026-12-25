@@ -24,8 +24,8 @@ jobs:
     runs-on: ubuntu-26.04
     # apt (downloads cached, but a slow mirror can still stall `apt-get
     # update`), the coverage build (cold when ccache is evicted), the unit
-    # suite and gcovr. 15 min was too tight once; 30 covers a cold cache.
-    timeout-minutes: 30
+    # suite and gcovr. The limit leaves room for a cold cache.
+    timeout-minutes: 45
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
       LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
@@ -42,7 +42,12 @@ jobs:
           extra-packages: gcovr
 
       - name: Build with coverage instrumentation
-        run: make -j 3 COVERAGE=1 unit_test
+        run: make -j 3 COVERAGE=1 test_runner
+
+      # One process took most of the job's time. The shards add their counts
+      # to the same .gcda files, which libgcov locks.
+      - name: Run the unit tests
+        run: scripts/unit-test-shards.sh
 
       - name: Generate coverage reports
         run: |

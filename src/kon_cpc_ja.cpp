@@ -383,14 +383,14 @@ byte* pbRAM = nullptr;
 // External linkage on purpose: test/ipc_server.cpp plants a buffer size.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 std::atomic<size_t> g_host_ram_bytes{0};
-namespace {
 // True once emulator_init() has allocated the machine's memory, cleared by
 // release_previous_machine(). The IPC/KCPC servers start listening before
 // emulator_init() runs, so a reset (or a cart load, which resets) can arrive
 // before the machine exists; emulator_reset() fails closed on this flag
 // (beads-nzhe: the wipes below ran through a null pbRAM and SIGSEGV'd).
+// External linkage on purpose: test/ram_expansion.cpp resets a planted buffer.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
 std::atomic<bool> g_machine_memory_ready{false};
-}  // namespace
 namespace {
 byte* pbRAMbuffer = nullptr;
 }  // namespace
@@ -712,25 +712,28 @@ void ga_init_banking(t_MemBankConfig& membank_config, unsigned char RAM_bank) {
 
 void ga_memory_manager() {
   dword mem_bank;
-  if (CPC.ram_size == 64) {    // 64KB of RAM?
+  // The RAM this machine was built with. CPC.ram_size may already hold the
+  // size of the next one.
+  auto const built_kb = static_cast<dword>(cpc_host_ram_bytes() / 1024);
+  if (built_kb <= 64) {        // 64KB of RAM?
     mem_bank = 0;              // no expansion memory
     GateArray.RAM_config = 0;  // the only valid configuration is 0
-  } else if (CPC.ram_size > 576) {
+  } else if (built_kb > 576) {
     // Yarek 4MB expansion: 6-bit bank number from data bits 5-3 (low) and
     // inverted port address bits 5-3 (high), stored in GateArray.RAM_ext
     mem_bank = (static_cast<dword>(GateArray.RAM_ext) << 3) |
                ((GateArray.RAM_config >> 3) & 7);
     if (((mem_bank + 2) * 64) >
-        CPC.ram_size) {  // selection is beyond available memory?
-      mem_bank = 0;      // force default mapping
+        built_kb) {  // selection is beyond available memory?
+      mem_bank = 0;  // force default mapping
     }
   } else {
     mem_bank =
         (GateArray.RAM_config >> 3) & 7;  // extract expansion memory bank
     if (!g_silicon_disc.owns_bank(mem_bank) &&
         ((mem_bank + 2) * 64) >
-            CPC.ram_size) {  // selection is beyond available memory?
-      mem_bank = 0;          // force default mapping
+            built_kb) {  // selection is beyond available memory?
+      mem_bank = 0;      // force default mapping
     }
   }
   if (mem_bank !=
@@ -1011,7 +1014,9 @@ void emulator_reset(const CpcRunCause& cause) {
   FDC.flags = STATUSDRVA_flag | STATUSDRVB_flag;
 
   // memory
-  memset(pbRAM, 0, CPC.ram_size * 1024);  // clear all memory used for CPC RAM
+  // All of the host RAM buffer, by its own size: a reset does not reallocate
+  // it, so a staged CPC.ram_size does not describe it.
+  memset(pbRAM, 0, cpc_host_ram_bytes());
   if (pbMF2ROM) {
     memset(pbMF2ROM + 8192, 0, 8192);  // clear the MF2's RAM area
   }
@@ -1332,12 +1337,12 @@ int emulator_init() {
 
   pbGPBuffer = new byte[128 * 1024]();  // general-purpose scratch buffer
   // One guard byte sits before pbRAM: prerender_normal*_plus may read it.
-  pbRAMbuffer = new byte[(CPC.ram_size * 1024) + 1]();
+  size_t const ram_bytes = CPC.ram_size * size_t{1024};
+  pbRAMbuffer = new byte[ram_bytes + 1]();
   // The size before the pointer (and the pointer cleared before the size on
   // release): a lock-free reader loads the size first, so it never pairs a
   // buffer with a bound larger than that buffer.
-  g_host_ram_bytes.store(static_cast<size_t>(CPC.ram_size) * 1024,
-                         std::memory_order_release);
+  g_host_ram_bytes.store(ram_bytes, std::memory_order_release);
   pbRAM = pbRAMbuffer + 1;
   pbROM = new byte[32 * 1024]();  // system ROM: OS + BASIC
   pbRegisterPage = new byte[16 * 1024]();
@@ -1389,7 +1394,7 @@ int emulator_init() {
   // a non-zero fill. Only here, at power-on and machine rebuild: a reset keeps
   // RAM, as on hardware. subcycle_bridge_start() (the caller's next step)
   // copies this image into the machine's own RAM, which the CPU runs on.
-  ram_fill_apply(g_ram_fill, pbRAM, CPC.ram_size * size_t{1024});
+  ram_fill_apply(g_ram_fill, pbRAM, cpc_host_ram_bytes());
   std::memcpy(g_jumpblock_at_power_on, &pbRAM[kMcStartProgram],
               kJumpblockProbe);
   CPC.paused = false;
@@ -1475,7 +1480,7 @@ int koncpc_rebuild_machine() {
   if (!g_serial_interface.config_applied()) g_serial_interface.apply_config();
 
   int err = emulator_init();
-  if (err == 0 && !subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
+  if (err == 0 && !subcycle_bridge_start(pbRAM, cpc_host_ram_bytes())) {
     err = ERR_CPC_ROM_MISSING;
   }
 
@@ -1515,6 +1520,17 @@ int cpc_cartridge_swap(const std::string& path) {
   return 0;
 }
 
+int cpc_with_machine_held(const std::function<int()>& work) {
+  CpcPauseLease lease;
+  if (!lease.idle()) {
+    lease.restore_run_state();
+    return ERR_Z80_NOT_IDLE;
+  }
+  int const rc = work();
+  lease.restore_run_state();
+  return rc;
+}
+
 int cpc_cartridge_insert(const std::string& path) {
   CpcPauseLease lease;
   if (!lease.idle()) {
@@ -1540,7 +1556,11 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   auto closure = [&]() { fclose(file); };
   memutils::scope_exit<decltype(closure)> const cs(closure);
 
-  size_t const ram_size = static_cast<size_t>(CPC.ram_size) * 1024;
+  size_t const ram_size = cpc_host_ram_bytes();
+  if (ram_size == 0) {
+    LOG_ERROR("Binary not loaded: machine not initialized yet");
+    return BinLoadResult::FileError;
+  }
   if (offset >= ram_size) {  // the subtraction below would wrap
     LOG_ERROR("Bin load offset 0x" << std::hex << offset
                                    << " is beyond the end of RAM");
@@ -1571,7 +1591,7 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
     return BinLoadResult::NotIdle;
   }
   // The size was checked before the lease; re-check under it. A rebuild
-  // (config apply, KCPC CONFIG_APPLY) can shrink CPC.ram_size / the machine
+  // (config apply, KCPC CONFIG_APPLY) can shrink the machine's RAM
   // between the fread and here, and writing past the current buffer with
   // file-controlled bytes is a heap overflow (beads-nzhe review round 3).
   if (subcycle::Machine* m = subcycle_bridge_machine()) {
@@ -1588,8 +1608,7 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
     LOG_ERROR("Binary not loaded: machine not initialized yet");
     return BinLoadResult::FileError;
   } else {
-    size_t const cur_ram = static_cast<size_t>(CPC.ram_size) * 1024;
-    if (offset + read > cur_ram) {
+    if (offset + read > cpc_host_ram_bytes()) {
       lease.restore_run_state();
       LOG_ERROR("Binary not loaded: does not fit RAM anymore");
       return BinLoadResult::FileError;
@@ -4751,13 +4770,13 @@ void dumpSnapshot() {
     return;
   }
   LOG_INFO("Dumping machine snapshot to " + path);
-  if (snapshot_save(path)) {
+  if (snapshot_save_alone(path)) {
     LOG_ERROR("Could not write machine snapshot to " + path);
     set_osd_message("Snapshot save failed");
   } else {
     set_osd_message("Snapshotted " + path.substr(path.find_last_of('/') + 1));
+    lastSavedSnapshot = path;
   }
-  lastSavedSnapshot = path;
 }
 }  // namespace
 
@@ -4765,7 +4784,7 @@ namespace {
 void loadSnapshot() {
   if (lastSavedSnapshot.empty()) return;
   LOG_INFO("Loading snapshot from " + lastSavedSnapshot);
-  if (snapshot_load(lastSavedSnapshot)) {
+  if (snapshot_load_alone(lastSavedSnapshot)) {
     LOG_ERROR("Could not load machine snapshot from " + lastSavedSnapshot);
     std::string dirname, filename;
     stringutils::splitPath(lastSavedSnapshot, dirname, filename);
@@ -5413,32 +5432,7 @@ void autotype_frame() {
         if (pressed) g_waitbreak_latch = false;
         CPCScancode const scancode = CPC.InputMapper->CPCscancodeFromCPCkey(
             static_cast<CPC_KEYS>(cpc_key));
-        if (static_cast<byte>(scancode) == 0xff) return;
-        if (pressed) {
-          keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_and(
-              ~bit_values[static_cast<byte>(scancode) & 7],
-              std::memory_order_relaxed);
-          if (scancode & MOD_CPC_SHIFT)
-            keyboard_matrix[0x25 >> 4].fetch_and(~bit_values[0x25 & 7],
-                                                 std::memory_order_relaxed);
-          else if (static_cast<byte>(scancode) != 0x25)
-            keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
-                                                std::memory_order_relaxed);
-          if (scancode & MOD_CPC_CTRL)
-            keyboard_matrix[0x27 >> 4].fetch_and(~bit_values[0x27 & 7],
-                                                 std::memory_order_relaxed);
-          else if (static_cast<byte>(scancode) != 0x27)
-            keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
-                                                std::memory_order_relaxed);
-        } else {
-          keyboard_matrix[static_cast<byte>(scancode) >> 4].fetch_or(
-              bit_values[static_cast<byte>(scancode) & 7],
-              std::memory_order_relaxed);
-          keyboard_matrix[0x25 >> 4].fetch_or(bit_values[0x25 & 7],
-                                              std::memory_order_relaxed);
-          keyboard_matrix[0x27 >> 4].fetch_or(bit_values[0x27 & 7],
-                                              std::memory_order_relaxed);
-        }
+        applyKeypressDirect(scancode, keyboard_matrix, pressed);
       },
       [](uint16_t cmd) -> bool {
         koncpc_menu_action(static_cast<int>(cmd));
@@ -6035,6 +6029,7 @@ int koncpc_main(int argc, char** argv) {
   bool bin_loaded = false;
 #ifdef KONCPC_SDL
   SDL_Event event;
+  HostKeys host_keys;
 #endif
   std::vector<std::string> slot_list;
 
@@ -6406,7 +6401,7 @@ int koncpc_main(int argc, char** argv) {
   // Bring the pin-level board up before the emulation loop starts —
   // threaded AND headless. There is no other engine: failure to load the
   // system ROM is fatal.
-  if (!subcycle_bridge_start(pbRAM, CPC.ram_size * size_t{1024})) {
+  if (!subcycle_bridge_start(pbRAM, cpc_host_ram_bytes())) {
     fprintf(stderr,
             "ERROR: cannot start the emulation core (system ROM missing? "
             "check rom_path=%s)\n",
@@ -6515,6 +6510,14 @@ int koncpc_main(int argc, char** argv) {
         continue;
       }
 
+      // A key that went down on the CPC comes up there whatever has the
+      // keyboard by now: Shift+F1 opens a window while Shift is still down.
+      if (event.type == SDL_EVENT_KEY_UP) {
+        if (auto const held = host_keys.release(event.key)) {
+          applyKeypress(*held, keyboard_matrix, false);
+        }
+      }
+
       // Feed event to the UI host (Dear ImGui in modern builds, no-op
       // in headless).  Was a direct ImGui_ImplSDL3_ProcessEvent call —
       // routed through IUiHost in P1.5.1 so the main loop doesn't
@@ -6567,8 +6570,7 @@ int koncpc_main(int argc, char** argv) {
                               "Failed to load tape: " + drop_fname);
             }
           } else if (ext == ".sna") {
-            CPC.snapshot.file = drop_path;
-            if (file_load(CPC.snapshot) == 0) {
+            if (snapshot_insert(drop_path) == 0) {
               ui_host().toast(UiToastLevel::Success,
                               "Snapshot loaded: " + drop_fname);
               koncpc_mru_push(CPC.mru_snaps, drop_path);
@@ -6654,7 +6656,8 @@ int koncpc_main(int argc, char** argv) {
              event.type == SDL_EVENT_MOUSE_WHEEL);
         bool const is_virtual_key = is_key_event && event.key.windowID == 0;
 
-        bool const ui_wants_kbd = ui.any_keyboard_ui_active();
+        bool const ui_wants_kbd =
+            ui.any_keyboard_ui_active() || ui.debugger_takes_key(event);
 
         if (((is_key_event && !is_virtual_key) && ui_wants_kbd) ||
             (is_text_event && ui_wants_kbd) ||
@@ -6677,7 +6680,10 @@ int koncpc_main(int argc, char** argv) {
                          event.key.key, static_cast<SDL_Keymod>(event.key.mod)))
               << " - CPC scancode: " << scancode);
           if (!(scancode & MOD_EMU_KEY)) {
-            applyKeypress(scancode, keyboard_matrix, true);
+            // A press the paused CPC drops is not down there.
+            if (!CPC.paused && host_keys.press(event.key, scancode)) {
+              applyKeypress(scancode, keyboard_matrix, true);
+            }
           } else if (!event.key.repeat) {
             // Emulator commands: fire on initial KEY_DOWN (not repeat, not
             // KEY_UP). One physical press = one command, no debounce needed.
@@ -6764,14 +6770,6 @@ int koncpc_main(int argc, char** argv) {
               default:
                 break;
             }
-          }
-        } break;
-
-        case SDL_EVENT_KEY_UP: {
-          CPCScancode const scancode = CPC.InputMapper->CPCscancodeFromKeysym(
-              event.key.key, event.key.mod);
-          if (!(scancode & MOD_EMU_KEY)) {
-            applyKeypress(scancode, keyboard_matrix, false);
           }
         } break;
 

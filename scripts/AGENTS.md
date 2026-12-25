@@ -17,6 +17,7 @@ Small build, packaging and data helper scripts that a developer or a packaging j
 | `compile_shaders.sh` | Developer tool, not run by CI: compiles `src/shaders/` sources into SPIR-V / DXBC blobs under `src/shaders/blobs`. |
 | `blob_to_header.py` | Rewrites `src/shaders/{blit,crt}_{dxbc,spirv}_blobs.h` from the compiled blobs; run after `compile_shaders.sh`. Also run by `.github/workflows/shader-blobs.yml`. |
 | `fetch-sparkle.sh` | Downloads Sparkle 2.11.1 (pinned version and SHA-256), verifies it, and unpacks `Sparkle.framework` and `bin/` (`sign_update`, `generate_keys`, `generate_appcast`) into the git-ignored `vendor/Sparkle/`, staged under `vendor/` so the swap is a rename on one volume. A macOS release build (`KONCPC_RELEASE_BUILD=1`) stops with an error until it has run. |
+| `unit-test-shards.sh` | Runs `./test_runner` in parallel processes (default: one per core, plus one for the suites that need a port to themselves), each with its own temporary directory. Prints the log of a part that failed. The coverage job uses it. |
 | `fetch-z80-sst.sh` | Downloads SingleStepTests Z80 JSON into `test/hw/sst/` (trimmed slice, default 100 cases per opcode). Needs `curl` and `jq`. |
 | `dsk_add_file.py` | `dsk_add_file.py <disk.dsk> <host_file> <CPM_NAME.EXT>`: adds a file to an Extended DSK in CPC Data format (sectors `$C1`-`$C9`, 1K blocks). |
 | `appimage/build-appimage.sh` | Builds `release/linux-packages/konCePCja-<version>-<arch>.AppImage`. Run through `make appimage`, which sets `VERSION`. |

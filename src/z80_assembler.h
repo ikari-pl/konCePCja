@@ -46,6 +46,9 @@ class Z80Assembler {
                         const std::map<std::string, word>& symbols,
                         word current_addr, int32_t& result, std::string& error);
 
+  // Whether an uppercased word is an assembler directive (ORG, DEFB, ...).
+  static bool is_directive(const std::string& mnemonic);
+
  private:
   struct Line {
     int number;  // 1-based source line number
@@ -77,7 +80,6 @@ class Z80Assembler {
                           std::string& error);
 
   // Directive helpers
-  static bool is_directive(const std::string& mnemonic);
   int directive_size(const Line& line,
                      const std::map<std::string, word>& symbols,
                      word current_addr, std::string& error);

@@ -22,7 +22,8 @@ typedef struct {
   std::string filename;    // the .zip on disk
   std::string extensions;  // concatenated 4-char extensions: ".dsk.sna..."
   // (entry name, local-header offset) for every entry whose last four name
-  // characters case-insensitively match one of `extensions`.
+  // characters case-insensitively match one of `extensions`. The name is
+  // UTF-8: one stored in another encoding is read as code page 437.
   std::vector<std::pair<std::string, dword>> filesOffsets;
   unsigned int dwOffset;  // local-header offset extract() reads from
 } t_zip_info;

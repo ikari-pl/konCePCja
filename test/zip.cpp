@@ -7,6 +7,9 @@
 #include <vector>
 
 #include "errors.h"
+#include "startup_manifest.h"
+#include "stored_zip.h"
+#include "utf8.h"
 #include "zip_archive.h"
 
 /*
@@ -132,58 +135,7 @@ TEST(Zip, ExtractsAStoredEntry) {
   const fs::path path = fs::temp_directory_path() / "koncpc_zip_stored.zip";
   const std::string payload = "stored payload";
   const std::string name = "file.dsk";
-  std::vector<uint8_t> z;
-  auto le16 = [&](uint16_t v) {
-    z.push_back(v & 0xFF);
-    z.push_back(v >> 8);
-  };
-  auto le32 = [&](uint32_t v) {
-    for (int i = 0; i < 4; ++i) z.push_back((v >> (8 * i)) & 0xFF);
-  };
-  // Local header (PK\3\4): method 0, sizes = payload, then name + data.
-  le32(0x04034b50);
-  le16(20);
-  le16(0);
-  le16(0);
-  le16(0);
-  le16(0);
-  le32(0);  // crc (unchecked by the loader)
-  le32(payload.size());
-  le32(payload.size());
-  le16(name.size());
-  le16(0);
-  z.insert(z.end(), name.begin(), name.end());
-  z.insert(z.end(), payload.begin(), payload.end());
-  const uint32_t cd_off = z.size();
-  // Central directory entry (PK\1\2) pointing at local offset 0.
-  le32(0x02014b50);
-  le16(20);
-  le16(20);
-  le16(0);
-  le16(0);
-  le16(0);
-  le16(0);
-  le32(0);
-  le32(payload.size());
-  le32(payload.size());
-  le16(name.size());
-  le16(0);
-  le16(0);
-  le16(0);
-  le16(0);
-  le32(0);
-  le32(0);
-  z.insert(z.end(), name.begin(), name.end());
-  const uint32_t cd_size = z.size() - cd_off;
-  // EOCD (PK\5\6).
-  le32(0x06054b50);
-  le16(0);
-  le16(0);
-  le16(1);
-  le16(1);
-  le32(cd_size);
-  le32(cd_off);
-  le16(0);
+  std::vector<uint8_t> const z = stored_zip(name, payload);
   {
     std::ofstream out(path, std::ios::binary);
     out.write(reinterpret_cast<const char*>(z.data()),
@@ -205,4 +157,41 @@ TEST(Zip, ExtractsAStoredEntry) {
   fclose(out);
   std::error_code ec;
   fs::remove(path, ec);
+}
+
+// The name of an entry becomes a file name when what it holds is saved, so it
+// is UTF-8 whatever the archive has.
+TEST(Zip, EntryNamesAreUtf8) {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::temp_directory_path() /
+                        ("koncpc_zip_names-" +
+                         std::to_string(startup_manifest_self_pid()) + ".zip");
+  const auto name_read = [&path](const std::string& stored) {
+    const std::vector<uint8_t> z = stored_zip(stored, "x");
+    std::ofstream(path, std::ios::binary)
+        .write(reinterpret_cast<const char*>(z.data()),
+               static_cast<std::streamsize>(z.size()));
+    zip::t_zip_info info;
+    info.filename = path.string();
+    info.extensions = ".dsk";
+    return zip::dir(&info) == 0 ? info.filesOffsets.at(0).first : "";
+  };
+  EXPECT_EQ("a/\xC5\xBB.dsk", name_read("a/\xC5\xBB.dsk"));  // UTF-8 already
+  EXPECT_EQ("a/\xC3\xBC.dsk", name_read("a/\x81.dsk"));      // u umlaut
+  EXPECT_EQ("\xE2\x96\x91\xC2\xA0.dsk", name_read("\xB0\xFF.dsk"));
+  std::error_code ec;
+  fs::remove(path, ec);
+}
+
+TEST(Utf8, KnowsWellFormedText) {
+  for (const char* good :
+       {"", "plain", "\xC2\x80", "\xDF\xBF", "\xE0\xA0\x80", "\xED\x9F\xBF",
+        "\xEF\xBF\xBF", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF"}) {
+    EXPECT_TRUE(utf8_is_valid(good)) << good;
+  }
+  for (const char* bad : {"\x80", "\xC3", "\xC3z", "\xC0\xAF", "\xE0\x9F\xBF",
+                          "\xE2\x82", "\xED\xA0\x80", "\xF0\x8F\xBF\xBF",
+                          "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "\xFF"}) {
+    EXPECT_FALSE(utf8_is_valid(bad));
+  }
 }

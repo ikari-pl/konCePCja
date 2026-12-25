@@ -80,6 +80,13 @@ class IUiHost {
   // Today this is the existing free function `imgui_any_keyboard_ui_active()`.
   virtual bool any_keyboard_ui_active() const = 0;
 
+  // True for a key press that is a debugger command (F5, F7, Shift+F7,
+  // Shift+F11) while a DevTools window has the keyboard: the event loop must
+  // not also run the emulator command bound to that key.
+  virtual bool debugger_takes_key(const SDL_Event& /*ev*/) const {
+    return false;
+  }
+
   // -- Feedback (best-effort) -----------------------------------------
   // Show a transient toast message to the user.  On NullUiHost this
   // logs to stderr so headless runs still surface diagnostics.

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
@@ -28,6 +29,7 @@
 #include "gfx_finder.h"
 #include "hw_views.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_ui.h"
 #include "imgui_ui_testable.h"
 #include "koncepcja.h"
@@ -365,12 +367,20 @@ void DevToolsUI::render() {
 
   static_assert(kDevToolsWindowCount == NUM_WINDOWS, "one timing per window");
   const Slot* const slot = slots();
+  ImGuiContext const& g = *ImGui::GetCurrentContext();
+  int const first_begun = g.WindowsActiveCount;
   for (int i = 0; i < kDevToolsWindowCount; ++i) {
     drawn_[i] =
         this->*slot[i].shown && (all || kDevToolsWindows[i].on_the_wire);
     time_window(i, kDevToolsWindows[i].timing_name, drawn_[i],
                 [&] { (this->*slot[i].render)(); });
   }
+
+  // Every window begun by the loop is one of ours, children and popups too.
+  ImGuiWindow const* const focused = g.NavWindow;
+  has_keyboard_focus_ = focused != nullptr &&
+                        focused->LastFrameActive == g.FrameCount &&
+                        focused->BeginOrderWithinContext >= first_begun;
 
   // Per-window reset latches are cleared inside apply_default_window_layout()
   // as each window lays out, so no global clear is needed here — closed
@@ -1512,7 +1522,10 @@ void DevToolsUI::render_memory_hex() {
               bool start_edit = false;
               if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
                 start_edit = true;
-              if (is_selected) {
+              // The selection outlives the focus: a digit typed into another
+              // field, or into the CPC, is not for this byte.
+              if (is_selected && ImGui::IsWindowFocused() &&
+                  !ImGui::GetIO().WantTextInput) {
                 // Any hex digit typed while selected → start editing
                 for (ImGuiKey k = ImGuiKey_0; k <= ImGuiKey_9;
                      k = static_cast<ImGuiKey>(k + 1)) {
@@ -3356,14 +3369,19 @@ void DevToolsUI::render_session_recording() {
   if (state == SessionState::IDLE) {
     if (ImGui::Button("Record")) {
       if (sr_path_[0] != '\0') {
-        std::string const snap_path = std::string(sr_path_) + ".sna";
-        if (snapshot_save(snap_path) == 0) {
-          if (g_session.start_recording(sr_path_, snap_path))
+        switch (session_start_recording(sr_path_)) {
+          case SessionStart::Ok:
             sr_status_ = "Recording started";
-          else
+            break;
+          case SessionStart::NotIdle:
+            sr_status_ = "Error: the machine did not stop; not recording";
+            break;
+          case SessionStart::SnapshotFailed:
+            sr_status_ = "Error: failed to save snapshot";
+            break;
+          case SessionStart::SessionFailed:
             sr_status_ = "Error: failed to start recording";
-        } else {
-          sr_status_ = "Error: failed to save snapshot";
+            break;
         }
       } else {
         sr_status_ = "Error: no path specified";
@@ -3372,15 +3390,19 @@ void DevToolsUI::render_session_recording() {
     ImGui::SameLine();
     if (ImGui::Button("Play")) {
       if (sr_path_[0] != '\0') {
-        // clang-tidy FP — variable is mutated
-        // (out-param/compound-assign/loop/reference)
-        // NOLINTNEXTLINE(misc-const-correctness)
-        std::string snap_path;
-        if (g_session.start_playback(sr_path_, snap_path)) {
-          snapshot_load(snap_path);
-          sr_status_ = "Playback started";
-        } else {
-          sr_status_ = "Error: failed to start playback";
+        switch (session_start_playback(sr_path_)) {
+          case SessionStart::Ok:
+            sr_status_ = "Playback started";
+            break;
+          case SessionStart::NotIdle:
+            sr_status_ = "Error: the machine did not stop; not playing";
+            break;
+          case SessionStart::SnapshotFailed:
+            sr_status_ = "Error: failed to load the recording's snapshot";
+            break;
+          case SessionStart::SessionFailed:
+            sr_status_ = "Error: failed to start playback";
+            break;
         }
       } else {
         sr_status_ = "Error: no path specified";
@@ -3388,11 +3410,11 @@ void DevToolsUI::render_session_recording() {
     }
   } else {
     if (ImGui::Button("Stop")) {
-      if (state == SessionState::RECORDING) {
-        g_session.stop_recording();
+      if (!session_stop()) {
+        sr_status_ = "Error: the machine did not stop; try again";
+      } else if (state == SessionState::RECORDING) {
         sr_status_ = "Recording stopped";
       } else {
-        g_session.stop_playback();
         sr_status_ = "Playback stopped";
       }
     }
@@ -4229,13 +4251,47 @@ bool asm_is_register(const std::string& w) {
 }
 }  // namespace
 
-// Uppercase register names within an operands string, leave other tokens alone
+// Whether a line that starts with this word starts with an operation, not a
+// label: the words Z80Assembler::parse() takes for one.
+namespace {
+bool asm_is_operation(const std::string& w) {
+  std::string u = w;
+  asm_upper(u);
+  return z80_is_mnemonic_keyword(u) || Z80Assembler::is_directive(u);
+}
+}  // namespace
+
+// The end of the quoted text that opens at s[i], or i when none does. An
+// apostrophe right after a letter or digit belongs to the word (AF'), and one
+// with no partner is a character literal without its closing quote.
+namespace {
+size_t asm_quoted_end(const std::string& s, size_t i) {
+  char const q = s[i];
+  if (q == '"') {
+    size_t const close = s.find(q, i + 1);
+    return close == std::string::npos ? s.size() : close + 1;
+  }
+  if (q != '\'' || (i > 0 && isalnum(static_cast<unsigned char>(s[i - 1]))))
+    return i;
+  if (i + 2 < s.size() && s[i + 2] == q) return i + 3;  // one character
+  size_t const close = s.find(q, i + 1);
+  return close == std::string::npos ? std::min(i + 2, s.size()) : close + 1;
+}
+}  // namespace
+
+// Uppercase register names within an operands string, leave other tokens and
+// quoted text alone
 namespace {
 std::string asm_upper_registers(const std::string& ops) {
   std::string result;
   result.reserve(ops.size());
   size_t i = 0;
   while (i < ops.size()) {
+    if (size_t const end = asm_quoted_end(ops, i); end > i) {
+      result.append(ops, i, end - i);
+      i = end;
+      continue;
+    }
     // Collect an alphanumeric+apostrophe token
     if (isalpha(static_cast<unsigned char>(ops[i]))) {
       size_t const start = i;
@@ -4302,18 +4358,13 @@ std::string asm_format_line(const std::string& line) {
   // Extract trailing comment
   std::string work = line;
   size_t semi = std::string::npos;
-  bool in_quote = false;
-  char quote_char = 0;
-  for (size_t j = 0; j < work.size(); ++j) {
-    if (!in_quote && (work[j] == '\'' || work[j] == '"')) {
-      in_quote = true;
-      quote_char = work[j];
-    } else if (in_quote && work[j] == quote_char) {
-      in_quote = false;
-    } else if (!in_quote && work[j] == ';') {
+  for (size_t j = 0; j < work.size();) {
+    if (work[j] == ';') {
       semi = j;
       break;
     }
+    size_t const end = asm_quoted_end(work, j);
+    j = end > j ? end : j + 1;
   }
   if (semi != std::string::npos) {
     comment = work.substr(semi);
@@ -4324,17 +4375,27 @@ std::string asm_format_line(const std::string& line) {
     work.pop_back();
 
   // Tokenize work
-  // If first char is not whitespace, first token is label
+  // If first char is not whitespace, the first token is a label, unless it is
+  // an operation: the assembler takes those at column 0 too.
   size_t pos = 0;
   if (pos < work.size() && !isspace(static_cast<unsigned char>(work[pos]))) {
     size_t end = pos;
-    while (end < work.size() && !isspace(static_cast<unsigned char>(work[end])))
+    while (end < work.size() &&
+           !isspace(static_cast<unsigned char>(work[end])) &&
+           work[end] != '"' && work[end] != '\'' &&
+           (work[end] == ':' || end == pos || work[end - 1] != ':'))
       ++end;
     label = work.substr(pos, end - pos);
-    // Strip trailing colon from label (it's a label marker, not part of the
-    // name)
-    if (!label.empty() && label.back() == ':') label.pop_back();
-    pos = end;
+    if (asm_is_operation(label)) {
+      label.clear();
+    } else {
+      pos = end;
+      // Strip the trailing colon (a label marker, not part of the name),
+      // unless the name would then read as an operation
+      if (!label.empty() && label.back() == ':' &&
+          !asm_is_operation(label.substr(0, label.size() - 1)))
+        label.pop_back();
+    }
   }
   // Skip whitespace
   while (pos < work.size() && isspace(static_cast<unsigned char>(work[pos])))
@@ -4342,8 +4403,11 @@ std::string asm_format_line(const std::string& line) {
   // Mnemonic
   if (pos < work.size()) {
     size_t end = pos;
-    while (end < work.size() && !isspace(static_cast<unsigned char>(work[end])))
+    while (end < work.size() &&
+           !isspace(static_cast<unsigned char>(work[end])) &&
+           work[end] != '"' && work[end] != '\'')
       ++end;
+    if (end == pos) return line;  // no operation here: leave it as typed
     mnemonic = work.substr(pos, end - pos);
     pos = end;
   }
@@ -4357,21 +4421,6 @@ std::string asm_format_line(const std::string& line) {
     while (!operands.empty() &&
            (operands.back() == ' ' || operands.back() == '\t'))
       operands.pop_back();
-  }
-
-  // If we only got a label but no mnemonic, and it looks like a mnemonic
-  // keyword, treat it as one
-  if (!label.empty() && mnemonic.empty()) {
-    std::string upper_label = label;
-    asm_upper(upper_label);
-    if (z80_is_mnemonic_keyword(upper_label) || upper_label == "ORG" ||
-        upper_label == "EQU" || upper_label == "DEFL" ||
-        upper_label == "DEFB" || upper_label == "DB" || upper_label == "DEFW" ||
-        upper_label == "DW" || upper_label == "DEFS" || upper_label == "DS" ||
-        upper_label == "END") {
-      mnemonic = label;
-      label.clear();
-    }
   }
 
   // Build formatted line

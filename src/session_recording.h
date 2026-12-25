@@ -85,3 +85,20 @@ class SessionRecorder {
 };
 
 extern SessionRecorder g_session;
+
+// g_session is read and written by the frame runner after every frame, and a
+// session starts from a snapshot of the machine. These hold the machine still
+// (cpc_with_machine_held()) for both, so the first recorded or replayed frame
+// is the one after the snapshot.
+enum class SessionStart : std::uint8_t {
+  Ok,
+  NotIdle,         // the machine could not be held; nothing was done
+  SnapshotFailed,  // the snapshot was not written, or not loaded
+  SessionFailed,   // the .ksr file, or a session already in progress
+};
+// Saves a snapshot to `path`.sna and records to `path`.
+SessionStart session_start_recording(const std::string& path);
+// Loads the snapshot in `path` and replays its events.
+SessionStart session_start_playback(const std::string& path);
+// Ends the recording or the replay. False when the machine could not be held.
+bool session_stop();

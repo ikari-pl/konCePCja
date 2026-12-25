@@ -3,7 +3,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +16,8 @@
 
 #include "disk_file_editor.h"
 #include "disk_format.h"
+#include "disk_sector_editor.h"
+#include "errors.h"
 #include "flux_encode_util.h"  // fluxtest::build_standard_dsk
 #include "hw/fdc.h"
 #include "hw/flux_synth.h"  // fluxsynth::amsdos_content / scp_from_sectors
@@ -22,6 +26,7 @@
 #include "m4board.h"
 #include "silicon_disc.h"
 #include "slotshandler.h"
+#include "stored_zip.h"
 #include "subcycle_bridge.h"
 #include "symbiface.h"
 
@@ -141,6 +146,101 @@ TEST_F(DiskMediaSyncTest, LoadBytesFailedParseKeepsExistingTracks) {
   const uint8_t garbage[] = {'N', 'O', 'T', 'A', 'D', 'I', 'S', 'K'};
   EXPECT_NE(0, dsk_load_bytes(garbage, sizeof(garbage), &driveA));
   EXPECT_EQ(tracks, driveA.tracks);
+}
+
+namespace {
+
+// A .dsk header followed by `blocks` identical one-sector tracks, each with
+// `stored` bytes of 0xAA. The sector's ID is C1 with size code `n`.
+std::vector<uint8_t> small_dsk(bool extended, uint8_t tracks, uint8_t sides,
+                               int blocks, uint8_t n, uint16_t stored) {
+  std::vector<uint8_t> dsk(0x100, 0);
+  std::memcpy(dsk.data(), extended ? "EXTENDED" : "MV - CPC", 8);
+  dsk[0x30] = tracks;
+  dsk[0x31] = sides;
+  uint16_t const block = static_cast<uint16_t>(0x100 + stored);
+  if (extended) {
+    std::fill(dsk.begin() + 0x34, dsk.end(), static_cast<uint8_t>(block >> 8));
+  } else {
+    dsk[0x32] = static_cast<uint8_t>(block);
+    dsk[0x33] = static_cast<uint8_t>(block >> 8);
+  }
+  std::vector<uint8_t> track(block, 0xAA);
+  std::fill(track.begin(), track.begin() + 0x100, uint8_t{0});
+  std::memcpy(track.data(), "Track-Info\r\n", 12);
+  track[0x14] = n;
+  track[0x15] = 1;
+  track[0x1A] = 0xC1;
+  track[0x1B] = n;
+  track[0x1E] = static_cast<uint8_t>(stored);
+  track[0x1F] = static_cast<uint8_t>(stored >> 8);
+  for (int i = 0; i < blocks; i++)
+    dsk.insert(dsk.end(), track.begin(), track.end());
+  return dsk;
+}
+
+int load(const std::vector<uint8_t>& dsk, t_drive* drive) {
+  return dsk_load_bytes(dsk.data(), dsk.size(), drive);
+}
+
+}  // namespace
+
+TEST_F(DiskMediaSyncTest, LoadBytesRefusesAHeaderWithoutSidesOrTracks) {
+  for (bool const extended : {false, true}) {
+    // One track and three blocks: were the count of 0 taken for a large one,
+    // the parser would ask for a fourth and report that instead.
+    EXPECT_EQ(ERR_DSK_SIDES,
+              load(small_dsk(extended, 1, 0, 3, 1, 0x100), &driveA));
+    EXPECT_EQ(ERR_DSK_SIDES,
+              load(small_dsk(extended, 1, 3, 3, 1, 0x100), &driveA));
+    EXPECT_EQ(ERR_DSK_INVALID,
+              load(small_dsk(extended, 0, 1, 1, 1, 0x100), &driveA));
+    EXPECT_EQ(0, load(small_dsk(extended, 1, 2, 2, 1, 0x100), &driveA));
+  }
+}
+
+TEST_F(DiskMediaSyncTest, LoadBytesRefusesATrackSmallerThanItsHeader) {
+  std::vector<uint8_t> dsk = small_dsk(false, 1, 1, 1, 1, 0x100);
+  dsk[0x32] = 0xFF;
+  dsk[0x33] = 0;
+  EXPECT_EQ(ERR_DSK_INVALID, load(dsk, &driveA));
+}
+
+TEST_F(DiskMediaSyncTest, LoadBytesRefusesAnImpossibleStandardSectorSize) {
+  std::vector<uint8_t> dsk = small_dsk(false, 1, 1, 1, 1, 0x100);
+  dsk[0x114] = 40;
+  EXPECT_EQ(ERR_DSK_INVALID, load(dsk, &driveA));
+}
+
+// Copy-protected discs name 8K sectors on tracks that hold 6K. They load, and
+// what the image does not store reads as zeros.
+TEST_F(DiskMediaSyncTest, ASectorLargerThanItsTrackReadsZerosPastTheEnd) {
+  ASSERT_EQ(0, load(small_dsk(true, 1, 1, 1, 6, 0x1800), &driveA));
+  EXPECT_EQ(0x1800u, driveA.track[0][0].size);
+  std::string err;
+  std::vector<uint8_t> const data = disk_sector_read(&driveA, 0, 0, 0xC1, err);
+  ASSERT_EQ(0x2000u, data.size()) << err;
+  EXPECT_EQ(0xAA, data[0x17FF]);
+  EXPECT_EQ(std::vector<uint8_t>(0x800, 0),
+            std::vector<uint8_t>(data.begin() + 0x1800, data.end()));
+}
+
+TEST_F(DiskMediaSyncTest, SectorsPastTheTracksDataStayInsideItsBuffer) {
+  // The table lists 0x1000 bytes per sector, the track holds 0x100.
+  std::vector<uint8_t> dsk = small_dsk(true, 1, 1, 1, 5, 0x100);
+  dsk[0x115] = DSK_SECTORMAX;
+  for (int i = 0; i < DSK_SECTORMAX; i++) {
+    uint8_t* info = dsk.data() + 0x118 + (8 * i);
+    info[2] = static_cast<uint8_t>(i + 1);
+    info[3] = 5;
+    info[6] = 0;
+    info[7] = 0x10;
+  }
+  ASSERT_EQ(0, load(dsk, &driveA));
+  std::string err;
+  EXPECT_EQ(0xAA, disk_sector_read(&driveA, 0, 0, 1, err)[0]);
+  EXPECT_EQ(std::vector<uint8_t>(0x1000, 0),
+            disk_sector_read(&driveA, 0, 0, DSK_SECTORMAX, err));
 }
 
 TEST_F(DiskMediaSyncTest, RollbackHostViewRestoresSnapshotWhenBridgeInactive) {
@@ -420,6 +520,33 @@ TEST_F(ZippedDiscWriteBackTest, CleanDiscWritesNothing) {
 
   EXPECT_EQ(kArchiveBytes, read_file(archive_));
   EXPECT_FALSE(std::filesystem::exists(dir_ / "inner" / "Game.dsk"));
+}
+
+// Older archives name their entries in a DOS code page. macOS and Windows take
+// no file name that is not UTF-8, so the disc could not be saved under one.
+TEST_F(ZippedDiscWriteBackTest, DiscWithADosEntryNameIsSaved) {
+  ASSERT_TRUE(started_) << "bridge did not start from rom/";
+  const std::vector<uint8_t> zipped = stored_zip(
+      "J\x81ger.dsk", std::string(disc_.begin(), disc_.end()));  // 81: u umlaut
+  write_file(archive_, std::string(zipped.begin(), zipped.end()));
+  CPC.driveA.file = archive_;
+  CPC.driveA.zip_index = 0;
+  ASSERT_EQ(0, file_load(CPC.driveA));
+  subcycle_bridge_apply_pending_media();
+  size_t len = 0;
+  const uint8_t* image = fdc_media_image_unit(subcycle_bridge_fdc(), 0, len);
+  ASSERT_NE(nullptr, image);
+  const std::string bytes(reinterpret_cast<const char*>(image), len);
+  fdc_media_mark_dirty_unit(subcycle_bridge_fdc(), 0);
+
+  EXPECT_NO_THROW({
+    subcycle_bridge_eject_media(0);
+    subcycle_bridge_apply_pending_media();
+  });
+
+  const std::filesystem::path beside =
+      dir_ / "inner" / std::filesystem::u8path("J\xC3\xBCger.dsk");
+  EXPECT_EQ(bytes, read_file(beside));
 }
 
 }  // namespace

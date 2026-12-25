@@ -51,7 +51,7 @@ A few keys worth knowing:
 | F1 | Menu (pauses the CPC) |
 | F2 | Fullscreen |
 | F3 | Screenshot |
-| F5 | Reset the CPC |
+| F5 | Reset the CPC (run / pause while a DevTools window has the keyboard) |
 | F9 | Speed limiter on/off (off = as fast as your computer allows) |
 | F12 | DevTools: the debugger |
 | Cmd+K / Ctrl+K | Command palette: type the name of anything to find it |
@@ -286,6 +286,9 @@ Download the zip for your computer, unpack it anywhere and double-click
 | `koncepcja-windows-x64.zip` | Most PCs (64-bit Intel or AMD) |
 | `koncepcja-windows-ARM64.zip` | ARM PCs (Snapdragon and similar) |
 | `koncepcja-windows-Win32.zip` | 32-bit Windows |
+
+Files and folders whose names have letters outside plain English (`Żółw.dsk`,
+`C:\Users\José`) need Windows 10 version 1903 or newer.
 
 ### Linux
 

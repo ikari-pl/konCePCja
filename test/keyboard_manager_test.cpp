@@ -2,6 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <optional>
+#include <thread>
+
 #include "keyboard.h"
 #include "koncepcja.h"
 
@@ -50,8 +54,6 @@ class KeyboardManagerTest : public ::testing::Test {
     for (int i = 0; i < 16; i++) {
       matrix[i].store(0xFF, std::memory_order_relaxed);
     }
-    // Create a fresh KeyboardManager for each test
-    km = KeyboardManager();
   }
 
   void setMode(KeyboardSupportMode mode) { CPC.keyboard_support_mode = mode; }
@@ -740,4 +742,257 @@ TEST_F(KeyboardManagerTest, KeydownOnlyAffectsTargetBit) {
           << "Line " << i << " was unexpectedly modified";
     }
   }
+}
+
+// ============================================================
+// SHIFT and CONTROL as keys of their own
+// ============================================================
+
+static constexpr CPCScancode KEY_SHIFT = 0x25;
+static constexpr CPCScancode KEY_CONTROL = 0x27;
+static constexpr CPCScancode KEY_ESC = 0x82;
+static constexpr CPCScancode KEY_W = 0x73;
+static constexpr CPCScancode KEY_AT = 0x32;  // unshifted on the CPC
+
+class KeyboardModifiersTest
+    : public KeyboardManagerTest,
+      public ::testing::WithParamInterface<KeyboardSupportMode> {
+ protected:
+  void SetUp() override {
+    KeyboardManagerTest::SetUp();
+    saved_mode_ = CPC.keyboard_support_mode;
+    setMode(GetParam());
+  }
+  void TearDown() override { CPC.keyboard_support_mode = saved_mode_; }
+
+  // A few frames, each scanning the whole matrix, so that no release is left
+  // waiting in any mode.
+  void frames() {
+    for (int i = 0; i < 4; ++i) {
+      for (int row = 0; row < 10; ++row) {
+        km.notify_scanned(row, matrix[row].load(std::memory_order_relaxed));
+      }
+      km.update(matrix, ++frame_);
+    }
+  }
+  void down(CPCScancode key) {
+    km.handle_keydown(key, matrix);
+    frames();
+  }
+  void up(CPCScancode key) {
+    km.handle_keyup(key, matrix, true, frame_);
+    frames();
+  }
+  // Which of SHIFT (1) and CONTROL (2) are down.
+  int modifiers() {
+    return (is_pressed(matrix, KEY_SHIFT) ? 1 : 0) |
+           (is_pressed(matrix, KEY_CONTROL) ? 2 : 0);
+  }
+
+ private:
+  KeyboardSupportMode saved_mode_ = KeyboardSupportMode::Direct;
+  dword frame_ = 0;
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    EveryMode, KeyboardModifiersTest,
+    ::testing::Values(KeyboardSupportMode::Direct,
+                      KeyboardSupportMode::BufferedUntilRead,
+                      KeyboardSupportMode::Min2Frames));
+
+TEST_P(KeyboardModifiersTest, AloneTheyReachTheMatrix) {
+  down(KEY_SHIFT);
+  EXPECT_EQ(modifiers(), 1);
+  down(KEY_CONTROL);
+  EXPECT_EQ(modifiers(), 3);
+  up(KEY_SHIFT);
+  EXPECT_EQ(modifiers(), 2);
+  up(KEY_CONTROL);
+  EXPECT_EQ(modifiers(), 0);
+}
+
+TEST_P(KeyboardModifiersTest, AHeldOneOutlivesOtherKeys) {
+  down(KEY_SHIFT);
+  down(KEY_A | MOD_CPC_SHIFT);
+  up(KEY_A | MOD_CPC_SHIFT);
+  EXPECT_EQ(modifiers(), 1);
+  down(KEY_CONTROL);
+  down(KEY_ESC | MOD_CPC_SHIFT | MOD_CPC_CTRL);
+  EXPECT_EQ(modifiers(), 3);
+  up(KEY_ESC | MOD_CPC_SHIFT | MOD_CPC_CTRL);
+  EXPECT_EQ(modifiers(), 3);
+  up(KEY_CONTROL);
+  up(KEY_SHIFT);
+  EXPECT_EQ(modifiers(), 0);
+}
+
+// A symbol that needs another shift state than the host's gets it for as long
+// as it is down, and the held key is back afterwards.
+TEST_P(KeyboardModifiersTest, ASymbolStillGetsTheShiftStateItNeeds) {
+  down(KEY_SHIFT);
+  down(KEY_AT);
+  EXPECT_EQ(modifiers(), 0);
+  up(KEY_AT);
+  EXPECT_EQ(modifiers(), 1);
+  up(KEY_SHIFT);
+  EXPECT_EQ(modifiers(), 0);
+  down(KEY_S | MOD_CPC_SHIFT);  // shifted on the CPC only
+  EXPECT_EQ(modifiers(), 1);
+  up(KEY_S | MOD_CPC_SHIFT);
+  EXPECT_EQ(modifiers(), 0);
+}
+
+// Fast typing: the next key is down before the last one is up. The release
+// must not change the shift state under the key still down.
+TEST_P(KeyboardModifiersTest, ReleasingAnEarlierKeyKeepsTheLaterOnesState) {
+  down(KEY_SHIFT);
+  down(KEY_A | MOD_CPC_SHIFT);
+  down(KEY_AT);
+  up(KEY_A | MOD_CPC_SHIFT);
+  EXPECT_EQ(modifiers(), 0);
+  down(KEY_B | MOD_CPC_SHIFT);
+  up(KEY_AT);
+  EXPECT_EQ(modifiers(), 1);
+  up(KEY_B | MOD_CPC_SHIFT);
+  up(KEY_SHIFT);
+  EXPECT_EQ(modifiers(), 0);
+}
+
+// SHIFT let go while another key stays down is up, whatever that key was
+// pressed with, and later keys do not bring it back.
+TEST_P(KeyboardModifiersTest, LettingGoOfShiftReleasesIt) {
+  down(KEY_SHIFT);
+  down(KEY_W | MOD_CPC_SHIFT);
+  up(KEY_SHIFT);
+  EXPECT_EQ(modifiers(), 0);
+  EXPECT_TRUE(is_pressed(matrix, KEY_W));
+  down(KEY_A);
+  up(KEY_A);
+  EXPECT_EQ(modifiers(), 0);
+  up(KEY_W | MOD_CPC_SHIFT);
+  for (int row = 0; row < 10; ++row) EXPECT_EQ(matrix[row], 0xFF) << row;
+}
+
+// SHIFT pressed under a key that is already down counts at once and lasts.
+TEST_P(KeyboardModifiersTest, ShiftPressedUnderAHeldKeyLasts) {
+  down(KEY_W);
+  down(KEY_SHIFT);
+  EXPECT_EQ(modifiers(), 1);
+  down(KEY_A | MOD_CPC_SHIFT);
+  up(KEY_A | MOD_CPC_SHIFT);
+  EXPECT_EQ(modifiers(), 1);
+  EXPECT_TRUE(is_pressed(matrix, KEY_W));
+}
+
+// The window thread presses keys while the frame runner reports scans and
+// lets releases go. Nothing may be lost: at the end every key is up. (Under
+// ThreadSanitizer this is also the check that the two are kept apart.)
+TEST_F(KeyboardManagerTest, KeysAndFramesOnTwoThreads) {
+  KeyboardSupportMode const saved = CPC.keyboard_support_mode;
+  setMode(KeyboardSupportMode::BufferedUntilRead);
+  std::atomic<bool> done{false};
+  std::thread runner([&] {
+    dword frame = 0;
+    while (!done.load()) {
+      for (int row = 0; row < 10; ++row) {
+        km.notify_scanned(row, matrix[row].load(std::memory_order_relaxed));
+      }
+      km.update(matrix, ++frame);
+    }
+  });
+  CPCScancode const keys[] = {KEY_A, KEY_B, KEY_S, KEY_SPACE, KEY_RETURN};
+  for (int i = 0; i < 20000; ++i) {
+    CPCScancode const key = keys[i % 5];
+    km.handle_keydown(key, matrix);
+    km.handle_keyup(key, matrix, true, 0);
+  }
+  done.store(true);
+  runner.join();
+  for (int row = 0; row < 10; ++row) {
+    km.notify_scanned(row, matrix[row].load(std::memory_order_relaxed));
+  }
+  km.update(matrix, 0);
+  for (int row = 0; row < 10; ++row) EXPECT_EQ(matrix[row], 0xFF) << row;
+  CPC.keyboard_support_mode = saved;
+}
+
+// Paused, the CPC takes no new key, but one that is down comes up: a menu
+// opened with Shift held pauses it before Shift is let go.
+TEST_F(KeyboardManagerTest, AKeyLetGoWhilePausedComesUp) {
+  KeyboardSupportMode const saved = CPC.keyboard_support_mode;
+  bool const saved_paused = CPC.paused;
+  setMode(KeyboardSupportMode::Direct);
+  CPC.paused = false;
+  applyKeypress(KEY_SHIFT, matrix, true);
+  EXPECT_TRUE(is_pressed(matrix, KEY_SHIFT));
+  CPC.paused = true;
+  applyKeypress(KEY_A, matrix, true);
+  EXPECT_TRUE(is_released(matrix, KEY_A));
+  applyKeypress(KEY_SHIFT, matrix, false);
+  EXPECT_TRUE(is_released(matrix, KEY_SHIFT));
+  // A line some other source holds (IPC) is not this path's to release.
+  applyKeypressDirect(KEY_B, matrix, true);
+  applyKeypress(KEY_B, matrix, false);
+  EXPECT_TRUE(is_pressed(matrix, KEY_B));
+  CPC.paused = saved_paused;
+  CPC.keyboard_support_mode = saved;
+}
+
+// ============================================================
+// Host keys: a release is of what went down
+// ============================================================
+
+static SDL_KeyboardEvent host_key(SDL_Scancode scancode, SDL_Keycode key,
+                                  bool repeat = false) {
+  SDL_KeyboardEvent e = {};
+  e.scancode = scancode;
+  e.key = key;
+  e.repeat = repeat;
+  return e;
+}
+
+TEST(HostKeysTest, AReleaseIsOfTheKeyThatWentDown) {
+  HostKeys keys;
+  // Shift + ' went down as '"'; let go of Shift first and the keymap would
+  // say "'", another CPC key.
+  auto const quote = host_key(SDL_SCANCODE_APOSTROPHE, SDLK_APOSTROPHE);
+  EXPECT_TRUE(keys.press(quote, 0x81 | MOD_CPC_SHIFT));
+  EXPECT_EQ(keys.release(quote), CPCScancode{0x81 | MOD_CPC_SHIFT});
+  EXPECT_EQ(keys.release(quote), std::nullopt);
+}
+
+TEST(HostKeysTest, ARepeatIsSentOnlyWhenThePressWasNot) {
+  HostKeys keys;
+  auto const a = host_key(SDL_SCANCODE_A, SDLK_A);
+  auto const again = host_key(SDL_SCANCODE_A, SDLK_A, true);
+  EXPECT_TRUE(keys.press(again, KEY_A));  // held since a dialog had the keys
+  EXPECT_FALSE(keys.press(again, KEY_A));
+  EXPECT_EQ(keys.release(a), KEY_A);
+}
+
+TEST(HostKeysTest, AnUnmappedKeyIsNotKept) {
+  HostKeys keys;
+  auto const key = host_key(SDL_SCANCODE_F13, SDLK_F13);
+  EXPECT_FALSE(keys.press(key, 0xFF | MOD_CPC_SHIFT));
+  EXPECT_EQ(keys.release(key), std::nullopt);
+}
+
+TEST(HostKeysTest, TwoHostKeysOnOneCpcKeyReleaseItOnce) {
+  HostKeys keys;
+  auto const left = host_key(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
+  auto const right = host_key(SDL_SCANCODE_RSHIFT, SDLK_RSHIFT);
+  EXPECT_TRUE(keys.press(left, KEY_SHIFT));
+  EXPECT_TRUE(keys.press(right, KEY_SHIFT));
+  EXPECT_EQ(keys.release(left), std::nullopt);
+  EXPECT_EQ(keys.release(right), KEY_SHIFT);
+}
+
+TEST(HostKeysTest, KeysWithoutAScancodeAreToldByTheirKeycode) {
+  HostKeys keys;
+  auto const a = host_key(SDL_SCANCODE_UNKNOWN, SDLK_A);
+  auto const b = host_key(SDL_SCANCODE_UNKNOWN, SDLK_B);
+  EXPECT_TRUE(keys.press(a, KEY_A));
+  EXPECT_TRUE(keys.press(b, KEY_B));
+  EXPECT_EQ(keys.release(a), KEY_A);
+  EXPECT_EQ(keys.release(b), KEY_B);
 }

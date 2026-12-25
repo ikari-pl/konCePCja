@@ -141,6 +141,51 @@ static std::string http_post(int port, const std::string& path,
   return response;
 }
 
+// Sends `request` byte for byte and returns the whole reply. half_close tells
+// the server that nothing more will follow.
+static std::string http_raw(int port, const std::string& request,
+                            bool half_close = false) {
+  test_sock_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd == TEST_INVALID_SOCK) return "";
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    test_sock_close(fd);
+    return "";
+  }
+  test_sock_send(fd, request.data(), static_cast<int>(request.size()));
+  if (half_close) ::shutdown(fd, 1);  // SHUT_WR / SD_SEND
+
+  std::string response;
+  char buf[4096];
+  test_sock_set_timeout(fd, 10);
+  while (true) {
+    int n = test_sock_recv(fd, buf, sizeof(buf));
+    if (n <= 0) break;
+    response.append(buf, static_cast<size_t>(n));
+  }
+  test_sock_close(fd);
+  return response;
+}
+
+// A one-file multipart body; `closed` = with its closing boundary.
+static std::string multipart(const std::string& name, const std::string& data,
+                             bool closed = true) {
+  return "--BOUND\r\nContent-Disposition: form-data; name=\"file\"; "
+         "filename=\"" +
+         name + "\"\r\nContent-Type: application/octet-stream\r\n\r\n" + data +
+         (closed ? "\r\n--BOUND--\r\n" : "");
+}
+
+static std::string read_all(const std::filesystem::path& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(ifs),
+          std::istreambuf_iterator<char>()};
+}
+
 static std::string extract_body(const std::string& response) {
   size_t pos = response.find("\r\n\r\n");
   if (pos == std::string::npos) return "";
@@ -401,6 +446,195 @@ TEST_F(M4HttpTest, Upload) {
   EXPECT_EQ("Hello from upload!", content);
   ifs.close();
   std::filesystem::remove(file_path);  // cleanup
+}
+
+// ── Uploads arrive whole or not at all ──
+
+static const char* const kMultipartType = "multipart/form-data; boundary=BOUND";
+
+// The size of an ordinary 3.5" disc image, well past one socket read.
+TEST_F(M4HttpTest, UploadKeepsEveryByteOfALargeFile) {
+  std::string data(737280, '\0');
+  for (size_t i = 0; i < data.size(); i++)
+    data[i] = static_cast<char>((i * 7) + (i >> 8));
+  auto resp = http_post(port_, "/", kMultipartType, multipart("big.dsk", data));
+  EXPECT_EQ(200, extract_status(resp));
+  EXPECT_TRUE(read_all(sd_dir_ / "big.dsk") == data);
+  std::filesystem::remove(sd_dir_ / "big.dsk");
+}
+
+TEST_F(M4HttpTest, UploadCutShortLeavesTheOldFile) {
+  std::ofstream(sd_dir_ / "keep.txt") << "good";
+  std::string const body = multipart("keep.txt", "half of the new cont", false);
+  std::string const head =
+      std::string("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: ") +
+      kMultipartType + "\r\nContent-Length: ";
+
+  // The connection ends before Content-Length bytes arrived.
+  auto resp = http_raw(
+      port_, head + std::to_string(body.size() + 500) + "\r\n\r\n" + body,
+      true);
+  EXPECT_EQ(400, extract_status(resp));
+  EXPECT_EQ("good", read_all(sd_dir_ / "keep.txt"));
+
+  // All bytes arrived, but the part never ends.
+  resp =
+      http_raw(port_, head + std::to_string(body.size()) + "\r\n\r\n" + body);
+  EXPECT_EQ(400, extract_status(resp));
+  EXPECT_EQ("good", read_all(sd_dir_ / "keep.txt"));
+  std::filesystem::remove(sd_dir_ / "keep.txt");
+}
+
+TEST_F(M4HttpTest, UploadOverTheLimitIsRefusedBeforeItsBody) {
+  auto resp = http_raw(
+      port_,
+      std::string("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: ") +
+          kMultipartType + "\r\nContent-Length: 4000000000\r\n\r\n");
+  EXPECT_EQ(413, extract_status(resp));
+}
+
+TEST_F(M4HttpTest, UploadThatCannotBeStoredIsAnErrorAndLeavesNothing) {
+  // "games" is a directory with a file in it: nothing can take its place.
+  auto resp = http_post(port_, "/", kMultipartType, multipart("games", "data"));
+  EXPECT_EQ(500, extract_status(resp));
+  EXPECT_TRUE(std::filesystem::is_directory(sd_dir_ / "games"));
+  for (const auto& e : std::filesystem::directory_iterator(sd_dir_))
+    EXPECT_EQ(std::string::npos, e.path().filename().string().find(".upload"))
+        << e.path();
+}
+
+// cpcxfer ends its Content-Length line with CR CR LF.
+TEST_F(M4HttpTest, UploadFromCpcxferIsAccepted) {
+  std::string const body = multipart("/xfer.bin", std::string(5000, 'x'));
+  auto resp = http_raw(
+      port_, std::string("POST /upload.html HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                         "Connection: keep-alive\r\nContent-Type: ") +
+                 kMultipartType + "\r\nContent-Length: " +
+                 std::to_string(body.size()) + "\r\r\n\r\n" + body);
+  EXPECT_EQ(200, extract_status(resp));
+  EXPECT_EQ(5000u, read_all(sd_dir_ / "xfer.bin").size());
+  std::filesystem::remove(sd_dir_ / "xfer.bin");
+}
+
+// ── Requests another web site made ──
+
+class M4HttpSiteTest : public M4HttpTest {
+ protected:
+  int status_of(const std::string& path, const std::string& headers) {
+    return extract_status(
+        http_raw(port_, "GET " + path + " HTTP/1.1\r\n" + headers + "\r\n"));
+  }
+  std::string here() const { return "localhost:" + std::to_string(port_); }
+};
+
+TEST_F(M4HttpSiteTest, AnotherSitesRequestChangesNothing) {
+  const std::string own_host = "Host: " + here() + "\r\n";
+  const std::string foreign[] = {
+      "Host: site.example\r\n",
+      "Host: site.example:" + std::to_string(port_) + "\r\n",
+      own_host + "Origin: http://site.example\r\n",
+      own_host + "Origin: null\r\n",
+      own_host + "Origin: http://localhost:1\r\n",
+      own_host + "Sec-Fetch-Site: cross-site\r\n",
+      own_host + "Sec-Fetch-Site: same-site\r\n",
+      own_host + "sec-fetch-site:cross-site\r\n",
+  };
+  for (const std::string& h : foreign) {
+    EXPECT_EQ(403, status_of("/config.cgi?rm=/test.bas", h)) << h;
+    EXPECT_EQ(403, status_of("/sd/test.bas", h)) << h;
+    EXPECT_TRUE(std::filesystem::exists(sd_dir_ / "test.bas")) << h;
+  }
+  const std::string body = multipart("planted.bas", "10 REM");
+  auto resp =
+      http_raw(port_, "POST / HTTP/1.1\r\n" + own_host +
+                          "Origin: http://site.example\r\nContent-Type: " +
+                          kMultipartType + "\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body);
+  EXPECT_EQ(403, extract_status(resp));
+  EXPECT_FALSE(std::filesystem::exists(sd_dir_ / "planted.bas"));
+}
+
+TEST_F(M4HttpSiteTest, OwnPageAndToolsStillWork) {
+  const std::string own_host = "Host: " + here() + "\r\n";
+  const std::string fine[] = {
+      "",  // HTTP/1.0 tools may leave Host out
+      own_host,
+      "Host: 127.0.0.1\r\nUser-Agent: cpcxfer\r\n",
+      own_host +
+          "User-Agent: Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) "
+          "WindowsPowerShell/5.1.19041.1\r\n",
+      "Host: 192.168.1.20:8080\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; "
+      "Microsoft Windows 10.0.19045; en-US) PowerShell/7.4.0\r\n",
+      "Host: 192.168.1.20:8080\r\n",
+      "Host: [::1]:8080\r\n",
+      "Host: mymac\r\n",
+      "Host: MyMac.local:8080\r\n",
+      own_host + "Origin: http://" + here() + "\r\n",
+      own_host + "Origin: http://" + here() +
+          "\r\nSec-Fetch-Site: same-origin\r\n",
+      own_host + "Sec-Fetch-Site: none\r\n",
+  };
+  for (const std::string& h : fine)
+    EXPECT_EQ(200, status_of("/sd/test.bas", h)) << h;
+}
+
+// To an address a browser does not trust it sends neither Origin nor
+// Sec-Fetch-Site with a plain GET.
+TEST_F(M4HttpSiteTest, ABrowserThatSaysLessMustComeFromOurPage) {
+  for (const std::string host : {"0.0.0.0:8080", "192.168.1.20:8080"}) {
+    const std::string browser =
+        "Host: " + host + "\r\nUser-Agent: Mozilla/5.0 (X11)\r\n";
+    for (const std::string& referer :
+         {std::string(), std::string("Referer: http://site.example/\r\n"),
+          std::string("Referer: http://192.168.1.20:80801/\r\n"),
+          "Referer: http://site.example/http://" + host + "/\r\n"}) {
+      EXPECT_EQ(403, status_of("/config.cgi?rm=/test.bas", browser + referer))
+          << host << referer;
+      EXPECT_EQ(403, status_of("/sd/test.bas", browser + referer))
+          << host << referer;
+      EXPECT_TRUE(std::filesystem::exists(sd_dir_ / "test.bas"));
+      EXPECT_EQ(200, status_of("/", browser + referer)) << host << referer;
+    }
+    EXPECT_EQ(200, status_of("/sd/test.bas",
+                             browser + "Referer: http://" + host + "/\r\n"))
+        << host;
+  }
+}
+
+TEST_F(M4HttpSiteTest, ABrowserThatSaysLessUploadsFromOurPageOnly) {
+  const std::string body = multipart("sent.bas", "10 REM");
+  const std::string rest =
+      std::string("Content-Type: ") + kMultipartType +
+      "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  for (const char* path : {"/", "/upload.html"}) {
+    const std::string browser = std::string("POST ") + path +
+                                " HTTP/1.1\r\nHost: " + here() +
+                                "\r\nUser-Agent: Mozilla/5.0 (X11)\r\n";
+    EXPECT_EQ(403, extract_status(http_raw(port_, browser + rest))) << path;
+    EXPECT_FALSE(std::filesystem::exists(sd_dir_ / "sent.bas")) << path;
+    EXPECT_EQ(200, extract_status(http_raw(port_, browser + "Referer: http://" +
+                                                      here() + "/\r\n" + rest)))
+        << path;
+    EXPECT_TRUE(std::filesystem::remove(sd_dir_ / "sent.bas")) << path;
+  }
+}
+
+// A link to the web page is followed; the page inside another site's frame is
+// not, nor is a link that asks for anything else.
+TEST_F(M4HttpSiteTest, ALinkOpensThePageOnly) {
+  const std::string link = "Host: " + here() +
+                           "\r\nSec-Fetch-Site: cross-site\r\n"
+                           "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: ";
+  EXPECT_EQ(200, status_of("/", link + "document\r\n"));
+  EXPECT_EQ(403, status_of("/", link + "iframe\r\n"));
+  EXPECT_EQ(403, status_of("/config.cgi?rm=/test.bas", link + "document\r\n"));
+  EXPECT_TRUE(std::filesystem::exists(sd_dir_ / "test.bas"));
+}
+
+TEST_F(M4HttpSiteTest, RepliesAreNotSharedWithOtherOrigins) {
+  auto resp = http_get(port_, "/sd/test.bas");
+  EXPECT_EQ(200, extract_status(resp));
+  EXPECT_EQ(std::string::npos, resp.find("Access-Control-Allow-Origin"));
 }
 
 TEST_F(M4HttpTest, ConfigCgiDelete) {

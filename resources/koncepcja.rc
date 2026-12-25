@@ -6,3 +6,10 @@
 #define KONCPC_ICON 1
 
 KONCPC_ICON ICON "koncepcja.ico"
+
+// The application manifest: resource 1 of type 24 (RT_MANIFEST). Only for a
+// GNU link; Microsoft's linker writes a manifest of its own, a second one here
+// would clash with it, and CMakeLists.txt hands it the file to merge instead.
+#ifdef KONCPC_RC_MANIFEST
+1 24 "koncepcja.manifest"
+#endif

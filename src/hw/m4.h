@@ -19,7 +19,9 @@ extern "C" {
 #endif
 
 enum : std::uint16_t {
-  M4_RESPONSE_SIZE = 0x600,
+  // &E800-&F1FF. The ROM asks for 0x800 bytes at a time and C_READ2 puts 8 in
+  // front of them; the ROM's own workspace starts at &F200.
+  M4_RESPONSE_SIZE = 0xA00,
   M4_CONFIG_SIZE = 128,
   M4_FRAME_MAX = 4096
 };
@@ -41,6 +43,9 @@ typedef struct M4Pending {
 } M4Pending;
 
 size_t m4_state_size(void);
+/* Whether a saved state of `len` bytes is one m4 load() takes: this build's,
+ * or a version 1 one, whose response window was 0x600 bytes. */
+int m4_state_fits(const void* buf, size_t len);
 /* The mailbox's "command waiting" line, as a stable pointer into the Device's
  * state: non-zero while a latched frame awaits the host. The Machine polls it
  * per cycle to fire the host service with coprocessor latency (µs, like the

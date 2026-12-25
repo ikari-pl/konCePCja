@@ -11,7 +11,9 @@
 #include "hfe_write.h"        // hfe_from_disk
 #include "hw/device.h"        // Device
 #include "hw/fdc.h"           // fdc_media_* accessors
+#include "koncepcja.h"        // cpc_with_machine_held
 #include "scp_write.h"        // scp_from_disk
+#include "slotshandler.h"     // dsk_media_generation
 #include "subcycle_bridge.h"  // subcycle_bridge_fdc
 
 namespace {
@@ -188,5 +190,39 @@ bool flux_save_to_file(int unit, SaveFormat fmt, const std::string& path,
     if (err.empty()) err = "no bytes to save";
     return false;
   }
-  return flux_write_file(bytes, path, err);
+  if (!flux_write_file(bytes, path, err)) return false;
+  subcycle_bridge_disc_saved_as(static_cast<std::uint8_t>(unit & 1), path,
+                                /*adopt=*/false);
+  return true;
+}
+
+bool flux_save_as(int unit, SaveFormat fmt, const std::string& path,
+                  std::string& err) {
+  const auto drive = static_cast<std::uint8_t>(unit & 1);
+  std::vector<std::uint8_t> bytes;
+  std::uint64_t disc = 0;
+  const int held = cpc_with_machine_held([&] {
+    subcycle_bridge_apply_pending_media();
+    bytes = flux_save_bytes(unit, fmt, err);
+    disc = dsk_media_generation(drive);
+    return 0;
+  });
+  if (held != 0) {
+    err = "the machine did not stop";
+    return false;
+  }
+  if (bytes.empty()) {
+    if (err.empty()) err = "no bytes to save";
+    return false;
+  }
+  if (!flux_write_file(bytes, path, err)) return false;
+  // The file is written either way: a machine that cannot be held now only
+  // leaves the disc with the file it had.
+  cpc_with_machine_held([&] {
+    // Not when another disc was loaded during the write.
+    if (dsk_media_generation(drive) == disc)
+      subcycle_bridge_disc_saved_as(drive, path, /*adopt=*/true);
+    return 0;
+  });
+  return true;
 }

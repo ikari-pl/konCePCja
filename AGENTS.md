@@ -493,7 +493,7 @@ and `g_frame_signal`, as the Z80 thread's do. The render thread never waits
 on the socket: it reads `koncpc_connect_status()` copies and posts requests.
 Pacing and reconnect decisions are pure (`src/remote_pacing.h`). Input goes
 through one seam, `input_sink()` (`src/input_sink.h`): a local machine's sink
-is today's `applyKeypress()`/`applyKeypressDirect()`/AutoTypeQueue calls, a
+is the keyboard manager (`applyKeypress()`) and the AutoTypeQueue, a
 frontend's (`src/remote_input.{h,cpp}`) queues KCPC `KEY`/`TEXT`/
 `KEYS_RELEASE` on the session, which sends them in order from its own thread
 (beads-3sp.4; the mouse and light gun are not sent yet). Everything else
@@ -532,6 +532,15 @@ curl http://localhost:8080/sd/m4/dir.txt  # Directory listing (M4 format)
 | `POST /` | Upload file (multipart/form-data) |
 | `POST /reset` | Reset CPC (deferred to main thread) |
 | `POST /pause` | Toggle pause (deferred to main thread) |
+
+Uploads go up to 64 MB (413 above that) and replace the target only when the
+whole body arrived and was written. Requests made by another web site's page
+get 403 (`M4HttpServer::from_another_site()`: `Host`, `Origin`,
+`Sec-Fetch-Site`, and `Referer` when a browser's `User-Agent`, `Mozilla/...`,
+comes with neither of the last two, as on a LAN address); `cpcxfer`, the
+Android app and curl send none of the browser headers and pass, and so does
+PowerShell, whose `User-Agent` also starts with `Mozilla/`. A new route needs
+no check of its own: `admit_request()` runs before routing.
 
 ### IPC Commands
 
@@ -630,8 +639,11 @@ Breakpoints, Symbols, Disc Tools, …), listed in the Window menu.
   `dbg_step_*` helpers in `src/imgui_ui.cpp`), and `debug_step_controls()`
   (`src/imgui_ui_testable.h`) decides for both when stepping is allowed
   (paused, no step walk running).
-  While a DevTools window has keyboard focus: F7 Step In, Shift+F7 Step Over,
-  Shift+F11 Step Out, F5 run/pause.
+  While a DevTools window or the toolbar has keyboard focus: F7 Step In,
+  Shift+F7 Step Over, Shift+F11 Step Out, F5 run/pause. Those presses do not
+  reach the emulator's own bindings (F5 Reset, F7 joystick emulation): both
+  event loops ask `ui_host().debugger_takes_key()`, and `debugger_key_for()`
+  (`src/imgui_ui_testable.h`) is the one table of the keys.
 - **Disc Tools**: the Files listing rebuilds on its own when the drive gets a
   different medium (load, swap, eject), keyed on `dsk_media_generation()`.
 
@@ -694,7 +706,7 @@ in `src/quit_policy.h`). Non-interactive exits (IPC `quit`, SIGTERM/SIGINT,
 `-E/--exit-after`, `-B/--exit-on-break`, `-a KONCPC_EXIT`, or when
 `KONCPC_NO_DIALOGS=1` is set) never prompt and flush dirty disc/IDE images back
 to disk automatically (archive-backed discs save to `<entry>.dsk` beside the
-archive). Signals exit with `128+signo` without saving settings; a second
+archive; what goes where otherwise is in `src/disc_save.h`). Signals exit with `128+signo` without saving settings; a second
 signal kills the process immediately.
 Those same launches, `-H/--headless`, `--connect`, and
 `KONCPC_NO_UPDATE_CHECK=1` in the environment also turn the release check
@@ -757,6 +769,8 @@ host_chords=1     # 1=Cmd/Ctrl+K/O/S drive host UI; 0=pass Ctrl+K/O/S to CPC on 
 - **`CpcPauseLease` lifecycle**: end every lease with `restore_run_state()` (put back prior state), `release_stopped()` (step), or `release_running()` (reset / frame step) — never manual `if (!was_paused) cpc_resume()`. Read-only leases use `read_alone()`. If a lease holder waits on another thread that also acquires a lease, call `lend()` around the wait to avoid deadlock.
 - **DevTools mutations**: change machine or memory state from the UI thread through `change_machine_alone()` (`src/devtools_ui.cpp`), never a bare `z80_write_mem()` beside a running frame.
 - **Media insertion**: insert cartridges via `cpc_cartridge_insert()` (or `cpc_cartridge_swap()` when already holding the lease) and discs via `disc_insert()` — never bare `file_load()`, which frees live pointers or clobbers slot state on error. Archive-backed discs must pass `archive_entry` so writes save to `<entry>.dsk` beside the archive.
+- **Snapshots and session recordings**: from the UI, hotkeys or drag and drop, use `snapshot_load_alone()`, `snapshot_save_alone()` and `snapshot_insert()` (`src/slotshandler.h`), and `session_start_recording()`, `session_start_playback()` and `session_stop()` (`src/session_recording.h`). They hold the machine through `cpc_with_machine_held()`. Bare `snapshot_load()`/`snapshot_save()` are for code that already holds it (text IPC, KCPC).
+- **RAM bounds**: index or clear `pbRAM` by `cpc_host_ram_bytes()`, never by `CPC.ram_size`, which is the setting the next rebuild will use.
 - **User-writable output paths**: save user exports (traces, dumps, screenshots) to `CPC.sdump_dir` with fallback to `SDL_GetPrefPath("konCePCja", "konCePCja")`, never `SDL_GetBasePath()` (read-only in installed builds).
 - ImGui state is in global `imgui_state` struct.
 

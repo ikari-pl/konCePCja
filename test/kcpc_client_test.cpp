@@ -537,8 +537,11 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
               tape)
           .ok());
   EXPECT_EQ(tape.block, 2U);
-  ASSERT_TRUE(client->media_eject(kcpc::MediaSlot::kTape, generation).ok());
-  EXPECT_EQ(generation, 42U);
+  kcpc::MediaEjected ejected;
+  ASSERT_TRUE(client->media_eject(kcpc::MediaSlot::kTape, ejected).ok());
+  EXPECT_EQ(ejected.generation, 42U);
+  EXPECT_EQ(ejected.saved_as, "game.cdt.saved");
+  EXPECT_EQ(ejected.flags, kcpc::kMediaEjectUnsaved);
   ASSERT_TRUE(client->snapshot_save("state.sna", stamp).ok());
   EXPECT_EQ(stamp.frame, 500U);
   kcpc::Result const missing =

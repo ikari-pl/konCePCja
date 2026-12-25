@@ -327,8 +327,16 @@ if(WIN32)
     # directory, so the include path has to name that directory.
     target_sources(koncepcja PRIVATE resources/koncepcja.rc)
     set_source_files_properties(resources/koncepcja.rc PROPERTIES
-        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/resources/koncepcja.ico"
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/resources/koncepcja.ico;${CMAKE_SOURCE_DIR}/resources/koncepcja.manifest"
     )
+    # The manifest that makes the process code page UTF-8.  Microsoft's linker
+    # merges it into the one it writes; a GNU link takes it from the .rc.
+    if(MSVC)
+        target_sources(koncepcja PRIVATE resources/koncepcja.manifest)
+    else()
+        set_property(SOURCE resources/koncepcja.rc
+            APPEND PROPERTY COMPILE_DEFINITIONS KONCPC_RC_MANIFEST)
+    endif()
 
     # Stage the runtime assets beside the executable so it runs from its own
     # directory -- double-clicked from Explorer, copied elsewhere, or launched
@@ -406,8 +414,12 @@ else()
     target_compile_definitions(test_runner PRIVATE KONCPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
     if(MSVC)
+        # The program's manifest, so the tests read paths as it does (UTF-8).
+        target_sources(test_runner PRIVATE resources/koncepcja.manifest)
         # Relax warnings for test code
         target_compile_options(test_runner PRIVATE /W3 /wd4201 /wd4244 /wd4267 /wd4100)
+    elseif(WIN32)
+        target_sources(test_runner PRIVATE resources/koncepcja.rc)
     endif()
 
     # Register tests with CTest

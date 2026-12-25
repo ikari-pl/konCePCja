@@ -94,24 +94,52 @@ std::string CommandPalette::execute_ipc(const std::string& command) const {
   return "ERR no IPC handler\n";
 }
 
+int CommandPalette::on_search_arrow(ImGuiInputTextCallbackData* data) {
+  auto* self = static_cast<CommandPalette*>(data->UserData);
+  self->selection_step_ = data->EventKey == ImGuiKey_UpArrow ? -1 : 1;
+  return 0;
+}
+
+int CommandPalette::on_ipc_arrow(ImGuiInputTextCallbackData* data) {
+  auto* self = static_cast<CommandPalette*>(data->UserData);
+  if (self->ipc_history_.empty()) return 0;
+  int const last = static_cast<int>(self->ipc_history_.size()) - 1;
+  int& pos = self->ipc_history_pos_;
+  if (data->EventKey == ImGuiKey_UpArrow) {
+    pos = pos < 0 ? last : std::max(pos - 1, 0);
+  } else {
+    pos = (pos >= 0 && pos < last) ? pos + 1 : -1;
+  }
+  data->DeleteChars(0, data->BufTextLen);
+  if (pos >= 0) {
+    data->InsertChars(0, self->ipc_history_[static_cast<size_t>(pos)].c_str());
+  }
+  return 0;
+}
+
 void CommandPalette::render() {
   if (!open_) return;
 
-  ImGuiIO const& io = ImGui::GetIO();
-  ImVec2 const display_size = io.DisplaySize;
+  // The main window, not the desktop: with viewports on, ImGui positions are
+  // desktop coordinates.
+  ImGuiViewport* const viewport = ImGui::GetMainViewport();
+  ImVec2 const origin = viewport->Pos;
+  ImVec2 const display_size = viewport->Size;
 
   float const palette_w = std::min(600.0f, display_size.x * 0.8f);
   float const palette_h = std::min(400.0f, display_size.y * 0.7f);
-  ImVec2 const pos((display_size.x - palette_w) * 0.5f, display_size.y * 0.15f);
+  ImVec2 const pos(origin.x + ((display_size.x - palette_w) * 0.5f),
+                   origin.y + (display_size.y * 0.15f));
   ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImVec2(palette_w, palette_h), ImGuiCond_Always);
+  ImGui::SetNextWindowViewport(viewport->ID);
 
   ImGuiWindowFlags const flags =
       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar;
 
-  ImGui::GetBackgroundDrawList()->AddRectFilled(
-      ImVec2(0, 0), display_size,
+  ImGui::GetBackgroundDrawList(viewport)->AddRectFilled(
+      origin, ImVec2(origin.x + display_size.x, origin.y + display_size.y),
       ImGui::ColorConvertFloat4ToU32(ImVec4(0.0f, 0.0f, 0.0f, 0.5f)));
 
   if (!ImGui::Begin("##CommandPalette", &open_, flags)) {
@@ -142,18 +170,30 @@ void CommandPalette::render() {
       ImGui::SetKeyboardFocusHere();
       focus_input_ = false;
     }
+    selection_step_ = 0;
     bool const enter_pressed =
         ImGui::InputText("##CmdSearch", input_buf_, sizeof(input_buf_),
-                         ImGuiInputTextFlags_EnterReturnsTrue);
+                         ImGuiInputTextFlags_EnterReturnsTrue |
+                             ImGuiInputTextFlags_CallbackHistory,
+                         &CommandPalette::on_search_arrow, this);
+    if (ImGui::IsItemEdited()) {
+      selected_index_ = 0;
+      scroll_to_selected_ = true;
+    }
+    // Enter lets go of the box, and so does a click elsewhere in the palette
+    // (the scrollbar): put the keyboard back, or typing goes nowhere.
+    if (enter_pressed ||
+        (!ImGui::IsItemActive() && ImGui::IsMouseReleased(0) &&
+         ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))) {
+      focus_input_ = true;
+    }
 
     auto filtered = filter_commands(input_buf_);
 
-    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
-      selected_index_ =
-          std::min(selected_index_ + 1, static_cast<int>(filtered.size()) - 1);
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
-      selected_index_ = std::max(selected_index_ - 1, 0);
+    if (selection_step_ != 0) {
+      int const last = std::max(static_cast<int>(filtered.size()) - 1, 0);
+      selected_index_ = std::clamp(selected_index_ + selection_step_, 0, last);
+      scroll_to_selected_ = true;
     }
 
     if (enter_pressed && !filtered.empty() && selected_index_ >= 0 &&
@@ -179,6 +219,10 @@ void CommandPalette::render() {
         ImGui::EndChild();
         ImGui::End();
         return;
+      }
+      if (is_selected && scroll_to_selected_) {
+        ImGui::SetScrollHereY();
+        scroll_to_selected_ = false;
       }
       ImGui::SameLine();
       ImGui::Text("%s", cmd->name.c_str());
@@ -206,30 +250,11 @@ void CommandPalette::render() {
       focus_input_ = false;
     }
 
-    ImGuiInputTextFlags const ipc_flags = ImGuiInputTextFlags_EnterReturnsTrue;
-    bool const ipc_enter = ImGui::InputText("##IpcInput", ipc_input_buf_,
-                                            sizeof(ipc_input_buf_), ipc_flags);
-
-    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) && !ipc_history_.empty()) {
-      if (ipc_history_pos_ < 0) {
-        ipc_history_pos_ = static_cast<int>(ipc_history_.size()) - 1;
-      } else if (ipc_history_pos_ > 0) {
-        ipc_history_pos_--;
-      }
-      snprintf(ipc_input_buf_, sizeof(ipc_input_buf_), "%s",
-               ipc_history_[static_cast<size_t>(ipc_history_pos_)].c_str());
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) && !ipc_history_.empty()) {
-      if (ipc_history_pos_ >= 0 &&
-          ipc_history_pos_ < static_cast<int>(ipc_history_.size()) - 1) {
-        ipc_history_pos_++;
-        snprintf(ipc_input_buf_, sizeof(ipc_input_buf_), "%s",
-                 ipc_history_[static_cast<size_t>(ipc_history_pos_)].c_str());
-      } else {
-        ipc_history_pos_ = -1;
-        std::memset(ipc_input_buf_, 0, sizeof(ipc_input_buf_));
-      }
-    }
+    ImGuiInputTextFlags const ipc_flags = ImGuiInputTextFlags_EnterReturnsTrue |
+                                          ImGuiInputTextFlags_CallbackHistory;
+    bool const ipc_enter =
+        ImGui::InputText("##IpcInput", ipc_input_buf_, sizeof(ipc_input_buf_),
+                         ipc_flags, &CommandPalette::on_ipc_arrow, this);
 
     if (ipc_enter && ipc_input_buf_[0] != '\0') {
       std::string const cmd(ipc_input_buf_);

@@ -73,9 +73,17 @@ bool flux_write_file(const std::vector<uint8_t>& bytes, const std::string& path,
 std::vector<uint8_t> flux_save_bytes(int unit, SaveFormat fmt,
                                      std::string& err);
 
-// Save drive `unit` to `path` as `fmt`. Returns true on success.
+// Write a copy of drive `unit`'s disc to `path` as `fmt`: the disc keeps the
+// file it has, or has none. The caller holds the machine still. Returns true on
+// success.
 bool flux_save_to_file(int unit, SaveFormat fmt, const std::string& path,
                        std::string& err);
+
+// The user's Save As: also makes `path` the file of a disc that had none. It
+// holds the machine itself, and only to read the disc and to name its file, so
+// a slow folder does not stop the emulation. The caller holds no lease.
+bool flux_save_as(int unit, SaveFormat fmt, const std::string& path,
+                  std::string& err);
 
 // The save capabilities of drive `unit`'s live medium (for menu/filter gating).
 FluxSaveCaps flux_save_caps(int unit);

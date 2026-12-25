@@ -42,9 +42,13 @@
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
+#include "m4board.h"
 #include "net_socket.h"
 #include "serial_interface.h"
+#include "session_recording.h"
 #include "silicon_disc.h"
+#include "slotshandler.h"
+#include "startup_manifest.h"
 #include "stuck_z80_thread.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
@@ -758,6 +762,36 @@ TEST_F(IpcServerTest, AnOverlongLineIsRefusedOnceAndItsTailIsNotRun) {
   std::string const next = client.read_lines(1, 5000);
   EXPECT_EQ(0u, next.rfind("OK koncepcja-", 0))
       << "the tail of the refused line was run: " << next;
+}
+
+// A web page can make the browser send a request here, with a body the page
+// chose. Nothing of it may run: not from the path, a header or the body.
+TEST_F(IpcServerTest, AnHttpRequestIsRefusedAndNothingInItRuns) {
+  for (std::string const opening :
+       {"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: a;ping\r\n",
+        "POST /;ping; HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+        "Origin: https://a.example\r\n", "\n\nHost: 127.0.0.1\r\n"}) {
+    IpcTestClient client(server.port());
+    ASSERT_TRUE(client.connected());
+    ASSERT_TRUE(client.send(opening + "\r\nping\nping"));
+    client.finish_sending();
+    bool closed = false;
+    std::string const reply = client.read_lines(50, 5000, &closed);
+    EXPECT_TRUE(closed) << opening;
+    EXPECT_EQ(std::string::npos, reply.find("OK pong")) << reply;
+  }
+}
+
+TEST_F(IpcServerTest, AnHttpRequestLinePastTheLineCapIsRefusedToo) {
+  IpcTestClient client(server.port());
+  ASSERT_TRUE(client.connected());
+  // The server hangs up part of the way through, so the send may fail.
+  (void)client.send("GET /" + std::string((4 * 1024 * 1024) + 16, 'x'));
+  (void)client.send(" HTTP/1.1\r\nping\n");
+  bool closed = false;
+  std::string const reply = client.read_lines(50, 10000, &closed);
+  EXPECT_TRUE(closed);
+  EXPECT_EQ(std::string::npos, reply.find("OK pong")) << reply;
 }
 
 // Not the fixture: these start and stop servers of their own, while the
@@ -1591,8 +1625,9 @@ TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
       "rom info 7",
       "rom unload 7",
   };
-  unsigned int const saved_ram_size = CPC.ram_size;
-  CPC.ram_size = 128;  // so `load x.bin` gets as far as the lease
+  size_t const saved_host_ram = g_host_ram_bytes.load();
+  // So `load x.bin` gets as far as the lease.
+  g_host_ram_bytes.store(128 * size_t{1024});
   z80_write_mem(0x6000, 0x00);
   for (const char* cmd : commands) {
     SCOPED_TRACE(cmd);
@@ -1606,9 +1641,78 @@ TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
   }
   EXPECT_FALSE(std::filesystem::exists(sna)) << "snapshot written anyway";
   EXPECT_EQ(0x00, z80_read_mem(0x6000)) << ".bin copied under a stuck frame";
-  CPC.ram_size = saved_ram_size;
+  g_host_ram_bytes.store(saved_host_ram);
   std::filesystem::remove(bin);
   std::filesystem::remove("test/.ipc_stuck_z80.dsk");
+}
+
+// A session starts from a snapshot of the machine, and the frame runner feeds
+// it after every frame: each of the three commands needs the machine held.
+TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
+  std::filesystem::path const dir =
+      std::filesystem::temp_directory_path() /
+      ("koncepcja-ipc-session-" + std::to_string(startup_manifest_self_pid()));
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  std::string const ksr = (dir / "run.ksr").string();
+  std::string const sna = ksr + ".sna";
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  ASSERT_EQ(SessionState::IDLE, g_session.state());
+  auto const refused_while_stuck = [](const std::string& cmd) {
+    SCOPED_TRACE(cmd);
+    StuckZ80Thread const stuck(50);
+    std::string const resp = send_command(cmd);
+    EXPECT_EQ(0u, resp.rfind("ERR 409 z80-not-idle", 0)) << resp;
+    EXPECT_FALSE(CPC.paused) << "the machine was left paused";
+  };
+  cpc_resume();
+
+  refused_while_stuck("session record " + ksr);
+  EXPECT_FALSE(std::filesystem::exists(sna)) << "saved beside a running frame";
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+
+  EXPECT_EQ("OK recording to " + ksr + "\n",
+            send_command("session record " + ksr));
+  EXPECT_TRUE(std::filesystem::exists(sna));
+  EXPECT_EQ("ERR 400 session-already-active\n",
+            send_command("session record " + ksr));
+  g_session.record_frame_sync();
+  refused_while_stuck("session stop");
+  EXPECT_EQ(SessionState::RECORDING, g_session.state());
+  EXPECT_EQ("OK stopped recording (frames=1 events=1)\n",
+            send_command("session stop"));
+  EXPECT_EQ("ERR 400 no-active-session\n", send_command("session stop"));
+
+  std::filesystem::remove(sna);
+  refused_while_stuck("session play " + ksr);
+  EXPECT_FALSE(std::filesystem::exists(sna)) << "the replay was started";
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+  EXPECT_EQ("OK playing from " + ksr + " frames=1\n",
+            send_command("session play " + ksr));
+  EXPECT_EQ("OK stopped playback\n", send_command("session stop"));
+
+  std::string const missing = (dir / "none" / "run.ksr").string();
+  EXPECT_EQ("ERR 500 snapshot-save-failed\n",
+            send_command("session record " + missing));
+  EXPECT_EQ("ERR 500 playback-start-failed\n",
+            send_command("session play " + missing));
+  EXPECT_FALSE(CPC.paused);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+// A staged RAM size waits for a rebuild; until then replies show the RAM the
+// machine has.
+TEST_F(IpcServerTest, AStagedRamSizeIsNotReportedAsTheMachines) {
+  unsigned int const saved_ram_size = CPC.ram_size;
+  size_t const saved_host_ram = g_host_ram_bytes.load();
+  g_host_ram_bytes.store(128 * size_t{1024});
+  EXPECT_EQ("OK (apply required)\n", send_command("config set ram_size 4160"));
+  std::string const resp = send_command("mem write 0x4000 00");
+  EXPECT_NE(std::string::npos, resp.find("/128K|")) << resp;
+  g_host_ram_bytes.store(saved_host_ram);
+  CPC.ram_size = saved_ram_size;
 }
 
 // The configuration keys that change the machine (the CRTC type, the Silicon
@@ -1634,7 +1738,7 @@ TEST_F(IpcServerTest, ConfigSetOfAMachineKeyFailsClosedOnAStuckZ80Thread) {
   {
     cpc_resume();
     StuckZ80Thread const stuck(50);
-    EXPECT_EQ("OK (reset required)\n", send_command("config set m4board 0"));
+    EXPECT_EQ("OK (apply required)\n", send_command("config set m4board 0"));
   }
   CRTC.crtc_type = saved_crtc;
   g_silicon_disc.enabled = saved_sdisc;
@@ -2067,6 +2171,41 @@ TEST_F(IpcServerTest, DiskPutOfADirectoryIsAnError) {
             0u);
   EXPECT_EQ(send_command("disk info A DIR.BIN").rfind("ERR", 0), 0u)
       << "nothing may have been written";
+}
+
+TEST_F(IpcServerTest, DiskEjectSaysThatNoFileTookTheDisc) {
+  namespace fs = std::filesystem;
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  const fs::path dir =
+      fs::temp_directory_path() /
+      ("koncpc_ipc_eject_" + std::to_string(startup_manifest_self_pid()));
+  fs::create_directories(dir / "discs");
+  const fs::path disc = dir / "discs" / "a.dsk";
+  const fs::path blocker = dir / "blocker";  // a file where a folder would be
+  std::ofstream(blocker) << "x";
+  const t_slot saved_slot = CPC.driveA;
+  const std::string saved_dump = CPC.sdump_dir;
+  CPC.driveA = t_slot{};
+  CPC.driveA.drive = DRIVE::DSK_A;
+  CPC.sdump_dir = (blocker / "rescue").string();
+  subcycle_bridge_set_picogx_pref_dir_for_test((blocker / "pref").string());
+
+  EXPECT_OK(send_command("disk new " + disc.string() + " data sector"));
+  EXPECT_EQ(0, disc_insert(CPC.driveA, disc.string()));
+  subcycle_bridge_apply_pending_media();
+  EXPECT_OK(send_command("disk put A " + blocker.string() + " X.BIN"));
+  fs::rename(dir / "discs", dir / "gone");
+  EXPECT_EQ("OK unsaved=1\n", send_command("disk eject A"));
+
+  // Its own file takes the disc now, so nothing is left for the next test.
+  fs::rename(dir / "gone", dir / "discs");
+  subcycle_bridge_write_back_discs();
+  subcycle_bridge_set_picogx_pref_dir_for_test({});
+  CPC.sdump_dir = saved_dump;
+  CPC.driveA = saved_slot;
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 TEST_F(IpcServerTest, DiskStatusSaveEjectAndCaps) {
@@ -3050,9 +3189,10 @@ TEST_F(IpcFlashingFrameTest, EveryCopyOfARunningMachineIsOneWholeFrame) {
   });
   std::vector<std::string> replies;
   for (int i = 0; i < 40; ++i) replies.push_back(send_command("hash frame"));
-  unsigned const turned = turns.load();
   stop.store(true);
   runner.join();
+  // Read after the join: a frame answers its copy before it counts as turned.
+  unsigned const turned = turns.load();
   ASSERT_GE(turned, 40u) << "the runner did not run beside the copies";
 
   std::set<std::string> seen;
@@ -3227,9 +3367,10 @@ TEST_F(IpcFlashingFrameTest, ScreenshotOfARunningMachineIsOneWholeFrame) {
     std::string const reply = send_command("screenshot " + png.string());
     shots.push_back(reply == "OK\n" ? frame_crc(screenshot_frame(png)) : reply);
   }
-  unsigned const turned = turns.load();
   stop.store(true);
   runner.join();
+  // Read after the join: a frame answers its copy before it counts as turned.
+  unsigned const turned = turns.load();
   ASSERT_GE(turned, 12u) << "the runner did not run beside the screenshots";
   // Which of the frames each one caught is up to timing: a steady two
   // frames per PNG catches the same one every time, so only wholeness is
@@ -3250,4 +3391,26 @@ TEST_F(IpcServerTest, DisasmTextIsUnchanged) {
             "9003:     3e42 ld a,$42\n"
             "9005: ddcb7f06 rlc (ix+$7f)\n"
             "9009:     1805 jr $05  ; $9010\n");
+}
+
+// On Windows std::filesystem throws on a path that is not UTF-8; left alone,
+// that would end the server thread and the emulator with it. Elsewhere the
+// directory that is not there gives the error.
+TEST_F(IpcServerTest, APathThatIsNotUtf8IsAnErrorReply) {
+  std::string const path = "koncpc-no-such-dir/\xA3";
+  std::string const saved_root = g_m4board.sd_root_path;
+  std::string const saved_dir = g_m4board.current_dir;
+  g_m4board.sd_root_path = path;
+  g_m4board.current_dir = "/";
+  bool const was_paused = CPC.paused;
+  for (std::string const& command :
+       {"disasm export 0x4000 0x4010 " + path, "sdisc load " + path,
+        "plotter export " + path + ".svg", "disk put A " + path + ".bin",
+        "load " + path + ".dsk", "m4 cd " + path, std::string("m4 ls")}) {
+    EXPECT_EQ("ERR ", send_command(command).substr(0, 4)) << command;
+    EXPECT_OK(send_command("ping"));
+    EXPECT_EQ(was_paused, CPC.paused) << command;
+  }
+  g_m4board.sd_root_path = saved_root;
+  g_m4board.current_dir = saved_dir;
 }

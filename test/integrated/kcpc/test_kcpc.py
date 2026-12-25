@@ -4349,6 +4349,16 @@ def test_unsaved_writes_go_back_to_their_own_disc() -> None:
         info = c.media_info(kc.SLOT_DRIVE_A)
         assert not info.present and info.flags == 0, info
 
+        # A file that was replaced since the load is left alone, and the reply
+        # names the one that has the disc.
+        c.media_insert(kc.SLOT_DRIVE_A, str(second))
+        assert core.ipc(f'disk put A {payload} THIRD.BIN').startswith('OK')
+        second.write_bytes(b'not that disc any more')
+        _, unsaved, saved_as = c.media_eject_report(kc.SLOT_DRIVE_A)
+        assert not unsaved and Path(saved_as) == tmp / 'second-2.dsk', saved_as
+        assert second.read_bytes() == b'not that disc any more'
+        assert c.media_eject_report(kc.SLOT_DRIVE_A)[1:] == (False, '')
+
         # And it is the first disc that has the first file.
         c.media_insert(kc.SLOT_DRIVE_B, str(first))
         assert 'HELLO.BIN' in core.ipc('disk ls B')

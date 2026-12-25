@@ -261,9 +261,16 @@ function uploadFiles(files) {
     var fd = new FormData();
     fd.append('file', files[i], currDir + files[i].name);
     var xhr = new XMLHttpRequest();
-    xhr.open('POST', '/', false);
-    xhr.send(fd);
-    status.innerHTML += '<p>' + esc(files[i].name) + ' (' + fmtSize(files[i].size) + ') uploaded</p>';
+    var failure = '';
+    try {
+      xhr.open('POST', '/', false);
+      xhr.send(fd);
+      if (xhr.status !== 200) failure = xhr.responseText || ('error ' + xhr.status);
+    } catch (e) {
+      failure = 'connection lost';
+    }
+    status.innerHTML += '<p>' + esc(files[i].name) + ' (' + fmtSize(files[i].size) + ') ' +
+      (failure ? 'NOT uploaded: ' + esc(failure) : 'uploaded') + '</p>';
   }
   refresh();
 }

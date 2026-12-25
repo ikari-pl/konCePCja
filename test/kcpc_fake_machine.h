@@ -587,12 +587,14 @@ struct FakeMedia {
       return Status::kOk;
     };
     c.media_eject = [this, &server](const kcpc::Cause& cause, std::uint8_t slot,
-                                    std::uint64_t& generation,
+                                    kcpc::MediaEjected& ejected,
                                     std::string& /*message*/) {
       std::scoped_lock const lock(mutex);
       calls += 1;
+      ejected.saved_as = path[slot] + ".saved";
+      ejected.flags = kcpc::kMediaEjectUnsaved;
       path[slot].clear();
-      generation = changed(server, slot, cause);
+      ejected.generation = changed(server, slot, cause);
       return Status::kOk;
     };
     c.media_info = [this](kcpc::MediaInfo& info) {

@@ -286,7 +286,9 @@ jobs:
           $manifest = Get-Content .release-please-manifest.json -Raw | ConvertFrom-Json
           $version = $manifest.'.'
           if (-not $version) { Write-Error "no version in the manifest"; exit 1 }
-          $dest = Join-Path $env:RUNNER_TEMP "koncepcja-unpacked"
+          # Zolw with its Polish letters, which this runner's code page lacks:
+          # the program must start from a folder with any name.
+          $dest = Join-Path $env:RUNNER_TEMP ("koncepcja-" + [char]0x17B + [char]0xF3 + [char]0x142 + "w")
           Expand-Archive -Path "pkg/koncepcja-windows-${{ matrix.arch }}.zip" -DestinationPath $dest
           Get-ChildItem $dest | Select-Object Name, Length
           $dlls = Get-ChildItem $dest -Recurse -Filter *.dll
