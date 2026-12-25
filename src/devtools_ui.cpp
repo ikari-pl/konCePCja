@@ -2611,9 +2611,8 @@ void DevToolsUI::render_asic() {
         ImGui::TableSetColumnIndex(3);
         ImGui::Text("%dx%d", asic.sprites_mag_x[i], asic.sprites_mag_y[i]);
         ImGui::TableSetColumnIndex(4);
-        // The ASIC draws no sprite with a magnification of 0 either way.
         bool const visible =
-            asic.sprites_mag_x[i] != 0 && asic.sprites_mag_y[i] != 0;
+            asic_sprite_drawn(asic.sprites_mag_x[i], asic.sprites_mag_y[i]);
         ImGui::Text("%s", visible ? "Yes" : "No");
       }
       ImGui::EndTable();

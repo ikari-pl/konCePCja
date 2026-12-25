@@ -413,6 +413,12 @@ inline bool disc_tools_listing_stale(const DiscToolsMediaKey& listed,
   return listed != live;
 }
 
+// Whether the ASIC draws a hardware sprite: one with a magnification of 0
+// either way is off, wherever it is.
+inline bool asic_sprite_drawn(int mag_x, int mag_y) {
+  return mag_x != 0 && mag_y != 0;
+}
+
 // The message for a failed koncpc_rebuild_machine(). A refusal because the
 // Z80 thread would not stop is not a ROM problem and must not send the user
 // hunting through ROM paths.
