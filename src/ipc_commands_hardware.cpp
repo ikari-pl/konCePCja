@@ -105,7 +105,7 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
       return "ERR 400 usage: disk format <A|B> <format_name>\n";
     // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
     // mutated (out-param/compound-assign/loop/reference)
-    char drive = parts[2][0];
+    char const drive = parts[2][0];
     CpcPauseLease lease;  // idle before replacing the live medium
     if (!lease.idle()) return z80_not_idle(lease);
     std::string const err = disk_format_drive(drive, parts[3]);
@@ -415,7 +415,7 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
             // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
             // variable is mutated
             // (out-param/compound-assign/loop/reference)
-            std::string err =
+            std::string const err =
                 disk_sector_write(drv, trk, side, sector_id, data);
             if (!err.empty()) return "ERR " + err + "\n";
             return "OK\n";
@@ -620,7 +620,7 @@ std::string cmd_serial(const Words& parts, const std::string& line) {
     // precedent): what the CPC sees at $FADD, not a host-side model.
     Rs232Regs card{};
     card.rr0 = 0x04;  // no board yet: nothing in flight, nothing received
-    if (subcycle::Machine* mach = subcycle_bridge_machine())
+    if (subcycle::Machine const* mach = subcycle_bridge_machine())
       rs232_peek(mach->rs232_card(), &card);
     ss << "OK enabled=" << (cfg.enabled ? 1 : 0)
        << " backend=" << static_cast<int>(cfg.backend_type)

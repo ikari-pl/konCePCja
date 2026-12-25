@@ -338,7 +338,7 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
 std::string cmd_config(const Words& parts, const std::string& line) {
   if (parts.size() < 2) return unknown_command(parts[0]);
   if (parts[1] == "apply") {
-    std::string const rebuild_err = ipc_request_rebuild_and_wait();
+    std::string rebuild_err = ipc_request_rebuild_and_wait();
     if (!rebuild_err.empty()) return rebuild_err;
     return "OK\n";
   }

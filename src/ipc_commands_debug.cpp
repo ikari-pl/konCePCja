@@ -581,7 +581,7 @@ std::optional<std::string> register_group(const Words& parts) {
     std::string reg = parts[2];
     for (auto& c : reg)
       c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    unsigned int value = parse_number(parts[3]);
+    unsigned int const value = parse_number(parts[3]);
 
     byte* target8 = nullptr;
     word* target16 = nullptr;
@@ -1125,7 +1125,7 @@ std::string cmd_disasm(const Words& parts, const std::string& /*line*/) {
   if (parts[1] == "follow" && parts.size() >= 3) {
     // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
     // mutated (out-param/compound-assign/loop/reference)
-    unsigned int addr = parse_number(parts[2]);
+    unsigned int const addr = parse_number(parts[2]);
     std::vector<word> const eps = {static_cast<word>(addr)};
     DisassembledCode const code = disassemble(eps);
     std::ostringstream resp;
@@ -2160,7 +2160,7 @@ std::string cmd_stack(const Words& parts, const std::string& /*line*/) {
       for (int back = 3; back >= 1; back--) {
         // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable
         // is mutated (out-param/compound-assign/loop/reference)
-        word check_addr = static_cast<word>(val - back);
+        word const check_addr = static_cast<word>(val - back);
         auto dline = disassemble_one(check_addr, dummy, dummy_eps);
         if (dline.Size() == back && (dline.instruction_.rfind("call", 0) == 0 ||
                                      dline.instruction_.rfind("rst", 0) == 0)) {

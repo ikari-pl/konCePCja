@@ -2,6 +2,7 @@
 // screenshots and recordings.
 // Each handler sits above the registration that names it, at the end of the
 // file.
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -203,10 +204,7 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
     // no arg reports. Persists via [sound] tape_data_volume.
     if (parts.size() >= 3) {
       try {
-        int vol = std::stoi(parts[2]);
-        // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-        // nested conditional kept intentionally; no clang-tidy auto-fix
-        vol = vol < 0 ? 0 : (vol > 100 ? 100 : vol);
+        int const vol = std::clamp(std::stoi(parts[2]), 0, 100);
         tape_line_out_set_volume(vol / 100.0f);
       } catch (const std::invalid_argument&) {
         return "ERR 400 bad-args\n";
@@ -265,8 +263,7 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
     if (parts[2] == "on") {
       int ch = 0;
       if (parts.size() >= 4)
-        // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
-        // nested conditional kept intentionally; no clang-tidy auto-fix
+        // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
         ch = parts[3] == "right" ? 1 : parts[3] == "mix" ? 2 : 0;
       CpcPauseLease lease;
       if (!lease.idle()) return z80_not_idle(lease);
