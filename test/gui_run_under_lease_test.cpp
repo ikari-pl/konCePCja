@@ -130,11 +130,14 @@ TEST_F(GuiRunUnderLeaseTest, AKeyPressedUnderAnothersLeaseIsNotLost) {
   std::atomic<byte> matrix[16];
   for (auto& row : matrix) row = 0xFF;
   constexpr CPCScancode kKeyA = 0x85;  // row 8, bit 5
+  KeyboardSupportMode const saved = CPC.keyboard_support_mode;
+  CPC.keyboard_support_mode = KeyboardSupportMode::Direct;
   CpcPauseLease other;
   applyKeypress(kKeyA, matrix, true);
   EXPECT_NE(0xFF, matrix[8].load()) << "the press was dropped";
   applyKeypress(kKeyA, matrix, false);
   EXPECT_EQ(0xFF, matrix[8].load());
+  CPC.keyboard_support_mode = saved;
   other.restore_run_state();
 }
 
