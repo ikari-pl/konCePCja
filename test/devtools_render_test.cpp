@@ -1531,6 +1531,24 @@ TEST_F(DevToolsRenderTest, GraphicsFinderShowsAndPaintsTheRam) {
   EXPECT_TRUE(from_ram) << static_cast<int>(painted);
 }
 
+namespace {
+
+// Moves the mouse to the X of the first file Disc Tools lists.
+bool hover_delete(HeadlessImGui& gui, DevToolsUI& dt) {
+  return hover_id(gui, dt, "Disc Tools", [](ImGuiWindow* win) {
+    int const row = 0;
+    auto& tables = ImGui::GetCurrentContext()->Tables;
+    ImGuiID table = 0;
+    for (int n = 0; n < tables.GetMapSize() && table == 0; n++) {
+      ImGuiTable const* const t = tables.TryGetMapData(n);
+      if (t != nullptr && t->OuterWindow == win) table = t->ID;
+    }
+    return ImHashStr("X", 0, ImHashData(&row, sizeof(row), table));
+  });
+}
+
+}  // namespace
+
 // Format and the listing's X did it at once: a click beside Save and the file
 // was gone.
 TEST_F(DevToolsRenderTest, DiscToolsAsksBeforeADiscLosesAnything) {
@@ -1546,28 +1564,13 @@ TEST_F(DevToolsRenderTest, DiscToolsAsksBeforeADiscLosesAnything) {
   auto const answer = [this](const char* button) {
     return hover_item(gui_, dt_, "Change the disc?", button);
   };
-  auto const press_delete = [this] {
-    return hover_id(gui_, dt_, "Disc Tools", [](ImGuiWindow* win) {
-      int const row = 0;
-      return ImHashStr(
-          "X", 0, ImHashData(&row, sizeof(row), [win] {
-            for (int n = 0; n < ImGui::GetCurrentContext()->Tables.GetMapSize();
-                 n++) {
-              ImGuiTable const* const t =
-                  ImGui::GetCurrentContext()->Tables.TryGetMapData(n);
-              if (t != nullptr && t->OuterWindow == win) return t->ID;
-            }
-            return ImGuiID{0};
-          }()));
-    });
-  };
-  ASSERT_TRUE(press_delete());
+  ASSERT_TRUE(hover_delete(gui_, dt_));
   click(gui_, dt_);
   EXPECT_EQ(2u, files());
   ASSERT_TRUE(answer("Cancel"));
   click(gui_, dt_);
   EXPECT_EQ(2u, files());
-  ASSERT_TRUE(press_delete());
+  ASSERT_TRUE(hover_delete(gui_, dt_));
   click(gui_, dt_);
   ASSERT_TRUE(answer("Delete it"));
   click(gui_, dt_);
@@ -1581,6 +1584,52 @@ TEST_F(DevToolsRenderTest, DiscToolsAsksBeforeADiscLosesAnything) {
   ASSERT_TRUE(answer("Format it"));
   click(gui_, dt_);
   EXPECT_EQ(0u, files());
+}
+
+// The question is about the disc it was asked for: one that came into the drive
+// meanwhile keeps its files.
+TEST_F(DevToolsRenderTest, DiscToolsLeavesADiscSwappedInWhileItAskedAlone) {
+  SwapDiscs const discs;
+  dt_.toggle_window("disc_tools");
+  auto const render = [this] { gui_.settled_frames([this] { dt_.render(); }); };
+  std::vector<std::string> const both = {"THREE.BIN", "TWO.BIN"};
+  auto const names = [] {
+    std::string err;
+    std::vector<std::string> out;
+    for (auto const& f : disk_list_files(&driveA, err))
+      out.push_back(f.display_name);
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  auto const swap_and_confirm = [&](const char* button) {
+    ASSERT_NE(nullptr, ImGui::GetTopMostPopupModal());
+    ASSERT_EQ(0, dsk_load(discs.two(), &driveA));
+    ASSERT_EQ(both, names());
+    imgui_state.toasts.clear();
+    ASSERT_TRUE(hover_item(gui_, dt_, "Change the disc?", button));
+    click(gui_, dt_);
+    EXPECT_EQ(nullptr, ImGui::GetTopMostPopupModal());
+    EXPECT_EQ(both, names());
+    ASSERT_EQ(1u, imgui_state.toasts.size());
+    EXPECT_EQ("Another disc is in the drive now: nothing was done",
+              imgui_state.toasts.front().message);
+    imgui_state.toasts.clear();
+  };
+
+  // A copy of the same disc, so that it has a file of that name to lose.
+  ASSERT_EQ(0, dsk_load(discs.two(), &driveA));
+  render();
+  ASSERT_TRUE(hover_delete(gui_, dt_));
+  click(gui_, dt_);
+  swap_and_confirm("Delete it");
+
+  ASSERT_EQ(0, dsk_load(discs.one(), &driveA));
+  render();
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format Disc"));
+  click(gui_, dt_);
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format"));
+  click(gui_, dt_);
+  swap_and_confirm("Format it");
 }
 
 TEST_F(DevToolsRenderTest, LoadingSymbolsSaysWhatItDid) {
