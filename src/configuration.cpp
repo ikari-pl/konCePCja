@@ -104,11 +104,12 @@ ValueToken parse_value(std::string_view line, size_t key_end) {
 }
 
 // `value` as it is written: in quotes when parse_value() would otherwise not
-// give it back.
+// give it back. rewrite_value() may put it after "= ", where a leading '#'
+// starts a comment.
 std::string value_text(const std::string& value) {
   bool const plain =
       value.empty() ||
-      (value.front() != '"' && parse_value("=" + value, 0).text == value);
+      (value.front() != '"' && parse_value("= " + value, 0).text == value);
   if (plain) return value;
   std::string quoted = "\"";
   for (char const c : value) quoted.append(c == '"' ? 2 : 1, c);

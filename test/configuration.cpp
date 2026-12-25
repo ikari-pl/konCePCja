@@ -313,6 +313,17 @@ TEST_F(ConfigurationTest, EveryValueSurvivesASaveAndALoad) {
   }
 }
 
+TEST_F(ConfigurationTest, AValueWithAHashFirstSurvivesABlankBeforeIt) {
+  configuration_.parseString("[file]\nkey = old # note\n");
+  configuration_.setStringValue("file", "key", "#work/a.dsk");
+  configuration_.saveToFile(getTmpFilename(0));
+  EXPECT_EQ("[file]\nkey = \"#work/a.dsk\" # note\n",
+            readFile(getTmpFilename(0)));
+  config::Config reloaded;
+  reloaded.parseFile(getTmpFilename(0));
+  EXPECT_EQ("#work/a.dsk", reloaded.getStringValue("file", "key", "GONE"));
+}
+
 TEST_F(ConfigurationTest, AnotherValueInALineWithAHashKeepsNothingOfTheOld) {
   configuration_.parseString("[file]\nmru=/m/G#1/x.dsk # last\nnone= # note\n");
   EXPECT_EQ("/m/G#1/x.dsk", configuration_.getStringValue("file", "mru", ""));
