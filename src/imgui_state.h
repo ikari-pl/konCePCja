@@ -75,7 +75,7 @@ struct ImGuiUIState {
 
   // The top bar's FPS text and drive LEDs, the frame/audio telemetry and the
   // tape scope rings are produced by the emulation side: they live in
-  // host_state.h (g_host_status, host_frame_metrics(), g_host_tape).
+  // host_state.h (host_status(), host_frame_metrics(), g_host_tape).
 
   // Options dialog state
   t_CPC old_cpc_settings;

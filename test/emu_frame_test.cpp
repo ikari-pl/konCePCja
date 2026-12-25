@@ -30,7 +30,7 @@
 
 extern t_CPC CPC;
 extern t_z80regs z80;
-extern dword dwFrameCountOverall;
+extern std::atomic<dword> dwFrameCountOverall;
 
 namespace {
 

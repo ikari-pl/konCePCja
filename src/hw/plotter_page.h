@@ -118,7 +118,8 @@ void clip_arc(const Window& w, const Seg& seg, Emit&& emit) {
   double const dir = turn < 0 ? -1.0 : 1.0;
   double const total = std::min(std::abs(turn), 360.0);
 
-  // Where along the sweep, in degrees, it crosses an edge.
+  // Where along the sweep, in degrees, it crosses an edge, in order. (Kept in
+  // order here: GCC 14 takes std::sort on so small an array for an overrun.)
   double cut[10];
   size_t n = 0;
   cut[n++] = 0;
@@ -126,7 +127,10 @@ void clip_arc(const Window& w, const Seg& seg, Emit&& emit) {
   auto const add = [&](double angle) {
     double t = std::fmod((angle - start) * dir, 360.0);
     if (t < 0) t += 360.0;
-    if (t < total) cut[n++] = t;
+    if (!(t < total)) return;
+    size_t i = n++;
+    for (; cut[i - 1] > t; --i) cut[i] = cut[i - 1];  // cut[0] is 0
+    cut[i] = t;
   };
   for (double const edge : {w.x1, w.x2}) {
     double const c = edge - cx;
@@ -142,7 +146,6 @@ void clip_arc(const Window& w, const Seg& seg, Emit&& emit) {
     add(a);
     add(180.0 - a);
   }
-  std::sort(cut, cut + n);
 
   auto const piece = [&](double from, double to) {
     Seg part = seg;

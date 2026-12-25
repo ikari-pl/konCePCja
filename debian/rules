@@ -22,8 +22,7 @@ SHARE       = /usr/share/koncepcja
 	dh $@
 
 override_dh_auto_configure:
-	# The patches under vendor/sdl-patches/ touch the Cocoa backend only and
-	# are applied by the macOS build; nothing to apply for a Linux build.
+	cmake -P scripts/apply-sdl-patches.cmake
 	cmake -S $(SDL_SRC) -B $(SDL_BUILD) \
 	      -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF \
 	      -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \

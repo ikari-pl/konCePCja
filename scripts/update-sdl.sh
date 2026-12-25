@@ -2,8 +2,6 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SDL_DIR="$ROOT/vendor/SDL"
-PATCH_DIR="$ROOT/vendor/SDL/patches"
-PATCH_FILE="$PATCH_DIR/koncepcja-menu.patch"
 
 if [ ! -d "$SDL_DIR" ]; then
   echo "SDL submodule not found at $SDL_DIR" >&2
@@ -24,8 +22,4 @@ git status --porcelain
 
 cd "$ROOT"
 
-if [ -f "$PATCH_FILE" ]; then
-  scripts/apply-sdl-patches.sh
-else
-  echo "Patch file not found: $PATCH_FILE (skipping apply)"
-fi
+scripts/apply-sdl-patches.sh

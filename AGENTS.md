@@ -223,7 +223,7 @@ OK available commands (usage: help <command>):
 | `help` | List commands, categorised | `help` → `OK available commands (usage: help <command>): ...` |
 | `pause` | Pause emulation | `pause` → `OK` |
 | `run` | Resume emulation | `run` → `OK` |
-| `reset` | Reset CPC | `reset` → `OK`; in the startup window before `emulator_init()` has built the machine it waits up to 1 s for it, then answers `ERR 409 machine-not-ready` — there `gfx view|paint` is also refused, memory reads return open bus and writes are dropped, and `load x.bin` is refused, so no command can deref the not-yet-allocated machine (beads-nzhe) |
+| `reset` | Reset CPC | `reset` → `OK`. The port opens before the machine is built: until then every command but `ping`, `version`, `help` and `commands` waits, up to 10 s, then `ERR 409 machine-not-ready` (`ipc_hold_commands()`), so no command runs beside the start (beads-nzhe) |
 | `regs` | Dump all registers | `regs` → `OK A=00 F=00 ...` |
 | `reg get <R>` | Get register | `reg get PC` → `OK 1234` |
 | `reg set <R> <V>` | Set register (`HALT` is read-only: `ERR 400 reg-read-only`) | `reg set PC 0x4000` → `OK` |

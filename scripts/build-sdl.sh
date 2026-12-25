@@ -9,6 +9,8 @@ if [ ! -d "$SDL_DIR" ]; then
   exit 1
 fi
 
+"$ROOT/scripts/apply-sdl-patches.sh"
+
 cmake -S "$SDL_DIR" -B "$BUILD_DIR" \
   -DSDL_SHARED=ON \
   -DSDL_STATIC=ON \

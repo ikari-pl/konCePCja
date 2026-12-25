@@ -3,6 +3,7 @@
 #include "keyboard.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
@@ -848,7 +849,7 @@ void InputMapper::set_joystick_emulation() {
 InputMapper::InputMapper(t_CPC* CPC) : CPC(CPC) {}
 
 #include "keyboard_manager.h"
-extern dword dwFrameCountOverall;
+extern std::atomic<dword> dwFrameCountOverall;
 
 namespace {
 

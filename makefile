@@ -763,6 +763,8 @@ distrib: $(TARGET) debian-changelog
 	cp -r src rom resources doc licenses debian vendor $(SRC_PACKAGE_DIR)
 	rm -rf $(SRC_PACKAGE_DIR)/vendor/SDL/build $(SRC_PACKAGE_DIR)/vendor/SDL/install
 	cp main.cpp koncepcja.cfg.tmpl koncepcja.cfg makefile README.md INSTALL.md LICENSE.md NOTICE.md .release-please-manifest.json $(SRC_PACKAGE_DIR)
+	# debian/rules patches the vendored SDL3 with this one.
+	mkdir -p $(SRC_PACKAGE_DIR)/scripts && cp scripts/apply-sdl-patches.cmake $(SRC_PACKAGE_DIR)/scripts/
 	# `make install` stages through these two.
 	mkdir -p $(SRC_PACKAGE_DIR)/tools && cp tools/stage_runtime_files.sh tools/runtime_files.txt $(SRC_PACKAGE_DIR)/tools/
 	mkdir -p $(SRC_PACKAGE_DIR)/docs && cp docs/ipc-protocol.md $(SRC_PACKAGE_DIR)/docs/

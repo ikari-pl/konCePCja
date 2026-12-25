@@ -800,6 +800,52 @@ TEST_F(IpcServerTest, AnHttpRequestLinePastTheLineCapIsRefusedToo) {
 
 // Not the fixture: these start and stop servers of their own, while the
 // fixture's server is down.
+TEST_F(IpcServerTest, CommandsWaitForTheStart) {
+  struct Release {
+    ~Release() { ipc_release_commands(); }
+  } const release;
+  ipc_hold_commands(std::chrono::milliseconds(200));
+  EXPECT_OK(send_command("ping"));
+  EXPECT_OK(send_command("version"));
+  EXPECT_OK(send_command("help"));
+  EXPECT_EQ("ERR 409 machine-not-ready\n", send_command("mem write 0x4000 55"));
+  EXPECT_EQ(0, memory[1][0]) << "a refused command must not have run";
+
+  ipc_hold_commands(std::chrono::seconds(30));
+  std::atomic<bool> answered{false};
+  std::string reply;
+  std::thread client([&] {
+    reply = send_command("mem write 0x4000 55");
+    answered = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_FALSE(answered.load());
+  EXPECT_EQ(0, memory[1][0]);
+  ipc_release_commands();
+  client.join();
+  EXPECT_OK(reply);
+  EXPECT_EQ(0x55, memory[1][0]);
+}
+
+TEST_F(IpcServerTest, StoppingTheServerEndsTheWaitForTheStart) {
+  struct Release {
+    ~Release() { ipc_release_commands(); }
+  } const release;
+  ipc_hold_commands(std::chrono::seconds(30));
+  std::string reply;
+  std::thread client([&] { reply = send_command("regs"); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  auto const asked = std::chrono::steady_clock::now();
+  server.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - asked, std::chrono::seconds(5));
+  client.join();
+  EXPECT_EQ("ERR 503 shutting-down\n", reply);
+  server.start();
+  for (int i = 0; i < 200 && send_command("ping").rfind("OK", 0) != 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+}
+
 TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
   // beads-nzhe: the IPC server binds before emulator_init() builds the
   // machine. With no machine up, machine-touching commands must fail closed

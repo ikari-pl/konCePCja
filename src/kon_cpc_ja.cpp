@@ -57,7 +57,7 @@
 #include "gfx_finder.h"
 #include "host_clock.h"
 #include "host_present.h"
-#include "host_state.h"  // g_host_tape / g_host_status / frame metrics
+#include "host_state.h"  // g_host_tape / host_status / frame metrics
 #include "host_surface.h"
 #include "hw_views.h"
 #include "input_sink.h"
@@ -433,8 +433,8 @@ std::atomic<byte> keyboard_matrix_live[16];
 std::mutex g_kbd_matrix_mutex;
 std::atomic<uint64_t> g_kbd_publish_serial{0};
 
-extern dword dwFrameCountOverall;
-dword dwFrameCountOverall = 0;
+extern std::atomic<dword> dwFrameCountOverall;
+std::atomic<dword> dwFrameCountOverall{0};
 
 namespace {
 t_MemBankConfig membank_config;
@@ -1783,13 +1783,16 @@ namespace {
 int audio_near_underrun_count = 0;  // near-underruns: queue < half buffer
 }  // namespace
 namespace {
-int audio_push_count = 0;  // successful pushes this reporting period
+// Successful pushes this reporting period; the render thread reads it too.
+std::atomic<int> audio_push_count{0};
 }  // namespace
 namespace {
 double audio_queue_sum_bytes = 0;  // sum of queue depths (for average)
 }  // namespace
 namespace {
-int audio_queue_min_bytes = INT_MAX;  // min queue depth this period
+// Min queue depth this period: the frame runner and the render thread both
+// take a sample.
+std::atomic<int> audio_queue_min_bytes{INT_MAX};
 }  // namespace
 namespace {
 uint64_t audio_push_interval_max =
@@ -1797,10 +1800,17 @@ uint64_t audio_push_interval_max =
 }  // namespace
 
 #ifdef KONCPC_SDL
+namespace {
+void audio_note_queue_depth(int queued) {
+  int least = audio_queue_min_bytes.load(std::memory_order_relaxed);
+  while (queued < least && !audio_queue_min_bytes.compare_exchange_weak(
+                               least, queued, std::memory_order_relaxed)) {
+  }
+}
+
 // Push one frame of board audio (subcycle_bridge_frame's samples) into the SDL
 // stream. SDL handles internal queuing and feeds the hardware at the
 // correct rate.
-namespace {
 void audio_push_buffer(const byte* data, int len) {
   if (!audio_stream || !CPC.snd_ready || len <= 0) return;
 
@@ -1839,7 +1849,7 @@ void audio_push_buffer(const byte* data, int len) {
     }
   }
   audio_queue_sum_bytes += queued;
-  audio_queue_min_bytes = std::min(queued, audio_queue_min_bytes);
+  audio_note_queue_depth(queued);
 
   // Push to SDL — only update timing/count on success
   if (!SDL_PutAudioStreamData(audio_stream, data, len)) {
@@ -1955,10 +1965,7 @@ int audio_init() {
       }
     }
   }
-  SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(audio_stream));
-  CPC.snd_ready = true;
   audio_apply_volume();
-  LOG_VERBOSE("Audio: Sound buffer ready");
 
   drive_sounds_init(desired.freq);
 
@@ -1987,19 +1994,28 @@ int audio_init() {
     }
   }
 
+  // Last, with both streams open. SDL 3.2.0 gives a device's only stream a
+  // shortcut that, for a 16-bit device and a volume under 100, writes twice
+  // the size of the device's buffer. vendor/sdl-patches/0002 fixes that in our
+  // SDL; a build may use the system's.
+  SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(audio_stream));
+  CPC.snd_ready = true;
+  LOG_VERBOSE("Audio: Sound buffer ready");
+
   return 0;
 }
 
 void audio_shutdown() {
   // Each stream came from SDL_OpenAudioDeviceStream, so destroying it also
-  // closes its own logical device. Tear down the SFX stream first for tidiness.
-  if (drive_audio_stream) {
-    SDL_DestroyAudioStream(drive_audio_stream);
-    drive_audio_stream = nullptr;
-  }
+  // closes its own logical device. The AY stream goes first: it must not play
+  // as the device's only stream (see the end of audio_init()).
   if (audio_stream) {
     SDL_DestroyAudioStream(audio_stream);
     audio_stream = nullptr;
+  }
+  if (drive_audio_stream) {
+    SDL_DestroyAudioStream(drive_audio_stream);
+    drive_audio_stream = nullptr;
   }
 }
 
@@ -2593,9 +2609,10 @@ bool cpc_stopped() {
 
 bool cpc_machine_ready() {
   // The board is running. At boot that is after subcycle_bridge_start(), not
-  // when emulator_init() sets the memory flag: koncpc_main releases its init
-  // lease and then runs loadSlots() and the bridge start without one, so a
-  // reset let through on the flag alone would run beside them. A rebuild stops
+  // when emulator_init() sets the memory flag: loadSlots() and the bridge
+  // start still follow, and no command runs beside them (ipc_hold_commands()).
+  // The answer is only good on the main thread, or under a lease that is
+  // idle: the bridge's flag is a plain bool. A rebuild stops
   // the bridge under its own lease; a unit test may run a bridge machine
   // without init, which counts too.
   return subcycle_bridge_active();
@@ -5962,20 +5979,17 @@ namespace {
 // The finished frame to the render thread; emu_run_frame() calls it before it
 // waits for the frame's deadline.
 void hand_frame_to_render() {
-  // Drive LED state and FPS text — written before signal_ready() so the
-  // condvar's happens-before ensures render thread sees them after
-  // wait_ready() returns. The sub-cycle FDC Device is the only FDC.
-  subcycle_bridge_disk_leds(g_host_status.drive_a_led,
-                            g_host_status.drive_b_led);
+  // Drive LED state and FPS text. The sub-cycle FDC Device is the only FDC.
+  HostStatusView status;
+  subcycle_bridge_disk_leds(status.drive_a_led, status.drive_b_led);
   if (CPC.scr_fps) {
     char chStr[15];
     snprintf(chStr, sizeof(chStr), "%3dFPS %3d%%", static_cast<int>(dwFPS),
              static_cast<int>(dwFPS) * 100 /
                  static_cast<int>(1000.0 / FRAME_PERIOD_MS));
-    g_host_status.fps_text = chStr;
-  } else {
-    g_host_status.fps_text.clear();
+    status.fps_text = chStr;
   }
+  host_status_publish(status);
 
   // Finalise the write buffer (ASIC sprites must be drawn before publish)
   // then publish it to the ring and advance back_surface to a free buffer.
@@ -6178,7 +6192,7 @@ bool render_one_frame() {
   if (audio_stream && CPC.snd_ready) {
     int queued = SDL_GetAudioStreamQueued(audio_stream);
     queued = std::max(queued, 0);
-    audio_queue_min_bytes = std::min(queued, audio_queue_min_bytes);
+    audio_note_queue_depth(queued);
     if (queued < static_cast<int>(CPC.snd_buffersize) / 2 &&
         audio_push_count > 0) {
       [[maybe_unused]] double const display_ms =
@@ -6514,6 +6528,9 @@ int koncpc_main(int argc, char** argv) {
 
   // The text port can accept window requests before video_init() starts.
   if (!g_headless && !connect) ipc_expect_window();
+  // The port answers `ping` from here on; the rest waits for
+  // ipc_release_commands(), so nothing below runs beside a command.
+  ipc_hold_commands();
   g_ipc->start();
 
   // Telnet console — CPC text mirror on IPC+1. A frontend has no CPC text.
@@ -6703,6 +6720,7 @@ int koncpc_main(int argc, char** argv) {
     koncpc_setup_macos_menu();
 #endif
     koncpc_connect_start();
+    ipc_release_commands();
     emit_startup_manifest(config_file);
     koncpc_connect_main_loop();
   }
@@ -6719,14 +6737,11 @@ int koncpc_main(int argc, char** argv) {
   CPC.InputMapper = new InputMapper(&CPC);
 
   // emulator_init must be called before loading files as they require
-  // pbGPBuffer to be initialized. The IPC server is already listening
-  // (g_ipc->start() above), so hold a pause lease across the first build: it
-  // serializes against the rom load/unload/info handlers' leases and keeps a
-  // concurrent command from freeing memmap_ROM entries this init frees, or
-  // planting a bank pointer at an image mid-free (beads-nzhe). Pre-init the
-  // Z80 thread does not exist and g_z80_idle is true, so the lease is idle
-  // immediately; the boot emulator_reset() at the end of init nests on the
-  // same thread, exactly as in koncpc_rebuild_machine().
+  // pbGPBuffer to be initialized. No server runs a command yet
+  // (ipc_hold_commands()); the lease is what emulator_init() has in
+  // koncpc_rebuild_machine() too. The Z80 thread does not exist and
+  // g_z80_idle is true, so it is idle at once, and the emulator_reset() at
+  // the end of init nests on the same thread.
   int init_err;
   {
     CpcPauseLease lease;
@@ -6751,17 +6766,6 @@ int koncpc_main(int argc, char** argv) {
 
   // Really load the various drives, if needed
   loadSlots();
-
-  // M4 Board HTTP server — start after config is loaded and M4 is initialized
-  if (g_m4board.enabled && !g_m4board.sd_root_path.empty()) {
-    g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip);
-  }
-
-  // KCPC binary frontend server (docs/protocol/kcpc-binary-v1.md). Started
-  // here rather than next to the text IPC: the config has been read, so
-  // [ipc] binary_port_enabled is known, and the machine is built, so the
-  // first HELLO describes a real one.
-  kcpc_host_start(CPC.binary_port_enabled);
 
   // Fill the autotype queue with the autocmd if provided.  A single
   // scan-synced path drives all keyboard injection:
@@ -6832,6 +6836,15 @@ int koncpc_main(int argc, char** argv) {
   ipc_publish_device_gates(g_amx_mouse.enabled || g_symbiface.enabled,
                            static_cast<bool>(CPC.phazer_emulation));
 
+  // The servers that show the machine start only now: until
+  // subcycle_bridge_start() has returned there is no lease that would keep
+  // their threads off a half-built one.
+  if (g_m4board.enabled && !g_m4board.sd_root_path.empty()) {
+    g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip);
+  }
+  // KCPC binary frontend server (docs/protocol/kcpc-binary-v1.md).
+  kcpc_host_start(CPC.binary_port_enabled);
+
   // Machine-consumable startup manifest. Emitted here because every server has
   // bound by now, so the ports it reports are the ones actually in use — each
   // server probes forward when its default is taken, so a harness must never
@@ -6844,6 +6857,7 @@ int koncpc_main(int argc, char** argv) {
     g_z80_thread = std::thread(z80_thread_main);
   }
 #endif
+  ipc_release_commands();
 
   dword nextMouseReset = 0;
   // Whether this loop of emulation should release the joystick axis for mouse
