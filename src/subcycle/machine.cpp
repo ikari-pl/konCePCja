@@ -1853,6 +1853,10 @@ void Machine::run_frame() {
   const bool wake = tier == RunTier::Wake || tier == RunTier::Fast;
   if (wake) {
     wk_force_ = true;
+    // The bus may be another one too (a loaded state, a debug step): have the
+    // first cycle take its shadows afresh, or a sleeper whose next input
+    // equals what the old run last had there would not wake for it.
+    wk_z80_ran_ = wk_ppi_ran_ = wk_psg_ran_ = true;
     TapeRegs deck{};
     tape_peek(&tdev_, &deck);
     wk_tape_live_ = deck.playing != 0 || deck.line_mode != 0;
