@@ -1375,6 +1375,15 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
       view.edges |= 1u << CRTC_EDGE_VSYNC_RISE;
     }
   }
+  // Char j is fetched after the write, unless the strobe comes in the last
+  // T-state (OUT (n),A): it already has a new R1's or R9's place in a
+  // soft-scrolled line.
+  if (fs_asic_on_ && (port & 0x4300) == 0x0100 && (rel_t1 & 3) != 3 &&
+      fs_pend_tail_ > fs_pend_head_) {
+    CrtcCharView& view = fs_pend_buf_[fs_pend_tail_ - 1];
+    crtc_refresh_fetch(&cdev_, &view);
+    fs_vpages_ |= static_cast<uint8_t>(1u << ((view.ma >> 12) & 3));
+  }
   ga_fast_io_write(&gdev_, port, val);
   if (fs_lpen_on_) {  // the Magnum Phaser's trigger port
     Bus in = bus_resting();

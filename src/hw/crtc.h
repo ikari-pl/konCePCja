@@ -109,6 +109,10 @@ enum : std::uint8_t {
  * entries. Returns the total edge count (for the caller's edge accounting). */
 int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out);
 
+/* Give `view`, the character the CRTC is on, the address and raster line it
+ * drives now: a soft-scrolled line's follow R1 and R9 as they are written. */
+void crtc_refresh_fetch(const Device* dev, CrtcCharView* view);
+
 /* IRQ horizon (Fast scheduler): the number of characters h >= 1 such that
  * advancing h-1 chars from the CURRENT state produces no INT-path event — no
  * HSYNC fall (the GA's 52-line counter step), no scanline end (the char VSYNC

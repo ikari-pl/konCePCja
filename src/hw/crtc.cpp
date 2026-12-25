@@ -846,6 +846,13 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
   return edges;
 }
 
+void crtc_refresh_fetch(const Device* dev, CrtcCharView* view) {
+  const crtc_state* c = static_cast<const crtc_state*>(dev->self);
+  const auto fetch = vscroll_fetch(c);
+  view->ma = static_cast<uint16_t>((c->ma + fetch.ma) & 0x3FFF);
+  view->ra = fetch.ra;
+}
+
 uint32_t crtc_irq_horizon_chars(const Device* dev) {
   const crtc_state* c = static_cast<const crtc_state*>(dev->self);
   const uint8_t r0 = c->reg[0];
