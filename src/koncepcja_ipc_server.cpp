@@ -2082,8 +2082,8 @@ void init_command_registry() {
       "screenshot", "MEDIA", "screenshot [<path> | window <path>]",
       "Save the CPC's frame, or the window, as a PNG",
       "Saves the CPC's own picture (768x544) to <path>, or to the screenshot "
-      "directory under a timestamped name. 'window' saves the whole window as "
-      "the next frame draws it, menus included.");
+      "directory under a timestamped name. 'window' saves the picture the "
+      "video style keeps, before the window scales it and without the menus.");
 
   register_command(
       "snapshot", "MEDIA", "snapshot save <path> | snapshot load <path>",
@@ -5178,7 +5178,11 @@ std::string handle_command(const std::string& line) {
         return "OK\n";
       }
       if (parts[1] == "del" && parts.size() >= 3) {
-        g_symfile.delSymbol(parts[2]);
+        // Any case will do, as in `sym lookup`.
+        word addr = 0;
+        if (!g_symfile.delSymbol(parts[2]) &&
+            g_symfile.lookupName(parts[2], addr) == 0)
+          g_symfile.delSymbol(g_symfile.lookupAddr(addr));
         ui_host().debugger_symbols_changed();
         return "OK\n";
       }

@@ -251,7 +251,7 @@ grammar has none, and the core refuses a condition it cannot parse), so
 `bp list` can join entries with one.
 | `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
 | `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |
-| `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the window as drawn. `ERR 503 no-frame` before the first frame, `ERR 500 write-failed` when the file cannot be written |
+| `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the picture the video style keeps, before the window scales it and without the UI. `ERR 503 no-frame` before the first frame, `ERR 500 write-failed` when the file cannot be written |
 | `help` | This list |
 
 Everything else is refused with `ERR 409 no-local-machine`: it would act on
@@ -553,7 +553,7 @@ CRC32 hashes for CI regression testing.
 |---------|-------------|
 | `screenshot [path]` | Save the machine's canonical frame (the bytes `hash frame` hashes) as a PNG, each row shown twice: 768x544 RGBA in every build, whatever the window scale, scanline setting or video plugin. Copied between two frames, so a running machine gives one whole frame, never rows of two. With no path, the file goes to the screenshot directory under a timestamped name (as F3), with the same errors. `ERR 503 <why>` when the frame cannot be copied (`no-machine`, `shutting-down` or `busy`, as for `hash frame`), `ERR 500 write-failed` when the file cannot be written |
 | `repaint [--screenshot <path>]` | Draw the screen again from the CRTC registers and video memory as they are now, without running the CPU; with a path, also save it as a PNG. `ERR 408 timeout` when no frame was drawn in time |
-| `screenshot window <path>` | Capture the emulator window on the next rendered frame. The UI-free build has no window: `ERR 503 no-window` `--headless` answers the same, at once. `OK` once the file is written; `ERR 500 write-failed` when it could not be, `ERR 504 timeout` when no frame was drawn within 5 s |
+| `screenshot window <path>` | Save the picture the video style keeps (its software scaler applied) on the next rendered frame: before the window scales it, without the CRT shader and without the UI. The UI-free build has no window: `ERR 503 no-window` `--headless` answers the same, at once. `OK` once the file is written; `ERR 500 write-failed` when it could not be, `ERR 504 timeout` when no frame was drawn within 5 s |
 | `snapshot save <path>` | Save emulator state (.sna). `ERR 500 snapshot-save` when it cannot be written, which includes a path that exists and is no file |
 | `snapshot load <path>` | Load emulator state (.sna). A successful load goes on the snapshot Recent list, as `load` does |
 
@@ -588,9 +588,9 @@ Load, manage, and query the global symbol table. Symbols appear in disassembly o
 |---------|----------|
 | `sym load <file>` | `OK loaded=N` — merge symbols from .sym file. `ERR 400 not-a-file` for a directory or a pipe, `ERR 400 file-too-large` above 16 MB |
 | `sym add <addr> <name>` | `OK` |
-| `sym del <name>` | `OK` |
+| `sym del <name>` | `OK`, also when there is no such symbol. The name is matched as in `sym lookup` |
 | `sym list [filter]` | `OK count=N\n  ADDR NAME\n ...` — optional substring filter |
-| `sym lookup <addr_or_name>` | `OK <name>` or `OK <addr>` — bidirectional lookup |
+| `sym lookup <addr_or_name>` | `OK <name>` or `OK <addr>` — bidirectional lookup. A name spelt exactly so comes first, then one that differs only in case (the first in sort order when several do) |
 
 ```bash
 echo "sym add 0x0038 irq_handler" | nc -w 1 localhost 6543

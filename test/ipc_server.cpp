@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -42,6 +43,7 @@
 #include "imgui_ui_host.h"
 #include "ipc_mru.h"
 #include "iui_host.h"
+#include "kcpc/kcpc_host.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
@@ -3860,6 +3862,8 @@ TEST_F(IpcServerTest, AssemblingAddsItsLabelsToTheSymbolsNotItsConstants) {
   EXPECT_EQ(0u, send_command("sym lookup MAINLOOP").find("OK 4000"));
   std::string const list = send_command("sym list");
   EXPECT_EQ(0u, list.find("OK count=1\n")) << list;
+  EXPECT_OK(send_command("sym del MAINLOOP"));
+  EXPECT_EQ(0u, send_command("sym list").find("OK count=0\n"));
   g_asm_source.set("");
 }
 
@@ -3878,6 +3882,24 @@ TEST_F(IpcServerTest, ASymbolFileMustBeAFile) {
   EXPECT_TRUE(
       refused(send_command("sym load \"" + folder + "\""), "400 not-a-file"));
 }
+
+#ifndef _WIN32
+// Opening a pipe waits for the other end, which never comes here.
+TEST_F(IpcServerTest, ANamedPipeIsNeitherReadNorWritten) {
+  SpacedDir const dir;
+  std::string const pipe = dir.file("pipe");
+  ASSERT_EQ(0, mkfifo(pipe.c_str(), 0600));
+  EXPECT_TRUE(
+      refused(send_command("sym load \"" + pipe + "\""), "400 not-a-file"));
+  EXPECT_TRUE(refused(send_command("snapshot save \"" + pipe + "\""),
+                      "500 snapshot-save"));
+  kcpc::Stamp stamp;
+  std::string message;
+  EXPECT_EQ(kcpc::Status::kBadPayload,
+            kcpc_host_snapshot_save(pipe, stamp, message));
+  EXPECT_EQ("the path is not a file", message);
+}
+#endif
 
 TEST_F(IpcServerTest, AGifDelayOutsideTheFormatIsRefused) {
   for (std::string const delay : {"0", "-1", "65536"}) {
