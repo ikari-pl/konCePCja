@@ -6443,6 +6443,57 @@ def test_reset_keeps_the_built_ram_while_a_larger_size_is_staged():
         return True
 
 
+def _answers_ping(proc, port: int, stderr_lines: List[str],
+                  patience: float = 30.0) -> bool:
+    """Whether the emulator `proc` still answers `ping`.
+
+    No answer in the usual time is asked for once more with `patience`: a busy
+    machine answers late, which is said and passes; a stuck process never does.
+    That one is described before the caller kills it (beads-t8rq).
+    """
+    for timeout in (None, patience):
+        ipc = (KoncepcjaIPC(host='127.0.0.1', port=port) if timeout is None
+               else KoncepcjaIPC(host='127.0.0.1', port=port, timeout=timeout))
+        begin = time.monotonic()
+        ok, reply = ipc.send_command('ping')
+        took = time.monotonic() - begin
+        if ok and 'pong' in reply:
+            if timeout is not None:
+                print(f"  SLOW: the second ping was answered after {took:.1f} s; "
+                      f"the emulator is slow, not stuck")
+            return True
+        print(f"  ping: no pong after {took:.1f} s, reply {reply!r}")
+        if proc.poll() is not None:
+            print(f"  the emulator has exited, rc={proc.returncode}")
+            break
+    else:
+        print(f"  STUCK: process {proc.pid} runs but does not answer")
+        if sys.platform == 'darwin':
+            _print_sample(proc.pid)
+    print(f"  the emulator's stderr, last {min(len(stderr_lines), 60)} of "
+          f"{len(stderr_lines)} lines:")
+    for line in stderr_lines[-60:]:
+        print(f"    {line.rstrip()}")
+    return False
+
+
+def _print_sample(pid: int, seconds: int = 2) -> None:
+    """Print where each thread of our own child is (macOS `sample`)."""
+    with tempfile.TemporaryDirectory(prefix='koncpc-sample-') as folder:
+        out = Path(folder) / 'sample.txt'
+        try:
+            subprocess.run(['/usr/bin/sample', str(pid), str(seconds), '-file',
+                            str(out)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60)
+            text = out.read_text(errors='replace')
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"  no sample of process {pid}: {e}")
+            return
+    print(f"  sample of process {pid}:")
+    for line in text.split('Binary Images:')[0].splitlines()[:300]:
+        print(f"    {line}")
+
+
 def test_reset_during_boot_never_crashes():
     """beads-nzhe: commands arriving before emulator_init() must not crash.
 
@@ -6498,8 +6549,10 @@ def test_reset_during_boot_never_crashes():
             os.unlink(cfg.name)
             return False
         lines_q = queue.Queue()
-        def pump():
+        stderr_lines: List[str] = []
+        def pump(proc=proc, lines_q=lines_q, stderr_lines=stderr_lines):
             for line in proc.stderr:
+                stderr_lines.append(line)
                 lines_q.put(line)
             lines_q.put(None)
         threading.Thread(target=pump, daemon=True).start()
@@ -6588,11 +6641,10 @@ def test_reset_during_boot_never_crashes():
                     held.close()
                 except OSError:
                     pass
-            ipc = KoncepcjaIPC(host='127.0.0.1', port=port)
-            if not ipc.ping():
+            if not _answers_ping(proc, port, stderr_lines):
                 print(f"FAIL: attempt {attempt}: no pong after the hammer")
                 return False
-            ipc.send_command('quit')
+            KoncepcjaIPC(host='127.0.0.1', port=port).send_command('quit')
             try:
                 rc = proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
