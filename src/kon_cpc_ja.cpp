@@ -181,17 +181,13 @@ extern bool g_debug;
 bool g_debug = false;
 namespace {
 bool g_log_fps = false;  // --fps: log once-per-second FPS to stdout
-}  // namespace
-namespace {
+
 bool g_exit_on_break = false;
-}  // namespace
-namespace {
+
 enum : std::uint8_t { EXIT_NONE, EXIT_FRAMES, EXIT_MS } g_exit_mode = EXIT_NONE;
-}  // namespace
-namespace {
+
 dword g_exit_target = 0;
-}  // namespace
-namespace {
+
 dword g_exit_start_ticks = 0;
 }  // namespace
 
@@ -218,8 +214,7 @@ bool autotype_waitbreak_in_flight() {
 }
 namespace {
 int g_keyboard_scan_timeout = 0;  // frames since last scan, for fallback
-}  // namespace
-namespace {
+
 const int kAutotypeScanTimeoutFrames =
     10;  // inject anyway after N frames without a scan
 }  // namespace
@@ -238,11 +233,9 @@ extern t_CPC CPC;
 #ifdef KONCPC_SDL
 namespace {
 SDL_Joystick* joysticks[MAX_NB_JOYSTICKS];
-}  // namespace
-namespace {
+
 SDL_Gamepad* gamepads[MAX_NB_JOYSTICKS] = {nullptr};
-}  // namespace
-namespace {
+
 SDL_JoystickID device_instance[MAX_NB_JOYSTICKS] = {0};
 }  // namespace
 #endif
@@ -314,15 +307,14 @@ namespace {
 // frame epilogue -- must not wait for its own frame to end.
 thread_local bool t_frame_turn = false;
 }  // namespace
-// Frame handoff: Z80 signals after asic_draw_sprites(); render signals after
-// Phase A.
+// The Z80 thread wakes the render thread with this once a frame is published;
+// nothing is signalled back.
 FrameSignal g_frame_signal;
 
 // High-resolution timing using host_perf_counter (nanosecond-class)
 namespace {
 uint64_t perfFreq;  // host_perf_frequency() — ticks per second
-}  // namespace
-namespace {
+
 uint64_t perfTicksTargetFPS;  // next 1-second FPS sample point
 }  // namespace
 // NOLINTNEXTLINE(misc-use-internal-linkage): dwFPS is referenced cross-TU
@@ -338,43 +330,30 @@ dword dwXScale, dwYScale;
 // the Z80 thread's FPS publisher — use atomic to avoid a data race.
 namespace {
 uint64_t frameTimeAccum = 0;
-}  // namespace
-namespace {
+
 uint64_t frameTimeMin = UINT64_MAX;
-}  // namespace
-namespace {
+
 uint64_t frameTimeMax = 0;
-}  // namespace
-namespace {
+
 std::atomic<uint64_t> displayTimeAccum{0};
-}  // namespace
-namespace {
+
 uint64_t sleepTimeAccum = 0;
-}  // namespace
-namespace {
+
 uint64_t z80TimeAccum = 0;
-}  // namespace
-namespace {
+
 uint32_t frameTimeSamples = 0;
-}  // namespace
-namespace {
+
 uint64_t lastFrameStart =
     0;  // perf counter at EC_FRAME_COMPLETE (for frame-to-frame stats)
-}  // namespace
 
-namespace {
 // set_osd_message() is called from any thread (a reset over the text IPC
 // sets "Machine reset"); the render thread draws the text (beads-um90).
 std::mutex osd_mutex;
 dword osd_timing;
 std::string osd_message;
-}  // namespace
 
-namespace {
 std::string lastSavedSnapshot;
-}  // namespace
 
-namespace {
 dword dwMF2ExitAddr;
 }  // namespace
 extern dword dwMF2Flags;
@@ -401,8 +380,7 @@ std::atomic<size_t> g_host_ram_bytes{0};
 std::atomic<bool> g_machine_memory_ready{false};
 namespace {
 byte* pbRAMbuffer = nullptr;
-}  // namespace
-namespace {
+
 byte* pbROM = nullptr;
 }  // namespace
 extern byte* pbROMlo;
@@ -413,8 +391,7 @@ extern byte* pbExpansionROM;
 byte* pbExpansionROM = nullptr;
 namespace {
 byte* pbMF2ROMbackup = nullptr;
-}  // namespace
-namespace {
+
 byte* pbMF2ROM = nullptr;
 }  // namespace
 extern std::vector<byte> pbTapeImage;
@@ -663,13 +640,13 @@ t_drive driveA;
 extern t_drive driveB;
 t_drive driveB;
 
-// Phase 1: non-owning aggregate of core globals. Behavior is unchanged;
+// Non-owning aggregate of the core globals;
 // this simply provides a structured view for future refactors.
 CpcMachine g_machine{
     &CPC, &CRTC, &GateArray, &FDC, &PPI, &PSG, &VDU, &driveA, &driveB, &z80,
 };
 
-// Phase 2: non-owning bus views over existing banking / IO dispatch.
+// Non-owning bus views over existing banking / IO dispatch.
 // Memory hot paths use g_memory_bus (wrapping membank_*); IO still goes via the
 // same dispatch.
 MemoryBus g_memory_bus{membank_read, membank_write};
@@ -682,9 +659,7 @@ enum ApplicationWindowState : std::uint8_t {
   GainedFocus,  // application window got input focus
   LostFocus     // application window lost input focus
 };
-}  // namespace
 
-namespace {
 CapriceArgs args;
 }  // namespace
 
@@ -781,9 +756,7 @@ void memory_set_write_bank(int slot, byte* ptr) { membank_write[slot] = ptr; }
 
 namespace {
 bool s_mf2_enabled = false;  // synced from CPC.mf2
-}  // namespace
 
-namespace {
 bool mf2_out_handler(reg_pair port, byte /*val*/) {
   if (port.b.h != 0xFE) return false;
   if ((port.b.l == 0xE8) && (!(dwMF2Flags & MF2_INVISIBLE))) {
@@ -1506,9 +1479,7 @@ void emulator_shutdown() {
   delete[] pbGPBuffer;
   pbGPBuffer = nullptr;
 }
-}  // namespace
 
-namespace {
 std::atomic<CpcMachineRebuiltHook> g_machine_rebuilt_hook{nullptr};
 }  // namespace
 
@@ -1790,23 +1761,18 @@ uint64_t audio_last_push_tick = 0;  // perf counter of last push
 #endif
 namespace {
 int audio_underrun_count = 0;  // underruns: queue was empty
-}  // namespace
-namespace {
+
 int audio_near_underrun_count = 0;  // near-underruns: queue < half buffer
-}  // namespace
-namespace {
+
 // Successful pushes this reporting period; the render thread reads it too.
 std::atomic<int> audio_push_count{0};
-}  // namespace
-namespace {
+
 double audio_queue_sum_bytes = 0;  // sum of queue depths (for average)
-}  // namespace
-namespace {
+
 // Min queue depth this period: the frame runner and the render thread both
 // take a sample.
 std::atomic<int> audio_queue_min_bytes{INT_MAX};
-}  // namespace
-namespace {
+
 uint64_t audio_push_interval_max =
     0;  // longest gap between pushes (perf ticks)
 }  // namespace
@@ -1899,9 +1865,7 @@ void audio_push_buffer(const byte* data, int len) {
   audio_last_push_tick = now;
   audio_push_count++;
 }
-}  // namespace
 
-namespace {
 int audio_align_samples(int given) {
   int actual = 1;
   while (actual < given) {
@@ -3076,10 +3040,9 @@ int video_init() {
   // test/integrated/scr_style/test.sh reads this line, and fails without it.
   LOG_INFO("Video style in use: " << vid_plugin->name);
 
-  // Phase 4: the GPU device is initialised inside gpu_direct_init() (the
-  // "Direct (GPU)" plugin) — only when that plugin is selected.  Other
-  // plugins never touch the GPU device.  video_shutdown() still calls
-  // video_gpu_shutdown() as a safety net (no-op when device is null).
+  // The GPU styles create the GPU device in their init functions; the
+  // SDL_Renderer styles never touch it.  video_shutdown() calls
+  // video_gpu_shutdown() for all of them (no-op when device is null).
 
   // Triple-buffer the CPC frame so the Z80 thread never blocks on render.  Only
   // the threaded (GUI) path uses the ring; the headless fallback is
@@ -3326,9 +3289,7 @@ void controller_close(SDL_JoystickID id) {
   }
   fprintf(stderr, "Closed controller in slot %d\n", slot);
 }
-}  // namespace
 
-namespace {
 int joysticks_init() {
   if (CPC.joysticks == 0) {
     return 0;
@@ -4556,35 +4517,25 @@ bool userConfirmsQuitWithoutSaving() {
                     .result();
   return result == pfd::button::yes;
 }
-}  // namespace
 
-namespace {
 void showGui();
-}  // namespace
-namespace {
+
 void showVKeyboard();
-}  // namespace
-namespace {
+
 void showVJoystick();
-}  // namespace
-namespace {
+
 void dumpSnapshot();
-}  // namespace
-namespace {
+
 void loadSnapshot();
-}  // namespace
-namespace {
+
 void showVKeyboard() {
   imgui_state.show_vkeyboard = !imgui_state.show_vkeyboard;
 }
-}  // namespace
-namespace {
+
 void showVJoystick() {
   imgui_state.show_vjoystick = !imgui_state.show_vjoystick;
 }
-}  // namespace
 
-namespace {
 // F12 / Tools ▸ DevTools: verbose logging and the debugger UI go together.
 // Hiding the debugger also closes its windows, showing it reopens them.
 void toggle_debug_mode() {
@@ -5050,9 +5001,7 @@ void dumpSnapshot() {
     ipc_mru_stage(&t_CPC::mru_snaps, path);
   }
 }
-}  // namespace
 
-namespace {
 // The latest quick snapshot in the folder they go to; empty when there is
 // none. The names carry the time, so the last one is the newest.
 std::string newest_quick_snapshot() {
@@ -5327,9 +5276,7 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   SDL_Quit();
 #endif
 }
-}  // namespace
 
-namespace {
 // The main thread's teardown: writes back every unsaved write unless the user
 // was asked and chose to drop them.
 [[noreturn]] void quitNow(int returnCode, bool user_was_asked);
@@ -5506,9 +5453,9 @@ void publish_frame_stats() {
   dwFrameCount = 0;
   perfTicksTargetFPS = perfNow + perfFreq;
 
-  // U1 baseline: average time/frame the Z80 was blocked in
-  // wait_consumed() waiting for render, and the % of wall-clock spent
-  // blocked. Both fall to ~0 once the Z80 no longer waits on render.
+  // Average time/frame the Z80 thread spent waking the render thread, and
+  // its % of wall-clock. It never waits for a frame to be drawn, so both are
+  // ~0.
   double const render_wait_ms =
       dwFPS ? static_cast<double>(g_render_wait_accum) * 1000.0 /
                   static_cast<double>(perfFreq) / dwFPS
@@ -6092,7 +6039,7 @@ void z80_thread_main() {
 // One iteration of the GUI render path (non-headless).  Pulls the latest
 // published frame and presents it (or shows the paused overlay), pumping SDL
 // events while waiting so the macOS run loop stays alive.  Extracted so it can
-// be driven both from the main loop and (Phase 2) from a CADisplayLink/run-loop
+// be driven both from the main loop and from a CADisplayLink/run-loop
 // tick during native-menu tracking.  Returns true if the caller should skip the
 // rest of its loop iteration (the quit path, which must not run the deferred
 // video-reinit check).
@@ -6148,10 +6095,8 @@ bool render_one_frame() {
   // Poll for the Z80 frame signal, pumping SDL events between attempts.
   // On macOS+Metal the Cocoa run loop must stay alive for CADisplayLink
   // and drawable-completion callbacks to fire; a bare condvar wait
-  // starves it, causing SDL_RenderPresent / SDL_GL_SwapWindow to hang
-  // indefinitely for video styles that spend time in Phase A before the
-  // GPU call (CRT Basic/Full with GL shaders, SDL swscale with pixel
-  // filters).
+  // starves it, and the present can then hang for the styles that spend
+  // time in phase A before the GPU call (the CPU pixel filters).
   bool skip = false;
   while (!g_frame_signal.try_wait_ready_for(1, skip)) {
     SDL_PumpEvents();  // keep macOS/Metal run loop alive
@@ -6194,12 +6139,8 @@ bool render_one_frame() {
   present_frame_with_osd();
   uint64_t const displayStart = host_perf_counter();
   video_display();  // Phase A: texture upload + ImGui render (~3ms)
-  // NOTE: the old "partial audio push before the Phase B stall" lived here. It
-  // was safe only because the blocking handshake parked the Z80 during render;
-  // post-decouple the Z80 runs free and owns the audio buffer, so touching it
-  // here would be a data race. It is also redundant — the Z80 feeds the audio
-  // queue itself once per frame at a steady 50 Hz and never stalls on present.
-  // Removed.
+  // No audio from here: the Z80 thread runs meanwhile, owns the audio buffer
+  // and feeds the queue itself once per frame.
   // Main-thread-only housekeeping
   if (g_m4_http.is_running()) g_m4_http.drain_pending();
   if (m4board_take_reset_request()) emulator_reset();
@@ -6216,7 +6157,7 @@ bool render_one_frame() {
   }
 #endif
   // If quit was requested (e.g. KONCPC_EXIT from the Z80 thread), skip
-  // video_display_b() which hangs indefinitely for OpenGL styles (7-19).  The
+  // video_display_b(): it can wait on a display that no longer answers.  The
   // Z80 loop has seen the quit flag and will exit; on the next main-loop
   // iteration SDL_EVENT_QUIT will reach the event handler and doCleanUp() joins
   // the (already-exited) Z80 thread.  Signal the caller to skip its tail.
@@ -6248,7 +6189,7 @@ bool render_one_frame() {
 }
 }  // namespace
 
-// Phase 2: present the latest published frame from a native-menu tracking
+// Present the latest published frame from a native-menu tracking
 // driver (macos_menu.mm CFRunLoopTimer in NSEventTrackingRunLoopMode).  A
 // native NSMenu suspends the main loop, but the Z80 keeps producing frames
 // (decoupled), so this tick just copies the newest published buffer to the
@@ -7237,10 +7178,10 @@ int koncpc_main(int argc, char** argv) {
       }
     }
     // ---- Non-headless: Z80 thread (z80_thread_main) handles emulation ----
-    // Render thread waits for frame signal, does Phase A, releases Z80, then
-    // Phase B.
+    // The render thread waits for the frame signal, then draws (phases A and
+    // B, video_host.h) while the Z80 thread runs the next frame.
     if (!g_headless) {
-      // One render iteration (extracted so a Phase-2 menu-tracking driver can
+      // One render iteration (extracted so the menu-tracking driver can
       // call it too).  Returns true on the quit path → skip the rest of the
       // loop body (the deferred video-reinit check below).
       if (render_one_frame()) continue;
@@ -7276,17 +7217,14 @@ int koncpc_main(int argc, char** argv) {
     }
 
     // Deferred video plugin switch (triggered by Options combo).
-    // Lightweight path swaps CRT resources only; full path tears down
-    // window/GL.
     if (imgui_state.video_reinit_pending) {
       imgui_state.video_reinit_pending = false;
-      if (!video_try_lightweight_switch()) {
-        // Full reinit — preserve window geometry so bars don't shrink the image
-        int saved_w = 0, saved_h = 0, saved_x = 0, saved_y = 0;
-        if (mainSDLWindow) {
-          SDL_GetWindowSize(mainSDLWindow, &saved_w, &saved_h);
-          SDL_GetWindowPosition(mainSDLWindow, &saved_x, &saved_y);
-        }
+      // Preserve window geometry so bars don't shrink the image
+      int saved_w = 0, saved_h = 0, saved_x = 0, saved_y = 0;
+      if (mainSDLWindow) {
+        SDL_GetWindowSize(mainSDLWindow, &saved_w, &saved_h);
+        SDL_GetWindowPosition(mainSDLWindow, &saved_x, &saved_y);
+      }
         // Quiesce the Z80 thread before tearing down video: video_shutdown()
         // frees the triple-buffer ring, and the Z80 writes into / publishes
         // those buffers (back_surface == a ring buffer). Freeing them while the
@@ -7328,7 +7266,6 @@ int koncpc_main(int argc, char** argv) {
           audio_resume();
           lease.restore_run_state();
         }
-      }
     }
 
 #endif  // KONCPC_SDL: fullscreen and video-plugin switches
