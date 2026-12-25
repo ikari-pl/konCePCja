@@ -491,7 +491,8 @@ void resp_ints(plotter_state* s, std::initializer_list<float> values) {
 void answer_query(plotter_state* s, char m1) {
   switch (m1) {
     case 'S':
-      resp_push(s, "16\r");  // Ready
+      // ready (16), and 32 while an error waits for OE
+      resp_push(s, s->error != 0 ? "48\r" : "16\r");
       return;
     case 'D':
       resp_push(s, "0,0,10900,7650\r");  // plottable area, A4

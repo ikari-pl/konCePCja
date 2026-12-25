@@ -86,7 +86,7 @@ included):
 
 | Query | Response |
 |-------|----------|
-| `OS;` | `16\r` (Ready; always; the other bits are not modeled) |
+| `OS;` | `16\r` (ready), `48\r` while an error waits for `OE;` or `IN;`; the other bits are not modeled |
 | `OD;` | `0,0,10900,7650\r` |
 | `OI;` | `7470A\r` |
 | `OA;` | pen position in plotter units and 1 when it is down: `x,y,p\r` |

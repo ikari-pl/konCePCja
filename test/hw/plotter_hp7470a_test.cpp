@@ -490,6 +490,10 @@ TEST(PlotterHp7470a, RespondsToPositionScaleAndErrorQueries) {
   EXPECT_EQ(query(rig, "IN;VS10;OE;"), "0\r") << "a known instruction";
   EXPECT_EQ(query(rig, "QQ1;AA1;OE;"), "1\r") << "the first error stays";
   EXPECT_EQ(query(rig, "OE;"), "0\r") << "read once";
+  EXPECT_EQ(query(rig, "QQ1;OS;"), "48\r") << "ready, with an error to read";
+  EXPECT_EQ(query(rig, "OS;"), "48\r") << "OS does not clear it";
+  EXPECT_EQ(query(rig, "OE;"), "1\r");
+  EXPECT_EQ(query(rig, "OS;"), "16\r");
   EXPECT_EQ(query(rig, "AA1;OE;"), "2\r");
 }
 
