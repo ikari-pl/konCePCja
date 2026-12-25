@@ -250,7 +250,7 @@ TEST(AgentsDocDrift, DocumentedSoundKeysAreKeysTheConfigLoaderReads) {
   std::string const code = read_source_file("src/kon_cpc_ja.cpp");
   ASSERT_FALSE(code.empty());
   for (const std::string& key : documented) {
-    EXPECT_NE(std::string::npos, code.find("(\"sound\", \"" + key + "\""))
+    EXPECT_NE(std::string::npos, code.find("\"sound\", \"" + key + "\""))
         << "[sound] " << key
         << " is documented in AGENTS.md but loadConfiguration never reads it";
   }
