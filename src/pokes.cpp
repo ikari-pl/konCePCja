@@ -1,17 +1,16 @@
 #include "pokes.h"
 
 #include <algorithm>
-#include <fstream>
 #include <sstream>
 #include <string>
+
+#include "fileutils.h"
 
 PokeManager g_poke_manager;
 
 std::string PokeManager::load(const std::string& path) {
-  std::ifstream f(path);
-  if (!f.is_open()) return "cannot open file";
-  std::string const content((std::istreambuf_iterator<char>(f)),
-                            std::istreambuf_iterator<char>());
+  std::string content;
+  if (!file_read_all(path, content)) return "cannot read file";
   return load_from_string(content);
 }
 

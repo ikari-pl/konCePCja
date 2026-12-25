@@ -9,7 +9,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <iterator>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -27,6 +26,7 @@
 #include "disk_format.h"
 #include "disk_sector_editor.h"
 #include "drive_sounds.h"
+#include "fileutils.h"
 #include "gfx_finder.h"
 #include "hw_views.h"
 #include "imgui.h"
@@ -2631,16 +2631,12 @@ void DevToolsUI::render_disc_tools() {
                 static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
 
             // Read host file
-            std::ifstream f(host_path, std::ios::binary);
-            if (!f) {
-              imgui_toast_error("Cannot open: " + host_path);
+            std::string content;
+            if (!file_read_all(host_path, content)) {
+              imgui_toast_error("Cannot read: " + host_path);
               return;
             }
-            // clang-tidy FP — variable is mutated
-            // (out-param/compound-assign/loop/reference)
-            // NOLINTNEXTLINE(misc-const-correctness)
-            std::vector<uint8_t> const data((std::istreambuf_iterator<char>(f)),
-                                            std::istreambuf_iterator<char>());
+            std::vector<uint8_t> const data(content.begin(), content.end());
 
             // Convert filename to CPC 8.3
             auto fname = std::filesystem::path(host_path).filename().string();
@@ -2751,6 +2747,12 @@ void DevToolsUI::render_disc_tools() {
                 }
                 f.write(reinterpret_cast<const char*>(data.data()),
                         static_cast<std::streamsize>(data.size()));
+                f.close();
+                if (!f) {
+                  imgui_toast_error("Cannot write: " +
+                                    std::string(filelist[0]));
+                  return;
+                }
                 imgui_toast_success("Exported: " + self->dt_export_display_);
               },
               this, mainSDLWindow, ef, 1, fe.display_name.c_str());
@@ -4597,6 +4599,18 @@ void DevToolsUI::render_assembler() {
   }
 
   // File operations with browse buttons
+  auto const load_source = [&] {
+    std::string content;
+    if (has_path_traversal(asm_path_)) {
+      asm_status_ = "Error: path traversal not allowed";
+    } else if (!file_read_all(asm_path_, content)) {
+      asm_status_ = "Error: cannot read file";
+    } else {
+      ed.SetText(content);
+      asm_status_ = "Loaded " + std::to_string(content.size()) + " bytes";
+      asm_errors_.clear();
+    }
+  };
   ImGui::SameLine(0, 16.0f);
   if (ImGui::Button("...##asm_open")) {
     auto result =
@@ -4605,39 +4619,14 @@ void DevToolsUI::render_assembler() {
             .result();
     if (!result.empty()) {
       snprintf(asm_path_, sizeof(asm_path_), "%s", result[0].c_str());
-      // Auto-load
-      if (!has_path_traversal(asm_path_)) {
-        std::ifstream f(asm_path_);
-        if (f.good()) {
-          std::string const content((std::istreambuf_iterator<char>(f)),
-                                    std::istreambuf_iterator<char>());
-          ed.SetText(content);
-          asm_status_ = "Loaded " + std::to_string(content.size()) + " bytes";
-          asm_errors_.clear();
-        }
-      }
+      load_source();  // Auto-load
     }
   }
   ImGui::SameLine();
   ImGui::SetNextItemWidth(ui_dpi_px(200.0f));
   ImGui::InputText("##asm_path", asm_path_, sizeof(asm_path_));
   ImGui::SameLine();
-  if (ImGui::Button("Load")) {
-    if (has_path_traversal(asm_path_)) {
-      asm_status_ = "Error: path traversal not allowed";
-    } else {
-      std::ifstream f(asm_path_);
-      if (f.good()) {
-        std::string const content((std::istreambuf_iterator<char>(f)),
-                                  std::istreambuf_iterator<char>());
-        ed.SetText(content);
-        asm_status_ = "Loaded " + std::to_string(content.size()) + " bytes";
-        asm_errors_.clear();
-      } else {
-        asm_status_ = "Error: cannot open file";
-      }
-    }
-  }
+  if (ImGui::Button("Load")) load_source();
   ImGui::SameLine();
   if (ImGui::Button("Save")) {
     if (asm_path_[0] == '\0') {
