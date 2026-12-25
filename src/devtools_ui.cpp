@@ -262,6 +262,7 @@ void DevToolsUI::navigate_disassembly(word addr) {
   disasm_follow_pc_ = false;
   disasm_goto_value_ = addr;
   disasm_scroll_pending_ = true;
+  disasm_scroll_ratio_ = 0.3f;
   snprintf(disasm_goto_addr_, sizeof(disasm_goto_addr_), "%04X", addr);
 }
 
@@ -694,7 +695,7 @@ void DevToolsUI::disasm_cache_record_pc() {
   // Cache the disassembled instruction at PC. A remote core's PC is
   // recorded as each refresh brings it (after every stop, and while it
   // runs), from the bytes fetched with it: never from bytes not fetched yet.
-  if (disasm_cache_.count(pc)) return;
+  if (disasm_cached(pc) != nullptr) return;
   if (!t_->known(dbg::View::kCpu, pc, 4)) return;
   // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
@@ -704,7 +705,105 @@ void DevToolsUI::disasm_cache_record_pc() {
   auto line = t_->disassemble(pc, dc, eps);
   int len = line.Size();
   if (len <= 0) len = 1;
-  disasm_cache_[pc] = {line.instruction_, static_cast<uint8_t>(len)};
+  CachedInsn insn{line.instruction_, static_cast<uint8_t>(len), {}};
+  for (size_t i = 0; i < insn.bytes.size(); i++)
+    insn.bytes[i] = t_->read(dbg::View::kCpu, static_cast<word>(pc + i));
+  disasm_cache_[pc] = std::move(insn);
+}
+
+const DevToolsUI::CachedInsn* DevToolsUI::disasm_cached(word addr) {
+  auto const it = disasm_cache_.find(addr);
+  if (it == disasm_cache_.end()) return nullptr;
+  CachedInsn const& insn = it->second;
+  size_t const len = std::min<size_t>(insn.length, insn.bytes.size());
+  // Bytes a remote core has not sent again yet do not contradict it.
+  if (t_->known(dbg::View::kCpu, addr, static_cast<std::uint32_t>(len))) {
+    for (size_t i = 0; i < len; i++) {
+      if (t_->read(dbg::View::kCpu, static_cast<word>(addr + i)) !=
+          insn.bytes[i]) {
+        disasm_cache_.erase(it);
+        return nullptr;
+      }
+    }
+  }
+  return &insn;
+}
+
+word DevToolsUI::disassembly_anchor() {
+  if (!disasm_follow_pc_ && disasm_goto_value_ >= 0)
+    return static_cast<word>(disasm_goto_value_);
+  return t_->regs().PC.w.l;
+}
+
+void DevToolsUI::disasm_show(word addr, float ratio) {
+  disasm_goto_value_ = addr;
+  disasm_follow_pc_ = false;
+  disasm_scroll_pending_ = true;
+  disasm_scroll_ratio_ = ratio;
+}
+
+std::vector<DevToolsUI::DisasmLine> DevToolsUI::disassembly_lines(word anchor,
+                                                                  int count) {
+  dbg::IDebugTarget& t = *t_;
+  bool const lacks = t.may_lack_bytes();
+  std::vector<DisasmLine> lines;
+  lines.reserve(count);
+  // clang-tidy FP — variable is mutated
+  // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
+  DisassembledCode dc;
+  std::vector<dword> eps;
+  // Start a few instructions early, so that the anchor is not the top line.
+  int before = 16;  // bytes left to the anchor; 0 from there on
+  word addr = static_cast<word>(anchor - before);
+
+  for (int i = 0; i < count; i++) {
+    DisasmLine entry;
+    entry.addr = addr;
+    entry.label = t.symbol_at(addr);
+    int len = 1;
+    std::optional<DataArea> const da = g_data_areas.find(addr);
+    if (da && lacks && !t.known(dbg::View::kCpu, addr, 1)) {
+      // Not fetched from the core yet (the window just moved).
+      entry.text = "...";
+    } else if (da) {
+      entry.is_data_area = true;
+      int const remaining =
+          static_cast<int>(da->end) - static_cast<int>(addr) + 1;
+      int buf_len = std::min(remaining, (da->type == DataType::TEXT) ? 64 : 8);
+      if (before > 0) buf_len = std::min(buf_len, before);
+      uint8_t membuf[64];
+      for (int mi = 0; mi < buf_len; mi++)
+        membuf[mi] = t.read(dbg::View::kCpu, static_cast<word>(addr + mi));
+      len = 0;
+      entry.text =
+          DataAreaManager::format_area(*da, addr, membuf, buf_len, &len);
+    } else if (const CachedInsn* const insn = disasm_cached(addr)) {
+      entry.text = insn->text;
+      len = insn->length;
+    } else if (lacks && !t.known(dbg::View::kCpu, addr, 4)) {
+      entry.text = "...";
+    } else {
+      // Not cached: only the addresses PC has visited are.
+      auto const line = t.disassemble(addr, dc, eps);
+      entry.text = line.instruction_;
+      len = line.Size();
+    }
+    len = std::max(len, 1);
+    if (before > 0 && len > before) {
+      len = before;
+      uint8_t bytes[16];
+      for (int bi = 0; bi < len; bi++)
+        bytes[bi] = t.read(dbg::View::kCpu, static_cast<word>(addr + bi));
+      DataArea const rest{addr, static_cast<uint16_t>(addr + len - 1),
+                          DataType::BYTES, ""};
+      entry.text = DataAreaManager::format_area(rest, addr, bytes, len);
+    }
+    before = std::max(before - len, 0);
+    addr = static_cast<word>(addr + len);
+    lines.push_back(std::move(entry));
+  }
+  return lines;
 }
 
 void DevToolsUI::refresh_breakpoint_snapshots() {
@@ -774,9 +873,7 @@ void DevToolsUI::render_disassembly() {
                              ImGuiInputTextFlags_EnterReturnsTrue)) {
       unsigned long addr;
       if (parse_hex(disasm_goto_addr_, &addr, 0xFFFF)) {
-        disasm_goto_value_ = static_cast<int>(addr);
-        disasm_follow_pc_ = false;
-        disasm_scroll_pending_ = true;
+        disasm_show(static_cast<word>(addr), 0.3f);
       }
     }
     ImGui::Separator();
@@ -801,23 +898,26 @@ void DevToolsUI::render_disassembly() {
   ImGui::SameLine();
 
   // Determine the center address
-  word center_pc = t.regs().PC.w.l;
+  word const center_pc = disassembly_anchor();
   bool const follow = disasm_follow_pc_ || disasm_goto_value_ < 0;
-  if (!disasm_follow_pc_ && disasm_goto_value_ >= 0) {
-    center_pc = static_cast<word>(disasm_goto_value_);
-  }
+  float const line_h = ImGui::GetTextLineHeightWithSpacing();
+  // Always more than fits: up to 16 lines above the centre, a view full, and
+  // some to scroll down to.
+  int const line_count = std::max(
+      48, static_cast<int>(ImGui::GetContentRegionAvail().y / line_h) + 22);
   {
-    // What a cached target fetches (a no-op locally): 48 lines from 16 bytes
+    // What a cached target fetches (a no-op locally): the lines from 16 bytes
     // before the centre, at most 4 bytes each, and a text data area reads
     // 64. Following PC, the range moves with the PC of the refresh; the
     // bytes at PC feed the execution-trace cache.
-    constexpr std::uint32_t kShownBytes = 16 + (48 * 4) + 64;
+    std::uint32_t const shown_bytes =
+        16 + (static_cast<std::uint32_t>(line_count) * 4) + 64;
     if (follow) {
-      t.want({dbg::View::kCpu, dbg::Anchor::kPc, -16, kShownBytes,
+      t.want({dbg::View::kCpu, dbg::Anchor::kPc, -16, shown_bytes,
               live_disassembly_});
     } else {
       t.want({dbg::View::kCpu, dbg::Anchor::kAbsolute,
-              static_cast<int>(static_cast<word>(center_pc - 16)), kShownBytes,
+              static_cast<int>(static_cast<word>(center_pc - 16)), shown_bytes,
               live_disassembly_});
       t.want({dbg::View::kCpu, dbg::Anchor::kPc, 0, 4, live_disassembly_});
     }
@@ -840,79 +940,8 @@ void DevToolsUI::render_disassembly() {
   // Record current PC into the execution-trace cache
   disasm_cache_record_pc();
 
-  constexpr int NUM_LINES = 48;
-
-  struct DisasmEntry {
-    word addr;
-    std::string text;
-    std::string label;
-    bool is_data_area = false;
-  };
-  std::vector<DisasmEntry> lines;
-  lines.reserve(NUM_LINES);
-
-  // Start a few instructions before center_pc so it appears in the upper
-  // portion.
-  word const start_addr = center_pc - 16;
-
-  word addr = start_addr;
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  DisassembledCode dummy_dc;
-  std::vector<dword> dummy_eps;
-
-  for (int i = 0; i < NUM_LINES; i++) {
-    DisasmEntry entry;
-    entry.addr = addr;
-
-    // Check for symbol at this address
-    entry.label = t.symbol_at(addr);
-
-    // Check if this address is in a data area
-    std::optional<DataArea> const da = g_data_areas.find(addr);
-    if (da && lacks && !t.known(dbg::View::kCpu, addr, 1)) {
-      // Not fetched from the core yet (the window just moved).
-      entry.text = "...";
-      addr = (addr + 1) & 0xFFFF;
-    } else if (da) {
-      entry.is_data_area = true;
-      int const remaining =
-          static_cast<int>(da->end) - static_cast<int>(addr) + 1;
-      int const max_bytes = (da->type == DataType::TEXT) ? 64 : 8;
-      int const buf_len = std::min(remaining, max_bytes);
-      uint8_t membuf[64];
-      for (int mi = 0; mi < buf_len; mi++)
-        membuf[mi] = t.read(dbg::View::kCpu, static_cast<word>(addr + mi));
-      int line_bytes = 0;
-      entry.text =
-          DataAreaManager::format_area(*da, addr, membuf, buf_len, &line_bytes);
-      if (line_bytes <= 0) line_bytes = 1;
-      addr = (addr + line_bytes) & 0xFFFF;
-    } else {
-      // Check execution-trace cache first
-      auto it = disasm_cache_.find(addr);
-      if (it != disasm_cache_.end()) {
-        entry.text = it->second.text;
-        int len = it->second.length;
-        if (len <= 0) len = 1;
-        addr = (addr + len) & 0xFFFF;
-      } else if (lacks && !t.known(dbg::View::kCpu, addr, 4)) {
-        // Not fetched from the core yet (the window just moved).
-        entry.text = "...";
-        addr = (addr + 1) & 0xFFFF;
-      } else {
-        // Cache miss — disassemble (but don't cache: we only cache PC-visited
-        // addrs)
-        auto line = t.disassemble(addr, dummy_dc, dummy_eps);
-        entry.text = line.instruction_;
-        int len = line.Size();
-        if (len <= 0) len = 1;
-        addr = (addr + len) & 0xFFFF;
-      }
-    }
-    lines.push_back(std::move(entry));
-  }
+  std::vector<DisasmLine> const lines =
+      disassembly_lines(center_pc, line_count);
 
   // The target's lists: this process's, or a remote core's copy.
   refresh_breakpoint_snapshots();
@@ -954,9 +983,23 @@ void DevToolsUI::render_disassembly() {
   // gutter toggles a breakpoint. Persisted across frames via static.
   static int disasm_selected_addr = -1;
 
+  if (disasm_scroll_pending_) {
+    int rows = 0;  // above the target; a label has a row of its own
+    for (const DisasmLine& line : lines) {
+      if (line.addr == center_pc) break;
+      rows += line.label.empty() ? 1 : 2;
+    }
+    ImGui::SetNextWindowScroll(
+        ImVec2(-1, std::max(0.0f, (static_cast<float>(rows) * line_h) -
+                                      (ImGui::GetContentRegionAvail().y *
+                                       disasm_scroll_ratio_))));
+  }
+
   if (ImGui::BeginChild("##disasm_scroll", ImVec2(0, 0),
                         ImGuiChildFlags_Borders)) {
-    int scroll_to_idx = -1;
+    // The first frame of the child has no height to scroll in yet.
+    if (ImGui::GetScrollMaxY() > 0) disasm_scroll_pending_ = false;
+    int top_idx = 0;  // the first line not scrolled off the top
 
     // Fixed-width gutter so rows never reflow whether or not a BP marker shows.
     const float gutter_w = ImGui::GetFrameHeight();
@@ -964,6 +1007,9 @@ void DevToolsUI::render_disassembly() {
     word const pc_now = t.regs().PC.w.l;
     for (int i = 0; i < static_cast<int>(lines.size()); i++) {
       const auto& entry = lines[i];
+      if (ImGui::GetCursorPosY() - ImGui::GetStyle().WindowPadding.y <
+          ImGui::GetScrollY() - 1.0f)
+        top_idx = std::min(i + 1, static_cast<int>(lines.size()) - 1);
       bool const is_pc = (entry.addr == pc_now);
       // clang-tidy FP — variable is mutated
       // (out-param/compound-assign/loop/reference)
@@ -1098,8 +1144,7 @@ void DevToolsUI::render_disassembly() {
           }
         }
         if (ImGui::MenuItem("Goto this address")) {
-          disasm_goto_value_ = entry.addr;
-          disasm_follow_pc_ = false;
+          disasm_show(entry.addr, 0.3f);
           snprintf(disasm_goto_addr_, sizeof(disasm_goto_addr_), "%04X",
                    entry.addr);
         }
@@ -1149,20 +1194,33 @@ void DevToolsUI::render_disassembly() {
       if (is_pc && disasm_follow_pc_) {
         ImGui::SetScrollHereY(0.3f);
       }
-
-      // Track goto target for one-shot scroll
-      if (disasm_scroll_pending_ && disasm_goto_value_ >= 0 &&
-          entry.addr == static_cast<word>(disasm_goto_value_)) {
-        scroll_to_idx = i;
-      }
     }
 
-    // one-shot scroll to goto target
-    if (disasm_scroll_pending_ && scroll_to_idx >= 0) {
-      float const item_height = ImGui::GetTextLineHeightWithSpacing();
-      ImGui::SetScrollY((scroll_to_idx * item_height) -
-                        (ImGui::GetWindowHeight() * 0.3f));
-      disasm_scroll_pending_ = false;
+    // The list is a stretch of memory around one address. Scrolled past either
+    // end of it, or by the page keys, that address moves.
+    int const page =
+        std::max(1, static_cast<int>(ImGui::GetWindowHeight() / line_h) - 2);
+    bool const past_top = ImGui::GetScrollY() <= 0;
+    bool const past_end = ImGui::GetScrollY() >= ImGui::GetScrollMaxY();
+    float const wheel = ImGui::IsWindowHovered() && !ImGui::GetIO().KeyCtrl
+                            ? ImGui::GetIO().MouseWheel
+                            : 0.0f;
+    if (disasm_scroll_pending_) {
+      // Not where it was sent yet.
+    } else if ((wheel < 0 && (past_end || disasm_follow_pc_)) ||
+               (wheel > 0 && !past_top && disasm_follow_pc_)) {
+      disasm_show(lines[top_idx].addr, 0.0f);
+    } else if (wheel > 0 && past_top) {
+      disasm_show(lines[0].addr, 0.0f);
+    } else if (ImGui::Shortcut(ImGuiKey_PageDown, ImGuiInputFlags_Repeat)) {
+      int const last = static_cast<int>(lines.size()) - 1;
+      disasm_show(lines[std::min(top_idx + page, last)].addr, 0.0f);
+    } else if (ImGui::Shortcut(ImGuiKey_PageUp, ImGuiInputFlags_Repeat)) {
+      // Above the list nothing is decoded: two bytes a line come close.
+      int const above = std::max(page - top_idx, 0);
+      disasm_show(static_cast<word>(lines[std::max(top_idx - page, 0)].addr -
+                                    (above * 2)),
+                  0.0f);
     }
   }
   ImGui::EndChild();

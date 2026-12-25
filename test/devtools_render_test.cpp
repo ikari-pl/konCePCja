@@ -1567,6 +1567,98 @@ TEST(LocalDebugTargetWrites, EditsLandOnTheMachine) {
 
 // The Disassembly gutter adds and removes a breakpoint through the target,
 // on the machine of this process (z80's list).
+// An instruction, or a data area's line, that runs across PC used to hide the
+// one at PC: there was no line there to mark or to scroll to.
+TEST_F(DevToolsRenderTest, DisassemblyAlwaysHasALineAtThePc) {
+  gui_.frame([this] { dt_.render(); });
+  g_data_areas.clear_all();
+  // LD BC,&3E01: the &3E is where PC is, so decoding from before it swallows
+  // the LD A,&10 there.
+  word const pc = 0x8001;
+  membank_write[2][0] = 0x01;
+  membank_write[2][1] = 0x3E;
+  membank_write[2][2] = 0x10;
+  auto const line_at = [this](word at) {
+    for (const auto& line : dt_.disassembly_lines(at, 48))
+      if (line.addr == at) return line.text;
+    return std::string("no line");
+  };
+  EXPECT_EQ("ld a,$10", line_at(pc));
+  g_data_areas.mark(0x7FFD, 0x8000, DataType::BYTES);
+  EXPECT_EQ("ld a,$10", line_at(pc));
+  g_data_areas.mark(0x7FF8, 0x8010, DataType::TEXT);
+  auto const lines = dt_.disassembly_lines(pc, 48);
+  EXPECT_TRUE(std::any_of(lines.begin(), lines.end(),
+                          [pc](const auto& line) { return line.addr == pc; }));
+  g_data_areas.clear_all();
+}
+
+// The cache keeps what PC ran over; code written there since shows as it is.
+TEST_F(DevToolsRenderTest, DisassemblyFollowsCodeThatChanged) {
+  z80.PC.w.l = 0x8000;
+  membank_write[2][0] = 0x3E;
+  membank_write[2][1] = 0x10;
+  dt_.toggle_window("disassembly");
+  gui_.settled_frames([this] { dt_.render(); });
+  auto const at_pc = [this] {
+    for (const auto& line : dt_.disassembly_lines(0x8000, 48))
+      if (line.addr == 0x8000) return line.text;
+    return std::string("no line");
+  };
+  EXPECT_EQ("ld a,$10", at_pc());
+  z80.PC.w.l = 0x9000;  // moved on, the line stays in view
+  gui_.settled_frames([this] { dt_.render(); });
+  membank_write[2][1] = 0x20;
+  EXPECT_EQ("ld a,$20", at_pc());
+  membank_write[2][0] = 0xC9;
+  EXPECT_EQ("ret", at_pc());
+}
+
+TEST_F(DevToolsRenderTest, DisassemblyScrollsOnThroughMemory) {
+  z80.PC.w.l = 0x8000;
+  dt_.toggle_window("disassembly");
+  gui_.settled_frames([this] { dt_.render(); });
+  ImGuiWindow* const win = ImGui::FindWindowByName("Disassembly");
+  ASSERT_NE(win, nullptr);
+  ImGui::GetIO().AddMousePosEvent(win->Pos.x + (win->Size.x * 0.5f),
+                                  win->Pos.y + (win->Size.y * 0.7f));
+  auto const wheel = [this](float dy, int times) {
+    for (int i = 0; i < times; i++) {
+      ImGui::GetIO().AddMouseWheelEvent(0, dy);
+      gui_.frame([this] { dt_.render(); });
+      gui_.frame([this] { dt_.render(); });
+    }
+  };
+  EXPECT_EQ(0x8000, dt_.disassembly_anchor());
+  wheel(-1, 100);
+  word const down = dt_.disassembly_anchor();
+  EXPECT_GT(down, 0x8080);
+  EXPECT_LT(down, 0xA000);
+  wheel(1, 200);
+  EXPECT_LT(dt_.disassembly_anchor(), 0x8000);
+  EXPECT_GT(dt_.disassembly_anchor(), 0x4000);
+
+  dt_.navigate_disassembly(0x8000);
+  gui_.settled_frames([this] { dt_.render(); });
+  EXPECT_EQ(0x8000, dt_.disassembly_anchor());
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows)
+    if (std::string(w->Name).find("##disasm_scroll") != std::string::npos)
+      ImGui::FocusWindow(w);
+  gui_.settled_frames([this] { dt_.render(); });
+  auto const key = [this](ImGuiKey k) {
+    for (bool const down_now : {true, false}) {
+      ImGui::GetIO().AddKeyEvent(k, down_now);
+      gui_.frame([this] { dt_.render(); });
+    }
+    gui_.settled_frames([this] { dt_.render(); });
+  };
+  key(ImGuiKey_PageDown);
+  word const paged = dt_.disassembly_anchor();
+  EXPECT_GT(paged, 0x8000);
+  key(ImGuiKey_PageUp);
+  EXPECT_LT(dt_.disassembly_anchor(), paged);
+}
+
 TEST_F(DevToolsRenderTest, DisassemblyGutterTogglesALocalBreakpoint) {
   z80_clear_breakpoints();
   pin_registers();

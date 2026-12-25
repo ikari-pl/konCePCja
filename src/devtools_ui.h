@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -92,6 +93,19 @@ class DevToolsUI {
 
   // Request cache invalidation — safe to call from any thread.
   // Actual clearing happens on the next render() call (main thread).
+  // One line of the Disassembly window.
+  struct DisasmLine {
+    word addr = 0;
+    std::string text;
+    std::string label;
+    bool is_data_area = false;
+  };
+  // `count` lines, from up to 16 bytes before `anchor`. A line always starts
+  // at `anchor`: what decodes across it is shown as bytes up to there.
+  std::vector<DisasmLine> disassembly_lines(word anchor, int count);
+  // The address the window is showing: PC while it follows PC.
+  word disassembly_anchor();
+
   void disasm_cache_invalidate() { disasm_cache_pending_clear_.store(true); }
 
   // Mark symbol table cache as stale — safe to call from any thread.
@@ -178,13 +192,21 @@ class DevToolsUI {
   char disasm_goto_addr_[8] = "";
   int disasm_goto_value_ = -1;
   bool disasm_scroll_pending_ = false;
+  float disasm_scroll_ratio_ = 0.3f;  // where in the view the target goes
+  // Shows `addr` at `ratio` of the view's height, no longer following PC.
+  void disasm_show(word addr, float ratio);
 
   // Execution-trace disassembly cache: only caches addresses PC has visited.
   // Gives stable, jitter-free display + O(1) lookup for hot code paths.
+  // The bytes are kept to tell when the code under an entry has changed.
   struct CachedInsn {
     std::string text;    // disassembled instruction text
     uint8_t length = 0;  // instruction length in bytes (1-4)
+    std::array<byte, 4> bytes = {};
   };
+  // The entry at `addr`, or null: none, or memory holds other bytes by now
+  // (the entry is dropped then).
+  const CachedInsn* disasm_cached(word addr);
   std::unordered_map<word, CachedInsn> disasm_cache_;
   std::atomic<bool> disasm_cache_pending_clear_{
       false};  // set from any thread, drained in render()
