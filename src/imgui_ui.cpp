@@ -3559,6 +3559,11 @@ void imgui_render_hub_media_row(const HubMediaButtons& media, float width) {
   }
 }
 
+namespace {
+// By CPC.model.
+const char* const kModelNames[] = {"CPC 464", "CPC 664", "CPC 6128", "6128+"};
+}  // namespace
+
 // The F1 pause hub — external linkage: imgui_ui.h exposes it for the
 // headless render tests.
 void imgui_render_menu() {
@@ -3702,8 +3707,6 @@ void imgui_render_menu() {
       "%s", basename_or_dash(media_state(MediaSlot::Cartridge).path).c_str());
   ImGui::NextColumn();
 
-  static const char* const kModelNames[] = {"CPC 464", "CPC 664", "CPC 6128",
-                                            "6128+"};
   const char* model_name =
       (CPC.model < IM_ARRAYSIZE(kModelNames)) ? kModelNames[CPC.model] : "?";
   ImGui::Text("Model:");
@@ -3989,17 +3992,9 @@ void imgui_render_about() {
 // No hardcoded video plugin list — combo is built dynamically from
 // video_plugin_list.
 namespace {
-const char* scale_items[] = {"Fit window", "1x", "1.5x", "2x", "3x"};
-}  // namespace
-namespace {
-const char* cpc_models[] = {"CPC 464", "CPC 664", "CPC 6128", "6128+"};
-}  // namespace
-namespace {
 const char* ram_sizes[] = {"64 KB",  "128 KB", "192 KB", "256 KB",
                            "320 KB", "512 KB", "576 KB", "4160 KB (Yarek 4MB)"};
-}  // namespace
-namespace {
-int ram_size_values[] = {64, 128, 192, 256, 320, 512, 576, 4160};
+static_assert(IM_ARRAYSIZE(ram_sizes) == RAM_SIZE_COUNT, "one label per size");
 }  // namespace
 
 namespace {
@@ -4158,8 +4153,8 @@ void imgui_render_options() {
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
       int model = static_cast<int>(CPC.model);
-      if (ImGui::Combo("CPC Model", &model, cpc_models,
-                       IM_ARRAYSIZE(cpc_models))) {
+      if (ImGui::Combo("CPC Model", &model, kModelNames,
+                       IM_ARRAYSIZE(kModelNames))) {
         CPC.model = model;
       }
 
@@ -4168,7 +4163,7 @@ void imgui_render_options() {
       int ram_idx = find_ram_index(CPC.ram_size);
       if (ImGui::Combo("RAM Size", &ram_idx, ram_sizes,
                        IM_ARRAYSIZE(ram_sizes))) {
-        CPC.ram_size = ram_size_values[ram_idx];
+        CPC.ram_size = RAM_SIZES[ram_idx];
       }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -4403,17 +4398,7 @@ void imgui_render_options() {
         const char* prev_group = nullptr;
         for (size_t i = 0; i < video_plugin_list.size(); i++) {
           if (video_plugin_list[i].hidden) continue;
-          // Determine group from plugin name
-          const char* name = video_plugin_list[i].name;
-          const char* group;
-          if (strncmp(name, "CRT", 3) == 0)
-            group = "GPU — CRT Shaders";
-          else if (strcmp(name, "Direct") == 0 ||
-                   strcmp(name, "Direct (SDL)") == 0 ||
-                   strcmp(name, "OpenGL scaling") == 0)
-            group = "GPU — Direct";
-          else
-            group = "CPU — Software Scalers";
+          const char* group = koncpc_renderer_group(static_cast<int>(i));
           if (!prev_group || strcmp(prev_group, group) != 0) {
             if (prev_group) ImGui::Spacing();
             ImGui::SeparatorText(group);
@@ -4439,12 +4424,13 @@ void imgui_render_options() {
         ImGui::TextDisabled("CRT shaders show in the Classic layout only.");
       }
 
-      // Scale combo: 0 = Fit window, 1-4 = 1x-4x
+      // The index into koncpc_scale_labels().
       // scr_scale 0 means "fit window" (no fixed multiplier).
       int scale_idx = static_cast<int>(CPC.scr_scale);
-      if (scale_idx < 0 || scale_idx > 4) scale_idx = 0;
-      if (ImGui::Combo("Scale", &scale_idx, scale_items,
-                       IM_ARRAYSIZE(scale_items))) {
+      const auto& scale_labels = koncpc_scale_labels();
+      int const scale_count = static_cast<int>(scale_labels.size());
+      if (scale_idx < 0 || scale_idx >= scale_count) scale_idx = 0;
+      if (ImGui::Combo("Scale", &scale_idx, scale_labels.data(), scale_count)) {
         apply_scr_scale(scale_idx);
       }
       if (ImGui::IsItemHovered()) {
