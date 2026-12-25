@@ -79,11 +79,9 @@ runs:
     - name: Build vendored SDL3
       if: steps.cache-sdl.outputs.cache-hit != 'true'
       shell: bash
-      run: |
-        cd vendor/SDL
-        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
-        cmake --build build -j 3
-        cmake --install build
+      env:
+        JOBS: '3'
+      run: scripts/build-sdl.sh
 
     # After the SDL build on purpose: CMake would read CXX="ccache g++" as a
     # compiler named ccache. The makefile honours CXX from the environment.

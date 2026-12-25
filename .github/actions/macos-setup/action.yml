@@ -44,13 +44,11 @@ runs:
     - name: Build vendored SDL3
       if: steps.cache-sdl.outputs.cache-hit != 'true'
       shell: bash
-      run: |
-        cd vendor/SDL
-        # The makefile's MACOSX_DEPLOYMENT_TARGET: a newer SDL would stop the
-        # app loading on the oldest macOS it claims (the cache key says 13).
-        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
-        cmake --build build -j 3
-        cmake --install build
+      env:
+        JOBS: '3'
+        # The cache key above says 13.
+        MACOSX_DEPLOYMENT_TARGET: '13.0'
+      run: scripts/build-sdl.sh
 
     # libpng and libjpeg-turbo, static and for macOS 13: Homebrew's are built
     # for the runner's macOS and the bundle would not load on 13 (the
