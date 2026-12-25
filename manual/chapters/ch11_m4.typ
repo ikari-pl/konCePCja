@@ -41,7 +41,7 @@ Board's `config.cgi` interface, so existing M4 tooling works unchanged:
   [*Request*], [*Action*],
   [`GET /`], [The file-browser web page],
   [`GET /config.cgi?ls=<path>`], [List a directory],
-  [`GET /config.cgi?cd=<path>`], [Change the CPC's current directory],
+  [`GET /config.cgi?cd=<path>`], [Change the CPC's current directory, as `|CD` does; an error if there is no such directory],
   [`GET /config.cgi?run2=<path>`], [Run a file on the CPC],
   [`GET /config.cgi?rm=<path>`], [Delete a file],
   [`GET /config.cgi?mkdir=<path>`], [Create a directory],
@@ -70,7 +70,7 @@ may be refused.
 
 ```
 m4 http status        # is the server running?
-m4 http start / stop  # start or stop it
+m4 http start / stop  # start or stop it (an error if no port is free)
 m4 ports              # list CPC-to-host port mappings
 m4 port set 80 8080   # map CPC port 80 to host port 8080
 ```
@@ -90,6 +90,10 @@ m4_http_port=8080          ; HTTP server port
 m4_bind_ip=127.0.0.1       ; bind address (127.0.0.2 works without root on macOS)
 m4_port_map_0=80:8080:1    ; cpc_port:host_port:user_override
 ```
+
+The server takes the first free port from `m4_http_port` up to nine above it.
+`m4_bind_ip` is an IPv4 address (`localhost` works too); anything else, or an
+address this computer does not have, is replaced by `127.0.0.1`.
 
 #note[
   While the board is enabled its ROM owns the disc jumpblock, so `CAT` and
