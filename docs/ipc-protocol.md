@@ -989,6 +989,15 @@ were written), and a second stop answers `ERR not-recording`. After a stop,
 `status` answers `OK idle`: the stop's reply is the only report of how the
 file ended.
 
+A file that is already at the path stays as it is until the stop. Until then
+a session, WAV or AVI recording is in `<name>.recording-<pid>-<n>.<ext>`
+beside it, and the stop moves that over the old file. When the recording could
+not be written in full, the old file is kept and the `ERR 500` reply names the
+other one. That file also remains after a second signal or a crash. (In a
+folder that takes no new file, the old file is overwritten from the start.)
+A path another recorder is writing is refused; on Windows it is the later stop
+that fails.
+
 Every exit that cleans up (IPC `quit`, `-E`/`--exit-after`, a first
 SIGTERM/SIGINT, a window close) finishes a recording still running, as a
 stop would; a failure is logged. A second signal ends the process at once
@@ -1269,7 +1278,7 @@ Record and replay full emulator sessions (input events + state snapshots).
 
 | Command | Description |
 |---------|-------------|
-| `session record <path>` | Start recording. The file starts with a snapshot of the machine; nothing is written beside it. `ERR 403 path-traversal-blocked` for a path that leads out through `..` (also for `session play`) |
+| `session record <path>` | Start recording. The file starts with a snapshot of the machine; no separate snapshot file is written. A file already at the path is kept until the stop (see [Recording](#recording)). `ERR 403 path-traversal-blocked` for a path that leads out through `..` (also for `session play`) |
 | `session play <path>` | Start playback. Loads the embedded snapshot first. A fitted Silicon Disc has the contents recorded in it during the replay and gets its own back when the replay ends; what the replay writes to it is dropped. A reset or a `snapshot load` ends the replay. However it ends, every key is released. Returns `OK playing from <path> frames=N`. |
 | `session stop` | Stop recording or playback. A recording answers `OK stopped recording (frames=N events=N)`, or `ERR 500 write-failed <reason>` when it has ended but its file is not whole (e.g. the disc is full) |
 | `session status` | `OK state=idle\|recording\|playing frames=N events=N path=...` |

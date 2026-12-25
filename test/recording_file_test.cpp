@@ -4,12 +4,17 @@
 
 #include <gtest/gtest.h>
 
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 
+#include "avi_recorder.h"
+#include "file_size_limit.h"
 #include "wav_recorder.h"
 #include "ym_recorder.h"
 
@@ -96,7 +101,106 @@ TEST_F(RecordingFileTest, ASymlinkStaysOneAndADeviceIsNeverRemoved) {
   file.discard();
   EXPECT_TRUE(fs::is_symlink(at("dangling.wav")));
 }
+
+TEST_F(RecordingFileTest, ARecordingOverAPrivateFileIsPrivateFromTheStart) {
+  put(at("a.wav"), "old");
+  auto const only_me = fs::perms::owner_read | fs::perms::owner_write;
+  fs::permissions(at("a.wav"), only_me);
+  RecordingFile file;
+  FILE* f = file.open(at("a.wav"));
+  ASSERT_NE(f, nullptr);
+  EXPECT_EQ(fs::status(file.work_path()).permissions(), only_me);
+  write(f, "new");
+  EXPECT_EQ(file.commit(), "");
+  EXPECT_EQ(fs::status(at("a.wav")).permissions(), only_me);
+}
+
+TEST_F(RecordingFileTest, AReadOnlyFileIsRefusedAndAReadOnlyFolderIsNot) {
+  put(at("a.wav"), "old");
+  fs::permissions(at("a.wav"), fs::perms::owner_read);
+  RecordingFile file;
+  FILE* f = file.open(at("a.wav"));
+  if (f != nullptr) {
+    fclose(f);
+    file.discard();
+    GTEST_SKIP() << "root may write anything";
+  }
+  EXPECT_EQ(get(at("a.wav")), "old");
+
+  fs::permissions(at("a.wav"), fs::perms::owner_write, fs::perm_options::add);
+  fs::permissions(dir_, fs::perms::owner_read | fs::perms::owner_exec);
+  f = file.open(at("a.wav"));
+  fs::permissions(dir_, fs::perms::owner_all);
+  write(f, "new");
+  file.discard();  // not its file to remove
+  EXPECT_EQ(get(at("a.wav")), "new");
+  EXPECT_EQ(files(), 1);
+}
+
+TEST_F(RecordingFileTest, AFileBeingRecordedIsRefusedToASecondRecorder) {
+  WavRecorder wav;
+  ASSERT_EQ(wav.start(at("a.wav"), 44100, 16, 2), "");
+  RecordingFile second;
+  EXPECT_EQ(second.open(at("a.wav")), nullptr);
+  EXPECT_EQ(errno, EBUSY);
+  wav.stop();
+  EXPECT_EQ(wav.error(), "");
+  EXPECT_EQ(get(at("a.wav")).substr(0, 4), "RIFF");
+  write(second.open(at("a.wav")), "new");
+  EXPECT_EQ(second.commit(), "");
+}
+
+TEST_F(RecordingFileTest, ARecordingWhoseFileIsGoneSaysSo) {
+  RecordingFile file;
+  write(file.open(at("a.wav")), "new");
+  fs::remove(at("a.wav"));
+  EXPECT_NE(file.commit().find("gone"), std::string::npos);
+}
 #endif
+
+TEST_F(RecordingFileTest, ARecordingThatCannotBeMovedIsKeptAndNamed) {
+  put(at("a.wav"), "old");
+  RecordingFile file;
+  write(file.open(at("a.wav")), "new");
+  fs::remove(at("a.wav"));  // a folder in its place takes no rename
+  fs::create_directory(at("a.wav"));
+  EXPECT_NE(file.commit().find(file.work_path()), std::string::npos);
+  EXPECT_EQ(get(file.work_path()), "new");
+}
+
+// The disc fills up part-way: the old file is whole, the new one is not.
+TEST_F(RecordingFileTest, AFailedRecordingDoesNotReplaceTheOldFile) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  put(at("a.wav"), "old");
+  WavRecorder wav;
+  ASSERT_EQ(wav.start(at("a.wav"), 44100, 16, 2), "");
+  {
+    ScopedFileSizeLimit const full(8192);
+    std::vector<uint8_t> const sound(65536);
+    wav.write_samples(sound.data(), static_cast<uint32_t>(sound.size()));
+    wav.stop();
+  }
+  EXPECT_NE(wav.error().find(".recording-"), std::string::npos) << wav.error();
+  EXPECT_EQ(get(at("a.wav")), "old");
+  EXPECT_EQ(files(), 2);
+
+#ifdef HAS_LIBJPEG
+  put(at("a.avi"), "old");
+  AviRecorder avi;
+  ASSERT_EQ(avi.start(at("a.avi"), 85, 44100, 2, 16, 64, 48), "");
+  {
+    ScopedFileSizeLimit const full(8192);
+    std::vector<int16_t> const sound(65536);
+    std::vector<uint8_t> const picture(size_t{64} * 48 * 3);
+    avi.capture_audio_samples(sound.data(), sound.size());
+    avi.capture_video_frame(picture.data());
+    avi.stop();
+  }
+  EXPECT_NE(avi.error().find(".recording-"), std::string::npos) << avi.error();
+  EXPECT_EQ(get(at("a.avi")), "old");
+  EXPECT_EQ(files(), 4);
+#endif
+}
 
 // The recorders keep the old file until they have a whole new one.
 TEST_F(RecordingFileTest, WavAndYmLeaveTheOldFileUntilTheyStop) {

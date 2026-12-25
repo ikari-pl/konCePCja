@@ -36,7 +36,7 @@ std::string YmRecorder::start(const std::string& path) {
   }
 
   // Verify the path is writable by opening it briefly. A file already there
-  // is untouched until stop().
+  // is untouched until stop(), unless its folder takes no new file.
   RecordingFile out;
   FILE* f = out.open(path);
   if (!f) {

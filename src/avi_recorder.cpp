@@ -400,7 +400,7 @@ void AviRecorder::finish_file() {
   }
   close_file();
   if (io_failed_) salvage_file();
-  std::string const kept = out_.commit();
+  std::string const kept = io_failed_ ? out_.keep() : out_.commit();
   if (kept.empty()) return;
   std::scoped_lock const info(info_mutex_);
   error_ += error_.empty() ? kept : "; " + kept;

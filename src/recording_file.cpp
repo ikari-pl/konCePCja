@@ -8,6 +8,10 @@
 #include <string>
 #include <system_error>
 
+#ifndef _WIN32
+#include <sys/file.h>
+#endif
+
 #include "startup_manifest.h"  // startup_manifest_self_pid: the work name
 
 namespace fs = std::filesystem;
@@ -29,6 +33,18 @@ fs::path work_name_for(const fs::path& target) {
   }
 }
 
+// Takes the advisory lock that says a recorder writes this file; closing it
+// lets go. False when another recorder, here or in another process, has it.
+// Windows needs none: it does not replace a file that is open.
+bool claim(FILE* f) {
+#ifdef _WIN32
+  static_cast<void>(f);
+  return true;
+#else
+  return flock(fileno(f), LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK;
+#endif
+}
+
 }  // namespace
 
 FILE* RecordingFile::open(const std::string& path) {
@@ -41,10 +57,14 @@ FILE* RecordingFile::open(const std::string& path) {
     // The move would replace a read-only file: ask the file, not its folder.
     FILE* old = fopen(path.c_str(), "r+b");
     if (old == nullptr) return nullptr;
-    static_cast<void>(fclose(old));                 // nothing was written
+    bool const free = claim(old);
+    static_cast<void>(fclose(old));  // nothing was written
+    if (!free) {
+      errno = EBUSY;
+      return nullptr;
+    }
     fs::path const real = fs::canonical(path, ec);  // a symlink stays one
     target_ = ec ? path : real.string();
-    permissions_ = there.permissions();
     work_ = work_name_for(target_).string();
     created_ = true;
   } else {
@@ -52,7 +72,22 @@ FILE* RecordingFile::open(const std::string& path) {
     created_ = fs::symlink_status(path, ec).type() == fs::file_type::not_found;
   }
   FILE* f = fopen(work_.c_str(), "wb");
-  if (f == nullptr) created_ = false;
+  if (f == nullptr) {
+    created_ = false;
+    // The folder takes no new file, but the old one can be written.
+    if (target_.empty() ||
+        (errno != EACCES && errno != EPERM && errno != EROFS)) {
+      return nullptr;
+    }
+    work_ = target_;
+    target_.clear();
+    f = fopen(work_.c_str(), "wb");
+    if (f == nullptr) return nullptr;
+  } else if (!target_.empty()) {
+    // Before the first byte: who may not read the old one may not read this.
+    fs::permissions(work_, there.permissions(), ec);  // best effort
+  }
+  static_cast<void>(claim(f));
   return f;
 }
 
@@ -64,11 +99,16 @@ std::string RecordingFile::commit() {
   }
   created_ = false;
   if (target_.empty()) return "";
-  fs::permissions(work_, permissions_, ec);  // best effort
   fs::rename(work_, target_, ec);
   if (!ec) return "";
   return "cannot replace " + target_ + ": " + ec.message() +
          "; the recording is in " + work_;
+}
+
+std::string RecordingFile::keep() {
+  created_ = false;
+  if (target_.empty()) return "";
+  return target_ + " is as it was; what was recorded is in " + work_;
 }
 
 void RecordingFile::discard() {

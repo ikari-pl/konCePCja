@@ -294,3 +294,19 @@ TEST_F(SessionRecorderTest, AFailedStartKeepsTheFileThatWasThere) {
   ASSERT_TRUE(rec_.stop_recording()) << rec_.error();
   EXPECT_GT(std::filesystem::file_size(ksr), 65536u);
 }
+
+// Nor does a recording that fails later.
+TEST_F(SessionRecorderTest, AFailedRecordingKeepsTheFileThatWasThere) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "POSIX only";
+  std::string const snap = create_fake_sna();
+  std::string const ksr = (tmp_dir_ / "old.ksr").string();
+  std::ofstream(ksr, std::ios::binary) << "old session";
+  ASSERT_TRUE(rec_.start_recording(ksr, snap));
+  {
+    ScopedFileSizeLimit const limit(1024);
+    for (int i = 0; i < 20000; ++i) rec_.record_frame_sync();
+    EXPECT_FALSE(rec_.stop_recording());
+  }
+  EXPECT_NE(rec_.error().find(".recording-"), std::string::npos);
+  EXPECT_EQ(std::filesystem::file_size(ksr), 11u);
+}

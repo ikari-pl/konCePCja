@@ -3,21 +3,22 @@
  *
  * A path with nothing at it is created and written directly. An existing
  * regular file is left alone while the recording runs: the recording goes to a
- * new file beside it, and commit() moves that over the old one. Anything else
- * (a device, a pipe) is written directly and never removed or replaced.
+ * new file beside it, and commit() moves that over the old one. Only in a
+ * folder that takes no new file is the old one overwritten in place. Anything
+ * else (a device, a pipe) is written directly and never removed or replaced.
  *
- * The caller owns the FILE* and closes it before commit() or discard().
+ * The caller owns the FILE* and closes it before commit(), keep() or discard().
  */
 #pragma once
 
 #include <cstdio>
-#include <filesystem>
 #include <string>
 
 class RecordingFile {
  public:
   // Opens the file to write ("wb"). nullptr with errno set when it cannot; a
-  // file already at `path` is then as it was.
+  // file already at `path` is then as it was. EBUSY: another recorder is
+  // writing that file.
   FILE* open(const std::string& path);
 
   // Where the bytes are until commit().
@@ -28,6 +29,10 @@ class RecordingFile {
   // names it.
   std::string commit();
 
+  // Ends a recording that failed part-way: what there is of it stays, but not
+  // in place of a whole file. Says where it is when that is not `path`.
+  std::string keep();
+
   // Removes the file open() created, and nothing else.
   void discard();
 
@@ -35,5 +40,4 @@ class RecordingFile {
   std::string work_;
   std::string target_;    // the file work_ replaces; empty: none
   bool created_ = false;  // work_ did not exist before open()
-  std::filesystem::perms permissions_ = std::filesystem::perms::unknown;
 };

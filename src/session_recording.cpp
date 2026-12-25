@@ -189,7 +189,7 @@ bool SessionRecorder::stop_recording() {
                (errno != 0 ? strerror(errno) : "I/O error");
     }
     rec_file_ = nullptr;
-    std::string const kept = out_.commit();
+    std::string const kept = error_.empty() ? out_.commit() : out_.keep();
     if (!kept.empty()) error_ += error_.empty() ? kept : "; " + kept;
   }
   state_ = SessionState::IDLE;

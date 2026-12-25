@@ -79,7 +79,7 @@ RecordingStopResult WavRecorder::stop_and_report() {
   errno = 0;
   if (fclose(file_) != 0) fail("cannot close");
   file_ = nullptr;
-  std::string const kept = out_.commit();
+  std::string const kept = error_.empty() ? out_.commit() : out_.keep();
   if (!kept.empty()) error_ += error_.empty() ? kept : "; " + kept;
 
   r.was_recording = true;
