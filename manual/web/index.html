@@ -293,7 +293,7 @@ img{max-width:100%; display:block}
       <div class="dlgrid">
       <a class="dl" href="https://github.com/ikari-pl/konCePCja/releases/latest/download/konCePCja.dmg">
         <span class="os">macOS <span class="arr">&#9656;</span></span>
-        <span class="file">konCePCja.dmg &middot; disk image</span>
+        <span class="file">konCePCja.dmg &middot; Apple Silicon</span>
       </a>
       <a class="dl" href="https://github.com/ikari-pl/konCePCja/releases/latest/download/koncepcja-macos.zip">
         <span class="os">macOS (zip) <span class="arr">&#9656;</span></span>
@@ -316,8 +316,9 @@ img{max-width:100%; display:block}
         <span class="file">.deb &middot; AppImage &middot; x86-64 and ARM64</span>
       </a>
       </div>
-      <p class="dlnote">Every link points at the latest release, so they never go
-      stale. The Linux packages carry the version in their names, so that link
+      <p class="dlnote">Every link points at the newest release that has its file:
+      in the first hour after a release some are still being built, and the link
+      gives you the one before. The Linux packages carry the version in their names, so that link
       opens the release page: take the <code>.deb</code> for Debian and Ubuntu, the
       AppImage for anything else. <a href="https://github.com/ikari-pl/konCePCja/releases">All releases and release notes &#9656;</a></p>
     </div>
@@ -336,13 +337,15 @@ img{max-width:100%; display:block}
 </div>
 
 <script>
-// Fill in the current release version and date.
+// Fill in the current release version and date, and point each download at the
+// newest release that has its file. A release is public before its files are
+// built, so until then /releases/latest/download/ has nothing to serve.
 //
 // Fetched at runtime rather than baked in at build time on purpose: the Pages
 // site rebuilds on push, but releases are cut separately, so a baked-in version
-// would silently go stale between the two. The download links above do not
-// depend on this — they use GitHub’s /releases/latest/download/ permalinks and
-// resolve correctly with JavaScript disabled or the API rate-limited.
+// would silently go stale between the two. With JavaScript disabled or the API
+// rate-limited the links above keep GitHub’s /releases/latest/download/
+// permalinks.
 //
 // sessionStorage cache avoids burning the unauthenticated API rate limit
 // (60 req/hr) on every page view from a single tab.
@@ -351,7 +354,7 @@ img{max-width:100%; display:block}
   var date = document.getElementById('reldate');
   if (!ver) return;
 
-  var CACHE_KEY = 'koncepcja-release-meta';
+  var CACHE_KEY = 'koncepcja-releases';
   var CACHE_TTL  = 10 * 60 * 1000;  // 10 min
 
   function render(tag, publishedAt) {
@@ -364,6 +367,25 @@ img{max-width:100%; display:block}
         });
       }
     }
+  }
+
+  // files: file name -> address, for the files the page links to.
+  function relink(files) {
+    document.querySelectorAll('a.dl').forEach(function (a) {
+      var url = files[a.href.split('/').pop()];
+      if (url) a.href = url;
+    });
+  }
+
+  // The newest address of every file, from releases in the API's order.
+  function newest(releases) {
+    var files = {};
+    releases.forEach(function (rel) {
+      rel.assets.forEach(function (asset) {
+        if (!files[asset.name]) files[asset.name] = asset.browser_download_url;
+      });
+    });
+    return files;
   }
 
   function degrade() {
@@ -380,22 +402,30 @@ img{max-width:100%; display:block}
       var cached = JSON.parse(raw);
       if (cached.t && (Date.now() - cached.t) < CACHE_TTL) {
         render(cached.v, cached.d);
+        relink(cached.f);
         return;
       }
     }
   } catch (_) { /* storage disabled/blocked — proceed to fetch */ }
 
-  fetch('https://api.github.com/repos/ikari-pl/konCePCja/releases/latest', {
+  fetch('https://api.github.com/repos/ikari-pl/konCePCja/releases?per_page=10', {
     headers: { 'Accept': 'application/vnd.github+json' }
   })
     .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-    .then(function (rel) {
-      if (!rel || !rel.tag_name) throw new Error('no tag');
+    .then(function (all) {
+      // Only finished versions: no draft, prerelease or rolling `latest` tag.
+      var releases = all.filter(function (r) {
+        return !r.draft && !r.prerelease && /^v\d+\.\d+\.\d+$/.test(r.tag_name);
+      });
+      if (!releases.length) throw new Error('no release');
+      var rel = releases[0];
+      var files = newest(releases);
       render(rel.tag_name, rel.published_at);
+      relink(files);
       // Persist so repeat views within the same session skip the API call.
       try {
         sessionStorage.setItem(CACHE_KEY, JSON.stringify({
-          t: Date.now(), v: rel.tag_name, d: rel.published_at
+          t: Date.now(), v: rel.tag_name, d: rel.published_at, f: files
         }));
       } catch (_) {}
     })
