@@ -2863,6 +2863,10 @@ def test_conditions_pass_counts_and_limits() -> None:
 
         refused(kc.BAD_PAYLOAD, 'a condition that does not parse', a.bp_add,
                 kc.BpEntry(kc.BP_EXEC, 0x4000, condition='b = = ('))
+        for digits in (11, 30):     # over 32 bits, over 64 bits
+            refused(kc.BAD_PAYLOAD, f'a number of {digits} digits', a.bp_add,
+                    kc.BpEntry(kc.BP_EXEC, 0x4000,
+                               condition='b = ' + '9' * digits))
         assert a.bp_list() == (generation, entries), 'the refusal added it'
         for what, entry in (
                 ('kind 3', kc.BpEntry(3, 0x4000)),
