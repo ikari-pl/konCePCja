@@ -71,16 +71,6 @@ int probe_add_io(const Device* dev, uint16_t value, uint16_t mask,
 int probe_del_io(const Device* dev, uint16_t value, uint16_t mask);
 void probe_clear_io(const Device* dev);
 
-/* TAPS: notify comparators (up to 4). A tap fires on the M1 fetch edge at its
- * address like an exec breakpoint, but never latches/halts — it raises a
- * one-cycle flag the host takes with probe_tap_take (a logic analyzer's
- * trigger-out line; the firmware-vector hooks ride on this). Taps keep firing
- * while the halt latch is closed. */
-int probe_add_tap(const Device* dev, uint16_t addr);
-void probe_clear_taps(const Device* dev);
-/* Take a pending tap: returns 1 and fills *addr (clears the flag), else 0. */
-int probe_tap_take(const Device* dev, uint16_t* addr);
-
 /* Nonzero while a hit is latched; fills *out when non-null. Does not clear. */
 int probe_pending(const Device* dev, ProbeHit* out);
 /* Clear the latch and resume matching. */
@@ -89,10 +79,10 @@ void probe_ack(const Device* dev);
  */
 int probe_armed(const Device* dev);
 
-/* Nonzero when the probe has any work: a comparator, a tap, or a latched hit.
+/* Nonzero when the probe has any work: a comparator or a latched hit.
  * While this is 0, probe_tick() is a no-op, so the scheduler may drop the probe
  * from the per-cycle loop (see subcycle recompose_active). Broader than
- * probe_armed(), which ignores taps and the latch. */
+ * probe_armed(), which ignores the latch. */
 int probe_active(const Device* dev);
 
 #ifdef __cplusplus
