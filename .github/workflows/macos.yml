@@ -11,6 +11,12 @@ on:
   release:
     types: [published]
 
+# A newer push to a pull request replaces its older run. Every other run
+# (master, merge queue, release) has a group of its own and always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     uses: ./.github/workflows/ci-changes.yml
