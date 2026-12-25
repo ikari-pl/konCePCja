@@ -207,13 +207,13 @@ void Machine::feed_line_levels(const uint8_t* levels, int count,
                                int sample_rate) {
   if (levels == nullptr || count <= 0) return;
   line_rate_ = sample_rate > 0 ? sample_rate : 44100;
-  // Compact the consumed prefix, cap the backlog at ~2 frames of samples.
-  line_q_pos_ = std::min<size_t>(line_q_pos_, 0);
-  line_q_.erase(line_q_.begin(),
-                line_q_.begin() + static_cast<long>(line_q_pos_));
-
+  // Drop what the deck has heard, and the oldest of a backlog of more than ~2
+  // frames of samples.
   const size_t cap = static_cast<size_t>(line_rate_) / 25;
-  if (line_q_.size() > cap) line_q_.resize(cap);
+  size_t drop = std::min(line_q_pos_, line_q_.size());
+  if (line_q_.size() - drop > cap) drop = line_q_.size() - cap;
+  line_q_.erase(line_q_.begin(), line_q_.begin() + static_cast<long>(drop));
+  line_q_pos_ = 0;
   line_q_.insert(line_q_.end(), levels, levels + count);
 }
 
@@ -447,12 +447,20 @@ int Machine::drain_fdc_events(FdcEvent* out, int max) {
 // Live cassette wires for the host-side scope + drive-sound overlay
 // (machine.h).
 bool Machine::tape_motor() const { return board_.bus.tape.motor; }
+
+// The relay, also when the write that closed it has not reached the bus yet
+// (a snapshot load replays the PPI with the board standing still).
+bool Machine::tape_motor_on() const {
+  PpiAyLines lines{};
+  ppi_fast_lines(&pdev_, &lines);
+  return board_.bus.tape.motor || lines.tape_motor != 0;
+}
 bool Machine::tape_read_level() const { return board_.bus.tape.rdata; }
 
 // Tape OUTPUT capture: sample the cassette wires (data + motor) at the audio
-// rate while armed (machine.h tape_out_capture).
+// rate while armed and the motor runs (machine.h tape_out_capture).
 void Machine::capture_tape_output() {
-  if (!out_capture_) return;
+  if (!out_capture_ || !board_.bus.tape.motor) return;
   out_acc_ += kAudioHz;
   if (out_acc_ < 16000000L) return;
   out_acc_ -= 16000000L;
@@ -1314,6 +1322,12 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
     // per-cycle ay_bus). The tape motor level reaches the idle deck through
     // the exit bus synthesis — the deck is gated idle under Fast.
     psg_fast_lines(&sdev_, lines.bdir, lines.bc1, lines.da);
+    // With PLAY down the relay starts the tape: the rest of the frame is
+    // per-cycle.
+    if (fs_tape_waits_ && lines.tape_motor != 0 && fs_tape_from_ == 0) {
+      fs_tape_from_ = (4 * rel_t1) + 3;  // the deck's first tick with the motor
+      fs_bail_ = true;
+    }
   }
   if ((port & 0x0480) == 0) {  // FDC select (A10 = 0, A7 = 0)
     fs_fdc_to((4 * rel_t1) + 2);
@@ -1495,6 +1509,14 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   // (z80_batch_ready) with the committed bus at clk.phase == 0, every device
   // per-cycle-synced. Anchor the CPU grid here, even after a bus grant
   // has paused the executed T-state count for part of a microsecond.
+  {
+    TapeRegs deck{};
+    tape_peek(&tdev_, &deck);
+    fs_tape_waits_ = deck.playing != 0 || out_capture_;
+    fs_tape_from_ = 0;
+    // The motor came on in the per-cycle part of this frame: the tape runs.
+    if (fs_tape_waits_ && tape_motor_on()) return false;
+  }
   fs_t0_ = z80_batch_tstates(&zdev_);
   fs_chars_ = fs_cells_ = 0;
   fs_audio_steps_ = fs_audio_accs_ = 0;
@@ -1631,6 +1653,13 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   }
   fs_fdc_to(m_next);
   if (m_next > fs_prt_done_) printer_advance(&prtdev_, m_next - fs_prt_done_);
+  if (fs_tape_from_ != 0) {  // the deck ran from the motor write to here
+    Bus in = bus_resting();
+    in.tape.motor = true;
+    Bus out = bus_resting();
+    for (uint64_t m = fs_tape_from_; m < m_next; ++m)
+      tdev_.tick(tdev_.self, &in, &out);
+  }
   ga_advance(&gdev_, m_next);  // the ÷16 divider lands exactly
   board_.master_cycles += m_next;
 
@@ -1822,6 +1851,10 @@ void Machine::run_frame() {
   if (tier == RunTier::Fast) {
     TapeRegs deck{};
     tape_peek(&tdev_, &deck);
+    // A deck with PLAY down stands still while the motor is off, which is how
+    // a loaded game leaves it.
+    const bool tape_quiet =
+        !tape_motor_on() || (deck.playing == 0 && !out_capture_);
     // digiblaster_: the batch audio defers each unit's accumulate until the
     // next sound step, which would read a printer-latch write landing in the
     // gap one microsecond early — per-µs DAC mixing stays on the per-cycle
@@ -1831,10 +1864,9 @@ void Machine::run_frame() {
     // a tap-gated Fast tier could never engage there). A latched probe hit
     // still forces per-cycle until the host acks it.
     fast_pending =
-        deck.playing == 0 && deck.line_mode == 0 && !watch_probe &&
-        probe_pending(&prdev_, nullptr) == 0 && !out_capture_ &&
-        line_q_pos_ >= line_q_.size() && cycle_hook_ == nullptr &&
-        !digiblaster_ && fdc_quiet(&fdev_) != 0 &&
+        tape_quiet && deck.line_mode == 0 && !watch_probe &&
+        probe_pending(&prdev_, nullptr) == 0 && line_q_pos_ >= line_q_.size() &&
+        cycle_hook_ == nullptr && !digiblaster_ && fdc_quiet(&fdev_) != 0 &&
         asic_dma_active(&adev_) == 0 &&
         // The serial pair has a Fast-path bail (fs_io_write_event),
         // but bit shifting itself is per-cycle: never START a batched
@@ -1875,8 +1907,7 @@ void Machine::run_frame() {
   // capture, no line-in feed, no cycle hook, no armed ICE comparators. Those
   // modes need genuinely per-cycle attention and simply stay on the per-cycle
   // path below (taps are fine: the chunk drains them per slot).
-  const bool chunk_ok = wake && !watch_probe && !out_capture_ &&
-                        line_q_pos_ >= line_q_.size() &&
+  const bool chunk_ok = wake && !watch_probe && line_q_pos_ >= line_q_.size() &&
                         cycle_hook_ == nullptr &&
                         instr_hook_ == nullptr;  // trace needs every retire
 #endif
@@ -1911,8 +1942,9 @@ void Machine::run_frame() {
     // Alignment: wake_slot<P> serves the cycle that READS clk.phase == P, so
     // the 0..15 chain starts when the committed phase is 0 (slot 15's commit
     // then leaves phase 0 again — chunks tile without re-checking).
-    if (chunk_ok && !wk_force_ && board_.bus.clk.phase == 0 &&
-        !board_.bus.vid.vsync && !vsync_seen && i + 16 <= bound) {
+    if (chunk_ok && !(out_capture_ && board_.bus.tape.motor) && !wk_force_ &&
+        board_.bus.clk.phase == 0 && !board_.bus.vid.vsync && !vsync_seen &&
+        i + 16 <= bound) {
       i += run_wake_us(vr, target, vsync_seen);
       continue;
     }
@@ -2009,10 +2041,10 @@ void Machine::io_write(uint16_t port, uint8_t val) const {
   mdev_.tick(mdev_.self, &in, &out);
   prtdev_.tick(prtdev_.self, &in, &out);  // printer latch (A12 = 0)
   addev_.tick(addev_.self, &in, &out);    // AmDrum, when plugged
-  mfdev_.tick(mfdev_.self, &in, &out);    // MF2 shadow snoops the replay
-  m4dev_.tick(m4dev_.self, &in, &out);    // M4 snoops ROM-select on replay
-  swdev_.tick(swdev_.self, &in, &out);    // SmartWatch tracks the ROM enable
-  rsdev_.tick(rsdev_.self, &in, &out);    // RS232 card latches DART/8253 writes
+  mfdev_.tick(mfdev_.self, &in, &out);  // MF2 shadow snoops the replay
+  m4dev_.tick(m4dev_.self, &in, &out);  // M4 snoops ROM-select on replay
+  swdev_.tick(swdev_.self, &in, &out);  // SmartWatch tracks the ROM enable
+  rsdev_.tick(rsdev_.self, &in, &out);  // RS232 card latches DART/8253 writes
 }
 
 void Machine::psg_poke(uint8_t reg, uint8_t val) {
