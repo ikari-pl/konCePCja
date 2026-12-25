@@ -1,7 +1,10 @@
 #include "autotype.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -134,6 +137,16 @@ std::string AutoTypeQueue::enqueue(const std::string& text, bool replace,
   return "";
 }
 
+void AutoTypeQueue::delay(int frames) {
+  if (frames < 1) return;
+  std::scoped_lock const lock(mutex_);
+  AutoTypeAction a;
+  a.type = AutoTypeAction::PAUSE;
+  a.cpc_key = 0;
+  a.pause_frames = std::min(frames, kMaxPauseFrames);
+  queue_.push_front(a);
+}
+
 void AutoTypeQueue::release_remote_keys() {
   std::scoped_lock const lock(mutex_);
   std::set<uint16_t> keys = remote_down_;
@@ -153,7 +166,7 @@ void AutoTypeQueue::release_remote_keys() {
 
 bool AutoTypeQueue::tick(const AutoTypeKeyFunc& apply_key,
                          const AutoTypeCmdFunc& apply_cmd) {
-  std::scoped_lock const lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   // Blocked on a command (e.g. KONCPC_WAITBREAK) until resume() is called.
   if (blocked_) return true;
   // Handle pending release from previous CHAR_PRESS_RELEASE
@@ -212,8 +225,14 @@ bool AutoTypeQueue::tick(const AutoTypeKeyFunc& apply_key,
     case AutoTypeAction::COMMAND:
       // Execute the emulator command (KONCPC_*). If it returns true the queue
       // blocks until resume() (KONCPC_WAITBREAK waits for the next breakpoint).
-      if (apply_cmd && apply_cmd(action.cpc_key)) {
-        blocked_ = true;
+      // It runs unlocked: a command may queue text itself (a paste, a delay). A
+      // resume() or clear() that comes meanwhile answers its block already.
+      if (apply_cmd) {
+        uint64_t const before = unblocks_;
+        lock.unlock();
+        bool const block = apply_cmd(action.cpc_key);
+        lock.lock();
+        if (block && unblocks_ == before) blocked_ = true;
       }
       return true;
   }
@@ -224,6 +243,7 @@ bool AutoTypeQueue::tick(const AutoTypeKeyFunc& apply_key,
 void AutoTypeQueue::resume() {
   std::scoped_lock const lock(mutex_);
   blocked_ = false;
+  ++unblocks_;
 }
 
 bool AutoTypeQueue::is_blocked() const {
@@ -310,4 +330,5 @@ void AutoTypeQueue::clear_locked() {
   queue_ = std::move(kept);
   pause_counter_ = 0;
   blocked_ = false;
+  ++unblocks_;
 }

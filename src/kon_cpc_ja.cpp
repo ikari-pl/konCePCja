@@ -4566,11 +4566,11 @@ void koncpc_menu_action(int action) {
       break;
 
     case KONCPC_DELAY:
-      // Pause the autotype queue for boot_time frames — a reasonable wait for
-      // the Plus transition between the F1/F2 nag screen and the command line.
-      // Prefer the ~PAUSE n~ autocmd syntax for explicit control.
+      // Hold the rest of the autotype queue for boot_time frames — a reasonable
+      // wait for the Plus transition between the F1/F2 nag screen and the
+      // command line. Prefer the ~PAUSE n~ autocmd syntax for explicit control.
       LOG_VERBOSE("Take into account KONCPC_DELAY");
-      g_autotype_queue.enqueue("~PAUSE " + std::to_string(CPC.boot_time) + "~");
+      g_autotype_queue.delay(static_cast<int>(CPC.boot_time));
       break;
 
     case KONCPC_WAITBREAK:

@@ -64,9 +64,8 @@ std::set<uint16_t> type_all(AutoTypeQueue& queue, std::set<uint16_t> down) {
 }  // namespace
 
 TEST_F(AutoTypeTest, WhatRemoteTextLeavesDownIsReleased) {
-  EXPECT_EQ("",
-            queue.enqueue("~+SHIFT~a~+CTRL~b~-CTRL~", false,
-                          AutoTypeOrigin::kRemote));
+  EXPECT_EQ("", queue.enqueue("~+SHIFT~a~+CTRL~b~-CTRL~", false,
+                              AutoTypeOrigin::kRemote));
   size_t const before = queue.actions().size();
   queue.release_remote_keys();
   EXPECT_EQ(before + 1, queue.actions().size()) << "CTRL needs no release";
@@ -244,6 +243,52 @@ TEST_F(AutoTypeTest, LegacyCommandRestoresModEmuKey) {
 }
 
 // --- COMMAND tick / blocking behaviour ---
+
+// KONCPC_PASTE queues text from inside the tick that runs it.
+TEST_F(AutoTypeTest, ACommandMayQueueText) {
+  std::string input = "\f";
+  input += static_cast<char>(KONCPC_PASTE & 0xff);
+  queue.enqueue_legacy(input);
+  EXPECT_TRUE(queue.tick(recorder(), [this](uint16_t) {
+    EXPECT_EQ("", queue.enqueue("x"));
+    return false;
+  }));
+  EXPECT_EQ(1u, queue.remaining());
+}
+
+TEST_F(AutoTypeTest, ADelayFromACommandHoldsWhatIsQueuedBehindIt) {
+  std::string input = "\f";
+  input += static_cast<char>(KONCPC_DELAY & 0xff);
+  queue.enqueue_legacy(input + "x");
+  int commands = 0;
+  auto const command = [this, &commands](uint16_t) {
+    commands++;
+    queue.delay(3);
+    return false;
+  };
+  int pressed = 0;
+  auto const key = [&pressed](uint16_t, bool down) { pressed += down ? 1 : 0; };
+  queue.tick(key, command);
+  for (int i = 0; i < 3; i++) {
+    queue.tick(key, command);
+    EXPECT_EQ(0, pressed) << i;
+  }
+  queue.tick(key, command);
+  EXPECT_EQ(1, pressed);
+  EXPECT_EQ(1, commands);
+}
+
+// The breakpoint a command waits for may fire while the command still runs.
+TEST_F(AutoTypeTest, AResumeDuringTheCommandIsNotLost) {
+  std::string input = "\f";
+  input += static_cast<char>(KONCPC_WAITBREAK & 0xff);
+  queue.enqueue_legacy(input + "x");
+  queue.tick(recorder(), [this](uint16_t) {
+    queue.resume();
+    return true;
+  });
+  EXPECT_FALSE(queue.is_blocked());
+}
 
 TEST_F(AutoTypeTest, CommandTickInvokesCallbackAndBlocks) {
   std::string input = "\f";

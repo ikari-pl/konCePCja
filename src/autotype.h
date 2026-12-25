@@ -52,6 +52,10 @@ class AutoTypeQueue {
   // The longest ~PAUSE n~: an hour of 50 Hz frames.
   static constexpr int kMaxPauseFrames = 180000;
 
+  // Waits `frames` before what is queued goes on. For a command that tick()
+  // runs: enqueue() would put the wait behind the text it is to delay.
+  void delay(int frames);
+
   // Queues a release of each key that kRemote text holds down with ~+KEY~, or
   // will once what is queued is typed. clear() does not drop these.
   void release_remote_keys();
@@ -118,6 +122,7 @@ class AutoTypeQueue {
   // Set by a COMMAND whose apply_cmd returned true (e.g. KONCPC_WAITBREAK);
   // tick() stops draining until resume() clears it.
   bool blocked_ = false;
+  uint64_t unblocks_ = 0;  // resume() and clear() calls, for tick()
 };
 
 extern AutoTypeQueue g_autotype_queue;
