@@ -8,6 +8,7 @@
 #include "headless_imgui.h"
 #include "imgui.h"
 #include "imgui_state.h"
+#include "imgui_ui_testable.h"
 #include "koncepcja.h"
 #include "video_plugin.h"
 #include "workspace_layout.h"
@@ -104,6 +105,43 @@ TEST_F(LightGunAimTest, OnlyAPointerOnThePictureShootsAtIt) {
   ImGui::GetIO().AddMousePosEvent(100, 100);
   draw();
   EXPECT_FALSE(imgui_state.docked_picture_hovered);
+}
+
+// A field being typed in elsewhere keeps the keyboard, not the gun.
+TEST_F(LightGunAimTest, ATextFieldInUseDoesNotStopTheShot) {
+  char text[8] = "";
+  bool focus = false;
+  bool typing = false;
+  ImGui::GetIO().AddMousePosEvent(1000, 550);
+  const auto body = [&] {
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(200, 100));
+    ImGui::Begin("Notes");
+    if (focus) ImGui::SetKeyboardFocusHere();
+    focus = false;
+    ImGui::InputText("##note", text, sizeof(text));
+    typing = ImGui::IsItemActive();
+    ImGui::End();
+    ImGui::SetNextWindowPos(ImVec2(700, 300));
+    ImGui::SetNextWindowSize(ImVec2(600, 500));
+    workspace_render_cpc_picture(1, 768, 540);
+  };
+  ui_.settled_frames(body);
+  focus = true;  // once both windows are there: a new one takes the focus
+  ui_.settled_frames(body);
+  ASSERT_TRUE(typing);
+  EXPECT_TRUE(imgui_state.docked_picture_hovered);
+}
+
+TEST(LightGunButtonTest, OnlyTheTriggerPassesTheUi) {
+  EXPECT_TRUE(light_gun_takes_button(true, false, true, false));
+  EXPECT_FALSE(light_gun_takes_button(true, false, false, false))
+      << "a click on another window";
+  EXPECT_FALSE(light_gun_takes_button(true, true, true, false))
+      << "the picture's menu";
+  EXPECT_TRUE(light_gun_takes_button(false, false, false, true))
+      << "let go outside the picture";
+  EXPECT_FALSE(light_gun_takes_button(false, false, true, false));
 }
 
 }  // namespace

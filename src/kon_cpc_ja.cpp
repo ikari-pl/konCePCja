@@ -3005,7 +3005,6 @@ int video_init() {
 
   if (!back_surface) {
     // The GPU device or one style's shader may be more than this computer has.
-    // test/integrated/scr_style/test.sh looks for the start of this message.
     LOG_ERROR("Could not set requested video mode: the style '"
               << vid_plugin->name << "' does not start: " << SDL_GetError());
     std::vector<std::string> names;
@@ -3584,7 +3583,12 @@ std::string getConfigurationFilename(bool forWrite) {
 
   const char* PATH_OK = "";
 
-  std::string const binPathStr = binPath.string();
+  std::string binPathStr;
+  try {
+    binPathStr = binPath.string();
+  } catch (const std::system_error&) {  // Windows: not in our code page
+    LOG_ERROR("The program's folder has a name that cannot be used here");
+  }
   // The user's profile outranks whatever koncepcja.cfg the working directory
   // happens to hold: a debug-style build run from a source checkout used the
   // checkout's untracked file — months of stale values nobody could see from
@@ -7011,17 +7015,18 @@ int koncpc_main(int argc, char** argv) {
         bool const ui_wants_kbd =
             ui.any_keyboard_ui_active() || ui.debugger_takes_key(event);
 
-        // The docked picture is a UI window, but the gun shoots at it. A
-        // trigger that is down comes up wherever the button does.
         if (event.type == SDL_EVENT_MOUSE_MOTION) {
           cpc_aim_light_gun(event.motion.x, event.motion.y,
                             event.motion.windowID);
         }
         bool const is_gun_shot =
             CPC.phazer_emulation &&
-            ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
-              imgui_state.docked_picture_hovered) ||
-             (event.type == SDL_EVENT_MOUSE_BUTTON_UP && CPC.phazer_pressed));
+            (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+             event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+            light_gun_takes_button(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN,
+                                   event.button.button == SDL_BUTTON_RIGHT,
+                                   imgui_state.docked_picture_hovered,
+                                   CPC.phazer_pressed);
 
         if (((is_key_event && !is_virtual_key) && ui_wants_kbd) ||
             (is_text_event && ui_wants_kbd) ||

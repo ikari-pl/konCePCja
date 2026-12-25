@@ -149,7 +149,7 @@ void workspace_render_cpc_picture(uintptr_t texture, int tex_w, int tex_h) {
         drawn.x - shown_in->Pos.x, drawn.y - shown_in->Pos.y, draw_w, draw_h,
         static_cast<uint32_t>(
             reinterpret_cast<uintptr_t>(shown_in->PlatformHandle))};
-    // Holding the button makes the window the active item; the gun still aims.
+    // A text field elsewhere may still be the active item; the gun shoots.
     imgui_state.docked_picture_hovered =
         ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
 

@@ -457,6 +457,16 @@ void options_revert_settings(Settings& live, const Settings& saved) {
   live.m4_bind_ip = saved.m4_bind_ip;
 }
 
+// ── Light gun: which mouse buttons get past the UI ─────────────────────────
+// The docked picture is a UI window, but the gun shoots at it. Its right button
+// opens the picture's menu instead. A trigger that is down comes up wherever
+// the button does.
+inline bool light_gun_takes_button(bool pressed, bool right_button,
+                                   bool over_docked_picture,
+                                   bool trigger_down) {
+  return pressed ? over_docked_picture && !right_button : trigger_down;
+}
+
 // ── Disc Tools: when the Files listing is stale ────────────────────────────
 // The listing is cached (it walks the whole directory); it must be rebuilt
 // when the user looks at a different drive or the drive holds a different
