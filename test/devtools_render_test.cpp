@@ -1737,17 +1737,8 @@ TEST(GfxPalette, ARunningMachineBringsTheColoursBetweenFrames) {
   EXPECT_EQ(0x000, rgb);
 }
 
-// The register page the ASIC refresh fills: other suites leave none behind.
-struct ScopedRegisterPage {
-  std::vector<byte> page = std::vector<byte>(16 * 1024);
-  byte* const saved = pbRegisterPage;
-  ScopedRegisterPage() { pbRegisterPage = page.data(); }
-  ~ScopedRegisterPage() { pbRegisterPage = saved; }
-};
-
 // The ASIC window as well, and the inks both windows show on every model.
 TEST(AsicView, ARunningMachineBringsItBetweenFrames) {
-  ScopedRegisterPage const page;
   TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
   ASSERT_TRUE(rom.started());
   cpc_pause();
@@ -1780,7 +1771,6 @@ TEST(AsicView, ARunningMachineBringsItBetweenFrames) {
 
 // Drawing the window leaves the shared view to the frame runner.
 TEST_F(DevToolsRenderTest, TheAsicWindowDoesNotTouchARunningMachine) {
-  ScopedRegisterPage const page;
   TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
   ASSERT_TRUE(rom.started());
   dt_.toggle_window("asic");

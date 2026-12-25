@@ -28,15 +28,18 @@ class AsicDebugTest : public testing::Test {
     pbRegisterPage = reg_page_;
   }
 
+  // A machine a later test runs writes to the page.
+  void TearDown() override { pbRegisterPage = saved_page_; }
+
   static void TearDownTestSuite() {
     if (reg_page_allocated_) {
       delete[] reg_page_;
       reg_page_ = nullptr;
       reg_page_allocated_ = false;
-      pbRegisterPage = nullptr;
     }
   }
 
+  byte* const saved_page_ = pbRegisterPage;
   static byte* reg_page_;
   static bool reg_page_allocated_;
 };
@@ -171,8 +174,6 @@ TEST_F(AsicDebugTest, PaletteDumpNullRegPage) {
   pbRegisterPage = nullptr;
   std::string result = asic_dump_palette();
   EXPECT_NE(result.find("pen0=0000"), std::string::npos);
-  // Restore for other tests
-  pbRegisterPage = reg_page_;
 }
 
 TEST_F(AsicDebugTest, AllDumpContainsSections) {
