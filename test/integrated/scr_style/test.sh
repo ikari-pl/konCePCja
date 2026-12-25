@@ -54,7 +54,13 @@ echo "" > "${LOGFILE}"
 cd "$TSTDIR"
 
 nb_plugins=`$KONCPCDIR/koncepcja -V | grep "Number of video plugins available: " | cut -d : -f 2 | xargs`
-let last_plugin=${nb_plugins}-1
+case "$nb_plugins" in
+  ''|0|*[!0-9]*)
+    echo "!! koncepcja -V names no number of video plugins: '${nb_plugins}'"
+    exit 1
+    ;;
+esac
+last_plugin=$((nb_plugins - 1))
 
 # No macOS CI skip list anymore.  The original skips (11-14) were for
 # the legacy GL CRT plugins whose fragment shaders stalled the GitHub
@@ -66,6 +72,7 @@ SKIP_STYLES=""
 
 rc=0
 own=0
+ran=0
 for style in `seq 0 $last_plugin`
 do
   for skip in $SKIP_STYLES; do
@@ -112,7 +119,14 @@ do
     echo "!! Test failed for scr_style=${style}"
     rc=1
   fi
+  ran=$((ran + 1))
 done
+
+if [ "$ran" -ne "$nb_plugins" ]
+then
+  echo "!! only ${ran} of ${nb_plugins} styles were tried"
+  rc=1
+fi
 
 echo "scr_style: ${own} of ${nb_plugins} plugins ran themselves"
 if [ $rc -ne 0 ]
