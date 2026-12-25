@@ -97,6 +97,9 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
 /* Tier handover: set the sync-level shadows so the first per-cycle tick
  * after a batch run sees no false edge (mirrors ga_batch_set_sync). */
 void video_batch_set_sync(const Device* vid, int hsync, int vsync);
+/* Move the beam for a pending char's edges now, ahead of its paint, and clear
+ * them from `view` (a write in that char lands after its edges). */
+void video_batch_take_edges(const Device* vid, struct CrtcCharView* view);
 
 #ifdef __cplusplus
 }

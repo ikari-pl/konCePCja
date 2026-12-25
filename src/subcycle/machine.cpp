@@ -1246,25 +1246,8 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   fs_irq_tmax_ = 0;  // a write can move the INT geometry (CRTC R0/R2/R7) or
                      // the line itself (GA RMR bit4 rearm) — re-poll next
   const uint64_t j = rel_t1 / 4;
-  // GA write-vs-edge ordering (beads-agha): the GA ticks every master and
-  // decodes the I/O strobes from T1's first master (z80.cpp MC::IO drives
-  // them at t==1), one master BEFORE char j's HSYNC rise reaches it (GA
-  // clk at phase 0 → CRTC advances at +1 → rise commits at +2). So a
-  // GA-selected write whose T1 sits at T-slot 0 updates req_mode / the
-  // rearm BEFORE that char's rise latches the mode or counts the line.
-  // Apply the GA half early for exactly that alignment — but only AFTER
-  // draining the render: cells < j must still see the pre-write inks (the
-  // first cut of this fix skipped that and repainted pending cells with
-  // post-write colours — the boot-lockstep regression). Slot ≥ 1 T1s
-  // commit after the rise and keep the late path; the CRTC keeps the
-  // after-char-j contract in all cases (it samples the bus only at its
-  // own clk, one char later).
-  const bool ga_early = (port & 0xC000) == 0x4000 && (rel_t1 & 3) == 0;
-  if (ga_early) {
-    fs_advance_chars(j);  // the chars strictly before the write's own char
-    fs_render_below(j);   // the pre-write world, exactly as the late path
-    ga_fast_io_write(&gdev_, port, val);
-  }
+  // The strobe reaches the GA on the master that brings it char j's HSYNC
+  // edges, and ga_tick takes the edges first: every write comes after char j.
   fs_advance_chars(j + 1);  // through char j (GA edges + mode stamps ride)
   fs_render_below(j);       // cells < j see the pre-write world (no-op when
                             // the early path already drew them)
@@ -1303,12 +1286,19 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
       view.edges |= 1u << CRTC_EDGE_VSYNC_RISE;
     }
   }
-  if (!ga_early) ga_fast_io_write(&gdev_, port, val);
+  ga_fast_io_write(&gdev_, port, val);
   mem_fast_io_write(&mdev_, port, val);
   if (fs_asic_on_)  // knock snoop, classic-palette snoop, RMR2 page map
     asic_fast_io_write(&adev_, port, val,
                        static_cast<int>(((rel_t1 & 3) * 4) + kFastPhaseIo));
   PpiAyLines lines{};
+  // The GA decodes the write on every master of the strobe, which /WAIT
+  // stretches over char j+1's edges. Only the line counter's reset (RMR bit 4)
+  // shows it: an HSYNC that falls there is counted and cleared again.
+  if ((port & 0xC000) == 0x4000 && (val & 0xD0) == 0x90) {
+    fs_advance_chars(j + 2);
+    ga_fast_io_write(&gdev_, port, val);
+  }
   if (ppi_fast_io_write(&pdev_, port, val, &lines) != 0) {
     // Relay the AY line change as one event (edge semantics shared with the
     // per-cycle ay_bus). The tape motor level reaches the idle deck through
@@ -1452,6 +1442,10 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
       m->fs_advance_chars(j + 1);
       m->fs_render_below(j);
     }
+  // Char j's edges came before the strobe: a line that starts here has
+  // latched its scroll, sprites and palette already.
+  if (m->fs_pend_tail_ > m->fs_pend_head_)
+    video_batch_take_edges(&m->vdev_, &m->fs_pend_buf_[m->fs_pend_head_]);
     mem_fast_write(&m->mdev_, addr, val);
     return;
   }
@@ -1482,12 +1476,21 @@ void Machine::fsb_io_write(void* ctx, uint16_t port, uint8_t val,
 uint8_t Machine::fsb_int_ack(void* ctx, uint64_t now) {
   Machine* m = static_cast<Machine*>(ctx);
   m->fs_irq_tmax_ = 0;  // the line falls here — the cached poll is stale
-  m->fs_advance_chars(((now - m->fs_t0_) / 4) + 1);
+  const uint64_t rel = now - m->fs_t0_;
+  m->fs_advance_chars((rel / 4) + 1);
   ga_batch_int_ack(&m->gdev_);
   // On a Plus the ASIC drives its IM2 vector and clears its sources on this
   // very cycle; the classic bus floats.
-  if (asic_vid_active(&m->adev_) != 0) return asic_batch_int_ack(&m->adev_);
-  return 0xFF;
+  const uint8_t vector = asic_vid_active(&m->adev_) != 0
+                             ? asic_batch_int_ack(&m->adev_)
+                             : uint8_t{0xFF};
+  // The GA sees M1+IORQ on every master of the acknowledge, up to the sixth
+  // T-state after the second automatic wait ends at slot 1: an HSYNC falling
+  // under it is counted, then loses bit 5 and its request again.
+  const uint64_t last = rel + ((3 - rel) & 3) + 5;
+  m->fs_advance_chars((last / 4) + 1);
+  ga_batch_int_ack(&m->gdev_);
+  return vector;
 }
 
 bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {

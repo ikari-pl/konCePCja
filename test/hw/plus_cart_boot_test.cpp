@@ -522,17 +522,9 @@ TEST(PlusCartBoot, FastTierMatchesWakeIncludingAudio) {
 // at many different chars. The boot CKSUMs are blind to this (no mid-frame
 // mode change); this lockstep is the guard.
 TEST(PlusCartBoot, FastTierMatchesWakeOnMidFrameModeSplits) {
-  // KNOWN RESIDUAL (beads-agha, open): with view.mode threaded through
-  // render_cell_plus the boot workloads are lockstep-exact, but a drifting
-  // mid-frame mode-flip loop still diverges one scanline every few frames —
-  // a GA write-vs-HSYNC-edge ordering case at some T-slot alignment. A
-  // coarse "slot-0 GA writes apply before the char" split fixed THIS oracle
-  // but broke the boot lockstep (overcorrection): the true per-cycle
-  // ordering needs a board-level write-vs-edge truth table first. Skipped
-  // until that lands; run it manually when working the bead.
-  // (On failure the dump below prints the differing row span and the first
+  // On failure the dump below prints the differing row span and the first
   // twelve pixel triplets of each side — run widths identify which mode
-  // each shape latched: 4-wide runs = mode 0, 2-wide = mode 1.)
+  // each shape latched: 4-wide runs = mode 0, 2-wide = mode 1.
   std::vector<uint8_t> raw = read_file("rom/system.cpr", "../rom/system.cpr");
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
@@ -578,12 +570,12 @@ TEST(PlusCartBoot, FastTierMatchesWakeOnMidFrameModeSplits) {
       0x18, 0xEC,        // JR -20        (back to the mode-0 OUT)
   };
   // At a frame's end the batch tier stands between two instructions, the
-  // per-cycle tier may be inside one, which set_regs() gives up: it goes on 1
-  // µs after that µs. The side that would begin first gets NOPs before the
+  // per-cycle tier may be inside one, which set_regs() gives up: it goes on at
+  // the next whole µs. The side that would begin first gets NOPs before the
   // loop.
   const auto start = [](const Side* s) {
     const uint64_t t = s->m.regs().tstates;
-    return (t & 3) == 0 ? t : (t | 3) + 5;
+    return (t + 3) & ~uint64_t{3};
   };
   const uint64_t begin = std::max(start(&fast), start(&wake));
   for (Side* s : {&fast, &wake}) {
