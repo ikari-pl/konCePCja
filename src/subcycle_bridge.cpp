@@ -2153,6 +2153,7 @@ void subcycle_bridge_reset() {
   if (g_m4board.rom_off && g_bridge.m4_loaded) {  // |M4ROMOFF asked for this
     g_bridge.machine.set_m4(false);
     g_bridge.machine.attach_rom(g_m4board.rom_slot, nullptr);
+    g_bridge.m4_loaded = false;  // once: the slot is free for another ROM
   }
   g_bridge.machine.reset();
 }
