@@ -17,7 +17,10 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <variant>
+#include <vector>
 #ifndef _MSC_VER
 #include <unistd.h>
 #endif
@@ -3711,6 +3714,159 @@ bool koncpc_save_live_configuration(const std::string& path,
   return saveConfiguration(CPC, koncpc_config_write_path(path), intent);
 }
 
+namespace {
+// The settings loadConfiguration() reads and saveConfiguration() writes the
+// same way, each on one line: a key is read there and written here, or it is in
+// neither. What needs code of its own (an enum, a mask, a value kept outside
+// t_CPC, a numbered list) is written out in the two functions.
+struct Limits {
+  enum class Kind : std::uint8_t {
+    Any,    // as it stands
+    Flag,   // bit 0: any even value reads as off
+    Range,  // the default when it is outside lo..hi, negatives included
+  };
+  Kind kind = Kind::Any;
+  int lo = 0;
+  int hi = 0;
+};
+
+struct NumberSetting {
+  const char* section;
+  const char* key;
+  int fallback;
+  Limits limits;
+  // A bool is 0 or 1 in the file.
+  std::variant<int*, unsigned int*, std::uint16_t*, bool*> value;
+};
+
+struct TextSetting {
+  const char* section;
+  const char* key;
+  std::string fallback;
+  // A path: "~/" is the home directory, and a folder inside the app bundle is
+  // moved out of it (read_path()).
+  bool path;
+  std::string* value;
+};
+
+std::vector<NumberSetting> number_settings(t_CPC& cpc) {
+  constexpr Limits any{};
+  constexpr Limits flag{Limits::Kind::Flag};
+  auto const range = [](int lo, int hi) {
+    return Limits{Limits::Kind::Range, lo, hi};
+  };
+  return {
+      {"system", "model", 2, range(0, 3), &cpc.model},
+      {"system", "crtc_type", -1, range(-1, 3), &cpc.crtc_type},
+      {"system", "speed", DEF_SPEED_SETTING,
+       range(MIN_SPEED_SETTING, MAX_SPEED_SETTING), &cpc.speed},
+      {"system", "limit_speed", 1, flag, &cpc.limit_speed},
+      {"system", "frameskip", 0, flag, &cpc.frameskip},
+      {"system", "auto_pause", 1, flag, &cpc.auto_pause},
+      {"system", "boot_time", 5, range(0, 30000), &cpc.boot_time},
+      {"system", "mf2", 0, flag, &cpc.mf2},
+      {"system", "keyboard", 0, range(0, MAX_ROM_MODS), &cpc.keyboard},
+      {"system", "joysticks", 1, flag, &cpc.joysticks},
+      // Battery-backed 256K RAM (banks 4-7).
+      {"system", "silicon_disc", 0, any, &cpc.devices.silicon_disc},
+      {"system", "smartwatch", 0, flag, &cpc.devices.smartwatch},
+      {"system", "picogx", 0, flag, &cpc.devices.picogx},
+      {"system", "picogx_busy_ms", 100, any, &cpc.devices.picogx_busy_ms},
+
+      // Default 1x (index 1). NOTE: scr_scale indexes sf[]={0,1,1.5,2,3}, so
+      // "2" means 1.5x, not 2x — the old default started every fresh launch
+      // at 1.5x.
+      {"video", "scr_scale", 1, range(0, 4), &cpc.scr_scale},
+      {"video", "scr_preserve_aspect_ratio", 1, any,
+       &cpc.scr_preserve_aspect_ratio},
+      {"video", "scr_crt_aspect", 1, any, &cpc.scr_crt_aspect},
+      {"video", "vsync", 1, any, &cpc.scr_vsync},
+      {"video", "scr_oglscanlines", 30, range(0, 100), &cpc.scr_oglscanlines},
+      {"video", "scr_scanlines", 0, flag, &cpc.scr_scanlines},
+      {"video", "scr_fps", 0, flag, &cpc.scr_fps},
+      {"video", "scr_tube", 0, flag, &cpc.scr_tube},
+      {"video", "scr_intensity", 10, range(5, 15), &cpc.scr_intensity},
+      // Bounded like the neighbouring keys: a corrupt or hand-edited value must
+      // not produce a window that cannot be resized back.  0 means "derive".
+      {"video", "win_w", 0, range(0, 16384), &cpc.win_w},
+      {"video", "win_h", 0, range(0, 16384), &cpc.win_h},
+      {"video", "scr_green_mode", 0, flag, &cpc.scr_green_mode},
+      {"video", "scr_green_blue_percent", 0, any, &cpc.scr_green_blue_percent},
+
+      {"sound", "enabled", 1, flag, &cpc.snd_enabled},
+      {"sound", "playback_rate", 2, range(0, MAX_FREQ_ENTRIES - 1),
+       &cpc.snd_playback_rate},
+      {"sound", "bits", 1, flag, &cpc.snd_bits},
+      {"sound", "stereo", 1, flag, &cpc.snd_stereo},
+      {"sound", "volume", 80, range(0, 100), &cpc.snd_volume},
+      {"sound", "stereo_width", 100, range(0, 100), &cpc.snd_stereo_width},
+      {"sound", "channel_b", 100, range(50, 100), &cpc.snd_channel_b},
+      {"sound", "pp_device", 0, flag, &cpc.snd_pp_device},
+      {"sound", "amdrum", 0, flag, &cpc.devices.amdrum},
+      {"sound", "disk_sounds", 0, flag, &cpc.devices.disk_sounds},
+      {"sound", "tape_sounds", 0, flag, &cpc.devices.tape_sounds},
+
+      {"input", "amx_mouse", 0, flag, &cpc.devices.amx_mouse},
+      // Cmd/Ctrl+K/O/S as host chords (host_chords.h); 0 gives Ctrl+K/O/S back
+      // to the CPC on Linux/Windows (CP/M software uses them).
+      {"input", "host_chords", 1, flag, &cpc.host_chords},
+
+      {"peripheral", "symbiface", 0, flag, &cpc.devices.symbiface},
+      {"peripheral", "m4_http_port", 8080, any, &cpc.m4_http_port},
+      {"ipc", "binary_port_enabled", 1, flag, &cpc.binary_port_enabled},
+      {"peripheral", "serial_enabled", 0, any, &cpc.devices.serial.enabled},
+      {"peripheral", "serial_tcp_port", 23, any, &cpc.devices.serial.tcp_port},
+      {"peripheral", "serial_baud", 9600, any, &cpc.devices.serial.baud_rate},
+  };
+}
+
+// `app` is the folder the paths default to.
+std::vector<TextSetting> text_settings(t_CPC& cpc, const std::string& app) {
+  return {
+      {"system", "resources_path", app + "/resources", true,
+       &cpc.resources_path},
+      {"file", "snap_path", app + "/snap/", true, &cpc.snap_path},
+      {"file", "cart_path", app + "/cart/", true, &cpc.cart_path},
+      {"file", "dsk_path", app + "/disk/", true, &cpc.dsk_path},
+      {"file", "tape_path", app + "/tape/", true, &cpc.tape_path},
+      {"file", "printer_file", app + "/printer.dat", true, &cpc.printer_file},
+      {"file", "sdump_dir", app + "/screenshots", true, &cpc.sdump_dir},
+      {"rom", "rom_path", app + "/rom/", true, &cpc.rom_path},
+      {"rom", "rom_mf2", "", false, &cpc.rom_mf2},
+      {"control", "kbd_layout", "keymap_us.map", false, &cpc.kbd_layout},
+      {"updates", "skipped", "", false, &cpc.updates.skipped},
+      {"peripheral", "m4_bind_ip", "127.0.0.1", false, &cpc.m4_bind_ip},
+      {"peripheral", "ide_master", "", false, &cpc.devices.ide_master},
+      {"peripheral", "ide_slave", "", false, &cpc.devices.ide_slave},
+      {"peripheral", "serial_input_file", "", false,
+       &cpc.devices.serial.input_file},
+      {"peripheral", "serial_output_file", "", false,
+       &cpc.devices.serial.output_file},
+      {"peripheral", "serial_device", "", false,
+       &cpc.devices.serial.device_path},
+      {"peripheral", "serial_tcp_host", "127.0.0.1", false,
+       &cpc.devices.serial.tcp_host},
+  };
+}
+
+// The Recent lists: "<key>_00" to "<key>_09" in [file].
+struct RecentList {
+  const char* key;
+  std::vector<std::string> t_CPC::* files;
+};
+constexpr RecentList kRecentLists[] = {
+    {"mru_disk", &t_CPC::mru_disks},
+    {"mru_tape", &t_CPC::mru_tapes},
+    {"mru_snap", &t_CPC::mru_snaps},
+    {"mru_cart", &t_CPC::mru_carts},
+};
+std::string recent_key(const RecentList& list, int i) {
+  char key[16];
+  snprintf(key, sizeof(key), "%s_%02d", list.key, i);
+  return key;
+}
+}  // namespace
+
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   config::Config conf;
   conf.parseFile(configFilename);
@@ -3720,8 +3876,6 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   g_config_file = configFilename;
   ipc_publish_config_file(configFilename);
   conf.setOverrides(args.cfgOverrides);
-
-  std::string const appPath = chAppPath;
 
   // A path key's value: "~/" is the home directory, and in a macOS bundle a
   // folder the program writes to is moved out of the bundle, which every
@@ -3743,10 +3897,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     return moved;
   };
 
-  // Read helpers: read_flag keeps the classic bit-0 semantics of the on/off
-  // options (any even value reads as off); read_clamped falls back to the
-  // default whenever the stored value is outside the legal range — including
-  // negatives, which the old unsigned-wrap checks also rejected.
+  // Limits::Kind::Flag and Range.
   const auto read_flag = [&conf](const char* sect, const char* key, int def) {
     return conf.getIntValue(sect, key, def) & 1;
   };
@@ -3759,8 +3910,35 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     return def;
   };
 
-  CPC.model = read_clamped("system", "model", 2, 0, 3);  // default: CPC 6128
-  CPC.crtc_type = read_clamped("system", "crtc_type", -1, -1, 3);
+  for (const NumberSetting& n : number_settings(CPC)) {
+    int v = 0;
+    switch (n.limits.kind) {
+      case Limits::Kind::Any:
+        v = conf.getIntValue(n.section, n.key, n.fallback);
+        break;
+      case Limits::Kind::Flag:
+        v = read_flag(n.section, n.key, n.fallback);
+        break;
+      case Limits::Kind::Range:
+        v = read_clamped(n.section, n.key, n.fallback, n.limits.lo,
+                         n.limits.hi);
+        break;
+    }
+    std::visit(
+        [v](auto* value) {
+          *value = static_cast<std::remove_pointer_t<decltype(value)>>(v);
+        },
+        n.value);
+  }
+  for (const TextSetting& t : text_settings(CPC, chAppPath)) {
+    *t.value = t.path ? read_path(t.section, t.key, t.fallback)
+                      : conf.getStringValue(t.section, t.key, t.fallback);
+  }
+  CPC.current_snap_path = CPC.snap_path;
+  CPC.current_cart_path = CPC.cart_path;
+  CPC.current_dsk_path = CPC.dsk_path;
+  CPC.current_tape_path = CPC.tape_path;
+
   CPC.jumpers = conf.getIntValue("system", "jumpers", 0x1e) &
                 0x1e;  // OEM is Amstrad, video refresh is 50Hz
   CPC.ram_size = conf.getIntValue("system", "ram_size", 128);
@@ -3789,18 +3967,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     if (system != args.cfgOverrides.end() && system->second.count("model") != 0)
       system->second["ram_size"] = "128";
   }
-  // Silicon Disc: battery-backed 256K RAM (banks 4-7)
-  CPC.devices.silicon_disc = conf.getIntValue("system", "silicon_disc", 0) != 0;
 
-  CPC.speed = read_clamped("system", "speed", DEF_SPEED_SETTING,
-                           MIN_SPEED_SETTING, MAX_SPEED_SETTING);
-  CPC.limit_speed = read_flag("system", "limit_speed", 1);
-  CPC.frameskip = read_flag("system", "frameskip", 0);
-  CPC.auto_pause = read_flag("system", "auto_pause", 1);
-  CPC.boot_time = read_clamped("system", "boot_time", 5, 0, 30000);
   CPC.printer = read_flag("system", "printer", 0);
-  CPC.mf2 = read_flag("system", "mf2", 0);
-  CPC.keyboard = read_clamped("system", "keyboard", 0, 0, MAX_ROM_MODS);
 
   // The sub-cycle board scans the keyboard matrix per-cycle, so a Direct
   // release can drop a key pressed after the frame-start snapshot but before
@@ -3845,14 +4013,11 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       if (isCPCKey(key)) CPC.joy_to_keys[i] = key;
     }
   }
-  CPC.joysticks = read_flag("system", "joysticks", 1);
   // Counted from 1 in the file; 0 is no button (it wraps to one no pad has).
   CPC.joystick_menu_button =
       read_clamped("system", "joystick_menu_button", 9, 0, 256) - 1;
   CPC.joystick_vkeyboard_button =
       read_clamped("system", "joystick_vkeyboard_button", 10, 0, 256) - 1;
-  CPC.resources_path =
-      read_path("system", "resources_path", appPath + "/resources");
 
   g_trace_default_size = std::clamp(
       conf.getIntValue("devtools", "trace_buffer_size", 65536), 1, 16777216);
@@ -3867,15 +4032,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
                                : t_CPC::ScreenScale::Fit;
   }
 
-  // Default 1x (index 1). NOTE: scr_scale indexes sf[]={0,1,1.5,2,3}, so "2"
-  // means 1.5x, not 2x — the old default started every fresh launch at 1.5x.
-  CPC.scr_scale = read_clamped("video", "scr_scale", 1, 0, 4);
-  CPC.scr_preserve_aspect_ratio =
-      conf.getIntValue("video", "scr_preserve_aspect_ratio", 1);
-  CPC.scr_crt_aspect = conf.getIntValue("video", "scr_crt_aspect", 1);
   CPC.ui_text_size = static_cast<unsigned>(
       std::clamp(conf.getIntValue("video", "text_size", 100), 100, 200));
-  CPC.scr_vsync = conf.getIntValue("video", "vsync", 1);
   CPC.scr_style = conf.getIntValue("video", "scr_style", 1);
   CPC.style_fallback.chosen();
   // The SDL-free build has no presentation plugins to choose from (its list
@@ -3890,26 +4048,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
               << video_plugin_list[DEFAULT_VIDEO_PLUGIN].name);
   }
 #endif
-  CPC.scr_oglscanlines = read_clamped("video", "scr_oglscanlines", 30, 0, 100);
-  CPC.scr_scanlines = read_flag("video", "scr_scanlines", 0);
-  CPC.scr_fps = read_flag("video", "scr_fps", 0);
-  CPC.scr_tube = read_flag("video", "scr_tube", 0);
-  CPC.scr_intensity = read_clamped("video", "scr_intensity", 10, 5, 15);
   CPC.scr_window = read_flag("video", "scr_window", 1);
-  // Bounded like the neighbouring keys: a corrupt or hand-edited value must
-  // not produce a window that cannot be resized back.  0 means "derive".
-  CPC.win_w = read_clamped("video", "win_w", 0, 0, 16384);
-  CPC.win_h = read_clamped("video", "win_h", 0, 0, 16384);
 
-  CPC.scr_green_mode = read_flag("video", "scr_green_mode", 0);
-  CPC.scr_green_blue_percent =
-      conf.getIntValue("video", "scr_green_blue_percent", 0);
-
-  CPC.snd_enabled = read_flag("sound", "enabled", 1);
-  CPC.snd_playback_rate =
-      read_clamped("sound", "playback_rate", 2, 0, MAX_FREQ_ENTRIES - 1);
-  CPC.snd_bits = read_flag("sound", "bits", 1);
-  CPC.snd_stereo = read_flag("sound", "stereo", 1);
   // Sub-cycle engine (Milestone B): its audio contract is fixed at stereo
   // s16 44.1 kHz, so force the SDL stream format to match before audio init.
   // The sub-cycle pin-level board is THE engine (Gate C retired the legacy
@@ -3922,13 +4062,6 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     subcycle_bridge_set_tier_policy(static_cast<BridgeTierPolicy>(pol));
   }
   cpc_force_board_audio_format(CPC);
-  CPC.snd_volume = read_clamped("sound", "volume", 80, 0, 100);
-  CPC.snd_stereo_width = read_clamped("sound", "stereo_width", 100, 0, 100);
-  CPC.snd_channel_b = read_clamped("sound", "channel_b", 100, 50, 100);
-  CPC.snd_pp_device = read_flag("sound", "pp_device", 0);
-  CPC.devices.amdrum = read_flag("sound", "amdrum", 0) != 0;
-  CPC.devices.disk_sounds = read_flag("sound", "disk_sounds", 0) != 0;
-  CPC.devices.tape_sounds = read_flag("sound", "tape_sounds", 0) != 0;
   tape_line_out_set_volume(conf.getIntValue("sound", "tape_data_volume", 35) /
                            100.0f);
   // Drive Sound Lab tuning (params + volume/pan). Applied to
@@ -3936,11 +4069,6 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   // in audio_init().
   drive_sounds_params_from_string(
       conf.getStringValue("sound", "drivesnd_params", ""));
-  CPC.devices.smartwatch = read_flag("system", "smartwatch", 0) != 0;
-  CPC.devices.picogx = read_flag("system", "picogx", 0) != 0;
-  CPC.devices.picogx_busy_ms =
-      conf.getIntValue("system", "picogx_busy_ms", 100);
-  CPC.devices.amx_mouse = read_flag("input", "amx_mouse", 0) != 0;
   // Light gun selection (0=off, 1=Amstrad Magnum Phaser, 2=Trojan Light
   // Phazer). Mirrors the F-key toggle; lets headless/CI runs and config files
   // enable a gun (the IPC 'input gun' contract keys off phazer_emulation).
@@ -3950,11 +4078,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       std::clamp(conf.getIntValue("input", "lightgun", 0), 0,
                  static_cast<int>(PhazerType::TrojanLightPhazer)));
   if (!CPC.phazer_emulation) CPC.phazer_pressed = false;
-  // Cmd/Ctrl+K/O/S as host chords (host_chords.h); 0 gives Ctrl+K/O/S back
-  // to the CPC on Linux/Windows (CP/M software uses them).
-  CPC.host_chords = read_flag("input", "host_chords", 1);
 
-  CPC.devices.symbiface = read_flag("peripheral", "symbiface", 0) != 0;
   // The IPC `input mouse`/`input gun` gates must be right from here, not from
   // the main loop's first drain: a client can reach a running Z80 before it.
   ipc_publish_device_gates(CPC.devices.amx_mouse || CPC.devices.symbiface,
@@ -3965,18 +4089,14 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       read_clamped("peripheral", "m4_rom_slot", 6, 0, MAX_ROM_SLOTS - 1);
   g_m4board.allow_loopback =
       read_flag("peripheral", "m4_allow_loopback", 0) != 0;
-  CPC.m4_http_port = conf.getIntValue("peripheral", "m4_http_port", 8080);
-  CPC.binary_port_enabled = read_flag("ipc", "binary_port_enabled", 1) != 0;
   CPC.updates.check =
       update::consent_from_int(read_clamped("updates", "check", -1, -1, 1));
-  CPC.updates.skipped = conf.getStringValue("updates", "skipped", "");
   // getIntValue is an int: unix seconds go through the string reader so they
   // keep all 64 bits. strtoll keeps atoi's no-throw, garbage-is-0 semantics.
   CPC.updates.last_check = std::strtoll(
       conf.getStringValue("updates", "last_check", "0").c_str(), nullptr, 10);
   CPC.updates.launches =
       std::max(0, conf.getIntValue("updates", "launches", 0));
-  CPC.m4_bind_ip = conf.getStringValue("peripheral", "m4_bind_ip", "127.0.0.1");
   // Load port mappings (m4_port_map_N = cpc_port:host_port:user_override)
   for (int i = 0; i < 16; i++) {
     char key[32];
@@ -3991,39 +4111,9 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       g_m4_http.set_port_mapping(cpc_port, host_port, user_override != 0);
     }
   }
-  CPC.devices.ide_master = conf.getStringValue("peripheral", "ide_master", "");
-  CPC.devices.ide_slave = conf.getStringValue("peripheral", "ide_slave", "");
 
-  // Serial Interface config
-  {
-    SerialConfig& scfg = CPC.devices.serial;
-    scfg = SerialConfig{};
-    scfg.enabled = conf.getIntValue("peripheral", "serial_enabled", 0) != 0;
-    scfg.backend_type = static_cast<SerialBackendType>(
-        conf.getIntValue("peripheral", "serial_backend", 0));
-    scfg.input_file =
-        conf.getStringValue("peripheral", "serial_input_file", "");
-    scfg.output_file =
-        conf.getStringValue("peripheral", "serial_output_file", "");
-    scfg.device_path = conf.getStringValue("peripheral", "serial_device", "");
-    scfg.tcp_host =
-        conf.getStringValue("peripheral", "serial_tcp_host", "127.0.0.1");
-    scfg.tcp_port = static_cast<uint16_t>(
-        conf.getIntValue("peripheral", "serial_tcp_port", 23));
-    scfg.baud_rate = conf.getIntValue("peripheral", "serial_baud", 9600);
-  }
-
-  CPC.kbd_layout =
-      conf.getStringValue("control", "kbd_layout", "keymap_us.map");
-
-  CPC.current_snap_path = CPC.snap_path =
-      read_path("file", "snap_path", appPath + "/snap/");
-  CPC.current_cart_path = CPC.cart_path =
-      read_path("file", "cart_path", appPath + "/cart/");
-  CPC.current_dsk_path = CPC.dsk_path =
-      read_path("file", "dsk_path", appPath + "/disk/");
-  CPC.current_tape_path = CPC.tape_path =
-      read_path("file", "tape_path", appPath + "/tape/");
+  CPC.devices.serial.backend_type = static_cast<SerialBackendType>(
+      conf.getIntValue("peripheral", "serial_backend", 0));
 
   int iFmt = FIRST_CUSTOM_DISK_FORMAT;
   for (int i = iFmt; i < MAX_DISK_FORMAT;
@@ -4037,34 +4127,20 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       iFmt++;                   // entry is valid
     }
   }
-  CPC.printer_file =
-      read_path("file", "printer_file", appPath + "/printer.dat");
-  CPC.sdump_dir = read_path("file", "sdump_dir", appPath + "/screenshots");
 
-  CPC.rom_path = read_path("rom", "rom_path", appPath + "/rom/");
   for (int iRomNum = 0; iRomNum < MAX_ROM_SLOTS;
        iRomNum++) {  // loop for ROMs 0-31
     char chRomId[14];
     snprintf(chRomId, sizeof(chRomId), "slot%02d", iRomNum);  // build ROM ID
     CPC.rom_file[iRomNum] = conf.getStringValue("rom", chRomId, "");
   }
-  CPC.rom_mf2 = conf.getStringValue("rom", "rom_mf2", "");
 
   // Load MRU (recent files) lists
-  for (int i = 0; i < t_CPC::MRU_MAX; i++) {
-    char key[16];
-    snprintf(key, sizeof(key), "mru_disk_%02d", i);
-    std::string val = conf.getStringValue("file", key, "");
-    if (!val.empty()) CPC.mru_disks.push_back(val);
-    snprintf(key, sizeof(key), "mru_tape_%02d", i);
-    val = conf.getStringValue("file", key, "");
-    if (!val.empty()) CPC.mru_tapes.push_back(val);
-    snprintf(key, sizeof(key), "mru_snap_%02d", i);
-    val = conf.getStringValue("file", key, "");
-    if (!val.empty()) CPC.mru_snaps.push_back(val);
-    snprintf(key, sizeof(key), "mru_cart_%02d", i);
-    val = conf.getStringValue("file", key, "");
-    if (!val.empty()) CPC.mru_carts.push_back(val);
+  for (const RecentList& list : kRecentLists) {
+    for (int i = 0; i < t_CPC::MRU_MAX; i++) {
+      std::string val = conf.getStringValue("file", recent_key(list, i), "");
+      if (!val.empty()) (CPC.*list.files).push_back(std::move(val));
+    }
   }
 
   CPC.cartridge.file =
@@ -4102,24 +4178,25 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
   // exit-time save instead of being overwritten from stale live state.
   conf.setBaseline(g_config_baseline);
 
-  conf.setIntValue("system", "model", CPC.model);
-  conf.setIntValue("system", "crtc_type", CPC.crtc_type);
+  for (const NumberSetting& n : number_settings(CPC)) {
+    std::visit(
+        [&](auto* value) {
+          conf.setIntValue(n.section, n.key, static_cast<int>(*value));
+        },
+        n.value);
+  }
+  for (const TextSetting& t : text_settings(CPC, "")) {
+    conf.setStringValue(t.section, t.key, *t.value);
+  }
+
   conf.setIntValue("system", "jumpers", CPC.jumpers);
   conf.setIntValue("system", "ram_size", CPC.ram_size);
-  conf.setIntValue("system", "silicon_disc", CPC.devices.silicon_disc ? 1 : 0);
   conf.setIntValue("system", "run_tier",
                    static_cast<int>(subcycle_bridge_tier_policy()));
-  conf.setIntValue("system", "limit_speed", CPC.limit_speed);
-  conf.setIntValue("system", "frameskip", CPC.frameskip);
-  conf.setIntValue("system", "speed", CPC.speed);
-  conf.setIntValue("system", "auto_pause", CPC.auto_pause);
   conf.setIntValue("system", "printer",
                    intent != nullptr ? intent->printer : CPC.printer);
-  conf.setIntValue("system", "mf2", CPC.mf2);
-  conf.setIntValue("system", "keyboard", CPC.keyboard);
   conf.setIntValue("system", "keyboard_support_mode",
                    static_cast<int>(CPC.keyboard_support_mode));
-  conf.setIntValue("system", "boot_time", CPC.boot_time);
   conf.setIntValue("system", "joystick_emulation",
                    static_cast<int>(CPC.joystick_emulation));
   for (int i = 0; i < 6; ++i) {
@@ -4127,97 +4204,44 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
                         InputMapper::CPCkeyToString(
                             static_cast<CapriceKey>(CPC.joy_to_keys[i])));
   }
-  conf.setIntValue("system", "joysticks", CPC.joysticks);
   conf.setIntValue("system", "joystick_menu_button",
                    CPC.joystick_menu_button + 1);
   conf.setIntValue("system", "joystick_vkeyboard_button",
                    CPC.joystick_vkeyboard_button + 1);
-  conf.setStringValue("system", "resources_path", CPC.resources_path);
 
-  conf.setIntValue("video", "scr_scale", CPC.scr_scale);
-  conf.setIntValue("video", "scr_preserve_aspect_ratio",
-                   CPC.scr_preserve_aspect_ratio);
-  conf.setIntValue("video", "scr_crt_aspect", CPC.scr_crt_aspect);
   conf.setIntValue("video", "text_size", static_cast<int>(CPC.ui_text_size));
   conf.setIntValue("video", "scr_style",
                    CPC.style_fallback.to_save(CPC.scr_style));
-  conf.setIntValue("video", "scr_oglscanlines", CPC.scr_oglscanlines);
-  conf.setIntValue("video", "scr_scanlines", CPC.scr_scanlines);
-  conf.setIntValue("video", "scr_fps", CPC.scr_fps);
-  conf.setIntValue("video", "scr_tube", CPC.scr_tube);
-  conf.setIntValue("video", "scr_intensity", CPC.scr_intensity);
   conf.setIntValue("video", "scr_window",
                    intent != nullptr ? intent->scr_window : CPC.scr_window);
-  conf.setIntValue("video", "win_w", static_cast<int>(CPC.win_w));
-  conf.setIntValue("video", "win_h", static_cast<int>(CPC.win_h));
-  conf.setIntValue("video", "vsync", CPC.scr_vsync);
 
   conf.setIntValue("ui", "workspace_layout",
                    static_cast<int>(CPC.workspace_layout));
   conf.setIntValue("ui", "cpc_screen_scale",
                    static_cast<int>(CPC.cpc_screen_scale));
 
-  conf.setIntValue("video", "scr_green_mode", CPC.scr_green_mode);
-  conf.setIntValue("video", "scr_green_blue_percent",
-                   CPC.scr_green_blue_percent);
-
-  conf.setIntValue("sound", "enabled", CPC.snd_enabled);
-  conf.setIntValue("sound", "playback_rate", CPC.snd_playback_rate);
-  conf.setIntValue("sound", "bits", CPC.snd_bits);
-  conf.setIntValue("sound", "stereo", CPC.snd_stereo);
-  conf.setIntValue("sound", "volume", CPC.snd_volume);
-  conf.setIntValue("sound", "stereo_width", CPC.snd_stereo_width);
-  conf.setIntValue("sound", "channel_b", CPC.snd_channel_b);
-  conf.setIntValue("sound", "pp_device", CPC.snd_pp_device);
-  conf.setIntValue("sound", "amdrum", CPC.devices.amdrum ? 1 : 0);
-  conf.setIntValue("sound", "disk_sounds", CPC.devices.disk_sounds ? 1 : 0);
-  conf.setIntValue("sound", "tape_sounds", CPC.devices.tape_sounds ? 1 : 0);
   conf.setIntValue("sound", "tape_data_volume",
                    static_cast<int>((tape_line_out_volume() * 100.0f) + 0.5f));
   conf.setStringValue("sound", "drivesnd_params",
                       drive_sounds_params_to_string());
-  conf.setIntValue("system", "smartwatch", CPC.devices.smartwatch ? 1 : 0);
-  conf.setIntValue("system", "picogx", CPC.devices.picogx ? 1 : 0);
-  conf.setIntValue("system", "picogx_busy_ms", CPC.devices.picogx_busy_ms);
-  conf.setIntValue("input", "amx_mouse", CPC.devices.amx_mouse ? 1 : 0);
   // Via Value, not int: PhazerType converts implicitly to both Value and
   // bool, so a direct static_cast<int> is ambiguous.
   conf.setIntValue("input", "lightgun",
                    static_cast<PhazerType::Value>(CPC.phazer_emulation));
-  conf.setIntValue("input", "host_chords", CPC.host_chords);
 
-  conf.setIntValue("peripheral", "symbiface", CPC.devices.symbiface ? 1 : 0);
-  conf.setStringValue("peripheral", "ide_master", CPC.devices.ide_master);
-  conf.setStringValue("peripheral", "ide_slave", CPC.devices.ide_slave);
   conf.setIntValue("peripheral", "m4board", g_m4board.enabled ? 1 : 0);
   conf.setStringValue("peripheral", "m4_sd_path", g_m4board.sd_root_path.get());
   conf.setIntValue("peripheral", "m4_rom_slot", g_m4board.rom_slot);
   conf.setIntValue("peripheral", "m4_allow_loopback",
                    g_m4board.allow_loopback ? 1 : 0);
-  conf.setIntValue("peripheral", "m4_http_port", CPC.m4_http_port);
-  conf.setIntValue("ipc", "binary_port_enabled",
-                   CPC.binary_port_enabled ? 1 : 0);
   conf.setIntValue("updates", "check",
                    update::consent_to_int(CPC.updates.check));
-  conf.setStringValue("updates", "skipped", CPC.updates.skipped);
   conf.setStringValue("updates", "last_check",
                       std::to_string(CPC.updates.last_check));
   conf.setIntValue("updates", "launches", CPC.updates.launches);
-  conf.setStringValue("peripheral", "m4_bind_ip", CPC.m4_bind_ip);
 
-  // Serial Interface config
-  {
-    const SerialConfig& cfg = CPC.devices.serial;
-    conf.setIntValue("peripheral", "serial_enabled", cfg.enabled ? 1 : 0);
-    conf.setIntValue("peripheral", "serial_backend",
-                     static_cast<int>(cfg.backend_type));
-    conf.setStringValue("peripheral", "serial_input_file", cfg.input_file);
-    conf.setStringValue("peripheral", "serial_output_file", cfg.output_file);
-    conf.setStringValue("peripheral", "serial_device", cfg.device_path);
-    conf.setStringValue("peripheral", "serial_tcp_host", cfg.tcp_host);
-    conf.setIntValue("peripheral", "serial_tcp_port", cfg.tcp_port);
-    conf.setIntValue("peripheral", "serial_baud", cfg.baud_rate);
-  }
+  conf.setIntValue("peripheral", "serial_backend",
+                   static_cast<int>(CPC.devices.serial.backend_type));
 
   // Save port mappings and clear stale keys
   {
@@ -4238,13 +4262,6 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
     }
   }
 
-  conf.setStringValue("control", "kbd_layout", CPC.kbd_layout);
-
-  conf.setStringValue("file", "snap_path", CPC.snap_path);
-  conf.setStringValue("file", "cart_path", CPC.cart_path);
-  conf.setStringValue("file", "dsk_path", CPC.dsk_path);
-  conf.setStringValue("file", "tape_path", CPC.tape_path);
-
   for (int iFmt = FIRST_CUSTOM_DISK_FORMAT; iFmt < MAX_DISK_FORMAT;
        iFmt++) {  // loop through all user definable disk formats
     char chFmtId[14];
@@ -4252,37 +4269,21 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
     conf.setStringValue("file", chFmtId,
                         serializeDiskFormat(disk_format[iFmt]));
   }
-  conf.setStringValue("file", "printer_file", CPC.printer_file);
-  conf.setStringValue("file", "sdump_dir", CPC.sdump_dir);
 
-  conf.setStringValue("rom", "rom_path", CPC.rom_path);
   for (int iRomNum = 0; iRomNum < MAX_ROM_SLOTS;
        iRomNum++) {  // loop for ROMs 0-31
     char chRomId[14];
     snprintf(chRomId, sizeof(chRomId), "slot%02d", iRomNum);  // build ROM ID
     conf.setStringValue("rom", chRomId, CPC.rom_file[iRomNum]);
   }
-  conf.setStringValue("rom", "rom_mf2", CPC.rom_mf2);
 
   // Save MRU (recent files) lists
-  for (int i = 0; i < t_CPC::MRU_MAX; i++) {
-    char key[16];
-    snprintf(key, sizeof(key), "mru_disk_%02d", i);
-    conf.setStringValue(
-        "file", key,
-        i < static_cast<int>(CPC.mru_disks.size()) ? CPC.mru_disks[i] : "");
-    snprintf(key, sizeof(key), "mru_tape_%02d", i);
-    conf.setStringValue(
-        "file", key,
-        i < static_cast<int>(CPC.mru_tapes.size()) ? CPC.mru_tapes[i] : "");
-    snprintf(key, sizeof(key), "mru_snap_%02d", i);
-    conf.setStringValue(
-        "file", key,
-        i < static_cast<int>(CPC.mru_snaps.size()) ? CPC.mru_snaps[i] : "");
-    snprintf(key, sizeof(key), "mru_cart_%02d", i);
-    conf.setStringValue(
-        "file", key,
-        i < static_cast<int>(CPC.mru_carts.size()) ? CPC.mru_carts[i] : "");
+  for (const RecentList& list : kRecentLists) {
+    const std::vector<std::string>& files = CPC.*list.files;
+    for (int i = 0; i < t_CPC::MRU_MAX; i++) {
+      conf.setStringValue("file", recent_key(list, i),
+                          i < static_cast<int>(files.size()) ? files[i] : "");
+    }
   }
 
   bool const ok = conf.saveToFile(configFilename);
