@@ -1532,9 +1532,10 @@ int cpc_with_machine_held(const std::function<int()>& work) {
     lease.restore_run_state();
     return ERR_Z80_NOT_IDLE;
   }
-  int const rc = work();
-  lease.restore_run_state();
-  return rc;
+  // Also when work() throws: the lease alone would leave the machine paused.
+  auto const restore = [&] { lease.restore_run_state(); };
+  memutils::scope_exit<decltype(restore)> const at_exit(restore);
+  return work();
 }
 
 int cpc_cartridge_insert(const std::string& path) {
@@ -1544,9 +1545,10 @@ int cpc_cartridge_insert(const std::string& path) {
     lease.restore_run_state();
     return ERR_Z80_NOT_IDLE;
   }
+  auto const restore = [&] { lease.restore_run_state(); };
+  memutils::scope_exit<decltype(restore)> const at_exit(restore);
   int const rc = cpc_cartridge_swap(path);
   if (rc == 0) emulator_reset();
-  lease.restore_run_state();
   return rc;
 }
 
