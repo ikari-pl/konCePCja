@@ -2442,6 +2442,10 @@ void z80_load(void* self, const void* buf) {
 // During BUSAK the CPU's T-state counter can stop while the GA keeps going.
 // ---------------------------------------------------------------------------
 
+bool is_prefix(uint8_t op) {
+  return op == 0xCB || op == 0xDD || op == 0xED || op == 0xFD;
+}
+
 struct BatchEngine {
   z80_state* z;
   const Z80BatchIO* io;
@@ -2519,6 +2523,35 @@ struct BatchEngine {
         return;  // unreachable: finish() is detected before satisfy()
     }
   }
+  // z->opcode is a prefix: fetch on to the opcode itself. Each byte is its own
+  // full M1 (4 T + refresh bump). Memory may hold nothing but DD and FD, so a
+  // long chain is left unfinished (false): z80_batch_ready() is 0 then, and the
+  // per-cycle engine goes on with it. Kept out of z80_batch_step(): inlined
+  // there it costs every instruction, 3% of the Fast tier's speed.
+#ifdef _MSC_VER
+  __declspec(noinline)
+#else
+  __attribute__((noinline))
+#endif
+  bool fetch_past_prefixes() const {
+    constexpr int kMaxChain = 8;
+    for (int chain = 0;;) {
+      if (z->prefix == 0 && (z->opcode == 0xDD || z->opcode == 0xFD)) {
+        z->index = (z->opcode == 0xDD) ? z80_state::IndexReg::IX
+                                       : z80_state::IndexReg::IY;
+        if (++chain == kMaxChain) return false;  // last DD/FD wins
+      } else if (z->prefix == 0 && z->opcode == 0xED) {
+        z->prefix = 0xED;
+        z->index = z80_state::IndexReg::HL;  // ED ignores a pending DD/FD
+      } else if (z->prefix == 0 && z->opcode == 0xCB &&
+                 z->index == z80_state::IndexReg::HL) {
+        z->prefix = 0xCB;
+      } else {
+        return true;
+      }
+      z->opcode = fetch_m1();
+    }
+  }
   // Drive the instruction step machine to finish(). finish() is the only path
   // that sets mc back to M1 post-fetch, so it doubles as the completion flag.
   void run_to_finish() const {
@@ -2590,32 +2623,11 @@ uint32_t z80_batch_step(const Device* dev, const Z80BatchIO* io, int irq,
 
   z->iff2_to_pv = false;
 
-  // Fetch + prefix chain — mirrors the per-cycle M1 T4 dispatch. Each prefix
-  // byte is its own full M1 (4 T + refresh bump); interrupts are never
-  // sampled between a prefix and its opcode (whole chain = one batch step).
-  // Memory may hold nothing but DD and FD: a long chain is left unfinished, as
-  // z80_batch_ready() then tells, for the per-cycle engine to go on with.
-  constexpr int kMaxPrefixes = 8;
-  for (int prefixes = 0;; ++prefixes) {
-    if (prefixes == kMaxPrefixes) return static_cast<uint32_t>(z->tstates - t0);
-    z->opcode = e.fetch_m1();
-    if (z->prefix == 0 && (z->opcode == 0xDD || z->opcode == 0xFD)) {
-      z->index = (z->opcode == 0xDD) ? z80_state::IndexReg::IX
-                                     : z80_state::IndexReg::IY;
-      continue;  // last DD/FD wins
-    }
-    if (z->prefix == 0 && z->opcode == 0xED) {
-      z->prefix = 0xED;
-      z->index = z80_state::IndexReg::HL;  // ED ignores a pending DD/FD
-      continue;
-    }
-    if (z->prefix == 0 && z->opcode == 0xCB &&
-        z->index == z80_state::IndexReg::HL) {
-      z->prefix = 0xCB;
-      continue;
-    }
-    break;
-  }
+  // Fetch — mirrors the per-cycle M1 T4 dispatch. Interrupts are never sampled
+  // between a prefix and its opcode (whole chain = one batch step).
+  z->opcode = e.fetch_m1();
+  if (is_prefix(z->opcode) && !e.fetch_past_prefixes())
+    return static_cast<uint32_t>(z->tstates - t0);
   z->step = 0;
   e.run_to_finish();
   return static_cast<uint32_t>(z->tstates - t0);
