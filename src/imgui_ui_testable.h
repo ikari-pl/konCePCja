@@ -430,6 +430,7 @@ void options_revert_settings(Settings& live, const Settings& saved) {
   live.printer = saved.printer;
   // Video
   live.scr_style = saved.scr_style;
+  live.style_fallback = saved.style_fallback;  // belongs to scr_style
   live.scr_scale = saved.scr_scale;
   live.scr_crt_aspect = saved.scr_crt_aspect;
   live.scr_tube = saved.scr_tube;
