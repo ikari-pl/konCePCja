@@ -283,7 +283,15 @@ std::string NullModemBackend::status() const {
   return "Waiting for peer connection";
 }
 
-void NullModemBackend::connect_peer(NullModemBackend* peer) { peer_ = peer; }
+// A cable has two ends: whatever either side was on before is let go of.
+void NullModemBackend::connect_peer(NullModemBackend* peer) {
+  if (peer == peer_) return;
+  disconnect_peer();
+  if (peer == nullptr || peer == this) return;
+  peer->disconnect_peer();
+  peer_ = peer;
+  peer->peer_ = this;
+}
 
 void NullModemBackend::disconnect_peer() {
   {
@@ -506,11 +514,17 @@ bool TcpSocketBackend::send(uint8_t byte) {
   return false;
 }
 
+std::size_t TcpSocketBackend::rx_waiting() const {
+  std::scoped_lock const lock(rx_mutex_);
+  return rx_buffer_.size();
+}
+
 bool TcpSocketBackend::has_data() const {
   if (resolve_connect(0) == State::Connected) {
-    // Drain pending socket data into rx_buffer_ (the socket is non-blocking).
+    // Take what the socket has (it is non-blocking), but only so much ahead of
+    // the CPC: past that it stays with the kernel, and TCP slows the sender.
     uint8_t buf[256];
-    for (;;) {
+    while (rx_waiting() < kRxAhead) {
       auto const n = ::recv(sockfd_, reinterpret_cast<char*>(buf),
                             static_cast<int>(sizeof(buf)), MSG_DONTWAIT);
       if (n > 0) {
@@ -532,7 +546,7 @@ uint8_t TcpSocketBackend::recv() {
   if (!has_data()) return 0;
   std::scoped_lock const lock(rx_mutex_);
   uint8_t const byte = rx_buffer_.front();
-  rx_buffer_.erase(rx_buffer_.begin());
+  rx_buffer_.pop_front();
   return byte;
 }
 
