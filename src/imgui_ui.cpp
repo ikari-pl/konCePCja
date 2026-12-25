@@ -4038,7 +4038,11 @@ void imgui_render_options() {
     edited_serial_config = old_serial_config;
     first_open = false;
   }
-  menu_seen = menu_seen || imgui_state.show_menu;
+  if (imgui_state.show_menu) {
+    menu_seen = true;
+  } else if (!g_emu_paused.load(std::memory_order_acquire)) {
+    menu_seen = false;  // its pause is over; a later stop is not the menu's
+  }
 
   ImGuiViewport const* mvp = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(mvp->GetCenter(), ImGuiCond_Appearing,

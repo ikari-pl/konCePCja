@@ -195,6 +195,17 @@ TEST_F(SettingsRenderTest, ClosingEndsThePauseOfAMenuClosedMeanwhile) {
   EXPECT_FALSE(CPC.paused);
 }
 
+TEST_F(SettingsRenderTest, AStopAfterTheMenusPauseWasEndedIsLeftAlone) {
+  imgui_open_menu();
+  draw();
+  imgui_close_menu();
+  cpc_run();  // the topbar's Resume
+  draw();
+  cpc_pause();  // a breakpoint
+  press("Cancel");
+  EXPECT_TRUE(CPC.paused);
+}
+
 TEST_F(SettingsRenderTest, EscapeClosesAnOpenListAndNotTheWindow) {
   press_in_tab("CPC Model");
   ASSERT_TRUE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup));
