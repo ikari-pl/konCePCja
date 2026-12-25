@@ -2512,12 +2512,15 @@ std::string handle_command(const std::string& line) {
         return ok_with_context();
       }
       if (ext == ".cdt" || ext == ".voc") {
-        // The frame runner reads the block table and the image it points
-        // into, so both are replaced with the machine held.
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
         int const rc = tape_deck_insert(CPC.tape, path);
-        if (rc == 0) tape_scan_blocks();
+        if (rc == 0) {
+          // The loader queued the deck's half for the next frame. Give the
+          // deck the tape now, so it and the block table change together.
+          subcycle_bridge_apply_pending_media();
+          tape_scan_blocks();
+        }
         lease.restore_run_state();
         if (rc != 0) return "ERR 500 load-tape\n";
         ipc_mru_stage(&t_CPC::mru_tapes, path);

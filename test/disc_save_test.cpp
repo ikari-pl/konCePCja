@@ -28,6 +28,7 @@
 #include "kcpc/kcpc_proto.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
+#include "media_open.h"
 #include "mfm_encode.h"
 #include "slotshandler.h"
 #include "subcycle/machine.h"
@@ -269,6 +270,15 @@ TEST_F(DiscSaveTest, EveryMediumLoadedWhilePausedArrives) {
   subcycle_bridge_apply_pending_media();
   EXPECT_EQ(0xE5, in_drive(0, 0));
   EXPECT_EQ(0xE5, in_drive(1, 0));
+  EXPECT_TRUE(tape_attached());
+}
+
+// The block table is the new tape's at once, so the deck must be too.
+TEST_F(DiscSaveTest, AnOpenedTapeIsInTheDeckBeforeTheNextFrame) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  ASSERT_FALSE(tape_attached());
+  ASSERT_TRUE(media_open(MediaKind::Tape, new_tape()).ok);
   EXPECT_TRUE(tape_attached());
 }
 

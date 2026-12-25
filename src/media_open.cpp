@@ -11,6 +11,7 @@
 #include "ipc_mru.h"
 #include "koncepcja.h"
 #include "slotshandler.h"
+#include "subcycle_bridge.h"
 #include "zip_archive.h"
 
 extern t_CPC CPC;
@@ -36,7 +37,12 @@ int load(MediaKind kind, const std::string& path) {
     case MediaKind::Tape:
       return cpc_with_machine_held([&] {
         int const rc = tape_deck_insert(CPC.tape, path);
-        if (rc == 0) tape_scan_blocks();
+        if (rc == 0) {
+          // The loader queued the deck's half for the next frame. Give the
+          // deck the tape now, so it and the block table change together.
+          subcycle_bridge_apply_pending_media();
+          tape_scan_blocks();
+        }
         return rc;
       });
     case MediaKind::Snapshot:
