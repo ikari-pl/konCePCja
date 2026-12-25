@@ -14,8 +14,8 @@
 #include "hw_views.h"
 #include "log.h"
 #include "search_engine.h"
-#include "subcycle/machine.h"
 #include "stringutils.h"
+#include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "tape_line_in.h"
 #include "trace_step_testable.h"
@@ -1037,6 +1037,8 @@ IpcConfigMachine ipc_config_machine() {
   m.silicon_disc = g_silicon_disc.enabled;
   m.m4board = g_m4board.enabled;
   m.m4_rom_slot = g_m4board.rom_slot;
+  m.stereo_width = CPC.snd_stereo_width;
+  m.channel_b = CPC.snd_channel_b;
   std::string const sd_path = g_m4board.sd_root_path;
   m.m4_sd_path_len = std::min(sd_path.size(), m.m4_sd_path.size());
   std::memcpy(m.m4_sd_path.data(), sd_path.data(), m.m4_sd_path_len);
@@ -1108,6 +1110,14 @@ IpcConfigStatus ipc_config_get(const std::string& key,
       out.has_pending = true;
       out.pending = *g_ipc_keymap.name;
     }
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "stereo_width") {
+    out.value = std::to_string(machine.stereo_width);
+    return IpcConfigStatus::Ok;
+  }
+  if (key == "channel_b") {
+    out.value = std::to_string(machine.channel_b);
     return IpcConfigStatus::Ok;
   }
   if (key == "kbd_layouts") {
@@ -1250,6 +1260,20 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
     effect = IpcConfigEffect::Staged;
     note = "apply required";
     return IpcConfigStatus::Ok;
+  }
+  if (key == "stereo_width" || key == "channel_b") {
+    bool const width = key == "stereo_width";
+    int const lowest = width ? 0 : 50;
+    int v = 0;
+    if (!config_number(value, v) || v < lowest || v > 100) {
+      note = key + " must be " + std::to_string(lowest) + "-100";
+      return IpcConfigStatus::BadValue;
+    }
+    bool const changed = config_change_machine(hold, [v, width] {
+      (width ? CPC.snd_stereo_width : CPC.snd_channel_b) =
+          static_cast<unsigned int>(v);
+    });
+    return changed ? IpcConfigStatus::Ok : IpcConfigStatus::NotIdle;
   }
   if (key == "m4_sd_path") {
     g_m4board.sd_root_path = value;
@@ -2118,6 +2142,7 @@ void init_command_registry() {
       "Access emulator settings",
       "Reads or modifies internal emulator configuration variables.\n"
       "  Keys include model (0-3), crtc_type, ram_size, silicon_disc, "
+      "stereo_width (0-100), channel_b (50-100), "
       "kbd_layout (host keymap file; `config get kbd_layouts` lists the "
       "choices; `set` applies on the next frame, like the Settings combo), "
       "fullscreen (0|1; `set` applies on the next frame, like the View menu), "

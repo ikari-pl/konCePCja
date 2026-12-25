@@ -3925,6 +3925,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   }
   cpc_force_board_audio_format(CPC);
   CPC.snd_volume = read_clamped("sound", "volume", 80, 0, 100);
+  CPC.snd_stereo_width = read_clamped("sound", "stereo_width", 100, 0, 100);
+  CPC.snd_channel_b = read_clamped("sound", "channel_b", 100, 50, 100);
   CPC.snd_pp_device = read_flag("sound", "pp_device", 0);
   CPC.devices.amdrum = read_flag("sound", "amdrum", 0) != 0;
   CPC.devices.disk_sounds = read_flag("sound", "disk_sounds", 0) != 0;
@@ -4166,6 +4168,8 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
   conf.setIntValue("sound", "bits", CPC.snd_bits);
   conf.setIntValue("sound", "stereo", CPC.snd_stereo);
   conf.setIntValue("sound", "volume", CPC.snd_volume);
+  conf.setIntValue("sound", "stereo_width", CPC.snd_stereo_width);
+  conf.setIntValue("sound", "channel_b", CPC.snd_channel_b);
   conf.setIntValue("sound", "pp_device", CPC.snd_pp_device);
   conf.setIntValue("sound", "amdrum", CPC.devices.amdrum ? 1 : 0);
   conf.setIntValue("sound", "disk_sounds", CPC.devices.disk_sounds ? 1 : 0);

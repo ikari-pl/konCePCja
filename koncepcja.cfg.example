@@ -175,6 +175,13 @@ stereo=1
 #   Audio volume
 #   Integer number ranging from 0 (silent) to 100 (very loud)
 volume=80
+# stereo_width
+#   How far apart the sound chip's channels are, in percent
+#   100: channel A left only, C right only; 0: the same on both sides (mono)
+stereo_width=100
+# channel_b
+#   How loud channel B (the middle one) is on each side, 50 to 100 percent
+channel_b=100
 # pp_device
 #   0: No Digiblaster/soundplayer device attached to the printer port
 #   1: Digiblaster/soundplayer device attached to the printer port

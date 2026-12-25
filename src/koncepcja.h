@@ -61,7 +61,6 @@ inline constexpr int MIN_SPEED_SETTING = 1;
 inline constexpr int MAX_SPEED_SETTING = 32;
 inline constexpr int DEF_SPEED_SETTING = 4;
 
-
 // TODO: Tune threshold based on different joysticks or make it configurable ?
 inline constexpr int JOYSTICK_AXIS_THRESHOLD = 16384;
 
@@ -324,6 +323,8 @@ class t_CPC {
   unsigned int snd_bits;
   unsigned int snd_stereo;
   unsigned int snd_volume;
+  unsigned int snd_stereo_width = 100;  // percent, 0 = mono
+  unsigned int snd_channel_b = 100;     // percent on each side, 50-100
   unsigned int snd_pp_device;
   unsigned int snd_buffersize;
   union {

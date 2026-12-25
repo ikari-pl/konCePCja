@@ -451,6 +451,8 @@ class Machine {
   // host decides whether a Digiblaster hangs off the printer connector and
   // whether an AmDrum sits on the expansion port.
   void set_digiblaster(bool on) { digiblaster_ = on; }
+  // The host's stereo width and channel B settings, 0-100 percent each.
+  void set_audio_mix(PsgMix mix) { au_mix_wanted_ = mix; }
   void set_amdrum(bool plugged) { amdrum_set_plugged(&addev_, plugged); }
 
   // Multiface II (multiface-device.md): 8K ROM is caller-owned live wiring.
@@ -812,6 +814,9 @@ class Machine {
   std::vector<int16_t> audio_;
   long au_phase_ = 0;  // 0..kPsgHz-1: how far into the sample being built
   PsgOutput au_left_, au_right_;
+  static constexpr int kMixStepSamples = 16;
+  PsgMix au_mix_, au_mix_wanted_;  // in use, and set by the host
+  int au_mix_wait_ = 0;            // samples since au_mix_ last moved
   AudioOverlay* overlay_ = nullptr;
 
   CycleHook cycle_hook_ = nullptr;  // per-cycle input-replay seam

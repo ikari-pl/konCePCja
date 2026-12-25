@@ -274,6 +274,8 @@ struct IpcConfigMachine {
   bool silicon_disc = false;
   bool m4board = false;
   int m4_rom_slot = 0;
+  unsigned int stereo_width = 0;
+  unsigned int channel_b = 0;
   // Cut at the size of the array; no terminator.
   std::array<char, 1024> m4_sd_path{};
   size_t m4_sd_path_len = 0;

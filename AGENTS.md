@@ -66,7 +66,7 @@ written by people and is kept when the guides are regenerated.
 - **Gate Array** — Palette, screen mode, ROM banking, interrupt generation
 - **CRTC** — Types 0-3 (HD6845S, UM6845R, MC6845, AMS40489)
 - **PPI 8255** — Keyboard matrix, PSG control, tape motor
-- **PSG AY-3-8912** — 3-channel sound + envelope generator. Output stage (`src/subcycle/psg_output.h`): the AY's measured volume curve (`kPsgDac`), A left, C right, B both, resampled from 1 MHz to 44.1 kHz with band-limited steps
+- **PSG AY-3-8912** — 3-channel sound + envelope generator. Output stage (`src/subcycle/psg_output.h`): the AY's measured volume curve (`kPsgDac`), A left, C right, B both (`psg_mix()`; `[sound] stereo_width` and `channel_b` move them), resampled from 1 MHz to 44.1 kHz with band-limited steps
 - **FDC uPD765A** — Floppy disk controller with standard/extended DSK support
 - **ASIC (6128+)** — Plus-specific features: DMA, programmable raster, sprites
 

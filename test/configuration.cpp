@@ -510,6 +510,9 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
              << "a_key_from_a_newer_build=keep me\n"
              << "[video]\n"
              << "vsync=0\n"
+             << "[sound]\n"
+             << "stereo_width=40\n"
+             << "channel_b=60\n"
              << "[input]\n"
              << "lightgun=2\n";
   configFile.close();
@@ -529,6 +532,8 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
       << "lightgun was dropped";
   EXPECT_EQ(1, saved.getIntValue("system", "silicon_disc", 0))
       << "silicon_disc was dropped";
+  EXPECT_EQ(40, saved.getIntValue("sound", "stereo_width", 100));
+  EXPECT_EQ(60, saved.getIntValue("sound", "channel_b", 100));
 
   // And the settings survive the full boot-edit-boot loop.
   loadConfiguration(CPC[1], getTmpFilename(1));

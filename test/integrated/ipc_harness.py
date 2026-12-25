@@ -1258,6 +1258,17 @@ def test_config_set_machine_keys_on_a_running_machine():
             if not ok or not resp.startswith(f'OK {crtc}'):
                 print(f"FAIL: config get crtc_type after {crtc}: {resp}")
                 return False
+        for cmd, want in (('config get stereo_width', 'OK 100'),
+                          ('config set stereo_width 30', 'OK'),
+                          ('config get stereo_width', 'OK 30'),
+                          ('config set stereo_width 101', 'ERR 400'),
+                          ('config set channel_b 50', 'OK'),
+                          ('config set channel_b 49', 'ERR 400'),
+                          ('config get channel_b', 'OK 50')):
+            _, resp = ipc.send_command(cmd)
+            if not resp.startswith(want):
+                print(f"FAIL: {cmd}: {resp}, expected {want}")
+                return False
         ok, resp = ipc.send_command('status')
         if not ok or 'paused=0' not in resp:
             print(f"FAIL: the sets left the machine paused: {resp}")

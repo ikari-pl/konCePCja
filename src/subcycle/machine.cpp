@@ -529,27 +529,30 @@ void Machine::accumulate_audio() { accumulate_audio_bulk(1); }
 void Machine::accumulate_audio_bulk(uint32_t k) {
   uint8_t lv[3];
   psg_levels(&sdev_, lv);
-  // What both sides hear: channel B and the analog-domain DACs
+  // What both sides hear besides the PSG: the analog-domain DACs
   // (printer-device.md §3, amdrum-device.md §2), which are mono and swing like
   // one PSG channel. Their latches are constant across a bulk window: any
   // write drains audio first (catch-up-then-apply).
-  long both = kPsgDac[lv[1]];
+  long dac = 0;
   if (digiblaster_) {
     PrinterRegs pr;
     printer_peek(&prtdev_, &pr);
-    both += (static_cast<long>(pr.latch) - 128) * kPsgFullScale / 128;
+    dac += (static_cast<long>(pr.latch) - 128) * kPsgFullScale / 128;
   }
   // amdrum_on_ is refreshed each frame (plug state changes only between frames
   // via the host) — skips a 1 MHz-rate peek on the common unplugged machine.
   if (amdrum_on_) {
     AmdrumRegs ar;
     amdrum_peek(&addev_, &ar);
-    both += (static_cast<long>(ar.dac) - 128) * kPsgFullScale / 128;
+    dac += (static_cast<long>(ar.dac) - 128) * kPsgFullScale / 128;
   }
-  const long left = kPsgDac[lv[0]] + both;   // channel A
-  const long right = kPsgDac[lv[2]] + both;  // channel C
-  au_left_.set_level(left, au_phase_, kPsgHz);
-  au_right_.set_level(right, au_phase_, kPsgHz);
+  const auto set_levels = [&] {
+    const PsgSides side =
+        psg_mix(kPsgDac[lv[0]], kPsgDac[lv[1]], kPsgDac[lv[2]], dac, au_mix_);
+    au_left_.set_level(side.left, au_phase_, kPsgHz);
+    au_right_.set_level(side.right, au_phase_, kPsgHz);
+  };
+  set_levels();
   while (k > 0) {
     // Steps until au_phase_ crosses the host-rate boundary (≥ 1 by the
     // au_phase_ < kPsgHz loop invariant).
@@ -573,6 +576,17 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
     }
     audio_.push_back(au_left_.take(kAudioGain));
     audio_.push_back(au_right_.take(kAudioGain));
+    if (!(au_mix_ == au_mix_wanted_) && ++au_mix_wait_ >= kMixStepSamples) {
+      // A new mix is reached a percent at a time (36 ms from end to end): a
+      // jump would click.
+      au_mix_wait_ = 0;
+      const auto step = [](int at, int to) {
+        return at + (to > at ? 1 : 0) - (to < at ? 1 : 0);
+      };
+      au_mix_ = {step(au_mix_.width, au_mix_wanted_.width),
+                 step(au_mix_.centre, au_mix_wanted_.centre)};
+      set_levels();
+    }
   }
 }
 

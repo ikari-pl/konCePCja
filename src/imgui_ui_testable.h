@@ -392,6 +392,8 @@ void options_revert_settings(Settings& live, const Settings& saved) {
   // Audio
   live.snd_enabled = saved.snd_enabled;
   live.snd_volume = saved.snd_volume;
+  live.snd_stereo_width = saved.snd_stereo_width;
+  live.snd_channel_b = saved.snd_channel_b;
   live.snd_pp_device = saved.snd_pp_device;
   // Input
   live.keyboard = saved.keyboard;

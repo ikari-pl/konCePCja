@@ -40,6 +40,8 @@ also be set for one run with #cmd[-O section.key=value].
   [*Key*], [*Meaning*],
   [#cfg-key[enabled]], [Enable sound],
   [#cfg-key[volume]], [Output volume, 0--100 (default 80)],
+  [#cfg-key[stereo_width]], [Distance between the sound channels in percent: 100 (default) = A left, C right; 0 = the same on both sides],
+  [#cfg-key[channel_b]], [Level of the middle channel, B, on each side, 50--100 percent (default 100)],
   [#cfg-key[playback_rate]], [Fixed at 2 (44100 Hz): the emulated machine's sound is 16-bit stereo at 44.1 kHz, and another value is put back to 2 when the file is read],
   [#cfg-key[pp_device]], [1 = Digiblaster on the printer port],
   [#cfg-key[amdrum]], [1 = AmDrum plugged in],

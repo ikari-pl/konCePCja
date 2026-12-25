@@ -1864,8 +1864,8 @@ of [Media](#media).
 
 The keys and values are the text IPC's `config get|set`, spelled the same:
 `model`, `crtc_type`, `crtc_info`, `ram_size`, `silicon_disc`, `m4board`,
-`m4_sd_path`, `m4_rom_slot`, `kbd_layout`, `kbd_layouts`, `fullscreen`,
-`window`, `file`. Carrying them as strings keeps one list of keys in one
+`m4_sd_path`, `m4_rom_slot`, `stereo_width`, `channel_b`, `kbd_layout`,
+`kbd_layouts`, `fullscreen`, `window`, `file`. Carrying them as strings keeps one list of keys in one
 place instead of a second, numbered copy that would drift: both servers call
 `ipc_config_get()`, `ipc_config_set()` and `ipc_config_apply()`
 (`src/koncepcja_ipc_server.h`), and the text IPC only formats what they
@@ -1890,7 +1890,7 @@ return.
 
   | Key | Effect |
   |-----|--------|
-  | `crtc_type`, `silicon_disc`, `m4_sd_path` | 0, applied now |
+  | `crtc_type`, `silicon_disc`, `m4_sd_path`, `stereo_width`, `channel_b` | 0, applied now |
   | `kbd_layout`, `fullscreen` | 1, the main loop applies it on its next frame |
   | `model`, `ram_size`, `m4board` | 2, staged |
 

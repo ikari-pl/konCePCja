@@ -1221,6 +1221,8 @@ void drain_printer(Bridge& b, FILE* to) {
 // Enable/plugged flags copied from the UI's settings each frame.
 void sync_peripheral_flags(Bridge& b) {
   b.machine.set_digiblaster(CPC.snd_pp_device != 0);  // printer-device.md §3
+  b.machine.set_audio_mix({static_cast<int>(CPC.snd_stereo_width),
+                           static_cast<int>(CPC.snd_channel_b)});
   // Printer /BUSY strap (PPI Port B bit 6): READY while a virtual printer is
   // attached (its capture file is open), busy like an unconnected Centronics
   // port otherwise: the firmware's print-wait loop (MC WAIT PRINTER)

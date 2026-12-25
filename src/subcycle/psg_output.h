@@ -38,6 +38,29 @@ inline constexpr std::array<long, 32> kPsgDac = {
     24434, 24434, 32278, 32278, 41637, 41637, 52795, 52795, 65536, 65536,
 };
 
+// How the three channels are spread over the two sides, both in percent.
+struct PsgMix {
+  int width = 100;   // 100: A left only, C right only; 0: the same on both
+  int centre = 100;  // how loud B is on each side
+  bool operator==(const PsgMix& o) const {
+    return width == o.width && centre == o.centre;
+  }
+};
+
+struct PsgSides {
+  long left, right;
+};
+
+// `dac` is on both sides whatever the mix. A side is never louder than its two
+// channels and the DAC at full volume: A and C trade places, they do not add.
+constexpr PsgSides psg_mix(long a, long b, long c, long dac, PsgMix mix) {
+  const long both = (b * mix.centre / 100) + dac;
+  const long own = 100 + mix.width;
+  const long other = 100 - mix.width;
+  return {(((a * own) + (c * other)) / 200) + both,
+          (((c * own) + (a * other)) / 200) + both};
+}
+
 // One side of the stereo pair.
 class PsgOutput {
  public:

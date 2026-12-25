@@ -264,6 +264,9 @@ TEST(OptionsRevertSettings, UndoesEditsAndLeavesTheRestOfTheMachineAlone) {
   saved.crtc_type = -1;
   saved.joysticks = 1;
   t_CPC live = saved;
+  EXPECT_EQ(100u, live.snd_stereo_width) << "a machine with no config";
+  live.snd_stereo_width = 0;
+  live.snd_channel_b = 50;
   live.model = 3;
   live.scr_tube = 1;
   live.crtc_type = 2;
@@ -279,6 +282,8 @@ TEST(OptionsRevertSettings, UndoesEditsAndLeavesTheRestOfTheMachineAlone) {
   EXPECT_EQ(0u, live.scr_tube);
   EXPECT_EQ(-1, live.crtc_type);
   EXPECT_EQ(1, live.joysticks);
+  EXPECT_EQ(100u, live.snd_stereo_width);
+  EXPECT_EQ(100u, live.snd_channel_b);
   EXPECT_NE(saved.paused, live.paused);
   EXPECT_EQ("new.dsk", live.driveB.file);
   EXPECT_EQ("new.rom", live.rom_file[5]) << "the window restores slots itself";

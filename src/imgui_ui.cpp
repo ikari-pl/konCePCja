@@ -4560,6 +4560,32 @@ void imgui_render_options() {
         CPC.snd_volume = vol;
         audio_apply_volume();  // live: gain on the AY stream, host-side
       }
+      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
+      // mutated (out-param/compound-assign/loop/reference)
+      int width = static_cast<int>(CPC.snd_stereo_width);
+      if (ImGui::SliderInt("Stereo width", &width, 0, 100, "%d%%",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+        CPC.snd_stereo_width = static_cast<unsigned int>(width);
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "How far apart the sound chip's channels are.\n"
+            "100%%: A on the left only, C on the right only, as on the\n"
+            "CPC's stereo socket. 0%%: the same on both sides (mono).");
+      }
+      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
+      // mutated (out-param/compound-assign/loop/reference)
+      int centre = static_cast<int>(CPC.snd_channel_b);
+      if (ImGui::SliderInt("Channel B level", &centre, 50, 100, "%d%%",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+        CPC.snd_channel_b = static_cast<unsigned int>(centre);
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "How loud channel B, the middle one, is on each side, compared\n"
+            "with A and C. The ratio on a real CPC has not been measured;\n"
+            "100%% is as loud as the other two.");
+      }
 
       ImGui::Separator();
       ImGui::Text("Peripherals");
