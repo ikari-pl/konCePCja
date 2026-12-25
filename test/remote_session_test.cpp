@@ -497,6 +497,20 @@ TEST_F(RemoteSessionTest, InputReachesTheCoreInTheOrderItWasMade) {
   EXPECT_EQ(session_.status().input_dropped, 0u);
 }
 
+// What the virtual keyboard types goes out as it is: the core reads the same
+// ~KEY~ tokens. Each call is one paste, in order with the keys around it.
+TEST_F(RemoteSessionTest, TypedKeysReachTheCoreUnchanged) {
+  start_session();
+  remote::RemoteInputSink sink(session_, nullptr);
+  sink.type_keys("run\"");
+  sink.type_keys("");
+  sink.key(kKeyA, true, true);
+  sink.type_keys("~+SHIFT~a~-SHIFT~~RETURN~");
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 3; }));
+  EXPECT_EQ(input_.events(),
+            (Log{"Trun\"", "K8.5d", "T~+SHIFT~a~-SHIFT~~RETURN~"}));
+}
+
 // The keymap's scancode becomes the lines the local path writes, and the
 // core's matrix ends as a local one would. Order at the core: a press sends
 // its modifiers first and the key last, a release the key first, so the
