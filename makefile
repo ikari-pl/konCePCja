@@ -836,7 +836,8 @@ $(TEST_TARGET): $(OBJECTS) $(TEST_OBJECTS) $(OBJDIR)/$(GTEST_DIR)/src/gtest-all.
 # an SDL window. Self-contained: only the hw Devices + SDL, NOT the legacy loop, so the
 # per-chip simulations stay swappable and independently verifiable.
 SIM_TARGET = koncepcja_sim
-SIM_HW_SRCS = $(wildcard src/hw/*.cpp) $(wildcard src/subcycle/*.cpp)
+SIM_HW_SRCS = $(wildcard src/hw/*.cpp) $(wildcard src/subcycle/*.cpp) \
+              src/recording_file.cpp src/startup_manifest.cpp
 sim: sim/koncepcja_sim.cpp $(SIM_HW_SRCS)
 	$(CXX) -std=c++17 -O2 -Isrc $(PKG_SDL_CFLAGS) -o $(SIM_TARGET) $^ $(PKG_SDL_LIBS) $(LDFLAGS)
 

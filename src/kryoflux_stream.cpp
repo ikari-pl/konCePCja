@@ -303,12 +303,15 @@ int kryoflux_decode_stream(const uint8_t* data, size_t len,
   }
 
   // Pass 2: slice into revolutions between consecutive indices.
+  size_t done = 0;  // the disc turns one way: no flux is in two revolutions
   for (size_t i = 0; i + 1 < bound.size(); i++) {
     const size_t fa = bound[i].fi;
     const size_t fb = bound[i + 1].fi;
     const uint64_t ia = bound[i].iabs;
     const uint64_t ib = bound[i + 1].iabs;
-    if (fb <= fa || ib <= ia) continue;  // degenerate / empty rev — skip
+    if (fa < done || fb <= fa || ib <= ia)
+      continue;  // degenerate / empty rev — skip
+    done = fb;
 
     KryoFluxRev rev;
     rev.duration_25ns = kryoflux_sck_to_25ns(ib - ia, sck_hz);

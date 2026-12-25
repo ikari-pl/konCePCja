@@ -61,7 +61,6 @@
 #include "host_surface.h"
 #include "hw_views.h"
 #include "input_sink.h"
-#include "io_dispatch.h"
 #include "joy_key_capture.h"
 #include "kcpc/fb_publish.h"
 #include "kcpc/kcpc_host.h"
@@ -370,11 +369,6 @@ namespace {
 std::string lastSavedSnapshot;
 }  // namespace
 
-namespace {
-dword dwMF2ExitAddr;
-}  // namespace
-extern dword dwMF2Flags;
-dword dwMF2Flags = 0;
 extern byte* pbGPBuffer;
 byte* pbGPBuffer = nullptr;
 extern byte *membank_read[4], *membank_write[4], *memmap_ROM[256];
@@ -729,16 +723,8 @@ void ga_memory_manager() {
     memory_set_write_bank(n, membank_config[GateArray.RAM_config & 7][n]);
   }
   if (!(GateArray.ROM_config & 0x04)) {  // lower ROM is enabled?
-    if (dwMF2Flags & MF2_ACTIVE) {       // is the Multiface 2 paged in?
-      // MF2 ROM (8K) at 0x0000-0x1FFF: read-only overlay
-      // MF2 RAM (8K) at 0x2000-0x3FFF: read-write (intercepted in z80.cpp
-      // write_mem) Writes to 0x0000-0x1FFF fall through to CPC RAM
-      // (membank_write unchanged)
-      memory_set_read_bank(GateArray.lower_ROM_bank, pbMF2ROM);
-    } else {
-      memory_set_read_bank(GateArray.lower_ROM_bank,
-                           pbROMlo);  // 'page in' lower ROM
-    }
+    memory_set_read_bank(GateArray.lower_ROM_bank,
+                         pbROMlo);  // 'page in' lower ROM
   }
   if (CPC.model > 2 && GateArray.registerPageOn) {
     memory_set_read_bank(1, pbRegisterPage);
@@ -752,37 +738,6 @@ void ga_memory_manager() {
 void memory_set_read_bank(int slot, byte* ptr) { membank_read[slot] = ptr; }
 
 void memory_set_write_bank(int slot, byte* ptr) { membank_write[slot] = ptr; }
-
-// ── MF2 I/O dispatch handler ────────────────────
-// MF2 paging uses file-local dwMF2Flags and ga_memory_manager(),
-// so its handler must live in this file.
-
-namespace {
-bool s_mf2_enabled = false;  // synced from CPC.mf2
-}  // namespace
-
-namespace {
-bool mf2_out_handler(reg_pair port, byte /*val*/) {
-  if (port.b.h != 0xFE) return false;
-  if ((port.b.l == 0xE8) && (!(dwMF2Flags & MF2_INVISIBLE))) {
-    dwMF2Flags |= MF2_ACTIVE;
-    ga_memory_manager();
-    return true;
-  }
-  if (port.b.l == 0xEA) {
-    dwMF2Flags &= ~MF2_ACTIVE;
-    ga_memory_manager();
-    return true;
-  }
-  return false;
-}
-}  // namespace
-
-void mf2_register_io() {  // NOLINT(misc-use-internal-linkage): registered from
-                          // io_dispatch (cross-TU)
-  s_mf2_enabled = CPC.mf2 != 0;
-  io_register_out(0xFE, mf2_out_handler, &s_mf2_enabled, "Multiface II");
-}
 
 // OSD text renderer: draws `pchStr` at pbAddr in the back surface with the
 // built-in 8x8 font (font.h). Each glyph pixel is doubled vertically
@@ -987,8 +942,6 @@ void emulator_reset(const CpcRunCause& cause) {
   PSG.control = 0;
 
   // Peripheral expansions
-  amdrum_reset();
-  smartwatch_reset();
   amx_mouse_reset();
   symbiface_reset();
   m4board_reset();
@@ -1013,8 +966,6 @@ void emulator_reset(const CpcRunCause& cause) {
   memory_set_read_bank(3, pbROMhi);  // 'page in' upper ROM
 
   // Multiface 2
-  dwMF2Flags = 0;
-  dwMF2ExitAddr = 0xffffffff;  // clear MF2 return address
   if (pbMF2ROM && pbMF2ROMbackup) {
     memcpy(pbMF2ROM, pbMF2ROMbackup,
            8192);  // copy the MF2 ROM to its proper place
@@ -1411,9 +1362,6 @@ int emulator_init() {
   if (g_serial_interface.get_config().enabled) {
     g_si_rom.load(memmap_ROM, CPC.rom_path);
   }
-
-  // Register peripheral I/O handlers and core hooks
-  io_dispatch_init();
 
   // Publish the machine as ready only once it is fully built: the caller
   // holds a pause lease across the first init while the IPC server is

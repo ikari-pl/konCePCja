@@ -127,9 +127,9 @@ int main(int argc, char** argv) {
     return 2;
   }
   // The trace is the deliverable: fail on an unwritable path now, not after a
-  // run that can take minutes. cpct_tap_write reopens with "wb" and truncates,
-  // so the empty probe file is harmless.
-  if (FILE* probe = std::fopen(out_path, "wb")) {
+  // run that can take minutes. "ab" leaves a trace that is already there alone;
+  // cpct_tap_write replaces it.
+  if (FILE* probe = std::fopen(out_path, "ab")) {
     std::fclose(probe);
   } else {
     std::fprintf(stderr, "cpct_tap_rig: cannot write %s: %s\n", out_path,

@@ -80,7 +80,7 @@ void inject_plot_program(subcycle::Machine& m, const char* hpgl,
       0x28, 0x14,        // 8018 JR Z,done (#802E)
       0x01, 0xDD, 0xFA,  // 801A wait: LD BC,#FADD
       0xED, 0x78,        // 801D IN A,(C)
-      0xE6, 0x08,        // 801F AND #08
+      0xE6, 0x04,        // 801F AND #04
       0x28, 0xF7,        // 8021 JR Z,wait
       0x7E,              // 8023 LD A,(HL)
       0x01, 0xDC, 0xFA,  // 8024 LD BC,#FADC

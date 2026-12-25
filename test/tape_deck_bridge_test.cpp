@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "drive_sounds.h"
 #include "hw/tape.h"
 #include "koncepcja.h"
 #include "subcycle/machine.h"
@@ -192,4 +193,26 @@ TEST_F(TapeDeckBridgeTest, ADeviceChangeClosesTheMonitorInThePump) {
   EXPECT_TRUE(tape_line_out_active()) << "until PLAY is pressed again";
   tape_line_audio_shutdown();
   SDL_QuitSubSystem(SDL_INIT_AUDIO | SDL_INIT_EVENTS);
+}
+
+// The next machine starts with both motors off and never reports them stopping,
+// so the noises of the one taken down must end with it.
+TEST(BridgeStop, SilencesTheDriveAndTheTape) {
+  // DI, OUT &FA7E,1 (the drive motor), the tape motor on, then JR $.
+  TestBridgeRom rom({0xF3, 0x01, 0x7E, 0xFA, 0x3E, 0x01, 0xED,
+                     0x79, 0x01, 0x82, 0xF7, 0xED, 0x49, 0x01,
+                     0x10, 0xF6, 0xED, 0x49, 0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const auto saved_play = CPC.tape_play_button;
+  CPC.tape_play_button = 1;
+  for (int i = 0; i < 3; ++i) {
+    subcycle_bridge_machine()->run_frame();
+    subcycle_bridge_debug_sync();
+  }
+  EXPECT_TRUE(g_drive_sounds.motor_playing);
+  EXPECT_TRUE(g_drive_sounds.tape_playing);
+  rom.stop();
+  EXPECT_FALSE(g_drive_sounds.motor_playing);
+  EXPECT_FALSE(g_drive_sounds.tape_playing);
+  CPC.tape_play_button = saved_play;
 }

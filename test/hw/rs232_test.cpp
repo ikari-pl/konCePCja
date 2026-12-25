@@ -101,8 +101,8 @@ TEST(Rs232, StatusReadsReadyWhenIdle) {
   SerialRig rig;
   make_rig(rig);
   const uint8_t rr0 = io_read(rig, DART_CTRL);
-  EXPECT_TRUE(rr0 & 0x04) << "TX empty when nothing queued";
-  EXPECT_TRUE(rr0 & 0x08) << "TX buffer empty when nothing queued";
+  EXPECT_TRUE(rr0 & 0x04) << "TX buffer empty when nothing queued";
+  EXPECT_TRUE(rr0 & 0x08) << "DCD held active";
   EXPECT_TRUE(rr0 & 0x20) << "CTS asserted (spec V1)";
   EXPECT_FALSE(rr0 & 0x01) << "no RX data yet";
 }
@@ -170,7 +170,7 @@ TEST(Rs232, RxFifoHoldsThreeThenOverruns) {
   Rs232Regs regs{};
   rs232_peek(&rig.dev, &regs);
   EXPECT_EQ(regs.fifo_depth, 3);
-  EXPECT_TRUE(regs.rr1 & 0x10) << "overrun flagged, newest byte lost";
+  EXPECT_TRUE(regs.rr1 & 0x20) << "overrun flagged, newest byte lost";
   EXPECT_EQ(io_read(rig, DART_DATA), 1);
   EXPECT_EQ(io_read(rig, DART_DATA), 2);
   EXPECT_EQ(io_read(rig, DART_DATA), 3);
@@ -194,10 +194,10 @@ TEST(Rs232, HostRxFillsTheFifoTheCpuReadsAndRoomCountsDown) {
   EXPECT_EQ(rs232_rx_room(&rig.dev), 0);
   Rs232Regs regs{};
   rs232_peek(&rig.dev, &regs);
-  EXPECT_FALSE(regs.rr1 & 0x10) << "filling to the brim is not an overrun";
+  EXPECT_FALSE(regs.rr1 & 0x20) << "filling to the brim is not an overrun";
   rs232_host_rx(&rig.dev, 'x');
   rs232_peek(&rig.dev, &regs);
-  EXPECT_TRUE(regs.rr1 & 0x10) << "one past the room overruns";
+  EXPECT_TRUE(regs.rr1 & 0x20) << "one past the room overruns";
   EXPECT_EQ(io_read(rig, DART_DATA), 'I');
   EXPECT_EQ(io_read(rig, DART_DATA), '!');
   EXPECT_EQ(io_read(rig, DART_DATA), '?');
@@ -308,4 +308,44 @@ TEST(Rs232, ChannelBPortsLeaveChannelAAlone) {
   io_write(rig, 0xFADE, 0x55);  // channel B data
   EXPECT_EQ(io_read(rig, 0xFADE), 0) << "channel B is unwired";
   EXPECT_EQ(io_read(rig, 0xFADD) & 0x04, 0x04) << "nothing was sent";
+}
+
+// RR1 as the Z80 DART lays it out: D5 overrun, D6 framing error.
+TEST(Rs232, ABreakOnTheLineIsAFramingError) {
+  SerialRig rig;
+  make_rig(rig);
+  for (int i = 0; i < 12 * 128; ++i) rig.tick(false);
+  Rs232Regs regs{};
+  rs232_peek(&rig.dev, &regs);
+  EXPECT_EQ(regs.rr1 & 0x70, 0x40);
+}
+
+// 1200/75: each direction has a counter of its own, and WR4 says how many
+// clocks make a bit.
+TEST(Rs232, DirectionsHaveTheirOwnRateAndFollowTheClockMode) {
+  SerialRig rig;
+  make_rig(rig);
+  const auto receives = [&](uint8_t byte, uint32_t bit) {
+    for (uint32_t i = 0; i < 2 * bit; ++i) rig.tick();
+    drive_frame(rig, byte, bit);
+    Rs232Regs regs{};
+    rs232_peek(&rig.dev, &regs);
+    return (regs.rr1 & 0x70) == 0 && io_read(rig, DART_DATA) == byte;
+  };
+  set_divisor(rig, 4);
+  EXPECT_TRUE(receives(0x5A, 4 * 128)) << "counter 0 alone: both directions";
+  io_write(rig, PIT_MODE, 0x76);
+  io_write(rig, PIT_CTR0 + 1, 2);
+  io_write(rig, PIT_CTR0 + 1, 0);
+  EXPECT_TRUE(receives(0xA5, 2 * 128));
+  io_write(rig, DART_CTRL, 0x04);
+  io_write(rig, DART_CTRL, 0x84);  // x32, one stop bit
+  EXPECT_TRUE(receives(0x3C, 2 * 256));
+  io_write(rig, DART_DATA, 0xFF);  // on the line: only the start bit is low
+  int low = 0;
+  for (int i = 0; i < 11 * 4 * 256; ++i) {
+    rig.tick();
+    if (!rig.board.bus.serial.txd) ++low;
+  }
+  EXPECT_NEAR(low, 4 * 256, 8);
 }

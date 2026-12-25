@@ -19,7 +19,8 @@ interchangeable drivers of the same wire.
 CDT/TZX durations are Z80-Spectrum T-states at 3.5 MHz. Against the 16 MHz
 master clock: 3.5/16 = **7/32 exactly** — each pulse is loaded as
 `t_states × 32` sub-units and the deck consumes **7 sub-units per master
-cycle**, so long runs accumulate zero drift. Pauses are milliseconds
+cycle**, so long runs accumulate zero drift: what the cycle that ends a pulse takes too
+much is taken off the next one. Pauses are milliseconds
 (× 16 000 cycles). The deck advances only while `motor && play` — the
 firmware owns the relay, the user owns the PLAY button, exactly like the
 legacy `tape_motor && tape_play_button` gate.
@@ -36,9 +37,17 @@ loop (the blocks between them, a 16-bit number of times; a loop with no sound
 in it is passed once), **0x2B** set the signal level. Metadata blocks
 (0x21/0x22/0x30/0x31/0x32/0x33/0x35/0x5A) and those that are for a Spectrum or
 a menu (0x28 select, 0x2A stop in 48K mode, 0x34, 0x40) are skipped by their
-length rules. Jumps and calls (0x23/0x26/0x27), the C64 and CSW/generalised
+length rules. **0x23** jumps by a signed number of blocks, **0x26** plays a list
+of block runs, each up to its **0x27**, and goes on after itself; a target off
+the tape, or a ring of jumps with no sound in it, stops playback like an unknown
+block. The calls still to make are not in a snapshot. The C64 and CSW/generalised
 data blocks (0x16-0x19) and unknown ids stop playback and latch an error flag
 in the peek (never guess a length).
+
+A count of zero is taken at its word: a tone or a pulse sequence of no pulses is
+passed over, a turbo block without a pilot starts with its sync pulses, and a
+block without data goes from there to its pause. `Used bits` outside 1..8 means
+all 8.
 
 The level TOGGLES at each pulse boundary. A pause holds the level the last edge
 led to for 1 ms and is low from then on: that edge ends the last pulse, and a

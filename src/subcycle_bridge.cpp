@@ -165,9 +165,9 @@ struct Bridge {
   std::vector<uint8_t> mf2rom;        // Multiface II 8K ROM (optional)
   std::atomic<bool> mf2_stop{false};  // deferred STOP (UI -> Z80 thread)
   // Disposition of a probe hit already judged inside subcycle_bridge_frame's
-  // continue loop, waiting for the debug sync to report it. -1 = none pending.
-  // Each hit is judged exactly once: the predicates mutate (hit_count, the
-  // published PC), so re-evaluating in the sync would corrupt pass counts.
+  // continue loop, waiting for the debug sync to report it; kNone when there is
+  // none. Each hit is judged exactly once: the predicates mutate (hit_count,
+  // the published PC), so re-evaluating in the sync would corrupt pass counts.
   ProbeDisposition pending_hit_disposition = ProbeDisposition::kNone;
   // The hit that disposition belongs to. subcycle_bridge_debug_sync() runs
   // subcycle_bridge_sync_regs_view() BEFORE it reports the pending
@@ -368,9 +368,9 @@ std::vector<uint8_t> read_media_file(const t_slot& slot, std::string& ext,
 // drive-sound generator (drive_sounds.cpp): the machine drains FDC events and
 // this forwards motor/seek to drive_sounds. Events-only — the cosmetic audio
 // is NOT summed into the AY output; it renders on its own SDL stream
-// (drive_sounds_fill_stereo) and mixes at the device. drive_sounds self-gates
-// on the [sound] disk_sounds flag. This overlay is the ONLY route from the FDC
-// to the drive-sound generator.
+// (drive_sounds_fill_stereo) and mixes at the device. drive_sounds keeps
+// quiet by itself while [sound] disk_sounds is off. This is the only route from
+// the FDC to the drive-sound generator.
 struct DriveSoundOverlay : subcycle::AudioOverlay {
   void events(const FdcEvent* ev, int n) override {
     if (g_bridge.benching) return;
@@ -1988,9 +1988,9 @@ int subcycle_bridge_debug_sync() {
                                         // sample gate (kon_cpc_ja.cpp)
     bTapeLevel = b.machine.tape_read_level() ? TAPE_LEVEL_HIGH : TAPE_LEVEL_LOW;
 
-    // Mechanics (procedural hiss): edge-fire when the tape starts or stops
-    // moving (motor AND play). drive_sounds_tape self-gates on the [sound]
-    // tape_sounds flag, and renders on the independent SFX stream.
+    // Mechanics (procedural hiss): the tape runs while the motor relay is
+    // closed and PLAY is down. drive_sounds keeps quiet by itself while
+    // [sound] tape_sounds is off, and renders on the independent SFX stream.
     const bool running = motor && play;
     if (running != b.prev_tape_running) {
       drive_sounds_tape(running);
@@ -2266,6 +2266,10 @@ void subcycle_bridge_stop() {
   b.published = Z80Regs{};
   b.parked_on_fetch = false;
   b.machine.clear_taps();
+  // The next machine starts with both motors off and reports no stop.
+  drive_sounds_motor(false);
+  drive_sounds_tape(false);
+  b.prev_tape_running = false;
   b.active = false;
 }
 

@@ -191,7 +191,7 @@ kcpc::Status kcpc_host_sym_load(std::uint32_t client, std::uint32_t request,
                                 std::uint64_t& generation,
                                 std::uint32_t& loaded, std::string& message);
 
-// FB_INFO: the machine's canonical frame, with no transport until phase 4.
+// FB_INFO: the machine's canonical frame, and the shared memory it is in.
 kcpc::Status kcpc_host_fb_info(kcpc::FbInfo& info);
 // That frame, copied whole into `rgb` (sized here: RGB24, the width, height
 // and stride FB_INFO gives), for a reader off the frame runner: the text IPC's

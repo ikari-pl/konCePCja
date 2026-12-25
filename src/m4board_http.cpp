@@ -1551,8 +1551,6 @@ uint16_t M4HttpServer::resolve_host_port(uint16_t cpc_port) {
 
 // ── Deferred action drain (called from main loop) ────────
 
-extern dword dwMF2Flags;
-
 void M4HttpServer::drain_pending() {
   // Update status snapshots for thread-safe reads from HTTP handlers
   snapshot_paused.store(CPC.paused);
@@ -1569,15 +1567,11 @@ void M4HttpServer::drain_pending() {
     LOG_INFO("M4 HTTP: " << (CPC.paused ? "paused" : "resumed"));
   }
   if (pending_nmi.exchange(false)) {
-    if (CPC.mf2 && !(dwMF2Flags & MF2_ACTIVE)) {
+    if (CPC.mf2) {
+      // Does nothing while the Multiface is paged in.
       z80_mf2stop();
-      LOG_INFO("M4 HTTP: NMI triggered — Multiface II stop");
-    } else if (CPC.mf2) {
-      // Multiface is loaded but already active — skip
-      LOG_INFO("M4 HTTP: NMI ignored — Multiface II already active");
+      LOG_INFO("M4 HTTP: NMI — Multiface II stop button pressed");
     } else {
-      // No Multiface loaded; don't call z80_mf2stop() as it would set
-      // MF2 flags on a non-existent Multiface.
       LOG_INFO("M4 HTTP: NMI ignored — no Multiface II loaded");
     }
   }

@@ -153,7 +153,8 @@ int16_t drive_sounds_next_sample() {
   int32_t mix = 0;
   double const vol = g_drive_sounds.volume / 100.0;
 
-  if (g_drive_sounds.motor_playing && !g_drive_sounds.motor_samples.empty()) {
+  if (g_drive_sounds.disk_enabled && g_drive_sounds.motor_playing &&
+      !g_drive_sounds.motor_samples.empty()) {
     mix += static_cast<int32_t>(
         g_drive_sounds.motor_samples[g_drive_sounds.motor_pos] * vol);
     // Advance with resampling
@@ -177,7 +178,8 @@ int16_t drive_sounds_next_sample() {
     }
   }
 
-  if (g_drive_sounds.tape_playing && !g_drive_sounds.tape_samples.empty()) {
+  if (g_drive_sounds.tape_enabled && g_drive_sounds.tape_playing &&
+      !g_drive_sounds.tape_samples.empty()) {
     mix += static_cast<int32_t>(
         g_drive_sounds.tape_samples[g_drive_sounds.tape_pos] * vol);
     g_drive_sounds.tape_frac += 1.0 / g_drive_sounds.resample_ratio;
@@ -214,7 +216,6 @@ void drive_sounds_fill_stereo(int16_t* out, int frames) {
 }
 
 void drive_sounds_motor(bool on) {
-  if (!g_drive_sounds.disk_enabled) return;
   drive_sounds_lock();
   g_drive_sounds.motor_playing = on;
   if (!on) {
@@ -233,7 +234,6 @@ void drive_sounds_seek() {
 }
 
 void drive_sounds_tape(bool playing) {
-  if (!g_drive_sounds.tape_enabled) return;
   drive_sounds_lock();
   g_drive_sounds.tape_playing = playing;
   if (!playing) {
@@ -299,22 +299,4 @@ void drive_sounds_params_from_string(const std::string& s) {
   p.tape_noise = flt(16);
   p.tape_lpf = flt(17);
   p.tape_gain = flt(18);
-}
-
-// ── I/O dispatch registration ──────────────────
-
-#include "io_dispatch.h"
-
-// Drive sounds have two independent enable flags (disk_enabled, tape_enabled).
-// We use a single "always enabled" flag for the hooks and let the existing
-// drive_sounds_motor/tape functions check their own enable flags internally.
-namespace {
-bool s_drive_sounds_always_enabled = true;
-}  // namespace
-
-void drive_sounds_register_hooks() {
-  io_register_tape_motor_hook(drive_sounds_tape,
-                              &s_drive_sounds_always_enabled);
-  io_register_fdc_motor_hook(drive_sounds_motor,
-                             &s_drive_sounds_always_enabled);
 }

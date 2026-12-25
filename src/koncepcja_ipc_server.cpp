@@ -6443,7 +6443,7 @@ std::string handle_command(const std::string& line) {
            << " rx_available=" << ((card.rr0 & 0x01) ? 1 : 0)
            << " rx_fifo=" << static_cast<int>(card.fifo_depth)
            << " rx_pending=" << g_serial_interface.rx_pending()
-           << " rx_overrun=" << ((card.rr1 & 0x10) ? 1 : 0)
+           << " rx_overrun=" << ((card.rr1 & 0x20) ? 1 : 0)
            << " baud=" << cfg.baud_rate;
         ss << " tx_dropped=" << g_serial_interface.tx_dropped();
         if (const auto backend = g_serial_interface.backend()) {

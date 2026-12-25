@@ -598,6 +598,24 @@ class TcpSocketBackendTest : public testing::Test {
   TcpSocketBackend server{"127.0.0.1", 9999};
 };
 
+// One call joins both, and the end that is left knows when the other is gone.
+TEST_F(NullModemBackendTest, APeerThatGoesAwayIsForgotten) {
+  backend_a->open();
+  backend_b->open();
+  backend_a->connect_peer(backend_b.get());
+  EXPECT_TRUE(backend_b->send(0x42));
+  EXPECT_EQ(backend_a->recv(), 0x42);
+  backend_b.reset();
+  EXPECT_FALSE(backend_a->send(0x42));
+  EXPECT_NE(backend_a->status().find("Waiting"), std::string::npos);
+
+  NullModemBackend c;
+  backend_b = std::make_unique<NullModemBackend>();
+  backend_a->connect_peer(backend_b.get());
+  backend_a->connect_peer(&c);  // re-plugged: b is on nothing now
+  EXPECT_NE(backend_b->status().find("Waiting"), std::string::npos);
+}
+
 TEST_F(TcpSocketBackendTest, DefaultConstruction) {
   TcpSocketBackend tcp("localhost", 8080);
   EXPECT_FALSE(tcp.is_open());

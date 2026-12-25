@@ -115,6 +115,25 @@ TEST_F(SiliconDiscTest, LoadRejectsBadHeader) {
   std::filesystem::remove(path);
 }
 
+// A layout this version does not know is refused, and the disc stays as it was.
+TEST_F(SiliconDiscTest, LoadRejectsAnotherVersion) {
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "test_sdisc_version.ksdx")
+          .string();
+  silicon_disc_init(sd_);
+  sd_.data[0] = 0x11;
+  ASSERT_TRUE(silicon_disc_save(sd_, path));
+  FILE* f = fopen(path.c_str(), "r+b");
+  ASSERT_NE(f, nullptr);
+  fseek(f, 4, SEEK_SET);
+  fputc(2, f);
+  fclose(f);
+  sd_.data[0] = 0x22;
+  EXPECT_FALSE(silicon_disc_load(sd_, path));
+  EXPECT_EQ(sd_.data[0], 0x22);
+  std::filesystem::remove(path);
+}
+
 TEST_F(SiliconDiscTest, SaveFailsWhenNotAllocated) {
   std::string path =
       (std::filesystem::temp_directory_path() / "test_sdisc_null.ksdx")

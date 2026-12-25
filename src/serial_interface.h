@@ -10,6 +10,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -154,6 +155,7 @@ class NullModemBackend : public SerialBackend {
   std::string name() const override { return "NullModem"; }
   std::string status() const override;
 
+  // Joins the two; either end going away leaves the other unconnected.
   void connect_peer(NullModemBackend* peer);
   void disconnect_peer();
 
@@ -211,7 +213,9 @@ class TcpSocketBackend : public SerialBackend {
   uint16_t port_;
   int sockfd_ = -1;
   mutable std::atomic<State> state_{State::Disconnected};
-  mutable std::vector<uint8_t> rx_buffer_;
+  static constexpr std::size_t kRxAhead = 4096;
+  std::size_t rx_waiting() const;
+  mutable std::deque<uint8_t> rx_buffer_;
   mutable std::mutex rx_mutex_;
 };
 

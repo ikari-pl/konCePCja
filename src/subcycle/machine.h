@@ -47,7 +47,7 @@ namespace subcycle {
 
 // The native monitor window (48 chars x 16 px, 272 visible lines) and the
 // audio contract. 16 MHz master / 50 Hz frames; PSG sampled at 1 MHz and
-// box-filter-decimated to the host rate.
+// resampled to the host rate with band-limited steps (psg_output.h).
 constexpr int kFbWidth = 768;
 constexpr int kFbHeight = 272;
 constexpr long kMasterPerFrame = 16000000L / 50;
