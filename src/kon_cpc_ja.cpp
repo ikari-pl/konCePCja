@@ -7044,7 +7044,8 @@ int koncpc_main(int argc, char** argv) {
               << " - CPC scancode: " << scancode);
           if (!(scancode & MOD_EMU_KEY)) {
             // A press the paused CPC drops is not down there.
-            if (!CPC.paused && host_keys.press(event.key, scancode)) {
+            if (!cpc_announced_stopped() &&
+                host_keys.press(event.key, scancode)) {
               applyKeypress(scancode, keyboard_matrix, true);
             }
           } else if (!event.key.repeat) {
