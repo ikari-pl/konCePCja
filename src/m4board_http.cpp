@@ -328,6 +328,13 @@ bool on_host(const std::string& url, const std::string& host) {
   return lowercase(url.substr(at, url.find('/', at) - at)) == lowercase(host);
 }
 
+// Browsers name themselves "Mozilla/...", and so does PowerShell, whose
+// Invoke-WebRequest and `curl` are tools and not a web page's.
+bool is_browser(const std::string& user_agent) {
+  return user_agent.rfind("Mozilla/", 0) == 0 &&
+         user_agent.find("PowerShell/") == std::string::npos;
+}
+
 bool is_page_path(const std::string& path) {
   return path == "/" || path == "/index.html" || path == "/index.shtml" ||
          path == "/files.shtml" || path == "/roms.shtml" ||
@@ -611,8 +618,8 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
 }
 
 // Whether a page of another web site made this request. Browsers say so
-// themselves; cpcxfer, the Android app and curl send none of the headers that
-// make a request look like a browser's.
+// themselves; cpcxfer, the Android app, curl and PowerShell send none of the
+// headers that make a request look like a browser's.
 bool M4HttpServer::from_another_site(const HttpRequest& req) {
   if (!req.host.empty() && !is_local_host(req.host)) return true;
   if (!req.origin.empty() && !on_host(req.origin, req.host)) return true;
@@ -620,8 +627,9 @@ bool M4HttpServer::from_another_site(const HttpRequest& req) {
   // localhost, and Origin not with every request. What is left then is the
   // page a browser names as the one it comes from.
   if (req.sec_fetch_site.empty() && req.origin.empty() &&
-      req.user_agent.rfind("Mozilla/", 0) == 0)
-    return !is_page_path(req.path) && !on_host(req.referer, req.host);
+      is_browser(req.user_agent))
+    return (req.method != "GET" || !is_page_path(req.path)) &&
+           !on_host(req.referer, req.host);
   if (req.sec_fetch_site.empty() || req.sec_fetch_site == "same-origin" ||
       req.sec_fetch_site == "none")
     return false;

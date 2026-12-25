@@ -538,8 +538,9 @@ whole body arrived and was written. Requests made by another web site's page
 get 403 (`M4HttpServer::from_another_site()`: `Host`, `Origin`,
 `Sec-Fetch-Site`, and `Referer` when a browser's `User-Agent`, `Mozilla/...`,
 comes with neither of the last two, as on a LAN address); `cpcxfer`, the
-Android app and curl send none of the browser headers and pass. A new route needs no check of its own:
-`admit_request()` runs before routing.
+Android app and curl send none of the browser headers and pass, and so does
+PowerShell, whose `User-Agent` also starts with `Mozilla/`. A new route needs
+no check of its own: `admit_request()` runs before routing.
 
 ### IPC Commands
 

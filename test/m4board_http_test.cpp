@@ -560,6 +560,11 @@ TEST_F(M4HttpSiteTest, OwnPageAndToolsStillWork) {
       "",  // HTTP/1.0 tools may leave Host out
       own_host,
       "Host: 127.0.0.1\r\nUser-Agent: cpcxfer\r\n",
+      own_host +
+          "User-Agent: Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) "
+          "WindowsPowerShell/5.1.19041.1\r\n",
+      "Host: 192.168.1.20:8080\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; "
+      "Microsoft Windows 10.0.19045; en-US) PowerShell/7.4.0\r\n",
       "Host: 192.168.1.20:8080\r\n",
       "Host: [::1]:8080\r\n",
       "Host: mymac\r\n",
@@ -593,6 +598,24 @@ TEST_F(M4HttpSiteTest, ABrowserThatSaysLessMustComeFromOurPage) {
     EXPECT_EQ(200, status_of("/sd/test.bas",
                              browser + "Referer: http://" + host + "/\r\n"))
         << host;
+  }
+}
+
+TEST_F(M4HttpSiteTest, ABrowserThatSaysLessUploadsFromOurPageOnly) {
+  const std::string body = multipart("sent.bas", "10 REM");
+  const std::string rest =
+      std::string("Content-Type: ") + kMultipartType +
+      "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  for (const char* path : {"/", "/upload.html"}) {
+    const std::string browser = std::string("POST ") + path +
+                                " HTTP/1.1\r\nHost: " + here() +
+                                "\r\nUser-Agent: Mozilla/5.0 (X11)\r\n";
+    EXPECT_EQ(403, extract_status(http_raw(port_, browser + rest))) << path;
+    EXPECT_FALSE(std::filesystem::exists(sd_dir_ / "sent.bas")) << path;
+    EXPECT_EQ(200, extract_status(http_raw(port_, browser + "Referer: http://" +
+                                                      here() + "/\r\n" + rest)))
+        << path;
+    EXPECT_TRUE(std::filesystem::remove(sd_dir_ / "sent.bas")) << path;
   }
 }
 
