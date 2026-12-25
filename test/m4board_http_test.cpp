@@ -408,6 +408,15 @@ TEST_F(M4HttpTest, SdFileDownloadSubdir) {
   EXPECT_EQ(256u, body.size());
 }
 
+TEST_F(M4HttpTest, SdPathIsDecoded) {
+  std::ofstream(sd_dir_ / "a b+c.bas") << "10 REM spaced";
+  auto const resp = http_get(port_, "/sd/a%20b+c.bas");
+  EXPECT_EQ(200, extract_status(resp));
+  EXPECT_NE(std::string::npos, extract_body(resp).find("spaced"));
+  EXPECT_EQ(403, extract_status(http_get(port_, "/sd/%2e%2e/%2e%2e/x")));
+  EXPECT_EQ(403, extract_status(http_get(port_, "/sd/test.bas%00.txt")));
+}
+
 TEST_F(M4HttpTest, SdFileNotFound) {
   auto resp = http_get(port_, "/sd/nonexistent.bin");
   ASSERT_FALSE(resp.empty());

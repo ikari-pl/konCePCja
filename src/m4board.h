@@ -161,6 +161,10 @@ struct M4Board {
 
 extern M4Board g_m4board;
 
+// The file name as the card shows it, or "" for one the host cannot give in
+// our code page (Windows only): that one file has no name on the card.
+std::string m4_host_name(const std::filesystem::path& path);
+
 // A place on the virtual SD card.
 struct M4SdPath {
   std::filesystem::path host;  // canonical host path

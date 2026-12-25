@@ -124,7 +124,8 @@ class M4HttpServer {
   HttpResponse handle_roms_api(const HttpRequest& req);
 
   // Utility
-  static std::string url_decode(const std::string& str);
+  // `form`: a '+' stands for a space, as in a query. In a path it is a '+'.
+  static std::string url_decode(const std::string& str, bool form = true);
   static std::string get_query_param(const std::string& query,
                                      const std::string& key);
   static std::string mime_type_for(const std::string& path);

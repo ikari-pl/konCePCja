@@ -436,7 +436,7 @@ std::string json_escape(const std::string& s) {
 
 // ── URL decoding ─────────────────────────────────────────
 
-std::string M4HttpServer::url_decode(const std::string& str) {
+std::string M4HttpServer::url_decode(const std::string& str, bool form) {
   std::string result;
   result.reserve(str.size());
   for (size_t i = 0; i < str.size(); i++) {
@@ -466,7 +466,7 @@ std::string M4HttpServer::url_decode(const std::string& str) {
       }
       result += static_cast<char>((hi << 4) | lo);
       i += 2;
-    } else if (str[i] == '+') {
+    } else if (form && str[i] == '+') {
       result += ' ';
     } else {
       result += str[i];
@@ -690,7 +690,7 @@ std::string M4HttpServer::build_dir_txt(const std::string& web_path) {
     if (!std::filesystem::is_directory(canonical)) return rel_dir + "\n";
 
     for (const auto& entry : std::filesystem::directory_iterator(canonical)) {
-      std::string name = entry.path().filename().string();
+      std::string const name = m4_host_name(entry.path());
       if (name.empty() || name[0] == '.') continue;
 
       if (entry.is_directory()) {
@@ -1212,7 +1212,8 @@ M4HttpServer::HttpResponse M4HttpServer::handle_sd_file(
   }
 
   // Strip /sd/ prefix
-  std::string const rel_path = req.path.substr(4);  // skip "/sd/"
+  std::string const rel_path =
+      url_decode(req.path.substr(4), /*form=*/false);  // skip "/sd/"
   if (rel_path.empty()) {
     // /sd/ alone — return directory listing
     resp.body = build_dir_txt("/");
@@ -1625,8 +1626,17 @@ bool M4HttpServer::start(int port, const std::string& bind_ip) {
   actual_port.store(listener.port);
   running.store(true);
   LOG_INFO("M4 HTTP server: listening on " << address << ":" << listener.port);
-  server_thread =
-      std::thread([this, socket = listener.socket] { run(socket); });
+  try {
+    server_thread =
+        std::thread([this, socket = listener.socket] { run(socket); });
+  } catch (const std::system_error& e) {  // no thread to be had
+    LOG_ERROR("M4 HTTP: " << e.what());
+    running.store(false);
+    actual_port.store(0);
+    net::close_socket(listener.socket);
+    net::cleanup();
+    return false;
+  }
   return true;
 }
 

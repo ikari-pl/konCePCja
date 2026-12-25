@@ -7279,7 +7279,7 @@ std::string handle_command(const std::string& line) {
           std::string resp = "OK\n";
           for (const auto& entry :
                std::filesystem::directory_iterator(dir->host)) {
-            std::string name = entry.path().filename().string();
+            std::string const name = m4_host_name(entry.path());
             if (name.empty() || name[0] == '.') continue;
             if (entry.is_directory())
               resp += ">" + name + "\n";

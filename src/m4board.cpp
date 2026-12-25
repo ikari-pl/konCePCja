@@ -145,21 +145,19 @@ static bool ensure_winsock_init() {
 
 // ── Path Safety ─────────────────────────────────
 
-namespace {
-std::string upper(std::string s) {
-  for (auto& c : s)
-    c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-  return s;
-}
-
-// "" for a name the host cannot give in our code page (Windows only): that one
-// file has no name on the card.
-std::string host_name(const std::filesystem::path& path) {
+std::string m4_host_name(const std::filesystem::path& path) {
   try {
     return path.filename().string();
   } catch (const std::system_error&) {
     return "";
   }
+}
+
+namespace {
+std::string upper(std::string s) {
+  for (auto& c : s)
+    c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+  return s;
 }
 
 // Whether `path` is `root` or below it (compared by component).
@@ -184,7 +182,7 @@ std::filesystem::path match_case(const std::filesystem::path& path,
       std::string const wanted = upper(part.string());
       for (std::filesystem::directory_iterator it(out, ec), end;
            !ec && it != end; it.increment(ec)) {
-        if (upper(host_name(it->path())) == wanted) {
+        if (upper(m4_host_name(it->path())) == wanted) {
           found = it->path();
           break;
         }
@@ -198,8 +196,10 @@ std::filesystem::path match_case(const std::filesystem::path& path,
 // `path` without its leading slashes, or nothing when it names a drive, a
 // share or an absolute host path, which would replace the SD folder it is
 // appended to. One rule on every system: the card's FAT allows neither ':' nor
-// a backslash in a name either.
+// a backslash in a name either. A zero byte would end the name for the host's
+// file calls, but not for the checks here.
 std::optional<std::string> below_sd_root(const std::string& path) {
+  if (path.find('\0') != std::string::npos) return std::nullopt;
   size_t const first = path.find_first_not_of('/');
   if (first == std::string::npos) return "";
   std::string rel = path.substr(first);
@@ -515,7 +515,7 @@ void dir_populate(const std::string& arg) {
 
   try {
     for (auto& entry : std::filesystem::directory_iterator(resolved)) {
-      std::string const name = host_name(entry.path());
+      std::string const name = m4_host_name(entry.path());
       if (name.empty() || name[0] == '.') continue;  // skip dotfiles
       if (!pattern.empty() && !wildcard_match(pattern, name)) continue;
       bool const is_dir = entry.is_directory(ec);
@@ -1096,7 +1096,7 @@ void cmd_erasefile() {
     std::vector<std::filesystem::path> victims;
     if (many) {
       for (const auto& entry : std::filesystem::directory_iterator(resolved)) {
-        std::string const name = host_name(entry.path());
+        std::string const name = m4_host_name(entry.path());
         if (!name.empty() && name[0] != '.' && wildcard_match(pattern, name))
           victims.push_back(entry.path());
       }
@@ -2271,7 +2271,7 @@ void cmd_netbind() {
 
   // Try the resolved port first; if occupied, scan up to +9
   int bound_port = 0;
-  for (int p = host_port; p < host_port + 10; p++) {
+  for (int p = host_port; p < host_port + 10 && p <= 65535; p++) {
     addr.sin_port = htons(static_cast<uint16_t>(p));
     if (bind(g_m4board.sockets[slot], reinterpret_cast<struct sockaddr*>(&addr),
              sizeof(addr)) == 0) {
@@ -2648,7 +2648,7 @@ void cmd_fstat() {
       respond_error("File not found");
       return;
     }
-    entry.name = host_name(std::filesystem::path(resolved));
+    entry.name = m4_host_name(std::filesystem::path(resolved));
     entry.is_dir = std::filesystem::is_directory(resolved, ec);
     if (entry.is_dir) {
       attributes = 0x10;
