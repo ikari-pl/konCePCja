@@ -255,6 +255,7 @@ TEST_F(HostMediaTest, TheSpeedTestWritesToNoHardDisc) {
 // before every frame or without, and returns the disc and the result bytes.
 struct DiscRun {
   Bytes disc, result;
+  bool moved = false;  // the image got another buffer on the way
 };
 
 class SpeedTestDiscTest : public HostMediaTest {
@@ -269,16 +270,16 @@ class SpeedTestDiscTest : public HostMediaTest {
   }
 
   // 40 tracks of 9 sectors (&C1-&C9), all &E5.
-  static Bytes blank_disc() {
+  static Bytes blank_disc(uint8_t tracks = 40) {
     constexpr size_t kTrack = 0x100 + (9 * 512);
-    Bytes d(0x100 + (40 * kTrack), 0);
+    Bytes d(0x100 + (tracks * kTrack), 0);
     const std::string id = "MV - CPCEMU Disk-File\r\nDisk-Info\r\n";
     std::copy(id.begin(), id.end(), d.begin());
-    d[0x30] = 40;
+    d[0x30] = tracks;
     d[0x31] = 1;
     d[0x32] = kTrack & 0xFF;
     d[0x33] = kTrack >> 8;
-    for (size_t t = 0; t < 40; ++t) {
+    for (size_t t = 0; t < tracks; ++t) {
       uint8_t* th = d.data() + 0x100 + (t * kTrack);
       const std::string info = "Track-Info\r\n";
       std::copy(info.begin(), info.end(), th);
@@ -329,6 +330,8 @@ class SpeedTestDiscTest : public HostMediaTest {
       m->poke_mem(static_cast<uint16_t>(0x8100 + i), command[i]);
     m->poke_mem(0x8002, static_cast<uint8_t>(command.size() & 0xFF));
     m->poke_mem(0x8003, static_cast<uint8_t>(command.size() >> 8));
+    size_t len = 0;
+    const uint8_t* const was = fdc_media_image_unit(m->fdc(), 0, len);
     order(1);
     int n = 0;
     for (; n < 60 && m->peek_mem(0x8000) != 0; ++n) {
@@ -337,8 +340,8 @@ class SpeedTestDiscTest : public HostMediaTest {
     }
     EXPECT_GT(n, 1) << "no sample fell into the command";
     EXPECT_EQ(0, m->peek_mem(0x8000)) << "the command never ended";
-    size_t len = 0;
     const uint8_t* image = fdc_media_image_unit(m->fdc(), 0, len);
+    out.moved = image != was;
     if (image != nullptr) out.disc.assign(image, image + len);
     for (uint16_t i = 0; i < 7; ++i)
       out.result.push_back(m->peek_mem(static_cast<uint16_t>(0x8200 + i)));
@@ -354,6 +357,7 @@ struct DiscJob {
   const char* ext;
   Bytes medium, command;
   size_t changes_at;  // where in the disc the command shows, 0: anywhere
+  bool grows = false;  // past the image's buffer, which has to move
 };
 
 TEST_F(SpeedTestDiscTest, WritesAndFormatsGoThrough) {
@@ -366,9 +370,10 @@ TEST_F(SpeedTestDiscTest, WritesAndFormatsGoThrough) {
   const std::vector<DiscJob> jobs = {
       {"write", ".dsk", dsk, write, 0x200 + (2 * 512)},
       {"format", ".dsk", dsk, format_track_0(9), 0x200},
-      // More sectors than the track has room for: the FORMAT of a sample may
-      // move the image to another buffer.
-      {"longer format", ".dsk", dsk, format_track_0(10), 0},
+      // More sectors than the track has room for: the FORMAT of a sample moves
+      // the image to another buffer. The disc is read in one piece (under 64K),
+      // so the buffer it is in has nothing to spare.
+      {"longer format", ".dsk", blank_disc(10), format_track_0(10), 0, true},
       // A flux disc takes writes in an image the machine holds.
       {"flux format", ".scp", scp, format_track_0(9), 0x200},
   };
@@ -386,6 +391,9 @@ TEST_F(SpeedTestDiscTest, WritesAndFormatsGoThrough) {
     const DiscRun got = run(j.medium, j.ext, j.command, true);
     EXPECT_TRUE(want[i].disc == got.disc) << "the disc differs";
     EXPECT_EQ(want[i].result, got.result);
+    if (j.grows) {
+      EXPECT_TRUE(got.moved) << "the image had room to spare";
+    }
   }
 }
 

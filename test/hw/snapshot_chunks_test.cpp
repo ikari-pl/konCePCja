@@ -1222,6 +1222,7 @@ TEST_F(SnapshotChunks, Rmr2IsReadFromEitherPlace) {
   uint8_t* p = &f[c->at + 8];
   EXPECT_EQ(p[ASIC_PLUS_CHUNK_RMR2], 0xB8);
   EXPECT_EQ(p[ASIC_PLUS_CHUNK_RMR2_WINAPE], 0xB8) << "written to both";
+  p[ASIC_PLUS_CHUNK_RMR2] = p[ASIC_PLUS_CHUNK_RMR2_WINAPE] = 0xB9;
   for (const int gone : {ASIC_PLUS_CHUNK_RMR2, ASIC_PLUS_CHUNK_RMR2_WINAPE}) {
     std::vector<uint8_t> one = f;
     one[c->at + 8 + static_cast<size_t>(gone)] = 0;
@@ -1229,6 +1230,8 @@ TEST_F(SnapshotChunks, Rmr2IsReadFromEitherPlace) {
     build_plus(b);
     ASSERT_EQ(load(b, one), 0);
     expect_asic_programmed(b);
+    // The memory's half: cartridge page 1. The ASIC has the register page.
+    EXPECT_EQ(mem_cart_rmr2(b.memory()), 0xA1) << "without byte " << gone;
   }
 }
 
