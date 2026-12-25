@@ -1774,7 +1774,8 @@ kcpc::Status kcpc_host_keys_release() {
 
 kcpc::Status kcpc_host_text(const std::string& text, bool replace,
                             std::uint32_t& pending, std::string& message) {
-  std::string error = g_autotype_queue.enqueue(text, replace, AutoTypeOrigin::kRemote);
+  std::string error =
+      g_autotype_queue.enqueue(text, replace, AutoTypeOrigin::kRemote);
   if (!error.empty()) {
     message = std::move(error);
     return message == AutoTypeQueue::kQueueFull ? Status::kBusy

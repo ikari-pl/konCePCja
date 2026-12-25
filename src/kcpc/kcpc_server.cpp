@@ -1481,9 +1481,8 @@ class Server::Connection {
     }
     std::uint32_t pending = 0;
     std::string message;
-    Status const status =
-        owner_.type_text(client_id_, text, (flags & kTextFlagReplace) != 0,
-                         pending, message);
+    Status const status = owner_.type_text(
+        client_id_, text, (flags & kTextFlagReplace) != 0, pending, message);
     if (status == Status::kNotController) {
       respond_input(header, status);
       return;

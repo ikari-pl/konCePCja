@@ -61,7 +61,6 @@ int video_get_bottombar_height();
 uintptr_t video_get_cpc_texture();
 void video_get_cpc_size(int& w, int& h);
 
-
 // ── Save-state slot thumbnails ──────────────────────────────────────────────
 // Backend-aware (SDL_GPU or SDL_Renderer) RGBA texture helpers + a raw
 // thumbnail capture/load pair used by the pause screen save-state grid.
