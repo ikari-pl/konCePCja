@@ -648,6 +648,29 @@ TEST_F(DiscSaveTest, ADiscNoFileTookGoesBackInTheDriveWithItsWrites) {
   EXPECT_NE(0, fdc_media_dirty_unit(subcycle_bridge_fdc(), 0));
 }
 
+TEST_F(DiscSaveTest, AKeptDiscStaysOutOfTheDriveWhenItsFileWasReplaced) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  load(0, a);
+  write(0, 39, 77);
+  unplug_every_folder();
+  eject(0);
+  EXPECT_TRUE(subcycle_bridge_disc_writes_went(0).unsaved);
+  plug_the_discs_back();
+  const auto old_time = fs::last_write_time(a);
+  fs::remove(a);
+  new_disc("a.dsk");
+  // Both files can be made within one tick of a coarse file clock.
+  fs::last_write_time(a, old_time + std::chrono::seconds(2));
+  const Bytes blank = read(a);
+  load(0, a);
+  EXPECT_EQ(0xE5, in_drive(0, 39));
+  subcycle_bridge_write_back_discs();  // the exit
+  EXPECT_EQ(blank, read(a));
+  EXPECT_EQ(77, in_file(path("a-2.dsk"), 39));
+}
+
 TEST_F(DiscSaveTest, AFullDiskLeavesTheOldFileWhole) {
   if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
   TestBridgeRom rom({0x18, 0xFE});
