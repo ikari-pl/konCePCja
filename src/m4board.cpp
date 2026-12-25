@@ -2880,8 +2880,20 @@ void cmd_free() {
 
 // ── Public API ──────────────────────────────────
 
+namespace {
+void close_all_files() {
+  for (auto& open_file : g_m4board.open_files) {
+    if (open_file) {
+      fclose(open_file);
+      open_file = nullptr;
+    }
+  }
+}
+}  // namespace
+
 void m4board_reset() {
   if (in_container()) container_exit();
+  close_all_files();
   g_m4board.cmd_buf.clear();
   g_m4board.cmd_pending = false;
   g_m4board.current_dir = "/";
@@ -2903,12 +2915,7 @@ void m4board_reset() {
 
 void m4board_cleanup() {
   if (in_container()) container_exit();
-  for (auto& open_file : g_m4board.open_files) {
-    if (open_file) {
-      fclose(open_file);
-      open_file = nullptr;
-    }
-  }
+  close_all_files();
   g_transfer.cancel();
   m4_close_all_sockets();
 }

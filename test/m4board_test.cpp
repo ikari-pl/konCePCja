@@ -621,6 +621,19 @@ TEST_F(M4BoardTest, RealModeFilesHaveTheirOwnDescriptors) {
   EXPECT_EQ(file_text(temp_dir / "cas.txt"), "c");
 }
 
+// A program that is reset never closes its files.
+TEST_F(M4BoardTest, ResetClosesTheOpenFiles) {
+  for (int i = 0; i < 12; i++) {
+    int const fd = open_mode(0x8A, "f" + std::to_string(i));
+    ASSERT_GT(fd, 2) << i;
+    send_command(C_WRITE, {static_cast<uint8_t>(fd), 'x'});
+    open_for_write("cas.txt");
+    m4board_reset();
+    for (const FILE* f : g_m4board.open_files) ASSERT_EQ(f, nullptr) << i;
+  }
+  EXPECT_EQ(file_text(temp_dir / "f0"), "x");
+}
+
 // What the ROM's |SNA,"game.sna" sends.
 TEST_F(M4BoardTest, OpenEndsTheNameAtAControlCharacter) {
   create_file("game.sna", "MV - SNA");
