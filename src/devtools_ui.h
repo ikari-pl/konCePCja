@@ -11,6 +11,7 @@
 
 #include "TextEditor.h"
 #include "debug_target.h"
+#include "disasm_export.h"
 #include "disk_file_editor.h"
 #include "disk_sector_editor.h"
 #include "imgui_ui_testable.h"
@@ -388,6 +389,15 @@ class DevToolsUI {
   bool dex_symbols_ = true;
   bool dex_prefill_pending_ = false;
   std::string dex_status_;
+  struct DexPreview {
+    std::vector<DisasmExportLine> lines;
+    unsigned long start = 0;
+    unsigned long end = 0;
+    bool symbols = false;
+    bool stale = true;
+    double made_at = 0;  // ImGui::GetTime()
+  };
+  DexPreview dex_preview_;
   char dex_mark_start_[8] = "";
   char dex_mark_end_[8] = "";
   int dex_mark_type_ = 0;

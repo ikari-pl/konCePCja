@@ -24,6 +24,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -32,11 +34,13 @@
 
 #include "asic_debug.h"
 #include "asm_source.h"
+#include "chip_view.h"
 #include "data_areas.h"
 #include "debug_target.h"
 #include "devtools_ui.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
+#include "drive_sounds.h"
 #include "gfx_finder.h"
 #include "headless_imgui.h"
 #include "hw/asic.h"
@@ -64,6 +68,7 @@ extern t_z80regs z80;
 extern byte *membank_read[4], *membank_write[4];
 extern t_CPC CPC;
 extern t_drive driveA;
+extern t_CRTC CRTC;
 extern t_GateArray GateArray;
 
 namespace {
@@ -1745,6 +1750,29 @@ TEST(AsicView, ARunningMachineBringsItBetweenFrames) {
   GateArray = saved_ga;
 }
 
+// The Video State and Audio State windows show a copy too.
+TEST(ChipView, ARunningMachineBringsItBetweenFrames) {
+  byte const saved_register = CRTC.registers[1];
+  unsigned int const saved_mode = GateArray.scr_mode;
+  cpc_pause();
+  CRTC.registers[1] = 40;
+  GateArray.scr_mode = 1;
+  EXPECT_EQ(40, chip_view().crtc_registers[1])
+      << "a stopped machine shows its state at once";
+  EXPECT_EQ(1u, chip_view().screen_mode);
+
+  cpc_resume();
+  CRTC.registers[1] = 32;
+  GateArray.scr_mode = 2;
+  EXPECT_EQ(40, chip_view().crtc_registers[1])
+      << "read while the frame runner may be writing it";
+  chip_view_service_frame();
+  EXPECT_EQ(32, chip_view().crtc_registers[1]);
+  EXPECT_EQ(2u, chip_view().screen_mode);
+  CRTC.registers[1] = saved_register;
+  GateArray.scr_mode = saved_mode;
+}
+
 // Drawing the window leaves the shared view to the frame runner.
 TEST_F(DevToolsRenderTest, TheAsicWindowDoesNotTouchARunningMachine) {
   ScopedRegisterPage const page;
@@ -1776,6 +1804,85 @@ TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {
   EXPECT_EQ(0x3E, z80_read_mem(0x8000)) << "the program was never written";
   EXPECT_EQ(0x42, z80_read_mem(0x8001));
   g_asm_source.set("");
+}
+
+// The register fields fill their columns, which leaves the columns without a
+// width of their own; sharing the window out by that width divides zero by
+// zero, and the result reaches ImGui's integer sizes.
+TEST_F(DevToolsRenderTest, RegisterTablesHaveAFiniteWidthFromTheFirstFrame) {
+  // The build uses -ffast-math: std::isnan() is always false, and a float
+  // passed by value is assumed to be a number. Hence the bits, by reference.
+  auto const finite = [](const float& value) {
+    std::uint32_t bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+  };
+  for (const auto& name : all_window_names()) dt_.toggle_window(name);
+  int seen = 0;
+  for (int frame = 0; frame < 4; frame++) {
+    gui_.frame([this] { dt_.render(); });
+    auto& tables = ImGui::GetCurrentContext()->Tables;
+    for (int n = 0; n < tables.GetMapSize(); n++) {
+      ImGuiTable const* const table = tables.TryGetMapData(n);
+      if (table == nullptr) continue;
+      seen++;
+      EXPECT_TRUE(finite(table->ColumnsAutoFitWidth))
+          << table->OuterWindow->Name << ", frame " << frame;
+      for (int c = 0; c < table->ColumnsCount; c++)
+        EXPECT_TRUE(finite(table->Columns[c].StretchWeight))
+            << table->OuterWindow->Name << ", frame " << frame;
+    }
+  }
+  EXPECT_GT(seen, 0);
+}
+
+// One rectangle for a run of equal pixels, and none for what is scrolled away.
+TEST_F(DevToolsRenderTest, GraphicsFinderDrawsRunsOfPixelsThatAreInView) {
+  t_GateArray const saved = GateArray;
+  GateArray.ink_values[0] = 20;  // black
+  GateArray.ink_values[1] = 11;  // white
+  unsigned int const saved_intensity = CPC.scr_intensity;
+  CPC.scr_intensity = 10;
+  gfx_plus_palette_view();
+  gfx_palette_service_frame();
+  dt_.toggle_window("gfx_finder");
+  dt_.navigate_to(0x4000, NavTarget::GFX);
+  // How many more vertices a picture without two equal neighbours takes than
+  // a plain one.
+  auto const extra = [this] {
+    memset(membank_write[1], 0x00, 0x100);
+    int const plain = gui_.settled_frames([this] { dt_.render(); });
+    memset(membank_write[1], 0xA0, 0x100);  // pens 1 0 1 0 in mode 1
+    return gui_.settled_frames([this] { dt_.render(); }) - plain;
+  };
+  int const whole = extra();
+  // 2 bytes by 16 rows: 8 pixels in a row that one rectangle could cover.
+  EXPECT_EQ(16 * (8 - 1) * 4, whole);
+  ImGuiWindow const* const win = ImGui::FindWindowByName("Graphics Finder");
+  ASSERT_NE(nullptr, win);
+  // Cut the window off in the middle of the picture.
+  float const canvas_end = win->DC.CursorMaxPos.y - win->Pos.y;
+  float height = canvas_end;
+  int cut = whole;
+  while (height > 60.0f && cut == whole) {
+    height -= 20.0f;
+    ImGui::SetWindowSize("Graphics Finder", ImVec2(500, height));
+    cut = extra();
+  }
+  EXPECT_LT(cut, whole);
+  GateArray = saved;
+  CPC.scr_intensity = saved_intensity;
+}
+
+// The preview showed bare addresses where the file has labels.
+TEST_F(DevToolsRenderTest, DisassemblyExportPreviewShowsTheLabels) {
+  dt_.toggle_window("disasm_export");
+  int const without = gui_.settled_frames([this] { dt_.render(); });
+  g_symfile.addSymbol(z80.PC.w.l, "start_of_it_all");
+  dt_.symtable_mark_dirty();
+  // Long enough for the preview to look again.
+  int const with = gui_.settled_frames([this] { dt_.render(); }, 30);
+  EXPECT_GT(with, without);
 }
 
 // Format lines up columns and capitalises operations and registers. It must
