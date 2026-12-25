@@ -31,7 +31,7 @@ Third-party libraries kept verbatim with their upstream provenance, so they coun
 - Licences of vendored code must stay recorded in `NOTICE.md` (the project's provenance file) and `vendor/README.md`.
 
 ### Testing Requirements
-There are no tests of the libraries themselves. A change here is covered by building and running `make unit_test` and `make e2e_test` (and the CMake build for Windows in CI). After changing an SDL patch, rebuild SDL and run on macOS with the mouse in floating DevTools windows, since that is what the patch fixes.
+There are no tests of the libraries themselves. A change here is covered by building and running `make unit_test` and `make e2e_test` (and the CMake build for Windows in CI). After changing an SDL patch, rebuild SDL and check what that patch fixes: for `0001`, use the mouse in floating DevTools windows on macOS; for `0002` (any platform), build SDL with AddressSanitizer and play a 16-bit stream that is alone on a 16-bit device with the same channels, at a gain below 1. The emulator keeps a second stream open for the drive sounds, so use a small SDL program for that. A new patch adds its own check here.
 
 ### Common Patterns
 The worktree you are in may show `vendor/SDL/include` and `vendor/SDL/install` as symlinks to the main checkout; that is a local convenience for git worktrees, not part of the repository.
