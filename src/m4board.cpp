@@ -44,6 +44,8 @@ extern dword dwMF2Flags;
 #endif
 #ifdef HAS_LIBCURL
 #include <curl/curl.h>
+
+#include "curl_ca_bundle.h"
 #endif
 
 // Forward declarations from slotshandler.cpp
@@ -1215,6 +1217,7 @@ void cmd_httpget() {
   }
 
   curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
+  curl_use_system_ca_bundle(curl);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_file);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -1327,6 +1330,7 @@ void cmd_httpgetmem() {
   }
 
   curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
+  curl_use_system_ca_bundle(curl);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_mem);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &membuf);
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
