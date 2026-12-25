@@ -4449,16 +4449,6 @@ void koncpc_queue_virtual_keys(const std::string& text) {
   input_sink().type_autocmd(text);
 }
 
-// Toggle windowed/fullscreen.
-//
-// MUST idle the Z80 thread first. video_shutdown() tears down the surface
-// and GPU resources the emulation thread renders into, so doing it while that
-// thread runs is a use-after-free: the crash lands in z80_thread_main() with
-// EXC_BAD_ACCESS at a small offset, on the Z80 thread, while the fullscreen key
-// was pressed on the main thread. The previous code paused only *audio* and
-// then SDL_Delay(20)'d, which is a hope rather than a guarantee -- on a busy
-// frame the Z80 thread is still inside the renderer when the surface goes away.
-// Same contract emulator_reset() needs (see CpcPauseLease).
 unsigned int koncpc_fullscreen_toggle_target(
     int pending_request, unsigned int scr_window,
     std::optional<bool> window_is_fullscreen) {
@@ -4494,35 +4484,64 @@ void koncpc_main_window_size(int& w, int& h) {
 }
 
 #ifdef KONCPC_SDL
-void koncpc_toggle_fullscreen() {
+namespace {
+// Takes the window and its surfaces down and builds them again.
+//
+// MUST idle the Z80 thread first. video_shutdown() tears down the surface
+// and GPU resources the emulation thread renders into (back_surface is one of
+// the ring's buffers), so doing it while that thread runs is a use-after-free:
+// the crash lands in z80_thread_main() with EXC_BAD_ACCESS at a small offset,
+// on the Z80 thread, while the key was pressed on the main thread. Pausing the
+// audio and waiting a little is a hope rather than a guarantee. The lease also
+// keeps a concurrent Resume from restarting the machine half way. Same
+// contract emulator_reset() needs (see CpcPauseLease).
+//
+// `before_shutdown` runs with the old window and device still alive,
+// `after_init` with the new ones. A machine that does not stop is left as it
+// was, and `skipped` says so on the screen.
+void reinit_video(const char* skipped, const char* failed,
+                  const std::function<void()>& before_shutdown,
+                  const std::function<void()>& after_init) {
   CpcPauseLease lease;
   if (!lease.idle()) {
     // Fail closed: video_shutdown() frees buffers the stuck frame writes.
     lease.restore_run_state();
-    set_osd_message("Fullscreen toggle skipped: Z80 thread is not responding",
-                    3000);
+    set_osd_message(skipped, 3000);
     return;
   }
-  // Read the window before video_shutdown() destroys it.
-  std::optional<bool> const fullscreen_now = koncpc_main_window_is_fullscreen();
   audio_pause();
+  before_shutdown();
   video_shutdown();
-  CPC.scr_window =
-      koncpc_fullscreen_toggle_target(-1, CPC.scr_window, fullscreen_now);
   if (video_init()) {
-    fprintf(stderr, "video_init() failed. Aborting.\n");
+    fputs(failed, stderr);
     cleanExit(-1);
   }
+  after_init();
 #ifdef __APPLE__
   koncpc_setup_macos_menu();
 #endif
-  // The IPC mirror was published earlier this frame, before the toggle: an
-  // agent polling `config get fullscreen` after its request drained would
-  // otherwise read the old state for a frame with nothing marked pending.
-  ipc_publish_window_state();
   audio_resume();
-
   lease.restore_run_state();
+}
+}  // namespace
+
+// Toggle windowed/fullscreen.
+void koncpc_toggle_fullscreen() {
+  reinit_video(
+      "Fullscreen toggle skipped: Z80 thread is not responding",
+      "video_init() failed. Aborting.\n",
+      [] {
+        // Read the window before video_shutdown() destroys it.
+        CPC.scr_window = koncpc_fullscreen_toggle_target(
+            -1, CPC.scr_window, koncpc_main_window_is_fullscreen());
+      },
+      [] {
+        // The IPC mirror was published earlier this frame, before the toggle:
+        // an agent polling `config get fullscreen` after its request drained
+        // would otherwise read the old state for a frame with nothing marked
+        // pending.
+        ipc_publish_window_state();
+      });
 }
 #endif
 
@@ -6277,44 +6296,16 @@ void use_the_terminal_we_started_from() {
 #endif
 }  // namespace
 
-int koncpc_main(int argc, char** argv) {
-#ifdef _WIN32
-  use_the_terminal_we_started_from();
-#endif
-  init_fetch_library();
-#ifdef KONCPC_MODERN_UI
-  // Install the ImGui UI host before anything can call ui_host().  This
-  // call is also what keeps imgui_ui_host.obj in the link — see the
-  // comment on install_imgui_ui_host() in imgui_ui_host.h.
-  install_imgui_ui_host();
-#endif
+namespace {
+// The frame that lets go of the joystick directions the mouse pushed
+// (JoystickEmulation::Mouse).
+dword g_next_mouse_reset = 0;
 
-  // Remember the main thread — cleanExit() uses this to route IPC/HTTP/
-  // telnet-initiated quits through SDL_EVENT_QUIT instead of letting an
-  // auxiliary thread call SDL_Quit() while the main thread is mid-
-  // SDL_PumpEvents (which crashes when the video subsystem is torn down
-  // out from under it).
-  g_main_thread_id = std::this_thread::get_id();
-
-#ifdef _WIN32
-  // Set Windows timer resolution to 1ms for accurate SDL_Delay() in the speed
-  // limiter. Without this, SDL_Delay(1) actually sleeps ~15.6ms (default 64Hz
-  // timer).
-  struct Win32TimerGuard {
-    Win32TimerGuard() { timeBeginPeriod(1); }
-    ~Win32TimerGuard() { timeEndPeriod(1); }
-  } win32TimerGuard;
-#endif
-  bool bin_loaded = false;
-#ifdef KONCPC_SDL
-  SDL_Event event;
-  HostKeys host_keys;
-#endif
-  std::vector<std::string> slot_list;
-
+// The folder the program runs from, for what lies beside it.
+void find_program_folder(const char* argv0) {
   try {
     binPath =
-        std::filesystem::absolute(std::filesystem::path(argv[0]).parent_path());
+        std::filesystem::absolute(std::filesystem::path(argv0).parent_path());
   } catch (const std::filesystem::filesystem_error&) {
     // Fallback in case argv[0] is unresolvable (e.g. found via PATH).
     // binPath is only used for bundles anyway.
@@ -6326,40 +6317,9 @@ int koncpc_main(int argc, char** argv) {
     binPath = std::filesystem::path(base).parent_path();
   }
 #endif
-  parseArguments(argc, argv, slot_list, args);
-  // Before getConfigurationFilename(), which may move the working directory
-  // (to Contents/MacOS for a macOS bundle): `koncepcja game.dsk` run from a
-  // terminal must still find game.dsk where it was typed.
-  {
-    std::error_code ec;
-    const std::filesystem::path launch_dir = std::filesystem::current_path(ec);
-    if (!ec) koncpc_absolutize_launch_paths(slot_list, args, launch_dir);
-  }
-  if (std::string const conflict = koncpc_connect_conflict(args, slot_list);
-      !conflict.empty()) {
-    fprintf(stderr, "ERROR: %s\n", conflict.c_str());
-    return 1;
-  }
-  // --connect builds no machine: past the window, koncpc_connect_main_loop()
-  // takes over from the local machine's setup and loop (beads-3sp.3).
-  koncpc_connect_set_port(args.connectPort);
-  bool const connect = koncpc_connect_mode();
-  g_headless = koncpc_runs_headless(args);
-  g_no_dialogs =
-      koncpc_dialogs_suppressed_by_env(std::getenv("KONCPC_NO_DIALOGS"));
-#ifdef KONCPC_SDL
-  koncpc_test_window_init_from_env();  // before SDL_Init: sets a hint
-#endif
-  g_debug = args.debug;
-  g_log_fps = args.fps;
-  g_exit_on_break = args.exitOnBreak;
+}
 
-  // Checked when the command line was parsed.
-  if (ExitAfter limit; koncpc_parse_exit_after(args.exitAfter, limit)) {
-    g_exit_mode = limit.frames ? EXIT_FRAMES : EXIT_MS;
-    g_exit_target = limit.count;
-  }
-
+void own_the_termination_signals() {
   // Own the termination signals: SDL would turn them into SDL_EVENT_QUIT,
   // which the main loop cannot tell from a user closing the window and so
   // would answer with the unsaved-disk dialog. A harness's terminate() must
@@ -6369,8 +6329,10 @@ int koncpc_main(int argc, char** argv) {
 #endif
   std::signal(SIGTERM, on_terminate_signal);
   std::signal(SIGINT, on_terminate_signal);
+}
 
 #ifdef KONCPC_SDL
+void init_sdl() {
   if (g_headless) {
     // SDL3: timer is always available, init core only for headless
     if (!SDL_Init(0)) {
@@ -6379,28 +6341,16 @@ int koncpc_main(int argc, char** argv) {
     }
   } else {
     // No audio for a --connect frontend (decision D4).
-    if (!SDL_Init(connect ? SDL_INIT_VIDEO
-                          : (SDL_INIT_VIDEO | SDL_INIT_AUDIO))) {
+    if (!SDL_Init(koncpc_connect_mode() ? SDL_INIT_VIDEO
+                                        : (SDL_INIT_VIDEO | SDL_INIT_AUDIO))) {
       tell_startup_failure(std::string("SDL_Init() failed: ") + SDL_GetError());
       _exit(-1);
     }
   }
+}
 #endif
 
-  // PNG loader uses libpng; no SDL_image init required
-
-  // The text port can accept window requests before video_init() starts.
-  if (!g_headless && !connect) ipc_expect_window();
-  // The port answers `ping` from here on; the rest waits for
-  // ipc_release_commands(), so nothing below runs beside a command.
-  ipc_hold_commands();
-  g_ipc->start();
-
-  // Telnet console — CPC text mirror on IPC+1. A frontend has no CPC text.
-  if (!connect) g_telnet.start();
-
-  // M4 Board HTTP server — started later after config is loaded (see below)
-
+void find_working_folder() {
 #ifndef APP_PATH
   if (getcwd(chAppPath, sizeof(chAppPath) - 1) == nullptr) {
     fprintf(stderr, "getcwd failed: %s\n", strerror(errno));
@@ -6409,12 +6359,15 @@ int koncpc_main(int argc, char** argv) {
 #else
   snprintf(chAppPath, sizeof(chAppPath), "%s", APP_PATH);
 #endif
+}
 
+// Reads the configuration and opens what it names. Returns the file used.
+std::string load_settings(const std::vector<std::string>& slot_list) {
   std::string const config_file = getConfigurationFilename();
   koncpc_move_user_files_out_of_bundle();
   // A cartridge named on the command line needs a Plus: this run is one unless
   // the model was named too. An override is not written to the configuration.
-  if (!connect && slot_list_has_cartridge(slot_list)) {
+  if (!koncpc_connect_mode() && slot_list_has_cartridge(slot_list)) {
     auto& system = args.cfgOverrides["system"];
     if (const auto model = system.find("model"); model == system.end()) {
       system["model"] = "3";
@@ -6435,174 +6388,167 @@ int koncpc_main(int argc, char** argv) {
   // "wb", an IDE image created if missing, a TCP or tty backend connected):
   // a --connect frontend has no machine for them, and the core started from
   // the same config owns those files.
-  if (!connect) {
+  if (!koncpc_connect_mode()) {
     apply_device_config(CPC);
     keep_silicon_disc_beside_config();
   }
   g_config_loaded = true;
   koncpc_capture_config_intent();
-  if (CPC.printer && !connect) {
+  if (CPC.printer && !koncpc_connect_mode()) {
     if (!printer_start()) {  // start capturing printer output, if enabled
       CPC.printer = 0;
     }
   }
+  return config_file;
+}
 
-  if (g_headless) {
-    // In headless mode, force the headless video plugin (offscreen surface
-    // only)
-    static video_plugin hp = video_headless_plugin();
-    vid_plugin = &hp;
-    back_surface = vid_plugin->init(vid_plugin, 2, false);
-    if (!back_surface) {
-      fprintf(stderr, "headless video_init() failed. Aborting.\n");
-      _exit(-1);
-    }
-    CPC.scr_bpp = host_surface_bits_per_pixel(back_surface);
-    video_set_style();
-    if (video_set_palette()) {
-      fprintf(stderr, "headless video_set_palette() failed. Aborting.\n");
-      _exit(-1);
-    }
-    CPC.scr_bps = back_surface->pitch;
-    CPC.scr_line_offs = CPC.scr_bps * dwYScale;
-    // No audio in headless mode: audio_init() is simply never called, so
-    // audio_push_buffer() no-ops (audio_stream null, snd_ready false).
-    // CPC.snd_enabled is deliberately NOT cleared — it is the user's config
-    // intent and saveConfiguration persists it; clearing it here meant one
-    // headless run could write sound=off into the user's cfg and permanently
-    // silence every later GUI session (the config-poisoning variant of the
-    // engine=1 host-state gaps).
+void start_headless_video() {
+  // In headless mode, force the headless video plugin (offscreen surface
+  // only)
+  static video_plugin hp = video_headless_plugin();
+  vid_plugin = &hp;
+  back_surface = vid_plugin->init(vid_plugin, 2, false);
+  if (!back_surface) {
+    fprintf(stderr, "headless video_init() failed. Aborting.\n");
+    _exit(-1);
   }
+  CPC.scr_bpp = host_surface_bits_per_pixel(back_surface);
+  video_set_style();
+  if (video_set_palette()) {
+    fprintf(stderr, "headless video_set_palette() failed. Aborting.\n");
+    _exit(-1);
+  }
+  CPC.scr_bps = back_surface->pitch;
+  CPC.scr_line_offs = CPC.scr_bps * dwYScale;
+  // No audio in headless mode: audio_init() is simply never called, so
+  // audio_push_buffer() no-ops (audio_stream null, snd_ready false).
+  // CPC.snd_enabled is deliberately NOT cleared — it is the user's config
+  // intent and saveConfiguration persists it; clearing it here meant one
+  // headless run could write sound=off into the user's cfg and permanently
+  // silence every later GUI session (the config-poisoning variant of the
+  // engine=1 host-state gaps).
+}
+
 #ifdef KONCPC_SDL
-  else {
-    if (video_init()) {
-      tell_startup_failure(std::string("No window could be opened: ") +
-                           SDL_GetError());
-      cleanExit(-1);
-    }
+// The window, the mouse, the sound and the joysticks.
+void start_window_and_sound() {
+  bool const connect = koncpc_connect_mode();
+  if (video_init()) {
+    tell_startup_failure(std::string("No window could be opened: ") +
+                         SDL_GetError());
+    cleanExit(-1);
+  }
 #ifdef KONCPC_UPDATER
-    // One more GUI start for the updater, which asks for consent from the
-    // second one on. The -H loop never gets here, and a --connect frontend
-    // never saves its config, so neither counts.
-    if (!connect && !g_headless) {
-      CPC.updates.launches = update::count_launch(CPC.updates.launches);
-    }
+  // One more GUI start for the updater, which asks for consent from the
+  // second one on. The -H loop never gets here, and a --connect frontend
+  // never saves its config, so neither counts.
+  if (!connect && !g_headless) {
+    CPC.updates.launches = update::count_launch(CPC.updates.launches);
+  }
 #endif
 #ifdef __APPLE__
-    // The native menu is built further down, once the InputMapper exists:
-    // built here it had no bindings to read and showed no shortcuts.
-    koncpc_disable_app_nap();
-    // Set the Dock icon (fixes generic icon when running outside .app bundle).
-    // koncepcja-icon.png serves as both the icon and CRT overlay — its screen
-    // area is translucent (~alpha 40) so the live CPC screen shows through.
-    {
-      std::string const icon_path = CPC.resources_path + "/koncepcja-icon.png";
-      koncpc_set_dock_icon(icon_path.c_str());
-    }
-#endif
-    topbar_height_px = ui_host().topbar_height();
-    video_set_topbar(nullptr, topbar_height_px);
-    // video_set_topbar handles the window resize using compute_window_size()
-
-    // Restore the saved window size (width/height only).  This follows
-    // video_set_topbar() so compute_window_size() below can fold in a measured
-    // topbar; running it earlier compared against the bare emulated screen and
-    // let a too-small size through.  The hold covers the resizes still to come
-    // as the bottombar settles on a later frame.
-    // Same gate as the mid-session reinit path: a degenerate persisted size
-    // (the 1536x540 letterbox a pre-fix build wrote) must not be reapplied at
-    // launch either, or it comes back on every start until a fullscreen
-    // round-trip happens to replace it.
-    if (video_persisted_window_size_is_sane(CPC.win_w, CPC.win_h) &&
-        mainSDLWindow && CPC.scr_window != 0) {
-      int w = static_cast<int>(CPC.win_w);
-      int h = static_cast<int>(CPC.win_h);
-      // Keep the window big enough to show the whole emulated screen at the
-      // current scale.  compute_scale() crops and centres the CPC image when
-      // the window is smaller, so a saved size from a smaller scale would
-      // otherwise open on the blank middle of the picture.
-      int dw = 0;
-      int dh = 0;
-      if (video_derived_window_size(dw, dh)) {
-        w = std::max(w, dw);
-        h = std::max(h, dh);
-      }
-      SDL_SetWindowSize(mainSDLWindow, w, h);
-      video_hold_window_size(750);
-    }
-    // Resolve the first window request as soon as its size is known, even
-    // if video_init() fell back to headless. The Z80 can run before the
-    // first render thread drain (beads-d2km).
-    if (!connect) ipc_publish_window_state();
-    mouse_init();
-
-    if (CPC.snd_enabled && !connect && audio_init()) {
-      fprintf(stderr, "audio_init() failed. Sound unavailable this session.\n");
-      // Do NOT clear CPC.snd_enabled: it is persisted config intent, and
-      // zeroing it turned one bad boot into a permanently silenced cfg.
-      // audio_push_buffer() already no-ops while snd_ready is false.
-    }
-
-    // A --connect frontend reads the joysticks too: what they press goes to
-    // the core through the input sink.
-    if (joysticks_init()) {
-      fprintf(stderr, "joysticks_init() failed. Joysticks won't work.\n");
-    }
+  // The native menu is built further down, once the InputMapper exists:
+  // built here it had no bindings to read and showed no shortcuts.
+  koncpc_disable_app_nap();
+  // Set the Dock icon (fixes generic icon when running outside .app bundle).
+  // koncepcja-icon.png serves as both the icon and CRT overlay — its screen
+  // area is translucent (~alpha 40) so the live CPC screen shows through.
+  {
+    std::string const icon_path = CPC.resources_path + "/koncepcja-icon.png";
+    koncpc_set_dock_icon(icon_path.c_str());
   }
 #endif
+  topbar_height_px = ui_host().topbar_height();
+  video_set_topbar(nullptr, topbar_height_px);
+  // video_set_topbar handles the window resize using compute_window_size()
 
+  // Restore the saved window size (width/height only).  This follows
+  // video_set_topbar() so compute_window_size() below can fold in a measured
+  // topbar; running it earlier compared against the bare emulated screen and
+  // let a too-small size through.  The hold covers the resizes still to come
+  // as the bottombar settles on a later frame.
+  // Same gate as the mid-session reinit path: a degenerate persisted size
+  // (the 1536x540 letterbox a pre-fix build wrote) must not be reapplied at
+  // launch either, or it comes back on every start until a fullscreen
+  // round-trip happens to replace it.
+  if (video_persisted_window_size_is_sane(CPC.win_w, CPC.win_h) &&
+      mainSDLWindow && CPC.scr_window != 0) {
+    int w = static_cast<int>(CPC.win_w);
+    int h = static_cast<int>(CPC.win_h);
+    // Keep the window big enough to show the whole emulated screen at the
+    // current scale.  compute_scale() crops and centres the CPC image when
+    // the window is smaller, so a saved size from a smaller scale would
+    // otherwise open on the blank middle of the picture.
+    int dw = 0;
+    int dh = 0;
+    if (video_derived_window_size(dw, dh)) {
+      w = std::max(w, dw);
+      h = std::max(h, dh);
+    }
+    SDL_SetWindowSize(mainSDLWindow, w, h);
+    video_hold_window_size(750);
+  }
+  // Resolve the first window request as soon as its size is known, even
+  // if video_init() fell back to headless. The Z80 can run before the
+  // first render thread drain (beads-d2km).
+  if (!connect) ipc_publish_window_state();
+  mouse_init();
+
+  if (CPC.snd_enabled && !connect && audio_init()) {
+    fprintf(stderr, "audio_init() failed. Sound unavailable this session.\n");
+    // Do NOT clear CPC.snd_enabled: it is persisted config intent, and
+    // zeroing it turned one bad boot into a permanently silenced cfg.
+    // audio_push_buffer() already no-ops while snd_ready is false.
+  }
+
+  // A --connect frontend reads the joysticks too: what they press goes to
+  // the core through the input sink.
+  if (joysticks_init()) {
+    fprintf(stderr, "joysticks_init() failed. Joysticks won't work.\n");
+  }
+}
+#endif
+
+void start_updater() {
   // The updater: after the window is up (and the launch counted), before
   // any machine runs. Every mode calls it; the gate turns it off for -H,
   // --connect, scripted runs and KONCPC_NO_DIALOGS/KONCPC_NO_UPDATE_CHECK.
-  {
-    UpdaterLaunch launch;
-    launch.headless = g_headless;
-    launch.connect_frontend = connect;
-    launch.exit_after = g_exit_mode != EXIT_NONE;
-    launch.exit_on_break = g_exit_on_break;
-    launch.autocmd_exits = koncpc_autocmd_exits(args.autocmd);
-    launch.no_dialogs_env = std::getenv("KONCPC_NO_DIALOGS");
-    launch.no_update_env = std::getenv("KONCPC_NO_UPDATE_CHECK");
-    updater_start(updater_gate(launch));
-  }
-
-#ifdef DEBUG
-  pfoDebug = fopen("./debug.txt", "wt");
-#endif
+  UpdaterLaunch launch;
+  launch.headless = g_headless;
+  launch.connect_frontend = koncpc_connect_mode();
+  launch.exit_after = g_exit_mode != EXIT_NONE;
+  launch.exit_on_break = g_exit_on_break;
+  launch.autocmd_exits = koncpc_autocmd_exits(args.autocmd);
+  launch.no_dialogs_env = std::getenv("KONCPC_NO_DIALOGS");
+  launch.no_update_env = std::getenv("KONCPC_NO_UPDATE_CHECK");
+  updater_start(updater_gate(launch));
+}
 
 #ifdef KONCPC_SDL
-  if (connect) {
-    if (g_headless) {
-      // video_init() fell back to the headless plugin: no window to show
-      // the core in.
-      fprintf(stderr, "ERROR: --connect needs a window, and none opened.\n");
-      cleanExit(-1, false);
-    }
-    // The keymap resolves the emulator-command keys (F1, F2, ...), and the
-    // menus print their shortcuts from it: built from CPC.kbd_layout as
-    // emulator_init() builds it for a local machine.
-    CPC.InputMapper = new InputMapper(&CPC);
-    koncpc_reload_host_keymap();
-#ifdef __APPLE__
-    koncpc_setup_macos_menu();
-#endif
-    koncpc_connect_start();
-    ipc_release_commands();
-    emit_startup_manifest(config_file);
-    koncpc_connect_main_loop();
+// The rest of a --connect frontend's run: it has no machine to build.
+[[noreturn]] void run_connect_frontend(const std::string& config_file) {
+  if (g_headless) {
+    // video_init() fell back to the headless plugin: no window to show
+    // the core in.
+    fprintf(stderr, "ERROR: --connect needs a window, and none opened.\n");
+    cleanExit(-1, false);
   }
+  // The keymap resolves the emulator-command keys (F1, F2, ...), and the
+  // menus print their shortcuts from it: built from CPC.kbd_layout as
+  // emulator_init() builds it for a local machine.
+  CPC.InputMapper = new InputMapper(&CPC);
+  koncpc_reload_host_keymap();
+#ifdef __APPLE__
+  koncpc_setup_macos_menu();
+#endif
+  koncpc_connect_start();
+  ipc_release_commands();
+  emit_startup_manifest(config_file);
+  koncpc_connect_main_loop();
+}
 #endif
 
-  // Extract files to be loaded from the command line args
-  fillSlots(slot_list, CPC);
-  // macOS re-delivers every launch file as a DROP_FILE once the window
-  // exists, after fillSlots() has already mounted it. Register each one to be
-  // swallowed exactly once, shortly after start — see drop_is_launch_echo().
-  register_launch_files(slot_list);
-
-  // Must be done before emulator_init()
-  CPC.InputMapper = new InputMapper(&CPC);
-
+void build_machine() {
   // emulator_init must be called before loading files as they require
   // pbGPBuffer to be initialized. No server runs a command yet
   // (ipc_hold_commands()); the lease is what emulator_init() has in
@@ -6624,16 +6570,9 @@ int koncpc_main(int argc, char** argv) {
     tell_startup_failure(startup_failure_text(init_err));
     cleanExit(-1);
   }
+}
 
-#if defined(__APPLE__) && defined(KONCPC_SDL)
-  // After emulator_init(): the menu prints each action's shortcut from the
-  // live InputMapper bindings, which do not exist before it (beads-bqx).
-  if (!g_headless) koncpc_setup_macos_menu();
-#endif
-
-  // Really load the various drives, if needed
-  loadSlots();
-
+void queue_autocmd() {
   // Fill the autotype queue with the autocmd if provided.  A single
   // scan-synced path drives all keyboard injection:
   // - ~KEY~ syntax (tilde-delimited) is parsed by enqueue() (~ENTER~, ~PAUSE
@@ -6654,16 +6593,9 @@ int koncpc_main(int argc, char** argv) {
       g_autotype_queue.enqueue_legacy(args.autocmd);
     }
   }
+}
 
-  // ----------------------------------------------------------------------------
-
-  update_timings();
-  if (!g_headless) audio_resume();
-
-  loadBreakpoints();
-
-  g_exit_start_ticks = host_ticks_ms();
-
+void release_every_key() {
   // Keyboard matrices start RELEASED. Both are std::atomic arrays with static
   // (zero) init — and 0x00 means ALL KEYS PRESSED (CPC matrix: bit clear =
   // pressed). Nothing sets a row to released until its first SDL key event, but
@@ -6677,7 +6609,9 @@ int koncpc_main(int argc, char** argv) {
     keyboard_matrix[i].store(0xFF, std::memory_order_relaxed);
     keyboard_matrix_live[i].store(0xFF, std::memory_order_relaxed);
   }
+}
 
+void start_machine(const std::string& config_file) {
   // Spawn Z80 emulation thread for non-headless mode.
   // The render loop (below) becomes render-only; the Z80 thread signals each
   // completed frame via g_frame_signal so Phase A/B can overlap with the next
@@ -6725,356 +6659,586 @@ int koncpc_main(int argc, char** argv) {
   }
 #endif
   ipc_release_commands();
+}
 
-  dword nextMouseReset = 0;
-  // Whether this loop of emulation should release the joystick axis for mouse
-  // emulation.
-  while (true) {
-    if (const int sig = g_signal_quit.load(); sig != 0) {
-      cleanExit(koncpc_signal_exit_code(sig), false);
+void load_bin_when_ready() {
+  static bool bin_loaded = false;
+  // We can only load bin files after the CPC finished the init: boot_time
+  // frames at least, and — since the launch goes through the firmware's
+  // MC START PROGRAM — once the firmware has built its jumpblock. A ROM
+  // that never builds one (a prepared test ROM) gets the direct entry after
+  // a grace period rather than never.
+  constexpr unsigned int kJumpblockGraceFrames = 250;  // 5s at 50Hz
+  if (!bin_loaded && dwFrameCountOverall > CPC.boot_time &&
+      (koncpc_firmware_jumpblock_ready() ||
+       dwFrameCountOverall > CPC.boot_time + kJumpblockGraceFrames)) {
+    bin_loaded = true;
+    if (!args.binFile.empty()) bin_load(args.binFile, args.binOffset);
+  }
+}
+
+void release_mouse_joystick() {
+  // Mouse-as-joystick: release all joystick axes periodically so they don't
+  // stick
+  if (dwFrameCountOverall >= g_next_mouse_reset &&
+      CPC.joystick_emulation == JoystickEmulation::Mouse) {
+    // We set release_modifiers = false because otherwise, this somehow breaks
+    // some keys, like | on a french keyboard!
+    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_RIGHT),
+                  keyboard_matrix, false, false);
+    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_LEFT),
+                  keyboard_matrix, false, false);
+    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_DOWN),
+                  keyboard_matrix, false, false);
+    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_UP),
+                  keyboard_matrix, false, false);
+  }
+}
+
+#ifdef KONCPC_SDL
+// ── Drag-and-drop file loading ──
+void handle_drop(const std::string& drop_path) {
+  std::string const ext = media_extension(drop_path);
+  auto drop_fname = std::filesystem::path(drop_path).filename().string();
+
+  // The window manager echoing back a command-line file is not a
+  // user action. Everything past this point is, and must produce
+  // visible feedback — a drop that changes nothing and says nothing
+  // is indistinguishable from a broken emulator.
+  if (drop_is_launch_echo(drop_path)) {
+    LOG_INFO("Ignoring launch-file echo: " << drop_fname);
+    return;
+  }
+
+  // Routed by the lists the loaders accept, a ZIP by what is in it.
+  if (auto const kind = media_kind_of(drop_path)) {
+    MediaOpenResult const opened = media_open(*kind, drop_path);
+    ui_host().toast(opened.ok ? UiToastLevel::Success : UiToastLevel::Error,
+                    opened.message);
+  } else if (ext == ".zip") {
+    ui_host().toast(UiToastLevel::Error,
+                    "Nothing to load in this ZIP: " + drop_fname);
+  } else {
+    ui_host().toast(UiToastLevel::Error, "Unknown file type: " + drop_fname);
+  }
+}
+
+// Host-UI chords (Cmd on macOS, Ctrl elsewhere): the palette, Load
+// Disk A..., Save Snapshot... — resolved by host_chord_for() so the
+// menus' shortcut labels and this dispatch cannot disagree. This is the
+// only dispatcher on every platform: the native macOS menu shows the
+// chords as text and registers no key equivalent (see host_chords.h).
+// Not on auto-repeat: a held Cmd+O would open a file dialog per repeat.
+// True when the key was one of them.
+bool handle_host_chord(const SDL_KeyboardEvent& key) {
+  bool const ctrl = (key.mod & SDL_KMOD_CTRL) != 0;
+  bool const cmd_key = (key.mod & SDL_KMOD_GUI) != 0;
+  switch (host_chord_for(key.key, ctrl, cmd_key, kHostChordApple,
+                         CPC.host_chords != 0)) {
+    case HostChord::CommandPalette:
+      ui_host().toggle_command_palette();
+      break;
+    case HostChord::OpenDisk:
+      ui_host().request_file_dialog(FileDialogAction::LoadDiskA);
+      break;
+    case HostChord::SaveSnapshot:
+      ui_host().request_file_dialog(FileDialogAction::SaveSnapshot);
+      break;
+    case HostChord::None:
+      return false;
+  }
+  return true;
+}
+
+// If the UI wants input, skip emulator processing.
+// Exception: virtual keyboard events (windowID=0) always reach the
+// emulator.
+//
+// Keyboard policy uses ui_host().any_keyboard_ui_active() rather than
+// ImGui's WantCaptureKeyboard — the latter is set by ImGui::NewFrame()
+// based on internal focus state that can stay stuck after native file
+// dialogs or menu interactions.  any_keyboard_ui_active() checks the
+// actual dialog/menu/devtools state and is the single source of truth.
+// Mouse policy still routes through wants_capture_mouse(), which mirrors
+// ImGui's WantCaptureMouse — that one isn't subject to the same stuck-
+// focus pathology.
+bool ui_takes_event(const SDL_Event& event) {
+  IUiHost const& ui = ui_host();
+  bool const is_key_event =
+      (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP);
+  bool const is_text_event = (event.type == SDL_EVENT_TEXT_INPUT);
+  bool const is_mouse_event_imgui =
+      (event.type == SDL_EVENT_MOUSE_MOTION ||
+       event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+       event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+       event.type == SDL_EVENT_MOUSE_WHEEL);
+  bool const is_virtual_key = is_key_event && event.key.windowID == 0;
+
+  bool const ui_wants_kbd =
+      ui.any_keyboard_ui_active() || ui.debugger_takes_key(event);
+
+  if (event.type == SDL_EVENT_MOUSE_MOTION) {
+    cpc_aim_light_gun(event.motion.x, event.motion.y, event.motion.windowID);
+  }
+  bool const is_gun_shot =
+      CPC.phazer_emulation &&
+      (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+       event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+      light_gun_takes_button(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN,
+                             event.button.button == SDL_BUTTON_RIGHT,
+                             imgui_state.docked_picture_hovered,
+                             CPC.phazer_pressed);
+
+  return ((is_key_event && !is_virtual_key) && ui_wants_kbd) ||
+         (is_text_event && ui_wants_kbd) ||
+         (is_mouse_event_imgui && !is_gun_shot && ui.wants_capture_mouse());
+}
+
+// One SDL event of a local machine's window.
+void handle_local_event(const SDL_Event& event) {
+  static HostKeys host_keys;
+  // A test window (KONCPC_TEST_WINDOW) ignores whoever sits at the host:
+  // their keys and clicks must never reach the CPC mid-test.
+  if (koncpc_test_window_drops_event(event.type)) return;
+  // Handle main window close before ImGui consumes the event
+  if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+    SDL_WindowID const main_id =
+        mainSDLWindow ? SDL_GetWindowID(mainSDLWindow) : 0;
+    if (event.window.windowID == main_id) {
+      cleanExit(0);
+      // Reaching here means the user declined the unsaved-disk dialog:
+      // cleanExit() returns instead of tearing down. SDL follows the
+      // close request of the last window with a QUIT of its own, and the
+      // SDL_EVENT_QUIT branch below finds an empty mailbox and reads it
+      // as a fresh gesture — so the dialog would come straight back a
+      // second time. Drop that trailing QUIT.
+      SDL_FlushEvent(SDL_EVENT_QUIT);
     }
+  }
+
+  // The Settings stick-to-keys capture takes key events while armed,
+  // ahead of the UI (Space/Return would press the focused slot button
+  // again, Esc would close Settings) and of the CPC.
+  if (event.type == SDL_EVENT_KEY_DOWN &&
+      g_joy_key_capture.on_key_down(event.key.scancode, event.key.mod,
+                                    event.key.repeat)) {
+    return;
+  }
+  if (event.type == SDL_EVENT_KEY_UP &&
+      g_joy_key_capture.on_key_up(event.key.scancode)) {
+    return;
+  }
+
+  // A key that went down on the CPC comes up there whatever has the
+  // keyboard by now: Shift+F1 opens a window while Shift is still down.
+  if (event.type == SDL_EVENT_KEY_UP) {
+    if (auto const held = host_keys.release(event.key)) {
+      applyKeypress(*held, keyboard_matrix, false);
+    }
+  }
+
+  // Feed event to the UI host (Dear ImGui in modern builds, no-op
+  // in headless).  Was a direct ImGui_ImplSDL3_ProcessEvent call —
+  // routed through IUiHost in P1.5.1 so the main loop doesn't
+  // depend on ImGui at the boundary.
+  ui_host().process_event(event);
+
+  if (event.type == SDL_EVENT_DROP_FILE) {
+    if (event.drop.data) handle_drop(event.drop.data);
+    return;
+  }
+  if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+      handle_host_chord(event.key)) {
+    return;
+  }
+  if (ui_takes_event(event)) return;
+
+  switch (event.type) {
+    case SDL_EVENT_KEY_DOWN: {
+      CPCScancode const scancode =
+          CPC.InputMapper->CPCscancodeFromKeysym(event.key.key, event.key.mod);
+      LOG_VERBOSE(
+          "Keyboard: pressed: "
+          << SDL_GetKeyName(event.key.key) << " (" << event.key.key
+          << ") - scancode: " << SDL_GetScancodeName(event.key.scancode) << " ("
+          << event.key.scancode << ") - CPC key: "
+          << CPC.InputMapper->CPCkeyToString(CPC.InputMapper->CPCkeyFromKeysym(
+                 event.key.key, static_cast<SDL_Keymod>(event.key.mod)))
+          << " - CPC scancode: " << scancode);
+      if (!(scancode & MOD_EMU_KEY)) {
+        // A press the paused CPC drops is not down there.
+        if (!cpc_announced_stopped() && host_keys.press(event.key, scancode)) {
+          applyKeypress(scancode, keyboard_matrix, true);
+        }
+      } else if (!event.key.repeat) {
+        // Emulator commands: fire on initial KEY_DOWN (not repeat, not
+        // KEY_UP). One physical press = one command, no debounce needed.
+        if (scancode == KONCPC_FULLSCRN) {
+          // Between two ImGui frames, so no need to defer it.
+          koncpc_toggle_fullscreen();
+        } else {
+          koncpc_menu_action(static_cast<int>(scancode));
+        }
+      }
+    } break;
+
+    // ── Gamepads and joysticks: hotplug, buttons, axes ──────────────
+    case SDL_EVENT_GAMEPAD_ADDED:
+    case SDL_EVENT_GAMEPAD_REMOVED:
+    case SDL_EVENT_JOYSTICK_ADDED:
+    case SDL_EVENT_JOYSTICK_REMOVED:
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
+    case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+      koncpc_handle_controller_event(event);
+      break;
+
+    case SDL_EVENT_MOUSE_MOTION: {
+      {
+        SDL_WindowID const main_wid =
+            mainSDLWindow ? SDL_GetWindowID(mainSDLWindow) : 0;
+        bool const on_main = (event.motion.windowID == main_wid);
+        bool const over_topbar =
+            on_main && event.motion.y < ui_host().topbar_height();
+        static bool topbar_cursor_visible = false;
+        if (over_topbar && !topbar_cursor_visible) {
+          set_cursor_visibility(true);
+          topbar_cursor_visible = true;
+        } else if (!over_topbar && topbar_cursor_visible &&
+                   !CPC.phazer_emulation) {
+          set_cursor_visibility(false);
+          topbar_cursor_visible = false;
+        }
+      }
+      feed_mouse_devices(event.motion.xrel, event.motion.yrel,
+                         SDL_GetMouseState(nullptr, nullptr));
+      if (CPC.joystick_emulation == JoystickEmulation::Mouse) {
+        int const threshold = 2;
+        if (event.motion.yrel > threshold) {
+          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_DOWN),
+                        keyboard_matrix, true);
+        }
+        if (event.motion.yrel < -threshold) {
+          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_UP),
+                        keyboard_matrix, true);
+        }
+        if (event.motion.xrel > threshold) {
+          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_RIGHT),
+                        keyboard_matrix, true);
+        }
+        if (event.motion.xrel < -threshold) {
+          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_LEFT),
+                        keyboard_matrix, true);
+        }
+        g_next_mouse_reset = dwFrameCountOverall + 2;
+      }
+    } break;
+
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+      // Topbar clicks (Menu button, drive LEDs, etc.) are handled by
+      // ImGui's imgui_render_topbar(). No legacy showGui() handler needed
+      // here.
+      if (CPC.phazer_emulation) {
+        // Trojan Light Phazer uses Joystick Fire for the trigger button:
+        // https://www.cpcwiki.eu/index.php/Trojan_Light_Phazer
+        if (CPC.phazer_emulation == PhazerType::TrojanLightPhazer) {
+          auto scancode = CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_FIRE1);
+          applyKeypress(scancode, keyboard_matrix, true);
+        }
+        CPC.phazer_pressed = true;
+      }
+      feed_mouse_devices(0, 0, SDL_GetMouseState(nullptr, nullptr));
+      handle_mouse_joystick_button(event.button, keyboard_matrix, true);
+    } break;
+
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
+      if (CPC.phazer_emulation) {
+        if (CPC.phazer_emulation == PhazerType::TrojanLightPhazer) {
+          auto scancode = CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_FIRE1);
+          applyKeypress(scancode, keyboard_matrix, false);
+        }
+        CPC.phazer_pressed = false;
+      }
+      feed_mouse_devices(0, 0, SDL_GetMouseState(nullptr, nullptr));
+      handle_mouse_joystick_button(event.button, keyboard_matrix, false);
+    } break;
+
+    // TODO: What if we were paused because of other reason than losing
+    // focus and then only lost focus
+    //       the right thing to do here is to restore focus but keep
+    //       paused... implementing this require keeping track of pause
+    //       source, which will be a pain.
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_MOVED:
+      koncpc_handle_window_geometry_event(event);
+      break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+      cpc_auto_pause(CpcAutoPauseSignal::Returned);
+      // In docked mode, refocus CPC Screen so keyboard routes to emulator
+      // Only on app focus gain — not mouse enter, which fires during
+      // normal UI interaction and would steal focus from popups/menus.
+      if (CPC.workspace_layout == t_CPC::WorkspaceLayoutMode::Docked) {
+        imgui_state.request_cpc_screen_focus = true;
+      }
+      break;
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+      cpc_auto_pause(CpcAutoPauseSignal::Returned);
+      break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+      cpc_auto_pause(CpcAutoPauseSignal::Left);
+      break;
+
+    case SDL_EVENT_QUIT:
+      koncpc_quit_from_sdl_event();
+  }
+}
+#endif
+
+// ---- Headless: the main thread runs the emulation itself ----
+void run_headless_turn() {
+  // Main-thread-only housekeeping, done by render_one_frame() in GUI
+  // mode. It runs while paused too, or an HTTP resume would never land.
+  if (g_m4_http.is_running()) g_m4_http.drain_pending();
+  if (m4board_take_reset_request()) emulator_reset();
+  ipc_drain_input();
+  if (!emu_headless_turn()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(POLL_INTERVAL_MS));
+  }
+}
+
+#ifdef KONCPC_SDL
+// Fullscreen transitions destroy/recreate video resources, so an Options
+// checkbox cannot perform one from inside the active ImGui frame.
+void service_fullscreen_request() {
+  if (imgui_state.fullscreen_request == -1) return;
+  int const requested = imgui_state.fullscreen_request;
+  imgui_state.fullscreen_request = -1;
+  int actual = CPC.scr_window;
+  if (mainSDLWindow) {
+    actual =
+        (SDL_GetWindowFlags(mainSDLWindow) & SDL_WINDOW_FULLSCREEN) ? 0 : 1;
+  }
+  CPC.scr_window = actual;
+  if (actual != requested) koncpc_toggle_fullscreen();
+}
+
+// Deferred video plugin switch (triggered by Options combo).
+void service_video_switch() {
+  if (!imgui_state.video_reinit_pending) return;
+  imgui_state.video_reinit_pending = false;
+  // Preserve window geometry so bars don't shrink the image
+  int saved_w = 0, saved_h = 0, saved_x = 0, saved_y = 0;
+  if (mainSDLWindow) {
+    SDL_GetWindowSize(mainSDLWindow, &saved_w, &saved_h);
+    SDL_GetWindowPosition(mainSDLWindow, &saved_x, &saved_y);
+  }
+  reinit_video(
+      "Video switch skipped: Z80 thread is not responding",
+      "video_init() failed after plugin change. Aborting.\n",
+      [] {
+        // Free cached save-state thumbnail textures while the OLD render
+        // device is still alive — video_shutdown() destroys it, leaving stale
+        // GPU handles that would be used/freed against a dead device on next
+        // use.
+        ui_host().release_video_textures();
+        host_delay_ms(20);
+      },
+      [&] {
+        // Only restore window geometry if the output size didn't change
+        // (i.e. only the plugin changed, not scale/fullscreen)
+        bool const size_changed =
+            (CPC.scr_scale != imgui_state.old_cpc_settings.scr_scale) ||
+            (CPC.scr_window != imgui_state.old_cpc_settings.scr_window);
+        if (saved_w > 0 && mainSDLWindow && !size_changed) {
+          SDL_SetWindowSize(mainSDLWindow, saved_w, saved_h);
+          SDL_SetWindowPosition(mainSDLWindow, saved_x, saved_y);
+        }
+      });
+}
+#endif
+
+// Handle IPC "repaint" — re-render frame from RAM without Z80 advancement
+// Checked every loop (paused or unpaused)
+void service_repaint() {
+  if (!g_repaint_pending.load()) return;
+  std::string shot_path;
+  {
+    std::scoped_lock const lock(g_repaint_mutex);
+    shot_path = g_repaint_screenshot_path;
+    g_repaint_screenshot_path.clear();
+  }
+
+  subcycle_bridge_repaint(back_surface);
+
+  if (!shot_path.empty()) {
+    std::string error;
+    if (!host_surface_save_png(back_surface, shot_path, error)) {
+      std::scoped_lock const lock(g_repaint_mutex);
+      g_repaint_error = "PNG write failed for " + shot_path + ": " + error;
+    } else {
+      LOG_INFO("Repaint screenshot saved to " + shot_path);
+    }
+  }
+
+  video_display();  // Force update UI
+  video_display_b();
+  g_repaint_done.store(true);
+  g_repaint_pending.store(false);
+}
+
+}  // namespace
+
+int koncpc_main(int argc, char** argv) {
+#ifdef _WIN32
+  use_the_terminal_we_started_from();
+#endif
+  init_fetch_library();
+#ifdef KONCPC_MODERN_UI
+  // Install the ImGui UI host before anything can call ui_host().  This
+  // call is also what keeps imgui_ui_host.obj in the link — see the
+  // comment on install_imgui_ui_host() in imgui_ui_host.h.
+  install_imgui_ui_host();
+#endif
+
+  // Remember the main thread — cleanExit() uses this to route IPC/HTTP/
+  // telnet-initiated quits through SDL_EVENT_QUIT instead of letting an
+  // auxiliary thread call SDL_Quit() while the main thread is mid-
+  // SDL_PumpEvents (which crashes when the video subsystem is torn down
+  // out from under it).
+  g_main_thread_id = std::this_thread::get_id();
+
+#ifdef _WIN32
+  // Set Windows timer resolution to 1ms for accurate SDL_Delay() in the speed
+  // limiter. Without this, SDL_Delay(1) actually sleeps ~15.6ms (default 64Hz
+  // timer).
+  struct Win32TimerGuard {
+    Win32TimerGuard() { timeBeginPeriod(1); }
+    ~Win32TimerGuard() { timeEndPeriod(1); }
+  } win32TimerGuard;
+#endif
+  std::vector<std::string> slot_list;
+
+  find_program_folder(argv[0]);
+  parseArguments(argc, argv, slot_list, args);
+  // Before getConfigurationFilename(), which may move the working directory
+  // (to Contents/MacOS for a macOS bundle): `koncepcja game.dsk` run from a
+  // terminal must still find game.dsk where it was typed.
+  {
+    std::error_code ec;
+    const std::filesystem::path launch_dir = std::filesystem::current_path(ec);
+    if (!ec) koncpc_absolutize_launch_paths(slot_list, args, launch_dir);
+  }
+  if (std::string const conflict = koncpc_connect_conflict(args, slot_list);
+      !conflict.empty()) {
+    fprintf(stderr, "ERROR: %s\n", conflict.c_str());
+    return 1;
+  }
+  // --connect builds no machine: past the window, koncpc_connect_main_loop()
+  // takes over from the local machine's setup and loop (beads-3sp.3).
+  koncpc_connect_set_port(args.connectPort);
+  bool const connect = koncpc_connect_mode();
+  g_headless = koncpc_runs_headless(args);
+  g_no_dialogs =
+      koncpc_dialogs_suppressed_by_env(std::getenv("KONCPC_NO_DIALOGS"));
+#ifdef KONCPC_SDL
+  koncpc_test_window_init_from_env();  // before SDL_Init: sets a hint
+#endif
+  g_debug = args.debug;
+  g_log_fps = args.fps;
+  g_exit_on_break = args.exitOnBreak;
+
+  // Checked when the command line was parsed.
+  if (ExitAfter limit; koncpc_parse_exit_after(args.exitAfter, limit)) {
+    g_exit_mode = limit.frames ? EXIT_FRAMES : EXIT_MS;
+    g_exit_target = limit.count;
+  }
+
+  own_the_termination_signals();
+#ifdef KONCPC_SDL
+  init_sdl();
+#endif
+
+  // The text port can accept window requests before video_init() starts.
+  if (!g_headless && !connect) ipc_expect_window();
+  // The port answers `ping` from here on; the rest waits for
+  // ipc_release_commands(), so nothing below runs beside a command.
+  ipc_hold_commands();
+  g_ipc->start();
+
+  // Telnet console — CPC text mirror on IPC+1. A frontend has no CPC text.
+  if (!connect) g_telnet.start();
+
+  find_working_folder();
+  std::string const config_file = load_settings(slot_list);
+  if (g_headless) {
+    start_headless_video();
+  }
+#ifdef KONCPC_SDL
+  else {
+    start_window_and_sound();
+  }
+#endif
+  start_updater();
+
+#ifdef DEBUG
+  pfoDebug = fopen("./debug.txt", "wt");
+#endif
+
+#ifdef KONCPC_SDL
+  if (connect) run_connect_frontend(config_file);
+#endif
+
+  // Extract files to be loaded from the command line args
+  fillSlots(slot_list, CPC);
+  // macOS re-delivers every launch file as a DROP_FILE once the window
+  // exists, after fillSlots() has already mounted it. Register each one to be
+  // swallowed exactly once, shortly after start — see drop_is_launch_echo().
+  register_launch_files(slot_list);
+
+  // Must be done before emulator_init()
+  CPC.InputMapper = new InputMapper(&CPC);
+
+  build_machine();
+
+#if defined(__APPLE__) && defined(KONCPC_SDL)
+  // After emulator_init(): the menu prints each action's shortcut from the
+  // live InputMapper bindings, which do not exist before it (beads-bqx).
+  if (!g_headless) koncpc_setup_macos_menu();
+#endif
+
+  // Really load the various drives, if needed
+  loadSlots();
+
+  queue_autocmd();
+
+  update_timings();
+  if (!g_headless) audio_resume();
+
+  loadBreakpoints();
+
+  g_exit_start_ticks = host_ticks_ms();
+
+  release_every_key();
+  start_machine(config_file);
+
+  while (true) {
+    koncpc_quit_on_signal();
     updater_poll();  // the checker's findings into CPC.updates
     if (g_headless) {
       if (auto quit = g_quit_mailbox.take()) {
         cleanExit(quit->code, quit->ask_if_unsaved);
       }
     }
-    // We can only load bin files after the CPC finished the init: boot_time
-    // frames at least, and — since the launch goes through the firmware's
-    // MC START PROGRAM — once the firmware has built its jumpblock. A ROM
-    // that never builds one (a prepared test ROM) gets the direct entry after
-    // a grace period rather than never.
-    constexpr unsigned int kJumpblockGraceFrames = 250;  // 5s at 50Hz
-    if (!bin_loaded && dwFrameCountOverall > CPC.boot_time &&
-        (koncpc_firmware_jumpblock_ready() ||
-         dwFrameCountOverall > CPC.boot_time + kJumpblockGraceFrames)) {
-      bin_loaded = true;
-      if (!args.binFile.empty()) bin_load(args.binFile, args.binOffset);
-    }
-
-    // Mouse-as-joystick: release all joystick axes periodically so they don't
-    // stick
-    if (dwFrameCountOverall >= nextMouseReset &&
-        CPC.joystick_emulation == JoystickEmulation::Mouse) {
-      // We set release_modifiers = false because otherwise, this somehow breaks
-      // some keys, like | on a french keyboard!
-      applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_RIGHT),
-                    keyboard_matrix, false, false);
-      applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_LEFT),
-                    keyboard_matrix, false, false);
-      applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_DOWN),
-                    keyboard_matrix, false, false);
-      applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_UP),
-                    keyboard_matrix, false, false);
-    }
+    load_bin_when_ready();
+    release_mouse_joystick();
 #ifdef KONCPC_SDL
-    while (!g_headless && SDL_PollEvent(&event)) {
-      // A test window (KONCPC_TEST_WINDOW) ignores whoever sits at the host:
-      // their keys and clicks must never reach the CPC mid-test.
-      if (koncpc_test_window_drops_event(event.type)) continue;
-      // Handle main window close before ImGui consumes the event
-      if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-        SDL_WindowID const main_id =
-            mainSDLWindow ? SDL_GetWindowID(mainSDLWindow) : 0;
-        if (event.window.windowID == main_id) {
-          cleanExit(0);
-          // Reaching here means the user declined the unsaved-disk dialog:
-          // cleanExit() returns instead of tearing down. SDL follows the
-          // close request of the last window with a QUIT of its own, and the
-          // SDL_EVENT_QUIT branch below finds an empty mailbox and reads it
-          // as a fresh gesture — so the dialog would come straight back a
-          // second time. Drop that trailing QUIT.
-          SDL_FlushEvent(SDL_EVENT_QUIT);
-        }
-      }
-
-      // The Settings stick-to-keys capture takes key events while armed,
-      // ahead of the UI (Space/Return would press the focused slot button
-      // again, Esc would close Settings) and of the CPC.
-      if (event.type == SDL_EVENT_KEY_DOWN &&
-          g_joy_key_capture.on_key_down(event.key.scancode, event.key.mod,
-                                        event.key.repeat)) {
-        continue;
-      }
-      if (event.type == SDL_EVENT_KEY_UP &&
-          g_joy_key_capture.on_key_up(event.key.scancode)) {
-        continue;
-      }
-
-      // A key that went down on the CPC comes up there whatever has the
-      // keyboard by now: Shift+F1 opens a window while Shift is still down.
-      if (event.type == SDL_EVENT_KEY_UP) {
-        if (auto const held = host_keys.release(event.key)) {
-          applyKeypress(*held, keyboard_matrix, false);
-        }
-      }
-
-      // Feed event to the UI host (Dear ImGui in modern builds, no-op
-      // in headless).  Was a direct ImGui_ImplSDL3_ProcessEvent call —
-      // routed through IUiHost in P1.5.1 so the main loop doesn't
-      // depend on ImGui at the boundary.
-      ui_host().process_event(event);
-
-      // ── Drag-and-drop file loading ──
-      if (event.type == SDL_EVENT_DROP_FILE) {
-        const char* dropped = event.drop.data;
-        if (dropped) {
-          std::string drop_path(dropped);
-          std::string const ext = media_extension(drop_path);
-          auto drop_fname =
-              std::filesystem::path(drop_path).filename().string();
-
-          // The window manager echoing back a command-line file is not a
-          // user action. Everything past this point is, and must produce
-          // visible feedback — a drop that changes nothing and says nothing
-          // is indistinguishable from a broken emulator.
-          if (drop_is_launch_echo(drop_path)) {
-            LOG_INFO("Ignoring launch-file echo: " << drop_fname);
-            continue;
-          }
-
-          // Routed by the lists the loaders accept, a ZIP by what is in it.
-          if (auto const kind = media_kind_of(drop_path)) {
-            MediaOpenResult const opened = media_open(*kind, drop_path);
-            ui_host().toast(
-                opened.ok ? UiToastLevel::Success : UiToastLevel::Error,
-                opened.message);
-          } else if (ext == ".zip") {
-            ui_host().toast(UiToastLevel::Error,
-                            "Nothing to load in this ZIP: " + drop_fname);
-          } else {
-            ui_host().toast(UiToastLevel::Error,
-                            "Unknown file type: " + drop_fname);
-          }
-        }
-        continue;
-      }
-
-      // Host-UI chords (Cmd on macOS, Ctrl elsewhere): the palette, Load
-      // Disk A..., Save Snapshot... — resolved by host_chord_for() so the
-      // menus' shortcut labels and this dispatch cannot disagree. This is the
-      // only dispatcher on every platform: the native macOS menu shows the
-      // chords as text and registers no key equivalent (see host_chords.h).
-      // Not on auto-repeat: a held Cmd+O would open a file dialog per repeat.
-      if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
-        bool const ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
-        bool const cmd_key = (event.key.mod & SDL_KMOD_GUI) != 0;
-        bool handled = true;
-        switch (host_chord_for(event.key.key, ctrl, cmd_key, kHostChordApple,
-                               CPC.host_chords != 0)) {
-          case HostChord::CommandPalette:
-            ui_host().toggle_command_palette();
-            break;
-          case HostChord::OpenDisk:
-            ui_host().request_file_dialog(FileDialogAction::LoadDiskA);
-            break;
-          case HostChord::SaveSnapshot:
-            ui_host().request_file_dialog(FileDialogAction::SaveSnapshot);
-            break;
-          case HostChord::None:
-            handled = false;
-            break;
-        }
-        if (handled) continue;
-      }
-
-      // If the UI wants input, skip emulator processing.
-      // Exception: virtual keyboard events (windowID=0) always reach the
-      // emulator.
-      //
-      // Keyboard policy uses ui_host().any_keyboard_ui_active() rather than
-      // ImGui's WantCaptureKeyboard — the latter is set by ImGui::NewFrame()
-      // based on internal focus state that can stay stuck after native file
-      // dialogs or menu interactions.  any_keyboard_ui_active() checks the
-      // actual dialog/menu/devtools state and is the single source of truth.
-      // Mouse policy still routes through wants_capture_mouse(), which mirrors
-      // ImGui's WantCaptureMouse — that one isn't subject to the same stuck-
-      // focus pathology.
-      {
-        IUiHost const& ui = ui_host();
-        bool const is_key_event = (event.type == SDL_EVENT_KEY_DOWN ||
-                                   event.type == SDL_EVENT_KEY_UP);
-        bool const is_text_event = (event.type == SDL_EVENT_TEXT_INPUT);
-        bool const is_mouse_event_imgui =
-            (event.type == SDL_EVENT_MOUSE_MOTION ||
-             event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
-             event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
-             event.type == SDL_EVENT_MOUSE_WHEEL);
-        bool const is_virtual_key = is_key_event && event.key.windowID == 0;
-
-        bool const ui_wants_kbd =
-            ui.any_keyboard_ui_active() || ui.debugger_takes_key(event);
-
-        if (event.type == SDL_EVENT_MOUSE_MOTION) {
-          cpc_aim_light_gun(event.motion.x, event.motion.y,
-                            event.motion.windowID);
-        }
-        bool const is_gun_shot =
-            CPC.phazer_emulation &&
-            (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
-             event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-            light_gun_takes_button(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN,
-                                   event.button.button == SDL_BUTTON_RIGHT,
-                                   imgui_state.docked_picture_hovered,
-                                   CPC.phazer_pressed);
-
-        if (((is_key_event && !is_virtual_key) && ui_wants_kbd) ||
-            (is_text_event && ui_wants_kbd) ||
-            (is_mouse_event_imgui && !is_gun_shot &&
-             ui.wants_capture_mouse())) {
-          continue;
-        }
-      }
-
-      switch (event.type) {
-        case SDL_EVENT_KEY_DOWN: {
-          CPCScancode const scancode = CPC.InputMapper->CPCscancodeFromKeysym(
-              event.key.key, event.key.mod);
-          LOG_VERBOSE(
-              "Keyboard: pressed: "
-              << SDL_GetKeyName(event.key.key) << " (" << event.key.key
-              << ") - scancode: " << SDL_GetScancodeName(event.key.scancode)
-              << " (" << event.key.scancode << ") - CPC key: "
-              << CPC.InputMapper->CPCkeyToString(
-                     CPC.InputMapper->CPCkeyFromKeysym(
-                         event.key.key, static_cast<SDL_Keymod>(event.key.mod)))
-              << " - CPC scancode: " << scancode);
-          if (!(scancode & MOD_EMU_KEY)) {
-            // A press the paused CPC drops is not down there.
-            if (!cpc_announced_stopped() &&
-                host_keys.press(event.key, scancode)) {
-              applyKeypress(scancode, keyboard_matrix, true);
-            }
-          } else if (!event.key.repeat) {
-            // Emulator commands: fire on initial KEY_DOWN (not repeat, not
-            // KEY_UP). One physical press = one command, no debounce needed.
-            if (scancode == KONCPC_FULLSCRN) {
-              // Between two ImGui frames, so no need to defer it.
-              koncpc_toggle_fullscreen();
-            } else {
-              koncpc_menu_action(static_cast<int>(scancode));
-            }
-          }
-        } break;
-
-        // ── Gamepads and joysticks: hotplug, buttons, axes ──────────────
-        case SDL_EVENT_GAMEPAD_ADDED:
-        case SDL_EVENT_GAMEPAD_REMOVED:
-        case SDL_EVENT_JOYSTICK_ADDED:
-        case SDL_EVENT_JOYSTICK_REMOVED:
-        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-        case SDL_EVENT_GAMEPAD_BUTTON_UP:
-        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-        case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
-        case SDL_EVENT_JOYSTICK_BUTTON_UP:
-        case SDL_EVENT_JOYSTICK_AXIS_MOTION:
-          koncpc_handle_controller_event(event);
-          break;
-
-        case SDL_EVENT_MOUSE_MOTION: {
-          {
-            SDL_WindowID const main_wid =
-                mainSDLWindow ? SDL_GetWindowID(mainSDLWindow) : 0;
-            bool const on_main = (event.motion.windowID == main_wid);
-            bool const over_topbar =
-                on_main && event.motion.y < ui_host().topbar_height();
-            static bool topbar_cursor_visible = false;
-            if (over_topbar && !topbar_cursor_visible) {
-              set_cursor_visibility(true);
-              topbar_cursor_visible = true;
-            } else if (!over_topbar && topbar_cursor_visible &&
-                       !CPC.phazer_emulation) {
-              set_cursor_visibility(false);
-              topbar_cursor_visible = false;
-            }
-          }
-          feed_mouse_devices(event.motion.xrel, event.motion.yrel,
-                             SDL_GetMouseState(nullptr, nullptr));
-          if (CPC.joystick_emulation == JoystickEmulation::Mouse) {
-            int const threshold = 2;
-            if (event.motion.yrel > threshold) {
-              applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_DOWN),
-                            keyboard_matrix, true);
-            }
-            if (event.motion.yrel < -threshold) {
-              applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_UP),
-                            keyboard_matrix, true);
-            }
-            if (event.motion.xrel > threshold) {
-              applyKeypress(
-                  CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_RIGHT),
-                  keyboard_matrix, true);
-            }
-            if (event.motion.xrel < -threshold) {
-              applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_LEFT),
-                            keyboard_matrix, true);
-            }
-            nextMouseReset = dwFrameCountOverall + 2;
-          }
-        } break;
-
-        case SDL_EVENT_MOUSE_BUTTON_DOWN: {
-          // Topbar clicks (Menu button, drive LEDs, etc.) are handled by
-          // ImGui's imgui_render_topbar(). No legacy showGui() handler needed
-          // here.
-          if (CPC.phazer_emulation) {
-            // Trojan Light Phazer uses Joystick Fire for the trigger button:
-            // https://www.cpcwiki.eu/index.php/Trojan_Light_Phazer
-            if (CPC.phazer_emulation == PhazerType::TrojanLightPhazer) {
-              auto scancode =
-                  CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_FIRE1);
-              applyKeypress(scancode, keyboard_matrix, true);
-            }
-            CPC.phazer_pressed = true;
-          }
-          feed_mouse_devices(0, 0, SDL_GetMouseState(nullptr, nullptr));
-          handle_mouse_joystick_button(event.button, keyboard_matrix, true);
-        } break;
-
-        case SDL_EVENT_MOUSE_BUTTON_UP: {
-          if (CPC.phazer_emulation) {
-            if (CPC.phazer_emulation == PhazerType::TrojanLightPhazer) {
-              auto scancode =
-                  CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_FIRE1);
-              applyKeypress(scancode, keyboard_matrix, false);
-            }
-            CPC.phazer_pressed = false;
-          }
-          feed_mouse_devices(0, 0, SDL_GetMouseState(nullptr, nullptr));
-          handle_mouse_joystick_button(event.button, keyboard_matrix, false);
-        } break;
-
-        // TODO: What if we were paused because of other reason than losing
-        // focus and then only lost focus
-        //       the right thing to do here is to restore focus but keep
-        //       paused... implementing this require keeping track of pause
-        //       source, which will be a pain.
-        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
-        case SDL_EVENT_WINDOW_MOVED:
-          koncpc_handle_window_geometry_event(event);
-          break;
-        case SDL_EVENT_WINDOW_FOCUS_GAINED:
-          cpc_auto_pause(CpcAutoPauseSignal::Returned);
-          // In docked mode, refocus CPC Screen so keyboard routes to emulator
-          // Only on app focus gain — not mouse enter, which fires during
-          // normal UI interaction and would steal focus from popups/menus.
-          if (CPC.workspace_layout == t_CPC::WorkspaceLayoutMode::Docked) {
-            imgui_state.request_cpc_screen_focus = true;
-          }
-          break;
-        case SDL_EVENT_WINDOW_MOUSE_ENTER:
-          cpc_auto_pause(CpcAutoPauseSignal::Returned);
-          break;
-        case SDL_EVENT_WINDOW_FOCUS_LOST:
-        case SDL_EVENT_WINDOW_MOUSE_LEAVE:
-        case SDL_EVENT_WINDOW_MINIMIZED:
-          cpc_auto_pause(CpcAutoPauseSignal::Left);
-          break;
-
-        case SDL_EVENT_QUIT:
-          koncpc_quit_from_sdl_event();
-      }
-    }
+    SDL_Event event;
+    while (!g_headless && SDL_PollEvent(&event)) handle_local_event(event);
     // ---- Non-headless: Z80 thread (z80_thread_main) handles emulation ----
     // The render thread waits for the frame signal, then draws (phases A and
     // B, video_host.h) while the Z80 thread runs the next frame.
@@ -7086,115 +7250,12 @@ int koncpc_main(int argc, char** argv) {
     }
 #endif
 
-    // ---- Headless: the main thread runs the emulation itself ----
-    if (g_headless) {
-      // Main-thread-only housekeeping, done by render_one_frame() in GUI
-      // mode. It runs while paused too, or an HTTP resume would never land.
-      if (g_m4_http.is_running()) g_m4_http.drain_pending();
-      if (m4board_take_reset_request()) emulator_reset();
-      ipc_drain_input();
-      if (!emu_headless_turn()) {
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(POLL_INTERVAL_MS));
-      }
-    }
-
+    if (g_headless) run_headless_turn();
 #ifdef KONCPC_SDL
-    // Fullscreen transitions destroy/recreate video resources, so an Options
-    // checkbox cannot perform one from inside the active ImGui frame.
-    if (imgui_state.fullscreen_request != -1) {
-      int const requested = imgui_state.fullscreen_request;
-      imgui_state.fullscreen_request = -1;
-      int actual = CPC.scr_window;
-      if (mainSDLWindow) {
-        actual =
-            (SDL_GetWindowFlags(mainSDLWindow) & SDL_WINDOW_FULLSCREEN) ? 0 : 1;
-      }
-      CPC.scr_window = actual;
-      if (actual != requested) koncpc_toggle_fullscreen();
-    }
-
-    // Deferred video plugin switch (triggered by Options combo).
-    if (imgui_state.video_reinit_pending) {
-      imgui_state.video_reinit_pending = false;
-      // Preserve window geometry so bars don't shrink the image
-      int saved_w = 0, saved_h = 0, saved_x = 0, saved_y = 0;
-      if (mainSDLWindow) {
-        SDL_GetWindowSize(mainSDLWindow, &saved_w, &saved_h);
-        SDL_GetWindowPosition(mainSDLWindow, &saved_x, &saved_y);
-      }
-      // Quiesce the Z80 thread before tearing down video: video_shutdown()
-      // frees the triple-buffer ring, and the Z80 writes into / publishes
-      // those buffers (back_surface == a ring buffer). Freeing them while the
-      // Z80 runs is a use-after-free → segfault on renderer switch. Hold a
-      // pause lease so concurrent Resume cannot restart mid-reinit.
-      CpcPauseLease lease;
-      if (!lease.idle()) {
-        // Fail closed: video_shutdown() frees buffers the stuck frame
-        // writes.
-        lease.restore_run_state();
-        set_osd_message("Video switch skipped: Z80 thread is not responding",
-                        3000);
-      } else {
-        audio_pause();
-        // Free cached save-state thumbnail textures while the OLD render
-        // device is still alive — video_shutdown() destroys it, leaving stale
-        // GPU handles that would be used/freed against a dead device on next
-        // use.
-        ui_host().release_video_textures();
-        host_delay_ms(20);
-        video_shutdown();
-        if (video_init()) {
-          fprintf(stderr,
-                  "video_init() failed after plugin change. Aborting.\n");
-          cleanExit(-1);
-        }
-        // Only restore window geometry if the output size didn't change
-        // (i.e. only the plugin changed, not scale/fullscreen)
-        bool const size_changed =
-            (CPC.scr_scale != imgui_state.old_cpc_settings.scr_scale) ||
-            (CPC.scr_window != imgui_state.old_cpc_settings.scr_window);
-        if (saved_w > 0 && mainSDLWindow && !size_changed) {
-          SDL_SetWindowSize(mainSDLWindow, saved_w, saved_h);
-          SDL_SetWindowPosition(mainSDLWindow, saved_x, saved_y);
-        }
-#ifdef __APPLE__
-        koncpc_setup_macos_menu();
+    service_fullscreen_request();
+    service_video_switch();
 #endif
-        audio_resume();
-        lease.restore_run_state();
-      }
-    }
-
-#endif  // KONCPC_SDL: fullscreen and video-plugin switches
-
-    // Handle IPC "repaint" — re-render frame from RAM without Z80 advancement
-    // Checked every loop (paused or unpaused)
-    if (g_repaint_pending.load()) {
-      std::string shot_path;
-      {
-        std::scoped_lock const lock(g_repaint_mutex);
-        shot_path = g_repaint_screenshot_path;
-        g_repaint_screenshot_path.clear();
-      }
-
-      subcycle_bridge_repaint(back_surface);
-
-      if (!shot_path.empty()) {
-        std::string error;
-        if (!host_surface_save_png(back_surface, shot_path, error)) {
-          std::scoped_lock const lock(g_repaint_mutex);
-          g_repaint_error = "PNG write failed for " + shot_path + ": " + error;
-        } else {
-          LOG_INFO("Repaint screenshot saved to " + shot_path);
-        }
-      }
-
-      video_display();  // Force update UI
-      video_display_b();
-      g_repaint_done.store(true);
-      g_repaint_pending.store(false);
-    }
+    service_repaint();
   }
 
   kcpc_host_stop();

@@ -9,7 +9,7 @@ The emulator program itself. The chips live in the subdirectories `hw/` (one `De
 ## Key Files
 | File | Description |
 |------|-------------|
-| `kon_cpc_ja.cpp` | Process entry, main loop, Z80/render thread orchestration, config load/save, SDL event dispatch, cleanup. About 6500 lines. |
+| `kon_cpc_ja.cpp` | Process entry, main loop, Z80/render thread orchestration, config load/save, SDL event dispatch, cleanup. `koncpc_main()` is the list of steps; each one (`load_settings()`, `start_machine()`, `handle_local_event()`, `service_video_switch()`, …) is a function above it. |
 | `koncepcja.h` | Shared host header: the `t_CPC` configuration struct, SNA layout, loop entry points. |
 | `emu_frame.h` | `emu_run_frame()` and `EmuFrameTurn`: the one frame plus every per-frame duty, called by both loops (GUI Z80 thread and `-H`). |
 | `subcycle_bridge.{h,cpp}` | The seam between host and board: builds the machine, runs one frame, moves media, ROMs, input and views across. |
