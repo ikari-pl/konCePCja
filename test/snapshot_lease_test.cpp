@@ -8,9 +8,14 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include "emu_frame.h"
 #include "errors.h"
@@ -226,3 +231,53 @@ TEST_F(SnapshotLeaseTest, PlaybackEndsWhenItsSnapshotDoesNotLoad) {
 }
 
 }  // namespace
+
+namespace {
+
+std::vector<uint8_t> bytes_of(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// The header is what other emulators start from; KCDV holds the exact cycle.
+constexpr size_t kHeaderPc = offsetof(t_SNA_header, PC);
+constexpr size_t kHeaderR = offsetof(t_SNA_header, R);
+
+}  // namespace
+
+// Stopped on a breakpoint, the machine has fetched the instruction there and
+// not run it.
+TEST_F(SnapshotLeaseTest, HeaderAtABreakpointStartsWithItsInstruction) {
+  subcycle::Machine* m = subcycle_bridge_machine();
+  for (int i = 0; i < 3; ++i) m->run_frame();
+  m->finish_instruction();
+  ASSERT_EQ(m->regs().pc, 1);
+  const uint8_t r = m->regs().r;
+  ASSERT_TRUE(subcycle_bridge_park_on_fetch(1));
+  const std::vector<uint8_t> before = m->save_devices(true);
+  ASSERT_EQ(0, snapshot_save(path("bp.sna")));
+  EXPECT_TRUE(m->save_devices(true) == before) << "the machine moved";
+  const std::vector<uint8_t> f = bytes_of(path("bp.sna"));
+  ASSERT_GT(f.size(), sizeof(t_SNA_header));
+  EXPECT_EQ(f[kHeaderPc], 1);
+  EXPECT_EQ(f[kHeaderPc + 1], 0);
+  EXPECT_EQ(f[kHeaderR], r);
+}
+
+// Parked inside an instruction, a snapshot is of the moment after it.
+TEST_F(SnapshotLeaseTest, HeaderIsOfAnInstructionBoundary) {
+  subcycle::Machine* m = subcycle_bridge_machine();
+  m->set_run_tier(subcycle::Machine::RunTier::Faithful);
+  // JR $ is longer than its fetch: a frame ends inside it sooner or later.
+  int frames = 0;
+  do {
+    m->run_frame();
+  } while (m->at_instruction_boundary() && ++frames < 50);
+  ASSERT_FALSE(m->at_instruction_boundary());
+  ASSERT_EQ(0, snapshot_save(path("mid.sna")));
+  EXPECT_TRUE(m->at_instruction_boundary());
+  const std::vector<uint8_t> f = bytes_of(path("mid.sna"));
+  ASSERT_GT(f.size(), sizeof(t_SNA_header));
+  EXPECT_EQ(f[kHeaderPc], 1);
+  EXPECT_EQ(f[kHeaderPc + 1], 0);
+}

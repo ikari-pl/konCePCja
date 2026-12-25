@@ -23,8 +23,9 @@ void tape_line_in_pump(subcycle::Machine& machine);
 
 /* --- Tape OUTPUT to the jack (the deck-recording / motor-REMOTE legs) ---
  * SAFETY (docs/hardware/tape-remote-cable.md §7): opt-in only, level ramps
- * from silence over ~2 s after arming, and ANY audio device change instantly
- * disarms — the dangerous moment is swapping the cable for headphones.
+ * from silence over ~2 s after arming, and ANY audio device change disarms
+ * before the next samples go out — the dangerous moment is swapping the cable
+ * for headphones. It then stays off until PLAY is pressed again.
  * data_channel: 0 = left (motor carrier right), 1 = right (carrier left).
  * source_rdata: true = re-record what the deck plays; false = the CPC's own
  * SAVE (wdata). The motor leg is a ~19 kHz carrier while the relay is closed
@@ -41,10 +42,8 @@ void tape_line_out_pump(subcycle::Machine& machine);
 void tape_line_out_set_volume(float level);
 
 // Release every SDL audio object this module owns, without touching the
-// machine. MUST run before SDL_Quit(): the device-change watch installed by
-// tape_line_out_arm() calls SDL_DestroyAudioStream, and SDL_QuitAudio fires
-// device-removed events *while* it destroys those devices — the watch would
-// then re-enter SDL's teardown and mutate the list it is walking.
+// machine. MUST run before SDL_Quit(), which frees the streams itself and would
+// leave the pointers here dangling, and once no thread runs the pump.
 void tape_line_audio_shutdown();
 float tape_line_out_volume();
 

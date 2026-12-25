@@ -368,6 +368,13 @@ void subcycle_bridge_write_regs(const Z80Regs& values, uint32_t fields);
  * Call with the machine not being clocked. */
 Z80Regs subcycle_bridge_shown_regs();
 
+/* The registers between two instructions, for a snapshot's header: any other
+ * emulator starts the instruction at PC from its first byte. A machine parked
+ * inside an instruction runs it to its end (as subcycle_bridge_write_regs()
+ * does); one stopped on a breakpoint is not moved and reports that address.
+ * Hold a pause lease (Z80 idle) around the call. */
+Z80Regs subcycle_bridge_settled_regs();
+
 /* A step that walks onto a breakpoint at `addr` (the machine stopped at the
  * instruction boundary before it): clock the machine through that opcode's
  * fetch and publish the stop the way a breakpoint stop through the probe is,

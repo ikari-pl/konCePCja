@@ -166,6 +166,15 @@ unsigned int checksum(const t_drive* drive) {
   return checksum;
 }
 
+// Decides, before the machine is built, that a run needs a cartridge port.
+TEST(SlotHandlerTest, slotListHasCartridge) {
+  EXPECT_TRUE(slot_list_has_cartridge({"game.dsk", "./test.cpr"}));
+  EXPECT_TRUE(slot_list_has_cartridge({"./test.XPR"}));
+  EXPECT_TRUE(slot_list_has_cartridge({"test/cartridge/testplus.zip"}));
+  EXPECT_FALSE(slot_list_has_cartridge({}));
+  EXPECT_FALSE(slot_list_has_cartridge({"game.dsk", "game.cdt", "game.sna"}));
+}
+
 TEST(SlotHandlerTest, fillSlotsDiskAZipMultipleFiles) {
   std::vector<std::string> slot_list = {"test/zip/test1.zip"};
   t_CPC CPC;

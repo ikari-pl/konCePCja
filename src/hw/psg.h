@@ -39,10 +39,9 @@ void psg_peek(const Device* dev, PsgRegs* out);
  * bypasses the PPI's AY bus dance; all outputs derive from the file live. */
 void psg_poke_reg(const Device* dev, uint8_t n, uint8_t val);
 void psg_poke_sel(const Device* dev, uint8_t sel);
-/* Restore envelope generator mid-ramp state (SNA v3). half_level: the current
- * envelope LEVEL halved into 0..15 (legacy AmplitudeEnv>>1); direction: 0
- * hold, 1 up, 0xFF down — same encoding as legacy snapshots. */
-void psg_poke_env(const Device* dev, uint8_t half_level, uint8_t direction);
+/* Start the envelope of the shape in R13 from the beginning, as a write to R13
+ * does; psg_poke_reg() does not. */
+void psg_restart_env(const Device* dev);
 
 /* Set one keyboard row's column sense (bit = 0 means pressed). The PPI selects
  * the row via the AY bus; register-14 reads in input mode return

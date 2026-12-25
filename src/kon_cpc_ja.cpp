@@ -6393,6 +6393,20 @@ int koncpc_main(int argc, char** argv) {
 
   std::string const config_file = getConfigurationFilename();
   koncpc_move_user_files_out_of_bundle();
+  // A cartridge named on the command line needs a Plus: this run is one unless
+  // the model was named too. An override is not written to the configuration.
+  if (!connect && slot_list_has_cartridge(slot_list)) {
+    auto& system = args.cfgOverrides["system"];
+    if (const auto model = system.find("model"); model == system.end()) {
+      system["model"] = "3";
+      LOG_INFO("Starting a 6128 Plus for the cartridge");
+    } else if (model->second != "3") {
+      fprintf(stderr,
+              "The cartridge is not loaded: system.model=%s has no cartridge "
+              "port. Use -O system.model=3.\n",
+              model->second.c_str());
+    }
+  }
   loadConfiguration(CPC, config_file);  // retrieve the emulator configuration
   // The devices open what the config names (a serial output file is opened
   // "wb", an IDE image created if missing, a TCP or tty backend connected):

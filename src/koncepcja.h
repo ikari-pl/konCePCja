@@ -149,8 +149,7 @@ struct t_SNA_header {
   unsigned char drvC_current_track;
   unsigned char drvD_current_track;
   unsigned char printer_data;
-  unsigned char psg_env_step;
-  unsigned char psg_env_direction;
+  unsigned char frame_scanline[2];
   unsigned char crtc_type;
   unsigned char crtc_addr[2];
   unsigned char crtc_scanline[2];

@@ -50,10 +50,10 @@ void crtc_attach_asic(const Device* dev, const Device* asic);
 void crtc_poke_reg(const Device* dev, uint8_t idx, uint8_t val);
 
 /* Restore internal beam counters (SNA v3). flags: bit0 vsync active, bit1 hsync
- * active, bit7 vertical-total-adjust. */
+ * active, bit7 vertical-total-adjust; vta: its scanline counter. */
 void crtc_restore_v3(const Device* dev, uint16_t ma, uint16_t scanline,
                      uint8_t hcc, uint8_t vcc, uint8_t ra, uint8_t hsw,
-                     uint8_t vsw, uint8_t flags);
+                     uint8_t vsw, uint8_t flags, uint8_t vta);
 
 /* --- Fast-tier batch engine (crtc-device.md §batch, plan §4.5) ---
  *

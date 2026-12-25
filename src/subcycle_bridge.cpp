@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -224,6 +225,7 @@ struct Bridge {
   bool prev_tape_running = false;  // motor&&play edge → drive_sounds_tape
   bool tape_lineout_auto =
       false;  // WE auto-armed line-out (don't fight IPC arm)
+  bool tape_lineout_tried = false;  // since PLAY went down: once is enough
   // Deferred tape block-seek (UI thread requests, Z80 thread applies at the
   // frame boundary): the target block ordinal, or ~0 for "none".
   std::atomic<uint32_t> tape_seek_req{~uint32_t{0}};
@@ -1047,6 +1049,21 @@ Z80Regs subcycle_bridge_shown_regs() {
   return r;
 }
 
+Z80Regs subcycle_bridge_settled_regs() {
+  Bridge& b = g_bridge;
+  if (!b.active) return Z80Regs{};
+  if (!b.parked_on_fetch) {
+    if (!b.machine.at_instruction_boundary()) {
+      b.machine.finish_instruction();
+      subcycle_bridge_sync_regs_view();
+      subcycle_bridge_sync_chip_views();
+    }
+    return b.machine.regs();
+  }
+  // Stopped on a breakpoint: the instruction there has not run, and must not.
+  return subcycle_bridge_shown_regs();
+}
+
 bool subcycle_bridge_park_on_fetch(uint16_t addr) {
   Bridge& b = g_bridge;
   if (!b.active) return false;
@@ -1749,6 +1766,26 @@ int subcycle_bridge_debug_sync() {
 
   subcycle_bridge_sync_regs_view();
 
+  // A deck that stopped by itself (the tape's end, a stop block, a block it
+  // cannot play) lifts PLAY, or the next line would start it again.
+  {
+    TapeRegs tr{};
+    tape_peek(b.machine.tape(), &tr);
+    if (tr.ended != 0) {
+      CPC.tape_play_button = 0;
+      if (tr.error != 0 && tr.pos < b.tape_media.size()) {
+        char what[96];
+        std::snprintf(what, sizeof(what),
+                      "Tape stopped: block %u is of a kind (0x%02X) that "
+                      "cannot be played",
+                      static_cast<unsigned>(tr.block) + 1,
+                      static_cast<unsigned>(b.tape_media[tr.pos]));
+        LOG_ERROR(what);
+        set_osd_message(what, 5000);
+      }
+    }
+  }
+
   // The deck's PLAY button follows the app's tape UI (F4 / menus / IPC).
   b.machine.tape_play_button(CPC.tape_play_button != 0);
 
@@ -1781,11 +1818,16 @@ int subcycle_bridge_debug_sync() {
     // Data signal (audible screech): auto-route the cassette RDATA wire to its
     // own playback stream (tape_line_out — never the AY) while the deck plays.
     // Armed once on Play, disarmed on Stop; we only ever touch what WE armed,
-    // so a manual IPC `tape` arm is left untouched.
+    // so a manual IPC `tape` arm is left untouched. Without a device, or after
+    // a device change, it stays off until PLAY is pressed again.
+    if (!play) b.tape_lineout_tried = false;
     if (play && !tape_line_out_active()) {
-      if (tape_line_out_arm(b.machine, /*data_channel=*/0,
-                            /*source_rdata=*/true))
-        b.tape_lineout_auto = true;
+      if (!b.tape_lineout_tried) {
+        b.tape_lineout_tried = true;
+        if (tape_line_out_arm(b.machine, /*data_channel=*/0,
+                              /*source_rdata=*/true))
+          b.tape_lineout_auto = true;
+      }
     } else if (!play && b.tape_lineout_auto) {
       tape_line_out_disarm(b.machine);
       b.tape_lineout_auto = false;

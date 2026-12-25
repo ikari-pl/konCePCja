@@ -128,7 +128,7 @@ void usage(std::ostream& os, const char* progPath, int errcode) {
         ".dsk, .ipf or .raw (disk), .scp, .hfe or .a2r (flux disk, drive A "
         "only), .cdt or .voc (tape), .cpr or .xpr (cartridge), .sna "
         "(snapshot), or .zip (archive containing one or more of the supported "
-        "ports files).\n";
+        "ports files). A cartridge starts a 6128 Plus for this run.\n";
   os << "\nExample: " << progname << " sorcery.dsk\n";
   os << "\nPress F1 when the emulator is running to show the in-application "
         "option menu.\n";

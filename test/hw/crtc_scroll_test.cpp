@@ -162,7 +162,7 @@ TEST_F(CrtcScroll, KeepsLargeOffsetsUntilASplit) {
 // must never affect the replay hash, even on a reload.
 TEST_F(CrtcScroll, SaveIgnoresTheRestOfThePointerSlot) {
   write_reg(0x6804, 0x50);
-  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0);
+  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0, 0);
   crtc_advance_chars(&crtc, 3 * 64, nullptr, 0);
   std::vector<uint8_t> blob(crtc.state_size(crtc.self));
   crtc.save(crtc.self, blob.data());
@@ -190,7 +190,7 @@ TEST_F(CrtcScroll, SaveIgnoresTheRestOfThePointerSlot) {
 // Restoring one must not import scroll state from padding or the live chip.
 TEST_F(CrtcScroll, LegacyStateAndInactiveAsic) {
   write_reg(0x6804, 0x50);
-  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0);
+  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0, 0);
   crtc_advance_chars(&crtc, 3 * 64, nullptr, 0);
   std::vector<uint8_t> blob(crtc.state_size(crtc.self));
   crtc.save(crtc.self, blob.data());

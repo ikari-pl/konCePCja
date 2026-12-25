@@ -273,6 +273,10 @@ DiscFileStamp disc_file_stamp(const std::string& path) {
   return stamp;
 }
 
+bool file_replace(const std::string& path, const std::vector<uint8_t>& bytes) {
+  return replace_file(path, bytes);
+}
+
 bool disc_same_file(const std::string& a, const std::string& b) {
   if (a.empty() || b.empty()) return false;
   std::error_code ec;

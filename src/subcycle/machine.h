@@ -128,7 +128,8 @@ class Machine {
   // Keeps ~2 frames of backlog; excess is dropped (live source, no rewind).
   void feed_line_levels(const uint8_t* levels, int count, int sample_rate);
 
-  // Tape OUTPUT capture: while enabled, run_frame samples the cassette wires
+  // Tape OUTPUT capture: while enabled and the motor runs, run_frame samples
+  // the cassette wires
   // at the audio rate — bit0 = data level (rdata to re-record a playing CDT,
   // or wdata to record the CPC's own SAVE), bit1 = motor relay. The host
   // renders these to the jack (data square + motor carrier), tape_line_in.h.
@@ -551,6 +552,7 @@ class Machine {
  private:
   // run_frame's per-master-cycle work, split into named steps (each inlines
   // at -O2). They read/write the machine's live state directly.
+  bool tape_motor_on() const;  // the relay, off the PPI's latch too
   void capture_tape_output();  // sample the cassette wires at the audio rate
   void feed_tape_line_in();    // clock one queued live line-in level in
   void service_taps(
@@ -707,13 +709,17 @@ class Machine {
   // the resumed per-cycle loop instead of double-counting it at the seam.
   uint64_t fs_audio_steps_ = 0;
   uint64_t fs_audio_accs_ = 0;
-  uint64_t fs_fdc_done_ = 0;  // FDC master-cycle cursor (rel)
-  uint64_t fs_prt_done_ = 0;  // printer master-cycle cursor (rel)
-  bool fs_cut_ = false;       // the frame-completing VSYNC rise was advanced
-  bool fs_asic_on_ = false;   // entry cache: the ASIC is plugged (Plus)
-  bool fs_bail_ = false;      // leave the frame to the per-cycle loop (a
-                              // mid-frame DMA enable — F7 scope note)
-  bool fs_lpen_on_ = false;   // entry cache: light gun plugged (Fast char loop)
+  uint64_t fs_fdc_done_ = 0;    // FDC master-cycle cursor (rel)
+  uint64_t fs_prt_done_ = 0;    // printer master-cycle cursor (rel)
+  bool fs_cut_ = false;         // the frame-completing VSYNC rise was advanced
+  bool fs_asic_on_ = false;     // entry cache: the ASIC is plugged (Plus)
+  bool fs_bail_ = false;        // leave the frame to the per-cycle loop (a
+                                // mid-frame DMA enable — F7 scope note)
+  bool fs_tape_waits_ = false;  // entry cache: the motor would start the deck
+                                // (PLAY is down) or the line-out capture
+  uint64_t fs_tape_from_ = 0;   // the deck's first cycle with the motor on
+                                // (rel; 0 = it never came on in this batch)
+  bool fs_lpen_on_ = false;  // entry cache: light gun plugged (Fast char loop)
   bool fs_lpen_pending_ = false;  // the deferred LPEN latch (fire at char K →
                                   // latch char K+1). fs_advance_chars runs in
                                   // incremental chunks within a frame, so this
