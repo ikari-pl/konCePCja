@@ -32,9 +32,9 @@ The GitHub Actions workflows. They build and test on Linux, macOS and Windows, p
 - `merge_group` triggers must stay on every workflow that has a required check, or merge-queue entries time out.
 - **The update feed must never list a release before its `konCePCja.dmg.edsig` exists.** That is why `pages.yml` follows the macOS run's completion and not `release: published` (which fires before any asset is attached), and why the `.edsig` upload is the last step of `macos-publish`, after the DMG's. The private key reaches `sign_update` only on stdin; never echo it, pass it as an argument, write it to a file or import it into a keychain.
 - Third-party actions are pinned to a full commit SHA with the version in a comment; `actions/*` stay on their major tag. To update one, look the new SHA up with `gh api repos/<owner>/<repo>/commits/<tag> -q .sha`.
-- The build workflows run with `contents: read`. Only a job that attaches files to a release (`linux-publish`, `macos-publish`, `windows-publish`, `publish`) asks for `contents: write`, and it runs nothing from the build. The `latest` tag moves with a token of its own (`LATEST_TOKEN`).
+- The build workflows run with `contents: read`. Only a job that attaches files to a release (`linux-publish`, `macos-publish`, `windows-publish`, `publish`) asks for `contents: write`, and it runs nothing from the build.
 - `linux.yml`, `macos.yml`, `msvc.yml` and `coverage.yml` cancel a pull request's older run when a newer push arrives, and no other run.
-- `KONCPC_RELEASE_BUILD` is set only for `v*` release builds; the rolling `latest` tag and every PR or push build have no updater (compile-only release-flag checks aside).
+- `KONCPC_RELEASE_BUILD` is set only for `v*` release builds; every PR or push build has no updater (compile-only release-flag checks aside).
 - Documented (not enforced by the workflow files) merge gates: add "DCO" and "Validate PR title" to the required checks in the repository ruleset if they should block.
 
 ### Testing Requirements

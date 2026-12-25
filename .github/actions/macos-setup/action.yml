@@ -26,7 +26,6 @@ runs:
         done
         echo "submodule fetch failed after 3 attempts" >&2
         exit 1
-    - uses: actions/setup-node@v4
     - shell: bash
       run: brew update
     - shell: bash
@@ -75,13 +74,14 @@ runs:
 
     # After the SDL build on purpose: CMake would read CXX="ccache c++" as a
     # compiler named ccache. The makefile honours CXX from the environment.
-    # c++, not g++: c++ is what macOS make used before, and a CXX containing
-    # "g++" makes the makefile link -lstdc++fs, which Apple's linker lacks.
     - name: Set up ccache
       uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
       with:
         key: ${{ inputs.ccache-key }}
         max-size: ${{ inputs.ccache-max-size }}
+        # Every save is a new cache of a few hundred MB, and GitHub drops the
+        # oldest past 10 GB. Pull requests read the one master saved.
+        save: ${{ github.ref == 'refs/heads/master' }}
     - name: Compile through ccache
       shell: bash
       run: echo "CXX=ccache c++" >> "$GITHUB_ENV"

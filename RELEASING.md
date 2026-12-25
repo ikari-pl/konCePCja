@@ -39,7 +39,7 @@ GitHub Releases page.
 ## What a vX.Y.Z release produces
 
 Each platform workflow attaches its own files when the release is published.
-For a `vX.Y.Z` tag (not the rolling `latest`) they are release builds:
+For a `vX.Y.Z` tag they are release builds:
 `KONCPC_RELEASE_BUILD=1` (`-DKONCPC_RELEASE_BUILD=ON` on Windows) compiles the
 updater in. Any other build, local or from the source tarball, has none.
 

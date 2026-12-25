@@ -442,3 +442,4 @@ jobs:
           python test/integrated/kcpc/test_exit_criterion.py
           python test/integrated/kcpc/test_kcpc.py --ui-free
           python test/integrated/kcpc/test_fb_ring.py --ui-free
+          python test/integrated/recording/test_recording.py --ui-free
