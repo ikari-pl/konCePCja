@@ -13,6 +13,9 @@ on:
   # never report there, every queue entry times out, and nothing can merge.
   merge_group:
 
+permissions:
+  contents: read
+
 # A newer push to a pull request replaces its older run. Every other run
 # (master, merge queue, release) has a group of its own and always finishes.
 concurrency:

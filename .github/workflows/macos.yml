@@ -11,6 +11,10 @@ on:
   release:
     types: [published]
 
+# Read-only unless a job says otherwise (macos-publish does).
+permissions:
+  contents: read
+
 # A newer push to a pull request replaces its older run. Every other run
 # (master, merge queue, release) has a group of its own and always finishes.
 concurrency:
@@ -65,12 +69,19 @@ jobs:
         run: |
           scripts/fetch-sparkle.sh
           make -j 3 ARCH=macos KONCPC_RELEASE_BUILD=1 OBJDIR=obj/macos-release obj/macos-release/src/updater_sparkle.o
-      - run: make -j 3 ARCH=macos unit_test
+      # The unit and e2e suites do not run again on a release: the push of
+      # the same commit to master runs them, and the downloads of a release that
+      # is already public wait for this job. The packages are still tested.
+      - run: make -j 3 ARCH=macos test_runner
+        if: github.event_name != 'release'
+      - run: scripts/unit-test-shards.sh
+        if: github.event_name != 'release'
       # The per-test cap (run_tests.sh) must cover the kcpc group's five
       # cold-boot scripts, which need ~350s on these shared runners; at the
       # 300s default it killed a fully-passing group. A hung emulator still
       # fails, just after 600s.
       - run: alias sed=gsed && make -j 3 e2e_test
+        if: github.event_name != 'release'
         env:
           DYLD_FALLBACK_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
           E2E_TEST_TIMEOUT: '600'
@@ -86,7 +97,7 @@ jobs:
       # it in, Sparkle is embedded, and Info.plist gets the feed URL and the
       # EdDSA public key (the repo variable SPARKLE_PUBLIC_KEY, the key the
       # signature step below checks against). Its own OBJDIR: the objects
-      # above were compiled without the flag, and make does not track flags.
+      # above were compiled without the flag, and an object tree of its own keeps both.
       # The rolling `latest` build stays a dev build with no updater.
       # A binary with the updater cannot start without Sparkle.framework, so
       # distrib makes no zip here: the one built above (no updater) ships.
@@ -121,7 +132,9 @@ jobs:
       # release: the same commit already passed it on its pull request.
       - name: Hardened unit suite
         if: github.event_name != 'release'
-        run: make -j 3 ARCH=macos HARDEN=1 unit_test
+        run: |
+          make -j 3 ARCH=macos HARDEN=1 test_runner
+          scripts/unit-test-shards.sh
 
       # ---- Release-only steps below ----
 
@@ -228,36 +241,60 @@ jobs:
           printf '%s sparkle:minimumSystemVersion="%s"\n' "$out" "$minos" > "$dmg.edsig"
           cat "$dmg.edsig"
 
-      - name: Publish latest
+      # Unchanged from here on: the signature above is of these exact bytes.
+      - name: Hand the signed files to macos-publish
+        if: github.event_name == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: |
+            release/koncepcja-macos-bundle/konCePCja.dmg
+            release/koncepcja-macos-bundle/konCePCja.dmg.edsig
+            release/koncepcja-macos.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  # Attaches what macos-build signed and notarized. The token that can write
+  # to the release is in this job alone, which runs nothing from the build
+  # and sees no signing key.
+  macos-publish:
+    name: Publish the macOS files
+    needs: macos-build
+    if: >-
+      ${{ !cancelled() && github.event_name == 'release' && needs.macos-build.result == 'success'
+      && (github.event.release.tag_name == 'latest' || startsWith(github.event.release.tag_name, 'v')) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: release
+      # Before anything is attached: a release with a DMG and no signature
+      # would never reach the update feed.
+      - name: Check that the signature is there and is of this DMG
+        if: startsWith(github.event.release.tag_name, 'v')
+        run: |
+          dmg=release/koncepcja-macos-bundle/konCePCja.dmg
+          grep -F " length=\"$(stat -c %s "$dmg")\" " "$dmg.edsig"
+      - name: Publish the disk image and the zip
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
-        if: github.event_name == 'release' && github.event.release.tag_name == 'latest'
         with:
           files: |
             release/koncepcja-macos-bundle/konCePCja.dmg
             release/koncepcja-macos.zip
           fail_on_unmatched_files: true
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
-        if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
-        with:
-          files: |
-            release/koncepcja-macos-bundle/konCePCja.dmg
-            release/koncepcja-macos.zip
-          fail_on_unmatched_files: true
-          token: ${{ secrets.GITHUB_TOKEN }}
-
       # Last: the feed lists a release once this asset is there, and by then
       # the DMG it signs is uploaded.
       # pages.yml rebuilds the feed when this run completes.
       - name: Publish the DMG's update signature
+        if: startsWith(github.event.release.tag_name, 'v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
-        if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
         with:
           files: release/koncepcja-macos-bundle/konCePCja.dmg.edsig
           fail_on_unmatched_files: true
-          token: ${{ secrets.GITHUB_TOKEN }}
 
   macos-ui-free:
     name: MacOS build (UI-free)

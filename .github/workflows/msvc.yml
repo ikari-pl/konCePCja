@@ -104,9 +104,9 @@ jobs:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
 
       # The tools vcpkg downloads (ninja for its compiler detection, port
-      # sources) and the packages it builds (freetype, libpng, zlib): without
-      # them every job fetches from GitHub releases and rebuilds from source
-      # (beads-gusy). The files binary cache is keyed by the vcpkg commit and
+      # sources) and the packages it builds (freetype, libpng,
+      # libjpeg-turbo, zlib): without them every job fetches from GitHub
+      # releases and rebuilds from source (beads-gusy). The files binary cache is keyed by the vcpkg commit and
       # vcpkg.json; a newer compiler just misses and rebuilds.
       - name: Cache vcpkg downloads and built packages
         if: needs.changes.outputs.code != 'false'
@@ -123,6 +123,7 @@ jobs:
         run: mkdir -p vcpkg_bincache
 
       # ── Configure ──────────────────────────────────────
+      # WITH_JPEG: AVI recording needs libjpeg.
       - name: CMake configure
         if: needs.changes.outputs.code != 'false'
         env:
@@ -130,6 +131,7 @@ jobs:
         run: >
           cmake -B build
           -G "Visual Studio 17 2022" -A ${{ matrix.arch }}
+          -DWITH_JPEG=ON
           -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
           -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}
 
@@ -150,29 +152,21 @@ jobs:
         env:
           VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite
         run: |
-          cmake -B build-release-flag -G "Visual Studio 17 2022" -A ${{ matrix.arch }} -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DKONCPC_RELEASE_BUILD=ON
+          cmake -B build-release-flag -G "Visual Studio 17 2022" -A ${{ matrix.arch }} -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DWITH_JPEG=ON -DKONCPC_RELEASE_BUILD=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-release-flag --config Release --target koncepcja -j 4
 
       # ── Test (skip ARM64 — can't run on x64 host) ─────
+      # Not on a release: the push of the same commit to master runs them, and
+      # the zips of a release that is already public wait for this job.
       - name: Run tests
-        if: needs.changes.outputs.code != 'false' && (matrix.arch != 'ARM64')
+        if: needs.changes.outputs.code != 'false' && matrix.arch != 'ARM64' && github.event_name != 'release'
+        shell: bash
         env:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
-          PATH: ${{ github.workspace }}/build/vcpkg_installed/${{ matrix.triplet }}/bin;${{ env.PATH }}
-        working-directory: ${{ github.workspace }}
-        run: |
-          $testRunner = "build/${{ matrix.config }}/test_runner.exe"
-          if (!(Test-Path $testRunner)) {
-            $testRunner = "build/test/${{ matrix.config }}/test_runner.exe"
-          }
-          if (!(Test-Path $testRunner)) {
-            # Fall back to searching
-            $testRunner = (Get-ChildItem -Path build -Recurse -Filter test_runner.exe | Select-Object -First 1).FullName
-          }
-          Write-Host "Running: $testRunner"
-          & $testRunner --gtest_shuffle
+          TEST_RUNNER: build/${{ matrix.config }}/test_runner.exe
+        run: scripts/unit-test-shards.sh
 
       # ── Package (Release builds across all architectures) ─────────────
       # Skip Debug (~3x larger, slower, not for end users).  Win32 stays
@@ -197,9 +191,9 @@ jobs:
           Write-Host "Packaging $($exe.FullName)"
           Copy-Item $exe.FullName $stage
 
-          # No DLLs: the -static vcpkg triplet links freetype, libpng and
-          # zlib into the exe, and CMakeLists.txt links the Microsoft C++
-          # runtime statically to match, so the zip's top level is the
+          # No DLLs: the -static vcpkg triplet links freetype, libpng,
+          # libjpeg-turbo and zlib into the exe, and CMakeLists.txt links the
+          # Microsoft C++ runtime statically to match, so the zip's top level is the
           # program, its config and its documents. The smoke test below
           # starts the exe on a runner that never built anything, where a
           # DLL it still wanted would be missing.
@@ -401,9 +395,9 @@ jobs:
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
       # The tools vcpkg downloads (ninja for its compiler detection, port
-      # sources) and the packages it builds (freetype, libpng, zlib): without
-      # them every job fetches from GitHub releases and rebuilds from source
-      # (beads-gusy). The files binary cache is keyed by the vcpkg commit and
+      # sources) and the packages it builds (freetype, libpng,
+      # libjpeg-turbo, zlib): without them every job fetches from GitHub
+      # releases and rebuilds from source (beads-gusy). The files binary cache is keyed by the vcpkg commit and
       # vcpkg.json; a newer compiler just misses and rebuilds.
       - name: Cache vcpkg downloads and built packages
         if: needs.changes.outputs.code != 'false'

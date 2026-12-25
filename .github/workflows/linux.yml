@@ -11,6 +11,10 @@ on:
   release:
     types: [published]
 
+# Read-only unless a job says otherwise (linux-publish does).
+permissions:
+  contents: read
+
 # A newer push to a pull request replaces its older run. Every other run
 # (master, merge queue, release) has a group of its own and always finishes.
 concurrency:
@@ -47,7 +51,8 @@ jobs:
           ccache-key: linux
 
       - run: make -j 3
-      - run: make -j 3 unit_test
+      - run: make -j 3 test_runner
+      - run: scripts/unit-test-shards.sh
         env:
           # The hidden-SDL-window tests (window geometry, fullscreen, IPC
           # window mirror) skip without a video driver; the dummy one runs
@@ -58,6 +63,19 @@ jobs:
         env:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
+      # e2e_test has no GPU, so every GPU render style falls back there. Here
+      # Mesa's software Vulkan driver runs them for real, on a virtual screen.
+      - name: Every render style on a software GPU
+        timeout-minutes: 15
+        run: |
+          sudo apt-get -o Acquire::Retries=5 install -y xvfb mesa-vulkan-drivers
+          cd test/integrated/scr_style
+          xvfb-run -a -s '-screen 0 1280x1024x24' bash test.sh
+        env:
+          SDL_AUDIODRIVER: dummy
+          KONCPC_REQUIRE_GPU: '1'
+          SCR_STYLE_TIMEOUT: '120'
+          KONCPC_NO_DIALOGS: '1'
       # The sub-cycle board links on its own (no SDL, ImGui or host globals)
       # and boots: sim_headless + bench + the rig tools, see `board_only` in
       # the makefile. The -H loop's smoke runs inside e2e_test
@@ -126,14 +144,34 @@ jobs:
         if: github.event_name == 'release'
         run: make -j 3 distrib VERSION=${{ github.event.release.tag_name }}
 
-      - name: Upload assets to release
+      - name: Hand the source package to linux-publish
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
+        uses: actions/upload-artifact@v4
         with:
-          files: |
-            release/koncepcja-linux/koncepcja-${{ github.event.release.tag_name }}.tar.bz2
+          name: source-package
+          path: release/koncepcja-linux/koncepcja-${{ github.event.release.tag_name }}.tar.bz2
+          if-no-files-found: error
+          retention-days: 7
+
+  # The token that can write to the release is in this job alone, which runs
+  # nothing from the build.
+  linux-publish:
+    name: Publish the source package
+    needs: linux-build
+    if: ${{ !cancelled() && github.event_name == 'release' && needs.linux-build.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-package
+          path: release
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
+        with:
+          files: release/koncepcja-${{ github.event.release.tag_name }}.tar.bz2
           fail_on_unmatched_files: true
-          token: ${{ secrets.GITHUB_TOKEN }}
 
   linux-ui-free:
     name: Linux build (UI-free)
@@ -216,13 +254,41 @@ jobs:
       # HARDEN=1: libstdc++ checks its own preconditions (index past the end,
       # front() of an empty container) and aborts. It was on here before only
       # because ubuntu-26.04's libstdc++ happened to enable it, which is how
-      # beads-z6jj surfaced; now it is ours (beads-p2qa). `debug` runs
-      # unit_test, so the whole suite runs under it.
-      - run: make -j 3 debug HARDEN=1 CFLAGS="-Wno-literal-suffix -Wno-old-style-cast"
+      # beads-z6jj surfaced; now it is ours (beads-p2qa).
+      - run: make -j 3 DEBUG=1 HARDEN=1 CFLAGS="-Wno-literal-suffix -Wno-old-style-cast" koncepcja test_runner
+      - run: scripts/unit-test-shards.sh
 
-  # Moves only when all three Linux jobs passed.
+  # The unit suite with the compiler's own checkers: a read of freed memory,
+  # an index past a raw array or a signed overflow ends the test instead of
+  # passing by luck.
+  linux-sanitize:
+    name: Linux build (sanitizers)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name != 'release' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
+      LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: ./.github/actions/linux-setup
+        with:
+          ccache-key: linux-sanitize
+      - run: make -j 3 SANITIZE=address,undefined test_runner
+      - run: scripts/unit-test-shards.sh
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+          # Memory still held at exit is not looked for.
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+
+  # Moves only when all four Linux jobs passed.
   latest-tag:
-    needs: [linux-build, linux-ui-free, linux-harden]
+    needs: [linux-build, linux-ui-free, linux-harden, linux-sanitize]
     if: github.event_name == 'push' && github.ref_name == 'master'
     name: Update the latest tag
     runs-on: ubuntu-26.04
