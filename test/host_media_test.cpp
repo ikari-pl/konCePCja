@@ -356,7 +356,7 @@ struct DiscJob {
   const char* name;
   const char* ext;
   Bytes medium, command;
-  size_t changes_at;  // where in the disc the command shows, 0: anywhere
+  size_t changes_at;   // where in the disc the command shows, 0: anywhere
   bool grows = false;  // past the image's buffer, which has to move
 };
 

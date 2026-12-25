@@ -167,14 +167,13 @@ bool plotter_view_export_svg(const std::string& path, PlotExportError& err) {
   // Room for a full page: the copy is made while the machine waits.
   std::vector<PlotSeg> segs(PLOTTER_HP7470A_MAX_SEGS);
   size_t n = 0;
-  bool const read =
-      read_board(segs.size() * sizeof(PlotSeg), [&segs, &n] {
-        PlotterRegs regs{};
-        const PlotSeg* from = nullptr;
-        const Device* dev = live_device(regs);
-        n = dev ? plotter_hp7470a_segments(dev, &from) : 0;
-        if (n != 0) std::memcpy(segs.data(), from, n * sizeof(PlotSeg));
-      });
+  bool const read = read_board(segs.size() * sizeof(PlotSeg), [&segs, &n] {
+    PlotterRegs regs{};
+    const PlotSeg* from = nullptr;
+    const Device* dev = live_device(regs);
+    n = dev ? plotter_hp7470a_segments(dev, &from) : 0;
+    if (n != 0) std::memcpy(segs.data(), from, n * sizeof(PlotSeg));
+  });
   if (!read) {
     err.kind = PlotExportError::Kind::MachineBusy;
     err.reason = "the machine did not stop";

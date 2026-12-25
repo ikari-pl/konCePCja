@@ -125,7 +125,7 @@ std::string media_next_step(MediaKind kind, bool disc_rom) {
 
 std::optional<MediaKind> media_kind_of(const std::string& path) {
   std::string const ext = media_extension(path);  // looks into a ZIP
-  if (ext == ".zip") return {};                    // nothing usable in it
+  if (ext == ".zip") return {};                   // nothing usable in it
   if (extension_in_dotted_list(drive_extensions(DRIVE::DSK_A), ext))
     return MediaKind::DiskA;
   if (extension_in_dotted_list(drive_extensions(DRIVE::TAPE), ext))

@@ -436,13 +436,14 @@ TEST(Tape, ADeckThatStopsByItselfSaysSo) {
 TEST(Tape, ControlBlocksDoNotStopTheTape) {
   std::vector<uint8_t> cdt = tzx_header();
   const std::vector<std::vector<uint8_t>> blocks = {
-      {0x28, 3, 0, 0xAA, 0xBB, 0xCC},                    // select
-      {0x2A, 0, 0, 0, 0},                                // stop in 48K mode
-      {0x34, 0, 0, 0, 0, 0, 0, 0, 0},                    // emulation info
-      {0x35, 'K', 'e', 'y', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
-       ' ', ' ', ' ', 2, 0, 0, 0, 0xAA, 0xBB},           // custom info
-      {0x40, 0, 2, 0, 0, 0xAA, 0xBB},                    // snapshot
-      {0x5A, 'X', 'T', 'a', 'p', 'e', '!', 0x1A, 1, 20}  // glue
+      {0x28, 3, 0, 0xAA, 0xBB, 0xCC},  // select
+      {0x2A, 0, 0, 0, 0},              // stop in 48K mode
+      {0x34, 0, 0, 0, 0, 0, 0, 0, 0},  // emulation info
+      {0x35, 'K', 'e', 'y', ' ', ' ', ' ', ' ', ' ', ' ',  ' ', ' ',
+       ' ',  ' ', ' ', ' ', ' ', 2,   0,   0,   0,   0xAA, 0xBB},  // custom
+                                                                   // info
+      {0x40, 0, 2, 0, 0, 0xAA, 0xBB},                              // snapshot
+      {0x5A, 'X', 'T', 'a', 'p', 'e', '!', 0x1A, 1, 20}            // glue
   };
   for (const auto& b : blocks) cdt.insert(cdt.end(), b.begin(), b.end());
   tone(cdt, 1000, 3);
