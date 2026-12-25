@@ -1215,6 +1215,23 @@ TEST(Fdc, FormatStaysInsideAShortImage) {
   }
 }
 
+// A header can count more tracks than the drive has and the file holds: a
+// standard image like that is not turned into an extended one.
+TEST(Fdc, FormatRefusesToGrowAnImageWithUncheckedTracks) {
+  std::vector<uint8_t> dsk = build_dsk(102);
+  dsk[0x30] = 255;
+  const std::vector<uint8_t> before = dsk;
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  fdc_media_set_grow(&rig.dev, 0, grow_vector, &dsk);
+  motor_on_ready(rig);
+  EXPECT_EQ(format_track(rig, 0, 2, 10, 0x77)[1], 0x02) << "Not Writable";
+  EXPECT_TRUE(dsk == before);
+  EXPECT_EQ(format_track(rig, 0, 2, 9, 0x77)[1], 0x00) << "this one fits";
+  EXPECT_EQ(dsk.size(), before.size());
+}
+
 TEST(Fdc, InvalidCommandReturnsSt0_80) {
   FdcRig rig;
   make_fdc(rig);

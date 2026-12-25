@@ -799,7 +799,10 @@ bool make_room(fdc_media* m, uint8_t t, uint32_t index, uint32_t need) {
   constexpr uint32_t kMaxBlock = 0xFF00;  // the size table counts in 256 bytes
   if (m->grow == nullptr || need > kMaxBlock) return false;
   if (m->backing == FDC_BACKING_FLUX && t >= kFluxCyls) return false;
-  if (!is_extended(m->image) && (block_size(m->image, 0) & 0xFF) != 0)
+  // To grow, a standard image becomes an extended one. That takes blocks of
+  // whole 256 bytes, and only tracks parse_dsk() has checked.
+  if (!is_extended(m->image) &&
+      ((block_size(m->image, 0) & 0xFF) != 0 || m->image[0x30] > m->tracks))
     return false;
   const size_t at = block_offset(m->image, index);
   const uint32_t old = block_size(m->image, index);
