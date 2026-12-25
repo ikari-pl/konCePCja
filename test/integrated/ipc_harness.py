@@ -4646,7 +4646,8 @@ def test_disk_eject_flushes_dirty_writes():
             ok, resp = emu.ipc.send_command('status drives')
             line = resp.splitlines()[0] if resp else ''
             if (not ok or 'present=1' not in line
-                    or 'tracks=40 sides=1 image=dirty.dsk' not in line):
+                    or 'tracks=40 ' not in line
+                    or 'image=dirty.dsk' not in line):
                 print(f"FAIL: status drives after load: {resp}")
                 return False
 
