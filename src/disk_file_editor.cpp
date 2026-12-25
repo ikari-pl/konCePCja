@@ -88,8 +88,8 @@ bool read_block(t_drive* drive, unsigned int block, uint8_t* out) {
 namespace {
 bool write_block(t_drive* drive, unsigned int block, const uint8_t* in) {
   // Both halves first: a block is written whole or not at all.
-  t_sector* sectors[2] = {block_sector(drive, block, 0),
-                          block_sector(drive, block, 1)};
+  t_sector* const sectors[2] = {block_sector(drive, block, 0),
+                                block_sector(drive, block, 1)};
   if (!sectors[0] || !sectors[1]) return false;
   for (unsigned int half = 0; half < 2; half++)
     sectors[half]->write(in + (half * CPM_SECTOR_SIZE), CPM_SECTOR_SIZE);
