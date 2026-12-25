@@ -1921,10 +1921,12 @@ void init_command_registry() {
   register_command(
       "disk", "HARDWARE",
       "disk formats | format <A|B> <format> | new <path> [format] "
-      "[sector|flux] | status|eject <A|B> | save <A|B> <path> [dsk|scp|hfe] | "
+      "[sector|flux] [--force] | status|eject <A|B> | save <A|B> <path> "
+      "[dsk|scp|hfe] | "
       "ls|info <A|B> | cat|rm <A|B> <file> | get <A|B> <file> <path> | put "
       "<A|B> <path> [file] [auto|basic|binary|ascii] | sector ...",
       "Manage emulated floppy disks",
+      "`new` keeps a file that is already there unless --force is given.\n"
       "High-level disk management. Mutations (format/put/rm/sector write) "
       "push to the live FDC; a failed push rolls the host view back so "
       "`disk ls` cannot show the rejected edit. Save writes the live FDC "
@@ -5396,17 +5398,27 @@ std::string handle_command(const std::string& line) {
         return "OK\n";
       }
       if (parts[1] == "new") {
-        if (parts.size() < 3)
-          return "ERR 400 usage: disk new <path> [format] [sector|flux]\n";
-        const std::string& path = parts[2];
-        std::string const fmt = (parts.size() >= 4) ? parts[3] : "data";
+        if (parts.size() < 3) return kDiskNewUsage;
+        std::vector<std::string> args(parts.begin() + 2, parts.end());
+        auto const forced = std::remove(args.begin(), args.end(), "--force");
+        bool const force = forced != args.end();
+        args.erase(forced, args.end());
+        if (args.empty()) return kDiskNewUsage;
+        if (args.size() > 3) return kSurplusWords;
+        const std::string& path = args[0];
+        if (!is_safe_path(path)) return "ERR 403 path-traversal-blocked\n";
+        std::string const fmt = (args.size() >= 2) ? args[1] : "data";
         DiskBacking backing = DiskBacking::Sector;
-        if (parts.size() >= 5) {
-          if (parts[4] == "flux")
+        if (args.size() >= 3) {
+          if (args[2] == "flux")
             backing = DiskBacking::Flux;
-          else if (parts[4] != "sector")
+          else if (args[2] != "sector")
             return "ERR 400 backing must be sector or flux\n";
         }
+        // A blank disc over somebody's image cannot be undone.
+        std::error_code ec;
+        if (!force && std::filesystem::exists(path, ec))
+          return "ERR 409 file-exists (add --force to replace it)\n";
         std::string const err = disk_create_new(path, fmt, backing);
         if (!err.empty()) return "ERR " + err + "\n";
         return "OK\n";
@@ -5441,6 +5453,11 @@ std::string handle_command(const std::string& line) {
         t_drive* drv = unit == 0 ? &driveA : &driveB;
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
+        // Also when body() throws: the machine must not stay paused then.
+        struct PutBack {
+          CpcPauseLease& lease;
+          ~PutBack() { lease.restore_run_state(); }
+        } const put_back{lease};
         if (subcycle_bridge_active()) {
           subcycle_bridge_pull_drive_view(static_cast<uint8_t>(unit));
         }
@@ -5456,7 +5473,6 @@ std::string handle_command(const std::string& line) {
             result = "ERR failed to update live FDC medium\n";
           }
         }
-        lease.restore_run_state();
         return result;
       };
 
@@ -5650,23 +5666,14 @@ std::string handle_command(const std::string& line) {
           if (parts.size() < 7)
             return "ERR 400 usage: disk sector read <drive> <track> <side> "
                    "<sector_id>\n";
+          // Read before the machine is held.
+          auto const trk = static_cast<unsigned int>(parse_number(parts[4]));
+          auto const side = static_cast<unsigned int>(parse_number(parts[5]));
+          std::optional<uint8_t> const id = parse_sector_id(parts[6]);
+          if (!id) return "ERR 400 bad-sector-id (hex, e.g. C1)\n";
+          uint8_t const sector_id = *id;
           return with_synced_drive(
               parts[3], false, [&](t_drive* drv) -> std::string {
-                // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-                // variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                unsigned int trk =
-                    static_cast<unsigned int>(parse_number(parts[4]));
-                // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-                // variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                unsigned int side =
-                    static_cast<unsigned int>(parse_number(parts[5]));
-                // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-                // variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                uint8_t sector_id =
-                    static_cast<uint8_t>(std::stoul(parts[6], nullptr, 16));
                 // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
                 // variable is mutated
                 // (out-param/compound-assign/loop/reference)
@@ -5689,32 +5696,17 @@ std::string handle_command(const std::string& line) {
           if (parts.size() < 8)
             return "ERR 400 usage: disk sector write <drive> <track> <side> "
                    "<sector_id> <hex_data>\n";
+          // Read before the machine is held.
+          auto const trk = static_cast<unsigned int>(parse_number(parts[4]));
+          auto const side = static_cast<unsigned int>(parse_number(parts[5]));
+          std::optional<uint8_t> const id = parse_sector_id(parts[6]);
+          if (!id) return "ERR 400 bad-sector-id (hex, e.g. C1)\n";
+          uint8_t const sector_id = *id;
+          auto const hex = ipc_args::parse_hex_bytes(parts, 7);
+          if (!hex) return kBadHex;
+          std::vector<uint8_t> const data(hex->begin(), hex->end());
           return with_synced_drive(
               parts[3], true, [&](t_drive* drv) -> std::string {
-                // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-                // variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                unsigned int trk =
-                    static_cast<unsigned int>(parse_number(parts[4]));
-                // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-                // variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                unsigned int side =
-                    static_cast<unsigned int>(parse_number(parts[5]));
-                uint8_t const sector_id =
-                    static_cast<uint8_t>(std::stoul(parts[6], nullptr, 16));
-                // Parse hex data: remaining parts are space-separated hex bytes
-                std::vector<uint8_t> data;
-                for (size_t i = 7; i < parts.size(); i++) {
-                  // Each part may be a single hex byte like "FF" or multiple
-                  // bytes Handle both "FF" and "FFAA" formats
-                  const std::string& hex_str = parts[i];
-                  for (size_t j = 0; j + 1 < hex_str.size(); j += 2) {
-                    std::string const byte_str = hex_str.substr(j, 2);
-                    data.push_back(static_cast<uint8_t>(
-                        std::stoul(byte_str, nullptr, 16)));
-                  }
-                }
                 // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
                 // variable is mutated
                 // (out-param/compound-assign/loop/reference)
@@ -5728,18 +5720,11 @@ std::string handle_command(const std::string& line) {
           // disk sector info <drive> <track> <side>
           if (parts.size() < 6)
             return "ERR 400 usage: disk sector info <drive> <track> <side>\n";
+          // Read before the machine is held.
+          auto const trk = static_cast<unsigned int>(parse_number(parts[4]));
+          auto const side = static_cast<unsigned int>(parse_number(parts[5]));
           return with_synced_drive(
               parts[3], false, [&](t_drive* drv) -> std::string {
-                // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-                // variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                unsigned int trk =
-                    static_cast<unsigned int>(parse_number(parts[4]));
-                // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
-                // variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                unsigned int side =
-                    static_cast<unsigned int>(parse_number(parts[5]));
                 // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
                 // variable is mutated
                 // (out-param/compound-assign/loop/reference)
