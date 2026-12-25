@@ -131,18 +131,49 @@ All command codes have the high byte &43.
 | 0x4321 | C_SETNETWORK   | [setup_string\0]                         | (none)                                |
 | 0x4323 | C_NETSTAT      | (none)                                   | [status_string] [status_byte]         |
 | 0x4324 | C_TIME         | (none)                                   | ["hh:mm:ss yyyy-mm-dd"]              |
-| 0x4328 | C_HTTPGETMEM   | [size_hi] [size_lo] [url\0]              | [dl_size_hi] [dl_size_lo]             |
+| 0x4328 | C_HTTPGETMEM   | [size_lo] [size_hi] [url[, offset=n]\0]  | [dl_size_lo] [dl_size_hi]             |
+| 0x4329 | C_COPYBUF      | [offset_lo] [offset_hi] [size_lo] [size_hi] | [data...] (of the last C_HTTPGETMEM, from offset 3) |
+
+C_HTTPGETMEM loads at most 16K and C_COPYBUF answers with at most 2K of it.
+The ROM reads the answer of a command right after sending it, so while a
+download runs the board holds the CPU (see m4-device.md); the display, the
+sound and the rest of the emulator go on. A download that fails leaves a file
+of that name as it was.
 
 ### Socket Operations (v1.0.9+)
 
 | Code   | Name           | Data                                     | Response                              |
 |--------|----------------|------------------------------------------|---------------------------------------|
 | 0x4331 | C_NETSOCKET    | [domain] [type] [protocol]               | [socket_num or 0xFF]                  |
-| 0x4332 | C_NETCONNECT   | [socket] [ip0-3] [port_hi] [port_lo]    | [0=OK, 0xFF=error]                   |
+| 0x4332 | C_NETCONNECT   | [socket] [ip3-0] [port_lo] [port_hi]     | [0=started, 0xFF=error]               |
 | 0x4333 | C_NETCLOSE     | [socket]                                 | (none)                                |
 | 0x4334 | C_NETSEND      | [socket] [size_lo] [size_hi] [data...]   | [0=OK, 0xFF=error]                   |
 | 0x4335 | C_NETRECV      | [socket] [size_lo] [size_hi]             | [0] [actual_lo] [actual_hi] [data...] |
 | 0x4336 | C_NETHOSTIP    | [hostname\0]                             | [1=lookup in progress]                |
+| 0x4338 | C_NETBIND      | [socket] [ip3-0] [port_lo] [port_hi]     | [0=OK, 0xFF=error]                   |
+| 0x4339 | C_NETLISTEN    | [socket]                                 | [0=OK, 0xFF=error]                   |
+| 0x433A | C_NETACCEPT    | [socket]                                 | [0=started, 0xFF=error]               |
+
+Addresses and ports go low byte first: 192.168.1.5 port 80 is
+`05 01 A8 C0 50 00`. Sockets are numbered 1 to 4.
+
+Connect, accept and lookup only start; programs then poll the **socket
+records**, 16 bytes each at &FE00 in the M4 ROM (the link table's `sock_info`),
+record 0 for the name lookup and 1 to 4 for the sockets:
+
+| Offset | Meaning |
+|--------|---------|
+| +0     | 0 idle or connected, 1 connecting, 2 sending, 3 closed by the other side, 4 waiting for a client, 5 looking a name up, 240-255 error |
+| +1     | last command (1 send, 2 lookup, 3 connect, 4 accept, 5 receive, 6 error) |
+| +2     | bytes that can be received, low byte first |
+| +4     | address of the other side (or the name's), low byte first |
+| +8     | its port, low byte first |
+
+The emulator refuses connections and downloads from the computer it runs on
+(127.x.x.x, `localhost`, 0.0.0.0) unless `m4_allow_loopback=1` in the
+`[peripheral]` section: other programs there trust local connections, and a
+CPC program is not one of them. Port mappings (`m4 port set`) are for
+connections *to* the CPC and work either way.
 
 ### Raw SD Card Access (v1.0.9+)
 
@@ -155,7 +186,8 @@ All command codes have the high byte &43.
 
 | Code   | Name           | Data                                     | Response                              |
 |--------|----------------|------------------------------------------|---------------------------------------|
-| 0x43FD | C_ROMWRITE     | [slot] [data...]                         | (none)                                |
+| 0x43FC | C_ROMCP        | [dest_lo] [dest_hi] [src_bank] [src_lo] [src_hi] [dest_bank] [size_lo] [size_hi] | (none) |
+| 0x43FD | C_ROMWRITE     | [dest_lo] [dest_hi] [size_lo] [size_hi] [bank] [data...] | (none)                |
 | 0x432B | C_ROMSUPDATE   | (none)                                   | (none — applies romconfig changes)    |
 
 ### System
@@ -165,6 +197,25 @@ All command codes have the high byte &43.
 | 0x4326 | C_VERSION      | (none)                                   | [M4 version string] [ESP version]     |
 | 0x4322 | C_M4OFF        | (none)                                   | (disables M4 ROM and resets)          |
 | 0x43FE | C_CONFIG       | [offset] [config_data...]                | [status]                              |
+
+Addresses are those of the CPU (&C000-&FFFF). Bank 255 is the hack menu's ROM;
+the ROM's own `rom_write` sends the size's low byte where the bank goes, so
+anything else is the M4 ROM. `|SNA` uses both to move the snapshot's header and
+its loader into the ROM.
+
+C_M4OFF takes the ROM out and resets the CPC. In the emulator it stays out,
+F5 included, until the machine is rebuilt (`config apply`, a changed machine
+setting, a restart). The setting that enables the board is not touched.
+
+## Names
+
+The card ignores case, whatever the host's file system does: a name that
+matches an existing file in another case means that file. A name ends at the
+first control character, as FatFs has it (`|SNA` sends bytes past BASIC's
+string).
+
+C_DIRSETARGS and C_ERASEFILE take `*` and `?` in the last part of a path
+(`games/*.dsk`). `*` alone is every name, `*.*` every name with a dot.
 
 ## C_OPEN: File access modes
 
@@ -183,6 +234,10 @@ values:
 Common combinations:
 - **LOAD/RUN**: mode = 0x01 (FA_READ)
 - **SAVE**: mode = 0x0A (FA_WRITE | FA_CREATE_ALWAYS)
+
+0x80 on top ("real mode") asks for a descriptor of its own: up to ten files
+open at a time, numbered from 3 here, the name taken as it is (no `.BAS` or
+`.BIN` added).
 
 ### Order of the two names
 
@@ -278,7 +333,7 @@ This means:
 - The fd in C_OPEN response[3] is stored but never used for CAS ops
 - If you open for reading, the file must be at handle 1
 - If you open for writing, the file must be at handle 2
-- General file access (non-CAS) may use any handle 0-3
+- Files opened in real mode (0x80) get descriptors from 3 up
 
 **Bug trap**: Returning fd=0 from C_OPEN for a read operation means
 subsequent C_READ commands arrive with fd=1 but the file is at slot 0.

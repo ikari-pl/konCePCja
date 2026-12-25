@@ -574,6 +574,7 @@ m4board=1                  # Enable the board (off by default). While on, its RO
 m4_http_port=8080          # HTTP server port (default 8080)
 m4_bind_ip=127.0.0.1       # Bind IP (127.0.0.2 works on macOS without root)
 m4_port_map_0=80:8080:1    # Port forwarding: cpc_port:host_port:user_override
+m4_allow_loopback=0        # 1 = CPC sockets and downloads may reach this computer (127.x, localhost)
 ```
 
 ## Debugging Tips

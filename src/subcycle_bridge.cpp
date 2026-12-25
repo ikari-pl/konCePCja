@@ -1130,15 +1130,35 @@ void sync_peripheral_flags(Bridge& b) {
 
 // Execute a latched M4 command host-side and hand the result back (m4-device.md
 // §3): the unchanged m4board_execute() dispatch fills g_m4board.response[].
+// A download stays with the host; the CPU waits for it in the Device (m4_hold)
+// while the frames go on, and one of them picks the answer up here.
 void sync_m4_command(Bridge& b) {
-  if (!g_m4board.enabled) return;
+  if (!g_m4board.enabled || g_m4board.rom_off) return;
   M4Pending pc;
-  if (!b.machine.m4_pending(&pc)) return;
-  g_m4board.cmd_buf.assign(pc.frame, pc.frame + pc.len);
-  m4board_execute();
-  b.machine.m4_respond(g_m4board.response,
-                       static_cast<uint16_t>(g_m4board.response_len));
-  b.machine.m4_config(g_m4board.config_buf, M4Board::CONFIG_SIZE);
+  bool answered = false;
+  if (b.machine.m4_pending(&pc)) {
+    g_m4board.cmd_buf.assign(pc.frame, pc.frame + pc.len);
+    m4board_execute();
+    answered = !m4board_busy();
+    if (!answered) b.machine.m4_hold_cpu();
+  } else {
+    // Not held any more: a reset or a loaded state ended the command.
+    answered = m4board_poll() && b.machine.m4_cpu_held();
+    if (!answered && b.machine.m4_cpu_held() && !m4board_busy()) {
+      // `m4 reset` over IPC dropped the download.
+      const uint8_t failed[4] = {0xFF, 0, 0, 0xFF};
+      b.machine.m4_respond(failed, sizeof(failed));
+    }
+  }
+  if (answered) {
+    b.machine.m4_respond(g_m4board.response,
+                         static_cast<uint16_t>(g_m4board.response_len));
+    b.machine.m4_config(g_m4board.config_buf, M4Board::CONFIG_SIZE);
+  }
+  uint8_t sockets[M4Board::SOCKINFO_SIZE];
+  static_assert(sizeof(sockets) == M4_SOCKINFO_SIZE);
+  m4board_socket_info(sockets);
+  b.machine.m4_sockinfo(sockets);
 }
 
 // Symbiface DS12887: feed the host clock, and drain the legacy PS/2 FIFO (SDL +
@@ -1917,7 +1937,12 @@ int subcycle_bridge_debug_sync() {
 }
 
 void subcycle_bridge_reset() {
-  if (g_bridge.active) g_bridge.machine.reset();
+  if (!g_bridge.active) return;
+  if (g_m4board.rom_off && g_bridge.m4_loaded) {  // |M4ROMOFF asked for this
+    g_bridge.machine.set_m4(false);
+    g_bridge.machine.attach_rom(g_m4board.rom_slot, nullptr);
+  }
+  g_bridge.machine.reset();
 }
 
 namespace {

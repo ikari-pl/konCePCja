@@ -52,6 +52,7 @@ also be set for one run with #cmd[-O section.key=value].
   [#cfg-key[m4board]], [Enable the M4 Board (0 = off, the default; 1 = on --- its ROM then owns the disc vectors until `|DISC`)],
   [#cfg-key[m4_http_port]], [M4 Board web-server port (default 8080)],
   [#cfg-key[m4_bind_ip]], [M4 bind address],
+  [#cfg-key[m4_allow_loopback]], [Let CPC programs connect to this computer itself (0 = no, the default)],
   [#cfg-key[symbiface]], [Enable the Symbiface II board],
 )
 

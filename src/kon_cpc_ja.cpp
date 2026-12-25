@@ -69,6 +69,7 @@
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
 #include "launch_echo.h"
+#include "m4_net_job.h"
 #include "m4board.h"
 #include "m4board_http.h"
 #include "memory_bus.h"
@@ -3911,6 +3912,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   g_m4board.enabled = read_flag("peripheral", "m4board", 0) != 0;
   g_m4board.sd_root_path = conf.getStringValue("peripheral", "m4_sd_path", "");
   g_m4board.rom_slot = conf.getIntValue("peripheral", "m4_rom_slot", 6);
+  g_m4board.allow_loopback =
+      read_flag("peripheral", "m4_allow_loopback", 0) != 0;
   CPC.m4_http_port = conf.getIntValue("peripheral", "m4_http_port", 8080);
   CPC.binary_port_enabled = read_flag("ipc", "binary_port_enabled", 1) != 0;
   CPC.updates.check =
@@ -4137,6 +4140,8 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("peripheral", "m4board", g_m4board.enabled ? 1 : 0);
   conf.setStringValue("peripheral", "m4_sd_path", g_m4board.sd_root_path);
   conf.setIntValue("peripheral", "m4_rom_slot", g_m4board.rom_slot);
+  conf.setIntValue("peripheral", "m4_allow_loopback",
+                   g_m4board.allow_loopback ? 1 : 0);
   conf.setIntValue("peripheral", "m4_http_port", CPC.m4_http_port);
   conf.setIntValue("ipc", "binary_port_enabled",
                    CPC.binary_port_enabled ? 1 : 0);
@@ -4858,6 +4863,9 @@ void cleanup_fetch_library() {
 #ifdef HAS_LIBCURL
   if (!g_fetch_library_ready) return;
   g_fetch_library_ready = false;
+  // An M4 download notices its cancellation within a second or so. One that
+  // still sits in the resolver keeps the library: the process ends anyway.
+  if (!m4net::wait_for_workers(1500)) return;
   curl_global_cleanup();
 #endif
 }
@@ -5743,6 +5751,7 @@ bool render_one_frame() {
     video_display_b();
     video_take_pending_window_screenshot();
     if (g_m4_http.is_running()) g_m4_http.drain_pending();
+    if (m4board_take_reset_request()) emulator_reset();
     ipc_drain_input();
     std::this_thread::sleep_for(std::chrono::milliseconds(POLL_INTERVAL_MS));
     return false;
@@ -5822,6 +5831,7 @@ bool render_one_frame() {
   // Removed.
   // Main-thread-only housekeeping
   if (g_m4_http.is_running()) g_m4_http.drain_pending();
+  if (m4board_take_reset_request()) emulator_reset();
   ipc_drain_input();
 #ifdef __APPLE__
   // Dock preview reads the just-presented frame (render-thread-private
@@ -6921,6 +6931,7 @@ int koncpc_main(int argc, char** argv) {
       // Main-thread-only housekeeping, done by render_one_frame() in GUI
       // mode. It runs while paused too, or an HTTP resume would never land.
       if (g_m4_http.is_running()) g_m4_http.drain_pending();
+      if (m4board_take_reset_request()) emulator_reset();
       ipc_drain_input();
       if (!emu_headless_turn()) {
         std::this_thread::sleep_for(

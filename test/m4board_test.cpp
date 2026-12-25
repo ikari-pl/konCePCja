@@ -15,6 +15,8 @@
 #include "hw_views.h"
 #include "net_socket.h"
 
+extern byte* memmap_ROM[256];
+
 static std::string file_text(const std::filesystem::path& path) {
   std::ifstream ifs(path, std::ios::binary);
   return {std::istreambuf_iterator<char>(ifs),
@@ -1049,9 +1051,13 @@ TEST_F(M4BoardTest, M4OffDisablesBoard) {
   ASSERT_TRUE(g_m4board.enabled);
   send_command(C_M4OFF, {});
   EXPECT_EQ(g_m4board.response[0], 0x00);  // OK
-  EXPECT_FALSE(g_m4board.enabled);
-  // Re-enable for TearDown
-  g_m4board.enabled = true;
+  EXPECT_TRUE(g_m4board.rom_off);
+  EXPECT_TRUE(g_m4board.enabled) << "the user's setting, saved with the rest";
+  EXPECT_TRUE(m4board_take_reset_request());
+  EXPECT_FALSE(m4board_take_reset_request()) << "once";
+  m4board_reset();
+  EXPECT_TRUE(g_m4board.rom_off) << "outlives the reset it asks for";
+  g_m4board.rom_off = false;
 }
 
 TEST_F(M4BoardTest, WifiDisableBlocksNetstat) {
@@ -1092,7 +1098,7 @@ TEST_F(M4BoardTest, NetSocketCreatesRealSocket) {
   EXPECT_EQ(g_m4board.response[0], 0x00);  // OK
   uint8_t slot = g_m4board.response[3];
   EXPECT_NE(slot, 0xFF) << "Should create a real socket";
-  EXPECT_LT(slot, M4Board::MAX_SOCKETS);
+  EXPECT_EQ(slot, 1) << "0 is the name lookup's";
   EXPECT_NE(g_m4board.sockets[slot], M4Board::INVALID_SOCK);
 
   // Clean up
@@ -1102,16 +1108,16 @@ TEST_F(M4BoardTest, NetSocketCreatesRealSocket) {
 
 TEST_F(M4BoardTest, NetSocketExhaustsSlots) {
   // Fill all 4 slots
-  for (int i = 0; i < M4Board::MAX_SOCKETS; i++) {
+  for (int i = 1; i <= 4; i++) {
     send_command(C_NETSOCKET, {2, 1, 0});
-    EXPECT_NE(g_m4board.response[3], 0xFF);
+    EXPECT_EQ(g_m4board.response[3], i);
   }
   // 5th should fail
   send_command(C_NETSOCKET, {2, 1, 0});
   EXPECT_EQ(g_m4board.response[3], 0xFF);
 
   // Clean up all
-  for (int i = 0; i < M4Board::MAX_SOCKETS; i++)
+  for (int i = 1; i <= 4; i++)
     send_command(C_NETCLOSE, {static_cast<uint8_t>(i)});
 }
 
@@ -1182,6 +1188,7 @@ static constexpr uint16_t C_GETNETWORK = 0x433B;
 static constexpr uint16_t C_WIFIPOW = 0x433C;
 static constexpr uint16_t C_ROMLOW = 0x433D;
 static constexpr uint16_t C_ROMCP = 0x43FC;
+static constexpr uint16_t C_ROMWRITE = 0x43FD;
 
 TEST_F(M4BoardTest, NmiReturnsOk) {
   send_command(C_NMI);
@@ -1340,9 +1347,11 @@ TEST_F(M4BoardTest, NetSendToAClosedPeerIsAnError) {
   send_command(C_NETSOCKET, {0, 0, 6});
   uint8_t const slot = g_m4board.response[3];
   ASSERT_NE(slot, 0xFF);
+  g_m4board.allow_loopback = true;
   send_command(C_NETCONNECT,
-               {slot, 127, 0, 0, 1, static_cast<uint8_t>(port >> 8),
-                static_cast<uint8_t>(port & 0xFF)});
+               {slot, 1, 0, 0, 127, static_cast<uint8_t>(port & 0xFF),
+                static_cast<uint8_t>(port >> 8)});
+  g_m4board.allow_loopback = false;
   ASSERT_EQ(g_m4board.response[3], 0);
   ASSERT_TRUE(net::wait_readable(listener, 5000));
   net::Socket const peer = net::accept_client(listener);
@@ -1387,9 +1396,10 @@ TEST_F(M4BoardTest, CopyFileTakesPathsLikeTheOtherCommands) {
 }
 
 TEST_F(M4BoardTest, CopybufEmptyBuffer) {
-  // COPYBUF with no prior HTTPGETMEM — should return empty/zero
-  send_command(C_COPYBUF, {0, 0, 0, 16});  // offset=0, size=16
+  // COPYBUF with no prior HTTPGETMEM: zeros
+  send_command(C_COPYBUF, {0, 0, 16, 0});  // offset=0, size=16
   EXPECT_EQ(g_m4board.response[0], 0x00);
+  EXPECT_EQ(g_m4board.response_len, 3 + 16);
 }
 
 TEST_F(M4BoardTest, RomlowNoOp) {
@@ -1405,4 +1415,35 @@ TEST_F(M4BoardTest, RomcpWithoutRomReturnsError) {
   // No ROM loaded — should return error
   send_command(C_ROMCP, {0, 0, 0, 0, 0x10, 0, 0, 0x10});
   EXPECT_EQ(g_m4board.response[0], 0xFF);  // error
+}
+
+// The packets the ROM's |SNA sends: the answer to its read of the snapshot's
+// header goes to &F300, then its code to &F800 or so.
+TEST_F(M4BoardTest, RomcpAndRomwriteAddressTheRomLikeTheRomDoes) {
+  std::vector<byte> rom(0x4000, 0xFF);
+  byte* const old = memmap_ROM[g_m4board.rom_slot];
+  memmap_ROM[g_m4board.rom_slot] = rom.data();
+
+  std::string header(256, '\0');
+  for (int i = 0; i < 256; i++) header[i] = static_cast<char>(i);
+  create_file("game.sna", header);
+  ASSERT_EQ(open_for_read("game.sna"), 1);
+  send_command(C_READ, {1, 0x00, 0x01});
+  // dest &F300, bank 0, src &E804, bank 0, size &100
+  send_command(C_ROMCP, {0x00, 0xF3, 0, 0x04, 0xE8, 0, 0x00, 0x01});
+  EXPECT_EQ(g_m4board.response[0], 0x00);
+  EXPECT_EQ(rom[0x3300], 0x00);
+  EXPECT_EQ(rom[0x33FF], 0xFF);
+  EXPECT_EQ(rom[0x3301], 0x01);
+
+  // dest &F840, size 3, and that size again where the bank goes
+  send_command(C_ROMWRITE, {0x40, 0xF8, 3, 0, 3, 'a', 'b', 'c'});
+  EXPECT_EQ(std::string(rom.begin() + 0x3840, rom.begin() + 0x3843), "abc");
+  // The keyboard byte ROM init sends to bank 255 stays out of this ROM.
+  send_command(C_ROMWRITE, {1, 0, 1, 0, 255, 0x12});
+  EXPECT_EQ(rom[1], 0xFF);
+  // Past the end of the image
+  send_command(C_ROMCP, {0xFF, 0xFF, 0, 0x04, 0xE8, 0, 0x00, 0x01});
+  EXPECT_EQ(g_m4board.response[0], 0xFF);
+  memmap_ROM[g_m4board.rom_slot] = old;
 }

@@ -1,6 +1,7 @@
 #include "m4board.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include "hw_views.h"
 #include "koncepcja.h"
 #include "log.h"
+#include "m4_net_job.h"
 #include "m4board_http.h"
 #include "z80_view.h"
 
@@ -39,11 +41,10 @@ extern dword dwMF2Flags;
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#endif
-#ifdef HAS_LIBCURL
-#include <curl/curl.h>
 #endif
 
 // Forward declarations from slotshandler.cpp
@@ -51,6 +52,14 @@ int dsk_load(const std::string& filename, t_drive* drive);
 void dsk_eject(t_drive* drive);
 
 M4Board g_m4board;
+
+namespace {
+std::atomic<bool> g_reset_wanted{false};  // set by C_M4OFF, taken by the host
+m4net::Job g_transfer;                    // the download the CPU waits for
+std::string g_transfer_name;
+bool g_transfer_to_memory = false;
+m4net::Job g_lookup;  // C_NETHOSTIP's, answered in socket record 0
+}  // namespace
 
 // M4 command codes (from m4cmds.i)
 static constexpr uint16_t C_OPEN = 0x4301;
@@ -108,6 +117,9 @@ static constexpr uint16_t C_CONFIG = 0x43FE;
 
 // The Device serves the whole answer, so it must be as large as our buffer.
 static_assert(M4Board::RESPONSE_SIZE == M4_RESPONSE_SIZE);
+
+// Where the response window (&E800) lies in the ROM image.
+static constexpr size_t kResponseInRom = 0x2800;
 
 // Response status codes
 static constexpr uint8_t M4_OK = 0x00;
@@ -1241,35 +1253,31 @@ void cmd_rename() {
 
 // ── HTTP GET ────────────────────────────────────
 
-#ifdef HAS_LIBCURL
-
 namespace {
-size_t curl_write_file(void* ptr, size_t size, size_t nmemb, void* userdata) {
-  FILE* fp = static_cast<FILE*>(userdata);
-  return fwrite(ptr, size, nmemb, fp);
+// What the CPC typed, "@http://host:port/path", as an URL. A leading @ asks the
+// ROM to print nothing.
+std::string http_url(std::string url) {
+  if (!url.empty() && url[0] == '@') url.erase(0, 1);
+  if (url.compare(0, 7, "http://") == 0) url.erase(0, 7);
+  return "http://" + url;
 }
-}  // namespace
 
-namespace {
 void cmd_httpget() {
+#ifndef HAS_LIBCURL
+  respond_error("HTTP not available (no libcurl)");
+  return;
+#endif
   if (!g_m4board.network_enabled) {
     respond_error("WiFi disabled");
     return;
   }
   // Protocol: [size, cmd_lo, cmd_hi, "url:port/file"]
   // URL format: [@ prefix]host[:port]/path[>outfile]
-  std::string const raw_url = extract_string(g_m4board.cmd_buf, 3);
-  if (raw_url.empty()) {
+  std::string url = extract_string(g_m4board.cmd_buf, 3);
+  if (url.empty()) {
     respond_error("No URL given");
     return;
   }
-
-  // Strip leading @ (silent mode — doesn't affect emulation)
-  std::string url = raw_url;
-  if (!url.empty() && url[0] == '@') url = url.substr(1);
-
-  // Strip http:// prefix if present (as real firmware does)
-  if (url.substr(0, 7) == "http://") url = url.substr(7);
 
   // Check for >filename redirect suffix
   std::string out_filename;
@@ -1278,22 +1286,18 @@ void cmd_httpget() {
     out_filename = url.substr(redir + 1);
     url = url.substr(0, redir);
   }
+  url = http_url(url);
 
   // If no redirect filename, extract from URL path
   if (out_filename.empty()) {
     auto last_slash = url.rfind('/');
-    if (last_slash != std::string::npos) {
-      out_filename = url.substr(last_slash + 1);
-    }
+    if (last_slash > 6) out_filename = url.substr(last_slash + 1);
   }
 
   if (out_filename.empty()) {
     respond_error("No filename in URL");
     return;
   }
-
-  // Build the full HTTP URL
-  std::string const full_url = "http://" + url;
 
   // Resolve output path within the virtual SD
   std::string const dest = resolve_path(out_filename);
@@ -1302,173 +1306,78 @@ void cmd_httpget() {
     return;
   }
 
-  // Perform the HTTP GET download
-  FILE* fp = fopen(dest.c_str(), "wb");
-  if (!fp) {
-    respond_error("Cannot create file");
-    return;
-  }
-
-  CURL* curl = curl_easy_init();
-  if (!curl) {
-    fclose(fp);
-    std::filesystem::remove(dest);
+  // The answer comes from m4board_poll().
+  g_transfer_name = out_filename;
+  g_transfer_to_memory = false;
+  if (!g_transfer.download_to_file(url, dest, g_m4board.allow_loopback))
     respond_error("HTTP init failed");
-    return;
-  }
-
-  curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_file);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "M4Board/2.0");
-  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-
-  CURLcode const res = curl_easy_perform(curl);
-  long http_code = 0;
-  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-  curl_easy_cleanup(curl);
-  fclose(fp);
-
-  if (res != CURLE_OK) {
-    std::filesystem::remove(dest);
-    respond_error(curl_easy_strerror(res));
-    LOG_ERROR("M4 HTTPGET: " << curl_easy_strerror(res) << " (URL: " << full_url
-                             << ")");
-    return;
-  }
-
-  // Success response: message at offset 3
-  std::string ok_msg = "Downloaded " + out_filename + "\r\n";
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  size_t const max_ok = static_cast<size_t>(M4Board::RESPONSE_SIZE - 4);
-  if (ok_msg.size() > max_ok) ok_msg.resize(max_ok);
-  memcpy(g_m4board.response + 3, ok_msg.c_str(), ok_msg.size() + 1);
-  g_m4board.response_len = static_cast<int>(4 + ok_msg.size());
-  LOG_INFO("M4 HTTPGET: downloaded " << full_url << " -> " << dest);
 }
-}  // namespace
 
-#else  // !HAS_LIBCURL
-
-namespace {
-void cmd_httpget() {
-  respond_error("HTTP not available (no libcurl)");
-  LOG_ERROR("M4 HTTPGET: libcurl not available at build time");
-}
-}  // namespace
-
-#endif  // HAS_LIBCURL
-
-// ── HTTP GET to memory ──────────────────────────
-
-#ifdef HAS_LIBCURL
-
-namespace {
-struct MemBuf {
-  std::vector<uint8_t> data;
-  size_t max_size;
-};
-}  // namespace
-
-namespace {
-size_t curl_write_mem(void* ptr, size_t size, size_t nmemb, void* userdata) {
-  auto* buf = static_cast<MemBuf*>(userdata);
-  size_t const total = size * nmemb;
-  size_t const remain = buf->max_size - buf->data.size();
-  size_t const to_copy = std::min(total, remain);
-  if (to_copy > 0) {
-    auto* bytes = static_cast<uint8_t*>(ptr);
-    buf->data.insert(buf->data.end(), bytes, bytes + to_copy);
-  }
-  // Return bytes actually stored; 0 when full stops the transfer.
-  return to_copy;
-}
-}  // namespace
-
-namespace {
+// Protocol: [size, cmd_lo, cmd_hi, size_lo, size_hi, "url[, offset=n]"]
+// Downloads into the board's own buffer, which C_COPYBUF reads. The offset is
+// one into the remote file.
+// Response: [3..4] = bytes downloaded
 void cmd_httpgetmem() {
+#ifndef HAS_LIBCURL
+  respond_error("HTTP not available (no libcurl)");
+  return;
+#endif
   if (!g_m4board.network_enabled) {
     respond_error("WiFi disabled");
     return;
   }
-  // Protocol: [size, cmd_lo, cmd_hi, size_hi, size_lo, url\0]
-  // Downloads to CPC memory instead of SD card
   if (g_m4board.cmd_buf.size() < 6) {
     respond_error("Bad args");
     return;
   }
-  uint16_t const max_dl = (static_cast<uint16_t>(g_m4board.cmd_buf[3]) << 8) |
-                          static_cast<uint16_t>(g_m4board.cmd_buf[4]);
-  std::string const raw_url = extract_string(g_m4board.cmd_buf, 5);
-  if (raw_url.empty()) {
+  size_t const size = std::min<size_t>(get_le16(3), M4Board::DOWNLOAD_SIZE);
+  std::string url = extract_string(g_m4board.cmd_buf, 5);
+  if (url.empty()) {
     respond_error("No URL given");
     return;
   }
+  size_t skip = 0;
+  constexpr char kOffset[] = "offset=";
+  auto const comma = url.rfind(',');
+  if (comma != std::string::npos) {
+    auto const at = url.find_first_not_of(' ', comma + 1);
+    if (at != std::string::npos &&
+        url.compare(at, sizeof(kOffset) - 1, kOffset) == 0) {
+      skip = strtoul(url.c_str() + at + sizeof(kOffset) - 1, nullptr, 0);
+      url.erase(comma);
+    }
+  }
 
-  std::string url = raw_url;
-  if (!url.empty() && url[0] == '@') url = url.substr(1);
-  if (url.substr(0, 7) == "http://") url = url.substr(7);
-  std::string const full_url = "http://" + url;
-
-  // Cap download to response buffer space (offset 5 onward)
-  size_t const max_size =
-      std::min(static_cast<size_t>(max_dl),
-               static_cast<size_t>(M4Board::RESPONSE_SIZE - 5));
-
-  MemBuf membuf;
-  membuf.max_size = max_size;
-
-  CURL* curl = curl_easy_init();
-  if (!curl) {
+  g_m4board.download.clear();
+  g_transfer_name = url;
+  g_transfer_to_memory = true;
+  if (!g_transfer.download_to_memory(http_url(url), skip, size,
+                                     g_m4board.allow_loopback))
     respond_error("HTTP init failed");
+}
+
+// The answer to the finished download.
+void respond_transfer(m4net::Result& result) {
+  if (!result.ok) {
+    LOG_ERROR("M4: download of " << g_transfer_name << ": " << result.error);
+    respond_error(result.error.c_str());
     return;
   }
-
-  curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_mem);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &membuf);
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "M4Board/2.0");
-  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-
-  CURLcode const res = curl_easy_perform(curl);
-  curl_easy_cleanup(curl);
-
-  // CURLE_WRITE_ERROR is expected when the buffer fills up (truncation).
-  if (res != CURLE_OK && (res != CURLE_WRITE_ERROR || membuf.data.empty())) {
-    respond_error(curl_easy_strerror(res));
+  respond_ok();
+  if (g_transfer_to_memory) {
+    g_m4board.download = std::move(result.data);
+    put_le16(g_m4board.response + 3,
+             static_cast<uint16_t>(g_m4board.download.size()));
+    g_m4board.response_len = 5;
     return;
   }
-
-  // Response: [status=0] [0] [0] [dl_size_hi] [dl_size_lo] [data...]
-  uint16_t const dl_size = static_cast<uint16_t>(membuf.data.size());
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = static_cast<uint8_t>(dl_size >> 8);
-  g_m4board.response[4] = static_cast<uint8_t>(dl_size & 0xFF);
-  if (!membuf.data.empty())
-    memcpy(g_m4board.response + 5, membuf.data.data(), membuf.data.size());
-  g_m4board.response_len = static_cast<int>(5 + membuf.data.size());
-  LOG_INFO("M4 HTTPGETMEM: downloaded " << dl_size << " bytes from "
-                                        << full_url);
+  std::string msg = "Downloaded " + g_transfer_name + "\r\n";
+  size_t const max_len = static_cast<size_t>(M4Board::RESPONSE_SIZE - 4);
+  if (msg.size() > max_len) msg.resize(max_len);
+  memcpy(g_m4board.response + 3, msg.c_str(), msg.size() + 1);
+  g_m4board.response_len = static_cast<int>(4 + msg.size());
 }
 }  // namespace
-
-#else  // !HAS_LIBCURL
-
-namespace {
-void cmd_httpgetmem() { respond_error("HTTP not available (no libcurl)"); }
-}  // namespace
-
-#endif  // HAS_LIBCURL
 
 // ── Write Sector ────────────────────────────────
 
@@ -1827,11 +1736,12 @@ void cmd_time() {
 
 namespace {
 void cmd_m4off() {
-  // Disable M4 ROM and trigger a reset.
-  // On real hardware this disables the M4 until next power cycle.
-  g_m4board.enabled = false;
+  // Disable the M4 ROM until the next power cycle and reset the CPC. The user's
+  // own `enabled` setting stays.
+  g_m4board.rom_off = true;
+  g_reset_wanted.store(true);
   respond_ok();
-  LOG_INFO("M4: C_M4OFF — M4 Board disabled");
+  LOG_INFO("M4: C_M4OFF — ROM off until the machine is rebuilt");
 }
 }  // namespace
 
@@ -1882,7 +1792,143 @@ bool sock_no_sigpipe(M4Board::socket_t s) {
 }  // namespace
 
 namespace {
+// The socket records at &FE00 (m4info.txt, "Socket info structure").
+enum SockStatus : uint8_t {
+  kSockIdle = 0,
+  kSockConnecting = 1,
+  kSockClosed = 3,  // by the peer
+  kSockAccepting = 4,
+  kSockLookup = 5,
+  kSockError = 0xFF,
+};
+enum SockCommand : uint8_t {
+  kSockCmdSend = 1,
+  kSockCmdLookup = 2,
+  kSockCmdConnect = 3,
+  kSockCmdAccept = 4,
+  kSockCmdRecv = 5,
+};
+constexpr int kMaxReceive = 0x800;  // what one C_NETRECV may ask for
+
+// The socket a command names, or 0. Record 0 is the name lookup's.
+int command_socket() {
+  int const slot = g_m4board.cmd_buf.size() > 3 ? g_m4board.cmd_buf[3] : 0;
+  if (slot < 1 || slot >= M4Board::MAX_SOCKETS ||
+      g_m4board.sockets[slot] == M4Board::INVALID_SOCK)
+    return 0;
+  return slot;
+}
+
+// The one byte answer most socket commands give: 0 or 0xFF.
+void respond_socket(bool ok) {
+  respond_ok();
+  g_m4board.response[3] = ok ? 0 : 0xFF;
+}
+
+bool sock_would_block() {
+#ifdef _WIN32
+  int const err = WSAGetLastError();
+  return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+#else
+  return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS ||
+         errno == EINTR;
+#endif
+}
+
+// Whether a connect under way has ended, well or not.
+bool connect_ended(M4Board::socket_t s) {
+#ifdef _WIN32
+  fd_set done;
+  fd_set failed;
+  FD_ZERO(&done);
+  FD_ZERO(&failed);
+  FD_SET(s, &done);
+  FD_SET(s, &failed);
+  timeval now{};
+  return select(0, nullptr, &done, &failed, &now) > 0;
+#else
+  struct pollfd p{s, POLLOUT, 0};
+  return poll(&p, 1, 0) > 0;
+#endif
+}
+
+int sock_error(M4Board::socket_t s) {
+  int err = 0;
+  socklen_t len = sizeof(err);
+  if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err),
+                 &len) != 0)
+    return -1;
+  return err;
+}
+
+int bytes_waiting(M4Board::socket_t s) {
+#ifdef _WIN32
+  u_long n = 0;
+  if (ioctlsocket(s, FIONREAD, &n) != 0) return 0;
+#else
+  int n = 0;
+  if (ioctl(s, FIONREAD, &n) != 0) return 0;
+#endif
+  return static_cast<int>(
+      std::min<unsigned long>(static_cast<unsigned long>(n), kMaxReceive));
+}
+
+// C_NETACCEPT waits for this. The client takes the listener's place: the CPC
+// has no other number for it.
+void accept_client_into(int slot) {
+  struct sockaddr_in peer = {};
+  socklen_t plen = sizeof(peer);
+  M4Board::socket_t const client =
+      accept(g_m4board.sockets[slot], reinterpret_cast<struct sockaddr*>(&peer),
+             &plen);
+  if (client == M4Board::INVALID_SOCK) return;
+  if (!sock_no_sigpipe(client)) {
+    sock_close(client);  // already gone: keep waiting for another
+    return;
+  }
+  sock_close(g_m4board.sockets[slot]);
+  g_m4board.sockets[slot] = client;
+  sock_set_nonblocking(client);
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  info.status = kSockIdle;
+  info.connected = true;
+  info.listening = false;
+  info.ip = ntohl(peer.sin_addr.s_addr);
+  info.port = ntohs(peer.sin_port);
+  LOG_INFO("M4: slot " << slot << " accepted a client from port " << info.port);
+}
+
+void poll_socket(int slot) {
+  M4Board::socket_t const s = g_m4board.sockets[slot];
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  if (s == M4Board::INVALID_SOCK) return;
+  if (info.status == kSockAccepting) accept_client_into(slot);
+  if (info.status == kSockConnecting) {
+    if (!connect_ended(s)) return;
+    info.connected = sock_error(s) == 0;
+    info.status = info.connected ? kSockIdle : kSockError;
+  }
+  if (!info.connected || info.status == kSockError) return;
+  info.received = static_cast<uint16_t>(bytes_waiting(g_m4board.sockets[slot]));
+  if (info.received != 0) return;
+  // Only once everything sent before the close has been read: programs stop
+  // reading at "closed".
+  char next = 0;
+  auto const n = recv(g_m4board.sockets[slot], &next, 1, MSG_PEEK);
+  if (n == 0 || (n < 0 && !sock_would_block())) info.status = kSockClosed;
+}
+
+void poll_lookup() {
+  m4net::Result result;
+  if (!g_lookup.finished(result)) return;
+  M4Board::SocketInfo& info = g_m4board.sock_info[0];
+  info.status = result.ok ? kSockIdle : kSockError;
+  info.ip = result.ip;
+}
+
 void m4_close_all_sockets() {
+  g_lookup.cancel();
+  for (auto& info : g_m4board.sock_info) info = M4Board::SocketInfo{};
   // socket_t is int on POSIX but UINT_PTR-wide on Windows — never int&.
   for (auto& socket : g_m4board.sockets) {
     if (socket != M4Board::INVALID_SOCK) {
@@ -1907,10 +1953,10 @@ void cmd_netsocket() {
   ensure_winsock_init();
 #endif
   // Protocol: [size, cmd_lo, cmd_hi, domain, type, protocol]
-  // Response: [socket_num or 0xFF=error]
+  // Response: [socket_num (1-4) or 0xFF=error]
   // Find a free slot
   int slot = -1;
-  for (int i = 0; i < M4Board::MAX_SOCKETS; i++) {
+  for (int i = 1; i < M4Board::MAX_SOCKETS; i++) {
     if (g_m4board.sockets[i] == M4Board::INVALID_SOCK) {
       slot = i;
       break;
@@ -1940,7 +1986,10 @@ void cmd_netsocket() {
     return;
   }
 
+  // Nothing the CPC does with it may wait on the emulation thread.
+  sock_set_nonblocking(s);
   g_m4board.sockets[slot] = s;
+  g_m4board.sock_info[slot] = M4Board::SocketInfo{};
   g_m4board.response[0] = M4_OK;
   g_m4board.response[1] = 0;
   g_m4board.response[2] = 0;
@@ -1956,67 +2005,51 @@ void cmd_netconnect() {
     respond_error();
     return;
   }
-  // Protocol: [size, cmd_lo, cmd_hi, socket, ip0, ip1, ip2, ip3, port_hi,
-  // port_lo]
+  // Protocol: [size, cmd_lo, cmd_hi, socket, ip (4), port (2)], both low byte
+  // first: the last octet of the address leads.
   if (g_m4board.cmd_buf.size() < 10) {
     respond_error();
     return;
   }
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+  int const slot = command_socket();
+  if (slot == 0) {
+    respond_socket(false);
+    return;
+  }
+
+  uint32_t const ip = get_le16(4) | (static_cast<uint32_t>(get_le16(6)) << 16);
+  uint16_t const port = get_le16(8);
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  info = M4Board::SocketInfo{};
+  info.last_cmd = kSockCmdConnect;
+  info.ip = ip;
+  info.port = port;
+
+  // Services on this computer trust whoever reaches them from it; what runs on
+  // the emulated CPC is not the user.
+  if (m4net::is_this_computer(ip) && !g_m4board.allow_loopback) {
+    LOG_ERROR(
+        "M4: connection to this computer refused "
+        "(peripheral.m4_allow_loopback)");
+    info.status = kSockError;
+    respond_socket(false);
     return;
   }
 
   struct sockaddr_in addr = {};
   addr.sin_family = AF_INET;
-  uint32_t const ip = (static_cast<uint32_t>(g_m4board.cmd_buf[4]) << 24) |
-                      (static_cast<uint32_t>(g_m4board.cmd_buf[5]) << 16) |
-                      (static_cast<uint32_t>(g_m4board.cmd_buf[6]) << 8) |
-                      static_cast<uint32_t>(g_m4board.cmd_buf[7]);
   addr.sin_addr.s_addr = htonl(ip);
-  uint16_t const port = (static_cast<uint16_t>(g_m4board.cmd_buf[8]) << 8) |
-                        static_cast<uint16_t>(g_m4board.cmd_buf[9]);
   addr.sin_port = htons(port);
-
-  // Set non-blocking before connect to avoid freezing the emulation thread
-  // on unreachable hosts (OS-level TCP timeout can be minutes).
-  sock_set_nonblocking(g_m4board.sockets[slot]);
-
   int const result =
       connect(g_m4board.sockets[slot],
               reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
-
-  bool ok = (result == 0);
-  if (!ok) {
-#ifdef _WIN32
-    int err = WSAGetLastError();
-    ok = (err == WSAEINPROGRESS || err == WSAEWOULDBLOCK);
-#else
-    ok = (errno == EINPROGRESS);
-#endif
-  }
-
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  if (ok) {
-    g_m4board.response[3] = 0;  // OK (connected or in progress)
-    LOG_INFO("M4: C_NETCONNECT slot "
-             << slot << " -> " << (int)g_m4board.cmd_buf[4] << "."
-             << (int)g_m4board.cmd_buf[5] << "." << (int)g_m4board.cmd_buf[6]
-             << "." << (int)g_m4board.cmd_buf[7] << ":" << port
-             << (result == 0 ? " (connected)" : " (in progress)"));
-  } else {
-    g_m4board.response[3] = 0xFF;  // error
-    LOG_ERROR("M4: C_NETCONNECT failed for slot " << slot);
-  }
-  g_m4board.response_len = 4;
+  bool const ok = result == 0 || sock_would_block();
+  info.status = ok ? kSockConnecting : kSockError;
+  LOG_INFO("M4: C_NETCONNECT slot "
+           << slot << " -> " << (ip >> 24) << "." << ((ip >> 16) & 0xFF) << "."
+           << ((ip >> 8) & 0xFF) << "." << (ip & 0xFF) << ":" << port
+           << (ok ? "" : " (failed)"));
+  respond_socket(ok);
 }
 }  // namespace
 
@@ -2027,9 +2060,8 @@ void cmd_netclose() {
     respond_ok();
     return;
   }
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot >= 0 && slot < M4Board::MAX_SOCKETS &&
-      g_m4board.sockets[slot] != M4Board::INVALID_SOCK) {
+  int const slot = command_socket();
+  if (slot != 0) {
     // Check if this socket was bound to a port — mark mapping as inactive
     struct sockaddr_in local_addr = {};
 #ifdef _WIN32
@@ -2055,6 +2087,7 @@ void cmd_netclose() {
     }
     sock_close(g_m4board.sockets[slot]);
     g_m4board.sockets[slot] = M4Board::INVALID_SOCK;
+    g_m4board.sock_info[slot] = M4Board::SocketInfo{};
     LOG_DEBUG("M4: C_NETCLOSE slot " << slot);
   }
   respond_ok();
@@ -2072,7 +2105,7 @@ void cmd_netsend() {
     respond_error();
     return;
   }
-  int const slot = g_m4board.cmd_buf[3];
+  int const slot = command_socket();
   uint16_t const data_size = static_cast<uint16_t>(g_m4board.cmd_buf[4]) |
                              (static_cast<uint16_t>(g_m4board.cmd_buf[5]) << 8);
 
@@ -2080,13 +2113,13 @@ void cmd_netsend() {
   g_m4board.response[1] = 0;
   g_m4board.response[2] = 0;
 
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
+  if (slot == 0) {
     g_m4board.response[3] = 0xFF;
     g_m4board.response_len = 4;
     return;
   }
 
+  g_m4board.sock_info[slot].last_cmd = kSockCmdSend;
   size_t const avail = g_m4board.cmd_buf.size() - 6;
   size_t const to_send = std::min(static_cast<size_t>(data_size), avail);
   if (to_send > 0) {
@@ -2114,7 +2147,7 @@ void cmd_netrecv() {
     respond_error();
     return;
   }
-  int const slot = g_m4board.cmd_buf[3];
+  int const slot = command_socket();
   uint16_t const max_recv = static_cast<uint16_t>(g_m4board.cmd_buf[4]) |
                             (static_cast<uint16_t>(g_m4board.cmd_buf[5]) << 8);
 
@@ -2122,8 +2155,7 @@ void cmd_netrecv() {
   g_m4board.response[1] = 0;
   g_m4board.response[2] = 0;
 
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
+  if (slot == 0) {
     g_m4board.response[3] = 0xFF;  // error
     g_m4board.response[4] = 0;
     g_m4board.response[5] = 0;
@@ -2131,9 +2163,9 @@ void cmd_netrecv() {
     return;
   }
 
-  // Cap to available response buffer space (offset 6 onward)
-  size_t const buf_space = static_cast<size_t>(M4Board::RESPONSE_SIZE - 6);
-  size_t const to_recv = std::min(static_cast<size_t>(max_recv), buf_space);
+  g_m4board.sock_info[slot].last_cmd = kSockCmdRecv;
+  static_assert(kMaxReceive <= M4Board::RESPONSE_SIZE - 6);
+  size_t const to_recv = std::min<size_t>(max_recv, kMaxReceive);
 
   // Non-blocking recv — returns immediately if no data available
   int const received = recv(g_m4board.sockets[slot],
@@ -2146,7 +2178,7 @@ void cmd_netrecv() {
     g_m4board.response[5] = static_cast<uint8_t>((received >> 8) & 0xFF);
     g_m4board.response_len = (6 + received);
   } else {
-    // EAGAIN/EWOULDBLOCK = no data yet (not an error), or connection closed
+    // No data yet, or the connection is over: the socket record says which.
     g_m4board.response[3] = 0;  // OK (just no data)
     g_m4board.response[4] = 0;
     g_m4board.response[5] = 0;
@@ -2165,52 +2197,16 @@ void cmd_nethostip() {
   ensure_winsock_init();
 #endif
   // Protocol: [size, cmd_lo, cmd_hi, hostname\0]
-  // On real hardware: response[3]=1 means "lookup in progress", then the result
-  // comes later. In emulation we can resolve synchronously and return the IP
-  // directly: response[3]=0 (done), response[4-7]=IP bytes.
+  // Response: [3] = 1 when the lookup has started. Its outcome comes in socket
+  // record 0: status 5 until then, 0 with the address, or an error.
   std::string const hostname = extract_string(g_m4board.cmd_buf, 3);
-  if (hostname.empty()) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;  // error
-    g_m4board.response_len = 4;
-    return;
-  }
-
-  struct addrinfo hints = {}, *result = nullptr;
-  hints.ai_family = AF_INET;
-  int const err = getaddrinfo(hostname.c_str(), nullptr, &hints, &result);
-  if (err != 0 || !result) {
-    // Lookup failed — return "in progress" (will never resolve, as on offline
-    // M4)
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 1;  // lookup in progress (= failed)
-    g_m4board.response_len = 4;
-    if (result) freeaddrinfo(result);
-    return;
-  }
-
-  auto* addr = reinterpret_cast<struct sockaddr_in*>(result->ai_addr);
-  uint32_t const ip = ntohl(addr->sin_addr.s_addr);
-  freeaddrinfo(result);
-
-  // Return resolved IP: [0=done] [ip0] [ip1] [ip2] [ip3]
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // done (resolved)
-  g_m4board.response[4] = static_cast<uint8_t>((ip >> 24) & 0xFF);
-  g_m4board.response[5] = static_cast<uint8_t>((ip >> 16) & 0xFF);
-  g_m4board.response[6] = static_cast<uint8_t>((ip >> 8) & 0xFF);
-  g_m4board.response[7] = static_cast<uint8_t>(ip & 0xFF);
-  g_m4board.response_len = 8;
-  LOG_DEBUG("M4: C_NETHOSTIP resolved "
-            << hostname << " -> " << (int)g_m4board.response[4] << "."
-            << (int)g_m4board.response[5] << "." << (int)g_m4board.response[6]
-            << "." << (int)g_m4board.response[7]);
+  M4Board::SocketInfo& info = g_m4board.sock_info[0];
+  info = M4Board::SocketInfo{};
+  info.last_cmd = kSockCmdLookup;
+  bool const started = !hostname.empty() && g_lookup.lookup(hostname);
+  info.status = started ? kSockLookup : kSockError;
+  respond_ok();
+  g_m4board.response[3] = started ? 1 : 0xFF;
 }
 }  // namespace
 
@@ -2236,16 +2232,14 @@ void cmd_netbind() {
 #ifdef _WIN32
   ensure_winsock_init();
 #endif
-  // Protocol: [size, cmd_lo, cmd_hi, socket, ip0, ip1, ip2, ip3, port_hi,
-  // port_lo]
+  // Protocol: [size, cmd_lo, cmd_hi, socket, ip (4), port_lo, port_hi]
   if (g_m4board.cmd_buf.size() < 10) {
     respond_error();
     return;
   }
 
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
+  int const slot = command_socket();
+  if (slot == 0) {
     g_m4board.response[0] = M4_OK;
     g_m4board.response[1] = 0;
     g_m4board.response[2] = 0;
@@ -2254,8 +2248,7 @@ void cmd_netbind() {
     return;
   }
 
-  uint16_t const cpc_port = (static_cast<uint16_t>(g_m4board.cmd_buf[8]) << 8) |
-                            static_cast<uint16_t>(g_m4board.cmd_buf[9]);
+  uint16_t const cpc_port = get_le16(8);
 
   // Port forwarding: resolve the CPC port to a host port.
   // The table may have a user override (e.g. CPC 80 → host 8080).
@@ -2330,9 +2323,8 @@ void cmd_netlisten() {
     return;
   }
 
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
+  int const slot = command_socket();
+  if (slot == 0) {
     g_m4board.response[0] = M4_OK;
     g_m4board.response[1] = 0;
     g_m4board.response[2] = 0;
@@ -2342,6 +2334,7 @@ void cmd_netlisten() {
   }
 
   int const result = listen(g_m4board.sockets[slot], 1);
+  g_m4board.sock_info[slot].listening = result == 0;
   g_m4board.response[0] = M4_OK;
   g_m4board.response[1] = 0;
   g_m4board.response[2] = 0;
@@ -2362,71 +2355,16 @@ void cmd_netaccept() {
     return;
   }
   // Protocol: [size, cmd_lo, cmd_hi, socket]
-  // The real M4 firmware uses non-blocking accept — returns immediately.
-  // If no connection pending, response[3] = 4 (waiting/accept in progress).
-  // If a client connected, it replaces the listening socket with the accepted
-  // one and returns response[3] = 0 (success).
-  if (g_m4board.cmd_buf.size() < 4) {
-    respond_error();
+  // Response: [3] = 0 when waiting has started. The socket's record tells the
+  // rest: status 4 until a client is there, then 0 and its address.
+  int const slot = command_socket();
+  if (slot == 0 || !g_m4board.sock_info[slot].listening) {
+    respond_socket(false);
     return;
   }
-
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
-    return;
-  }
-
-  // Set non-blocking so accept() returns immediately if no client waiting
-  sock_set_nonblocking(g_m4board.sockets[slot]);
-
-  struct sockaddr_in peer = {};
-#ifdef _WIN32
-  int plen = sizeof(peer);
-#else
-  socklen_t plen = sizeof(peer);
-#endif
-  M4Board::socket_t client =
-      accept(g_m4board.sockets[slot], reinterpret_cast<struct sockaddr*>(&peer),
-             &plen);
-  if (client != M4Board::INVALID_SOCK && !sock_no_sigpipe(client)) {
-    sock_close(client);  // already gone: keep waiting for another
-    client = M4Board::INVALID_SOCK;
-  }
-
-  if (client == M4Board::INVALID_SOCK) {
-    // No client waiting — return "accept in progress"
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 4;  // status: waiting for incoming
-    g_m4board.response_len = 4;
-    return;
-  }
-
-  // Got a client! Replace the listening socket with the connected one.
-  // (The real M4 firmware does this — the CPC doesn't have enough slots
-  // for separate listen + connected sockets.)
-  sock_close(g_m4board.sockets[slot]);
-  g_m4board.sockets[slot] = client;
-  sock_set_nonblocking(client);
-
-  uint32_t const peer_ip = ntohl(peer.sin_addr.s_addr);
-  LOG_INFO("M4: C_NETACCEPT slot "
-           << slot << " accepted from " << ((peer_ip >> 24) & 0xFF) << "."
-           << ((peer_ip >> 16) & 0xFF) << "." << ((peer_ip >> 8) & 0xFF) << "."
-           << (peer_ip & 0xFF) << ":" << ntohs(peer.sin_port));
-
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // success
-  g_m4board.response_len = 4;
+  g_m4board.sock_info[slot].status = kSockAccepting;
+  g_m4board.sock_info[slot].last_cmd = kSockCmdAccept;
+  respond_socket(true);
 }
 }  // namespace
 
@@ -2479,41 +2417,20 @@ void cmd_upgrade() {
 
 namespace {
 void cmd_copybuf() {
-  // Protocol: [size, cmd_lo, cmd_hi, offset_hi, offset_lo, size_hi, size_lo]
-  // Copies from the internal buffer (last C_HTTPGETMEM response data at offset
-  // 5+) into the response buffer. This lets CPC software read large HTTP
-  // downloads in chunks.
+  // Protocol: [size, cmd_lo, cmd_hi, offset_lo, offset_hi, size_lo, size_hi]
+  // Response: [3..] = that part of the last C_HTTPGETMEM download
   if (g_m4board.cmd_buf.size() < 7) {
     respond_error();
     return;
   }
-  uint16_t const offset = (static_cast<uint16_t>(g_m4board.cmd_buf[3]) << 8) |
-                          static_cast<uint16_t>(g_m4board.cmd_buf[4]);
-  uint16_t const size = (static_cast<uint16_t>(g_m4board.cmd_buf[5]) << 8) |
-                        static_cast<uint16_t>(g_m4board.cmd_buf[6]);
-
-  // The "internal buffer" in our implementation IS the response buffer
-  // (HTTPGETMEM writes data at response[5]). The CPC reads it via COPYBUF
-  // with an offset into that data region.
-  // Clamp the copy to what the response buffer holds.
-  int const data_start = 5 + static_cast<int>(offset);
-  int available = g_m4board.response_len - data_start;
-  available = std::max(available, 0);
-  int copy_size = std::min(static_cast<int>(size), available);
-  copy_size = std::min(copy_size, M4Board::RESPONSE_SIZE - 4);
+  const auto& from = g_m4board.download;
+  size_t const offset = std::min<size_t>(get_le16(3), from.size());
+  size_t const size = std::min<size_t>(get_le16(5), M4Board::RESPONSE_SIZE - 3);
+  size_t const have = std::min(size, from.size() - offset);
 
   g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  // Data copied in-place (it's already in the response buffer at offset
-  // 5+offset) Move it to response[3]+ for the CPC to read
-  if (copy_size > 0 && data_start < g_m4board.response_len) {
-    memmove(g_m4board.response + 3, g_m4board.response + data_start,
-            static_cast<size_t>(copy_size));
-  }
-  g_m4board.response_len = 3 + copy_size;
-  LOG_DEBUG("M4: C_COPYBUF offset=" << offset << " size=" << size
-                                    << " copied=" << copy_size);
+  if (have > 0) memcpy(g_m4board.response + 3, from.data() + offset, have);
+  g_m4board.response_len = static_cast<int>(3 + size);  // zeros past the data
 }
 }  // namespace
 
@@ -2622,27 +2539,22 @@ void cmd_romlow() {
 }  // namespace
 
 namespace {
+// Where in the 16K ROM image `address` (&C000-&FFFF, or an offset) lies; false
+// when `size` bytes from there leave it.
+bool rom_range(uint16_t address, size_t size, size_t& offset) {
+  offset = address & 0x3FFF;
+  return offset + size <= 0x4000;
+}
+
 void cmd_romcp() {
-  // Protocol: [size, cmd_lo, cmd_hi, dest_hi, dest_lo, src_bank, src_hi,
-  // src_lo,
-  //            dest_bank, size_hi, size_lo]
-  // Copies data within the M4 ROM RAM. In emulation, the ROM is managed by
-  // the emulator directly, but we can honour copies within our ROM buffer.
+  // Protocol: [size, cmd_lo, cmd_hi, dest_lo, dest_hi, src_bank, src_lo,
+  //            src_hi, dest_bank, size_lo, size_hi]
+  // Copies data within the M4 ROM. Only bank 0 (that ROM) exists here.
   if (g_m4board.cmd_buf.size() < 11) {
     respond_error();
     return;
   }
 
-  uint16_t const dest_off = (static_cast<uint16_t>(g_m4board.cmd_buf[3]) << 8) |
-                            static_cast<uint16_t>(g_m4board.cmd_buf[4]);
-  // src_bank = cmd_buf[5] (0 = M4 ROM)
-  uint16_t const src_off = (static_cast<uint16_t>(g_m4board.cmd_buf[6]) << 8) |
-                           static_cast<uint16_t>(g_m4board.cmd_buf[7]);
-  // dest_bank = cmd_buf[8]
-  uint16_t const size = (static_cast<uint16_t>(g_m4board.cmd_buf[9]) << 8) |
-                        static_cast<uint16_t>(g_m4board.cmd_buf[10]);
-
-  // We only support bank 0 (M4 ROM) — ROM is 16KB
   byte* rom = memmap_ROM[g_m4board.rom_slot];
   if (!rom) {
     LOG_DEBUG("M4: C_ROMCP — no ROM loaded in slot " << g_m4board.rom_slot);
@@ -2650,18 +2562,28 @@ void cmd_romcp() {
     return;
   }
 
-  // Clamp to 16KB ROM size
-  if (src_off + size > 0x4000 || dest_off + size > 0x4000) {
-    LOG_ERROR("M4: C_ROMCP out of bounds (src=0x"
-              << std::hex << src_off << " dst=0x" << dest_off
-              << " size=" << std::dec << size << ")");
+  size_t const size = get_le16(9);
+  size_t dest = 0;
+  size_t src = 0;
+  if (!rom_range(get_le16(3), size, dest) ||
+      !rom_range(get_le16(6), size, src)) {
+    LOG_ERROR("M4: C_ROMCP out of bounds (dest=0x"
+              << std::hex << dest << " src=0x" << src << std::dec
+              << " size=" << size << ")");
     respond_error();
     return;
   }
 
-  memmove(rom + dest_off, rom + src_off, size);
-  LOG_DEBUG("M4: C_ROMCP 0x" << std::hex << src_off << " -> 0x" << dest_off
-                             << " size=" << std::dec << size);
+  // The response window is the Device's, not the image's: |SNA copies the
+  // answer to its last read out of there.
+  std::vector<uint8_t> bytes(rom + src, rom + src + size);
+  for (size_t i = 0; i < size; i++) {
+    size_t const at = src + i;
+    if (at >= kResponseInRom && at - kResponseInRom < M4Board::RESPONSE_SIZE)
+      bytes[i] = g_m4board.response[at - kResponseInRom];
+  }
+  std::copy(bytes.begin(), bytes.end(), rom + dest);
+  memset(g_m4board.response, 0, sizeof(g_m4board.response));
   respond_ok();
 }
 }  // namespace
@@ -2820,7 +2742,26 @@ void cmd_config() {
 
 namespace {
 void cmd_romwrite() {
-  // C_ROMWRITE stores keyboard layout data — not needed for emulation
+  // Protocol: [size, cmd_lo, cmd_hi, dest_lo, dest_hi, size_lo, size_hi, bank,
+  //            data...]
+  // Bank 255 is the hack menu's ROM, which is not emulated (the ROM's init
+  // stores the keyboard layout there). Any other is the M4 ROM: `rom_write`
+  // means 0 but sends the size's low byte.
+  if (g_m4board.cmd_buf.size() < 8) {
+    respond_error();
+    return;
+  }
+  byte* rom = memmap_ROM[g_m4board.rom_slot];
+  if (rom != nullptr && g_m4board.cmd_buf[7] != 255) {
+    size_t const size =
+        std::min<size_t>(get_le16(5), g_m4board.cmd_buf.size() - 8);
+    size_t dest = 0;
+    if (!rom_range(get_le16(3), size, dest)) {
+      respond_error();
+      return;
+    }
+    std::copy_n(g_m4board.cmd_buf.begin() + 8, size, rom + dest);
+  }
   respond_ok();
 }
 }  // namespace
@@ -2955,6 +2896,8 @@ void m4board_reset() {
   g_m4board.last_filename.clear();
   g_m4board.cmd_count = 0;
   g_m4board.network_enabled = true;  // |WIFI,0 resets on power cycle
+  g_m4board.download.clear();
+  g_transfer.cancel();
   m4_close_all_sockets();
 }
 
@@ -2966,8 +2909,34 @@ void m4board_cleanup() {
       open_file = nullptr;
     }
   }
+  g_transfer.cancel();
   m4_close_all_sockets();
 }
+
+bool m4board_busy() { return g_transfer.active(); }
+
+bool m4board_poll() {
+  m4net::Result result;
+  if (!g_transfer.finished(result)) return false;
+  respond_transfer(result);
+  return true;
+}
+
+void m4board_socket_info(uint8_t out[M4Board::SOCKINFO_SIZE]) {
+  poll_lookup();
+  for (int slot = 1; slot < M4Board::MAX_SOCKETS; slot++) poll_socket(slot);
+  memset(out, 0, M4Board::SOCKINFO_SIZE);
+  for (const auto& info : g_m4board.sock_info) {
+    out[0] = info.status;
+    out[1] = info.last_cmd;
+    put_le16(out + 2, info.received);
+    put_le32(out + 4, info.ip);
+    put_le16(out + 8, info.port);
+    out += 16;
+  }
+}
+
+bool m4board_take_reset_request() { return g_reset_wanted.exchange(false); }
 
 void m4board_data_out(byte val) { g_m4board.cmd_buf.push_back(val); }
 
@@ -2985,7 +2954,9 @@ void m4board_execute() {
 
   LOG_DEBUG("M4: exec cmd=0x" << std::hex << cmd << std::dec);
 
-  memset(g_m4board.response, 0, M4Board::RESPONSE_SIZE);
+  g_transfer.cancel();  // its command is over: there is a new one
+  // C_ROMCP can copy from the answer to the command before it.
+  if (cmd != C_ROMCP) memset(g_m4board.response, 0, M4Board::RESPONSE_SIZE);
   g_m4board.response_len = 0;
 
   // Activity tracking
@@ -3174,9 +3145,8 @@ void m4board_write_response(byte* rom_base) {
   if (!rom_base || g_m4board.response_len == 0) return;
   // Write response at offset &2800 within the ROM (maps to &E800 in CPC address
   // space) The M4 ROM link table at &FF02 points to &E800 = ROM base + &2800
-  int const offset = 0x2800;
   int const len = std::min(g_m4board.response_len, M4Board::RESPONSE_SIZE);
-  memcpy(rom_base + offset, g_m4board.response, len);
+  memcpy(rom_base + kResponseInRom, g_m4board.response, len);
 }
 
 std::string m4board_find_rom(const std::string& rom_path,
@@ -3194,6 +3164,9 @@ std::string m4board_find_rom(const std::string& rom_path,
 
 void m4board_load_rom(byte** rom_map, const std::string& rom_path,
                       const std::string& resources_path) {
+  // The machine is being built: |M4ROMOFF ends here, as at power on.
+  g_m4board.rom_off = false;
+  g_reset_wanted.store(false);
   if (!g_m4board.enabled) return;
 
   int const slot = g_m4board.rom_slot;
