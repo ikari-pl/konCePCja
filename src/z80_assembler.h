@@ -53,6 +53,20 @@ class Z80Assembler {
   // Whether an uppercased word is an assembler directive (ORG, DEFB, ...).
   static bool is_directive(const std::string& mnemonic);
 
+  // The label a statement starts with; no name when it has none. `statement`
+  // has no blanks in front and no comment.
+  struct Label {
+    std::string name;
+    std::size_t end = 0;  // where the rest of the statement starts
+    bool colon = false;   // a ':' marks it, which `end` is behind
+  };
+  static Label split_label(const std::string& statement);
+
+  // The end of the quoted text that opens at s[i], or i when none does. An
+  // apostrophe right after a letter or digit belongs to the word (AF'), and one
+  // with no partner is a character literal without its closing quote.
+  static std::size_t quoted_end(const std::string& s, std::size_t i);
+
  private:
   struct Line {
     int number = 0;  // 1-based source line number

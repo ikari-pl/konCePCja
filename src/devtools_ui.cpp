@@ -4564,34 +4564,6 @@ bool asm_is_register(const std::string& w) {
 }
 }  // namespace
 
-// Whether a line that starts with this word starts with an operation, not a
-// label: the words Z80Assembler::parse() takes for one.
-namespace {
-bool asm_is_operation(const std::string& w) {
-  std::string u = w;
-  asm_upper(u);
-  return z80_is_mnemonic_keyword(u) || Z80Assembler::is_directive(u);
-}
-}  // namespace
-
-// The end of the quoted text that opens at s[i], or i when none does. An
-// apostrophe right after a letter or digit belongs to the word (AF'), and one
-// with no partner is a character literal without its closing quote.
-namespace {
-size_t asm_quoted_end(const std::string& s, size_t i) {
-  char const q = s[i];
-  if (q == '"') {
-    size_t const close = s.find(q, i + 1);
-    return close == std::string::npos ? s.size() : close + 1;
-  }
-  if (q != '\'' || (i > 0 && isalnum(static_cast<unsigned char>(s[i - 1]))))
-    return i;
-  if (i + 2 < s.size() && s[i + 2] == q) return i + 3;  // one character
-  size_t const close = s.find(q, i + 1);
-  return close == std::string::npos ? std::min(i + 2, s.size()) : close + 1;
-}
-}  // namespace
-
 // Uppercase register names within an operands string, leave other tokens and
 // quoted text alone
 namespace {
@@ -4600,7 +4572,7 @@ std::string asm_upper_registers(const std::string& ops) {
   result.reserve(ops.size());
   size_t i = 0;
   while (i < ops.size()) {
-    if (size_t const end = asm_quoted_end(ops, i); end > i) {
+    if (size_t const end = Z80Assembler::quoted_end(ops, i); end > i) {
       result.append(ops, i, end - i);
       i = end;
       continue;
@@ -4676,7 +4648,7 @@ std::string asm_format_line(const std::string& line) {
       semi = j;
       break;
     }
-    size_t const end = asm_quoted_end(work, j);
+    size_t const end = Z80Assembler::quoted_end(work, j);
     j = end > j ? end : j + 1;
   }
   if (semi != std::string::npos) {
@@ -4688,27 +4660,16 @@ std::string asm_format_line(const std::string& line) {
     work.pop_back();
 
   // Tokenize work
-  // If first char is not whitespace, the first token is a label, unless it is
-  // an operation: the assembler takes those at column 0 too.
+  // At column 0 a label can come first, by the assembler's own rules.
   size_t pos = 0;
-  if (pos < work.size() && !isspace(static_cast<unsigned char>(work[pos]))) {
-    size_t end = pos;
-    while (end < work.size() &&
-           !isspace(static_cast<unsigned char>(work[end])) &&
-           work[end] != '"' && work[end] != '\'' &&
-           (work[end] == ':' || end == pos || work[end - 1] != ':'))
-      ++end;
-    label = work.substr(pos, end - pos);
-    if (asm_is_operation(label)) {
-      label.clear();
-    } else {
-      pos = end;
-      // Strip the trailing colon (a label marker, not part of the name),
-      // unless the name would then read as an operation
-      if (!label.empty() && label.back() == ':' &&
-          !asm_is_operation(label.substr(0, label.size() - 1)))
-        label.pop_back();
-    }
+  if (first_nonspace == 0) {
+    Z80Assembler::Label const found = Z80Assembler::split_label(work);
+    label = found.name;
+    pos = found.end;
+    // The colon goes, unless the name is not read as a label without it.
+    if (found.colon &&
+        Z80Assembler::split_label(label + " " + work.substr(pos)).name != label)
+      label += ':';
   }
   // Skip whitespace
   while (pos < work.size() && isspace(static_cast<unsigned char>(work[pos])))

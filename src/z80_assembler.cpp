@@ -60,11 +60,7 @@ bool is_label_char(char c) {
 }
 }  // namespace
 
-// The end of the quoted text that opens at s[i], or i when none does. An
-// apostrophe right after a letter or digit belongs to the word (AF'), and one
-// with no partner is a character literal without its closing quote.
-namespace {
-size_t quoted_end(const std::string& s, size_t i) {
+size_t Z80Assembler::quoted_end(const std::string& s, size_t i) {
   char const q = s[i];
   if (q == '"') {
     size_t const close = s.find(q, i + 1);
@@ -77,6 +73,7 @@ size_t quoted_end(const std::string& s, size_t i) {
   return close == std::string::npos ? std::min(i + 2, s.size()) : close + 1;
 }
 
+namespace {
 // Split at every `sep` outside quotes and parentheses; the parts are trimmed.
 // Statements, operands and data items all go through here, so both passes see
 // the same ones.
@@ -85,7 +82,7 @@ std::vector<std::string> split_top_level(const std::string& s, char sep) {
   int depth = 0;
   size_t start = 0;
   for (size_t i = 0; i < s.size();) {
-    if (size_t const end = quoted_end(s, i); end > i) {
+    if (size_t const end = Z80Assembler::quoted_end(s, i); end > i) {
       i = end;
       continue;
     }
@@ -105,7 +102,8 @@ std::vector<std::string> split_top_level(const std::string& s, char sep) {
 // between the quotes.
 bool quoted_string(const std::string& item, std::string& text) {
   if (item.size() < 2 || (item[0] != '"' && item[0] != '\'') ||
-      item.back() != item[0] || quoted_end(item, 0) != item.size())
+      item.back() != item[0] ||
+      Z80Assembler::quoted_end(item, 0) != item.size())
     return false;
   text = item.substr(1, item.size() - 2);
   return true;
@@ -228,7 +226,7 @@ bool tokenize_expr(const std::string& expr, std::vector<ExprToken>& tokens,
 
       // Character literal: 'A', 'A or "A"
       if (c == '\'' || c == '"') {
-        size_t const end = quoted_end(expr, i);
+        size_t const end = Z80Assembler::quoted_end(expr, i);
         if (end == i) {
           error = std::string("unexpected character '") + c + "' in expression";
           return false;
@@ -526,6 +524,36 @@ bool is_statement_word(const std::string& word) {
 }
 }  // namespace
 
+Z80Assembler::Label Z80Assembler::split_label(const std::string& statement) {
+  if (statement.empty() ||
+      (!isalpha(static_cast<unsigned char>(statement[0])) &&
+       statement[0] != '_' && statement[0] != '.'))
+    return {};
+  size_t end = 0;
+  while (end < statement.size() && is_label_char(statement[end])) end++;
+  std::string const name = statement.substr(0, end);
+  std::string const word = to_upper(name);
+  std::string const after = trim(statement.substr(end));
+  std::string const next =
+      to_upper(after.substr(0, after.find_first_of(" \t:")));
+
+  // "text" is also a common name: a directive only with data after it.
+  bool const operation =
+      (is_directive(word) || z80_is_mnemonic_keyword(word)) &&
+      (word != "TEXT" || (!next.empty() && !is_statement_word(next)));
+
+  // A colon right behind it makes it a label, whatever the word is
+  if (!after.empty() && after[0] == ':' &&
+      (statement[end] == ':' || !operation))
+    return {name, statement.find(':', end) + 1, true};
+  // Without one, a label stands alone or before an operation. Anything else is
+  // a misspelt or unsupported operation, reported as such.
+  if (!operation &&
+      (name[0] == '.' || after.empty() || is_statement_word(next)))
+    return {name, end, false};
+  return {};
+}
+
 std::vector<Z80Assembler::Line> Z80Assembler::parse(const std::string& source) {
   std::vector<Line> lines;
   std::istringstream stream(source);
@@ -548,39 +576,10 @@ std::vector<Z80Assembler::Line> Z80Assembler::parse(const std::string& source) {
     std::string rest = trim(raw_line);
     if (rest.empty()) continue;
 
-    // Extract label (if any)
-    std::string label;
-    bool bare = false;
-
-    if (isalpha(static_cast<unsigned char>(rest[0])) || rest[0] == '_' ||
-        rest[0] == '.') {
-      size_t end = 0;
-      while (end < rest.size() && is_label_char(rest[end])) end++;
-      std::string const candidate = rest.substr(0, end);
-      std::string const word = to_upper(candidate);
-      std::string const after = trim(rest.substr(end));
-      std::string const next =
-          to_upper(after.substr(0, after.find_first_of(" \t:")));
-
-      // "text" is also a common name: a directive only with data after it.
-      bool const operation =
-          (is_directive(word) || z80_is_mnemonic_keyword(word)) &&
-          (word != "TEXT" || (!next.empty() && !is_statement_word(next)));
-
-      if (!after.empty() && after[0] == ':' &&
-          (rest[end] == ':' || !operation)) {
-        // A colon right behind it makes it a label, whatever the word is
-        label = candidate;
-        rest = trim(after.substr(1));
-      } else if (!operation && (candidate[0] == '.' || after.empty() ||
-                                is_statement_word(next))) {
-        // Without one, a label stands alone or before an operation. Anything
-        // else is a misspelt or unsupported operation, reported as such.
-        label = candidate;
-        bare = after.empty() && candidate[0] != '.';
-        rest = after;
-      }
-    }
+    Label const label = split_label(rest);
+    rest = trim(rest.substr(label.end));
+    bool const bare = !label.name.empty() && !label.colon && rest.empty() &&
+                      label.name[0] != '.';
 
     // Handle ':' statement separator
     std::vector<std::string> const statements = split_top_level(rest, ':');
@@ -589,7 +588,7 @@ std::vector<Z80Assembler::Line> Z80Assembler::parse(const std::string& source) {
       Line line;
       line.number = line_num;
       if (si == 0) {
-        line.label = label;
+        line.label = label.name;
         line.bare_label = bare;
       }
       if (stmt.empty() && line.label.empty()) continue;
@@ -1182,7 +1181,7 @@ namespace {
 // The words of an operand field outside quotes, as symbol keys.
 void collect_words(const std::string& operands, std::set<std::string>& words) {
   for (size_t i = 0; i < operands.size();) {
-    size_t end = quoted_end(operands, i);
+    size_t end = Z80Assembler::quoted_end(operands, i);
     if (end == i) {
       while (end < operands.size() && is_label_char(operands[end])) end++;
       if (end > i) words.insert(symbol_key(operands.substr(i, end - i)));

@@ -1747,6 +1747,13 @@ TEST_F(DevToolsRenderTest, AssemblerFormatLeavesQuotedTextAlone) {
       {"\"a b\"", "\"a b\""},
       {"ret", "                RET"},
       {"inc: ld a,b", "inc:            LD      A,B"},
+      {"macro foo", "                MACRO   foo"},
+      {"read ld a,b", "read            LD      A,B"},
+      {"text ld a,b", "text            LD      A,B"},
+      {"text: db 1", "text            DB      1"},
+      {"text \"a b\"", "                TEXT    \"a b\""},
+      {"msg: foo b", "msg:            FOO     B"},
+      {".loop : ld a,b", ".loop           LD      A,B"},
   };
   std::string typed;
   std::string want;
