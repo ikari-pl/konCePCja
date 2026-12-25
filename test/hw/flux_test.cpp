@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -442,4 +443,138 @@ TEST(Flux, Stage3RevolutionsCarryTheirOwnData) {
                         t0.sec[4].len),
             0)
       << "rev 2 = capture 0 again";
+}
+
+// ------------------------------------------------- what a turn really holds --
+
+namespace {
+
+// Bitcells as one flux revolution.
+std::vector<uint32_t> turn(const std::vector<uint8_t>& bits) {
+  Prng rng(1);
+  return bits_to_flux(bits, 80.0, 0.0, &rng);
+}
+
+FluxTrack decode_rev(const std::vector<uint8_t>& scp, uint8_t rev,
+                     std::vector<uint8_t>& payload) {
+  FluxTrack track{};
+  payload.assign(FLUX_TRACK_PAYLOAD, 0);
+  EXPECT_EQ(flux_decode_track_rev(scp.data(), scp.size(), 0, rev, &track,
+                                  payload.data(), payload.size()),
+            0);
+  return track;
+}
+
+// The track turned so that its index falls `at` bitcells into it. The cut is
+// moved to a transition, so that the ends join as they do on a disc.
+std::vector<uint8_t> with_index_at(std::vector<uint8_t> bits, size_t at) {
+  while (bits[at - 1] == 0) at++;
+  std::rotate(bits.begin(), bits.begin() + static_cast<long>(at), bits.end());
+  return bits;
+}
+
+}  // namespace
+
+// The "8k Speedlock" layout: one size-6 sector, longer than the track itself.
+TEST(Flux, ASizeSixSectorIsReadOnPastTheIndexWithACrcError) {
+  std::vector<uint8_t> data(6100);
+  for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i);
+  const std::vector<uint8_t> bits = track_bits({{0, 0, 0xC1, 6, data}});
+  const std::vector<uint8_t> scp = build_scp({{turn(bits)}});
+
+  std::vector<uint8_t> payload;
+  const FluxTrack track = decode_rev(scp, 0, payload);
+  ASSERT_EQ(track.count, 1);
+  EXPECT_EQ(track.sec[0].len, 8192);
+  EXPECT_EQ(track.sec[0].st1, 0x20);
+  EXPECT_EQ(track.sec[0].st2, 0x20);
+  EXPECT_TRUE(std::equal(data.begin(), data.end(), payload.begin()));
+
+  std::vector<uint8_t> dsk;
+  ASSERT_GT(convert(scp, dsk), 0);
+  const uint8_t* th = dsk_track(dsk, 0);
+  EXPECT_EQ(th[0x15], 1);
+  EXPECT_EQ(th[0x18 + 6] | (th[0x18 + 7] << 8), 8192);
+}
+
+TEST(Flux, ASectorAcrossTheIndexIsWholeInEveryRevolution) {
+  const std::vector<uint8_t> data(512, 0x3C);
+  const std::vector<uint8_t> bits =
+      with_index_at(track_bits({{0, 0, 0xC1, 2, data}, {0, 0, 0xC2, 2, data}}),
+                    16 * (146 + 60 + 100));
+  for (const size_t revs : {1u, 2u, 3u}) {
+    const std::vector<uint8_t> scp =
+        build_scp({std::vector<std::vector<uint32_t>>(revs, turn(bits))});
+    for (uint8_t rev = 0; rev < revs; ++rev) {
+      std::vector<uint8_t> payload;
+      const FluxTrack track = decode_rev(scp, rev, payload);
+      ASSERT_EQ(track.count, 2) << revs << " revolutions, " << int{rev};
+      EXPECT_EQ(track.sec[1].chrn[2], 0xC1) << "the last ID before the index";
+      EXPECT_EQ(track.sec[1].st1, 0);
+      EXPECT_EQ(std::memcmp(payload.data() + track.sec[1].off, data.data(),
+                            data.size()),
+                0);
+    }
+  }
+}
+
+// The last captured turn has no successor in the file. A sector that crosses
+// the index there is read from the turn before.
+TEST(Flux, ASectorBrokenAtTheEndOfTheCaptureComesFromTheTurnBefore) {
+  const std::vector<uint8_t> data(512, 0x3C);
+  const std::vector<uint8_t> bits =
+      with_index_at(track_bits({{0, 0, 0xC1, 2, data}}), 16 * (146 + 60 + 100));
+  // The capture began a bitcell late, so turn 0 does not join on to turn 1.
+  std::vector<uint32_t> late = turn(bits);
+  late[0] += 80;
+  const std::vector<uint8_t> scp = build_scp({{late, turn(bits)}});
+  std::vector<uint8_t> payload;
+  const FluxTrack track = decode_rev(scp, 1, payload);
+  ASSERT_EQ(track.count, 1);
+  EXPECT_EQ(track.sec[0].st1, 0);
+  EXPECT_EQ(
+      std::memcmp(payload.data() + track.sec[0].off, data.data(), data.size()),
+      0);
+}
+
+TEST(Flux, SectorsWithTheSameIdStaySeparate) {
+  const std::vector<uint8_t> a(512, 0xAA), b(512, 0xBB);
+  const std::vector<uint8_t> bits =
+      track_bits({{0, 0, 0xC1, 2, a}, {0, 0, 0xC2, 2, a}, {0, 0, 0xC1, 2, b}});
+  const std::vector<uint8_t> scp = build_scp({{turn(bits), turn(bits)}});
+  std::vector<uint8_t> payload;
+  const FluxTrack track = decode_rev(scp, 0, payload);
+  ASSERT_EQ(track.count, 3);
+  EXPECT_EQ(track.sec[2].chrn[2], 0xC1);
+  EXPECT_EQ(payload[track.sec[0].off], 0xAA);
+  EXPECT_EQ(payload[track.sec[2].off], 0xBB);
+
+  std::vector<uint8_t> dsk;
+  FluxWeakReport weak;
+  ASSERT_GT(convert(scp, dsk, &weak), 0);
+  EXPECT_EQ(dsk_track(dsk, 0)[0x15], 3);
+  EXPECT_EQ(weak.count, 0) << "each copy is compared with its own second turn";
+}
+
+TEST(Flux, AnIdWithoutADataFieldIsKeptForReadId) {
+  const std::vector<uint8_t> data(512, 0x11);
+  std::vector<uint8_t> bits =
+      track_bits({{0, 0, 0xC1, 2, data}, {0, 0, 0xC2, 2, data}});
+  // Wipe the sync marks of the first data field.
+  const size_t dam = 16 * (146 + 22 + 22 + 12);
+  std::fill_n(bits.begin() + static_cast<long>(dam), 48, uint8_t{0});
+  const std::vector<uint8_t> scp = build_scp({{turn(bits)}});
+  std::vector<uint8_t> payload;
+  const FluxTrack track = decode_rev(scp, 0, payload);
+  ASSERT_EQ(track.count, 2);
+  EXPECT_EQ(track.sec[0].chrn[2], 0xC1);
+  EXPECT_EQ(track.sec[0].len, 0);
+  EXPECT_EQ(track.sec[0].st1, 0x01) << "Missing Address Mark";
+  EXPECT_EQ(track.sec[0].st2, 0x01) << "... in the data field";
+  EXPECT_EQ(track.sec[1].len, 512);
+
+  std::vector<uint8_t> dsk;
+  ASSERT_GT(convert(scp, dsk), 0);
+  EXPECT_EQ(std::memcmp(dsk.data(), "EXTENDED", 8), 0);
+  EXPECT_EQ(dsk_track(dsk, 0)[0x100], 0x11) << "C2's data comes first";
 }

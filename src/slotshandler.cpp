@@ -571,11 +571,26 @@ int dsk_parse(FILE* pfile, t_drive* drive) {
   return 0;
 }
 
+// Parses into a drive of its own first, so that the caller's keeps its disc
+// when the image is refused, and gives up all its tracks when it is not.
+int dsk_replace(FILE* pfile, t_drive* drive) {
+  auto parsed = std::make_unique<t_drive>();
+  int const rc = dsk_parse(pfile, parsed.get());
+  if (rc != 0) {
+    dsk_eject_host(parsed.get());
+    return rc;
+  }
+  parsed->current_track = drive->current_track;
+  dsk_eject_host(drive);
+  *drive = *parsed;  // the track buffers move along
+  return 0;
+}
+
 }  // namespace
 
 int dsk_load(FILE* pfile, t_drive* drive) {
   LOG_DEBUG("Loading disk");
-  int const rc = dsk_parse(pfile, drive);
+  int const rc = dsk_replace(pfile, drive);
   if (rc != 0) dsk_eject(drive);
   return rc;
 }
@@ -620,23 +635,13 @@ int dsk_load_bytes(const uint8_t* data, size_t len, t_drive* drive) {
     return ERR_DSK_INVALID;
   }
 
-  // Parse into a scratch drive so a failed parse cannot empty the caller's
-  // existing host view (pull used to eject-then-parse).
-  auto parsed = std::make_unique<t_drive>();
-  int const rc = dsk_parse(pfile, parsed.get());
-  const bool closed = fclose(pfile) == 0;
+  int const rc = dsk_replace(pfile, drive);
+  fclose(pfile);
   if (!named.empty()) {
     std::error_code ec;
     std::filesystem::remove(named, ec);
   }
-  if (rc != 0 || !closed) {
-    dsk_eject_host(parsed.get());
-    return rc != 0 ? rc : ERR_DSK_INVALID;
-  }
-  dsk_eject_host(drive);
-  *drive = *parsed;
-  *parsed = t_drive{};  // ownership of track buffers moved to *drive
-  return 0;
+  return rc;
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other

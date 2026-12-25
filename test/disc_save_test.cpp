@@ -909,7 +909,8 @@ TEST_F(DiscSaveTest, ADumpKeptBecauseItWouldLosePartsStaysLeftAlone) {
   const Bytes dump = scp_from_mfm_tracks(tracks);
   put(path("d.scp"), dump);
   load(0, path("d.scp"));
-  write(0, 39, 77);  // a host edit rewrites every track
+  write(0, 39, 77);
+  fdc_media_mark_dirty_unit(subcycle_bridge_fdc(), 0);  // every track
   {
     const ScopedFileSizeLimit full(4096);
     ASSERT_TRUE(full.active());

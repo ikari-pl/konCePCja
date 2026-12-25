@@ -1,6 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "koncepcja.h"
 #include "slotshandler.h"
@@ -302,6 +307,54 @@ TEST(SlotHandlerTest, serializeUnnamedDiskFormatReturnsEmptyString) {
 
 // The PicoGX names its save file after the zip member file_load() took, so
 // both must count the same members: a zip with a.cpr and b.xpr has two.
+// Every sector a track header has room for, on both sides.
+TEST(SlotHandlerTest, diskFormatKeepsTheIdsOfTheLongestTrack) {
+  std::string text = "big,40,2,29,1,82,229";
+  for (int id = 1; id <= 2 * DSK_SECTORMAX; ++id)
+    text += "," + std::to_string(id);
+  const t_disk_format format = parseDiskFormat(text);
+  ASSERT_EQ("big", format.label);
+  EXPECT_EQ(17, format.sector_ids[0][16]);
+  EXPECT_EQ(30, format.sector_ids[1][0]);
+  EXPECT_EQ(58, format.sector_ids[1][28]);
+  EXPECT_EQ(text, serializeDiskFormat(format));
+}
+
+// An archive member comes as an open file. The disc it replaces must go whole.
+TEST(SlotHandlerTest, loadingADiscFromAnOpenFileDropsTheOldOne) {
+  const auto image = [](int tracks) {
+    std::vector<uint8_t> dsk(0x100, 0);
+    std::memcpy(dsk.data(), "MV - CPCEMU Disk-File\r\nDisk-Info\r\n", 34);
+    dsk[0x30] = static_cast<uint8_t>(tracks);
+    dsk[0x31] = 1;
+    dsk[0x33] = 3;
+    for (int t = 0; t < tracks; ++t) {
+      std::vector<uint8_t> track(0x300, 0xE5);
+      std::memset(track.data(), 0, 0x100);
+      std::memcpy(track.data(), "Track-Info\r\n", 12);
+      track[0x14] = 2;
+      track[0x15] = 1;
+      track[0x1B] = 2;
+      dsk.insert(dsk.end(), track.begin(), track.end());
+    }
+    return dsk;
+  };
+  auto drive = std::make_unique<t_drive>();
+  for (const int tracks : {42, 40}) {
+    const std::vector<uint8_t> dsk = image(tracks);
+    FILE* file = tmpfile();
+    if (file == nullptr) GTEST_SKIP() << "no temporary file here";
+    ASSERT_EQ(dsk.size(), fwrite(dsk.data(), 1, dsk.size(), file));
+    rewind(file);
+    EXPECT_EQ(0, dsk_load(file, drive.get()));
+    fclose(file);
+  }
+  EXPECT_EQ(40u, drive->tracks);
+  EXPECT_NE(nullptr, drive->track[39][0].data);
+  EXPECT_EQ(nullptr, drive->track[41][0].data);
+  dsk_eject_host(drive.get());
+}
+
 TEST(SlotHandlerTest, slotArchiveEntryCountsEveryCartridgeMember) {
   t_slot slot{DRIVE::CARTRIDGE, "test/cartridge/cpr_and_xpr.zip", 0};
   EXPECT_EQ("a.cpr", slot_archive_entry(slot));

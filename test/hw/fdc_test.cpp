@@ -1,5 +1,5 @@
 /* fdc_test.cpp — the µPD765A FDC Device: MSR handshake, motor latch, seeks +
- * SENSE INTERRUPT, READ ID, READ DATA (single and multi-sector), the V1 stubs,
+ * SENSE INTERRUPT, READ ID, READ DATA (single and multi-sector), READ TRACK,
  * DSK/EDSK parsing, and the integration acid test: the real CPC6128 firmware +
  * AMSDOS cataloguing an in-memory disc. See docs/hardware/fdc-device.md. */
 
@@ -7,13 +7,16 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <vector>
 
+#include "flux_synth.h"
 #include "hw/board.h"
 #include "hw/crtc.h"
 #include "hw/gate_array.h"
@@ -860,6 +863,358 @@ TEST(Fdc, FormatThatCannotFitTheDskBlockIsNotWritable) {
   EXPECT_EQ(fdc_media_dirty(&rig.dev), 0);
 }
 
+// ---------------------------------------- marks, copies, tracks and growth --
+
+namespace {
+
+struct EdskSector {
+  uint8_t r, n, st1, st2;
+  std::vector<uint8_t> stored;
+};
+
+// One side; an empty track has no block in the image.
+std::vector<uint8_t> build_edsk_of(
+    const std::vector<std::vector<EdskSector>>& tracks) {
+  std::vector<uint8_t> d(0x100, 0);
+  std::memcpy(d.data(), "EXTENDED CPC DSK File\r\nDisk-Info\r\n", 34);
+  d[0x30] = static_cast<uint8_t>(tracks.size());
+  d[0x31] = 1;
+  for (size_t t = 0; t < tracks.size(); ++t) {
+    if (tracks[t].empty()) continue;
+    std::vector<uint8_t> block(0x100, 0);
+    std::memcpy(block.data(), "Track-Info\r\n", 12);
+    block[0x10] = static_cast<uint8_t>(t);
+    block[0x14] = 2;
+    block[0x15] = static_cast<uint8_t>(tracks[t].size());
+    for (size_t i = 0; i < tracks[t].size(); ++i) {
+      const EdskSector& sec = tracks[t][i];
+      const uint8_t info[8] = {static_cast<uint8_t>(t),
+                               0,
+                               sec.r,
+                               sec.n,
+                               sec.st1,
+                               sec.st2,
+                               static_cast<uint8_t>(sec.stored.size()),
+                               static_cast<uint8_t>(sec.stored.size() >> 8)};
+      std::memcpy(&block[0x18 + (8 * i)], info, 8);
+      block.insert(block.end(), sec.stored.begin(), sec.stored.end());
+    }
+    block.resize((block.size() + 0xFF) & ~size_t{0xFF});
+    d[0x34 + t] = static_cast<uint8_t>(block.size() >> 8);
+    d.insert(d.end(), block.begin(), block.end());
+  }
+  return d;
+}
+
+std::vector<uint8_t> filled(size_t n, uint8_t v) {
+  return std::vector<uint8_t>(n, v);
+}
+
+// Everything the command transfers, then its 7 result bytes.
+struct Transfer {
+  std::vector<uint8_t> data;
+  std::vector<uint8_t> result;
+};
+Transfer transfer(FdcRig& rig, std::initializer_list<uint8_t> cmd) {
+  command(rig, cmd);
+  Transfer t;
+  FdcRegs f{};
+  while (wait_rqm(rig)) {
+    fdc_peek(&rig.dev, &f);
+    if (f.phase != 1) break;
+    t.data.push_back(io_read(rig, kData));
+  }
+  t.result = read_result(rig, 7);
+  t.result.resize(7);
+  return t;
+}
+
+uint8_t* grow_vector(void* ctx, size_t len) {
+  auto* v = static_cast<std::vector<uint8_t>*>(ctx);
+  v->resize(len);
+  return v->data();
+}
+
+// FORMAT of the track under the head: `count` sectors from R = 1 on.
+std::vector<uint8_t> format_track(FdcRig& rig, uint8_t track, uint8_t n,
+                                  uint8_t count, uint8_t fill) {
+  command(rig, {0x4D, 0x00, n, count, 0x2A, fill});
+  std::vector<uint8_t> ids;
+  for (int i = 0; i < count; ++i)
+    ids.insert(ids.end(), {track, 0, static_cast<uint8_t>(1 + i), n});
+  feed_bytes(rig, ids);
+  std::vector<uint8_t> r = read_result(rig, 7);
+  r.resize(7);
+  return r;
+}
+
+void seek(FdcRig& rig, uint8_t track) {
+  command(rig, {0x03, 0xF1, 0x03});  // SPECIFY: 2 ms a step
+  command(rig, {0x0F, 0x00, track});
+  spin_ms(rig, 210);
+  command(rig, {0x08});
+  read_result(rig, 2);
+}
+
+}  // namespace
+
+TEST(Fdc, AWeakSectorReturnsItsStoredCopiesInTurn) {
+  std::vector<uint8_t> copies = filled(512, 0xA1);
+  for (const uint8_t v : {0xA2, 0xA3}) copies.insert(copies.end(), 512, v);
+  std::vector<uint8_t> dsk =
+      build_edsk_of({{{0xC1, 2, 0, 0, filled(512, 0x11)},
+                      {0xC2, 2, 0x20, 0x20, copies},
+                      {0xC3, 2, 0, 0, filled(512, 0x33)}}});
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  for (const uint8_t want : {0xA1, 0xA2, 0xA3, 0xA1}) {
+    const Transfer t =
+        transfer(rig, {0x46, 0, 0, 0, 0xC2, 2, 0xC2, 0x2A, 0xFF});
+    EXPECT_EQ(t.data, filled(512, want));
+    EXPECT_EQ(t.result[1], 0x20);
+  }
+  // A write replaces every copy, and its new CRC is good.
+  command(rig, {0x45, 0, 0, 0, 0xC2, 2, 0xC2, 0x2A, 0xFF});
+  feed_bytes(rig, filled(512, 0x77));
+  read_result(rig, 7);
+  for (int i = 0; i < 3; ++i) {
+    const Transfer t =
+        transfer(rig, {0x46, 0, 0, 0, 0xC2, 2, 0xC2, 0x2A, 0xFF});
+    EXPECT_EQ(t.data, filled(512, 0x77));
+    EXPECT_EQ(t.result[1], 0x80);
+  }
+  EXPECT_EQ(transfer(rig, {0x46, 0, 0, 0, 0xC3, 2, 0xC3, 0x2A, 0xFF}).data,
+            filled(512, 0x33))
+      << "the sector behind the copies";
+}
+
+TEST(Fdc, DeletedDataMarksDecideWhatIsReadAndSkipped) {
+  std::vector<uint8_t> dsk =
+      build_edsk_of({{{0xC3, 2, 0, 0x40, filled(512, 0x33)},
+                      {0xC4, 2, 0, 0, filled(512, 0x44)}}});
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+
+  // READ DATA without SK: the deleted sector is transferred and ends it.
+  Transfer t = transfer(rig, {0x46, 0, 0, 0, 0xC3, 2, 0xC4, 0x2A, 0xFF});
+  EXPECT_EQ(t.data, filled(512, 0x33));
+  EXPECT_EQ(t.result, (std::vector<uint8_t>{0, 0, 0x40, 0, 0, 0xC3, 2}));
+  // With SK it is passed over.
+  t = transfer(rig, {0x66, 0, 0, 0, 0xC3, 2, 0xC4, 0x2A, 0xFF});
+  EXPECT_EQ(t.data, filled(512, 0x44));
+  EXPECT_EQ(t.result, (std::vector<uint8_t>{0x40, 0x80, 0x40, 0, 0, 0xC4, 2}));
+  // Nothing but skipped sectors.
+  t = transfer(rig, {0x66, 0, 0, 0, 0xC3, 2, 0xC3, 0x2A, 0xFF});
+  EXPECT_TRUE(t.data.empty());
+  EXPECT_EQ(t.result, (std::vector<uint8_t>{0x40, 0x80, 0x40, 0, 0, 0xC3, 2}));
+
+  // READ DELETED DATA is the mirror image.
+  t = transfer(rig, {0x4C, 0, 0, 0, 0xC3, 2, 0xC3, 0x2A, 0xFF});
+  EXPECT_EQ(t.data, filled(512, 0x33));
+  EXPECT_EQ(t.result, (std::vector<uint8_t>{0x40, 0x80, 0, 0, 0, 0xC3, 2}));
+  t = transfer(rig, {0x4C, 0, 0, 0, 0xC4, 2, 0xC4, 0x2A, 0xFF});
+  EXPECT_EQ(t.data, filled(512, 0x44));
+  EXPECT_EQ(t.result[2], 0x40);
+}
+
+TEST(Fdc, AWriteReplacesTheOldMarkAndCrc) {
+  std::vector<uint8_t> dsk =
+      build_edsk_of({{{0xC5, 2, 0x20, 0x20, filled(512, 0x55)},
+                      {0xC6, 2, 0, 0x40, filled(512, 0x66)}}});
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  for (const uint8_t r : {uint8_t{0xC5}, uint8_t{0xC6}}) {
+    const std::vector<uint8_t> good = {0x40, 0x80, 0, 0, 0, r, 2};
+    command(rig, {0x45, 0, 0, 0, r, 2, r, 0x2A, 0xFF});
+    feed_bytes(rig, filled(512, 0x99));
+    EXPECT_EQ(read_result(rig, 7), good) << "the write itself";
+    const Transfer t = transfer(rig, {0x46, 0, 0, 0, r, 2, r, 0x2A, 0xFF});
+    EXPECT_EQ(t.data, filled(512, 0x99));
+    EXPECT_EQ(t.result, good) << "the read after it";
+  }
+  for (const size_t i : {0u, 1u}) {
+    EXPECT_EQ(dsk[0x200 - 0x100 + 0x18 + (8 * i) + 4], 0) << "ST1 in the image";
+    EXPECT_EQ(dsk[0x200 - 0x100 + 0x18 + (8 * i) + 5], 0) << "ST2 in the image";
+  }
+}
+
+TEST(Fdc, AnIdWithoutDataEndsInMissingAddressMark) {
+  std::vector<uint8_t> dsk = build_edsk_of(
+      {{{0xC1, 2, 0x01, 0x01, {}}, {0xC2, 2, 0, 0, filled(512, 0x22)}}});
+  const std::vector<uint8_t> before = dsk;
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  for (const uint8_t op : {uint8_t{0x46}, uint8_t{0x45}}) {
+    const Transfer t = transfer(rig, {op, 0, 0, 0, 0xC1, 2, 0xC1, 0x2A, 0xFF});
+    EXPECT_TRUE(t.data.empty());
+    EXPECT_EQ(t.result, (std::vector<uint8_t>{0x40, 1, 1, 0, 0, 0xC1, 2}));
+  }
+  EXPECT_EQ(dsk, before) << "a refused write stays off the next sector";
+}
+
+TEST(Fdc, ReadTrackDeliversTheFieldsInDiscOrder) {
+  std::vector<uint8_t> dsk =
+      build_edsk_of({{{0xC1, 2, 0, 0, filled(512, 0x11)},
+                      {0xC6, 2, 0, 0, filled(512, 0x66)},
+                      {0xC2, 2, 0, 0, filled(512, 0x22)}}});
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  spin(rig, 1000000);  // somewhere in the middle of the track
+  Transfer t = transfer(rig, {0x42, 0, 0, 0, 0xC1, 2, 3, 0x2A, 0xFF});
+  std::vector<uint8_t> want = filled(512, 0x11);
+  want.insert(want.end(), 512, 0x66);
+  want.insert(want.end(), 512, 0x22);
+  EXPECT_EQ(t.data, want);
+  EXPECT_EQ(t.result[0], 0x40);
+  EXPECT_EQ(t.result[1], 0x04) << "ST1: No Data, an ID was not the one asked";
+  EXPECT_EQ(t.result[2], 0x00);
+}
+
+// A longer N than the sector's reads on over the CRC and the gap, which some
+// protections look at.
+TEST(Fdc, ReadTrackReadsOnBehindTheSector) {
+  std::vector<uint8_t> dsk =
+      build_edsk_of({{{0xC1, 2, 0, 0, filled(512, 0xE5)},
+                      {0xC2, 2, 0, 0, filled(512, 0x22)}}});
+  // The same disc as a flux capture.
+  std::vector<std::vector<fluxsynth::Sector>> content = {
+      {{0, 0, 0xC1, 2, filled(512, 0xE5)}, {0, 0, 0xC2, 2, filled(512, 0x22)}}};
+  const std::vector<uint8_t> scp = fluxsynth::scp_from_sectors(content);
+  for (const bool flux : {false, true}) {
+    FdcRig rig;
+    make_fdc(rig);
+    if (flux)
+      ASSERT_EQ(fdc_attach_flux(&rig.dev, scp.data(), scp.size()), 0);
+    else
+      ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+    motor_on_ready(rig);
+    const Transfer t = transfer(rig, {0x42, 0, 0, 0, 0xC1, 5, 1, 0x2A, 0xFF});
+    ASSERT_EQ(t.data.size(), 4096u);
+    EXPECT_TRUE(std::equal(t.data.begin(), t.data.begin() + 512,
+                           filled(512, 0xE5).begin()));
+    uint16_t crc = 0xFFFF;
+    for (const uint8_t b : {0xA1, 0xA1, 0xA1, 0xFB})
+      crc = fluxsynth::crc_ccitt(crc, static_cast<uint8_t>(b));
+    for (int i = 0; i < 512; ++i) crc = fluxsynth::crc_ccitt(crc, 0xE5);
+    EXPECT_EQ(t.data[512], crc >> 8) << "flux " << flux;
+    EXPECT_EQ(t.data[513], crc & 0xFF);
+    EXPECT_EQ(t.data[514], 0x4E) << "gap 3";
+    const uint8_t next_id[] = {0, 0, 0xA1, 0xA1, 0xA1, 0xFE, 0, 0, 0xC2, 2};
+    EXPECT_NE(std::search(t.data.begin(), t.data.end(), std::begin(next_id),
+                          std::end(next_id)),
+              t.data.end())
+        << "the next sector's ID field, flux " << flux;
+    EXPECT_EQ(t.result[1] & 0x20, 0x20) << "no CRC where one was expected";
+  }
+}
+
+TEST(Fdc, LoadDropsACommandThatDoesNotExist) {
+  // In the blob: version, phase, cmd[9], cmd_len, cmd_count.
+  constexpr size_t kCmd = 2, kCmdLen = 11, kCmdCount = 12;
+  for (const uint8_t op : {0x00, 0x11, 0x1F, 0x06}) {
+    FdcRig rig;
+    make_fdc(rig);
+    std::vector<uint8_t> blob(rig.dev.state_size(rig.dev.self));
+    rig.dev.save(rig.dev.self, blob.data());
+    blob[kCmd] = op;
+    blob[kCmdLen] = 3;
+    blob[kCmdCount] = 2;
+    rig.dev.load(rig.dev.self, blob.data());
+    EXPECT_EQ(io_read(rig, kMsr), 0x80) << "back to waiting for a command";
+    command(rig, {0x04, 0x00});
+    EXPECT_EQ(read_result(rig, 1).size(), 1u);
+  }
+}
+
+TEST(Fdc, APokedMotorIsAtSpeedAndTheRestIsOver) {
+  FdcRig rig;
+  make_fdc(rig);
+  std::vector<uint8_t> dsk = build_dsk();
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  fdc_poke_mechanics(&rig.dev, 1, 3, 0);
+  EXPECT_EQ(transfer(rig, {0x46, 0, 3, 0, 0xC1, 2, 0xC1, 0x2A, 0xFF}).result[1],
+            0x80);
+  command(rig, {0x0F, 0x00, 20});  // a seek and a read under way
+  command(rig, {0x46, 0, 3, 0, 0xC1, 2, 0xC1, 0x2A, 0xFF});
+  fdc_poke_mechanics(&rig.dev, 0, 5, 0);
+  FdcRegs f{};
+  fdc_peek(&rig.dev, &f);
+  EXPECT_EQ(f.ready, 0);
+  EXPECT_EQ(f.msr, 0x80);
+  spin_ms(rig, 100);
+  fdc_peek(&rig.dev, &f);
+  EXPECT_EQ(f.track[0], 5) << "the head stays";
+}
+
+TEST(Fdc, FormatMakesRoomInTheImage) {
+  std::vector<uint8_t> dsk = build_dsk(3);
+  const std::vector<uint8_t> before = dsk;
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  fdc_media_set_grow(&rig.dev, 0, grow_vector, &dsk);
+  motor_on_ready(rig);
+
+  seek(rig, 1);  // ten sectors where nine were
+  EXPECT_EQ(format_track(rig, 1, 2, 10, 0x77)[1], 0);
+  seek(rig, 5);  // a track the image did not have
+  EXPECT_EQ(format_track(rig, 5, 3, 5, 0x55)[1], 0);
+  EXPECT_EQ(transfer(rig, {0x46, 0, 5, 0, 5, 3, 5, 0x2A, 0xFF}).data,
+            filled(1024, 0x55));
+  seek(rig, 1);
+  EXPECT_EQ(transfer(rig, {0x46, 0, 1, 0, 10, 2, 10, 0x2A, 0xFF}).data,
+            filled(512, 0x77));
+  seek(rig, 2);
+  EXPECT_EQ(transfer(rig, {0x46, 0, 2, 0, 0xC4, 2, 0xC4, 0x2A, 0xFF}).data,
+            filled(512, before[0x100 + (2 * 0x1300) + 0x100 + (3 * 512)]))
+      << "the track behind the one that grew";
+  seek(rig, 4);
+  EXPECT_EQ(transfer(rig, {0x46, 0, 4, 0, 1, 2, 1, 0x2A, 0xFF}).result[1], 0x01)
+      << "a track passed over is not formatted";
+
+  // The file it makes holds all of it.
+  size_t len = 0;
+  const uint8_t* image = fdc_media_image(&rig.dev, len);
+  ASSERT_EQ(image, dsk.data());
+  ASSERT_EQ(len, dsk.size());
+  EXPECT_EQ(std::memcmp(dsk.data(), "EXTENDED", 8), 0);
+  EXPECT_EQ(dsk[0x30], 6);
+  EXPECT_EQ(fdc_media_dirty(&rig.dev), 1);
+  FdcRig again;
+  make_fdc(again);
+  EXPECT_EQ(fdc_attach_disk(&again.dev, dsk.data(), dsk.size()), 0);
+}
+
+// The header can promise a longer block than the file holds.
+TEST(Fdc, FormatStaysInsideAShortImage) {
+  std::vector<uint8_t> dsk = build_edsk_of({{{1, 0, 0, 0, {}}}});
+  dsk[0x34] = 0xFF;  // 0xFF00 bytes, of which the file has 0x100
+  const std::vector<uint8_t> before = dsk;
+  for (const bool can_grow : {false, true}) {
+    FdcRig rig;
+    make_fdc(rig);
+    ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+    if (can_grow) fdc_media_set_grow(&rig.dev, 0, grow_vector, &dsk);
+    motor_on_ready(rig);
+    const std::vector<uint8_t> r = format_track(rig, 0, 7, 3, 0x42);
+    EXPECT_EQ(r[1], can_grow ? 0x00 : 0x02);
+    if (can_grow)
+      EXPECT_EQ(dsk.size(), 0x100u + 0xFF00u);
+    else
+      EXPECT_EQ(dsk, before);
+  }
+}
+
 TEST(Fdc, InvalidCommandReturnsSt0_80) {
   FdcRig rig;
   make_fdc(rig);
@@ -1040,7 +1395,6 @@ TEST(FdcBoot, AmsdosCataloguesTheDisc) {
 // ---- Stage 3: the FDC on a raw flux medium (docs/hardware/flux-media.md §7)
 // --
 
-#include "flux_synth.h"
 #include "hw/a2r.h"
 #include "hw/flux.h"
 

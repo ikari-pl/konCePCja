@@ -891,8 +891,8 @@ File-level and sector-level access to DSK disc images.
 
 | Command | Description |
 |---------|-------------|
-| `disk sector read <drive> <track> <side> <sector_id>` | Read raw sector data as hex |
-| `disk sector write <drive> <track> <side> <sector_id> <hex>` | Write raw hex data to sector |
+| `disk sector read <drive> <track> <side> <sector_id>` | Read raw sector data as hex: the size its `N` gives, or as much of it as the image stores |
+| `disk sector write <drive> <track> <side> <sector_id> <hex>` | Write raw hex data to sector; exactly the `size` that `disk sector info` lists |
 | `disk sector info <drive> <track> <side>` | List sectors on track: `C=xx H=xx R=xx N=xx size=N` per sector |
 
 ## Tape

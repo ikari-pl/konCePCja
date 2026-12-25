@@ -4,12 +4,12 @@
  * Pipeline per track: SCP revolution(s) → software PLL (2 µs half-cell,
  * adaptive ±15 %) → packed MFM bitcell stream → 0x4489 sync scan → IBM
  * System 34 ID/data fields with CRC-CCITT → sectors appended to the DSK
- * track block. Revolutions 0 and 1 are decoded back-to-back when available:
- * the second sighting of each sector provides the weak-sector comparison
- * (docs §4) and recovers sectors torn across the index in revolution 0.
+ * track block. The scan runs on past the index into the next revolution, so a
+ * field that crosses the index is whole; when the dump has two revolutions the
+ * second sighting of each sector provides the weak-sector comparison (docs §4).
  *
- * No heap. Fixed scratch per call (docs §5): a 32 KB packed bitcell buffer,
- * an 8 KB track-payload buffer and a 4 KB sector buffer, all function-local. */
+ * No heap. Fixed scratch per call (docs §5): a 48 KB packed bitcell buffer and
+ * a 32 KB track-payload buffer, both function-local. */
 
 #include "flux.h"
 
@@ -18,12 +18,10 @@
 
 namespace {
 
-constexpr int kMaxCyls = 84;         // SCP slot space / 2; CPC target is 40/42
-constexpr int kMaxSectors = 29;      // what a DSK Track-Info block holds
-constexpr uint8_t kMaxSizeCode = 5;  // 4096 bytes; larger cannot fit DD
-constexpr size_t kMaxBits = 262144;  // bitcells: 2 revolutions + tolerance
-constexpr size_t kMaxSectorBytes = 128u << kMaxSizeCode;
-constexpr size_t kMaxTrackBytes = 8192;  // a DD revolution carries ~6250 bytes
+constexpr int kMaxCyls = 84;     // SCP slot space / 2; CPC target is 40/42
+constexpr int kMaxSectors = 29;  // what a DSK Track-Info block holds
+constexpr size_t kMaxBits = 8u * FLUX_TRACK_BITS;  // 2 long revolutions
+constexpr size_t kMaxTrackBytes = FLUX_TRACK_PAYLOAD;
 constexpr size_t kTlutOff = 0x10;
 constexpr size_t kTlutEnd = kTlutOff + (4 * 168);  // 0x2B0
 constexpr size_t kDamWindow = 1280;  // max ID-end → data-mark gap, bitcells
@@ -42,9 +40,16 @@ uint32_t rd16be(const uint8_t* p) {  // big-endian (the flux words)
 struct BitBuf {
   uint8_t bits[kMaxBits / 8];  // packed, MSB-first
   size_t n;                    // bitcells decoded so far
+  size_t rev;                  // of these, the first revolution's
 };
 
+// Past the end the last revolution comes round again: a size-6 sector is
+// longer than a turn, and the head keeps reading.
 int bit_at(const BitBuf* bb, size_t i) {
+  if (i >= bb->n) {
+    const size_t from = bb->n > bb->rev ? bb->rev : 0;
+    i = from + ((i - from) % (bb->n - from));
+  }
   return (bb->bits[i >> 3] >> (7 - (i & 7))) & 1;
 }
 
@@ -123,26 +128,24 @@ int pll_decode(const uint8_t* flux, uint32_t words, double nominal,
 // --------------------------------------------------- MFM byte extraction ----
 
 // Read 16 raw bitcells at *pos as one byte (data bits at the odd offsets —
-// the stream is byte-synced right after a 0x4489 match). -1 = past the end.
-int read_mfm_byte(const BitBuf* bb, size_t* pos) {
-  if (*pos + 16 > bb->n) return -1;
+// the stream is byte-synced right after a 0x4489 match).
+uint8_t read_mfm_byte(const BitBuf* bb, size_t* pos) {
   unsigned v = 0;
   for (int k = 0; k < 8; k++)
     v = (v << 1) | static_cast<unsigned>(
                        bit_at(bb, *pos + (2 * static_cast<size_t>(k)) + 1));
   *pos += 16;
-  return static_cast<int>(v);
+  return static_cast<uint8_t>(v);
 }
 
-// Read 16 raw bitcells as a raw word (sync detection). -1 = past the end.
-long read_raw16(const BitBuf* bb, size_t* pos) {
-  if (*pos + 16 > bb->n) return -1;
+// Read 16 raw bitcells as a raw word (sync detection).
+unsigned read_raw16(const BitBuf* bb, size_t* pos) {
   unsigned v = 0;
   for (int k = 0; k < 16; k++)
     v = (v << 1) |
         static_cast<unsigned>(bit_at(bb, *pos + static_cast<size_t>(k)));
   *pos += 16;
-  return static_cast<long>(v);
+  return v;
 }
 
 // CRC-CCITT: poly 0x1021, MSB-first. Preset with init 0xFFFF over A1 A1 A1
@@ -165,7 +168,7 @@ uint16_t crc_sync_preset() {
 struct SecRec {
   uint8_t chrn[4];
   uint8_t st1, st2;  // DSK per-sector status (Data Error / Control Mark)
-  uint16_t len;      // stored bytes = 128 << N
+  uint16_t len;      // stored bytes = 128 << N; 0 = an ID without data
   uint32_t off;      // into the track payload buffer
   bool crc_bad;      // data CRC failed on the first (revolution-0) sighting
   bool differs;      // a later sighting's payload differed
@@ -178,116 +181,132 @@ struct TrackScan {
   SecRec sec[kMaxSectors];
 };
 
-SecRec* find_sec(TrackScan* ts, const uint8_t chrn[4]) {
-  for (int i = 0; i < ts->count; i++)
-    if (std::memcmp(ts->sec[i].chrn, chrn, 4) == 0) return &ts->sec[i];
-  return nullptr;
+// The recorded sector with this ID nearest to bit `at` of the revolution: a
+// protected track can carry the same ID more than once.
+SecRec* find_sec(TrackScan* ts, const uint8_t chrn[4], size_t at) {
+  SecRec* best = nullptr;
+  size_t best_gap = 0;
+  for (int i = 0; i < ts->count; i++) {
+    SecRec* s = &ts->sec[i];
+    if (std::memcmp(s->chrn, chrn, 4) != 0) continue;
+    const size_t gap = s->idam_bit > at ? s->idam_bit - at : at - s->idam_bit;
+    if (best == nullptr || gap < best_gap) {
+      best = s;
+      best_gap = gap;
+    }
+  }
+  return best;
+}
+
+// An ID field waiting for its data mark.
+struct PendingId {
+  bool set;
+  bool first;  // begins in the first revolution of the buffer
+  uint8_t chrn[4];
+  size_t end;  // the bitcell after its CRC
+};
+
+// No data mark followed the ID. READ ID still sees it, so it is kept, with the
+// status the FDC gives for a missing data address mark.
+void keep_bare_id(PendingId* id, TrackScan* ts, size_t used) {
+  if (id->set && id->first && ts->count < kMaxSectors) {
+    SecRec* s = &ts->sec[ts->count++];
+    *s = SecRec{};
+    std::memcpy(s->chrn, id->chrn, 4);
+    s->off = static_cast<uint32_t>(used);
+    s->idam_bit = s->data_bit = id->end;
+    s->st1 = 0x01;  // Missing Address Mark
+    s->st2 = 0x01;  // ... in the data field
+  }
+  id->set = false;
 }
 
 // Slide over the bitcell stream, byte-sync on 0x4489 runs, collect sectors
-// (docs §3). First sightings append payload to `data` (cap kMaxTrackBytes);
-// duplicates (revolution 1) only feed the weak comparison. Returns bytes used.
-size_t scan_track(const BitBuf* bb, uint8_t* data, TrackScan* ts) {
+// (docs §3). Every ID that begins in the first revolution is a sector of its
+// own; one that begins in the second (scanned when `compare` is set) only feeds
+// the weak comparison, or fills in for an ID the first one lost. Payloads are
+// appended to `data` (cap kMaxTrackBytes). Returns bytes used.
+size_t scan_track(const BitBuf* bb, uint8_t* data, TrackScan* ts,
+                  bool compare) {
   const uint16_t preset = crc_sync_preset();
+  const size_t end = compare ? bb->n : bb->rev + kDamWindow;
   size_t used = 0;
   uint32_t sr = 0;
-  bool have_hdr = false;
-  uint8_t hdr[4] = {0, 0, 0, 0};
-  size_t hdr_end = 0;
-  uint8_t secbuf[kMaxSectorBytes];
+  PendingId id{};
 
   size_t pos = 0;
-  while (pos < bb->n) {
+  while (pos < end) {
     sr = ((sr << 1) | static_cast<uint32_t>(bit_at(bb, pos))) & 0xFFFF;
     pos++;
     if (sr != 0x4489) continue;
+    const bool first = pos - 16 < bb->rev;
 
     // Byte-synced. Consume the rest of the A1 sync run, then the mark byte.
     size_t p = pos;
-    for (;;) {
+    while (p < end + 64) {
       size_t q = p;
       if (read_raw16(bb, &q) != 0x4489) break;
       p = q;
     }
-    const int mark = read_mfm_byte(bb, &p);
-    if (mark < 0) break;  // fell off the end of the stream
-
-    if (mark == 0xFE) {  // ID address mark: C H R N + CRC
-      uint8_t id[4];
-      uint16_t crc = crc_byte(preset, 0xFE);
-      bool ok = true;
-      for (int i = 0; i < 4 && ok; i++) {
-        const int b = read_mfm_byte(bb, &p);
-        if (b < 0) {
-          ok = false;
-        } else {
-          id[i] = static_cast<uint8_t>(b);
-          crc = crc_byte(crc, id[i]);
-        }
-      }
-      int c_hi = -1, c_lo = -1;
-      if (ok) {
-        c_hi = read_mfm_byte(bb, &p);
-        c_lo = read_mfm_byte(bb, &p);
-      }
-      if (ok && c_hi >= 0 && c_lo >= 0 &&
-          crc == ((static_cast<unsigned>(c_hi) << 8) |
-                  static_cast<unsigned>(c_lo)) &&
-          id[3] <= kMaxSizeCode) {
-        std::memcpy(hdr, id, 4);  // a CRC-valid header is now pending
-        have_hdr = true;
-        hdr_end = p;
-      }  // bad header: dropped (the sector may be recovered from rev 1)
-    } else if ((mark == 0xFB || mark == 0xF8) && have_hdr &&
-               p - hdr_end <= kDamWindow) {  // this sector's data field
-      const size_t len = 128u << hdr[3];
-      const size_t data_start = p;  // first payload bitcell (angular position)
-      uint16_t crc = crc_byte(preset, static_cast<uint8_t>(mark));
-      bool complete = true;
-      for (size_t i = 0; i < len && complete; i++) {
-        const int b = read_mfm_byte(bb, &p);
-        if (b < 0) {
-          complete = false;
-        } else {
-          secbuf[i] = static_cast<uint8_t>(b);
-          crc = crc_byte(crc, secbuf[i]);
-        }
-      }
-      int c_hi = -1, c_lo = -1;
-      if (complete) {
-        c_hi = read_mfm_byte(bb, &p);
-        c_lo = read_mfm_byte(bb, &p);
-      }
-      if (complete && c_hi >= 0 && c_lo >= 0) {
-        const bool crc_ok = crc == ((static_cast<unsigned>(c_hi) << 8) |
-                                    static_cast<unsigned>(c_lo));
-        SecRec* ex = find_sec(ts, hdr);
-        if (ex != nullptr) {  // second sighting: the weak comparison (docs §4)
-          if (ex->len != len || std::memcmp(data + ex->off, secbuf, len) != 0)
-            ex->differs = true;
-        } else if (ts->count < kMaxSectors && used + len <= kMaxTrackBytes) {
-          SecRec* s = &ts->sec[ts->count++];
-          std::memcpy(s->chrn, hdr, 4);
-          s->len = static_cast<uint16_t>(len);
-          s->off = static_cast<uint32_t>(used);
-          s->crc_bad = !crc_ok;
-          s->differs = false;
-          s->idam_bit = hdr_end;
-          s->data_bit = data_start;
-          s->st1 = crc_ok ? 0 : 0x20;  // ST1 Data Error
-          s->st2 =
-              static_cast<uint8_t>((crc_ok ? 0 : 0x20) |  // ST2 DE in data
-                                   (mark == 0xF8 ? 0x40 : 0));  // Control Mark
-          std::memcpy(data + used, secbuf, len);
-          used += len;
-        }  // over 29 sectors / track payload full: bounded drop (docs §5)
-        have_hdr = false;
-      }  // incomplete data field (index-torn): dropped, header stays consumed
-    }
-    // Resume the sync hunt after whatever was consumed.
+    const uint8_t mark = read_mfm_byte(bb, &p);
+    // The hunt goes on right behind the mark: a sync inside a data field is a
+    // mark for the chip too, and ordinary data never holds one.
     pos = p;
     sr = 0;
+
+    if (mark == 0xFE) {  // ID address mark: C H R N + CRC
+      keep_bare_id(&id, ts, used);
+      uint16_t crc = crc_byte(preset, 0xFE);
+      for (uint8_t& field : id.chrn) {
+        field = read_mfm_byte(bb, &p);
+        crc = crc_byte(crc, field);
+      }
+      const unsigned hi = read_mfm_byte(bb, &p);
+      const unsigned lo = read_mfm_byte(bb, &p);
+      id.set = crc == ((hi << 8) | lo);  // bad header: dropped
+      id.first = first;
+      id.end = p;
+    } else if ((mark == 0xFB || mark == 0xF8) && id.set &&
+               p - id.end <= kDamWindow) {  // this sector's data field
+      const size_t at = id.first ? id.end : id.end - bb->rev;
+      SecRec* seen = id.first ? nullptr : find_sec(ts, id.chrn, at);
+      const size_t len = size_t{128} << (id.chrn[3] & 7);  // the FDC's own rule
+      const size_t data_start = p;
+      const bool keep = seen == nullptr && ts->count < kMaxSectors &&
+                        used + len <= kMaxTrackBytes;
+      uint16_t crc = crc_byte(preset, mark);
+      bool differs = false;
+      for (size_t i = 0; i < len; i++) {
+        const uint8_t b = read_mfm_byte(bb, &p);
+        crc = crc_byte(crc, b);
+        if (keep)
+          data[used + i] = b;
+        else if (seen != nullptr && seen->len == len)
+          differs = differs || data[seen->off + i] != b;
+      }
+      const unsigned hi = read_mfm_byte(bb, &p);
+      const unsigned lo = read_mfm_byte(bb, &p);
+      if (differs) seen->differs = true;
+      if (keep) {
+        const bool crc_ok = crc == ((hi << 8) | lo);
+        SecRec* s = &ts->sec[ts->count++];
+        *s = SecRec{};
+        std::memcpy(s->chrn, id.chrn, 4);
+        s->len = static_cast<uint16_t>(len);
+        s->off = static_cast<uint32_t>(used);
+        s->crc_bad = !crc_ok;
+        s->idam_bit = at;
+        s->data_bit = at + (data_start - id.end);
+        s->st1 = crc_ok ? 0 : 0x20;  // ST1 Data Error
+        s->st2 =
+            static_cast<uint8_t>((crc_ok ? 0 : 0x20) |        // ST2 DE in data
+                                 (mark == 0xF8 ? 0x40 : 0));  // Control Mark
+        used += len;
+      }  // over 29 sectors / track payload full: bounded drop (docs §5)
+      id.set = false;
+    }
   }
+  keep_bare_id(&id, ts, used);
   return used;
 }
 
@@ -345,24 +364,69 @@ int decode_one_rev(const uint8_t* scp, size_t len, uint32_t toff,
   return pll_decode(scp + toff + doff, words, g->nominal, bb);
 }
 
-// Decode revolution 0 (+ revolution 1 when present) of the track at `toff`
-// into bb as one concatenated bitcell stream (the Stage-1 weak-compare path).
+// Decode revolution `r` of the track at `toff` into bb, and behind it the one
+// the head meets next. After the last captured revolution comes the first.
 int decode_track(const uint8_t* scp, size_t len, uint32_t toff,
-                 const ScpGeom* g, BitBuf* bb) {
+                 const ScpGeom* g, int r, BitBuf* bb) {
   bb->n = 0;
   std::memset(bb->bits, 0, sizeof(bb->bits));
-  const int use_revs = g->revs >= 2 ? 2 : 1;
-  for (int r = 0; r < use_revs; r++) {
-    const int rc = decode_one_rev(scp, len, toff, g, r, bb);
-    if (rc != 0) return rc;
+  int rc = decode_one_rev(scp, len, toff, g, r, bb);
+  bb->rev = bb->n;
+  if (rc != 0 || g->revs < 2) return rc;
+  rc = decode_one_rev(scp, len, toff, g, (r + 1) % g->revs, bb);
+  if (rc == FLUX_E_TOO_LONG) {  // no room for a second turn: go round the first
+    bb->n = bb->rev;
+    return 0;
   }
-  return 0;
+  return rc;
 }
 
 // The side-0 track-offset-table entry for `cyl` (0 = absent).
 uint32_t track_offset(const uint8_t* scp, const ScpGeom* g, int cyl) {
   const int slot = g->legacy ? cyl : cyl * 2;
   return rd32(scp + kTlutOff + (4 * static_cast<size_t>(slot)));
+}
+
+// Scan revolution `r` of a track; `rev_bits` is its length in bitcells.
+int scan_rev(const uint8_t* scp, size_t len, uint32_t toff, const ScpGeom* g,
+             int r, uint8_t* data, TrackScan* ts, size_t* used,
+             size_t* rev_bits) {
+  BitBuf bb;
+  const int rc = decode_track(scp, len, toff, g, r, &bb);
+  if (rc != 0) return rc;
+  *rev_bits = bb.rev;
+  if (bb.rev != 0) *used = scan_track(&bb, data, ts, false);
+  return 0;
+}
+
+bool breaks_at_index(const SecRec* s, size_t rev_bits) {
+  return s->crc_bad && s->data_bit + (16u * (size_t{s->len} + 2)) > rev_bits;
+}
+
+// Replace the sectors that broke at the end of revolution `r` by the ones the
+// revolution before it reads across the same index.
+int mend_from_previous(const uint8_t* scp, size_t len, uint32_t toff,
+                       const ScpGeom* g, int r, uint8_t* data, TrackScan* ts,
+                       size_t rev_bits) {
+  TrackScan prev;
+  prev.count = 0;
+  uint8_t prev_data[kMaxTrackBytes];
+  size_t used = 0;
+  size_t prev_bits = 0;
+  const int rc =
+      scan_rev(scp, len, toff, g, r - 1, prev_data, &prev, &used, &prev_bits);
+  if (rc != 0) return rc;
+  for (int i = 0; i < ts->count; i++) {
+    SecRec* s = &ts->sec[i];
+    if (!breaks_at_index(s, rev_bits)) continue;
+    const SecRec* p = find_sec(&prev, s->chrn, s->idam_bit);
+    if (p == nullptr || p->len != s->len) continue;
+    std::memcpy(data + s->off, prev_data + p->off, s->len);
+    s->st1 = p->st1;
+    s->st2 = p->st2;
+    s->crc_bad = p->crc_bad;
+  }
+  return 0;
 }
 
 }  // namespace
@@ -386,7 +450,7 @@ long flux_scp_to_dsk(const uint8_t* scp, size_t scp_len, uint8_t* dsk_out,
   std::memset(dsk_out, 0, 0x100);  // disc header, finished at the end
 
   static_assert(kMaxCyls <= 102, "must fit a DSK header's track count");
-  BitBuf bb;  // 32 KB packed bitcells (docs §5)
+  BitBuf bb;  // packed bitcells (docs §5)
   uint8_t trk_data[kMaxTrackBytes];
   uint32_t block_of[kMaxCyls];
   size_t off = 0x100;
@@ -404,9 +468,9 @@ long flux_scp_to_dsk(const uint8_t* scp, size_t scp_len, uint8_t* dsk_out,
     ts.count = 0;
     size_t used = 0;
     if (toff != 0) {  // absent slot mid-range → empty (unformatted) track
-      const int rc = decode_track(scp, scp_len, toff, &g, &bb);
+      const int rc = decode_track(scp, scp_len, toff, &g, 0, &bb);
       if (rc != 0) return rc;
-      used = scan_track(&bb, trk_data, &ts);
+      if (bb.n != 0) used = scan_track(&bb, trk_data, &ts, bb.n > bb.rev);
     }
 
     // Emit the Track-Info block (padded to 256 — required extended, harmless
@@ -419,7 +483,7 @@ long flux_scp_to_dsk(const uint8_t* scp, size_t scp_len, uint8_t* dsk_out,
     std::memcpy(th, "Track-Info\r\n", 12);
     th[0x10] = static_cast<uint8_t>(cyl);
     th[0x11] = 0;  // side 0
-    const uint8_t size_code = ts.count ? ts.sec[0].chrn[3] : 2;
+    const uint8_t size_code = ts.count ? (ts.sec[0].chrn[3] & 7) : 2;
     th[0x14] = size_code;
     th[0x15] = static_cast<uint8_t>(ts.count);
     th[0x16] = 0x4E;  // GAP3
@@ -436,6 +500,9 @@ long flux_scp_to_dsk(const uint8_t* scp, size_t scp_len, uint8_t* dsk_out,
         common_n = s->chrn[3];
       else if (common_n != s->chrn[3])
         uniform = false;
+      // Programs do not agree on how long a size-6 sector is in a standard
+      // image, and an ID without data has no place there.
+      if (s->len == 0 || s->chrn[3] > 5) uniform = false;
       if (weak != nullptr && (s->crc_bad || s->differs)) {
         if (weak->count < FLUX_WEAK_MAX) {
           FluxWeakSector* w = &weak->sec[weak->count];
@@ -509,20 +576,28 @@ int flux_decode_track_rev(const uint8_t* scp, size_t len, uint8_t cyl,
   const uint32_t toff = track_offset(scp, &g, cyl);
   if (toff == 0) return 0;  // unformatted / absent cylinder
 
-  BitBuf bb;  // one revolution only
-  bb.n = 0;
-  std::memset(bb.bits, 0, sizeof(bb.bits));
-  {
-    const int rc = decode_one_rev(scp, len, toff, &g, rev % g.revs,
-                                  &bb);  // captures repeat (§7)
-    if (rc != 0) return rc;
-  }
-  if (bb.n == 0) return 0;
-
+  const int r = rev % g.revs;  // captures repeat (§7)
   TrackScan ts;
   ts.count = 0;
   uint8_t trk_data[kMaxTrackBytes];
-  const size_t used = scan_track(&bb, trk_data, &ts);
+  size_t used = 0;
+  size_t rev_bits = 0;
+  int rc = scan_rev(scp, len, toff, &g, r, trk_data, &ts, &used, &rev_bits);
+  if (rc != 0) return rc;
+  if (rev_bits == 0) return 0;
+
+  // What follows the last captured revolution was not captured, so a sector
+  // that crosses the index there breaks at the join. The turn before it has
+  // that sector whole.
+  if (r > 0 && r == g.revs - 1) {
+    bool broken = false;
+    for (int i = 0; i < ts.count; i++)
+      broken = broken || breaks_at_index(&ts.sec[i], rev_bits);
+    if (broken) {
+      rc = mend_from_previous(scp, len, toff, &g, r, trk_data, &ts, rev_bits);
+      if (rc != 0) return rc;
+    }
+  }
 
   // Assemble the public view: payloads into the caller's buffer, bitcell
   // positions normalized to the FDC's angular unit (6250 byte cells per
@@ -540,11 +615,63 @@ int flux_decode_track_rev(const uint8_t* scp, size_t len, uint8_t cyl,
     fs->len = s->len;
     fs->off = s->off;
     fs->idam_cell = static_cast<uint16_t>(
-        (static_cast<uint64_t>(s->idam_bit) * 6250u) / bb.n % 6250u);
+        (static_cast<uint64_t>(s->idam_bit) * 6250u) / rev_bits % 6250u);
     fs->data_cell = static_cast<uint16_t>(
-        (static_cast<uint64_t>(s->data_bit) * 6250u) / bb.n % 6250u);
+        (static_cast<uint64_t>(s->data_bit) * 6250u) / rev_bits % 6250u);
   }
   out->payload_used = static_cast<uint32_t>(copy);
+  return 0;
+}
+
+int flux_track_bits(const uint8_t* scp, size_t len, uint8_t cyl, uint8_t rev,
+                    uint8_t* bits, size_t cap, size_t* nbits) {
+  *nbits = 0;
+  ScpGeom g;
+  int rc = scp_geometry(scp, len, &g);
+  if (rc != 0) return rc;
+  const uint32_t toff = cyl < g.cyls ? track_offset(scp, &g, cyl) : 0;
+  if (toff == 0) return 0;
+  BitBuf bb;
+  bb.n = 0;
+  std::memset(bb.bits, 0, sizeof(bb.bits));
+  rc = decode_one_rev(scp, len, toff, &g, rev % g.revs, &bb);
+  if (rc != 0) return rc;
+  const size_t bytes = (bb.n + 7) / 8;
+  if (bytes > cap) return FLUX_E_TOO_LONG;
+  std::memcpy(bits, bb.bits, bytes);
+  *nbits = bb.n;
+  return 0;
+}
+
+int flux_read_from_mark(const uint8_t* scp, size_t len, uint8_t cyl,
+                        uint8_t rev, uint16_t data_cell, uint8_t* out,
+                        size_t n) {
+  std::memset(out, 0, n);
+  ScpGeom g;
+  int rc = scp_geometry(scp, len, &g);
+  if (rc != 0) return rc;
+  const uint32_t toff = cyl < g.cyls ? track_offset(scp, &g, cyl) : 0;
+  if (toff == 0) return 0;
+  BitBuf bb;
+  rc = decode_track(scp, len, toff, &g, rev % g.revs, &bb);
+  if (rc != 0) return rc;
+  if (bb.rev == 0) return 0;
+
+  // data_cell was rounded down to a byte cell, so the data starts before the
+  // next one: go back from there to the sync in front of it.
+  const size_t cell_end =
+      static_cast<size_t>((static_cast<uint64_t>(data_cell) + 1) * bb.rev /
+                          6250u) +
+      1;
+  size_t p = cell_end;
+  for (size_t back = 16; back < 128 && back < cell_end; back++) {
+    size_t q = cell_end - back;
+    if (read_raw16(&bb, &q) == 0x4489) {
+      p = q + 16;  // behind the mark byte
+      break;
+    }
+  }
+  for (size_t i = 0; i < n; i++) out[i] = read_mfm_byte(&bb, &p);
   return 0;
 }
 
