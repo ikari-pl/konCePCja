@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "hw/asic.h"
@@ -199,6 +200,206 @@ TEST(CrtcRules, AnHsyncThatEndsOnR2) {
     int high = 0;
     while (high < 100 && (c.step().levels & CRTC_LVL_HSYNC)) ++high;
     EXPECT_EQ(high, 30) << static_cast<int>(type);
+  }
+}
+
+// ACCC 14.5: the HSYNC width counter is compared for equality, so an R3 written
+// below it lets it run on through 15 and 0.
+TEST(CrtcRules, R3WrittenDuringHsync) {
+  auto length = [](int type, uint8_t r3l, int at) {
+    Chip c(static_cast<uint8_t>(type));
+    EXPECT_TRUE(c.run_to(3, 1, 46));
+    c.run(at + 1);  // the count is `at`
+    c.write(3, static_cast<uint8_t>(0x80 | r3l));
+    int n = at + 1;
+    while (n < 60 && (c.step().levels & CRTC_LVL_HSYNC)) ++n;
+    return n;
+  };
+  for (int type = 0; type <= 3; ++type) {
+    SCOPED_TRACE(type);
+    EXPECT_EQ(length(type, 2, 6), 18);
+    EXPECT_EQ(length(type, 10, 6), 10);
+    EXPECT_EQ(length(type, 0, 6), type == 1 ? 7 : 16)
+        << "only type 1 takes 0 for a stop";
+    // Written with the count it has: it stops on types 0-2 (ACCC 14.5.4).
+    EXPECT_EQ(length(type, 6, 6), type == 3 ? 22 : 7);
+  }
+}
+
+// ACCC 11.3: so is the counter of the vertical adjust, but not on type 3.
+TEST(CrtcRules, R5WrittenDuringTheAdjust) {
+  const Regs regs = {63, 40, 46, 0x8E, 10, 8, 8, 9, 0, 7};
+  auto lines = [&](int type, uint8_t r5) {
+    Chip c(static_cast<uint8_t>(type), regs);
+    c.frame(88 + 4);  // the adjust's fifth line is on
+    c.write(5, r5);
+    int n = 4;
+    while (n < 80 && c.peek().scanline != 0) {
+      c.line();
+      ++n;
+    }
+    return n;
+  };
+  for (int type = 0; type <= 3; ++type) {
+    SCOPED_TRACE(type);
+    EXPECT_EQ(lines(type, 6), 6);
+    EXPECT_EQ(lines(type, 2), type == 3 ? 5 : 34);
+  }
+}
+
+// ACCC 11.3.2: type 1 with R5 = 0 written there stays in the adjust. R4 still
+// restarts the frame, and R5 ends the adjust once it is met again.
+TEST(CrtcRules, Type1StaysInTheAdjustWhenR5BecomesZero) {
+  Chip c(1, {63, 40, 46, 0x8E, 10, 8, 8, 9, 0, 7});
+  c.frame(88 + 4);
+  c.write(5, 0);
+  c.frame(100);
+  EXPECT_EQ(c.peek().vcc, 11 + 13);
+  c.write(4, 25);
+  ASSERT_TRUE(c.run_to(25, 7, 63));
+  c.step();
+  EXPECT_EQ(c.peek().vcc, 0);
+  // Any line will do for the end now.
+  c.write(5, static_cast<uint8_t>((c.peek().vta + 3) & 31));
+  c.frame(2);
+  EXPECT_NE(c.peek().scanline, 0);
+  c.line();
+  EXPECT_EQ(c.peek().scanline, 0);
+}
+
+// ACCC 15.6, its own three settings of type 2 and one that works.
+TEST(CrtcRules, Type2WithHsyncAtTheLinesStart) {
+  struct Case {
+    uint8_t r2;
+    uint8_t r3;
+    bool shown;
+    bool vsync;
+    bool frames;  // C4 goes back to 0 after R4
+  };
+  for (const Case& k :
+       {Case{50, 0x8D, true, true, true}, Case{50, 0x8E, true, false, true},
+        Case{50, 0x8F, false, false, false},
+        Case{0, 0x86, false, true, false}}) {
+    SCOPED_TRACE(::testing::Message() << int{k.r2} << " " << int{k.r3});
+    Regs regs = kStandard;
+    regs[2] = k.r2;
+    regs[3] = k.r3;
+    for (int type = 0; type <= 3; ++type) {
+      Chip c(static_cast<uint8_t>(type), regs);
+      c.frame(312);
+      int shown = 0;
+      int vsyncs = 0;
+      int last_row = 0;
+      for (const Line& l : c.frame(1200)) {
+        shown += l.shown;
+        vsyncs += l.vsync ? 1 : 0;
+        last_row = std::max<int>(last_row, l.vcc);
+      }
+      const bool ok = type != 2;
+      EXPECT_EQ(shown > 0, ok || k.shown) << type;
+      EXPECT_EQ(vsyncs > 0, ok || k.vsync) << type;
+      EXPECT_EQ(last_row == 38, ok || k.frames) << type;
+    }
+  }
+}
+
+// ACCC 16.4.3: R7 written in HSYNC, or in the character after it, starts a
+// VSYNC on type 2 that the pin never shows and that holds off any other for
+// its sixteen lines.
+TEST(CrtcRules, Type2CountsAGhostVsync) {
+  for (int hcc = 44; hcc < 63; ++hcc) {
+    SCOPED_TRACE(hcc);
+    Chip c(2);
+    ASSERT_TRUE(c.run_to(5, 2, hcc));
+    c.step();  // the write comes in character `hcc`
+    c.write(7, 5);
+    const bool ghost = hcc >= 46 && hcc <= 46 + 14;
+    ASSERT_EQ(c.peek().vsync != 0, !ghost);
+    if (!ghost) continue;
+    ASSERT_TRUE(c.run_to(6, 0, 10));
+    c.write(7, 6);
+    EXPECT_FALSE(c.peek().vsync) << "the ghost is still counted";
+    ASSERT_TRUE(c.run_to(7, 3, 10));
+    c.write(7, 7);
+    EXPECT_TRUE(c.peek().vsync) << "and is over";
+  }
+}
+
+// ACCC 12.4.1: type 2 recognises the frame's last line as it starts, or as R4
+// or R9 make it one, and does not take that back.
+TEST(CrtcRules, Type2LatchesTheLastLine) {
+  auto row_after = [](Chip& c) {
+    c.run(64 - c.peek().hcc);
+    return static_cast<int>(c.peek().vcc);
+  };
+  for (int type = 1; type <= 2; ++type) {
+    SCOPED_TRACE(type);
+    Chip raised(static_cast<uint8_t>(type));
+    ASSERT_TRUE(raised.run_to(38, 7, 20));
+    raised.write(4, 45);
+    EXPECT_EQ(row_after(raised), type == 2 ? 0 : 39);
+
+    Chip in_sync(static_cast<uint8_t>(type));
+    ASSERT_TRUE(in_sync.run_to(20, 7, 50));
+    in_sync.write(4, 20);
+    EXPECT_EQ(row_after(in_sync), type == 2 ? 21 : 0);
+
+    Chip lowered(static_cast<uint8_t>(type));
+    ASSERT_TRUE(lowered.run_to(20, 7, 20));
+    lowered.write(4, 20);
+    EXPECT_EQ(row_after(lowered), 0);
+  }
+}
+
+// ACCC 17.4.3 and 20.3.3: type 2 takes R12/R13 where the display of the
+// frame's last line ends, and not at all in a line that never meets R1.
+TEST(CrtcRules, Type2TakesTheStartAddressAtR1) {
+  for (int type = 0; type <= 3; ++type) {
+    SCOPED_TRACE(type);
+    for (const int hcc : {20, 55}) {
+      Chip c(static_cast<uint8_t>(type));
+      ASSERT_TRUE(c.run_to(38, 7, hcc));
+      c.write(12, 0x10);
+      c.run(64 - hcc);
+      const bool late = type == 2 && hcc > 40;
+      EXPECT_EQ(c.line().ma, late ? 0 : 0x1000) << hcc;
+      ASSERT_TRUE(c.run_to(38, 7, 63));
+      c.step();
+      EXPECT_EQ(c.line().ma, 0x1000) << "a frame later";
+    }
+    // The adjust's last line is the frame's.
+    Chip adj(static_cast<uint8_t>(type), {63, 40, 46, 0x8E, 5, 3, 4, 9, 0, 7});
+    adj.frame(48 + 2);
+    adj.run(20);
+    adj.write(12, 0x10);
+    adj.run(44);
+    EXPECT_EQ(adj.line().ma, 0x1000);
+  }
+  Chip wide(2, {63, 70, 46, 0x8E, 5, 0, 4, 9, 0, 7});
+  wide.write(12, 0x10);
+  EXPECT_EQ(wide.frame((48 * 2) + 1).back().ma, 0);
+}
+
+// A snapshot's header gives the counters, not the row's address: the rest of
+// the frame is still fetched from where the counters say.
+TEST(CrtcRules, ARestoredHeaderGoesOnInTheSameRow) {
+  for (int type = 0; type <= 3; ++type) {
+    for (const auto& [row, hcc] :
+         {std::pair{7, 20}, std::pair{7, 50}, std::pair{30, 10}}) {
+      SCOPED_TRACE(::testing::Message() << type << " " << row << " " << hcc);
+      Chip a(static_cast<uint8_t>(type));
+      a.write(12, 0x30);
+      a.frame(312);
+      ASSERT_TRUE(a.run_to(row, 7, hcc));
+      const CrtcRegs r = a.peek();
+      Chip b(static_cast<uint8_t>(type));
+      b.write(12, 0x30);
+      crtc_restore_v3(&b.dev, r.ma, r.scanline, static_cast<uint8_t>(r.hcc),
+                      r.vcc, r.ra, r.hsw, r.vsw,
+                      static_cast<uint8_t>(r.vsync | (r.hsync << 1)), r.vta);
+      for (int i = 0; i < 64 * 40; ++i)
+        ASSERT_EQ(a.step().ma, b.step().ma) << i;
+    }
   }
 }
 
@@ -509,7 +710,8 @@ TEST(CrtcRules, RandomRegisterWritesKeepBothPathsTogether) {
         hs = r.hsync != 0;
         line = r.scanline;
       }
-      const int reg = pick(0, 9);
+      const int choice = pick(0, 11);
+      const int reg = choice < 10 ? choice : choice + 2;  // R12, R13
       const auto val = static_cast<uint8_t>(
           reg == 3 ? pick(0, 255) : (reg == 8 ? pick(0, 3) << 4 : pick(0, 40)));
       batch.write(static_cast<uint8_t>(reg), val);
