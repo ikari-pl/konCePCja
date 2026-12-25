@@ -1713,10 +1713,10 @@ TEST_F(IpcServerTest, GfxShowsAndPaintsTheRamTheCpuHasBankedIn) {
   ASSERT_TRUE(rom.started());
   for (int i = 0; i < 3; i++)
     ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame());
-  EXPECT_OK(send_command("mem write 0x4000 0000"));
+  EXPECT_OK(send_command("mem write 0x4000 8000"));
   EXPECT_EQ(0u, send_command("gfx paint 0x4000 2 1 0 1 0 15").rfind("OK", 0));
-  EXPECT_EQ("OK 5500\n", send_command("mem read 0x4000 2 --view=ram"));
-  EXPECT_EQ("OK 5500\n", send_command("mem read 0x4000 2 --bank=4"));
+  EXPECT_EQ("OK D500\n", send_command("mem read 0x4000 2 --view=ram"));
+  EXPECT_EQ("OK D500\n", send_command("mem read 0x4000 2 --bank=4"));
   EXPECT_EQ("OK 0000\n", send_command("mem read 0x4000 2 --bank=1"));
   EXPECT_EQ("OK 4x1 mode=0\n", send_command("gfx view 0x4000 2 1 0"));
 
@@ -1725,6 +1725,11 @@ TEST_F(IpcServerTest, GfxShowsAndPaintsTheRamTheCpuHasBankedIn) {
        ("koncepcja-gfx-" + std::to_string(startup_manifest_self_pid()) +
         ".bmp"))
           .string();
+  unsigned int const saved_intensity = CPC.scr_intensity;
+  CPC.scr_intensity = 10;
+  GateArray.ink_values[0] = 20;   // black
+  GateArray.ink_values[1] = 12;   // bright red
+  GateArray.ink_values[15] = 11;  // white
   EXPECT_OK(send_command("gfx view 0x4000 2 1 0 " + bmp));
   std::string file;
   ASSERT_TRUE(file_read_all(bmp, file));
@@ -1732,14 +1737,17 @@ TEST_F(IpcServerTest, GfxShowsAndPaintsTheRamTheCpuHasBankedIn) {
   ASSERT_EQ(54u + 16u, file.size());
   uint32_t palette[16];
   gfx_get_palette_rgba(palette, 16);
+  CPC.scr_intensity = saved_intensity;
   auto const pixel = [&file](int x) { return file.substr(54 + (x * 4), 3); };
   auto const ink = [&palette](int pen) {
     uint32_t const c = palette[pen];
     return std::string{static_cast<char>(c >> 16), static_cast<char>(c >> 8),
                        static_cast<char>(c)};
   };
-  EXPECT_EQ(ink(0), pixel(0));
+  EXPECT_NE(ink(0), ink(1));
+  EXPECT_EQ(ink(1), pixel(0));
   EXPECT_EQ(ink(15), pixel(1));
+  EXPECT_EQ(ink(0), pixel(2));
 
   EXPECT_EQ("ERR 400 paint failed (out of bounds?)\n",
             send_command("gfx paint 0x4000 2 1 0 4 0 15"));
