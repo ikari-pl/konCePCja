@@ -220,6 +220,7 @@ class IdeMountTest : public RamFillBridgeTest {
     m_ = start(128, image("zero", 128u * 1024), RunTier::Fast);
     ASSERT_NE(nullptr, m_);
     g_symbiface.enabled = true;
+    subcycle_bridge_debug_sync();  // plugs the board in, as each frame does
   }
   void TearDown() override {
     stop();
