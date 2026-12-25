@@ -70,6 +70,7 @@ bool g_speedtest_open = false;
 #include "symbiface.h"
 #include "symfile.h"
 #include "tape_line_in.h"
+#include "ui_symbols.h"
 #include "update_ui.h"
 #include "updater.h"
 #include "video_host.h"
@@ -512,6 +513,8 @@ void imgui_init_ui() {
 #endif
   }
 #endif
+  // Last, so that a system font's version of a symbol wins where there is one.
+  ui_symbols_merge(io.Fonts);
 
   ImGuiStyle& style = ImGui::GetStyle();
   style.WindowRounding = 6.0f;
