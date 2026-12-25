@@ -34,6 +34,7 @@
 #include "host_surface.h"
 #include "imgui_state.h"
 #include "imgui_ui_host.h"
+#include "ipc_commands.h"
 #include "ipc_mru.h"
 #include "ipc_test_client.h"
 #include "iui_host.h"
@@ -411,6 +412,21 @@ TEST_F(IpcServerTest, HelpRegistryMatchesImplementedCommands) {
   EXPECT_OK(send_command("help reg"));
   EXPECT_OK(send_command("help serial"));
   EXPECT_OK(send_command("help telnet"));
+}
+
+// A command `help` lists and nothing answers.
+TEST_F(IpcServerTest, EveryRegisteredCommandHasAHandler) {
+  auto const& registry = ipc_commands::registry();
+  EXPECT_GE(registry.size(), 50U);
+  for (auto const& [name, command] : registry) {
+    EXPECT_EQ(name, command.name);
+    EXPECT_TRUE(command.handler) << name;
+    EXPECT_FALSE(command.usage.empty()) << name;
+  }
+  // `commands` and `help` read the same table.
+  std::string names = "OK\n";
+  for (auto const& [name, command] : registry) names += name + "\n";
+  EXPECT_EQ(send_command("commands"), names);
 }
 
 TEST_F(IpcServerTest, RegisteredStatusCommandsHaveProtocolResponses) {

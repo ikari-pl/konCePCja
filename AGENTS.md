@@ -26,6 +26,7 @@ src/
 ├── imgui_ui.cpp       # Dear ImGui interface (topbar, options, menus)
 ├── devtools_ui.cpp    # DevTools windows (disassembly, memory, breakpoints…)
 ├── koncepcja_ipc_server.cpp  # TCP IPC server for external debugging
+├── ipc_commands_*.cpp # the text IPC commands, one file per `help` category
 ├── telnet_console.cpp # TCP text console — mirrors CPC output, injects keyboard
 ├── kcpc/              # KCPC binary frontend server (port 6545): codec, threads, host seam
 ├── net_socket.cpp     # the socket shim the KCPC server, text IPC and M4 web server and downloads use (the one #ifdef _WIN32 for them)

@@ -1,6 +1,6 @@
 // trace_step_testable.h - the pure parts of the IPC step-trace (`trace <n>`):
 // the interrupt-entry classifier and the reply formatter. No lease, no
-// machine: koncepcja_ipc_server.cpp feeds them, test/trace_step_test.cpp
+// machine: ipc_commands_debug.cpp feeds them, test/trace_step_test.cpp
 // feeds them synthetic register snapshots.
 
 #pragma once

@@ -5184,8 +5184,10 @@ def test_every_command_is_in_the_protocol_document():
         return False
     missing = sorted(commands - described)
     sent = set()
-    for name in ('koncepcja_ipc_server.cpp', 'connect_mode.cpp'):
-        source = (PROJECT_ROOT / 'src' / name).read_text(encoding='utf-8')
+    src = PROJECT_ROOT / 'src'
+    for path in [src / 'koncepcja_ipc_server.cpp', src / 'connect_mode.cpp',
+                 *src.glob('ipc_commands_*.cpp')]:
+        source = path.read_text(encoding='utf-8')
         sent |= set(re.findall(r'"ERR (\d{3})', source))
     if missing or sent - codes:
         print(f"FAIL: not in the document: commands {missing}, "
