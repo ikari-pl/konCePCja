@@ -57,7 +57,8 @@ void subcycle_bridge_apply_disc_renames();
 /* Exit: write each disc's unsaved writes back to the file it came from, as an
  * eject does (to a file beside it where disc_save.h says so), and the
  * Symbiface IDE images' writes back to theirs. The frame
- * runner must be gone or between frames. No-op when the engine is inactive. */
+ * runner must be gone or between frames. With the engine inactive (a rebuild
+ * failed) only what the old machine could not save is left to write. */
 void subcycle_bridge_write_back_discs();
 
 /* Whether a Symbiface IDE image has writes not yet in its file, as of the last

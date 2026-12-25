@@ -1958,15 +1958,17 @@ bool subcycle_bridge_ide_altered() {
 
 void subcycle_bridge_write_back_discs() {
   Bridge& b = g_bridge;
-  if (!b.active) return;
-  // a commit made while debugger-stepping never ran debug_sync: pick it up
-  // (as subcycle_bridge_stop does) before pgx_release looks at `pending`
-  pgx_write_pending(b, true);
-  // the discs leave with the process, as on an eject
-  flush_dirty_media_unit(b, 0, DiscFate::kLeaves);
-  flush_dirty_media_unit(b, 1, DiscFate::kLeaves);
+  if (b.active) {
+    // a commit made while debugger-stepping never ran debug_sync: pick it up
+    // (as subcycle_bridge_stop does) before pgx_release looks at `pending`
+    pgx_write_pending(b, true);
+    // the discs leave with the process, as on an eject
+    flush_dirty_media_unit(b, 0, DiscFate::kLeaves);
+    flush_dirty_media_unit(b, 1, DiscFate::kLeaves);
+    flush_sf2_ide(b);  // and the IDE images theirs (beads-ssqd)
+  }
+  // These outlive a machine whose rebuild failed.
   save_kept_discs(b, true);
-  flush_sf2_ide(b);  // and the IDE images theirs (beads-ssqd)
   // and the PicoGX a commit still on no disk: one last write, SAVE LOST if
   // that fails too - the buffer goes with the process
   pgx_release(b);

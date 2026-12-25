@@ -522,7 +522,46 @@ TEST_F(DiscSaveTest, ADiscNoFileTakesIsKeptAndSavedLater) {
   EXPECT_EQ(77, in_file(path("a.dsk"), 39));
 }
 
+TEST_F(DiscSaveTest, ADiscNoFileTakesIsTriedAgainWhileTheMachineRuns) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  load(0, new_disc("a.dsk"));
+  write(0, 39, 77);
+  unplug_every_folder();
+  eject(0);
+  plug_the_discs_back();
+  uint8_t rows[16];
+  std::fill(std::begin(rows), std::end(rows), uint8_t{0xFF});
+  // Ten seconds of 50 Hz frames.
+  for (int i = 0; i < 500; ++i)
+    subcycle_bridge_frame(rows, nullptr, /*limit=*/false);
+  EXPECT_EQ(77, in_file(path("a.dsk"), 39));
+  subcycle_bridge_debug_sync();
+  EXPECT_FALSE(driveA.altered);
+}
+
 TEST_F(DiscSaveTest, ADiscNoFileTakesSurvivesARebuild) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const char* const name[] = {"a.dsk", "b.dsk"};
+  for (const int unit : {0, 1}) {
+    load(unit, new_disc(name[unit]));
+    write(unit, 39, static_cast<uint8_t>(77 + unit));
+  }
+  unplug_every_folder();
+  subcycle_bridge_stop();
+  plug_the_discs_back();
+  ASSERT_TRUE(subcycle_bridge_start());
+  for (const int unit : {0, 1}) {
+    EXPECT_EQ(77 + unit, in_drive(unit, 39));
+    EXPECT_NE(0, fdc_media_dirty_unit(subcycle_bridge_fdc(),
+                                      static_cast<uint8_t>(unit)));
+    eject(unit);
+    EXPECT_EQ(77 + unit, in_file(path(name[unit]), 39));
+  }
+}
+
+TEST_F(DiscSaveTest, ADiscNoFileTakesIsSavedAtExitAfterAFailedRebuild) {
   TestBridgeRom rom({0x18, 0xFE});
   ASSERT_TRUE(rom.started());
   load(0, new_disc("a.dsk"));
@@ -530,11 +569,42 @@ TEST_F(DiscSaveTest, ADiscNoFileTakesSurvivesARebuild) {
   unplug_every_folder();
   subcycle_bridge_stop();
   plug_the_discs_back();
+  const std::string rom_path = CPC.rom_path;
+  CPC.rom_path = (dir_ / "blocker").string();  // no ROM there
+  EXPECT_FALSE(subcycle_bridge_start());
+  CPC.rom_path = rom_path;
+  subcycle_bridge_write_back_discs();  // the exit
+  EXPECT_EQ(77, in_file(path("a.dsk"), 39));
+}
+
+// Loaded or ejected while the machine is paused, then a setting is applied.
+TEST_F(DiscSaveTest, ARebuildAppliesWhatIsQueuedForTheDrives) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  const std::string b = new_disc("b.dsk");
+  const std::string c = new_disc("c.dsk");
+  load(0, a);
+  write(0, 39, 77);
+  load(1, b);
+  write(1, 39, 66);
+  const Bytes blank = read(c);
+  queue(0, c);
+  dsk_eject(&driveB);
+  CPC.driveB.file.clear();
+  subcycle_bridge_stop();
+  ASSERT_TRUE(subcycle_bridge_start());
+  EXPECT_EQ(77, in_file(a, 39));
+  EXPECT_EQ(66, in_file(b, 39));
+  EXPECT_EQ(0xE5, in_drive(0, 39));
+  EXPECT_EQ(-1, in_drive(1, 39));
+  EXPECT_EQ(blank, read(c));
+  // Nothing stays queued to replace what the next machine starts with.
+  queue(0, c);
+  subcycle_bridge_stop();
+  put(c, read(a));
   ASSERT_TRUE(subcycle_bridge_start());
   EXPECT_EQ(77, in_drive(0, 39));
-  EXPECT_NE(0, fdc_media_dirty_unit(subcycle_bridge_fdc(), 0));
-  eject(0);
-  EXPECT_EQ(77, in_file(path("a.dsk"), 39));
 }
 
 TEST_F(DiscSaveTest, ADiscNoFileTookGoesBackInTheDriveWithItsWrites) {
