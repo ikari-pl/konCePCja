@@ -2182,8 +2182,7 @@ void init_command_registry() {
       "<path> | trace status | trace <n>",
       "Z80 instruction trace",
       "Ring-buffer execution trace (default 65536 entries). Records every\n"
-      "retired instruction (PC + A/F/BC/DE/HL/SP + opcode) under BOTH the\n"
-      "legacy core and the sub-cycle engine (engine=1).\n"
+      "retired instruction (PC + A/F/BC/DE/HL/SP + opcode).\n"
       "  on:       Enable tracing.\n"
       "  off:      Disable tracing.\n"
       "  dump:     Write trace buffer to text file.\n"

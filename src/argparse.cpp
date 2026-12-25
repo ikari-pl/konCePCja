@@ -132,7 +132,8 @@ void usage(std::ostream& os, const char* progPath, int errcode) {
   os << "\nExample: " << progname << " sorcery.dsk\n";
   os << "\nPress F1 when the emulator is running to show the in-application "
         "option menu.\n";
-  os << "\nSee https://github.com/ikari/konCePCja or check the man page (man "
+  os << "\nSee https://github.com/ikari-pl/konCePCja or check the man page "
+        "(man "
         "koncepcja) for more extensive information.\n";
   exit(errcode);
 }
