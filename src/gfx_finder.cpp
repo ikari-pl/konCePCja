@@ -5,7 +5,10 @@
 #include <cstring>
 #include <string>
 
+#include "hw/asic.h"
 #include "koncepcja.h"
+#include "subcycle/machine.h"
+#include "subcycle_bridge.h"
 
 // CPC pixel decoding tables
 // Mode 0: 2 pixels per byte, 4 bits per pixel (16 colors)
@@ -192,10 +195,28 @@ extern t_GateArray GateArray;
 extern double colours_rgb[32][3];
 extern t_CPC CPC;
 
+bool gfx_plus_colour(int index, uint16_t& rgb) {
+  if (CPC.model < 3) return false;
+  const subcycle::Machine* const m = subcycle_bridge_machine();
+  if (m == nullptr || asic_vid_palette_set(m->asic(), index) == 0) return false;
+  rgb = asic_vid_palette(m->asic(), index);
+  return true;
+}
+
 void gfx_get_palette_rgba(uint32_t* palette_out, int num_colors) {
   num_colors = std::min(num_colors, 16);
   double const intensity = CPC.scr_intensity / 10.0;
   for (int i = 0; i < num_colors; i++) {
+    uint16_t plus = 0;
+    if (gfx_plus_colour(i, plus)) {
+      auto const level = [&](int nibble) {
+        return static_cast<uint32_t>(
+            std::min(255.0, ((plus >> nibble) & 0x0F) * 17 * intensity));
+      };
+      palette_out[i] =
+          level(8) | (level(4) << 8) | (level(0) << 16) | (0xFFu << 24);
+      continue;
+    }
     int hw_color = GateArray.ink_values[i];
     if (hw_color < 0 || hw_color > 31) hw_color = 0;
     uint8_t const r =
