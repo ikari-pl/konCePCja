@@ -196,8 +196,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 class EmulatorRunner:
     """Manages emulator process lifecycle."""
 
-    test_engine: Optional[int] = None
-
     def __init__(self, exe_path: Optional[str] = None):
         if exe_path is None:
             # $KONCPC_EXE names another build of the binary (the CMake or
@@ -302,7 +300,7 @@ class EmulatorRunner:
             time.sleep(0.05)
         return False
 
-    def start(self, *args, headless: bool = True, engine: Optional[int] = None,
+    def start(self, *args, headless: bool = True,
               wait_ready: bool = True) -> bool:
         """Start emulator with given arguments.
 
@@ -355,9 +353,6 @@ class EmulatorRunner:
             self._cfg_tmp.write(example.read_text())
             self._cfg_tmp.close()
             cmd += ['-c', self._cfg_tmp.name]
-        eng = engine if engine is not None else EmulatorRunner.test_engine
-        if eng is not None:
-            cmd += ['-O', f'system.engine={eng}']
         try:
             self.process = subprocess.Popen(
                 cmd,
@@ -673,12 +668,10 @@ def test_breakpoint():
 
 
 def test_headless_runs_subcycle_engine():
-    """beads-iymn: --headless must run the configured engine, not legacy.
+    """beads-iymn: --headless must start the machine and run it.
 
-    The bridge start used to sit inside the !g_headless gate and the headless
-    loop called z80_execute() unconditionally — headless silently ran the
-    LEGACY core whatever system.engine said.  PASS = the 'tier' command
-    answers (bridge active) and PC advances under --headless.
+    The bridge start used to sit inside the !g_headless gate.  PASS = the
+    'tier' command answers (bridge active) and PC advances under --headless.
     """
     print("Running headless subcycle-engine dispatch test...")
 
@@ -895,20 +888,19 @@ def test_double_signal_terminates():
     return True
 
 
-def test_engine1_bp_clear_resume():
+def test_bp_clear_resume():
     """beads-4gf9: clearing a hit breakpoint and resuming must truly resume.
 
-    Under the sub-cycle engine (system.engine=1) the legacy breakpoint lists
-    mirror into the probe.  The mirror must refresh BEFORE the resumed frame
-    runs — otherwise a just-cleared breakpoint re-fires off the stale probe
+    The host's breakpoint lists mirror into the probe.  The mirror must
+    refresh BEFORE the resumed frame runs — otherwise a just-cleared breakpoint re-fires off the stale probe
     within milliseconds and re-pauses forever (the resume livelock).  PASS =
     PC visibly advances after bp clear + run.
     """
-    print("Running engine=1 bp-clear-resume livelock test...")
+    print("Running bp-clear-resume livelock test...")
 
     with EmulatorRunner() as emu:
-        if not emu.start('-O', 'system.engine=1'):
-            print("FAIL: Could not start emulator (engine=1)")
+        if not emu.start():
+            print("FAIL: Could not start emulator")
             return False
         ipc = emu.ipc
         ok, _ = ipc.send_command('bp add 0x0038')
@@ -931,7 +923,7 @@ def test_engine1_bp_clear_resume():
         if pc1 == pc2:
             print(f"FAIL: PC frozen at {pc1} after bp clear + run (livelock)")
             return False
-        print("PASS: engine=1 resumed after bp clear (PC advances)")
+        print("PASS: resumed after bp clear (PC advances)")
         return True
 
 
@@ -6633,8 +6625,6 @@ def test_reset_during_boot_never_crashes():
         cfg.write(example.read_text())
         cfg.close()
         cmd = [exe, '-H', '-c', cfg.name]
-        if EmulatorRunner.test_engine is not None:
-            cmd += ['-O', f'system.engine={EmulatorRunner.test_engine}']
         # The hammer below fires at 6543 blind from t=0. If some other
         # process (a developer's koncepcja) already holds 6543, this instance
         # probes to 6544+ and the hammer would reset the FOREIGN listener —
@@ -6839,7 +6829,7 @@ def main():
         test_quit_finishes_recordings,
         test_programmatic_quit_exit_codes,
         test_double_signal_terminates,
-        test_engine1_bp_clear_resume,
+        test_bp_clear_resume,
         test_z80_basic,
         test_memory_rw,
         test_ram_fill_at_power_on_and_rebuild_not_reset,
@@ -6888,9 +6878,6 @@ def main():
     passed = 0
     failed = 0
 
-    # The sub-cycle board is the only engine (Gate C Wave 1 deleted the
-    # legacy core), so the old dual-engine loop is gone.
-    EmulatorRunner.test_engine = 1
     # The runner reports the name and outcome of every test itself. Relying on
     # each test to announce itself meant three of them printed nothing at all,
     # so a test could return False and the only trace was the arithmetic in the
