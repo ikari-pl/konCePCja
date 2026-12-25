@@ -4,6 +4,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 
 struct AutoTypeAction {
@@ -32,8 +33,14 @@ using AutoTypeCmdFunc = std::function<bool(uint16_t koncpc_cmd)>;
 class AutoTypeQueue {
  public:
   // Parse WinAPE ~KEY~ syntax into action queue.
-  // Returns empty string on success, error message on failure.
-  std::string enqueue(const std::string& text);
+  // Returns empty string on success, error message on failure. `held`, when
+  // given, is kept up to date with the keys the text leaves down: ~+KEY~ adds
+  // one, ~-KEY~ takes it out.
+  std::string enqueue(const std::string& text,
+                      std::set<uint16_t>* held = nullptr);
+
+  // Queues a release of each of these keys, behind what is already queued.
+  void enqueue_releases(const std::set<uint16_t>& keys);
 
   // Parse the legacy autocmd encoding into the action queue: plain chars type
   // themselves, '\a'+char is a CPC special key, '\f'+char is an emulator

@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,6 +46,21 @@ TEST_F(AutoTypeTest, BasicText) {
   EXPECT_EQ(actions[2].cpc_key, static_cast<uint16_t>(CPC_L));
   EXPECT_EQ(actions[3].cpc_key, static_cast<uint16_t>(CPC_L));
   EXPECT_EQ(actions[4].cpc_key, static_cast<uint16_t>(CPC_O));
+}
+
+TEST_F(AutoTypeTest, WhatATextLeavesDownIsKnownAndCanBeReleased) {
+  std::set<uint16_t> held;
+  EXPECT_EQ("", queue.enqueue("~+SHIFT~a~+CTRL~b~-CTRL~", &held));
+  ASSERT_EQ(1u, held.size());
+  size_t const before = queue.actions().size();
+  queue.enqueue_releases(held);
+  auto const actions = queue.actions();
+  ASSERT_EQ(before + 1, actions.size());
+  EXPECT_EQ(AutoTypeAction::KEY_RELEASE, actions.back().type);
+  EXPECT_EQ(*held.begin(), actions.back().cpc_key);
+  // A later text that lets go of it leaves nothing.
+  EXPECT_EQ("", queue.enqueue("~-SHIFT~", &held));
+  EXPECT_TRUE(held.empty());
 }
 
 TEST_F(AutoTypeTest, LowercaseText) {

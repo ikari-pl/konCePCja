@@ -29,7 +29,8 @@ int resolve_key_name(const std::string& name) {
 }
 }  // namespace
 
-std::string AutoTypeQueue::enqueue(const std::string& text) {
+std::string AutoTypeQueue::enqueue(const std::string& text,
+                                   std::set<uint16_t>* held) {
   std::scoped_lock const lock(mutex_);
   std::deque<AutoTypeAction> parsed;
 
@@ -122,8 +123,17 @@ std::string AutoTypeQueue::enqueue(const std::string& text) {
   // Append parsed actions to existing queue
   for (auto& a : parsed) {
     queue_.push_back(a);
+    if (held == nullptr) continue;
+    if (a.type == AutoTypeAction::KEY_PRESS) held->insert(a.cpc_key);
+    if (a.type == AutoTypeAction::KEY_RELEASE) held->erase(a.cpc_key);
   }
   return "";
+}
+
+void AutoTypeQueue::enqueue_releases(const std::set<uint16_t>& keys) {
+  std::scoped_lock const lock(mutex_);
+  for (uint16_t const key : keys)
+    queue_.push_back({AutoTypeAction::KEY_RELEASE, key, 0});
 }
 
 bool AutoTypeQueue::tick(const AutoTypeKeyFunc& apply_key,
