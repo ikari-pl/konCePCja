@@ -69,7 +69,7 @@ started as plain `koncepcja`, and on Windows it is `koncepcja.exe`.
 
 You only need this section to change konCePCja or to run it on a system without
 a download. The build needs a C++17 compiler, SDL3 (vendored as a git submodule
-or supplied by your package manager), FreeType, zlib, libPNG, and CMake. Always
+or supplied by your package manager), zlib, libPNG, and CMake. Always
 clone with submodules:
 
 ```
@@ -89,11 +89,8 @@ Install the dependencies with Homebrew, build the vendored SDL3, then build the
 emulator:
 
 ```
-brew install freetype zlib libpng cmake
-cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON \
-  -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-  -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
-  && cmake --build build -j$(sysctl -n hw.ncpu) && cmake --install build && cd ../..
+brew install zlib libpng cmake
+scripts/build-sdl.sh
 make ARCH=macos APP_PATH="$PWD" -j$(sysctl -n hw.ncpu)
 ./koncepcja
 ```
@@ -107,16 +104,13 @@ Install the build dependencies, then build SDL3 and the emulator:
 
 ```
 sudo apt-get install g++ make pkg-config cmake \
-  libfreetype-dev zlib1g-dev libpng-dev libjpeg-dev libcurl4-openssl-dev \
+  zlib1g-dev libpng-dev libjpeg-dev libcurl4-openssl-dev \
   libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
   libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
   libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdrm-dev \
   libgbm-dev libdecor-0-dev libasound2-dev libpulse-dev \
   libpipewire-0.3-dev libudev-dev libdbus-1-dev
-cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON \
-  -DSDL_STATIC=OFF -DCMAKE_C_FLAGS=-Wno-error=incompatible-pointer-types \
-  -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
-  && cmake --build build -j$(nproc) && cmake --install build && cd ../..
+scripts/build-sdl.sh
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig \
   LD_LIBRARY_PATH=vendor/SDL/install/lib make APP_PATH="$PWD" -j$(nproc)
 ./koncepcja
@@ -132,11 +126,11 @@ make APP_PATH="$PWD" -j$(nproc)
 
 For a debug build use #cmd[make debug] (or `DEBUG=TRUE`).
 
-=== Windows (MSYS2 / MinGW)
+=== Windows
 
-Install MSYS2 from #link("https://www.msys2.org")[msys2.org] and build from a
-MinGW shell, as `INSTALL.md` describes. The released Windows program is built
-with Microsoft's compiler instead.
+The released program is built with Visual Studio 2022, CMake and vcpkg
+(Microsoft's package manager for C++ libraries); `INSTALL.md` has the commands.
+It also describes a build with MSYS2, which the project does not test.
 
 == First Launch
 

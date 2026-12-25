@@ -36,21 +36,21 @@ Audience: end users, including technically inclined power users. Not AI agents.
 ### 1.3 Installation
 
 #### 1.3.1 macOS
-- Homebrew dependencies: freetype, zlib, libpng, cmake
+- Homebrew dependencies: zlib, libpng, cmake
 - Building the vendored SDL3 submodule
 - Building konCePCja: `make -j$(sysctl -n hw.ncpu) ARCH=macos`
 - Wrapper script: `scripts/build-macos.sh`
 - First launch
 
 #### 1.3.2 Linux
-- APT dependencies: g++, make, pkg-config, cmake, libfreetype6-dev, zlib1g-dev, libpng-dev, libgl-dev
+- APT dependencies: g++, make, pkg-config, cmake, zlib1g-dev, libpng-dev, libgl-dev
 - Building the vendored SDL3 or using system SDL3
 - Building konCePCja: `make APP_PATH="$PWD" -j$(nproc)`
 - Debian/Ubuntu package build
 
 #### 1.3.3 Windows
-- MSYS2 / MinGW setup
-- Building with MINGW32 / MINGW64
+- Visual Studio 2022, CMake and vcpkg
+- MSYS2 / MinGW (not tested)
 
 ### 1.4 First Launch
 - Default window layout
