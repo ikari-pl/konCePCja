@@ -154,6 +154,16 @@ TEST_F(SettingsRenderTest, OpensWithTheTabsAndTheButtonsInView) {
       << "the General tab must fit the default size";
 }
 
+TEST_F(SettingsRenderTest, LargeTextDoesNotMakeItWiderThanTheMainWindow) {
+  press("Cancel");
+  ImGui::GetIO().DisplaySize = ImVec2(768.0f, 576.0f);
+  ImGui::GetStyle().FontScaleDpi = 2.0f;
+  imgui_state.show_options = true;
+  draw(3);
+  EXPECT_GE(window()->Pos.x, 0.0f);
+  EXPECT_LE(window()->Pos.x + window()->Size.x, 768.0f);
+}
+
 TEST_F(SettingsRenderTest, CancelLeavesTheMediaAndTheRecentFilesAlone) {
   press_in_tab("Limit Speed");
   unsigned int const edited = CPC.limit_speed;

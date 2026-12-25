@@ -4106,9 +4106,9 @@ void imgui_render_options() {
   ImGuiViewport const* mvp = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(mvp->GetCenter(), ImGuiCond_Appearing,
                           ImVec2(0.5f, 0.5f));
-  ImGui::SetNextWindowSize(
-      ImVec2(ui_dpi_px(480), std::min(ui_dpi_px(500), mvp->WorkSize.y)),
-      ImGuiCond_Appearing);
+  ImGui::SetNextWindowSize(ImVec2(std::min(ui_dpi_px(480), mvp->WorkSize.x),
+                                  std::min(ui_dpi_px(500), mvp->WorkSize.y)),
+                           ImGuiCond_Appearing);
   ImGui::SetNextWindowViewport(mvp->ID);
 
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
