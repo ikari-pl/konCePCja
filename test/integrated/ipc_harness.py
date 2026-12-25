@@ -6143,6 +6143,35 @@ def test_m4_cat_lists_the_sd_card():
 
 
 
+def test_reset_keeps_the_built_ram_while_a_larger_size_is_staged():
+    """`config set ram_size` only stages the size: until `config apply` a
+    reset works on the RAM the machine was built with."""
+    print("Running reset-with-staged-RAM test...")
+    with EmulatorRunner() as emu:
+        if not emu.start('-O', 'system.model=2', '-O', 'system.ram_size=128'):
+            return False
+        ipc = emu.ipc
+        for size in (256, 4160):
+            ok, resp = ipc.send_command(f'config set ram_size {size}')
+            if not ok:
+                print(f"FAIL: could not stage {size}K: {resp}")
+                return False
+            for _ in range(3):
+                ok, resp = ipc.send_command('reset')
+                if not ok or not ipc.ping():
+                    print(f"FAIL: reset with {size}K staged: {resp}")
+                    return False
+        ok, resp = ipc.send_command('config apply')
+        if not ok:
+            print(f"FAIL: config apply: {resp}")
+            return False
+        ok, resp = ipc.send_command('reset')
+        if not ok or not ipc.ping():
+            print(f"FAIL: reset after config apply: {resp}")
+            return False
+        return True
+
+
 def test_reset_during_boot_never_crashes():
     """beads-nzhe: commands arriving before emulator_init() must not crash.
 
@@ -6327,6 +6356,7 @@ def main():
     print("=" * 50)
 
     tests = [
+        test_reset_keeps_the_built_ram_while_a_larger_size_is_staged,
         test_wait_vbl_counts_real_frames,
         test_hash_frame_is_the_machine_frame,
         test_wait_vbl_timeout_ends_stopped,

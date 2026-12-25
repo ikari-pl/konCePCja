@@ -1128,6 +1128,21 @@ int snapshot_load(const std::string& filename) {
   return rc;
 }
 
+int snapshot_load_alone(const std::string& filename) {
+  return cpc_with_machine_held([&] { return snapshot_load(filename); });
+}
+
+int snapshot_save_alone(const std::string& filename) {
+  return cpc_with_machine_held([&] { return snapshot_save(filename); });
+}
+
+int snapshot_insert(const std::string& path) {
+  return cpc_with_machine_held([&] {
+    CPC.snapshot.file = path;
+    return file_load(CPC.snapshot);
+  });
+}
+
 int tape_insert(FILE* pfile) {
   byte header[10];
   if (fread(header, sizeof(header), 1, pfile) != 1) {

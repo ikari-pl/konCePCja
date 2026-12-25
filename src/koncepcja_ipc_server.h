@@ -287,7 +287,7 @@ enum class IpcConfigHold : uint8_t {
   Caller,  // the caller already holds one, alone (KCPC's CONFIG_SET)
 };
 // Sets `key`. On Ok `note` is what the text IPC adds to its OK ("apply
-// required", "reset required", "applied on next frame", or nothing); on
+// required", "applied on next frame", or nothing); on
 // BadValue it is the reason. `crtc_type` and `silicon_disc` change the
 // machine, so nothing may be clocking it and no other lease holder may be
 // changing or rebuilding it: with IpcConfigHold::Lease that is made sure of
