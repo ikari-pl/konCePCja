@@ -5012,23 +5012,35 @@ void imgui_render_options() {
         ImGui::SetTooltip(
             "Serial Interface — AMSIf-compatible serial port emulation\n\n"
             "Emulates Z80 DART (Z8470) and Intel 8253 at ports $FADx/$FBDx.\n"
-            "Supports backends: file, host serial, null modem, TCP, plotter.\n"
+            "Supports backends: file, host serial, TCP, plotter.\n"
             "Plotter: use GSX driver DDHP7470.PRL on CPC to output SVG.");
       }
 
       ImGui::Separator();
 
       // Backend type selection
-      const char* const backend_types[] = {"Null",        "File",
-                                           "Host Serial", "Null Modem",
-                                           "TCP Socket",  "HP-GL Plotter"};
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
-      int current_backend = static_cast<int>(cfg.backend_type);
+      static constexpr struct {
+        SerialBackendType type;
+        const char* label;
+      } kBackends[] = {
+          {SerialBackendType::Null, "Null"},
+          {SerialBackendType::File, "File"},
+          {SerialBackendType::HostSerial, "Host Serial"},
+          {SerialBackendType::TcpSocket, "TCP Socket"},
+          {SerialBackendType::Plotter, "HP-GL Plotter"},
+      };
+      const char* backend_label = kBackends[0].label;
+      for (const auto& b : kBackends) {
+        if (b.type == cfg.backend_type) backend_label = b.label;
+      }
       ImGui::SetNextItemWidth(ui_dpi_px(150.0f));
-      if (ImGui::Combo("Backend", &current_backend, backend_types,
-                       IM_ARRAYSIZE(backend_types))) {
-        cfg.backend_type = static_cast<SerialBackendType>(current_backend);
+      if (ImGui::BeginCombo("Backend", backend_label)) {
+        for (const auto& b : kBackends) {
+          if (ImGui::Selectable(b.label, b.type == cfg.backend_type)) {
+            cfg.backend_type = b.type;
+          }
+        }
+        ImGui::EndCombo();
       }
 
       // Backend-specific options
@@ -5112,11 +5124,6 @@ void imgui_render_options() {
           }
           break;
         }
-
-        case SerialBackendType::NullModem:
-          ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f),
-                             "Loopback mode - connect two emulated instances");
-          break;
 
         case SerialBackendType::Null:
         default:
