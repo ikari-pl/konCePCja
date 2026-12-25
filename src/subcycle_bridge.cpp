@@ -963,11 +963,16 @@ const char* subcycle_bridge_effective_tier_label() {
 }
 
 void subcycle_bridge_bench_request() {
-  if (g_bridge.bench_tier < 0)
-    g_bridge.bench_want.store(1, std::memory_order_relaxed);
+  if (g_bridge.bench_tier >= 0) return;
+  for (auto& f : g_bridge.bench_fps) f.store(-1, std::memory_order_relaxed);
+  g_bridge.bench_want.store(1, std::memory_order_relaxed);
 }
 
 int subcycle_bridge_bench_running() { return g_bridge.bench_tier; }
+
+bool subcycle_bridge_bench_waiting() {
+  return g_bridge.bench_want.load(std::memory_order_relaxed) != 0;
+}
 
 void subcycle_bridge_bench_drop_for_test() {
   g_bridge.bench_want.store(0, std::memory_order_relaxed);
@@ -2896,12 +2901,11 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
     using RT = subcycle::Machine::RunTier;
     static const RT kBench[4] = {RT::Fast, RT::Wake, RT::Soldered,
                                  RT::Faithful};
-    if (b.bench_tier < 0) {  // arm: start at tier 0 with fresh numbers
-      b.bench_want.store(0, std::memory_order_relaxed);
-      for (auto& f : b.bench_fps) f.store(-1, std::memory_order_relaxed);
+    if (b.bench_tier < 0) {  // arm: start at tier 0
       b.bench_tier = 0;
       b.bench_frames = 0;
       b.bench_secs = 0.0;
+      b.bench_want.store(0, std::memory_order_relaxed);
     }
     bench_slice_begin(b);
     const uint64_t freq = host_perf_frequency();

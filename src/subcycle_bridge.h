@@ -316,6 +316,9 @@ void subcycle_bridge_bench_request();
 int subcycle_bridge_bench_fps(int tier);
 // Tier index currently being sampled (0..3), or -1 when idle/done.
 int subcycle_bridge_bench_running();
+// Requested, but no sample taken yet: the machine is paused, or its CPU waits
+// for an M4 download.
+bool subcycle_bridge_bench_waiting();
 // Tests: end it here, or it goes on in the next test's machine.
 void subcycle_bridge_bench_drop_for_test();
 

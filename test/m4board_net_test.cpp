@@ -413,6 +413,7 @@ TEST_F(M4BoardNet, TheSpeedTestWaitsForADownload) {
   subcycle_bridge_bench_request();
   for (int i = 0; i < 3; i++) frame();
   EXPECT_TRUE(m->m4_cpu_held()) << "answered before the download ended";
+  EXPECT_TRUE(subcycle_bridge_bench_waiting());
 
   send_text(peer,
             "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: "
@@ -426,6 +427,7 @@ TEST_F(M4BoardNet, TheSpeedTestWaitsForADownload) {
   EXPECT_EQ(file_text(dir_ / "file.bin"), "data");
   frame();
   EXPECT_GE(subcycle_bridge_bench_running(), 0) << "now it samples";
+  EXPECT_FALSE(subcycle_bridge_bench_waiting());
   subcycle_bridge_bench_drop_for_test();
 }
 

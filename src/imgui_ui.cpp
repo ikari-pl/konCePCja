@@ -1766,9 +1766,12 @@ void imgui_render_menubar() {
       ImGui::EndTable();
     }
     ImGui::Separator();
-    ImGui::TextDisabled(running >= 0
-                            ? "Measuring - the emulation keeps running..."
-                            : "Done. Measured on live machine state.");
+    const char* state = "Done. Measured on live machine state.";
+    if (subcycle_bridge_bench_waiting())
+      state = "Waiting for the emulation (paused, or an M4 download)...";
+    else if (running >= 0)
+      state = "Measuring - the emulation keeps running...";
+    ImGui::TextDisabled("%s", state);
     if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
   }
