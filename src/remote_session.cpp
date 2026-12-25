@@ -84,6 +84,22 @@ const char* link_name(Link link) {
   return "?";
 }
 
+std::string link_down_text(const Status& status) {
+  std::string const port = std::to_string(status.port);
+  if (status.failures == 0) {
+    return status.ever_connected
+               ? "Disconnected from the core on port " + port + ": retrying"
+               : "Connecting to the core on port " + port + "...";
+  }
+  std::string const tries = " (" + std::to_string(status.failures) + ")";
+  if (status.ever_connected) {
+    return "Disconnected from the core on port " + port + ": retrying" + tries;
+  }
+  return "No core answers on port " + port + ": retrying" + tries +
+         "\nStart konCePCja first and give --connect the port of its log line "
+         "\"KCPC: listening on port\"";
+}
+
 void Session::start(const Options& options) {
   stop();
   options_ = options;
@@ -466,6 +482,7 @@ bool Session::connect_once(std::string& why) {
     status_.server_version = client_.hello().server_version;
     status_.interval = subscribed_interval_;
     status_.failures = 0;
+    status_.ever_connected = true;
     // A ring the pump found unreadable since keeps the pump's why.
     if (!ring) {
       status_.why = ring_why;

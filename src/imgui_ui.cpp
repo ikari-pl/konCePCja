@@ -2716,9 +2716,10 @@ void render_connect_status() {
     ImGui::TextUnformatted(remote::link_name(st.link));
   }
   ImGui::AlignTextToFramePadding();
-  ImGui::TextDisabled("%s", st.why.empty() ? "Input, media and DevTools "
-                                             "reach a core in later releases"
-                                           : st.why.c_str());
+  ImGui::TextDisabled("%s", st.why.empty()
+                                ? "Media, Settings and reset: use the "
+                                  "core's own window or its IPC"
+                                : st.why.c_str());
 }
 
 // Over the picture while the core is not connected: the window stays, says
@@ -2726,15 +2727,8 @@ void render_connect_status() {
 void render_connect_overlay() {
   remote::Status const st = koncpc_connect_status();
   if (st.link == remote::Link::kConnected) return;
-  char line[160];
-  if (st.link == remote::Link::kConnecting && st.failures == 0) {
-    std::snprintf(line, sizeof(line), "Connecting to the core on port %d...",
-                  st.port);
-  } else {
-    std::snprintf(line, sizeof(line),
-                  "Disconnected from the core on port %d: retrying (%d)",
-                  st.port, st.failures);
-  }
+  std::string const text = remote::link_down_text(st);
+  const char* const line = text.c_str();
   ImGuiViewport const* vp = ImGui::GetMainViewport();
   ImDrawList* dl = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
   ImVec2 const a = ImGui::CalcTextSize(line);
