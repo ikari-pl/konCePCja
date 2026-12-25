@@ -129,6 +129,8 @@ struct DiscRename {
 // DiscToSave::unit of the Symbiface IDE master; the slave's follows it.
 constexpr uint8_t kFirstIdeUnit = 2;
 
+constexpr uint32_t kNoTapeSeek = ~uint32_t{0};
+
 struct Bridge {
   subcycle::Machine machine;
   std::vector<uint8_t> fb;  // RGB24 native frame the machine renders into
@@ -235,8 +237,8 @@ struct Bridge {
       false;  // WE auto-armed line-out (don't fight IPC arm)
   bool tape_lineout_tried = false;  // since PLAY went down: once is enough
   // Deferred tape block-seek (UI thread requests, Z80 thread applies at the
-  // frame boundary): the target block ordinal, or ~0 for "none".
-  std::atomic<uint32_t> tape_seek_req{~uint32_t{0}};
+  // frame boundary): the target block ordinal, or kNoTapeSeek.
+  std::atomic<uint32_t> tape_seek_req{kNoTapeSeek};
 
   // Run-tier policy (subcycle_bridge.h): Auto follows debug_engaged, which
   // subcycle_bridge_debug_sync() refreshes each frame from the breakpoint /
@@ -519,6 +521,7 @@ void attach_ide_images(Bridge& b) {
 // command line was loaded before there was a machine, and a rebuild starts
 // with an empty deck.
 void attach_host_tape(Bridge& b) {
+  b.tape_seek_req.store(kNoTapeSeek, std::memory_order_relaxed);
   b.tape_media.clear();
   if (pbTapeImage.empty()) return;
   static const uint8_t kHeader[10] = {'Z', 'X', 'T',  'a', 'p',
@@ -2012,8 +2015,8 @@ int subcycle_bridge_debug_sync() {
   // the frame boundary so the live deck is never repositioned mid-tick.
   {
     const uint32_t seek =
-        b.tape_seek_req.exchange(~uint32_t{0}, std::memory_order_relaxed);
-    if (seek != ~uint32_t{0}) b.machine.tape_seek(seek);
+        b.tape_seek_req.exchange(kNoTapeSeek, std::memory_order_relaxed);
+    if (seek != kNoTapeSeek) b.machine.tape_seek(seek);
   }
 
   // Decoded-bits scope (BITS mode): drain the deck's decoded data bits into
@@ -2745,6 +2748,9 @@ void apply_disc_swap(Bridge& b, uint8_t unit, PendingSwap in) {
 }
 
 void apply_tape_swap(Bridge& b, PendingSwap in) {
+  // A block asked for on the tape that goes means nothing on the next one.
+  if (in.kind == PendingMedia::kTape || in.kind == PendingMedia::kEject)
+    b.tape_seek_req.store(kNoTapeSeek, std::memory_order_relaxed);
   switch (in.kind) {
     case PendingMedia::kTape:
       b.tape_media = std::move(in.bytes);

@@ -100,6 +100,18 @@ TEST_F(TapeDeckBridgeTest, AStopBlockLiftsPlay) {
   EXPECT_EQ(deck().playing, 1) << "PLAY goes on with the next part";
 }
 
+// A seek still waiting when the tape is changed was meant for the old one.
+TEST_F(TapeDeckBridgeTest, ANewTapeStartsAtItsBeginning) {
+  subcycle_bridge_request_tape_seek(1);
+  insert({0x12, 100, 0, 10, 0, 0x12, 0xE8, 3, 0xFF, 0xFF});
+  frames(1);
+  EXPECT_EQ(deck().block, 0u);
+
+  subcycle_bridge_request_tape_seek(1);
+  frames(1);
+  EXPECT_EQ(deck().block, 1u) << "a seek on this tape works";
+}
+
 TEST_F(TapeDeckBridgeTest, ABlockItCannotPlayIsSaidOnce) {
   insert({0x99, 0, 0});
   CPC.tape_play_button = 1;
