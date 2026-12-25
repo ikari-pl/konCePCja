@@ -513,6 +513,22 @@ TEST_F(M4HttpTest, UploadThatCannotBeStoredIsAnErrorAndLeavesNothing) {
         << e.path();
 }
 
+#ifndef _WIN32  // Windows needs a privilege to create a link
+TEST_F(M4HttpTest, UploadStaysInsideTheSdFolder) {
+  auto const outside = sd_dir_.parent_path() / "m4_http_outside.txt";
+  std::ofstream(outside) << "mine";
+  std::filesystem::create_symlink(outside, sd_dir_ / "link.txt");
+  auto resp =
+      http_post(port_, "/", kMultipartType, multipart("link.txt", "data"));
+  EXPECT_NE(200, extract_status(resp));
+  std::string content;
+  std::ifstream(outside) >> content;
+  EXPECT_EQ("mine", content);
+  std::filesystem::remove(sd_dir_ / "link.txt");
+  std::filesystem::remove(outside);
+}
+#endif
+
 // cpcxfer ends its Content-Length line with CR CR LF.
 TEST_F(M4HttpTest, UploadFromCpcxferIsAccepted) {
   std::string const body = multipart("/xfer.bin", std::string(5000, 'x'));
