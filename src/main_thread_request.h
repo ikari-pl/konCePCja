@@ -36,11 +36,12 @@ class MainThreadRequest {
   MainThreadWait request_and_wait(Result& out) {
     std::unique_lock<std::mutex> lock(mutex_);
     uint64_t const seq = ++requested_;
+    ++unclaimed_;
     auto const finished = [this, seq] { return done_ >= seq; };
     if (!cv_.wait_for(lock, claim_timeout_, finished)) {
       if (claimed_ < seq) {
-        // Never claimed: withdraw the request unless a newer one stands on it.
-        if (requested_ == seq) --requested_;
+        // Never claimed: with nobody else waiting for a run, none is pending.
+        if (--unclaimed_ == 0) requested_ = claimed_;
         return MainThreadWait::NotDrained;
       }
       if (!cv_.wait_for(lock, finish_timeout_, finished))
@@ -60,6 +61,7 @@ class MainThreadRequest {
       if (claimed_ == requested_) return false;
       target = requested_;
       claimed_ = target;
+      unclaimed_ = 0;
     }
     Result result = std::forward<Work>(work)();
     {
@@ -78,6 +80,7 @@ class MainThreadRequest {
   std::condition_variable cv_;
   uint64_t requested_{0};  // the last request number handed out
   uint64_t claimed_{0};    // the last request a drain started on
+  uint64_t unclaimed_{0};  // waiters no drain has started on
   uint64_t done_{0};       // the last request a finished run covered
   Result result_{};        // that run's result
 };

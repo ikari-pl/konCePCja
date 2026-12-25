@@ -91,6 +91,22 @@ TEST(MainThreadRequest, ClaimedButSlowRunIsStillRunningThenAnswersNext) {
   EXPECT_EQ(runs.load(), 1);
 }
 
+TEST(MainThreadRequest, RequestsThatAllTimedOutLeaveNoRunBehind) {
+  MainThreadRequest<int> request(milliseconds(300), milliseconds(20));
+  MainThreadWait first = MainThreadWait::Done;
+  std::thread a([&] {
+    int out = 0;
+    first = request.request_and_wait(out);
+  });
+  std::this_thread::sleep_for(milliseconds(100));
+  int out = 0;
+  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::NotDrained);
+  a.join();
+  EXPECT_EQ(first, MainThreadWait::NotDrained);
+  EXPECT_FALSE(request.drain([] { return 1; }))
+      << "a run for requests that were all answered as not done";
+}
+
 TEST(MainThreadRequest, OneRunAnswersEveryWaitingRequest) {
   MainThreadRequest<int> request;
   int out_a = 0;
