@@ -3095,6 +3095,15 @@ TEST_F(IpcServerBoardTest, TapeSeekWorksWithoutDevTools) {
   EXPECT_EQ("ERR 400 block-out-of-range\n", send_command("tape seek -1"));
 }
 
+// An ejected tape has no blocks left to seek to.
+TEST_F(IpcServerBoardTest, TapeEjectEmptiesTheBlockTable) {
+  byte block = 0;
+  g_host_tape.block_offsets = {&block};
+  EXPECT_OK(send_command("tape seek 0"));
+  EXPECT_OK(send_command("tape eject"));
+  EXPECT_EQ("ERR 409 no-tape\n", send_command("tape seek 0"));
+}
+
 // beads-0ir.1: `hash frame` and `hash vram` hash the machine's own frame
 // (RGB24, 768x272), copied through the KCPC gate, not the scaled host surface
 // the frame runner blits into. The test binary has no back_surface at all, so

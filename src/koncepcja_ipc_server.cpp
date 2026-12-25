@@ -3199,6 +3199,7 @@ std::string handle_command(const std::string& line) {
         tape_eject();
         subcycle_bridge_apply_pending_media();
         CPC.tape.file = "";
+        tape_scan_blocks();  // no tape, no blocks
         lease.restore_run_state();
         return ok_with_context();
       }
