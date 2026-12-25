@@ -2711,10 +2711,17 @@ std::string handle_command(const std::string& line) {
         return ok_with_context();
       }
       if (ext == ".cdt" || ext == ".voc") {
-        if (tape_deck_insert(CPC.tape, path) != 0) {
-          return "ERR 500 load-tape\n";
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
+        int const rc = tape_deck_insert(CPC.tape, path);
+        if (rc == 0) {
+          // The loader queued the deck's half for the next frame. Give the
+          // deck the tape now, so it and the block table change together.
+          subcycle_bridge_apply_pending_media();
+          tape_scan_blocks();
         }
-        tape_scan_blocks();  // build the block table (parity with the GUI load)
+        lease.restore_run_state();
+        if (rc != 0) return "ERR 500 load-tape\n";
         ipc_mru_stage(&t_CPC::mru_tapes, path);
         return ok_with_context();
       }
@@ -3103,7 +3110,11 @@ std::string handle_command(const std::string& line) {
         return ok_with_context();
       }
       if (parts[1] == "rewind") {
+        // The deck is live wiring: moved only while nothing clocks it.
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
         if (mach) mach->tape_rewind_deck();
+        lease.restore_run_state();
         return ok_with_context();
       }
       if (parts[1] == "eject") {
@@ -3181,10 +3192,15 @@ std::string handle_command(const std::string& line) {
            << "\n";
         return os.str();
       }
+      // The frame runner feeds both streams at the end of every frame, so they
+      // are opened and closed only while it is idle.
       if (parts[1] == "lineout" && parts.size() >= 3) {
         if (!mach) return "ERR 409 subcycle-engine-only\n";
         if (parts[2] == "off") {
+          CpcPauseLease lease;
+          if (!lease.idle()) return z80_not_idle(lease);
           tape_line_out_disarm(*mach);
+          lease.restore_run_state();
           return "OK\n";
         }
         if (parts[2] == "on") {
@@ -3202,16 +3218,21 @@ std::string handle_command(const std::string& line) {
             else if (parts[i] == "rdata")
               src_rdata = true;
           }
-          if (!tape_line_out_arm(*mach, ch, src_rdata))
-            return "ERR 503 no-playback-device\n";
-          return "OK ramping\n";
+          CpcPauseLease lease;
+          if (!lease.idle()) return z80_not_idle(lease);
+          bool const armed = tape_line_out_arm(*mach, ch, src_rdata);
+          lease.restore_run_state();
+          return armed ? "OK ramping\n" : "ERR 503 no-playback-device\n";
         }
       }
       if (parts[1] == "linein" && parts.size() >= 3) {
         if (!mach) return "ERR 409 subcycle-engine-only\n";
         if (parts[2] == "off") {
+          CpcPauseLease lease;
+          if (!lease.idle()) return z80_not_idle(lease);
           tape_line_in_stop();
           mach->tape_line_in(false);
+          lease.restore_run_state();
           return "OK\n";
         }
         if (parts[2] == "on") {
@@ -3220,9 +3241,12 @@ std::string handle_command(const std::string& line) {
             // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator):
             // nested conditional kept intentionally; no clang-tidy auto-fix
             ch = parts[3] == "right" ? 1 : parts[3] == "mix" ? 2 : 0;
-          if (!tape_line_in_start(ch)) return "ERR 503 no-recording-device\n";
-          mach->tape_line_in(true);
-          return "OK\n";
+          CpcPauseLease lease;
+          if (!lease.idle()) return z80_not_idle(lease);
+          bool const started = tape_line_in_start(ch);
+          if (started) mach->tape_line_in(true);
+          lease.restore_run_state();
+          return started ? "OK\n" : "ERR 503 no-recording-device\n";
         }
       }
       return "ERR 400 bad-args\n";
