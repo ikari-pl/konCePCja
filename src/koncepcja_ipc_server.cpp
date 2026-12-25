@@ -5,7 +5,10 @@
 #include "errors.h"
 #include "gfx_finder.h"
 #include "host_state.h"
+#include "hw/crtc.h"
+#include "hw/gate_array.h"
 #include "hw/memory.h"
+#include "hw/psg.h"
 #include "hw/tape.h"
 #include "hw/z80.h"
 #include "hw_views.h"
@@ -325,6 +328,86 @@ const char* frame_copy_refusal(kcpc::Status status) {
       return "busy";
   }
 }
+
+// The CPU's registers and the chips below are taken off the running machine
+// between two frames, or from the stopped one, never out of the middle of a
+// frame. Each function returns why it could not, or nullptr. With
+// no machine built (the first moments of a run, the unit tests) the host's
+// own view is all there is.
+
+const char* shown_registers(t_z80regs& cpu) {
+  kcpc::Regs r;
+  kcpc::Stamp stamp;
+  kcpc::Status const got = kcpc_host_regs_get(stamp, r);
+  cpu = z80;
+  if (got == kcpc::Status::kInternal) return nullptr;
+  if (const char* why = frame_copy_refusal(got)) return why;
+  cpu.AF.w.l = r.af;
+  cpu.BC.w.l = r.bc;
+  cpu.DE.w.l = r.de;
+  cpu.HL.w.l = r.hl;
+  cpu.IX.w.l = r.ix;
+  cpu.IY.w.l = r.iy;
+  cpu.SP.w.l = r.sp;
+  cpu.PC.w.l = r.pc;
+  cpu.AFx.w.l = r.af_alt;
+  cpu.BCx.w.l = r.bc_alt;
+  cpu.DEx.w.l = r.de_alt;
+  cpu.HLx.w.l = r.hl_alt;
+  cpu.I = r.i;
+  cpu.R = r.r;
+  cpu.IM = r.im;
+  cpu.HALT = r.halt;
+  cpu.IFF1 = r.iff1;
+  cpu.IFF2 = r.iff2;
+  return nullptr;
+}
+
+struct ChipViews {
+  t_CRTC crtc;
+  t_GateArray ga;
+  t_PSG psg;
+};
+
+const char* shown_chips(ChipViews& view) {
+  CrtcRegs cr{};
+  GateArrayRegs ga{};
+  PsgRegs ps{};
+  kcpc::Status const got =
+      kcpc_host_read_machine(sizeof(cr) + sizeof(ga) + sizeof(ps),
+                             [&](const subcycle::Machine& machine) {
+                               crtc_peek(machine.crtc(), &cr);
+                               ga_peek(machine.gate_array(), &ga);
+                               psg_peek(machine.psg(), &ps);
+                             });
+  view.crtc = CRTC;
+  view.ga = GateArray;
+  view.psg = PSG;
+  if (got == kcpc::Status::kInternal) return nullptr;
+  if (const char* why = frame_copy_refusal(got)) return why;
+  static_assert(sizeof(view.crtc.registers) == sizeof(cr.reg));
+  std::memcpy(view.crtc.registers, cr.reg, sizeof(cr.reg));
+  view.crtc.char_count = cr.hcc;
+  view.crtc.line_count = cr.vcc;
+  view.crtc.raster_count = cr.ra;
+  view.crtc.hsw_count = cr.hsw;
+  view.crtc.vsw_count = cr.vsw;
+  view.crtc.addr = cr.ma;
+  view.crtc.sl_count = static_cast<unsigned char>(cr.scanline);
+  view.ga.scr_mode = ga.mode;
+  view.ga.pen = ga.pen;
+  static_assert(sizeof(view.ga.ink_values) == sizeof(ga.ink));
+  std::memcpy(view.ga.ink_values, ga.ink, sizeof(ga.ink));
+  view.ga.ROM_config = ga.rom_config;
+  view.ga.RAM_config = ga.ram_config;
+  view.ga.sl_count = ga.sl_count;
+  view.ga.hs_count = ga.hs_count;
+  static_assert(sizeof(view.psg.RegisterAY.Index) == sizeof(ps.reg));
+  std::memcpy(view.psg.RegisterAY.Index, ps.reg, sizeof(ps.reg));
+  view.psg.reg_select = ps.sel;
+  return nullptr;
+}
+
 }  // namespace
 
 // A pause lease whose bounded wait timed out: the Z80 thread is stuck inside a
@@ -2456,23 +2539,26 @@ std::string handle_command(const std::string& line) {
           word AFx, BCx, DEx, HLx;
           byte I, R, IM, IFF1, IFF2;
         } PACK_END packed;
-        packed.AF = z80.AF.w.l;
-        packed.BC = z80.BC.w.l;
-        packed.DE = z80.DE.w.l;
-        packed.HL = z80.HL.w.l;
-        packed.IX = z80.IX.w.l;
-        packed.IY = z80.IY.w.l;
-        packed.SP = z80.SP.w.l;
-        packed.PC = z80.PC.w.l;
-        packed.AFx = z80.AFx.w.l;
-        packed.BCx = z80.BCx.w.l;
-        packed.DEx = z80.DEx.w.l;
-        packed.HLx = z80.HLx.w.l;
-        packed.I = z80.I;
-        packed.R = z80.R;
-        packed.IM = z80.IM;
-        packed.IFF1 = z80.IFF1;
-        packed.IFF2 = z80.IFF2;
+        t_z80regs cpu;
+        if (const char* why = shown_registers(cpu))
+          return std::string("ERR 503 ") + why + "\n";
+        packed.AF = cpu.AF.w.l;
+        packed.BC = cpu.BC.w.l;
+        packed.DE = cpu.DE.w.l;
+        packed.HL = cpu.HL.w.l;
+        packed.IX = cpu.IX.w.l;
+        packed.IY = cpu.IY.w.l;
+        packed.SP = cpu.SP.w.l;
+        packed.PC = cpu.PC.w.l;
+        packed.AFx = cpu.AFx.w.l;
+        packed.BCx = cpu.BCx.w.l;
+        packed.DEx = cpu.DEx.w.l;
+        packed.HLx = cpu.HLx.w.l;
+        packed.I = cpu.I;
+        packed.R = cpu.R;
+        packed.IM = cpu.IM;
+        packed.IFF1 = cpu.IFF1;
+        packed.IFF2 = cpu.IFF2;
         uLong crc = crc32(0L, nullptr, 0);
         crc =
             crc32(crc, reinterpret_cast<const Bytef*>(&packed), sizeof(packed));
@@ -2754,43 +2840,49 @@ std::string handle_command(const std::string& line) {
         return std::string(buf);
       };
 
-      if (reg == "A") return out8(z80.AF.b.h);
-      if (reg == "F") return out8(z80.AF.b.l);
-      if (reg == "B") return out8(z80.BC.b.h);
-      if (reg == "C") return out8(z80.BC.b.l);
-      if (reg == "D") return out8(z80.DE.b.h);
-      if (reg == "E") return out8(z80.DE.b.l);
-      if (reg == "H") return out8(z80.HL.b.h);
-      if (reg == "L") return out8(z80.HL.b.l);
-      if (reg == "I") return out8(z80.I);
-      if (reg == "R") return out8(z80.R);
-      if (reg == "IM") return out8(z80.IM);
-      if (reg == "HALT") return out8(z80.HALT);
-      if (reg == "IFF1") return out8(z80.IFF1);
-      if (reg == "IFF2") return out8(z80.IFF2);
-      if (reg == "AF") return out16(z80.AF.w.l);
-      if (reg == "BC") return out16(z80.BC.w.l);
-      if (reg == "DE") return out16(z80.DE.w.l);
-      if (reg == "HL") return out16(z80.HL.w.l);
-      if (reg == "IX") return out16(z80.IX.w.l);
-      if (reg == "IY") return out16(z80.IY.w.l);
-      if (reg == "SP") return out16(z80.SP.w.l);
-      if (reg == "PC") return out16(z80.PC.w.l);
-      if (reg == "AF'" || reg == "AFX") return out16(z80.AFx.w.l);
-      if (reg == "BC'" || reg == "BCX") return out16(z80.BCx.w.l);
-      if (reg == "DE'" || reg == "DEX") return out16(z80.DEx.w.l);
-      if (reg == "HL'" || reg == "HLX") return out16(z80.HLx.w.l);
+      t_z80regs cpu;
+      if (const char* why = shown_registers(cpu))
+        return std::string("ERR 503 ") + why + "\n";
+      if (reg == "A") return out8(cpu.AF.b.h);
+      if (reg == "F") return out8(cpu.AF.b.l);
+      if (reg == "B") return out8(cpu.BC.b.h);
+      if (reg == "C") return out8(cpu.BC.b.l);
+      if (reg == "D") return out8(cpu.DE.b.h);
+      if (reg == "E") return out8(cpu.DE.b.l);
+      if (reg == "H") return out8(cpu.HL.b.h);
+      if (reg == "L") return out8(cpu.HL.b.l);
+      if (reg == "I") return out8(cpu.I);
+      if (reg == "R") return out8(cpu.R);
+      if (reg == "IM") return out8(cpu.IM);
+      if (reg == "HALT") return out8(cpu.HALT);
+      if (reg == "IFF1") return out8(cpu.IFF1);
+      if (reg == "IFF2") return out8(cpu.IFF2);
+      if (reg == "AF") return out16(cpu.AF.w.l);
+      if (reg == "BC") return out16(cpu.BC.w.l);
+      if (reg == "DE") return out16(cpu.DE.w.l);
+      if (reg == "HL") return out16(cpu.HL.w.l);
+      if (reg == "IX") return out16(cpu.IX.w.l);
+      if (reg == "IY") return out16(cpu.IY.w.l);
+      if (reg == "SP") return out16(cpu.SP.w.l);
+      if (reg == "PC") return out16(cpu.PC.w.l);
+      if (reg == "AF'" || reg == "AFX") return out16(cpu.AFx.w.l);
+      if (reg == "BC'" || reg == "BCX") return out16(cpu.BCx.w.l);
+      if (reg == "DE'" || reg == "DEX") return out16(cpu.DEx.w.l);
+      if (reg == "HL'" || reg == "HLX") return out16(cpu.HLx.w.l);
 
       return "ERR 400 bad-reg\n";
     }
     if ((cmd == "reg" || cmd == "regs") && parts.size() >= 2 &&
         parts[1] == "crtc") {
       // regs crtc → CRTC 6845 registers + internal counters
+      ChipViews view;
+      if (const char* why = shown_chips(view))
+        return std::string("ERR 503 ") + why + "\n";
       std::ostringstream resp;
       resp << "OK";
       for (int i = 0; i < 18; i++) {
         char buf[16];
-        snprintf(buf, sizeof(buf), " R%d=%02X", i, CRTC.registers[i]);
+        snprintf(buf, sizeof(buf), " R%d=%02X", i, view.crtc.registers[i]);
         resp << buf;
       }
       char buf[128];
@@ -2802,23 +2894,26 @@ std::string handle_command(const std::string& line) {
       snprintf(buf, sizeof(buf),
                " VCC=%02X VLC=%02X HCC=%02X HSC=%02X VSC=%02X VMA=%04X "
                "R52=%02X SL=%02X",
-               CRTC.line_count, CRTC.raster_count, CRTC.char_count,
-               CRTC.hsw_count, CRTC.vsw_count, CRTC.addr, GateArray.sl_count,
-               CRTC.sl_count);
+               view.crtc.line_count, view.crtc.raster_count,
+               view.crtc.char_count, view.crtc.hsw_count, view.crtc.vsw_count,
+               view.crtc.addr, view.ga.sl_count, view.crtc.sl_count);
       resp << buf << "\n";
       return resp.str();
     }
     if ((cmd == "reg" || cmd == "regs") && parts.size() >= 2 &&
         parts[1] == "ga") {
       // regs ga → Gate Array state
+      ChipViews view;
+      if (const char* why = shown_chips(view))
+        return std::string("ERR 503 ") + why + "\n";
       std::ostringstream resp;
       resp << "OK";
       char buf[64];
-      snprintf(buf, sizeof(buf), " MODE=%u PEN=%02X", GateArray.scr_mode,
-               GateArray.pen);
+      snprintf(buf, sizeof(buf), " MODE=%u PEN=%02X", view.ga.scr_mode,
+               view.ga.pen);
       resp << buf;
       for (int i = 0; i < 17; i++) {
-        snprintf(buf, sizeof(buf), " INK%d=%02X", i, GateArray.ink_values[i]);
+        snprintf(buf, sizeof(buf), " INK%d=%02X", i, view.ga.ink_values[i]);
         resp << buf;
       }
       // INT_DELAY is the Gate Array's hs_count, the HSYNC countdown after a
@@ -2826,49 +2921,51 @@ std::string handle_command(const std::string& line) {
       // written since the Devices took over: always 00.
       snprintf(buf, sizeof(buf),
                " ROM_CFG=%02X RAM_CFG=%02X SL=%02X INT_DELAY=%02X",
-               GateArray.ROM_config, GateArray.RAM_config, GateArray.sl_count,
-               GateArray.hs_count & 0xFFU);
+               view.ga.ROM_config, view.ga.RAM_config, view.ga.sl_count,
+               view.ga.hs_count & 0xFFU);
       resp << buf << "\n";
       return resp.str();
     }
     if ((cmd == "reg" || cmd == "regs") && parts.size() >= 2 &&
         parts[1] == "psg") {
       // regs psg → AY-3-8912 registers
+      ChipViews view;
+      if (const char* why = shown_chips(view))
+        return std::string("ERR 503 ") + why + "\n";
       std::ostringstream resp;
       resp << "OK";
       char buf[32];
       for (int i = 0; i < 16; i++) {
-        snprintf(buf, sizeof(buf), " R%d=%02X", i, PSG.RegisterAY.Index[i]);
+        snprintf(buf, sizeof(buf), " R%d=%02X", i,
+                 view.psg.RegisterAY.Index[i]);
         resp << buf;
       }
-      snprintf(buf, sizeof(buf), " SELECT=%02X CONTROL=%02X", PSG.reg_select,
-               PSG.control);
+      snprintf(buf, sizeof(buf), " SELECT=%02X CONTROL=%02X",
+               view.psg.reg_select, view.psg.control);
       resp << buf << "\n";
       return resp.str();
     }
     if ((cmd == "reg" || cmd == "regs") && parts.size() >= 2 &&
         parts[1] == "asic") {
-      subcycle_bridge_refresh_asic_view();  // Device truth into the view
       if (parts.size() >= 3 && parts[2] == "dma") {
-        return "OK\n" + asic_dump_dma() + "\n";
+        return asic_reply(asic_dump_dma);
       }
       if (parts.size() >= 3 && parts[2] == "sprites") {
-        return "OK\n" + asic_dump_sprites() + "\n";
+        return asic_reply(asic_dump_sprites);
       }
       if (parts.size() >= 3 && parts[2] == "interrupts") {
-        return "OK\n" + asic_dump_interrupts() + "\n";
+        return asic_reply(asic_dump_interrupts);
       }
       if (parts.size() >= 3 && parts[2] == "palette") {
-        return "OK\n" + asic_dump_palette() + "\n";
+        return asic_reply(asic_dump_palette);
       }
       // regs asic → full ASIC state dump
-      return "OK\n" + asic_dump_all() + "\n";
+      return asic_reply(asic_dump_all);
     }
     if (cmd == "reg")
       return "ERR 400 usage: reg (get|set|crtc|ga|psg|asic) ...\n";
     // Top-level "asic" commands for detailed views
     if (cmd == "asic" && parts.size() >= 2) {
-      subcycle_bridge_refresh_asic_view();  // Device truth into the view
       if (parts[1] == "sprite") {
         if (parts.size() < 3) return "ERR 400 bad-args (asic sprite <0-15>)\n";
         int idx = 0;
@@ -2879,10 +2976,10 @@ std::string handle_command(const std::string& line) {
         }
         if (idx < 0 || idx > 15)
           return "ERR 400 sprite index out of range (0-15)\n";
-        return "OK\n" + asic_dump_sprite(idx) + "\n";
+        return asic_reply([idx] { return asic_dump_sprite(idx); });
       }
       if (parts[1] == "palette") {
-        return "OK\n" + asic_dump_palette() + "\n";
+        return asic_reply(asic_dump_palette);
       }
       if (parts[1] == "dma") {
         if (parts.size() >= 3) {
@@ -2894,20 +2991,23 @@ std::string handle_command(const std::string& line) {
           }
           if (ch < 0 || ch > 2)
             return "ERR 400 DMA channel out of range (0-2)\n";
-          return "OK\n" + asic_dump_dma_channel(ch) + "\n";
+          return asic_reply([ch] { return asic_dump_dma_channel(ch); });
         }
-        return "OK\n" + asic_dump_dma() + "\n";
+        return asic_reply(asic_dump_dma);
       }
       return "ERR 400 bad-args (asic sprite|palette|dma)\n";
     }
     if (cmd == "regs") {
+      t_z80regs cpu;
+      if (const char* why = shown_registers(cpu))
+        return std::string("ERR 503 ") + why + "\n";
       char out[256];
       snprintf(out, sizeof(out),
                "OK A=%02X F=%02X B=%02X C=%02X D=%02X E=%02X H=%02X L=%02X "
                "IX=%04X IY=%04X SP=%04X PC=%04X IM=%u HALT=%u\n",
-               z80.AF.b.h, z80.AF.b.l, z80.BC.b.h, z80.BC.b.l, z80.DE.b.h,
-               z80.DE.b.l, z80.HL.b.h, z80.HL.b.l, z80.IX.w.l, z80.IY.w.l,
-               z80.SP.w.l, z80.PC.w.l, z80.IM, z80.HALT);
+               cpu.AF.b.h, cpu.AF.b.l, cpu.BC.b.h, cpu.BC.b.l, cpu.DE.b.h,
+               cpu.DE.b.l, cpu.HL.b.h, cpu.HL.b.l, cpu.IX.w.l, cpu.IY.w.l,
+               cpu.SP.w.l, cpu.PC.w.l, cpu.IM, cpu.HALT);
       return {out};
     }
     if (cmd == "screenshot") {
@@ -5150,7 +5250,10 @@ std::string handle_command(const std::string& line) {
       if (parts.size() >= 2) depth = parse_int(parts[1]);
       depth = std::max(depth, 1);
       depth = std::min(depth, 128);
-      word const sp = z80.SP.w.l;
+      t_z80regs cpu;
+      if (const char* why = shown_registers(cpu))
+        return std::string("ERR 503 ") + why + "\n";
+      word const sp = cpu.SP.w.l;
       std::ostringstream resp;
       resp << "OK depth=" << depth << "\n";
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is

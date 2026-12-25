@@ -15,6 +15,10 @@
 
 #include "kcpc/kcpc_proto.h"
 
+namespace subcycle {
+class Machine;
+}
+
 namespace kcpc {
 struct WriteOp;  // kcpc_server.h
 }  // namespace kcpc
@@ -47,6 +51,12 @@ void kcpc_service_frame();
 // return the status the request answers with (kcpc_server.h).
 kcpc::Status kcpc_host_machine_info(kcpc::MachineInfo& info);
 kcpc::Status kcpc_host_regs_get(kcpc::Stamp& stamp, kcpc::Regs& regs);
+// For the text IPC's own chip replies: read() copies up to `cost` bytes out
+// of the machine and does nothing else, for it may run on the frame runner.
+// kInternal, and no call, when no machine is built.
+kcpc::Status kcpc_host_read_machine(
+    std::size_t cost,
+    const std::function<void(const subcycle::Machine&)>& read);
 kcpc::Status kcpc_host_mem_info(kcpc::MemInfo& info);
 kcpc::Status kcpc_host_mem_read(const kcpc::MemReadRequest& request,
                                 kcpc::Stamp& stamp, std::uint8_t* dst);

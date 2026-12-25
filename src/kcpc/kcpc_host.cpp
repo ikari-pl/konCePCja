@@ -234,6 +234,14 @@ static_assert(kcpc::kRegsSettableMask == kSubcycleRegAll);
 // the frame runner or under a pause lease.
 template <typename Read>
 Status gated(std::size_t cost, Read&& read) {
+  if (cpc_in_frame_turn()) {
+    // The runner itself, for an `event` command: the boundary it would wait
+    // for is the one it is holding up, and nothing else clocks the machine.
+    kcpc::Stamp now;
+    now.frame = g_gate.frame();
+    now.paused = g_emu_paused.load(std::memory_order_acquire);
+    return read(now);
+  }
   Status status = Status::kInternal;
   switch (g_gate.read(
       cost, [&](const kcpc::Stamp& stamp) { status = read(stamp); })) {
@@ -1001,12 +1009,6 @@ Status kcpc_host_frame_copy(std::vector<std::uint8_t>& rgb,
     stamp = taken;
     return Status::kOk;
   };
-  if (cpc_in_frame_turn()) {
-    kcpc::Stamp now;
-    now.frame = g_gate.frame();
-    now.paused = g_emu_paused.load(std::memory_order_acquire);
-    return copy(now);
-  }
   return gated(kBytes, copy);
 }
 
@@ -1017,6 +1019,17 @@ Status kcpc_host_regs_get(kcpc::Stamp& stamp, kcpc::Regs& regs) {
     // breakpoint's address, not the machine's own, which is past the opcode.
     to_wire(subcycle_bridge_shown_regs(), regs);
     stamp = taken;
+    return Status::kOk;
+  });
+}
+
+Status kcpc_host_read_machine(
+    std::size_t cost,
+    const std::function<void(const subcycle::Machine&)>& read) {
+  return gated(cost, [&read](const kcpc::Stamp&) {
+    subcycle::Machine const* machine = subcycle_bridge_machine();
+    if (machine == nullptr) return Status::kInternal;
+    read(*machine);
     return Status::kOk;
   });
 }
