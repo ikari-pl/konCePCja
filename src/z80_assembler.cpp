@@ -525,6 +525,7 @@ bool is_statement_word(const std::string& word) {
 }  // namespace
 
 Z80Assembler::Label Z80Assembler::split_label(const std::string& statement) {
+  z80_opcode_table_init();  // Format can come before any assembly
   if (statement.empty() ||
       (!isalpha(static_cast<unsigned char>(statement[0])) &&
        statement[0] != '_' && statement[0] != '.'))
