@@ -1049,8 +1049,8 @@ void crt_basic_gpu_flip_a(video_plugin* t) {
       uni.input_size[0] = static_cast<float>(vid->w);
       uni.input_size[1] =
           static_cast<float>(t->half_pixels ? vid->h : vid->h / 2);
-      uni.output_size[0] = static_cast<float>(t->width);
-      uni.output_size[1] = static_cast<float>(t->height);
+      uni.output_size[0] = vp.w;
+      uni.output_size[1] = vp.h;
       SDL_PushGPUFragmentUniformData(cmd, 0, &uni, sizeof(uni));
 
       SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
@@ -1308,8 +1308,8 @@ void crt_full_gpu_flip_a(video_plugin* t) {
       uni.input_size[0] = static_cast<float>(vid->w);
       uni.input_size[1] =
           static_cast<float>(t->half_pixels ? vid->h : vid->h / 2);
-      uni.output_size[0] = static_cast<float>(t->width);
-      uni.output_size[1] = static_cast<float>(t->height);
+      uni.output_size[0] = vp.w;
+      uni.output_size[1] = vp.h;
       SDL_PushGPUFragmentUniformData(cmd, 0, &uni, sizeof(uni));
 
       SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
