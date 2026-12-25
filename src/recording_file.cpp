@@ -176,10 +176,16 @@ std::string RecordingFile::commit() {
          "; the new file is " + work_;
 }
 
+bool RecordingFile::still_there() const {
+  return still_names(work_, written_.get());
+}
+
 std::string RecordingFile::keep() {
+  bool const gone = !still_there();
   claimed_.reset();
   written_.reset();
   created_ = false;
+  if (gone) return "the file is gone: " + work_;
   if (target_.empty()) return "";
   return target_ + " is as it was; what was recorded is in " + work_;
 }

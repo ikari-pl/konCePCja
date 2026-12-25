@@ -634,6 +634,26 @@ TEST_F(AviRecorderTest, AWriteFailureLeavesAPlayableFileOfWhatLanded) {
   EXPECT_TRUE(recorder_.error().empty()) << recorder_.error();
 }
 
+#ifndef _WIN32  // an open file keeps its name there
+// The file is moved away while it is recorded and another one takes the name:
+// nothing is repaired in that one after a failed write.
+TEST_F(AviRecorderTest, AFailedRecordingLeavesAFileThatTookItsNameAlone) {
+  recorder_.set_fail_chunk_for_test(3);
+  ASSERT_TRUE(start("taken.avi").empty());
+  auto frame = make_frame(60, 70, 80);
+  recorder_.capture_video_frame(frame.data());
+  std::filesystem::rename(tmp_path("taken.avi"), tmp_path("moved.avi"));
+  std::string const other(200000, 'o');
+  std::ofstream(tmp_path("taken.avi"), std::ios::binary) << other;
+  for (int i = 0; i < 4; i++) recorder_.capture_video_frame(frame.data());
+  auto const r = recorder_.stop_and_report();
+  EXPECT_NE(r.error.find("cannot write"), std::string::npos) << r.error;
+  EXPECT_NE(r.error.find("the file is gone"), std::string::npos) << r.error;
+  auto const data = read_file(tmp_path("taken.avi"));
+  EXPECT_EQ(other, std::string(data.begin(), data.end()));
+}
+#endif
+
 TEST_F(AviRecorderTest, StatusReportsCorrectValues) {
   EXPECT_FALSE(recorder_.is_recording());
   EXPECT_TRUE(recorder_.current_path().empty());

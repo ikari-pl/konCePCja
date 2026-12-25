@@ -25,13 +25,20 @@ class RecordingFile {
   // Where the bytes are until commit().
   const std::string& work_path() const { return work_; }
 
+  // Whether work_path() still names the file open() made. False once the file
+  // was moved or removed, also when another one has the name now: who writes by
+  // that name again must ask first. Always true on Windows, where an open file
+  // keeps its name, and for a device or a pipe.
+  bool still_there() const;
+
   // Puts the closed recording at `path`. Empty string on success, else why it
   // is not there; a recording that could not be moved is kept, and the message
   // names it. A file that took the name since open() is not replaced.
   std::string commit();
 
   // Ends a recording that failed part-way: what there is of it stays, but not
-  // in place of a whole file. Says where it is when that is not `path`.
+  // in place of a whole file. Says where it is when that is not `path`, or that
+  // it is gone from there.
   std::string keep();
 
   // Removes the file open() created, and nothing else.
