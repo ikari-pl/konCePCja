@@ -4773,15 +4773,47 @@ void dumpSnapshot() {
     LOG_ERROR("Could not write machine snapshot to " + path);
     set_osd_message("Snapshot save failed");
   } else {
-    set_osd_message("Snapshotted " + path.substr(path.find_last_of('/') + 1));
+    std::filesystem::path const saved(path);
+    std::string message = "Snapshotted " + saved.filename().string();
+    if (saved.parent_path() != std::filesystem::path(CPC.snap_path)) {
+      message += " in " + saved.parent_path().string();
+    }
+    set_osd_message(message);
     lastSavedSnapshot = path;
+    ipc_mru_stage(&t_CPC::mru_snaps, path);
   }
 }
 }  // namespace
 
 namespace {
+// The latest quick snapshot in the folder they go to; empty when there is
+// none. The names carry the time, so the last one is the newest.
+std::string newest_quick_snapshot() {
+  std::string newest;
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(
+           writable_dir_or(CPC.snap_path, koncpc_pref_dir), ec)) {
+    std::string const name = entry.path().filename().string();
+    if (name.rfind("snapshot_", 0) != 0 || entry.path().extension() != ".sna")
+      continue;
+    if (newest.empty() ||
+        name > std::filesystem::path(newest).filename().string()) {
+      newest = entry.path().string();
+    }
+  }
+  return newest;
+}
+
 void loadSnapshot() {
-  if (lastSavedSnapshot.empty()) return;
+  // Nothing saved in this session: the last one of an earlier session.
+  std::error_code ec;
+  if (!std::filesystem::exists(lastSavedSnapshot, ec)) {
+    lastSavedSnapshot = newest_quick_snapshot();
+  }
+  if (lastSavedSnapshot.empty()) {
+    set_osd_message("No quick snapshot to load yet");
+    return;
+  }
   LOG_INFO("Loading snapshot from " + lastSavedSnapshot);
   if (snapshot_load_alone(lastSavedSnapshot)) {
     LOG_ERROR("Could not load machine snapshot from " + lastSavedSnapshot);

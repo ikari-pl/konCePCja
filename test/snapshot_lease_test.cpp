@@ -14,6 +14,7 @@
 
 #include "emu_frame.h"
 #include "errors.h"
+#include "ipc_mru.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "session_recording.h"
@@ -42,6 +43,7 @@ class SnapshotLeaseTest : public testing::Test {
     std::filesystem::remove_all(dir_);
     std::filesystem::create_directories(dir_);
     saved_snap_path_ = CPC.snap_path;
+    saved_mru_ = CPC.mru_snaps;
     saved_slot_ = CPC.snapshot;
     CPC.snap_path = dir_.string();
     was_paused_ = CPC.paused;
@@ -51,6 +53,8 @@ class SnapshotLeaseTest : public testing::Test {
   }
   void TearDown() override {
     session_stop();
+    ipc_mru_apply_staged(false);  // what Quick Save put on the Recent list
+    CPC.mru_snaps = saved_mru_;
     CPC.snap_path = saved_snap_path_;
     CPC.snapshot = saved_slot_;
     if (was_paused_) cpc_pause();
@@ -74,6 +78,7 @@ class SnapshotLeaseTest : public testing::Test {
   TestBridgeRom rom_{{0xF3, 0x18, 0xFE}};  // DI : JR $
   std::filesystem::path dir_;
   std::string saved_snap_path_;
+  std::vector<std::string> saved_mru_;
   t_slot saved_slot_;
   bool was_paused_ = false;
 };
@@ -101,6 +106,24 @@ TEST_F(SnapshotLeaseTest, QuickSaveAndQuickLoadDoNotTouchARunningFrame) {
   koncpc_menu_action(KONCPC_LD_SNAP);
   EXPECT_EQ(0x11, probe());
   EXPECT_FALSE(CPC.paused);
+}
+
+// Quick Load with nothing saved in this session takes the newest quick
+// snapshot of an earlier one, and leaves other snapshots alone.
+TEST_F(SnapshotLeaseTest, QuickLoadFindsTheLastSnapshotOfAnEarlierSession) {
+  set_probe(0x11);
+  koncpc_menu_action(KONCPC_LD_SNAP);  // none there: nothing happens
+  EXPECT_EQ(0x11, probe());
+
+  set_probe(0x44);
+  EXPECT_EQ(0, snapshot_save_alone(path("snapshot_20200101_000000.sna")));
+  set_probe(0x55);
+  EXPECT_EQ(0, snapshot_save_alone(path("snapshot_20250101_000000.sna")));
+  set_probe(0x66);
+  EXPECT_EQ(0, snapshot_save_alone(path("zz-other.sna")));
+  set_probe(0x77);
+  koncpc_menu_action(KONCPC_LD_SNAP);
+  EXPECT_EQ(0x55, probe());
 }
 
 TEST_F(SnapshotLeaseTest, TheHelpersFailClosedAndPutTheRunStateBack) {
