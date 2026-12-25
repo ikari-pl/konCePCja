@@ -123,7 +123,7 @@ TEST(CrtcQuirks, R7WriteEqualToCurrentRowStartsVsyncImmediately) {
   make_crtc(rig);
   // Get well inside the frame, far from R7=30, VSYNC off.
   ASSERT_TRUE(run_until(rig, 20000, [](const CrtcRegs& r) {
-    return r.vcc == 5 && r.ra == 2 && !r.vsync;
+    return r.vcc == 5 && r.ra == 2 && r.hcc == 10 && !r.vsync;
   }));
   out_port(rig, 0xBC00, 7);
   out_port(rig, 0xBD00, 5);  // R7 = the row being displayed RIGHT NOW
