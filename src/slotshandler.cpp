@@ -198,6 +198,12 @@ void fillSlots(std::vector<std::string> slot_list, t_CPC& CPC) {
   }
 }
 
+bool slot_list_has_cartridge(const std::vector<std::string>& slot_list) {
+  t_CPC slots;
+  fillSlots(slot_list, slots);
+  return !slots.cartridge.file.empty();
+}
+
 void loadSlots() {
   memset(&driveA, 0, sizeof(t_drive));  // clear disk drive A data structure
   file_load(CPC.driveA);

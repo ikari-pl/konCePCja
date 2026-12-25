@@ -42,7 +42,8 @@ copy protection, raster tricks) behaves as it does on a real machine.
    menu. From a terminal, `koncepcja game.dsk` does the same.
 4. **Run it.** Type `cat` to list what is on the disc and `run"name` to start
    a program, exactly as on the real thing. Cartridges and snapshots start on
-   their own.
+   their own. A cartridge needs a 6128 Plus: named on the command line it
+   starts one for that run, otherwise pick the model in the Settings first.
 
 A few keys worth knowing:
 

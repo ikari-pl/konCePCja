@@ -64,7 +64,8 @@ images are supported.
 
 #idx("cartridge")Cartridge (`.cpr`, and PicoGX `.xpr` of up to 1.5 MB) images are a Plus-range feature. On a 6128+
 (#cfg-key[system.model] `= 3`), loading a cartridge boots the machine directly
-from it.
+from it. A cartridge named on the command line starts a 6128+ for that run,
+whatever model the configuration holds.
 
 == Snapshots
 
