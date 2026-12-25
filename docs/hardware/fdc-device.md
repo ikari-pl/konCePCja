@@ -490,8 +490,9 @@ own size code) is written in place. For any other one, and for a track the image
 does not have yet, the block is made as long as needed: the owner of the buffer
 lets it grow through `fdc_media_set_grow()`, and a standard image becomes an
 EXTENDED one, whose size table can say so. **Container constraint:** without
-that hook, above 0xFF00 bytes for the block, or on flux from cylinder 84 on (no
-flux file has more), the command ends with AT + ST1 NW and the image as it was.
+that hook, above 0xFF00 bytes for the block, on flux from cylinder 84 on (no
+flux file has more), or for a standard image whose tracks do not fit their
+blocks, the command ends with AT + ST1 NW and the image as it was.
 
 **Result phase.** Both writes and FORMAT report the usual 7 bytes; FORMAT's
 CHRN reflects the head position and the command's N (the golden master's

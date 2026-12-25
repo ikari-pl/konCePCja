@@ -773,6 +773,23 @@ struct media_wiring {
   bool track_dirty[kMaxTracks];
 };
 
+// Whether every track of a standard image lies inside its own block. The
+// machine can write into the Track-Info headers of an image whose blocks
+// overlap, so what parse_dsk() found there need not hold any more.
+bool blocks_hold_their_tracks(const fdc_media* m) {
+  const uint32_t blocks = uint32_t{m->image[0x30]} * m->sides;
+  const uint32_t block = block_size(m->image, 0);
+  for (uint32_t b = 0; b < blocks; ++b) {
+    const size_t at = 0x100 + (size_t{b} * block);
+    if (at + 0x100 > m->len) return false;
+    const uint8_t* th = m->image + at;
+    if (th[0x15] > kMaxSectors) return false;
+    const uint32_t used = 0x100 + (th[0x15] * (0x80u << (th[0x14] & 7)));
+    if (used > block || at + used > m->len) return false;
+  }
+  return true;
+}
+
 // Turn a standard image into an extended one, which can hold tracks of
 // different sizes. The blocks stay where they are.
 void make_extended(uint8_t* dsk) {
@@ -800,9 +817,11 @@ bool make_room(fdc_media* m, uint8_t t, uint32_t index, uint32_t need) {
   if (m->grow == nullptr || need > kMaxBlock) return false;
   if (m->backing == FDC_BACKING_FLUX && t >= kFluxCyls) return false;
   // To grow, a standard image becomes an extended one. That takes blocks of
-  // whole 256 bytes, and only tracks parse_dsk() has checked.
+  // whole 256 bytes that do not overlap, and only tracks parse_dsk() has
+  // checked.
   if (!is_extended(m->image) &&
-      ((block_size(m->image, 0) & 0xFF) != 0 || m->image[0x30] > m->tracks))
+      ((block_size(m->image, 0) & 0xFF) != 0 || m->image[0x30] > m->tracks ||
+       !blocks_hold_their_tracks(m)))
     return false;
   const size_t at = block_offset(m->image, index);
   const uint32_t old = block_size(m->image, index);

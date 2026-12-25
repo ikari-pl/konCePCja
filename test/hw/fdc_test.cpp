@@ -1232,6 +1232,36 @@ TEST(Fdc, FormatRefusesToGrowAnImageWithUncheckedTracks) {
   EXPECT_EQ(dsk.size(), before.size());
 }
 
+// Nor is one whose tracks lie over the next one's header, where the machine can
+// write any sector count.
+TEST(Fdc, FormatRefusesToGrowAnImageWithOverlappingTracks) {
+  std::vector<uint8_t> dsk(0x300, 0);
+  std::memcpy(dsk.data(), "MV - CPCEMU Disk-File\r\nDisk-Info\r\n", 34);
+  dsk[0x30] = 2;
+  dsk[0x31] = 1;
+  dsk[0x33] = 1;  // blocks of 0x100 bytes: a header and no data
+  for (const size_t base : {0x100, 0x200}) {
+    std::memcpy(&dsk[base], "Track-Info\r\n", 12);
+    dsk[base + 0x10] = static_cast<uint8_t>(base == 0x200);
+  }
+  dsk[0x115] = 1;  // track 0: one sector of 128 bytes, R = 1
+  dsk[0x11A] = 1;
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  fdc_media_set_grow(&rig.dev, 0, grow_vector, &dsk);
+  motor_on_ready(rig);
+  std::vector<uint8_t> header(dsk.begin() + 0x200, dsk.begin() + 0x280);
+  header[0x15] = 0xFF;
+  command(rig, {0x45, 0x00, 0, 0, 1, 0, 1, 0x2A, 0x80});
+  feed_bytes(rig, header);
+  read_result(rig, 7);
+  ASSERT_EQ(dsk[0x215], 0xFF);
+  const std::vector<uint8_t> before = dsk;
+  EXPECT_EQ(format_track(rig, 0, 2, 9, 0x77)[1], 0x02) << "Not Writable";
+  EXPECT_TRUE(dsk == before);
+}
+
 TEST(Fdc, InvalidCommandReturnsSt0_80) {
   FdcRig rig;
   make_fdc(rig);
