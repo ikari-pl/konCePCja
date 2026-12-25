@@ -3189,9 +3189,10 @@ TEST_F(IpcFlashingFrameTest, EveryCopyOfARunningMachineIsOneWholeFrame) {
   });
   std::vector<std::string> replies;
   for (int i = 0; i < 40; ++i) replies.push_back(send_command("hash frame"));
-  unsigned const turned = turns.load();
   stop.store(true);
   runner.join();
+  // Read after the join: a frame answers its copy before it counts as turned.
+  unsigned const turned = turns.load();
   ASSERT_GE(turned, 40u) << "the runner did not run beside the copies";
 
   std::set<std::string> seen;
@@ -3366,9 +3367,10 @@ TEST_F(IpcFlashingFrameTest, ScreenshotOfARunningMachineIsOneWholeFrame) {
     std::string const reply = send_command("screenshot " + png.string());
     shots.push_back(reply == "OK\n" ? frame_crc(screenshot_frame(png)) : reply);
   }
-  unsigned const turned = turns.load();
   stop.store(true);
   runner.join();
+  // Read after the join: a frame answers its copy before it counts as turned.
+  unsigned const turned = turns.load();
   ASSERT_GE(turned, 12u) << "the runner did not run beside the screenshots";
   // Which of the frames each one caught is up to timing: a steady two
   // frames per PNG catches the same one every time, so only wholeness is
