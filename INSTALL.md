@@ -125,6 +125,10 @@ To build a `.dmg` bundle:
 make ARCH=macos macos_bundle
 ```
 
+The image's designed window needs Python 3.11 or later as `python3`, and the
+first build downloads a small tool from PyPI. `KONCPC_DMG_PLAIN=1` in front of
+the command needs neither and leaves the background out.
+
 The build targets macOS 13 (Ventura) and later: the makefile exports
 `MACOSX_DEPLOYMENT_TARGET=13.0` (override it on the `make` line) and the
 bundle's `LSMinimumSystemVersion` is read back from the binary. Build SDL3

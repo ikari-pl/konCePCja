@@ -5,9 +5,9 @@
 #   make_dmg.sh <konCePCja.app> <out.dmg> [volume name]
 #
 # The layout is tools/dmg/settings.py. dmgbuild writes it without the Finder,
-# so this also runs where nobody is logged in. It comes from PyPI into
-# $KONCPC_DMG_VENV (default obj/dmg-venv), pinned by hash; only the first run
-# needs the network. KONCPC_DMG_PLAIN=1 leaves the design out and needs none.
+# so this also runs where nobody is logged in. It needs Python 3.11 or later
+# and comes from PyPI into obj/dmg-venv, pinned by hash; only the first run
+# needs the network. KONCPC_DMG_PLAIN=1 leaves the design out and needs neither.
 set -euo pipefail
 
 if [ $# -lt 2 ] || [ ! -d "$1/Contents" ]; then
@@ -19,10 +19,24 @@ dmg=$2
 volume=${3:-konCePCja}
 here=$(cd "$(dirname "$0")" && pwd)
 rm -f "$dmg"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# ditto (dmgbuild's too) reports success when it could not read a file, so
+# look at the app inside the image: its signature covers every file.
+intact() {
+  mkdir -p "$work/mount"
+  hdiutil attach -nobrowse -readonly -mountpoint "$work/mount" "$dmg" >/dev/null || return 1
+  local rc=0
+  codesign --verify --deep --strict "$work/mount/$(basename "$app")" || rc=1
+  hdiutil detach "$work/mount" >/dev/null ||
+    { sleep 2; hdiutil detach -force "$work/mount" >/dev/null; } || rc=1
+  return $rc
+}
 
 build() {
   if [ "${KONCPC_DMG_PLAIN:-0}" = 1 ]; then
-    hdiutil create -volname "$volume" -srcfolder "$stage" -ov -format UDZO "$dmg"
+    hdiutil create -volname "$volume" -srcfolder "$work/stage" -ov -format UDZO "$dmg"
   else
     "$venv/bin/python" -m dmgbuild -s "$here/dmg/settings.py" \
       -D app="$app" -D background="$here/dmg/background.png" "$volume" "$dmg"
@@ -30,14 +44,19 @@ build() {
 }
 
 if [ "${KONCPC_DMG_PLAIN:-0}" = 1 ]; then
-  stage=$(mktemp -d)
-  trap 'rm -rf "$stage"' EXIT
-  ditto "$app" "$stage/$(basename "$app")"
-  ln -s /Applications "$stage/Applications"
+  mkdir "$work/stage"
+  ditto "$app" "$work/stage/$(basename "$app")"
+  ln -s /Applications "$work/stage/Applications"
 else
-  venv=${KONCPC_DMG_VENV:-$here/../obj/dmg-venv}
+  venv=$here/../obj/dmg-venv
   want=$(cat "$here/dmg/requirements.txt")
-  if [ "$(cat "$venv/installed.txt" 2>/dev/null)" != "$want" ]; then
+  # The import fails when the Python the environment was made with is gone.
+  if [ "$(cat "$venv/installed.txt" 2>/dev/null)" != "$want" ] ||
+    ! "$venv/bin/python" -c 'import dmgbuild' 2>/dev/null; then
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
+      echo "!! the disk image's design needs Python 3.11 or later as python3; KONCPC_DMG_PLAIN=1 builds an image without it" >&2
+      exit 1
+    }
     rm -rf "$venv"
     python3 -m venv "$venv"
     "$venv/bin/python" -m pip install --quiet --disable-pip-version-check \
@@ -51,7 +70,7 @@ fi
 
 # hdiutil now and then fails with "Resource busy".
 for try in 1 2 3; do
-  if build; then
+  if build && intact; then
     echo "$dmg"
     exit 0
   fi
