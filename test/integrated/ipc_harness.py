@@ -4758,9 +4758,12 @@ def test_flux_disc_writes_survive_eject_and_exit():
                 # has no exit to save in.
                 emu.ipc.send_command('quit')
                 try:
-                    emu.process.wait(timeout=15)
+                    code = emu.process.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     print("FAIL: quit did not end the emulator")
+                    return False
+                if code != 0:
+                    print(f"FAIL: quit ended with exit code {code}")
                     return False
         if 'ONE.BIN' not in ls or 'TWO.BIN' not in ls:
             print(f"FAIL: the flux disc lost a file: {ls!r}")
