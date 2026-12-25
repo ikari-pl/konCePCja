@@ -44,6 +44,7 @@
 #include "koncepcja_ipc_server.h"
 #include "net_socket.h"
 #include "serial_interface.h"
+#include "session_recording.h"
 #include "silicon_disc.h"
 #include "stuck_z80_thread.h"
 #include "subcycle/machine.h"
@@ -1611,6 +1612,74 @@ TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
   std::filesystem::remove("test/.ipc_stuck_z80.dsk");
 }
 
+// A session starts from a snapshot of the machine, and the frame runner feeds
+// it after every frame: each of the three commands needs the machine held.
+TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
+  std::filesystem::path const dir =
+      std::filesystem::temp_directory_path() / "koncepcja-ipc-session";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  std::string const ksr = (dir / "run.ksr").string();
+  std::string const sna = ksr + ".sna";
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  ASSERT_EQ(SessionState::IDLE, g_session.state());
+  auto const refused_while_stuck = [](const std::string& cmd) {
+    SCOPED_TRACE(cmd);
+    StuckZ80Thread const stuck(50);
+    std::string const resp = send_command(cmd);
+    EXPECT_EQ(0u, resp.rfind("ERR 409 z80-not-idle", 0)) << resp;
+    EXPECT_FALSE(CPC.paused) << "the machine was left paused";
+  };
+  cpc_resume();
+
+  refused_while_stuck("session record " + ksr);
+  EXPECT_FALSE(std::filesystem::exists(sna)) << "saved beside a running frame";
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+
+  EXPECT_EQ("OK recording to " + ksr + "\n",
+            send_command("session record " + ksr));
+  EXPECT_TRUE(std::filesystem::exists(sna));
+  EXPECT_EQ("ERR 400 session-already-active\n",
+            send_command("session record " + ksr));
+  g_session.record_frame_sync();
+  refused_while_stuck("session stop");
+  EXPECT_EQ(SessionState::RECORDING, g_session.state());
+  EXPECT_EQ("OK stopped recording (frames=1 events=1)\n",
+            send_command("session stop"));
+  EXPECT_EQ("ERR 400 no-active-session\n", send_command("session stop"));
+
+  std::filesystem::remove(sna);
+  refused_while_stuck("session play " + ksr);
+  EXPECT_FALSE(std::filesystem::exists(sna)) << "the replay was started";
+  EXPECT_EQ(SessionState::IDLE, g_session.state());
+  EXPECT_EQ("OK playing from " + ksr + " frames=1\n",
+            send_command("session play " + ksr));
+  EXPECT_EQ("OK stopped playback\n", send_command("session stop"));
+
+  std::string const missing = (dir / "none" / "run.ksr").string();
+  EXPECT_EQ("ERR 500 snapshot-save-failed\n",
+            send_command("session record " + missing));
+  EXPECT_EQ("ERR 500 playback-start-failed\n",
+            send_command("session play " + missing));
+  EXPECT_FALSE(CPC.paused);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+// A staged RAM size waits for a rebuild; until then replies show the RAM the
+// machine has.
+TEST_F(IpcServerTest, AStagedRamSizeIsNotReportedAsTheMachines) {
+  unsigned int const saved_ram_size = CPC.ram_size;
+  size_t const saved_host_ram = g_host_ram_bytes.load();
+  g_host_ram_bytes.store(128 * size_t{1024});
+  EXPECT_EQ("OK (apply required)\n", send_command("config set ram_size 4160"));
+  std::string const resp = send_command("mem write 0x4000 00");
+  EXPECT_NE(std::string::npos, resp.find("/128K|")) << resp;
+  g_host_ram_bytes.store(saved_host_ram);
+  CPC.ram_size = saved_ram_size;
+}
+
 // The configuration keys that change the machine (the CRTC type, the Silicon
 // Disc's banking) take a pause lease too, and fail closed like the commands
 // above; the others touch no machine and are answered as before
@@ -1634,7 +1703,7 @@ TEST_F(IpcServerTest, ConfigSetOfAMachineKeyFailsClosedOnAStuckZ80Thread) {
   {
     cpc_resume();
     StuckZ80Thread const stuck(50);
-    EXPECT_EQ("OK (reset required)\n", send_command("config set m4board 0"));
+    EXPECT_EQ("OK (apply required)\n", send_command("config set m4board 0"));
   }
   CRTC.crtc_type = saved_crtc;
   g_silicon_disc.enabled = saved_sdisc;

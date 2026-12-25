@@ -219,7 +219,8 @@ std::string build_debug_context() {
       "SP=%04X|%s|mode=%u|rom:%s|ram:%u/%uK|env:%s|bp:%zu,wp:%zu,io:%zu",
       z80.PC.w.l, z80.SP.w.l, CPC.paused ? "paused" : "running",
       GateArray.scr_mode, rom_str.c_str(), GateArray.RAM_config & 7,
-      CPC.ram_size, env, bps.size(), wps.size(), ios.size());
+      static_cast<unsigned>(cpc_host_ram_bytes() / 1024), env, bps.size(),
+      wps.size(), ios.size());
 
   // Clamp to buffer size in case of truncation; n<0 would indicate encoding
   // error
@@ -1001,7 +1002,7 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
     }
     CPC.ram_size = static_cast<unsigned int>(sz);
     effect = IpcConfigEffect::Staged;
-    note = "reset required";
+    note = "apply required";
     return IpcConfigStatus::Ok;
   }
   if (key == "silicon_disc") {
@@ -1024,7 +1025,7 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
     }
     g_m4board.enabled = (v != 0);
     effect = IpcConfigEffect::Staged;
-    note = "reset required";
+    note = "apply required";
     return IpcConfigStatus::Ok;
   }
   if (key == "m4_sd_path") {
@@ -1893,7 +1894,7 @@ void init_command_registry() {
       "         scr_window/serial come from the captured intent. Runs on the\n"
       "         main thread; works in --headless too, where nothing saves\n"
       "         on its own. A staged `config set model` is NOT saved until\n"
-      "         `config apply`; ram_size/m4board (reset required) are.\n"
+      "         `config apply`; ram_size/m4board (apply required) are.\n"
       "         OK saved to <path> | ERR 404 no-config-file |\n"
       "         ERR 403 config-not-writable <path> |\n"
       "         ERR 500 config-save-failed <path> | ERR 504 |\n"
@@ -6846,49 +6847,44 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "record" && parts.size() >= 3) {
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
-        // Save a snapshot first, then start recording
-        std::string const snap_path = parts[2] + ".sna";
-        if (snapshot_save(snap_path) != 0)
-          return "ERR 500 snapshot-save-failed\n";
-        if (!g_session.start_recording(parts[2], snap_path))
-          return "ERR 500 record-start-failed\n";
-        return "OK recording to " + parts[2] + "\n";
+        // Saves a snapshot first, then starts recording
+        switch (session_start_recording(parts[2])) {
+          case SessionStart::Ok:
+            return "OK recording to " + parts[2] + "\n";
+          case SessionStart::NotIdle:
+            return err_with_context(409, "z80-not-idle");
+          case SessionStart::SnapshotFailed:
+            return "ERR 500 snapshot-save-failed\n";
+          case SessionStart::SessionFailed:
+            return "ERR 500 record-start-failed\n";
+        }
       }
       if (parts[1] == "play" && parts.size() >= 3) {
         if (g_session.state() != SessionState::IDLE)
           return "ERR 400 session-already-active\n";
-        std::string snap_path;
-        if (!g_session.start_playback(parts[2], snap_path))
-          return "ERR 500 playback-start-failed\n";
-        // Load the embedded snapshot to restore state
-        {
-          CpcPauseLease lease;
-          if (!lease.idle()) {
-            g_session.stop_playback();
-            return z80_not_idle(lease);
-          }
-          int const rc = snapshot_load(snap_path);
-          lease.restore_run_state();
-          if (rc != 0) {
-            g_session.stop_playback();
+        // Loads the embedded snapshot, then starts the replay
+        switch (session_start_playback(parts[2])) {
+          case SessionStart::Ok:
+            return "OK playing from " + parts[2] +
+                   " frames=" + std::to_string(g_session.total_frames()) + "\n";
+          case SessionStart::NotIdle:
+            return err_with_context(409, "z80-not-idle");
+          case SessionStart::SnapshotFailed:
             return "ERR 500 snapshot-load-failed\n";
-          }
+          case SessionStart::SessionFailed:
+            return "ERR 500 playback-start-failed\n";
         }
-        return "OK playing from " + parts[2] +
-               " frames=" + std::to_string(g_session.total_frames()) + "\n";
       }
       if (parts[1] == "stop") {
-        if (g_session.state() == SessionState::RECORDING) {
-          g_session.stop_recording();
+        SessionState const was = g_session.state();
+        if (was == SessionState::IDLE) return "ERR 400 no-active-session\n";
+        if (!session_stop()) return err_with_context(409, "z80-not-idle");
+        // Nothing counts any more, so these are the recording's totals.
+        if (was == SessionState::RECORDING)
           return "OK stopped recording (frames=" +
                  std::to_string(g_session.frame_count()) +
                  " events=" + std::to_string(g_session.event_count()) + ")\n";
-        }
-        if (g_session.state() == SessionState::PLAYING) {
-          g_session.stop_playback();
-          return "OK stopped playback\n";
-        }
-        return "ERR 400 no-active-session\n";
+        return "OK stopped playback\n";
       }
       if (parts[1] == "status") {
         const char* state_str = "idle";

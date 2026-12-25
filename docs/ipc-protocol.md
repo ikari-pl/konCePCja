@@ -76,7 +76,7 @@ Slice it out of the log between `--- # koncepcja` and `...`. Version 4 added `co
 
 Commands that change machine state — `reset`, `load` of a snapshot or a
 `.bin`, `snapshot save|load`, the `disk` family, `profile load`,
-`config apply`, `session play`, `step`, and the `rom` family
+`config apply`, `session record|play|stop`, `step`, and the `rom` family
 (`list`|`load`|`unload`|`info`, which read or change the live ROM table) —
 first pause the CPC and wait for
 the Z80 thread to leave the frame it is in. That wait is bounded (5 s; `step`
@@ -1046,11 +1046,11 @@ All three `kbd_layout` commands answer `ERR 503 not-ready` until the host
 keymap has been loaded — the IPC server comes up before the configuration
 is read, so a client connecting at launch may see it briefly.
 | `config set crtc_type <0-3>` | Set CRTC type (0=HD6845S, 1=UM6845R, 2=MC6845, 3=ASIC) |
-| `config set ram_size <kb>` | Stage the RAM size (`OK (reset required)`). The running machine keeps the RAM it was built with, through a plain `reset` too; `config apply` rebuilds it with the new size |
+| `config set ram_size <kb>` | Stage the RAM size (`OK (apply required)`). The running machine keeps the RAM it was built with, through a plain `reset` too; `config apply` rebuilds it with the new size |
 | `config get model` | `OK 0`-`3` — live CPC model (0=464, 1=664, 2=6128, 3=6128+). While a `config set model` is staged but not yet applied, appends ` pending=<n>` |
 | `config set model <0-3>` | Stage a model change. Returns `OK (apply required)` — it needs `config apply`, **not** plain `reset`: `reset` only resets the board and will NOT reload the model's ROMs or refit its devices |
 | `config apply` | Rebuild the machine with the staged settings. Runs on the main thread (the request is drained once per frame), so it is safe from any connection. `ERR 500 rebuild-failed code=<n>` if the rebuild fails, `ERR 504 rebuild-not-drained` if the main loop never claimed the request, `ERR 504 rebuild-still-running` if a claimed rebuild outlasted the wait; `ERR 409 not-from-event` as an `event` command |
-| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` ("reset required") and everything applied are. On macOS a config read from inside the app bundle (`Contents/Resources`) is saved to the profile path (`$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg`, or `~/.config/koncepcja/koncepcja.cfg`; the first save copies the bundle file there and creates the directories), and from then on `config get file` names that file. `OK saved to <path>` names the file written; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file it would write (or, for one that does not exist yet, its directory; for the profile path, the nearest directory that exists) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
+| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` (`OK (apply required)` too) and everything applied are. On macOS a config read from inside the app bundle (`Contents/Resources`) is saved to the profile path (`$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg`, or `~/.config/koncepcja/koncepcja.cfg`; the first save copies the bundle file there and creates the directories), and from then on `config get file` names that file. `OK saved to <path>` names the file written; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file it would write (or, for one that does not exist yet, its directory; for the profile path, the nearest directory that exists) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
 | `config set silicon_disc <0\|1>` | Enable/disable Silicon Disc |
 
 ## Status
@@ -1196,7 +1196,7 @@ Record and replay full emulator sessions (input events + state snapshots).
 |---------|-------------|
 | `session record <path>` | Start recording. Saves a snapshot alongside the recording. |
 | `session play <path>` | Start playback. Loads the embedded snapshot first. Returns `OK playing from <path> frames=N`. |
-| `session stop` | Stop recording or playback |
+| `session stop` | Stop recording or playback. A recording answers `OK stopped recording (frames=N events=N)` |
 | `session status` | `OK state=idle\|recording\|playing frames=N events=N path=...` |
 
 ```bash
