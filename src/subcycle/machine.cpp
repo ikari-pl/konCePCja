@@ -684,7 +684,7 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   bool tuple_changed = false;
   bool z80_async = false;   // an NMI/reset edge to latch
   bool busak_edge = false;  // AY-bus master handover
-  if (wk_z80_ran_ || wk_asic_on_ || wk_exp_ran_) {  // the MF2 drives /NMI
+  if (wk_z80_ran_ || wk_asic_on_) {
     const uint8_t flags = static_cast<uint8_t>(
         (cur.cpu.m1 ? 0x01 : 0) | (cur.cpu.mreq ? 0x02 : 0) |
         (cur.cpu.iorq ? 0x04 : 0) | (cur.cpu.rd ? 0x08 : 0) |
@@ -708,7 +708,7 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // the PSG consumes the ASIC's final command on the committed bus.
   const bool ay_dma = cur.ay_dma || cur.dma.ay_drive;
   bool ay_edge = false;
-  if (wk_ppi_ran_ || wk_psg_ran_ || wk_asic_on_ || wk_exp_ran_) {
+  if (wk_ppi_ran_ || wk_psg_ran_ || wk_asic_on_) {
     const uint16_t ay_in =
         static_cast<uint16_t>((cur.ay.bdir ? 0x1000 : 0) |
                               (cur.ay.bc1 ? 0x0100 : 0) | cur.ay.kbd_row);
@@ -753,11 +753,12 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // on a CPU line or keyboard row that moved, and drive /ROMDIS, /RAMDIS or
   // /NMI on every cycle they assert it; the memory answers to the first two on
   // every cycle too.
-  const bool exp_live =
-      wk_exp_on_ != 0 && (cur.cpu.romdis || cur.cpu.ramdis || cur.cpu.nmi);
-  bool w_exp =
-      wk_exp_on_ != 0 && (tuple_changed || z80_async || ay_edge || exp_live);
-  w_mem = w_mem || exp_live;
+  bool w_exp = false;
+  if (wk_exp_on_ != 0) {
+    const bool exp_live = cur.cpu.romdis || cur.cpu.ramdis || cur.cpu.nmi;
+    w_exp = tuple_changed || z80_async || ay_edge || exp_live;
+    w_mem = w_mem || exp_live;
+  }
   bool w_vid = kVid || wk_crtc_woke_;
   bool w_tape = wk_tape_live_ || motor_edge;
   // Also the cycle after: the latch takes one byte per access, so it has to see
@@ -798,7 +799,6 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   wk_psg_woke_ = psg_cause || forced;
   wk_ppi_ran_ = w_ppi;  // the compare gates key off the RUN (outputs may move)
   wk_psg_ran_ = w_psg;
-  wk_exp_ran_ = w_exp;
   wk_prt_ran_ = cur.cpu.iorq && cur.cpu.wr;
   wk_mem_woke_ = w_mem && cur.cpu.mreq && cur.cpu.wr;  // write-latch pipeline
   wk_tape_woke_ = w_tape;
@@ -834,7 +834,8 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // last commit is exact for the rest case too (if nobody drove last cycle,
   // cur.ay.da is already the resting 0xFF).
   if (!w_ppi) next.ay.da = cur.ay.da;
-  if (!w_exp) next.ay.row_ext = cur.ay.row_ext;  // the AMX mouse's row
+  if (wk_exp_on_ != 0 && !w_exp)
+    next.ay.row_ext = cur.ay.row_ext;  // the AMX mouse's row
   if (!w_tape) next.tape.rdata = cur.tape.rdata;
 
   // --- dispatch (build() order, same as tick_soldered) ---
@@ -910,7 +911,12 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   } else {
     wk_prt_skip_++;
   }
-  if (w_exp) tick_expansions(*in, next);
+  if (w_exp) {
+    tick_expansions(*in, next);
+    // They drive /NMI and the AMX mouse's row: look at both next cycle, which
+    // also keeps that cycle from being elided.
+    wk_z80_ran_ = wk_psg_ran_ = true;
+  }
   if (wk_asic_on_) adev_.tick(adev_.self, in, &next);
   // RS232 + HP7470 plotter — the bit-serial pair, ticked as ONE unit (they
   // cross-couple through serial.txd/rxd, so whenever one transmits it is
@@ -1064,8 +1070,6 @@ int Machine::run_wake_us(VideoRegs& vr, uint32_t target, bool& vsync_seen) {
    !wk_z80_ran_ && !wk_crtc_woke_ && !wk_ppi_woke_ && !wk_psg_woke_ &&        \
    !wk_ppi_ran_ && !wk_psg_ran_ && !wk_mem_woke_ && !wk_tape_woke_ &&         \
    wk_fdc_quiet_ && wk_serial_quiet_ && !wk_serial_io_prev_ && !vsync_seen && \
-   (wk_exp_on_ == 0 || (!cur->cpu.romdis && !cur->cpu.ramdis &&               \
-                        !cur->cpu.nmi && cur->ay.row_ext == wk_row_ext_)) &&  \
    !cur->vid.vsync)
 #define KONCPC_ELIDE_PAIR(NEXTP)                                               \
   /* The GA's pure clock fields for the commit the next slot reads — the ONE \
@@ -1320,7 +1324,7 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
     fs_advance_chars(j + 2);
     ga_fast_io_write(&gdev_, port, val);
   }
-  if ((port & 0x0480) == 0) {  // FDC select (A10 = 0, A7 = 0)
+  if ((port & 0x0480) == 0) {     // FDC select (A10 = 0, A7 = 0)
     fs_fdc_to((4 * rel_t1) + 1);  // the master after the one that runs T1
     Bus in = bus_resting();
     in.cpu.addr = port;
@@ -1607,8 +1611,8 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   }
   fs_lpen_pending_ =
       false;  // no deferred latch carries into this frame's batch
-  fs_irq_cache_ = fs_irq() ? 1 : 0;      // the boundary-0 poll (zero chars)
-  fs_irq_tmax_ = 0;  // first real boundary computes a horizon
+  fs_irq_cache_ = fs_irq() ? 1 : 0;  // the boundary-0 poll (zero chars)
+  fs_irq_tmax_ = 0;                  // first real boundary computes a horizon
   const Z80BatchIO bio{this,
                        &Machine::fsb_mem_read,
                        &Machine::fsb_mem_write,

@@ -656,7 +656,6 @@ class Machine {
   static constexpr uint8_t kExpSmartwatch = 0x08;
   static constexpr uint8_t kExpSymbiface = 0x10;
   uint8_t wk_exp_on_ = 0;      // the plugged ones, as of recompose_active()
-  bool wk_exp_ran_ = false;    // they ran last cycle (/NMI, row_ext may move)
   uint8_t wk_row_ext_ = 0xFF;  // last committed ay.row_ext
   uint8_t exp_bit(const void* self) const;
   void tick_expansions(const Bus& in, Bus& out);
@@ -696,7 +695,7 @@ class Machine {
   uint64_t fs_t0_ = 0;       // z80 tstates at entry (≡ 0 mod 4 on the grid)
   uint64_t fs_chars_ = 0;    // eager CRTC+GA position (µs since entry)
   uint64_t fs_char_limit_ = 0;  // the batch stops here if no VSYNC cut it
-  uint64_t fs_cells_ = 0;    // lazy renderer position
+  uint64_t fs_cells_ = 0;       // lazy renderer position
   // Audio rides two counters with the ACCUMULATE trailing the STEP by up to
   // one: chan_level changes only at sound steps, so unit k's accumulate is
   // valid anywhere between step k and step k+1 — deferring it until just
