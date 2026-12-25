@@ -51,7 +51,7 @@ A few keys worth knowing:
 | F1 | Menu (pauses the CPC) |
 | F2 | Fullscreen |
 | F3 | Screenshot |
-| F5 | Reset the CPC |
+| F5 | Reset the CPC (run / pause while a DevTools window has the keyboard) |
 | F9 | Speed limiter on/off (off = as fast as your computer allows) |
 | F12 | DevTools: the debugger |
 | Cmd+K / Ctrl+K | Command palette: type the name of anything to find it |

@@ -110,6 +110,29 @@ bool ImGuiUiHost::any_keyboard_ui_active() const {
   return imgui_any_keyboard_ui_active();
 }
 
+bool ImGuiUiHost::debugger_takes_key(const SDL_Event& ev) const {
+  if (ev.type != SDL_EVENT_KEY_DOWN || !ImGui::GetCurrentContext()) {
+    return false;
+  }
+  int f_key = 0;
+  switch (ev.key.key) {
+    case SDLK_F5:
+      f_key = 5;
+      break;
+    case SDLK_F7:
+      f_key = 7;
+      break;
+    case SDLK_F11:
+      f_key = 11;
+      break;
+    default:
+      return false;
+  }
+  return imgui_debugger_takes_key(
+      f_key, (ev.key.mod & SDL_KMOD_SHIFT) != 0,
+      (ev.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0);
+}
+
 void ImGuiUiHost::toast(UiToastLevel level, const std::string& message) {
   const char* tag = "info";
   switch (level) {

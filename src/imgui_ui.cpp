@@ -436,6 +436,33 @@ void process_pending_dialog() {
 }
 }  // namespace
 
+namespace {
+// Reset, asking first when it would lose unsaved disk edits.
+void reset_from_ui() {
+  if (driveAltered()) {
+    imgui_request_reset_confirmation();
+  } else {
+    koncpc_menu_action(KONCPC_RESET);
+  }
+}
+}  // namespace
+
+void imgui_register_action_commands(CommandPalette& palette) {
+  for (const auto& ma : koncpc_menu_actions()) {
+    KONCPC_KEYS const action = ma.action;
+    if (ma.title[0] == '\0' || koncpc_action_is_scripting_only(action))
+      continue;
+    palette.register_command(ma.title, "", koncpc_action_shortcut(action),
+                             [action]() {
+                               if (action == KONCPC_RESET) {
+                                 reset_from_ui();
+                               } else {
+                                 koncpc_menu_action(action);
+                               }
+                             });
+  }
+}
+
 // ─────────────────────────────────────────────────
 // Theme setup
 // ─────────────────────────────────────────────────
@@ -542,18 +569,7 @@ void imgui_init_ui() {
 
   // Register command palette entries from menu actions
   g_command_palette.clear_commands();
-  for (const auto& ma : koncpc_menu_actions()) {
-    if (ma.title[0] == '\0') continue;  // skip empty entries
-    std::string const title = ma.title;
-    KONCPC_KEYS const action_key = ma.action;
-    std::string const shortcut = koncpc_action_shortcut(action_key);
-    g_command_palette.register_command(title, "", shortcut, [action_key]() {
-      applyKeypress(static_cast<CPCScancode>(action_key), keyboard_matrix,
-                    true);
-      applyKeypress(static_cast<CPCScancode>(action_key), keyboard_matrix,
-                    false);
-    });
-  }
+  imgui_register_action_commands(g_command_palette);
   // Extra commands
   g_command_palette.register_command("Pause / Resume", "Toggle emulation pause",
                                      "Pause", []() { dbg_run_pause_toggle(); });
@@ -627,6 +643,11 @@ void imgui_init_ui() {
 // Main dispatcher
 // ─────────────────────────────────────────────────
 
+namespace {
+// The DevTools toolbar was the focused window when last drawn.
+bool s_devtools_bar_focused = false;
+}  // namespace
+
 // The windows of the local machine, in the order they are drawn.
 namespace {
 void imgui_render_local_windows() {
@@ -646,6 +667,7 @@ void imgui_render_local_windows() {
                              // closing window can release held matrix bits
   // Phase 2 debug windows (extracted to DevToolsUI)
   g_devtools_ui.render();
+  imgui_debugger_shortcuts();
   g_command_palette.render();
 }
 }  // namespace
@@ -672,6 +694,7 @@ void imgui_render_ui() {
     }
   }
 
+  s_devtools_bar_focused = false;  // set again when the toolbar is drawn
   process_pending_dialog();
   // Dockspace host must be rendered before other windows so they can dock into
   // it
@@ -694,6 +717,7 @@ void imgui_render_ui() {
     koncpc_connect_debug_frame();
     if (imgui_state.show_devtools) imgui_render_devtools();
     g_devtools_ui.render();
+    imgui_debugger_shortcuts();
     render_connect_overlay();
   } else {
     imgui_render_local_windows();
@@ -1005,6 +1029,64 @@ bool imgui_any_keyboard_ui_active() {
   // the CPC must remain interactive while the debugger is observing.
   // Specific text fields in devtools set WantTextInput when focused.
   return false;
+}
+
+// ─────────────────────────────────────────────────
+// Debugger keys (F5 / F7 / Shift+F7 / Shift+F11)
+// ─────────────────────────────────────────────────
+
+namespace {
+bool debugger_has_keyboard() {
+  return !ImGui::GetIO().WantTextInput &&
+         (s_devtools_bar_focused || g_devtools_ui.has_keyboard_focus());
+}
+}  // namespace
+
+bool imgui_debugger_takes_key(int f_key, bool shift, bool other_modifier) {
+  return debugger_key_for(f_key, shift, other_modifier) != DebuggerKey::None &&
+         debugger_has_keyboard();
+}
+
+void imgui_debugger_shortcuts() {
+  if (!debugger_has_keyboard()) return;
+  ImGuiIO const& io = ImGui::GetIO();
+  DebuggerKey key = DebuggerKey::None;
+  for (int const f : {5, 7, 11}) {
+    if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(ImGuiKey_F1 + f - 1),
+                            false)) {
+      key = debugger_key_for(f, io.KeyShift,
+                             io.KeyCtrl || io.KeyAlt || io.KeySuper);
+    }
+  }
+  if (key == DebuggerKey::None) return;
+
+  dbg::IDebugTarget& target = g_devtools_ui.debug_target();
+  const char* refused = nullptr;
+  // Another client controls the remote core.
+  if (!target.can_control(refused)) return;
+  // The machine is paused for most of a step walk, but its worker is driving
+  // it: only Pause is allowed until the walk ends, as on the buttons.
+  bool const can_step = target.stopped() && !target.step_running();
+  if (!can_step) {
+    if (key == DebuggerKey::RunPause) target.pause();
+    return;
+  }
+  switch (key) {
+    case DebuggerKey::RunPause:
+      target.run();
+      break;
+    case DebuggerKey::StepIn:
+      target.step_in();
+      break;
+    case DebuggerKey::StepOver:
+      target.step_over();
+      break;
+    case DebuggerKey::StepOut:
+      target.step_out();
+      break;
+    case DebuggerKey::None:
+      break;
+  }
 }
 
 // ─────────────────────────────────────────────────
@@ -1641,13 +1723,7 @@ void imgui_render_menubar() {
                           pinned ? " (pinned by env)" : "");
       ImGui::EndMenu();
     }
-    if (RenderMenuItem(KONCPC_RESET, true, /*defer=*/true)) {
-      if (driveAltered()) {
-        imgui_state.confirm_reset = true;
-      } else {
-        koncpc_menu_action(KONCPC_RESET);
-      }
-    }
+    if (RenderMenuItem(KONCPC_RESET, true, /*defer=*/true)) reset_from_ui();
     ImGui::EndMenu();
   }
 
@@ -5310,6 +5386,8 @@ void imgui_render_devtools() {
       ImGuiWindowFlags_NoNav | ImGuiWindowFlags_AlwaysAutoResize;
 
   if (ImGui::Begin("##devtools_bar", nullptr, flags)) {
+    s_devtools_bar_focused =
+        ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
     // ── Window dropdown buttons ──
     if (ImGui::Button("CPU")) ImGui::OpenPopup("##dt_cpu");
     if (ImGui::BeginPopup("##dt_cpu")) {
@@ -5445,35 +5523,6 @@ void imgui_render_devtools() {
       ImGui::SetTooltip("%s", control ? ctl.run_pause_tooltip : refused);
     }
     if (!control) ImGui::EndDisabled();
-
-    // Keyboard shortcuts for the debugger inner loop.  Active only when an
-    // ImGui (DevTools) window holds keyboard focus and no text field is being
-    // edited; the emulator skips these keys then (any_keyboard_ui_active), so
-    // there is no conflict with the F-key emulator commands (beads-fa5).
-    {
-      ImGuiIO const& io = ImGui::GetIO();
-      if (io.WantCaptureKeyboard && !io.WantTextInput) {
-        // `&& !step_out_running`: the toolbar buttons are wrapped in
-        // BeginDisabled(!was_paused || step_out_running), but the shortcuts
-        // used to check only was_paused -- and the machine IS paused for most
-        // of a walk, so Shift+F7 / F7 drove the Z80 from the render thread
-        // while the worker was driving it too.
-        if (!control) {
-          // Another client controls the remote core.
-        } else if (was_paused && !step_out_running) {
-          if (ImGui::IsKeyChordPressed(ImGuiMod_Shift | ImGuiKey_F7))
-            target.step_over();
-          else if (ImGui::IsKeyChordPressed(ImGuiMod_Shift | ImGuiKey_F11))
-            target.step_out();
-          else if (ImGui::IsKeyPressed(ImGuiKey_F7, false))
-            target.step_in();
-          else if (ImGui::IsKeyPressed(ImGuiKey_F5, false))
-            target.run();
-        } else if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
-          target.pause();
-        }
-      }
-    }
 
     // ── Per-window render timing ──
     {

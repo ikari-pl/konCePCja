@@ -28,6 +28,7 @@
 #include "gfx_finder.h"
 #include "hw_views.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_ui.h"
 #include "imgui_ui_testable.h"
 #include "koncepcja.h"
@@ -365,12 +366,20 @@ void DevToolsUI::render() {
 
   static_assert(kDevToolsWindowCount == NUM_WINDOWS, "one timing per window");
   const Slot* const slot = slots();
+  ImGuiContext const& g = *ImGui::GetCurrentContext();
+  int const first_begun = g.WindowsActiveCount;
   for (int i = 0; i < kDevToolsWindowCount; ++i) {
     drawn_[i] =
         this->*slot[i].shown && (all || kDevToolsWindows[i].on_the_wire);
     time_window(i, kDevToolsWindows[i].timing_name, drawn_[i],
                 [&] { (this->*slot[i].render)(); });
   }
+
+  // Every window begun by the loop is one of ours, children and popups too.
+  ImGuiWindow const* const focused = g.NavWindow;
+  has_keyboard_focus_ = focused != nullptr &&
+                        focused->LastFrameActive == g.FrameCount &&
+                        focused->BeginOrderWithinContext >= first_begun;
 
   // Per-window reset latches are cleared inside apply_default_window_layout()
   // as each window lays out, so no global clear is needed here — closed
@@ -1512,7 +1521,10 @@ void DevToolsUI::render_memory_hex() {
               bool start_edit = false;
               if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
                 start_edit = true;
-              if (is_selected) {
+              // The selection outlives the focus: a digit typed into another
+              // field, or into the CPC, is not for this byte.
+              if (is_selected && ImGui::IsWindowFocused() &&
+                  !ImGui::GetIO().WantTextInput) {
                 // Any hex digit typed while selected → start editing
                 for (ImGuiKey k = ImGuiKey_0; k <= ImGuiKey_9;
                      k = static_cast<ImGuiKey>(k + 1)) {

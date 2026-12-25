@@ -18,6 +18,7 @@
 // So these tests install real RAM, populate the debugger's tables, and only
 // then render.
 
+#include <SDL3/SDL_events.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -38,6 +39,8 @@
 #include "hw/probe.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "imgui_ui.h"
+#include "imgui_ui_host.h"
 #include "koncepcja.h"
 #include "slotshandler.h"
 #include "subcycle/machine.h"
@@ -977,6 +980,189 @@ TEST_F(DevToolsRenderTest, MemoryHexEditWaitsForAnotherHolder) {
   EXPECT_TRUE(before == other.seen())
       << "the edit was written while another holder had the machine alone";
   EXPECT_FALSE(before == memory_image()) << "the edit was never written";
+}
+
+namespace {
+// The Memory Hex child window the bytes are drawn in, or null.
+ImGuiWindow* memhex_view() {
+  ImGuiWindow const* const hex = ImGui::FindWindowByName("Memory Hex");
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+    if (hex != nullptr && w->ParentWindow == hex &&
+        (w->Flags & ImGuiWindowFlags_ChildWindow)) {
+      return w;
+    }
+  }
+  return nullptr;
+}
+
+void click_at(HeadlessImGui& gui, const std::function<void()>& render,
+              ImVec2 at) {
+  ImGuiIO& io = ImGui::GetIO();
+  io.AddMousePosEvent(at.x, at.y);
+  gui.settled_frames(render, 2);
+  io.AddMouseButtonEvent(0, true);
+  gui.frame(render);
+  io.AddMouseButtonEvent(0, false);
+  gui.settled_frames(render, 30);  // past the double-click time
+}
+
+void type_keys(HeadlessImGui& gui, const std::function<void()>& render,
+               const std::string& text) {
+  ImGuiIO& io = ImGui::GetIO();
+  for (char const c : text) {
+    auto const key = static_cast<ImGuiKey>(ImGuiKey_A + (c - 'a'));
+    io.AddKeyEvent(key, true);
+    io.AddInputCharacter(static_cast<unsigned>(c));
+    gui.settled_frames(render, 2);
+    io.AddKeyEvent(key, false);
+    gui.settled_frames(render, 2);
+  }
+}
+}  // namespace
+
+// A selected byte used to take the first hex digit typed anywhere, and the
+// keyboard with it.
+TEST_F(DevToolsRenderTest, SelectedByteLeavesDigitsTypedElsewhereAlone) {
+  membank_read[0] = membank_write[0];  // no ROM overlay: row 0 is editable
+  dt_.toggle_window("memory_hex");
+  char other[16] = "";
+  ImVec2 other_at;
+  auto const render = [&] {
+    dt_.render();
+    ImGui::SetNextWindowPos(ImVec2(1200, 800));
+    ImGui::Begin("Other");
+    ImGui::InputText("##other", other, sizeof(other));
+    other_at = ImGui::GetItemRectMin();
+    other_at.x += 5;
+    other_at.y += 5;
+    ImGui::End();
+  };
+  gui_.settled_frames(render);
+  ImGuiWindow const* const view = memhex_view();
+  ASSERT_NE(nullptr, view);
+  ImVec2 const byte_at(
+      view->DC.CursorStartPos.x + ImGui::CalcTextSize("0000: 0").x,
+      view->DC.CursorStartPos.y + (ImGui::GetTextLineHeight() / 2));
+
+  // Selected and focused: a digit opens the editor (the click hit a byte).
+  click_at(gui_, render, byte_at);
+  type_keys(gui_, render, "b");
+  ASSERT_TRUE(ImGui::GetIO().WantTextInput) << "the click selected no byte";
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+  gui_.frame(render);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+  gui_.settled_frames(render);
+
+  click_at(gui_, render, byte_at);
+  click_at(gui_, render, other_at);
+  type_keys(gui_, render, "bed");
+  EXPECT_STREQ("bed", other);
+
+  // No window focused, as when the user types into the CPC.
+  ImGui::SetWindowFocus(nullptr);
+  gui_.settled_frames(render);
+  type_keys(gui_, render, "bed");
+  EXPECT_FALSE(ImGui::GetIO().WantTextInput)
+      << "the byte editor took the keyboard";
+}
+
+// -----------------------------------------------
+// The debugger keys against the emulator's (F5 is also Reset)
+// -----------------------------------------------
+
+namespace {
+SDL_Event key_down(SDL_Keycode key, SDL_Keymod mod = SDL_KMOD_NONE) {
+  SDL_Event ev{};
+  ev.type = SDL_EVENT_KEY_DOWN;
+  ev.key.key = key;
+  ev.key.mod = mod;
+  return ev;
+}
+
+// The application's DevTools, with only Registers open, beside one window
+// that is not DevTools'.
+class DebuggerKeys : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    bool* const shown = g_devtools_ui.window_ptr("registers");
+    saved_shown_ = *shown;
+    *shown = true;
+    frames(3);
+  }
+  void TearDown() override {
+    *g_devtools_ui.window_ptr("registers") = saved_shown_;
+    frames(1);
+  }
+  void frames(int n) {
+    gui_.settled_frames(
+        [this] {
+          g_devtools_ui.render();
+          imgui_debugger_shortcuts();
+          ImGui::Begin("Not DevTools");
+          ImGui::InputText("##text", text_, sizeof(text_));
+          ImGui::End();
+        },
+        n);
+  }
+  void focus(const char* window) {
+    ImGui::SetWindowFocus(window);
+    frames(2);
+  }
+  void press(ImGuiKey key) {
+    ImGui::GetIO().AddKeyEvent(key, true);
+    frames(1);
+    ImGui::GetIO().AddKeyEvent(key, false);
+    frames(1);
+  }
+
+  TestRam ram_;
+  HeadlessImGui gui_;
+  ImGuiUiHost host_;
+  char text_[8] = "";
+  bool saved_shown_ = false;
+};
+}  // namespace
+
+TEST_F(DebuggerKeys, AreKeptFromTheEmulatorWhileDevToolsHasTheKeyboard) {
+  focus("Registers");
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F5)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F7)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F7, SDL_KMOD_LSHIFT)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F11, SDL_KMOD_RSHIFT)));
+  // Caps Lock is a modifier to SDL, not to the user.
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_F5, SDL_KMOD_CAPS)));
+
+  // Everything else still reaches the emulator, F11 (Paste) included.
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F11)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5, SDL_KMOD_LSHIFT)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5, SDL_KMOD_LCTRL)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F12)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_A)));
+  SDL_Event up = key_down(SDLK_F5);
+  up.type = SDL_EVENT_KEY_UP;
+  EXPECT_FALSE(host_.debugger_takes_key(up));
+}
+
+TEST_F(DebuggerKeys, StayTheEmulatorsWhenDevToolsIsOnlyOpen) {
+  PausedFlag const running(false);
+  focus("Not DevTools");
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5)));
+  press(ImGuiKey_F5);
+  EXPECT_FALSE(cpc_announced_stopped());
+
+  ImGui::SetWindowFocus(nullptr);
+  frames(2);
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_F5)));
+}
+
+TEST_F(DebuggerKeys, F5PausesAndRunsTheMachine) {
+  PausedFlag const running(false);
+  focus("Registers");
+  press(ImGuiKey_F5);
+  EXPECT_TRUE(cpc_announced_stopped());
+  press(ImGuiKey_F5);
+  EXPECT_FALSE(cpc_announced_stopped());
 }
 
 TEST_F(DevToolsRenderTest, GraphicsFinderPaintWaitsForAnotherHolder) {
