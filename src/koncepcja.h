@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <mutex>
 #ifdef _MSC_VER
 #include "compat/msvc_compat.h"
@@ -1230,6 +1231,23 @@ std::string koncpc_pref_dir();
 // occupied the slot. Returns 0 on success, an ERR_* code on a bad image; a
 // missing file or a non-CPC ROM clears the slot and still returns 0.
 int load_expansion_rom_slot(int slot, const std::string& rom_file);
+
+// Its two halves, for a caller that reports what went wrong itself (IPC `rom
+// load`). read_expansion_rom() gives a 16K image, zero-filled past the end of
+// a shorter file and without its AMSDOS header, or null and why.
+// fit_expansion_rom() puts such an image into `slot` in place of what was
+// there; the machine must not be running.
+enum class RomImageError : std::uint8_t {
+  None,
+  Missing,
+  TooShort,  // under 128 bytes, after the AMSDOS header if there is one
+  TooBig,    // more than 16K
+  NotARom,
+  ReadError,
+};
+std::unique_ptr<byte[]> read_expansion_rom(const std::string& path,
+                                           RomImageError& why);
+void fit_expansion_rom(int slot, std::unique_ptr<byte[]> image);
 
 // Fill CPC from the config file. Expansion-device settings land in
 // CPC.devices only; apply_device_config() makes them live.

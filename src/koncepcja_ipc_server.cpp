@@ -2064,7 +2064,7 @@ void init_command_registry() {
                    "rom info <slot>",
                    "Manage expansion ROMs",
                    "Lists currently mapped ROMs or loads a new ROM image into "
-                   "a specific slot (0-255).");
+                   "a specific slot (0-31). A ROM is up to 16K.");
 
   register_command(
       "asm", "TOOLS",
@@ -6699,77 +6699,30 @@ std::string handle_command(const std::string& line) {
             (path.size() < 2 || path[1] != ':')) {
           path = CPC.rom_path + "/" + path;
         }
-        // Validate file exists and is a valid ROM
-        FILE* f = fopen(path.c_str(), "rb");
-        if (!f) return "ERR 404 file-not-found\n";
-        byte header[128];
-        if (fread(header, 128, 1, f) != 1) {
-          fclose(f);
-          return "ERR 400 file-too-small\n";
+        // Read outside the lease, by the reader the boot path uses.
+        RomImageError why = RomImageError::None;
+        auto image = read_expansion_rom(path, why);
+        switch (why) {
+          case RomImageError::None:
+            break;
+          case RomImageError::Missing:
+            return "ERR 404 file-not-found\n";
+          case RomImageError::TooShort:
+            return "ERR 400 file-too-small\n";
+          case RomImageError::TooBig:
+            return "ERR 400 rom-too-big (max 16K)\n";
+          case RomImageError::NotARom:
+            return "ERR 400 not-a-valid-rom\n";
+          case RomImageError::ReadError:
+            return "ERR 400 rom-read-error\n";
         }
-        // Check for AMSDOS header and skip if present
-        word checksum = 0;
-        for (int n = 0; n < 0x43; n++) checksum += header[n];
-        bool const has_amsdos =
-            (checksum == ((header[0x43] << 8) + header[0x44]));
-        if (has_amsdos) {
-          if (fread(header, 128, 1, f) != 1) {
-            fclose(f);
-            return "ERR 400 file-too-small-after-header\n";
-          }
-        }
-        // Validate ROM type byte (0=foreground, 1=background, 2=extension) or
-        // Graduate 'G'
-        bool const valid_rom = !(header[0] & 0xfc);
-        bool const graduate_rom = (header[0] == 0x47);
-        if (!valid_rom && !graduate_rom) {
-          fclose(f);
-          return "ERR 400 not-a-valid-rom\n";
-        }
-        // Allocate and load
-        byte* rom_data = new byte[16384];
-        memcpy(rom_data, header, 128);
-        size_t const remaining = 16384 - 128;
-        if (fread(rom_data + 128, remaining, 1, f) != 1) {
-          fclose(f);
-          delete[] rom_data;
-          return "ERR 400 rom-read-error\n";
-        }
-        fclose(f);
         // Mutate the live ROM table under a pause lease: a concurrent machine
         // rebuild (release_previous_machine) frees memmap_ROM, and a double
-        // free here is the same crash class as beads-nzhe. File I/O stayed
-        // outside the lease.
+        // free here is the same crash class as beads-nzhe.
         CpcPauseLease lease;
-        if (!lease.idle()) {
-          delete[] rom_data;
-          return z80_not_idle(lease);
-        }
-        // If the currently selected upper ROM is this slot, repoint the bank
-        // at the NEW image BEFORE releasing the old one: lock-free mem readers
-        // must never see membank_read[3] dangling (beads-nzhe review r3).
-        bool const was_active_upper =
-            GateArray.upper_ROM == static_cast<unsigned char>(slot) &&
-            !(GateArray.ROM_config & 0x08);
-        if (was_active_upper) {
-          pbExpansionROM = rom_data;
-          memory_set_read_bank(3, pbExpansionROM);
-        }
-        // The board reads the NEW image before the old one is released
-        // (attach-new-then-release-old), and the old image goes to the
-        // deferred-free graveyard, not straight to delete[]: a reader that
-        // loaded the old pointer keeps valid memory until the next build
-        // (beads-nzhe review r4).
-        subcycle_bridge_attach_rom_slot(slot, rom_data);  // fit it in the CPC
-        // Every slot holds a heap image of its own (system ROMs live in pbROM,
-        // never here), so the old one is always ours to release.
-        cpc_defer_free(memmap_ROM[slot]);
-        memmap_ROM[slot] = rom_data;
+        if (!lease.idle()) return z80_not_idle(lease);
+        fit_expansion_rom(slot, std::move(image));
         CPC.rom_file[slot] = path;
-        if (GateArray.upper_ROM == static_cast<unsigned char>(slot) &&
-            (GateArray.ROM_config & 0x08)) {
-          pbExpansionROM = memmap_ROM[slot];
-        }
         lease.restore_run_state();
         return "OK\n";
       }
