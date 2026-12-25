@@ -185,8 +185,8 @@ int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out);
 int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
                         int phase);
 /* Nonzero when the register page would claim &4000-&7FFF accesses right now
- * (plugged, unlocked, paged in) — the cheap pre-test the Fast tier's write
- * filter uses before deciding whether a write needs render catch-up. */
+ * (plugged and paged in, locked or not) — the cheap pre-test the Fast tier's
+ * write filter uses before deciding whether a write needs render catch-up. */
 int asic_page_armed(const Device* dev);
 /* HSYNC begins on frame scanline `line`: fires the programmable raster
  * interrupt when that is its line, as asic_irq does per cycle. */

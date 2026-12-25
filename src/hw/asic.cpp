@@ -692,7 +692,7 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
     const bool ink = in->cpu.iorq && in->cpu.wr && !in->cpu.m1 &&
                      (in->cpu.addr & 0xC000) == 0x4000 &&
                      (in->cpu.data >> 6) == 1;
-    const bool pal = in->cpu.mreq && in->cpu.wr && !a->locked && a->page_on &&
+    const bool pal = in->cpu.mreq && in->cpu.wr && a->page_on &&
                      in->cpu.addr >= 0x6400 && in->cpu.addr < 0x6440;
     const bool w = ink || pal;
     if (w && !a->pal_wr_prev) a->pal_phase = in->clk.phase & 15;
@@ -720,11 +720,12 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   // CPU (it never takes the CPU's bus).
   dma_service(a, in, out);
 
-  // The register page is invisible unless it is both unlocked AND paged in by
-  // RMR2 (page_on). Either condition off → RAM/low-ROM shows through at &4000.
-  if (a->locked || !a->page_on) return;
+  // The register page is visible while RMR2 has it paged in (page_on). The lock
+  // only guards RMR2: a page left in when the ASIC is locked again stays
+  // visible, and cannot be paged out until the next unlock (Arnold V spec).
+  if (!a->page_on) return;
 
-  // The register page overlays RAM at &4000-&7FFF while unlocked: reads answer
+  // The register page overlays RAM at &4000-&7FFF: reads answer
   // from page[] under /RAMDIS; writes land in the ASIC (and the memory Device's
   // one-tick latch vetoes the internal RAM write, memory-device.md §4b).
   const bool in_page = in->cpu.addr >= 0x4000 && in->cpu.addr < 0x8000;
@@ -1141,7 +1142,7 @@ void asic_fast_io_write(const Device* dev, uint16_t port, uint8_t val,
 
 int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
-  if (!a->plugged || a->locked || !a->page_on) return 0;
+  if (!a->plugged || !a->page_on) return 0;
   if (addr < 0x4000 || addr >= 0x8000) return 0;
   *out = page_read(a, addr);
   return 1;
@@ -1154,7 +1155,7 @@ int asic_dma_enable_write(const Device* dev, uint16_t addr, uint8_t val) {
 int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
                         int phase) {
   asic_state* a = static_cast<asic_state*>(dev->self);
-  if (!a->plugged || a->locked || !a->page_on) return 0;
+  if (!a->plugged || !a->page_on) return 0;
   if (addr < 0x4000 || addr >= 0x8000) return 0;
   if (addr >= 0x6400 && addr < 0x6440)
     a->pal_phase = phase < 0 ? 0xFF : static_cast<uint8_t>(phase & 15);
@@ -1164,7 +1165,7 @@ int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
 
 int asic_page_armed(const Device* dev) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
-  return (a->plugged && !a->locked && a->page_on) ? 1 : 0;
+  return (a->plugged && a->page_on) ? 1 : 0;
 }
 
 void asic_batch_hsync_rise(const Device* dev, uint16_t line) {
