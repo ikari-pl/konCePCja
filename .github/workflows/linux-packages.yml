@@ -178,7 +178,7 @@ jobs:
       # The names are spelled out from the tag, so a package built for any
       # other version, or not built at all, fails the upload.
       - name: Upload to the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           files: |
             pkg/koncepcja_${{ steps.v.outputs.version }}-1_amd64.deb

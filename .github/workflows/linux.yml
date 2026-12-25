@@ -122,7 +122,7 @@ jobs:
 
       - name: Upload assets to release
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           files: |
             release/koncepcja-linux/koncepcja-${{ github.event.release.tag_name }}.tar.bz2
@@ -221,7 +221,7 @@ jobs:
     name: Update the latest tag
     runs-on: ubuntu-26.04
     steps:
-      - uses: richardsimko/update-tag@v1
+      - uses: richardsimko/update-tag@aab2434e9a5040687874aa39d1c6377ec0cb0d94  # v1.1.6
         with:
           tag_name: latest
         env:

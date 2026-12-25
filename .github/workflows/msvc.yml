@@ -93,7 +93,7 @@ jobs:
           key: vcpkg-root-${{ runner.os }}-4b77da7f
       - name: Set up vcpkg
         if: needs.changes.outputs.code != 'false'
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165  # v11.7
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
 
@@ -338,7 +338,7 @@ jobs:
         with:
           name: koncepcja-windows-${{ matrix.arch }}
           path: release
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           files: release/koncepcja-windows-${{ matrix.arch }}.zip
           fail_on_unmatched_files: true
@@ -391,7 +391,7 @@ jobs:
           key: vcpkg-root-${{ runner.os }}-4b77da7f
       - name: Set up vcpkg
         if: needs.changes.outputs.code != 'false'
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165  # v11.7
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
       # The tools vcpkg downloads (ninja for its compiler detection, port
