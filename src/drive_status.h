@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string>
 
 struct FluxSaveCaps;
@@ -29,11 +30,27 @@ DriveMedium drive_medium_from(const FluxSaveCaps& caps, unsigned sector_tracks,
 // The live medium of drive `unit` (0=A, 1=B).
 DriveMedium drive_medium(int unit);
 
+// What the status replies say about one drive, copied out of the machine.
+struct DriveView {
+  DriveMedium medium;
+  int motor = 0;
+  unsigned track = 0;
+  unsigned side = 0;
+  unsigned write_protected = 0;
+  bool altered = false;
+  std::string path;  // drive_views() leaves it empty: see media_state()
+};
+using DriveViews = std::array<DriveView, 2>;  // A, B
+
+// Copies both drives. The frame runner and the disc loaders write what this
+// reads, so call it only while the machine is held or between two frames.
+DriveViews drive_views();
+
 // Brief one-line-per-drive summary (for `status` command)
-std::string drive_status_summary();
+std::string drive_status_summary(const DriveViews& views);
 
 // Detailed multi-line per-drive output (for `status drives` command)
-std::string drive_status_detailed();
+std::string drive_status_detailed(const DriveViews& views);
 
 // Overall emulator state line (paused, model, speed)
 std::string emulator_status_summary();

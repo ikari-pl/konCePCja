@@ -339,8 +339,11 @@ const char* shown_registers(t_z80regs& cpu) {
   kcpc::Regs r;
   kcpc::Stamp stamp;
   kcpc::Status const got = kcpc_host_regs_get(stamp, r);
-  cpu = z80;
-  if (got == kcpc::Status::kInternal) return nullptr;
+  cpu = {};
+  if (got == kcpc::Status::kInternal) {
+    cpu = z80;
+    return nullptr;
+  }
   if (const char* why = frame_copy_refusal(got)) return why;
   cpu.AF.w.l = r.af;
   cpu.BC.w.l = r.bc;
@@ -380,10 +383,13 @@ const char* shown_chips(ChipViews& view) {
                                ga_peek(machine.gate_array(), &ga);
                                psg_peek(machine.psg(), &ps);
                              });
-  view.crtc = CRTC;
-  view.ga = GateArray;
-  view.psg = PSG;
-  if (got == kcpc::Status::kInternal) return nullptr;
+  view = {};
+  if (got == kcpc::Status::kInternal) {
+    view.crtc = CRTC;
+    view.ga = GateArray;
+    view.psg = PSG;
+    return nullptr;
+  }
   if (const char* why = frame_copy_refusal(got)) return why;
   static_assert(sizeof(view.crtc.registers) == sizeof(cr.reg));
   std::memcpy(view.crtc.registers, cr.reg, sizeof(cr.reg));
@@ -405,6 +411,22 @@ const char* shown_chips(ChipViews& view) {
   static_assert(sizeof(view.psg.RegisterAY.Index) == sizeof(ps.reg));
   std::memcpy(view.psg.RegisterAY.Index, ps.reg, sizeof(ps.reg));
   view.psg.reg_select = ps.sel;
+  return nullptr;
+}
+
+// Both drives empty when no machine is built: at startup the main thread is
+// still filling the host's view. The names come from media_state(), whose lock
+// also covers a load on the main thread.
+const char* shown_drives(DriveViews& views) {
+  views = {};
+  kcpc::Status const got = kcpc_host_read_machine(
+      sizeof(views),
+      [&](const subcycle::Machine& /*machine*/) { views = drive_views(); });
+  if (got != kcpc::Status::kInternal) {
+    if (const char* why = frame_copy_refusal(got)) return why;
+  }
+  views[0].path = media_state(MediaSlot::DriveA).path;
+  views[1].path = media_state(MediaSlot::DriveB).path;
   return nullptr;
 }
 
@@ -6194,12 +6216,15 @@ std::string handle_command(const std::string& line) {
 
     // --- Status command ---
     if (cmd == "status") {
+      DriveViews drives;
+      if (const char* why = shown_drives(drives))
+        return std::string("ERR 503 ") + why + "\n";
       if (parts.size() >= 2 && parts[1] == "drives") {
-        return "OK " + drive_status_detailed() + "\n";
+        return "OK " + drive_status_detailed(drives) + "\n";
       }
       return "OK " + emulator_status_summary() +
              " gui=" + (g_headless ? "0" : "1") + "\n" +
-             drive_status_summary() + "\n";
+             drive_status_summary(drives) + "\n";
     }
 
     // --- Config commands ---

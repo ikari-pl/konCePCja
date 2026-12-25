@@ -60,47 +60,45 @@ std::string emulator_status_summary() {
   return oss.str();
 }
 
-std::string drive_status_summary() {
-  std::ostringstream oss;
-  std::string const imgA = image_basename(CPC.driveA.file);
-  std::string const imgB = image_basename(CPC.driveB.file);
+DriveViews drive_views() {
+  DriveViews views;
+  for (int unit = 0; unit < 2; ++unit) {
+    const t_drive& d = unit == 0 ? driveA : driveB;
+    DriveView& v = views[unit];
+    v.medium = drive_medium(unit);
+    v.motor = FDC.motor;
+    v.track = d.current_track;
+    v.side = d.current_side;
+    v.write_protected = d.write_protected;
+    v.altered = d.altered;
+  }
+  return views;
+}
 
-  oss << "driveA:"
-      << " motor=" << FDC.motor << " track=" << driveA.current_track
-      << " side=" << driveA.current_side << " image=" << imgA
-      << " wp=" << driveA.write_protected << "\n";
-  oss << "driveB:"
-      << " motor=" << FDC.motor << " track=" << driveB.current_track
-      << " side=" << driveB.current_side << " image=" << imgB
-      << " wp=" << driveB.write_protected;
+std::string drive_status_summary(const DriveViews& views) {
+  std::ostringstream oss;
+  for (int unit = 0; unit < 2; ++unit) {
+    const DriveView& v = views[unit];
+    oss << (unit == 0 ? "driveA:" : "\ndriveB:") << " motor=" << v.motor
+        << " track=" << v.track << " side=" << v.side
+        << " image=" << image_basename(v.path) << " wp=" << v.write_protected;
+  }
   return oss.str();
 }
 
-std::string drive_status_detailed() {
+std::string drive_status_detailed(const DriveViews& views) {
   std::ostringstream oss;
-  std::string const imgA = image_basename(CPC.driveA.file);
-  std::string const imgB = image_basename(CPC.driveB.file);
-
-  // Geometry comes from the medium: a flux-backed disc has no sector view,
-  // so reading driveX.tracks here reports an empty drive for a mounted disc.
-  const DriveMedium medA = drive_medium(0);
-  const DriveMedium medB = drive_medium(1);
-
-  oss << "drive=A"
-      << " motor=" << FDC.motor << " track=" << driveA.current_track
-      << " side=" << driveA.current_side
-      << " present=" << (medA.present ? 1 : 0)
-      << " flux=" << (medA.flux ? 1 : 0) << " tracks=" << medA.tracks
-      << " sides=" << medA.sides << " image=" << imgA
-      << " write_protected=" << driveA.write_protected
-      << " altered=" << (driveA.altered ? 1 : 0) << "\n";
-  oss << "drive=B"
-      << " motor=" << FDC.motor << " track=" << driveB.current_track
-      << " side=" << driveB.current_side
-      << " present=" << (medB.present ? 1 : 0)
-      << " flux=" << (medB.flux ? 1 : 0) << " tracks=" << medB.tracks
-      << " sides=" << medB.sides << " image=" << imgB
-      << " write_protected=" << driveB.write_protected
-      << " altered=" << (driveB.altered ? 1 : 0);
+  for (int unit = 0; unit < 2; ++unit) {
+    const DriveView& v = views[unit];
+    // Geometry comes from the medium: a flux-backed disc has no sector view,
+    // so reading driveX.tracks here reports an empty drive for a mounted disc.
+    oss << (unit == 0 ? "drive=A" : "\ndrive=B") << " motor=" << v.motor
+        << " track=" << v.track << " side=" << v.side
+        << " present=" << (v.medium.present ? 1 : 0)
+        << " flux=" << (v.medium.flux ? 1 : 0) << " tracks=" << v.medium.tracks
+        << " sides=" << v.medium.sides << " image=" << image_basename(v.path)
+        << " write_protected=" << v.write_protected
+        << " altered=" << (v.altered ? 1 : 0);
+  }
   return oss.str();
 }

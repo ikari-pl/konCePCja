@@ -4643,6 +4643,13 @@ def test_disk_eject_flushes_dirty_writes():
                 print(f"FAIL: load: {resp}")
                 return False
 
+            ok, resp = emu.ipc.send_command('status drives')
+            line = resp.splitlines()[0] if resp else ''
+            if (not ok or 'present=1' not in line
+                    or 'tracks=40 sides=1 image=dirty.dsk' not in line):
+                print(f"FAIL: status drives after load: {resp}")
+                return False
+
             host = os.path.join(td, 'dirty.bin')
             with open(host, 'wb') as f:
                 f.write(b'UNSAVED')

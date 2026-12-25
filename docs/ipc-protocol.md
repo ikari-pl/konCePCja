@@ -1087,7 +1087,7 @@ is read, so a client connecting at launch may see it briefly.
 
 | Command | Description |
 |---------|-------------|
-| `status` | Overall emulator status summary |
+| `status` | Overall emulator status summary. Drive state is read between two frames; `ERR 503 busy` if the machine could not be had |
 | `status drives` | Detailed drive state (see fields below) |
 
 `status drives` reports one line per drive:
