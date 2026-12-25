@@ -296,6 +296,9 @@ struct ServerConfig {
   TextFn text;
   MouseFn mouse;
   InputStateFn input_state;
+  // Lets go of the keys that TEXT pressed (~+KEY~) and never released, after
+  // the text still queued. May be empty.
+  std::function<void()> text_release;
   // CAP_GUN: GUN exists, and HELLO announces the capability, when this is
   // set and there is a control role to send it with (CAP_MACHINE_WRITE).
   GunFn gun;
@@ -392,6 +395,8 @@ class Server {
   // remember what the client holds down, for release_held().
   Status press_key(std::uint32_t client, const KeyRequest& key);
   Status release_all_keys(std::uint32_t client);
+  Status type_text(std::uint32_t client, const std::string& text,
+                   std::uint32_t& pending, std::string& message);
   Status move_mouse(std::uint32_t client, const MouseRequest& mouse);
   Status aim_gun(std::uint32_t client, const GunRequest& gun);
   // Releases the keys, mouse buttons and gun trigger `client` holds down
@@ -434,6 +439,7 @@ class Server {
   KeyMatrix held_keys_{};
   std::uint8_t held_buttons_ = 0;
   bool held_trigger_ = false;
+  bool held_text_ = false;  // it sent TEXT, which may leave keys down
 
   EventRing ring_;
   std::thread fan_out_;

@@ -13,6 +13,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -974,6 +975,10 @@ Status kcpc_host_sym_load(std::uint32_t client, std::uint32_t request,
     message = "a path must not be empty or lead out through '..'";
     return Status::kBadPayload;
   }
+  if (const char* why = ipc_symbol_file_refusal(path)) {
+    message = why;
+    return Status::kBadPayload;
+  }
   Symfile const file(path);
   if (!file.readable()) return Status::kNotFound;
   {
@@ -1577,6 +1582,12 @@ Status kcpc_host_snapshot_save(const std::string& path, kcpc::Stamp& stamp,
     message = "the path is a directory";
     return Status::kBadPayload;
   }
+  // A pipe would hold the machine paused until somebody read it.
+  if (std::filesystem::exists(target, ec) &&
+      !std::filesystem::is_regular_file(target, ec)) {
+    message = "the path is not a file";
+    return Status::kBadPayload;
+  }
   if (target.has_parent_path() &&
       !std::filesystem::is_directory(target.parent_path(), ec)) {
     message = "no such directory";
@@ -1717,6 +1728,8 @@ Status kcpc_host_config_apply(std::uint32_t client, std::uint32_t request,
       return Status::kBusy;
     case IpcRebuildResult::NotIdle:
       return Status::kBusy;
+    case IpcRebuildResult::ShuttingDown:
+      return Status::kShuttingDown;
     case IpcRebuildResult::Failed:
       message = "the machine could not be rebuilt (code " +
                 std::to_string(code) + "); it is left paused";
@@ -1760,15 +1773,28 @@ kcpc::Status kcpc_host_keys_release() {
   return Status::kOk;
 }
 
+namespace {
+// The keys a controller's TEXT presses with ~+KEY~ and has not released.
+std::mutex g_text_held_mutex;
+std::set<std::uint16_t> g_text_held;
+}  // namespace
+
 kcpc::Status kcpc_host_text(const std::string& text, std::uint32_t& pending,
                             std::string& message) {
-  std::string error = g_autotype_queue.enqueue(text);
+  std::scoped_lock const lock(g_text_held_mutex);
+  std::string error = g_autotype_queue.enqueue(text, &g_text_held);
   if (!error.empty()) {
     message = std::move(error);
     return Status::kBadPayload;
   }
   pending = static_cast<std::uint32_t>(g_autotype_queue.remaining());
   return Status::kOk;
+}
+
+void kcpc_host_text_release() {
+  std::scoped_lock const lock(g_text_held_mutex);
+  g_autotype_queue.enqueue_releases(g_text_held);
+  g_text_held.clear();
 }
 
 kcpc::Status kcpc_host_mouse(int dx, int dy, bool set_buttons,
@@ -1842,6 +1868,7 @@ void kcpc_host_start(bool enabled) {
   };
   config.key = &kcpc_host_key;
   config.keys_release = &kcpc_host_keys_release;
+  config.text_release = &kcpc_host_text_release;
   config.text = &kcpc_host_text;
   config.mouse = &kcpc_host_mouse;
   config.input_state = &kcpc_host_input_state;
@@ -1904,14 +1931,17 @@ void kcpc_host_start(bool enabled) {
   media_set_changed_hook(&on_media_changed);
   cpc_set_machine_rebuilt_hook(&on_machine_rebuilt);
   g_gate.reopen();
+  ipc_main_thread_work_begins();
   walker_start();
   g_kcpc_server.start(config);
 }
 
 void kcpc_host_stop() {
   // First the gate, so a reader waiting for a frame boundary answers
-  // SHUTTING_DOWN at once and its thread can be joined.
+  // SHUTTING_DOWN at once and its thread can be joined. The same for one
+  // waiting for this very thread to rebuild the machine.
   g_gate.shut_down();
+  ipc_main_thread_work_ended();
   bool const was_running = g_kcpc_server.running();
   g_kcpc_server.stop();
   // After the server: no reader is left to arm a step. The walk in progress

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -332,6 +333,12 @@ class Server::Connection {
   // Reads the next request. False when the connection has to end; `end`
   // then says how.
   bool read_request(Request& request, End& end) {
+    // Looked at here as well as in read_exact(): requests that have already
+    // arrived would otherwise be served one after another first.
+    if (stop_.load(std::memory_order_acquire)) {
+      end = end_of_read(ReadResult::kStop);
+      return false;
+    }
     std::uint8_t raw[kHeaderSize];
     ReadResult r = read_exact(raw, sizeof(raw));
     if (r != ReadResult::kOk) {
@@ -420,7 +427,15 @@ class Server::Connection {
         std::scoped_lock const lock(queue_mutex_);
         in_flight_id_ = next.header.id;
       }
-      bool const serving = dispatch(next.header, next.payload, end);
+      bool serving = true;
+      try {
+        serving = dispatch(next.header, next.payload, end);
+      } catch (const std::exception& e) {
+        // Out of memory, say: this request fails, not the program.
+        LOG_ERROR("KCPC: request " << next.header.opcode
+                                   << " failed: " << e.what());
+        respond_error(next.header, Status::kInternal, e.what());
+      }
       request_done();
       if (!serving) return end;
       if (overflowed_) return End{};
@@ -462,6 +477,19 @@ class Server::Connection {
     return nullptr;
   }
 
+  void make_writes(std::vector<WriteOp>& ops) {
+    if (config_.writes && !ops.empty()) {
+      config_.writes(ops);
+      return;
+    }
+    for (WriteOp& op : ops) {
+      op.status = op.mem
+                      ? config_.mem_write(op.request, op.data, op.len, op.stamp)
+                      : config_.regs_set(op.regs.mask, op.regs.regs, op.stamp,
+                                         op.after);
+    }
+  }
+
   // Makes the writes of `run` that pass their checks, together, then answers
   // each request in the order it came.
   void serve_writes(const std::vector<Request>& run) {
@@ -477,15 +505,11 @@ class Server::Connection {
       std::scoped_lock const lock(queue_mutex_);
       in_flight_id_ = run.front().header.id;
     }
-    if (config_.writes && !ops.empty()) {
-      config_.writes(ops);
-    } else {
-      for (WriteOp& op : ops) {
-        op.status =
-            op.mem ? config_.mem_write(op.request, op.data, op.len, op.stamp)
-                   : config_.regs_set(op.regs.mask, op.regs.regs, op.stamp,
-                                      op.after);
-      }
+    try {
+      make_writes(ops);
+    } catch (const std::exception& e) {
+      LOG_ERROR("KCPC: a write failed: " << e.what());
+      for (WriteOp& op : ops) op.status = Status::kInternal;
     }
     std::size_t made = 0;
     for (std::size_t i = 0; i < run.size(); ++i) {
@@ -1456,7 +1480,11 @@ class Server::Connection {
     }
     std::uint32_t pending = 0;
     std::string message;
-    Status const status = config_.text(text, pending, message);
+    Status const status = owner_.type_text(client_id_, text, pending, message);
+    if (status == Status::kNotController) {
+      respond_input(header, status);
+      return;
+    }
     if (status != Status::kOk) {
       respond_error(header, status,
                     message.empty() ? machine_refusal(status) : message);
@@ -1979,21 +2007,15 @@ bool Server::start(const ServerConfig& config) {
     return false;
   }
   config_ = config;
-  for (int p = config_.base_port; p < config_.base_port + config_.probe_count;
-       ++p) {
-    listener_ = net::listen_loopback(p, 16);
-    if (listener_ != net::kInvalidSocket) {
-      port_.store(p, std::memory_order_release);
-      break;
-    }
-  }
-  if (listener_ == net::kInvalidSocket) {
-    LOG_ERROR("KCPC: could not bind to any port in range "
-              << config_.base_port << "-"
-              << (config_.base_port + config_.probe_count - 1));
+  net::ListenResult const listening =
+      net::listen_loopback_from(config_.base_port, config_.probe_count, 16);
+  if (listening.status != net::ListenStatus::kOk) {
+    LOG_ERROR("KCPC: could not bind to any port");
     net::cleanup();
     return false;
   }
+  listener_ = listening.socket;
+  port_.store(listening.port, std::memory_order_release);
   stopping_.store(false, std::memory_order_release);
   frame_stride_.store(0, std::memory_order_release);
   {
@@ -2001,6 +2023,7 @@ bool Server::start(const ServerConfig& config) {
     held_owner_ = 0;
     held_keys_.fill(0);
     held_buttons_ = 0;
+    held_text_ = false;
   }
   {
     // Whatever was posted to a server that has since stopped is history.
@@ -2079,6 +2102,28 @@ Status Server::release_all_keys(std::uint32_t client) {
   return status;
 }
 
+// Not under held_mutex_ while the text is queued, so control can be taken
+// meanwhile: that is looked at again afterwards.
+Status Server::type_text(std::uint32_t client, const std::string& text,
+                         std::uint32_t& pending, std::string& message) {
+  {
+    std::scoped_lock const lock(held_mutex_);
+    if (controller_.load(std::memory_order_acquire) != client) {
+      return Status::kNotController;
+    }
+    if (held_owner_ != client) release_held_locked();
+    held_owner_ = client;
+  }
+  Status const status = config_.text(text, pending, message);
+  std::scoped_lock const lock(held_mutex_);
+  if (controller_.load(std::memory_order_acquire) == client) {
+    held_text_ = true;
+  } else if (config_.text_release) {
+    config_.text_release();
+  }
+  return status;
+}
+
 Status Server::move_mouse(std::uint32_t client, const MouseRequest& mouse) {
   std::scoped_lock const lock(held_mutex_);
   if (controller_.load(std::memory_order_acquire) != client) {
@@ -2124,6 +2169,8 @@ void Server::release_held_locked() {
   if (held_buttons_ != 0) config_.mouse(0, 0, true, 0);
   // So has a gun.
   if (held_trigger_) config_.gun(false, 0, 0, true, false);
+  if (held_text_ && config_.text_release) config_.text_release();
+  held_text_ = false;
   held_keys_.fill(0);
   held_buttons_ = 0;
   held_trigger_ = false;
