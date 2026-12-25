@@ -11,9 +11,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "hw/device.h"
+#include "hw/printer.h"
 #include "subcycle/machine.h"
 #include "tier_twins.h"
 
@@ -66,6 +68,25 @@ INSTANTIATE_TEST_SUITE_P(Tiers, TierExpansion,
                          [](const auto& info) {
                            return info.param == Tier::Fast ? "Fast" : "Wake";
                          });
+
+// Bytes sent back to back, with no other I/O write between the strobes.
+TEST_P(TierExpansion, ThePrinterGetsEveryByte) {
+  Rom rom;
+  rom.put(kBody, {0x01, 0x00, 0xEF, 0x3E, 0x41,  // LD BC,&EF00 : LD A,"A"
+                  0xED, 0x79, 0xF6, 0x80,        // OUT (C),A : OR &80
+                  0xED, 0x79, 0xE6, 0x7F,        // OUT (C),A : AND &7F
+                  0xED, 0x79, 0x3C, 0xFE, 0x5B,  // OUT (C),A : INC A : CP "["
+                  0x20, 0xF1, 0xF3, 0x76});      // JR NZ : DI : HALT
+  Side s;
+  s.start(rom, GetParam(), /*plus=*/false);
+  if (HasFatalFailure()) return;
+  for (int f = 0; f < 6; ++f) s.frame();
+  PrinterEvent ev[64];
+  const int n = printer_drain_events(s.m.printer(), ev, 64);
+  std::string got;
+  for (int i = 0; i < n; ++i) got += static_cast<char>(ev[i].byte);
+  EXPECT_EQ(got, "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+}
 
 TEST_P(TierExpansion, AmdrumPlaysTheSameSamples) {
   Rom rom;

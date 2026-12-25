@@ -760,7 +760,9 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   w_mem = w_mem || exp_live;
   bool w_vid = kVid || wk_crtc_woke_;
   bool w_tape = wk_tape_live_ || motor_edge;
-  bool w_prt = cur.cpu.iorq && cur.cpu.wr;
+  // Also the cycle after: the latch takes one byte per access, so it has to see
+  // the strobe end or it misses the next OUT.
+  bool w_prt = (cur.cpu.iorq && cur.cpu.wr) || wk_prt_ran_;
   // GA: on a quiet cycle (no sync movement, no CPU I/O, no ack) its tick is
   // exactly `phase++` plus bus outputs that are pure functions of that phase —
   // synthesized below. Stateful work needs a wake: sync edges (CRTC ran), the
@@ -797,6 +799,7 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   wk_ppi_ran_ = w_ppi;  // the compare gates key off the RUN (outputs may move)
   wk_psg_ran_ = w_psg;
   wk_exp_ran_ = w_exp;
+  wk_prt_ran_ = cur.cpu.iorq && cur.cpu.wr;
   wk_mem_woke_ = w_mem && cur.cpu.mreq && cur.cpu.wr;  // write-latch pipeline
   wk_tape_woke_ = w_tape;
 

@@ -661,6 +661,7 @@ class Machine {
   uint8_t exp_bit(const void* self) const;
   void tick_expansions(const Bus& in, Bus& out);
   bool mf2_paged_in() const;
+  bool wk_prt_ran_ = false;    // an I/O write last cycle: show its end
   uint64_t wk_prt_skip_ = 0;   // printer cycles skipped since its last tick
   uint64_t wk_ga_skip_ = 0;    // GA cycles synthesized since its last tick
   bool wk_fdc_quiet_ = false;  // fdc_quiet() as of its last tick / frame start
