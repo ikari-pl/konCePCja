@@ -220,6 +220,25 @@ TEST(DebianPackaging, TheDesktopEntryIsKoncepcjas) {
   }
 }
 
+TEST(DebianPackaging, TheDesktopEntryNamesOnlyFileTypesThePackageDefines) {
+  std::string const freedesktop = source_dir() + "/resources/freedesktop/";
+  std::string const desktop = read_file(freedesktop + "koncepcja.desktop");
+  std::string const types = read_file(freedesktop + "koncepcja.xml");
+  size_t at = desktop.find("\nMimeType=");
+  ASSERT_NE(std::string::npos, at);
+  at += 10;
+  int named = 0;
+  for (size_t end; (end = desktop.find(';', at)) != std::string::npos;
+       at = end + 1, ++named) {
+    std::string const type = desktop.substr(at, end - at);
+    EXPECT_TRUE(contains(types, "<mime-type type=\"" + type + "\">"))
+        << "no file belongs to " << type;
+  }
+  EXPECT_EQ(5, named);
+  EXPECT_TRUE(contains(read_file(source_dir() + "/makefile"),
+                       "share/mime/packages/koncepcja.xml"));
+}
+
 TEST(DebianPackaging,
      InstallStagesTheDesktopEntryAndDoesNotBakeDestdirIntoEtc) {
   std::string const makefile = read_file(source_dir() + "/makefile");

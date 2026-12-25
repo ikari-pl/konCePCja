@@ -771,8 +771,10 @@ endif  # ARCH =? macos
 SHARE_PATH ?= $(DESTDIR)$(prefix)/share/koncepcja
 
 install: $(TARGET)
-	install -D $(TARGET) $(DESTDIR)$(prefix)/bin/$(TARGET)
-	install -D -m644 resources/freedesktop/koncepcja.desktop $(DESTDIR)$(prefix)/share/applications/koncepcja.desktop
+	$(call INSTALL_FILE,755,$(TARGET),$(DESTDIR)$(prefix)/bin/$(TARGET))
+	$(call INSTALL_FILE,644,resources/freedesktop/koncepcja.desktop,$(DESTDIR)$(prefix)/share/applications/koncepcja.desktop)
+	# What the menu entry's MimeType names are, by file name.
+	$(call INSTALL_FILE,644,resources/freedesktop/koncepcja.xml,$(DESTDIR)$(prefix)/share/mime/packages/koncepcja.xml)
 	# Square icons rendered from the .icns master (resources/freedesktop/icons):
 	# the hicolor theme for desktops, share/pixmaps for anything older.
 	for d in resources/freedesktop/icons/hicolor/*/apps; do \
