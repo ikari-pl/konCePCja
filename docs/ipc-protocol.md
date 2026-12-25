@@ -1072,7 +1072,7 @@ Save and switch between named config presets.
 | `profile current` | Show active profile name |
 | `profile load <name>` | Switch to named profile. A setting the profile does not name keeps its current value; the built-in profiles name only `model` and `ram_size`. Soft settings apply under a pause lease; when `model` or `ram_size` changes, rebuilds the machine on the main thread (same idle path as `config apply`). Load/rebuild failures restore the caller's run state, except `ERR 504 rebuild-still-running` which leaves the machine paused under the in-flight identity; `ERR 409 not-from-event` as an `event` command |
 | `profile save <name>` | Save current config as named profile |
-| `profile delete <name>` | Remove a profile |
+| `profile delete <name>` | Remove a profile. For a built-in's name it removes the file saved over it, and the built-in is back; a built-in itself cannot be deleted |
 
 ## Configuration
 

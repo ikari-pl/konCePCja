@@ -227,11 +227,14 @@ std::string ConfigProfileManager::save(const std::string& name) {
 
 std::string ConfigProfileManager::remove(const std::string& name) {
   if (!valid_name(name)) return "invalid profile name";
-  if (is_builtin(name)) return "cannot delete built-in profile";
 
+  // A file saved under a built-in's name hides the built-in: deleting it
+  // brings the built-in back.
   std::string const path = profile_path(name);
   std::error_code ec;
-  if (!fs::exists(path, ec)) return "profile not found";
+  if (!fs::exists(path, ec))
+    return is_builtin(name) ? "cannot delete built-in profile"
+                            : "profile not found";
   if (!fs::remove(path, ec)) return "failed to delete: " + ec.message();
 
   if (current_name_ == name) current_name_.clear();
