@@ -75,10 +75,11 @@ jobs:
           done
           echo "submodule fetch failed after 3 attempts" >&2
           exit 1
-      # ── GoogleTest (not a submodule — cloned by Makefile) ──
+      # ── GoogleTest (not a submodule — fetched by the makefile too) ──
       - name: Clone GoogleTest
         if: needs.changes.outputs.code != 'false'
-        run: git clone --depth 1 --branch v1.15.2 https://github.com/google/googletest.git
+        shell: bash
+        run: scripts/fetch-googletest.sh
 
       # ── vcpkg (cached) ─────────────────────────────────
       # The vcpkg checkout and its bootstrapped vcpkg.exe, restored before
@@ -104,7 +105,7 @@ jobs:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
 
       # The tools vcpkg downloads (ninja for its compiler detection, port
-      # sources) and the packages it builds (freetype, libpng,
+      # sources) and the packages it builds (libpng,
       # libjpeg-turbo, zlib): without them every job fetches from GitHub
       # releases and rebuilds from source (beads-gusy). The files binary cache is keyed by the vcpkg commit and
       # vcpkg.json; a newer compiler just misses and rebuilds.
@@ -191,7 +192,7 @@ jobs:
           Write-Host "Packaging $($exe.FullName)"
           Copy-Item $exe.FullName $stage
 
-          # No DLLs: the -static vcpkg triplet links freetype, libpng,
+          # No DLLs: the -static vcpkg triplet links libpng,
           # libjpeg-turbo and zlib into the exe, and CMakeLists.txt links the
           # Microsoft C++ runtime statically to match, so the zip's top level is the
           # program, its config and its documents. The smoke test below
@@ -211,11 +212,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
             Copy-Item $line $target
           }
-          if (Test-Path licenses) {
-            Copy-Item -Recurse licenses "$stage/licenses"
-          }
-          # The program's own licence and provenance, beside the binary — the
-          # zip used to carry the third-party licences and none of its own.
+          # The program's own licence and provenance, beside the binary.
           Copy-Item LICENSE.md, NOTICE.md, README.md $stage
           # README.md links docs/ipc-protocol.md; keep that relative path live.
           New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
@@ -395,7 +392,7 @@ jobs:
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
       # The tools vcpkg downloads (ninja for its compiler detection, port
-      # sources) and the packages it builds (freetype, libpng,
+      # sources) and the packages it builds (libpng,
       # libjpeg-turbo, zlib): without them every job fetches from GitHub
       # releases and rebuilds from source (beads-gusy). The files binary cache is keyed by the vcpkg commit and
       # vcpkg.json; a newer compiler just misses and rebuilds.
@@ -445,3 +442,4 @@ jobs:
           python test/integrated/kcpc/test_exit_criterion.py
           python test/integrated/kcpc/test_kcpc.py --ui-free
           python test/integrated/kcpc/test_fb_ring.py --ui-free
+          python test/integrated/recording/test_recording.py --ui-free

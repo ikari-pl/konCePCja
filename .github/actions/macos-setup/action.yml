@@ -26,13 +26,9 @@ runs:
         done
         echo "submodule fetch failed after 3 attempts" >&2
         exit 1
-    - uses: actions/setup-node@v4
     - shell: bash
       run: brew update
     - shell: bash
-      # No freetype: the macOS build does not link it (ImGui rasterises with
-      # stb_truetype), and check_deps skips it when vendor/macos-deps is in
-      # place, which the step below always makes it.
       run: brew install zlib libpng gnu-sed cmake coreutils
 
     - name: Apply SDL patches
@@ -47,13 +43,11 @@ runs:
     - name: Build vendored SDL3
       if: steps.cache-sdl.outputs.cache-hit != 'true'
       shell: bash
-      run: |
-        cd vendor/SDL
-        # The makefile's MACOSX_DEPLOYMENT_TARGET: a newer SDL would stop the
-        # app loading on the oldest macOS it claims (the cache key says 13).
-        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
-        cmake --build build -j 3
-        cmake --install build
+      env:
+        JOBS: '3'
+        # The cache key above says 13.
+        MACOSX_DEPLOYMENT_TARGET: '13.0'
+      run: scripts/build-sdl.sh
 
     # libpng and libjpeg-turbo, static and for macOS 13: Homebrew's are built
     # for the runner's macOS and the bundle would not load on 13 (the
@@ -80,13 +74,14 @@ runs:
 
     # After the SDL build on purpose: CMake would read CXX="ccache c++" as a
     # compiler named ccache. The makefile honours CXX from the environment.
-    # c++, not g++: c++ is what macOS make used before, and a CXX containing
-    # "g++" makes the makefile link -lstdc++fs, which Apple's linker lacks.
     - name: Set up ccache
       uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
       with:
         key: ${{ inputs.ccache-key }}
         max-size: ${{ inputs.ccache-max-size }}
+        # Every save is a new cache of a few hundred MB, and GitHub drops the
+        # oldest past 10 GB. Pull requests read the one master saved.
+        save: ${{ github.ref == 'refs/heads/master' }}
     - name: Compile through ccache
       shell: bash
       run: echo "CXX=ccache c++" >> "$GITHUB_ENV"

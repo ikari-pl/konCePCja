@@ -104,8 +104,8 @@ the sub-cycle board live in `hw/`.
   repository files from any working directory.
 
 ### External
-- GoogleTest and GoogleMock from the `googletest/` checkout (the Makefile
-  clones it if absent); Dear ImGui and SDL3 headers for the UI tests.
+- GoogleTest and GoogleMock from the `googletest/` checkout (the makefile
+  fetches the pinned commit if absent); Dear ImGui and SDL3 headers for the UI tests.
 
 ## Manual Notes
 

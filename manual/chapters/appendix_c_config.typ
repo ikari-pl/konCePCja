@@ -68,6 +68,7 @@ also be set for one run with #cmd[-O section.key=value].
   stroke: 0.4pt + rule-grey, inset: 4.5pt,
   [*Key*], [*Meaning*],
   [#cfg-key[amx_mouse]], [Enable the AMX mouse],
+  [#cfg-key[lightgun]], [Light gun: `0` off, `1` Magnum Phaser, `2` Trojan Light Phazer],
 )
 
 == [updates]

@@ -23,8 +23,9 @@ to start with both the AMX mouse and the Symbiface II board active:
 ./koncepcja -O input.amx_mouse=1 -O peripheral.symbiface=1 game.dsk
 ```
 
-The light gun (phaser) is toggled at runtime with its function key instead. Each
-section below names the I/O ports its device uses --- which the developer tools
+The light gun is different: #fkey[Shift+F7] steps through off, Magnum Phaser and
+Trojan Light Phazer while the emulator runs (the configuration key is
+#cfg-key[input.lightgun]). Each section below names the I/O ports its device uses --- which the developer tools
 (Chapter 7) can watch with an I/O breakpoint when you are debugging peripheral
 software.
 

@@ -56,7 +56,8 @@ jobs:
           # Two sets of objects (plain and HARDEN=1) share this cache.
           ccache-max-size: 800M
 
-      - run: make -j 3 ARCH=macos
+      # distrib: the zip that is tested below and that a release ships.
+      - run: make -j 3 ARCH=macos all distrib
       # The Sparkle back end (src/updater_sparkle.mm) is compiled only into
       # a release build. Compiling the whole tree a third time with the
       # release flag would cost this job another full build, and the Linux
@@ -80,7 +81,7 @@ jobs:
       # cold-boot scripts, which need ~350s on these shared runners; at the
       # 300s default it killed a fully-passing group. A hung emulator still
       # fails, just after 600s.
-      - run: alias sed=gsed && make -j 3 e2e_test
+      - run: make -j 3 e2e_test
         if: github.event_name != 'release'
         env:
           DYLD_FALLBACK_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
@@ -91,14 +92,13 @@ jobs:
       # (test/integrated/headless_smoke).
       - run: make -j 3 ARCH=macos board_only
       - name: Build the app bundle
-        if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'v')
+        if: github.event_name != 'release'
         run: make -j 3 ARCH=macos macos_bundle
       # A vX.Y.Z release ships the updater: KONCPC_RELEASE_BUILD=1 compiles
       # it in, Sparkle is embedded, and Info.plist gets the feed URL and the
       # EdDSA public key (the repo variable SPARKLE_PUBLIC_KEY, the key the
       # signature step below checks against). Its own OBJDIR: the objects
       # above were compiled without the flag, and an object tree of its own keeps both.
-      # The rolling `latest` build stays a dev build with no updater.
       # A binary with the updater cannot start without Sparkle.framework, so
       # distrib makes no zip here: the one built above (no updater) ships.
       - name: Build the release app bundle (with the updater)
@@ -260,7 +260,7 @@ jobs:
     needs: macos-build
     if: >-
       ${{ !cancelled() && github.event_name == 'release' && needs.macos-build.result == 'success'
-      && (github.event.release.tag_name == 'latest' || startsWith(github.event.release.tag_name, 'v')) }}
+      && startsWith(github.event.release.tag_name, 'v') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:

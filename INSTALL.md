@@ -7,9 +7,8 @@ emulator is in the [manual](https://koncepcja.link/koncepcja_manual.html).
 
 You will need the following to successfully compile an executable:
 
-  * MinGW (only for Windows) — via [MSYS2](https://www.msys2.org)
+  * A C++17 compiler: GCC, Clang, or Visual Studio 2022 on Windows
   * [SDL3](https://libsdl.org/) — vendored as a git submodule, or installed via your package manager
-  * [FreeType](https://www.freetype.org/)
   * [zLib](http://www.gzip.org/zlib/)
   * [libPNG](http://libpng.org/pub/png/libpng.html)
   * CMake (to build the vendored SDL3)
@@ -24,7 +23,7 @@ leaves out, without an error, each kind of sound whose package is missing.
 
 ```
 sudo apt-get install g++ make pkg-config cmake \
-  libfreetype-dev zlib1g-dev libpng-dev libjpeg-dev libcurl4-openssl-dev \
+  zlib1g-dev libpng-dev libjpeg-dev libcurl4-openssl-dev \
   libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
   libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
   libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdrm-dev \
@@ -37,14 +36,14 @@ Clone and build:
 ```
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
 cd konCePCja
-scripts/apply-sdl-patches.sh
-cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Wno-error=incompatible-pointer-types -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(nproc) && cmake --install build && cd ../..
+scripts/build-sdl.sh
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig LD_LIBRARY_PATH=vendor/SDL/install/lib make APP_PATH="$PWD" -j$(nproc)
 ./koncepcja
 ```
 
-(`-Wno-error=incompatible-pointer-types`: GCC 14 and newer refuse a pointer type in
-SDL's PipeWire code that is harmless.)
+`scripts/build-sdl.sh` applies the project's fixes to the vendored SDL3
+(`vendor/sdl-patches/`), builds it and installs it in `vendor/SDL/install`,
+where the makefile looks for it.
 
 Or, if your distribution ships `libsdl3-dev` (Ubuntu 25.04+):
 
@@ -61,7 +60,7 @@ make APP_PATH="$PWD" -j$(nproc)
 
 ### Ready-made Linux packages
 
-Every release carries these Linux files (see the README's *From releases*
+Every release carries these Linux files (see the README's *Installation*
 for which one to pick):
 
 | File | What it is | Runs on |
@@ -122,7 +121,7 @@ redistributing them.
 Install dependencies via Homebrew:
 
 ```
-brew install freetype zlib libpng cmake
+brew install zlib libpng cmake
 ```
 
 Clone and build:
@@ -131,8 +130,7 @@ Clone and build:
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
 cd konCePCja
 scripts/build-macos-deps.sh
-scripts/apply-sdl-patches.sh
-cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(sysctl -n hw.ncpu) && cmake --install build && cd ../..
+scripts/build-sdl.sh
 make ARCH=macos APP_PATH="$PWD" -j$(sysctl -n hw.ncpu)
 ./koncepcja
 ```
@@ -149,9 +147,9 @@ the command needs neither and leaves the background out.
 
 The build targets macOS 13 (Ventura) and later: the makefile exports
 `MACOSX_DEPLOYMENT_TARGET=13.0` (override it on the `make` line) and the
-bundle's `LSMinimumSystemVersion` is read back from the binary. Build SDL3
-with the same `CMAKE_OSX_DEPLOYMENT_TARGET`, as above: every library in the
-bundle must run on that version too, and
+bundle's `LSMinimumSystemVersion` is read back from the binary.
+`scripts/build-sdl.sh` builds SDL3 for the same variable's version: every
+library in the bundle must run on that version too, and
 `test/integrated/macos_package_smoke.sh` fails a disk image that holds one
 built for a newer macOS.
 
@@ -166,15 +164,38 @@ directory is there the makefile links them from it instead of Homebrew's
 (which are built for the macOS that installed them, and would stop the bundle
 loading on 13). Without it a development build uses Homebrew's libpng and
 jpeg-turbo; a release build (`KONCPC_RELEASE_BUILD=1`) stops and names the
-script. zlib and libcurl are macOS's own; FreeType is not linked on macOS.
+script. zlib and libcurl are macOS's own.
 
-## Windows (MSYS2)
+## Windows (Visual Studio)
 
-Download and install [MSYS2](https://www.msys2.org). Open the **MINGW64** shell and install dependencies:
+This is how the released program is built (`.github/workflows/msvc.yml`). You
+need Visual Studio 2022 with "Desktop development with C++", which brings CMake
+and Git, and [vcpkg](https://learn.microsoft.com/vcpkg/get_started/get-started),
+which builds the libraries listed in `vcpkg.json`. In a "Developer PowerShell
+for VS 2022", with `VCPKG_ROOT` set to your vcpkg folder:
+
+```
+git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
+cd konCePCja
+cmake -B build -G "Visual Studio 17 2022" -A x64 -DWITH_JPEG=ON `
+  "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+  -DVCPKG_TARGET_TRIPLET=x64-windows-static
+cmake --build build --config Release --target koncepcja
+build\Release\koncepcja.exe
+```
+
+For the other two: `-A Win32` with `x86-windows-static`, or `-A ARM64` with
+`arm64-windows-static`. CMake patches and builds SDL3 itself.
+
+## Windows (MSYS2, not tested)
+
+The makefile also has a MinGW build. The project's automatic builds do not cover
+it, so it may need fixing. Install [MSYS2](https://www.msys2.org), open the
+**MINGW64** shell and install the dependencies:
 
 ```
 pacman -S git make zip mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake \
-  mingw-w64-x86_64-freetype mingw-w64-x86_64-libpng mingw-w64-x86_64-zlib \
+  mingw-w64-x86_64-libpng mingw-w64-x86_64-zlib \
   mingw-w64-x86_64-pkg-config mingw-w64-x86_64-sdl3
 ```
 
@@ -191,10 +212,9 @@ For 32-bit (i686), SDL3 must be built from source as there is no MSYS2 package:
 
 ```
 # In a MINGW32 shell
-pacman -S mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-freetype \
+pacman -S mingw-w64-i686-gcc mingw-w64-i686-cmake \
   mingw-w64-i686-libpng mingw-w64-i686-zlib mingw-w64-i686-pkg-config
-scripts/apply-sdl-patches.sh
-cd vendor/SDL && cmake -B build -G "MSYS Makefiles" -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j4 && cmake --install build && cd ../..
+scripts/build-sdl.sh -G "MSYS Makefiles"
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig make ARCH=win32 -j4
 ```
 
@@ -206,14 +226,12 @@ CAPS/IPF library that older versions needed is no longer used.
 
 # Using the emulator
 
-Press **F1** for the main menu. The *About* section lists keyboard shortcuts.
+Press **F1** for the main menu.
 
 Command line flags: `koncepcja --help`
 
-From the F1 menu, use **Load/Save** to:
- - Load a disk, tape, cartridge or snapshot image
- - Insert a new (empty) disk
- - Save a disk or emulator snapshot
+The **Media** menu loads discs, tapes, cartridges and snapshots, makes a new
+empty disc, and saves discs and snapshots.
 
 By default konCePCja emulates a CPC 6128. To see what is on a disk loaded in drive A, type `cat`. To start a program, type `run"program`.
 

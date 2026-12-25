@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The file types koncepcja.desktop opens. Left out: .raw and .voc, which are
+     far more often camera pictures and sound files. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-cpc-disk-image">
+    <comment>Amstrad CPC disc image</comment>
+    <magic>
+      <match type="string" offset="0" value="MV - CPC"/>
+      <match type="string" offset="0" value="EXTENDED CPC DSK File"/>
+    </magic>
+    <glob pattern="*.dsk"/>
+    <glob pattern="*.ipf"/>
+    <glob pattern="*.scp"/>
+    <glob pattern="*.a2r"/>
+  </mime-type>
+  <!-- Newer systems know this one already; the entries are merged. -->
+  <mime-type type="application/x-hfe-floppy-image">
+    <comment>HFE floppy disc image</comment>
+    <glob pattern="*.hfe"/>
+  </mime-type>
+  <mime-type type="application/x-cpc-tape-image">
+    <comment>Amstrad CPC tape image</comment>
+    <magic>
+      <match type="string" offset="0" value="ZXTape!"/>
+    </magic>
+    <glob pattern="*.cdt"/>
+  </mime-type>
+  <mime-type type="application/x-cpc-snapshot">
+    <comment>Amstrad CPC snapshot</comment>
+    <magic>
+      <match type="string" offset="0" value="MV - SNA"/>
+    </magic>
+    <glob pattern="*.sna"/>
+  </mime-type>
+  <mime-type type="application/x-cpc-cartridge">
+    <comment>Amstrad Plus cartridge</comment>
+    <magic>
+      <match type="string" offset="0" value="RIFF">
+        <match type="string" offset="8" value="AMS!"/>
+      </match>
+    </magic>
+    <glob pattern="*.cpr"/>
+    <glob pattern="*.xpr"/>
+  </mime-type>
+</mime-info>
