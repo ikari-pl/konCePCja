@@ -493,6 +493,7 @@ void tape_load(void* self, const void* buf) {
   // count (byte >> (7 - bit_idx)).
   tape_state* t = static_cast<tape_state*>(self);
   if (t->bit_idx > 7) t->bit_idx = 0;
+  t->ended = 0;  // the deck that ran out is gone
 }
 
 }  // namespace

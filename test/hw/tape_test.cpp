@@ -432,6 +432,22 @@ TEST(Tape, ADeckThatStopsByItselfSaysSo) {
   EXPECT_EQ(deck(dev).ended, 0) << "the user stopped it";
 }
 
+TEST(Tape, ALoadedDeckHasNotRunOut) {
+  std::vector<uint8_t> cdt = tzx_header();
+  tone(cdt, 1000, 4);
+  std::vector<uint8_t> mem(tape_state_size());
+  Device dev = tape_init(mem.data());
+  ASSERT_EQ(tape_attach_cdt(&dev, cdt.data(), cdt.size()), 0);
+  tape_play(&dev, 1);
+  std::vector<uint8_t> saved(dev.state_size(dev.self));
+  dev.save(dev.self, saved.data());
+  run_deck(dev, static_cast<long>(cycles_of(5000)));
+  ASSERT_EQ(deck(dev).ended, 1);
+  dev.load(dev.self, saved.data());
+  EXPECT_EQ(deck(dev).playing, 1);
+  EXPECT_EQ(deck(dev).ended, 0);
+}
+
 // The control and information blocks that are not sound.
 TEST(Tape, ControlBlocksDoNotStopTheTape) {
   std::vector<uint8_t> cdt = tzx_header();
