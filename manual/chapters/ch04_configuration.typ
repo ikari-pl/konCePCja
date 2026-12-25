@@ -61,6 +61,7 @@ in `silicon-disc.ksdx`, next to the configuration file.
 ```ini
 [system]
 model=2           ; 0=464, 1=664, 2=6128, 3=6128+
+crtc_type=-1      ; video chip: -1=the model's own, 0-3=that type
 ram_size=128      ; RAM in KB
 speed=4           ; clock speed in MHz
 ```

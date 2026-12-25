@@ -13,6 +13,7 @@ also be set for one run with #cmd[-O section.key=value].
   stroke: 0.4pt + rule-grey, inset: 4.5pt,
   [*Key*], [*Meaning*],
   [#cfg-key[model]], [0 = 464, 1 = 664, 2 = 6128, 3 = 6128+],
+  [#cfg-key[crtc_type]], [The video chip (CRTC) fitted: -1 = the one the model came with (default), 0--3 = that type, for every model],
   [#cfg-key[ram_size]], [RAM in KB (up to 4096 with expansion)],
   [#cfg-key[speed]], [Clock speed in MHz],
 )
