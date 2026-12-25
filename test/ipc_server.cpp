@@ -3725,7 +3725,7 @@ TEST_F(IpcServerTest, TheM4FolderMayBeQuotedOrNot) {
   std::string const before = g_m4board.sd_root_path;
   for (const char* typed : {"/x/My Games/sd", "\"/x/My Games/sd\""}) {
     EXPECT_OK(send_command(std::string("config set m4_sd_path ") + typed));
-    EXPECT_EQ("/x/My Games/sd", g_m4board.sd_root_path) << typed;
+    EXPECT_EQ("/x/My Games/sd", g_m4board.sd_root_path.get()) << typed;
   }
   g_m4board.sd_root_path = before;
 }

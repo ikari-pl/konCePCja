@@ -4894,7 +4894,8 @@ void imgui_render_options() {
         for (int const socket : g_m4board.sockets) {
           if (socket != M4Board::INVALID_SOCK) sock_count++;
         }
-        ImGui::TextDisabled("Sockets: %d/%d", sock_count, M4Board::MAX_SOCKETS);
+        ImGui::TextDisabled("Sockets: %d/%d", sock_count,
+                            M4Board::MAX_SOCKETS - 1);  // 0 is no socket
 
         // ── HTTP Server ──
         ImGui::Separator();
