@@ -489,6 +489,8 @@ std::string step_instructions(CpcPauseLease& lease, int count) {
 // stepping; on expiry the lines traced so far come back with truncated=1.
 namespace {
 constexpr int kTraceMaxCount = 65536;
+// `trace on <size>`: the bound the configured default size has too.
+constexpr int kTraceMaxEntries = 16777216;
 constexpr auto kTraceBudget = std::chrono::seconds(5);
 constexpr int kTraceClockStride = 256;
 
@@ -3594,6 +3596,7 @@ std::string handle_command(const std::string& line) {
           if (!f) return "ERR 500 cannot-write " + path + "\n";
           f << result;
           f.close();
+          if (!f) return "ERR 500 write-failed " + path + "\n";
           snprintf(buf, sizeof(buf), "%u",
                    static_cast<unsigned>(result.size()));
           return std::string("OK written ") + buf + " bytes to " + path + "\n";
@@ -4052,9 +4055,17 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "on") {
         int size = g_trace_default_size;
         if (parts.size() >= 3) size = parse_int(parts[2]);
+        if (size < 1 || size > kTraceMaxEntries)
+          return "ERR 400 bad-size (1-" + std::to_string(kTraceMaxEntries) +
+                 " entries)\n";
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
-        g_trace.enable(size);
+        try {
+          g_trace.enable(size);
+        } catch (const std::bad_alloc&) {
+          lease.restore_run_state();
+          return "ERR 500 out-of-memory\n";
+        }
         subcycle_bridge_set_instr_trace(true);  // engine=1 feed (no-op legacy)
         lease.restore_run_state();
         return "OK\n";
@@ -4192,30 +4203,31 @@ std::string handle_command(const std::string& line) {
       int saved = 0;
       for (int i = 0; i < frame_count; i++) {
         if (!step_one_frame()) break;
-        char fname[512];
+        std::string fname = pattern;
+        char number[16];
+        snprintf(number, sizeof(number), "%04d", i);
         if (pattern.find('%') != std::string::npos) {
           // Safe replacement for common patterns
-          std::string fname_str = pattern;
           size_t p;
-          if ((p = fname_str.find("%04d")) != std::string::npos) {
-            char buf[16];
-            snprintf(buf, sizeof(buf), "%04d", i);
-            fname_str.replace(p, 4, buf);
-          } else if ((p = fname_str.find("%d")) != std::string::npos) {
-            fname_str.replace(p, 2, std::to_string(i));
+          if ((p = fname.find("%04d")) != std::string::npos) {
+            fname.replace(p, 4, number);
+          } else if ((p = fname.find("%d")) != std::string::npos) {
+            fname.replace(p, 2, std::to_string(i));
           } else {
             return "ERR 400 bad-format (only %d or %04d supported)\n";
           }
-          snprintf(fname, sizeof(fname), "%s", fname_str.c_str());
         } else {
-          snprintf(fname, sizeof(fname), "%s_%04d.png", pattern.c_str(), i);
+          fname += std::string("_") + number + ".png";
         }
-        // A frame that could not be copied ends the series, as for the GIF;
-        // a file that could not be written is left out of the count.
+        // A frame that could not be copied or written ends the series, as
+        // for the GIF: the files after it would fail the same way.
         kcpc::Status const status = dumpScreenTo(fname);
         if (status == kcpc::Status::kOk) {
           ++saved;
-        } else if (status != kcpc::Status::kInternal) {
+        } else if (status == kcpc::Status::kInternal) {
+          return "ERR 500 write-failed saved=" + std::to_string(saved) +
+                 " of " + std::to_string(frame_count) + "\n";
+        } else {
           char buf[96];
           snprintf(buf, sizeof(buf), "ERR 503 %s frames=%d of %d\n",
                    frame_copy_refusal(status), saved, frame_count);
@@ -5489,6 +5501,8 @@ std::string handle_command(const std::string& line) {
               out.write(reinterpret_cast<const char*>(raw.data() + offset),
                         static_cast<std::streamsize>(length));
               out.close();
+              // Only the close says whether the last buffer reached the disk.
+              if (!out) return "ERR 500 write-failed " + parts[4] + "\n";
               return "OK bytes=" + std::to_string(length) + "\n";
             });
       }
@@ -5539,10 +5553,9 @@ std::string handle_command(const std::string& line) {
                        " bytes, max " + std::to_string(kMaxPutBytes) + ")\n";
               std::ifstream in(local_path, std::ios::binary);
               if (!in) return "ERR cannot open " + local_path + "\n";
-              std::vector<uint8_t> const data(
-                  (std::istreambuf_iterator<char>(in)),
-                  std::istreambuf_iterator<char>());
-              if (in.bad()) return "ERR cannot read " + local_path + "\n";
+              std::vector<uint8_t> data;
+              if (!read_rest(in, data))
+                return "ERR cannot read " + local_path + "\n";
               in.close();
               std::string const err =
                   disk_put_file(drv, cpc_name, local_path, data, mode);
@@ -7101,8 +7114,8 @@ std::string handle_command(const std::string& line) {
         if (has_path_traversal(path)) return "ERR 403 path-traversal\n";
         std::ifstream f(path);
         if (!f.good()) return "ERR 404 file-not-found\n";
-        std::string content((std::istreambuf_iterator<char>(f)),
-                            std::istreambuf_iterator<char>());
+        std::string content;
+        if (!read_rest(f, content)) return "ERR 500 read-failed\n";
         g_asm_source.set(std::move(content));
         return "OK\n";
       }
@@ -7410,6 +7423,11 @@ std::string handle_command(const std::string& line) {
   } catch (const std::system_error& e) {
     // std::filesystem's: on Windows it throws on a path that is not UTF-8.
     return err_with_context(400, std::string("bad-path: ") + e.what());
+  } catch (const std::exception& e) {
+    // The last resort: an exception that left the server thread would end the
+    // whole program.
+    LOG_ERROR("IPC: '" << line << "' failed: " << e.what());
+    return err_with_context(500, std::string("internal: ") + e.what());
   }
 }
 }  // namespace
