@@ -46,7 +46,7 @@ bool is_register(const std::string& s) {
       "AF",   "BC",   "DE",   "HL",   "SP",  "IX",   "IY",   "IXH",
       "IXL",  "IYH",  "IYL",  "I",    "R",   "AF'",  "(HL)", "(BC)",
       "(DE)", "(SP)", "(IX)", "(IY)", "(C)", nullptr};
-  std::string u = to_upper(s);
+  std::string const u = to_upper(s);
   for (int i = 0; regs[i]; i++)
     if (u == regs[i]) return true;
   return false;
