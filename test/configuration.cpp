@@ -1257,13 +1257,20 @@ TEST_F(ConfigLookupTest, ADiscLoadedBesideOpenSettingsDoesNotSaveTheEdits) {
   EXPECT_EQ(2, model_on_disk());
   EXPECT_EQ("/games/game.dsk", CPC.mru_disks.front());
 
-  imgui_state.show_options = false;
+  // Cancel puts the settings back, closes the window and writes the list.
   CPC.model = 2;
-  koncpc_mru_push(CPC.mru_disks, "/games/other.dsk");
+  imgui_state.show_options = false;
+  koncpc_mru_save_deferred();
   config::Config on_disk;
   on_disk.parseFile(cfg.string());
+  EXPECT_EQ(2, on_disk.getIntValue("system", "model", -1));
   EXPECT_EQ("/games/game.dsk",
-            on_disk.getStringValue("file", "mru_disk_01", ""));
+            on_disk.getStringValue("file", "mru_disk_00", ""));
+
+  // Nothing left over: a second call leaves the file alone.
+  write_file(cfg, "[system]\nmodel=1\n");
+  koncpc_mru_save_deferred();
+  EXPECT_EQ(1, model_on_disk());
 
   g_cfg_intent_serial = saved_intent;
   imgui_state.show_options = saved_options;

@@ -14,18 +14,29 @@ extern t_CPC CPC;
 namespace {
 std::mutex g_mru_mutex;
 std::vector<std::pair<CpcMruList, std::string>> g_mru_entries;
+bool g_save_deferred = false;  // main thread only
 }  // namespace
 
 void koncpc_mru_push(std::vector<std::string>& list, const std::string& path) {
   mru_list_push(list, path, t_CPC::MRU_MAX);
   // An open Settings window edits CPC in place: written now, the file would get
-  // what Cancel takes back. The list goes with the next save, at the latest the
-  // one on exit.
-  if (imgui_state.show_options) return;
+  // what Cancel takes back. Cancel saves the list; after Apply it goes with the
+  // next save.
+  if (imgui_state.show_options) {
+    g_save_deferred = true;
+    return;
+  }
+  g_save_deferred = false;
   // Opening a file is a rare, explicit user action, so a full config
   // write-back here is cheap. Use the intent-preserving path so a failed
   // printer_start() or live fullscreen toggle cannot poison the file
   // (Options▸Save is the deliberate path that captures new intent).
+  koncpc_save_configuration_preserving_intent();
+}
+
+void koncpc_mru_save_deferred() {
+  if (!g_save_deferred) return;
+  g_save_deferred = false;
   koncpc_save_configuration_preserving_intent();
 }
 

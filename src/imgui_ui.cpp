@@ -5351,6 +5351,7 @@ void imgui_render_options() {
     else
       audio_pause();
     close_options();
+    koncpc_mru_save_deferred();
   };
   // Bottom buttons, in Mac order: Cancel | Apply | Save, the default commit
   // on the right (beads-3v8). options_button_row() owns order, labels and
