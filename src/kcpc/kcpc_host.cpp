@@ -141,7 +141,8 @@ constexpr int kBoundaryWaitMs = 50;
 // boundary pass first. With nobody reading, and on a paused machine, it waits
 // for nothing.
 void let_waiting_reads_in() {
-  if (g_gate.waiting() == 0) return;
+  // The runner itself (an `event` command) would wait for its own boundary.
+  if (cpc_in_frame_turn() || g_gate.waiting() == 0) return;
   std::uint64_t const frame = g_gate.frame();
   auto const deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(kBoundaryWaitMs);
@@ -190,7 +191,8 @@ std::atomic<std::uint64_t> g_writes_at_boundary{0};
 // `change` runs on the runner then, so it must only touch the machine.
 template <typename Change>
 Status written(std::size_t cost, std::size_t writes, Change&& change) {
-  if (g_gate.reading() || !subcycle_bridge_paced()) {
+  // Nor may the runner itself wait here (let_waiting_reads_in()).
+  if (!cpc_in_frame_turn() && (g_gate.reading() || !subcycle_bridge_paced())) {
     Status status = Status::kInternal;
     if (g_gate.at_boundary(
             cost, kBoundaryWaitMs,
