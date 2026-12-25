@@ -7207,70 +7207,28 @@ std::string handle_command(const std::string& line) {
         }
       }
       if (parts[1] == "cd" && parts.size() >= 3) {
-        const std::string& path = parts[2];
-        if (path == "/") {
-          // Exit container if inside one, then go to root
-          if (g_m4board.container_type != M4Board::ContainerType::NONE) {
-            // container_exit is static in m4board.cpp; replicate its effect
-            if (g_m4board.container_drive) {
-              dsk_eject(g_m4board.container_drive);
-              delete g_m4board.container_drive;
-              g_m4board.container_drive = nullptr;
-            }
-            g_m4board.container_parent_dir.clear();
-            g_m4board.container_host_path.clear();
-            g_m4board.container_type = M4Board::ContainerType::NONE;
-          }
-          g_m4board.current_dir = "/";
-          return "OK /\n";
-        }
-        // "cd .." from inside a container exits the container
-        if ((path == ".." || path == "../") &&
-            g_m4board.container_type != M4Board::ContainerType::NONE) {
-          std::string const parent = g_m4board.container_parent_dir;
-          if (g_m4board.container_drive) {
-            dsk_eject(g_m4board.container_drive);
-            delete g_m4board.container_drive;
-            g_m4board.container_drive = nullptr;
-          }
-          g_m4board.container_parent_dir.clear();
-          g_m4board.container_host_path.clear();
-          g_m4board.container_type = M4Board::ContainerType::NONE;
-          g_m4board.current_dir = parent.empty() ? "/" : parent;
-          return "OK " + g_m4board.current_dir + "\n";
-        }
-        // Cannot navigate further inside a container (no subdirs in DSK)
-        if (g_m4board.container_type != M4Board::ContainerType::NONE)
-          return "ERR 400 cannot-cd-inside-container\n";
-        if (g_m4board.sd_root_path.empty()) return "ERR 400 no-sd-path\n";
-        try {
-          auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-          std::filesystem::path full_path = root;
-          if (path.front() == '/') {
-            full_path /= path.substr(1);
-          } else {
-            full_path /= g_m4board.current_dir.substr(1);
-            full_path /= path;
-          }
-          auto canonical = std::filesystem::weakly_canonical(full_path);
-          // Component-aware path traversal check
-          auto rel = canonical.lexically_normal().lexically_relative(
-              root.lexically_normal());
-          if (rel.empty() || (!rel.empty() && *rel.begin() == ".."))
+        if (parts.size() > 3) return kSurplusWords;
+        // The CPC may be reading out of the disc image this leaves.
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
+        M4CdResult const result = m4board_change_dir(parts[2]);
+        std::string const now_in = g_m4board.current_dir;
+        lease.restore_run_state();
+        switch (result) {
+          case M4CdResult::Ok:
+            return "OK " + now_in + "\n";
+          case M4CdResult::NoSdPath:
+            return "ERR 400 no-sd-path\n";
+          case M4CdResult::OutsideRoot:
             return "ERR 403 path-traversal\n";
-          if (!std::filesystem::is_directory(canonical))
+          case M4CdResult::InsideContainer:
+            return "ERR 400 cannot-cd-inside-container\n";
+          case M4CdResult::NotADirectory:
             return "ERR 404 not-a-directory\n";
-          std::string rel_str;
-          if (rel == ".") {
-            rel_str = "/";
-          } else {
-            rel_str = "/" + rel.generic_string();
-            if (rel_str.back() != '/') rel_str += '/';
-          }
-          g_m4board.current_dir = rel_str;
-          return "OK " + rel_str + "\n";
-        } catch (const std::system_error& e) {
-          return "ERR 500 " + std::string(e.what()) + "\n";
+          case M4CdResult::BadDsk:
+            return "ERR 500 cannot-open-dsk\n";
+          case M4CdResult::Failed:
+            return "ERR 500 cannot-read-directory\n";
         }
       }
       if (parts[1] == "reset") {

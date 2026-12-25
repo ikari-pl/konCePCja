@@ -98,6 +98,22 @@ struct M4Board {
 
 extern M4Board g_m4board;
 
+// Changes the board's directory to `path`, relative to the current one or
+// from the SD root: "/" and ".." leave a disc image, the name of a .dsk
+// enters it. The one implementation behind the CPC's C_CD, IPC `m4 cd` and the
+// web interface. The CPC reads the same state: call it on the frame runner or
+// with the machine held still.
+enum class M4CdResult : std::uint8_t {
+  Ok,
+  NoSdPath,
+  OutsideRoot,      // or a name the host cannot resolve
+  InsideContainer,  // a disc image has no directories
+  NotADirectory,
+  BadDsk,
+  Failed,  // the host refused to look
+};
+M4CdResult m4board_change_dir(const std::string& path);
+
 void m4board_reset();
 void m4board_cleanup();
 void m4board_data_out(byte val);
