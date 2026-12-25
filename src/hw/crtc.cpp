@@ -132,13 +132,61 @@ bool row_ends(const crtc_state* c) {
   return c->type == 3 ? c->ra >= c->reg[9] : c->ra == c->reg[9];
 }
 
+// The two status registers of the ASIC's CRTC, read as R10 and R11 (ACCC
+// 21.3.4). Most bits mark one character, HCC, by going to 0.
+uint8_t asic_status1(const crtc_state* c) {
+  const int hcc = c->hcc;
+  const uint8_t r0 = c->reg[0];
+  const bool last = hcc == r0;
+  uint8_t s = 0x40;
+  if (last) s |= 0x01;
+  if (hcc != r0 / 2) s |= 0x02;
+  if (hcc != c->reg[1] - 1 || r0 < c->reg[1]) s |= 0x04;
+  if (hcc != c->reg[2]) s |= 0x08;
+  if (hcc != c->reg[2] + hsync_width(c)) s |= 0x10;
+  // The VSYNC's last line; with a height of 0 (16 lines) its first fifteen.
+  const uint8_t high = static_cast<uint8_t>(c->reg[3] >> 4);
+  const bool vsync_mark = high ? c->vsw == high - 1 : c->vsw < 15;
+  if (!c->in_vsync || !vsync_mark) s |= 0x20;
+  // The video address is about to carry out of its low byte.
+  const bool carry =
+      last ? (c->ma_next & 0xFF) == 0 : ((c->ma_row + hcc) & 0xFF) == 0xFF;
+  if (!carry) s |= 0x80;
+  return s;
+}
+uint8_t asic_status2(const crtc_state* c) {
+  const bool last_line = c->ra == c->reg[9];
+  const bool row_end = last_line && c->hcc == c->reg[0];
+  uint8_t s = 0x10;
+  if (!row_end || c->vcc != c->reg[4]) s |= 0x01;
+  if (!row_end || c->vcc != c->reg[6] - 1) s |= 0x02;
+  if (!row_end || c->vcc != c->reg[7] - 1) s |= 0x04;
+  if (c->slot.latches & 0x10) s |= 0x08;  // 16 frames 0, 16 frames 1
+  if (!last_line) s |= 0x20;
+  if (row_end || (c->ra == 0 && c->hcc != c->reg[0])) s |= 0x80;
+  return s;
+}
+
 // Register read (&BFxx on all types; &BExx too on type 3). Readable windows:
 // type 0: R12-R17; types 1/2: R14-R17 (R12/13 write-only); type 1
 // additionally answers 0xFF for R31. Everything else reads 0. Type 3 decodes
 // only three bits of the register number (ACCC 21.2.3).
 uint8_t read_reg(const crtc_state* c) {
   const uint8_t reg = c->reg_select;
-  const uint8_t lo = (c->type == 1 || c->type == 2) ? 14 : 12;
+  if (c->type == 3) {
+    switch (reg & 7) {
+      case 0:
+      case 1:
+        return c->reg[16 + (reg & 1)];
+      case 2:
+        return asic_status1(c);
+      case 3:
+        return asic_status2(c);
+      default:
+        return c->reg[8 + (reg & 7)];  // R12-R15
+    }
+  }
+  const uint8_t lo = c->type == 0 ? 12 : 14;
   if (reg >= lo && reg <= 17) return c->reg[reg];
   if (c->type == 1 && reg == 31) return 0xFF;
   return 0;
