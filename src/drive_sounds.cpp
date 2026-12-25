@@ -112,6 +112,13 @@ void generate_tape_samples(std::vector<int16_t>& out,
 }
 }  // namespace
 
+void drive_sounds_reset_tuning() {
+  DriveSounds const shipped;
+  g_drive_sounds.params = shipped.params;
+  g_drive_sounds.volume = shipped.volume;
+  g_drive_sounds.pan_left = shipped.pan_left;
+}
+
 void drive_sounds_regenerate(unsigned which) {
   drive_sounds_lock();
   const DriveSoundParams& p = g_drive_sounds.params;

@@ -5642,10 +5642,8 @@ void imgui_render_devtools() {
     // A remote core another client controls: no step, no run or pause.
     const char* refused = nullptr;
     bool const control = target.can_control(refused);
-    // Locally the tooltips show on enabled buttons only, as before; the
-    // reason for a refused group shows on the disabled ones.
-    ImGuiHoveredFlags const hover =
-        control ? ImGuiHoveredFlags_None : ImGuiHoveredFlags_AllowWhenDisabled;
+    // On disabled buttons too: the tooltip says why they are.
+    ImGuiHoveredFlags const hover = ImGuiHoveredFlags_AllowWhenDisabled;
     if (!control) ImGui::BeginDisabled();
     if (!ctl.step_enabled) ImGui::BeginDisabled();
     if (ImGui::Button(ctl.step_in_label)) target.step_in();

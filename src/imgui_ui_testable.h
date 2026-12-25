@@ -301,11 +301,20 @@ inline DebugStepControls debug_step_controls(bool paused, bool walk_running,
   } else {
     c.run_pause_label = paused ? "Resume" : "Pause";
   }
-  c.step_in_tooltip = "Step In: one instruction, entering CALLs (F7)";
+  // The buttons of a running machine are greyed out: say what to do first.
+  bool const running = !paused && !walk_running;
+  c.step_in_tooltip = running
+                          ? "Step In: one instruction, entering CALLs (F7).\n"
+                            "Pause first (F5)."
+                          : "Step In: one instruction, entering CALLs (F7)";
   c.step_over_tooltip =
-      "Step Over: one instruction, over CALLs/RSTs (Shift+F7)";
+      running ? "Step Over: one instruction, over CALLs/RSTs (Shift+F7).\n"
+                "Pause first (F5)."
+              : "Step Over: one instruction, over CALLs/RSTs (Shift+F7)";
   c.step_out_tooltip =
-      "Step Out: run until this subroutine returns (Shift+F11)";
+      running ? "Step Out: run until this subroutine returns (Shift+F11).\n"
+                "Pause first (F5)."
+              : "Step Out: run until this subroutine returns (Shift+F11)";
   c.run_pause_tooltip = "Run / halt the CPU (F5)";
   return c;
 }

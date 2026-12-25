@@ -100,6 +100,9 @@ void drive_sounds_init(int target_sample_rate);
 // so the SDL audio thread never reads a torn buffer. Playback positions are
 // clamped to the new sizes.
 void drive_sounds_regenerate(unsigned which);
+// Puts the parameters, volume and pan back to the shipped sound. Does not
+// re-bake: call drive_sounds_regenerate(DS_ALL) for that.
+void drive_sounds_reset_tuning();
 int16_t drive_sounds_next_sample();
 // Render `frames` interleaved stereo (L,R) int16 samples of the current drive/
 // tape effects into `out` (out must hold frames*2 int16s). Applies a slight

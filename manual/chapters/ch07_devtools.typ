@@ -38,6 +38,20 @@ Scroll with the wheel or #fkey[Page Up] and #fkey[Page Down] to go anywhere in
 memory; that turns _Follow PC_ off, and ticking it again returns to the program
 counter.
 
+Step through a paused program with the buttons in the window's menu bar, or with
+these keys while a developer-tools window has the keyboard:
+
+#table(
+  columns: (auto, 1fr),
+  stroke: 0.4pt + rule-grey,
+  inset: 5pt,
+  [*Key*], [*Action*],
+  [#fkey[F5]], [Run or pause the CPC],
+  [#fkey[F7]], [Step in: run one instruction, entering calls],
+  [#fkey[Shift+F7]], [Step over: run one instruction, and a whole call as one],
+  [#fkey[Shift+F11]], [Step out: run until the current subroutine returns],
+)
+
 #figure(image("../images/devtools-disassembly.png", width: 75%), caption: [The disassembly window])
 
 == Memory hex viewer
