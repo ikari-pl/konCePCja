@@ -6909,8 +6909,13 @@ std::string handle_command(const std::string& line) {
         if (r.machine_busy) return err_with_context(409, "z80-not-idle");
         if (r.success) {
           char buf[128];
-          snprintf(buf, sizeof(buf), "OK bytes=%d start=%04X end=%04X\n",
-                   r.bytes_written, r.start_addr, r.end_addr);
+          int const len =
+              snprintf(buf, sizeof(buf), "OK bytes=%d start=%04X end=%04X",
+                       r.bytes_written, r.start_addr, r.end_addr);
+          if (!r.warnings.empty()) {
+            snprintf(buf + len, sizeof(buf) - len, " warnings=%zu",
+                     r.warnings.size());
+          }
           // Export symbols
           std::vector<std::pair<word, std::string>> exported;
           exported.reserve(r.symbols.size());
@@ -6918,7 +6923,7 @@ std::string handle_command(const std::string& line) {
             exported.emplace_back(addr, name);
           }
           g_symfile.addSymbols(exported);
-          return {buf};
+          return std::string(buf) + "\n";
         }
         char buf[64];
         snprintf(buf, sizeof(buf), "ERR asm %d errors\n",
@@ -6933,6 +6938,9 @@ std::string handle_command(const std::string& line) {
           resp += " line=" + std::to_string(e.line) + " " + e.message + "\n";
         }
         if (r.errors.empty()) resp += " no-errors";
+        for (auto& w : r.warnings) {
+          resp += "\n line=" + std::to_string(w.line) + " " + w.message;
+        }
         return resp + "\n";
       }
       if (parts[1] == "symbols") {

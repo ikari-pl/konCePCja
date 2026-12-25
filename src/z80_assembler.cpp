@@ -5,8 +5,11 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "log.h"
 #include "z80_opcode_table.h"
@@ -46,9 +49,7 @@ bool is_register(const std::string& s) {
   std::string u = to_upper(s);
   for (int i = 0; regs[i]; i++)
     if (u == regs[i]) return true;
-  // Also check (IX+*) patterns
-  return u.size() >= 4 && u[0] == '(' &&
-         (u.substr(1, 2) == "IX" || u.substr(1, 2) == "IY");
+  return false;
 }
 }  // namespace
 
@@ -56,6 +57,65 @@ bool is_register(const std::string& s) {
 namespace {
 bool is_label_char(char c) {
   return isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.';
+}
+}  // namespace
+
+// The end of the quoted text that opens at s[i], or i when none does. An
+// apostrophe right after a letter or digit belongs to the word (AF'), and one
+// with no partner is a character literal without its closing quote.
+namespace {
+size_t quoted_end(const std::string& s, size_t i) {
+  char const q = s[i];
+  if (q == '"') {
+    size_t const close = s.find(q, i + 1);
+    return close == std::string::npos ? s.size() : close + 1;
+  }
+  if (q != '\'' || (i > 0 && isalnum(static_cast<unsigned char>(s[i - 1]))))
+    return i;
+  if (i + 2 < s.size() && s[i + 2] == q) return i + 3;  // one character
+  size_t const close = s.find(q, i + 1);
+  return close == std::string::npos ? std::min(i + 2, s.size()) : close + 1;
+}
+
+// Split at every `sep` outside quotes and parentheses; the parts are trimmed.
+// Statements, operands and data items all go through here, so both passes see
+// the same ones.
+std::vector<std::string> split_top_level(const std::string& s, char sep) {
+  std::vector<std::string> parts;
+  int depth = 0;
+  size_t start = 0;
+  for (size_t i = 0; i < s.size();) {
+    if (size_t const end = quoted_end(s, i); end > i) {
+      i = end;
+      continue;
+    }
+    if (s[i] == '(') depth++;
+    if (s[i] == ')') depth--;
+    if (s[i] == sep && depth <= 0) {
+      parts.push_back(trim(s.substr(start, i - start)));
+      start = i + 1;
+    }
+    i++;
+  }
+  parts.push_back(trim(s.substr(start)));
+  return parts;
+}
+
+// Whether `item` is one quoted string and nothing else; `text` is what is
+// between the quotes.
+bool quoted_string(const std::string& item, std::string& text) {
+  if (item.size() < 2 || (item[0] != '"' && item[0] != '\'') ||
+      item.back() != item[0] || quoted_end(item, 0) != item.size())
+    return false;
+  text = item.substr(1, item.size() - 2);
+  return true;
+}
+
+// A label or symbol as the symbol table keys it: no case, and no leading dot
+// (Maxam marks a definition with it: ".loop" defines loop).
+std::string symbol_key(const std::string& name) {
+  std::string const upper = to_upper(name);
+  return upper.size() > 1 && upper[0] == '.' ? upper.substr(1) : upper;
 }
 }  // namespace
 
@@ -166,16 +226,26 @@ bool tokenize_expr(const std::string& expr, std::vector<ExprToken>& tokens,
         continue;
       }
 
-      // Character literal: 'A' or 'A
-      if (c == '\'') {
-        if (i + 1 >= expr.size()) {
+      // Character literal: 'A', 'A or "A"
+      if (c == '\'' || c == '"') {
+        size_t const end = quoted_end(expr, i);
+        if (end == i) {
+          error = std::string("unexpected character '") + c + "' in expression";
+          return false;
+        }
+        bool const closed = end - i >= 2 && expr[end - 1] == c;
+        std::string const text = expr.substr(i + 1, end - i - (closed ? 2 : 1));
+        if (!closed && (c == '"' || text.empty())) {
           error = "unterminated char literal";
           return false;
         }
-        int32_t const val = static_cast<unsigned char>(expr[i + 1]);
-        i += 2;
-        if (i < expr.size() && expr[i] == '\'') i++;  // optional closing quote
+        if (text.size() != 1) {
+          error = "expected one character between quotes";
+          return false;
+        }
+        int32_t const val = static_cast<unsigned char>(text[0]);
         tokens.push_back({ExprTokenType::NUMBER, val, ""});
+        i = end;
         continue;
       }
 
@@ -265,6 +335,19 @@ bool tokenize_expr(const std::string& expr, std::vector<ExprToken>& tokens,
       if (isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '.') {
         size_t const start = i;
         while (i < expr.size() && is_label_char(expr[i])) i++;
+        // The bitwise operators and modulo as words, where an operator fits.
+        if (!expect_value) {
+          std::string const word_op = to_upper(expr.substr(start, i - start));
+          const char* op = nullptr;
+          if (word_op == "AND") op = "&";
+          if (word_op == "OR") op = "|";
+          if (word_op == "XOR") op = "^";
+          if (word_op == "MOD") op = "%";
+          if (op != nullptr) {
+            tokens.push_back({ExprTokenType::OP, 0, op});
+            continue;
+          }
+        }
         tokens.push_back(
             {ExprTokenType::SYMBOL, 0, expr.substr(start, i - start)});
         continue;
@@ -325,13 +408,7 @@ bool Z80Assembler::eval_expr(const std::string& expr,
         return true;
       }
       if (t.type == ExprTokenType::SYMBOL) {
-        // clang-tidy FP — variable is mutated
-        // (out-param/compound-assign/loop/reference)
-        // NOLINTNEXTLINE(misc-const-correctness)
-        std::string upper;
-        for (auto c : t.text)
-          upper += static_cast<char>(toupper(static_cast<unsigned char>(c)));
-        auto it = symbols.find(upper);
+        auto it = symbols.find(symbol_key(t.text));
         if (it == symbols.end()) {
           error = "undefined symbol '" + t.text + "'";
           return false;
@@ -428,6 +505,27 @@ bool Z80Assembler::eval_expr(const std::string& expr,
 
 // ── Parser ──
 
+namespace {
+// Words other CPC assemblers act on and this one does not. Only used to say
+// so: any of them can still name a label.
+bool is_unsupported_word(const std::string& word) {
+  static const char* const words[] = {
+      "ALIGN",  "BANK",   "BRK",    "ELSE",  "ENDIF", "ENDM", "IF",
+      "IFDEF",  "IFNDEF", "INCBIN", "LET",   "LIMIT", "LIST", "INCLUDE",
+      "INSERT", "MACRO",  "MEND",   "PRINT", "READ",  "REND", "REPEAT",
+      "RUN",    "SAVE",   "WEND",   "WHILE", "WRITE", nullptr};
+  for (const char* const* w = words; *w; ++w)
+    if (word == *w) return true;
+  return false;
+}
+
+// Whether a word can start a statement, supported or not.
+bool is_statement_word(const std::string& word) {
+  return Z80Assembler::is_directive(word) || z80_is_mnemonic_keyword(word) ||
+         is_unsupported_word(word);
+}
+}  // namespace
+
 std::vector<Z80Assembler::Line> Z80Assembler::parse(const std::string& source) {
   std::vector<Line> lines;
   std::istringstream stream(source);
@@ -437,100 +535,74 @@ std::vector<Z80Assembler::Line> Z80Assembler::parse(const std::string& source) {
   while (std::getline(stream, raw_line)) {
     line_num++;
 
-    // Strip comment
-    // Be careful not to strip ; inside string literals
-    size_t comment_pos = std::string::npos;
-    bool in_string = false;
-    for (size_t i = 0; i < raw_line.size(); i++) {
-      if (raw_line[i] == '"') in_string = !in_string;
-      if (raw_line[i] == ';' && !in_string) {
-        comment_pos = i;
+    // Strip the comment, but not a ';' between quotes
+    for (size_t i = 0; i < raw_line.size();) {
+      if (raw_line[i] == ';') {
+        raw_line.resize(i);
         break;
       }
+      size_t const end = quoted_end(raw_line, i);
+      i = end > i ? end : i + 1;
     }
-    if (comment_pos != std::string::npos)
-      raw_line = raw_line.substr(0, comment_pos);
 
-    // Split on ':' for multiple statements per line
-    // But not inside parentheses (to avoid splitting "LD A,(IX+5):LD B,C")
-    // Actually, ':' as statement separator is after labels, so we handle label
-    // first
-    std::string const trimmed = trim(raw_line);
-    if (trimmed.empty()) continue;
+    std::string rest = trim(raw_line);
+    if (rest.empty()) continue;
 
     // Extract label (if any)
     std::string label;
-    std::string rest = trimmed;
+    bool bare = false;
 
-    // Label: starts at column 0, followed by optional ':'
-    // Could also start with '.'
-    if (!rest.empty() && (isalpha(static_cast<unsigned char>(rest[0])) ||
-                          rest[0] == '_' || rest[0] == '.')) {
+    if (isalpha(static_cast<unsigned char>(rest[0])) || rest[0] == '_' ||
+        rest[0] == '.') {
       size_t end = 0;
       while (end < rest.size() && is_label_char(rest[end])) end++;
       std::string const candidate = rest.substr(0, end);
+      std::string const word = to_upper(candidate);
+      std::string const after = trim(rest.substr(end));
+      std::string const next =
+          to_upper(after.substr(0, after.find_first_of(" \t:")));
 
-      // If followed by ':', it's definitely a label
-      // If followed by space and then a mnemonic, it might be a label or a
-      // mnemonic
-      if (end < rest.size() && rest[end] == ':') {
+      // "text" is also a common name: a directive only with data after it.
+      bool const operation =
+          (is_directive(word) || z80_is_mnemonic_keyword(word)) &&
+          (word != "TEXT" || (!next.empty() && !is_statement_word(next)));
+
+      if (!after.empty() && after[0] == ':' &&
+          (rest[end] == ':' || !operation)) {
+        // A colon right behind it makes it a label, whatever the word is
         label = candidate;
-        rest = trim(rest.substr(end + 1));
-      } else {
-        // Check if it's a known mnemonic keyword or directive
-        std::string const upper_cand = to_upper(candidate);
-        if (!is_directive(upper_cand) && !z80_is_mnemonic_keyword(upper_cand)) {
-          // Not a mnemonic — treat as label
-          label = candidate;
-          rest = trim(rest.substr(end));
-        }
+        rest = trim(after.substr(1));
+      } else if (!operation && (candidate[0] == '.' || after.empty() ||
+                                is_statement_word(next))) {
+        // Without one, a label stands alone or before an operation. Anything
+        // else is a misspelt or unsupported operation, reported as such.
+        label = candidate;
+        bare = after.empty() && candidate[0] != '.';
+        rest = after;
       }
     }
 
-    if (rest.empty()) {
-      // Label-only line
-      if (!label.empty()) {
-        lines.push_back({line_num, label, "", ""});
-      }
-      continue;
-    }
-
-    // Split rest into mnemonic and operands
     // Handle ':' statement separator
-    std::vector<std::string> statements;
-    {
-      size_t start = 0;
-      int paren_depth = 0;
-      bool in_str = false;
-      for (size_t i = 0; i < rest.size(); i++) {
-        if (rest[i] == '"') in_str = !in_str;
-        if (!in_str) {
-          if (rest[i] == '(') paren_depth++;
-          if (rest[i] == ')') paren_depth--;
-          if (rest[i] == ':' && paren_depth == 0) {
-            statements.push_back(trim(rest.substr(start, i - start)));
-            start = i + 1;
-          }
-        }
-      }
-      statements.push_back(trim(rest.substr(start)));
-    }
-
+    std::vector<std::string> const statements = split_top_level(rest, ':');
     for (size_t si = 0; si < statements.size(); si++) {
       const std::string& stmt = statements[si];
-      if (stmt.empty()) continue;
+      Line line;
+      line.number = line_num;
+      if (si == 0) {
+        line.label = label;
+        line.bare_label = bare;
+      }
+      if (stmt.empty() && line.label.empty()) continue;
 
       // Split into mnemonic + operands
       size_t const space_pos = stmt.find_first_of(" \t");
-      std::string mnemonic, operands;
       if (space_pos == std::string::npos) {
-        mnemonic = to_upper(stmt);
+        line.mnemonic = to_upper(stmt);
       } else {
-        mnemonic = to_upper(stmt.substr(0, space_pos));
-        operands = trim(stmt.substr(space_pos));
+        line.mnemonic = to_upper(stmt.substr(0, space_pos));
+        line.operands = trim(stmt.substr(space_pos));
       }
-
-      lines.push_back({line_num, (si == 0) ? label : "", mnemonic, operands});
+      lines.push_back(std::move(line));
     }
   }
 
@@ -542,97 +614,81 @@ std::vector<Z80Assembler::Line> Z80Assembler::parse(const std::string& source) {
 bool Z80Assembler::is_directive(const std::string& mnemonic) {
   return mnemonic == "ORG" || mnemonic == "EQU" || mnemonic == "DEFL" ||
          mnemonic == "DEFB" || mnemonic == "DB" || mnemonic == "BYTE" ||
-         mnemonic == "DEFW" || mnemonic == "DW" || mnemonic == "WORD" ||
-         mnemonic == "DEFS" || mnemonic == "DS" || mnemonic == "RMEM" ||
-         mnemonic == "END";
+         mnemonic == "DEFM" || mnemonic == "TEXT" || mnemonic == "DEFW" ||
+         mnemonic == "DW" || mnemonic == "WORD" || mnemonic == "DEFS" ||
+         mnemonic == "DS" || mnemonic == "RMEM" || mnemonic == "END" ||
+         mnemonic == "NOLIST";
 }
 
-// Count how many bytes a DEFB/DB directive will produce
 namespace {
-int count_defb_bytes(const std::string& operands) {
-  int count = 0;
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  bool in_string = false;
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  int item_count = 0;
-
-  for (char const c : operands) {
-    if (c == '"') {
-      in_string = !in_string;
-      continue;
-    }
-    if (in_string) {
-      count++;
-      continue;
-    }
-    if (c == ',') {
-      if (item_count == 0) count++;  // previous non-string item
-      item_count = 0;
-      continue;
-    }
-    if (!isspace(static_cast<unsigned char>(c))) {
-      item_count++;
-    }
-  }
-  if (!in_string && item_count > 0) count++;  // last item
-  return count;
+bool is_byte_data(const std::string& m) {
+  return m == "DEFB" || m == "DB" || m == "BYTE" || m == "DEFM" || m == "TEXT";
 }
-}  // namespace
 
-// Count commas outside strings to determine DEFW item count
-namespace {
-int count_comma_items(const std::string& operands) {
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  int count = 1;
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  bool in_string = false;
-  for (char const c : operands) {
-    if (c == '"') in_string = !in_string;
-    if (c == ',' && !in_string) count++;
+bool is_word_data(const std::string& m) {
+  return m == "DEFW" || m == "DW" || m == "WORD";
+}
+
+bool is_space(const std::string& m) {
+  return m == "DEFS" || m == "DS" || m == "RMEM";
+}
+
+// The byte for an 8-bit value, or an error when it needs more than that.
+// -256 to -1 is what ~ makes of a byte value, and the symbol table holds
+// words, so a negative symbol reads &FFxx.
+bool push_byte(int32_t val, std::vector<byte>& output, std::string& error) {
+  if ((val < -256 || val > 255) && (val < 0xFF00 || val > 0xFFFF)) {
+    error = "value " + std::to_string(val) + " does not fit in 8 bits";
+    return false;
   }
-  return count;
+  output.push_back(static_cast<byte>(val & 0xFF));
+  return true;
+}
+
+// The (IX+d) displacement byte, a signed one.
+bool push_displacement(int32_t val, std::vector<byte>& output,
+                       std::string& error) {
+  if ((val < -128 || val > 127) && (val < 0xFF80 || val > 0xFFFF)) {
+    error = "displacement " + std::to_string(val) + " is outside -128 to 127";
+    return false;
+  }
+  output.push_back(static_cast<byte>(val & 0xFF));
+  return true;
+}
+
+void push_word(int32_t val, std::vector<byte>& output) {
+  output.push_back(static_cast<byte>(val & 0xFF));
+  output.push_back(static_cast<byte>((val >> 8) & 0xFF));
 }
 }  // namespace
 
 int Z80Assembler::directive_size(const Line& line,
                                  const std::map<std::string, word>& symbols,
                                  word current_addr, std::string& error) {
-  if (line.mnemonic == "ORG" || line.mnemonic == "EQU" ||
-      line.mnemonic == "DEFL" || line.mnemonic == "END") {
-    return 0;  // no bytes emitted
-  }
-  if (line.mnemonic == "DEFB" || line.mnemonic == "DB" ||
-      line.mnemonic == "BYTE") {
-    return count_defb_bytes(line.operands);
-  }
-  if (line.mnemonic == "DEFW" || line.mnemonic == "DW" ||
-      line.mnemonic == "WORD") {
-    return count_comma_items(line.operands) * 2;
-  }
-  if (line.mnemonic == "DEFS" || line.mnemonic == "DS" ||
-      line.mnemonic == "RMEM") {
-    // First operand is count
-    std::string count_str = line.operands;
-    auto comma = count_str.find(',');
-    if (comma != std::string::npos)
-      count_str = trim(count_str.substr(0, comma));
-    int32_t count_val;
-    if (!eval_expr(count_str, symbols, current_addr, count_val, error)) {
-      // In pass 1, symbols might not be resolved yet
-      error.clear();
-      return 0;  // will be recalculated in pass 2
+  int size = 0;
+  if (is_byte_data(line.mnemonic)) {
+    std::string text;
+    for (auto const& item : split_top_level(line.operands, ',')) {
+      if (item.empty()) continue;
+      size += quoted_string(item, text) ? static_cast<int>(text.size()) : 1;
     }
-    return count_val;
+  } else if (is_word_data(line.mnemonic)) {
+    for (auto const& item : split_top_level(line.operands, ','))
+      if (!item.empty()) size += 2;
+  } else if (is_space(line.mnemonic)) {
+    int32_t count = 0;
+    if (!eval_expr(split_top_level(line.operands, ',')[0], symbols,
+                   current_addr, count, error)) {
+      error = "in DEFS count: " + error;
+      return -1;
+    }
+    if (count < 0 || count > 0x10000) {
+      error = "DEFS count " + std::to_string(count) + " is out of range";
+      return -1;
+    }
+    size = count;
   }
-  return 0;
+  return size;
 }
 
 bool Z80Assembler::encode_directive(const Line& line,
@@ -640,163 +696,93 @@ bool Z80Assembler::encode_directive(const Line& line,
                                     word current_addr,
                                     std::vector<byte>& output,
                                     std::string& error) {
-  if (line.mnemonic == "ORG" || line.mnemonic == "EQU" ||
-      line.mnemonic == "DEFL" || line.mnemonic == "END") {
-    return true;  // handled externally
-  }
+  auto const items = split_top_level(line.operands, ',');
 
-  if (line.mnemonic == "DEFB" || line.mnemonic == "DB" ||
-      line.mnemonic == "BYTE") {
-    // Parse comma-separated list of bytes and strings
-    bool in_string = false;
-    std::string current_expr;
-    for (size_t i = 0; i <= line.operands.size(); i++) {
-      char const c =
-          (i < line.operands.size()) ? line.operands[i] : ',';  // sentinel
-      if (c == '"' && !in_string) {
-        in_string = true;
+  if (is_byte_data(line.mnemonic) || is_word_data(line.mnemonic)) {
+    bool const words = is_word_data(line.mnemonic);
+    std::string text;
+    for (auto const& item : items) {
+      if (item.empty()) continue;
+      if (!words && quoted_string(item, text)) {
+        for (char const c : text) output.push_back(static_cast<byte>(c));
         continue;
       }
-      if (c == '"' && in_string) {
-        in_string = false;
-        continue;
-      }
-      if (in_string) {
-        output.push_back(static_cast<byte>(c));
-        continue;
-      }
-      if (c == ',' || i == line.operands.size()) {
-        std::string const expr = trim(current_expr);
-        current_expr.clear();
-        if (expr.empty()) continue;
-        int32_t val;
-        if (!eval_expr(expr, symbols,
-                       current_addr + static_cast<word>(output.size()), val,
-                       error)) {
-          // one-shot error-message prefix; += offers no measurable benefit.
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
-          error = "in DEFB: " + error;
-          return false;
-        }
-        output.push_back(static_cast<byte>(val & 0xFF));
-        continue;
-      }
-      current_expr += c;
-    }
-    return true;
-  }
-
-  if (line.mnemonic == "DEFW" || line.mnemonic == "DW" ||
-      line.mnemonic == "WORD") {
-    // Parse comma-separated 16-bit values
-    std::string current_expr;
-    for (size_t i = 0; i <= line.operands.size(); i++) {
-      char const c = (i < line.operands.size()) ? line.operands[i] : ',';
-      if (c == ',' || i == line.operands.size()) {
-        std::string const expr = trim(current_expr);
-        current_expr.clear();
-        if (expr.empty()) continue;
-        int32_t val;
-        if (!eval_expr(expr, symbols,
-                       current_addr + static_cast<word>(output.size()), val,
-                       error)) {
-          // one-shot error-message prefix; += offers no measurable benefit.
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
-          error = "in DEFW: " + error;
-          return false;
-        }
-        output.push_back(static_cast<byte>(val & 0xFF));
-        output.push_back(static_cast<byte>((val >> 8) & 0xFF));
-        continue;
-      }
-      current_expr += c;
-    }
-    return true;
-  }
-
-  if (line.mnemonic == "DEFS" || line.mnemonic == "DS" ||
-      line.mnemonic == "RMEM") {
-    std::string count_str = line.operands;
-    byte fill = 0;
-    auto comma = count_str.find(',');
-    if (comma != std::string::npos) {
-      std::string const fill_str = trim(count_str.substr(comma + 1));
-      count_str = trim(count_str.substr(0, comma));
-      int32_t fill_val;
-      if (!eval_expr(fill_str, symbols, current_addr, fill_val, error)) {
-        error = "in DEFS fill: " + error;
+      int32_t val = 0;
+      word const here = static_cast<word>(current_addr + output.size());
+      bool ok = eval_expr(item, symbols, here, val, error);
+      if (ok && words) push_word(val, output);
+      if (ok && !words) ok = push_byte(val, output, error);
+      if (!ok) {
+        error.insert(0, words ? "in DEFW: " : "in DEFB: ");
         return false;
       }
-      fill = static_cast<byte>(fill_val & 0xFF);
     }
-    int32_t count_val;
-    if (!eval_expr(count_str, symbols, current_addr, count_val, error)) {
-      error = "in DEFS count: " + error;
-      return false;
-    }
-    for (int i = 0; i < count_val; i++) output.push_back(fill);
     return true;
   }
 
-  error = "unknown directive " + line.mnemonic;
-  return false;
+  if (is_space(line.mnemonic)) {
+    int const count = directive_size(line, symbols, current_addr, error);
+    if (count < 0) return false;
+    int32_t fill_val = 0;
+    std::vector<byte> fill;
+    if ((items.size() > 1 &&
+         !eval_expr(items[1], symbols, current_addr, fill_val, error)) ||
+        !push_byte(fill_val, fill, error)) {
+      error = "in DEFS fill: " + error;
+      return false;
+    }
+    output.assign(static_cast<size_t>(count), fill[0]);
+    return true;
+  }
+
+  return true;  // the rest emits nothing and is handled by the passes
 }
 
 // ── Instruction encoding ──
 
 // Build a mnemonic pattern from parsed mnemonic+operands for lookup in opcode
 // table. E.g., mnemonic="LD", operands="A,(IX+5)" → tries patterns like "LD
-// A,(IX+*)" Returns the matched opcode entry and the evaluated operand values.
+// A,(IX+*)" Returns the matched opcode entry and the operand expressions.
+//
+// Matching looks only at the shape of the operands, never at their values, so
+// pass 1 measures an instruction exactly as pass 2 encodes it.
 
 namespace {
 struct OperandMatch {
-  const Z80Opcode* opcode;
-  std::vector<int32_t> operand_values;  // resolved operand values in order
+  const Z80Opcode* opcode = nullptr;
+  std::vector<std::string> operand_exprs;  // operand expressions in order
 };
-}  // namespace
 
-// Split operands by comma, respecting parentheses
-namespace {
-std::vector<std::string> split_operands(const std::string& operands) {
-  std::vector<std::string> parts;
-  if (operands.empty()) return parts;
-  int depth = 0;
-  size_t start = 0;
-  for (size_t i = 0; i < operands.size(); i++) {
-    if (operands[i] == '(') depth++;
-    if (operands[i] == ')') depth--;
-    if (operands[i] == ',' && depth == 0) {
-      parts.push_back(trim(operands.substr(start, i - start)));
-      start = i + 1;
-    }
+// The number of RST, IM, BIT, RES and SET is part of the opcode, so it is
+// looked up as the opcode table spells it. Empty when it is out of range.
+std::string opcode_number(const std::string& mnemonic, int32_t val) {
+  if (mnemonic == "RST") {
+    static const char* const vectors[] = {"00H", "08H", "10H", "18H",
+                                          "20H", "28H", "30H", "38H"};
+    return val >= 0 && val <= 0x38 && val % 8 == 0 ? vectors[val / 8] : "";
   }
-  parts.push_back(trim(operands.substr(start)));
-  return parts;
+  int32_t const last = mnemonic == "IM" ? 2 : 7;
+  return val >= 0 && val <= last ? std::to_string(val) : "";
 }
-}  // namespace
 
 // Try to match a mnemonic pattern from the opcode table.
 // The idea: take "LD A,5" → try "LD A,*" → lookup.
 // For indexed: "LD A,(IX+5)" → "LD A,(IX+*)"
 // For 16-bit immediate: "LD BC,1234" → "LD BC,**"
 // For indirect: "LD (1234),A" → "LD (**),A"
-namespace {
+// `symbols` is null when only the size is wanted.
 bool try_match_opcode(const std::string& mnemonic, const std::string& operands,
-                      const std::map<std::string, word>& symbols,
+                      const std::map<std::string, word>* symbols,
                       word current_addr, OperandMatch& match,
                       std::string& error) {
   z80_opcode_table_init();
 
-  auto ops = split_operands(operands);
-
-  // Build candidate patterns by trying to replace operand expressions with * or
-  // ** Strategy: for each operand part, try:
-  //   1. Keep as-is (register name, flag)
-  //   2. Replace with * (8-bit immediate/displacement)
-  //   3. Replace with ** (16-bit immediate/address)
-  //   4. For (expr), try (**) and (*)
-  //   5. For (IX+expr), try (IX+*)
-  //   6. For (IY+expr), try (IY+*)
+  if (!z80_is_mnemonic_keyword(mnemonic)) {
+    error = is_unsupported_word(mnemonic)
+                ? mnemonic + " is not supported by this assembler"
+                : "unknown instruction: " + mnemonic;
+    return false;
+  }
 
   // First, try the mnemonic alone (no operands — NOP, RET, HALT, etc.)
   if (operands.empty()) {
@@ -805,112 +791,79 @@ bool try_match_opcode(const std::string& mnemonic, const std::string& operands,
       match.opcode = results[0];
       return true;
     }
-    error = "unknown instruction: " + mnemonic;
+    error = "missing operand: " + mnemonic;
     return false;
   }
+
+  auto ops = split_top_level(operands, ',');
 
   // Generate all possible patterns
   struct PatternOp {
     std::string pattern;  // the text for this operand in the lookup pattern
-    int32_t value;        // evaluated value (if this operand has one)
-    bool has_value;       // whether this operand contributes an operand byte
+    std::string expr;     // its value, when it contributes an operand byte
   };
 
   // For each operand, generate possible replacements
   std::vector<std::vector<PatternOp>> candidates;
   for (auto& op_str : ops) {
     std::vector<PatternOp> alts;
-    std::string upper_op = to_upper(op_str);
+    std::string const upper_op = to_upper(op_str);
 
     // 1. As-is (for register names, conditions like NZ, Z, NC, C, PO, PE, P, M)
-    alts.push_back({upper_op, 0, false});
+    alts.push_back({upper_op, ""});
 
-    // 2. Check for (IX+expr) or (IY+expr)
-    if (upper_op.size() >= 5 && upper_op[0] == '(' &&
-        (upper_op.substr(1, 2) == "IX" || upper_op.substr(1, 2) == "IY")) {
-      std::string const reg = upper_op.substr(1, 2);
-      // Find the +/- sign
-      size_t const sign_pos = 3;
-      if (sign_pos < upper_op.size() && upper_op[sign_pos] == '+') {
-        // (IX+expr) → (IX+*)
-        std::string const expr_part =
-            op_str.substr(4, op_str.size() - 5);  // strip (IX+ and )
-        int32_t val;
-        std::string eval_err;
-        if (Z80Assembler::eval_expr(expr_part, symbols, current_addr, val,
-                                    eval_err)) {
-          alts.push_back({"(" + reg + "+*)", val, true});
-        }
-      } else if (sign_pos < upper_op.size() && upper_op[sign_pos] == '-') {
-        // (IX-expr) → (IX+*) with negated value
-        std::string const expr_part = op_str.substr(4, op_str.size() - 5);
-        int32_t val;
-        std::string eval_err;
-        if (Z80Assembler::eval_expr(expr_part, symbols, current_addr, val,
-                                    eval_err)) {
-          alts.push_back({"(" + reg + "+*)", -val, true});
-        }
-      } else if (upper_op.back() == ')') {
-        // (IX) with no displacement → (IX+*) with 0
-        alts.push_back({"(" + reg + "+*)", 0, true});
+    if (candidates.empty() &&
+        (mnemonic == "RST" || mnemonic == "IM" || mnemonic == "BIT" ||
+         mnemonic == "RES" || mnemonic == "SET")) {
+      // 2. A number that selects the opcode; any of them has the same size
+      int32_t val = 0;
+      if (symbols != nullptr &&
+          !Z80Assembler::eval_expr(op_str, *symbols, current_addr, val, error))
+        return false;
+      std::string const number = opcode_number(mnemonic, val);
+      if (number.empty()) {
+        error = mnemonic + " cannot take " + std::to_string(val);
+        return false;
       }
-    }
-
-    // 3. Check for (expr) — indirect addressing
-    if (upper_op.size() >= 3 && upper_op[0] == '(' && upper_op.back() == ')') {
-      std::string const inner = op_str.substr(1, op_str.size() - 2);
+      alts.push_back({number, ""});
+    } else if (upper_op.size() >= 3 && upper_op[0] == '(' &&
+               upper_op.back() == ')') {
+      std::string const inner = trim(op_str.substr(1, op_str.size() - 2));
       std::string const upper_inner = to_upper(inner);
-      // Skip if it's a register indirect: (HL), (BC), (DE), (SP), (C), (IX),
-      // (IY)
-      if (upper_inner != "HL" && upper_inner != "BC" && upper_inner != "DE" &&
-          upper_inner != "SP" && upper_inner != "C" &&
-          upper_inner.substr(0, 2) != "IX" &&
-          upper_inner.substr(0, 2) != "IY") {
-        int32_t val;
-        std::string eval_err;
-        if (Z80Assembler::eval_expr(inner, symbols, current_addr, val,
-                                    eval_err)) {
-          alts.push_back({"(**)", val, true});
-          alts.push_back({"(*)", val, true});
-        }
+      std::string const reg = upper_inner.substr(0, 2);
+      std::string const offset = inner.size() > 2 ? trim(inner.substr(2)) : "";
+      if ((reg == "IX" || reg == "IY") &&
+          (offset.empty() || offset[0] == '+' || offset[0] == '-')) {
+        // 3. (IX+expr), (IX-expr), or (IX) with no displacement. The sign is
+        // part of the expression.
+        alts.push_back({"(" + reg + "+*)", offset.empty() ? "0" : offset});
+      } else if (upper_inner != "HL" && upper_inner != "BC" &&
+                 upper_inner != "DE" && upper_inner != "SP" &&
+                 upper_inner != "C") {
+        // 4. (expr) — indirect addressing
+        alts.push_back({"(**)", inner});
+        alts.push_back({"(*)", inner});
       }
+    } else if (!upper_op.empty() && upper_op[0] != '(' &&
+               !is_register(upper_op)) {
+      // 5. Numeric expression → * or **
+      alts.push_back({"*", op_str});
+      alts.push_back({"**", op_str});
     }
 
-    // 4. Try as numeric expression → * or **
-    if (!upper_op.empty() && upper_op[0] != '(') {
-      // Not a register?
-      if (!is_register(upper_op)) {
-        int32_t val;
-        std::string eval_err;
-        if (Z80Assembler::eval_expr(op_str, symbols, current_addr, val,
-                                    eval_err)) {
-          alts.push_back({"*", val, true});
-          alts.push_back({"**", val, true});
-        }
-      }
-    }
-
-    candidates.push_back(alts);
+    candidates.push_back(std::move(alts));
   }
 
   // Try all combinations of candidate patterns
-  // For 1 operand: try each alt
-  // For 2 operands: try each alt[0] × alt[1]
-  // For 3 operands: rare but possible (e.g. "ld (ix+*),*" has 3 parts after
-  // split)
-
   auto try_lookup = [&](const std::string& pattern,
                         const std::vector<PatternOp>& selected) -> bool {
     auto& results = z80_asm_lookup(pattern);
     if (results.empty()) return false;
 
-    // Collect operand values in order
-    std::vector<int32_t> vals;
-    for (auto& sel : selected) {
-      if (sel.has_value) vals.push_back(sel.value);
-    }
     match.opcode = results[0];
-    match.operand_values = vals;
+    match.operand_exprs.clear();
+    for (auto& sel : selected)
+      if (!sel.expr.empty()) match.operand_exprs.push_back(sel.expr);
     return true;
   };
 
@@ -947,61 +900,9 @@ bool try_match_opcode(const std::string& mnemonic, const std::string& operands,
 int Z80Assembler::instruction_size(const std::string& mnemonic,
                                    const std::string& operands,
                                    std::string& error) {
-  // Quick approach: try to match and use the opcode entry's length field
   OperandMatch match;
-  std::map<std::string, word> const dummy_syms;
-  // Use a dummy match — if symbols aren't resolved, we can still determine
-  // size from the pattern if we try with 0 for unknown values
-  if (try_match_opcode(mnemonic, operands, dummy_syms, 0, match, error)) {
-    return match.opcode->length;
-  }
-  // If match failed (probably forward ref), try heuristic
-  // Most instructions are 1-4 bytes. For forward refs, we need at least
-  // the mnemonic to guess size. Clear error — we'll catch real errors in
-  // pass 2.
-  error.clear();
-
-  // Try all patterns with dummy values substituted
-  // Replace any non-register operand with a number
-  auto ops = split_operands(operands);
-  std::string new_operands;
-  for (size_t i = 0; i < ops.size(); i++) {
-    if (i > 0) new_operands += ",";
-    std::string upper = to_upper(ops[i]);
-    if (is_register(upper) || upper == "NZ" || upper == "Z" || upper == "NC" ||
-        upper == "C" || upper == "PO" || upper == "PE" || upper == "P" ||
-        upper == "M" || upper == "(C)" || upper == "(HL)" || upper == "(BC)" ||
-        upper == "(DE)" || upper == "(SP)") {
-      new_operands += upper;
-    } else if (upper[0] == '(' &&
-               (upper.substr(1, 2) == "IX" || upper.substr(1, 2) == "IY")) {
-      new_operands += upper.substr(0, 3) + "+0)";
-    } else if (upper[0] == '(') {
-      new_operands += "(0)";
-    } else {
-      new_operands += "0";
-    }
-  }
-
-  // Create a dummy symbol table with the missing symbols set to 0
-  std::map<std::string, word> dummy_with_zeros;
-  for (auto& op : ops) {
-    std::string t = trim(op);
-    if (!t.empty() && (isalpha(static_cast<unsigned char>(t[0])) ||
-                       t[0] == '_' || t[0] == '.')) {
-      if (!is_register(to_upper(t))) {
-        dummy_with_zeros[to_upper(t)] = 0;
-      }
-    }
-  }
-
-  if (try_match_opcode(mnemonic, new_operands, dummy_with_zeros, 0, match,
-                       error)) {
-    error.clear();
-    return match.opcode->length;
-  }
-  error.clear();
-  return 0;  // unknown — will be caught in pass 2
+  if (!try_match_opcode(mnemonic, operands, nullptr, 0, match, error)) return 0;
+  return match.opcode->length;
 }
 
 bool Z80Assembler::encode_instruction(
@@ -1012,11 +913,18 @@ bool Z80Assembler::encode_instruction(
   // (out-param/compound-assign/loop/reference)
   // NOLINTNEXTLINE(misc-const-correctness)
   OperandMatch match;
-  if (!try_match_opcode(mnemonic, operands, symbols, current_addr, match,
+  if (!try_match_opcode(mnemonic, operands, &symbols, current_addr, match,
                         error))
     return false;
 
   auto* op = match.opcode;
+
+  std::vector<int32_t> values;
+  for (auto const& expr : match.operand_exprs) {
+    int32_t val = 0;
+    if (!eval_expr(expr, symbols, current_addr, val, error)) return false;
+    values.push_back(val);
+  }
 
   // Emit prefix bytes
   switch (op->prefix) {
@@ -1046,11 +954,11 @@ bool Z80Assembler::encode_instruction(
 
   // For DDCB/FDCB: displacement comes BEFORE the opcode byte
   if (op->prefix == OpcodePrefix::DDCB || op->prefix == OpcodePrefix::FDCB) {
-    if (match.operand_values.empty()) {
+    if (values.empty()) {
       error = "DDCB/FDCB instruction missing displacement";
       return false;
     }
-    output.push_back(static_cast<byte>(match.operand_values[0] & 0xFF));
+    if (!push_displacement(values[0], output, error)) return false;
     output.push_back(op->opcode);
     return true;
   }
@@ -1059,43 +967,36 @@ bool Z80Assembler::encode_instruction(
   output.push_back(op->opcode);
 
   // Emit operand bytes
-  if (op->is_relative && !match.operand_values.empty()) {
-    // Relative jump: compute offset from (current_addr + instruction_length)
-    int32_t const target = match.operand_values[0];
-    int32_t const offset = target - (current_addr + op->length);
+  if (op->is_relative && !values.empty()) {
+    // Relative jump: compute offset from (current_addr + instruction_length).
+    // Addresses wrap at 64K, so &0000 can jump back to &FFFE.
+    int32_t const offset =
+        static_cast<int16_t>(values[0] - (current_addr + op->length));
     if (offset < -128 || offset > 127) {
       error = "relative jump out of range (" + std::to_string(offset) + ")";
       return false;
     }
     output.push_back(static_cast<byte>(offset & 0xFF));
-  } else {
-    // Non-relative operands
-    size_t val_idx = 0;
-    // Count *'s in mnemonic to determine operand layout
-    const char* m = op->mnemonic;
-    while (*m) {
-      if (*m == '*' && *(m + 1) == '*') {
-        // 16-bit operand
-        if (val_idx >= match.operand_values.size()) {
-          error = "missing operand value";
-          return false;
-        }
-        int32_t const val = match.operand_values[val_idx++];
-        output.push_back(static_cast<byte>(val & 0xFF));
-        output.push_back(static_cast<byte>((val >> 8) & 0xFF));
-        m += 2;
-      } else if (*m == '*') {
-        // 8-bit operand
-        if (val_idx >= match.operand_values.size()) {
-          error = "missing operand value";
-          return false;
-        }
-        int32_t const val = match.operand_values[val_idx++];
-        output.push_back(static_cast<byte>(val & 0xFF));
-        m++;
-      } else {
-        m++;
-      }
+    return true;
+  }
+
+  // Non-relative operands: the *'s in the mnemonic give the operand layout
+  size_t val_idx = 0;
+  const char* const start = op->mnemonic;
+  for (const char* m = start; *m; m++) {
+    if (*m != '*') continue;
+    if (val_idx >= values.size()) {
+      error = "missing operand value";
+      return false;
+    }
+    int32_t const val = values[val_idx++];
+    if (*(m + 1) == '*') {
+      push_word(val, output);
+      m++;
+    } else if (m > start && *(m - 1) == '+') {
+      if (!push_displacement(val, output, error)) return false;
+    } else if (!push_byte(val, output, error)) {
+      return false;
     }
   }
 
@@ -1107,245 +1008,254 @@ bool Z80Assembler::encode_instruction(
 bool Z80Assembler::pass1(std::vector<Line>& lines,
                          std::map<std::string, word>& symbols,
                          std::vector<AsmError>& errors) {
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  word current_addr = 0;
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  bool hit_end = false;
-
+  // The size of an instruction does not depend on any symbol.
   for (auto& line : lines) {
-    if (hit_end) break;
-
-    // Handle label
-    if (!line.label.empty()) {
-      std::string const upper_label = to_upper(line.label);
-      if (line.mnemonic == "EQU" || line.mnemonic == "DEFL") {
-        // Value will be set by EQU/DEFL handling below
-      } else {
-        if (symbols.count(upper_label) && line.mnemonic != "DEFL") {
-          errors.push_back({line.number, "duplicate label: " + line.label});
-        } else {
-          symbols[upper_label] = current_addr;
-        }
-      }
-    }
-
-    if (line.mnemonic.empty()) continue;
-
-    // Handle directives
-    if (line.mnemonic == "ORG") {
-      int32_t val;
-      std::string err;
-      if (eval_expr(line.operands, symbols, current_addr, val, err)) {
-        current_addr = static_cast<word>(val);
-      } else {
-        errors.push_back({line.number, "ORG: " + err});
-      }
-      continue;
-    }
-
-    if (line.mnemonic == "EQU") {
-      int32_t val;
-      std::string err;
-      if (eval_expr(line.operands, symbols, current_addr, val, err)) {
-        std::string const upper_label = to_upper(line.label);
-        if (!upper_label.empty()) {
-          symbols[upper_label] = static_cast<word>(val);
-        }
-      } else {
-        // Might have forward ref — defer to pass 2
-      }
-      continue;
-    }
-
-    if (line.mnemonic == "DEFL") {
-      int32_t val;
-      std::string err;
-      if (eval_expr(line.operands, symbols, current_addr, val, err)) {
-        std::string const upper_label = to_upper(line.label);
-        if (!upper_label.empty()) {
-          symbols[upper_label] = static_cast<word>(val);
-        }
-      }
-      continue;
-    }
-
-    if (line.mnemonic == "END") {
-      hit_end = true;
-      continue;
-    }
-
-    // Calculate size
-    std::string err;
-    int size = 0;
-    if (is_directive(line.mnemonic)) {
-      size = directive_size(line, symbols, current_addr, err);
-    } else {
-      size = instruction_size(line.mnemonic, line.operands, err);
-    }
-    if (size < 0) {
-      errors.push_back({line.number, err});
-      continue;
-    }
-    current_addr += static_cast<word>(size);
+    if (!line.mnemonic.empty() && !is_directive(line.mnemonic))
+      line.size = instruction_size(line.mnemonic, line.operands, line.error);
   }
 
-  return errors.empty();
+  // An EQU, ORG or DEFS may use a name defined further down, so the lines are
+  // placed again, each time with the names of the round before, until nothing
+  // moves. Resolving one more name always buys another round.
+  int rounds_left = 32;
+  size_t fewest = SIZE_MAX;
+  for (;;) {
+    std::map<std::string, word> const before = symbols;
+    errors.clear();
+    size_t const unresolved = place_lines(lines, symbols, errors);
+    if (symbols == before) return true;
+    if (unresolved < fewest) {
+      fewest = unresolved;
+      continue;
+    }
+    if (--rounds_left > 0) continue;
+
+    // Two lines that push each other around, e.g. a DEFS sized by a label
+    // behind it.
+    errors.clear();
+    for (auto const& line : lines) {
+      auto const now = symbols.find(symbol_key(line.label));
+      if (now == symbols.end()) continue;
+      auto const then = before.find(now->first);
+      if (then == before.end() || then->second != now->second) {
+        errors.push_back(
+            {line.number, "the value of " + line.label + " depends on itself"});
+        break;
+      }
+    }
+    return false;
+  }
 }
 
-bool Z80Assembler::pass2(const std::vector<Line>& lines,
-                         const std::map<std::string, word>& symbols,
-                         std::vector<AsmError>& errors,
-                         std::vector<std::pair<word, byte>>* writes,
-                         word& start_addr, word& end_addr, int& bytes_written) {
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  word current_addr = 0;
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  bool first_byte = true;
-  start_addr = 0;
-  end_addr = 0;
-  bytes_written = 0;
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  bool hit_end = false;
+size_t Z80Assembler::place_lines(std::vector<Line>& lines,
+                                 std::map<std::string, word>& symbols,
+                                 std::vector<AsmError>& errors) {
+  std::map<std::string, std::string> defined;  // name -> EQU, DEFL or label
+  std::int64_t addr = 0;
+  size_t unresolved = 0;
 
   for (auto& line : lines) {
-    if (hit_end) break;
-    if (line.mnemonic.empty()) continue;
+    line.bad = false;
+    auto fail = [&](const std::string& message) {
+      errors.push_back({line.number, message});
+      line.bad = true;
+    };
 
-    // Handle ORG
+    std::string err;
+    bool const constant = line.mnemonic == "EQU" || line.mnemonic == "DEFL";
+    word const here = static_cast<word>(addr);
+    int32_t value = here;
+    if (constant) {
+      if (line.label.empty()) {
+        fail(line.mnemonic + " needs a name in front of it");
+        continue;
+      }
+      if (!eval_expr(line.operands, symbols, here, value, err)) {
+        fail(line.mnemonic + ": " + err);
+        unresolved++;
+        continue;
+      }
+    }
+
+    if (!line.label.empty()) {
+      std::string const key = symbol_key(line.label);
+      std::string const kind = constant ? line.mnemonic : "label";
+      auto const [it, is_new] = defined.emplace(key, kind);
+      // Only DEFL gives a name a second value.
+      if (is_new || (kind == "DEFL" && it->second == kind)) {
+        symbols[key] = static_cast<word>(value);
+      } else if (kind != "EQU" || it->second != kind ||
+                 symbols[key] != static_cast<word>(value)) {
+        fail("duplicate label: " + line.label);
+      }
+    }
+    if (line.mnemonic == "END") break;
+    if (line.mnemonic.empty() || constant) continue;
+
     if (line.mnemonic == "ORG") {
-      int32_t val;
-      std::string err;
-      if (eval_expr(line.operands, symbols, current_addr, val, err)) {
-        current_addr = static_cast<word>(val);
+      if (eval_expr(line.operands, symbols, here, value, err)) {
+        addr = static_cast<word>(value);
+      } else {
+        fail("ORG: " + err);
+        unresolved++;
       }
       continue;
     }
 
-    // Skip EQU/DEFL/END (no output)
-    if (line.mnemonic == "EQU" || line.mnemonic == "DEFL") continue;
-    if (line.mnemonic == "END") {
-      hit_end = true;
+    if (is_directive(line.mnemonic)) {
+      line.size = directive_size(line, symbols, here, err);
+      if (line.size < 0) {
+        fail(err);
+        unresolved++;
+        line.size = 0;
+      }
+    } else if (line.size == 0) {
+      fail(line.error);
+    }
+    addr += line.size;
+  }
+
+  return unresolved;
+}
+
+void Z80Assembler::pass2(const std::vector<Line>& lines,
+                         std::map<std::string, word> symbols, AsmResult& result,
+                         std::vector<std::pair<word, byte>>& writes) {
+  std::int64_t addr = 0;
+  bool past_end = false;  // reported once for each ORG
+
+  for (auto const& line : lines) {
+    if (line.mnemonic == "END") break;
+    if (line.mnemonic.empty() || line.mnemonic == "EQU") continue;
+    if (line.bad) {
+      // Reported in pass 1
+      addr += line.size;
+      continue;
+    }
+
+    std::string err;
+    word const here = static_cast<word>(addr);
+    if (line.mnemonic == "ORG" || line.mnemonic == "DEFL") {
+      int32_t val = 0;
+      if (!eval_expr(line.operands, symbols, here, val, err)) {
+        result.errors.push_back({line.number, line.mnemonic + ": " + err});
+      } else if (line.mnemonic == "DEFL") {
+        symbols[symbol_key(line.label)] = static_cast<word>(val);
+      } else {
+        addr = static_cast<word>(val);
+        past_end = false;
+      }
       continue;
     }
 
     // Encode
     std::vector<byte> output;
-    std::string err;
-    bool ok;
-
-    if (is_directive(line.mnemonic)) {
-      ok = encode_directive(line, symbols, current_addr, output, err);
-    } else {
-      ok = encode_instruction(line.mnemonic, line.operands, symbols,
-                              current_addr, output, err);
+    bool ok = is_directive(line.mnemonic)
+                  ? encode_directive(line, symbols, here, output, err)
+                  : encode_instruction(line.mnemonic, line.operands, symbols,
+                                       here, output, err);
+    if (ok && output.size() != static_cast<size_t>(line.size)) {
+      // Every label after this line would be wrong.
+      err = "measured as " + std::to_string(line.size) +
+            " bytes but encoded as " + std::to_string(output.size());
+      ok = false;
+    }
+    if (ok && !output.empty() && !past_end && addr + line.size > 0x10000) {
+      err = "the code runs past &FFFF";
+      past_end = true;
+      ok = false;
     }
 
     if (!ok) {
-      errors.push_back({line.number, err});
-      // Still need to advance address — try to estimate size
-      std::string dummy_err;
-      int const size =
-          is_directive(line.mnemonic)
-              ? directive_size(line, symbols, current_addr, dummy_err)
-              : instruction_size(line.mnemonic, line.operands, dummy_err);
-      current_addr += static_cast<word>(std::max(size, 1));
-      continue;
+      result.errors.push_back({line.number, err});
+    } else if (!output.empty()) {
+      if (writes.empty()) result.start_addr = here;
+      word at = here;
+      for (byte const b : output) writes.emplace_back(at++, b);
+      result.end_addr = at;
     }
-
-    // Write output bytes
-    if (!output.empty()) {
-      if (first_byte) {
-        start_addr = current_addr;
-        first_byte = false;
-      }
-      for (byte const b : output) {
-        if (writes != nullptr) writes->emplace_back(current_addr, b);
-        current_addr++;
-        bytes_written++;
-      }
-      end_addr = current_addr;
-    }
+    addr += line.size;
   }
+}
 
-  return errors.empty();
+namespace {
+// The words of an operand field outside quotes, as symbol keys.
+void collect_words(const std::string& operands, std::set<std::string>& words) {
+  for (size_t i = 0; i < operands.size();) {
+    size_t end = quoted_end(operands, i);
+    if (end == i) {
+      while (end < operands.size() && is_label_char(operands[end])) end++;
+      if (end > i) words.insert(symbol_key(operands.substr(i, end - i)));
+    }
+    i = std::max(end, i + 1);
+  }
+}
+}  // namespace
+
+// A word alone on a line is a label, and so is a misspelt "exz".
+void Z80Assembler::find_stray_labels(const std::vector<Line>& lines,
+                                     std::vector<AsmError>& warnings) {
+  std::set<std::string> used;
+  for (auto const& line : lines) collect_words(line.operands, used);
+  for (auto const& line : lines) {
+    if (line.mnemonic == "END") break;
+    if (line.bare_label && used.count(symbol_key(line.label)) == 0)
+      warnings.push_back(
+          {line.number, "warning: nothing uses the label '" + line.label +
+                            "' (add a ':' if it is not a typing mistake)"});
+  }
+}
+
+AsmResult Z80Assembler::build(const std::string& source,
+                              std::vector<std::pair<word, byte>>& writes) {
+  z80_opcode_table_init();
+
+  AsmResult result;
+  result.success = false;
+  result.start_addr = 0;
+  result.end_addr = 0;
+  result.bytes_written = 0;
+
+  auto lines = parse(source);
+
+  // Pass 1: resolve labels
+  if (!pass1(lines, result.symbols, result.errors)) return result;
+  find_stray_labels(lines, result.warnings);
+
+  // Pass 2: encode. It runs after errors too, to report all of them at once.
+  pass2(lines, result.symbols, result, writes);
+  std::stable_sort(
+      result.errors.begin(), result.errors.end(),
+      [](const AsmError& a, const AsmError& b) { return a.line < b.line; });
+
+  result.success = result.errors.empty();
+  if (result.success) result.bytes_written = static_cast<int>(writes.size());
+  return result;
 }
 
 // ── Public API ──
 
 AsmResult Z80Assembler::assemble(const std::string& source,
                                  const AsmCommit& commit) {
-  z80_opcode_table_init();
-
-  AsmResult result;
-  result.success = false;
-  result.start_addr = 0;
-  result.end_addr = 0;
-  result.bytes_written = 0;
-
-  auto lines = parse(source);
-  if (lines.empty()) {
-    result.success = true;
-    return result;
-  }
-
-  // Pass 1: resolve labels
-  if (!pass1(lines, result.symbols, result.errors)) {
-    return result;
-  }
-
-  // Pass 2: encode, then write what was encoded as one change
   std::vector<std::pair<word, byte>> writes;
-  bool const encoded =
-      pass2(lines, result.symbols, result.errors, &writes, result.start_addr,
-            result.end_addr, result.bytes_written);
-  if (!writes.empty() && !commit(writes.size(), [&writes] {
+  AsmResult result = build(source, writes);
+
+  // All of the program or none of it: half would replace a working routine
+  // with one that has holes.
+  if (!result.success || writes.empty()) return result;
+
+  if (!commit(writes.size(), [&writes] {
         for (auto const& [addr, b] : writes) z80_write_mem(addr, b);
       })) {
+    result.success = false;
     result.bytes_written = 0;
     result.machine_busy = true;
     result.errors.push_back({0, "the machine is busy: nothing was written"});
-    return result;
   }
-  if (!encoded) return result;
-
-  result.success = true;
   return result;
 }
 
 AsmResult Z80Assembler::check(const std::string& source) {
-  z80_opcode_table_init();
-
-  AsmResult result;
-  result.success = false;
-  result.start_addr = 0;
-  result.end_addr = 0;
-  result.bytes_written = 0;
-
-  auto lines = parse(source);
-  if (lines.empty()) {
-    result.success = true;
-    return result;
-  }
-
-  if (!pass1(lines, result.symbols, result.errors)) {
-    return result;
-  }
-
-  if (!pass2(lines, result.symbols, result.errors, nullptr, result.start_addr,
-             result.end_addr, result.bytes_written)) {
-    return result;
-  }
-
-  result.success = true;
-  return result;
+  std::vector<std::pair<word, byte>> writes;
+  return build(source, writes);
 }

@@ -2,8 +2,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstring>
+#include <initializer_list>
 #include <map>
 #include <string>
+#include <vector>
 
 #include "koncepcja.h"
 #include "z80_opcode_table.h"
@@ -489,6 +493,359 @@ TEST_F(Z80AssemblerTest, ExchangeInstructions) {
   auto r = assemble("org &4000\nex af,af'\nexx\nex de,hl\n");
   EXPECT_TRUE(r.success) << (r.errors.empty() ? "" : r.errors[0].message);
   expect_bytes(0x4000, {0x08, 0xD9, 0xEB});
+}
+
+// ── Both passes agree on every size ──
+
+// Assembles `line` with a label right behind it, and expects the label to sit
+// where the bytes end.
+#define EXPECT_MEASURED(line)                                                  \
+  do {                                                                         \
+    std::string const source_ = std::string("n equ 2\norg &4000\n") + (line) + \
+                                "\nafter: ds later\n"                          \
+                                "later equ 1\n";                               \
+    auto const r_ = check(source_);                                            \
+    ASSERT_TRUE(r_.success)                                                    \
+        << (line) << ": " << (r_.errors.empty() ? "" : r_.errors[0].message);  \
+    EXPECT_EQ(r_.symbols.at("AFTER"), 0x4000 + r_.bytes_written - 1)           \
+        << (line);                                                             \
+  } while (0)
+
+TEST_F(Z80AssemblerTest, EveryInstructionIsMeasuredAsItIsEncoded) {
+  // Each form of the opcode table, with a number, an EQU and a name defined
+  // further down as its operand.
+  for (int i = 0; i < g_z80_opcode_count; i++) {
+    for (const char* operand : {"2", "n", "later", "n*2+1", "'A'"}) {
+      std::string line = g_z80_opcodes[i].mnemonic;
+      std::string const value = g_z80_opcodes[i].is_relative
+                                    ? std::string(operand) + "-n+$"
+                                    : operand;
+      for (size_t p = line.find('*'); p != std::string::npos;
+           p = line.find('*', p + value.size()))
+        line.replace(p, line.compare(p, 2, "**") == 0 ? 2 : 1, value);
+      EXPECT_MEASURED(line);
+      if (HasFatalFailure()) return;
+    }
+  }
+}
+
+TEST_F(Z80AssemblerTest, EveryOtherAddressingFormIsMeasuredAsItIsEncoded) {
+  for (const char* line : {"ld a,(ix)",
+                           "ld a,(ix-1)",
+                           "ld a,(ix-n)",
+                           "ld a,(ix + n)",
+                           "ld (iy+later),n",
+                           "ld (iy-later),later",
+                           "ld (ix+n),a",
+                           "inc (ix+n)",
+                           "set n,(ix+n)",
+                           "res later,(iy-n),b",
+                           "bit n,a",
+                           "bit n+1,(hl)",
+                           "rst 0",
+                           "rst 56",
+                           "rst &38",
+                           "rst n*4",
+                           "im n",
+                           "jp (ix)",
+                           "jr $",
+                           "jr nz,after",
+                           "djnz after",
+                           "call nz,after",
+                           "ld a,(after)",
+                           "ld (after),hl",
+                           "ld bc,(after)",
+                           "in a,(n)",
+                           "out (n),a",
+                           "cp \"A\"",
+                           "cp ';'",
+                           "ld a,','",
+                           "ld a,':'",
+                           "ld hl,';'",
+                           "ex af,af'",
+                           "ex af,af' : cp 'A'"}) {
+    EXPECT_MEASURED(line);
+  }
+}
+
+TEST_F(Z80AssemblerTest, EveryDirectiveIsMeasuredAsItIsEncoded) {
+  for (const char* line : {"db 1",
+                           "db 1,2,3,4",
+                           "db \"AB\"",
+                           "db \"AB\",0",
+                           "db \"AB\",13,10",
+                           "db 1,\"AB\",2,'C'",
+                           "db 'Hello',0",
+                           "db \"a,b\",\"c;d\",\"e:f\"",
+                           "db \"it's\",','",
+                           "db ',',';'",
+                           "db \"\"",
+                           "db \"A\"+128",
+                           "db n,later",
+                           "db (n+1)*2,3",
+                           "db 1,",
+                           "defb 1,2",
+                           "byte 1,2",
+                           "defm \"abc\"",
+                           "text \"abc\",0",
+                           "dw 1",
+                           "dw 1,2,3",
+                           "dw after,n",
+                           "dw \"A\",','",
+                           "dw 1,",
+                           "defw 1,2",
+                           "word 1,2",
+                           "ds 4",
+                           "ds n",
+                           "ds later+3",
+                           "ds 4,\",\"",
+                           "ds n,later",
+                           "ds 0",
+                           "defs 3",
+                           "rmem 3",
+                           "nolist",
+                           "db 1:dw 2:db 3,4",
+                           "x: db 1,2"}) {
+    EXPECT_MEASURED(line);
+  }
+}
+
+TEST_F(Z80AssemblerTest, LabelsBehindDataLists) {
+  auto r = assemble(
+      "org &4000\n"
+      "ld hl,msg\n"
+      "ld de,tbl2\n"
+      "ret\n"
+      "tbl: db 1,2,3,4\n"
+      "tbl2: db 9\n"
+      "msg: db 65,0\n");
+  ASSERT_TRUE(r.success);
+  EXPECT_EQ(r.symbols["TBL2"], 0x400B);
+  EXPECT_EQ(r.symbols["MSG"], 0x400C);
+  expect_bytes(
+      0x4000, {0x21, 0x0C, 0x40, 0x11, 0x0B, 0x40, 0xC9, 1, 2, 3, 4, 9, 65, 0});
+}
+
+TEST_F(Z80AssemblerTest, LabelsBehindSymbolicIndexOffsets) {
+  auto r = assemble(
+      "hp equ 2\n"
+      "org &4000\n"
+      "ld a,(ix+hp)\n"
+      "jr z,dead\n"
+      "ld (ix+hp),a\n"
+      "dead: ret\n");
+  ASSERT_TRUE(r.success);
+  EXPECT_EQ(r.symbols["DEAD"], 0x4008);
+  expect_bytes(0x4000, {0xDD, 0x7E, 0x02, 0x28, 0x03, 0xDD, 0x77, 0x02, 0xC9});
+}
+
+TEST_F(Z80AssemblerTest, IndexDisplacementForms) {
+  auto r = assemble(
+      "minus equ -3\n"
+      "ixsave equ &1234\n"
+      "org &4000\n"
+      "ld a,(ix + 5)\n"
+      "ld a,(ix-2+1)\n"
+      "ld a,(ix+minus)\n"
+      "ld a,(ixsave)\n");
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  expect_bytes(0x4000, {0xDD, 0x7E, 0x05, 0xDD, 0x7E, 0xFF, 0xDD, 0x7E, 0xFD,
+                        0x3A, 0x34, 0x12});
+}
+
+// ── Names defined further down, and DEFL ──
+
+TEST_F(Z80AssemblerTest, DeflChangesFromLineToLine) {
+  auto r = assemble("org &4000\nx defl 1\ndb x\nx defl x+1\ndb x\n");
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  expect_bytes(0x4000, {1, 2});
+}
+
+TEST_F(Z80AssemblerTest, DefsCountDefinedFurtherDown) {
+  auto r = assemble("org &4000\nds size\nafter: dw after\nsize equ 4\n");
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  EXPECT_EQ(r.symbols["AFTER"], 0x4004);
+  expect_bytes(0x4000, {0, 0, 0, 0, 0x04, 0x40});
+}
+
+TEST_F(Z80AssemblerTest, EquOfNamesDefinedFurtherDown) {
+  auto r = assemble(
+      "org base\n"
+      "len equ finish-start\n"
+      "start: db \"abc\"\n"
+      "finish: ld a,len\n"
+      "base equ &4000\n");
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  expect_bytes(0x4000, {'a', 'b', 'c', 0x3E, 0x03});
+
+  // Each round of pass 1 resolves one more of these.
+  std::string chain = "org &4000\ndb n0\n";
+  for (int i = 0; i < 100; i++)
+    chain += "n" + std::to_string(i) + " equ n" + std::to_string(i + 1) + "\n";
+  chain += "n100 equ 7\n";
+  r = assemble(chain);
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  expect_bytes(0x4000, {7});
+}
+
+TEST_F(Z80AssemblerTest, UnresolvedConstantIsReportedAtItsLine) {
+  for (const char* line : {"x equ foo+1", "x defl foo", "ds foo", "org foo"}) {
+    auto r = check(std::string("nop\n") + line + "\nnop\n");
+    ASSERT_EQ(r.errors.size(), 1u) << line;
+    EXPECT_EQ(r.errors[0].line, 2) << line;
+    EXPECT_NE(r.errors[0].message.find("undefined symbol 'foo'"),
+              std::string::npos)
+        << r.errors[0].message;
+  }
+}
+
+TEST_F(Z80AssemblerTest, ConstantsThatNeverSettleAreAnError) {
+  auto r = check("x equ x+1\n");
+  ASSERT_EQ(r.errors.size(), 1u);
+  r = check("org 0\nds 5-size\nsize equ $\n");
+  ASSERT_EQ(r.errors.size(), 1u);
+  EXPECT_EQ(r.errors[0].line, 3);
+}
+
+TEST_F(Z80AssemblerTest, EquHasOneValue) {
+  EXPECT_FALSE(check("x equ 1\nx equ 2\n").success);
+  EXPECT_FALSE(check("x equ 1\nx: nop\n").success);
+  EXPECT_FALSE(check("x: nop\nx: nop\n").success);
+  EXPECT_FALSE(check("equ 1\n").success);
+  EXPECT_TRUE(check("x equ 1\nx equ 1\n").success);
+}
+
+// ── Nothing is written after an error ──
+
+TEST_F(Z80AssemblerTest, AnErrorLeavesMemoryAlone) {
+  memset(ram, 0xEE, sizeof(ram));
+  auto r = assemble("org &4000\nld a,1\nld hl,nosuch\nld b,2\nret\n");
+  EXPECT_FALSE(r.success);
+  EXPECT_EQ(r.bytes_written, 0);
+  for (int i = 0; i < 8; i++) EXPECT_EQ(ram[0x4000 + i], 0xEE) << i;
+}
+
+TEST_F(Z80AssemblerTest, AllErrorsAreReportedTogether) {
+  auto r = check("ds nowhere\nld hl,nosuch\nfoobar 1\nld a,999\n");
+  ASSERT_EQ(r.errors.size(), 4u);
+  for (int i = 0; i < 4; i++) EXPECT_EQ(r.errors[i].line, i + 1);
+}
+
+// ── Ranges ──
+
+TEST_F(Z80AssemblerTest, OutOfRangeOperandsAreErrors) {
+  for (const char* line :
+       {"ld a,300", "ld a,256", "ld a,-257", "and &100", "out (&7F00),a",
+        "ld (ix+1),256", "db 256", "ds 1,256", "ld (ix+200),1", "ld a,(ix+128)",
+        "ld a,(ix-129)", "set 0,(iy+128)", "bit 8,a", "rst 1", "rst 64", "im 3",
+        "ds -1", "ds 65537"}) {
+    auto r = check(line);
+    EXPECT_EQ(r.errors.size(), 1u) << line;
+  }
+  for (const char* line :
+       {"ld a,255", "ld a,-128", "and ~&80", "ld a,(ix+127)", "ld a,(ix-128)",
+        "m equ -1\nld a,m", "db -1,255", "bit 7,a"}) {
+    EXPECT_TRUE(check(line).success) << line;
+  }
+}
+
+TEST_F(Z80AssemblerTest, CodePastTheEndOfMemoryIsAnError) {
+  auto r = assemble("org &fffe\nld hl,&1234\nnop\nnop\n");
+  ASSERT_EQ(r.errors.size(), 1u);
+  EXPECT_EQ(r.errors[0].line, 2);
+  EXPECT_FALSE(check("org &ffff\nnop\nnop\n").success);
+  EXPECT_TRUE(check("org &ffff\nnop\norg 0\nnop\n").success);
+
+  r = assemble("org &fffd\nld hl,&1234\n");
+  EXPECT_TRUE(r.success);
+  EXPECT_EQ(r.end_addr, 0);
+  expect_bytes(0xFFFD, {0x21, 0x34, 0x12});
+}
+
+// ── Quotes ──
+
+TEST_F(Z80AssemblerTest, SeparatorsBetweenQuotes) {
+  auto r = assemble(
+      "org &4000\n"
+      "cp ';' ; a comment\n"
+      "ld a,',' : ld b,':'\n"
+      "cp \"A\"\n"
+      "db 'Hello',\"it's\"\n");
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  expect_bytes(0x4000, {0xFE, ';', 0x3E, ',', 0x06, ':', 0xFE, 'A', 'H', 'e',
+                        'l', 'l', 'o', 'i', 't', '\'', 's'});
+  EXPECT_FALSE(check("ld a,\"AB\"").success);
+  EXPECT_FALSE(check("ld a,\"").success);
+  EXPECT_FALSE(check("db \"abc").success);
+  EXPECT_FALSE(check("ld a,''").success);
+}
+
+// ── Maxam spellings ──
+
+TEST_F(Z80AssemblerTest, DottedLabels) {
+  auto r = assemble("org &4000\n.loop djnz loop\n.next\njr .loop\ndw next\n");
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  EXPECT_EQ(r.symbols.count("LOOP"), 1u);
+  expect_bytes(0x4000, {0x10, 0xFE, 0x18, 0xFC, 0x02, 0x40});
+  EXPECT_TRUE(r.warnings.empty());
+}
+
+TEST_F(Z80AssemblerTest, OpcodeNumbersCanBeExpressions) {
+  auto r = assemble(
+      "n equ 3\norg &4000\n"
+      "rst &38\nrst 0\nrst 56\nbit n,a\nset n+1,(ix+n)\nim n-1\n");
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  expect_bytes(0x4000, {0xFF, 0xC7, 0xFF, 0xCB, 0x5F, 0xDD, 0xCB, 0x03, 0xE6,
+                        0xED, 0x5E});
+}
+
+TEST_F(Z80AssemblerTest, OperatorsAsWords) {
+  auto r = assemble(
+      "org &4000\ndb 6 and 3,4 OR 1,7 xor 2,17 mod 5\nand 1 or 2\n"
+      "mod equ 9\ndb mod mod 4\n");
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  expect_bytes(0x4000, {2, 5, 5, 2, 0xE6, 3, 1});
+}
+
+TEST_F(Z80AssemblerTest, TextIsADirectiveOrALabel) {
+  auto r = assemble("org &4000\ntext \"ab\"\ndefm 'cd'\n");
+  ASSERT_TRUE(r.success) << r.errors[0].message;
+  expect_bytes(0x4000, {'a', 'b', 'c', 'd'});
+  for (const char* source : {"org &4000\ntext db 1\nld hl,text\n",
+                             "org &4000\ntext: db 1\ndw text\n",
+                             "org &4000\ntext\ndb 1\ndw text\n"}) {
+    r = check(source);
+    ASSERT_TRUE(r.success) << source << r.errors[0].message;
+    EXPECT_EQ(r.symbols["TEXT"], 0x4000);
+  }
+}
+
+TEST_F(Z80AssemblerTest, ErrorsNameWhatIsWrong) {
+  struct {
+    const char* line;
+    const char* message;
+  } const cases[] = {
+      {"ld hl,foo", "undefined symbol 'foo'"},
+      {"ld a,(ix+foo)", "undefined symbol 'foo'"},
+      {"bit foo,a", "undefined symbol 'foo'"},
+      {"align 256", "ALIGN is not supported by this assembler"},
+      {"here include \"x.asm\"", "INCLUDE is not supported by this assembler"},
+      {"lda 5", "unknown instruction: LDA"},
+      {"ld (hl),(hl)", "cannot match instruction: LD (hl),(hl)"},
+  };
+  for (auto const& c : cases) {
+    auto r = check(c.line);
+    ASSERT_EQ(r.errors.size(), 1u) << c.line;
+    EXPECT_EQ(r.errors[0].message, c.message);
+  }
+}
+
+TEST_F(Z80AssemblerTest, AWordNothingRefersToIsAWarning) {
+  auto r = check("org &4000\nstart\nld a,1\nexz\nkept:\njp start\n");
+  EXPECT_TRUE(r.success);
+  ASSERT_EQ(r.warnings.size(), 1u);
+  EXPECT_EQ(r.warnings[0].line, 4);
+  EXPECT_TRUE(check("nolist\nnop\nnolist\n").warnings.empty());
 }
 
 }  // namespace

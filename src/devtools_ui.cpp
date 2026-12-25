@@ -4531,6 +4531,7 @@ void DevToolsUI::render_assembler() {
           return change_machine_alone(write);
         });
     asm_errors_ = r.errors;
+    asm_errors_.insert(asm_errors_.end(), r.warnings.begin(), r.warnings.end());
     // Adjust line numbers if we prepended org
     if (src.size() > orig_len && !asm_errors_.empty()) {
       for (auto& e : asm_errors_)
@@ -4558,6 +4559,7 @@ void DevToolsUI::render_assembler() {
     std::string const src = get_source();
     AsmResult const r = g_assembler.check(src);
     asm_errors_ = r.errors;
+    asm_errors_.insert(asm_errors_.end(), r.warnings.begin(), r.warnings.end());
     if (src.size() > orig_len && !asm_errors_.empty()) {
       for (auto& e : asm_errors_)
         if (e.line > 0) --e.line;
@@ -4779,7 +4781,7 @@ void DevToolsUI::render_asm_reference() {
         ImGui::BulletText("ORG addr     - Set assembly origin address");
         ImGui::BulletText(
             "EQU / DEFL   - Define constant / reassignable symbol");
-        ImGui::BulletText("DEFB / DB    - Define byte(s): DB 1,2,3,'A'");
+        ImGui::BulletText("DEFB / DB    - Define byte(s): DB 1,'A',\"text\"");
         ImGui::BulletText("DEFW / DW    - Define word(s): DW &C000");
         ImGui::BulletText("DEFS / DS    - Reserve N bytes: DS 10 or DS 10,&FF");
         ImGui::BulletText("END          - End of source (optional)");
