@@ -1,4 +1,5 @@
-/* recording_file_test.cpp — a recorder's file never costs one that was there. */
+/* recording_file_test.cpp — a recorder's file never costs one that was there.
+ */
 #include "recording_file.h"
 
 #include <gtest/gtest.h>
@@ -30,7 +31,8 @@ class RecordingFileTest : public ::testing::Test {
   }
   static std::string get(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    return {std::istreambuf_iterator<char>(f),
+            std::istreambuf_iterator<char>()};
   }
   long files() const {
     return static_cast<long>(std::distance(fs::directory_iterator(dir_), {}));

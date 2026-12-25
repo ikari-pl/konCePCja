@@ -21,10 +21,10 @@ fs::path work_name_for(const fs::path& target) {
   std::error_code ec;
   for (;;) {
     fs::path name = target;
-    name.replace_filename(
-        target.stem().string() + ".recording-" +
-        std::to_string(startup_manifest_self_pid()) + "-" +
-        std::to_string(count.fetch_add(1)) + target.extension().string());
+    name.replace_filename(target.stem().string() + ".recording-" +
+                          std::to_string(startup_manifest_self_pid()) + "-" +
+                          std::to_string(count.fetch_add(1)) +
+                          target.extension().string());
     if (!fs::exists(fs::symlink_status(name, ec))) return name;
   }
 }
@@ -41,7 +41,7 @@ FILE* RecordingFile::open(const std::string& path) {
     // The move would replace a read-only file: ask the file, not its folder.
     FILE* old = fopen(path.c_str(), "r+b");
     if (old == nullptr) return nullptr;
-    static_cast<void>(fclose(old));  // nothing was written
+    static_cast<void>(fclose(old));                 // nothing was written
     fs::path const real = fs::canonical(path, ec);  // a symlink stays one
     target_ = ec ? path : real.string();
     permissions_ = there.permissions();
@@ -49,8 +49,7 @@ FILE* RecordingFile::open(const std::string& path) {
     created_ = true;
   } else {
     // A dangling symlink is somebody's too: only a bare name is ours.
-    created_ =
-        fs::symlink_status(path, ec).type() == fs::file_type::not_found;
+    created_ = fs::symlink_status(path, ec).type() == fs::file_type::not_found;
   }
   FILE* f = fopen(work_.c_str(), "wb");
   if (f == nullptr) created_ = false;
