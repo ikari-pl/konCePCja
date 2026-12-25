@@ -802,6 +802,11 @@ void mf2_register_io() {  // NOLINT(misc-use-internal-linkage): registered from
   io_register_out(0xFE, mf2_out_handler, &s_mf2_enabled, "Multiface II");
 }
 
+// Outside the SDL block: saving the settings asks it in every build.
+namespace {
+koncpc::VideoStyleFallback g_style_fallback;
+}  // namespace
+
 // OSD text renderer: draws `pchStr` at pbAddr in the back surface with the
 // built-in 8x8 font (font.h). Each glyph pixel is doubled vertically
 // (scr_bps offsets the second half-line) and casts a one-pixel black drop
@@ -2935,10 +2940,6 @@ void koncpc_rescue_window_onscreen(SDL_Window* win, int min_visible) {
 }
 }  // namespace
 
-namespace {
-koncpc::VideoStyleFallback g_style_fallback;
-}  // namespace
-
 int video_init() {
   unsigned int const original_scr_style = CPC.scr_style;
   vid_plugin = &video_plugin_list[CPC.scr_style];
@@ -3117,6 +3118,7 @@ void controller_apply_bit(int slot, unsigned bit, bool pressed) {
                    true);
 }
 
+#ifdef KONCPC_SDL
 namespace {
 // The controller's menu button opens the menu and closes it again, so a player
 // with a gamepad and no keyboard is never stuck in it.
@@ -3129,6 +3131,7 @@ void controller_menu_button() {
   }
 }
 }  // namespace
+#endif
 
 void controller_release_all() {
   for (int s = 0; s < MAX_NB_JOYSTICKS; ++s) {
