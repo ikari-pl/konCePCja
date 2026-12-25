@@ -150,7 +150,7 @@ void duo_set_card_divisor(DuoRig& rig, uint16_t divisor) {
 // Send one byte through the DART, waiting for TX-buffer-empty first.
 void dart_send(DuoRig& rig, uint8_t byte) {
   for (int guard = 0; guard < 40; guard++) {
-    if (duo_io_read(rig, 0xFADE) & 0x08) break;  // RR0 TX buffer empty
+    if (duo_io_read(rig, 0xFADD) & 0x08) break;  // RR0 TX buffer empty
     for (int i = 0; i < 200; i++) rig.tick();
   }
   duo_io_write(rig, 0xFADC, byte);
@@ -160,7 +160,7 @@ void dart_send(DuoRig& rig, uint8_t byte) {
 std::string dart_recv_line(DuoRig& rig) {
   std::string line;
   for (int guard = 0; guard < 4000; guard++) {
-    if (duo_io_read(rig, 0xFADE) & 0x01) {  // RR0 RX available
+    if (duo_io_read(rig, 0xFADD) & 0x01) {  // RR0 RX available
       const char c = static_cast<char>(duo_io_read(rig, 0xFADC));
       line += c;
       if (c == '\r') return line;

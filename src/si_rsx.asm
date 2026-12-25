@@ -28,7 +28,7 @@
 ; ── SI card Z80-DART, channel A ──────────────────────────────────────────────
 DART_HI:     equ 0xFA
 DART_DATA:   equ 0xDC            ; port $FADC — data
-DART_CTRL:   equ 0xDE            ; port $FADE — command/status (RR0 on read)
+DART_CTRL:   equ 0xDD            ; port $FADD — command/status (RR0 on read)
 RR0_RXRDY:   equ 0x01            ; RR0 bit 0 — an Rx character is available
 RR0_TXEMP:   equ 0x04            ; RR0 bit 2 — the Tx buffer is empty
 
