@@ -153,7 +153,7 @@ int16_t drive_sounds_next_sample() {
   int32_t mix = 0;
   double const vol = g_drive_sounds.volume / 100.0;
 
-  if (g_drive_sounds.motor_playing &&
+  if (g_drive_sounds.disk_enabled && g_drive_sounds.motor_playing &&
       !g_drive_sounds.motor_samples.empty()) {
     mix += static_cast<int32_t>(
         g_drive_sounds.motor_samples[g_drive_sounds.motor_pos] * vol);
@@ -178,7 +178,7 @@ int16_t drive_sounds_next_sample() {
     }
   }
 
-  if (g_drive_sounds.tape_playing &&
+  if (g_drive_sounds.tape_enabled && g_drive_sounds.tape_playing &&
       !g_drive_sounds.tape_samples.empty()) {
     mix += static_cast<int32_t>(
         g_drive_sounds.tape_samples[g_drive_sounds.tape_pos] * vol);
@@ -216,7 +216,6 @@ void drive_sounds_fill_stereo(int16_t* out, int frames) {
 }
 
 void drive_sounds_motor(bool on) {
-  if (!g_drive_sounds.disk_enabled) return;
   drive_sounds_lock();
   g_drive_sounds.motor_playing = on;
   if (!on) {
@@ -235,7 +234,6 @@ void drive_sounds_seek() {
 }
 
 void drive_sounds_tape(bool playing) {
-  if (!g_drive_sounds.tape_enabled) return;
   drive_sounds_lock();
   g_drive_sounds.tape_playing = playing;
   if (!playing) {

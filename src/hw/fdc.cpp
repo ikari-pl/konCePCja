@@ -221,6 +221,13 @@ void push_event(fdc_state* f, uint8_t type, uint8_t arg) {
   f->ev_count++;
 }
 
+// The motor changed without a write to its latch: a reset, or a state loaded
+// over a running machine. Whoever follows the events has to hear of it.
+void push_motor_change(fdc_state* f, bool was_on) {
+  const bool on = f->motor_st != M_OFF;
+  if (on != was_on) push_event(f, on ? FDC_EV_MOTOR_ON : FDC_EV_MOTOR_OFF, 0);
+}
+
 // ---------------------------------------------------------------- helpers ---
 
 // The DSK medium behind the addressed unit: 0 = drive A (media), 1 = drive B
@@ -1573,6 +1580,7 @@ uint64_t idle_cycles(const fdc_state* f) {
 
 void fdc_dev_reset(void* self) {
   fdc_state* f = self_of(self);
+  const bool motor_was_on = f->motor_st != M_OFF;
   // Registers and FSM to cold-boot state. Head positions and the media
   // attachment persist (mechanics / live wiring — docs §9).
   f->phase = PH_CMD;
@@ -1611,6 +1619,7 @@ void fdc_dev_reset(void* self) {
   f->wr_st2_off = 0;
   std::memset(f->fmt_ids, 0, sizeof(f->fmt_ids));
   f->fmt_pos = 0;
+  push_motor_change(f, motor_was_on);
 }
 
 // Serialize only the logical registers — everything BEFORE `media` (the
@@ -1626,6 +1635,7 @@ void fdc_save(const void* self, void* buf) {
 void fdc_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 2) return;
+  const bool motor_was_on = self_of(self)->motor_st != M_OFF;
   std::memcpy(self, b + 1, kSaveBytes);
   // The blob can come from a file (the .SNA KCDV chunk): keep the buffer
   // positions inside their buffers, or drop back to the command phase.
@@ -1672,6 +1682,7 @@ void fdc_load(void* self, const void* buf) {
   hw_load::norm_bools(f->seek_done);
   hw_load::norm_bools(f->status_changed);
   hw_load::norm_bools(f->seeking);
+  push_motor_change(f, motor_was_on);
 }
 
 }  // namespace
@@ -1707,6 +1718,7 @@ void fdc_peek(const Device* dev, FdcRegs* out) {
 void fdc_poke_mechanics(const Device* dev, uint8_t motor, uint8_t track_a,
                         uint8_t track_b) {
   fdc_state* f = static_cast<fdc_state*>(dev->self);
+  const bool motor_was_on = f->motor_st != M_OFF;
   f->motor = motor != 0;
   f->track_pos[0] = track_a;
   f->track_pos[1] = track_b;
@@ -1716,6 +1728,7 @@ void fdc_poke_mechanics(const Device* dev, uint8_t motor, uint8_t track_a,
   f->seeking[0] = f->seeking[1] = false;
   if (f->phase == PH_EXEC || f->phase == PH_BUSY) enter_cmd(f);
   f->pending = P_NONE;
+  push_motor_change(f, motor_was_on);
 }
 
 int fdc_attach_disk(const Device* dev, uint8_t* dsk, size_t len, uint8_t unit) {

@@ -106,6 +106,9 @@ int16_t drive_sounds_next_sample();
 // right-pan bias. Thread-safe: locks internally so it can be called from SDL's
 // audio thread while motor/seek/tape events arrive on the emulation thread.
 void drive_sounds_fill_stereo(int16_t* out, int frames);
+// The state is kept while the option is off, and heard only while it is on: the
+// motor can stop with the option off, and the option can come on with the motor
+// running.
 void drive_sounds_motor(bool on);
 void drive_sounds_seek();
 void drive_sounds_tape(bool playing);

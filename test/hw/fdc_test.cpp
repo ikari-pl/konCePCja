@@ -269,7 +269,7 @@ TEST(Fdc, PeekReportsSelectedUnit) {
 // The mechanical event ring the drive-sound overlay drains (DriveSoundOverlay
 // in subcycle_bridge.cpp): the motor latch emits MOTOR_ON on the rising edge
 // and MOTOR_OFF when cleared. Under engine=1 this ring is the ONLY source of
-// drive audio — the legacy io_register_fdc_motor_hook path never runs.
+// drive audio.
 TEST(Fdc, MotorLatchEmitsDriveSoundEvents) {
   FdcRig rig;
   make_fdc(rig);
@@ -289,6 +289,38 @@ TEST(Fdc, MotorLatchEmitsDriveSoundEvents) {
   for (int i = 0; i < n; ++i)
     if (ev[i].type == FDC_EV_MOTOR_OFF) got_off = true;
   EXPECT_TRUE(got_off) << "motor-off latch emits FDC_EV_MOTOR_OFF";
+}
+
+// A reset or a loaded state stops the motor without a write to its latch.
+TEST(Fdc, AMotorStoppedByAResetOrALoadIsAnEventToo) {
+  FdcRig rig;
+  make_fdc(rig);
+  std::vector<uint8_t> off(rig.dev.state_size(rig.dev.self));
+  rig.dev.save(rig.dev.self, off.data());
+  FdcEvent ev[16];
+  const auto motor_events = [&] {
+    std::vector<int> types;
+    const int n = fdc_drain_events(&rig.dev, ev, 16);
+    for (int i = 0; i < n; ++i) types.push_back(ev[i].type);
+    return types;
+  };
+  io_write(rig, kMotor, 0x01);
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_ON});
+  board_reset(&rig.board);
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_OFF});
+  board_reset(&rig.board);
+  EXPECT_TRUE(motor_events().empty()) << "it was off already";
+
+  io_write(rig, kMotor, 0x01);
+  std::vector<uint8_t> on(off.size());
+  rig.dev.save(rig.dev.self, on.data());
+  motor_events();
+  rig.dev.load(rig.dev.self, off.data());
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_OFF});
+  rig.dev.load(rig.dev.self, on.data());
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_ON});
+  fdc_poke_mechanics(&rig.dev, 0, 0, 0);
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_OFF});
 }
 
 TEST(Fdc, SeekRecalibrateAndSenseInterrupt) {

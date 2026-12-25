@@ -368,10 +368,9 @@ std::vector<uint8_t> read_media_file(const t_slot& slot, std::string& ext,
 // drive-sound generator (drive_sounds.cpp): the machine drains FDC events and
 // this forwards motor/seek to drive_sounds. Events-only — the cosmetic audio
 // is NOT summed into the AY output; it renders on its own SDL stream
-// (drive_sounds_fill_stereo) and mixes at the device. drive_sounds self-gates
-// on the [sound] disk_sounds flag. Under engine=1 the legacy
-// io_register_fdc_motor_hook path never runs, so this overlay is the ONLY route
-// from the FDC to the drive-sound generator for the sub-cycle engine.
+// (drive_sounds_fill_stereo) and mixes at the device. drive_sounds keeps
+// quiet by itself while [sound] disk_sounds is off. This is the only route from
+// the FDC to the drive-sound generator.
 struct DriveSoundOverlay : subcycle::AudioOverlay {
   void events(const FdcEvent* ev, int n) override {
     if (g_bridge.benching) return;
@@ -2010,10 +2009,9 @@ int subcycle_bridge_debug_sync() {
                            // the scope's sample gate (kon_cpc_ja.cpp)
     bTapeLevel = b.machine.tape_read_level() ? TAPE_LEVEL_HIGH : TAPE_LEVEL_LOW;
 
-    // Mechanics (procedural hiss): edge-fire on the same motor-AND-play
-    // condition the legacy io_fire_tape_motor_hooks used. drive_sounds_tape
-    // self-gates on the [sound] tape_sounds flag, and renders on the
-    // independent SFX stream.
+    // Mechanics (procedural hiss): the tape runs while the motor relay is
+    // closed and PLAY is down. drive_sounds keeps quiet by itself while
+    // [sound] tape_sounds is off, and renders on the independent SFX stream.
     const bool running = motor && play;
     if (running != b.prev_tape_running) {
       drive_sounds_tape(running);
