@@ -366,10 +366,19 @@ void hsync_char(crtc_state* c) {
     if (at_r2) c->hsw = 0;
     return;
   }
-  if (at_r2)
-    c->hsw = 0;
-  else if (++c->hsw >= width)
+  ++c->hsw;
+  if (c->hsw & kHswPast) {
+    if ((c->hsw & 0x0F) == 0) c->hsw = 0;
+    return;
+  }
+  if (c->hsw < width) return;
+  if (!at_r2 || c->type == 0) {
     c->in_hsync = false;
+  } else if (c->type == 3 || c->hsw >= 16) {
+    c->hsw = 0;
+  } else {
+    c->hsw |= kHswPast;
+  }
 }
 
 // One 1 MHz character cycle.
