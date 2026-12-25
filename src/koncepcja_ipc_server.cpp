@@ -3021,23 +3021,34 @@ std::string handle_command(const std::string& line) {
 #else
         if (parts.size() > 3) return kSurplusWords;
         const std::string& path = parts[2];
+        if (g_headless) return "ERR 503 no-window\n";
         // Force z80_execute to return so the main loop can render a frame.
         // Under a lease: the machine is borrowed, not stopped, and goes back
         // to what it was even with another actor's lease overlapping.
         z80_stop_requested.store(true, std::memory_order_relaxed);
         CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly);
+        std::uint64_t const before = video_window_screenshots_taken();
         video_request_window_screenshot(path);
-        // Wait for the main loop to render a frame and capture (up to 5
-        // seconds)
-        for (int i = 0; i < 500; i++) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(10));
-          if (access(path.c_str(), F_OK) == 0) {
-            lease.restore_run_state();
-            return "OK\n";
+        // Wait (up to 5 seconds) for the render thread to have served it. The
+        // file alone says nothing: it may be an earlier one, or half written.
+        auto const deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        std::string reply = "ERR 504 timeout\n";
+        while (std::chrono::steady_clock::now() < deadline) {
+          if (video_window_screenshots_taken() != before) {
+            reply = video_window_screenshot_written()
+                        ? "OK\n"
+                        : "ERR 500 write-failed\n";
+            break;
           }
+          if (ipc_server_stopping()) {
+            reply = "ERR 503 shutting-down\n";
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         lease.restore_run_state();
-        return "ERR 504 timeout\n";
+        return reply;
 #endif
       }
       if (parts.size() >= 2) {
