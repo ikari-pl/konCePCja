@@ -29,6 +29,8 @@ class UIStateTest : public ::testing::Test {
     // Reset all UI state to defaults
     imgui_state = ImGuiUIState{};
     CPC.paused = false;
+    // Suites that load a tape leave its blocks here, and may run first.
+    g_host_tape = HostTapeView{};
   }
   // imgui_state is a process-wide global that production code READS: while
   // show_options is set, ipc_mru_apply_staged() applies nothing, because the
