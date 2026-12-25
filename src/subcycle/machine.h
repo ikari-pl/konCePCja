@@ -132,6 +132,18 @@ class Machine {
   // Keeps ~2 frames of backlog; excess is dropped (live source, no rewind).
   void feed_line_levels(const uint8_t* levels, int count, int sample_rate);
 
+  // How far into the fed levels the deck is. No part of save_devices(): a run
+  // that is thrown away puts it back, so that the next one hears them again.
+  struct LineInPos {
+    size_t at = 0;
+    long clock = 0;
+  };
+  LineInPos line_in_pos() const { return {line_q_pos_, line_acc_}; }
+  void set_line_in_pos(const LineInPos& pos) {
+    line_q_pos_ = pos.at;
+    line_acc_ = pos.clock;
+  }
+
   // Tape OUTPUT capture: while enabled and the motor runs, run_frame samples
   // the cassette wires at the audio rate — bit0 = data level (rdata to
   // re-record a playing CDT, or wdata to record the CPC's own SAVE), bit1 =

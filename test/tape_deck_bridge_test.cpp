@@ -132,6 +132,26 @@ TEST_F(TapeDeckBridgeTest, PlayWaitsForATape) {
 }
 
 // The test binary has no audio, as a computer with no playback device.
+// What came in since the last frame is queued before the frame runs, and with
+// it before a sample of the Speed Test.
+TEST_F(TapeDeckBridgeTest, TheSpeedTestLeavesTheLineInToTheProgram) {
+  frames(2);
+  subcycle::Machine* const m = subcycle_bridge_machine();
+  ASSERT_TRUE(m->tape_motor());
+  m->tape_line_in(true);
+  subcycle_bridge_bench_request();
+  const std::vector<uint8_t> no_keys(16, 0xFF);
+  for (int i = 0; i < 6; ++i) {
+    const bool level = (i % 2) == 0;
+    const std::vector<uint8_t> levels(700, level ? 1 : 0);  // 0.8 of a frame
+    m->feed_line_levels(levels.data(), 700, 44100);
+    subcycle_bridge_frame(no_keys.data(), nullptr, /*limit=*/false);
+    EXPECT_EQ(level, m->tape_read_level()) << "frame " << i;
+    EXPECT_EQ(700U, m->line_in_pos().at) << "frame " << i;
+  }
+  subcycle_bridge_bench_drop_for_test();
+}
+
 TEST_F(TapeDeckBridgeTest, NoPlaybackDeviceIsTriedOnceForEachPlay) {
   if (SDL_WasInit(SDL_INIT_AUDIO) != 0) GTEST_SKIP() << "audio is up";
   insert({0x12, 0xE8, 3, 0xFF, 0xFF});

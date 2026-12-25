@@ -257,6 +257,7 @@ struct Bridge {
   int bench_frames = 0;
   double bench_secs = 0.0;
   std::vector<uint8_t> bench_snap;  // disposable-run state snapshot
+  subcycle::Machine::LineInPos bench_line_in;
   // The PicoGX save is host memory, outside save_devices(): the bench keeps
   // its own copy, or a bench-slice write would reach the next real commit.
   std::vector<uint8_t> bench_pgx;
@@ -1574,6 +1575,7 @@ std::vector<uint8_t>* disc_buffer(Bridge& b, uint8_t unit) {
 void bench_slice_begin(Bridge& b) {
   drain_printer(b, pfoPrinter);  // the program's own bytes
   b.bench_snap = b.machine.save_devices();
+  b.bench_line_in = b.machine.line_in_pos();
   b.bench_pgx = g_pgx.save;
   const auto* fdc = static_cast<const uint8_t*>(b.machine.fdc()->self);
   b.bench_fdc.assign(fdc, fdc + fdc_state_size());
@@ -1601,6 +1603,7 @@ void bench_slice_end(Bridge& b) {
                                      b.ide_img[d].size());
   }
   b.machine.load_devices(b.bench_snap);
+  b.machine.set_line_in_pos(b.bench_line_in);  // the frame's own samples
   // After load_devices(), which ends a disc write or FORMAT under way. This
   // brings it back, and with it the address of the disc's own buffer.
   std::memcpy(b.machine.fdc()->self, b.bench_fdc.data(), b.bench_fdc.size());
