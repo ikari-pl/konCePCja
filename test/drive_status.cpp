@@ -153,11 +153,12 @@ TEST(DriveMediumTest, SectorDiscKeepsItsOwnGeometry) {
   caps.present = true;
   caps.can_dsk = true;
 
-  const DriveMedium m = drive_medium_from(caps, 40, 2, 0);
+  const DriveMedium m = drive_medium_from(caps, 40, 1, 0);
   EXPECT_TRUE(m.present);
   EXPECT_FALSE(m.flux);
   EXPECT_EQ(m.tracks, 40u);
   EXPECT_EQ(m.sides, 2u);
+  EXPECT_EQ(drive_medium_from(caps, 40, 0, 0).sides, 1u) << "single-sided";
 }
 
 // The bug: a mounted .hfe/.scp/.a2r has no sector view at all, so every gate
@@ -184,7 +185,7 @@ TEST(DriveMediumTest, WrittenFluxDiscPrefersTheOverlayGeometry) {
   caps.can_dsk = true;
   caps.can_scp = true;
 
-  const DriveMedium m = drive_medium_from(caps, 42, 1, 80);
+  const DriveMedium m = drive_medium_from(caps, 42, 0, 80);
   EXPECT_TRUE(m.present);
   EXPECT_TRUE(m.flux);
   EXPECT_EQ(m.tracks, 42u);

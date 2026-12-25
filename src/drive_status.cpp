@@ -25,7 +25,7 @@ std::string image_basename(const std::string& path) {
 }  // namespace
 
 DriveMedium drive_medium_from(const FluxSaveCaps& caps, unsigned sector_tracks,
-                              unsigned sector_sides, int flux_ntracks) {
+                              unsigned last_side, int flux_ntracks) {
   DriveMedium m;
   if (!caps.present) return m;  // empty drive: t_drive may hold stale geometry
 
@@ -38,7 +38,7 @@ DriveMedium drive_medium_from(const FluxSaveCaps& caps, unsigned sector_tracks,
     m.sides = 1;
   } else {
     m.tracks = sector_tracks;
-    m.sides = sector_sides;
+    m.sides = last_side + 1;
   }
   return m;
 }

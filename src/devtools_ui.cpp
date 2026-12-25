@@ -2729,13 +2729,18 @@ void DevToolsUI::render_disc_confirm(
   ImGui::SetItemDefaultFocus();
   ImGui::SameLine();
   if (ImGui::Button(format ? "Format it" : "Delete it", size)) {
-    DiscToolsMediaKey const now{
-        dt_drive_,
-        dsk_media_generation(static_cast<uint8_t>(dt_drive_ == 0 ? 0 : 1))};
-    if (disc_tools_listing_stale(dt_confirm_media_, now))
-      imgui_toast_error("Another disc is in the drive now: nothing was done");
-    else
-      act(dt_confirm_);
+    // Held from the check to the change: no other disc comes in between.
+    CpcPauseLease lease;
+    if (imgui_lease_ready(lease)) {
+      DiscToolsMediaKey const now{
+          dt_drive_,
+          dsk_media_generation(static_cast<uint8_t>(dt_drive_ == 0 ? 0 : 1))};
+      if (disc_tools_listing_stale(dt_confirm_media_, now))
+        imgui_toast_error("Another disc is in the drive now: nothing was done");
+      else
+        act(dt_confirm_);
+      lease.restore_run_state();
+    }
     close = true;
   }
   if (close || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
