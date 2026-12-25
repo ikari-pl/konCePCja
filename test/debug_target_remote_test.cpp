@@ -1850,6 +1850,10 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcListsAndEditsTheLists) {
   EXPECT_EQ(ipc({"bp", "clear", "all"}), "OK\n");
   EXPECT_EQ(breakpoints_.last_clear_kind, kcpc::kBpKindAll);
   EXPECT_EQ(ipc({"bp", "add", "0x10000"}).rfind("ERR 400 usage", 0), 0u);
+  // An empty condition would arm the breakpoint for every pass.
+  EXPECT_EQ(ipc({"bp", "add", "1", "if"}),
+            "ERR 400 bad-expr: empty condition\n");
+  EXPECT_EQ(ipc({"iobp", "add", "1", "pass", "2"}).rfind("ERR 400", 0), 0u);
   EXPECT_EQ(ipc({"bp", "add", "1", "sideways"}).rfind("ERR 400 bad-args", 0),
             0u);
   breakpoints_.refuse = Status::kLimitReached;
@@ -2301,12 +2305,9 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcGrammarEdges) {
   EXPECT_EQ(ipc({"wp", "clear", "all"}).rfind("ERR 400 usage", 0), 0u);
   EXPECT_EQ(breakpoints_.clears.load(), 0);
   // L: the edges of `if` and `pass`.
-  EXPECT_EQ(ipc({"bp", "add", "0x100", "if", "pass", "3"}).rfind("OK", 0), 0u);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "");
-  EXPECT_EQ(breakpoints_.last_entry.pass_count, 3u);
-  EXPECT_EQ(ipc({"bp", "add", "0x101", "if"}).rfind("OK", 0),
-            0u);  // empty: plain
-  EXPECT_EQ(breakpoints_.last_entry.condition, "");
+  EXPECT_EQ(ipc({"bp", "add", "0x100", "if", "pass", "3"}),
+            "ERR 400 bad-expr: empty condition\n")
+      << "as the core answers";
   EXPECT_EQ(ipc({"bp", "add", "0x102", "if", "a", "=", "pass"}).rfind("OK", 0),
             0u);
   EXPECT_EQ(breakpoints_.last_entry.condition, "a = pass")

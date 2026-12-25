@@ -74,4 +74,26 @@ TEST(IpcArgs, AWildcardIsAnyByte) {
   EXPECT_FALSE(parse_hex_bytes({"C?"}, 0, true).has_value());
 }
 
+// `bp add`, `wp add` and `iobp add`, in the core and in `remote dbg`.
+TEST(IpcArgs, TheClausesOfAnAddComeInEitherOrder) {
+  auto const split = [](const std::string& line, bool has_pass) {
+    return ipc_args::split_add_clauses(ipc_args::split_words(line), 0,
+                                       has_pass);
+  };
+  for (char const* line : {"rw If a = 1 PASS 3 4", "rw pass 3 4 if a = 1"}) {
+    ipc_args::AddClauses const c = split(line, true);
+    EXPECT_TRUE(c.has_if);
+    EXPECT_EQ("a = 1", c.condition) << line;
+    EXPECT_EQ("3", c.pass.value_or("")) << line;
+    EXPECT_EQ((std::vector<std::string>{"rw", "4"}), c.words) << line;
+  }
+  EXPECT_TRUE(split("if", true).has_if);
+  EXPECT_FALSE(split("rw pass", true).pass.has_value());
+  // Without a pass clause the expression is the rest of the line.
+  ipc_args::AddClauses const io = split("in pass 1 if a pass 2 if b", false);
+  EXPECT_EQ("a pass 2 if b", io.condition);
+  EXPECT_FALSE(io.pass.has_value());
+  EXPECT_EQ((std::vector<std::string>{"in", "pass", "1"}), io.words);
+}
+
 }  // namespace

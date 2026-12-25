@@ -2491,27 +2491,19 @@ struct BpClauses {
 template <typename OtherWord>
 std::string parse_bp_clauses(const std::vector<std::string>& parts,
                              BpClauses& out, OtherWord other_word) {
-  bool in_expr = false;
-  for (size_t pi = 3; pi < parts.size(); pi++) {
-    const std::string& kw = parts[pi];
-    std::string kwl = kw;
-    for (auto& c : kwl)
+  ipc_args::AddClauses clauses =
+      ipc_args::split_add_clauses(parts, 3, /*has_pass=*/true);
+  for (const std::string& word : clauses.words) {
+    std::string lower = word;
+    for (auto& c : lower)
       c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (kwl == "if") {
-      in_expr = true;
-    } else if (kwl == "pass" && pi + 1 < parts.size()) {
-      in_expr = false;
-      out.pass_count = parse_int(parts[++pi]);
-      if (out.pass_count < 0) return kBadPassCount;
-    } else if (in_expr) {
-      if (!out.condition.empty()) out.condition += " ";
-      out.condition += kw;
-    } else {
-      std::string refusal = other_word(kw, kwl);
-      if (!refusal.empty()) return refusal;
-    }
+    std::string refusal = other_word(word, lower);
+    if (!refusal.empty()) return refusal;
   }
-  if (in_expr && out.condition.empty()) return kEmptyCondition;
+  if (clauses.pass) out.pass_count = parse_int(*clauses.pass);
+  if (out.pass_count < 0) return kBadPassCount;
+  if (clauses.has_if && clauses.condition.empty()) return kEmptyCondition;
+  out.condition = std::move(clauses.condition);
   if (!out.condition.empty()) {
     std::string err;
     out.ast = expr_parse(out.condition, err);
@@ -3848,9 +3840,10 @@ std::string handle_command(const std::string& line) {
         }
         // Parse optional mask, direction, and condition
         IOBreakpointDir dir = IO_BOTH;
-        std::string cond_str;
-        for (size_t pi = 3; pi < parts.size(); pi++) {
-          const std::string& arg = parts[pi];
+        // Everything after "if" is the expression.
+        ipc_args::AddClauses const clauses =
+            ipc_args::split_add_clauses(parts, 3, /*has_pass=*/false);
+        for (const std::string& arg : clauses.words) {
           std::string argl = arg;
           for (auto& c : argl)
             c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -3860,16 +3853,6 @@ std::string handle_command(const std::string& line) {
             dir = IO_OUT;
           } else if (argl == "both") {
             dir = IO_BOTH;
-          } else if (argl == "if") {
-            // Everything after "if" is the expression
-            std::string expr;
-            for (size_t ei = pi + 1; ei < parts.size(); ei++) {
-              if (!expr.empty()) expr += " ";
-              expr += parts[ei];
-            }
-            if (expr.empty()) return kEmptyCondition;
-            cond_str = expr;
-            break;
           } else {
             // Anything else is the mask, bare hex ("FF00") included.
             unsigned long mask = 0;
@@ -3882,6 +3865,8 @@ std::string handle_command(const std::string& line) {
             mask_val = static_cast<word>(mask);
           }
         }
+        if (clauses.has_if && clauses.condition.empty()) return kEmptyCondition;
+        const std::string& cond_str = clauses.condition;
         if (!cond_str.empty()) {
           // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
           // mutated (out-param/compound-assign/loop/reference)

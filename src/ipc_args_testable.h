@@ -4,6 +4,7 @@
 // machine: the server splits with these, and test/ipc_args_test.cpp checks
 // them.
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -122,6 +123,44 @@ inline std::optional<std::uint8_t> parse_sector_id(std::string word) {
   auto const id = parse_hex_bytes({word}, 0);
   if (!id || id->size() != 1) return std::nullopt;
   return static_cast<std::uint8_t>(id->front());
+}
+
+// What follows the address in `bp add`, `wp add` and `iobp add`: "if <expr>"
+// and "pass <N>" in either order, the keywords in any case, and the other
+// words, for the caller.
+struct AddClauses {
+  bool has_if = false;  // with an empty condition: "if" and nothing after it
+  std::string condition;
+  std::optional<std::string> pass;
+  std::vector<std::string> words;
+};
+
+// Without `has_pass` (`iobp`) there is no pass clause: the word is one of the
+// others, and an expression runs to the end of the line.
+inline AddClauses split_add_clauses(const std::vector<std::string>& parts,
+                                    std::size_t from, bool has_pass) {
+  AddClauses out;
+  bool in_expr = false;
+  auto const is_word = [](const std::string& s, const char* keyword) {
+    std::string lower = s;
+    for (char& c : lower)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return lower == keyword;
+  };
+  for (std::size_t i = from; i < parts.size(); ++i) {
+    if (is_word(parts[i], "if") && (has_pass || !in_expr)) {
+      in_expr = out.has_if = true;
+    } else if (has_pass && is_word(parts[i], "pass") && i + 1 < parts.size()) {
+      in_expr = false;
+      out.pass = parts[++i];
+    } else if (in_expr) {
+      if (!out.condition.empty()) out.condition += ' ';
+      out.condition += parts[i];
+    } else {
+      out.words.push_back(parts[i]);
+    }
+  }
+  return out;
 }
 
 }  // namespace ipc_args
