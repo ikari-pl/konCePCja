@@ -33,7 +33,7 @@ the emulator.
 | `kcpc/` | The KCPC protocol suite (see `kcpc/AGENTS.md`). |
 | `recording/` | `test_recording.py` (WAV, AVI, YM recording over IPC) and `test.sh`, which runs it twice: `-H` and `--gui`. |
 | `dsk/` | Loads `hello.zip`, runs `hello`, and diffs `output/printer.dat` with `expected.dat`. |
-| `scr_style/` | Runs once per video plugin (`scr_style=0..N-1`) and diffs the printed `style=N` line with `model/printer.dat.N`. It checks that no plugin crashes, not what it draws. |
+| `scr_style/` | Runs once per video plugin (`scr_style=0..N-1`) and diffs the printed `style=N` line with `model/printer.dat.N`. It checks that no plugin crashes, not what it draws. A plugin that cannot start (no GPU) is reported as SKIPPED; with `KONCPC_REQUIRE_GPU=1`, which the Linux CI job sets, that is a failure. |
 | `scripted_operations_timing/` | Screenshot diff against `model/screenshot.png`. Skipped under the dummy video driver and on macOS and Windows (the reference is Linux-specific). |
 | `perf_benchmark/` | `benchmark.py`: compares plugin frame timing through IPC metrics. Manual tool. |
 | `zexall/` | `zexall.com`, the Z80 instruction exerciser, with its README. Not wired into `run_tests.sh`. |
