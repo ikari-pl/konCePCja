@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -51,11 +52,13 @@ class YmRecorder {
   std::vector<std::array<uint8_t, 14>> frames_;
   int stored_shape_ = -1;  // the last shape stored in frames_, -1 none yet
   bool recording_ = false;
+  RecordingFile out_;
+  FILE* file_ = nullptr;  // open from start(), so that no other recorder has it
   std::string error_;
   std::atomic<bool> active_{false};
   mutable std::mutex mutex_;
 
-  bool write_ym5_file(RecordingFile& out);
+  bool write_ym5_file(FILE* f) const;
 };
 
 // Global instance

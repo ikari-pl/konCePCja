@@ -35,18 +35,9 @@ std::string YmRecorder::start(const std::string& path) {
     return "already recording";
   }
 
-  // Verify the path is writable by opening it briefly. A file already there
-  // is untouched until stop(), unless its folder takes no new file.
-  RecordingFile out;
-  FILE* f = out.open(path);
-  if (!f) {
+  file_ = out_.open(path);
+  if (!file_) {
     return std::string("cannot open file: ") + strerror(errno);
-  }
-  bool const closed = fclose(f) == 0;
-  int const close_error = errno;
-  out.discard();
-  if (!closed) {
-    return std::string("cannot close file: ") + strerror(close_error);
   }
 
   path_ = path;
@@ -73,14 +64,15 @@ RecordingStopResult YmRecorder::stop_and_report() {
   active_.store(false);
   uint32_t const count = static_cast<uint32_t>(frames_.size());
 
-  RecordingFile out;
   errno = 0;
-  if (write_ym5_file(out)) {
-    error_ = out.commit();
+  bool const written = write_ym5_file(file_);
+  file_ = nullptr;
+  if (written) {
+    error_ = out_.commit();
   } else {
     error_ = std::string("cannot write: ") +
              (errno != 0 ? strerror(errno) : "I/O error");
-    out.discard();
+    out_.discard();
   }
 
   r.was_recording = true;
@@ -131,10 +123,8 @@ std::string YmRecorder::current_path() const {
   return path_;
 }
 
-bool YmRecorder::write_ym5_file(RecordingFile& out) {
-  FILE* f = out.open(path_);
-  if (!f) return false;
-
+// Writes the file and closes it.
+bool YmRecorder::write_ym5_file(FILE* f) const {
   bool ok = true;
   uint32_t const num_frames = static_cast<uint32_t>(frames_.size());
 

@@ -146,8 +146,50 @@ TEST_F(RecordingFileTest, AFileBeingRecordedIsRefusedToASecondRecorder) {
   wav.stop();
   EXPECT_EQ(wav.error(), "");
   EXPECT_EQ(get(at("a.wav")).substr(0, 4), "RIFF");
+
+  // The same over the file that is there now, until the recording ends.
+  ASSERT_EQ(wav.start(at("a.wav"), 44100, 16, 2), "");
+  EXPECT_EQ(second.open(at("a.wav")), nullptr);
+  EXPECT_EQ(errno, EBUSY);
+  wav.stop();
+  EXPECT_EQ(wav.error(), "");
+  write(second.open(at("a.wav")), "new");
+  second.discard();
+  write(second.open(at("a.wav")), "new");
+  static_cast<void>(second.keep());
   write(second.open(at("a.wav")), "new");
   EXPECT_EQ(second.commit(), "");
+}
+
+// A YM file is written at the stop, but its path is taken from the start.
+TEST_F(RecordingFileTest, AYmRecordingHoldsItsPathFromTheStart) {
+  for (const char* before : {"", "old"}) {
+    if (*before != 0) put(at("a.ym"), before);
+    YmRecorder ym;
+    ASSERT_EQ(ym.start(at("a.ym")), "");
+    WavRecorder wav;
+    EXPECT_NE(wav.start(at("a.ym"), 44100, 16, 2), "");
+    ym.stop();
+    EXPECT_EQ(ym.error(), "");
+    EXPECT_EQ(get(at("a.ym")).substr(0, 4), "YM5!");
+    fs::remove(at("a.ym"));
+  }
+  EXPECT_EQ(files(), 0);
+}
+
+TEST_F(RecordingFileTest, AFileWithTheLongestNameCanBeRecordedOver) {
+  std::string accents;
+  for (int i = 0; i < 125; i++) accents += "\xC3\xB3";  // o acute
+  for (std::string const& name :
+       {std::string(251, 'a') + ".wav", accents + ".wav", accents + "a.wav",
+        "a." + std::string(253, 'b')}) {
+    put(at(name.c_str()), "old");
+    RecordingFile file;
+    write(file.open(at(name.c_str())), "new");
+    EXPECT_EQ(get(at(name.c_str())), "old");
+    EXPECT_EQ(file.commit(), "");
+    EXPECT_EQ(get(at(name.c_str())), "new");
+  }
 }
 
 TEST_F(RecordingFileTest, ARecordingWhoseFileIsGoneSaysSo) {

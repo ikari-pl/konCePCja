@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdio>
+#include <memory>
 #include <string>
 
 class RecordingFile {
@@ -37,7 +38,15 @@ class RecordingFile {
   void discard();
 
  private:
+  struct Close {
+    void operator()(FILE* f) const { static_cast<void>(fclose(f)); }
+  };
+
   std::string work_;
-  std::string target_;    // the file work_ replaces; empty: none
+  std::string target_;  // the file work_ replaces; empty: none
+  // The old file, held open for its lock while the recording is in work_: the
+  // next recorder looks at `path` and knows nothing of work_. Never held on
+  // Windows, where an open file cannot be replaced.
+  std::unique_ptr<FILE, Close> claimed_;
   bool created_ = false;  // work_ did not exist before open()
 };

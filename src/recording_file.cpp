@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <utility>
 
 #ifndef _WIN32
 #include <sys/file.h>
@@ -19,16 +20,31 @@ namespace fs = std::filesystem;
 namespace {
 
 // A free name beside `target` that keeps its extension: a recording left there
-// by a crash can still be found and opened.
+// by a crash can still be found and opened. A long name is cut to make room.
 fs::path work_name_for(const fs::path& target) {
   static std::atomic<unsigned> count{0};
+  constexpr size_t kLongestName = 255;  // bytes, on every usual file system
+  constexpr size_t kLongestExtension = 16;
+  std::string stem = target.stem().string();
+  std::string extension = target.extension().string();
+  if (extension.size() > kLongestExtension) {  // a dot in a long title
+    stem += extension;
+    extension.clear();
+  }
   std::error_code ec;
   for (;;) {
+    std::string const tail = ".recording-" +
+                             std::to_string(startup_manifest_self_pid()) + "-" +
+                             std::to_string(count.fetch_add(1)) + extension;
+    if (stem.size() + tail.size() > kLongestName) {
+      size_t end = kLongestName - tail.size();
+      // Not in the middle of a UTF-8 character: macOS refuses such a name.
+      while (end > 0 && (static_cast<unsigned char>(stem[end]) & 0xC0) == 0x80)
+        end--;
+      stem.resize(end);
+    }
     fs::path name = target;
-    name.replace_filename(target.stem().string() + ".recording-" +
-                          std::to_string(startup_manifest_self_pid()) + "-" +
-                          std::to_string(count.fetch_add(1)) +
-                          target.extension().string());
+    name.replace_filename(stem + tail);
     if (!fs::exists(fs::symlink_status(name, ec))) return name;
   }
 }
@@ -51,18 +67,21 @@ FILE* RecordingFile::open(const std::string& path) {
   work_ = path;
   target_.clear();
   created_ = false;
+  claimed_.reset();
   std::error_code ec;
   fs::file_status const there = fs::status(path, ec);
   if (fs::is_regular_file(there)) {
     // The move would replace a read-only file: ask the file, not its folder.
-    FILE* old = fopen(path.c_str(), "r+b");
-    if (old == nullptr) return nullptr;
-    bool const free = claim(old);
-    static_cast<void>(fclose(old));  // nothing was written
-    if (!free) {
+    claimed_.reset(fopen(path.c_str(), "r+b"));
+    if (claimed_ == nullptr) return nullptr;
+    if (!claim(claimed_.get())) {
+      claimed_.reset();
       errno = EBUSY;
       return nullptr;
     }
+#ifdef _WIN32
+    claimed_.reset();
+#endif
     fs::path const real = fs::canonical(path, ec);  // a symlink stays one
     target_ = ec ? path : real.string();
     work_ = work_name_for(target_).string();
@@ -77,21 +96,30 @@ FILE* RecordingFile::open(const std::string& path) {
     // The folder takes no new file, but the old one can be written.
     if (target_.empty() ||
         (errno != EACCES && errno != EPERM && errno != EROFS)) {
+      int const why = errno;
+      claimed_.reset();
+      errno = why;
       return nullptr;
     }
     work_ = target_;
     target_.clear();
     f = fopen(work_.c_str(), "wb");
-    if (f == nullptr) return nullptr;
+    if (f == nullptr) {
+      int const why = errno;
+      claimed_.reset();
+      errno = why;
+      return nullptr;
+    }
   } else if (!target_.empty()) {
     // Before the first byte: who may not read the old one may not read this.
     fs::permissions(work_, there.permissions(), ec);  // best effort
   }
-  static_cast<void>(claim(f));
+  static_cast<void>(claim(f));  // written in place, claimed_ has it already
   return f;
 }
 
 std::string RecordingFile::commit() {
+  auto const until_moved = std::move(claimed_);
   std::error_code ec;
   if (created_ && !fs::exists(work_, ec)) {
     created_ = false;
@@ -106,12 +134,14 @@ std::string RecordingFile::commit() {
 }
 
 std::string RecordingFile::keep() {
+  claimed_.reset();
   created_ = false;
   if (target_.empty()) return "";
   return target_ + " is as it was; what was recorded is in " + work_;
 }
 
 void RecordingFile::discard() {
+  claimed_.reset();
   if (!created_) return;
   created_ = false;
   std::error_code ec;

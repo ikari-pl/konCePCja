@@ -17,7 +17,6 @@ class SessionRecorderTest : public ::testing::Test {
   void SetUp() override {
     tmp_dir_ = std::filesystem::temp_directory_path() / "ksr_test";
     std::filesystem::create_directories(tmp_dir_);
-    rec_ = SessionRecorder();
   }
   void TearDown() override {
     // Ensure any open recording/playback files are closed before cleanup
