@@ -6162,7 +6162,7 @@ std::string handle_command(const std::string& line) {
         auto cfg = g_serial_interface.get_config();
         std::stringstream ss;
         // The card's own registers, read off the board (the `tape status`
-        // precedent): what the CPC sees at $FADE, not a host-side model.
+        // precedent): what the CPC sees at $FADD, not a host-side model.
         Rs232Regs card{};
         card.rr0 = 0x04;  // no board yet: nothing in flight, nothing received
         if (subcycle::Machine* mach = subcycle_bridge_machine())

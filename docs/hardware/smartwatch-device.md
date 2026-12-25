@@ -21,7 +21,8 @@ disable). Unplugged, nothing decodes.
   pattern bit); A2=1 reads pass through untouched.
 - **MATCHING**: each A2=0 read shifts A0 into a 64-bit register (LSB
   first). After 64 bits: match against `C5 3A A3 5C C5 3A A3 5C` →
-  snapshot the time (8 BCD bytes: hundredths, sec, min, hour|0x80 for 24h,
+  snapshot the time (8 BCD bytes: hundredths, sec, min, hour (bit 7 clear = 24h
+  mode; bit 7 set would mean 12h with bit 5 as AM/PM),
   day-of-week, day, month, year) and enter READING; mismatch → IDLE.
   An A2=1 read during matching resets to IDLE.
 - **READING**: each A2=1 read returns the next time bit (LSB first across

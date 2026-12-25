@@ -71,11 +71,11 @@ g_amx_mouse.accum_y += static_cast<int>(dy);
 
 SDL3 provides sub-pixel `float` deltas. The `static_cast<int>()` truncates toward zero, losing all motion below 1.0 pixel. For an 8-bit mouse that measures in "mickeys", this is arguably correct behavior (the real AMX Mouse didn't have sub-pixel resolution), but it means very slow mouse movements are completely lost rather than accumulating.
 
-### 8. Magnum Phaser: Very rough approximation
+### 8. Magnum Phaser: trigger port
 
-**File**: `src/phazer.cpp:43`
+**File**: `src/hw/light_gun.cpp`
 
-The phaser implementation increments CRTC R17 on every OUT to `&FBFE` when the phaser is not pressed. This is a simplified model inherited from Caprice32 — the real hardware latches the CRTC's beam position when the photosensor detects light. Works for simple phaser games but is not cycle-accurate.
+With the trigger up, a rising D7 written to `&FBFE` makes the CRTC latch its current address into R16/R17, which is how software reads the trigger. The sensor latches the beam position while the trigger is held. See `docs/hardware/light-gun-device.md` §3.
 
 ---
 

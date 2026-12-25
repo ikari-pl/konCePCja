@@ -125,8 +125,6 @@ TEST(PlusCartBoot, ReachesMenuWithoutDerailing) {
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty()) << "system.cpr is not a valid RIFF/AMS! container";
 
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
   // cb00 is the OS (boots at 0x0000): a misparse that shifts it off 0x0000
   // sends the CPU into NOPs → garbage, the exact "big blue nothing" symptom.
   ASSERT_EQ(cart[0], 0x01) << "cb00[0] must be the OS boot opcode (LD BC,nn)";
@@ -135,7 +133,6 @@ TEST(PlusCartBoot, ReachesMenuWithoutDerailing) {
   ASSERT_TRUE(m.build(cart.data(), 0x8000)) << "build from cartridge bank 0+1";
   m.attach_cartridge(cart.data(), cart.size());
   m.set_asic(true);  // model 3: the ASIC is on the board
-  if (amsdos.size() >= 0x4000) m.attach_amsdos(amsdos.data(), amsdos.size());
 
   std::vector<uint8_t> fb(
       static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3, 0);
@@ -220,14 +217,11 @@ TEST(PlusCartBoot, BurninTitleHoldsWithoutDerailing) {
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty());
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
 
   subcycle::Machine m;
   ASSERT_TRUE(m.build(cart.data(), 0x8000));
   m.attach_cartridge(cart.data(), cart.size());
   m.set_asic(true);
-  if (amsdos.size() >= 0x4000) m.attach_amsdos(amsdos.data(), amsdos.size());
   std::vector<uint8_t> fb(
       static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3, 0);
   m.attach_framebuffer(fb.data(), subcycle::kFbWidth, subcycle::kFbHeight);
@@ -288,14 +282,11 @@ TEST(PlusCartBoot, BurninRaceStartsOnFireWithoutDerailing) {
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty());
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
 
   subcycle::Machine m;
   ASSERT_TRUE(m.build(cart.data(), 0x8000));
   m.attach_cartridge(cart.data(), cart.size());
   m.set_asic(true);
-  if (amsdos.size() >= 0x4000) m.attach_amsdos(amsdos.data(), amsdos.size());
   std::vector<uint8_t> fb(
       static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3, 0);
   m.attach_framebuffer(fb.data(), subcycle::kFbWidth, subcycle::kFbHeight);
@@ -363,8 +354,6 @@ TEST(PlusCartBoot, WakeTierMatchesFaithfulIncludingAudio) {
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty());
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
 
   subcycle::Machine faithful, wake;
   std::vector<std::vector<uint8_t>> fbs(2);
@@ -374,7 +363,6 @@ TEST(PlusCartBoot, WakeTierMatchesFaithfulIncludingAudio) {
     ASSERT_TRUE(m.build(cart.data(), 0x8000));
     m.attach_cartridge(cart.data(), cart.size());
     m.set_asic(true);
-    if (amsdos.size() >= 0x4000) m.attach_amsdos(amsdos.data(), amsdos.size());
     fbs[i].assign(
         static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3, 0);
     m.attach_framebuffer(fbs[i].data(), subcycle::kFbWidth,
@@ -443,8 +431,6 @@ TEST(PlusCartBoot, FastTierMatchesWakeIncludingAudio) {
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty());
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
 
   constexpr size_t kFbLen =
       static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3;
@@ -458,8 +444,6 @@ TEST(PlusCartBoot, FastTierMatchesWakeIncludingAudio) {
     ASSERT_TRUE(s->m.build(cart.data(), 0x8000));
     s->m.attach_cartridge(cart.data(), cart.size());
     s->m.set_asic(true);
-    if (amsdos.size() >= 0x4000)
-      s->m.attach_amsdos(amsdos.data(), amsdos.size());
     s->m.attach_framebuffer(s->fb.data(), subcycle::kFbWidth,
                             subcycle::kFbHeight);
   }

@@ -69,6 +69,27 @@ TEST(Ppi, ControlConfiguresAndClearsLatches) {
   EXPECT_EQ(r.portC, 0x00) << "mode-set clears the output latches (real 8255)";
 }
 
+// The two PPI tests CRTC-detection code runs to tell a 6128+ from the rest.
+TEST(Ppi, PlusKeepsLatchesAndAlwaysReadsPortBInputs) {
+  for (const bool plus : {false, true}) {
+    SCOPED_TRACE(plus);
+    PpiRig rig;
+    make_ppi(rig);
+    ppi_set_plus(&rig.dev, plus);
+    board_reset(&rig.board);  // the machine stays a Plus
+    io_write(rig, 3, 0x82);
+    io_write(rig, 2, 0x0F);
+    EXPECT_EQ(io_read(rig, 2), 0x0F);
+    io_write(rig, 3, 0x82);
+    EXPECT_EQ(io_read(rig, 2), plus ? 0x0F : 0x00);
+
+    const uint8_t live = io_read(rig, 1);
+    io_write(rig, 3, 0x80);  // Port B as an output
+    io_write(rig, 1, 0x55);
+    EXPECT_EQ(io_read(rig, 1), plus ? live : 0x55);
+  }
+}
+
 TEST(Ppi, PortCSelectsKeyboardRowAndDrivesAyControl) {
   PpiRig rig;
   make_ppi(rig);

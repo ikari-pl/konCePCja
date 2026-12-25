@@ -98,7 +98,8 @@ Clocked by `clk.psg` (1 MHz). Three dividers run off it:
   envelope period EP (registers 11/12; 0 behaves as 1), and each expiry moves the
   envelope one step. Register 13's 4 shape bits (Continue / Attack / Alternate /
   Hold) drive the classic 10-distinct-waveform state machine over a **5-bit** level
-  (0..31). Writing register 13 **restarts** the envelope (even with the same value).
+  (0..31). Writing register 13 **restarts** the envelope (even with the same value),
+  its period counter included: the first step always has full duration.
   The rate comes from the GI datasheet: the input clock is counted down by 256 and
   then by EP, and that drives one 16-state cycle, so one full ramp takes 256·EP
   clocks (one 4-bit level per 16·EP). With 32 levels in the same ramp, each step

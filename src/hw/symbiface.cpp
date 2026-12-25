@@ -59,13 +59,37 @@ sf2_state* self_of(void* self) { return static_cast<sf2_state*>(self); }
 ide_drive* active(sf2_state* f) { return &f->ide[f->active_drive]; }
 bool present(const sf2_state* f, int d) { return f->img[d] != nullptr; }
 
+// The geometry IDENTIFY reports; CHS addresses are translated with it.
+constexpr uint32_t kHeads = 16;
+constexpr uint32_t kSectorsPerTrack = 63;
+constexpr uint8_t kDhLba = 0x40;  // drive/head bit 6: 1 = LBA, 0 = CHS
+
+// The sector the register file addresses. A CHS sector number outside 1-63
+// names no sector: past the end of any image, so the command ends in IDNF.
 uint32_t ide_lba(const ide_drive* d) {
+  if (!(d->drive_head & kDhLba)) {
+    if (d->lba_low == 0 || d->lba_low > kSectorsPerTrack) return UINT32_MAX;
+    const uint32_t cylinder =
+        (static_cast<uint32_t>(d->lba_high) << 8) | d->lba_mid;
+    return (((cylinder * kHeads) + (d->drive_head & 0x0F)) * kSectorsPerTrack) +
+           d->lba_low - 1;
+  }
   return (static_cast<uint32_t>(d->drive_head & 0x0F) << 24) |
          (static_cast<uint32_t>(d->lba_high) << 16) |
          (static_cast<uint32_t>(d->lba_mid) << 8) | d->lba_low;
 }
 
 void set_lba(ide_drive* d, uint32_t lba) {
+  if (!(d->drive_head & kDhLba)) {
+    const uint32_t track = lba / kSectorsPerTrack;
+    const uint32_t cylinder = track / kHeads;
+    d->lba_low = static_cast<uint8_t>((lba % kSectorsPerTrack) + 1);
+    d->lba_mid = cylinder & 0xFF;
+    d->lba_high = (cylinder >> 8) & 0xFF;
+    d->drive_head =
+        static_cast<uint8_t>((d->drive_head & 0xF0) | (track % kHeads));
+    return;
+  }
   d->lba_low = lba & 0xFF;
   d->lba_mid = (lba >> 8) & 0xFF;
   d->lba_high = (lba >> 16) & 0xFF;
@@ -97,12 +121,12 @@ void ide_do_identify(sf2_state* f) {
   const uint32_t total = f->total_sectors[f->active_drive];
   std::memset(d->sector_buf, 0, 512);
   uint8_t* b = d->sector_buf;
-  uint32_t cyls = total / (16 * 63);
+  uint32_t cyls = total / (kHeads * kSectorsPerTrack);
   cyls = std::min<uint32_t>(cyls, 16383);
   put_word(b, 0, 0x0040);  // non-removable, hard-sectored
   put_word(b, 1, static_cast<uint16_t>(cyls));
-  put_word(b, 3, 16);
-  put_word(b, 6, 63);
+  put_word(b, 3, kHeads);
+  put_word(b, 6, kSectorsPerTrack);
   ide_set_string(b, 10, 10, "KONCEPCJA001");
   ide_set_string(b, 23, 4, "1.00");
   ide_set_string(b, 27, 20, "konCePCja Virtual CF");
@@ -110,9 +134,9 @@ void ide_do_identify(sf2_state* f) {
   put_word(b, 49, 0x0200);  // LBA supported
   put_word(b, 53, 0x0001);
   put_word(b, 54, static_cast<uint16_t>(cyls));
-  put_word(b, 55, 16);
-  put_word(b, 56, 63);
-  const uint32_t chs = cyls * 16 * 63;
+  put_word(b, 55, kHeads);
+  put_word(b, 56, kSectorsPerTrack);
+  const uint32_t chs = cyls * kHeads * kSectorsPerTrack;
   put_word(b, 57, static_cast<uint16_t>(chs & 0xFFFF));
   put_word(b, 58, static_cast<uint16_t>(chs >> 16));
   put_word(b, 60, static_cast<uint16_t>(total & 0xFFFF));

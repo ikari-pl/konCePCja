@@ -24,7 +24,7 @@ struct mem_state {
   uint8_t upper_rom[0x4000] = {0};  // BASIC/AMSDOS (0xC000-0xFFFF when enabled)
   uint8_t rom_config = 0;  // bit2 = lower-ROM disable, bit3 = upper-ROM disable
   uint8_t ram_config = 0;  // PAL banking latch: 11 bbb ccc
-  uint8_t ram_ext = 0;     // Yarek extended bank bits (inverted A13..A11)
+  uint8_t ram_ext = 0;     // Yarek extended bank bits (inverted A10..A8)
   uint8_t rom_select = 0;  // upper-ROM number (A13-low I/O write, &DFxx)
   // One-tick write latch (docs §4b): RAM commits a CPU write on the NEXT
   // master cycle, so a same-access /RAMDIS (settling one tick behind the
@@ -201,11 +201,22 @@ const uint8_t* cart_page(const mem_state* m, int bank) {
   return &m->cart[static_cast<size_t>(cart_image_page(m, bank)) * 0x4000];
 }
 
-// The cartridge bank serving a CPU read of `addr`, or -1 (RAM / no cart).
+// The upper ROM a read would see when it is paged in with number `n`
+// selected. A board fitted for that number answers first, over a Plus
+// cartridge too (it asserts /ROMDIS); an unpopulated number falls back to the
+// cartridge page or the onboard BASIC.
+const uint8_t* upper_rom_ptr(const mem_state* m, uint8_t n, int cart_bank) {
+  if (m->roms[n]) return m->roms[n];
+  return m->cart ? cart_page(m, cart_bank) : m->upper_rom;
+}
+
+// The cartridge bank serving a CPU read of `addr`, or -1 (RAM, an expansion
+// ROM or no cart).
 int cart_bank_of(const mem_state* m, uint16_t addr) {
   if (!m->cart) return -1;
   if (lower_rom_serves(m, addr)) return clamp_bank(m, m->cart_lower);
-  if (addr >= 0xC000 && upper_rom_on(m)) return clamp_bank(m, m->cart_upper);
+  if (addr >= 0xC000 && upper_rom_on(m) && !m->roms[m->rom_select])
+    return clamp_bank(m, m->cart_upper);
   return -1;
 }
 
@@ -318,15 +329,8 @@ uint8_t mem_read(mem_state* m, uint16_t addr) {
     }
     return m->lower_rom[addr];
   }
-  if (addr >= 0xC000 && upper_rom_on(m)) {
-    if (m->cart) {  // Plus: high ROM = the ROM-select-mapped cartridge bank
-      return cart_page(m, m->cart_upper)[addr - 0xC000];
-    }
-    // Multi-ROM select: the latched number picks the expansion ROM; an
-    // unpopulated number falls back to the onboard BASIC (no board answers).
-    const uint8_t* rom = m->roms[m->rom_select];
-    return rom ? rom[addr - 0xC000] : m->upper_rom[addr - 0xC000];
-  }
+  if (addr >= 0xC000 && upper_rom_on(m))
+    return upper_rom_ptr(m, m->rom_select, m->cart_upper)[addr - 0xC000];
   return *banked_ptr(m,
                      addr);  // ROM overlays win over whatever page is banked in
 }
@@ -345,11 +349,8 @@ const uint8_t* slot_read_ptr(mem_state* m, uint16_t slot_base,
                              bool rom_overlays) {
   if (rom_overlays) {
     if (lower_rom_serves(m, slot_base)) return lower_rom_ptr(m);
-    if (slot_base >= 0xC000 && upper_rom_on(m)) {
-      if (m->cart) return cart_page(m, m->cart_upper);
-      const uint8_t* rom = m->roms[m->rom_select];
-      return rom ? rom : m->upper_rom;
-    }
+    if (slot_base >= 0xC000 && upper_rom_on(m))
+      return upper_rom_ptr(m, m->rom_select, m->cart_upper);
   }
   return banked_ptr(m, slot_base);
 }
@@ -394,11 +395,12 @@ void mem_io_write_decode(mem_state* m, uint16_t addr, uint8_t d) {
   }
   // RAM banking: the 6128 PAL 16L8 — decodes only A15 low + data 11xxxxxx (it
   // answers &7Fxx but also e.g. &3Fxx). The Yarek extended bank bits ride on
-  // the INVERTED address bits A13..A11 of this very write (&7Fxx → 111 → ext
-  // 0, so standard software always lands in the first 512K).
+  // the INVERTED address bits A10..A8 of this very write (&7Fxx → 111 → ext
+  // 0, so standard software always lands in the first 512K; &7Exx is the next
+  // 512K, down to &78xx).
   if ((addr & 0x8000) == 0 && (d & 0xC0) == 0xC0) {
     m->ram_config = d;
-    m->ram_ext = static_cast<uint8_t>((~(addr >> 11)) & 7);
+    m->ram_ext = static_cast<uint8_t>((~(addr >> 8)) & 7);
     m->fast_dirty = 1;
   }
   // Upper-ROM select: board logic latches any write with A13 low (&DFxx
@@ -433,14 +435,8 @@ void fast_rebuild(mem_state* m) {
       m->rd_bank[slot] = m->lower_rom;
     }
   }
-  if (upper_rom_on(m)) {
-    if (m->cart) {
-      m->rd_bank[3] = cart_page(m, m->cart_upper);
-    } else {
-      const uint8_t* rom = m->roms[m->rom_select];
-      m->rd_bank[3] = rom ? rom : m->upper_rom;
-    }
-  }
+  if (upper_rom_on(m))
+    m->rd_bank[3] = upper_rom_ptr(m, m->rom_select, m->cart_upper);
   m->fast_dirty = 0;
 }
 
@@ -654,7 +650,7 @@ MemSlotSource mem_slot_source(const Device* dev, uint8_t slot) {
     return out;
   }
   if (slot == 3 && upper_rom_on(m)) {
-    if (m->cart) {
+    if (m->cart && !m->roms[m->rom_select]) {
       out.kind = MEM_SLOT_CART;
       out.number = cart_image_page(m, m->cart_upper);
     } else {
@@ -819,8 +815,7 @@ const uint8_t* mem_lower_rom(const Device* dev) {
 
 const uint8_t* mem_upper_rom(const Device* dev, uint8_t n) {
   const mem_state* m = static_cast<const mem_state*>(dev->self);
-  if (m->cart) return cart_page(m, plus_upper_page(n));
-  return m->roms[n] ? m->roms[n] : m->upper_rom;
+  return upper_rom_ptr(m, n, plus_upper_page(n));
 }
 
 uint8_t mem_fast_read(const Device* dev, uint16_t addr) {

@@ -6379,7 +6379,7 @@ void imgui_render_serial_terminal() {
   if (s_serial_term.rx_buffer.size() > SerialTerminalState::BUFFER_SIZE)
     s_serial_term.rx_buffer.resize(SerialTerminalState::BUFFER_SIZE);
 
-  // Status bar: the board's card, as the CPC sees it at $FADE
+  // Status bar: the board's card, as the CPC sees it at $FADD
   const Rs232Regs card = serial_card_regs();
   const auto backend = g_serial_interface.backend();
   ImGui::Text("DART: TX=%s RX=%s (%d in FIFO, %zu queued) | Backend: %s",

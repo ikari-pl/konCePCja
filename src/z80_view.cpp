@@ -846,6 +846,9 @@ bool eval_wp_condition(const Watchpoint& w, uint16_t addr, uint8_t val,
   if (!w.condition) return true;
   ExprContext ctx;
   ctx.z80 = &z80;
+  ctx.crtc = &CRTC;
+  ctx.ga = &GateArray;
+  ctx.psg = &PSG;
   ctx.address = addr;
   ctx.value = val;
   ctx.previous = old_val;

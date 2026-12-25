@@ -885,6 +885,12 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
       cdev_.tick(cdev_.self, in, &next);
     }
   }
+  // The Magnum Phaser's trigger port can strobe LPEN between char boundaries.
+  if (wk_light_gun_on_ && !cur.clk.crtc && cur.cpu.iorq && cur.cpu.wr) {
+    Bus lg_next = bus_resting();
+    lgdev_.tick(lgdev_.self, in, &lg_next);
+    if (lg_next.pen.strobe) crtc_batch_lpen_latch(&cdev_, true);
+  }
   if (w_ppi) pdev_.tick(pdev_.self, in, &next);
   if (w_psg) sdev_.tick(sdev_.self, in, &next);
   if (w_mem) mdev_.tick(mdev_.self, in, &next);
@@ -1326,6 +1332,16 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
     }
   }
   ga_fast_io_write(&gdev_, port, val);
+  if (fs_lpen_on_) {  // the Magnum Phaser's trigger port
+    Bus in = bus_resting();
+    in.cpu.addr = port;
+    in.cpu.data = val;
+    in.cpu.iorq = true;
+    in.cpu.wr = true;
+    Bus out = bus_resting();
+    lgdev_.tick(lgdev_.self, &in, &out);
+    if (out.pen.strobe) crtc_batch_lpen_latch(&cdev_, true);
+  }
   mem_fast_io_write(&mdev_, port, val);
   if (fs_asic_on_ && !asic_early) asic_write();
   PpiAyLines lines{};
@@ -1423,7 +1439,7 @@ bool Machine::mf2_paged_in() const {
   if ((wk_exp_on_ & kExpMf2) == 0) return false;
   Mf2Regs r{};
   mf2_peek(&mfdev_, &r);
-  return r.active != 0;
+  return r.active != 0 || r.armed != 0;
 }
 
 uint8_t Machine::fs_io_read_event(uint16_t port, uint64_t rel_sample) {

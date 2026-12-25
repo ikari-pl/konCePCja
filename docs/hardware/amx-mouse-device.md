@@ -32,9 +32,10 @@ the firmware's scan timing (dozens of microseconds per row).
 | 5 | Fire1 | RIGHT button held |
 | 6 | Fire3 | MIDDLE button held |
 
-Direction bits stay LOW while the axis' mickey counter is nonzero; each
-row-9 **deselect → reselect** edge consumes one count per axis (opposite
-signs never mix — the counter is signed). Buttons are level-driven,
+Selecting row 9 pulls an axis' direction bit LOW when its mickey counter is
+nonzero, for as long as the row stays selected; the **deselect** that follows
+consumes the one count per axis that was shown (opposite signs never mix — the
+counter is signed). A single pending mickey is therefore read once, not lost. Buttons are level-driven,
 active-low, no monostable.
 
 ## 3. Host feed and layering
@@ -53,5 +54,5 @@ already rely on).
 ## 4. State
 
 Serialized: pending mickey counters, button mask, the row-select
-monostable (selected/armed), plugged. Reset: counters and monostable
+monostable (selected, directions shown), plugged. Reset: counters and monostable
 clear; plugged persists (a reset does not unplug the connector).

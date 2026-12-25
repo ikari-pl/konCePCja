@@ -39,7 +39,10 @@ bytes in then commit + chain), IDENTIFY (0xEC — the KONCEPCJA001 /
 IDLE IMMEDIATE (0xE1) and INIT PARAMS (0x91) as DRDY no-ops; anything
 else aborts (ERR + 0x04). Status bits: DRDY when a drive is attached, DRQ
 while the sector buffer wants the CPU, ERR + error code (0x04 abort,
-0x10 IDNF past the end). Transfers complete immediately per access (a CF
+0x10 IDNF past the end). Drive/head bit 6 picks the addressing: 1 = 28-bit
+LBA, 0 = CHS in the 16-head, 63-sector geometry IDENTIFY reports (sector
+numbers start at 1; 0 or above 63 ends in IDNF), and multi-sector transfers
+advance the registers in the same form. Transfers complete immediately per access (a CF
 card's PIO latency is sub-microsecond at CPC bus speeds — the "fast IDE"
 model is the hardware-honest one here).
 
@@ -62,8 +65,9 @@ D1 right, D2 middle, active high). The host feeds WHOLE mickeys + a
 button mask (`sf2_mouse_feed(dev, dx, dy, buttons)` — SDL button order,
 bit0 left / bit1 middle / bit2 right; the Device does the SF2 mapping and
 the Y-axis flip). Large deltas are CHUNKED into multiple ±31/32 packets
-(the golden master clamps-and-drops because it is fed per SDL event; the
-Device is fed per frame, so chunking preserves the same observable motion).
+(a full FIFO drops the rest). The live feed does the same on the host side:
+`symbiface_mouse_update()` turns SDL/IPC motion into packets, and the bridge
+passes them on one by one (the unit a recording stores).
 Button packets are pushed on CHANGE only. The 64-deep FIFO drops new
 entries when full (golden master). FIFO pops are empty-safe (mode 00).
 

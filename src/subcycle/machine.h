@@ -32,6 +32,7 @@
 #include "hw/m4.h"
 #include "hw/mf2.h"
 #include "hw/plotter_hp7470a.h"
+#include "hw/ppi.h"
 #include "hw/printer.h"
 #include "hw/probe.h"
 #include "hw/rs232.h"
@@ -455,7 +456,10 @@ class Machine {
   // Plus/6128+ ASIC (asic-device.md): live only on model=3. Locked until a
   // Plus program sends the unlock knock; totally inert while unplugged.
   const Device* asic() const { return &adev_; }
-  void set_asic(bool plugged) { asic_set_plugged(&adev_, plugged); }
+  void set_asic(bool plugged) {
+    asic_set_plugged(&adev_, plugged);
+    ppi_set_plus(&pdev_, plugged);  // the ASIC replaces the 8255 too
+  }
   void set_m4(bool plugged) { m4_set_plugged(&m4dev_, plugged); }
   void set_m4_slot(int slot) { m4_set_slot(&m4dev_, slot); }
   void attach_m4_rom(const uint8_t* rom16k, size_t len) {

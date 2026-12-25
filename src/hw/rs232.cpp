@@ -320,11 +320,11 @@ void rs232_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
           case 0:
             v = fifo_pop(s);
             break;
-          case 1:
+          case 2:
             v = 0;  // channel B data: unwired
             break;
-          default:
-            v = dart_ctrl_read(s, offset == 2);
+          default:  // A0 = 1: control, A1 picks the channel
+            v = dart_ctrl_read(s, offset == 1);
             break;
         }
       } else {
@@ -342,10 +342,10 @@ void rs232_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
           s->tx_buf_full = 1;
           if (s->host_tx) s->host_tx(in->cpu.data, s->host_tx_ctx);
           break;
-        case 1:
+        case 2:
           break;  // channel B data: unwired
         default:
-          dart_ctrl_write(s, offset == 2, in->cpu.data);
+          dart_ctrl_write(s, offset == 1, in->cpu.data);
           break;
       }
     } else {

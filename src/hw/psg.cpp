@@ -95,6 +95,9 @@ uint16_t tone_period(const psg_state* p, int chan) {
 
 void env_restart(psg_state* p) {
   const uint8_t shape = p->reg[13];
+  // The period restarts too: the first step always lasts a full 8 x EP us.
+  p->env_div = 0;
+  p->env_cnt = 0;
   p->env_holding = false;
   p->env_step = 0;
   p->env_attack_seg = (shape & 0x04) != 0;  // ATTACK → ramp up this segment
