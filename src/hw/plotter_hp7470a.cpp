@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <new>
 
 #include "plotter_page.h"
@@ -87,7 +88,8 @@ struct plotter_state {
   // Unused: the parser sees the queries itself. Kept for the layout of the
   // saved state.
   char qbuf[64] = {0};
-  uint8_t qlen = 0;
+  uint8_t error = 0;  // what OE answers and clears: 0 none, 1 unknown
+                      // instruction, 2 too few parameters
 
   // HP-GL parser (the legacy HpglPlotter, flattened)
   char cmd[CMDBUF_SIZE] = {0};
@@ -172,7 +174,19 @@ float tyf(const plotter_state* s, float y) {
 float dxf(const plotter_state* s, float dx) { return txf(s, dx) - txf(s, 0); }
 float dyf(const plotter_state* s, float dy) { return tyf(s, dy) - tyf(s, 0); }
 
+// What a coordinate can hold; anything that is no number is out of range too.
+float to_coord(float v) {
+  return v >= PLT_COORD_MIN ? std::min(v, PLT_COORD_MAX) : PLT_COORD_MIN;
+}
+
+void hold_pen_in_range(plotter_state* s) {
+  s->pen_x = to_coord(s->pen_x);
+  s->pen_y = to_coord(s->pen_y);
+}
+
 void move_to(plotter_state* s, float x, float y) {
+  x = to_coord(x);
+  y = to_coord(y);
   if (s->pen_down && s->selected_pen > 0) {
     PlotSeg seg{};
     seg.type = 0;  // Line
@@ -218,6 +232,7 @@ void cmd_IN(plotter_state* s) {
   s->char_dir_rise = 0;
   s->char_slant = 0;
   s->label_term = 0x03;
+  s->error = 0;
 }
 
 void cmd_DF(plotter_state* s) {
@@ -235,8 +250,8 @@ void cmd_DF(plotter_state* s) {
 
 void cmd_SP(plotter_state* s, const float* p, int n) {
   s->pen_down = 0;  // pen lifts during change
-  s->selected_pen = (n == 0) ? 0 : static_cast<int8_t>(p[0]);
-  if (s->selected_pen < 0 || s->selected_pen > 2) s->selected_pen = 0;
+  const bool there = n != 0 && p[0] >= 0 && p[0] < 3;  // two pens, and none
+  s->selected_pen = there ? static_cast<int8_t>(p[0]) : int8_t{0};
 }
 
 void cmd_PU(plotter_state* s, const float* p, int n) {
@@ -379,6 +394,7 @@ void cmd_LB(plotter_state* s, const char* text, uint16_t len) {
         std::memcpy(seg.text, run, std::min(run_len, sizeof(seg.text) - 1));
         seg_push(s, seg);
       });
+  hold_pen_in_range(s);
 }
 
 void cmd_DT(plotter_state* s, const char* params, uint16_t len) {
@@ -451,7 +467,7 @@ int parse_params(const char* params, float* out) {
   return n;
 }
 
-// ── responses (legacy PlotterBackend, byte-exact) ────────────────────────
+// ── responses ───────────────────────────────────────────────
 
 void resp_push(plotter_state* s, const char* str) {
   for (const char* c = str; *c; c++) {
@@ -462,13 +478,84 @@ void resp_push(plotter_state* s, const char* str) {
   }
 }
 
+void resp_ints(plotter_state* s, std::initializer_list<float> values) {
+  char buf[RESP_SIZE + 1];
+  size_t at = 0;
+  for (float const v : values)
+    at += static_cast<size_t>(std::snprintf(buf + at, sizeof(buf) - at, "%ld,",
+                                            std::lround(to_coord(v))));
+  buf[at - 1] = '\r';
+  resp_push(s, buf);
+}
+
 void answer_query(plotter_state* s, char m1) {
-  if (m1 == 'S')
-    resp_push(s, "16\r");  // Ready
-  else if (m1 == 'D')
-    resp_push(s, "0,0,10900,7650\r");  // plottable area, A4
-  else if (m1 == 'I')
-    resp_push(s, "7470A\r");  // model
+  switch (m1) {
+    case 'S':
+      resp_push(s, "16\r");  // Ready
+      return;
+    case 'D':
+      resp_push(s, "0,0,10900,7650\r");  // plottable area, A4
+      return;
+    case 'I':
+      resp_push(s, "7470A\r");  // model
+      return;
+    case 'A':  // where the pen is, plotter units, and whether it is down
+      resp_ints(s, {s->pen_x, s->pen_y, float{s->pen_down != 0 ? 1.0f : 0.0f}});
+      return;
+    case 'C': {  // the same in the program's own units
+      if (!s->scaling_active) {
+        answer_query(s, 'A');
+        return;
+      }
+      float const w = s->p2_x - s->p1_x;
+      float const h = s->p2_y - s->p1_y;
+      float const x = w == 0 ? 0 : (s->pen_x - s->p1_x) / w;
+      float const y = h == 0 ? 0 : (s->pen_y - s->p1_y) / h;
+      char buf[RESP_SIZE + 1];
+      std::snprintf(buf, sizeof(buf), "%.4f,%.4f,%d\r",
+                    to_coord(s->sc_xmin + (x * (s->sc_xmax - s->sc_xmin))),
+                    to_coord(s->sc_ymin + (y * (s->sc_ymax - s->sc_ymin))),
+                    s->pen_down != 0 ? 1 : 0);
+      resp_push(s, buf);
+      return;
+    }
+    case 'E':  // the first error since the last OE or IN
+      resp_ints(s, {static_cast<float>(s->error)});
+      s->error = 0;
+      return;
+    case 'F':  // plotter units per mm
+      resp_push(s, "40,40\r");
+      return;
+    case 'O':  // options: selects pens, draws arcs and circles
+      resp_push(s, "0,1,0,0,1,0,0,0\r");
+      return;
+    case 'P':
+      resp_ints(s, {s->p1_x, s->p1_y, s->p2_x, s->p2_y});
+      return;
+    case 'W':
+      resp_ints(s, {s->win_x1, s->win_y1, s->win_x2, s->win_y2});
+      return;
+    default:
+      if (s->error == 0) s->error = 1;
+      return;
+  }
+}
+
+// What the 7470A knows and this one passes over: nothing on the page depends on
+// it, or it is not drawn yet.
+bool ignored_instruction(char m0, char m1) {
+  constexpr char kIgnored[] =
+      "CA CP CS DR EW FT IM PT RA RR SA SL SM SR SS TL UC VS WG XT YT ";
+  for (const char* k = kIgnored; *k != 0; k += 3)
+    if (k[0] == m0 && k[1] == m1) return true;
+  return false;
+}
+
+// The fewest parameters an instruction needs to do anything.
+int params_needed(char m0, char m1) {
+  if (m0 == 'A') return 3;  // AA, AR
+  if (m0 == 'E' && (m1 == 'A' || m1 == 'R')) return 2;
+  return m0 == 'C' && m1 == 'I' ? 1 : 0;
 }
 
 // ── command dispatch (legacy process_command) ────────────────────────────
@@ -511,6 +598,7 @@ void process_command(plotter_state* s, const char* cmd, uint16_t len) {
   }
 
   int const n = parse_params(params, p);
+  if (n < params_needed(m0, m1) && s->error == 0) s->error = 2;
 
   if (m0 == 'S' && m1 == 'P')
     cmd_SP(s, p, n);
@@ -544,7 +632,10 @@ void process_command(plotter_state* s, const char* cmd, uint16_t len) {
     cmd_IP(s, p, n);
   else if (m0 == 'I' && m1 == 'W')
     cmd_IW(s, p, n);
-  // Everything else (VS, PT, ESC fragments) is ignored, as on the oracle.
+  else if (m0 >= 'A' && m0 <= 'Z' && !ignored_instruction(m0, m1) &&
+           s->error == 0)
+    s->error = 1;  // (what an ESC. sequence leaves behind starts with a '.')
+  hold_pen_in_range(s);
 }
 
 // ── byte feed (legacy feed_byte) ─────────────────────────────────────────
@@ -768,7 +859,7 @@ void plt_dev_reset(void* self) {
   s->flow_pending = 0;
   s->resp_head = 0;
   s->resp_count = 0;
-  s->qlen = 0;
+  s->error = 0;
   s->cmd_len = 0;
   s->label_len = 0;
   s->in_label = 0;
@@ -881,7 +972,8 @@ void plt_load(void* self, const void* buf) {
   s->in_count = std::min(s->in_count, INBUF_SIZE);
   s->resp_head %= RESP_SIZE;
   s->resp_count = std::min(s->resp_count, RESP_SIZE);
-  s->qlen = std::min<uint8_t>(s->qlen, sizeof(s->qbuf));
+  // Format 2 had something else in this byte.
+  if (b[0] == 2 || s->error > 2) s->error = 0;
   s->cmd_len = std::min<uint16_t>(s->cmd_len, CMDBUF_SIZE - 1);
   s->label_len = std::min<uint16_t>(s->label_len, CMDBUF_SIZE - 1);
   if (s->selected_pen < 0 || s->selected_pen > 2) s->selected_pen = 0;

@@ -84,11 +84,17 @@ Output commands queue a response into the TX path, transmitted on
 read-until-CR loop at PRL+$1A32 polls until CR arrives, authentic pacing
 included):
 
-| Query | Response (legacy oracle, byte-exact) |
-|-------|--------------------------------------|
-| `OS;` | `16\r` (Ready; bit3 Initialized not modeled — oracle constant) |
+| Query | Response |
+|-------|----------|
+| `OS;` | `16\r` (Ready; always; the other bits are not modeled) |
 | `OD;` | `0,0,10900,7650\r` |
 | `OI;` | `7470A\r` |
+| `OA;` | pen position in plotter units and 1 when it is down: `x,y,p\r` |
+| `OC;` | the same; under SC in user units with four decimals |
+| `OE;` | error number, then cleared: 0 none, 1 unknown instruction, 2 too few parameters |
+| `OF;` | `40,40\r` (plotter units per mm) |
+| `OO;` | `0,1,0,0,1,0,0,0\r` (selects pens, draws arcs and circles) |
+| `OP;`, `OW;` | P1 and P2, the window: `x1,y1,x2,y2\r` |
 | ENQ   | free-space decimal + `\r` (§2) |
 
 A query is answered when it ends: at `;`, the next mnemonic, CR, LF or `:`.

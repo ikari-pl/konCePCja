@@ -156,7 +156,7 @@ void duo_set_card_divisor(DuoRig& rig, uint16_t divisor) {
 // Send one byte through the DART, waiting for TX-buffer-empty first.
 void dart_send(DuoRig& rig, uint8_t byte) {
   for (int guard = 0; guard < 40; guard++) {
-    if (duo_io_read(rig, 0xFADD) & 0x08) break;  // RR0 TX buffer empty
+    if (duo_io_read(rig, 0xFADD) & 0x04) break;  // RR0 TX buffer empty
     for (int i = 0; i < 200; i++) rig.tick();
   }
   duo_io_write(rig, 0xFADC, byte);
@@ -474,6 +474,38 @@ TEST(PlotterHp7470a, RespondsToDimensionAndIdQueries) {
   duo_set_card_divisor(rig, 1);
   EXPECT_EQ(query(rig, "OD;"), "0,0,10900,7650\r");
   EXPECT_EQ(query(rig, "OI;"), "7470A\r");
+}
+
+TEST(PlotterHp7470a, RespondsToPositionScaleAndErrorQueries) {
+  DuoRig rig;
+  make_duo_rig(rig);
+  duo_set_card_divisor(rig, 1);
+  EXPECT_EQ(query(rig, "IN;SP1;PA100,200;PD;OA;"), "100,200,1\r");
+  EXPECT_EQ(query(rig, "OC;"), "100,200,1\r");
+  EXPECT_EQ(query(rig, "IP0,0,1000,2000;SC0,10,0,10;OC;"), "1.0000,1.0000,1\r");
+  EXPECT_EQ(query(rig, "OP;"), "0,0,1000,2000\r");
+  EXPECT_EQ(query(rig, "IW1,2,3,4;OW;"), "1,2,3,4\r");
+  EXPECT_EQ(query(rig, "OF;"), "40,40\r");
+  EXPECT_EQ(query(rig, "OO;"), "0,1,0,0,1,0,0,0\r");
+  EXPECT_EQ(query(rig, "IN;VS10;OE;"), "0\r") << "a known instruction";
+  EXPECT_EQ(query(rig, "QQ1;AA1;OE;"), "1\r") << "the first error stays";
+  EXPECT_EQ(query(rig, "OE;"), "0\r") << "read once";
+  EXPECT_EQ(query(rig, "AA1;OE;"), "2\r");
+}
+
+// Numbers no coordinate or pen number holds.
+TEST(PlotterHp7470a, NumbersOutOfRangeAreHeldInRange) {
+  DuoRig rig;
+  make_duo_rig(rig);
+  duo_set_card_divisor(rig, 1);
+  EXPECT_EQ(query(rig, "IN;PA99999999999,-99999999999;OA;"),
+            "32767,-32768,0\r");
+  EXPECT_EQ(query(rig, "PR30000,-30000;PR30000,-30000;OA;"),
+            "32767,-32768,0\r");
+  EXPECT_EQ(query(rig, "IN;SP257;PD100,100;OE;"), "0\r");
+  PlotterRegs regs{};
+  plotter_hp7470a_peek(&rig.plt, &regs);
+  EXPECT_EQ(regs.selected_pen, 0);
 }
 
 // The program waits for the reply, so it must come whatever stands before the
