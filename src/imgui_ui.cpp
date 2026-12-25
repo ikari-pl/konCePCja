@@ -119,46 +119,21 @@ Rs232Regs serial_card_regs() {
 // Forward declarations
 namespace {
 void imgui_render_menubar();
-}  // namespace
-namespace {
 void imgui_render_topbar();
-}  // namespace
-namespace {
 void render_connect_overlay();
-}  // namespace
-namespace {
 void imgui_render_about();
-}  // namespace
-namespace {
 void imgui_render_devtools();
-}  // namespace
-namespace {
-void imgui_render_memory_tool();
-}  // namespace
-namespace {
 void imgui_render_vjoystick();
 }  // namespace
 
 // Height tracking for stacked menubar + topbar + devtools bar
 namespace {
 float s_menubar_h = 19.0f;  // ImGui main menu bar default height
-}  // namespace
-namespace {
 int s_main_topbar_h = 25;
-}  // namespace
-namespace {
 int s_devtools_bar_h = 0;
-}  // namespace
-namespace {
-ImVec2 s_layout_btn_pos;  // set in topbar, read in layout dropdown
-}  // namespace
-namespace {
+ImVec2 s_layout_btn_pos;             // set in topbar, read in layout dropdown
 bool s_topbar_height_dirty = false;  // defer SDL_SetWindowSize to after render
-}  // namespace
-namespace {
 int s_statusbar_h = 0;
-}  // namespace
-namespace {
 bool s_bottombar_height_dirty =
     false;  // defer SDL_SetWindowSize to after render
 }  // namespace
@@ -178,8 +153,6 @@ enum class OptionsTab : std::uint8_t {
   M4,
   Serial,
 };
-}  // namespace
-namespace {
 OptionsTab s_pending_options_tab = OptionsTab::None;
 }  // namespace
 
@@ -646,7 +619,6 @@ void imgui_render_local_windows() {
   if (imgui_state.show_serial_terminal) imgui_render_serial_terminal();
   if (imgui_state.show_plotter_preview) imgui_render_plotter_preview();
   if (imgui_state.show_devtools) imgui_render_devtools();
-  if (imgui_state.show_memory_tool) imgui_render_memory_tool();
   if (imgui_state.show_vkeyboard) imgui_render_vkeyboard();
   imgui_render_vjoystick();  // self-gates on show_vjoystick; always ticks so a
                              // closing window can release held matrix bits
@@ -5415,42 +5387,6 @@ void imgui_render_options() {
 // DevTools
 // ─────────────────────────────────────────────────
 
-// parse_hex, safe_read_word/dword moved to imgui_ui_testable.h
-
-// Format memory line into stack buffer - zero heap allocations
-// Buffer size: 512 bytes handles up to 64 bytes/line with all formats
-
-// Shared poke input UI with proper validation
-// Returns true if poke was executed
-namespace {
-bool ui_poke_input(char* addr_buf, size_t addr_size, char* val_buf,
-                   // NOLINTNEXTLINE(misc-unused-parameters): parameter retained
-                   // for API/callback signature stability
-                   size_t val_size, const char* id_suffix) {
-  ImGui::PushID(id_suffix);
-
-  ImGui::SetNextItemWidth(ui_dpi_px(50));
-  ImGui::InputText("Addr", addr_buf, addr_size,
-                   ImGuiInputTextFlags_CharsHexadecimal);
-  ImGui::SameLine();
-  ImGui::SetNextItemWidth(ui_dpi_px(40));
-  ImGui::InputText("Val", val_buf, val_size,
-                   ImGuiInputTextFlags_CharsHexadecimal);
-  ImGui::SameLine();
-
-  bool poked = false;
-  if (ImGui::Button("Poke")) {
-    unsigned long addr, val;
-    if (parse_hex(addr_buf, &addr, 0xFFFF) && parse_hex(val_buf, &val, 0xFF)) {
-      pbRAM[addr] = static_cast<byte>(val);
-      poked = true;
-    }
-  }
-  ImGui::PopID();
-  return poked;
-}
-}  // namespace
-
 namespace {
 bool devtools_first_open = true;
 }  // namespace
@@ -5784,165 +5720,6 @@ void imgui_render_devtools() {
   ImGui::End();
   ImGui::PopStyleColor();
   ImGui::PopStyleVar(4);
-}
-}  // namespace
-
-// ─────────────────────────────────────────────────
-// Memory Tool
-// ─────────────────────────────────────────────────
-
-namespace {
-void imgui_render_memory_tool() {
-  ImGui::SetNextWindowSize(ImVec2(ui_dpi_px(400), ui_dpi_px(340)),
-                           ImGuiCond_FirstUseEver);
-
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  bool open = true;
-  if (!ImGui::Begin("Memory Tool", &open, ImGuiWindowFlags_NoCollapse)) {
-    if (!open) imgui_state.show_memory_tool = false;
-    ImGui::End();
-    return;
-  }
-
-  // Poke
-  ui_poke_input(imgui_state.mem_poke_addr, sizeof(imgui_state.mem_poke_addr),
-                imgui_state.mem_poke_val, sizeof(imgui_state.mem_poke_val),
-                "mt");
-
-  // Display address
-  ImGui::SetNextItemWidth(ui_dpi_px(50));
-  ImGui::InputText("Display##mt", imgui_state.mem_display_addr,
-                   sizeof(imgui_state.mem_display_addr),
-                   ImGuiInputTextFlags_CharsHexadecimal);
-  ImGui::SameLine();
-  if (ImGui::Button("Go##mt")) {
-    unsigned long addr;
-    if (parse_hex(imgui_state.mem_display_addr, &addr, 0xFFFF))
-      imgui_state.mem_display_value = static_cast<int>(addr);
-    else
-      imgui_state.mem_display_value = -1;
-    imgui_state.mem_filter_value = -1;
-  }
-
-  // Bytes per line
-  const char* const bpl_items[] = {"1", "4", "8", "16", "32", "64"};
-  int const bpl_values[] = {1, 4, 8, 16, 32, 64};
-  int bpl_idx = 3;
-  for (int i = 0; i < 6; i++) {
-    if (bpl_values[i] == imgui_state.mem_bytes_per_line) bpl_idx = i;
-  }
-  ImGui::SetNextItemWidth(ui_dpi_px(60));
-  if (ImGui::Combo("Bytes/Line##mt", &bpl_idx, bpl_items, 6)) {
-    imgui_state.mem_bytes_per_line = bpl_values[bpl_idx];
-  }
-
-  // Filter
-  ImGui::SetNextItemWidth(ui_dpi_px(40));
-  ImGui::InputText("Filter Byte##mt", imgui_state.mem_filter_val,
-                   sizeof(imgui_state.mem_filter_val),
-                   ImGuiInputTextFlags_CharsHexadecimal);
-  ImGui::SameLine();
-  if (ImGui::Button("Filter##mt")) {
-    unsigned long val;
-    if (parse_hex(imgui_state.mem_filter_val, &val, 0xFF)) {
-      imgui_state.mem_filter_value = static_cast<int>(val);
-      imgui_state.mem_display_value = -1;
-    } else {
-      imgui_state.mem_filter_value = -1;
-    }
-  }
-  ImGui::SameLine();
-  if (ImGui::Button("Dump to stdout##mt")) {
-    int const bpl = imgui_state.mem_bytes_per_line;
-    for (unsigned int i = 0; i < 65536u / bpl; i++) {
-      std::cout << std::uppercase << std::setfill('0') << std::setw(4)
-                << std::hex << i * bpl << " : ";
-      for (int j = 0; j < bpl; j++) {
-        std::cout << std::setw(2)
-                  << static_cast<unsigned int>(pbRAM[(i * bpl) + j]) << " ";
-      }
-      std::cout << "\n";
-    }
-    std::cout << std::flush;
-  }
-
-  // Active mode indicator
-  if (imgui_state.mem_filter_value >= 0) {
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.8f, 0.2f, 1.0f));
-    ImGui::Text("[FILTER: %02X]", imgui_state.mem_filter_value & 0xFF);
-    ImGui::PopStyleColor();
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Clear##mtclear")) {
-      imgui_state.mem_filter_value = -1;
-    }
-  } else if (imgui_state.mem_display_value >= 0) {
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 1.0f, 0.5f, 1.0f));
-    ImGui::Text("[DISPLAY: %04X]", imgui_state.mem_display_value & 0xFFFF);
-    ImGui::PopStyleColor();
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Clear##mtclear")) {
-      imgui_state.mem_display_value = -1;
-    }
-  }
-
-  // Hex dump
-  if (ImGui::BeginChild("##mtmem", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
-    int const bpl = imgui_state.mem_bytes_per_line;
-    int const total_lines = 65536 / bpl;
-    bool const filtering = imgui_state.mem_filter_value >= 0 &&
-                           imgui_state.mem_filter_value <= 255;
-    bool const displaying = imgui_state.mem_display_value >= 0 &&
-                            imgui_state.mem_display_value <= 0xFFFF;
-
-    if (filtering || displaying) {
-      // Can't use clipper with filtering — iterate all
-      for (int i = 0; i < total_lines; i++) {
-        unsigned int const base = i * bpl;
-        bool show = false;
-        if (!filtering && !displaying) {
-          show = true;
-        }
-        if (displaying) {
-          if (base <=
-                  static_cast<unsigned int>(imgui_state.mem_display_value) &&
-              static_cast<unsigned int>(imgui_state.mem_display_value) <
-                  base + bpl)
-            show = true;
-        }
-        if (filtering) {
-          for (int j = 0; j < bpl; j++) {
-            if (pbRAM[(base + j) & 0xFFFF] == imgui_state.mem_filter_value) {
-              show = true;
-              break;
-            }
-          }
-        }
-        if (!show) continue;
-
-        char line[512];
-        format_memory_line(line, sizeof(line), base, bpl, 0, pbRAM);
-        ImGui::TextUnformatted(line);
-      }
-    } else {
-      // Fast path with clipper
-      ImGuiListClipper clipper;
-      clipper.Begin(total_lines);
-      while (clipper.Step()) {
-        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++) {
-          unsigned int const base = i * bpl;
-          char line[512];
-          format_memory_line(line, sizeof(line), base, bpl, 0, pbRAM);
-          ImGui::TextUnformatted(line);
-        }
-      }
-    }
-  }
-  ImGui::EndChild();
-
-  if (!open) imgui_state.show_memory_tool = false;
-
-  ImGui::End();
 }
 }  // namespace
 
@@ -6398,8 +6175,6 @@ struct SerialTerminalState {
   bool show_hex = true;
   bool show_ascii = true;
   bool wrap_lines = true;
-  uint8_t filter_byte = 0;
-  bool use_filter = false;
   char input_buf[256] = "";
 };
 }  // namespace
@@ -6707,33 +6482,9 @@ void imgui_render_plotter_preview() {
     ox = canvas_pos.x;
     oy = canvas_pos.y + ((canvas_size.y - (HPGL_MAX_Y * scale)) * 0.5f);
   }
-  // FBO-relative offsets (same values minus canvas_pos origin).
-  const float fbo_ox = ox - canvas_pos.x;
-  const float fbo_oy = oy - canvas_pos.y;
-
   ImDrawList* dl = ImGui::GetWindowDrawList();
 
-  // Try to render segments into a cached FBO texture (only redraws when
-  // segment count or canvas size changes — avoids per-frame iteration).
-  const int canvas_w = static_cast<int>(canvas_size.x);
-  const int canvas_h = static_cast<int>(canvas_size.y);
-  uintptr_t const fbo_tex = video_offscreen_texture(
-      "plotter", canvas_w, canvas_h, segments.size(),
-      [&segments, fbo_ox, fbo_oy, scale](ImDrawList* fdl, int /*w*/,
-                                         int /*h*/) {
-        draw_plotter_page(fdl, segments, fbo_ox, fbo_oy, scale);
-      });
-
-  if (fbo_tex) {
-    // Display the cached texture (Y-flipped UV: FBO is stored bottom-up in GL).
-    dl->AddImage(
-        static_cast<ImTextureID>(fbo_tex), canvas_pos,
-        ImVec2(canvas_pos.x + canvas_size.x, canvas_pos.y + canvas_size.y),
-        ImVec2(0, 1), ImVec2(1, 0));
-  } else {
-    // SDL_Renderer fallback: draw per-frame (no FBO support).
-    draw_plotter_page(dl, segments, ox, oy, scale);
-  }
+  draw_plotter_page(dl, segments, ox, oy, scale);
 
   // Current pen position indicator
   if (pv.pen > 0) {

@@ -104,68 +104,6 @@ inline int find_sample_rate_index(unsigned int rate) {
 }
 
 // ─────────────────────────────────────────────────
-// Memory display formatting
-// ─────────────────────────────────────────────────
-
-// Format memory line into stack buffer - zero heap allocations
-// format: 0 = hex only, 1 = hex + ASCII, 2 = hex + decimal
-// Returns number of characters written (excluding null terminator)
-// Requires: pbRAM pointer to be valid 64KB memory
-inline int format_memory_line(char* buf, size_t buf_size,
-                              unsigned int base_addr, int bytes_per_line,
-                              int format, const byte* ram) {
-  if (buf_size == 0 || !ram) return 0;
-
-  int offset = 0;
-  int remaining = static_cast<int>(buf_size);
-
-  // Helper to safely advance after snprintf
-  auto advance = [&](int written) {
-    if (written < 0) return false;
-    int const actual = (written < remaining) ? written : remaining - 1;
-    offset += actual;
-    remaining -= actual;
-    return remaining > 1;
-  };
-
-  // Address
-  if (!advance(
-          snprintf(buf + offset, remaining, "%04X : ", base_addr & 0xFFFF))) {
-    buf[offset] = '\0';
-    return offset;
-  }
-
-  // Hex bytes
-  for (int j = 0; j < bytes_per_line && remaining > 1; j++) {
-    if (!advance(snprintf(buf + offset, remaining, "%02X ",
-                          ram[(base_addr + j) & 0xFFFF])))
-      break;
-  }
-
-  // Extended formats
-  if (format == 1 && remaining > 1) {  // Hex & char
-    if (advance(snprintf(buf + offset, remaining, " | "))) {
-      for (int j = 0; j < bytes_per_line && remaining > 1; j++) {
-        byte const b = ram[(base_addr + j) & 0xFFFF];
-        buf[offset++] = (b >= 32 && b < 127) ? static_cast<char>(b) : '.';
-        remaining--;
-      }
-    }
-  } else if (format == 2 && remaining > 1) {  // Hex & u8
-    if (advance(snprintf(buf + offset, remaining, " | "))) {
-      for (int j = 0; j < bytes_per_line && remaining > 1; j++) {
-        if (!advance(snprintf(buf + offset, remaining, "%3u ",
-                              ram[(base_addr + j) & 0xFFFF])))
-          break;
-      }
-    }
-  }
-
-  buf[offset] = '\0';
-  return offset;
-}
-
-// ─────────────────────────────────────────────────
 // MRU (recent files) list management
 // ─────────────────────────────────────────────────
 

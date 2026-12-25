@@ -57,7 +57,6 @@ struct ImGuiUIState {
   bool show_menu = false;
   bool show_options = false;
   bool show_devtools = false;
-  bool show_memory_tool = false;
   bool show_vkeyboard = false;
   bool show_vjoystick = false;
   bool show_about = false;
@@ -86,15 +85,6 @@ struct ImGuiUIState {
   // ROM slots changed since Settings opened; the change is live already.
   std::bitset<MAX_ROM_SLOTS> options_rom_changed;
   int fullscreen_request = -1;  // desired scr_window, applied after ImGui frame
-
-  // Memory tool input buffers
-  char mem_poke_addr[8] = "";
-  char mem_poke_val[8] = "";
-  char mem_display_addr[8] = "";
-  char mem_filter_val[8] = "";
-  int mem_bytes_per_line = 16;
-  int mem_display_value = -1;
-  int mem_filter_value = -1;
 
   // Eject confirmation
   bool show_shortcuts = false;        // Help > Keyboard Shortcuts asked

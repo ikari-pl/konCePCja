@@ -15,7 +15,6 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <functional>
 #include <iostream>
 #include <memory>
 
@@ -396,19 +395,6 @@ bool video_load_rgba_thumbnail(const std::string& path,
   w = hdr.w;
   h = hdr.h;
   return true;
-}
-
-// Offscreen FBO-into-texture rendering used to be backed by an OpenGL
-// FBO cache (see Phase 7c.1b deletion).  After the GL plugins were
-// removed there's no GL context to host an FBO, so this entry point
-// is a stub returning 0 — callers (imgui_ui.cpp plotter canvas) have
-// a per-frame ImDrawList fallback for the case where no FBO texture
-// is available.
-uintptr_t video_offscreen_texture(
-    const char* /*key*/, int /*canvas_w*/, int /*canvas_h*/,
-    size_t /*dirty_marker*/,
-    const std::function<void(ImDrawList*, int, int)>& /*draw_fn*/) {
-  return 0;
 }
 
 // Called from direct_flip_a() and swscale_blit_a() to capture the current frame
