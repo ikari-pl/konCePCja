@@ -6963,7 +6963,7 @@ std::string handle_command(const std::string& line) {
             << (g_m4board.sd_root_path.empty() ? "(none)"
                                                : g_m4board.sd_root_path)
             << " dir=" << g_m4board.current_dir << " files=" << open_files
-            << "/4"
+            << "/" << M4Board::MAX_FILES - 1  // 0 is no descriptor
             << " cmds=" << g_m4board.cmd_count << "\n";
         return oss.str();
       }
