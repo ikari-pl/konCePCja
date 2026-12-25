@@ -682,13 +682,37 @@ void render_cell_classic(video_state* v, const GateArrayRegs* g, uint8_t mode,
   }
 }
 
+// Where an HSYNC puts the beam as it begins. The monitor does not see the
+// CRTC's HSYNC but the Gate Array's sync, two characters later and at most four
+// long, so R3 does not move the picture as long as HSYNC lasts six or more.
+constexpr int kHsyncCol = -14;
+
+// The beam as HSYNC ends. One of less than six cuts the monitor sync short, and
+// each character less moves the picture right by half of one (ACCC 14.4); the
+// canvas steps by whole ones.
+int col_after_hsync(int col) {
+  return col + (std::max(0, 6 - (col - kHsyncCol)) / 2);
+}
+
+// Is the beam on the canvas, HSYNC or not?
+bool on_canvas(const video_state* v) {
+  return v->beam_col >= 0 && v->beam_col < kVisChars && v->beam_row >= 0 &&
+         v->beam_row < v->fb_h;
+}
+
+// HSYNC is black where it reaches into the picture.
+void paint_sync(video_state* v, int char_w) {
+  std::memset(v->fb + (((static_cast<size_t>(v->beam_row) * v->fb_w) +
+                        (static_cast<size_t>(v->beam_col) * char_w)) *
+                       3),
+              0, static_cast<size_t>(char_w) * 3);
+}
+
 // Paint the current character cell: the two display bytes fetched off the RAM
 // bus (active display), or the border pen (visible but DISPEN low).
 void render_char(video_state* v, const Bus* in, uint8_t byte1) {
   const int char_w = v->fb_w / kVisChars;  // 16 for a 768-wide canvas
-  const bool visible = !in->vid.hsync && !in->vid.vsync && v->beam_col >= 0 &&
-                       v->beam_col < kVisChars && v->beam_row >= 0 &&
-                       v->beam_row < v->fb_h;
+  const bool visible = !in->vid.vsync && on_canvas(v);
   if (v->plus_active) {
     if (in->vid.dispen) {
       plus_note_active_line(v, in->vid.frame_line);
@@ -698,6 +722,10 @@ void render_char(video_state* v, const Bus* in, uint8_t byte1) {
     }
   }
   if (!visible) return;
+  if (in->vid.hsync) {
+    paint_sync(v, char_w);
+    return;
+  }
   GateArrayRegs g{};
   ga_peek(v->gate_array, &g);
   const int x0 = v->beam_col * char_w;
@@ -729,8 +757,9 @@ void video_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   else if (hs_rise) {
     v->beam_row++;
   }  // new scanline
+  if (hs_rise) v->beam_col = kHsyncCol;
   if (hs_fall) {
-    v->beam_col = 0;   // retrace → left edge
+    v->beam_col = col_after_hsync(v->beam_col);
     v->disp_char = 0;  // active-char index restarts each line
     for (unsigned char& k : v->prev_pen) k = 0;  // hscroll carry resets
     plus_refresh_line(v);  // latch this line's sprites + palette + hscroll
@@ -800,7 +829,7 @@ void video_load(void* self, const void* buf) {
   }
   // The beam counters only ever count up from these bounds; keep a hostile
   // value from overflowing them.
-  if (v->beam_col < 0 || v->beam_col > kVisChars) v->beam_col = 0;
+  if (v->beam_col < kHsyncCol || v->beam_col > kVisChars) v->beam_col = 0;
   if (v->beam_row < -kVBackPorch || v->beam_row > (1 << 20))
     v->beam_row = -kVBackPorch;
   if (v->disp_char < 0 || v->disp_char > (1 << 20)) v->disp_char = 0;
@@ -891,8 +920,9 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
       } else if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
         v->beam_row++;
       }
+      if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) v->beam_col = kHsyncCol;
       if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) {
-        v->beam_col = 0;   // retrace → left edge
+        v->beam_col = col_after_hsync(v->beam_col);
         v->disp_char = 0;  // active-char index restarts each line
         for (unsigned char& k : v->prev_pen) k = 0;  // hscroll carry reset
         plus_refresh_line(v);  // latch this line's sprites + palette + hscroll
@@ -911,11 +941,10 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
         v->pre1 = ram[vid_byte_addr(view.ma, view.ra, 1)];
       }
     }
-    const bool visible = !(view.levels & CRTC_LVL_HSYNC) &&
-                         !(view.levels & CRTC_LVL_VSYNC) && v->beam_col >= 0 &&
-                         v->beam_col < kVisChars && v->beam_row >= 0 &&
-                         v->beam_row < v->fb_h;
-    if (visible) {
+    const bool visible = !(view.levels & CRTC_LVL_VSYNC) && on_canvas(v);
+    if (visible && (view.levels & CRTC_LVL_HSYNC)) {
+      paint_sync(v, char_w);
+    } else if (visible) {
       // The hardware fetches every microsecond regardless, but the byte-0
       // latch is only OBSERVABLE at a drain boundary — the assignment after
       // this loop reproduces the final latch, so per-view fetches (address
