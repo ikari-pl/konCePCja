@@ -3651,10 +3651,13 @@ void imgui_render_menu() {
     return;
   }
 
-  // Keyboard shortcuts within pause menu
+  // Keyboard shortcuts within pause menu. A popup it opened counts as focused
+  // too, and the keys are the popup's then. Escape does not repeat: the press
+  // that closed a popup must not close the menu as well.
   bool action = false;
-  if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+  if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+      !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
       imgui_close_menu();
       ImGui::End();
       return;
@@ -3927,7 +3930,8 @@ void imgui_render_menu() {
                 state_slot_time(overwrite_slot).c_str());
     ImGui::TextUnformatted("Saving here replaces it.");
     ImGui::Spacing();
-    if (ImGui::Button("Cancel", ImVec2(ui_dpi_px(90), 0))) {
+    if (ImGui::Button("Cancel", ImVec2(ui_dpi_px(90), 0)) ||
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
       ImGui::CloseCurrentPopup();
     }
     ImGui::SetItemDefaultFocus();  // keeping the state is the safe choice

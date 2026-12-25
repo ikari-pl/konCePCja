@@ -86,6 +86,32 @@ class UiShell : public ::testing::Test {
     gui.settled_frames(draw, 2);
   }
 
+  // The F1 menu in Save mode with every slot taken, slot 1 clicked.
+  void ask_to_overwrite_slot_1(HeadlessImGui& gui,
+                               const std::function<void()>& draw) {
+    imgui_state.show_menu = true;
+    imgui_state.menu_just_opened = true;
+    gui.settled_frames(draw);
+    ASSERT_TRUE(hover(gui, draw, "konCePCja", "Save"));
+    click(gui, draw);
+    for (int i = 1; i <= 8; ++i) {
+      std::ofstream(state_file(i)) << "mine";
+    }
+    ASSERT_TRUE(hover(gui, draw, "konCePCja", "##slot1"));
+    click(gui, draw);
+    ASSERT_TRUE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup));
+  }
+  void expect_states_untouched() const {
+    for (int i = 1; i <= 8; ++i) {
+      std::string text;
+      std::ifstream(state_file(i)) >> text;
+      EXPECT_EQ("mine", text) << i;
+    }
+  }
+  std::filesystem::path state_file(int i) const {
+    return dir_ / "states" / ("state" + std::to_string(i) + ".sna");
+  }
+
   std::filesystem::path dir_;
   ImGuiUIState saved_state_;
   t_CPC saved_cpc_;
@@ -248,33 +274,59 @@ TEST(MediaOpen, WhatNeedsTypingSaysWhat) {
 // ── The F1 hub's save states ────────────────────────────────────────────────
 
 TEST_F(UiShell, SavingOverAStateAsksFirst) {
-  std::string const slot = (dir_ / "states" / "state_1.sna").string();
   HeadlessImGui gui;
   auto draw = [] { imgui_render_menu(); };
-  imgui_state.show_menu = true;
-  imgui_state.menu_just_opened = true;
-  gui.settled_frames(draw);
-  ASSERT_TRUE(hover(gui, draw, "konCePCja", "##slot2"));
-  ASSERT_TRUE(hover(gui, draw, "konCePCja", "Save"));
-  click(gui, draw);
-  // Whichever name the hub gives slot 1, all of them are occupied.
-  for (int i = 1; i <= 8; ++i) {
-    for (std::string const& name :
-         {std::to_string(i) + ".sna", "state_" + std::to_string(i) + ".sna",
-          "state" + std::to_string(i) + ".sna",
-          "slot" + std::to_string(i) + ".sna"}) {
-      std::ofstream(dir_ / "states" / name) << "mine";
-    }
+  ASSERT_NO_FATAL_FAILURE(ask_to_overwrite_slot_1(gui, draw));
+  expect_states_untouched();
+}
+
+TEST_F(UiShell, EscapeOnTheOverwriteQuestionClosesOnlyTheQuestion) {
+  HeadlessImGui gui;
+  auto draw = [] { imgui_render_menu(); };
+  bool const was_paused = CPC.paused;
+  cpc_pause();
+  ASSERT_NO_FATAL_FAILURE(ask_to_overwrite_slot_1(gui, draw));
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+  gui.settled_frames(draw, 60);  // held long enough to repeat
+  EXPECT_FALSE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup));
+  EXPECT_TRUE(imgui_state.show_menu);
+  EXPECT_TRUE(CPC.paused);
+  expect_states_untouched();
+
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+  gui.settled_frames(draw, 2);
+  ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+  gui.settled_frames(draw, 2);
+  EXPECT_FALSE(imgui_state.show_menu) << "a second press closes the menu";
+  if (was_paused) {
+    cpc_pause();
+  } else {
+    cpc_resume();
   }
-  ASSERT_TRUE(hover(gui, draw, "konCePCja", "##slot1"));
-  click(gui, draw);
-  EXPECT_TRUE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup));
-  for (auto const& entry :
-       std::filesystem::directory_iterator(dir_ / "states")) {
-    std::string text;
-    std::ifstream(entry.path()) >> text;
-    EXPECT_EQ("mine", text) << entry.path();
+}
+
+TEST_F(UiShell, TheMenusKeysWaitBehindTheOverwriteQuestion) {
+  HeadlessImGui gui;
+  auto draw = [] { imgui_render_menu(); };
+  bool const was_paused = CPC.paused;
+  cpc_pause();
+  ASSERT_NO_FATAL_FAILURE(ask_to_overwrite_slot_1(gui, draw));
+  // A reset would release this key.
+  keyboard_matrix[0].store(0xfe);
+  for (ImGuiKey const key : {ImGuiKey_R, ImGuiKey_F5, ImGuiKey_Q, ImGuiKey_A}) {
+    ImGui::GetIO().AddKeyEvent(key, true);
+    gui.settled_frames(draw, 2);
+    ImGui::GetIO().AddKeyEvent(key, false);
+    gui.settled_frames(draw, 2);
+    EXPECT_TRUE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup));
+    EXPECT_TRUE(imgui_state.show_menu) << ImGui::GetKeyName(key);
+    EXPECT_TRUE(CPC.paused) << ImGui::GetKeyName(key);
   }
+  EXPECT_EQ(0xfe, keyboard_matrix[0].load());
+  EXPECT_FALSE(imgui_state.show_quit_confirm);
+  EXPECT_FALSE(imgui_state.show_about);
+  keyboard_matrix[0].store(0xff);
+  if (!was_paused) cpc_resume();
 }
 
 TEST_F(UiShell, AStateSlotCanBeReachedFromTheKeyboard) {
