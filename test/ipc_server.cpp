@@ -1623,8 +1623,9 @@ TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
       "rom info 7",
       "rom unload 7",
   };
-  unsigned int const saved_ram_size = CPC.ram_size;
-  CPC.ram_size = 128;  // so `load x.bin` gets as far as the lease
+  size_t const saved_host_ram = g_host_ram_bytes.load();
+  // So `load x.bin` gets as far as the lease.
+  g_host_ram_bytes.store(128 * size_t{1024});
   z80_write_mem(0x6000, 0x00);
   for (const char* cmd : commands) {
     SCOPED_TRACE(cmd);
@@ -1638,7 +1639,7 @@ TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
   }
   EXPECT_FALSE(std::filesystem::exists(sna)) << "snapshot written anyway";
   EXPECT_EQ(0x00, z80_read_mem(0x6000)) << ".bin copied under a stuck frame";
-  CPC.ram_size = saved_ram_size;
+  g_host_ram_bytes.store(saved_host_ram);
   std::filesystem::remove(bin);
   std::filesystem::remove("test/.ipc_stuck_z80.dsk");
 }
