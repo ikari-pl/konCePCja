@@ -538,6 +538,11 @@ endif
 ifdef SANITIZE
 RELEASE_FLAGS = -O1 -g
 LDFLAGS := $(filter-out -flto,$(LDFLAGS))
+# GCC sees uninitialized reads in the code the checkers add to its own
+# std::regex.
+ifeq ($(findstring clang,$(shell $(CXX) --version)),)
+WARNINGS += -Wno-maybe-uninitialized
+endif
 endif
 
 BUILD_FLAGS = $(RELEASE_FLAGS)
