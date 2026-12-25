@@ -16,6 +16,7 @@ uint64_t host_ticks_ms() { return SDL_GetTicks(); }
 uint64_t host_perf_counter() { return SDL_GetPerformanceCounter(); }
 uint64_t host_perf_frequency() { return SDL_GetPerformanceFrequency(); }
 void host_delay_ms(uint32_t ms) { SDL_Delay(ms); }
+void host_delay_ns(uint64_t ns) { SDL_DelayNS(ns); }
 
 #else
 
@@ -57,11 +58,16 @@ void host_delay_ms(uint32_t ms) {
   std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
+void host_delay_ns(uint64_t ns) {
+  std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+}
+
 #endif
 
 #ifdef __APPLE__
 
-void host_pacing_thread(bool on, uint32_t period_us, uint32_t busy_us) {
+bool host_pacing_thread(bool on, uint32_t period_us, uint32_t busy_us) {
+  bool exact = false;
   thread_port_t const self = mach_thread_self();
   if (on) {
     mach_timebase_info_data_t tb;
@@ -75,9 +81,10 @@ void host_pacing_thread(bool on, uint32_t period_us, uint32_t busy_us) {
     policy.computation = ticks(busy_us);
     policy.constraint = ticks(period_us);
     policy.preemptible = 1;
-    thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY,
-                      reinterpret_cast<thread_policy_t>(&policy),
-                      THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    exact =
+        thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY,
+                          reinterpret_cast<thread_policy_t>(&policy),
+                          THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
   } else {
     thread_standard_policy_data_t policy{};
     thread_policy_set(self, THREAD_STANDARD_POLICY,
@@ -85,18 +92,21 @@ void host_pacing_thread(bool on, uint32_t period_us, uint32_t busy_us) {
                       THREAD_STANDARD_POLICY_COUNT);
   }
   mach_port_deallocate(mach_task_self(), self);
+  return exact;
 }
 
 #elif defined(__linux__)
 
-void host_pacing_thread(bool on, uint32_t /*period_us*/, uint32_t /*busy_us*/) {
+bool host_pacing_thread(bool on, uint32_t /*period_us*/, uint32_t /*busy_us*/) {
   // 1 ns is the least slack there is; 0 puts back the thread's default.
-  prctl(PR_SET_TIMERSLACK, on ? 1UL : 0UL, 0UL, 0UL, 0UL);
+  return prctl(PR_SET_TIMERSLACK, on ? 1UL : 0UL, 0UL, 0UL, 0UL) == 0 && on;
 }
 
 #else
 
-void host_pacing_thread(bool /*on*/, uint32_t /*period_us*/,
-                        uint32_t /*busy_us*/) {}
+bool host_pacing_thread(bool /*on*/, uint32_t /*period_us*/,
+                        uint32_t /*busy_us*/) {
+  return false;
+}
 
 #endif

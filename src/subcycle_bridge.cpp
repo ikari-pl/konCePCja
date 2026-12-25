@@ -226,6 +226,8 @@ struct Bridge {
   // Whether the frame runner is a pacing thread (host_pacing_thread), the
   // rule that decides it, and which thread was asked: a new runner thread
   // starts as an ordinary one.
+  // The OS wakes it on time from a sleep, so the pacer sleeps to the deadline.
+  bool pacing_exact = false;
   PacingThreadRule pacing_rule;
   bool pacing_thread = false;
   std::thread::id pacing_owner;
@@ -2886,12 +2888,13 @@ void pacing_thread(Bridge& b, bool paced, uint64_t busy_us) {
   if (b.pacing_owner != self) {
     b.pacing_owner = self;
     b.pacing_rule = PacingThreadRule{};
-    b.pacing_thread = false;
+    b.pacing_thread = b.pacing_exact = false;
   }
   bool const want = b.pacing_rule.frame(paced, busy_us);
   if (want == b.pacing_thread) return;
   b.pacing_thread = want;
-  host_pacing_thread(want, PacingThreadRule::kPeriodUs, kPacingBusyUs);
+  b.pacing_exact =
+      host_pacing_thread(want, PacingThreadRule::kPeriodUs, kPacingBusyUs);
 }
 
 }  // namespace
@@ -3065,9 +3068,13 @@ void subcycle_bridge_pace() {
   uint64_t now = host_perf_counter();
   const uint64_t sleep_start = now;
   while (now < b.frame_due) {
-    const uint64_t remaining_ms = (b.frame_due - now) * 1000 / freq;
-    host_delay_ms(remaining_ms > 2 ? static_cast<uint32_t>(remaining_ms - 1)
-                                   : 0);
+    if (b.pacing_exact) {
+      host_delay_ns(((b.frame_due - now) * 1000000000ULL / freq) + 1);
+    } else {  // may be woken late: stop short of the deadline and poll it
+      const uint64_t remaining_ms = (b.frame_due - now) * 1000 / freq;
+      host_delay_ms(remaining_ms > 2 ? static_cast<uint32_t>(remaining_ms - 1)
+                                     : 0);
+    }
     now = host_perf_counter();
   }
   b.sleep_ticks += now - sleep_start;
