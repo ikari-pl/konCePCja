@@ -1115,6 +1115,7 @@ void ipc_drain_input() {
   // A headless run is automation (CI, an agent's scratch session): its loads
   // go on the Recent list but never rewrite the user's config file.
   ipc_mru_apply_staged(!g_headless);
+  subcycle_bridge_apply_disc_renames();
 
   if (g_ipc_mouse.dirty.load(std::memory_order_acquire)) {
     int32_t dx = 0;

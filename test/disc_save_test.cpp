@@ -304,6 +304,53 @@ TEST_F(DiscSaveTest, ADiscAlsoLoadedInTheOtherDriveKeepsBothSetsOfWrites) {
   EXPECT_EQ(55, in_file(path("a-2.dsk"), 37));
 }
 
+// The disc that stays in its drive may go to another file while a frame is
+// about to run: the slot's path is the main thread's to change.
+TEST_F(DiscSaveTest, ADiscSavedElsewhereInItsDriveIsRenamedByTheMainThread) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  load(0, a);
+  write(0, 39, 77);
+  fs::remove(a);
+  ASSERT_EQ("", disk_create_new(a, "vendor"));  // another disc's file now
+  load(1, a);
+  EXPECT_EQ(a, CPC.driveA.file);
+  subcycle_bridge_apply_disc_renames();
+  EXPECT_EQ(fs::path(path("a-2.dsk")), fs::path(CPC.driveA.file));
+  EXPECT_EQ(fs::path(path("a-2.dsk")),
+            fs::path(media_state(MediaSlot::DriveA).path));
+  EXPECT_EQ(a, CPC.driveB.file);
+}
+
+TEST_F(DiscSaveTest, ARenameDoesNotOutliveItsDisc) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  load(0, a);
+  write(0, 39, 77);
+  fs::remove(a);
+  ASSERT_EQ("", disk_create_new(a, "vendor"));
+  load(1, a);
+  queue(0, a);
+  subcycle_bridge_apply_disc_renames();
+  EXPECT_EQ(a, CPC.driveA.file);
+}
+
+TEST_F(DiscSaveTest, ARebuildFindsADiscItsRenameHasNotReached) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  load(0, a);
+  write(0, 39, 77);
+  fs::remove(a);
+  ASSERT_EQ("", disk_create_new(a, "vendor"));
+  load(1, a);
+  subcycle_bridge_stop();
+  ASSERT_TRUE(subcycle_bridge_start());
+  EXPECT_EQ(77, in_drive(0, 39));
+}
+
 TEST_F(DiscSaveTest, ANewFileUnderTheDiscsNameIsNotOverwritten) {
   TestBridgeRom rom({0x18, 0xFE});
   ASSERT_TRUE(rom.started());
@@ -389,6 +436,19 @@ TEST_F(DiscSaveTest, SaveAsGivesADiscWithNoFileItsFile) {
   EXPECT_EQ(66, in_file(path("mine.dsk"), 38));
   EXPECT_EQ(0u, files_in(dir_ / "rescue"));
   EXPECT_EQ(1u, files_in(dir_ / "discs"));
+}
+
+TEST_F(DiscSaveTest, ADiscSavedAsSurvivesARebuild) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  ASSERT_EQ("", disk_format_drive('A', "data"));
+  write(0, 39, 77);
+  std::string err;
+  ASSERT_TRUE(flux_save_as(0, SaveFormat::Dsk, path("mine.dsk"), err));
+  subcycle_bridge_stop();
+  ASSERT_TRUE(subcycle_bridge_start());
+  EXPECT_EQ(77, in_drive(0, 39));
+  EXPECT_EQ(path("mine.dsk"), CPC.driveA.file);
 }
 
 TEST_F(DiscSaveTest, ACopyOfADiscIsNotWrittenToLater) {

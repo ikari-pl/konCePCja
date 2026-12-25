@@ -48,6 +48,12 @@ void subcycle_bridge_reset();
 
 void subcycle_bridge_stop();
 
+/* Main thread, once a frame: points CPC.driveA/B.file at the file a disc that
+ * is still in its drive was saved to, when that is another than it had. The
+ * save itself may happen on the frame runner, which must not write a string
+ * the UI is reading. subcycle_bridge_stop() does it too. */
+void subcycle_bridge_apply_disc_renames();
+
 /* Exit: write each disc's unsaved writes back to the file it came from, as an
  * eject does (to a file beside it where disc_save.h says so), and the
  * Symbiface IDE images' writes back to theirs. The frame

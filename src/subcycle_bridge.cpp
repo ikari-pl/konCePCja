@@ -119,6 +119,13 @@ struct PendingSwap {
   bool keeps_file = false;  // `path` must stay as it is (-> media_keeps_file)
 };
 
+// CPC.driveA/B.file is to follow the disc in the drive from one file to
+// another. Loading or ejecting drops it: the slot is about the next disc then.
+struct DiscRename {
+  bool queued = false;
+  std::string from, to;
+};
+
 struct Bridge {
   subcycle::Machine machine;
   std::vector<uint8_t> fb;  // RGB24 native frame the machine renders into
@@ -142,6 +149,8 @@ struct Bridge {
   // tried again (save_kept_discs).
   std::vector<DiscToSave> kept_discs;
   int kept_retry_in = 0;              // frames until then
+  std::mutex rename_mutex;            // taken last, never around a call out
+  DiscRename renames[2];              // subcycle_bridge_apply_disc_renames
   std::vector<uint8_t> mf2rom;        // Multiface II 8K ROM (optional)
   std::atomic<bool> mf2_stop{false};  // deferred STOP (UI -> Z80 thread)
   // Disposition of a probe hit already judged inside subcycle_bridge_frame's
@@ -1972,6 +1981,7 @@ void subcycle_bridge_stop() {
   // a rebuild: both discs keep their writes
   flush_dirty_media_unit(b, 0, DiscFate::kRebuild);
   flush_dirty_media_unit(b, 1, DiscFate::kRebuild);
+  subcycle_bridge_apply_disc_renames();  // the next machine reads those files
   flush_sf2_ide(b);  // and the IDE images keep theirs
   if (g_silicon_disc.enabled && g_silicon_disc.data != nullptr)
     b.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);
@@ -2000,6 +2010,13 @@ uint64_t subcycle_bridge_disc_saves() {
   return g_disc_saves.load(std::memory_order_acquire);
 }
 
+namespace {
+void drop_disc_rename(Bridge& b, uint8_t unit) {
+  std::scoped_lock const lock(b.rename_mutex);
+  b.renames[unit & 1] = DiscRename{};
+}
+}  // namespace
+
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
@@ -2015,6 +2032,7 @@ void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
   swap.entry = std::move(archive_entry);
   swap.stamp = disc_file_stamp(swap.path);
   swap.saves_seen = std::min(saves_seen, subcycle_bridge_disc_saves());
+  drop_disc_rename(b, unit);
   std::scoped_lock const lock(b.swap_mutex);
   b.swap_disc[unit & 1] = std::move(swap);
   b.swap_queued.store(true, std::memory_order_release);
@@ -2115,6 +2133,7 @@ void subcycle_bridge_attach_rom_slot(int slot, const uint8_t* rom16k) {
 void subcycle_bridge_eject_media(uint8_t unit) {
   Bridge& b = g_bridge;
   if (!b.active) return;
+  drop_disc_rename(b, unit);
   std::scoped_lock const lock(b.swap_mutex);
   b.swap_disc[unit & 1] = PendingSwap{};
   b.swap_disc[unit & 1].kind = PendingMedia::kEject;
@@ -2260,6 +2279,21 @@ bool disc_in_drive(Bridge& b, uint8_t unit, DiscToSave& d) {
   return !d.bytes.empty();
 }
 
+MediaSlot drive_slot(uint8_t unit) {
+  return unit == 0 ? MediaSlot::DriveA : MediaSlot::DriveB;
+}
+
+// The disc in drive `unit` has the file `to` now, `from` (or none) before.
+void queue_disc_rename(Bridge& b, uint8_t unit, const std::string& from,
+                       const std::string& to) {
+  std::scoped_lock const lock(b.rename_mutex);
+  DiscRename& r = b.renames[unit];
+  // The slot has not seen the one before yet: it still names its `from`.
+  if (!r.queued) r.from = from;
+  r.to = to;
+  r.queued = true;
+}
+
 // Shared write-back core for drive A and drive B. disc_save() picks the file.
 void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate) {
   unit &= 1;
@@ -2296,15 +2330,10 @@ void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate) {
   // The disc is still this drive's, and the rebuilt machine reads the
   // drive's file again: from the old one that would be the disc without its
   // writes.
-  std::string& slot_file = unit == 0 ? CPC.driveA.file : CPC.driveB.file;
   b.media_path[unit] = saved;
   b.media_entry[unit].clear();
   b.media_keeps_file[unit] = false;
-  if (slot_file != disc.path) return;
-  slot_file = saved;
-  const MediaSlot slot = unit == 0 ? MediaSlot::DriveA : MediaSlot::DriveB;
-  media_note(slot, true, saved);
-  media_changed(slot);
+  queue_disc_rename(b, unit, disc.path, saved);
 }
 
 // Tries the discs that found no file again. `last_chance`: they go with the
@@ -2386,6 +2415,7 @@ void apply_disc_swap(Bridge& b, uint8_t unit, PendingSwap in) {
   }
   // the outgoing disc keeps its writes
   flush_dirty_media_unit(b, unit, DiscFate::kLeaves);
+  drop_disc_rename(b, unit);
   if (in.kind == PendingMedia::kEject) {
     b.machine.eject_disk(unit);
     b.media_path[unit].clear();
@@ -2470,9 +2500,28 @@ void subcycle_bridge_disc_saved_as(uint8_t unit, const std::string& path,
   if (!b.active || !b.media_entry[unit].empty()) return;
   std::string& own = b.media_path[unit];
   if (own.empty() ? !adopt : !disc_same_file(own, path)) return;
+  // A rebuild attaches what the slot names: nothing yet, for a new disc.
+  if (own.empty()) queue_disc_rename(b, unit, own, path);
   own = path;
   b.media_stamp[unit] = disc_file_stamp(path);
   b.media_keeps_file[unit] = false;
+}
+
+void subcycle_bridge_apply_disc_renames() {
+  Bridge& b = g_bridge;
+  for (const uint8_t unit : {uint8_t{0}, uint8_t{1}}) {
+    DiscRename r;
+    {
+      std::scoped_lock const lock(b.rename_mutex);
+      r = std::exchange(b.renames[unit], DiscRename{});
+    }
+    std::string& file = unit == 0 ? CPC.driveA.file : CPC.driveB.file;
+    const MediaSlot slot = drive_slot(unit);
+    if (!r.queued || file != r.from) continue;
+    file = r.to;
+    media_note(slot, true, r.to);
+    media_changed(slot);
+  }
 }
 
 void subcycle_bridge_apply_pending_media() {
