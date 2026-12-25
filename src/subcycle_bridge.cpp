@@ -1206,6 +1206,16 @@ void sync_serial_backend(Bridge& b) {
                              serial_card_rx_byte, &b.machine);
 }
 
+// The strobe-clocked bytes since the last call, into `to`; null drops them.
+void drain_printer(Bridge& b, FILE* to) {
+  PrinterEvent ev[64];
+  int n = 0;
+  while ((n = printer_drain_events(b.machine.printer(), ev, 64)) > 0) {
+    if (to == nullptr) continue;
+    for (int i = 0; i < n; ++i) fputc(ev[i].byte, to);
+  }
+}
+
 // Enable/plugged flags mirrored from the legacy UI toggles each frame, so the
 // existing checkboxes drive the sub-cycle Devices unchanged.
 void sync_peripheral_flags(Bridge& b) {
@@ -1218,12 +1228,7 @@ void sync_peripheral_flags(Bridge& b) {
   // Printer capture parity: drain the strobe-clocked bytes into the legacy
   // capture file (pfoPrinter, opened by the host when [printer] is on). The
   // Digiblaster DAC is independent — the machine mixes the latch internally.
-  if (pfoPrinter != nullptr) {
-    PrinterEvent ev[64];
-    int n = 0;
-    while ((n = printer_drain_events(b.machine.printer(), ev, 64)) > 0)
-      for (int i = 0; i < n; ++i) fputc(ev[i].byte, pfoPrinter);
-  }
+  if (pfoPrinter != nullptr) drain_printer(b, pfoPrinter);
   b.machine.set_amdrum(g_amdrum.enabled);
   b.machine.set_mf2(CPC.mf2 != 0 && !b.mf2rom.empty());
   b.machine.set_amx_mouse(g_amx_mouse.enabled);
@@ -1546,6 +1551,7 @@ std::vector<uint8_t>* disc_buffer(Bridge& b, uint8_t unit) {
 // the host (Bridge::benching), the hard discs are unplugged and the drives
 // hold copies: a sample may write to an image, and FORMAT may reallocate it.
 void bench_slice_begin(Bridge& b) {
+  drain_printer(b, pfoPrinter);  // the program's own bytes
   b.bench_snap = b.machine.save_devices();
   b.bench_pgx = g_pgx.save;
   const auto* fdc = static_cast<const uint8_t*>(b.machine.fdc()->self);
@@ -1567,6 +1573,7 @@ void bench_slice_end(Bridge& b) {
   b.benching = false;
   // Keys the firmware looked at in the slice are not seen by the program.
   (void)b.machine.take_key_scanned_rows();
+  drain_printer(b, nullptr);  // nor is what the slice printed kept
   for (const int d : {0, 1}) {
     if (!b.ide_img[d].empty())
       b.machine.symbiface_attach_ide(d, b.ide_img[d].data(),

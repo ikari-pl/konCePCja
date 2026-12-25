@@ -419,6 +419,37 @@ TEST_F(HostMediaTest, TheProgramRunsOnceUnderTheSpeedTest) {
   z80_set_txt_output_hook(was, was_addr);
 }
 
+// Counts in A and strobes every value out to the printer.
+TEST_F(HostMediaTest, TheSpeedTestPrintsNothing) {
+  const Bytes strobes = {0xF3, 0x01, 0x00, 0xEF,  // DI : LD BC,&EF00
+                         0xAF,                    // XOR A
+                         0x3C, 0xE6, 0x7F,        // INC A : AND &7F
+                         0xED, 0x79,              // OUT (C),A
+                         0xF6, 0x80, 0xED, 0x79,  // OR &80 : OUT (C),A
+                         0x18, 0xF5};             // JR -11
+  const std::string file = (dir_ / "printer.txt").string();
+  FILE* const was = pfoPrinter;
+  pfoPrinter = fopen(file.c_str(), "wb");
+  ASSERT_NE(nullptr, pfoPrinter);
+  {
+    TestBridgeRom rom(strobes);
+    EXPECT_TRUE(rom.started());
+    if (rom.started()) {
+      frames(2);
+      subcycle_bridge_bench_request();
+      frames(3);
+    }
+  }
+  EXPECT_EQ(0, fclose(pfoPrinter));
+  pfoPrinter = was;
+  const Bytes printed = read(file);
+  ASSERT_GT(printed.size(), 1000U);
+  size_t jumps = 0;
+  for (size_t i = 1; i < printed.size(); ++i)
+    if (printed[i] != ((printed[i - 1] + 1) & 0x7F)) ++jumps;
+  EXPECT_EQ(0U, jumps) << "bytes the program did not send, or lost ones";
+}
+
 // A state loaded over a machine that ran on: the scheduler's memory of the
 // bus is of the run that is gone, and must not stand for the loaded one. The
 // states stop the program at places all over its 13 us loop.
