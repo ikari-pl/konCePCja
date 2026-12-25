@@ -110,6 +110,9 @@ class DevToolsUI {
 
   // Mark symbol table cache as stale — safe to call from any thread.
   void symtable_mark_dirty() { symtable_dirty_ = true; }
+  // A hex digit pressed now goes into the byte selected in Memory Hex.
+  bool takes_hex_digits() const { return memhex_takes_digits_; }
+
   // What the Add BP and Add symbol forms hold (read-only, for the tests).
   const char* bp_form_addr() const { return bp_addr_; }
   const char* sym_form_name() const { return sym_name_; }
@@ -322,6 +325,13 @@ class DevToolsUI {
   int memhex_edit_addr_ = -1;       // Address being edited (-1 = none)
   char memhex_edit_buf_[3] = "";    // 2 hex chars + null
   bool memhex_edit_focus_ = false;  // Set focus on first frame
+  bool memhex_edit_to_end_ = false;  // Cursor after the digit that opened it
+  int memhex_ctx_addr_ = -1;         // Byte the context menu was opened on
+  bool memhex_takes_digits_ = false;
+  // Opens the editor on `addr`: with the digit typed on it, or (0) with the
+  // byte it holds. Says why when that byte cannot be edited.
+  void memhex_begin_edit(word addr, char digit);
+  void memhex_end_edit();
 
   // Disc tools async dialog state (captured at dialog-open time)
   int dt_dialog_drive_ = 0;         // Drive at time dialog was opened

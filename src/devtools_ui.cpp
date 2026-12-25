@@ -343,6 +343,7 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
 void DevToolsUI::render() {
   t_ = &debug_target();
   t_->begin_frame();
+  memhex_takes_digits_ = false;
   // Without the machine in this process only the windows whose data comes
   // over the wire are drawn (kDevToolsWindows): the others read state the
   // wire does not carry yet (beads-3sp.7 to .9), whatever a saved layout left
@@ -1251,10 +1252,43 @@ void DevToolsUI::memhex_run_search(const std::vector<byte>& pattern) {
     }
     if (match) memhex_matches_.push_back(static_cast<word>(addr));
   }
-  if (!memhex_matches_.empty()) {
-    memhex_match_idx_ = 0;
-    memhex_goto_value_ = memhex_matches_[0];
+  if (memhex_matches_.empty()) {
+    imgui_toast_info("Not found in memory: " + std::string(memhex_search_));
+    return;
   }
+  memhex_match_idx_ = 0;
+  memhex_goto_value_ = memhex_matches_[0];
+}
+
+void DevToolsUI::memhex_begin_edit(word addr, char digit) {
+  const char* refused = nullptr;
+  if (!t_->can_control(refused)) {
+    imgui_toast_error(refused != nullptr ? refused : "Memory is read-only");
+    return;
+  }
+  if (memhex_cpu_view_ && t_->slot_in_rom(addr >> 14)) {
+    char msg[96];
+    snprintf(msg, sizeof(msg),
+             "%04X shows ROM. Turn CPU view off to edit the RAM under it.",
+             addr);
+    imgui_toast_error(msg);
+    return;
+  }
+  memhex_sel_addr_ = addr;
+  memhex_edit_addr_ = addr;
+  memhex_edit_focus_ = true;
+  memhex_edit_to_end_ = digit != 0;
+  if (digit != 0)
+    snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%c", digit);
+  else
+    snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%02X",
+             memhex_read(addr));
+}
+
+void DevToolsUI::memhex_end_edit() {
+  memhex_edit_addr_ = -1;
+  memhex_sel_addr_ = -1;
+  memhex_edit_buf_[0] = '\0';
 }
 
 void DevToolsUI::render_memory_hex() {
@@ -1314,7 +1348,9 @@ void DevToolsUI::render_memory_hex() {
     ImGui::TextDisabled("(?)");
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip(
-          "Right-click for navigation options.\nDouble-click a byte to edit.");
+          "Right-click a byte for navigation options.\n"
+          "Double-click a byte to edit it, or select it and type.\n"
+          "With CPU view off the RAM under a ROM can be edited too.");
     if (t.has_live_refresh()) {
       ImGui::Separator();
       render_live_toggle(live_memory_hex_);
@@ -1375,7 +1411,11 @@ void DevToolsUI::render_memory_hex() {
           if (!*p) break;
           char* end;
           unsigned long const v = strtoul(p, &end, 16);
-          if (end == p) break;
+          if (end == p) {
+            pattern.clear();
+            imgui_toast_error("Not hex bytes: " + std::string(memhex_search_));
+            break;
+          }
           if (v > 0xFF) {
             pattern.clear();
             imgui_toast_error("Hex byte > FF");
@@ -1398,6 +1438,8 @@ void DevToolsUI::render_memory_hex() {
       } else {
         memhex_run_search(pattern);
       }
+    } else if (do_search) {
+      imgui_toast_info("Enter bytes or text to find");
     }
     if (memhex_search_pending_) {
       t.want({view, dbg::Anchor::kAbsolute, 0, 0x10000, false});
@@ -1448,6 +1490,13 @@ void DevToolsUI::render_memory_hex() {
       ImGui::SetScrollY(target_row * item_height);
       memhex_goto_value_ = -1;
     }
+
+    // The context menu opens when the button is let go.
+    bool const opens_menu =
+        ImGui::IsMouseReleased(1) && ImGui::IsWindowHovered();
+    if (opens_menu) memhex_ctx_addr_ = -1;
+    ImVec2 const mouse = ImGui::GetMousePos();
+    float const char_w = ImGui::CalcTextSize("0").x;
 
     // ROM detection: when read and write banks differ for a slot, ROM is
     // overlaid
@@ -1541,10 +1590,23 @@ void DevToolsUI::render_memory_hex() {
               ImGuiInputTextFlags const eflags =
                   ImGuiInputTextFlags_CharsHexadecimal |
                   ImGuiInputTextFlags_EnterReturnsTrue |
-                  ImGuiInputTextFlags_AutoSelectAll;
-              bool const committed =
-                  ImGui::InputText("##mhedit", memhex_edit_buf_,
-                                   sizeof(memhex_edit_buf_), eflags);
+                  ImGuiInputTextFlags_AutoSelectAll |
+                  ImGuiInputTextFlags_CallbackAlways;
+              // Taking the focus selects the text, so the second digit typed
+              // would replace the first.
+              auto const to_end = [](ImGuiInputTextCallbackData* data) {
+                bool& pending = *static_cast<bool*>(data->UserData);
+                if (pending) {
+                  data->CursorPos = data->BufTextLen;
+                  data->SelectionStart = data->SelectionEnd = data->CursorPos;
+                }
+                pending = false;
+                return 0;
+              };
+              bool const committed = ImGui::InputText(
+                  "##mhedit", memhex_edit_buf_, sizeof(memhex_edit_buf_),
+                  eflags, to_end, &memhex_edit_to_end_);
+              memhex_takes_digits_ |= ImGui::IsWindowFocused();
               ImGui::PopStyleVar();
 
               // Clear the focus request AFTER InputText has had a chance to use
@@ -1556,11 +1618,9 @@ void DevToolsUI::render_memory_hex() {
                 if (parse_hex(memhex_edit_buf_, &nv, 0xFF)) {
                   t.write(a, static_cast<byte>(nv));
                 }
-                memhex_edit_addr_ = -1;
-                memhex_sel_addr_ = -1;
+                memhex_end_edit();
               } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                memhex_edit_addr_ = -1;
-                memhex_sel_addr_ = -1;
+                memhex_end_edit();
               }
             } else {
               // Normal display — clickable
@@ -1577,44 +1637,37 @@ void DevToolsUI::render_memory_hex() {
               if (ImGui::IsItemClicked(0)) {
                 memhex_sel_addr_ = static_cast<int>(a);
               }
-              // Start editing: double-click OR type while selected (not on ROM
-              // cells)
-              bool start_edit = false;
+              // Start editing: double-click OR type while selected
               if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
-                start_edit = true;
+                memhex_begin_edit(a, 0);
               // The selection outlives the focus: a digit typed into another
               // field, or into the CPC, is not for this byte.
+              ImGuiIO const& io = ImGui::GetIO();
               if (is_selected && ImGui::IsWindowFocused() &&
-                  !ImGui::GetIO().WantTextInput) {
-                // Any hex digit typed while selected → start editing
-                for (ImGuiKey k = ImGuiKey_0; k <= ImGuiKey_9;
-                     k = static_cast<ImGuiKey>(k + 1)) {
-                  if (ImGui::IsKeyPressed(k)) {
-                    memhex_edit_buf_[0] = '0' + (k - ImGuiKey_0);
-                    memhex_edit_buf_[1] = '\0';
-                    start_edit = true;
+                  !io.WantTextInput) {
+                memhex_takes_digits_ = true;
+                bool const chord = io.KeyCtrl || io.KeyAlt || io.KeySuper;
+                for (int digit = 0; digit < 16 && !chord; digit++) {
+                  auto const key = static_cast<ImGuiKey>(
+                      digit < 10 ? ImGuiKey_0 + digit
+                                 : ImGuiKey_A + (digit - 10));
+                  if (ImGui::IsKeyPressed(key, false)) {
+                    memhex_begin_edit(a, "0123456789ABCDEF"[digit]);
                     break;
                   }
                 }
-                for (ImGuiKey k = ImGuiKey_A; k <= ImGuiKey_F;
-                     k = static_cast<ImGuiKey>(k + 1)) {
-                  if (ImGui::IsKeyPressed(k)) {
-                    memhex_edit_buf_[0] = 'A' + (k - ImGuiKey_A);
-                    memhex_edit_buf_[1] = '\0';
-                    start_edit = true;
-                    break;
-                  }
-                }
-              }
-              const char* refused = nullptr;
-              if (start_edit && !in_rom && t.can_control(refused)) {
-                memhex_edit_addr_ = static_cast<int>(a);
-                if (memhex_edit_buf_[0] == '\0')  // double-click: prefill
-                  snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%02X",
-                           val);
-                memhex_edit_focus_ = true;
               }
             }
+          }
+          if (opens_menu) {
+            // Its cell, with half of the gap to either side.
+            float const gap = ImGui::GetStyle().ItemSpacing.x / 2;
+            if (mouse.x >= ImGui::GetItemRectMin().x - gap &&
+                mouse.x < ImGui::GetItemRectMax().x + gap &&
+                mouse.y >= ImGui::GetItemRectMin().y &&
+                mouse.y < ImGui::GetItemRectMin().y +
+                              ImGui::GetTextLineHeightWithSpacing())
+              memhex_ctx_addr_ = a;
           }
 
           // Flash-highlight the navigation target byte
@@ -1665,13 +1718,22 @@ void DevToolsUI::render_memory_hex() {
         }
         ascii[asc_len] = '\0';
         ImGui::Text("|%s|", ascii);
+        if (opens_menu && mouse.y >= ImGui::GetItemRectMin().y &&
+            mouse.y < ImGui::GetItemRectMin().y +
+                          ImGui::GetTextLineHeightWithSpacing()) {
+          float const col =
+              ((mouse.x - ImGui::GetItemRectMin().x) / char_w) - 1;
+          if (col >= 0 && col < static_cast<float>(asc_len))
+            memhex_ctx_addr_ = static_cast<int>(
+                (base_addr + static_cast<unsigned int>(col)) & 0xFFFF);
+        }
       }
     }
     clipper.End();
 
     // Right-click context menu for the whole hex view
     if (ImGui::BeginPopupContextWindow("##memhex_ctx")) {
-      // Calculate which row was right-clicked
+      // The byte right-clicked, or the row's first beside the bytes
       float const item_height = ImGui::GetTextLineHeightWithSpacing();
       ImVec2 const click_pos = ImGui::GetMousePosOnOpeningCurrentPopup();
       ImVec2 const win_pos = ImGui::GetWindowPos();
@@ -1681,15 +1743,15 @@ void DevToolsUI::render_memory_hex() {
           (click_pos.y - win_pos.y - content_min.y + scroll) / item_height);
       row = std::max(row, 0);
       if (row >= total_rows) row = total_rows - 1;
-      word const ctx_addr = static_cast<word>((row * bytes_per_row) & 0xFFFF);
+      word const ctx_addr =
+          memhex_ctx_addr_ >= 0
+              ? static_cast<word>(memhex_ctx_addr_)
+              : static_cast<word>((row * bytes_per_row) & 0xFFFF);
 
       ImGui::TextDisabled("%04X", ctx_addr);
       ImGui::Separator();
       if (ImGui::MenuItem("Edit byte")) {
-        byte const v = memhex_read(ctx_addr);
-        memhex_edit_addr_ = static_cast<int>(ctx_addr);
-        snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%02X", v);
-        memhex_edit_focus_ = true;
+        memhex_begin_edit(ctx_addr, 0);
       }
       if (ImGui::MenuItem("Disassemble here")) {
         navigate_to(ctx_addr, NavTarget::DISASM);

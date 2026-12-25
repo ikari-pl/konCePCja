@@ -1080,6 +1080,94 @@ TEST_F(DevToolsRenderTest, SelectedByteLeavesDigitsTypedElsewhereAlone) {
       << "the byte editor took the keyboard";
 }
 
+// Two digits typed on a selected byte are its new value, and the next byte's
+// editor does not start with them.
+TEST_F(DevToolsRenderTest, DigitsTypedOnAByteReplaceIt) {
+  dt_.toggle_window("memory_hex");
+  auto const render = [this] { dt_.render(); };
+  gui_.settled_frames(render);
+  ImGuiWindow const* const view = memhex_view();
+  ASSERT_NE(nullptr, view);
+  float const y = view->DC.CursorStartPos.y + (ImGui::GetTextLineHeight() / 2);
+  auto const byte_at = [&](int col) {
+    float const cell =
+        ImGui::CalcTextSize("00").x + ImGui::GetStyle().ItemSpacing.x;
+    return ImVec2(view->DC.CursorStartPos.x + ImGui::CalcTextSize("0000:").x +
+                      ImGui::GetStyle().ItemSpacing.x +
+                      (cell * static_cast<float>(col)) + 3,
+                  y);
+  };
+  auto const press = [&](ImGuiKey key) {
+    ImGui::GetIO().AddKeyEvent(key, true);
+    gui_.frame(render);
+    ImGui::GetIO().AddKeyEvent(key, false);
+    gui_.settled_frames(render);
+  };
+  byte* const ram = membank_write[0];  // under the ROM paged in at &0000
+  ram[1] = 0x11;
+  ram[2] = 0x22;
+  EXPECT_FALSE(dt_.takes_hex_digits());
+  click_at(gui_, render, byte_at(1));
+  EXPECT_TRUE(dt_.takes_hex_digits());
+  type_keys(gui_, render, "be");
+  EXPECT_TRUE(dt_.takes_hex_digits());
+  press(ImGuiKey_Enter);
+  EXPECT_EQ(0xBE, ram[1]);
+  EXPECT_FALSE(dt_.takes_hex_digits());
+
+  // Double-click, then Enter: the byte keeps its value.
+  ImGui::GetIO().AddMousePosEvent(byte_at(2).x, byte_at(2).y);
+  gui_.settled_frames(render);
+  for (int i = 0; i < 2; i++) {
+    for (bool const down : {true, false}) {
+      ImGui::GetIO().AddMouseButtonEvent(0, down);
+      gui_.frame(render);
+    }
+  }
+  gui_.settled_frames(render);
+  ASSERT_TRUE(ImGui::GetIO().WantTextInput) << "the byte did not open";
+  press(ImGuiKey_Enter);
+  EXPECT_EQ(0x22, ram[2]);
+}
+
+// The menu acts on the byte under the mouse, not on the first of its row.
+TEST_F(DevToolsRenderTest, MemoryHexMenuIsForTheByteUnderTheMouse) {
+  dt_.toggle_window("memory_hex");
+  auto const render = [this] { dt_.render(); };
+  gui_.settled_frames(render);
+  ImGuiWindow const* const view = memhex_view();
+  ASSERT_NE(nullptr, view);
+  float const spacing = ImGui::GetStyle().ItemSpacing.x;
+  ImVec2 const at(
+      view->DC.CursorStartPos.x + ImGui::CalcTextSize("0000:").x + spacing +
+          (5 * (ImGui::CalcTextSize("00").x + spacing)) + 3,
+      view->DC.CursorStartPos.y + ImGui::GetTextLineHeightWithSpacing() + 4);
+  ImGui::GetIO().AddMousePosEvent(at.x, at.y);
+  gui_.settled_frames(render);
+  for (bool const down : {true, false}) {
+    ImGui::GetIO().AddMouseButtonEvent(1, down);
+    gui_.frame(render);
+  }
+  gui_.settled_frames(render);
+  ImGuiWindow const* const menu = ImGui::GetCurrentContext()->NavWindow;
+  ASSERT_NE(nullptr, menu);
+  ASSERT_NE(0, menu->Flags & ImGuiWindowFlags_Popup) << "no menu opened";
+  // "Disassemble here", the second item under the address and the line.
+  ImVec2 item(menu->Pos.x + 20, 0);
+  for (float y = menu->Pos.y + menu->Size.y - 4; y > menu->Pos.y; y -= 3) {
+    ImGui::GetIO().AddMousePosEvent(item.x, y);
+    gui_.frame(render);
+    if (ImGui::GetCurrentContext()->HoveredId ==
+        ImHashStr("Disassemble here", 0, menu->ID)) {
+      item.y = y;
+      break;
+    }
+  }
+  ASSERT_GT(item.y, 0.0f);
+  click(gui_, dt_);
+  EXPECT_EQ(0x0015, dt_.disassembly_anchor());
+}
+
 // -----------------------------------------------
 // The debugger keys against the emulator's (F5 is also Reset)
 // -----------------------------------------------
@@ -1156,6 +1244,28 @@ TEST_F(DebuggerKeys, AreKeptFromTheEmulatorWhileDevToolsHasTheKeyboard) {
   SDL_Event up = key_down(SDLK_F5);
   up.type = SDL_EVENT_KEY_UP;
   EXPECT_FALSE(host_.debugger_takes_key(up));
+}
+
+// The digit that opens the byte editor comes before the editor has the
+// keyboard: it typed into the CPC as well.
+TEST_F(DebuggerKeys, ADigitForTheSelectedByteStaysOutOfTheCpc) {
+  *g_devtools_ui.window_ptr("memory_hex") = true;
+  frames(3);
+  ImGuiWindow const* const view = memhex_view();
+  ASSERT_NE(nullptr, view);
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_B)));
+  click_at(
+      gui_, [] { g_devtools_ui.render(); },
+      ImVec2(view->DC.CursorStartPos.x + ImGui::CalcTextSize("0000: 0").x,
+             view->DC.CursorStartPos.y + (ImGui::GetTextLineHeight() / 2)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_B)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_7)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_G)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_B, SDL_KMOD_LCTRL)));
+  ImGui::SetWindowFocus(nullptr);
+  frames(2);
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_B)));
+  *g_devtools_ui.window_ptr("memory_hex") = false;
 }
 
 TEST_F(DebuggerKeys, StayTheEmulatorsWhenDevToolsIsOnlyOpen) {
