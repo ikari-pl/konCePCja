@@ -11,6 +11,7 @@
 #include <fstream>
 #include <vector>
 
+#include "frame_dump.h"
 #include "hw/board.h"
 #include "hw/crtc.h"
 #include "hw/gate_array.h"
@@ -101,11 +102,7 @@ TEST(Boot, RealCpc6128Firmware) {
   EXPECT_GT(nonzero, 0)
       << "the firmware painted something — not an all-black framebuffer";
 
-  if (FILE* out = std::fopen("/tmp/cpc_boot.ppm", "wb")) {
-    std::fprintf(out, "P6\n%d %d\n255\n", w, h);
-    std::fwrite(fb.data(), 1, fb.size(), out);
-    std::fclose(out);
-  }
+  dump_frame("cpc_boot", fb, w, h);
   std::fprintf(stderr, "BOOT: nonzero framebuffer bytes=%d / %zu\n", nonzero,
                fb.size());
 }

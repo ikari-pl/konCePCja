@@ -8,11 +8,12 @@
 
 #include <array>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <set>
 #include <vector>
+
+#include "frame_dump.h"
 
 namespace {
 // A mode-0 byte whose two pixels are both `pen` (4-bit). Real GA plane layout
@@ -258,12 +259,7 @@ TEST(Video, RenderFrameColourBands) {
   EXPECT_EQ(px(0, 1), px(1, 0)) << "char0.px1 and char1.px0 are both pen 0";
   EXPECT_NE(px(0, 0), px(0, 1)) << "0xAA → pen 15 (px0) ≠ pen 0 (px1)";
 
-  // Write a PPM artifact so the frame is viewable.
-  if (FILE* f = std::fopen("/tmp/cpc_frame.ppm", "wb")) {
-    std::fprintf(f, "P6\n%d %d\n255\n", width, height);
-    std::fwrite(fb.data(), 1, fb.size(), f);
-    std::fclose(f);
-  }
+  dump_frame("cpc_frame", fb, width, height);
 }
 
 // ---- Live video Device: GA + CRTC + memory + video on a board ----
