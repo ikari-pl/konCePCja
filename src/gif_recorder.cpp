@@ -59,7 +59,7 @@ bool GifRecorder::end(const std::string& path) {
 void GifRecorder::abort() {
   if (state) {
     auto* s = static_cast<MsfGifState*>(state);
-    msf_gif_end(s);  // frees internal allocations
+    msf_gif_free(msf_gif_end(s));  // it hands the GIF made so far over
     delete s;
     state = nullptr;
   }
