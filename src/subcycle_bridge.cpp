@@ -2881,7 +2881,10 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
 
   // Tier benchmark slice (before the real frame: last frame's audio is
   // consumed, and the real frame repaints the whole framebuffer after us).
-  if (b.bench_want.load(std::memory_order_relaxed) != 0 || b.bench_tier >= 0) {
+  // Not while the CPU waits for the M4: load_devices() ends such a command.
+  if ((b.bench_want.load(std::memory_order_relaxed) != 0 ||
+       b.bench_tier >= 0) &&
+      !b.machine.m4_cpu_held()) {
     using RT = subcycle::Machine::RunTier;
     static const RT kBench[4] = {RT::Fast, RT::Wake, RT::Soldered,
                                  RT::Faithful};

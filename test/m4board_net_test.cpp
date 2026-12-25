@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,6 +20,9 @@
 #include "m4board.h"
 #include "net_socket.h"
 #include "startup_manifest.h"
+#include "subcycle/machine.h"
+#include "subcycle_bridge.h"
+#include "test_bridge_rom.h"
 
 namespace {
 
@@ -387,6 +391,42 @@ TEST_F(M4BoardNet, ADownloadNeverHoldsTheCallerAndAResetDropsIt) {
   EXPECT_TRUE(m4net::wait_for_workers(5000)) << "the worker stops too";
   EXPECT_TRUE(std::filesystem::is_empty(dir_));
   net::close_socket(peer);
+}
+
+// A sample of the Speed Test ends by loading the machine's state, which gives
+// up on a command that is still being worked on.
+TEST_F(M4BoardNet, TheSpeedTestWaitsForADownload) {
+  TestBridgeRom const rom({0x18, 0xFE});  // JR $
+  ASSERT_TRUE(rom.started());
+  auto const frame = [] {
+    uint8_t rows[16];
+    std::fill(std::begin(rows), std::end(rows), uint8_t{0xFF});
+    subcycle_bridge_frame(rows, nullptr, /*limit=*/false);
+    subcycle_bridge_debug_sync();
+  };
+  Listener const server;
+  command(kHttpGet,
+          text("127.0.0.1:" + std::to_string(server.port) + "/file.bin"));
+  subcycle::Machine* const m = subcycle_bridge_machine();
+  m->m4_hold_cpu();
+  net::Socket const peer = server.accept();
+  subcycle_bridge_bench_request();
+  for (int i = 0; i < 3; i++) frame();
+  EXPECT_TRUE(m->m4_cpu_held()) << "answered before the download ended";
+
+  send_text(peer,
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: "
+            "close\r\n\r\ndata");
+  EXPECT_TRUE(eventually([&] {
+    frame();
+    return !m->m4_cpu_held();
+  }));
+  net::close_socket(peer);
+  EXPECT_EQ(g_m4board.response[0], 0x00);
+  EXPECT_EQ(file_text(dir_ / "file.bin"), "data");
+  frame();
+  EXPECT_GE(subcycle_bridge_bench_running(), 0) << "now it samples";
+  subcycle_bridge_bench_drop_for_test();
 }
 
 #endif  // HAS_LIBCURL
