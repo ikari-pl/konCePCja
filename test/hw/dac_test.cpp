@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <vector>
 
@@ -139,6 +140,26 @@ TEST(Amdrum, LatchesOnlyWhenPluggedOnTheUncontestedSpace) {
   EXPECT_EQ(ar.plugged, 1);
 }
 
+// Both DACs are mono: a sample is heard on the two sides alike.
+TEST(MachineDacs, ASampleIsHeardOnBothSides) {
+  std::vector<uint8_t> const rom(0x8000, 0);  // NOPs: the PSG stays silent
+  for (bool const drum : {false, true}) {
+    subcycle::Machine m;
+    ASSERT_TRUE(m.build(rom.data(), rom.size()));
+    m.set_digiblaster(!drum);
+    m.set_amdrum(drum);
+    m.run_frame();
+    m.io_write(drum ? 0xFF00 : 0xEF7E, 0xF0);
+    m.run_frame();
+    int peak = 0;
+    for (size_t i = 0; i + 1 < m.audio().size(); i += 2) {
+      ASSERT_EQ(m.audio()[i], m.audio()[i + 1]) << "AmDrum: " << drum;
+      peak = std::max<int>(peak, std::abs(m.audio()[i]));
+    }
+    EXPECT_GT(peak, 0) << "AmDrum: " << drum;
+  }
+}
+
 TEST(MachineDacs, CraftedWritesReachTheLatchesAndTheMixHearsThem) {
   std::vector<uint8_t> rom = read_file("rom/cpc6128.rom");
   if (rom.size() < 0x8000) rom = read_file("../rom/cpc6128.rom");
@@ -177,11 +198,10 @@ TEST(MachineDacs, CraftedWritesReachTheLatchesAndTheMixHearsThem) {
   EXPECT_GT(loud, quiet) << "the Digiblaster step reached the audio output";
 
   // Independent ground truth: the Digiblaster/AmDrum are LINEAR 8-bit DACs
-  // (real R-2R ladders; the legacy Level_PP[]/Level_AmDrum[] curves are linear,
-  // and the clean-room mixes (latch-128)*kPsgFullScale/128 — printer-device.md
-  // §3). A linear DAC means the transient a step produces through the
-  // DC-blocking filter is PROPORTIONAL to the step size. Verify the ratio
-  // rather than restating the formula: a step of 127 vs 64 (from the 128
+  // (real R-2R ladders; the mix is (latch-128)*kPsgFullScale/128 —
+  // printer-device.md §3). A linear DAC means the transient a step produces
+  // through the DC-blocking filter is PROPORTIONAL to the step size. Verify the
+  // ratio rather than restating the formula: a step of 127 vs 64 (from the 128
   // mid-point) must land near 127/64 ≈ 1.98× — a log or squared curve would
   // miss the window.
   auto step_peak = [&](uint8_t latch_target) {

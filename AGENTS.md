@@ -71,8 +71,8 @@ written by people and is kept when the guides are regenerated.
 - **ASIC (6128+)** — Plus-specific features: DMA, programmable raster, sprites
 
 ### Peripheral Expansions
-- **Digiblaster** — Printer port 8-bit DAC, linear. `subcycle::Machine` reads the printer latch (`printer_peek`) at each 1 MHz PSG step and adds `(latch − 128) × kPsgFullScale / 128` (one PSG channel's full swing) to the LEFT channel (`docs/hardware/printer-device.md` §3)
-- **AmDrum (Cheetah)** — 8-bit DAC on port `&FFxx` (the "uncontested" I/O space where all upper address bits are high). Same linear mix as the Digiblaster, LEFT channel (`docs/hardware/amdrum-device.md`)
+- **Digiblaster** — Printer port 8-bit DAC, linear. `subcycle::Machine` reads the printer latch (`printer_peek`) at each 1 MHz PSG step and adds `(latch − 128) × kPsgFullScale / 128` (one PSG channel's full swing) to both channels (`docs/hardware/printer-device.md` §3)
+- **AmDrum (Cheetah)** — 8-bit DAC on port `&FFxx` (the "uncontested" I/O space where all upper address bits are high). Same linear mix as the Digiblaster, both channels (`docs/hardware/amdrum-device.md`)
 - **Dobbertin SmartWatch** — Dallas DS1216 phantom RTC in upper ROM socket. Intercepts ROM reads using a 64-bit recognition pattern sent via address lines A0 (data) and A2 (mode). Returns BCD-encoded host system time via data bit D0
 - **AMX Mouse** — Joystick port mouse on keyboard matrix row 9. Direction bits pulse LOW for one "mickey" per deselect/reselect cycle of row 9. Uses monostable reset tracking
 - **Symbiface II** — Multi-function expansion board:

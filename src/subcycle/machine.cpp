@@ -525,8 +525,8 @@ void Machine::service_taps(const Bus& committed) {
 }
 
 // One 1 MHz step of sound: the channels through the chip's volume curve, the
-// analog-domain DACs (Digiblaster/AmDrum) into the left, one stereo pair each
-// time the host rate comes round.
+// analog-domain DACs (Digiblaster/AmDrum), one stereo pair each time the host
+// rate comes round.
 void Machine::accumulate_audio() { accumulate_audio_bulk(1); }
 
 // k steps at one level. The output only hears changes, each at its own step
@@ -535,24 +535,24 @@ void Machine::accumulate_audio() { accumulate_audio_bulk(1); }
 void Machine::accumulate_audio_bulk(uint32_t k) {
   uint8_t lv[3];
   psg_levels(&sdev_, lv);
-  const long mid = kPsgDac[lv[1]];
-  long left = kPsgDac[lv[0]] + mid;         // channel A + B -> left
-  const long right = kPsgDac[lv[2]] + mid;  // channel C + B -> right
-  // Analog-domain DACs (printer-device.md §3, amdrum-device.md §2): a DAC
-  // swings like one PSG channel, mixed LEFT per the golden master. Their
-  // latches are constant across a bulk window: any write drains audio first
-  // (catch-up-then-apply).
+  // What both sides hear: channel B and the analog-domain DACs
+  // (printer-device.md §3, amdrum-device.md §2), which are mono and swing like
+  // one PSG channel. Their latches are constant across a bulk window: any
+  // write drains audio first (catch-up-then-apply).
+  long both = kPsgDac[lv[1]];
   if (digiblaster_) {
     PrinterRegs pr;
     printer_peek(&prtdev_, &pr);
-    left += (static_cast<long>(pr.latch) - 128) * kPsgFullScale / 128;
+    both += (static_cast<long>(pr.latch) - 128) * kPsgFullScale / 128;
   }
   // amdrum_on_ is refreshed each frame (plug state changes only between frames
+  const long left = kPsgDac[lv[0]] + both;   // channel A
+  const long right = kPsgDac[lv[2]] + both;  // channel C
   // via the host) — skips a 1 MHz-rate peek on the common unplugged machine.
   if (amdrum_on_) {
     AmdrumRegs ar;
     amdrum_peek(&addev_, &ar);
-    left += (static_cast<long>(ar.dac) - 128) * kPsgFullScale / 128;
+    both += (static_cast<long>(ar.dac) - 128) * kPsgFullScale / 128;
   }
   au_left_.set_level(left, au_phase_, kPsgHz);
   au_right_.set_level(right, au_phase_, kPsgHz);
