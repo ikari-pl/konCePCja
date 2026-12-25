@@ -206,6 +206,8 @@ struct Bridge {
   std::vector<uint8_t> tape_media;  // cassette in the deck (owner)
   FramePacer pacer;                 // 50 Hz pacing (performance-counter ticks)
   uint64_t sleep_ticks = 0;         // pacer sleep since the last take
+  bool frame_whole = false;         // the last frame ran to its end
+  uint64_t frame_due = 0;           // the last frame's deadline; 0: no wait
   // Whether the frame runner is a pacing thread (host_pacing_thread), the
   // rule that decides it, and which thread was asked: a new runner thread
   // starts as an ordinary one.
@@ -725,6 +727,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
 
   b.pacer.unpaced();
   b.sleep_ticks = 0;
+  b.frame_due = 0;
   b.active = true;
   subcycle_bridge_sync_regs_view();  // the baseline a register edit diffs
   LOG_INFO("subcycle engine: running the pin-level board ("
@@ -2655,6 +2658,7 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   // are not pure (z80_bp_should_fire increments hit_count, so pass counts
   // would double-count) and z80_probe_exec_should_break republishes the PC.
   // A hit that breaks is recorded here and handed to the sync unre-evaluated.
+  const uint64_t frame_first_master = b.machine.master_cycle();
   bool spliced = false;    // did a filtered hit force a mid-frame re-entry?
   bool completed = false;  // did the frame run to its end?
   for (int guard = 0; guard < kMaxProbeContinues; ++guard) {
@@ -2699,27 +2703,22 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   }
 
   // Every whole frame goes to the frame ring, read or not (beads-0ir.2): the
-  // canonical frame as the machine drew it, before the host blit and before
-  // the pacer's sleep, so a reader gets it as early as the core has it. A
-  // frame a breakpoint stopped is published when a later call finishes it.
+  // canonical frame as the machine drew it, before the host blit, so a reader
+  // gets it as early as the core has it. A frame a breakpoint stopped is
+  // published when a later call finishes it.
   if (completed) fb_publish_frame(b.fb.data());
+  b.frame_whole = completed;
 
   blit_fb(b, dst);
 
-  if (limit) {  // drift-corrected 50 Hz deadline (the emulation's only pacer)
+  if (limit) {  // drift-corrected deadline (the emulation's only pacer)
     const uint64_t freq = host_perf_frequency();
-    uint64_t now = host_perf_counter();
+    const uint64_t now = host_perf_counter();
     pacing_thread(b, true, (now - frame_start) * 1000000ULL / freq);
-    const uint64_t release = b.pacer.arrive(now, freq);
-    const uint64_t sleep_start = now;
-    while (now < release) {
-      const uint64_t remaining_ms = (release - now) * 1000 / freq;
-      host_delay_ms(remaining_ms > 2 ? static_cast<uint32_t>(remaining_ms - 1)
-                                     : 0);
-      now = host_perf_counter();
-    }
-    b.sleep_ticks += now - sleep_start;
+    b.frame_due = b.pacer.arrive(now, freq,
+                                 b.machine.master_cycle() - frame_first_master);
   } else {
+    b.frame_due = 0;
     if (b.pacing_thread) pacing_thread(b, false, 0);
     b.pacer.unpaced();
   }
@@ -2730,6 +2729,24 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
     return b.spliced_audio;
   }
   return b.machine.audio();
+}
+
+bool subcycle_bridge_frame_whole() { return g_bridge.frame_whole; }
+
+void subcycle_bridge_pace() {
+  Bridge& b = g_bridge;
+  if (b.frame_due == 0) return;
+  const uint64_t freq = host_perf_frequency();
+  uint64_t now = host_perf_counter();
+  const uint64_t sleep_start = now;
+  while (now < b.frame_due) {
+    const uint64_t remaining_ms = (b.frame_due - now) * 1000 / freq;
+    host_delay_ms(remaining_ms > 2 ? static_cast<uint32_t>(remaining_ms - 1)
+                                   : 0);
+    now = host_perf_counter();
+  }
+  b.sleep_ticks += now - sleep_start;
+  b.frame_due = 0;
 }
 
 bool subcycle_bridge_frame_was_late() { return g_bridge.pacer.late(); }

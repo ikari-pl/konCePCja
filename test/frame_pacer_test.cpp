@@ -10,95 +10,121 @@ namespace {
 
 constexpr uint64_t kFreq = 1000;
 constexpr uint64_t kPeriod = kFreq / 50;
+constexpr uint64_t kMasters = FramePacer::kMasterHz / 50;  // a frame of 20 ms
 
 TEST(FramePacer, FirstFrameIsReleasedAtOnceAndIsNotLate) {
   FramePacer p;
-  EXPECT_EQ(5000u, p.arrive(5000, kFreq));
+  EXPECT_EQ(5000u, p.arrive(5000, kFreq, kMasters));
   EXPECT_FALSE(p.late());
 }
 
 TEST(FramePacer, OnTimeFramesAreHeldToTheFiftyHertzGrid) {
   FramePacer p;
-  p.arrive(5000, kFreq);
+  p.arrive(5000, kFreq, kMasters);
   // A frame that took 3 ticks waits for the next grid line, 20 after start.
-  EXPECT_EQ(5000 + kPeriod, p.arrive(5003, kFreq));
+  EXPECT_EQ(5000 + kPeriod, p.arrive(5003, kFreq, kMasters));
   EXPECT_FALSE(p.late());
   // The grid is fixed: an oversleep to 5021 does not shift the next line.
-  EXPECT_EQ(5000 + 2 * kPeriod, p.arrive(5021 + 3, kFreq));
+  EXPECT_EQ(5000 + 2 * kPeriod, p.arrive(5021 + 3, kFreq, kMasters));
   EXPECT_FALSE(p.late());
 }
 
 TEST(FramePacer, LessThanAPeriodBehindIsJitterNotLateness) {
   FramePacer p;
-  p.arrive(5000, kFreq);  // next line: 5020
+  p.arrive(5000, kFreq, kMasters);  // next line: 5020
   // An oversleep left this frame 15 ticks past its line: released at once and
   // made up by the next frame, but not late.
-  EXPECT_EQ(5020u, p.arrive(5035, kFreq));
+  EXPECT_EQ(5020u, p.arrive(5035, kFreq, kMasters));
   EXPECT_FALSE(p.late());
-  EXPECT_EQ(5040u, p.arrive(5036, kFreq));
+  EXPECT_EQ(5040u, p.arrive(5036, kFreq, kMasters));
   EXPECT_FALSE(p.late());
 }
 
 TEST(FramePacer, MoreThanAPeriodBehindIsLateUntilCaughtUp) {
   FramePacer p;
-  p.arrive(5000, kFreq);                           // next line: 5020
-  uint64_t const release = p.arrive(5070, kFreq);  // 50 ticks behind
+  p.arrive(5000, kFreq, kMasters);                           // next line: 5020
+  uint64_t const release = p.arrive(5070, kFreq, kMasters);  // 50 ticks behind
   EXPECT_TRUE(p.late());
   EXPECT_EQ(5020u, release) << "a late frame is released at once";
   // Drift correction: the following frames keep the old grid (5040, 5060,
   // 5080) and stay late while more than a period behind it.
-  p.arrive(5071, kFreq);  // 31 behind 5040
+  p.arrive(5071, kFreq, kMasters);  // 31 behind 5040
   EXPECT_TRUE(p.late());
-  p.arrive(5072, kFreq);  // 12 behind 5060: within a period
+  p.arrive(5072, kFreq, kMasters);  // 12 behind 5060: within a period
   EXPECT_FALSE(p.late());
-  EXPECT_EQ(5080u, p.arrive(5073, kFreq)) << "caught up: back on the grid";
+  EXPECT_EQ(5080u, p.arrive(5073, kFreq, kMasters))
+      << "caught up: back on the grid";
   EXPECT_FALSE(p.late());
 }
 
 TEST(FramePacer, ALongStallResyncsAndIsNotLate) {
   FramePacer p;
-  p.arrive(5000, kFreq);  // next line: 5020
+  p.arrive(5000, kFreq, kMasters);  // next line: 5020
   // More than a quarter second past the line: a pause or a debugger stop.
   uint64_t const now = 5020 + kFreq / 4 + 1;
-  EXPECT_EQ(now, p.arrive(now, kFreq));
+  EXPECT_EQ(now, p.arrive(now, kFreq, kMasters));
   EXPECT_FALSE(p.late()) << "the first frame after a pause must render";
-  EXPECT_EQ(now + kPeriod, p.arrive(now + 1, kFreq));
+  EXPECT_EQ(now + kPeriod, p.arrive(now + 1, kFreq, kMasters));
 }
 
 // beads-drzi: a stop of 150 ms (under the quarter second) was repaid as seven
 // frames released at once.
 TEST(FramePacer, AStopIsNotCaughtUp) {
   FramePacer p;
-  p.arrive(5000, kFreq);  // next line: 5020
+  p.arrive(5000, kFreq, kMasters);  // next line: 5020
   p.stopped();
   // The first frame after the stop arrives 150 ticks past its line.
-  EXPECT_EQ(5170u, p.arrive(5170, kFreq));
+  EXPECT_EQ(5170u, p.arrive(5170, kFreq, kMasters));
   EXPECT_FALSE(p.late());
-  EXPECT_EQ(5170 + kPeriod, p.arrive(5171, kFreq)) << "paced from the restart";
+  EXPECT_EQ(5170 + kPeriod, p.arrive(5171, kFreq, kMasters))
+      << "paced from the restart";
   EXPECT_FALSE(p.late());
   // The stop is over: a later overshoot is jitter again, and is made up.
-  EXPECT_EQ(5170 + 2 * kPeriod, p.arrive(5170 + 2 * kPeriod + 5, kFreq));
-  EXPECT_EQ(5170 + 3 * kPeriod, p.arrive(5170 + 2 * kPeriod + 6, kFreq));
+  EXPECT_EQ(5170 + 2 * kPeriod,
+            p.arrive(5170 + 2 * kPeriod + 5, kFreq, kMasters));
+  EXPECT_EQ(5170 + 3 * kPeriod,
+            p.arrive(5170 + 2 * kPeriod + 6, kFreq, kMasters));
 }
 
 // A stop that is over before the frame's deadline must not release that frame
 // early.
 TEST(FramePacer, AStopThatEndsBeforeTheDeadlineKeepsTheGrid) {
   FramePacer p;
-  p.arrive(5000, kFreq);  // next line: 5020
+  p.arrive(5000, kFreq, kMasters);  // next line: 5020
   p.stopped();
-  EXPECT_EQ(5020u, p.arrive(5008, kFreq));
-  EXPECT_EQ(5040u, p.arrive(5023, kFreq));
+  EXPECT_EQ(5020u, p.arrive(5008, kFreq, kMasters));
+  EXPECT_EQ(5040u, p.arrive(5023, kFreq, kMasters));
+}
+
+// A program that sets 256 lines runs 61 frames a second on the machine, and a
+// call without a VSYNC runs two frames' worth.
+TEST(FramePacer, AFrameIsChargedTheTimeItRan) {
+  FramePacer p;
+  p.arrive(5000, kFreq, kMasters);
+  EXPECT_EQ(5010u, p.arrive(5001, kFreq, kMasters / 2));
+  EXPECT_EQ(5050u, p.arrive(5011, kFreq, kMasters * 2));
+  EXPECT_EQ(5070u, p.arrive(5051, kFreq, kMasters));
+}
+
+// 312 lines are 19.968 ms: a tick is dropped every 31 frames or so, and none
+// is lost for good.
+TEST(FramePacer, FractionsOfATickAddUp) {
+  FramePacer p;
+  p.arrive(5000, kFreq, kMasters);
+  uint64_t release = 0;
+  for (int f = 0; f < 1000; ++f)
+    release = p.arrive(5001, kFreq, uint64_t{312} * 64 * 16);
+  EXPECT_EQ(5000u + 19968u, release);
 }
 
 TEST(FramePacer, AnUnpacedFrameRestartsPacing) {
   FramePacer p;
-  p.arrive(5000, kFreq);
-  p.arrive(5070, kFreq);  // 50 behind 5020
+  p.arrive(5000, kFreq, kMasters);
+  p.arrive(5070, kFreq, kMasters);  // 50 behind 5020
   ASSERT_TRUE(p.late());
   p.unpaced();
   EXPECT_FALSE(p.late());
-  EXPECT_EQ(9000u, p.arrive(9000, kFreq));
+  EXPECT_EQ(9000u, p.arrive(9000, kFreq, kMasters));
   EXPECT_FALSE(p.late());
 }
 

@@ -68,10 +68,20 @@ bool subcycle_bridge_ide_altered();
 
 /* Run one emulated frame: rows[16] is the published keyboard matrix (bit
  * clear = pressed); dst receives the picture (scaled blit, may be null);
- * limit paces to the 50 Hz wall clock with drift correction. Returns the
- * frame's interleaved stereo s16 44 100 Hz samples. */
+ * limit paces it to real time with drift correction: this call only works out
+ * when the frame is due, and subcycle_bridge_pace() waits for that. Returns
+ * the frame's interleaved stereo s16 44 100 Hz samples. */
 const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
                                                   HostSurface* dst, bool limit);
+
+/* Whether the last frame ran to its end: false when a breakpoint cut it short
+ * and its picture is half this frame's, half the last one's. */
+bool subcycle_bridge_frame_whole();
+
+/* Wait until the last frame is due (at once after an unpaced one). Separate
+ * from the frame so that its picture and sound are handed over first instead
+ * of sitting out the wait. Frame runner only. */
+void subcycle_bridge_pace();
 
 /* The pacer's report on the last subcycle_bridge_frame() call. Late: the frame
  * finished more than one 50 Hz period after its deadline, so the emulation

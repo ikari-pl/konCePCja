@@ -103,7 +103,6 @@ extern t_GateArray GateArray;
 extern t_PSG PSG;
 extern byte* pbRAM;
 extern byte* pbROMlo;  // pbROM has internal linkage; pbROMlo == pbROM
-extern video_plugin* vid_plugin;
 
 extern t_drive driveA;
 extern t_drive driveB;
@@ -524,7 +523,7 @@ IpcMousePending g_ipc_mouse;
 // Light-gun input staging — the same deferral as the mouse above.  The IPC
 // thread accumulates an absolute window-pixel aim and the trigger level here;
 // ipc_drain_input() flushes them on the main thread through the same
-// CPC.phazer_* entry points SDL uses (the vid_plugin offset/scale window→CPC
+// CPC.phazer_* entry points SDL uses (cpc_aim_light_gun()'s window→frame
 // mapping, and the Trojan FIRE1 pulse).  CPC.phazer_x/y/pressed are plain
 // (non-atomic) main-thread state, so the IPC thread never writes them directly.
 namespace {
@@ -1184,20 +1183,8 @@ void ipc_drain_input() {
         // there is no window to map them through.
         if (gx) CPC.phazer_x = static_cast<unsigned int>(std::max(0, *gx));
         if (gy) CPC.phazer_y = static_cast<unsigned int>(std::max(0, *gy));
-      } else if (vid_plugin != nullptr) {
-        // vid_plugin is set up by video_init on this same main thread, but a
-        // drain can land before that (or in a headless/test context) — never
-        // deref null.
-        // Same window-px -> CPC-frame mapping the SDL mouse-motion path uses.
-        // Clamp at 0: a point left/above the offset (off the active window)
-        // maps negative, and a negative float -> unsigned int cast is
-        // undefined.
-        if (gx)
-          CPC.phazer_x = static_cast<unsigned int>(std::max(
-              0.0f, (*gx - vid_plugin->x_offset) * vid_plugin->x_scale));
-        if (gy)
-          CPC.phazer_y = static_cast<unsigned int>(std::max(
-              0.0f, (*gy - vid_plugin->y_offset) * vid_plugin->y_scale));
+      } else {
+        cpc_aim_light_gun(gx, gy);
       }
       if (trig) {
         // Trojan wires the trigger to joystick Fire 1 (see the SDL button
@@ -1751,7 +1738,8 @@ void init_command_registry() {
       "'buttons <mask>' sets the whole SDL button mask. Requires a mouse "
       "device to be enabled.\n"
       "  gun:     Drives the light gun (phazer). 'move <x> <y>' sets the "
-      "absolute aim in window pixels; 'trigger <down|up>' sets the trigger "
+      "absolute aim in pixels of the window that shows the CPC screen; "
+      "'trigger <down|up>' sets the trigger "
       "(Trojan also pulses joystick Fire 1). Requires a phazer type to be "
       "enabled.\n"
       "  state:   Reads back which keys are currently held. 'input state' "

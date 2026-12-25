@@ -60,14 +60,12 @@ typedef struct FdcEvent {
 /* Move up to `max` pending events into `out`; returns the count moved. */
 int fdc_drain_events(const Device* dev, FdcEvent* out, int max);
 
-/* Clock-wake contract (Gate B6 wake scheduler): nonzero when fdc_tick's only
- * per-cycle work is its master-cycle counter — the motor is off (no rotation,
- * no spin-up deadline), no seek is stepping, the command FSM is in an untimed
- * phase (command/result, not BUSY/EXEC), and the I/O access edge-detector is
- * clear. A scheduler may then skip the tick on cycles where the FDC is not
- * I/O-selected, re-applying the skipped count with fdc_advance() before the
- * next real tick so `now` (event timestamps + every deadline comparison) lands
- * exactly where a per-cycle run would have put it. */
+/* Clock-wake contract: the FDC drives nothing unless it is I/O-selected, so a
+ * scheduler may skip its tick on every other cycle once the access before is
+ * released (nonzero here), and re-apply the skipped count with fdc_advance()
+ * before the next real tick. fdc_advance() leaves exactly the state the ticks
+ * would have: it stops at each deadline on the way (index hole, spin-up, head
+ * step, command timer, overrun). */
 int fdc_quiet(const Device* dev);
 void fdc_advance(const Device* dev, uint64_t skipped_cycles);
 

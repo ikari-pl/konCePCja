@@ -50,13 +50,12 @@ namespace subcycle {
 constexpr int kFbWidth = 768;
 constexpr int kFbHeight = 272;
 constexpr long kMasterPerFrame = 16000000L / 50;
-// Char = 16 master cycles (1 MHz char clock). The Fast batch runs one frame,
-// cut by a VSYNC edge; if none arrives (e.g. the post-reset window before the
-// firmware reprograms the CRTC — a HALT with interrupts off then free-runs with
-// no frame boundary) the batch must not run away. Cap it at the SAME span the
-// per-cycle path allows a single run_frame (kMasterPerFrame*2 masters ÷ 16),
-// then bail to per-cycle. A real frame VSYNC-cuts well under this (~20k chars).
-constexpr uint64_t kMaxFastChars = (kMasterPerFrame * 2) / 16;
+// Char = 16 master cycles (1 MHz char clock). A VSYNC ends a frame; with none
+// (R7 past the last line, or the window after a reset) run_frame() returns
+// after two frames' worth of cycles. The Fast batch stops this many chars
+// short of that, more than a HALT hop and an instruction take, and the frame
+// ends per-cycle on the very cycle every other tier ends it.
+constexpr long kFastTailChars = 160;
 constexpr long kPsgHz = 1000000;
 constexpr long kAudioHz = 44100;
 // PSG output units -> int16 (psg_output.h: kPsgChannelPeak).
@@ -650,6 +649,18 @@ class Machine {
   bool wk_tape_live_ = false;  // frame-start cache: PLAY pressed or line-in
   bool wk_probe_on_ = false;   // frame-start cache: probe armed (taps/bps)
   bool wk_asic_on_ = false;    // frame-start cache: ASIC plugged (model 3)
+  // Expansions a tick on a moved line is enough for (tick_expansions).
+  static constexpr uint8_t kExpAmdrum = 0x01;
+  static constexpr uint8_t kExpMf2 = 0x02;
+  static constexpr uint8_t kExpAmx = 0x04;
+  static constexpr uint8_t kExpSmartwatch = 0x08;
+  static constexpr uint8_t kExpSymbiface = 0x10;
+  uint8_t wk_exp_on_ = 0;      // the plugged ones, as of recompose_active()
+  uint8_t wk_row_ext_ = 0xFF;  // last committed ay.row_ext
+  uint8_t exp_bit(const void* self) const;
+  void tick_expansions(const Bus& in, Bus& out);
+  bool mf2_paged_in() const;
+  bool wk_prt_ran_ = false;    // an I/O write last cycle: show its end
   uint64_t wk_prt_skip_ = 0;   // printer cycles skipped since its last tick
   uint64_t wk_ga_skip_ = 0;    // GA cycles synthesized since its last tick
   bool wk_fdc_quiet_ = false;  // fdc_quiet() as of its last tick / frame start
@@ -683,7 +694,8 @@ class Machine {
   bool fast_valid_ = false;  // canonical composition, ASIC dormant (recompose)
   uint64_t fs_t0_ = 0;       // z80 tstates at entry (≡ 0 mod 4 on the grid)
   uint64_t fs_chars_ = 0;    // eager CRTC+GA position (µs since entry)
-  uint64_t fs_cells_ = 0;    // lazy renderer position
+  uint64_t fs_char_limit_ = 0;  // the batch stops here if no VSYNC cut it
+  uint64_t fs_cells_ = 0;       // lazy renderer position
   // Audio rides two counters with the ACCUMULATE trailing the STEP by up to
   // one: chan_level changes only at sound steps, so unit k's accumulate is
   // valid anywhere between step k and step k+1 — deferring it until just
@@ -693,7 +705,6 @@ class Machine {
   uint64_t fs_audio_accs_ = 0;
   uint64_t fs_fdc_done_ = 0;  // FDC master-cycle cursor (rel)
   uint64_t fs_prt_done_ = 0;  // printer master-cycle cursor (rel)
-  bool fs_fdc_hot_ = false;   // FDC left its quiet contract mid-frame
   bool fs_cut_ = false;       // the frame-completing VSYNC rise was advanced
   bool fs_asic_on_ = false;   // entry cache: the ASIC is plugged (Plus)
   bool fs_bail_ = false;      // leave the frame to the per-cycle loop (a
@@ -735,6 +746,9 @@ class Machine {
   void fs_audio_steps(uint64_t steps);
   bool fs_irq() const;
   void fs_fdc_to(uint64_t rel_master);
+  uint8_t fs_expansion_io(uint16_t port, uint8_t data, bool write);
+  uint8_t fs_row_ext(uint8_t kbd_row) const;
+  uint8_t fs_smartwatch_read(uint16_t addr, uint8_t rom_byte) const;
   void fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1);
   uint8_t fs_io_read_event(uint16_t port, uint64_t rel_sample);
   // Z80BatchIO trampolines (ctx = this).
@@ -748,7 +762,7 @@ class Machine {
   // Run the frame's remainder under the Fast tier from a clean entry point.
   // Returns false when the board must finish the frame, including a
   // handover before a DMA enable.
-  bool run_frame_fast(VideoRegs& vr, uint32_t target);
+  bool run_frame_fast(VideoRegs& vr, uint32_t target, long budget);
 
   struct Tap {
     uint16_t addr;

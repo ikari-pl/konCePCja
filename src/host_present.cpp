@@ -60,6 +60,21 @@ Crop crop_for(int dst_h) {
 
 }  // namespace
 
+unsigned int host_frame_x_at(float window_x, float drawn_left, float drawn_w) {
+  if (drawn_w <= 0) return 0;
+  float const across = (window_x - drawn_left) / drawn_w;
+  return static_cast<unsigned int>(std::max(0.0F, across * kHostFrameWidth));
+}
+
+unsigned int host_frame_y_at(float window_y, float drawn_top, float drawn_h,
+                             int surface_h) {
+  if (drawn_h <= 0) return 0;
+  const Crop crop = crop_for(surface_h);
+  float const down = (window_y - drawn_top) / drawn_h;
+  return static_cast<unsigned int>(std::max(
+      0.0F, static_cast<float>(crop.y) + (down * static_cast<float>(crop.h))));
+}
+
 #ifndef KONCPC_SDL
 
 void HostPresenter::reset() {}
@@ -122,6 +137,14 @@ void host_present_frame(HostPresenter& p, const uint8_t* rgb24,
   // SDL_BlitSurfaceScaled(convert+scale) takes SDL's generic per-pixel
   // fallback -- measured ~2 ms/frame on P-cores and ~10 ms on E-cores,
   // 39% of the Z80 thread's time under §8.3 (F8).
+  // Another video plugin's surface may have another format: the stretch is
+  // only a plain copy between equal ones.
+  if (p.fbconv_ != nullptr && p.fbconv_->format != dst->format) {
+    SDL_DestroySurface(p.fbconv_);
+    p.fbconv_ = nullptr;
+    if (p.scanline_fbconv_ != nullptr) SDL_DestroySurface(p.scanline_fbconv_);
+    p.scanline_fbconv_ = nullptr;
+  }
   if (p.fbconv_ == nullptr) {
     p.fbconv_ =
         SDL_CreateSurface(kHostFrameWidth, kHostFrameHeight, dst->format);

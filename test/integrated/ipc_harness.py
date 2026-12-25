@@ -989,6 +989,55 @@ def test_wait_vbl_counts_real_frames():
     return True
 
 
+def test_a_paused_window_shows_the_stepped_frame() -> bool:
+    """The window of a paused machine shows the last frame it finished: a frame
+    step changes the picture, with the speed limiter on or off."""
+    print("Running paused window picture test...")
+    for limit in ('1', '0'):
+        with EmulatorRunner() as emu, tempfile.TemporaryDirectory() as td:
+            if not emu.start('-O', f'system.limit_speed={limit}'):
+                print("FAIL: could not start emulator")
+                return False
+            if not emu.ipc.is_threaded():
+                print("SKIP: -H has no window")
+                return True
+            # Past the boot, which clears the screen under the fill below.
+            emu.ipc.send_command('wait vbl 200 30000')
+            emu.ipc.pause()
+
+            def window(name: str) -> bytes:
+                path = os.path.join(td, name)
+                ok, resp = emu.ipc.send_command(f'screenshot window {path}')
+                if not ok:
+                    raise RuntimeError(f'screenshot window: {resp}')
+                time.sleep(0.5)  # it answers when the file exists
+                with open(path, 'rb') as f:
+                    return f.read()
+
+            window('settle.png')
+            before = window('before.png')
+            if window('again.png') != before:
+                print("FAIL: the paused picture moves on its own")
+                return False
+            # One frame at a time: each has to reach the window on its own.
+            for i in range(8):
+                fill = ('FF', '00')[i % 2]
+                emu.ipc.send_command(f'mem fill 0xC000 0x4000 {fill}')
+                ok, resp = emu.ipc.send_command('step frame 1')
+                if not ok:
+                    print(f"FAIL: step frame: {resp}")
+                    return False
+                time.sleep(0.2)  # a window redraw or two
+                after = window(f'step{i}.png')
+                if after == before:
+                    print(f"FAIL: limit_speed={limit}, step {i + 1}: the "
+                          "window still shows the frame before the step")
+                    return False
+                before = after
+    print("PASS: a paused window shows the stepped frame")
+    return True
+
+
 def test_wait_vbl_timeout_ends_stopped():
     """`wait vbl` that times out must answer only once the machine HAS stopped.
 
@@ -6518,6 +6567,7 @@ def main():
         test_reset_keeps_the_built_ram_while_a_larger_size_is_staged,
         test_wait_vbl_counts_real_frames,
         test_hash_frame_is_the_machine_frame,
+        test_a_paused_window_shows_the_stepped_frame,
         test_wait_vbl_timeout_ends_stopped,
         test_pause_replies_once_stopped,
         test_config_set_machine_keys_on_a_running_machine,

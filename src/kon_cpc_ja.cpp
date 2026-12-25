@@ -55,6 +55,7 @@
 #include "emu_frame.h"
 #include "fifo_mutex.h"
 #include "host_clock.h"
+#include "host_present.h"
 #include "host_state.h"  // g_host_tape / g_host_status / frame metrics
 #include "host_surface.h"
 #include "hw_views.h"
@@ -4325,6 +4326,37 @@ void set_cursor_visibility(bool show) {
 #endif
 }
 
+void cpc_aim_light_gun(std::optional<float> x, std::optional<float> y,
+                       uint32_t window_id) {
+  // The video plugin is set up on this same thread, but an IPC command can
+  // come before that.
+  if (vid_plugin == nullptr) return;
+  HostPicture shown{static_cast<float>(vid_plugin->x_offset),
+                    static_cast<float>(vid_plugin->y_offset),
+                    static_cast<float>(vid_plugin->width),
+                    static_cast<float>(vid_plugin->height)};
+  // The surface the window shows, not back_surface: the Z80 thread swaps that.
+  const HostSurface* surface = nullptr;
+#ifdef KONCPC_SDL
+  if (mainSDLWindow != nullptr) {
+    shown.window_id = SDL_GetWindowID(mainSDLWindow);
+  }
+  surface = video_render_surface();
+#endif
+  if (surface == nullptr) surface = back_surface;  // no ring, nothing swaps it
+  if (CPC.workspace_layout == t_CPC::WorkspaceLayoutMode::Docked &&
+      imgui_state.docked_picture.width > 0) {
+    shown = imgui_state.docked_picture;
+  }
+  if (window_id != 0 && window_id != shown.window_id) return;
+  if (x) CPC.phazer_x = host_frame_x_at(*x, shown.left, shown.width);
+  if (y) {
+    CPC.phazer_y =
+        host_frame_y_at(*y, shown.top, shown.height,
+                        surface != nullptr ? surface->h : kHostFrameHeight);
+  }
+}
+
 namespace {
 bool userConfirmsQuitWithoutSaving() {
   std::string const text = koncpc_quit_unsaved_message(
@@ -5383,10 +5415,14 @@ void publish_frame_stats() {
   audio_push_interval_max = 0;
 }
 
+// Frame runner only: the last frame was not converted for the window.
+bool g_frame_unblitted = false;
+
 // Run one whole frame of the pin-level board and return its exit condition.
 // Keyboard comes from the published matrix (so autotype/IPC/session all work);
-// audio uses the existing SDL push path.
-dword run_machine_frame(bool limit_now) {
+// audio uses the existing SDL push path. `hand_over` (may be null) gets the
+// finished picture to whoever shows it.
+dword run_machine_frame(bool limit_now, void (*hand_over)()) {
   if (!subcycle_bridge_active()) {
     // The sub-cycle board is the only engine; without it there is no
     // frame to run (start failure is fatal at init).
@@ -5417,6 +5453,7 @@ dword run_machine_frame(bool limit_now) {
       !CPC.skip_rendering &&
       (limit_now || blit_now - s_last_blit >= host_perf_frequency() / 60);
   if (blit_due) s_last_blit = blit_now;
+  g_frame_unblitted = !blit_due;
   const std::vector<int16_t>& frame_audio =
       subcycle_bridge_frame(rows, blit_due ? back_surface : nullptr, limit_now);
   // The recorders take every frame's samples here, before any of the audio
@@ -5446,6 +5483,11 @@ dword run_machine_frame(bool limit_now) {
   // characters (`run"hello` arrived as `un3hello` in the e2e dsk test).
   g_engine1_scanned_rows = subcycle_bridge_scanned_key_rows();
   if (g_engine1_scanned_rows != 0) g_keyboard_scanned = true;
+  // Picture and sound have left; only now wait out the frame's real time. The
+  // stop handling below stays after the wait: a stop it announces must find
+  // this thread about to park.
+  if (hand_over != nullptr && subcycle_bridge_frame_whole()) hand_over();
+  subcycle_bridge_pace();
   // Wave-1 debug shim: mirror bench lists into the probe, publish the
   // machine's registers into the legacy view struct, and surface a
   // latched probe hit as the legacy breakpoint flow (pause, DevTools,
@@ -5665,7 +5707,7 @@ EmuFrameResult emu_handle_stop() {
   return EmuFrameResult::kBreakAbsorbed;
 }
 
-EmuFrameResult emu_run_frame() {
+EmuFrameResult emu_run_frame(void (*hand_over)()) {
   // Publish a consistent snapshot of the pending keyboard state for this
   // frame's firmware scan (see publish_keyboard_snapshot).
   publish_keyboard_snapshot();
@@ -5689,7 +5731,7 @@ EmuFrameResult emu_run_frame() {
   consecutive_skips = CPC.skip_rendering ? consecutive_skips + 1 : 0;
 
   uint64_t const z80Start = host_perf_counter();
-  dword const exit_condition = run_machine_frame(limit_now);
+  dword const exit_condition = run_machine_frame(limit_now, hand_over);
   // The pacer sleeps inside the machine frame; book it as sleep, not machine.
   uint64_t const slept = subcycle_bridge_take_sleep_ticks();
   sleepTimeAccum += slept;
@@ -5724,10 +5766,12 @@ void emu_note_stop_for_pacing() {
 }
 }  // namespace
 
-EmuFrameTurn::EmuFrameTurn(bool idle_after) : idle_after_(idle_after) {
+EmuFrameTurn::EmuFrameTurn(bool idle_after, void (*before_idle)())
+    : idle_after_(idle_after) {
   // seq_cst on both sides of the handshake: see emu_frame.h.
   g_z80_idle.store(false, std::memory_order_seq_cst);
   if (g_emu_paused.load(std::memory_order_seq_cst)) {
+    if (before_idle != nullptr) before_idle();
     g_z80_idle.store(true, std::memory_order_release);
     cpc_runner_parked();  // a stop asked for mid-frame has happened now
     emu_note_stop_for_pacing();
@@ -5772,15 +5816,63 @@ std::optional<EmuFrameResult> emu_headless_turn() {
 // to the render thread. Used only in non-headless (GUI) mode; headless calls
 // emu_run_frame() from the main loop.
 //
-// At EC_FRAME_COMPLETE (after emu_run_frame's epilogue):
+// For each whole frame (hand_frame_to_render, before the pacer's wait):
 //   1. Calls video_ring_publish() — publishes the frame + advances back_surface
 //   2. Calls g_frame_signal.signal_ready() — wakes the render thread (no wait)
-//   3. Immediately starts the next frame — the render thread reads the latest
-//   published buffer independently and never blocks the Z80.
+// The render thread reads the latest published buffer independently and never
+// blocks the Z80.
 namespace {
+// The finished frame to the render thread; emu_run_frame() calls it before it
+// waits for the frame's deadline.
+void hand_frame_to_render() {
+  // Drive LED state and FPS text — written before signal_ready() so the
+  // condvar's happens-before ensures render thread sees them after
+  // wait_ready() returns. The sub-cycle FDC Device is the only FDC.
+  subcycle_bridge_disk_leds(g_host_status.drive_a_led,
+                            g_host_status.drive_b_led);
+  if (CPC.scr_fps) {
+    char chStr[15];
+    snprintf(chStr, sizeof(chStr), "%3dFPS %3d%%", static_cast<int>(dwFPS),
+             static_cast<int>(dwFPS) * 100 /
+                 static_cast<int>(1000.0 / FRAME_PERIOD_MS));
+    g_host_status.fps_text = chStr;
+  } else {
+    g_host_status.fps_text.clear();
+  }
+
+  // Finalise the write buffer (ASIC sprites must be drawn before publish)
+  // then publish it to the ring and advance back_surface to a free buffer.
+  // The Z80 keeps writing the new buffer; the render thread reads the
+  // published one.  On a skipped frame nothing is published (the previous
+  // frame stays current) and the same write buffer is reused next frame.
+  if (!CPC.skip_rendering) {
+    back_surface = video_ring_publish();
+  }
+
+  // Wake the render thread (it reads the latest published buffer) WITHOUT
+  // blocking: the triple-buffer ring gives the Z80 a free buffer to write,
+  // so it never waits for render.  render-wait now measures ~0 (the
+  // coupling this refactor removes).  The render thread reads
+  // g_ring_published and drops intermediate frames if it falls behind.
+  uint64_t const render_wait_t0 = host_perf_counter();
+  g_frame_signal.signal_ready(CPC.skip_rendering);
+  g_render_wait_accum += host_perf_counter() - render_wait_t0;
+}
+
+// A paused window keeps showing the last frame published. If the machine
+// stopped on one that was not converted (unpaced, or frameskip), show it. Runs
+// before the runner reports itself idle: until then the frame is its own.
+void show_unblitted_frame() {
+  if (!g_frame_unblitted) return;
+  g_frame_unblitted = false;
+  subcycle_bridge_repaint(back_surface);
+  back_surface = video_ring_publish();
+}
+
 void z80_thread_main() {
   while (!g_z80_thread_quit.load(std::memory_order_relaxed)) {
     if (g_emu_paused.load(std::memory_order_relaxed)) {
+      show_unblitted_frame();
       // Mark idle so pause-lease holders know we are safe to
       // inspect.
       g_z80_idle.store(true, std::memory_order_release);
@@ -5789,10 +5881,12 @@ void z80_thread_main() {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
-    EmuFrameTurn const turn(/*idle_after=*/false);
+    EmuFrameTurn const turn(/*idle_after=*/false, show_unblitted_frame);
     if (!turn.entered()) continue;  // a pause landed; idle again
 
-    EmuFrameResult const result = emu_run_frame();
+    EmuFrameResult const result = emu_run_frame(hand_frame_to_render);
+    // Half a frame is not shown.
+    if (result != EmuFrameResult::kFrameComplete) g_frame_unblitted = false;
 
     if (result == EmuFrameResult::kStopped) {
       // Mid-frame stop: the render thread may be waiting in
@@ -5801,42 +5895,7 @@ void z80_thread_main() {
       // sees g_emu_paused=true and shows the paused overlay on its next
       // iteration.
       g_frame_signal.signal_ready(true);
-      continue;
     }
-    if (result != EmuFrameResult::kFrameComplete) continue;
-
-    // Drive LED state and FPS text — written before signal_ready() so the
-    // condvar's happens-before ensures render thread sees them after
-    // wait_ready() returns. The sub-cycle FDC Device is the only FDC.
-    subcycle_bridge_disk_leds(g_host_status.drive_a_led,
-                              g_host_status.drive_b_led);
-    if (CPC.scr_fps) {
-      char chStr[15];
-      snprintf(chStr, sizeof(chStr), "%3dFPS %3d%%", static_cast<int>(dwFPS),
-               static_cast<int>(dwFPS) * 100 /
-                   static_cast<int>(1000.0 / FRAME_PERIOD_MS));
-      g_host_status.fps_text = chStr;
-    } else {
-      g_host_status.fps_text.clear();
-    }
-
-    // Finalise the write buffer (ASIC sprites must be drawn before publish)
-    // then publish it to the ring and advance back_surface to a free buffer.
-    // The Z80 keeps writing the new buffer; the render thread reads the
-    // published one.  On a skipped frame nothing is published (the previous
-    // frame stays current) and the same write buffer is reused next frame.
-    if (!CPC.skip_rendering) {
-      back_surface = video_ring_publish();
-    }
-
-    // Wake the render thread (it reads the latest published buffer) WITHOUT
-    // blocking: the triple-buffer ring gives the Z80 a free buffer to write,
-    // so it never waits for render.  render-wait now measures ~0 (the
-    // coupling this refactor removes).  The render thread reads
-    // g_ring_published and drops intermediate frames if it falls behind.
-    uint64_t const render_wait_t0 = host_perf_counter();
-    g_frame_signal.signal_ready(CPC.skip_rendering);
-    g_render_wait_accum += host_perf_counter() - render_wait_t0;
   }
 }
 }  // namespace
@@ -5849,11 +5908,47 @@ void z80_thread_main() {
 // rest of its loop iteration (the quit path, which must not run the deferred
 // video-reinit check).
 namespace {
+// The window is redrawn at most this often: faster than a 60 Hz display takes
+// frames, so a paced session drops nothing.
+constexpr uint64_t kMaxPresentsPerSecond = 70;
+
+// When the window was last redrawn, running or paused (0: never).
+uint64_t g_last_present = 0;
+
+bool present_due(uint64_t now) {
+  return g_last_present == 0 ||
+         now - g_last_present >= host_perf_frequency() / kMaxPresentsPerSecond;
+}
+
+void present_frame_with_osd() {
+  // Copy the latest published frame into the surface the flip reads.
+  video_ring_present();
+  // OSD text, copied under its lock: any thread may set it. Write onto the
+  // presented frame (video_render_surface()), not the Z80's live write
+  // buffer.
+  std::string osd_text;
+  {
+    std::scoped_lock const lock(osd_mutex);
+    if (host_ticks_ms() < osd_timing) osd_text = osd_message;
+  }
+  if (!osd_text.empty()) {
+    print(
+        static_cast<byte*>(video_render_surface()->pixels) + CPC.scr_line_offs,
+        osd_text.c_str(), true);
+  }
+}
+
 bool render_one_frame() {
   if (g_emu_paused.load(std::memory_order_relaxed)) {
-    // Paused overlay: render ImGui without waiting for a frame signal
-    video_display();
-    video_display_b();
+    // Paused: ImGui over the last frame the machine finished. Nothing else
+    // limits this loop when the display does not wait for vsync.
+    uint64_t const now = host_perf_counter();
+    if (present_due(now)) {
+      g_last_present = now;
+      present_frame_with_osd();
+      video_display();
+      video_display_b();
+    }
     video_take_pending_window_screenshot();
     if (g_m4_http.is_running()) g_m4_http.drain_pending();
     ipc_drain_input();
@@ -5892,12 +5987,8 @@ bool render_one_frame() {
   // ring already keeps only the newest frame; presenting it at ≤70 Hz shows
   // everything a real display could. A blocking-vsync present self-paces
   // below the threshold (60 Hz ≈ 16.7 ms > 1/70 s) and is unaffected.
-  static uint64_t s_last_present = 0;
   const uint64_t present_now = host_perf_counter();
-  if (!skip && s_last_present != 0 &&
-      present_now - s_last_present < host_perf_frequency() / 70) {
-    skip = true;
-  }
+  if (!present_due(present_now)) skip = true;
   if (skip) {
     // Skipped frame: nothing to present this time; just service pending
     // screenshot requests.  (No handshake to release — the ring decoupled
@@ -5909,22 +6000,8 @@ bool render_one_frame() {
     }
     return false;
   }
-  s_last_present = present_now;
-  // Copy the latest published frame into the surface the flip reads.
-  video_ring_present();
-  // OSD text, copied under its lock: any thread may set it. Write onto the
-  // presented frame (video_render_surface()), not the Z80's live write
-  // buffer.
-  std::string osd_text;
-  {
-    std::scoped_lock const lock(osd_mutex);
-    if (host_ticks_ms() < osd_timing) osd_text = osd_message;
-  }
-  if (!osd_text.empty()) {
-    print(
-        static_cast<byte*>(video_render_surface()->pixels) + CPC.scr_line_offs,
-        osd_text.c_str(), true);
-  }
+  g_last_present = present_now;
+  present_frame_with_osd();
   uint64_t const displayStart = host_perf_counter();
   video_display();  // Phase A: texture upload + ImGui render (~3ms)
   // NOTE: the old "partial audio push before the Phase B stall" lived here. It
@@ -6836,9 +6913,22 @@ int koncpc_main(int argc, char** argv) {
         bool const ui_wants_kbd =
             ui.any_keyboard_ui_active() || ui.debugger_takes_key(event);
 
+        // The docked picture is a UI window, but the gun shoots at it. A
+        // trigger that is down comes up wherever the button does.
+        if (event.type == SDL_EVENT_MOUSE_MOTION) {
+          cpc_aim_light_gun(event.motion.x, event.motion.y,
+                            event.motion.windowID);
+        }
+        bool const is_gun_shot =
+            CPC.phazer_emulation &&
+            ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+              imgui_state.docked_picture_hovered) ||
+             (event.type == SDL_EVENT_MOUSE_BUTTON_UP && CPC.phazer_pressed));
+
         if (((is_key_event && !is_virtual_key) && ui_wants_kbd) ||
             (is_text_event && ui_wants_kbd) ||
-            (is_mouse_event_imgui && ui.wants_capture_mouse())) {
+            (is_mouse_event_imgui && !is_gun_shot &&
+             ui.wants_capture_mouse())) {
           continue;
         }
       }
@@ -6910,10 +7000,6 @@ int koncpc_main(int argc, char** argv) {
               topbar_cursor_visible = false;
             }
           }
-          CPC.phazer_x =
-              (event.motion.x - vid_plugin->x_offset) * vid_plugin->x_scale;
-          CPC.phazer_y =
-              (event.motion.y - vid_plugin->y_offset) * vid_plugin->y_scale;
           feed_mouse_devices(event.motion.xrel, event.motion.yrel,
                              SDL_GetMouseState(nullptr, nullptr));
           if (CPC.joystick_emulation == JoystickEmulation::Mouse) {

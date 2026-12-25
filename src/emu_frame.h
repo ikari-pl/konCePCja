@@ -21,7 +21,11 @@ enum class EmuFrameResult : std::uint8_t {
 // With speed limited (or autotype active) the board's own 50 Hz deadline
 // paces the frame, in both loops: -H runs at real time like the GUI, and
 // limit_speed=0 runs either one unpaced (beads-gnx3).
-EmuFrameResult emu_run_frame();
+//
+// `hand_over` is called once the machine has run a whole frame, before the wait
+// for that deadline, so the picture is not shown up to 20 ms late. A frame a
+// breakpoint cut short is not handed over.
+EmuFrameResult emu_run_frame(void (*hand_over)() = nullptr);
 
 // One frame turn of the frame runner (the GUI's Z80 thread, or the -H main
 // thread), and its half of the handshake with CpcPauseLease (beads-b0bj). A
@@ -41,9 +45,12 @@ EmuFrameResult emu_run_frame();
 // does other work between frames and may take a lease itself (an M4 HTTP
 // reset). The GUI's Z80 thread stays busy until it next sees the pause, so a
 // lease also excludes the video-ring publish that follows its frame.
+//
+// before_idle: called when the pause is found, before the runner reports itself
+// idle, for work on the last frame that must not run beside a lease holder.
 class EmuFrameTurn {
  public:
-  explicit EmuFrameTurn(bool idle_after);
+  explicit EmuFrameTurn(bool idle_after, void (*before_idle)() = nullptr);
   ~EmuFrameTurn();
   EmuFrameTurn(const EmuFrameTurn&) = delete;
   EmuFrameTurn& operator=(const EmuFrameTurn&) = delete;

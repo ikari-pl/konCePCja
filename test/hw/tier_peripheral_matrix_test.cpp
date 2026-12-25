@@ -1,5 +1,6 @@
-/* tier_peripheral_matrix_test.cpp — plugged expansions without wake contracts
- * must degrade Fast/Wake requests to Faithful while keeping the machine stable.
+/* tier_peripheral_matrix_test.cpp — which tier a machine runs on with each
+ * expansion plugged. Only the M4, which has no wake contract, must take a
+ * Fast/Wake request to Faithful.
  */
 
 #include <gtest/gtest.h>
@@ -51,24 +52,33 @@ TEST(TierPeripheralMatrix, LightGunKeepsFastTier) {
   EXPECT_EQ(m.effective_run_tier(), subcycle::Machine::RunTier::Fast);
 }
 
-TEST(TierPeripheralMatrix, SymbifaceDegradesFastToFaithful) {
+TEST(TierPeripheralMatrix, SimpleExpansionsKeepFastTier) {
   const std::vector<uint8_t> rom = read_rom();
   if (rom.size() < 0x8000) GTEST_SKIP() << "rom/cpc6128.rom not found";
 
-  subcycle::Machine m;
-  boot_fast(m, rom);
-  m.set_symbiface(true);
-  m.run_frame();
-  EXPECT_EQ(m.effective_run_tier(), subcycle::Machine::RunTier::Faithful);
+  using Plug = void (subcycle::Machine::*)(bool);
+  for (Plug plug :
+       {&subcycle::Machine::set_amdrum, &subcycle::Machine::set_mf2,
+        &subcycle::Machine::set_amx_mouse, &subcycle::Machine::set_smartwatch,
+        &subcycle::Machine::set_symbiface}) {
+    subcycle::Machine m;
+    boot_fast(m, rom);
+    (m.*plug)(true);
+    m.run_frame();
+    EXPECT_EQ(m.effective_run_tier(), subcycle::Machine::RunTier::Fast);
+    const auto before = m.fast_frames_run();
+    for (int i = 0; i < 5; ++i) m.run_frame();
+    EXPECT_GT(m.fast_frames_run(), before);
+  }
 }
 
-TEST(TierPeripheralMatrix, Mf2DegradesFastToFaithful) {
+TEST(TierPeripheralMatrix, M4DegradesFastToFaithful) {
   const std::vector<uint8_t> rom = read_rom();
   if (rom.size() < 0x8000) GTEST_SKIP() << "rom/cpc6128.rom not found";
 
   subcycle::Machine m;
   boot_fast(m, rom);
-  m.set_mf2(true);
+  m.set_m4(true);
   m.run_frame();
   EXPECT_EQ(m.effective_run_tier(), subcycle::Machine::RunTier::Faithful);
 }

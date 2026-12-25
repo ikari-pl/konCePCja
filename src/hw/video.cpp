@@ -882,6 +882,29 @@ void video_peek(const Device* vid, VideoRegs* out) {
   out->sprite_candidates = v->lc_n;
 }
 
+// Beam movement for one batched char — video_tick's edge rules verbatim
+// (VSYNC wins).
+void batch_cell_edges(video_state* v, const CrtcCharView& view) {
+  if (view.edges & (1u << CRTC_EDGE_VSYNC_RISE)) {
+    v->frames++;
+    v->beam_row = -kVBackPorch;
+    v->first_active_row = kNoActiveRow;
+  } else if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
+    v->beam_row++;
+  }
+  if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) v->beam_col = kHsyncCol;
+  if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) {
+    v->beam_col = col_after_hsync(v->beam_col);
+    v->disp_char = 0;  // active-char index restarts each line
+    for (unsigned char& k : v->prev_pen) k = 0;  // hscroll carry reset
+    plus_refresh_line(v);  // latch this line's sprites + palette + hscroll
+                           // — catch-up-then-apply keeps this snapshot
+                           // exactly as per-cycle: a write forces the
+                           // pending cells (this hs_fall among them)
+                           // rendered first
+  }
+}
+
 void video_batch_cells(const Device* vid, const uint8_t* ram,
                        const CrtcCharView* views, int count) {
   video_state* v = vself(vid->self);
@@ -911,27 +934,7 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
   }
   for (int i = 0; i < count; ++i) {
     const CrtcCharView& view = views[i];
-    if (view.edges) {  // rare (≤3 chars per scanline carry an edge)
-      // Beam movement — video_tick's edge rules verbatim (VSYNC wins).
-      if (view.edges & (1u << CRTC_EDGE_VSYNC_RISE)) {
-        v->frames++;
-        v->beam_row = -kVBackPorch;
-        v->first_active_row = kNoActiveRow;
-      } else if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
-        v->beam_row++;
-      }
-      if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) v->beam_col = kHsyncCol;
-      if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) {
-        v->beam_col = col_after_hsync(v->beam_col);
-        v->disp_char = 0;  // active-char index restarts each line
-        for (unsigned char& k : v->prev_pen) k = 0;  // hscroll carry reset
-        plus_refresh_line(v);  // latch this line's sprites + palette + hscroll
-                               // — catch-up-then-apply keeps this snapshot
-                               // exactly as per-cycle: a write forces the
-                               // pending cells (this hs_fall among them)
-                               // rendered first
-      }
-    }
+    if (view.edges) batch_cell_edges(v, view);  // rare (≤3 chars a line)
 
     if (v->plus_active) {
       if (view.levels & CRTC_LVL_DISPEN) {
@@ -998,6 +1001,13 @@ void video_batch_set_sync(const Device* vid, int hsync, int vsync) {
   video_state* v = vself(vid->self);
   v->hsync_prev = hsync != 0;
   v->vsync_prev = vsync != 0;
+}
+
+void video_batch_take_edges(const Device* vid, CrtcCharView* view) {
+  video_state* v = vself(vid->self);
+  if (!v->gate_array || !v->fb || !view->edges) return;
+  batch_cell_edges(v, *view);
+  view->edges = 0;
 }
 
 }  // extern "C"

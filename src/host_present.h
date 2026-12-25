@@ -35,9 +35,9 @@ struct PresentParams {
 };
 
 // What a presenter keeps between frames: staging surfaces in the destination's
-// format, made on the first call and reused. The format of the first
-// destination is the one they keep. reset() frees them (the next call makes
-// them again); the destructor does the same.
+// format, made on the first call, reused, and made again when a destination
+// of another format comes. reset() frees them (the next call makes them
+// again); the destructor does the same.
 class HostPresenter {
  public:
   HostPresenter() = default;
@@ -66,6 +66,26 @@ class HostPresenter {
 // reused, or reset() it) onto `dst`. A null `dst` or `rgb24` does nothing.
 void host_present_frame(HostPresenter& presenter, const uint8_t* rgb24,
                         HostSurface* dst, const PresentParams& params);
+
+// The canonical frame's pixel under a window point, for the light gun. The
+// window shows a `surface_h` rows high surface filled by host_present_frame(),
+// stretched over `drawn_w` x `drawn_h` points from (`drawn_left`,
+// `drawn_top`): whatever size the surface has, the whole width of the frame and
+// its cropped height are what is seen. A point left of or above the picture
+// gives 0, one past its far edges a pixel outside the frame.
+unsigned int host_frame_x_at(float window_x, float drawn_left, float drawn_w);
+unsigned int host_frame_y_at(float window_y, float drawn_top, float drawn_h,
+                             int surface_h);
+
+// Where a window shows the picture, in that window's own points, the ones its
+// mouse events carry.
+struct HostPicture {
+  float left = 0;
+  float top = 0;
+  float width = 0;  // 0: not drawn
+  float height = 0;
+  uint32_t window_id = 0;  // SDL_WindowID
+};
 
 // True when `dst_row` (0-based, in [0, dst_h)) is the trailing row of a
 // >1-row span that nearest-neighbour upscaling maps back to the same source
