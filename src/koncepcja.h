@@ -52,10 +52,6 @@ inline constexpr double FRAME_PERIOD_MS = 20.0;
 inline constexpr int CYCLE_COUNT_INIT =
     static_cast<int>(CPC_BASE_FREQUENCY_MHZ * FRAME_PERIOD_MS * 1000);
 
-inline constexpr int CPC_SCR_WIDTH = 1024;  // max width
-inline constexpr int CPC_SCR_HEIGHT = 312;  // max height
-// display width for window sizing: (4+40+4) * 8
-inline constexpr int CPC_VISIBLE_SCR_WIDTH = 384;
 // native render width: (4+40+4) * 16 (Mode 2 pixel-accurate)
 inline constexpr int CPC_RENDER_WIDTH = 768;
 inline constexpr int CPC_VISIBLE_SCR_HEIGHT = 270;
@@ -65,16 +61,8 @@ inline constexpr int MIN_SPEED_SETTING = 1;
 inline constexpr int MAX_SPEED_SETTING = 32;
 inline constexpr int DEF_SPEED_SETTING = 4;
 
-inline constexpr int ICN_DISK_WIDTH = 14;
-inline constexpr int ICN_DISK_HEIGHT = 16;
-inline constexpr int ICN_TAPE_WIDTH = 18;
-inline constexpr int ICN_TAPE_HEIGHT = 13;
-
-inline constexpr int VOC_THRESHOLD = 128;
-
 // Multiface 2 flags
 inline constexpr int MF2_ACTIVE = 1;
-inline constexpr int MF2_RUNNING = 2;
 inline constexpr int MF2_INVISIBLE = 4;
 
 // TODO: Tune threshold based on different joysticks or make it configurable ?
@@ -328,7 +316,6 @@ class t_CPC {
                                // (2*scr_bps if doubling Y)
   unsigned int scr_green_mode;
   unsigned int scr_green_blue_percent;
-  bool scr_is_ogl;
 
   int devtools_scale;
   unsigned int devtools_max_stack_size;
@@ -423,63 +410,24 @@ inline void cpc_force_board_audio_format(t_CPC& cpc) {
 }
 
 struct t_CRTC {
-  unsigned int requested_addr;
-  unsigned int next_addr;
   unsigned int addr;
-  unsigned int next_address;
-  unsigned int scr_base;
   unsigned int char_count;
   unsigned int line_count;
   unsigned int raster_count;
-  unsigned int hsw;
   unsigned int hsw_count;
-  unsigned int vsw;
   unsigned int vsw_count;
-  unsigned int flag_hadhsync;
-  unsigned int flag_inmonhsync;
-  unsigned int flag_invsync;
-  unsigned int flag_invta;
-  unsigned int flag_newscan;
-  unsigned int flag_reschar;
-  unsigned int flag_resframe;
-  unsigned int flag_resnext;
-  unsigned int flag_resscan;
-  unsigned int flag_resvsync;
-  unsigned int flag_startvta;
-  unsigned int last_hend;
   unsigned int reg5;
-  unsigned int r7match;
-  unsigned int r9match;
-  unsigned int hstart;
-  unsigned int hend;
-  void (*CharInstMR)();
-  void (*CharInstSL)();
   unsigned char reg_select;
   unsigned char registers[18];
   unsigned char crtc_type;  // 0=HD6845S, 1=UM6845R, 2=MC6845, 3=AMS40489
-  // 6128+ split screen support
-  unsigned int split_addr;
-  unsigned char split_sl;
   unsigned int sl_count;
   unsigned char interrupt_sl;
 };
 
 struct t_FDC {
-  int timeout;
   int motor;
-  int led;
   int flags;
   int phase;
-  int byte_count;
-  int buffer_count;
-  int cmd_length;
-  int res_length;
-  int cmd_direction;
-  void (*cmd_handler)();
-  unsigned char* buffer_ptr;
-  unsigned char* buffer_endptr;
-  unsigned char command[12];
-  unsigned char result[8];
 };
 
 struct t_GateArray {
@@ -495,10 +443,7 @@ struct t_GateArray {
   unsigned int scr_mode;
   unsigned char pen;
   unsigned char ink_values[17];
-  unsigned int palette[34];
-  unsigned int dark_palette[34];
   unsigned char sl_count;
-  unsigned char int_delay;
 };
 
 struct t_PPI {
@@ -509,14 +454,6 @@ struct t_PPI {
 };
 
 struct t_PSG {
-  union {
-    struct {
-      unsigned int low;
-      unsigned int high;
-    };
-    int64_t both;
-  } cycle_count;
-  unsigned int buffer_full;
   unsigned char control;
   unsigned char reg_select;
   union {
@@ -542,9 +479,6 @@ struct t_PSG {
       unsigned char _envtype, _porta, portb;
     } ATTR_PACKED PACK_END;
   } RegisterAY;
-  int AmplitudeEnv;
-  bool FirstPeriod;
-  void (*Synthesizer)();
 };
 
 // Audio oscilloscope capture — per-channel levels sampled by the PSG mixer
@@ -564,12 +498,6 @@ struct PsgScopeCapture {
   }
 };
 extern PsgScopeCapture g_psg_scope;
-
-struct t_VDU {
-  int scanline;
-  unsigned int flag_drawing;
-  unsigned int frame_completed;
-};
 
 using t_MemBankConfig = std::array<std::array<byte*, 4>, 8>;
 
@@ -1128,7 +1056,6 @@ int video_set_palette();
 // intensity, as the settings say.
 struct PresentParams;
 PresentParams koncpc_present_params();
-void video_update_palette_entry(int index, uint8_t r, uint8_t g, uint8_t b);
 void init_joystick_emulation();
 // Re-read CPC.kbd_layout into the live host→CPC key map (Settings ▸ Input).
 void koncpc_reload_host_keymap();

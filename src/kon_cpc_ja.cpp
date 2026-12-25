@@ -657,9 +657,6 @@ t_PPI PPI;
 }  // namespace
 extern t_PSG PSG;
 t_PSG PSG;
-namespace {
-t_VDU VDU;
-}  // namespace
 
 extern t_drive driveA;
 t_drive driveA;
@@ -669,7 +666,7 @@ t_drive driveB;
 // Phase 1: non-owning aggregate of core globals. Behavior is unchanged;
 // this simply provides a structured view for future refactors.
 CpcMachine g_machine{
-    &CPC, &CRTC, &GateArray, &FDC, &PPI, &PSG, &VDU, &driveA, &driveB, &z80,
+    &CPC, &CRTC, &GateArray, &FDC, &PPI, &PSG, &driveA, &driveB, &z80,
 };
 
 // Phase 2: non-owning bus views over existing banking / IO dispatch.
@@ -1003,9 +1000,6 @@ void emulator_reset(const CpcRunCause& cause) {
 
   // Chip views: value-reset to power-on state (the Devices themselves reset
   // with the machine; these are the host-side mirrors the tools read).
-  VDU = {};
-  VDU.flag_drawing = 1;
-
   CRTC.crtc_type = crtc_type_to_fit(CPC.crtc_type, CPC.model);
 
   GateArray = {};
@@ -2897,18 +2891,6 @@ bool cpc_commit_breakpoint_stop(uint64_t hit_epoch, uint64_t arming_generation,
   return true;
 }
 
-void video_update_palette_entry(int index, uint8_t r, uint8_t g, uint8_t b) {
-  if (index < 0 || index >= 34) return;
-  if (!back_surface) return;
-  GateArray.palette[index] = host_surface_map_rgb(back_surface, r, g, b);
-
-  unsigned int const clamped = std::clamp(CPC.scr_oglscanlines, 0u, 100u);
-  float const factor = (100 - clamped) / 100.0f;
-  GateArray.dark_palette[index] = host_surface_map_rgb(
-      back_surface, static_cast<uint8_t>(r * factor),
-      static_cast<uint8_t>(g * factor), static_cast<uint8_t>(b * factor));
-}
-
 PresentParams koncpc_present_params() {
   PresentParams p;
   p.scanlines = CPC.scr_scanlines != 0;
@@ -2961,11 +2943,6 @@ int video_set_palette() {
   }
 
   vid_plugin->set_palette(colours);
-
-  for (int n = 0; n < 17; n++) {  // loop for all colours + border
-    int const i = GateArray.ink_values[n];
-    video_update_palette_entry(n, colours[i].r, colours[i].g, colours[i].b);
-  }
 
   return 0;
 }
@@ -5981,7 +5958,7 @@ std::optional<EmuFrameResult> emu_headless_turn() {
   if (result == EmuFrameResult::kFrameComplete) {
 #if defined(__APPLE__) && defined(KONCPC_SDL)
     // Update Dock icon with CPC screen preview (~1fps at 50fps emulation)
-    // back_surface is already sized to CPC_VISIBLE_SCR_WIDTH/HEIGHT * scale
+    // back_surface is already sized to CPC_RENDER_WIDTH x CPC_VISIBLE_SCR_HEIGHT * scale
     if (back_surface && (dwFrameCountOverall % 50) == 0) {
       koncpc_update_dock_icon_preview(back_surface->pixels, back_surface->w,
                                       back_surface->h, back_surface->pitch, 0,

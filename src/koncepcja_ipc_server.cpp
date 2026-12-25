@@ -2998,8 +2998,7 @@ std::string handle_command(const std::string& line) {
         resp << buf;
       }
       // INT_DELAY is the Gate Array's hs_count, the HSYNC countdown after a
-      // VSYNC. It used to print GateArray.int_delay, a field nothing has
-      // written since the Devices took over: always 00.
+      // VSYNC.
       snprintf(buf, sizeof(buf),
                " ROM_CFG=%02X RAM_CFG=%02X SL=%02X INT_DELAY=%02X",
                view.ga.ROM_config, view.ga.RAM_config, view.ga.sl_count,

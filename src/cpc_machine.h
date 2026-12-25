@@ -17,7 +17,6 @@ struct CpcMachine {
   t_FDC* fdc = nullptr;
   t_PPI* ppi = nullptr;
   t_PSG* psg = nullptr;
-  t_VDU* vdu = nullptr;
   t_drive* driveA = nullptr;
   t_drive* driveB = nullptr;
   t_z80regs* z80 = nullptr;
