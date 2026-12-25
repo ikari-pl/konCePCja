@@ -698,11 +698,9 @@ FILE* portable_tmpfile() {
   char tmpname[MAX_PATH];
   if (GetTempPathA(MAX_PATH, tmppath) == 0) return nullptr;
   if (GetTempFileNameA(tmppath, "m4b", 0, tmpname) == 0) return nullptr;
-  // GetTempFileNameA creates the file; reopen in w+b mode.
-  // FILE_FLAG_DELETE_ON_CLOSE would be ideal but fopen doesn't support it
-  // on all CRTs. We accept the leak of tiny temp files — they're in %TEMP%
-  // which the OS cleans periodically.
-  return fopen(tmpname, "w+b");
+  // GetTempFileNameA created the file. T: keep it in memory if possible.
+  // D: delete it when it is closed, as tmpfile() does.
+  return fopen(tmpname, "w+bTD");
 #else
   return tmpfile();
 #endif
@@ -2275,9 +2273,16 @@ void cmd_netbind() {
   // If no mapping exists, try the CPC port directly; if occupied, scan upward.
   uint16_t const host_port = g_m4_http.resolve_host_port(cpc_port);
 
-  int opt = 1;
-  setsockopt(g_m4board.sockets[slot], SOL_SOCKET, SO_REUSEADDR,
-             reinterpret_cast<const char*>(&opt), sizeof(opt));
+#ifdef _WIN32
+  // SO_REUSEADDR on Windows would let this bind a port another program is
+  // listening on, and the scan below would never move on.
+  int const option = SO_EXCLUSIVEADDRUSE;
+#else
+  int const option = SO_REUSEADDR;
+#endif
+  int const on = 1;
+  setsockopt(g_m4board.sockets[slot], SOL_SOCKET, option,
+             reinterpret_cast<const char*>(&on), sizeof(on));
 
   struct sockaddr_in addr = {};
   addr.sin_family = AF_INET;
