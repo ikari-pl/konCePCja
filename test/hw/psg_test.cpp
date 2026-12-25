@@ -275,6 +275,27 @@ std::vector<uint8_t> psg_blob(const Device* dev) {
 // where stepping one clock at a time leaves it, with the output levels
 // unchanged across every skipped stretch. Envelope-heavy programs: every
 // channel follows the envelope, over several shapes and periods.
+// Writing R13 restarts the period too: wherever in a period the retrigger
+// lands, the first step lasts the full 8 x EP us.
+TEST(Psg, EnvelopeRetriggerStartsAFullPeriod) {
+  for (const int before : {10, 300, 700, 790, 803}) {
+    PsgRig rig;
+    make_psg(rig);
+    ay_write(rig, 11, 100);
+    ay_write(rig, 12, 0);
+    ay_write(rig, 13, 0x0D);
+    psg_clocks(rig, before);
+    ay_write(rig, 13, 0x0D);
+    PsgRegs r{};
+    psg_clocks(rig, 799);
+    psg_peek(&rig.dev, &r);
+    EXPECT_EQ(r.env_level, 0) << "after " << before;
+    psg_clocks(rig, 1);
+    psg_peek(&rig.dev, &r);
+    EXPECT_EQ(r.env_level, 1) << "after " << before;
+  }
+}
+
 TEST(Psg, BulkSkipMatchesSingleStepsWithEnvelope) {
   struct Program {
     uint8_t shape;
