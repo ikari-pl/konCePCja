@@ -11,20 +11,56 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "types.h"
 
 struct t_drive;
 
+// A string the machine, the UI and the IPC and HTTP threads share. Readers get
+// a copy, so none of them holds a reference into a value another one replaces.
+class SharedString {
+ public:
+  SharedString() = default;
+  explicit SharedString(std::string value) : value_(std::move(value)) {}
+  SharedString(const SharedString&) = delete;
+  SharedString& operator=(const SharedString&) = delete;
+  SharedString& operator=(std::string value) {
+    std::scoped_lock const lock(mutex_);
+    value_.swap(value);
+    return *this;
+  }
+  std::string get() const {
+    std::scoped_lock const lock(mutex_);
+    return value_;
+  }
+  // NOLINTNEXTLINE(google-explicit-constructor): it stands in for a string
+  operator std::string() const { return get(); }
+  bool empty() const {
+    std::scoped_lock const lock(mutex_);
+    return value_.empty();
+  }
+  void clear() { *this = std::string(); }
+
+ private:
+  mutable std::mutex mutex_;
+  std::string value_;
+};
+
 struct M4Board {
-  bool enabled = false;
-  bool network_enabled = true;  // |WIFI,0 / |WIFI,1 toggle
-  std::string sd_root_path;     // host directory = virtual SD
-  std::string current_dir = "/";
+  bool enabled = false;  // the I/O dispatcher reads it through a pointer
+  std::atomic<bool> network_enabled{true};  // |WIFI,0 / |WIFI,1 toggle
+  SharedString sd_root_path;                // host directory = virtual SD
+  // Always starts and ends with '/'.
+  SharedString current_dir{"/"};
 
   // Command state machine
   std::vector<uint8_t> cmd_buf;  // accumulates OUT bytes
@@ -38,7 +74,7 @@ struct M4Board {
   int response_len = 0;
 
   // File handles (up to 4 concurrent)
-  FILE* open_files[4] = {};
+  std::atomic<FILE*> open_files[4] = {};
 
   // ROM slot and auto-load tracking
   int rom_slot = 6;
@@ -92,11 +128,45 @@ struct M4Board {
     DIR,
     CMD
   } last_op = LastOp::NONE;
-  std::string last_filename;  // last opened file (for display)
-  int cmd_count = 0;          // total commands processed
+  std::string last_filename;      // last opened file (for display)
+  std::atomic<int> cmd_count{0};  // total commands processed
 };
 
 extern M4Board g_m4board;
+
+// A place on the virtual SD card.
+struct M4SdPath {
+  std::filesystem::path host;  // canonical host path
+  std::string sd;              // from the card's root: "/" or "/games/demo.bin"
+  std::string sd_dir() const { return sd == "/" ? sd : sd + "/"; }
+};
+
+// The check that keeps the CPC, the web server and the IPC inside the SD
+// folder: every path one of them is given goes through here. `path` counts
+// from the card's root when it starts with '/', from `dir` otherwise. Nothing
+// when there is no SD folder, or when the path leaves it: through "..", a
+// symbolic link, or a drive or network share of its own. The last two are
+// refused before the host file system is asked about them. Throws
+// std::system_error where the file system does (a name that is not UTF-8 on
+// Windows, too many links).
+std::optional<M4SdPath> m4_sd_resolve(const std::string& path,
+                                      const std::string& dir = "/");
+
+enum class M4CdResult : std::uint8_t {
+  Ok,
+  NoSdPath,
+  Outside,        // the path leaves the SD folder
+  NotADirectory,  // neither a directory nor, if allowed, a disc image
+  BadImage,       // a disc image that does not load
+  InImage,        // inside a disc image only "/" and ".." lead anywhere
+  HostError,      // the host file system failed; `error` says how
+};
+
+// Changes the board's directory, as |CD does. `enter_images`: a .dsk counts as
+// a directory. Call it from the frame runner, or with the machine held still
+// (cpc_with_machine_held()): the board's commands use the same state.
+M4CdResult m4board_change_dir(const std::string& path, bool enter_images,
+                              std::string& error);
 
 void m4board_reset();
 void m4board_cleanup();

@@ -788,10 +788,9 @@ IpcConfigMachine ipc_config_machine() {
   m.silicon_disc = g_silicon_disc.enabled;
   m.m4board = g_m4board.enabled;
   m.m4_rom_slot = g_m4board.rom_slot;
-  m.m4_sd_path_len =
-      std::min(g_m4board.sd_root_path.size(), m.m4_sd_path.size());
-  std::memcpy(m.m4_sd_path.data(), g_m4board.sd_root_path.data(),
-              m.m4_sd_path_len);
+  std::string const sd_path = g_m4board.sd_root_path;
+  m.m4_sd_path_len = std::min(sd_path.size(), m.m4_sd_path.size());
+  std::memcpy(m.m4_sd_path.data(), sd_path.data(), m.m4_sd_path_len);
   return m;
 }
 
@@ -6958,11 +6957,11 @@ std::string handle_command(const std::string& line) {
         for (auto& open_file : g_m4board.open_files) {
           if (open_file) open_files++;
         }
+        std::string const sd_path = g_m4board.sd_root_path;
         std::ostringstream oss;
-        oss << "OK enabled=" << (g_m4board.enabled ? 1 : 0) << " sd_path="
-            << (g_m4board.sd_root_path.empty() ? "(none)"
-                                               : g_m4board.sd_root_path)
-            << " dir=" << g_m4board.current_dir << " files=" << open_files
+        oss << "OK enabled=" << (g_m4board.enabled ? 1 : 0)
+            << " sd_path=" << (sd_path.empty() ? "(none)" : sd_path)
+            << " dir=" << g_m4board.current_dir.get() << " files=" << open_files
             << "/4"
             << " cmds=" << g_m4board.cmd_count << "\n";
         return oss.str();
@@ -6976,24 +6975,24 @@ std::string handle_command(const std::string& line) {
           // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
           // mutated (out-param/compound-assign/loop/reference)
           std::string err;
-          auto files = disk_list_files(g_m4board.container_drive, err);
+          std::vector<DiskFileEntry> files;
+          if (cpc_with_machine_held([&] {
+                if (g_m4board.container_drive)
+                  files = disk_list_files(g_m4board.container_drive, err);
+                return 0;
+              }) != 0)
+            return "ERR 409 z80-not-idle\n";
           if (!err.empty()) return "ERR 500 " + err + "\n";
           std::string resp = "OK\n";
           for (const auto& f : files) resp += f.display_name + "\n";
           return resp;
         }
         try {
-          auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-          std::filesystem::path const dir_path =
-              root / g_m4board.current_dir.substr(1);
-          auto dir = std::filesystem::weakly_canonical(dir_path);
-          // Verify dir is inside root (component-wise, not string prefix)
-          auto rel = dir.lexically_normal().lexically_relative(
-              root.lexically_normal());
-          if (rel.empty() || (!rel.empty() && *rel.begin() == ".."))
-            return "ERR 403 path-traversal\n";
+          auto const dir = m4_sd_resolve(g_m4board.current_dir);
+          if (!dir) return "ERR 403 path-traversal\n";
           std::string resp = "OK\n";
-          for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+          for (const auto& entry :
+               std::filesystem::directory_iterator(dir->host)) {
             std::string name = entry.path().filename().string();
             if (name.empty() || name[0] == '.') continue;
             if (entry.is_directory())
@@ -7007,71 +7006,32 @@ std::string handle_command(const std::string& line) {
         }
       }
       if (parts[1] == "cd" && parts.size() >= 3) {
-        const std::string& path = parts[2];
-        if (path == "/") {
-          // Exit container if inside one, then go to root
-          if (g_m4board.container_type != M4Board::ContainerType::NONE) {
-            // container_exit is static in m4board.cpp; replicate its effect
-            if (g_m4board.container_drive) {
-              dsk_eject(g_m4board.container_drive);
-              delete g_m4board.container_drive;
-              g_m4board.container_drive = nullptr;
-            }
-            g_m4board.container_parent_dir.clear();
-            g_m4board.container_host_path.clear();
-            g_m4board.container_type = M4Board::ContainerType::NONE;
-          }
-          g_m4board.current_dir = "/";
-          return "OK /\n";
-        }
-        // "cd .." from inside a container exits the container
-        if ((path == ".." || path == "../") &&
-            g_m4board.container_type != M4Board::ContainerType::NONE) {
-          std::string const parent = g_m4board.container_parent_dir;
-          if (g_m4board.container_drive) {
-            dsk_eject(g_m4board.container_drive);
-            delete g_m4board.container_drive;
-            g_m4board.container_drive = nullptr;
-          }
-          g_m4board.container_parent_dir.clear();
-          g_m4board.container_host_path.clear();
-          g_m4board.container_type = M4Board::ContainerType::NONE;
-          g_m4board.current_dir = parent.empty() ? "/" : parent;
-          return "OK " + g_m4board.current_dir + "\n";
-        }
-        // Cannot navigate further inside a container (no subdirs in DSK)
-        if (g_m4board.container_type != M4Board::ContainerType::NONE)
-          return "ERR 400 cannot-cd-inside-container\n";
-        if (g_m4board.sd_root_path.empty()) return "ERR 400 no-sd-path\n";
-        try {
-          auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-          std::filesystem::path full_path = root;
-          if (path.front() == '/') {
-            full_path /= path.substr(1);
-          } else {
-            full_path /= g_m4board.current_dir.substr(1);
-            full_path /= path;
-          }
-          auto canonical = std::filesystem::weakly_canonical(full_path);
-          // Component-aware path traversal check
-          auto rel = canonical.lexically_normal().lexically_relative(
-              root.lexically_normal());
-          if (rel.empty() || (!rel.empty() && *rel.begin() == ".."))
+        // Between two frames: the CPC's own M4 commands use the directory and
+        // the disc image it may be in.
+        M4CdResult result = M4CdResult::HostError;
+        std::string error;
+        if (cpc_with_machine_held([&] {
+              result =
+                  m4board_change_dir(parts[2], /*enter_images=*/false, error);
+              return 0;
+            }) != 0)
+          return "ERR 409 z80-not-idle\n";
+        switch (result) {
+          case M4CdResult::Ok:
+            return "OK " + g_m4board.current_dir.get() + "\n";
+          case M4CdResult::NoSdPath:
+            return "ERR 400 no-sd-path\n";
+          case M4CdResult::Outside:
             return "ERR 403 path-traversal\n";
-          if (!std::filesystem::is_directory(canonical))
+          case M4CdResult::InImage:
+            return "ERR 400 cannot-cd-inside-container\n";
+          case M4CdResult::NotADirectory:
+          case M4CdResult::BadImage:
             return "ERR 404 not-a-directory\n";
-          std::string rel_str;
-          if (rel == ".") {
-            rel_str = "/";
-          } else {
-            rel_str = "/" + rel.generic_string();
-            if (rel_str.back() != '/') rel_str += '/';
-          }
-          g_m4board.current_dir = rel_str;
-          return "OK " + rel_str + "\n";
-        } catch (const std::system_error& e) {
-          return "ERR 500 " + std::string(e.what()) + "\n";
+          case M4CdResult::HostError:
+            break;
         }
+        return "ERR 500 " + error + "\n";
       }
       if (parts[1] == "reset") {
         if (!CPC.paused) return "ERR 400 pause-first\n";
@@ -7097,7 +7057,8 @@ std::string handle_command(const std::string& line) {
         }
         if (parts[2] == "start") {
           if (g_m4_http.is_running()) return "OK already-running\n";
-          g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip);
+          if (!g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip))
+            return "ERR 500 no-free-port\n";
           return "OK started\n";
         }
         if (parts[2] == "stop") {

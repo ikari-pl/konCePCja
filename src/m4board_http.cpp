@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <list>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -36,24 +37,10 @@
 #include "log.h"
 #include "m4board.h"
 #include "m4board_web_assets.h"
+#include "net_socket.h"
 #include "rom_identify.h"
 #include "subcycle/machine.h"
 #include "z80_view.h"
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#ifdef _MSC_VER
-#pragma comment(lib, "ws2_32.lib")
-#endif
-#else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
 
 extern t_CPC CPC;
 
@@ -67,6 +54,23 @@ extern byte* memmap_ROM[256];
 // Largest request body: room for any disc, cartridge, ROM pack or flux image.
 static constexpr uint64_t MAX_BODY = 64ULL * 1024 * 1024;
 static constexpr size_t MAX_HEADERS = 64 * 1024;
+
+namespace {
+using Clock = std::chrono::steady_clock;
+// How long a wait on a socket lasts before its thread looks at the stop flag.
+constexpr int kStopCheckMs = 100;
+// A client that says nothing for this long is dropped: a browser opens spare
+// connections and simply opens another when it needs one.
+constexpr auto kReadIdle = std::chrono::seconds(5);
+// All of the request's headers, however slowly they come.
+constexpr auto kHeaderLimit = std::chrono::seconds(15);
+// A client that takes nothing for this long. Long, because a download paused
+// in a browser looks like this, and it holds up nobody but itself.
+constexpr auto kSendStall = std::chrono::minutes(2);
+constexpr int kListenBacklog = 16;
+constexpr size_t kMaxClients = 16;
+constexpr int kMaxPreviews = 4;  // each keeps its client slot until it closes
+}  // namespace
 
 M4HttpServer g_m4_http;
 
@@ -166,62 +170,47 @@ std::string ws_accept_key(const std::string& client_key) {
 }
 }  // namespace
 
-// ws_send_binary is defined after sock_t (see below)
+// ── Client sockets ───────────────────────────────────────
+// They are non-blocking and waited on in slices, so no client can keep its
+// thread from seeing that the server stops.
 
-// ── Platform socket helpers ──────────────────────────────
+namespace {
+// Reads what has arrived, waiting until `deadline` for something to. 0 when
+// the client closed, failed or stayed silent, or the server is stopping.
+size_t sock_recv(net::Socket s, char* buf, size_t size,
+                 Clock::time_point deadline, const std::atomic<bool>& running) {
+  while (running.load() && Clock::now() < deadline) {
+    if (!net::wait_readable(s, kStopCheckMs)) continue;
+    net::IoResult const r =
+        net::recv_some(s, reinterpret_cast<std::uint8_t*>(buf), size);
+    if (r.status == net::IoStatus::kOk) return r.bytes;
+    if (r.status != net::IoStatus::kWouldBlock) return 0;
+  }
+  return 0;
+}
 
-#ifdef _WIN32
-using sock_t = SOCKET;
-static constexpr sock_t BAD_SOCK = INVALID_SOCKET;
-static void close_sock(sock_t s) { closesocket(s); }
-static int sock_send(sock_t s, const void* buf, int len) {
-  const char* p = static_cast<const char*>(buf);
-  int remaining = len;
-  while (remaining > 0) {
-    int n = ::send(s, p, remaining, 0);
-    if (n <= 0) return n;
-    p += n;
-    remaining -= n;
+// Sends all of `data`. False when the client is gone or stopped reading, or
+// the server is stopping.
+bool sock_send(net::Socket s, const char* data, size_t size,
+               const std::atomic<bool>& running) {
+  auto deadline = Clock::now() + kSendStall;
+  while (size > 0) {
+    if (!running.load() || Clock::now() >= deadline) return false;
+    net::IoResult const r =
+        net::send_some(s, reinterpret_cast<const std::uint8_t*>(data), size);
+    if (r.status == net::IoStatus::kOk) {
+      data += r.bytes;
+      size -= r.bytes;
+      deadline = Clock::now() + kSendStall;
+    } else if (r.status == net::IoStatus::kWouldBlock) {
+      net::wait_writable(s, kStopCheckMs);
+    } else {
+      return false;
+    }
   }
-  return len;
-}
-namespace {
-int sock_recv(sock_t s, void* buf, int len) {
-  return ::recv(s, static_cast<char*>(buf), len, 0);
+  return true;
 }
 }  // namespace
-#else
-using sock_t = int;
-namespace {
-void close_sock(sock_t s) { ::close(s); }
-}  // namespace
-namespace {
-int sock_send(sock_t s, const void* buf, int len) {
-  const char* p = static_cast<const char*>(buf);
-  int remaining = len;
-  while (remaining > 0) {
-#ifdef __APPLE__
-    // macOS doesn't support MSG_NOSIGNAL; SO_NOSIGPIPE is set per-socket
-    // instead.
-    int const n =
-        static_cast<int>(::send(s, p, static_cast<size_t>(remaining), 0));
-#else
-    int const n = static_cast<int>(
-        ::send(s, p, static_cast<size_t>(remaining), MSG_NOSIGNAL));
-#endif
-    if (n <= 0) return n;
-    p += n;
-    remaining -= n;
-  }
-  return len;
-}
-}  // namespace
-namespace {
-int sock_recv(sock_t s, void* buf, int len) {
-  return static_cast<int>(::read(s, buf, static_cast<size_t>(len)));
-}
-}  // namespace
-#endif
 
 namespace {
 
@@ -253,14 +242,17 @@ std::string header_value(const std::string& raw, const std::string& name) {
 // Reads one request into `raw`: its headers and exactly the body they
 // announce. Returns 0, or the HTTP status that refuses it. `raw` is empty when
 // the client sent nothing.
-int receive_request(sock_t client, std::string& raw,
+int receive_request(net::Socket client, std::string& raw,
                     const std::atomic<bool>& running) {
   char buf[16384];
   size_t total = 0;  // headers and body; 0 until the headers are complete
+  auto const headers_due = Clock::now() + kHeaderLimit;
   while (total == 0 || raw.size() < total) {
-    int const n = running.load() ? sock_recv(client, buf, sizeof(buf)) : 0;
-    if (n <= 0) return 400;  // closed or stalled before the end
-    raw.append(buf, static_cast<size_t>(n));
+    auto deadline = Clock::now() + kReadIdle;
+    if (total == 0) deadline = std::min(deadline, headers_due);
+    size_t const n = sock_recv(client, buf, sizeof(buf), deadline, running);
+    if (n == 0) return 400;  // closed or stalled before the end
+    raw.append(buf, n);
     if (total != 0) continue;
 
     size_t const headers_end = raw.find("\r\n\r\n");
@@ -284,20 +276,13 @@ int receive_request(sock_t client, std::string& raw,
 // Reads what a refused client is still sending, for a few seconds at most:
 // closing a socket with unread input resets the connection, which can destroy
 // the reply before the client reads it.
-void drain_refused(sock_t client, const std::atomic<bool>& running) {
-  ::shutdown(client, 1);  // SHUT_WR, SD_SEND on Windows
-#ifdef _WIN32
-  DWORD const quiet = 500;
-#else
-  timeval const quiet{0, 500000};
-#endif
-  setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
-             reinterpret_cast<const char*>(&quiet), sizeof(quiet));
-  auto const deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+void drain_refused(net::Socket client, const std::atomic<bool>& running) {
+  net::shutdown_send(client);
+  auto const end = Clock::now() + std::chrono::seconds(5);
   char buf[16384];
-  while (running.load() && std::chrono::steady_clock::now() < deadline &&
-         sock_recv(client, buf, sizeof(buf)) > 0) {
+  while (sock_recv(client, buf, sizeof(buf),
+                   std::min(end, Clock::now() + std::chrono::milliseconds(500)),
+                   running) > 0) {
   }
 }
 
@@ -344,28 +329,63 @@ bool is_page_path(const std::string& path) {
 
 }  // namespace
 
-// Send a WebSocket binary frame (opcode 0x02)
+// ── WebSocket frames (RFC 6455) ──────────────────────────
+
 namespace {
-bool ws_send_binary(sock_t fd, const void* data, size_t len) {
-  uint8_t header[10];
-  int hlen = 0;
-  header[0] = 0x82;  // FIN + opcode binary
+constexpr uint8_t kWsBinary = 0x2;
+constexpr uint8_t kWsClose = 0x8;
+constexpr uint8_t kWsPing = 0x9;
+constexpr uint8_t kWsPong = 0xA;
+
+bool ws_send(net::Socket fd, uint8_t opcode, const std::string& data,
+             const std::atomic<bool>& running) {
+  size_t const len = data.size();
+  char header[10];
+  size_t hlen = 0;
+  header[0] = static_cast<char>(0x80 | opcode);  // FIN: the only frame
   if (len < 126) {
-    header[1] = static_cast<uint8_t>(len);
+    header[1] = static_cast<char>(len);
     hlen = 2;
   } else if (len < 65536) {
     header[1] = 126;
-    header[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
-    header[3] = static_cast<uint8_t>(len & 0xFF);
+    header[2] = static_cast<char>((len >> 8) & 0xFF);
+    header[3] = static_cast<char>(len & 0xFF);
     hlen = 4;
   } else {
     header[1] = 127;
     for (int i = 0; i < 8; i++)
-      header[2 + i] = static_cast<uint8_t>((len >> ((7 - i) * 8)) & 0xFF);
+      header[2 + i] = static_cast<char>(
+          (static_cast<uint64_t>(len) >> ((7 - i) * 8)) & 0xFF);
     hlen = 10;
   }
-  if (sock_send(fd, header, hlen) < 0) return false;
-  if (len > 0 && sock_send(fd, data, static_cast<int>(len)) < 0) return false;
+  return sock_send(fd, header, hlen, running) &&
+         sock_send(fd, data.data(), len, running);
+}
+
+// Answers the frames a preview client sent, `in` being what has arrived of
+// them. False when the connection is over.
+bool ws_answer(net::Socket fd, std::string& in,
+               const std::atomic<bool>& running) {
+  while (in.size() >= 2) {
+    uint8_t const opcode = static_cast<uint8_t>(in[0]) & 0x0F;
+    bool const masked = (static_cast<uint8_t>(in[1]) & 0x80) != 0;
+    size_t const len = static_cast<uint8_t>(in[1]) & 0x7F;
+    // The page sends nothing. What a browser adds of its own, close and ping,
+    // is at most this long.
+    if (len > 125) return false;
+    size_t const start = masked ? 6 : 2;
+    if (in.size() < start + len) return true;
+    std::string payload = in.substr(start, len);
+    for (size_t i = 0; masked && i < len; i++)
+      payload[i] = static_cast<char>(payload[i] ^ in[2 + (i % 4)]);
+    in.erase(0, start + len);
+    if (opcode == kWsClose) {
+      ws_send(fd, kWsClose, payload.substr(0, 2), running);
+      return false;
+    }
+    if (opcode == kWsPing && !ws_send(fd, kWsPong, payload, running))
+      return false;
+  }
   return true;
 }
 }  // namespace
@@ -562,50 +582,23 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
   req.sec_fetch_mode = lowercase(header_value(raw, "sec-fetch-mode"));
   req.sec_fetch_dest = lowercase(header_value(raw, "sec-fetch-dest"));
 
-  std::string const headers_block =
-      raw.substr(line_end, headers_end - line_end);
-  // Parse Content-Type and the WebSocket headers
-  std::istringstream hstream(headers_block);
-  std::string hline;
-  while (std::getline(hstream, hline)) {
-    if (!hline.empty() && hline.back() == '\r') hline.pop_back();
-    // Case-insensitive header matching
-    //
-    // clang-tidy FP — variable is mutated
-    // (out-param/compound-assign/loop/reference)
-    // NOLINTNEXTLINE(misc-const-correctness)
-    std::string lower_line = hline;
-    for (auto& c : lower_line)
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (lower_line.substr(0, 14) == "content-type: ") {
-      req.content_type = hline.substr(14);
-      // Extract multipart boundary
-      size_t const bp = lower_line.find("boundary=");
-      if (bp != std::string::npos) {
-        req.boundary = req.content_type.substr(bp - 14 + 9);
-        // Remove quotes if present
-        if (!req.boundary.empty() && req.boundary.front() == '"') {
-          req.boundary = req.boundary.substr(1);
-          auto qp = req.boundary.find('"');
-          if (qp != std::string::npos)
-            req.boundary = req.boundary.substr(0, qp);
-        }
-        // Trim trailing parameters (e.g. "; charset=utf-8")
-        auto semi = req.boundary.find(';');
-        if (semi != std::string::npos)
-          req.boundary = req.boundary.substr(0, semi);
-      }
+  req.is_websocket_upgrade =
+      lowercase(header_value(raw, "upgrade")) == "websocket";
+  req.websocket_key = header_value(raw, "sec-websocket-key");
+
+  req.content_type = header_value(raw, "content-type");
+  size_t const bp = lowercase(req.content_type).find("boundary=");
+  if (bp != std::string::npos) {
+    req.boundary = req.content_type.substr(bp + 9);
+    // Remove quotes if present
+    if (!req.boundary.empty() && req.boundary.front() == '"') {
+      req.boundary = req.boundary.substr(1);
+      auto qp = req.boundary.find('"');
+      if (qp != std::string::npos) req.boundary = req.boundary.substr(0, qp);
     }
-    // Detect WebSocket upgrade
-    if (lower_line == "upgrade: websocket") {
-      req.is_websocket_upgrade = true;
-    }
-    if (lower_line.substr(0, 20) == "sec-websocket-key: ") {
-      req.websocket_key = hline.substr(20);
-      // Trim trailing whitespace
-      while (!req.websocket_key.empty() && req.websocket_key.back() <= ' ')
-        req.websocket_key.pop_back();
-    }
+    // Trim trailing parameters (e.g. "; charset=utf-8")
+    auto semi = req.boundary.find(';');
+    if (semi != std::string::npos) req.boundary = req.boundary.substr(0, semi);
   }
 
   // Body starts after \r\n\r\n
@@ -623,6 +616,9 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
 bool M4HttpServer::from_another_site(const HttpRequest& req) {
   if (!req.host.empty() && !is_local_host(req.host)) return true;
   if (!req.origin.empty() && !on_host(req.origin, req.host)) return true;
+  // A browser names the origin with every WebSocket, and may call one from
+  // our own page cross-site because ws: is not http:.
+  if (req.is_websocket_upgrade && !req.origin.empty()) return false;
   // Browsers send Sec-Fetch-Site only to addresses they trust, such as
   // localhost, and Origin not with every request. What is left then is the
   // page a browser names as the one it comes from.
@@ -683,33 +679,11 @@ bool M4HttpServer::admit_request(int receive_status, const std::string& raw,
 std::string M4HttpServer::build_dir_txt(const std::string& web_path) {
   if (g_m4board.sd_root_path.empty()) return "/\n";
 
-  // Determine which directory to list
-  std::string dir_path = web_path;
-  if (dir_path.empty()) dir_path = g_m4board.current_dir;
-
   try {
-    auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-    std::filesystem::path full_path;
-    if (dir_path.front() == '/') {
-      full_path = root / dir_path.substr(1);
-    } else {
-      full_path = root / g_m4board.current_dir.substr(1) / dir_path;
-    }
-    auto canonical = std::filesystem::weakly_canonical(full_path);
-
-    // Traversal check
-    auto rel = canonical.lexically_normal().lexically_relative(
-        root.lexically_normal());
-    if (!rel.empty() && *rel.begin() == "..") return "/\n";
-
-    // Build relative dir string for output
-    std::string rel_dir;
-    if (rel == ".") {
-      rel_dir = "/";
-    } else {
-      rel_dir = "/" + rel.generic_string();
-      if (rel_dir.back() != '/') rel_dir += '/';
-    }
+    auto const target = m4_sd_resolve(web_path, g_m4board.current_dir);
+    if (!target) return "/\n";
+    auto const& canonical = target->host;
+    std::string const rel_dir = target->sd_dir();
 
     std::string result = rel_dir + "\n";
 
@@ -732,7 +706,7 @@ std::string M4HttpServer::build_dir_txt(const std::string& web_path) {
     }
 
     return result;
-  } catch (const std::filesystem::filesystem_error& e) {
+  } catch (const std::system_error& e) {
     LOG_ERROR("M4 HTTP: " << e.what());
     return "/\n";
   }
@@ -752,10 +726,9 @@ M4HttpServer::HttpResponse M4HttpServer::handle_index(
 M4HttpServer::HttpResponse M4HttpServer::handle_files_api(
     const HttpRequest& req) {
   HttpResponse resp;
-  std::string path = get_query_param(req.query_string, "path");
-  if (path.empty()) path = g_m4board.current_dir;
+  std::string const path = get_query_param(req.query_string, "path");
 
-  resp.body = build_dir_txt(path);
+  resp.body = build_dir_txt(path);  // "" is the current directory
   resp.content_type = "text/plain; charset=utf-8";
   return resp;
 }
@@ -779,17 +752,14 @@ M4HttpServer::HttpResponse M4HttpServer::handle_download(
   }
 
   try {
-    auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-    auto full = std::filesystem::weakly_canonical(
-        root / path.substr(path[0] == '/' ? 1 : 0));
-    auto rel =
-        full.lexically_normal().lexically_relative(root.lexically_normal());
-    if (!rel.empty() && *rel.begin() == "..") {
+    auto const target = m4_sd_resolve(path);
+    if (!target) {
       resp.status = 403;
       resp.status_text = "Forbidden";
       resp.body = "Path traversal blocked";
       return resp;
     }
+    auto const& full = target->host;
 
     if (!std::filesystem::exists(full) || std::filesystem::is_directory(full)) {
       resp.status = 404;
@@ -810,6 +780,7 @@ M4HttpServer::HttpResponse M4HttpServer::handle_download(
 }
 
 M4HttpServer::HttpResponse M4HttpServer::handle_upload(const HttpRequest& req) {
+  std::scoped_lock const one_change(change_mutex_);
   HttpResponse resp;
 
   if (g_m4board.sd_root_path.empty()) {
@@ -896,18 +867,15 @@ M4HttpServer::HttpResponse M4HttpServer::handle_upload(const HttpRequest& req) {
 
   // Write to SD directory
   try {
-    auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-    auto dest = root / filename;
-    auto dest_canonical = std::filesystem::weakly_canonical(dest.parent_path());
-    auto rel = dest_canonical.lexically_normal().lexically_relative(
-        root.lexically_normal());
-    if (!rel.empty() && *rel.begin() == "..") {
+    auto const target = m4_sd_resolve(filename);
+    if (!target || target->sd == "/") {  // the card itself is no file
       resp.status = 403;
       resp.status_text = "Forbidden";
       resp.body = "Path traversal blocked";
       return resp;
     }
 
+    auto const& dest = target->host;
     // Create parent directories if needed
     std::filesystem::create_directories(dest.parent_path());
 
@@ -976,6 +944,7 @@ std::string sanitize_run_filename(const std::string& s) {
 
 M4HttpServer::HttpResponse M4HttpServer::handle_config_cgi(
     const HttpRequest& req) {
+  std::scoped_lock const one_change(change_mutex_);
   HttpResponse resp;
 
   // config.cgi handles multiple actions via query params (matching real M4)
@@ -995,12 +964,53 @@ M4HttpServer::HttpResponse M4HttpServer::handle_config_cgi(
   // ?ls=<path>   — list directory (catch-all, checked last)
 
   // cd: change the CPC's M4 working directory
+  // NOLINTNEXTLINE(misc-const-correctness): assigned on the next line
   std::string cd_path = get_query_param(req.query_string, "cd");
   if (cd_path.empty()) cd_path = get_query_param(req.query_string, "cd2");
   if (!cd_path.empty()) {
-    // Sanitize and set on the M4 board
-    if (cd_path.back() != '/') cd_path += '/';
-    g_m4board.current_dir = cd_path;
+    // As |CD does it, between two frames: the CPC's own M4 commands use the
+    // directory and the disc image it may be in.
+    M4CdResult result = M4CdResult::HostError;
+    std::string error = "The CPC is busy, try again";
+    cpc_with_machine_held([&] {
+      error.clear();
+      result = m4board_change_dir(cd_path, /*enter_images=*/true, error);
+      return 0;
+    });
+    if (result != M4CdResult::Ok) {
+      resp.status = 404;
+      resp.status_text = "Not Found";
+      resp.content_type = "text/plain";
+      switch (result) {
+        case M4CdResult::NoSdPath:
+          resp.status = 503;
+          resp.status_text = "Service Unavailable";
+          resp.body = "No SD path configured";
+          break;
+        case M4CdResult::Outside:
+          resp.status = 403;
+          resp.status_text = "Forbidden";
+          resp.body = "Path traversal blocked";
+          break;
+        case M4CdResult::BadImage:
+          resp.body = "Cannot open that disc image";
+          break;
+        case M4CdResult::InImage:
+          resp.status = 409;
+          resp.status_text = "Conflict";
+          resp.body = "The CPC is inside a disc image; change to / or .. first";
+          break;
+        case M4CdResult::HostError:
+          resp.status = 503;
+          resp.status_text = "Service Unavailable";
+          resp.body = error;
+          break;
+        default:
+          resp.body = "Not a directory";
+          break;
+      }
+      return resp;
+    }
 
     // Redirect back to files page
     resp.status = 302;
@@ -1035,7 +1045,7 @@ M4HttpServer::HttpResponse M4HttpServer::handle_config_cgi(
   }
 
   // rm: delete file
-  std::string rm_path = get_query_param(req.query_string, "rm");
+  std::string const rm_path = get_query_param(req.query_string, "rm");
   if (!rm_path.empty()) {
     if (g_m4board.sd_root_path.empty()) {
       resp.status = 503;
@@ -1044,18 +1054,14 @@ M4HttpServer::HttpResponse M4HttpServer::handle_config_cgi(
       return resp;
     }
     try {
-      auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-      auto full = std::filesystem::weakly_canonical(
-          root / rm_path.substr(rm_path[0] == '/' ? 1 : 0));
-      auto rel =
-          full.lexically_normal().lexically_relative(root.lexically_normal());
-      if (!rel.empty() && *rel.begin() == "..") {
+      auto const target = m4_sd_resolve(rm_path);
+      if (!target) {
         resp.status = 403;
         resp.status_text = "Forbidden";
         resp.body = "Path traversal blocked";
         return resp;
       }
-      if (std::filesystem::remove(full)) {
+      if (std::filesystem::remove(target->host)) {
         LOG_INFO("M4 HTTP: deleted " << rm_path);
         resp.body = "OK deleted " + rm_path;
       } else {
@@ -1073,7 +1079,7 @@ M4HttpServer::HttpResponse M4HttpServer::handle_config_cgi(
   }
 
   // mkdir
-  std::string mkdir_name = get_query_param(req.query_string, "mkdir");
+  std::string const mkdir_name = get_query_param(req.query_string, "mkdir");
   if (!mkdir_name.empty()) {
     if (g_m4board.sd_root_path.empty()) {
       resp.status = 503;
@@ -1082,18 +1088,14 @@ M4HttpServer::HttpResponse M4HttpServer::handle_config_cgi(
       return resp;
     }
     try {
-      auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-      auto full = root / mkdir_name.substr(mkdir_name[0] == '/' ? 1 : 0);
-      auto parent = std::filesystem::weakly_canonical(full.parent_path());
-      auto rel =
-          parent.lexically_normal().lexically_relative(root.lexically_normal());
-      if (!rel.empty() && *rel.begin() == "..") {
+      auto const target = m4_sd_resolve(mkdir_name);
+      if (!target) {
         resp.status = 403;
         resp.status_text = "Forbidden";
         resp.body = "Path traversal blocked";
         return resp;
       }
-      std::filesystem::create_directories(full);
+      std::filesystem::create_directories(target->host);
       resp.body = "OK created " + mkdir_name;
     } catch (const std::filesystem::filesystem_error& e) {
       resp.status = 500;
@@ -1186,7 +1188,7 @@ M4HttpServer::HttpResponse M4HttpServer::handle_status(
        << "  \"paused\": " << (snapshot_paused.load() ? "true" : "false")
        << ",\n"
        << "  \"http_port\": " << actual_port.load() << ",\n"
-       << R"(  "bind_ip": ")" << json_escape(bind_ip_) << "\",\n"
+       << R"(  "bind_ip": ")" << json_escape(bind_ip()) << "\",\n"
        << "  \"screen_w\": " << kPreviewWidth << ",\n"
        << "  \"screen_h\": " << kPreviewHeight << ",\n"
        << "  \"version\": \"koncepcja-m4\"\n"
@@ -1226,16 +1228,14 @@ M4HttpServer::HttpResponse M4HttpServer::handle_sd_file(
   }
 
   try {
-    auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-    auto full = std::filesystem::weakly_canonical(root / rel_path);
-    auto rel =
-        full.lexically_normal().lexically_relative(root.lexically_normal());
-    if (!rel.empty() && *rel.begin() == "..") {
+    auto const target = m4_sd_resolve("/" + rel_path);
+    if (!target) {
       resp.status = 403;
       resp.status_text = "Forbidden";
       resp.body = "Path traversal blocked";
       return resp;
     }
+    auto const& full = target->host;
 
     if (!std::filesystem::exists(full)) {
       resp.status = 404;
@@ -1246,9 +1246,7 @@ M4HttpServer::HttpResponse M4HttpServer::handle_sd_file(
 
     if (std::filesystem::is_directory(full)) {
       // Return directory listing for this path
-      auto dir_rel = "/" + rel.generic_string();
-      if (dir_rel.back() != '/') dir_rel += '/';
-      resp.body = build_dir_txt(dir_rel);
+      resp.body = build_dir_txt(target->sd_dir());
       resp.content_type = "text/plain; charset=utf-8";
       return resp;
     }
@@ -1500,16 +1498,34 @@ std::string M4HttpServer::format_response(const HttpResponse& resp) {
 // ── Port forwarding ──────────────────────────────────────
 
 void M4HttpServer::set_port_mapping(uint16_t cpc_port, uint16_t host_port,
-                                    bool user_override) {
+                                    bool user_override, bool active) {
   std::scoped_lock const lock(port_mutex_);
   for (auto& m : port_mappings_) {
     if (m.cpc_port == cpc_port) {
       m.host_port = host_port;
       m.user_override = user_override;
+      if (active) m.active = true;
       return;
     }
   }
-  port_mappings_.push_back({cpc_port, host_port, user_override, false, ""});
+  port_mappings_.push_back({cpc_port, host_port, user_override, active, ""});
+}
+
+void M4HttpServer::set_host_port_inactive(uint16_t host_port) {
+  std::scoped_lock const lock(port_mutex_);
+  for (auto& m : port_mappings_) {
+    if (m.host_port == host_port && m.active) {
+      m.active = false;
+      LOG_DEBUG("M4: port mapping CPC " << m.cpc_port << " -> host "
+                                        << m.host_port << " now inactive");
+      break;
+    }
+  }
+}
+
+void M4HttpServer::set_all_ports_inactive() {
+  std::scoped_lock const lock(port_mutex_);
+  for (auto& m : port_mappings_) m.active = false;
 }
 
 void M4HttpServer::remove_port_mapping(uint16_t cpc_port) {
@@ -1568,447 +1584,190 @@ void M4HttpServer::drain_pending() {
 
 M4HttpServer::~M4HttpServer() { stop(); }
 
-void M4HttpServer::start(int port, const std::string& bind_ip) {
-  if (running.load()) return;
-  configured_port_ = port;
-  bind_ip_ = bind_ip;
-  actual_port.store(0);
+bool M4HttpServer::start(int port, const std::string& bind_ip) {
+  std::scoped_lock const lock(lifecycle_mutex_);
+  if (running.load()) return true;
+  if (!net::startup()) {
+    LOG_ERROR("M4 HTTP: no network sockets on this system");
+    return false;
+  }
+
+  std::string address = bind_ip;
+  if (address.empty() || lowercase(address) == "localhost")
+    address = "127.0.0.1";
+  int const first = std::max(port, 0);
+  int const last = first == 0 ? 0 : std::min(first + 9, 65535);
+  net::ListenResult listener;
+  for (int p = first; p <= last; p++) {
+    listener = net::listen_ipv4(address, p, kListenBacklog);
+    // An address that cannot be used must not become "every interface", nor
+    // leave the board without its page.
+    // Loopback aliases such as 127.0.0.2: macOS has them all, Linux after
+    // "sudo ip addr add 127.0.0.2/8 dev lo", Windows needs an administrator.
+    if (listener.status == net::ListenStatus::kBadAddress ||
+        listener.status == net::ListenStatus::kNotAssignable) {
+      LOG_ERROR("M4 HTTP: \"" << address
+                              << "\" is not an IPv4 address of this machine."
+                              << " Falling back to 127.0.0.1");
+      address = "127.0.0.1";
+      listener = net::listen_ipv4(address, p, kListenBacklog);
+    }
+    if (listener.status == net::ListenStatus::kOk) break;
+  }
+  bind_ip_ = address;
+  if (listener.status != net::ListenStatus::kOk) {
+    LOG_ERROR("M4 HTTP: could not bind to ports " << first << "-" << last
+                                                  << " on " << address);
+    net::cleanup();
+    return false;
+  }
+
+  actual_port.store(listener.port);
   running.store(true);
-  server_thread = std::thread(&M4HttpServer::run, this);
+  LOG_INFO("M4 HTTP server: listening on " << address << ":" << listener.port);
+  server_thread =
+      std::thread([this, socket = listener.socket] { run(socket); });
+  return true;
 }
 
 void M4HttpServer::stop() {
+  std::scoped_lock const lock(lifecycle_mutex_);
+  if (!server_thread.joinable()) return;
   running.store(false);
-  if (server_thread.joinable()) server_thread.join();
+  server_thread.join();
   actual_port.store(0);
+  net::cleanup();
 }
 
-// ── Server thread ────────────────────────────────────────
+// ── Server threads ───────────────────────────────────────
 
-#ifdef _WIN32
-
-void M4HttpServer::run() {
-  WSADATA wsa;
-  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-    running.store(false);
-    actual_port.store(0);
-    return;
-  }
-
-  // Validate bind IP — on Windows, loopback aliases need admin.
-  // Probe with an ephemeral port; fall back to 127.0.0.1 on WSAEADDRNOTAVAIL.
-  if (bind_ip_ != "127.0.0.1" && bind_ip_ != "0.0.0.0") {
-    SOCKET probe = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (probe != INVALID_SOCKET) {
-      sockaddr_in probe_addr{};
-      probe_addr.sin_family = AF_INET;
-      probe_addr.sin_port = 0;
-      inet_pton(AF_INET, bind_ip_.c_str(), &probe_addr.sin_addr);
-      if (bind(probe, reinterpret_cast<sockaddr*>(&probe_addr),
-               sizeof(probe_addr)) == SOCKET_ERROR &&
-          WSAGetLastError() == WSAEADDRNOTAVAIL) {
-        LOG_ERROR(
-            "M4 HTTP: "
-            << bind_ip_
-            << " not assignable (Windows needs admin for loopback aliases)."
-            << " Falling back to 127.0.0.1");
-        bind_ip_ = "127.0.0.1";
-      }
-      closesocket(probe);
-    }
-  }
-
-  sock_t server_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (server_fd == BAD_SOCK) {
-    WSACleanup();
-    running.store(false);
-    actual_port.store(0);
-    return;
-  }
-
-  // SO_EXCLUSIVEADDRUSE, not SO_REUSEADDR, for the reason given in
-  // koncepcja_ipc_server.cpp: on Windows SO_REUSEADDR lets a second process
-  // bind a port that is already being listened on, so the scan below never
-  // moved on and two emulators shared one HTTP port (beads-3o1.1).
-  int opt = 1;
-  setsockopt(server_fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-             reinterpret_cast<const char*>(&opt), sizeof(opt));
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  inet_pton(AF_INET, bind_ip_.c_str(), &addr.sin_addr);
-
-  int bound_port = 0;
-  if (configured_port_ <= 0) {
-    addr.sin_port = 0;
-    if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
-        SOCKET_ERROR) {
-      sockaddr_in sin{};
-      int sinlen = sizeof(sin);
-      if (getsockname(server_fd, reinterpret_cast<sockaddr*>(&sin), &sinlen) !=
-          SOCKET_ERROR)
-        bound_port = static_cast<int>(ntohs(sin.sin_port));
-    }
-    if (bound_port == 0) {
-      LOG_ERROR("M4 HTTP: could not bind to an ephemeral port (port<=0)");
-      closesocket(server_fd);
-      WSACleanup();
-      running.store(false);
-      actual_port.store(0);
-      return;
-    }
-  } else {
-    for (int p = configured_port_; p < configured_port_ + 10; p++) {
-      addr.sin_port = htons(static_cast<uint16_t>(p));
-      if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
-          SOCKET_ERROR) {
-        bound_port = p;
-        break;
-      }
-    }
-    if (bound_port == 0) {
-      LOG_ERROR("M4 HTTP: could not bind to ports " << configured_port_ << "-"
-                                                    << (configured_port_ + 9));
-      closesocket(server_fd);
-      WSACleanup();
-      running.store(false);
-      actual_port.store(0);
-      return;
-    }
-  }
-
-  if (listen(server_fd, 4) == SOCKET_ERROR) {
-    closesocket(server_fd);
-    WSACleanup();
-    running.store(false);
-    actual_port.store(0);
-    return;
-  }
-
-  actual_port.store(bound_port);
-  LOG_INFO("M4 HTTP server: listening on " << bind_ip_ << ":" << bound_port);
-
+// Accepts clients and gives each a thread of its own, so one that is slow,
+// silent or watching the preview keeps nobody else waiting.
+void M4HttpServer::run(net::Socket listener) {
+  struct Client {
+    std::thread thread;
+    std::atomic<bool> done{false};
+  };
+  std::list<Client> clients;
   while (running.load()) {
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    FD_SET(server_fd, &readfds);
-    timeval tv{0, 200000};  // 200ms
-
-    int ready = select(0, &readfds, nullptr, nullptr, &tv);
-    if (ready <= 0) continue;
-
-    sockaddr_in peer{};
-    int plen = sizeof(peer);
-    sock_t client =
-        accept(server_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
-    if (client == BAD_SOCK) continue;
-
-    // Set a short timeout for reading
-    DWORD timeout = 5000;
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
-               reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-
-    std::string raw;
-    int const received = receive_request(client, raw, running);
-    HttpRequest req;
-    HttpResponse refusal;
-    if (admit_request(received, raw, req, refusal)) {
-      // WebSocket upgrade for live preview
-      if (req.is_websocket_upgrade && req.path == "/ws/preview" &&
-          !req.websocket_key.empty()) {
-        std::string accept = ws_accept_key(req.websocket_key);
-        std::string handshake =
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            "Sec-WebSocket-Accept: " +
-            accept + "\r\n\r\n";
-        sock_send(client, handshake.data(), static_cast<int>(handshake.size()));
-        LOG_INFO("M4 HTTP: WebSocket preview client connected");
-        while (running.load()) {
-          HttpResponse frame = handle_preview(req);
-          if (frame.status == 200 && !frame.body.empty()) {
-            if (!ws_send_binary(client, frame.body.data(), frame.body.size()))
-              break;
-          }
-          std::this_thread::sleep_for(std::chrono::milliseconds(200));
-          u_long avail = 0;
-          ioctlsocket(client, FIONREAD, &avail);
-          if (avail >= 2) {
-            char ws_peek[2];
-            int pn =
-                ::recv(client, ws_peek, 2, MSG_PEEK);  // peek without consuming
-            if (pn <= 0) break;
-            uint8_t opcode = static_cast<uint8_t>(ws_peek[0]) & 0x0F;
-            if (opcode == 0x8) break;  // close frame
-            // Consume the peeked bytes for non-close frames (ping/pong)
-            ::recv(client, ws_peek, 2, 0);
-          }
-        }
-        LOG_INFO("M4 HTTP: WebSocket preview client disconnected");
-        close_sock(client);
-        continue;
-      }
-
-      HttpResponse resp;
-      try {
-        resp = handle_request(req);
-      } catch (const std::system_error&) {
-        // std::filesystem refuses a name that is not UTF-8.
-        resp.status = 400;
-        resp.status_text = "Bad Request";
-        resp.body = "Invalid file name";
-      }
-      std::string response_str = format_response(resp);
-
-      sock_send(client, response_str.data(),
-                static_cast<int>(response_str.size()));
-
-      // If file download, stream the file (suppressed for HEAD)
-      if (resp.send_file && !resp.head_request) {
-        FILE* f = fopen(resp.file_path.c_str(), "rb");
-        if (f) {
-          char fbuf[8192];
-          size_t nr;
-          while ((nr = fread(fbuf, 1, sizeof(fbuf), f)) > 0) {
-            sock_send(client, fbuf, static_cast<int>(nr));
-          }
-          fclose(f);
-        }
-      }
-    } else if (!raw.empty()) {  // empty: a port probe or a spare connection
-      std::string const text = format_response(refusal);
-      sock_send(client, text.data(), static_cast<int>(text.size()));
-      drain_refused(client, running);
-    }
-
-    close_sock(client);
-  }
-
-  closesocket(server_fd);
-  WSACleanup();
-}
-
-#else  // POSIX
-
-void M4HttpServer::run() {
-  // Validate bind IP before creating the server socket.
-  // Platform behaviour for loopback aliases (e.g. 127.0.0.2):
-  //   macOS  — any 127.x.x.x works without root (lo0 accepts the full /8)
-  //   Linux  — only 127.0.0.1 exists by default; others need root:
-  //            "ip addr add 127.0.0.2/8 dev lo"
-  //   Windows — loopback aliases need admin
-  // If the address isn't assignable, fall back to 127.0.0.1 with a warning.
-  if (bind_ip_ != "127.0.0.1" && bind_ip_ != "0.0.0.0") {
-    int const probe = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (probe >= 0) {
-      sockaddr_in probe_addr{};
-      probe_addr.sin_family = AF_INET;
-      probe_addr.sin_port = 0;  // ephemeral port — we just want to test the IP
-      inet_pton(AF_INET, bind_ip_.c_str(), &probe_addr.sin_addr);
-      if (bind(probe, reinterpret_cast<sockaddr*>(&probe_addr),
-               sizeof(probe_addr)) != 0 &&
-          errno == EADDRNOTAVAIL) {
-        LOG_ERROR("M4 HTTP: " << bind_ip_ << " not assignable on this system"
-                              << " (Linux needs: sudo ip addr add " << bind_ip_
-                              << "/8 dev lo)."
-                              << " Falling back to 127.0.0.1");
-        bind_ip_ = "127.0.0.1";
-      }
-      ::close(probe);
-    }
-  }
-
-  sock_t const server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (server_fd < 0) {
-    running.store(false);
-    actual_port.store(0);
-    return;
-  }
-
-  int opt = 1;
-  setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  inet_pton(AF_INET, bind_ip_.c_str(), &addr.sin_addr);
-
-  int bound_port = 0;
-  if (configured_port_ <= 0) {
-    addr.sin_port = 0;
-    if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
-        0) {
-      sockaddr_in sin{};
-      socklen_t sinlen = sizeof(sin);
-      if (getsockname(server_fd, reinterpret_cast<sockaddr*>(&sin), &sinlen) ==
-          0)
-        bound_port = static_cast<int>(ntohs(sin.sin_port));
-    }
-    if (bound_port == 0) {
-      LOG_ERROR("M4 HTTP: could not bind to an ephemeral port (port<=0)");
-      ::close(server_fd);
-      running.store(false);
-      actual_port.store(0);
-      return;
-    }
-  } else {
-    for (int p = configured_port_; p < configured_port_ + 10; p++) {
-      addr.sin_port = htons(static_cast<uint16_t>(p));
-      if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
-          0) {
-        bound_port = p;
-        break;
+    for (auto it = clients.begin(); it != clients.end();) {
+      if (it->done.load()) {
+        it->thread.join();
+        it = clients.erase(it);
+      } else {
+        ++it;
       }
     }
-    if (bound_port == 0) {
-      LOG_ERROR("M4 HTTP: could not bind to ports " << configured_port_ << "-"
-                                                    << (configured_port_ + 9));
-      ::close(server_fd);
-      running.store(false);
-      actual_port.store(0);
-      return;
-    }
-  }
-
-  if (listen(server_fd, 4) < 0) {
-    ::close(server_fd);
-    running.store(false);
-    actual_port.store(0);
-    return;
-  }
-
-  actual_port.store(bound_port);
-  LOG_INFO("M4 HTTP server: listening on " << bind_ip_ << ":" << bound_port);
-
-  while (running.load()) {
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    FD_SET(server_fd, &readfds);
-    timeval tv{0, 200000};  // 200ms
-
-    int const ready = select(server_fd + 1, &readfds, nullptr, nullptr, &tv);
-    if (ready <= 0) continue;
-
-    sockaddr_in peer{};
-    socklen_t plen = sizeof(peer);
-    sock_t const client =
-        accept(server_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
-    if (client < 0) continue;
-#ifdef __APPLE__
-    // macOS refuses the option on a connection the peer already reset; a send
-    // on that one would raise SIGPIPE and end the emulator.
-    int const nosigpipe = 1;
-    if (setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe,
-                   sizeof(nosigpipe)) != 0) {
-      close_sock(client);
+    if (clients.size() >= kMaxClients) {  // the next ones wait in the backlog
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
       continue;
     }
-#endif
-
-    // Set a read timeout
-    timeval recv_tv{5, 0};  // 5 seconds
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &recv_tv, sizeof(recv_tv));
-
-    std::string raw;
-    int const received = receive_request(client, raw, running);
-    HttpRequest req;
-    HttpResponse refusal;
-    if (admit_request(received, raw, req, refusal)) {
-      // WebSocket upgrade for live preview
-      if (req.is_websocket_upgrade && req.path == "/ws/preview" &&
-          !req.websocket_key.empty()) {
-        // Send 101 Switching Protocols
-        std::string const accept = ws_accept_key(req.websocket_key);
-        std::string handshake =
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            "Sec-WebSocket-Accept: " +
-            accept + "\r\n\r\n";
-        sock_send(client, handshake.data(), static_cast<int>(handshake.size()));
-
-        LOG_INFO("M4 HTTP: WebSocket preview client connected");
-
-        // Push BMP frames at ~5fps until client disconnects or server stops
-        while (running.load()) {
-          HttpResponse frame = handle_preview(req);
-          if (frame.status == 200 && !frame.body.empty()) {
-            if (!ws_send_binary(client, frame.body.data(), frame.body.size()))
-              break;  // client disconnected
-          }
-          // ~5fps: sleep 200ms between frames
-          std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-          // Check for incoming WebSocket frames (non-blocking).
-          // Only break on close frame (opcode 0x8) or connection reset.
-          // Ping frames (0x9) are ignored — browser rarely sends them
-          // but a compliant client might.
-          char peek_buf[2];
-// guard retained for cross-platform clarity.
-// NOLINTNEXTLINE(readability-redundant-preprocessor)
-#ifdef _WIN32
-          u_long avail = 0;
-          ioctlsocket(client, FIONREAD, &avail);
-          if (avail >= 2) {
-            int pn = ::recv(client, peek_buf, 2,
-                            MSG_PEEK);  // peek without consuming
-            if (pn <= 0) break;
-            uint8_t opcode = static_cast<uint8_t>(peek_buf[0]) & 0x0F;
-            if (opcode == 0x8) break;  // close frame
-            // Consume non-close frames (ping/pong)
-            ::recv(client, peek_buf, 2, 0);
-          }
-#else
-          // Non-blocking peek using MSG_PEEK | MSG_DONTWAIT — doesn't consume
-          // data
-          ssize_t const pn = ::recv(client, peek_buf, sizeof(peek_buf),
-                                    MSG_PEEK | MSG_DONTWAIT);
-          if (pn == 0) break;  // client closed connection
-          if (pn >= 2) {
-            uint8_t const opcode = static_cast<uint8_t>(peek_buf[0]) & 0x0F;
-            if (opcode == 0x8) break;  // close frame
-            // Consume the peeked bytes for non-close frames
-            ::recv(client, peek_buf, sizeof(peek_buf), MSG_DONTWAIT);
-          } else if (pn == 1) {
-            // Partial frame header — likely close, break to be safe
-            break;
-          }
-          // pn < 0 with EAGAIN is normal (no data available)
-#endif
-        }
-        LOG_INFO("M4 HTTP: WebSocket preview client disconnected");
-        close_sock(client);
-        continue;
-      }
-
-      HttpResponse const resp = handle_request(req);
-      std::string response_str = format_response(resp);
-
-      sock_send(client, response_str.data(),
-                static_cast<int>(response_str.size()));
-
-      // Stream file body (suppressed for HEAD)
-      if (resp.send_file && !resp.head_request) {
-        FILE* f = fopen(resp.file_path.c_str(), "rb");
-        if (f) {
-          char fbuf[8192];
-          size_t nr;
-          while ((nr = fread(fbuf, 1, sizeof(fbuf), f)) > 0) {
-            sock_send(client, fbuf, static_cast<int>(nr));
-          }
-          fclose(f);
-        }
-      }
-    } else if (!raw.empty()) {  // empty: a port probe or a spare connection
-      std::string const text = format_response(refusal);
-      sock_send(client, text.data(), static_cast<int>(text.size()));
-      drain_refused(client, running);
+    if (!net::wait_readable(listener, kStopCheckMs)) continue;
+    net::Socket const socket = net::accept_client(listener);
+    if (socket == net::kInvalidSocket) continue;
+    Client& client = clients.emplace_back();
+    try {
+      client.thread = std::thread([this, socket, &client] {
+        serve(socket);
+        net::close_socket(socket);
+        client.done.store(true);
+      });
+    } catch (const std::system_error& e) {
+      LOG_ERROR("M4 HTTP: no thread for a client: " << e.what());
+      net::close_socket(socket);
+      clients.pop_back();
     }
-
-    close_sock(client);
   }
-
-  ::close(server_fd);
+  for (Client& client : clients) client.thread.join();
+  net::close_socket(listener);
 }
 
-#endif  // _WIN32
+// One request and its reply; the caller closes the socket.
+void M4HttpServer::serve(net::Socket client) {
+  std::string raw;
+  int const received = receive_request(client, raw, running);
+  if (raw.empty()) return;  // a port probe or a spare connection
+  HttpRequest req;
+  HttpResponse resp;
+  if (!admit_request(received, raw, req, resp)) {
+    std::string const text = format_response(resp);
+    sock_send(client, text.data(), text.size(), running);
+    drain_refused(client, running);
+    return;
+  }
+  if (req.is_websocket_upgrade && req.path == "/ws/preview" &&
+      !req.websocket_key.empty()) {
+    if (++preview_clients_ <= kMaxPreviews) {
+      serve_preview(client, req);
+      --preview_clients_;
+      return;
+    }
+    --preview_clients_;
+    resp.status = 503;
+    resp.status_text = "Service Unavailable";
+    resp.body = "Too many open previews";
+  } else {
+    try {
+      resp = handle_request(req);
+    } catch (const std::system_error&) {
+      // std::filesystem refuses a name that is not UTF-8.
+      resp.status = 400;
+      resp.status_text = "Bad Request";
+      resp.body = "Invalid file name";
+    }
+  }
+
+  FILE* file = nullptr;
+  if (resp.send_file && !resp.head_request) {
+    file = fopen(resp.file_path.c_str(), "rb");
+    if (!file) {
+      resp = HttpResponse{};
+      resp.status = 500;
+      resp.status_text = "Internal Server Error";
+      resp.content_type = "text/plain";
+      resp.body = "Cannot read the file";
+    }
+  }
+  std::string const text = format_response(resp);
+  bool sent = sock_send(client, text.data(), text.size(), running);
+  if (!file) return;
+  char buf[16384];
+  while (sent) {
+    size_t const n = fread(buf, 1, sizeof(buf), file);
+    if (n == 0) break;
+    sent = sock_send(client, buf, n, running);
+  }
+  fclose(file);
+}
+
+// Pushes the machine's frame about five times a second until the client
+// closes or the server stops.
+void M4HttpServer::serve_preview(net::Socket client, const HttpRequest& req) {
+  std::string const handshake =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Accept: " +
+      ws_accept_key(req.websocket_key) + "\r\n\r\n";
+  if (!sock_send(client, handshake.data(), handshake.size(), running)) return;
+  LOG_INFO("M4 HTTP: WebSocket preview client connected");
+  std::string in;
+  bool open = true;
+  while (open && running.load()) {
+    HttpResponse const frame = handle_preview(req);
+    if (frame.status == 200 && !ws_send(client, kWsBinary, frame.body, running))
+      break;
+    auto const next = Clock::now() + std::chrono::milliseconds(200);
+    while (open && running.load() && Clock::now() < next) {
+      if (!net::wait_readable(client, kStopCheckMs)) continue;
+      std::uint8_t buf[512];
+      net::IoResult const r = net::recv_some(client, buf, sizeof(buf));
+      if (r.status == net::IoStatus::kWouldBlock) continue;
+      open = r.status == net::IoStatus::kOk;
+      if (!open) break;
+      in.append(reinterpret_cast<const char*>(buf), r.bytes);
+      open = ws_answer(client, in, running);
+    }
+  }
+  LOG_INFO("M4 HTTP: WebSocket preview client disconnected");
+}

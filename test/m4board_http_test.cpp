@@ -13,6 +13,7 @@
 #include "emu_frame.h"
 #include "koncepcja.h"
 #include "m4board.h"
+#include "net_socket.h"
 #include "test_bridge_rom.h"
 
 #ifdef _WIN32
@@ -800,6 +801,134 @@ TEST_F(M4HttpTest, ConfigCgiRunCommand) {
   EXPECT_EQ(200, extract_status(resp));
 }
 
+TEST_F(M4HttpTest, CdFollowsTheRulesOfTheBoard) {
+  EXPECT_EQ(302, extract_status(http_get(port_, "/config.cgi?cd=/games")));
+  EXPECT_EQ("/games/", g_m4board.current_dir.get());
+  EXPECT_EQ(302, extract_status(http_get(port_, "/config.cgi?cd=/")));
+  EXPECT_EQ(302, extract_status(http_get(port_, "/config.cgi?cd2=games")));
+  EXPECT_EQ("/games/", g_m4board.current_dir.get());
+
+  EXPECT_EQ(0u, extract_body(http_get(port_, "/files")).find("/games/\n"));
+
+  EXPECT_EQ(404, extract_status(http_get(port_, "/config.cgi?cd=/nowhere/")));
+  EXPECT_EQ(404, extract_status(http_get(port_, "/config.cgi?cd=/test.bas")));
+  EXPECT_EQ(403, extract_status(http_get(port_, "/config.cgi?cd=/../")));
+  EXPECT_EQ("/games/", g_m4board.current_dir.get());
+}
+
+TEST_F(M4HttpTest, AnotherDriveIsRefusedByEveryRoute) {
+  for (const char* path : {"C:/x", "%5C%5Chost%5Cshare%5Cx"}) {
+    for (const char* route :
+         {"/config.cgi?rm=/", "/config.cgi?mkdir=/", "/config.cgi?cd=/",
+          "/download?path=/", "/config.cgi?rm=", "/download?path="}) {
+      EXPECT_EQ(403, extract_status(http_get(port_, std::string(route) + path)))
+          << route << path;
+    }
+  }
+  EXPECT_EQ(403, extract_status(http_get(port_, "/sd/C:/x")));
+  for (const char* name : {"C:/x", "\\\\host\\share\\x", "/C:x", "."}) {
+    auto resp = http_post(port_, "/", kMultipartType, multipart(name, "data"));
+    EXPECT_EQ(403, extract_status(resp)) << name;
+  }
+}
+
+// ── Several clients at once ──
+
+// A connection of the test's own that need not behave.
+class RawClient {
+ public:
+  explicit RawClient(int port, const std::string& request = "")
+      : fd_(net::connect_loopback(port, 2000)) {
+    send(request);
+  }
+  ~RawClient() { net::close_socket(fd_); }
+  RawClient(const RawClient&) = delete;
+  RawClient& operator=(const RawClient&) = delete;
+  void send(const std::string& data) {
+    if (data.empty()) return;
+    auto const r = net::send_some(
+        fd_, reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
+    EXPECT_EQ(data.size(), r.bytes);
+  }
+  // Reads until `end` has arrived, or to the end of the connection for "".
+  std::string read(const std::string& end = "") {
+    std::string got;
+    std::uint8_t buf[4096];
+    while (end.empty() || got.find(end) == std::string::npos) {
+      if (!net::wait_readable(fd_, 10000)) break;
+      auto const r = net::recv_some(fd_, buf, sizeof(buf));
+      if (r.status != net::IoStatus::kOk) break;
+      got.append(reinterpret_cast<const char*>(buf), r.bytes);
+    }
+    return got;
+  }
+
+ private:
+  net::Socket fd_;
+};
+
+static long long ms_since(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+// The bounds below are well under the seconds a silent or stalled client
+// used to cost, and well over what a loaded machine needs.
+TEST_F(M4HttpTest, SilentAndStalledClientsHoldUpNobody) {
+  std::filesystem::path const big = sd_dir_ / "big.bin";
+  std::ofstream(big, std::ios::binary) << std::string(32U << 20, 'x');
+  RawClient const silent(port_);
+  RawClient const half(port_, "GET /status HTTP/1.1\r\nHost: loc");
+  RawClient const stalled(
+      port_, "GET /sd/big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(200, extract_status(http_get(port_, "/status")));
+  EXPECT_LT(ms_since(start), 3000);
+
+  // The next test starts the server again.
+  start = std::chrono::steady_clock::now();
+  g_m4_http.stop();
+  EXPECT_LT(ms_since(start), 3000);
+  EXPECT_FALSE(g_m4_http.is_running());
+  std::filesystem::remove(big);
+}
+
+static std::string preview_request(int port, const std::string& origin) {
+  return "GET /ws/preview HTTP/1.1\r\nHost: localhost:" + std::to_string(port) +
+         "\r\nUser-Agent: Mozilla/5.0 (X11)\r\nConnection: keep-alive, "
+         "Upgrade\r\nUpgrade: WebSocket\r\nOrigin: " +
+         origin +
+         "\r\nSec-WebSocket-Version: 13\r\n"
+         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+}
+
+TEST_F(M4HttpTest, PreviewSocketOpensAndClosesBesideOtherRequests) {
+  RawClient ws(port_, preview_request(
+                          port_, "http://localhost:" + std::to_string(port_)));
+  std::string const reply = ws.read("\r\n\r\n");
+  EXPECT_EQ(101, extract_status(reply));
+  // The key and its answer are the example in RFC 6455, section 1.3.
+  EXPECT_NE(
+      std::string::npos,
+      reply.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+  EXPECT_EQ(200, extract_status(http_get(port_, "/status")));
+
+  // A masked ping "hi", then a masked close with code 1000.
+  ws.send(std::string("\x89\x82\x01\x02\x03\x04", 6) + char('h' ^ 1) +
+          char('i' ^ 2));
+  ws.send(std::string("\x88\x82\x00\x00\x00\x00\x03\xE8", 8));
+  // No machine is built here, so no picture comes in between.
+  EXPECT_EQ(std::string("\x8A\x02hi\x88\x02\x03\xE8", 8), ws.read());
+}
+
+TEST_F(M4HttpTest, PreviewSocketIsForOurOwnPage) {
+  RawClient ws(port_, preview_request(port_, "http://site.example"));
+  EXPECT_EQ(403, extract_status(ws.read()));
+}
+
 // ── Port mapping tests ──
 
 TEST(M4PortMappingTest, SetAndResolve) {
@@ -818,7 +947,7 @@ TEST(M4PortMappingTest, OverwriteExisting) {
   server.set_port_mapping(80, 8080, true);
   server.set_port_mapping(80, 9090, true);
   EXPECT_EQ(9090, server.resolve_host_port(80));
-  EXPECT_EQ(1u, server.port_mappings().size());
+  EXPECT_EQ(1u, server.get_port_mappings_snapshot().size());
 }
 
 TEST(M4PortMappingTest, RemoveMapping) {
@@ -828,7 +957,21 @@ TEST(M4PortMappingTest, RemoveMapping) {
   server.remove_port_mapping(80);
   EXPECT_EQ(80, server.resolve_host_port(80));    // back to default
   EXPECT_EQ(2323, server.resolve_host_port(23));  // still there
-  EXPECT_EQ(1u, server.port_mappings().size());
+  EXPECT_EQ(1u, server.get_port_mappings_snapshot().size());
+}
+
+TEST(M4PortMappingTest, ActiveFollowsTheSocket) {
+  M4HttpServer server;
+  server.set_port_mapping(80, 8080, true, /*active=*/true);
+  server.set_port_mapping(23, 2323, false, /*active=*/true);
+  auto active = [&server](size_t i) {
+    return server.get_port_mappings_snapshot().at(i).active;
+  };
+  server.set_host_port_inactive(8080);
+  EXPECT_FALSE(active(0));
+  EXPECT_TRUE(active(1));
+  server.set_all_ports_inactive();
+  EXPECT_FALSE(active(1));
 }
 
 // ── URL decode tests ──
@@ -889,4 +1032,27 @@ TEST(M4HttpServerTest, DoubleStart) {
   server.start(19081);                   // Should be no-op — already running
   EXPECT_EQ(first_port, server.port());  // Port unchanged
   server.stop();
+}
+
+// Port 65535 leaves the server no other port to try.
+TEST(M4HttpServerTest, StartsAgainAfterItFoundNoPort) {
+  ASSERT_TRUE(net::startup());
+  net::ListenResult const taken = net::listen_ipv4("127.0.0.1", 65535, 1);
+  M4HttpServer server;
+  EXPECT_FALSE(server.start(65535));
+  EXPECT_FALSE(server.is_running());
+  EXPECT_FALSE(server.start(65535));
+  EXPECT_TRUE(server.start(0));
+  EXPECT_GT(server.port(), 0);
+  server.stop();
+  net::close_socket(taken.socket);
+  net::cleanup();
+}
+
+TEST(M4HttpServerTest, AnUnusableBindAddressMeansThisMachineOnly) {
+  for (const char* address : {"", "localhost", "127.0.0.", "nonsense"}) {
+    M4HttpServer server;
+    EXPECT_TRUE(server.start(0, address)) << address;
+    EXPECT_EQ("127.0.0.1", server.bind_ip()) << address;
+  }
 }

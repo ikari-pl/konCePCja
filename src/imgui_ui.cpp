@@ -60,6 +60,7 @@ bool g_speedtest_open = false;
 #include "macos_menu.h"  // koncpc_restore_keyboard_focus
 #include "menu_actions.h"
 #include "menu_bridge.h"
+#include "net_socket.h"
 #include "plotter.h"
 #include "plotter_view.h"
 #include "quit_policy.h"
@@ -4657,14 +4658,13 @@ void imgui_render_options() {
 
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 80.0f);
         char sd_buf[512];
-        snprintf(sd_buf, sizeof(sd_buf), "%s", g_m4board.sd_root_path.c_str());
+        std::string const sd_path = g_m4board.sd_root_path;
+        snprintf(sd_buf, sizeof(sd_buf), "%s", sd_path.c_str());
         ImGui::InputText("##m4sd", sd_buf, sizeof(sd_buf),
                          ImGuiInputTextFlags_ReadOnly);
         ImGui::SameLine();
         if (ImGui::Button("Browse##m4sd")) {
-          const char* default_loc = g_m4board.sd_root_path.empty()
-                                        ? nullptr
-                                        : g_m4board.sd_root_path.c_str();
+          const char* default_loc = sd_path.empty() ? nullptr : sd_path.c_str();
           SDL_ShowOpenFolderDialog(
               file_dialog_callback,
               // NOLINTNEXTLINE(performance-no-int-to-ptr): intentional
@@ -4695,7 +4695,7 @@ void imgui_render_options() {
                                         : ImVec4(0.4f, 0.4f, 0.4f, 1.0f);
         ImGui::TextColored(led_color, "%s", active ? "SD Active" : "SD Idle");
         ImGui::SameLine(0, 16);
-        ImGui::TextDisabled("Dir: %s", g_m4board.current_dir.c_str());
+        ImGui::TextDisabled("Dir: %s", g_m4board.current_dir.get().c_str());
 
         int open_count = 0;
         for (auto& open_file : g_m4board.open_files) {
@@ -4707,7 +4707,7 @@ void imgui_render_options() {
           ImGui::TextDisabled("Last: %s", g_m4board.last_filename.c_str());
         }
         if (g_m4board.cmd_count > 0) {
-          ImGui::Text("Commands: %d", g_m4board.cmd_count);
+          ImGui::Text("Commands: %d", g_m4board.cmd_count.load());
         }
 
         // Network status
@@ -4749,6 +4749,11 @@ void imgui_render_options() {
               "  Windows: needs admin\n"
               "Falls back to 127.0.0.1 if the address is unavailable.");
         }
+        if (!CPC.m4_bind_ip.empty() && CPC.m4_bind_ip != "localhost" &&
+            !net::is_ipv4(CPC.m4_bind_ip)) {
+          ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
+                             "Not an IP address: 127.0.0.1 will be used");
+        }
 
         if (g_m4_http.is_running()) {
           ImGui::TextColored(ImVec4(0.2f, 0.9f, 0.2f, 1.0f),
@@ -4769,8 +4774,10 @@ void imgui_render_options() {
           ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
                              "HTTP server stopped");
           ImGui::SameLine();
-          if (ImGui::SmallButton("Start##m4http")) {
-            g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip);
+          if (ImGui::SmallButton("Start##m4http") &&
+              !g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip)) {
+            imgui_toast_error("The M4 web server found no free port from " +
+                              std::to_string(CPC.m4_http_port) + " up");
           }
         }
 
