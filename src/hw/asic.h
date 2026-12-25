@@ -75,6 +75,8 @@ void asic_set_plugged(const Device* dev, int on);
 /* Is the video half live (the ASIC is plugged: model 3)? Gates the Plus path.
  */
 int asic_vid_active(const Device* dev);
+/* Is the ASIC on the board (a Plus)? */
+int asic_plugged(const Device* dev);
 
 /* Is the register page unlocked? (Plus cartridge RMR2 low-ROM remap is live
  * only once the firmware knocks the ASIC open.) Read by the memory Device. */
@@ -185,12 +187,13 @@ int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out);
 int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
                         int phase);
 /* Nonzero when the register page would claim &4000-&7FFF accesses right now
- * (plugged, unlocked, paged in) — the cheap pre-test the Fast tier's write
- * filter uses before deciding whether a write needs render catch-up. */
+ * (plugged and paged in, locked or not) — the cheap pre-test the Fast tier's
+ * write filter uses before deciding whether a write needs render catch-up. */
 int asic_page_armed(const Device* dev);
-/* HSYNC begins on frame scanline `line`: fires the programmable raster
- * interrupt when that is its line, as asic_irq does per cycle. */
-void asic_batch_hsync_rise(const Device* dev, uint16_t line);
+/* Raise the raster source (vector IVR | 6, DCSR bit 7): for the Fast tier as
+ * HSYNC begins on the programmed line, and for the Gate Array, which hands its
+ * 52-line interrupt over at the acknowledge. Does nothing when unplugged. */
+void asic_raster_request(const Device* dev);
 /* Current INT assertion (PRI or a DMA channel flag). */
 int asic_irq_asserted(const Device* dev);
 /* The CPU's interrupt acknowledge: returns the IM2 vector the ASIC drives

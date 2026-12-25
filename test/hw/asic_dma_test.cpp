@@ -13,6 +13,7 @@
 
 #include "hw/asic.h"
 #include "hw/board.h"
+#include "hw/gate_array.h"
 #include "hw/psg.h"
 
 namespace {
@@ -43,17 +44,20 @@ Device ram_device(Ram* s) {
 struct Hsync {
   int t;
   int period;
-  int lines_per_frame = 0;  // 0 = no wrap (frame_line grows monotonically)
-  int start = 0;            // where in the line HSYNC begins
+  int lines_per_frame = 0;       // 0 = no wrap (frame_line grows monotonically)
+  int start = 0;                 // where in the line HSYNC begins
+  const Device* asic = nullptr;  // for its raster interrupt's line
 };
 void hsync_tick(void* self, const Bus*, Bus* out) {
   Hsync* h = static_cast<Hsync*>(self);
   const int at = h->t % h->period;
   out->vid.hsync = at >= h->start && at < h->start + 4;
-  // Drive the frame scanline too, as the real CRTC does — the ASIC's PRI counts
-  // off VidBus.frame_line (one per scanline from frame top), not raw HSYNCs.
+  // Drive the frame scanline too, and say when it is the raster interrupt's, as
+  // the real CRTC does.
   const int lpf = h->lines_per_frame > 0 ? h->lines_per_frame : 1000000;
   out->vid.frame_line = static_cast<uint16_t>((h->t / h->period) % lpf);
+  const int pri = h->asic ? asic_vid_pri_line(h->asic) : 0;
+  out->vid.raster = pri != 0 && out->vid.frame_line == pri;
   h->t++;
 }
 size_t hsync_size(const void*) { return sizeof(Hsync); }
@@ -137,6 +141,7 @@ TEST(AsicDma, FetchesListWritesPsgAdvancesSource) {
   board_add(&board, pdev);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -189,6 +194,7 @@ TEST(AsicDma, PauseDelaysTheNextFetch) {
   board_add(&board, pdev);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -240,6 +246,7 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
   board_add(&board, pdev);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -284,6 +291,7 @@ TEST(AsicDma, PriRaisesIrqAtScanline) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -319,6 +327,7 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);
@@ -351,6 +360,7 @@ TEST(AsicDma, PriFiresAtTheLinesHsync) {
   board_init(&board);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);
@@ -379,6 +389,7 @@ TEST(AsicDma, PriLineZeroDefersToGateArray) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);  // pri_line stays 0 (never written)
@@ -404,6 +415,7 @@ TEST(AsicDma, PriReArmsEachFrame) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);
@@ -452,6 +464,7 @@ struct DmaRig {
     board_add(&board, pdev);
     board_add(&board, adev);
     board_add(&board, hsync_device(&hs));
+    hs.asic = &adev;
     board_reset(&board);
     asic_set_plugged(&adev, 1);
     unlock(&board);
@@ -681,6 +694,45 @@ TEST(AsicAck, RasterFirstThenDmaOnTheNextAck) {
     EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0)
         << "a DMA ack resets DCSR bit 7";
     EXPECT_FALSE(r.irq_on(fast));
+  }
+}
+
+// The Gate Array's 52-line interrupt is a raster source too: with a DMA
+// interrupt waiting beside it, the acknowledge serves the raster (vector | 6,
+// DCSR bit 7) and leaves the DMA one, so neither is lost.
+TEST(AsicAck, The52LineRequestIsServedBeforeADma) {
+  for (const bool fast : {false, true}) {
+    SCOPED_TRACE(fast ? "fast" : "per-cycle");
+    std::vector<uint8_t> gmem(ga_state_size());
+    Device gdev = ga_init(gmem.data());
+    DmaRig r;
+    ga_attach_asic(&gdev, &r.adev);
+    // The Gate Array before the ASIC, as on the machine's board.
+    board_init(&r.board);
+    board_add(&r.board, ram_device(&r.ram));
+    board_add(&r.board, gdev);
+    board_add(&r.board, r.pdev);
+    board_add(&r.board, r.adev);
+    r.put16(0x8000, kIntStop);
+    pgwrite(&r.board, 0x6805, 0x31);
+    r.start_ch0(0x8000);
+    // One HSYNC by hand runs the list; then the 52-line request.
+    r.board.bus.vid.hsync = true;
+    r.run(40);
+    ASSERT_TRUE(r.dma_int0());
+    ga_poke_counters(&gdev, 0, 0, 1);
+    auto acknowledge = [&]() -> uint8_t {
+      if (!fast) return ack(&r.board);
+      ga_batch_int_ack(&gdev);
+      return asic_batch_int_ack(&r.adev);
+    };
+    EXPECT_EQ(acknowledge(), 0x36) << "raster first";
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0x80);
+    EXPECT_TRUE(r.dma_int0()) << "the DMA source still waits";
+    r.board.bus = bus_resting();
+    r.run(2);
+    EXPECT_EQ(acknowledge(), 0x34) << "then DMA channel 0";
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0);
   }
 }
 

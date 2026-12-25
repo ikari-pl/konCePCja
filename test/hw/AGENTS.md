@@ -18,9 +18,9 @@ run on real hardware.
 | `z80_fuse_test.cpp` | Runs the FUSE corpus (`fuse/tests.in`, `fuse/tests.expected`) against our Z80: 1356 single-instruction cases pinning registers, memory and T-states. |
 | `z80_singlestep_test.cpp` | Runs the SingleStepTests JSON corpus in `sst/`; covers the Q latch and block I/O flags that FUSE cannot reach. |
 | `z80_test.cpp`, `z80_timing_test.cpp`, `z80_ccop_sweep_test.cpp`, `z80_blockio_flags_test.cpp`, `z80_batch_int_test.cpp`, `z80_batch_mem_test.cpp` | Z80 behaviour, CPC-stretched instruction timing (a table sweep of nearly every opcode), and equivalence of the batch engine with the per-cycle board. |
-| `crtc_test.cpp`, `crtc_quirks_test.cpp`, `crtc_types_test.cpp`, `gate_array_test.cpp`, `video_test.cpp`, `memory_test.cpp`, `ppi_test.cpp`, `psg_test.cpp`, `ppi_psg_test.cpp` | The core chips. |
+| `crtc_test.cpp`, `crtc_quirks_test.cpp`, `crtc_rules_test.cpp`, `crtc_types_test.cpp`, `gate_array_test.cpp`, `video_test.cpp`, `memory_test.cpp`, `ppi_test.cpp`, `psg_test.cpp`, `ppi_psg_test.cpp` | The core chips. |
 | `psg_output_test.cpp` | The PSG device and its output stage (`src/subcycle/psg_output.h`) against ayumi (`vendor/ayumi/ayumi.c`, compiled into this file only, inside a namespace): loudness per volume, tone, noise and envelope, a replayed sample's waveform. |
-| `asic_test.cpp`, `asic_dma_test.cpp`, `plus_cart_boot_test.cpp`, `plus_rmr2_mode_test.cpp` | The 6128+ ASIC (the Plus's custom chip), its DMA, and booting the Plus system cartridge. |
+| `asic_test.cpp`, `asic_dma_test.cpp`, `plus_cart_boot_test.cpp`, `plus_rmr2_mode_test.cpp`, `plus_raster_int_test.cpp` | The 6128+ ASIC (the Plus's custom chip), its DMA, and booting the Plus system cartridge. |
 | `crtc_scroll_test.cpp` | Plus vertical scroll, including row timing, splits, snapshots and ASIC disable. |
 | `fdc_test.cpp`, `fdc_flux_write_test.cpp`, `flux_test.cpp`, `a2r_test.cpp`, `flux_synth.h` | Disc controller and flux media. `flux_synth.h` builds MFM tracks and SCP containers for tests. |
 | `tape_test.cpp`, `tape_acid_test.cpp`, `tape_fastload_probe_test.cpp` | Cassette deck. The acid test loads a firmware-format CDT through the real firmware. The probe file is a scratch investigation that prints PCs, not an assertion test. |
@@ -28,7 +28,7 @@ run on real hardware.
 | `board_smoke_test.cpp`, `machine_test.cpp`, `boot_test.cpp`, `probe_test.cpp`, `instr_trace_hook_test.cpp` | The board and the `Machine` object: boot, key and video/audio API, the bus probe (breakpoints and watches), the instruction trace hook. |
 | `state_roundtrip_test.cpp`, `snapshot_chunks_test.cpp`, `record_replay_test.cpp`, `differential_harness_test.cpp`, `diff_harness.h` | Saved-state and determinism guards. `diff_harness.h` hashes the framebuffer and all device state so two machines can be compared. |
 | `asic_dma_v3.kcdv.z` | Zlib-compressed bus handover from 6280d2fa. `SnapshotChunks.KcdvV3MigratesTheOldBus` loads each of 15 consecutive v3 board states, from before BUSRQ through BUSAK release. |
-| `fast_tier_machine_test.cpp`, `fast_video_chain_test.cpp`, `fast_video_render_test.cpp`, `tier_peripheral_matrix_test.cpp`, `irq_banking_invariants_test.cpp` | The run tiers (Faithful, Wake, Fast, Soldered): lockstep with the per-cycle board, and invariants across tiers. |
+| `fast_tier_machine_test.cpp`, `hsync_width_test.cpp`, `fast_video_chain_test.cpp`, `fast_video_render_test.cpp`, `tier_peripheral_matrix_test.cpp`, `irq_banking_invariants_test.cpp` | The run tiers (Faithful, Wake, Fast, Soldered): lockstep with the per-cycle board, and invariants across tiers. |
 
 ## Subdirectories
 | Directory | Purpose |

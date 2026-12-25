@@ -76,6 +76,15 @@ Pure functions: `vid_byte_addr`, `vid_decode_mode0/1/2`, `vid_ink_rgb`. The rend
 `tick(in,out)` watches palette/mode I/O and, on DISPEN char cycles, fetches + decodes
 into a framebuffer. Caller-owned framebuffer + no-heap state.
 
+## Where the picture stands
+
+The monitor does not see the CRTC's HSYNC but the Gate Array's sync, which begins two
+characters into it and lasts at most four. So the canvas's left edge comes 14 characters
+after HSYNC **begins** (`kHsyncCol`), and R3 does not move the picture as long as HSYNC
+lasts six characters or more. An HSYNC longer than 14 reaches into the canvas and is
+black there. Below six, each character less moves the picture right by half of one
+(ACCC 14.4); the canvas steps by whole characters, so 5 stands like 6 and 3 like 4.
+
 ## Batch contract (RunTier::Fast)
 
 - **Catch-up renderer**: keeps `rendered_until`; renders CRTC characters in

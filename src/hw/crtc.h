@@ -95,12 +95,13 @@ typedef struct CrtcCharView {
   uint8_t levels;      /* bit0 hsync, bit1 vsync, bit2 dispen (post-char) */
   uint8_t edges;       /* CrtcEdgeKind bitmask of this char's transitions */
   uint8_t mode;        /* chain-stamped GA mode (left 0 by crtc_advance_view) */
-  uint16_t frame_line; /* post-char frame scanline (the ASIC PRI/split ref) */
+  uint16_t frame_line; /* post-char frame scanline */
 } CrtcCharView;
 enum : std::uint8_t {
   CRTC_LVL_HSYNC = 1,
   CRTC_LVL_VSYNC = 2,
   CRTC_LVL_DISPEN = 4,
+  CRTC_LVL_RASTER = 8, /* set with an HSYNC rise: &6800 matches this line */
 };
 
 /* Advance `chars` characters filling one view each — the superset of

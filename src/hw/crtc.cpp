@@ -19,17 +19,32 @@
 
 namespace {
 
-// The v1 blob stored a zeroed ASIC pointer. Use its slot for the scanline
-// latch and the difference between the ASIC and CRTC row counters. This
-// keeps the split fields at their original offsets on 32- and 64-bit hosts.
-struct alignas(const Device*) Scroll {
-  uint16_t rows = 0;  // modulo the 14-bit MA address space
-  uint8_t line = 0;
+// The v1 blob stored a zeroed ASIC pointer. Its slot holds the scanline latch
+// of the Plus scroll and the difference between the ASIC and CRTC row counters
+// (v2), and the latches of v3. This keeps the state's size and the fields after
+// it where they were, on 32- and 64-bit hosts alike.
+struct alignas(const Device*) Slot {
+  uint16_t scroll_rows = 0;  // modulo the 14-bit MA address space
+  uint8_t scroll_line = 0;
+  uint8_t latches = 0;  // LatchBits, and the frame counter
+#if UINTPTR_MAX > 0xFFFFFFFF
   // Reset copies the entire slot into the replay hash. Make the spare
   // bytes explicit so MSVC cannot copy padding from a temporary.
-  uint8_t reserved[sizeof(const Device*) - sizeof(rows) - sizeof(line)]{};
+  uint8_t reserved[4]{};
+#endif
 };
-static_assert(sizeof(Scroll) == sizeof(const Device*));
+static_assert(sizeof(Slot) == sizeof(const Device*));
+
+enum LatchBits : uint8_t {
+  kFrameCount = 0x1F,    // frames, modulo 32 (type 3: STATUS 2 bit 3)
+  kSideBorder = 0x20,    // C0 has met R1; until the next line starts
+  kBottomBorder = 0x40,  // C4 has met R6; until the next frame starts
+  kVsyncPartial = 0x80,  // type 0: VSYNC began within the line, which does
+                         // not count towards its width
+};
+
+// Set in hsw while the width counter runs past R3 to its wrap (types 1/2).
+constexpr uint8_t kHswPast = 0x80;
 
 struct crtc_state {
   uint8_t reg[18] = {0};
@@ -49,16 +64,17 @@ struct crtc_state {
       false;  // "vcc == R7 at the last check" — edge-detects VSYNC starts
   bool dispen = false;
   bool lpen_prev = false;  // previous cycle's LPEN strobe (edge detect)
-  uint16_t ma_row = 0;     // char-row base address
+  uint16_t ma_row = 0;     // address of the scanline's first character
   uint16_t ma = 0;         // current memory address
-  Scroll scroll{};
+  Slot slot{};
 
   // The Plus ASIC supplies the split line and address at display end.
   // Check the latched line at the scanline boundary, so
   // a program may re-arm the split mid-frame for a second one.
   uint16_t scanline = 0;         // frame scanline counter (reset at frame top)
   bool plus_split = false;       // a nonzero split line was latched
-  uint16_t split_sl_snap = 0;    // latched split_line
+  uint8_t split_sl_snap = 0;     // latched split_line
+  uint16_t ma_next = 0;          // address the next scanline starts at (VMA')
   uint16_t split_addr_snap = 0;  // latched split_addr
 
   const Device* asic = nullptr;  // live board wiring, outside the saved state
@@ -109,30 +125,101 @@ uint8_t disp_skew(const crtc_state* c) {
   return s;
 }
 
+// The last scanline of the char row. The 6845 compares for equality, so an R9
+// written below the raster counter lets it run to 31 and wrap; the ASIC's CRTC
+// (type 3) cannot overflow (ACCC 10.3.4).
+bool row_ends(const crtc_state* c) {
+  return c->type == 3 ? c->ra >= c->reg[9] : c->ra == c->reg[9];
+}
+
+// The scanline as the Plus ASIC's comparators see it: VC and the low three
+// bits of RC side by side (Arnold V specs, &6800 and &6801), so with R9 below 7
+// some values never come. The count goes on through the first eight lines of
+// the vertical adjust.
+int asic_line(const crtc_state* c) {
+  const int row = c->in_vta && c->type == 3 ? c->vcc + 1 : c->vcc;
+  return (row << 3) | (c->ra & 7);
+}
+
+// &6800 matches this scanline. Never within the vertical adjust.
+bool raster_matches(const crtc_state* c) {
+  const uint8_t pri = c->asic ? asic_vid_pri_line(c->asic) : 0;
+  return pri != 0 && !c->in_vta && (asic_line(c) & 0x1FF) == pri;
+}
+
+// The two status registers of the ASIC's CRTC, read as R10 and R11 (ACCC
+// 21.3.4). Most bits mark one character, HCC, by going to 0.
+uint8_t asic_status1(const crtc_state* c) {
+  const int hcc = c->hcc;
+  const uint8_t r0 = c->reg[0];
+  const bool last = hcc == r0;
+  uint8_t s = 0x40;
+  if (last) s |= 0x01;
+  if (hcc != r0 / 2) s |= 0x02;
+  if (hcc != c->reg[1] - 1 || r0 < c->reg[1]) s |= 0x04;
+  if (hcc != c->reg[2]) s |= 0x08;
+  if (hcc != c->reg[2] + hsync_width(c)) s |= 0x10;
+  // The VSYNC's last line; with a height of 0 (16 lines) its first fifteen.
+  const uint8_t high = static_cast<uint8_t>(c->reg[3] >> 4);
+  const bool vsync_mark = high ? c->vsw == high - 1 : c->vsw < 15;
+  if (!c->in_vsync || !vsync_mark) s |= 0x20;
+  // The video address is about to carry out of its low byte.
+  const bool carry =
+      last ? (c->ma_next & 0xFF) == 0 : ((c->ma_row + hcc) & 0xFF) == 0xFF;
+  if (!carry) s |= 0x80;
+  return s;
+}
+uint8_t asic_status2(const crtc_state* c) {
+  const bool last_line = c->ra == c->reg[9];
+  const bool row_end = last_line && c->hcc == c->reg[0];
+  uint8_t s = 0x10;
+  if (!row_end || c->vcc != c->reg[4]) s |= 0x01;
+  if (!row_end || c->vcc != c->reg[6] - 1) s |= 0x02;
+  if (!row_end || c->vcc != c->reg[7] - 1) s |= 0x04;
+  if (c->slot.latches & 0x10) s |= 0x08;  // 16 frames 0, 16 frames 1
+  if (!last_line) s |= 0x20;
+  if (row_end || (c->ra == 0 && c->hcc != c->reg[0])) s |= 0x80;
+  return s;
+}
+
 // Register read (&BFxx on all types; &BExx too on type 3). Readable windows:
-// types 0/3: R12-R17; types 1/2: R14-R17 (R12/13 write-only); type 1
-// additionally answers 0xFF for R31. Everything else reads 0.
+// type 0: R12-R17; types 1/2: R14-R17 (R12/13 write-only); type 1
+// additionally answers 0xFF for R31. Everything else reads 0. Type 3 decodes
+// only three bits of the register number (ACCC 21.2.3).
 uint8_t read_reg(const crtc_state* c) {
   const uint8_t reg = c->reg_select;
-  const uint8_t lo = (c->type == 1 || c->type == 2) ? 14 : 12;
+  if (c->type == 3) {
+    switch (reg & 7) {
+      case 0:
+      case 1:
+        return c->reg[16 + (reg & 1)];
+      case 2:
+        return asic_status1(c);
+      case 3:
+        return asic_status2(c);
+      default:
+        return c->reg[8 + (reg & 7)];  // R12-R15
+    }
+  }
+  const uint8_t lo = c->type == 0 ? 12 : 14;
   if (reg >= lo && reg <= 17) return c->reg[reg];
   if (c->type == 1 && reg == 31) return 0xFF;
   return 0;
 }
 
 // Type 1 (UM6845R) status register at &BExx: bit 5 = vertical blanking (the row
-// counter has left the displayed area). Bit 6 (LPEN strobe) not modeled.
+// counter has met R6 in this frame). Bit 6 (LPEN strobe) not modeled.
 uint8_t status_reg(const crtc_state* c) {
-  return (c->vcc >= c->reg[6]) ? 0x20 : 0x00;
+  return (c->slot.latches & kBottomBorder) ? 0x20 : 0x00;
 }
 
 // Evaluate the "vcc == R7" VSYNC trigger with edge semantics (mirrors the
 // legacy r7match): VSYNC starts when the equality BECOMES true — at a row
 // change or at an R7 write — and never retriggers while a VSYNC is already
-// running.
+// running. Type 3 looks only as a row starts, so each look is a new edge.
 void check_vsync_start(crtc_state* c) {
   const bool match = (c->vcc == c->reg[7]);
-  if (match && !c->r7match && !c->in_vsync) {
+  if (match && (!c->r7match || c->type == 3) && !c->in_vsync) {
     c->in_vsync = true;
     c->vsw = 0;
   }
@@ -178,8 +265,13 @@ void snapshot_split(crtc_state* c) {
 uint8_t vscroll_ra(const crtc_state* c) {
   // A write that lowers R9 below RA leaves RA counting up to 31. Without
   // a scroll the actual five-bit counter must reach the bus unchanged.
-  if (!c->scroll.line) return c->ra;
-  return static_cast<uint8_t>((c->ra + c->scroll.line) % (c->reg[9] + 1));
+  if (!c->slot.scroll_line) return c->ra;
+  return static_cast<uint8_t>((c->ra + c->slot.scroll_line) % (c->reg[9] + 1));
+}
+
+void clear_scroll(crtc_state* c) {
+  c->slot.scroll_rows = 0;
+  c->slot.scroll_line = 0;
 }
 
 struct FetchOffset {
@@ -187,26 +279,33 @@ struct FetchOffset {
   uint8_t ra;
 };
 FetchOffset vscroll_fetch(const crtc_state* c) {
-  if ((!c->scroll.line && !c->scroll.rows) || !c->asic ||
+  if ((!c->slot.scroll_line && !c->slot.scroll_rows) || !c->asic ||
       !asic_vid_active(c->asic))
     return {0, c->ra};
-  return {static_cast<uint16_t>(c->scroll.rows * c->reg[1]), vscroll_ra(c)};
+  return {static_cast<uint16_t>(c->slot.scroll_rows * c->reg[1]),
+          vscroll_ra(c)};
 }
 // Finish the old line with its latched scroll before sampling the next.
 void advance_vscroll(crtc_state* c, bool split_here) {
   if (split_here) {
-    c->scroll.rows = 0;
-  } else if (!c->in_vta && c->scroll.line) {
+    c->slot.scroll_rows = 0;
+  } else if (!c->in_vta && c->slot.scroll_line) {
     // Count the displayed R9, then subtract the CRTC's own row change.
-    const bool shown_step = vscroll_ra(c) == c->reg[9];
-    const bool row_step = c->ra == c->reg[9];
-    c->scroll.rows = static_cast<uint16_t>(
-        (c->scroll.rows + shown_step - row_step) & 0x3FFF);
+    // Neither moves on in a line that never meets R1.
+    const bool meets_r1 = c->reg[1] <= c->reg[0];
+    const bool shown_step = meets_r1 && vscroll_ra(c) == c->reg[9];
+    const bool row_step = meets_r1 && row_ends(c);
+    c->slot.scroll_rows = static_cast<uint16_t>(
+        (c->slot.scroll_rows + shown_step - row_step) & 0x3FFF);
   }
   if (c->asic && asic_vid_active(c->asic))
-    asic_vid_scroll(c->asic, nullptr, &c->scroll.line);
+    asic_vid_scroll(c->asic, nullptr, &c->slot.scroll_line);
   else
-    c->scroll = {};
+    clear_scroll(c);
+}
+
+uint16_t start_address(const crtc_state* c) {
+  return static_cast<uint16_t>(((c->reg[12] << 8) | c->reg[13]) & 0x3FFF);
 }
 
 void crtc_newframe(crtc_state* c) {
@@ -215,49 +314,80 @@ void crtc_newframe(crtc_state* c) {
   c->in_vta = false;
   c->vta = 0;
   c->scanline = 0;
-  c->scroll.rows = 0;
-  c->ma_row = static_cast<uint16_t>(((c->reg[12] << 8) | c->reg[13]) & 0x3FFF);
+  c->slot.scroll_rows = 0;
+  c->ma_next = start_address(c);
+  // The border below the picture ends here and nowhere else.
+  const uint8_t frame = static_cast<uint8_t>(c->slot.latches + 1);
+  c->slot.latches =
+      static_cast<uint8_t>((c->slot.latches & ~(kBottomBorder | kFrameCount)) |
+                           (frame & kFrameCount));
   check_vsync_start(c);  // R7 == 0 edge case
 }
 
-// Advance to the next char row, or restart the frame.
-void crtc_newrow(crtc_state* c) {
-  c->ma_row =
-      static_cast<uint16_t>((c->ma_row + c->reg[1]) & 0x3FFF);  // += R1 per row
-  if (c->vcc == c->reg[4]) {  // end of vertical total
-    if (c->reg[5] != 0) {
-      c->in_vta = true;
-      c->vta = 0;
-      return;
-    }  // run R5 adjust scanlines
-    crtc_newframe(c);
-    return;
-  }
+void next_row(crtc_state* c) {
   c->vcc = static_cast<uint8_t>((c->vcc + 1) & 0x7F);  // 7-bit row counter
   check_vsync_start(c);                                // VSYNC starts at row R7
 }
 
+// Advance to the next char row, or restart the frame.
+void crtc_newrow(crtc_state* c) {
+  if (c->vcc == c->reg[4]) {  // end of vertical total
+    if (c->reg[5] == 0) {
+      crtc_newframe(c);
+      return;
+    }
+    c->in_vta = true;  // run R5 adjust scanlines
+    c->vta = 0;
+    // The 6845s number them as one more row, the ASIC's CRTC stays in R4.
+    if (c->type == 3) return;
+  }
+  next_row(c);
+}
+
+// The next scanline of the vertical total adjust (ACCC 11.2.1): R5 lines, over
+// which the raster counter goes on. Types 1/2 count them apart, so there the
+// raster wraps at R9 and rows go by; the others count them with the raster.
+void adjust_newscanline(crtc_state* c) {
+  if (++c->vta >= c->reg[5]) {
+    crtc_newframe(c);
+  } else if ((c->type == 1 || c->type == 2) && c->ra == c->reg[9]) {
+    c->ra = 0;
+    next_row(c);
+  } else {
+    c->ra = static_cast<uint8_t>((c->ra + 1) & 0x1F);
+  }
+}
+
+// The row counter meets R6: border until the next frame. Type 3 compares as a
+// scanline starts, the others all along it (ACCC 18.2).
+void check_bottom_border(crtc_state* c) {
+  if (c->vcc == c->reg[6]) c->slot.latches |= kBottomBorder;
+}
+
 void crtc_newscanline(crtc_state* c) {
-  const uint8_t last_line = static_cast<uint8_t>(c->scanline);
   // Plus split: newscanline sets up the NEXT scanline, so advance the frame
   // counter and apply the split if the line that just finished matched.
-  c->scanline = static_cast<uint16_t>(c->scanline + 1);
   // The split takes effect on the line AFTER the programmed one (a GX4000
   // photo, zakcpc tools/emu/tests/split_line_photo.asm: a split at line 96
-  // leaves line 96 showing the old address; AceDL agrees).
+  // leaves line 96 showing the old address; AceDL agrees). The comparator has
+  // eight bits, so the line's number wraps at 256; past the first eight lines
+  // of the vertical adjust there is none.
   // Retain the captured address even if this line restarts the frame.
-  const bool split_here = c->plus_split && last_line == c->split_sl_snap;
+  const bool split_here = c->plus_split && (!c->in_vta || c->ra <= 7) &&
+                          (asic_line(c) & 0xFF) == c->split_sl_snap;
   const uint16_t split_addr = c->split_addr_snap;
+  c->scanline = static_cast<uint16_t>(c->scanline + 1);
 
   advance_vscroll(c, split_here);
-  if (c->in_vsync) {  // VSYNC width is measured in scanlines (per-type,
-                      // §helpers)
+  // VSYNC width is measured in scanlines (per-type, §helpers).
+  if (c->slot.latches & kVsyncPartial) {
+    c->slot.latches &= static_cast<uint8_t>(~kVsyncPartial);
+  } else if (c->in_vsync) {
     if (++c->vsw >= vsync_width(c)) c->in_vsync = false;
   }
-  const bool adjusting = c->in_vta;
-  if (adjusting) {  // vertical total adjust: R5 extra scanlines, then restart
-    if (++c->vta >= c->reg[5]) crtc_newframe(c);
-  } else if (c->ra == c->reg[9]) {  // last scanline of the char row
+  if (c->in_vta) {
+    adjust_newscanline(c);
+  } else if (row_ends(c)) {  // last scanline of the char row
     c->ra = 0;
     crtc_newrow(c);
   } else {
@@ -268,35 +398,74 @@ void crtc_newscanline(crtc_state* c) {
   // Type 1 (UM6845R) quirk: while the FIRST char row is displayed (vcc == 0),
   // the start address is re-read from R12/R13 at every scanline — mid-row-0
   // writes shift the rest of the row. Other types latch it once, at frame
-  // start.
-  if (c->type == 1 && c->vcc == 0 && !adjusting)
-    c->ma_row =
-        static_cast<uint16_t>(((c->reg[12] << 8) | c->reg[13]) & 0x3FFF);
-  // The split base wins over the per-row += R1, the type-1 reload and a frame
-  // restart: with the split on a frame's last line a GX4000 begins the next
-  // frame at the split's address, not at R12/R13 (a video).
-  if (split_here) c->ma_row = split_addr;
+  // start. The adjust row after a frame of one row does the same (ACCC 11.2.4).
+  if (c->type == 1 &&
+      (c->vcc == 0 || (c->in_vta && c->vcc == 1 && c->reg[4] == 0)))
+    c->ma_next = start_address(c);
+  // The split base wins over the row's own address, the type-1 reload and a
+  // frame restart: with the split on a frame's last line a GX4000 begins the
+  // next frame at the split's address, not at R12/R13 (a video).
+  if (split_here) c->ma_next = split_addr;
+  c->ma_row = c->ma_next;
+  c->slot.latches &= static_cast<uint8_t>(~kSideBorder);
+  if (c->type == 3) check_bottom_border(c);
+}
+
+// Whether the row has a picture at all. Type 1 shows none while R6 is 0,
+// whatever the row (ACCC 18.2.3).
+bool row_shown(const crtc_state* c, uint8_t skew) {
+  return skew != 0xFF && !(c->slot.latches & kBottomBorder) &&
+         (c->type != 1 || c->reg[6] != 0);
+}
+
+// HSYNC, at one character. R2 is not looked at while one is running, or a line
+// shorter than its width would hold it for ever (ACCC 15.3.1). Only where it
+// ends exactly on R2 do the types differ (ACCC 15.3): type 0 ends it, types 1
+// and 2 count on past R3 to the counter's wrap, and type 3 starts the next one.
+void hsync_char(crtc_state* c) {
+  const uint8_t width = hsync_width(c);  // 0 on types 0/1: never starts
+  const bool at_r2 = c->hcc == c->reg[2] && width != 0;
+  if (!c->in_hsync) {
+    c->in_hsync = at_r2;
+    if (at_r2) c->hsw = 0;
+    return;
+  }
+  ++c->hsw;
+  if (c->hsw & kHswPast) {
+    if ((c->hsw & 0x0F) == 0) c->hsw = 0;
+    return;
+  }
+  if (c->hsw < width) return;
+  if (!at_r2 || c->type == 0) {
+    c->in_hsync = false;
+  } else if (c->type == 3 || c->hsw >= 16) {
+    c->hsw = 0;
+  } else {
+    c->hsw |= kHswPast;
+  }
 }
 
 // One 1 MHz character cycle.
 void crtc_char(crtc_state* c) {
   if (c->hcc == split_char(c)) snapshot_split(c);  // Plus: the display ends
 
-  const uint8_t hwidth = hsync_width(c);  // 0 on types 0/1 → HSYNC never starts
-  if (c->hcc == c->reg[2] && hwidth != 0) {  // HSYNC starts at char R2
-    c->in_hsync = true;
-    c->hsw = 0;
-  } else if (c->in_hsync) {
-    if (++c->hsw >= hwidth) c->in_hsync = false;
-  }
+  hsync_char(c);
 
   c->ma = static_cast<uint16_t>((c->ma_row + c->hcc) & 0x3FFF);
-  // Display window, shifted right by the R8 DISPTMG skew (types 0/3); skew 3
-  // blanks the display entirely. MA is NOT skewed — only the enable is delayed.
+  // At R1, on a row's last scanline, the address becomes the next row's. A
+  // line that never meets R1 leaves it, and the row is shown again (ACCC
+  // 17.1). Type 3 leaves it through the vertical adjust.
+  if (c->hcc == c->reg[1] && row_ends(c) && (!c->in_vta || c->type != 3))
+    c->ma_next = c->ma;
+  // The display window: on from the line's start, off for good at R1, both
+  // shifted right by the R8 DISPTMG skew (types 0/3); skew 3 blanks the
+  // display entirely. MA is NOT skewed — only the enable is delayed.
   const uint8_t skew = disp_skew(c);
-  c->dispen = (skew != 0xFF) && (c->hcc >= skew) &&
-              (c->hcc < static_cast<int>(skew) + c->reg[1]) &&
-              (c->vcc < c->reg[6]);
+  if (c->hcc == static_cast<int>(skew) + c->reg[1])
+    c->slot.latches |= kSideBorder;
+  if (c->type != 3) check_bottom_border(c);
+  c->dispen =
+      row_shown(c, skew) && !(c->slot.latches & kSideBorder) && c->hcc >= skew;
 
   if (c->hcc == c->reg[0]) {  // end of scanline (equality, not >=!)
     c->hcc = 0;
@@ -325,12 +494,27 @@ uint8_t crtc_io_write_decode(crtc_state* c, uint16_t addr, uint8_t data) {
         static_cast<uint8_t>(data & kRegWMask[c->reg_select]);
     // Writing R7 equal to the CURRENT row starts VSYNC immediately (edge
     // semantics via r7match — no retrigger while the equality holds or a
-    // VSYNC is already running). Mirrors the legacy match_line_count().
+    // VSYNC is already running; ACCC 16.4). HCC is the character to come, so 0
+    // is a write in the line's last one, in time for the next line's start.
     if (c->reg_select == 7) {
+      const bool in_line = c->hcc != 0;
+      // Type 3 compares only where a row starts.
+      if (c->type == 3 && (in_line || c->ra != 0 || c->in_vta)) return 0;
+      if (c->type == 0 && in_line && c->hcc <= 2 && c->vcc == c->reg[7]) {
+        // Type 0 in a line's first two characters: the match is taken, the
+        // VSYNC is not, and this row gets none.
+        c->r7match = true;
+        return 0;
+      }
       const bool was = c->in_vsync;
       check_vsync_start(c);
-      if (c->in_vsync && !was) return 1u << CRTC_EDGE_VSYNC_RISE;
+      if (c->in_vsync && !was) {
+        if (c->type == 0 && in_line) c->slot.latches |= kVsyncPartial;
+        return 1u << CRTC_EDGE_VSYNC_RISE;
+      }
     }
+    if (c->reg_select == 6 && c->type == 3 && c->hcc == 0)
+      check_bottom_border(c);
   }
   // R16/R17 are the light-pen latches — read-only on every type; writes to
   // the &BE/&BF functions are ignored.
@@ -379,14 +563,16 @@ void crtc_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   c->lpen_prev = in->pen.strobe;
 
   out->vid.hsync = c->in_hsync;
-  out->vid.hsw = c->hsw;
+  out->vid.hsw = static_cast<uint8_t>(c->hsw & 0x0F);
   out->vid.vsync = c->in_vsync;
   out->vid.dispen = c->dispen;
   const auto fetch = vscroll_fetch(c);
   out->vid.ma = static_cast<uint16_t>((c->ma + fetch.ma) & 0x3FFF);
   out->vid.ra = fetch.ra;
   out->vid.frame_line =
-      c->scanline;  // shared raster ref: Plus split + ASIC PRI
+      c->scanline;  // the light gun's and the sprites' scanline
+  // The ASIC samples this as HSYNC rises.
+  out->vid.raster = c->in_hsync && c->hsw == 0 && raster_matches(c);
 }
 
 void crtc_reset(void* self) {
@@ -399,12 +585,26 @@ void crtc_reset(void* self) {
   c->in_hsync = c->in_vsync = c->in_vta = c->dispen = false;
   c->lpen_prev = false;
   c->r7match = false;
-  c->ma_row = c->ma = 0;
+  c->ma_row = c->ma_next = c->ma = 0;
   c->scanline = 0;
   c->plus_split = false;
-  c->scroll = {};
-  c->split_sl_snap = c->split_addr_snap = 0;
+  c->slot = {};
+  c->split_sl_snap = 0;
+  c->split_addr_snap = 0;
   // c->asic persists: the ASIC attachment is board wiring, not machine state.
+}
+
+// For a state saved without them: the latches as a frame that ran on the
+// present register values would have them, and the next row's address.
+void derive_latches(crtc_state* c) {
+  c->slot.latches = 0;
+  const uint8_t skew = disp_skew(c);
+  if (c->hcc > static_cast<int>(skew) + c->reg[1])
+    c->slot.latches |= kSideBorder;
+  if (c->vcc >= c->reg[6]) c->slot.latches |= kBottomBorder;
+  c->ma_next = c->ma_row;
+  if (c->hcc > c->reg[1] && row_ends(c))
+    c->ma_next = static_cast<uint16_t>((c->ma_row + c->reg[1]) & 0x3FFF);
 }
 
 size_t crtc_dev_state_size(const void* /*unused*/) {
@@ -412,12 +612,12 @@ size_t crtc_dev_state_size(const void* /*unused*/) {
 }
 void crtc_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 2;
+  b[0] = 3;
   std::memcpy(b + 1, self, kCrtcSavedSize);
 }
 void crtc_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] != 1 && b[0] != 2) return;
+  if (b[0] < 1 || b[0] > 3) return;
   crtc_state* c = self_of(self);
   // The 6845 variant is a strap the host sets when it builds the board (or
   // from Settings / IPC), and a reset keeps it: a blob from another machine,
@@ -430,10 +630,20 @@ void crtc_load(void* self, const void* buf) {
   c->reg_select &= 0x1F;
   c->ra &= 0x1F;
   c->vcc &= 0x7F;
-  if (b[0] == 1) c->scroll = {};
-  c->scroll.line &= 0x07;
-  c->scroll.rows &= 0x3FFF;
-  std::memset(c->scroll.reserved, 0, sizeof(c->scroll.reserved));
+  if (b[0] == 1) clear_scroll(c);
+  c->slot.scroll_line &= 0x07;
+  c->slot.scroll_rows &= 0x3FFF;
+#if UINTPTR_MAX > 0xFFFFFFFF
+  std::memset(c->slot.reserved, 0, sizeof(c->slot.reserved));
+#endif
+  if (b[0] < 3) {
+    // v1 and v2 held the split line in 16 bits, where ma_next is now.
+    c->split_sl_snap = static_cast<uint8_t>(c->ma_next);
+    derive_latches(c);
+  }
+  c->ma_row &= 0x3FFF;
+  c->ma_next &= 0x3FFF;
+  c->hsw &= kHswPast | 0x1F;
   hw_load::norm_bool(c->in_hsync);
   hw_load::norm_bool(c->in_vsync);
   hw_load::norm_bool(c->in_vta);
@@ -468,7 +678,7 @@ void crtc_peek(const Device* dev, CrtcRegs* out) {
   out->reg_select = c->reg_select;
   out->type = c->type;
   out->scanline = c->scanline;
-  out->hsw = c->hsw;
+  out->hsw = static_cast<uint8_t>(c->hsw & 0x0F);
   out->vsw = c->vsw;
   out->vta = c->vta;
   std::memcpy(out->reg, c->reg, sizeof(out->reg));
@@ -495,7 +705,7 @@ void crtc_restore_v3(const Device* dev, uint16_t ma, uint16_t scanline,
                      uint8_t vsw, uint8_t flags) {
   crtc_state* c = static_cast<crtc_state*>(dev->self);
   c->ma = ma;
-  c->scroll = {};  // the standard SNA header carries no ASIC row counter
+  clear_scroll(c);  // the standard SNA header carries no ASIC row counter
   c->scanline = scanline;
   c->hcc = hcc;
   c->vcc = static_cast<uint8_t>(vcc & 127);
@@ -505,6 +715,7 @@ void crtc_restore_v3(const Device* dev, uint16_t ma, uint16_t scanline,
   c->in_vsync = (flags & 1) != 0;
   c->in_hsync = (flags & 2) != 0;
   c->in_vta = (flags & 0x80) != 0;
+  derive_latches(c);
 }
 
 int crtc_advance_chars(const Device* dev, uint32_t chars, CrtcEdge* out,
@@ -545,36 +756,43 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
   uint32_t i = 0;
   while (i < chars) {
     // Closed-form span (F8 R14): chars strictly BEFORE the next state-machine
-    // event — the HSYNC-rise char (enters with HCC == R2; the rise is not
-    // !in_hsync-gated, but the span never reaches it) and the line-end char
-    // (HCC == R0 runs crtc_newscanline) both take the per-char step below, as
-    // does the whole in-HSYNC stretch (hsw counts per char) and the HCC > R0
-    // wrap-around stretch. The Plus split latch also ends a span.
-    // Inside the span every per-char quantity is affine
-    // in HCC: MA = ma_row + HCC, RA/scanline/VSYNC constant, DISPEN a window
-    // compare, no edges. Registers and ASIC state are frozen for the whole
-    // call (catch-up-then-apply), so the vscroll adjustment collapses to one
+    // event — the HSYNC-rise char (enters with HCC == R2), the char that ends
+    // the display (HCC == R1, which may latch the next row's address) and the
+    // line-end char (HCC == R0 runs crtc_newscanline) take the per-char step
+    // below, as do the char that ends HSYNC and the HCC > R0 wrap-around
+    // stretch. Inside HSYNC a span counts hsw along. The Plus split latch and
+    // the R8 skew also end a span. Inside the span every per-char quantity is
+    // affine in HCC: MA = ma_row + HCC, RA/scanline/VSYNC/DISPEN constant, no
+    // edges. Registers and ASIC state are frozen for the whole call
+    // (catch-up-then-apply), so the vscroll adjustment collapses to one
     // span-constant raster and MA offset. Byte-identical to the per-char step
     // by construction — Crtc.AdvanceViewMatchesPerCycleTickCharForChar guards.
-    if (!c->in_hsync && c->hcc < c->reg[0]) {
+    const int hsync_left = c->in_hsync ? hsync_width(c) - 1 - c->hsw : 0;
+    if (hsync_left >= 0 && c->hcc < c->reg[0]) {
       uint32_t n = static_cast<uint32_t>(c->reg[0] - c->hcc);
-      if (hsync_width(c) != 0 && c->hcc <= c->reg[2] &&
-          c->reg[2] <= c->reg[0]) {
-        const uint32_t n_hs = static_cast<uint32_t>(c->reg[2] - c->hcc);
-        n = std::min(n_hs, n);
+      if (c->in_hsync) n = std::min(static_cast<uint32_t>(hsync_left), n);
+      // Stop before character `at`, when it is still to come.
+      const auto stop_at = [&n, c](int at) {
+        if (at >= c->hcc) n = std::min(static_cast<uint32_t>(at - c->hcc), n);
+      };
+      const uint8_t skew = disp_skew(c);
+      if (!c->in_hsync && hsync_width(c) != 0) stop_at(c->reg[2]);
+      stop_at(c->reg[1]);
+      if (skew != 0 && skew != 0xFF) {
+        stop_at(c->reg[1] + skew);
+        if (c->hcc < skew) stop_at(skew);
       }
-      if (c->asic && asic_vid_active(c->asic) && c->hcc <= split_char(c)) {
-        n = std::min(static_cast<uint32_t>(split_char(c) - c->hcc), n);
-      }
+      if (c->asic && asic_vid_active(c->asic)) stop_at(split_char(c));
       n = std::min(n, chars - i);
       if (n != 0) {
-        const uint8_t skew = disp_skew(c);
-        const bool row_active = (skew != 0xFF) && (c->vcc < c->reg[6]);
-        const int w0 = skew;
-        const int w1 = static_cast<int>(skew) + c->reg[1];
+        if (c->type != 3) check_bottom_border(c);
+        const bool shown = row_shown(c, skew) &&
+                           !(c->slot.latches & kSideBorder) && c->hcc >= skew;
         const auto fetch = vscroll_fetch(c);
-        const uint8_t base_levels =
-            static_cast<uint8_t>(c->in_vsync ? CRTC_LVL_VSYNC : 0);
+        const uint8_t hsync = c->in_hsync ? CRTC_LVL_HSYNC : 0;
+        const uint8_t levels =
+            static_cast<uint8_t>(hsync | (c->in_vsync ? CRTC_LVL_VSYNC : 0) |
+                                 (shown ? CRTC_LVL_DISPEN : 0));
         const uint16_t line = c->scanline;
         const int hcc0 = c->hcc;
         for (uint32_t k = 0; k < n; ++k) {
@@ -583,9 +801,7 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
           view.ma =
               static_cast<uint16_t>((c->ma_row + hcc + fetch.ma) & 0x3FFF);
           view.ra = fetch.ra;
-          view.levels = static_cast<uint8_t>(
-              base_levels |
-              ((row_active && hcc >= w0 && hcc < w1) ? CRTC_LVL_DISPEN : 0));
+          view.levels = levels;
           view.edges = 0;
           view.mode = 0;  // the chain stamps the GA's latched mode here
           view.frame_line = line;
@@ -593,7 +809,8 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
         // Materialize the state the per-char steps would leave behind.
         const int last = hcc0 + static_cast<int>(n) - 1;
         c->ma = static_cast<uint16_t>((c->ma_row + last) & 0x3FFF);
-        c->dispen = row_active && last >= w0 && last < w1;
+        c->dispen = shown;
+        if (c->in_hsync) c->hsw = static_cast<uint8_t>(c->hsw + n);
         c->hcc = static_cast<uint8_t>(hcc0 + static_cast<int>(n));
         i += n;
         continue;
@@ -618,6 +835,7 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
     if (c->in_hsync != hs)
       edge_mask |= static_cast<uint8_t>(
           1u << (c->in_hsync ? CRTC_EDGE_HSYNC_RISE : CRTC_EDGE_HSYNC_FALL));
+    if (c->in_hsync && !hs && raster_matches(c)) view.levels |= CRTC_LVL_RASTER;
     view.edges = edge_mask;
     view.mode = 0;  // the chain stamps the GA's latched mode here
     view.frame_line = c->scanline;
@@ -643,18 +861,16 @@ uint32_t crtc_irq_horizon_chars(const Device* dev) {
   // Plus raster interrupt's line the rise char fires it. If a line end comes
   // first, stop there and recompute: HSYNC can legally span the wrap.
   const uint8_t width = hsync_width(c);
-  if (c->in_hsync && width != 0) {
+  if (c->in_hsync) {
+    // Past R3 (kHswPast) the end is further off; a char at a time is exact.
     const uint32_t h_fall =
         c->hsw >= width ? 1u : static_cast<uint32_t>(width - c->hsw);
     h = std::min(h_fall, h);
   } else if (c->hcc <= r2 && r2 <= r0 && width != 0) {
     const uint32_t h_rise = static_cast<uint32_t>(r2 - c->hcc) + 1u;
-    // Only this line's rise can fire it (the ASIC compares frame_line, which
-    // is c->scanline until the line end, itself a stop); a page write that
-    // moves &6800 re-polls the horizon.
-    const uint8_t pri = c->asic ? asic_vid_pri_line(c->asic) : 0;
-    const bool pri_here = pri != 0 && c->scanline == pri;
-    h = std::min(pri_here ? h_rise : h_rise + width, h);
+    // Only this line's rise can fire it (the line end is itself a stop); a
+    // page write that moves &6800 re-polls the horizon.
+    h = std::min(raster_matches(c) ? h_rise : h_rise + width, h);
   }
   return h;
 }

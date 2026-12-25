@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <ios>
 #include <utility>
 #include <vector>
 
@@ -210,7 +211,9 @@ TEST(Asic, RegisterWritesLandInTheAsicNotRam) {
   for (uint8_t b : relock) knock(rig, b);
   asic_peek(&rig.asic, &r);
   EXPECT_EQ(r.locked, 1) << "the sequence-minus-last re-locks";
-  EXPECT_EQ(cpu_read(rig, 0x4000), 0xAB) << "RAM shows through again";
+  send_unlock(rig);
+  map_page(rig, false);
+  EXPECT_EQ(cpu_read(rig, 0x4000), 0xAB) << "paged out: RAM shows through";
 }
 
 // A GX4000 keeps 4 bits per sprite pixel: a read of &4000-&4FFF gives the
@@ -238,18 +241,78 @@ TEST(Asic, SpriteRamReadsBackFourBits) {
   EXPECT_EQ(asic_page_peek(&rig.asic, 0x2801), 0xA5);
 }
 
-TEST(Asic, ResetRelocksButKeepsThePage) {
+// The Arnold V spec's register map gives the raster line, split line, soft
+// scroll and sprite magnifications a power-on reset; the rest is undefined
+// there, and stays.
+TEST(Asic, ResetRelocksAndClearsTheRegistersWithAPowerOnReset) {
   AsicRig rig;
   make_rig(rig);
   unlock_and_map(rig);
+  cpu_write(rig, 0x6800, 100);   // raster interrupt line
   cpu_write(rig, 0x6801, 0x2A);  // split scanline
+  cpu_write(rig, 0x6802, 0x12);  // split address
+  cpu_write(rig, 0x6804, 0xB5);  // soft scroll + border
+  cpu_write(rig, 0x6000 + (15 * 8), 0x44);
+  for (uint16_t id = 0; id < 16; ++id)
+    cpu_write(rig, static_cast<uint16_t>(0x6004 + (id * 8)), 0x0F);
+  cpu_write(rig, 0x4123, 0x0B);
+  cpu_write(rig, 0x6402, 0x5C);
+  const uint32_t gen = asic_vid_gen(&rig.asic);
   board_reset(&rig.board);
   AsicRegs r{};
   asic_peek(&rig.asic, &r);
   EXPECT_EQ(r.locked, 1) << "reset re-locks";
   EXPECT_EQ(r.plugged, 1) << "still on the board";
-  EXPECT_EQ(asic_page_peek(&rig.asic, 0x2801), 0x2A)
-      << "the register page survives reset";
+  EXPECT_EQ(r.pri_line, 0) << "back to six interrupts a frame";
+  EXPECT_EQ(r.split_line, 0);
+  EXPECT_EQ(r.hscroll, 0);
+  EXPECT_EQ(r.vscroll, 0);
+  EXPECT_EQ(r.extend_border, 0);
+  for (uint16_t const off : {0x2800, 0x2801, 0x2804, 0x2004, 0x207C})
+    EXPECT_EQ(asic_page_peek(&rig.asic, off), 0) << std::hex << off;
+  for (int id = 0; id < 16; ++id) {
+    uint8_t mx = 9;
+    uint8_t my = 9;
+    asic_vid_sprite_attr(&rig.asic, id, nullptr, nullptr, &mx, &my);
+    EXPECT_EQ(mx, 0) << id;
+    EXPECT_EQ(my, 0) << id;
+  }
+  EXPECT_NE(asic_vid_gen(&rig.asic), gen) << "the renderer must look again";
+  EXPECT_EQ(r.split_addr, 0x1200);
+  EXPECT_EQ(asic_page_peek(&rig.asic, 0x2078), 0x44);
+  EXPECT_EQ(asic_page_peek(&rig.asic, 0x0123), 0x0B);
+  EXPECT_EQ(asic_page_peek(&rig.asic, 0x2402), 0x5C);
+}
+
+// The lock guards the port that pages the registers in and out, not the page:
+// locked again with the page in, it stays visible (Arnold V spec notes).
+TEST(Asic, ThePageStaysVisibleWhenTheAsicIsLockedAgain) {
+  AsicRig rig;
+  make_rig(rig);
+  cpu_write(rig, 0x4000, 0x99);  // RAM underneath
+  unlock_and_map(rig);
+  cpu_write(rig, 0x4000, 0x0A);
+  // The unlock sequence with a wrong last byte locks.
+  const uint8_t lock[] = {0xFF, 0x00, 0xFF, 0x77, 0xB3, 0x51, 0xA8, 0xD4,
+                          0x62, 0x39, 0x9C, 0x46, 0x2B, 0x15, 0x8A, 0x00};
+  for (uint8_t const b : lock) knock(rig, b);
+  ASSERT_EQ(asic_unlocked(&rig.asic), 0);
+
+  EXPECT_EQ(cpu_read(rig, 0x4000), 0x0A) << "the page, not the RAM";
+  uint8_t v = 0;
+  ASSERT_EQ(asic_fast_mem_read(&rig.asic, 0x4000, &v), 1);
+  EXPECT_EQ(v, 0x0A);
+  EXPECT_EQ(asic_page_armed(&rig.asic), 1);
+  cpu_write(rig, 0x4000, 0x05);
+  EXPECT_EQ(asic_vid_sprite_pixel(&rig.asic, 0, 0, 0), 5);
+  ASSERT_EQ(asic_fast_mem_write(&rig.asic, 0x4000, 6, -1), 1);
+  EXPECT_EQ(asic_vid_sprite_pixel(&rig.asic, 0, 0, 0), 6);
+
+  map_page(rig, false);
+  EXPECT_EQ(cpu_read(rig, 0x4000), 0x06) << "locked: it cannot be paged out";
+  send_unlock(rig);
+  map_page(rig, false);
+  EXPECT_EQ(cpu_read(rig, 0x4000), 0x99) << "the RAM was never written";
 }
 
 // Increment 1-A: the register regions decode into structured state. Sprites
@@ -476,6 +539,29 @@ TEST(Asic, ClassicInkWritesShareTheOnePaletteRam) {
   ga_port_write(rig, 0x40 | 10);  // ink = colour 10 (bright yellow)
   EXPECT_EQ(asic_vid_palette(&rig.asic, 16), 0x0FF0)
       << "border ink lands in palette entry 16";
+}
+
+// The ASIC draws the CPC's half level as 6, and &6400-&643F read back the
+// colour shown whichever port set it.
+TEST(Asic, ClassicInksUseTheAsicsLevelsAndReadBack) {
+  AsicRig rig;
+  make_rig(rig);
+  unlock_and_map(rig);
+  cpu_write(rig, 0x6420, 0x12);
+  cpu_write(rig, 0x6421, 0x03);
+  const struct {
+    uint8_t ink;
+    uint16_t rgb;
+  } kInks[] = {{0x44, 0x006}, {0x40, 0x666}, {0x4E, 0xF60},
+               {0x42, 0x0F6}, {0x5B, 0x6FF}, {0x4B, 0xFFF}};
+  for (const auto& i : kInks) {
+    SCOPED_TRACE(i.ink);
+    ga_port_write(rig, 0x10);
+    ga_port_write(rig, i.ink);
+    EXPECT_EQ(asic_vid_palette(&rig.asic, 16), i.rgb);
+    EXPECT_EQ(cpu_read(rig, 0x6420), ((i.rgb >> 4) & 0xF0) | (i.rgb & 0x0F));
+    EXPECT_EQ(cpu_read(rig, 0x6421), (i.rgb >> 4) & 0x0F);
+  }
 }
 
 #include "subcycle/machine.h"

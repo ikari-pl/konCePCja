@@ -707,6 +707,7 @@ class Machine {
   uint32_t fs_target_ = 0;        // video frames target this run
   uint32_t fast_frames_run_ = 0;  // frames the batch driver completed (an
                                   // engagement signal: tests + the tier UI)
+  bool fs_mode_due_ = false;      // the GA has a mode latch still to come
   uint32_t fs_frames_seen_ = 0;   // frames at entry + eager-counted rises
   // Views [fs_cells_, fs_chars_) live at [fs_pend_head_, fs_pend_tail_) of a
   // flat per-frame buffer (indices reset at frame entry; capacity grown, never

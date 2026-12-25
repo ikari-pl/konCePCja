@@ -280,7 +280,10 @@ struct FastChain {
     for (size_t i = base; i < pending.size(); ++i) {
       CrtcCharView& view = pending[i];
       if (view.edges & (1u << CRTC_EDGE_VSYNC_RISE)) ga_batch_vsync_rise(ga);
-      if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) ga_batch_hsync_rise(ga);
+      if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE))
+        ga_batch_hsync_rise(ga);
+      else
+        ga_batch_sync_char(ga, view.levels & CRTC_LVL_HSYNC);
       if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(ga);
       GateArrayRegs g{};
       ga_peek(ga, &g);
