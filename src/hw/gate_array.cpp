@@ -114,24 +114,16 @@ void ga_int_ack(ga_state* g) {
   g->irq_line = false;
 }
 
-void ga_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
-  ga_state* g = self_of(self);
-
-  // Clock generation, /WAIT quantiser, video-fetch slots — the pure-function-
-  // of-phase outputs, shared with the wake scheduler's synthesized sleep
-  // cycles (ga_clock_out in gate_array.h holds the documentation).
-  ga_clock_out(g->phase, in->vid.ma, in->vid.ra, out);
-
-  g->phase = static_cast<uint8_t>((g->phase + 1) & 0x0F);
-
-  // --- raster interrupt: count HSYNCs, fire at 52, resync on VSYNC ---
+// A cycle with a sync edge, or with a mode latch still to come. Out of ga_tick,
+// which runs every master cycle.
+void ga_syncs(ga_state* g, const Bus* in) {
   const bool hs_rise = in->vid.hsync && !g->hsync_prev;
   const bool hs_fall = !in->vid.hsync && g->hsync_prev;
   const bool vs_rise = in->vid.vsync && !g->vsync_prev;
   g->hsync_prev = in->vid.hsync;
   g->vsync_prev = in->vid.vsync;
 
-  // The CRTC's outputs change where the phase is 2.
+  // The CRTC's outputs change where the phase was 2.
   if (hs_rise)
     g->sync_chars = 1;
   else if (g->sync_chars != 0 && g->phase == 3)
@@ -142,6 +134,22 @@ void ga_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   // 52-line interrupt defers to the ASIC's (asic-device.md §5). The counter
   // still runs; only the firing is suppressed.
   if (hs_fall) ga_raster_count(g, !(g->asic && asic_vid_pri_active(g->asic)));
+}
+
+void ga_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
+  ga_state* g = self_of(self);
+
+  // Clock generation, /WAIT quantiser, video-fetch slots — the pure-function-
+  // of-phase outputs, shared with the wake scheduler's synthesized sleep
+  // cycles (ga_clock_out in gate_array.h holds the documentation).
+  ga_clock_out(g->phase, in->vid.ma, in->vid.ra, out);
+
+  g->phase = static_cast<uint8_t>((g->phase + 1) & 0x0F);
+
+  // --- the CRTC's syncs: raster interrupt and mode latch ---
+  if (in->vid.hsync != g->hsync_prev || in->vid.vsync != g->vsync_prev ||
+      g->sync_chars != 0)
+    ga_syncs(g, in);
 
   // --- interrupt acknowledge: the CPU's M1+IORQ ack cycle clears bit 5 and the
   // line.

@@ -373,7 +373,7 @@ void crtc_newscanline(crtc_state* c) {
   // eight bits, so the line's number wraps at 256; past the first eight lines
   // of the vertical adjust there is none.
   // Retain the captured address even if this line restarts the frame.
-  const bool split_here = c->plus_split && !(c->in_vta && c->ra > 7) &&
+  const bool split_here = c->plus_split && (!c->in_vta || c->ra <= 7) &&
                           (asic_line(c) & 0xFF) == c->split_sl_snap;
   const uint16_t split_addr = c->split_addr_snap;
   c->scanline = static_cast<uint16_t>(c->scanline + 1);
@@ -415,7 +415,7 @@ void crtc_newscanline(crtc_state* c) {
 // whatever the row (ACCC 18.2.3).
 bool row_shown(const crtc_state* c, uint8_t skew) {
   return skew != 0xFF && !(c->slot.latches & kBottomBorder) &&
-         !(c->type == 1 && c->reg[6] == 0);
+         (c->type != 1 || c->reg[6] != 0);
 }
 
 // HSYNC, at one character. R2 is not looked at while one is running, or a line
@@ -455,7 +455,7 @@ void crtc_char(crtc_state* c) {
   // At R1, on a row's last scanline, the address becomes the next row's. A
   // line that never meets R1 leaves it, and the row is shown again (ACCC
   // 17.1). Type 3 leaves it through the vertical adjust.
-  if (c->hcc == c->reg[1] && row_ends(c) && !(c->in_vta && c->type == 3))
+  if (c->hcc == c->reg[1] && row_ends(c) && (!c->in_vta || c->type != 3))
     c->ma_next = c->ma;
   // The display window: on from the line's start, off for good at R1, both
   // shifted right by the R8 DISPTMG skew (types 0/3); skew 3 blanks the
@@ -759,22 +759,24 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
     // event — the HSYNC-rise char (enters with HCC == R2), the char that ends
     // the display (HCC == R1, which may latch the next row's address) and the
     // line-end char (HCC == R0 runs crtc_newscanline) take the per-char step
-    // below, as does the whole in-HSYNC stretch (hsw counts per char) and the
-    // HCC > R0 wrap-around stretch. The Plus split latch and the R8 skew also
-    // end a span. Inside the span every per-char quantity is affine
-    // in HCC: MA = ma_row + HCC, RA/scanline/VSYNC/DISPEN constant, no edges.
-    // Registers and ASIC state are frozen for the whole
-    // call (catch-up-then-apply), so the vscroll adjustment collapses to one
+    // below, as do the char that ends HSYNC and the HCC > R0 wrap-around
+    // stretch. Inside HSYNC a span counts hsw along. The Plus split latch and
+    // the R8 skew also end a span. Inside the span every per-char quantity is
+    // affine in HCC: MA = ma_row + HCC, RA/scanline/VSYNC/DISPEN constant, no
+    // edges. Registers and ASIC state are frozen for the whole call
+    // (catch-up-then-apply), so the vscroll adjustment collapses to one
     // span-constant raster and MA offset. Byte-identical to the per-char step
     // by construction — Crtc.AdvanceViewMatchesPerCycleTickCharForChar guards.
-    if (!c->in_hsync && c->hcc < c->reg[0]) {
+    const int hsync_left = c->in_hsync ? hsync_width(c) - 1 - c->hsw : 0;
+    if (hsync_left >= 0 && c->hcc < c->reg[0]) {
       uint32_t n = static_cast<uint32_t>(c->reg[0] - c->hcc);
+      if (c->in_hsync) n = std::min(static_cast<uint32_t>(hsync_left), n);
       // Stop before character `at`, when it is still to come.
       const auto stop_at = [&n, c](int at) {
         if (at >= c->hcc) n = std::min(static_cast<uint32_t>(at - c->hcc), n);
       };
       const uint8_t skew = disp_skew(c);
-      if (hsync_width(c) != 0) stop_at(c->reg[2]);
+      if (!c->in_hsync && hsync_width(c) != 0) stop_at(c->reg[2]);
       stop_at(c->reg[1]);
       if (skew != 0 && skew != 0xFF) {
         stop_at(c->reg[1] + skew);
@@ -787,8 +789,10 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
         const bool shown = row_shown(c, skew) &&
                            !(c->slot.latches & kSideBorder) && c->hcc >= skew;
         const auto fetch = vscroll_fetch(c);
-        const uint8_t levels = static_cast<uint8_t>(
-            (c->in_vsync ? CRTC_LVL_VSYNC : 0) | (shown ? CRTC_LVL_DISPEN : 0));
+        const uint8_t hsync = c->in_hsync ? CRTC_LVL_HSYNC : 0;
+        const uint8_t levels =
+            static_cast<uint8_t>(hsync | (c->in_vsync ? CRTC_LVL_VSYNC : 0) |
+                                 (shown ? CRTC_LVL_DISPEN : 0));
         const uint16_t line = c->scanline;
         const int hcc0 = c->hcc;
         for (uint32_t k = 0; k < n; ++k) {
@@ -806,6 +810,7 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
         const int last = hcc0 + static_cast<int>(n) - 1;
         c->ma = static_cast<uint16_t>((c->ma_row + last) & 0x3FFF);
         c->dispen = shown;
+        if (c->in_hsync) c->hsw = static_cast<uint8_t>(c->hsw + n);
         c->hcc = static_cast<uint8_t>(hcc0 + static_cast<int>(n));
         i += n;
         continue;
