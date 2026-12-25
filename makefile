@@ -542,6 +542,10 @@ LDFLAGS := $(filter-out -flto,$(LDFLAGS))
 # std::regex.
 ifeq ($(findstring clang,$(shell $(CXX) --version)),)
 WARNINGS += -Wno-maybe-uninitialized
+else
+# Clang's "undefined" holds this check, GCC's does not. Dear ImGui divides 0
+# by 0 on the first frame of a table with proportional columns.
+COMMON_CFLAGS += -fno-sanitize=float-cast-overflow
 endif
 endif
 
