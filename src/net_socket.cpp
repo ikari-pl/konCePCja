@@ -32,6 +32,7 @@ bool would_block() {
   return e == WSAEWOULDBLOCK || e == WSAEINTR;
 }
 bool connect_pending() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+bool address_not_assignable() { return WSAGetLastError() == WSAEADDRNOTAVAIL; }
 bool set_nonblocking(NativeSocket s) {
   u_long on = 1;
   return ioctlsocket(s, FIONBIO, &on) == 0;
@@ -81,6 +82,7 @@ bool would_block() {
   return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
 bool connect_pending() { return errno == EINPROGRESS || errno == EINTR; }
+bool address_not_assignable() { return errno == EADDRNOTAVAIL; }
 bool set_nonblocking(NativeSocket s) {
   int const flags = fcntl(s, F_GETFL, 0);
   return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
@@ -152,18 +154,50 @@ void cleanup() {
 #endif
 }
 
-Socket listen_loopback(int port, int backlog) {
-  if (port <= 0 || port > 65535) return kInvalidSocket;
-  NativeSocket const s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (wrap(s) == kInvalidSocket) return kInvalidSocket;
-  set_listen_options(s);
-  sockaddr_in const addr = loopback(port);
-  if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-      ::listen(s, backlog) != 0 || !set_nonblocking(s)) {
-    close_native(s);
-    return kInvalidSocket;
+bool is_ipv4(const std::string& address) {
+  in_addr parsed{};
+  return inet_pton(AF_INET, address.c_str(), &parsed) == 1;
+}
+
+ListenResult listen_ipv4(const std::string& address, int port, int backlog) {
+  ListenResult result;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  // A string that is no address leaves sin_addr at 0.0.0.0, which would
+  // listen on every interface.
+  if (inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) {
+    result.status = ListenStatus::kBadAddress;
+    return result;
   }
-  return wrap(s);
+  if (port < 0 || port > 65535) return result;
+  addr.sin_port = htons(static_cast<std::uint16_t>(port));
+  NativeSocket const s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (wrap(s) == kInvalidSocket) return result;
+  set_listen_options(s);
+  if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    if (address_not_assignable()) result.status = ListenStatus::kNotAssignable;
+    close_native(s);
+    return result;
+  }
+#ifdef _WIN32
+  int len = sizeof(addr);
+#else
+  socklen_t len = sizeof(addr);
+#endif
+  if (::listen(s, backlog) != 0 || !set_nonblocking(s) ||
+      getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+    close_native(s);
+    return result;
+  }
+  result.status = ListenStatus::kOk;
+  result.socket = wrap(s);
+  result.port = ntohs(addr.sin_port);
+  return result;
+}
+
+Socket listen_loopback(int port, int backlog) {
+  if (port <= 0) return kInvalidSocket;
+  return listen_ipv4("127.0.0.1", port, backlog).socket;
 }
 
 Socket accept_client(Socket listener) {

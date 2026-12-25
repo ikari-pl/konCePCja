@@ -1,10 +1,11 @@
 #pragma once
 
-// A thin shim over BSD sockets and Winsock for loopback TCP.
+// A thin shim over BSD sockets and Winsock for local TCP servers.
 //
 // This is the one place with `#ifdef _WIN32` around sockets for the code that
-// uses it (the KCPC binary server; decision D5: std::thread and sockets, no
-// SDL). It carries no policy: no threads, no framing, no logging.
+// uses it (the KCPC binary server, the text IPC, the M4 web server; decision
+// D5: std::thread and sockets, no SDL). It carries no policy: no threads, no
+// framing, no logging.
 //
 // Client sockets are non-blocking. Every call that could wait takes a timeout
 // instead, so a thread using this shim can always notice a stop flag: there is
@@ -12,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace net {
 
@@ -29,6 +31,25 @@ void cleanup();
 // non-blocking, so accept_client() cannot hang on a connection that was reset
 // between wait_readable() and accept().
 Socket listen_loopback(int port, int backlog);
+
+enum class ListenStatus : std::uint8_t {
+  kOk,
+  kBadAddress,     // not an IPv4 address in dotted form; nothing was bound
+  kNotAssignable,  // this machine has no such address
+  kFailed,         // the port is taken or not allowed, or anything else
+};
+
+struct ListenResult {
+  ListenStatus status = ListenStatus::kFailed;
+  Socket socket = kInvalidSocket;
+  int port = 0;  // the port bound, also when 0 was asked for
+};
+
+// The same on an IPv4 address the user chose. Port 0 lets the system pick.
+ListenResult listen_ipv4(const std::string& address, int port, int backlog);
+
+// Whether `address` is an IPv4 address in dotted form, as listen_ipv4() needs.
+bool is_ipv4(const std::string& address);
 
 // The next pending connection as a non-blocking socket that will not raise
 // SIGPIPE, or kInvalidSocket when none is pending.
