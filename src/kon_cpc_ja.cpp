@@ -1571,8 +1571,6 @@ int cpc_cartridge_swap(const std::string& path) {
     // Nothing was swapped. The slot must go on naming the cartridge that is
     // in the port: a rebuild loads what it names and exits when that fails.
     CPC.cartridge = previous;
-    media_note(MediaSlot::Cartridge, !previous.file.empty(), previous.file);
-    media_changed(MediaSlot::Cartridge);
     return rc;
   }
   subcycle_bridge_attach_cartridge();
