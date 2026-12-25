@@ -193,6 +193,11 @@ class KoncepcjaIPC:
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
+# What a test returns when this machine or build cannot run it. main() counts it
+# apart, so that a skipped test does not read as a passed one.
+SKIPPED = 'skipped'
+
+
 class EmulatorRunner:
     """Manages emulator process lifecycle."""
 
@@ -667,6 +672,41 @@ def test_breakpoint():
         return True
 
 
+def test_basic_draws_the_expected_picture():
+    """What BASIC prints must come out as the same picture in every build.
+
+    `hash frame` covers the machine's own 768x272 frame, which no render style,
+    window size or platform changes. The program ends in a loop, so there is
+    no cursor to catch in one state or the other. When a change to the picture
+    is meant, look at the screenshot and put the new hash here.
+    """
+    expected = 'crc32=DD5FC98D'
+    print("Running BASIC picture test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start('-O', 'system.model=2', '-O', 'system.limit_speed=0'):
+            print("FAIL: Could not start emulator")
+            return False
+        commands = ('wait vbl 150 20000', 'run',
+                    'autotype border 13:ink 0,13:ink 1,0:mode 1:for a=1 to 24:'
+                    'print"Hello World",a:next:while 1:wend~RETURN~',
+                    'wait vbl 600 60000')
+        emu.ipc.timeout = 60.0
+        for command in commands:
+            ok, resp = emu.ipc.send_command(command)
+            if not ok:
+                print(f"FAIL: {command[:20]}: {resp}")
+                return False
+        ok, resp = emu.ipc.send_command('hash frame')
+        if ok and expected in resp:
+            print("PASS: the picture is the expected one")
+            return True
+        shot = os.path.join(tempfile.gettempdir(), 'koncpc-basic-picture.png')
+        emu.ipc.send_command(f'screenshot {shot}')
+        print(f"FAIL: hash frame: {resp}, expected {expected}; see {shot}")
+        return False
+
+
 def test_headless_runs_subcycle_engine():
     """beads-iymn: --headless must start the machine and run it.
 
@@ -864,7 +904,7 @@ def test_double_signal_terminates():
     if os.name != 'posix':
         # No POSIX signals on Windows: send_signal is TerminateProcess.
         print("SKIP: double SIGTERM needs POSIX signals")
-        return True
+        return SKIPPED
     with EmulatorRunner() as emu:
         if not emu.start('--headless'):
             print("FAIL: could not start emulator")
@@ -1057,7 +1097,7 @@ def test_a_paused_window_shows_the_stepped_frame() -> bool:
                 return False
             if not emu.ipc.is_threaded():
                 print("SKIP: -H has no window")
-                return True
+                return SKIPPED
             # Past the boot, which clears the screen under the fill below.
             emu.ipc.send_command('wait vbl 200 30000')
             emu.ipc.pause()
@@ -2837,8 +2877,8 @@ def test_telnet_reset_clears_buffer():
             return False
         port = emu.await_logged_port('Telnet console', timeout=10.0)
         if port is None:
-            print("  SKIP: emulator logged no telnet port")
-            return True
+            print("  FAIL: emulator logged no telnet port")
+            return False
         emu.ipc.timeout = 30.0  # wait vbl blocks the server for the frame run
 
         # Let the boot finish (its banner lands in the ring), then produce
@@ -2895,8 +2935,8 @@ def test_telnet_reset_clears_buffer():
                         break
                     data += chunk
         except OSError as e:
-            print(f"  SKIP: could not reach the telnet console: {e}")
-            return True
+            print(f"  FAIL: could not reach the telnet console: {e}")
+            return False
 
         if b'AFTERMARK' not in data:
             print(f"FAIL: post-reset output missing. Console said: {data[:300]!r}")
@@ -5308,7 +5348,7 @@ def test_zipped_disc_unwritable_directory_leaves_the_archive_alone():
     print("Running zipped-disc unwritable-directory test...")
     if os.name == 'nt' or os.geteuid() == 0:
         print("SKIP: needs a directory the process cannot write to")
-        return True
+        return SKIPPED
 
     with EmulatorRunner() as emu:
         if not emu.start():
@@ -5422,7 +5462,7 @@ def test_exit_puts_the_zipped_disc_written_back_on_recent():
         if not emu.ipc.is_threaded():
             # Only a GUI exit saves the config: -H never rewrites it.
             print("SKIP: only a GUI exit saves the config")
-            return True
+            return SKIPPED
         dirty = _dirty_zipped_disc_in_drive_a(emu, td, b'ON-RECENT-AT-EXIT')
         if dirty is None:
             return False
@@ -5600,8 +5640,8 @@ def test_boots_to_basic_with_peripherals():
 
         port = emu.await_logged_port('Telnet console', timeout=10.0)
         if port is None:
-            print("  SKIP: emulator logged no telnet port")
-            return True
+            print("  FAIL: emulator logged no telnet port")
+            return False
 
         banner = b''
         try:
@@ -5617,8 +5657,8 @@ def test_boots_to_basic_with_peripherals():
                         break
                     banner += chunk
         except OSError as e:
-            print(f"  SKIP: could not reach the telnet console: {e}")
-            return True
+            print(f"  FAIL: could not reach the telnet console: {e}")
+            return False
 
         if b'Ready' not in banner:
             print(f"  CPC never reached the BASIC prompt. Console said: "
@@ -6434,7 +6474,7 @@ def test_m4_cat_lists_the_sd_card():
                    for name in ('m4board.rom', 'M4ROM.BIN'))
     if not have_rom:
         print("  SKIP: no M4 ROM present (user-supplied, gitignored)")
-        return True
+        return SKIPPED
 
     sd = tempfile.mkdtemp(prefix='koncpc_m4sd_')
     try:
@@ -6450,8 +6490,8 @@ def test_m4_cat_lists_the_sd_card():
 
             tport = emu.await_logged_port('Telnet console', timeout=10.0)
             if tport is None:
-                print("  SKIP: emulator logged no telnet port")
-                return True
+                print("  FAIL: emulator logged no telnet port")
+                return False
 
             try:
                 with socket.create_connection(('127.0.0.1', tport),
@@ -6483,8 +6523,8 @@ def test_m4_cat_lists_the_sd_card():
                         print(f"  cat never completed: {con.data[-300:]!r}")
                         return False
             except OSError as e:
-                print(f"  SKIP: could not reach the telnet console: {e}")
-                return True
+                print(f"  FAIL: could not reach the telnet console: {e}")
+                return False
 
             listing = con.since(listing_from)
             problems = []
@@ -6824,6 +6864,7 @@ def main():
         test_scripted_exit_writes_back_unsaved_disc_writes,
         test_exit_puts_the_zipped_disc_written_back_on_recent,
         test_scripted_exit_writes_back_unsaved_ide_writes,
+        test_basic_draws_the_expected_picture,
         test_headless_runs_subcycle_engine,
         test_headless_honours_the_speed_limiter,
         test_quit_finishes_recordings,
@@ -6877,6 +6918,7 @@ def main():
 
     passed = 0
     failed = 0
+    skipped = []
 
     # The runner reports the name and outcome of every test itself. Relying on
     # each test to announce itself meant three of them printed nothing at all,
@@ -6886,7 +6928,11 @@ def main():
     for test in tests:
         name = test.__name__
         try:
-            if test():
+            result = test()
+            if result == SKIPPED:
+                skipped.append(name)
+                print(f"  -> {name}: SKIPPED")
+            elif result:
                 passed += 1
                 print(f"  -> {name}: PASS")
             else:
@@ -6901,7 +6947,10 @@ def main():
         print()
 
     print("=" * 50)
-    print(f"Results: {passed} passed, {failed} failed")
+    print(f"Results: {passed} passed, {failed} failed, "
+          f"{len(skipped)} skipped")
+    for name in skipped:
+        print(f"  SKIPPED: {name}")
     for name in failures:
         print(f"  FAILED: {name}")
     print("=" * 50)

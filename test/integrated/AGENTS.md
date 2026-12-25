@@ -38,7 +38,10 @@ the emulator.
 ## For AI Agents
 ### Working In This Directory
 - `run_tests.sh` finds suites with the glob `*/test.sh`: a new suite is a new
-  directory with a `test.sh` that exits 0 on success. Nothing else registers it.
+  directory with a `test.sh` that exits 0 on success, or 77 when it cannot run
+  here (counted as skipped). Nothing else registers it.
+- In `ipc_harness.py` a test that cannot run on this machine or build returns
+  `SKIPPED`, never `True`; `main()` counts and names those.
 - Python suites fail closed: `test.sh` exits 1 when `python3` is missing, unless
   `KONCPC_ALLOW_SKIP_IPC=1`. This is deliberate (a harness that was never
   invoked once let a step-out bug ship). Keep that behaviour.
