@@ -236,6 +236,24 @@ bool DevToolsUI::any_window_open() const {
 void DevToolsUI::close_all_windows() {
   for (int i = 0; i < kDevToolsWindowCount; ++i)
     this->*slots()[i].shown = false;
+  hidden_windows_.store(0);
+}
+
+void DevToolsUI::hide_windows() {
+  static_assert(kDevToolsWindowCount <= 32, "one bit per window");
+  std::uint32_t open = 0;
+  for (int i = 0; i < kDevToolsWindowCount; ++i) {
+    if (this->*slots()[i].shown) open |= 1U << i;
+    this->*slots()[i].shown = false;
+  }
+  // Hidden twice in a row: the first set stays.
+  if (open != 0) hidden_windows_.store(open);
+}
+
+void DevToolsUI::reopen_hidden_windows() {
+  std::uint32_t const open = hidden_windows_.exchange(0);
+  for (int i = 0; i < kDevToolsWindowCount; ++i)
+    if ((open & (1U << i)) != 0) this->*slots()[i].shown = true;
 }
 
 bool DevToolsUI::window_drawn(const std::string& name) const {
@@ -310,9 +328,9 @@ void DevToolsUI::open_core_debug_windows() {
 
 void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
   // Stagger windows in a few columns so they don't cascade onto one origin
-  // and don't march off the bottom-right edge with 17 windows.  Coordinates
-  // are relative to the viewport work area (below the menubar/topbar), not
-  // magic screen pixels, so the default layout follows the UI chrome.
+  // and don't march off the bottom-right edge with 17 windows.  They start
+  // below the bars: the viewport's work area leaves out only the main menu
+  // bar, not the topbar and the DevTools bar under it.
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const int kCols = 4;
   const float kStepX = 60.0f;
@@ -320,7 +338,8 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
   int const col = stagger % kCols;
   int const row = stagger / kCols;
   ImVec2 const pos(vp->WorkPos.x + 20.0f + (col * 230.0f) + (row * kStepX),
-                   vp->WorkPos.y + 20.0f + (row * kStepY) + (col * kStepY));
+                   std::max(vp->WorkPos.y, imgui_bars_bottom()) + 20.0f +
+                       (row * kStepY) + (col * kStepY));
 
   // Latch the reset per-window: clear this window's slot as it lays out, so a
   // window that was closed when the reset was requested still resets when it

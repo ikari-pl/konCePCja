@@ -112,7 +112,8 @@ class IUiHost {
   // debugger UI keeps the no-op defaults, and IPC 'devtools' answers
   // ERR 503 no-ui there instead of claiming success.
   virtual bool has_debugger_ui() const { return false; }
-  // Show or hide the DevTools toolbar; hiding also closes its windows.
+  // Show or hide the DevTools toolbar; hiding also closes its windows,
+  // and showing it opens those again.
   virtual void set_debugger_visible(bool /*visible*/) {}
   // Open or close one DevTools window by key (registers, disasm, …).
   // False when the key names no window.

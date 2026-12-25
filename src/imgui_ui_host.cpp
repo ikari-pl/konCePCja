@@ -207,7 +207,10 @@ int ImGuiUiHost::topbar_height() const {
 
 void ImGuiUiHost::set_debugger_visible(bool visible) {
   imgui_state.show_devtools = visible;
-  if (!visible) g_devtools_ui.close_all_windows();
+  if (visible)
+    g_devtools_ui.reopen_hidden_windows();
+  else
+    g_devtools_ui.hide_windows();
 }
 
 bool ImGuiUiHost::set_debugger_window_open(const std::string& name, bool open) {

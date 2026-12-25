@@ -40,6 +40,7 @@
 #include "hw/probe.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "imgui_state.h"
 #include "imgui_ui.h"
 #include "imgui_ui_host.h"
 #include "koncepcja.h"
@@ -51,6 +52,7 @@
 #include "subcycle_bridge.h"
 #include "symfile.h"
 #include "test_bridge_rom.h"
+#include "workspace_layout.h"
 #include "z80_view.h"
 
 extern t_z80regs z80;
@@ -1266,6 +1268,50 @@ TEST_F(DebuggerKeys, ADigitForTheSelectedByteStaysOutOfTheCpc) {
   frames(2);
   EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_B)));
   *g_devtools_ui.window_ptr("memory_hex") = false;
+}
+
+// Hiding DevTools closed its windows for good: shown again, by F12 or by a
+// breakpoint, there was only its bar.
+TEST_F(DebuggerKeys, DevToolsShownAgainHasTheWindowsItWasHiddenWith) {
+  host_.set_debugger_visible(false);
+  host_.set_debugger_visible(false);
+  EXPECT_FALSE(g_devtools_ui.any_window_open());
+  host_.set_debugger_visible(true);
+  EXPECT_TRUE(g_devtools_ui.is_window_open("registers"));
+  EXPECT_FALSE(g_devtools_ui.is_window_open("stack"));
+  // One the user closed while DevTools was shown stays closed.
+  *g_devtools_ui.window_ptr("registers") = false;
+  host_.set_debugger_visible(false);
+  host_.set_debugger_visible(true);
+  EXPECT_FALSE(g_devtools_ui.any_window_open());
+  imgui_state.show_devtools = false;
+}
+
+TEST_F(DevToolsRenderTest, NewWindowsOpenBelowTheBars) {
+  bool const was = imgui_state.show_devtools;
+  imgui_state.show_devtools = true;
+  dt_.toggle_window("registers");
+  gui_.settled_frames([this] { dt_.render(); });
+  ImGuiWindow const* const win = ImGui::FindWindowByName("Registers");
+  ASSERT_NE(nullptr, win);
+  EXPECT_GE(win->Pos.y, static_cast<float>(imgui_topbar_height()) +
+                            ImGui::GetFrameHeight());
+  imgui_state.show_devtools = was;
+}
+
+TEST(WorkspacePicture, SizeIsTheMachinesNotTheTextures) {
+  using Scale = t_CPC::ScreenScale;
+  float w = 0;
+  float h = 0;
+  workspace_picture_size(Scale::X1, false, 100, 100, w, h);
+  EXPECT_EQ(768, w);
+  EXPECT_EQ(540, h);
+  workspace_picture_size(Scale::X2, true, 100, 100, w, h);
+  EXPECT_EQ(1536, w);
+  EXPECT_EQ(1152, h);
+  workspace_picture_size(Scale::Fit, true, 800, 300, w, h);
+  EXPECT_FLOAT_EQ(400, w);
+  EXPECT_FLOAT_EQ(300, h);
 }
 
 TEST_F(DebuggerKeys, StayTheEmulatorsWhenDevToolsIsOnlyOpen) {

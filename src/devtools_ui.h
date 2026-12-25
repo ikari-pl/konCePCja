@@ -52,6 +52,10 @@ class DevToolsUI {
   // Whether the window `name` was drawn last frame (tests).
   bool window_drawn(const std::string& name) const;
   void close_all_windows();
+  // Closes them until reopen_hidden_windows(): DevTools hidden and shown again
+  // is as it was. Any thread, as set_debugger_visible() is.
+  void hide_windows();
+  void reopen_hidden_windows();
 
   // Per-window render timing (microseconds, updated each frame)
   static constexpr int NUM_WINDOWS = 18;
@@ -144,6 +148,7 @@ class DevToolsUI {
   static const Slot* slots();
   bool drawn_[NUM_WINDOWS] = {};
   bool has_keyboard_focus_ = false;
+  std::atomic<std::uint32_t> hidden_windows_{0};  // bit i: kDevToolsWindows[i]
 
   dbg::IDebugTarget* target_override_ = nullptr;
   // The target of the frame being drawn, set at the top of render().

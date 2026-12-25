@@ -4320,7 +4320,7 @@ void showVJoystick() {
 
 namespace {
 // F12 / Tools ▸ DevTools: verbose logging and the debugger UI go together.
-// Hiding the debugger also closes its windows.
+// Hiding the debugger also closes its windows, showing it reopens them.
 void toggle_debug_mode() {
   imgui_state.show_devtools = !imgui_state.show_devtools;
   log_verbose = imgui_state.show_devtools;
