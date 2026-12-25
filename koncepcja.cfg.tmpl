@@ -105,9 +105,6 @@ scr_style=1
 # scr_oglscanlines
 #   How dark the scanlines are, from 0 (none) to 100. Used by the CRT styles.
 scr_oglscanlines=30
-# scr_led
-#   Not implemented: display floppy led on screen
-scr_led=1
 # scr_fps
 #   0: Do not show fps
 #   1: Show fps
@@ -179,7 +176,6 @@ kbd_layout=keymap_us.map
 #                   every update replaces the bundle whole; a path inside the
 #                   bundle is moved there when the config is read.
 #   A value starting with "~/" is read against the home directory.
-max_track_size=5990
 # cart_path
 #   Path to cartridges (Plus range). Default to $APP_PATH/cart
 cart_path=__USER_PATH__/cart
@@ -230,7 +226,6 @@ slot15=
 rom_mf2=MF2.rom
 
 [devtools]
-scale=2
 # trace_buffer_size
 #   Number of instructions kept in the CPU trace ring buffer (PC, opcode and
 #   registers per entry, about 24 bytes each). Used by the IPC "trace on" and

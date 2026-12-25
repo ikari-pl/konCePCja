@@ -4007,9 +4007,6 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
 
   g_trace_default_size = std::clamp(
       conf.getIntValue("devtools", "trace_buffer_size", 65536), 1, 16777216);
-  CPC.devtools_scale = conf.getIntValue("devtools", "scale", 1);
-  CPC.devtools_max_stack_size =
-      conf.getIntValue("devtools", "max_stack_size", 50);
 
   {
     int const wl = conf.getIntValue("ui", "workspace_layout", 0);
@@ -4042,14 +4039,11 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
               << video_plugin_list[DEFAULT_VIDEO_PLUGIN].name);
   }
 #endif
-  CPC.scr_oglfilter = read_flag("video", "scr_oglfilter", 1);
   CPC.scr_oglscanlines = read_clamped("video", "scr_oglscanlines", 30, 0, 100);
   CPC.scr_scanlines = read_flag("video", "scr_scanlines", 0);
-  CPC.scr_led = read_flag("video", "scr_led", 1);
   CPC.scr_fps = read_flag("video", "scr_fps", 0);
   CPC.scr_tube = read_flag("video", "scr_tube", 0);
   CPC.scr_intensity = read_clamped("video", "scr_intensity", 10, 5, 15);
-  CPC.scr_remanency = read_flag("video", "scr_remanency", 0);
   CPC.scr_window = read_flag("video", "scr_window", 1);
   // Bounded like the neighbouring keys: a corrupt or hand-edited value must
   // not produce a window that cannot be resized back.  0 means "derive".
@@ -4169,7 +4163,6 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.kbd_layout =
       conf.getStringValue("control", "kbd_layout", "keymap_us.map");
 
-  CPC.max_tracksize = conf.getIntValue("file", "max_track_size", 6144 - 154);
   CPC.current_snap_path = CPC.snap_path =
       read_path("file", "snap_path", appPath + "/snap/");
   CPC.current_cart_path = CPC.cart_path =
@@ -4294,10 +4287,8 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
   conf.setIntValue("video", "scr_crt_aspect", CPC.scr_crt_aspect);
   conf.setIntValue("video", "scr_style",
                    CPC.style_fallback.to_save(CPC.scr_style));
-  conf.setIntValue("video", "scr_oglfilter", CPC.scr_oglfilter);
   conf.setIntValue("video", "scr_oglscanlines", CPC.scr_oglscanlines);
   conf.setIntValue("video", "scr_scanlines", CPC.scr_scanlines);
-  conf.setIntValue("video", "scr_led", CPC.scr_led);
   conf.setIntValue("video", "scr_fps", CPC.scr_fps);
   conf.setIntValue("video", "scr_tube", CPC.scr_tube);
   conf.setIntValue("video", "scr_intensity", CPC.scr_intensity);
@@ -4307,8 +4298,6 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
   conf.setIntValue("video", "win_h", static_cast<int>(CPC.win_h));
   conf.setIntValue("video", "vsync", CPC.scr_vsync);
 
-  conf.setIntValue("devtools", "scale", CPC.devtools_scale);
-  conf.setIntValue("devtools", "max_stack_size", CPC.devtools_max_stack_size);
 
   conf.setIntValue("ui", "workspace_layout",
                    static_cast<int>(CPC.workspace_layout));
@@ -4396,7 +4385,6 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
 
   conf.setStringValue("control", "kbd_layout", CPC.kbd_layout);
 
-  conf.setIntValue("file", "max_track_size", CPC.max_tracksize);
   conf.setStringValue("file", "snap_path", CPC.snap_path);
   conf.setStringValue("file", "cart_path", CPC.cart_path);
   conf.setStringValue("file", "dsk_path", CPC.dsk_path);

@@ -491,7 +491,7 @@ TEST_F(ConfigurationTest, AnM4RomSlotThatIsNoneIsTheDefault) {
 }
 
 // Every key loadConfiguration reads, saveConfiguration must write back. Five
-// did not — vsync, run_tier, lightgun, silicon_disc and max_stack_size were
+// did not — vsync, run_tier, lightgun, silicon_disc and one more were
 // read at boot and then deleted by the next save, so setting any of them
 // silently reverted to the default. The MRU list auto-saves on every file
 // open, so "the next save" was one disk load away.
@@ -507,9 +507,7 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
              << "[video]\n"
              << "vsync=0\n"
              << "[input]\n"
-             << "lightgun=2\n"
-             << "[devtools]\n"
-             << "max_stack_size=99\n";
+             << "lightgun=2\n";
   configFile.close();
 
   t_CPC CPC[2];
@@ -527,13 +525,10 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
       << "lightgun was dropped";
   EXPECT_EQ(1, saved.getIntValue("system", "silicon_disc", 0))
       << "silicon_disc was dropped";
-  EXPECT_EQ(99, saved.getIntValue("devtools", "max_stack_size", 50))
-      << "max_stack_size was dropped";
 
   // And the settings survive the full boot-edit-boot loop.
   loadConfiguration(CPC[1], getTmpFilename(1));
   EXPECT_EQ(0, CPC[1].scr_vsync);
-  EXPECT_EQ(99, CPC[1].devtools_max_stack_size);
   EXPECT_EQ(PhazerType::TrojanLightPhazer,
             static_cast<PhazerType::Value>(CPC[1].phazer_emulation));
 }

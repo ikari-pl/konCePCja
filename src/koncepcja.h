@@ -300,14 +300,11 @@ class t_CPC {
   // that Cancel in Settings puts it back together with scr_style.
   koncpc::VideoStyleFallback style_fallback;
   unsigned int scr_scale;
-  unsigned int scr_oglfilter;
   unsigned int scr_oglscanlines;
   unsigned int scr_scanlines;
-  unsigned int scr_led;
   unsigned int scr_fps;
   unsigned int scr_tube;
   unsigned int scr_intensity;
-  unsigned int scr_remanency;
   unsigned int scr_window;
   // Last window size in window coordinates; 0 = derive from scr_scale.
   unsigned int win_w;
@@ -329,9 +326,6 @@ class t_CPC {
   unsigned int scr_green_mode;
   unsigned int scr_green_blue_percent;
   bool scr_is_ogl;
-
-  int devtools_scale;
-  unsigned int devtools_max_stack_size;
 
   enum class WorkspaceLayoutMode : std::uint8_t { Classic = 0, Docked = 1 };
   enum class ScreenScale : std::uint8_t { Fit = 0, X1 = 1, X2 = 2, X3 = 3 };
@@ -361,8 +355,6 @@ class t_CPC {
   unsigned int host_chords;
 
   t_DeviceConfig devices;
-
-  unsigned int max_tracksize;
 
   std::string dsk_path;
   std::string tape_path;
