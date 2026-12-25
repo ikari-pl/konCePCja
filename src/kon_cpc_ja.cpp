@@ -2969,6 +2969,10 @@ int video_init() {
     }
   }
 
+  // A fallback above shows up here as another name than the one asked for.
+  // test/integrated/scr_style/test.sh reads this line, and fails without it.
+  LOG_INFO("Video style in use: " << vid_plugin->name);
+
   // Phase 4: the GPU device is initialised inside gpu_direct_init() (the
   // "Direct (GPU)" plugin) — only when that plugin is selected.  Other
   // plugins never touch the GPU device.  video_shutdown() still calls
