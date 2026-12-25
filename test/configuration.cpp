@@ -24,10 +24,12 @@
 #endif
 #include <errno.h>
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <utility>
 
 // TODO(cpitrat): Cleaner way to handle this
@@ -1227,6 +1229,78 @@ TEST_F(ConfigLookupTest, AStagedSerialSaveSurvivesTheNextWriteBack) {
   g_cfg_intent_serial = saved_intent;
   g_config_loaded = saved_loaded;
   CPC = saved_cpc;
+}
+
+// The emulation, render and IPC threads read these fields while the file is
+// written, so the save must not put other values in them even for a moment.
+TEST_F(ConfigLookupTest, ASaveWritesTheIntentWithoutTouchingTheLiveValues) {
+  auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  write_file(cfg, "[system]\nprinter=1\n[video]\nscr_window=1\n");
+  t_CPC const saved_cpc = CPC;
+  t_CPC live;
+  loadConfiguration(live, cfg.string());
+  live.printer = 0;     // printer_start() failed
+  live.scr_window = 0;  // a live fullscreen toggle
+
+  ConfigIntent const intent{1, 1};
+  ASSERT_TRUE(saveConfiguration(live, cfg.string(), &intent));
+  EXPECT_EQ(0u, live.printer);
+  EXPECT_EQ(0u, live.scr_window);
+  config::Config saved;
+  saved.parseFile(cfg.string());
+  EXPECT_EQ(1, saved.getIntValue("system", "printer", -1));
+  EXPECT_EQ(1, saved.getIntValue("video", "scr_window", -1));
+  CPC = saved_cpc;
+}
+
+TEST_F(ConfigLookupTest, TheIntentSaveNeverChangesTheLiveConfiguration) {
+  auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  write_file(cfg, "[video]\nscr_window=1\n");
+  t_CPC const saved_cpc = CPC;
+  bool const saved_loaded = g_config_loaded;
+  loadConfiguration(CPC, cfg.string());
+  g_config_loaded = true;
+  koncpc_capture_config_intent();
+  CPC.scr_window = 0;
+
+  std::atomic<bool> done{false};
+  std::atomic<int> seen{0};
+  std::thread watcher([&] {
+    const volatile unsigned int& window = CPC.scr_window;
+    while (!done.load()) {
+      if (window != 0) ++seen;
+    }
+  });
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_TRUE(koncpc_save_configuration_preserving_intent());
+  }
+  done.store(true);
+  watcher.join();
+  EXPECT_EQ(0, seen.load());
+  g_config_loaded = saved_loaded;
+  CPC = saved_cpc;
+}
+
+// A hand-edited value outside its range is the default, not a wrapped or
+// endless one.
+TEST_F(ConfigurationTest, ValuesOutOfRangeReadAsTheirDefaults) {
+  std::ofstream(getTmpFilename(0))
+      << "[system]\nboot_time=-1\njoystick_menu_button=-4\n"
+         "joystick_vkeyboard_button=1000\n[video]\nscr_scale=9\n";
+  t_CPC CPC;
+  loadConfiguration(CPC, getTmpFilename(0));
+  EXPECT_EQ(5u, CPC.boot_time);
+  EXPECT_EQ(8u, CPC.joystick_menu_button);
+  EXPECT_EQ(9u, CPC.joystick_vkeyboard_button);
+  EXPECT_EQ(1u, CPC.scr_scale);
+
+  std::ofstream(getTmpFilename(0))
+      << "[system]\nboot_time=42\njoystick_menu_button=0\n"
+         "[video]\nscr_scale=0\n";
+  loadConfiguration(CPC, getTmpFilename(0));
+  EXPECT_EQ(42u, CPC.boot_time);
+  EXPECT_GT(CPC.joystick_menu_button, 255u) << "0 is no button";
+  EXPECT_EQ(0u, CPC.scr_scale);
 }
 
 // The baseline advances to what was actually persisted — only after a save

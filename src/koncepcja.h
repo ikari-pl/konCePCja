@@ -1281,7 +1281,14 @@ void unload_expansion_rom(int slot);
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename);
 // Write CPC (including CPC.devices) back to the file, as is: the serializer.
 // Runtime saves go through koncpc_save_live_configuration().
-bool saveConfiguration(t_CPC& CPC, const std::string& configFilename);
+// `intent`, when set, is written instead of the live printer and scr_window,
+// which hold what the session runs with rather than what the user asked for.
+struct ConfigIntent {
+  unsigned int printer;
+  unsigned int scr_window;
+};
+bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
+                       const ConfigIntent* intent = nullptr);
 // CPC.devices -> the device globals (enables, Silicon Disc init, IDE images,
 // serial backend). Startup runs it once after loadConfiguration().
 void apply_device_config(const t_CPC& CPC);
@@ -1292,7 +1299,8 @@ void capture_device_config(t_CPC& CPC);
 // when set, is written instead of the live serial config (Options "save without
 // restart").
 bool koncpc_save_live_configuration(
-    const std::string& path, const SerialConfig* serial_override = nullptr);
+    const std::string& path, const SerialConfig* serial_override = nullptr,
+    const ConfigIntent* intent = nullptr);
 
 void set_cursor_visibility(bool show);
 

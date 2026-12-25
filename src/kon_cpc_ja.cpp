@@ -626,11 +626,8 @@ bool koncpc_save_configuration_preserving_intent() {
   // failed printer_start() or a live fullscreen toggle cannot poison the file.
   // Still required alongside Config::setBaseline(): that guard only skips a
   // key whose live value EQUALS the loaded one, and a toggled scr_window
-  // differs — without this swap the baseline guard would persist it.
-  unsigned int const live_printer = CPC.printer;
-  unsigned int const live_scr_window = CPC.scr_window;
-  CPC.printer = g_cfg_intent_printer;
-  CPC.scr_window = g_cfg_intent_scr_window;
+  // differs. CPC itself is not touched: other threads read it meanwhile.
+  ConfigIntent const intent{g_cfg_intent_printer, g_cfg_intent_scr_window};
   // Target the file this session loaded, not a re-resolved candidate:
   // getConfigurationFilename() walks the lookup list again (and can print /
   // chdir), and its first readable hit need not be g_config_file.
@@ -639,9 +636,8 @@ bool koncpc_save_configuration_preserving_intent() {
   // The serial settings get the same treatment through the override: a
   // "save without restart" edit would otherwise be overwritten by the live
   // (still old) config the next time anything writes the file.
-  bool const ok = koncpc_save_live_configuration(cfg, &g_cfg_intent_serial);
-  CPC.printer = live_printer;
-  CPC.scr_window = live_scr_window;
+  bool const ok =
+      koncpc_save_live_configuration(cfg, &g_cfg_intent_serial, &intent);
   if (!ok) {
     LOG_ERROR("Failed to save configuration to '" << cfg << "'");
   }
@@ -3856,13 +3852,14 @@ void capture_device_config(t_CPC& CPC) {
 }
 
 bool koncpc_save_live_configuration(const std::string& path,
-                                    const SerialConfig* serial_override) {
+                                    const SerialConfig* serial_override,
+                                    const ConfigIntent* intent) {
   // Same serialization as the intent-preserving path; recursive because that
   // path calls this one while holding the mutex.
   std::scoped_lock const save_lock(g_config_save_mutex);
   capture_device_config(CPC);
   if (serial_override != nullptr) CPC.devices.serial = *serial_override;
-  return saveConfiguration(CPC, koncpc_config_write_path(path));
+  return saveConfiguration(CPC, koncpc_config_write_path(path), intent);
 }
 
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
@@ -3907,7 +3904,10 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   const auto read_clamped = [&conf](const char* sect, const char* key, int def,
                                     int lo, int hi) {
     const int v = conf.getIntValue(sect, key, def);
-    return (v >= lo && v <= hi) ? v : def;
+    if (v >= lo && v <= hi) return v;
+    LOG_WARNING(sect << "." << key << "=" << v << " is not in " << lo << ".."
+                     << hi << "; using " << def);
+    return def;
   };
 
   CPC.model = read_clamped("system", "model", 2, 0, 3);  // default: CPC 6128
@@ -3948,7 +3948,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.limit_speed = read_flag("system", "limit_speed", 1);
   CPC.frameskip = read_flag("system", "frameskip", 0);
   CPC.auto_pause = read_flag("system", "auto_pause", 1);
-  CPC.boot_time = conf.getIntValue("system", "boot_time", 5);
+  CPC.boot_time = read_clamped("system", "boot_time", 5, 0, 30000);
   CPC.printer = read_flag("system", "printer", 0);
   CPC.mf2 = read_flag("system", "mf2", 0);
   CPC.keyboard = read_clamped("system", "keyboard", 0, 0, MAX_ROM_MODS);
@@ -3997,10 +3997,11 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     }
   }
   CPC.joysticks = read_flag("system", "joysticks", 1);
+  // Counted from 1 in the file; 0 is no button (it wraps to one no pad has).
   CPC.joystick_menu_button =
-      conf.getIntValue("system", "joystick_menu_button", 9) - 1;
+      read_clamped("system", "joystick_menu_button", 9, 0, 256) - 1;
   CPC.joystick_vkeyboard_button =
-      conf.getIntValue("system", "joystick_vkeyboard_button", 10) - 1;
+      read_clamped("system", "joystick_vkeyboard_button", 10, 0, 256) - 1;
   CPC.resources_path =
       read_path("system", "resources_path", appPath + "/resources");
 
@@ -4022,7 +4023,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
 
   // Default 1x (index 1). NOTE: scr_scale indexes sf[]={0,1,1.5,2,3}, so "2"
   // means 1.5x, not 2x — the old default started every fresh launch at 1.5x.
-  CPC.scr_scale = conf.getIntValue("video", "scr_scale", 1);
+  CPC.scr_scale = read_clamped("video", "scr_scale", 1, 0, 4);
   CPC.scr_preserve_aspect_ratio =
       conf.getIntValue("video", "scr_preserve_aspect_ratio", 1);
   CPC.scr_crt_aspect = conf.getIntValue("video", "scr_crt_aspect", 1);
@@ -4228,7 +4229,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
 // Serialize the live settings back into the INI model and write it out.
 // Mirror image of loadConfiguration: every key written here is read there,
 // same section, same name, same encoding (flags as 0/1 ints).
-bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
+bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
+                       const ConfigIntent* intent) {
   // Record the live window size, so both "Save" and the save-on-exit keep
   // whatever the user last dragged the window to.  In fullscreen the stored
   // value stands, since that size belongs to the display.
@@ -4265,7 +4267,8 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("system", "frameskip", CPC.frameskip);
   conf.setIntValue("system", "speed", CPC.speed);
   conf.setIntValue("system", "auto_pause", CPC.auto_pause);
-  conf.setIntValue("system", "printer", CPC.printer);
+  conf.setIntValue("system", "printer",
+                   intent != nullptr ? intent->printer : CPC.printer);
   conf.setIntValue("system", "mf2", CPC.mf2);
   conf.setIntValue("system", "keyboard", CPC.keyboard);
   conf.setIntValue("system", "keyboard_support_mode",
@@ -4298,8 +4301,8 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("video", "scr_fps", CPC.scr_fps);
   conf.setIntValue("video", "scr_tube", CPC.scr_tube);
   conf.setIntValue("video", "scr_intensity", CPC.scr_intensity);
-  conf.setIntValue("video", "scr_remanency", CPC.scr_remanency);
-  conf.setIntValue("video", "scr_window", CPC.scr_window);
+  conf.setIntValue("video", "scr_window",
+                   intent != nullptr ? intent->scr_window : CPC.scr_window);
   conf.setIntValue("video", "win_w", static_cast<int>(CPC.win_w));
   conf.setIntValue("video", "win_h", static_cast<int>(CPC.win_h));
   conf.setIntValue("video", "vsync", CPC.scr_vsync);
