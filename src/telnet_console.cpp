@@ -26,6 +26,7 @@
 
 #include "telnet_console.h"
 
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -35,6 +36,7 @@
 #include "http_guard.h"
 #include "log.h"
 #include "net_socket.h"
+#include "telnet_keys_testable.h"
 #include "z80_view.h"
 
 TelnetConsole g_telnet;
@@ -78,79 +80,7 @@ void TelnetConsole::drain_input() {
     buf.swap(pending_input);
   }
 
-  // Convert ANSI escape sequences to autotype ~KEY~ syntax.
-  // Everything else passes through as literal characters.
-  std::string autotype_text;
-  for (size_t i = 0; i < buf.size(); i++) {
-    uint8_t const ch = static_cast<uint8_t>(buf[i]);
-
-    // ANSI escape: \x1b[ followed by a letter
-    if (ch == 0x1b && i + 2 < buf.size() && buf[i + 1] == '[') {
-      char const code = buf[i + 2];
-      i += 2;
-      switch (code) {
-        case 'A':
-          autotype_text += "~UP~";
-          continue;
-        case 'B':
-          autotype_text += "~DOWN~";
-          continue;
-        case 'C':
-          autotype_text += "~RIGHT~";
-          continue;
-        case 'D':
-          autotype_text += "~LEFT~";
-          continue;
-        default:
-          break;  // unknown — fall through
-      }
-    }
-
-    // Bare ESC (no [ follows, or end of buffer)
-    if (ch == 0x1b) {
-      autotype_text += "~ESC~";
-      continue;
-    }
-
-    // DEL / Backspace
-    if (ch == 0x7f || ch == 0x08) {
-      autotype_text += "~DEL~";
-      continue;
-    }
-
-    // Tab
-    if (ch == 0x09) {
-      autotype_text += "~TAB~";
-      continue;
-    }
-
-    // Ctrl+C → ESC (common telnet interrupt)
-    if (ch == 0x03) {
-      autotype_text += "~ESC~";
-      continue;
-    }
-
-    // CR or LF → newline (autotype maps \n to RETURN)
-    if (ch == 0x0d) {
-      autotype_text += '\n';
-      // Skip a following LF (CR+LF pair)
-      if (i + 1 < buf.size() && buf[i + 1] == 0x0a) i++;
-      continue;
-    }
-    if (ch == 0x0a) {
-      autotype_text += '\n';
-      continue;
-    }
-
-    // Printable ASCII — pass through directly
-    if (ch >= 0x20 && ch < 0x7f) {
-      autotype_text += static_cast<char>(ch);
-      continue;
-    }
-
-    // Everything else: skip
-  }
-
+  std::string const autotype_text = telnet_keys::to_autotype(buf);
   if (!autotype_text.empty()) {
     g_autotype_queue.enqueue(autotype_text);
   }
@@ -186,6 +116,15 @@ namespace {
 // connect: also how often buffered output is flushed.
 constexpr int kPollMs = 50;
 constexpr int kListenBacklog = 4;
+// How long a connection that says nothing waits before it takes the console
+// from the client that has it. A web request sends its first line at once.
+constexpr std::chrono::milliseconds kTakeoverGrace{300};
+
+bool is_web_request(std::string_view first_bytes) {
+  return http_guard::is_request_line(
+             first_bytes.substr(0, first_bytes.find('\n'))) ||
+         http_guard::is_binary_handshake(first_bytes);
+}
 constexpr std::string_view kBanner = "konCePCja CPC Telnet Console\r\n---\r\n";
 }  // namespace
 
@@ -240,18 +179,60 @@ void TelnetConsole::run() {
     client_connected.store(false);
   };
 
+  auto const attach = [&](net::Socket accepted) {
+    net::close_socket(client);
+    client = accepted;
+    client_connected.store(true);
+    unsent = kBanner;
+    first_read = true;
+  };
+  auto const type = [&](std::string_view text) {
+    first_read = false;
+    std::scoped_lock const lock(input_mutex);
+    static constexpr size_t MAX_PENDING_INPUT = 4096;
+    size_t const space = (pending_input.size() < MAX_PENDING_INPUT)
+                             ? MAX_PENDING_INPUT - pending_input.size()
+                             : 0;
+    pending_input.append(text.substr(0, space));
+  };
+  // A new connection replaces the client, but only once it is known not to be
+  // a web request: a refused one must not cost the user the session. The
+  // next one waits in the backlog meanwhile.
+  net::Socket newcomer = net::kInvalidSocket;
+  std::chrono::steady_clock::time_point takeover;
+
   while (running.load()) {
     bool const have_client = client != net::kInvalidSocket;
 
-    // Accept new connection (replaces existing)
-    if (net::wait_readable(listener, have_client ? 0 : kPollMs)) {
+    if (newcomer == net::kInvalidSocket &&
+        net::wait_readable(listener, have_client ? 0 : kPollMs)) {
       net::Socket const accepted = net::accept_client(listener);
       if (accepted != net::kInvalidSocket) {
-        net::close_socket(client);
-        client = accepted;
-        client_connected.store(true);
-        unsent = kBanner;
-        first_read = true;
+        if (have_client) {
+          newcomer = accepted;
+          takeover = std::chrono::steady_clock::now() + kTakeoverGrace;
+        } else {
+          attach(accepted);
+        }
+      }
+    }
+    if (newcomer != net::kInvalidSocket) {
+      if (net::wait_readable(newcomer, 0)) {
+        std::uint8_t buf[4096];
+        net::IoResult const r = net::recv_some(newcomer, buf, sizeof(buf));
+        std::string_view const text(reinterpret_cast<const char*>(buf),
+                                    r.bytes);
+        if (r.status == net::IoStatus::kOk && !is_web_request(text)) {
+          attach(newcomer);
+          type(text);
+          newcomer = net::kInvalidSocket;
+        } else if (r.status != net::IoStatus::kWouldBlock) {
+          net::close_socket(newcomer);
+          newcomer = net::kInvalidSocket;
+        }
+      } else if (!have_client || std::chrono::steady_clock::now() >= takeover) {
+        attach(newcomer);
+        newcomer = net::kInvalidSocket;
       }
     }
     if (client == net::kInvalidSocket) continue;
@@ -264,19 +245,11 @@ void TelnetConsole::run() {
       if (r.status == net::IoStatus::kOk) {
         std::string_view const text(reinterpret_cast<const char*>(buf),
                                     r.bytes);
-        if (first_read &&
-            (http_guard::is_request_line(text.substr(0, text.find('\n'))) ||
-             http_guard::is_binary_handshake(text))) {
+        if (first_read && is_web_request(text)) {
           drop_client();
           continue;
         }
-        first_read = false;
-        std::scoped_lock const lock(input_mutex);
-        static constexpr size_t MAX_PENDING_INPUT = 4096;
-        size_t const space = (pending_input.size() < MAX_PENDING_INPUT)
-                                 ? MAX_PENDING_INPUT - pending_input.size()
-                                 : 0;
-        pending_input.append(text.substr(0, space));
+        type(text);
       } else if (r.status != net::IoStatus::kWouldBlock) {
         drop_client();
         continue;
@@ -299,6 +272,7 @@ void TelnetConsole::run() {
   }
 
   drop_client();
+  net::close_socket(newcomer);
   net::close_socket(listener);
   net::cleanup();
 }
