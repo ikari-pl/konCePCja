@@ -2,6 +2,7 @@
 
 // konCePCja — command-line parsing for the emulator binary.
 
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -89,6 +90,14 @@ void koncpc_absolutize_launch_paths(std::vector<std::string>& slot_list,
 
 // A TCP port in decimal, 1..65535 and nothing else; false leaves `port`.
 bool koncpc_parse_port(const std::string& text, int& port);
+
+// An --exit-after length: "100f" or "100" (frames), "5s" or "3000ms" (host
+// time). Digits and one of those units, nothing else; false leaves `limit`.
+struct ExitAfter {
+  bool frames = true;  // false: `count` is milliseconds
+  uint32_t count = 0;
+};
+bool koncpc_parse_exit_after(const std::string& text, ExitAfter& limit);
 
 // Why these arguments cannot start a --connect frontend, or "" when they can
 // (or when --connect was not given). A frontend builds no machine, so every

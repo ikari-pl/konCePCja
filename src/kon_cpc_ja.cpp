@@ -6515,23 +6515,10 @@ int koncpc_main(int argc, char** argv) {
   g_log_fps = args.fps;
   g_exit_on_break = args.exitOnBreak;
 
-  // Parse --exit-after spec: Nf (frames), Ns (seconds), Nms (milliseconds)
-  if (!args.exitAfter.empty()) {
-    const std::string& spec = args.exitAfter;
-    if (spec.size() > 2 && spec.substr(spec.size() - 2) == "ms") {
-      g_exit_mode = EXIT_MS;
-      g_exit_target = std::stoul(spec.substr(0, spec.size() - 2));
-    } else if (spec.back() == 's') {
-      g_exit_mode = EXIT_MS;
-      g_exit_target = std::stoul(spec.substr(0, spec.size() - 1)) * 1000;
-    } else if (spec.back() == 'f') {
-      g_exit_mode = EXIT_FRAMES;
-      g_exit_target = std::stoul(spec.substr(0, spec.size() - 1));
-    } else {
-      // Default: treat bare number as frames
-      g_exit_mode = EXIT_FRAMES;
-      g_exit_target = std::stoul(spec);
-    }
+  // Checked when the command line was parsed.
+  if (ExitAfter limit; koncpc_parse_exit_after(args.exitAfter, limit)) {
+    g_exit_mode = limit.frames ? EXIT_FRAMES : EXIT_MS;
+    g_exit_target = limit.count;
   }
 
   // Own the termination signals: SDL would turn them into SDL_EVENT_QUIT,

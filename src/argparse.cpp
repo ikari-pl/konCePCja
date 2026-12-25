@@ -10,13 +10,17 @@
 #include "argparse.h"
 
 #include <cctype>
+#include <charconv>
+#include <cstdint>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "config_location.h"
@@ -229,6 +233,11 @@ void applyOption(char name, const std::string& value, char* progname,
       args.debug = true;
       break;
     case 'E':
+      if (ExitAfter limit; !koncpc_parse_exit_after(value, limit)) {
+        LOG_ERROR("Invalid --exit-after: '" << value
+                                            << "' (use 100f, 5s or 3000ms)");
+        usage(std::cerr, progname, 1);
+      }
       args.exitAfter = value;
       break;
     case 'F':
@@ -396,6 +405,25 @@ void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
   }
 
   LOG_DEBUG("slot_list: " << stringutils::join(slot_list, ","))
+}
+
+bool koncpc_parse_exit_after(const std::string& text, ExitAfter& limit) {
+  uint32_t count = 0;
+  const char* const end = text.data() + text.size();
+  auto const [rest, error] = std::from_chars(text.data(), end, count);
+  if (error != std::errc{}) return false;
+  std::string const unit(rest, end);
+  if (unit.empty() || unit == "f") {
+    limit = {true, count};
+  } else if (unit == "ms") {
+    limit = {false, count};
+  } else if (unit == "s" &&
+             count <= std::numeric_limits<uint32_t>::max() / 1000) {
+    limit = {false, count * 1000};
+  } else {
+    return false;
+  }
+  return true;
 }
 
 bool koncpc_parse_port(const std::string& text, int& port) {
