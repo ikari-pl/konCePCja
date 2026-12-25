@@ -612,6 +612,9 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // 6128: a stock 64K 464 and a 576K Yarek config both booted with 128K while
   // the status bar and `config get ram_size` reported the requested figure.
   b.machine.set_ram_size(static_cast<size_t>(CPC.ram_size) * 1024);
+  // The Machine outlives a rebuild: a Silicon Disc the last one had must go
+  // when it is off now, or its banks stay in place of the RAM there.
+  if (!g_silicon_disc.enabled) b.machine.enable_silicon_disc(false);
   if (!b.machine.build(b.rom.data(), b.rom.size())) {
     LOG_ERROR("subcycle engine: cannot load system ROM "
               << rom_file << " (" << b.rom.size() << " bytes)");

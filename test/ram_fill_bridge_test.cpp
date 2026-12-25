@@ -25,6 +25,7 @@
 #include "koncepcja.h"
 #include "ram_fill.h"
 #include "reset_host.h"
+#include "silicon_disc.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "symbiface.h"
@@ -168,6 +169,32 @@ TEST_F(RamFillBridgeTest, AnImageLargerThanTheMachineIsClamped) {
   ASSERT_NE(nullptr, m);
   ASSERT_EQ(128u * 1024, m->ram_size());
   expect_ram(*m, big, m->ram_size());
+}
+
+// Turned off while no machine runs (a configuration loaded, then a rebuild),
+// the Silicon Disc is gone from the next one: its banks are RAM like the rest.
+TEST_F(RamFillBridgeTest, ARebuildWithTheSiliconDiscOffTakesItOut) {
+  for (unsigned const ram_kb : {128u, 576u}) {
+    SCOPED_TRACE(ram_kb);
+    const size_t len = size_t{ram_kb} * 1024;
+    const auto fill = image("0xC3", len);
+    subcycle::Machine* m = start(ram_kb, fill, RunTier::Fast);
+    ASSERT_NE(nullptr, m);
+    subcycle_bridge_silicon_disc_fit(true);
+    silicon_ = true;
+    ASSERT_TRUE(m->silicon_disc_enabled());
+
+    subcycle_bridge_stop();
+    started_ = false;
+    g_silicon_disc.enabled = false;
+    m = start(ram_kb, fill, RunTier::Fast);
+    ASSERT_NE(nullptr, m);
+    EXPECT_FALSE(m->silicon_disc_enabled());
+    ASSERT_EQ(len, m->ram_size());
+    expect_ram(*m, fill, len);
+    subcycle_bridge_stop();
+    started_ = false;
+  }
 }
 
 // The Silicon Disc is battery-backed RAM: a rebuild's power-on image must not
