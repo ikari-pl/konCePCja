@@ -189,3 +189,5 @@ extern byte bTapeLevel;
 // ordinals match the deck Device's own walk (hw/tape.cpp block_len) — the
 // seek UI relies on that.
 void tape_scan_blocks();
+// How many blocks the last scan found; any thread.
+int host_tape_block_count();

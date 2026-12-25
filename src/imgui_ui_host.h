@@ -40,7 +40,6 @@ class ImGuiUiHost final : public IUiHost {
 
   void toggle_command_palette() override;
   void request_file_dialog(FileDialogAction action) override;
-  bool request_reset_confirmation() override;
   void release_video_textures() override;
   void await_background_work() override;
 

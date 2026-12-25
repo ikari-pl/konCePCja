@@ -43,6 +43,7 @@ Rules-Requires-Root: no
 Package: koncepcja
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: xdg-desktop-portal | zenity
 Description: Amstrad CPC emulator with a debugger and an IPC control port
  konCePCja emulates the Amstrad CPC 464, 664, 6128 and the 6128+ at the
  chip level: Z80, Gate Array, CRTC 6845 (types 0-3), PPI, AY-3-8912, uPD765

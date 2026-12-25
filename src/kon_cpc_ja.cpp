@@ -120,6 +120,7 @@ KoncepcjaIpcServer* g_ipc = new KoncepcjaIpcServer();
 #include "fileutils.h"
 #include "imgui_ui_testable.h"
 #include "log.h"
+#include "media_open.h"
 #include "portable-file-dialogs.h"
 #include "ram_fill.h"
 #include "savepng.h"
@@ -4637,8 +4638,14 @@ void koncpc_menu_action(int action) {
       // so advancing past the last disk returns to the first — there is no
       // "past the end" to report. Read the index back afterwards: it is the
       // disk actually loaded, which is not necessarily the one asked for.
-      CPC.driveA.zip_index += 1;
-      if (file_load(CPC.driveA) == 0) {
+      int const rc = cpc_with_machine_held([] {
+        unsigned int const was = CPC.driveA.zip_index;
+        CPC.driveA.zip_index = was + 1;
+        int const loaded = file_load(CPC.driveA);
+        if (loaded != 0) CPC.driveA.zip_index = was;
+        return loaded;
+      });
+      if (rc == 0) {
         set_osd_message("Archive disk " +
                         std::to_string(CPC.driveA.zip_index + 1));
       } else {
@@ -6547,55 +6554,15 @@ int koncpc_main(int argc, char** argv) {
             continue;
           }
 
-          // Route by the list slotshandler actually accepts for drive A
-          // (.dsk/.ipf/.raw + the flux containers .scp/.hfe/.a2r) instead of
-          // a hand-kept copy — a dropped .hfe used to hit the unknown-file
-          // toast because this list had drifted from the loaders.
-          if (extension_in_dotted_list(drive_extensions(DRIVE::DSK_A), ext)) {
-            if (disc_insert(CPC.driveA, drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success, "Drive A: " + drop_fname);
-              koncpc_mru_push(CPC.mru_disks, drop_path);
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Failed to load disk: " + drop_fname);
-            }
-          } else if (ext == ".cdt" || ext == ".voc") {
-            if (tape_deck_insert(CPC.tape, drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success,
-                              "Tape loaded: " + drop_fname);
-              koncpc_mru_push(CPC.mru_tapes, drop_path);
-              tape_scan_blocks();
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Failed to load tape: " + drop_fname);
-            }
-          } else if (ext == ".sna") {
-            if (snapshot_insert(drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success,
-                              "Snapshot loaded: " + drop_fname);
-              koncpc_mru_push(CPC.mru_snaps, drop_path);
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Failed to load snapshot: " + drop_fname);
-            }
-          } else if (ext == ".cpr" || ext == ".xpr") {
-            if (cpc_cartridge_insert(drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success,
-                              "Cartridge loaded: " + drop_fname);
-              koncpc_mru_push(CPC.mru_carts, drop_path);
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Failed to load cartridge: " + drop_fname);
-            }
+          // Routed by the lists the loaders accept, a ZIP by what is in it.
+          if (auto const kind = media_kind_of(drop_path)) {
+            MediaOpenResult const opened = media_open(*kind, drop_path);
+            ui_host().toast(
+                opened.ok ? UiToastLevel::Success : UiToastLevel::Error,
+                opened.message);
           } else if (ext == ".zip") {
-            // Try as disk first (most common zip content)
-            if (disc_insert(CPC.driveA, drop_path) == 0) {
-              ui_host().toast(UiToastLevel::Success, "Drive A: " + drop_fname);
-              koncpc_mru_push(CPC.mru_disks, drop_path);
-            } else {
-              ui_host().toast(UiToastLevel::Error,
-                              "Unsupported ZIP content: " + drop_fname);
-            }
+            ui_host().toast(UiToastLevel::Error,
+                            "Nothing to load in this ZIP: " + drop_fname);
           } else {
             ui_host().toast(UiToastLevel::Error,
                             "Unknown file type: " + drop_fname);
@@ -6719,14 +6686,7 @@ int koncpc_main(int argc, char** argv) {
                 koncpc_menu_action(KONCPC_MF2STOP);
                 break;
               case KONCPC_RESET:
-                // The menu asks before a reset that would lose disk edits;
-                // F5 is how people actually reset, so it must ask too.
-                // Headless and IPC keep the unconditional path — there is no
-                // one to answer a modal.
-                if (g_headless || !driveAltered() ||
-                    !ui_host().request_reset_confirmation()) {
-                  koncpc_menu_action(KONCPC_RESET);
-                }
+                koncpc_menu_action(KONCPC_RESET);
                 break;
               case KONCPC_JOY:
                 koncpc_menu_action(KONCPC_JOY);

@@ -301,6 +301,19 @@ TEST_F(DiscSaveTest, LoadingTheDiscInTheDriveAgainKeepsItsWrites) {
   EXPECT_EQ(1u, files_in(dir_ / "discs"));
 }
 
+// Why F5 and the menus reset without asking: there is nothing to lose.
+TEST_F(DiscSaveTest, AResetKeepsTheDiscAndItsWrites) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  load(0, a);
+  write(0, 39, 77);
+  emulator_reset();
+  EXPECT_EQ(77, in_drive(0, 39));
+  eject(0);
+  EXPECT_EQ(77, in_file(a, 39));
+}
+
 TEST_F(DiscSaveTest, ADiscAlsoLoadedInTheOtherDriveKeepsBothSetsOfWrites) {
   TestBridgeRom rom({0x18, 0xFE});
   ASSERT_TRUE(rom.started());

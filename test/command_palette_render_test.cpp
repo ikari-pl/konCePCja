@@ -275,13 +275,6 @@ TEST_F(PaletteActions, AnActionRunsAndPressesNoCpcKey) {
   for (byte const row : keyboard_matrix) EXPECT_EQ(0xFF, row);
 }
 
-TEST_F(PaletteActions, ResetAsksBeforeLosingDiskEdits) {
-  driveA.altered = true;
-  imgui_state.confirm_reset = false;
-  ASSERT_TRUE(run(KONCPC_RESET));
-  EXPECT_TRUE(imgui_state.confirm_reset);
-}
-
 TEST_F(PaletteActions, EveryMenuActionIsListedAndNoScriptingOne) {
   for (const MenuAction& a : koncpc_menu_actions()) {
     auto const& cmds = palette_.commands();

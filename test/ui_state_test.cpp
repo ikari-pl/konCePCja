@@ -308,11 +308,6 @@ TEST_F(UIStateTest, LayoutDropdownToggle) {
 
 // ─── File dialog state ───────────────────────────
 
-TEST_F(UIStateTest, FileDialogStartsNone) {
-  EXPECT_EQ(imgui_state.pending_dialog, FileDialogAction::None);
-  EXPECT_TRUE(imgui_state.pending_dialog_result.empty());
-}
-
 TEST_F(UIStateTest, FileDialogActionsAreDistinct) {
   // Verify all file dialog actions have unique values
   EXPECT_NE(static_cast<int>(FileDialogAction::LoadDiskA),
