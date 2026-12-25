@@ -32,8 +32,16 @@ using AutoTypeCmdFunc = std::function<bool(uint16_t koncpc_cmd)>;
 class AutoTypeQueue {
  public:
   // Parse WinAPE ~KEY~ syntax into action queue.
-  // Returns empty string on success, error message on failure.
-  std::string enqueue(const std::string& text);
+  // Returns empty string on success, error message on failure; nothing is
+  // queued then. `replace` drops what is queued first, as clear() does.
+  std::string enqueue(const std::string& text, bool replace = false);
+
+  // enqueue() takes text up to this many actions, hours of typing, and
+  // answers kQueueFull beyond it.
+  static constexpr size_t kMaxActions = 262144;
+  static constexpr const char* kQueueFull = "too much text is queued already";
+  // The longest ~PAUSE n~: an hour of 50 Hz frames.
+  static constexpr int kMaxPauseFrames = 180000;
 
   // Parse the legacy autocmd encoding into the action queue: plain chars type
   // themselves, '\a'+char is a CPC special key, '\f'+char is an emulator
@@ -69,7 +77,7 @@ class AutoTypeQueue {
   bool is_active() const;
   size_t remaining() const;
 
-  // Clear queue
+  // Drops what is queued. A key being typed is let go by the next tick().
   void clear();
 
   // Access internal queue for testing — returns a copy for thread safety
@@ -83,6 +91,8 @@ class AutoTypeQueue {
   mutable std::mutex mutex_;
 
  private:
+  void clear_locked();
+
   std::deque<AutoTypeAction> queue_;
   int pause_counter_ = 0;
   // For CHAR_PRESS_RELEASE: press on one frame, release on next

@@ -14,7 +14,10 @@
 #include <vector>
 
 #include "debug_target_remote.h"
+#include "stringutils.h"
 #include "user_export_dir.h"
+
+using stringutils::lower;
 
 namespace remote {
 
@@ -153,13 +156,6 @@ std::string bp_entry_text(const kcpc::BpEntry& e) {
   // A condition another client stored may hold a line break.
   if (!e.condition.empty()) out += " if " + one_line(e.condition);
   return out;
-}
-
-std::string lower(std::string text) {
-  for (char& c : text) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return text;
 }
 
 // The tail of a core `bp add` / `wp add` / `iobp add` line: `if <expr>` and

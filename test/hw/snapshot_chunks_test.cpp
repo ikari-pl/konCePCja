@@ -1277,6 +1277,12 @@ TEST_F(SnapshotChunks, HeaderHoldsTheWholeCrtcState) {
   crtc_peek(b.crtc(), &r);
   EXPECT_EQ(r.vta, 11);
   EXPECT_EQ(r.vcc, 38);
+
+  // The first line of the adjust counts 0, and is one of its lines all the
+  // same.
+  crtc_restore_v3(a.crtc(), 0x3000, 300, 10, 38, 2, 0, 0, 0x80, 0);
+  f = save(a);
+  EXPECT_EQ(f[offsetof(t_SNA_header, crtc_flags)] & 0x80, 0x80);
 }
 
 // The two bytes at &A2 are the scanline in the frame, whatever the envelope

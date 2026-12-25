@@ -10,7 +10,10 @@
 
 #include "debug_timers.h"
 #include "koncepcja.h"
+#include "stringutils.h"
 #include "z80_view.h"
+
+using stringutils::lower;
 
 // ─── Tokenizer ──────────────────────────────────────────────────────
 
@@ -305,14 +308,6 @@ class Parser {
     n->name = name;
     n->arg = std::move(arg);
     return n;
-  }
-
-  // Lowercase helper
-  static std::string lower(const std::string& s) {
-    std::string r = s;
-    std::transform(r.begin(), r.end(), r.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    return r;
   }
 
   // Grammar: or_expr := xor_expr ('or' xor_expr)*

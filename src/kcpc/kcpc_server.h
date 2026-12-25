@@ -140,11 +140,13 @@ using KeyFn =
     std::function<Status(std::uint8_t row, std::uint8_t bit, bool down)>;
 // Releases every key of the matrix, whoever pressed it.
 using KeysReleaseFn = std::function<Status()>;
-// Queues `text` for typing. `pending` is how many key actions are queued
-// afterwards. kBadPayload when the text does not parse (`message` says why);
-// nothing was queued then.
-using TextFn = std::function<Status(
-    const std::string& text, std::uint32_t& pending, std::string& message)>;
+// Queues `text` for typing, in the place of what is queued when `replace`.
+// `pending` is how many key actions are queued afterwards. kBadPayload when
+// the text does not parse, kBusy when the queue has no room (`message` says
+// why); nothing was queued or dropped then.
+using TextFn =
+    std::function<Status(const std::string& text, bool replace,
+                         std::uint32_t& pending, std::string& message)>;
 // Moves the mouse and, when `set_buttons`, sets its buttons
 // (kMouseButton*). kNotPresent when no mouse is fitted.
 using MouseFn = std::function<Status(int dx, int dy, bool set_buttons,

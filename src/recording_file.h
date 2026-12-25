@@ -1,5 +1,5 @@
 /* recording_file.h — the file a recorder writes, never at the cost of one that
- * was there before.
+ * was there before. The one-shot exports (PNG, SVG, trace) use it too.
  *
  * A path with nothing at it is created and written directly. An existing
  * regular file is left alone while the recording runs: the recording goes to a

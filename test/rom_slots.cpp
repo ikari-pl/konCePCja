@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -339,33 +340,24 @@ TEST_F(RomSlotsTest, RomInfoRejectsSlot32) {
   EXPECT_TRUE(resp.find("ERR 400 slot must be 0-31") != std::string::npos);
 }
 
-TEST_F(RomSlotsTest, ArraySizeIsMaxRomSlots) {
-  for (int i = 0; i < MAX_ROM_SLOTS; i++) {
-    CPC.rom_file[i] = "slot_" + std::to_string(i);
-  }
-  for (int i = 0; i < MAX_ROM_SLOTS; i++) {
-    EXPECT_EQ(CPC.rom_file[i], "slot_" + std::to_string(i));
-  }
-  for (int i = 0; i < MAX_ROM_SLOTS; i++) {
-    CPC.rom_file[i] = "";
-  }
-}
-
+// A config written when there were 16 slots leaves the others empty.
 TEST_F(RomSlotsTest, BackwardCompatibility16SlotConfig) {
+  std::filesystem::path const cfg = tmp_dir / "old.cfg";
+  {
+    std::ofstream f(cfg);
+    f << "[rom]\n";
+    for (int i = 0; i < 16; i++) {
+      f << "slot" << (i < 10 ? "0" : "") << i << "=old" << i << ".rom\n";
+    }
+  }
+  auto const loaded = std::make_unique<t_CPC>();
+  loaded->rom_file[16] = "stale.rom";
+  loadConfiguration(*loaded, cfg.string());
   for (int i = 0; i < 16; i++) {
-    CPC.rom_file[i] = "legacy_rom_" + std::to_string(i);
+    EXPECT_EQ(loaded->rom_file[i], "old" + std::to_string(i) + ".rom");
   }
   for (int i = 16; i < MAX_ROM_SLOTS; i++) {
-    CPC.rom_file[i] = "";
-  }
-  for (int i = 0; i < 16; i++) {
-    EXPECT_EQ(CPC.rom_file[i], "legacy_rom_" + std::to_string(i));
-  }
-  for (int i = 16; i < MAX_ROM_SLOTS; i++) {
-    EXPECT_EQ(CPC.rom_file[i], "");
-  }
-  for (int i = 0; i < MAX_ROM_SLOTS; i++) {
-    CPC.rom_file[i] = "";
+    EXPECT_EQ(loaded->rom_file[i], "") << i;
   }
 }
 

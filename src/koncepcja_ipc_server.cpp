@@ -51,6 +51,7 @@
 #include "asm_source.h"
 #include "avi_recorder.h"
 #include "config_profile.h"
+#include "configuration.h"
 #include "cpc_key_tables.h"
 #include "crtc_types.h"
 #include "data_areas.h"
@@ -171,6 +172,8 @@ int parse_int(const std::string& s) {
 namespace {
 bool is_safe_path(const std::string& path_str) {
   if (path_str.empty()) return false;
+  // Neither can be saved in the configuration, and a file call stops at a NUL.
+  if (!config::fits_one_line(path_str)) return false;
   std::filesystem::path p;
   try {
     p = path_str;
@@ -1131,6 +1134,10 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
                                IpcConfigHold hold) {
   effect = IpcConfigEffect::Now;
   note.clear();
+  if (!config::fits_one_line(value)) {
+    note = "a value must be one line";
+    return IpcConfigStatus::BadValue;
+  }
   if (key == "model") {
     int model = 0;
     if (!config_number(value, model) || model < 0 || model > 3) {
@@ -2175,8 +2182,7 @@ void init_command_registry() {
       "<path> | trace status | trace <n>",
       "Z80 instruction trace",
       "Ring-buffer execution trace (default 65536 entries). Records every\n"
-      "retired instruction (PC + A/F/BC/DE/HL/SP + opcode) under BOTH the\n"
-      "legacy core and the sub-cycle engine (engine=1).\n"
+      "retired instruction (PC + A/F/BC/DE/HL/SP + opcode).\n"
       "  on:       Enable tracing.\n"
       "  off:      Disable tracing.\n"
       "  dump:     Write trace buffer to text file.\n"
@@ -2770,14 +2776,9 @@ std::string handle_command(const std::string& line) {
         return ok_with_context();
       }
       if (ext == ".sna") {
-        CpcPauseLease lease;
-        if (!lease.idle()) return z80_not_idle(lease);
-        const t_slot previous = CPC.snapshot;
-        CPC.snapshot.file = path;
-        CPC.snapshot.zip_index = 0;
-        int const rc = file_load(CPC.snapshot);
-        if (rc != 0) CPC.snapshot = previous;
-        lease.restore_run_state();
+        int const rc = snapshot_insert(path);
+        if (rc == ERR_Z80_NOT_IDLE)
+          return err_with_context(409, "z80-not-idle");
         if (rc != 0) return "ERR 500 load-sna\n";
         ipc_mru_stage(&t_CPC::mru_snaps, path);
         return ok_with_context();
@@ -2998,8 +2999,7 @@ std::string handle_command(const std::string& line) {
         resp << buf;
       }
       // INT_DELAY is the Gate Array's hs_count, the HSYNC countdown after a
-      // VSYNC. It used to print GateArray.int_delay, a field nothing has
-      // written since the Devices took over: always 00.
+      // VSYNC.
       snprintf(buf, sizeof(buf),
                " ROM_CFG=%02X RAM_CFG=%02X SL=%02X INT_DELAY=%02X",
                view.ga.ROM_config, view.ga.RAM_config, view.ga.sl_count,
@@ -3360,10 +3360,9 @@ std::string handle_command(const std::string& line) {
         if (parts.size() < 3) return "ERR 400 bad-args\n";
         if (parts.size() > 3) return kSurplusWords;
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
-        CpcPauseLease lease;
-        if (!lease.idle()) return z80_not_idle(lease);
-        int const rc = snapshot_load(parts[2]);
-        lease.restore_run_state();
+        int const rc = snapshot_load_alone(parts[2]);
+        if (rc == ERR_Z80_NOT_IDLE)
+          return err_with_context(409, "z80-not-idle");
         if (rc != 0) return "ERR 500 snapshot-load\n";
         ipc_mru_stage(&t_CPC::mru_snaps, parts[2]);
         return ok_with_context();

@@ -873,9 +873,9 @@ WinAPE-compatible auto-type with special key syntax.
 
 | Command | Description |
 |---------|-------------|
-| `autotype <text>` | Queue text for typing. Supports `~KEY~` syntax for special keys (e.g. `~ENTER~`, `~SHIFT~`). |
+| `autotype <text>` | Queue text for typing. Supports `~KEY~` syntax for special keys (e.g. `~ENTER~`, `~SHIFT~`). `ERR 400` when 262144 key actions would be queued with it, or for a `~PAUSE n~` above 180000 frames (an hour) |
 | `autotype status` | `OK active: N actions remaining` or `OK idle` |
-| `autotype clear` | Cancel pending auto-type queue. |
+| `autotype clear` | Cancel pending auto-type queue. The key being typed is let go. |
 
 > A literal `;` cannot appear in `<text>` for `autotype` or `input type`: the
 > IPC line parser splits every raw line on `;` for command chaining before
@@ -1082,7 +1082,7 @@ Save and switch between named config presets.
 | `profile current` | Show active profile name |
 | `profile load <name>` | Switch to named profile. A setting the profile does not name keeps its current value; the built-in profiles name only `model` and `ram_size`. Soft settings apply under a pause lease; when `model` or `ram_size` changes, rebuilds the machine on the main thread (same idle path as `config apply`). Load/rebuild failures restore the caller's run state, except `ERR 504 rebuild-still-running` which leaves the machine paused under the in-flight identity; `ERR 409 not-from-event` as an `event` command |
 | `profile save <name>` | Save current config as named profile |
-| `profile delete <name>` | Remove a profile |
+| `profile delete <name>` | Remove a profile. For a built-in's name it removes the file saved over it, and the built-in is back; a built-in itself cannot be deleted |
 
 ## Configuration
 

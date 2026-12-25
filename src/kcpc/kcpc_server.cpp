@@ -1450,13 +1450,15 @@ class Server::Connection {
                    const std::vector<std::uint8_t>& payload) {
     Reader r(payload);
     std::string text;
-    if (!r.str(text)) {
+    std::uint8_t flags = 0;
+    if (!read_text_request(r, text, flags)) {
       respond_error(header, Status::kBadPayload, "TEXT payload too short");
       return;
     }
     std::uint32_t pending = 0;
     std::string message;
-    Status const status = config_.text(text, pending, message);
+    Status const status =
+        config_.text(text, (flags & kTextFlagReplace) != 0, pending, message);
     if (status != Status::kOk) {
       respond_error(header, status,
                     message.empty() ? machine_refusal(status) : message);

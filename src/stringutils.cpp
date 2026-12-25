@@ -58,6 +58,13 @@ std::string trim(std::string_view s, char c) {
   return std::string(s.substr(first, last - first + 1));
 }
 
+std::string trim(std::string_view s) {
+  constexpr std::string_view kSpace = " \t\r\n";
+  size_t const first = s.find_first_not_of(kSpace);
+  if (first == std::string_view::npos) return "";
+  return std::string(s.substr(first, s.find_last_not_of(kSpace) - first + 1));
+}
+
 std::string lower(std::string_view s) {
   std::string result(s);
   std::transform(result.begin(), result.end(), result.begin(), to_lower_ascii);

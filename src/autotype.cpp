@@ -29,7 +29,7 @@ int resolve_key_name(const std::string& name) {
 }
 }  // namespace
 
-std::string AutoTypeQueue::enqueue(const std::string& text) {
+std::string AutoTypeQueue::enqueue(const std::string& text, bool replace) {
   std::scoped_lock const lock(mutex_);
   std::deque<AutoTypeAction> parsed;
 
@@ -59,7 +59,8 @@ std::string AutoTypeQueue::enqueue(const std::string& text) {
         std::string const num_str = tag.substr(6);
         char* endptr = nullptr;
         long const frames = std::strtol(num_str.c_str(), &endptr, 10);
-        if (endptr == num_str.c_str() || *endptr != '\0' || frames < 1) {
+        if (endptr == num_str.c_str() || *endptr != '\0' || frames < 1 ||
+            frames > kMaxPauseFrames) {
           return "bad PAUSE value: " + tag;
         }
         AutoTypeAction a;
@@ -118,6 +119,10 @@ std::string AutoTypeQueue::enqueue(const std::string& text) {
     parsed.push_back(a);
     i++;
   }
+
+  size_t const queued = replace ? 0 : queue_.size();
+  if (queued + parsed.size() > kMaxActions) return kQueueFull;
+  if (replace) clear_locked();
 
   // Append parsed actions to existing queue
   for (auto& a : parsed) {
@@ -270,10 +275,12 @@ size_t AutoTypeQueue::remaining() const {
 
 void AutoTypeQueue::clear() {
   std::scoped_lock const lock(mutex_);
+  clear_locked();
+}
+
+// awaiting_release_ stays: the key it stands for is down on the CPC.
+void AutoTypeQueue::clear_locked() {
   queue_.clear();
   pause_counter_ = 0;
-  awaiting_release_ = false;
-  pending_release_key_ = 0;
-  inter_char_pause_ = false;
   blocked_ = false;
 }

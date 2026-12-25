@@ -97,7 +97,6 @@ extern byte bit_values[];
 
 extern std::vector<byte> pbTapeImage;
 extern byte* pbTapeImageEnd;
-extern dword dwTapeZeroPulseCycles;
 extern std::atomic<dword> dwFrameCountOverall;
 
 // `imgui_state` singleton lives in src/imgui_state.cpp so the symbol is

@@ -479,6 +479,8 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
   std::uint32_t pending = 0;
   ASSERT_TRUE(client->text("run\"", pending).ok());
   EXPECT_EQ(pending, 4U);
+  ASSERT_TRUE(client->text("ab", pending, kcpc::kTextFlagReplace).ok());
+  EXPECT_EQ(pending, 2U);
   kcpc::MouseRequest mouse;
   mouse.dx = -3;
   mouse.dy = 4;

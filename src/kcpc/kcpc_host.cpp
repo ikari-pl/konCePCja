@@ -1760,12 +1760,13 @@ kcpc::Status kcpc_host_keys_release() {
   return Status::kOk;
 }
 
-kcpc::Status kcpc_host_text(const std::string& text, std::uint32_t& pending,
-                            std::string& message) {
-  std::string error = g_autotype_queue.enqueue(text);
+kcpc::Status kcpc_host_text(const std::string& text, bool replace,
+                            std::uint32_t& pending, std::string& message) {
+  std::string error = g_autotype_queue.enqueue(text, replace);
   if (!error.empty()) {
     message = std::move(error);
-    return Status::kBadPayload;
+    return message == AutoTypeQueue::kQueueFull ? Status::kBusy
+                                                : Status::kBadPayload;
   }
   pending = static_cast<std::uint32_t>(g_autotype_queue.remaining());
   return Status::kOk;

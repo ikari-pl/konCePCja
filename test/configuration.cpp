@@ -1320,6 +1320,16 @@ TEST_F(ConfigurationTest, keysWithoutOverridesSaveExactlyAsBefore) {
   EXPECT_NE(oss.str().find("model=3"), std::string::npos) << oss.str();
 }
 
+// A line break in a value would come back as settings of its own.
+TEST_F(ConfigurationTest, aValueOfMoreThanOneLineIsNotSaved) {
+  configuration_.parseString("[file]\ndrvA_path=/discs\n");
+  configuration_.setStringValue("file", "drvA_path", "/x\n[system]\nmodel=1");
+  configuration_.setStringValue("file", "drvB_path", std::string("/y\0z", 4));
+  std::ostringstream oss;
+  configuration_.toStream(oss);
+  EXPECT_EQ("[file]\ndrvA_path=/discs\n", oss.str());
+}
+
 TEST_F(ConfigurationTest, toStreamDumpsConfig) {
   std::string config = "[system]\nmodel=1\n";
   configuration_.parseString(config);

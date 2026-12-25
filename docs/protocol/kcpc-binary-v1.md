@@ -207,7 +207,7 @@ text.
 | 5 | `UNKNOWN_OPCODE` | Not implemented by this server | stays open |
 | 6 | `BAD_PAYLOAD` | Payload too short or a field has an invalid value | stays open |
 | 7 | `NOT_CONTROLLER` | The request changes the machine and the client is an observer | stays open |
-| 8 | `BUSY` | The runner did not go idle in time, another pause lease kept the machine, or a step is already in progress (a client's, the text IPC's or the DevTools') | stays open |
+| 8 | `BUSY` | The runner did not go idle in time, another pause lease kept the machine, or a step is already in progress (a client's, the text IPC's or the DevTools'), or the typing queue is full (`TEXT`) | stays open |
 | 9 | `OUT_OF_RANGE` | Address, length, bank or index outside what exists | stays open |
 | 10 | `TOO_LARGE` | The reply would exceed the frame limit | stays open |
 | 11 | `NOT_PRESENT` | The hardware is not fitted (ASIC on a 6128, a mouse that is off) | stays open |
@@ -1012,8 +1012,9 @@ DevTools):
 `u32 cause_request`.
 
 **`EVT_RESET` (`0x8003`)** — the CPC was reset, or a snapshot was loaded
-into it (`SNAPSHOT_LOAD`): either way what a client shows is another
-program's, and it re-reads. `u64 frame`, `u32 cause_client`,
+into it, by `SNAPSHOT_LOAD`, the text IPC, the GUI or a session replay:
+either way what a client shows is another program's, and it re-reads.
+`u64 frame`, `u32 cause_client`,
 `u32 cause_request`.
 
 **`EVT_FRAME` (`0x8004`)** — a frame completed. `u64 frame`, `u64 fb_seq`.
@@ -1511,7 +1512,8 @@ is never `BUSY`.
   down. It does not release keys another source holds: a client that only
   debugs must not let go of a key the user is holding by disconnecting. Text
   already queued by `TEXT` is typed to its end.
-- **`TEXT` (`0x0402`)** — controller. Request: `str text`. Queued on the
+- **`TEXT` (`0x0402`)** — controller. Request: `str text`, then an
+  optional `u8 flags` (0 when left out). Queued on the
   `AutoTypeQueue`, with the same `~KEY~` tokens as the text IPC's
   `input type` (`~RETURN~`, `~+SHIFT~` and `~-SHIFT~` to hold and release a
   key, `~PAUSE 50~` for frames, ...; `~~` is skipped). Reply: `u32 pending`,
@@ -1520,12 +1522,17 @@ is never `BUSY`.
   keyboard cannot type is skipped and counts as none. The typing takes
   emulated time, a few frames a character; `pending` of an empty `TEXT`
   says how much is left.
+  - `flags` bit 0: drop what is queued first, whoever queued it. With an
+    empty `text` it cancels the typing. A key being typed is let go; one held
+    with `~+KEY~` is not (`KEYS_RELEASE`).
+  - `BUSY` when the queue has no room for the text: it holds up to 262144
+    actions, hours of typing. `~PAUSE n~` takes 1 to 180000 frames, an hour.
   - The text is bytes, one character each: ASCII. It is not quoted or
     unquoted (the text IPC strips one pair of wrapping quotes; this port
     types what it is given).
   - `BAD_PAYLOAD` for a payload that is too short and for text the queue does
     not parse: an unknown `~KEY~` token or an unclosed `~`. The message says
-    which, and nothing of that request was queued.
+    which. After any refusal nothing was queued or dropped.
 - **`MOUSE` (`0x0403`)** — controller. Request: `i16 dx`, `i16 dy`,
   `u8 buttons` (bit 0 left, bit 1 middle, bit 2 right), `u8 flags` (bit 0:
   `buttons` is valid). Reply: empty. Staged and applied by
@@ -2313,7 +2320,8 @@ Recorded so a reviewer can disagree with one without reading the rest.
     the same defect.
 40. **Input takes no pause lease and has no stamp** (slice 6). It changes
     host state the runner samples at a frame boundary, never the machine,
-    so it is never `BUSY` and never pauses anything.
+    so it never pauses anything, and is `BUSY` only for `TEXT` to a full
+    queue.
 41. **`TEXT` counts key actions, not characters** (slice 6). The design
     said "characters now queued". The queue holds actions, a token is one
     of them, and characters the CPC cannot type are dropped before they are

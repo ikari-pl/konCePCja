@@ -347,6 +347,7 @@ SessionStart session_start_playback(const std::string& path) {
       session_end_playback();
       result = SessionStart::SnapshotFailed;
     } else {
+      cpc_announce_reset({});  // as for any other snapshot
       result = SessionStart::Ok;
     }
     remove_file(snap_path);

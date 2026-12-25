@@ -10,6 +10,7 @@
 
 #include "imgui_ui_testable.h"  // RAM_SIZES / SAMPLE_RATE_COUNT: the one list
 #include "koncepcja.h"
+#include "stringutils.h"
 
 namespace fs = std::filesystem;
 
@@ -227,11 +228,14 @@ std::string ConfigProfileManager::save(const std::string& name) {
 
 std::string ConfigProfileManager::remove(const std::string& name) {
   if (!valid_name(name)) return "invalid profile name";
-  if (is_builtin(name)) return "cannot delete built-in profile";
 
+  // A file saved under a built-in's name hides the built-in: deleting it
+  // brings the built-in back.
   std::string const path = profile_path(name);
   std::error_code ec;
-  if (!fs::exists(path, ec)) return "profile not found";
+  if (!fs::exists(path, ec))
+    return is_builtin(name) ? "cannot delete built-in profile"
+                            : "profile not found";
   if (!fs::remove(path, ec)) return "failed to delete: " + ec.message();
 
   if (current_name_ == name) current_name_.clear();
@@ -268,14 +272,7 @@ std::string ConfigProfileManager::write_profile(const std::string& path,
 }
 
 // --- INI reader ---
-namespace {
-std::string trim(const std::string& s) {
-  size_t const start = s.find_first_not_of(" \t\r\n");
-  if (start == std::string::npos) return "";
-  size_t const end = s.find_last_not_of(" \t\r\n");
-  return s.substr(start, end - start + 1);
-}
-}  // namespace
+using stringutils::trim;
 
 std::string ConfigProfileManager::read_profile(const std::string& path,
                                                ConfigProfile& p) {

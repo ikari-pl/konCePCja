@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "log.h"
+#include "stringutils.h"
 #include "z80_opcode_table.h"
 #include "z80_view.h"
 
@@ -19,14 +20,7 @@ Z80Assembler g_assembler;
 
 // ── String helpers ──
 
-namespace {
-std::string trim(const std::string& s) {
-  auto start = s.find_first_not_of(" \t\r");
-  if (start == std::string::npos) return "";
-  auto end = s.find_last_not_of(" \t\r");
-  return s.substr(start, end - start + 1);
-}
-}  // namespace
+using stringutils::trim;
 
 namespace {
 std::string to_upper(const std::string& s) {
