@@ -5010,20 +5010,22 @@ std::string timestamped_dump_path(const std::string& dir, const char* what,
 
 }  // namespace
 
-void dumpScreen() {
+kcpc::Status dumpScreen() {
   const std::string path =
       timestamped_dump_path(CPC.sdump_dir, "screenshot", "screenshot", ".png");
   if (path.empty()) {
     set_osd_message("Screenshot failed: no folder can be written");
-    return;
+    return kcpc::Status::kInternal;
   }
   LOG_INFO("Dumping screen to " + path);
-  if (dumpScreenTo(path) != kcpc::Status::kOk) {
+  kcpc::Status const saved = dumpScreenTo(path);
+  if (saved != kcpc::Status::kOk) {
     LOG_ERROR("Could not write screenshot file to " + path);
     set_osd_message("Screenshot failed");
   } else {
     set_osd_message("Captured " + path.substr(path.find_last_of('/') + 1));
   }
+  return saved;
 }
 
 namespace {

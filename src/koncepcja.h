@@ -1084,7 +1084,9 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset);
 // file could not be written, else why the copy was refused (kNotPresent with
 // no machine, kBusy, kShuttingDown).
 kcpc::Status dumpScreenTo(const std::string& path);
-void dumpScreen();
+// The same to a timestamped file in the screenshot directory, and a message on
+// the screen. kInternal also when no directory can be written.
+kcpc::Status dumpScreen();
 // Save an RGB24 frame (768x272, packed) to `path` the way dumpScreenTo()
 // does. kOk, or kInternal when the file could not be written.
 kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb24,

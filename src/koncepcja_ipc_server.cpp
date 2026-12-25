@@ -194,6 +194,74 @@ bool is_safe_path(const std::string& path_str) {
 // NOLINTNEXTLINE(misc-use-internal-linkage): the KCPC binary server calls it
 bool ipc_is_safe_path(const std::string& path) { return is_safe_path(path); }
 
+namespace {
+std::string lowercase(std::string text) {
+  for (char& c : text)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return text;
+}
+
+// Whether all of `text` matches `pattern`, where `*` stands for any run of
+// characters and `?` for one.
+bool glob_match(const std::string& text, const std::string& pattern) {
+  std::size_t p = 0;
+  std::size_t t = 0;
+  std::size_t star = std::string::npos;  // the last `*` passed
+  std::size_t star_end = 0;              // where in `text` its run ends so far
+  while (t < text.size()) {
+    if (p < pattern.size() && pattern[p] == '*') {
+      star = p++;
+      star_end = t;
+    } else if (p < pattern.size() &&
+               (pattern[p] == text[t] || pattern[p] == '?')) {
+      p++;
+      t++;
+    } else if (star != std::string::npos) {
+      p = star + 1;
+      t = ++star_end;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.size() && pattern[p] == '*') p++;
+  return p == pattern.size();
+}
+
+// One listing line of the data area at `pos`, not past `last`. `bytes` gets
+// what was read, `line_bytes` how much of it the line shows.
+std::string data_area_line(const DataArea& area, word pos, word last,
+                           std::vector<uint8_t>& bytes, int& line_bytes) {
+  int const most = area.type == DataType::TEXT ? 64 : 8;
+  int const count = std::min({area.end - pos + 1, most, last - pos + 1});
+  bytes.resize(count);
+  for (int i = 0; i < count; i++)
+    bytes[i] = z80_read_mem(static_cast<word>(pos + i));
+  return DataAreaManager::format_area(area, pos, bytes.data(), bytes.size(),
+                                      line_bytes);
+}
+
+// Puts the symbol for the address `line` refers to into `instr` in place of
+// the number. False when that address has none.
+bool name_reference(std::string& instr, const DisassembledLine& line) {
+  if (line.ref_address_string_.empty()) return false;
+  std::string const sym = g_symfile.lookupAddr(line.ref_address_);
+  if (sym.empty()) return false;
+  auto const at = instr.find(line.ref_address_string_);
+  if (at != std::string::npos)
+    instr.replace(at, line.ref_address_string_.size(), sym);
+  return true;
+}
+}  // namespace
+
+const char* ipc_symbol_file_refusal(const std::string& path) {
+  constexpr std::uintmax_t kMaxBytes = 16U << 20;
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) return nullptr;
+  if (!std::filesystem::is_regular_file(path, ec)) return "not-a-file";
+  std::uintmax_t const size = std::filesystem::file_size(path, ec);
+  return !ec && size > kMaxBytes ? "file-too-large" : nullptr;
+}
+
 // Build a compact debug context string for IPC response trailers.
 // All fields are O(1) struct reads — safe for every response.
 namespace {
@@ -324,6 +392,15 @@ const char* frame_copy_refusal(kcpc::Status status) {
     default:
       return "busy";
   }
+}
+
+// The reply to `screenshot`, from what the copy and the write came to.
+std::string screenshot_reply(kcpc::Status saved) {
+  if (saved == kcpc::Status::kInternal) return "ERR 500 write-failed\n";
+  if (const char* why = frame_copy_refusal(saved)) {
+    return std::string("ERR 503 ") + why + "\n";
+  }
+  return "OK\n";
 }
 
 // The CPU's registers and the chips below are taken off the running machine
@@ -598,28 +675,11 @@ std::string trace_step(int count) {
 }
 }  // namespace
 
-// Mouse input staging.  IPC commands run on the server thread, but the mouse
-// devices (AMX, Symbiface PS/2) keep non-atomic accumulators that the main
-// thread reads.  So instead of poking them directly, IPC accumulates relative
-// deltas + the current button mask here, and ipc_drain_input() (called once per
-// frame on the main thread) flushes them through the same amx_mouse_update() /
-// symbiface_mouse_update() entry points SDL uses.  Mirrors the deferral pattern
-// used by g_m4_http.drain_pending() and g_repaint_pending.
 namespace {
-// Machine-rebuild staging. koncpc_rebuild_machine() tears down and reallocates
-// the board (pbRAMbuffer/pbROM/pbGPBuffer) and the Bridge. Running that from
-// the IPC server thread was unsafe twice over:
-//   * in HEADLESS mode a pause-lease wait is a no-op -- g_z80_idle is
-//     only toggled inside z80_thread_main(), which is spawned only when
-//     !g_headless -- so the IPC thread could free memory the main thread was
-//     still executing a frame out of;
-//   * it is non-reentrant, and the pre-existing callers in imgui_ui.cpp run on
-//     the render thread, so an agent's `config apply` could race a human
-//     clicking Apply through the same free/realloc teardown.
-// Both go away by doing the rebuild where every other caller already does it:
-// the main thread, drained once per frame by ipc_drain_input(). The requesting
-// connection blocks until the main loop reports the result, so `config apply`
-// stays synchronous from the client's point of view. The result is
+// Machine-rebuild staging. koncpc_rebuild_machine() frees and reallocates the
+// machine's memory and is not reentrant. The UI calls it on the main thread,
+// so `config apply` posts a request here and the main thread runs it from
+// ipc_drain_input(), between frames. The connection waits for the result,
 // koncpc_rebuild_machine()'s error code.
 MainThreadRequest<int> g_rebuild_request;
 
@@ -685,6 +745,13 @@ std::string refuse_event_command(const std::string& line) {
 std::atomic<int> g_pending_model{-1};
 }  // namespace
 
+// Mouse input staging.  IPC commands run on the server thread, but the mouse
+// devices (AMX, Symbiface PS/2) keep non-atomic accumulators that the main
+// thread reads.  So instead of poking them directly, IPC accumulates relative
+// deltas + the current button mask here, and ipc_drain_input() (called once per
+// frame on the main thread) flushes them through the same amx_mouse_update() /
+// symbiface_mouse_update() entry points SDL uses.  Mirrors the deferral pattern
+// used by g_m4_http.drain_pending() and g_repaint_pending.
 namespace {
 struct IpcMousePending {
   std::mutex mutex;  // guards the dx/dy/buttons group as one snapshot
@@ -912,7 +979,8 @@ enum class IpcConfigSaveResult : uint8_t {
   Ok,
   Failed,
   NotDrained,
-  StillRunning
+  StillRunning,
+  ShuttingDown
 };
 
 // Hand a configuration save to the main thread and wait for the drain.
@@ -923,6 +991,8 @@ IpcConfigSaveResult ipc_request_config_save_and_wait() {
       return IpcConfigSaveResult::NotDrained;
     case MainThreadWait::StillRunning:
       return IpcConfigSaveResult::StillRunning;
+    case MainThreadWait::ShutDown:
+      return IpcConfigSaveResult::ShuttingDown;
     case MainThreadWait::Done:
       break;
   }
@@ -941,6 +1011,8 @@ IpcRebuildResult ipc_config_apply(int& code) {
       return IpcRebuildResult::NotDrained;
     case MainThreadWait::StillRunning:
       return IpcRebuildResult::StillRunning;
+    case MainThreadWait::ShutDown:
+      return IpcRebuildResult::ShuttingDown;
     case MainThreadWait::Done:
       break;
   }
@@ -948,6 +1020,16 @@ IpcRebuildResult ipc_config_apply(int& code) {
   // every other lease holder.
   if (code == ERR_Z80_NOT_IDLE) return IpcRebuildResult::NotIdle;
   return code != 0 ? IpcRebuildResult::Failed : IpcRebuildResult::Ok;
+}
+
+void ipc_main_thread_work_ended() {
+  g_rebuild_request.shut_down();
+  g_config_save_request.shut_down();
+}
+
+void ipc_main_thread_work_begins() {
+  g_rebuild_request.reopen();
+  g_config_save_request.reopen();
 }
 
 // The text IPC's answer to a rebuild: an empty string on success, otherwise
@@ -965,6 +1047,8 @@ static std::string ipc_request_rebuild_and_wait() {
       return err_with_context(409, "z80-not-idle");
     case IpcRebuildResult::Failed:
       return "ERR 500 rebuild-failed code=" + std::to_string(code) + "\n";
+    case IpcRebuildResult::ShuttingDown:
+      return "ERR 503 shutting-down\n";
   }
   return {};
 }
@@ -1575,7 +1659,7 @@ void init_command_registry() {
       "metrics", "CORE", "metrics", "Get current performance / timing metrics",
       "Returns the timing counters the render thread updates once per second:\n"
       "  frame_time_avg_us   — full frame wall-clock (Z80 + render)\n"
-      "  display_time_avg_us — Phase A wall-clock (framebuffer upload + ImGui "
+      "  display_time_avg_us — drawing wall-clock (framebuffer upload + ImGui "
       "render)\n"
       "  z80_time_avg_us     — Z80 execution wall-clock\n"
       "  sleep_time_avg_us   — idle sleep between frames\n"
@@ -1583,7 +1667,7 @@ void init_command_registry() {
       "  audio_queue_min_ms  — min SDL audio queue depth (underrun indicator)\n"
       "  audio_underruns     — actual underrun count since last sample\n"
       "  audio_near_underruns — near-underrun count (queue < 1 buffer)\n"
-      "Used by Phase 8 perf verification to compare GPU vs GL plugin timing.",
+      "Useful to compare video plugins.",
       [](const auto&, const auto&) {
         // Snapshot under the lock, format outside — avoids holding the
         // mutex during string formatting and keeps the render thread
@@ -1608,7 +1692,7 @@ void init_command_registry() {
       "Returns the current video-plugin table — the same data the CLI -L flag\n"
       "prints — over IPC for tools and scripts that need it programmatically.\n"
       "Useful when an automation needs to map a config's scr_style value to\n"
-      "a human-readable plugin name, e.g. after a Phase-7-style index shift.\n"
+      "a human-readable plugin name, e.g. after the plugin list changed.\n"
       "Format:\n"
       "    OK count=N\n"
       "    idx=I name=...    (× N)",
@@ -1996,10 +2080,10 @@ void init_command_registry() {
 
   register_command(
       "screenshot", "MEDIA", "screenshot [<path> | window <path>]",
-      "Capture emulator window to PNG",
-      "Saves a PNG file of the emulator window on the next rendered frame. "
-      "Note: Currently captures the emulated CPC display only; ImGui overlays "
-      "are omitted for simplicity across all rendering modes.");
+      "Save the CPC's frame, or the window, as a PNG",
+      "Saves the CPC's own picture (768x544) to <path>, or to the screenshot "
+      "directory under a timestamped name. 'window' saves the whole window as "
+      "the next frame draws it, menus included.");
 
   register_command(
       "snapshot", "MEDIA", "snapshot save <path> | snapshot load <path>",
@@ -3132,15 +3216,9 @@ std::string handle_command(const std::string& line) {
       }
       if (parts.size() >= 2) {
         if (parts.size() > 2) return kSurplusWords;
-        kcpc::Status const saved = dumpScreenTo(parts[1]);
-        if (saved == kcpc::Status::kInternal) return "ERR 500 write-failed\n";
-        if (const char* why = frame_copy_refusal(saved)) {
-          return std::string("ERR 503 ") + why + "\n";
-        }
-        return "OK\n";
+        return screenshot_reply(dumpScreenTo(parts[1]));
       }
-      dumpScreen();
-      return "OK\n";
+      return screenshot_reply(dumpScreen());
     }
     if (cmd == "cart") {
       if (parts.size() != 2 || parts[1] != "status")
@@ -3350,6 +3428,12 @@ std::string handle_command(const std::string& line) {
         if (parts.size() < 3) return "ERR 400 bad-args\n";
         if (parts.size() > 3) return kSurplusWords;
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
+        // Only a file is written: a pipe would hold the machine paused until
+        // somebody read it.
+        std::error_code ec;
+        if (std::filesystem::exists(parts[2], ec) &&
+            !std::filesystem::is_regular_file(parts[2], ec))
+          return "ERR 500 snapshot-save\n";
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
         int const rc = snapshot_save(parts[2]);
@@ -3377,8 +3461,7 @@ std::string handle_command(const std::string& line) {
       unsigned int const len = parse_number(parts[3]);
       // Addresses wrap at 64K, so a huge len only means a huge reply: cap it
       // (4 MiB keeps the multi-MB streaming reply working but bounds the
-      // single-threaded server) — 0xFFFFFFFF used to ask for a ~12 GB
-      // ostringstream (beads-nzhe review r3 DoS).
+      // single-threaded server).
       if (len > 0x400000) return "ERR 400 len exceeds 4M\n";
       bool with_ascii = false;
       int view_mode = 0;  // 0=read(default), 1=write
@@ -3632,19 +3715,10 @@ std::string handle_command(const std::string& line) {
           // Check data areas first
           std::optional<DataArea> const da = g_data_areas.find(pos);
           if (da) {
-            int const remaining =
-                static_cast<int>(da->end) - static_cast<int>(pos) + 1;
-            int const max_bytes = (da->type == DataType::TEXT) ? 64 : 8;
-            int buf_len = std::min(remaining, max_bytes);
-            // Don't exceed end of export range
-            if (pos + buf_len - 1 > end_pos) buf_len = end_pos - pos + 1;
-            std::vector<uint8_t> membuf(buf_len);
-            for (int mi = 0; mi < buf_len; mi++) {
-              membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
-            }
+            std::vector<uint8_t> membuf;
             int line_bytes = 0;
-            std::string const formatted = DataAreaManager::format_area(
-                *da, pos, membuf.data(), membuf.size(), line_bytes);
+            std::string const formatted =
+                data_area_line(*da, pos, end_pos, membuf, line_bytes);
             oss << "  " << formatted;
             // Add hex comment
             oss << "  ; ";
@@ -3665,16 +3739,7 @@ std::string handle_command(const std::string& line) {
             auto line = disassemble_one(pos, code, entry_points);
             code.lines.insert(line);
             std::string instr = disassembled_source(line);
-            // Replace hex refs with symbol names if requested
-            if (with_symbols && !line.ref_address_string_.empty()) {
-              std::string const sym = g_symfile.lookupAddr(line.ref_address_);
-              if (!sym.empty()) {
-                auto ref_pos = instr.find(line.ref_address_string_);
-                if (ref_pos != std::string::npos) {
-                  instr.replace(ref_pos, line.ref_address_string_.size(), sym);
-                }
-              }
-            }
+            if (with_symbols) name_reference(instr, line);
             oss << "  " << instr;
             // Add hex byte comment
             oss << "  ; ";
@@ -3722,9 +3787,8 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 bad-address\n";
         }
         if (count < 0) return "ERR 400 bad-args\n";
-        // Cap like mem fill/compare: one line used to be able to make the
-        // single-threaded server disassemble ~2^31 instructions into one
-        // ostringstream (hang/OOM; beads-nzhe review r4).
+        // Capped like mem fill/compare: every other client waits for this one
+        // reply.
         if (count > 0x10000) return "ERR 400 count exceeds 64K\n";
         bool with_symbols = false;
         for (size_t pi = 3; pi < parts.size(); pi++) {
@@ -3745,18 +3809,10 @@ std::string handle_command(const std::string& line) {
           // Check if this address is in a data area
           std::optional<DataArea> const da = g_data_areas.find(pos);
           if (da) {
-            // Read only the bytes needed for this line from emulated memory
-            int const remaining =
-                static_cast<int>(da->end) - static_cast<int>(pos) + 1;
-            int const max_bytes = (da->type == DataType::TEXT) ? 64 : 8;
-            int const buf_len = std::min(remaining, max_bytes);
-            std::vector<uint8_t> membuf(buf_len);
-            for (int mi = 0; mi < buf_len; mi++) {
-              membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
-            }
+            std::vector<uint8_t> membuf;
             int line_bytes = 0;
-            std::string const formatted = DataAreaManager::format_area(
-                *da, pos, membuf.data(), membuf.size(), line_bytes);
+            std::string const formatted =
+                data_area_line(*da, pos, 0xFFFF, membuf, line_bytes);
             resp << std::setfill('0') << std::setw(4) << std::hex << pos
                  << ":          " << formatted << "\n";
             if (line_bytes == 0) line_bytes = 1;
@@ -3764,22 +3820,12 @@ std::string handle_command(const std::string& line) {
           } else {
             auto line = disassemble_one(pos, code, entry_points);
             code.lines.insert(line);
-            if (with_symbols && !line.ref_address_string_.empty()) {
-              // Try to replace hex reference with symbol name
-              std::string const sym = g_symfile.lookupAddr(line.ref_address_);
-              if (!sym.empty()) {
-                std::string instr = line.instruction_;
-                auto ref_pos = instr.find(line.ref_address_string_);
-                if (ref_pos != std::string::npos) {
-                  instr.replace(ref_pos, line.ref_address_string_.size(), sym);
-                }
-                resp << std::setfill('0') << std::setw(4) << std::hex
-                     << line.address_ << ": ";
-                resp << std::setfill(' ') << std::setw(8) << line.opcode_ << " "
-                     << instr << "\n";
-              } else {
-                resp << line << "\n";
-              }
+            std::string instr = line.instruction_;
+            if (with_symbols && name_reference(instr, line)) {
+              resp << std::setfill('0') << std::setw(4) << std::hex
+                   << line.address_ << ": ";
+              resp << std::setfill(' ') << std::setw(8) << line.opcode_ << " "
+                   << instr << "\n";
             } else {
               resp << line << "\n";
             }
@@ -4180,7 +4226,12 @@ std::string handle_command(const std::string& line) {
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
         g_trace.set_crash_path(parts[2]);
-        if (!g_trace.is_active()) g_trace.enable(g_trace_default_size);
+        try {
+          if (!g_trace.is_active()) g_trace.enable(g_trace_default_size);
+        } catch (const std::bad_alloc&) {
+          lease.restore_run_state();
+          return "ERR 500 out-of-memory\n";
+        }
         subcycle_bridge_set_instr_trace(true);  // engine=1 feed (no-op legacy)
         lease.restore_run_state();
         return "OK\n";
@@ -4240,6 +4291,9 @@ std::string handle_command(const std::string& line) {
         // the window's size, and the runner has moved on to its next buffer.
         int delay_cs = 2;  // default: 50fps (matches CPC VBL rate)
         if (parts.size() >= 5) delay_cs = parse_int(parts[4]);
+        // The file format keeps the delay in 16 bits.
+        if (delay_cs < 1 || delay_cs > 65535)
+          return "ERR 400 delay must be 1-65535\n";
         int const gif_w = subcycle::kFbWidth;
         int const gif_h = subcycle::kFbHeight * 2;
         std::vector<uint8_t> rgb;
@@ -4269,7 +4323,12 @@ std::string handle_command(const std::string& line) {
           host_blit_rgb24_to_rgba32_nearest(
               rgb.data(), subcycle::kFbWidth, subcycle::kFbWidth * 3, 0,
               subcycle::kFbHeight, rgba.data(), gif_w, gif_h, gif_w * 4);
-          gif.add_frame(rgba.data(), gif_w * 4);
+          if (!gif.add_frame(rgba.data(), gif_w * 4)) {
+            gif.abort();
+            return "ERR 500 gif-frame-failed frames=" +
+                   std::to_string(recorded) + " of " +
+                   std::to_string(frame_count) + "\n";
+          }
           ++recorded;
         }
         if (gif.end(pattern)) {
@@ -4671,9 +4730,9 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "state") {
         // The key-name reverse map needs CPC.InputMapper; it is constructed in
         // koncpc_main after the IPC server starts, so a query during early
-        // startup must not deref it (gemini-code-assist on PR #11).
+        // startup must not deref it.
         if (!CPC.InputMapper) return "ERR 503 emulator-not-ready\n";
-        // Input-state readback (Phase 5): report which keys are currently held
+        // Input-state readback: report which keys are currently held
         // from keyboard_matrix[] (active-LOW). 'input state' lists every held
         // key by name; 'input state <row>' reports one row's raw byte + names.
         if (parts.size() >= 3) {
@@ -5102,6 +5161,8 @@ std::string handle_command(const std::string& line) {
       if (parts[1] == "load" && parts.size() >= 3) {
         if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
         if (parts.size() > 3) return kSurplusWords;
+        if (const char* why = ipc_symbol_file_refusal(parts[2]))
+          return std::string("ERR 400 ") + why + "\n";
         Symfile const loaded(parts[2]);
         // One change of the table, however many symbols the file holds.
         int const count = static_cast<int>(g_symfile.addSymbols(loaded));
@@ -5262,11 +5323,7 @@ std::string handle_command(const std::string& line) {
           pattern += args[pi];
         }
         // Lowercase pattern for case-insensitive matching
-        // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-        // mutated (out-param/compound-assign/loop/reference)
-        std::string lower_pattern = pattern;
-        for (auto& c : lower_pattern)
-          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::string const lower_pattern = lowercase(pattern);
         std::ostringstream resp;
         resp << "OK";
         int found = 0;
@@ -5276,25 +5333,11 @@ std::string handle_command(const std::string& line) {
         std::vector<dword> dummy_eps;
         for (unsigned int addr = start; addr <= end && found < 32;) {
           auto line = disassemble_one(addr, dummy, dummy_eps);
-          std::string lower_instr = line.instruction_;
-          for (auto& c : lower_instr)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          // Match: * = any substring in operand position
-          bool match = false;
-          if (lower_pattern.find('*') != std::string::npos) {
-            // Split pattern at *, check prefix and suffix
-            auto star = lower_pattern.find('*');
-            std::string const prefix = lower_pattern.substr(0, star);
-            std::string const suffix = lower_pattern.substr(star + 1);
-            match = (lower_instr.rfind(prefix, 0) == 0);
-            if (match && !suffix.empty()) {
-              match = (lower_instr.size() >= suffix.size() &&
-                       lower_instr.substr(lower_instr.size() - suffix.size()) ==
-                           suffix);
-            }
-          } else {
-            match = (lower_instr.find(lower_pattern) != std::string::npos);
-          }
+          std::string const lower_instr = lowercase(line.instruction_);
+          bool const match =
+              lower_pattern.find('*') != std::string::npos
+                  ? glob_match(lower_instr, lower_pattern)
+                  : lower_instr.find(lower_pattern) != std::string::npos;
           if (match) {
             resp << " " << std::hex << std::uppercase << std::setfill('0')
                  << std::setw(4) << addr;
@@ -6351,6 +6394,8 @@ std::string handle_command(const std::string& line) {
             return "ERR 504 config-save-not-drained (main loop did not run)\n";
           case IpcConfigSaveResult::StillRunning:
             return "ERR 504 config-save-still-running\n";
+          case IpcConfigSaveResult::ShuttingDown:
+            return "ERR 503 shutting-down\n";
         }
         return "ERR 500 config-save-failed " + path + "\n";
       }
@@ -6607,11 +6652,7 @@ std::string handle_command(const std::string& line) {
 
       if (mode == SearchMode::ASM) {
         // ASM mode uses disassembly infrastructure directly
-        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): copy is
-        // mutated after initialization (clang-tidy FP)
-        std::string lower_pattern = pattern;
-        for (auto& c : lower_pattern)
-          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::string const lower_pattern = lowercase(pattern);
         std::ostringstream resp;
         resp << "OK";
         int found = 0;
@@ -6621,33 +6662,8 @@ std::string handle_command(const std::string& line) {
         std::vector<dword> dummy_eps;
         for (unsigned int addr = 0; addr <= 0xFFFF && found < 256;) {
           auto line = disassemble_one(addr, dummy, dummy_eps);
-          std::string lower_instr = line.instruction_;
-          for (auto& c : lower_instr)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          bool match = false;
-          // Glob match with ? for single char and * for any sequence
-          size_t gpi = 0, gti = 0;
-          size_t const plen = lower_pattern.size();
-          size_t const tlen = lower_instr.size();
-          size_t star_p = std::string::npos, star_t = 0;
-          while (gti < tlen) {
-            if (gpi < plen && (lower_pattern[gpi] == lower_instr[gti] ||
-                               lower_pattern[gpi] == '?')) {
-              gpi++;
-              gti++;
-            } else if (gpi < plen && lower_pattern[gpi] == '*') {
-              star_p = gpi++;
-              star_t = gti;
-            } else if (star_p != std::string::npos) {
-              gpi = star_p + 1;
-              gti = ++star_t;
-            } else {
-              break;
-            }
-          }
-          while (gpi < plen && lower_pattern[gpi] == '*') gpi++;
-          match = (gpi == plen && gti == tlen);
-          if (match) {
+          std::string const lower_instr = lowercase(line.instruction_);
+          if (glob_match(lower_instr, lower_pattern)) {
             resp << " " << std::hex << std::uppercase << std::setfill('0')
                  << std::setw(4) << addr << " " << line.instruction_;
             found++;
@@ -6704,7 +6720,7 @@ std::string handle_command(const std::string& line) {
     if (cmd == "rom" && parts.size() >= 2) {
       if (parts[1] == "list") {
         // rom_file is written by rom load/unload and the rebuild under a
-        // lease; snapshot it under the same lease (beads-nzhe review r4).
+        // lease; snapshot it under the same lease.
         CpcPauseLease lease;
         if (!lease.idle()) return z80_not_idle(lease);
         std::ostringstream oss;
@@ -7157,7 +7173,7 @@ std::string handle_command(const std::string& line) {
       }
       if (parts[1] == "assemble") {
         // One change, never beside a running frame or a rebuild (beads-tddf).
-        AsmResult r =
+        AsmResult const r =
             g_assembler.assemble(g_asm_source.text(), kcpc_host_write_machine);
         if (r.machine_busy) return err_with_context(409, "z80-not-idle");
         if (r.success) {
@@ -7169,13 +7185,7 @@ std::string handle_command(const std::string& line) {
             snprintf(buf + len, sizeof(buf) - len, " warnings=%zu",
                      r.warnings.size());
           }
-          // Export symbols
-          std::vector<std::pair<word, std::string>> exported;
-          exported.reserve(r.symbols.size());
-          for (auto& [name, addr] : r.symbols) {
-            exported.emplace_back(addr, name);
-          }
-          g_symfile.addSymbols(exported);
+          g_symfile.addSymbols(r.labels);
           return std::string(buf) + "\n";
         }
         char buf[64];
@@ -7457,6 +7467,7 @@ void KoncepcjaIpcServer::stop() {
     g_ipc_window.publish(false);
   }
   if (server_thread.joinable()) server_thread.join();
+  actual_port.store(0);
   if (g_ipc_instance == this) {
     g_ipc_instance = nullptr;
     z80_set_breakpoint_hit_hook(nullptr);
@@ -7819,165 +7830,191 @@ std::string KoncepcjaIpcServer::dispatch(const std::string& line) const {
 }
 
 namespace {
+using ServerClock = std::chrono::steady_clock;
 // How long a wait on a socket lasts before the server looks at its stop flag.
 constexpr int kStopCheckMs = 200;
 // A client that sends nothing for this long is dropped.
 constexpr auto kClientIdleTimeout = std::chrono::seconds(60);
-// Connections the kernel holds while the server serves another.
+// A client that takes nothing of its reply for this long is dropped: nobody
+// else is answered while the server waits for it.
+constexpr auto kReplyStallTimeout = std::chrono::seconds(10);
+// Clients served at once. More wait in the listener's queue.
+constexpr std::size_t kMaxClients = 32;
+// Connections the kernel holds until the server takes them.
 constexpr int kListenBacklog = 16;
+// A line is capped, so a client that never sends a newline cannot grow the
+// buffer without bound.
+constexpr std::size_t kMaxLineBytes = 4UL * 1024 * 1024;
+
+// The answer to a web browser: said once, and the connection is closed.
+constexpr const char* kHttpRefused = "ERR 400 http-not-supported\n";
+
+using Dispatch = std::function<std::string(const std::string&)>;
+
+// One open connection. Its commands run on the server thread, one line per
+// turn, so a client with a long queue holds the others up by one line only.
+struct Client {
+  net::Socket socket = net::kInvalidSocket;
+  std::string buffer;
+  // Set when a line outgrew the cap: its remaining bytes, through the next
+  // newline, are dropped rather than run as a command of their own.
+  bool discarding_line = false;
+  bool done = false;  // close the connection
+  ServerClock::time_point idle_deadline;
+
+  bool has_line() const { return buffer.find('\n') != std::string::npos; }
+};
 
 // Sends all of `reply`. The client socket is non-blocking, so a reply larger
 // than what the socket buffers hold goes out in pieces as the client reads.
-// False when the connection failed or the server is stopping.
+// False when the client stopped reading or the server is stopping. A client
+// that has gone is not a failure: the commands it sent before leaving still
+// run.
 bool send_reply(net::Socket s, const std::string& reply,
                 const std::atomic<bool>& running) {
   auto const* p = reinterpret_cast<const std::uint8_t*>(reply.data());
   std::size_t left = reply.size();
+  auto give_up = ServerClock::now() + kReplyStallTimeout;
   while (left > 0) {
     net::IoResult const r = net::send_some(s, p, left);
     if (r.status == net::IoStatus::kOk) {
       p += r.bytes;
       left -= r.bytes;
+      give_up = ServerClock::now() + kReplyStallTimeout;
     } else if (r.status == net::IoStatus::kWouldBlock) {
-      if (!running.load()) return false;
+      if (!running.load() || ServerClock::now() >= give_up) return false;
       net::wait_writable(s, kStopCheckMs);
     } else {
-      return false;
+      return true;
     }
   }
   return true;
 }
 
-// The answer to a web browser: said once, and the connection is closed.
-constexpr const char* kHttpRefused = "ERR 400 http-not-supported\n";
+// Runs one line's commands, which semicolons separate.
+void run_line(Client& c, std::string line, const Dispatch& dispatch,
+              const std::atomic<bool>& running) {
+  if (!line.empty() && line.back() == '\r') line.pop_back();
+  // Before the split: a request's path may hold semicolons.
+  if (http_guard::is_foreign_to_ipc(line)) {
+    (void)send_reply(c.socket, kHttpRefused, running);
+    c.done = true;
+    return;
+  }
+  for (const auto& cmd : split_semicolons(line)) {
+    if (cmd == "disconnect" || !send_reply(c.socket, dispatch(cmd), running)) {
+      c.done = true;
+      return;
+    }
+  }
+}
+
+// Reads what the client has sent, once. False when it has closed its side.
+bool read_input(Client& c, const std::atomic<bool>& running) {
+  std::uint8_t buf[16384];
+  net::IoResult const r = net::recv_some(c.socket, buf, sizeof(buf));
+  if (r.status == net::IoStatus::kWouldBlock) return true;
+  if (r.status != net::IoStatus::kOk) return false;
+  c.idle_deadline = ServerClock::now() + kClientIdleTimeout;
+  c.buffer.append(reinterpret_cast<const char*>(buf), r.bytes);
+  std::size_t nl = c.buffer.find('\n');
+  if (c.discarding_line) {
+    if (nl == std::string::npos) {
+      c.buffer.clear();
+      return true;
+    }
+    c.buffer.erase(0, nl + 1);
+    c.discarding_line = false;
+    nl = c.buffer.find('\n');
+  }
+  // The line is measured, not the buffer: its newline may already be here.
+  if ((nl == std::string::npos ? c.buffer.size() : nl) <= kMaxLineBytes)
+    return true;
+  if (http_guard::is_foreign_to_ipc(std::string_view(c.buffer).substr(0, nl))) {
+    (void)send_reply(c.socket, kHttpRefused, running);
+    c.done = true;
+    return true;
+  }
+  if (!send_reply(c.socket, "ERR 400 line-too-long\n", running)) c.done = true;
+  c.discarding_line = nl == std::string::npos;
+  c.buffer.erase(0, c.discarding_line ? nl : nl + 1);
+  return true;
+}
+
+// One turn for one client: read if no whole line is waiting, then run one.
+void serve_client(Client& c, const Dispatch& dispatch,
+                  const std::atomic<bool>& running) {
+  if (!c.has_line()) {
+    bool const open = read_input(c, running);
+    if (c.done) return;
+    if (!open || (!c.has_line() && ServerClock::now() >= c.idle_deadline)) {
+      // A last line without a newline (`echo -n ping | nc`) still runs. The
+      // rest of a web request is dropped without an answer.
+      if (!c.buffer.empty() && !http_guard::is_foreign_to_ipc(c.buffer))
+        run_line(c, std::move(c.buffer), dispatch, running);
+      c.done = true;
+      return;
+    }
+  }
+  std::size_t const nl = c.buffer.find('\n');
+  if (nl == std::string::npos) return;
+  std::string line = c.buffer.substr(0, nl);
+  c.buffer.erase(0, nl + 1);
+  run_line(c, std::move(line), dispatch, running);
+}
 }  // namespace
 
 void KoncepcjaIpcServer::run() {
   if (!net::startup()) return;
 
-  net::Socket listener = net::kInvalidSocket;
-  int bound_port = 0;
-  for (int p = kBasePort; p < kBasePort + kMaxPortAttempts; p++) {
-    // Room for a few connections waiting their turn: the server serves one at
-    // a time, and with a backlog of 1 macOS reset a client's connection after
-    // accepting its handshake whenever a second one was already waiting
-    // (beads-x7ar).
-    listener = net::listen_loopback(p, kListenBacklog);
-    if (listener != net::kInvalidSocket) {
-      bound_port = p;
-      break;
-    }
-  }
-  if (bound_port == 0) {
-    LOG_ERROR("IPC: could not bind to any port in range "
-              << kBasePort << "-" << (kBasePort + kMaxPortAttempts - 1));
+  net::ListenResult const listening =
+      net::listen_loopback_from(kBasePort, kMaxPortAttempts, kListenBacklog);
+  if (listening.status != net::ListenStatus::kOk) {
+    LOG_ERROR("IPC: could not bind to any port");
     net::cleanup();
     return;
   }
 
-  actual_port.store(bound_port);
-  LOG_INFO("IPC: listening on port " << bound_port);
+  actual_port.store(listening.port);
+  LOG_INFO("IPC: listening on port " << listening.port);
 
+  Dispatch const run_command = [this](const std::string& cmd) {
+    return dispatch(cmd);
+  };
+  std::vector<Client> clients;
   while (running.load()) {
-    if (!net::wait_readable(listener, kStopCheckMs)) continue;
-    net::Socket const client = net::accept_client(listener);
-    if (client == net::kInvalidSocket) continue;
-
-    // Persistent connection: read lines until client disconnects, sends
-    // "disconnect", or idle timeout.
-    std::string buffer;
-    // Set when a line outgrew the cap: its remaining bytes, through the next
-    // newline, are dropped rather than run as a command of their own.
-    bool discarding_line = false;
-    std::uint8_t buf[1024];
-    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-    // mutated (out-param/compound-assign/loop/reference)
-    bool client_quit = false;
-    auto idle_deadline = std::chrono::steady_clock::now() + kClientIdleTimeout;
-    while (running.load() && !client_quit) {
-      // Waits in short slices, so stop() is not held up by a quiet client.
-      if (!net::wait_readable(client, kStopCheckMs)) {
-        if (std::chrono::steady_clock::now() >= idle_deadline) break;
-        continue;
-      }
-      net::IoResult const r = net::recv_some(client, buf, sizeof(buf));
-      if (r.status == net::IoStatus::kWouldBlock) continue;
-      if (r.status != net::IoStatus::kOk) break;  // disconnected or error
-      idle_deadline = std::chrono::steady_clock::now() + kClientIdleTimeout;
-      buffer.append(reinterpret_cast<const char*>(buf), r.bytes);
-      if (discarding_line) {
-        size_t const nl = buffer.find('\n');
-        if (nl == std::string::npos) {
-          buffer.clear();
-          continue;
-        }
-        buffer.erase(0, nl + 1);
-        discarding_line = false;
-      }
-      // A line is capped at 4 MiB, so a client that never sends a newline
-      // cannot grow this without bound on the single-threaded server. The
-      // line is measured, not the buffer: its newline may already be here.
-      constexpr size_t kMaxLineBytes = 4 * 1024 * 1024;
-      size_t const first_nl = buffer.find('\n');
-      if ((first_nl == std::string::npos ? buffer.size() : first_nl) >
-          kMaxLineBytes) {
-        if (http_guard::is_foreign_to_ipc(
-                std::string_view(buffer).substr(0, first_nl))) {
-          (void)send_reply(client, kHttpRefused, running);
-          client_quit = true;
-          break;
-        }
-        (void)send_reply(client, "ERR 400 line-too-long\n", running);
-        if (first_nl == std::string::npos) {
-          buffer.clear();
-          discarding_line = true;
-          continue;
-        }
-        buffer.erase(0, first_nl + 1);
-      }
-
-      // Extract and dispatch complete lines
-      size_t pos;
-      while ((pos = buffer.find('\n')) != std::string::npos) {
-        std::string raw_line = buffer.substr(0, pos);
-        buffer.erase(0, pos + 1);
-        if (!raw_line.empty() && raw_line.back() == '\r') raw_line.pop_back();
-
-        // Before the split: a request's path may hold semicolons.
-        if (http_guard::is_foreign_to_ipc(raw_line)) {
-          (void)send_reply(client, kHttpRefused, running);
-          client_quit = true;
-          break;
-        }
-
-        // Split on semicolons for command chaining
-        auto cmds = split_semicolons(raw_line);
-        for (const auto& cmd : cmds) {
-          if (cmd == "disconnect") {
-            client_quit = true;
-            break;
-          }
-          auto reply = dispatch(cmd);
-          (void)send_reply(client, reply, running);
-        }
-        if (client_quit) break;
-      }
+    std::vector<net::Socket> waiting;
+    bool line_ready = false;
+    if (clients.size() < kMaxClients) waiting.push_back(listening.socket);
+    for (const Client& c : clients) {
+      waiting.push_back(c.socket);
+      line_ready = line_ready || c.has_line();
     }
-    // Dispatch any trailing data without newline (for single-shot clients like
-    // echo|nc)
-    if (!client_quit && !buffer.empty() &&
-        !http_guard::is_foreign_to_ipc(buffer)) {
-      if (!buffer.empty() && buffer.back() == '\r') buffer.pop_back();
-      auto cmds = split_semicolons(buffer);
-      for (const auto& cmd : cmds) {
-        if (cmd == "disconnect") break;
-        auto reply = dispatch(cmd);
-        (void)send_reply(client, reply, running);
-      }
+    // Waits in short slices, so stop() is not held up by quiet clients.
+    net::wait_any_readable(waiting, line_ready ? 0 : kStopCheckMs);
+    while (clients.size() < kMaxClients) {
+      net::Socket const s = net::accept_client(listening.socket);
+      if (s == net::kInvalidSocket) break;
+      Client c;
+      c.socket = s;
+      c.idle_deadline = ServerClock::now() + kClientIdleTimeout;
+      clients.push_back(std::move(c));
     }
-    net::close_socket(client);
+    for (Client& c : clients) {
+      if (!running.load()) break;
+      auto const begin = ServerClock::now();
+      serve_client(c, run_command, running);
+      // The time a command took is not time the clients were silent.
+      auto const busy = ServerClock::now() - begin;
+      for (Client& other : clients) other.idle_deadline += busy;
+      if (c.done) net::close_socket(c.socket);
+    }
+    clients.erase(std::remove_if(clients.begin(), clients.end(),
+                                 [](const Client& c) { return c.done; }),
+                  clients.end());
   }
+  for (const Client& c : clients) net::close_socket(c.socket);
 
-  net::close_socket(listener);
+  net::close_socket(listening.socket);
   net::cleanup();
 }
