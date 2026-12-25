@@ -882,6 +882,23 @@ inline bool read_key_request(Reader& r, KeyRequest& out) {
   return r.skip(1);
 }
 
+// TEXT. The flags byte was added after the text: a client may leave it out.
+inline constexpr std::uint8_t kTextFlagReplace = 1U << 0;
+
+inline void write_text_request(Writer& w, const std::string& text,
+                               std::uint8_t flags) {
+  w.str(text);
+  if (flags != 0) w.u8(flags);
+}
+
+inline bool read_text_request(Reader& r, std::string& text,
+                              std::uint8_t& flags) {
+  flags = 0;
+  r.str(text);
+  if (r.remaining() > 0) r.u8(flags);
+  return r.ok();
+}
+
 // MOUSE. The button bits are SDL's, which the mouse devices take.
 inline constexpr std::uint8_t kMouseButtonLeft = 1U << 0;
 inline constexpr std::uint8_t kMouseButtonMiddle = 1U << 1;

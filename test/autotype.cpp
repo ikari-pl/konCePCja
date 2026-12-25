@@ -437,9 +437,31 @@ TEST_F(AutoTypeTest, ClearWhileActive) {
   queue.tick(recorder());  // press A
   EXPECT_TRUE(queue.is_active());
   queue.clear();
-  EXPECT_FALSE(queue.is_active());
   EXPECT_EQ(queue.remaining(), 0u);
+  calls.clear();
+  queue.tick(recorder());  // A is let go, or it would stay down on the CPC
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_FALSE(calls[0].pressed);
   EXPECT_FALSE(queue.tick(recorder()));
+  EXPECT_FALSE(queue.is_active());
+}
+
+TEST_F(AutoTypeTest, AFullQueueTakesNothingMore) {
+  std::string const chunk(AutoTypeQueue::kMaxActions / 2, 'a');
+  EXPECT_EQ(queue.enqueue(chunk), "");
+  EXPECT_EQ(queue.enqueue(chunk), "");
+  EXPECT_EQ(queue.enqueue("a"), AutoTypeQueue::kQueueFull);
+  EXPECT_EQ(queue.remaining(), AutoTypeQueue::kMaxActions);
+  EXPECT_EQ(queue.enqueue("ab", true), "");
+  EXPECT_EQ(queue.remaining(), 2u);
+  EXPECT_NE(queue.enqueue("~NOSUCHKEY~", true), "");
+  EXPECT_EQ(queue.remaining(), 2u) << "refused text drops nothing";
+}
+
+TEST_F(AutoTypeTest, APauseIsAnHourAtMost) {
+  EXPECT_EQ(queue.enqueue("~PAUSE 180000~"), "");
+  EXPECT_NE(queue.enqueue("~PAUSE 180001~"), "");
+  EXPECT_NE(queue.enqueue("~PAUSE 4294967297~"), "");
 }
 
 TEST_F(AutoTypeTest, StatusIdle) {

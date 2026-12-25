@@ -873,9 +873,9 @@ WinAPE-compatible auto-type with special key syntax.
 
 | Command | Description |
 |---------|-------------|
-| `autotype <text>` | Queue text for typing. Supports `~KEY~` syntax for special keys (e.g. `~ENTER~`, `~SHIFT~`). |
+| `autotype <text>` | Queue text for typing. Supports `~KEY~` syntax for special keys (e.g. `~ENTER~`, `~SHIFT~`). `ERR 400` when 262144 key actions would be queued with it, or for a `~PAUSE n~` above 180000 frames (an hour) |
 | `autotype status` | `OK active: N actions remaining` or `OK idle` |
-| `autotype clear` | Cancel pending auto-type queue. |
+| `autotype clear` | Cancel pending auto-type queue. The key being typed is let go. |
 
 > A literal `;` cannot appear in `<text>` for `autotype` or `input type`: the
 > IPC line parser splits every raw line on `;` for command chaining before

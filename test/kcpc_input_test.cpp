@@ -127,28 +127,50 @@ TEST_F(KcpcHostInputTest, KeyAndInputStateAreThePendingMatrix) {
 TEST_F(KcpcHostInputTest, TextGoesOntoTheAutoTypeQueue) {
   std::uint32_t pending = 99;
   std::string message;
-  ASSERT_EQ(kcpc_host_text("print 1+1~RETURN~", pending, message), Status::kOk);
+  ASSERT_EQ(kcpc_host_text("print 1+1~RETURN~", false, pending, message),
+            Status::kOk);
   // Nine characters and one token: ten key actions.
   EXPECT_EQ(pending, 10U);
   EXPECT_EQ(g_autotype_queue.remaining(), 10U);
   EXPECT_TRUE(message.empty());
 
   // More text queues behind what is there.
-  ASSERT_EQ(kcpc_host_text("a", pending, message), Status::kOk);
+  ASSERT_EQ(kcpc_host_text("a", false, pending, message), Status::kOk);
   EXPECT_EQ(pending, 11U);
 }
 
 TEST_F(KcpcHostInputTest, TextTheQueueCannotParseQueuesNothing) {
   std::uint32_t pending = 99;
   std::string message;
-  EXPECT_EQ(kcpc_host_text("ab~NOSUCHKEY~", pending, message),
+  EXPECT_EQ(kcpc_host_text("ab~NOSUCHKEY~", false, pending, message),
             Status::kBadPayload);
   EXPECT_NE(message.find("NOSUCHKEY"), std::string::npos) << message;
   EXPECT_EQ(g_autotype_queue.remaining(), 0U);
 
-  EXPECT_EQ(kcpc_host_text("ab~RETURN", pending, message), Status::kBadPayload);
+  EXPECT_EQ(kcpc_host_text("ab~RETURN", false, pending, message),
+            Status::kBadPayload);
   EXPECT_NE(message.find("unclosed"), std::string::npos) << message;
   EXPECT_EQ(g_autotype_queue.remaining(), 0U);
+}
+
+TEST_F(KcpcHostInputTest, TextCanTakeThePlaceOfWhatIsQueued) {
+  std::uint32_t pending = 99;
+  std::string message;
+  ASSERT_EQ(kcpc_host_text("abcdef", false, pending, message), Status::kOk);
+  EXPECT_EQ(kcpc_host_text("~NOSUCHKEY~", true, pending, message),
+            Status::kBadPayload);
+  EXPECT_EQ(g_autotype_queue.remaining(), 6U);
+  ASSERT_EQ(kcpc_host_text("", true, pending, message), Status::kOk);
+  EXPECT_EQ(pending, 0U);
+}
+
+TEST_F(KcpcHostInputTest, TextTheQueueHasNoRoomForIsBusy) {
+  std::uint32_t pending = 99;
+  std::string message;
+  std::string const full(AutoTypeQueue::kMaxActions, 'a');
+  ASSERT_EQ(kcpc_host_text(full, false, pending, message), Status::kOk);
+  EXPECT_EQ(kcpc_host_text("a", false, pending, message), Status::kBusy);
+  EXPECT_FALSE(message.empty());
 }
 
 TEST_F(KcpcHostInputTest, MouseNeedsAMouse) {

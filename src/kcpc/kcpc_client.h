@@ -204,7 +204,9 @@ class Client {
   // Input.
   Result key(const KeyRequest& request);
   Result keys_release();
-  Result text(const std::string& text, std::uint32_t& pending);
+  // `flags`: kTextFlag* of kcpc_proto.h.
+  Result text(const std::string& text, std::uint32_t& pending,
+              std::uint8_t flags = 0);
   Result mouse(const MouseRequest& request);
   Result gun(const GunRequest& request);
   Result input_state(KeyMatrix& rows);

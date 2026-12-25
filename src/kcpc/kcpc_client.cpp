@@ -718,8 +718,11 @@ Result Client::key(const KeyRequest& request) {
 
 Result Client::keys_release() { return exchange(Opcode::kKeysRelease, {}); }
 
-Result Client::text(const std::string& text, std::uint32_t& pending) {
-  return exchange(Opcode::kText, one_str(text),
+Result Client::text(const std::string& text, std::uint32_t& pending,
+                    std::uint8_t flags) {
+  Writer w;
+  write_text_request(w, text, flags);
+  return exchange(Opcode::kText, w.data(),
                   [&](Reader& r) { return r.u32(pending); });
 }
 
