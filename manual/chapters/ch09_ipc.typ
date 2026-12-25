@@ -126,13 +126,15 @@ shorthand wildcards a nibble:
 #table(
   columns: (auto, 1fr), stroke: 0.4pt + rule-grey, inset: 4.5pt,
   [*Shorthand*], [*Matches*],
-  [`BCXX`], [Gate Array register select (#port[0xBC00], mask #port[0xFF00])],
+  [`7FXX`], [Gate Array: pen, colour, screen mode, banking (#port[0x7F00], mask #port[0xFF00])],
+  [`BCXX`], [CRTC register select],
   [`FBXX`], [FDC data register],
-  [`F5XX`], [Printer port],
+  [`F5XX`], [PPI port B (VSYNC, tape input, printer busy)],
+  [`EFXX`], [Printer port],
 )
 
 ```bash
-echo "iobp add BCXX out" | nc -w 1 localhost 6543   # any Gate Array OUT
+echo "iobp add 7FXX out" | nc -w 1 localhost 6543   # any Gate Array OUT
 ```
 
 == Expression syntax
@@ -234,10 +236,14 @@ result by hashing the screen:
 
 ```bash
 echo 'reset'                              | nc -w 1 localhost 6543
-echo 'wait vbl 50'                        | nc -w 2 localhost 6543
-echo 'input type "10 PRINT CHR\$(42)~RETURN~"' | nc -w 5 localhost 6543
-echo 'autotype "run~RETURN~"'                  | nc -w 5 localhost 6543
-echo 'step frame 20'                      | nc -w 5 localhost 6543
+echo 'wait vbl 150'                       | nc -w 10 localhost 6543
+echo 'input type "10 PRINT CHR$(42)~RETURN~"' | nc -w 1 localhost 6543
+echo 'autotype "run~RETURN~"'             | nc -w 1 localhost 6543
+# Typing takes a while: run until the queue is empty, then let it finish
+until echo 'autotype status' | nc -w 1 localhost 6543 | grep -q 'OK idle'; do
+  echo 'step frame 50' | nc -w 5 localhost 6543
+done
+echo 'step frame 50'                      | nc -w 5 localhost 6543
 echo 'hash vram'                          | nc -w 1 localhost 6543
 ```
 

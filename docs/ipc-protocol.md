@@ -455,19 +455,21 @@ Use `X` in a 4-character hex port spec to wildcard nibbles:
 
 | Shorthand | Port | Mask | Matches |
 |-----------|------|------|---------|
-| `BCXX` | 0xBC00 | 0xFF00 | Gate Array select (any low byte) |
+| `7FXX` | 0x7F00 | 0xFF00 | Gate Array: pen, colour, screen mode, ROM and RAM banks (any low byte) |
+| `BCXX` | 0xBC00 | 0xFF00 | CRTC register select |
 | `FBXX` | 0xFB00 | 0xFF00 | FDC data register |
-| `F5XX` | 0xF500 | 0xFF00 | Printer port |
+| `F5XX` | 0xF500 | 0xFF00 | PPI port B (VSYNC, tape input, printer busy) |
+| `EFXX` | 0xEF00 | 0xFF00 | Printer port |
 | `0xBC00 0xFF00` | 0xBC00 | 0xFF00 | Explicit port + mask form |
 
 ### Examples
 
 ```bash
 # Break on any Gate Array OUT
-echo "iobp add BCXX out" | nc -w 1 localhost 6543
+echo "iobp add 7FXX out" | nc -w 1 localhost 6543
 
-# Break on CRTC register select IN, conditional
-echo "iobp add BCXX in if A = 1" | nc -w 1 localhost 6543
+# Break when CRTC register 1 is selected
+echo "iobp add BCXX out if value = 1" | nc -w 1 localhost 6543
 
 # Explicit port and mask
 echo "iobp add 0xF400 0xFF00 in" | nc -w 1 localhost 6543
@@ -627,10 +629,14 @@ Single characters work directly: `A`-`Z`, `a`-`z`, `0`-`9`, punctuation.
 ### Example: Type and run a BASIC program
 
 ```bash
-echo "wait vbl 50"                          | nc -w 5 localhost 6543
-echo 'input type "10 PRINT CHR$(42)~RETURN~"' | nc -w 15 localhost 6543
-echo 'input type "RUN~RETURN~"'               | nc -w 5 localhost 6543
-echo "step frame 20"                        | nc -w 5 localhost 6543
+echo "wait vbl 150"                         | nc -w 10 localhost 6543
+echo 'input type "10 PRINT CHR$(42)~RETURN~"' | nc -w 1 localhost 6543
+echo 'input type "RUN~RETURN~"'               | nc -w 1 localhost 6543
+# Typing takes a while: run until the queue is empty, then let it finish
+until echo 'autotype status' | nc -w 1 localhost 6543 | grep -q 'OK idle'; do
+  echo 'step frame 50' | nc -w 5 localhost 6543
+done
+echo "step frame 50"                        | nc -w 5 localhost 6543
 echo "screenshot /tmp/result.png"           | nc -w 1 localhost 6543
 ```
 
@@ -1271,14 +1277,14 @@ EMU_PID=$!
 sleep 2
 
 # Wait for BASIC prompt
-echo "wait vbl 50" | nc -w 5 localhost 6543
+echo "wait vbl 150" | nc -w 10 localhost 6543
 
 # Load disk
 echo "load /path/to/game.dsk" | nc -w 2 localhost 6543
 
-# Type RUN"GAME and press RETURN
-echo 'input type "RUN\"GAME"' | nc -w 10 localhost 6543
-echo "input key RETURN" | nc -w 2 localhost 6543
+# Type RUN"GAME and press RETURN. Only the outer quotes are taken off; the one
+# inside needs no backslash
+echo 'input type "RUN"GAME~RETURN~"' | nc -w 1 localhost 6543
 
 # Wait for game to load
 echo "step frame 500" | nc -w 30 localhost 6543

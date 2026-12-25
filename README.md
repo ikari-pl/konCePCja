@@ -57,7 +57,8 @@ A few keys worth knowing:
 | Cmd+K / Ctrl+K | Command palette: type the name of anything to find it |
 | F10 | Quit |
 
-New to the CPC itself? The
+The [konCePCja manual](https://koncepcja.link/koncepcja_manual.html) explains
+the windows, the settings and the scripting in full. New to the CPC itself? The
 [CPCWiki User Manual](https://www.cpcwiki.eu/index.php/User_Manual) covers the
 machine and its BASIC.
 
@@ -221,10 +222,15 @@ your program, load it, run it to a breakpoint, compare a screenshot.
 For example, type in and run a BASIC program from a shell:
 
 ```bash
-echo 'input type "10 print \"hello\"~RETURN~"' | nc -w 2 localhost 6543
-echo 'autotype "run~RETURN~"'                  | nc -w 2 localhost 6543
-echo 'screenshot /tmp/hello.png'               | nc -w 2 localhost 6543
+echo 'wait vbl 150'                          | nc -w 10 localhost 6543
+echo 'input type 10 print "hello"~RETURN~'   | nc -w 2 localhost 6543
+echo 'autotype run~RETURN~'                  | nc -w 2 localhost 6543
+echo 'step frame 300'                        | nc -w 20 localhost 6543
+echo 'screenshot /tmp/hello.png'             | nc -w 2 localhost 6543
 ```
+
+`wait vbl` gives the CPC time to start and `step frame` the time to type and run
+the program; both leave it paused, and `run` sets it going again.
 
 If 6543 is already taken, konCePCja picks the next free port and prints the
 ones it chose when it starts.
@@ -263,7 +269,7 @@ Python one (`test/integrated/kcpc/`); the specification is in
     that maps keys by where they sit, not what is printed on them; and
     press-a-key rebinding
   * **Picture** — scanlines, CRT-style shaders, and a fallback renderer for
-    computers without OpenGL
+    computers whose graphics card cannot be used
   * **Configuration profiles** — named sets of settings you can switch between
 
 ## Installation
@@ -274,7 +280,9 @@ All downloads are on the
 ### macOS
 
 Download `konCePCja.dmg`, open it and drag konCePCja to Applications. It
-needs macOS 13 (Ventura) or newer.
+needs a Mac with Apple Silicon (M1 or newer) and macOS 13 (Ventura) or newer.
+There is no download for Intel Macs; [INSTALL.md](INSTALL.md) says how to build
+from source.
 
 ### Windows
 
