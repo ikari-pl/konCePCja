@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "diff_harness.h"
+#include "frame_dump.h"
 #include "hw/gate_array.h"
 #include "hw/video.h"
 #include "hw/z80.h"
@@ -180,13 +181,7 @@ TEST(PlusCartBoot, ReachesMenuWithoutDerailing) {
                vr.frames, g.mode, g.ink[0], g.ink[1], pc_span, pc_lo, pc_hi,
                halted_frames, kWindow, first_paint, nonzero);
 
-  // Dump the final frame as a PPM so the screen can be inspected.
-  if (FILE* out = std::fopen("/tmp/plus_cart_boot.ppm", "wb")) {
-    std::fprintf(out, "P6\n%d %d\n255\n", subcycle::kFbWidth,
-                 subcycle::kFbHeight);
-    std::fwrite(fb.data(), 1, fb.size(), out);
-    std::fclose(out);
-  }
+  dump_frame("plus_cart_boot", fb, subcycle::kFbWidth, subcycle::kFbHeight);
 
   EXPECT_EQ(halted_frames, 0)
       << "CPU HALTed waiting for an interrupt that never came (freeze)";

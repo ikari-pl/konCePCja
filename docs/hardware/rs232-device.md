@@ -7,11 +7,9 @@ plotter Device, a file tap, a host TTY) is a **separate Device** exchanging
 bits on `SerialBus` — the tape-deck precedent (tape-device.md): the card is
 the connector-side electronics, the peer is beyond-the-connector hardware.
 
-Replaces the legacy `serial_interface.cpp` port hooks AND the BDOS serial
-hooks (`z80_set_bdos_serial_out/in_hook`): under a bus-resident card, CP/M
-Plus drives AUX through its own BIOS SIO driver against the DART registers,
-exactly as on real hardware — zero firmware-vector intercepts. This card is
-a Wave-1 S3 deletion blocker for z80.cpp (replacement-ledger feature parity).
+CP/M Plus drives AUX through its own BIOS SIO driver against the DART
+registers, exactly as on real hardware: nothing intercepts the firmware or the
+BDOS.
 
 ## 1. The wires
 

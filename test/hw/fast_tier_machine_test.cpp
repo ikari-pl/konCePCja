@@ -80,6 +80,44 @@ void tap_both(Twin& fast, Twin& wake, uint8_t code, int* frame_no) {
 
 }  // namespace
 
+// Memory full of DD never ends an instruction. The frame must still end, and as
+// the per-cycle engines run it; a chain that does end goes on as an
+// instruction.
+TEST(FastTierMachine, PrefixChainsEndTheFrame) {
+  for (const int length : {0x8000, 300, 9, 8, 7}) {
+    SCOPED_TRACE(length);
+    std::vector<uint8_t> rom(0x8000, 0xDD);
+    if (length < 0x8000) {
+      // ...DD INC IX / JP 0
+      const uint8_t tail[] = {0x23, 0xC3, 0x00, 0x00};
+      std::copy(std::begin(tail), std::end(tail), rom.begin() + length);
+    }
+    Twin fast, wake;
+    boot(fast, rom, subcycle::Machine::RunTier::Fast);
+    boot(wake, rom, subcycle::Machine::RunTier::Wake);
+    for (int a = 0x4000; a < 0x10000; ++a) {
+      fast.m.poke_mem(static_cast<uint16_t>(a), 0xDD);
+      wake.m.poke_mem(static_cast<uint16_t>(a), 0xDD);
+    }
+    for (int f = 0; f < 6; ++f) {
+      fast.frame();
+      wake.frame();
+      // The batch may end a frame a few microseconds later.
+      Twin& behind =
+          fast.m.master_cycle() < wake.m.master_cycle() ? fast : wake;
+      const uint64_t until =
+          std::max(fast.m.master_cycle(), wake.m.master_cycle());
+      while (behind.m.master_cycle() < until) board_tick(behind.m.board());
+      const auto rf = fast.m.regs();
+      const auto rw = wake.m.regs();
+      ASSERT_EQ(rf.pc, rw.pc) << f;
+      ASSERT_EQ(rf.r, rw.r) << f;
+      ASSERT_EQ(rf.ix, rw.ix) << f;
+      ASSERT_EQ(fnv1a(fast.fb.data(), kFbLen), fnv1a(wake.fb.data(), kFbLen));
+    }
+  }
+}
+
 // The AY register file must track write-for-write — the first place an AY
 // event-relay bug shows, and a far sharper needle than the audio stream.
 TEST(FastTierMachine, PsgRegisterFileLockstep) {
@@ -418,9 +456,11 @@ TEST(FastTierMachine, PlusDmaHandsTheAyBusBackToThePpi) {
     const Device* asic = m.asic();
     asic_set_locked(asic, 0);
     asic_fast_io_write(asic, 0x7F00, 0xB8, -1);
+    asic_fast_io_write(asic, 0xF700, 0x82, -1);
     asic_fast_io_write(asic, 0xF400, 14, -1);
     asic_fast_io_write(asic, 0xF600, 0xC0, -1);
     asic_fast_io_write(asic, 0xF600, 0x49, -1);
+    asic_fast_io_write(asic, 0xF700, 0x92, -1);
     m.poke_mem(0x8000, 0x0F);  // LOAD 8,15
     m.poke_mem(0x8001, 8);
     m.poke_mem(0x8002, 0x0B);  // LOAD 9,11

@@ -22,7 +22,7 @@ extern "C" {
 /* Introspection snapshot (tests / debugging). */
 typedef struct PsgRegs {
   uint8_t reg[16];       /* the register file */
-  uint8_t sel;           /* selected register (0..15) */
+  uint8_t sel;           /* latched register number; above 15 selects none */
   uint8_t tone_out;      /* bit k = channel k square-wave level */
   uint8_t noise_out;     /* current noise bit */
   uint8_t env_level;     /* current envelope level 0..31 */
@@ -60,10 +60,10 @@ int psg_out(const Device* dev);
  * (src/subcycle/psg_output.h). */
 void psg_levels(const Device* dev, uint8_t out[3]);
 
-/* --- Fast-tier batch seam (psg-device.md §batch, plan §4.6) ---
+/* --- Fast-tier batch seam (psg-device.md, "Batch contract") ---
  *
  * AY bus-control operations are EDGE-triggered on the (bdir, bc1, da) tuple
- * in BOTH execution shapes (the F0-resolved reg-13 semantics): the per-cycle
+ * in BOTH execution shapes: the per-cycle
  * ay_bus edge-detects line changes off the bus; the Fast scheduler relays
  * each line-state CHANGE event here instead. Both maintain the same shadow,
  * so tiers hand over at any quiet point without a false edge. */
@@ -83,7 +83,7 @@ int psg_take_env_shape_written(const Device* dev);
 /* One 1 MHz sound step (tone/noise/envelope/mixer) — the clk.psg tick minus
  * the bus. The Fast audio loop pairs it with the machine's accumulator. */
 void psg_batch_step(const Device* dev);
-/* F8 bulk pair: distance (in 1 MHz steps, ≥1) to the next step that can move
+/* Bulk pair: distance (in 1 MHz steps, ≥1) to the next step that can move
  * any output state — a tone-counter expiry (the flip-flop toggles even on
  * mixer-muted channels), a noise LFSR shift, or an envelope clock. Valid
  * until the next register write or real step. */

@@ -104,11 +104,12 @@ typedef struct Z80BatchIO {
  * (tstates - io->grid_origin) % 4. An uninterrupted CPU can use origin 0.
  * With `cpc_grid` false, raw datasheet timing (FUSE).
  *
- * A deferred write ends the batch step inside the instruction and leaves
- * z80_batch_ready() false. All timings still count the wait up to T1.
- * When halted with no acceptable interrupt this returns 0 and consumes
- * nothing — advance halted time explicitly with z80_batch_halt(), which
- * keeps the R-refresh cadence (one bump per 4 halted T-states). */
+ * A deferred write, or a very long run of DD/FD prefixes, ends the batch step
+ * inside the instruction and leaves z80_batch_ready() false. All timings still
+ * count the wait up to T1. When halted with no acceptable interrupt this
+ * returns 0 and consumes nothing — advance halted time explicitly with
+ * z80_batch_halt(), which keeps the R-refresh cadence (one bump per 4 halted
+ * T-states). */
 uint32_t z80_batch_step(const Device* dev, const Z80BatchIO* io, int irq,
                         uint8_t irq_vector, int cpc_grid);
 void z80_batch_halt(const Device* dev, uint32_t tstates);

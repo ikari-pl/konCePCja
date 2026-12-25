@@ -708,6 +708,7 @@ TEST(AsicDmaBus, PortAStaysOnTheJoystickThroughoutALoad) {
     io_write(r, 0xF400, 14);
     io_write(r, 0xF600, 0xC0);
     r.run(3);
+    io_write(r, 0xF600, 0x00);  // inactive, or port A as an input latches &FF
     io_write(r, 0xF700, 0x92);  // Port A input
     io_write(r, 0xF600, 0x49);  // read row 9
     cpu_write(r, 0x8000, 0x0F);

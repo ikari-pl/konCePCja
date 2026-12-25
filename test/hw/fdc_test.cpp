@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "flux_synth.h"
+#include "frame_dump.h"
 #include "hw/board.h"
 #include "hw/crtc.h"
 #include "hw/gate_array.h"
@@ -1432,11 +1433,7 @@ TEST(FdcBoot, AmsdosCataloguesTheDisc) {
   EXPECT_EQ(f.track[0], 0) << "the directory lives on track 0";
   EXPECT_NE(before, fb) << "the screen changed: the catalogue was printed";
 
-  if (FILE* out = std::fopen("/tmp/fdc_cat_test.ppm", "wb")) {
-    std::fprintf(out, "P6\n%d %d\n255\n", w, h);
-    std::fwrite(fb.data(), 1, fb.size(), out);
-    std::fclose(out);
-  }
+  dump_frame("fdc_cat_test", fb, w, h);
 }
 
 // ---- Stage 3: the FDC on a raw flux medium (docs/hardware/flux-media.md §7)

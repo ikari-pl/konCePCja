@@ -1,7 +1,7 @@
-/* video.h — the Gate Array video pixel path (pure functions). See
- * docs/hardware/video-device.md. MA/RA→address, per-mode pixel decode, the CPC
- * 27-colour palette, and an active-line renderer. Pixel-exact vs the real GA.
- */
+/* video.h — the Gate Array video pixel path. See docs/hardware/video-device.md.
+ * Pure functions (MA/RA→address, per-mode pixel decode, the 27-colour palette)
+ * and the video Device, which paints the picture, the Plus's sprites included,
+ * per cycle or in batches of characters. */
 #ifndef KONCPC_HW_VIDEO_H
 #define KONCPC_HW_VIDEO_H
 
@@ -21,16 +21,18 @@ uint16_t vid_byte_addr(uint16_t ma, uint8_t ra, uint8_t k);
  * (left→right). Writes to pens_out and returns the pixel count: 2 / 4 / 8. */
 int vid_decode(uint8_t mode, uint8_t byte, uint8_t pens_out[8]);
 
-/* Same result as vid_decode(), served from a table built once from it (so it is
- * byte-identical by construction). The Fast-tier batch renderer (Gate B7) reads
- * this instead of re-running the per-pixel bit-scatter; the faithful per-cycle
- * path keeps using vid_decode(). Thread-safe first-call init. */
+/* Same result as vid_decode(), served from the table every painter of the
+ * Device reads, which is built once from vid_decode(). Thread-safe first-call
+ * init. */
 int vid_decode_lut(uint8_t mode, uint8_t byte, uint8_t pens_out[8]);
 
 /* CPC hardware colour (0..31, what an ink register holds) → 8-bit RGB. */
 void vid_hw_rgb(uint8_t colour, uint8_t* r, uint8_t* g, uint8_t* b);
 
-/* Render one active character row's pixels: `chars` characters (2 bytes each)
+/* The three functions below draw a static picture from RAM. Only tests use
+ * them; the Device has its own painters.
+ *
+ * Render one active character row's pixels: `chars` characters (2 bytes each)
  * from `ram` starting at CRTC address `ma_base`, scanline `ra`, decoded in
  * `mode`, each pen mapped through ink[0..16] to a hardware colour, written to
  * `out` as RGB triplets (3 bytes/pixel). Returns the pixel count. */
@@ -79,7 +81,7 @@ void video_attach_asic(const Device* vid, const Device* asic);
 
 void video_peek(const Device* vid, VideoRegs* out);
 
-/* --- Fast-tier catch-up renderer (video-device.md §batch, plan §4.4) ---
+/* --- Fast-tier catch-up renderer (video-device.md, "Batch contract") ---
  *
  * Consume a run of CRTC character views (crtc.h CrtcCharView — the chain
  * stamps the GA's latched mode into each) and paint the SAME beam/framebuffer
@@ -91,7 +93,8 @@ void video_peek(const Device* vid, VideoRegs* out);
  * change what a pending cell shows (GA inks, CRTC registers, RAM) renders
  * the cells before it first — one uniform apply point per microsecond
  * (everything with T1 in us j lands after char j's advance, before cell j's
- * render). Classic (non-Plus) path; the ASIC compositor batches in F7. */
+ * render). With an ASIC plugged the cells go through its palette and sprites.
+ */
 void video_batch_cells(const Device* vid, const uint8_t* ram,
                        const struct CrtcCharView* views, int count);
 /* Tier handover: set the sync-level shadows so the first per-cycle tick

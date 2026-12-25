@@ -31,7 +31,6 @@ typedef int ssize_t;
 #include "plotter.h"
 #include "serial_interface.h"
 #include "subcycle_bridge.h"
-#include "z80_view.h"
 
 // File Backend Implementation
 FileBackend::FileBackend(std::string input_path, std::string output_path)
@@ -722,8 +721,6 @@ void SerialInterface::apply_config() {
       std::scoped_lock const lock(queue_mu_);
       rx_queue_.clear();
     }
-    z80_set_bdos_serial_out_hook(nullptr);
-    z80_set_bdos_serial_in_hook(nullptr);
     return;
   }
 
@@ -761,14 +758,6 @@ void SerialInterface::apply_config() {
     // bytes the CPC sends, pump_rx() for bytes it receives.
     next->open();
     set_backend(next);
-
-    // The BDOS serial hooks that used to shortcut the plotter backend are
-    // retired (beads-5q4v milestone C): the plotter is a bus Device on the
-    // RS232 card's wire now, driven through the DART registers like real
-    // hardware — no firmware-vector intercepts. The hook API itself lives on
-    // in z80_view.h until the legacy core deletion.
-    z80_set_bdos_serial_out_hook(nullptr);
-    z80_set_bdos_serial_in_hook(nullptr);
   }
 }
 

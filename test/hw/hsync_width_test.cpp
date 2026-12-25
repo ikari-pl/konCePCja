@@ -1,8 +1,8 @@
-/* hsync_width_test.cpp — what the length of the CRTC's HSYNC (R3) does to the
- * picture on a whole 6128. The monitor sees the Gate Array's sync, which begins
- * two characters into HSYNC and lasts at most four, and the Gate Array takes a
- * new screen mode where that sync ends. See docs/hardware/video-device.md and
- * gate-array-device.md. */
+/* hsync_width_test.cpp — what the CRTC's syncs do to the picture on a whole
+ * 6128: the length of HSYNC (R3), and a VSYNC that comes early or never. The
+ * monitor sees the Gate Array's sync, which begins two characters into HSYNC
+ * and lasts at most four, and the Gate Array takes a new screen mode where that
+ * sync ends. See docs/hardware/video-device.md and gate-array-device.md. */
 
 #include <gtest/gtest.h>
 
@@ -105,6 +105,59 @@ TEST(HsyncWidth, ThePictureStaysWhereItIsFromSixCharactersUp) {
       EXPECT_EQ(s.left_edge(), left + ((6 - width) / 2 * 16))
           << static_cast<int>(width);
     }
+  }
+}
+
+// R4 = 31, R7 = 28: 256 lines, so the beam never reaches the canvas's last
+// ones. They are black, not what a longer frame left there.
+TEST(HsyncWidth, LinesBelowAShortFrameAreBlack) {
+  const std::initializer_list<uint8_t> body = {
+      0x01, 0x04, 0xBC, 0xED, 0x49,  // LD BC,&BC04 / OUT (C),C
+      0x01, 0x1F, 0xBD, 0xED, 0x49,  // LD BC,&BD1F / OUT (C),C
+      0x01, 0x07, 0xBC, 0xED, 0x49,  // LD BC,&BC07 / OUT (C),C
+      0x01, 0x1C, 0xBD, 0xED, 0x49,  // LD BC,&BD1C / OUT (C),C
+      0x18, 0xFE,                    // JR $
+  };
+  std::vector<uint8_t> wake;
+  for (const Tier tier : {Tier::Wake, Tier::Fast}) {
+    Screen s(0x8E, body, tier);
+    s.frames(5);
+    ASSERT_EQ(s.line(271)[0], 0xFF) << "the border of the standard frame";
+    s.frames(25);
+    EXPECT_EQ(s.line(210)[0], 0xFF);
+    for (int x = 0; x < subcycle::kFbWidth * 3; ++x)
+      ASSERT_EQ(s.line(271)[x], 0) << x;
+    if (wake.empty())
+      wake = s.fb;
+    else
+      EXPECT_TRUE(wake == s.fb) << "both tiers alike";
+  }
+}
+
+// R7 = 127 is never met. The monitor runs free then, and the picture rolls, but
+// what the program draws still shows.
+TEST(HsyncWidth, ThePictureLivesOnWithoutVsync) {
+  const std::initializer_list<uint8_t> body = {
+      0x01, 0x07, 0xBC, 0xED, 0x49,  // LD BC,&BC07 / OUT (C),C
+      0x01, 0x7F, 0xBD, 0xED, 0x49,  // LD BC,&BD7F / OUT (C),C
+      0x01, 0x00, 0x40,              // LD BC,&4000
+      0x0B, 0x78, 0xB1, 0x20, 0xFB,  // DEC BC / LD A,B / OR C / JR NZ
+      0x01, 0x10, 0x7F, 0xED, 0x49,  // LD BC,&7F10 / OUT (C),C
+      0x01, 0x4C, 0x7F, 0xED, 0x49,  // LD BC,&7F4C / OUT (C),C  bright red
+      0x18, 0xFE,                    // JR $
+  };
+  for (const Tier tier : {Tier::Wake, Tier::Fast}) {
+    Screen s(0x8E, body, tier);
+    s.frames(40);
+    int white = 0;
+    int red = 0;
+    for (int y = 0; y < subcycle::kFbHeight; ++y) {
+      const uint8_t* p = s.line(y);
+      if (p[0] == 0xFF && p[1] == 0xFF) ++white;
+      if (p[0] == 0xFF && p[1] == 0) ++red;
+    }
+    EXPECT_EQ(white, 0);
+    EXPECT_GT(red, 200);
   }
 }
 

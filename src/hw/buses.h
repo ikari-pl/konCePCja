@@ -114,8 +114,7 @@ typedef struct PenBus {
   bool strobe; /* LPEN pin — the light-gun peripheral drives */
 } PenBus;
 
-/* Clock enables, published by the Gate Array (a stub generator until it
- * exists). */
+/* Clock enables, published by the Gate Array. */
 typedef struct Clocks {
   bool cpu;      /* 4 MHz  — Z80 advances one T-state this master cycle */
   bool crtc;     /* 1 MHz  — CRTC advances                              */

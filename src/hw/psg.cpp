@@ -26,8 +26,7 @@ namespace {
 // this was 256 and every ramp took 32 times too long (issue #42).
 constexpr uint16_t kEnvPrescale = 8;
 
-// Per-register write masks — the AY ignores unused high bits (matches
-// SetAYRegister).
+// Per-register write masks — the AY ignores unused high bits.
 constexpr uint8_t kRegMask[16] = {
     0xFF, 0x0F, 0xFF, 0x0F,  // tone A/B period (fine/coarse)
     0xFF, 0x0F, 0x1F, 0xFF,  // tone C period, noise period, mixer
@@ -37,13 +36,15 @@ constexpr uint8_t kRegMask[16] = {
 
 struct psg_state {
   uint8_t reg[16] = {0};
-  uint8_t sel = 0;  // selected register (0..15)
+  // The register number last latched, all 8 bits of it: the high four are the
+  // chip select, and unless they are 0 this chip takes no part in reads and
+  // writes (cpcwiki, PSG).
+  uint8_t sel = 0;
   // AY-bus shadow: latch/write operations are EDGE-triggered on this
   // (bdir, bc1, da) tuple — one op per state entry (or per data change while
-  // held), never per held cycle. F0-resolved semantics (psg-device.md §batch,
-  // beads-7kpu): "writing this register (re-)starts the envelope" is per
-  // WRITE EVENT (cpcwiki reg 0Dh) — the old per-cycle re-application pinned a
-  // held reg-13 write's envelope for the whole strobe.
+  // held), never per held cycle: "writing this register (re-)starts the
+  // envelope" (cpcwiki reg 0Dh) is per write, so a held reg-13 write must not
+  // pin the envelope (beads-7kpu).
   bool bc1_prev = false;
   bool bdir_prev = false;
   uint8_t da_prev = 0xFF;  // rest level of the floating bus
@@ -51,8 +52,7 @@ struct psg_state {
   // Keyboard-scan tracking for the host's BufferedUntilRead key sync: a bitmask
   // of the rows the firmware actually READ (port-A input) since the last take.
   // The host relays it to the KeyboardManager so a held key releases only after
-  // its row was scanned — the engine=1 equivalent of the legacy per-read
-  // notify_scanned (kon_cpc_ja.cpp).
+  // its row was scanned.
   uint16_t scanned_rows = 0;
 
   // Tone generators: a ÷8 prescaler drives three period counters.
@@ -228,7 +228,7 @@ void sound_step(psg_state* p) {
 // relays line-change events to it directly).
 void ay_apply(psg_state* p, bool bdir, bool bc1, uint8_t da) {
   if (bdir && bc1) {  // latch: select the register address
-    p->sel = static_cast<uint8_t>(da & 0x0F);
+    p->sel = da;
   } else if (bdir && !bc1) {  // write the selected register
     if (p->sel < 16) {
       p->reg[p->sel] = static_cast<uint8_t>(da & kRegMask[p->sel]);
@@ -244,6 +244,7 @@ void ay_apply(psg_state* p, bool bdir, bool bc1, uint8_t da) {
 // The READ-state bus value (what the AY drives while bdir=0, bc1=1) — a
 // level, re-driven every cycle, not an event.
 uint8_t ay_read_value(const psg_state* p, uint8_t kbd_row, uint8_t row_ext) {
+  if (p->sel > 15) return 0xFF;  // not selected: the bus floats
   uint8_t v = p->reg[p->sel];
   if (p->sel == 14 && !(p->reg[7] & 0x40))  // Port A input → keyboard columns
     // The diode matrix wired-ANDs the external connector lines (joystick
@@ -337,7 +338,6 @@ void psg_load(void* self, const void* buf) {
   std::memcpy(self, b + 1, sizeof(psg_state));
   std::memcpy(p->key_matrix, saved_matrix,
               sizeof(p->key_matrix));  // keep live input
-  p->sel &= 0x0F;  // indexes reg[] unchecked; the blob can come from a file
   // The 5-bit envelope / amplitude levels feed the host mixer's level tables.
   p->env_step = std::min<uint8_t>(p->env_step, 31);
   p->env_level = std::min<uint8_t>(p->env_level, 31);
@@ -411,7 +411,7 @@ void psg_poke_reg(const Device* dev, uint8_t n, uint8_t val) {
 }
 
 void psg_poke_sel(const Device* dev, uint8_t sel) {
-  static_cast<psg_state*>(dev->self)->sel = sel & 15;
+  static_cast<psg_state*>(dev->self)->sel = sel;
 }
 
 void psg_restart_env(const Device* dev) {
@@ -440,10 +440,6 @@ uint8_t psg_fast_read(const Device* dev, uint8_t kbd_row, uint8_t row_ext) {
   return ay_read_value(p, kbd_row, row_ext);
 }
 
-// Take (read + clear) the keyboard rows the firmware read since the last call.
-// The host relays these to the KeyboardManager as notify_scanned() so
-// BufferedUntilRead releases a held key only once its row was scanned (the
-// engine=1 equivalent of the legacy per-read notify in the PPI I/O handler).
 int psg_take_env_shape_written(const Device* dev) {
   psg_state* p = static_cast<psg_state*>(dev->self);
   int const written = p->env_shape_written;
@@ -451,6 +447,9 @@ int psg_take_env_shape_written(const Device* dev) {
   return written;
 }
 
+// Take (read + clear) the keyboard rows the firmware read since the last call.
+// The host relays these to the KeyboardManager as notify_scanned() so
+// BufferedUntilRead releases a held key only once its row was scanned.
 uint16_t psg_take_scanned_rows(const Device* dev) {
   psg_state* p =
       const_cast<psg_state*>(static_cast<const psg_state*>(dev->self));
@@ -463,7 +462,7 @@ void psg_batch_step(const Device* dev) {
   sound_step(static_cast<psg_state*>(dev->self));  // one 1 MHz sound step
 }
 
-// F8 bulk pair — see psg.h. A prescaler of width `presc` at phase `div`
+// The bulk pair — see psg.h. A prescaler of width `presc` at phase `div`
 // ticks after (presc - div) steps, then every presc; its counter at `cnt`
 // with period `per` expires on tick max(1, per - cnt) (a period lowered
 // below the running count expires on the very next tick, exactly as the

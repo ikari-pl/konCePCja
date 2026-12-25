@@ -58,8 +58,8 @@ struct m4_state {
 m4_state* self_of(void* self) { return static_cast<m4_state*>(self); }
 
 // Latch the accumulated frame for the host (spec §3, step 1). A frame shorter
-// than 3 bytes is discarded (m4board_execute, :2591); if the mailbox is still
-// full the execute is held — the CPC cannot outrun the coprocessor.
+// than 3 bytes is discarded (as m4board_execute() does); if the mailbox is
+// still full the execute is held — the CPC cannot outrun the coprocessor.
 void latch_execute(m4_state* m) {
   if (m->pending_valid) {
     // The host has not drained the last frame yet. Drop THIS frame whole —
@@ -79,7 +79,7 @@ void latch_execute(m4_state* m) {
     m->busy = 1;
     m->last_cmd = m->pending.cmd;
   }
-  m->acc_len = 0;  // the accumulator drains on every execute (:2783)
+  m->acc_len = 0;  // the accumulator drains on every execute
 }
 
 // The M4 ROM is paged into &C000-&FFFF right now.
@@ -155,7 +155,7 @@ void m4_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
 
 void m4_dev_reset(void* self) {
   m4_state* m = self_of(self);
-  // m4board_reset (:2556): drain the protocol; slot/plugged/ROM persist.
+  // As m4board_reset(): drain the protocol; slot/plugged/ROM persist.
   m->acc_len = 0;
   m->busy = 0;
   m->pending_valid = 0;
