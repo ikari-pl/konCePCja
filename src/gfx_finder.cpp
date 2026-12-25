@@ -187,18 +187,23 @@ bool gfx_export_bmp(const std::string& path, const uint32_t* pixels, int width,
     }
   }
 
-  fclose(f);
-  return true;
+  return fclose(f) == 0;
 }
 
 extern t_GateArray GateArray;
 extern double colours_rgb[32][3];
 extern t_CPC CPC;
 
-bool gfx_plus_colour(int index, uint16_t& rgb) {
-  if (CPC.model < 3) return false;
+bool gfx_is_plus() {
   const subcycle::Machine* const m = subcycle_bridge_machine();
-  if (m == nullptr || asic_vid_palette_set(m->asic(), index) == 0) return false;
+  return m != nullptr && asic_vid_active(m->asic()) != 0;
+}
+
+bool gfx_plus_colour(int index, uint16_t& rgb) {
+  const subcycle::Machine* const m = subcycle_bridge_machine();
+  if (m == nullptr || !gfx_is_plus() ||
+      asic_vid_palette_set(m->asic(), index) == 0)
+    return false;
   rgb = asic_vid_palette(m->asic(), index);
   return true;
 }

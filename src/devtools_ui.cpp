@@ -2175,6 +2175,8 @@ void DevToolsUI::render_breakpoints() {
         } else {
           bp_add_ticket_ = ticket;
         }
+      } else {
+        imgui_toast_error("Bad breakpoint address (0-FFFF)");
       }
     }
     if (waiting) ImGui::EndDisabled();
@@ -2218,6 +2220,8 @@ void DevToolsUI::render_breakpoints() {
         } else {
           wp_add_ticket_ = ticket;
         }
+      } else {
+        imgui_toast_error("Bad watchpoint address (0-FFFF)");
       }
     }
     if (waiting) ImGui::EndDisabled();
@@ -2259,6 +2263,8 @@ void DevToolsUI::render_breakpoints() {
         } else {
           iobp_add_ticket_ = ticket;
         }
+      } else {
+        imgui_toast_error("Bad I/O port or mask (0-FFFF)");
       }
     }
     if (waiting) ImGui::EndDisabled();
@@ -2316,18 +2322,31 @@ void DevToolsUI::render_symbols() {
 
   // Load / Save buttons
   if (!control) ImGui::BeginDisabled();
-  if (ImGui::Button("Load .sym")) {
-    if (sym_path_[0] != '\0' && !has_path_traversal(sym_path_)) {
-      t.load_symbols(sym_path_);
-      symtable_dirty_ = true;
-    }
+  auto const path_ok = [this] {
+    if (sym_path_[0] == '\0')
+      imgui_toast_error("Enter the symbol file's path first");
+    else if (has_path_traversal(sym_path_))
+      imgui_toast_error("The path may not contain ..");
+    else
+      return true;
+    return false;
+  };
+  if (ImGui::Button("Load .sym") && path_ok()) {
+    std::string result;
+    bool const loaded = t.load_symbols(sym_path_, result);
+    if (loaded && !result.empty())
+      imgui_toast_success(result);
+    else if (!result.empty())
+      imgui_toast_error(result);
+    symtable_dirty_ = true;
   }
   if (!control) ImGui::EndDisabled();
   ImGui::SameLine();
-  if (ImGui::Button("Save .sym")) {
-    if (sym_path_[0] != '\0' && !has_path_traversal(sym_path_)) {
-      t.save_symbols(sym_path_);
-    }
+  if (ImGui::Button("Save .sym") && path_ok()) {
+    if (t.save_symbols(sym_path_))
+      imgui_toast_success("Saved the symbols to " + std::string(sym_path_));
+    else if (t.has_local_state())  // a remote target notes why itself
+      imgui_toast_error("Cannot write " + std::string(sym_path_));
   }
   ImGui::SameLine();
   ImGui::SetNextItemWidth(-1);
@@ -2362,6 +2381,8 @@ void DevToolsUI::render_symbols() {
       } else {
         sym_add_ticket_ = ticket;
       }
+    } else {
+      imgui_toast_error("A symbol needs an address (0-FFFF) and a name");
     }
   }
   if (waiting) ImGui::EndDisabled();
@@ -2496,20 +2517,38 @@ void DevToolsUI::render_silicon_disc() {
   // Save, Load and Clear act on the disc the CPC sees (beads-mtfy), copied
   // out of or into the board with the machine held still; the file is read
   // and written outside the lease.
-  if (ImGui::Button("Save") && sd_path_[0] != '\0' && g_silicon_disc.data) {
+  auto const can_use_file = [this] {
+    if (g_silicon_disc.data == nullptr)
+      imgui_toast_error("Enable the Silicon Disc first");
+    else if (sd_path_[0] == '\0')
+      imgui_toast_error("Enter the file's path first");
+    else
+      return true;
+    return false;
+  };
+  if (ImGui::Button("Save") && can_use_file()) {
     SiliconDisc image;
     silicon_disc_init(image);
     if (change_machine_alone(
-            [&image] { subcycle_bridge_silicon_disc_copy_out(image.data); }))
-      silicon_disc_save(image, sd_path_);
+            [&image] { subcycle_bridge_silicon_disc_copy_out(image.data); })) {
+      if (silicon_disc_save(image, sd_path_))
+        imgui_toast_success("Saved the Silicon Disc to " +
+                            std::string(sd_path_));
+      else
+        imgui_toast_error("Cannot write " + std::string(sd_path_));
+    }
     silicon_disc_free(image);
   }
   ImGui::SameLine();
-  if (ImGui::Button("Load") && sd_path_[0] != '\0' && g_silicon_disc.data) {
+  if (ImGui::Button("Load") && can_use_file()) {
     SiliconDisc image;
-    if (silicon_disc_load(image, sd_path_))
-      change_machine_alone(
-          [&image] { subcycle_bridge_silicon_disc_copy_in(image.data); });
+    if (!silicon_disc_load(image, sd_path_))
+      imgui_toast_error("Not a Silicon Disc image: " + std::string(sd_path_));
+    else if (change_machine_alone([&image] {
+               subcycle_bridge_silicon_disc_copy_in(image.data);
+             }))
+      imgui_toast_success("Loaded the Silicon Disc from " +
+                          std::string(sd_path_));
     silicon_disc_free(image);
     sd_usage_dirty_ = true;
   }
@@ -2570,7 +2609,9 @@ void DevToolsUI::render_asic() {
         ImGui::TableSetColumnIndex(3);
         ImGui::Text("%dx%d", asic.sprites_mag_x[i], asic.sprites_mag_y[i]);
         ImGui::TableSetColumnIndex(4);
-        bool const visible = (asic.sprites_x[i] != 0 || asic.sprites_y[i] != 0);
+        // The ASIC draws no sprite with a magnification of 0 either way.
+        bool const visible =
+            asic.sprites_mag_x[i] != 0 && asic.sprites_mag_y[i] != 0;
         ImGui::Text("%s", visible ? "Yes" : "No");
       }
       ImGui::EndTable();
@@ -2602,21 +2643,43 @@ void DevToolsUI::render_asic() {
   // Palette
   if (ImGui::CollapsingHeader("Palette")) {
     float const sz = 20.0f;
-    // loop index is used in the body; range-for would drop it (clang-tidy FP)
-    // NOLINTNEXTLINE(modernize-loop-convert)
-    for (int i = 0; i < 17; i++) {
-      int const hw_color = GateArray.ink_values[i];
-      float const r = static_cast<float>(colours_rgb[hw_color][0]);
-      float const g = static_cast<float>(colours_rgb[hw_color][1]);
-      float const b = static_cast<float>(colours_rgb[hw_color][2]);
-      ImVec4 const col(r, g, b, 1.0f);
+    // A Plus has colours of its own, for the pens, the border and the sprites.
+    bool const plus = gfx_is_plus();
+    int const entries = plus ? 32 : 17;
+    for (int i = 0; i < entries; i++) {
+      uint16_t rgb = 0;
+      ImVec4 col(0, 0, 0, 1.0f);
+      char value[24] = "not set";
+      if (gfx_plus_colour(i, rgb)) {
+        col = ImVec4(static_cast<float>((rgb >> 8) & 0x0F) / 15.0f,
+                     static_cast<float>((rgb >> 4) & 0x0F) / 15.0f,
+                     static_cast<float>(rgb & 0x0F) / 15.0f, 1.0f);
+        snprintf(value, sizeof(value), "RGB &%03X", rgb);
+      } else if (i < 17) {
+        int const hw_color = GateArray.ink_values[i];
+        col = ImVec4(static_cast<float>(colours_rgb[hw_color][0]),
+                     static_cast<float>(colours_rgb[hw_color][1]),
+                     static_cast<float>(colours_rgb[hw_color][2]), 1.0f);
+        snprintf(value, sizeof(value), "hardware colour %d", hw_color);
+      }
       ImGui::PushID(i);
       ImGui::ColorButton("##ink", col, ImGuiColorEditFlags_NoTooltip,
                          ImVec2(sz, sz));
+      if (ImGui::IsItemHovered()) {
+        if (i < 16)
+          ImGui::SetTooltip("Pen %d: %s", i, value);
+        else if (i == 16)
+          ImGui::SetTooltip("Border: %s", value);
+        else
+          ImGui::SetTooltip("Sprite colour %d: %s", i - 16, value);
+      }
       ImGui::PopID();
-      if (i < 16) ImGui::SameLine();
+      if (i != entries - 1 && (!plus || i != 15)) ImGui::SameLine();
     }
-    ImGui::Text("Ink 0-15 + Border");
+    if (plus)
+      ImGui::Text("Pens 0-15, then the border and sprite colours 1-15");
+    else
+      ImGui::Text("Ink 0-15 + Border");
   }
 
   // Interrupts & scroll
@@ -2641,6 +2704,45 @@ void DevToolsUI::render_asic() {
 // -----------------------------------------------
 // Debug Window 9: Disc Tools
 // -----------------------------------------------
+
+void DevToolsUI::render_disc_confirm(
+    const std::function<void(DiscConfirm)>& act) {
+  if (!ImGui::BeginPopupModal("Change the disc?", nullptr,
+                              ImGuiWindowFlags_AlwaysAutoResize))
+    return;
+  std::string const path = (dt_drive_ == 0) ? CPC.driveA.file : CPC.driveB.file;
+  std::string const name =
+      path.empty() ? "the disc"
+                   : std::filesystem::path(path).filename().string();
+  char const letter = (dt_drive_ == 0) ? 'A' : 'B';
+  bool const format = dt_confirm_ == DiscConfirm::Format;
+  if (format)
+    ImGui::Text("Format %s in drive %c? Everything on it will be lost.",
+                name.c_str(), letter);
+  else
+    ImGui::Text("Delete %s from %s in drive %c?", dt_confirm_display_.c_str(),
+                name.c_str(), letter);
+  ImGui::Spacing();
+  ImVec2 const size(ui_dpi_px(100), ui_dpi_px(0));
+  bool close = ImGui::Button("Cancel", size);
+  ImGui::SetItemDefaultFocus();
+  ImGui::SameLine();
+  if (ImGui::Button(format ? "Format it" : "Delete it", size)) {
+    DiscToolsMediaKey const now{
+        dt_drive_,
+        dsk_media_generation(static_cast<uint8_t>(dt_drive_ == 0 ? 0 : 1))};
+    if (disc_tools_listing_stale(dt_confirm_media_, now))
+      imgui_toast_error("Another disc is in the drive now: nothing was done");
+    else
+      act(dt_confirm_);
+    close = true;
+  }
+  if (close || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    dt_confirm_ = DiscConfirm::None;
+    ImGui::CloseCurrentPopup();
+  }
+  ImGui::EndPopup();
+}
 
 void DevToolsUI::render_disc_tools() {
   apply_default_window_layout(8, 520, 500);
@@ -2698,6 +2800,24 @@ void DevToolsUI::render_disc_tools() {
 
   ImGui::Separator();
 
+  auto const format_drive = [this] {
+    auto const formats = disk_format_names();
+    if (dt_format_ < 0 || dt_format_ >= static_cast<int>(formats.size()))
+      return;
+    char const letter = (dt_drive_ == 0) ? 'A' : 'B';
+    CpcPauseLease lease;
+    if (!imgui_lease_ready(lease)) return;
+    std::string const err = disk_format_drive(letter, formats[dt_format_]);
+    lease.restore_run_state();
+    dt_files_dirty_ = true;
+    if (err.empty())
+      imgui_toast_success(std::string("Formatted drive ") + letter + " as " +
+                          formats[dt_format_]);
+    else
+      imgui_toast_error("Format failed: " + err);
+  };
+  bool ask_confirm = false;
+
   // Format section
   if (ImGui::CollapsingHeader("Format Disc")) {
     // Cache format names and combo string (they don't change at runtime)
@@ -2716,15 +2836,12 @@ void DevToolsUI::render_disc_tools() {
       ImGui::Combo("Format##dt", &dt_format_, dt_format_combo_.c_str());
       ImGui::SameLine();
       if (ImGui::Button("Format")) {
-        auto formats = disk_format_names();
-        char const letter = (dt_drive_ == 0) ? 'A' : 'B';
-        if (dt_format_ >= 0 && dt_format_ < static_cast<int>(formats.size())) {
-          CpcPauseLease lease;
-          if (imgui_lease_ready(lease)) {
-            disk_format_drive(letter, formats[dt_format_]);
-            lease.restore_run_state();
-            dt_files_dirty_ = true;
-          }
+        if (drv->tracks > 0) {
+          dt_confirm_ = DiscConfirm::Format;
+          dt_confirm_media_ = {dt_drive_, dsk_media_generation(dt_unit)};
+          ask_confirm = true;
+        } else {
+          format_drive();
         }
       }
     }
@@ -2900,22 +3017,42 @@ void DevToolsUI::render_disc_tools() {
         ImGui::TableSetColumnIndex(4);
         ImGui::PushID(static_cast<int>(i));
         if (ImGui::SmallButton("X")) {
-          with_disk_mutation(
-              [&](t_drive* d) { disk_delete_file(d, fe.filename); });
-          dt_files_dirty_ = true;
+          dt_confirm_ = DiscConfirm::Delete;
+          dt_confirm_media_ = dt_listed_media_;
+          dt_confirm_file_ = fe.filename;
+          dt_confirm_display_ = fe.display_name;
+          ask_confirm = true;
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete this file");
         ImGui::PopID();
       }
       ImGui::EndTable();
     }
   }
 
+  if (ask_confirm) ImGui::OpenPopup("Change the disc?");
+  render_disc_confirm([&](DiscConfirm what) {
+    if (what == DiscConfirm::Format) {
+      format_drive();
+      return;
+    }
+    std::string err = "the machine is busy";
+    with_disk_mutation(
+        [&](t_drive* d) { err = disk_delete_file(d, dt_confirm_file_); });
+    dt_files_dirty_ = true;
+    if (err.empty())
+      imgui_toast_success("Deleted " + dt_confirm_display_);
+    else
+      imgui_toast_error("Delete failed: " + err);
+  });
+
   // Sector browser
   if (ImGui::CollapsingHeader("Sector Browser")) {
-    ImGui::SetNextItemWidth(ui_dpi_px(60));
+    // Wide enough for the number beside the two step buttons.
+    ImGui::SetNextItemWidth(ui_dpi_px(100));
     ImGui::InputInt("Track##sec", &dt_track_, 1, 1);
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(ui_dpi_px(40));
+    ImGui::SetNextItemWidth(ui_dpi_px(100));
     ImGui::InputInt("Side##sec", &dt_side_, 1, 1);
     dt_track_ = std::max(dt_track_, 0);
     dt_side_ = std::max(dt_side_, 0);
@@ -3099,6 +3236,8 @@ void DevToolsUI::render_data_areas() {
       da_start_[0] = '\0';
       da_end_[0] = '\0';
       da_label_[0] = '\0';
+    } else {
+      imgui_toast_error("Bad range: start and end are 0-FFFF, start first");
     }
   }
   ImGui::Separator();
@@ -3391,6 +3530,8 @@ void DevToolsUI::render_disasm_export() {
                           dt);
         dex_mark_start_[0] = '\0';
         dex_mark_end_[0] = '\0';
+      } else {
+        imgui_toast_error("Bad range: start and end are 0-FFFF, start first");
       }
     }
     ImGui::TreePop();
@@ -3603,10 +3744,10 @@ void DevToolsUI::render_gfx_finder() {
   ImGui::InputText("Addr##gfx", gfx_addr_, sizeof(gfx_addr_),
                    ImGuiInputTextFlags_CharsHexadecimal);
   ImGui::SameLine();
-  ImGui::SetNextItemWidth(ui_dpi_px(60));
+  ImGui::SetNextItemWidth(ui_dpi_px(100));
   ImGui::InputInt("W (bytes)##gfx", &gfx_width_);
   ImGui::SameLine();
-  ImGui::SetNextItemWidth(ui_dpi_px(60));
+  ImGui::SetNextItemWidth(ui_dpi_px(100));
   ImGui::InputInt("H##gfx", &gfx_height_);
 
   gfx_width_ = std::max(gfx_width_, 1);
@@ -3620,6 +3761,13 @@ void DevToolsUI::render_gfx_finder() {
   ImGui::SameLine();
   ImGui::SetNextItemWidth(ui_dpi_px(80));
   ImGui::SliderInt("Zoom##gfx", &gfx_zoom_, 1, 16);
+  ImGui::SameLine();
+  ImGui::Checkbox("CPU view##gfx", &gfx_cpu_view_);
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip(
+        "ON: what the Z80 would read right now, ROMs included.\n"
+        "OFF (default): the RAM, where the screen and sprites are and where\n"
+        "painting goes.");
 
   // Decode the graphics
   unsigned long base_addr = 0;
@@ -3629,7 +3777,8 @@ void DevToolsUI::render_gfx_finder() {
   size_t const mem_size = static_cast<size_t>(gfx_width_) * gfx_height_;
   std::vector<uint8_t> mem_buf(mem_size);
   for (size_t i = 0; i < mem_size; i++) {
-    mem_buf[i] = z80_read_mem(static_cast<word>((base_addr + i) & 0xFFFF));
+    mem_buf[i] = t_->read(gfx_cpu_view_ ? dbg::View::kCpu : dbg::View::kCpuRam,
+                          static_cast<word>((base_addr + i) & 0xFFFF));
   }
 
   // Use address=0 since mem_buf is already relative to base_addr
@@ -3697,12 +3846,15 @@ void DevToolsUI::render_gfx_finder() {
             (static_cast<size_t>(my) * gfx_width_) + byte_col;
         uint8_t const was =
             byte_offset < mem_buf.size() ? mem_buf[byte_offset] : 0;
+        word const at = static_cast<word>((base_addr + byte_offset) & 0xFFFF);
         // Only a byte that changed is written: the button held still paints
         // the same pixel every frame, and each write takes the machine.
-        if (gfx_paint(mem_buf.data(), mem_buf.size(), params, mx, my,
-                      static_cast<uint8_t>(gfx_paint_color_)) &&
-            mem_buf[byte_offset] != was) {
-          word const at = static_cast<word>((base_addr + byte_offset) & 0xFFFF);
+        if (gfx_cpu_view_ && t_->slot_in_rom(at >> 14)) {
+          ImGui::SetTooltip(
+              "This is ROM. Turn CPU view off to paint the RAM under it.");
+        } else if (gfx_paint(mem_buf.data(), mem_buf.size(), params, mx, my,
+                             static_cast<uint8_t>(gfx_paint_color_)) &&
+                   mem_buf[byte_offset] != was) {
           byte const painted = mem_buf[byte_offset];
           change_machine_alone([at, painted] { z80_write_mem(at, painted); });
         }
@@ -3741,8 +3893,13 @@ void DevToolsUI::render_gfx_finder() {
   if (ImGui::Button("Export BMP") && gfx_pixel_width_ > 0 &&
       !gfx_pixels_.empty()) {
     if (gfx_export_path_[0] != '\0') {
-      gfx_export_bmp(gfx_export_path_, gfx_pixels_.data(), gfx_pixel_width_,
-                     gfx_height_);
+      if (gfx_export_bmp(gfx_export_path_, gfx_pixels_.data(), gfx_pixel_width_,
+                         gfx_height_))
+        imgui_toast_success("Exported " + std::string(gfx_export_path_));
+      else
+        imgui_toast_error("Cannot write " + std::string(gfx_export_path_));
+    } else {
+      imgui_toast_error("Enter the export path first");
     }
   }
 

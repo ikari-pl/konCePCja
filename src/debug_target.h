@@ -216,8 +216,10 @@ class IDebugTarget {
   virtual EditTicket add_symbol(word addr, const std::string& name) = 0;
   virtual void del_symbol(const std::string& name) = 0;
   // Adds the symbols of a .sym file (a remote core reads the file: a path
-  // on this machine, which is the core's, loopback only).
-  virtual void load_symbols(const std::string& path) = 0;
+  // on this machine, which is the core's, loopback only). `result` is what to
+  // tell the user, empty when the target reports it itself (remote: a note
+  // once the core answered). False when nothing was loaded, or sent.
+  virtual bool load_symbols(const std::string& path, std::string& result) = 0;
   // Writes the table to a .sym file on this machine: false when it could
   // not be written.
   virtual bool save_symbols(const std::string& path) = 0;

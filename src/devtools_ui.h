@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -286,6 +287,7 @@ class DevToolsUI {
   int gfx_mode_ = 1;     // CPC mode 0/1/2
   int gfx_zoom_ = 8;
   int gfx_paint_color_ = 1;
+  bool gfx_cpu_view_ = false;  // as memhex_cpu_view_
   std::vector<uint32_t> gfx_pixels_;
   int gfx_pixel_width_ = 0;
   char gfx_export_path_[256] = "";
@@ -298,6 +300,15 @@ class DevToolsUI {
   // Disc Tools state
   int dt_drive_ = 0;  // 0=A, 1=B
   int dt_format_ = 0;
+  // What the "Disc Tools" confirmation is about, taken when it was asked for:
+  // the disc may be swapped before the answer.
+  enum class DiscConfirm : std::uint8_t { None, Format, Delete };
+  DiscConfirm dt_confirm_ = DiscConfirm::None;
+  DiscToolsMediaKey dt_confirm_media_{};
+  std::string dt_confirm_file_;     // Delete: the entry's name on the disc
+  std::string dt_confirm_display_;  // and as listed
+  // Asks before the disc in the drive shown loses something; `act` does it.
+  void render_disc_confirm(const std::function<void(DiscConfirm)>& act);
   int dt_track_ = 0;
   int dt_side_ = 0;
   char dt_sector_id_[4] = "C1";

@@ -36,7 +36,9 @@
 #include "devtools_ui.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
+#include "gfx_finder.h"
 #include "headless_imgui.h"
+#include "hw/asic.h"
 #include "hw/probe.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -920,12 +922,12 @@ class OtherHolder {
 
 // Sweeps the mouse over `win`, one frame per position, until the item `id`
 // is hovered. Leaves the mouse there; false when it never was.
-bool hover_item(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
-                const char* label) {
+bool hover_id(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
+              const std::function<ImGuiID(ImGuiWindow*)>& id_in) {
   gui.settled_frames([&dt] { dt.render(); });
   ImGuiWindow* win = ImGui::FindWindowByName(window);
   if (win == nullptr) return false;
-  ImGuiID const target = ImHashStr(label, 0, win->ID);
+  ImGuiID const target = id_in(win);
   for (float y = win->Pos.y + 2.0f; y < win->Pos.y + win->Size.y; y += 6.0f) {
     for (float x = win->Pos.x + 2.0f; x < win->Pos.x + win->Size.x; x += 6.0f) {
       ImGui::GetIO().AddMousePosEvent(x, y);
@@ -934,6 +936,13 @@ bool hover_item(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
     }
   }
   return false;
+}
+
+bool hover_item(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
+                const char* label) {
+  return hover_id(gui, dt, window, [label](ImGuiWindow const* win) {
+    return ImHashStr(label, 0, win->ID);
+  });
 }
 
 // Clicks where the mouse is.
@@ -1415,7 +1424,7 @@ class RecordingTarget final : public dbg::IDebugTarget {
   }
   dbg::EditTicket add_symbol(word, const std::string&) override { return 0; }
   void del_symbol(const std::string&) override {}
-  void load_symbols(const std::string&) override {}
+  bool load_symbols(const std::string&, std::string&) override { return true; }
   bool save_symbols(const std::string&) override { return false; }
   void poll_step_outcome() override {}
 
@@ -1485,6 +1494,119 @@ TEST_F(DevToolsRenderTest, GraphicsFinderPaintWaitsForAnotherHolder) {
   EXPECT_TRUE(before == other.seen())
       << "the paint was written while another holder had the machine alone";
   EXPECT_FALSE(before == memory_image()) << "the paint was never written";
+}
+
+// With a ROM paged in over the address the finder showed the ROM and painted
+// the RAM under it.
+TEST_F(DevToolsRenderTest, GraphicsFinderShowsAndPaintsTheRam) {
+  dt_.toggle_window("gfx_finder");
+  dt_.navigate_to(TestRam::kRomShadowAddr, NavTarget::GFX);
+  ASSERT_TRUE(hover_item(gui_, dt_, "Graphics Finder", "##gfxcanvas"));
+  click(gui_, dt_);
+  // Mode 1, pen 1 on one of the byte's four pixels, the RAM's others kept.
+  byte const painted = membank_write[0][TestRam::kRomShadowAddr];
+  EXPECT_NE(TestRam::kRamByte, painted);
+  bool from_ram = false;
+  for (int px = 0; px < 4; px++) {
+    byte const mask = static_cast<byte>(0x88 >> px);
+    byte const pen1 = static_cast<byte>(0x80 >> px);
+    from_ram |= painted == ((TestRam::kRamByte & ~mask) | pen1);
+  }
+  EXPECT_TRUE(from_ram) << static_cast<int>(painted);
+}
+
+// Format and the listing's X did it at once: a click beside Save and the file
+// was gone.
+TEST_F(DevToolsRenderTest, DiscToolsAsksBeforeADiscLosesAnything) {
+  SwapDiscs const discs;
+  ASSERT_EQ(0, dsk_load(discs.two(), &driveA));
+  dt_.toggle_window("disc_tools");
+  auto const files = [this] {
+    gui_.settled_frames([this] { dt_.render(); });
+    std::string err;
+    return disk_list_files(&driveA, err).size();
+  };
+  ASSERT_EQ(2u, files());
+  auto const answer = [this](const char* button) {
+    return hover_item(gui_, dt_, "Change the disc?", button);
+  };
+  auto const press_delete = [this] {
+    return hover_id(gui_, dt_, "Disc Tools", [](ImGuiWindow* win) {
+      int const row = 0;
+      return ImHashStr(
+          "X", 0, ImHashData(&row, sizeof(row), [win] {
+            for (int n = 0; n < ImGui::GetCurrentContext()->Tables.GetMapSize();
+                 n++) {
+              ImGuiTable const* const t =
+                  ImGui::GetCurrentContext()->Tables.TryGetMapData(n);
+              if (t != nullptr && t->OuterWindow == win) return t->ID;
+            }
+            return ImGuiID{0};
+          }()));
+    });
+  };
+  ASSERT_TRUE(press_delete());
+  click(gui_, dt_);
+  EXPECT_EQ(2u, files());
+  ASSERT_TRUE(answer("Cancel"));
+  click(gui_, dt_);
+  EXPECT_EQ(2u, files());
+  ASSERT_TRUE(press_delete());
+  click(gui_, dt_);
+  ASSERT_TRUE(answer("Delete it"));
+  click(gui_, dt_);
+  EXPECT_EQ(1u, files());
+
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format Disc"));
+  click(gui_, dt_);
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format"));
+  click(gui_, dt_);
+  EXPECT_EQ(1u, files());
+  ASSERT_TRUE(answer("Format it"));
+  click(gui_, dt_);
+  EXPECT_EQ(0u, files());
+}
+
+TEST_F(DevToolsRenderTest, LoadingSymbolsSaysWhatItDid) {
+  dbg::IDebugTarget& target = dbg::local_debug_target();
+  std::filesystem::path const file =
+      std::filesystem::temp_directory_path() /
+      ("koncepcja-sym-" + std::to_string(startup_manifest_self_pid()) + ".sym");
+  std::string told;
+  EXPECT_FALSE(target.load_symbols(file.string(), told));
+  EXPECT_EQ("Cannot read " + file.string(), told);
+  ASSERT_TRUE(target.save_symbols(file.string()));
+  EXPECT_FALSE(target.load_symbols(file.string(), told));
+  EXPECT_EQ("No symbols in " + file.string(), told);
+  target.add_symbol(0x8000, "start");
+  ASSERT_TRUE(target.save_symbols(file.string()));
+  EXPECT_TRUE(target.load_symbols(file.string(), told));
+  EXPECT_EQ("Loaded 1 symbol from " + file.string(), told);
+  std::filesystem::remove(file);
+  g_symfile.clear();
+}
+
+// On a Plus the pens' colours are the ASIC's, whichever port set them.
+TEST(GfxPalette, IsTheAsicsOnAPlus) {
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  uint16_t rgb = 0;
+  EXPECT_FALSE(gfx_is_plus());
+  EXPECT_FALSE(gfx_plus_colour(3, rgb));
+  subcycle::Machine* const m = subcycle_bridge_machine();
+  m->set_asic(true);
+  ASSERT_TRUE(gfx_is_plus());
+  asic_fast_io_write(m->asic(), 0x7FFF, 0x03, 0);         // pen 3
+  asic_fast_io_write(m->asic(), 0x7FFF, 0x40 | 0x0C, 0);  // bright red
+  ASSERT_TRUE(gfx_plus_colour(3, rgb));
+  EXPECT_EQ(0xF00, rgb);
+  unsigned int const saved_intensity = CPC.scr_intensity;
+  CPC.scr_intensity = 10;
+  uint32_t palette[16];
+  gfx_get_palette_rgba(palette, 16);
+  CPC.scr_intensity = saved_intensity;
+  EXPECT_EQ(0u, (palette[3] >> 8) & 0xFFFF);
+  EXPECT_EQ(255u, palette[3] & 0xFF);
 }
 
 TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {

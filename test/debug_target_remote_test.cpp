@@ -1645,7 +1645,8 @@ TEST_F(DebugTargetRemoteTest, SymbolEditsAndLoadsGoToTheCore) {
     return target_->symbol_at(0x8000) == "entry";
   }));
   // Load: the core reads the file, by a path made absolute here.
-  target_->load_symbols("game.sym");
+  std::string told;
+  target_->load_symbols("game.sym", told);
   ASSERT_TRUE(soon([&] {
     list_frame(*target_, false, true);
     return target_->symbol_at(0xC000) == "rom_entry";
@@ -2148,7 +2149,8 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcSpeaksTheCoresGrammar) {
             "ERR 403 path-traversal-blocked\n");
   EXPECT_EQ(ipc({"sym", "save", "dir/../x.sym"}),
             "ERR 403 path-traversal-blocked\n");
-  target_->load_symbols("../game.sym");  // the window's call
+  std::string told;
+  target_->load_symbols("../game.sym", told);  // the window's call
   ASSERT_TRUE(settle());
   {
     std::scoped_lock const lock(devtools_.mutex);
