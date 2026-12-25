@@ -15,6 +15,7 @@
 #include "hw/fdc.h"
 #include "hw/flux.h"
 #include "hw_views.h"
+#include "scp_write.h"         // scp_track_has_flux
 #include "startup_manifest.h"  // startup_manifest_self_pid: the temp name
 
 namespace fs = std::filesystem;
@@ -221,31 +222,6 @@ bool flux_file_can_be_rewritten(const std::vector<uint8_t>& file,
   return true;
 }
 
-uint32_t rd32le(const uint8_t* p) {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
-}
-
-// Whether the SCP dump has any flux on side 0 of `cyl`.
-bool scp_track_has_flux(const uint8_t* scp, size_t len, size_t cyl) {
-  if (len < kScpTable + (4 * kScpSlots)) return false;
-  // An older single-sided layout numbers the slots by cylinder.
-  bool by_cylinder = false;
-  for (size_t slot = 1; scp[0x0A] != 0 && slot < kScpSlots; slot += 2)
-    by_cylinder |= rd32le(scp + kScpTable + (4 * slot)) != 0;
-  const size_t slot = by_cylinder ? cyl : cyl * 2;
-  if (slot >= kScpSlots) return false;
-  const size_t track = rd32le(scp + kScpTable + (4 * slot));
-  if (track == 0) return false;
-  for (size_t rev = 0; rev < scp[0x05]; ++rev) {
-    const size_t entry = track + 4 + (12 * rev);  // duration, words, offset
-    if (entry + 12 > len) return false;
-    if (rd32le(scp + entry + 4) != 0) return true;
-  }
-  return false;
-}
-
 // Whether a track that counts as written held flux in the dump but has no
 // sectors: it is encoded from its sectors, so it would come out empty.
 bool loses_a_track(const Device* fdc, const uint8_t* dsk, size_t dsk_len) {
@@ -258,8 +234,7 @@ bool loses_a_track(const Device* fdc, const uint8_t* dsk, size_t dsk_len) {
   for (int t = 0; t < tracks; ++t) {
     const auto cyl = static_cast<size_t>(t);
     const bool empty = cyl >= image.size() || image[cyl].sectors.empty();
-    if (written[t] && empty && scp_track_has_flux(scp, scp_len, cyl))
-      return true;
+    if (written[t] && empty && scp_track_has_flux(scp, scp_len, t)) return true;
   }
   return false;
 }

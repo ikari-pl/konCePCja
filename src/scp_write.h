@@ -37,4 +37,8 @@ std::vector<uint8_t> scp_from_disk(const uint8_t* orig_scp,
                                    std::size_t dsk_len, const bool* track_dirty,
                                    int ntracks);
 
+// Whether the SCP dump has any flux on side 0 of cylinder `cyl`, found the way
+// scp_from_disk() finds the tracks it copies.
+bool scp_track_has_flux(const uint8_t* scp, std::size_t len, int cyl);
+
 #endif  // KONCPC_SCP_WRITE_H

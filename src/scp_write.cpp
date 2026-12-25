@@ -275,3 +275,16 @@ std::vector<uint8_t> scp_from_disk(const uint8_t* orig_scp,
 
   return assemble(cyl_revs, present, revs);
 }
+
+bool scp_track_has_flux(const uint8_t* scp, std::size_t len, int cyl) {
+  ScpReader reader;
+  if (cyl < 0 || !read_scp(scp, len, reader)) return false;
+  const uint64_t toff = reader.track_offset(cyl);
+  if (toff == 0) return false;
+  for (uint64_t rev = 0; rev < reader.revs; ++rev) {
+    const uint64_t entry = toff + 4 + (12 * rev);  // duration, words, offset
+    if (entry + 12 > len) return false;
+    if (rd32le(scp + entry + 4) != 0) return true;
+  }
+  return false;
+}
