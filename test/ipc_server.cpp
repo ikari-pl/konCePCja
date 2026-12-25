@@ -742,12 +742,16 @@ TEST_F(IpcServerTest, ALongQueueHoldsAnotherClientUpByOneLineOnly) {
   IpcTestClient busy(server.port());
   ASSERT_TRUE(busy.connected());
   std::string many;
-  for (int i = 0; i < 200; i++) many += "wait vbl 1 20\n";
+  for (int i = 0; i < 100; i++) many += "wait vbl 1 20\n";
   ASSERT_TRUE(busy.send(many));
   IpcTestClient second(server.port());
   ASSERT_TRUE(second.connected());
   ASSERT_TRUE(second.send("ping\n"));
-  EXPECT_EQ("OK pong\n", second.read_lines(1, 2000));
+  EXPECT_EQ("OK pong\n", second.read_lines(1, 1500));
+  // The server runs what a client sent even when it has gone: let it finish,
+  // or the waits run into the tests that follow.
+  std::string const rest = busy.read_lines(100, 60000);
+  EXPECT_EQ(100, std::count(rest.begin(), rest.end(), '\n'));
 }
 
 TEST_F(IpcServerTest, AReplyLargerThanTheSocketBuffersArrivesWhole) {
@@ -847,14 +851,17 @@ TEST_F(IpcServerTest, StoppingTheServerEndsTheWaitForTheStart) {
     ~Release() { ipc_release_commands(); }
   } const release;
   ipc_hold_commands(std::chrono::seconds(30));
-  std::string reply;
-  std::thread client([&] { reply = send_command("regs"); });
+  IpcTestClient client(server.port());
+  ASSERT_TRUE(client.connected());
+  // `ping` is not held: once it is answered, the server has read `regs` too
+  // and takes it next, however late its thread runs.
+  ASSERT_TRUE(client.send("ping\nregs\n"));
+  ASSERT_EQ("OK pong\n", client.read_lines(1, 5000));
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   auto const asked = std::chrono::steady_clock::now();
   server.stop();
   EXPECT_LT(std::chrono::steady_clock::now() - asked, std::chrono::seconds(5));
-  client.join();
-  EXPECT_EQ("ERR 503 shutting-down\n", reply);
+  EXPECT_EQ("ERR 503 shutting-down\n", client.read_lines(1, 5000));
   EXPECT_EQ(0, server.port()) << "a stopped server has no port";
   server.start();
   for (int i = 0; i < 200 && server.port() <= 0; ++i) {
