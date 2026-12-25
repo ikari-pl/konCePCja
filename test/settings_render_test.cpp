@@ -227,10 +227,10 @@ TEST_F(SettingsRenderTest, TheM4FolderAndSlotWaitForApply) {
   imgui_state.options_m4_sd_path = "new";
   imgui_state.options_m4_rom_slot = 7;
   draw();
-  EXPECT_EQ("old", g_m4board.sd_root_path);
+  EXPECT_EQ("old", g_m4board.sd_root_path.get());
   EXPECT_EQ(6, g_m4board.rom_slot);
   press("Cancel");
-  EXPECT_EQ("old", g_m4board.sd_root_path);
+  EXPECT_EQ("old", g_m4board.sd_root_path.get());
   EXPECT_EQ(6, g_m4board.rom_slot);
 
   // With the board off there is nothing to restart.
@@ -240,7 +240,7 @@ TEST_F(SettingsRenderTest, TheM4FolderAndSlotWaitForApply) {
   imgui_state.options_m4_sd_path = "new";
   imgui_state.options_m4_rom_slot = 7;
   press("Apply");
-  EXPECT_EQ("new", g_m4board.sd_root_path);
+  EXPECT_EQ("new", g_m4board.sd_root_path.get());
   EXPECT_EQ(7, g_m4board.rom_slot);
 }
 
