@@ -6782,12 +6782,13 @@ std::string handle_command(const std::string& line) {
         // Compute CRC32 of ROM data
         uLong crc = crc32(0L, nullptr, 0);
         crc = crc32(crc, img, 16384);
-        char buf[256];
-        snprintf(buf, sizeof(buf),
-                 "OK slot=%d loaded=true size=16384 crc=%08lX path=%s\n", slot,
-                 static_cast<unsigned long>(crc), CPC.rom_file[slot].c_str());
+        std::string const path = CPC.rom_file[slot];
         lease.restore_run_state();
-        return {buf};
+        char buf[64];
+        snprintf(buf, sizeof(buf),
+                 "OK slot=%d loaded=true size=16384 crc=%08lX", slot,
+                 static_cast<unsigned long>(crc));
+        return std::string(buf) + " path=" + path + "\n";
       }
       return "ERR 400 bad-rom-cmd (list|load|unload|info)\n";
     }
@@ -7056,17 +7057,26 @@ std::string handle_command(const std::string& line) {
         return "OK stopped playback\n";
       }
       if (parts[1] == "status") {
+        // The frame runner counts frames and events as it runs them, and a
+        // stop closes the file: copied while the machine is held.
+        CpcPauseLease lease;
+        if (!lease.idle()) return z80_not_idle(lease);
+        SessionState const state = g_session.state();
+        auto const frames = g_session.frame_count();
+        auto const events = g_session.event_count();
+        // A copy: a stop would change it as soon as the machine is let go.
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+        std::string const path = g_session.path();
+        lease.restore_run_state();
         const char* state_str = "idle";
-        if (g_session.state() == SessionState::RECORDING)
+        if (state == SessionState::RECORDING)
           state_str = "recording";
-        else if (g_session.state() == SessionState::PLAYING)
+        else if (state == SessionState::PLAYING)
           state_str = "playing";
-        char buf[256];
-        snprintf(
-            buf, sizeof(buf), "OK state=%s frames=%u events=%u path=%s",
-            state_str, g_session.frame_count(), g_session.event_count(),
-            g_session.path().empty() ? "(none)" : g_session.path().c_str());
-        return std::string(buf) + "\n";
+        return std::string("OK state=") + state_str +
+               " frames=" + std::to_string(frames) +
+               " events=" + std::to_string(events) +
+               " path=" + (path.empty() ? "(none)" : path) + "\n";
       }
       return "ERR 400 usage: session (record|play|stop|status) [path]\n";
     }
@@ -7129,9 +7139,9 @@ std::string handle_command(const std::string& line) {
         AsmResult r = g_assembler.check(g_asm_source.text());
         std::string resp = "OK";
         for (auto& [name, addr] : r.symbols) {
-          char buf[64];
-          snprintf(buf, sizeof(buf), " %s=%04X", name.c_str(), addr);
-          resp += buf;
+          char buf[8];
+          snprintf(buf, sizeof(buf), "=%04X", static_cast<unsigned>(addr));
+          resp += " " + name + buf;
         }
         return resp + "\n";
       }
