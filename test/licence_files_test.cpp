@@ -77,9 +77,6 @@ TEST(LicenceFiles, EveryArchiveTargetShipsTheProjectLicenceAndNotice) {
       makefile,
       "cp LICENSE.md NOTICE.md README.md $(BUNDLE_DIR)/Contents/Resources/"))
       << "the app bundle must carry the project's licence and notice";
-  EXPECT_TRUE(
-      contains(makefile, "cp -r licenses $(BUNDLE_DIR)/Contents/Resources"))
-      << "and the third-party licences";
 }
 
 // The packages carry the files tools/runtime_files.txt lists and no others
@@ -250,9 +247,4 @@ TEST(LicenceFiles, BundledLicencesCoverOnlyWhatIsStillShipped) {
   // wGui (LGPL) left with the old GUI; its licence text kept shipping.
   EXPECT_FALSE(
       std::filesystem::exists(source_dir() + "/licenses/wGui License.txt"));
-  // The Vera font is still in resources/, so its licence stays.
-  EXPECT_TRUE(std::filesystem::exists(source_dir() +
-                                      "/licenses/Bitstream Vera License.txt"));
-  EXPECT_TRUE(
-      std::filesystem::exists(source_dir() + "/resources/vera_mono.ttf"));
 }

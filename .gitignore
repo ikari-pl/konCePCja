@@ -8,6 +8,7 @@
 /test_runner
 /fb_dump
 /fb_dump.exe
+/compile_commands.json
 /disk
 /screenshots
 /release

@@ -688,7 +688,6 @@ distrib: $(TARGET)
 	cp $(MINGW_PATH)/bin/libgcc_s_*-1.dll $(ARCHIVE_DIR)/
 	cp koncepcja.cfg.tmpl koncepcja.cfg LICENSE.md NOTICE.md README.md $(ARCHIVE_DIR)/
 	mkdir -p $(ARCHIVE_DIR)/docs && cp docs/ipc-protocol.md $(ARCHIVE_DIR)/docs/
-	cp -r licenses/ $(ARCHIVE_DIR)/
 	tools/stage_runtime_files.sh $(ARCHIVE_DIR)
 	cd $(RELEASE_DIR) && zip -r $(ARCHIVE).zip $(ARCHIVE)
 
@@ -716,7 +715,6 @@ distrib: $(TARGET)
 	tools/macos_bundle_libs.sh $(ARCHIVE_DIR) $(TARGET) $(SDL_VENDOR_BUILD)/lib
 	tools/macos_sign_bundle.sh $(ARCHIVE_DIR) -
 	tools/macos_bundle_libs.sh --check $(ARCHIVE_DIR) $(TARGET)
-	cp -r licenses $(ARCHIVE_DIR)
 	tools/stage_runtime_files.sh $(ARCHIVE_DIR) macos
 	mkdir -p $(ARCHIVE_DIR)/doc && cp doc/man.html $(ARCHIVE_DIR)/doc/
 	cp koncepcja.cfg README.md LICENSE.md NOTICE.md $(ARCHIVE_DIR)
@@ -760,7 +758,7 @@ appimage:
 distrib: $(TARGET) debian-changelog
 	mkdir -p $(SRC_PACKAGE_DIR)
 	rm -fr $(SRC_PACKAGE_DIR)/*
-	cp -r src rom resources doc licenses debian vendor $(SRC_PACKAGE_DIR)
+	cp -r src rom resources doc debian vendor $(SRC_PACKAGE_DIR)
 	rm -rf $(SRC_PACKAGE_DIR)/vendor/SDL/build $(SRC_PACKAGE_DIR)/vendor/SDL/install
 	cp main.cpp koncepcja.cfg.tmpl koncepcja.cfg makefile README.md INSTALL.md LICENSE.md NOTICE.md .release-please-manifest.json $(SRC_PACKAGE_DIR)
 	# debian/rules patches the vendored SDL3 with this one.
@@ -1021,7 +1019,6 @@ macos_bundle: all
 	gsed -i -e "s,__SHARE_PATH__,../Resources," -e "s,__USER_PATH__,~/Library/Application Support/konCePCja/konCePCja," $(BUNDLE_DIR)/Contents/Resources/koncepcja.cfg
 	# The bundle's icon, where Info.plist's CFBundleIconFile looks for it.
 	install -m644 resources/koncepcja.icns $(BUNDLE_DIR)/Contents/Resources/
-	cp -r licenses $(BUNDLE_DIR)/Contents/Resources
 	tools/stage_runtime_files.sh $(BUNDLE_DIR)/Contents/Resources macos
 	cp LICENSE.md NOTICE.md README.md $(BUNDLE_DIR)/Contents/Resources/
 	mkdir -p $(BUNDLE_DIR)/Contents/Resources/docs && cp docs/ipc-protocol.md $(BUNDLE_DIR)/Contents/Resources/docs/

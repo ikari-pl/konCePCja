@@ -18,8 +18,7 @@ the emulator.
 | `test_update_ipc.py` | The `update` IPC command with the updater off (every e2e launch sets `KONCPC_NO_DIALOGS=1`): `update status` shape and `enabled=0` with this build's version, `update check` refused with `ERR 409 updates-off`. Run by `update_ipc/test.sh`. |
 | `headless_smoke.py` | Boots `-H`, reads the ports from the startup manifest on stdout, drives ping/regs/pause/run and quits. `--ui-free` checks a `KONCPC_MODERN_UI=0` build (no ImGui and no SDL linked, SIGTERM ends with 143). |
 | `package_smoke.py`, `macos_package_smoke.sh`, `linux_package_smoke.sh` | Release package checks: `--version`, then boot and run BASIC, from an empty directory and an empty home per run, both with non-ASCII names in `package_smoke.py` (macOS and Windows; `.dmg` or `koncepcja-macos.zip`; `.deb` or AppImage). The macOS one also checks Info.plist (a numeric `CFBundleVersion`, `LSMinimumSystemVersion`, and that no Mach-O in the bundle has a minos above it; for the zip, above the executable's) and, when the bundle holds `Sparkle.framework`, its strict signature and the `SUFeedURL` / `SUPublicEDKey` keys. Run by the packaging workflows, not by `run_tests.sh`. |
-| `test_make_install.sh`, `test_win_deps.sh`, `test_win_package.sh` | Install and Windows package checks, used by CI with a destination or architecture argument. |
-| `cross_engine_harness.py` | Compares register and memory fingerprints of two emulator runs at frames 30, 60 and 120 after a cold boot. Nothing in the Makefile, scripts or workflows runs it. |
+| `test_make_install.sh` | Starts what `make install` staged; CI passes the destination. (The Windows zip is checked in `msvc.yml`: no DLLs, then `package_contents.py` and `package_smoke.py`.) |
 | `README.md` | Early planning notes on test ROMs and coverage goals. It is not a description of what runs. |
 
 ## Subdirectories
@@ -34,8 +33,6 @@ the emulator.
 | `recording/` | `test_recording.py` (WAV, AVI, YM recording over IPC) and `test.sh`, which runs it twice: `-H` and `--gui`. |
 | `dsk/` | Loads `hello.zip`, runs `hello`, and diffs `output/printer.dat` with `expected.dat`. |
 | `scr_style/` | Runs once per video plugin (`scr_style=0..N-1`) and diffs the printed `style=N` line with `model/printer.dat.N`. It checks that no plugin crashes, not what it draws. It compares the name in the emulator's "Video style in use" log line with `--list-plugins`: a plugin that was replaced by another one (no GPU) is reported as SKIPPED; with `KONCPC_REQUIRE_GPU=1`, which the Linux CI job sets, that is a failure, and a log without the line always is. |
-| `scripted_operations_timing/` | Screenshot diff against `model/screenshot.png`. Skipped under the dummy video driver and on macOS and Windows (the reference is Linux-specific). |
-| `perf_benchmark/` | `benchmark.py`: compares plugin frame timing through IPC metrics. Manual tool. |
 | `zexall/` | `zexall.com`, the Z80 instruction exerciser, with its README. Not wired into `run_tests.sh`. |
 
 ## For AI Agents
