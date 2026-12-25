@@ -547,9 +547,9 @@ PlotDash PlotDasher::next(const PlotSegment& seg) {
     // Dots where the pen was sent: both ends of a line, and every 5 degrees
     // of a circle, which the plotter draws as chords. The last dot must not
     // fall behind the end.
-    float const turn = seg.type == PlotPrimitive::Line     ? 0.0f
-                       : seg.type == PlotPrimitive::Circle ? 360.0f
-                                                           : seg.sweep_angle;
+    float turn = 0;
+    if (seg.type == PlotPrimitive::Circle) turn = 360;
+    if (seg.type == PlotPrimitive::Arc) turn = seg.sweep_angle;
     float const steps = std::max(1.0f, std::ceil(std::abs(turn) / 5.0f));
     if (length <= 0) return dash;
     dash.count = 2;
@@ -654,7 +654,7 @@ bool plotter_export_svg_segments(const std::vector<PlotSegment>& segments,
           snprintf(num, sizeof(num), i == 0 ? "%.2f" : " %.2f", dash.len[i]);
           dashes += num;
         }
-        snprintf(num, sizeof(num), "\" stroke-dashoffset=\"%.2f\"",
+        snprintf(num, sizeof(num), R"(" stroke-dashoffset="%.2f")",
                  dash.offset);
         dashes += num;
       }

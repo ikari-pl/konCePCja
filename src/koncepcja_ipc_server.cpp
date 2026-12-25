@@ -2092,8 +2092,8 @@ void init_command_registry() {
       "Query and control the HP 7470A plotter emulation.\n"
       "  status: Show pen position, pen up/down, selected pen, segment count.\n"
       "  export: Export current drawing to SVG (default: plotter_output.svg).\n"
-      "          On failure: ERR 500 export-failed <cannot-open|write-error> "
-      "<OS reason>.\n"
+      "          On failure: ERR 500 export-failed "
+      "<cannot-open|write-error|machine-busy> <reason>.\n"
       "  clear:  Clear all drawn segments.");
 
   register_command(
@@ -6277,10 +6277,12 @@ std::string handle_command(const std::string& line) {
         // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
         // mutated (out-param/compound-assign/loop/reference)
         std::stringstream ss;
-        const PlotterViewStatus pv = plotter_view_status();
+        PlotterViewStatus pv;
+        if (!plotter_view_status(pv))
+          return err_with_context(409, "z80-not-idle");
         ss << "OK pen=" << pv.pen << " pen_down=" << (pv.pen_down ? 1 : 0)
-           << " x=" << pv.x << " y=" << pv.y
-           << " segments=" << plotter_view_segments().size() << "\n";
+           << " x=" << pv.x << " y=" << pv.y << " segments=" << pv.segments
+           << "\n";
         return ss.str();
       }
       if (parts[1] == "export") {
@@ -6299,7 +6301,7 @@ std::string handle_command(const std::string& line) {
                err.reason + "\n";
       }
       if (parts[1] == "clear") {
-        plotter_view_clear();
+        if (!plotter_view_clear()) return err_with_context(409, "z80-not-idle");
         return "OK\n";
       }
       return "ERR 400 usage: plotter (status|export [path]|clear)\n";

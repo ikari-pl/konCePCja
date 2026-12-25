@@ -76,6 +76,12 @@ void kcpc_host_writes(std::vector<kcpc::WriteOp>& ops);
 // machine could not be had; `change` did not run then (beads-nlho).
 bool kcpc_host_write_machine(std::size_t cost,
                              const std::function<void()>& change);
+// A read of the machine from outside this port, through the gate as this
+// port's are: never beside a running frame. `cost` is the bytes it copies.
+// `read` must only copy: it may run on the frame runner. False when the
+// machine could not be had; `read` did not run then.
+bool kcpc_host_read_machine(std::size_t cost,
+                            const std::function<void()>& read);
 
 // Run control (section 12): RUN_STATE, PAUSE, RUN, RESET, STEP. None waits
 // for emulated time. `client` and `request` name the request in the events

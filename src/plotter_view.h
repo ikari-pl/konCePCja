@@ -1,35 +1,47 @@
-/* plotter_view.h — one page accessor for the UI/IPC/SVG surfaces, whichever
- * plotter is live (beads-5q4v milestone C).
+/* plotter_view.h — the plotter's page for the UI, IPC and SVG surfaces.
  *
- * Under the sub-cycle engine with the serial pair plugged, the page lives in
- * the plotter Device (plotter_hp7470a_segments — hw truth); under engine=0
- * the legacy backend feeds g_plotter directly. Callers read the page through
- * these functions and never pick a source themselves. Device segments are
- * converted into the legacy PlotSegment shape once per page revision (a
- * render-loop cache, per the review themes). */
+ * The page lives in the plotter Device (plotter_hp7470a_segments), which
+ * draws on it while a frame runs, so nobody here reads it beside a running
+ * frame: the preview shows a copy the frame runner makes between two frames,
+ * and the commands take the machine for a moment. With no plotter plugged in
+ * the page is empty. */
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
 #include "plotter.h"
 
-// The live page: the Device's (converted, cached by page_rev) when the
-// bridge machine runs with the plotter plugged, else g_plotter's.
-const std::vector<PlotSegment>& plotter_view_segments();
-
-// Carriage/pen status from the same source.
+// Carriage/pen status, and how many segments the page holds.
 struct PlotterViewStatus {
   int pen = 0;
   bool pen_down = false;
   float x = 0, y = 0;
+  size_t segments = 0;
 };
-PlotterViewStatus plotter_view_status();
 
-// Tear the sheet off (clears whichever store is live).
-void plotter_view_clear();
+struct PlotterPage {
+  std::vector<PlotSegment> segments;
+  PlotterViewStatus status;
+};
 
-// Export the live page as SVG. Clears `err`; on failure it carries the
-// failure kind and the OS-level reason.
+// The page for a window that draws it every frame, at most a frame old. UI
+// thread only: the reference is good until the next call. Waits for no frame.
+const PlotterPage& plotter_view_page();
+
+// Copies the page for plotter_view_page() when it asked for one and something
+// changed. The frame runner calls it between two frames.
+void plotter_view_service_frame();
+
+// The rest may be called from any thread, and waits for the frame in progress.
+// False when the machine could not be had.
+bool plotter_view_status(PlotterViewStatus& status);
+
+// Tear the sheet off.
+bool plotter_view_clear();
+
+// Export the page as SVG. Clears `err`; on failure it carries the failure
+// kind and the OS-level reason.
 bool plotter_view_export_svg(const std::string& path, PlotExportError& err);

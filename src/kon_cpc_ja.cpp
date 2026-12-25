@@ -73,6 +73,7 @@
 #include "m4board_http.h"
 #include "memory_bus.h"
 #include "memutils.h"
+#include "plotter_view.h"
 #include "quit_policy.h"
 #include "serial_interface.h"
 #include "smartwatch.h"
@@ -5464,6 +5465,9 @@ void frame_epilogue() {
 
   // M4 Board activity LED countdown (1 per frame at 50fps)
   if (g_m4board.activity_frames > 0) g_m4board.activity_frames--;
+
+  // The page for the plotter preview, when it is open.
+  plotter_view_service_frame();
 
   // YM register recording: capture PSG state once per VBL
   if (g_ym_recorder.is_recording()) {

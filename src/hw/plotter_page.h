@@ -30,7 +30,7 @@ constexpr float kPatternPercentMax = 127.9999f;
 constexpr double kPi = 3.14159265358979323846;
 
 // PlotSeg::type, and PlotPrimitive on the host.
-enum SegType { kLine, kCircle, kArc, kLabel };
+enum SegType : unsigned char { kLine, kCircle, kArc, kLabel };
 
 // The next number of a NUL-terminated parameter list, false at its end.
 // Commas and spaces separate numbers, and so does a sign ("10-20").
