@@ -1556,7 +1556,11 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   auto closure = [&]() { fclose(file); };
   memutils::scope_exit<decltype(closure)> const cs(closure);
 
-  size_t const ram_size = static_cast<size_t>(CPC.ram_size) * 1024;
+  size_t const ram_size = cpc_host_ram_bytes();
+  if (ram_size == 0) {
+    LOG_ERROR("Binary not loaded: machine not initialized yet");
+    return BinLoadResult::FileError;
+  }
   if (offset >= ram_size) {  // the subtraction below would wrap
     LOG_ERROR("Bin load offset 0x" << std::hex << offset
                                    << " is beyond the end of RAM");
@@ -1587,7 +1591,7 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
     return BinLoadResult::NotIdle;
   }
   // The size was checked before the lease; re-check under it. A rebuild
-  // (config apply, KCPC CONFIG_APPLY) can shrink CPC.ram_size / the machine
+  // (config apply, KCPC CONFIG_APPLY) can shrink the machine's RAM
   // between the fread and here, and writing past the current buffer with
   // file-controlled bytes is a heap overflow (beads-nzhe review round 3).
   if (subcycle::Machine* m = subcycle_bridge_machine()) {

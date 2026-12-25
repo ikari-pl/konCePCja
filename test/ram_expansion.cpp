@@ -11,6 +11,10 @@
 #include "configuration.h"
 #include "koncepcja.h"
 #include "silicon_disc.h"
+#include "startup_manifest.h"
+#include "subcycle/machine.h"
+#include "subcycle_bridge.h"
+#include "test_bridge_rom.h"
 #include "video_plugin.h"
 
 extern t_CPC CPC;
@@ -331,6 +335,29 @@ TEST_F(RamExpansionTest, AResetClearsOnlyTheRamThatWasBuilt) {
   EXPECT_EQ(static_cast<ptrdiff_t>(kStaged - kBuilt),
             std::count(built_end, ram.end(), 0xA5))
       << "the reset wrote past the RAM the machine was built with";
+}
+
+// A binary has the room of the RAM the machine has, whatever size is staged.
+TEST_F(RamExpansionTest, ABinaryIsMeasuredAgainstTheRamThatWasBuilt) {
+  constexpr size_t kOffset = 0x6000;
+  auto const file = std::filesystem::temp_directory_path() /
+                    ("koncepcja-binload-" +
+                     std::to_string(startup_manifest_self_pid()) + ".bin");
+  std::vector<char> const bytes(60000, 0x5A);
+  std::ofstream(file, std::ios::binary)
+      .write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  TestBridgeRom const rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  build_with(128);
+  CPC.ram_size = 64;
+  EXPECT_EQ(BinLoadResult::Ok, bin_load(file.string(), kOffset));
+  EXPECT_EQ(0x5A,
+            subcycle_bridge_machine()->ram_read(kOffset + bytes.size() - 1));
+
+  build_with(64);
+  CPC.ram_size = 128;
+  EXPECT_EQ(BinLoadResult::FileError, bin_load(file.string(), kOffset));
+  std::filesystem::remove(file);
 }
 
 // NOTE: the legacy ga_init_banking() membank_config pointer-table tests
