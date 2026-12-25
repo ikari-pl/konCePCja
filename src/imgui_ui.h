@@ -156,6 +156,9 @@ void imgui_render_update_consent(const UpdaterView& v, float max_width = 0.0f);
 void imgui_render_update_settings(const UpdaterView& v);
 // Adds every menu action to `palette`, each running what its menu item runs.
 void imgui_register_action_commands(CommandPalette& palette);
+// Adds what the menus hold beside those actions: media, Settings pages, windows
+// and Help.
+void imgui_register_ui_commands(CommandPalette& palette);
 // Adds "Check for updates now" to `palette`, greyed out while
 // update_controls_available(updater_view()) is false.
 void imgui_register_update_command(CommandPalette& palette);

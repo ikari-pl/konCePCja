@@ -1,7 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #include "connect_mode.h"
 #include "host_chords.h"
-#include "imgui_state.h"  // FileDialogAction
 #include "keyboard.h"
 #include "menu_actions.h"
 #include "menu_bridge.h"
@@ -11,6 +10,7 @@
 #include "imgui.h"
 #endif
 #include <atomic>
+#include <cstring>
 #include <memory>
 #include <string>
 #include "SDL3/SDL.h"
@@ -34,7 +34,9 @@ enum BridgeKind {
   BK_ABOUT = 1,
   BK_SETTINGS,  // payload = OptionsTab int
   BK_PALETTE,
-  BK_FILEDLG,   // payload = FileDialogAction int
+  BK_TIER,       // payload = index into koncpc_run_tier_items()
+  BK_SPEEDTEST,
+  BK_MEDIA,     // payload = index into koncpc_media_menu_items()
   BK_WINDOW,    // payload = index into koncpc_window_menu_items()
   BK_HELP,      // payload = index of a Help entry (menu_bridge.h)
   BK_SCALE,     // payload = scale index
@@ -87,8 +89,14 @@ static NSString* const kKoncpcActionItem = @"koncpc.action-item";
     case BK_HELP:
       koncpc_help_open(payload);
       break;
-    case BK_FILEDLG:
-      koncpc_request_file_dialog(payload);
+    case BK_TIER:
+      koncpc_set_run_tier(koncpc_run_tier_items()[payload].policy);
+      break;
+    case BK_SPEEDTEST:
+      koncpc_run_speed_test();
+      break;
+    case BK_MEDIA:
+      koncpc_media_menu_items()[payload].run();
       break;
     case BK_WINDOW: {
       const auto& items = koncpc_window_menu_items();
@@ -138,6 +146,9 @@ static NSString* const kKoncpcActionItem = @"koncpc.action-item";
           on = koncpc_window_is_open(items[payload].key);
         break;
       }
+      case BK_TIER:
+        on = (koncpc_current_run_tier() == koncpc_run_tier_items()[payload].policy);
+        break;
       case BK_SCALE:
         on = (koncpc_current_scale() == payload);
         break;
@@ -172,6 +183,19 @@ static NSString* const kKoncpcActionItem = @"koncpc.action-item";
     }
 #endif
   }
+#ifdef KONCPC_MODERN_UI
+  if (act == @selector(menuAction:)) {
+    for (const MediaMenuItem& it : koncpc_media_menu_items()) {
+      if (it.command != 0 && it.command == [item tag]) return koncpc_media_item_enabled(it);
+    }
+  } else if (act == @selector(bridgeAction:)) {
+    int const payload = bridge_payload([item tag]);
+    if (bridge_kind([item tag]) == BK_MEDIA) {
+      return koncpc_media_item_enabled(koncpc_media_menu_items()[payload]);
+    }
+    if (bridge_kind([item tag]) == BK_TIER) return koncpc_run_tier_selectable();
+  }
+#endif
   return YES;
 }
 @end
@@ -332,7 +356,7 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
     }
   }
 
-  // ── Machine ── 7 Settings deep-links + Reset.
+  // ── Machine ── Settings deep-links, Run Tier, Reset.
   {
     NSMenu* m = insert_submenu(mainMenu, @"Machine", insertIdx++);
 #ifdef KONCPC_MODERN_UI
@@ -341,6 +365,15 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
       add_bridge_item(m, target, [NSString stringWithUTF8String:it.label], BK_SETTINGS, it.tab);
     }
     [m addItem:[NSMenuItem separatorItem]];
+    NSMenu* tier_menu = make_submenu(m, @"Run Tier");
+    const auto& tiers = koncpc_run_tier_items();
+    for (int i = 0; i < static_cast<int>(tiers.size()); i++) {
+      NSMenuItem* item = add_bridge_item(
+          tier_menu, target, [NSString stringWithUTF8String:tiers[i].label], BK_TIER, i);
+      [item setToolTip:[NSString stringWithUTF8String:tiers[i].tip]];
+    }
+    [tier_menu addItem:[NSMenuItem separatorItem]];
+    add_bridge_item(tier_menu, target, @"Speed Test  (~5 s)", BK_SPEEDTEST, 0);
 #endif
     if (const MenuAction* e = koncpc_find_action(KONCPC_RESET)) add_action_item(m, target, e);
   }
@@ -351,34 +384,33 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
     add_group_actions(m, target, MenuGroup::Edit);
   }
 
-  // ── Media ── loaders/savers (bridge file dialogs) + KONCPC actions.
+  // ── Media ── (Open Recent is in the in-window bar only)
   {
     NSMenu* m = insert_submenu(mainMenu, @"Media", insertIdx++);
-    add_bridge_item(m, target, @"Load Disk A...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::LoadDiskA), HostChord::OpenDisk);
-    add_bridge_item(m, target, @"Load Disk B...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::LoadDiskB));
-    add_bridge_item(m, target, @"Save Disk A...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::SaveDiskA));
-    add_bridge_item(m, target, @"Save Disk B...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::SaveDiskB));
-    [m addItem:[NSMenuItem separatorItem]];
-    add_bridge_item(m, target, @"Load Tape...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::LoadTape));
-    if (const MenuAction* e = koncpc_find_action(KONCPC_TAPEPLAY)) add_action_item(m, target, e);
-    [m addItem:[NSMenuItem separatorItem]];
-    add_bridge_item(m, target, @"Load Cartridge...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::LoadCartridge));
-    [m addItem:[NSMenuItem separatorItem]];
-    add_bridge_item(m, target, @"Load Snapshot...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::LoadSnapshot));
-    add_bridge_item(m, target, @"Save Snapshot...", BK_FILEDLG,
-                    static_cast<int>(FileDialogAction::SaveSnapshot), HostChord::SaveSnapshot);
-    if (const MenuAction* e = koncpc_find_action(KONCPC_SNAPSHOT)) add_action_item(m, target, e);
-    if (const MenuAction* e = koncpc_find_action(KONCPC_LD_SNAP)) add_action_item(m, target, e);
-    [m addItem:[NSMenuItem separatorItem]];
-    if (const MenuAction* e = koncpc_find_action(KONCPC_NEXTDISKA)) add_action_item(m, target, e);
-    // Open Recent (MRU) is in-window-only; intentionally skipped natively.
+#ifdef KONCPC_MODERN_UI
+    const auto& media = koncpc_media_menu_items();
+    const char* submenu_name = nullptr;
+    NSMenu* submenu = nil;
+    for (int i = 0; i < static_cast<int>(media.size()); i++) {
+      const MediaMenuItem& it = media[i];
+      if (it.separator_before) [m addItem:[NSMenuItem separatorItem]];
+      if (it.submenu != nullptr &&
+          (submenu_name == nullptr || strcmp(submenu_name, it.submenu) != 0)) {
+        submenu = make_submenu(m, [NSString stringWithUTF8String:it.submenu]);
+      }
+      submenu_name = it.submenu;
+      NSMenu* const into = submenu_name != nullptr ? submenu : m;
+      if (it.command != 0) {
+        const MenuAction* e = koncpc_find_action(static_cast<KONCPC_KEYS>(it.command));
+        if (e != nullptr) add_action_item(into, target, e);
+      } else {
+        add_bridge_item(into, target, [NSString stringWithUTF8String:it.label], BK_MEDIA, i,
+                        it.chord);
+      }
+    }
+#else
+    add_group_actions(m, target, MenuGroup::Media);
+#endif
   }
 
   // ── View ── Fullscreen, Scale, Renderer, Screenshot, Show FPS.
@@ -444,7 +476,7 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
   {
     NSMenu* m = insert_submenu(mainMenu, @"Tools", insertIdx++);
     if (const MenuAction* e = koncpc_find_action(KONCPC_DEVTOOLS)) add_action_item(m, target, e);
-    add_bridge_item(m, target, @"Command Palette", BK_PALETTE, 0);
+    add_bridge_item(m, target, @"Command Palette", BK_PALETTE, 0, HostChord::CommandPalette);
     if (const MenuAction* e = koncpc_find_action(KONCPC_MF2STOP)) add_action_item(m, target, e);
     if (const MenuAction* e = koncpc_find_action(KONCPC_SPEED)) add_action_item(m, target, e);
     [m addItem:[NSMenuItem separatorItem]];
@@ -459,7 +491,7 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
   }
 
   // ── Window ── REUSE AppKit's existing Window menu (Minimize/Zoom/…) and
-  // append our 3 specials + 17 devtools windows (single-sourced list) after a
+  // append our own windows (koncpc_window_menu_items()) after a
   // separator, rather than adding a second "Window" menu.
   {
 #ifdef KONCPC_MODERN_UI

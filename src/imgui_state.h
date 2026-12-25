@@ -45,9 +45,6 @@ enum class FileDialogAction : std::uint8_t {
   LoadTape,
   LoadCartridge,
   LoadROM,
-  LoadDiskA_LED,
-  LoadDiskB_LED,
-  LoadTape_LED,
   SelectM4SDFolder,
   SavePlotterSVG
 };
