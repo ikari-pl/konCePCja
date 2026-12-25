@@ -3227,11 +3227,18 @@ void imgui_render_statusbar() {
                                " or F1 to load";
       const char* hint = text.c_str();
       float const hint_w = ImGui::CalcTextSize(hint).x;
-      ImGui::SameLine(ImGui::GetWindowWidth() - hint_w - 10.0f);
-      ImGui::AlignTextToFramePadding();
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.60f, 1.0f));
-      ImGui::TextUnformatted(hint);
-      ImGui::PopStyleColor();
+      float const hint_x = ImGui::GetWindowWidth() - hint_w - ui_dpi_px(10.0f);
+      ImGui::SameLine();
+      // Left out where it would cover the drives: they say what is empty.
+      if (hint_x >= ImGui::GetCursorPosX()) {
+        ImGui::SameLine(hint_x);
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.60f, 1.0f));
+        ImGui::TextUnformatted(hint);
+        ImGui::PopStyleColor();
+      } else {
+        ImGui::NewLine();
+      }
     }
 
     // ── Eject Disk confirmation popup ──

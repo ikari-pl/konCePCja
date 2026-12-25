@@ -439,6 +439,17 @@ TEST(HeldModifiers, StayDownUntilTheyAreLetGo) {
   EXPECT_EQ(MOD_CPC_CTRL, held);
 }
 
+// The drives come first: the hint at the right edge gives way in a narrow
+// window.
+TEST_F(UiShell, TheLoadHintDoesNotCoverTheDrives) {
+  auto const vertices = [](float width) {
+    HeadlessImGui gui;
+    ImGui::GetIO().DisplaySize = ImVec2(width, 1000.0f);
+    return gui.settled_frames([] { imgui_render_statusbar(); });
+  };
+  EXPECT_LT(vertices(520.0f) + 100, vertices(1600.0f));
+}
+
 TEST_F(UiShell, TheVirtualKeyboardGrowsWithTheDpiScale) {
   auto width = [](float scale) {
     HeadlessImGui gui;
