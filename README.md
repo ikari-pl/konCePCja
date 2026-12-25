@@ -112,7 +112,7 @@ machine and its BASIC.
 | Discs, as magnetic flux | IPF, SCP, HFE, KryoFlux STREAM, A2R |
 | Tapes | CDT, VOC |
 | Cartridges | CPR |
-| Snapshots | SNA (versions 1 to 3, the Plus chunk included) |
+| Snapshots | SNA (versions 1 to 3, the Plus and packed memory chunks included) |
 | Archives | ZIP containing any of the above |
 
 A *flux image* records the magnetic signal on the disc surface instead of the

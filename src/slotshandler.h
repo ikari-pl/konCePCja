@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "hw/z80.h"
 #include "hw_views.h"
 #include "koncepcja.h"
 
@@ -130,7 +131,11 @@ namespace subcycle {
 class Machine;
 }
 int snapshot_load_machine(subcycle::Machine& m, FILE* pfile);
-int snapshot_save_machine(subcycle::Machine& m, const std::string& filename);
+// `header_regs`: the registers for the file's header when they are not
+// m.regs(), which must be at an instruction boundary otherwise. A save that
+// fails leaves the file that was there.
+int snapshot_save_machine(subcycle::Machine& m, const std::string& filename,
+                          const Z80Regs* header_regs = nullptr);
 
 // Retrieve files that are passed as argument and update CPC fields so that
 // they will be loaded properly

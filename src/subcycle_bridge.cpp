@@ -1028,6 +1028,21 @@ Z80Regs subcycle_bridge_shown_regs() {
   return r;
 }
 
+Z80Regs subcycle_bridge_settled_regs() {
+  Bridge& b = g_bridge;
+  if (!b.active) return Z80Regs{};
+  if (!b.parked_on_fetch) {
+    if (!b.machine.at_instruction_boundary()) {
+      b.machine.finish_instruction();
+      subcycle_bridge_sync_regs_view();
+      subcycle_bridge_sync_chip_views();
+    }
+    return b.machine.regs();
+  }
+  // Stopped on a breakpoint: the instruction there has not run, and must not.
+  return subcycle_bridge_shown_regs();
+}
+
 bool subcycle_bridge_park_on_fetch(uint16_t addr) {
   Bridge& b = g_bridge;
   if (!b.active) return false;

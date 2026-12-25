@@ -65,6 +65,10 @@ std::string disc_save(const DiscToSave& disc,
                       const std::function<std::string()>& rescue_dir,
                       bool last_chance = false);
 
+// Writes `path` whole or not at all: until every byte is on the disk the file
+// that was there stays. False when it could not be written.
+bool file_replace(const std::string& path, const std::vector<uint8_t>& bytes);
+
 // Whether the two names are the same existing file.
 bool disc_same_file(const std::string& a, const std::string& b);
 

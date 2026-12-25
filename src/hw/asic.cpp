@@ -873,7 +873,8 @@ void asic_set_dma_psg_restore(int on) { g_dma_psg_restore = on != 0; }
 // 0x8C8 the analogue inputs, 0x8D0 the DMA channels (address LE, prescaler),
 // 0x8DF DCSR, 0x8E0 per channel [loop count, loop address (the instruction
 // after the REPEAT), pause count, prescaler count], 0x8F5 RMR2 (filled by the
-// caller), 0x8F6 1 = unlocked, 0x8F7 the unlock sequence position (0: idle).
+// caller, who repeats it at 0x8C6, where WinAPE has it), 0x8F6 1 = unlocked,
+// 0x8F7 the unlock sequence position (0: idle).
 void asic_plus_chunk_save(const Device* dev, uint8_t* p) {
   const asic_state* a = static_cast<const asic_state*>(dev->self);
   std::memset(p, 0, ASIC_PLUS_CHUNK_SIZE);
@@ -964,9 +965,14 @@ void asic_plus_chunk_load(const Device* dev, const uint8_t* p) {
   a->lockpos = 0;
   // The ASIC's own half of RMR2: membank 3 pages the register page in. The
   // caller's replay of RMR2 reaches the memory Device only.
-  const uint8_t rmr2 = p[ASIC_PLUS_CHUNK_RMR2];
-  a->page_on = ((rmr2 & 0xE0) == 0xA0 && ((rmr2 >> 3) & 3) == 3) ? 1 : 0;
+  a->page_on = ((asic_plus_chunk_rmr2(p) >> 3) & 3) == 3 ? 1 : 0;
   a->vid_gen++;
+}
+
+uint8_t asic_plus_chunk_rmr2(const uint8_t* p) {
+  for (const int at : {ASIC_PLUS_CHUNK_RMR2, ASIC_PLUS_CHUNK_RMR2_WINAPE})
+    if ((p[at] & 0xE0) == 0xA0) return p[at];
+  return 0;
 }
 
 void asic_set_locked(const Device* dev, int locked) {

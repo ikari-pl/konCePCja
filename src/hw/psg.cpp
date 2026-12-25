@@ -399,26 +399,8 @@ void psg_poke_sel(const Device* dev, uint8_t sel) {
   static_cast<psg_state*>(dev->self)->sel = sel & 15;
 }
 
-void psg_poke_env(const Device* dev, uint8_t half_level, uint8_t direction) {
-  psg_state* p = static_cast<psg_state*>(dev->self);
-  // SNA v3 stores the CURRENT LEVEL halved into 0..15 (legacy AmplitudeEnv>>1)
-  // plus a direction byte — never a segment step. Decode the level directly so
-  // a held envelope restores at its held level regardless of env_attack_seg
-  // (which register pokes alone never re-derive), and reconstruct the step
-  // from the direction for the ramping cases.
-  const uint8_t level = static_cast<uint8_t>((half_level & 15) << 1);
-  p->env_level = level;
-  p->env_holding = direction == 0;
-  p->env_direction = direction;
-  if (direction == 0x01) {
-    p->env_attack_seg = true;
-    p->env_step = level;
-  } else if (direction == 0xFF) {
-    p->env_attack_seg = false;
-    p->env_step = static_cast<uint8_t>(31 - level);
-  } else {
-    p->env_step = 31;  // segment complete; env_clock stays parked on hold
-  }
+void psg_restart_env(const Device* dev) {
+  env_restart(static_cast<psg_state*>(dev->self));
 }
 
 void psg_fast_lines(const Device* dev, int bdir, int bc1, uint8_t da) {

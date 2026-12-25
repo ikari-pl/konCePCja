@@ -492,7 +492,7 @@ void crtc_poke_reg(const Device* dev, uint8_t idx, uint8_t val) {
 
 void crtc_restore_v3(const Device* dev, uint16_t ma, uint16_t scanline,
                      uint8_t hcc, uint8_t vcc, uint8_t ra, uint8_t hsw,
-                     uint8_t vsw, uint8_t flags) {
+                     uint8_t vsw, uint8_t flags, uint8_t vta) {
   crtc_state* c = static_cast<crtc_state*>(dev->self);
   c->ma = ma;
   c->scroll = {};  // the standard SNA header carries no ASIC row counter
@@ -505,6 +505,7 @@ void crtc_restore_v3(const Device* dev, uint16_t ma, uint16_t scanline,
   c->in_vsync = (flags & 1) != 0;
   c->in_hsync = (flags & 2) != 0;
   c->in_vta = (flags & 0x80) != 0;
+  c->vta = static_cast<uint8_t>(vta & 31);
 }
 
 int crtc_advance_chars(const Device* dev, uint32_t chars, CrtcEdge* out,

@@ -47,13 +47,18 @@ void asic_set_dma_psg_restore(int on);
 /* A C header: a C enum cannot name its underlying type. */
 // NOLINTNEXTLINE(performance-enum-size)
 enum {
-  ASIC_PLUS_CHUNK_SIZE = 0x8F8,     /* the whole chunk payload */
+  ASIC_PLUS_CHUNK_SIZE = 0x8F8,        /* the whole chunk payload */
+  ASIC_PLUS_CHUNK_IVR = 0x8C5,         /* &6805, the interrupt vector */
+  ASIC_PLUS_CHUNK_RMR2_WINAPE = 0x8C6, /* where WinAPE keeps RMR2 instead */
   ASIC_PLUS_CHUNK_RMR2 = 0x8F5,     /* RMR2 as last written (caller-filled) */
   ASIC_PLUS_CHUNK_UNLOCKED = 0x8F6, /* 1 = the register page is unlocked */
   ASIC_PLUS_CHUNK_LOCKPOS = 0x8F7   /* the unlock sequence position */
 };
 void asic_plus_chunk_save(const Device* dev, uint8_t* p);
 void asic_plus_chunk_load(const Device* dev, const uint8_t* p);
+/* The RMR2 a chunk holds, from whichever of the two places it is in; 0 when
+ * neither byte is an RMR2 write. */
+uint8_t asic_plus_chunk_rmr2(const uint8_t* p);
 void asic_set_locked(const Device* dev, int locked);
 int asic_page_on(const Device* dev);
 Device asic_init(void* storage);

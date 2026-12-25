@@ -2041,6 +2041,8 @@ void Machine::io_write(uint16_t port, uint8_t val) const {
   mdev_.tick(mdev_.self, &in, &out);
   prtdev_.tick(prtdev_.self, &in, &out);  // printer latch (A12 = 0)
   addev_.tick(addev_.self, &in, &out);    // AmDrum, when plugged
+  // The Plus ASIC holds the palette the picture is drawn with.
+  asic_fast_io_write(&adev_, port, val, -1);
   mfdev_.tick(mfdev_.self, &in, &out);  // MF2 shadow snoops the replay
   m4dev_.tick(m4dev_.self, &in, &out);  // M4 snoops ROM-select on replay
   swdev_.tick(swdev_.self, &in, &out);  // SmartWatch tracks the ROM enable
