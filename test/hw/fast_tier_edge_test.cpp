@@ -157,6 +157,49 @@ TEST(FastTierEdge, APaletteWriteAtAnHsyncFallWaitsForTheNextLine) {
   expect_same_pictures(rom, 20, /*plus=*/true);
 }
 
+// A soft-scrolled line takes its addresses from R1 and R9 up to the fetch, so
+// a write to one of them already moves the character it comes in.
+TEST(FastTierEdge, AScrolledLineFollowsR1AndR9FromTheVeryCharacter) {
+  struct Case {
+    uint8_t reg, value, flip;
+  };
+  for (const Case& c : {Case{1, 40, 40 ^ 41}, Case{9, 7, 7 ^ 3}}) {
+    SCOPED_TRACE(testing::Message() << "R" << int{c.reg});
+    Rom rom;
+    rom.put(kBody, {0x01, 0xB8,    0x7F,  // LD BC,&7FB8 (register page)
+                    0xED, 0x49,           // OUT (C),C
+                    0x3E, 0x30,    0x32, 0x04, 0x68,  // LD A,&30 : LD (&6804),A
+                    0x01, c.reg,   0xBC,              // LD BC,&BC00+reg
+                    0xED, 0x49,    0x04,              // OUT (C),C : INC B
+                    0x3E, c.value,                    // LD A,value
+                    0xED, 0x79,                       // loop: OUT (C),A
+                    0xEE, c.flip,                     // XOR flip
+                    0x16, 0x1D,                       // LD D,29
+                    0x15, 0x20,    0xFD,              // DEC D : JR NZ
+                    0x00, 0x18,    0xF4});            // NOP : JR loop (127 us)
+    expect_same_pictures(rom, 20, /*plus=*/true);
+  }
+}
+
+// OUT (n),A strobes in the last T-state, when the character is fetched already.
+TEST(FastTierEdge, AScrolledCharacterIsFetchedBeforeALateStrobe) {
+  Rom rom;
+  rom.put(kBody, {0x01, 0xB8, 0x7F,              // LD BC,&7FB8 (register page)
+                  0xED, 0x49,                    // OUT (C),C
+                  0x3E, 0x30, 0x32, 0x04, 0x68,  // LD A,&30 : LD (&6804),A
+                  0x01, 0x01, 0xBC,              // LD BC,&BC01
+                  0xED, 0x49,                    // OUT (C),C
+                  0x01, 0x28, 0xBD,              // LD BC,&BD28
+                  0x3E, 0xBD,                    // LD A,&BD
+                  0xD3, 0xBD,                    // loop: OUT (&BD),A (R1 = 189)
+                  0x00, 0x00, 0x00, 0x00,        // NOP x4
+                  0xED, 0x49,                    // OUT (C),C (R1 = 40)
+                  0x16, 0x1B,                    // LD D,27
+                  0x15, 0x20, 0xFD,              // DEC D : JR NZ
+                  0x18, 0xF1});                  // JR loop
+  expect_same_pictures(rom, 20, /*plus=*/true);
+}
+
 // With VSYNC moved off the screen a call runs two frames' worth of cycles, the
 // same number on every tier: the host charges the frame for them.
 TEST(FastTierEdge, AFrameWithoutVsyncIsAsLongAsPerCycle) {
@@ -232,6 +275,26 @@ TEST(FastTierEdge, ACrtcStatusReadGivesTheSameByteOnEveryTier) {
   }
 }
 
+// The display moves between two 16K pages, and the program keeps writing to the
+// first byte of one: a byte that comes after the beam waits for the next frame,
+// also when nothing of that page has been shown in this one yet.
+TEST(FastTierEdge, AWriteBehindTheBeamWaitsOnAPageJustMovedTo) {
+  Rom rom;
+  rom.put(kBody, {0x21, 0x00, 0xC0,        // LD HL,&C000
+                  0x01, 0x0C, 0xBC,        // LD BC,&BC0C
+                  0xED, 0x49,              // OUT (C),C (R12)
+                  0x1E, 0x30,              // LD E,&30
+                  0x7B, 0xEE, 0x20, 0x5F,  // flip: LD A,E : XOR &20 : LD E,A
+                  0x06, 0xBD, 0xED, 0x79,  // LD B,&BD : OUT (C),A
+                  0x16, 0x0B,              // LD D,11
+                  0x06, 0x00,              // LD B,0
+                  0x34, 0x10, 0xFD,        // INC (HL) : DJNZ
+                  0x15, 0x20, 0xFA,        // DEC D : JR NZ
+                  0x18, 0xEC});            // JR flip
+  expect_same_pictures(rom, 200);
+  expect_same_pictures(rom, 200, /*plus=*/true);
+}
+
 // Fast hands the rest of the frame to the per-cycle board when the tape starts
 // to run or the Multiface pages in. The char on the beam is painted once.
 TEST(FastTierEdge, AMotorSwitchedOnMidPictureShiftsNothing) {
@@ -241,6 +304,21 @@ TEST(FastTierEdge, AMotorSwitchedOnMidPictureShiftsNothing) {
       m.tape_out_capture(true, /*source_rdata=*/false);
     });
   }
+}
+
+// So it is where a frame reaches its length bound with the beam in the picture:
+// with lines of 241 us that is 165 lines after the VSYNC.
+TEST(FastTierEdge, AFrameCutOffMidPictureShiftsNothing) {
+  Rom rom;
+  rom.put(kBody, {0x01, 0x00, 0xBC, 0xED, 0x49,  // R0
+                  0x01, 0xF0, 0xBD, 0xED, 0x49,  // = 240
+                  0x01, 0x01, 0xBC, 0xED, 0x49,  // R1
+                  0x01, 0xC8, 0xBD, 0xED, 0x49,  // = 200
+                  0x21, 0x00, 0xC0,              // LD HL,&C000
+                  0x34, 0x23,                    // loop: INC (HL) : INC HL
+                  0x7C, 0xF6, 0xC0, 0x67,        // LD A,H : OR &C0 : LD H,A
+                  0x18, 0xF8});                  // JR loop
+  expect_same_pictures(rom, 30);
 }
 
 TEST(FastTierEdge, AMultifacePagedInMidPictureShiftsNothing) {

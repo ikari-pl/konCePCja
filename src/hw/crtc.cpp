@@ -846,6 +846,13 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out) {
   return edges;
 }
 
+void crtc_refresh_fetch(const Device* dev, CrtcCharView* view) {
+  const crtc_state* c = static_cast<const crtc_state*>(dev->self);
+  const auto fetch = vscroll_fetch(c);
+  view->ma = static_cast<uint16_t>((c->ma + fetch.ma) & 0x3FFF);
+  view->ra = fetch.ra;
+}
+
 uint32_t crtc_irq_horizon_chars(const Device* dev) {
   const crtc_state* c = static_cast<const crtc_state*>(dev->self);
   const uint8_t r0 = c->reg[0];
@@ -874,6 +881,17 @@ uint32_t crtc_irq_horizon_chars(const Device* dev) {
     h = std::min(raster_matches(c) ? h_rise : h_rise + width, h);
   }
   return h;
+}
+
+uint32_t crtc_line_pages(const Device* dev, uint8_t* pages) {
+  const crtc_state* c = static_cast<const crtc_state*>(dev->self);
+  if (c->hcc >= c->reg[0]) return 0;
+  const uint32_t n = static_cast<uint32_t>(c->reg[0] - c->hcc);
+  // A line is shorter than a page, so its two ends name every page it is in.
+  const uint32_t first = uint32_t{c->ma_row} + c->hcc + vscroll_fetch(c).ma;
+  *pages |= static_cast<uint8_t>((1u << ((first >> 12) & 3)) |
+                                 (1u << (((first + n - 1) >> 12) & 3)));
+  return n;
 }
 
 uint8_t crtc_fast_io_write(const Device* dev, uint16_t port, uint8_t val) {

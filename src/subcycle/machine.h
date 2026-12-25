@@ -132,6 +132,18 @@ class Machine {
   // Keeps ~2 frames of backlog; excess is dropped (live source, no rewind).
   void feed_line_levels(const uint8_t* levels, int count, int sample_rate);
 
+  // How far into the fed levels the deck is. No part of save_devices(): a run
+  // that is thrown away puts it back, so that the next one hears them again.
+  struct LineInPos {
+    size_t at = 0;
+    long clock = 0;
+  };
+  LineInPos line_in_pos() const { return {line_q_pos_, line_acc_}; }
+  void set_line_in_pos(const LineInPos& pos) {
+    line_q_pos_ = pos.at;
+    line_acc_ = pos.clock;
+  }
+
   // Tape OUTPUT capture: while enabled and the motor runs, run_frame samples
   // the cassette wires at the audio rate — bit0 = data level (rdata to
   // re-record a playing CDT, or wdata to record the CPC's own SAVE), bit1 =
@@ -750,6 +762,7 @@ class Machine {
   size_t fs_pend_head_ = 0;
   size_t fs_pend_tail_ = 0;
   uint8_t fs_vpages_ = 0;  // 16K pages the chain fetched this frame (bit/page)
+  uint64_t fs_ahead_ = 0;  // fs_vpages_ has the pages of all chars before this
   const uint8_t* fs_vram_ = nullptr;
   // IRQ horizon (F8): boundaries at rel T-state <= fs_irq_tmax_ may reuse
   // fs_irq_cache_ instead of advancing the chain and re-polling — the CRTC
@@ -763,6 +776,7 @@ class Machine {
     return tstate == 0 ? 0 : ((tstate - 1) / 4) + 1;
   }
   void fs_advance_chars(uint64_t target);
+  void fs_look_ahead(uint64_t target);
   void fs_render_below(uint64_t target);
   void fs_audio_steps(uint64_t steps);
   bool fs_irq() const;
