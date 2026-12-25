@@ -75,7 +75,7 @@ bool Machine::build(const uint8_t* rom, size_t rom_len) {
   // dev[] (so attach/UI/IPC keep working — unlike a compile-time strip), just
   // undispatched.
   if (const char* e = std::getenv("KONCPC_ACTIVE")) {
-    board_.active_count = std::atoi(e);
+    board_.active_count = std::clamp(std::atoi(e), 0, board_.count);
     active_override_ =
         true;  // pins the set; disables auto-dormancy + fast tier
   }
