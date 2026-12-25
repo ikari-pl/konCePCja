@@ -75,6 +75,19 @@ void workspace_render_dockspace() {
 // CPC Screen window (docked mode)
 // ─────────────────────────────────────────────────
 
+void workspace_picture_size(t_CPC::ScreenScale scale, bool crt_aspect,
+                            float avail_w, float avail_h, float& w, float& h) {
+  auto const src_w = static_cast<float>(CPC_RENDER_WIDTH);
+  float const src_h = crt_aspect
+                          ? src_w * 3 / 4
+                          : static_cast<float>(CPC_VISIBLE_SCR_HEIGHT * 2);
+  float const factor = scale == t_CPC::ScreenScale::Fit
+                           ? std::min(avail_w / src_w, avail_h / src_h)
+                           : static_cast<float>(scale);
+  w = src_w * factor;
+  h = src_h * factor;
+}
+
 void workspace_render_cpc_screen() {
   if (CPC.workspace_layout != t_CPC::WorkspaceLayoutMode::Docked) return;
 
@@ -102,27 +115,10 @@ void workspace_render_cpc_screen() {
     imgui_state.cpc_screen_focused = ImGui::IsWindowFocused();
     ImVec2 const avail = ImGui::GetContentRegionAvail();
 
-    // CPC aspect ratio
-    float const src_aspect =
-        static_cast<float>(tex_w) / static_cast<float>(tex_h);
-
-    float draw_w, draw_h;
-    if (CPC.cpc_screen_scale == t_CPC::ScreenScale::Fit) {
-      // Fit: scale to fill available space preserving aspect ratio
-      float const dst_aspect = avail.x / avail.y;
-      if (dst_aspect > src_aspect) {
-        draw_h = avail.y;
-        draw_w = draw_h * src_aspect;
-      } else {
-        draw_w = avail.x;
-        draw_h = draw_w / src_aspect;
-      }
-    } else {
-      // Fixed 1x/2x/3x
-      int const scale = static_cast<int>(CPC.cpc_screen_scale);
-      draw_w = static_cast<float>(tex_w * scale);
-      draw_h = static_cast<float>(tex_h * scale);
-    }
+    float draw_w = 0;
+    float draw_h = 0;
+    workspace_picture_size(CPC.cpc_screen_scale, CPC.scr_crt_aspect != 0,
+                           avail.x, avail.y, draw_w, draw_h);
 
     // Center in available space
     float offset_x = (avail.x - draw_w) * 0.5f;
@@ -194,15 +190,6 @@ void workspace_render_cpc_screen() {
 namespace {
 void ensure_window_open(const char* name) {
   if (!g_devtools_ui.is_window_open(name)) {
-    g_devtools_ui.toggle_window(name);
-  }
-}
-}  // namespace
-
-// Helper: close a DevToolsUI window by name (if open)
-namespace {
-void ensure_window_closed(const char* name) {
-  if (g_devtools_ui.is_window_open(name)) {
     g_devtools_ui.toggle_window(name);
   }
 }
@@ -455,11 +442,7 @@ bool workspace_load_layout(const std::string& name) {
   }
 
   // Close all DevToolsUI windows first
-  int count = 0;
-  const char* const* keys = DevToolsUI::all_window_keys(&count);
-  for (int i = 0; i < count; i++) {
-    ensure_window_closed(keys[i]);
-  }
+  g_devtools_ui.close_all_windows();
 
   // Restore ImGui ini state (dock tree, window positions)
   ImGui::LoadIniSettingsFromMemory(data.c_str(), data.size());
