@@ -11,6 +11,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -869,7 +870,7 @@ void DevToolsUI::render_disassembly() {
     entry.label = t.symbol_at(addr);
 
     // Check if this address is in a data area
-    const DataArea* da = g_data_areas.find(addr);
+    std::optional<DataArea> const da = g_data_areas.find(addr);
     if (da && lacks && !t.known(dbg::View::kCpu, addr, 1)) {
       // Not fetched from the core yet (the window just moved).
       entry.text = "...";
@@ -884,7 +885,8 @@ void DevToolsUI::render_disassembly() {
       for (int mi = 0; mi < buf_len; mi++)
         membuf[mi] = t.read(dbg::View::kCpu, static_cast<word>(addr + mi));
       int line_bytes = 0;
-      entry.text = g_data_areas.format_at(addr, membuf, buf_len, &line_bytes);
+      entry.text =
+          DataAreaManager::format_area(*da, addr, membuf, buf_len, &line_bytes);
       if (line_bytes <= 0) line_bytes = 1;
       addr = (addr + line_bytes) & 0xFFFF;
     } else {
@@ -1081,7 +1083,7 @@ void DevToolsUI::render_disassembly() {
 
       // Right-click context menu
       if (ImGui::BeginPopupContextItem()) {
-        const DataArea* ctx_da = g_data_areas.find(entry.addr);
+        std::optional<DataArea> const ctx_da = g_data_areas.find(entry.addr);
         if (!entry.is_data_area) {
           const char* refused = nullptr;
           bool const control = t.can_control(refused);
@@ -3150,7 +3152,7 @@ void DevToolsUI::render_disasm_export() {
           if (!sym.empty()) oss << sym << ":\n";
         }
 
-        const DataArea* da = g_data_areas.find(pos);
+        std::optional<DataArea> const da = g_data_areas.find(pos);
         if (da) {
           int const remaining =
               static_cast<int>(da->end) - static_cast<int>(pos) + 1;
@@ -3161,8 +3163,8 @@ void DevToolsUI::render_disasm_export() {
           for (int mi = 0; mi < buf_len; mi++)
             membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
           int line_bytes = 0;
-          std::string const formatted =
-              g_data_areas.format_at(pos, membuf, buf_len, &line_bytes);
+          std::string const formatted = DataAreaManager::format_area(
+              *da, pos, membuf, buf_len, &line_bytes);
           oss << "  " << formatted << "\n";
           if (line_bytes == 0) line_bytes = 1;
           // clang-tidy FP — variable is mutated
@@ -3272,7 +3274,7 @@ void DevToolsUI::render_disasm_export() {
       constexpr int MAX_PREVIEW_LINES = 200;
 
       while (pos <= end_pos && line_count < MAX_PREVIEW_LINES) {
-        const DataArea* da = g_data_areas.find(pos);
+        std::optional<DataArea> const da = g_data_areas.find(pos);
         if (da) {
           int const remaining =
               static_cast<int>(da->end) - static_cast<int>(pos) + 1;
@@ -3283,8 +3285,8 @@ void DevToolsUI::render_disasm_export() {
           for (int mi = 0; mi < buf_len; mi++)
             membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
           int line_bytes = 0;
-          std::string const formatted =
-              g_data_areas.format_at(pos, membuf, buf_len, &line_bytes);
+          std::string const formatted = DataAreaManager::format_area(
+              *da, pos, membuf, buf_len, &line_bytes);
           ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.9f, 0.6f, 1.0f));
           ImGui::Text("%04X  %s", pos, formatted.c_str());
           ImGui::PopStyleColor();

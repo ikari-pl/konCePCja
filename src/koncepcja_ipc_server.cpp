@@ -3317,7 +3317,7 @@ std::string handle_command(const std::string& line) {
           }
 
           // Check data areas first
-          const DataArea* da = g_data_areas.find(pos);
+          std::optional<DataArea> const da = g_data_areas.find(pos);
           if (da) {
             int const remaining =
                 static_cast<int>(da->end) - static_cast<int>(pos) + 1;
@@ -3330,8 +3330,8 @@ std::string handle_command(const std::string& line) {
               membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
             }
             int line_bytes = 0;
-            std::string const formatted = g_data_areas.format_at(
-                pos, membuf.data(), membuf.size(), &line_bytes);
+            std::string const formatted = DataAreaManager::format_area(
+                *da, pos, membuf.data(), membuf.size(), &line_bytes);
             oss << "  " << formatted;
             // Add hex comment
             oss << "  ; ";
@@ -3429,7 +3429,7 @@ std::string handle_command(const std::string& line) {
             if (!sym.empty()) resp << sym << ":\n";
           }
           // Check if this address is in a data area
-          const DataArea* da = g_data_areas.find(pos);
+          std::optional<DataArea> const da = g_data_areas.find(pos);
           if (da) {
             // Read only the bytes needed for this line from emulated memory
             int const remaining =
@@ -3441,8 +3441,8 @@ std::string handle_command(const std::string& line) {
               membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
             }
             int line_bytes = 0;
-            std::string const formatted = g_data_areas.format_at(
-                pos, membuf.data(), membuf.size(), &line_bytes);
+            std::string const formatted = DataAreaManager::format_area(
+                *da, pos, membuf.data(), membuf.size(), &line_bytes);
             resp << std::setfill('0') << std::setw(4) << std::hex << pos
                  << ":          " << formatted << "\n";
             if (line_bytes == 0) line_bytes = 1;
