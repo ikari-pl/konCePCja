@@ -9,7 +9,7 @@
 
 // CPC pixel decoding tables
 // Mode 0: 2 pixels per byte, 4 bits per pixel (16 colors)
-// Bit layout: pixel0 = {b7,b5,b3,b1}, pixel1 = {b6,b4,b2,b0}
+// Bit layout, pen bits 0-3: pixel0 = {b7,b3,b5,b1}, pixel1 = {b6,b2,b4,b0}
 // Mode 1: 4 pixels per byte, 2 bits per pixel (4 colors)
 // Bit layout: px0={b7,b3}, px1={b6,b2}, px2={b5,b1}, px3={b4,b0}
 // Mode 2: 8 pixels per byte, 1 bit per pixel (2 colors)
@@ -19,10 +19,11 @@ int gfx_decode_byte(uint8_t val, int mode, uint8_t* out) {
   switch (mode) {
     case 0: {
       // 2 pixels, 4 bits each (interleaved)
-      // CPC hardware decodes: px0 bits {7,5,3,1}, px1 bits {6,4,2,0}
-      out[0] = ((val & 0x80) >> 7) | ((val & 0x20) >> 4) | ((val & 0x08) >> 1) |
+      // Pen bit 1 is byte bit 3 and pen bit 2 is byte bit 5, as in
+      // vid_decode() (hw/video.cpp).
+      out[0] = ((val & 0x80) >> 7) | ((val & 0x08) >> 2) | ((val & 0x20) >> 3) |
                ((val & 0x02) << 2);
-      out[1] = ((val & 0x40) >> 6) | ((val & 0x10) >> 3) | ((val & 0x04) >> 0) |
+      out[1] = ((val & 0x40) >> 6) | ((val & 0x04) >> 1) | ((val & 0x10) >> 2) |
                ((val & 0x01) << 3);
       return 2;
     }
@@ -50,12 +51,12 @@ uint8_t gfx_encode_byte(const uint8_t* indices, int mode) {
   uint8_t result = 0;
   switch (mode) {
     case 0: {
-      // Reverse of decode: pixel0 bits → {7,5,3,1}, pixel1 bits → {6,4,2,0}
+      // Reverse of decode: pixel0 bits → {7,3,5,1}, pixel1 bits → {6,2,4,0}
       uint8_t const p0 = indices[0] & 0x0F;
       uint8_t const p1 = indices[1] & 0x0F;
-      result = ((p0 & 1) << 7) | ((p0 & 2) << 4) | ((p0 & 4) << 1) |
-               ((p0 & 8) >> 2) | ((p1 & 1) << 6) | ((p1 & 2) << 3) |
-               ((p1 & 4) >> 0) | ((p1 & 8) >> 3);
+      result = ((p0 & 1) << 7) | ((p0 & 2) << 2) | ((p0 & 4) << 3) |
+               ((p0 & 8) >> 2) | ((p1 & 1) << 6) | ((p1 & 2) << 1) |
+               ((p1 & 4) << 2) | ((p1 & 8) >> 3);
       break;
     }
     case 1: {
