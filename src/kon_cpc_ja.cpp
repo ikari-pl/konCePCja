@@ -568,8 +568,6 @@ std::string g_config_file;
 std::recursive_mutex g_config_save_mutex;
 }  // namespace
 
-bool koncpc_config_loaded() { return g_config_loaded; }
-
 void koncpc_capture_config_intent() {
   g_cfg_intent_printer = CPC.printer;
   g_cfg_intent_scr_window = CPC.scr_window;

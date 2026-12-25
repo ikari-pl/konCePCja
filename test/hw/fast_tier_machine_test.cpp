@@ -179,6 +179,9 @@ TEST(FastTierMachine, BootTypesAndSoundsInLockstepWithWake) {
 
   int peak = 0;
   for (int i = 0; i < 50; ++i) {  // the note plays for half a second
+    // The host's stereo width moves meanwhile, a step every few samples.
+    for (Twin* t : {&fast, &wake})
+      t->m.set_audio_mix({i < 10 || i >= 20 ? 100 : 30, 100});
     fast.frame();
     wake.frame();
     ++frame_no;
