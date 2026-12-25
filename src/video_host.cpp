@@ -559,7 +559,7 @@ float koncpc_window_content_scale(SDL_Window* w) {
 // The main window of every style. HIGH_PIXEL_DENSITY: on a Retina display the
 // picture and the UI are drawn at the display's own pixels instead of being
 // enlarged by macOS. The window size and the input stay in points; the flips
-// scale the picture's rectangle to pixels, and ImGui its own.
+// scale the picture's rectangle to pixels, and the UI host its own drawing.
 SDL_Window* create_main_window(int scale, bool fs) {
   SDL_Window* const window = SDL_CreateWindow(
       "konCePCja " VERSION_STRING, CPC_RENDER_WIDTH * scale,
