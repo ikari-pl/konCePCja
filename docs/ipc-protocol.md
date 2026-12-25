@@ -14,8 +14,11 @@ word only at its beginning, and only when a closing one ends it; anywhere else
 it is a character, so `autotype run"game` types what it says. A command that
 gets more words than it takes refuses (`ERR 400 too-many-words`), so a path
 whose quotes were forgotten is not cut at the blank. The commands that take
-text (`autotype`, `input type`, `asm text`, ...) use the rest of the line as it
-is. `config set m4_sd_path` does too, except that a path in double quotes is
+text (`autotype`, `input type`, `asm text`, ...) use the rest of the command as
+it is. A `;` still ends the command: `asm text ld a,1 ; note` runs `note` as a
+command of its own. Double quotes do not protect a `;` in `autotype`,
+`input type` and `remote type`, where a quote is a character to type.
+`config set m4_sd_path` also takes the rest of the command, except that a path in double quotes is
 stored without them.
 
 A number is hex after `$`, `&`, `#` or `0x`, else decimal, else bare hex
@@ -385,6 +388,11 @@ found also shows as `state=offer`.
 
 ### Z80 registers
 
+A command that reads registers takes them between two frames. It answers
+`ERR 503 busy` when the machine could not be had, and `ERR 503 shutting-down`
+while the emulator quits. That goes for `regs`, `reg get`, `regs crtc`,
+`regs ga`, `regs psg`, `stack` and `hash regs`.
+
 | Command | Response |
 |---------|----------|
 | `regs` | `OK A=xx F=xx B=xx C=xx D=xx E=xx H=xx L=xx IX=xxxx IY=xxxx SP=xxxx PC=xxxx IM=x HALT=x` |
@@ -523,7 +531,7 @@ CRC32 hashes for CI regression testing.
 | `hash frame` | `OK crc32=DEADBEEF frame=N paused=0\|1 width=768 height=272 stride=2304 format=rgb24` — CRC32 of the machine's canonical frame: the RGB24 bytes KCPC `FB_INFO` describes, 272 rows of 2304 bytes, top row first, before any scaling, scanlines or video style. The copy is taken between two frames (on a running machine by the frame runner at the next frame boundary, on a stopped one at once), never beside a running frame. `frame` is the count of frames completed when it was taken (the `frame` of KCPC stamps and `EVT_FRAME`), `paused` whether the machine was stopped. The same machine state hashes the same in the GUI build, `-H` and the UI-free build, whatever the window scale. Run by an `event` (on the frame runner, inside its frame) it copies the frame there and then, without waiting for a boundary. `ERR 503 no-machine` before the machine is built, `ERR 503 shutting-down` while the core shuts down, `ERR 503 busy` when no boundary came and the machine could not be borrowed either |
 | `hash vram` | `OK crc32=DEADBEEF` — the same CRC32 as `hash frame`, in the old one-field reply. (Before beads-0ir.1 it hashed the host surface the frame is blitted into, which depended on the window scale and the build.) |
 | `hash mem <addr> <len>` | `OK crc32=DEADBEEF` — CRC32 of memory range |
-| `hash regs` | `OK crc32=DEADBEEF` — CRC32 of packed register state |
+| `hash regs` | `OK crc32=DEADBEEF` — CRC32 of packed register state. `ERR 503 busy\|shutting-down` as for `regs` |
 
 ## Screenshots & Snapshots
 
@@ -598,7 +606,7 @@ echo "mem find asm 0x0000 0xFFFF ld (*),hl" | nc -w 1 localhost 6543
 
 | Command | Response |
 |---------|----------|
-| `stack [depth]` | `OK depth=N\n  SP+0: XXXX [call] label\n ...` |
+| `stack [depth]` | `OK depth=N\n  SP+0: XXXX [call] label\n ...`. `ERR 503 busy\|shutting-down` as for `regs` |
 
 Walk from SP upward, reading 16-bit words. Default depth: 16, max: 128.
 
@@ -1062,7 +1070,7 @@ Save and switch between named config presets.
 |---------|-------------|
 | `profile list` | List profiles. Active profile marked with `*`. |
 | `profile current` | Show active profile name |
-| `profile load <name>` | Switch to named profile. Soft settings apply under a pause lease; when `model` or `ram_size` changes, rebuilds the machine on the main thread (same idle path as `config apply`). Load/rebuild failures restore the caller's run state, except `ERR 504 rebuild-still-running` which leaves the machine paused under the in-flight identity; `ERR 409 not-from-event` as an `event` command |
+| `profile load <name>` | Switch to named profile. A setting the profile does not name keeps its current value; the built-in profiles name only `model` and `ram_size`. Soft settings apply under a pause lease; when `model` or `ram_size` changes, rebuilds the machine on the main thread (same idle path as `config apply`). Load/rebuild failures restore the caller's run state, except `ERR 504 rebuild-still-running` which leaves the machine paused under the in-flight identity; `ERR 409 not-from-event` as an `event` command |
 | `profile save <name>` | Save current config as named profile |
 | `profile delete <name>` | Remove a profile |
 
