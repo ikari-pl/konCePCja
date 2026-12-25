@@ -1,5 +1,4 @@
-/* z80_view.h — the Z80 debug/view surface (Gate C Wave 1 —
- * replacement-ledger).
+/* z80_view.h — the Z80 debug/view surface.
  *
  * The t_z80regs view struct the whole app reads (the bridge publishes
  * Device truth into it each frame), the breakpoint/watchpoint/
@@ -50,15 +49,13 @@ typedef union {
 
 #define Sflag 0x80  // sign flag
 enum : std::uint8_t {
-  Zflag = 0x40,   // zero flag
-  Hflag = 0x10,   // halfcarry flag
-  Pflag = 0x04,   // parity flag
-  Vflag = 0x04,   // overflow flag
-  Nflag = 0x02,   // negative flag
-  Cflag = 0x01,   // carry flag
-  Xflags = 0x28,  // bit 5 & 3 flags
-  X1flag = 0x20,  // bit 5 - unused flag
-  X2flag = 0x28   // bit 3 - unused flag
+  Zflag = 0x40,  // zero flag
+  Hflag = 0x10,  // halfcarry flag
+  Pflag = 0x04,  // parity flag
+  Vflag = 0x04,  // overflow flag
+  Nflag = 0x02,  // negative flag
+  Cflag = 0x01,  // carry flag
+  Xflags = 0x28  // bit 5 & 3 flags
 };
 
 enum BreakpointType : std::uint8_t {
@@ -151,13 +148,10 @@ class t_z80regs {
     IY.d = 0;
     I = 0;
     R = 0;
-    Rb7 = 0;
     IFF1 = 0;
     IFF2 = 0;
     IM = 0;
     HALT = 0;
-    EI_issued = 0;
-    int_pending = 0;
     watchpoint_reached = 0;
     breakpoint_reached = 0;
     watchpoint_addr = 0;
@@ -170,7 +164,7 @@ class t_z80regs {
   };
 
   reg_pair AF, BC, DE, HL, PC, SP, AFx, BCx, DEx, HLx, IX, IY;
-  byte I, R, Rb7, IFF1, IFF2, IM, HALT, EI_issued, int_pending;
+  byte I, R, IFF1, IFF2, IM, HALT;
   byte watchpoint_reached;
   byte breakpoint_reached;
   word watchpoint_addr;   // address that triggered
@@ -191,7 +185,6 @@ extern std::atomic<bool> z80_stop_requested;
 
 enum : std::uint8_t {
   EC_BREAKPOINT = 10,
-  EC_TRACE = 20,
   EC_FRAME_COMPLETE = 30,
   EC_STOP_REQUESTED = 60
 };
@@ -279,11 +272,8 @@ enum class Z80StepOutResult : std::uint8_t {
   Done,
   Timeout,
   BreakpointHit,
-  // The walk cannot make progress: no sub-cycle machine is attached, or it
-  // retired its whole instruction budget without leaving the frame (top-level
-  // code that never returns, a `JP $` spin, HALT with interrupts off).
-  // Distinct from Timeout so the caller can say so instead of blaming a clock
-  // it never really raced.
+  // No machine is running, so nothing can execute. Code that never returns
+  // ends as Timeout.
   Stalled,
 };
 
@@ -388,7 +378,6 @@ std::vector<WatchpointSnapshot> z80_watchpoints_snapshot();
 void z80_add_breakpoint_ephemeral(word addr);
 
 // IO breakpoints
-bool z80_check_io_breakpoint(word port, IOBreakpointDir access, byte val = 0);
 void z80_add_io_breakpoint(word port, word mask, IOBreakpointDir dir);
 void z80_add_io_breakpoint_cond(word port, word mask, IOBreakpointDir dir,
                                 std::unique_ptr<ExprNode> condition,
@@ -405,8 +394,7 @@ extern uint64_t g_tstate_counter;
 typedef void (*BreakpointHitHook)(word pc, bool watchpoint,
                                   uint64_t arming_generation);
 void z80_set_breakpoint_hit_hook(BreakpointHitHook hook);
-/* Invoke the installed hook (Wave-1 shim: the sub-cycle bridge reports probe
- * hits through the same channel). */
+/* Invoke the installed hook: the bridge reports its probe hits through it. */
 void z80_call_breakpoint_hit_hook(word pc, bool watchpoint,
                                   uint64_t arming_generation);
 
@@ -418,23 +406,7 @@ void z80_set_txt_output_hook(TxtOutputHook hook, uint16_t address);
 // CP/M BDOS hook — fires when PC == 0x0005 and C == 2 (C_WRITE), passing E
 // register. Used by the telnet console to capture CP/M console output.
 void z80_set_bdos_output_hook(TxtOutputHook hook);
-/* Read back the installed hooks (Wave-1: the sub-cycle bridge re-registers
- * them as machine taps). */
+/* Both are installed before the machine starts; subcycle_bridge_start() reads
+ * them back here and registers them as fetch taps. */
 TxtOutputHook z80_get_txt_output_hook(uint16_t* address);
 TxtOutputHook z80_get_bdos_output_hook();
-
-/* Fire the TXT_OUTPUT / BDOS C_WRITE console mirrors for one retired
- * instruction — the shared service site for both engines (legacy loop and
- * the engine=1 bridge instr hook). */
-void z80_service_output_hooks(word pc, byte a, byte c, byte e);
-
-// CP/M BDOS serial hooks — fired at PC == 0x0005.
-//   Out: C == 5 (L_WRITE), called with byte in E.  BDOS call proceeds normally
-//   after. In:  C == 3 (A_READ).  Called with no args; return value placed in
-//   A, BDOS call
-//        is suppressed (RET simulated).  Avoids blocking in BIOS AUXIN on plain
-//        CPC.
-using BdosSerialOutHook = std::function<void(uint8_t)>;
-using BdosSerialInHook = std::function<uint8_t()>;
-void z80_set_bdos_serial_out_hook(BdosSerialOutHook hook);
-void z80_set_bdos_serial_in_hook(BdosSerialInHook hook);
