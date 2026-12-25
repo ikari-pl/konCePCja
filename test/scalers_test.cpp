@@ -48,9 +48,6 @@ using Filter = void (*)(Uint8*, Uint32, Uint8*, Uint32, int, int);
 void t_scale2x(Uint8* s, Uint32 sp, Uint8* d, Uint32 dp, int w, int h) {
   filter_scale2x(s, sp, d, dp, w, h);
 }
-void t_ascale2x(Uint8* s, Uint32 sp, Uint8* d, Uint32 dp, int w, int h) {
-  filter_ascale2x(s, sp, d, dp, w, h);
-}
 void t_supereagle(Uint8* s, Uint32 sp, Uint8* d, Uint32 dp, int w, int h) {
   filter_supereagle(s, sp, d, dp, w, h);
 }
@@ -71,8 +68,8 @@ void run(Filter f, Img& in, Out& out) {
   f(in.bytes(), in.pitch(), out.bytes(), out.pitch(), in.w, in.h);
 }
 
-const Filter kAllFilters[] = {&t_scale2x,  &t_ascale2x, &t_supereagle, &t_tv2x,
-                              &t_bilinear, &t_bicubic,  &t_dotmatrix};
+const Filter kAllFilters[] = {&t_scale2x,  &t_supereagle, &t_tv2x,
+                              &t_bilinear, &t_bicubic,    &t_dotmatrix};
 
 }  // namespace
 
@@ -92,8 +89,7 @@ TEST(Scalers, FillsEntire2xOutput) {
 // neighbours equal -> no rule fires). TV2x/dot-matrix intentionally dim, so
 // they are excluded here and checked separately.
 TEST(Scalers, UniformFieldPreservedBySharpKernels) {
-  const Filter sharp[] = {&t_scale2x, &t_ascale2x, &t_supereagle, &t_bilinear,
-                          &t_bicubic};
+  const Filter sharp[] = {&t_scale2x, &t_supereagle, &t_bilinear, &t_bicubic};
   for (Filter f : sharp) {
     Img in(8, 8, kRed);
     Out out(in.w, in.h);

@@ -61,21 +61,15 @@ SDL_Surface* pub = nullptr;
 
 namespace {
 int devtools_panel_width = 0;
-}  // namespace
-namespace {
-int devtools_panel_height = 0;
-}  // namespace
-namespace {
-int devtools_cpc_height = 0;
-}  // namespace
 
-namespace {
+int devtools_panel_height = 0;
+
+int devtools_cpc_height = 0;
+
 SDL_Surface* topbar_surface = nullptr;
-}  // namespace
-namespace {
+
 int topbar_height = 0;
-}  // namespace
-namespace {
+
 int bottombar_height = 0;
 }  // namespace
 
@@ -104,20 +98,15 @@ static constexpr int RING_INDEX_MASK = 0x3;
 static constexpr int RING_DIRTY = 0x4;
 namespace {
 SDL_Surface* g_frontend = nullptr;  // plugin CPC source = copy dest
-}  // namespace
-namespace {
+
 SDL_Surface* g_cpc_ring[3] = {nullptr, nullptr, nullptr};
-}  // namespace
-namespace {
+
 std::atomic<int> g_ring_shared{2};  // published index | DIRTY
-}  // namespace
-namespace {
+
 int g_ring_write = 0;  // Z80-thread-private write (back_surface) index
-}  // namespace
-namespace {
+
 int g_ring_front = 1;  // render-thread-private last-read index
-}  // namespace
-namespace {
+
 bool g_ring_active = false;
 }  // namespace
 
@@ -213,8 +202,7 @@ void video_ring_shutdown() {
 #include <vector>
 namespace {
 std::mutex g_wss_mutex;
-}  // namespace
-namespace {
+
 std::string g_wss_pending_path;
 // Requests served, written or not: a waiter knows its file is complete.
 std::atomic<std::uint64_t> g_wss_taken{0};
@@ -400,12 +388,8 @@ bool video_load_rgba_thumbnail(const std::string& path,
   return true;
 }
 
-// Offscreen FBO-into-texture rendering used to be backed by an OpenGL
-// FBO cache (see Phase 7c.1b deletion).  After the GL plugins were
-// removed there's no GL context to host an FBO, so this entry point
-// is a stub returning 0 — callers (imgui_ui.cpp plotter canvas) have
-// a per-frame ImDrawList fallback for the case where no FBO texture
-// is available.
+// No backend draws into an off-screen texture: always 0, and the caller draws
+// its list directly.
 uintptr_t video_offscreen_texture(
     const char* /*key*/, int /*canvas_w*/, int /*canvas_h*/,
     size_t /*dirty_marker*/,
@@ -553,25 +537,15 @@ void direct_setpal(SDL_Color* c) {
 
 /* ------------------------------------------------------------------------------------
  */
-/* "Direct (GPU)" plugin — SDL3 GPU path, additive (P1.2b Phase 4)
+/* "Direct" plugin — the CPC picture through the SDL3 GPU blit pipeline
  * --------------------- */
 /* ------------------------------------------------------------------------------------
  */
-// A self-contained GPU variant of the Direct plugin.  Completely isolated
-// from direct_init / direct_flip_a / direct_flip_b / direct_close above:
-// no shared state, no dispatcher, no renaming.  Activated only when the
-// new plugin entry (added at the end of video_plugin_list) is selected
-// AND g_gpu.blit_pipeline is available (Metal today; Vulkan/D3D12 once
-// Phase 3b ships shader blobs).
+// On a backend without a blit pipeline gpu_direct_init() returns nullptr and
+// video_init() falls back to an SDL_Renderer style, then to headless.
 //
-// On non-GPU-capable backends gpu_direct_init returns nullptr and
-// video_init falls through its existing SDL_Renderer / headless chain.
-//
-// Design notes — these avoid the crash/deadlock failures from the first
-// Phase 4 attempt:
-//   - Command buffer is submitted in Phase A (gpu_flip_a).  The render
-//     loop's "skip video_display_b() on quit" optimisation therefore
-//     cannot leak an unsubmitted buffer.
+//   - The command buffer is submitted in flip (phase A, video_plugin.h), so a
+//     loop that skips flip_b on the way out leaves none behind.
 //   - Multi-viewport ENABLED — secondary windows are rendered by the
 //     renderer hooks we added to imgui_impl_sdlgpu3.cpp (ClaimWindowForGPU
 //     in Renderer_CreateWindow, AcquireSwapchain+RenderDrawData+Submit in
@@ -596,21 +570,23 @@ float koncpc_window_content_scale(SDL_Window* w) {
   return display_scale / density;
 }
 
-SDL_Surface* gpu_direct_init(video_plugin* t, int scale, bool fs) {
-  // HIGH_PIXEL_DENSITY: on a Retina display the GPU swapchain is created at the
-  // full backing pixel size (2x) instead of macOS upscaling a low-res drawable,
-  // so both ImGui and the CPC blit render crisply. The window size stays in
-  // logical points, so "1x" is the same physical size — just sharp. The
-  // CPC-blit viewport is scaled to the swapchain's pixel size in the flip
-  // below; ImGui handles its own framebuffer scale. (Point-space input mapping
-  // is unaffected.)
-  mainSDLWindow = SDL_CreateWindow(
+// The main window of every style. HIGH_PIXEL_DENSITY: on a Retina display the
+// picture and the UI are drawn at the display's own pixels instead of being
+// enlarged by macOS. The window size and the input stay in points; the flips
+// scale the picture's rectangle to pixels, and ImGui its own.
+SDL_Window* create_main_window(int scale, bool fs) {
+  SDL_Window* const window = SDL_CreateWindow(
       "konCePCja " VERSION_STRING, CPC_RENDER_WIDTH * scale,
       CPC_VISIBLE_SCR_HEIGHT * scale,
       (fs ? SDL_WINDOW_FULLSCREEN : 0) | koncpc_test_window_flags() |
           SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+  if (window) koncpc_test_window_apply(window);
+  return window;
+}
+
+SDL_Surface* gpu_direct_init(video_plugin* t, int scale, bool fs) {
+  mainSDLWindow = create_main_window(scale, fs);
   if (!mainSDLWindow) return nullptr;
-  koncpc_test_window_apply(mainSDLWindow);
 
   const int surface_width = CPC_RENDER_WIDTH;
   const int surface_height =
@@ -657,9 +633,7 @@ SDL_Surface* gpu_direct_init(video_plugin* t, int scale, bool fs) {
   LOG_INFO("Direct (GPU) plugin active — device created, blit pipeline ready");
   return vid;
 }
-}  // namespace
 
-namespace {
 void gpu_flip_a(video_plugin* t) {
   compute_scale(t, vid->w, vid->h);
 
@@ -698,8 +672,8 @@ void gpu_flip_a(video_plugin* t) {
     SDL_EndGPUCopyPass(copy);
   }
 
-  // 2. UI frame.  Unlike the GL path, we do NOT push the CPC image
-  //    into the ImGui background draw list for Classic mode — the
+  // 2. UI frame.  The CPC image is not pushed into the ImGui background
+  //    draw list for Classic mode — the
   //    manual blit below (step 5) is the authoritative path because it
   //    picks the right sampler (linear vs nearest) per scr_crt_aspect.
   //    For Docked mode the CPC Screen ImGui window pulls the texture
@@ -770,7 +744,6 @@ void gpu_flip_a(video_plugin* t) {
 
   // 6. SUBMIT IN PHASE A — avoids the quit-skip leak from the first attempt.
   SDL_SubmitGPUCommandBuffer(cmd);
-  g_gpu.pending_cmd = nullptr;
 
   // 7. Multi-viewport: render every secondary ImGui window.  The renderer
   //    hooks in imgui_impl_sdlgpu3.cpp acquire + submit one command buffer
@@ -778,21 +751,17 @@ void gpu_flip_a(video_plugin* t) {
   //    (already rendered above) so there's no double-render race.
   ui_host().render_detached_windows();
 }
-}  // namespace
 
-namespace {
 void gpu_flip_b([[maybe_unused]] video_plugin* t) {
   // Intentionally empty for the GPU plugin:
   //   - Command buffer was already submitted in gpu_flip_a.
   //   - ImGui multi-viewport is disabled, so no per-viewport work needed.
   // The render loop's "skip on quit" optimisation is therefore harmless.
 }
-}  // namespace
 
-namespace {
 void gpu_direct_close() {
   // Teardown order is critical — see the plan's teardown-order table.
-  // INVARIANT: no pending_cmd exists here (submitted in gpu_flip_a).
+  // No command buffer is open here: gpu_flip_a() submits its own.
 
   if (g_gpu.device) SDL_WaitForGPUIdle(g_gpu.device);
 
@@ -811,7 +780,7 @@ void gpu_direct_close() {
 
 /* ------------------------------------------------------------------------------------
  */
-/* "CRT Basic (GPU)" plugin — SDL3 GPU path (P1.2b Phase 6b)
+/* "CRT Basic (GPU)" plugin — SDL3 GPU path
  * --------------------------- */
 /* ------------------------------------------------------------------------------------
  */
@@ -821,27 +790,21 @@ void gpu_direct_close() {
 // texture through barrel distortion, scanline mixing, and an RGB
 // phosphor mask.  Uniforms (input_size, output_size) pushed per frame.
 //
-// MSL source only; SPIRV/DXBC deferred.  On non-Metal backends the
-// init returns nullptr and video_init falls through.
+// Metal, Vulkan and D3D12 have a shader; on another backend the init returns
+// nullptr and video_init() falls back.
 
 namespace {
 struct CrtBasicUniforms {
   float input_size[2];
   float output_size[2];
 };
-}  // namespace
 
-namespace {
 SDL_GPUShader* g_crt_basic_vertex_shader = nullptr;
-}  // namespace
-namespace {
-SDL_GPUShader* g_crt_basic_fragment_shader = nullptr;
-}  // namespace
-namespace {
-SDL_GPUGraphicsPipeline* g_crt_basic_pipeline = nullptr;
-}  // namespace
 
-namespace {
+SDL_GPUShader* g_crt_basic_fragment_shader = nullptr;
+
+SDL_GPUGraphicsPipeline* g_crt_basic_pipeline = nullptr;
+
 bool create_crt_basic_pipeline() {
   if (!g_gpu.device) return false;
   const char* driver = SDL_GetGPUDeviceDriver(g_gpu.device);
@@ -930,9 +893,7 @@ bool create_crt_basic_pipeline() {
   }
   return true;
 }
-}  // namespace
 
-namespace {
 void destroy_crt_basic_pipeline() {
   if (!g_gpu.device) return;
   if (g_crt_basic_pipeline) {
@@ -948,11 +909,9 @@ void destroy_crt_basic_pipeline() {
     g_crt_basic_vertex_shader = nullptr;
   }
 }
-}  // namespace
 
-namespace {
 SDL_Surface* crt_basic_gpu_init(video_plugin* t, int scale, bool fs) {
-  SDL_Surface* surf = gpu_direct_init(t, scale, fs);  // reuses Phase 4 setup
+  SDL_Surface* surf = gpu_direct_init(t, scale, fs);
   if (!surf) return nullptr;
   if (!create_crt_basic_pipeline()) {
     gpu_direct_close();
@@ -961,9 +920,7 @@ SDL_Surface* crt_basic_gpu_init(video_plugin* t, int scale, bool fs) {
   LOG_INFO("CRT Basic (GPU) plugin active");
   return surf;
 }
-}  // namespace
 
-namespace {
 void crt_basic_gpu_flip_a(video_plugin* t) {
   compute_scale(t, vid->w, vid->h);
 
@@ -1043,8 +1000,9 @@ void crt_basic_gpu_flip_a(video_plugin* t) {
       SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
 
       // Push uniforms.  input_size is CPC resolution (half the
-      // surface height because scanlines are doubled); output_size
-      // drives the RGB phosphor mask cell period.
+      // surface height because scanlines are doubled); output_size is the
+      // picture in drawn pixels, so that the phosphor mask keeps its cell
+      // size on a high-density display.
       CrtBasicUniforms uni{};
       uni.input_size[0] = static_cast<float>(vid->w);
       uni.input_size[1] =
@@ -1068,13 +1026,10 @@ void crt_basic_gpu_flip_a(video_plugin* t) {
 
   video_serve_window_screenshot();
   SDL_SubmitGPUCommandBuffer(cmd);
-  g_gpu.pending_cmd = nullptr;
 
   ui_host().render_detached_windows();
 }
-}  // namespace
 
-namespace {
 void crt_basic_gpu_close() {
   if (g_gpu.device) SDL_WaitForGPUIdle(g_gpu.device);
   destroy_crt_basic_pipeline();
@@ -1084,27 +1039,22 @@ void crt_basic_gpu_close() {
 
 /* ------------------------------------------------------------------------------------
  */
-/* "CRT Full (GPU)" plugin — SDL3 GPU port of crt_frag_full (Phase 6c)
+/* "CRT Full (GPU)" plugin — SDL3 GPU path
  * ----------------- */
 /* ------------------------------------------------------------------------------------
  */
 //
 // Same uniform struct as CRT Basic (input_size / output_size); the
-// additional curvature / scanline / mask / bloom / vignette knobs
-// (which the GL path passed as 5 float uniforms but always with the
-// same hard-coded values) are inlined as constants in the shader.
+// curvature / scanline / mask / bloom / vignette knobs are constants in
+// the shader.
 
 namespace {
 SDL_GPUShader* g_crt_full_vertex_shader = nullptr;
-}  // namespace
-namespace {
-SDL_GPUShader* g_crt_full_fragment_shader = nullptr;
-}  // namespace
-namespace {
-SDL_GPUGraphicsPipeline* g_crt_full_pipeline = nullptr;
-}  // namespace
 
-namespace {
+SDL_GPUShader* g_crt_full_fragment_shader = nullptr;
+
+SDL_GPUGraphicsPipeline* g_crt_full_pipeline = nullptr;
+
 bool create_crt_full_pipeline() {
   if (!g_gpu.device) return false;
   const char* driver = SDL_GetGPUDeviceDriver(g_gpu.device);
@@ -1191,9 +1141,7 @@ bool create_crt_full_pipeline() {
   }
   return true;
 }
-}  // namespace
 
-namespace {
 void destroy_crt_full_pipeline() {
   if (!g_gpu.device) return;
   if (g_crt_full_pipeline) {
@@ -1209,9 +1157,7 @@ void destroy_crt_full_pipeline() {
     g_crt_full_vertex_shader = nullptr;
   }
 }
-}  // namespace
 
-namespace {
 SDL_Surface* crt_full_gpu_init(video_plugin* t, int scale, bool fs) {
   SDL_Surface* surf = gpu_direct_init(t, scale, fs);
   if (!surf) return nullptr;
@@ -1327,13 +1273,10 @@ void crt_full_gpu_flip_a(video_plugin* t) {
 
   video_serve_window_screenshot();
   SDL_SubmitGPUCommandBuffer(cmd);
-  g_gpu.pending_cmd = nullptr;
 
   ui_host().render_detached_windows();
 }
-}  // namespace
 
-namespace {
 void crt_full_gpu_close() {
   if (g_gpu.device) SDL_WaitForGPUIdle(g_gpu.device);
   destroy_crt_full_pipeline();
@@ -1343,7 +1286,7 @@ void crt_full_gpu_close() {
 
 /* ------------------------------------------------------------------------------------
  */
-/* "CRT Lottes (GPU)" plugin — SDL3 GPU port of crt_frag_lottes (Phase 6d)
+/* "CRT Lottes (GPU)" plugin — SDL3 GPU path
  * ------------- */
 /* ------------------------------------------------------------------------------------
  */
@@ -1352,21 +1295,17 @@ void crt_full_gpu_close() {
 // sRGB-linear blending, curvature warp, slot mask.  Samples 11 input
 // pixels per output pixel (3-5-3 horizontal kernel × 3 scanlines), so
 // this is the heaviest of the three CRT tiers.  CPC texture is sampled
-// with NEAREST filtering (matches the GL path — the Gaussian kernel
-// does its own pixel-centre snapping via fetch()).
+// with NEAREST filtering: the Gaussian kernel does its own pixel-centre
+// snapping via fetch().
 // Uniforms identical to Basic/Full: { float2 input_size; float2 output_size; }.
 
 namespace {
 SDL_GPUShader* g_crt_lottes_vertex_shader = nullptr;
-}  // namespace
-namespace {
-SDL_GPUShader* g_crt_lottes_fragment_shader = nullptr;
-}  // namespace
-namespace {
-SDL_GPUGraphicsPipeline* g_crt_lottes_pipeline = nullptr;
-}  // namespace
 
-namespace {
+SDL_GPUShader* g_crt_lottes_fragment_shader = nullptr;
+
+SDL_GPUGraphicsPipeline* g_crt_lottes_pipeline = nullptr;
+
 bool create_crt_lottes_pipeline() {
   if (!g_gpu.device) return false;
   const char* driver = SDL_GetGPUDeviceDriver(g_gpu.device);
@@ -1453,9 +1392,7 @@ bool create_crt_lottes_pipeline() {
   }
   return true;
 }
-}  // namespace
 
-namespace {
 void destroy_crt_lottes_pipeline() {
   if (!g_gpu.device) return;
   if (g_crt_lottes_pipeline) {
@@ -1471,9 +1408,7 @@ void destroy_crt_lottes_pipeline() {
     g_crt_lottes_vertex_shader = nullptr;
   }
 }
-}  // namespace
 
-namespace {
 SDL_Surface* crt_lottes_gpu_init(video_plugin* t, int scale, bool fs) {
   SDL_Surface* surf = gpu_direct_init(t, scale, fs);
   if (!surf) return nullptr;
@@ -1589,13 +1524,10 @@ void crt_lottes_gpu_flip_a(video_plugin* t) {
 
   video_serve_window_screenshot();
   SDL_SubmitGPUCommandBuffer(cmd);
-  g_gpu.pending_cmd = nullptr;
 
   ui_host().render_detached_windows();
 }
-}  // namespace
 
-namespace {
 void crt_lottes_gpu_close() {
   if (g_gpu.device) SDL_WaitForGPUIdle(g_gpu.device);
   destroy_crt_lottes_pipeline();
@@ -1603,28 +1535,17 @@ void crt_lottes_gpu_close() {
 }
 }  // namespace
 
-// Previously: lightweight Direct ↔ CRT switch without re-creating the
-// GL context / ImGui backend.  After Phase 7b the legacy GL CRT plugins
-// are gone, so there's no pair of plugins this optimisation applies to
-// anymore — every scr_style change on the legacy GL path goes through a
-// full re-init.  Kept as a stub so kon_cpc_ja.cpp still links; returns
-// false to force the full-reinit path.
-bool video_try_lightweight_switch() { return false; }
-
 /* ------------------------------------------------------------------------------------
  */
-/* SDL_Renderer video plugin (D3D11 on Windows, no OpenGL required)
+/* SDL_Renderer video plugin (D3D11 on Windows)
  * ------------------- */
 /* ------------------------------------------------------------------------------------
  */
 namespace {
 void sdlr_close();
-}  // namespace
-namespace {
-void sdlr_swscale_close();
-}  // namespace
 
-namespace {
+void sdlr_swscale_close();
+
 // Present one SDL_Renderer frame: the CPC texture with the UI chrome over it.
 // In Classic layout the UI queues the CPC image as its background so its
 // windows draw on top; a host without chrome leaves it to us.
@@ -1640,7 +1561,12 @@ void sdlr_present(const video_plugin* t) {
   SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
   SDL_RenderClear(renderer);
   if (classic && !ui_drew_cpc) {
-    SDL_RenderTexture(renderer, cpc_sdl_texture, nullptr, &dst);
+    // `dst` is in points, the renderer draws in pixels.
+    float const density = SDL_GetWindowPixelDensity(mainSDLWindow);
+    float const scale = density > 0.0F ? density : 1.0F;
+    SDL_FRect const pixels{dst.x * scale, dst.y * scale, dst.w * scale,
+                           dst.h * scale};
+    SDL_RenderTexture(renderer, cpc_sdl_texture, nullptr, &pixels);
   }
   ui_host().renderer_draw(renderer);
 
@@ -1649,24 +1575,28 @@ void sdlr_present(const video_plugin* t) {
 
   SDL_RenderPresent(renderer);
 }
-}  // namespace
 
-namespace {
-SDL_Surface* sdlr_init(video_plugin* t, int scale, bool fs) {
-  mainSDLWindow =
-      SDL_CreateWindow("konCePCja " VERSION_STRING, CPC_RENDER_WIDTH * scale,
-                       CPC_VISIBLE_SCR_HEIGHT * scale,
-                       (fs ? SDL_WINDOW_FULLSCREEN : 0) |
-                           koncpc_test_window_flags() | SDL_WINDOW_RESIZABLE);
-  if (!mainSDLWindow) return nullptr;
-  koncpc_test_window_apply(mainSDLWindow);
-
+// The renderer of the SDL_Renderer styles, with video.vsync applied. Closes
+// the window when there is none.
+bool create_main_renderer() {
   renderer = SDL_CreateRenderer(mainSDLWindow, nullptr);
   if (!renderer) {
     SDL_DestroyWindow(mainSDLWindow);
     mainSDLWindow = nullptr;
-    return nullptr;
+    return false;
   }
+  if (!SDL_SetRenderVSync(renderer, CPC.scr_vsync != 0 ? 1 : 0)) {
+    LOG_INFO("video.vsync=" << CPC.scr_vsync
+                            << " is not possible here: " << SDL_GetError());
+  }
+  return true;
+}
+
+SDL_Surface* sdlr_init(video_plugin* t, int scale, bool fs) {
+  mainSDLWindow = create_main_window(scale, fs);
+  if (!mainSDLWindow) return nullptr;
+
+  if (!create_main_renderer()) return nullptr;
 
   // UI chrome on the SDL_Renderer (no detached windows on this backend).
   if (!ui_host().renderer_attach(mainSDLWindow, renderer,
@@ -1707,9 +1637,7 @@ SDL_Surface* sdlr_init(video_plugin* t, int scale, bool fs) {
   compute_scale(t, surface_width, surface_height);
   return vid;
 }
-}  // namespace
 
-namespace {
 void sdlr_flip(video_plugin* t) {
   // Recompute display area each frame (handles window resize, 4:3 aspect)
   compute_scale(t, vid->w, vid->h);
@@ -1724,9 +1652,7 @@ void sdlr_flip(video_plugin* t) {
 
   sdlr_present(t);
 }
-}  // namespace
 
-namespace {
 void sdlr_close() {
   ui_host().renderer_detach();
   if (cpc_sdl_texture) {
@@ -1753,20 +1679,10 @@ void sdlr_close() {
  * -------------------------------------------------------- */
 namespace {
 SDL_Surface* sdlr_swscale_init(video_plugin* t, int scale, bool fs) {
-  mainSDLWindow =
-      SDL_CreateWindow("konCePCja " VERSION_STRING, CPC_RENDER_WIDTH * scale,
-                       CPC_VISIBLE_SCR_HEIGHT * scale,
-                       (fs ? SDL_WINDOW_FULLSCREEN : 0) |
-                           koncpc_test_window_flags() | SDL_WINDOW_RESIZABLE);
+  mainSDLWindow = create_main_window(scale, fs);
   if (!mainSDLWindow) return nullptr;
-  koncpc_test_window_apply(mainSDLWindow);
 
-  renderer = SDL_CreateRenderer(mainSDLWindow, nullptr);
-  if (!renderer) {
-    SDL_DestroyWindow(mainSDLWindow);
-    mainSDLWindow = nullptr;
-    return nullptr;
-  }
+  if (!create_main_renderer()) return nullptr;
 
   // UI chrome on the SDL_Renderer (no detached windows on this backend).
   if (!ui_host().renderer_attach(mainSDLWindow, renderer,
@@ -1845,9 +1761,7 @@ SDL_Surface* sdlr_swscale_init(video_plugin* t, int scale, bool fs) {
   using_sdl_renderer = true;
   return pub;
 }
-}  // namespace
 
-namespace {
 void sdlr_swscale_blit(video_plugin* t) {
   SDL_BlitSurface(scaled, nullptr, vid, nullptr);
 
@@ -1855,9 +1769,7 @@ void sdlr_swscale_blit(video_plugin* t) {
 
   sdlr_present(t);
 }
-}  // namespace
 
-namespace {
 void sdlr_swscale_close() {
   sdlr_close();
   if (scaled) {
@@ -1892,21 +1804,15 @@ SDL_Surface* headless_init(video_plugin* t, int /*scale*/, bool /*fs*/) {
   }
   return vid;
 }
-}  // namespace
 
-namespace {
 void headless_setpal(SDL_Color* /*c*/) {
   // palette stored in CPC colours array; no GPU upload needed
 }
-}  // namespace
 
-namespace {
 void headless_flip(video_plugin* /*t*/) {
   // no-op: nothing to present in headless mode
 }
-}  // namespace
 
-namespace {
 void headless_close() {
   if (vid) {
     SDL_DestroySurface(vid);
@@ -1933,58 +1839,6 @@ void headless_close() {
  *
  * Only exposed for testing purposes. Shouldn't be used outside of video.cpp
  */
-namespace {
-// NOLINTNEXTLINE(readability-non-const-parameter): pointer written through a
-// cast or passed to a non-const callee
-void compute_rects(SDL_Rect* src, SDL_Rect* dst, Uint8 half_pixels) {
-  // Software scaling filter output is 2× the render surface
-  int const surface_width = CPC_RENDER_WIDTH * 2;
-  int const surface_height =
-      half_pixels ? CPC_VISIBLE_SCR_HEIGHT * 2 : CPC_VISIBLE_SCR_HEIGHT * 4;
-  /* initialise the source rect to full source */
-  src->x = 0;
-  src->y = 0;
-  src->w = pub->w;
-  src->h = pub->h;
-
-  dst->x = (scaled->w - surface_width) / 2,
-  dst->y = (scaled->h - surface_height) / 2;
-  dst->w = scaled->w;
-  dst->h = scaled->h;
-
-  int dw = (src->w * 2) - dst->w;
-  /* the src width is too big */
-  if (dw > 0) {
-    // To ensure src is not bigger than dst for odd widths.
-    dw += 1;
-    src->w -= dw / 2;
-    src->x += dw / 4;
-
-    dst->x = 0;
-    dst->w = scaled->w;
-  } else {
-    dst->w = surface_width;
-  }
-  int dh = (src->h * 2) - dst->h;
-  /* the src height is too big */
-  if (dh > 0) {
-    // To ensure src is not bigger than dst for odd heights.
-    dh += 1;
-    src->h -= dh / 2;
-    src->y += dh / 4;
-
-    dst->y = 0;
-    dst->h = scaled->h;
-  } else {
-    // Without this -=, the bottom of the screen has line with random pixels.
-    // With this, they are black instead which is slightly better.
-    // Investigating where this comes from and how to avoid it would be nice!
-    src->h -= 2 * 2;
-    dst->h = surface_height;
-  }
-}
-}  // namespace
-
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 // Test seam for compute_scale(): where the CPC image lands inside the window
@@ -1993,10 +1847,6 @@ void compute_rects(SDL_Rect* src, SDL_Rect* dst, Uint8 half_pixels) {
 // translation units/tests; internal linkage would break the link
 void compute_scale_for_tests(video_plugin* t, int w, int h) {
   compute_scale(t, w, h);
-}
-
-void compute_rects_for_tests(SDL_Rect* src, SDL_Rect* dst, Uint8 half_pixels) {
-  compute_rects(src, dst, half_pixels);
 }
 
 // Scale factor table shared with compute_scale and Options combo.
@@ -2030,14 +1880,7 @@ bool compute_window_size(int& out_w, int& out_h) {
   window_size_for_factor(video_scale_factors[CPC.scr_scale], out_w, out_h);
   return true;
 }
-}  // namespace
 
-// The docked-devtools side panel setters/getters that used to live here died
-// with the legacy renderer integration — the ImGui viewport windows own that
-// surface now. The devtools_panel_* variables stay: compute_window_size still
-// folds them into the main-window geometry.
-
-namespace {
 // Deadline until which chrome-driven resizes are skipped, holding the window
 // at its current size while the chrome settles or rescales.  At a fixed
 // scr_scale compute_scale() crops and centres the CPC image, keeping it
@@ -2259,21 +2102,23 @@ void video_set_bottombar(int height) {
 
 int video_get_bottombar_height() { return bottombar_height; }
 
-// Phase A: common software-scaler blit — only SDL_Renderer plugins reach
-// this entry point now (the GL swscale plugins were deleted in Phase 7c.1b;
-// the GPU swscale plugins use seagle_gpu_flip / scale2x_gpu_flip / etc.
-// which call gpu_flip_a directly).
 namespace {
-void swscale_blit_a(video_plugin* t) {
-  if (using_sdl_renderer) {
-    sdlr_swscale_blit(t);
-  }
-  // No else branch — the GL upload + ImGui render path was deleted in
-  // Phase 7c.1b along with the corresponding GL plugins.
+// The whole picture in `pub`, twice its size, into `scaled`. The filters stay
+// inside the picture at its edges.
+template <auto filter>
+void scale_picture() {
+  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
+  filter(static_cast<Uint8*>(pub->pixels), pub->pitch,
+         static_cast<Uint8*>(scaled->pixels), scaled->pitch, pub->w, pub->h);
+  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
 }
-}  // namespace
 
-namespace {
+template <auto filter>
+void swscale_sdlr_flip(video_plugin* t) {
+  scale_picture<filter>();
+  if (using_sdl_renderer) sdlr_swscale_blit(t);
+}
+
 void swscale_setpal(SDL_Color* c) {
   if (SDL_Palette* pal = SDL_GetSurfacePalette(scaled)) {
     SDL_SetPaletteColors(pal, c, 0, 32);
@@ -2286,193 +2131,19 @@ void swscale_setpal(SDL_Color* c) {
 
 /* ------------------------------------------------------------------------------------
  */
-/* Super eagle video plugin
- * ----------------------------------------------------------- */
-/* ------------------------------------------------------------------------------------
- */
-
-/* 2X SAI Filter */
-namespace {
-void seagle_flip(video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src;
-  SDL_Rect dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_supereagle(static_cast<Uint8*>(pub->pixels) +
-                        ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                    pub->pitch,
-                    static_cast<Uint8*>(scaled->pixels) +
-                        ((2 * dst.x) + (dst.y * scaled->pitch)),
-                    scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_blit_a(t);
-}
-}  // namespace
-
-/* ------------------------------------------------------------------------------------
- */
-/* Scale2x video plugin
- * --------------------------------------------------------------- */
-/* ------------------------------------------------------------------------------------
- */
-namespace {
-void scale2x_flip([[maybe_unused]] video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src;
-  SDL_Rect dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_scale2x(static_cast<Uint8*>(pub->pixels) +
-                     ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                 pub->pitch,
-                 static_cast<Uint8*>(scaled->pixels) +
-                     ((2 * dst.x) + (dst.y * scaled->pitch)),
-                 scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_blit_a(t);
-}
-}  // namespace
-
-/* ------------------------------------------------------------------------------------
- */
-/* ascale2x video plugin
- * --------------------------------------------------------------- */
-/* ------------------------------------------------------------------------------------
- */
-namespace {
-void ascale2x_flip([[maybe_unused]] video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src;
-  SDL_Rect dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_ascale2x(static_cast<Uint8*>(pub->pixels) +
-                      ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                  pub->pitch,
-                  static_cast<Uint8*>(scaled->pixels) +
-                      ((2 * dst.x) + (dst.y * scaled->pitch)),
-                  scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_blit_a(t);
-}
-}  // namespace
-
-/* ------------------------------------------------------------------------------------
- */
-/* tv2x video plugin
- * ------------------------------------------------------------------ */
-/* ------------------------------------------------------------------------------------
- */
-namespace {
-void tv2x_flip([[maybe_unused]] video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src;
-  SDL_Rect dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_tv2x(static_cast<Uint8*>(pub->pixels) +
-                  ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-              pub->pitch,
-              static_cast<Uint8*>(scaled->pixels) +
-                  ((2 * dst.x) + (dst.y * scaled->pitch)),
-              scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_blit_a(t);
-}
-}  // namespace
-
-/* ------------------------------------------------------------------------------------
- */
-/* Software bilinear video plugin
- * ----------------------------------------------------- */
-/* ------------------------------------------------------------------------------------
- */
-namespace {
-void swbilin_flip([[maybe_unused]] video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src;
-  SDL_Rect dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_bilinear(static_cast<Uint8*>(pub->pixels) +
-                      ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                  pub->pitch,
-                  static_cast<Uint8*>(scaled->pixels) +
-                      ((2 * dst.x) + (dst.y * scaled->pitch)),
-                  scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_blit_a(t);
-}
-}  // namespace
-
-/* ------------------------------------------------------------------------------------
- */
-/* Software bicubic video plugin
- * ------------------------------------------------------ */
-/* ------------------------------------------------------------------------------------
- */
-namespace {
-void swbicub_flip([[maybe_unused]] video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src;
-  SDL_Rect dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_bicubic(static_cast<Uint8*>(pub->pixels) +
-                     ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                 pub->pitch,
-                 static_cast<Uint8*>(scaled->pixels) +
-                     ((2 * dst.x) + (dst.y * scaled->pitch)),
-                 scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_blit_a(t);
-}
-}  // namespace
-
-/* ------------------------------------------------------------------------------------
- */
-/* Dot matrix video plugin
- * ------------------------------------------------------------ */
-/* ------------------------------------------------------------------------------------
- */
-namespace {
-void dotmat_flip([[maybe_unused]] video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src;
-  SDL_Rect dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_dotmatrix(static_cast<Uint8*>(pub->pixels) +
-                       ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                   pub->pitch,
-                   static_cast<Uint8*>(scaled->pixels) +
-                       ((2 * dst.x) + (dst.y * scaled->pitch)),
-                   scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_blit_a(t);
-}
-}  // namespace
-
-/* ------------------------------------------------------------------------------------
- */
-/* GPU variants of the swscale family (P1.2b Phase 5)
+/* GPU variants of the software-scaled styles
  * --------------------------------- */
 /* ------------------------------------------------------------------------------------
  */
 //
-// Same CPU-side pixel filters as their GL counterparts (scale2x_flip etc.),
-// but the final blit + ImGui render happens through the SDL_GPU path built
-// in Phase 4 rather than OpenGL.  This requires the GPU blit pipeline, so
-// activation falls back to SDL_Renderer on backends without shader blobs
-// (same semantics as Direct (GPU)).
-//
-// The CPU filter functions (filter_scale2x, filter_seagle, etc.) are reused
-// verbatim — they only touch the `scaled` / `pub` SDL surfaces and don't
-// care which renderer displays the result.
+// The same CPU filters as the SDL_Renderer variants, with the result drawn by
+// gpu_flip_a(). On a backend without the blit pipeline the init returns
+// nullptr and video_init() falls back.
 
 namespace {
 SDL_Surface* swscale_gpu_init(video_plugin* t, int scale, bool fs) {
-  mainSDLWindow =
-      SDL_CreateWindow("konCePCja " VERSION_STRING, CPC_RENDER_WIDTH * scale,
-                       CPC_VISIBLE_SCR_HEIGHT * scale,
-                       (fs ? SDL_WINDOW_FULLSCREEN : 0) |
-                           koncpc_test_window_flags() | SDL_WINDOW_RESIZABLE);
+  mainSDLWindow = create_main_window(scale, fs);
   if (!mainSDLWindow) return nullptr;
-  koncpc_test_window_apply(mainSDLWindow);
 
   const int surface_width = CPC_RENDER_WIDTH;
   const int surface_height =
@@ -2495,8 +2166,7 @@ SDL_Surface* swscale_gpu_init(video_plugin* t, int scale, bool fs) {
   // disabled, but the call is harmless and keeps both GPU inits consistent).
   video_gpu_set_main_present_mode(CPC.scr_vsync != 0);
 
-  // UI chrome on the SDL_GPU device — viewports disabled (see Phase 4
-  // rationale).
+  // UI chrome on the SDL_GPU device — no detached windows here.
   if (!ui_host().gpu_attach(mainSDLWindow, /*viewports=*/false,
                             koncpc_window_content_scale(mainSDLWindow))) {
     video_gpu_shutdown();
@@ -2570,18 +2240,14 @@ SDL_Surface* swscale_gpu_init(video_plugin* t, int scale, bool fs) {
 }
 }  // namespace
 
-// GPU variant of swscale_blit_a: convert scaled(16bpp) → vid(RGBA32) via
-// SDL_BlitSurface, then reuse gpu_flip_a (Phase 4) to upload + render +
-// submit.  gpu_flip_a uses g_gpu.cpc_tex_{w,h} which match the 2x surface
-// dims we gave video_gpu_init above.
+// Converts `scaled` (16 bpp) into `vid` (RGBA32) and lets gpu_flip_a() upload
+// and draw it; video_gpu_init() was given the doubled size.
 namespace {
 void swscale_gpu_blit_a(video_plugin* t) {
   SDL_BlitSurface(scaled, nullptr, vid, nullptr);
   gpu_flip_a(t);
 }
-}  // namespace
 
-namespace {
 void swscale_gpu_close() {
   if (g_gpu.device) SDL_WaitForGPUIdle(g_gpu.device);
 
@@ -2604,121 +2270,10 @@ void swscale_gpu_close() {
     mainSDLWindow = nullptr;
   }
 }
-}  // namespace
 
-// Per-filter Phase A functions — each runs its CPU filter into `scaled`,
-// then hands off to swscale_gpu_blit_a.  The filter setup is copied
-// verbatim from the matching GL flip to keep the additive pattern
-// (the existing GL flip functions are untouched).
-
-namespace {
-void seagle_gpu_flip(video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src, dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_supereagle(static_cast<Uint8*>(pub->pixels) +
-                        ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                    pub->pitch,
-                    static_cast<Uint8*>(scaled->pixels) +
-                        ((2 * dst.x) + (dst.y * scaled->pitch)),
-                    scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_gpu_blit_a(t);
-}
-}  // namespace
-
-namespace {
-void scale2x_gpu_flip(video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src, dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_scale2x(static_cast<Uint8*>(pub->pixels) +
-                     ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                 pub->pitch,
-                 static_cast<Uint8*>(scaled->pixels) +
-                     ((2 * dst.x) + (dst.y * scaled->pitch)),
-                 scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_gpu_blit_a(t);
-}
-}  // namespace
-
-namespace {
-void ascale2x_gpu_flip(video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src, dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_ascale2x(static_cast<Uint8*>(pub->pixels) +
-                      ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                  pub->pitch,
-                  static_cast<Uint8*>(scaled->pixels) +
-                      ((2 * dst.x) + (dst.y * scaled->pitch)),
-                  scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_gpu_blit_a(t);
-}
-}  // namespace
-
-namespace {
-void tv2x_gpu_flip(video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src, dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_tv2x(static_cast<Uint8*>(pub->pixels) +
-                  ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-              pub->pitch,
-              static_cast<Uint8*>(scaled->pixels) +
-                  ((2 * dst.x) + (dst.y * scaled->pitch)),
-              scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_gpu_blit_a(t);
-}
-}  // namespace
-
-namespace {
-void swbilin_gpu_flip(video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src, dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_bilinear(static_cast<Uint8*>(pub->pixels) +
-                      ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                  pub->pitch,
-                  static_cast<Uint8*>(scaled->pixels) +
-                      ((2 * dst.x) + (dst.y * scaled->pitch)),
-                  scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_gpu_blit_a(t);
-}
-}  // namespace
-
-namespace {
-void swbicub_gpu_flip(video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src, dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_bicubic(static_cast<Uint8*>(pub->pixels) +
-                     ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                 pub->pitch,
-                 static_cast<Uint8*>(scaled->pixels) +
-                     ((2 * dst.x) + (dst.y * scaled->pitch)),
-                 scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
-  swscale_gpu_blit_a(t);
-}
-}  // namespace
-
-namespace {
-void dotmat_gpu_flip(video_plugin* t) {
-  if (SDL_MUSTLOCK(scaled)) SDL_LockSurface(scaled);
-  SDL_Rect src, dst;
-  compute_rects(&src, &dst, t->half_pixels);
-  filter_dotmatrix(static_cast<Uint8*>(pub->pixels) +
-                       ((2 * src.x) + (src.y * pub->pitch)) + (pub->pitch),
-                   pub->pitch,
-                   static_cast<Uint8*>(scaled->pixels) +
-                       ((2 * dst.x) + (dst.y * scaled->pitch)),
-                   scaled->pitch, src.w, src.h);
-  if (SDL_MUSTLOCK(scaled)) SDL_UnlockSurface(scaled);
+template <auto filter>
+void swscale_gpu_flip(video_plugin* t) {
+  scale_picture<filter>();
   swscale_gpu_blit_a(t);
 }
 }  // namespace
@@ -2750,12 +2305,9 @@ video_plugin video_headless_plugin() {
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
 // translation units/tests; internal linkage would break the link
 std::vector<video_plugin> video_plugin_list = {
-    // Phase 7c.1b: GL plugins deleted.  The "Direct" / swscale family entries
-    // below now point at the SDL3 GPU implementations (formerly named "Direct
-    // (GPU)" / "Super eagle (GPU)" / etc.).  Names kept short so existing UI
-    // labels and external references (scripts, configs) continue to work.
-    // Hardware flip variants are the same as software ones since switch to
-    // SDL2.
+    // scr_style is an index into this list: append at the end and keep every
+    // place. Hidden entries stay for configurations that name them; the
+    // Advanced Scale2x ones draw as Scale2x.
     /* Name                     Hidden Init func          Palette func     Flip
        func (phase A)    Close func           Half size  X, Y offsets   X, Y
        scale  width, height  Flip B (phase B: viewports+swap) */
@@ -2767,34 +2319,46 @@ std::vector<video_plugin> video_plugin_list = {
      gpu_direct_close, 1, 0, 0, 0, 0, 0, 0, gpu_flip_b},
     {"Double size", true, gpu_direct_init, direct_setpal, gpu_flip_a,
      gpu_direct_close, 0, 0, 0, 0, 0, 0, 0, gpu_flip_b},
-    {"Super eagle", false, swscale_gpu_init, swscale_setpal, seagle_gpu_flip,
-     swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0, gpu_flip_b},
-    {"Scale2x", false, swscale_gpu_init, swscale_setpal, scale2x_gpu_flip,
-     swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0, gpu_flip_b},
-    {"Advanced Scale2x", false, swscale_gpu_init, swscale_setpal,
-     ascale2x_gpu_flip, swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0, gpu_flip_b},
-    {"TV 2x", false, swscale_gpu_init, swscale_setpal, tv2x_gpu_flip,
-     swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0, gpu_flip_b},
+    {"Super eagle", false, swscale_gpu_init, swscale_setpal,
+     swscale_gpu_flip<filter_supereagle>, swscale_gpu_close, 1, 0, 0, 0, 0, 0,
+     0, gpu_flip_b},
+    {"Scale2x", false, swscale_gpu_init, swscale_setpal,
+     swscale_gpu_flip<filter_scale2x>, swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0,
+     gpu_flip_b},
+    {"Advanced Scale2x", true, swscale_gpu_init, swscale_setpal,
+     swscale_gpu_flip<filter_scale2x>, swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0,
+     gpu_flip_b},
+    {"TV 2x", false, swscale_gpu_init, swscale_setpal,
+     swscale_gpu_flip<filter_tv2x>, swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0,
+     gpu_flip_b},
     {"Software bilinear", false, swscale_gpu_init, swscale_setpal,
-     swbilin_gpu_flip, swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0, gpu_flip_b},
+     swscale_gpu_flip<filter_bilinear>, swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0,
+     gpu_flip_b},
     {"Software bicubic", false, swscale_gpu_init, swscale_setpal,
-     swbicub_gpu_flip, swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0, gpu_flip_b},
-    {"Dot matrix", false, swscale_gpu_init, swscale_setpal, dotmat_gpu_flip,
-     swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0, gpu_flip_b},
+     swscale_gpu_flip<filter_bicubic>, swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0,
+     gpu_flip_b},
+    {"Dot matrix", false, swscale_gpu_init, swscale_setpal,
+     swscale_gpu_flip<filter_dotmatrix>, swscale_gpu_close, 1, 0, 0, 0, 0, 0, 0,
+     gpu_flip_b},
     /* SDL_Renderer plugins — use D3D11 on Windows, Metal on macOS, GL on Linux.
-       No OpenGL context required; no multi-viewport support. flip_b is null. */
+       No multi-viewport support. flip_b is null. */
     {"Direct (SDL)", false, sdlr_init, direct_setpal, sdlr_flip, sdlr_close, 1,
      0, 0, 0, 0, 0, 0, nullptr},
-    {"Super eagle (SDL)", false, sdlr_swscale_init, swscale_setpal, seagle_flip,
-     sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0, nullptr},
-    {"Scale2x (SDL)", false, sdlr_swscale_init, swscale_setpal, scale2x_flip,
-     sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0, nullptr},
-    {"TV 2x (SDL)", false, sdlr_swscale_init, swscale_setpal, tv2x_flip,
-     sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0, nullptr},
-    {"Bilinear (SDL)", false, sdlr_swscale_init, swscale_setpal, swbilin_flip,
-     sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0, nullptr},
-    {"Bicubic (SDL)", false, sdlr_swscale_init, swscale_setpal, swbicub_flip,
-     sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0, nullptr},
+    {"Super eagle (SDL)", false, sdlr_swscale_init, swscale_setpal,
+     swscale_sdlr_flip<filter_supereagle>, sdlr_swscale_close, 1, 0, 0, 0, 0, 0,
+     0, nullptr},
+    {"Scale2x (SDL)", false, sdlr_swscale_init, swscale_setpal,
+     swscale_sdlr_flip<filter_scale2x>, sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0,
+     nullptr},
+    {"TV 2x (SDL)", false, sdlr_swscale_init, swscale_setpal,
+     swscale_sdlr_flip<filter_tv2x>, sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0,
+     nullptr},
+    {"Bilinear (SDL)", false, sdlr_swscale_init, swscale_setpal,
+     swscale_sdlr_flip<filter_bilinear>, sdlr_swscale_close, 1, 0, 0, 0, 0, 0,
+     0, nullptr},
+    {"Bicubic (SDL)", false, sdlr_swscale_init, swscale_setpal,
+     swscale_sdlr_flip<filter_bicubic>, sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0,
+     nullptr},
     /* CRT (GPU) — SDL3 GPU CRT shader plugins.  Metal + Vulkan + D3D12
        backends. */
     {"CRT Basic", false, crt_basic_gpu_init, direct_setpal,
@@ -2805,12 +2369,10 @@ std::vector<video_plugin> video_plugin_list = {
     {"CRT Lottes", false, crt_lottes_gpu_init, direct_setpal,
      crt_lottes_gpu_flip_a, crt_lottes_gpu_close, 1, 0, 0, 0, 0, 0, 0,
      gpu_flip_b},
-    // SDL_Renderer fallbacks for the two styles the section above forgot —
-    // their flip kernels existed unreferenced (GCC -Werror=unused-function
-    // caught the gap). Appended at the END: scr_style indices are positional,
-    // inserting mid-table would shift every later style in existing configs.
-    {"Advanced Scale2x (SDL)", false, sdlr_swscale_init, swscale_setpal,
-     ascale2x_flip, sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0, nullptr},
-    {"Dot matrix (SDL)", false, sdlr_swscale_init, swscale_setpal, dotmat_flip,
-     sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0, nullptr},
+    {"Advanced Scale2x (SDL)", true, sdlr_swscale_init, swscale_setpal,
+     swscale_sdlr_flip<filter_scale2x>, sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0,
+     nullptr},
+    {"Dot matrix (SDL)", false, sdlr_swscale_init, swscale_setpal,
+     swscale_sdlr_flip<filter_dotmatrix>, sdlr_swscale_close, 1, 0, 0, 0, 0, 0,
+     0, nullptr},
 };
