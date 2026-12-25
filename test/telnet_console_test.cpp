@@ -129,6 +129,32 @@ TEST_F(TelnetConsoleTest, AnHttpRequestIsClosedAndNotTyped) {
   net::close_socket(s);
 }
 
+// A page's https request opens with a TLS handshake, which carries the host
+// name the page chose.
+TEST_F(TelnetConsoleTest, ATlsHandshakeIsClosedAndNotTyped) {
+  net::Socket const s = connect();
+  ASSERT_NE(net::kInvalidSocket, s);
+  send(s, std::string_view("\x16\x03\x01\x00\x10\x01\x00\x00\x0c\x03\x03"
+                           "name.test",
+                           20));
+  bool closed = false;
+  (void)read(s, 1000, &closed);
+  EXPECT_TRUE(closed);
+  console_.drain_input();
+  EXPECT_EQ(0U, g_autotype_queue.remaining());
+  net::close_socket(s);
+}
+
+// A telnet client that sends each key by itself ends a line with CR NUL.
+TEST_F(TelnetConsoleTest, ReturnFromATelnetClientIsTyped) {
+  net::Socket const s = connect();
+  ASSERT_NE(net::kInvalidSocket, s);
+  send(s, std::string_view("\r\0", 2));
+  EXPECT_TRUE(typed());
+  EXPECT_EQ(1U, g_autotype_queue.remaining());
+  net::close_socket(s);
+}
+
 #ifndef _WIN32
 // A peer that resets its connection makes the console's next write fail. The
 // process must outlive that: a plain write() raised SIGPIPE.

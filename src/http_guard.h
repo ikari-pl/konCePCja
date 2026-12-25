@@ -54,4 +54,18 @@ inline bool is_foreign_to_ipc(std::string_view line) {
          line.find('\0') != std::string_view::npos;
 }
 
+// `text` is the first data of a connection and holds a NUL byte that no telnet
+// client sends: Return is CR NUL there, and an option negotiation (WILL, WONT,
+// DO or DONT, 0xFB to 0xFE) can name option 0. Any other NUL marks a binary
+// protocol, as in is_foreign_to_ipc().
+inline bool is_binary_handshake(std::string_view text) {
+  for (auto at = text.find('\0'); at != std::string_view::npos;
+       at = text.find('\0', at + 1)) {
+    if (at == 0) return true;
+    auto const before = static_cast<unsigned char>(text[at - 1]);
+    if (before != '\r' && (before < 0xFB || before > 0xFE)) return true;
+  }
+  return false;
+}
+
 }  // namespace http_guard

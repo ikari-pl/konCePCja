@@ -265,7 +265,8 @@ void TelnetConsole::run() {
         std::string_view const text(reinterpret_cast<const char*>(buf),
                                     r.bytes);
         if (first_read &&
-            http_guard::is_request_line(text.substr(0, text.find('\n')))) {
+            (http_guard::is_request_line(text.substr(0, text.find('\n'))) ||
+             http_guard::is_binary_handshake(text))) {
           drop_client();
           continue;
         }

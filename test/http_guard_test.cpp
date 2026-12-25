@@ -42,4 +42,15 @@ TEST(HttpGuard, BrowserHeadersAndBinaryDataAreForeignToIpc) {
   EXPECT_FALSE(http_guard::is_foreign_to_ipc("hostname"));
 }
 
+TEST(HttpGuard, ABinaryHandshakeIsToldFromATelnetClient) {
+  EXPECT_TRUE(http_guard::is_binary_handshake("\x16\x03\x01\x02\x0a\x01\0"sv));
+  EXPECT_TRUE(http_guard::is_binary_handshake("\0\x01\0\x08!\x12\xa4\x42"sv));
+  EXPECT_TRUE(http_guard::is_binary_handshake("\r\0a\0"sv));
+  // Return in character mode, "WILL BINARY, DO BINARY", plain text.
+  EXPECT_FALSE(http_guard::is_binary_handshake("\r\0"sv));
+  EXPECT_FALSE(http_guard::is_binary_handshake("\xff\xfb\0\xff\xfd\0"sv));
+  EXPECT_FALSE(http_guard::is_binary_handshake("cat\r\n"sv));
+  EXPECT_FALSE(http_guard::is_binary_handshake(""sv));
+}
+
 }  // namespace
