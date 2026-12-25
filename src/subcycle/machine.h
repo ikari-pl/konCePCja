@@ -674,6 +674,7 @@ class Machine {
   uint8_t wk_row_ext_ = 0xFF;  // last committed ay.row_ext
   uint8_t exp_bit(const void* self) const;
   void tick_expansions(const Bus& in, Bus& out);
+  // Paged in, or armed by STOP and waiting for the NMI fetch.
   bool mf2_paged_in() const;
   bool wk_prt_ran_ = false;    // an I/O write last cycle: show its end
   uint64_t wk_prt_skip_ = 0;   // printer cycles skipped since its last tick
