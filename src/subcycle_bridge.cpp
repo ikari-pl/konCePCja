@@ -1456,7 +1456,7 @@ void bench_slice_begin(Bridge& b) {
     fdc_media_move_image(b.machine.fdc(), unit, disc->data());
   }
   for (const int d : {0, 1}) {
-    (void)d;
+    if (!b.ide_img[d].empty()) b.machine.symbiface_detach_ide(d);
   }
   b.benching = true;
 }
