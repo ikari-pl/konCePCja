@@ -90,6 +90,7 @@ emulator:
 
 ```
 brew install freetype zlib libpng cmake
+scripts/apply-sdl-patches.sh
 cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON \
   -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
   -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
@@ -113,6 +114,7 @@ sudo apt-get install g++ make pkg-config cmake \
   libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdrm-dev \
   libgbm-dev libdecor-0-dev libasound2-dev libpulse-dev \
   libpipewire-0.3-dev libudev-dev libdbus-1-dev
+scripts/apply-sdl-patches.sh
 cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON \
   -DSDL_STATIC=OFF -DCMAKE_C_FLAGS=-Wno-error=incompatible-pointer-types \
   -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
