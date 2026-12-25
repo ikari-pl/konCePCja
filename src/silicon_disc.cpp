@@ -14,7 +14,8 @@ SiliconDisc g_silicon_disc;
 
 namespace {
 constexpr size_t kHeader = 8;  // of a Silicon Disc file
-}
+constexpr uint8_t kVersion = 1;
+}  // namespace
 
 void silicon_disc_init(SiliconDisc& sd) {
   if (sd.data) return;                         // already allocated
@@ -36,7 +37,7 @@ void silicon_disc_clear(SiliconDisc& sd) {
 bool silicon_disc_save(const SiliconDisc& sd, const std::string& path) {
   if (!sd.data) return false;
   // Header: "KSDX" + version byte + 3 reserved bytes
-  std::vector<uint8_t> file = {'K', 'S', 'D', 'X', 1, 0, 0, 0};
+  std::vector<uint8_t> file = {'K', 'S', 'D', 'X', kVersion, 0, 0, 0};
   file.insert(file.end(), sd.data, sd.data + SILICON_DISC_SIZE);
   return disc_replace_file(path, file);
 }
@@ -46,7 +47,7 @@ bool silicon_disc_load(SiliconDisc& sd, const std::string& path) {
   std::vector<uint8_t> file;
   if (!disc_read_file(path, file)) return false;
   if (file.size() < kHeader + SILICON_DISC_SIZE ||
-      memcmp(file.data(), "KSDX", 4) != 0)
+      memcmp(file.data(), "KSDX", 4) != 0 || file[4] != kVersion)
     return false;
   memcpy(sd.data, file.data() + kHeader, SILICON_DISC_SIZE);
   return true;
