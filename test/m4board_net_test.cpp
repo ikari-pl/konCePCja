@@ -77,10 +77,9 @@ struct Listener {
   int port = 0;
   Listener() {
     net::startup();
-    for (port = 42700; port < 42800; port++) {
-      socket = net::listen_loopback(port, 4);
-      if (socket != net::kInvalidSocket) return;
-    }
+    net::ListenResult const r = net::listen_ipv4("127.0.0.1", 0, 4);
+    socket = r.socket;
+    port = r.port;
   }
   ~Listener() {
     net::close_socket(socket);
