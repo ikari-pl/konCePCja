@@ -5985,15 +5985,16 @@ std::optional<EmuFrameResult> emu_headless_turn() {
 // to the render thread. Used only in non-headless (GUI) mode; headless calls
 // emu_run_frame() from the main loop.
 //
-// For each whole frame (hand_frame_to_render, before the pacer's wait):
-//   1. Calls video_ring_publish() — publishes the frame + advances back_surface
+// For each whole frame (emu_hand_frame_to_render, before the pacer's wait):
+//   1. Calls video_ring_publish(), if the frame was converted for the window —
+//      publishes the frame + advances back_surface
 //   2. Calls g_frame_signal.signal_ready() — wakes the render thread (no wait)
 // The render thread reads the latest published buffer independently and never
 // blocks the Z80.
-namespace {
+
 // The finished frame to the render thread; emu_run_frame() calls it before it
 // waits for the frame's deadline.
-void hand_frame_to_render() {
+void emu_hand_frame_to_render() {
   // Drive LED state and FPS text. The sub-cycle FDC Device is the only FDC.
   HostStatusView status;
   subcycle_bridge_disk_leds(status.drive_a_led, status.drive_b_led);
@@ -6009,9 +6010,11 @@ void hand_frame_to_render() {
   // Finalise the write buffer (ASIC sprites must be drawn before publish)
   // then publish it to the ring and advance back_surface to a free buffer.
   // The Z80 keeps writing the new buffer; the render thread reads the
-  // published one.  On a skipped frame nothing is published (the previous
-  // frame stays current) and the same write buffer is reused next frame.
-  if (!CPC.skip_rendering) {
+  // published one.  A frame that was not converted (frameskip, or an unpaced
+  // run between two blits) is not in the buffer, which still holds an earlier
+  // picture: nothing is published, the previous frame stays current and the
+  // same write buffer is reused next frame.
+  if (!g_frame_unblitted) {
     back_surface = video_ring_publish();
   }
 
@@ -6025,6 +6028,7 @@ void hand_frame_to_render() {
   g_render_wait_accum += host_perf_counter() - render_wait_t0;
 }
 
+namespace {
 // A paused window keeps showing the last frame published. If the machine
 // stopped on one that was not converted (unpaced, or frameskip), show it. Runs
 // before the runner reports itself idle: until then the frame is its own.
@@ -6050,7 +6054,7 @@ void z80_thread_main() {
     EmuFrameTurn const turn(/*idle_after=*/false, show_unblitted_frame);
     if (!turn.entered()) continue;  // a pause landed; idle again
 
-    EmuFrameResult const result = emu_run_frame(hand_frame_to_render);
+    EmuFrameResult const result = emu_run_frame(emu_hand_frame_to_render);
     // Half a frame is not shown.
     if (result != EmuFrameResult::kFrameComplete) g_frame_unblitted = false;
 

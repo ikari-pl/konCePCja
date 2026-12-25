@@ -6,6 +6,7 @@
 
 #include "emu_frame.h"
 
+#include <SDL3/SDL.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -20,16 +21,19 @@
 
 #include "autotype.h"
 #include "host_clock.h"
+#include "host_surface.h"
 #include "keyboard_manager.h"
 #include "koncepcja.h"
 #include "quit_policy.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "symbiface.h"
+#include "video_host.h"
 #include "z80_view.h"
 
 extern t_CPC CPC;
 extern t_z80regs z80;
+extern HostSurface* back_surface;
 extern std::atomic<dword> dwFrameCountOverall;
 
 namespace {
@@ -241,6 +245,35 @@ TEST_F(EmuFramePacingTest, APictureIsHandedOverBeforeThePacersWait) {
   }
   EXPECT_EQ(g_handed_over, 4);
   EXPECT_EQ(g_slept_before_hand_over, 0U);
+}
+
+// Unpaced, only some frames are converted for the window. The others leave an
+// earlier picture in the write buffer, and publishing that would step the
+// window back in time.
+TEST_F(EmuFramePacingTest, OnlyAConvertedFrameIsPublished) {
+  constexpr uint32_t kStale = 0x00123456;
+  SDL_Surface* const saved = back_surface;
+  SDL_Surface* const front =
+      SDL_CreateSurface(384, 272, SDL_PIXELFORMAT_XRGB8888);
+  ASSERT_NE(front, nullptr);
+  back_surface = video_ring_init(front);
+  CPC.limit_speed = 0;
+  int published = 0;
+  int stale = 0;
+  for (int i = 0; i < 20000 && published < 4; ++i) {
+    SDL_Surface* const written = back_surface;
+    SDL_FillSurfaceRect(written, nullptr, kStale);
+    EXPECT_EQ(EmuFrameResult::kFrameComplete,
+              emu_run_frame(emu_hand_frame_to_render));
+    if (back_surface == written) continue;
+    ++published;
+    if (*static_cast<const uint32_t*>(written->pixels) == kStale) ++stale;
+  }
+  video_ring_shutdown();
+  SDL_DestroySurface(front);
+  back_surface = saved;
+  EXPECT_EQ(published, 4);
+  EXPECT_EQ(stale, 0);
 }
 
 TEST_F(EmuFramePacingTest, FrameskipOffNeverSkips) {

@@ -27,6 +27,12 @@ enum class EmuFrameResult : std::uint8_t {
 // breakpoint cut short is not handed over.
 EmuFrameResult emu_run_frame(void (*hand_over)() = nullptr);
 
+#ifdef KONCPC_SDL
+// The GUI's `hand_over`: publishes the frame to the video ring if it was
+// converted for the window, and wakes the render thread.
+void emu_hand_frame_to_render();
+#endif
+
 // One frame turn of the frame runner (the GUI's Z80 thread, or the -H main
 // thread), and its half of the handshake with CpcPauseLease (beads-b0bj). A
 // pauser stores g_emu_paused=true, then waits for g_z80_idle; the runner
