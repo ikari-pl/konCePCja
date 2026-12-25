@@ -2652,6 +2652,7 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   // are not pure (z80_bp_should_fire increments hit_count, so pass counts
   // would double-count) and z80_probe_exec_should_break republishes the PC.
   // A hit that breaks is recorded here and handed to the sync unre-evaluated.
+  const uint64_t frame_first_master = b.machine.master_cycle();
   bool spliced = false;    // did a filtered hit force a mid-frame re-entry?
   bool completed = false;  // did the frame run to its end?
   for (int guard = 0; guard < kMaxProbeContinues; ++guard) {
@@ -2703,11 +2704,12 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
 
   blit_fb(b, dst);
 
-  if (limit) {  // drift-corrected 50 Hz deadline (the emulation's only pacer)
+  if (limit) {  // drift-corrected deadline (the emulation's only pacer)
     const uint64_t freq = host_perf_frequency();
     uint64_t now = host_perf_counter();
     pacing_thread(b, true, (now - frame_start) * 1000000ULL / freq);
-    const uint64_t release = b.pacer.arrive(now, freq);
+    const uint64_t release = b.pacer.arrive(
+        now, freq, b.machine.master_cycle() - frame_first_master);
     const uint64_t sleep_start = now;
     while (now < release) {
       const uint64_t remaining_ms = (release - now) * 1000 / freq;

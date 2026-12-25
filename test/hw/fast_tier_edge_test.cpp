@@ -211,3 +211,37 @@ TEST(FastTierEdge, APaletteWriteAtAnHsyncFallWaitsForTheNextLine) {
                   0x00, 0x18, 0xF5});  // NOP : JR LD (HL),A (129 us)
   expect_same_pictures(rom, 20, /*plus=*/true);
 }
+
+// With VSYNC moved off the screen a call runs two frames' worth of cycles, the
+// same number on every tier: the host charges the frame for them.
+TEST(FastTierEdge, AFrameWithoutVsyncIsAsLongAsPerCycle) {
+  Rom rom;
+  rom.put(kBody, {0xFB,                // EI
+                  0x01, 0x07, 0xBC,    // LD BC,&BC07
+                  0xED, 0x49,          // OUT (C),C
+                  0x01, 0x7F, 0xBD,    // LD BC,&BD7F
+                  0xED, 0x49,          // OUT (C),C
+                  0x76, 0x18, 0xFD});  // HALT : JR HALT
+  Side fast, wake;
+  fast.start(rom, Tier::Fast, /*plus=*/false);
+  wake.start(rom, Tier::Wake, /*plus=*/false);
+  if (HasFatalFailure()) return;
+  const auto run = [](Side& s) {
+    const uint64_t before = s.m.master_cycle();
+    s.frame();
+    return s.m.master_cycle() - before;
+  };
+  constexpr uint64_t kWhole = 2 * uint64_t{subcycle::kMasterPerFrame};
+  for (int f = 0; f < 12; ++f) {
+    const uint64_t fast_ran = run(fast);
+    const uint64_t wake_ran = run(wake);
+    if (f < 4) continue;  // the program is still setting up
+    ASSERT_EQ(wake_ran, kWhole) << "frame " << f;
+    ASSERT_EQ(fast_ran, kWhole) << "frame " << f;
+  }
+  const size_t common = std::min(fast.audio.size(), wake.audio.size());
+  EXPECT_TRUE(
+      std::equal(fast.audio.begin(),
+                 fast.audio.begin() + static_cast<std::ptrdiff_t>(common),
+                 wake.audio.begin()));
+}

@@ -1104,17 +1104,12 @@ int Machine::run_wake_us(VideoRegs& vr, uint32_t target, bool& vsync_seen) {
 
 void Machine::fs_advance_chars(uint64_t target) {
   if (target <= fs_chars_) return;
-  // Frame-length guard: a real frame is VSYNC-cut well before kMaxFastChars.
-  // Overshooting it means no frame boundary is coming this batch (the
-  // post-reset no-VSYNC window, where a HALT with interrupts off free-runs the
-  // char clock). Clamp and raise fs_bail_ so the batch loop stops and the
-  // caller finishes the frame per-cycle — without this the walk below (and
-  // fs_audio_steps at the exit) run billions of iterations and exhaust memory.
-  if (target > kMaxFastChars) {
-    target = kMaxFastChars;
-    fs_bail_ = true;
-    if (target <= fs_chars_) return;
-  }
+  // No VSYNC cut this batch short of the frame's length bound (a program that
+  // moved it off the screen, or the window after a reset): stop at the next
+  // instruction, the caller runs the rest per-cycle up to the exact bound. An
+  // instruction or a HALT hop still gets all its chars here, or the CRTC would
+  // fall behind the CPU.
+  if (target >= fs_char_limit_) fs_bail_ = true;
   uint32_t const n = static_cast<uint32_t>(target - fs_chars_);
   if (fs_pend_tail_ + n > fs_pend_cap_) {
     size_t cap = fs_pend_cap_ != 0 ? fs_pend_cap_ * 2 : 4096;
@@ -1249,8 +1244,7 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   // The strobe reaches the GA on the master that brings it char j's HSYNC
   // edges, and ga_tick takes the edges first: every write comes after char j.
   fs_advance_chars(j + 1);  // through char j (GA edges + mode stamps ride)
-  fs_render_below(j);       // cells < j see the pre-write world (no-op when
-                            // the early path already drew them)
+  fs_render_below(j);       // cells < j see the pre-write world
   fs_audio_steps(j + 1);    // sound steps 0..j pre-op (an AY op with T1 in
                             // µs j takes effect at step j+1)
 
@@ -1292,18 +1286,18 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
     asic_fast_io_write(&adev_, port, val,
                        static_cast<int>(((rel_t1 & 3) * 4) + kFastPhaseIo));
   PpiAyLines lines{};
+  if (ppi_fast_io_write(&pdev_, port, val, &lines) != 0) {
+    // Relay the AY line change as one event (edge semantics shared with the
+    // per-cycle ay_bus). The tape motor level reaches the idle deck through
+    // the exit bus synthesis — the deck is gated idle under Fast.
+    psg_fast_lines(&sdev_, lines.bdir, lines.bc1, lines.da);
+  }
   // The GA decodes the write on every master of the strobe, which /WAIT
   // stretches over char j+1's edges. Only the line counter's reset (RMR bit 4)
   // shows it: an HSYNC that falls there is counted and cleared again.
   if ((port & 0xC000) == 0x4000 && (val & 0xD0) == 0x90) {
     fs_advance_chars(j + 2);
     ga_fast_io_write(&gdev_, port, val);
-  }
-  if (ppi_fast_io_write(&pdev_, port, val, &lines) != 0) {
-    // Relay the AY line change as one event (edge semantics shared with the
-    // per-cycle ay_bus). The tape motor level reaches the idle deck through
-    // the exit bus synthesis — the deck is gated idle under Fast.
-    psg_fast_lines(&sdev_, lines.bdir, lines.bc1, lines.da);
   }
   if ((port & 0x0480) == 0) {  // FDC select (A10 = 0, A7 = 0)
     fs_fdc_to((4 * rel_t1) + 2);
@@ -1442,16 +1436,16 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
       m->fs_advance_chars(j + 1);
       m->fs_render_below(j);
     }
-  // Char j's edges came before the strobe: a line that starts here has
-  // latched its scroll, sprites and palette already.
-  if (m->fs_pend_tail_ > m->fs_pend_head_)
-    video_batch_take_edges(&m->vdev_, &m->fs_pend_buf_[m->fs_pend_head_]);
     mem_fast_write(&m->mdev_, addr, val);
     return;
   }
   const uint64_t j = (now - m->fs_t0_) / 4;
   m->fs_advance_chars(j + 1);
   m->fs_render_below(j);
+  // Char j's edges came before the strobe: a line that starts here has
+  // latched its scroll, sprites and palette already.
+  if (m->fs_pend_tail_ > m->fs_pend_head_)
+    video_batch_take_edges(&m->vdev_, &m->fs_pend_buf_[m->fs_pend_head_]);
   asic_fast_mem_write(  // claims: guard == page_claim
       &m->adev_, addr, val,
       static_cast<int>((((now - m->fs_t0_) & 3) * 4) + kFastPhaseMem));
@@ -1493,13 +1487,14 @@ uint8_t Machine::fsb_int_ack(void* ctx, uint64_t now) {
   return vector;
 }
 
-bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
+bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   // ENTRY CONTRACT (checked by the caller): the Z80 sits at a clean boundary
   // (z80_batch_ready) with the committed bus at clk.phase == 0, every device
   // per-cycle-synced. Anchor the CPU grid here, even after a bus grant
   // has paused the executed T-state count for part of a microsecond.
   fs_t0_ = z80_batch_tstates(&zdev_);
   fs_chars_ = fs_cells_ = 0;
+  fs_char_limit_ = static_cast<uint64_t>(budget / 16) - kFastTailChars;
   fs_audio_steps_ = fs_audio_accs_ = 0;
   fs_fdc_done_ = fs_prt_done_ = 0;
   fs_pend_head_ = fs_pend_tail_ = 0;
@@ -1899,11 +1894,14 @@ void Machine::run_frame() {
     // clocks down; anchoring there would put the batch one master early.
     if (fast_pending && z80_batch_ready(&zdev_) != 0 &&
         board_.bus.clk.phase == 0 && board_.bus.clk.cpu) {
-      if (run_frame_fast(vr, target)) {  // the frame completed batched
-        fast_frames_run_++;
+      fast_pending = false;  // one batch a frame — finish per-cycle after it
+      const uint64_t before = board_.master_cycles;
+      if (bound - i > 2 * kFastTailChars * 16 &&
+          run_frame_fast(vr, target, bound - i)) {
+        fast_frames_run_++;  // the frame completed batched
         break;
       }
-      fast_pending = false;  // could not engage — finish per-cycle
+      i += static_cast<long>(board_.master_cycles - before);
     }
 #endif
 #ifndef SOLDERED

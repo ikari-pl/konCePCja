@@ -50,13 +50,12 @@ namespace subcycle {
 constexpr int kFbWidth = 768;
 constexpr int kFbHeight = 272;
 constexpr long kMasterPerFrame = 16000000L / 50;
-// Char = 16 master cycles (1 MHz char clock). The Fast batch runs one frame,
-// cut by a VSYNC edge; if none arrives (e.g. the post-reset window before the
-// firmware reprograms the CRTC — a HALT with interrupts off then free-runs with
-// no frame boundary) the batch must not run away. Cap it at the SAME span the
-// per-cycle path allows a single run_frame (kMasterPerFrame*2 masters ÷ 16),
-// then bail to per-cycle. A real frame VSYNC-cuts well under this (~20k chars).
-constexpr uint64_t kMaxFastChars = (kMasterPerFrame * 2) / 16;
+// Char = 16 master cycles (1 MHz char clock). A VSYNC ends a frame; with none
+// (R7 past the last line, or the window after a reset) run_frame() returns
+// after two frames' worth of cycles. The Fast batch stops this many chars
+// short of that, more than a HALT hop and an instruction take, and the frame
+// ends per-cycle on the very cycle every other tier ends it.
+constexpr long kFastTailChars = 160;
 constexpr long kPsgHz = 1000000;
 constexpr long kAudioHz = 44100;
 // PSG output units -> int16 (psg_output.h: kPsgChannelPeak).
@@ -683,6 +682,7 @@ class Machine {
   bool fast_valid_ = false;  // canonical composition, ASIC dormant (recompose)
   uint64_t fs_t0_ = 0;       // z80 tstates at entry (≡ 0 mod 4 on the grid)
   uint64_t fs_chars_ = 0;    // eager CRTC+GA position (µs since entry)
+  uint64_t fs_char_limit_ = 0;  // the batch stops here if no VSYNC cut it
   uint64_t fs_cells_ = 0;    // lazy renderer position
   // Audio rides two counters with the ACCUMULATE trailing the STEP by up to
   // one: chan_level changes only at sound steps, so unit k's accumulate is
@@ -747,7 +747,7 @@ class Machine {
   // Run the frame's remainder under the Fast tier from a clean entry point.
   // Returns false when the board must finish the frame, including a
   // handover before a DMA enable.
-  bool run_frame_fast(VideoRegs& vr, uint32_t target);
+  bool run_frame_fast(VideoRegs& vr, uint32_t target, long budget);
 
   struct Tap {
     uint16_t addr;
