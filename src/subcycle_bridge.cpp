@@ -518,7 +518,10 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   }
   pgx_plug(b);  // the PicoGX save channel, when enabled
   b.amsdos = read_file(CPC.rom_path + "/amsdos.rom");
-  b.machine.attach_amsdos(b.amsdos.data(), b.amsdos.size());
+  // A Plus cartridge brings its own AMSDOS (page 3, behind ROM number 7), so
+  // the bundled image must not be fitted over it.
+  const bool plus_cart = model == 3 && pbCartridgeImage != nullptr;
+  if (!plus_cart) b.machine.attach_amsdos(b.amsdos.data(), b.amsdos.size());
   // Expansion ROM slots the USER asked for ([rom] slotNN, the ROMs dialog,
   // IPC `rom load`). Without this the board's roms[] stays empty and every
   // fitted board — ParaDOS, Utopia, Maxam — falls back to BASIC, so |HELP
@@ -531,8 +534,12 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // below and can legitimately not happen, and they free their image on their
   // own schedule, which would leave the board reading freed memory.
   for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
-    if (!CPC.rom_file[slot].empty() && memmap_ROM[slot] != nullptr)
-      b.machine.attach_rom(slot, memmap_ROM[slot]);
+    if (CPC.rom_file[slot].empty() || memmap_ROM[slot] == nullptr) continue;
+    // The stock configuration names amsdos.rom in slot 7 for every model.
+    if (plus_cart && slot == 7 && b.amsdos.size() == 0x4000 &&
+        std::memcmp(memmap_ROM[slot], b.amsdos.data(), 0x4000) == 0)
+      continue;
+    b.machine.attach_rom(slot, memmap_ROM[slot]);
   }
   if (!CPC.rom_mf2.empty()) {  // Multiface II (multiface-device.md §6)
     b.mf2rom = read_file(CPC.rom_path + "/" + CPC.rom_mf2);
