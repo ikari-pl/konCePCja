@@ -6,10 +6,10 @@
 
 #include "plotter.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <sstream>
 #include <string>
 
 #include "log.h"
@@ -38,7 +38,10 @@ std::string xml_escape(const std::string& s) {
         out += "&quot;";
         break;
       default:
-        out += c;
+        // XML 1.0 allows no control character but these, escaped or not.
+        if (static_cast<unsigned char>(c) >= 0x20 || c == '\t' || c == '\n' ||
+            c == '\r')
+          out += c;
         break;
     }
   }
@@ -56,15 +59,10 @@ void HpglPlotter::reset() {
   pen_down_ = false;
   selected_pen_ = 0;
   line_type_ = -1;
-  p1_x_ = 0;
-  p1_y_ = 0;
-  p2_x_ = HPGL_MAX_X;
-  p2_y_ = HPGL_MAX_Y;
+  pattern_percent_ = plotter_page::kPatternPercent;
+  default_p1p2();
   scaling_active_ = false;
-  win_x1_ = 0;
-  win_y1_ = 0;
-  win_x2_ = HPGL_MAX_X;
-  win_y2_ = HPGL_MAX_Y;
+  default_window();
   char_width_ = 0.187f;
   char_height_ = 0.269f;
   char_dir_run_ = 1;
@@ -96,31 +94,36 @@ void HpglPlotter::feed_byte(uint8_t byte) {
     return;
   }
 
-  // Accumulate command bytes; semicolon terminates.
-  // NOTE: real HP-GL also terminates a command when the next two-letter
-  // mnemonic begins (letter-terminator mode). That is not implemented here;
-  // drivers that omit semicolons between commands (e.g. "PA0,0LBFoo\x03")
-  // will misparse. The DDHP7470.PRL driver emits properly ';'-terminated
-  // commands so this is sufficient for V1.
+  // Accumulate command bytes. A semicolon ends a command, and so does the
+  // first letter of the next one ("PA0,0LBFoo\x03").
+  auto const run_command = [this] {
+    if (!cmd_buf_.empty()) process_command(cmd_buf_);
+    cmd_buf_.clear();
+  };
+  auto const upper = [this](size_t i) {
+    return toupper(static_cast<unsigned char>(cmd_buf_[i]));
+  };
   if (c == ';') {
-    if (!cmd_buf_.empty()) {
-      process_command(cmd_buf_);
+    run_command();
+  } else if (c >= 0x20) {  // skip control chars
+    bool const letter = isalpha(static_cast<unsigned char>(c)) != 0;
+    // DT and SM take the character after them, whatever it is
+    bool const takes_any =
+        cmd_buf_.size() == 2 && ((upper(0) == 'D' && upper(1) == 'T') ||
+                                 (upper(0) == 'S' && upper(1) == 'M'));
+    if (cmd_buf_.size() >= 2 && letter && !takes_any) run_command();
+    // Skip separators before a command and between its two letters, and what
+    // an ESC. sequence (".I81;;17:") leaves behind its last ';'
+    if (cmd_buf_.empty() && !letter && c != '.') return;
+    if (cmd_buf_.size() == 1 && (c == ' ' || c == ',')) return;
+    cmd_buf_ += c;
+    // LB (Label) has no ';' terminator — label text follows the two-letter
+    // mnemonic directly, terminated by the label terminator (default
+    // ETX=0x03). Switch to label mode as soon as the mnemonic is complete.
+    if (cmd_buf_.size() == 2 && upper(0) == 'L' && upper(1) == 'B') {
+      in_label_ = true;
+      label_buf_.clear();
       cmd_buf_.clear();
-    }
-  } else if (c >= 0x20 || c == '\r' || c == '\n') {
-    // Skip control chars except CR/LF (used in some drivers as whitespace)
-    if (c != '\r' && c != '\n') {
-      cmd_buf_ += c;
-      // LB (Label) has no ';' terminator — label text follows the two-letter
-      // mnemonic directly, terminated by the label terminator (default
-      // ETX=0x03). Switch to label mode as soon as the mnemonic is complete.
-      if (cmd_buf_.size() == 2 &&
-          toupper(static_cast<unsigned char>(cmd_buf_[0])) == 'L' &&
-          toupper(static_cast<unsigned char>(cmd_buf_[1])) == 'B') {
-        in_label_ = true;
-        label_buf_.clear();
-        cmd_buf_.clear();
-      }
     }
   }
 }
@@ -128,20 +131,9 @@ void HpglPlotter::feed_byte(uint8_t byte) {
 void HpglPlotter::parse_params(const std::string& params,
                                std::vector<float>& out) {
   out.clear();
-  if (params.empty()) return;
-  std::istringstream ss(params);
-  std::string token;
-  while (std::getline(ss, token, ',')) {
-    // Trim whitespace
-    size_t const start = token.find_first_not_of(" \t");
-    if (start == std::string::npos) continue;
-    token = token.substr(start);
-    try {
-      out.push_back(std::stof(token));
-    } catch (const std::invalid_argument&) {
-    } catch (const std::out_of_range&) {
-    }
-  }
+  const char* pos = params.c_str();
+  float v = 0;
+  while (plotter_page::next_param(&pos, &v)) out.push_back(v);
 }
 
 void HpglPlotter::process_command(const std::string& cmd) {
@@ -232,19 +224,43 @@ void HpglPlotter::move_to(float x, float y) {
   if (pen_down_ && selected_pen_ > 0) {
     PlotSegment seg;
     seg.type = PlotPrimitive::Line;
-    seg.pen = selected_pen_;
     seg.x1 = pen_x_;
     seg.y1 = pen_y_;
     seg.x2 = x;
     seg.y2 = y;
-    seg.line_type = line_type_;
-    segments_.push_back(seg);
+    draw(seg);
   }
   pen_x_ = x;
   pen_y_ = y;
 }
 
+void HpglPlotter::draw(PlotSegment seg) {
+  seg.pen = selected_pen_;
+  seg.line_type = line_type_;
+  if (line_type_ >= 0) {
+    seg.pattern_len =
+        std::hypot(p2_x_ - p1_x_, p2_y_ - p1_y_) * pattern_percent_ / 100.0f;
+  }
+  plotter_page::clip(
+      plotter_page::Window{win_x1_, win_y1_, win_x2_, win_y2_}, seg,
+      [this](const PlotSegment& part) { segments_.push_back(part); });
+}
+
 // ── Command handlers ──────────────────────────────────────────────────
+
+void HpglPlotter::default_p1p2() {
+  p1_x_ = plotter_page::kP1X;
+  p1_y_ = plotter_page::kP1Y;
+  p2_x_ = plotter_page::kP2X;
+  p2_y_ = plotter_page::kP2Y;
+}
+
+void HpglPlotter::default_window() {
+  win_x1_ = 0;
+  win_y1_ = 0;
+  win_x2_ = HPGL_MAX_X;
+  win_y2_ = HPGL_MAX_Y;
+}
 
 void HpglPlotter::cmd_IN() {
   pen_down_ = false;
@@ -252,15 +268,10 @@ void HpglPlotter::cmd_IN() {
   pen_x_ = 0;
   pen_y_ = 0;
   line_type_ = -1;
-  p1_x_ = 0;
-  p1_y_ = 0;
-  p2_x_ = HPGL_MAX_X;
-  p2_y_ = HPGL_MAX_Y;
+  pattern_percent_ = plotter_page::kPatternPercent;
+  default_p1p2();
   scaling_active_ = false;
-  win_x1_ = 0;
-  win_y1_ = 0;
-  win_x2_ = HPGL_MAX_X;
-  win_y2_ = HPGL_MAX_Y;
+  default_window();
   char_width_ = 0.187f;
   char_height_ = 0.269f;
   char_dir_run_ = 1;
@@ -270,7 +281,9 @@ void HpglPlotter::cmd_IN() {
 }
 
 void HpglPlotter::cmd_DF() {
+  default_window();
   line_type_ = -1;
+  pattern_percent_ = plotter_page::kPatternPercent;
   scaling_active_ = false;
   char_width_ = 0.187f;
   char_height_ = 0.269f;
@@ -324,20 +337,19 @@ void HpglPlotter::cmd_CI(const std::vector<float>& p) {
   if (selected_pen_ > 0) {
     PlotSegment seg;
     seg.type = PlotPrimitive::Circle;
-    seg.pen = selected_pen_;
     seg.x1 = pen_x_;
     seg.y1 = pen_y_;
     seg.radius = std::abs(radius);
-    seg.line_type = line_type_;
-    segments_.push_back(seg);
+    draw(seg);
   }
 }
 
 void HpglPlotter::cmd_AA(const std::vector<float>& p) {
   if (p.size() < 3) return;
-  float const cx = tx(p[0]);
-  float const cy = ty(p[1]);
-  float const sweep = p[2];
+  arc_to(tx(p[0]), ty(p[1]), p[2]);
+}
+
+void HpglPlotter::arc_to(float cx, float cy, float sweep) {
   float const dx = pen_x_ - cx;
   float const dy = pen_y_ - cy;
   float const radius = std::sqrt((dx * dx) + (dy * dy));
@@ -345,14 +357,12 @@ void HpglPlotter::cmd_AA(const std::vector<float>& p) {
   if (selected_pen_ > 0 && radius > 0) {
     PlotSegment seg;
     seg.type = PlotPrimitive::Arc;
-    seg.pen = selected_pen_;
     seg.x1 = cx;
     seg.y1 = cy;
     seg.radius = radius;
     seg.start_angle = start;
     seg.sweep_angle = sweep;
-    seg.line_type = line_type_;
-    segments_.push_back(seg);
+    draw(seg);
   }
   // Move pen to arc endpoint
   float const end_angle = (start + sweep) * static_cast<float>(M_PI) / 180.0f;
@@ -363,28 +373,26 @@ void HpglPlotter::cmd_AA(const std::vector<float>& p) {
 void HpglPlotter::cmd_AR(const std::vector<float>& p) {
   if (p.size() < 3) return;
   // Convert relative center to absolute
-  std::vector<float> abs_p = {pen_x_ + p[0], pen_y_ + p[1], p[2]};
-  if (p.size() > 3) abs_p.push_back(p[3]);
-  cmd_AA(abs_p);
+  arc_to(pen_x_ + dtx(p[0]), pen_y_ + dty(p[1]), p[2]);
 }
 
 void HpglPlotter::cmd_EA(const std::vector<float>& p) {
   if (p.size() < 2) return;
-  float const x2 = tx(p[0]);
-  float const y2 = ty(p[1]);
+  edge_rect(tx(p[0]), ty(p[1]));
+}
+
+void HpglPlotter::edge_rect(float x2, float y2) {
   if (selected_pen_ > 0) {
     float const x1 = pen_x_;
     float const y1 = pen_y_;
     auto add_line = [&](float ax, float ay, float bx, float by) {
       PlotSegment seg;
       seg.type = PlotPrimitive::Line;
-      seg.pen = selected_pen_;
       seg.x1 = ax;
       seg.y1 = ay;
       seg.x2 = bx;
       seg.y2 = by;
-      seg.line_type = line_type_;
-      segments_.push_back(seg);
+      draw(seg);
     };
     add_line(x1, y1, x2, y1);
     add_line(x2, y1, x2, y2);
@@ -395,29 +403,38 @@ void HpglPlotter::cmd_EA(const std::vector<float>& p) {
 
 void HpglPlotter::cmd_ER(const std::vector<float>& p) {
   if (p.size() < 2) return;
-  std::vector<float> const abs_p = {pen_x_ + p[0], pen_y_ + p[1]};
-  cmd_EA(abs_p);
+  edge_rect(pen_x_ + dtx(p[0]), pen_y_ + dty(p[1]));
 }
 
 void HpglPlotter::cmd_LT(const std::vector<float>& p) {
-  line_type_ = p.empty() ? -1 : static_cast<int>(p[0]);
+  if (p.empty() || p[0] < 0) {
+    line_type_ = -1;
+  } else if (p[0] < 7) {  // any other number changes nothing
+    line_type_ = static_cast<int>(p[0]);
+    pattern_percent_ =
+        p.size() < 2 ? plotter_page::kPatternPercent
+                     : std::clamp(p[1], 0.0f, plotter_page::kPatternPercentMax);
+  }
 }
 
 void HpglPlotter::cmd_LB(const std::string& text) {
-  if (text.empty() || selected_pen_ == 0) return;
-  PlotSegment seg;
-  seg.type = PlotPrimitive::Label;
-  seg.pen = selected_pen_;
-  seg.x1 = pen_x_;
-  seg.y1 = pen_y_;
-  seg.text = text;
-  seg.line_type = line_type_;
-  segments_.push_back(seg);
-  // Advance pen position by text width (approximate)
-  float const char_w_units =
-      char_width_ * HPGL_UNITS_PER_MM * 10.0f;  // cm → mm → units
-  pen_x_ += char_w_units * text.size() * char_dir_run_;
-  pen_y_ += char_w_units * text.size() * char_dir_rise_;
+  if (selected_pen_ == 0) return;
+  plotter_page::LabelStyle const style{char_width_, char_height_, char_dir_run_,
+                                       char_dir_rise_};
+  plotter_page::lay_out_label(
+      plotter_page::Window{win_x1_, win_y1_, win_x2_, win_y2_}, style,
+      text.data(), text.size(), &pen_x_, &pen_y_,
+      [&](float x, float y, const std::string& run) {
+        PlotSegment seg;
+        seg.type = PlotPrimitive::Label;
+        seg.pen = selected_pen_;
+        seg.x1 = x;
+        seg.y1 = y;
+        seg.start_angle = plotter_page::label_angle(style);
+        seg.char_height = char_height_;
+        seg.text = run;
+        segments_.push_back(seg);
+      });
 }
 
 void HpglPlotter::cmd_DT(const std::string& params) {
@@ -470,10 +487,7 @@ void HpglPlotter::cmd_IP(const std::vector<float>& p) {
     p2_x_ = p[2];
     p2_y_ = p[3];
   } else {
-    p1_x_ = 0;
-    p1_y_ = 0;
-    p2_x_ = HPGL_MAX_X;
-    p2_y_ = HPGL_MAX_Y;
+    default_p1p2();
   }
 }
 
@@ -484,24 +498,98 @@ void HpglPlotter::cmd_IW(const std::vector<float>& p) {
     win_x2_ = p[2];
     win_y2_ = p[3];
   } else {
-    win_x1_ = 0;
-    win_y1_ = 0;
-    win_x2_ = HPGL_MAX_X;
-    win_y2_ = HPGL_MAX_Y;
+    default_window();
   }
+}
+
+// ── Line patterns ─────────────────────────────────────────────────────
+
+PlotDash PlotDasher::next(const PlotSegment& seg) {
+  PlotDash dash;
+  float const rad = static_cast<float>(M_PI) / 180.0f;
+  float length = 0;
+  float from_x = seg.x1;
+  float from_y = seg.y1;
+  float to_x = seg.x2;
+  float to_y = seg.y2;
+  switch (seg.type) {
+    case PlotPrimitive::Line:
+      length = std::hypot(to_x - from_x, to_y - from_y);
+      break;
+    case PlotPrimitive::Circle:
+      length = 2 * static_cast<float>(M_PI) * seg.radius;
+      from_x = to_x = seg.x1 + seg.radius;
+      to_y = from_y;
+      break;
+    case PlotPrimitive::Arc: {
+      float const end = (seg.start_angle + seg.sweep_angle) * rad;
+      length = std::abs(seg.sweep_angle) * rad * seg.radius;
+      from_x = seg.x1 + (seg.radius * std::cos(seg.start_angle * rad));
+      from_y = seg.y1 + (seg.radius * std::sin(seg.start_angle * rad));
+      to_x = seg.x1 + (seg.radius * std::cos(end));
+      to_y = seg.y1 + (seg.radius * std::sin(end));
+      break;
+    }
+    case PlotPrimitive::Label:
+      return dash;
+  }
+  bool const goes_on = seg.pen == pen_ && seg.line_type == line_type_ &&
+                       seg.pattern_len == pattern_len_ &&
+                       std::hypot(from_x - x_, from_y - y_) < 1.0f;
+  float const start = goes_on ? offset_ : 0.0f;
+  pen_ = seg.pen;
+  line_type_ = seg.line_type;
+  pattern_len_ = seg.pattern_len;
+  x_ = to_x;
+  y_ = to_y;
+  offset_ = 0;
+  if (seg.line_type == 0) {
+    // Dots where the pen was sent: both ends of a line, and every 5 degrees
+    // of a circle, which the plotter draws as chords. The last dot must not
+    // fall behind the end.
+    float const turn = seg.type == PlotPrimitive::Line     ? 0.0f
+                       : seg.type == PlotPrimitive::Circle ? 360.0f
+                                                           : seg.sweep_angle;
+    float const steps = std::max(1.0f, std::ceil(std::abs(turn) / 5.0f));
+    if (length <= 0) return dash;
+    dash.count = 2;
+    dash.len[1] = length * 0.999f / steps;
+    dash.total = dash.len[1];
+    return dash;
+  }
+  // HP 7470A manual, LT: drawn and blank parts of one pattern, in percent.
+  struct Pattern {
+    int count;
+    float percent[6];
+  };
+  static constexpr Pattern kPatterns[] = {
+      {2, {0, 100}},         {2, {50, 50}},
+      {2, {70, 30}},         {4, {80, 10, 0, 10}},
+      {4, {70, 10, 10, 10}}, {6, {50, 10, 10, 10, 10, 10}},
+  };
+  if (seg.line_type < 1 || seg.line_type > 6 || seg.pattern_len <= 0)
+    return dash;
+  Pattern const& pattern = kPatterns[seg.line_type - 1];
+  dash.count = pattern.count;
+  for (int i = 0; i < pattern.count; ++i)
+    dash.len[i] = pattern.percent[i] * seg.pattern_len / 100.0f;
+  dash.total = seg.pattern_len;
+  dash.offset = start;
+  offset_ = std::fmod(start + length, seg.pattern_len);
+  return dash;
 }
 
 // ── SVG Export ────────────────────────────────────────────────────────
 
 bool HpglPlotter::export_svg(const std::string& path,
                              PlotExportError& err) const {
-  return plotter_export_svg_segments(segments_, char_height_, path, err);
+  return plotter_export_svg_segments(segments_, path, err);
 }
 
 // Free-function SVG writer over a segment list — shared by
 // HpglPlotter above and the sub-cycle plotter Device's page (plotter_view).
 bool plotter_export_svg_segments(const std::vector<PlotSegment>& segments,
-                                 float char_height_cm, const std::string& path,
+                                 const std::string& path,
                                  PlotExportError& err) {
   err = PlotExportError{};
   FILE* f = fopen(path.c_str(), "w");
@@ -554,8 +642,22 @@ bool plotter_export_svg_segments(const std::vector<PlotSegment>& segments,
             "stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
             pen_color(pen), pen_width);
 
+    PlotDasher dasher;
     for (const auto& seg : segments) {
       if (seg.pen != pen) continue;
+      PlotDash const dash = dasher.next(seg);
+      std::string dashes;  // attributes, empty for a solid line
+      if (dash.count > 0) {
+        char num[32];
+        dashes = " stroke-dasharray=\"";
+        for (int i = 0; i < dash.count; ++i) {
+          snprintf(num, sizeof(num), i == 0 ? "%.2f" : " %.2f", dash.len[i]);
+          dashes += num;
+        }
+        snprintf(num, sizeof(num), "\" stroke-dashoffset=\"%.2f\"",
+                 dash.offset);
+        dashes += num;
+      }
       // Flip Y: SVG_Y = HPGL_MAX_Y - HPGL_Y
       float const fy1 = HPGL_MAX_Y - seg.y1;
       float const fy2 = HPGL_MAX_Y - seg.y2;
@@ -564,41 +666,59 @@ bool plotter_export_svg_segments(const std::vector<PlotSegment>& segments,
         case PlotPrimitive::Line:
           fprintf(f,
                   "    <line x1=\"%.1f\" y1=\"%.1f\" "
-                  "x2=\"%.1f\" y2=\"%.1f\"/>\n",
-                  seg.x1, fy1, seg.x2, fy2);
+                  "x2=\"%.1f\" y2=\"%.1f\"%s/>\n",
+                  seg.x1, fy1, seg.x2, fy2, dashes.c_str());
           break;
 
         case PlotPrimitive::Circle:
-          fprintf(f, "    <circle cx=\"%.1f\" cy=\"%.1f\" r=\"%.1f\"/>\n",
-                  seg.x1, fy1, seg.radius);
+          fprintf(f, "    <circle cx=\"%.1f\" cy=\"%.1f\" r=\"%.1f\"%s/>\n",
+                  seg.x1, fy1, seg.radius, dashes.c_str());
           break;
 
         case PlotPrimitive::Arc: {
-          // Convert center+start+sweep to SVG arc path
+          // A full turn ends where it starts, which draws nothing as a path
+          if (std::abs(seg.sweep_angle) >= 360.0f) {
+            fprintf(f, "    <circle cx=\"%.1f\" cy=\"%.1f\" r=\"%.1f\"%s/>\n",
+                    seg.x1, fy1, seg.radius, dashes.c_str());
+            break;
+          }
+          // Convert center+start+sweep to an SVG arc path. In two halves
+          // above 180 degrees: with the ends of the arc close together, one
+          // arc is left to the rounding of its coordinates.
           float const r = seg.radius;
-          float const sa = seg.start_angle * static_cast<float>(M_PI) / 180.0f;
-          float const ea = (seg.start_angle + seg.sweep_angle) *
-                           static_cast<float>(M_PI) / 180.0f;
-          float const sx = seg.x1 + (r * std::cos(sa));
-          float const sy = HPGL_MAX_Y - (seg.y1 + (r * std::sin(sa)));
-          float const ex = seg.x1 + (r * std::cos(ea));
-          float const ey = HPGL_MAX_Y - (seg.y1 + (r * std::sin(ea)));
-          int const large_arc = std::abs(seg.sweep_angle) > 180 ? 1 : 0;
+          int const parts = std::abs(seg.sweep_angle) > 180 ? 2 : 1;
           int const sweep_flag =
               seg.sweep_angle > 0 ? 0 : 1;  // Y flip inverts sweep
-          fprintf(f,
-                  "    <path d=\"M%.1f,%.1f A%.1f,%.1f 0 %d,%d %.1f,%.1f\"/>\n",
-                  sx, sy, r, r, large_arc, sweep_flag, ex, ey);
+          for (int i = 0; i <= parts; ++i) {
+            float const a =
+                (seg.start_angle +
+                 (seg.sweep_angle * static_cast<float>(i) / parts)) *
+                static_cast<float>(M_PI) / 180.0f;
+            float const x = seg.x1 + (r * std::cos(a));
+            float const y = HPGL_MAX_Y - (seg.y1 + (r * std::sin(a)));
+            if (i == 0)
+              fprintf(f, "    <path d=\"M%.1f,%.1f", x, y);
+            else
+              fprintf(f, " A%.1f,%.1f 0 0,%d %.1f,%.1f", r, r, sweep_flag, x,
+                      y);
+          }
+          fprintf(f, "\"%s/>\n", dashes.c_str());
           break;
         }
 
         case PlotPrimitive::Label: {
-          float const font_size = char_height_cm * HPGL_UNITS_PER_MM * 10.0f;
+          float const font_size =
+              std::abs(seg.char_height) * HPGL_UNITS_PER_MM * 10.0f;
+          char turn[64] = "";
+          if (seg.start_angle != 0)
+            snprintf(turn, sizeof(turn),
+                     " transform=\"rotate(%.2f %.1f %.1f)\"", -seg.start_angle,
+                     seg.x1, fy1);  // SVG turns clockwise
           fprintf(f,
                   "    <text x=\"%.1f\" y=\"%.1f\" "
                   "font-family=\"monospace\" font-size=\"%.1f\" "
-                  "fill=\"%s\" stroke=\"none\">%s</text>\n",
-                  seg.x1, HPGL_MAX_Y - seg.y1, font_size, pen_color(pen),
+                  "fill=\"%s\" stroke=\"none\"%s>%s</text>\n",
+                  seg.x1, fy1, font_size, pen_color(pen), turn,
                   xml_escape(seg.text).c_str());
           break;
         }

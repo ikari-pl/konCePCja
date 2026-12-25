@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>  // std::memcmp — libstdc++ does not provide it transitively
 #include <string>
@@ -95,6 +96,10 @@ void expect_parity(const std::string& hpgl) {
     EXPECT_FLOAT_EQ(segs[i].start_angle, oseg[i].start_angle);
     EXPECT_FLOAT_EQ(segs[i].sweep_angle, oseg[i].sweep_angle);
     EXPECT_STREQ(segs[i].text, oseg[i].text.c_str());
+    EXPECT_FLOAT_EQ(segs[i].pattern_len, oseg[i].pattern_len);
+    if (oseg[i].type == PlotPrimitive::Label) {
+      EXPECT_FLOAT_EQ(segs[i].char_height, oseg[i].char_height);
+    }
   }
 }
 
@@ -237,10 +242,162 @@ TEST(PlotterHp7470a, ParityLowercaseAndWhitespace) {
       "sp0;PD;PA50,50;CI99;SP1;LT;CI42;PA;PD;PU;");
 }
 
-TEST(PlotterHp7470a, ParitySpaceSeparatedPairLosesSecondValue) {
-  // "PA700 800" is ONE comma token; the prefix float parse yields 700 only,
-  // so no move happens — on the oracle and on the Device alike.
-  expect_parity("IN;SP1;PD;PA10,10;PA700 800;PA20,20;PU;");
+// What the plotter draws for `hpgl`, after checking the oracle draws the same.
+std::vector<PlotSeg> plot(const std::string& hpgl) {
+  expect_parity(hpgl);
+  PlotterRig rig;
+  make_plotter_rig(rig);
+  feed_paced(rig, hpgl);
+  const PlotSeg* segs = nullptr;
+  const size_t n = plotter_hp7470a_segments(&rig.dev, &segs);
+  return std::vector<PlotSeg>(segs, segs + n);
+}
+
+void expect_line(const PlotSeg& s, float x1, float y1, float x2, float y2) {
+  EXPECT_EQ(s.type, 0);
+  EXPECT_NEAR(s.x1, x1, 0.01f);
+  EXPECT_NEAR(s.y1, y1, 0.01f);
+  EXPECT_NEAR(s.x2, x2, 0.01f);
+  EXPECT_NEAR(s.y2, y2, 0.01f);
+}
+
+// HP 7470A manual, ch. 1: spaces and a sign separate numbers like a comma
+// does, and the next mnemonic ends an instruction like a semicolon does.
+TEST(PlotterHp7470a, SeparatorsAndMissingSemicolons) {
+  for (const char* hpgl : {
+           "IN;SP1;PU100,200;PD700,800;PU;",
+           "IN;SP1;PU100 200;PD700 800;PU;",
+           "INSP1PU100,200PD700,800PU",
+           "IN SP 1 PU 100 200 P D , 700 , 800;",
+           "IN;SP1;PU100+200;PD700+800;",
+           "\x1b.I81;;17:\x1b.N;19:INSP1PA100,200PDPA700,800PU;",
+           "\x1b.(\x1b.I81;;:IN;SP1PU100,200PD700,800;",
+       }) {
+    SCOPED_TRACE(hpgl);
+    std::vector<PlotSeg> const s = plot(hpgl);
+    ASSERT_EQ(s.size(), 1u);
+    expect_line(s[0], 100, 200, 700, 800);
+  }
+  std::vector<PlotSeg> const s =
+      plot("IN;SP1;SC-10,10,-10,10;IP0 0 1000 1000PU-5-5PD5-5SMAPU0,0DTxLBabx");
+  ASSERT_EQ(s.size(), 2u);
+  expect_line(s[0], 250, 250, 750, 250);
+  EXPECT_STREQ(s[1].text, "ab");
+}
+
+// P1 and P2 after IN are inside the paper's corners, not on them.
+TEST(PlotterHp7470a, ScalingUsesTheDefaultP1P2) {
+  for (const char* ip : {"", "IP;", "IP1,1,2,2;IN;SP1;", "IP1,1,2,2;IP;"}) {
+    SCOPED_TRACE(ip);
+    std::vector<PlotSeg> const s =
+        plot(std::string("IN;SP1;") + ip + "SC0,1,0,1;PU0,0;PD1,1;");
+    ASSERT_EQ(s.size(), 1u);
+    expect_line(s[0], 250, 279, 10250, 7479);
+  }
+}
+
+TEST(PlotterHp7470a, RelativeArcAndRectangleAreScaled) {
+  // One user unit is 100 plotter units across, 50 up; user 0,0 is not at 0,0.
+  std::string const setup = "IN;SP1;IP1000,1000,2000,1500;SC0,10,0,10;PU1,1;";
+  std::vector<PlotSeg> s = plot(setup + "ER2,4;");
+  ASSERT_EQ(s.size(), 4u);
+  expect_line(s[0], 1100, 1050, 1300, 1050);
+  expect_line(s[1], 1300, 1050, 1300, 1250);
+  s = plot(setup + "AR3,2,90;");
+  ASSERT_EQ(s.size(), 1u);
+  EXPECT_FLOAT_EQ(s[0].x1, 1400);
+  EXPECT_FLOAT_EQ(s[0].y1, 1150);
+  EXPECT_FLOAT_EQ(s[0].radius, std::hypot(300.0f, 100.0f));
+}
+
+TEST(PlotterHp7470a, WindowClipsLines) {
+  std::string const w = "IN;SP1;IW1000,1000,2000,2000;";
+  std::vector<PlotSeg> s = plot(w + "PU0,1500;PD3000,1500;");
+  ASSERT_EQ(s.size(), 1u);
+  expect_line(s[0], 1000, 1500, 2000, 1500);
+  s = plot(w + "PU500,1000;PD1500,2000;");  // over the corner region
+  ASSERT_EQ(s.size(), 1u);
+  expect_line(s[0], 1000, 1500, 1500, 2000);
+  EXPECT_TRUE(plot(w + "PU0,0;PD3000,500;").empty());
+  EXPECT_TRUE(plot("IN;SP1;IW2000,2000,1000,1000;PU0,0;PD3000,3000;").empty());
+  // IW without parameters, DF and IN open it to the whole sheet again.
+  for (const char* reset : {"IW;", "DF;", "IN;SP1;"})
+    EXPECT_EQ(plot(w + reset + "PU0,0;PD3000,500;").size(), 1u) << reset;
+  // The edge of the paper clips too.
+  s = plot("IN;SP1;PU5000,5000;PD20000,5000;");
+  ASSERT_EQ(s.size(), 1u);
+  expect_line(s[0], 5000, 5000, 10900, 5000);
+}
+
+TEST(PlotterHp7470a, WindowClipsCirclesAndArcs) {
+  std::string const w = "IN;SP1;IW1000,1000,2000,2000;";
+  std::vector<PlotSeg> s = plot(w + "PU1500,1500;CI100;");
+  ASSERT_EQ(s.size(), 1u);
+  EXPECT_EQ(s[0].type, 1);  // whole
+  // Around the lower left corner: the quarter from 0 to 90 degrees is left.
+  s = plot(w + "PU1000,1000;CI500;");
+  ASSERT_EQ(s.size(), 1u);
+  EXPECT_EQ(s[0].type, 2);
+  EXPECT_NEAR(s[0].start_angle, 0, 0.01);
+  EXPECT_NEAR(s[0].sweep_angle, 90, 0.01);
+  // Cut by the left edge: the arc clockwise from the top to the bottom.
+  s = plot(w + "PU1000,1800;AA1000,1500,-360;");
+  ASSERT_EQ(s.size(), 1u);
+  EXPECT_NEAR(s[0].start_angle, 90, 0.01);
+  EXPECT_NEAR(s[0].sweep_angle, -180, 0.01);
+  // Larger than the window on all sides, and elsewhere.
+  EXPECT_TRUE(plot(w + "PU1500,1500;CI800;").empty());
+  EXPECT_TRUE(plot(w + "PU5000,5000;CI100;").empty());
+  // Through all four sides: four pieces.
+  EXPECT_EQ(plot(w + "PU1500,1500;CI600;").size(), 4u);
+}
+
+TEST(PlotterHp7470a, LineTypes) {
+  std::string const line = "PU0,0;PD1000,0;PU;";
+  // 4 % of the distance P1-P2 unless LT says otherwise.
+  float const diagonal = std::hypot(10000.0f, 7200.0f);
+  std::vector<PlotSeg> s =
+      plot("IN;SP1;" + line + "LT2;" + line + "LT5,10;" + line + "LT7;" + line +
+           "LT;" + line + "LT3;LT-1;" + line);
+  ASSERT_EQ(s.size(), 6u);
+  int const types[] = {-1, 2, 5, 5, -1, -1};
+  for (size_t i = 0; i < s.size(); ++i) EXPECT_EQ(s[i].line_type, types[i]);
+  EXPECT_NEAR(s[1].pattern_len, diagonal * 0.04f, 0.01f);
+  EXPECT_NEAR(s[2].pattern_len, diagonal * 0.10f, 0.01f);
+  EXPECT_NEAR(s[3].pattern_len, diagonal * 0.10f, 0.01f);
+}
+
+TEST(PlotterHp7470a, LabelControlCharacters) {
+  // Characters 0.5 x 1 cm: a step is 200 units, a line 800.
+  std::vector<PlotSeg> const s = plot(
+      "IN;SP1;SI0.5,1;PU1000,5000;LBab\r\n\x07"
+      "cd\b_\nef\x03"
+      "LBg\x03");
+  ASSERT_EQ(s.size(), 5u);
+  const char* const text[] = {"ab", "cd", "_", "ef", "g"};
+  float const x[] = {1000, 1000, 1200, 1400, 1800};
+  float const y[] = {5000, 4200, 4200, 3400, 3400};
+  for (size_t i = 0; i < s.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_STREQ(s[i].text, text[i]);
+    EXPECT_NEAR(s[i].x1, x[i], 0.01f);
+    EXPECT_NEAR(s[i].y1, y[i], 0.01f);
+    EXPECT_FLOAT_EQ(s[i].char_height, 1);
+  }
+}
+
+TEST(PlotterHp7470a, LabelDirectionAndClipping) {
+  std::vector<PlotSeg> s =
+      plot("IN;SP1;SI0.5,1;DI0,3;PU1000,1000;LBab\ncd\x03");
+  ASSERT_EQ(s.size(), 2u);
+  EXPECT_FLOAT_EQ(s[0].start_angle, 90);
+  EXPECT_NEAR(s[1].x1, 1800, 0.01f);  // down a line is to the right here
+  EXPECT_NEAR(s[1].y1, 1400, 0.01f);
+  // Characters that would start outside the window are not printed.
+  s = plot("IN;SP1;SI0.5,1;IW1000,0,1500,2000;PU700,100;LBabcdefg\x03");
+  ASSERT_EQ(s.size(), 1u);
+  EXPECT_STREQ(s[0].text, "cde");
+  EXPECT_NEAR(s[0].x1, 1100, 0.01f);
 }
 
 TEST(PlotterHp7470a, ParityEscSequencesShedTheirEsc) {
@@ -279,8 +436,19 @@ TEST(PlotterHp7470a, RespondsToDimensionAndIdQueries) {
   DuoRig rig;
   make_duo_rig(rig);
   duo_set_card_divisor(rig, 1);
-  EXPECT_EQ(query(rig, "OD;"), "0,0,10300,7650\r");
+  EXPECT_EQ(query(rig, "OD;"), "0,0,10900,7650\r");
   EXPECT_EQ(query(rig, "OI;"), "7470A\r");
+}
+
+// The program waits for the reply, so it must come whatever stands before the
+// query, and at the CR some programs end it with. Text is no query.
+TEST(PlotterHp7470a, AnswersAQueryAfterAnUnterminatedInstruction) {
+  DuoRig rig;
+  make_duo_rig(rig);
+  duo_set_card_divisor(rig, 1);
+  EXPECT_EQ(query(rig, "IN;SP1PU 1 1 OS;"), "16\r");
+  EXPECT_EQ(query(rig, "OI\r"), "7470A\r");
+  EXPECT_EQ(query(rig, "LBOS;OS;\x03OI;"), "7470A\r");
 }
 
 TEST(PlotterHp7470a, EnqReportsBufferSpace) {
@@ -395,6 +563,44 @@ TEST(PlotterHp7470a, StateSizeFollowsTheSegmentsDrawn) {
   const PlotSeg* sb = nullptr;
   ASSERT_EQ(plotter_hp7470a_segments(&b.dev, &sb), na);
   EXPECT_EQ(std::memcmp(sa, sb, na * sizeof(PlotSeg)), 0);
+}
+
+// Format 2 blobs, in snapshots saved before the line patterns were drawn, had
+// neither the last field of the state nor the last two of a segment.
+TEST(PlotterHp7470a, LoadsAFormat2Blob) {
+  PlotterRig a;
+  make_plotter_rig(a);
+  feed_paced(a, "IN;SP1;LT2,20;PU0,0;PD100,100;PD200,0;");
+  const PlotSeg* sa = nullptr;
+  const size_t n = plotter_hp7470a_segments(&a.dev, &sa);
+  ASSERT_EQ(n, 2u);
+  std::vector<uint8_t> now(a.dev.state_size(a.dev.self));
+  a.dev.save(a.dev.self, now.data());
+  const size_t head = now.size() - (n * sizeof(PlotSeg));
+  constexpr size_t kOldSeg = 96;
+  std::vector<uint8_t> old(now.begin(),
+                           now.begin() + static_cast<std::ptrdiff_t>(head - 4));
+  old[0] = 2;
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t* from = now.data() + head + (i * sizeof(PlotSeg));
+    old.insert(old.end(), from, from + kOldSeg);
+  }
+  ASSERT_EQ(plotter_hp7470a_state_fits(old.data(), old.size()), 1);
+  EXPECT_EQ(plotter_hp7470a_state_fits(old.data(), old.size() - 1), 0);
+
+  PlotterRig b;
+  make_plotter_rig(b);
+  b.dev.load(b.dev.self, old.data());
+  const PlotSeg* sb = nullptr;
+  ASSERT_EQ(plotter_hp7470a_segments(&b.dev, &sb), n);
+  for (size_t i = 0; i < n; ++i) {
+    EXPECT_EQ(std::memcmp(&sa[i], &sb[i], kOldSeg), 0) << i;
+    EXPECT_NEAR(sb[i].pattern_len, 492.9f, 0.1f);
+    EXPECT_FLOAT_EQ(sb[i].char_height, 0.269f);
+  }
+  feed_paced(b, "PD300,300;");  // and it goes on, with the default length
+  ASSERT_EQ(plotter_hp7470a_segments(&b.dev, &sb), n + 1);
+  EXPECT_NEAR(sb[n].pattern_len, 492.9f, 0.1f);
 }
 
 // A state blob with scaling on over an empty SC range (xmin == xmax, as two

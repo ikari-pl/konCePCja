@@ -61,6 +61,8 @@ const std::vector<PlotSegment>& device_segments(const Device* dev) {
     s.start_angle = segs[i].start_angle;
     s.sweep_angle = segs[i].sweep_angle;
     s.line_type = segs[i].line_type;
+    s.pattern_len = segs[i].pattern_len;
+    s.char_height = segs[i].char_height;
     s.text.assign(segs[i].text, strnlen(segs[i].text, sizeof(segs[i].text)));
     g_dev_cache.push_back(std::move(s));
   }
@@ -107,9 +109,7 @@ void plotter_view_clear() {
 
 bool plotter_view_export_svg(const std::string& path, PlotExportError& err) {
   if (const Device* dev = live_device()) {
-    // The Device carries no character-size state host-side; labels export at
-    // the power-on default height (0.269 cm), matching a fresh HpglPlotter.
-    return plotter_export_svg_segments(device_segments(dev), 0.269f, path, err);
+    return plotter_export_svg_segments(device_segments(dev), path, err);
   }
   return g_plotter.export_svg(path, err);
 }
