@@ -207,6 +207,28 @@ TEST(Psg, EnvelopeShapeTriangle) {
       << "returns to the trough at the end of the falling segment";
 }
 
+// Each write of register 13 restarts the envelope, so the YM recorder asks
+// for the write, not for the value. The saved state does not carry it.
+TEST(Psg, EnvelopeShapeWritesAreCountedNotHeldValues) {
+  PsgRig rig;
+  make_psg(rig);
+  EXPECT_EQ(psg_take_env_shape_written(&rig.dev), 0);
+  ay_write(rig, 12, 9);
+  EXPECT_EQ(psg_take_env_shape_written(&rig.dev), 0);
+  for (int i = 0; i < 2; ++i) {
+    ay_write(rig, 13, 9);
+    EXPECT_EQ(psg_take_env_shape_written(&rig.dev), 1);
+    EXPECT_EQ(psg_take_env_shape_written(&rig.dev), 0);
+  }
+  std::vector<uint8_t> taken(rig.dev.state_size(rig.dev.self));
+  std::vector<uint8_t> pending(rig.dev.state_size(rig.dev.self));
+  ay_write(rig, 13, 9);
+  rig.dev.save(rig.dev.self, pending.data());
+  psg_take_env_shape_written(&rig.dev);
+  rig.dev.save(rig.dev.self, taken.data());
+  EXPECT_EQ(pending, taken);
+}
+
 // The envelope rate in datasheet terms (GI AY-3-8910/8912, p.5-21/5-22): the
 // input clock is counted down by 256, then by the 16-bit envelope period EP,
 // and that drives one 16-state envelope cycle. So one full ramp takes
