@@ -127,6 +127,31 @@ TEST_F(SessionRecorderTest, RecordAndPlaybackRoundTrip) {
   std::filesystem::remove(snap_out);
 }
 
+// The header's sizes are a claim: more than the file holds is refused, not
+// made room for.
+TEST_F(SessionRecorderTest, PlaybackRejectsSizesTheFileDoesNotHold) {
+  std::string const ksr = (tmp_dir_ / "claims.ksr").string();
+  ASSERT_TRUE(rec_.start_recording(ksr, create_fake_sna()));
+  rec_.record_frame_sync();
+  ASSERT_TRUE(rec_.stop_recording());
+
+  std::string snap_out;
+  auto const claim = [&ksr](std::streamoff at) {
+    std::fstream f(ksr, std::ios::binary | std::ios::in | std::ios::out);
+    f.seekp(at);
+    f.write("\xF0\xFF\xFF\xFF", 4);
+  };
+  claim(12);  // the number of events, which only sizes a buffer
+  ASSERT_TRUE(rec_.start_playback(ksr, snap_out));
+  EXPECT_EQ(rec_.total_frames(), 1u);
+  rec_.stop_playback();
+  std::filesystem::remove(snap_out);
+
+  claim(8);  // the snapshot's size
+  EXPECT_FALSE(rec_.start_playback(ksr, snap_out));
+  EXPECT_EQ(rec_.state(), SessionState::IDLE);
+}
+
 TEST_F(SessionRecorderTest, PlaybackRejectsInvalidFile) {
   std::string bad = (tmp_dir_ / "bad.ksr").string();
   std::ofstream f(bad, std::ios::binary);

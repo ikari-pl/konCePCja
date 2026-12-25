@@ -213,6 +213,17 @@ bool SessionRecorder::start_playback(const std::string& path,
   uint32_t const sna_size = read_le32(header + 8);
   uint32_t const evt_count = read_le32(header + 12);
 
+  // Both numbers are the file's own claim: hold them against its size before
+  // making room for them.
+  if (fseek(f.get(), 0, SEEK_END) != 0) return false;
+  long const file_size = ftell(f.get());
+  if (file_size < static_cast<long>(KSR_HEADER_SIZE) ||
+      fseek(f.get(), static_cast<long>(KSR_HEADER_SIZE), SEEK_SET) != 0) {
+    return false;
+  }
+  size_t const payload = static_cast<size_t>(file_size) - KSR_HEADER_SIZE;
+  if (sna_size > payload) return false;
+
   // Read and write SNA to temp file
   std::vector<uint8_t> sna_data(sna_size);
   if (fread(sna_data.data(), 1, sna_size, f.get()) != sna_size) {
@@ -231,7 +242,7 @@ bool SessionRecorder::start_playback(const std::string& path,
 
   // Read all events (read-first loop avoids feof() anti-pattern)
   events_.clear();
-  events_.reserve(evt_count);
+  events_.reserve(std::min<size_t>(evt_count, payload - sna_size));
   total_frames_ = 0;
 
   for (;;) {
