@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
-#include <string>
 
 namespace plotter_page {
 
@@ -191,11 +190,13 @@ inline float label_angle(const LabelStyle& style) {
   return static_cast<float>(std::atan2(style.rise, style.run) * 180.0 / kPi);
 }
 
-// Moves the pen (*x, *y) through a label and calls emit(x, y, text) for each
-// run of characters: a new one after a control character that moves the pen,
-// and around characters that would start outside the window. CR goes back to
-// where the line began, LF a line down, BS one character back; the plotter
-// prints no other control character.
+// Moves the pen (*x, *y) through a label and calls emit(x, y, text, len) for
+// each run of characters: a new one after a control character that moves the
+// pen, and around characters that would start outside the window. CR goes back
+// to where the line began, LF a line down, BS one character back; the plotter
+// prints no other control character. Each run is `len` characters, not
+// NUL-terminated and only good during the call; one longer than kMaxRun comes
+// in pieces.
 template <typename Emit>
 void lay_out_label(const Window& window, const LabelStyle& style,
                    const char* text, size_t len, float* x, float* y,
@@ -210,10 +211,12 @@ void lay_out_label(const Window& window, const LabelStyle& style,
   float line_y = *y;
   float from_x = 0;
   float from_y = 0;
-  std::string printed;
+  constexpr size_t kMaxRun = 256;  // no label the plotter takes is longer
+  char printed[kMaxRun];
+  size_t count = 0;
   auto const flush = [&] {
-    if (!printed.empty()) emit(from_x, from_y, printed);
-    printed.clear();
+    if (count != 0) emit(from_x, from_y, printed, count);
+    count = 0;
   };
   for (size_t i = 0; i < len; ++i) {
     char const c = text[i];
@@ -235,11 +238,12 @@ void lay_out_label(const Window& window, const LabelStyle& style,
       if (!inside(w, *x, *y)) {
         flush();
       } else {
-        if (printed.empty()) {
+        if (count == kMaxRun) flush();
+        if (count == 0) {
           from_x = *x;
           from_y = *y;
         }
-        printed += c;
+        printed[count++] = c;
       }
       *x += run * step;
       *y += rise * step;

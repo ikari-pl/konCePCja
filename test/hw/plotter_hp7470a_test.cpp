@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "hw/board.h"
+#include "hw/plotter_page.h"
 #include "hw/rs232.h"
 #include "plotter.h"  // the legacy oracle
 
@@ -431,6 +432,27 @@ TEST(PlotterHp7470a, ParityLabelsAndTerminators) {
       "IN;SP1;LB\x03"            // empty label: no segment
       "PA100,200;LBabc def\x03"  // spaces inside label text
       "DT#;SI1,1;DI1,0.5;LBwith#SP2;LBpen2\x03;PU;");
+}
+
+// The layout has no heap to put a run in: a long one comes in pieces that
+// follow each other on the paper.
+TEST(PlotterHp7470a, ALongLabelIsLaidOutInPieces) {
+  std::string text;
+  for (int i = 0; i < 600; ++i) text += static_cast<char>('a' + (i % 26));
+  plotter_page::Window const paper{0, 0, plotter_page::kMaxX,
+                                   plotter_page::kMaxY};
+  plotter_page::LabelStyle const style{0.025f, 0.05f, 1, 0};  // 10 units a step
+  float x = 100;
+  float y = 200;
+  std::string got;
+  plotter_page::lay_out_label(
+      paper, style, text.data(), text.size(), &x, &y,
+      [&](float at_x, float at_y, const char* run, size_t len) {
+        EXPECT_FLOAT_EQ(at_x, 100 + (10.0f * static_cast<float>(got.size())));
+        EXPECT_FLOAT_EQ(at_y, 200);
+        got.append(run, len);
+      });
+  EXPECT_EQ(got, text);
 }
 
 TEST(PlotterHp7470a, ParityCrLfAsWhitespace) {

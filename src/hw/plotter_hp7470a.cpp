@@ -20,7 +20,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
-#include <string>
 
 #include "plotter_page.h"
 
@@ -368,7 +367,7 @@ void cmd_LB(plotter_state* s, const char* text, uint16_t len) {
   plotter_page::lay_out_label(
       plotter_page::Window{s->win_x1, s->win_y1, s->win_x2, s->win_y2}, style,
       text, len, &s->pen_x, &s->pen_y,
-      [&](float x, float y, const std::string& run) {
+      [&](float x, float y, const char* run, size_t run_len) {
         PlotSeg seg{};
         seg.type = 3;  // Label
         seg.pen = static_cast<uint8_t>(s->selected_pen);
@@ -377,7 +376,7 @@ void cmd_LB(plotter_state* s, const char* text, uint16_t len) {
         seg.line_type = -1;
         seg.start_angle = plotter_page::label_angle(style);
         seg.char_height = s->char_height;
-        run.copy(seg.text, sizeof(seg.text) - 1);
+        std::memcpy(seg.text, run, std::min(run_len, sizeof(seg.text) - 1));
         seg_push(s, seg);
       });
 }

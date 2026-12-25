@@ -425,7 +425,7 @@ void HpglPlotter::cmd_LB(const std::string& text) {
   plotter_page::lay_out_label(
       plotter_page::Window{win_x1_, win_y1_, win_x2_, win_y2_}, style,
       text.data(), text.size(), &pen_x_, &pen_y_,
-      [&](float x, float y, const std::string& run) {
+      [&](float x, float y, const char* run, size_t run_len) {
         PlotSegment seg;
         seg.type = PlotPrimitive::Label;
         seg.pen = selected_pen_;
@@ -433,7 +433,7 @@ void HpglPlotter::cmd_LB(const std::string& text) {
         seg.y1 = y;
         seg.start_angle = plotter_page::label_angle(style);
         seg.char_height = char_height_;
-        seg.text = run;
+        seg.text.assign(run, run_len);
         segments_.push_back(seg);
       });
 }
