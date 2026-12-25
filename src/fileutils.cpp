@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <string>
+#include <utility>
 
 #include "log.h"
 
@@ -19,6 +21,21 @@ long file_size(int fd) {
   struct stat s = {};
   if (fstat(fd, &s) != 0) return 0;
   return static_cast<long>(s.st_size);
+}
+
+bool file_read_all(const std::string& path, std::string& out) {
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return false;
+  std::string content;
+  std::array<char, 16384> buffer;
+  size_t read;
+  while ((read = std::fread(buffer.data(), 1, buffer.size(), f)) > 0) {
+    content.append(buffer.data(), read);
+  }
+  bool const ok = std::ferror(f) == 0;
+  std::fclose(f);
+  if (ok) out = std::move(content);
+  return ok;
 }
 
 bool file_copy(std::FILE* in, std::FILE* out) {

@@ -3314,7 +3314,7 @@ std::string handle_command(const std::string& line) {
           }
 
           // Check data areas first
-          const DataArea* da = g_data_areas.find(pos);
+          std::optional<DataArea> const da = g_data_areas.find(pos);
           if (da) {
             int const remaining =
                 static_cast<int>(da->end) - static_cast<int>(pos) + 1;
@@ -3327,8 +3327,8 @@ std::string handle_command(const std::string& line) {
               membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
             }
             int line_bytes = 0;
-            std::string const formatted = g_data_areas.format_at(
-                pos, membuf.data(), membuf.size(), &line_bytes);
+            std::string const formatted = DataAreaManager::format_area(
+                *da, pos, membuf.data(), membuf.size(), &line_bytes);
             oss << "  " << formatted;
             // Add hex comment
             oss << "  ; ";
@@ -3426,7 +3426,7 @@ std::string handle_command(const std::string& line) {
             if (!sym.empty()) resp << sym << ":\n";
           }
           // Check if this address is in a data area
-          const DataArea* da = g_data_areas.find(pos);
+          std::optional<DataArea> const da = g_data_areas.find(pos);
           if (da) {
             // Read only the bytes needed for this line from emulated memory
             int const remaining =
@@ -3438,8 +3438,8 @@ std::string handle_command(const std::string& line) {
               membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
             }
             int line_bytes = 0;
-            std::string const formatted = g_data_areas.format_at(
-                pos, membuf.data(), membuf.size(), &line_bytes);
+            std::string const formatted = DataAreaManager::format_area(
+                *da, pos, membuf.data(), membuf.size(), &line_bytes);
             resp << std::setfill('0') << std::setw(4) << std::hex << pos
                  << ":          " << formatted << "\n";
             if (line_bytes == 0) line_bytes = 1;
@@ -6656,19 +6656,23 @@ std::string handle_command(const std::string& line) {
 
     // --- Graphics Finder commands ---
     if (cmd == "gfx" && parts.size() >= 2) {
-      // Only view/paint read the raw host pbRAM; gate those on the init flag
-      // alone (a bridge-active unit test has no host buffers). decode/palette
-      // touch only globals and stay available pre-init.
+      // Only view/paint need a machine: they show and change the RAM the CPU
+      // has banked in at addr, ROMs ignored (`mem read --view=ram`, `mem
+      // write`). decode/palette stay available before it is built.
       // gfx view <addr> <w> <h> <mode> <path> writes a BMP to path: same
       // traversal rule as every other file-writing command. Checked first, as
       // it needs no machine.
       if (parts[1] == "view" && parts.size() >= 7 && !is_safe_path(parts[6]))
         return "ERR 403 path-traversal-blocked\n";
-      bool const needs_host_mem = parts[1] == "view" || parts[1] == "paint";
-      if (needs_host_mem && !cpc_host_memory_ready())
-        return err_with_context(409,
-                                "machine-not-ready");  // gfx view/paint read
-                                                       // raw pbRAM (beads-nzhe)
+      bool const needs_machine = parts[1] == "view" || parts[1] == "paint";
+      if (needs_machine && !cpc_machine_ready())
+        return err_with_context(409, "machine-not-ready");  // (beads-nzhe)
+      auto const read_banked_ram = [](unsigned int addr, int len) {
+        std::vector<uint8_t> bytes(static_cast<size_t>(len));
+        for (int i = 0; i < len; i++)
+          bytes[i] = z80_read_mem_via_write_bank(static_cast<word>(addr + i));
+        return bytes;
+      };
 
       if (parts[1] == "view" && parts.size() >= 6) {
         // gfx view <addr> <width_bytes> <height> <mode> [path]
@@ -6682,29 +6686,29 @@ std::string handle_command(const std::string& line) {
           if (h <= 0 || h > 256) return "ERR 400 height must be 1-256 rows\n";
 
           GfxViewParams params;
-          params.address = static_cast<uint16_t>(addr & 0xFFFF);
+          params.address = 0;  // the bytes read start at addr
           params.width = w;
           params.height = h;
           params.mode = mode;
 
           uint32_t palette[16];
-          gfx_get_palette_rgba(palette, 16);
-
-          // Decode under a pause lease: a concurrent rebuild frees pbRAMbuffer
+          // Read under a pause lease: a concurrent rebuild frees the machine
           // and the gate above is check-then-use without it (beads-nzhe r4).
-          std::vector<uint32_t> pixels;
-          int pixel_width = 0;
+          std::vector<uint8_t> bytes;
           {
             CpcPauseLease lease;
             if (!lease.idle()) return z80_not_idle(lease);
-            if (!cpc_host_memory_ready()) {
+            if (!cpc_machine_ready()) {
               lease.restore_run_state();
               return err_with_context(409, "machine-not-ready");
             }
-            pixel_width = gfx_decode(pbRAM, cpc_host_ram_bytes(), params,
-                                     palette, pixels);
+            bytes = read_banked_ram(addr, w * h);
+            gfx_get_palette_rgba(palette, 16);
             lease.restore_run_state();
           }
+          std::vector<uint32_t> pixels;
+          int const pixel_width =
+              gfx_decode(bytes.data(), bytes.size(), params, palette, pixels);
           if (pixel_width == 0) return "ERR 500 decode failed\n";
 
           if (parts.size() >= 7) {
@@ -6761,26 +6765,33 @@ std::string handle_command(const std::string& line) {
           int const x = parse_int(parts[6]);
           int const y = parse_int(parts[7]);
           int const color = parse_int(parts[8]);
+          if (w <= 0 || w > 256) return "ERR 400 width must be 1-256 bytes\n";
+          if (h <= 0 || h > 256) return "ERR 400 height must be 1-256 rows\n";
 
           GfxViewParams params;
-          params.address = static_cast<uint16_t>(addr & 0xFFFF);
+          params.address = 0;  // the bytes read start at addr
           params.width = w;
           params.height = h;
           params.mode = mode;
 
-          // Under a pause lease like gfx view: a rebuild frees pbRAMbuffer
-          // mid-paint otherwise (beads-nzhe r4).
+          // Under a pause lease like gfx view (beads-nzhe r4).
           {
             CpcPauseLease lease;
             if (!lease.idle()) return z80_not_idle(lease);
-            if (!cpc_host_memory_ready()) {
+            if (!cpc_machine_ready()) {
               lease.restore_run_state();
               return err_with_context(409, "machine-not-ready");
             }
-            if (!gfx_paint(pbRAM, cpc_host_ram_bytes(), params, x, y,
+            std::vector<uint8_t> const was = read_banked_ram(addr, w * h);
+            std::vector<uint8_t> bytes = was;
+            if (!gfx_paint(bytes.data(), bytes.size(), params, x, y,
                            static_cast<uint8_t>(color))) {
               lease.restore_run_state();
               return "ERR 400 paint failed (out of bounds?)\n";
+            }
+            for (size_t i = 0; i < bytes.size(); i++) {
+              if (bytes[i] != was[i])
+                z80_write_mem(static_cast<word>(addr + i), bytes[i]);
             }
             lease.restore_run_state();
           }
@@ -6798,7 +6809,15 @@ std::string handle_command(const std::string& line) {
         // blue channels in the text. Unpack the bytes and print them in true
         // R,G,B,A order so the hex matches what the screen actually renders.
         uint32_t palette[16];
-        gfx_get_palette_rgba(palette, 16);
+        if (cpc_machine_ready()) {
+          // A Plus's colours are read from its ASIC: hold the machine.
+          CpcPauseLease lease;
+          if (!lease.idle()) return z80_not_idle(lease);
+          gfx_get_palette_rgba(palette, 16);
+          lease.restore_run_state();
+        } else {
+          gfx_get_palette_rgba(palette, 16);
+        }
         std::ostringstream resp;
         resp << "OK\n";
         for (int i = 0; i < 16; i++) {

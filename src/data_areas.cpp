@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 
@@ -9,6 +11,7 @@ DataAreaManager g_data_areas;
 
 void DataAreaManager::mark(uint16_t start, uint16_t end, DataType type,
                            const std::string& label) {
+  std::scoped_lock const lock(mutex_);
   // Remove any existing areas that overlap with the new one
   auto it = areas_.begin();
   while (it != areas_.end()) {
@@ -21,11 +24,18 @@ void DataAreaManager::mark(uint16_t start, uint16_t end, DataType type,
   areas_[start] = DataArea{start, end, type, label};
 }
 
-void DataAreaManager::clear(uint16_t start) { areas_.erase(start); }
+void DataAreaManager::clear(uint16_t start) {
+  std::scoped_lock const lock(mutex_);
+  areas_.erase(start);
+}
 
-void DataAreaManager::clear_all() { areas_.clear(); }
+void DataAreaManager::clear_all() {
+  std::scoped_lock const lock(mutex_);
+  areas_.clear();
+}
 
 std::vector<DataArea> DataAreaManager::list() const {
+  std::scoped_lock const lock(mutex_);
   std::vector<DataArea> result;
   result.reserve(areas_.size());
   for (const auto& kv : areas_) {
@@ -34,35 +44,41 @@ std::vector<DataArea> DataAreaManager::list() const {
   return result;
 }
 
-const DataArea* DataAreaManager::find(uint16_t addr) const {
+std::optional<DataArea> DataAreaManager::find(uint16_t addr) const {
+  std::scoped_lock const lock(mutex_);
   // O(log N) binary search using map ordering by start address
   auto it = areas_.upper_bound(addr);
-  if (it == areas_.begin()) return nullptr;
+  if (it == areas_.begin()) return std::nullopt;
   --it;
   if (addr >= it->second.start && addr <= it->second.end) {
-    return &it->second;
+    return it->second;
   }
-  return nullptr;
+  return std::nullopt;
 }
 
 std::string DataAreaManager::format_at(uint16_t addr, const uint8_t* mem,
                                        size_t mem_size,
                                        int* bytes_consumed) const {
-  const DataArea* area = find(addr);
+  std::optional<DataArea> const area = find(addr);
   if (!area) {
     if (bytes_consumed) *bytes_consumed = 0;
     return {};
   }
+  return format_area(*area, addr, mem, mem_size, bytes_consumed);
+}
 
+std::string DataAreaManager::format_area(const DataArea& area, uint16_t addr,
+                                         const uint8_t* mem, size_t mem_size,
+                                         int* bytes_consumed) {
   std::ostringstream oss;
   oss << std::hex << std::uppercase << std::setfill('0');
   int consumed = 0;
 
-  switch (area->type) {
+  switch (area.type) {
     case DataType::BYTES: {
       oss << "db ";
       int const remaining =
-          static_cast<int>(area->end) - static_cast<int>(addr) + 1;
+          static_cast<int>(area.end) - static_cast<int>(addr) + 1;
       int const count = std::min(remaining, 8);
       for (int i = 0; i < count; i++) {
         if (static_cast<size_t>(i) >= mem_size) break;
@@ -75,7 +91,7 @@ std::string DataAreaManager::format_at(uint16_t addr, const uint8_t* mem,
     case DataType::WORDS: {
       oss << "dw ";
       int const remaining_bytes =
-          static_cast<int>(area->end) - static_cast<int>(addr) + 1;
+          static_cast<int>(area.end) - static_cast<int>(addr) + 1;
       int const word_count = std::min(remaining_bytes / 2, 4);
       for (int i = 0; i < word_count; i++) {
         size_t const off = static_cast<size_t>(i * 2);
@@ -91,7 +107,7 @@ std::string DataAreaManager::format_at(uint16_t addr, const uint8_t* mem,
     case DataType::TEXT: {
       oss << "db ";
       int const remaining =
-          static_cast<int>(area->end) - static_cast<int>(addr) + 1;
+          static_cast<int>(area.end) - static_cast<int>(addr) + 1;
       int const count = std::min(remaining, 64);
       bool in_string = false;
       bool first = true;

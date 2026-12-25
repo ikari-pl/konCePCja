@@ -13,6 +13,11 @@ long file_size(int fd);
 // Returns true when every byte was transferred without an I/O error.
 bool file_copy(std::FILE* in, std::FILE* out);
 
+// Reads all of the file `path` into `out`. False, with `out` left alone, when
+// it cannot be opened or read. A directory opens on some systems and fails at
+// the first read, which an istreambuf_iterator either hides or throws from.
+bool file_read_all(const std::string& path, std::string& out);
+
 // True when `filepath` names an existing directory.
 bool is_directory(const std::string& filepath);
 

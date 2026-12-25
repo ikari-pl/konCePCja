@@ -95,6 +95,16 @@ TEST(DiscToolsListing, NeverListedIsAlwaysStale) {
   EXPECT_TRUE(disc_tools_listing_stale(never, {1, 0}));
 }
 
+// ── ASIC sprites ─────────────────────────────────────────────────────────────
+
+TEST(AsicSprites, AreDrawnWhenTheyHaveASizeBothWays) {
+  EXPECT_FALSE(asic_sprite_drawn(0, 0));
+  EXPECT_FALSE(asic_sprite_drawn(1, 0));
+  EXPECT_FALSE(asic_sprite_drawn(0, 4));
+  EXPECT_TRUE(asic_sprite_drawn(1, 1));
+  EXPECT_TRUE(asic_sprite_drawn(4, 2));
+}
+
 // ── Toast placement ─────────────────────────────────────────────────────────
 
 TEST(ToastPos, AnchorsBottomRightOfTheWorkRect) {

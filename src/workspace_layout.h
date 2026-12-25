@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "koncepcja.h"
+
 enum class WorkspacePreset : std::uint8_t { Debug, IDE, Hardware };
 
 // Render the fullscreen dockspace host window (call before other windows).
@@ -15,6 +17,12 @@ void workspace_render_dockspace();
 void workspace_render_cpc_screen();
 // The same with the picture given (an ImTextureID and its size in pixels).
 void workspace_render_cpc_picture(uintptr_t texture, int tex_w, int tex_h);
+
+// The size the docked CPC Screen draws the picture at in a space of `avail_w` x
+// `avail_h`: whole multiples of 768x540, or the largest that fits, whatever
+// size the video plugin's texture has. `crt_aspect`: 4:3 (768x576).
+void workspace_picture_size(t_CPC::ScreenScale scale, bool crt_aspect,
+                            float avail_w, float avail_h, float& w, float& h);
 
 // Apply a preset layout using DockBuilder.
 // Resets dockspace splits and docks windows by title.

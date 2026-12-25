@@ -36,10 +36,13 @@
 #include "devtools_ui.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
+#include "gfx_finder.h"
 #include "headless_imgui.h"
+#include "hw/asic.h"
 #include "hw/probe.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "imgui_state.h"
 #include "imgui_ui.h"
 #include "imgui_ui_host.h"
 #include "koncepcja.h"
@@ -51,6 +54,7 @@
 #include "subcycle_bridge.h"
 #include "symfile.h"
 #include "test_bridge_rom.h"
+#include "workspace_layout.h"
 #include "z80_view.h"
 
 extern t_z80regs z80;
@@ -918,12 +922,12 @@ class OtherHolder {
 
 // Sweeps the mouse over `win`, one frame per position, until the item `id`
 // is hovered. Leaves the mouse there; false when it never was.
-bool hover_item(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
-                const char* label) {
+bool hover_id(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
+              const std::function<ImGuiID(ImGuiWindow*)>& id_in) {
   gui.settled_frames([&dt] { dt.render(); });
   ImGuiWindow* win = ImGui::FindWindowByName(window);
   if (win == nullptr) return false;
-  ImGuiID const target = ImHashStr(label, 0, win->ID);
+  ImGuiID const target = id_in(win);
   for (float y = win->Pos.y + 2.0f; y < win->Pos.y + win->Size.y; y += 6.0f) {
     for (float x = win->Pos.x + 2.0f; x < win->Pos.x + win->Size.x; x += 6.0f) {
       ImGui::GetIO().AddMousePosEvent(x, y);
@@ -932,6 +936,13 @@ bool hover_item(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
     }
   }
   return false;
+}
+
+bool hover_item(HeadlessImGui& gui, DevToolsUI& dt, const char* window,
+                const char* label) {
+  return hover_id(gui, dt, window, [label](ImGuiWindow const* win) {
+    return ImHashStr(label, 0, win->ID);
+  });
 }
 
 // Clicks where the mouse is.
@@ -1080,6 +1091,94 @@ TEST_F(DevToolsRenderTest, SelectedByteLeavesDigitsTypedElsewhereAlone) {
       << "the byte editor took the keyboard";
 }
 
+// Two digits typed on a selected byte are its new value, and the next byte's
+// editor does not start with them.
+TEST_F(DevToolsRenderTest, DigitsTypedOnAByteReplaceIt) {
+  dt_.toggle_window("memory_hex");
+  auto const render = [this] { dt_.render(); };
+  gui_.settled_frames(render);
+  ImGuiWindow const* const view = memhex_view();
+  ASSERT_NE(nullptr, view);
+  float const y = view->DC.CursorStartPos.y + (ImGui::GetTextLineHeight() / 2);
+  auto const byte_at = [&](int col) {
+    float const cell =
+        ImGui::CalcTextSize("00").x + ImGui::GetStyle().ItemSpacing.x;
+    return ImVec2(view->DC.CursorStartPos.x + ImGui::CalcTextSize("0000:").x +
+                      ImGui::GetStyle().ItemSpacing.x +
+                      (cell * static_cast<float>(col)) + 3,
+                  y);
+  };
+  auto const press = [&](ImGuiKey key) {
+    ImGui::GetIO().AddKeyEvent(key, true);
+    gui_.frame(render);
+    ImGui::GetIO().AddKeyEvent(key, false);
+    gui_.settled_frames(render);
+  };
+  byte* const ram = membank_write[0];  // under the ROM paged in at &0000
+  ram[1] = 0x11;
+  ram[2] = 0x22;
+  EXPECT_FALSE(dt_.takes_hex_digits());
+  click_at(gui_, render, byte_at(1));
+  EXPECT_TRUE(dt_.takes_hex_digits());
+  type_keys(gui_, render, "be");
+  EXPECT_TRUE(dt_.takes_hex_digits());
+  press(ImGuiKey_Enter);
+  EXPECT_EQ(0xBE, ram[1]);
+  EXPECT_FALSE(dt_.takes_hex_digits());
+
+  // Double-click, then Enter: the byte keeps its value.
+  ImGui::GetIO().AddMousePosEvent(byte_at(2).x, byte_at(2).y);
+  gui_.settled_frames(render);
+  for (int i = 0; i < 2; i++) {
+    for (bool const down : {true, false}) {
+      ImGui::GetIO().AddMouseButtonEvent(0, down);
+      gui_.frame(render);
+    }
+  }
+  gui_.settled_frames(render);
+  ASSERT_TRUE(ImGui::GetIO().WantTextInput) << "the byte did not open";
+  press(ImGuiKey_Enter);
+  EXPECT_EQ(0x22, ram[2]);
+}
+
+// The menu acts on the byte under the mouse, not on the first of its row.
+TEST_F(DevToolsRenderTest, MemoryHexMenuIsForTheByteUnderTheMouse) {
+  dt_.toggle_window("memory_hex");
+  auto const render = [this] { dt_.render(); };
+  gui_.settled_frames(render);
+  ImGuiWindow const* const view = memhex_view();
+  ASSERT_NE(nullptr, view);
+  float const spacing = ImGui::GetStyle().ItemSpacing.x;
+  ImVec2 const at(
+      view->DC.CursorStartPos.x + ImGui::CalcTextSize("0000:").x + spacing +
+          (5 * (ImGui::CalcTextSize("00").x + spacing)) + 3,
+      view->DC.CursorStartPos.y + ImGui::GetTextLineHeightWithSpacing() + 4);
+  ImGui::GetIO().AddMousePosEvent(at.x, at.y);
+  gui_.settled_frames(render);
+  for (bool const down : {true, false}) {
+    ImGui::GetIO().AddMouseButtonEvent(1, down);
+    gui_.frame(render);
+  }
+  gui_.settled_frames(render);
+  ImGuiWindow const* const menu = ImGui::GetCurrentContext()->NavWindow;
+  ASSERT_NE(nullptr, menu);
+  ASSERT_NE(0, menu->Flags & ImGuiWindowFlags_Popup) << "no menu opened";
+  // "Disassemble here", the second item under the address and the line.
+  ImVec2 item(menu->Pos.x + 20, 0);
+  for (float y = menu->Pos.y + menu->Size.y - 4; y > menu->Pos.y; y -= 3) {
+    ImGui::GetIO().AddMousePosEvent(item.x, y);
+    gui_.frame(render);
+    if (ImGui::GetCurrentContext()->HoveredId ==
+        ImHashStr("Disassemble here", 0, menu->ID)) {
+      item.y = y;
+      break;
+    }
+  }
+  ASSERT_GT(item.y, 0.0f);
+  click(gui_, dt_);
+  EXPECT_EQ(0x0015, dt_.disassembly_anchor());
+}
+
 // -----------------------------------------------
 // The debugger keys against the emulator's (F5 is also Reset)
 // -----------------------------------------------
@@ -1156,6 +1255,88 @@ TEST_F(DebuggerKeys, AreKeptFromTheEmulatorWhileDevToolsHasTheKeyboard) {
   SDL_Event up = key_down(SDLK_F5);
   up.type = SDL_EVENT_KEY_UP;
   EXPECT_FALSE(host_.debugger_takes_key(up));
+}
+
+// The digit that opens the byte editor comes before the editor has the
+// keyboard: it typed into the CPC as well.
+TEST_F(DebuggerKeys, ADigitForTheSelectedByteStaysOutOfTheCpc) {
+  *g_devtools_ui.window_ptr("memory_hex") = true;
+  frames(3);
+  ImGuiWindow const* const view = memhex_view();
+  ASSERT_NE(nullptr, view);
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_B)));
+  click_at(
+      gui_, [] { g_devtools_ui.render(); },
+      ImVec2(view->DC.CursorStartPos.x + ImGui::CalcTextSize("0000: 0").x,
+             view->DC.CursorStartPos.y + (ImGui::GetTextLineHeight() / 2)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_B)));
+  EXPECT_TRUE(host_.debugger_takes_key(key_down(SDLK_7)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_G)));
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_B, SDL_KMOD_LCTRL)));
+  ImGui::SetWindowFocus(nullptr);
+  frames(2);
+  EXPECT_FALSE(host_.debugger_takes_key(key_down(SDLK_B)));
+  *g_devtools_ui.window_ptr("memory_hex") = false;
+}
+
+// Hiding DevTools closed its windows for good: shown again, by F12 or by a
+// breakpoint, there was only its bar.
+TEST_F(DebuggerKeys, DevToolsShownAgainHasTheWindowsItWasHiddenWith) {
+  host_.set_debugger_visible(false);
+  host_.set_debugger_visible(false);
+  EXPECT_FALSE(g_devtools_ui.any_window_open());
+  host_.set_debugger_visible(true);
+  EXPECT_TRUE(g_devtools_ui.is_window_open("registers"));
+  EXPECT_FALSE(g_devtools_ui.is_window_open("stack"));
+  // One the user closed while DevTools was shown stays closed.
+  *g_devtools_ui.window_ptr("registers") = false;
+  host_.set_debugger_visible(false);
+  host_.set_debugger_visible(true);
+  EXPECT_FALSE(g_devtools_ui.any_window_open());
+  imgui_state.show_devtools = false;
+}
+
+// A preset chosen while DevTools is hidden shows its own windows, not the ones
+// DevTools was hidden with as well.
+TEST_F(DebuggerKeys, APresetReplacesTheWindowsDevToolsWasHiddenWith) {
+  ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+  host_.set_debugger_visible(true);
+  *g_devtools_ui.window_ptr("assembler") = true;
+  host_.set_debugger_visible(false);
+  gui_.frame([] { workspace_apply_preset(WorkspacePreset::IDE); });
+  EXPECT_TRUE(imgui_state.show_devtools);
+  g_devtools_ui.reopen_hidden_windows();  // the next frame's bar does this
+  EXPECT_TRUE(g_devtools_ui.is_window_open("symbols"));
+  EXPECT_FALSE(g_devtools_ui.is_window_open("assembler"));
+  g_devtools_ui.close_all_windows();
+  imgui_state.show_devtools = false;
+}
+
+TEST_F(DevToolsRenderTest, NewWindowsOpenBelowTheBars) {
+  bool const was = imgui_state.show_devtools;
+  imgui_state.show_devtools = true;
+  dt_.toggle_window("registers");
+  gui_.settled_frames([this] { dt_.render(); });
+  ImGuiWindow const* const win = ImGui::FindWindowByName("Registers");
+  ASSERT_NE(nullptr, win);
+  EXPECT_GE(win->Pos.y, static_cast<float>(imgui_topbar_height()) +
+                            ImGui::GetFrameHeight());
+  imgui_state.show_devtools = was;
+}
+
+TEST(WorkspacePicture, SizeIsTheMachinesNotTheTextures) {
+  using Scale = t_CPC::ScreenScale;
+  float w = 0;
+  float h = 0;
+  workspace_picture_size(Scale::X1, false, 100, 100, w, h);
+  EXPECT_EQ(768, w);
+  EXPECT_EQ(540, h);
+  workspace_picture_size(Scale::X2, true, 100, 100, w, h);
+  EXPECT_EQ(1536, w);
+  EXPECT_EQ(1152, h);
+  workspace_picture_size(Scale::Fit, true, 800, 300, w, h);
+  EXPECT_FLOAT_EQ(400, w);
+  EXPECT_FLOAT_EQ(300, h);
 }
 
 TEST_F(DebuggerKeys, StayTheEmulatorsWhenDevToolsIsOnlyOpen) {
@@ -1259,7 +1440,7 @@ class RecordingTarget final : public dbg::IDebugTarget {
   }
   dbg::EditTicket add_symbol(word, const std::string&) override { return 0; }
   void del_symbol(const std::string&) override {}
-  void load_symbols(const std::string&) override {}
+  bool load_symbols(const std::string&, std::string&) override { return true; }
   bool save_symbols(const std::string&) override { return false; }
   void poll_step_outcome() override {}
 
@@ -1329,6 +1510,168 @@ TEST_F(DevToolsRenderTest, GraphicsFinderPaintWaitsForAnotherHolder) {
   EXPECT_TRUE(before == other.seen())
       << "the paint was written while another holder had the machine alone";
   EXPECT_FALSE(before == memory_image()) << "the paint was never written";
+}
+
+// With a ROM paged in over the address the finder showed the ROM and painted
+// the RAM under it.
+TEST_F(DevToolsRenderTest, GraphicsFinderShowsAndPaintsTheRam) {
+  dt_.toggle_window("gfx_finder");
+  dt_.navigate_to(TestRam::kRomShadowAddr, NavTarget::GFX);
+  ASSERT_TRUE(hover_item(gui_, dt_, "Graphics Finder", "##gfxcanvas"));
+  click(gui_, dt_);
+  // Mode 1, pen 1 on one of the byte's four pixels, the RAM's others kept.
+  byte const painted = membank_write[0][TestRam::kRomShadowAddr];
+  EXPECT_NE(TestRam::kRamByte, painted);
+  bool from_ram = false;
+  for (int px = 0; px < 4; px++) {
+    byte const mask = static_cast<byte>(0x88 >> px);
+    byte const pen1 = static_cast<byte>(0x80 >> px);
+    from_ram |= painted == ((TestRam::kRamByte & ~mask) | pen1);
+  }
+  EXPECT_TRUE(from_ram) << static_cast<int>(painted);
+}
+
+namespace {
+
+// Moves the mouse to the X of the first file Disc Tools lists.
+bool hover_delete(HeadlessImGui& gui, DevToolsUI& dt) {
+  return hover_id(gui, dt, "Disc Tools", [](ImGuiWindow* win) {
+    int const row = 0;
+    auto& tables = ImGui::GetCurrentContext()->Tables;
+    ImGuiID table = 0;
+    for (int n = 0; n < tables.GetMapSize() && table == 0; n++) {
+      ImGuiTable const* const t = tables.TryGetMapData(n);
+      if (t != nullptr && t->OuterWindow == win) table = t->ID;
+    }
+    return ImHashStr("X", 0, ImHashData(&row, sizeof(row), table));
+  });
+}
+
+}  // namespace
+
+// Format and the listing's X did it at once: a click beside Save and the file
+// was gone.
+TEST_F(DevToolsRenderTest, DiscToolsAsksBeforeADiscLosesAnything) {
+  SwapDiscs const discs;
+  ASSERT_EQ(0, dsk_load(discs.two(), &driveA));
+  dt_.toggle_window("disc_tools");
+  auto const files = [this] {
+    gui_.settled_frames([this] { dt_.render(); });
+    std::string err;
+    return disk_list_files(&driveA, err).size();
+  };
+  ASSERT_EQ(2u, files());
+  auto const answer = [this](const char* button) {
+    return hover_item(gui_, dt_, "Change the disc?", button);
+  };
+  ASSERT_TRUE(hover_delete(gui_, dt_));
+  click(gui_, dt_);
+  EXPECT_EQ(2u, files());
+  ASSERT_TRUE(answer("Cancel"));
+  click(gui_, dt_);
+  EXPECT_EQ(2u, files());
+  ASSERT_TRUE(hover_delete(gui_, dt_));
+  click(gui_, dt_);
+  ASSERT_TRUE(answer("Delete it"));
+  click(gui_, dt_);
+  EXPECT_EQ(1u, files());
+
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format Disc"));
+  click(gui_, dt_);
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format"));
+  click(gui_, dt_);
+  EXPECT_EQ(1u, files());
+  ASSERT_TRUE(answer("Format it"));
+  click(gui_, dt_);
+  EXPECT_EQ(0u, files());
+}
+
+// The question is about the disc it was asked for: one that came into the drive
+// meanwhile keeps its files.
+TEST_F(DevToolsRenderTest, DiscToolsLeavesADiscSwappedInWhileItAskedAlone) {
+  SwapDiscs const discs;
+  dt_.toggle_window("disc_tools");
+  auto const render = [this] { gui_.settled_frames([this] { dt_.render(); }); };
+  std::vector<std::string> const both = {"THREE.BIN", "TWO.BIN"};
+  auto const names = [] {
+    std::string err;
+    std::vector<std::string> out;
+    for (auto const& f : disk_list_files(&driveA, err))
+      out.push_back(f.display_name);
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  auto const swap_and_confirm = [&](const char* button) {
+    ASSERT_NE(nullptr, ImGui::GetTopMostPopupModal());
+    ASSERT_EQ(0, dsk_load(discs.two(), &driveA));
+    ASSERT_EQ(both, names());
+    imgui_state.toasts.clear();
+    ASSERT_TRUE(hover_item(gui_, dt_, "Change the disc?", button));
+    click(gui_, dt_);
+    EXPECT_EQ(nullptr, ImGui::GetTopMostPopupModal());
+    EXPECT_EQ(both, names());
+    ASSERT_EQ(1u, imgui_state.toasts.size());
+    EXPECT_EQ("Another disc is in the drive now: nothing was done",
+              imgui_state.toasts.front().message);
+    imgui_state.toasts.clear();
+  };
+
+  // A copy of the same disc, so that it has a file of that name to lose.
+  ASSERT_EQ(0, dsk_load(discs.two(), &driveA));
+  render();
+  ASSERT_TRUE(hover_delete(gui_, dt_));
+  click(gui_, dt_);
+  swap_and_confirm("Delete it");
+
+  ASSERT_EQ(0, dsk_load(discs.one(), &driveA));
+  render();
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format Disc"));
+  click(gui_, dt_);
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format"));
+  click(gui_, dt_);
+  swap_and_confirm("Format it");
+}
+
+TEST_F(DevToolsRenderTest, LoadingSymbolsSaysWhatItDid) {
+  dbg::IDebugTarget& target = dbg::local_debug_target();
+  std::filesystem::path const file =
+      std::filesystem::temp_directory_path() /
+      ("koncepcja-sym-" + std::to_string(startup_manifest_self_pid()) + ".sym");
+  std::string told;
+  EXPECT_FALSE(target.load_symbols(file.string(), told));
+  EXPECT_EQ("Cannot read " + file.string(), told);
+  ASSERT_TRUE(target.save_symbols(file.string()));
+  EXPECT_FALSE(target.load_symbols(file.string(), told));
+  EXPECT_EQ("No symbols in " + file.string(), told);
+  target.add_symbol(0x8000, "start");
+  ASSERT_TRUE(target.save_symbols(file.string()));
+  EXPECT_TRUE(target.load_symbols(file.string(), told));
+  EXPECT_EQ("Loaded 1 symbol from " + file.string(), told);
+  std::filesystem::remove(file);
+  g_symfile.clear();
+}
+
+// On a Plus the pens' colours are the ASIC's, whichever port set them.
+TEST(GfxPalette, IsTheAsicsOnAPlus) {
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  uint16_t rgb = 0;
+  EXPECT_FALSE(gfx_is_plus());
+  EXPECT_FALSE(gfx_plus_colour(3, rgb));
+  subcycle::Machine* const m = subcycle_bridge_machine();
+  m->set_asic(true);
+  ASSERT_TRUE(gfx_is_plus());
+  asic_fast_io_write(m->asic(), 0x7FFF, 0x03, 0);         // pen 3
+  asic_fast_io_write(m->asic(), 0x7FFF, 0x40 | 0x0C, 0);  // bright red
+  ASSERT_TRUE(gfx_plus_colour(3, rgb));
+  EXPECT_EQ(0xF00, rgb);
+  unsigned int const saved_intensity = CPC.scr_intensity;
+  CPC.scr_intensity = 10;
+  uint32_t palette[16];
+  gfx_get_palette_rgba(palette, 16);
+  CPC.scr_intensity = saved_intensity;
+  EXPECT_EQ(0u, (palette[3] >> 8) & 0xFFFF);
+  EXPECT_EQ(255u, palette[3] & 0xFF);
 }
 
 TEST_F(DevToolsRenderTest, AssembleWaitsForAnotherHolder) {
@@ -1567,6 +1910,98 @@ TEST(LocalDebugTargetWrites, EditsLandOnTheMachine) {
 
 // The Disassembly gutter adds and removes a breakpoint through the target,
 // on the machine of this process (z80's list).
+// An instruction, or a data area's line, that runs across PC used to hide the
+// one at PC: there was no line there to mark or to scroll to.
+TEST_F(DevToolsRenderTest, DisassemblyAlwaysHasALineAtThePc) {
+  gui_.frame([this] { dt_.render(); });
+  g_data_areas.clear_all();
+  // LD BC,&3E01: the &3E is where PC is, so decoding from before it swallows
+  // the LD A,&10 there.
+  word const pc = 0x8001;
+  membank_write[2][0] = 0x01;
+  membank_write[2][1] = 0x3E;
+  membank_write[2][2] = 0x10;
+  auto const line_at = [this](word at) {
+    for (const auto& line : dt_.disassembly_lines(at, 48))
+      if (line.addr == at) return line.text;
+    return std::string("no line");
+  };
+  EXPECT_EQ("ld a,$10", line_at(pc));
+  g_data_areas.mark(0x7FFD, 0x8000, DataType::BYTES);
+  EXPECT_EQ("ld a,$10", line_at(pc));
+  g_data_areas.mark(0x7FF8, 0x8010, DataType::TEXT);
+  auto const lines = dt_.disassembly_lines(pc, 48);
+  EXPECT_TRUE(std::any_of(lines.begin(), lines.end(),
+                          [pc](const auto& line) { return line.addr == pc; }));
+  g_data_areas.clear_all();
+}
+
+// The cache keeps what PC ran over; code written there since shows as it is.
+TEST_F(DevToolsRenderTest, DisassemblyFollowsCodeThatChanged) {
+  z80.PC.w.l = 0x8000;
+  membank_write[2][0] = 0x3E;
+  membank_write[2][1] = 0x10;
+  dt_.toggle_window("disassembly");
+  gui_.settled_frames([this] { dt_.render(); });
+  auto const at_pc = [this] {
+    for (const auto& line : dt_.disassembly_lines(0x8000, 48))
+      if (line.addr == 0x8000) return line.text;
+    return std::string("no line");
+  };
+  EXPECT_EQ("ld a,$10", at_pc());
+  z80.PC.w.l = 0x9000;  // moved on, the line stays in view
+  gui_.settled_frames([this] { dt_.render(); });
+  membank_write[2][1] = 0x20;
+  EXPECT_EQ("ld a,$20", at_pc());
+  membank_write[2][0] = 0xC9;
+  EXPECT_EQ("ret", at_pc());
+}
+
+TEST_F(DevToolsRenderTest, DisassemblyScrollsOnThroughMemory) {
+  z80.PC.w.l = 0x8000;
+  dt_.toggle_window("disassembly");
+  gui_.settled_frames([this] { dt_.render(); });
+  ImGuiWindow* const win = ImGui::FindWindowByName("Disassembly");
+  ASSERT_NE(win, nullptr);
+  ImGui::GetIO().AddMousePosEvent(win->Pos.x + (win->Size.x * 0.5f),
+                                  win->Pos.y + (win->Size.y * 0.7f));
+  auto const wheel = [this](float dy, int times) {
+    for (int i = 0; i < times; i++) {
+      ImGui::GetIO().AddMouseWheelEvent(0, dy);
+      gui_.frame([this] { dt_.render(); });
+      gui_.frame([this] { dt_.render(); });
+    }
+  };
+  EXPECT_EQ(0x8000, dt_.disassembly_anchor());
+  wheel(-1, 100);
+  word const down = dt_.disassembly_anchor();
+  EXPECT_GT(down, 0x8080);
+  EXPECT_LT(down, 0xA000);
+  wheel(1, 200);
+  EXPECT_LT(dt_.disassembly_anchor(), 0x8000);
+  EXPECT_GT(dt_.disassembly_anchor(), 0x4000);
+
+  dt_.navigate_disassembly(0x8000);
+  gui_.settled_frames([this] { dt_.render(); });
+  EXPECT_EQ(0x8000, dt_.disassembly_anchor());
+  for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows)
+    if (std::string(w->Name).find("##disasm_scroll") != std::string::npos)
+      ImGui::FocusWindow(w);
+  gui_.settled_frames([this] { dt_.render(); });
+  auto const key = [this](ImGuiKey k) {
+    for (bool const down_now : {true, false}) {
+      ImGui::GetIO().AddKeyEvent(k, down_now);
+      gui_.frame([this] { dt_.render(); });
+    }
+    gui_.settled_frames([this] { dt_.render(); });
+  };
+  key(ImGuiKey_PageDown);
+  word const paged = dt_.disassembly_anchor();
+  EXPECT_GT(paged, 0x8000);
+  key(ImGuiKey_PageUp);
+  EXPECT_LT(dt_.disassembly_anchor(), paged);
+}
+
 TEST_F(DevToolsRenderTest, DisassemblyGutterTogglesALocalBreakpoint) {
   z80_clear_breakpoints();
   pin_registers();

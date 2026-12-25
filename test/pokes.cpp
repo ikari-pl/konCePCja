@@ -365,4 +365,12 @@ TEST_F(PokesTest, DoubleApplyPreservesOriginalValue) {
   EXPECT_EQ(mock_mem[1000], 77);  // correctly restored
 }
 
+// A folder opens as a file on some systems and fails at the first read: an
+// error, and the pokes already loaded stay.
+TEST_F(PokesTest, LoadingAFolderIsAnErrorAndKeepsTheGames) {
+  ASSERT_EQ(mgr.load_from_string("NGame\nMLives\nY 1000 42 0\n"), "");
+  EXPECT_NE(mgr.load(std::filesystem::temp_directory_path().string()), "");
+  EXPECT_EQ(mgr.games().size(), 1u);
+}
+
 }  // namespace

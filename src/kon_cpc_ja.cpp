@@ -2569,14 +2569,6 @@ size_t cpc_host_ram_bytes() {
   return g_host_ram_bytes.load(std::memory_order_acquire);
 }
 
-bool cpc_host_memory_ready() {
-  // The init flag alone: host buffers (pbRAM, pbROM) exist only after
-  // emulator_init(), even when a bridge machine is up in a unit test. Commands
-  // that read the raw host buffers (gfx view/paint) gate on this, not on
-  // cpc_machine_ready().
-  return g_machine_memory_ready.load(std::memory_order_acquire);
-}
-
 bool cpc_read_while_stopped(const std::function<void()>& read) {
   std::scoped_lock const lock(g_pause_mutex);
   if (!CPC.paused || g_pause_lease_count != 0) return false;
@@ -4511,7 +4503,7 @@ void showVJoystick() {
 
 namespace {
 // F12 / Tools ▸ DevTools: verbose logging and the debugger UI go together.
-// Hiding the debugger also closes its windows.
+// Hiding the debugger also closes its windows, showing it reopens them.
 void toggle_debug_mode() {
   imgui_state.show_devtools = !imgui_state.show_devtools;
   log_verbose = imgui_state.show_devtools;

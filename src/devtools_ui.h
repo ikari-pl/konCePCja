@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -51,6 +53,11 @@ class DevToolsUI {
   // Whether the window `name` was drawn last frame (tests).
   bool window_drawn(const std::string& name) const;
   void close_all_windows();
+  // Closes them until reopen_hidden_windows(): DevTools hidden and shown again
+  // is as it was. Any thread, as set_debugger_visible() is.
+  void hide_windows();
+  void reopen_hidden_windows();
+  void forget_hidden_windows();
 
   // Per-window render timing (microseconds, updated each frame)
   static constexpr int NUM_WINDOWS = 18;
@@ -92,10 +99,26 @@ class DevToolsUI {
 
   // Request cache invalidation — safe to call from any thread.
   // Actual clearing happens on the next render() call (main thread).
+  // One line of the Disassembly window.
+  struct DisasmLine {
+    word addr = 0;
+    std::string text;
+    std::string label;
+    bool is_data_area = false;
+  };
+  // `count` lines, from up to 16 bytes before `anchor`. A line always starts
+  // at `anchor`: what decodes across it is shown as bytes up to there.
+  std::vector<DisasmLine> disassembly_lines(word anchor, int count);
+  // The address the window is showing: PC while it follows PC.
+  word disassembly_anchor();
+
   void disasm_cache_invalidate() { disasm_cache_pending_clear_.store(true); }
 
   // Mark symbol table cache as stale — safe to call from any thread.
   void symtable_mark_dirty() { symtable_dirty_ = true; }
+  // A hex digit pressed now goes into the byte selected in Memory Hex.
+  bool takes_hex_digits() const { return memhex_takes_digits_; }
+
   // What the Add BP and Add symbol forms hold (read-only, for the tests).
   const char* bp_form_addr() const { return bp_addr_; }
   const char* sym_form_name() const { return sym_name_; }
@@ -127,6 +150,7 @@ class DevToolsUI {
   static const Slot* slots();
   bool drawn_[NUM_WINDOWS] = {};
   bool has_keyboard_focus_ = false;
+  std::atomic<std::uint32_t> hidden_windows_{0};  // bit i: kDevToolsWindows[i]
 
   dbg::IDebugTarget* target_override_ = nullptr;
   // The target of the frame being drawn, set at the top of render().
@@ -178,13 +202,21 @@ class DevToolsUI {
   char disasm_goto_addr_[8] = "";
   int disasm_goto_value_ = -1;
   bool disasm_scroll_pending_ = false;
+  float disasm_scroll_ratio_ = 0.3f;  // where in the view the target goes
+  // Shows `addr` at `ratio` of the view's height, no longer following PC.
+  void disasm_show(word addr, float ratio);
 
   // Execution-trace disassembly cache: only caches addresses PC has visited.
   // Gives stable, jitter-free display + O(1) lookup for hot code paths.
+  // The bytes are kept to tell when the code under an entry has changed.
   struct CachedInsn {
     std::string text;    // disassembled instruction text
     uint8_t length = 0;  // instruction length in bytes (1-4)
+    std::array<byte, 4> bytes = {};
   };
+  // The entry at `addr`, or null: none, or memory holds other bytes by now
+  // (the entry is dropped then).
+  const CachedInsn* disasm_cached(word addr);
   std::unordered_map<word, CachedInsn> disasm_cache_;
   std::atomic<bool> disasm_cache_pending_clear_{
       false};  // set from any thread, drained in render()
@@ -256,6 +288,7 @@ class DevToolsUI {
   int gfx_mode_ = 1;     // CPC mode 0/1/2
   int gfx_zoom_ = 8;
   int gfx_paint_color_ = 1;
+  bool gfx_cpu_view_ = false;  // as memhex_cpu_view_
   std::vector<uint32_t> gfx_pixels_;
   int gfx_pixel_width_ = 0;
   char gfx_export_path_[256] = "";
@@ -268,6 +301,15 @@ class DevToolsUI {
   // Disc Tools state
   int dt_drive_ = 0;  // 0=A, 1=B
   int dt_format_ = 0;
+  // What the "Disc Tools" confirmation is about, taken when it was asked for:
+  // the disc may be swapped before the answer.
+  enum class DiscConfirm : std::uint8_t { None, Format, Delete };
+  DiscConfirm dt_confirm_ = DiscConfirm::None;
+  DiscToolsMediaKey dt_confirm_media_{};
+  std::string dt_confirm_file_;     // Delete: the entry's name on the disc
+  std::string dt_confirm_display_;  // and as listed
+  // Asks before the disc in the drive shown loses something; `act` does it.
+  void render_disc_confirm(const std::function<void(DiscConfirm)>& act);
   int dt_track_ = 0;
   int dt_side_ = 0;
   char dt_sector_id_[4] = "C1";
@@ -296,10 +338,17 @@ class DevToolsUI {
   void memhex_run_search(const std::vector<byte>& pattern);
 
   // Memory Hex selection and inline editing
-  int memhex_sel_addr_ = -1;        // Selected (highlighted) byte (-1 = none)
-  int memhex_edit_addr_ = -1;       // Address being edited (-1 = none)
-  char memhex_edit_buf_[3] = "";    // 2 hex chars + null
-  bool memhex_edit_focus_ = false;  // Set focus on first frame
+  int memhex_sel_addr_ = -1;         // Selected (highlighted) byte (-1 = none)
+  int memhex_edit_addr_ = -1;        // Address being edited (-1 = none)
+  char memhex_edit_buf_[3] = "";     // 2 hex chars + null
+  bool memhex_edit_focus_ = false;   // Set focus on first frame
+  bool memhex_edit_to_end_ = false;  // Cursor after the digit that opened it
+  int memhex_ctx_addr_ = -1;         // Byte the context menu was opened on
+  bool memhex_takes_digits_ = false;
+  // Opens the editor on `addr`: with the digit typed on it, or (0) with the
+  // byte it holds. Says why when that byte cannot be edited.
+  void memhex_begin_edit(word addr, char digit);
+  void memhex_end_edit();
 
   // Disc tools async dialog state (captured at dialog-open time)
   int dt_dialog_drive_ = 0;         // Drive at time dialog was opened

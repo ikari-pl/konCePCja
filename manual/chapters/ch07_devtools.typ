@@ -14,7 +14,9 @@
 
 #idx("DevTools")The developer tools open as a set of dockable windows over the
 CPC display. Core windows open automatically the first time you press #fkey[F12];
-the rest are reached from the DevTools toolbar.
+the rest are reached from the DevTools toolbar. Pressing #fkey[F12] again hides
+them all, and the next time they come back as they were, also when a breakpoint
+brings them up.
 
 #figure(image("../images/emulator-devtools.png", width: 95%), caption: [The developer tools in action: the toolbar across the top, with the live stack window over the running CPC display])
 
@@ -32,13 +34,18 @@ runs and can be edited while paused.
 #idx("disassembly")The disassembly window decodes memory into Z80 mnemonics
 around the program counter, follows jumps and calls, and shows symbol labels when
 a symbol file is loaded. Breakpoints can be toggled directly in the listing.
+Scroll with the wheel or #fkey[Page Up] and #fkey[Page Down] to go anywhere in
+memory; that turns _Follow PC_ off, and ticking it again returns to the program
+counter.
 
 #figure(image("../images/devtools-disassembly.png", width: 75%), caption: [The disassembly window])
 
 == Memory hex viewer
 
 #idx("memory viewer")A hex/ASCII viewer over the full 64 KB address space, with
-search and direct editing (poke).
+search and direct editing (poke). Click a byte and type its new value, or
+double-click it, then press #fkey[Enter]. The viewer shows the RAM, also where a
+ROM is paged in over it; tick _CPU view_ to see what the Z80 reads there instead.
 
 #figure(image("../images/devtools-memory.png", width: 75%), caption: [The memory hex viewer])
 
@@ -84,7 +91,8 @@ recording (Chapter 12). The integrated Z80 assembler has its own chapter
 you can locate sprites, fonts, and screen data by eye. Point it at an address,
 set the screen mode (0, 1, or 2) and the width in bytes, and it renders that
 region as a zoomable image. It can also encode edits back into memory, making it
-a simple in-memory pixel editor.
+a simple in-memory pixel editor. Like the memory viewer it shows the RAM unless
+_CPU view_ is ticked.
 
 #figure(image("../images/devtools-gfx-finder.png", width: 55%), caption: [The graphics finder: an address, screen mode, and byte-width, a paint palette, and the decoded pixels --- here showing screen memory at #port[\&C000]])
 

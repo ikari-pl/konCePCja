@@ -5,11 +5,14 @@
 #include <cstring>
 #include <string>
 
+#include "hw/asic.h"
 #include "koncepcja.h"
+#include "subcycle/machine.h"
+#include "subcycle_bridge.h"
 
 // CPC pixel decoding tables
 // Mode 0: 2 pixels per byte, 4 bits per pixel (16 colors)
-// Bit layout: pixel0 = {b7,b5,b3,b1}, pixel1 = {b6,b4,b2,b0}
+// Bit layout, pen bits 0-3: pixel0 = {b7,b3,b5,b1}, pixel1 = {b6,b2,b4,b0}
 // Mode 1: 4 pixels per byte, 2 bits per pixel (4 colors)
 // Bit layout: px0={b7,b3}, px1={b6,b2}, px2={b5,b1}, px3={b4,b0}
 // Mode 2: 8 pixels per byte, 1 bit per pixel (2 colors)
@@ -19,10 +22,11 @@ int gfx_decode_byte(uint8_t val, int mode, uint8_t* out) {
   switch (mode) {
     case 0: {
       // 2 pixels, 4 bits each (interleaved)
-      // CPC hardware decodes: px0 bits {7,5,3,1}, px1 bits {6,4,2,0}
-      out[0] = ((val & 0x80) >> 7) | ((val & 0x20) >> 4) | ((val & 0x08) >> 1) |
+      // Pen bit 1 is byte bit 3 and pen bit 2 is byte bit 5, as in
+      // vid_decode() (hw/video.cpp).
+      out[0] = ((val & 0x80) >> 7) | ((val & 0x08) >> 2) | ((val & 0x20) >> 3) |
                ((val & 0x02) << 2);
-      out[1] = ((val & 0x40) >> 6) | ((val & 0x10) >> 3) | ((val & 0x04) >> 0) |
+      out[1] = ((val & 0x40) >> 6) | ((val & 0x04) >> 1) | ((val & 0x10) >> 2) |
                ((val & 0x01) << 3);
       return 2;
     }
@@ -50,12 +54,12 @@ uint8_t gfx_encode_byte(const uint8_t* indices, int mode) {
   uint8_t result = 0;
   switch (mode) {
     case 0: {
-      // Reverse of decode: pixel0 bits → {7,5,3,1}, pixel1 bits → {6,4,2,0}
+      // Reverse of decode: pixel0 bits → {7,3,5,1}, pixel1 bits → {6,2,4,0}
       uint8_t const p0 = indices[0] & 0x0F;
       uint8_t const p1 = indices[1] & 0x0F;
-      result = ((p0 & 1) << 7) | ((p0 & 2) << 4) | ((p0 & 4) << 1) |
-               ((p0 & 8) >> 2) | ((p1 & 1) << 6) | ((p1 & 2) << 3) |
-               ((p1 & 4) >> 0) | ((p1 & 8) >> 3);
+      result = ((p0 & 1) << 7) | ((p0 & 2) << 2) | ((p0 & 4) << 3) |
+               ((p0 & 8) >> 2) | ((p1 & 1) << 6) | ((p1 & 2) << 1) |
+               ((p1 & 4) << 2) | ((p1 & 8) >> 3);
       break;
     }
     case 1: {
@@ -183,18 +187,41 @@ bool gfx_export_bmp(const std::string& path, const uint32_t* pixels, int width,
     }
   }
 
-  fclose(f);
-  return true;
+  return fclose(f) == 0;
 }
 
 extern t_GateArray GateArray;
 extern double colours_rgb[32][3];
 extern t_CPC CPC;
 
+bool gfx_is_plus() {
+  const subcycle::Machine* const m = subcycle_bridge_machine();
+  return m != nullptr && asic_vid_active(m->asic()) != 0;
+}
+
+bool gfx_plus_colour(int index, uint16_t& rgb) {
+  const subcycle::Machine* const m = subcycle_bridge_machine();
+  if (m == nullptr || !gfx_is_plus() ||
+      asic_vid_palette_set(m->asic(), index) == 0)
+    return false;
+  rgb = asic_vid_palette(m->asic(), index);
+  return true;
+}
+
 void gfx_get_palette_rgba(uint32_t* palette_out, int num_colors) {
   num_colors = std::min(num_colors, 16);
   double const intensity = CPC.scr_intensity / 10.0;
   for (int i = 0; i < num_colors; i++) {
+    uint16_t plus = 0;
+    if (gfx_plus_colour(i, plus)) {
+      auto const level = [&](int nibble) {
+        return static_cast<uint32_t>(
+            std::min(255.0, ((plus >> nibble) & 0x0F) * 17 * intensity));
+      };
+      palette_out[i] =
+          level(8) | (level(4) << 8) | (level(0) << 16) | (0xFFu << 24);
+      continue;
+    }
     int hw_color = GateArray.ink_values[i];
     if (hw_color < 0 || hw_color > 31) hw_color = 0;
     uint8_t const r =

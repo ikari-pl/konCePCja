@@ -2075,6 +2075,14 @@ int imgui_topbar_height() {
   return static_cast<int>(s_menubar_h) + s_main_topbar_h + s_devtools_bar_h;
 }
 
+float imgui_bars_bottom() {
+  float bottom = ImGui::GetMainViewport()->Pos.y +
+                 static_cast<float>(imgui_topbar_height());
+  if (imgui_state.show_devtools && s_devtools_bar_h == 0)
+    bottom += ImGui::GetFrameHeight() + ui_dpi_px(4);
+  return bottom;
+}
+
 void imgui_render_layout_dropdown() {
   if (!imgui_state.show_layout_dropdown) return;
 
@@ -4461,6 +4469,11 @@ void imgui_render_options() {
             "compute pixels in software (slow at high res).");
       }
 
+      if (strncmp(preview, "CRT", 3) == 0 &&
+          CPC.workspace_layout == t_CPC::WorkspaceLayoutMode::Docked) {
+        ImGui::TextDisabled("CRT shaders show in the Classic layout only.");
+      }
+
       // Scale combo: 0 = Fit window, 1-4 = 1x-4x
       // scr_scale 0 means "fit window" (no fixed multiplier).
       int scale_idx = static_cast<int>(CPC.scr_scale);
@@ -5490,6 +5503,8 @@ void devtools_window_item(const char* label, const char* key) {
 }
 
 void imgui_render_devtools() {
+  // However DevTools came to be shown: a breakpoint stop sets the flag alone.
+  g_devtools_ui.reopen_hidden_windows();
   // Auto-open core windows on first DevTools open
   if (devtools_first_open) {
     if (!g_devtools_ui.any_window_open()) {

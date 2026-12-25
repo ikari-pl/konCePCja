@@ -33,6 +33,8 @@
 #include "devtools_ui.h"
 #include "emu_frame.h"
 #include "errors.h"
+#include "fileutils.h"
+#include "gfx_finder.h"
 #include "host_state.h"
 #include "host_surface.h"
 #include "imgui_state.h"
@@ -1700,6 +1702,64 @@ TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
   EXPECT_FALSE(CPC.paused);
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+// gfx looks at and paints the RAM the CPU has banked in, as `mem read
+// --view=ram` and `mem write` do: with RAM configuration 4 that is another
+// page at &4000 than the base one.
+TEST_F(IpcServerTest, GfxShowsAndPaintsTheRamTheCpuHasBankedIn) {
+  // LD BC,&7FC4 : OUT (C),C : DI : JR $
+  TestBridgeRom const rom({0x01, 0xC4, 0x7F, 0xED, 0x49, 0xF3, 0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  for (int i = 0; i < 3; i++)
+    ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame());
+  EXPECT_OK(send_command("mem write 0x4000 8000"));
+  EXPECT_EQ(0u, send_command("gfx paint 0x4000 2 1 0 1 0 15").rfind("OK", 0));
+  EXPECT_EQ("OK D500\n", send_command("mem read 0x4000 2 --view=ram"));
+  EXPECT_EQ("OK D500\n", send_command("mem read 0x4000 2 --bank=4"));
+  EXPECT_EQ("OK 0000\n", send_command("mem read 0x4000 2 --bank=1"));
+  EXPECT_EQ("OK 4x1 mode=0\n", send_command("gfx view 0x4000 2 1 0"));
+
+  std::string const bmp =
+      (std::filesystem::temp_directory_path() /
+       ("koncepcja-gfx-" + std::to_string(startup_manifest_self_pid()) +
+        ".bmp"))
+          .string();
+  unsigned int const saved_intensity = CPC.scr_intensity;
+  CPC.scr_intensity = 10;
+  GateArray.ink_values[0] = 20;   // black
+  GateArray.ink_values[1] = 12;   // bright red
+  GateArray.ink_values[15] = 11;  // white
+  EXPECT_OK(send_command("gfx view 0x4000 2 1 0 " + bmp));
+  std::string file;
+  ASSERT_TRUE(file_read_all(bmp, file));
+  std::filesystem::remove(bmp);
+  ASSERT_EQ(54u + 16u, file.size());
+  uint32_t palette[16];
+  gfx_get_palette_rgba(palette, 16);
+  CPC.scr_intensity = saved_intensity;
+  auto const pixel = [&file](int x) { return file.substr(54 + (x * 4), 3); };
+  auto const ink = [&palette](int pen) {
+    uint32_t const c = palette[pen];
+    return std::string{static_cast<char>(c >> 16), static_cast<char>(c >> 8),
+                       static_cast<char>(c)};
+  };
+  EXPECT_NE(ink(0), ink(1));
+  EXPECT_EQ(ink(1), pixel(0));
+  EXPECT_EQ(ink(15), pixel(1));
+  EXPECT_EQ(ink(0), pixel(2));
+
+  EXPECT_EQ("ERR 400 paint failed (out of bounds?)\n",
+            send_command("gfx paint 0x4000 2 1 0 4 0 15"));
+  EXPECT_EQ("ERR 400 width must be 1-256 bytes\n",
+            send_command("gfx paint 0x4000 100000 1 0 0 0 15"));
+
+  // The palette is the machine's too: not read beside a running frame.
+  EXPECT_EQ(0u, send_command("gfx palette").rfind("OK", 0));
+  cpc_resume();
+  StuckZ80Thread const stuck(50);
+  EXPECT_EQ(0u, send_command("gfx palette").rfind("ERR 409 z80-not-idle", 0));
+  EXPECT_FALSE(CPC.paused) << "the machine was left paused";
 }
 
 // A staged RAM size waits for a rebuild; until then replies show the RAM the

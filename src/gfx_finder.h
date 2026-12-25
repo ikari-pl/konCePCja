@@ -30,8 +30,16 @@ int gfx_decode(const uint8_t* mem, size_t mem_size, const GfxViewParams& params,
 bool gfx_export_bmp(const std::string& path, const uint32_t* pixels, int width,
                     int height);
 
-// Get the current CPC palette as RGBA values (reads GateArray.ink_values +
-// colours_rgb).
+// Whether the machine has the Plus ASIC.
+bool gfx_is_plus();
+
+// The 12-bit colour (&0RGB) of palette entry `index` on a Plus: 0-15 the pens,
+// 16 the border, 17-31 the sprites' colours 1-15. False on another model, and
+// for an entry nothing has set yet: the classic ink shows there.
+bool gfx_plus_colour(int index, uint16_t& rgb);
+
+// Get the current CPC palette as RGBA values (the Plus palette on a Plus, else
+// GateArray.ink_values + colours_rgb).
 void gfx_get_palette_rgba(uint32_t* palette_out, int num_colors);
 
 // Paint a single pixel at (x,y) in the memory buffer.

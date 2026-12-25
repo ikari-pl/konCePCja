@@ -141,7 +141,12 @@ bool ImGuiUiHost::debugger_takes_key(const SDL_Event& ev) const {
       f_key = 11;
       break;
     default:
-      return false;
+      // The digit that opens the byte editor comes a frame before ImGui asks
+      // for text input.
+      return g_devtools_ui.takes_hex_digits() &&
+             ((ev.key.key >= SDLK_0 && ev.key.key <= SDLK_9) ||
+              (ev.key.key >= SDLK_A && ev.key.key <= SDLK_F)) &&
+             (ev.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0;
   }
   return imgui_debugger_takes_key(
       f_key, (ev.key.mod & SDL_KMOD_SHIFT) != 0,
@@ -217,7 +222,10 @@ int ImGuiUiHost::topbar_height() const {
 
 void ImGuiUiHost::set_debugger_visible(bool visible) {
   imgui_state.show_devtools = visible;
-  if (!visible) g_devtools_ui.close_all_windows();
+  if (visible)
+    g_devtools_ui.reopen_hidden_windows();
+  else
+    g_devtools_ui.hide_windows();
 }
 
 bool ImGuiUiHost::set_debugger_window_open(const std::string& name, bool open) {

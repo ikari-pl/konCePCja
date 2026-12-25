@@ -71,6 +71,9 @@ bool dbg_machine_stopped();
 // Toast how the last step walk ended (once); a no-op while one is running.
 void dbg_step_walk_poll_outcome();
 int imgui_topbar_height();
+// Where the bars at the top of the main window end, in ImGui coordinates. The
+// DevTools bar counts from the frame it is shown, before it was ever measured.
+float imgui_bars_bottom();
 void imgui_open_menu();
 void imgui_close_menu();
 // The F1 pause hub (Transport / Status / Save States). Drawn by
