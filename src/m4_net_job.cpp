@@ -31,6 +31,8 @@
 #include "curl_ca_bundle.h"
 #endif
 
+#include "startup_manifest.h"
+
 namespace m4net {
 
 struct State {
@@ -193,10 +195,13 @@ bool Job::download_to_file(const std::string& url, const std::string& path,
   auto state = std::make_shared<State>();
   std::filesystem::path const dest(path);
   // Beside the destination, so that it can be renamed onto it; the dot keeps it
-  // out of the CPC's listings.
-  state->part = (dest.parent_path() /
-                 (".m4-download-" + std::to_string(serial++) + ".part"))
-                    .string();
+  // out of the CPC's listings, and the process id apart from another emulator's
+  // on the same folder.
+  state->part =
+      (dest.parent_path() /
+       (".m4-download-" + std::to_string(startup_manifest_self_pid()) + "-" +
+        std::to_string(serial++) + ".part"))
+          .string();
   state->path = path;
   state_ = start(state, [url, allow_loopback](State& s, Result& result) {
     Transfer t{&s, allow_loopback};

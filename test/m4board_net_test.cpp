@@ -17,6 +17,7 @@
 #include "m4_net_job.h"
 #include "m4board.h"
 #include "net_socket.h"
+#include "startup_manifest.h"
 
 namespace {
 
@@ -292,11 +293,18 @@ TEST_F(M4BoardNet, AFailedDownloadKeepsTheOldFile) {
   std::ofstream(dir_ / "keep.bin") << "previous";
   {
     Listener const server;
-    std::thread peer([&server] {
+    // Two emulators can share the folder, so the name tells whose file it is.
+    std::string const ours =
+        ".m4-download-" + std::to_string(startup_manifest_self_pid()) + "-";
+    std::thread peer([this, &server, &ours] {
       net::Socket const s = server.accept();
       net::wait_readable(s, 5000);
       uint8_t request[2048];
       net::recv_some(s, request, sizeof(request));
+      for (auto const& file : std::filesystem::directory_iterator(dir_)) {
+        std::string const name = file.path().filename().string();
+        EXPECT_TRUE(name == "keep.bin" || name.rfind(ours, 0) == 0) << name;
+      }
       send_text(s, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart");
       net::shutdown_send(s);
       net::wait_readable(s, 5000);
