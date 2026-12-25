@@ -500,7 +500,7 @@ void answer_query(plotter_state* s, char m1) {
       resp_push(s, "7470A\r");  // model
       return;
     case 'A':  // where the pen is, plotter units, and whether it is down
-      resp_ints(s, {s->pen_x, s->pen_y, float{s->pen_down != 0 ? 1.0f : 0.0f}});
+      resp_ints(s, {s->pen_x, s->pen_y, s->pen_down != 0 ? 1.0f : 0.0f});
       return;
     case 'C': {  // the same in the program's own units
       if (!s->scaling_active) {

@@ -3,8 +3,9 @@
  *
  * Partial decode A10 = 0 AND A7 = 0: A8 = 0 is the motor latch, A8 = 1 the FDC
  * (A0: main status vs data register). Polled non-DMA only — /INT and DRQ are
- * unconnected on the CPC, so nothing but cpu.data is ever driven. The disc turns
- * in real time (docs §7); only the command and result bytes are immediate. */
+ * unconnected on the CPC, so nothing but cpu.data is ever driven. The disc
+ * turns in real time (docs §7); only the command and result bytes are
+ * immediate. */
 
 #include "fdc.h"
 
