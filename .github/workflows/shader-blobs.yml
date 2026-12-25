@@ -133,7 +133,14 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add src/shaders/blit_dxbc_blobs.h src/shaders/crt_dxbc_blobs.h
           git commit -m "chore(shaders): regenerate DXBC blobs from HLSL sources"
-          git push origin "HEAD:$HEAD_REF"
+          # The other job may have pushed its headers since the checkout; the
+          # two never touch the same file.
+          for try in 1 2 3; do
+            git push origin "HEAD:$HEAD_REF" && exit 0
+            git fetch origin "$HEAD_REF"
+            git rebase FETCH_HEAD
+          done
+          exit 1
 
   compile-spirv:
     name: Compile GLSL → SPIRV and regenerate C++ headers
@@ -212,4 +219,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add src/shaders/blit_spirv_blobs.h src/shaders/crt_spirv_blobs.h
           git commit -m "chore(shaders): regenerate SPIRV blobs from GLSL sources"
-          git push origin "HEAD:$HEAD_REF"
+          # The other job may have pushed its headers since the checkout; the
+          # two never touch the same file.
+          for try in 1 2 3; do
+            git push origin "HEAD:$HEAD_REF" && exit 0
+            git fetch origin "$HEAD_REF"
+            git rebase FETCH_HEAD
+          done
+          exit 1

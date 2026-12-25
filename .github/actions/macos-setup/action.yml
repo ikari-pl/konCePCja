@@ -39,7 +39,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: vendor/SDL/install
-        key: sdl3-macos13-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch') }}
+        key: sdl3-macos13-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch', 'scripts/build-sdl.sh') }}
     - name: Build vendored SDL3
       if: steps.cache-sdl.outputs.cache-hit != 'true'
       shell: bash

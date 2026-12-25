@@ -98,9 +98,10 @@ jobs:
       # it in, Sparkle is embedded, and Info.plist gets the feed URL and the
       # EdDSA public key (the repo variable SPARKLE_PUBLIC_KEY, the key the
       # signature step below checks against). Its own OBJDIR: the objects
-      # above were compiled without the flag, and an object tree of its own keeps both.
-      # A binary with the updater cannot start without Sparkle.framework, so
-      # distrib makes no zip here: the one built above (no updater) ships.
+      # above were compiled without the flag, and an object tree of its own
+      # keeps both. The zip that ships is the one `all distrib` made above: a
+      # binary with the updater cannot start without Sparkle.framework, and
+      # macos_bundle makes no zip.
       - name: Build the release app bundle (with the updater)
         if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
         env:
