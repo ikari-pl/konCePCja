@@ -215,27 +215,39 @@ function renderFiles(lines) {
 
   for (var d = 0; d < dirs.length; d++) {
     var dpath = currDir + dirs[d].name;
-    html += '<tr class="dir"><td><a href="#" onclick="loadDir(\'' + escAttr(dpath) + '/\');return false">'
-          + esc(dirs[d].name) + '/</a></td><td></td><td></td>'
-          + '<td><a href="#" onclick="doDelete(\'' + escAttr(dpath) + '\');return false" class="del">Del</a></td></tr>';
+    html += '<tr class="dir"><td>' + fileLink('open', dpath, dirs[d].name + '/') + '</td><td></td><td></td>'
+          + '<td>' + fileLink('del', dpath, 'Del') + '</td></tr>';
   }
   for (var k = 0; k < dsks.length; k++) {
     var kpath = currDir + dsks[k].name;
-    html += '<tr class="dsk"><td><a href="#" onclick="loadDir(\'' + escAttr(kpath) + '/\');return false">'
-          + esc(dsks[k].name) + '</a></td><td>' + fmtSize(dsks[k].size) + '</td>'
-          + '<td><a href="#" onclick="doRun(\'' + escAttr(kpath) + '\');return false" class="run">Run</a></td>'
-          + '<td><a href="#" onclick="doDelete(\'' + escAttr(kpath) + '\');return false" class="del">Del</a></td></tr>';
+    html += '<tr class="dsk"><td>' + fileLink('open', kpath, dsks[k].name) + '</td>' + fileCells(kpath, dsks[k].size);
   }
   for (var f = 0; f < files.length; f++) {
     var fpath = currDir + files[f].name;
-    html += '<tr><td><a href="/sd' + encURI(fpath) + '">' + esc(files[f].name) + '</a></td>'
-          + '<td>' + fmtSize(files[f].size) + '</td>'
-          + '<td><a href="#" onclick="doRun(\'' + escAttr(fpath) + '\');return false" class="run">Run</a></td>'
-          + '<td><a href="#" onclick="doDelete(\'' + escAttr(fpath) + '\');return false" class="del">Del</a></td></tr>';
+    html += '<tr><td><a href="' + escAttr('/sd' + encURI(fpath)) + '">' + esc(files[f].name) + '</a></td>'
+          + fileCells(fpath, files[f].size);
   }
   html += '</tbody></table>';
   document.getElementById('file-list').innerHTML = html;
 }
+
+// A name is data, never part of a script: it travels in an attribute, and one
+// listener on the list acts on it.
+function fileLink(action, path, text) {
+  return '<a href="#" class="' + action + '" data-path="' + escAttr(path) + '">' + esc(text) + '</a>';
+}
+function fileCells(path, size) {
+  return '<td>' + fmtSize(size) + '</td><td>' + fileLink('run', path, 'Run') + '</td>'
+       + '<td>' + fileLink('del', path, 'Del') + '</td></tr>';
+}
+document.getElementById('file-list').onclick = function(e) {
+  var path = e.target.getAttribute('data-path');
+  if (path === null) return;
+  e.preventDefault();
+  if (e.target.className === 'open') loadDir(path + '/');
+  else if (e.target.className === 'run') doRun(path);
+  else doDelete(path);
+};
 
 function doRun(path) {
   fetch('/config.cgi?run2=' + encodeURIComponent(path));
@@ -416,7 +428,7 @@ setInterval(function() {
 
 // ── Helpers ──
 function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
-function escAttr(s) { return s.replace(/'/g, "\\'").replace(/"/g, '&quot;'); }
+function escAttr(s) { return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 function encURI(s) { return encodeURI(s).replace(/#/g, '%23'); }
 function fmtSize(b) {
   if (!b) return '';

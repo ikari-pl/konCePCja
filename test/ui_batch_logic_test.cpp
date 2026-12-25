@@ -37,6 +37,22 @@ TEST(DebugStepControls, RunPauseSaysWhatAClickWillDo) {
                debug_step_controls(true, false, false).run_pause_label);
 }
 
+TEST(DebugStepControls, AGreyedOutStepSaysToPauseFirst) {
+  auto const says_pause = [](const char* tooltip) {
+    return std::string(tooltip).find("Pause first (F5)") != std::string::npos;
+  };
+  DebugStepControls const running = debug_step_controls(false, false, true);
+  DebugStepControls const paused = debug_step_controls(true, false, true);
+  DebugStepControls const walking = debug_step_controls(false, true, true);
+  for (auto const tooltip : {&DebugStepControls::step_in_tooltip,
+                             &DebugStepControls::step_over_tooltip,
+                             &DebugStepControls::step_out_tooltip}) {
+    EXPECT_TRUE(says_pause(running.*tooltip));
+    EXPECT_FALSE(says_pause(paused.*tooltip));
+    EXPECT_FALSE(says_pause(walking.*tooltip)) << "the walk ends on its own";
+  }
+}
+
 TEST(DebugStepControls, CompactLabelsForTheDisassemblyMenuBar) {
   DebugStepControls const c = debug_step_controls(true, false, true);
   EXPECT_STREQ("In", c.step_in_label);

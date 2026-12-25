@@ -883,6 +883,8 @@ M4HttpServer::HttpResponse M4HttpServer::handle_upload(const HttpRequest& req) {
     // that fails leaves the old file as it was. Listings skip dotfiles.
     auto const part =
         dest.parent_path() / ("." + dest.filename().string() + ".upload");
+    std::error_code ec;
+    std::filesystem::remove(part, ec);  // always a new file
     FILE* f = fopen(part.string().c_str(), "wb");
     if (!f) {
       resp.status = 500;
@@ -893,7 +895,6 @@ M4HttpServer::HttpResponse M4HttpServer::handle_upload(const HttpRequest& req) {
     size_t const written =
         fwrite(req.body.data() + content_start, 1, file_size, f);
     bool const closed = fclose(f) == 0;  // may be where a full disk shows
-    std::error_code ec;
     if (written != file_size || !closed) {
       LOG_ERROR("M4 HTTP: could not write all of "
                 << filename << " (" << written << "/" << file_size << ")");

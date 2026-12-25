@@ -789,7 +789,9 @@ Unknown identifiers and unknown function names are **refused at arm time**
 | `*` `/` `mod` | Multiplication, division, modulo (`%` after a complete operand means `mod`) |
 | `not` | Logical NOT (unary): nonzero → 0, zero → -1 |
 
-All operations are 32-bit signed integers. Division by zero returns 0.
+All operations are 32-bit signed integers and wrap around. Division by zero
+returns 0. An expression nests at most 64 levels deep and has at most 1000
+numbers, names and operators; a longer one is refused like any other bad one.
 
 **Precedence trap:** `and` binds looser than comparisons — write
 `(f & 0xFF) >= 0`, not `f & 0xFF >= 0`.

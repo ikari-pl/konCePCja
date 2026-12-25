@@ -179,3 +179,16 @@ TEST(DriveSounds, TheSwitchesSilenceWhatIsPlaying) {
   g_drive_sounds.disk_enabled = saved_disk;
   g_drive_sounds.tape_enabled = saved_tape;
 }
+
+TEST(DriveSoundParams, ResetGivesTheShippedTuning) {
+  set_distinctive(g_drive_sounds.params);
+  g_drive_sounds.volume = 7;
+  g_drive_sounds.pan_left = 0.1f;
+  drive_sounds_reset_tuning();
+  std::string const after_reset = drive_sounds_params_to_string();
+
+  g_drive_sounds.params = DriveSoundParams{};
+  g_drive_sounds.volume = DriveSounds{}.volume;
+  g_drive_sounds.pan_left = DriveSounds{}.pan_left;
+  EXPECT_EQ(drive_sounds_params_to_string(), after_reset);
+}

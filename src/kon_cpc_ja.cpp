@@ -46,6 +46,7 @@
 #include "asic_debug.h"
 #include "autotype.h"
 #include "avi_recorder.h"
+#include "chip_view.h"
 #include "config_location.h"
 #include "configuration.h"
 #include "connect_mode.h"
@@ -5646,9 +5647,11 @@ void frame_epilogue() {
 
   // The page for the plotter preview, when it is open.
   plotter_view_service_frame();
-  // And the colours and the ASIC, for the windows that show them.
+  // And the colours, the ASIC and the chips' registers, for the windows that
+  // show them.
   gfx_palette_service_frame();
   asic_view_service_frame();
+  chip_view_service_frame();
 
   // YM register recording: capture PSG state once per VBL
   if (g_ym_recorder.is_recording()) {
