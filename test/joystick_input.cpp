@@ -74,6 +74,26 @@ TEST_F(JoystickInputTest, PressClearsBitReleaseRestoresIt) {
   EXPECT_FALSE(is_pressed(up));
 }
 
+// `input chord SHIFT+J0_FIRE1`: the modifier the chord names goes down with
+// the contact and comes up with it. (A contact on its own leaves SHIFT alone.)
+TEST_F(JoystickInputTest, AChordBringsItsModifiers) {
+  CPCScancode const shift = scancode_of(CPC_LSHIFT);
+  CPCScancode const ctrl = scancode_of(CPC_CONTROL);
+  CPCScancode const fire = scancode_of(CPC_J0_FIRE1);
+  applyKeypressDirect(fire | MOD_CPC_SHIFT, matrix, true);
+  EXPECT_TRUE(is_pressed(fire));
+  EXPECT_TRUE(is_pressed(shift));
+  EXPECT_FALSE(is_pressed(ctrl));
+  applyKeypressDirect(fire | MOD_CPC_SHIFT, matrix, false);
+  EXPECT_FALSE(is_pressed(fire));
+  EXPECT_FALSE(is_pressed(shift));
+
+  applyKeypressDirect(fire | MOD_CPC_CTRL, matrix, true);
+  EXPECT_TRUE(is_pressed(ctrl));
+  applyKeypressDirect(fire | MOD_CPC_CTRL, matrix, false);
+  EXPECT_FALSE(is_pressed(ctrl));
+}
+
 TEST_F(JoystickInputTest, FireIsIndependentOfDirections) {
   CPCScancode fire = scancode_of(CPC_J0_FIRE1);
   applyKeypressDirect(fire, matrix, true);

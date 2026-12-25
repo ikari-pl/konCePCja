@@ -57,7 +57,8 @@ using CPCScancode = dword;
 inline constexpr CPCScancode MOD_CPC_SHIFT = 0x01 << 8;
 inline constexpr CPCScancode MOD_CPC_CTRL = 0x02 << 8;
 // Any SHIFT and CONTROL state will do: a joystick contact, which must not
-// disturb the ones held on the keyboard.
+// disturb the ones held on the keyboard. A chord that names SHIFT or CONTROL
+// with it (`input chord SHIFT+J0_FIRE1`) still gets them.
 inline constexpr CPCScancode MOD_CPC_KEEP = 0x04 << 8;
 inline constexpr CPCScancode MOD_EMU_KEY = 0x10 << 8;
 

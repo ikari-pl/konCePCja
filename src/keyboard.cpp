@@ -990,7 +990,7 @@ void applyKeypressDirect(CPCScancode cpc_key,
   // Exactly what the combination needs: a required modifier is held, an
   // unneeded one is released.
   std::optional<CPCScancode> modifiers;
-  if ((cpc_key & MOD_CPC_KEEP) != 0) {
+  if ((cpc_key & MOD_CPC_KEEP) != 0 && (cpc_key & kModifierFlags) == 0) {
     // A joystick contact: SHIFT and CONTROL are not its business.
   } else if (pressed) {
     modifiers = (cpc_key & kModifierFlags) | modifier_of(cpc_key);
