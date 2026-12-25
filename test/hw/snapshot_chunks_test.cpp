@@ -26,6 +26,7 @@
 #include "hw/asic.h"
 #include "hw/crtc.h"
 #include "hw/gate_array.h"
+#include "hw/m4.h"
 #include "hw/memory.h"
 #include "hw/plotter_hp7470a.h"
 #include "hw/psg.h"
@@ -979,6 +980,50 @@ TEST_F(SnapshotChunks, PlotterCountBeyondItsRecordIsRefused) {
   EXPECT_TRUE(b.load_devices(grow_plotter(blob, 16384, 16384)));
   const PlotSeg* segs = nullptr;
   EXPECT_EQ(plotter_hp7470a_segments(b.plotter(), &segs), 16384u);
+}
+
+// Snapshots made while the M4's response window was 0x600 bytes hold a shorter
+// record of it, among those of the other devices.
+TEST_F(SnapshotChunks, DeviceStateWithTheOlderM4RecordLoads) {
+  subcycle::Machine a;
+  build_classic(a);
+  a.set_m4(true);
+  const std::vector<uint8_t> resp(M4_RESPONSE_SIZE, 0xC3);
+  a.m4_respond(resp.data(), M4_RESPONSE_SIZE);
+  for (int i = 0; i < 3; ++i) a.run_frame();
+  std::vector<uint8_t> blob = a.save_devices();
+
+  // The record: its name, a 64-bit size, then the state, version first.
+  const uint8_t name[] = {2, 'm', '4'};
+  const auto rec =
+      std::search(blob.begin(), blob.end(), std::begin(name), std::end(name));
+  ASSERT_NE(rec, blob.end());
+  const size_t size_at = static_cast<size_t>(rec - blob.begin()) + 3;
+  const size_t state_at = size_at + 8;
+  ASSERT_EQ(blob[state_at], 2);
+  const auto window =
+      std::search(blob.begin() + static_cast<long>(state_at), blob.end(),
+                  resp.begin(), resp.end());
+  ASSERT_NE(window, blob.end());
+  const size_t window_at = static_cast<size_t>(window - blob.begin());
+  constexpr size_t kOldWindow = 0x600;
+  put_le32(blob, size_at,
+           le32(blob, size_at) -
+               static_cast<uint32_t>(M4_RESPONSE_SIZE - kOldWindow));
+  blob[state_at] = 1;
+  blob.erase(blob.begin() + static_cast<long>(window_at + kOldWindow),
+             blob.begin() + static_cast<long>(window_at + M4_RESPONSE_SIZE));
+  blob[window_at + kOldWindow] = kOldWindow & 0xFF;  // the response's length
+  blob[window_at + kOldWindow + 1] = kOldWindow >> 8;
+
+  subcycle::Machine b;
+  build_classic(b);
+  std::string why;
+  ASSERT_TRUE(b.load_devices(blob, &why)) << why;
+  M4Regs r{};
+  m4_peek(b.m4(), &r);
+  EXPECT_EQ(r.response_len, kOldWindow);
+  EXPECT_EQ(b.master_cycle(), a.master_cycle());
 }
 
 // The .SNA KCDV chunk holds no record for a peripheral that is not plugged
