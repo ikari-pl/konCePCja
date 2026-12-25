@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace search_detail {
 
@@ -67,55 +70,61 @@ std::vector<PatternElement> compile_text_pattern(const std::string& pattern,
   return result;
 }
 
-// Recursive pattern matcher with backtracking for ANY_MANY.
-// pat_idx = current position in compiled pattern
-// mem_pos = current position in memory
 namespace {
-bool match_recursive(const std::vector<PatternElement>& compiled,
-                     size_t pat_idx, const uint8_t* mem, size_t mem_size,
-                     size_t mem_pos, size_t start, size_t& match_end,
+// How many bytes one '*' can stand for.
+constexpr size_t kMaxSkip = 256;
+constexpr size_t kNoMatch = SIZE_MAX;
+
+bool element_matches(const PatternElement& elem, uint8_t value,
                      bool case_insensitive) {
-  while (pat_idx < compiled.size()) {
-    const auto& elem = compiled[pat_idx];
-    if (elem.kind == PatternElement::LITERAL) {
-      if (mem_pos >= mem_size) return false;
-      uint8_t mem_val = mem[mem_pos];
-      uint8_t const pat_val = elem.value;
-      if (case_insensitive) {
-        mem_val = static_cast<uint8_t>(
-            std::toupper(static_cast<unsigned char>(mem_val)));
+  if (elem.kind != PatternElement::LITERAL) return true;
+  if (case_insensitive) value = static_cast<uint8_t>(std::toupper(value));
+  return value == elem.value;
+}
+
+// For every offset, where a match that starts there ends, or kNoMatch. Of
+// several ends the one with the shortest '*' (the first '*' counting most) is
+// taken. The parts between the '*'s are matched from the last one back, each
+// once per offset, so the time does not depend on how many '*'s there are.
+std::vector<size_t> match_ends(const std::vector<PatternElement>& compiled,
+                               const uint8_t* mem, size_t mem_size,
+                               bool case_insensitive) {
+  std::vector<size_t> ends;  // of the part behind the current one
+  size_t part_end = compiled.size();
+  for (;;) {
+    size_t part = part_end;
+    while (part > 0 && compiled[part - 1].kind != PatternElement::ANY_MANY)
+      part--;
+    size_t const len = part_end - part;
+    bool const last = part_end == compiled.size();
+
+    std::vector<size_t> here(mem_size + 1, kNoMatch);
+    size_t next = kNoMatch;  // the nearest match of what is behind this part
+    for (size_t at = mem_size + 1; at-- > 0;) {
+      if (len > mem_size - at) continue;
+      size_t const after = at + len;
+      if (!last && ends[after] != kNoMatch) next = after;
+      bool matches = true;
+      for (size_t i = 0; i < len && matches; i++)
+        matches =
+            element_matches(compiled[part + i], mem[at + i], case_insensitive);
+      if (!matches) continue;
+      if (last) {
+        here[at] = after;
+      } else if (next != kNoMatch && next - after <= kMaxSkip) {
+        here[at] = ends[next];
       }
-      if (mem_val != pat_val) return false;
-      mem_pos++;
-      pat_idx++;
-    } else if (elem.kind == PatternElement::ANY_ONE) {
-      if (mem_pos >= mem_size) return false;
-      mem_pos++;
-      pat_idx++;
-    } else {  // ANY_MANY
-      pat_idx++;
-      // If * is the last element, match everything remaining
-      if (pat_idx >= compiled.size()) {
-        // Limit ANY_MANY to at most 256 bytes for practical purposes
-        match_end = std::min(mem_size, mem_pos + 256);
-        return true;
-      }
-      // Try matching 0, 1, 2, ... bytes for the wildcard
-      size_t const max_skip =
-          std::min(mem_size - mem_pos, static_cast<size_t>(256));
-      for (size_t skip = 0; skip <= max_skip; skip++) {
-        size_t try_end = 0;
-        if (match_recursive(compiled, pat_idx, mem, mem_size, mem_pos + skip,
-                            start, try_end, case_insensitive)) {
-          match_end = try_end;
-          return true;
-        }
-      }
-      return false;
     }
+
+    if (part == 0) return here;
+    if (last && len == 0) {
+      // A '*' at the end takes all it can.
+      for (size_t at = 0; at <= mem_size; at++)
+        here[at] = std::min(mem_size, at + kMaxSkip);
+    }
+    ends = std::move(here);
+    part_end = part - 1;  // step over the '*'
   }
-  match_end = mem_pos;
-  return true;
 }
 }  // namespace
 
@@ -126,14 +135,12 @@ bool match_pattern(const std::vector<PatternElement>& compiled,
     match_len = 0;
     return true;
   }
-
-  size_t match_end = 0;
-  if (match_recursive(compiled, 0, mem, mem_size, offset, offset, match_end,
-                      case_insensitive)) {
-    match_len = match_end - offset;
-    return true;
-  }
-  return false;
+  if (offset > mem_size) return false;
+  size_t const end = match_ends(compiled, mem + offset, mem_size - offset,
+                                case_insensitive)[0];
+  if (end == kNoMatch) return false;
+  match_len = end;
+  return true;
 }
 
 int fuzzy_score(const std::string& query, const std::string& text) {
@@ -212,12 +219,12 @@ std::vector<SearchResult> search_memory(const uint8_t* mem, size_t mem_size,
   if (mode == SearchMode::HEX) {
     auto compiled = search_detail::compile_hex_pattern(pattern);
     if (compiled.empty()) return results;
+    auto const ends = search_detail::match_ends(compiled, mem, mem_size, false);
 
     for (size_t addr = 0; addr < mem_size && results.size() < max_results;
          addr++) {
-      size_t match_len = 0;
-      if (search_detail::match_pattern(compiled, mem, mem_size, addr,
-                                       match_len)) {
+      if (ends[addr] != search_detail::kNoMatch) {
+        size_t const match_len = ends[addr] - addr;
         SearchResult r;
         r.address = static_cast<uint16_t>(addr);
         r.matched_bytes.assign(mem + addr, mem + addr + match_len);
@@ -228,12 +235,12 @@ std::vector<SearchResult> search_memory(const uint8_t* mem, size_t mem_size,
   } else if (mode == SearchMode::TEXT) {
     auto compiled = search_detail::compile_text_pattern(pattern, true);
     if (compiled.empty()) return results;
+    auto const ends = search_detail::match_ends(compiled, mem, mem_size, true);
 
     for (size_t addr = 0; addr < mem_size && results.size() < max_results;
          addr++) {
-      size_t match_len = 0;
-      if (search_detail::match_pattern(compiled, mem, mem_size, addr, match_len,
-                                       true)) {
+      if (ends[addr] != search_detail::kNoMatch) {
+        size_t const match_len = ends[addr] - addr;
         SearchResult r;
         r.address = static_cast<uint16_t>(addr);
         r.matched_bytes.assign(mem + addr, mem + addr + match_len);
