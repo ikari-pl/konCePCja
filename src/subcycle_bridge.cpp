@@ -1399,7 +1399,7 @@ void sync_smartwatch(Bridge& b) {
       0x00,
       to_bcd(lt->tm_sec),
       to_bcd(lt->tm_min),
-      static_cast<uint8_t>(0x80 | to_bcd(lt->tm_hour)),
+      to_bcd(lt->tm_hour),
       static_cast<uint8_t>(lt->tm_wday == 0 ? 7 : lt->tm_wday),
       to_bcd(lt->tm_mday),
       to_bcd(lt->tm_mon + 1),

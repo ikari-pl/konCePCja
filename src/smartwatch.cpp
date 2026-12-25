@@ -24,15 +24,13 @@ void smartwatch_snapshot_time() {
   // Byte 0: hundredths of seconds (always 00 — host clock lacks sub-second)
   // Byte 1: seconds (00-59)
   // Byte 2: minutes (00-59)
-  // Byte 3: hours (bit 7: 12/24, bit 5: AM/PM if 12h, bits 4-0: hour BCD)
-  // Byte 4: day of week (1-7), bit 4: OSC flag, bit 5: RST flag
-  // Byte 5: day of month (01-31)
-  // Byte 6: month (01-12)
-  // Byte 7: year (00-99)
+  // Byte 3: hours (bit 7: 1 = 12h mode, bit 5: AM/PM if 12h, bits 4-0: hour
+  // BCD) Byte 4: day of week (1-7), bit 4: OSC flag, bit 5: RST flag Byte 5:
+  // day of month (01-31) Byte 6: month (01-12) Byte 7: year (00-99)
   g_smartwatch.rtc_data[0] = 0x00;                       // hundredths
   g_smartwatch.rtc_data[1] = to_bcd(t->tm_sec);          // seconds
   g_smartwatch.rtc_data[2] = to_bcd(t->tm_min);          // minutes
-  g_smartwatch.rtc_data[3] = 0x80 | to_bcd(t->tm_hour);  // 24h mode (bit 7 set)
+  g_smartwatch.rtc_data[3] = to_bcd(t->tm_hour);  // 24h mode: bit 7 clear
   g_smartwatch.rtc_data[4] =
       (t->tm_wday == 0 ? 7 : t->tm_wday);               // day of week 1-7
   g_smartwatch.rtc_data[5] = to_bcd(t->tm_mday);        // day of month

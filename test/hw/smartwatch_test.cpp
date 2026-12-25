@@ -80,7 +80,7 @@ TEST(Smartwatch, PatternMatchDeliversTheTimeOnD0) {
   SwRig rig;
   make_rig(rig);
   smartwatch_set_plugged(&rig.sw, 1);
-  const uint8_t t8[8] = {0x00, 0x34, 0x12, 0x80 | 0x23,
+  const uint8_t t8[8] = {0x00, 0x34, 0x12, 0x23,
                          0x05, 0x28, 0x06, 0x26};  // 23:12:34 Fri 28/06/26
   smartwatch_set_time(&rig.sw, t8);
 
