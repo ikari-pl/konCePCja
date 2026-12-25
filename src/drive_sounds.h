@@ -109,7 +109,6 @@ void drive_sounds_fill_stereo(int16_t* out, int frames);
 void drive_sounds_motor(bool on);
 void drive_sounds_seek();
 void drive_sounds_tape(bool playing);
-void drive_sounds_register_hooks();
 
 // Persist / restore the full tuning (params + live volume/pan) as a compact
 // versioned CSV string, stored under [sound] drivesnd_params. from_string is

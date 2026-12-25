@@ -72,11 +72,6 @@ inline constexpr int ICN_TAPE_HEIGHT = 13;
 
 inline constexpr int VOC_THRESHOLD = 128;
 
-// Multiface 2 flags
-inline constexpr int MF2_ACTIVE = 1;
-inline constexpr int MF2_RUNNING = 2;
-inline constexpr int MF2_INVISIBLE = 4;
-
 // TODO: Tune threshold based on different joysticks or make it configurable ?
 inline constexpr int JOYSTICK_AXIS_THRESHOLD = 16384;
 

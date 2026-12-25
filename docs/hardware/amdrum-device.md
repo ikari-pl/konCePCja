@@ -3,8 +3,8 @@
 An 8-bit DAC drum machine on the expansion port. It decodes the
 "uncontested" I/O space — writes with **all upper address bits high**
 (`(addr & 0xFF00) == 0xFF00`), where no internal chip listens — and latches
-the data byte as its current DAC level. The golden master (`amdrum.cpp`):
-`dac_value = val` on any &FFxx OUT, reset to 128 (mid-scale silence).
+the data byte as its current DAC level;
+reset puts it at 128 (mid-scale silence).
 
 ## 1. Decode and latch
 
@@ -22,8 +22,7 @@ The DAC output mixes into the sound path in the ANALOG domain, outside the
 chips, so the emulation mixes ABOVE the hw layer: `subcycle::Machine` reads
 the latch via `amdrum_peek` at each 1 MHz PSG step and, while plugged,
 adds `(dac − 128) × kPsgFullScale / 128` (one PSG channel's full-scale swing,
-`src/subcycle/psg_output.h`) to the LEFT channel
-— the golden master mixes `Level_AmDrum[]` into LevL.
+`src/subcycle/psg_output.h`) to the LEFT channel.
 
 ## 3. Host API
 

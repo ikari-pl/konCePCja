@@ -257,13 +257,6 @@ class IdeMountTest : public RamFillBridgeTest {
     for (int i = 0; i < 512; ++i) out(0xFD08, val);
   }
 
-  // The host lets go of the master's file, so that a test can take it away on
-  // Windows too. The board has its own copy of the image.
-  static void release_file() {
-    fclose(g_symbiface.ide_master.image);
-    g_symbiface.ide_master.image = nullptr;
-  }
-
   static std::string contents(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(f), {}};
@@ -303,7 +296,6 @@ TEST_F(IdeMountTest, MountingAgainKeepsWritesTheFileCannotTake) {
   ASSERT_TRUE(mount());
   write_sector(0x5A);
   ASSERT_TRUE(m_->symbiface_dirty());
-  release_file();
   // A directory of that name: neither readable nor writable as a file.
   std::filesystem::remove(file);
   std::filesystem::create_directory(file);
@@ -319,7 +311,6 @@ TEST_F(IdeMountTest, MountingAgainKeepsWritesTheFileCannotTake) {
 TEST_F(IdeMountTest, MountingAgainKeepsADriveWhoseFileIsGone) {
   std::string const file = CPC.devices.ide_master;
   ASSERT_TRUE(mount());
-  release_file();
   std::filesystem::remove(file);
 
   EXPECT_TRUE(mount());
@@ -333,7 +324,6 @@ TEST_F(IdeMountTest, AnotherImageWaitsForWritesTheOldFileCannotTake) {
   std::string const other = make_image("other.img");
   ASSERT_TRUE(mount());
   write_sector(0x5A);
-  release_file();
   std::filesystem::remove(file);
   std::filesystem::create_directory(file);
 

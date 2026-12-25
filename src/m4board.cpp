@@ -24,7 +24,6 @@
 // Declared once at file scope so every M4 command handler can index it.
 extern byte* memmap_ROM[];
 extern t_CPC CPC;
-extern dword dwMF2Flags;
 #ifdef _WIN32
 /* clang-format off */
 #include <winsock2.h>
@@ -2370,14 +2369,13 @@ void cmd_netaccept() {
 namespace {
 void cmd_nmi() {
   // Trigger NMI (Non-Maskable Interrupt) — on real hardware this opens the
-  // Hack Menu / Multiface-like debugger. We call z80_mf2stop() which issues
-  // RST 0x0066 (the Z80 NMI vector) and sets the MF2 flags (it does NOT
-  // page in the Multiface ROM itself — that happens when the NMI handler runs).
-  if (CPC.mf2 && !(dwMF2Flags & MF2_ACTIVE)) {
+  // Hack Menu / Multiface-like debugger. Here it presses the Multiface's STOP
+  // button, which does nothing while the Multiface is paged in.
+  if (CPC.mf2) {
     z80_mf2stop();
-    LOG_INFO("M4: C_NMI triggered Multiface stop");
+    LOG_INFO("M4: C_NMI pressed the Multiface stop button");
   } else {
-    LOG_INFO("M4: C_NMI — Multiface not loaded or already active");
+    LOG_INFO("M4: C_NMI — no Multiface loaded");
   }
   respond_ok();
 }
@@ -2943,8 +2941,6 @@ void m4board_socket_info(uint8_t out[M4Board::SOCKINFO_SIZE]) {
 
 bool m4board_take_reset_request() { return g_reset_wanted.exchange(false); }
 
-void m4board_data_out(byte val) { g_m4board.cmd_buf.push_back(val); }
-
 void m4board_execute() {
   // Protocol: [size_prefix, cmd_lo, cmd_hi, data...]
   // The M4 ROM sends a size byte at position 0, then the 16-bit command at 1-2.
@@ -3146,14 +3142,6 @@ void m4board_execute() {
   g_m4board.cmd_buf.clear();
 }
 
-void m4board_write_response(byte* rom_base) {
-  if (!rom_base || g_m4board.response_len == 0) return;
-  // Write response at offset &2800 within the ROM (maps to &E800 in CPC address
-  // space) The M4 ROM link table at &FF02 points to &E800 = ROM base + &2800
-  int const len = std::min(g_m4board.response_len, M4Board::RESPONSE_SIZE);
-  memcpy(rom_base + kResponseInRom, g_m4board.response, len);
-}
-
 std::string m4board_find_rom(const std::string& rom_path,
                              const std::string& resources_path) {
   // rom_path first (where the other CPC ROMs live), then the bundled
@@ -3277,35 +3265,4 @@ void m4board_unload_rom(byte** rom_map) {
     LOG_INFO("M4: unloaded ROM from slot " << slot);
   }
   g_m4board.rom_auto_loaded = false;
-}
-
-// ── I/O dispatch registration ──────────────────
-
-#include "io_dispatch.h"
-
-namespace {
-bool m4board_out_handler_fe(reg_pair port, byte val) {
-  if (port.b.l != 0x00) return false;
-  m4board_data_out(val);
-  return true;
-}
-}  // namespace
-
-namespace {
-bool m4board_out_handler_fc(reg_pair /*port*/, byte /*val*/) {
-  m4board_execute();
-  // Write response into M4 ROM overlay
-
-  if (memmap_ROM[g_m4board.rom_slot]) {
-    m4board_write_response(memmap_ROM[g_m4board.rom_slot]);
-  }
-  return true;
-}
-}  // namespace
-
-void m4board_register_io() {
-  io_register_out(0xFE, m4board_out_handler_fe, &g_m4board.enabled,
-                  "M4 Board Data");
-  io_register_out(0xFC, m4board_out_handler_fc, &g_m4board.enabled,
-                  "M4 Board Kick");
 }

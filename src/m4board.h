@@ -204,7 +204,6 @@ M4CdResult m4board_change_dir(const std::string& path, std::string& error);
 
 void m4board_reset();
 void m4board_cleanup();
-void m4board_data_out(byte val);
 void m4board_execute();
 
 // A download outlives m4board_execute(): m4board_busy() is then true and
@@ -219,9 +218,6 @@ void m4board_socket_info(uint8_t out[M4Board::SOCKINFO_SIZE]);
 
 // True once after |M4ROMOFF: the main thread then resets the CPC.
 bool m4board_take_reset_request();
-
-// Write response into upper ROM overlay memory at given base
-void m4board_write_response(byte* rom_base);
 
 // Auto-load M4 ROM into the configured slot (called by emulator_init)
 // rom_map: the memmap_ROM[] array, rom_path: CPC.rom_path, resources_path:
@@ -239,6 +235,3 @@ void m4board_load_rom(byte** rom_map, const std::string& rom_path,
 
 // Unload M4 ROM if we auto-loaded it (called by emulator_shutdown)
 void m4board_unload_rom(byte** rom_map);
-
-// I/O dispatch registration
-void m4board_register_io();

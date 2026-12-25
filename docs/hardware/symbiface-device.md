@@ -3,10 +3,9 @@
 The multi-function expansion board: **ATA/IDE (PIO)**, a **DS12887 RTC**
 with 50 bytes of CMOS NVRAM, and a **PS/2 mouse** behind a multiplexed
 FIFO. Full 16-bit I/O decode on `&FDxx` (high byte exactly `0xFD`). The
-golden master is `src/symbiface.cpp` (ours, 2026 — it keeps serving
-engine=0 until the Wave-3 cutover); this Device re-models it against the
-hw-layer contract: caller-owned media, host-fed wall clock, no host I/O
-inside a tick.
+Device keeps to the hw-layer contract: caller-owned media, host-fed wall
+clock, no host I/O inside a tick. `src/symbiface.cpp` is its host side: the
+names of the image files and the mouse packets waiting for the board.
 
 ## 1. Port map (CPCWiki SYMBiFACE_II, as the golden master decodes it)
 
