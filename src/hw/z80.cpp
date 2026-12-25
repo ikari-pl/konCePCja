@@ -1,24 +1,15 @@
 /* z80.cpp — sub-cycle, cycle-stepped Z80 Device.
  *
- * Round Z80-a: M1 engine, flag core, 8-bit register/immediate group.
- * Round Z80-b: an explicit per-instruction M-cycle step machine (M1 / READ /
- *   WRITE / INTERNAL, each driven inline, the next cycle requested by micro()),
- *   and the 8-bit (HL) memory-operand group (LD r,(HL); LD (HL),r; ALU A,(HL);
- *   INC/DEC (HL); LD (HL),n).
- * Not yet: (BC)/(DE)/(nn) loads, 16-bit ops, MEMPTR/WZ updates, control flow,
- *   prefixes, interrupts. See docs/hardware/z80.md.
+ * The full documented and undocumented instruction set as a machine-cycle state
+ * machine: z80_tick() advances one T-state per clk.cpu, and micro() runs at
+ * each M-cycle boundary and requests the next one. Between CPU clocks the last
+ * driven lines are driven again (`held`). z80_batch_step() runs the same
+ * micro() without the bus, for the Fast tier. See docs/hardware/z80.md.
  *
  * CLEAN-ROOM: built from the Z80 datasheet + Sean Young's UnDoc Z80 + Rak's Q
- * research, not from legacy z80.cpp. Validation: FUSE/jsmoo (final state +
+ * research. Validation: FUSE/jsmoo (final state +
  * T-totals; the per-T bus trace is offset by the bus model's one-hop latency —
  * hw-spec §2).
- *
- * TODO(z80-engine, before GA integration): drive-and-hold — re-drive the
- * current M-cycle's owned lines on EVERY master cycle, not only enabled ones,
- * so a memory request stays stable across the 3-of-4 cycles where clk.cpu is
- * low (real GA). Today drive is inline per enabled T-state, correct only on a
- * contiguous clock — which is exactly how the FUSE-validated isolation rounds
- * run.
  */
 
 #include "z80.h"
@@ -1706,7 +1697,7 @@ struct z80_state {
           finish();
           return;
         }
-        unimplemented = true;  // p=1 DD / p=3 FD (index prefix, later)
+        unimplemented = true;  // p=1 DD / p=3 FD: the fetch took them
         finish();
         return;
       case 6:  // ALU A,n
@@ -1853,7 +1844,7 @@ struct z80_state {
         add16(get_rp(p));
         finish();
         return;
-      case 2:  // LD A,(BC|DE) / LD (BC|DE),A (p<2); (nn) forms (p>=2) later
+      case 2:  // LD A,(BC|DE) / LD (BC|DE),A (p<2); the (nn) forms (p>=2)
         if (p < 2) {
           const uint16_t rp = (p == 0) ? bc.v : de.v;
           if (qbit == 1) {  // LD A,(rp)
@@ -2126,7 +2117,7 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   // CPU with WAIT for 3 of each µs's 4 T-states, so a bus M-cycle's T1 can only
   // land on the µs grid; internal cycles touch no bus and run freely. This
   // per-M-cycle alignment is what produces the CPC's instruction timings
-  // (legacy cc_op golden master): PUSH = 16T, LD HL,(nn) = 20T, EX (SP),HL =
+  // (z80_ccop_sweep_test.cpp): PUSH = 16T, LD HL,(nn) = 20T, EX (SP),HL =
   // 24T — NOT a per-instruction roundup(raw,4), which agrees on single-access
   // opcodes but undercounts once an instruction has several bus M-cycles.
   //
@@ -2602,7 +2593,11 @@ uint32_t z80_batch_step(const Device* dev, const Z80BatchIO* io, int irq,
   // Fetch + prefix chain — mirrors the per-cycle M1 T4 dispatch. Each prefix
   // byte is its own full M1 (4 T + refresh bump); interrupts are never
   // sampled between a prefix and its opcode (whole chain = one batch step).
-  for (;;) {
+  // Memory may hold nothing but DD and FD: a long chain is left unfinished, as
+  // z80_batch_ready() then tells, for the per-cycle engine to go on with.
+  constexpr int kMaxPrefixes = 8;
+  for (int prefixes = 0;; ++prefixes) {
+    if (prefixes == kMaxPrefixes) return static_cast<uint32_t>(z->tstates - t0);
     z->opcode = e.fetch_m1();
     if (z->prefix == 0 && (z->opcode == 0xDD || z->opcode == 0xFD)) {
       z->index = (z->opcode == 0xDD) ? z80_state::IndexReg::IX
@@ -2743,14 +2738,10 @@ void z80_poke_regfile(const Device* dev, const Z80Regs* in) {
 }
 
 int z80_at_instruction_boundary(const Device* dev) {
-  const z80_state* z = static_cast<const z80_state*>(dev->self);
   // finish() leaves exactly this: M1 with no T-state counted, no micro-step,
   // no prefix pending, no interrupt sequence running. HALT finishes too, so a
-  // halted CPU is at a boundary.
-  return (z->mc == z80_state::MC::M1 && z->t == 0 && z->step == 0 &&
-          z->prefix == 0 && z->servicing == z80_state::Servicing::NONE)
-             ? 1
-             : 0;
+  // halted CPU is at a boundary. It is where the batch engine may start.
+  return z80_batch_ready(dev);
 }
 
 void z80_abandon_instruction(const Device* dev) {

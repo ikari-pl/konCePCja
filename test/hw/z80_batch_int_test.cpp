@@ -509,6 +509,40 @@ TEST(Z80BatchInt, NewPcEndsHalt) {
   }
 }
 
+// Between a DD/FD prefix and its opcode no instruction has finished: a debugger
+// edit of PC there would run the new address's first opcode with the prefix.
+TEST(Z80BatchInt, APrefixAloneIsNoInstructionBoundary) {
+  for (const uint8_t prefix : {0xDD, 0xFD}) {
+    SCOPED_TRACE(static_cast<int>(prefix));
+    auto ram = std::make_unique<Ram>();
+    ram->cells[kProg] = prefix;
+    ram->cells[kProg + 1] = 0x23;  // INC IX / INC IY
+    const auto init = base_init();
+    std::vector<uint8_t> zmem(z80_state_size());
+    Device cpu = z80_init(zmem.data());
+    Board board;
+    board_init(&board);
+    board_add(&board, iram_device(ram.get()));
+    board_add(&board, cpu);
+    board_reset(&board);
+    z80_poke(&cpu, &init);
+    EXPECT_EQ(z80_at_instruction_boundary(&cpu), 1);
+    Z80Regs r{};
+    bool between = false;
+    for (int i = 0; i < 100 && r.instr_count == 0; ++i) {
+      board.bus.clk.cpu = true;
+      board_tick(&board);
+      z80_peek(&cpu, &r);
+      if (r.instr_count == 0 && r.pc == kProg + 1) {
+        between = true;
+        EXPECT_EQ(z80_at_instruction_boundary(&cpu), 0);
+      }
+    }
+    EXPECT_TRUE(between);
+    EXPECT_EQ(z80_at_instruction_boundary(&cpu), 1);
+  }
+}
+
 // Halted time: with no interrupt ever arriving, the per-cycle engine burns
 // T-states in place, bumping R once per 4 (the halt_t cadence).
 // An earlier bus grant can leave the CPU timestamp off the board grid.
