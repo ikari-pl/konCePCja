@@ -7,9 +7,6 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <ios>
-#include <iterator>
 #include <system_error>
 
 #include "flux_ingest.h"
@@ -27,9 +24,19 @@ namespace {
 constexpr size_t kScpTable = 0x10;  // an SCP file's track offsets
 constexpr size_t kScpSlots = 168;
 
-std::vector<uint8_t> read_file(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
-  return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+// False when the file cannot be read to its end. Not with a std::ifstream:
+// its iterators throw on a read error in libstdc++.
+bool read_file(const std::string& path, std::vector<uint8_t>& bytes) {
+  bytes.clear();
+  FILE* f = fopen(path.c_str(), "rb");
+  if (f == nullptr) return false;
+  std::vector<uint8_t> chunk(size_t{64} * 1024);
+  size_t got = 0;
+  while ((got = fread(chunk.data(), 1, chunk.size(), f)) > 0)
+    bytes.insert(bytes.end(), chunk.data(), chunk.data() + got);
+  const bool ok = ferror(f) == 0;
+  fclose(f);
+  return ok;
 }
 
 bool write_file(const std::string& path, const std::vector<uint8_t>& bytes) {
@@ -258,7 +265,8 @@ DiscFileStamp disc_file_stamp(const std::string& path) {
   if (ec) return {};
   stamp.mtime = fs::last_write_time(path, ec);
   if (ec) return {};
-  const std::vector<uint8_t> bytes = read_file(path);
+  std::vector<uint8_t> bytes;
+  stamp.readable = read_file(path, bytes) && bytes.size() == stamp.size;
   stamp.crc = static_cast<std::uint32_t>(
       crc32(0L, bytes.data(), static_cast<uInt>(bytes.size())));
   stamp.exists = true;
@@ -293,10 +301,11 @@ bool disc_flux_image(const Device* fdc, DiscToSave& disc) {
   const bool every_track =
       written != nullptr &&
       std::all_of(written, written + tracks, [](bool w) { return w; });
-  disc.fits_its_file =
-      disc.entry.empty() && !disc.path.empty() &&
-      flux_file_can_be_rewritten(read_file(disc.path), ext, every_track) &&
-      !loses_a_track(fdc, dsk, dsk_len);
+  std::vector<uint8_t> old;
+  disc.fits_its_file = disc.entry.empty() && !disc.path.empty() &&
+                       read_file(disc.path, old) &&
+                       flux_file_can_be_rewritten(old, ext, every_track) &&
+                       !loses_a_track(fdc, dsk, dsk_len);
   return true;
 }
 
@@ -311,7 +320,9 @@ std::string disc_save(const DiscToSave& disc,
     const bool replaced = now.exists && now != disc.stamp;
     if (!replaced && replace_file(disc.path, disc.bytes, last_chance))
       return disc.path;
-    if (replaced && read_file(disc.path) == disc.bytes) return disc.path;
+    std::vector<uint8_t> there;
+    if (replaced && read_file(disc.path, there) && there == disc.bytes)
+      return disc.path;
   }
   std::string saved;
   if (!disc.path.empty())

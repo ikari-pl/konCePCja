@@ -2,6 +2,8 @@
 // vanish when the disc is loaded again, ejected, swapped, or its machine is
 // rebuilt or quit, whatever the file it came from can take.
 
+#include "disc_save.h"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -328,10 +330,38 @@ TEST_F(DiscSaveTest, AFileChangedWithinOneClockTickIsNotOverwritten) {
   const auto old_time = fs::last_write_time(a);
   eject(0);
   fs::last_write_time(a, old_time);
+  ASSERT_EQ(old_time, fs::last_write_time(a));
   eject(1);
   EXPECT_EQ(66, in_file(a, 38));
   EXPECT_EQ(55, in_file(path("a-2.dsk"), 37));
 }
+
+// Nobody can tell whether such a file still is the disc's own.
+TEST_F(DiscSaveTest, AFileThatCannotBeReadAnyMoreIsNotOverwritten) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  const Bytes before = read(a);
+  load(0, a);
+  write(0, 39, 77);
+  fs::permissions(a, fs::perms::owner_write);
+  const bool enforced = !std::ifstream(a).is_open();
+  eject(0);
+  fs::permissions(a, fs::perms::owner_read | fs::perms::owner_write);
+  if (!enforced) GTEST_SKIP() << "this user or system reads every file";
+  EXPECT_EQ(before, read(a));
+  EXPECT_EQ(77, in_file(path("a-2.dsk"), 39));
+}
+
+#ifdef __linux__
+// It opens, and its first read is an I/O error, as on a failing disk.
+TEST(DiscFileStampTest, AReadErrorDoesNotThrowAndMatchesNothing) {
+  const DiscFileStamp stamp = disc_file_stamp("/proc/self/mem");
+  EXPECT_TRUE(stamp.exists);
+  EXPECT_FALSE(stamp.readable);
+  EXPECT_NE(stamp, disc_file_stamp("/proc/self/mem"));
+}
+#endif
 
 // The disc that stays in its drive may go to another file while a frame is
 // about to run: the slot's path is the main thread's to change.

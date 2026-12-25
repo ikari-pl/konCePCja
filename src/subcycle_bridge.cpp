@@ -2368,6 +2368,7 @@ void save_kept_discs(Bridge& b, bool last_chance) {
 // replaced since; it is another disc then. Drive B plays no flux.
 bool take_kept_disc(Bridge& b, uint8_t unit, const std::string& path,
                     const std::string& entry, DiscToSave& out) {
+  if (b.kept_discs.empty()) return false;  // the stamp reads the whole file
   const DiscFileStamp now = disc_file_stamp(path);
   for (auto it = b.kept_discs.end(); it != b.kept_discs.begin();) {
     --it;  // the newest first

@@ -24,10 +24,13 @@ struct DiscFileStamp {
   bool exists = false;
   std::uintmax_t size = 0;
   std::filesystem::file_time_type mtime;
-  std::uint32_t crc = 0;  // of the contents: a file clock can be coarse
+  bool readable = false;  // the contents could be read: `crc` is theirs
+  std::uint32_t crc = 0;  // a file clock can be coarse
 
+  // A file that cannot be read is never known to be the same one.
   bool operator==(const DiscFileStamp& other) const {
-    return exists == other.exists && size == other.size &&
+    if (!exists || !other.exists) return exists == other.exists;
+    return readable && other.readable && size == other.size &&
            mtime == other.mtime && crc == other.crc;
   }
   bool operator!=(const DiscFileStamp& other) const {
