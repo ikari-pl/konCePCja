@@ -68,8 +68,11 @@ class ConfigurationTest : public testing::Test {
     ASSERT_NE(f, nullptr);
     fclose(f);
 #else
-    char tmpFilename[] = "test/.koncepcja_tmp_XXXXXX";
-    int fd = mkstemp(tmpFilename);
+    // Not the source tree: it need not be writable for who runs the tests.
+    std::string tmpFilename =
+        (std::filesystem::temp_directory_path() / "koncepcja_tmp_XXXXXX")
+            .string();
+    int fd = mkstemp(tmpFilename.data());
     ASSERT_GE(fd, 0);
     close(fd);
 #endif
@@ -344,6 +347,9 @@ TEST_F(ConfigurationTest, saveToNonWritableFile) {
   // Make a non-writable config file
   auto configFileName = getTmpFilename(0);
   ASSERT_EQ(0, chmod(configFileName.c_str(), S_IRUSR | S_IRGRP | S_IROTH));
+  if (access(configFileName.c_str(), W_OK) == 0) {
+    GTEST_SKIP() << "root may write any file, whatever its mode";
+  }
   std::string initalConfig = "[system]\nmodel=42\n";
   configuration_.parseString(initalConfig);
 
