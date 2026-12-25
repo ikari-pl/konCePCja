@@ -797,7 +797,7 @@ endif
 ####################################
 
 googletest:
-	@[ -d googletest ] || git clone https://github.com/google/googletest.git
+	@[ -d googletest ] || scripts/fetch-googletest.sh
 
 TEST_CFLAGS = $(COMMON_CFLAGS) $(MACOS_MIN_FLAG) -I$(GTEST_DIR)/include -I$(GTEST_DIR) -I$(GMOCK_DIR)/include -I$(GMOCK_DIR)
 # Absolute source-tree path, so version_source_test can find the manifest no

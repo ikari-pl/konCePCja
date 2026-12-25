@@ -381,12 +381,15 @@ else()
     if(EXISTS "${CMAKE_SOURCE_DIR}/googletest/CMakeLists.txt")
         add_subdirectory(googletest EXCLUDE_FROM_ALL)
     else()
+        # The commit scripts/fetch-googletest.sh names, in one place.
+        file(STRINGS scripts/fetch-googletest.sh GOOGLETEST_COMMIT
+             REGEX "^COMMIT=")
+        string(REGEX MATCH "[0-9a-f]+" GOOGLETEST_COMMIT "${GOOGLETEST_COMMIT}")
         include(FetchContent)
         FetchContent_Declare(
             googletest
             GIT_REPOSITORY https://github.com/google/googletest.git
-            GIT_TAG        v1.15.2
-            GIT_SHALLOW    TRUE
+            GIT_TAG        ${GOOGLETEST_COMMIT}
         )
         FetchContent_MakeAvailable(googletest)
     endif()

@@ -75,10 +75,11 @@ jobs:
           done
           echo "submodule fetch failed after 3 attempts" >&2
           exit 1
-      # ── GoogleTest (not a submodule — cloned by Makefile) ──
+      # ── GoogleTest (not a submodule — fetched by the makefile too) ──
       - name: Clone GoogleTest
         if: needs.changes.outputs.code != 'false'
-        run: git clone --depth 1 --branch v1.15.2 https://github.com/google/googletest.git
+        shell: bash
+        run: scripts/fetch-googletest.sh
 
       # ── vcpkg (cached) ─────────────────────────────────
       # The vcpkg checkout and its bootstrapped vcpkg.exe, restored before
