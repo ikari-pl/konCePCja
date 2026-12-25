@@ -2787,6 +2787,11 @@ def test_typing_over_telnet():
 def test_quit_during_a_long_step():
     """SIGTERM ends the emulator while a client's step is still running."""
     print("Running quit-during-step test...")
+    if os.name != 'posix':
+        # terminate() kills the process there, and a second client's `quit`
+        # waits for the first client's step.
+        print("  (not POSIX: no SIGTERM to send, skipped)")
+        return True
     for command in ('step in 2000000000', 'step frame 200000'):
         with EmulatorRunner() as emu:
             if not emu.start():
