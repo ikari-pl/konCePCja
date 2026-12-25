@@ -50,7 +50,8 @@ labels from `src/hw/plotter_page.h`:
 
 - Motion: `PU` `PD` `PA` `PR` (pen up/down, absolute/relative moves — each
   coordinate pair emits a Line segment when the pen is down)
-- Geometry: `CI` (circle) `AA` `AR` (arcs) `EA` `ER` (edge rectangles)
+- Geometry: `CI` (circle) `AA` `AR` (arcs; more than one turn is stored as one,
+  the pen still ends where the whole sweep takes it) `EA` `ER` (edge rectangles)
 - Pen/line: `SP` (select 0–2) `LT` (line type: none = solid, 0 = dots at the
   points plotted, 1–6 = patterns, 7–127 = no change; then the length of one
   pattern in % of the distance P1–P2, 4 if left out). A segment carries its

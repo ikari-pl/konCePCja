@@ -352,6 +352,20 @@ TEST(PlotterHp7470a, WindowClipsCirclesAndArcs) {
   EXPECT_EQ(plot(w + "PU1500,1500;CI600;").size(), 4u);
 }
 
+TEST(PlotterHp7470a, AnArcIsAtMostOneTurn) {
+  // The pen still goes the whole way: 450 degrees end a quarter turn on.
+  for (std::string const sweep : {"450", "-450", "99999999999"}) {
+    std::string const hpgl =
+        "IN;SP1;PU5000,3000;AA5000,4000," + sweep + ";PD5000,4000;";
+    std::vector<PlotSeg> const s = plot(hpgl);
+    ASSERT_EQ(s.size(), 2u) << sweep;
+    EXPECT_EQ(s[0].sweep_angle, sweep[0] == '-' ? -360 : 360) << sweep;
+    if (sweep == "450") expect_line(s[1], 6000, 4000, 5000, 4000);
+    if (sweep == "-450") expect_line(s[1], 4000, 4000, 5000, 4000);
+    expect_parity(hpgl);
+  }
+}
+
 TEST(PlotterHp7470a, LineTypes) {
   std::string const line = "PU0,0;PD1000,0;PU;";
   // 4 % of the distance P1-P2 unless LT says otherwise.

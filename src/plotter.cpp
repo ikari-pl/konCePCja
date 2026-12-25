@@ -361,7 +361,8 @@ void HpglPlotter::arc_to(float cx, float cy, float sweep) {
     seg.y1 = cy;
     seg.radius = radius;
     seg.start_angle = start;
-    seg.sweep_angle = sweep;
+    // More than one turn draws over the same circle.
+    seg.sweep_angle = std::clamp(sweep, -360.0f, 360.0f);
     draw(seg);
   }
   // Move pen to arc endpoint

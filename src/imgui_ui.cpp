@@ -6504,8 +6504,12 @@ void draw_plot_curve(ImDrawList* dl, const At& at, float length, int points,
           at(t0 + ((t1 - t0) * static_cast<float>(i) / static_cast<float>(n))));
     dl->PathStroke(col, 0, 1.5f);
   };
-  // A pattern finer than the pixels would only cost time.
-  if (dash.count == 0 || length <= 0 || dash.total * scale < 3.0f) {
+  // A pattern finer than the pixels would only cost time. So would more
+  // repeats than any curve on the paper has, and a length far beyond the
+  // pattern's would leave `pos` where it is when a dash is added.
+  constexpr float kMaxRepeats = 20000;
+  if (dash.count == 0 || length <= 0 || dash.total * scale < 3.0f ||
+      length > dash.total * kMaxRepeats) {
     stroke(0, 1);
     return;
   }

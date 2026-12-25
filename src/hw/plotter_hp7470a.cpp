@@ -298,7 +298,8 @@ void arc_to(plotter_state* s, float cx, float cy, float sweep) {
     seg.y1 = cy;
     seg.radius = radius;
     seg.start_angle = start;
-    seg.sweep_angle = sweep;
+    // More than one turn draws over the same circle.
+    seg.sweep_angle = std::clamp(sweep, -360.0f, 360.0f);
     draw(s, seg);
   }
   // Move pen to arc endpoint
@@ -906,6 +907,7 @@ void plt_load(void* self, const void* buf) {
     for (float* v : {&g.x1, &g.y1, &g.x2, &g.y2, &g.start_angle, &g.sweep_angle,
                      &g.pattern_len, &g.char_height})
       *v = plt_load_coord(*v);
+    g.sweep_angle = std::clamp(g.sweep_angle, -360.0f, 360.0f);
     if (g.line_type < -1 || g.line_type > 6) g.line_type = -1;
     g.radius = std::max(plt_load_coord(g.radius), 0.0f);
   }

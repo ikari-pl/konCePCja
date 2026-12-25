@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -41,12 +42,8 @@ class PlotterViewTest : public testing::Test {
     plotter_view_service_frame();
   }
 
-  // Puts a page drawn by `hpgl` into the machine's plotter, as loading a
-  // snapshot does.
-  static void draw(const std::string& hpgl) {
-    std::vector<uint8_t> mem(plotter_hp7470a_state_size());
-    Device plt = plotter_hp7470a_init(mem.data());
-    plotter_hp7470a_set_plugged(&plt, 1);
+  // Sends `hpgl` to a plotter over its serial line.
+  static void send(Device plt, const std::string& hpgl) {
     plotter_hp7470a_set_baud_divisor(&plt, 1);
     auto const wire = [&](bool level, int cycles) {
       Bus in = bus_resting();
@@ -61,6 +58,15 @@ class PlotterViewTest : public testing::Test {
       for (int bit = 0; bit < 8; ++bit) wire(((c >> bit) & 1) != 0, 128);
       wire(true, 128 * 40);
     }
+  }
+
+  // Puts a page drawn by `hpgl` into the machine's plotter, as loading a
+  // snapshot does.
+  static void draw(const std::string& hpgl) {
+    std::vector<uint8_t> mem(plotter_hp7470a_state_size());
+    Device plt = plotter_hp7470a_init(mem.data());
+    plotter_hp7470a_set_plugged(&plt, 1);
+    send(plt, hpgl);
     std::vector<uint8_t> blob(plt.state_size(plt.self));
     plt.save(plt.self, blob.data());
     const Device* dev = subcycle_bridge_machine()->plotter();
@@ -154,4 +160,30 @@ TEST_F(PlotterViewTest, ThePreviewDrawsLineTypes) {
   EXPECT_GT(solid, 0);
   // 20 dashes, of four vertices at least.
   EXPECT_GE(dashed, solid + (19 * 4));
+}
+
+// The page of the live plotter, which no snapshot has cut to range.
+TEST_F(PlotterViewTest, ThePreviewDrawsAnArcOfManyTurnsAsOneCircle) {
+  HeadlessImGui gui;
+  auto const vertices = [&](const std::string& arc) {
+    EXPECT_TRUE(plotter_view_clear());
+    send(*subcycle_bridge_machine()->plotter(),
+         "IN;SP1;LT2;PU5000,3000;AA5000,4000," + arc + ";");
+    auto const& segments = plotter_view_page().segments;
+    // Checked before it is drawn: a longer arc could take forever.
+    if (segments.size() != 1 || std::abs(segments[0].sweep_angle) > 360) {
+      ADD_FAILURE() << "not one turn: " << arc;
+      return 0;
+    }
+    int n = 0;
+    for (int i = 0; i < 3; ++i)
+      n = gui.frame([] {
+        ImGui::SetNextWindowSize(ImVec2(900, 700));
+        imgui_render_plotter_preview();
+      });
+    return n;
+  };
+  int const circle = vertices("360");
+  EXPECT_GT(circle, 0);
+  EXPECT_EQ(vertices("99999999999"), circle);
 }
