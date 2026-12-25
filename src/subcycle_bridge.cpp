@@ -485,6 +485,8 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     b.rom.assign(pbCartridgeImage.get(), pbCartridgeImage.get() + 0x8000);
   } else {
     b.rom = read_file(rom_file);  // models 0-2: a plain 32K OS+BASIC ROM
+    // emulator_init() patched only the host's copy of it.
+    rom_patch_keyboard(b.rom.data(), b.rom.size(), CPC.model, CPC.keyboard);
   }
   // Physical RAM the user asked for. Without this the board is always a 128K
   // 6128: a stock 64K 464 and a 576K Yarek config both booted with 128K while
@@ -495,6 +497,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
               << rom_file << " (" << b.rom.size() << " bytes)");
     return false;
   }
+  ppi_set_jumpers(b.machine.ppi(), static_cast<uint8_t>(CPC.jumpers));
   // KC-RAM-FILL: emulator_init() filled the host's RAM image
   // (system.ram_fill) before this machine existed; its RAM starts as that
   // image, not zeros. Power-on and rebuild only: a reset keeps RAM.

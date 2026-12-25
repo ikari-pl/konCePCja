@@ -226,18 +226,18 @@ constexpr std::array<CPCScancode, CPC_KEY_NUM> kEnglishLayout = {{
     0x57,                  // CPC_SPACE
     0x84,                  // CPC_TAB
     0x40 | MOD_CPC_SHIFT,  // CPC_UNDERSCORE
-    0x90,                  // CPC_J0_UP
-    0x91,                  // CPC_J0_DOWN
-    0x92,                  // CPC_J0_LEFT
-    0x93,                  // CPC_J0_RIGHT
-    0x94,                  // CPC_J0_FIRE1
-    0x95,                  // CPC_J0_FIRE2
-    0x60,                  // CPC_J1_UP
-    0x61,                  // CPC_J1_DOWN
-    0x62,                  // CPC_J1_LEFT
-    0x63,                  // CPC_J1_RIGHT
-    0x64,                  // CPC_J1_FIRE1
-    0x65,                  // CPC_J1_FIRE2
+    0x90 | MOD_CPC_KEEP,   // CPC_J0_UP
+    0x91 | MOD_CPC_KEEP,   // CPC_J0_DOWN
+    0x92 | MOD_CPC_KEEP,   // CPC_J0_LEFT
+    0x93 | MOD_CPC_KEEP,   // CPC_J0_RIGHT
+    0x94 | MOD_CPC_KEEP,   // CPC_J0_FIRE1
+    0x95 | MOD_CPC_KEEP,   // CPC_J0_FIRE2
+    0x60 | MOD_CPC_KEEP,   // CPC_J1_UP
+    0x61 | MOD_CPC_KEEP,   // CPC_J1_DOWN
+    0x62 | MOD_CPC_KEEP,   // CPC_J1_LEFT
+    0x63 | MOD_CPC_KEEP,   // CPC_J1_RIGHT
+    0x64 | MOD_CPC_KEEP,   // CPC_J1_FIRE1
+    0x65 | MOD_CPC_KEEP,   // CPC_J1_FIRE2
     0xff,                  // CPC_ES_NTILDE
     0xff,                  // CPC_ES_nTILDE
     0xff,                  // CPC_ES_PESETA
@@ -569,6 +569,7 @@ const std::map<const std::string, const PCKey> InputMapper::SDLkeysFromStrings =
                                                                                                                                             SDLK_UNDO)
     // Keysyms SDL has no name for (national characters entered by
     // keycode value).
+    {"SDLK_ACUTE", 180},
     {"SDLK_NTILDE", 241},
     {"SDLK_UGRAVE", 249},
     {"SDLK_CCEDIL", 231},
@@ -576,6 +577,12 @@ const std::map<const std::string, const PCKey> InputMapper::SDLkeysFromStrings =
     {"SDLK_ESZETT", 223},
     {"SDLK_DEGREE", 186},
     {"SDLK_INV_QUESTION", 161},
+    // Keys by position. Under X11 and Wayland a dead key has no character,
+    // and SDL reports the place it is at on a US keyboard.
+    {"SCANCODE_LEFTBRACKET", SDL_SCANCODE_TO_KEYCODE(SDL_SCANCODE_LEFTBRACKET)},
+    {"SCANCODE_APOSTROPHE", SDL_SCANCODE_TO_KEYCODE(SDL_SCANCODE_APOSTROPHE)},
+    {"SCANCODE_GRAVE", SDL_SCANCODE_TO_KEYCODE(SDL_SCANCODE_GRAVE)},
+    {"SCANCODE_EQUALS", SDL_SCANCODE_TO_KEYCODE(SDL_SCANCODE_EQUALS)},
     // Modifier names (MODE is AltGr / right Alt; left Alt is mapped to
     // CPC_COPY, so it is not accepted as a modifier).
     SDL_NAMED_KEY(MOD_PC_SHIFT) SDL_NAMED_KEY(MOD_PC_CTRL)
@@ -614,11 +621,15 @@ LineParsingResult InputMapper::process_cfg_line(const std::string& line) {
     result.sdl_key_name += fields[field];
   }
   result.contains_mapping = true;
-  SDLkeysymFromCPCkeys[result.cpc_key] = result.sdl_key;
+  if (!SDLkeysymFromCPCkeys.emplace(result.cpc_key, result.sdl_key).second) {
+    other_host_keys_.emplace_back(result.sdl_key, result.cpc_key);
+  }
   return result;
 }
 
 bool InputMapper::load_layout(const std::string& filename) {
+  SDLkeysymFromCPCkeys.clear();
+  other_host_keys_.clear();
   std::ifstream file(filename);
   if (is_directory(filename) || !file) {
     SDLkeysymFromCPCkeys = SDLkeysymFromCPCkeys_us;
@@ -626,21 +637,14 @@ bool InputMapper::load_layout(const std::string& filename) {
   }
 
   bool valid = true;
-  std::set<CapriceKey> mapped_cpc_keys;
   std::set<PCKey> mapped_sdl_keys;
   std::string line;
   while (std::getline(file, line)) {
     auto parsed_line = process_cfg_line(line);
     valid &= parsed_line.valid;
     if (!parsed_line.contains_mapping) continue;
-    // Verify that each CPC key is mapped only once
-    if (!mapped_cpc_keys.insert(parsed_line.cpc_key).second) {
-      LOG_ERROR("Mapping '" << filename
-                            << "' contains a CPC key multiple times: "
-                            << parsed_line.cpc_key_name);
-      valid = false;
-    }
-    // And that no SDL key combination is mapped to 2 different CPC keys
+    // A CPC key may have several host keys, but no SDL key combination may be
+    // mapped twice.
     if (!mapped_sdl_keys.insert(parsed_line.sdl_key).second) {
       LOG_ERROR("Mapping '" << filename
                             << "' contains a SDL key multiple times: "
@@ -653,7 +657,6 @@ bool InputMapper::load_layout(const std::string& filename) {
 
 void InputMapper::init() {
   // Ensure we're starting from a fresh state
-  SDLkeysymFromCPCkeys.clear();
   CPCkeysFromSDLkeysym.clear();
   SDLkeysFromChars.clear();
 
@@ -661,6 +664,9 @@ void InputMapper::init() {
       keymap_dir(CPC->resources_path) + "/" + CPC->kbd_layout;
   load_layout(layout_file);
 
+  for (const auto& [pc_key, caprice_key] : other_host_keys_) {
+    CPCkeysFromSDLkeysym[pc_key] = caprice_key;
+  }
   for (const auto& [caprice_key, pc_key] : SDLkeysymFromCPCkeys) {
     CPCkeysFromSDLkeysym[pc_key] = caprice_key;
   }
@@ -883,8 +889,11 @@ std::uint64_t host_key_id(const SDL_KeyboardEvent& key) {
 }  // namespace
 
 CPCScancode ModifierLines::wanted() const {
-  if (down_.empty()) return 0;
-  if (modifier_of(down_.back()) == 0) return down_.back() & kModifierFlags;
+  auto const last =
+      std::find_if(down_.rbegin(), down_.rend(),
+                   [](CPCScancode key) { return (key & MOD_CPC_KEEP) == 0; });
+  if (last == down_.rend()) return 0;
+  if (modifier_of(*last) == 0) return *last & kModifierFlags;
   CPCScancode held = 0;
   for (CPCScancode const key : down_) held |= modifier_of(key);
   return held;
@@ -981,7 +990,9 @@ void applyKeypressDirect(CPCScancode cpc_key,
   // Exactly what the combination needs: a required modifier is held, an
   // unneeded one is released.
   std::optional<CPCScancode> modifiers;
-  if (pressed) {
+  if ((cpc_key & MOD_CPC_KEEP) != 0 && (cpc_key & kModifierFlags) == 0) {
+    // A joystick contact: SHIFT and CONTROL are not its business.
+  } else if (pressed) {
     modifiers = (cpc_key & kModifierFlags) | modifier_of(cpc_key);
   } else if (release_modifiers) {
     modifiers = 0;

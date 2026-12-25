@@ -85,6 +85,21 @@ void create_imgui_context(bool viewports) {
   imgui_init_ui();
 }
 
+// The gamepad drives a menu or dialog that is open, and only then: at any
+// other time it is the CPC's joystick, and must not press what the topbar has
+// in focus.
+void gamepad_moves_menus_only() {
+  bool const menu = imgui_state.show_menu || imgui_state.show_options ||
+                    imgui_state.show_about || imgui_state.show_quit_confirm ||
+                    ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
+  ImGuiIO& io = ImGui::GetIO();
+  if (menu) {
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+  } else {
+    io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+  }
+}
+
 }  // namespace
 
 void ImGuiUiHost::process_event(const SDL_Event& ev) {
@@ -304,6 +319,7 @@ void ImGuiUiHost::gpu_prepare_frame(SDL_GPUCommandBuffer* cmd) {
   // CPC Screen window pulls the texture via video_get_cpc_texture().
   ImGui_ImplSDLGPU3_NewFrame();
   ImGui_ImplSDL3_NewFrame();
+  gamepad_moves_menus_only();
   ImGui::NewFrame();
   imgui_render_ui();
   ImGui::Render();
@@ -352,6 +368,7 @@ bool ImGuiUiHost::renderer_prepare_frame(SDL_Texture* background,
                                          const SDL_FRect& dst) {
   ImGui_ImplSDLRenderer3_NewFrame();
   ImGui_ImplSDL3_NewFrame();
+  gamepad_moves_menus_only();
   ImGui::NewFrame();
   if (background != nullptr) {
     ImGuiViewport* vp = ImGui::GetMainViewport();

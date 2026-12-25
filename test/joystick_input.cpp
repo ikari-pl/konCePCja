@@ -32,6 +32,10 @@ class JoystickInputTest : public ::testing::Test {
     return CPC.InputMapper->CPCscancodeFromCPCkey(key);
   }
 
+  unsigned int line_of(CPC_KEYS key) {
+    return static_cast<byte>(scancode_of(key));
+  }
+
   bool is_pressed(CPCScancode sc) {
     int line = static_cast<byte>(sc) >> 4;
     int bit = static_cast<byte>(sc) & 7;
@@ -44,21 +48,21 @@ class JoystickInputTest : public ::testing::Test {
 
 // ── Scancode mapping (catches enum/table reordering regressions) ───────
 TEST_F(JoystickInputTest, Joystick0KeysMapToRow9) {
-  EXPECT_EQ(0x90u, scancode_of(CPC_J0_UP));
-  EXPECT_EQ(0x91u, scancode_of(CPC_J0_DOWN));
-  EXPECT_EQ(0x92u, scancode_of(CPC_J0_LEFT));
-  EXPECT_EQ(0x93u, scancode_of(CPC_J0_RIGHT));
-  EXPECT_EQ(0x94u, scancode_of(CPC_J0_FIRE1));
-  EXPECT_EQ(0x95u, scancode_of(CPC_J0_FIRE2));
+  EXPECT_EQ(0x90u, line_of(CPC_J0_UP));
+  EXPECT_EQ(0x91u, line_of(CPC_J0_DOWN));
+  EXPECT_EQ(0x92u, line_of(CPC_J0_LEFT));
+  EXPECT_EQ(0x93u, line_of(CPC_J0_RIGHT));
+  EXPECT_EQ(0x94u, line_of(CPC_J0_FIRE1));
+  EXPECT_EQ(0x95u, line_of(CPC_J0_FIRE2));
 }
 
 TEST_F(JoystickInputTest, Joystick1KeysMapToRow6) {
-  EXPECT_EQ(0x60u, scancode_of(CPC_J1_UP));
-  EXPECT_EQ(0x61u, scancode_of(CPC_J1_DOWN));
-  EXPECT_EQ(0x62u, scancode_of(CPC_J1_LEFT));
-  EXPECT_EQ(0x63u, scancode_of(CPC_J1_RIGHT));
-  EXPECT_EQ(0x64u, scancode_of(CPC_J1_FIRE1));
-  EXPECT_EQ(0x65u, scancode_of(CPC_J1_FIRE2));
+  EXPECT_EQ(0x60u, line_of(CPC_J1_UP));
+  EXPECT_EQ(0x61u, line_of(CPC_J1_DOWN));
+  EXPECT_EQ(0x62u, line_of(CPC_J1_LEFT));
+  EXPECT_EQ(0x63u, line_of(CPC_J1_RIGHT));
+  EXPECT_EQ(0x64u, line_of(CPC_J1_FIRE1));
+  EXPECT_EQ(0x65u, line_of(CPC_J1_FIRE2));
 }
 
 // ── Matrix mechanics (the part `input joy` actually drives) ────────────
@@ -68,6 +72,26 @@ TEST_F(JoystickInputTest, PressClearsBitReleaseRestoresIt) {
   EXPECT_TRUE(is_pressed(up));
   applyKeypressDirect(up, matrix, false);
   EXPECT_FALSE(is_pressed(up));
+}
+
+// `input chord SHIFT+J0_FIRE1`: the modifier the chord names goes down with
+// the contact and comes up with it. (A contact on its own leaves SHIFT alone.)
+TEST_F(JoystickInputTest, AChordBringsItsModifiers) {
+  CPCScancode const shift = scancode_of(CPC_LSHIFT);
+  CPCScancode const ctrl = scancode_of(CPC_CONTROL);
+  CPCScancode const fire = scancode_of(CPC_J0_FIRE1);
+  applyKeypressDirect(fire | MOD_CPC_SHIFT, matrix, true);
+  EXPECT_TRUE(is_pressed(fire));
+  EXPECT_TRUE(is_pressed(shift));
+  EXPECT_FALSE(is_pressed(ctrl));
+  applyKeypressDirect(fire | MOD_CPC_SHIFT, matrix, false);
+  EXPECT_FALSE(is_pressed(fire));
+  EXPECT_FALSE(is_pressed(shift));
+
+  applyKeypressDirect(fire | MOD_CPC_CTRL, matrix, true);
+  EXPECT_TRUE(is_pressed(ctrl));
+  applyKeypressDirect(fire | MOD_CPC_CTRL, matrix, false);
+  EXPECT_FALSE(is_pressed(ctrl));
 }
 
 TEST_F(JoystickInputTest, FireIsIndependentOfDirections) {

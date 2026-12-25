@@ -20,6 +20,9 @@ in the following locations, in order of precedence (the first one found wins):
   `~/.config/koncepcja/koncepcja.cfg`) — your profile configuration;
 + the older flat paths #cfg-key[\$XDG_CONFIG_HOME/koncepcja.cfg]
   (or `~/.config/koncepcja.cfg`) and #cfg-key[~/.koncepcja.cfg];
++ on Windows, #cfg-key[%APPDATA%\\konCePCja\\koncepcja.cfg] --- your profile
+  configuration there. Settings found next to the program are copied to it by
+  the first save;
 + #cfg-key[koncepcja.cfg] in the current working directory, then next to the
   binary;
 + #cfg-key[/etc/koncepcja.cfg];
@@ -67,8 +70,8 @@ cartridges and ASIC features).
 
 ```ini
 [video]
-scr_scale=2       ; window scale factor
-scr_style=1       ; rendering style (0-11)
+scr_scale=2       ; window size: 0=fit 1=1x 2=1.5x 3=2x 4=3x
+scr_style=1       ; rendering style (0-21)
 scr_window=1      ; 1 = start windowed, 0 = start fullscreen
 vsync=1           ; 1=VSYNC on (default)
 ```

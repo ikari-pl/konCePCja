@@ -675,6 +675,9 @@ Breakpoints, Symbols, Disc Tools, …), listed in the Window menu.
 | F12 | Toggle DevTools |
 | Shift+F1 | Virtual keyboard |
 | Shift+F3 | Save snapshot |
+| Shift+F4 | Load the latest quick snapshot (of an earlier session too) |
+| Shift+F5 | Next disk in the archive in drive A |
+| Shift+F6 | Virtual joystick |
 | Cmd+K (macOS) / Ctrl+K (Linux, Windows) | Command palette |
 | Cmd+O (macOS) / Ctrl+O (Linux, Windows) | Load Disk A... |
 | Cmd+S (macOS) / Ctrl+S (Linux, Windows) | Save Snapshot... |
@@ -698,9 +701,12 @@ Config file locations (in order of precedence — the first one found wins):
 1. `-c/--cfg_file=<path>` argument
 2. `$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg` (or `~/.config/koncepcja/koncepcja.cfg`)
 3. `$XDG_CONFIG_HOME/koncepcja.cfg` (or `~/.config/koncepcja.cfg`), `~/.koncepcja.cfg` — legacy flat paths
-4. `$CWD/koncepcja.cfg`, then `koncepcja.cfg` next to the binary
-5. `/etc/koncepcja.cfg`
-6. `koncepcja.cfg` in the macOS app bundle's `Resources/` (next to the binary's
+4. On Windows `%APPDATA%\konCePCja\koncepcja.cfg`: the profile config there.
+   One found next to the program (what the zip ships, or an older version
+   saved) is copied to it by the first save, window layouts included
+5. `$CWD/koncepcja.cfg`, then `koncepcja.cfg` next to the binary
+6. `/etc/koncepcja.cfg`
+7. `koncepcja.cfg` in the macOS app bundle's `Resources/` (next to the binary's
    parent)
 
 The profile config outranks a checkout-local file. Settings ▸ System shows the
@@ -755,8 +761,8 @@ run_tier=0        # 0=auto (Fast; drops to Wake while any breakpoint/watchpoint/
                   # `tier` on IPC reads/sets it; KONCPC_TIER / KONCPC_WAKE pin it.
 
 [video]
-scr_scale=2       # Window scale factor
-scr_style=1       # Rendering style (0-11)
+scr_scale=2       # Window size: 0=fit, 1=1x, 2=1.5x, 3=2x, 4=3x
+scr_style=1       # Rendering style (0-21, see --list-plugins)
 scr_window=1      # 1 = windowed, 0 = fullscreen (IPC `config fullscreen` has opposite polarity).
 vsync=1           # 1=VSYNC (default, required on VRR displays). 0=MAILBOX/IMMEDIATE on the main
                   # window only (viewport windows stay VSYNC).

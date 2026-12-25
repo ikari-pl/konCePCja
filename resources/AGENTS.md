@@ -9,7 +9,7 @@ Runtime data files the emulator reads from its resources directory (`system.reso
 ## Key Files
 | File | Description |
 |------|-------------|
-| `keymaps/`: `keymap_us.map`, `keymap_uk_*.map`, `keymap_de_*.map`, `keymap_es_*.map`, `keymap_fr_*.map`, `keymap_positional.map` | Host-key to CPC-key maps, one per layout, with `_linux` / `_win` variants. Line format: `CPC_KEY<tab>HOST_KEY<tab>[OPTIONAL_MODIFIER]`. Chosen by `control.kbd_layout`; the default is `keymap_us.map` (`src/kon_cpc_ja.cpp`). |
+| `keymaps/`: `keymap_us.map`, `keymap_uk_*.map`, `keymap_de_*.map`, `keymap_es_*.map`, `keymap_fr_*.map`, `keymap_positional.map` | Host-key to CPC-key maps, one per layout, with `_linux` / `_win` variants. Line format: `CPC_KEY<tab>HOST_KEY<tab>[OPTIONAL_MODIFIER]`. SDL names a host key by the character the host layout gives it on every system, so the `_linux` and `_win` files of a language are the same (both names are kept for configurations that use them). A repeated CPC key adds another host key for it; `SCANCODE_*` names a dead key by position, as X11 and Wayland report it. Chosen by `control.kbd_layout`; the default is `keymap_us.map` (`src/kon_cpc_ja.cpp`). |
 | `vera_mono.ttf`, `vera_sans.ttf` | Bitstream Vera fonts. Their licence is `licenses/Bitstream Vera License.txt`. |
 | `z80_opcodes.txt` | Text opcode table (`0x00:nop`, `0x01:ld bc,**`, ...). `src/z80_opcode_table.cpp` is generated from it plus cycle-count arrays, and `src/z80_opcode_table.h` can write this format back from the master table. |
 | `koncepcja-icon.png` | Window icon; also the translucent CRT overlay (its screen area is cut out), loaded from `CPC.resources_path` (`src/kon_cpc_ja.cpp`, `src/macos_menu.mm`). |

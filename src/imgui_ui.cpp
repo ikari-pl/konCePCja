@@ -1609,6 +1609,7 @@ extern "C" void koncpc_set_renderer(int plugin_idx) {
       plugin_idx >= static_cast<int>(video_plugin_list.size()))
     return;
   CPC.scr_style = plugin_idx;
+  CPC.style_fallback.chosen();
   imgui_state.video_reinit_pending = true;
 }
 extern "C" int koncpc_current_renderer() {
@@ -4297,8 +4298,7 @@ void imgui_render_options() {
           bool const selected =
               (static_cast<int>(i) == static_cast<int>(CPC.scr_style));
           if (ImGui::Selectable(video_plugin_list[i].name, selected)) {
-            CPC.scr_style = static_cast<int>(i);
-            imgui_state.video_reinit_pending = true;
+            koncpc_set_renderer(static_cast<int>(i));
           }
           if (selected) ImGui::SetItemDefaultFocus();
         }
