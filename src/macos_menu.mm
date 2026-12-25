@@ -15,14 +15,10 @@
 #include <string>
 #include "SDL3/SDL.h"
 
-// NOTE: a native NSMenu runs a modal event-tracking loop ON THE MAIN THREAD,
-// which suspends our hand-rolled main-thread render loop while a menu is open —
-// so emulation stalls at ~0 FPS for the duration and, crucially, NOTHING can be
-// drawn during tracking.  Pausing on begin-tracking was tried and reverted: the
-// pause overlay could only render AFTER the menu closed, so it looked like
-// "closing the menu paused it."  The real fix is to keep presenting during
-// tracking via a CVDisplayLink / common-mode run-loop tick (filed); until then
-// the native menu simply freezes the frame while open, same as before.
+// While a native menu is open AppKit runs its own event loop on the main thread,
+// so our render loop stands still. The CPC runs on (the Z80 has its own thread)
+// and a timer presents its frames: see "Live display while a native menu is
+// open" below. Opening the menu does not pause the CPC.
 
 extern "C" void koncpc_menu_action(int action);
 
@@ -518,7 +514,7 @@ extern "C" __attribute__((visibility("default"))) void SDL_CocoaAddMenuItems(NSM
   }
 }
 
-// ── Live display while a native menu is open (Phase 2) ──────────────────────
+// ── Live display while a native menu is open ────────────────────────────────
 // A native NSMenu runs a modal tracking loop in NSEventTrackingRunLoopMode on
 // the main thread, suspending our main render loop — so the display would freeze
 // while a menu is held open.  The Z80 keeps running (decoupled from render), so
@@ -591,26 +587,16 @@ void koncpc_setup_macos_menu() {
   }
 }
 
-// App Nap control: used by screenshot capture to ensure rendering continues
-// when the emulator window is in the background.
-static id<NSObject> g_app_nap_activity = nil;
-
+// Keeps macOS from slowing the emulator down (App Nap) while its window is
+// hidden, for as long as the program runs: the sound and the servers go on.
 void koncpc_disable_app_nap() {
   @autoreleasepool {
-    if (!g_app_nap_activity) {
-      g_app_nap_activity =
-          [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated
-                                                         reason:@"Screenshot capture in progress"];
-    }
-  }
-}
-
-void koncpc_enable_app_nap() {
-  @autoreleasepool {
-    if (g_app_nap_activity) {
-      [[NSProcessInfo processInfo] endActivity:g_app_nap_activity];
-      g_app_nap_activity = nil;
-    }
+    // The activity ends when its token is freed, so the token is kept.
+    static id<NSObject> const activity =
+        [[[NSProcessInfo processInfo] beginActivityWithOptions:
+                                       NSActivityUserInitiatedAllowingIdleSystemSleep
+                                                        reason:@"Emulating a CPC"] retain];
+    (void)activity;
   }
 }
 
