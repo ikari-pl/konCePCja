@@ -110,6 +110,7 @@ inline int find_sample_rate_index(unsigned int rate) {
 #include <algorithm>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -371,6 +372,7 @@ void options_revert_settings(Settings& live, const Settings& saved) {
   live.style_fallback = saved.style_fallback;  // belongs to scr_style
   live.scr_scale = saved.scr_scale;
   live.scr_crt_aspect = saved.scr_crt_aspect;
+  live.ui_text_size = saved.ui_text_size;
   live.scr_tube = saved.scr_tube;
   live.scr_intensity = saved.scr_intensity;
   live.scr_scanlines = saved.scr_scanlines;
@@ -393,6 +395,37 @@ void options_revert_settings(Settings& live, const Settings& saved) {
   // M4 Board
   live.m4_http_port = saved.m4_http_port;
   live.m4_bind_ip = saved.m4_bind_ip;
+}
+
+// ── Text size ([video] text_size, percent) ─────────────────────────────────
+inline constexpr unsigned kTextSizes[] = {100, 125, 150, 175, 200};
+
+// The entry of kTextSizes nearest `percent`.
+inline int text_size_index(unsigned percent) {
+  int best = 0;
+  auto const off = [percent](int i) {
+    return percent > kTextSizes[i] ? percent - kTextSizes[i]
+                                   : kTextSizes[i] - percent;
+  };
+  for (int i = 1; i < static_cast<int>(std::size(kTextSizes)); ++i) {
+    if (off(i) < off(best)) best = i;
+  }
+  return best;
+}
+inline std::string text_size_label(int index) {
+  return std::to_string(kTextSizes[index]) + "%";
+}
+
+// What to tell the user when DevTools first opens under SDL's video driver
+// `driver`, or nullptr. Wayland does not tell a program where its windows are,
+// so Dear ImGui keeps them inside the main one there.
+inline const char* devtools_confined_hint(const char* driver) {
+  if (driver == nullptr || std::string_view(driver) != "wayland") {
+    return nullptr;
+  }
+  return "On Wayland the DevTools windows stay inside this window. To move "
+         "them "
+         "out, start konCePCja with SDL_VIDEODRIVER=x11.";
 }
 
 // ── Light gun: which mouse buttons get past the UI ─────────────────────────

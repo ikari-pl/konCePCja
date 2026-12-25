@@ -56,6 +56,12 @@ class ImGuiUiHost final : public IUiHost {
                               const SDL_FRect& dst) override;
   void renderer_draw(SDL_Renderer* renderer) override;
   void renderer_detach() override;
+
+ private:
+  void follow_text_size();
+
+  float display_scale_ = 1.0F;
+  unsigned text_size_ = 100;  // CPC.ui_text_size as last applied
 };
 
 // Install the ImGuiUiHost as the process-wide IUiHost.  Call once, early in

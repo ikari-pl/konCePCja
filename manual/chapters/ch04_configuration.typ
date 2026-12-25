@@ -75,6 +75,7 @@ cartridges and ASIC features).
 ```ini
 [video]
 scr_scale=2       ; window size: 0=fit 1=1x 2=1.5x 3=2x 4=3x
+text_size=100     ; text and buttons in per cent: 100, 125, 150, 175, 200
 scr_style=1       ; rendering style (0-21)
 scr_window=1      ; 1 = start windowed, 0 = start fullscreen
 vsync=1           ; 1=VSYNC on (default)

@@ -331,6 +331,7 @@ class t_CPC {
   bool scr_is_ogl;
 
   int devtools_scale;
+  unsigned int ui_text_size = 100;  // percent, kTextSizes (imgui_ui_testable.h)
   unsigned int devtools_max_stack_size;
 
   enum class WorkspaceLayoutMode : std::uint8_t { Classic = 0, Docked = 1 };

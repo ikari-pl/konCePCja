@@ -4016,6 +4016,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   CPC.scr_preserve_aspect_ratio =
       conf.getIntValue("video", "scr_preserve_aspect_ratio", 1);
   CPC.scr_crt_aspect = conf.getIntValue("video", "scr_crt_aspect", 1);
+  CPC.ui_text_size = static_cast<unsigned>(
+      std::clamp(conf.getIntValue("video", "text_size", 100), 100, 200));
   CPC.scr_vsync = conf.getIntValue("video", "vsync", 1);
   CPC.scr_style = conf.getIntValue("video", "scr_style", 1);
   CPC.style_fallback.chosen();
@@ -4279,6 +4281,7 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setIntValue("video", "scr_preserve_aspect_ratio",
                    CPC.scr_preserve_aspect_ratio);
   conf.setIntValue("video", "scr_crt_aspect", CPC.scr_crt_aspect);
+  conf.setIntValue("video", "text_size", static_cast<int>(CPC.ui_text_size));
   conf.setIntValue("video", "scr_style",
                    CPC.style_fallback.to_save(CPC.scr_style));
   conf.setIntValue("video", "scr_oglfilter", CPC.scr_oglfilter);

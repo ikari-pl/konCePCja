@@ -37,6 +37,8 @@
 #include "menu_bridge.h"
 #include "video_gpu.h"
 
+extern t_CPC CPC;
+
 namespace {
 
 // Map our backend-agnostic UiToastLevel to the ImGui-side enum so we
@@ -181,6 +183,9 @@ void ImGuiUiHost::toast(UiToastLevel level, const std::string& message) {
 void ImGuiUiHost::set_display_scale(float scale) {
   if (!ImGui::GetCurrentContext()) return;
   if (!(scale > 0.0F)) return;  // also rejects NaN
+  display_scale_ = scale;
+  text_size_ = CPC.ui_text_size;
+  scale *= static_cast<float>(text_size_) / 100.0F;
 
   // Fonts: ImGui 1.92 rasterises on demand at the size actually needed, so
   // FontScaleDpi alone resizes the text.
@@ -205,6 +210,11 @@ void ImGuiUiHost::set_display_scale(float scale) {
 
   style.ScaleAllSizes(scale);
   style.FontScaleDpi = scale;
+}
+
+// Between frames: the style may not change inside one.
+void ImGuiUiHost::follow_text_size() {
+  if (CPC.ui_text_size != text_size_) set_display_scale(display_scale_);
 }
 
 int ImGuiUiHost::topbar_height() const {
@@ -323,6 +333,7 @@ void ImGuiUiHost::gpu_prepare_frame(SDL_GPUCommandBuffer* cmd) {
   ImGui_ImplSDLGPU3_NewFrame();
   ImGui_ImplSDL3_NewFrame();
   gamepad_moves_menus_only();
+  follow_text_size();
   ImGui::NewFrame();
   imgui_render_ui();
   ImGui::Render();
@@ -372,6 +383,7 @@ bool ImGuiUiHost::renderer_prepare_frame(SDL_Texture* background,
   ImGui_ImplSDLRenderer3_NewFrame();
   ImGui_ImplSDL3_NewFrame();
   gamepad_moves_menus_only();
+  follow_text_size();
   ImGui::NewFrame();
   if (background != nullptr) {
     ImGuiViewport* vp = ImGui::GetMainViewport();

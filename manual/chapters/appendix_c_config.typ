@@ -25,6 +25,7 @@ also be set for one run with #cmd[-O section.key=value].
   stroke: 0.4pt + rule-grey, inset: 4.5pt,
   [*Key*], [*Meaning*],
   [#cfg-key[scr_scale]], [Window size: 0 = fit, 1 = 1x, 2 = 1.5x, 3 = 2x, 4 = 3x],
+  [#cfg-key[text_size]], [Size of the text, buttons and menus in per cent: 100 (default), 125, 150, 175 or 200. The CPC picture keeps its size. Also in Settings, Video, "Text size"],
   [#cfg-key[scr_tube]], [0 = colour monitor, 1 = green monitor. Changes the picture in the window; screenshots of the machine's frame stay in colour],
   [#cfg-key[scr_intensity]], [Picture brightness in tenths: 10 = normal],
   [#cfg-key[scr_style]], [Rendering style (0--21; `koncepcja --list-plugins` names them)],

@@ -4435,8 +4435,23 @@ void imgui_render_options() {
       }
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
-            "Fit window: CPC image fills available space.\n1x-4x: fixed pixel "
-            "size (cropped if window is smaller).");
+            "Fit window: CPC image fills available space.\n1x, 1.5x, 2x, 3x: "
+            "fixed pixel size (cropped if window is smaller).");
+      }
+
+      int const text_now = text_size_index(CPC.ui_text_size);
+      if (ImGui::BeginCombo("Text size", text_size_label(text_now).c_str())) {
+        for (int i = 0; i < IM_ARRAYSIZE(kTextSizes); ++i) {
+          if (ImGui::Selectable(text_size_label(i).c_str(), i == text_now)) {
+            CPC.ui_text_size = kTextSizes[i];
+          }
+        }
+        ImGui::EndCombo();
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "Size of the text, buttons and menus of this window and DevTools.\n"
+            "The CPC picture and the system menu bar keep theirs.");
       }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
