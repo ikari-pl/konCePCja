@@ -472,3 +472,45 @@ TEST(MoveUserFiles, AnErrorLookingAtTheSourceIsReported) {
   EXPECT_TRUE(r.moved.empty());
 }
 #endif
+
+// Windows: the settings live in the user's profile, and those a user already
+// has beside the program are the ones the first save copies there.
+TEST(ConfigLocation, WindowsKeepsTheSettingsInTheUsersProfile) {
+  EXPECT_EQ("", config_windows_profile_path(nullptr));
+  EXPECT_EQ("", config_windows_profile_path(""));
+  std::string const profile = config_windows_profile_path("C:/Users/a/Roaming");
+  EXPECT_EQ("C:/Users/a/Roaming/konCePCja/koncepcja.cfg", profile);
+  EXPECT_EQ(profile, config_save_path("C:/konCePCja/koncepcja.cfg",
+                                      "C:/konCePCja", profile));
+  EXPECT_EQ(profile, config_save_path(profile, "C:/konCePCja", profile));
+  EXPECT_EQ("D:/mine.cfg",
+            config_save_path("D:/mine.cfg", "C:/konCePCja", profile));
+}
+
+TEST(ConfigLocation, SidecarsComeAlongAndReplaceNothing) {
+  namespace fs = std::filesystem;
+  fs::path const dir = fs::temp_directory_path() / "koncpc-config-sidecars";
+  fs::remove_all(dir);
+  fs::create_directories(dir / "old" / "layouts");
+  fs::create_directories(dir / "new" / "layouts");
+  auto const write = [&](const char* name, const char* text) {
+    std::ofstream(dir / name) << text;
+  };
+  auto const read = [&](const char* name) {
+    std::ifstream f(dir / name);
+    std::string s;
+    std::getline(f, s);
+    return s;
+  };
+  write("old/imgui.ini", "windows");
+  write("old/layouts/a.ini", "old a");
+  write("old/layouts/b.ini", "old b");
+  write("new/layouts/a.ini", "new a");
+  copy_config_sidecars(dir / "old", dir / "new");
+  EXPECT_EQ("windows", read("new/imgui.ini"));
+  EXPECT_EQ("new a", read("new/layouts/a.ini"));
+  EXPECT_EQ("old b", read("new/layouts/b.ini"));
+  EXPECT_EQ("windows", read("old/imgui.ini"));
+  copy_config_sidecars(dir / "none", dir / "new");  // nothing there: nothing
+  fs::remove_all(dir);
+}

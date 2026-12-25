@@ -3436,7 +3436,26 @@ std::string bundle_resources_dir() {
   return {};
 }
 
+// Where the package put the koncepcja.cfg it ships, which an update replaces:
+// the bundle's Resources on a Mac, the program's own folder on Windows. Empty
+// elsewhere, and without such a file.
+std::string shipped_config_dir() {
+#ifdef _WIN32
+  std::error_code ec;
+  if (binPath.empty() ||
+      !std::filesystem::exists(binPath / "koncepcja.cfg", ec))
+    return {};
+  return binPath.string();
+#else
+  return bundle_resources_dir();
+#endif
+}
+
 std::string profile_config_path() {
+#ifdef _WIN32
+  const std::string windows = config_windows_profile_path(getenv("APPDATA"));
+  if (!windows.empty()) return windows;
+#endif
   return config_profile_path(getenv("XDG_CONFIG_HOME"), getenv("HOME"));
 }
 
@@ -3510,6 +3529,9 @@ std::string getConfigurationFilename(bool forWrite) {
       {getenv("XDG_CONFIG_HOME"), "/koncepcja.cfg"},  // legacy flat paths
       {getenv("HOME"), "/.config/koncepcja.cfg"},
       {getenv("HOME"), "/.koncepcja.cfg"},
+#ifdef _WIN32
+      {getenv("APPDATA"), "/konCePCja/koncepcja.cfg"},
+#endif
       {chAppPath,
        "/koncepcja.cfg"},  // koncepcja.cfg in the current working directory
       {binPathStr.c_str(),
@@ -3549,6 +3571,14 @@ std::string getConfigurationFilename(bool forWrite) {
         // relative path would work anyway.
         std::filesystem::current_path(binPath);
       }
+#ifdef _WIN32
+      if (s == profile_config_path()) {
+        // Copied from beside the program by the first save, so its relative
+        // paths ("rom") are relative to the program's folder.
+        std::filesystem::current_path(binPath);
+        snprintf(chAppPath, sizeof(chAppPath), "%s", binPathStr.c_str());
+      }
+#endif
       return s;
     }
   }
@@ -3561,7 +3591,12 @@ std::string getConfigurationFilename(bool forWrite) {
 // translation units/tests; internal linkage would break the link
 const std::string& koncpc_config_file() { return g_config_file; }
 std::string koncpc_config_save_target(const std::string& path) {
-  return config_save_path(path, bundle_resources_dir(), profile_config_path());
+#ifdef _WIN32
+  // A file named with -c is saved in place, also beside the program: that is
+  // how a copy on a USB stick keeps its settings with it.
+  if (!args.cfgFilePath.empty() && path == args.cfgFilePath) return path;
+#endif
+  return config_save_path(path, shipped_config_dir(), profile_config_path());
 }
 
 std::string koncpc_config_write_path(const std::string& path) {
@@ -3588,7 +3623,7 @@ std::string koncpc_config_write_path(const std::string& path) {
       LOG_ERROR("Could not make '" << target << "' writable (" << ec.message()
                                    << ")");
     }
-    LOG_INFO("Configuration moved out of the app bundle to '" << target << "'");
+    LOG_INFO("Configuration copied to '" << target << "'");
   }
   if (g_config_file == path) {
     g_config_file = target;
@@ -3599,12 +3634,15 @@ std::string koncpc_config_write_path(const std::string& path) {
 
 std::string koncpc_config_sidecar_file() {
   const std::string cfg = getConfigurationFilename();
-  std::string target =
-      config_save_path(cfg, bundle_resources_dir(), profile_config_path());
+  std::string target = koncpc_config_save_target(cfg);
   if (target != cfg) {
     std::error_code ec;
     std::filesystem::create_directories(
         std::filesystem::path(target).parent_path(), ec);
+#ifdef _WIN32
+    copy_config_sidecars(std::filesystem::path(cfg).parent_path(),
+                         std::filesystem::path(target).parent_path());
+#endif
   }
   return target;
 }
@@ -6166,6 +6204,12 @@ int koncpc_main(int argc, char** argv) {
     // binPath is only used for bundles anyway.
     binPath = std::filesystem::absolute(".");
   }
+#if defined(_WIN32) && defined(KONCPC_SDL)
+  // argv[0] is what was typed: "koncepcja", for one found through PATH.
+  if (const char* base = SDL_GetBasePath()) {
+    binPath = std::filesystem::path(base).parent_path();
+  }
+#endif
   parseArguments(argc, argv, slot_list, args);
   // Before getConfigurationFilename(), which may move the working directory
   // (to Contents/MacOS for a macOS bundle): `koncepcja game.dsk` run from a

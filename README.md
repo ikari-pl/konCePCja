@@ -290,6 +290,12 @@ Download the zip for your computer, unpack it anywhere and double-click
 Files and folders whose names have letters outside plain English (`Żółw.dsk`,
 `C:\Users\José`) need Windows 10 version 1903 or newer.
 
+Your settings are kept in `%APPDATA%\konCePCja\koncepcja.cfg`, so unpacking a
+new version over the old one does not reset them. Settings an older version
+saved next to `koncepcja.exe` are read and copied there. To keep the settings
+with the program instead (on a USB stick), start it with
+`koncepcja.exe -c koncepcja.cfg`.
+
 ### Linux
 
 Pick one:
