@@ -107,6 +107,10 @@ which the overlay leaves alone.
 - **Socket records.** 80 bytes at `&FE00` (ROM offset `0x3E00`), five records of
   16 (m4-board.md), overlaid whenever the ROM is selected. The host writes them
   with `m4_write_sockinfo()` once a frame.
+- **C_NETSEND.** Answers OK when the host's socket has taken the data or part of
+  it. The host sends the rest between frames: the socket's record says 2
+  (sending) until it has gone, and another C_NETSEND before that is refused with
+  `0xFF`.
 - **Config data area.** `C_CONFIG` (`&43FE`, `cmd_config` `:2421`) writes the
   ROM's runtime data area at offset **`0x3400`** (jump vectors, slot number,
   AMSDOS version) — on the sub-cycle Device this is a second small overlay

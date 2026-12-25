@@ -154,10 +154,6 @@ The ROM reads the answer of a command right after sending it, without polling.
 Addresses and ports go low byte first: 192.168.1.5 port 80 is
 `05 01 A8 C0 50 00`. Sockets are numbered 1 to 4.
 
-C_NETSEND answers OK when the host has taken the data or part of it. The rest
-follows on its own: the socket's record says 2 (sending) until it has gone, and
-another C_NETSEND before that is refused with 0xFF.
-
 Connect, accept and lookup only start; programs then poll the **socket
 records**, 16 bytes each at &FE00 in the M4 ROM (the link table's `sock_info`),
 record 0 for the name lookup and 1 to 4 for the sockets:
