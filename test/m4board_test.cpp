@@ -54,6 +54,7 @@ static constexpr uint16_t C_CD = 0x4308;
 static constexpr uint16_t C_FTELL = 0x430A;
 static constexpr uint16_t C_ERASEFILE = 0x430E;
 static constexpr uint16_t C_RENAME = 0x430F;
+static constexpr uint16_t C_MAKEDIR = 0x4310;
 static constexpr uint16_t C_FSIZE = 0x4311;
 static constexpr uint16_t C_READ2 = 0x4312;
 static constexpr uint16_t C_FSTAT = 0x4316;
@@ -1332,6 +1333,25 @@ TEST_F(M4BoardTest, RenameNeverReplacesAnotherFile) {
   EXPECT_NE(g_m4board.response[3], 0);
   EXPECT_EQ(file_text(temp_dir / "keep.txt"), "hello");
   EXPECT_EQ(file_text(temp_dir / "new.txt"), "other");
+}
+
+// The CPC shows a few words, and never where the SD folder is on this computer.
+TEST_F(M4BoardTest, AHostRefusalIsAShortText) {
+  auto const shown = [] {
+    EXPECT_EQ(0xFF, g_m4board.response[3]);
+    return std::string(reinterpret_cast<char*>(g_m4board.response + 4));
+  };
+  send_command(C_RENAME, rom_two_names("new.txt", "none.txt"));
+  EXPECT_EQ("File not found", shown());
+  create_file_in("full", "a.txt", "");
+  send_command_str(C_ERASEFILE, "full");
+  EXPECT_EQ("Folder not empty", shown());
+  create_file("file", "");
+  for (const char* const below : {"file/sub", "file/sub/deeper"}) {
+    send_command_str(C_MAKEDIR, below);
+    EXPECT_EQ(std::string::npos, shown().find(temp_dir.filename().string()));
+    EXPECT_LT(shown().size(), 20u);
+  }
 }
 
 // On a host that ignores case, the new name can be the very file being renamed.
