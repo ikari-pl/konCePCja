@@ -740,8 +740,9 @@ void asic_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
 
 void asic_dev_reset(void* self) {
   asic_state* a = self_of(self);
-  // A cold boot re-locks the ASIC; the register page contents and plugged
-  // state persist (the ASIC is soldered in, not reset-cleared).
+  // A cold boot re-locks the ASIC. The registers the Arnold V spec gives a
+  // power-on reset go back to 0 below; the rest (sprite pixels and positions,
+  // palette, split address) are undefined there, and keep what they held.
   a->locked = 1;
   a->page_on = 0;  // the register page is not mapped until RMR2 pages it in
   a->lockpos = 0;
@@ -770,6 +771,12 @@ void asic_dev_reset(void* self) {
   a->ack_vector = 0xFF;
   a->dma_keep_status = 1;  // IVR bit 0 powers up 1 (MAME machine_reset)
   a->ppi_c_psg = 0;        // the PPI's reset clears its output ports
+  // The raster interrupt line, split line, soft scroll and sprite
+  // magnifications. Left set, a program's raster line would hold the firmware
+  // to one interrupt a frame after the reset instead of six.
+  for (uint16_t const addr : {0x6800, 0x6801, 0x6804}) decode_write(a, addr, 0);
+  for (uint16_t id = 0; id < 16; ++id)
+    decode_write(a, static_cast<uint16_t>(0x6004 + (id * 8)), 0);
   a->page[0x2C0F] = dcsr_compose(a);  // DCSR reads 0: no channel, no INT
 }
 
