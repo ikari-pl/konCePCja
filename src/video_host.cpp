@@ -602,7 +602,24 @@ SDL_Surface* gpu_direct_init(video_plugin* t, int scale, bool fs) {
   return vid;
 }
 
-void gpu_flip_a(video_plugin* t) {
+// How a style draws the CPC texture.
+struct GpuPicture {
+  SDL_GPUGraphicsPipeline* pipeline;
+  SDL_GPUSampler* sampler;
+  // The sizes a CRT shader is told: none, or with the output in drawn pixels
+  // (so that the phosphor mask keeps its cell size on a high-density display)
+  // or in window points.
+  enum class Sizes : std::uint8_t { None, Pixels, Points } sizes = Sizes::None;
+};
+
+// The uniform block of the CRT shaders (shaders/blit_shaders.h).
+struct CrtUniforms {
+  float input_size[2];
+  float output_size[2];
+};
+
+// One frame of a GPU style, whole: upload, picture, UI, submit.
+void gpu_present(video_plugin* t, const GpuPicture& picture) {
   compute_scale(t, vid->w, vid->h);
 
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
@@ -642,8 +659,8 @@ void gpu_flip_a(video_plugin* t) {
 
   // 2. UI frame.  The CPC image is not pushed into the ImGui background
   //    draw list for Classic mode — the
-  //    manual blit below (step 5) is the authoritative path because it
-  //    picks the right sampler (linear vs nearest) per scr_crt_aspect.
+  //    manual draw below (step 5) is the authoritative path because it
+  //    picks the style's pipeline and sampler.
   //    For Docked mode the CPC Screen ImGui window pulls the texture
   //    via video_get_cpc_texture() and renders it with ImGui::Image().
   // 3. CRITICAL: the UI's vertex upload must precede BeginGPURenderPass.
@@ -687,12 +704,25 @@ void gpu_flip_a(video_plugin* t) {
       vp.max_depth = 1.0f;
       SDL_SetGPUViewport(pass, &vp);
 
-      SDL_BindGPUGraphicsPipeline(pass, g_gpu.blit_pipeline);
+      SDL_BindGPUGraphicsPipeline(pass, picture.pipeline);
       SDL_GPUTextureSamplerBinding binding{};
       binding.texture = g_gpu.cpc_texture;
-      binding.sampler =
-          CPC.scr_crt_aspect ? g_gpu.linear_sampler : g_gpu.nearest_sampler;
+      binding.sampler = picture.sampler;
       SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
+
+      if (picture.sizes != GpuPicture::Sizes::None) {
+        // input_size is CPC resolution (half the surface height because
+        // scanlines are doubled).
+        bool const pixels = picture.sizes == GpuPicture::Sizes::Pixels;
+        CrtUniforms uni{};
+        uni.input_size[0] = static_cast<float>(vid->w);
+        uni.input_size[1] =
+            static_cast<float>(t->half_pixels ? vid->h : vid->h / 2);
+        uni.output_size[0] = pixels ? vp.w : static_cast<float>(t->width);
+        uni.output_size[1] = pixels ? vp.h : static_cast<float>(t->height);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &uni, sizeof(uni));
+      }
+
       SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
 
       // Reset viewport to full swapchain so ImGui renders everywhere.
@@ -720,16 +750,22 @@ void gpu_flip_a(video_plugin* t) {
   ui_host().render_detached_windows();
 }
 
+void gpu_flip_a(video_plugin* t) {
+  gpu_present(
+      t, {g_gpu.blit_pipeline,
+          CPC.scr_crt_aspect ? g_gpu.linear_sampler : g_gpu.nearest_sampler});
+}
+
 void gpu_flip_b([[maybe_unused]] video_plugin* t) {
   // Intentionally empty for the GPU plugin:
-  //   - Command buffer was already submitted in gpu_flip_a.
+  //   - Command buffer was already submitted in gpu_present().
   //   - ImGui multi-viewport is disabled, so no per-viewport work needed.
   // The render loop's "skip on quit" optimisation is therefore harmless.
 }
 
 void gpu_direct_close() {
   // Teardown order is critical — see the plan's teardown-order table.
-  // No command buffer is open here: gpu_flip_a() submits its own.
+  // No command buffer is open here: gpu_present() submits its own.
 
   if (g_gpu.device) SDL_WaitForGPUIdle(g_gpu.device);
 
@@ -748,32 +784,62 @@ void gpu_direct_close() {
 
 /* ------------------------------------------------------------------------------------
  */
-/* "CRT Basic (GPU)" plugin — SDL3 GPU path
+/* "CRT Basic / Full / Lottes (GPU)" plugins — SDL3 GPU path
  * --------------------------- */
 /* ------------------------------------------------------------------------------------
  */
 //
-// GPU variant of CRT Basic.  Single-pass: instead of blit_pipeline, the
-// main render pass binds a CRT shader pipeline that samples the CPC
-// texture through barrel distortion, scanline mixing, and an RGB
-// phosphor mask.  Uniforms (input_size, output_size) pushed per frame.
+// Single-pass: instead of blit_pipeline, the main render pass binds a CRT
+// shader pipeline that samples the CPC texture. One set of functions; a
+// CrtStyle says which shader.
+//
+//   Basic   barrel distortion, scanline mixing and an RGB phosphor mask.
+//   Full    adds bloom and a vignette; its knobs are constants in the shader.
+//   Lottes  Timothy Lottes' CRT shader (public domain) — Gaussian beam
+//           profile, sRGB-linear blending, curvature warp, slot mask.
+//           Samples 11 input pixels per output pixel (3-5-3 horizontal kernel
+//           × 3 scanlines), so this is the heaviest of the three. The CPC
+//           texture is sampled with NEAREST filtering: the Gaussian kernel
+//           re-quantises via floor()/fract() in its own fetch().
 //
 // Metal, Vulkan and D3D12 have a shader; on another backend the init returns
 // nullptr and video_init() falls back.
 
 namespace {
-struct CrtBasicUniforms {
-  float input_size[2];
-  float output_size[2];
+struct CrtStyle {
+  const char* name;
+  // The fragment shader for each backend; the Metal source holds both stages.
+  const char* msl;
+  const Uint8* spirv;
+  size_t spirv_size;
+  const Uint8* dxbc;
+  size_t dxbc_size;
+  // Alive between init and close.
+  SDL_GPUShader* vertex_shader = nullptr;
+  SDL_GPUShader* fragment_shader = nullptr;
+  SDL_GPUGraphicsPipeline* pipeline = nullptr;
 };
 
-SDL_GPUShader* g_crt_basic_vertex_shader = nullptr;
+CrtStyle g_crt_basic{"CRT Basic",
+                     kCrtBasicMSLSource,
+                     kCrtBasicFragmentSPIRV,
+                     kCrtBasicFragmentSPIRVSize,
+                     kCrtBasicFragmentDXBC,
+                     kCrtBasicFragmentDXBCSize};
+CrtStyle g_crt_full{"CRT Full",
+                    kCrtFullMSLSource,
+                    kCrtFullFragmentSPIRV,
+                    kCrtFullFragmentSPIRVSize,
+                    kCrtFullFragmentDXBC,
+                    kCrtFullFragmentDXBCSize};
+CrtStyle g_crt_lottes{"CRT Lottes",
+                      kCrtLottesMSLSource,
+                      kCrtLottesFragmentSPIRV,
+                      kCrtLottesFragmentSPIRVSize,
+                      kCrtLottesFragmentDXBC,
+                      kCrtLottesFragmentDXBCSize};
 
-SDL_GPUShader* g_crt_basic_fragment_shader = nullptr;
-
-SDL_GPUGraphicsPipeline* g_crt_basic_pipeline = nullptr;
-
-bool create_crt_basic_pipeline() {
+bool create_crt_pipeline(CrtStyle& style) {
   if (!g_gpu.device) return false;
   const char* driver = SDL_GetGPUDeviceDriver(g_gpu.device);
   if (!driver) return false;
@@ -788,15 +854,15 @@ bool create_crt_basic_pipeline() {
 
   if (std::strcmp(driver, "metal") == 0) {
     vsi.format = SDL_GPU_SHADERFORMAT_MSL;
-    vsi.code = reinterpret_cast<const Uint8*>(kCrtBasicMSLSource);
-    vsi.code_size = std::strlen(kCrtBasicMSLSource);
+    vsi.code = reinterpret_cast<const Uint8*>(style.msl);
+    vsi.code_size = std::strlen(style.msl);
     vsi.entrypoint = "vert_main";
     fsi.format = SDL_GPU_SHADERFORMAT_MSL;
-    fsi.code = reinterpret_cast<const Uint8*>(kCrtBasicMSLSource);
-    fsi.code_size = std::strlen(kCrtBasicMSLSource);
+    fsi.code = reinterpret_cast<const Uint8*>(style.msl);
+    fsi.code_size = std::strlen(style.msl);
     fsi.entrypoint = "frag_main";
   } else if (std::strcmp(driver, "vulkan") == 0 && kBlitVertexSPIRVSize > 0 &&
-             kCrtBasicFragmentSPIRVSize > 0) {
+             style.spirv_size > 0) {
     // Reuses the blit vertex shader — both emit v_uv at location 0 from
     // a gl_VertexIndex-driven fullscreen triangle.
     vsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
@@ -804,34 +870,34 @@ bool create_crt_basic_pipeline() {
     vsi.code_size = kBlitVertexSPIRVSize;
     vsi.entrypoint = "main";
     fsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
-    fsi.code = kCrtBasicFragmentSPIRV;
-    fsi.code_size = kCrtBasicFragmentSPIRVSize;
+    fsi.code = style.spirv;
+    fsi.code_size = style.spirv_size;
     fsi.entrypoint = "main";
   } else if (std::strcmp(driver, "direct3d12") == 0 &&
-             kBlitVertexDXBCSize > 0 && kCrtBasicFragmentDXBCSize > 0) {
+             kBlitVertexDXBCSize > 0 && style.dxbc_size > 0) {
     vsi.format = SDL_GPU_SHADERFORMAT_DXBC;
     vsi.code = kBlitVertexDXBC;
     vsi.code_size = kBlitVertexDXBCSize;
     vsi.entrypoint = "main";
     fsi.format = SDL_GPU_SHADERFORMAT_DXBC;
-    fsi.code = kCrtBasicFragmentDXBC;
-    fsi.code_size = kCrtBasicFragmentDXBCSize;
+    fsi.code = style.dxbc;
+    fsi.code_size = style.dxbc_size;
     fsi.entrypoint = "main";
   } else {
     return false;  // no shader blob available for this backend
   }
 
-  g_crt_basic_vertex_shader = SDL_CreateGPUShader(g_gpu.device, &vsi);
-  g_crt_basic_fragment_shader = SDL_CreateGPUShader(g_gpu.device, &fsi);
-  if (!g_crt_basic_vertex_shader || !g_crt_basic_fragment_shader) {
-    LOG_ERROR("CRT Basic (GPU) shader create failed: " << SDL_GetError());
-    if (g_crt_basic_vertex_shader) {
-      SDL_ReleaseGPUShader(g_gpu.device, g_crt_basic_vertex_shader);
-      g_crt_basic_vertex_shader = nullptr;
+  style.vertex_shader = SDL_CreateGPUShader(g_gpu.device, &vsi);
+  style.fragment_shader = SDL_CreateGPUShader(g_gpu.device, &fsi);
+  if (!style.vertex_shader || !style.fragment_shader) {
+    LOG_ERROR(style.name << " (GPU) shader create failed: " << SDL_GetError());
+    if (style.vertex_shader) {
+      SDL_ReleaseGPUShader(g_gpu.device, style.vertex_shader);
+      style.vertex_shader = nullptr;
     }
-    if (g_crt_basic_fragment_shader) {
-      SDL_ReleaseGPUShader(g_gpu.device, g_crt_basic_fragment_shader);
-      g_crt_basic_fragment_shader = nullptr;
+    if (style.fragment_shader) {
+      SDL_ReleaseGPUShader(g_gpu.device, style.fragment_shader);
+      style.fragment_shader = nullptr;
     }
     return false;
   }
@@ -845,660 +911,71 @@ bool create_crt_basic_pipeline() {
   target_info.has_depth_stencil_target = false;
 
   SDL_GPUGraphicsPipelineCreateInfo info{};
-  info.vertex_shader = g_crt_basic_vertex_shader;
-  info.fragment_shader = g_crt_basic_fragment_shader;
+  info.vertex_shader = style.vertex_shader;
+  info.fragment_shader = style.fragment_shader;
   info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
   info.target_info = target_info;
 
-  g_crt_basic_pipeline = SDL_CreateGPUGraphicsPipeline(g_gpu.device, &info);
-  if (!g_crt_basic_pipeline) {
-    LOG_ERROR("CRT Basic (GPU) pipeline create failed: " << SDL_GetError());
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_basic_vertex_shader);
-    g_crt_basic_vertex_shader = nullptr;
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_basic_fragment_shader);
-    g_crt_basic_fragment_shader = nullptr;
+  style.pipeline = SDL_CreateGPUGraphicsPipeline(g_gpu.device, &info);
+  if (!style.pipeline) {
+    LOG_ERROR(style.name << " (GPU) pipeline create failed: "
+                         << SDL_GetError());
+    SDL_ReleaseGPUShader(g_gpu.device, style.vertex_shader);
+    style.vertex_shader = nullptr;
+    SDL_ReleaseGPUShader(g_gpu.device, style.fragment_shader);
+    style.fragment_shader = nullptr;
     return false;
   }
   return true;
 }
 
-void destroy_crt_basic_pipeline() {
+void destroy_crt_pipeline(CrtStyle& style) {
   if (!g_gpu.device) return;
-  if (g_crt_basic_pipeline) {
-    SDL_ReleaseGPUGraphicsPipeline(g_gpu.device, g_crt_basic_pipeline);
-    g_crt_basic_pipeline = nullptr;
+  if (style.pipeline) {
+    SDL_ReleaseGPUGraphicsPipeline(g_gpu.device, style.pipeline);
+    style.pipeline = nullptr;
   }
-  if (g_crt_basic_fragment_shader) {
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_basic_fragment_shader);
-    g_crt_basic_fragment_shader = nullptr;
+  if (style.fragment_shader) {
+    SDL_ReleaseGPUShader(g_gpu.device, style.fragment_shader);
+    style.fragment_shader = nullptr;
   }
-  if (g_crt_basic_vertex_shader) {
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_basic_vertex_shader);
-    g_crt_basic_vertex_shader = nullptr;
+  if (style.vertex_shader) {
+    SDL_ReleaseGPUShader(g_gpu.device, style.vertex_shader);
+    style.vertex_shader = nullptr;
   }
 }
 
-SDL_Surface* crt_basic_gpu_init(video_plugin* t, int scale, bool fs) {
+template <CrtStyle& style>
+SDL_Surface* crt_gpu_init(video_plugin* t, int scale, bool fs) {
   SDL_Surface* surf = gpu_direct_init(t, scale, fs);
   if (!surf) return nullptr;
-  if (!create_crt_basic_pipeline()) {
+  if (!create_crt_pipeline(style)) {
     gpu_direct_close();
     return nullptr;
   }
-  LOG_INFO("CRT Basic (GPU) plugin active");
+  LOG_INFO(style.name << " (GPU) plugin active");
   return surf;
 }
 
 void crt_basic_gpu_flip_a(video_plugin* t) {
-  compute_scale(t, vid->w, vid->h);
-
-  SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
-  if (!cmd) return;
-
-  // 1. Upload CPC framebuffer (identical to gpu_flip_a).
-  const uint32_t row_bytes = g_gpu.cpc_tex_w * 4;
-  void* dst =
-      SDL_MapGPUTransferBuffer(g_gpu.device, g_gpu.cpc_upload, /*cycle=*/true);
-  if (dst) {
-    if (static_cast<uint32_t>(vid->pitch) == row_bytes) {
-      std::memcpy(dst, vid->pixels, row_bytes * g_gpu.cpc_tex_h);
-    } else {
-      auto* d = static_cast<uint8_t*>(dst);
-      auto* s = static_cast<const uint8_t*>(vid->pixels);
-      for (uint32_t y = 0; y < g_gpu.cpc_tex_h; ++y)
-        std::memcpy(d + (y * row_bytes), s + (y * vid->pitch), row_bytes);
-    }
-    SDL_UnmapGPUTransferBuffer(g_gpu.device, g_gpu.cpc_upload);
-
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureTransferInfo src_info{};
-    src_info.transfer_buffer = g_gpu.cpc_upload;
-    src_info.pixels_per_row = g_gpu.cpc_tex_w;
-    src_info.rows_per_layer = g_gpu.cpc_tex_h;
-    SDL_GPUTextureRegion dst_region{};
-    dst_region.texture = g_gpu.cpc_texture;
-    dst_region.w = g_gpu.cpc_tex_w;
-    dst_region.h = g_gpu.cpc_tex_h;
-    dst_region.d = 1;
-    SDL_UploadToGPUTexture(copy, &src_info, &dst_region, /*cycle=*/true);
-    SDL_EndGPUCopyPass(copy);
-  }
-
-  ui_host().gpu_prepare_frame(cmd);
-
-  SDL_GPUTexture* swap_tex = nullptr;
-  Uint32 sw = 0, sh = 0;
-  bool const have_swap =
-      SDL_AcquireGPUSwapchainTexture(cmd, mainSDLWindow, &swap_tex, &sw, &sh) &&
-      swap_tex != nullptr;
-
-  if (have_swap) {
-    SDL_GPUColorTargetInfo tgt{};
-    tgt.texture = swap_tex;
-    tgt.load_op = SDL_GPU_LOADOP_CLEAR;
-    tgt.store_op = SDL_GPU_STOREOP_STORE;
-    tgt.cycle = false;
-    tgt.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
-
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &tgt, 1, nullptr);
-
-    if (CPC.workspace_layout == t_CPC::WorkspaceLayoutMode::Classic) {
-      SDL_GPUViewport vp{};
-      // t->* come from compute_scale() in logical points; the swapchain (sw x
-      // sh) is in pixels. On a HiDPI window point size != pixel size, so scale
-      // the CPC-image viewport by the per-axis density. Non-HiDPI windows have
-      // sw==point width, making this a 1.0 no-op.
-      int win_pt_w = 0, win_pt_h = 0;
-      SDL_GetWindowSize(mainSDLWindow, &win_pt_w, &win_pt_h);
-      const float vp_ds_x =
-          win_pt_w > 0 ? static_cast<float>(sw) / win_pt_w : 1.0f;
-      const float vp_ds_y =
-          win_pt_h > 0 ? static_cast<float>(sh) / win_pt_h : 1.0f;
-      vp.x = t->x_offset * vp_ds_x;
-      vp.y = t->y_offset * vp_ds_y;
-      vp.w = t->width * vp_ds_x;
-      vp.h = t->height * vp_ds_y;
-      vp.max_depth = 1.0f;
-      SDL_SetGPUViewport(pass, &vp);
-
-      SDL_BindGPUGraphicsPipeline(pass, g_crt_basic_pipeline);
-      SDL_GPUTextureSamplerBinding binding{};
-      binding.texture = g_gpu.cpc_texture;
-      binding.sampler = g_gpu.linear_sampler;
-      SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
-
-      // Push uniforms.  input_size is CPC resolution (half the
-      // surface height because scanlines are doubled); output_size is the
-      // picture in drawn pixels, so that the phosphor mask keeps its cell
-      // size on a high-density display.
-      CrtBasicUniforms uni{};
-      uni.input_size[0] = static_cast<float>(vid->w);
-      uni.input_size[1] =
-          static_cast<float>(t->half_pixels ? vid->h : vid->h / 2);
-      uni.output_size[0] = vp.w;
-      uni.output_size[1] = vp.h;
-      SDL_PushGPUFragmentUniformData(cmd, 0, &uni, sizeof(uni));
-
-      SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
-
-      SDL_GPUViewport full{};
-      full.w = static_cast<float>(sw);
-      full.h = static_cast<float>(sh);
-      full.max_depth = 1.0f;
-      SDL_SetGPUViewport(pass, &full);
-    }
-
-    ui_host().gpu_draw(cmd, pass);
-    SDL_EndGPURenderPass(pass);
-  }
-
-  video_serve_window_screenshot();
-  SDL_SubmitGPUCommandBuffer(cmd);
-
-  ui_host().render_detached_windows();
+  gpu_present(t, {g_crt_basic.pipeline, g_gpu.linear_sampler,
+                  GpuPicture::Sizes::Pixels});
 }
 
-void crt_basic_gpu_close() {
-  if (g_gpu.device) SDL_WaitForGPUIdle(g_gpu.device);
-  destroy_crt_basic_pipeline();
-  gpu_direct_close();
-}
-}  // namespace
-
-/* ------------------------------------------------------------------------------------
- */
-/* "CRT Full (GPU)" plugin — SDL3 GPU path
- * ----------------- */
-/* ------------------------------------------------------------------------------------
- */
-//
-// Same uniform struct as CRT Basic (input_size / output_size); the
-// curvature / scanline / mask / bloom / vignette knobs are constants in
-// the shader.
-
-namespace {
-SDL_GPUShader* g_crt_full_vertex_shader = nullptr;
-
-SDL_GPUShader* g_crt_full_fragment_shader = nullptr;
-
-SDL_GPUGraphicsPipeline* g_crt_full_pipeline = nullptr;
-
-bool create_crt_full_pipeline() {
-  if (!g_gpu.device) return false;
-  const char* driver = SDL_GetGPUDeviceDriver(g_gpu.device);
-  if (!driver) return false;
-
-  SDL_GPUShaderCreateInfo vsi{};
-  vsi.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-
-  SDL_GPUShaderCreateInfo fsi{};
-  fsi.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-  fsi.num_samplers = 1;
-  fsi.num_uniform_buffers = 1;
-
-  if (std::strcmp(driver, "metal") == 0) {
-    vsi.format = SDL_GPU_SHADERFORMAT_MSL;
-    vsi.code = reinterpret_cast<const Uint8*>(kCrtFullMSLSource);
-    vsi.code_size = std::strlen(kCrtFullMSLSource);
-    vsi.entrypoint = "vert_main";
-    fsi.format = SDL_GPU_SHADERFORMAT_MSL;
-    fsi.code = reinterpret_cast<const Uint8*>(kCrtFullMSLSource);
-    fsi.code_size = std::strlen(kCrtFullMSLSource);
-    fsi.entrypoint = "frag_main";
-  } else if (std::strcmp(driver, "vulkan") == 0 && kBlitVertexSPIRVSize > 0 &&
-             kCrtFullFragmentSPIRVSize > 0) {
-    vsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
-    vsi.code = kBlitVertexSPIRV;
-    vsi.code_size = kBlitVertexSPIRVSize;
-    vsi.entrypoint = "main";
-    fsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
-    fsi.code = kCrtFullFragmentSPIRV;
-    fsi.code_size = kCrtFullFragmentSPIRVSize;
-    fsi.entrypoint = "main";
-  } else if (std::strcmp(driver, "direct3d12") == 0 &&
-             kBlitVertexDXBCSize > 0 && kCrtFullFragmentDXBCSize > 0) {
-    vsi.format = SDL_GPU_SHADERFORMAT_DXBC;
-    vsi.code = kBlitVertexDXBC;
-    vsi.code_size = kBlitVertexDXBCSize;
-    vsi.entrypoint = "main";
-    fsi.format = SDL_GPU_SHADERFORMAT_DXBC;
-    fsi.code = kCrtFullFragmentDXBC;
-    fsi.code_size = kCrtFullFragmentDXBCSize;
-    fsi.entrypoint = "main";
-  } else {
-    return false;
-  }
-
-  g_crt_full_vertex_shader = SDL_CreateGPUShader(g_gpu.device, &vsi);
-  g_crt_full_fragment_shader = SDL_CreateGPUShader(g_gpu.device, &fsi);
-  if (!g_crt_full_vertex_shader || !g_crt_full_fragment_shader) {
-    LOG_ERROR("CRT Full (GPU) shader create failed: " << SDL_GetError());
-    if (g_crt_full_vertex_shader) {
-      SDL_ReleaseGPUShader(g_gpu.device, g_crt_full_vertex_shader);
-      g_crt_full_vertex_shader = nullptr;
-    }
-    if (g_crt_full_fragment_shader) {
-      SDL_ReleaseGPUShader(g_gpu.device, g_crt_full_fragment_shader);
-      g_crt_full_fragment_shader = nullptr;
-    }
-    return false;
-  }
-
-  SDL_GPUColorTargetDescription color_target{};
-  color_target.format = g_gpu.swapchain_fmt;
-
-  SDL_GPUGraphicsPipelineTargetInfo target_info{};
-  target_info.num_color_targets = 1;
-  target_info.color_target_descriptions = &color_target;
-  target_info.has_depth_stencil_target = false;
-
-  SDL_GPUGraphicsPipelineCreateInfo info{};
-  info.vertex_shader = g_crt_full_vertex_shader;
-  info.fragment_shader = g_crt_full_fragment_shader;
-  info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-  info.target_info = target_info;
-
-  g_crt_full_pipeline = SDL_CreateGPUGraphicsPipeline(g_gpu.device, &info);
-  if (!g_crt_full_pipeline) {
-    LOG_ERROR("CRT Full (GPU) pipeline create failed: " << SDL_GetError());
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_full_vertex_shader);
-    g_crt_full_vertex_shader = nullptr;
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_full_fragment_shader);
-    g_crt_full_fragment_shader = nullptr;
-    return false;
-  }
-  return true;
-}
-
-void destroy_crt_full_pipeline() {
-  if (!g_gpu.device) return;
-  if (g_crt_full_pipeline) {
-    SDL_ReleaseGPUGraphicsPipeline(g_gpu.device, g_crt_full_pipeline);
-    g_crt_full_pipeline = nullptr;
-  }
-  if (g_crt_full_fragment_shader) {
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_full_fragment_shader);
-    g_crt_full_fragment_shader = nullptr;
-  }
-  if (g_crt_full_vertex_shader) {
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_full_vertex_shader);
-    g_crt_full_vertex_shader = nullptr;
-  }
-}
-
-SDL_Surface* crt_full_gpu_init(video_plugin* t, int scale, bool fs) {
-  SDL_Surface* surf = gpu_direct_init(t, scale, fs);
-  if (!surf) return nullptr;
-  if (!create_crt_full_pipeline()) {
-    gpu_direct_close();
-    return nullptr;
-  }
-  LOG_INFO("CRT Full (GPU) plugin active");
-  return surf;
-}
-}  // namespace
-
-// CRT Full flip_a: same copy-pass + render flow as crt_basic_gpu_flip_a,
-// only differs in which pipeline is bound.  Factored inline to keep
-// the per-plugin lifecycle explicit.
-namespace {
 void crt_full_gpu_flip_a(video_plugin* t) {
-  compute_scale(t, vid->w, vid->h);
-
-  SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
-  if (!cmd) return;
-
-  const uint32_t row_bytes = g_gpu.cpc_tex_w * 4;
-  void* dst =
-      SDL_MapGPUTransferBuffer(g_gpu.device, g_gpu.cpc_upload, /*cycle=*/true);
-  if (dst) {
-    if (static_cast<uint32_t>(vid->pitch) == row_bytes) {
-      std::memcpy(dst, vid->pixels, row_bytes * g_gpu.cpc_tex_h);
-    } else {
-      auto* d = static_cast<uint8_t*>(dst);
-      auto* s = static_cast<const uint8_t*>(vid->pixels);
-      for (uint32_t y = 0; y < g_gpu.cpc_tex_h; ++y)
-        std::memcpy(d + (y * row_bytes), s + (y * vid->pitch), row_bytes);
-    }
-    SDL_UnmapGPUTransferBuffer(g_gpu.device, g_gpu.cpc_upload);
-
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureTransferInfo src_info{};
-    src_info.transfer_buffer = g_gpu.cpc_upload;
-    src_info.pixels_per_row = g_gpu.cpc_tex_w;
-    src_info.rows_per_layer = g_gpu.cpc_tex_h;
-    SDL_GPUTextureRegion dst_region{};
-    dst_region.texture = g_gpu.cpc_texture;
-    dst_region.w = g_gpu.cpc_tex_w;
-    dst_region.h = g_gpu.cpc_tex_h;
-    dst_region.d = 1;
-    SDL_UploadToGPUTexture(copy, &src_info, &dst_region, /*cycle=*/true);
-    SDL_EndGPUCopyPass(copy);
-  }
-
-  ui_host().gpu_prepare_frame(cmd);
-
-  SDL_GPUTexture* swap_tex = nullptr;
-  Uint32 sw = 0, sh = 0;
-  bool const have_swap =
-      SDL_AcquireGPUSwapchainTexture(cmd, mainSDLWindow, &swap_tex, &sw, &sh) &&
-      swap_tex != nullptr;
-
-  if (have_swap) {
-    SDL_GPUColorTargetInfo tgt{};
-    tgt.texture = swap_tex;
-    tgt.load_op = SDL_GPU_LOADOP_CLEAR;
-    tgt.store_op = SDL_GPU_STOREOP_STORE;
-    tgt.cycle = false;
-    tgt.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &tgt, 1, nullptr);
-
-    if (CPC.workspace_layout == t_CPC::WorkspaceLayoutMode::Classic) {
-      SDL_GPUViewport vp{};
-      // t->* come from compute_scale() in logical points; the swapchain (sw x
-      // sh) is in pixels. On a HiDPI window point size != pixel size, so scale
-      // the CPC-image viewport by the per-axis density. Non-HiDPI windows have
-      // sw==point width, making this a 1.0 no-op.
-      int win_pt_w = 0, win_pt_h = 0;
-      SDL_GetWindowSize(mainSDLWindow, &win_pt_w, &win_pt_h);
-      const float vp_ds_x =
-          win_pt_w > 0 ? static_cast<float>(sw) / win_pt_w : 1.0f;
-      const float vp_ds_y =
-          win_pt_h > 0 ? static_cast<float>(sh) / win_pt_h : 1.0f;
-      vp.x = t->x_offset * vp_ds_x;
-      vp.y = t->y_offset * vp_ds_y;
-      vp.w = t->width * vp_ds_x;
-      vp.h = t->height * vp_ds_y;
-      vp.max_depth = 1.0f;
-      SDL_SetGPUViewport(pass, &vp);
-
-      SDL_BindGPUGraphicsPipeline(pass, g_crt_full_pipeline);
-      SDL_GPUTextureSamplerBinding binding{};
-      binding.texture = g_gpu.cpc_texture;
-      binding.sampler = g_gpu.linear_sampler;
-      SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
-
-      CrtBasicUniforms uni{};  // same layout as CRT Basic
-      uni.input_size[0] = static_cast<float>(vid->w);
-      uni.input_size[1] =
-          static_cast<float>(t->half_pixels ? vid->h : vid->h / 2);
-      uni.output_size[0] = vp.w;
-      uni.output_size[1] = vp.h;
-      SDL_PushGPUFragmentUniformData(cmd, 0, &uni, sizeof(uni));
-
-      SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
-
-      SDL_GPUViewport full{};
-      full.w = static_cast<float>(sw);
-      full.h = static_cast<float>(sh);
-      full.max_depth = 1.0f;
-      SDL_SetGPUViewport(pass, &full);
-    }
-
-    ui_host().gpu_draw(cmd, pass);
-    SDL_EndGPURenderPass(pass);
-  }
-
-  video_serve_window_screenshot();
-  SDL_SubmitGPUCommandBuffer(cmd);
-
-  ui_host().render_detached_windows();
+  gpu_present(t, {g_crt_full.pipeline, g_gpu.linear_sampler,
+                  GpuPicture::Sizes::Pixels});
 }
 
-void crt_full_gpu_close() {
-  if (g_gpu.device) SDL_WaitForGPUIdle(g_gpu.device);
-  destroy_crt_full_pipeline();
-  gpu_direct_close();
-}
-}  // namespace
-
-/* ------------------------------------------------------------------------------------
- */
-/* "CRT Lottes (GPU)" plugin — SDL3 GPU path
- * ------------- */
-/* ------------------------------------------------------------------------------------
- */
-//
-// Timothy Lottes' CRT shader (public domain) — Gaussian beam profile,
-// sRGB-linear blending, curvature warp, slot mask.  Samples 11 input
-// pixels per output pixel (3-5-3 horizontal kernel × 3 scanlines), so
-// this is the heaviest of the three CRT tiers.  CPC texture is sampled
-// with NEAREST filtering: the Gaussian kernel does its own pixel-centre
-// snapping via fetch().
-// Uniforms identical to Basic/Full: { float2 input_size; float2 output_size; }.
-
-namespace {
-SDL_GPUShader* g_crt_lottes_vertex_shader = nullptr;
-
-SDL_GPUShader* g_crt_lottes_fragment_shader = nullptr;
-
-SDL_GPUGraphicsPipeline* g_crt_lottes_pipeline = nullptr;
-
-bool create_crt_lottes_pipeline() {
-  if (!g_gpu.device) return false;
-  const char* driver = SDL_GetGPUDeviceDriver(g_gpu.device);
-  if (!driver) return false;
-
-  SDL_GPUShaderCreateInfo vsi{};
-  vsi.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-
-  SDL_GPUShaderCreateInfo fsi{};
-  fsi.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-  fsi.num_samplers = 1;
-  fsi.num_uniform_buffers = 1;
-
-  if (std::strcmp(driver, "metal") == 0) {
-    vsi.format = SDL_GPU_SHADERFORMAT_MSL;
-    vsi.code = reinterpret_cast<const Uint8*>(kCrtLottesMSLSource);
-    vsi.code_size = std::strlen(kCrtLottesMSLSource);
-    vsi.entrypoint = "vert_main";
-    fsi.format = SDL_GPU_SHADERFORMAT_MSL;
-    fsi.code = reinterpret_cast<const Uint8*>(kCrtLottesMSLSource);
-    fsi.code_size = std::strlen(kCrtLottesMSLSource);
-    fsi.entrypoint = "frag_main";
-  } else if (std::strcmp(driver, "vulkan") == 0 && kBlitVertexSPIRVSize > 0 &&
-             kCrtLottesFragmentSPIRVSize > 0) {
-    vsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
-    vsi.code = kBlitVertexSPIRV;
-    vsi.code_size = kBlitVertexSPIRVSize;
-    vsi.entrypoint = "main";
-    fsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
-    fsi.code = kCrtLottesFragmentSPIRV;
-    fsi.code_size = kCrtLottesFragmentSPIRVSize;
-    fsi.entrypoint = "main";
-  } else if (std::strcmp(driver, "direct3d12") == 0 &&
-             kBlitVertexDXBCSize > 0 && kCrtLottesFragmentDXBCSize > 0) {
-    vsi.format = SDL_GPU_SHADERFORMAT_DXBC;
-    vsi.code = kBlitVertexDXBC;
-    vsi.code_size = kBlitVertexDXBCSize;
-    vsi.entrypoint = "main";
-    fsi.format = SDL_GPU_SHADERFORMAT_DXBC;
-    fsi.code = kCrtLottesFragmentDXBC;
-    fsi.code_size = kCrtLottesFragmentDXBCSize;
-    fsi.entrypoint = "main";
-  } else {
-    return false;
-  }
-
-  g_crt_lottes_vertex_shader = SDL_CreateGPUShader(g_gpu.device, &vsi);
-  g_crt_lottes_fragment_shader = SDL_CreateGPUShader(g_gpu.device, &fsi);
-  if (!g_crt_lottes_vertex_shader || !g_crt_lottes_fragment_shader) {
-    LOG_ERROR("CRT Lottes (GPU) shader create failed: " << SDL_GetError());
-    if (g_crt_lottes_vertex_shader) {
-      SDL_ReleaseGPUShader(g_gpu.device, g_crt_lottes_vertex_shader);
-      g_crt_lottes_vertex_shader = nullptr;
-    }
-    if (g_crt_lottes_fragment_shader) {
-      SDL_ReleaseGPUShader(g_gpu.device, g_crt_lottes_fragment_shader);
-      g_crt_lottes_fragment_shader = nullptr;
-    }
-    return false;
-  }
-
-  SDL_GPUColorTargetDescription color_target{};
-  color_target.format = g_gpu.swapchain_fmt;
-
-  SDL_GPUGraphicsPipelineTargetInfo target_info{};
-  target_info.num_color_targets = 1;
-  target_info.color_target_descriptions = &color_target;
-  target_info.has_depth_stencil_target = false;
-
-  SDL_GPUGraphicsPipelineCreateInfo info{};
-  info.vertex_shader = g_crt_lottes_vertex_shader;
-  info.fragment_shader = g_crt_lottes_fragment_shader;
-  info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-  info.target_info = target_info;
-
-  g_crt_lottes_pipeline = SDL_CreateGPUGraphicsPipeline(g_gpu.device, &info);
-  if (!g_crt_lottes_pipeline) {
-    LOG_ERROR("CRT Lottes (GPU) pipeline create failed: " << SDL_GetError());
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_lottes_vertex_shader);
-    g_crt_lottes_vertex_shader = nullptr;
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_lottes_fragment_shader);
-    g_crt_lottes_fragment_shader = nullptr;
-    return false;
-  }
-  return true;
-}
-
-void destroy_crt_lottes_pipeline() {
-  if (!g_gpu.device) return;
-  if (g_crt_lottes_pipeline) {
-    SDL_ReleaseGPUGraphicsPipeline(g_gpu.device, g_crt_lottes_pipeline);
-    g_crt_lottes_pipeline = nullptr;
-  }
-  if (g_crt_lottes_fragment_shader) {
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_lottes_fragment_shader);
-    g_crt_lottes_fragment_shader = nullptr;
-  }
-  if (g_crt_lottes_vertex_shader) {
-    SDL_ReleaseGPUShader(g_gpu.device, g_crt_lottes_vertex_shader);
-    g_crt_lottes_vertex_shader = nullptr;
-  }
-}
-
-SDL_Surface* crt_lottes_gpu_init(video_plugin* t, int scale, bool fs) {
-  SDL_Surface* surf = gpu_direct_init(t, scale, fs);
-  if (!surf) return nullptr;
-  if (!create_crt_lottes_pipeline()) {
-    gpu_direct_close();
-    return nullptr;
-  }
-  LOG_INFO("CRT Lottes (GPU) plugin active");
-  return surf;
-}
-}  // namespace
-
-// CRT Lottes flip_a: same copy-pass + render flow as Basic/Full, differs
-// in the bound pipeline and uses NEAREST sampling on cpc_texture because
-// the Gaussian kernel re-quantises via floor()/fract() inside the shader.
-namespace {
 void crt_lottes_gpu_flip_a(video_plugin* t) {
-  compute_scale(t, vid->w, vid->h);
-
-  SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
-  if (!cmd) return;
-
-  const uint32_t row_bytes = g_gpu.cpc_tex_w * 4;
-  void* dst =
-      SDL_MapGPUTransferBuffer(g_gpu.device, g_gpu.cpc_upload, /*cycle=*/true);
-  if (dst) {
-    if (static_cast<uint32_t>(vid->pitch) == row_bytes) {
-      std::memcpy(dst, vid->pixels, row_bytes * g_gpu.cpc_tex_h);
-    } else {
-      auto* d = static_cast<uint8_t*>(dst);
-      auto* s = static_cast<const uint8_t*>(vid->pixels);
-      for (uint32_t y = 0; y < g_gpu.cpc_tex_h; ++y)
-        std::memcpy(d + (y * row_bytes), s + (y * vid->pitch), row_bytes);
-    }
-    SDL_UnmapGPUTransferBuffer(g_gpu.device, g_gpu.cpc_upload);
-
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureTransferInfo src_info{};
-    src_info.transfer_buffer = g_gpu.cpc_upload;
-    src_info.pixels_per_row = g_gpu.cpc_tex_w;
-    src_info.rows_per_layer = g_gpu.cpc_tex_h;
-    SDL_GPUTextureRegion dst_region{};
-    dst_region.texture = g_gpu.cpc_texture;
-    dst_region.w = g_gpu.cpc_tex_w;
-    dst_region.h = g_gpu.cpc_tex_h;
-    dst_region.d = 1;
-    SDL_UploadToGPUTexture(copy, &src_info, &dst_region, /*cycle=*/true);
-    SDL_EndGPUCopyPass(copy);
-  }
-
-  ui_host().gpu_prepare_frame(cmd);
-
-  SDL_GPUTexture* swap_tex = nullptr;
-  Uint32 sw = 0, sh = 0;
-  bool const have_swap =
-      SDL_AcquireGPUSwapchainTexture(cmd, mainSDLWindow, &swap_tex, &sw, &sh) &&
-      swap_tex != nullptr;
-
-  if (have_swap) {
-    SDL_GPUColorTargetInfo tgt{};
-    tgt.texture = swap_tex;
-    tgt.load_op = SDL_GPU_LOADOP_CLEAR;
-    tgt.store_op = SDL_GPU_STOREOP_STORE;
-    tgt.cycle = false;
-    tgt.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &tgt, 1, nullptr);
-
-    if (CPC.workspace_layout == t_CPC::WorkspaceLayoutMode::Classic) {
-      SDL_GPUViewport vp{};
-      // t->* come from compute_scale() in logical points; the swapchain (sw x
-      // sh) is in pixels. On a HiDPI window point size != pixel size, so scale
-      // the CPC-image viewport by the per-axis density. Non-HiDPI windows have
-      // sw==point width, making this a 1.0 no-op.
-      int win_pt_w = 0, win_pt_h = 0;
-      SDL_GetWindowSize(mainSDLWindow, &win_pt_w, &win_pt_h);
-      const float vp_ds_x =
-          win_pt_w > 0 ? static_cast<float>(sw) / win_pt_w : 1.0f;
-      const float vp_ds_y =
-          win_pt_h > 0 ? static_cast<float>(sh) / win_pt_h : 1.0f;
-      vp.x = t->x_offset * vp_ds_x;
-      vp.y = t->y_offset * vp_ds_y;
-      vp.w = t->width * vp_ds_x;
-      vp.h = t->height * vp_ds_y;
-      vp.max_depth = 1.0f;
-      SDL_SetGPUViewport(pass, &vp);
-
-      SDL_BindGPUGraphicsPipeline(pass, g_crt_lottes_pipeline);
-      SDL_GPUTextureSamplerBinding binding{};
-      binding.texture = g_gpu.cpc_texture;
-      binding.sampler = g_gpu.nearest_sampler;  // Lottes uses NEAREST
-      SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
-
-      CrtBasicUniforms uni{};  // same layout as Basic/Full
-      uni.input_size[0] = static_cast<float>(vid->w);
-      uni.input_size[1] =
-          static_cast<float>(t->half_pixels ? vid->h : vid->h / 2);
-      uni.output_size[0] = static_cast<float>(t->width);
-      uni.output_size[1] = static_cast<float>(t->height);
-      SDL_PushGPUFragmentUniformData(cmd, 0, &uni, sizeof(uni));
-
-      SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
-
-      SDL_GPUViewport full{};
-      full.w = static_cast<float>(sw);
-      full.h = static_cast<float>(sh);
-      full.max_depth = 1.0f;
-      SDL_SetGPUViewport(pass, &full);
-    }
-
-    ui_host().gpu_draw(cmd, pass);
-    SDL_EndGPURenderPass(pass);
-  }
-
-  video_serve_window_screenshot();
-  SDL_SubmitGPUCommandBuffer(cmd);
-
-  ui_host().render_detached_windows();
+  gpu_present(t, {g_crt_lottes.pipeline, g_gpu.nearest_sampler,
+                  GpuPicture::Sizes::Points});
 }
 
-void crt_lottes_gpu_close() {
+template <CrtStyle& style>
+void crt_gpu_close() {
   if (g_gpu.device) SDL_WaitForGPUIdle(g_gpu.device);
-  destroy_crt_lottes_pipeline();
+  destroy_crt_pipeline(style);
   gpu_direct_close();
 }
 }  // namespace
@@ -2297,13 +1774,14 @@ std::vector<video_plugin> video_plugin_list = {
      nullptr},
     /* CRT (GPU) — SDL3 GPU CRT shader plugins.  Metal + Vulkan + D3D12
        backends. */
-    {"CRT Basic", false, crt_basic_gpu_init, direct_setpal,
-     crt_basic_gpu_flip_a, crt_basic_gpu_close, 1, 0, 0, 0, 0, 0, 0,
+    {"CRT Basic", false, crt_gpu_init<g_crt_basic>, direct_setpal,
+     crt_basic_gpu_flip_a, crt_gpu_close<g_crt_basic>, 1, 0, 0, 0, 0, 0, 0,
      gpu_flip_b},
-    {"CRT Full", false, crt_full_gpu_init, direct_setpal, crt_full_gpu_flip_a,
-     crt_full_gpu_close, 1, 0, 0, 0, 0, 0, 0, gpu_flip_b},
-    {"CRT Lottes", false, crt_lottes_gpu_init, direct_setpal,
-     crt_lottes_gpu_flip_a, crt_lottes_gpu_close, 1, 0, 0, 0, 0, 0, 0,
+    {"CRT Full", false, crt_gpu_init<g_crt_full>, direct_setpal,
+     crt_full_gpu_flip_a, crt_gpu_close<g_crt_full>, 1, 0, 0, 0, 0, 0, 0,
+     gpu_flip_b},
+    {"CRT Lottes", false, crt_gpu_init<g_crt_lottes>, direct_setpal,
+     crt_lottes_gpu_flip_a, crt_gpu_close<g_crt_lottes>, 1, 0, 0, 0, 0, 0, 0,
      gpu_flip_b},
     {"Advanced Scale2x (SDL)", true, sdlr_swscale_init, swscale_setpal,
      swscale_sdlr_flip<filter_scale2x>, sdlr_swscale_close, 1, 0, 0, 0, 0, 0, 0,
