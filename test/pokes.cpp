@@ -227,10 +227,10 @@ TEST_F(PokesTest, ApplyAllAppliesAllPokes) {
       "Y 2001 20 0\n";
   ASSERT_EQ(mgr.load_from_string(pok), "");
 
-  int total_vals = 0;
-  int n = mgr.apply_all(0, mock_write, mock_read, &total_vals);
-  EXPECT_EQ(n, 2);           // 2 pokes applied
-  EXPECT_EQ(total_vals, 3);  // 1 + 2 values
+  auto const applied = mgr.apply_all(0, mock_write, mock_read);
+  EXPECT_EQ(applied.pokes, 2);
+  EXPECT_EQ(applied.values, 3);  // 1 + 2 values
+  EXPECT_EQ(applied.needing_value, 0);
   EXPECT_EQ(mock_mem[1000], 42);
   EXPECT_EQ(mock_mem[2000], 10);
   EXPECT_EQ(mock_mem[2001], 20);
@@ -247,7 +247,7 @@ TEST_F(PokesTest, ApplyInvalidIndicesReturnsError) {
   EXPECT_EQ(mgr.apply(0, 99, mock_write, mock_read), -1);
   EXPECT_EQ(mgr.unapply(99, 0, mock_write), -1);
   EXPECT_EQ(mgr.unapply(0, 99, mock_write), -1);
-  EXPECT_EQ(mgr.apply_all(99, mock_write, mock_read), -1);
+  EXPECT_EQ(mgr.apply_all(99, mock_write, mock_read).pokes, -1);
 }
 
 // --- File loading test ---
@@ -487,11 +487,10 @@ TEST_F(PokesTest, ApplyAllLeavesOutPokesThatAskForAValue) {
       mgr.load_from_string("NGame\nMLives\nY 1000 256 0\nMTime\nY 1001 7 0\n"),
       "");
   mock_mem[1000] = 55;
-  int total = 0;
-  int needing = 0;
-  EXPECT_EQ(mgr.apply_all(0, mock_write, mock_read, &total, &needing), 1);
-  EXPECT_EQ(total, 1);
-  EXPECT_EQ(needing, 1);
+  auto const applied = mgr.apply_all(0, mock_write, mock_read);
+  EXPECT_EQ(applied.pokes, 1);
+  EXPECT_EQ(applied.values, 1);
+  EXPECT_EQ(applied.needing_value, 1);
   EXPECT_EQ(mock_mem[1000], 55);
   EXPECT_EQ(mock_mem[1001], 7);
 }

@@ -44,10 +44,13 @@ class PokeManager {
   // it returned.
   int apply(size_t game_idx, size_t poke_idx, WriteFn write_fn, ReadFn read_fn,
             std::optional<uint8_t> user_value = std::nullopt);
-  // Applies every poke that does not ask for a value; `needing_value` counts
-  // the ones left out because they do.
-  int apply_all(size_t game_idx, WriteFn write_fn, ReadFn read_fn,
-                int* total_values = nullptr, int* needing_value = nullptr);
+  struct AppliedAll {
+    int pokes = 0;          // how many were applied, or kBadIndex
+    int values = 0;         // how many values they wrote
+    int needing_value = 0;  // left out: they ask the user for a value
+  };
+  // Applies every poke that does not ask for a value.
+  AppliedAll apply_all(size_t game_idx, WriteFn write_fn, ReadFn read_fn);
   int unapply(size_t game_idx, size_t poke_idx, WriteFn write_fn);
   void clear();
 

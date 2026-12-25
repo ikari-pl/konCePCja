@@ -32,8 +32,10 @@ TEST_F(DataAreaManagerTest, AreasFoundOutliveAChangeFromAnotherThread) {
   for (int i = 0; i < 20000; i++) {
     if (auto const a = mgr_.find(0x1005)) {
       EXPECT_EQ("a label too long to be inline", a->label);
+      int covered = 0;
       EXPECT_FALSE(
-          DataAreaManager::format_area(*a, 0x1005, mem, sizeof(mem)).empty());
+          DataAreaManager::format_area(*a, 0x1005, mem, sizeof(mem), covered)
+              .empty());
     }
     EXPECT_LE(mgr_.list().size(), 2u);
   }

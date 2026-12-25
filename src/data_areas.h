@@ -37,7 +37,7 @@ class DataAreaManager {
   // The same for an area find() returned, which holds addr.
   static std::string format_area(const DataArea& area, uint16_t addr,
                                  const uint8_t* mem, size_t mem_size,
-                                 int* bytes_consumed = nullptr);
+                                 int& bytes_consumed);
 
  private:
   mutable std::mutex mutex_;

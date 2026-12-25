@@ -156,25 +156,25 @@ int PokeManager::apply(size_t game_idx, size_t poke_idx, WriteFn write_fn,
   return static_cast<int>(poke.values.size());
 }
 
-int PokeManager::apply_all(size_t game_idx, WriteFn write_fn, ReadFn read_fn,
-                           int* total_values, int* needing_value) {
-  if (game_idx >= games_.size()) return -1;
+PokeManager::AppliedAll PokeManager::apply_all(size_t game_idx,
+                                               WriteFn write_fn,
+                                               ReadFn read_fn) {
+  AppliedAll total;
+  if (game_idx >= games_.size()) {
+    total.pokes = kBadIndex;
+    return total;
+  }
   auto& game = games_[game_idx];
-  int pokes_applied = 0;
-  int values_total = 0;
-  int left_out = 0;
   for (size_t i = 0; i < game.pokes.size(); i++) {
     int const n = apply(game_idx, i, write_fn, read_fn);
     if (n > 0) {
-      pokes_applied++;
-      values_total += n;
+      total.pokes++;
+      total.values += n;
     } else if (n == kNeedsValue) {
-      left_out++;
+      total.needing_value++;
     }
   }
-  if (total_values) *total_values = values_total;
-  if (needing_value) *needing_value = left_out;
-  return pokes_applied;
+  return total;
 }
 
 int PokeManager::unapply(size_t game_idx, size_t poke_idx, WriteFn write_fn) {

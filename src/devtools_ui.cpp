@@ -799,7 +799,7 @@ std::vector<DevToolsUI::DisasmLine> DevToolsUI::disassembly_lines(word anchor,
         membuf[mi] = t.read(dbg::View::kCpu, static_cast<word>(addr + mi));
       len = 0;
       entry.text =
-          DataAreaManager::format_area(*da, addr, membuf, buf_len, &len);
+          DataAreaManager::format_area(*da, addr, membuf, buf_len, len);
     } else if (const CachedInsn* const insn = disasm_cached(addr)) {
       entry.text = insn->text;
       len = insn->length;
@@ -819,7 +819,9 @@ std::vector<DevToolsUI::DisasmLine> DevToolsUI::disassembly_lines(word anchor,
         bytes[bi] = t.read(dbg::View::kCpu, static_cast<word>(addr + bi));
       DataArea const rest{addr, static_cast<uint16_t>(addr + len - 1),
                           DataType::BYTES, ""};
-      entry.text = DataAreaManager::format_area(rest, addr, bytes, len);
+      int covered = 0;
+      entry.text =
+          DataAreaManager::format_area(rest, addr, bytes, len, covered);
     }
     before = std::max(before - len, 0);
     addr = static_cast<word>(addr + len);
@@ -3454,7 +3456,7 @@ void DevToolsUI::render_disasm_export() {
             membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
           int line_bytes = 0;
           std::string const formatted = DataAreaManager::format_area(
-              *da, pos, membuf, buf_len, &line_bytes);
+              *da, pos, membuf, buf_len, line_bytes);
           oss << "  " << formatted << "\n";
           if (line_bytes == 0) line_bytes = 1;
           // clang-tidy FP — variable is mutated
@@ -3578,7 +3580,7 @@ void DevToolsUI::render_disasm_export() {
             membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
           int line_bytes = 0;
           std::string const formatted = DataAreaManager::format_area(
-              *da, pos, membuf, buf_len, &line_bytes);
+              *da, pos, membuf, buf_len, line_bytes);
           ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.9f, 0.6f, 1.0f));
           ImGui::Text("%04X  %s", pos, formatted.c_str());
           ImGui::PopStyleColor();

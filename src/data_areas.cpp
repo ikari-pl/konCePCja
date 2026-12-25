@@ -59,17 +59,17 @@ std::optional<DataArea> DataAreaManager::find(uint16_t addr) const {
 std::string DataAreaManager::format_at(uint16_t addr, const uint8_t* mem,
                                        size_t mem_size,
                                        int* bytes_consumed) const {
-  std::optional<DataArea> const area = find(addr);
-  if (!area) {
-    if (bytes_consumed) *bytes_consumed = 0;
-    return {};
-  }
-  return format_area(*area, addr, mem, mem_size, bytes_consumed);
+  int consumed = 0;
+  std::string line;
+  if (std::optional<DataArea> const area = find(addr))
+    line = format_area(*area, addr, mem, mem_size, consumed);
+  if (bytes_consumed) *bytes_consumed = consumed;
+  return line;
 }
 
 std::string DataAreaManager::format_area(const DataArea& area, uint16_t addr,
                                          const uint8_t* mem, size_t mem_size,
-                                         int* bytes_consumed) {
+                                         int& bytes_consumed) {
   std::ostringstream oss;
   oss << std::hex << std::uppercase << std::setfill('0');
   int consumed = 0;
@@ -144,6 +144,6 @@ std::string DataAreaManager::format_area(const DataArea& area, uint16_t addr,
     }
   }
 
-  if (bytes_consumed) *bytes_consumed = consumed;
+  bytes_consumed = consumed;
   return oss.str();
 }

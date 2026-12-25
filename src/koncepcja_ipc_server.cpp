@@ -3595,7 +3595,7 @@ std::string handle_command(const std::string& line) {
             }
             int line_bytes = 0;
             std::string const formatted = DataAreaManager::format_area(
-                *da, pos, membuf.data(), membuf.size(), &line_bytes);
+                *da, pos, membuf.data(), membuf.size(), line_bytes);
             oss << "  " << formatted;
             // Add hex comment
             oss << "  ; ";
@@ -3707,7 +3707,7 @@ std::string handle_command(const std::string& line) {
             }
             int line_bytes = 0;
             std::string const formatted = DataAreaManager::format_area(
-                *da, pos, membuf.data(), membuf.size(), &line_bytes);
+                *da, pos, membuf.data(), membuf.size(), line_bytes);
             resp << std::setfill('0') << std::setw(4) << std::hex << pos
                  << ":          " << formatted << "\n";
             if (line_bytes == 0) line_bytes = 1;
@@ -6016,27 +6016,25 @@ std::string handle_command(const std::string& line) {
           return "ERR 400 game index out of range\n";
         }
         if (parts.size() >= 4 && parts[3] == "all") {
-          int total_vals = 0;
-          int needing_value = 0;
-          int n = 0;
+          PokeManager::AppliedAll applied;
           // Under a lease alone, like every write (beads-nlho).
           if (!config_change_machine(IpcConfigHold::Lease, [&] {
-                n = g_poke_manager.apply_all(
+                applied = g_poke_manager.apply_all(
                     game_idx,
                     [](uint16_t a, uint8_t v) {
                       z80_write_mem(static_cast<word>(a), v);
                     },
                     [](uint16_t a) -> uint8_t {
                       return z80_read_mem_via_write_bank(static_cast<word>(a));
-                    },
-                    &total_vals, &needing_value);
+                    });
               }))
             return err_with_context(409, "z80-not-idle");
-          if (n < 0) return "ERR invalid game index\n";
-          std::string reply = "OK applied " + std::to_string(n) + " pokes (" +
-                              std::to_string(total_vals) + " values total)";
-          if (needing_value > 0) {
-            reply += ", " + std::to_string(needing_value) +
+          if (applied.pokes < 0) return "ERR invalid game index\n";
+          std::string reply = "OK applied " + std::to_string(applied.pokes) +
+                              " pokes (" + std::to_string(applied.values) +
+                              " values total)";
+          if (applied.needing_value > 0) {
+            reply += ", " + std::to_string(applied.needing_value) +
                      " skipped (value-required)";
           }
           return reply + "\n";
