@@ -12,8 +12,8 @@ struct amx_state {
   int16_t mickeys_y = 0;
   uint8_t buttons = 0;  // host mask: bit0 left, bit1 middle, bit2 right
   uint8_t plugged = 0;
-  uint8_t row9_now = 0;    // row 9 currently selected (monostable input)
-  uint8_t shown = 0;       // directions pulled LOW since this select (bits 0-3)
+  uint8_t row9_now = 0;  // row 9 currently selected (monostable input)
+  uint8_t shown = 0;     // directions pulled LOW since this select (bits 0-3)
 };
 
 // The deselect that ends a pulse takes the mickey it showed off the counter.
@@ -48,11 +48,11 @@ void amx_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   }
   a->row9_now = sel;
 
-  if (!sel) return;      // our columns only drive while our row is selected
+  if (!sel) return;  // our columns only drive while our row is selected
   uint8_t lines = static_cast<uint8_t>(~a->shown);  // active-low
-  if (a->buttons & 1) lines &= ~(1u << 4);    // left button  → Fire2
-  if (a->buttons & 4) lines &= ~(1u << 5);    // right button → Fire1
-  if (a->buttons & 2) lines &= ~(1u << 6);    // middle       → Fire3
+  if (a->buttons & 1) lines &= ~(1u << 4);          // left button  → Fire2
+  if (a->buttons & 4) lines &= ~(1u << 5);          // right button → Fire1
+  if (a->buttons & 2) lines &= ~(1u << 6);          // middle       → Fire3
   out->ay.row_ext = static_cast<uint8_t>(out->ay.row_ext & lines);  // wired-AND
 }
 

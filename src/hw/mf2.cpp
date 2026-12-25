@@ -46,9 +46,9 @@ struct mf2_state {
   uint8_t active = 0;     // ROM/RAM paged over 0x0000-0x3FFF
   uint8_t invisible = 0;  // &FEE8 dead until reset (anti-detection)
   Freeze freeze = Freeze::None;
-  uint8_t nmi_hold = 0;   // remaining cycles to drive /NMI
-  bool io_prev = false;   // previous cycle was an I/O write access (edge)
-  bool m1_prev = false;   // previous cycle was an opcode fetch (edge)
+  uint8_t nmi_hold = 0;  // remaining cycles to drive /NMI
+  bool io_prev = false;  // previous cycle was an I/O write access (edge)
+  bool m1_prev = false;  // previous cycle was an opcode fetch (edge)
 
   // Live wiring (never serialized): MUST stay the LAST members.
   const uint8_t* rom = nullptr;  // caller-owned 8K ROM
