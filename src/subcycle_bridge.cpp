@@ -250,7 +250,8 @@ struct Bridge {
   // The PicoGX save is host memory, outside save_devices(): the bench keeps
   // its own copy, or a bench-slice write would reach the next real commit.
   std::vector<uint8_t> bench_pgx;
-  // So are the discs, and what the FDC knows of them.
+  // So are the discs, and what the FDC knows of them. In a slice these are
+  // the discs' own buffers, and the drives work on copies.
   std::vector<uint8_t> bench_fdc;
   std::vector<uint8_t> bench_disc[2];
 
@@ -901,6 +902,11 @@ void subcycle_bridge_bench_request() {
 
 int subcycle_bridge_bench_running() { return g_bridge.bench_tier; }
 
+void subcycle_bridge_bench_drop_for_test() {
+  g_bridge.bench_want.store(0, std::memory_order_relaxed);
+  g_bridge.bench_tier = -1;
+}
+
 int subcycle_bridge_bench_fps(int tier) {
   if (tier < 0 || tier > 3) return -1;
   return g_bridge.bench_fps[tier].load(std::memory_order_relaxed);
@@ -1422,27 +1428,35 @@ void pgx_plug(Bridge& b) {
   g_pgx.seen = b.machine.picogx_commits();
 }
 
-// A disc's image in drive `unit`, which the FDC writes in place.
-uint8_t* bench_disc_image(Bridge& b, uint8_t unit, size_t& len) {
-  return const_cast<uint8_t*>(fdc_media_image_unit(b.machine.fdc(), unit, len));
+// The buffer drive `unit`'s image is in, or nullptr when it has none.
+std::vector<uint8_t>* disc_buffer(Bridge& b, uint8_t unit) {
+  size_t len = 0;
+  if (fdc_media_image_unit(b.machine.fdc(), unit, len) == nullptr)
+    return nullptr;
+  if (unit != 0) return &b.media_b;
+  return fdc_media_flux_scp(b.machine.fdc(), len) != nullptr
+             ? &b.machine.flux_overlay()
+             : &b.media;
 }
 
 // Around a tier bench slice: the machine as it is now, and with it the media,
 // which are host memory outside save_devices(). While it runs nothing goes to
-// the host (Bridge::benching) and the hard discs are unplugged.
+// the host (Bridge::benching), the hard discs are unplugged and the drives
+// hold copies: a sample may write to an image, and FORMAT may reallocate it.
 void bench_slice_begin(Bridge& b) {
   b.bench_snap = b.machine.save_devices();
   b.bench_pgx = g_pgx.save;
   const auto* fdc = static_cast<const uint8_t*>(b.machine.fdc()->self);
   b.bench_fdc.assign(fdc, fdc + fdc_state_size());
   for (const uint8_t unit : {uint8_t{0}, uint8_t{1}}) {
-    size_t len = 0;
-    const uint8_t* image = bench_disc_image(b, unit, len);
-    b.bench_disc[unit].clear();
-    if (image != nullptr) b.bench_disc[unit].assign(image, image + len);
+    std::vector<uint8_t>* const disc = disc_buffer(b, unit);
+    if (disc == nullptr) continue;
+    b.bench_disc[unit] = *disc;
+    disc->swap(b.bench_disc[unit]);  // the disc itself waits in bench_disc
+    fdc_media_move_image(b.machine.fdc(), unit, disc->data());
   }
   for (const int d : {0, 1}) {
-    if (!b.ide_img[d].empty()) b.machine.symbiface_detach_ide(d);
+    (void)d;
   }
   b.benching = true;
 }
@@ -1456,17 +1470,16 @@ void bench_slice_end(Bridge& b) {
       b.machine.symbiface_attach_ide(d, b.ide_img[d].data(),
                                      b.ide_img[d].size());
   }
+  b.machine.load_devices(b.bench_snap);
+  // After load_devices(), which ends a disc write or FORMAT under way. This
+  // brings it back, and with it the address of the disc's own buffer.
   std::memcpy(b.machine.fdc()->self, b.bench_fdc.data(), b.bench_fdc.size());
   for (const uint8_t unit : {uint8_t{0}, uint8_t{1}}) {
-    size_t len = 0;
-    uint8_t* image = bench_disc_image(b, unit, len);
-    if (image != nullptr)
-      std::copy_n(b.bench_disc[unit].begin(),
-                  std::min(len, b.bench_disc[unit].size()), image);
+    std::vector<uint8_t>* const disc = disc_buffer(b, unit);
+    if (disc != nullptr) disc->swap(b.bench_disc[unit]);
   }
   // In place: the Device holds the buffer's address.
   std::copy(b.bench_pgx.begin(), b.bench_pgx.end(), g_pgx.save.begin());
-  b.machine.load_devices(b.bench_snap);
 }
 
 void sync_picogx(Bridge& b) {

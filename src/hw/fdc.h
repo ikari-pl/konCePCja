@@ -154,6 +154,10 @@ const uint8_t* fdc_media_image_unit(const Device* dev, uint8_t unit,
  * image, a flux dump, or both. */
 int fdc_media_present_unit(const Device* dev, uint8_t unit);
 
+/* Serve a drive's DSK or overlay from `image`, a copy of the buffer it has
+ * now. A command under way carries on. Nothing on a drive without one. */
+void fdc_media_move_image(const Device* dev, uint8_t unit, uint8_t* image);
+
 /* Remove the disc from a drive. `unit`: 0 = A (default), 1 = B. */
 void fdc_eject_disk(const Device* dev, uint8_t unit = 0);
 

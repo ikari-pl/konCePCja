@@ -15,8 +15,10 @@
 #include <vector>
 
 #include "file_size_limit.h"
+#include "hw/fdc.h"
 #include "hw/z80.h"
 #include "koncepcja.h"
+#include "scp_write.h"
 #include "silicon_disc.h"
 #include "startup_manifest.h"
 #include "subcycle/machine.h"
@@ -31,14 +33,38 @@ namespace fs = std::filesystem;
 using Bytes = std::vector<uint8_t>;
 
 // Waits for a number in &8000. 2: fills sector 1 of the IDE master with &A5.
-// 1: does the same to sector 0 after about three frames.
+// 1: calls TXT OUTPUT (&BB5A), then waits for &8001 to be 0 and does the same
+// to sector 0.
 const Bytes kIdeWriter = {
-    0xF3, 0x21, 0x4E, 0x0C, 0x3A, 0x00, 0x80, 0xFE, 0x02, 0x28, 0x0D, 0xFE,
-    0x01, 0x20, 0xF5, 0x2B, 0x7C, 0xB5, 0x20, 0xF0, 0x16, 0x00, 0x18, 0x02,
-    0x16, 0x01, 0x01, 0x0A, 0xFD, 0x3E, 0x01, 0xED, 0x79, 0x0C, 0xED, 0x51,
-    0xAF, 0x0C, 0xED, 0x79, 0x0C, 0xED, 0x79, 0x0C, 0x3E, 0xE0, 0xED, 0x79,
-    0x0C, 0x3E, 0x30, 0xED, 0x79, 0x0E, 0x08, 0x3E, 0xA5, 0x16, 0x02, 0x1E,
-    0x00, 0xED, 0x79, 0x1D, 0x20, 0xFB, 0x15, 0x20, 0xF8, 0x18, 0xFE};
+    0xF3, 0x31, 0x00, 0xC0,                    // DI : LD SP,&C000
+    0x3E, 0xC9, 0x32, 0x5A, 0xBB,              // LD A,&C9 : LD (&BB5A),A
+    0x3A, 0x00, 0x80, 0xFE, 0x02, 0x28, 0x11,  // wait: LD A,(&8000) : CP 2
+    0xFE, 0x01, 0x20, 0xF5,                    // CP 1 : JR NZ,wait
+    0xCD, 0x5A, 0xBB,                          // CALL &BB5A
+    0x3A, 0x01, 0x80, 0xB7, 0x20, 0xFA,        // LD A,(&8001) : OR A : JR NZ
+    0x16, 0x00, 0x18, 0x02, 0x16, 0x01,        // D = the sector
+    0x01, 0x0A, 0xFD, 0x3E, 0x01, 0xED, 0x79, 0x0C, 0xED, 0x51, 0xAF, 0x0C,
+    0xED, 0x79, 0x0C, 0xED, 0x79, 0x0C, 0x3E, 0xE0, 0xED, 0x79, 0x0C, 0x3E,
+    0x30, 0xED, 0x79, 0x0E, 0x08, 0x3E, 0xA5, 0x16, 0x02, 0x1E, 0x00, 0xED,
+    0x79, 0x1D, 0x20, 0xFB, 0x15, 0x20, 0xF8, 0x18, 0xFE};
+
+// Starts the drive motor, waits for &8000 to be other than 0, sends the FDC
+// the (&8002) bytes at &8100 (a command and its data), puts the 7 result bytes
+// at &8200 and clears &8000.
+const Bytes kFdcSender = {
+    0xF3, 0x31, 0x00, 0xC0,                    // DI : LD SP,&C000
+    0x01, 0x7E, 0xFA, 0x3E, 0x01, 0xED, 0x79,  // motor on
+    0x3A, 0x00, 0x80, 0xB7, 0x28, 0xFA,        // wait: LD A,(&8000) : JR Z
+    0x21, 0x00, 0x81, 0xED, 0x5B, 0x02, 0x80,  // LD HL,&8100 : LD DE,(&8002)
+    0x01, 0x7E, 0xFB,                          // LD BC,&FB7E
+    0xED, 0x78, 0x87, 0x30, 0xFB,              // send: until RQM
+    0xFA, 0x31, 0x00,                          // JP M,result
+    0x7E, 0x0C, 0xED, 0x79, 0x0D, 0x23,        // a byte to &FB7F
+    0x1B, 0x7A, 0xB3, 0x20, 0xED,              // DEC DE : JR NZ,send
+    0x00, 0x00, 0x00, 0x21, 0x00, 0x82, 0x16, 0x07,  // result: LD HL,&8200
+    0xED, 0x78, 0x87, 0x30, 0xFB,                    // until RQM
+    0x0C, 0xED, 0x78, 0x0D, 0x77, 0x23, 0x15, 0x20,
+    0xF2, 0xAF, 0x32, 0x00, 0x80, 0x18, 0xC1};  // LD (&8000),0 : JR wait
 
 // Calls TXT OUTPUT (&BB5A, a RET) for ever and counts the calls in HL.
 const Bytes kPrinter = {0x3E, 0xC9, 0x32, 0x5A,
@@ -67,6 +93,7 @@ class HostMediaTest : public testing::Test {
         (dir_ / "blocker" / "pref").string());
   }
   void TearDown() override {
+    subcycle_bridge_bench_drop_for_test();
     if (subcycle_bridge_active()) subcycle_bridge_stop();
     subcycle_bridge_write_back_discs();  // nothing kept for the next test
     silicon_disc_keep_in("");
@@ -200,19 +227,166 @@ TEST_F(HostMediaTest, ALoadedStateDoesNotForgetIdeWrites) {
   EXPECT_EQ(0xA5, sector(image("hd.img"), 1));
 }
 
+// Only the program's own run prints, and the hook then holds its write back:
+// if sector 0 is written, a sample did it.
 TEST_F(HostMediaTest, TheSpeedTestWritesToNoHardDisc) {
+  uint16_t was_addr = 0;
+  const TxtOutputHook was = z80_get_txt_output_hook(&was_addr);
+  z80_set_txt_output_hook(
+      [](uint8_t) { subcycle_bridge_machine()->poke_mem(0x8001, 1); }, 0xBB5A);
   plug("hd.img");
-  TestBridgeRom rom(kIdeWriter);
-  ASSERT_TRUE(rom.started());
-  frames(1);
-  order(1);  // the program is three frames short of writing sector 0
-  subcycle_bridge_bench_request();
-  frames(1);
-  ASSERT_GE(subcycle_bridge_bench_running(), 0);
-  write_sector_1();  // instead of that; the whole image is written back
-  subcycle_bridge_stop();
-  EXPECT_EQ(0xA5, sector(image("hd.img"), 1));
-  EXPECT_EQ(0, sector(image("hd.img"), 0));
+  {
+    TestBridgeRom rom(kIdeWriter);
+    ASSERT_TRUE(rom.started());
+    frames(2);
+    order(1);
+    subcycle_bridge_bench_request();
+    frames(1);
+    EXPECT_EQ(1, subcycle_bridge_machine()->peek_mem(0x8001));
+    EXPECT_FALSE(subcycle_bridge_ide_altered());
+    subcycle_bridge_machine()->poke_mem(0x8001, 0);
+    frames(2);
+    EXPECT_TRUE(subcycle_bridge_ide_altered()) << "the program's own write";
+  }
+  z80_set_txt_output_hook(was, was_addr);
+}
+
+// Has the program send `command` to the FDC, with samples of the Speed Test
+// before every frame or without, and returns the disc and the result bytes.
+struct DiscRun {
+  Bytes disc, result;
+};
+
+class SpeedTestDiscTest : public HostMediaTest {
+ protected:
+  void SetUp() override {
+    HostMediaTest::SetUp();
+    saved_drive_ = CPC.driveA;
+  }
+  void TearDown() override {
+    HostMediaTest::TearDown();
+    CPC.driveA = saved_drive_;
+  }
+
+  // 40 tracks of 9 sectors (&C1-&C9), all &E5.
+  static Bytes blank_disc() {
+    constexpr size_t kTrack = 0x100 + (9 * 512);
+    Bytes d(0x100 + (40 * kTrack), 0);
+    const std::string id = "MV - CPCEMU Disk-File\r\nDisk-Info\r\n";
+    std::copy(id.begin(), id.end(), d.begin());
+    d[0x30] = 40;
+    d[0x31] = 1;
+    d[0x32] = kTrack & 0xFF;
+    d[0x33] = kTrack >> 8;
+    for (size_t t = 0; t < 40; ++t) {
+      uint8_t* th = d.data() + 0x100 + (t * kTrack);
+      const std::string info = "Track-Info\r\n";
+      std::copy(info.begin(), info.end(), th);
+      th[0x10] = static_cast<uint8_t>(t);
+      th[0x14] = 2;
+      th[0x15] = 9;
+      th[0x16] = 0x4E;
+      th[0x17] = 0xE5;
+      for (size_t i = 0; i < 9; ++i) {
+        uint8_t* si = th + 0x18 + (8 * i);
+        si[0] = static_cast<uint8_t>(t);
+        si[2] = static_cast<uint8_t>(0xC1 + i);
+        si[3] = 2;
+        si[7] = 2;
+      }
+      std::fill(th + 0x100, th + kTrack, uint8_t{0xE5});
+    }
+    return d;
+  }
+  static Bytes format_track_0(uint8_t sectors) {
+    Bytes c = {0x4D, 0, 2, sectors, 0x2A, 0x77};
+    for (uint8_t i = 0; i < sectors; ++i) {
+      const Bytes id = {0, 0, static_cast<uint8_t>(0xC1 + i), 2};
+      c.insert(c.end(), id.begin(), id.end());
+    }
+    return c;
+  }
+
+  DiscRun run(const Bytes& medium, const char* ext, const Bytes& command,
+              bool speed_test) const {
+    const std::string name = (dir_ / (std::string("disc") + ext)).string();
+    std::ofstream(name, std::ios::binary)
+        .write(reinterpret_cast<const char*>(medium.data()),
+               static_cast<std::streamsize>(medium.size()));
+    CPC.driveA = t_slot{};
+    CPC.driveA.file = name;
+    DiscRun out;
+    const TestBridgeRom rom(kFdcSender);
+    EXPECT_TRUE(rom.started());
+    if (!rom.started()) return out;
+    subcycle::Machine* const m = subcycle_bridge_machine();
+    FdcRegs fdc{};
+    for (int i = 0; i < 100 && fdc.ready == 0; ++i) {  // the motor spins up
+      frames(1);
+      fdc_peek(m->fdc(), &fdc);
+    }
+    for (size_t i = 0; i < command.size(); ++i)
+      m->poke_mem(static_cast<uint16_t>(0x8100 + i), command[i]);
+    m->poke_mem(0x8002, static_cast<uint8_t>(command.size() & 0xFF));
+    m->poke_mem(0x8003, static_cast<uint8_t>(command.size() >> 8));
+    order(1);
+    int n = 0;
+    for (; n < 60 && m->peek_mem(0x8000) != 0; ++n) {
+      if (speed_test) subcycle_bridge_bench_request();
+      frames(1);
+    }
+    EXPECT_GT(n, 1) << "no sample fell into the command";
+    EXPECT_EQ(0, m->peek_mem(0x8000)) << "the command never ended";
+    size_t len = 0;
+    const uint8_t* image = fdc_media_image_unit(m->fdc(), 0, len);
+    if (image != nullptr) out.disc.assign(image, image + len);
+    for (uint16_t i = 0; i < 7; ++i)
+      out.result.push_back(m->peek_mem(static_cast<uint16_t>(0x8200 + i)));
+    return out;
+  }
+
+ private:
+  t_slot saved_drive_;
+};
+
+struct DiscJob {
+  const char* name;
+  const char* ext;
+  Bytes medium, command;
+  size_t changes_at;  // where in the disc the command shows, 0: anywhere
+};
+
+TEST_F(SpeedTestDiscTest, WritesAndFormatsGoThrough) {
+  const Bytes dsk = blank_disc();
+  const Bytes scp =
+      scp_from_disk(nullptr, 0, dsk.data(), dsk.size(), nullptr, 0);
+  ASSERT_FALSE(scp.empty());
+  Bytes write = {0x45, 0, 0, 0, 0xC3, 2, 0xC3, 0x2A, 0xFF};
+  write.insert(write.end(), 512, 0x99);
+  const std::vector<DiscJob> jobs = {
+      {"write", ".dsk", dsk, write, 0x200 + (2 * 512)},
+      {"format", ".dsk", dsk, format_track_0(9), 0x200},
+      // More sectors than the track has room for: the FORMAT of a sample may
+      // move the image to another buffer.
+      {"longer format", ".dsk", dsk, format_track_0(10), 0},
+      // A flux disc takes writes in an image the machine holds.
+      {"flux format", ".scp", scp, format_track_0(9), 0x200},
+  };
+  std::vector<DiscRun> want;  // all of them before the first sample
+  want.reserve(jobs.size());
+  for (const DiscJob& j : jobs)
+    want.push_back(run(j.medium, j.ext, j.command, false));
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    const DiscJob& j = jobs[i];
+    SCOPED_TRACE(j.name);
+    ASSERT_GT(want[i].disc.size(), 0x200U + (9 * 512));
+    if (j.changes_at != 0) {
+      EXPECT_EQ(j.command[0] == 0x45 ? 0x99 : 0x77, want[i].disc[j.changes_at]);
+    }
+    const DiscRun got = run(j.medium, j.ext, j.command, true);
+    EXPECT_TRUE(want[i].disc == got.disc) << "the disc differs";
+    EXPECT_EQ(want[i].result, got.result);
+  }
 }
 
 TEST_F(HostMediaTest, TheProgramRunsOnceUnderTheSpeedTest) {
