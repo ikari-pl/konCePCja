@@ -1056,7 +1056,7 @@ Read and write emulator settings.
 All three `kbd_layout` commands answer `ERR 503 not-ready` until the host
 keymap has been loaded — the IPC server comes up before the configuration
 is read, so a client connecting at launch may see it briefly.
-| `config set crtc_type <0-3>` | Set CRTC type (0=HD6845S, 1=UM6845R, 2=MC6845, 3=ASIC) |
+| `config set crtc_type <0-3>` | Set CRTC type (0=HD6845S, 1=UM6845R, 2=MC6845, 3=ASIC) of the running machine, until the next reset. The reset fits the type from Settings (`[system] crtc_type`), or the model's own when that is -1 |
 | `config set ram_size <kb>` | Stage the RAM size (`OK (apply required)`). The running machine keeps the RAM it was built with, through a plain `reset` too; `config apply` rebuilds it with the new size |
 | `config get model` | `OK 0`-`3` — live CPC model (0=464, 1=664, 2=6128, 3=6128+). While a `config set model` is staged but not yet applied, appends ` pending=<n>` |
 | `config set model <0-3>` | Stage a model change. Returns `OK (apply required)` — it needs `config apply`, **not** plain `reset`: `reset` only resets the board and will NOT reload the model's ROMs or refit its devices |

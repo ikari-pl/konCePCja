@@ -66,6 +66,10 @@ void subcycle_bridge_write_back_discs();
  * thread may read (the quit dialog does, beside driveAltered()). */
 bool subcycle_bridge_ide_altered();
 
+/* Machine held: fits the Symbiface IDE images g_symbiface names now (the
+ * board was switched on after the machine was built). */
+void subcycle_bridge_attach_ide();
+
 /* Run one emulated frame: rows[16] is the published keyboard matrix (bit
  * clear = pressed); dst receives the picture (scaled blit, may be null);
  * limit paces to the 50 Hz wall clock with drift correction. Returns the

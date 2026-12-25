@@ -13,13 +13,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
+#include "hw/symbiface.h"
 #include "koncepcja.h"
 #include "ram_fill.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
+#include "symbiface.h"
 
 extern t_CPC CPC;
 
@@ -188,6 +191,41 @@ TEST_F(RamFillBridgeTest, ARebuildKeepsTheSiliconDisc) {
   // Every other byte got the fill.
   for (size_t a = 0; a < kFirst; ++a) ASSERT_EQ(m->ram_read(a), 0xFF) << a;
   for (size_t a = kEnd; a < kLen; ++a) ASSERT_EQ(m->ram_read(a), 0xFF) << a;
+}
+
+// The Symbiface II switched on in Settings while the CPC runs: the hard disc
+// image reaches the running board, which was built without it.
+TEST_F(RamFillBridgeTest, AHardDiscImageCanBeFittedWhileRunning) {
+  bool const saved_enabled = g_symbiface.enabled;
+  auto const saved_devices = CPC.devices;
+  std::filesystem::path const img = dir_ / "disc.img";
+  std::ofstream(img, std::ios::binary) << std::string(1024, 'x');
+
+  g_symbiface.enabled = false;
+  CPC.devices.ide_master = img.string();
+  CPC.devices.ide_slave.clear();
+  subcycle::Machine* m = start(128, image("zero", 128u * 1024), RunTier::Fast);
+  ASSERT_NE(nullptr, m);
+  Sf2Regs before{};
+  sf2_peek(m->symbiface(), &before);
+
+  g_symbiface.enabled = true;
+  std::string failed;
+  EXPECT_TRUE(koncpc_mount_ide_images(failed)) << failed;
+  Sf2Regs after{};
+  sf2_peek(m->symbiface(), &after);
+  EXPECT_NE(before.ide_status, after.ide_status) << "no drive on the board";
+
+  // A missing file is named, not passed over.
+  CPC.devices.ide_slave = (dir_ / "missing.img").string();
+  EXPECT_FALSE(koncpc_mount_ide_images(failed));
+  EXPECT_EQ(CPC.devices.ide_slave, failed);
+
+  subcycle_bridge_stop();
+  started_ = false;
+  symbiface_cleanup();
+  g_symbiface.enabled = saved_enabled;
+  CPC.devices = saved_devices;
 }
 
 }  // namespace

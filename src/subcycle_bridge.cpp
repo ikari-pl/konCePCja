@@ -28,10 +28,10 @@
 #include "amx_mouse.h"  // legacy g_amx_mouse: SDL events fill its counters
 #include "cartridge.h"  // cpr_image_bytes: the parsed image's size
 #include "config_location.h"  // writable_dir_or
-#include "crtc_types.h"       // crtc_type_for_model: the model decides the chip
-#include "disc_save.h"        // where a disc's unsaved writes go
-#include "drive_sounds.h"     // host audio overlay: motor hum / seek clicks
-#include "flux_ingest.h"      // flux::to_scp: unified flux-container dispatcher
+#include "crtc_types.h"    // crtc_type_to_fit: the setting or the model decides
+#include "disc_save.h"     // where a disc's unsaved writes go
+#include "drive_sounds.h"  // host audio overlay: motor hum / seek clicks
+#include "flux_ingest.h"   // flux::to_scp: unified flux-container dispatcher
 #include "frame_pacer.h"   // the 50 Hz deadline subcycle_bridge_frame paces to
 #include "host_clock.h"    // pacing clock + sleep (SDL-free in the -H build)
 #include "host_present.h"  // the canonical frame -> host surface conversion
@@ -470,6 +470,25 @@ void attach_host_tape(Bridge& b) {
 }
 }  // namespace
 
+namespace {
+void attach_sf2_ide(Bridge& b) {  // symbiface-device.md §2
+  const char* const keys[2] = {g_symbiface.ide_master.image_path.c_str(),
+                               g_symbiface.ide_slave.image_path.c_str()};
+  for (int d = 0; d < 2; ++d) {
+    if (keys[d][0] == '\0') continue;
+    b.ide_img[d] = read_file(keys[d]);
+    if (b.ide_img[d].size() >= 512) {
+      b.ide_path[d] = keys[d];
+      b.machine.symbiface_attach_ide(d, b.ide_img[d].data(),
+                                     b.ide_img[d].size());
+    } else {
+      b.ide_img[d].clear();
+    }
+  }
+  b.sf2_ide_loaded = true;
+}
+}  // namespace
+
 bool subcycle_bridge_start(const unsigned char* power_on_ram,
                            size_t power_on_ram_len) {
   g_bridge.tier_env_pinned = std::getenv("KONCPC_TIER") != nullptr ||
@@ -507,7 +526,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // reset (kon_cpc_ja), but subcycle_bridge_sync_chip_views copies the value
   // back OUT of the Device, so the Device is the one that matters and no
   // amount of correct configuration could fix it.
-  b.machine.set_crtc_type(crtc_type_for_model(CPC.model));
+  b.machine.set_crtc_type(crtc_type_to_fit(CPC.crtc_type, CPC.model));
   b.machine.set_overlay(&g_drive_overlay);  // drive sounds (self-gated on cfg)
   if (model == 3 && pbCartridgeImage != nullptr) {
     // Plus: hand the memory device the WHOLE parsed image (32 x 16K banks, the
@@ -587,22 +606,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     if (g_silicon_disc.data != nullptr)
       b.machine.silicon_disc_load(g_silicon_disc.data, SILICON_DISC_SIZE);
   }
-  if (g_symbiface.enabled && !b.sf2_ide_loaded) {  // symbiface-device.md §2
-    const char* const keys[2] = {g_symbiface.ide_master.image_path.c_str(),
-                                 g_symbiface.ide_slave.image_path.c_str()};
-    for (int d = 0; d < 2; ++d) {
-      if (keys[d][0] == '\0') continue;
-      b.ide_img[d] = read_file(keys[d]);
-      if (b.ide_img[d].size() >= 512) {
-        b.ide_path[d] = keys[d];
-        b.machine.symbiface_attach_ide(d, b.ide_img[d].data(),
-                                       b.ide_img[d].size());
-      } else {
-        b.ide_img[d].clear();
-      }
-    }
-    b.sf2_ide_loaded = true;
-  }
+  if (g_symbiface.enabled && !b.sf2_ide_loaded) attach_sf2_ide(b);
 
   b.fb.assign(static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3,
               0);
@@ -1066,10 +1070,10 @@ void sync_serial_backend(Bridge& b) {
 void sync_peripheral_flags(Bridge& b) {
   b.machine.set_digiblaster(CPC.snd_pp_device != 0);  // printer-device.md §3
   // Printer /BUSY strap (PPI Port B bit 6): READY while a virtual printer is
-  // attached ([printer] config), busy like an unconnected Centronics port
-  // otherwise. Without this the firmware's print-wait loop (MC WAIT PRINTER)
-  // spins forever — the e2e dsk hang.
-  ppi_set_printer_ready(b.machine.ppi(), CPC.printer ? 1 : 0);
+  // attached (its capture file is open), busy like an unconnected Centronics
+  // port otherwise. Without this the firmware's print-wait loop (MC WAIT
+  // PRINTER) spins forever — the e2e dsk hang.
+  ppi_set_printer_ready(b.machine.ppi(), pfoPrinter != nullptr ? 1 : 0);
   // Printer capture parity: drain the strobe-clocked bytes into the legacy
   // capture file (pfoPrinter, opened by the host when [printer] is on). The
   // Digiblaster DAC is independent — the machine mixes the latch internally.
@@ -1957,6 +1961,13 @@ bool subcycle_bridge_ide_altered() {
   return g_ide_altered.load(std::memory_order_relaxed);
 }
 
+void subcycle_bridge_attach_ide() {
+  Bridge& b = g_bridge;
+  if (!b.active || !g_symbiface.enabled) return;
+  flush_sf2_ide(b);  // the images are read again from their files
+  attach_sf2_ide(b);
+}
+
 void subcycle_bridge_write_back_discs() {
   Bridge& b = g_bridge;
   if (b.active) {
@@ -2757,9 +2768,6 @@ namespace {
 // a frame from another process goes through the same code.
 void blit_fb(Bridge& b, HostSurface* dst) {
   if (b.fb.empty()) return;
-  PresentParams params;
-  params.scanlines = CPC.scr_scanlines != 0;
-  params.scanline_intensity = CPC.scr_oglscanlines;
-  host_present_frame(b.presenter, b.fb.data(), dst, params);
+  host_present_frame(b.presenter, b.fb.data(), dst, koncpc_present_params());
 }
 }  // namespace

@@ -91,10 +91,7 @@ HostPresenter g_presenter;
 // g_present_mutex held.
 void present_locked(const std::uint8_t* rgb24) {
   if (back_surface == nullptr) return;
-  PresentParams params;
-  params.scanlines = CPC.scr_scanlines != 0;
-  params.scanline_intensity = CPC.scr_oglscanlines;
-  host_present_frame(g_presenter, rgb24, back_surface, params);
+  host_present_frame(g_presenter, rgb24, back_surface, koncpc_present_params());
   back_surface = video_ring_publish();
   g_frame_signal.signal_ready(false);
 }

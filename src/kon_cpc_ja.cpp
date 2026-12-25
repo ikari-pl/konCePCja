@@ -55,6 +55,7 @@
 #include "emu_frame.h"
 #include "fifo_mutex.h"
 #include "host_clock.h"
+#include "host_present.h"
 #include "host_state.h"  // g_host_tape / g_host_status / frame metrics
 #include "host_surface.h"
 #include "hw_views.h"
@@ -535,11 +536,12 @@ std::string JoystickEmulationToString(JoystickEmulation value) {
     case JoystickEmulation::None:
       return "off";
     case JoystickEmulation::Keyboard:
-      return "keys-press-joystick";
+      return "arrow keys move, Z = Fire 1, X = Fire 2";
     case JoystickEmulation::Mouse:
-      return "mouse";
+      return "mouse. " + koncpc_action_shortcut(KONCPC_JOY) +
+             " releases the pointer";
     case JoystickEmulation::JoystickToKeys:
-      return "joystick-presses-keys";
+      return "the stick presses keys";
     case JoystickEmulation::Last:
       return "<invalid joystick emulation: last>";
   }
@@ -992,7 +994,7 @@ void emulator_reset(const CpcRunCause& cause) {
   VDU = {};
   VDU.flag_drawing = 1;
 
-  CRTC.crtc_type = crtc_type_for_model(CPC.model);
+  CRTC.crtc_type = crtc_type_to_fit(CPC.crtc_type, CPC.model);
 
   GateArray = {};
   GateArray.scr_mode = GateArray.requested_scr_mode = 1;  // mode 1 at power-on
@@ -1705,6 +1707,22 @@ void printer_stop() {
     LOG_ERROR("Error closing printer output file '" << CPC.printer_file << "'");
   }
   pfoPrinter = nullptr;
+}
+
+bool koncpc_apply_printer_setting() {
+  bool done = true;
+  // The frame runner writes the file between frames.
+  int const rc = cpc_with_machine_held([&done] {
+    if (CPC.printer) {
+      done = printer_start() != 0;
+    } else {
+      printer_stop();
+    }
+    return 0;
+  });
+  if (rc == 0 && done) return true;
+  CPC.printer = pfoPrinter != nullptr ? 1 : 0;
+  return false;
 }
 
 // ── Audio diagnostics ──
@@ -2820,6 +2838,19 @@ void video_update_palette_entry(int index, uint8_t r, uint8_t g, uint8_t b) {
       static_cast<uint8_t>(g * factor), static_cast<uint8_t>(b * factor));
 }
 
+PresentParams koncpc_present_params() {
+  PresentParams p;
+  p.scanlines = CPC.scr_scanlines != 0;
+  p.scanline_intensity = CPC.scr_oglscanlines;
+  p.green = CPC.scr_tube != 0;
+  p.green_libretro = CPC.scr_green_mode != 0;
+  p.green_blue_percent = CPC.scr_green_blue_percent;
+  p.intensity = CPC.scr_intensity;
+  return p;
+}
+
+// Only for surfaces with an indexed palette: the picture itself gets the
+// monitor colour and intensity from koncpc_present_params().
 int video_set_palette() {
   if (!CPC.scr_tube) {
     for (int n = 0; n < 32; n++) {
@@ -3375,6 +3406,13 @@ void joysticks_shutdown() {
   SDL_QuitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK);
 }
 }  // namespace
+
+bool koncpc_apply_joysticks_setting() {
+  if (CPC.joysticks != 0) return joysticks_init() == 0;
+  controller_release_all();
+  joysticks_shutdown();
+  return true;
+}
 #endif  // KONCPC_SDL: controllers
 
 namespace {
@@ -3577,6 +3615,36 @@ std::string koncpc_config_sidecar_file() {
   return target;
 }
 
+namespace {
+// Opens the images the config names that are not open yet.
+bool open_ide_images(const t_DeviceConfig& d, std::string& failed) {
+  bool ok = true;
+  auto const open_one = [&](int drive, const IDE_Device& dev,
+                            const std::string& path) {
+    if (path.empty() || (dev.present && dev.image_path == path)) return;
+    // An empty file is no drive to the CPC.
+    if (symbiface_ide_attach(drive, path) && dev.total_sectors > 0) return;
+    ok = false;
+    failed = path;
+  };
+  open_one(0, g_symbiface.ide_master, d.ide_master);
+  open_one(1, g_symbiface.ide_slave, d.ide_slave);
+  return ok;
+}
+}  // namespace
+
+bool koncpc_mount_ide_images(std::string& failed) {
+  bool const opened = open_ide_images(CPC.devices, failed);
+  if (cpc_with_machine_held([] {
+        subcycle_bridge_attach_ide();
+        return 0;
+      }) != 0) {
+    failed = "the hard disc images";
+    return false;
+  }
+  return opened;
+}
+
 void apply_device_config(const t_CPC& CPC) {
   const t_DeviceConfig& d = CPC.devices;
   g_silicon_disc.enabled = d.silicon_disc;
@@ -3590,8 +3658,8 @@ void apply_device_config(const t_CPC& CPC) {
   g_amx_mouse.enabled = d.amx_mouse;
   g_symbiface.enabled = d.symbiface;
   if (g_symbiface.enabled) {
-    if (!d.ide_master.empty()) symbiface_ide_attach(0, d.ide_master);
-    if (!d.ide_slave.empty()) symbiface_ide_attach(1, d.ide_slave);
+    std::string failed;  // symbiface_ide_attach() logs it
+    open_ide_images(d, failed);
   }
   g_serial_interface.set_config(d.serial);
   g_serial_interface.apply_config();
@@ -3675,6 +3743,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   };
 
   CPC.model = read_clamped("system", "model", 2, 0, 3);  // default: CPC 6128
+  CPC.crtc_type = read_clamped("system", "crtc_type", -1, -1, 3);
   CPC.jumpers = conf.getIntValue("system", "jumpers", 0x1e) &
                 0x1e;  // OEM is Amstrad, video refresh is 50Hz
   CPC.ram_size = conf.getIntValue("system", "ram_size", 128);
@@ -4049,6 +4118,7 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename) {
   conf.setBaseline(g_config_baseline);
 
   conf.setIntValue("system", "model", CPC.model);
+  conf.setIntValue("system", "crtc_type", CPC.crtc_type);
   conf.setIntValue("system", "jumpers", CPC.jumpers);
   conf.setIntValue("system", "ram_size", CPC.ram_size);
   conf.setIntValue("system", "silicon_disc", CPC.devices.silicon_disc ? 1 : 0);

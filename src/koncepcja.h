@@ -216,6 +216,9 @@ void controller_release_all();
 // Revert): releases what the old mode pressed, sets the mode and rebuilds the
 // host key map, which depends on it.
 void set_joystick_emulation_mode(JoystickEmulation mode);
+// CPC.joysticks changed while running: opens the pads or lets them go. False
+// when SDL's joystick support would not start. Main thread.
+bool koncpc_apply_joysticks_setting();
 
 // Config keys for the six CPC keys a stick presses in
 // JoystickEmulation::JoystickToKeys, in the order up, down, left, right,
@@ -257,6 +260,8 @@ class t_CPC {
   t_CPC();
 
   unsigned int model;
+  // The CRTC fitted: 0..3, or -1 for the one the model came with.
+  int crtc_type = -1;
   unsigned int jumpers;
   unsigned int ram_size;
   unsigned int speed;
@@ -1112,6 +1117,10 @@ int cpc_cartridge_swap(const std::string& path);
 using CpcMachineRebuiltHook = void (*)(bool was_paused);
 void cpc_set_machine_rebuilt_hook(CpcMachineRebuiltHook hook);
 int video_set_palette();
+// How the frame is put on the window now: scanlines, monitor colour and
+// intensity, as the settings say.
+struct PresentParams;
+PresentParams koncpc_present_params();
 void video_update_palette_entry(int index, uint8_t r, uint8_t g, uint8_t b);
 void init_joystick_emulation();
 // Re-read CPC.kbd_layout into the live host→CPC key map (Settings ▸ Input).
@@ -1147,6 +1156,14 @@ const std::string& koncpc_config_file();
 void update_cpc_speed();
 int printer_start();
 void printer_stop();
+// CPC.printer changed while running: opens or closes the capture file with
+// the machine held. False when it could not; CPC.printer is then put back to
+// what is really in effect.
+bool koncpc_apply_printer_setting();
+// The Symbiface II was switched on while running: opens the disc images the
+// config names and fits them. False when one could not be used; `failed` then
+// names it.
+bool koncpc_mount_ide_images(std::string& failed);
 int audio_init();
 void audio_shutdown();
 void audio_pause();
