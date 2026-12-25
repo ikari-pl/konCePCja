@@ -1311,7 +1311,8 @@ void cmd_httpget() {
 
   // Resolve output path within the virtual SD
   std::string const dest = resolve_path(out_filename);
-  if (dest.empty()) {
+  std::error_code ec;
+  if (dest.empty() || std::filesystem::is_directory(dest, ec)) {
     respond_error("Invalid output path");
     return;
   }

@@ -329,6 +329,22 @@ TEST_F(M4BoardNet, AFailedDownloadKeepsTheOldFile) {
       << "no partial file left";
 }
 
+// A folder is no file to save to, the card's own one least of all: the download
+// is written beside its destination first.
+TEST_F(M4BoardNet, ADownloadOntoAFolderIsRefusedAtOnce) {
+  std::filesystem::create_directories(dir_ / "sd" / "games");
+  g_m4board.sd_root_path = (dir_ / "sd").string();
+  Listener const server;
+  std::string const url = "127.0.0.1:" + std::to_string(server.port);
+  for (const char* const target : {"/f.bin>.", "/f.bin>/", "/.", "/games"}) {
+    SCOPED_TRACE(target);
+    command(kHttpGet, text(url + target));
+    EXPECT_FALSE(m4board_busy());
+    EXPECT_EQ(g_m4board.response[0], 0xFF);
+  }
+  EXPECT_FALSE(net::wait_readable(server.socket, 0)) << "nobody connected";
+}
+
 // |HTTPMEM: sizes low byte first both ways, then the ROM fetches the data in
 // pieces with C_COPYBUF.
 TEST_F(M4BoardNet, HttpGetMemFillsTheBufferCopybufReads) {
