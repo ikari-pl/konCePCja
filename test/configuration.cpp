@@ -10,6 +10,7 @@
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
+#include "m4board.h"
 #include "serial_interface.h"
 #include "silicon_disc.h"
 #include "slotshandler.h"
@@ -27,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 // TODO(cpitrat): Cleaner way to handle this
 extern char chAppPath[_MAX_PATH + 1];
@@ -463,6 +465,21 @@ TEST_F(ConfigurationTest, joyToKeysRefusesEmulatorCommands) {
   EXPECT_EQ(CPC_Q, CPC.joy_to_keys[1]);
   EXPECT_EQ(InputMapper::CPCkeyFromName(kJoyToKeyDefaults[4]),
             CPC.joy_to_keys[4]);
+}
+
+// Settings and the board index their ROM tables with it.
+TEST_F(ConfigurationTest, AnM4RomSlotThatIsNoneIsTheDefault) {
+  const int saved = g_m4board.rom_slot;
+  const std::pair<int, int> slots[] = {
+      {-1, 6}, {0, 0}, {31, 31}, {32, 6}, {64, 6}};
+  for (const auto& [stored, read] : slots) {
+    std::ofstream(getTmpFilename(0))
+        << "[peripheral]\nm4_rom_slot=" << stored << "\n";
+    t_CPC CPC;
+    loadConfiguration(CPC, getTmpFilename(0));
+    EXPECT_EQ(read, g_m4board.rom_slot) << stored;
+  }
+  g_m4board.rom_slot = saved;
 }
 
 // Every key loadConfiguration reads, saveConfiguration must write back. Five

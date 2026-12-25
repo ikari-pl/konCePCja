@@ -4068,7 +4068,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
                            static_cast<bool>(CPC.phazer_emulation));
   g_m4board.enabled = read_flag("peripheral", "m4board", 0) != 0;
   g_m4board.sd_root_path = conf.getStringValue("peripheral", "m4_sd_path", "");
-  g_m4board.rom_slot = conf.getIntValue("peripheral", "m4_rom_slot", 6);
+  g_m4board.rom_slot =
+      read_clamped("peripheral", "m4_rom_slot", 6, 0, MAX_ROM_SLOTS - 1);
   g_m4board.allow_loopback =
       read_flag("peripheral", "m4_allow_loopback", 0) != 0;
   CPC.m4_http_port = conf.getIntValue("peripheral", "m4_http_port", 8080);
