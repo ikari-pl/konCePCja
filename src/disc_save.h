@@ -24,9 +24,11 @@ struct DiscFileStamp {
   bool exists = false;
   std::uintmax_t size = 0;
   std::filesystem::file_time_type mtime;
+  std::uint32_t crc = 0;  // of the contents: a file clock can be coarse
 
   bool operator==(const DiscFileStamp& other) const {
-    return exists == other.exists && size == other.size && mtime == other.mtime;
+    return exists == other.exists && size == other.size &&
+           mtime == other.mtime && crc == other.crc;
   }
   bool operator!=(const DiscFileStamp& other) const {
     return !(*this == other);

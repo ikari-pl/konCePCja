@@ -100,6 +100,14 @@ class DiscSaveTest : public testing::Test {
     EXPECT_EQ("", disk_create_new(path(name), "data", backing));
     return path(name);
   }
+  // Another disc's file under the name of `file`.
+  static void replace_disc(const std::string& file, const char* format) {
+    const auto old_time = fs::last_write_time(file);
+    fs::remove(file);
+    ASSERT_EQ("", disk_create_new(file, format));
+    // Both files can be made within one tick of a coarse file clock.
+    fs::last_write_time(file, old_time + std::chrono::seconds(2));
+  }
   static t_slot& slot(int unit) { return unit == 0 ? CPC.driveA : CPC.driveB; }
   static t_drive& host(int unit) { return unit == 0 ? driveA : driveB; }
 
@@ -307,6 +315,24 @@ TEST_F(DiscSaveTest, ADiscAlsoLoadedInTheOtherDriveKeepsBothSetsOfWrites) {
   EXPECT_EQ(55, in_file(path("a-2.dsk"), 37));
 }
 
+// Both saves can fall within one tick of a coarse file clock, and the images
+// are the same size: only the contents tell that the file has changed.
+TEST_F(DiscSaveTest, AFileChangedWithinOneClockTickIsNotOverwritten) {
+  TestBridgeRom rom({0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  const std::string a = new_disc("a.dsk");
+  load(0, a);
+  load(1, a);
+  write(0, 38, 66);
+  write(1, 37, 55);
+  const auto old_time = fs::last_write_time(a);
+  eject(0);
+  fs::last_write_time(a, old_time);
+  eject(1);
+  EXPECT_EQ(66, in_file(a, 38));
+  EXPECT_EQ(55, in_file(path("a-2.dsk"), 37));
+}
+
 // The disc that stays in its drive may go to another file while a frame is
 // about to run: the slot's path is the main thread's to change.
 TEST_F(DiscSaveTest, ADiscSavedElsewhereInItsDriveIsRenamedByTheMainThread) {
@@ -315,8 +341,7 @@ TEST_F(DiscSaveTest, ADiscSavedElsewhereInItsDriveIsRenamedByTheMainThread) {
   const std::string a = new_disc("a.dsk");
   load(0, a);
   write(0, 39, 77);
-  fs::remove(a);
-  ASSERT_EQ("", disk_create_new(a, "vendor"));  // another disc's file now
+  replace_disc(a, "vendor");
   load(1, a);
   EXPECT_EQ(a, CPC.driveA.file);
   ipc_drain_input();  // what the main loop does once per frame
@@ -332,8 +357,7 @@ TEST_F(DiscSaveTest, ARenameDoesNotOutliveItsDisc) {
   const std::string a = new_disc("a.dsk");
   load(0, a);
   write(0, 39, 77);
-  fs::remove(a);
-  ASSERT_EQ("", disk_create_new(a, "vendor"));
+  replace_disc(a, "vendor");
   load(1, a);
   queue(0, a);
   subcycle_bridge_apply_disc_renames();
@@ -346,8 +370,7 @@ TEST_F(DiscSaveTest, ARebuildFindsADiscItsRenameHasNotReached) {
   const std::string a = new_disc("a.dsk");
   load(0, a);
   write(0, 39, 77);
-  fs::remove(a);
-  ASSERT_EQ("", disk_create_new(a, "vendor"));
+  replace_disc(a, "vendor");
   load(1, a);
   subcycle_bridge_stop();
   ASSERT_TRUE(subcycle_bridge_start());
@@ -360,8 +383,7 @@ TEST_F(DiscSaveTest, ANewFileUnderTheDiscsNameIsNotOverwritten) {
   const std::string a = new_disc("a.dsk");
   load(0, a);
   write(0, 39, 77);
-  fs::remove(a);
-  ASSERT_EQ("", disk_create_new(a, "vendor"));  // New Disk over it
+  replace_disc(a, "vendor");
   const Bytes blank = read(a);
   load(0, a);
   EXPECT_EQ(blank, read(a));
@@ -658,11 +680,7 @@ TEST_F(DiscSaveTest, AKeptDiscStaysOutOfTheDriveWhenItsFileWasReplaced) {
   eject(0);
   EXPECT_TRUE(subcycle_bridge_disc_writes_went(0).unsaved);
   plug_the_discs_back();
-  const auto old_time = fs::last_write_time(a);
-  fs::remove(a);
-  new_disc("a.dsk");
-  // Both files can be made within one tick of a coarse file clock.
-  fs::last_write_time(a, old_time + std::chrono::seconds(2));
+  replace_disc(a, "data");
   const Bytes blank = read(a);
   load(0, a);
   EXPECT_EQ(0xE5, in_drive(0, 39));

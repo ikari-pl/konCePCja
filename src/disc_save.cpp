@@ -1,6 +1,8 @@
 /* disc_save.cpp — see disc_save.h. */
 #include "disc_save.h"
 
+#include <zlib.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -256,6 +258,9 @@ DiscFileStamp disc_file_stamp(const std::string& path) {
   if (ec) return {};
   stamp.mtime = fs::last_write_time(path, ec);
   if (ec) return {};
+  const std::vector<uint8_t> bytes = read_file(path);
+  stamp.crc = static_cast<std::uint32_t>(
+      crc32(0L, bytes.data(), static_cast<uInt>(bytes.size())));
   stamp.exists = true;
   return stamp;
 }
