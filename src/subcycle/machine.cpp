@@ -77,9 +77,9 @@ bool Machine::build(const uint8_t* rom, size_t rom_len) {
   if (const char* e = std::getenv("KONCPC_ACTIVE")) {
     board_.active_count = std::clamp(std::atoi(e), 0, board_.count);
     active_override_ =
-        true;  // pins the set; disables auto-dormancy + fast tier
+        true;  // pins the set; disables auto-dormancy + soldered tier
   }
-  // Wake tier (Gate B6) — THE DEFAULT dispatch, all predicates armed (0x3FF).
+  // Wake tier: a new machine's dispatch, all predicates armed (0x3FF).
   // KONCPC_WAKE=<bitmask> overrides the mask for CKSUM bisecting (a clear bit
   // keeps that device awake every cycle): 1=z80 2=crtc 4=psg 8=ppi 16=mem
   // 32=video 64=tape 128=printer 256=gate-array 512=fdc. KONCPC_WAKE=off
@@ -504,8 +504,7 @@ void Machine::feed_tape_line_in() {
 // dormant on a tap-only machine and keeps Wake's quiet-pair elision available.
 // The callback reads architectural registers that hold the caller's values for
 // the whole instruction (A for TXT_OUTPUT, C+E for BDOS), so fetch-edge
-// granularity is exact — the same point the probe fired, and what the legacy
-// engine used.
+// granularity is exact — the same point the probe fires.
 void Machine::service_taps(const Bus& committed) {
   if (tap_count_ == 0) return;
   const bool fetch = committed.cpu.m1 && committed.cpu.mreq && committed.cpu.rd;
@@ -541,14 +540,14 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
     both += (static_cast<long>(pr.latch) - 128) * kPsgFullScale / 128;
   }
   // amdrum_on_ is refreshed each frame (plug state changes only between frames
-  const long left = kPsgDac[lv[0]] + both;   // channel A
-  const long right = kPsgDac[lv[2]] + both;  // channel C
   // via the host) — skips a 1 MHz-rate peek on the common unplugged machine.
   if (amdrum_on_) {
     AmdrumRegs ar;
     amdrum_peek(&addev_, &ar);
     both += (static_cast<long>(ar.dac) - 128) * kPsgFullScale / 128;
   }
+  const long left = kPsgDac[lv[0]] + both;   // channel A
+  const long right = kPsgDac[lv[2]] + both;  // channel C
   au_left_.set_level(left, au_phase_, kPsgHz);
   au_right_.set_level(right, au_phase_, kPsgHz);
   while (k > 0) {
@@ -577,7 +576,7 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
   }
 }
 
-// The Fast tier's tick (Gate B5): mirror board_tick() exactly (same reset, same
+// The Soldered tier's tick: mirror board_tick() exactly (same reset, same
 // board_add order, same commit) — only the dispatch differs. Instead of the
 // runtime fn-pointer array loop, we unroll a fixed sequence of the devices' own
 // tick pointers. Under LTO the compiler sees every device's definition and can
@@ -630,14 +629,17 @@ uint8_t Machine::exp_bit(const void* self) const {
   return 0;
 }
 
-// The Wake tier's tick (Gate B6, beads-708f): the same devices over the same
+// The Wake tier's tick: the same devices over the same
 // two-phase bus commit — but each chip is dispatched only on the master cycles
 // its CLOCK-WAKE CONTRACT allows, and a sleeping chip's owned bus lines are
 // HELD from the committed bus: the board-level generalization of the Z80's own
 // internal drive-and-hold. Byte-identity argument per device:
 //
-//   GA      awake every cycle — it IS the ÷16 clock divider (and the raster
-//           counter + irq driver: rest-init deassert needs its re-drive).
+//   GA      awake on the cycle after a CRTC run (the sync edges), on CPU I/O
+//           and the interrupt acknowledge, and always with the ASIC plugged.
+//           On any other cycle it only counts its phase: ga_clock_out() drives
+//           its clock lines, /INT is held, and ga_advance() moves the phase at
+//           the next wake.
 //   Z80     advances only on clk.cpu (4 of 16); between advances it holds its
 //           lines — the hold below IS that re-drive. Its only per-cycle work is
 //           the NMI edge latch, so an nmi/reset change also wakes it; the lines
@@ -661,8 +663,9 @@ uint8_t Machine::exp_bit(const void* self) const {
 //           so one wake per line-CHANGE plus the fetch slots is exact.
 //   VIDEO   drives nothing; consumes ram.data at visible phases 13/15 and sync
 //           edges — which only move when the CRTC ran last cycle.
-//   FDC     awake every cycle (stage 1): free-running mechanics counters stamp
-//           event timestamps; exact batch-advance is the next increment.
+//   FDC     awake on any I/O cycle and while fdc_quiet() is 0 (it has not yet
+//           seen the access released). On any other cycle only its clock and
+//           mechanics move: fdc_advance() re-applies them at the next wake.
 //   TAPE    idle deck: latches motor (constant between PPI wakes) and re-drives
 //           a constant rdata — held. Playing or line-in: awake every cycle.
 //   EXPANSIONS AmDrum, MF2, AMX mouse, SmartWatch, Symbiface: awake on a cycle
@@ -1043,7 +1046,7 @@ void Machine::tick_wake() {
 // audio accumulates only after slot 15 (the only commit with clk.psg high, by
 // the phase invariant above), taps drain per slot only while installed, and
 // the frame-exit peek mirrors the per-cycle path's VSYNC-neighbourhood gate
-// slot for slot. The caller guarantees alignment (committed clk.phase == 15),
+// slot for slot. The caller guarantees alignment (committed clk.phase == 0),
 // distance from VSYNC, and quiet-frame mode (no capture, no line-in feed, no
 // cycle hook, no armed comparators).
 int Machine::run_wake_us(VideoRegs& vr, uint32_t target, bool& vsync_seen) {
@@ -1163,17 +1166,17 @@ int Machine::run_wake_us(VideoRegs& vr, uint32_t target, bool& vsync_seen) {
 }
 
 // ===========================================================================
-// The Fast tier (F6): instruction-granularity catch-up scheduling — the F4/F5
-// driver-let promoted into the machine. The Z80 batch engine drives the frame;
-// the CRTC+GA advance EAGERLY (the irq counter must lead the CPU), the
-// renderer and audio catch up LAZILY (writes pull them forward), the FDC and
-// printer ride master-cycle cursors. Time mapping (derived and oracle-proven in
-// fast_video_chain_test / fast_video_render_test): with entry at a
-// committed-phase-0 boundary and rel = tstates - fs_t0_, CRTC char k runs at
-// rel master 16k, its irq effect is CPU-visible at rel T-state 4k+1, an access
-// with T1 at rel tau applies after char floor(tau/4), and everything with T1 in
-// µs j lands before cell j's render. Audio units are (sound_step; accumulate)
-// pairs; an AY op with T1 in µs j applies after unit j.
+// The Fast tier: instruction-granularity catch-up scheduling. The Z80 batch
+// engine drives the frame; the CRTC+GA advance EAGERLY (the irq counter must
+// lead the CPU), the renderer and audio catch up LAZILY (writes pull them
+// forward), the FDC and printer ride master-cycle cursors. Time mapping
+// (derived and oracle-proven in fast_video_chain_test /
+// fast_video_render_test): with entry at a committed-phase-0 boundary and rel =
+// tstates - fs_t0_, CRTC char k runs at rel master 16k, its irq effect is
+// CPU-visible at rel T-state 4k+1, an access with T1 at rel tau applies after
+// char floor(tau/4), and everything with T1 in µs j lands before cell j's
+// render. Audio units are (sound_step; accumulate) pairs; an AY op with T1 in
+// µs j applies after unit j.
 // ===========================================================================
 
 void Machine::fs_advance_chars(uint64_t target) {
@@ -1299,6 +1302,8 @@ void Machine::fs_fdc_to(uint64_t rel_master) {
   if (rel_master <= fs_fdc_done_) return;
   fdc_advance(&fdev_, rel_master - fs_fdc_done_);
   fs_fdc_done_ = rel_master;
+}
+
 namespace {
 // One I/O access as a single device sees it: a tick with the strobe on the bus,
 // then one with it gone, which releases the device's edge detector. Returns the
@@ -1331,8 +1336,6 @@ uint8_t fs_bus_read(const Device& dev, uint16_t port) {
 // The RS232 card's ports: the DART at &FADC-&FADF, the 8253 at &FBDC-&FBDF.
 bool is_serial_port(uint16_t port) { return (port & 0xFEFC) == 0xFADC; }
 }  // namespace
-
-}
 
 void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   fs_irq_tmax_ = 0;  // a write can move the INT geometry (CRTC R0/R2/R7) or
@@ -1427,9 +1430,8 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   // Serial (DART $FAxx / 8253 $FBxx, low byte $DC-$DF) write under Fast. The
   // fast_pending gate never starts a batched frame with the pair non-quiet, so
   // the pair is idle here and a write can only START a transmission. Apply the
-  // I/O decode via the synthesized-bus double-tick (the second tick releases
-  // the access edge, like the FDC/printer), then BAIL: bit-serial shifting is
-  // not batchable, so the per-cycle remainder carries the byte out on the wake
+  // access like the FDC/printer's, then BAIL: bit-serial shifting is not
+  // batchable, so the per-cycle remainder carries the byte out on the wake
   // serial contract. (Only the first write of a burst reaches here — it bails
   // the rest of the frame to per-cycle; subsequent frames stay per-cycle via
   // the gate until the wire is quiet again.)
@@ -1933,9 +1935,8 @@ void Machine::recompose_active() {
   for (int k = 0; k < board_.active_count; ++k) {
     const int idx = board_.tick_order[k];
     const void* dself = board_.dev[idx].self;
-    // The RS232+plotter pair and the light gun now carry wake contracts
-    // (wake_slot dispatches each on its own predicate), so they no longer
-    // degrade the tier.
+    // wake_slot dispatches the RS232+plotter pair and the light gun each on
+    // its own predicate.
     const bool serial = dself == rsdev_.self || dself == pldev_.self;
     const bool light_gun = dself == lgdev_.self;
     if (serial) wk_serial_on_ = true;
@@ -1949,7 +1950,7 @@ void Machine::recompose_active() {
       break;
     }
   }
-  // Fast-tier validity (F7): the canonical core, with or without the ASIC —
+  // Fast-tier validity: the canonical core, with or without the ASIC —
   // the batch contracts cover the Plus register page, PRI, split/scroll and
   // the compositor. DMA sound is frame-gated instead (run_frame): a frame
   // with a channel enabled runs per-cycle, and a mid-frame enable bails.
@@ -1981,14 +1982,13 @@ void Machine::run_frame() {
     amdrum_on_ = drum.plugged != 0;
   }
 #ifndef SOLDERED
-  // Latch the tier ONCE per frame — the switch is frame-boundary only (plan §14
-  // Q7); it never changes mid-frame. effective_run_tier() applies the
-  // composition-aware degradation (Soldered/Wake → Faithful off-canonical).
+  // Latch the tier ONCE per frame — it never changes mid-frame.
+  // effective_run_tier() applies the composition-aware degradation
+  // (Soldered/Wake → Faithful off-canonical).
   const RunTier tier = effective_run_tier();
   const bool soldered = tier == RunTier::Soldered;
-  // Fast tier (F6): frame-quiet gates — modes needing per-cycle attention run
-  // the frame on the per-cycle path instead (the ladder's next rung is the
-  // loop below with wake=false → board_tick). Entry happens
+  // Fast tier: frame-quiet gates — modes needing per-cycle attention run
+  // the frame on the Wake schedule instead. Entry happens
   // mid-frame at the first clean point: a per-cycle frame end usually leaves
   // the Z80 mid-instruction, so the loop ticks per-cycle until the batch
   // engine can take over.
@@ -2022,14 +2022,13 @@ void Machine::run_frame() {
         (!wk_serial_on_ ||
          (rs232_quiet(&rsdev_) != 0 && plotter_hp7470a_quiet(&pldev_) != 0));
   }
-  // Wake tier (Gate B6): frame-start is the one boundary where host-side state
+  // Wake tier: frame-start is the one boundary where host-side state
   // can have changed under the scheduler (pokes, key rows, deck buttons,
   // snapshot loads, a debug single-step via board_tick) — refresh the caches
   // and force-wake everything for the first cycle so no shadow is stale.
   // The tier ladder (F8): a Fast frame that cannot batch — gates failed, or
   // the batch bailed mid-frame — runs the WAKE schedule, the byte-exact next
-  // rung, never plain per-cycle. (Before this, an un-batchable Fast frame
-  // fell all the way to board_tick: faithful speed under a Fast request.)
+  // rung, never plain per-cycle.
   const bool wake = tier == RunTier::Wake || tier == RunTier::Fast;
   if (wake) {
     wk_force_ = true;
@@ -2104,12 +2103,12 @@ void Machine::run_frame() {
       continue;
     }
 #endif
-    if (cycle_hook_) cycle_hook_(cycle_hook_ctx_, board_.master_cycles);  // B2
+    if (cycle_hook_) cycle_hook_(cycle_hook_ctx_, board_.master_cycles);
 #ifdef SOLDERED
-    tick_soldered();  // monomorphic measurement baseline (Gate B4)
+    tick_soldered();  // monomorphic measurement baseline
 #else
     if (wake) {
-      tick_wake();  // clock-wake scheduled dispatch (Gate B6)
+      tick_wake();  // clock-wake scheduled dispatch
     } else if (soldered) {
       tick_soldered();  // Soldered tier: devirtualized direct dispatch
     } else {
@@ -2332,8 +2331,7 @@ const uint8_t* Machine::upper_rom(uint8_t n) const {
 }
 
 void Machine::poke_mem(uint16_t addr, uint8_t val) {
-  // Host pokes always land and never trip watchpoints — parity with the
-  // legacy core, whose debug path writes via write_mem_no_watchpoint.
+  // Host pokes always land and never trip watchpoints.
   mem_poke_cpu(&mdev_, addr, val);
 }
 
