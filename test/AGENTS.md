@@ -19,6 +19,7 @@ the sub-cycle board live in `hw/`.
 | `*_test.cpp` | Newer tests, named after the unit they cover (`frame_pacer_test.cpp`, `kcpc_server_test.cpp`, `remote_session_test.cpp`, ...). |
 | `<name>.cpp` (no `_test`) | Older tests that mirror a source file name (`zip.cpp`, `symfile.cpp`, `disk.cpp`, `z80_assembler.cpp`, `ipc_server.cpp`, ...). Both naming styles are in use; either is picked up. |
 | `kcpc_*_test.cpp`, `kcpc_fake_machine.h`, `kcpc_test_wire.h` | KCPC binary protocol: codec, gate, events, server, client, input. `kcpc_fake_machine.h` is the fake machine the server and client tests both run against; `kcpc_test_wire.h` holds the socket loops they share. |
+| `ui_shell_test.cpp`, `ui_symbols_test.cpp` | File dialog results, media opening, the F1 hub's slots, the Layout menu, the virtual keyboard, theme contrast; the symbols drawn into the font. |
 | `devtools_render_test.cpp`, `pause_hub_render_test.cpp`, `headless_imgui.h` | Render tests for DevTools windows. `headless_imgui.h` starts a Dear ImGui context with no window or backend. |
 | `host_present_test.cpp`, `host_present_goldens.inc` | Hash-checked output of the host presentation path; the `.inc` file holds the expected hashes. |
 | `frame_pacer_test.cpp`, `host_pacing_thread_test.cpp`, `remote_pacing_test.cpp` | The 50 Hz pacing decisions (own clock, no real sleeping, except the OS thread-wake measurement in `host_pacing_thread_test.cpp`). |
