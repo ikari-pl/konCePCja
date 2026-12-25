@@ -5115,6 +5115,17 @@ void finish_recordings() {
       LOG_INFO(r.name << " recording " << r.result.path << " finished at exit");
     }
   }
+  if (g_session.state() != SessionState::RECORDING) return;
+  std::string const path = g_session.path();
+  // Held: a `session stop` on the IPC thread may be ending it as well.
+  if (!session_stop()) {
+    LOG_ERROR("Session recording " << path << " not finished: machine busy");
+  } else if (!g_session.error().empty()) {
+    LOG_ERROR("Session recording "
+              << path << " not fully written: " << g_session.error());
+  } else {
+    LOG_INFO("Session recording " << path << " finished at exit");
+  }
 }
 
 // libcurl wants curl_global_init() once, on one thread, before any other
@@ -5216,6 +5227,9 @@ void doCleanUp(bool write_back_discs, bool save_config) {
     }
     g_frame_signal.abort();  // belt-and-suspenders during teardown
     g_z80_thread.join();
+    // One that quit from inside its turn never said so: a lease taken below
+    // would wait for it.
+    g_z80_idle.store(true, std::memory_order_seq_cst);
   } else if (g_z80_thread.joinable()) {
     // Self-join from the Z80 thread itself — can't pause-wait, just signal
     // and detach; _exit() in the caller handles the rest.
@@ -5231,7 +5245,8 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   fb_publish_stop();
 
   // A recording still running is finished like a stop: the WAV's and AVI's
-  // sizes and index written, the YM (held until now) saved. Every exit that
+  // sizes and index written, the YM (held until now) saved, the session's
+  // last events and their count. Every exit that
   // cleans up comes here, a quit, -E, a first signal or a window close
   // included; quitNow() ends in _exit(), so no destructor would do it
   // (beads-vtww). The frame runner has ended, so nothing captures while

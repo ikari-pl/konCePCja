@@ -10,6 +10,7 @@ import queue
 import re
 import signal
 import socket
+import struct
 import subprocess
 import shutil
 import tempfile
@@ -741,6 +742,70 @@ def test_headless_honours_the_speed_limiter():
               f"{paced:.2f}s paced: the unpaced mode is gone")
         return False
     print(f"PASS: -H paced 100 frames in {paced:.2f}s, unpaced in {fast:.2f}s")
+    return True
+
+
+def test_quit_finishes_recordings():
+    """A recording still running when the emulator quits is a whole file.
+
+    The process ends in _exit(), so whatever the exit path does not finish is
+    lost: a session recording was left without its last events and its event
+    count, and `session play` refused it.
+    """
+    cases = [('-H, IPC quit', ['--headless'], 'quit'),
+             ('GUI loop, IPC quit', [], 'quit'),
+             ('GUI loop, --exit-after', ['--exit-after=300f'], None)]
+    if os.name == 'posix':
+        cases.append(('-H, SIGTERM', ['--headless'], 'sigterm'))
+    tmp = Path(tempfile.mkdtemp(prefix='koncpc-quit-rec-'))
+    try:
+        for n, (name, args, how) in enumerate(cases):
+            ksr, wav, ym = (tmp / f'{n}.{ext}' for ext in ('ksr', 'wav', 'ym'))
+            with EmulatorRunner() as emu:
+                if not emu.start(*args):
+                    print(f"FAIL: could not start emulator ({name})")
+                    return False
+                for cmd in (f'session record {ksr}', f'record wav start {wav}',
+                            f'record ym start {ym}'):
+                    ok, resp = emu.ipc.send_command(cmd)
+                    if not ok:
+                        print(f"FAIL: {name}: {cmd} -> {resp}")
+                        return False
+                if how is not None:
+                    time.sleep(0.5)
+                if how == 'quit':
+                    emu.ipc.send_command('quit')
+                elif how == 'sigterm':
+                    emu.process.send_signal(signal.SIGTERM)
+                try:
+                    emu.process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    print(f"FAIL: {name}: the emulator did not exit")
+                    return False
+            data = ksr.read_bytes()
+            sna_size, events = struct.unpack_from('<II', data, 8)
+            frames = 0
+            count = 0
+            pos = 32 + sna_size
+            while pos < len(data):
+                frames += data[pos] == 0
+                pos += 1 if data[pos] == 0 else 3
+                count += 1
+            if pos != len(data) or frames < 5 or events != count:
+                print(f"FAIL: {name}: the session has {frames} frames, "
+                      f"{count} events, and its header says {events}")
+                return False
+            data = wav.read_bytes()
+            if (len(data) <= 44
+                    or struct.unpack_from('<I', data, 40)[0] != len(data) - 44):
+                print(f"FAIL: {name}: the WAV's header does not match its size")
+                return False
+            if not ym.read_bytes().endswith(b'End!'):
+                print(f"FAIL: {name}: the YM file has no end marker")
+                return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS: quitting finishes the session, WAV and YM recordings")
     return True
 
 
@@ -6771,6 +6836,7 @@ def main():
         test_scripted_exit_writes_back_unsaved_ide_writes,
         test_headless_runs_subcycle_engine,
         test_headless_honours_the_speed_limiter,
+        test_quit_finishes_recordings,
         test_programmatic_quit_exit_codes,
         test_double_signal_terminates,
         test_engine1_bp_clear_resume,
