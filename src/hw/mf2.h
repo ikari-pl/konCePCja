@@ -18,6 +18,8 @@ extern "C" {
 typedef struct Mf2Regs {
   uint8_t plugged;   /* 1 while the cartridge sits on the expansion port */
   uint8_t active;    /* 1 while the ROM/RAM overlay is paged in */
+  uint8_t armed;     /* 1 from STOP until the &0066 fetch pages it in: every
+                        tier must show this Device the bus until then */
   uint8_t invisible; /* 1 after a freeze session ends, until reset */
 } Mf2Regs;
 

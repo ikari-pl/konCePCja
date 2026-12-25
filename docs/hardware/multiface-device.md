@@ -43,6 +43,11 @@ future ROM-board peripherals; the Symbiface and friends will reuse it.)
   before it returns to the program (&0C9B). The Device counts these fetches; the
   page-out after the second one ends the session and sets INVISIBLE (§4).
 - STOP is ignored while a session is in progress.
+- From STOP to the &0066 fetch `Mf2Regs.armed` is set. The Device needs to see
+  every fetch then, and while it is paged in, so a tier that runs instructions
+  without the bus must not do so while `armed` or `active` is set.
+- These rules are read out of the code of `MF2.rom`. They have **not been
+  verified on hardware**.
 
 ## 4. INVISIBLE
 
@@ -79,4 +84,4 @@ The 8K ROM is caller-owned live wiring (`mf2_attach_rom`), like every other
 ROM. The 8K RAM is Device state and SERIALIZES (it is the freeze state).
 `mf2_set_plugged` gates everything (an unplugged cartridge decodes
 nothing); plugged state persists across reset, INVISIBLE does not.
-`Mf2Regs { plugged, active, invisible }` via `mf2_peek`.
+`Mf2Regs { plugged, active, armed, invisible }` via `mf2_peek`.

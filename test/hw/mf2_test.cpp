@@ -204,10 +204,12 @@ TEST(Mf2, StopFreezesAndExitHidesUntilReset) {
   Mf2Regs r{};
   mf2_peek(&rig.mf2, &r);
   EXPECT_EQ(r.active, 0) << "the interrupted instruction sees its own memory";
+  EXPECT_EQ(r.armed, 1);
   EXPECT_EQ(bus_read(rig, 0x0105), rig.firmware[0x0105]);
   EXPECT_EQ(op_fetch(rig, 0x0066), rig.rom[0x0066]);
   mf2_peek(&rig.mf2, &r);
   EXPECT_EQ(r.active, 1) << "paged in by the &0066 vector fetch";
+  EXPECT_EQ(r.armed, 0);
   idle(rig, 32);
   EXPECT_FALSE(rig.board.bus.cpu.nmi) << "the pulse releases";
 
@@ -266,7 +268,26 @@ TEST(Mf2, StopOnTheFullMachineEntersTheMf2Rom) {
 
 // The shipped ROM: STOP at the Ready prompt, wait for the menu, press R
 // (return). The program must carry on where it was, twice in a row.
-TEST(Mf2, ShippedRomFreezesAndReturns) {
+using Tier = subcycle::Machine::RunTier;
+class Mf2Tier : public testing::TestWithParam<Tier> {};
+
+INSTANTIATE_TEST_SUITE_P(Tiers, Mf2Tier,
+                         testing::Values(Tier::Faithful, Tier::Soldered,
+                                         Tier::Wake, Tier::Fast),
+                         [](const auto& info) {
+                           switch (info.param) {
+                             case Tier::Faithful:
+                               return "Faithful";
+                             case Tier::Soldered:
+                               return "Soldered";
+                             case Tier::Wake:
+                               return "Wake";
+                             default:
+                               return "Fast";
+                           }
+                         });
+
+TEST_P(Mf2Tier, ShippedRomFreezesAndReturns) {
   const std::vector<uint8_t> rom = read_file("rom/cpc6128.rom");
   const std::vector<uint8_t> mf2rom = read_file("rom/MF2.rom");
   if (rom.size() < 0x8000 || mf2rom.size() < 0x2000)
@@ -275,6 +296,7 @@ TEST(Mf2, ShippedRomFreezesAndReturns) {
   ASSERT_TRUE(m.build(rom.data(), rom.size()));
   m.attach_mf2_rom(mf2rom.data(), mf2rom.size());
   m.set_mf2(true);
+  m.set_run_tier(GetParam());
   for (int i = 0; i < 120; ++i) m.run_frame();
   // The visible bytes: the ROM leaves its last few instructions in the 48
   // bytes past the 25 rows of a pixel line.

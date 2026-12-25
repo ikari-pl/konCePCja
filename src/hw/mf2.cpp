@@ -216,6 +216,7 @@ void mf2_peek(const Device* dev, Mf2Regs* out) {
   const mf2_state* f = static_cast<const mf2_state*>(dev->self);
   out->plugged = f->plugged;
   out->active = f->active;
+  out->armed = f->freeze == Freeze::Armed;
   out->invisible = f->invisible;
 }
 
