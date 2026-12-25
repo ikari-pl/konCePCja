@@ -1195,7 +1195,7 @@ Export memory as Z80 assembly source.
 
 | Command | Description |
 |---------|-------------|
-| `disasm export <start> <end> [path] [--symbols]` | Export range as `.asm` source. Uses data areas for correct formatting. With `--symbols`, includes symbol labels. If path given, writes to file; otherwise returns in response. |
+| `disasm export <start> <end> [path] [--symbols]` | Export range as `.asm` source that assembles back to the same bytes. Uses data areas for correct formatting. With `--symbols`, includes symbol labels. If path given, writes to file; otherwise returns in response. |
 
 ```bash
 echo "disasm export 0x4000 0x5FFF /tmp/game.asm --symbols" | nc -w 1 localhost 6543

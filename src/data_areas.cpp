@@ -73,9 +73,15 @@ std::string DataAreaManager::format_at(uint16_t addr, const uint8_t* mem,
       break;
     }
     case DataType::WORDS: {
-      oss << "dw ";
       int const remaining_bytes =
           static_cast<int>(area->end) - static_cast<int>(addr) + 1;
+      if (remaining_bytes == 1 || mem_size == 1) {
+        // The last byte of an odd-sized area is no word.
+        oss << "db $" << std::setw(2) << static_cast<int>(mem[0]);
+        consumed = 1;
+        break;
+      }
+      oss << "dw ";
       int const word_count = std::min(remaining_bytes / 2, 4);
       for (int i = 0; i < word_count; i++) {
         size_t const off = static_cast<size_t>(i * 2);
@@ -98,7 +104,8 @@ std::string DataAreaManager::format_at(uint16_t addr, const uint8_t* mem,
       for (int i = 0; i < count; i++) {
         if (static_cast<size_t>(i) >= mem_size) break;
         uint8_t const c = mem[i];
-        if (c >= 0x20 && c < 0x7F) {
+        // A quote would end the string, so it goes out as a number.
+        if (c >= 0x20 && c < 0x7F && c != '"') {
           if (!in_string) {
             if (!first) oss << ",";
             oss << "\"";

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "koncepcja.h"
+#include "z80_disassembly.h"
 #include "z80_opcode_table.h"
 
 extern byte *membank_read[4], *membank_write[4];
@@ -846,6 +847,54 @@ TEST_F(Z80AssemblerTest, AWordNothingRefersToIsAWarning) {
   ASSERT_EQ(r.warnings.size(), 1u);
   EXPECT_EQ(r.warnings[0].line, 4);
   EXPECT_TRUE(check("nolist\nnop\nnolist\n").warnings.empty());
+}
+
+// ── Exported disassembly ──
+
+TEST_F(Z80AssemblerTest, DisassembledSourceAssemblesBackToTheSameBytes) {
+  DisassembledCode code;
+  std::vector<dword> entry_points;
+  for (int i = 0; i < g_z80_opcode_count; i++) {
+    for (byte const operand : {0x00, 0x05, 0x7F, 0x80, 0xFE}) {
+      for (word const at : {0x0000, 0x4000, 0xFF00}) {
+        auto const& op = g_z80_opcodes[i];
+        std::vector<byte> bytes;
+        int const key = z80_opcode_to_legacy_key(op);
+        if (key > 0xFFFF) bytes.push_back(static_cast<byte>(key >> 16));
+        if (key > 0xFF) bytes.push_back(static_cast<byte>((key >> 8) & 0xFF));
+        if (key > 0xFFFF) bytes.push_back(operand);  // before the opcode
+        bytes.push_back(op.opcode);
+        while (bytes.size() < op.length) bytes.push_back(operand);
+
+        memset(ram + at, 0, 8);
+        std::copy(bytes.begin(), bytes.end(), ram + at);
+        std::string const text =
+            disassembled_source(disassemble_one(at, code, entry_points));
+        memset(ram + at, 0xEE, 8);
+        auto r = assemble("org " + std::to_string(at) + "\n" + text + "\n");
+        ASSERT_TRUE(r.success) << text << ": " << r.errors[0].message;
+        ASSERT_EQ(r.bytes_written, static_cast<int>(bytes.size())) << text;
+        ASSERT_TRUE(std::equal(bytes.begin(), bytes.end(), ram + at)) << text;
+      }
+    }
+  }
+}
+
+TEST_F(Z80AssemblerTest, DisassembledSourcePutsTheTargetInTheOperand) {
+  DisassembledCode code;
+  std::vector<dword> entry_points;
+  auto source = [&](std::initializer_list<byte> bytes) {
+    memset(ram + 0x4000, 0, 8);
+    std::copy(bytes.begin(), bytes.end(), ram + 0x4000);
+    return disassembled_source(disassemble_one(0x4000, code, entry_points));
+  };
+  EXPECT_EQ(source({0x10, 0xFE}), "djnz $4000");
+  EXPECT_EQ(source({0x20, 0x02}), "jr nz,$4004");
+  EXPECT_EQ(source({0xDD, 0x36, 0xFB, 0x99}), "ld (ix-$05),$99");
+  EXPECT_EQ(source({0xFD, 0xCB, 0x80, 0xC6}), "set 0,(iy-$80)");
+  EXPECT_EQ(source({0xC3, 0x34, 0x12}), "jp $1234");
+  EXPECT_EQ(source({0xED, 0x6B, 0x34, 0x12}),
+            "db $ed,$6b,$34,$12  ; ld hl,($1234)");
 }
 
 }  // namespace

@@ -3174,7 +3174,7 @@ void DevToolsUI::render_disasm_export() {
         } else {
           auto line = disassemble_one(pos, code, entry_points);
           code.lines.insert(line);
-          std::string instr = line.instruction_;
+          std::string instr = disassembled_source(line);
           if (dex_symbols_ && !line.ref_address_string_.empty()) {
             std::string const sym = t_->symbol_at(line.ref_address_);
             if (!sym.empty()) {
@@ -3298,7 +3298,7 @@ void DevToolsUI::render_disasm_export() {
         } else {
           auto line = disassemble_one(pos, preview_code, preview_eps);
           preview_code.lines.insert(line);
-          ImGui::Text("%04X  %s", pos, line.instruction_.c_str());
+          ImGui::Text("%04X  %s", pos, disassembled_source(line).c_str());
           unsigned int const next =
               static_cast<unsigned int>(pos) + line.Size();
           if (next > 0xFFFF || next > e_addr + 1u) break;

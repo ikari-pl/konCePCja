@@ -3353,7 +3353,7 @@ std::string handle_command(const std::string& line) {
           } else {
             auto line = disassemble_one(pos, code, entry_points);
             code.lines.insert(line);
-            std::string instr = line.instruction_;
+            std::string instr = disassembled_source(line);
             // Replace hex refs with symbol names if requested
             if (with_symbols && !line.ref_address_string_.empty()) {
               std::string const sym = g_symfile.lookupAddr(line.ref_address_);

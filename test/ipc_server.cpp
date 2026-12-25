@@ -3394,6 +3394,20 @@ TEST_F(IpcServerTest, DisasmTextIsUnchanged) {
             "9009:     1805 jr $05  ; $9010\n");
 }
 
+// What `disasm export` writes assembles back in the same machine.
+TEST_F(IpcServerTest, DisasmExportAssemblesBack) {
+  send_command("mem write 0x9000 10FEDD7EFB18F9C9");
+  std::string const reply = send_command("disasm export 0x9000 0x9007");
+  ASSERT_EQ(0u, reply.find("OK\n")) << reply;
+  EXPECT_NE(std::string::npos, reply.find("  djnz $9000 ")) << reply;
+  EXPECT_NE(std::string::npos, reply.find("  jr $9000 ")) << reply;
+  g_asm_source.set(reply.substr(3));
+  send_command("mem fill 0x9000 8 00");
+  EXPECT_EQ(0u, send_command("asm assemble").find("OK bytes=8 start=9000"));
+  EXPECT_EQ(0u, send_command("mem read 0x9000 8").find("OK 10FEDD7EFB18F9C9"));
+  g_asm_source.set("");
+}
+
 namespace {
 std::string load_poke(const std::string& value_line) {
   auto const path =
