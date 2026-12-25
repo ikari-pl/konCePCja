@@ -319,6 +319,15 @@ bool is_local_host(const std::string& host) {
   return false;
 }
 
+// Whether `url` (an Origin or Referer header) is on the server the request
+// was sent to: the server's own page has the origin "http://<Host>".
+bool on_host(const std::string& url, const std::string& host) {
+  size_t const scheme = url.find("://");
+  if (scheme == std::string::npos) return false;
+  size_t const at = scheme + 3;
+  return lowercase(url.substr(at, url.find('/', at) - at)) == lowercase(host);
+}
+
 bool is_page_path(const std::string& path) {
   return path == "/" || path == "/index.html" || path == "/index.shtml" ||
          path == "/files.shtml" || path == "/roms.shtml" ||
@@ -540,6 +549,8 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
 
   req.host = header_value(raw, "host");
   req.origin = header_value(raw, "origin");
+  req.referer = header_value(raw, "referer");
+  req.user_agent = header_value(raw, "user-agent");
   req.sec_fetch_site = lowercase(header_value(raw, "sec-fetch-site"));
   req.sec_fetch_mode = lowercase(header_value(raw, "sec-fetch-mode"));
   req.sec_fetch_dest = lowercase(header_value(raw, "sec-fetch-dest"));
@@ -600,16 +611,17 @@ bool M4HttpServer::parse_request(const std::string& raw, HttpRequest& req) {
 }
 
 // Whether a page of another web site made this request. Browsers say so
-// themselves; cpcxfer, the Android app and curl send none of these headers.
+// themselves; cpcxfer, the Android app and curl send none of the headers that
+// make a request look like a browser's.
 bool M4HttpServer::from_another_site(const HttpRequest& req) {
   if (!req.host.empty() && !is_local_host(req.host)) return true;
-  // The server's own page has the origin "http://<Host>".
-  if (!req.origin.empty()) {
-    size_t const scheme = req.origin.find("://");
-    if (scheme == std::string::npos ||
-        lowercase(req.origin.substr(scheme + 3)) != lowercase(req.host))
-      return true;
-  }
+  if (!req.origin.empty() && !on_host(req.origin, req.host)) return true;
+  // Browsers send Sec-Fetch-Site only to addresses they trust, such as
+  // localhost, and Origin not with every request. What is left then is the
+  // page a browser names as the one it comes from.
+  if (req.sec_fetch_site.empty() && req.origin.empty() &&
+      req.user_agent.rfind("Mozilla/", 0) == 0)
+    return !is_page_path(req.path) && !on_host(req.referer, req.host);
   if (req.sec_fetch_site.empty() || req.sec_fetch_site == "same-origin" ||
       req.sec_fetch_site == "none")
     return false;
@@ -649,7 +661,8 @@ bool M4HttpServer::admit_request(int receive_status, const std::string& raw,
     refusal.status_text = "Forbidden";
     refusal.body =
         "Request from another web site refused. To open this server under a "
-        "host name it does not know, use its IP address.\n";
+        "host name it does not know, use its IP address. To open a file or a "
+        "command, start from the page at /.\n";
     return false;
   }
   return true;

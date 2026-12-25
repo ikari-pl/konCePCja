@@ -75,6 +75,8 @@ class M4HttpServer {
     // Who the request is addressed to and who made it (see from_another_site).
     std::string host;
     std::string origin;
+    std::string referer;
+    std::string user_agent;
     std::string sec_fetch_site;
     std::string sec_fetch_mode;
     std::string sec_fetch_dest;

@@ -573,6 +573,29 @@ TEST_F(M4HttpSiteTest, OwnPageAndToolsStillWork) {
     EXPECT_EQ(200, status_of("/sd/test.bas", h)) << h;
 }
 
+// To an address a browser does not trust it sends neither Origin nor
+// Sec-Fetch-Site with a plain GET.
+TEST_F(M4HttpSiteTest, ABrowserThatSaysLessMustComeFromOurPage) {
+  for (const std::string host : {"0.0.0.0:8080", "192.168.1.20:8080"}) {
+    const std::string browser =
+        "Host: " + host + "\r\nUser-Agent: Mozilla/5.0 (X11)\r\n";
+    for (const std::string& referer :
+         {std::string(), std::string("Referer: http://site.example/\r\n"),
+          std::string("Referer: http://192.168.1.20:80801/\r\n"),
+          "Referer: http://site.example/http://" + host + "/\r\n"}) {
+      EXPECT_EQ(403, status_of("/config.cgi?rm=/test.bas", browser + referer))
+          << host << referer;
+      EXPECT_EQ(403, status_of("/sd/test.bas", browser + referer))
+          << host << referer;
+      EXPECT_TRUE(std::filesystem::exists(sd_dir_ / "test.bas"));
+      EXPECT_EQ(200, status_of("/", browser + referer)) << host << referer;
+    }
+    EXPECT_EQ(200, status_of("/sd/test.bas",
+                             browser + "Referer: http://" + host + "/\r\n"))
+        << host;
+  }
+}
+
 // A link to the web page is followed; the page inside another site's frame is
 // not, nor is a link that asks for anything else.
 TEST_F(M4HttpSiteTest, ALinkOpensThePageOnly) {

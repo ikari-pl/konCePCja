@@ -58,7 +58,10 @@ Requests made by the pages of other web sites are refused, so a site you visit
 cannot read or change the SD folder. The server knows it is being addressed when
 the URL holds an IP address, `localhost`, a name without a dot, or a name ending
 in `.local`, `.localhost`, `.lan`, `.internal` or `.home.arpa`. Under any other
-name it answers `403 Forbidden`; use the IP address instead.
+name it answers `403 Forbidden`; use the IP address instead. In a browser that
+opens the server by an address other than `localhost` or `127.0.0.1`, start from
+the page at `/`: a file or command address typed straight into the address bar
+may be refused.
 
 == Controlling it over IPC
 

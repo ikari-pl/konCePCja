@@ -536,8 +536,9 @@ curl http://localhost:8080/sd/m4/dir.txt  # Directory listing (M4 format)
 Uploads go up to 64 MB (413 above that) and replace the target only when the
 whole body arrived and was written. Requests made by another web site's page
 get 403 (`M4HttpServer::from_another_site()`: `Host`, `Origin`,
-`Sec-Fetch-Site`); `cpcxfer`, the Android app and curl send none of the
-browser headers and pass. A new route needs no check of its own:
+`Sec-Fetch-Site`, and `Referer` when a browser's `User-Agent`, `Mozilla/...`,
+comes with neither of the last two, as on a LAN address); `cpcxfer`, the
+Android app and curl send none of the browser headers and pass. A new route needs no check of its own:
 `admit_request()` runs before routing.
 
 ### IPC Commands
