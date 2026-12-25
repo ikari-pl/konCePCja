@@ -320,7 +320,7 @@ entry added and delete a watchpoint by its row. So in a frontend:
 | `ping` | Returns `OK pong` |
 | `version` | Returns version string |
 | `help` | Lists all commands |
-| `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are written back to its own file, as an eject writes them (a disc loaded from an archive goes to a DSK beside it) |
+| `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are saved as `disk eject` saves them |
 | `pause` | Pause emulation |
 | `run` | Resume emulation. `ERR 409 pause-lease-held` if a pause lease still owns the machine |
 | `reset` | Hard reset the CPC (see the startup-window note above: before the machine is built it waits up to 1 s for it, then answers `ERR 409 machine-not-ready`) |
@@ -879,7 +879,7 @@ File-level and sector-level access to DSK disc images.
 | `disk info <A\|B> <filename>` | `OK type=basic\|binary\|protected load=XXXX exec=XXXX size=N` — AMSDOS header info |
 | `disk status <A\|B>` | `OK present=0\|1 backing=empty\|sector\|flux can_dsk=0\|1 can_scp=0\|1 can_hfe=0\|1` — same save caps the File menu uses |
 | `disk save <A\|B> <path> [dsk\|scp\|hfe]` | Write the **live FDC medium** (not a stale host `t_drive`). Default `dsk`. `ERR 409 save-format-unavailable` when caps forbid the format (flux is drive-A-only). `ERR 404 empty-drive` for `dsk` on an empty drive. `ERR 500 <reason>` on a genuine write failure (bad path, disk full, I/O error). Traversal (`..`) rejected |
-| `disk eject <A\|B>` | Unmount the drive (`dsk_eject`). No GUI confirm. Dirty media follows the File-menu flush-on-eject path: the disc's unsaved writes go back to the file it was loaded from. A disc loaded out of a `.zip` is written as a DSK beside the archive instead (`<entry name>.dsk` in the archive's directory, or `<entry name>-2.dsk`, `-3` ... when that name is taken); the archive is never written, and the new file goes on the Recent list |
+| `disk eject <A\|B>` | Unmount the drive (`dsk_eject`). No GUI confirm. Dirty media follows the File-menu flush-on-eject path: the disc's unsaved writes go back to the file it was loaded from, a flux `.scp` or `.hfe` included. The disc is saved under a free name beside that file instead (`<name>.dsk`, or `<name>-2.dsk`, `-3` ... when that name is taken; flux as `.scp` or `.hfe`) when the file is a `.zip`, is read-only, was replaced by another program since the load, or is a flux dump that cannot be written again without losing a part (`.ipf`, `.raw`, `.a2r`, two-sided dumps), and in the screenshot folder (`sdump_dir`) when nothing can be written there either or the disc never had a file. That new file goes on the Recent list and is named on the screen and in the log. A disc that can be saved nowhere (a full disk) is kept in memory and tried again every ten seconds and at exit; loading its file again puts it back in the drive. The reply is `OK` in all these cases |
 
 ### Sector Commands
 

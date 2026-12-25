@@ -1764,15 +1764,18 @@ as `EVT_MEDIA_CHANGED`. A number above 3 is `BAD_PAYLOAD`.
     was there, and no reset happens. So is the tape deck: a file that is no
     tape leaves the tape that was there (`tape_deck_insert()`).
   - **The outgoing disc keeps its writes.** A disc that was written to is
-    written back to its own file when the new one takes its place.
+    written back to its own file when the new one takes its place, or to a
+    file beside it when its own cannot take it (the rules are those of
+    `disk eject`, `docs/ipc-protocol.md`). Inserting the file that is in the
+    drive already gives the disc with its writes.
   - There is no write-protect flag. The FDC has no switch for it: a medium
     is write-protected when it has no image the FDC can write to (a flux
     dump without an overlay), and `MEDIA_INFO` says so. A flag the core
     could not honour would be a lie, so the bit is reserved (beads-uxle).
 - **`MEDIA_EJECT` (`0x0801`)** — Request: `u8 slot`, 3 reserved bytes.
   Reply: `u64 generation`. A drive with unsaved changes is written back to
-  its file first (the path the File menu's eject takes) and never raises a
-  dialog. Ejecting an empty drive or deck succeeds, and is announced like
+  its file first (the path the File menu's eject takes, a file beside it
+  when that one cannot take the disc) and never raises a dialog. Ejecting an empty drive or deck succeeds, and is announced like
   any other eject. The cartridge cannot be ejected (`BAD_PAYLOAD`): a 6128+
   does not run without one, so a cartridge is replaced, with `MEDIA_INSERT`.
 - **`MEDIA_INFO` (`0x0802`)** — anyone. Request: `u8 slot`, 3 reserved

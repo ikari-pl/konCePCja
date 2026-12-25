@@ -14,7 +14,8 @@ the sub-cycle board live in `hw/`.
 ## Key Files
 | File | Description |
 |------|-------------|
-| `main.cpp` | The only `main()`: `InitGoogleTest` then `RUN_ALL_TESTS`. |
+| `main.cpp` | The only `main()`: `InitGoogleTest` then `RUN_ALL_TESTS`, with `CPC.sdump_dir` in the temp folder so that a disc left unsaved never lands in the user's own folders. |
+| `disc_save_test.cpp` | Nothing written to a disc is lost on a re-insert, eject, swap, rebuild or exit (`src/disc_save.*` and the bridge's media swaps). |
 | `*_test.cpp` | Newer tests, named after the unit they cover (`frame_pacer_test.cpp`, `kcpc_server_test.cpp`, `remote_session_test.cpp`, ...). |
 | `<name>.cpp` (no `_test`) | Older tests that mirror a source file name (`zip.cpp`, `symfile.cpp`, `disk.cpp`, `z80_assembler.cpp`, `ipc_server.cpp`, ...). Both naming styles are in use; either is picked up. |
 | `kcpc_*_test.cpp`, `kcpc_fake_machine.h`, `kcpc_test_wire.h` | KCPC binary protocol: codec, gate, events, server, client, input. `kcpc_fake_machine.h` is the fake machine the server and client tests both run against; `kcpc_test_wire.h` holds the socket loops they share. |

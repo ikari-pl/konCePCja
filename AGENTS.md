@@ -704,7 +704,7 @@ in `src/quit_policy.h`). Non-interactive exits (IPC `quit`, SIGTERM/SIGINT,
 `-E/--exit-after`, `-B/--exit-on-break`, `-a KONCPC_EXIT`, or when
 `KONCPC_NO_DIALOGS=1` is set) never prompt and flush dirty disc/IDE images back
 to disk automatically (archive-backed discs save to `<entry>.dsk` beside the
-archive). Signals exit with `128+signo` without saving settings; a second
+archive; what goes where otherwise is in `src/disc_save.h`). Signals exit with `128+signo` without saving settings; a second
 signal kills the process immediately.
 Those same launches, `-H/--headless`, `--connect`, and
 `KONCPC_NO_UPDATE_CHECK=1` in the environment also turn the release check

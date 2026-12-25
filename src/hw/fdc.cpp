@@ -1341,6 +1341,11 @@ void fdc_media_mark_dirty_unit(const Device* dev, uint8_t unit) {
   }
 }
 
+void fdc_media_mark_unsaved_unit(const Device* dev, uint8_t unit) {
+  fdc_media* m = sel_media(static_cast<fdc_state*>(dev->self), unit ? 1 : 0);
+  if (m != nullptr && m->image != nullptr) m->dirty = true;
+}
+
 const bool* fdc_media_track_dirty(const Device* dev, int& ntracks_out) {
   const fdc_state* f = static_cast<const fdc_state*>(dev->self);
   // Only a WRITABLE flux medium (flux backing + a DSK overlay to serve written

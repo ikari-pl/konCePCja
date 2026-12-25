@@ -12,6 +12,7 @@
 
 #include "autotype.h"
 #include "koncepcja.h"
+#include "startup_manifest.h"
 #include "subcycle_bridge.h"
 
 extern t_CPC CPC;
@@ -20,7 +21,9 @@ class TestBridgeRom {
  public:
   explicit TestBridgeRom(const std::vector<unsigned char>& code)
       : dir_(std::filesystem::temp_directory_path() /
-             "koncepcja-test-bridge-rom") {
+             // Its own per process: test runs in parallel share the folder.
+             ("koncepcja-test-bridge-rom-" +
+              std::to_string(startup_manifest_self_pid()))) {
     std::filesystem::create_directories(dir_);
     std::vector<unsigned char> rom(0x8000, 0);
     for (size_t i = 0; i < code.size() && i < rom.size(); ++i) rom[i] = code[i];
