@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <thread>
@@ -40,6 +41,7 @@
 #include "gfx_finder.h"
 #include "headless_imgui.h"
 #include "hw/asic.h"
+#include "hw/flux_synth.h"
 #include "hw/probe.h"
 #include "hw_views.h"
 #include "imgui.h"
@@ -1587,6 +1589,37 @@ TEST_F(DevToolsRenderTest, DiscToolsAsksBeforeADiscLosesAnything) {
   ASSERT_TRUE(answer("Format it"));
   click(gui_, dt_);
   EXPECT_EQ(0u, files());
+}
+
+// A flux disc fills the host's sector view only when a tool pulls it, which
+// the closed Files section does not.
+TEST_F(DevToolsRenderTest, DiscToolsAsksBeforeFormattingAFluxDisc) {
+  std::filesystem::path const file =
+      std::filesystem::temp_directory_path() /
+      ("koncepcja-flux-" + std::to_string(startup_manifest_self_pid()) +
+       ".scp");
+  std::vector<uint8_t> const scp =
+      fluxsynth::scp_from_sectors(fluxsynth::amsdos_content(2));
+  std::ofstream(file, std::ios::binary)
+      .write(reinterpret_cast<const char*>(scp.data()),
+             static_cast<std::streamsize>(scp.size()));
+  LiveBoard const board;
+  dsk_eject(&driveA);
+  dt_.toggle_window("disc_tools");
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Files"));
+  click(gui_, dt_);
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format Disc"));
+  click(gui_, dt_);
+
+  load_drive_a(file.string());
+  ASSERT_EQ(0u, driveA.tracks);
+  ASSERT_TRUE(hover_item(gui_, dt_, "Disc Tools", "Format"));
+  EXPECT_EQ(0u, driveA.tracks) << "Files is open: this measures nothing";
+  click(gui_, dt_);
+  EXPECT_NE(nullptr, ImGui::GetTopMostPopupModal());
+  dsk_eject(&driveA);
+  std::error_code ec;
+  std::filesystem::remove(file, ec);
 }
 
 // The question is about the disc it was asked for: one that came into the drive

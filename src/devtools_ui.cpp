@@ -27,6 +27,7 @@
 #include "disk_format.h"
 #include "disk_sector_editor.h"
 #include "drive_sounds.h"
+#include "drive_status.h"
 #include "fileutils.h"
 #include "gfx_finder.h"
 #include "hw_views.h"
@@ -2848,8 +2849,10 @@ void DevToolsUI::render_disc_tools() {
       ImGui::SetNextItemWidth(ui_dpi_px(120));
       ImGui::Combo("Format##dt", &dt_format_, dt_format_combo_.c_str());
       ImGui::SameLine();
-      if (ImGui::Button("Format")) {
-        if (drv->tracks > 0) {
+      // Pulled first: the host view stays empty after a flux disc is loaded,
+      // and a load made while the machine is paused is still queued.
+      if (ImGui::Button("Format") && sync_pull()) {
+        if (drv->tracks > 0 || drive_medium(dt_unit).present) {
           dt_confirm_ = DiscConfirm::Format;
           dt_confirm_media_ = {dt_drive_, dsk_media_generation(dt_unit)};
           ask_confirm = true;
