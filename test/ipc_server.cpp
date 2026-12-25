@@ -798,8 +798,6 @@ TEST_F(IpcServerTest, AnHttpRequestLinePastTheLineCapIsRefusedToo) {
   EXPECT_EQ(std::string::npos, reply.find("OK pong")) << reply;
 }
 
-// Not the fixture: these start and stop servers of their own, while the
-// fixture's server is down.
 TEST_F(IpcServerTest, CommandsWaitForTheStart) {
   struct Release {
     ~Release() { ipc_release_commands(); }
@@ -825,25 +823,6 @@ TEST_F(IpcServerTest, CommandsWaitForTheStart) {
   client.join();
   EXPECT_OK(reply);
   EXPECT_EQ(0x55, memory[1][0]);
-}
-
-TEST_F(IpcServerTest, StoppingTheServerEndsTheWaitForTheStart) {
-  struct Release {
-    ~Release() { ipc_release_commands(); }
-  } const release;
-  ipc_hold_commands(std::chrono::seconds(30));
-  std::string reply;
-  std::thread client([&] { reply = send_command("regs"); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  auto const asked = std::chrono::steady_clock::now();
-  server.stop();
-  EXPECT_LT(std::chrono::steady_clock::now() - asked, std::chrono::seconds(5));
-  client.join();
-  EXPECT_EQ("ERR 503 shutting-down\n", reply);
-  server.start();
-  for (int i = 0; i < 200 && send_command("ping").rfind("OK", 0) != 0; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  }
 }
 
 TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
@@ -1013,6 +992,45 @@ TEST_F(IpcServerLifecycle, StopInterruptsWindowStartup) {
   auto const start = std::chrono::steady_clock::now();
   server.stop();
   EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+}
+
+TEST_F(IpcServerLifecycle, StoppingTheServerEndsTheWaitForTheStart) {
+  struct Release {
+    ~Release() { ipc_release_commands(); }
+  } const release;
+  ipc_hold_commands(std::chrono::seconds(30));
+  KoncepcjaIpcServer server;
+  server.start();
+  int const port = wait_for_port(server);
+  ASSERT_GT(port, 0);
+  IpcTestClient client(port);
+  ASSERT_TRUE(client.connected());
+  ASSERT_TRUE(client.send("ping; regs\n"));
+  // The pong says the server has the line, so `regs` is what it does next.
+  ASSERT_EQ("OK pong\n", client.read_lines(1, 5000));
+  EXPECT_EQ("", client.read_lines(1, 100));
+  auto const asked = std::chrono::steady_clock::now();
+  server.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - asked, std::chrono::seconds(5));
+  EXPECT_EQ("ERR 503 shutting-down\n", client.read_lines(1, 5000));
+}
+
+TEST_F(IpcServerLifecycle, AStoppedServerHasNoPortUntilItListensAgain) {
+  KoncepcjaIpcServer server;
+  EXPECT_EQ(0, server.port());
+  for (int round = 0; round < 2; round++) {
+    server.start();
+    int const port = wait_for_port(server);
+    ASSERT_GT(port, 0);
+    {
+      IpcTestClient client(port);
+      ASSERT_TRUE(client.connected()) << "a published port must be listening";
+      ASSERT_TRUE(client.send("ping\n"));
+      EXPECT_EQ("OK pong\n", client.read_lines(1, 5000));
+    }
+    server.stop();
+    EXPECT_EQ(0, server.port());
+  }
 }
 
 TEST_F(IpcServerLifecycle, StopDoesNotWaitOutAnIdleClient) {

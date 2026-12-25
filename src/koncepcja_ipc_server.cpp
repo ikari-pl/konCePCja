@@ -7457,6 +7457,9 @@ void KoncepcjaIpcServer::stop() {
     g_ipc_window.publish(false);
   }
   if (server_thread.joinable()) server_thread.join();
+  // port() is how a caller learns that the server listens: after a restart the
+  // old number would say so before the new listener is up.
+  actual_port.store(0);
   if (g_ipc_instance == this) {
     g_ipc_instance = nullptr;
     z80_set_breakpoint_hit_hook(nullptr);
