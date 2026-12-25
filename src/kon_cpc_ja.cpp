@@ -3119,7 +3119,7 @@ void controller_apply_bit(int slot, unsigned bit, bool pressed) {
 
 // The controller's menu button opens the menu and closes it again, so a player
 // with a gamepad and no keyboard is never stuck in it.
-void controller_menu_button() {
+static void controller_menu_button() {
   if (imgui_state.show_menu) {
     imgui_state.show_menu = false;
     if (!imgui_state.show_options && !imgui_state.show_quit_confirm) cpc_run();
