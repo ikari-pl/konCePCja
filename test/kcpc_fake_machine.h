@@ -153,6 +153,7 @@ struct FakeWrites {
 struct FakeRun {
   void attach(kcpc::ServerConfig& c, kcpc::Server& server) {
     c.run_state = [this](kcpc::Stamp& stamp, bool& walk_active) {
+      if (refuse_run_state.exchange(false)) return Status::kBusy;
       stamp = {55, paused.load()};
       walk_active = walking.load();
       return Status::kOk;
@@ -205,6 +206,7 @@ struct FakeRun {
   }
 
   std::atomic<Status> refuse{Status::kOk};
+  std::atomic<bool> refuse_run_state{false};  // the next RUN_STATE, once
   std::atomic<bool> paused{false};
   std::atomic<bool> walking{false};
   std::atomic<bool> post_from_request{false};
