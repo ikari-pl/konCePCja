@@ -260,22 +260,20 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
     // like `config apply` / Options Apply.
     CpcPauseLease lease;
     if (!lease.idle()) return z80_not_idle(lease);
-    unsigned int const old_model = CPC.model;
-    unsigned int const old_ram = CPC.ram_size;
+    ConfigProfile const before = config_profile_of(CPC);
+    std::string const name_before = g_profile_manager.current();
 
     auto err = g_profile_manager.load(parts[2]);
     if (!err.empty()) {
       lease.restore_run_state();
       return "ERR " + err + "\n";
     }
+    // The profile names the model, so an older staged `config set model` is
+    // off: ipc_drain_rebuild would build that one instead.
+    int const staged_model = g_pending_model.exchange(-1);
 
-    bool const needs_rebuild =
-        CPC.model != old_model || CPC.ram_size != old_ram;
-    if (needs_rebuild) {
-      // Drop any staged `config set model` — the profile already wrote
-      // the live CPC.model, and ipc_drain_rebuild would otherwise
-      // overwrite it with a stale pending value.
-      g_pending_model.store(-1);
+    MachineBuild const built = cpc_machine_build();
+    if (CPC.model != built.model || CPC.ram_size != built.ram_size) {
       // The rebuild takes a lease of its own on the main thread, which
       // would wait for this one to let go of the machine (beads-nhfy).
       std::string rebuild_err;
@@ -283,27 +281,28 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
           lease.lend([&] { rebuild_err = ipc_request_rebuild_and_wait(); });
       if (!rebuild_err.empty()) {
         // An in-flight rebuild may still finish after 504
-        // rebuild-still-running. Leave the target identity in CPC.*
-        // and stay paused so we do not lie about a machine the drain
-        // is still building. Restore identity only when the rebuild
-        // completed as a failure.
+        // rebuild-still-running. Leave the profile in CPC.* and stay paused
+        // so we do not lie about a machine the drain is still building.
         const bool in_flight =
             rebuild_err.find("rebuild-still-running") != std::string::npos;
-        if (!in_flight) {
-          // Not while another holder has the machine: the board reads
-          // CPC.model.
-          if (held_again) {
-            CPC.model = old_model;
-            CPC.ram_size = old_ram;
-          }
-          lease.restore_run_state();
+        // A failure leaves nothing of the profile, but not while another
+        // holder has the machine: the board reads CPC.model.
+        if (!in_flight && held_again) {
+          config_profile_apply(before, CPC);
+          audio_apply_volume();
+          g_profile_manager.set_current(name_before);
+          g_pending_model.store(staged_model);
+        } else {
+          tell_settings_profile(parts[2]);
         }
+        if (!in_flight) lease.restore_run_state();
         return rebuild_err;
       }
     } else {
       update_cpc_speed();
       if (CPC.InputMapper) CPC.InputMapper->set_joystick_emulation();
     }
+    tell_settings_profile(parts[2]);
 
     // Inner rebuild saw us already paused (outer lease), so it left the
     // machine stopped. Soft loads also stay paused under the lease.

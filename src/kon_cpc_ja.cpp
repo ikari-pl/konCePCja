@@ -1353,7 +1353,6 @@ int emulator_init() {
   return 0;
 }
 
-namespace {
 void emulator_shutdown() {
   // Unpublish before freeing: doCleanUp stops the IPC/telnet/M4-HTTP servers
   // before this runs, so no command can land in between; the unpublish here
@@ -1394,8 +1393,10 @@ void emulator_shutdown() {
   pbGPBuffer = nullptr;
 }
 
+namespace {
 std::atomic<CpcMachineRebuiltHook> g_machine_rebuilt_hook{nullptr};
 
+std::mutex s_machine_build_mutex;
 MachineBuild s_machine_build;
 
 // The board for the memory emulator_init() has set up.
@@ -1411,9 +1412,13 @@ bool start_board() {
 }
 }  // namespace
 
-const MachineBuild& cpc_machine_build() { return s_machine_build; }
+MachineBuild cpc_machine_build() {
+  std::scoped_lock const lock(s_machine_build_mutex);
+  return s_machine_build;
+}
 
 void cpc_note_machine_build(const MachineBuild& build) {
+  std::scoped_lock const lock(s_machine_build_mutex);
   s_machine_build = build;
 }
 
@@ -1434,6 +1439,10 @@ int koncpc_rebuild_machine() {
     return ERR_Z80_NOT_IDLE;
   }
   subcycle_bridge_stop();
+  // No machine from here until start_board() notes the new one.
+  MachineBuild none = cpc_machine_build();
+  none.ram_size = 0;
+  cpc_note_machine_build(none);
   // Serial backends are raw callback contexts in the Machine. Replace them
   // only after the bridge has been stopped, then let bridge_start() attach the
   // new backend. Every rebuild lands here, including ones triggered by an

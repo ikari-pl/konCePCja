@@ -4560,6 +4560,53 @@ def test_profile_load_rebuilds_machine():
         return True
 
 
+def test_profile_load_compares_with_the_built_machine():
+    """profile load rebuilds for what was built, not for what is staged.
+
+    With the profile's RAM size already staged by `config set`, and after a
+    rebuild that failed, it answered OK and built nothing.
+    """
+    print("Running profile-load against the built machine test...")
+
+    romdir = make_test_rom({})
+    rom = os.path.join(romdir, 'cpc6128.rom')
+    try:
+        with EmulatorRunner() as emu:
+            if not emu.start('-O', f'rom.rom_path={romdir}', '-O',
+                             'system.model=2', '-O', 'system.ram_size=256'):
+                print("FAIL: Could not start emulator")
+                return False
+            ipc = emu.ipc
+
+            def expect(command: str, wanted: str) -> bool:
+                _, resp = ipc.send_command(command)
+                if not resp.strip().startswith(wanted):
+                    print(f"FAIL: {command}: {resp!r}, wanted {wanted!r}")
+                    return False
+                return True
+
+            if not (expect('config set ram_size 128', 'OK')
+                    and expect('profile load cpc6128', 'OK')
+                    and expect('config get ram_size', 'OK 128')):
+                return False
+            _, resp = ipc.send_command('config get ram_size')
+            if 'pending' in resp:
+                print(f"FAIL: the RAM was not built: {resp!r}")
+                return False
+
+            os.rename(rom, rom + '.away')
+            if not expect('config apply', 'ERR 500 rebuild-failed'):
+                return False
+            os.rename(rom + '.away', rom)
+            if not (expect('profile load cpc6128', 'OK')
+                    and expect('reset', 'OK')):
+                return False
+            print("PASS: profile load compares with the built machine")
+            return True
+    finally:
+        shutil.rmtree(romdir, ignore_errors=True)
+
+
 def test_disk_live_put_cat():
     """Live FDC is authoritative for IPC disk put/cat (beads-csl7.1 / lly6).
 
@@ -7005,6 +7052,7 @@ def main():
         test_cartridge_hotload_reattaches,
         test_cart_status_reports_the_block,
         test_profile_load_rebuilds_machine,
+        test_profile_load_compares_with_the_built_machine,
         test_profile_load_missing_keeps_running,
         test_disk_live_put_cat,
         test_disk_put_basic_listing_runs,

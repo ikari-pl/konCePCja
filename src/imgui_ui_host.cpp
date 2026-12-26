@@ -17,6 +17,7 @@
 #include <string>
 
 #include "command_palette.h"
+#include "config_profile.h"
 #include "crtc_types.h"
 #include "devtools_ui.h"
 #include "imgui.h"
@@ -25,6 +26,7 @@
 #include "imgui_impl_sdlrenderer3.h"
 #include "imgui_ui.h"
 #include "koncepcja.h"  // koncpc_config_sidecar_file
+#include "log.h"
 #include "m4board.h"
 #include "menu_bridge.h"
 #include "video_gpu.h"
@@ -290,11 +292,22 @@ void ImGuiUiHost::settings_baseline_set(SettingsNumber which, int value) {
   }
 }
 
+void ImGuiUiHost::settings_baseline_set_profile(const std::string& name) {
+  if (imgui_state.show_options) {
+    // Only what the profile names: the rest of CPC may be edits.
+    if (auto const err =
+            g_profile_manager.overlay(name, imgui_state.old_cpc_settings);
+        !err.empty()) {
+      LOG_ERROR("Settings: profile " << name << ": " << err);
+    }
+  }
+}
+
 void ImGuiUiHost::settings_machine_rebuilt() {
   if (!imgui_state.show_options) return;
   // Cancel keeps this machine: what it was built with, edits included, and the
   // chip that belongs in it.
-  MachineBuild const& built = cpc_machine_build();
+  MachineBuild const built = cpc_machine_build();
   t_CPC& old = imgui_state.old_cpc_settings;
   old.model = built.model;
   old.ram_size = built.ram_size;

@@ -4019,6 +4019,26 @@ void restore_rom_slots(const t_CPC& old) {
   lease.restore_run_state();
 }
 
+// Settings edits a copy of `live`. A client changed it meanwhile: the copy
+// follows, unless it holds an edit, and Cancel or an edit of something else
+// undoes nothing.
+template <class T>
+void follow_live(T& seen, T& edited, const T& live) {
+  if (live == seen) return;
+  if (edited == seen) edited = live;
+  seen = live;
+}
+void follow_live(SerialConfig& seen, SerialConfig& edited,
+                 const SerialConfig& live) {
+  auto const fields = [&](auto... field) {
+    (follow_live(seen.*field, edited.*field, live.*field), ...);
+  };
+  fields(&SerialConfig::enabled, &SerialConfig::backend_type,
+         &SerialConfig::input_file, &SerialConfig::output_file,
+         &SerialConfig::device_path, &SerialConfig::tcp_host,
+         &SerialConfig::tcp_port, &SerialConfig::baud_rate);
+}
+
 // Mouse mode needs the pointer, which the window must not take while Settings
 // is open: the mode is chosen there and the pointer goes with Apply or Save.
 void capture_pointer(bool capture) {
@@ -4040,6 +4060,8 @@ void imgui_render_options() {
   static bool menu_seen = false;
   // What the Escape key would have closed when it was pressed.
   static bool escape_is_taken = false;
+  // An Apply that failed left no machine and a stop nobody asked for.
+  static bool run_when_built = false;
   // Height of the notices and buttons under the tabs, as last drawn.
   static float footer_h = 0.0f;
   // Peripheral enable flags that Options only ever captures-on-open and
@@ -4083,6 +4105,7 @@ void imgui_render_options() {
     old_symbiface = g_symbiface.enabled;
     menu_seen = false;
     escape_is_taken = false;
+    run_when_built = false;
     footer_h = ImGui::GetFrameHeightWithSpacing() * 2.0f;
     capture_toggle_values(kPeripheralToggles, old_peripheral_toggles,
                           kPeripheralToggleCount);
@@ -4090,6 +4113,12 @@ void imgui_render_options() {
     edited_serial_config = old_serial_config;
     first_open = false;
   }
+  follow_live(old_m4_sd_path, imgui_state.options_m4_sd_path,
+              g_m4board.sd_root_path.get());
+  follow_live(old_m4_rom_slot, imgui_state.options_m4_rom_slot,
+              g_m4board.rom_slot);
+  follow_live(old_serial_config, edited_serial_config,
+              g_serial_interface.get_config());
   if (imgui_state.show_menu) {
     menu_seen = true;
   } else if (!g_emu_paused.load(std::memory_order_acquire)) {
@@ -5247,8 +5276,25 @@ void imgui_render_options() {
   // pause of an F1 menu that closed meanwhile; a breakpoint's stop stays.
   auto close_options = [] {
     imgui_state.show_options = false;
-    if (menu_seen && !imgui_state.show_menu) cpc_run();
+    bool const menu_closed = menu_seen && !imgui_state.show_menu;
+    if ((menu_closed || run_when_built) && cpc_machine_build().ram_size != 0) {
+      cpc_run();
+    }
     first_open = true;
+  };
+
+  // False, and said, when it failed.
+  auto rebuild = [] {
+    bool const running = !g_emu_paused.load(std::memory_order_acquire);
+    int const rc = koncpc_rebuild_machine();
+    if (rc == 0) return true;
+    // A half-built machine — a missing ROM, say — must not be reported as
+    // success and must not be resumed.
+    if (rc != ERR_Z80_NOT_IDLE && running) run_when_built = true;
+    imgui_toast_error(rebuild_failure_text(
+        rc,
+        "Could not rebuild the CPC with these settings; check the ROM paths"));
+    return false;
   };
 
   // One commit path for both buttons; `save_to_file` is the only difference.
@@ -5258,26 +5304,23 @@ void imgui_render_options() {
       g_m4board.sd_root_path = imgui_state.options_m4_sd_path;
       g_m4board.rom_slot = imgui_state.options_m4_rom_slot;
     }
-    SerialConfig const previous_serial = g_serial_interface.get_config();
-    g_serial_interface.set_config(edited_serial_config);
-    int const rc = needs_restart ? koncpc_rebuild_machine() : 0;
-    if (rc != 0) {
-      g_serial_interface.set_config(previous_serial);
+    if (serial_config_changed) {
+      g_serial_interface.set_config(edited_serial_config);
+    }
+    if (needs_restart && !rebuild()) {
+      if (serial_config_changed) {
+        g_serial_interface.set_config(old_serial_config);
+      }
       if (m4_setup_changed) {
         g_m4board.sd_root_path = old_m4_sd_path;
         g_m4board.rom_slot = old_m4_rom_slot;
       }
-      // A refusal (Z80 thread stuck) returned before the bridge was stopped:
-      // the old backend is still wired into the live machine, so it must not
-      // be replaced. Any other failure happened after the teardown and needs
-      // the previous backend reopened.
-      if (rc != ERR_Z80_NOT_IDLE) g_serial_interface.apply_config();
-      // A half-built machine — a missing ROM, say — must not be reported as
-      // success and must not be resumed. Leave the dialog open on it.
-      imgui_toast_error(rebuild_failure_text(
-          rc,
-          "Could not rebuild the CPC with these settings; check the ROM "
-          "paths"));
+      // A failure after the teardown opened the new backend: back to the old
+      // one. A refusal (Z80 thread stuck) opened none, and the live machine
+      // keeps its own. The dialog stays open.
+      if (!g_serial_interface.config_applied()) {
+        g_serial_interface.apply_config();
+      }
       return;
     }
     if (CPC.printer != old_cpc.printer && !koncpc_apply_printer_setting()) {
@@ -5363,7 +5406,6 @@ void imgui_render_options() {
     restore_toggle_values(kPeripheralToggles, old_peripheral_toggles,
                           kPeripheralToggleCount);
     edited_serial_config = old_serial_config;
-    g_serial_interface.set_config(old_serial_config);
     // Revert video plugin if it was changed live
     if (plan.reinit_video) imgui_state.video_reinit_pending = true;
     video_set_palette();
@@ -5372,6 +5414,8 @@ void imgui_render_options() {
       audio_enable();
     else
       audio_pause();
+    // An Apply that failed took the machine down; these settings had one.
+    if (cpc_machine_build().ram_size == 0) rebuild();
     close_options();
     koncpc_mru_save_deferred();
   };

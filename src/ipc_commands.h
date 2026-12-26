@@ -128,6 +128,8 @@ extern std::atomic<int> g_pending_model;
 bool is_window_key(const std::string& key);
 // An empty string on success, else the reply that says why not.
 std::string ipc_request_rebuild_and_wait();
+// A profile went into the settings: an open Settings dialog's Cancel keeps it.
+void tell_settings_profile(const std::string& name);
 enum class IpcConfigSaveResult : uint8_t {
   Ok,
   Failed,

@@ -25,6 +25,7 @@
 
 #include "asm_source.h"
 #include "autotype.h"
+#include "config_profile.h"
 #include "cpc_key_tables.h"
 #include "devtools_ui.h"
 #include "emu_frame.h"
@@ -2511,6 +2512,104 @@ TEST_F(IpcServerTest, SettingsCancelKeepsTheMixAClientSet) {
   imgui_state.old_cpc_settings = saved_old;
   CPC.snd_stereo_width = saved_width;
   CPC.snd_channel_b = saved_centre;
+}
+
+// `profile load` against what is staged, built and open in Settings.
+class IpcProfileLoadTest : public IpcServerTest {
+ protected:
+  void SetUp() override {
+    IpcServerTest::SetUp();
+    ipc_drain_input();
+    dir_ = std::filesystem::temp_directory_path() / "koncepcja-ipc-profile";
+    std::filesystem::create_directories(dir_);
+    g_profile_manager.set_profile_dir(dir_.string());
+    CPC.model = 2;
+    CPC.ram_size = 128;
+    CPC.speed = 4;
+    CPC.snd_volume = 80;
+    cpc_note_machine_build({CPC.model, CPC.ram_size, CPC.keyboard, false});
+    ConfigProfile profile;
+    profile.speed = 8;
+    profile.snd_volume = 20;
+    write("same", profile);
+    profile.ram_size = 512;
+    write("big", profile);
+    // No main loop: a rebuild that is asked for is refused at once.
+    ipc_main_thread_work_ended();
+  }
+  void TearDown() override {
+    ipc_main_thread_work_begins();
+    send_command("config set model " + std::to_string(saved_cpc_.model));
+    CPC = saved_cpc_;
+    imgui_state = saved_state_;
+    cpc_note_machine_build(saved_build_);
+    g_profile_manager.set_profile_dir("");
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+    IpcServerTest::TearDown();
+  }
+  void write(const std::string& name, const ConfigProfile& profile) {
+    ASSERT_EQ("", ConfigProfileManager::write_profile(
+                      (dir_ / (name + ".kpf")).string(), profile));
+  }
+
+  static constexpr const char* kRebuildAsked = "ERR 503 shutting-down\n";
+  std::filesystem::path dir_;
+  t_CPC saved_cpc_ = CPC;
+  ImGuiUIState saved_state_ = imgui_state;
+  MachineBuild saved_build_ = cpc_machine_build();
+};
+
+TEST_F(IpcProfileLoadTest, RebuildsForARamSizeOrModelAlreadyStaged) {
+  EXPECT_OK(send_command("profile load same"));
+  EXPECT_OK(send_command("config set ram_size 512"));
+  EXPECT_EQ(kRebuildAsked, send_command("profile load big"));
+
+  CPC.ram_size = 128;
+  CPC.model = 3;  // an edit in Settings, not applied
+  EXPECT_EQ(kRebuildAsked, send_command("profile load 6128plus"));
+
+  // The profile names the model, so an older staged one is off.
+  CPC.model = 2;
+  EXPECT_OK(send_command("config set model 0"));
+  EXPECT_OK(send_command("profile load same"));
+  EXPECT_EQ("OK 2\n", send_command("config get model"));
+}
+
+TEST_F(IpcProfileLoadTest, AFailedRebuildLeavesNothingOfTheProfile) {
+  EXPECT_OK(send_command("profile load same"));
+  CPC.speed = 5;
+  EXPECT_OK(send_command("config set model 0"));
+  EXPECT_EQ(kRebuildAsked, send_command("profile load big"));
+  EXPECT_EQ(128u, CPC.ram_size);
+  EXPECT_EQ(5u, CPC.speed);
+  EXPECT_EQ("OK same\n", send_command("profile current"));
+  EXPECT_EQ("OK 2 pending=0\n", send_command("config get model"));
+}
+
+TEST_F(IpcProfileLoadTest, SettingsCancelKeepsTheProfile) {
+  imgui_state.show_options = true;
+  imgui_state.old_cpc_settings = CPC;
+  imgui_state.old_cpc_settings.printer = 1;
+  EXPECT_OK(send_command("profile load same"));
+  ipc_drain_input();
+  t_CPC const& old = imgui_state.old_cpc_settings;
+  EXPECT_EQ(8u, old.speed);
+  EXPECT_EQ(20u, old.snd_volume);
+  EXPECT_EQ(1u, old.printer) << "not the profile's";
+  CPC.speed = 6;  // an edit in Settings, which this profile does not name
+  EXPECT_OK(send_command("profile load cpc6128"));
+  ipc_drain_input();
+  EXPECT_EQ(8u, old.speed);
+
+  // The later of two changes in one frame is the one that stays.
+  EXPECT_OK(send_command("config set ram_size 512"));
+  EXPECT_OK(send_command("config set ram_size 128"));
+  EXPECT_OK(send_command("config set ram_size 256"));
+  CPC.ram_size = 128;
+  EXPECT_OK(send_command("profile load same"));
+  ipc_drain_input();
+  EXPECT_EQ(128u, old.ram_size);
 }
 
 TEST_F(IpcServerTest, SettingsCancelKeepsTheMachineAClientChose) {

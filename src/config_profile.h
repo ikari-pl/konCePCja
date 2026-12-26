@@ -18,6 +18,12 @@ struct ConfigProfile {
   unsigned int keyboard_support_mode = 0;
 };
 
+struct t_CPC;
+// The settings a profile holds, taken from `cpc`, and put into it. Whoever puts
+// them into the running CPC sees to the rebuild and the volume.
+ConfigProfile config_profile_of(const t_CPC& cpc);
+void config_profile_apply(const ConfigProfile& p, t_CPC& cpc);
+
 class ConfigProfileManager {
  public:
   // Set the directory where profiles are stored (for testing)
@@ -25,6 +31,9 @@ class ConfigProfileManager {
 
   std::vector<std::string> list() const;
   std::string current() const;
+  void set_current(const std::string& name) { current_name_ = name; }
+  // Puts the settings the profile names into `cpc`; "" or what went wrong.
+  std::string overlay(const std::string& name, t_CPC& cpc) const;
   std::string load(const std::string& name);
   // Pure state application into the global CPC struct — no pause, no
   // emulator_init/rebuild. Runtime callers (IPC `profile load`, any future UI

@@ -4,9 +4,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "argparse.h"
@@ -19,10 +21,13 @@
 #include "imgui_ui.h"
 #include "imgui_ui_host.h"
 #include "ipc_mru.h"
+#include "keyboard.h"
 #include "koncepcja.h"
 #include "m4board.h"
 #include "menu_bridge.h"
+#include "serial_interface.h"
 #include "stuck_z80_thread.h"
+#include "subcycle_bridge.h"
 #include "symbiface.h"
 #include "video_plugin.h"
 
@@ -30,6 +35,9 @@ extern t_CPC CPC;
 extern t_CRTC CRTC;
 extern video_plugin* vid_plugin;
 extern byte* memmap_ROM[256];
+extern byte* membank_read[4];
+extern byte* pbRAM;
+extern byte* membank_write[4];
 extern bool g_config_loaded;
 extern CapriceArgs args;
 
@@ -361,6 +369,110 @@ TEST_F(SettingsRenderTest, ApplyRebuildsForWhatWasStagedBeforeOpening) {
   CPC.ram_size = 128;
   g_m4board.enabled = !g_m4board.enabled;
   EXPECT_TRUE(apply_is_refused()) << "the M4";
+}
+
+// A client's `serial config set` and `config set m4_sd_path` while Settings is
+// open: no button puts the old values back, and an edit of another field does
+// not take them along.
+TEST_F(SettingsRenderTest, NoButtonUndoesWhatAClientSetMeanwhile) {
+  SerialConfig const saved = g_serial_interface.get_config();
+  g_m4board.enabled = false;
+  note_build();
+  for (char const* const button : {"Cancel", "Apply"}) {
+    SCOPED_TRACE(button);
+    press("Cancel");
+    g_serial_interface.set_config(SerialConfig{});
+    g_m4board.sd_root_path = "old";
+    g_m4board.rom_slot = 6;
+    imgui_state.show_options = true;
+    draw(3);
+
+    SerialConfig client;
+    client.baud_rate = 19200;
+    g_serial_interface.set_config(client);
+    g_m4board.sd_root_path = "client";
+    draw();
+    imgui_state.options_m4_rom_slot = 7;
+    imgui_state.toasts.clear();
+    press(button);
+    EXPECT_TRUE(imgui_state.toasts.empty()) << "nothing to rebuild";
+    EXPECT_FALSE(imgui_state.show_options);
+    EXPECT_EQ(19200u, g_serial_interface.get_config().baud_rate);
+    EXPECT_EQ("client", g_m4board.sd_root_path.get());
+    EXPECT_EQ(std::string_view(button) == "Apply" ? 7 : 6, g_m4board.rom_slot);
+  }
+  g_serial_interface.set_config(saved);
+}
+
+// Real rebuilds: one fails for want of a ROM, after the old machine is gone.
+class SettingsRebuildTest : public SettingsRenderTest {
+ protected:
+  void SetUp() override {
+    if (!std::filesystem::exists("rom/cpc6128.rom")) {
+      GTEST_SKIP() << "run from the source folder";
+    }
+    std::copy_n(membank_read, 4, banks_read_);
+    std::copy_n(membank_write, 4, banks_write_);
+    SettingsRenderTest::SetUp();
+    press("Cancel");
+    for (std::string& rom : CPC.rom_file) rom.clear();
+    CPC.mf2 = 0;
+    g_m4board.enabled = false;
+    CPC.rom_path = "rom";
+    CPC.resources_path = "resources";
+    CPC.InputMapper = &mapper_;
+    ASSERT_EQ(0, emulator_init());
+    ASSERT_TRUE(subcycle_bridge_start(pbRAM, cpc_host_ram_bytes()));
+    note_build();
+    imgui_state.show_options = true;
+    draw(3);
+
+    CPC.model = 1;
+    CPC.rom_path = dir_.string();  // no cpc664.rom here
+    imgui_state.toasts.clear();
+    press("Apply");
+    ASSERT_FALSE(imgui_state.toasts.empty());
+    ASSERT_TRUE(imgui_state.show_options);
+    ASSERT_FALSE(subcycle_bridge_active());
+    imgui_state.toasts.clear();
+  }
+  void TearDown() override {
+    if (IsSkipped()) return;
+    SettingsRenderTest::TearDown();
+    subcycle_bridge_stop();
+    emulator_shutdown();
+    std::copy_n(banks_read_, 4, membank_read);
+    std::copy_n(banks_write_, 4, membank_write);
+  }
+
+  InputMapper mapper_{&CPC};
+  byte* banks_read_[4] = {};
+  byte* banks_write_[4] = {};
+};
+
+TEST_F(SettingsRebuildTest, ApplyOfTheOldModelBuildsItAgain) {
+  CPC.rom_path = "rom";
+  CPC.model = 2;
+  press("Apply");
+  EXPECT_FALSE(imgui_state.show_options);
+  EXPECT_TRUE(subcycle_bridge_active());
+  EXPECT_FALSE(CPC.paused) << "it ran before the rebuild that failed";
+}
+
+TEST_F(SettingsRebuildTest, CancelBuildsTheOldMachineAgain) {
+  CPC.rom_path = "rom";
+  press("Cancel");
+  EXPECT_EQ(2u, CPC.model);
+  EXPECT_FALSE(imgui_state.show_options);
+  EXPECT_TRUE(subcycle_bridge_active());
+  EXPECT_FALSE(CPC.paused);
+}
+
+TEST_F(SettingsRebuildTest, CancelSaysThatTheOldMachineCannotBeBuilt) {
+  press("Cancel");
+  EXPECT_FALSE(imgui_state.toasts.empty());
+  EXPECT_FALSE(subcycle_bridge_active());
+  EXPECT_TRUE(CPC.paused);
 }
 
 TEST_F(SettingsRenderTest, ClosingLeavesABreakpointStopAlone) {

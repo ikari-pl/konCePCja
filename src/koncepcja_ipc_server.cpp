@@ -377,28 +377,36 @@ void ipc_publish_host_keymap(const std::string& layout,
   g_ipc_keymap.resources_path = resources_path;
 }
 
-// What `config set` made of the values Settings ▸ Cancel would put back, for
-// the baseline of an open Settings dialog, which only the main thread may
-// touch.
+// What clients made of the values Settings ▸ Cancel would put back, for the
+// baseline of an open Settings dialog, which only the main thread may touch:
+// the calls to make there, in the order the changes were made.
 namespace {
-constexpr int kNoNews = -1;
-struct SettingsNews {
-  std::array<std::atomic<int>, static_cast<size_t>(SettingsNumber::Count)> set;
-  SettingsNews() {
-    for (auto& value : set) value.store(kNoNews);
+std::mutex g_settings_news_mutex;
+std::vector<std::function<void()>> g_settings_news;
+
+void tell_settings(std::function<void()> news) {
+  std::scoped_lock const lock(g_settings_news_mutex);
+  g_settings_news.push_back(std::move(news));
+}
+void tell_settings(SettingsNumber which, int value) {
+  tell_settings(
+      [which, value] { ui_host().settings_baseline_set(which, value); });
+}
+void drain_settings_news() {
+  std::vector<std::function<void()>> news;
+  {
+    std::scoped_lock const lock(g_settings_news_mutex);
+    news.swap(g_settings_news);
   }
-  void tell(SettingsNumber which, int value) {
-    set[static_cast<size_t>(which)].store(value);
-  }
-  void drain() {
-    for (size_t i = 0; i < set.size(); ++i) {
-      if (int const v = set[i].exchange(kNoNews); v != kNoNews)
-        ui_host().settings_baseline_set(static_cast<SettingsNumber>(i), v);
-    }
-  }
-};
-SettingsNews g_settings_news;
+  for (auto const& tell : news) tell();
+}
 }  // namespace
+
+namespace ipc_commands {
+void tell_settings_profile(const std::string& name) {
+  tell_settings([name] { ui_host().settings_baseline_set_profile(name); });
+}
+}  // namespace ipc_commands
 
 // Window state — the main window's live geometry, published by the drain
 // every frame so `config get window|fullscreen` can answer without touching
@@ -530,7 +538,7 @@ std::chrono::milliseconds ipc_wait_vbl_default_timeout(int count) {
 static void ipc_drain_rebuild() {
   g_rebuild_request.drain([] {
     // What was set before the request is older than the rebuild.
-    g_settings_news.drain();
+    drain_settings_news();
     // Commit the staged model only for this attempt. On failure, restore both
     // CPC.model and g_pending_model so `config get model` still shows
     // pending=<n> and a bare `config apply` retries the same change.
@@ -833,7 +841,7 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
         m->set_crtc_type(static_cast<uint8_t>(t));
     });
     if (!changed) return IpcConfigStatus::NotIdle;
-    g_settings_news.tell(SettingsNumber::CrtcType, t);
+    tell_settings(SettingsNumber::CrtcType, t);
     return IpcConfigStatus::Ok;
   }
   if (key == "ram_size") {
@@ -844,7 +852,7 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
       return IpcConfigStatus::BadValue;
     }
     CPC.ram_size = static_cast<unsigned int>(sz);
-    g_settings_news.tell(SettingsNumber::RamSize, sz);
+    tell_settings(SettingsNumber::RamSize, sz);
     effect = IpcConfigEffect::Staged;
     note = "apply required";
     return IpcConfigStatus::Ok;
@@ -868,7 +876,7 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
       return IpcConfigStatus::BadValue;
     }
     g_m4board.enabled = (v != 0);
-    g_settings_news.tell(SettingsNumber::M4Enabled, v != 0 ? 1 : 0);
+    tell_settings(SettingsNumber::M4Enabled, v != 0 ? 1 : 0);
     effect = IpcConfigEffect::Staged;
     note = "apply required";
     return IpcConfigStatus::Ok;
@@ -886,7 +894,7 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
           static_cast<unsigned int>(v);
     });
     if (!changed) return IpcConfigStatus::NotIdle;
-    g_settings_news.tell(
+    tell_settings(
         width ? SettingsNumber::StereoWidth : SettingsNumber::ChannelB, v);
     return IpcConfigStatus::Ok;
   }
@@ -1012,7 +1020,7 @@ void ipc_drain_input() {
       ui_host().settings_baseline_set_kbd_layout(*name);
     }
   }
-  g_settings_news.drain();
+  drain_settings_news();
   {
     std::optional<int> fullscreen;
     // A request the menu, F2 or the Options checkbox posted this frame is
