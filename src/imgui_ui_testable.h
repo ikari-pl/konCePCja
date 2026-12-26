@@ -472,6 +472,17 @@ inline bool asic_sprite_drawn(int mag_x, int mag_y) {
   return mag_x != 0 && mag_y != 0;
 }
 
+// The message for a Settings ▸ Save that could not write `target`, which is
+// empty in a session that found no configuration file.
+inline std::string settings_save_failure_text(const std::string& target) {
+  if (target.empty()) {
+    return "There is no configuration file to save the settings to; start "
+           "with -c <file> to name one. They last until you quit";
+  }
+  return "Could not save the settings to " + target +
+         "; they last until you quit";
+}
+
 // The message for a failed koncpc_rebuild_machine(). A refusal because the
 // Z80 thread would not stop is not a ROM problem and must not send the user
 // hunting through ROM paths.

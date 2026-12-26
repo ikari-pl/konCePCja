@@ -573,3 +573,10 @@ TEST(RebuildFailureText, NotIdleIsNotReportedAsAMissingRom) {
   EXPECT_EQ("check the ROM paths",
             rebuild_failure_text(ERR_CPC_ROM_MISSING, "check the ROM paths"));
 }
+
+TEST(SettingsSaveFailureText, SaysWhenThereIsNoFile) {
+  EXPECT_EQ("Could not save the settings to a.cfg; they last until you quit",
+            settings_save_failure_text("a.cfg"));
+  EXPECT_NE(std::string::npos,
+            settings_save_failure_text("").find("no configuration file"));
+}

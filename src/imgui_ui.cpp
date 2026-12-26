@@ -5305,16 +5305,14 @@ void imgui_render_options() {
         // the intent snapshot so cleanExit / MRU write-backs do not undo it.
         koncpc_capture_config_intent();
       } else {
-        imgui_toast_error("Could not save the settings to " +
-                          koncpc_config_save_target(file) +
-                          "; they last until you quit");
+        imgui_toast_error(
+            settings_save_failure_text(koncpc_config_save_target(file)));
       }
     }
     koncpc_mru_forget_deferred();
     // Auto-START only on Save, and only when M4 was just enabled, so a
     // manual "Stop" in the UI stays effective.
-    if (save_to_file && g_m4board.enabled &&
-        !imgui_state.options_old_m4_enabled &&
+    if (save_to_file && g_m4board.enabled && !built.m4_enabled &&
         !g_m4board.sd_root_path.empty() && !g_m4_http.is_running()) {
       g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip);
     }
