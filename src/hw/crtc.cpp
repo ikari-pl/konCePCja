@@ -690,10 +690,10 @@ void crtc_reset(void* self) {
 // from it, as the counters imply.
 void derive_last_line(crtc_state* c) {
   c->slot.latches &= static_cast<uint8_t>(~kLastLine);
-  if (c->type != 2 || c->hcc == 0 || c->in_vta || c->vcc != c->reg[4] ||
-      c->ra != c->reg[9])
-    return;
-  c->slot.latches |= kLastLine;
+  if (c->type != 2) return;
+  if (c->hcc != 0 && !c->in_vta && c->vcc == c->reg[4] && c->ra == c->reg[9])
+    c->slot.latches |= kLastLine;
+  // The last line of an adjust too, which has no latch of its own.
   if (c->hcc > c->reg[1] && c->reg[1] != 0 && type2_frame_ends(c))
     c->ma_next = start_address(c);
 }

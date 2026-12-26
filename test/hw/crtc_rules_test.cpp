@@ -393,6 +393,44 @@ TEST(CrtcRules, Type2TakesTheStartAddressAtR1) {
   EXPECT_EQ(wide.frame((48 * 2) + 1).back().ma, 0);
 }
 
+// The same in the last line of an adjust, for a state that says no more than
+// the counters: a snapshot's header, and a chip whose type is changed there.
+TEST(CrtcRules, AStateFromTheAdjustsLastLineStartsTheNextFrameRight) {
+  const Regs regs = {63, 40, 46, 0x8E, 38, 8, 25, 30, 0, 7};
+  for (int const vta : {3, 7}) {
+    for (int const hcc : {20, 50}) {
+      SCOPED_TRACE(::testing::Message() << vta << " " << hcc);
+      Chip a(2, regs);
+      a.write(12, 0x30);
+      a.frame(320 + 312 + vta);
+      a.run(hcc);
+      const CrtcRegs r = a.peek();
+      ASSERT_EQ(r.in_vta, 1);
+      ASSERT_EQ(r.vta, vta);
+      Chip header(2, regs);
+      Chip changed(1, regs);
+      for (Chip* chip : {&header, &changed}) {
+        chip->write(12, 0x30);
+        crtc_restore_v3(&chip->dev, r.ma, r.scanline,
+                        static_cast<uint8_t>(r.hcc), r.vcc, r.ra, r.hsw, r.vsw,
+                        static_cast<uint8_t>(r.vsync | (r.hsync << 1) | 0x80),
+                        r.vta);
+      }
+      crtc_set_type(&changed.dev, 2);
+      // Up to the next frame's first row.
+      a.run((64 * (8 - vta)) - hcc);
+      header.run((64 * (8 - vta)) - hcc);
+      changed.run((64 * (8 - vta)) - hcc);
+      ASSERT_EQ(a.peek().scanline, 0);
+      for (int i = 0; i < 64 * 40; ++i) {
+        const uint16_t ma = a.step().ma;
+        ASSERT_EQ(ma, header.step().ma) << i;
+        ASSERT_EQ(ma, changed.step().ma) << i;
+      }
+    }
+  }
+}
+
 // A snapshot's header gives the counters, not the row's address: the rest of
 // the frame is still fetched from where the counters say.
 TEST(CrtcRules, ARestoredHeaderGoesOnInTheSameRow) {
@@ -828,5 +866,19 @@ TEST(CrtcRules, AVersion3StateOfType2KnowsItsLastLine) {
     if (i == 0) EXPECT_EQ(x.ma, 0x3021);
     ASSERT_EQ(x.ma, y.ma) << i;
     ASSERT_EQ(x.levels, y.levels) << i;
+  }
+  // The same place in the last line of an adjust of 8 lines, in v2 as well.
+  for (const uint8_t version : {2, 3}) {
+    V3Blob adjust = blob;
+    adjust[0] = version;
+    adjust[6] = 8;   // R5
+    adjust[26] = 7;  // the adjust's line
+    adjust[29] = 1;  // in the adjust
+    c.dev.load(c.dev.self, adjust.data());
+    ASSERT_EQ(c.peek().in_vta, 1);
+    ASSERT_EQ(c.peek().vta, 7);
+    c.run(14);
+    ASSERT_EQ(c.peek().scanline, 0);
+    EXPECT_EQ(c.step().ma, 0x3021) << static_cast<int>(version);
   }
 }
