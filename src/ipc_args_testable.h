@@ -4,12 +4,13 @@
 // machine: the server splits with these, and test/ipc_args_test.cpp checks
 // them.
 
-#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include "stringutils.h"
 
 namespace ipc_args {
 
@@ -141,16 +142,11 @@ inline AddClauses split_add_clauses(const std::vector<std::string>& parts,
                                     std::size_t from, bool has_pass) {
   AddClauses out;
   bool in_expr = false;
-  auto const is_word = [](const std::string& s, const char* keyword) {
-    std::string lower = s;
-    for (char& c : lower)
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return lower == keyword;
-  };
   for (std::size_t i = from; i < parts.size(); ++i) {
-    if (is_word(parts[i], "if") && (has_pass || !in_expr)) {
+    std::string const word = stringutils::lower(parts[i]);
+    if (word == "if" && (has_pass || !in_expr)) {
       in_expr = out.has_if = true;
-    } else if (has_pass && is_word(parts[i], "pass") && i + 1 < parts.size()) {
+    } else if (has_pass && word == "pass" && i + 1 < parts.size()) {
       in_expr = false;
       out.pass = parts[++i];
     } else if (in_expr) {

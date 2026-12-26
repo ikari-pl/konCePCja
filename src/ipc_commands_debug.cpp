@@ -402,7 +402,8 @@ constexpr const char* kBadPassCount = "ERR 400 pass must be 0 or more\n";
 constexpr const char* kEmptyCondition = "ERR 400 bad-expr: empty condition\n";
 
 // The clauses `bp add` and `wp add` take after the address: "if <expr>" (the
-// words up to "pass" or the end) and "pass <N>", in either order.
+// words up to "pass" or the end) and "pass <N>", in either order. `iobp add`
+// has the first one only.
 struct BpClauses {
   std::string condition;  // empty: always
   std::unique_ptr<ExprNode> ast;
@@ -415,14 +416,12 @@ struct BpClauses {
 // which returns "" or the reply that refuses it. Returns "" or such a reply.
 template <typename OtherWord>
 std::string parse_bp_clauses(const std::vector<std::string>& parts,
-                             BpClauses& out, OtherWord other_word) {
+                             bool has_pass, BpClauses& out,
+                             OtherWord other_word) {
   ipc_args::AddClauses clauses =
-      ipc_args::split_add_clauses(parts, 3, /*has_pass=*/true);
+      ipc_args::split_add_clauses(parts, 3, has_pass);
   for (const std::string& word : clauses.words) {
-    std::string lower = word;
-    for (auto& c : lower)
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    std::string refusal = other_word(word, lower);
+    std::string refusal = other_word(word, stringutils::lower(word));
     if (!refusal.empty()) return refusal;
   }
   if (clauses.pass) out.pass_count = parse_int(*clauses.pass);
@@ -1276,7 +1275,7 @@ std::string cmd_bp(const Words& parts, const std::string& /*line*/) {
     unsigned int const addr = parse_number(parts[2]);
     BpClauses clauses;
     std::string refusal = parse_bp_clauses(
-        parts, clauses,
+        parts, /*has_pass=*/true, clauses,
         [](const std::string& word, const std::string& /*lower*/) {
           return unknown_word(word);
         });
@@ -1349,18 +1348,13 @@ std::string cmd_iobp(const Words& parts, const std::string& /*line*/) {
     }
     // Parse optional mask, direction, and condition
     IOBreakpointDir dir = IO_BOTH;
-    // Everything after "if" is the expression.
-    ipc_args::AddClauses const clauses =
-        ipc_args::split_add_clauses(parts, 3, /*has_pass=*/false);
-    for (const std::string& arg : clauses.words) {
-      std::string argl = arg;
-      for (auto& c : argl)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      if (argl == "in") {
+    auto const mask_or_direction = [&](const std::string& arg,
+                                       const std::string& lower) {
+      if (lower == "in") {
         dir = IO_IN;
-      } else if (argl == "out") {
+      } else if (lower == "out") {
         dir = IO_OUT;
-      } else if (argl == "both") {
+      } else if (lower == "both") {
         dir = IO_BOTH;
       } else {
         // Anything else is the mask, bare hex ("FF00") included.
@@ -1370,20 +1364,18 @@ std::string cmd_iobp(const Words& parts, const std::string& /*line*/) {
         } catch (const std::invalid_argument&) {
           return unknown_word(arg);
         }
-        if (mask > 0xFFFF) return "ERR 400 mask must be 0-FFFF\n";
+        if (mask > 0xFFFF) return std::string("ERR 400 mask must be 0-FFFF\n");
         mask_val = static_cast<word>(mask);
       }
-    }
-    if (clauses.has_if && clauses.condition.empty()) return kEmptyCondition;
-    const std::string& cond_str = clauses.condition;
-    if (!cond_str.empty()) {
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
-      std::string err;
-      auto ast = expr_parse(cond_str, err);
-      if (!ast) return "ERR 400 bad-expr: " + err + "\n";
-      z80_add_io_breakpoint_cond(port_val, mask_val, dir, std::move(ast),
-                                 cond_str);
+      return std::string();
+    };
+    BpClauses clauses;
+    std::string refusal =
+        parse_bp_clauses(parts, /*has_pass=*/false, clauses, mask_or_direction);
+    if (!refusal.empty()) return refusal;
+    if (clauses.any()) {
+      z80_add_io_breakpoint_cond(port_val, mask_val, dir,
+                                 std::move(clauses.ast), clauses.condition);
     } else {
       z80_add_io_breakpoint(port_val, mask_val, dir);
     }
@@ -2014,7 +2006,8 @@ std::string cmd_wp(const Words& parts, const std::string& /*line*/) {
       return std::string();
     };
     BpClauses clauses;
-    std::string refusal = parse_bp_clauses(parts, clauses, type_or_length);
+    std::string refusal =
+        parse_bp_clauses(parts, /*has_pass=*/true, clauses, type_or_length);
     if (!refusal.empty()) return refusal;
     if (clauses.any()) {
       z80_add_watchpoint_cond(static_cast<word>(addr), len, wtype,
