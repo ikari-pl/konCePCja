@@ -19,6 +19,7 @@
 #include "host_surface.h"
 #include "keyboard.h"
 #include "koncepcja.h"
+#include "koncepcja_ipc_server.h"
 #include "log.h"
 #include "remote_input.h"
 #include "vjoystick_map.h"
@@ -566,6 +567,7 @@ std::optional<std::string> koncpc_connect_ipc(
   if (cmd == "screenshot" && parts.size() == 3 && parts[1] == "window") {
     // The whole window, chrome included, as the next present draws it.
     const std::string& path = parts[2];
+    if (!ipc_is_safe_path(path)) return "ERR 403 path-traversal-blocked\n";
     std::error_code ec;
     std::filesystem::remove(path, ec);
     std::uint64_t const before = video_window_screenshots_taken();
@@ -592,6 +594,7 @@ std::optional<std::string> koncpc_connect_ipc(
                                                   : "ERR 500 write-failed\n");
   }
   if (cmd == "screenshot" && parts.size() == 2) {
+    if (!ipc_is_safe_path(parts[1])) return "ERR 403 path-traversal-blocked\n";
     std::vector<std::uint8_t> rgb;
     std::uint64_t seq = 0;
     bool paused = false;

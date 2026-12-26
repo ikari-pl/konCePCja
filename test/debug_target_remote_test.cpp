@@ -1299,6 +1299,16 @@ TEST_F(DebugTargetRemoteTest, EveryConsumerAgreesWhichWindowsAreOnTheWire) {
       << "locally every window is offered";
 }
 
+// The frontend answers these itself, so the core's handlers never see the
+// path.
+TEST(ConnectIpc, ScreenshotRefusesAPathOutOfTheWorkingFolder) {
+  std::string const path = "../koncpc-connect-refused.png";
+  EXPECT_EQ(koncpc_connect_ipc({"screenshot", path}, {}),
+            "ERR 403 path-traversal-blocked\n");
+  EXPECT_EQ(koncpc_connect_ipc({"screenshot", "window", path}, {}),
+            "ERR 403 path-traversal-blocked\n");
+}
+
 // `reg set` sends the named register and nothing else, even when it already
 // holds the value, so a register another client set meanwhile survives.
 TEST_F(DebugTargetRemoteTest, RegSetSendsOnlyTheNamedRegister) {
