@@ -87,6 +87,7 @@ std::string cmd_poke(const Words& parts, const std::string& line) {
     if (path.size() >= 2 && path.front() == '"' && path.back() == '"') {
       path = path.substr(1, path.size() - 2);
     }
+    if (!is_safe_path(path)) return "ERR 403 path-traversal-blocked\n";
     auto err = g_poke_manager.load(path);
     if (err.empty()) {
       return "OK loaded " + std::to_string(g_poke_manager.games().size()) +
@@ -376,6 +377,8 @@ std::string cmd_config(const Words& parts, const std::string& line) {
       size_t const pos = line.find("m4_sd_path ");
       if (pos == std::string::npos) return "ERR 400 bad-args\n";
       if (parts.size() > 4) value = line.substr(pos + 11);
+      if (!value.empty() && !is_safe_path(value))
+        return "ERR 403 path-traversal-blocked\n";
     }
     IpcConfigEffect effect = IpcConfigEffect::Now;
     std::string note;

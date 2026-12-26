@@ -21,6 +21,10 @@ command of its own. Double quotes do not protect a `;` in `autotype`,
 `config set m4_sd_path` also takes the rest of the command, except that a path in double quotes is
 stored without them.
 
+A path of a host file may be absolute or relative to the emulator's working
+folder. One that leads out of that folder through `..` is
+`ERR 403 path-traversal-blocked`, in every command.
+
 A number is hex after `$`, `&`, `#` or `0x`, else decimal, else bare hex
 (`C004`); one with anything else in it (`$BB5Q`) is `ERR 400 bad-number`. Data
 bytes are two hex digits each, run together or apart, with or without a

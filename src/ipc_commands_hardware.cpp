@@ -244,6 +244,7 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
     if (parts.size() < 5)
       return "ERR 400 usage: disk get <A|B> <filename> <local_path>\n";
     if (parts.size() > 5) return kSurplusWords;
+    if (!is_safe_path(parts[4])) return "ERR 403 path-traversal-blocked\n";
     return with_synced_drive(parts[2], false, [&](t_drive* drv) -> std::string {
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP —
       // variable is mutated (out-param/compound-assign/loop/reference)
@@ -283,6 +284,7 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
     } else if (name_args > 1) {
       return kPutUsage;  // two extra words, the last not a type
     }
+    if (!is_safe_path(parts[3])) return "ERR 403 path-traversal-blocked\n";
     // Made before the machine is held: on Windows this throws on a name
     // that is not UTF-8, and a lease left that way keeps it paused.
     std::filesystem::path const local_file(parts[3]);

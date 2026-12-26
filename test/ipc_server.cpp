@@ -2538,6 +2538,28 @@ TEST_F(IpcServerTest, SettingsCancelKeepsTheMachineAClientChose) {
   CPC.ram_size = saved_ram;
 }
 
+TEST_F(IpcServerTest, NoHostPathLeadsOutOfTheWorkingFolder) {
+  // Not disc names on their own: the path is looked at before the drive.
+  for (const char* const command :
+       {"screenshot ../x.png", "screenshot a/../../x.png",
+        "screenshot window ../x.png", "record wav start ../x.wav",
+        "record ym start ../x.ym", "record avi start ../x.avi",
+        "record avi start ../x.avi 50", "trace dump ../x.txt",
+        "trace on_crash ../x.txt", "disk get A X.BIN ../x.bin",
+        "disk put A ../x.bin", "poke load ../x.pok", "poke load \"../a b.pok\"",
+        "config set m4_sd_path ../sd"}) {
+    EXPECT_EQ("ERR 403 path-traversal-blocked\n", send_command(command))
+        << command;
+  }
+  // An absolute path is as good as ever, and so is a ".." that stays inside.
+  auto const dir = std::filesystem::temp_directory_path();
+  std::string const shot = (dir / "koncepcja-ipc-path-test.txt").string();
+  EXPECT_OK(send_command("trace dump " + shot));
+  EXPECT_TRUE(std::filesystem::remove(shot));
+  EXPECT_NE("ERR 403 path-traversal-blocked\n",
+            send_command("disk put A no/such/../x.bin"));
+}
+
 TEST_F(IpcServerTest, MemFindHex) {
   // Write a known pattern at 0x1000
   send_command("mem write 0x1000 DEADBEEF");

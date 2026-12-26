@@ -63,6 +63,7 @@ std::string cmd_screenshot(const Words& parts, const std::string& /*line*/) {
 #else
     if (parts.size() > 3) return kSurplusWords;
     const std::string& path = parts[2];
+    if (!is_safe_path(path)) return "ERR 403 path-traversal-blocked\n";
     if (g_headless) return "ERR 503 no-window\n";
     // Force z80_execute to return so the main loop can render a frame.
     // Under a lease: the machine is borrowed, not stopped, and goes back
@@ -94,6 +95,7 @@ std::string cmd_screenshot(const Words& parts, const std::string& /*line*/) {
   }
   if (parts.size() >= 2) {
     if (parts.size() > 2) return kSurplusWords;
+    if (!is_safe_path(parts[1])) return "ERR 403 path-traversal-blocked\n";
     return screenshot_reply(dumpScreenTo(parts[1]));
   }
   return screenshot_reply(dumpScreen());
@@ -450,6 +452,7 @@ std::string cmd_record(const Words& parts, const std::string& /*line*/) {
     if (parts[2] == "start") {
       if (parts.size() < 4) return "ERR 400 missing-path\n";
       if (parts.size() > 4) return kSurplusWords;
+      if (!is_safe_path(parts[3])) return "ERR 403 path-traversal-blocked\n";
       // Clamped like DevTools' Recording Controls: the index is a
       // config value.
       uint32_t const rate =
@@ -482,6 +485,7 @@ std::string cmd_record(const Words& parts, const std::string& /*line*/) {
     if (parts[2] == "start") {
       if (parts.size() < 4) return "ERR 400 missing-path\n";
       if (parts.size() > 4) return kSurplusWords;
+      if (!is_safe_path(parts[3])) return "ERR 403 path-traversal-blocked\n";
       auto err = g_ym_recorder.start(parts[3]);
       if (err.empty()) return "OK\n";
       return "ERR " + err + "\n";
@@ -513,6 +517,7 @@ std::string cmd_record(const Words& parts, const std::string& /*line*/) {
         if (quality < 1 || quality > 100)
           return "ERR 400 quality must be 1-100\n";
       }
+      if (!is_safe_path(parts[3])) return "ERR 403 path-traversal-blocked\n";
       // Clamped like DevTools' Recording Controls: the index is a
       // config value.
       uint32_t const rate =

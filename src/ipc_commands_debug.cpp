@@ -1595,6 +1595,7 @@ std::string cmd_trace(const Words& parts, const std::string& /*line*/) {
   }
   if (parts[1] == "dump" && parts.size() >= 3) {
     if (parts.size() > 3) return kSurplusWords;
+    if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
     std::vector<TraceEntry> entries;
     {
       CpcPauseLease lease;
@@ -1611,6 +1612,7 @@ std::string cmd_trace(const Words& parts, const std::string& /*line*/) {
   }
   if (parts[1] == "on_crash" && parts.size() >= 3) {
     if (parts.size() > 3) return kSurplusWords;
+    if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
     CpcPauseLease lease;
     if (!lease.idle()) return z80_not_idle(lease);
     g_trace.set_crash_path(parts[2]);
