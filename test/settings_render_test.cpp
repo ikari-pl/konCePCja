@@ -50,6 +50,7 @@ class SettingsRenderTest : public ::testing::Test {
     saved_m4_slot_ = g_m4board.rom_slot;
     saved_m4_enabled_ = g_m4board.enabled;
     saved_symbiface_ = g_symbiface.enabled;
+    saved_build_ = cpc_machine_build();
     stub_.set_palette = [](HostColor*) {};
     vid_plugin = &stub_;
     imgui_state = ImGuiUIState{};
@@ -63,6 +64,7 @@ class SettingsRenderTest : public ::testing::Test {
     CPC.crtc_type = -1;
     CPC.joystick_emulation = JoystickEmulation::None;
     CPC.paused = false;
+    note_build();
     dir_ = std::filesystem::temp_directory_path() / "koncepcja-settings-test";
     std::filesystem::create_directories(dir_);
     draw(3);
@@ -81,8 +83,15 @@ class SettingsRenderTest : public ::testing::Test {
     g_m4board.rom_slot = saved_m4_slot_;
     g_m4board.enabled = saved_m4_enabled_;
     g_symbiface.enabled = saved_symbiface_;
+    cpc_note_machine_build(saved_build_);
     std::error_code ec;
     std::filesystem::remove_all(dir_, ec);
+  }
+
+  // The machine was built from the present settings.
+  static void note_build() {
+    cpc_note_machine_build(
+        {CPC.model, CPC.ram_size, CPC.keyboard, g_m4board.enabled});
   }
 
   void draw(int frames = 1) {
@@ -149,6 +158,7 @@ class SettingsRenderTest : public ::testing::Test {
   int saved_m4_slot_ = 0;
   bool saved_m4_enabled_ = false;
   bool saved_symbiface_ = false;
+  MachineBuild saved_build_;
 };
 
 TEST_F(SettingsRenderTest, OpensWithTheTabsAndTheButtonsInView) {
@@ -284,12 +294,28 @@ TEST_F(SettingsRenderTest, CancelKeepsTheCrtcOfAMachineRebuiltMeanwhile) {
   draw(3);
   CPC.model = 3;
   CRTC.crtc_type = 3;
-  ImGuiUiHost host;
-  host.settings_baseline_set(SettingsNumber::Model, 3);
-  host.settings_machine_rebuilt();
+  note_build();
+  ImGuiUiHost().settings_machine_rebuilt();
   press("Cancel");
   EXPECT_EQ(3u, CPC.model);
   EXPECT_EQ(3, CRTC.crtc_type);
+}
+
+// A client's `config apply` builds the edits not yet applied, too.
+TEST_F(SettingsRenderTest, CancelKeepsTheEditsAClientHadBuilt) {
+  CPC.model = 1;
+  CPC.ram_size = 512;
+  CPC.keyboard = CPC.keyboard == 0 ? 1 : 0;
+  g_m4board.enabled = !g_m4board.enabled;
+  MachineBuild const built{CPC.model, CPC.ram_size, CPC.keyboard,
+                           g_m4board.enabled};
+  note_build();
+  ImGuiUiHost().settings_machine_rebuilt();
+  press("Cancel");
+  EXPECT_EQ(built.model, CPC.model);
+  EXPECT_EQ(built.ram_size, CPC.ram_size);
+  EXPECT_EQ(built.keyboard, CPC.keyboard);
+  EXPECT_EQ(built.m4_enabled, g_m4board.enabled);
 }
 
 // ... and a `config set` with no `config apply`: Apply has to do the rebuild.
@@ -306,11 +332,35 @@ TEST_F(SettingsRenderTest, ApplyRebuildsForWhatAClientStaged) {
   EXPECT_FALSE(imgui_state.toasts.empty());
   EXPECT_TRUE(imgui_state.show_options);
 
+  note_build();
   host.settings_machine_rebuilt();
   imgui_state.toasts.clear();
   press("Apply");
   EXPECT_TRUE(imgui_state.toasts.empty()) << "nothing left to rebuild";
   EXPECT_FALSE(imgui_state.show_options);
+}
+
+// Staged before Settings opened, it is no less in need of the rebuild.
+TEST_F(SettingsRenderTest, ApplyRebuildsForWhatWasStagedBeforeOpening) {
+  auto const apply_is_refused = [this] {
+    imgui_state.show_options = true;
+    draw(3);
+    koncpc_test::StuckZ80Thread const stuck(30);
+    imgui_state.toasts.clear();
+    press("Apply");
+    return !imgui_state.toasts.empty();
+  };
+  press("Cancel");
+  CPC.ram_size = 512;
+  EXPECT_TRUE(apply_is_refused());
+  press("Cancel");
+  EXPECT_EQ(512u, CPC.ram_size) << "the client's, not an edit";
+  EXPECT_TRUE(apply_is_refused()) << "opened again";
+  press("Cancel");
+
+  CPC.ram_size = 128;
+  g_m4board.enabled = !g_m4board.enabled;
+  EXPECT_TRUE(apply_is_refused()) << "the M4";
 }
 
 TEST_F(SettingsRenderTest, ClosingLeavesABreakpointStopAlone) {

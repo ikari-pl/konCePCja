@@ -44,7 +44,6 @@ enum class FileDialogAction : std::uint8_t;
 // The numbers Settings ▸ Cancel puts back that something else can change while
 // the dialog is open.
 enum class SettingsNumber : std::uint8_t {
-  Model,
   CrtcType,
   RamSize,
   M4Enabled,

@@ -541,8 +541,6 @@ static void ipc_drain_rebuild() {
     if (err != 0 && staged >= 0) {
       CPC.model = previous_model;
       g_pending_model.store(staged);
-    } else if (staged >= 0) {
-      ui_host().settings_baseline_set(SettingsNumber::Model, staged);
     }
     if (err == 0) ui_host().settings_machine_rebuilt();
     return err;

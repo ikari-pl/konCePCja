@@ -270,9 +270,6 @@ void ImGuiUiHost::settings_baseline_set(SettingsNumber which, int value) {
   t_CPC& old = imgui_state.old_cpc_settings;
   auto const number = static_cast<unsigned>(value);
   switch (which) {
-    case SettingsNumber::Model:
-      old.model = number;
-      break;
     case SettingsNumber::CrtcType:
       imgui_state.options_old_crtc_type = static_cast<unsigned char>(value);
       break;
@@ -295,11 +292,16 @@ void ImGuiUiHost::settings_baseline_set(SettingsNumber which, int value) {
 
 void ImGuiUiHost::settings_machine_rebuilt() {
   if (!imgui_state.show_options) return;
-  imgui_state.options_built = {CPC.model, CPC.ram_size, CPC.keyboard,
-                               g_m4board.enabled};
-  // Cancel keeps this machine, and with it the chip that belongs in it.
+  // Cancel keeps this machine: what it was built with, edits included, and the
+  // chip that belongs in it.
+  MachineBuild const& built = cpc_machine_build();
+  t_CPC& old = imgui_state.old_cpc_settings;
+  old.model = built.model;
+  old.ram_size = built.ram_size;
+  old.keyboard = built.keyboard;
+  imgui_state.options_old_m4_enabled = built.m4_enabled;
   imgui_state.options_old_crtc_type =
-      crtc_type_to_fit(imgui_state.old_cpc_settings.crtc_type, CPC.model);
+      crtc_type_to_fit(old.crtc_type, built.model);
 }
 
 // -- Main-loop requests ----------------------------------------------

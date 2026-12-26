@@ -1003,6 +1003,19 @@ kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb24,
                                    const std::string& path);
 int emulator_init();
 
+// The settings a machine is built with, and that take a rebuild to change.
+// CPC and g_m4board hold what the next build will use, which a client's
+// `config set` changes long before one.
+struct MachineBuild {
+  unsigned int model = 0;
+  unsigned int ram_size = 0;  // KB
+  unsigned int keyboard = 0;
+  bool m4_enabled = false;
+};
+// Those of the machine that runs, noted by each successful build. Main thread.
+const MachineBuild& cpc_machine_build();
+void cpc_note_machine_build(const MachineBuild& build);
+
 // Rebuild the emulated machine safely, and report whether it worked.
 //
 // emulator_init() frees and re-attaches memory the board holds raw pointers to

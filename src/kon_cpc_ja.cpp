@@ -1395,7 +1395,27 @@ void emulator_shutdown() {
 }
 
 std::atomic<CpcMachineRebuiltHook> g_machine_rebuilt_hook{nullptr};
+
+MachineBuild s_machine_build;
+
+// The board for the memory emulator_init() has set up.
+bool start_board() {
+  // Read first: a value staged meanwhile then counts as not built.
+  size_t const ram_bytes = cpc_host_ram_bytes();
+  MachineBuild const build{CPC.model,
+                           static_cast<unsigned int>(ram_bytes / 1024),
+                           CPC.keyboard, g_m4board.enabled};
+  if (!subcycle_bridge_start(pbRAM, ram_bytes)) return false;
+  cpc_note_machine_build(build);
+  return true;
+}
 }  // namespace
+
+const MachineBuild& cpc_machine_build() { return s_machine_build; }
+
+void cpc_note_machine_build(const MachineBuild& build) {
+  s_machine_build = build;
+}
 
 void cpc_set_machine_rebuilt_hook(CpcMachineRebuiltHook hook) {
   g_machine_rebuilt_hook.store(hook, std::memory_order_release);
@@ -1424,7 +1444,7 @@ int koncpc_rebuild_machine() {
   if (!g_serial_interface.config_applied()) g_serial_interface.apply_config();
 
   int err = emulator_init();
-  if (err == 0 && !subcycle_bridge_start(pbRAM, cpc_host_ram_bytes())) {
+  if (err == 0 && !start_board()) {
     err = ERR_CPC_ROM_MISSING;
   }
 
@@ -6659,7 +6679,7 @@ void start_machine(const std::string& config_file) {
   // Bring the pin-level board up before the emulation loop starts —
   // threaded AND headless. There is no other engine: failure to load the
   // system ROM is fatal.
-  if (!subcycle_bridge_start(pbRAM, cpc_host_ram_bytes())) {
+  if (!start_board()) {
     tell_startup_failure(startup_failure_text(ERR_CPC_ROM_MISSING));
     cleanExit(ERR_CPC_ROM_MISSING, false);
   }
