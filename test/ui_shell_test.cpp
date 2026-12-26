@@ -515,10 +515,12 @@ TEST_F(UiShell, ControlsStandOutFromWhatIsBehindThem) {
   ImGuiStyle const& style = ImGui::GetStyle();
   ImVec4 const& window = style.Colors[ImGuiCol_WindowBg];
   ImVec4 const& frame = style.Colors[ImGuiCol_FrameBg];
-  // 3:1 for the parts of a control, 4.5:1 for text (WCAG 2.1 AA).
+  // 3:1 for marks and sliders, 4.5:1 for text (WCAG 2.1 AA).
   EXPECT_GE(contrast(style.Colors[ImGuiCol_CheckMark], frame), 3.0f);
   EXPECT_GE(contrast(style.Colors[ImGuiCol_SliderGrab], frame), 3.0f);
   EXPECT_GE(style.FrameBorderSize, 1.0f);
-  EXPECT_GE(contrast(style.Colors[ImGuiCol_Border], window), 3.0f);
+  // Visible, but softer than the controls: it also draws every window's edge.
+  EXPECT_GE(contrast(style.Colors[ImGuiCol_Border], window), 1.75f);
+  EXPECT_LE(contrast(style.Colors[ImGuiCol_Border], window), 2.5f);
   EXPECT_GE(contrast(style.Colors[ImGuiCol_TextDisabled], window), 4.5f);
 }

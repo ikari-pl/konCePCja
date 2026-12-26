@@ -473,7 +473,9 @@ void imgui_apply_theme() {
   c[ImGuiCol_FrameBg] = ImVec4(0.160f, 0.160f, 0.180f, 1.00f);
   c[ImGuiCol_FrameBgHovered] = ImVec4(0.200f, 0.200f, 0.230f, 1.00f);
   c[ImGuiCol_FrameBgActive] = ImVec4(0.240f, 0.240f, 0.280f, 1.00f);
-  c[ImGuiCol_Border] = ImVec4(0.430f, 0.430f, 0.490f, 1.00f);
+  // One colour for window edges and field outlines: strong enough to find a
+  // field by, not so strong that every window looks boxed in.
+  c[ImGuiCol_Border] = ImVec4(0.315f, 0.315f, 0.362f, 1.00f);
   c[ImGuiCol_TitleBg] = ImVec4(0.080f, 0.080f, 0.100f, 1.00f);
   c[ImGuiCol_TitleBgActive] = ImVec4(0.120f, 0.120f, 0.150f, 1.00f);
   c[ImGuiCol_ScrollbarBg] = ImVec4(0.080f, 0.080f, 0.100f, 0.60f);
