@@ -4,7 +4,7 @@
 **Generated:** 2026-12-08 · **Updated:** 2026-12-08
 
 ## Purpose
-Seven classic 2x pixel-scaling kernels, used by the CPU-side video plugins in `../video_host.cpp` (the `*_flip` and `*_gpu_flip` functions): Super Eagle, Scale2x, Advanced Scale2x, TV2x, bilinear, bicubic and dot-matrix. Each takes a 16-bit RGB565 image and writes one twice as large. They are pure functions over the caller's buffers.
+Six classic 2x pixel-scaling kernels, used by the CPU-side video plugins in `../video_host.cpp` (the `swscale_gpu_flip<>` and `swscale_sdlr_flip<>` templates, which take the kernel as their argument): Super Eagle, Scale2x, TV2x, bilinear, bicubic and dot-matrix. Each takes a 16-bit RGB565 image and writes one twice as large. They are pure functions over the caller's buffers.
 
 ## Key Files
 | File | Description |
