@@ -416,7 +416,6 @@ void Session::run() {
       serve(why);
     }
     client_.close();
-    close_ring();
     int const delay = backoff_.failed();
     set_down(why);
     if (!wait_or_stop(delay)) break;
@@ -484,11 +483,11 @@ bool Session::connect_once(std::string& why) {
     status_.interval = subscribed_interval_;
     status_.failures = 0;
     status_.ever_connected = true;
-    // A ring the pump found unreadable since keeps the pump's why.
+    // With a ring, why is not touched: open_ring() emptied it, and what is
+    // there now is the pump's, which found the ring unreadable since.
     if (!ring) {
       status_.why = ring_why;
-    } else if (status_.ring) {
-      status_.why.clear();
+      ring_why_.clear();  // so ring_down() logs it once per connection
     }
     // Nothing of this client's is down on the core: its last connection's
     // end let go of it (the server's release_held()).
@@ -504,10 +503,6 @@ bool Session::connect_once(std::string& why) {
     options_.notice("This is another core than before: process " +
                     std::to_string(pid) + ", not " +
                     std::to_string(previous_pid));
-  }
-  {
-    std::scoped_lock const lock(mutex_);
-    ring_why_.clear();
   }
   if (!ring) ring_down(ring_why);
   next_ring_try_ns_ =
@@ -558,9 +553,12 @@ bool Session::open_ring(int attempts, std::string& why) {
           return false;
         }
         // Under the lock that owns the ring: the pump, which may close it
-        // the moment this one is let go, clears it under the same lock.
+        // the moment this one is let go, clears it under the same lock. The
+        // reason there was no picture ends in the same step (Status::ring).
         std::scoped_lock const status_lock(mutex_);
         status_.ring = true;
+        status_.why.clear();
+        ring_why_.clear();
         return true;
       }
       if (ring_.failure() != kcpc::FbOpenFailure::kNotYet) return false;
@@ -587,14 +585,8 @@ void Session::retry_ring() {
     ring_down(why);
     return;
   }
-  {
-    std::scoped_lock const lock(mutex_);
-    // The pump may have found it unreadable already: then it said why, and
-    // the next turn tries again.
-    if (!status_.ring) return;
-    ring_why_.clear();
-    status_.why.clear();
-  }
+  // status_ is not touched here: the pump may have found the ring unreadable
+  // already and said why. The next turn then tries again.
   LOG_INFO("--connect: the core's frame ring is open");
   cv_.notify_all();
   request_show();
@@ -1017,6 +1009,10 @@ void Session::finish_jobs(const kcpc::Result& why) {
 void Session::set_down(const std::string& why) {
   bool was_connected = false;
   {
+    // The ring closes in the step that says why the link is down: closed
+    // before it, a reader finds a connected core with no ring and no reason.
+    std::scoped_lock const frame_lock(frame_mutex_);
+    ring_.close();
     std::scoped_lock const lock(mutex_);
     was_connected = status_.link == Link::kConnected;
     status_.link = Link::kDisconnected;

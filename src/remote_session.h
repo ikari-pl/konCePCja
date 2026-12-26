@@ -126,6 +126,8 @@ struct Status {
   // both held, in the scope that opened the ring; set false under mutex_,
   // with frame_mutex_ too wherever the ring could still be open (a close,
   // the pump finding it unreadable). So it never says open after a close.
+  // It changes in the same hold of mutex_ as `why`: a copy never has a ring
+  // beside the reason there was none, nor a connected core with neither.
   bool ring = false;
   std::uint32_t core_pid = 0;
   std::string server_version;
@@ -142,7 +144,9 @@ struct Status {
   std::uint64_t input_sent = 0;  // input requests the core took, all time
   std::uint64_t input_dropped = 0;  // input not sent (see "Input"), all time
   DropReason last_drop = DropReason::kNone;  // why input was last dropped
-  std::string why;  // why the link is down, or the last refusal
+  // Why the link is down, why there is no ring, or the last refusal. With
+  // `ring` set it can only be a refusal made since the ring opened.
+  std::string why;
 
   bool is_controller() const {
     return link == Link::kConnected && client_id != 0 &&
@@ -324,8 +328,10 @@ class Session {
   // `why` says why the link went down, when it does.
   bool connect_once(std::string& why);
   void serve(std::string& why);
-  // FB_INFO and the ring's mapping; true when the ring is open. `attempts`
-  // bounds the waits for a ring the core is still laying out.
+  // FB_INFO and the ring's mapping; true when the ring opened, and status_
+  // has said so, with an empty `why`. The caller writes neither then: the
+  // pump may have closed the ring and said why since. `attempts` bounds the
+  // waits for a ring the core is still laying out.
   bool open_ring(int attempts, std::string& why);
   // While connected without a ring: try again, at most every ring_retry_ms.
   void retry_ring();
@@ -355,6 +361,7 @@ class Session {
   // replayed over it (mutex_ held).
   void rebuild_shadow_locked();
   void finish_jobs(const kcpc::Result& why);
+  // Closes the ring and says that the link is down, and why, in one step.
   void set_down(const std::string& why);
   void on_event(const kcpc::ClientEvent& event);
   bool wait_or_stop(int ms);

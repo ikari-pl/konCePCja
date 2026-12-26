@@ -399,6 +399,44 @@ TEST_F(RemoteSessionTest, ARingPublishedAfterTheConnectionIsFoundAndShown) {
   EXPECT_EQ(sink_.last, frame_pixels(5));
 }
 
+namespace {
+
+// Copies the session's status in on_connected(): on the session thread, after
+// the ring opened and before the session writes its status again.
+class StatusAtConnect : public remote::SessionService {
+ public:
+  explicit StatusAtConnect(const remote::Session& session)
+      : session_(session) {}
+  void on_connected(kcpc::Client&) override { seen = session_.status(); }
+  void on_disconnected() override {}
+  void on_event(const kcpc::ClientEvent&) override {}
+  int service(kcpc::Client&) override { return -1; }
+
+  remote::Status seen;  // the session thread's: read it after stop()
+
+ private:
+  const remote::Session& session_;
+};
+
+}  // namespace
+
+// The ring opens and the old reason goes in one step (Status::ring): the
+// first status that says ring has no reason from before it.
+TEST_F(RemoteSessionTest, ARingThatOpensTakesTheOldReasonWithIt) {
+  StatusAtConnect service(session_);
+  run_.refuse_run_state = true;  // the first attempt fails and leaves a why
+  remote::Options o;
+  o.port = server_.port();
+  o.service = &service;
+  session_.start(o);
+  bool const connected = session_.wait_link(remote::Link::kConnected, kWaitMs);
+  session_.stop();  // before `service` goes, and before it is read
+  ASSERT_TRUE(connected);
+  ASSERT_GT(service.seen.failures, 0) << "no attempt failed: no old reason";
+  ASSERT_TRUE(service.seen.ring);
+  EXPECT_EQ(service.seen.why, "");
+}
+
 TEST_F(RemoteSessionTest, StopWhileTheCoreIsAwayEndsAtOnce) {
   remote::Options o;
   o.port = 1;  // privileged: nothing listens there, a connect is refused
