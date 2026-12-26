@@ -670,7 +670,7 @@ class Resetter:
     server only raises a flag; the core's main loop then calls
     emulator_reset(), which takes a pause lease of its own. It is the one
     lease holder a test can aim at a text IPC command that is still running:
-    the text IPC serves one connection at a time."""
+    the text IPC runs one command at a time, whoever sent it."""
 
     def __init__(self, port: int):
         self.port = port

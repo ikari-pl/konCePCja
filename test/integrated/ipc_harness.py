@@ -2792,6 +2792,7 @@ def test_trace_step():
         # refused, as are out-of-range counts. None of these may step.
         for bad, why in (('trace 0', 'bad-count'),
                          ('trace -1', 'bad-count'),
+                         ('trace $5Q', 'bad-count'),
                          ('trace 65537', 'too-many'),
                          ('trace zz', 'bad-trace-cmd'),
                          ('trace add', 'bad-trace-cmd'),

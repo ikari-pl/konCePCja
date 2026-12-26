@@ -61,7 +61,8 @@ namespace ipc_commands {
 namespace {
 // Upper bound on waiting for the Z80 thread to go idle before a step command
 // touches machine state. Generous (a frame is 20ms); the point is that a stuck
-// Z80 thread cannot hang the single-connection IPC server indefinitely.
+// Z80 thread cannot hang the IPC server, which runs one command at a time for
+// all its clients, indefinitely.
 constexpr int kStepIdleWaitMs = 1000;
 
 // Body for a step command that stopped on a breakpoint/watchpoint rather than
@@ -231,8 +232,8 @@ std::string step_instructions(CpcPauseLease& lease, int count) {
 }
 
 // trace <n> — the step-trace. Bounded twice: by count (kTraceMaxCount) and by
-// wall clock (kTraceBudget), because the server handles one connection at a
-// time with handle_command() inline and holds the pause lease throughout.
+// wall clock (kTraceBudget), because the server runs one command at a time
+// for all its clients and the pause lease is held throughout.
 // Worst case is ~65536 lines of ~130 bytes (~8.5 MB) and kTraceBudget of
 // stepping; on expiry the lines traced so far come back with truncated=1.
 constexpr int kTraceMaxCount = 65536;
