@@ -3556,6 +3556,33 @@ std::string koncpc_config_save_target(const std::string& path) {
                           profile_config_path());
 }
 
+namespace {
+// A -c file's relative paths are read against the folder the program is
+// started from, those of the file it was copied from against the working
+// folder of this session.
+void make_config_paths_absolute(const std::string& file) {
+  std::error_code ec;
+  const std::filesystem::path base = std::filesystem::current_path(ec);
+  if (ec) {
+    LOG_ERROR("Could not read the working folder: " << ec.message());
+    return;
+  }
+  config::Config conf;
+  conf.parseFile(file);
+  for (const auto& [section, items] : conf.parsedValues()) {
+    for (const auto& [key, value] : items) {
+      if (config_key_is_path(section, key) && !value.empty() &&
+          value[0] != '~') {
+        conf.setStringValue(section, key, koncpc_launch_path(value, base));
+      }
+    }
+  }
+  if (!conf.saveToFile(file)) {
+    LOG_ERROR("Could not write the paths of '" << file << "'");
+  }
+}
+}  // namespace
+
 std::string koncpc_config_write_path(const std::string& path) {
   std::string target = koncpc_config_save_target(path);
   if (target == path) return path;
@@ -3591,6 +3618,7 @@ std::string koncpc_config_write_path(const std::string& path) {
       LOG_ERROR("Could not make '" << target << "' writable (" << ec.message()
                                    << ")");
     }
+    if (!args.cfgFilePath.empty()) make_config_paths_absolute(target);
     LOG_INFO("Configuration copied to '" << target << "'");
   }
   if (g_config_file == path) {

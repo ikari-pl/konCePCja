@@ -1636,6 +1636,39 @@ TEST_F(ConfigNamedNewFileTest, TheProfileConfigIsReadAndNotWritten) {
   EXPECT_EQ(text, kept);
 }
 
+// The next session reads the paths in it against the folder it is started
+// from, not the one that this session's configuration set.
+TEST_F(ConfigNamedNewFileTest, TheCopyNamesTheFoldersThisSessionUses) {
+  namespace fs = std::filesystem;
+  auto const profile = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  auto const named = root_ / "cwd" / "new.cfg";
+  std::string const absolute = (root_ / "discs").string();
+  write_file(
+      profile,
+      ("# mine\n[system]\nresources_path=../Resources/resources\n"
+       "[file]\ndsk_path=" +
+       absolute + "\n[rom]\nrom_path=../Resources/rom\nslot07=amsdos.rom\n")
+          .c_str());
+  start(named, profile.string());
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+
+  config::Config saved;
+  saved.parseFile(named.string());
+  EXPECT_EQ(fs::current_path() / "../Resources/rom",
+            fs::path(saved.getStringValue("rom", "rom_path", "")));
+  EXPECT_EQ(fs::current_path() / "../Resources/resources",
+            fs::path(saved.getStringValue("system", "resources_path", "")));
+  EXPECT_EQ(absolute, saved.getStringValue("file", "dsk_path", ""));
+  EXPECT_EQ("amsdos.rom", saved.getStringValue("rom", "slot07", ""));
+
+  // A second save of the session leaves them alone.
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  config::Config again;
+  again.parseFile(named.string());
+  EXPECT_EQ(saved.getStringValue("rom", "rom_path", ""),
+            again.getStringValue("rom", "rom_path", ""));
+}
+
 TEST_F(ConfigNamedNewFileTest, ItIsMadeWithItsFolderWhenNoConfigWasRead) {
   auto const named = root_ / "missing" / "dir" / "new.cfg";
   start(named, "");
