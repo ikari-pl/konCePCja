@@ -71,6 +71,15 @@ struct ImGuiUIState {
   // The same for two values that live outside t_CPC.
   unsigned char options_old_crtc_type = 0;
   bool options_old_m4_enabled = false;
+  // What the running machine was built with. Not what Cancel puts back: a
+  // client's `config set` changes that before any rebuild.
+  struct BuiltWith {
+    unsigned int model = 0;
+    unsigned int ram_size = 0;
+    unsigned int keyboard = 0;
+    bool m4_enabled = false;
+  };
+  BuiltWith options_built;
   // The M4's folder and ROM slot as edited: the board gets them on Apply or
   // Save, with the restart they need.
   std::string options_m4_sd_path;

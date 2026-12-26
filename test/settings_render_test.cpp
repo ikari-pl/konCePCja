@@ -22,6 +22,7 @@
 #include "koncepcja.h"
 #include "m4board.h"
 #include "menu_bridge.h"
+#include "stuck_z80_thread.h"
 #include "symbiface.h"
 #include "video_plugin.h"
 
@@ -273,6 +274,43 @@ TEST_F(SettingsRenderTest, CancelLeavesWhatAClientSetMeanwhile) {
   EXPECT_TRUE(g_m4board.enabled);
   EXPECT_EQ(2, CRTC.crtc_type);
   EXPECT_EQ(256u, CPC.ram_size);
+}
+
+// A client's `config set model` and `config apply` while Settings is open.
+TEST_F(SettingsRenderTest, CancelKeepsTheCrtcOfAMachineRebuiltMeanwhile) {
+  CRTC.crtc_type = 1;
+  press("Cancel");
+  imgui_state.show_options = true;
+  draw(3);
+  CPC.model = 3;
+  CRTC.crtc_type = 3;
+  ImGuiUiHost host;
+  host.settings_baseline_set(SettingsNumber::Model, 3);
+  host.settings_machine_rebuilt();
+  press("Cancel");
+  EXPECT_EQ(3u, CPC.model);
+  EXPECT_EQ(3, CRTC.crtc_type);
+}
+
+// ... and a `config set` with no `config apply`: Apply has to do the rebuild.
+TEST_F(SettingsRenderTest, ApplyRebuildsForWhatAClientStaged) {
+  ImGuiUiHost host;
+  CPC.ram_size = 256;
+  host.settings_baseline_set(SettingsNumber::RamSize, 256);
+  {
+    // A machine that does not stop refuses the rebuild, which is said.
+    koncpc_test::StuckZ80Thread const stuck(30);
+    imgui_state.toasts.clear();
+    press("Apply");
+  }
+  EXPECT_FALSE(imgui_state.toasts.empty());
+  EXPECT_TRUE(imgui_state.show_options);
+
+  host.settings_machine_rebuilt();
+  imgui_state.toasts.clear();
+  press("Apply");
+  EXPECT_TRUE(imgui_state.toasts.empty()) << "nothing left to rebuild";
+  EXPECT_FALSE(imgui_state.show_options);
 }
 
 TEST_F(SettingsRenderTest, ClosingLeavesABreakpointStopAlone) {

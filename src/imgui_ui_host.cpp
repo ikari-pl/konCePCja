@@ -17,6 +17,7 @@
 #include <string>
 
 #include "command_palette.h"
+#include "crtc_types.h"
 #include "devtools_ui.h"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
@@ -24,6 +25,7 @@
 #include "imgui_impl_sdlrenderer3.h"
 #include "imgui_ui.h"
 #include "koncepcja.h"  // koncpc_config_sidecar_file
+#include "m4board.h"
 #include "menu_bridge.h"
 #include "video_gpu.h"
 
@@ -289,6 +291,15 @@ void ImGuiUiHost::settings_baseline_set(SettingsNumber which, int value) {
     case SettingsNumber::Count:
       break;
   }
+}
+
+void ImGuiUiHost::settings_machine_rebuilt() {
+  if (!imgui_state.show_options) return;
+  imgui_state.options_built = {CPC.model, CPC.ram_size, CPC.keyboard,
+                               g_m4board.enabled};
+  // Cancel keeps this machine, and with it the chip that belongs in it.
+  imgui_state.options_old_crtc_type =
+      crtc_type_to_fit(imgui_state.old_cpc_settings.crtc_type, CPC.model);
 }
 
 // -- Main-loop requests ----------------------------------------------

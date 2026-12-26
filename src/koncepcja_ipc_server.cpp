@@ -529,6 +529,8 @@ std::chrono::milliseconds ipc_wait_vbl_default_timeout(int count) {
 // path, emulation loop, headless loop) already ticks once per frame.
 static void ipc_drain_rebuild() {
   g_rebuild_request.drain([] {
+    // What was set before the request is older than the rebuild.
+    g_settings_news.drain();
     // Commit the staged model only for this attempt. On failure, restore both
     // CPC.model and g_pending_model so `config get model` still shows
     // pending=<n> and a bare `config apply` retries the same change.
@@ -542,6 +544,7 @@ static void ipc_drain_rebuild() {
     } else if (staged >= 0) {
       ui_host().settings_baseline_set(SettingsNumber::Model, staged);
     }
+    if (err == 0) ui_host().settings_machine_rebuilt();
     return err;
   });
 }

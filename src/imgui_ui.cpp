@@ -4075,6 +4075,8 @@ void imgui_render_options() {
       SDL_GetWindowSize(mainSDLWindow, &old_win_w, &old_win_h);
     }
     imgui_state.options_old_m4_enabled = g_m4board.enabled;
+    imgui_state.options_built = {CPC.model, CPC.ram_size, CPC.keyboard,
+                                 g_m4board.enabled};
     old_m4_sd_path = g_m4board.sd_root_path;
     old_m4_rom_slot = g_m4board.rom_slot;
     imgui_state.options_m4_sd_path = old_m4_sd_path;
@@ -4159,9 +4161,9 @@ void imgui_render_options() {
       if (ImGui::Combo("CRTC Type", &crtc, crtc_type_labels,
                        IM_ARRAYSIZE(crtc_type_labels))) {
         CPC.crtc_type = crtc - 1;
-        // The machine still is the model Settings opened with.
+        // The chip for the machine that runs, not for the model chosen above.
         CRTC.crtc_type =
-            crtc_type_to_fit(CPC.crtc_type, imgui_state.old_cpc_settings.model);
+            crtc_type_to_fit(CPC.crtc_type, imgui_state.options_built.model);
         if (subcycle::Machine* m = subcycle_bridge_machine())
           m->set_crtc_type(CRTC.crtc_type);
       }
@@ -5224,11 +5226,10 @@ void imgui_render_options() {
   bool const m4_setup_changed =
       imgui_state.options_m4_sd_path != old_m4_sd_path ||
       imgui_state.options_m4_rom_slot != old_m4_rom_slot;
+  auto const& built = imgui_state.options_built;
   const bool needs_restart = options_needs_restart(
-      imgui_state.old_cpc_settings.model, CPC.model,
-      imgui_state.old_cpc_settings.ram_size, CPC.ram_size,
-      imgui_state.old_cpc_settings.keyboard, CPC.keyboard,
-      imgui_state.options_old_m4_enabled, g_m4board.enabled, m4_setup_changed,
+      built.model, CPC.model, built.ram_size, CPC.ram_size, built.keyboard,
+      CPC.keyboard, built.m4_enabled, g_m4board.enabled, m4_setup_changed,
       serial_config_changed);
   const ImVec4 kWarn(0.95f, 0.75f, 0.2f, 1.0f);
 
