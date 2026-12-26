@@ -523,16 +523,11 @@ void Machine::service_taps(const Bus& committed) {
 // rate comes round.
 void Machine::accumulate_audio() { accumulate_audio_bulk(1); }
 
-// k steps at one level. The output only hears changes, each at its own step
-// (PsgOutput), so cutting a stretch differently gives the same samples, and
-// every host-rate boundary inside the window emits at its exact step.
-void Machine::accumulate_audio_bulk(uint32_t k) {
-  uint8_t lv[3];
-  psg_levels(&sdev_, lv);
-  // What both sides hear besides the PSG: the analog-domain DACs
-  // (printer-device.md §3, amdrum-device.md §2), which are mono and swing like
-  // one PSG channel. Their latches are constant across a bulk window: any
-  // write drains audio first (catch-up-then-apply).
+// What both sides hear besides the PSG: the analog-domain DACs
+// (printer-device.md §3, amdrum-device.md §2), which are mono and swing like
+// one PSG channel. Their latches are constant across a bulk window: any
+// write drains audio first (catch-up-then-apply).
+long Machine::analog_dac_level() const {
   long dac = 0;
   if (digiblaster_) {
     PrinterRegs pr;
@@ -546,13 +541,46 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
     amdrum_peek(&addev_, &ar);
     dac += (static_cast<long>(ar.dac) - 128) * kPsgFullScale / 128;
   }
-  const auto set_levels = [&] {
-    const PsgSides side =
-        psg_mix(kPsgDac[lv[0]], kPsgDac[lv[1]], kPsgDac[lv[2]], dac, au_mix_);
-    au_left_.set_level(side.left, au_phase_, kPsgHz);
-    au_right_.set_level(side.right, au_phase_, kPsgHz);
+  return dac;
+}
+
+PsgSides Machine::mixed_sides() const {
+  uint8_t lv[3];
+  psg_levels(&sdev_, lv);
+  return psg_mix(kPsgDac[lv[0]], kPsgDac[lv[1]], kPsgDac[lv[2]],
+                 analog_dac_level(), au_mix_);
+}
+
+// A new mix is reached a percent at a time (36 ms from end to end): a jump
+// would click.
+void Machine::step_audio_mix() {
+  if (++au_mix_wait_ < kMixStepSamples) return;
+  au_mix_wait_ = 0;
+  const auto step = [](int at, int to) {
+    return at + (to > at ? 1 : 0) - (to < at ? 1 : 0);
   };
-  set_levels();
+  au_mix_ = {step(au_mix_.width, au_mix_wanted_.width),
+             step(au_mix_.centre, au_mix_wanted_.centre)};
+  const PsgSides side = mixed_sides();
+  au_left_.set_level(side.left, au_phase_, kPsgHz);
+  au_right_.set_level(side.right, au_phase_, kPsgHz);
+}
+
+// k steps at one level. The output only hears changes, each at its own step
+// (PsgOutput), so cutting a stretch differently gives the same samples, and
+// every host-rate boundary inside the window emits at its exact step.
+void Machine::accumulate_audio_bulk(uint32_t k) {
+  PsgSides side{};
+  if (au_mix_ == PsgMix{}) {
+    uint8_t lv[3];
+    psg_levels(&sdev_, lv);
+    const long both = kPsgDac[lv[1]] + analog_dac_level();
+    side = {kPsgDac[lv[0]] + both, kPsgDac[lv[2]] + both};
+  } else {
+    side = mixed_sides();
+  }
+  au_left_.set_level(side.left, au_phase_, kPsgHz);
+  au_right_.set_level(side.right, au_phase_, kPsgHz);
   while (k > 0) {
     // Steps until au_phase_ crosses the host-rate boundary (≥ 1 by the
     // au_phase_ < kPsgHz loop invariant).
@@ -576,17 +604,7 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
     }
     audio_.push_back(au_left_.take(kAudioGain));
     audio_.push_back(au_right_.take(kAudioGain));
-    if (!(au_mix_ == au_mix_wanted_) && ++au_mix_wait_ >= kMixStepSamples) {
-      // A new mix is reached a percent at a time (36 ms from end to end): a
-      // jump would click.
-      au_mix_wait_ = 0;
-      const auto step = [](int at, int to) {
-        return at + (to > at ? 1 : 0) - (to < at ? 1 : 0);
-      };
-      au_mix_ = {step(au_mix_.width, au_mix_wanted_.width),
-                 step(au_mix_.centre, au_mix_wanted_.centre)};
-      set_levels();
-    }
+    if (!(au_mix_ == au_mix_wanted_)) step_audio_mix();
   }
 }
 

@@ -2676,11 +2676,14 @@ uint16_t z80_batch_pc(const Device* dev) {
 
 int z80_batch_will_accept(const Device* dev, int irq) {
   const z80_state* z = static_cast<const z80_state*>(dev->self);
+  // Asked before every instruction, and nearly always nothing is pending: that
+  // comes first.
+  if (!z->nmi_pending &&
+      !(z->iff1 && !z->ei_delay && z->boundary_irq(irq != 0)))
+    return 0;
   // A chain of prefixes longer than one step goes on in the next: no interrupt
   // comes between a prefix and its opcode.
-  if (z->prefix != 0 || z->index != z80_state::IndexReg::HL) return 0;
-  return z->nmi_pending ||
-         (z->iff1 && !z->ei_delay && z->boundary_irq(irq != 0));
+  return z->prefix == 0 && z->index == z80_state::IndexReg::HL;
 }
 
 void z80_batch_release_bus(const Device* dev, int last_irq) {

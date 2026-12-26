@@ -576,6 +576,23 @@ class Machine {
   void accumulate_audio();    // one PSG sample + analog DACs + stereo emit
   void accumulate_audio_bulk(uint32_t k);  // k level-stable steps at once —
                                            // same arithmetic, boundary-exact
+  // What accumulate_audio_bulk() needs only while the mix is not the default.
+  // Kept out of it, as it runs up to a million times a second: inlined there,
+  // psg_mix()'s divisions are worked out for the default mix too, 2% of the
+  // Fast tier's instructions.
+#ifdef _MSC_VER
+  __declspec(noinline)
+#else
+  __attribute__((noinline))
+#endif
+  PsgSides mixed_sides() const;
+#ifdef _MSC_VER
+  __declspec(noinline)
+#else
+  __attribute__((noinline))
+#endif
+  void step_audio_mix();
+  long analog_dac_level() const;  // the Digiblaster and the AmDrum
   // The master-cycle tick with every device called by hardcoded direct name
   // instead of the fn-pointer array dispatch — models a fixed "soldered" board
   // and lets the compiler inline each tick. The Soldered tier's tick. Mirrors
