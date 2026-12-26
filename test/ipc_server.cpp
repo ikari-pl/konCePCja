@@ -2612,6 +2612,28 @@ TEST_F(IpcProfileLoadTest, SettingsCancelKeepsTheProfile) {
   EXPECT_EQ(128u, old.ram_size);
 }
 
+// The file may be gone, or hold the dialog's edits, before the main thread
+// hears of the load.
+TEST_F(IpcProfileLoadTest, SettingsCancelKeepsTheProfileAsItWasLoaded) {
+  imgui_state.show_options = true;
+  imgui_state.old_cpc_settings = CPC;
+  t_CPC const& old = imgui_state.old_cpc_settings;
+  EXPECT_OK(send_command("profile load same"));
+  EXPECT_OK(send_command("profile delete same"));
+  ipc_drain_input();
+  EXPECT_EQ(8u, old.speed);
+  EXPECT_EQ(20u, old.snd_volume);
+
+  ConfigProfile again;
+  again.speed = 6;
+  write("again", again);
+  EXPECT_OK(send_command("profile load again"));
+  CPC.speed = 7;  // an edit in Settings
+  EXPECT_OK(send_command("profile save again"));
+  ipc_drain_input();
+  EXPECT_EQ(6u, old.speed);
+}
+
 TEST_F(IpcServerTest, SettingsCancelKeepsTheMachineAClientChose) {
   ImGuiUIState const saved = imgui_state;
   unsigned char const saved_crtc = CRTC.crtc_type;

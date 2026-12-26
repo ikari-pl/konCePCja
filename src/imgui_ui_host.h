@@ -33,7 +33,7 @@ class ImGuiUiHost final : public IUiHost {
   void settings_baseline_set_kbd_layout(const std::string& name) override;
   void settings_baseline_set_scr_window(unsigned scr_window) override;
   void settings_baseline_set(SettingsNumber which, int value) override;
-  void settings_baseline_set_profile(const std::string& name) override;
+  void settings_baseline_set_profile(const NamedSettings& named) override;
   void settings_machine_rebuilt() override;
 
   void toggle_command_palette() override;

@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "config_profile.h"
 #include "kcpc/kcpc_host.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
@@ -129,7 +130,9 @@ bool is_window_key(const std::string& key);
 // An empty string on success, else the reply that says why not.
 std::string ipc_request_rebuild_and_wait();
 // A profile went into the settings: an open Settings dialog's Cancel keeps it.
-void tell_settings_profile(const std::string& name);
+// Takes the values, as the profile's file can change before the main thread
+// hears of them.
+void tell_settings_profile(const NamedSettings& named);
 enum class IpcConfigSaveResult : uint8_t {
   Ok,
   Failed,

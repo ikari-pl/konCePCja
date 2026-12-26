@@ -26,7 +26,6 @@
 #include "imgui_impl_sdlrenderer3.h"
 #include "imgui_ui.h"
 #include "koncepcja.h"  // koncpc_config_sidecar_file
-#include "log.h"
 #include "m4board.h"
 #include "menu_bridge.h"
 #include "video_gpu.h"
@@ -292,14 +291,10 @@ void ImGuiUiHost::settings_baseline_set(SettingsNumber which, int value) {
   }
 }
 
-void ImGuiUiHost::settings_baseline_set_profile(const std::string& name) {
+void ImGuiUiHost::settings_baseline_set_profile(const NamedSettings& named) {
   if (imgui_state.show_options) {
     // Only what the profile names: the rest of CPC may be edits.
-    if (auto const err =
-            g_profile_manager.overlay(name, imgui_state.old_cpc_settings);
-        !err.empty()) {
-      LOG_ERROR("Settings: profile " << name << ": " << err);
-    }
+    config_profile_overlay(named, imgui_state.old_cpc_settings);
   }
 }
 

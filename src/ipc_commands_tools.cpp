@@ -252,7 +252,7 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
   }
   if (parts[1] == "load") {
     if (parts.size() < 3) return "ERR 400 missing profile name\n";
-    // ConfigProfileManager::load() is pure state application — it writes
+    // ConfigProfileManager::use() is pure state application — it writes
     // CPC.model/ram_size/etc with no idle and no rebuild. At runtime
     // that races the Z80 thread and leaves banks/ASIC/ROMs on the old
     // machine (beads-x3ka). Hold a pause lease across the apply; when
@@ -263,11 +263,13 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
     ConfigProfile const before = config_profile_of(CPC);
     std::string const name_before = g_profile_manager.current();
 
-    auto err = g_profile_manager.load(parts[2]);
+    NamedSettings named;
+    auto err = g_profile_manager.read(parts[2], named);
     if (!err.empty()) {
       lease.restore_run_state();
       return "ERR " + err + "\n";
     }
+    g_profile_manager.use(parts[2], named);
     // The profile names the model, so an older staged `config set model` is
     // off: ipc_drain_rebuild would build that one instead.
     int const staged_model = g_pending_model.exchange(-1);
@@ -293,7 +295,7 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
           g_profile_manager.set_current(name_before);
           g_pending_model.store(staged_model);
         } else {
-          tell_settings_profile(parts[2]);
+          tell_settings_profile(named);
         }
         if (!in_flight) lease.restore_run_state();
         return rebuild_err;
@@ -302,7 +304,7 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
       update_cpc_speed();
       if (CPC.InputMapper) CPC.InputMapper->set_joystick_emulation();
     }
-    tell_settings_profile(parts[2]);
+    tell_settings_profile(named);
 
     // Inner rebuild saw us already paused (outer lease), so it left the
     // machine stopped. Soft loads also stay paused under the lease.

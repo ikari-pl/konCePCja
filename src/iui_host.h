@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <string>
 
+#include "config_profile.h"
+
 union SDL_Event;
 struct SDL_Window;
 struct SDL_Renderer;
@@ -138,7 +140,7 @@ class IUiHost {
   virtual void settings_baseline_set_kbd_layout(const std::string& /*name*/) {}
   virtual void settings_baseline_set_scr_window(unsigned /*scr_window*/) {}
   virtual void settings_baseline_set(SettingsNumber /*which*/, int /*value*/) {}
-  virtual void settings_baseline_set_profile(const std::string& /*name*/) {}
+  virtual void settings_baseline_set_profile(const NamedSettings& /*named*/) {}
   // The machine was rebuilt from the present settings outside the dialog.
   virtual void settings_machine_rebuilt() {}
 

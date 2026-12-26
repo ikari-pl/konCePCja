@@ -403,8 +403,8 @@ void drain_settings_news() {
 }  // namespace
 
 namespace ipc_commands {
-void tell_settings_profile(const std::string& name) {
-  tell_settings([name] { ui_host().settings_baseline_set_profile(name); });
+void tell_settings_profile(const NamedSettings& named) {
+  tell_settings([named] { ui_host().settings_baseline_set_profile(named); });
 }
 }  // namespace ipc_commands
 
