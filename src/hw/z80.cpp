@@ -2678,9 +2678,9 @@ int z80_batch_will_accept(const Device* dev, int irq) {
   const z80_state* z = static_cast<const z80_state*>(dev->self);
   // Asked before every instruction, and nearly always nothing is pending: that
   // comes first.
-  if (!z->nmi_pending &&
-      !(z->iff1 && !z->ei_delay && z->boundary_irq(irq != 0)))
-    return 0;
+  const bool pending =
+      z->nmi_pending || (z->iff1 && !z->ei_delay && z->boundary_irq(irq != 0));
+  if (!pending) return 0;
   // A chain of prefixes longer than one step goes on in the next: no interrupt
   // comes between a prefix and its opcode.
   return z->prefix == 0 && z->index == z80_state::IndexReg::HL;
