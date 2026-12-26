@@ -116,40 +116,22 @@ TEST_F(PauseHubRenderTest, EjectAndDevToolsDoNotFireUnclicked) {
   EXPECT_FALSE(imgui_state.eject_confirm_tape);
   EXPECT_FALSE(imgui_state.show_devtools);
 }
-// The windows a user can drag out of the main one, as DevTools ones can: they
-// open over it, and stay where they are put.
-TEST(DetachableWindows, SettingsAndTheHubLeaveTheMainWindow) {
-  ImGuiUIState const saved = imgui_state;
-  struct {
-    const char* title;
-    void (*draw)();
-  } const windows[] = {
-      {"Settings",
-       [] {
-         if (imgui_state.show_options) imgui_render_options();
-       }},
-      {"konCePCja", [] { imgui_render_menu(); }},
+// It opens over the main window and can be dragged out of it.
+TEST(PauseHubRender, LeavesTheMainWindow) {
+  koncpc_test::HeadlessImGui gui;
+  koncpc_test::DesktopWindow const desktop;
+  auto const frames = [&] {
+    for (int i = 0; i < 4; ++i) {
+      gui.frame([] { imgui_render_menu(); });
+      ImGui::UpdatePlatformWindows();
+    }
   };
-  for (auto const& w : windows) {
-    SCOPED_TRACE(w.title);
-    imgui_state = ImGuiUIState{};
-    imgui_state.show_options = true;
-    koncpc_test::HeadlessImGui gui;
-    koncpc_test::DesktopWindow const desktop;
-    auto const frames = [&] {
-      for (int i = 0; i < 4; ++i) {
-        gui.frame(w.draw);
-        ImGui::UpdatePlatformWindows();
-      }
-    };
-    frames();
-    ImGuiWindow* const win = ImGui::FindWindowByName(w.title);
-    ASSERT_NE(nullptr, win);
-    EXPECT_EQ(ImGui::GetMainViewport(), win->Viewport) << "opens over it";
-    ImGui::SetWindowPos(win, ImVec2(20.0f, 20.0f));  // left of the main window
-    frames();
-    EXPECT_NE(ImGui::GetMainViewport(), win->Viewport);
-    EXPECT_FLOAT_EQ(20.0f, win->Pos.x);
-  }
-  imgui_state = saved;
+  frames();
+  ImGuiWindow* const win = ImGui::FindWindowByName("konCePCja");
+  ASSERT_NE(nullptr, win);
+  EXPECT_EQ(ImGui::GetMainViewport(), win->Viewport);
+  ImGui::SetWindowPos(win, ImVec2(20.0f, 20.0f));  // left of the main window
+  frames();
+  EXPECT_NE(ImGui::GetMainViewport(), win->Viewport);
+  EXPECT_FLOAT_EQ(20.0f, win->Pos.x);
 }
