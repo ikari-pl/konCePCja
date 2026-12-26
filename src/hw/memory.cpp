@@ -453,9 +453,11 @@ void mem_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
     m->wr_armed = 0;
   }
 
-  // The Plus DMA sees the bank map and the write committed above. Its
-  // separate request never triggers a CPU cartridge access or a RAM write.
-  if (in->dma.fetch) out->dma.data = mem_read(m, in->dma.addr);
+  // The Plus DMA reads RAM: the bank map and the write committed above, never
+  // a ROM the CPU has paged over the list's address (a GX4000 plays the RAM's
+  // list under a cartridge page at 0x8000, issue #256). Its separate request
+  // never triggers a CPU cartridge access or a RAM write.
+  if (in->dma.fetch) out->dma.data = *banked_ptr(m, in->dma.addr);
 
   // Memory access. Writes land in the banked RAM page (through ROM overlays)
   // via the one-tick latch; reads yield to expansion overlays (/ROMDIS
