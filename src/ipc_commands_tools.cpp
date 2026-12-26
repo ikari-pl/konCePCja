@@ -717,7 +717,9 @@ void register_tools_commands() {
       "  load: applies the profile under a pause lease. When model or "
       "ram_size changes, rebuilds the machine on the main thread (same "
       "idle path as `config apply`) so mid-run switches cannot race the "
-      "Z80 thread. Failed load/rebuild resumes the caller; "
+      "Z80 thread. A profile that cannot be read changes nothing; "
+      "`ERR 500 rebuild-failed` leaves the CPC stopped, with no machine, "
+      "until a later rebuild succeeds and `run` is sent; "
       "`ERR 504 rebuild-still-running` leaves the machine paused. Refused "
       "as an `event` command: ERR 409 not-from-event.",
       cmd_profile, [](const Words& parts) {
