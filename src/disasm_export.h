@@ -13,6 +13,9 @@
 
 #include "types.h"
 
+class DisassembledLine;
+struct DataArea;
+
 struct DisasmExportLine {
   word address = 0;
   std::string label;  // the symbol at this address, or empty
@@ -23,6 +26,18 @@ struct DisasmExportLine {
 
 // The name of an address, or empty when it has none.
 using DisasmSymbolAt = std::function<std::string(word)>;
+
+// What a listing shows of a marked data area and of an operand; the IPC
+// `disasm` command uses them too.
+//
+// The line of the data area at `pos`, not past `last`. `bytes` gets the bytes
+// the line shows, always one at least.
+std::string disasm_data_line(const DataArea& area, word pos, word last,
+                             std::vector<byte>& bytes);
+// Puts the name of the address `line` refers to into `text` in place of the
+// number, if it has one.
+void disasm_name_operand(std::string& text, const DisassembledLine& line,
+                         const DisasmSymbolAt& symbol_at);
 
 // `start` to `end` inclusive, at most `max_lines` lines. An empty `symbol_at`
 // means no labels and no names in operands.

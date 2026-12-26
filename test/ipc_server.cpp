@@ -15,10 +15,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "asm_source.h"
@@ -2411,6 +2413,22 @@ TEST_F(IpcServerTest, DisasmWithSymbols) {
   auto resp = send_command("disasm 0x0000 1 --symbols");
   EXPECT_TRUE(resp.find("OK") != std::string::npos);
   EXPECT_TRUE(resp.find("entry_point") != std::string::npos);
+}
+
+// The operand and the data line, as `disasm export` writes them.
+TEST_F(IpcServerTest, DisasmNamesOperandsAndShowsDataAreas) {
+  EXPECT_OK(send_command("mem write 0x9000 CD3490010203"));
+  EXPECT_OK(send_command("sym add 0x9034 target"));
+  EXPECT_OK(send_command("data mark 0x9003 0x9005 bytes"));
+  EXPECT_EQ(send_command("disasm 0x9000 2 --symbols"),
+            "OK\n9000:   cd3490 call target\n9003:          db $01,$02,$03\n");
+  std::string const source =
+      send_command("disasm export 0x9000 0x9005 --symbols");
+  EXPECT_NE(source.find("  call target  ; 9000: CD 34 90\n  db $01,$02,$03  ;"),
+            std::string::npos)
+      << source;
+  send_command("data clear 0x9003");
+  send_command("sym del target");
 }
 
 TEST_F(IpcServerTest, MemFindHex) {

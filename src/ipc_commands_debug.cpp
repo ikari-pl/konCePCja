@@ -59,31 +59,6 @@ extern t_PSG PSG;
 
 namespace ipc_commands {
 namespace {
-// One listing line of the data area at `pos`, not past `last`. `bytes` gets
-// what was read, `line_bytes` how much of it the line shows.
-std::string data_area_line(const DataArea& area, word pos, word last,
-                           std::vector<uint8_t>& bytes, int& line_bytes) {
-  int const most = area.type == DataType::TEXT ? 64 : 8;
-  int const count = std::min({area.end - pos + 1, most, last - pos + 1});
-  bytes.resize(count);
-  for (int i = 0; i < count; i++)
-    bytes[i] = z80_read_mem(static_cast<word>(pos + i));
-  return DataAreaManager::format_area(area, pos, bytes.data(), bytes.size(),
-                                      line_bytes);
-}
-
-// Puts the symbol for the address `line` refers to into `instr` in place of
-// the number. False when that address has none.
-bool name_reference(std::string& instr, const DisassembledLine& line) {
-  if (line.ref_address_string_.empty()) return false;
-  std::string const sym = g_symfile.lookupAddr(line.ref_address_);
-  if (sym.empty()) return false;
-  auto const at = instr.find(line.ref_address_string_);
-  if (at != std::string::npos)
-    instr.replace(at, line.ref_address_string_.size(), sym);
-  return true;
-}
-
 // Upper bound on waiting for the Z80 thread to go idle before a step command
 // touches machine state. Generous (a frame is 20ms); the point is that a stuck
 // Z80 thread cannot hang the single-connection IPC server indefinitely.
@@ -1239,26 +1214,18 @@ std::string cmd_disasm(const Words& parts, const std::string& /*line*/) {
       // Check if this address is in a data area
       std::optional<DataArea> const da = g_data_areas.find(pos);
       if (da) {
-        std::vector<uint8_t> membuf;
-        int line_bytes = 0;
-        std::string const formatted =
-            data_area_line(*da, pos, 0xFFFF, membuf, line_bytes);
+        std::vector<byte> shown;
+        std::string const formatted = disasm_data_line(*da, pos, 0xFFFF, shown);
         resp << std::setfill('0') << std::setw(4) << std::hex << pos
              << ":          " << formatted << "\n";
-        if (line_bytes == 0) line_bytes = 1;
-        pos = static_cast<word>(pos + line_bytes);
+        pos = static_cast<word>(pos + shown.size());
       } else {
         auto line = disassemble_one(pos, code, entry_points);
         code.lines.insert(line);
-        std::string instr = line.instruction_;
-        if (with_symbols && name_reference(instr, line)) {
-          resp << std::setfill('0') << std::setw(4) << std::hex << line.address_
-               << ": ";
-          resp << std::setfill(' ') << std::setw(8) << line.opcode_ << " "
-               << instr << "\n";
-        } else {
-          resp << line << "\n";
-        }
+        if (with_symbols)
+          disasm_name_operand(line.instruction_, line,
+                              [](word at) { return g_symfile.lookupAddr(at); });
+        resp << line << "\n";
         pos = static_cast<word>(pos + line.Size());
       }
     }

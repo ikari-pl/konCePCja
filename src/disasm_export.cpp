@@ -12,6 +12,29 @@
 #include "z80_disassembly.h"
 #include "z80_view.h"
 
+std::string disasm_data_line(const DataArea& area, word pos, word last,
+                             std::vector<byte>& bytes) {
+  dword const longest = area.type == DataType::TEXT ? 64 : 8;
+  dword const to = std::min<dword>({area.end, last, pos + longest - 1});
+  bytes.clear();
+  for (dword at = pos; at <= to; at++)
+    bytes.push_back(z80_read_mem(static_cast<word>(at)));
+  int size = 0;
+  std::string text =
+      DataAreaManager::format_area(area, pos, bytes.data(), bytes.size(), size);
+  bytes.resize(std::max(size, 1));
+  return text;
+}
+
+void disasm_name_operand(std::string& text, const DisassembledLine& line,
+                         const DisasmSymbolAt& symbol_at) {
+  if (line.ref_address_string_.empty()) return;
+  std::string const name = symbol_at(line.ref_address_);
+  auto const at = text.find(line.ref_address_string_);
+  if (!name.empty() && at != std::string::npos)
+    text.replace(at, line.ref_address_string_.size(), name);
+}
+
 std::vector<DisasmExportLine> disasm_export_lines(
     word start, word end, const DisasmSymbolAt& symbol_at,
     std::size_t max_lines) {
@@ -26,32 +49,18 @@ std::vector<DisasmExportLine> disasm_export_lines(
     out.address = static_cast<word>(pos);
     if (symbol_at) out.label = symbol_at(out.address);
 
-    int size = 0;
     if (std::optional<DataArea> const area = g_data_areas.find(out.address)) {
       out.data = true;
-      dword const longest = area->type == DataType::TEXT ? 64 : 8;
-      dword const last = std::min<dword>({area->end, end, pos + longest - 1});
-      for (dword at = pos; at <= last; at++)
-        out.bytes.push_back(z80_read_mem(static_cast<word>(at)));
-      out.text = DataAreaManager::format_area(
-          *area, out.address, out.bytes.data(), out.bytes.size(), size);
-      size = std::max(size, 1);
-      out.bytes.resize(size);
+      out.text = disasm_data_line(*area, out.address, end, out.bytes);
     } else {
       auto const line = disassemble_one(pos, code, entry_points);
-      size = line.Size();
-      for (int i = 0; i < size; i++)
+      for (int i = 0; i < line.Size(); i++)
         out.bytes.push_back(z80_read_mem(static_cast<word>(pos + i)));
       out.text = disassembled_source(line);
-      if (symbol_at && !line.ref_address_string_.empty()) {
-        std::string const name = symbol_at(line.ref_address_);
-        auto const at = out.text.find(line.ref_address_string_);
-        if (!name.empty() && at != std::string::npos)
-          out.text.replace(at, line.ref_address_string_.size(), name);
-      }
+      if (symbol_at) disasm_name_operand(out.text, line, symbol_at);
     }
+    pos += out.bytes.size();
     lines.push_back(std::move(out));
-    pos += size;
   }
   return lines;
 }
