@@ -172,6 +172,8 @@ struct asic_t {
   bool extend_border;
   unsigned int hscroll;
   unsigned int vscroll;
+  byte split_line;           // &6801: the split scanline (0 = no split)
+  word split_addr;           // &6802-3: the split's display address
   byte sprites[16][16][16];  // [id][x][y]; palette index + 16, 0 = transparent
   int16_t sprites_x[16];
   int16_t sprites_y[16];

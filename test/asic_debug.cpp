@@ -186,6 +186,16 @@ TEST_F(AsicDebugTest, AllDumpContainsSections) {
   EXPECT_NE(result.find("[palette]"), std::string::npos);
 }
 
+TEST_F(AsicDebugTest, AllDumpReportsSplit) {
+  std::string result = asic_dump_all();
+  EXPECT_NE(result.find("split_line=0 split_addr=0000"), std::string::npos);
+
+  asic.split_line = 31;
+  asic.split_addr = 0x3000 + 744;
+  result = asic_dump_all();
+  EXPECT_NE(result.find("split_line=31 split_addr=32E8"), std::string::npos);
+}
+
 TEST_F(AsicDebugTest, AllDumpReflectsLockState) {
   asic.locked = false;
   std::string result = asic_dump_all();

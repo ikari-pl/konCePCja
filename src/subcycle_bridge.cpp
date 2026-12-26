@@ -2363,6 +2363,8 @@ void subcycle_bridge_refresh_asic_view() {
   asic.hscroll = ar.hscroll;
   asic.vscroll = ar.vscroll;
   asic.extend_border = ar.extend_border != 0;
+  asic.split_line = ar.split_line;
+  asic.split_addr = ar.split_addr;
   asic.interrupt_vector = ar.int_vector;
   asic.raster_interrupt = ar.pri_line != 0;
   for (int i = 0; i < 16; ++i) {
