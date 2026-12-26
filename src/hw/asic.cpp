@@ -122,7 +122,17 @@ struct asic_state {
   // screen at that moment from the matching pixel (zakcpc HW-35).
   uint8_t pal_phase = 0xFF;
   bool pal_wr_prev = false;  // the palette write strobe's previous cycle (edge)
+
+  // Session-local, never saved (the blob ends before them, kAsicSavedSize):
+  // the CPU's writes to sprite pixel RAM so far, and the sprite the last one
+  // wrote.  The renderer takes that sprite's pixels on screen while the write
+  // lands as lost (asic_vid_sprite_write).
+  uint32_t spr_wr_seq = 0;
+  uint8_t spr_wr_id = 0;
 };
+
+// The saved part of asic_state: everything before the session-local tail.
+constexpr size_t kAsicSavedSize = offsetof(asic_state, spr_wr_seq);
 
 // The pixel offset of a palette write inside the character being shown: one
 // master phase = one 768-wide pixel; calibrated so a Gate Array ink OUT lands
@@ -435,6 +445,8 @@ void decode_write(asic_state* a, uint16_t addr, uint8_t val) {
   a->page[addr & 0x3FFF] = sprite_px ? static_cast<uint8_t>(val & 0x0F) : val;
   if (sprite_px) {
     decode_sprite_pixel(a, addr, val);  // pixels are read live, not snapshot
+    a->spr_wr_seq++;
+    a->spr_wr_id = static_cast<uint8_t>((addr & 0x0F00) >> 8);
   } else if (addr >= 0x6000 && addr < 0x6080) {
     a->vid_gen++;
     decode_sprite_attr(a, addr, val);
@@ -794,14 +806,14 @@ void asic_dev_reset(void* self) {
 }
 
 size_t asic_dev_state_size(const void* /*unused*/) {
-  return sizeof(asic_state) + 1;
+  return kAsicSavedSize + 1;
 }
 void asic_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
   // v5 appends the palette write phase, v4 the PSG selection snoop, v3 the
   // acknowledge state.
   b[0] = 5;
-  std::memcpy(b + 1, self, sizeof(asic_state));
+  std::memcpy(b + 1, self, kAsicSavedSize);
   // vid_gen is a session-local cache key, not machine state: zero it in the
   // blob so saves stay canonical (byte-identical for identical hardware
   // state); every load re-keys it below.
@@ -812,7 +824,7 @@ void asic_load(void* self, const void* buf) {
   const uint32_t live_gen = a->vid_gen;
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] == 5) {
-    std::memcpy(self, b + 1, sizeof(asic_state));
+    std::memcpy(self, b + 1, kAsicSavedSize);
   } else if (b[0] == 4) {
     std::memcpy(self, b + 1, offsetof(asic_state, pal_phase));
   } else if (b[0] >= 1 && b[0] <= 3) {
@@ -1093,6 +1105,12 @@ uint16_t asic_vid_palette(const Device* dev, int index) {
 
 int asic_vid_palette_set(const Device* dev, int index) {
   return static_cast<const asic_state*>(dev->self)->pal_set[index & 0x1F];
+}
+
+uint32_t asic_vid_sprite_write(const Device* dev, int* id) {
+  const asic_state* a = static_cast<const asic_state*>(dev->self);
+  *id = a->spr_wr_id;
+  return a->spr_wr_seq;
 }
 
 uint8_t asic_vid_sprite_pixel(const Device* dev, int id, int x, int y) {

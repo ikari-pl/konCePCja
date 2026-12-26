@@ -197,6 +197,11 @@ struct video_state {
   // the write's pixel (asic_vid_pal_offset) instead of waiting a character.
   uint8_t last_idx[16] = {};
   int last_x0 = -1, last_row = -1;
+  // A CPU write to sprite pixel RAM (derived render state, never serialized):
+  // the ASIC's write count as last seen, and the sprite whose pixels the
+  // character being painted loses (-1: none).  See asic_vid_sprite_write.
+  uint32_t spr_wr_seen = 0;
+  int spr_lost = -1;
   int beam_col = 0;    // visible char column of the beam (0..kVisChars-1)
   int beam_row = 0;    // visible scanline of the beam (0..fb_h-1)
   uint8_t fetch0 = 0;  // byte 0 of the character, latched off the RAM fetch bus
@@ -475,6 +480,17 @@ void plus_note_active_line(video_state* v, int frame_line) {
   }
 }
 
+// Each character: did a CPU write to sprite pixel RAM land since the last
+// one?  It lands before this character is painted (a write in microsecond j
+// is applied before cell j's render, both tiers), and the sprite it wrote
+// loses its pixels in this character's second quarter.
+void plus_take_sprite_write(video_state* v) {
+  int id = 0;
+  const uint32_t seq = asic_vid_sprite_write(v->asic, &id);
+  v->spr_lost = seq != v->spr_wr_seen ? id : -1;
+  v->spr_wr_seen = seq;
+}
+
 void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
                       bool dispen, uint8_t byte1, int x0, int char_w) {
   // A register write since the line's snapshot (a mid-line ink or palette
@@ -583,6 +599,7 @@ void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
   // mapping cannot move inside a cell).
   uint32_t rgb_have = 0;
   uint8_t rgb_r[32], rgb_g[32], rgb_b[32];
+  const int lost_x0 = char_w / 4, lost_x1 = char_w / 2;
   for (int lx = 0; lx < char_w; ++lx) {
     // hscroll shifts the BACKGROUND right by hs pixels, pulling from the
     // previous cell at the left edge; the sprite layer is not scrolled.
@@ -594,6 +611,8 @@ void render_cell_plus(video_state* v, const GateArrayRegs* g, uint8_t mode,
       // pixel may fall outside it); first opaque candidate wins (sprite 0
       // keeps the highest priority).
       const int c = cand[cc];
+      if (v->lc_id[c] == v->spr_lost && lx >= lost_x0 && lx < lost_x1)
+        continue;  // lost to a CPU write (transparent)
       const int dx = (px_xbase + lx) - v->lc_sx[c];
       if (dx < 0) continue;
       const int col = dx >> v->lc_shift[c];
@@ -714,6 +733,7 @@ void render_char(video_state* v, const Bus* in, uint8_t byte1) {
   const int char_w = v->fb_w / kVisChars;  // 16 for a 768-wide canvas
   const bool visible = !in->vid.vsync && on_canvas(v);
   if (v->plus_active) {
+    plus_take_sprite_write(v);
     if (in->vid.dispen) {
       plus_note_active_line(v, in->vid.frame_line);
     } else {  // the pre-display fetch latch
@@ -937,6 +957,7 @@ void video_batch_cells(const Device* vid, const uint8_t* ram,
     if (view.edges) batch_cell_edges(v, view);  // rare (≤3 chars a line)
 
     if (v->plus_active) {
+      plus_take_sprite_write(v);
       if (view.levels & CRTC_LVL_DISPEN) {
         plus_note_active_line(v, view.frame_line);
       } else {  // pre-display fetch
