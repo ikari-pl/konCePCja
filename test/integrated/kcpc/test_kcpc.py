@@ -4466,6 +4466,8 @@ def test_configuration_is_read_set_and_applied() -> None:
                 c.config_set, 'no_such_key', '1')
         refused(kc.BAD_PAYLOAD, 'a model that does not exist', c.config_set,
                 'model', '9')
+        refused(kc.BAD_PAYLOAD, 'an M4 folder outside the working one',
+                c.config_set, 'm4_sd_path', '../sd')
         refused(kc.BAD_PAYLOAD, 'a model that is no number', c.config_set,
                 'model', 'plus')
         refused(kc.BAD_PAYLOAD, 'a RAM size that does not exist',
