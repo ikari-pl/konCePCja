@@ -2473,6 +2473,16 @@ TEST_F(IpcServerTest, AChangeThatThrowsPutsTheRunStateBack) {
   EXPECT_FALSE(CPC.paused);
   EXPECT_FALSE(g_emu_paused.load());
 
+  // Any holder: most handlers have a lease and nothing else.
+  EXPECT_THROW(
+      {
+        CpcPauseLease const lease;
+        fail();
+      },
+      std::bad_alloc);
+  EXPECT_FALSE(CPC.paused);
+  EXPECT_FALSE(g_emu_paused.load());
+
   CPC.paused = saved_paused;
   g_emu_paused.store(saved_emu_paused);
 }

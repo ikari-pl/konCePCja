@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -785,6 +786,8 @@ class CpcPauseLease {
   explicit CpcPauseLease(
       CpcPauseLeaseMode mode = CpcPauseLeaseMode::WaitImmediately,
       int idle_timeout_ms = -1);  // -1: cpc_idle_timeout_ms()
+  // A lease left by an exception puts the run state back, like
+  // restore_run_state(). One dropped in any other way does not.
   ~CpcPauseLease();
   CpcPauseLease(const CpcPauseLease&) = delete;
   CpcPauseLease& operator=(const CpcPauseLease&) = delete;
@@ -859,6 +862,7 @@ class CpcPauseLease {
   bool owns_ = false;  // counted in the machine's holder (claim_machine())
   uint64_t hold_id_ = 0;
   int idle_timeout_ms_ = -1;
+  int exceptions_ = std::uncaught_exceptions();  // in flight when it was taken
 };
 
 // Puts the keyboard table and character set of `keyboard` (CPC.keyboard) into

@@ -2283,7 +2283,13 @@ CpcPauseLease::CpcPauseLease(CpcPauseLease&& other) noexcept
   other.owns_ = false;
 }
 
-CpcPauseLease::~CpcPauseLease() { release(); }
+CpcPauseLease::~CpcPauseLease() {
+  if (std::uncaught_exceptions() > exceptions_) {
+    restore_run_state();
+  } else {
+    release();
+  }
+}
 
 bool CpcPauseLease::wait() {
   if (!active_ || idle_) return idle_;
