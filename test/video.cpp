@@ -356,6 +356,44 @@ TEST_F(ComputeScaleTest, StretchBranchWithNoChromeStartsAtTheTop) {
   EXPECT_EQ(win_h, t.height);
 }
 
+// ── The SDL_Renderer styles follow the window ───────────────────────────────
+// A style's init makes the window at the surface's size; the real size comes
+// after it, and may change at any time. The software-scaled SDL styles placed
+// the picture once, in init, so a switch to one of them showed it half out of
+// the window.
+TEST(SdlStyles, ThePictureFollowsAWindowResizedAfterInit) {
+  if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+    GTEST_SKIP() << "no SDL video: " << SDL_GetError();
+  }
+  t_CPC const saved_cpc = CPC;
+  SDL_Window* const saved_window = mainSDLWindow;
+  CPC.scr_scale = 1;
+  CPC.scr_crt_aspect = 1;
+  CPC.scr_preserve_aspect_ratio = 1;
+  CPC.workspace_layout = t_CPC::WorkspaceLayoutMode::Classic;
+  int tried = 0;
+  for (video_plugin& style : video_plugin_list) {
+    if (std::string(style.name).find("(SDL)") == std::string::npos) continue;
+    SCOPED_TRACE(style.name);
+    if (style.init(&style, 2, false) == nullptr) continue;
+    ++tried;
+    SDL_SetWindowSize(mainSDLWindow, CPC_RENDER_WIDTH,
+                      CPC_RENDER_WIDTH * 3 / 4);
+    SDL_SyncWindow(mainSDLWindow);
+    int win_w = 0;
+    int win_h = 0;
+    SDL_GetWindowSize(mainSDLWindow, &win_w, &win_h);
+    style.flip(&style);
+    EXPECT_FLOAT_EQ(style.x_offset, 0.5F * (win_w - style.width));
+    EXPECT_FLOAT_EQ(style.y_offset, 0.5F * (win_h - style.height));
+    style.close();
+  }
+  mainSDLWindow = saved_window;
+  CPC = saved_cpc;
+  SDL_QuitSubSystem(SDL_INIT_VIDEO);
+  if (tried == 0) GTEST_SKIP() << "no SDL_Renderer here";
+}
+
 // ── The scale picker ────────────────────────────────────────────────────────
 // The Settings Video tab and the View > Scale menu resize through
 // koncpc_set_scale().  It kept its own copy of the sizing formula — from the

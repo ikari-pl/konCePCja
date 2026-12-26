@@ -990,7 +990,14 @@ void sdlr_swscale_close();
 // Present one SDL_Renderer frame: the CPC texture with the UI chrome over it.
 // In Classic layout the UI queues the CPC image as its background so its
 // windows draw on top; a host without chrome leaves it to us.
-void sdlr_present(const video_plugin* t) {
+void sdlr_present(video_plugin* t) {
+  // Every frame: the window may have a new size (it gets its real one only
+  // after the style's init), and the 4:3 setting may have changed.
+  compute_scale(t, vid->w, vid->h);
+  // LINEAR for the 4:3 stretch, NEAREST for square pixels.
+  SDL_SetTextureScaleMode(cpc_sdl_texture, CPC.scr_crt_aspect
+                                               ? SDL_SCALEMODE_LINEAR
+                                               : SDL_SCALEMODE_NEAREST);
   bool const classic =
       CPC.workspace_layout == t_CPC::WorkspaceLayoutMode::Classic;
   SDL_FRect const dst{
@@ -1080,14 +1087,6 @@ SDL_Surface* sdlr_init(video_plugin* t, int scale, bool fs) {
 }
 
 void sdlr_flip(video_plugin* t) {
-  // Recompute display area each frame (handles window resize, 4:3 aspect)
-  compute_scale(t, vid->w, vid->h);
-
-  // Update texture filtering: LINEAR for 4:3 stretch, NEAREST for square pixels
-  SDL_SetTextureScaleMode(cpc_sdl_texture, CPC.scr_crt_aspect
-                                               ? SDL_SCALEMODE_LINEAR
-                                               : SDL_SCALEMODE_NEAREST);
-
   // Upload CPC framebuffer to SDL texture
   SDL_UpdateTexture(cpc_sdl_texture, nullptr, vid->pixels, vid->pitch);
 
