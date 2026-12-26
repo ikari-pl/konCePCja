@@ -370,7 +370,7 @@ Tune `KoncepcjaIPC(timeout=5.0)` if the machine is slow.
 3. Use `EmulatorRunner` as a context manager — it cleans up the process even on
    exception.
 4. If the test exercises a threaded-only path, gate it with `ipc.is_threaded()`
-   and skip (return `True`) in headless mode.
+   and return `SKIPPED` in headless mode, never `True`: a skip is not a pass.
 
 #### Testing the restart vectors: use a prepared ROM, not `mem write`
 
