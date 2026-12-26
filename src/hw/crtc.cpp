@@ -839,8 +839,11 @@ void crtc_restore_v3(const Device* dev, uint16_t ma, uint16_t scanline,
   c->in_vta = (flags & 0x80) != 0;
   c->vta = static_cast<uint8_t>(vta & 31);
   // The header has no row address: the one a frame without splits is at. A row
-  // on which hcc never meets R1 shows the first one's again.
-  const int rows = c->vcc + (c->type == 3 && c->in_vta ? 1 : 0);
+  // on which hcc never meets R1 shows the first one's again. In the adjust vcc
+  // is one short on type 3, and on type 0 once the raster has run past R9.
+  const bool uncounted_row =
+      c->in_vta && (c->type == 3 || (c->type == 0 && c->ra > c->reg[9]));
+  const int rows = c->vcc + (uncounted_row ? 1 : 0);
   const int row_chars = c->reg[1] <= c->reg[0] ? c->reg[1] : 0;
   c->ma_row =
       static_cast<uint16_t>((start_address(c) + (rows * row_chars)) & 0x3FFF);
