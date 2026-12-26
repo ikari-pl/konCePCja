@@ -4549,6 +4549,8 @@ void reinit_video(const char* skipped, const char* failed,
   }
   audio_pause();
   before_shutdown();
+  // The save-state thumbnails are textures of the device that goes away here.
+  ui_host().release_video_textures();
   video_shutdown();
   if (video_init()) {
     fputs(failed, stderr);
@@ -7078,14 +7080,7 @@ void service_video_switch() {
   reinit_video(
       "Video switch skipped: Z80 thread is not responding",
       "video_init() failed after plugin change. Aborting.\n",
-      [] {
-        // Free cached save-state thumbnail textures while the OLD render
-        // device is still alive — video_shutdown() destroys it, leaving stale
-        // GPU handles that would be used/freed against a dead device on next
-        // use.
-        ui_host().release_video_textures();
-        host_delay_ms(20);
-      },
+      [] { host_delay_ms(20); },
       [&] {
         // Only restore window geometry if the output size didn't change
         // (i.e. only the plugin changed, not scale/fullscreen)
