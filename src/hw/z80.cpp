@@ -2526,8 +2526,9 @@ struct BatchEngine {
   // z->opcode is a prefix: fetch on to the opcode itself. Each byte is its own
   // full M1 (4 T + refresh bump). Memory may hold nothing but DD and FD, so a
   // long chain is left unfinished (false): z80_batch_ready() is 0 then, and the
-  // per-cycle engine goes on with it. Kept out of z80_batch_step(): inlined
-  // there it costs every instruction, 3% of the Fast tier's speed.
+  // next batch step or the per-cycle engine goes on with it. Kept out of
+  // z80_batch_step(): inlined there it costs every instruction, 3% of the Fast
+  // tier's speed.
 #ifdef _MSC_VER
   __declspec(noinline)
 #else
@@ -2624,7 +2625,7 @@ uint32_t z80_batch_step(const Device* dev, const Z80BatchIO* io, int irq,
   z->iff2_to_pv = false;
 
   // Fetch — mirrors the per-cycle M1 T4 dispatch. Interrupts are never sampled
-  // between a prefix and its opcode (whole chain = one batch step).
+  // between a prefix and its opcode (z80_batch_will_accept()).
   z->opcode = e.fetch_m1();
   if (is_prefix(z->opcode) && !e.fetch_past_prefixes())
     return static_cast<uint32_t>(z->tstates - t0);
@@ -2675,6 +2676,9 @@ uint16_t z80_batch_pc(const Device* dev) {
 
 int z80_batch_will_accept(const Device* dev, int irq) {
   const z80_state* z = static_cast<const z80_state*>(dev->self);
+  // A chain of prefixes longer than one step goes on in the next: no interrupt
+  // comes between a prefix and its opcode.
+  if (z->prefix != 0 || z->index != z80_state::IndexReg::HL) return 0;
   return z->nmi_pending ||
          (z->iff1 && !z->ei_delay && z->boundary_irq(irq != 0));
 }

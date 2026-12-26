@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <vector>
 
 #include "hw/asic.h"
@@ -115,6 +116,54 @@ TEST(FastTierMachine, PrefixChainsEndTheFrame) {
       ASSERT_EQ(rf.ix, rw.ix) << f;
       ASSERT_EQ(fnv1a(fast.fb.data(), kFbLen), fnv1a(wake.fb.data(), kFbLen));
     }
+  }
+}
+
+// An interrupt that comes inside a prefix chain waits for the instruction the
+// chain ends in, however many batch steps the chain takes.
+TEST(FastTierMachine, PrefixChainsHoldInterruptsOff) {
+  constexpr uint16_t kReturnLog = 0xBE00;
+  std::vector<uint8_t> rom(0x8000, 0x00);
+  // JP &0100, where the CRTC gets the firmware's values: no HSYNC, no INT.
+  const uint8_t jump[] = {0xC3, 0x00, 0x01};
+  std::copy(std::begin(jump), std::end(jump), rom.begin());
+  auto code = rom.begin() + 0x100;
+  const uint8_t crtc[] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+  for (uint8_t reg = 0; reg < std::size(crtc); ++reg) {
+    // LD BC,&BC00+reg / OUT (C),C / LD BC,&BD00+value / OUT (C),C
+    const uint8_t set[] = {0x01, reg,       0xBC, 0xED, 0x49,
+                           0x01, crtc[reg], 0xBD, 0xED, 0x49};
+    code = std::copy(std::begin(set), std::end(set), code);
+  }
+  // LD SP,&BF00 / IM 1 / EI / JP &4000
+  const uint8_t start[] = {0x31, 0x00, 0xBF, 0xED, 0x56,
+                           0xFB, 0xC3, 0x00, 0x40};
+  std::copy(std::begin(start), std::end(start), code);
+  // POP HL / PUSH HL / LD (&BE00),HL / EI / RET
+  const uint8_t handler[] = {0xE1, 0xE5, 0x22, 0x00, 0xBE, 0xFB, 0xC9};
+  std::copy(std::begin(handler), std::end(handler), rom.begin() + 0x38);
+  const uint8_t loop[] = {0xC3, 0x00, 0x40};  // JP &4000
+  for (const auto tier :
+       {subcycle::Machine::RunTier::Fast, subcycle::Machine::RunTier::Wake}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    Twin t;
+    boot(t, rom, tier);
+    for (int a = 0x4000; a < 0x8000; ++a)
+      t.m.poke_mem(static_cast<uint16_t>(a), 0xDD);
+    for (int i = 0; i < 3; ++i)
+      t.m.poke_mem(static_cast<uint16_t>(0x8000 + i), loop[i]);
+    int served = 0;
+    for (int f = 0; f < 12; ++f) {
+      t.m.poke_mem(kReturnLog, 0);
+      t.m.poke_mem(kReturnLog + 1, 0);
+      t.frame();
+      const int back =
+          t.m.peek_mem(kReturnLog) | (t.m.peek_mem(kReturnLog + 1) << 8);
+      if (back == 0) continue;
+      ++served;
+      ASSERT_EQ(back, 0x4000) << "frame " << f;
+    }
+    EXPECT_GT(served, 0);
   }
 }
 

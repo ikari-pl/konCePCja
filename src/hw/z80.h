@@ -133,11 +133,11 @@ int z80_batch_iff1(const Device* dev);
 uint16_t z80_batch_pc(const Device* dev);
 
 /* Nonzero when the NEXT z80_batch_step would accept a pending interrupt (NMI
- * latched, or irq asserted with IFF1 set and no EI shadow) instead of
- * fetching the instruction at PC. The batch scheduler's firmware-vector taps
- * gate on this: a preempted fetch must not fire a tap (per-cycle, the probe
- * only latches the M1 that actually happens). Mirrors the acceptance branch
- * in z80_batch_step exactly. */
+ * latched, or irq asserted with IFF1 set and no EI shadow; never inside a
+ * prefix chain) instead of fetching the instruction at PC. The batch
+ * scheduler's firmware-vector taps gate on this: a preempted fetch must not
+ * fire a tap (per-cycle, the probe only latches the M1 that actually happens).
+ * Mirrors the acceptance branch in z80_batch_step exactly. */
 int z80_batch_will_accept(const Device* dev, int irq);
 
 /* Release drive-and-hold after a batch run. Carry the last instruction's

@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -506,6 +507,41 @@ TEST(Z80BatchInt, NewPcEndsHalt) {
       EXPECT_EQ(r.pc, kIsland + 1);
       EXPECT_EQ(r.af >> 8, 1) << "the first instruction ran, once";
     }
+  }
+}
+
+// A chain too long for one batch step holds off both interrupts until its
+// instruction has run.
+TEST(Z80BatchInt, ALongPrefixChainHoldsInterruptsOff) {
+  constexpr int kChain = 20;
+  for (const bool nmi : {false, true}) {
+    SCOPED_TRACE(nmi);
+    auto ram = std::make_unique<Ram>();
+    std::fill_n(&ram->cells[kProg], kChain, uint8_t{0xDD});
+    ram->cells[kProg + kChain] = 0x23;  // INC IX
+    std::vector<uint8_t> zmem(z80_state_size());
+    Device cpu = z80_init(zmem.data());
+    Z80Regs r = base_init();
+    r.im = 1;
+    r.iff1 = r.iff2 = 1;
+    z80_poke(&cpu, &r);
+    const uint16_t ix = r.ix;
+    const Z80BatchIO io{ram.get(), bmem_read, bmem_write, bio_read, bio_write};
+    z80_batch_step(&cpu, &io, 0, 0xFF, 1);
+    ASSERT_FALSE(z80_batch_ready(&cpu));
+    if (nmi) z80_batch_nmi(&cpu);
+    const int irq = nmi ? 0 : 1;
+    for (int i = 0; i < kChain && !z80_batch_ready(&cpu); ++i) {
+      EXPECT_FALSE(z80_batch_will_accept(&cpu, irq));
+      z80_batch_step(&cpu, &io, irq, 0xFF, 1);
+    }
+    z80_peek(&cpu, &r);
+    EXPECT_EQ(r.pc, kProg + kChain + 1);
+    EXPECT_EQ(r.ix, static_cast<uint16_t>(ix + 1));
+    EXPECT_TRUE(z80_batch_will_accept(&cpu, irq));
+    z80_batch_step(&cpu, &io, irq, 0xFF, 1);
+    z80_peek(&cpu, &r);
+    EXPECT_EQ(r.pc, nmi ? 0x66 : 0x38);
   }
 }
 
