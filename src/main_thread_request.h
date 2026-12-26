@@ -80,6 +80,12 @@ class MainThreadRequest {
     return true;
   }
 
+  // Requests waiting for a drain to start on them.
+  uint64_t waiting() const {
+    std::scoped_lock const lock(mutex_);
+    return unclaimed_;
+  }
+
   void shut_down() {
     {
       std::scoped_lock const lock(mutex_);
@@ -96,7 +102,7 @@ class MainThreadRequest {
  private:
   std::chrono::milliseconds const claim_timeout_;
   std::chrono::milliseconds const finish_timeout_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::condition_variable cv_;
   uint64_t requested_{0};  // the last request number handed out
   uint64_t claimed_{0};    // the last request a drain started on

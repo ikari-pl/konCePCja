@@ -114,7 +114,7 @@ TEST(MainThreadRequest, OneRunAnswersEveryWaitingRequest) {
   std::thread a([&] { request.request_and_wait(out_a); });
   std::thread b([&] { request.request_and_wait(out_b); });
   // Let both requests land before the single drain.
-  std::this_thread::sleep_for(milliseconds(200));
+  while (request.waiting() < 2) std::this_thread::sleep_for(milliseconds(1));
   int runs = 0;
   EXPECT_TRUE(request.drain([&runs] {
     ++runs;
