@@ -8,6 +8,7 @@
 #include <unistd.h>  // access()
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -270,12 +271,21 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
       return "ERR " + err + "\n";
     }
     g_profile_manager.use(parts[2], named);
-    // The profile names the model, so an older staged `config set model` is
-    // off: ipc_drain_rebuild would build that one instead.
-    int const staged_model = g_pending_model.exchange(-1);
+    auto const names = [&named](unsigned int ConfigProfile::* field) {
+      return std::any_of(
+          named.begin(), named.end(),
+          [field](auto const& setting) { return setting.first == field; });
+    };
+    bool const names_model = names(&ConfigProfile::model);
+    // A model the profile names replaces an older staged `config set model`,
+    // which ipc_drain_rebuild would build instead.
+    int const staged_model = names_model ? g_pending_model.exchange(-1) : -1;
 
+    // Only what the profile names asks for a rebuild: a setting staged by
+    // someone else waits for its own `config apply`.
     MachineBuild const built = cpc_machine_build();
-    if (CPC.model != built.model || CPC.ram_size != built.ram_size) {
+    if (built.ram_size == 0 || (names_model && CPC.model != built.model) ||
+        (names(&ConfigProfile::ram_size) && CPC.ram_size != built.ram_size)) {
       // The rebuild takes a lease of its own on the main thread, which
       // would wait for this one to let go of the machine (beads-nhfy).
       std::string rebuild_err;
@@ -293,7 +303,7 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
           config_profile_apply(before, CPC);
           audio_apply_volume();
           g_profile_manager.set_current(name_before);
-          g_pending_model.store(staged_model);
+          if (names_model) g_pending_model.store(staged_model);
         } else {
           tell_settings_profile(named);
         }

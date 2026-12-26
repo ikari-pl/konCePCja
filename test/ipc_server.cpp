@@ -2576,6 +2576,25 @@ TEST_F(IpcProfileLoadTest, RebuildsForARamSizeOrModelAlreadyStaged) {
   EXPECT_EQ("OK 2\n", send_command("config get model"));
 }
 
+TEST_F(IpcProfileLoadTest, WhatTheProfileDoesNotNameStaysStaged) {
+  std::ofstream(dir_ / "fast.kpf") << "speed = 8\n";
+  std::ofstream(dir_ / "ram.kpf") << "ram_size = 256\n";
+  EXPECT_OK(send_command("config set ram_size 512"));
+  EXPECT_OK(send_command("config set model 0"));
+  EXPECT_OK(send_command("profile load fast"));
+  EXPECT_EQ(8u, CPC.speed);
+  EXPECT_EQ(512u, CPC.ram_size);
+  EXPECT_EQ("OK 2 pending=0\n", send_command("config get model"));
+
+  EXPECT_EQ(kRebuildAsked, send_command("profile load ram"));
+  EXPECT_EQ(512u, CPC.ram_size);
+  EXPECT_EQ("OK 2 pending=0\n", send_command("config get model"));
+
+  // The last rebuild failed: any profile builds a machine.
+  cpc_note_machine_build({CPC.model, 0, CPC.keyboard, false});
+  EXPECT_EQ(kRebuildAsked, send_command("profile load fast"));
+}
+
 TEST_F(IpcProfileLoadTest, AFailedRebuildLeavesNothingOfTheProfile) {
   EXPECT_OK(send_command("profile load same"));
   CPC.speed = 5;
