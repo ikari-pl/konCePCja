@@ -1362,9 +1362,9 @@ echo "search asm jp *" | nc -w 1 localhost 6543
 
 | Code | Meaning |
 |------|---------|
-| `400` | Bad arguments or syntax, or an unknown command |
+| `400` | Bad arguments or syntax |
 | `403` | Not allowed: a path that leads out through `..`, a file that may not be written |
-| `404` | Resource not found |
+| `404` | Resource not found, or an unknown command (`unknown-command`) |
 | `408` | Timeout |
 | `409` | Not possible in the state the machine or the server is in (`machine-not-ready`, `z80-not-idle`, `frame-step-busy`, `stopped-elsewhere`, a device that is not fitted, ...) |
 | `415` | Unsupported file format |
