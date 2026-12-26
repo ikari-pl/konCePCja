@@ -36,7 +36,7 @@ jobs:
     # test/hw (machine boots, tape and disc loads) runs here too: about
     # 7.5 min of tests on x64-Debug and more on Win32-Debug, on top of a
     # build of up to 10 min. 15 cut Win32-Debug and x64-Release off mid-test.
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:

@@ -42,7 +42,7 @@ jobs:
     # cold release-flag build of the tree and the notarization poll, whose
     # worst case alone is 120 polls 30 s apart (60+ min): 150 leaves room
     # for both on top of the build and tests.
-    timeout-minutes: ${{ github.event_name == 'release' && 150 || 60 }}
+    timeout-minutes: ${{ github.event_name == 'release' && 150 || 75 }}
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
 

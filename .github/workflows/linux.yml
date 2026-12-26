@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-26.04
     # Cold-cache builds (fresh repo / evicted cache) exceed 25; warm runs are
     # far quicker — the cap only guards against runaways.
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
       LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
@@ -241,7 +241,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
       LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
@@ -267,7 +267,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name != 'release' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
       LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
@@ -286,6 +286,3 @@ jobs:
           # Memory still held at exit is not looked for.
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
-          # A part takes about 14 minutes here, and a slow runner needed more
-          # than the script's 20.
-          SHARD_TIMEOUT: 2100
