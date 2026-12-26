@@ -743,7 +743,10 @@ TEST_F(KcpcServerTest, StopDoesNotServeWhatIsQueued) {
     requests.insert(requests.end(), one.begin(), one.end());
   }
   ASSERT_TRUE(client.send(requests));
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  // Until one of them is being served.
+  auto const give_up = Clock::now() + std::chrono::seconds(10);
+  while (served.load() < 2 && Clock::now() < give_up)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   auto const begin = Clock::now();
   server_.stop();
   EXPECT_LT(Clock::now() - begin, std::chrono::seconds(2));
