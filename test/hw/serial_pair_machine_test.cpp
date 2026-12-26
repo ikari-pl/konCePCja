@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <string>
@@ -250,4 +251,67 @@ TEST(SerialPairMachine, MatchedBaudAt9600DeliversThePlot) {
   EXPECT_EQ(segs[0].pen, 1);
   EXPECT_FLOAT_EQ(segs[0].x2, 1000.0f);
   EXPECT_FLOAT_EQ(segs[0].y2, 1000.0f);
+}
+
+// A write that starts a transmission ends a Fast batch run wherever it lands
+// (fs_io_write_event bails), mid-microsecond: the board goes back to the
+// per-cycle tier at master 16k + 2, 6, 10 or 14 of the last char k, before
+// cell k paints at 16k + 15. The batch must leave that cell to the per-cycle
+// loop: painted in both, it showed twice and the rest of its line one
+// character right. The program fills the screen with varied bytes, then
+// writes the DART once a frame and ~45 lines, so the point drifts over it.
+TEST(SerialPairMachine, FastMatchesWakeWhenAWriteEndsABatchInTheDisplay) {
+  std::vector<uint8_t> rom = load_rom();
+  if (rom.size() < 0x8000) GTEST_SKIP() << "rom/cpc6128.rom not found";
+  Rig fast, wake;
+  boot(fast, rom, subcycle::Machine::RunTier::Fast);
+  boot(wake, rom, subcycle::Machine::RunTier::Wake);
+  for (Rig* r : {&fast, &wake}) {
+    r->m.set_serial_plotter(true, 9600);
+    for (int i = 0; i < 60; ++i) r->m.run_frame();  // to BASIC's Ready
+  }
+  const uint8_t prog[] = {
+      0xF3,              // DI
+      0x21, 0x00, 0x00,  // LD HL,#0000
+      0x11, 0x00, 0xC0,  // LD DE,#C000
+      0x01, 0x00, 0x40,  // LD BC,#4000
+      0xED, 0xB0,        // LDIR          (the screen: varied bytes)
+      0x01, 0xDC, 0xFA,  // LD BC,#FADC   (loop)
+      0xED, 0x79,        // OUT (C),A     (DART data: ends the batch run)
+      0x11, 0xBC, 0x0C,  // LD DE,3260
+      0x1B,              // DEC DE        (7 us a turn)
+      0x7A,              // LD A,D
+      0xB3,              // OR E
+      0x20, 0xFB,        // JR NZ,-5
+      0x18, 0xF1,        // JR loop
+  };
+  // As PlusCartBoot.FastTierMatchesWakeOnMidFrameModeSplits: the side that
+  // would begin first gets NOPs before the program.
+  const auto start = [](const Rig* r) {
+    const uint64_t t = r->m.regs().tstates;
+    return (t & 3) == 0 ? t : (t | 3) + 5;
+  };
+  const uint64_t begin = std::max(start(&fast), start(&wake));
+  for (Rig* r : {&fast, &wake}) {
+    const uint64_t nops = (begin - start(r)) / 4;
+    ASSERT_LT(nops, 16u);
+    const uint16_t entry = static_cast<uint16_t>(0x8000 - nops);
+    for (uint16_t a = entry; a < 0x8000; ++a) r->m.poke_mem(a, 0x00);
+    for (size_t i = 0; i < sizeof(prog); ++i)
+      r->m.poke_mem(static_cast<uint16_t>(0x8000 + i), prog[i]);
+    Z80Regs regs = r->m.regs();
+    regs.pc = entry;
+    r->m.set_regs(regs);
+  }
+  for (int f = 0; f < 100; ++f) {
+    fast.m.run_frame();
+    wake.m.run_frame();
+    const auto diff =
+        std::mismatch(fast.fb.begin(), fast.fb.end(), wake.fb.begin());
+    ASSERT_TRUE(diff.first == fast.fb.end())
+        << "frame " << f << ", row "
+        << ((diff.first - fast.fb.begin()) / 3) / subcycle::kFbWidth << ", x "
+        << ((diff.first - fast.fb.begin()) / 3) % subcycle::kFbWidth;
+  }
+  EXPECT_GT(fast.m.fast_frames_run(), 0u);
 }
