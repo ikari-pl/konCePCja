@@ -1015,8 +1015,61 @@ TEST(Video, PlusSpriteYCountsFromAFirstLineAboveTheCanvas) {
   }
 }
 
-// R5 adds three lines to a display starting at -4. Thus the saved origin
-// is -1, a real row in v3 but the "no display yet" marker in v1 and v2.
+// A sprite's Y is the CRTC frame's line (VCC x (R9 + 1) + RA), not a count
+// of the monitor frame's rows: two CRTC frames of 160 lines in one monitor
+// frame (only every other one reaches R7, so the monitor syncs every 320
+// lines, as a split screen of two CRTC frames does) show a sprite in both.
+// The CPC wiki's ASIC page; AceDL draws it so.
+TEST(Video, PlusSpriteYIsTheCrtcFrameLine) {
+  for (const bool batch : {false, true}) {
+    SCOPED_TRACE(batch);
+    PlusRig rig(0);
+    crtc_poke_reg(&rig.cdev, 4, 19);  // 20 rows of 8 lines: 160
+    crtc_poke_reg(&rig.cdev, 6, 20);  // all of them displayed
+    cyan_sprite(rig, 20);
+    // A VSYNC in row 10 of every other CRTC frame (R7 = 255 in the rest).
+    bool sync = true;
+    crtc_poke_reg(&rig.cdev, 7, 10);
+    auto at_frame_top = [&] {
+      sync = !sync;
+      crtc_poke_reg(&rig.cdev, 7, sync ? 10 : 255);
+    };
+    uint16_t last = 1;
+    if (batch) {
+      std::array<CrtcCharView, 1> one{};
+      for (int i = 0; i < 6 * 320 * 64; ++i) {
+        crtc_advance_view(&rig.cdev, one.size(), one.data());
+        video_batch_cells(&rig.vdev, rig.vram->cells, one.data(), one.size());
+        CrtcRegs cr{};
+        crtc_peek(&rig.cdev, &cr);
+        if (cr.scanline == 0 && last != 0) at_frame_top();
+        last = cr.scanline;
+      }
+    } else {
+      for (int t = 0; t < 2400000 && rig.peek().frames < 6; ++t) {
+        board_tick(&rig.board);
+        CrtcRegs cr{};
+        crtc_peek(&rig.cdev, &cr);
+        if (cr.scanline == 0 && last != 0) at_frame_top();
+        last = cr.scanline;
+      }
+      ASSERT_GE(rig.peek().frames, 6U);
+    }
+    // VSYNC in row 10 (line 80) of one frame: canvas row 0 is that frame's
+    // line 116, the other frame runs on rows 44 to 203, the next from 204.
+    for (int y = 0; y < PlusRig::kH; ++y) {
+      int cyan = 0;
+      for (int x = 0; x < PlusRig::kW; ++x) cyan += rig.px(x, y) == kCyan;
+      const bool in = (y >= 64 && y < 80) || (y >= 224 && y < 240);
+      EXPECT_EQ(cyan, in ? 16 : 0) << "row " << y;
+    }
+  }
+}
+
+// R5 adds three lines to a display starting at -4, so the frame's line 20
+// is canvas row 19.  The sprites' Y is the CRTC line, re-read after a load,
+// so every snapshot version shows the sprite there (v1 and v2 once kept a
+// monitor-row origin whose -1 read as "no display yet").
 TEST(Video, PlusSpriteOriginAcrossSnapshotVersions) {
   for (const uint8_t version : {1, 2, 3}) {
     SCOPED_TRACE(int{version});
@@ -1035,7 +1088,7 @@ TEST(Video, PlusSpriteOriginAcrossSnapshotVersions) {
     blob[0] = version;
     rig.vdev.load(rig.vdev.self, blob.data());
     rig.run_to_frame(2);
-    expect_sprite_at(rig, version < 3 ? 20 : 19);
+    expect_sprite_at(rig, 19);
   }
 }
 

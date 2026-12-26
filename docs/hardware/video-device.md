@@ -98,6 +98,10 @@ black there. Below six, each character less moves the picture right by half of o
   GA mode/ink state, RAM read directly (video port ignores overlays).
 - **Plus compositing**: sprite positions wrap (X 10 bits, Y 9), so one that would
   run past the end of the range begins left of or above the display (GX4000);
+  a sprite's Y is the CRTC frame line (`frame_line`, VCC x (R9 + 1) + RA), not
+  a count of monitor rows, so a CRTC frame that restarts inside one monitor
+  frame shows its sprites again (the CPC wiki's ASIC page, AceDL;
+  `Video.PlusSpriteYIsTheCrtcFrameLine`);
   per-scanline, SPRITE-MAJOR with a per-line active
   list (the measured lesson: pixel-major × 16 was the hot path we culled;
   SIMD there was 28% slower — beads-hvgg). 12-bit palette + hscroll carry
