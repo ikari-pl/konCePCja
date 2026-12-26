@@ -220,6 +220,7 @@ TEST_F(SettingsRenderTest, CancelSavesTheRecentFileLoadedMeanwhile) {
   };
   press("Cancel");
   loadConfiguration(CPC, cfg);
+  note_build();  // or what the file reset asks for a rebuild at Apply
   CPC.snd_enabled = 0;
   g_config_loaded = true;
   koncpc_capture_config_intent();
