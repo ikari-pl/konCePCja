@@ -70,6 +70,23 @@ class KoncepcjaIPC:
         except Exception as e:
             return False, str(e)
 
+    def send_chain(self, *cmds: str) -> List[str]:
+        """Send commands as one line and return their one-line replies.
+
+        The server runs them back to back, with no connection or round trip
+        between them. Raises OSError when a reply does not come.
+        """
+        with socket.create_connection((self.host, self.port),
+                                      timeout=self.timeout) as sock:
+            sock.sendall((';'.join(cmds) + '\n').encode())
+            data = b''
+            while data.count(b'\n') < len(cmds):
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise OSError(f'connection closed after {data!r}')
+                data += chunk
+        return data.decode().splitlines()
+
     def ping(self) -> bool:
         """Test connection."""
         ok, resp = self.send_command('ping')
@@ -5827,16 +5844,19 @@ def test_debugger_stop_contract():
 
         # 4. a stop staged before a timeout must not overtake the Run that
         # follows it. A zero-budget wait at the hot idle poll forces both
-        # orderings over repeated attempts.
+        # orderings over repeated attempts. The three go as one line: with a
+        # connection for each, a slow machine had always hit the breakpoint
+        # before the wait arrived.
         saw_timeout = False
         for _ in range(50):
             emu.ipc.send_command('bp clear')
-            emu.ipc.send_command('run')
-            emu.ipc.send_command('bp add 0x1BD9')
-            hit, _ = emu.ipc.send_command('wait bp 0')
-            if hit:
+            reply = emu.ipc.send_chain('run', 'bp add 0x1BD9', 'wait bp 0')[-1]
+            if reply.startswith('OK'):
                 emu.ipc.send_command('run')
                 continue
+            if not reply.startswith('ERR 408'):
+                print(f"  FAIL: wait bp 0 answered {reply!r}")
+                return False
             saw_timeout = True
             emu.ipc.send_command('bp clear')
             emu.ipc.send_command('run')
