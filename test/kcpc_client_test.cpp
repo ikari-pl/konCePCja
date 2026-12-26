@@ -894,7 +894,10 @@ TEST_F(KcpcClientTest, ReconnectOnOneClientStartsAfresh) {
 // After the server ended the connection (IDLE_TIMEOUT), the same Client
 // connects again and reports nothing of the old end.
 TEST_F(KcpcClientTest, ConnectAfterAServerInitiatedCloseWorks) {
-  start_with([](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 200; });
+  // Far above the keepalive below: a busy machine can hold a 50 ms ping back
+  // for hundreds of ms, and the second connection must outlive that.
+  start_with(
+      [](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 2000; });
   kcpc::ClientOptions options = controller_options();
   options.keepalive_ms = 0;
   kcpc::Client client;
