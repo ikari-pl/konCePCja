@@ -3,7 +3,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -11,6 +14,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "hw_views.h"
 #include "net_socket.h"
@@ -442,6 +449,25 @@ TEST_F(M4BoardTest, SaveLoadRoundTrip) {
   std::vector<uint8_t> close_r = {static_cast<uint8_t>(rh)};
   send_command(C_CLOSE, close_r);
 }
+
+#ifndef _WIN32
+// A short write only fills the stdio buffer: a full disk is found out when
+// that is flushed. A pipe nobody reads fails at the same point.
+TEST_F(M4BoardTest, AWriteThatDoesNotReachTheDiskIsAnError) {
+  auto* const old_action = signal(SIGPIPE, SIG_IGN);
+  std::array<int, 2> ends{};
+  ASSERT_EQ(0, pipe(ends.data()));
+  close(ends[0]);
+  FILE* const broken = fdopen(ends[1], "w");
+  ASSERT_NE(nullptr, broken);
+  g_m4board.open_files[1] = broken;
+  send_command(C_WRITE, {1, 'a', 'b', 'c'});
+  EXPECT_EQ(0xFF, g_m4board.response[0]);
+  g_m4board.open_files[1] = nullptr;
+  fclose(broken);
+  signal(SIGPIPE, old_action);
+}
+#endif
 
 TEST_F(M4BoardTest, CaseInsensitiveOpen) {
   create_file("game.bas", "10 REM GAME");

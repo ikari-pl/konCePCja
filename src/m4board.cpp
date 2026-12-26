@@ -1180,9 +1180,10 @@ void cmd_write() {
   // C wants a seek between a read and a write of the same file.
   fseek(f, 0, SEEK_CUR);
   size_t const written = fwrite(g_m4board.cmd_buf.data() + 4, 1, data_len, f);
-  fflush(f);
+  // A small write only fills the buffer: a full disk shows up here.
+  bool const flushed = fflush(f) == 0;
 
-  if (written == data_len) {
+  if (written == data_len && flushed) {
     respond_ok();
   } else {
     respond_error("Write failed");
