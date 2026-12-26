@@ -19,6 +19,7 @@
 #include <unistd.h>
 #endif
 
+#include "file_size_limit.h"
 #include "hw_views.h"
 #include "net_socket.h"
 
@@ -468,6 +469,23 @@ TEST_F(M4BoardTest, AWriteThatDoesNotReachTheDiskIsAnError) {
   signal(SIGPIPE, old_action);
 }
 #endif
+
+TEST_F(M4BoardTest, ASectorThatDoesNotReachTheDiskIsAnError) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "POSIX only";
+  FILE* const f = std::tmpfile();
+  ASSERT_NE(nullptr, f);
+  g_m4board.open_files[2] = f;
+  std::vector<uint8_t> const sector(3 + 512, 0);  // track, sector, drive, data
+  send_command(C_WRITESECTOR, sector);
+  EXPECT_EQ(0, g_m4board.response[3]);
+  {
+    ScopedFileSizeLimit const full(100);
+    send_command(C_WRITESECTOR, sector);
+  }
+  EXPECT_EQ(0xFF, g_m4board.response[0]);
+  g_m4board.open_files[2] = nullptr;
+  fclose(f);
+}
 
 TEST_F(M4BoardTest, CaseInsensitiveOpen) {
   create_file("game.bas", "10 REM GAME");

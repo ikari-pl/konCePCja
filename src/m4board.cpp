@@ -777,8 +777,11 @@ found:
   FILE* fp = portable_tmpfile();
   if (!fp) return nullptr;
   if (!data.empty()) {
-    fwrite(data.data(), 1, data.size(), fp);
-    fflush(fp);
+    if (fwrite(data.data(), 1, data.size(), fp) != data.size() ||
+        fflush(fp) != 0) {
+      fclose(fp);
+      return nullptr;
+    }
     rewind(fp);
   }
   return fp;
@@ -1418,9 +1421,10 @@ void cmd_writesector() {
 
   fseek(f, offset, SEEK_SET);
   size_t const written = fwrite(g_m4board.cmd_buf.data() + 6, 1, 512, f);
-  fflush(f);
+  // It only fills the buffer: a full disk shows up here.
+  bool const flushed = fflush(f) == 0;
 
-  if (written == 512) {
+  if (written == 512 && flushed) {
     respond_ok();
   } else {
     respond_error("Write sector failed");
