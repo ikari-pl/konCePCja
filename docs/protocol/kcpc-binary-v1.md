@@ -1884,7 +1884,8 @@ return.
   `str value`. Reply: `u8 effect` (0 = applied now, 1 = applied on the next
   frame, 2 = staged, needs `CONFIG_APPLY`), 3 reserved bytes. `NOT_FOUND`
   for an unknown key, or one that can only be read; `BAD_PAYLOAD` for a
-  value the key rejects, with the reason as the message. It runs under a
+  value the key rejects, with the reason as the message (for `m4_sd_path`, a
+  path that leads out through `..`; an empty one is no folder). It runs under a
   pause lease, whatever the key: `crtc_type` and `silicon_disc` change the
   machine.
 

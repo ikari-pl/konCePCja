@@ -890,6 +890,10 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
     return IpcConfigStatus::Ok;
   }
   if (key == "m4_sd_path") {
+    if (!value.empty() && !is_safe_path(value)) {
+      note = "m4_sd_path leads out through ..";
+      return IpcConfigStatus::BadValue;
+    }
     g_m4board.sd_root_path = value;
     return IpcConfigStatus::Ok;
   }

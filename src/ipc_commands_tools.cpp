@@ -11,7 +11,6 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
-#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <mutex>
@@ -44,13 +43,6 @@ extern t_CPC CPC;
 
 namespace ipc_commands {
 namespace {
-
-bool has_path_traversal(const std::string& path) {
-  for (const auto& comp : std::filesystem::path(path)) {
-    if (comp == "..") return true;
-  }
-  return false;
-}
 
 std::string cmd_devtools(const Words& parts, const std::string& /*line*/) {
   IUiHost& ui = ui_host();
@@ -648,7 +640,7 @@ std::string cmd_asm(const Words& parts, const std::string& line) {
   if (parts[1] == "load" && parts.size() >= 3) {
     if (parts.size() > 3) return kSurplusWords;
     const std::string& path = parts[2];
-    if (has_path_traversal(path)) return "ERR 403 path-traversal\n";
+    if (!is_safe_path(path)) return "ERR 403 path-traversal-blocked\n";
     std::ifstream f(path);
     if (!f.good()) return "ERR 404 file-not-found\n";
     std::string content;

@@ -2547,7 +2547,8 @@ TEST_F(IpcServerTest, NoHostPathLeadsOutOfTheWorkingFolder) {
         "record avi start ../x.avi 50", "trace dump ../x.txt",
         "trace on_crash ../x.txt", "disk get A X.BIN ../x.bin",
         "disk put A ../x.bin", "poke load ../x.pok", "poke load \"../a b.pok\"",
-        "config set m4_sd_path ../sd"}) {
+        "config set m4_sd_path ../sd", "asm load ../x.asm",
+        "disasm export 0 0x10 ../x.asm", "sdisc load ../x.bin"}) {
     EXPECT_EQ("ERR 403 path-traversal-blocked\n", send_command(command))
         << command;
   }
@@ -2558,6 +2559,39 @@ TEST_F(IpcServerTest, NoHostPathLeadsOutOfTheWorkingFolder) {
   EXPECT_TRUE(std::filesystem::remove(shot));
   EXPECT_NE("ERR 403 path-traversal-blocked\n",
             send_command("disk put A no/such/../x.bin"));
+  EXPECT_EQ("ERR 404 file-not-found\n",
+            send_command("asm load no/../no-such-file.asm"));
+  EXPECT_EQ("ERR 500 load-failed\n",
+            send_command("sdisc load no/../no-such-file.bin"));
+  std::string const inside = (dir / "no" / ".." / "koncepcja-ipc.asm").string();
+  EXPECT_NE("ERR 403 path-traversal-blocked\n",
+            send_command("disasm export 0 0x10 " + inside));
+  std::error_code ec;
+  std::filesystem::remove(dir / "koncepcja-ipc.asm", ec);
+
+  bool const had_disc = g_silicon_disc.enabled;
+  EXPECT_OK(send_command("config set silicon_disc 1"));
+  EXPECT_EQ("ERR 403 path-traversal-blocked\n",
+            send_command("sdisc save ../x.bin"));
+  EXPECT_OK(send_command(std::string("config set silicon_disc ") +
+                         (had_disc ? "1" : "0")));
+}
+
+// The binary server sets the same keys through this function.
+TEST_F(IpcServerTest, TheM4FolderIsCheckedWhoeverSetsIt) {
+  std::string const saved = g_m4board.sd_root_path;
+  g_m4board.sd_root_path = "sd";
+  IpcConfigEffect effect = IpcConfigEffect::Now;
+  std::string note;
+  EXPECT_EQ(IpcConfigStatus::BadValue,
+            ipc_config_set("m4_sd_path", "../sd", effect, note,
+                           IpcConfigHold::Lease));
+  EXPECT_FALSE(note.empty());
+  EXPECT_EQ("sd", g_m4board.sd_root_path.get());
+  EXPECT_EQ(IpcConfigStatus::Ok, ipc_config_set("m4_sd_path", "", effect, note,
+                                                IpcConfigHold::Lease));
+  EXPECT_EQ("", g_m4board.sd_root_path.get());
+  g_m4board.sd_root_path = saved;
 }
 
 TEST_F(IpcServerTest, MemFindHex) {

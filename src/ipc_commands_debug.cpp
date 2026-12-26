@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <memory>
@@ -1167,10 +1166,7 @@ std::string cmd_disasm(const Words& parts, const std::string& /*line*/) {
         static_cast<word>(start_addr), static_cast<word>(end_addr), symbol_at,
         /*with_bytes=*/true);
     if (!path.empty()) {
-      // Reject path traversal
-      for (const auto& comp : std::filesystem::path(path)) {
-        if (comp == "..") return "ERR 403 path-traversal\n";
-      }
+      if (!is_safe_path(path)) return "ERR 403 path-traversal-blocked\n";
       std::ofstream f(path);
       if (!f) return "ERR 500 cannot-write " + path + "\n";
       f << result;

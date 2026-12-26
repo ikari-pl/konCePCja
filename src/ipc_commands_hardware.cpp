@@ -569,10 +569,7 @@ std::string cmd_sdisc(const Words& parts, const std::string& /*line*/) {
     if (!g_silicon_disc.enabled || !g_silicon_disc.data)
       return "ERR 400 silicon-disc-not-enabled\n";
     if (parts.size() > 3) return kSurplusWords;
-    // Reject path traversal
-    for (const auto& comp : std::filesystem::path(parts[2])) {
-      if (comp == "..") return "ERR 403 path-traversal\n";
-    }
+    if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
     SiliconDisc image;  // copied out under the lease, written after it
     silicon_disc_init(image);
     bool saved = config_change_machine(IpcConfigHold::Lease, [&image] {
@@ -589,10 +586,7 @@ std::string cmd_sdisc(const Words& parts, const std::string& /*line*/) {
   }
   if (parts[1] == "load" && parts.size() >= 3) {
     if (parts.size() > 3) return kSurplusWords;
-    // Reject path traversal
-    for (const auto& comp : std::filesystem::path(parts[2])) {
-      if (comp == "..") return "ERR 403 path-traversal\n";
-    }
+    if (!is_safe_path(parts[2])) return "ERR 403 path-traversal-blocked\n";
     SiliconDisc image;  // read before the lease, copied in under it
     if (!silicon_disc_load(image, parts[2])) {
       silicon_disc_free(image);

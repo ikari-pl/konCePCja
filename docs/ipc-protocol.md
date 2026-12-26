@@ -23,7 +23,9 @@ stored without them.
 
 A path of a host file may be absolute or relative to the emulator's working
 folder. One that leads out of that folder through `..` is
-`ERR 403 path-traversal-blocked`, in every command.
+`ERR 403 path-traversal-blocked`. Two commands take less, with the same reply:
+`plotter export` only a relative path without `..`, and `remote dbg sym` no
+path with a `..` folder in it (see their rows).
 
 A number is hex after `$`, `&`, `#` or `0x`, else decimal, else bare hex
 (`C004`); one with anything else in it (`$BB5Q`) is `ERR 400 bad-number`. Data
