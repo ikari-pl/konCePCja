@@ -2431,6 +2431,26 @@ TEST_F(IpcServerTest, DisasmNamesOperandsAndShowsDataAreas) {
   send_command("sym del target");
 }
 
+// The frame runner would hold up what these wait for.
+TEST_F(IpcServerTest, AnEventTakesNoCommandThatWaitsForTheMachine) {
+  for (const char* command :
+       {"step", "wait vbl 1", "repaint", "input key A", "input chord CTRL+A",
+        "frames dump f 1", "screenshot window x.png", "config save",
+        "config apply", "profile load x", "trace 5"}) {
+    EXPECT_EQ(send_command(std::string("event on vbl=1 ") + command),
+              "ERR 409 not-from-event\n")
+        << command;
+  }
+  for (const char* command :
+       {"input keydown A", "screenshot x.png", "config get model",
+        "profile list", "trace on", "no-such-command"}) {
+    std::string const reply =
+        send_command(std::string("event on vbl=1 ") + command);
+    ASSERT_EQ(0u, reply.rfind("OK id=", 0)) << command << ": " << reply;
+    EXPECT_OK(send_command("event off " + reply.substr(6)));
+  }
+}
+
 // A change that fails, for want of memory say, leaves a running machine
 // running.
 TEST_F(IpcServerTest, AChangeThatThrowsPutsTheRunStateBack) {

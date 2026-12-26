@@ -726,7 +726,9 @@ void register_tools_commands() {
       "Z80 thread. Failed load/rebuild resumes the caller; "
       "`ERR 504 rebuild-still-running` leaves the machine paused. Refused "
       "as an `event` command: ERR 409 not-from-event.",
-      cmd_profile);
+      cmd_profile, [](const Words& parts) {
+        return parts.size() >= 2 && parts[1] == "load";
+      });
 
   register_command(
       "config", "TOOLS",
@@ -757,7 +759,9 @@ void register_tools_commands() {
       "         ERR 403 config-not-writable <path> |\n"
       "         ERR 500 config-save-failed <path> | ERR 504 |\n"
       "         ERR 409 not-from-event (as an `event` command).",
-      cmd_config);
+      cmd_config, [](const Words& parts) {
+        return parts.size() >= 2 && (parts[1] == "save" || parts[1] == "apply");
+      });
 
   register_command(
       "search", "TOOLS",

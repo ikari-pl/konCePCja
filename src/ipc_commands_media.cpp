@@ -579,7 +579,9 @@ void register_media_commands() {
       "Saves the CPC's own picture (768x544) to <path>, or to the screenshot "
       "directory under a timestamped name. 'window' saves the picture the "
       "video style keeps, before the window scales it and without the menus.",
-      cmd_screenshot);
+      cmd_screenshot, [](const Words& parts) {
+        return parts.size() >= 2 && parts[1] == "window";
+      });
 
   register_command(
       "snapshot", "MEDIA", "snapshot save <path> | snapshot load <path>",
@@ -613,6 +615,8 @@ void register_media_commands() {
       "Dumps a sequence of frames to an animated GIF (if pattern ends in .gif) "
       "or a series of PNG files. Pattern can include %d or %04d for frame "
       "numbering.",
-      cmd_frames);
+      cmd_frames, [](const Words& parts) {
+        return parts.size() >= 2 && parts[1] == "dump";
+      });
 }
 }  // namespace ipc_commands

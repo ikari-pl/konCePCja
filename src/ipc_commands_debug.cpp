@@ -2524,7 +2524,7 @@ void register_debug_commands() {
       "ERR 409 stopped-elsewhere. Without an explicit timeout the deadline "
       "is N x 20ms plus 5000ms, so a long count completes instead of timing "
       "out at 5s.",
-      cmd_wait);
+      cmd_wait, always_waits);
 
   register_command(
       "step", "DEBUG",
@@ -2550,7 +2550,7 @@ void register_debug_commands() {
       "the same polarity wait pc uses.\n"
       "  frame [N]: Steps exactly N video frames (1/50th of a second). "
       "ERR 409 frame-step-busy while another frame step runs.",
-      cmd_step);
+      cmd_step, always_waits);
 
   register_command(
       "repaint", "DEBUG", "repaint [--screenshot PATH]",
@@ -2562,7 +2562,7 @@ void register_debug_commands() {
       "the display surface may not reflect the latest writes to screen "
       "memory.\n"
       "  --screenshot PATH  Save the repainted frame as a PNG file.",
-      cmd_repaint);
+      cmd_repaint, always_waits);
 
   register_command(
       "disasm", "DEBUG",
@@ -2627,7 +2627,12 @@ void register_debug_commands() {
       "            (010 is 8), else decimal; if that leaves characters over,\n"
       "            the whole token is re-read as bare hex (1A is 26, 1e3 is\n"
       "            0x1E3). Below 1 is bad-count.",
-      cmd_trace);
+      cmd_trace,
+      // `trace <n>` steps; `trace on` and the other words do not.
+      [](const Words& parts) {
+        return parts.size() >= 2 && !parts[1].empty() &&
+               !std::isalpha(static_cast<unsigned char>(parts[1][0]));
+      });
 
   register_command("timer", "DEBUG", "timer list | timer clear", "Debug timers",
                    "List debug timers with hit count, last/min/max/average "

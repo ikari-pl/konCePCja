@@ -3,7 +3,8 @@
 // share. Nothing else includes it, but for the unit tests.
 //
 // A command is one handler and one register_command() call, side by side in
-// the file of its category; the CORE ones are in the server's own file.
+// the file of its category; the CORE ones are in the server's own file. A
+// command that may wait for the machine also passes a Waits (below).
 #pragma once
 
 #include <atomic>
@@ -27,6 +28,14 @@ using Words = std::vector<std::string>;
 // Gets the words of the command line and the line itself; returns the reply.
 using Handler = std::function<std::string(const Words&, const std::string&)>;
 
+// Whether the command with these words waits for the machine to run frames, for
+// the main loop to draw one or to drain a request, or steps the machine itself.
+// The frame runner holds all of that up while it runs an `event` command, so
+// such a command would stop the machine for its whole timeout, or for good;
+// `event` refuses it. Null: never.
+using Waits = bool (*)(const Words&);
+inline bool always_waits(const Words& /*parts*/) { return true; }
+
 struct IpcCommand {
   std::string name;
   std::string category;
@@ -34,6 +43,7 @@ struct IpcCommand {
   std::string description;
   std::string man_page;
   Handler handler;
+  Waits waits = nullptr;
 };
 
 // Every command `help` lists, filled on the first call. `help` and `commands`
@@ -42,7 +52,8 @@ const std::map<std::string, IpcCommand>& registry();
 
 void register_command(const std::string& name, const std::string& category,
                       const std::string& usage, const std::string& description,
-                      const std::string& man_page, Handler handler);
+                      const std::string& man_page, Handler handler,
+                      Waits waits = nullptr);
 
 void register_debug_commands();
 void register_hardware_commands();
@@ -108,7 +119,7 @@ bool config_change_machine(IpcConfigHold hold,
                            const std::function<void()>& change);
 constexpr const char* kNotFromEvent = "ERR 409 not-from-event\n";
 // Whether an `event` command must be refused (kNotFromEvent).
-bool waits_for_the_machine(const std::vector<std::string>& parts);
+bool waits_for_the_machine(const Words& parts);
 constexpr int kWaitDefaultTimeoutMs = 5000;
 // The thread ipc_drain_input() runs on.
 extern std::atomic<std::thread::id> g_ipc_drain_thread;

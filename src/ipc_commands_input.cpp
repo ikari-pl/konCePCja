@@ -493,7 +493,9 @@ void register_input_commands() {
       "lists "
       "every held key by name; 'input state <row 0-9>' reports one row's raw "
       "matrix byte (active-low) plus its held key names.",
-      cmd_input);
+      cmd_input, [](const Words& parts) {
+        return parts.size() >= 2 && (parts[1] == "key" || parts[1] == "chord");
+      });
 
   register_command(
       "autotype", "INPUT", "autotype <text> | autotype status | autotype clear",

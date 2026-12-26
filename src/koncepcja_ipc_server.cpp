@@ -313,24 +313,11 @@ thread_local bool t_in_event_command = false;
 }  // namespace
 
 namespace ipc_commands {
-// Whether a command waits for the machine to run frames, for the main loop to
-// draw one or to drain a request, or steps the machine itself. The frame
-// runner holds all of that up while it runs an event command, so such a
-// command would stop the machine for its whole timeout, or for good.
-bool waits_for_the_machine(const std::vector<std::string>& parts) {
+bool waits_for_the_machine(const Words& parts) {
   if (parts.empty()) return false;
-  const std::string& cmd = parts[0];
-  std::string const sub = parts.size() >= 2 ? parts[1] : "";
-  if (cmd == "step" || cmd == "wait" || cmd == "repaint") return true;
-  if (cmd == "input") return sub == "key" || sub == "chord";
-  if (cmd == "frames") return sub == "dump";
-  if (cmd == "screenshot") return sub == "window";
-  if (cmd == "config") return sub == "save" || sub == "apply";
-  if (cmd == "profile") return sub == "load";
-  // `trace <n>` steps; `trace on` and the other words do not.
-  if (cmd == "trace")
-    return !sub.empty() && !std::isalpha(static_cast<unsigned char>(sub[0]));
-  return false;
+  auto const command = registry().find(parts[0]);
+  return command != registry().end() && command->second.waits != nullptr &&
+         command->second.waits(parts);
 }
 }  // namespace ipc_commands
 
@@ -1109,9 +1096,10 @@ std::once_flag g_ipc_init_once;
 namespace ipc_commands {
 void register_command(const std::string& name, const std::string& category,
                       const std::string& usage, const std::string& description,
-                      const std::string& man_page, Handler handler) {
-  g_ipc_commands[name] = {name,        category, usage,
-                          description, man_page, std::move(handler)};
+                      const std::string& man_page, Handler handler,
+                      Waits waits) {
+  g_ipc_commands[name] = {name,     category,           usage, description,
+                          man_page, std::move(handler), waits};
 }
 
 std::string unknown_command(const std::string& cmd) {
