@@ -731,7 +731,7 @@ nc localhost 6544
 ```
 
 A new connection replaces any existing connection. If port 6544 is busy, konCePCja
-probes forward up to port 6554.
+tries the next ports up to 6553, then lets the system pick one; the log names it.
 
 ### 10.2 CPC Output
 - Hooks `TXT_OUTPUT` (firmware vector `&BB5A`) — intercepts character output
@@ -894,7 +894,8 @@ lsof -i :6543
 Kill any stale `koncepcja` process, or change the IPC port in config.
 
 ### 13.6 Telnet Console Port Collision
-konCePCja probes ports 6544–6554. Check:
+konCePCja tries ports 6544–6553, then takes one the system picks (the log names
+it). Check:
 ```bash
 lsof -i :6544
 ```
