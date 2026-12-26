@@ -36,12 +36,37 @@ inline std::string config_profile_path(const char* xdg_config_home,
   return {};
 }
 
+// The same on Windows: %APPDATA%\konCePCja\koncepcja.cfg. Empty without
+// APPDATA.
+inline std::string config_windows_profile_path(const char* appdata) {
+  if (appdata == nullptr || *appdata == '\0') return {};
+  return std::string(appdata) + "/konCePCja/koncepcja.cfg";
+}
+
+// Copies what lives beside a configuration (the window layout imgui.ini, the
+// DevTools layouts) along when its place moves. A file that is there already
+// stays; the originals are left where they are.
+inline void copy_config_sidecars(const std::filesystem::path& from,
+                                 const std::filesystem::path& to) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (fs::exists(from / "imgui.ini", ec)) {
+    fs::copy_file(from / "imgui.ini", to / "imgui.ini",
+                  fs::copy_options::skip_existing, ec);
+  }
+  if (fs::is_directory(from / "layouts", ec)) {
+    fs::copy(from / "layouts", to / "layouts",
+             fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+  }
+}
+
 // The file a save of `loaded` should write: `profile_path` when `loaded`
 // lies directly in `bundle_resources_dir` (the running bundle's
-// Contents/Resources), `loaded` otherwise. Paths are compared after
-// lexical normalisation ("MacOS/../Resources" is "Resources"). An empty
-// `bundle_resources_dir` or `profile_path` means there is no bundle or no
-// profile, and `loaded` is kept.
+// Contents/Resources; on Windows the program's folder, which an update
+// unpacks over), `loaded` otherwise. Paths are compared after
+// lexical normalisation ("MacOS/../Resources" is "Resources"), then on disk.
+// An empty `bundle_resources_dir` or `profile_path` means there is no bundle
+// or no profile, and `loaded` is kept.
 inline std::string config_save_path(const std::string& loaded,
                                     const std::string& bundle_resources_dir,
                                     const std::string& profile_path) {
@@ -53,7 +78,11 @@ inline std::string config_save_path(const std::string& loaded,
   fs::path bundle = fs::path(bundle_resources_dir).lexically_normal();
   // "Resources/" normalises to "Resources/" (an empty last element).
   if (!bundle.has_filename()) bundle = bundle.parent_path();
-  return dir == bundle ? profile_path : loaded;
+  // The same folder can be spelled two ways: in another letter case, or
+  // through a link.
+  std::error_code ec;
+  return dir == bundle || fs::equivalent(dir, bundle, ec) ? profile_path
+                                                          : loaded;
 }
 
 // ── Which config keys name a path, and of which kind ──────────────────────

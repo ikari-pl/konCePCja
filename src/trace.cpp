@@ -106,8 +106,10 @@ bool TraceRecorder::write_entries(const std::vector<TraceEntry>& entries,
     format_entry(e, line, sizeof(line));
     fprintf(f, "%s\n", line);
   }
-  fclose(f);
-  return true;
+  // A full disk shows in the stream's error flag, or only when the close
+  // writes the last buffer out.
+  bool const failed = ferror(f) != 0;
+  return fclose(f) == 0 && !failed;
 }
 
 bool TraceRecorder::dump(const std::string& path) const {

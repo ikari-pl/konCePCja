@@ -70,11 +70,15 @@ int flux_scp_probe(const uint8_t* scp, size_t len);
 enum : std::uint8_t {
   FLUX_TRACK_MAX_SECTORS = 29 /* mirrors the DSK Track-Info bound */
 };
+enum : std::uint16_t {
+  FLUX_TRACK_PAYLOAD = 32768, /* room for one track's sector data        */
+  FLUX_TRACK_BITS = 49152     /* bytes that hold a revolution's bitcells */
+};
 
 typedef struct FluxSector {
   uint8_t chrn[4];    /* C, H, R, N from the ID field                     */
   uint8_t st1, st2;   /* DSK-convention status (Data Error / Control Mark)*/
-  uint16_t len;       /* stored bytes = 128 << N                          */
+  uint16_t len;       /* 128 << N, or 0 for an ID without a data field    */
   uint32_t off;       /* payload offset in the caller's buffer            */
   uint16_t idam_cell; /* angular byte cell where the ID field completes   */
   uint16_t data_cell; /* angular byte cell of the first data byte         */
@@ -99,6 +103,20 @@ int flux_scp_cylinders(const uint8_t* scp, size_t len);
 int flux_decode_track_rev(const uint8_t* scp, size_t len, uint8_t cyl,
                           uint8_t rev, FluxTrack* out, uint8_t* payload,
                           size_t payload_cap);
+
+/* The bitcells of one captured revolution, packed MSB-first, one bit per 2 us
+ * half-cell, through the decoder's own clock recovery. An absent track gives 0
+ * bits. FLUX_TRACK_BITS bytes are always enough. Returns 0 or a FLUX_E_* code.
+ */
+int flux_track_bits(const uint8_t* scp, size_t len, uint8_t cyl, uint8_t rev,
+                    uint8_t* bits, size_t cap, size_t* nbits);
+
+/* `n` bytes as the FDC reads them from a data field on, without looking for
+ * another mark: the data, its CRC, the gap, and whatever comes next.
+ * `data_cell` is the FluxSector's, from the same revolution. */
+int flux_read_from_mark(const uint8_t* scp, size_t len, uint8_t cyl,
+                        uint8_t rev, uint16_t data_cell, uint8_t* out,
+                        size_t n);
 
 /* The whole pipeline: for each side-0 track present in the SCP, PLL-decode
  * revolution 0 (and revolution 1 when the dump has ≥2 — docs §2/§4) to MFM

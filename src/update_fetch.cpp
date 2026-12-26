@@ -16,6 +16,8 @@
 #include <winhttp.h>
 #elif defined(HAS_LIBCURL)
 #include <curl/curl.h>
+
+#include "curl_ca_bundle.h"
 #endif
 
 namespace {
@@ -293,6 +295,7 @@ FetchResult update_fetch_https(const std::string& url,
   CurlTransfer t;
   t.cancel = &cancel;
   curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+  curl_use_system_ca_bundle(curl);
 #if LIBCURL_VERSION_NUM >= 0x075500
   curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
   curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");

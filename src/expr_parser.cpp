@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <system_error>
 
 #include "debug_timers.h"
 #include "koncepcja.h"
@@ -188,28 +190,31 @@ class Tokenizer {
       pos++;
   }
 
+  // The digits from `start` to `pos`. A number that needs more than 32 bits
+  // is an error in the text, never an exception: the callers on the KCPC and
+  // UI threads have nobody above them to catch one.
+  Token number_token(size_t start, int base) const {
+    std::uint32_t value = 0;
+    auto const [end, ec] =
+        std::from_chars(src.data() + start, src.data() + pos, value, base);
+    if (ec != std::errc()) return {TokenType::ERROR, 0, "number too large"};
+    return {TokenType::NUMBER, static_cast<int32_t>(value), {}};
+  }
+
   Token parse_hex() {
     size_t const start = pos;
     while (pos < src.size() &&
            std::isxdigit(static_cast<unsigned char>(src[pos])))
       pos++;
     if (pos == start) return {TokenType::ERROR, 0, "expected hex digits"};
-    Token t;
-    t.type = TokenType::NUMBER;
-    t.num_value = static_cast<int32_t>(
-        std::stoul(src.substr(start, pos - start), nullptr, 16));
-    return t;
+    return number_token(start, 16);
   }
 
   Token parse_binary() {
     size_t const start = pos;
     while (pos < src.size() && (src[pos] == '0' || src[pos] == '1')) pos++;
     if (pos == start) return {TokenType::ERROR, 0, "expected binary digits"};
-    Token t;
-    t.type = TokenType::NUMBER;
-    t.num_value = static_cast<int32_t>(
-        std::stoul(src.substr(start, pos - start), nullptr, 2));
-    return t;
+    return number_token(start, 2);
   }
 
   Token parse_decimal() {
@@ -217,11 +222,7 @@ class Tokenizer {
     while (pos < src.size() &&
            std::isdigit(static_cast<unsigned char>(src[pos])))
       pos++;
-    Token t;
-    t.type = TokenType::NUMBER;
-    t.num_value = static_cast<int32_t>(
-        std::stoul(src.substr(start, pos - start), nullptr, 10));
-    return t;
+    return number_token(start, 10);
   }
 
   Token parse_ident() {

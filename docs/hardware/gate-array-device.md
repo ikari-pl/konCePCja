@@ -152,8 +152,10 @@ I/O write with `(addr & 0xC000) == 0x4000`; function = `data >> 6`:
 - **Palette**: 16 pens + border, each an index into the 27-colour CPC hardware palette
   (stored as 32 entries incl. the 5 duplicates); mode 0 uses 16 pens, mode 1 uses 4,
   mode 2 uses 2.
-- **Screen mode** latches at the next HSYNC (`requested_scr_mode` → `scr_mode`), not
-  mid-line.
+- **Screen mode** latches in the next HSYNC (`req_mode` → `mode`), not mid-line: where
+  the monitor sync ends, six characters after HSYNC began, or where a shorter HSYNC
+  ends. An HSYNC of one character has no monitor sync and changes nothing. The Plus
+  latches one character later (ACCC 9.3). R52 counts every HSYNC, whatever its length.
 - **ROM banking**: lower ROM (firmware, 0x0000–0x3FFF) and upper ROM (0xC000–0xFFFF)
   enable bits gate what the memory map returns — really a memory-controller concern the
   GA drives.
@@ -186,7 +188,8 @@ Raster interrupt: unit-test `sl_count` against a synthetic HSYNC/VSYNC stream �
 
 ## Batch contract (RunTier::Fast)
 
-- **Events consumed**: HSYNC rising edge (latch req_mode → mode), HSYNC falling
+- **Events consumed**: HSYNC rising edge (start the count to the mode latch), the
+  characters after it until the latch, HSYNC falling
   edge (advance the 52-line raster counter, §4), VSYNC rising edge (arm the
   2-HSYNC resync),
   CPU INT-ack (clear counter bit 5 + the INT line), I/O writes to the GA
@@ -206,7 +209,7 @@ Raster interrupt: unit-test `sl_count` against a synthetic HSYNC/VSYNC stream �
   application is idempotent per event.
 
 Batch implementation (`gate_array.h` §batch): the GA is edge-driven in the
-Fast tier — `ga_batch_hsync_rise` (mode latch), `ga_batch_hsync_fall` (raster
+Fast tier — `ga_batch_hsync_rise` and `ga_batch_sync_char` (mode latch), `ga_batch_hsync_fall` (raster
 count),
 `ga_batch_vsync_rise` (resync arm), `ga_batch_int_ack` (the M1+IORQ
 signature, via Z80BatchIO.int_ack), `ga_fast_io_write` (the shared ga_write

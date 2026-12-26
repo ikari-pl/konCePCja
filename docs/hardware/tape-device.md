@@ -31,10 +31,23 @@ Header `ZXTape!\x1A` + major/minor. Blocks: **0x10** standard speed (pilot
 bits as pulse PAIRS 855/855 (0) and 1710/1710 (1), MSB first, `used bits` in
 the last byte; then pause ms), **0x11** turbo (explicit timings from the
 block), **0x12** pure tone, **0x13** pulse sequence, **0x14** pure data,
-**0x20** pause (0 = stop the tape). Metadata blocks (0x21/0x22/0x30/0x31/
-0x32/0x33) are skipped by their length rules; an unknown block stops playback
-and latches an error flag in the peek (never guess a length). The level
-TOGGLES at each pulse boundary; playback ends with PLAY released.
+**0x15** direct recording, **0x20** pause (0 = stop the tape), **0x24/0x25**
+loop (the blocks between them, a 16-bit number of times; a loop with no sound
+in it is passed once), **0x2B** set the signal level. Metadata blocks
+(0x21/0x22/0x30/0x31/0x32/0x33/0x35/0x5A) and those that are for a Spectrum or
+a menu (0x28 select, 0x2A stop in 48K mode, 0x34, 0x40) are skipped by their
+length rules. Jumps and calls (0x23/0x26/0x27), the C64 and CSW/generalised
+data blocks (0x16-0x19) and unknown ids stop playback and latch an error flag
+in the peek (never guess a length).
+
+The level TOGGLES at each pulse boundary. A pause holds the level the last edge
+led to for 1 ms and is low from then on: that edge ends the last pulse, and a
+loader waits for it. A block is the current one until its pause has ended.
+
+When the deck stops by itself (the end of the tape, a stop block, a block it
+cannot play) the peek's `ended` says so until the next PLAY, STOP, rewind, seek
+or medium. The host then lifts its PLAY button, and names the block when it was
+one the deck cannot play.
 
 ## 4. Live line-in
 
@@ -48,7 +61,7 @@ when the relay is off, exactly like a real deck wired to the DIN socket.
 ## 5. Host API
 
 `tape_state_size/init/peek` (TapeRegs: attached/playing/motor/level/
-line_mode/error, block ordinal, byte position — enough for a tape counter
+line_mode/error/ended, block ordinal, byte position — enough for a tape counter
 UI); `tape_attach_cdt` (caller-owned buffer, live wiring, validates header),
 `tape_eject`, `tape_play(on)`, `tape_rewind`, `tape_line_mode`,
 `tape_line_level`. Serialization covers the playback cursor (block/offset/
@@ -109,6 +122,9 @@ Two lessons the test taught, now part of this spec:
 - **Line-in mode**: host-fed levels arrive at the feed rate — the deck
   advances per queued level transition (event-per-transition, not per
   sample), preserving one-sample timing.
+- **PLAY with the motor off** (how a loaded game leaves the deck) is idle too.
+  The port write that starts the motor ends the batch: the deck is clocked from
+  the third master cycle of that write's T1, and the frame goes on per-cycle.
 - **Idle deck**: no deadlines, no events — fully dormant (the wake tier's
   tape_live gating already proves the contract).
 - Bestiary audit: class (b) — counters are exact countdowns; motor_seen is

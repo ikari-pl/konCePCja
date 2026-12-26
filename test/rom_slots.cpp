@@ -276,6 +276,30 @@ TEST_F(RomSlotsTest, RomUnloadSlot) {
   EXPECT_EQ(CPC.rom_file[10], "");
 }
 
+// The Settings ROM slots and `rom unload` both come here.
+TEST_F(RomSlotsTest, UnloadingTheSelectedRomPagesBasicIn) {
+  auto rom_path = create_test_rom(tmp_dir, "test.rom");
+  ASSERT_EQ(send_command("rom load 10 " + rom_path), "OK\n");
+  byte basic[1] = {};
+  byte* const saved_basic = pbROMhi;
+  byte* const saved_bank = membank_read[3];
+  byte* const saved_expansion = pbExpansionROM;
+  t_GateArray const saved_ga = GateArray;
+  pbROMhi = basic;
+  GateArray.upper_ROM = 10;
+  GateArray.ROM_config = 0;  // the upper ROM is paged in
+  membank_read[3] = pbExpansionROM = memmap_ROM[10];
+  unload_expansion_rom(10);
+  EXPECT_EQ(pbExpansionROM, basic);
+  EXPECT_EQ(membank_read[3], basic);
+  EXPECT_EQ(memmap_ROM[10], nullptr);
+  EXPECT_EQ(CPC.rom_file[10], "");
+  GateArray = saved_ga;
+  pbROMhi = saved_basic;
+  pbExpansionROM = saved_expansion;
+  memory_set_read_bank(3, saved_bank);
+}
+
 TEST_F(RomSlotsTest, RomUnloadRejectsSystemSlots) {
   auto resp = send_command("rom unload 0");
   EXPECT_TRUE(resp.find("ERR 400 cannot-unload-system-rom") !=

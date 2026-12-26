@@ -10,16 +10,25 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
+#include "hw/symbiface.h"
+#include "hw_views.h"
 #include "koncepcja.h"
 #include "ram_fill.h"
+#include "reset_host.h"
+#include "silicon_disc.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
+#include "symbiface.h"
 
 extern t_CPC CPC;
 
@@ -162,6 +171,32 @@ TEST_F(RamFillBridgeTest, AnImageLargerThanTheMachineIsClamped) {
   expect_ram(*m, big, m->ram_size());
 }
 
+// Turned off while no machine runs (a configuration loaded, then a rebuild),
+// the Silicon Disc is gone from the next one: its banks are RAM like the rest.
+TEST_F(RamFillBridgeTest, ARebuildWithTheSiliconDiscOffTakesItOut) {
+  for (unsigned const ram_kb : {128u, 576u}) {
+    SCOPED_TRACE(ram_kb);
+    const size_t len = size_t{ram_kb} * 1024;
+    const auto fill = image("0xC3", len);
+    subcycle::Machine* m = start(ram_kb, fill, RunTier::Fast);
+    ASSERT_NE(nullptr, m);
+    subcycle_bridge_silicon_disc_fit(true);
+    silicon_ = true;
+    ASSERT_TRUE(m->silicon_disc_enabled());
+
+    subcycle_bridge_stop();
+    started_ = false;
+    g_silicon_disc.enabled = false;
+    m = start(ram_kb, fill, RunTier::Fast);
+    ASSERT_NE(nullptr, m);
+    EXPECT_FALSE(m->silicon_disc_enabled());
+    ASSERT_EQ(len, m->ram_size());
+    expect_ram(*m, fill, len);
+    subcycle_bridge_stop();
+    started_ = false;
+  }
+}
+
 // The Silicon Disc is battery-backed RAM: a rebuild's power-on image must not
 // overwrite it.
 TEST_F(RamFillBridgeTest, ARebuildKeepsTheSiliconDisc) {
@@ -188,6 +223,185 @@ TEST_F(RamFillBridgeTest, ARebuildKeepsTheSiliconDisc) {
   // Every other byte got the fill.
   for (size_t a = 0; a < kFirst; ++a) ASSERT_EQ(m->ram_read(a), 0xFF) << a;
   for (size_t a = kEnd; a < kLen; ++a) ASSERT_EQ(m->ram_read(a), 0xFF) << a;
+}
+
+// The Symbiface II switched on in Settings while the CPC runs.
+class IdeMountTest : public RamFillBridgeTest {
+ protected:
+  void SetUp() override {
+    RamFillBridgeTest::SetUp();
+    saved_enabled_ = g_symbiface.enabled;
+    saved_devices_ = CPC.devices;
+    // The board is built without the images.
+    g_symbiface.enabled = false;
+    CPC.devices.ide_master = make_image("disc.img");
+    CPC.devices.ide_slave.clear();
+    m_ = start(128, image("zero", 128u * 1024), RunTier::Fast);
+    ASSERT_NE(nullptr, m_);
+    g_symbiface.enabled = true;
+    subcycle_bridge_debug_sync();  // plugs the board in, as each frame does
+  }
+  void TearDown() override {
+    stop();
+    symbiface_cleanup();
+    g_symbiface.enabled = saved_enabled_;
+    CPC.devices = saved_devices_;
+    RamFillBridgeTest::TearDown();
+  }
+
+  void stop() {
+    if (started_) subcycle_bridge_stop();
+    started_ = false;
+  }
+
+  std::string make_image(const char* name) const {
+    std::string const path = (dir_ / name).string();
+    std::ofstream(path, std::ios::binary) << std::string(1024, 'x');
+    return path;
+  }
+
+  void out(uint16_t port, uint8_t val) const {
+    const Device* dev = m_->symbiface();
+    Bus in = bus_resting();
+    in.cpu.addr = port;
+    in.cpu.data = val;
+    in.cpu.iorq = true;
+    in.cpu.wr = true;
+    Bus result = bus_resting();
+    dev->tick(dev->self, &in, &result);
+    in = bus_resting();
+    dev->tick(dev->self, &in, &result);
+  }
+
+  // The CPC fills the master's sector 0 with `val`.
+  void write_sector(uint8_t val) const {
+    out(0xFD0E, 0xE0);  // LBA mode, master
+    out(0xFD0A, 1);
+    out(0xFD0B, 0);
+    out(0xFD0C, 0);
+    out(0xFD0D, 0);
+    out(0xFD0F, 0x30);  // WRITE SECTORS
+    for (int i = 0; i < 512; ++i) out(0xFD08, val);
+  }
+
+  // The host lets go of the master's file, so that a test can take it away on
+  // Windows too. The board has its own copy of the image.
+  static void release_file() {
+    fclose(g_symbiface.ide_master.image);
+    g_symbiface.ide_master.image = nullptr;
+  }
+
+  static std::string contents(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), {}};
+  }
+
+  static bool mount() {
+    std::string failed;
+    return koncpc_mount_ide_images(failed);
+  }
+
+  subcycle::Machine* m_ = nullptr;
+  bool saved_enabled_ = false;
+  t_DeviceConfig saved_devices_;
+};
+
+TEST_F(IdeMountTest, AnImageCanBeFittedWhileRunning) {
+  Sf2Regs before{};
+  sf2_peek(m_->symbiface(), &before);
+  std::string failed;
+  EXPECT_TRUE(koncpc_mount_ide_images(failed)) << failed;
+  Sf2Regs after{};
+  sf2_peek(m_->symbiface(), &after);
+  EXPECT_NE(before.ide_status, after.ide_status) << "no drive on the board";
+
+  // A missing file is named, not passed over, however often it is asked for.
+  CPC.devices.ide_slave = (dir_ / "missing.img").string();
+  for (int i = 0; i < 2; ++i) {
+    failed.clear();
+    EXPECT_FALSE(koncpc_mount_ide_images(failed)) << i;
+    EXPECT_EQ(CPC.devices.ide_slave, failed) << i;
+    EXPECT_FALSE(std::filesystem::exists(CPC.devices.ide_slave)) << i;
+  }
+}
+
+TEST_F(IdeMountTest, MountingAgainKeepsWritesTheFileCannotTake) {
+  std::string const file = CPC.devices.ide_master;
+  ASSERT_TRUE(mount());
+  write_sector(0x5A);
+  ASSERT_TRUE(m_->symbiface_dirty());
+  release_file();
+  // A directory of that name: neither readable nor writable as a file.
+  std::filesystem::remove(file);
+  std::filesystem::create_directory(file);
+
+  EXPECT_TRUE(mount());
+  EXPECT_TRUE(m_->symbiface_dirty()) << "the write counts as saved";
+
+  std::filesystem::remove(file);
+  stop();  // saves
+  EXPECT_EQ(std::string(512, 0x5A) + std::string(512, 'x'), contents(file));
+}
+
+TEST_F(IdeMountTest, MountingAgainKeepsADriveWhoseFileIsGone) {
+  std::string const file = CPC.devices.ide_master;
+  ASSERT_TRUE(mount());
+  release_file();
+  std::filesystem::remove(file);
+
+  EXPECT_TRUE(mount());
+  write_sector(0x5A);  // into the image the drive still has
+  stop();
+  EXPECT_EQ(std::string(512, 0x5A) + std::string(512, 'x'), contents(file));
+}
+
+TEST_F(IdeMountTest, AnotherImageWaitsForWritesTheOldFileCannotTake) {
+  std::string const file = CPC.devices.ide_master;
+  std::string const other = make_image("other.img");
+  ASSERT_TRUE(mount());
+  write_sector(0x5A);
+  release_file();
+  std::filesystem::remove(file);
+  std::filesystem::create_directory(file);
+
+  CPC.devices.ide_master = other;
+  EXPECT_FALSE(mount());
+  EXPECT_TRUE(subcycle_bridge_ide_altered()) << "the write counts as saved";
+
+  // The file is writable again: now the images change places.
+  std::filesystem::remove(file);
+  EXPECT_TRUE(mount());
+  EXPECT_FALSE(subcycle_bridge_ide_altered());
+  EXPECT_EQ(std::string(512, 0x5A) + std::string(512, 'x'), contents(file));
+  write_sector(0x33);
+  stop();
+  EXPECT_EQ(std::string(512, 0x33) + std::string(512, 'x'), contents(other));
+}
+
+// system.crtc_type outlives a reset and a rebuild of the machine.
+TEST_F(RamFillBridgeTest, AChosenCrtcTypeStaysAfterAResetAndARebuild) {
+  constexpr size_t kLen = 128u * 1024;
+  int const saved_choice = CPC.crtc_type;
+  ResetHost const host(kLen);
+
+  CPC.crtc_type = 0;  // a 6128 has type 1 unless told otherwise
+  bool const built = start(128, image("zero", kLen), RunTier::Fast) != nullptr;
+  if (built) {
+    subcycle_bridge_debug_sync();  // the host's view of the board's chip
+    EXPECT_EQ(0, CRTC.crtc_type) << "started";
+    emulator_reset();
+    EXPECT_EQ(0, CRTC.crtc_type) << "reset";
+    subcycle_bridge_debug_sync();
+    EXPECT_EQ(0, CRTC.crtc_type) << "reset, on the board";
+    if (rebuild(128, image("zero", kLen), RunTier::Fast) != nullptr) {
+      CRTC.crtc_type = 9;
+      subcycle_bridge_debug_sync();
+      EXPECT_EQ(0, CRTC.crtc_type) << "rebuilt";
+    }
+  }
+
+  CPC.crtc_type = saved_choice;
+  EXPECT_TRUE(built);
 }
 
 }  // namespace

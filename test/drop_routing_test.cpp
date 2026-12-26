@@ -11,7 +11,10 @@
 #include <string>
 
 #include "imgui_ui_testable.h"
+#include "koncepcja.h"
 #include "slotshandler.h"
+
+extern t_CPC CPC;
 
 // ── The exact-token matcher ──────────────────────────────────────────
 
@@ -60,4 +63,23 @@ TEST(DropRouting, DriveBExcludesFluxByDesign) {
     EXPECT_TRUE(extension_in_dotted_list(b, e)) << e;
   for (const char* e : {".scp", ".hfe", ".a2r"})
     EXPECT_FALSE(extension_in_dotted_list(b, e)) << e;
+}
+
+// A zip is what its first member any slot takes is: a cartridge or a tape in
+// one goes where it would go on its own.
+TEST(DropRouting, AnArchiveIsRoutedByWhatIsInIt) {
+  EXPECT_EQ(".dsk", media_extension("Game.DSK"));
+  EXPECT_EQ(".dsk", media_extension("test/zip/test1.zip"));
+  EXPECT_EQ(".cpr", media_extension("test/cartridge/testplus.zip"));
+  EXPECT_EQ(".xpr", media_extension("test/cartridge/xpr_only.zip"));
+  EXPECT_EQ(".zip", media_extension("no/such.zip"));
+  EXPECT_EQ("", media_extension("README"));
+}
+
+TEST(DropRouting, ASnapshotThatIsRefusedLeavesItsSlotAlone) {
+  const t_slot saved = CPC.snapshot;
+  CPC.snapshot.file = "good.sna";
+  EXPECT_NE(0, snapshot_insert("no/such.sna"));
+  EXPECT_EQ("good.sna", CPC.snapshot.file);
+  CPC.snapshot = saved;
 }

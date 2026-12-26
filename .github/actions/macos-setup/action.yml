@@ -37,10 +37,7 @@ runs:
 
     - name: Apply SDL patches
       shell: bash
-      run: |
-        for p in vendor/sdl-patches/*.patch; do
-          [ -f "$p" ] && git -C vendor/SDL apply "../../$p"
-        done
+      run: scripts/apply-sdl-patches.sh
     - name: Cache vendored SDL3
       id: cache-sdl
       uses: actions/cache@v4
@@ -86,7 +83,7 @@ runs:
     # c++, not g++: c++ is what macOS make used before, and a CXX containing
     # "g++" makes the makefile link -lstdc++fs, which Apple's linker lacks.
     - name: Set up ccache
-      uses: hendrikmuhs/ccache-action@v1.2
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
       with:
         key: ${{ inputs.ccache-key }}
         max-size: ${{ inputs.ccache-max-size }}

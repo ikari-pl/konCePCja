@@ -97,9 +97,10 @@ Every command walks the µPD765A's three phases through the data register:
 1. **Command phase.** The CPU writes the opcode byte, then the fixed number of
    parameter bytes for that opcode. The opcode's **low 5 bits** select the
    command; bits 7/6/5 are the MT (multi-track), MF (MFM) and SK (skip)
-   modifiers, accepted and stored but not otherwise modeled in V1 (the DSK
+   modifiers. SK decides what a read does with a sector whose data mark is of
+   the other kind (§4); the other two are stored but not modeled (the DSK
    layer has no FM/MFM distinction; MT is meaningless on the single-sided 3"
-   layout; SK only matters with deleted data marks, deferred).
+   layout).
 2. **Execution phase.** Only data-transfer commands have one. In non-DMA mode
    the CPU polls MSR and moves one byte per data-register access. Control
    commands (SPECIFY, SEEK, …) execute instantly and skip straight to the
@@ -123,17 +124,12 @@ ST0 = `0x80` (invalid command) — the real chip's behaviour.
 | SEEK | 0x0F | 3 | 0 | **implemented** (steps to C at the SRT rate; seek-end at arrival) |
 | READ ID | 0x0A | 2 | 7 | **implemented** |
 | READ DATA | 0x06 | 9 | 7 | **implemented** (multi-sector, EOT) |
-| READ DELETED DATA | 0x0C | 9 | 7 | **stub**: result AT + ST1 ND (no deleted-mark model in V1) |
+| READ DELETED DATA | 0x0C | 9 | 7 | **implemented** (READ DATA with the marks the other way round) |
 | WRITE DATA | 0x05 | 9 | 7 | **implemented** (§10: rotational wait, CPU→FDC pacing, overrun, multi-sector, in-place DSK mutation) |
 | WRITE DELETED DATA | 0x09 | 9 | 7 | **implemented** (§10: as WRITE DATA + sets the sector's ST2 Control Mark in the image's Track-Info) |
-| FORMAT TRACK | 0x0D | 6 | 7 | **implemented** (§10: consumes SC×4 ID bytes in the execution phase, rewrites the track in place, completes at the index hole) |
-| READ TRACK (diagnostic) | 0x02 | 9 | 7 | **not implemented** → invalid command (ST0 0x80) |
+| FORMAT TRACK | 0x0D | 6 | 7 | **implemented** (§10: consumes SC×4 ID bytes in the execution phase, rewrites the track, completes at the index hole) |
+| READ TRACK (diagnostic) | 0x02 | 9 | 7 | **implemented** (EOT data fields in disc order from the index hole) |
 | SCAN EQUAL / LOW / HIGH | 0x11/0x19/0x1D | 9 | 7 | **not implemented** → invalid command |
-
-The stubs consume their full command-phase byte count first, so a caller's
-handshake never wedges; the documented result then tells it truthfully that
-nothing was transferred. AMSDOS reacts to NW with "Drive A: read only", to the
-invalid-command ST0 with a retry/abort — both benign for a read-only V1.
 
 ### Command details
 
@@ -199,13 +195,19 @@ unformatted/absent track: AT + ST1 MA (missing address mark).
    index passes. While scanning, a header whose C ≠ requested C sets ST2 **NC**
    (no cylinder, `0x10`); C = 0xFF sets ST2 **BC** (bad cylinder, `0x02`, which
    suppresses NC). Not found → AT + ST1 **ND** (no data, `0x04`) + whatever
-   BC/NC accumulated, result phase.
+   BC/NC accumulated, result phase. An ID with **no data field** behind it (an
+   extended image stores 0 bytes and ST2 bit 0): AT + ST1 MA + ST2 MD.
+   READ DATA wants a normal data mark and READ DELETED DATA a deleted one. When
+   the mark is of the other kind, ST2 **CM** (`0x40`) is set. With **SK** the
+   sector is passed over: R is incremented and the search goes on, or the
+   command ends as after R = EOT, without a transfer. Without SK the sector is
+   transferred and ends the command.
 3. Found: execution phase, direction FDC→CPU. Transfer length is `128 << N`
    (or DTL, capped at 128, when N = 0), served one byte per data-register
    access from the DSK sector data. The sector's stored ST1/ST2 (from the DSK
    image — CRC-error emulation etc.) are merged into the running result.
-4. Sector exhausted: if any error bit is set (ST1 & 0x31 or ST2 & 0x21) →
-   result phase. Else if **R ≠ EOT**: R is incremented and the next sector is
+4. Sector exhausted: if any error bit is set (ST1 & 0x31 or ST2 & 0x21), or CM
+   without SK → result phase. Else if **R ≠ EOT**: R is incremented and the next sector is
    located (step 2) — the multi-sector stream continues without the CPU doing
    anything but reading bytes. Else (**R = EOT**, the normal AMSDOS
    termination, since the CPC has no working Terminal Count line):
@@ -219,11 +221,22 @@ unformatted/absent track: AT + ST1 MA (missing address mark).
 verbatim): when the transfer ends at EOT, AT+EN are set first; then, if any
 *other* error bit is present in ST1 bits 0..6 or ST2 bits 0..6, EN is cleared
 again (the error, not the cylinder end, is the story); DE/DD errors clear CM; a
-CM-only termination clears both AT and EN.
+CM-only termination clears both AT and EN. With SK, CM only tells of skipped
+sectors: it stays set and changes nothing else.
 
 If a transfer's byte demand runs past the sector's stored data (short stored
 sectors in an extended DSK), the stream continues into the following bytes of
 the track's data block, wrapping at its end — the legacy core's behaviour.
+
+**READ TRACK** — waits for the index hole, then transfers the data fields in the
+order they pass the head, EOT of them, and ends with AT + EN. The IDs are
+compared with C/H/R/N (R counts up) but decide nothing: a mismatch sets ST1 ND, a
+bad CRC sets DE/DD, and reading goes on. `128 << N` bytes are read behind each
+data mark whatever length the sector has, so a larger N continues over the CRC,
+the gap and the next sector's ID field, and sets DE/DD. A flux track gives those
+bytes as captured; for a DSK track they are the System 34 bytes of the layout in
+§7, after whatever the image stores beyond the sector's own length. IDs without
+data are passed over. No data field at all → MA after two revolutions.
 
 ### 4b. Golden-master divergences from the µPD765A datasheet
 
@@ -297,8 +310,10 @@ Accepted containers (see `floppy-disc-system.md` for the on-disc story):
   including the Track-Info header; 0 = unformatted track, no block present).
   Sector-info bytes 6/7 hold each sector's individual **stored length**
   (little-endian); data is concatenated in table order using those lengths.
-  The ID-field size `128 << N` may differ from the stored length (weak-sector
-  images store multiples — V1 reads the first copy).
+  The ID-field size `128 << N` may differ from the stored length. A multiple
+  of it holds that many readings of a **weak sector**: every read returns the
+  next copy, starting with the first after an attach or a state load, and a
+  write replaces all of them.
 
 Validation: magic, sides 1..2, tracks ≤ 102, sectors/track ≤ 29, and every
 track block and sector datum must lie inside `len`. The parse is tolerant of
@@ -384,8 +399,7 @@ recalibrate is a click train at the true rate, not a sound effect.
 
 **Still simplified (documented)**: result/command-phase handshake bytes are
 immediate (real chip: ~12 µs); head-load (HLT) and unload times ignored; motor
-coast-down instant; mid-seek head position not observable; write paths still
-stubbed. None of these change the register interface.
+coast-down instant; mid-seek head position not observable. None of these change the register interface.
 
 ---
 
@@ -428,14 +442,20 @@ ST0/ST1/ST2, and the sectors-read counter for tests and trace tooling.
 - **save/load**: version byte + the logical state above. The media attachment
   (pointer *and* parsed geometry) is preserved across `load` — the mem-Device
   pattern for caller-owned wiring — and never leaves the machine in the blob.
+  A blob in the middle of a command the chip does not have is loaded back in the
+  command phase.
+- **fdc_poke_mechanics** (snapshots without FDC state): the motor is at speed if
+  its latch is on, nothing is seeking and no command is running.
 
 ## 10. Writes + FORMAT (V2 — DSK-backed media becomes mutable)
 
 **Ownership.** `fdc_attach_disk` now takes a **mutable** caller buffer
 (`uint8_t*`): the Device mutates the DSK image in place, exactly where the
-parsed sector windows point. Flux-backed media (SCP) stays **read-only** —
-WRITE/FORMAT against it return AT + ST1 NW (write-to-flux is its own future
-project). A **dirty flag** (`fdc_media_dirty` / `fdc_media_mark_clean`) tells
+parsed sector windows point. Flux-backed media (SCP) is writable when it is
+attached with a DSK overlay (`fdc_attach_flux_writable()`): the first byte that lands on a
+track makes that track served from the overlay, and a write that ends before its
+first byte changes nothing. Without the overlay WRITE/FORMAT return AT + ST1 NW.
+A **dirty flag** (`fdc_media_dirty` / `fdc_media_mark_clean`) tells
 the host the buffer diverged from the file; persistence is the HOST's job
 (the bridge mirrors dirty into the legacy `driveA.altered`, so the existing
 save-on-eject flows keep working unchanged — parity with the golden master).
@@ -452,26 +472,27 @@ read side. Bytes land at the sector's image window and **wrap inside the
 track's data block** on overlong transfers (the golden master's rule — the
 container cannot model a write running over the next ID field, so it wraps
 like the reads do). Multi-sector chaining via EOT and the status-masking
-termination rules are shared with READ DATA. WRITE DELETED additionally
-sets the sector's **ST2 Control Mark** both in the parsed descriptor and in
-the image's Track-Info sector entry (byte 5), so a later READ reports it.
-Every completed sector write sets the dirty flag.
+termination rules are shared with READ DATA. A completed sector has a new mark
+and a good CRC: its ST1 and ST2 become 0, or ST2 = **Control Mark** for WRITE
+DELETED, both in the parsed descriptor and in the image's Track-Info sector
+entry (bytes 4 and 5). Every write sets the dirty flag.
 
 **FORMAT TRACK (0x0D).** Command bytes: op, unit, N, SC, GPL, D. Ready and
 writability checks as above, then PH_EXEC (CPU→FDC) collecting **SC × 4**
 ID bytes (C, H, R, N per sector) at byte-cell pacing, then PH_BUSY until the
 next index hole (a format occupies the revolution); completion rewrites the
-track **inside its existing DSK track block**: Track-Info sector table
+track's DSK block: Track-Info sector table
 rebuilt from the collected IDs (ST1/ST2 = 0, size code = command N), data
 area filled with the filler byte D, per-sector windows and System 34 angles
-recomputed (the same layout pass the parser runs). **Container constraint:**
-the new layout must fit the track block the image already allocates —
-`0x100 + SC × (128 << N) ≤ block`. A layout that does not fit terminates
-with AT + ST1 NW and leaves the image untouched (a real chip would happily
-write it; the DSK container cannot hold it — documented approximation,
-covers every same-or-smaller-geometry reformat, e.g. AMSDOS FORMAT).
-Standard (non-extended) images additionally require the sector size to
-match the image-wide `0x80 << size_code` sizing rule.
+recomputed (the same layout pass the parser runs). A layout that fits the block
+the image has (`0x100 + SC × (128 << N)`, and for a standard image the track's
+own size code) is written in place. For any other one, and for a track the image
+does not have yet, the block is made as long as needed: the owner of the buffer
+lets it grow through `fdc_media_set_grow()`, and a standard image becomes an
+EXTENDED one, whose size table can say so. **Container constraint:** without
+that hook, above 0xFF00 bytes for the block, on flux from cylinder 84 on (no
+flux file has more), or for a standard image whose tracks do not fit their
+blocks, the command ends with AT + ST1 NW and the image as it was.
 
 **Result phase.** Both writes and FORMAT report the usual 7 bytes; FORMAT's
 CHRN reflects the head position and the command's N (the golden master's
@@ -496,11 +517,11 @@ convention).
   are: pure deadline math); the access edge-detector becomes one-latch-per-
   access naturally (no held-strobe re-decode exists at event granularity).
 
-Fast-tier note (F6): while `fdc_quiet`, the scheduler skips + `fdc_advance`s
-(the wake contract); an I/O access is a crafted access-tick + release-tick
-pair at the exact master. When an access leaves the FDC non-quiet, the
-machine switches it to DEFERRED BURST ticking — the skipped masters run as
-real resting-bus ticks at the next access/exit, in order, so `now` and every
-deadline decision and event timestamp are per-cycle-identical (nothing can
-observe the FDC between accesses). Frames that BEGIN non-quiet run on the
-per-cycle tiers (the frame-start gate in run_frame).
+Fast and Wake tier note: the FDC drives the bus only while it is selected, so
+between accesses its ticks are skipped and `fdc_advance` makes them up. It
+jumps from one deadline to the next (index hole, spin-up, head step, command
+timer, overrun) and runs `fdc_tick` on each, so `now` and every event timestamp
+are what a per-cycle run leaves. An access is a crafted access-tick +
+release-tick pair at the exact master: a data-register read on the strobe's
+first master, a status read on the last one before the CPU latches it. A frame
+batches whether or not a motor is on.

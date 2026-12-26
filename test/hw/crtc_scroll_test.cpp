@@ -158,22 +158,22 @@ TEST_F(CrtcScroll, KeepsLargeOffsetsUntilASplit) {
 }
 
 // Some compilers copy the padding of an aggregate temporary on reset.
-// The bytes after the two row bytes and the scroll latch in the old
-// pointer slot must never affect the replay hash, even on a v2 reload.
+// The bytes after the row count and the latches in the old pointer slot
+// must never affect the replay hash, even on a reload.
 TEST_F(CrtcScroll, SaveIgnoresTheRestOfThePointerSlot) {
   write_reg(0x6804, 0x50);
-  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0);
+  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0, 0);
   crtc_advance_chars(&crtc, 3 * 64, nullptr, 0);
   std::vector<uint8_t> blob(crtc.state_size(crtc.self));
   crtc.save(crtc.self, blob.data());
-  ASSERT_EQ(blob[0], 2);
-  // Eight bytes follow the slot: scanline, split flag, one byte of
-  // alignment, split line and split address.
+  ASSERT_EQ(blob[0], 3);
+  // Eight bytes follow the slot: scanline, split flag, split line, the next
+  // row's address and the split address.
   ASSERT_GE(blob.size(), 8u + sizeof(const Device*));
   const size_t slot = blob.size() - 8 - sizeof(const Device*);
   ASSERT_EQ(blob[slot + 2], 5);
   std::vector<uint8_t> dirty = blob;
-  for (size_t i = 3; i < sizeof(const Device*); ++i) {
+  for (size_t i = 4; i < sizeof(const Device*); ++i) {
     EXPECT_EQ(blob[slot + i], 0);
     dirty[slot + i] = 0xA5;
   }
@@ -190,7 +190,7 @@ TEST_F(CrtcScroll, SaveIgnoresTheRestOfThePointerSlot) {
 // Restoring one must not import scroll state from padding or the live chip.
 TEST_F(CrtcScroll, LegacyStateAndInactiveAsic) {
   write_reg(0x6804, 0x50);
-  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0);
+  crtc_restore_v3(&crtc, 0, 0, 0, 0, 0, 0, 0, 0, 0);
   crtc_advance_chars(&crtc, 3 * 64, nullptr, 0);
   std::vector<uint8_t> blob(crtc.state_size(crtc.self));
   crtc.save(crtc.self, blob.data());

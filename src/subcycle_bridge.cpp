@@ -11,11 +11,11 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
-#include <fstream>
 #include <ios>
 #include <iterator>
 #include <mutex>
@@ -28,10 +28,10 @@
 #include "amx_mouse.h"  // legacy g_amx_mouse: SDL events fill its counters
 #include "cartridge.h"  // cpr_image_bytes: the parsed image's size
 #include "config_location.h"  // writable_dir_or
-#include "crtc_types.h"       // crtc_type_for_model: the model decides the chip
-#include "disc_save.h"        // where a disc's unsaved writes go
-#include "drive_sounds.h"     // host audio overlay: motor hum / seek clicks
-#include "flux_ingest.h"      // flux::to_scp: unified flux-container dispatcher
+#include "crtc_types.h"    // crtc_type_to_fit: the setting or the model decides
+#include "disc_save.h"     // where a disc's unsaved writes go
+#include "drive_sounds.h"  // host audio overlay: motor hum / seek clicks
+#include "flux_ingest.h"   // flux::to_scp: unified flux-container dispatcher
 #include "frame_pacer.h"   // the 50 Hz deadline subcycle_bridge_frame paces to
 #include "host_clock.h"    // pacing clock + sleep (SDL-free in the -H build)
 #include "host_present.h"  // the canonical frame -> host surface conversion
@@ -126,11 +126,20 @@ struct DiscRename {
   std::string from, to;
 };
 
+// DiscToSave::unit of the Symbiface IDE master; the slave's follows it.
+constexpr uint8_t kFirstIdeUnit = 2;
+
+constexpr uint32_t kNoTapeSeek = ~uint32_t{0};
+
 struct Bridge {
   subcycle::Machine machine;
   std::vector<uint8_t> fb;  // RGB24 native frame the machine renders into
   HostPresenter presenter;  // the frame -> host surface conversion's caches
   std::vector<uint8_t> rom, amsdos, media;  // machine wiring: must outlive it
+  // The Silicon Disc's contents while a session replay runs on its own.
+  std::vector<uint8_t> users_silicon;
+  // A cartridge was fitted to a 6128+.
+  bool plus_cart = false;
   std::vector<uint8_t>
       media_b;  // drive B DSK image (unit 1): also must outlive
   // The file each drive's medium was read from, and so where its writes go
@@ -145,6 +154,9 @@ struct Bridge {
   // media_path must stay as it is: the drive holds a kept disc that could not
   // go back into that file without losing a part of it.
   bool media_keeps_file[2] = {};
+  // The user saved the disc's writes under another name: nothing is unsaved,
+  // but media_path does not have them yet and still gets them.
+  bool media_owed[2] = {};
   // Discs that left the drives with writes no file would take: kept here and
   // tried again (save_kept_discs).
   std::vector<DiscToSave> kept_discs;
@@ -199,13 +211,18 @@ struct Bridge {
   bool waitbreak_armed = false;
   std::vector<uint8_t> ide_img[2];  // Symbiface IDE images (owned)
   std::string ide_path[2];          // their files, for write-back
-  bool sf2_ide_loaded = false;
+  DiscFileStamp ide_stamp[2];       // those files as the images know them
+  // ide_img holds writes its file could not take: kept, also across a
+  // rebuild, and tried again.
+  bool ide_unsaved[2] = {};
   std::vector<uint8_t> m4rom;  // M4 Board 16K ROM (owned)
   bool m4_loaded = false;
   std::vector<uint8_t> serialrom;   // SI card serial BIOS 16K ROM (owned)
   std::vector<uint8_t> tape_media;  // cassette in the deck (owner)
   FramePacer pacer;                 // 50 Hz pacing (performance-counter ticks)
   uint64_t sleep_ticks = 0;         // pacer sleep since the last take
+  bool frame_whole = false;         // the last frame ran to its end
+  uint64_t frame_due = 0;           // the last frame's deadline; 0: no wait
   // Whether the frame runner is a pacing thread (host_pacing_thread), the
   // rule that decides it, and which thread was asked: a new runner thread
   // starts as an ordinary one.
@@ -220,9 +237,10 @@ struct Bridge {
   bool prev_tape_running = false;  // motor&&play edge → drive_sounds_tape
   bool tape_lineout_auto =
       false;  // WE auto-armed line-out (don't fight IPC arm)
+  bool tape_lineout_tried = false;  // since PLAY went down: once is enough
   // Deferred tape block-seek (UI thread requests, Z80 thread applies at the
-  // frame boundary): the target block ordinal, or ~0 for "none".
-  std::atomic<uint32_t> tape_seek_req{~uint32_t{0}};
+  // frame boundary): the target block ordinal, or kNoTapeSeek.
+  std::atomic<uint32_t> tape_seek_req{kNoTapeSeek};
 
   // Run-tier policy (subcycle_bridge.h): Auto follows debug_engaged, which
   // subcycle_bridge_debug_sync() refreshes each frame from the breakpoint /
@@ -234,14 +252,19 @@ struct Bridge {
   // Async tier benchmark (Z80-thread-owned except the atomics).
   std::atomic<int> bench_want{0};  // UI arms; Z80 thread consumes
   std::atomic<int> bench_fps[4] = {{-1}, {-1}, {-1}, {-1}};  // fast..faithful
-  int bench_tier = -1;  // -1 idle; else tier being sampled
+  int bench_tier = -1;    // -1 idle; else tier being sampled
+  bool benching = false;  // inside a slice: nothing may reach the host
   int bench_frames = 0;
   double bench_secs = 0.0;
   std::vector<uint8_t> bench_snap;  // disposable-run state snapshot
+  subcycle::Machine::LineInPos bench_line_in;
   // The PicoGX save is host memory, outside save_devices(): the bench keeps
   // its own copy, or a bench-slice write would reach the next real commit.
   std::vector<uint8_t> bench_pgx;
-  std::string bench_pgx_cart;  // whose save bench_pgx is
+  // So are the discs, and what the FDC knows of them. In a slice these are
+  // the discs' own buffers, and the drives work on copies.
+  std::vector<uint8_t> bench_fdc;
+  std::vector<uint8_t> bench_disc[2];
 
   // Hot-swap handoff (UI thread → Z80 thread): the FDC's media is live wiring
   // and must not change mid-tick, so swaps land here and the emulation thread
@@ -276,9 +299,9 @@ void sync_m4_command(Bridge& b);  // defined below; installed as the machine's
 const std::vector<int16_t> g_empty_audio;
 
 std::vector<uint8_t> read_file(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
-  return {(std::istreambuf_iterator<char>(f)),
-          std::istreambuf_iterator<char>()};
+  std::vector<uint8_t> bytes;
+  if (!disc_read_file(path, bytes)) bytes.clear();  // half a file is none
+  return bytes;
 }
 
 bool ends_with(const std::string& s, const char* suffix) {
@@ -302,30 +325,31 @@ bool is_flux_ext(const std::string& ext) {
          ext == ".a2r";
 }
 
-// Read a disk-media slot file's bytes. A .zip is read as its FIRST media
-// entry (the same classification the legacy slot loader applies) and `ext`
-// is rewritten to the inner entry's extension so the flux/DSK dispatch sees
-// the real container — the raw archive bytes would just fail insert_disk.
-// `entry` is that entry's name, empty for a file that is no archive.
-std::vector<uint8_t> read_media_file(const std::string& path, std::string& ext,
+// Read a disk-media slot file's bytes. A .zip is read as the slot's media
+// entry (the one file_load() takes for it) and `ext` is rewritten to the inner
+// entry's extension so the flux/DSK dispatch sees the real container — the raw
+// archive bytes would just fail insert_disk. `entry` is that entry's name,
+// empty for a file that is no archive.
+std::vector<uint8_t> read_media_file(const t_slot& slot, std::string& ext,
                                      std::string& entry) {
+  const std::string& path = slot.file;
   entry.clear();
   ext = lower_ext(path);
   if (ext != ".zip") return read_file(path);
 
   zip::t_zip_info zi;
   zi.filename = path;
-  zi.extensions = ".dsk.ipf.raw.scp.hfe.a2r";
+  zi.extensions = drive_extensions(slot.drive);
   if (zip::dir(&zi) != 0 || zi.filesOffsets.empty()) {
     LOG_ERROR("subcycle engine: no disk media inside " << path);
     return {};
   }
-  zi.dwOffset =
-      zi.filesOffsets[0].second;  // Use the first media entry found by dir().
+  const auto& [name, offset] =
+      zi.filesOffsets[slot.zip_index % zi.filesOffsets.size()];
+  zi.dwOffset = offset;
   FILE* f = nullptr;
   if (zip::extract(zi, &f) != 0 || f == nullptr) {
-    LOG_ERROR("subcycle engine: cannot extract " << zi.filesOffsets[0].first
-                                                 << " from " << path);
+    LOG_ERROR("subcycle engine: cannot extract " << name << " from " << path);
     return {};
   }
   std::vector<uint8_t> out;
@@ -334,10 +358,10 @@ std::vector<uint8_t> read_media_file(const std::string& path, std::string& ext,
   while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
     out.insert(out.end(), buf, buf + n);
   fclose(f);
-  ext = lower_ext(zi.filesOffsets[0].first);
-  entry = zi.filesOffsets[0].first;
-  LOG_INFO("subcycle engine: " << path << " -> " << zi.filesOffsets[0].first
-                               << " (" << out.size() << " bytes)");
+  ext = lower_ext(name);
+  entry = name;
+  LOG_INFO("subcycle engine: " << path << " -> " << name << " (" << out.size()
+                               << " bytes)");
   return out;
 }
 
@@ -351,6 +375,7 @@ std::vector<uint8_t> read_media_file(const std::string& path, std::string& ext,
 // from the FDC to the drive-sound generator for the sub-cycle engine.
 struct DriveSoundOverlay : subcycle::AudioOverlay {
   void events(const FdcEvent* ev, int n) override {
+    if (g_bridge.benching) return;
     for (int i = 0; i < n; ++i) {
       switch (ev[i].type) {
         case FDC_EV_MOTOR_ON:
@@ -449,11 +474,57 @@ void pgx_plug(Bridge& b);  // the PicoGX save channel (defined below)
 // defined with the media swap machinery
 bool take_kept_disc(Bridge& b, uint8_t unit, const std::string& path,
                     const std::string& entry, DiscToSave& out);
+void save_kept_discs(Bridge& b, bool last_chance);
+
+// One IDE image, moved out of the bridge on its way to a file.
+DiscToSave take_ide_image(Bridge& b, int d) {
+  DiscToSave image;
+  image.unit = static_cast<uint8_t>(kFirstIdeUnit + d);
+  image.path = b.ide_path[d];
+  image.stamp = b.ide_stamp[d];
+  image.bytes = std::move(b.ide_img[d]);
+  image.ext = std::filesystem::path(image.path).extension().string();
+  image.fits_its_file = true;
+  b.ide_img[d].clear();
+  b.ide_path[d].clear();
+  b.ide_unsaved[d] = false;
+  return image;
+}
+
+// The images the new machine's Symbiface gets. One whose writes are in no
+// file yet goes on being the drive, or is saved elsewhere when the drive has
+// another image now.
+void attach_ide_images(Bridge& b) {
+  const std::string want[2] = {g_symbiface.ide_master.image_path,
+                               g_symbiface.ide_slave.image_path};
+  for (int d = 0; d < 2; ++d) {
+    const bool fitted = g_symbiface.enabled && !want[d].empty();
+    if (b.ide_unsaved[d] && !(fitted && want[d] == b.ide_path[d])) {
+      b.kept_discs.push_back(take_ide_image(b, d));
+      save_kept_discs(b, false);
+    }
+    if (!b.ide_unsaved[d]) {
+      b.ide_img[d].clear();
+      b.ide_path[d].clear();
+      if (!fitted) continue;
+      b.ide_stamp[d] = disc_file_stamp(want[d]);
+      b.ide_img[d] = read_file(want[d]);
+      if (b.ide_img[d].size() < 512) {
+        LOG_ERROR("subcycle engine: cannot attach IDE image " << want[d]);
+        b.ide_img[d].clear();
+        continue;
+      }
+      b.ide_path[d] = want[d];
+    }
+    b.machine.symbiface_attach_ide(d, b.ide_img[d].data(), b.ide_img[d].size());
+  }
+}
 
 // The tape the host holds, in the new machine's deck: one named on the
 // command line was loaded before there was a machine, and a rebuild starts
 // with an empty deck.
 void attach_host_tape(Bridge& b) {
+  b.tape_seek_req.store(kNoTapeSeek, std::memory_order_relaxed);
   b.tape_media.clear();
   if (pbTapeImage.empty()) return;
   static const uint8_t kHeader[10] = {'Z', 'X', 'T',  'a', 'p',
@@ -467,6 +538,55 @@ void attach_host_tape(Bridge& b) {
   } else {
     LOG_ERROR("subcycle engine: cannot attach the tape");
   }
+}
+
+// The image to fit on the board for ROM number `slot`, or nullptr for none. A
+// Plus cartridge brings its own AMSDOS (page 3, behind number 7) and the stock
+// configuration names amsdos.rom in slot 7 for every model, so the bundled
+// image is not fitted over it.
+const uint8_t* board_rom(const Bridge& b, int slot, const uint8_t* rom16k) {
+  const bool bundled =
+      b.plus_cart && slot == 7 && rom16k != nullptr &&
+      b.amsdos.size() == 0x4000 &&
+      std::memcmp(rom16k, b.amsdos.data(), b.amsdos.size()) == 0;
+  return bundled ? nullptr : rom16k;
+}
+}  // namespace
+
+namespace {
+void flush_sf2_ide(Bridge& b, bool last_chance);
+
+// Fits the images g_symbiface names on a running board (attach_ide_images()
+// does it while one is built). A drive that has its image already is left
+// alone: the Device points into it, and it can hold writes its file has not
+// got. So is one whose old file takes no writes now. False names the image that
+// was not fitted.
+bool fit_ide_images(Bridge& b, std::string& failed) {
+  const std::string want[2] = {g_symbiface.ide_master.image_path,
+                               g_symbiface.ide_slave.image_path};
+  const auto changes = [&](int d) {
+    return !want[d].empty() && b.ide_path[d] != want[d];
+  };
+  if (!changes(0) && !changes(1)) return true;
+  // Before anything is read: a file may move from one drive to the other.
+  flush_sf2_ide(b, false);
+  bool ok = true;
+  for (int d = 0; d < 2; ++d) {
+    if (!changes(d)) continue;
+    const DiscFileStamp stamp = disc_file_stamp(want[d]);
+    std::vector<uint8_t> img = read_file(want[d]);
+    if (img.size() < 512 || b.ide_unsaved[d]) {
+      ok = false;
+      failed = want[d];
+      continue;
+    }
+    b.machine.symbiface_detach_ide(d);  // it points into the old buffer
+    b.ide_img[d] = std::move(img);
+    b.ide_path[d] = want[d];
+    b.ide_stamp[d] = stamp;
+    b.machine.symbiface_attach_ide(d, b.ide_img[d].data(), b.ide_img[d].size());
+  }
+  return ok;
 }
 }  // namespace
 
@@ -485,16 +605,22 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     b.rom.assign(pbCartridgeImage.get(), pbCartridgeImage.get() + 0x8000);
   } else {
     b.rom = read_file(rom_file);  // models 0-2: a plain 32K OS+BASIC ROM
+    // emulator_init() patched only the host's copy of it.
+    rom_patch_keyboard(b.rom.data(), b.rom.size(), CPC.model, CPC.keyboard);
   }
   // Physical RAM the user asked for. Without this the board is always a 128K
   // 6128: a stock 64K 464 and a 576K Yarek config both booted with 128K while
   // the status bar and `config get ram_size` reported the requested figure.
   b.machine.set_ram_size(static_cast<size_t>(CPC.ram_size) * 1024);
+  // The Machine outlives a rebuild: a Silicon Disc the last one had must go
+  // when it is off now, or its banks stay in place of the RAM there.
+  if (!g_silicon_disc.enabled) b.machine.enable_silicon_disc(false);
   if (!b.machine.build(b.rom.data(), b.rom.size())) {
     LOG_ERROR("subcycle engine: cannot load system ROM "
               << rom_file << " (" << b.rom.size() << " bytes)");
     return false;
   }
+  ppi_set_jumpers(b.machine.ppi(), static_cast<uint8_t>(CPC.jumpers));
   // KC-RAM-FILL: emulator_init() filled the host's RAM image
   // (system.ram_fill) before this machine existed; its RAM starts as that
   // image, not zeros. Power-on and rebuild only: a reset keeps RAM.
@@ -507,7 +633,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // reset (kon_cpc_ja), but subcycle_bridge_sync_chip_views copies the value
   // back OUT of the Device, so the Device is the one that matters and no
   // amount of correct configuration could fix it.
-  b.machine.set_crtc_type(crtc_type_for_model(CPC.model));
+  b.machine.set_crtc_type(crtc_type_to_fit(CPC.crtc_type, CPC.model));
   b.machine.set_overlay(&g_drive_overlay);  // drive sounds (self-gated on cfg)
   if (model == 3 && pbCartridgeImage != nullptr) {
     // Plus: hand the memory device the WHOLE parsed image (32 x 16K banks, the
@@ -518,7 +644,8 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   }
   pgx_plug(b);  // the PicoGX save channel, when enabled
   b.amsdos = read_file(CPC.rom_path + "/amsdos.rom");
-  b.machine.attach_amsdos(b.amsdos.data(), b.amsdos.size());
+  b.plus_cart = model == 3 && pbCartridgeImage != nullptr;
+  if (!b.plus_cart) b.machine.attach_amsdos(b.amsdos.data(), b.amsdos.size());
   // Expansion ROM slots the USER asked for ([rom] slotNN, the ROMs dialog,
   // IPC `rom load`). Without this the board's roms[] stays empty and every
   // fitted board — ParaDOS, Utopia, Maxam — falls back to BASIC, so |HELP
@@ -531,8 +658,8 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // below and can legitimately not happen, and they free their image on their
   // own schedule, which would leave the board reading freed memory.
   for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
-    if (!CPC.rom_file[slot].empty() && memmap_ROM[slot] != nullptr)
-      b.machine.attach_rom(slot, memmap_ROM[slot]);
+    if (CPC.rom_file[slot].empty() || memmap_ROM[slot] == nullptr) continue;
+    b.machine.attach_rom(slot, board_rom(b, slot, memmap_ROM[slot]));
   }
   if (!CPC.rom_mf2.empty()) {  // Multiface II (multiface-device.md §6)
     b.mf2rom = read_file(CPC.rom_path + "/" + CPC.rom_mf2);
@@ -583,26 +710,12 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   }
   if (g_silicon_disc.enabled) {         // silicon-disc-device.md
     silicon_disc_init(g_silicon_disc);  // idempotent: allocate the 256K buffer
+    silicon_disc_restore(g_silicon_disc);
     b.machine.enable_silicon_disc(true);
     if (g_silicon_disc.data != nullptr)
       b.machine.silicon_disc_load(g_silicon_disc.data, SILICON_DISC_SIZE);
   }
-  if (g_symbiface.enabled && !b.sf2_ide_loaded) {  // symbiface-device.md §2
-    const char* const keys[2] = {g_symbiface.ide_master.image_path.c_str(),
-                                 g_symbiface.ide_slave.image_path.c_str()};
-    for (int d = 0; d < 2; ++d) {
-      if (keys[d][0] == '\0') continue;
-      b.ide_img[d] = read_file(keys[d]);
-      if (b.ide_img[d].size() >= 512) {
-        b.ide_path[d] = keys[d];
-        b.machine.symbiface_attach_ide(d, b.ide_img[d].data(),
-                                       b.ide_img[d].size());
-      } else {
-        b.ide_img[d].clear();
-      }
-    }
-    b.sf2_ide_loaded = true;
-  }
+  attach_ide_images(b);  // symbiface-device.md §2
 
   b.fb.assign(static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3,
               0);
@@ -614,8 +727,11 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   b.media_entry[0].clear();
   b.media_entry[1].clear();
   b.media_keeps_file[0] = b.media_keeps_file[1] = false;
+  b.media_owed[0] = b.media_owed[1] = false;
   attach_host_tape(b);
-  if (!CPC.driveA.file.empty()) {
+  const t_slot slot_a = slot_copy(CPC.driveA);
+  const t_slot slot_b = slot_copy(CPC.driveB);
+  if (!slot_a.file.empty()) {
     // Every flux container (.ipf/.raw/.scp/.hfe/.a2r) goes through the unified
     // content-sniffing dispatcher (flux::to_scp) into an in-memory SCP capture
     // so the sub-cycle FDC plays it as flux, weak bits included. .dsk keeps the
@@ -624,10 +740,10 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     // already ipf_load-ed (loadSlots ran before subcycle_bridge_start).
     std::string ext;  // the INNER extension when the slot file is a .zip
     std::string entry;
-    b.media_stamp[0] = disc_file_stamp(CPC.driveA.file);
-    std::vector<uint8_t> raw = read_media_file(CPC.driveA.file, ext, entry);
+    b.media_stamp[0] = disc_file_stamp(slot_a.file);
+    std::vector<uint8_t> raw = read_media_file(slot_a, ext, entry);
     DiscToSave kept;  // its writes, if the old machine could not save them
-    const bool resumed = take_kept_disc(b, 0, CPC.driveA.file, entry, kept);
+    const bool resumed = take_kept_disc(b, 0, slot_a.file, entry, kept);
     if (resumed) {
       raw = std::move(kept.bytes);
       ext = kept.ext;
@@ -643,15 +759,15 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     const bool ok =
         !b.media.empty() &&
         (flux ? b.machine.insert_flux(b.media.data(), b.media.size())
-              : b.machine.insert_disk(b.media.data(), b.media.size()));
+              : b.machine.insert_disk(b.media));
     if (ok) {
-      b.media_path[0] = CPC.driveA.file;
+      b.media_path[0] = slot_a.file;
       b.media_entry[0] = entry;
       if (resumed) fdc_media_mark_unsaved_unit(b.machine.fdc(), 0);
-      LOG_INFO("subcycle engine: drive A <- " << CPC.driveA.file);
+      LOG_INFO("subcycle engine: drive A <- " << slot_a.file);
       log_flux_writability(b);  // self-gating: silent unless drive A is flux
     } else {
-      LOG_ERROR("subcycle engine: cannot attach " << CPC.driveA.file);
+      LOG_ERROR("subcycle engine: cannot attach " << slot_a.file);
     }
   }
 
@@ -659,26 +775,25 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // the FDC's flux capture is drive-A-only (fdc.cpp sel_media). Loaded at
   // engine build when the app already routed a second image to CPC.driveB
   // (two-disk CLI, config slot_b).
-  if (!CPC.driveB.file.empty() && !ends_with(CPC.driveB.file, ".scp")) {
+  if (!slot_b.file.empty() && !ends_with(slot_b.file, ".scp")) {
     std::string ext_b;
     std::string entry_b;
-    b.media_stamp[1] = disc_file_stamp(CPC.driveB.file);
-    b.media_b = read_media_file(CPC.driveB.file, ext_b, entry_b);
+    b.media_stamp[1] = disc_file_stamp(slot_b.file);
+    b.media_b = read_media_file(slot_b, ext_b, entry_b);
     DiscToSave kept;
-    const bool resumed = take_kept_disc(b, 1, CPC.driveB.file, entry_b, kept);
+    const bool resumed = take_kept_disc(b, 1, slot_b.file, entry_b, kept);
     if (resumed) {
       b.media_b = std::move(kept.bytes);
       b.media_stamp[1] = kept.stamp;
       b.media_keeps_file[1] = !kept.fits_its_file;
     }
-    if (!b.media_b.empty() &&
-        b.machine.insert_disk(b.media_b.data(), b.media_b.size(), 1)) {
-      b.media_path[1] = CPC.driveB.file;
+    if (!b.media_b.empty() && b.machine.insert_disk(b.media_b, 1)) {
+      b.media_path[1] = slot_b.file;
       b.media_entry[1] = entry_b;
       if (resumed) fdc_media_mark_unsaved_unit(b.machine.fdc(), 1);
-      LOG_INFO("subcycle engine: drive B <- " << CPC.driveB.file);
+      LOG_INFO("subcycle engine: drive B <- " << slot_b.file);
     } else {
-      LOG_ERROR("subcycle engine: cannot attach " << CPC.driveB.file
+      LOG_ERROR("subcycle engine: cannot attach " << slot_b.file
                                                   << " to drive B");
     }
   }
@@ -693,7 +808,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
         txt_addr,
         [](void* ctx, uint16_t) {
           subcycle::Machine const* mach = subcycle_bridge_machine();
-          if (mach == nullptr) return;
+          if (mach == nullptr || g_bridge.benching) return;
           const Z80Regs regs = mach->regs();
           reinterpret_cast<TxtOutputHook>(ctx)(
               static_cast<uint8_t>(regs.af >> 8));  // A = the character
@@ -705,7 +820,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
         0x0005,
         [](void* ctx, uint16_t) {
           subcycle::Machine const* mach = subcycle_bridge_machine();
-          if (mach == nullptr) return;
+          if (mach == nullptr || g_bridge.benching) return;
           const Z80Regs regs = mach->regs();
           if ((regs.bc & 0xFF) == 2)  // C_WRITE: E = the character
             reinterpret_cast<TxtOutputHook>(ctx)(
@@ -722,6 +837,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
 
   b.pacer.unpaced();
   b.sleep_ticks = 0;
+  b.frame_due = 0;
   b.active = true;
   subcycle_bridge_sync_regs_view();  // the baseline a register edit diffs
   LOG_INFO("subcycle engine: running the pin-level board ("
@@ -733,6 +849,10 @@ bool subcycle_bridge_active() { return g_bridge.active; }
 
 uint16_t subcycle_bridge_scanned_key_rows() {
   return g_bridge.active ? g_bridge.machine.take_key_scanned_rows() : 0;
+}
+
+bool subcycle_bridge_take_env_shape_written() {
+  return g_bridge.active && g_bridge.machine.take_env_shape_written();
 }
 
 void subcycle_bridge_disk_leds(bool& drive_a, bool& drive_b) {
@@ -781,6 +901,7 @@ void subcycle_bridge_disk_leds(bool& drive_a, bool& drive_b) {
 // character.)
 namespace {
 void bridge_trace_instr_hook(void* /*ctx*/, const Z80Regs* regs) {
+  if (g_bridge.benching) return;
   g_trace.record(regs->pc, static_cast<uint8_t>(regs->af >> 8),
                  static_cast<uint8_t>(regs->af & 0xFF), regs->bc, regs->de,
                  regs->hl, regs->sp);
@@ -848,11 +969,21 @@ const char* subcycle_bridge_effective_tier_label() {
 }
 
 void subcycle_bridge_bench_request() {
-  if (g_bridge.bench_tier < 0)
-    g_bridge.bench_want.store(1, std::memory_order_relaxed);
+  if (g_bridge.bench_tier >= 0) return;
+  for (auto& f : g_bridge.bench_fps) f.store(-1, std::memory_order_relaxed);
+  g_bridge.bench_want.store(1, std::memory_order_relaxed);
 }
 
 int subcycle_bridge_bench_running() { return g_bridge.bench_tier; }
+
+bool subcycle_bridge_bench_waiting() {
+  return g_bridge.bench_want.load(std::memory_order_relaxed) != 0;
+}
+
+void subcycle_bridge_bench_drop_for_test() {
+  g_bridge.bench_want.store(0, std::memory_order_relaxed);
+  g_bridge.bench_tier = -1;
+}
 
 int subcycle_bridge_bench_fps(int tier) {
   if (tier < 0 || tier > 3) return -1;
@@ -877,6 +1008,7 @@ void subcycle_bridge_silicon_disc_copy_out(uint8_t* dst) {
 
 void subcycle_bridge_silicon_disc_copy_in(const uint8_t* src) {
   Bridge& b = g_bridge;
+  b.users_silicon.clear();
   if (src != nullptr)
     std::memcpy(g_silicon_disc.data, src, SILICON_DISC_SIZE);
   else
@@ -885,12 +1017,34 @@ void subcycle_bridge_silicon_disc_copy_in(const uint8_t* src) {
     b.machine.silicon_disc_load(g_silicon_disc.data, SILICON_DISC_SIZE);
 }
 
+void subcycle_bridge_silicon_disc_set_aside() {
+  Bridge& b = g_bridge;
+  if (!b.active || !b.machine.silicon_disc_enabled()) return;
+  b.users_silicon.resize(SILICON_DISC_SIZE);
+  b.machine.silicon_disc_save(b.users_silicon.data(), b.users_silicon.size());
+}
+
+void subcycle_bridge_silicon_disc_put_back() {
+  const std::vector<uint8_t> contents = std::move(g_bridge.users_silicon);
+  if (!contents.empty()) subcycle_bridge_silicon_disc_copy_in(contents.data());
+}
+
+void subcycle_bridge_keep_silicon_disc() {
+  subcycle_bridge_silicon_disc_put_back();
+  if (!g_silicon_disc.enabled || g_silicon_disc.data == nullptr) return;
+  if (g_bridge.active)
+    g_bridge.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);
+  silicon_disc_store(g_silicon_disc);
+}
+
 void subcycle_bridge_silicon_disc_fit(bool on) {
   Bridge& b = g_bridge;
-  if (on) silicon_disc_init(g_silicon_disc);  // idempotent
+  if (on) {
+    silicon_disc_init(g_silicon_disc);  // idempotent
+    silicon_disc_restore(g_silicon_disc);
+  }
   if (b.active && b.machine.silicon_disc_enabled() != on) {
-    if (!on && g_silicon_disc.data != nullptr)
-      b.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);
+    if (!on) subcycle_bridge_keep_silicon_disc();
     b.machine.enable_silicon_disc(on);
     if (on) b.machine.silicon_disc_load(g_silicon_disc.data, SILICON_DISC_SIZE);
   }
@@ -1026,6 +1180,21 @@ Z80Regs subcycle_bridge_shown_regs() {
   return r;
 }
 
+Z80Regs subcycle_bridge_settled_regs() {
+  Bridge& b = g_bridge;
+  if (!b.active) return Z80Regs{};
+  if (!b.parked_on_fetch) {
+    if (!b.machine.at_instruction_boundary()) {
+      b.machine.finish_instruction();
+      subcycle_bridge_sync_regs_view();
+      subcycle_bridge_sync_chip_views();
+    }
+    return b.machine.regs();
+  }
+  // Stopped on a breakpoint: the instruction there has not run, and must not.
+  return subcycle_bridge_shown_regs();
+}
+
 bool subcycle_bridge_park_on_fetch(uint16_t addr) {
   Bridge& b = g_bridge;
   if (!b.active) return false;
@@ -1045,6 +1214,7 @@ uint8_t to_bcd(int v) {
 }
 
 void serial_host_tx_byte(uint8_t byte, void* ctx) {
+  if (g_bridge.benching) return;
   static_cast<SerialInterface*>(ctx)->host_tx(byte);
 }
 
@@ -1061,24 +1231,29 @@ void sync_serial_backend(Bridge& b) {
                              serial_card_rx_byte, &b.machine);
 }
 
+// The strobe-clocked bytes since the last call, into `to`; null drops them.
+void drain_printer(Bridge& b, FILE* to) {
+  PrinterEvent ev[64];
+  int n = 0;
+  while ((n = printer_drain_events(b.machine.printer(), ev, 64)) > 0) {
+    if (to == nullptr) continue;
+    for (int i = 0; i < n; ++i) fputc(ev[i].byte, to);
+  }
+}
+
 // Enable/plugged flags mirrored from the legacy UI toggles each frame, so the
 // existing checkboxes drive the sub-cycle Devices unchanged.
 void sync_peripheral_flags(Bridge& b) {
   b.machine.set_digiblaster(CPC.snd_pp_device != 0);  // printer-device.md §3
   // Printer /BUSY strap (PPI Port B bit 6): READY while a virtual printer is
-  // attached ([printer] config), busy like an unconnected Centronics port
-  // otherwise. Without this the firmware's print-wait loop (MC WAIT PRINTER)
-  // spins forever — the e2e dsk hang.
-  ppi_set_printer_ready(b.machine.ppi(), CPC.printer ? 1 : 0);
+  // attached (its capture file is open), busy like an unconnected Centronics
+  // port otherwise. Without this the firmware's print-wait loop (MC WAIT
+  // PRINTER) spins forever — the e2e dsk hang.
+  ppi_set_printer_ready(b.machine.ppi(), pfoPrinter != nullptr ? 1 : 0);
   // Printer capture parity: drain the strobe-clocked bytes into the legacy
   // capture file (pfoPrinter, opened by the host when [printer] is on). The
   // Digiblaster DAC is independent — the machine mixes the latch internally.
-  if (pfoPrinter != nullptr) {
-    PrinterEvent ev[64];
-    int n = 0;
-    while ((n = printer_drain_events(b.machine.printer(), ev, 64)) > 0)
-      for (int i = 0; i < n; ++i) fputc(ev[i].byte, pfoPrinter);
-  }
+  if (pfoPrinter != nullptr) drain_printer(b, pfoPrinter);
   b.machine.set_amdrum(g_amdrum.enabled);
   b.machine.set_mf2(CPC.mf2 != 0 && !b.mf2rom.empty());
   b.machine.set_amx_mouse(g_amx_mouse.enabled);
@@ -1130,15 +1305,35 @@ void sync_peripheral_flags(Bridge& b) {
 
 // Execute a latched M4 command host-side and hand the result back (m4-device.md
 // §3): the unchanged m4board_execute() dispatch fills g_m4board.response[].
+// A download stays with the host; the CPU waits for it in the Device (m4_hold)
+// while the frames go on, and one of them picks the answer up here.
 void sync_m4_command(Bridge& b) {
-  if (!g_m4board.enabled) return;
+  if (!g_m4board.enabled || g_m4board.rom_off || b.benching) return;
   M4Pending pc;
-  if (!b.machine.m4_pending(&pc)) return;
-  g_m4board.cmd_buf.assign(pc.frame, pc.frame + pc.len);
-  m4board_execute();
-  b.machine.m4_respond(g_m4board.response,
-                       static_cast<uint16_t>(g_m4board.response_len));
-  b.machine.m4_config(g_m4board.config_buf, M4Board::CONFIG_SIZE);
+  bool answered = false;
+  if (b.machine.m4_pending(&pc)) {
+    g_m4board.cmd_buf.assign(pc.frame, pc.frame + pc.len);
+    m4board_execute();
+    answered = !m4board_busy();
+    if (!answered) b.machine.m4_hold_cpu();
+  } else {
+    // Not held any more: a reset or a loaded state ended the command.
+    answered = m4board_poll() && b.machine.m4_cpu_held();
+    if (!answered && b.machine.m4_cpu_held() && !m4board_busy()) {
+      // `m4 reset` over IPC dropped the download.
+      const uint8_t failed[4] = {0xFF, 0, 0, 0xFF};
+      b.machine.m4_respond(failed, sizeof(failed));
+    }
+  }
+  if (answered) {
+    b.machine.m4_respond(g_m4board.response,
+                         static_cast<uint16_t>(g_m4board.response_len));
+    b.machine.m4_config(g_m4board.config_buf, M4Board::CONFIG_SIZE);
+  }
+  uint8_t sockets[M4Board::SOCKINFO_SIZE];
+  static_assert(sizeof(sockets) == M4_SOCKINFO_SIZE);
+  m4board_socket_info(sockets);
+  b.machine.m4_sockinfo(sockets);
 }
 
 // Symbiface DS12887: feed the host clock, and drain the legacy PS/2 FIFO (SDL +
@@ -1365,16 +1560,62 @@ void pgx_plug(Bridge& b) {
   g_pgx.seen = b.machine.picogx_commits();
 }
 
-// The tier bench's start-of-run PicoGX save, taken (`take`) or put back in
-// place (the Device holds the buffer's address) after load_devices().
-void pgx_bench_snapshot(Bridge& b, bool take) {
-  if (take) {
-    b.bench_pgx = g_pgx.save;
-    b.bench_pgx_cart = g_pgx.primary;
-  } else if (b.bench_pgx.size() == g_pgx.save.size() &&
-             b.bench_pgx_cart == g_pgx.primary) {
-    std::copy(b.bench_pgx.begin(), b.bench_pgx.end(), g_pgx.save.begin());
+// The buffer drive `unit`'s image is in, or nullptr when it has none.
+std::vector<uint8_t>* disc_buffer(Bridge& b, uint8_t unit) {
+  size_t len = 0;
+  if (fdc_media_image_unit(b.machine.fdc(), unit, len) == nullptr)
+    return nullptr;
+  if (unit != 0) return &b.media_b;
+  return fdc_media_flux_scp(b.machine.fdc(), len) != nullptr
+             ? &b.machine.flux_overlay()
+             : &b.media;
+}
+
+// Around a tier bench slice: the machine as it is now, and with it the media,
+// which are host memory outside save_devices(). While it runs nothing goes to
+// the host (Bridge::benching), the hard discs are unplugged and the drives
+// hold copies: a sample may write to an image, and FORMAT may reallocate it.
+void bench_slice_begin(Bridge& b) {
+  drain_printer(b, pfoPrinter);  // the program's own bytes
+  b.bench_snap = b.machine.save_devices();
+  b.bench_line_in = b.machine.line_in_pos();
+  b.bench_pgx = g_pgx.save;
+  const auto* fdc = static_cast<const uint8_t*>(b.machine.fdc()->self);
+  b.bench_fdc.assign(fdc, fdc + fdc_state_size());
+  for (const uint8_t unit : {uint8_t{0}, uint8_t{1}}) {
+    std::vector<uint8_t>* const disc = disc_buffer(b, unit);
+    if (disc == nullptr) continue;
+    b.bench_disc[unit] = *disc;
+    disc->swap(b.bench_disc[unit]);  // the disc itself waits in bench_disc
+    fdc_media_move_image(b.machine.fdc(), unit, disc->data());
   }
+  for (const int d : {0, 1}) {
+    if (!b.ide_img[d].empty()) b.machine.symbiface_detach_ide(d);
+  }
+  b.benching = true;
+}
+
+void bench_slice_end(Bridge& b) {
+  b.benching = false;
+  // Keys the firmware looked at in the slice are not seen by the program.
+  (void)b.machine.take_key_scanned_rows();
+  drain_printer(b, nullptr);  // nor is what the slice printed kept
+  for (const int d : {0, 1}) {
+    if (!b.ide_img[d].empty())
+      b.machine.symbiface_attach_ide(d, b.ide_img[d].data(),
+                                     b.ide_img[d].size());
+  }
+  b.machine.load_devices(b.bench_snap);
+  b.machine.set_line_in_pos(b.bench_line_in);  // the frame's own samples
+  // After load_devices(), which ends a disc write or FORMAT under way. This
+  // brings it back, and with it the address of the disc's own buffer.
+  std::memcpy(b.machine.fdc()->self, b.bench_fdc.data(), b.bench_fdc.size());
+  for (const uint8_t unit : {uint8_t{0}, uint8_t{1}}) {
+    std::vector<uint8_t>* const disc = disc_buffer(b, unit);
+    if (disc != nullptr) disc->swap(b.bench_disc[unit]);
+  }
+  // In place: the Device holds the buffer's address.
+  std::copy(b.bench_pgx.begin(), b.bench_pgx.end(), g_pgx.save.begin());
 }
 
 void sync_picogx(Bridge& b) {
@@ -1387,16 +1628,8 @@ void sync_picogx(Bridge& b) {
 void sync_smartwatch(Bridge& b) {
   if (!g_smartwatch.enabled) return;
   const time_t now_t = time(nullptr);
-  const struct tm* lt = localtime(&now_t);
-  const uint8_t t8[8] = {
-      0x00,
-      to_bcd(lt->tm_sec),
-      to_bcd(lt->tm_min),
-      static_cast<uint8_t>(0x80 | to_bcd(lt->tm_hour)),
-      static_cast<uint8_t>(lt->tm_wday == 0 ? 7 : lt->tm_wday),
-      to_bcd(lt->tm_mday),
-      to_bcd(lt->tm_mon + 1),
-      to_bcd(lt->tm_year % 100)};
+  uint8_t t8[8];
+  smartwatch_encode_time(*localtime(&now_t), t8);
   b.machine.set_smartwatch_time(t8);
 }
 
@@ -1710,6 +1943,13 @@ bool holds_kept_disc(const Bridge& b, uint8_t unit) {
   return std::any_of(b.kept_discs.begin(), b.kept_discs.end(),
                      [unit](const DiscToSave& d) { return d.unit == unit; });
 }
+// Writes to an IDE image that are in no file yet, those of the machine's own
+// flag aside.
+bool holds_ide_writes(const Bridge& b) {
+  return b.ide_unsaved[0] || b.ide_unsaved[1] ||
+         holds_kept_disc(b, kFirstIdeUnit) ||
+         holds_kept_disc(b, kFirstIdeUnit + 1);
+}
 }  // namespace
 
 int subcycle_bridge_debug_sync() {
@@ -1720,7 +1960,8 @@ int subcycle_bridge_debug_sync() {
   driveA.altered = b.machine.disk_dirty() || holds_kept_disc(b, 0);
   driveB.altered =
       fdc_media_dirty_unit(b.machine.fdc(), 1) != 0 || holds_kept_disc(b, 1);
-  g_ide_altered.store(b.machine.symbiface_dirty(), std::memory_order_relaxed);
+  g_ide_altered.store(b.machine.symbiface_dirty() || holds_ide_writes(b),
+                      std::memory_order_relaxed);
   // Each peripheral's once-per-frame host<->Device sync, named (each inlines
   // at -O2). Order is independent — they touch disjoint Devices.
   sync_peripheral_flags(b);  // enable/plugged flags from the legacy UI toggles
@@ -1735,6 +1976,26 @@ int subcycle_bridge_debug_sync() {
   subcycle_bridge_sync_probe();
 
   subcycle_bridge_sync_regs_view();
+
+  // A deck that stopped by itself (the tape's end, a stop block, a block it
+  // cannot play) lifts PLAY, or the next line would start it again.
+  {
+    TapeRegs tr{};
+    tape_peek(b.machine.tape(), &tr);
+    if (tr.ended != 0) {
+      CPC.tape_play_button = 0;
+      if (tr.error != 0 && tr.pos < b.tape_media.size()) {
+        char what[96];
+        std::snprintf(what, sizeof(what),
+                      "Tape stopped: block %u is of a kind (0x%02X) that "
+                      "cannot be played",
+                      static_cast<unsigned>(tr.block) + 1,
+                      static_cast<unsigned>(b.tape_media[tr.pos]));
+        LOG_ERROR(what);
+        set_osd_message(what, 5000);
+      }
+    }
+  }
 
   // The deck's PLAY button follows the app's tape UI (F4 / menus / IPC).
   b.machine.tape_play_button(CPC.tape_play_button != 0);
@@ -1768,11 +2029,16 @@ int subcycle_bridge_debug_sync() {
     // Data signal (audible screech): auto-route the cassette RDATA wire to its
     // own playback stream (tape_line_out — never the AY) while the deck plays.
     // Armed once on Play, disarmed on Stop; we only ever touch what WE armed,
-    // so a manual IPC `tape` arm is left untouched.
+    // so a manual IPC `tape` arm is left untouched. Without a device, or after
+    // a device change, it stays off until PLAY is pressed again.
+    if (!play) b.tape_lineout_tried = false;
     if (play && !tape_line_out_active()) {
-      if (tape_line_out_arm(b.machine, /*data_channel=*/0,
-                            /*source_rdata=*/true))
-        b.tape_lineout_auto = true;
+      if (!b.tape_lineout_tried) {
+        b.tape_lineout_tried = true;
+        if (tape_line_out_arm(b.machine, /*data_channel=*/0,
+                              /*source_rdata=*/true))
+          b.tape_lineout_auto = true;
+      }
     } else if (!play && b.tape_lineout_auto) {
       tape_line_out_disarm(b.machine);
       b.tape_lineout_auto = false;
@@ -1783,8 +2049,8 @@ int subcycle_bridge_debug_sync() {
   // the frame boundary so the live deck is never repositioned mid-tick.
   {
     const uint32_t seek =
-        b.tape_seek_req.exchange(~uint32_t{0}, std::memory_order_relaxed);
-    if (seek != ~uint32_t{0}) b.machine.tape_seek(seek);
+        b.tape_seek_req.exchange(kNoTapeSeek, std::memory_order_relaxed);
+    if (seek != kNoTapeSeek) b.machine.tape_seek(seek);
   }
 
   // Decoded-bits scope (BITS mode): drain the deck's decoded data bits into
@@ -1917,7 +2183,13 @@ int subcycle_bridge_debug_sync() {
 }
 
 void subcycle_bridge_reset() {
-  if (g_bridge.active) g_bridge.machine.reset();
+  if (!g_bridge.active) return;
+  if (g_m4board.rom_off && g_bridge.m4_loaded) {  // |M4ROMOFF asked for this
+    g_bridge.machine.set_m4(false);
+    g_bridge.machine.attach_rom(g_m4board.rom_slot, nullptr);
+    g_bridge.m4_loaded = false;  // once: the slot is free for another ROM
+  }
+  g_bridge.machine.reset();
 }
 
 namespace {
@@ -1928,33 +2200,59 @@ enum class DiscFate : uint8_t {
   kRebuild,  // the machine is rebuilt around it and reads its file again
 };
 void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate);
-void save_kept_discs(Bridge& b, bool last_chance);
 void apply_pending_media(Bridge& b);
-void flush_sf2_ide(Bridge& b);
+std::string disc_rescue_dir();
+std::string disc_label(const DiscToSave& d);
+void tell_saved_elsewhere(const DiscToSave& d, const std::string& path);
+void tell_kept(const DiscToSave& d);
 }  // namespace
 
 namespace {
-void flush_sf2_ide(Bridge& b) {
-  if (!b.machine.symbiface_dirty()) return;  // symbiface-device.md §2
-  for (int d = 0; d < 2; ++d) {
-    if (b.ide_path[d].empty() || b.ide_img[d].empty()) continue;
-    FILE* f = fopen(b.ide_path[d].c_str(), "wb");
-    if (f == nullptr) {
-      LOG_ERROR("subcycle engine: cannot write back IDE image "
-                << b.ide_path[d]);
-      continue;
+// The IDE images' writes, to the files they came from. What a file does not
+// take stays in the bridge: the drive goes on with it after a rebuild. On the
+// `last_chance` any other file will do.
+void flush_sf2_ide(Bridge& b, bool last_chance) {
+  if (b.active) {
+    const int written = sf2_media_dirty(b.machine.symbiface());
+    for (int d = 0; d < 2; ++d) {
+      if (((written >> d) & 1) != 0 && !b.ide_img[d].empty())
+        b.ide_unsaved[d] = true;
     }
-    const size_t n = fwrite(b.ide_img[d].data(), 1, b.ide_img[d].size(), f);
-    if (fclose(f) != 0 || n != b.ide_img[d].size())
-      LOG_ERROR("subcycle engine: short write saving IDE " << b.ide_path[d]);
+    b.machine.symbiface_mark_clean();
   }
-  b.machine.symbiface_mark_clean();
-  g_ide_altered.store(false, std::memory_order_relaxed);
+  for (int d = 0; d < 2; ++d) {
+    if (!b.ide_unsaved[d]) continue;
+    DiscToSave image = take_ide_image(b, d);
+    std::string saved;
+    if (last_chance)
+      saved = disc_save(image, disc_rescue_dir, true);
+    else if (disc_save_to_its_file(image))
+      saved = image.path;
+    if (saved.empty()) {
+      tell_kept(image);
+    } else if (saved != image.path) {
+      tell_saved_elsewhere(image, saved);
+    } else {
+      LOG_INFO("subcycle engine: " << disc_label(image) << " written back to "
+                                   << saved);
+    }
+    b.ide_unsaved[d] = saved.empty();
+    if (saved == image.path) b.ide_stamp[d] = disc_file_stamp(saved);
+    b.ide_path[d] = std::move(image.path);
+    b.ide_img[d] = std::move(image.bytes);  // the same buffer: the board's
+  }
+  g_ide_altered.store(holds_ide_writes(b), std::memory_order_relaxed);
 }
 }  // namespace
 
 bool subcycle_bridge_ide_altered() {
   return g_ide_altered.load(std::memory_order_relaxed);
+}
+
+bool subcycle_bridge_attach_ide(std::string& failed) {
+  Bridge& b = g_bridge;
+  if (!b.active || !g_symbiface.enabled) return true;
+  return fit_ide_images(b, failed);
 }
 
 void subcycle_bridge_write_back_discs() {
@@ -1966,8 +2264,8 @@ void subcycle_bridge_write_back_discs() {
     // the discs leave with the process, as on an eject
     flush_dirty_media_unit(b, 0, DiscFate::kLeaves);
     flush_dirty_media_unit(b, 1, DiscFate::kLeaves);
-    flush_sf2_ide(b);  // and the IDE images theirs (beads-ssqd)
   }
+  flush_sf2_ide(b, true);  // and the IDE images theirs (beads-ssqd)
   // These outlive a machine whose rebuild failed.
   save_kept_discs(b, true);
   // and the PicoGX a commit still on no disk: one last write, SAVE LOST if
@@ -1985,17 +2283,15 @@ void subcycle_bridge_stop() {
   flush_dirty_media_unit(b, 0, DiscFate::kRebuild);
   flush_dirty_media_unit(b, 1, DiscFate::kRebuild);
   subcycle_bridge_apply_disc_renames();  // the next machine reads those files
-  flush_sf2_ide(b);                      // and the IDE images keep theirs
-  if (g_silicon_disc.enabled && g_silicon_disc.data != nullptr)
-    b.machine.silicon_disc_save(g_silicon_disc.data, SILICON_DISC_SIZE);
+  flush_sf2_ide(b, false);               // and the IDE images keep theirs
+  subcycle_bridge_keep_silicon_disc();
   b.presenter.reset();
   // A restart builds a fresh Machine, so every one-shot "already fitted" latch
-  // has to fall with it. Left set, they silently unfit the M4 and the Symbiface
-  // IDE on the next subcycle_bridge_start() -- the gates there are
-  // `enabled && !loaded` -- and the firmware taps get registered on top of the
+  // has to fall with it. Left set, they silently unfit the M4 on the next
+  // subcycle_bridge_start() -- the gate there is `enabled && !loaded` -- and
+  // the firmware taps get registered on top of the
   // old ones, so the telnet console prints every mirrored character twice.
   b.m4_loaded = false;
-  b.sf2_ide_loaded = false;
   b.pending_hit_disposition =
       ProbeDisposition::kNone;  // belongs to the machine being torn down
   b.pending_hit = ProbeHit{};
@@ -2025,15 +2321,16 @@ void drop_disc_rename(Bridge& b, uint8_t unit) {
 void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
                                   uint8_t unit, std::string path,
                                   std::string archive_entry,
-                                  uint64_t saves_seen) {
+                                  uint64_t saves_seen,
+                                  const DiscFileStamp* as_read) {
   Bridge& b = g_bridge;
   if (!b.active || bytes.empty()) return;
   PendingSwap swap;
+  swap.stamp = as_read != nullptr ? *as_read : disc_file_stamp(path);
   swap.kind = flux ? PendingMedia::kFlux : PendingMedia::kDisk;
   swap.bytes = std::move(bytes);
   swap.path = std::move(path);
   swap.entry = std::move(archive_entry);
-  swap.stamp = disc_file_stamp(swap.path);
   swap.saves_seen = std::min(saves_seen, subcycle_bridge_disc_saves());
   drop_disc_rename(b, unit);
   std::scoped_lock const lock(b.swap_mutex);
@@ -2124,13 +2421,14 @@ void subcycle_bridge_attach_cartridge() {
   // the outgoing cartridge's last commit, before its save buffer goes
   pgx_write_pending(g_bridge, true);
   g_bridge.machine.attach_cartridge(pbCartridgeImage.get(), cpr_image_bytes());
+  g_bridge.plus_cart = true;
   pgx_plug(g_bridge);
 }
 
 void subcycle_bridge_attach_rom_slot(int slot, const uint8_t* rom16k) {
   if (!g_bridge.active) return;  // start() attaches every slot on the way up
   if (slot < 0 || slot >= MAX_ROM_SLOTS) return;
-  g_bridge.machine.attach_rom(slot, rom16k);
+  g_bridge.machine.attach_rom(slot, board_rom(g_bridge, slot, rom16k));
 }
 
 void subcycle_bridge_eject_media(uint8_t unit) {
@@ -2188,8 +2486,12 @@ bool subcycle_bridge_push_drive_view(uint8_t unit) {
     if (cur != nullptr && cur_len == bytes.size()) {
       // Writable flux: edit the DSK overlay in place so clean-track flux
       // serving stays attached (insert_disk would drop the SCP backing).
-      std::memcpy(const_cast<uint8_t*>(cur), bytes.data(), bytes.size());
-      fdc_media_mark_dirty_unit(b.machine.fdc(), unit);
+      // Only the tracks that differ stop being served from the flux.
+      if (fdc_media_update_image(b.machine.fdc(), unit, bytes.data(),
+                                 bytes.size()) != 0) {
+        LOG_ERROR("subcycle engine: push drive A rejected (bad image)");
+        return false;
+      }
       drive->altered = true;
       return true;
     }
@@ -2201,7 +2503,7 @@ bool subcycle_bridge_push_drive_view(uint8_t unit) {
 
   std::vector<uint8_t>& buf = unit == 0 ? b.media : b.media_b;
   buf = std::move(bytes);
-  if (!b.machine.insert_disk(buf.data(), buf.size(), unit)) {
+  if (!b.machine.insert_disk(buf, unit)) {
     LOG_ERROR("subcycle engine: push drive " << (unit ? 'B' : 'A')
                                              << " rejected (bad image)");
     return false;
@@ -2247,7 +2549,9 @@ std::string disc_label(const DiscToSave& d) {
                          .filename()
                          .string();
   if (name.empty()) name = "the disc";
-  return std::string("Drive ") + (d.unit == 0 ? "A" : "B") + ": " + name;
+  static const char* const kWhere[] = {"Drive A", "Drive B", "IDE master",
+                                       "IDE slave"};
+  return std::string(kWhere[d.unit & 3]) + ": " + name;
 }
 
 constexpr uint32_t kDiscMessageMs = 8000;  // long enough to read a path
@@ -2257,7 +2561,17 @@ constexpr uint32_t kDiscMessageMs = 8000;  // long enough to read a path
 void tell_saved_elsewhere(const DiscToSave& d, const std::string& path) {
   LOG_INFO("subcycle engine: " << disc_label(d) << " saved as " << path);
   set_osd_message(disc_label(d) + " saved as " + path, kDiscMessageMs);
-  ipc_mru_stage(&t_CPC::mru_disks, path);
+  if (d.unit < kFirstIdeUnit) ipc_mru_stage(&t_CPC::mru_disks, path);
+}
+
+// No file took the disc: it is kept in memory.
+void tell_kept(const DiscToSave& d) {
+  LOG_ERROR("subcycle engine: " << disc_label(d) << " (" << d.path
+                                << ") cannot be saved anywhere");
+  set_osd_message(disc_label(d) +
+                      " could not be saved. Its changes are kept in memory "
+                      "and tried again: free some disk space.",
+                  kDiscMessageMs);
 }
 
 // The disc in drive `unit`, as it would be saved. False: nothing to save.
@@ -2300,21 +2614,18 @@ void queue_disc_rename(Bridge& b, uint8_t unit, const std::string& from,
 // Shared write-back core for drive A and drive B. disc_save() picks the file.
 void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate) {
   unit &= 1;
-  if (fdc_media_dirty_unit(b.machine.fdc(), unit) == 0) return;
+  const bool dirty = fdc_media_dirty_unit(b.machine.fdc(), unit) != 0;
+  if (!dirty && !b.media_owed[unit]) return;
   DiscToSave disc;
   if (!disc_in_drive(b, unit, disc)) return;
   const std::string saved = disc_save(disc, disc_rescue_dir);
   bool& altered = unit == 0 ? driveA.altered : driveB.altered;
   if (saved.empty()) {
-    LOG_ERROR("subcycle engine: " << disc_label(disc) << " (" << disc.path
-                                  << ") cannot be saved anywhere");
-    set_osd_message(disc_label(disc) +
-                        " could not be saved. Its changes are kept in memory "
-                        "and tried again: free some disk space.",
-                    kDiscMessageMs);
+    tell_kept(disc);
     altered = true;
     if (fate == DiscFate::kStays) return;  // still in the drive, still dirty
     fdc_media_mark_clean_unit(b.machine.fdc(), unit);  // kept_discs has it
+    b.media_owed[unit] = false;
     if (fate == DiscFate::kLeaves) b.writes_went[unit].unsaved = true;
     b.kept_discs.push_back(std::move(disc));
     b.kept_retry_in = kKeptRetryFrames;
@@ -2322,6 +2633,7 @@ void flush_dirty_media_unit(Bridge& b, uint8_t unit, DiscFate fate) {
   }
   g_disc_saves.fetch_add(1, std::memory_order_acq_rel);
   fdc_media_mark_clean_unit(b.machine.fdc(), unit);
+  b.media_owed[unit] = false;
   altered = false;
   b.media_stamp[unit] = disc_file_stamp(saved);
   if (saved == disc.path) {
@@ -2372,6 +2684,7 @@ bool take_kept_disc(Bridge& b, uint8_t unit, const std::string& path,
   const DiscFileStamp now = disc_file_stamp(path);
   for (auto it = b.kept_discs.end(); it != b.kept_discs.begin();) {
     --it;  // the newest first
+    if (it->unit >= kFirstIdeUnit) continue;
     if (!disc_same_file(it->path, path) || it->entry != entry) continue;
     if (unit != 0 && it->ext != ".dsk") continue;
     if (now.exists && now != it->stamp) continue;
@@ -2403,7 +2716,10 @@ bool refresh_incoming_disc(Bridge& b, uint8_t unit, PendingSwap& in) {
   const DiscFileStamp now = disc_file_stamp(in.path);
   std::string ext;
   std::string entry;
-  std::vector<uint8_t> bytes = read_media_file(in.path, ext, entry);
+  t_slot file{};
+  file.drive = unit == 0 ? DRIVE::DSK_A : DRIVE::DSK_B;
+  file.file = in.path;
+  std::vector<uint8_t> bytes = read_media_file(file, ext, entry);
   if (in.kind == PendingMedia::kFlux && !bytes.empty())
     bytes = flux::to_scp(bytes.data(), bytes.size(), ext);
   if (bytes.empty()) return false;
@@ -2446,7 +2762,7 @@ void apply_disc_swap(Bridge& b, uint8_t unit, PendingSwap in) {
   b.media_keeps_file[unit] = in.keeps_file;
   const bool flux = in.kind == PendingMedia::kFlux;
   const bool ok = flux ? b.machine.insert_flux(buf.data(), buf.size())
-                       : b.machine.insert_disk(buf.data(), buf.size(), unit);
+                       : b.machine.insert_disk(buf, unit);
   if (ok) {
     if (unsaved) fdc_media_mark_unsaved_unit(b.machine.fdc(), unit);
     LOG_INFO("subcycle engine: drive " << drive << " hot-swapped ("
@@ -2467,6 +2783,9 @@ void apply_disc_swap(Bridge& b, uint8_t unit, PendingSwap in) {
 }
 
 void apply_tape_swap(Bridge& b, PendingSwap in) {
+  // A block asked for on the tape that goes means nothing on the next one.
+  if (in.kind == PendingMedia::kTape || in.kind == PendingMedia::kEject)
+    b.tape_seek_req.store(kNoTapeSeek, std::memory_order_relaxed);
   switch (in.kind) {
     case PendingMedia::kTape:
       b.tape_media = std::move(in.bytes);
@@ -2514,6 +2833,26 @@ void subcycle_bridge_disc_saved_as(uint8_t unit, const std::string& path,
   own = path;
   b.media_stamp[unit] = disc_file_stamp(path);
   b.media_keeps_file[unit] = false;
+  b.media_owed[unit] = false;
+}
+
+bool subcycle_bridge_disc_save_begins(uint8_t unit) {
+  Bridge& b = g_bridge;
+  unit &= 1;
+  if (!b.active || fdc_media_dirty_unit(b.machine.fdc(), unit) == 0)
+    return false;
+  fdc_media_mark_clean_unit(b.machine.fdc(), unit);
+  b.media_owed[unit] = true;
+  (unit == 0 ? driveA : driveB).altered = holds_kept_disc(b, unit);
+  return true;
+}
+
+void subcycle_bridge_disc_save_failed(uint8_t unit) {
+  Bridge& b = g_bridge;
+  unit &= 1;
+  if (!b.active) return;
+  fdc_media_mark_unsaved_unit(b.machine.fdc(), unit);
+  (unit == 0 ? driveA : driveB).altered = true;
 }
 
 DiscWritesWent subcycle_bridge_disc_writes_went(uint8_t unit) {
@@ -2528,10 +2867,10 @@ void subcycle_bridge_apply_disc_renames() {
       std::scoped_lock const lock(b.rename_mutex);
       r = std::exchange(b.renames[unit], DiscRename{});
     }
-    std::string& file = unit == 0 ? CPC.driveA.file : CPC.driveB.file;
     const MediaSlot slot = drive_slot(unit);
-    if (!r.queued || file != r.from) continue;
-    file = r.to;
+    if (!r.queued ||
+        !slot_rename(unit == 0 ? CPC.driveA : CPC.driveB, r.from, r.to))
+      continue;
     media_note(slot, true, r.to);
     media_changed(slot);
   }
@@ -2577,19 +2916,20 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
 
   // Tier benchmark slice (before the real frame: last frame's audio is
   // consumed, and the real frame repaints the whole framebuffer after us).
-  if (b.bench_want.load(std::memory_order_relaxed) != 0 || b.bench_tier >= 0) {
+  // Not while the CPU waits for the M4: load_devices() ends such a command.
+  if ((b.bench_want.load(std::memory_order_relaxed) != 0 ||
+       b.bench_tier >= 0) &&
+      !b.machine.m4_cpu_held()) {
     using RT = subcycle::Machine::RunTier;
     static const RT kBench[4] = {RT::Fast, RT::Wake, RT::Soldered,
                                  RT::Faithful};
-    if (b.bench_tier < 0) {  // arm: start at tier 0 with fresh numbers
-      b.bench_want.store(0, std::memory_order_relaxed);
-      for (auto& f : b.bench_fps) f.store(-1, std::memory_order_relaxed);
+    if (b.bench_tier < 0) {  // arm: start at tier 0
       b.bench_tier = 0;
       b.bench_frames = 0;
       b.bench_secs = 0.0;
-      b.bench_snap = b.machine.save_devices();
-      pgx_bench_snapshot(b, true);
+      b.bench_want.store(0, std::memory_order_relaxed);
     }
+    bench_slice_begin(b);
     const uint64_t freq = host_perf_frequency();
     const uint64_t slice_end = host_perf_counter() + (freq * 12 / 1000);
     b.machine.set_run_tier(kBench[b.bench_tier]);
@@ -2603,27 +2943,23 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
       b.bench_secs += static_cast<double>(host_perf_counter() - t0) / freq;
       b.bench_frames++;
     }
+    bench_slice_end(b);
     if (b.bench_frames >= 100 ||
-        b.bench_secs >= 1.0) {  // tier sampled: publish, restore, advance
+        b.bench_secs >= 1.0) {  // tier sampled: publish, advance
       b.bench_fps[b.bench_tier].store(
           b.bench_secs > 0.0 ? static_cast<int>(b.bench_frames / b.bench_secs)
                              : -1,
           std::memory_order_relaxed);
-      b.machine.load_devices(b.bench_snap);
-      pgx_bench_snapshot(b, false);
       b.bench_frames = 0;
       b.bench_secs = 0.0;
       if (++b.bench_tier >= 4) {
-        b.bench_tier = -1;  // done; state restored, policy re-resolves below
-        b.bench_snap.clear();
-        b.bench_snap.shrink_to_fit();
-        b.bench_pgx.clear();
-        b.bench_pgx.shrink_to_fit();
+        b.bench_tier = -1;  // done; the policy re-resolves the tier below
+        b.bench_snap = {};
+        b.bench_pgx = {};
+        b.bench_fdc = {};
+        for (auto& disc : b.bench_disc) disc = {};
       }
-    } else {
-      b.machine.load_devices(b.bench_snap);  // partial slice: restore, resume
-      pgx_bench_snapshot(b, false);
-    }  // this tier next frame
+    }
   }
 
   apply_pending_media(b);  // hot-swaps land between frames, never mid-tick
@@ -2652,6 +2988,7 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   // are not pure (z80_bp_should_fire increments hit_count, so pass counts
   // would double-count) and z80_probe_exec_should_break republishes the PC.
   // A hit that breaks is recorded here and handed to the sync unre-evaluated.
+  const uint64_t frame_first_master = b.machine.master_cycle();
   bool spliced = false;    // did a filtered hit force a mid-frame re-entry?
   bool completed = false;  // did the frame run to its end?
   for (int guard = 0; guard < kMaxProbeContinues; ++guard) {
@@ -2696,27 +3033,22 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   }
 
   // Every whole frame goes to the frame ring, read or not (beads-0ir.2): the
-  // canonical frame as the machine drew it, before the host blit and before
-  // the pacer's sleep, so a reader gets it as early as the core has it. A
-  // frame a breakpoint stopped is published when a later call finishes it.
+  // canonical frame as the machine drew it, before the host blit, so a reader
+  // gets it as early as the core has it. A frame a breakpoint stopped is
+  // published when a later call finishes it.
   if (completed) fb_publish_frame(b.fb.data());
+  b.frame_whole = completed;
 
   blit_fb(b, dst);
 
-  if (limit) {  // drift-corrected 50 Hz deadline (the emulation's only pacer)
+  if (limit) {  // drift-corrected deadline (the emulation's only pacer)
     const uint64_t freq = host_perf_frequency();
-    uint64_t now = host_perf_counter();
+    const uint64_t now = host_perf_counter();
     pacing_thread(b, true, (now - frame_start) * 1000000ULL / freq);
-    const uint64_t release = b.pacer.arrive(now, freq);
-    const uint64_t sleep_start = now;
-    while (now < release) {
-      const uint64_t remaining_ms = (release - now) * 1000 / freq;
-      host_delay_ms(remaining_ms > 2 ? static_cast<uint32_t>(remaining_ms - 1)
-                                     : 0);
-      now = host_perf_counter();
-    }
-    b.sleep_ticks += now - sleep_start;
+    b.frame_due = b.pacer.arrive(now, freq,
+                                 b.machine.master_cycle() - frame_first_master);
   } else {
+    b.frame_due = 0;
     if (b.pacing_thread) pacing_thread(b, false, 0);
     b.pacer.unpaced();
   }
@@ -2727,6 +3059,24 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
     return b.spliced_audio;
   }
   return b.machine.audio();
+}
+
+bool subcycle_bridge_frame_whole() { return g_bridge.frame_whole; }
+
+void subcycle_bridge_pace() {
+  Bridge& b = g_bridge;
+  if (b.frame_due == 0) return;
+  const uint64_t freq = host_perf_frequency();
+  uint64_t now = host_perf_counter();
+  const uint64_t sleep_start = now;
+  while (now < b.frame_due) {
+    const uint64_t remaining_ms = (b.frame_due - now) * 1000 / freq;
+    host_delay_ms(remaining_ms > 2 ? static_cast<uint32_t>(remaining_ms - 1)
+                                   : 0);
+    now = host_perf_counter();
+  }
+  b.sleep_ticks += now - sleep_start;
+  b.frame_due = 0;
 }
 
 bool subcycle_bridge_frame_was_late() { return g_bridge.pacer.late(); }
@@ -2757,9 +3107,6 @@ namespace {
 // a frame from another process goes through the same code.
 void blit_fb(Bridge& b, HostSurface* dst) {
   if (b.fb.empty()) return;
-  PresentParams params;
-  params.scanlines = CPC.scr_scanlines != 0;
-  params.scanline_intensity = CPC.scr_oglscanlines;
-  host_present_frame(b.presenter, b.fb.data(), dst, params);
+  host_present_frame(b.presenter, b.fb.data(), dst, koncpc_present_params());
 }
 }  // namespace

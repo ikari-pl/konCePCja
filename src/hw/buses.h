@@ -32,7 +32,7 @@ typedef struct CpuBus {
   bool wr;       /* write strobe            — CPU drives    */
   bool rfsh;     /* refresh cycle           — CPU drives    */
   bool halt;     /* CPU halted              — CPU drives    */
-  bool wait;     /* hold the CPU (1 µs stretch) — Gate Array drives */
+  bool wait;     /* hold the CPU (1 µs stretch) — WIRED-OR: Gate Array, M4 */
   bool irq;      /* maskable /INT — WIRED-OR of sources     */
   bool nmi;      /* non-maskable interrupt                  */
   bool reset;    /* runtime reset sequence                  */
@@ -50,11 +50,9 @@ typedef struct VidBus {
   uint8_t hsw; /* chars into the current HSYNC pulse (0..15) — CRTC drives */
   bool vsync;  /* vertical sync                 — CRTC drives */
   bool dispen; /* display enable (border vs active) — CRTC drives */
-  bool cursor; /* cursor match                  — CRTC drives */
-  uint16_t frame_line; /* frame scanline, 0 = frame top — CRTC drives. The
-                        * single raster reference the Plus hardware split and
-                        * the ASIC programmable raster interrupt both count off
-                        * (the interrupt compares it at each HSYNC rise). */
+  bool raster; /* Plus: &6800 matches this scanline, valid as HSYNC rises —
+                * CRTC drives (it holds the counters the ASIC compares) */
+  uint16_t frame_line; /* frame scanline, 0 = frame top — CRTC drives. */
 } VidBus;
 
 /* The RAM-side port: the Gate Array owns the DRAM address multiplexer (on the

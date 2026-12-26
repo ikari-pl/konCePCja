@@ -27,10 +27,15 @@ typedef struct PlotSeg {
   float x1, y1;      /* start or center (plotter units) */
   float x2, y2;      /* end, for lines */
   float radius;      /* circles/arcs */
-  float start_angle; /* arcs, degrees */
+  float start_angle; /* arcs; the direction of labels. Degrees */
   float sweep_angle; /* arcs, degrees */
   char text[64];     /* labels (NUL-terminated, truncated) */
+  float pattern_len; /* one repeat of line_type's pattern, plotter units */
+  float char_height; /* labels, cm */
 } PlotSeg;
+
+/* The page holds this many; drawing stops there (page_overflow). */
+#define PLOTTER_HP7470A_MAX_SEGS 16384u
 
 typedef struct PlotterRegs {
   float pen_x, pen_y; /* carriage position, plotter units */

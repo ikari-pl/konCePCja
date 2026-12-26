@@ -20,6 +20,11 @@ unsigned char crtc_type_for_model(unsigned int cpc_model) {
   }
 }
 
+unsigned char crtc_type_to_fit(int chosen, unsigned int cpc_model) {
+  if (chosen < 0 || chosen > 3) return crtc_type_for_model(cpc_model);
+  return static_cast<unsigned char>(chosen);
+}
+
 const char* crtc_type_chip_name(unsigned char crtc_type) {
   switch (crtc_type) {
     case 0:

@@ -225,10 +225,6 @@ bool symbiface_ide_attach(int drive, const std::string& path) {
 
   dev.image = fopen(path.c_str(), "r+b");
   if (!dev.image) {
-    // Try creating the file
-    dev.image = fopen(path.c_str(), "w+b");
-  }
-  if (!dev.image) {
     LOG_ERROR("Symbiface IDE: cannot open " << path);
     return false;
   }
@@ -437,6 +433,15 @@ uint8_t mouse_fifo_pop(SF2_Mouse& m) {
   m.tail = (m.tail + 1) % SF2_Mouse::FIFO_SIZE;
   return val;
 }
+
+// Motion of any size, as packets of at most -32..+31 counts each.
+void mouse_push_motion(SF2_Mouse& m, uint8_t mode, int counts) {
+  while (counts != 0) {
+    int const step = std::clamp(counts, -32, 31);
+    mouse_fifo_push(m, static_cast<uint8_t>(mode | (step & 0x3F)));
+    counts -= step;
+  }
+}
 }  // namespace
 
 void symbiface_mouse_update(float dx, float dy, uint32_t sdl_buttons) {
@@ -448,24 +453,15 @@ void symbiface_mouse_update(float dx, float dy, uint32_t sdl_buttons) {
 
   // X movement: mode 01, signed 6-bit (-32..+31)
   // SDL: positive xrel = rightward (same as SF2 convention)
-  int ix = static_cast<int>(m.accum_x);
-  if (ix != 0) {
-    m.accum_x -= ix;
-    ix = std::min(ix, 31);
-    ix = std::max(ix, -32);
-    mouse_fifo_push(m, 0x40 | (ix & 0x3F));
-  }
+  int const whole_x = static_cast<int>(m.accum_x);
+  m.accum_x -= static_cast<float>(whole_x);
+  mouse_push_motion(m, 0x40, whole_x);
 
   // Y movement: mode 10, signed 6-bit (-32..+31)
   // SDL: positive yrel = downward; SF2: positive = upward → negate
   int const whole_y = static_cast<int>(m.accum_y);
-  if (whole_y != 0) {
-    m.accum_y -= whole_y;
-    int iy = -whole_y;
-    iy = std::min(iy, 31);
-    iy = std::max(iy, -32);
-    mouse_fifo_push(m, 0x80 | (iy & 0x3F));
-  }
+  m.accum_y -= static_cast<float>(whole_y);
+  mouse_push_motion(m, 0x80, -whole_y);
 
   // Buttons: mode 11, D[5]=0, D[0-4] = active-high button bits
   // SDL: bit 0=left(1), bit 2=middle(2), bit 1=right(4)

@@ -2,6 +2,7 @@
 
 #include "tape_line_in.h"
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -13,7 +14,9 @@
 
 namespace {
 
-SDL_AudioStream* g_stream = nullptr;
+// The streams are opened, fed and closed by the frame runner, or by a thread
+// that holds the machine idle; atomic because others ask whether one is open.
+std::atomic<SDL_AudioStream*> g_stream{nullptr};
 int g_channel = 0;  // 0 = left, 1 = right, 2 = mix
 int g_rate = 44100;
 
@@ -35,22 +38,26 @@ struct Schmitt {
 };
 Schmitt g_schmitt;
 
-SDL_AudioStream* g_out_stream = nullptr;
+// The Z80 thread writes to the stream while the thread that delivers SDL's
+// events reads the pointer; only the pump closes it.
+std::atomic<SDL_AudioStream*> g_out_stream{nullptr};
+std::atomic<bool> g_out_device_changed{false};
 int g_out_data_ch = 0;
-float g_out_gain = 0.0f;     // soft-start ramp 0 -> 1 over ~2 s
-float g_out_volume = 0.35f;  // user level 0..1 ([sound] tape_data_volume)
+float g_out_gain = 0.0f;                 // soft-start ramp 0 -> 1 over ~2 s
+std::atomic<float> g_out_volume{0.35f};  // user level 0..1 ([sound]
+                                         // tape_data_volume)
 float g_out_lp = 0.0f;  // de-click one-pole state (rounds the square edges)
 float g_carrier_phase = 0.0f;
 
+// ANY audio device change disarms the output (cable-swap guard). SDL calls
+// this on a thread of its own choosing, while the frame runner may be feeding
+// the stream, so it only leaves word: the pump closes the stream before it
+// feeds it again, and at most the queue (~200 ms) still plays.
 bool SDLCALL out_device_watch(void* userdata, SDL_Event* ev) {
-  // ANY audio device change disarms the output instantly (cable-swap guard).
+  // ANY audio device change disarms the output (cable-swap guard).
   if (ev->type == SDL_EVENT_AUDIO_DEVICE_ADDED ||
       ev->type == SDL_EVENT_AUDIO_DEVICE_REMOVED) {
-    if (g_out_stream != nullptr) {
-      SDL_DestroyAudioStream(g_out_stream);
-      g_out_stream = nullptr;
-      LOG_INFO("tape line-out: audio device changed - DISARMED");
-    }
+    g_out_device_changed.store(true);
   }
   (void)userdata;
   return true;
@@ -72,6 +79,7 @@ bool tape_line_out_arm(subcycle::Machine& machine, int data_channel,
     return false;
   }
   SDL_ResumeAudioStreamDevice(g_out_stream);
+  g_out_device_changed.store(false);
   SDL_AddEventWatch(out_device_watch, nullptr);
   g_out_data_ch = data_channel ? 1 : 0;
   g_out_gain = 0.0f;
@@ -97,7 +105,6 @@ void tape_line_out_disarm(subcycle::Machine& machine) {
 bool tape_line_out_active() { return g_out_stream != nullptr; }
 
 void tape_line_audio_shutdown() {
-  // Watch first: it is the thing that could re-enter SDL during teardown.
   SDL_RemoveEventWatch(out_device_watch, nullptr);
   if (g_out_stream != nullptr) {
     SDL_DestroyAudioStream(g_out_stream);
@@ -122,6 +129,11 @@ extern std::uint32_t dwFPS;
 
 void tape_line_out_pump(subcycle::Machine& machine) {
   if (g_out_stream == nullptr) return;
+  if (g_out_device_changed.exchange(false)) {
+    tape_line_out_disarm(machine);
+    LOG_INFO("tape line-out: audio device changed - DISARMED");
+    return;
+  }
   const std::vector<uint8_t>& wires = machine.tape_out_samples();
   if (wires.empty()) return;
 

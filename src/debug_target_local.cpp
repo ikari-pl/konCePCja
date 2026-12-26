@@ -190,9 +190,17 @@ class LocalDebugTarget final : public IDebugTarget {
   void del_symbol(const std::string& name) override {
     g_symfile.delSymbol(name);
   }
-  void load_symbols(const std::string& path) override {
+  bool load_symbols(const std::string& path, std::string& result) override {
     Symfile const loaded(path);
-    g_symfile.addSymbols(loaded);
+    size_t const count = loaded.readable() ? g_symfile.addSymbols(loaded) : 0;
+    if (!loaded.readable())
+      result = "Cannot read " + path;
+    else if (count == 0)
+      result = "No symbols in " + path;
+    else
+      result = "Loaded " + std::to_string(count) + " symbol" +
+               (count == 1 ? "" : "s") + " from " + path;
+    return count > 0;
   }
   bool save_symbols(const std::string& path) override {
     return g_symfile.SaveTo(path);

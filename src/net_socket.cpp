@@ -6,6 +6,7 @@
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -14,6 +15,9 @@
 
 #include <cerrno>
 #endif
+
+#include <algorithm>
+#include <cstring>
 
 namespace net {
 
@@ -32,6 +36,7 @@ bool would_block() {
   return e == WSAEWOULDBLOCK || e == WSAEINTR;
 }
 bool connect_pending() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+bool address_not_assignable() { return WSAGetLastError() == WSAEADDRNOTAVAIL; }
 bool set_nonblocking(NativeSocket s) {
   u_long on = 1;
   return ioctlsocket(s, FIONBIO, &on) == 0;
@@ -81,6 +86,7 @@ bool would_block() {
   return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
 bool connect_pending() { return errno == EINPROGRESS || errno == EINTR; }
+bool address_not_assignable() { return errno == EADDRNOTAVAIL; }
 bool set_nonblocking(NativeSocket s) {
   int const flags = fcntl(s, F_GETFL, 0);
   return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
@@ -152,18 +158,89 @@ void cleanup() {
 #endif
 }
 
-Socket listen_loopback(int port, int backlog) {
-  if (port <= 0 || port > 65535) return kInvalidSocket;
-  NativeSocket const s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (wrap(s) == kInvalidSocket) return kInvalidSocket;
-  set_listen_options(s);
-  sockaddr_in const addr = loopback(port);
-  if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-      ::listen(s, backlog) != 0 || !set_nonblocking(s)) {
-    close_native(s);
-    return kInvalidSocket;
+bool is_ipv4(const std::string& address) {
+  in_addr parsed{};
+  return inet_pton(AF_INET, address.c_str(), &parsed) == 1;
+}
+
+bool resolve_ipv4(const std::string& host, std::uint32_t& ip) {
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  addrinfo* found = nullptr;
+  if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 ||
+      found == nullptr)
+    return false;
+  bool const ok = ipv4_in(found->ai_addr, ip);
+  freeaddrinfo(found);
+  return ok;
+}
+
+bool ipv4_in(const sockaddr* address, std::uint32_t& ip) {
+  if (address->sa_family == AF_INET) {
+    sockaddr_in in{};
+    std::memcpy(&in, address, sizeof(in));
+    ip = ntohl(in.sin_addr.s_addr);
+    return true;
   }
-  return wrap(s);
+  if (address->sa_family != AF_INET6) return false;
+  sockaddr_in6 in{};
+  std::memcpy(&in, address, sizeof(in));
+  std::uint8_t b[16];
+  std::memcpy(b, &in.sin6_addr, sizeof(b));
+  bool const zeros =
+      std::all_of(b, b + 10, [](std::uint8_t v) { return v == 0; });
+  bool const mapped =
+      (b[10] == 0 && b[11] == 0) || (b[10] == 0xFF && b[11] == 0xFF);
+  if (!zeros || !mapped) return false;
+  std::uint32_t net_order = 0;
+  std::memcpy(&net_order, b + 12, sizeof(net_order));
+  ip = ntohl(net_order);
+  return true;
+}
+
+Socket open_socket(int family, int type, int protocol) {
+  return wrap(::socket(family, type, protocol));
+}
+
+ListenResult listen_ipv4(const std::string& address, int port, int backlog) {
+  ListenResult result;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  // A string that is no address leaves sin_addr at 0.0.0.0, which would
+  // listen on every interface.
+  if (inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) {
+    result.status = ListenStatus::kBadAddress;
+    return result;
+  }
+  if (port < 0 || port > 65535) return result;
+  addr.sin_port = htons(static_cast<std::uint16_t>(port));
+  NativeSocket const s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (wrap(s) == kInvalidSocket) return result;
+  set_listen_options(s);
+  if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    if (address_not_assignable()) result.status = ListenStatus::kNotAssignable;
+    close_native(s);
+    return result;
+  }
+#ifdef _WIN32
+  int len = sizeof(addr);
+#else
+  socklen_t len = sizeof(addr);
+#endif
+  if (::listen(s, backlog) != 0 || !set_nonblocking(s) ||
+      getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+    close_native(s);
+    return result;
+  }
+  result.status = ListenStatus::kOk;
+  result.socket = wrap(s);
+  result.port = ntohs(addr.sin_port);
+  return result;
+}
+
+Socket listen_loopback(int port, int backlog) {
+  if (port <= 0) return kInvalidSocket;
+  return listen_ipv4("127.0.0.1", port, backlog).socket;
 }
 
 Socket accept_client(Socket listener) {

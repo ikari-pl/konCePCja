@@ -1,23 +1,33 @@
 #!/usr/bin/env bash
-# Runs ./test_runner split over several processes, for the slow (coverage)
-# build. Every test runs exactly once.
+# Runs the unit suite split over several processes. Every test runs exactly
+# once.
 #   scripts/unit-test-shards.sh [shards]     (default: the number of cores)
+# TEST_RUNNER names another binary than ./test_runner. On Windows it runs in
+# Git Bash.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-SHARDS=${1:-$(getconf _NPROCESSORS_ONLN)}
+TEST_RUNNER=${TEST_RUNNER:-./test_runner}
+[ -x "$TEST_RUNNER" ] || {
+  echo "no test runner at $TEST_RUNNER" >&2
+  exit 2
+}
+SHARDS=${1:-${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}}
 [[ $SHARDS =~ ^[1-9][0-9]*$ ]] || {
   echo "bad number of shards: $SHARDS" >&2
   exit 2
 }
-# A part that hangs is stopped, so that its log names the test. Older macOS has
-# no timeout(1).
+# A part that hangs is stopped, so that its log names the test. macOS has no
+# timeout(1); Homebrew's coreutils call it gtimeout.
 LIMIT=()
-if command -v timeout >/dev/null; then
-  LIMIT=(timeout -k 10 "${SHARD_TIMEOUT:-1200}")
-fi
+for t in timeout gtimeout; do
+  if command -v "$t" >/dev/null; then
+    LIMIT=("$t" -k 10 "${SHARD_TIMEOUT:-1200}")
+    break
+  fi
+done
 LOGS=$(mktemp -d)
 trap 'rm -rf "$LOGS"' EXIT
 
@@ -28,19 +38,26 @@ start() {
   local name=$1 filter=$2
   shift 2
   # Tests write to the temporary directory under fixed names.
-  mkdir "$LOGS/$name.tmp"
-  env "$@" TMPDIR="$LOGS/$name.tmp" ${LIMIT[@]+"${LIMIT[@]}"} \
-    ./test_runner --gtest_shuffle --gtest_filter="$filter" \
+  local tmp=$LOGS/$name.tmp
+  mkdir "$tmp"
+  # Windows reads TMP and TEMP, and wants its own form of the path.
+  if command -v cygpath >/dev/null; then tmp=$(cygpath -w "$tmp"); fi
+  env "$@" TMPDIR="$tmp" TMP="$tmp" TEMP="$tmp" ${LIMIT[@]+"${LIMIT[@]}"} \
+    "$TEST_RUNNER" --gtest_shuffle --gtest_filter="$filter" \
     >"$LOGS/$name.log" 2>&1 &
   names+=("$name")
   pids+=("$!")
 }
 
 # These need a port to themselves, so they share one process.
-PORTS='*M4Http*:RemoteSession*'
+PORTS='*M4Http*:M4BoardNet*:RemoteSession*'
+# These start the IPC server, which has only ten ports to choose from
+# (6543-6552): one process, however many shards there are.
+IPC='Ipc*:RomSlots*'
 start ports "$PORTS"
+start ipc "$IPC"
 for ((i = 0; i < SHARDS; i++)); do
-  start "shard-$i" "-$PORTS" "GTEST_TOTAL_SHARDS=$SHARDS" \
+  start "shard-$i" "-$PORTS:$IPC" "GTEST_TOTAL_SHARDS=$SHARDS" \
     "GTEST_SHARD_INDEX=$i"
 done
 

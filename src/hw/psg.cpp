@@ -66,6 +66,12 @@ struct psg_state {
   uint32_t noise_lfsr = 1;  // seeded to 1 (never all-zero)
   uint8_t noise_out = 0;
 
+  // Register 13 was written since the last psg_take_env_shape_written(): the
+  // YM recorder needs the write itself, which restarts the envelope even when
+  // the value stays the same. Host bookkeeping like scanned_rows, in what was
+  // padding, so the saved state keeps its size and layout.
+  uint8_t env_shape_written = 0;
+
   // Envelope generator: ÷8 prescaler, 16-bit period counter, 32-step ramp.
   uint16_t env_div = 0;         // 0..kEnvPrescale-1
   uint16_t env_cnt = 0;         // counts to the envelope period
@@ -81,6 +87,9 @@ struct psg_state {
   uint8_t key_matrix[16];
 };
 
+static_assert(offsetof(psg_state, env_shape_written) + 1 ==
+              offsetof(psg_state, env_div));
+
 psg_state* self_of(void* self) { return static_cast<psg_state*>(self); }
 
 uint16_t tone_period(const psg_state* p, int chan) {
@@ -95,6 +104,9 @@ uint16_t tone_period(const psg_state* p, int chan) {
 
 void env_restart(psg_state* p) {
   const uint8_t shape = p->reg[13];
+  // The period restarts too: the first step always lasts a full 8 x EP us.
+  p->env_div = 0;
+  p->env_cnt = 0;
   p->env_holding = false;
   p->env_step = 0;
   p->env_attack_seg = (shape & 0x04) != 0;  // ATTACK → ramp up this segment
@@ -220,9 +232,11 @@ void ay_apply(psg_state* p, bool bdir, bool bc1, uint8_t da) {
   } else if (bdir && !bc1) {  // write the selected register
     if (p->sel < 16) {
       p->reg[p->sel] = static_cast<uint8_t>(da & kRegMask[p->sel]);
-      if (p->sel == 13)
+      if (p->sel == 13) {
         env_restart(p);  // writing the shape restarts the envelope — ONCE per
                          // write event (edge semantics, see the shadow above)
+        p->env_shape_written = 1;
+      }
     }
   }
 }
@@ -312,6 +326,7 @@ void psg_save(const void* self, void* buf) {
   // tiers.
   std::memset(b + 1 + offsetof(psg_state, scanned_rows), 0,
               sizeof(psg_state::scanned_rows));
+  b[1 + offsetof(psg_state, env_shape_written)] = 0;  // likewise
 }
 void psg_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
@@ -399,26 +414,8 @@ void psg_poke_sel(const Device* dev, uint8_t sel) {
   static_cast<psg_state*>(dev->self)->sel = sel & 15;
 }
 
-void psg_poke_env(const Device* dev, uint8_t half_level, uint8_t direction) {
-  psg_state* p = static_cast<psg_state*>(dev->self);
-  // SNA v3 stores the CURRENT LEVEL halved into 0..15 (legacy AmplitudeEnv>>1)
-  // plus a direction byte — never a segment step. Decode the level directly so
-  // a held envelope restores at its held level regardless of env_attack_seg
-  // (which register pokes alone never re-derive), and reconstruct the step
-  // from the direction for the ramping cases.
-  const uint8_t level = static_cast<uint8_t>((half_level & 15) << 1);
-  p->env_level = level;
-  p->env_holding = direction == 0;
-  p->env_direction = direction;
-  if (direction == 0x01) {
-    p->env_attack_seg = true;
-    p->env_step = level;
-  } else if (direction == 0xFF) {
-    p->env_attack_seg = false;
-    p->env_step = static_cast<uint8_t>(31 - level);
-  } else {
-    p->env_step = 31;  // segment complete; env_clock stays parked on hold
-  }
+void psg_restart_env(const Device* dev) {
+  env_restart(static_cast<psg_state*>(dev->self));
 }
 
 void psg_fast_lines(const Device* dev, int bdir, int bc1, uint8_t da) {
@@ -447,6 +444,13 @@ uint8_t psg_fast_read(const Device* dev, uint8_t kbd_row, uint8_t row_ext) {
 // The host relays these to the KeyboardManager as notify_scanned() so
 // BufferedUntilRead releases a held key only once its row was scanned (the
 // engine=1 equivalent of the legacy per-read notify in the PPI I/O handler).
+int psg_take_env_shape_written(const Device* dev) {
+  psg_state* p = static_cast<psg_state*>(dev->self);
+  int const written = p->env_shape_written;
+  p->env_shape_written = 0;
+  return written;
+}
+
 uint16_t psg_take_scanned_rows(const Device* dev) {
   psg_state* p =
       const_cast<psg_state*>(static_cast<const psg_state*>(dev->self));

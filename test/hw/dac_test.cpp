@@ -87,6 +87,30 @@ TEST(PrinterLatch, StrobeFallingEdgeClocksBytesIntoTheRing) {
   EXPECT_EQ(printer_drain_events(&rig.dev, ev, 8), 0) << "ring drained";
 }
 
+// The host drains the ring once a frame; a frame of back-to-back strobes (two
+// OUTs of 4 us a byte) must fit.
+TEST(PrinterLatch, RingHoldsAFrameOfStrobes) {
+  std::vector<uint8_t> mem(printer_state_size());
+  Device dev = printer_init(mem.data());
+  const auto out = [&dev](uint8_t data) {
+    Bus in = bus_resting();
+    Bus drive = bus_resting();
+    dev.tick(dev.self, &in, &drive);
+    in.cpu.iorq = in.cpu.wr = true;
+    in.cpu.addr = 0xEF00;
+    in.cpu.data = data;
+    dev.tick(dev.self, &in, &drive);
+  };
+  constexpr int kBytes = 2500;
+  for (int i = 0; i < kBytes; ++i) {
+    out(static_cast<uint8_t>(i & 0x7F));  // /STROBE high
+    out(static_cast<uint8_t>(0x80 | (i & 0x7F)));
+  }
+  std::vector<PrinterEvent> ev(kBytes + 1);
+  ASSERT_EQ(printer_drain_events(&dev, ev.data(), kBytes + 1), kBytes);
+  for (int i = 0; i < kBytes; ++i) ASSERT_EQ(ev[i].byte, i & 0x7F) << i;
+}
+
 TEST(Amdrum, LatchesOnlyWhenPluggedOnTheUncontestedSpace) {
   DacRig rig;
   make_rig(rig, amdrum_state_size(), amdrum_init);

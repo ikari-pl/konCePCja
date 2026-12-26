@@ -45,4 +45,14 @@ void silicon_disc_clear(SiliconDisc& sd);
 bool silicon_disc_save(const SiliconDisc& sd, const std::string& path);
 bool silicon_disc_load(SiliconDisc& sd, const std::string& path);
 
+// The file the disc's contents outlive the process in; "" (the default) for
+// none. Set at startup.
+void silicon_disc_keep_in(const std::string& path);
+// Fills the disc from that file, the first time it is called after
+// silicon_disc_keep_in().
+void silicon_disc_restore(SiliconDisc& sd);
+// Writes the contents to that file when they are not what it has. A file that
+// is no Silicon Disc image is left alone.
+void silicon_disc_store(const SiliconDisc& sd);
+
 extern SiliconDisc g_silicon_disc;

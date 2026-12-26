@@ -130,6 +130,51 @@ TEST(Symbiface, ReadPastEndSetsIdnf) {
   EXPECT_EQ(io_read(rig, 0xFD0F) & 0x08, 0x00) << "no DRQ: no data to read";
 }
 
+// With drive/head bit 6 clear the registers hold cylinder/head/sector, in the
+// geometry IDENTIFY reports: 16 heads of 63 sectors, numbered from 1.
+TEST(Symbiface, ChsAddressesTheSameSectorsAsLba) {
+  Sf2Rig rig;
+  make_rig(rig);
+  constexpr uint32_t kSectors = 3 * 16 * 63;
+  std::vector<uint8_t> img(static_cast<size_t>(kSectors) * 512, 0);
+  for (uint32_t s = 0; s < kSectors; ++s) {
+    img[static_cast<size_t>(s) * 512] = static_cast<uint8_t>(s & 0xFF);
+    img[(static_cast<size_t>(s) * 512) + 1] = static_cast<uint8_t>(s >> 8);
+  }
+  sf2_ide_attach(&rig.dev, 0, img.data(), img.size());
+  const auto read_chs = [&rig](uint16_t cyl, uint8_t head, uint8_t sector,
+                               uint8_t count) {
+    io_write(rig, 0xFD0E, static_cast<uint8_t>(0xA0 | head));
+    io_write(rig, 0xFD0A, count);
+    io_write(rig, 0xFD0B, sector);
+    io_write(rig, 0xFD0C, static_cast<uint8_t>(cyl & 0xFF));
+    io_write(rig, 0xFD0D, static_cast<uint8_t>(cyl >> 8));
+    io_write(rig, 0xFD0F, 0x20);  // READ SECTORS
+  };
+  const auto next_sector = [&rig] {
+    EXPECT_EQ(io_read(rig, 0xFD0F) & 0x09, 0x08) << "DRQ, no error";
+    int number = io_read(rig, 0xFD08);
+    number |= io_read(rig, 0xFD08) << 8;
+    for (int i = 2; i < 512; ++i) io_read(rig, 0xFD08);
+    return number;
+  };
+  read_chs(0, 0, 1, 1);
+  EXPECT_EQ(next_sector(), 0);
+  read_chs(0, 1, 1, 1);
+  EXPECT_EQ(next_sector(), 63);
+  read_chs(1, 15, 63, 2);  // the last sector of cylinder 1, and the next
+  EXPECT_EQ(next_sector(), (2 * 16 * 63) - 1);
+  EXPECT_EQ(next_sector(), 2 * 16 * 63);
+  EXPECT_EQ(io_read(rig, 0xFD0C), 2) << "cylinder";
+  EXPECT_EQ(io_read(rig, 0xFD0E), 0xA0) << "head 0";
+  EXPECT_EQ(io_read(rig, 0xFD0B), 1) << "sector";
+  for (const uint8_t sector : {0, 64}) {
+    read_chs(0, 0, sector, 1);
+    EXPECT_EQ(io_read(rig, 0xFD0F) & 0x01, 0x01) << "no such sector";
+    EXPECT_EQ(io_read(rig, 0xFD09), 0x10) << "IDNF";
+  }
+}
+
 // Multi-sector chaining: a 2-sector WRITE feeds 1024 bytes across two LBAs, the
 // count decrements and the LBA auto-advances, then a 2-sector READ streams both
 // back — the golden-master chaining, previously untested beyond one sector.

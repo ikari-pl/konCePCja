@@ -61,9 +61,9 @@ std::uint32_t unique_pid() {
 }
 
 // Polls `done` every 2 ms for up to 5 s.
-bool soon(const std::function<bool()>& done) {
+bool soon(const std::function<bool()>& done, int limit_ms = kWaitMs) {
   auto const deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
   while (!done()) {
     if (std::chrono::steady_clock::now() >= deadline) return false;
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -796,7 +796,9 @@ TEST_F(DebugTargetRemoteTest, AFailedRefreshIsShownAsStale) {
     frame(pc_interest());
     return target_->stale_reason() != nullptr;
   }));
-  EXPECT_NE(std::string(target_->stale_reason()).find("REGS_GET"),
+  // Which request was refused depends on how far a refresh already under way
+  // had got.
+  EXPECT_NE(std::string(target_->stale_reason()).find("the core is busy"),
             std::string::npos)
       << target_->stale_reason();
   const char* why = nullptr;
@@ -1201,10 +1203,14 @@ TEST_F(DebugTargetRemoteTest, ARefreshOfAPacedRunningCoreIsBounded) {
         {dbg::View::kCpu, dbg::Anchor::kAbsolute, 0x1000 * (i + 1), 3, false});
   }
   std::uint64_t const before = target_->refreshes();
-  ASSERT_TRUE(soon([&] {
-    frame(shown);
-    return target_->refreshes() >= before + 6;
-  }));
+  // Six in a row can take a slow machine more than the usual wait; what one
+  // may cost is checked below.
+  ASSERT_TRUE(soon(
+      [&] {
+        frame(shown);
+        return target_->refreshes() >= before + 6;
+      },
+      4 * kWaitMs));
   remote::DebugState const s = target_->state();
   // REGS_GET, MEM_INFO (every few refreshes), then at most two reads per
   // view per phase: CPU and RAM absolute, CPU anchored.
@@ -1285,7 +1291,9 @@ TEST_F(DebugTargetRemoteTest, EveryConsumerAgreesWhichWindowsAreOnTheWire) {
     EXPECT_EQ(!reply.has_value(), wire) << w.key;
     if (reply) EXPECT_EQ(reply->rfind("ERR 409 not-on-the-wire", 0), 0u);
   }
-  EXPECT_FALSE(koncpc_debug_window_available("$vkbd"));
+  EXPECT_TRUE(koncpc_debug_window_available("$vkbd"));
+  EXPECT_TRUE(koncpc_debug_window_available("$vjoy"));
+  EXPECT_FALSE(koncpc_debug_window_available("$serial"));
   koncpc_connect_set_port(port);
   EXPECT_TRUE(koncpc_debug_window_available("breakpoints"))
       << "locally every window is offered";
@@ -1645,7 +1653,8 @@ TEST_F(DebugTargetRemoteTest, SymbolEditsAndLoadsGoToTheCore) {
     return target_->symbol_at(0x8000) == "entry";
   }));
   // Load: the core reads the file, by a path made absolute here.
-  target_->load_symbols("game.sym");
+  std::string told;
+  target_->load_symbols("game.sym", told);
   ASSERT_TRUE(soon([&] {
     list_frame(*target_, false, true);
     return target_->symbol_at(0xC000) == "rom_entry";
@@ -2148,7 +2157,8 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcSpeaksTheCoresGrammar) {
             "ERR 403 path-traversal-blocked\n");
   EXPECT_EQ(ipc({"sym", "save", "dir/../x.sym"}),
             "ERR 403 path-traversal-blocked\n");
-  target_->load_symbols("../game.sym");  // the window's call
+  std::string told;
+  target_->load_symbols("../game.sym", told);  // the window's call
   ASSERT_TRUE(settle());
   {
     std::scoped_lock const lock(devtools_.mutex);

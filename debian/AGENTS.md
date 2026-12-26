@@ -21,7 +21,7 @@ Debian source-package recipe for the `.deb` that `make deb_pkg` builds and `.git
 ### Working In This Directory
 - `debian/changelog` is overwritten by `make debian-changelog` (which `make distrib` and `make deb_pkg` run) using the version in `.release-please-manifest.json`. The package version is `<version>-1`.
 - libjpeg is linked statically on purpose: Ubuntu ships `libjpeg.so.8`, Debian `libjpeg.so.62`, and no package provides both, so a dynamic dependency would make the `.deb` uninstallable on one of them. If you touch this, update `rules`, `control` (`libjpeg-dev`), the lintian override and `copyright` together.
-- The comment in `rules` says the Cocoa-only SDL patches in `vendor/sdl-patches/` are not needed on Linux. The Linux CI setup action nevertheless applies every patch in that directory; both are harmless for the Cocoa-only patch present today.
+- `rules` applies `vendor/sdl-patches/` with `scripts/apply-sdl-patches.cmake` before it builds SDL; `make distrib` copies that script into the source tree. Without `git` it uses `patch`, which `build-essential` brings.
 - A change under `debian/` counts as code for CI (`ci-changes.sh`) and triggers the packaging workflow on PRs.
 
 ### Testing Requirements

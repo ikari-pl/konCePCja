@@ -67,7 +67,9 @@ the buttons map onto the joystick fire lines. Enable it with
 - *PS/2 mouse* at #port[\&FD10] / #port[\&FD18], using a multiplexed FIFO
   protocol.
 
-Enable it with #cfg-key[peripheral.symbiface] `= 1`.
+Enable it with #cfg-key[peripheral.symbiface] `= 1`, or in Settings, General tab.
+The hard disc images are named by #cfg-key[peripheral.ide_master] and
+#cfg-key[peripheral.ide_slave] in the configuration file.
 
 == M4 Board
 

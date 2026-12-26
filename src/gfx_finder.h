@@ -30,9 +30,34 @@ int gfx_decode(const uint8_t* mem, size_t mem_size, const GfxViewParams& params,
 bool gfx_export_bmp(const std::string& path, const uint32_t* pixels, int width,
                     int height);
 
-// Get the current CPC palette as RGBA values (reads GateArray.ink_values +
-// colours_rgb).
-void gfx_get_palette_rgba(uint32_t* palette_out, int num_colors);
+// The colours of the Plus ASIC: 0-15 the pens, 16 the border, 17-31 the
+// sprites' colours 1-15.
+struct GfxPlusPalette {
+  static constexpr int kEntries = 32;
+  bool plus = false;  // the machine has the ASIC
+  bool set[kEntries] = {};
+  uint16_t rgb[kEntries] = {};  // &0RGB
+  // The Gate Array's inks and border, on every model: hardware colours.
+  uint8_t ink[17] = {};
+  // False on another model, and for an entry nothing has set yet: the classic
+  // ink shows there.
+  bool colour(int index, uint16_t& out) const;
+};
+
+// Reads the ASIC and the inks: only for whoever holds the machine.
+GfxPlusPalette gfx_read_plus_palette();
+
+// For the UI thread, every frame: a copy made between two frames, at most a
+// frame old. It never waits for a running machine.
+GfxPlusPalette gfx_plus_palette_view();
+
+// The frame runner's half (frame_epilogue()): makes that copy, if wanted.
+void gfx_palette_service_frame();
+
+// Get the current CPC palette as RGBA values (`colours` on a Plus, else
+// `colours.ink` + colours_rgb).
+void gfx_get_palette_rgba(const GfxPlusPalette& colours, uint32_t* palette_out,
+                          int num_colors);
 
 // Paint a single pixel at (x,y) in the memory buffer.
 bool gfx_paint(uint8_t* mem, size_t mem_size, const GfxViewParams& params,

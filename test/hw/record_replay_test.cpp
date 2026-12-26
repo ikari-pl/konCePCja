@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -130,6 +131,15 @@ TEST_F(RecordReplayFile, SaveLoadRoundTrip) {
   ASSERT_TRUE(recordreplay::load_trace(path_.c_str(), &back));
   ASSERT_EQ(back.size(), rec.events().size());
   for (size_t i = 0; i < back.size(); ++i) EXPECT_EQ(back[i], rec.events()[i]);
+}
+
+// A file that opens but does not read (a directory does, on POSIX) is an
+// error to report, not an exception.
+TEST(RecordReplay, AReadErrorIsReported) {
+  std::vector<InputEvent> out;
+  EXPECT_FALSE(recordreplay::load_trace(
+      std::filesystem::temp_directory_path().string().c_str(), &out));
+  EXPECT_TRUE(out.empty());
 }
 
 TEST(RecordReplayPlayer, AppliesAtExactCycleInOrder) {

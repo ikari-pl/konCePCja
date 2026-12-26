@@ -320,3 +320,35 @@ TEST_F(ConfigProfileTest, LoadKeepsTheBoardAudioFormat) {
   EXPECT_EQ(CPC.snd_volume, 40u);  // the rest of the profile applies
   CPC = saved;
 }
+
+// Picking a machine changes the machine: the volume, the window and the
+// keyboard mode are the user's.
+TEST_F(ConfigProfileTest, ABuiltinProfileChangesOnlyTheMachine) {
+  t_CPC const saved = CPC;
+  CPC.model = 0;
+  CPC.ram_size = 64;
+  CPC.speed = 6;
+  CPC.scr_scale = 3;
+  CPC.scr_oglscanlines = 30;
+  CPC.snd_volume = 22;
+  CPC.keyboard_support_mode = KeyboardSupportMode::BufferedUntilRead;
+  ASSERT_EQ(mgr_.load("6128plus"), "");
+  EXPECT_EQ(3u, CPC.model);
+  EXPECT_EQ(128u, CPC.ram_size);
+  EXPECT_EQ(6u, CPC.speed);
+  EXPECT_EQ(3u, CPC.scr_scale);
+  EXPECT_EQ(30u, CPC.scr_oglscanlines);
+  EXPECT_EQ(22u, CPC.snd_volume);
+  EXPECT_EQ(KeyboardSupportMode::BufferedUntilRead, CPC.keyboard_support_mode);
+  CPC = saved;
+}
+
+TEST_F(ConfigProfileTest, AProfileFileLeavesWhatItDoesNotNameAlone) {
+  std::ofstream(test_dir_ / "quiet.kpf") << "volume = 5\n";
+  t_CPC const saved = CPC;
+  CPC.speed = 6;
+  ASSERT_EQ(mgr_.load("quiet"), "");
+  EXPECT_EQ(5u, CPC.snd_volume);
+  EXPECT_EQ(6u, CPC.speed);
+  CPC = saved;
+}

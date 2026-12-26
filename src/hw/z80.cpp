@@ -131,6 +131,10 @@ struct z80_state {
   // debugger poke or while halted, there is no instruction sample.
   enum class IrqSample : uint8_t { Live, Low, High };
   IrqSample irq_sample = IrqSample::Live;
+  // Another former padding byte: the last instruction was LD A,I or LD A,R.
+  // On an NMOS Z80 an INT accepted right after one clears IFF2 before it
+  // reaches P/V, so the flag ends up 0 (UM0080, LD A,I).
+  bool iff2_to_pv = false;
 
   bool boundary_irq(bool line) const {
     return irq_sample == IrqSample::Live ? line : irq_sample == IrqSample::High;
@@ -145,6 +149,13 @@ struct z80_state {
 
   uint64_t tstates = 0;
   uint64_t instr_count = 0;  // completed instructions (one finish() each)
+
+  // A maskable interrupt is accepted at this instruction boundary.
+  void accept_int() {
+    if (iff2_to_pv) af.set_lo(static_cast<uint8_t>(af.lo() & ~PF));
+    iff1 = iff2 = 0;
+    servicing = Servicing::MASKABLE;  // vector latched in the ack cycle
+  }
 
   // --- byte accessors via octal index (0=B..5=L, 7=A; 6=(HL) handled by micro)
   // ---
@@ -698,6 +709,7 @@ struct z80_state {
     uint8_t flags = static_cast<uint8_t>((f() & CF) | sz53(val));
     if (iff2) flags |= PF;  // P/V = IFF2
     set_f(flags);
+    iff2_to_pv = true;
   }
 
   // --- block operations (LDI/CPI/INI/OUTI families) ---
@@ -2171,6 +2183,7 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
               z->nmi_pending = false;
               z->bump_refresh();
               z->iff1 = 0;  // NMI: IFF1 cleared, IFF2 preserved
+              z->iff2_to_pv = false;
               z->servicing = z80_state::Servicing::NMI;
               z->step = 0;
               z->run_micro();  // issue the first sequence M-cycle
@@ -2178,14 +2191,13 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
             }
             if (int_accept) {
               z->bump_refresh();
-              z->iff1 = z->iff2 = 0;
-              z->servicing =
-                  z80_state::Servicing::MASKABLE;  // vector latched in the ack
-                                                   // cycle
+              z->accept_int();
+              z->iff2_to_pv = false;
               z->step = 0;
               z->run_micro();
               break;
             }
+            z->iff2_to_pv = false;
           }
           z->mc_addr = z->pc.v;
           z->pc.v = static_cast<uint16_t>(z->pc.v + 1);
@@ -2364,6 +2376,7 @@ void z80_reset(void* self) {
   z->mem_addr = 0;
   z->nmi_prev = z->nmi_pending = z->ei_delay = false;
   z->irq_sample = z80_state::IrqSample::Live;
+  z->iff2_to_pv = false;
   z->servicing = z80_state::Servicing::NONE;
   z->int_vec = 0;
   z->held = CpuBus{};
@@ -2382,12 +2395,13 @@ void z80_save(const void* self, void* buf) {
   // prefix/held bus) + interrupt latches — all of which a mid-execution save
   // must preserve. Version byte, then the struct.
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 2;  // v2 uses a former padding byte for the INT sample
+  // v2 uses a former padding byte for the INT sample, v3 one for iff2_to_pv
+  b[0] = 3;
   std::memcpy(b + 1, self, sizeof(z80_state));
 }
 void z80_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] != 1 && b[0] != 2) return;
+  if (b[0] < 1 || b[0] > 3) return;
   std::memcpy(self, b + 1, sizeof(z80_state));
   // The blob can come from a file (the .SNA KCDV chunk): every enum back
   // inside its set, every bool 0/1. An odd step/prefix pairing is safe as
@@ -2412,6 +2426,10 @@ void z80_load(void* self, const void* buf) {
     z->irq_sample = Z::IrqSample::Live;
   else
     hw_load::norm_enum(z->irq_sample, 3, Z::IrqSample::Live);
+  if (b[0] < 3)
+    z->iff2_to_pv = false;
+  else
+    hw_load::norm_bool(z->iff2_to_pv);
   hw_load::norm_cpu_bus(z->held);
 }
 
@@ -2484,11 +2502,11 @@ struct BatchEngine {
         const uint64_t t1 = z->tstates;
         uint64_t sample = t1 + 2;
         sample += io_wait(sample);
-        z->tstates = sample + 2;
         if (z->mc_io_read)
           z->tmp = io->io_read(io->ctx, z->mc_addr, sample);
         else
           io->io_write(io->ctx, z->mc_addr, z->mc_wval, t1);
+        z->tstates = sample + 2;  // last: io_read() may ask for T1
         return;
       }
       case z80_state::MC::IOACK:
@@ -2571,13 +2589,15 @@ uint32_t z80_batch_step(const Device* dev, const Z80BatchIO* io, int irq,
       z->iff1 = 0;  // NMI: IFF1 cleared, IFF2 preserved
       z->servicing = z80_state::Servicing::NMI;
     } else {
-      z->iff1 = z->iff2 = 0;
-      z->servicing = z80_state::Servicing::MASKABLE;
+      z->accept_int();
     }
+    z->iff2_to_pv = false;
     z->step = 0;
     e.run_to_finish();
     return static_cast<uint32_t>(z->tstates - t0);
   }
+
+  z->iff2_to_pv = false;
 
   // Fetch + prefix chain — mirrors the per-cycle M1 T4 dispatch. Each prefix
   // byte is its own full M1 (4 T + refresh bump); interrupts are never
@@ -2695,6 +2715,13 @@ void z80_peek(const Device* dev, Z80Regs* out) {
 
 void z80_poke_regfile(const Device* dev, const Z80Regs* in) {
   z80_state* z = static_cast<z80_state*>(dev->self);
+  // While halted, PC points at the HALT and waking steps past it. A new PC
+  // means running from there, so the halt ends with the edit.
+  if (z->halted && in->pc != z->pc.v) {
+    z->halted = false;
+    z->halt_t = 0;
+  }
+  if (in->af != z->af.v) z->iff2_to_pv = false;  // the edited F stands
   z->af.v = in->af;
   z->bc.v = in->bc;
   z->de.v = in->de;
@@ -2729,6 +2756,7 @@ int z80_at_instruction_boundary(const Device* dev) {
 void z80_abandon_instruction(const Device* dev) {
   z80_state* z = static_cast<z80_state*>(dev->self);
   z->irq_sample = z80_state::IrqSample::Live;
+  z->iff2_to_pv = false;
   z->qq = 0;
   z->mc = z80_state::MC::M1;
   z->t = z->step = 0;
@@ -2779,6 +2807,7 @@ void z80_poke(const Device* dev, const Z80Regs* in) {
   z->mem_addr = 0;
   z->nmi_prev = z->nmi_pending = z->ei_delay = false;
   z->irq_sample = z80_state::IrqSample::Live;
+  z->iff2_to_pv = false;
   z->servicing = z80_state::Servicing::NONE;
   z->int_vec = 0;
   z->held = CpuBus{};

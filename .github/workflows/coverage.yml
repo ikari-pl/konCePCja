@@ -12,6 +12,16 @@ on:
   # gh-readonly-queue/** branch. Without this trigger the required checks
   # never report there, every queue entry times out, and nothing can merge.
   merge_group:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces its older run. Every other run
+# (master, merge queue, release) has a group of its own and always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     uses: ./.github/workflows/ci-changes.yml
@@ -64,7 +74,7 @@ jobs:
             --print-summary
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238  # v4.6.0
         with:
           files: ./coverage/coverage.json
           flags: unittests

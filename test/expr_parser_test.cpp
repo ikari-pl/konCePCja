@@ -119,3 +119,15 @@ TEST(ExprParser, ExistingDialectStillParses) {
   eval_str("byte(pc)", regs, &ok);
   EXPECT_TRUE(ok) << "function calls";
 }
+
+TEST(ExprParser, ANumberOfMoreThan32BitsIsAParseError) {
+  for (const char* text :
+       {"99999999999999999999", "A = 99999999999999999999999", "4294967296",
+        "&123456789", "0x123456789", "%111111111111111111111111111111111"}) {
+    std::string err;
+    EXPECT_EQ(expr_parse(text, err), nullptr) << text;
+    EXPECT_NE(err.find("number too large"), std::string::npos) << err;
+  }
+  std::string err;
+  EXPECT_NE(expr_parse("A = &FFFFFFFF", err), nullptr) << err;
+}

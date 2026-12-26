@@ -144,10 +144,18 @@ bool save_trace(const char* path, const Recorder& recorder) {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 bool load_trace(const char* path, std::vector<InputEvent>* out) {
   if (path == nullptr || out == nullptr) return false;
-  std::ifstream file(path, std::ios::binary);
-  if (!file) return false;
-  const std::vector<uint8_t> blob((std::istreambuf_iterator<char>(file)),
-                                  std::istreambuf_iterator<char>());
+  // stdio, not an istreambuf_iterator: libstdc++ throws out of the iterator
+  // when a read fails (a directory, a bad disc).
+  FILE* file = std::fopen(path, "rb");
+  if (file == nullptr) return false;
+  std::vector<uint8_t> blob;
+  uint8_t chunk[4096];
+  size_t n = 0;
+  while ((n = std::fread(chunk, 1, sizeof(chunk), file)) > 0)
+    blob.insert(blob.end(), chunk, chunk + n);
+  const bool read_failed = std::ferror(file) != 0;
+  std::fclose(file);
+  if (read_failed) return false;
   return deserialize(blob.data(), blob.size(), out);
 }
 

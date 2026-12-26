@@ -75,19 +75,28 @@ within the aim tolerance window:
 and the sensor integrates a small area; exactness is neither achievable nor
 wanted.)
 
-**Trigger released**: no strobe. On real hardware the LPEN then floats and
-R16/R17 hold their last latch; games poll R16/R17 only after a trigger, so
-holding is correct. (The legacy engine=0 hack of *incrementing* R17 while
-released is a rendering-loop artifact, not hardware — it is NOT reproduced.)
+**Trigger released**: the sensor does not strobe, so R16/R17 hold their last
+latch.
+
+**Reading the Magnum's trigger.** The Magnum Phaser has no input port for its
+trigger. While it is released, D7 of writes to **&FBFE** reaches LPEN, so a
+program writes a 0 and then a 1 there and looks at R16/R17: a new address
+means released, no change means pressed. The Device strobes on a rising D7 for
+type 1 with the trigger up; the Trojan (its trigger is joystick Fire) ignores
+the port. Source: CPCWiki's Amstrad Magnum Phaser page; **not verified on
+hardware or with a game written for the Phaser**. Whether
+the Magnum's sensor also reaches LPEN with the trigger up is not known; here
+it does not.
 
 ## 4. Coordinate mapping (host aim → beam space)
 
 The host tracks the aim in framebuffer pixels (`CPC.phazer_x/phazer_y`, the
-mouse position through the video plugin's offset/scale). The bridge converts
-once per frame into beam space using the machine's fixed render geometry:
+mouse position within the drawn picture, `cpc_aim_light_gun()`: the main
+window's picture, or in the docked layout the one in the CPC Screen window). The bridge converts once per frame into beam space using
+the machine's fixed render geometry:
 
 ```
-aim_line = phazer_y / Y_SCALE               // framebuffer row → scanline
+aim_line = phazer_y + kTopBorderLines       // framebuffer row → scanline
 aim_col  = (phazer_x - ACTIVE_X0) / CHARW   // framebuffer x → active column
 ```
 
@@ -152,6 +161,8 @@ latches only the first char of a run (the original Fast bug).
   `crtc_tick` advances the char, then `crtc_batch_lpen_latch(gun_strobe)`
   latches it. `crtc_tick`'s own `pen.strobe` handler stays inert because the
   committed `pen.strobe` is LOW at a char boundary.
+- **The &FBFE port**: both tiers hand the gun the write as it happens and latch
+  the CRTC's current address when it strobes.
 - **Fast** (`fs_advance_chars`): advance one char at a time, tick the gun with
   that char's view, defer its decision by one char, and
   `crtc_batch_lpen_latch` the next char.

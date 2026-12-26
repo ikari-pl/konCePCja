@@ -219,6 +219,47 @@ TEST(FdcFluxWrite, WriteOneTrackServesImageOthersStayFlux) {
   EXPECT_FALSE(dirty[1]) << "track 1 untouched → clean";
 }
 
+// A write that never put a byte on the disc leaves the captured flux in use.
+TEST(FdcFluxWrite, AFailedWriteLeavesTheTrackAsFlux) {
+  FluxRig rig;
+  make_rig(rig);
+  const FluxDisc disc = make_writable_flux(rig, amsdos_content(1));
+  motor_on_ready(rig);
+  command(rig, {0x45, 0x00, 0x00, 0x00, 0x99, 0x02, 0x99, 0x2A, 0xFF});
+  const std::vector<uint8_t> r = read_result(rig, 7);
+  ASSERT_EQ(r.size(), 7u);
+  EXPECT_EQ(r[1] & 0x04, 0x04) << "ST1: No Data";
+  int ntracks = 0;
+  EXPECT_FALSE(fdc_media_track_dirty(&rig.dev, ntracks)[0]);
+  EXPECT_EQ(fdc_media_dirty(&rig.dev), 0);
+}
+
+// The host's disc tools hand over a whole image; only what they changed is
+// taken off the flux.
+TEST(FdcFluxWrite, AnImageUpdateMarksTheTracksThatDiffer) {
+  FluxRig rig;
+  make_rig(rig);
+  FluxDisc disc = make_writable_flux(rig, amsdos_content(3));
+  std::vector<uint8_t> edited = disc.dsk;
+  edited[edited.size() - 1] ^= 0xFF;  // the last sector of track 2
+  ASSERT_EQ(fdc_media_update_image(&rig.dev, 0, edited.data(), edited.size()),
+            0);
+  EXPECT_EQ(disc.dsk, edited);
+  int ntracks = 0;
+  const bool* dirty = fdc_media_track_dirty(&rig.dev, ntracks);
+  ASSERT_EQ(ntracks, 3);
+  EXPECT_FALSE(dirty[0]);
+  EXPECT_FALSE(dirty[1]);
+  EXPECT_TRUE(dirty[2]);
+  EXPECT_EQ(fdc_media_dirty(&rig.dev), 1);
+
+  std::vector<uint8_t> broken = edited;
+  broken[0] = 'X';
+  EXPECT_EQ(fdc_media_update_image(&rig.dev, 0, broken.data(), broken.size()),
+            -1);
+  EXPECT_EQ(disc.dsk, edited) << "a refused image changes nothing";
+}
+
 // A read-only flux dump (no overlay) stays Not-Writable, byte-for-byte with the
 // pre-Stage-2 behaviour — the regression guard for the write-gate change.
 TEST(FdcFluxWrite, ReadOnlyFluxStaysNotWritable) {

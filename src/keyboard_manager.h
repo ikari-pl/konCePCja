@@ -50,7 +50,7 @@ class KeyboardManager {
   std::vector<PendingKeyRelease> pending_releases;
 
   // For Buffered mode
-  std::map<CPCScancode, bool> key_needs_scan;
+  std::map<byte, bool> key_needs_scan;  // by matrix line
   bool line_scanned[16];
 
   // mutex_ held.

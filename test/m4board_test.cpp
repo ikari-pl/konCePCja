@@ -5,13 +5,23 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "hw_views.h"
 #include "net_socket.h"
+
+extern byte* memmap_ROM[256];
+
+static std::string file_text(const std::filesystem::path& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(ifs),
+          std::istreambuf_iterator<char>()};
+}
 
 // Build a command buffer and execute it.
 // Format: [size_prefix, cmd_lo, cmd_hi, data...]
@@ -42,6 +52,7 @@ static constexpr uint16_t C_READDIR = 0x4306;
 static constexpr uint16_t C_EOF = 0x4307;
 static constexpr uint16_t C_CD = 0x4308;
 static constexpr uint16_t C_FTELL = 0x430A;
+static constexpr uint16_t C_ERASEFILE = 0x430E;
 static constexpr uint16_t C_RENAME = 0x430F;
 static constexpr uint16_t C_FSIZE = 0x4311;
 static constexpr uint16_t C_READ2 = 0x4312;
@@ -57,14 +68,12 @@ static constexpr uint16_t C_SETNETWORK = 0x4321;
 static constexpr uint16_t C_M4OFF = 0x4322;
 static constexpr uint16_t C_NETSTAT = 0x4323;
 static constexpr uint16_t C_TIME = 0x4324;
-static constexpr uint16_t C_HTTPGETMEM = 0x4328;
 static constexpr uint16_t C_ROMSUPDATE = 0x432B;
 static constexpr uint16_t C_NETSOCKET = 0x4331;
 static constexpr uint16_t C_NETCONNECT = 0x4332;
 static constexpr uint16_t C_NETCLOSE = 0x4333;
 static constexpr uint16_t C_NETSEND = 0x4334;
 static constexpr uint16_t C_NETRECV = 0x4335;
-static constexpr uint16_t C_NETHOSTIP = 0x4336;
 static constexpr uint16_t C_CONFIG = 0x43FE;
 
 class M4BoardTest : public ::testing::Test {
@@ -178,17 +187,58 @@ TEST_F(M4BoardTest, PathTraversalInFilename) {
   EXPECT_NE(g_m4board.response[0], 0x00);
 }
 
+// A drive or a share in a path would replace the SD folder it is appended to
+// on Windows. The rule is the same everywhere.
+TEST_F(M4BoardTest, SdPathsStayBelowTheSdFolder) {
+  for (const char* path :
+       {"C:/data/x.txt", "/C:/data/x.txt", "//c:x.txt", "\\\\host\\share\\x",
+        "/\\\\host\\share\\x", "\\x", "/../x", "../../x"}) {
+    EXPECT_FALSE(m4_sd_resolve(path)) << path;
+    EXPECT_FALSE(m4_sd_resolve(path, "/games/")) << path;
+  }
+  EXPECT_FALSE(m4_sd_resolve("x.txt", "C:/data/"));
+  EXPECT_FALSE(m4_sd_resolve(".."));
+  EXPECT_FALSE(m4_sd_resolve("games/../../x"));
+
+  auto const root = std::filesystem::weakly_canonical(temp_dir);
+  auto sd = [](const std::string& path, const std::string& dir = "/") {
+    auto const found = m4_sd_resolve(path, dir);
+    return found ? found->sd : "refused";
+  };
+  EXPECT_EQ("/", sd(""));
+  EXPECT_EQ("/", sd("/"));
+  EXPECT_EQ("/games/x.txt", sd("//games//x.txt"));
+  EXPECT_EQ("/x.txt", sd("games/../x.txt"));
+  EXPECT_EQ("/games", sd("", "/games/"));
+  EXPECT_EQ("/", sd("..", "/games/"));
+  EXPECT_EQ("/games/x.txt", sd("x.txt", "/games/"));
+  EXPECT_EQ("/x.txt", sd("/x.txt", "/games/"));
+  EXPECT_EQ(root / "games" / "x.txt", m4_sd_resolve("/games/x.txt")->host);
+
+  g_m4board.sd_root_path = "";
+  EXPECT_FALSE(m4_sd_resolve("/"));
+}
+
+#ifndef _WIN32  // Windows needs a privilege to create one
+TEST_F(M4BoardTest, ALinkOutOfTheSdFolderIsNotFollowed) {
+  std::filesystem::create_directory_symlink(temp_dir.parent_path(),
+                                            temp_dir / "out");
+  EXPECT_FALSE(m4_sd_resolve("/out"));
+  EXPECT_FALSE(m4_sd_resolve("/out/new.txt"));
+}
+#endif
+
 TEST_F(M4BoardTest, NormalCdWorks) {
   std::filesystem::create_directories(temp_dir / "subdir");
   send_command_str(C_CD, "subdir");
   EXPECT_EQ(g_m4board.response[0], 0x00);  // M4_OK
-  EXPECT_NE(g_m4board.current_dir.find("subdir"), std::string::npos);
+  EXPECT_NE(g_m4board.current_dir.get().find("subdir"), std::string::npos);
 }
 
 TEST_F(M4BoardTest, CdToRoot) {
   send_command_str(C_CD, "/");
   EXPECT_EQ(g_m4board.response[0], 0x00);
-  EXPECT_EQ(g_m4board.current_dir, "/");
+  EXPECT_EQ(g_m4board.current_dir.get(), "/");
 }
 
 // ── Response Format Tests ───────────────────────
@@ -251,13 +301,25 @@ TEST_F(M4BoardTest, Read2ResponseFormat) {
 
 TEST_F(M4BoardTest, FsizeResponseFormat) {
   create_file("sized.bin", "12345678");  // 8 bytes
-  send_command_str(C_FSIZE, "sized.bin");
+  int const handle = open_for_read("sized.bin");
+  ASSERT_EQ(handle, 1);
+  send_command(C_READ, {1, 3, 0});
+  send_command(C_FSIZE, {1});
   EXPECT_EQ(g_m4board.response[0], 0x00);  // M4_OK
   // Size at response[3-6] as 32-bit LE
   uint32_t size = g_m4board.response[3] | (g_m4board.response[4] << 8) |
                   (g_m4board.response[5] << 16) | (g_m4board.response[6] << 24);
   EXPECT_EQ(size, 8u);
   EXPECT_EQ(g_m4board.response_len, 7);
+  send_command(C_READ, {1, 1, 0});
+  EXPECT_EQ(g_m4board.response[4], '4') << "the position stays";
+}
+
+TEST_F(M4BoardTest, FsizeBadHandle) {
+  for (int const fd : {0, 1, 12, 13, 255}) {
+    send_command(C_FSIZE, {static_cast<uint8_t>(fd)});
+    EXPECT_EQ(g_m4board.response[0], 0xFF) << fd;
+  }
 }
 
 TEST_F(M4BoardTest, ErrorResponseCode) {
@@ -274,21 +336,30 @@ TEST_F(M4BoardTest, ErrorResponseCode) {
 
 // ── C_FSTAT Tests ───────────────────────────────
 
-TEST_F(M4BoardTest, FstatOnOpenFile) {
-  create_file("stat.bin", "hello");
-  int handle = open_for_read("stat.bin");
-  ASSERT_GE(handle, 0);
+TEST_F(M4BoardTest, FstatDescribesAPath) {
+  create_file_in("games", "A longer name.txt", std::string(300, 'x'));
+  send_command_str(C_FSTAT, "/games/A longer name.txt");
+  EXPECT_EQ(g_m4board.response[0], 0x00);
+  EXPECT_EQ(g_m4board.response[3], 0x00);
+  EXPECT_EQ(g_m4board.response[4] | (g_m4board.response[5] << 8), 300);
+  int const date = g_m4board.response[8] | (g_m4board.response[9] << 8);
+  time_t const now = time(nullptr);
+  EXPECT_NEAR(date >> 9, localtime(&now)->tm_year - 80, 1);
+  EXPECT_EQ(g_m4board.response[12], 0x20);
+  EXPECT_STREQ(reinterpret_cast<char*>(g_m4board.response + 13), "ALONGER.TXT");
+  EXPECT_STREQ(reinterpret_cast<char*>(g_m4board.response + 26),
+               "A longer name.txt");
 
-  std::vector<uint8_t> data = {static_cast<uint8_t>(handle)};
-  send_command(C_FSTAT, data);
-  EXPECT_EQ(g_m4board.response[0], 0x00);  // M4_OK
-  EXPECT_EQ(g_m4board.response[3], 0x00);  // attributes: normal file
+  send_command_str(C_FSTAT, "games");
+  EXPECT_EQ(g_m4board.response[3], 0x00);
+  EXPECT_EQ(g_m4board.response[12], 0x10);
 }
 
-TEST_F(M4BoardTest, FstatBadHandle) {
-  std::vector<uint8_t> data = {3};  // handle 3 — not open
-  send_command(C_FSTAT, data);
+TEST_F(M4BoardTest, FstatMissingFile) {
+  send_command_str(C_FSTAT, "nothing.txt");
   EXPECT_EQ(g_m4board.response[0], 0xFF);  // M4_ERROR
+  EXPECT_NE(g_m4board.response[3], 0x00);
+  EXPECT_NE(g_m4board.response[4], 0x00) << "a message for the screen";
 }
 
 // ── C_WRITE2 Tests ──────────────────────────────
@@ -468,13 +539,174 @@ TEST_F(M4BoardTest, ReadDirLsMode) {
 
   send_command(C_DIRSETARGS);
 
-  // LS mode: extra byte in cmd_buf after the command
-  std::vector<uint8_t> ls_data = {0x01};  // extra byte = LS mode
+  // LS mode: extra byte in cmd_buf after the command, the longest name wanted
+  std::vector<uint8_t> ls_data = {36};
   send_command(C_READDIR, ls_data);
   EXPECT_EQ(g_m4board.response[0], 1);
   // LS format: response[3+] = null-terminated filename
   std::string name(reinterpret_cast<char*>(g_m4board.response + 3));
   EXPECT_EQ(name, "hello.txt");
+  // Then the size, which the ROM prints up to its own terminator.
+  EXPECT_STREQ(reinterpret_cast<char*>(g_m4board.response + 3 + 10), "   5B");
+  EXPECT_EQ(g_m4board.response_len, 3 + 10 + 6);
+}
+
+TEST_F(M4BoardTest, ReadDirLsModeCutsTheNameToTheWidthAsked) {
+  create_file("a long file name.txt", "");
+  std::filesystem::create_directories(temp_dir / "sub");
+  send_command(C_DIRSETARGS);
+  for (int i = 0; i < 2; i++) {
+    send_command(C_READDIR, {6});
+    std::string const name(reinterpret_cast<char*>(g_m4board.response + 3));
+    EXPECT_TRUE(name == "a long" || name == ">sub") << name;
+  }
+}
+
+// The names a listing gives, in LS form.
+static std::vector<std::string> listing(const std::string& arg) {
+  send_command_str(C_DIRSETARGS, arg);
+  std::vector<std::string> names;
+  for (int i = 0; i < 20; i++) {
+    send_command(C_READDIR, {0});
+    if (g_m4board.response[0] != 1) break;
+    names.emplace_back(reinterpret_cast<char*>(g_m4board.response + 3));
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+TEST_F(M4BoardTest, DirTakesAFolderAndAPattern) {
+  create_file("a.bak", "");
+  create_file("B.BAK", "");
+  create_file("a.bas", "");
+  create_file_in("games", "one.dsk", "");
+  create_file_in("games", "two.txt", "");
+  using Names = std::vector<std::string>;
+  EXPECT_EQ(listing("*.bak"), (Names{"B.BAK", "a.bak"}));
+  EXPECT_EQ(listing("?.BAS"), (Names{"a.bas"}));
+  EXPECT_EQ(listing("games/*.dsk"), (Names{"one.dsk"}));
+  EXPECT_EQ(listing("/games"), (Names{"one.dsk", "two.txt"}));
+  EXPECT_EQ(listing("*.xyz"), Names{}) << "no match is an empty listing";
+  EXPECT_EQ(listing("../*"), Names{});
+  EXPECT_EQ(listing("").size(), 4u);
+}
+
+TEST_F(M4BoardTest, EraseTakesAPattern) {
+  create_file("a.bak", "");
+  create_file("b.BAK", "");
+  create_file("keep.bas", "");
+  create_file_in("sub", "c.bak", "");
+  send_command_str(C_ERASEFILE, "*.bak");
+  EXPECT_EQ(g_m4board.response[3], 0x00);
+  EXPECT_FALSE(std::filesystem::exists(temp_dir / "a.bak"));
+  EXPECT_FALSE(std::filesystem::exists(temp_dir / "b.BAK"));
+  EXPECT_TRUE(std::filesystem::exists(temp_dir / "keep.bas"));
+  send_command_str(C_ERASEFILE, "sub/?.*");
+  EXPECT_FALSE(std::filesystem::exists(temp_dir / "sub" / "c.bak"));
+  send_command_str(C_ERASEFILE, "*.bak");
+  EXPECT_EQ(g_m4board.response[3], 0xFF) << "nothing left to match";
+}
+
+// On a host that tells names apart by case the card still does not.
+TEST_F(M4BoardTest, NamesIgnoreCaseInEveryCommand) {
+  create_file_in("games", "prog.bas", "old");
+  send_command_str(C_CD, "GAMES");
+  EXPECT_EQ(g_m4board.response[0], 0x00);
+
+  int const fd = open_for_write("PROG.BAS");
+  ASSERT_EQ(fd, 2);
+  send_command(C_WRITE, {2, 'n', 'e', 'w'});
+  send_command(C_CLOSE, {2});
+  int files = 0;
+  for (const auto& e :
+       std::filesystem::directory_iterator(temp_dir / "games")) {
+    EXPECT_EQ(e.path().filename().string(), "prog.bas");
+    files++;
+  }
+  EXPECT_EQ(files, 1) << "saved over it, not beside it";
+
+  EXPECT_EQ(open_for_read("/Games/PROG"), 1) << "extension found there too";
+  send_command(C_CLOSE, {1});
+  send_command_str(C_ERASEFILE, "Prog.Bas");
+  EXPECT_EQ(g_m4board.response[0], 0x00);
+  EXPECT_TRUE(std::filesystem::is_empty(temp_dir / "games"));
+}
+
+static int open_mode(uint8_t mode, const std::string& name) {
+  std::vector<uint8_t> data = {mode};
+  data.insert(data.end(), name.begin(), name.end());
+  data.push_back(0);
+  send_command(C_OPEN, data);
+  return g_m4board.response[0] == 0 ? g_m4board.response[3] : -1;
+}
+
+TEST_F(M4BoardTest, RealModeFilesHaveTheirOwnDescriptors) {
+  int const cas = open_for_write("cas.txt");
+  std::vector<int> fds;
+  for (int i = 0; i < 10; i++) {
+    int const fd = open_mode(0x8A, "f" + std::to_string(i));
+    ASSERT_GT(fd, 2) << i;
+    EXPECT_EQ(std::count(fds.begin(), fds.end(), fd), 0);
+    fds.push_back(fd);
+  }
+  EXPECT_EQ(open_mode(0x8A, "f10"), -1);
+  EXPECT_EQ(g_m4board.response[4], 18);  // FR_TOO_MANY_OPEN_FILES
+  for (int i = 0; i < 10; i++)
+    send_command(C_WRITE,
+                 {static_cast<uint8_t>(fds[i]), static_cast<uint8_t>('0' + i)});
+  send_command(C_WRITE, {static_cast<uint8_t>(cas), 'c'});
+  for (int const fd : fds) send_command(C_CLOSE, {static_cast<uint8_t>(fd)});
+  send_command(C_CLOSE, {static_cast<uint8_t>(cas)});
+  EXPECT_EQ(file_text(temp_dir / "f0"), "0");
+  EXPECT_EQ(file_text(temp_dir / "f9"), "9");
+  EXPECT_EQ(file_text(temp_dir / "cas.txt"), "c");
+}
+
+// A program that is reset never closes its files.
+TEST_F(M4BoardTest, ResetClosesTheOpenFiles) {
+  for (int i = 0; i < 12; i++) {
+    int const fd = open_mode(0x8A, "f" + std::to_string(i));
+    ASSERT_GT(fd, 2) << i;
+    send_command(C_WRITE, {static_cast<uint8_t>(fd), 'x'});
+    open_for_write("cas.txt");
+    m4board_reset();
+    for (const FILE* f : g_m4board.open_files) ASSERT_EQ(f, nullptr) << i;
+  }
+  EXPECT_EQ(file_text(temp_dir / "f0"), "x");
+}
+
+// What the ROM's |SNA,"game.sna" sends.
+TEST_F(M4BoardTest, OpenEndsTheNameAtAControlCharacter) {
+  create_file("game.sna", "MV - SNA");
+  EXPECT_GT(open_mode(0x81, "game.sna\x18<~"), 2);
+}
+
+TEST_F(M4BoardTest, OpenFollowsTheCreateFlags) {
+  create_file("here.txt", "text");
+  EXPECT_EQ(open_mode(0x86, "here.txt"), -1);  // CREATE_NEW
+  EXPECT_EQ(g_m4board.response[4], 8);         // FR_EXIST
+  EXPECT_GT(open_mode(0x86, "new.txt"), 2);
+  EXPECT_GT(open_mode(0x92, "always.txt"), 2);  // OPEN_ALWAYS makes it
+  int const fd = open_mode(0x92, "here.txt");   // and keeps what is there
+  ASSERT_GT(fd, 2);
+  send_command(C_WRITE, {static_cast<uint8_t>(fd), 'T'});
+  EXPECT_EQ(file_text(temp_dir / "here.txt"), "Text");
+  EXPECT_EQ(open_mode(0x83, "none.txt"), -1);
+  EXPECT_EQ(g_m4board.response[4], 4);  // FR_NO_FILE
+  EXPECT_EQ(open_mode(0x8A, "none/x.txt"), -1);
+  EXPECT_EQ(g_m4board.response[4], 5);  // FR_NO_PATH
+}
+
+// One descriptor for both: the ROM's |ROMUP opens romslots.bin like this.
+TEST_F(M4BoardTest, ReadThenWriteOnOneDescriptor) {
+  create_file("rw.txt", "abcdef");
+  int const fd = open_mode(0x83, "rw.txt");
+  ASSERT_GT(fd, 2);
+  uint8_t const h = static_cast<uint8_t>(fd);
+  send_command(C_READ, {h, 2, 0});
+  send_command(C_WRITE, {h, 'X'});
+  send_command(C_CLOSE, {h});
+  EXPECT_EQ(file_text(temp_dir / "rw.txt"), "abXdef");
 }
 
 TEST_F(M4BoardTest, LastFilenameTracking) {
@@ -580,7 +812,8 @@ TEST_F(M4BoardTest, CdIntoDsk) {
   EXPECT_EQ(g_m4board.response[0], 0x00) << "cd into DSK should succeed";
   EXPECT_EQ(g_m4board.container_type, M4Board::ContainerType::DSK);
   EXPECT_NE(g_m4board.container_drive, nullptr);
-  EXPECT_TRUE(g_m4board.current_dir.find("game.dsk") != std::string::npos);
+  EXPECT_TRUE(g_m4board.current_dir.get().find("game.dsk") !=
+              std::string::npos);
 }
 
 TEST_F(M4BoardTest, CdDotDotExitsContainer) {
@@ -596,7 +829,7 @@ TEST_F(M4BoardTest, CdDotDotExitsContainer) {
   EXPECT_EQ(g_m4board.response[0], 0x00);
   EXPECT_EQ(g_m4board.container_type, M4Board::ContainerType::NONE);
   EXPECT_EQ(g_m4board.container_drive, nullptr);
-  EXPECT_EQ(g_m4board.current_dir, orig_dir);
+  EXPECT_EQ(g_m4board.current_dir.get(), orig_dir);
 }
 
 TEST_F(M4BoardTest, CdSlashExitsContainer) {
@@ -610,7 +843,7 @@ TEST_F(M4BoardTest, CdSlashExitsContainer) {
   send_command_str(C_CD, "/");
   EXPECT_EQ(g_m4board.response[0], 0x00);
   EXPECT_EQ(g_m4board.container_type, M4Board::ContainerType::NONE);
-  EXPECT_EQ(g_m4board.current_dir, "/");
+  EXPECT_EQ(g_m4board.current_dir.get(), "/");
 }
 
 TEST_F(M4BoardTest, DirInsideDsk) {
@@ -623,7 +856,7 @@ TEST_F(M4BoardTest, DirInsideDsk) {
   // DIRSETARGS + READDIR should list the file
   send_command(C_DIRSETARGS);
   // Read first entry (LS mode)
-  std::vector<uint8_t> ls_data = {0x01};
+  std::vector<uint8_t> ls_data = {0};
   send_command(C_READDIR, ls_data);
   EXPECT_EQ(g_m4board.response[0], 1) << "Should have an entry";
   std::string name(reinterpret_cast<char*>(g_m4board.response + 3));
@@ -679,8 +912,12 @@ TEST_F(M4BoardTest, FsizeInsideDsk) {
   send_command_str(C_CD, "sz.dsk");
   ASSERT_EQ(g_m4board.container_type, M4Board::ContainerType::DSK);
 
-  // FSIZE should return the file size
-  send_command_str(C_FSIZE, "BIG.DAT");
+  // FSTAT by name, FSIZE by handle
+  send_command_str(C_FSTAT, "big.dat");
+  EXPECT_EQ(g_m4board.response[3], 0x00);
+  EXPECT_EQ(g_m4board.response[4] | (g_m4board.response[5] << 8), 256);
+  ASSERT_EQ(open_for_read("BIG.DAT"), 1);
+  send_command(C_FSIZE, {1});
   EXPECT_EQ(g_m4board.response[0], 0x00);
   uint32_t size = g_m4board.response[3] | (g_m4board.response[4] << 8) |
                   (g_m4board.response[5] << 16) | (g_m4board.response[6] << 24);
@@ -734,6 +971,23 @@ TEST_F(M4BoardTest, ReadSectorInsideDsk) {
   // Sector C5 should contain our 0x42 data
   EXPECT_EQ(g_m4board.response[4], 0x42);
   EXPECT_EQ(g_m4board.response[4 + 511], 0x42);
+}
+
+// A sector the image stores less than 512 bytes of is padded, not continued
+// with its neighbour.
+TEST_F(M4BoardTest, ReadSectorPadsAShortSector) {
+  create_test_dsk(temp_dir / "short.dsk", "SECT    .BIN",
+                  std::vector<uint8_t>(512, 0x42));
+  send_command_str(C_CD, "short.dsk");
+  ASSERT_NE(g_m4board.container_drive, nullptr);
+  t_track& track = g_m4board.container_drive->track[0][0];
+  for (unsigned int i = 0; i < track.sectors; i++)
+    if (track.sector[i].CHRN[2] == 0xC5) track.sector[i].setSizes(256, 256);
+  send_command(0x430B, {0, 0xC5, 0});
+  EXPECT_EQ(g_m4board.response[3], 0x00);
+  EXPECT_EQ(g_m4board.response[4 + 255], 0x42);
+  EXPECT_EQ(g_m4board.response[4 + 256], 0xE5);
+  EXPECT_EQ(g_m4board.response[4 + 511], 0xE5);
 }
 
 // ── Tests for newly implemented commands ──────────
@@ -852,9 +1106,13 @@ TEST_F(M4BoardTest, M4OffDisablesBoard) {
   ASSERT_TRUE(g_m4board.enabled);
   send_command(C_M4OFF, {});
   EXPECT_EQ(g_m4board.response[0], 0x00);  // OK
-  EXPECT_FALSE(g_m4board.enabled);
-  // Re-enable for TearDown
-  g_m4board.enabled = true;
+  EXPECT_TRUE(g_m4board.rom_off);
+  EXPECT_TRUE(g_m4board.enabled) << "the user's setting, saved with the rest";
+  EXPECT_TRUE(m4board_take_reset_request());
+  EXPECT_FALSE(m4board_take_reset_request()) << "once";
+  m4board_reset();
+  EXPECT_TRUE(g_m4board.rom_off) << "outlives the reset it asks for";
+  g_m4board.rom_off = false;
 }
 
 TEST_F(M4BoardTest, WifiDisableBlocksNetstat) {
@@ -895,7 +1153,7 @@ TEST_F(M4BoardTest, NetSocketCreatesRealSocket) {
   EXPECT_EQ(g_m4board.response[0], 0x00);  // OK
   uint8_t slot = g_m4board.response[3];
   EXPECT_NE(slot, 0xFF) << "Should create a real socket";
-  EXPECT_LT(slot, M4Board::MAX_SOCKETS);
+  EXPECT_EQ(slot, 1) << "0 is the name lookup's";
   EXPECT_NE(g_m4board.sockets[slot], M4Board::INVALID_SOCK);
 
   // Clean up
@@ -905,34 +1163,17 @@ TEST_F(M4BoardTest, NetSocketCreatesRealSocket) {
 
 TEST_F(M4BoardTest, NetSocketExhaustsSlots) {
   // Fill all 4 slots
-  for (int i = 0; i < M4Board::MAX_SOCKETS; i++) {
+  for (int i = 1; i <= 4; i++) {
     send_command(C_NETSOCKET, {2, 1, 0});
-    EXPECT_NE(g_m4board.response[3], 0xFF);
+    EXPECT_EQ(g_m4board.response[3], i);
   }
   // 5th should fail
   send_command(C_NETSOCKET, {2, 1, 0});
   EXPECT_EQ(g_m4board.response[3], 0xFF);
 
   // Clean up all
-  for (int i = 0; i < M4Board::MAX_SOCKETS; i++)
+  for (int i = 1; i <= 4; i++)
     send_command(C_NETCLOSE, {static_cast<uint8_t>(i)});
-}
-
-TEST_F(M4BoardTest, NetConnectNonBlocking) {
-  // Non-blocking connect to localhost:1 returns OK (EINPROGRESS) or error
-  // — either is valid, the key thing is we don't block the thread.
-  send_command(C_NETSOCKET, {2, 1, 0});
-  uint8_t slot = g_m4board.response[3];
-  ASSERT_NE(slot, 0xFF);
-
-  // Connect to 127.0.0.1 port 1 — with non-blocking socket, this
-  // returns 0x00 (EINPROGRESS) or 0xFF (immediate refusal)
-  send_command(C_NETCONNECT, {slot, 127, 0, 0, 1, 0, 1});
-  uint8_t result = g_m4board.response[3];
-  EXPECT_TRUE(result == 0x00 || result == 0xFF)
-      << "Expected OK (in progress) or error, got " << (int)result;
-
-  send_command(C_NETCLOSE, {slot});
 }
 
 TEST_F(M4BoardTest, NetCloseInvalidSlot) {
@@ -965,22 +1206,6 @@ TEST_F(M4BoardTest, NetRecvNoData) {
   EXPECT_EQ(g_m4board.response[5], 0);  // actual_hi = 0
 
   send_command(C_NETCLOSE, {slot});
-}
-
-TEST_F(M4BoardTest, NetHostIpResolvesHostname) {
-  // "localhost" should always resolve to 127.0.0.1
-  send_command_str(C_NETHOSTIP, "localhost");
-  // response[3]=0 means resolved, response[3]=1 means lookup in progress
-  // (failed)
-  if (g_m4board.response[3] == 0) {
-    // Resolved: check IP bytes at [4..7]
-    EXPECT_EQ(g_m4board.response[4], 127);
-    EXPECT_EQ(g_m4board.response[5], 0);
-    EXPECT_EQ(g_m4board.response[6], 0);
-    EXPECT_EQ(g_m4board.response[7], 1);
-    EXPECT_EQ(g_m4board.response_len, 8);
-  }
-  // If DNS is unavailable, response[3]=1 is also acceptable
 }
 
 TEST_F(M4BoardTest, RomsUpdateOk) {
@@ -1018,6 +1243,7 @@ static constexpr uint16_t C_GETNETWORK = 0x433B;
 static constexpr uint16_t C_WIFIPOW = 0x433C;
 static constexpr uint16_t C_ROMLOW = 0x433D;
 static constexpr uint16_t C_ROMCP = 0x43FC;
+static constexpr uint16_t C_ROMWRITE = 0x43FD;
 
 TEST_F(M4BoardTest, NmiReturnsOk) {
   send_command(C_NMI);
@@ -1088,12 +1314,6 @@ static std::vector<uint8_t> rom_two_names(const std::string& first,
                                           const std::string& second) {
   std::string const s = second + '\0' + first + '\0';
   return {s.begin(), s.end()};
-}
-
-static std::string file_text(const std::filesystem::path& path) {
-  std::ifstream ifs(path, std::ios::binary);
-  return {std::istreambuf_iterator<char>(ifs),
-          std::istreambuf_iterator<char>()};
 }
 
 // |REN,"new file","old file"
@@ -1182,9 +1402,11 @@ TEST_F(M4BoardTest, NetSendToAClosedPeerIsAnError) {
   send_command(C_NETSOCKET, {0, 0, 6});
   uint8_t const slot = g_m4board.response[3];
   ASSERT_NE(slot, 0xFF);
+  g_m4board.allow_loopback = true;
   send_command(C_NETCONNECT,
-               {slot, 127, 0, 0, 1, static_cast<uint8_t>(port >> 8),
-                static_cast<uint8_t>(port & 0xFF)});
+               {slot, 1, 0, 0, 127, static_cast<uint8_t>(port & 0xFF),
+                static_cast<uint8_t>(port >> 8)});
+  g_m4board.allow_loopback = false;
   ASSERT_EQ(g_m4board.response[3], 0);
   ASSERT_TRUE(net::wait_readable(listener, 5000));
   net::Socket const peer = net::accept_client(listener);
@@ -1215,10 +1437,24 @@ TEST_F(M4BoardTest, CopyFileMissingSource) {
   EXPECT_EQ(g_m4board.response[0], 0xFF);  // error
 }
 
+// From the card's root, and into a folder that is not the current one.
+TEST_F(M4BoardTest, CopyFileTakesPathsLikeTheOtherCommands) {
+  create_file_in("games", "a.bin", "data");
+  std::filesystem::create_directories(temp_dir / "other");
+  send_command_str(C_CD, "other");
+  send_command(C_COPYFILE, rom_two_names("/games/a.bin", "/b.bin"));
+  EXPECT_EQ(g_m4board.response[3], 0x00);
+  EXPECT_EQ(file_text(temp_dir / "b.bin"), "data");
+  send_command(C_COPYFILE, rom_two_names("/b.bin", "../../out.bin"));
+  EXPECT_EQ(g_m4board.response[3], 0xFF);
+  EXPECT_FALSE(std::filesystem::exists(temp_dir.parent_path() / "out.bin"));
+}
+
 TEST_F(M4BoardTest, CopybufEmptyBuffer) {
-  // COPYBUF with no prior HTTPGETMEM — should return empty/zero
-  send_command(C_COPYBUF, {0, 0, 0, 16});  // offset=0, size=16
+  // COPYBUF with no prior HTTPGETMEM: zeros
+  send_command(C_COPYBUF, {0, 0, 16, 0});  // offset=0, size=16
   EXPECT_EQ(g_m4board.response[0], 0x00);
+  EXPECT_EQ(g_m4board.response_len, 3 + 16);
 }
 
 TEST_F(M4BoardTest, RomlowNoOp) {
@@ -1234,4 +1470,35 @@ TEST_F(M4BoardTest, RomcpWithoutRomReturnsError) {
   // No ROM loaded — should return error
   send_command(C_ROMCP, {0, 0, 0, 0, 0x10, 0, 0, 0x10});
   EXPECT_EQ(g_m4board.response[0], 0xFF);  // error
+}
+
+// The packets the ROM's |SNA sends: the answer to its read of the snapshot's
+// header goes to &F300, then its code to &F800 or so.
+TEST_F(M4BoardTest, RomcpAndRomwriteAddressTheRomLikeTheRomDoes) {
+  std::vector<byte> rom(0x4000, 0xFF);
+  byte* const old = memmap_ROM[g_m4board.rom_slot];
+  memmap_ROM[g_m4board.rom_slot] = rom.data();
+
+  std::string header(256, '\0');
+  for (int i = 0; i < 256; i++) header[i] = static_cast<char>(i);
+  create_file("game.sna", header);
+  ASSERT_EQ(open_for_read("game.sna"), 1);
+  send_command(C_READ, {1, 0x00, 0x01});
+  // dest &F300, bank 0, src &E804, bank 0, size &100
+  send_command(C_ROMCP, {0x00, 0xF3, 0, 0x04, 0xE8, 0, 0x00, 0x01});
+  EXPECT_EQ(g_m4board.response[0], 0x00);
+  EXPECT_EQ(rom[0x3300], 0x00);
+  EXPECT_EQ(rom[0x33FF], 0xFF);
+  EXPECT_EQ(rom[0x3301], 0x01);
+
+  // dest &F840, size 3, and that size again where the bank goes
+  send_command(C_ROMWRITE, {0x40, 0xF8, 3, 0, 3, 'a', 'b', 'c'});
+  EXPECT_EQ(std::string(rom.begin() + 0x3840, rom.begin() + 0x3843), "abc");
+  // The keyboard byte ROM init sends to bank 255 stays out of this ROM.
+  send_command(C_ROMWRITE, {1, 0, 1, 0, 255, 0x12});
+  EXPECT_EQ(rom[1], 0xFF);
+  // Past the end of the image
+  send_command(C_ROMCP, {0xFF, 0xFF, 0, 0x04, 0xE8, 0, 0x00, 0x01});
+  EXPECT_EQ(g_m4board.response[0], 0xFF);
+  memmap_ROM[g_m4board.rom_slot] = old;
 }

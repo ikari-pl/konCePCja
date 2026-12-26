@@ -216,6 +216,7 @@ namespace {
 std::string g_wss_pending_path;
 // Requests served, written or not: a waiter knows its file is complete.
 std::atomic<std::uint64_t> g_wss_taken{0};
+std::atomic<bool> g_wss_written{false};  // the last one; set before the count
 }  // namespace
 
 std::atomic<bool> g_repaint_pending{false};
@@ -411,8 +412,7 @@ uintptr_t video_offscreen_texture(
 }
 
 // Called from direct_flip_a() and swscale_blit_a() to capture the current frame
-namespace {
-void video_capture_if_pending() {
+void video_serve_window_screenshot() {
   std::string wss_path;
   {
     std::scoped_lock const lock(g_wss_mutex);
@@ -421,23 +421,30 @@ void video_capture_if_pending() {
     g_wss_pending_path.clear();
   }
 
+  bool written = false;
   if (vid) {
     if (SDL_SavePNG(vid, wss_path)) {
       LOG_ERROR("Screenshot: SDL_SavePNG failed for " + wss_path);
     } else {
       LOG_INFO("Screenshot saved to " + wss_path);
+      written = true;
     }
   }
+  g_wss_written.store(written, std::memory_order_relaxed);
   g_wss_taken.fetch_add(1, std::memory_order_release);
 }
-}  // namespace
+
+bool video_window_screenshot_written() {
+  return g_wss_written.load(std::memory_order_relaxed);
+}
 
 std::uint64_t video_window_screenshots_taken() {
   return g_wss_taken.load(std::memory_order_acquire);
 }
 
 void video_take_pending_window_screenshot() {
-  // no-op: capture happens inside flip handlers via video_capture_if_pending
+  // no-op: capture happens inside flip handlers via
+  // video_serve_window_screenshot
 }
 
 #ifndef min
@@ -757,7 +764,7 @@ void gpu_flip_a(video_plugin* t) {
   }
 
   // 5. CPU-side capture (reads vid->pixels, backend-agnostic).
-  video_capture_if_pending();
+  video_serve_window_screenshot();
 
   // 6. SUBMIT IN PHASE A — avoids the quit-skip leak from the first attempt.
   SDL_SubmitGPUCommandBuffer(cmd);
@@ -1057,7 +1064,7 @@ void crt_basic_gpu_flip_a(video_plugin* t) {
     SDL_EndGPURenderPass(pass);
   }
 
-  video_capture_if_pending();
+  video_serve_window_screenshot();
   SDL_SubmitGPUCommandBuffer(cmd);
   g_gpu.pending_cmd = nullptr;
 
@@ -1316,7 +1323,7 @@ void crt_full_gpu_flip_a(video_plugin* t) {
     SDL_EndGPURenderPass(pass);
   }
 
-  video_capture_if_pending();
+  video_serve_window_screenshot();
   SDL_SubmitGPUCommandBuffer(cmd);
   g_gpu.pending_cmd = nullptr;
 
@@ -1578,7 +1585,7 @@ void crt_lottes_gpu_flip_a(video_plugin* t) {
     SDL_EndGPURenderPass(pass);
   }
 
-  video_capture_if_pending();
+  video_serve_window_screenshot();
   SDL_SubmitGPUCommandBuffer(cmd);
   g_gpu.pending_cmd = nullptr;
 
@@ -1636,7 +1643,7 @@ void sdlr_present(const video_plugin* t) {
   ui_host().renderer_draw(renderer);
 
   // Capture screenshot (emulator screen only)
-  video_capture_if_pending();
+  video_serve_window_screenshot();
 
   SDL_RenderPresent(renderer);
 }

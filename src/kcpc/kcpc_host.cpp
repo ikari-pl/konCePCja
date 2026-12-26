@@ -141,7 +141,8 @@ constexpr int kBoundaryWaitMs = 50;
 // boundary pass first. With nobody reading, and on a paused machine, it waits
 // for nothing.
 void let_waiting_reads_in() {
-  if (g_gate.waiting() == 0) return;
+  // The runner itself (an `event` command) would wait for its own boundary.
+  if (cpc_in_frame_turn() || g_gate.waiting() == 0) return;
   std::uint64_t const frame = g_gate.frame();
   auto const deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(kBoundaryWaitMs);
@@ -190,7 +191,8 @@ std::atomic<std::uint64_t> g_writes_at_boundary{0};
 // `change` runs on the runner then, so it must only touch the machine.
 template <typename Change>
 Status written(std::size_t cost, std::size_t writes, Change&& change) {
-  if (g_gate.reading() || !subcycle_bridge_paced()) {
+  // Nor may the runner itself wait here (let_waiting_reads_in()).
+  if (!cpc_in_frame_turn() && (g_gate.reading() || !subcycle_bridge_paced())) {
     Status status = Status::kInternal;
     if (g_gate.at_boundary(
             cost, kBoundaryWaitMs,
@@ -234,6 +236,14 @@ static_assert(kcpc::kRegsSettableMask == kSubcycleRegAll);
 // the frame runner or under a pause lease.
 template <typename Read>
 Status gated(std::size_t cost, Read&& read) {
+  if (cpc_in_frame_turn()) {
+    // The runner itself, for an `event` command: the boundary it would wait
+    // for is the one it is holding up, and nothing else clocks the machine.
+    kcpc::Stamp now;
+    now.frame = g_gate.frame();
+    now.paused = g_emu_paused.load(std::memory_order_acquire);
+    return read(now);
+  }
   Status status = Status::kInternal;
   switch (g_gate.read(
       cost, [&](const kcpc::Stamp& stamp) { status = read(stamp); })) {
@@ -1001,12 +1011,6 @@ Status kcpc_host_frame_copy(std::vector<std::uint8_t>& rgb,
     stamp = taken;
     return Status::kOk;
   };
-  if (cpc_in_frame_turn()) {
-    kcpc::Stamp now;
-    now.frame = g_gate.frame();
-    now.paused = g_emu_paused.load(std::memory_order_acquire);
-    return copy(now);
-  }
   return gated(kBytes, copy);
 }
 
@@ -1019,6 +1023,19 @@ Status kcpc_host_regs_get(kcpc::Stamp& stamp, kcpc::Regs& regs) {
     stamp = taken;
     return Status::kOk;
   });
+}
+
+Status kcpc_host_read_machine(
+    std::size_t cost,
+    const std::function<void(const subcycle::Machine&)>& read) {
+  auto const take = [&read](const kcpc::Stamp&) {
+    subcycle::Machine const* machine = subcycle_bridge_machine();
+    if (machine == nullptr) return Status::kInternal;
+    read(*machine);
+    return Status::kOk;
+  };
+  if (cpc_in_frame_turn()) return take(kcpc::Stamp{});
+  return gated(cost, take);
 }
 
 Status kcpc_host_mem_info(kcpc::MemInfo& info) {
@@ -1444,7 +1461,7 @@ Status kcpc_host_media_eject(std::uint32_t client, std::uint32_t request,
     // The machine's half now, before the slot forgets its file: that is
     // where a disc with unsaved writes is written back to.
     subcycle_bridge_apply_pending_media();
-    (drive_a ? CPC.driveA : CPC.driveB).file.clear();
+    slot_clear(drive_a ? CPC.driveA : CPC.driveB);
     DiscWritesWent went = subcycle_bridge_disc_writes_went(drive_a ? 0 : 1);
     if (went.unsaved) ejected.flags |= kcpc::kMediaEjectUnsaved;
     ejected.saved_as = std::move(went.saved_as);

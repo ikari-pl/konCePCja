@@ -118,6 +118,9 @@ class KoncepcjaIpcServer {
 
  private:
   void run();
+  // handle_command() for a client's line, once the start is over
+  // (ipc_hold_commands()).
+  std::string dispatch(const std::string& line) const;
   void execute_event_command(const std::string& cmd) const;
 
   std::atomic<bool> running{false};
@@ -219,6 +222,18 @@ void ipc_publish_host_keymap(const std::string& layout,
 // `config get file`.
 void ipc_publish_config_file(const std::string& path);
 
+// How long a command waits for the start to finish before it is refused.
+constexpr std::chrono::milliseconds kIpcStartPatience{10000};
+// Main thread, before the text server starts: the port opens before the
+// configuration is loaded and the machine built, and nothing a command reads
+// may be read beside that. From here on a command waits, up to `patience`,
+// for ipc_release_commands(); then it is refused with ERR 409
+// machine-not-ready. `ping`, `version`, `help` and `commands` read neither
+// and answer at once.
+void ipc_hold_commands(std::chrono::milliseconds patience = kIpcStartPatience);
+// Main thread, once the machine is built, or the --connect session started.
+void ipc_release_commands();
+
 // Main thread, before starting the text server on a local GUI launch only.
 // Window requests can wait up to 3 s for the first publication.
 void ipc_expect_window();
@@ -254,7 +269,8 @@ enum class IpcConfigStatus : uint8_t {
 struct IpcConfigMachine {
   unsigned int model = 0;
   int crtc_type = 0;
-  unsigned int ram_size = 0;
+  unsigned int ram_size = 0;   // in KB, staged by `config set` until a rebuild
+  unsigned int ram_built = 0;  // what the machine has; 0 with none built
   bool silicon_disc = false;
   bool m4board = false;
   int m4_rom_slot = 0;

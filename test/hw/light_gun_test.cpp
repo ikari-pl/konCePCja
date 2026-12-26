@@ -295,3 +295,63 @@ TEST(LightGun, TierLatchAgreesSolderedWakeFast) {
   EXPECT_EQ(fast.ma, soldered.ma) << "Fast-tier LPEN latch diverged";
   EXPECT_GT(fast.fast_frames, 0u) << "Fast tier never engaged";
 }
+
+// Reading the Magnum Phaser's trigger: with it up, a rising D7 written to
+// &FBFE makes the CRTC latch a new address; with it held nothing moves.
+TEST(LightGun, MagnumTriggerReadsThroughItsPort) {
+  const std::vector<uint8_t> rom = load_system_rom();
+  if (rom.size() < 0x8000) GTEST_SKIP() << "rom/cpc6128.rom not found";
+  using Tier = subcycle::Machine::RunTier;
+  constexpr int kMagnum = 1;
+  constexpr int kTrojan = 2;
+
+  const auto latched = [&rom](Tier tier, int type, bool pressed) {
+    subcycle::Machine m;
+    EXPECT_TRUE(m.build(rom.data(), rom.size()));
+    // Aimed off the screen: only the port can latch.
+    m.set_light_gun(type, 1000, 1000, pressed);
+    m.set_run_tier(tier);
+    // Past the firmware's CRTC setup.
+    for (int i = 0; i < 30; ++i) m.run_frame();
+    uint16_t addr = 0x8000;
+    for (const uint8_t b : {
+             0xF3,              // DI
+             0x06, 0xF5,        // LD B,&F5
+             0xED, 0x78,        // low: IN A,(C)
+             0x1F,              // RRA
+             0x38, 0xFB,        // JR C,low
+             0xED, 0x78,        // high: IN A,(C)  (a VSYNC starts)
+             0x1F,              // RRA
+             0x30, 0xFB,        // JR NC,high
+             0x01, 0xFE, 0xFB,  // LD BC,&FBFE
+             0x21, 0x00, 0x03,  // LD HL,&0300: into the picture
+             0x2B, 0x7C, 0xB5,  // wait: DEC HL / LD A,H / OR L
+             0x20, 0xFB,        // JR NZ,wait
+             0xED, 0x79,        // OUT (C),A  (A = 0)
+             0x3E, 0x80,        // LD A,&80
+             0xED, 0x79,        // OUT (C),A
+             0x18, 0xFE,        // JR $
+         })
+      m.poke_mem(addr++, b);
+    Z80Regs regs = m.regs();
+    regs.pc = 0x8000;
+    m.set_regs(regs);
+    for (int i = 0; i < 3; ++i) m.run_frame();
+    if (tier == Tier::Fast) {
+      EXPECT_GT(m.fast_frames_run(), 0U);
+    }
+    CrtcRegs cr{};
+    crtc_peek(m.crtc(), &cr);
+    return latched_ma(cr);
+  };
+
+  const uint16_t want = latched(Tier::Soldered, kMagnum, false);
+  EXPECT_GT(want, 0x3000) << "a screen address";
+  for (const Tier tier : {Tier::Faithful, Tier::Wake, Tier::Fast}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    // The wait for VSYNC lands within one turn of its 8 us loop.
+    EXPECT_NEAR(latched(tier, kMagnum, false), want, 8);
+    EXPECT_EQ(latched(tier, kMagnum, true), 0) << "trigger held";
+    EXPECT_EQ(latched(tier, kTrojan, false), 0) << "not the Trojan's port";
+  }
+}

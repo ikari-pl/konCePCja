@@ -1,3 +1,8 @@
+This file is about building konCePCja yourself. Ready-made downloads for all
+three systems are on the
+[releases page](https://github.com/ikari-pl/konCePCja/releases); how to use the
+emulator is in the [manual](https://koncepcja.link/koncepcja_manual.html).
+
 # Prerequisites
 
 You will need the following to successfully compile an executable:
@@ -13,10 +18,18 @@ You will need the following to successfully compile an executable:
 
 ## Linux
 
-Install the build dependencies:
+Install the build dependencies (Debian, Ubuntu and relatives; the list is the
+one in `debian/control`). The window, sound and joystick packages matter: SDL
+leaves out, without an error, each kind of sound whose package is missing.
 
 ```
-sudo apt-get install g++ make pkg-config cmake libfreetype6-dev zlib1g-dev libpng-dev libgl-dev
+sudo apt-get install g++ make pkg-config cmake \
+  libfreetype-dev zlib1g-dev libpng-dev libjpeg-dev libcurl4-openssl-dev \
+  libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+  libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdrm-dev \
+  libgbm-dev libdecor-0-dev libasound2-dev libpulse-dev \
+  libpipewire-0.3-dev libudev-dev libdbus-1-dev
 ```
 
 Clone and build:
@@ -24,10 +37,14 @@ Clone and build:
 ```
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
 cd konCePCja
-cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(nproc) && cmake --install build && cd ../..
+scripts/apply-sdl-patches.sh
+cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Wno-error=incompatible-pointer-types -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(nproc) && cmake --install build && cd ../..
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig LD_LIBRARY_PATH=vendor/SDL/install/lib make APP_PATH="$PWD" -j$(nproc)
 ./koncepcja
 ```
+
+(`-Wno-error=incompatible-pointer-types`: GCC 14 and newer refuse a pointer type in
+SDL's PipeWire code that is harmless.)
 
 Or, if your distribution ships `libsdl3-dev` (Ubuntu 25.04+):
 
@@ -39,7 +56,7 @@ make APP_PATH="$PWD" -j$(nproc)
 ### Build options
 
  * `DEBUG=TRUE` or `make debug` — debug build
- * `WITHOUT_GL=TRUE` — build without OpenGL support
+ * `SANITIZE=address,undefined` — a checking build, slower, that stops at memory errors and undefined behaviour (`make SANITIZE=address,undefined test_runner`, then `scripts/unit-test-shards.sh`)
  * `APP_PATH=<path>` — where konCePCja looks for `koncepcja.cfg` at runtime (without this, it uses the current working directory)
 
 ### Ready-made Linux packages
@@ -114,6 +131,7 @@ Clone and build:
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
 cd konCePCja
 scripts/build-macos-deps.sh
+scripts/apply-sdl-patches.sh
 cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(sysctl -n hw.ncpu) && cmake --install build && cd ../..
 make ARCH=macos APP_PATH="$PWD" -j$(sysctl -n hw.ncpu)
 ./koncepcja
@@ -136,6 +154,10 @@ with the same `CMAKE_OSX_DEPLOYMENT_TARGET`, as above: every library in the
 bundle must run on that version too, and
 `test/integrated/macos_package_smoke.sh` fails a disk image that holds one
 built for a newer macOS.
+
+The build is for the kind of Mac it runs on: the released app is for Apple
+Silicon only, and the same steps on an Intel Mac make an Intel program (not
+tested by the project).
 
 `scripts/build-macos-deps.sh` builds the two image libraries the app links,
 libpng and libjpeg-turbo, from pinned and checksummed release tarballs, static
@@ -171,6 +193,7 @@ For 32-bit (i686), SDL3 must be built from source as there is no MSYS2 package:
 # In a MINGW32 shell
 pacman -S mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-freetype \
   mingw-w64-i686-libpng mingw-w64-i686-zlib mingw-w64-i686-pkg-config
+scripts/apply-sdl-patches.sh
 cd vendor/SDL && cmake -B build -G "MSYS Makefiles" -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j4 && cmake --install build && cd ../..
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig make ARCH=win32 -j4
 ```

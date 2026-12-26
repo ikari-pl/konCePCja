@@ -50,10 +50,10 @@ void crtc_attach_asic(const Device* dev, const Device* asic);
 void crtc_poke_reg(const Device* dev, uint8_t idx, uint8_t val);
 
 /* Restore internal beam counters (SNA v3). flags: bit0 vsync active, bit1 hsync
- * active, bit7 vertical-total-adjust. */
+ * active, bit7 vertical-total-adjust; vta: its scanline counter. */
 void crtc_restore_v3(const Device* dev, uint16_t ma, uint16_t scanline,
                      uint8_t hcc, uint8_t vcc, uint8_t ra, uint8_t hsw,
-                     uint8_t vsw, uint8_t flags);
+                     uint8_t vsw, uint8_t flags, uint8_t vta);
 
 /* --- Fast-tier batch engine (crtc-device.md §batch, plan §4.5) ---
  *
@@ -95,18 +95,23 @@ typedef struct CrtcCharView {
   uint8_t levels;      /* bit0 hsync, bit1 vsync, bit2 dispen (post-char) */
   uint8_t edges;       /* CrtcEdgeKind bitmask of this char's transitions */
   uint8_t mode;        /* chain-stamped GA mode (left 0 by crtc_advance_view) */
-  uint16_t frame_line; /* post-char frame scanline (the ASIC PRI/split ref) */
+  uint16_t frame_line; /* post-char frame scanline */
 } CrtcCharView;
 enum : std::uint8_t {
   CRTC_LVL_HSYNC = 1,
   CRTC_LVL_VSYNC = 2,
   CRTC_LVL_DISPEN = 4,
+  CRTC_LVL_RASTER = 8, /* set with an HSYNC rise: &6800 matches this line */
 };
 
 /* Advance `chars` characters filling one view each — the superset of
  * crtc_advance_chars for consumers that also render. out must hold `chars`
  * entries. Returns the total edge count (for the caller's edge accounting). */
 int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out);
+
+/* Give `view`, the character the CRTC is on, the address and raster line it
+ * drives now: a soft-scrolled line's follow R1 and R9 as they are written. */
+void crtc_refresh_fetch(const Device* dev, CrtcCharView* view);
 
 /* IRQ horizon (Fast scheduler): the number of characters h >= 1 such that
  * advancing h-1 chars from the CURRENT state produces no INT-path event — no
@@ -116,6 +121,11 @@ int crtc_advance_view(const Device* dev, uint32_t chars, CrtcCharView* out);
  * CRTC register write invalidates a previously returned horizon (R0/R2/R7 moves
  * the geometry) — recompute after every applied I/O event. */
 uint32_t crtc_irq_horizon_chars(const Device* dev);
+
+/* The characters still to come on this scanline before its last one, without
+ * advancing. Adds the 16K pages of the base 64K they fetch from to *pages (a
+ * bit for each). Any CRTC register write invalidates the answer. */
+uint32_t crtc_line_pages(const Device* dev, uint8_t* pages);
 
 /* Apply one I/O access as an event — the identical &BC/&BD/&BE/&BF decode
  * crtc_tick snoops from the bus. The caller must have caught the CRTC up to

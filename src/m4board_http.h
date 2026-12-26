@@ -5,10 +5,11 @@
    remote run, and CPC control. Compatible with cpcxfer and the
    M4 Board Android app.
 
-   Architecture: Single server thread with select() loop (matches
-   IPC server and telnet console patterns). Multiple concurrent
-   clients supported for static assets; command endpoints are
-   serialized through the emulator's main thread.
+   Architecture: one thread accepts clients and gives each a short-lived thread
+   of its own (a capped number of them), so a slow or silent client keeps no
+   other waiting. Requests that change something run one at a time. What
+   touches the machine is deferred to the main thread or done with the machine
+   held still.
 */
 
 #pragma once
@@ -19,6 +20,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "m4board.h"
+#include "net_socket.h"
 
 struct M4PortMapping {
   uint16_t cpc_port = 0;       // Port the CPC software requested
@@ -32,9 +36,14 @@ class M4HttpServer {
  public:
   ~M4HttpServer();
 
-  // port <= 0: bind an ephemeral TCP port; use port() after the server thread
-  // starts.
-  void start(int port = 8080, const std::string& bind_ip = "127.0.0.1");
+  // Binds the first free port from `port` to `port` + 9, or any free one when
+  // port <= 0, and serves it; port() says which. False, with the reason in the
+  // log, when there is none. True when the server was running already.
+  // `bind_ip` is an IPv4 address; "localhost" and "" are 127.0.0.1, and so is
+  // an address that cannot be used here: bind_ip() says what was bound.
+  // start() and stop() may be called from any thread.
+  bool start(int port = 8080, const std::string& bind_ip = "127.0.0.1");
+  // Returns within moments, whatever the clients are doing.
   void stop();
 
   // Called from main loop each frame — executes deferred CPC actions.
@@ -42,25 +51,25 @@ class M4HttpServer {
 
   int port() const { return actual_port.load(); }
   bool is_running() const { return running.load(); }
-  const std::string& bind_ip() const { return bind_ip_; }
+  std::string bind_ip() const { return bind_ip_; }
 
-  // Port forwarding table.
-  // MAIN THREAD ONLY — for iteration/mutation from Z80 I/O handlers.
-  // HTTP/IPC threads must use get_port_mappings_snapshot() instead.
-  std::vector<M4PortMapping>& port_mappings() { return port_mappings_; }
-  // Thread-safe snapshot for UI/IPC threads that iterate mappings
+  // Port forwarding table: the machine, the UI and the IPC share it.
   std::vector<M4PortMapping> get_port_mappings_snapshot() const {
     std::scoped_lock const lock(port_mutex_);
     return port_mappings_;
   }
   void set_port_mapping(uint16_t cpc_port, uint16_t host_port,
-                        bool user_override = true);
+                        bool user_override = true, bool active = false);
+  // A socket bound to this host port is closed, or all of them are.
+  void set_host_port_inactive(uint16_t host_port);
+  void set_all_ports_inactive();
   void remove_port_mapping(uint16_t cpc_port);
   uint16_t resolve_host_port(
       uint16_t cpc_port);  // returns host port for CPC port
 
  private:
-  void run();
+  void run(net::Socket listener);
+  void serve(net::Socket client);
 
   // HTTP request parsing and response generation
   struct HttpRequest {
@@ -93,6 +102,7 @@ class M4HttpServer {
     bool head_request = false;  // suppress body in format_response
   };
 
+  void serve_preview(net::Socket client, const HttpRequest& req);
   bool parse_request(const std::string& raw, HttpRequest& req);
   // Turns what receive_request() returned into a request to serve, or fills
   // `refusal` and returns false.
@@ -114,7 +124,8 @@ class M4HttpServer {
   HttpResponse handle_roms_api(const HttpRequest& req);
 
   // Utility
-  static std::string url_decode(const std::string& str);
+  // `form`: a '+' stands for a space, as in a query. In a path it is a '+'.
+  static std::string url_decode(const std::string& str, bool form = true);
   static std::string get_query_param(const std::string& query,
                                      const std::string& key);
   static std::string mime_type_for(const std::string& path);
@@ -124,9 +135,11 @@ class M4HttpServer {
 
   std::atomic<bool> running{false};
   std::atomic<int> actual_port{0};
-  std::string bind_ip_ = "127.0.0.1";
-  int configured_port_ = 8080;
+  SharedString bind_ip_{"127.0.0.1"};
+  std::mutex lifecycle_mutex_;  // guards start(), stop() and server_thread
   std::thread server_thread;
+  std::mutex change_mutex_;  // one upload or command at a time
+  std::atomic<int> preview_clients_{0};
 
   // Port forwarding
   mutable std::mutex port_mutex_;

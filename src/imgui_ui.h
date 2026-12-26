@@ -11,6 +11,7 @@
 // headless-safe.  This header re-exports `imgui_state.h` so existing
 // modern-UI callers keep compiling unchanged.
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,24 @@ inline float ui_dpi_px(float px) {
 }
 
 void imgui_init_ui();
+// The colours and sizes every window is drawn with; part of imgui_init_ui().
+void imgui_apply_theme();
+// The on-screen CPC keyboard; exposed for the render tests.
+void imgui_render_vkeyboard();
+// The status bar; exposed for the render tests.
+void imgui_render_statusbar();
+// The topbar's Layout menu; exposed for the render tests.
+void imgui_render_layout_dropdown();
+
+// Call from every SDL file dialog callback, with the list SDL gave it. SDL
+// may run that callback on a thread of its own, so `on_pick` is kept and runs
+// on the UI thread, with the chosen path, in imgui_run_dialog_results(). A
+// cancelled dialog runs nothing; one that could not open says so.
+void imgui_dialog_closed(const char* const* filelist,
+                         std::function<void(const std::string&)> on_pick);
+// Runs what the closed dialogs left; imgui_render_ui() calls it every frame.
+void imgui_run_dialog_results();
+
 void imgui_render_ui();
 // Blocks (bounded by Step Out's own 5s timeout) until a Step Out that was
 // dispatched to a background thread has finished, so the app never tears
@@ -52,12 +71,19 @@ bool dbg_machine_stopped();
 // Toast how the last step walk ended (once); a no-op while one is running.
 void dbg_step_walk_poll_outcome();
 int imgui_topbar_height();
+// Where the bars at the top of the main window end, in ImGui coordinates. The
+// DevTools bar counts from the frame it is shown, before it was ever measured.
+float imgui_bars_bottom();
 void imgui_open_menu();
 void imgui_close_menu();
 // The F1 pause hub (Transport / Status / Save States). Drawn by
 // imgui_render_ui() while imgui_state.show_menu; exposed for the headless
 // render tests.
 void imgui_render_menu();
+
+// The Settings window. Drawn by imgui_render_ui() while
+// imgui_state.show_options; exposed for the headless render tests.
+void imgui_render_options();
 // The hub's Eject A/B/Tape + DevTools row (see imgui_ui_testable.h's
 // hub_media_buttons for the enable logic); exposed for the render tests.
 struct HubMediaButtons;
@@ -112,11 +138,6 @@ void imgui_render_serial_terminal();
 
 // Plotter Preview window
 void imgui_render_plotter_preview();
-
-// Raise the "reset would lose unsaved disk edits" confirmation. Lets the
-// keyboard shortcut reach the same guard as the menu item without the SDL
-// layer reaching into ImGui state.
-void imgui_request_reset_confirmation();
 
 // ── Updates (design §5.3, §5.4); what they show is in update_ui.h ──
 struct UpdaterView;

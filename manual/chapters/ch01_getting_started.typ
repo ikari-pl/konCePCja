@@ -5,18 +5,20 @@
 
 #intro[
   This chapter takes you from nothing to a running Amstrad CPC: what konCePCja
-  is, what you need, how to build it on your platform, and how to load your
-  first piece of software. If you have already built and launched the emulator,
-  skip ahead to #emph[Loading Software] on page #pref(<sec-loading>).
+  is, what you need, how to install it on your computer, and how to load your
+  first piece of software. If you have already installed and launched the
+  emulator, skip ahead to #emph[Loading Software] on page #pref(<sec-loading>).
 ]
 
 == What is konCePCja?
 
 #idx("konCePCja")konCePCja is an emulator of the Amstrad CPC range of 8-bit home
-computers. It is built on the well-established Caprice32 emulator core, extended
-with a modern SDL3 video and audio backend and a Dear ImGui developer interface.
+computers. The chips of a CPC are each simulated as a separate part, wired to
+the others as they are on the real board, so software that depends on exact
+timing --- demos, copy protection, raster tricks --- behaves as it does on a
+real machine.
 
-It runs on macOS, Linux, and Windows (the latter via the MinGW toolchain), and
+It runs on macOS, Linux, and Windows, and
 emulates the whole classic CPC line as well as the Plus range:
 
 - #idx("CPC 464")*CPC 464* --- cassette-based, 64 KB RAM
@@ -33,22 +35,42 @@ documented in the later chapters.
 
 == System Requirements
 
-konCePCja is lightweight by modern standards. The emulated machine is an 8-bit
-computer; the host requirements come almost entirely from the build toolchain
-and the windowing layer.
-
-- *macOS* --- macOS 13 (Ventura) or newer. Homebrew is used to install the
-  build dependencies.
-- *Linux* --- any reasonably current distribution with a C++17 compiler.
-- *Windows* --- an #idx("MSYS2")MSYS2 / MinGW environment.
-- *Hardware* --- a few hundred megabytes of RAM and an OpenGL-capable GPU. A
-  software-render fallback exists for headless and remote use.
+- *macOS* --- a Mac with Apple Silicon (M1 or newer) and macOS 13 (Ventura) or
+  newer.
+- *Windows* --- 64-bit Intel or AMD, ARM, or 32-bit Windows.
+- *Linux* --- Debian 12 or newer, Ubuntu 22.04 or newer, or any distribution
+  with glibc 2.35 or newer, on a 64-bit Intel, AMD or ARM processor.
+- *Hardware* --- a few hundred megabytes of RAM and a graphics card that
+  supports Metal (macOS), Vulkan (Linux) or Direct3D 12 (Windows). Without one
+  konCePCja falls back to simpler drawing by itself.
 
 == Installation
 
-konCePCja is built from source. The build needs a C++17 compiler, plus SDL3
-(vendored as a git submodule or supplied by your package manager), FreeType,
-zlib, libPNG, and CMake. Always clone with submodules:
+#idx("installation")Ready-made downloads for all three systems are on the
+#link("https://github.com/ikari-pl/konCePCja/releases")[releases page]. You do
+not need a compiler.
+
+- *macOS* --- download `konCePCja.dmg`, open it, and drag konCePCja to
+  Applications.
+- *Windows* --- download `koncepcja-windows-x64.zip` (most PCs),
+  `koncepcja-windows-ARM64.zip` (ARM PCs) or `koncepcja-windows-Win32.zip`
+  (32-bit Windows), unpack it anywhere, and double-click `koncepcja.exe`.
+- *Debian, Ubuntu and relatives* --- download the `.deb` for your processor
+  (`amd64` for Intel and AMD, `arm64` for ARM) and install it with
+  #cmd[sudo apt install ./koncepcja\_\*.deb]. konCePCja is then in the
+  applications menu.
+- *Other Linux distributions* --- download the `.AppImage` for your processor,
+  make it executable with #cmd[chmod +x konCePCja-\*.AppImage], and run it.
+
+Where this manual starts the program as `./koncepcja`, an installed `.deb` is
+started as plain `koncepcja`, and on Windows it is `koncepcja.exe`.
+
+== Building from source
+
+You only need this section to change konCePCja or to run it on a system without
+a download. The build needs a C++17 compiler, SDL3 (vendored as a git submodule
+or supplied by your package manager), FreeType, zlib, libPNG, and CMake. Always
+clone with submodules:
 
 ```
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
@@ -68,6 +90,7 @@ emulator:
 
 ```
 brew install freetype zlib libpng cmake
+scripts/apply-sdl-patches.sh
 cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON \
   -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
   -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
@@ -85,9 +108,16 @@ Install the build dependencies, then build SDL3 and the emulator:
 
 ```
 sudo apt-get install g++ make pkg-config cmake \
-  libfreetype6-dev zlib1g-dev libpng-dev libgl-dev
+  libfreetype-dev zlib1g-dev libpng-dev libjpeg-dev libcurl4-openssl-dev \
+  libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+  libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdrm-dev \
+  libgbm-dev libdecor-0-dev libasound2-dev libpulse-dev \
+  libpipewire-0.3-dev libudev-dev libdbus-1-dev
+scripts/apply-sdl-patches.sh
 cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON \
-  -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
+  -DSDL_STATIC=OFF -DCMAKE_C_FLAGS=-Wno-error=incompatible-pointer-types \
+  -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
   && cmake --build build -j$(nproc) && cmake --install build && cd ../..
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig \
   LD_LIBRARY_PATH=vendor/SDL/install/lib make APP_PATH="$PWD" -j$(nproc)
@@ -102,14 +132,13 @@ sudo apt-get install libsdl3-dev
 make APP_PATH="$PWD" -j$(nproc)
 ```
 
-Useful build options: #cmd[make debug] (or `DEBUG=TRUE`) for a debug build,
-`WITHOUT_GL=TRUE` to build without OpenGL.
+For a debug build use #cmd[make debug] (or `DEBUG=TRUE`).
 
 === Windows (MSYS2 / MinGW)
 
 Install MSYS2 from #link("https://www.msys2.org")[msys2.org] and build from a
-MinGW shell. konCePCja's continuous integration builds both the MINGW32 and
-MINGW64 targets, so either works.
+MinGW shell, as `INSTALL.md` describes. The released Windows program is built
+with Microsoft's compiler instead.
 
 == First Launch
 
@@ -150,7 +179,8 @@ on the command line (model `3` is the 6128+):
 
 #anchor(<sec-loading>)#idx("loading software")konCePCja loads the standard CPC
 media formats. The quickest way is to pass a file on the command line, or drag
-it onto the window; both also work through #menu-path("File", "Load").
+it onto the window. The #menu-path("Media") menu has a #emph[Load] entry for
+each kind (discs also with #fkey[Cmd+O] on macOS, #fkey[Ctrl+O] elsewhere).
 
 === Disc images (DSK)
 
@@ -175,14 +205,14 @@ LOAD""
 
 === Cartridge files (CPR)
 
-Cartridges are a Plus-range feature. Pass a `.cpr` or `.xpr` file on a 6128+ machine
-(#cfg-key[system.model] `= 3`) and it boots directly from the cartridge.
+Cartridges are a Plus-range feature. Pass a `.cpr` or `.xpr` file on the command line and
+a 6128+ (#cfg-key[system.model] `= 3`) boots directly from the cartridge.
 
 === Snapshots (SNA)
 
 A snapshot is a frozen machine state --- RAM, registers, and hardware --- that
 resumes instantly. Load one from the command line or via
-#menu-path("File", "Load"); save the current state with #fkey[Shift+F3].
+#menu-path("Media", "Load Snapshot..."); save the current state with #fkey[Shift+F3].
 
 === ZIP archives
 
@@ -230,9 +260,16 @@ stale macOS saved-application state, not a konCePCja bug. Clear it:
 rm -rf ~/Library/Saved\ Application\ State/*koncepcja*
 ```
 
-*The window is black or OpenGL fails to start.* Build or run with
-`WITHOUT_GL=TRUE` for the software-render fallback; this also lets konCePCja run
-on machines and remote sessions without a usable GPU.
+*The window is black.* The graphics driver may not work with the default
+renderer. Start once with the simplest one:
+
+```
+./koncepcja -O video.scr_style=11
+```
+
+If that helps, pick a renderer whose name ends in #emph[(SDL)] under
+#menu-path("View", "Renderer") to keep it. A machine with no screen at all can
+run #cmd[koncepcja --headless] (Chapter 9).
 
 *A disc or tape image is rejected.* Malformed images are refused rather than
 crashing the emulator; run with #cmd[--verbose] and look for an `ERROR` line

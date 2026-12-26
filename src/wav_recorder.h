@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 
+#include "recording_file.h"
 #include "recording_replies.h"
 
 class WavRecorder {
@@ -13,6 +14,8 @@ class WavRecorder {
   ~WavRecorder();
 
   // Start recording. Returns empty string on success, error message on failure.
+  // A file already at `path` is replaced when the recording stops, never by a
+  // failed start.
   std::string start(const std::string& path, uint32_t sample_rate,
                     uint16_t bits_per_sample, uint16_t channels);
 
@@ -48,6 +51,7 @@ class WavRecorder {
 
  private:
   FILE* file_ = nullptr;
+  RecordingFile out_;
   std::string path_;
   uint32_t data_bytes_ = 0;
   uint32_t sample_rate_ = 0;

@@ -85,6 +85,7 @@ endif()
 
 set(SDL_STATIC ON  CACHE BOOL "" FORCE)
 set(SDL_TEST   OFF CACHE BOOL "" FORCE)
+include(scripts/apply-sdl-patches.cmake)
 add_subdirectory(vendor/SDL EXCLUDE_FROM_ALL)
 
 # ── External dependencies (vcpkg provides these on Windows) ──
@@ -96,7 +97,8 @@ if(WITH_CURL)
     find_package(CURL)
 endif()
 if(WITH_JPEG)
-    find_package(JPEG)
+    # REQUIRED: without it the build would quietly have no AVI recording.
+    find_package(JPEG REQUIRED)
 endif()
 
 # ── Collect main sources ─────────────────────────────────
@@ -129,7 +131,7 @@ endif()
 # Keep this list in sync with MODERN_UI_FILES in the makefile.
 set(MODERN_UI_FILES
     imgui_ui imgui_ui_host devtools_ui debug_target_local command_palette
-    workspace_layout
+    workspace_layout ui_symbols
 )
 list(JOIN MODERN_UI_FILES "|" MODERN_UI_FILES_JOINED)
 set(MODERN_UI_SOURCES_REGEX "src/(${MODERN_UI_FILES_JOINED})\\.cpp$")

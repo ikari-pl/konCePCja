@@ -6,10 +6,12 @@
 #include "msf_gif.h"
 #pragma GCC diagnostic pop
 
+#include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <string>
+#include <vector>
 
+#include "disc_save.h"  // disc_replace_file
 #include "gif_recorder.h"
 
 bool GifRecorder::begin(int width, int height, int delay) {
@@ -46,16 +48,10 @@ bool GifRecorder::end(const std::string& path) {
 
   if (!result.data) return false;
 
-  std::ofstream ofs(path, std::ios::binary);
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  bool ok = false;
-  if (ofs) {
-    ofs.write(static_cast<const char*>(static_cast<const void*>(result.data)),
-              result.dataSize);
-    ok = ofs.good();
-  }
+  const auto* bytes =
+      static_cast<const uint8_t*>(static_cast<const void*>(result.data));
+  bool const ok = disc_replace_file(
+      path, std::vector<uint8_t>(bytes, bytes + result.dataSize));
   msf_gif_free(result);
   return ok;
 }

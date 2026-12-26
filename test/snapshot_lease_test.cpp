@@ -8,12 +8,18 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include "emu_frame.h"
 #include "errors.h"
+#include "ipc_mru.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "session_recording.h"
@@ -42,6 +48,7 @@ class SnapshotLeaseTest : public testing::Test {
     std::filesystem::remove_all(dir_);
     std::filesystem::create_directories(dir_);
     saved_snap_path_ = CPC.snap_path;
+    saved_mru_ = CPC.mru_snaps;
     saved_slot_ = CPC.snapshot;
     CPC.snap_path = dir_.string();
     was_paused_ = CPC.paused;
@@ -51,6 +58,8 @@ class SnapshotLeaseTest : public testing::Test {
   }
   void TearDown() override {
     session_stop();
+    ipc_mru_apply_staged(false);  // what Quick Save put on the Recent list
+    CPC.mru_snaps = saved_mru_;
     CPC.snap_path = saved_snap_path_;
     CPC.snapshot = saved_slot_;
     if (was_paused_) cpc_pause();
@@ -74,6 +83,7 @@ class SnapshotLeaseTest : public testing::Test {
   TestBridgeRom rom_{{0xF3, 0x18, 0xFE}};  // DI : JR $
   std::filesystem::path dir_;
   std::string saved_snap_path_;
+  std::vector<std::string> saved_mru_;
   t_slot saved_slot_;
   bool was_paused_ = false;
 };
@@ -101,6 +111,24 @@ TEST_F(SnapshotLeaseTest, QuickSaveAndQuickLoadDoNotTouchARunningFrame) {
   koncpc_menu_action(KONCPC_LD_SNAP);
   EXPECT_EQ(0x11, probe());
   EXPECT_FALSE(CPC.paused);
+}
+
+// Quick Load with nothing saved in this session takes the newest quick
+// snapshot of an earlier one, and leaves other snapshots alone.
+TEST_F(SnapshotLeaseTest, QuickLoadFindsTheLastSnapshotOfAnEarlierSession) {
+  set_probe(0x11);
+  koncpc_menu_action(KONCPC_LD_SNAP);  // none there: nothing happens
+  EXPECT_EQ(0x11, probe());
+
+  set_probe(0x44);
+  EXPECT_EQ(0, snapshot_save_alone(path("snapshot_20200101_000000.sna")));
+  set_probe(0x55);
+  EXPECT_EQ(0, snapshot_save_alone(path("snapshot_20250101_000000.sna")));
+  set_probe(0x66);
+  EXPECT_EQ(0, snapshot_save_alone(path("zz-other.sna")));
+  set_probe(0x77);
+  koncpc_menu_action(KONCPC_LD_SNAP);
+  EXPECT_EQ(0x55, probe());
 }
 
 TEST_F(SnapshotLeaseTest, TheHelpersFailClosedAndPutTheRunStateBack) {
@@ -203,3 +231,53 @@ TEST_F(SnapshotLeaseTest, PlaybackEndsWhenItsSnapshotDoesNotLoad) {
 }
 
 }  // namespace
+
+namespace {
+
+std::vector<uint8_t> bytes_of(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// The header is what other emulators start from; KCDV holds the exact cycle.
+constexpr size_t kHeaderPc = offsetof(t_SNA_header, PC);
+constexpr size_t kHeaderR = offsetof(t_SNA_header, R);
+
+}  // namespace
+
+// Stopped on a breakpoint, the machine has fetched the instruction there and
+// not run it.
+TEST_F(SnapshotLeaseTest, HeaderAtABreakpointStartsWithItsInstruction) {
+  subcycle::Machine* m = subcycle_bridge_machine();
+  for (int i = 0; i < 3; ++i) m->run_frame();
+  m->finish_instruction();
+  ASSERT_EQ(m->regs().pc, 1);
+  const uint8_t r = m->regs().r;
+  ASSERT_TRUE(subcycle_bridge_park_on_fetch(1));
+  const std::vector<uint8_t> before = m->save_devices(true);
+  ASSERT_EQ(0, snapshot_save(path("bp.sna")));
+  EXPECT_TRUE(m->save_devices(true) == before) << "the machine moved";
+  const std::vector<uint8_t> f = bytes_of(path("bp.sna"));
+  ASSERT_GT(f.size(), sizeof(t_SNA_header));
+  EXPECT_EQ(f[kHeaderPc], 1);
+  EXPECT_EQ(f[kHeaderPc + 1], 0);
+  EXPECT_EQ(f[kHeaderR], r);
+}
+
+// Parked inside an instruction, a snapshot is of the moment after it.
+TEST_F(SnapshotLeaseTest, HeaderIsOfAnInstructionBoundary) {
+  subcycle::Machine* m = subcycle_bridge_machine();
+  m->set_run_tier(subcycle::Machine::RunTier::Faithful);
+  // JR $ is longer than its fetch: a frame ends inside it sooner or later.
+  int frames = 0;
+  do {
+    m->run_frame();
+  } while (m->at_instruction_boundary() && ++frames < 50);
+  ASSERT_FALSE(m->at_instruction_boundary());
+  ASSERT_EQ(0, snapshot_save(path("mid.sna")));
+  EXPECT_TRUE(m->at_instruction_boundary());
+  const std::vector<uint8_t> f = bytes_of(path("mid.sna"));
+  ASSERT_GT(f.size(), sizeof(t_SNA_header));
+  EXPECT_EQ(f[kHeaderPc], 1);
+  EXPECT_EQ(f[kHeaderPc + 1], 0);
+}

@@ -226,8 +226,8 @@ TEST(M4, ResponseWindowOverlaysTheRomWhilePagedIn) {
   EXPECT_EQ(rom_read(rig, 0xE800), 0x00) << "status byte";
   EXPECT_EQ(rom_read(rig, 0xE803), 0xAB) << "command data at +3";
   EXPECT_EQ(rom_read(rig, 0xE804), 0xCD);
-  EXPECT_EQ(rom_read(rig, 0xE900), 0x5A)
-      << "past the response length: the ROM shows through";
+  EXPECT_EQ(rom_read(rig, 0xE900), 0x00)
+      << "past the answer: the board's own buffer, zero";
 
   // Deselect the M4 ROM (another slot): the overlay vanishes, ROM is normal.
   io_write(rig, 0xDF00, 0);  // select slot 0 (onboard BASIC)
@@ -286,7 +286,7 @@ TEST(M4, AWholeRomChunkFitsTheResponseWindow) {
   m4_complete_response(&rig.m4, resp.data(),
                        static_cast<uint16_t>(resp.size()));
   EXPECT_EQ(rom_read(rig, 0xE800 + 0x807), 0xA7);
-  EXPECT_EQ(rom_read(rig, 0xE800 + 0x808), 0x5A) << "past the answer: ROM";
+  EXPECT_EQ(rom_read(rig, 0xE800 + 0x808), 0x00) << "past the answer";
 
   io_write(rig, 0xFE00, 0x02);
   io_write(rig, 0xFE00, 0x12);
@@ -294,6 +294,15 @@ TEST(M4, AWholeRomChunkFitsTheResponseWindow) {
   io_write(rig, 0xFC00, 0x00);
   EXPECT_EQ(rom_read(rig, 0xE800 + 0x807), 0xFF) << "busy";
   EXPECT_EQ(rom_read(rig, 0xF200), 0x5A) << "the ROM's own workspace";
+}
+
+// Cut a saved state to the length it had before the socket records were added
+// at its end (the padding there depends on the host).
+void make_version_2(std::vector<uint8_t>& blob) {
+  blob[0] = 2;
+  blob.resize(blob.size() - M4_SOCKINFO_SIZE);
+  while (!blob.empty() && !m4_state_fits(blob.data(), blob.size()))
+    blob.pop_back();
 }
 
 // A state saved when the response window was 0x600 bytes still loads.
@@ -310,11 +319,14 @@ TEST(M4, LoadsAStateWithTheSmallerResponseWindow) {
   rig.m4.save(rig.m4.self, blob.data());
   ASSERT_TRUE(m4_state_fits(blob.data(), blob.size()));
 
-  // Rebuild the older layout: version 1, a window 0x400 bytes shorter.
+  // Rebuild the older layout: version 1, a window 0x400 bytes shorter and no
+  // socket records (81 bytes and padding).
   const auto at =
       std::search(blob.begin(), blob.end(), resp.begin(), resp.end()) -
       blob.begin();
   std::vector<uint8_t> old = blob;
+  make_version_2(old);
+  ASSERT_FALSE(old.empty());
   old[0] = 1;
   old.erase(old.begin() + at + 0x600, old.begin() + at + M4_RESPONSE_SIZE);
   const uint16_t old_len = 0x600;
@@ -331,9 +343,91 @@ TEST(M4, LoadsAStateWithTheSmallerResponseWindow) {
   m4_peek(&to.m4, &r);
   EXPECT_EQ(r.response_len, 0x600);
   EXPECT_EQ(rom_read(to, 0xEDFF), 0xC3);
-  EXPECT_EQ(rom_read(to, 0xEE00), 0x5A);
+  EXPECT_EQ(rom_read(to, 0xEE00), 0x00);
   EXPECT_EQ(rom_read(to, 0xF400), 0x11);
   EXPECT_EQ(rom_read(to, 0xF401), 0x22);
+}
+
+// A state from before the socket records loads without them.
+TEST(M4, LoadsAStateWithoutSocketRecords) {
+  M4Rig rig;
+  make_rig(rig);
+  const uint8_t cfg[2] = {0x11, 0x22};
+  m4_write_config(&rig.m4, cfg, 2);
+  std::vector<uint8_t> old(rig.m4.state_size(rig.m4.self));
+  rig.m4.save(rig.m4.self, old.data());
+  make_version_2(old);
+  ASSERT_FALSE(old.empty());
+
+  M4Rig to;
+  make_rig(to);
+  page_m4_rom(to);
+  const std::vector<uint8_t> records(M4_SOCKINFO_SIZE, 0x77);
+  m4_write_sockinfo(&to.m4, records.data());
+  to.m4.load(to.m4.self, old.data());
+  io_write(to, 0xDF00, 6);
+  EXPECT_EQ(rom_read(to, 0xF401), 0x22);
+  EXPECT_EQ(rom_read(to, 0xFE00), 0x00);
+}
+
+// The records are readable whenever the ROM is: programs poll them between
+// commands.
+TEST(M4, SocketRecordsOverlayAtFe00) {
+  M4Rig rig;
+  make_rig(rig);
+  page_m4_rom(rig);
+  EXPECT_EQ(rom_read(rig, 0xFE00), 0x00) << "idle, not the ROM's filler";
+  uint8_t records[M4_SOCKINFO_SIZE] = {};
+  records[0] = 5;
+  records[M4_SOCKINFO_SIZE - 1] = 0xA5;
+  m4_write_sockinfo(&rig.m4, records);
+  EXPECT_EQ(rom_read(rig, 0xFE00), 5);
+  EXPECT_EQ(rom_read(rig, 0xFE4F), 0xA5);
+  EXPECT_EQ(rom_read(rig, 0xFE50), 0x5A) << "past them: ROM";
+}
+
+// While the host works on a long command the CPU waits at the answer.
+TEST(M4, AHeldCommandStallsTheReadOfItsAnswer) {
+  M4Rig rig;
+  make_rig(rig);
+  page_m4_rom(rig);
+  const auto waits_at = [&rig](uint16_t addr) {
+    rig.board.bus = bus_resting();
+    rig.board.bus.cpu.mreq = rig.board.bus.cpu.rd = true;
+    rig.board.bus.cpu.addr = addr;
+    board_tick(&rig.board);
+    return rig.board.bus.cpu.wait;
+  };
+  for (uint8_t const b : {0x02, 0x20, 0x43}) io_write(rig, 0xFE00, b);
+  io_write(rig, 0xFC00, 0x00);
+  EXPECT_FALSE(waits_at(0xE800)) << "not drained yet";
+  ASSERT_EQ(m4_pending_command(&rig.m4, nullptr), 1);
+  m4_hold(&rig.m4);
+  EXPECT_TRUE(waits_at(0xE800));
+  EXPECT_TRUE(waits_at(0xF1FF));
+  EXPECT_FALSE(waits_at(0xC000)) << "the ROM's code runs on";
+  EXPECT_FALSE(waits_at(0x4000));
+
+  const uint8_t ok[4] = {};
+  m4_complete_response(&rig.m4, ok, 4);
+  EXPECT_FALSE(waits_at(0xE800));
+  EXPECT_EQ(m4_held(&rig.m4), 0);
+}
+
+// The host's job is not in the state: after a load nobody would release the
+// CPU, so the command ends in an error.
+TEST(M4, ALoadedStateIsNeverHeld) {
+  M4Rig rig;
+  make_rig(rig);
+  page_m4_rom(rig);
+  m4_hold(&rig.m4);
+  std::vector<uint8_t> blob(rig.m4.state_size(rig.m4.self));
+  rig.m4.save(rig.m4.self, blob.data());
+  rig.m4.load(rig.m4.self, blob.data());
+  EXPECT_EQ(m4_held(&rig.m4), 0);
+  EXPECT_EQ(rom_read(rig, 0xE800), 0xFF);
+  EXPECT_EQ(rom_read(rig, 0xE803), 0xFF);
+  EXPECT_EQ(rom_read(rig, 0xE804), 0x00) << "answered, not busy";
 }
 
 TEST(M4, ConfigWindowOverlaysAtF400) {

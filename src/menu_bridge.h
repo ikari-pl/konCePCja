@@ -51,6 +51,11 @@ void koncpc_open_settings_tab(int tab);
 // Tools ▸ Command Palette  → g_command_palette.open()
 void koncpc_open_command_palette();
 
+// Help ▸ entries, the same in both menu bars.
+int koncpc_help_item_count();
+const char* koncpc_help_item_label(int i);
+void koncpc_help_open(int i);
+
 // Media ▸ loaders/savers  → issue the SDL file dialog for a FileDialogAction
 // (filters + default path single-sourced here).  `action` is the integer of
 // imgui_state.h's FileDialogAction enum.

@@ -207,6 +207,28 @@ TEST(Psg, EnvelopeShapeTriangle) {
       << "returns to the trough at the end of the falling segment";
 }
 
+// Each write of register 13 restarts the envelope, so the YM recorder asks
+// for the write, not for the value. The saved state does not carry it.
+TEST(Psg, EnvelopeShapeWritesAreCountedNotHeldValues) {
+  PsgRig rig;
+  make_psg(rig);
+  EXPECT_EQ(psg_take_env_shape_written(&rig.dev), 0);
+  ay_write(rig, 12, 9);
+  EXPECT_EQ(psg_take_env_shape_written(&rig.dev), 0);
+  for (int i = 0; i < 2; ++i) {
+    ay_write(rig, 13, 9);
+    EXPECT_EQ(psg_take_env_shape_written(&rig.dev), 1);
+    EXPECT_EQ(psg_take_env_shape_written(&rig.dev), 0);
+  }
+  std::vector<uint8_t> taken(rig.dev.state_size(rig.dev.self));
+  std::vector<uint8_t> pending(rig.dev.state_size(rig.dev.self));
+  ay_write(rig, 13, 9);
+  rig.dev.save(rig.dev.self, pending.data());
+  psg_take_env_shape_written(&rig.dev);
+  rig.dev.save(rig.dev.self, taken.data());
+  EXPECT_EQ(pending, taken);
+}
+
 // The envelope rate in datasheet terms (GI AY-3-8910/8912, p.5-21/5-22): the
 // input clock is counted down by 256, then by the 16-bit envelope period EP,
 // and that drives one 16-state envelope cycle. So one full ramp takes
@@ -275,6 +297,27 @@ std::vector<uint8_t> psg_blob(const Device* dev) {
 // where stepping one clock at a time leaves it, with the output levels
 // unchanged across every skipped stretch. Envelope-heavy programs: every
 // channel follows the envelope, over several shapes and periods.
+// Writing R13 restarts the period too: wherever in a period the retrigger
+// lands, the first step lasts the full 8 x EP us.
+TEST(Psg, EnvelopeRetriggerStartsAFullPeriod) {
+  for (const int before : {10, 300, 700, 790, 803}) {
+    PsgRig rig;
+    make_psg(rig);
+    ay_write(rig, 11, 100);
+    ay_write(rig, 12, 0);
+    ay_write(rig, 13, 0x0D);
+    psg_clocks(rig, before);
+    ay_write(rig, 13, 0x0D);
+    PsgRegs r{};
+    psg_clocks(rig, 799);
+    psg_peek(&rig.dev, &r);
+    EXPECT_EQ(r.env_level, 0) << "after " << before;
+    psg_clocks(rig, 1);
+    psg_peek(&rig.dev, &r);
+    EXPECT_EQ(r.env_level, 1) << "after " << before;
+  }
+}
+
 TEST(Psg, BulkSkipMatchesSingleStepsWithEnvelope) {
   struct Program {
     uint8_t shape;

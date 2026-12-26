@@ -39,10 +39,9 @@ void psg_peek(const Device* dev, PsgRegs* out);
  * bypasses the PPI's AY bus dance; all outputs derive from the file live. */
 void psg_poke_reg(const Device* dev, uint8_t n, uint8_t val);
 void psg_poke_sel(const Device* dev, uint8_t sel);
-/* Restore envelope generator mid-ramp state (SNA v3). half_level: the current
- * envelope LEVEL halved into 0..15 (legacy AmplitudeEnv>>1); direction: 0
- * hold, 1 up, 0xFF down — same encoding as legacy snapshots. */
-void psg_poke_env(const Device* dev, uint8_t half_level, uint8_t direction);
+/* Start the envelope of the shape in R13 from the beginning, as a write to R13
+ * does; psg_poke_reg() does not. */
+void psg_restart_env(const Device* dev);
 
 /* Set one keyboard row's column sense (bit = 0 means pressed). The PPI selects
  * the row via the AY bus; register-14 reads in input mode return
@@ -77,6 +76,10 @@ uint8_t psg_fast_read(const Device* dev, uint8_t kbd_row, uint8_t row_ext);
  * input) since the last call — the host relays it to the KeyboardManager as
  * notify_scanned() for the BufferedUntilRead key-hold mode. */
 uint16_t psg_take_scanned_rows(const Device* dev);
+/* Take (read + clear) whether register 13, the envelope shape, was written
+ * since the last call. Each write restarts the envelope, so a recording must
+ * tell a write from the value just being held. */
+int psg_take_env_shape_written(const Device* dev);
 /* One 1 MHz sound step (tone/noise/envelope/mixer) — the clk.psg tick minus
  * the bus. The Fast audio loop pairs it with the machine's accumulator. */
 void psg_batch_step(const Device* dev);

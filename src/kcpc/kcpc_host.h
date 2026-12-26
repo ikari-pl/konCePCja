@@ -15,14 +15,18 @@
 
 #include "kcpc/kcpc_proto.h"
 
+namespace subcycle {
+class Machine;
+}
+
 namespace kcpc {
 struct WriteOp;  // kcpc_server.h
 }  // namespace kcpc
 
 // Starts the server on the first free port from 6545, unless `enabled` is
 // false ([ipc] binary_port_enabled=0): then no socket is created and no
-// thread starts. Call once the machine is built, so a client that connects at
-// once reads a real machine.
+// thread starts. Call once subcycle_bridge_start() has returned, so a client
+// that connects at once reads a real machine.
 void kcpc_host_start(bool enabled);
 
 // Tells the clients the core is shutting down and joins every server thread.
@@ -47,6 +51,14 @@ void kcpc_service_frame();
 // return the status the request answers with (kcpc_server.h).
 kcpc::Status kcpc_host_machine_info(kcpc::MachineInfo& info);
 kcpc::Status kcpc_host_regs_get(kcpc::Stamp& stamp, kcpc::Regs& regs);
+// For readers outside this port (the text IPC's chip replies, the plotter
+// window): read() copies up to `cost` bytes out of the machine and does
+// nothing else, for it may run on the frame runner. An IPC event command,
+// which already runs there, reads at once. kInternal, and no call, when no
+// machine is built.
+kcpc::Status kcpc_host_read_machine(
+    std::size_t cost,
+    const std::function<void(const subcycle::Machine&)>& read);
 kcpc::Status kcpc_host_mem_info(kcpc::MemInfo& info);
 kcpc::Status kcpc_host_mem_read(const kcpc::MemReadRequest& request,
                                 kcpc::Stamp& stamp, std::uint8_t* dst);

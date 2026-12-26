@@ -5,6 +5,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <iterator>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -93,6 +97,16 @@ TEST(DiscToolsListing, NeverListedIsAlwaysStale) {
   DiscToolsMediaKey const never{-1, 0};
   EXPECT_TRUE(disc_tools_listing_stale(never, {0, 0}));
   EXPECT_TRUE(disc_tools_listing_stale(never, {1, 0}));
+}
+
+// ── ASIC sprites ─────────────────────────────────────────────────────────────
+
+TEST(AsicSprites, AreDrawnWhenTheyHaveASizeBothWays) {
+  EXPECT_FALSE(asic_sprite_drawn(0, 0));
+  EXPECT_FALSE(asic_sprite_drawn(1, 0));
+  EXPECT_FALSE(asic_sprite_drawn(0, 4));
+  EXPECT_TRUE(asic_sprite_drawn(1, 1));
+  EXPECT_TRUE(asic_sprite_drawn(4, 2));
 }
 
 // ── Toast placement ─────────────────────────────────────────────────────────
@@ -199,8 +213,9 @@ TEST(OptionsRevertPlan, StyleAndKeymapPreviewsAreUndoneToo) {
 // on the main thread while Settings is open (a check's time, a skip, a
 // consent answer), and the snapshot taken when Settings opened is older.
 TEST(OptionsRevertSettings, KeepsTheLiveUpdateSettings) {
-  t_CPC live;
-  t_CPC saved;
+  // static, so zeroed first, as the program's own settings are.
+  static t_CPC live;
+  static t_CPC saved;
   saved.model = 2;
   saved.updates = {update::Consent::NotAsked, "", 100, 1};
   live.model = 3;  // an edit Cancel must undo
@@ -213,4 +228,49 @@ TEST(OptionsRevertSettings, KeepsTheLiveUpdateSettings) {
   EXPECT_EQ("6.11.0", live.updates.skipped);
   EXPECT_EQ(int64_t{200}, live.updates.last_check);
   EXPECT_EQ(2, live.updates.launches);
+}
+
+// Settings copies the whole t_CPC, also one that was never a global: none of
+// it may be whatever the memory held.
+TEST(OptionsRevertSettings, ANewCpcHoldsNoLeftovers) {
+  alignas(t_CPC) unsigned char memory[sizeof(t_CPC)];
+  std::fill(std::begin(memory), std::end(memory), std::uint8_t{0xAA});
+  t_CPC* const cpc = new (memory) t_CPC;
+  EXPECT_EQ(0u, cpc->model);
+  EXPECT_FALSE(cpc->phazer_pressed);
+  EXPECT_FALSE(cpc->scr_is_ogl);
+  EXPECT_FALSE(cpc->snd_ready);
+  EXPECT_EQ(0u, cpc->driveA.zip_index);
+  EXPECT_EQ(nullptr, cpc->InputMapper);
+  cpc->~t_CPC();
+}
+
+// The rest of the program goes on while Settings is open. What it changed is
+// not an edit to undo.
+TEST(OptionsRevertSettings, UndoesEditsAndLeavesTheRestOfTheMachineAlone) {
+  t_CPC saved;
+  saved.model = 2;
+  saved.scr_tube = 0;
+  saved.crtc_type = -1;
+  saved.joysticks = 1;
+  t_CPC live = saved;
+  live.model = 3;
+  live.scr_tube = 1;
+  live.crtc_type = 2;
+  live.joysticks = 0;
+  live.paused = !saved.paused;
+  live.driveB.file = "new.dsk";
+  live.rom_file[5] = "new.rom";
+  live.mru_snaps = {"new.sna"};
+
+  options_revert_settings(live, saved);
+
+  EXPECT_EQ(2u, live.model);
+  EXPECT_EQ(0u, live.scr_tube);
+  EXPECT_EQ(-1, live.crtc_type);
+  EXPECT_EQ(1, live.joysticks);
+  EXPECT_NE(saved.paused, live.paused);
+  EXPECT_EQ("new.dsk", live.driveB.file);
+  EXPECT_EQ("new.rom", live.rom_file[5]) << "the window restores slots itself";
+  EXPECT_EQ(std::vector<std::string>{"new.sna"}, live.mru_snaps);
 }

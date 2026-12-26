@@ -38,6 +38,10 @@ bool subcycle_bridge_active();
 // BufferedUntilRead).
 uint16_t subcycle_bridge_scanned_key_rows();
 
+// Take (read + clear) whether the PSG's envelope shape was written since the
+// last call. Frame runner only; for the YM recorder.
+bool subcycle_bridge_take_env_shape_written();
+
 /* Sub-cycle FDC drive activity LEDs: lit for the unit the last command selected
  * while the motor latch is on (mirrors the legacy FDC.led surface for the
  * status bar). Both false when the bridge is inactive. */
@@ -66,12 +70,28 @@ void subcycle_bridge_write_back_discs();
  * thread may read (the quit dialog does, beside driveAltered()). */
 bool subcycle_bridge_ide_altered();
 
+/* Machine held: fits the Symbiface IDE images g_symbiface names now (the
+ * board was switched on after the machine was built). A drive that has its
+ * image already keeps it. False: `failed` names an image that was not fitted.
+ */
+bool subcycle_bridge_attach_ide(std::string& failed);
+
 /* Run one emulated frame: rows[16] is the published keyboard matrix (bit
  * clear = pressed); dst receives the picture (scaled blit, may be null);
- * limit paces to the 50 Hz wall clock with drift correction. Returns the
- * frame's interleaved stereo s16 44 100 Hz samples. */
+ * limit paces it to real time with drift correction: this call only works out
+ * when the frame is due, and subcycle_bridge_pace() waits for that. Returns
+ * the frame's interleaved stereo s16 44 100 Hz samples. */
 const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
                                                   HostSurface* dst, bool limit);
+
+/* Whether the last frame ran to its end: false when a breakpoint cut it short
+ * and its picture is half this frame's, half the last one's. */
+bool subcycle_bridge_frame_whole();
+
+/* Wait until the last frame is due (at once after an unpaced one). Separate
+ * from the frame so that its picture and sound are handed over first instead
+ * of sitting out the wait. Frame runner only. */
+void subcycle_bridge_pace();
 
 /* The pacer's report on the last subcycle_bridge_frame() call. Late: the frame
  * finished more than one 50 Hz period after its deadline, so the emulation
@@ -97,6 +117,14 @@ uint64_t subcycle_bridge_take_sleep_ticks();
 /* Re-blit the CURRENT framebuffer without running a frame (IPC "repaint"). */
 void subcycle_bridge_repaint(HostSurface* dst);
 
+/* Around a save the user asked for, under a lease: _begins once the bytes are
+ * copied out, so that the disc no longer counts as unsaved (a write made while
+ * the file is written does again) - true when it did; _failed when the file
+ * was not written. The disc's own file still gets the writes when the disc
+ * leaves the drive. */
+bool subcycle_bridge_disc_save_begins(uint8_t unit);
+void subcycle_bridge_disc_save_failed(uint8_t unit);
+
 /* Media hot-swap. Thread-safe: callable from the main/UI thread
  * while the emulation runs — the swap is deferred and applied by the Z80
  * thread at the next frame boundary (the FDC's media is live wiring; it must
@@ -110,12 +138,15 @@ void subcycle_bridge_repaint(HostSurface* dst);
  * again. Each drive and the deck hold one queued swap of their own.
  * `saves_seen` is subcycle_bridge_disc_saves() from before the bytes were
  * read: a disc saved since may have been this file, which is then read again
- * when the swap is applied. No-ops when the engine is inactive. */
+ * when the swap is applied. `as_read` is disc_file_stamp(path) from before the
+ * bytes were read (null: taken now). No-ops when the engine is inactive. */
+struct DiscFileStamp;  // disc_save.h
 uint64_t subcycle_bridge_disc_saves();
 void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
                                   uint8_t unit = 0, std::string path = {},
                                   std::string archive_entry = {},
-                                  uint64_t saves_seen = UINT64_MAX);
+                                  uint64_t saves_seen = UINT64_MAX,
+                                  const DiscFileStamp* as_read = nullptr);
 void subcycle_bridge_eject_media(uint8_t unit = 0);
 // Apply a queued insert/eject now. Safe only while the Z80 thread is
 // idle (hold CpcPauseLease). IPC disk eject uses this so the next
@@ -215,12 +246,25 @@ const Device* subcycle_bridge_fdc();
 void subcycle_bridge_silicon_disc_copy_out(uint8_t* dst);
 void subcycle_bridge_silicon_disc_copy_in(const uint8_t* src);
 
+/* A session replay runs on the Silicon Disc contents it was recorded with.
+ * set_aside() copies the user's before they are loaded; put_back() gives them
+ * back when the replay is over, and does nothing when none are set aside.
+ * subcycle_bridge_keep_silicon_disc() puts them back too, so the replay's
+ * never reach the file; copy_in() makes new contents the user's. The caller
+ * holds the machine still, or is the frame runner between two frames. */
+void subcycle_bridge_silicon_disc_set_aside();
+void subcycle_bridge_silicon_disc_put_back();
+
 /* Fits the Silicon Disc on the running board, or takes it out (beads-t9vs),
  * and sets g_silicon_disc.enabled to match. Fitted, the board's banks 4-7
  * get g_silicon_disc.data (allocated here); taken out, the board's copy goes
  * back to it first, as the battery keeps it. The caller holds the machine
  * still and alone (CpcPauseLease::change_alone): the CPU banks that RAM. */
 void subcycle_bridge_silicon_disc_fit(bool on);
+/* The battery: a fitted Silicon Disc's contents, to the file they are kept in
+ * (silicon_disc_keep_in()). Taking the disc out and subcycle_bridge_stop() do
+ * it too; an exit calls it once the frame runner is gone. */
+void subcycle_bridge_keep_silicon_disc();
 
 // --- Run-tier policy (F9, beads-3wyl; user decision 2026-07-10) -----------
 // Auto = RunTier::Fast, dropping to Wake for as long as the debugger is
@@ -281,6 +325,11 @@ void subcycle_bridge_bench_request();
 int subcycle_bridge_bench_fps(int tier);
 // Tier index currently being sampled (0..3), or -1 when idle/done.
 int subcycle_bridge_bench_running();
+// Requested, but no sample taken yet: the machine is paused, or its CPU waits
+// for an M4 download.
+bool subcycle_bridge_bench_waiting();
+// Tests: end it here, or it goes on in the next test's machine.
+void subcycle_bridge_bench_drop_for_test();
 
 /* Frame-boundary sync: legacy breakpoint/watchpoint lists -> probe
  * comparators; machine registers -> the legacy view struct; a latched probe
@@ -357,6 +406,13 @@ void subcycle_bridge_write_regs(const Z80Regs& values, uint32_t fields);
  * has fetched that opcode and not run it, so its own PC is one further).
  * Call with the machine not being clocked. */
 Z80Regs subcycle_bridge_shown_regs();
+
+/* The registers between two instructions, for a snapshot's header: any other
+ * emulator starts the instruction at PC from its first byte. A machine parked
+ * inside an instruction runs it to its end (as subcycle_bridge_write_regs()
+ * does); one stopped on a breakpoint is not moved and reports that address.
+ * Hold a pause lease (Z80 idle) around the call. */
+Z80Regs subcycle_bridge_settled_regs();
 
 /* A step that walks onto a breakpoint at `addr` (the machine stopped at the
  * instruction boundary before it): clock the machine through that opcode's

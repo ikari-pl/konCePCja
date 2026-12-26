@@ -95,8 +95,12 @@ void ga_advance(const Device* dev, uint64_t skipped_cycles);
  * in the Z80 batch driver (the quantiser/Tw rules) and pure phase math for
  * anything else. */
 
-/* One HSYNC rising edge: latch the requested screen mode. */
+/* One HSYNC rising edge: the count to the screen mode's latch begins. */
 void ga_batch_hsync_rise(const Device* dev);
+/* One character after the rise, at its HSYNC level: takes the requested mode
+ * where the monitor sync ends. Returns whether the latch is still to come;
+ * until the next rise after that, further calls do nothing. */
+int ga_batch_sync_char(const Device* dev, int hsync);
 /* One HSYNC falling edge (HSYNC end): advance the 52-line raster counter,
  * deferring its fixed interrupt to the ASIC PRI when active. The physical
  * Gate Array clocks R52 at HSYNC end, not at HSYNC start. */

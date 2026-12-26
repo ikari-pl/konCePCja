@@ -884,6 +884,46 @@ TEST_P(KeyboardModifiersTest, ShiftPressedUnderAHeldKeyLasts) {
   EXPECT_TRUE(is_pressed(matrix, KEY_W));
 }
 
+// A joystick contact is no key press: SHIFT held for a game stays held.
+TEST_P(KeyboardModifiersTest, AJoystickLeavesShiftAlone) {
+  InputMapper mapper(&CPC);
+  for (CPC_KEYS const contact : {CPC_J0_LEFT, CPC_J0_FIRE1, CPC_J1_UP}) {
+    CPCScancode const joystick = mapper.CPCscancodeFromCPCkey(contact);
+    down(KEY_SHIFT);
+    down(joystick);
+    EXPECT_EQ(modifiers(), 1);
+    EXPECT_TRUE(is_pressed(matrix, joystick));
+    up(joystick);
+    EXPECT_EQ(modifiers(), 1);
+    up(KEY_SHIFT);
+    EXPECT_EQ(modifiers(), 0);
+    EXPECT_TRUE(is_released(matrix, joystick));
+  }
+  applyKeypressDirect(KEY_SHIFT, matrix, true);
+  applyKeypressDirect(mapper.CPCscancodeFromCPCkey(CPC_J0_UP), matrix, true);
+  EXPECT_EQ(modifiers(), 1);
+}
+
+// '1' then '!' on the same key, before the first release was let through: the
+// second press is not lifted by it.
+TEST_F(KeyboardManagerTest, RepressWithAnotherShiftStateStaysDown) {
+  KeyboardSupportMode const saved = CPC.keyboard_support_mode;
+  for (KeyboardSupportMode const mode : {KeyboardSupportMode::BufferedUntilRead,
+                                         KeyboardSupportMode::Min2Frames}) {
+    setMode(mode);
+    km.handle_keydown(KEY_A, matrix);
+    km.handle_keyup(KEY_A, matrix, true, 0);
+    km.handle_keydown(KEY_A | MOD_CPC_SHIFT, matrix);
+    km.notify_scanned(scancode_line(KEY_A));
+    km.update(matrix, 5);
+    EXPECT_TRUE(is_pressed(matrix, KEY_A));
+    km.handle_keyup(KEY_A | MOD_CPC_SHIFT, matrix, true, 5);
+    km.update(matrix, 10);
+    EXPECT_TRUE(is_released(matrix, KEY_A));
+  }
+  CPC.keyboard_support_mode = saved;
+}
+
 // The window thread presses keys while the frame runner reports scans and
 // lets releases go. Nothing may be lost: at the end every key is up. (Under
 // ThreadSanitizer this is also the check that the two are kept apart.)

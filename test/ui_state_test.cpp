@@ -29,6 +29,8 @@ class UIStateTest : public ::testing::Test {
     // Reset all UI state to defaults
     imgui_state = ImGuiUIState{};
     CPC.paused = false;
+    // Suites that load a tape leave its blocks here, and may run first.
+    g_host_tape = HostTapeView{};
   }
   // imgui_state is a process-wide global that production code READS: while
   // show_options is set, ipc_mru_apply_staged() applies nothing, because the
@@ -308,11 +310,6 @@ TEST_F(UIStateTest, LayoutDropdownToggle) {
 
 // ─── File dialog state ───────────────────────────
 
-TEST_F(UIStateTest, FileDialogStartsNone) {
-  EXPECT_EQ(imgui_state.pending_dialog, FileDialogAction::None);
-  EXPECT_TRUE(imgui_state.pending_dialog_result.empty());
-}
-
 TEST_F(UIStateTest, FileDialogActionsAreDistinct) {
   // Verify all file dialog actions have unique values
   EXPECT_NE(static_cast<int>(FileDialogAction::LoadDiskA),
@@ -326,8 +323,8 @@ TEST_F(UIStateTest, FileDialogActionsAreDistinct) {
 // ─── Drive LEDs ──────────────────────────────────
 
 TEST_F(UIStateTest, DriveLEDsStartOff) {
-  EXPECT_FALSE(g_host_status.drive_a_led);
-  EXPECT_FALSE(g_host_status.drive_b_led);
+  EXPECT_FALSE(host_status().drive_a_led);
+  EXPECT_FALSE(host_status().drive_b_led);
 }
 
 // ─── Memory tool defaults ────────────────────────

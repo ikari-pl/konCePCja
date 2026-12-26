@@ -36,6 +36,11 @@ const byte* cartridge_paged = nullptr;  // ...and that image
 
 // Makes `image` (`pages` pages) the cartridge and rebuilds the page table.
 void cartridge_init(std::unique_ptr<byte[]> image, dword pages) {
+  // The board goes on using the outgoing image until the new one is attached,
+  // and a debugger window may be reading through it: it lives until the next
+  // cartridge.
+  static std::unique_ptr<byte[]> outgoing;
+  outgoing = std::move(pbCartridgeImage);
   pbCartridgeImage = std::move(image);
   cartridge_pages = pages;
   cartridge_paged = pbCartridgeImage.get();

@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include "recording_file.h"
+
 // konCePCja Session Recording (.ksr format)
 //
 // File layout:
@@ -51,9 +53,15 @@ class SessionRecorder {
   bool start_recording(const std::string& path, const std::string& snap_path);
   void record_event(SessionEventType type, uint16_t data = 0);
   void record_frame_sync();
+  // One frame's keyboard matrix (16 rows): the rows that changed since the
+  // last frame of this recording, all of them on its first frame.
+  void record_keys(const uint8_t* rows);
+  // Ends the recording. False when none was running or its file is not whole
+  // (see error()).
   bool stop_recording();
 
-  // Playback
+  // Playback. The embedded snapshot is written to a temporary file of its own,
+  // named in snap_path_out; the caller removes it.
   bool start_playback(const std::string& path, std::string& snap_path_out);
   // Get next event for current frame. Returns false when no more events this
   // frame.
@@ -68,6 +76,9 @@ class SessionRecorder {
   uint32_t event_count() const { return event_count_; }
   uint32_t total_frames() const { return total_frames_; }
   const std::string& path() const { return path_; }
+  // Why the last recording's file is incomplete; empty when it is whole.
+  // Kept after stop_recording() until the next start_recording().
+  const std::string& error() const { return error_; }
 
  private:
   SessionState state_ = SessionState::IDLE;
@@ -78,6 +89,12 @@ class SessionRecorder {
 
   // Recording state
   FILE* rec_file_ = nullptr;
+  RecordingFile out_;
+  std::string error_;
+  uint8_t prev_rows_[16] = {0};
+  bool have_prev_rows_ = false;
+
+  void write(const void* data, size_t size);
 
   // Playback state
   std::vector<SessionEvent> events_;  // all events loaded at once
@@ -96,9 +113,17 @@ enum class SessionStart : std::uint8_t {
   SnapshotFailed,  // the snapshot was not written, or not loaded
   SessionFailed,   // the .ksr file, or a session already in progress
 };
-// Saves a snapshot to `path`.sna and records to `path`.
+// Records to `path`, starting with a snapshot of the machine inside it.
 SessionStart session_start_recording(const std::string& path);
-// Loads the snapshot in `path` and replays its events.
+// Loads the snapshot in `path` and replays its events. A fitted Silicon Disc
+// has the recorded contents until the replay ends, then the user's again.
 SessionStart session_start_playback(const std::string& path);
 // Ends the recording or the replay. False when the machine could not be held.
+// A recording that was not written whole has g_session.error() set.
 bool session_stop();
+// Ends a replay whose machine is reset or replaced: the keys left in it belong
+// to the program that is gone. The caller holds the machine still.
+void session_end_playback();
+// What the end of every replay owes the user: no key left down whose recorded
+// release will not come, and their own Silicon Disc.
+void session_give_back_machine();

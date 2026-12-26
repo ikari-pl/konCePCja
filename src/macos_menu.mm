@@ -40,6 +40,7 @@ enum BridgeKind {
   BK_PALETTE,
   BK_FILEDLG,   // payload = FileDialogAction int
   BK_WINDOW,    // payload = index into koncpc_window_menu_items()
+  BK_HELP,      // payload = index of a Help entry (menu_bridge.h)
   BK_SCALE,     // payload = scale index
   BK_RENDERER,  // payload = video_plugin index
 };
@@ -86,6 +87,9 @@ static NSString* const kKoncpcActionItem = @"koncpc.action-item";
       break;
     case BK_PALETTE:
       koncpc_open_command_palette();
+      break;
+    case BK_HELP:
+      koncpc_help_open(payload);
       break;
     case BK_FILEDLG:
       koncpc_request_file_dialog(payload);
@@ -168,7 +172,7 @@ static NSString* const kKoncpcActionItem = @"koncpc.action-item";
                    ? YES
                    : NO;
       }
-      return bridge_kind([item tag]) == BK_ABOUT ? YES : NO;
+      return bridge_kind([item tag]) == BK_ABOUT || bridge_kind([item tag]) == BK_HELP ? YES : NO;
     }
 #endif
   }
@@ -473,6 +477,18 @@ static void koncpc_install_emulator_menu(NSMenu* mainMenu) {
     }
 #endif
   }
+
+#ifdef KONCPC_MODERN_UI
+  // ── Help ── last, after Window.
+  {
+    NSMenu* m = make_submenu(mainMenu, @"Help");
+    for (int i = 0; i < koncpc_help_item_count(); i++) {
+      add_bridge_item(m, target, [NSString stringWithUTF8String:koncpc_help_item_label(i)], BK_HELP,
+                      i);
+    }
+    [NSApp setHelpMenu:m];
+  }
+#endif
 
 #ifndef KONCPC_MODERN_UI
   // The bridge items left out above leave doubled, leading or trailing

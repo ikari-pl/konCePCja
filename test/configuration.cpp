@@ -6,9 +6,11 @@
 #include "amdrum.h"
 #include "amx_mouse.h"
 #include "drive_sounds.h"
+#include "file_size_limit.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
+#include "m4board.h"
 #include "serial_interface.h"
 #include "silicon_disc.h"
 #include "slotshandler.h"
@@ -26,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 // TODO(cpitrat): Cleaner way to handle this
 extern char chAppPath[_MAX_PATH + 1];
@@ -67,8 +70,11 @@ class ConfigurationTest : public testing::Test {
     ASSERT_NE(f, nullptr);
     fclose(f);
 #else
-    char tmpFilename[] = "test/.koncepcja_tmp_XXXXXX";
-    int fd = mkstemp(tmpFilename);
+    // Not the source tree: it need not be writable for who runs the tests.
+    std::string tmpFilename =
+        (std::filesystem::temp_directory_path() / "koncepcja_tmp_XXXXXX")
+            .string();
+    int fd = mkstemp(tmpFilename.data());
     ASSERT_GE(fd, 0);
     close(fd);
 #endif
@@ -279,12 +285,84 @@ TEST_F(ConfigurationTest, saveToFileGeneratesFromScratchWhenNothingWasParsed) {
       readFile(getTmpFilename(0)));
 }
 
+// Paths hold anything: a value must come back as it went in, and leave the
+// other lines alone.
+TEST_F(ConfigurationTest, EveryValueSurvivesASaveAndALoad) {
+  const std::string values[] = {"/m/Games #1/a.dsk",
+                                "/m/G#1/x.dsk",
+                                "a=b=c",
+                                "# hash",
+                                "#hash",
+                                "=equals",
+                                " blank around ",
+                                "tab\there",
+                                "\"quoted\"",
+                                "say \"hi\" #2",
+                                "plain",
+                                "\"",
+                                "ends with #"};
+  int n = 0;
+  for (const std::string& value : values)
+    configuration_.setStringValue("file", "k" + std::to_string(n++), value);
+  // Twice: written from scratch, then over the lines of the file.
+  for (unsigned int round = 0; round < 2; ++round) {
+    ASSERT_TRUE(configuration_.saveToFile(getTmpFilename(round)));
+    configuration_ = config::Config();
+    configuration_.parseFile(getTmpFilename(round));
+    n = 0;
+    for (const std::string& value : values) {
+      const std::string key = "k" + std::to_string(n++);
+      EXPECT_EQ(value, configuration_.getStringValue("file", key, "GONE"));
+      configuration_.setStringValue("file", key, value);
+    }
+  }
+}
+
+TEST_F(ConfigurationTest, AValueWithAHashFirstSurvivesABlankBeforeIt) {
+  configuration_.parseString("[file]\nkey = old # note\n");
+  configuration_.setStringValue("file", "key", "#work/a.dsk");
+  configuration_.saveToFile(getTmpFilename(0));
+  EXPECT_EQ("[file]\nkey = \"#work/a.dsk\" # note\n",
+            readFile(getTmpFilename(0)));
+  config::Config reloaded;
+  reloaded.parseFile(getTmpFilename(0));
+  EXPECT_EQ("#work/a.dsk", reloaded.getStringValue("file", "key", "GONE"));
+}
+
+TEST_F(ConfigurationTest, AnotherValueInALineWithAHashKeepsNothingOfTheOld) {
+  configuration_.parseString("[file]\nmru=/m/G#1/x.dsk # last\nnone= # note\n");
+  EXPECT_EQ("/m/G#1/x.dsk", configuration_.getStringValue("file", "mru", ""));
+  EXPECT_EQ("-", configuration_.getStringValue("file", "none", "-"));
+  configuration_.setStringValue("file", "mru", "/m/b.dsk");
+  configuration_.setStringValue("file", "none", "1");
+  configuration_.saveToFile(getTmpFilename(0));
+  EXPECT_EQ("[file]\nmru=/m/b.dsk # last\nnone= 1 # note\n",
+            readFile(getTmpFilename(0)));
+}
+
+TEST_F(ConfigurationTest, AFailedSaveLeavesTheFileAsItWas) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  const std::string text = "[system]\nmodel=2\n";
+  std::ofstream(getTmpFilename(0)) << text;
+  configuration_.parseString(text);
+  configuration_.setStringValue("file", "long", std::string(5000, 'x'));
+  {
+    const ScopedFileSizeLimit full(1024);
+    ASSERT_TRUE(full.active());
+    EXPECT_FALSE(configuration_.saveToFile(getTmpFilename(0)));
+  }
+  EXPECT_EQ(text, readFile(getTmpFilename(0)));
+}
+
 #ifndef _MSC_VER
 // POSIX-only: chmod with S_IRUSR/S_IRGRP/S_IROTH not available on MSVC
 TEST_F(ConfigurationTest, saveToNonWritableFile) {
   // Make a non-writable config file
   auto configFileName = getTmpFilename(0);
   ASSERT_EQ(0, chmod(configFileName.c_str(), S_IRUSR | S_IRGRP | S_IROTH));
+  if (access(configFileName.c_str(), W_OK) == 0) {
+    GTEST_SKIP() << "root may write any file, whatever its mode";
+  }
   std::string initalConfig = "[system]\nmodel=42\n";
   configuration_.parseString(initalConfig);
 
@@ -395,6 +473,21 @@ TEST_F(ConfigurationTest, joyToKeysRefusesEmulatorCommands) {
             CPC.joy_to_keys[4]);
 }
 
+// Settings and the board index their ROM tables with it.
+TEST_F(ConfigurationTest, AnM4RomSlotThatIsNoneIsTheDefault) {
+  const int saved = g_m4board.rom_slot;
+  const std::pair<int, int> slots[] = {
+      {-1, 6}, {0, 0}, {31, 31}, {32, 6}, {64, 6}};
+  for (const auto& [stored, read] : slots) {
+    std::ofstream(getTmpFilename(0))
+        << "[peripheral]\nm4_rom_slot=" << stored << "\n";
+    t_CPC CPC;
+    loadConfiguration(CPC, getTmpFilename(0));
+    EXPECT_EQ(read, g_m4board.rom_slot) << stored;
+  }
+  g_m4board.rom_slot = saved;
+}
+
 // Every key loadConfiguration reads, saveConfiguration must write back. Five
 // did not — vsync, run_tier, lightgun, silicon_disc and max_stack_size were
 // read at boot and then deleted by the next save, so setting any of them
@@ -405,6 +498,7 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
   configFile << "# a hand-written note\n"
              << "[system]\n"
              << "model=2\n"
+             << "crtc_type=0\n"
              << "run_tier=2\n"
              << "silicon_disc=1\n"
              << "a_key_from_a_newer_build=keep me\n"
@@ -423,6 +517,8 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
   config::Config saved;
   saved.parseFile(getTmpFilename(1));
   EXPECT_EQ(0, saved.getIntValue("video", "vsync", 1)) << "vsync was dropped";
+  EXPECT_EQ(0, saved.getIntValue("system", "crtc_type", -1))
+      << "crtc_type was dropped";
   EXPECT_EQ(2, saved.getIntValue("system", "run_tier", 0))
       << "run_tier was dropped";
   EXPECT_EQ(2, saved.getIntValue("input", "lightgun", 0))

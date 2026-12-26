@@ -49,7 +49,9 @@ half of C) can be independently input or output, set by the control register.
   - bit 1: **Port B** direction — 1 = input
   - bit 0: **Port C lower** (bits 0..3) — 1 = input
   - **Side effect** (real 8255): a mode-set command **clears all output latches**
-    (portA = portB = portC = 0). Modeled.
+    (portA = portB = portC = 0). Modeled. The 6128+ ASIC's PPI (`ppi_set_plus`)
+    keeps them, and its Port B reads the inputs even when set as an output: the two
+    tests CRTC-detection code uses to tell a Plus.
   - CPC firmware programs **0x82** = Port A output, Port B input, Port C output.
 
 - **bit 7 = 0 — bit set/reset (BSR)**: set or clear one bit of Port C.

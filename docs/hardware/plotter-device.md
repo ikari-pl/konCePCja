@@ -41,16 +41,27 @@ is real so ENQ answers are honest).
 
 ## 3. HP-GL parser (V1 command set = the legacy oracle's)
 
-7-bit ASCII (`byte & 0x7F`). Two-letter mnemonics, comma/space-separated
-numeric parameters, terminated by `;` or the next mnemonic. State machine
-carried verbatim from the proven legacy parser:
+7-bit ASCII (`byte & 0x7F`). Two-letter mnemonics; commas, spaces or a sign
+(`10-20`) separate the numeric parameters; `;` or the first letter of the next
+mnemonic ends an instruction. Separators are also allowed before and between
+the two letters. The parser is the host's `HpglPlotter` (`src/plotter.cpp`),
+flattened; both take the parameter format, the clipping and the layout of
+labels from `src/hw/plotter_page.h`:
 
 - Motion: `PU` `PD` `PA` `PR` (pen up/down, absolute/relative moves — each
   coordinate pair emits a Line segment when the pen is down)
-- Geometry: `CI` (circle) `AA` `AR` (arcs) `EA` `ER` (edge rectangles)
-- Pen/line: `SP` (select 0–2) `LT` (line type −1 solid, 0–6 patterns)
+- Geometry: `CI` (circle) `AA` `AR` (arcs; more than one turn is stored as one,
+  the pen still ends where the whole sweep takes it) `EA` `ER` (edge rectangles)
+- Pen/line: `SP` (select 0–2) `LT` (line type: none = solid, 0 = dots at the
+  points plotted, 1–6 = patterns, 7–127 = no change; then the length of one
+  pattern in % of the distance P1–P2, 4 if left out). A segment carries its
+  type and that length; the SVG and the preview draw the dashes (`PlotDasher`),
+  and a pattern runs on into the next segment that starts where one ended
 - Labels: `LB…terminator` (default ETX $03), `DT` (redefine terminator),
-  `SI` (char size, cm) `DI` (label direction)
+  `SI` (char size, cm) `DI` (label direction). CR returns to the start of the
+  line, LF moves a line (two character heights) down, BS a character back; the
+  text on each side becomes a segment of its own. Other control characters
+  print nothing
 - Setup: `IN` (initialize) `DF` (defaults) `IP` (P1/P2) `SC` (user scaling)
   `IW` (clip window)
 - Device control `ESC.` sequences (`ESC.(`, `ESC.)`, `ESC.I`, `ESC.@` …):
@@ -58,9 +69,13 @@ carried verbatim from the proven legacy parser:
   sends them; they configure handshake modes the in-band XON/XOFF already
   covers).
 
-Geometry: plotter units, 0.025 mm; hard-clip 0,0–10365,7962 (A4 landscape);
-`SC` maps user coordinates onto the P1/P2 window; `IW` clips. All carried
-from the legacy implementation, which is the segment-level oracle.
+Geometry: plotter units, 0.025 mm; hard-clip 0,0–10900,7650 (A4 landscape).
+P1 is 250,279 and P2 10250,7479 at power on, after `IN` and after an `IP`
+without parameters. `SC` maps user coordinates onto the rectangle P1–P2;
+relative distances (`PR`, `ER`, `AR`) scale with it. Segments are stored
+clipped to the `IW` window and the hard-clip limits, a label by the characters
+that would start outside; a window with its corners swapped plots nothing.
+Source: HP 7470A Interfacing and Programming Manual (07470-90001), ch. 1–5.
 
 ## 4. Response protocol
 
@@ -72,9 +87,12 @@ included):
 | Query | Response (legacy oracle, byte-exact) |
 |-------|--------------------------------------|
 | `OS;` | `16\r` (Ready; bit3 Initialized not modeled — oracle constant) |
-| `OD;` | `0,0,10300,7650\r` |
+| `OD;` | `0,0,10900,7650\r` |
 | `OI;` | `7470A\r` |
 | ENQ   | free-space decimal + `\r` (§2) |
+
+A query is answered when it ends: at `;`, the next mnemonic, CR, LF or `:`.
+The text of a label is no query.
 
 ## 5. Logical state (snapshot)
 
@@ -84,7 +102,9 @@ command buffer, input buffer contents, UART shift state, response queue —
 AND the accumulated segment list (the page IS plotter state: a plot in
 progress survives a snapshot round-trip mid-line). Segment list serializes
 as count + fixed-width records; `state_size` is therefore dynamic, which
-the Device contract already supports (`state_size(self)`).
+the Device contract already supports (`state_size(self)`). Byte 0 of the
+blob is its format, 3 now; format 2, without the line pattern length and the
+size of label characters, still loads.
 
 ## 6. Host API
 
@@ -101,7 +121,9 @@ void   plotter_set_plugged(const Device* dev, int on);
 
 Host-side SVG/PNG export walks `plotter_segments()`; the existing
 `plotter.cpp` exporter relocates to the UI layer, reading Device truth. A
-`page rev` counter in the peek lets the preview cache redraws.
+`page rev` counter in the peek lets the preview cache redraws. The host reads
+the page only between two frames (`src/plotter_view.h`): the Device appends to
+it while a frame runs.
 
 ## 7. Acid tests
 

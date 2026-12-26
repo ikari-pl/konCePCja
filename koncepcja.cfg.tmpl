@@ -2,6 +2,9 @@
 #
 # konCePCja configuration file.
 #
+# A '#' after a blank starts a comment. Put a value that holds one in double
+# quotes: file="/games/Disc #1.dsk" ("" is a quote inside them).
+#
 [system]
 # model
 #   0: CPC464
@@ -9,6 +12,10 @@
 #   2: CPC6128
 #   3: CPC6128+
 model=2
+# crtc_type: the video chip fitted
+#   -1: the one the model came with
+#   0-3: that type, for every model
+crtc_type=-1
 # jumpers
 #   Hardware CPC jumpers. Specify screen refresh rate and manufacturer
 #   Edit at your own risk
@@ -59,41 +66,44 @@ boot_time=42
 
 [video]
 # scr_scale
-#   The scale factor to apply to the CPC screen.
-#    1 = 384x270
-#    2 = 768x540
-#    3 = 1152x810
-#    4 = 1536x1080
-#    5 = 1920x1350
-#    6 = 2304x1620
-#    7 = 2688x1890
-#    8 = 3072x2160
+#   The size of the window, as a multiple of the CPC screen.
+#    0 = fit: the window keeps the size you give it
+#    1 = 1x
+#    2 = 1.5x
+#    3 = 2x
+#    4 = 3x
 scr_scale=2
 # scr_preserve_aspect_ratio
 #   Whether to preserve the aspect ratio or to stretch to the monitor size when in fullscreen.
 scr_preserve_aspect_ratio=1
 # scr_style
-#   0: Half size with hardware flip
-#   1: Double size with hardware flip
-#   2: Half size
-#   3: Double size
-#   4: Super eagle
-#   5: Scale2x
-#   6: Advanced Scale2x
-#   7: TV 2x
-#   8: Software bilinear
-#   9: Software bicubic
-#  10: Dot matrix
-#  11: OpenGL scaling
+#   How the picture is drawn (koncepcja --list-plugins prints this list). The
+#   (SDL) styles need no GPU device.
+#    0 = Direct
+#    1 = Direct double
+#    2 = Half size
+#    3 = Double size
+#    4 = Super eagle
+#    5 = Scale2x
+#    6 = Advanced Scale2x
+#    7 = TV 2x
+#    8 = Software bilinear
+#    9 = Software bicubic
+#    10 = Dot matrix
+#    11 = Direct (SDL)
+#    12 = Super eagle (SDL)
+#    13 = Scale2x (SDL)
+#    14 = TV 2x (SDL)
+#    15 = Bilinear (SDL)
+#    16 = Bicubic (SDL)
+#    17 = CRT Basic
+#    18 = CRT Full
+#    19 = CRT Lottes
+#    20 = Advanced Scale2x (SDL)
+#    21 = Dot matrix (SDL)
 scr_style=1
-# scr_oglfilter
-#   0: OpenGL filter inactive
-#   1: OpenGL filter active
-#   Useful only if openGL scaling is used
-scr_oglfilter=1
 # scr_oglscanlines
-#   Integer number of emulated scanlines between 0 (no scanline) and 100
-#   Useful only if openGL scaling is used
+#   How dark the scanlines are, from 0 (none) to 100. Used by the CRT styles.
 scr_oglscanlines=30
 # scr_led
 #   Not implemented: display floppy led on screen
@@ -121,11 +131,6 @@ scr_green_blue_percent=30
 #   Screen cathodic tube intensity
 #   Integer number ranging from 5 (dark) to 10 (light)
 scr_intensity=10
-# scr_remanency
-#   OpenGL only
-#   0: No screen remanency emulated
-#   1: Screen remanency emulated
-scr_remanency=0
 # scr_window
 #   0: Fullscreen mode
 #   1: Windowed mode
@@ -137,12 +142,7 @@ scr_window=1
 #   1: sound emulation enabled
 enabled=1
 # playback_rate
-#   Audio playback sampling rate
-#   0: 11.025 kHz
-#   1: 22.050 kHz
-#   2: 44.100 kHz
-#   3: 48.000 kHz
-#   4: 96.000 kHz
+#   Always 2 (44.1 kHz), the rate the emulated machine's sound is made at.
 playback_rate=2
 # bits
 #   0:  8 bits per sample audio

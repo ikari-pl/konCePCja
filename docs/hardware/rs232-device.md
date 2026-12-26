@@ -39,14 +39,15 @@ XON/XOFF, handled entirely above the wire by the driver and the peer.
 
 ## 2. Decode
 
-Observed decode (legacy oracle, verified by the SI ROM and the CP/M Plus SIO
-driver):
+A0 picks data (0) or control (1), A1 the DART channel. The serial routines in
+Amstrad's own `amsdos.rom` use it so (&C38A sets up &FADD, &C435 polls it for
+transmit-ready, &C450 sends to &FADC, and &FADF is channel B's control):
 
 | Port  | Chip select | Register |
 |-------|-------------|----------|
 | $FADC | DART        | Ch A data |
-| $FADD | DART        | Ch B data (unused on the Amstrad SI) |
-| $FADE | DART        | Ch A control (WR0 pointer / RRn) |
+| $FADD | DART        | Ch A control (WR0 pointer / RRn) |
+| $FADE | DART        | Ch B data (unused on the Amstrad SI) |
 | $FADF | DART        | Ch B control (unused) |
 | $FBDC–$FBDE | 8253  | counters 0–2 (counter 0 = baud) |
 | $FBDF | 8253        | mode/control word |
@@ -74,10 +75,8 @@ the Amstrad SI leaves it unwired).
 - **RX FIFO**: 3 deep (the real DART's receive stack). Overrun past 3 sets
   RR1 overrun, newest byte lost.
 
-Register-pointer quirk carried from the legacy oracle: real code addresses
-Ch A control at $FADE; data at $FADC. There is no offset remap in the
-Device — the decode table above is the hardware truth (the legacy 2→1 remap
-was an artifact of its simplified register array, not of the hardware).
+The card's own ROM (`src/si_rom.asm`, `rom/serial.rom`) and its RSX use the
+same ports: Ch A control at $FADD, data at $FADC.
 
 ## 4. Time base — the 8253 makes the baud rate
 

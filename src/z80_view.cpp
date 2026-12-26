@@ -138,7 +138,7 @@ uint64_t z80_breakpoint_generation() {
 void z80_add_breakpoint(word addr) {
   CpcStopCoordinationGuard const coordination;
   if (!std::any_of(breakpoints.begin(), breakpoints.end(), [&](const auto& b) {
-        return b.address == addr && !b.condition;
+        return b.address == addr && !b.condition && b.pass_count <= 0;
       })) {
     breakpoints.emplace_back(addr, NORMAL);
     bump_bp_generation();  // only when the arming actually changed
@@ -846,6 +846,9 @@ bool eval_wp_condition(const Watchpoint& w, uint16_t addr, uint8_t val,
   if (!w.condition) return true;
   ExprContext ctx;
   ctx.z80 = &z80;
+  ctx.crtc = &CRTC;
+  ctx.ga = &GateArray;
+  ctx.psg = &PSG;
   ctx.address = addr;
   ctx.value = val;
   ctx.previous = old_val;

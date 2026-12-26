@@ -51,7 +51,21 @@ The expansion buffer is caller-owned live wiring and is **not cleared by a
 CPC reset** (the memory Device's reset touches only the banking latches), so
 "survives reset" is automatic — the battery is modelled by the host simply
 not zeroing the region. Power-off persistence is the host writing the region
-to a file (the oracle's `KSDX`-headed format) and reloading it at start.
+to a file (the oracle's `KSDX`-headed format) and reloading it at start:
+`silicon-disc.ksdx` beside the configuration file, or in the preferences
+folder when that place takes no file. It is written when the machine is
+rebuilt and at exit, and only when the contents changed, through a temporary
+file; a blank disc makes no file, and a file there that is not a Silicon Disc
+image is left alone.
+
+A snapshot holds the region with the rest of the RAM, but loading one while
+the Silicon Disc is fitted leaves the region as it is, as it does the discs in
+the drives: files saved to it since the snapshot stay. `sdisc save` and
+`sdisc load` move the contents themselves. A session replay (`session play`) is
+the exception: it runs on the contents in its embedded snapshot, or it would
+not repeat the recording. The user's contents are set aside meanwhile and come
+back when the replay ends, is stopped, or the machine is rebuilt or exits; the
+replay's are never written to the file.
 
 ## 4. Host API (Machine + bridge)
 
@@ -61,8 +75,9 @@ to a file (the oracle's `KSDX`-headed format) and reloading it at start.
 - `Machine::silicon_disc_load(const uint8_t* src, size_t)` /
   `silicon_disc_save(uint8_t* dst, size_t)` — copy the 256K region in/out
   for host persistence.
-- Bridge: on `g_silicon_disc.enabled`, enable it at start, load the config's
-  Silicon Disc file into the region, and save it back on stop. Reset needs no
+- Bridge: on `g_silicon_disc.enabled`, enable it at start, load the Silicon
+  Disc file (`silicon_disc_keep_in()`) into the region, and save it back on
+  stop and at exit. Reset needs no
   special handling (the region is never cleared).
 
 No ports, no ticks, no serialization beyond the region the host already

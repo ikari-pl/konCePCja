@@ -1,13 +1,20 @@
 #include "session_recording.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
 
+#include "keyboard.h"
 #include "koncepcja.h"
 #include "slotshandler.h"
+#include "startup_manifest.h"
+#include "subcycle_bridge.h"
 
 SessionRecorder g_session;
 
@@ -32,17 +39,23 @@ void write_le32_buf(uint8_t* buf, uint32_t val) {
 }  // namespace
 
 namespace {
-void write_le32(FILE* f, uint32_t val) {
-  uint8_t b[4];
-  write_le32_buf(b, val);
-  fwrite(b, 1, 4, f);
+// A name in the temporary folder that no other call and no other process
+// uses. The snapshot beside the recording would take a name the user may have
+// a file under.
+std::string temp_snapshot_path() {
+  static std::atomic<uint32_t> serial{0};
+  std::error_code ec;
+  std::filesystem::path const dir = std::filesystem::temp_directory_path(ec);
+  if (ec) return {};
+  return (dir /
+          ("koncepcja-session-" + std::to_string(startup_manifest_self_pid()) +
+           "-" + std::to_string(serial.fetch_add(1)) + ".sna"))
+      .string();
 }
-}  // namespace
 
-namespace {
-void write_le16(FILE* f, uint16_t val) {
-  uint8_t b[2] = {static_cast<uint8_t>(val), static_cast<uint8_t>(val >> 8)};
-  fwrite(b, 1, 2, f);
+void remove_file(const std::string& path) {
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
 }
 }  // namespace
 
@@ -85,7 +98,7 @@ bool SessionRecorder::start_recording(const std::string& path,
   snap_f.reset();  // done with SNA input
 
   // Open the KSR file
-  rec_file_ = fopen(path.c_str(), "wb");
+  rec_file_ = out_.open(path);
   if (!rec_file_) return false;
 
   // Write header (32 bytes)
@@ -101,6 +114,7 @@ bool SessionRecorder::start_recording(const std::string& path,
   if (fwrite(header, 1, KSR_HEADER_SIZE, rec_file_) != KSR_HEADER_SIZE) {
     fclose(rec_file_);
     rec_file_ = nullptr;
+    out_.discard();
     return false;
   }
 
@@ -109,6 +123,7 @@ bool SessionRecorder::start_recording(const std::string& path,
       snap_data.size()) {
     fclose(rec_file_);
     rec_file_ = nullptr;
+    out_.discard();
     return false;
   }
 
@@ -116,17 +131,39 @@ bool SessionRecorder::start_recording(const std::string& path,
   state_ = SessionState::RECORDING;
   frame_count_ = 0;
   event_count_ = 0;
+  error_.clear();
+  have_prev_rows_ = false;
   return true;
+}
+
+// The first failure is kept, and nothing is written after it.
+void SessionRecorder::write(const void* data, size_t size) {
+  if (!error_.empty()) return;
+  errno = 0;
+  if (fwrite(data, 1, size, rec_file_) != size) {
+    error_ = std::string("cannot write: ") +
+             (errno != 0 ? strerror(errno) : "I/O error");
+  }
 }
 
 void SessionRecorder::record_event(SessionEventType type, uint16_t data) {
   if (state_ != SessionState::RECORDING || !rec_file_) return;
-  uint8_t t = static_cast<uint8_t>(type);
-  fwrite(&t, 1, 1, rec_file_);
-  if (type != SessionEventType::FRAME_SYNC) {
-    write_le16(rec_file_, data);
-  }
+  uint8_t const record[3] = {static_cast<uint8_t>(type),
+                             static_cast<uint8_t>(data),
+                             static_cast<uint8_t>(data >> 8)};
+  write(record, type == SessionEventType::FRAME_SYNC ? 1 : sizeof(record));
   event_count_++;
+}
+
+void SessionRecorder::record_keys(const uint8_t* rows) {
+  for (int row = 0; row < 16; row++) {
+    if (have_prev_rows_ && rows[row] == prev_rows_[row]) continue;
+    // Encode as row in high byte, value in low byte
+    record_event(SessionEventType::KEY_DOWN,
+                 static_cast<uint16_t>((row << 8) | rows[row]));
+    prev_rows_[row] = rows[row];
+  }
+  have_prev_rows_ = true;
 }
 
 void SessionRecorder::record_frame_sync() {
@@ -138,13 +175,25 @@ bool SessionRecorder::stop_recording() {
   if (state_ != SessionState::RECORDING) return false;
   if (rec_file_) {
     // Update event count in header (offset 12)
-    fseek(rec_file_, 12, SEEK_SET);
-    write_le32(rec_file_, event_count_);
-    fclose(rec_file_);
+    uint8_t count[4];
+    write_le32_buf(count, event_count_);
+    errno = 0;
+    if (fseek(rec_file_, 12, SEEK_SET) != 0 && error_.empty()) {
+      error_ = std::string("cannot write: ") +
+               (errno != 0 ? strerror(errno) : "I/O error");
+    }
+    write(count, sizeof(count));
+    errno = 0;
+    if (fclose(rec_file_) != 0 && error_.empty()) {
+      error_ = std::string("cannot close: ") +
+               (errno != 0 ? strerror(errno) : "I/O error");
+    }
     rec_file_ = nullptr;
+    std::string const kept = error_.empty() ? out_.commit() : out_.keep();
+    if (!kept.empty()) error_ += error_.empty() ? kept : "; " + kept;
   }
   state_ = SessionState::IDLE;
-  return true;
+  return error_.empty();
 }
 
 bool SessionRecorder::start_playback(const std::string& path,
@@ -170,6 +219,17 @@ bool SessionRecorder::start_playback(const std::string& path,
   uint32_t const sna_size = read_le32(header + 8);
   uint32_t const evt_count = read_le32(header + 12);
 
+  // Both numbers are the file's own claim: hold them against its size before
+  // making room for them.
+  if (fseek(f.get(), 0, SEEK_END) != 0) return false;
+  long const file_size = ftell(f.get());
+  if (file_size < static_cast<long>(KSR_HEADER_SIZE) ||
+      fseek(f.get(), static_cast<long>(KSR_HEADER_SIZE), SEEK_SET) != 0) {
+    return false;
+  }
+  size_t const payload = static_cast<size_t>(file_size) - KSR_HEADER_SIZE;
+  if (sna_size > payload) return false;
+
   // Read and write SNA to temp file
   std::vector<uint8_t> sna_data(sna_size);
   if (fread(sna_data.data(), 1, sna_size, f.get()) != sna_size) {
@@ -177,17 +237,18 @@ bool SessionRecorder::start_playback(const std::string& path,
   }
 
   // Write SNA to a temp file for snapshot_load
-  snap_path_out = path + ".sna";
-  FilePtr snap_f(fopen(snap_path_out.c_str(), "wb"));
+  snap_path_out = temp_snapshot_path();
+  FILE* snap_f = fopen(snap_path_out.c_str(), "wb");
   if (!snap_f) return false;
-  if (fwrite(sna_data.data(), 1, sna_size, snap_f.get()) != sna_size) {
+  bool const wrote = fwrite(sna_data.data(), 1, sna_size, snap_f) == sna_size;
+  if (fclose(snap_f) != 0 || !wrote) {
+    remove_file(snap_path_out);
     return false;
   }
-  snap_f.reset();  // done writing SNA
 
   // Read all events (read-first loop avoids feof() anti-pattern)
   events_.clear();
-  events_.reserve(evt_count);
+  events_.reserve(std::min<size_t>(evt_count, payload - sna_size));
   total_frames_ = 0;
 
   for (;;) {
@@ -263,12 +324,13 @@ SessionStart session_start_recording(const std::string& path) {
   cpc_with_machine_held([&] {
     result = SessionStart::SessionFailed;
     if (g_session.state() != SessionState::IDLE) return 0;
-    std::string const snap_path = path + ".sna";
+    std::string const snap_path = temp_snapshot_path();
     if (snapshot_save(snap_path) != 0) {
       result = SessionStart::SnapshotFailed;
     } else if (g_session.start_recording(path, snap_path)) {
       result = SessionStart::Ok;
     }
+    remove_file(snap_path);
     return 0;
   });
   return result;
@@ -280,15 +342,28 @@ SessionStart session_start_playback(const std::string& path) {
     result = SessionStart::SessionFailed;
     std::string snap_path;
     if (!g_session.start_playback(path, snap_path)) return 0;
-    if (snapshot_load(snap_path) != 0) {
-      g_session.stop_playback();
+    subcycle_bridge_silicon_disc_set_aside();
+    if (snapshot_load(snap_path, SnapshotSiliconDisc::Restore) != 0) {
+      session_end_playback();
       result = SessionStart::SnapshotFailed;
     } else {
       result = SessionStart::Ok;
     }
+    remove_file(snap_path);
     return 0;
   });
   return result;
+}
+
+void session_end_playback() {
+  if (g_session.state() != SessionState::PLAYING) return;
+  g_session.stop_playback();
+  session_give_back_machine();
+}
+
+void session_give_back_machine() {
+  kbd_matrix_release_all(keyboard_matrix);
+  subcycle_bridge_silicon_disc_put_back();
 }
 
 bool session_stop() {
@@ -296,7 +371,7 @@ bool session_stop() {
            if (g_session.state() == SessionState::RECORDING) {
              g_session.stop_recording();
            } else {
-             g_session.stop_playback();
+             session_end_playback();
            }
            return 0;
          }) == 0;

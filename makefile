@@ -13,7 +13,8 @@ UNAME_S := $(shell uname -s)
 #  - CXX (default = g++)
 #  - CFLAGS
 #  - LDFLAGS
-#  - WITHOUT_GL
+#  - KONCPC_MODERN_UI=0 (no window), HARDEN=1 and SANITIZE=address,undefined
+#    (checking builds, see below)
 
 # Package/archive name version (tarballs, .deb, .dmg).  Derived from the same
 # single source of truth as KONCPC_VERSION below — see the comment there — so a
@@ -275,6 +276,18 @@ ifeq ($(HARDEN),1)
 COMMON_CFLAGS += -D_GLIBCXX_ASSERTIONS -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG
 OBJDIR:=$(OBJDIR)-harden
 endif
+# SANITIZE=address,undefined (or thread): the compiler's run-time checkers
+# for memory errors, undefined behaviour or data races. Every object and the
+# link need the flag, so it gets its own object tree too. A finding ends the
+# program: undefined behaviour would otherwise only be printed, and the test
+# would still pass.
+ifdef SANITIZE
+comma := ,
+SANITIZE_FLAGS := -fsanitize=$(SANITIZE) -fno-sanitize-recover=all
+COMMON_CFLAGS += $(SANITIZE_FLAGS) -fno-omit-frame-pointer
+LDFLAGS += $(SANITIZE_FLAGS)
+OBJDIR:=$(OBJDIR)-$(subst $(comma),-,$(SANITIZE))
+endif
 RELEASE_DIR = release
 ARCHIVE = koncepcja-$(ARCH)
 ARCHIVE_DIR = $(RELEASE_DIR)/$(ARCHIVE)
@@ -312,7 +325,7 @@ VENDOR_TEXTEDITOR_SOURCES := vendor/ImGuiColorTextEdit/TextEditor.cpp vendor/ImG
 # that always runs the headless loop, as if -H were given (beads-6oa).
 # Mirror in CMakeLists.txt (KONCPC_BUILD_MODERN_UI).
 # Keep this list in sync with MODERN_UI_FILES in CMakeLists.txt.
-MODERN_UI_FILES := imgui_ui imgui_ui_host devtools_ui debug_target_local command_palette workspace_layout
+MODERN_UI_FILES := imgui_ui imgui_ui_host devtools_ui debug_target_local command_palette workspace_layout ui_symbols
 MODERN_UI_SOURCES := $(addprefix $(SRCDIR)/,$(addsuffix .cpp,$(MODERN_UI_FILES)))
 #
 # The UI-free build is also SDL-free (beads-29zx, decision D5 on beads-cv2): it
@@ -370,6 +383,7 @@ MM_DEPENDS:=$(foreach file,$(MM_SOURCES:.mm=.d),$(shell echo "$(OBJDIR)/$(file)"
 OBJECTS_CPP:=$(filter-out $(VENDORED_TEXTEDITOR),$(DEPENDS:.d=.o))
 OBJECTS_MM:=$(MM_DEPENDS:.d=.o)
 IMGUI_OBJECTS:=$(foreach file,$(IMGUI_SOURCES:.cpp=.o),$(OBJDIR)/$(file))
+IMGUI_DEPENDS:=$(IMGUI_OBJECTS:.o=.d)
 
 OBJECTS:=$(OBJECTS_CPP) $(OBJECTS_MM) $(IMGUI_OBJECTS) $(VENDORED_TEXTEDITOR)
 
@@ -405,14 +419,27 @@ VERSION_STAMP := $(OBJDIR)/.version-stamp
 # Only argparse.cpp and kon_cpc_ja.cpp embed it, so scope the rebuild to those.
 HASH_STAMP := $(OBJDIR)/.hash-stamp
 
-# Both UI configurations link to the same ./koncepcja, from different object
-# trees. Nothing in the other tree is newer than the binary, so without this
-# stamp switching KONCPC_MODERN_UI would leave the previous configuration's
-# binary in place and report it up to date. It lives outside $(OBJDIR) so
-# both configurations read the same file.
-UI_STAMP := obj/.modern-ui-stamp-$(ARCH)
+# Every other switch that changes how things are compiled. Those without an
+# object tree of their own (DEBUG, SOLDERED, the updater, coverage, PGO) make
+# the objects stale when they change, like the version above. `make debug`
+# does not set DEBUG, so its goal counts too. (KONCPC_PACKAGED_DEB is not
+# here: debian/rules passes it to its build step but not to `make install`,
+# which must not rebuild.)
+BUILD_CONFIG := objdir=$(OBJDIR) ui=$(KONCPC_MODERN_UI) harden=$(HARDEN) \
+	sanitize=$(SANITIZE) release=$(filter 1,$(KONCPC_RELEASE_BUILD)) \
+	debug=$(if $(DEBUG)$(filter debug,$(MAKECMDGOALS))$(filter 1,$(LAST_BUILD_IN_DEBUG)),1) \
+	soldered=$(SOLDERED) coverage=$(COVERAGE) pgo=$(PGO_GEN),$(PGO_USE)
+CONFIG_STAMP := $(OBJDIR)/.config-stamp
 
-# Refresh both stamps while the makefile is read, rewriting one only when its
+# All configurations link to the same ./koncepcja and ./test_runner. Nothing
+# in another object tree need be newer than the binary, so each binary's
+# configuration is written down when it is linked, and a different one links
+# it again. Outside $(OBJDIR), so that every configuration reads the same
+# file.
+TARGET_CONFIG := obj/.linked-$(TARGET)-$(ARCH)
+TEST_TARGET_CONFIG := obj/.linked-$(TEST_TARGET)-$(ARCH)
+
+# Refresh the stamps while the makefile is read, rewriting one only when its
 # value actually changed. Doing it here rather than in a rule with a phony
 # prerequisite keeps them ordinary files with honest timestamps, so
 # `make -q koncepcja` truthfully answers "is the binary current?". (Bare
@@ -423,8 +450,8 @@ $(shell printf '%s' '$(KONCPC_VERSION)' | cmp -s - $(VERSION_STAMP) 2>/dev/null 
           || printf '%s' '$(KONCPC_VERSION)' > $(VERSION_STAMP))
 $(shell printf '%s' '$(GIT_HASH)' | cmp -s - $(HASH_STAMP) 2>/dev/null \
           || printf '%s' '$(GIT_HASH)' > $(HASH_STAMP))
-$(shell printf '%s' '$(KONCPC_MODERN_UI)' | cmp -s - $(UI_STAMP) 2>/dev/null \
-          || printf '%s' '$(KONCPC_MODERN_UI)' > $(UI_STAMP))
+$(shell printf '%s' '$(BUILD_CONFIG)' | cmp -s - $(CONFIG_STAMP) 2>/dev/null \
+          || printf '%s' '$(BUILD_CONFIG)' > $(CONFIG_STAMP))
 
 # The dependency lines below are the first *real* rules in this file, and make
 # takes its first real rule as the default goal — without this line a bare
@@ -433,6 +460,14 @@ $(shell printf '%s' '$(KONCPC_MODERN_UI)' | cmp -s - $(UI_STAMP) 2>/dev/null \
 .DEFAULT_GOAL := all
 
 $(OBJECTS) $(TEST_OBJECTS): $(VERSION_STAMP)
+$(MAIN) $(OBJECTS) $(TEST_OBJECTS): $(CONFIG_STAMP)
+$(DEPENDS) $(MM_DEPENDS) $(IMGUI_DEPENDS) $(TEST_DEPENDS): $(CONFIG_STAMP)
+ifneq ($(shell cat $(TARGET_CONFIG) 2>/dev/null),$(BUILD_CONFIG))
+$(TARGET): relink
+endif
+ifneq ($(shell cat $(TEST_TARGET_CONFIG) 2>/dev/null),$(BUILD_CONFIG))
+$(TEST_TARGET): relink
+endif
 $(OBJDIR)/src/argparse.o $(OBJDIR)/src/kon_cpc_ja.o: $(HASH_STAMP)
 # Only these two files read HASH. Defining it for every file would change
 # every compile command on each commit, so ccache in CI would miss them all.
@@ -440,7 +475,7 @@ ifdef GIT_HASH
 $(OBJDIR)/src/argparse.o $(OBJDIR)/src/kon_cpc_ja.o: COMMON_CFLAGS += -DHASH=\"$(GIT_HASH)\"
 endif
 
-.PHONY: all appimage check_deps clean deb_pkg debian-changelog debug debug_flag distrib doc tags unit_test e2e_test e2e_test_slow install doxygen coverage coverage-report coverage-clean sim sim_headless bench pgo board_only
+.PHONY: relink all appimage check_deps clean deb_pkg debian-changelog debug debug_flag distrib doc tags unit_test e2e_test e2e_test_slow install doxygen coverage coverage-report coverage-clean sim sim_headless bench pgo board_only
 
 WARNINGS = -Wall -Wextra -Wzero-as-null-pointer-constant -Wformat=2 -Wold-style-cast -Wmissing-include-dirs -Woverloaded-virtual -Wpointer-arith -Wredundant-decls -Wimplicit-fallthrough
 # Tier 1: always-errors even in release (undefined behavior / security critical)
@@ -499,6 +534,21 @@ WARNINGS += -Wlogical-op
 RELEASE_FLAGS += -fno-strength-reduce
 endif
 
+# Reports need symbols and frames, and neither LTO nor -ffast-math.
+ifdef SANITIZE
+RELEASE_FLAGS = -O1 -g
+LDFLAGS := $(filter-out -flto,$(LDFLAGS))
+# GCC sees uninitialized reads in the code the checkers add to its own
+# std::regex.
+ifeq ($(findstring clang,$(shell $(CXX) --version)),)
+WARNINGS += -Wno-maybe-uninitialized
+else
+# Clang's "undefined" holds this check, GCC's does not. Dear ImGui divides 0
+# by 0 on the first frame of a table with proportional columns.
+COMMON_CFLAGS += -fno-sanitize=float-cast-overflow
+endif
+endif
+
 BUILD_FLAGS = $(RELEASE_FLAGS)
 
 debug: BUILD_FLAGS:=$(DEBUG_FLAGS)
@@ -545,10 +595,14 @@ endif
 $(MAIN): main.cpp src/koncepcja.h
 	@$(CXX) -c $(BUILD_FLAGS) $(ALL_CFLAGS) -o $(MAIN) main.cpp
 
-$(DEPENDS): $(OBJDIR)/%.d: %.cpp
+# -MM leaves out the headers found through -isystem. Our vendored ones change
+# with the tree, so for this they are ordinary ones.
+dep_flags = $(subst -isystem vendor/,-Ivendor/,$(1))
+
+$(DEPENDS) $(IMGUI_DEPENDS): $(OBJDIR)/%.d: %.cpp
 	@echo Computing dependencies for $<
 	@mkdir -p `dirname $@`
-	@$(CXX) -MM $(BUILD_FLAGS) $(ALL_CFLAGS) $< | { sed 's#^[^:]*\.o[ :]*#$(OBJDIR)/$*.o $(OBJDIR)/$*.os $(OBJDIR)/$*.d : #g' ; echo "%.h:;" ; echo "" ; } > $@
+	@$(CXX) -MM $(call dep_flags,$(BUILD_FLAGS) $(ALL_CFLAGS)) $< | { sed 's#^[^:]*\.o[ :]*#$(OBJDIR)/$*.o $(OBJDIR)/$*.os $(OBJDIR)/$*.d : #g' ; echo "%.h:;" ; echo "" ; } > $@
 
 $(OBJECTS_CPP): $(OBJDIR)/%.o: %.cpp
 	@mkdir -p `dirname $@`
@@ -557,7 +611,7 @@ $(OBJECTS_CPP): $(OBJDIR)/%.o: %.cpp
 $(MM_DEPENDS): $(OBJDIR)/%.d: %.mm
 	@echo Computing dependencies for $<
 	@mkdir -p `dirname $@`
-	@$(CXX) -MM $(BUILD_FLAGS) $(ALL_CFLAGS) $< | { sed 's#^[^:]*\.o[ :]*#$(OBJDIR)/$*.o $(OBJDIR)/$*.os $(OBJDIR)/$*.d : #g' ; echo "%.h:;" ; echo "" ; } > $@
+	@$(CXX) -MM $(call dep_flags,$(BUILD_FLAGS) $(ALL_CFLAGS)) $< | { sed 's#^[^:]*\.o[ :]*#$(OBJDIR)/$*.o $(OBJDIR)/$*.os $(OBJDIR)/$*.d : #g' ; echo "%.h:;" ; echo "" ; } > $@
 
 $(MM_DEPENDS:.d=.o): $(OBJDIR)/%.o: %.mm
 	@mkdir -p `dirname $@`
@@ -613,11 +667,12 @@ $(WIN_RES): resources/koncepcja.rc resources/koncepcja.ico resources/koncepcja.m
 	$(WINDRES) -I resources -DKONCPC_RC_MANIFEST -O coff -o $@ $<
 endif
 
-$(TARGET): $(OBJECTS) $(MAIN) koncepcja.cfg $(UI_STAMP)
+$(TARGET): $(OBJECTS) $(MAIN) koncepcja.cfg
 	$(CXX) $(LDFLAGS) -o $(TARGET) $(OBJECTS) $(MAIN) $(LIBS)
 ifeq ($(ARCH),macos)
 	$(call SIGN_MACOS,$(TARGET),)
 endif
+	@mkdir -p obj && printf '%s' '$(BUILD_CONFIG)' > $(TARGET_CONFIG)
 
 ifeq ($(PLATFORM),windows)
 DLLS = SDL3.dll libbz2-1.dll libfreetype-6.dll libpng16-16.dll libstdc++-6.dll \
@@ -708,6 +763,8 @@ distrib: $(TARGET) debian-changelog
 	cp -r src rom resources doc licenses debian vendor $(SRC_PACKAGE_DIR)
 	rm -rf $(SRC_PACKAGE_DIR)/vendor/SDL/build $(SRC_PACKAGE_DIR)/vendor/SDL/install
 	cp main.cpp koncepcja.cfg.tmpl koncepcja.cfg makefile README.md INSTALL.md LICENSE.md NOTICE.md .release-please-manifest.json $(SRC_PACKAGE_DIR)
+	# debian/rules patches the vendored SDL3 with this one.
+	mkdir -p $(SRC_PACKAGE_DIR)/scripts && cp scripts/apply-sdl-patches.cmake $(SRC_PACKAGE_DIR)/scripts/
 	# `make install` stages through these two.
 	mkdir -p $(SRC_PACKAGE_DIR)/tools && cp tools/stage_runtime_files.sh tools/runtime_files.txt $(SRC_PACKAGE_DIR)/tools/
 	mkdir -p $(SRC_PACKAGE_DIR)/docs && cp docs/ipc-protocol.md $(SRC_PACKAGE_DIR)/docs/
@@ -772,7 +829,7 @@ $(GMOCK_DIR)/src/gmock-all.cc: googletest
 $(TEST_DEPENDS): $(OBJDIR)/%.d: %.cpp googletest
 	@echo Computing dependencies for $<
 	@mkdir -p `dirname $@`
-	@$(CXX) -MM $(BUILD_FLAGS) $(TEST_CFLAGS) $< | { sed 's#^[^:]*\.o[ :]*#$(OBJDIR)/$*.o $(OBJDIR)/$*.d : #g' ; echo "%.h:;" ; echo "" ; } > $@
+	@$(CXX) -MM $(call dep_flags,$(BUILD_FLAGS) $(TEST_CFLAGS)) $< | { sed 's#^[^:]*\.o[ :]*#$(OBJDIR)/$*.o $(OBJDIR)/$*.d : #g' ; echo "%.h:;" ; echo "" ; } > $@
 
 $(TEST_OBJECTS): $(OBJDIR)/%.o: %.cpp googletest
 	$(CXX) -c $(BUILD_FLAGS) $(TEST_CFLAGS) -o $@ $<
@@ -787,6 +844,7 @@ $(OBJDIR)/$(GMOCK_DIR)/src/gmock-all.o: $(GMOCK_DIR)/src/gmock-all.cc googletest
 
 $(TEST_TARGET): $(OBJECTS) $(TEST_OBJECTS) $(OBJDIR)/$(GTEST_DIR)/src/gtest-all.o $(OBJDIR)/$(GMOCK_DIR)/src/gmock-all.o
 	$(CXX) $(LDFLAGS) -o $(TEST_TARGET) $(OBJDIR)/$(GTEST_DIR)/src/gtest-all.o $(OBJDIR)/$(GMOCK_DIR)/src/gmock-all.o $(TEST_OBJECTS) $(OBJECTS) $(LIBS) -lpthread
+	@mkdir -p obj && printf '%s' '$(BUILD_CONFIG)' > $(TEST_TARGET_CONFIG)
 
 # --- Standalone chip-simulation host --------------------------------------------
 # Runs the src/hw simulation cores (Z80/GA/CRTC/PPI/PSG/memory/video) as a live CPC in
@@ -1065,4 +1123,4 @@ clean:
 	rm -f cpct_tap_rig psg_oracle_rig
 	rm -f koncepcja_bench.profraw koncepcja_bench.profdata
 
--include $(DEPENDS) $(TEST_DEPENDS)
+-include $(DEPENDS) $(MM_DEPENDS) $(IMGUI_DEPENDS) $(TEST_DEPENDS)

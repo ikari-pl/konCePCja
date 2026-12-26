@@ -19,7 +19,9 @@ typedef struct TapeRegs {
   uint8_t motor;     /* the PPI relay, as last seen on the bus */
   uint8_t level;     /* current rdata level */
   uint8_t line_mode; /* live line-in follows tape_line_level() */
-  uint8_t error;     /* unknown block stopped playback */
+  uint8_t error;     /* a block it cannot play stopped playback */
+  uint8_t ended;     /* the deck stopped by itself; cleared by the next PLAY,
+                        STOP, rewind, seek, insert or eject */
   uint32_t block;    /* current CDT block ordinal (0-based) */
   uint32_t pos;      /* byte offset into the CDT buffer */
 } TapeRegs;

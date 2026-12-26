@@ -125,8 +125,6 @@ TEST(PlusCartBoot, ReachesMenuWithoutDerailing) {
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty()) << "system.cpr is not a valid RIFF/AMS! container";
 
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
   // cb00 is the OS (boots at 0x0000): a misparse that shifts it off 0x0000
   // sends the CPU into NOPs → garbage, the exact "big blue nothing" symptom.
   ASSERT_EQ(cart[0], 0x01) << "cb00[0] must be the OS boot opcode (LD BC,nn)";
@@ -135,7 +133,6 @@ TEST(PlusCartBoot, ReachesMenuWithoutDerailing) {
   ASSERT_TRUE(m.build(cart.data(), 0x8000)) << "build from cartridge bank 0+1";
   m.attach_cartridge(cart.data(), cart.size());
   m.set_asic(true);  // model 3: the ASIC is on the board
-  if (amsdos.size() >= 0x4000) m.attach_amsdos(amsdos.data(), amsdos.size());
 
   std::vector<uint8_t> fb(
       static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3, 0);
@@ -220,14 +217,11 @@ TEST(PlusCartBoot, BurninTitleHoldsWithoutDerailing) {
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty());
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
 
   subcycle::Machine m;
   ASSERT_TRUE(m.build(cart.data(), 0x8000));
   m.attach_cartridge(cart.data(), cart.size());
   m.set_asic(true);
-  if (amsdos.size() >= 0x4000) m.attach_amsdos(amsdos.data(), amsdos.size());
   std::vector<uint8_t> fb(
       static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3, 0);
   m.attach_framebuffer(fb.data(), subcycle::kFbWidth, subcycle::kFbHeight);
@@ -288,14 +282,11 @@ TEST(PlusCartBoot, BurninRaceStartsOnFireWithoutDerailing) {
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty());
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
 
   subcycle::Machine m;
   ASSERT_TRUE(m.build(cart.data(), 0x8000));
   m.attach_cartridge(cart.data(), cart.size());
   m.set_asic(true);
-  if (amsdos.size() >= 0x4000) m.attach_amsdos(amsdos.data(), amsdos.size());
   std::vector<uint8_t> fb(
       static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3, 0);
   m.attach_framebuffer(fb.data(), subcycle::kFbWidth, subcycle::kFbHeight);
@@ -363,8 +354,6 @@ TEST(PlusCartBoot, WakeTierMatchesFaithfulIncludingAudio) {
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty());
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
 
   subcycle::Machine faithful, wake;
   std::vector<std::vector<uint8_t>> fbs(2);
@@ -374,7 +363,6 @@ TEST(PlusCartBoot, WakeTierMatchesFaithfulIncludingAudio) {
     ASSERT_TRUE(m.build(cart.data(), 0x8000));
     m.attach_cartridge(cart.data(), cart.size());
     m.set_asic(true);
-    if (amsdos.size() >= 0x4000) m.attach_amsdos(amsdos.data(), amsdos.size());
     fbs[i].assign(
         static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3, 0);
     m.attach_framebuffer(fbs[i].data(), subcycle::kFbWidth,
@@ -410,8 +398,7 @@ TEST(PlusCartBoot, WakeTierMatchesFaithfulIncludingAudio) {
         << diverged_names();
     ASSERT_EQ(faithful.audio().size(), wake.audio().size())
         << "audio sample count diverged at frame " << frame;
-    ASSERT_EQ(0, std::memcmp(faithful.audio().data(), wake.audio().data(),
-                             faithful.audio().size() * sizeof(int16_t)))
+    ASSERT_TRUE(faithful.audio() == wake.audio())
         << "audio samples diverged at frame " << frame << " —"
         << diverged_names();
     frame++;
@@ -444,8 +431,6 @@ TEST(PlusCartBoot, FastTierMatchesWakeIncludingAudio) {
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
   ASSERT_FALSE(cart.empty());
-  std::vector<uint8_t> amsdos =
-      read_file("rom/amsdos.rom", "../rom/amsdos.rom");
 
   constexpr size_t kFbLen =
       static_cast<size_t>(subcycle::kFbWidth) * subcycle::kFbHeight * 3;
@@ -459,8 +444,6 @@ TEST(PlusCartBoot, FastTierMatchesWakeIncludingAudio) {
     ASSERT_TRUE(s->m.build(cart.data(), 0x8000));
     s->m.attach_cartridge(cart.data(), cart.size());
     s->m.set_asic(true);
-    if (amsdos.size() >= 0x4000)
-      s->m.attach_amsdos(amsdos.data(), amsdos.size());
     s->m.attach_framebuffer(s->fb.data(), subcycle::kFbWidth,
                             subcycle::kFbHeight);
   }
@@ -522,17 +505,9 @@ TEST(PlusCartBoot, FastTierMatchesWakeIncludingAudio) {
 // at many different chars. The boot CKSUMs are blind to this (no mid-frame
 // mode change); this lockstep is the guard.
 TEST(PlusCartBoot, FastTierMatchesWakeOnMidFrameModeSplits) {
-  // KNOWN RESIDUAL (beads-agha, open): with view.mode threaded through
-  // render_cell_plus the boot workloads are lockstep-exact, but a drifting
-  // mid-frame mode-flip loop still diverges one scanline every few frames —
-  // a GA write-vs-HSYNC-edge ordering case at some T-slot alignment. A
-  // coarse "slot-0 GA writes apply before the char" split fixed THIS oracle
-  // but broke the boot lockstep (overcorrection): the true per-cycle
-  // ordering needs a board-level write-vs-edge truth table first. Skipped
-  // until that lands; run it manually when working the bead.
-  // (On failure the dump below prints the differing row span and the first
+  // On failure the dump below prints the differing row span and the first
   // twelve pixel triplets of each side — run widths identify which mode
-  // each shape latched: 4-wide runs = mode 0, 2-wide = mode 1.)
+  // each shape latched: 4-wide runs = mode 0, 2-wide = mode 1.
   std::vector<uint8_t> raw = read_file("rom/system.cpr", "../rom/system.cpr");
   if (raw.size() < 0x8000) GTEST_SKIP() << "rom/system.cpr not found";
   std::vector<uint8_t> cart = parse_cpr(raw);
@@ -578,12 +553,12 @@ TEST(PlusCartBoot, FastTierMatchesWakeOnMidFrameModeSplits) {
       0x18, 0xEC,        // JR -20        (back to the mode-0 OUT)
   };
   // At a frame's end the batch tier stands between two instructions, the
-  // per-cycle tier may be inside one, which set_regs() gives up: it goes on 1
-  // µs after that µs. The side that would begin first gets NOPs before the
+  // per-cycle tier may be inside one, which set_regs() gives up: it goes on at
+  // the next whole µs. The side that would begin first gets NOPs before the
   // loop.
   const auto start = [](const Side* s) {
     const uint64_t t = s->m.regs().tstates;
-    return (t & 3) == 0 ? t : (t | 3) + 5;
+    return (t + 3) & ~uint64_t{3};
   };
   const uint64_t begin = std::max(start(&fast), start(&wake));
   for (Side* s : {&fast, &wake}) {

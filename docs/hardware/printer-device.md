@@ -22,8 +22,8 @@ reset value `0xFF`.
 
 A real printer clocks a byte on the **falling edge of /STROBE** (latched
 bit 7 going 0 after being 1 — post-inversion: latch bit 7 CLEAR = strobe
-asserted). The Device logs each such byte into a small drop-oldest event
-ring (`PrinterEvent { cycle, byte }`, bytes are the 7 data bits); the host
+asserted). The Device logs each such byte into a drop-oldest event ring of
+4096, more than a frame of back-to-back strobes can fill (`PrinterEvent { cycle, byte }`, bytes are the 7 data bits); the host
 drains it with `printer_drain_events` for:
 
 - the legacy "capture printer output to file" feature (parity: the golden

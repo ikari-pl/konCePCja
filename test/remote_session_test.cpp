@@ -45,6 +45,10 @@ constexpr int kWidth = 768;
 constexpr int kHeight = 272;
 constexpr int kStride = kWidth * 3;
 constexpr int kWaitMs = 5000;
+// For a test that lets a request time out. It bounds the connect too, so it
+// must be more than a busy CI machine needs to answer (400 ms was not), and
+// less than kWaitMs.
+constexpr int kShortCallMs = 2000;
 
 std::vector<std::uint8_t> frame_pixels(std::uint8_t n) {
   std::vector<std::uint8_t> pixels(std::size_t{kStride} * kHeight);
@@ -61,10 +65,10 @@ std::uint32_t unique_pid() {
   return next.fetch_add(2, std::memory_order_relaxed);
 }
 
-// Polls `done` every 5 ms for up to 5 s.
-bool soon(const std::function<bool()>& done) {
-  auto const deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+// Polls `done` every 5 ms for up to `limit`.
+bool soon(const std::function<bool()>& done,
+          std::chrono::seconds limit = std::chrono::seconds(5)) {
+  auto const deadline = std::chrono::steady_clock::now() + limit;
   while (!done()) {
     if (std::chrono::steady_clock::now() >= deadline) return false;
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -497,6 +501,20 @@ TEST_F(RemoteSessionTest, InputReachesTheCoreInTheOrderItWasMade) {
   EXPECT_EQ(session_.status().input_dropped, 0u);
 }
 
+// What the virtual keyboard types goes out as it is: the core reads the same
+// ~KEY~ tokens. Each call is one paste, in order with the keys around it.
+TEST_F(RemoteSessionTest, TypedKeysReachTheCoreUnchanged) {
+  start_session();
+  remote::RemoteInputSink sink(session_, nullptr);
+  sink.type_keys("run\"");
+  sink.type_keys("");
+  sink.key(kKeyA, true, true);
+  sink.type_keys("~+SHIFT~a~-SHIFT~~RETURN~");
+  ASSERT_TRUE(soon([&] { return input_.events().size() == 3; }));
+  EXPECT_EQ(input_.events(),
+            (Log{"Trun\"", "K8.5d", "T~+SHIFT~a~-SHIFT~~RETURN~"}));
+}
+
 // The keymap's scancode becomes the lines the local path writes, and the
 // core's matrix ends as a local one would. Order at the core: a press sends
 // its modifiers first and the key last, a release the key first, so the
@@ -801,7 +819,7 @@ TEST_F(RemoteSessionTest, AnUnansweredReleaseIsFollowedByOneKeysRelease) {
   GateOpener const opener{gate};
   gate->install(input_, gate);
   gate->release();  // the press goes through
-  start_session(nullptr, 1000, 256, /*call_timeout_ms=*/400);
+  start_session(nullptr, 1000, 256, kShortCallMs);
   ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
             remote::InputQueued::kQueued);
   ASSERT_TRUE(soon([&] { return input_.events().size() == 1; }));
@@ -939,7 +957,7 @@ TEST_F(RemoteSessionTest, AnUnansweredPressIsSentAgain) {
   auto gate = std::make_shared<KeyGate>();
   GateOpener const opener{gate};
   gate->install(input_, gate);
-  start_session(nullptr, 1000, 256, /*call_timeout_ms=*/400);
+  start_session(nullptr, 1000, 256, kShortCallMs);
   ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
             remote::InputQueued::kQueued);
   ASSERT_TRUE(gate->wait_entered(1));
@@ -979,17 +997,20 @@ TEST_F(RemoteSessionTest, APasteDroppedAfterATimeoutIsToldAbout) {
   auto gate = std::make_shared<KeyGate>();
   GateOpener const opener{gate};
   gate->install(input_, gate);
-  start_session(nullptr, 1000, 256, /*call_timeout_ms=*/400);
+  start_session(nullptr, 1000, 256, kShortCallMs);
   ASSERT_EQ(session_.post_input(key_op(8, 5, true)),
             remote::InputQueued::kQueued);
   ASSERT_TRUE(gate->wait_entered(1));
   remote::InputOp paste = text_op("run\n");
   paste.paste = 7;
   ASSERT_EQ(session_.post_input(paste), remote::InputQueued::kQueued);
-  ASSERT_TRUE(soon([&] {
-    std::scoped_lock const lock(notices_mutex_);
-    return !notices_.empty();
-  }));
+  // Two requests time out first, the key's and the one after it.
+  ASSERT_TRUE(soon(
+      [&] {
+        std::scoped_lock const lock(notices_mutex_);
+        return !notices_.empty();
+      },
+      std::chrono::seconds(15)));
   std::scoped_lock const lock(notices_mutex_);
   EXPECT_NE(notices_[0].find("paste"), std::string::npos) << notices_[0];
 }
@@ -1378,7 +1399,7 @@ remote::Options scripted_options(int port) {
   remote::Options o;
   o.port = port;
   o.client_name = "remote_session_test";
-  o.call_timeout_ms = 300;
+  o.call_timeout_ms = kShortCallMs;
   o.subscribe_retry_ms = 200;
   return o;
 }

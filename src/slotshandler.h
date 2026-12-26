@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "hw/z80.h"
 #include "hw_views.h"
 #include "koncepcja.h"
 
@@ -23,13 +24,25 @@ FILE* extractFile(const std::string& zipfile, const std::string& filename,
 // test all consume this. Add a format here, not at the call sites.
 std::string drive_extensions(DRIVE drive);
 
+// The lowercase extension that says what `path` is: its own, or for a .zip that
+// of the first member any slot takes (".zip" when it holds none).
+std::string media_extension(const std::string& path);
+
 // The zip member file_load() takes for this slot (the slot's zip_index among
 // the members drive_extensions() accepts), or empty when the slot's file is
 // not a zip or holds none. The PicoGX names its save file after it.
 std::string slot_archive_entry(const t_slot& slot);
 
-int snapshot_load(FILE* pfile);
-int snapshot_load(const std::string& filename);
+// Whose contents a fitted Silicon Disc has after a snapshot is loaded.
+enum class SnapshotSiliconDisc : std::uint8_t {
+  Keep,     // its own: a medium with a battery, like the discs in the drives
+  Restore,  // the snapshot's: a session replay needs what the program read
+};
+
+int snapshot_load(FILE* pfile,
+                  SnapshotSiliconDisc silicon_disc = SnapshotSiliconDisc::Keep);
+int snapshot_load(const std::string& filename,
+                  SnapshotSiliconDisc silicon_disc = SnapshotSiliconDisc::Keep);
 int snapshot_save(const std::string& filename);
 // The three above work on the machine as it is: the caller holds it still.
 // These hold it themselves (cpc_with_machine_held()), and are what the menus,
@@ -123,18 +136,37 @@ int disc_insert(t_slot& slot, const std::string& path);
 // changes nothing, the slot's file included. Every way to put a tape in goes
 // through here.
 int tape_deck_insert(t_slot& slot, const std::string& path);
+// The next disc of the archive in the drive, the first after the last. One
+// that is refused changes nothing.
+int disc_insert_next(t_slot& slot);
+
+// Loads and ejects come from several threads, and name what a drive holds in
+// CPC.driveA/B: read and change those through these.
+t_slot slot_copy(const t_slot& slot);
+void slot_clear(t_slot& slot);
+// Points the slot at `to` if it still names `from`.
+bool slot_rename(t_slot& slot, const std::string& from, const std::string& to);
 
 /* SNA <-> the sub-cycle machine (Wave 1); the plain snapshot_load/save route
  * here automatically when the engine is active. Exposed for tests. */
 namespace subcycle {
 class Machine;
 }
-int snapshot_load_machine(subcycle::Machine& m, FILE* pfile);
-int snapshot_save_machine(subcycle::Machine& m, const std::string& filename);
+int snapshot_load_machine(
+    subcycle::Machine& m, FILE* pfile,
+    SnapshotSiliconDisc silicon_disc = SnapshotSiliconDisc::Keep);
+// `header_regs`: the registers for the file's header when they are not
+// m.regs(), which must be at an instruction boundary otherwise. A save that
+// fails leaves the file that was there.
+int snapshot_save_machine(subcycle::Machine& m, const std::string& filename,
+                          const Z80Regs* header_regs = nullptr);
 
 // Retrieve files that are passed as argument and update CPC fields so that
 // they will be loaded properly
 void fillSlots(std::vector<std::string> slot_list, t_CPC& CPC);
+// Whether fillSlots() finds a cartridge in the list: only a Plus has a port for
+// one, so the model must be settled before the machine is built.
+bool slot_list_has_cartridge(const std::vector<std::string>& slot_list);
 // Loads slot content in memory
 void loadSlots();
 

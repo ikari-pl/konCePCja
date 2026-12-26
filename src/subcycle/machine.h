@@ -32,6 +32,7 @@
 #include "hw/m4.h"
 #include "hw/mf2.h"
 #include "hw/plotter_hp7470a.h"
+#include "hw/ppi.h"
 #include "hw/printer.h"
 #include "hw/probe.h"
 #include "hw/rs232.h"
@@ -50,13 +51,12 @@ namespace subcycle {
 constexpr int kFbWidth = 768;
 constexpr int kFbHeight = 272;
 constexpr long kMasterPerFrame = 16000000L / 50;
-// Char = 16 master cycles (1 MHz char clock). The Fast batch runs one frame,
-// cut by a VSYNC edge; if none arrives (e.g. the post-reset window before the
-// firmware reprograms the CRTC — a HALT with interrupts off then free-runs with
-// no frame boundary) the batch must not run away. Cap it at the SAME span the
-// per-cycle path allows a single run_frame (kMasterPerFrame*2 masters ÷ 16),
-// then bail to per-cycle. A real frame VSYNC-cuts well under this (~20k chars).
-constexpr uint64_t kMaxFastChars = (kMasterPerFrame * 2) / 16;
+// Char = 16 master cycles (1 MHz char clock). A VSYNC ends a frame; with none
+// (R7 past the last line, or the window after a reset) run_frame() returns
+// after two frames' worth of cycles. The Fast batch stops this many chars
+// short of that, more than a HALT hop and an instruction take, and the frame
+// ends per-cycle on the very cycle every other tier ends it.
+constexpr long kFastTailChars = 160;
 constexpr long kPsgHz = 1000000;
 constexpr long kAudioHz = 44100;
 // PSG output units -> int16 (psg_output.h: kPsgChannelPeak).
@@ -102,9 +102,13 @@ class Machine {
   // the buffer in place (fdc-device.md §10); disk_dirty()/mark_disk_clean()
   // carry the host's persistence decision.
   bool insert_disk(uint8_t* dsk, size_t len, uint8_t unit = 0);
+  // The same, in a buffer FORMAT may make longer. It has to stay where it is.
+  bool insert_disk(std::vector<uint8_t>& dsk, uint8_t unit = 0);
   bool disk_dirty() const;
   void mark_disk_clean();
   bool insert_flux(const uint8_t* scp, size_t len);
+  // The image a flux disc in drive A takes its writes in.
+  std::vector<uint8_t>& flux_overlay() { return flux_dsk_; }
   void eject_disk(uint8_t unit = 0);
 
   // The cassette deck (caller-owned CDT; live wiring). The firmware owns the
@@ -128,10 +132,23 @@ class Machine {
   // Keeps ~2 frames of backlog; excess is dropped (live source, no rewind).
   void feed_line_levels(const uint8_t* levels, int count, int sample_rate);
 
-  // Tape OUTPUT capture: while enabled, run_frame samples the cassette wires
-  // at the audio rate — bit0 = data level (rdata to re-record a playing CDT,
-  // or wdata to record the CPC's own SAVE), bit1 = motor relay. The host
-  // renders these to the jack (data square + motor carrier), tape_line_in.h.
+  // How far into the fed levels the deck is. No part of save_devices(): a run
+  // that is thrown away puts it back, so that the next one hears them again.
+  struct LineInPos {
+    size_t at = 0;
+    long clock = 0;
+  };
+  LineInPos line_in_pos() const { return {line_q_pos_, line_acc_}; }
+  void set_line_in_pos(const LineInPos& pos) {
+    line_q_pos_ = pos.at;
+    line_acc_ = pos.clock;
+  }
+
+  // Tape OUTPUT capture: while enabled and the motor runs, run_frame samples
+  // the cassette wires at the audio rate — bit0 = data level (rdata to
+  // re-record a playing CDT, or wdata to record the CPC's own SAVE), bit1 =
+  // motor relay. The host renders these to the jack (data square + motor
+  // carrier), tape_line_in.h.
   void tape_out_capture(bool on, bool source_rdata);
   const std::vector<uint8_t>& tape_out_samples() const { return out_q_; }
 
@@ -174,6 +191,8 @@ class Machine {
   // host relays these to its KeyboardManager as notify_scanned() so a held key
   // releases only once its row was scanned (BufferedUntilRead under engine=1).
   uint16_t take_key_scanned_rows();
+  // Take whether the PSG's envelope shape was written since the last call.
+  bool take_env_shape_written();
   void key(uint8_t code, bool down);
 
   // Advance emulation until the video device completes one frame (bounded at
@@ -456,7 +475,10 @@ class Machine {
   // Plus/6128+ ASIC (asic-device.md): live only on model=3. Locked until a
   // Plus program sends the unlock knock; totally inert while unplugged.
   const Device* asic() const { return &adev_; }
-  void set_asic(bool plugged) { asic_set_plugged(&adev_, plugged); }
+  void set_asic(bool plugged) {
+    asic_set_plugged(&adev_, plugged);
+    ppi_set_plus(&pdev_, plugged);  // the ASIC replaces the 8255 too
+  }
   void set_m4(bool plugged) { m4_set_plugged(&m4dev_, plugged); }
   void set_m4_slot(int slot) { m4_set_slot(&m4dev_, slot); }
   void attach_m4_rom(const uint8_t* rom16k, size_t len) {
@@ -469,6 +491,9 @@ class Machine {
   void m4_config(const uint8_t* buf, uint16_t len) {
     m4_write_config(&m4dev_, buf, len);
   }
+  void m4_hold_cpu() { m4_hold(&m4dev_); }
+  bool m4_cpu_held() const { return m4_held(&m4dev_) != 0; }
+  void m4_sockinfo(const uint8_t* buf) { m4_write_sockinfo(&m4dev_, buf); }
 
   // AMX mouse (amx-mouse-device.md): whole mickeys + buttons from the host.
   const Device* amx() const { return &axdev_; }
@@ -548,6 +573,7 @@ class Machine {
  private:
   // run_frame's per-master-cycle work, split into named steps (each inlines
   // at -O2). They read/write the machine's live state directly.
+  bool tape_motor_on() const;  // the relay, off the PPI's latch too
   void capture_tape_output();  // sample the cassette wires at the audio rate
   void feed_tape_line_in();    // clock one queued live line-in level in
   void service_taps(
@@ -650,6 +676,19 @@ class Machine {
   bool wk_tape_live_ = false;  // frame-start cache: PLAY pressed or line-in
   bool wk_probe_on_ = false;   // frame-start cache: probe armed (taps/bps)
   bool wk_asic_on_ = false;    // frame-start cache: ASIC plugged (model 3)
+  // Expansions a tick on a moved line is enough for (tick_expansions).
+  static constexpr uint8_t kExpAmdrum = 0x01;
+  static constexpr uint8_t kExpMf2 = 0x02;
+  static constexpr uint8_t kExpAmx = 0x04;
+  static constexpr uint8_t kExpSmartwatch = 0x08;
+  static constexpr uint8_t kExpSymbiface = 0x10;
+  uint8_t wk_exp_on_ = 0;      // the plugged ones, as of recompose_active()
+  uint8_t wk_row_ext_ = 0xFF;  // last committed ay.row_ext
+  uint8_t exp_bit(const void* self) const;
+  void tick_expansions(const Bus& in, Bus& out);
+  // Paged in, or armed by STOP and waiting for the NMI fetch.
+  bool mf2_paged_in() const;
+  bool wk_prt_ran_ = false;    // an I/O write last cycle: show its end
   uint64_t wk_prt_skip_ = 0;   // printer cycles skipped since its last tick
   uint64_t wk_ga_skip_ = 0;    // GA cycles synthesized since its last tick
   bool wk_fdc_quiet_ = false;  // fdc_quiet() as of its last tick / frame start
@@ -678,12 +717,14 @@ class Machine {
   // driver-let promoted). run_frame enters it mid-frame at the first clean
   // point (Z80 boundary + committed phase 0) and it covers the frame's
   // remainder; exit re-materializes a per-cycle-resumable machine. All fs_*
-  // time is relative to the entry (fs_t0_); frame-quiet gates (tape idle, no
-  // probe/taps/capture/hook, FDC quiet at entry) are checked per frame. ---
+  // time is relative to the entry (fs_t0_); frame-quiet gates (no PLAY or
+  // tape capture while the motor is on, no line-in, latched probe, cycle hook
+  // or DMA, ...: see run_frame()) are checked per frame. ---
   bool fast_valid_ = false;  // canonical composition, ASIC dormant (recompose)
   uint64_t fs_t0_ = 0;       // z80 tstates at entry (≡ 0 mod 4 on the grid)
   uint64_t fs_chars_ = 0;    // eager CRTC+GA position (µs since entry)
-  uint64_t fs_cells_ = 0;    // lazy renderer position
+  uint64_t fs_char_limit_ = 0;  // the batch stops here if no VSYNC cut it
+  uint64_t fs_cells_ = 0;       // lazy renderer position
   // Audio rides two counters with the ACCUMULATE trailing the STEP by up to
   // one: chan_level changes only at sound steps, so unit k's accumulate is
   // valid anywhere between step k and step k+1 — deferring it until just
@@ -691,14 +732,17 @@ class Machine {
   // the resumed per-cycle loop instead of double-counting it at the seam.
   uint64_t fs_audio_steps_ = 0;
   uint64_t fs_audio_accs_ = 0;
-  uint64_t fs_fdc_done_ = 0;  // FDC master-cycle cursor (rel)
-  uint64_t fs_prt_done_ = 0;  // printer master-cycle cursor (rel)
-  bool fs_fdc_hot_ = false;   // FDC left its quiet contract mid-frame
-  bool fs_cut_ = false;       // the frame-completing VSYNC rise was advanced
-  bool fs_asic_on_ = false;   // entry cache: the ASIC is plugged (Plus)
-  bool fs_bail_ = false;      // leave the frame to the per-cycle loop (a
-                              // mid-frame DMA enable — F7 scope note)
-  bool fs_lpen_on_ = false;   // entry cache: light gun plugged (Fast char loop)
+  uint64_t fs_fdc_done_ = 0;    // FDC master-cycle cursor (rel)
+  uint64_t fs_prt_done_ = 0;    // printer master-cycle cursor (rel)
+  bool fs_cut_ = false;         // the frame-completing VSYNC rise was advanced
+  bool fs_asic_on_ = false;     // entry cache: the ASIC is plugged (Plus)
+  bool fs_bail_ = false;        // leave the frame to the per-cycle loop (a
+                                // mid-frame DMA enable — F7 scope note)
+  bool fs_tape_waits_ = false;  // entry cache: the motor would start the deck
+                                // (PLAY is down) or the line-out capture
+  uint64_t fs_tape_from_ = 0;   // the deck's first cycle with the motor on
+                                // (rel; 0 = it never came on in this batch)
+  bool fs_lpen_on_ = false;  // entry cache: light gun plugged (Fast char loop)
   bool fs_lpen_pending_ = false;  // the deferred LPEN latch (fire at char K →
                                   // latch char K+1). fs_advance_chars runs in
                                   // incremental chunks within a frame, so this
@@ -707,6 +751,7 @@ class Machine {
   uint32_t fs_target_ = 0;        // video frames target this run
   uint32_t fast_frames_run_ = 0;  // frames the batch driver completed (an
                                   // engagement signal: tests + the tier UI)
+  bool fs_mode_due_ = false;      // the GA has a mode latch still to come
   uint32_t fs_frames_seen_ = 0;   // frames at entry + eager-counted rises
   // Views [fs_cells_, fs_chars_) live at [fs_pend_head_, fs_pend_tail_) of a
   // flat per-frame buffer (indices reset at frame entry; capacity grown, never
@@ -717,6 +762,7 @@ class Machine {
   size_t fs_pend_head_ = 0;
   size_t fs_pend_tail_ = 0;
   uint8_t fs_vpages_ = 0;  // 16K pages the chain fetched this frame (bit/page)
+  uint64_t fs_ahead_ = 0;  // fs_vpages_ has the pages of all chars before this
   const uint8_t* fs_vram_ = nullptr;
   // IRQ horizon (F8): boundaries at rel T-state <= fs_irq_tmax_ may reuse
   // fs_irq_cache_ instead of advancing the chain and re-polling — the CRTC
@@ -730,10 +776,14 @@ class Machine {
     return tstate == 0 ? 0 : ((tstate - 1) / 4) + 1;
   }
   void fs_advance_chars(uint64_t target);
+  void fs_look_ahead(uint64_t target);
   void fs_render_below(uint64_t target);
   void fs_audio_steps(uint64_t steps);
   bool fs_irq() const;
   void fs_fdc_to(uint64_t rel_master);
+  uint8_t fs_expansion_io(uint16_t port, uint8_t data, bool write);
+  uint8_t fs_row_ext(uint8_t kbd_row) const;
+  uint8_t fs_smartwatch_read(uint16_t addr, uint8_t rom_byte) const;
   void fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1);
   uint8_t fs_io_read_event(uint16_t port, uint64_t rel_sample);
   // Z80BatchIO trampolines (ctx = this).
@@ -747,7 +797,7 @@ class Machine {
   // Run the frame's remainder under the Fast tier from a clean entry point.
   // Returns false when the board must finish the frame, including a
   // handover before a DMA enable.
-  bool run_frame_fast(VideoRegs& vr, uint32_t target);
+  bool run_frame_fast(VideoRegs& vr, uint32_t target, long budget);
 
   struct Tap {
     uint16_t addr;

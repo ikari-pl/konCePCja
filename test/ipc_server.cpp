@@ -33,6 +33,9 @@
 #include "devtools_ui.h"
 #include "emu_frame.h"
 #include "errors.h"
+#include "file_size_limit.h"
+#include "fileutils.h"
+#include "gfx_finder.h"
 #include "host_state.h"
 #include "host_surface.h"
 #include "imgui_state.h"
@@ -44,6 +47,7 @@
 #include "koncepcja_ipc_server.h"
 #include "m4board.h"
 #include "net_socket.h"
+#include "pokes.h"
 #include "serial_interface.h"
 #include "session_recording.h"
 #include "silicon_disc.h"
@@ -103,38 +107,41 @@ std::string send_command(const std::string& command) {
     ADD_FAILURE() << "test IPC server has not bound a port";
     return "";
   }
-#ifdef _WIN32
-  SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  EXPECT_NE(fd, INVALID_SOCKET);
-  if (fd == INVALID_SOCKET) return "";
-#else
-  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  EXPECT_GE(fd, 0);
-  if (fd < 0) return "";
-#endif
-
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(static_cast<uint16_t>(port));
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
+  // A new socket for every attempt: on macOS a socket whose connect was
+  // refused never connects again, so a retry just after a server restart
+  // could not succeed.
+#ifdef _WIN32
+  SOCKET fd = INVALID_SOCKET;
+#else
+  int fd = -1;
+#endif
   bool connected = false;
   for (int attempt = 0; attempt < 100 && !connected; attempt++) {
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-      connected = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  EXPECT_TRUE(connected);
-  if (!connected) {
+    if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    fd = ::socket(AF_INET, SOCK_STREAM, 0);
+#ifdef _WIN32
+    EXPECT_NE(fd, INVALID_SOCKET);
+    if (fd == INVALID_SOCKET) return "";
+#else
+    EXPECT_GE(fd, 0);
+    if (fd < 0) return "";
+#endif
+    connected =
+        ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    if (connected) break;
 #ifdef _WIN32
     closesocket(fd);
 #else
     ::close(fd);
 #endif
-    return "";
   }
+  EXPECT_TRUE(connected);
+  if (!connected) return "";
 
   std::string line = command + "\n";
 #ifdef _WIN32
@@ -794,8 +801,33 @@ TEST_F(IpcServerTest, AnHttpRequestLinePastTheLineCapIsRefusedToo) {
   EXPECT_EQ(std::string::npos, reply.find("OK pong")) << reply;
 }
 
-// Not the fixture: these start and stop servers of their own, while the
-// fixture's server is down.
+TEST_F(IpcServerTest, CommandsWaitForTheStart) {
+  struct Release {
+    ~Release() { ipc_release_commands(); }
+  } const release;
+  ipc_hold_commands(std::chrono::milliseconds(200));
+  EXPECT_OK(send_command("ping"));
+  EXPECT_OK(send_command("version"));
+  EXPECT_OK(send_command("help"));
+  EXPECT_EQ("ERR 409 machine-not-ready\n", send_command("mem write 0x4000 55"));
+  EXPECT_EQ(0, memory[1][0]) << "a refused command must not have run";
+
+  ipc_hold_commands(std::chrono::seconds(30));
+  std::atomic<bool> answered{false};
+  std::string reply;
+  std::thread client([&] {
+    reply = send_command("mem write 0x4000 55");
+    answered = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_FALSE(answered.load());
+  EXPECT_EQ(0, memory[1][0]);
+  ipc_release_commands();
+  client.join();
+  EXPECT_OK(reply);
+  EXPECT_EQ(0x55, memory[1][0]);
+}
+
 TEST_F(IpcServerTest, PreInitCommandsNeverCrashOnANullMachine) {
   // beads-nzhe: the IPC server binds before emulator_init() builds the
   // machine. With no machine up, machine-touching commands must fail closed
@@ -963,6 +995,45 @@ TEST_F(IpcServerLifecycle, StopInterruptsWindowStartup) {
   auto const start = std::chrono::steady_clock::now();
   server.stop();
   EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+}
+
+TEST_F(IpcServerLifecycle, StoppingTheServerEndsTheWaitForTheStart) {
+  struct Release {
+    ~Release() { ipc_release_commands(); }
+  } const release;
+  ipc_hold_commands(std::chrono::seconds(30));
+  KoncepcjaIpcServer server;
+  server.start();
+  int const port = wait_for_port(server);
+  ASSERT_GT(port, 0);
+  IpcTestClient client(port);
+  ASSERT_TRUE(client.connected());
+  ASSERT_TRUE(client.send("ping; regs\n"));
+  // The pong says the server has the line, so `regs` is what it does next.
+  ASSERT_EQ("OK pong\n", client.read_lines(1, 5000));
+  EXPECT_EQ("", client.read_lines(1, 100));
+  auto const asked = std::chrono::steady_clock::now();
+  server.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - asked, std::chrono::seconds(5));
+  EXPECT_EQ("ERR 503 shutting-down\n", client.read_lines(1, 5000));
+}
+
+TEST_F(IpcServerLifecycle, AStoppedServerHasNoPortUntilItListensAgain) {
+  KoncepcjaIpcServer server;
+  EXPECT_EQ(0, server.port());
+  for (int round = 0; round < 2; round++) {
+    server.start();
+    int const port = wait_for_port(server);
+    ASSERT_GT(port, 0);
+    {
+      IpcTestClient client(port);
+      ASSERT_TRUE(client.connected()) << "a published port must be listening";
+      ASSERT_TRUE(client.send("ping\n"));
+      EXPECT_EQ("OK pong\n", client.read_lines(1, 5000));
+    }
+    server.stop();
+    EXPECT_EQ(0, server.port());
+  }
 }
 
 TEST_F(IpcServerLifecycle, StopDoesNotWaitOutAnIdleClient) {
@@ -1655,7 +1726,9 @@ TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   std::string const ksr = (dir / "run.ksr").string();
+  // The user's own file beside the recording: neither command touches it.
   std::string const sna = ksr + ".sna";
+  std::ofstream(sna) << "mine";
   TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
   ASSERT_TRUE(rom.started());
   ASSERT_EQ(SessionState::IDLE, g_session.state());
@@ -1669,12 +1742,11 @@ TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
   cpc_resume();
 
   refused_while_stuck("session record " + ksr);
-  EXPECT_FALSE(std::filesystem::exists(sna)) << "saved beside a running frame";
+  EXPECT_FALSE(std::filesystem::exists(ksr)) << "saved beside a running frame";
   EXPECT_EQ(SessionState::IDLE, g_session.state());
 
   EXPECT_EQ("OK recording to " + ksr + "\n",
             send_command("session record " + ksr));
-  EXPECT_TRUE(std::filesystem::exists(sna));
   EXPECT_EQ("ERR 400 session-already-active\n",
             send_command("session record " + ksr));
   g_session.record_frame_sync();
@@ -1684,22 +1756,99 @@ TEST_F(IpcServerTest, SessionCommandsFailClosedOnAStuckZ80Thread) {
             send_command("session stop"));
   EXPECT_EQ("ERR 400 no-active-session\n", send_command("session stop"));
 
-  std::filesystem::remove(sna);
   refused_while_stuck("session play " + ksr);
-  EXPECT_FALSE(std::filesystem::exists(sna)) << "the replay was started";
   EXPECT_EQ(SessionState::IDLE, g_session.state());
   EXPECT_EQ("OK playing from " + ksr + " frames=1\n",
             send_command("session play " + ksr));
   EXPECT_EQ("OK stopped playback\n", send_command("session stop"));
 
   std::string const missing = (dir / "none" / "run.ksr").string();
-  EXPECT_EQ("ERR 500 snapshot-save-failed\n",
+  EXPECT_EQ("ERR 500 record-start-failed\n",
             send_command("session record " + missing));
   EXPECT_EQ("ERR 500 playback-start-failed\n",
             send_command("session play " + missing));
+  EXPECT_EQ("ERR 403 path-traversal-blocked\n",
+            send_command("session record ../run.ksr"));
+  EXPECT_EQ("ERR 403 path-traversal-blocked\n",
+            send_command("session play ../run.ksr"));
   EXPECT_FALSE(CPC.paused);
+  std::string kept;
+  std::ifstream(sna) >> kept;
+  EXPECT_EQ("mine", kept);
+
+  if (ScopedFileSizeLimit::supported()) {
+    ASSERT_EQ("OK recording to " + ksr + "\n",
+              send_command("session record " + ksr));
+    std::string resp;
+    {
+      ScopedFileSizeLimit const limit(1024);  // the disc is full from here on
+      ASSERT_TRUE(limit.active());
+      g_session.record_frame_sync();
+      resp = send_command("session stop");
+    }
+    EXPECT_EQ(0u, resp.rfind("ERR 500 write-failed ", 0)) << resp;
+    EXPECT_EQ(SessionState::IDLE, g_session.state());
+  }
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+// gfx looks at and paints the RAM the CPU has banked in, as `mem read
+// --view=ram` and `mem write` do: with RAM configuration 4 that is another
+// page at &4000 than the base one.
+TEST_F(IpcServerTest, GfxShowsAndPaintsTheRamTheCpuHasBankedIn) {
+  // LD BC,&7FC4 : OUT (C),C : DI : JR $
+  TestBridgeRom const rom({0x01, 0xC4, 0x7F, 0xED, 0x49, 0xF3, 0x18, 0xFE});
+  ASSERT_TRUE(rom.started());
+  for (int i = 0; i < 3; i++)
+    ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame());
+  EXPECT_OK(send_command("mem write 0x4000 8000"));
+  EXPECT_EQ(0u, send_command("gfx paint 0x4000 2 1 0 1 0 15").rfind("OK", 0));
+  EXPECT_EQ("OK D500\n", send_command("mem read 0x4000 2 --view=ram"));
+  EXPECT_EQ("OK D500\n", send_command("mem read 0x4000 2 --bank=4"));
+  EXPECT_EQ("OK 0000\n", send_command("mem read 0x4000 2 --bank=1"));
+  EXPECT_EQ("OK 4x1 mode=0\n", send_command("gfx view 0x4000 2 1 0"));
+
+  std::string const bmp =
+      (std::filesystem::temp_directory_path() /
+       ("koncepcja-gfx-" + std::to_string(startup_manifest_self_pid()) +
+        ".bmp"))
+          .string();
+  unsigned int const saved_intensity = CPC.scr_intensity;
+  CPC.scr_intensity = 10;
+  GateArray.ink_values[0] = 20;   // black
+  GateArray.ink_values[1] = 12;   // bright red
+  GateArray.ink_values[15] = 11;  // white
+  EXPECT_OK(send_command("gfx view 0x4000 2 1 0 " + bmp));
+  std::string file;
+  ASSERT_TRUE(file_read_all(bmp, file));
+  std::filesystem::remove(bmp);
+  ASSERT_EQ(54u + 16u, file.size());
+  uint32_t palette[16];
+  gfx_get_palette_rgba(gfx_read_plus_palette(), palette, 16);
+  CPC.scr_intensity = saved_intensity;
+  auto const pixel = [&file](int x) { return file.substr(54 + (x * 4), 3); };
+  auto const ink = [&palette](int pen) {
+    uint32_t const c = palette[pen];
+    return std::string{static_cast<char>(c >> 16), static_cast<char>(c >> 8),
+                       static_cast<char>(c)};
+  };
+  EXPECT_NE(ink(0), ink(1));
+  EXPECT_EQ(ink(1), pixel(0));
+  EXPECT_EQ(ink(15), pixel(1));
+  EXPECT_EQ(ink(0), pixel(2));
+
+  EXPECT_EQ("ERR 400 paint failed (out of bounds?)\n",
+            send_command("gfx paint 0x4000 2 1 0 4 0 15"));
+  EXPECT_EQ("ERR 400 width must be 1-256 bytes\n",
+            send_command("gfx paint 0x4000 100000 1 0 0 0 15"));
+
+  // The palette is the machine's too: not read beside a running frame.
+  EXPECT_EQ(0u, send_command("gfx palette").rfind("OK", 0));
+  cpc_resume();
+  StuckZ80Thread const stuck(50);
+  EXPECT_EQ(0u, send_command("gfx palette").rfind("ERR 409 z80-not-idle", 0));
+  EXPECT_FALSE(CPC.paused) << "the machine was left paused";
 }
 
 // A staged RAM size waits for a rebuild; until then replies show the RAM the
@@ -1940,32 +2089,47 @@ namespace {
 std::atomic<int> g_screenshot_run_events{0};
 void count_run_event(const CpcRunEvent&) { ++g_screenshot_run_events; }
 
-// A file that is already there: the command polls for the path to appear.
-std::string existing_screenshot_file() {
-  auto const path =
-      std::filesystem::temp_directory_path() / "koncepcja-ipc-window-shot.png";
-  std::ofstream(path) << "x";
-  return path.string();
-}
+// Plays the render thread: serves the first request that comes, with no
+// window surface to save from.
+class WindowRequestServer {
+ public:
+  WindowRequestServer()
+      : thread_([this] {
+          std::uint64_t const before = video_window_screenshots_taken();
+          while (!stop_ && video_window_screenshots_taken() == before) {
+            video_serve_window_screenshot();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+        }) {}
+  ~WindowRequestServer() {
+    stop_ = true;
+    thread_.join();
+  }
+
+ private:
+  std::atomic<bool> stop_{false};
+  std::thread thread_;  // last: it reads the flag above
+};
 }  // namespace
 
 TEST_F(IpcServerTest, AWindowScreenshotIsNotAnnouncedAsAStop) {
-  std::string const path = existing_screenshot_file();
   cpc_resume();
   ASSERT_FALSE(cpc_announced_stopped());
   g_screenshot_run_events = 0;
   cpc_set_run_state_observer(&count_run_event);
-  EXPECT_OK(send_command("screenshot window " + path));
+  {
+    // Nothing was written, and the reply says so rather than OK.
+    WindowRequestServer const render_thread;
+    EXPECT_EQ("ERR 500 write-failed\n",
+              send_command("screenshot window x.png"));
+  }
   cpc_set_run_state_observer(nullptr);
-  video_request_window_screenshot("");
-  std::filesystem::remove(path);
   EXPECT_EQ(0, g_screenshot_run_events.load())
       << "borrowing the machine for a frame is not a stop";
   EXPECT_FALSE(CPC.paused);
 }
 
 TEST_F(IpcServerTest, AWindowScreenshotResumesUnderAnothersLease) {
-  std::string const path = existing_screenshot_file();
   cpc_resume();
   ASSERT_FALSE(CPC.paused);
   // The second actor: takes a lease as soon as the screenshot has the machine
@@ -1980,11 +2144,12 @@ TEST_F(IpcServerTest, AWindowScreenshotResumesUnderAnothersLease) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     lease.restore_run_state();
   });
-  EXPECT_OK(send_command("screenshot window " + path));
+  {
+    WindowRequestServer const render_thread;
+    send_command("screenshot window x.png");
+  }
   give_up = true;
   other.join();
-  video_request_window_screenshot("");
-  std::filesystem::remove(path);
   EXPECT_FALSE(CPC.paused) << "running before the screenshot, stopped after";
   cpc_resume();
 }
@@ -2751,13 +2916,13 @@ TEST_F(IpcServerTest, TypeAndAutotypePreserveATrailingSpace) {
 // ─────────────────────────────────────────────────
 
 TEST_F(IpcServerTest, GunDrainAppliesAimAndTrigger) {
-  // Stub the video plugin so the drain's window->CPC mapping is known:
-  // phazer_x = (x - x_offset) * x_scale, phazer_y = (y - y_offset) * y_scale.
+  // Stub the video plugin so the drain's window->frame mapping is known: the
+  // 768x272 frame is drawn 384x136 points large from (10, 20).
   static video_plugin stub{};
   stub.x_offset = 10;
   stub.y_offset = 20;
-  stub.x_scale = 2.0f;
-  stub.y_scale = 4.0f;
+  stub.width = 384;
+  stub.height = 136;
   video_plugin* const saved = vid_plugin;
   vid_plugin = &stub;
 
@@ -2772,8 +2937,8 @@ TEST_F(IpcServerTest, GunDrainAppliesAimAndTrigger) {
   EXPECT_OK(send_command("input gun trigger down"));
   ipc_drain_input();
 
-  EXPECT_EQ(CPC.phazer_x, static_cast<unsigned int>((30 - 10) * 2.0f));
-  EXPECT_EQ(CPC.phazer_y, static_cast<unsigned int>((40 - 20) * 4.0f));
+  EXPECT_EQ(CPC.phazer_x, static_cast<unsigned int>((30 - 10) * 2));
+  EXPECT_EQ(CPC.phazer_y, static_cast<unsigned int>((40 - 20) * 2));
   EXPECT_TRUE(CPC.phazer_pressed);
 
   EXPECT_OK(send_command("input gun trigger up"));
@@ -2949,6 +3114,15 @@ TEST_F(IpcServerBoardTest, TapeSeekWorksWithoutDevTools) {
   EXPECT_OK(send_command("tape seek 2"));
   EXPECT_EQ("ERR 400 block-out-of-range\n", send_command("tape seek 3"));
   EXPECT_EQ("ERR 400 block-out-of-range\n", send_command("tape seek -1"));
+}
+
+// An ejected tape has no blocks left to seek to.
+TEST_F(IpcServerBoardTest, TapeEjectEmptiesTheBlockTable) {
+  byte block = 0;
+  g_host_tape.block_offsets = {&block};
+  EXPECT_OK(send_command("tape seek 0"));
+  EXPECT_OK(send_command("tape eject"));
+  EXPECT_EQ("ERR 409 no-tape\n", send_command("tape seek 0"));
 }
 
 // beads-0ir.1: `hash frame` and `hash vram` hash the machine's own frame
@@ -3393,6 +3567,70 @@ TEST_F(IpcServerTest, DisasmTextIsUnchanged) {
             "9009:     1805 jr $05  ; $9010\n");
 }
 
+// What `disasm export` writes assembles back in the same machine.
+TEST_F(IpcServerTest, DisasmExportAssemblesBack) {
+  send_command("mem write 0x9000 10FEDD7EFB18F9C9");
+  std::string const reply = send_command("disasm export 0x9000 0x9007");
+  ASSERT_EQ(0u, reply.find("OK\n")) << reply;
+  EXPECT_NE(std::string::npos, reply.find("  djnz $9000 ")) << reply;
+  EXPECT_NE(std::string::npos, reply.find("  jr $9000 ")) << reply;
+  g_asm_source.set(reply.substr(3));
+  send_command("mem fill 0x9000 8 00");
+  EXPECT_EQ(0u, send_command("asm assemble").find("OK bytes=8 start=9000"));
+  EXPECT_EQ(0u, send_command("mem read 0x9000 8").find("OK 10FEDD7EFB18F9C9"));
+  g_asm_source.set("");
+}
+
+namespace {
+std::string load_poke(const std::string& value_line) {
+  auto const path =
+      std::filesystem::temp_directory_path() / "koncepcja-ipc-poke-test.pok";
+  {
+    std::ofstream f(path);
+    f << "NGame\nMLives\n" << value_line << "\n";
+  }
+  std::string const error = g_poke_manager.load(path.string());
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  return error;
+}
+}  // namespace
+
+// The byte a poke saves is the one it replaces, not the ROM's over it.
+TEST_F(IpcServerTest, PokeUnapplyPutsTheRamByteBackUnderARom) {
+  ASSERT_EQ("", load_poke("Y 256 1 0"));
+  std::vector<byte> rom(0x4000, 0x2F);
+  byte* const saved = membank_read[0];
+  membank_read[0] = rom.data();
+  memory[0][0x100] = 0x55;
+  EXPECT_EQ(0u, send_command("poke apply 0 0").find("OK applied 1"));
+  EXPECT_EQ(0x01, memory[0][0x100]);
+  EXPECT_EQ(0u, send_command("poke unapply 0 0").find("OK restored 1"));
+  EXPECT_EQ(0x55, memory[0][0x100]);
+  membank_read[0] = saved;
+  g_poke_manager.clear();
+}
+
+TEST_F(IpcServerTest, PokeThatAsksForAValue) {
+  ASSERT_EQ("", load_poke("Y 8 16384 256 0"));
+  memory[1][0] = 0x55;
+  EXPECT_NE(std::string::npos,
+            send_command("poke list").find("[value-required]"));
+  EXPECT_EQ(0u, send_command("poke apply 0 0").find("ERR 400 value-required"));
+  EXPECT_NE(std::string::npos,
+            send_command("poke apply 0 all").find("1 skipped"));
+  EXPECT_EQ(0u, send_command("poke apply 0 0 256").find("ERR 400 value"));
+  EXPECT_EQ(0u, send_command("poke apply 0 0 x").find("ERR 400 value"));
+  EXPECT_EQ(0x55, memory[1][0]);
+  EXPECT_EQ("OK applied 1 values\n", send_command("poke apply 0 0 9"));
+  EXPECT_EQ(0x09, memory[1][0]);
+
+  ASSERT_EQ("", load_poke("Y 16384 1 0"));
+  EXPECT_EQ("ERR 400 this poke takes no value\n",
+            send_command("poke apply 0 0 9"));
+  g_poke_manager.clear();
+}
+
 // On Windows std::filesystem throws on a path that is not UTF-8; left alone,
 // that would end the server thread and the emulator with it. Elsewhere the
 // directory that is not there gives the error.
@@ -3413,4 +3651,208 @@ TEST_F(IpcServerTest, APathThatIsNotUtf8IsAnErrorReply) {
   }
   g_m4board.sd_root_path = saved_root;
   g_m4board.current_dir = saved_dir;
+}
+
+namespace {
+bool refused(const std::string& reply, const std::string& how) {
+  return reply.rfind("ERR " + how, 0) == 0;
+}
+
+// A directory of its own, with a blank in its name, gone afterwards.
+class SpacedDir {
+ public:
+  SpacedDir()
+      : path_(std::filesystem::temp_directory_path() / "koncepcja ipc test") {
+    std::filesystem::remove_all(path_);
+    std::filesystem::create_directories(path_);
+  }
+  ~SpacedDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  std::string file(const std::string& name) const {
+    return (path_ / name).string();
+  }
+
+ private:
+  std::filesystem::path path_;
+};
+}  // namespace
+
+TEST_F(IpcServerTest, AMistypedNumberIsRefusedWhateverItsPrefix) {
+  for (char const* word : {"$BB5Q", "&80zz", "#4 000x", "0x40g0", "$"}) {
+    std::string const command = std::string("bp add ") + word;
+    EXPECT_TRUE(refused(send_command(command), "400")) << command;
+  }
+  EXPECT_EQ("OK count=0\n", send_command("bp list"));
+  EXPECT_OK(send_command("bp add $BB5A"));
+  EXPECT_NE(std::string::npos, send_command("bp list").find("BB5A"));
+}
+
+TEST_F(IpcServerTest, HexBytesAreCheckedBeforeAnythingIsWritten) {
+  EXPECT_OK(send_command("mem write 0x4000 0xC3"));
+  EXPECT_OK(send_command("mem fill 0x4001 2 0xFF"));
+  EXPECT_EQ("OK C3FFFF\n", send_command("mem read 0x4000 3"));
+  for (char const* command :
+       {"mem write 0x4000 4G", "mem write 0x4000 11 2", "mem fill 0x4000 4 F",
+        "mem find hex 0 0xFFFF C3 ZZ", "search hex C3 ZZ"}) {
+    EXPECT_TRUE(refused(send_command(command), "400 bad-hex")) << command;
+  }
+  EXPECT_EQ("OK C3FFFF\n", send_command("mem read 0x4000 3"));
+  // Every byte given counts, however they are spaced.
+  EXPECT_EQ("OK 4000\n", send_command("mem find hex 0x4000 0x4010 C3 FFFF"));
+  EXPECT_EQ("OK\n", send_command("mem find hex 0x4000 0x4010 C3 00"));
+}
+
+TEST_F(IpcServerTest, APassCountNeedsNoCondition) {
+  EXPECT_OK(send_command("bp add 0x4000 pass 100"));
+  EXPECT_NE(std::string::npos, send_command("bp list").find("pass 100"));
+  EXPECT_OK(send_command("wp add 0x4000 1 rw pass 5"));
+  EXPECT_NE(std::string::npos, send_command("wp list").find("pass 5"));
+  for (char const* command :
+       {"bp add 0x4100 pass", "bp add 0x4100 pass -1", "bp add 0x4100 if",
+        "bp add 0x4100 when a=1", "wp add 0x4100 1 rw pass x"}) {
+    EXPECT_TRUE(refused(send_command(command), "400")) << command;
+  }
+  EXPECT_NE(std::string::npos, send_command("bp list").find("count=1"));
+  EXPECT_NE(std::string::npos, send_command("wp list").find("count=1"));
+}
+
+// `bp add` and `wp add` read their clauses by the same rules.
+TEST_F(IpcServerTest, BreakpointAndWatchpointClausesFollowTheSameRules) {
+  for (std::string const cmd : {"bp", "wp"}) {
+    std::string const add = cmd + " add 0x4200 ";
+    EXPECT_OK(send_command(add + "IF a = 1 PASS 3"));
+    EXPECT_OK(send_command(add + "pass 4 if b = 2"));
+    std::string const list = send_command(cmd + " list");
+    EXPECT_NE(std::string::npos, list.find("count=2")) << list;
+    EXPECT_NE(std::string::npos, list.find("[if a = 1][pass 3]")) << list;
+    EXPECT_NE(std::string::npos, list.find("[if b = 2][pass 4]")) << list;
+    EXPECT_EQ("ERR 400 bad-expr: empty condition\n", send_command(add + "if"));
+    EXPECT_EQ("ERR 400 pass must be 0 or more\n",
+              send_command(add + "pass -1"));
+    EXPECT_EQ("ERR 400 unknown-word 'when'\n", send_command(add + "when a=1"));
+    EXPECT_TRUE(refused(send_command(add + "if ("), "400 bad-expr"));
+    EXPECT_EQ(list, send_command(cmd + " list"));
+    EXPECT_OK(send_command(cmd + " clear"));
+  }
+}
+
+TEST_F(IpcServerTest, WatchpointAndPortArgumentsAreNotGuessed) {
+  for (char const* command :
+       {"wp add 0x4000 0", "wp add 0x4000 65536", "wp add 0x4000 1z",
+        "iobp add ZZXX", "iobp add BC00 0x10000",
+        "iobp add BC00 FF00 sideways"}) {
+    EXPECT_TRUE(refused(send_command(command), "400")) << command;
+  }
+  EXPECT_EQ("OK count=0\n", send_command("wp list"));
+  EXPECT_OK(send_command("iobp add BC00 FF00"));
+  EXPECT_NE(std::string::npos, send_command("iobp list").find("BC00/FF00"));
+  EXPECT_OK(send_command("iobp clear"));
+}
+
+TEST_F(IpcServerTest, WaitPcNeedsAnAddress) {
+  EXPECT_TRUE(refused(send_command("wait pc"), "400 usage"));
+}
+
+TEST_F(IpcServerTest, ATraceBufferSizeHasLimits) {
+  for (char const* count : {"-1", "0", "16777217"}) {
+    EXPECT_TRUE(refused(send_command(std::string("trace on ") + count), "400"))
+        << count;
+  }
+  EXPECT_OK(send_command("trace on 100"));
+  EXPECT_OK(send_command("trace off"));
+}
+
+TEST_F(IpcServerTest, AnEventThatWouldWaitForItsOwnFrameIsRefused) {
+  for (char const* what :
+       {"step 1", "step frame 1", "wait vbl 1", "input key A",
+        "input chord SHIFT+A", "config save", "config apply"}) {
+    EXPECT_TRUE(refused(send_command(std::string("event once vbl=1 ") + what),
+                        "409 not-from-event"))
+        << what;
+  }
+  EXPECT_TRUE(refused(send_command("event on vbl=0 ping"), "400"));
+  EXPECT_EQ("OK count=0\n", send_command("event list"));
+}
+
+TEST_F(IpcServerTest, DiskNewDoesNotReplaceAFileUnasked) {
+  SpacedDir const dir;
+  std::string const disc = "\"" + dir.file("a.dsk") + "\"";
+  EXPECT_OK(send_command("disk new " + disc));
+  {
+    std::ofstream(dir.file("a.dsk")) << "mine";
+  }
+  EXPECT_TRUE(refused(send_command("disk new " + disc), "409 file-exists"));
+  EXPECT_EQ(4U, std::filesystem::file_size(dir.file("a.dsk")));
+  EXPECT_OK(send_command("disk new " + disc + " data sector --force"));
+  EXPECT_LT(100000U, std::filesystem::file_size(dir.file("a.dsk")));
+}
+
+TEST_F(IpcServerTest, ABadSectorArgumentLeavesTheMachineRunning) {
+  cpc_resume();
+  for (char const* command :
+       {"disk sector read A zz 0 C1", "disk sector read A 0 0 XY",
+        "disk sector write A 0 0 C1 1", "disk sector info A 0 q"}) {
+    EXPECT_TRUE(refused(send_command(command), "400")) << command;
+    EXPECT_FALSE(CPC.paused) << command;
+  }
+}
+
+TEST_F(IpcServerTest, APathWithSpacesIsQuotedOrRefused) {
+  SpacedDir const dir;
+  std::string const path = dir.file("out file.asm");
+  EXPECT_TRUE(refused(send_command("disasm export 0x4000 0x4010 " + path),
+                      "400 too-many-words"));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_OK(send_command("disasm export 0x4000 0x4010 \"" + path + "\""));
+  EXPECT_TRUE(std::filesystem::exists(path));
+
+  std::string const session = dir.file("my game.ksr");
+  std::string const cut = session.substr(0, session.find(' '));
+  for (const char* verb : {"record ", "play "}) {
+    EXPECT_TRUE(refused(send_command(std::string("session ") + verb + session),
+                        "400 too-many-words"));
+  }
+  EXPECT_FALSE(std::filesystem::exists(cut + ".sna"));
+}
+
+TEST_F(IpcServerTest, TheM4FolderMayBeQuotedOrNot) {
+  std::string const before = g_m4board.sd_root_path;
+  for (const char* typed : {"/x/My Games/sd", "\"/x/My Games/sd\""}) {
+    EXPECT_OK(send_command(std::string("config set m4_sd_path ") + typed));
+    EXPECT_EQ("/x/My Games/sd", g_m4board.sd_root_path.get()) << typed;
+  }
+  g_m4board.sd_root_path = before;
+}
+
+TEST_F(IpcServerTest, ALongNameDoesNotCutAReplyShort) {
+  std::string const label(200, 'x');
+  SpacedDir const dir;
+  {
+    std::ofstream(dir.file("long.asm")) << " org &4000\n" << label << " nop\n";
+  }
+  EXPECT_OK(send_command("asm load \"" + dir.file("long.asm") + "\""));
+  EXPECT_OK(send_command("asm assemble"));
+  std::string const reply = send_command("asm symbols");
+  EXPECT_NE(std::string::npos, reply.find("=4000")) << reply;
+}
+
+TEST_F(IpcServerTest, ARomShorterThan16KIsFittedAndALongerOneRefused) {
+  SpacedDir const dir;
+  auto const write_rom = [&](const std::string& name, std::size_t size) {
+    std::string image(size, '\0');
+    image[0] = 1;
+    image[1] = 7;
+    std::ofstream(dir.file(name), std::ios::binary) << image;
+    return "\"" + dir.file(name) + "\"";
+  };
+  std::string const short_rom = write_rom("small.rom", 8192);
+  std::string const big = write_rom("big.rom", 16385);
+  EXPECT_TRUE(refused(send_command("rom load 13 " + big), "400 rom-too-big"));
+  EXPECT_OK(send_command("rom load 13 " + short_rom));
+  std::string const info = send_command("rom info 13");
+  EXPECT_NE(std::string::npos, info.find("path=" + dir.file("small.rom")))
+      << info;
+  EXPECT_OK(send_command("rom unload 13"));
 }

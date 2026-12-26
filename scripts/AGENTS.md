@@ -11,13 +11,14 @@ Small build, packaging and data helper scripts that a developer or a packaging j
 |------|-------------|
 | `build-macos.sh` | `make -j<ncpu> ARCH=macos "$@"`. The preferred macOS build entry point (root `AGENTS.md`). |
 | `build-win64.bat` | Builds `koncepcja.exe` with MSYS2 MINGW64 (`make ARCH=win64`). Set `MSYS2_ROOT` if MSYS2 is not in `C:\msys64`; an optional argument is a make target such as `distrib`. |
-| `build-sdl.sh` | Configures and builds `vendor/SDL` with CMake into `vendor/SDL/build` (shared and static, tests off, Release), for `CMAKE_OSX_DEPLOYMENT_TARGET` `$MACOSX_DEPLOYMENT_TARGET` (default 13.0, the makefile's). |
+| `build-sdl.sh` | Patches, configures and builds `vendor/SDL` with CMake into `vendor/SDL/build` (shared and static, tests off, Release), for `CMAKE_OSX_DEPLOYMENT_TARGET` `$MACOSX_DEPLOYMENT_TARGET` (default 13.0, the makefile's). |
 | `build-macos-deps.sh` | Builds libpng 1.6.59 and libjpeg-turbo 3.2.2 (pinned version and SHA-256, checked before unpacking) static, for `MACOSX_DEPLOYMENT_TARGET` (default 13.0) and `MACOS_DEPS_ARCH` (default `uname -m`), into the git-ignored `vendor/macos-deps/install`. Stages under `vendor/` and swaps the prefix in with one rename. The makefile links them from there on macOS, ahead of Homebrew; a macOS release build stops without them. FreeType and Brotli are not built: nothing on macOS links them. CI caches the prefix by the script's hash (`.github/actions/macos-setup`). |
-| `apply-sdl-patches.sh`, `update-sdl.sh` | Apply a patch file / move the SDL submodule to the newest `release-*` tag. See the warning below. |
+| `apply-sdl-patches.cmake`, `apply-sdl-patches.sh` | Applies every `vendor/sdl-patches/*.patch` to `vendor/SDL`: skips one that is in already, fails on one that does not fit. Uses `git` in the submodule, `patch` in a source tarball. `CMakeLists.txt` includes the `.cmake` file, `debian/rules` runs it with `cmake -P`; the `.sh` is the same for the CI setup actions, `build-sdl.sh` and `build-appimage.sh`. |
+| `update-sdl.sh` | Moves the SDL submodule to the newest `release-*` tag (or `SDL_REF`): takes the patches out, checks the tag out and applies them again. |
 | `compile_shaders.sh` | Developer tool, not run by CI: compiles `src/shaders/` sources into SPIR-V / DXBC blobs under `src/shaders/blobs`. |
 | `blob_to_header.py` | Rewrites `src/shaders/{blit,crt}_{dxbc,spirv}_blobs.h` from the compiled blobs; run after `compile_shaders.sh`. Also run by `.github/workflows/shader-blobs.yml`. |
 | `fetch-sparkle.sh` | Downloads Sparkle 2.11.1 (pinned version and SHA-256), verifies it, and unpacks `Sparkle.framework` and `bin/` (`sign_update`, `generate_keys`, `generate_appcast`) into the git-ignored `vendor/Sparkle/`, staged under `vendor/` so the swap is a rename on one volume. A macOS release build (`KONCPC_RELEASE_BUILD=1`) stops with an error until it has run. |
-| `unit-test-shards.sh` | Runs `./test_runner` in parallel processes (default: one per core, plus one for the suites that need a port to themselves), each with its own temporary directory. Prints the log of a part that failed. The coverage job uses it. |
+| `unit-test-shards.sh` | Runs the unit suite (`./test_runner`, or the binary `TEST_RUNNER` names) in parallel processes (default: one per core, plus one for the suites that need a port to themselves and one for those that start the IPC server), each with its own temporary directory. Prints the log of a part that failed. Every CI job that runs the unit suite uses it, Windows (Git Bash) included. |
 | `fetch-z80-sst.sh` | Downloads SingleStepTests Z80 JSON into `test/hw/sst/` (trimmed slice, default 100 cases per opcode). Needs `curl` and `jq`. |
 | `dsk_add_file.py` | `dsk_add_file.py <disk.dsk> <host_file> <CPM_NAME.EXT>`: adds a file to an Extended DSK in CPC Data format (sectors `$C1`-`$C9`, 1K blocks). |
 | `appimage/build-appimage.sh` | Builds `release/linux-packages/konCePCja-<version>-<arch>.AppImage`. Run through `make appimage`, which sets `VERSION`. |
@@ -30,7 +31,7 @@ Small build, packaging and data helper scripts that a developer or a packaging j
 
 ## For AI Agents
 ### Working In This Directory
-- **`apply-sdl-patches.sh` and `update-sdl.sh` are out of step with the tree.** Both look for `vendor/SDL/patches/koncepcja-menu.patch`, a file that does not exist. The patches CI and releases use are `vendor/sdl-patches/*.patch`, applied with `git -C vendor/SDL apply` by the two setup actions in `.github/actions/`. Do not assume these two scripts apply the current patches; check the setup actions first.
+- A new way of building `vendor/SDL` must run `apply-sdl-patches` first: patch 0002 fixes a heap overflow on every platform.
 - `build-appimage.sh` must be built on the oldest supported distribution (the glibc symbols the binary asks for come from the build machine). It pins its tools by version and SHA-256 and runs them with `APPIMAGE_EXTRACT_AND_RUN=1`, so no FUSE is needed. Tools go to `$APPIMAGE_TOOLS_DIR` (default `release/appimage/tools`).
 - The Z80 SST fixture slice is committed so CI has a permanent oracle; only rerun `fetch-z80-sst.sh` to widen it.
 - Shaders: the Metal backend ships MSL source in the header, so only SPIR-V and DXBC are compiled.

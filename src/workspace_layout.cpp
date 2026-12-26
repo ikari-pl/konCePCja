@@ -75,12 +75,31 @@ void workspace_render_dockspace() {
 // CPC Screen window (docked mode)
 // ─────────────────────────────────────────────────
 
-void workspace_render_cpc_screen() {
-  if (CPC.workspace_layout != t_CPC::WorkspaceLayoutMode::Docked) return;
+void workspace_picture_size(t_CPC::ScreenScale scale, bool crt_aspect,
+                            float avail_w, float avail_h, float& w, float& h) {
+  auto const src_w = static_cast<float>(CPC_RENDER_WIDTH);
+  float const src_h = crt_aspect
+                          ? src_w * 3 / 4
+                          : static_cast<float>(CPC_VISIBLE_SCR_HEIGHT * 2);
+  float const factor = scale == t_CPC::ScreenScale::Fit
+                           ? std::min(avail_w / src_w, avail_h / src_h)
+                           : static_cast<float>(scale);
+  w = src_w * factor;
+  h = src_h * factor;
+}
 
-  ImTextureID const tex = static_cast<ImTextureID>(video_get_cpc_texture());
+void workspace_render_cpc_screen() {
   int tex_w, tex_h;
   video_get_cpc_size(tex_w, tex_h);
+  workspace_render_cpc_picture(video_get_cpc_texture(), tex_w, tex_h);
+}
+
+void workspace_render_cpc_picture(uintptr_t texture, int tex_w, int tex_h) {
+  imgui_state.docked_picture = {};
+  imgui_state.docked_picture_hovered = false;
+  if (CPC.workspace_layout != t_CPC::WorkspaceLayoutMode::Docked) return;
+
+  ImTextureID const tex = static_cast<ImTextureID>(texture);
   if (!tex || tex_w <= 0 || tex_h <= 0) return;
 
   // Focus CPC Screen when requested (e.g. after app switch)
@@ -102,27 +121,10 @@ void workspace_render_cpc_screen() {
     imgui_state.cpc_screen_focused = ImGui::IsWindowFocused();
     ImVec2 const avail = ImGui::GetContentRegionAvail();
 
-    // CPC aspect ratio
-    float const src_aspect =
-        static_cast<float>(tex_w) / static_cast<float>(tex_h);
-
-    float draw_w, draw_h;
-    if (CPC.cpc_screen_scale == t_CPC::ScreenScale::Fit) {
-      // Fit: scale to fill available space preserving aspect ratio
-      float const dst_aspect = avail.x / avail.y;
-      if (dst_aspect > src_aspect) {
-        draw_h = avail.y;
-        draw_w = draw_h * src_aspect;
-      } else {
-        draw_w = avail.x;
-        draw_h = draw_w / src_aspect;
-      }
-    } else {
-      // Fixed 1x/2x/3x
-      int const scale = static_cast<int>(CPC.cpc_screen_scale);
-      draw_w = static_cast<float>(tex_w * scale);
-      draw_h = static_cast<float>(tex_h * scale);
-    }
+    float draw_w = 0;
+    float draw_h = 0;
+    workspace_picture_size(CPC.cpc_screen_scale, CPC.scr_crt_aspect != 0,
+                           avail.x, avail.y, draw_w, draw_h);
 
     // Center in available space
     float offset_x = (avail.x - draw_w) * 0.5f;
@@ -138,6 +140,18 @@ void workspace_render_cpc_screen() {
     ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPos().x + offset_x,
                                ImGui::GetCursorPos().y + offset_y));
     ImGui::Image(tex, ImVec2(draw_w, draw_h));
+
+    // The light gun aims at the picture where it is drawn, which may be in a
+    // window of its own.
+    ImGuiViewport const* shown_in = ImGui::GetWindowViewport();
+    ImVec2 const drawn = ImGui::GetItemRectMin();
+    imgui_state.docked_picture = {
+        drawn.x - shown_in->Pos.x, drawn.y - shown_in->Pos.y, draw_w, draw_h,
+        static_cast<uint32_t>(
+            reinterpret_cast<uintptr_t>(shown_in->PlatformHandle))};
+    // A text field elsewhere may still be the active item; the gun shoots.
+    imgui_state.docked_picture_hovered =
+        ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
 
     // Focus indicator: green border when keyboard routes to CPC
     if (imgui_state.cpc_screen_focused) {
@@ -194,15 +208,6 @@ void workspace_render_cpc_screen() {
 namespace {
 void ensure_window_open(const char* name) {
   if (!g_devtools_ui.is_window_open(name)) {
-    g_devtools_ui.toggle_window(name);
-  }
-}
-}  // namespace
-
-// Helper: close a DevToolsUI window by name (if open)
-namespace {
-void ensure_window_closed(const char* name) {
-  if (g_devtools_ui.is_window_open(name)) {
     g_devtools_ui.toggle_window(name);
   }
 }
@@ -297,6 +302,8 @@ void workspace_apply_preset(WorkspacePreset preset) {
       break;
   }
 
+  // The preset is the whole set: what DevTools was hidden with stays closed.
+  if (!imgui_state.show_devtools) g_devtools_ui.forget_hidden_windows();
   // Ensure DevTools toolbar is visible so windowed panels render
   imgui_state.show_devtools = true;
 
@@ -455,11 +462,7 @@ bool workspace_load_layout(const std::string& name) {
   }
 
   // Close all DevToolsUI windows first
-  int count = 0;
-  const char* const* keys = DevToolsUI::all_window_keys(&count);
-  for (int i = 0; i < count; i++) {
-    ensure_window_closed(keys[i]);
-  }
+  g_devtools_ui.close_all_windows();
 
   // Restore ImGui ini state (dock tree, window positions)
   ImGui::LoadIniSettingsFromMemory(data.c_str(), data.size());

@@ -9,14 +9,15 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <iterator>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "SDL3/SDL.h"
 #include "TextEditor.h"
+#include "asic_debug.h"
 #include "asm_source.h"
 #include "avi_recorder.h"
 #include "connect_mode.h"
@@ -26,6 +27,8 @@
 #include "disk_format.h"
 #include "disk_sector_editor.h"
 #include "drive_sounds.h"
+#include "drive_status.h"
+#include "fileutils.h"
 #include "gfx_finder.h"
 #include "hw_views.h"
 #include "imgui.h"
@@ -235,6 +238,26 @@ bool DevToolsUI::any_window_open() const {
 void DevToolsUI::close_all_windows() {
   for (int i = 0; i < kDevToolsWindowCount; ++i)
     this->*slots()[i].shown = false;
+  hidden_windows_.store(0);
+}
+
+void DevToolsUI::hide_windows() {
+  static_assert(kDevToolsWindowCount <= 32, "one bit per window");
+  std::uint32_t open = 0;
+  for (int i = 0; i < kDevToolsWindowCount; ++i) {
+    if (this->*slots()[i].shown) open |= 1U << i;
+    this->*slots()[i].shown = false;
+  }
+  // Hidden twice in a row: the first set stays.
+  if (open != 0) hidden_windows_.store(open);
+}
+
+void DevToolsUI::forget_hidden_windows() { hidden_windows_.store(0); }
+
+void DevToolsUI::reopen_hidden_windows() {
+  std::uint32_t const open = hidden_windows_.exchange(0);
+  for (int i = 0; i < kDevToolsWindowCount; ++i)
+    if ((open & (1U << i)) != 0) this->*slots()[i].shown = true;
 }
 
 bool DevToolsUI::window_drawn(const std::string& name) const {
@@ -261,6 +284,7 @@ void DevToolsUI::navigate_disassembly(word addr) {
   disasm_follow_pc_ = false;
   disasm_goto_value_ = addr;
   disasm_scroll_pending_ = true;
+  disasm_scroll_ratio_ = 0.3f;
   snprintf(disasm_goto_addr_, sizeof(disasm_goto_addr_), "%04X", addr);
 }
 
@@ -308,9 +332,9 @@ void DevToolsUI::open_core_debug_windows() {
 
 void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
   // Stagger windows in a few columns so they don't cascade onto one origin
-  // and don't march off the bottom-right edge with 17 windows.  Coordinates
-  // are relative to the viewport work area (below the menubar/topbar), not
-  // magic screen pixels, so the default layout follows the UI chrome.
+  // and don't march off the bottom-right edge with 17 windows.  They start
+  // below the bars: the viewport's work area leaves out only the main menu
+  // bar, not the topbar and the DevTools bar under it.
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const int kCols = 4;
   const float kStepX = 60.0f;
@@ -318,7 +342,8 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
   int const col = stagger % kCols;
   int const row = stagger / kCols;
   ImVec2 const pos(vp->WorkPos.x + 20.0f + (col * 230.0f) + (row * kStepX),
-                   vp->WorkPos.y + 20.0f + (row * kStepY) + (col * kStepY));
+                   std::max(vp->WorkPos.y, imgui_bars_bottom()) + 20.0f +
+                       (row * kStepY) + (col * kStepY));
 
   // Latch the reset per-window: clear this window's slot as it lays out, so a
   // window that was closed when the reset was requested still resets when it
@@ -341,6 +366,7 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
 void DevToolsUI::render() {
   t_ = &debug_target();
   t_->begin_frame();
+  memhex_takes_digits_ = false;
   // Without the machine in this process only the windows whose data comes
   // over the wire are drawn (kDevToolsWindows): the others read state the
   // wire does not carry yet (beads-3sp.7 to .9), whatever a saved layout left
@@ -693,7 +719,7 @@ void DevToolsUI::disasm_cache_record_pc() {
   // Cache the disassembled instruction at PC. A remote core's PC is
   // recorded as each refresh brings it (after every stop, and while it
   // runs), from the bytes fetched with it: never from bytes not fetched yet.
-  if (disasm_cache_.count(pc)) return;
+  if (disasm_cached(pc) != nullptr) return;
   if (!t_->known(dbg::View::kCpu, pc, 4)) return;
   // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
@@ -703,7 +729,107 @@ void DevToolsUI::disasm_cache_record_pc() {
   auto line = t_->disassemble(pc, dc, eps);
   int len = line.Size();
   if (len <= 0) len = 1;
-  disasm_cache_[pc] = {line.instruction_, static_cast<uint8_t>(len)};
+  CachedInsn insn{line.instruction_, static_cast<uint8_t>(len), {}};
+  for (size_t i = 0; i < insn.bytes.size(); i++)
+    insn.bytes[i] = t_->read(dbg::View::kCpu, static_cast<word>(pc + i));
+  disasm_cache_[pc] = std::move(insn);
+}
+
+const DevToolsUI::CachedInsn* DevToolsUI::disasm_cached(word addr) {
+  auto const it = disasm_cache_.find(addr);
+  if (it == disasm_cache_.end()) return nullptr;
+  CachedInsn const& insn = it->second;
+  size_t const len = std::min<size_t>(insn.length, insn.bytes.size());
+  // Bytes a remote core has not sent again yet do not contradict it.
+  if (t_->known(dbg::View::kCpu, addr, static_cast<std::uint32_t>(len))) {
+    for (size_t i = 0; i < len; i++) {
+      if (t_->read(dbg::View::kCpu, static_cast<word>(addr + i)) !=
+          insn.bytes[i]) {
+        disasm_cache_.erase(it);
+        return nullptr;
+      }
+    }
+  }
+  return &insn;
+}
+
+word DevToolsUI::disassembly_anchor() {
+  if (!disasm_follow_pc_ && disasm_goto_value_ >= 0)
+    return static_cast<word>(disasm_goto_value_);
+  return t_->regs().PC.w.l;
+}
+
+void DevToolsUI::disasm_show(word addr, float ratio) {
+  disasm_goto_value_ = addr;
+  disasm_follow_pc_ = false;
+  disasm_scroll_pending_ = true;
+  disasm_scroll_ratio_ = ratio;
+}
+
+std::vector<DevToolsUI::DisasmLine> DevToolsUI::disassembly_lines(word anchor,
+                                                                  int count) {
+  dbg::IDebugTarget& t = *t_;
+  bool const lacks = t.may_lack_bytes();
+  std::vector<DisasmLine> lines;
+  lines.reserve(count);
+  // clang-tidy FP — variable is mutated
+  // (out-param/compound-assign/loop/reference)
+  // NOLINTNEXTLINE(misc-const-correctness)
+  DisassembledCode dc;
+  std::vector<dword> eps;
+  // Start a few instructions early, so that the anchor is not the top line.
+  int before = 16;  // bytes left to the anchor; 0 from there on
+  word addr = static_cast<word>(anchor - before);
+
+  for (int i = 0; i < count; i++) {
+    DisasmLine entry;
+    entry.addr = addr;
+    entry.label = t.symbol_at(addr);
+    int len = 1;
+    std::optional<DataArea> const da = g_data_areas.find(addr);
+    if (da && lacks && !t.known(dbg::View::kCpu, addr, 1)) {
+      // Not fetched from the core yet (the window just moved).
+      entry.text = "...";
+    } else if (da) {
+      entry.is_data_area = true;
+      int const remaining =
+          static_cast<int>(da->end) - static_cast<int>(addr) + 1;
+      int buf_len = std::min(remaining, (da->type == DataType::TEXT) ? 64 : 8);
+      if (before > 0) buf_len = std::min(buf_len, before);
+      uint8_t membuf[64];
+      for (int mi = 0; mi < buf_len; mi++)
+        membuf[mi] = t.read(dbg::View::kCpu, static_cast<word>(addr + mi));
+      len = 0;
+      entry.text =
+          DataAreaManager::format_area(*da, addr, membuf, buf_len, len);
+    } else if (const CachedInsn* const insn = disasm_cached(addr)) {
+      entry.text = insn->text;
+      len = insn->length;
+    } else if (lacks && !t.known(dbg::View::kCpu, addr, 4)) {
+      entry.text = "...";
+    } else {
+      // Not cached: only the addresses PC has visited are.
+      auto const line = t.disassemble(addr, dc, eps);
+      entry.text = line.instruction_;
+      len = line.Size();
+    }
+    len = std::max(len, 1);
+    if (before > 0 && len > before) {
+      len = before;
+      uint8_t bytes[16];
+      for (int bi = 0; bi < len; bi++)
+        bytes[bi] = t.read(dbg::View::kCpu, static_cast<word>(addr + bi));
+      DataArea const rest{addr, static_cast<uint16_t>(addr + len - 1),
+                          DataType::BYTES, ""};
+      int covered = 0;
+      entry.text =
+          DataAreaManager::format_area(rest, addr, bytes, len, covered);
+    }
+    before = std::max(before - len, 0);
+    addr = static_cast<word>(addr + len);
+    lines.push_back(std::move(entry));
+  }
+  return lines;
 }
 
 void DevToolsUI::refresh_breakpoint_snapshots() {
@@ -758,7 +884,6 @@ void DevToolsUI::render_disassembly() {
     return;
   }
   dbg::IDebugTarget& t = *t_;
-  bool const lacks = t.may_lack_bytes();
   // Editing breakpoints needs control of a remote core; locally always.
   const char* bp_refused = nullptr;
   bool const edit_bps = t.can_edit_breakpoints() && t.can_control(bp_refused);
@@ -773,9 +898,7 @@ void DevToolsUI::render_disassembly() {
                              ImGuiInputTextFlags_EnterReturnsTrue)) {
       unsigned long addr;
       if (parse_hex(disasm_goto_addr_, &addr, 0xFFFF)) {
-        disasm_goto_value_ = static_cast<int>(addr);
-        disasm_follow_pc_ = false;
-        disasm_scroll_pending_ = true;
+        disasm_show(static_cast<word>(addr), 0.3f);
       }
     }
     ImGui::Separator();
@@ -800,23 +923,26 @@ void DevToolsUI::render_disassembly() {
   ImGui::SameLine();
 
   // Determine the center address
-  word center_pc = t.regs().PC.w.l;
+  word const center_pc = disassembly_anchor();
   bool const follow = disasm_follow_pc_ || disasm_goto_value_ < 0;
-  if (!disasm_follow_pc_ && disasm_goto_value_ >= 0) {
-    center_pc = static_cast<word>(disasm_goto_value_);
-  }
+  float const line_h = ImGui::GetTextLineHeightWithSpacing();
+  // Always more than fits: up to 16 lines above the centre, a view full, and
+  // some to scroll down to.
+  int const line_count = std::max(
+      48, static_cast<int>(ImGui::GetContentRegionAvail().y / line_h) + 22);
   {
-    // What a cached target fetches (a no-op locally): 48 lines from 16 bytes
+    // What a cached target fetches (a no-op locally): the lines from 16 bytes
     // before the centre, at most 4 bytes each, and a text data area reads
     // 64. Following PC, the range moves with the PC of the refresh; the
     // bytes at PC feed the execution-trace cache.
-    constexpr std::uint32_t kShownBytes = 16 + (48 * 4) + 64;
+    std::uint32_t const shown_bytes =
+        16 + (static_cast<std::uint32_t>(line_count) * 4) + 64;
     if (follow) {
-      t.want({dbg::View::kCpu, dbg::Anchor::kPc, -16, kShownBytes,
+      t.want({dbg::View::kCpu, dbg::Anchor::kPc, -16, shown_bytes,
               live_disassembly_});
     } else {
       t.want({dbg::View::kCpu, dbg::Anchor::kAbsolute,
-              static_cast<int>(static_cast<word>(center_pc - 16)), kShownBytes,
+              static_cast<int>(static_cast<word>(center_pc - 16)), shown_bytes,
               live_disassembly_});
       t.want({dbg::View::kCpu, dbg::Anchor::kPc, 0, 4, live_disassembly_});
     }
@@ -839,78 +965,8 @@ void DevToolsUI::render_disassembly() {
   // Record current PC into the execution-trace cache
   disasm_cache_record_pc();
 
-  constexpr int NUM_LINES = 48;
-
-  struct DisasmEntry {
-    word addr;
-    std::string text;
-    std::string label;
-    bool is_data_area = false;
-  };
-  std::vector<DisasmEntry> lines;
-  lines.reserve(NUM_LINES);
-
-  // Start a few instructions before center_pc so it appears in the upper
-  // portion.
-  word const start_addr = center_pc - 16;
-
-  word addr = start_addr;
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  DisassembledCode dummy_dc;
-  std::vector<dword> dummy_eps;
-
-  for (int i = 0; i < NUM_LINES; i++) {
-    DisasmEntry entry;
-    entry.addr = addr;
-
-    // Check for symbol at this address
-    entry.label = t.symbol_at(addr);
-
-    // Check if this address is in a data area
-    const DataArea* da = g_data_areas.find(addr);
-    if (da && lacks && !t.known(dbg::View::kCpu, addr, 1)) {
-      // Not fetched from the core yet (the window just moved).
-      entry.text = "...";
-      addr = (addr + 1) & 0xFFFF;
-    } else if (da) {
-      entry.is_data_area = true;
-      int const remaining =
-          static_cast<int>(da->end) - static_cast<int>(addr) + 1;
-      int const max_bytes = (da->type == DataType::TEXT) ? 64 : 8;
-      int const buf_len = std::min(remaining, max_bytes);
-      uint8_t membuf[64];
-      for (int mi = 0; mi < buf_len; mi++)
-        membuf[mi] = t.read(dbg::View::kCpu, static_cast<word>(addr + mi));
-      int line_bytes = 0;
-      entry.text = g_data_areas.format_at(addr, membuf, buf_len, &line_bytes);
-      if (line_bytes <= 0) line_bytes = 1;
-      addr = (addr + line_bytes) & 0xFFFF;
-    } else {
-      // Check execution-trace cache first
-      auto it = disasm_cache_.find(addr);
-      if (it != disasm_cache_.end()) {
-        entry.text = it->second.text;
-        int len = it->second.length;
-        if (len <= 0) len = 1;
-        addr = (addr + len) & 0xFFFF;
-      } else if (lacks && !t.known(dbg::View::kCpu, addr, 4)) {
-        // Not fetched from the core yet (the window just moved).
-        entry.text = "...";
-        addr = (addr + 1) & 0xFFFF;
-      } else {
-        // Cache miss — disassemble (but don't cache: we only cache PC-visited
-        // addrs)
-        auto line = t.disassemble(addr, dummy_dc, dummy_eps);
-        entry.text = line.instruction_;
-        int len = line.Size();
-        if (len <= 0) len = 1;
-        addr = (addr + len) & 0xFFFF;
-      }
-    }
-    lines.push_back(std::move(entry));
-  }
+  std::vector<DisasmLine> const lines =
+      disassembly_lines(center_pc, line_count);
 
   // The target's lists: this process's, or a remote core's copy.
   refresh_breakpoint_snapshots();
@@ -952,9 +1008,23 @@ void DevToolsUI::render_disassembly() {
   // gutter toggles a breakpoint. Persisted across frames via static.
   static int disasm_selected_addr = -1;
 
+  if (disasm_scroll_pending_) {
+    int rows = 0;  // above the target; a label has a row of its own
+    for (const DisasmLine& line : lines) {
+      if (line.addr == center_pc) break;
+      rows += line.label.empty() ? 1 : 2;
+    }
+    ImGui::SetNextWindowScroll(
+        ImVec2(-1, std::max(0.0f, (static_cast<float>(rows) * line_h) -
+                                      (ImGui::GetContentRegionAvail().y *
+                                       disasm_scroll_ratio_))));
+  }
+
   if (ImGui::BeginChild("##disasm_scroll", ImVec2(0, 0),
                         ImGuiChildFlags_Borders)) {
-    int scroll_to_idx = -1;
+    // The first frame of the child has no height to scroll in yet.
+    if (ImGui::GetScrollMaxY() > 0) disasm_scroll_pending_ = false;
+    int top_idx = 0;  // the first line not scrolled off the top
 
     // Fixed-width gutter so rows never reflow whether or not a BP marker shows.
     const float gutter_w = ImGui::GetFrameHeight();
@@ -962,6 +1032,9 @@ void DevToolsUI::render_disassembly() {
     word const pc_now = t.regs().PC.w.l;
     for (int i = 0; i < static_cast<int>(lines.size()); i++) {
       const auto& entry = lines[i];
+      if (ImGui::GetCursorPosY() - ImGui::GetStyle().WindowPadding.y <
+          ImGui::GetScrollY() - 1.0f)
+        top_idx = std::min(i + 1, static_cast<int>(lines.size()) - 1);
       bool const is_pc = (entry.addr == pc_now);
       // clang-tidy FP — variable is mutated
       // (out-param/compound-assign/loop/reference)
@@ -1081,7 +1154,7 @@ void DevToolsUI::render_disassembly() {
 
       // Right-click context menu
       if (ImGui::BeginPopupContextItem()) {
-        const DataArea* ctx_da = g_data_areas.find(entry.addr);
+        std::optional<DataArea> const ctx_da = g_data_areas.find(entry.addr);
         if (!entry.is_data_area) {
           const char* refused = nullptr;
           bool const control = t.can_control(refused);
@@ -1096,8 +1169,7 @@ void DevToolsUI::render_disassembly() {
           }
         }
         if (ImGui::MenuItem("Goto this address")) {
-          disasm_goto_value_ = entry.addr;
-          disasm_follow_pc_ = false;
+          disasm_show(entry.addr, 0.3f);
           snprintf(disasm_goto_addr_, sizeof(disasm_goto_addr_), "%04X",
                    entry.addr);
         }
@@ -1147,20 +1219,33 @@ void DevToolsUI::render_disassembly() {
       if (is_pc && disasm_follow_pc_) {
         ImGui::SetScrollHereY(0.3f);
       }
-
-      // Track goto target for one-shot scroll
-      if (disasm_scroll_pending_ && disasm_goto_value_ >= 0 &&
-          entry.addr == static_cast<word>(disasm_goto_value_)) {
-        scroll_to_idx = i;
-      }
     }
 
-    // one-shot scroll to goto target
-    if (disasm_scroll_pending_ && scroll_to_idx >= 0) {
-      float const item_height = ImGui::GetTextLineHeightWithSpacing();
-      ImGui::SetScrollY((scroll_to_idx * item_height) -
-                        (ImGui::GetWindowHeight() * 0.3f));
-      disasm_scroll_pending_ = false;
+    // The list is a stretch of memory around one address. Scrolled past either
+    // end of it, or by the page keys, that address moves.
+    int const page =
+        std::max(1, static_cast<int>(ImGui::GetWindowHeight() / line_h) - 2);
+    bool const past_top = ImGui::GetScrollY() <= 0;
+    bool const past_end = ImGui::GetScrollY() >= ImGui::GetScrollMaxY();
+    float const wheel = ImGui::IsWindowHovered() && !ImGui::GetIO().KeyCtrl
+                            ? ImGui::GetIO().MouseWheel
+                            : 0.0f;
+    if (disasm_scroll_pending_) {
+      // Not where it was sent yet.
+    } else if ((wheel < 0 && (past_end || disasm_follow_pc_)) ||
+               (wheel > 0 && !past_top && disasm_follow_pc_)) {
+      disasm_show(lines[top_idx].addr, 0.0f);
+    } else if (wheel > 0 && past_top) {
+      disasm_show(lines[0].addr, 0.0f);
+    } else if (ImGui::Shortcut(ImGuiKey_PageDown, ImGuiInputFlags_Repeat)) {
+      int const last = static_cast<int>(lines.size()) - 1;
+      disasm_show(lines[std::min(top_idx + page, last)].addr, 0.0f);
+    } else if (ImGui::Shortcut(ImGuiKey_PageUp, ImGuiInputFlags_Repeat)) {
+      // Above the list nothing is decoded: two bytes a line come close.
+      int const above = std::max(page - top_idx, 0);
+      disasm_show(static_cast<word>(lines[std::max(top_idx - page, 0)].addr -
+                                    (above * 2)),
+                  0.0f);
     }
   }
   ImGui::EndChild();
@@ -1191,10 +1276,43 @@ void DevToolsUI::memhex_run_search(const std::vector<byte>& pattern) {
     }
     if (match) memhex_matches_.push_back(static_cast<word>(addr));
   }
-  if (!memhex_matches_.empty()) {
-    memhex_match_idx_ = 0;
-    memhex_goto_value_ = memhex_matches_[0];
+  if (memhex_matches_.empty()) {
+    imgui_toast_info("Not found in memory: " + std::string(memhex_search_));
+    return;
   }
+  memhex_match_idx_ = 0;
+  memhex_goto_value_ = memhex_matches_[0];
+}
+
+void DevToolsUI::memhex_begin_edit(word addr, char digit) {
+  const char* refused = nullptr;
+  if (!t_->can_control(refused)) {
+    imgui_toast_error(refused != nullptr ? refused : "Memory is read-only");
+    return;
+  }
+  if (memhex_cpu_view_ && t_->slot_in_rom(addr >> 14)) {
+    char msg[96];
+    snprintf(msg, sizeof(msg),
+             "%04X shows ROM. Turn CPU view off to edit the RAM under it.",
+             addr);
+    imgui_toast_error(msg);
+    return;
+  }
+  memhex_sel_addr_ = addr;
+  memhex_edit_addr_ = addr;
+  memhex_edit_focus_ = true;
+  memhex_edit_to_end_ = digit != 0;
+  if (digit != 0)
+    snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%c", digit);
+  else
+    snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%02X",
+             memhex_read(addr));
+}
+
+void DevToolsUI::memhex_end_edit() {
+  memhex_edit_addr_ = -1;
+  memhex_sel_addr_ = -1;
+  memhex_edit_buf_[0] = '\0';
 }
 
 void DevToolsUI::render_memory_hex() {
@@ -1254,7 +1372,9 @@ void DevToolsUI::render_memory_hex() {
     ImGui::TextDisabled("(?)");
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip(
-          "Right-click for navigation options.\nDouble-click a byte to edit.");
+          "Right-click a byte for navigation options.\n"
+          "Double-click a byte to edit it, or select it and type.\n"
+          "With CPU view off the RAM under a ROM can be edited too.");
     if (t.has_live_refresh()) {
       ImGui::Separator();
       render_live_toggle(live_memory_hex_);
@@ -1315,7 +1435,11 @@ void DevToolsUI::render_memory_hex() {
           if (!*p) break;
           char* end;
           unsigned long const v = strtoul(p, &end, 16);
-          if (end == p) break;
+          if (end == p) {
+            pattern.clear();
+            imgui_toast_error("Not hex bytes: " + std::string(memhex_search_));
+            break;
+          }
           if (v > 0xFF) {
             pattern.clear();
             imgui_toast_error("Hex byte > FF");
@@ -1338,6 +1462,8 @@ void DevToolsUI::render_memory_hex() {
       } else {
         memhex_run_search(pattern);
       }
+    } else if (do_search) {
+      imgui_toast_info("Enter bytes or text to find");
     }
     if (memhex_search_pending_) {
       t.want({view, dbg::Anchor::kAbsolute, 0, 0x10000, false});
@@ -1388,6 +1514,13 @@ void DevToolsUI::render_memory_hex() {
       ImGui::SetScrollY(target_row * item_height);
       memhex_goto_value_ = -1;
     }
+
+    // The context menu opens when the button is let go.
+    bool const opens_menu =
+        ImGui::IsMouseReleased(1) && ImGui::IsWindowHovered();
+    if (opens_menu) memhex_ctx_addr_ = -1;
+    ImVec2 const mouse = ImGui::GetMousePos();
+    float const char_w = ImGui::CalcTextSize("0").x;
 
     // ROM detection: when read and write banks differ for a slot, ROM is
     // overlaid
@@ -1481,10 +1614,23 @@ void DevToolsUI::render_memory_hex() {
               ImGuiInputTextFlags const eflags =
                   ImGuiInputTextFlags_CharsHexadecimal |
                   ImGuiInputTextFlags_EnterReturnsTrue |
-                  ImGuiInputTextFlags_AutoSelectAll;
-              bool const committed =
-                  ImGui::InputText("##mhedit", memhex_edit_buf_,
-                                   sizeof(memhex_edit_buf_), eflags);
+                  ImGuiInputTextFlags_AutoSelectAll |
+                  ImGuiInputTextFlags_CallbackAlways;
+              // Taking the focus selects the text, so the second digit typed
+              // would replace the first.
+              auto const to_end = [](ImGuiInputTextCallbackData* data) {
+                bool& pending = *static_cast<bool*>(data->UserData);
+                if (pending) {
+                  data->CursorPos = data->BufTextLen;
+                  data->SelectionStart = data->SelectionEnd = data->CursorPos;
+                }
+                pending = false;
+                return 0;
+              };
+              bool const committed = ImGui::InputText(
+                  "##mhedit", memhex_edit_buf_, sizeof(memhex_edit_buf_),
+                  eflags, to_end, &memhex_edit_to_end_);
+              memhex_takes_digits_ |= ImGui::IsWindowFocused();
               ImGui::PopStyleVar();
 
               // Clear the focus request AFTER InputText has had a chance to use
@@ -1496,11 +1642,9 @@ void DevToolsUI::render_memory_hex() {
                 if (parse_hex(memhex_edit_buf_, &nv, 0xFF)) {
                   t.write(a, static_cast<byte>(nv));
                 }
-                memhex_edit_addr_ = -1;
-                memhex_sel_addr_ = -1;
+                memhex_end_edit();
               } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                memhex_edit_addr_ = -1;
-                memhex_sel_addr_ = -1;
+                memhex_end_edit();
               }
             } else {
               // Normal display — clickable
@@ -1517,44 +1661,37 @@ void DevToolsUI::render_memory_hex() {
               if (ImGui::IsItemClicked(0)) {
                 memhex_sel_addr_ = static_cast<int>(a);
               }
-              // Start editing: double-click OR type while selected (not on ROM
-              // cells)
-              bool start_edit = false;
+              // Start editing: double-click OR type while selected
               if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
-                start_edit = true;
+                memhex_begin_edit(a, 0);
               // The selection outlives the focus: a digit typed into another
               // field, or into the CPC, is not for this byte.
+              ImGuiIO const& io = ImGui::GetIO();
               if (is_selected && ImGui::IsWindowFocused() &&
-                  !ImGui::GetIO().WantTextInput) {
-                // Any hex digit typed while selected → start editing
-                for (ImGuiKey k = ImGuiKey_0; k <= ImGuiKey_9;
-                     k = static_cast<ImGuiKey>(k + 1)) {
-                  if (ImGui::IsKeyPressed(k)) {
-                    memhex_edit_buf_[0] = '0' + (k - ImGuiKey_0);
-                    memhex_edit_buf_[1] = '\0';
-                    start_edit = true;
+                  !io.WantTextInput) {
+                memhex_takes_digits_ = true;
+                bool const chord = io.KeyCtrl || io.KeyAlt || io.KeySuper;
+                for (int digit = 0; digit < 16 && !chord; digit++) {
+                  auto const key = static_cast<ImGuiKey>(
+                      digit < 10 ? ImGuiKey_0 + digit
+                                 : ImGuiKey_A + (digit - 10));
+                  if (ImGui::IsKeyPressed(key, false)) {
+                    memhex_begin_edit(a, "0123456789ABCDEF"[digit]);
                     break;
                   }
                 }
-                for (ImGuiKey k = ImGuiKey_A; k <= ImGuiKey_F;
-                     k = static_cast<ImGuiKey>(k + 1)) {
-                  if (ImGui::IsKeyPressed(k)) {
-                    memhex_edit_buf_[0] = 'A' + (k - ImGuiKey_A);
-                    memhex_edit_buf_[1] = '\0';
-                    start_edit = true;
-                    break;
-                  }
-                }
-              }
-              const char* refused = nullptr;
-              if (start_edit && !in_rom && t.can_control(refused)) {
-                memhex_edit_addr_ = static_cast<int>(a);
-                if (memhex_edit_buf_[0] == '\0')  // double-click: prefill
-                  snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%02X",
-                           val);
-                memhex_edit_focus_ = true;
               }
             }
+          }
+          if (opens_menu) {
+            // Its cell, with half of the gap to either side.
+            float const gap = ImGui::GetStyle().ItemSpacing.x / 2;
+            if (mouse.x >= ImGui::GetItemRectMin().x - gap &&
+                mouse.x < ImGui::GetItemRectMax().x + gap &&
+                mouse.y >= ImGui::GetItemRectMin().y &&
+                mouse.y < ImGui::GetItemRectMin().y +
+                              ImGui::GetTextLineHeightWithSpacing())
+              memhex_ctx_addr_ = a;
           }
 
           // Flash-highlight the navigation target byte
@@ -1605,13 +1742,22 @@ void DevToolsUI::render_memory_hex() {
         }
         ascii[asc_len] = '\0';
         ImGui::Text("|%s|", ascii);
+        if (opens_menu && mouse.y >= ImGui::GetItemRectMin().y &&
+            mouse.y < ImGui::GetItemRectMin().y +
+                          ImGui::GetTextLineHeightWithSpacing()) {
+          float const col =
+              ((mouse.x - ImGui::GetItemRectMin().x) / char_w) - 1;
+          if (col >= 0 && col < static_cast<float>(asc_len))
+            memhex_ctx_addr_ = static_cast<int>(
+                (base_addr + static_cast<unsigned int>(col)) & 0xFFFF);
+        }
       }
     }
     clipper.End();
 
     // Right-click context menu for the whole hex view
     if (ImGui::BeginPopupContextWindow("##memhex_ctx")) {
-      // Calculate which row was right-clicked
+      // The byte right-clicked, or the row's first beside the bytes
       float const item_height = ImGui::GetTextLineHeightWithSpacing();
       ImVec2 const click_pos = ImGui::GetMousePosOnOpeningCurrentPopup();
       ImVec2 const win_pos = ImGui::GetWindowPos();
@@ -1621,15 +1767,15 @@ void DevToolsUI::render_memory_hex() {
           (click_pos.y - win_pos.y - content_min.y + scroll) / item_height);
       row = std::max(row, 0);
       if (row >= total_rows) row = total_rows - 1;
-      word const ctx_addr = static_cast<word>((row * bytes_per_row) & 0xFFFF);
+      word const ctx_addr =
+          memhex_ctx_addr_ >= 0
+              ? static_cast<word>(memhex_ctx_addr_)
+              : static_cast<word>((row * bytes_per_row) & 0xFFFF);
 
       ImGui::TextDisabled("%04X", ctx_addr);
       ImGui::Separator();
       if (ImGui::MenuItem("Edit byte")) {
-        byte const v = memhex_read(ctx_addr);
-        memhex_edit_addr_ = static_cast<int>(ctx_addr);
-        snprintf(memhex_edit_buf_, sizeof(memhex_edit_buf_), "%02X", v);
-        memhex_edit_focus_ = true;
+        memhex_begin_edit(ctx_addr, 0);
       }
       if (ImGui::MenuItem("Disassemble here")) {
         navigate_to(ctx_addr, NavTarget::DISASM);
@@ -2034,6 +2180,8 @@ void DevToolsUI::render_breakpoints() {
         } else {
           bp_add_ticket_ = ticket;
         }
+      } else {
+        imgui_toast_error("Bad breakpoint address (0-FFFF)");
       }
     }
     if (waiting) ImGui::EndDisabled();
@@ -2077,6 +2225,8 @@ void DevToolsUI::render_breakpoints() {
         } else {
           wp_add_ticket_ = ticket;
         }
+      } else {
+        imgui_toast_error("Bad watchpoint address (0-FFFF)");
       }
     }
     if (waiting) ImGui::EndDisabled();
@@ -2118,6 +2268,8 @@ void DevToolsUI::render_breakpoints() {
         } else {
           iobp_add_ticket_ = ticket;
         }
+      } else {
+        imgui_toast_error("Bad I/O port or mask (0-FFFF)");
       }
     }
     if (waiting) ImGui::EndDisabled();
@@ -2175,18 +2327,31 @@ void DevToolsUI::render_symbols() {
 
   // Load / Save buttons
   if (!control) ImGui::BeginDisabled();
-  if (ImGui::Button("Load .sym")) {
-    if (sym_path_[0] != '\0' && !has_path_traversal(sym_path_)) {
-      t.load_symbols(sym_path_);
-      symtable_dirty_ = true;
-    }
+  auto const path_ok = [this] {
+    if (sym_path_[0] == '\0')
+      imgui_toast_error("Enter the symbol file's path first");
+    else if (has_path_traversal(sym_path_))
+      imgui_toast_error("The path may not contain ..");
+    else
+      return true;
+    return false;
+  };
+  if (ImGui::Button("Load .sym") && path_ok()) {
+    std::string result;
+    bool const loaded = t.load_symbols(sym_path_, result);
+    if (loaded && !result.empty())
+      imgui_toast_success(result);
+    else if (!result.empty())
+      imgui_toast_error(result);
+    symtable_dirty_ = true;
   }
   if (!control) ImGui::EndDisabled();
   ImGui::SameLine();
-  if (ImGui::Button("Save .sym")) {
-    if (sym_path_[0] != '\0' && !has_path_traversal(sym_path_)) {
-      t.save_symbols(sym_path_);
-    }
+  if (ImGui::Button("Save .sym") && path_ok()) {
+    if (t.save_symbols(sym_path_))
+      imgui_toast_success("Saved the symbols to " + std::string(sym_path_));
+    else if (t.has_local_state())  // a remote target notes why itself
+      imgui_toast_error("Cannot write " + std::string(sym_path_));
   }
   ImGui::SameLine();
   ImGui::SetNextItemWidth(-1);
@@ -2221,6 +2386,8 @@ void DevToolsUI::render_symbols() {
       } else {
         sym_add_ticket_ = ticket;
       }
+    } else {
+      imgui_toast_error("A symbol needs an address (0-FFFF) and a name");
     }
   }
   if (waiting) ImGui::EndDisabled();
@@ -2355,20 +2522,38 @@ void DevToolsUI::render_silicon_disc() {
   // Save, Load and Clear act on the disc the CPC sees (beads-mtfy), copied
   // out of or into the board with the machine held still; the file is read
   // and written outside the lease.
-  if (ImGui::Button("Save") && sd_path_[0] != '\0' && g_silicon_disc.data) {
+  auto const can_use_file = [this] {
+    if (g_silicon_disc.data == nullptr)
+      imgui_toast_error("Enable the Silicon Disc first");
+    else if (sd_path_[0] == '\0')
+      imgui_toast_error("Enter the file's path first");
+    else
+      return true;
+    return false;
+  };
+  if (ImGui::Button("Save") && can_use_file()) {
     SiliconDisc image;
     silicon_disc_init(image);
     if (change_machine_alone(
-            [&image] { subcycle_bridge_silicon_disc_copy_out(image.data); }))
-      silicon_disc_save(image, sd_path_);
+            [&image] { subcycle_bridge_silicon_disc_copy_out(image.data); })) {
+      if (silicon_disc_save(image, sd_path_))
+        imgui_toast_success("Saved the Silicon Disc to " +
+                            std::string(sd_path_));
+      else
+        imgui_toast_error("Cannot write " + std::string(sd_path_));
+    }
     silicon_disc_free(image);
   }
   ImGui::SameLine();
-  if (ImGui::Button("Load") && sd_path_[0] != '\0' && g_silicon_disc.data) {
+  if (ImGui::Button("Load") && can_use_file()) {
     SiliconDisc image;
-    if (silicon_disc_load(image, sd_path_))
-      change_machine_alone(
-          [&image] { subcycle_bridge_silicon_disc_copy_in(image.data); });
+    if (!silicon_disc_load(image, sd_path_))
+      imgui_toast_error("Not a Silicon Disc image: " + std::string(sd_path_));
+    else if (change_machine_alone([&image] {
+               subcycle_bridge_silicon_disc_copy_in(image.data);
+             }))
+      imgui_toast_success("Loaded the Silicon Disc from " +
+                          std::string(sd_path_));
     silicon_disc_free(image);
     sd_usage_dirty_ = true;
   }
@@ -2399,11 +2584,11 @@ void DevToolsUI::render_asic() {
     return;
   }
 
-  // Window-open only: pull the ASIC Device's debug state into the view.
-  subcycle_bridge_refresh_asic_view();
+  // Window-open only: the frame runner copies the ASIC Device's state.
+  asic_t const view = asic_view();
 
-  ImGui::Text("Lock state: %s (pos %d)", asic.locked ? "Locked" : "Unlocked",
-              asic.lockSeqPos);
+  ImGui::Text("Lock state: %s (pos %d)", view.locked ? "Locked" : "Unlocked",
+              view.lockSeqPos);
   ImGui::Separator();
 
   // Sprites
@@ -2423,13 +2608,14 @@ void DevToolsUI::render_asic() {
         ImGui::TableSetColumnIndex(0);
         ImGui::Text("%d", i);
         ImGui::TableSetColumnIndex(1);
-        ImGui::Text("%d", asic.sprites_x[i]);
+        ImGui::Text("%d", view.sprites_x[i]);
         ImGui::TableSetColumnIndex(2);
-        ImGui::Text("%d", asic.sprites_y[i]);
+        ImGui::Text("%d", view.sprites_y[i]);
         ImGui::TableSetColumnIndex(3);
-        ImGui::Text("%dx%d", asic.sprites_mag_x[i], asic.sprites_mag_y[i]);
+        ImGui::Text("%dx%d", view.sprites_mag_x[i], view.sprites_mag_y[i]);
         ImGui::TableSetColumnIndex(4);
-        bool const visible = (asic.sprites_x[i] != 0 || asic.sprites_y[i] != 0);
+        bool const visible =
+            asic_sprite_drawn(view.sprites_mag_x[i], view.sprites_mag_y[i]);
         ImGui::Text("%s", visible ? "Yes" : "No");
       }
       ImGui::EndTable();
@@ -2441,7 +2627,7 @@ void DevToolsUI::render_asic() {
     // loop index is used in the body; range-for would drop it (clang-tidy FP)
     // NOLINTNEXTLINE(modernize-loop-convert)
     for (int ch = 0; ch < NB_DMA_CHANNELS; ch++) {
-      const auto& dma_ch = asic.dma.ch[ch];
+      const auto& dma_ch = view.dma.ch[ch];
       ImGui::PushID(ch);
       ImGui::Text("Channel %d:", ch);
       ImGui::SameLine();
@@ -2461,35 +2647,58 @@ void DevToolsUI::render_asic() {
   // Palette
   if (ImGui::CollapsingHeader("Palette")) {
     float const sz = 20.0f;
-    // loop index is used in the body; range-for would drop it (clang-tidy FP)
-    // NOLINTNEXTLINE(modernize-loop-convert)
-    for (int i = 0; i < 17; i++) {
-      int const hw_color = GateArray.ink_values[i];
-      float const r = static_cast<float>(colours_rgb[hw_color][0]);
-      float const g = static_cast<float>(colours_rgb[hw_color][1]);
-      float const b = static_cast<float>(colours_rgb[hw_color][2]);
-      ImVec4 const col(r, g, b, 1.0f);
+    // A Plus has colours of its own, for the pens, the border and the sprites.
+    GfxPlusPalette const colours = gfx_plus_palette_view();
+    bool const plus = colours.plus;
+    int const entries = plus ? 32 : 17;
+    for (int i = 0; i < entries; i++) {
+      uint16_t rgb = 0;
+      ImVec4 col(0, 0, 0, 1.0f);
+      char value[24] = "not set";
+      if (colours.colour(i, rgb)) {
+        col = ImVec4(static_cast<float>((rgb >> 8) & 0x0F) / 15.0f,
+                     static_cast<float>((rgb >> 4) & 0x0F) / 15.0f,
+                     static_cast<float>(rgb & 0x0F) / 15.0f, 1.0f);
+        snprintf(value, sizeof(value), "RGB &%03X", rgb);
+      } else if (i < 17) {
+        int const hw_color = colours.ink[i];
+        col = ImVec4(static_cast<float>(colours_rgb[hw_color][0]),
+                     static_cast<float>(colours_rgb[hw_color][1]),
+                     static_cast<float>(colours_rgb[hw_color][2]), 1.0f);
+        snprintf(value, sizeof(value), "hardware colour %d", hw_color);
+      }
       ImGui::PushID(i);
       ImGui::ColorButton("##ink", col, ImGuiColorEditFlags_NoTooltip,
                          ImVec2(sz, sz));
+      if (ImGui::IsItemHovered()) {
+        if (i < 16)
+          ImGui::SetTooltip("Pen %d: %s", i, value);
+        else if (i == 16)
+          ImGui::SetTooltip("Border: %s", value);
+        else
+          ImGui::SetTooltip("Sprite colour %d: %s", i - 16, value);
+      }
       ImGui::PopID();
-      if (i < 16) ImGui::SameLine();
+      if (i != entries - 1 && (!plus || i != 15)) ImGui::SameLine();
     }
-    ImGui::Text("Ink 0-15 + Border");
+    if (plus)
+      ImGui::Text("Pens 0-15, then the border and sprite colours 1-15");
+    else
+      ImGui::Text("Ink 0-15 + Border");
   }
 
   // Interrupts & scroll
   if (ImGui::CollapsingHeader("Interrupts & Scroll")) {
     ImGui::Text("Raster interrupt: %s",
-                asic.raster_interrupt ? "enabled" : "disabled");
-    ImGui::Text("Interrupt vector: %02X", asic.interrupt_vector);
-    ImGui::Text("H-Scroll: %d  V-Scroll: %d", asic.hscroll, asic.vscroll);
-    ImGui::Text("Extend border: %s", asic.extend_border ? "yes" : "no");
+                view.raster_interrupt ? "enabled" : "disabled");
+    ImGui::Text("Interrupt vector: %02X", view.interrupt_vector);
+    ImGui::Text("H-Scroll: %d  V-Scroll: %d", view.hscroll, view.vscroll);
+    ImGui::Text("Extend border: %s", view.extend_border ? "yes" : "no");
 
     ImGui::Text("DMA IRQ flags:");
     for (int ch = 0; ch < NB_DMA_CHANNELS; ch++) {
       ImGui::SameLine();
-      ImGui::Text("CH%d:%s", ch, asic.dma.ch[ch].interrupt ? "IRQ" : "---");
+      ImGui::Text("CH%d:%s", ch, view.dma.ch[ch].interrupt ? "IRQ" : "---");
     }
   }
 
@@ -2500,6 +2709,50 @@ void DevToolsUI::render_asic() {
 // -----------------------------------------------
 // Debug Window 9: Disc Tools
 // -----------------------------------------------
+
+void DevToolsUI::render_disc_confirm(
+    const std::function<void(DiscConfirm)>& act) {
+  if (!ImGui::BeginPopupModal("Change the disc?", nullptr,
+                              ImGuiWindowFlags_AlwaysAutoResize))
+    return;
+  std::string const path = (dt_drive_ == 0) ? CPC.driveA.file : CPC.driveB.file;
+  std::string const name =
+      path.empty() ? "the disc"
+                   : std::filesystem::path(path).filename().string();
+  char const letter = (dt_drive_ == 0) ? 'A' : 'B';
+  bool const format = dt_confirm_ == DiscConfirm::Format;
+  if (format)
+    ImGui::Text("Format %s in drive %c? Everything on it will be lost.",
+                name.c_str(), letter);
+  else
+    ImGui::Text("Delete %s from %s in drive %c?", dt_confirm_display_.c_str(),
+                name.c_str(), letter);
+  ImGui::Spacing();
+  ImVec2 const size(ui_dpi_px(100), ui_dpi_px(0));
+  bool close = ImGui::Button("Cancel", size);
+  ImGui::SetItemDefaultFocus();
+  ImGui::SameLine();
+  if (ImGui::Button(format ? "Format it" : "Delete it", size)) {
+    // Held from the check to the change: no other disc comes in between.
+    CpcPauseLease lease;
+    if (imgui_lease_ready(lease)) {
+      DiscToolsMediaKey const now{
+          dt_drive_,
+          dsk_media_generation(static_cast<uint8_t>(dt_drive_ == 0 ? 0 : 1))};
+      if (disc_tools_listing_stale(dt_confirm_media_, now))
+        imgui_toast_error("Another disc is in the drive now: nothing was done");
+      else
+        act(dt_confirm_);
+      lease.restore_run_state();
+    }
+    close = true;
+  }
+  if (close || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    dt_confirm_ = DiscConfirm::None;
+    ImGui::CloseCurrentPopup();
+  }
+  ImGui::EndPopup();
+}
 
 void DevToolsUI::render_disc_tools() {
   apply_default_window_layout(8, 520, 500);
@@ -2534,10 +2787,11 @@ void DevToolsUI::render_disc_tools() {
     lease.restore_run_state();
     return true;
   };
-  // Mutating helpers: pause, pull, run body, push.
+  // Mutating helpers: pause, pull, run body, push. False, with the user told,
+  // when the change was not made or not kept.
   auto with_disk_mutation = [&](const std::function<void(t_drive*)>& body) {
     CpcPauseLease lease;
-    if (!imgui_lease_ready(lease)) return;
+    if (!imgui_lease_ready(lease)) return false;
     if (subcycle_bridge_active()) {
       subcycle_bridge_pull_drive_view(dt_unit);
     }
@@ -2547,15 +2801,36 @@ void DevToolsUI::render_disc_tools() {
       (void)dsk_to_bytes(d, snapshot);
     }
     body(d);
-    if (subcycle_bridge_active() && !subcycle_bridge_push_drive_view(dt_unit)) {
+    bool const kept =
+        !subcycle_bridge_active() || subcycle_bridge_push_drive_view(dt_unit);
+    if (!kept) {
       subcycle_bridge_rollback_host_view(dt_unit, snapshot);
       imgui_toast_error("Could not update live FDC medium");
     }
     lease.restore_run_state();
+    return kept;
   };
   t_drive* drv = (dt_drive_ == 0) ? &driveA : &driveB;
 
   ImGui::Separator();
+
+  auto const format_drive = [this] {
+    auto const formats = disk_format_names();
+    if (dt_format_ < 0 || dt_format_ >= static_cast<int>(formats.size()))
+      return;
+    char const letter = (dt_drive_ == 0) ? 'A' : 'B';
+    CpcPauseLease lease;
+    if (!imgui_lease_ready(lease)) return;
+    std::string const err = disk_format_drive(letter, formats[dt_format_]);
+    lease.restore_run_state();
+    dt_files_dirty_ = true;
+    if (err.empty())
+      imgui_toast_success(std::string("Formatted drive ") + letter + " as " +
+                          formats[dt_format_]);
+    else
+      imgui_toast_error("Format failed: " + err);
+  };
+  bool ask_confirm = false;
 
   // Format section
   if (ImGui::CollapsingHeader("Format Disc")) {
@@ -2574,16 +2849,15 @@ void DevToolsUI::render_disc_tools() {
       ImGui::SetNextItemWidth(ui_dpi_px(120));
       ImGui::Combo("Format##dt", &dt_format_, dt_format_combo_.c_str());
       ImGui::SameLine();
-      if (ImGui::Button("Format")) {
-        auto formats = disk_format_names();
-        char const letter = (dt_drive_ == 0) ? 'A' : 'B';
-        if (dt_format_ >= 0 && dt_format_ < static_cast<int>(formats.size())) {
-          CpcPauseLease lease;
-          if (imgui_lease_ready(lease)) {
-            disk_format_drive(letter, formats[dt_format_]);
-            lease.restore_run_state();
-            dt_files_dirty_ = true;
-          }
+      // Pulled first: the host view stays empty after a flux disc is loaded,
+      // and a load made while the machine is paused is still queued.
+      if (ImGui::Button("Format") && sync_pull()) {
+        if (drv->tracks > 0 || drive_medium(dt_unit).present) {
+          dt_confirm_ = DiscConfirm::Format;
+          dt_confirm_media_ = {dt_drive_, dsk_media_generation(dt_unit)};
+          ask_confirm = true;
+        } else {
+          format_drive();
         }
       }
     }
@@ -2622,61 +2896,57 @@ void DevToolsUI::render_disc_tools() {
       static const SDL_DialogFileFilter filters[] = {{"All files", "*"}};
       SDL_ShowOpenFileDialog(
           [](void* ud, const char* const* filelist, int) {
-            if (!filelist || !filelist[0]) return;
             auto* self = static_cast<DevToolsUI*>(ud);
-            std::string const host_path(filelist[0]);
-            const uint8_t unit =
-                static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
+            imgui_dialog_closed(filelist, [self](const std::string& host_path) {
+              const uint8_t unit =
+                  static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
 
-            // Read host file
-            std::ifstream f(host_path, std::ios::binary);
-            if (!f) {
-              imgui_toast_error("Cannot open: " + host_path);
-              return;
-            }
-            // clang-tidy FP — variable is mutated
-            // (out-param/compound-assign/loop/reference)
-            // NOLINTNEXTLINE(misc-const-correctness)
-            std::vector<uint8_t> const data((std::istreambuf_iterator<char>(f)),
-                                            std::istreambuf_iterator<char>());
+              // Read host file
+              std::string content;
+              if (!file_read_all(host_path, content)) {
+                imgui_toast_error("Cannot read: " + host_path);
+                return;
+              }
+              std::vector<uint8_t> const data(content.begin(), content.end());
 
-            // Convert filename to CPC 8.3
-            auto fname = std::filesystem::path(host_path).filename().string();
-            // clang-tidy FP — variable is mutated
-            // (out-param/compound-assign/loop/reference)
-            // NOLINTNEXTLINE(misc-const-correctness)
-            std::string const cpc_name = disk_to_cpc_filename(fname);
-            if (cpc_name.empty()) {
-              imgui_toast_error("Cannot convert filename: " + fname);
-              return;
-            }
+              // Convert filename to CPC 8.3
+              auto fname = std::filesystem::path(host_path).filename().string();
+              // clang-tidy FP — variable is mutated
+              // (out-param/compound-assign/loop/reference)
+              // NOLINTNEXTLINE(misc-const-correctness)
+              std::string const cpc_name = disk_to_cpc_filename(fname);
+              if (cpc_name.empty()) {
+                imgui_toast_error("Cannot convert filename: " + fname);
+                return;
+              }
 
-            CpcPauseLease lease;
-            if (!imgui_lease_ready(lease)) return;
-            if (subcycle_bridge_active()) {
-              subcycle_bridge_pull_drive_view(unit);
-            }
-            t_drive* d = (self->dt_dialog_drive_ == 0) ? &driveA : &driveB;
-            std::vector<uint8_t> snapshot;
-            if (subcycle_bridge_active() && d->tracks > 0) {
-              (void)dsk_to_bytes(d, snapshot);
-            }
-            // clang-tidy FP — variable is mutated
-            // (out-param/compound-assign/loop/reference)
-            // NOLINTNEXTLINE(misc-const-correctness)
-            std::string err = disk_write_file(d, cpc_name, data, false);
-            if (err.empty() && subcycle_bridge_active() &&
-                !subcycle_bridge_push_drive_view(unit)) {
-              subcycle_bridge_rollback_host_view(unit, snapshot);
-              err = "could not update live FDC medium";
-            }
-            lease.restore_run_state();
-            if (err.empty()) {
-              imgui_toast_success("Imported: " + fname);
-              self->dt_files_dirty_ = true;
-            } else {
-              imgui_toast_error("Import failed: " + err);
-            }
+              CpcPauseLease lease;
+              if (!imgui_lease_ready(lease)) return;
+              if (subcycle_bridge_active()) {
+                subcycle_bridge_pull_drive_view(unit);
+              }
+              t_drive* d = (self->dt_dialog_drive_ == 0) ? &driveA : &driveB;
+              std::vector<uint8_t> snapshot;
+              if (subcycle_bridge_active() && d->tracks > 0) {
+                (void)dsk_to_bytes(d, snapshot);
+              }
+              // clang-tidy FP — variable is mutated
+              // (out-param/compound-assign/loop/reference)
+              // NOLINTNEXTLINE(misc-const-correctness)
+              std::string err = disk_write_file(d, cpc_name, data, false);
+              if (err.empty() && subcycle_bridge_active() &&
+                  !subcycle_bridge_push_drive_view(unit)) {
+                subcycle_bridge_rollback_host_view(unit, snapshot);
+                err = "could not update live FDC medium";
+              }
+              lease.restore_run_state();
+              if (err.empty()) {
+                imgui_toast_success("Imported: " + fname);
+                self->dt_files_dirty_ = true;
+              } else {
+                imgui_toast_error("Import failed: " + err);
+              }
+            });
           },
           this, mainSDLWindow, filters, 1, nullptr, false);
     }
@@ -2718,38 +2988,44 @@ void DevToolsUI::render_disc_tools() {
           static const SDL_DialogFileFilter ef[] = {{"All files", "*"}};
           SDL_ShowSaveFileDialog(
               [](void* ud, const char* const* filelist, int) {
-                if (!filelist || !filelist[0]) return;
                 auto* self = static_cast<DevToolsUI*>(ud);
-                const uint8_t unit =
-                    static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
-                CpcPauseLease lease;
-                if (!imgui_lease_ready(lease)) return;
-                if (subcycle_bridge_active()) {
-                  subcycle_bridge_pull_drive_view(unit);
-                }
-                // clang-tidy FP — variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                // NOLINTNEXTLINE(misc-const-correctness)
-                t_drive* d = (self->dt_dialog_drive_ == 0) ? &driveA : &driveB;
-                // clang-tidy FP — variable is mutated
-                // (out-param/compound-assign/loop/reference)
-                // NOLINTNEXTLINE(misc-const-correctness)
-                std::string err;
-                auto data = disk_read_file(d, self->dt_export_filename_, err);
-                lease.restore_run_state();
-                if (!err.empty()) {
-                  imgui_toast_error("Export failed: " + err);
-                  return;
-                }
-                std::ofstream f(filelist[0], std::ios::binary);
-                if (!f) {
-                  imgui_toast_error("Cannot write: " +
-                                    std::string(filelist[0]));
-                  return;
-                }
-                f.write(reinterpret_cast<const char*>(data.data()),
-                        static_cast<std::streamsize>(data.size()));
-                imgui_toast_success("Exported: " + self->dt_export_display_);
+                imgui_dialog_closed(filelist, [self](const std::string& path) {
+                  const uint8_t unit =
+                      static_cast<uint8_t>(self->dt_dialog_drive_ == 0 ? 0 : 1);
+                  CpcPauseLease lease;
+                  if (!imgui_lease_ready(lease)) return;
+                  if (subcycle_bridge_active()) {
+                    subcycle_bridge_pull_drive_view(unit);
+                  }
+                  // clang-tidy FP — variable is mutated
+                  // (out-param/compound-assign/loop/reference)
+                  // NOLINTNEXTLINE(misc-const-correctness)
+                  t_drive* d =
+                      (self->dt_dialog_drive_ == 0) ? &driveA : &driveB;
+                  // clang-tidy FP — variable is mutated
+                  // (out-param/compound-assign/loop/reference)
+                  // NOLINTNEXTLINE(misc-const-correctness)
+                  std::string err;
+                  auto data = disk_read_file(d, self->dt_export_filename_, err);
+                  lease.restore_run_state();
+                  if (!err.empty()) {
+                    imgui_toast_error("Export failed: " + err);
+                    return;
+                  }
+                  std::ofstream f(path, std::ios::binary);
+                  if (!f) {
+                    imgui_toast_error("Cannot write: " + path);
+                    return;
+                  }
+                  f.write(reinterpret_cast<const char*>(data.data()),
+                          static_cast<std::streamsize>(data.size()));
+                  f.close();
+                  if (!f) {
+                    imgui_toast_error("Could not write all of: " + path);
+                    return;
+                  }
+                  imgui_toast_success("Exported: " + self->dt_export_display_);
+                });
               },
               this, mainSDLWindow, ef, 1, fe.display_name.c_str());
         }
@@ -2757,22 +3033,42 @@ void DevToolsUI::render_disc_tools() {
         ImGui::TableSetColumnIndex(4);
         ImGui::PushID(static_cast<int>(i));
         if (ImGui::SmallButton("X")) {
-          with_disk_mutation(
-              [&](t_drive* d) { disk_delete_file(d, fe.filename); });
-          dt_files_dirty_ = true;
+          dt_confirm_ = DiscConfirm::Delete;
+          dt_confirm_media_ = dt_listed_media_;
+          dt_confirm_file_ = fe.filename;
+          dt_confirm_display_ = fe.display_name;
+          ask_confirm = true;
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete this file");
         ImGui::PopID();
       }
       ImGui::EndTable();
     }
   }
 
+  if (ask_confirm) ImGui::OpenPopup("Change the disc?");
+  render_disc_confirm([&](DiscConfirm what) {
+    if (what == DiscConfirm::Format) {
+      format_drive();
+      return;
+    }
+    std::string err;
+    bool const kept = with_disk_mutation(
+        [&](t_drive* d) { err = disk_delete_file(d, dt_confirm_file_); });
+    dt_files_dirty_ = true;
+    if (!err.empty())
+      imgui_toast_error("Delete failed: " + err);
+    else if (kept)
+      imgui_toast_success("Deleted " + dt_confirm_display_);
+  });
+
   // Sector browser
   if (ImGui::CollapsingHeader("Sector Browser")) {
-    ImGui::SetNextItemWidth(ui_dpi_px(60));
+    // Wide enough for the number beside the two step buttons.
+    ImGui::SetNextItemWidth(ui_dpi_px(100));
     ImGui::InputInt("Track##sec", &dt_track_, 1, 1);
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(ui_dpi_px(40));
+    ImGui::SetNextItemWidth(ui_dpi_px(100));
     ImGui::InputInt("Side##sec", &dt_side_, 1, 1);
     dt_track_ = std::max(dt_track_, 0);
     dt_side_ = std::max(dt_side_, 0);
@@ -2956,6 +3252,8 @@ void DevToolsUI::render_data_areas() {
       da_start_[0] = '\0';
       da_end_[0] = '\0';
       da_label_[0] = '\0';
+    } else {
+      imgui_toast_error("Bad range: start and end are 0-FFFF, start first");
     }
   }
   ImGui::Separator();
@@ -3150,7 +3448,7 @@ void DevToolsUI::render_disasm_export() {
           if (!sym.empty()) oss << sym << ":\n";
         }
 
-        const DataArea* da = g_data_areas.find(pos);
+        std::optional<DataArea> const da = g_data_areas.find(pos);
         if (da) {
           int const remaining =
               static_cast<int>(da->end) - static_cast<int>(pos) + 1;
@@ -3161,8 +3459,8 @@ void DevToolsUI::render_disasm_export() {
           for (int mi = 0; mi < buf_len; mi++)
             membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
           int line_bytes = 0;
-          std::string const formatted =
-              g_data_areas.format_at(pos, membuf, buf_len, &line_bytes);
+          std::string const formatted = DataAreaManager::format_area(
+              *da, pos, membuf, buf_len, line_bytes);
           oss << "  " << formatted << "\n";
           if (line_bytes == 0) line_bytes = 1;
           // clang-tidy FP — variable is mutated
@@ -3174,7 +3472,7 @@ void DevToolsUI::render_disasm_export() {
         } else {
           auto line = disassemble_one(pos, code, entry_points);
           code.lines.insert(line);
-          std::string instr = line.instruction_;
+          std::string instr = disassembled_source(line);
           if (dex_symbols_ && !line.ref_address_string_.empty()) {
             std::string const sym = t_->symbol_at(line.ref_address_);
             if (!sym.empty()) {
@@ -3248,6 +3546,8 @@ void DevToolsUI::render_disasm_export() {
                           dt);
         dex_mark_start_[0] = '\0';
         dex_mark_end_[0] = '\0';
+      } else {
+        imgui_toast_error("Bad range: start and end are 0-FFFF, start first");
       }
     }
     ImGui::TreePop();
@@ -3272,7 +3572,7 @@ void DevToolsUI::render_disasm_export() {
       constexpr int MAX_PREVIEW_LINES = 200;
 
       while (pos <= end_pos && line_count < MAX_PREVIEW_LINES) {
-        const DataArea* da = g_data_areas.find(pos);
+        std::optional<DataArea> const da = g_data_areas.find(pos);
         if (da) {
           int const remaining =
               static_cast<int>(da->end) - static_cast<int>(pos) + 1;
@@ -3283,8 +3583,8 @@ void DevToolsUI::render_disasm_export() {
           for (int mi = 0; mi < buf_len; mi++)
             membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
           int line_bytes = 0;
-          std::string const formatted =
-              g_data_areas.format_at(pos, membuf, buf_len, &line_bytes);
+          std::string const formatted = DataAreaManager::format_area(
+              *da, pos, membuf, buf_len, line_bytes);
           ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.9f, 0.6f, 1.0f));
           ImGui::Text("%04X  %s", pos, formatted.c_str());
           ImGui::PopStyleColor();
@@ -3298,7 +3598,7 @@ void DevToolsUI::render_disasm_export() {
         } else {
           auto line = disassemble_one(pos, preview_code, preview_eps);
           preview_code.lines.insert(line);
-          ImGui::Text("%04X  %s", pos, line.instruction_.c_str());
+          ImGui::Text("%04X  %s", pos, disassembled_source(line).c_str());
           unsigned int const next =
               static_cast<unsigned int>(pos) + line.Size();
           if (next > 0xFFFF || next > e_addr + 1u) break;
@@ -3412,6 +3712,9 @@ void DevToolsUI::render_session_recording() {
     if (ImGui::Button("Stop")) {
       if (!session_stop()) {
         sr_status_ = "Error: the machine did not stop; try again";
+      } else if (state == SessionState::RECORDING &&
+                 !g_session.error().empty()) {
+        sr_status_ = "Error: the recording is incomplete: " + g_session.error();
       } else if (state == SessionState::RECORDING) {
         sr_status_ = "Recording stopped";
       } else {
@@ -3460,10 +3763,10 @@ void DevToolsUI::render_gfx_finder() {
   ImGui::InputText("Addr##gfx", gfx_addr_, sizeof(gfx_addr_),
                    ImGuiInputTextFlags_CharsHexadecimal);
   ImGui::SameLine();
-  ImGui::SetNextItemWidth(ui_dpi_px(60));
+  ImGui::SetNextItemWidth(ui_dpi_px(100));
   ImGui::InputInt("W (bytes)##gfx", &gfx_width_);
   ImGui::SameLine();
-  ImGui::SetNextItemWidth(ui_dpi_px(60));
+  ImGui::SetNextItemWidth(ui_dpi_px(100));
   ImGui::InputInt("H##gfx", &gfx_height_);
 
   gfx_width_ = std::max(gfx_width_, 1);
@@ -3477,6 +3780,13 @@ void DevToolsUI::render_gfx_finder() {
   ImGui::SameLine();
   ImGui::SetNextItemWidth(ui_dpi_px(80));
   ImGui::SliderInt("Zoom##gfx", &gfx_zoom_, 1, 16);
+  ImGui::SameLine();
+  ImGui::Checkbox("CPU view##gfx", &gfx_cpu_view_);
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip(
+        "ON: what the Z80 would read right now, ROMs included.\n"
+        "OFF (default): the RAM, where the screen and sprites are and where\n"
+        "painting goes.");
 
   // Decode the graphics
   unsigned long base_addr = 0;
@@ -3486,7 +3796,8 @@ void DevToolsUI::render_gfx_finder() {
   size_t const mem_size = static_cast<size_t>(gfx_width_) * gfx_height_;
   std::vector<uint8_t> mem_buf(mem_size);
   for (size_t i = 0; i < mem_size; i++) {
-    mem_buf[i] = z80_read_mem(static_cast<word>((base_addr + i) & 0xFFFF));
+    mem_buf[i] = t_->read(gfx_cpu_view_ ? dbg::View::kCpu : dbg::View::kCpuRam,
+                          static_cast<word>((base_addr + i) & 0xFFFF));
   }
 
   // Use address=0 since mem_buf is already relative to base_addr
@@ -3498,7 +3809,7 @@ void DevToolsUI::render_gfx_finder() {
 
   // Get current palette
   uint32_t palette[27];
-  gfx_get_palette_rgba(palette, 27);
+  gfx_get_palette_rgba(gfx_plus_palette_view(), palette, 27);
 
   // Decode
   gfx_pixels_.clear();
@@ -3554,12 +3865,15 @@ void DevToolsUI::render_gfx_finder() {
             (static_cast<size_t>(my) * gfx_width_) + byte_col;
         uint8_t const was =
             byte_offset < mem_buf.size() ? mem_buf[byte_offset] : 0;
+        word const at = static_cast<word>((base_addr + byte_offset) & 0xFFFF);
         // Only a byte that changed is written: the button held still paints
         // the same pixel every frame, and each write takes the machine.
-        if (gfx_paint(mem_buf.data(), mem_buf.size(), params, mx, my,
-                      static_cast<uint8_t>(gfx_paint_color_)) &&
-            mem_buf[byte_offset] != was) {
-          word const at = static_cast<word>((base_addr + byte_offset) & 0xFFFF);
+        if (gfx_cpu_view_ && t_->slot_in_rom(at >> 14)) {
+          ImGui::SetTooltip(
+              "This is ROM. Turn CPU view off to paint the RAM under it.");
+        } else if (gfx_paint(mem_buf.data(), mem_buf.size(), params, mx, my,
+                             static_cast<uint8_t>(gfx_paint_color_)) &&
+                   mem_buf[byte_offset] != was) {
           byte const painted = mem_buf[byte_offset];
           change_machine_alone([at, painted] { z80_write_mem(at, painted); });
         }
@@ -3598,8 +3912,13 @@ void DevToolsUI::render_gfx_finder() {
   if (ImGui::Button("Export BMP") && gfx_pixel_width_ > 0 &&
       !gfx_pixels_.empty()) {
     if (gfx_export_path_[0] != '\0') {
-      gfx_export_bmp(gfx_export_path_, gfx_pixels_.data(), gfx_pixel_width_,
-                     gfx_height_);
+      if (gfx_export_bmp(gfx_export_path_, gfx_pixels_.data(), gfx_pixel_width_,
+                         gfx_height_))
+        imgui_toast_success("Exported " + std::string(gfx_export_path_));
+      else
+        imgui_toast_error("Cannot write " + std::string(gfx_export_path_));
+    } else {
+      imgui_toast_error("Enter the export path first");
     }
   }
 
@@ -4251,34 +4570,6 @@ bool asm_is_register(const std::string& w) {
 }
 }  // namespace
 
-// Whether a line that starts with this word starts with an operation, not a
-// label: the words Z80Assembler::parse() takes for one.
-namespace {
-bool asm_is_operation(const std::string& w) {
-  std::string u = w;
-  asm_upper(u);
-  return z80_is_mnemonic_keyword(u) || Z80Assembler::is_directive(u);
-}
-}  // namespace
-
-// The end of the quoted text that opens at s[i], or i when none does. An
-// apostrophe right after a letter or digit belongs to the word (AF'), and one
-// with no partner is a character literal without its closing quote.
-namespace {
-size_t asm_quoted_end(const std::string& s, size_t i) {
-  char const q = s[i];
-  if (q == '"') {
-    size_t const close = s.find(q, i + 1);
-    return close == std::string::npos ? s.size() : close + 1;
-  }
-  if (q != '\'' || (i > 0 && isalnum(static_cast<unsigned char>(s[i - 1]))))
-    return i;
-  if (i + 2 < s.size() && s[i + 2] == q) return i + 3;  // one character
-  size_t const close = s.find(q, i + 1);
-  return close == std::string::npos ? std::min(i + 2, s.size()) : close + 1;
-}
-}  // namespace
-
 // Uppercase register names within an operands string, leave other tokens and
 // quoted text alone
 namespace {
@@ -4287,7 +4578,7 @@ std::string asm_upper_registers(const std::string& ops) {
   result.reserve(ops.size());
   size_t i = 0;
   while (i < ops.size()) {
-    if (size_t const end = asm_quoted_end(ops, i); end > i) {
+    if (size_t const end = Z80Assembler::quoted_end(ops, i); end > i) {
       result.append(ops, i, end - i);
       i = end;
       continue;
@@ -4363,7 +4654,7 @@ std::string asm_format_line(const std::string& line) {
       semi = j;
       break;
     }
-    size_t const end = asm_quoted_end(work, j);
+    size_t const end = Z80Assembler::quoted_end(work, j);
     j = end > j ? end : j + 1;
   }
   if (semi != std::string::npos) {
@@ -4375,27 +4666,20 @@ std::string asm_format_line(const std::string& line) {
     work.pop_back();
 
   // Tokenize work
-  // If first char is not whitespace, the first token is a label, unless it is
-  // an operation: the assembler takes those at column 0 too.
+  // At column 0 a label can come first, by the assembler's own rules.
   size_t pos = 0;
-  if (pos < work.size() && !isspace(static_cast<unsigned char>(work[pos]))) {
-    size_t end = pos;
-    while (end < work.size() &&
-           !isspace(static_cast<unsigned char>(work[end])) &&
-           work[end] != '"' && work[end] != '\'' &&
-           (work[end] == ':' || end == pos || work[end - 1] != ':'))
-      ++end;
-    label = work.substr(pos, end - pos);
-    if (asm_is_operation(label)) {
-      label.clear();
-    } else {
-      pos = end;
-      // Strip the trailing colon (a label marker, not part of the name),
-      // unless the name would then read as an operation
-      if (!label.empty() && label.back() == ':' &&
-          !asm_is_operation(label.substr(0, label.size() - 1)))
-        label.pop_back();
-    }
+  if (first_nonspace == 0) {
+    Z80Assembler::Label const found = Z80Assembler::split_label(work);
+    label = found.name;
+    pos = found.end;
+    // The colon goes, unless the name is not read as a label without it, or
+    // stands alone, where the assembler would take it for a typing mistake.
+    std::string const rest = work.substr(pos);
+    bool const alone =
+        rest.find_first_not_of(" \t") == std::string::npos && label[0] != '.';
+    if (found.colon &&
+        (alone || Z80Assembler::split_label(label + " " + rest).name != label))
+      label += ':';
   }
   // Skip whitespace
   while (pos < work.size() && isspace(static_cast<unsigned char>(work[pos])))
@@ -4531,6 +4815,7 @@ void DevToolsUI::render_assembler() {
           return change_machine_alone(write);
         });
     asm_errors_ = r.errors;
+    asm_errors_.insert(asm_errors_.end(), r.warnings.begin(), r.warnings.end());
     // Adjust line numbers if we prepended org
     if (src.size() > orig_len && !asm_errors_.empty()) {
       for (auto& e : asm_errors_)
@@ -4558,6 +4843,7 @@ void DevToolsUI::render_assembler() {
     std::string const src = get_source();
     AsmResult const r = g_assembler.check(src);
     asm_errors_ = r.errors;
+    asm_errors_.insert(asm_errors_.end(), r.warnings.begin(), r.warnings.end());
     if (src.size() > orig_len && !asm_errors_.empty()) {
       for (auto& e : asm_errors_)
         if (e.line > 0) --e.line;
@@ -4595,6 +4881,18 @@ void DevToolsUI::render_assembler() {
   }
 
   // File operations with browse buttons
+  auto const load_source = [&] {
+    std::string content;
+    if (has_path_traversal(asm_path_)) {
+      asm_status_ = "Error: path traversal not allowed";
+    } else if (!file_read_all(asm_path_, content)) {
+      asm_status_ = "Error: cannot read file";
+    } else {
+      ed.SetText(content);
+      asm_status_ = "Loaded " + std::to_string(content.size()) + " bytes";
+      asm_errors_.clear();
+    }
+  };
   ImGui::SameLine(0, 16.0f);
   if (ImGui::Button("...##asm_open")) {
     auto result =
@@ -4603,39 +4901,14 @@ void DevToolsUI::render_assembler() {
             .result();
     if (!result.empty()) {
       snprintf(asm_path_, sizeof(asm_path_), "%s", result[0].c_str());
-      // Auto-load
-      if (!has_path_traversal(asm_path_)) {
-        std::ifstream f(asm_path_);
-        if (f.good()) {
-          std::string const content((std::istreambuf_iterator<char>(f)),
-                                    std::istreambuf_iterator<char>());
-          ed.SetText(content);
-          asm_status_ = "Loaded " + std::to_string(content.size()) + " bytes";
-          asm_errors_.clear();
-        }
-      }
+      load_source();  // Auto-load
     }
   }
   ImGui::SameLine();
   ImGui::SetNextItemWidth(ui_dpi_px(200.0f));
   ImGui::InputText("##asm_path", asm_path_, sizeof(asm_path_));
   ImGui::SameLine();
-  if (ImGui::Button("Load")) {
-    if (has_path_traversal(asm_path_)) {
-      asm_status_ = "Error: path traversal not allowed";
-    } else {
-      std::ifstream f(asm_path_);
-      if (f.good()) {
-        std::string const content((std::istreambuf_iterator<char>(f)),
-                                  std::istreambuf_iterator<char>());
-        ed.SetText(content);
-        asm_status_ = "Loaded " + std::to_string(content.size()) + " bytes";
-        asm_errors_.clear();
-      } else {
-        asm_status_ = "Error: cannot open file";
-      }
-    }
-  }
+  if (ImGui::Button("Load")) load_source();
   ImGui::SameLine();
   if (ImGui::Button("Save")) {
     if (asm_path_[0] == '\0') {
@@ -4779,7 +5052,7 @@ void DevToolsUI::render_asm_reference() {
         ImGui::BulletText("ORG addr     - Set assembly origin address");
         ImGui::BulletText(
             "EQU / DEFL   - Define constant / reassignable symbol");
-        ImGui::BulletText("DEFB / DB    - Define byte(s): DB 1,2,3,'A'");
+        ImGui::BulletText("DEFB / DB    - Define byte(s): DB 1,'A',\"text\"");
         ImGui::BulletText("DEFW / DW    - Define word(s): DW &C000");
         ImGui::BulletText("DEFS / DS    - Reserve N bytes: DS 10 or DS 10,&FF");
         ImGui::BulletText("END          - End of source (optional)");

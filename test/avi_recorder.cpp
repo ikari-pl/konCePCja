@@ -5,9 +5,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
+
+#include "file_size_limit.h"
 
 #ifdef HAS_LIBJPEG
 #include <cstdio>
@@ -248,8 +251,8 @@ TEST_F(AviRecorderTest, AudioStreamFormatIsPCM) {
 }
 
 // stop() writes the frame and sample counts into dwTotalFrames and each
-// stream's dwLength, and leaves dwScale/dwRate alone (they used to be
-// overwritten by the counts, so a player saw 1 fps and no duration).
+// stream's dwLength; the counts stay out of dwScale and dwRate (they used to
+// be written there, so a player saw 1 fps and no duration).
 TEST_F(AviRecorderTest, StreamHeadersCarryTheLengths) {
   ASSERT_TRUE(start("lengths.avi", 44100, 2, 16).empty());
   auto frame = make_frame(10, 20, 30);
@@ -267,12 +270,46 @@ TEST_F(AviRecorderTest, StreamHeadersCarryTheLengths) {
   ASSERT_EQ(strh.size(), 2u);
   // strh: fccType 0, fccHandler 4, dwFlags 8, wPriority/wLanguage 12,
   // dwInitialFrames 16, dwScale 20, dwRate 24, dwStart 28, dwLength 32.
-  EXPECT_EQ(read_u32(data, strh[0] + 20), 1u);   // video dwScale
-  EXPECT_EQ(read_u32(data, strh[0] + 24), 50u);  // video dwRate
-  EXPECT_EQ(read_u32(data, strh[0] + 32), 3u);   // video dwLength
-  EXPECT_EQ(read_u32(data, strh[1] + 20), 4u);   // audio dwScale
+  EXPECT_EQ(read_u32(data, strh[0] + 20), 20000u);    // video dwScale
+  EXPECT_EQ(read_u32(data, strh[0] + 24), 1000000u);  // video dwRate
+  EXPECT_EQ(read_u32(data, strh[0] + 32), 3u);        // video dwLength
+  EXPECT_EQ(read_u32(data, strh[1] + 20), 4u);        // audio dwScale
   EXPECT_EQ(read_u32(data, strh[1] + 24), 176400u);
   EXPECT_EQ(read_u32(data, strh[1] + 32), 3u * 882u);  // sample frames
+}
+
+// The pictures last as long as the sound recorded with them, or the two drift
+// apart: a standard CPC frame is 19968 us, not the 20000 of 50 fps.
+TEST_F(AviRecorderTest, PicturesLastAsLongAsTheSound) {
+  struct Case {
+    const char* name;
+    uint32_t frames;
+    size_t pairs;  // of samples, over all the frames
+    uint32_t frame_us;
+  };
+  for (Case const& c : {
+           Case{"silent.avi", 5, 0, 19968},  // no sound to go by
+           Case{"standard.avi", 500, 440295, 19968},
+           Case{"short.avi", 100, 70560, 16000},  // 250-line frames
+           Case{"scrap.avi", 5, 100, 19968},      // sound for no frame at all
+       }) {
+    SCOPED_TRACE(c.name);
+    ASSERT_TRUE(start(c.name, 44100, 2, 16).empty());
+    auto frame = make_frame(10, 20, 30);
+    std::vector<int16_t> samples(c.pairs * 2, 100);
+    if (!samples.empty())
+      recorder_.capture_audio_samples(samples.data(), samples.size());
+    // A dropped picture still takes its time, and costs the test none.
+    for (uint32_t i = 0; i < c.frames; i++)
+      recorder_.capture_video_frame(frame.data());
+    EXPECT_EQ(recorder_.stop(), c.frames);
+    auto data = read_file(tmp_path(c.name));
+    EXPECT_EQ(read_u32(data, 32), c.frame_us);  // avih.dwMicroSecPerFrame
+    auto strh = strh_offsets(data);
+    ASSERT_EQ(strh.size(), 2u);
+    EXPECT_EQ(read_u32(data, strh[0] + 20), c.frame_us);
+    EXPECT_EQ(read_u32(data, strh[0] + 24), 1000000u);
+  }
 }
 
 TEST_F(AviRecorderTest, VideoFrameCaptureIncrementsCount) {
@@ -623,6 +660,38 @@ TEST_F(AviRecorderTest, CaptureWhenNotRecordingIsIgnored) {
   recorder_.capture_video_frame(frame.data());
   recorder_.capture_audio_samples(samples.data(), samples.size());
   EXPECT_EQ(recorder_.frame_count(), 0u);
+}
+
+// A start that fails leaves a file that was already there as it was, and
+// nothing beside it.
+TEST_F(AviRecorderTest, AFailedStartKeepsTheFileThatWasThere) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "POSIX only";
+  std::ofstream(tmp_path("holiday.avi"), std::ios::binary) << "old video";
+  std::string err;
+  {
+    ScopedFileSizeLimit const limit(16);
+    ASSERT_TRUE(limit.active());
+    err = start("holiday.avi");
+  }
+  ASSERT_FALSE(err.empty());
+  EXPECT_FALSE(recorder_.is_recording());
+  auto const kept = read_file(tmp_path("holiday.avi"));
+  EXPECT_EQ(std::string(kept.begin(), kept.end()), "old video");
+  EXPECT_EQ(std::distance(fs::directory_iterator(tmp_dir_), {}), 1);
+}
+
+TEST_F(AviRecorderTest, AFinishedRecordingReplacesTheFileThatWasThere) {
+  std::ofstream(tmp_path("again.avi"), std::ios::binary) << "old video";
+  ASSERT_TRUE(start("again.avi").empty());
+  auto frame = make_frame(1, 2, 3);
+  recorder_.capture_video_frame(frame.data());
+  EXPECT_EQ(fs::file_size(tmp_path("again.avi")), 9u);
+  auto const r = recorder_.stop_and_report();
+  EXPECT_TRUE(r.error.empty()) << r.error;
+  EXPECT_EQ(r.path, tmp_path("again.avi"));
+  auto const data = read_file(tmp_path("again.avi"));
+  EXPECT_TRUE(bytes_match(data, 0, "RIFF", 4));
+  EXPECT_EQ(std::distance(fs::directory_iterator(tmp_dir_), {}), 1);
 }
 
 #ifdef __linux__

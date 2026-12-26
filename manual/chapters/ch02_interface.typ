@@ -15,9 +15,9 @@
 runs continuously; you interact with it by typing (the host keyboard maps to the
 CPC keyboard) and through the menu and function keys described below.
 
-#figure(image("../images/main-display.png", width: 90%), caption: [The main window: the toolbar across the top --- the menu button, the drive and tape status, transport controls, and the speed indicator --- above the live CPC display (here running a short BASIC colour demo)])
+#figure(image("../images/main-display.png", width: 90%), caption: [The main window: the toolbar across the top --- the pause button, the drive and tape status, transport controls, and the speed indicator --- above the live CPC display (here running a short BASIC colour demo)])
 
-Along the top of the window is a toolbar: the #menu-path("Menu (F1)") button,
+Along the top of the window is a toolbar: the #menu-path("Pause (F1)") button,
 the status of each disc drive and the tape, transport controls for tape playback,
 and a speed indicator showing the current frame rate and emulation speed. It stays
 visible while the machine runs, so the drive and tape state are always in view.
@@ -25,8 +25,15 @@ visible while the machine runs, so the drive and tape state are always in view.
 == The menu bar
 
 Press #fkey[F1] to open the in-emulator menu, which pauses emulation while it is
-open. From here you can load media, save and load snapshots, reach the settings
-dialog, and open the developer tools.
+open. From here you can load and eject disks and tapes, load snapshots and
+cartridges, reset the CPC, and open the developer tools.
+
+The menu also has eight save-state slots. It opens with #menu-path("Load")
+chosen; choose #menu-path("Save") to write the state of the machine into a
+slot. A slot that already holds a state asks before it is replaced.
+
+#menu-path("Help") in the menu bar opens this manual in your browser and lists
+every keyboard shortcut.
 
 == Function keys
 
@@ -44,7 +51,7 @@ emulator:
   [#fkey[F4]], [Tape play / pause],
   [#fkey[F5]], [Reset the CPC],
   [#fkey[F6]], [Multiface II stop button],
-  [#fkey[F7]], [Toggle joystick emulation],
+  [#fkey[F7]], [Step through the joystick emulation modes: off, keys press the joystick (arrow keys, Z = Fire 1, X = Fire 2), mouse, stick presses keys],
   [#fkey[F8]], [Toggle the FPS display],
   [#fkey[F9]], [Toggle the speed limiter],
   [#fkey[F10]], [Exit konCePCja],
@@ -63,7 +70,9 @@ the emulator.
 
 #idx("virtual keyboard")Some CPC keys have no obvious host equivalent. Press
 #fkey[Shift+F1] for an on-screen CPC keyboard you can click, showing the true
-CPC layout including the numeric keypad and the #cmd[COPY] key.
+CPC layout including the numeric keypad and the #cmd[COPY] key. #cmd[SHIFT] and
+#cmd[CTRL] stay down for the next key you click, whichever it is; #cmd[CAPS
+LOCK] stays on and changes letters only, as on the CPC.
 
 == On-screen display
 

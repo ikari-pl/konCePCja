@@ -16,7 +16,7 @@
 namespace {
 
 constexpr uint16_t DART_DATA = 0xFADC;
-constexpr uint16_t DART_CTRL = 0xFADE;
+constexpr uint16_t DART_CTRL = 0xFADD;
 constexpr uint16_t PIT_CTR0 = 0xFBDC;
 constexpr uint16_t PIT_MODE = 0xFBDF;
 
@@ -297,4 +297,15 @@ TEST(Rs232, SnapshotNeverCarriesTheHostCallback) {
   ASSERT_EQ(b_sink.got.size(), 1u);
   EXPECT_EQ(b_sink.got[0], 0x42);
   EXPECT_TRUE(a_sink.got.empty());
+}
+
+// A0 picks data or control, A1 the channel, as Amstrad's own serial routines
+// address the card: channel A is &FADC/&FADD, channel B &FADE/&FADF.
+TEST(Rs232, ChannelBPortsLeaveChannelAAlone) {
+  SerialRig rig;
+  make_rig(rig);
+  EXPECT_EQ(io_read(rig, 0xFADD) & 0x04, 0x04) << "RR0: transmit buffer empty";
+  io_write(rig, 0xFADE, 0x55);  // channel B data
+  EXPECT_EQ(io_read(rig, 0xFADE), 0) << "channel B is unwired";
+  EXPECT_EQ(io_read(rig, 0xFADD) & 0x04, 0x04) << "nothing was sent";
 }

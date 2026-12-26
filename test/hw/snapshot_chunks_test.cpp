@@ -17,12 +17,15 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "../file_size_limit.h"
+#include "errors.h"
 #include "hw/asic.h"
 #include "hw/crtc.h"
 #include "hw/gate_array.h"
@@ -1000,7 +1003,16 @@ TEST_F(SnapshotChunks, DeviceStateWithTheOlderM4RecordLoads) {
   ASSERT_NE(rec, blob.end());
   const size_t size_at = static_cast<size_t>(rec - blob.begin()) + 3;
   const size_t state_at = size_at + 8;
-  ASSERT_EQ(blob[state_at], 2);
+  ASSERT_EQ(blob[state_at], 3);
+  // The older ones end before the socket records.
+  size_t const now = le32(blob, size_at);
+  size_t older = now - M4_SOCKINFO_SIZE;
+  blob[state_at] = 2;
+  while (older > 0 && !m4_state_fits(&blob[state_at], older)) --older;
+  ASSERT_GT(older, 0u);
+  blob.erase(blob.begin() + static_cast<long>(state_at + older),
+             blob.begin() + static_cast<long>(state_at + now));
+  put_le32(blob, size_at, static_cast<uint32_t>(older));
   const auto window = std::search(blob.begin() + static_cast<long>(state_at),
                                   blob.end(), resp.begin(), resp.end());
   ASSERT_NE(window, blob.end());
@@ -1082,6 +1094,262 @@ TEST_F(SnapshotChunks, StateLoadKeepsTheLiveCrtcType) {
   b.reset();
   crtc_peek(b.crtc(), &c);
   EXPECT_EQ(c.type, 1) << "and a reset kept the swap";
+}
+
+namespace {
+
+// The packing of a memory chunk: E5 n b is n times b, E5 00 one E5.
+std::vector<uint8_t> pack_bank(const uint8_t* bank) {
+  std::vector<uint8_t> out;
+  for (size_t i = 0; i < 0x10000;) {
+    size_t n = 1;
+    while (n < 255 && i + n < 0x10000 && bank[i + n] == bank[i]) ++n;
+    if (n >= 4 || (bank[i] == 0xE5 && n > 1)) {
+      out.insert(out.end(), {0xE5, static_cast<uint8_t>(n), bank[i]});
+    } else if (bank[i] == 0xE5) {
+      out.insert(out.end(), {0xE5, 0x00});
+    } else {
+      out.insert(out.end(), n, bank[i]);
+    }
+    i += n;
+  }
+  return out;
+}
+
+void add_chunk(std::vector<uint8_t>& f, const char* id,
+               const std::vector<uint8_t>& data) {
+  f.insert(f.end(), id, id + 4);
+  const size_t at = f.size();
+  f.resize(at + 4);
+  put_le32(f, at, static_cast<uint32_t>(data.size()));
+  f.insert(f.end(), data.begin(), data.end());
+}
+
+// The snapshot's header, with no RAM dump and no chunks.
+std::vector<uint8_t> header_only(const std::vector<uint8_t>& f) {
+  std::vector<uint8_t> h(f.begin(), f.begin() + sizeof(t_SNA_header));
+  h[offsetof(t_SNA_header, ram_size)] = 0;
+  h[offsetof(t_SNA_header, ram_size) + 1] = 0;
+  return h;
+}
+
+}  // namespace
+
+// SNA v3 as WinAPE and RASM write it: no dump, the RAM in packed chunks.
+TEST_F(SnapshotChunks, MemoryChunksHoldTheRam) {
+  subcycle::Machine a;
+  build_classic(a);
+  for (size_t i = 0; i < 0x20000; ++i)
+    a.ram_write(i, static_cast<uint8_t>((i % 1024) < 700 ? i >> 10 : i * 7));
+  for (size_t i = 0x9000; i < 0x9400; i += 3) a.ram_write(i, 0xE5);
+  a.ram_write(0x1FFFF, 0xE5);
+  std::vector<uint8_t> ram(0x20000);
+  a.ram_copy(0, ram.data(), ram.size());
+  const std::vector<uint8_t> whole = save(a);
+
+  std::vector<uint8_t> packed = header_only(whole);
+  add_chunk(packed, "MEM0", pack_bank(ram.data()));
+  add_chunk(packed, "NOTE", {1, 2, 3});
+  add_chunk(packed, "MEM1", {ram.begin() + 0x10000, ram.end()});  // unpacked
+  // A bank can also follow a dump of the base RAM.
+  std::vector<uint8_t> mixed(whole.begin(),
+                             whole.begin() + sizeof(t_SNA_header) + 0x10000);
+  mixed[offsetof(t_SNA_header, ram_size)] = 64;
+  add_chunk(mixed, "MEM1", pack_bank(ram.data() + 0x10000));
+
+  for (const auto* f : {&packed, &mixed}) {
+    subcycle::Machine b;
+    build_classic(b);
+    ASSERT_EQ(load(b, *f), 0);
+    std::vector<uint8_t> got(0x20000);
+    b.ram_copy(0, got.data(), got.size());
+    EXPECT_TRUE(got == ram);
+  }
+}
+
+// A file whose RAM cannot be had is refused before the machine is touched.
+TEST_F(SnapshotChunks, BadMemoryChunksLeaveTheMachineAlone) {
+  subcycle::Machine a;
+  build_classic(a);
+  const std::vector<uint8_t> whole = save(a);
+  const std::vector<uint8_t> bank(0x10000, 0x5A);
+  const std::vector<uint8_t> good = pack_bank(bank.data());
+  std::vector<uint8_t> too_long = good;
+  too_long.push_back(0);
+  std::vector<uint8_t> cut_code = good;
+  cut_code.back() = 0xE5;
+
+  std::vector<std::pair<std::vector<uint8_t>, int>> files;
+  const auto with =
+      [&](std::initializer_list<std::pair<const char*, std::vector<uint8_t>>>
+              chunks,
+          int rc) {
+        std::vector<uint8_t> f = header_only(whole);
+        for (const auto& [id, data] : chunks) add_chunk(f, id, data);
+        files.emplace_back(std::move(f), rc);
+      };
+  with({}, ERR_SNA_INVALID);                             // no RAM at all
+  with({{"MEM1", good}}, ERR_SNA_INVALID);               // no base RAM
+  with({{"MEM0", {0xE5, 10, 1}}}, ERR_SNA_INVALID);      // short of a bank
+  with({{"MEM0", too_long}}, ERR_SNA_INVALID);           // past it
+  with({{"MEM0", cut_code}}, ERR_SNA_INVALID);           // ends in a code
+  with({{"MEM0", good}, {"MEM2", good}}, ERR_SNA_SIZE);  // a 192K machine's
+  with({{"MEM0", good}, {"MX40", good}}, ERR_SNA_SIZE);
+  std::vector<uint8_t> truncated = header_only(whole);
+  add_chunk(truncated, "MEM0", good);
+  truncated.resize(truncated.size() - 9);
+  files.emplace_back(std::move(truncated), ERR_SNA_INVALID);
+
+  subcycle::Machine b;
+  build_classic(b);
+  b.ram_write(0x4321, 0x99);
+  b.run_frame();
+  const std::vector<uint8_t> before = b.save_devices(true);
+  for (size_t i = 0; i < files.size(); ++i) {
+    EXPECT_EQ(load(b, files[i].first), files[i].second) << i;
+    EXPECT_EQ(b.ram_read(0x4321), 0x99) << i;
+    EXPECT_TRUE(b.save_devices(true) == before) << i;
+  }
+}
+
+// WinAPE keeps RMR2 at 0x8C6 of the chunk, not at the documented 0x8F5.
+TEST_F(SnapshotChunks, Rmr2IsReadFromEitherPlace) {
+  subcycle::Machine a;
+  std::vector<uint8_t> f = without_chunk(plus_snapshot(a), "KCDV");
+  const auto chunks = chunks_of(f);
+  const Chunk* c = find_chunk(chunks, "CPC+");
+  ASSERT_NE(c, nullptr);
+  uint8_t* p = &f[c->at + 8];
+  EXPECT_EQ(p[ASIC_PLUS_CHUNK_RMR2], 0xB8);
+  EXPECT_EQ(p[ASIC_PLUS_CHUNK_RMR2_WINAPE], 0xB8) << "written to both";
+  p[ASIC_PLUS_CHUNK_RMR2] = p[ASIC_PLUS_CHUNK_RMR2_WINAPE] = 0xB9;
+  for (const int gone : {ASIC_PLUS_CHUNK_RMR2, ASIC_PLUS_CHUNK_RMR2_WINAPE}) {
+    std::vector<uint8_t> one = f;
+    one[c->at + 8 + static_cast<size_t>(gone)] = 0;
+    subcycle::Machine b;
+    build_plus(b);
+    ASSERT_EQ(load(b, one), 0);
+    expect_asic_programmed(b);
+    // The memory's half: cartridge page 1. The ASIC has the register page.
+    EXPECT_EQ(mem_cart_rmr2(b.memory()), 0xA1) << "without byte " << gone;
+  }
+}
+
+// The format numbers the 6128 Plus 4; konCePCja up to 6.11 wrote 3.
+TEST_F(SnapshotChunks, PlusModelNumbers) {
+  subcycle::Machine a;
+  std::vector<uint8_t> f = plus_snapshot(a);
+  constexpr size_t kModel = offsetof(t_SNA_header, cpc_model);
+  EXPECT_EQ(f[kModel], 4);
+  for (const uint8_t model : {3, 4, 5, 6}) {
+    f[kModel] = model;
+    subcycle::Machine b;
+    build_plus(b);
+    ASSERT_EQ(load(b, f), 0);
+    EXPECT_TRUE(a.save_devices(true) == b.save_devices(true))
+        << "model " << static_cast<int>(model) << ": KCDV not used";
+  }
+  subcycle::Machine classic;
+  build_classic(classic);
+  EXPECT_EQ(save(classic)[kModel], 2);
+}
+
+TEST_F(SnapshotChunks, HeaderHoldsTheWholeCrtcState) {
+  subcycle::Machine a;
+  build_classic(a);
+  a.set_crtc_type(1);
+  a.io_write(0xBC00, 0);
+  a.io_write(0xBD00, 63);
+  a.io_write(0xBC00, 5);
+  a.io_write(0xBD00, 20);
+  crtc_restore_v3(a.crtc(), 0x3000, 300, 10, 38, 2, 0, 0, 0x80, 11);
+  std::vector<uint8_t> f = save(a);
+  EXPECT_EQ(f[offsetof(t_SNA_header, crtc_type)], 1);
+  EXPECT_EQ(f[offsetof(t_SNA_header, crtc_vt_adjust_count)], 11);
+  EXPECT_EQ(f[offsetof(t_SNA_header, frame_scanline)], 300 & 0xFF);
+  EXPECT_EQ(f[offsetof(t_SNA_header, frame_scanline) + 1], 300 >> 8);
+
+  subcycle::Machine b;
+  build_classic(b);
+  b.set_crtc_type(1);
+  ASSERT_EQ(load(b, without_chunk(f, "KCDV")), 0);
+  CrtcRegs r{};
+  crtc_peek(b.crtc(), &r);
+  EXPECT_EQ(r.vta, 11);
+  EXPECT_EQ(r.vcc, 38);
+}
+
+// The two bytes at &A2 are the scanline in the frame, whatever the envelope
+// does; a file without KCDV starts the envelope R13 names.
+TEST_F(SnapshotChunks, HeaderAloneStartsTheEnvelopeAnew) {
+  subcycle::Machine a;
+  build_classic(a);
+  a.psg_poke(11, 200);
+  a.psg_poke(12, 0);
+  a.psg_poke(13, 0x0D);  // up once, then held at the top
+  std::vector<uint8_t> f = without_chunk(save(a), "KCDV");
+  f[offsetof(t_SNA_header, frame_scanline)] = 0x37;
+  f[offsetof(t_SNA_header, frame_scanline) + 1] = 0x01;
+  subcycle::Machine b;
+  build_classic(b);
+  ASSERT_EQ(load(b, f), 0);
+  PsgRegs r{};
+  psg_peek(b.psg(), &r);
+  EXPECT_EQ(r.reg[13], 0x0D);
+  EXPECT_EQ(r.env_level, 0);
+  EXPECT_EQ(r.env_direction, 0x01);
+  for (int i = 0; i < 12; ++i) b.run_frame();
+  psg_peek(b.psg(), &r);
+  EXPECT_EQ(r.env_level, 31) << "it runs";
+}
+
+// A plain CPC's snapshot says nothing about the Plus: what the machine showed
+// before must not stay on the screen, and its inks must reach the ASIC.
+TEST_F(SnapshotChunks, ClassicSnapshotOnAUsedPlus) {
+  subcycle::Machine a;
+  build_classic(a);
+  a.io_write(0x7F00, 0x00);  // pen 0
+  a.io_write(0x7F00, 0x4B);  // bright white
+  const std::vector<uint8_t> f = save(a);
+
+  subcycle::Machine b;
+  build_plus(b);
+  program(b);
+  ASSERT_EQ(load(b, f), 0);
+  AsicRegs r{};
+  asic_peek(b.asic(), &r);
+  EXPECT_EQ(r.pri_line, 0);
+  EXPECT_EQ(r.split_line, 0);
+  EXPECT_EQ(r.hscroll, 0);
+  EXPECT_EQ(r.vscroll, 0);
+  EXPECT_EQ(r.page_on, 0);
+  EXPECT_EQ(r.locked, 1);
+  uint16_t x = 0, y = 0;
+  uint8_t mx = 9, my = 9;
+  asic_vid_sprite_attr(b.asic(), 0, &x, &y, &mx, &my);
+  EXPECT_EQ(mx, 0) << "sprite still shown";
+  EXPECT_EQ(asic_vid_palette(b.asic(), 0), 0xFFF);
+}
+
+// A save that fails half-way leaves the file that was there.
+TEST_F(SnapshotChunks, AFailedSaveKeepsTheOldFile) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP();
+  subcycle::Machine a;
+  build_classic(a);
+  const std::vector<uint8_t> before = save(a);
+  a.ram_write(0x4000, 0x77);
+  const std::string path = (dir_ / "save.sna").string();
+  {
+    ScopedFileSizeLimit const limit(50000);
+    ASSERT_TRUE(limit.active());
+    EXPECT_EQ(snapshot_save_machine(a, path), ERR_SNA_WRITE);
+  }
+  std::ifstream in(path, std::ios::binary);
+  const std::vector<uint8_t> after((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+  EXPECT_TRUE(after == before);
+  EXPECT_EQ(std::distance(std::filesystem::directory_iterator(dir_), {}), 1)
+      << "a temporary file was left";
 }
 
 // The firmware ROMs are configuration: a state blob (from another firmware,

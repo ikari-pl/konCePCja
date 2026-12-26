@@ -64,6 +64,7 @@ fetch "$RUNTIME_URL" "$RUNTIME_SHA" "$TOOLS/runtime"
 export APPIMAGE_EXTRACT_AND_RUN=1
 
 # The vendored SDL3, configured exactly as debian/rules does.
+scripts/apply-sdl-patches.sh
 cmake -S "$SDL_SRC" -B "$SDL_SRC/build" \
   -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF \
   -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \

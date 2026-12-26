@@ -93,9 +93,9 @@ class Recorder {
 // blob (never throws, never partial-fills). On success `out` holds the events.
 bool deserialize(const uint8_t* data, size_t len, std::vector<InputEvent>* out);
 
-// Persist / load a trace file. Portable std::fstream (no POSIX); return false
-// and touch nothing further on any I/O error. Handy for building a CI corpus of
-// trace files on disk.
+// Persist / load a trace file. Portable (no POSIX); return false and
+// touch nothing further on any I/O error, a read that fails half way included.
+// Handy for building a CI corpus of trace files on disk.
 bool save_trace(const char* path, const Recorder& recorder);
 bool load_trace(const char* path, std::vector<InputEvent>* out);
 

@@ -4,11 +4,16 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -64,5 +69,55 @@ TEST(NetSocket, AConnectionResetBeforeItIsAcceptedRaisesNoSigpipe) {
   net::cleanup();
 }
 #endif
+
+// inet_pton() leaves 0.0.0.0, every interface, for what it cannot read.
+TEST(NetSocketTest, ListensOnNothingButAnAddress) {
+  ASSERT_TRUE(net::startup());
+  for (const char* address : {"", "localhost", "127.0.0.", "example.com"}) {
+    EXPECT_FALSE(net::is_ipv4(address)) << address;
+    net::ListenResult const r = net::listen_ipv4(address, 0, 1);
+    EXPECT_EQ(net::ListenStatus::kBadAddress, r.status) << address;
+    EXPECT_EQ(net::kInvalidSocket, r.socket) << address;
+  }
+  net::ListenResult const r = net::listen_ipv4("127.0.0.1", 0, 1);
+  EXPECT_EQ(net::ListenStatus::kOk, r.status);
+  EXPECT_GT(r.port, 0);
+  EXPECT_EQ(net::ListenStatus::kFailed,
+            net::listen_ipv4("127.0.0.1", r.port, 1).status);
+  net::close_socket(r.socket);
+  net::cleanup();
+}
+
+TEST(NetSocket, ResolvesAnAddressAndSaysWhenItCannot) {
+  ASSERT_TRUE(net::startup());
+  std::uint32_t ip = 0;
+  EXPECT_TRUE(net::resolve_ipv4("127.0.0.1", ip));
+  EXPECT_EQ(ip, 0x7F000001u);
+  EXPECT_FALSE(net::resolve_ipv4("not a host name", ip));
+  net::cleanup();
+}
+
+TEST(NetSocket, FindsTheIpv4AddressInASocketAddress) {
+  std::uint32_t ip = 0;
+  sockaddr_in v4{};
+  v4.sin_family = AF_INET;
+  v4.sin_addr.s_addr = htonl(0xC0A80102);
+  EXPECT_TRUE(net::ipv4_in(reinterpret_cast<const sockaddr*>(&v4), ip));
+  EXPECT_EQ(ip, 0xC0A80102u);
+
+  auto const v6 = [&ip](std::array<std::uint8_t, 16> const& bytes) {
+    sockaddr_in6 in{};
+    in.sin6_family = AF_INET6;
+    std::memcpy(&in.sin6_addr, bytes.data(), bytes.size());
+    ip = 0xFFFFFFFF;
+    return net::ipv4_in(reinterpret_cast<const sockaddr*>(&in), ip);
+  };
+  EXPECT_TRUE(v6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, 0, 0, 1}));
+  EXPECT_EQ(ip, 0x7F000001u);
+  EXPECT_TRUE(v6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}));
+  EXPECT_EQ(ip, 1u);
+  EXPECT_FALSE(v6({0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}));
+  EXPECT_FALSE(v6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0, 127, 0, 0, 1}));
+}
 
 }  // namespace

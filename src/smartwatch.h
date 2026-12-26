@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <ctime>
 
 #include "types.h"
 
@@ -26,6 +27,9 @@ struct SmartWatch {
 extern SmartWatch g_smartwatch;
 
 void smartwatch_reset();
+
+// The eight BCD bytes the DS1216 sends for `t`, in 24-hour mode.
+void smartwatch_encode_time(const std::tm& t, uint8_t out[8]);
 
 // Called on every upper ROM read when SmartWatch is enabled.
 // addr = full 16-bit Z80 address, rom_byte = normal ROM data.

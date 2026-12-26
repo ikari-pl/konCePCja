@@ -162,6 +162,20 @@ bool Machine::insert_disk(uint8_t* dsk, size_t len, uint8_t unit) {
   return fdc_attach_disk(&fdev_, dsk, len, unit) == 0;
 }
 
+namespace {
+uint8_t* grow_disk(void* buffer, size_t len) {
+  auto* dsk = static_cast<std::vector<uint8_t>*>(buffer);
+  dsk->resize(len);
+  return dsk->data();
+}
+}  // namespace
+
+bool Machine::insert_disk(std::vector<uint8_t>& dsk, uint8_t unit) {
+  if (!insert_disk(dsk.data(), dsk.size(), unit)) return false;
+  fdc_media_set_grow(&fdev_, unit, grow_disk, &dsk);
+  return true;
+}
+
 bool Machine::disk_dirty() const { return fdc_media_dirty(&fdev_) != 0; }
 void Machine::mark_disk_clean() { fdc_media_mark_clean(&fdev_); }
 
@@ -178,8 +192,10 @@ bool Machine::insert_flux(const uint8_t* scp, size_t len) {
   if (dsk_len > 0) {
     flux_dsk_.resize(static_cast<size_t>(dsk_len));
     if (fdc_attach_flux_writable(&fdev_, scp, len, flux_dsk_.data(),
-                                 flux_dsk_.size()) == 0)
+                                 flux_dsk_.size()) == 0) {
+      fdc_media_set_grow(&fdev_, 0, grow_disk, &flux_dsk_);
       return true;
+    }
   }
   // Non-standard / un-synthesizable flux: keep the disc playable read-only
   // rather than failing the insert (weak-bit protection still reads).
@@ -207,13 +223,13 @@ void Machine::feed_line_levels(const uint8_t* levels, int count,
                                int sample_rate) {
   if (levels == nullptr || count <= 0) return;
   line_rate_ = sample_rate > 0 ? sample_rate : 44100;
-  // Compact the consumed prefix, cap the backlog at ~2 frames of samples.
-  line_q_pos_ = std::min<size_t>(line_q_pos_, 0);
-  line_q_.erase(line_q_.begin(),
-                line_q_.begin() + static_cast<long>(line_q_pos_));
-
+  // Drop what the deck has heard, and the oldest of a backlog of more than ~2
+  // frames of samples.
   const size_t cap = static_cast<size_t>(line_rate_) / 25;
-  if (line_q_.size() > cap) line_q_.resize(cap);
+  size_t drop = std::min(line_q_pos_, line_q_.size());
+  if (line_q_.size() - drop > cap) drop = line_q_.size() - cap;
+  line_q_.erase(line_q_.begin(), line_q_.begin() + static_cast<long>(drop));
+  line_q_pos_ = 0;
   line_q_.insert(line_q_.end(), levels, levels + count);
 }
 
@@ -382,8 +398,8 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
     at += 8;
     if (size - at < n) return refuse("truncated");
     // The plotter's state holds the segments drawn, so its size varies:
-    // the blob itself must say it is this long. The M4's comes in two sizes,
-    // one per version. Every other device's is fixed by this build.
+    // the blob itself must say it is this long. The M4's comes in one
+    // size per version. Every other device's is fixed by this build.
     const size_t len_n = static_cast<size_t>(n);
     bool fits = n == dev.state_size(dev.self);
     if (dev.self == pldev_.self)
@@ -426,6 +442,10 @@ uint16_t Machine::take_key_scanned_rows() {
   return psg_take_scanned_rows(&sdev_);
 }
 
+bool Machine::take_env_shape_written() {
+  return psg_take_env_shape_written(&sdev_) != 0;
+}
+
 void Machine::key(uint8_t code, bool down) {
   // The packed (row << 4 | bit) convention used across the codebase; the
   // machine keeps a shadow matrix so single keys update without read-back.
@@ -447,12 +467,20 @@ int Machine::drain_fdc_events(FdcEvent* out, int max) {
 // Live cassette wires for the host-side scope + drive-sound overlay
 // (machine.h).
 bool Machine::tape_motor() const { return board_.bus.tape.motor; }
+
+// The relay, also when the write that closed it has not reached the bus yet
+// (a snapshot load replays the PPI with the board standing still).
+bool Machine::tape_motor_on() const {
+  PpiAyLines lines{};
+  ppi_fast_lines(&pdev_, &lines);
+  return board_.bus.tape.motor || lines.tape_motor != 0;
+}
 bool Machine::tape_read_level() const { return board_.bus.tape.rdata; }
 
 // Tape OUTPUT capture: sample the cassette wires (data + motor) at the audio
-// rate while armed (machine.h tape_out_capture).
+// rate while armed and the motor runs (machine.h tape_out_capture).
 void Machine::capture_tape_output() {
-  if (!out_capture_) return;
+  if (!out_capture_ || !board_.bus.tape.motor) return;
   out_acc_ += kAudioHz;
   if (out_acc_ < 16000000L) return;
   out_acc_ -= 16000000L;
@@ -591,6 +619,22 @@ void Machine::tick_soldered() {
   board_.master_cycles += 1;
 }
 
+// The plugged ones of the expansions that need no more of a scheduler than a
+// tick when a line they watch has moved, in build() order.
+void Machine::tick_expansions(const Bus& in, Bus& out) {
+  for (const Device* d : {&addev_, &mfdev_, &axdev_, &swdev_, &sfdev_})
+    if ((wk_exp_on_ & exp_bit(d->self)) != 0) d->tick(d->self, &in, &out);
+}
+
+uint8_t Machine::exp_bit(const void* self) const {
+  if (self == addev_.self) return kExpAmdrum;
+  if (self == mfdev_.self) return kExpMf2;
+  if (self == axdev_.self) return kExpAmx;
+  if (self == swdev_.self) return kExpSmartwatch;
+  if (self == sfdev_.self) return kExpSymbiface;
+  return 0;
+}
+
 // The Wake tier's tick (Gate B6, beads-708f): the same devices over the same
 // two-phase bus commit — but each chip is dispatched only on the master cycles
 // its CLOCK-WAKE CONTRACT allows, and a sleeping chip's owned bus lines are
@@ -606,7 +650,9 @@ void Machine::tick_soldered() {
 //   CRTC    counts on clk.crtc (1 of 16) and decodes I/O while iorq — its
 //           outputs (vid.*) are re-driven from state each tick, so holding them
 //           while asleep is the identical value. R7-write VSYNC tricks happen
-//           on an iorq wake, so vid.* can still only change on a CRTC wake.
+//           on an iorq wake, so vid.* can still only change on a CRTC wake. A
+//           read in progress wakes it once more after clk.crtc: the byte it
+//           drives may belong to the character that has just ended.
 //   PSG     sound_step on clk.psg; the AY bus responds to PPI-held lines, which
 //           only change when the PPI runs — so the PSG wakes whenever the PPI
 //           does (also keeps the shared ay.da single-held: PSG awake ⊇ PPI
@@ -624,6 +670,9 @@ void Machine::tick_soldered() {
 //           event timestamps; exact batch-advance is the next increment.
 //   TAPE    idle deck: latches motor (constant between PPI wakes) and re-drives
 //           a constant rdata — held. Playing or line-in: awake every cycle.
+//   EXPANSIONS AmDrum, MF2, AMX mouse, SmartWatch, Symbiface: awake on a cycle
+//           whose CPU lines or keyboard row changed, and while /ROMDIS, /RAMDIS
+//           or /NMI is driven (tick_expansions).
 //   PRINTER a write-only latch: between iorq-write strobes its tick is exactly
 //           `now++`, re-applied in one printer_advance() at the next wake so
 //           PrinterEvent timestamps stay identical to a per-cycle run.
@@ -693,15 +742,19 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
     const uint16_t ay_in =
         static_cast<uint16_t>((cur.ay.bdir ? 0x1000 : 0) |
                               (cur.ay.bc1 ? 0x0100 : 0) | cur.ay.kbd_row);
-    ay_edge = ay_in != wk_ay_ || cur.ay.da != wk_ay_da_;
+    ay_edge = ay_in != wk_ay_ || cur.ay.da != wk_ay_da_ ||
+              cur.ay.row_ext != wk_row_ext_;
     wk_ay_ = ay_in;
+    wk_row_ext_ = cur.ay.row_ext;
     wk_ay_da_ = cur.ay.da;
   }
 
   // --- wake predicates ---
   const bool io = tuple_changed && cur.cpu.iorq;
   bool w_z80 = kZ80Clk || z80_async;
-  bool w_crtc = kClk0 || io;
+  // P == 1: the CRTC answers a read before it advances its character, so the
+  // byte driven on clk.crtc is the old character's; replace it.
+  bool w_crtc = kClk0 || io || (P == 1 && cur.cpu.iorq && cur.cpu.rd);
   // Self-rewake (wk_*_woke_): ppi_tick drives its outputs BEFORE decoding the
   // I/O write that changes them — a one-cycle drive-then-latch pipeline. The
   // faithful run publishes the new lines on the very next tick, so a CAUSED
@@ -728,9 +781,21 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // register-page overlay varies it on a Plus).
   bool w_mem =
       kFetch || cur.dma.fetch || (tuple_changed && strobe) || wk_mem_woke_;
+  // The simple expansions (AmDrum, MF2, AMX mouse, SmartWatch, Symbiface) act
+  // on a CPU line or keyboard row that moved, and drive /ROMDIS, /RAMDIS or
+  // /NMI on every cycle they assert it; the memory answers to the first two on
+  // every cycle too.
+  bool w_exp = false;
+  if (wk_exp_on_ != 0) {
+    const bool exp_live = cur.cpu.romdis || cur.cpu.ramdis || cur.cpu.nmi;
+    w_exp = tuple_changed || z80_async || ay_edge || exp_live;
+    w_mem = w_mem || exp_live;
+  }
   bool w_vid = kVid || wk_crtc_woke_;
   bool w_tape = wk_tape_live_ || motor_edge;
-  bool w_prt = cur.cpu.iorq && cur.cpu.wr;
+  // Also the cycle after: the latch takes one byte per access, so it has to see
+  // the strobe end or it misses the next OUT.
+  bool w_prt = (cur.cpu.iorq && cur.cpu.wr) || wk_prt_ran_;
   // GA: on a quiet cycle (no sync movement, no CPU I/O, no ack) its tick is
   // exactly `phase++` plus bus outputs that are pure functions of that phase —
   // synthesized below. Stateful work needs a wake: sync edges (CRTC ran), the
@@ -742,6 +807,7 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   if (wk_force_) {  // frame start / post-mutation: shadows may be stale
     w_z80 = w_crtc = w_psg = w_ppi = w_mem = w_vid = w_tape = w_prt = true;
     w_ga = true;
+    w_exp = wk_exp_on_ != 0;
     forced = true;  // a forced wake may change state → publish next cycle too
     wk_force_ = false;
   }
@@ -755,9 +821,8 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   if (!(wake_mask_ & 0x80)) w_prt = true;
   if (!(wake_mask_ & 0x100)) w_ga = true;
   // FDC: awake while its select could be on the bus (any iorq level — the
-  // decode is its own) or while it is not quiet (motor / seek / timed phase);
-  // fdc_quiet() is re-read after every real tick, so a motor-on write flips it
-  // that same cycle. Quiet skips are exactly `now++`, re-applied at wake.
+  // decode is its own) and until it has seen the access released (fdc_quiet(),
+  // re-read after every real tick). fdc_advance() re-applies the skips at wake.
   bool w_fdc = cur.cpu.iorq || !wk_fdc_quiet_ || forced;
   if (!(wake_mask_ & 0x200)) w_fdc = true;
   wk_z80_ran_ = w_z80;
@@ -766,6 +831,7 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   wk_psg_woke_ = psg_cause || forced;
   wk_ppi_ran_ = w_ppi;  // the compare gates key off the RUN (outputs may move)
   wk_psg_ran_ = w_psg;
+  wk_prt_ran_ = cur.cpu.iorq && cur.cpu.wr;
   wk_mem_woke_ = w_mem && cur.cpu.mreq && cur.cpu.wr;  // write-latch pipeline
   wk_tape_woke_ = w_tape;
 
@@ -784,7 +850,7 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   }
   if (strobe) next.cpu.data = cur.cpu.data;
   if (!w_crtc) {
-    next.vid = cur.vid;  // ma/ra/syncs/dispen/cursor/frame_line — all CRTC's
+    next.vid = cur.vid;  // ma/ra/syncs/dispen/raster/frame_line — all CRTC's
   }
   if (!w_ppi) {
     next.ay.bdir = cur.ay.bdir;
@@ -800,6 +866,8 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
   // last commit is exact for the rest case too (if nobody drove last cycle,
   // cur.ay.da is already the resting 0xFF).
   if (!w_ppi) next.ay.da = cur.ay.da;
+  if (wk_exp_on_ != 0 && !w_exp)
+    next.ay.row_ext = cur.ay.row_ext;  // the AMX mouse's row
   if (!w_tape) next.tape.rdata = cur.tape.rdata;
 
   // --- dispatch (build() order, same as tick_soldered) ---
@@ -849,6 +917,12 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
       cdev_.tick(cdev_.self, in, &next);
     }
   }
+  // The Magnum Phaser's trigger port can strobe LPEN between char boundaries.
+  if (wk_light_gun_on_ && !cur.clk.crtc && cur.cpu.iorq && cur.cpu.wr) {
+    Bus lg_next = bus_resting();
+    lgdev_.tick(lgdev_.self, in, &lg_next);
+    if (lg_next.pen.strobe) crtc_batch_lpen_latch(&cdev_, true);
+  }
   if (w_ppi) pdev_.tick(pdev_.self, in, &next);
   if (w_psg) sdev_.tick(sdev_.self, in, &next);
   if (w_mem) mdev_.tick(mdev_.self, in, &next);
@@ -874,6 +948,12 @@ void Machine::wake_slot(const Bus& cur, Bus& next) {
     prtdev_.tick(prtdev_.self, in, &next);
   } else {
     wk_prt_skip_++;
+  }
+  if (w_exp) {
+    tick_expansions(*in, next);
+    // They drive /NMI and the AMX mouse's row: look at both next cycle, which
+    // also keeps that cycle from being elided.
+    wk_z80_ran_ = wk_psg_ran_ = true;
   }
   if (wk_asic_on_) adev_.tick(adev_.self, in, &next);
   // RS232 + HP7470 plotter — the bit-serial pair, ticked as ONE unit (they
@@ -1092,36 +1172,32 @@ int Machine::run_wake_us(VideoRegs& vr, uint32_t target, bool& vsync_seen) {
 // driver-let promoted into the machine. The Z80 batch engine drives the frame;
 // the CRTC+GA advance EAGERLY (the irq counter must lead the CPU), the
 // renderer and audio catch up LAZILY (writes pull them forward), the FDC and
-// printer ride master-cycle cursors (advance while quiet, burst-tick while
-// hot). Time mapping (derived and oracle-proven in fast_video_chain_test /
-// fast_video_render_test): with entry at a committed-phase-0 boundary and
-// rel = tstates - fs_t0_, CRTC char k runs at rel master 16k, its irq effect
-// is CPU-visible at rel T-state 4k+1, an access with T1 at rel tau applies
-// after char floor(tau/4), and everything with T1 in µs j lands before cell
-// j's render. Audio units are (sound_step; accumulate) pairs; an AY op with
-// T1 in µs j applies after unit j.
+// printer ride master-cycle cursors. Time mapping (derived and oracle-proven in
+// fast_video_chain_test / fast_video_render_test): with entry at a
+// committed-phase-0 boundary and rel = tstates - fs_t0_, CRTC char k runs at
+// rel master 16k, its irq effect is CPU-visible at rel T-state 4k+1, an access
+// with T1 at rel tau applies after char floor(tau/4), and everything with T1 in
+// µs j lands before cell j's render. Audio units are (sound_step; accumulate)
+// pairs; an AY op with T1 in µs j applies after unit j.
 // ===========================================================================
 
 void Machine::fs_advance_chars(uint64_t target) {
   if (target <= fs_chars_) return;
-  // Frame-length guard: a real frame is VSYNC-cut well before kMaxFastChars.
-  // Overshooting it means no frame boundary is coming this batch (the
-  // post-reset no-VSYNC window, where a HALT with interrupts off free-runs the
-  // char clock). Clamp and raise fs_bail_ so the batch loop stops and the
-  // caller finishes the frame per-cycle — without this the walk below (and
-  // fs_audio_steps at the exit) run billions of iterations and exhaust memory.
-  if (target > kMaxFastChars) {
-    target = kMaxFastChars;
-    fs_bail_ = true;
-    if (target <= fs_chars_) return;
-  }
+  // No VSYNC cut this batch short of the frame's length bound (a program that
+  // moved it off the screen, or the window after a reset): stop at the next
+  // instruction, the caller runs the rest per-cycle up to the exact bound. An
+  // instruction or a HALT hop still gets all its chars here, or the CRTC would
+  // fall behind the CPU.
+  if (target >= fs_char_limit_) fs_bail_ = true;
   uint32_t const n = static_cast<uint32_t>(target - fs_chars_);
   if (fs_pend_tail_ + n > fs_pend_cap_) {
     size_t cap = fs_pend_cap_ != 0 ? fs_pend_cap_ * 2 : 4096;
     while (cap < fs_pend_tail_ + n) cap *= 2;
     std::unique_ptr<CrtcCharView[]> grown(new CrtcCharView[cap]);
-    std::memcpy(grown.get(), fs_pend_buf_.get(),
-                fs_pend_tail_ * sizeof(CrtcCharView));
+    if (fs_pend_tail_ != 0) {  // the first growth has no old buffer
+      std::memcpy(grown.get(), fs_pend_buf_.get(),
+                  fs_pend_tail_ * sizeof(CrtcCharView));
+    }
     fs_pend_buf_ = std::move(grown);
     fs_pend_cap_ = cap;
   }
@@ -1135,7 +1211,11 @@ void Machine::fs_advance_chars(uint64_t target) {
     }
     if (view.edges & (1u << CRTC_EDGE_HSYNC_RISE)) {
       ga_batch_hsync_rise(&gdev_);
-      if (fs_asic_on_) asic_batch_hsync_rise(&adev_, view.frame_line);
+      fs_mode_due_ = true;
+      if (view.levels & CRTC_LVL_RASTER) asic_raster_request(&adev_);
+    } else if (fs_mode_due_) {
+      fs_mode_due_ =
+          ga_batch_sync_char(&gdev_, view.levels & CRTC_LVL_HSYNC) != 0;
     }
     if (view.edges & (1u << CRTC_EDGE_HSYNC_FALL)) ga_batch_hsync_fall(&gdev_);
     view.mode = ga_current_mode(&gdev_);  // the latch as of THIS char —
@@ -1173,6 +1253,17 @@ void Machine::fs_advance_chars(uint64_t target) {
   }
   fs_pend_tail_ += n;
   fs_chars_ = target;
+}
+
+// Bring fs_vpages_ up to date for the chars before `target`, generated or not:
+// the rest of the line at a time, so that a run of writes asks once a line.
+void Machine::fs_look_ahead(uint64_t target) {
+  uint32_t left = crtc_line_pages(&cdev_, &fs_vpages_);
+  if (fs_chars_ + left < target) {  // the next line may start anywhere
+    fs_advance_chars(target);
+    left = crtc_line_pages(&cdev_, &fs_vpages_);
+  }
+  fs_ahead_ = fs_chars_ + left;
 }
 
 // The combined INT line the CPU samples (wired-OR: GA + the Plus ASIC).
@@ -1222,52 +1313,33 @@ void Machine::fs_audio_steps(uint64_t steps) {
 
 void Machine::fs_fdc_to(uint64_t rel_master) {
   if (rel_master <= fs_fdc_done_) return;
-  uint64_t const n = rel_master - fs_fdc_done_;
-  if (fs_fdc_hot_) {
-    // Deferred burst: run the skipped masters now, in order, with a resting
-    // bus (the FDC's decode sees non-selected iorq exactly as rest). Its
-    // `now` sequence — and so every deadline decision and event timestamp —
-    // is identical to a per-cycle run; nothing could have observed the FDC
-    // between accesses. Hot frames only (quiet ones take fdc_advance).
-    const Bus rest = bus_resting();
-    Bus scratch;
-    for (uint64_t i = 0; i < n; ++i) {
-      scratch = bus_resting();
-      fdev_.tick(fdev_.self, &rest, &scratch);
-    }
-    fs_fdc_hot_ = fdc_quiet(&fdev_) == 0;
-  } else {
-    fdc_advance(&fdev_, n);
-  }
+  fdc_advance(&fdev_, rel_master - fs_fdc_done_);
   fs_fdc_done_ = rel_master;
 }
 
 void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   fs_irq_tmax_ = 0;  // a write can move the INT geometry (CRTC R0/R2/R7) or
                      // the line itself (GA RMR bit4 rearm) — re-poll next
+  fs_ahead_ = 0;     // or the rest of the CRTC's line
   const uint64_t j = rel_t1 / 4;
-  // GA write-vs-edge ordering (beads-agha): the GA ticks every master and
-  // decodes the I/O strobes from T1's first master (z80.cpp MC::IO drives
-  // them at t==1), one master BEFORE char j's HSYNC rise reaches it (GA
-  // clk at phase 0 → CRTC advances at +1 → rise commits at +2). So a
-  // GA-selected write whose T1 sits at T-slot 0 updates req_mode / the
-  // rearm BEFORE that char's rise latches the mode or counts the line.
-  // Apply the GA half early for exactly that alignment — but only AFTER
-  // draining the render: cells < j must still see the pre-write inks (the
-  // first cut of this fix skipped that and repainted pending cells with
-  // post-write colours — the boot-lockstep regression). Slot ≥ 1 T1s
-  // commit after the rise and keep the late path; the CRTC keeps the
-  // after-char-j contract in all cases (it samples the bus only at its
-  // own clk, one char later).
-  const bool ga_early = (port & 0xC000) == 0x4000 && (rel_t1 & 3) == 0;
-  if (ga_early) {
+  // A write whose T1 opens the microsecond meets char j's sync edges in the
+  // same master cycle. The Gate Array handles the edges first, so its write
+  // always comes after char j: the mode latch and the line count do not see it
+  // (HsyncWidth.*). The Plus ASIC decodes the write first: its interrupt reset
+  // comes before that rise raises the raster interrupt (PlusRasterInt.*).
+  const auto asic_write = [&] {  // knock, classic palette, RMR2 page map
+    asic_fast_io_write(&adev_, port, val,
+                       static_cast<int>(((rel_t1 & 3) * 4) + kFastPhaseIo));
+  };
+  const bool asic_early =
+      fs_asic_on_ && (port & 0xC000) == 0x4000 && (rel_t1 & 3) == 0;
+  if (asic_early) {
     fs_advance_chars(j);  // the chars strictly before the write's own char
     fs_render_below(j);   // the pre-write world, exactly as the late path
-    ga_fast_io_write(&gdev_, port, val);
+    asic_write();
   }
   fs_advance_chars(j + 1);  // through char j (GA edges + mode stamps ride)
-  fs_render_below(j);       // cells < j see the pre-write world (no-op when
-                            // the early path already drew them)
+  fs_render_below(j);       // cells < j see the pre-write world
   fs_audio_steps(j + 1);    // sound steps 0..j pre-op (an AY op with T1 in
                             // µs j takes effect at step j+1)
 
@@ -1303,20 +1375,50 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
       view.edges |= 1u << CRTC_EDGE_VSYNC_RISE;
     }
   }
-  if (!ga_early) ga_fast_io_write(&gdev_, port, val);
+  // Char j is fetched after the write, unless the strobe comes in the last
+  // T-state (OUT (n),A): it already has a new R1's or R9's place in a
+  // soft-scrolled line.
+  if (fs_asic_on_ && (port & 0x4300) == 0x0100 && (rel_t1 & 3) != 3 &&
+      fs_pend_tail_ > fs_pend_head_) {
+    CrtcCharView& view = fs_pend_buf_[fs_pend_tail_ - 1];
+    crtc_refresh_fetch(&cdev_, &view);
+    fs_vpages_ |= static_cast<uint8_t>(1u << ((view.ma >> 12) & 3));
+  }
+  ga_fast_io_write(&gdev_, port, val);
+  if (fs_lpen_on_) {  // the Magnum Phaser's trigger port
+    Bus in = bus_resting();
+    in.cpu.addr = port;
+    in.cpu.data = val;
+    in.cpu.iorq = true;
+    in.cpu.wr = true;
+    Bus out = bus_resting();
+    lgdev_.tick(lgdev_.self, &in, &out);
+    if (out.pen.strobe) crtc_batch_lpen_latch(&cdev_, true);
+  }
   mem_fast_io_write(&mdev_, port, val);
-  if (fs_asic_on_)  // knock snoop, classic-palette snoop, RMR2 page map
-    asic_fast_io_write(&adev_, port, val,
-                       static_cast<int>(((rel_t1 & 3) * 4) + kFastPhaseIo));
+  if (fs_asic_on_ && !asic_early) asic_write();
   PpiAyLines lines{};
   if (ppi_fast_io_write(&pdev_, port, val, &lines) != 0) {
     // Relay the AY line change as one event (edge semantics shared with the
     // per-cycle ay_bus). The tape motor level reaches the idle deck through
     // the exit bus synthesis — the deck is gated idle under Fast.
     psg_fast_lines(&sdev_, lines.bdir, lines.bc1, lines.da);
+    // With PLAY down the relay starts the tape: the rest of the frame is
+    // per-cycle.
+    if (fs_tape_waits_ && lines.tape_motor != 0 && fs_tape_from_ == 0) {
+      fs_tape_from_ = (4 * rel_t1) + 3;  // the deck's first tick with the motor
+      fs_bail_ = true;
+    }
   }
-  if ((port & 0x0480) == 0) {  // FDC select (A10 = 0, A7 = 0)
-    fs_fdc_to((4 * rel_t1) + 2);
+  // The GA decodes the write on every master of the strobe, which /WAIT
+  // stretches over char j+1's edges. Only the line counter's reset (RMR bit 4)
+  // shows it: an HSYNC that falls there is counted and cleared again.
+  if ((port & 0xC000) == 0x4000 && (val & 0xD0) == 0x90) {
+    fs_advance_chars(j + 2);
+    ga_fast_io_write(&gdev_, port, val);
+  }
+  if ((port & 0x0480) == 0) {     // FDC select (A10 = 0, A7 = 0)
+    fs_fdc_to((4 * rel_t1) + 1);  // the master after the one that runs T1
     Bus in = bus_resting();
     in.cpu.addr = port;
     in.cpu.data = val;
@@ -1328,8 +1430,10 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
     out = bus_resting();
     fdev_.tick(fdev_.self, &rest, &out);  // release the access edge
     fs_fdc_done_ += 2;
-    fs_fdc_hot_ = fdc_quiet(&fdev_) == 0;
   }
+
+  // After the PPI: its write may have moved the keyboard row the AMX watches.
+  if (wk_exp_on_ != 0) fs_expansion_io(port, val, /*write=*/true);
 
   // Serial (DART $FAxx / 8253 $FBxx, low byte $DC-$DF) write under Fast. The
   // fast_pending gate never starts a batched frame with the pair non-quiet, so
@@ -1356,6 +1460,47 @@ void Machine::fs_io_write_event(uint16_t port, uint8_t val, uint64_t rel_t1) {
   }
 }
 
+// One I/O access as the simple expansions see it: the strobe, then its
+// release. Returns the data bus: `data`, unless one of them drives it.
+uint8_t Machine::fs_expansion_io(uint16_t port, uint8_t data, bool write) {
+  Bus in = bus_resting();
+  in.cpu.addr = port;
+  in.cpu.data = data;
+  in.cpu.iorq = true;
+  in.cpu.wr = write;
+  in.cpu.rd = !write;
+  Bus out = bus_resting();
+  out.cpu.data = data;
+  PpiAyLines lines{};
+  ppi_fast_lines(&pdev_, &lines);
+  in.ay.kbd_row = lines.kbd_row;
+  tick_expansions(in, out);
+  const uint8_t value = out.cpu.data;
+  Bus rest = bus_resting();
+  rest.ay.kbd_row = lines.kbd_row;
+  out = bus_resting();
+  tick_expansions(rest, out);
+  if (write && mf2_paged_in()) fs_bail_ = true;
+  return value;
+}
+
+// The keyboard row's external columns: the AMX mouse, told which row it is.
+uint8_t Machine::fs_row_ext(uint8_t kbd_row) const {
+  if ((wk_exp_on_ & kExpAmx) == 0) return 0xFF;
+  Bus in = bus_resting();
+  in.ay.kbd_row = kbd_row;
+  Bus out = bus_resting();
+  axdev_.tick(axdev_.self, &in, &out);
+  return out.ay.row_ext;
+}
+
+bool Machine::mf2_paged_in() const {
+  if ((wk_exp_on_ & kExpMf2) == 0) return false;
+  Mf2Regs r{};
+  mf2_peek(&mfdev_, &r);
+  return r.active != 0 || r.armed != 0;
+}
+
 uint8_t Machine::fs_io_read_event(uint16_t port, uint64_t rel_sample) {
   const uint64_t j = rel_sample / 4;
   fs_advance_chars(j + 1);  // the CRTC level a status read passes through
@@ -1371,13 +1516,17 @@ uint8_t Machine::fs_io_read_event(uint16_t port, uint64_t rel_sample) {
     ppi_fast_lines(&pdev_, &lines);
     const uint8_t ay_da =
         (lines.bdir == 0 && lines.bc1 != 0)
-            ? psg_fast_read(&sdev_, lines.kbd_row, 0xFF /* row_ext rest */)
+            ? psg_fast_read(&sdev_, lines.kbd_row, fs_row_ext(lines.kbd_row))
             : 0xFF;
     if (ppi_fast_io_read(&pdev_, port, cr.vsync, deck.level, ay_da, &v) != 0)
       value = v;
   }
   if ((port & 0x0480) == 0) {  // FDC data/status read — edge side effects
-    fs_fdc_to((4 * rel_sample) + 2);
+    // The data register hands its byte over when the strobe reaches it; the
+    // status is answered on every cycle, up to the one the CPU latches.
+    const bool data_reg = (port & 0x0101) == 0x0101;
+    fs_fdc_to(data_reg ? (4 * (z80_batch_tstates(&zdev_) - fs_t0_)) + 1
+                       : (4 * rel_sample) + 3);
     Bus in = bus_resting();
     in.cpu.addr = port;
     in.cpu.iorq = true;
@@ -1389,8 +1538,8 @@ uint8_t Machine::fs_io_read_event(uint16_t port, uint64_t rel_sample) {
     out = bus_resting();
     fdev_.tick(fdev_.self, &rest, &out);
     fs_fdc_done_ += 2;
-    fs_fdc_hot_ = fdc_quiet(&fdev_) == 0;
   }
+  if (wk_exp_on_ != 0) value = fs_expansion_io(port, value, /*write=*/false);
   // Serial read under Fast: the pair is quiet (frame gate), so this is a status
   // / idle poll (e.g. RR0 TX-buffer-empty). Apply it via the double-tick — the
   // idle tx/rx_advance are no-ops — and return the latched byte. No bail: a
@@ -1412,10 +1561,34 @@ uint8_t Machine::fs_io_read_event(uint16_t port, uint64_t rel_sample) {
 }
 
 uint8_t Machine::fsb_mem_read(void* ctx, uint16_t addr, uint64_t /*unused*/) {
-  Machine const* m = static_cast<Machine*>(ctx);
+  const Machine* m = static_cast<const Machine*>(ctx);
   uint8_t v = 0;  // the Plus register page overlays RAM when unlocked+paged
   if (m->fs_asic_on_ && asic_fast_mem_read(&m->adev_, addr, &v) != 0) return v;
-  return mem_fast_read(&m->mdev_, addr);
+  v = mem_fast_read(&m->mdev_, addr);
+  if (addr >= 0xC000 && (m->wk_exp_on_ & kExpSmartwatch) != 0)
+    return m->fs_smartwatch_read(addr, v);
+  return v;
+}
+
+// A read in the upper ROM's window as the clock under that ROM sees it: the
+// strobe, the ROM's byte on the bus one cycle later, the release.
+uint8_t Machine::fs_smartwatch_read(uint16_t addr, uint8_t rom_byte) const {
+  Bus in = bus_resting();
+  in.cpu.addr = addr;
+  in.cpu.mreq = true;
+  in.cpu.rd = true;
+  Bus out = bus_resting();
+  swdev_.tick(swdev_.self, &in, &out);
+  if (out.cpu.romdis) {
+    in.cpu.data = rom_byte;
+    out = bus_resting();
+    swdev_.tick(swdev_.self, &in, &out);
+    rom_byte = out.cpu.data;
+  }
+  const Bus rest = bus_resting();
+  out = bus_resting();
+  swdev_.tick(swdev_.self, &rest, &out);
+  return rom_byte;
 }
 
 int Machine::fsb_defer_write(void* ctx, uint16_t addr, uint8_t val) {
@@ -1438,7 +1611,8 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
   // F8 write filter: catch-up is only OWED when the write can change a byte
   // some PENDING cell (fetch time before this write) would read — i.e. it
   // physically lands in the base-64K window on a 16K page the chain has
-  // fetched this frame (fs_vpages_, stamped per view at generation). Cells
+  // fetched this frame (fs_vpages_, stamped per view at generation), or that
+  // the chars due before the write but not generated yet will fetch. Cells
   // advanced after the write legitimately see the new byte, in batch exactly
   // as per-cycle. Plus register-page writes (sprites/palette/config) always
   // catch up: their raster effects are the snapshot surface itself.
@@ -1447,10 +1621,14 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
                              : 0;
   if (page_claim == 0) {
     const int32_t off = mem_fast_write_off(&m->mdev_, addr);
-    if (off >= 0 && ((m->fs_vpages_ >> (off >> 14)) & 1U) != 0) {
+    if (off >= 0) {
       const uint64_t j = (now - m->fs_t0_) / 4;
-      m->fs_advance_chars(j + 1);
-      m->fs_render_below(j);
+      const auto page = static_cast<uint8_t>(1u << (off >> 14));
+      if ((m->fs_vpages_ & page) == 0 && j > m->fs_ahead_) m->fs_look_ahead(j);
+      if ((m->fs_vpages_ & page) != 0) {
+        m->fs_advance_chars(j + 1);
+        m->fs_render_below(j);
+      }
     }
     mem_fast_write(&m->mdev_, addr, val);
     return;
@@ -1458,6 +1636,10 @@ void Machine::fsb_mem_write(void* ctx, uint16_t addr, uint8_t val,
   const uint64_t j = (now - m->fs_t0_) / 4;
   m->fs_advance_chars(j + 1);
   m->fs_render_below(j);
+  // Char j's edges came before the strobe: a line that starts here has
+  // latched its scroll, sprites and palette already.
+  if (m->fs_pend_tail_ > m->fs_pend_head_)
+    video_batch_take_edges(&m->vdev_, &m->fs_pend_buf_[m->fs_pend_head_]);
   asic_fast_mem_write(  // claims: guard == page_claim
       &m->adev_, addr, val,
       static_cast<int>((((now - m->fs_t0_) & 3) * 4) + kFastPhaseMem));
@@ -1482,30 +1664,52 @@ void Machine::fsb_io_write(void* ctx, uint16_t port, uint8_t val,
 uint8_t Machine::fsb_int_ack(void* ctx, uint64_t now) {
   Machine* m = static_cast<Machine*>(ctx);
   m->fs_irq_tmax_ = 0;  // the line falls here — the cached poll is stale
-  m->fs_advance_chars(((now - m->fs_t0_) / 4) + 1);
+  const uint64_t rel = now - m->fs_t0_;
+  m->fs_advance_chars((rel / 4) + 1);
   ga_batch_int_ack(&m->gdev_);
   // On a Plus the ASIC drives its IM2 vector and clears its sources on this
   // very cycle; the classic bus floats.
-  if (asic_vid_active(&m->adev_) != 0) return asic_batch_int_ack(&m->adev_);
-  return 0xFF;
+  const uint8_t vector = asic_vid_active(&m->adev_) != 0
+                             ? asic_batch_int_ack(&m->adev_)
+                             : uint8_t{0xFF};
+  // The GA sees M1+IORQ on every master of the acknowledge, up to the sixth
+  // T-state after the second automatic wait ends at slot 1: an HSYNC falling
+  // under it is counted, then loses bit 5 and its request again.
+  const uint64_t last = rel + ((3 - rel) & 3) + 5;
+  m->fs_advance_chars((last / 4) + 1);
+  ga_batch_int_ack(&m->gdev_);
+  return vector;
 }
 
-bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
+bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {
   // ENTRY CONTRACT (checked by the caller): the Z80 sits at a clean boundary
   // (z80_batch_ready) with the committed bus at clk.phase == 0, every device
   // per-cycle-synced. Anchor the CPU grid here, even after a bus grant
   // has paused the executed T-state count for part of a microsecond.
+  {
+    TapeRegs deck{};
+    tape_peek(&tdev_, &deck);
+    fs_tape_waits_ = deck.playing != 0 || out_capture_;
+    fs_tape_from_ = 0;
+    // The motor came on in the per-cycle part of this frame: the tape runs.
+    if (fs_tape_waits_ && tape_motor_on()) return false;
+  }
   fs_t0_ = z80_batch_tstates(&zdev_);
   fs_chars_ = fs_cells_ = 0;
+  fs_char_limit_ = static_cast<uint64_t>(budget / 16) - kFastTailChars;
   fs_audio_steps_ = fs_audio_accs_ = 0;
   fs_fdc_done_ = fs_prt_done_ = 0;
+  fdc_advance(&fdev_, wk_fdc_skip_);  // what the cycles before this skipped
+  wk_fdc_skip_ = 0;
   fs_pend_head_ = fs_pend_tail_ = 0;
   fs_vpages_ = 0;
+  fs_ahead_ = 0;
   fs_vram_ = mem_video_ram(&mdev_);
   fs_target_ = target;
   video_peek(&vdev_, &vr);
   fs_frames_seen_ = vr.frames;
   fs_cut_ = false;
+  fs_mode_due_ = true;  // the per-cycle engine may have left one pending
   fs_bail_ = false;
   fs_asic_on_ = asic_vid_active(&adev_) != 0;
   {
@@ -1515,9 +1719,8 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   }
   fs_lpen_pending_ =
       false;  // no deferred latch carries into this frame's batch
-  fs_fdc_hot_ = fdc_quiet(&fdev_) == 0;  // gate said quiet; stay honest
-  fs_irq_cache_ = fs_irq() ? 1 : 0;      // the boundary-0 poll (zero chars)
-  fs_irq_tmax_ = 0;  // first real boundary computes a horizon
+  fs_irq_cache_ = fs_irq() ? 1 : 0;  // the boundary-0 poll (zero chars)
+  fs_irq_tmax_ = 0;                  // first real boundary computes a horizon
   const Z80BatchIO bio{this,
                        &Machine::fsb_mem_read,
                        &Machine::fsb_mem_write,
@@ -1619,7 +1822,18 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   const uint64_t m_next = deferred ? 4 * relB : (4 * (relB - 1)) + 2;
   fs_advance_chars(fs_visible(relB));  // == chars a per-cycle run reaches
   if (exit_irq < 0) exit_irq = fs_irq() ? 1 : 0;
-  fs_render_below(fs_chars_);  // CPU-ahead cells sit inside VSYNC: no pixels
+  // The per-cycle video device paints a char in its last master. If that is
+  // still ahead, only the char's edges and its first byte are due here.
+  if (16 * fs_chars_ > m_next) {
+    fs_render_below(fs_chars_ - 1);
+    if (fs_pend_tail_ > fs_pend_head_) {
+      CrtcCharView& view = fs_pend_buf_[fs_pend_head_];
+      video_batch_take_edges(&vdev_, &view);
+      video_batch_fetch(&vdev_, fs_vram_, &view);
+    }
+  } else {
+    fs_render_below(fs_chars_);
+  }
   // Audio: all sound steps a per-cycle run reaches (== the char count), then
   // the final trailing accumulate ONLY if its master (rel 16k+15) has passed
   // — otherwise the resumed per-cycle loop runs it at that exact master.
@@ -1631,6 +1845,13 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   }
   fs_fdc_to(m_next);
   if (m_next > fs_prt_done_) printer_advance(&prtdev_, m_next - fs_prt_done_);
+  if (fs_tape_from_ != 0) {  // the deck ran from the motor write to here
+    Bus in = bus_resting();
+    in.tape.motor = true;
+    Bus out = bus_resting();
+    for (uint64_t m = fs_tape_from_; m < m_next; ++m)
+      tdev_.tick(tdev_.self, &in, &out);
+  }
   ga_advance(&gdev_, m_next);  // the ÷16 divider lands exactly
   board_.master_cycles += m_next;
 
@@ -1641,21 +1862,24 @@ bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target) {
   Bus bus = bus_resting();
   CrtcRegs cr{};
   crtc_peek(&cdev_, &cr);
-  ga_clock_out(static_cast<uint8_t>(m_next & 0x0F), cr.ma, cr.ra, &bus);
+  CrtcCharView fetch{};  // the address with the Plus soft scroll in it
+  crtc_refresh_fetch(&cdev_, &fetch);
+  ga_clock_out(static_cast<uint8_t>(m_next & 0x0F), fetch.ma, fetch.ra, &bus);
   bus.vid.hsync = cr.hsync != 0;
   bus.vid.hsw = cr.hsw;
   bus.vid.vsync = cr.vsync != 0;
   bus.vid.dispen = cr.dispen != 0;
-  bus.vid.ma = cr.ma;
-  bus.vid.ra = cr.ra;
+  bus.vid.ma = fetch.ma;
+  bus.vid.ra = fetch.ra;
   bus.vid.frame_line = cr.scanline;
   PpiAyLines lines{};
   ppi_fast_lines(&pdev_, &lines);
   bus.ay.bdir = lines.bdir != 0;
   bus.ay.bc1 = lines.bc1 != 0;
   bus.ay.kbd_row = lines.kbd_row;
+  bus.ay.row_ext = fs_row_ext(lines.kbd_row);
   bus.ay.da = (lines.bdir == 0 && lines.bc1 != 0)
-                  ? psg_fast_read(&sdev_, lines.kbd_row, 0xFF)
+                  ? psg_fast_read(&sdev_, lines.kbd_row, bus.ay.row_ext)
                   : lines.da;
   bus.tape.motor = lines.tape_motor != 0;
   bus.tape.wdata = lines.tape_wdata != 0;
@@ -1752,11 +1976,12 @@ void Machine::recompose_active() {
   board_.active_count = n;
 
   // Wake-tier validity: the hand-scheduled tick_wake() knows the wake contract
-  // of exactly the canonical core (build() indices 0..10: ga crtc ppi psg mem
-  // video z80 fdc probe tape printer) plus the ASIC when plugged. Any other
-  // active device (a plugged expansion with its own bus behaviour) has no
-  // contract in the scheduler — fall back to Faithful.
+  // of the canonical core (build() indices 0..10: ga crtc ppi psg mem video
+  // z80 fdc probe tape printer), the ASIC, the serial pair, the light gun and
+  // the simple expansions (tick_expansions). Any other active device (the M4)
+  // has no contract in the scheduler — fall back to Faithful.
   wake_valid_ = true;
+  wk_exp_on_ = 0;
   wk_serial_on_ = false;
   wk_light_gun_on_ = false;
   for (int k = 0; k < board_.active_count; ++k) {
@@ -1769,7 +1994,10 @@ void Machine::recompose_active() {
     const bool light_gun = dself == lgdev_.self;
     if (serial) wk_serial_on_ = true;
     if (light_gun) wk_light_gun_on_ = true;
-    const bool known = idx <= 10 || dself == adev_.self || serial || light_gun;
+    const uint8_t expansion = exp_bit(dself);
+    wk_exp_on_ |= expansion;
+    const bool known = idx <= 10 || dself == adev_.self || serial ||
+                       light_gun || expansion != 0;
     if (!known) {
       wake_valid_ = false;
       break;
@@ -1785,7 +2013,8 @@ void Machine::recompose_active() {
   // BAIL the moment a write could start a transmission, so the per-cycle
   // remainder carries the bit shifting (fs_io_write_event). Net: idle frames
   // run full Fast; only active transmission drops to per-cycle for that
-  // stretch.
+  // stretch. The simple expansions are ticked by the accesses they decode
+  // (fs_expansion_io, fsb_mem_read, fs_row_ext); an MF2 page-in bails.
   fast_valid_ = wake_valid_;
 }
 
@@ -1813,8 +2042,7 @@ void Machine::run_frame() {
   const bool soldered = tier == RunTier::Soldered;
   // Fast tier (F6): frame-quiet gates — modes needing per-cycle attention run
   // the frame on the per-cycle path instead (the ladder's next rung is the
-  // loop below with wake=false → board_tick). The FDC must be quiet at entry
-  // (mid-frame heat is handled by the driver's burst path). Entry happens
+  // loop below with wake=false → board_tick). Entry happens
   // mid-frame at the first clean point: a per-cycle frame end usually leaves
   // the Z80 mid-instruction, so the loop ticks per-cycle until the batch
   // engine can take over.
@@ -1822,6 +2050,10 @@ void Machine::run_frame() {
   if (tier == RunTier::Fast) {
     TapeRegs deck{};
     tape_peek(&tdev_, &deck);
+    // A deck with PLAY down stands still while the motor is off, which is how
+    // a loaded game leaves it.
+    const bool tape_quiet =
+        !tape_motor_on() || (deck.playing == 0 && !out_capture_);
     // digiblaster_: the batch audio defers each unit's accumulate until the
     // next sound step, which would read a printer-latch write landing in the
     // gap one microsecond early — per-µs DAC mixing stays on the per-cycle
@@ -1831,11 +2063,13 @@ void Machine::run_frame() {
     // a tap-gated Fast tier could never engage there). A latched probe hit
     // still forces per-cycle until the host acks it.
     fast_pending =
-        deck.playing == 0 && deck.line_mode == 0 && !watch_probe &&
-        probe_pending(&prdev_, nullptr) == 0 && !out_capture_ &&
-        line_q_pos_ >= line_q_.size() && cycle_hook_ == nullptr &&
-        !digiblaster_ && fdc_quiet(&fdev_) != 0 &&
+        tape_quiet && deck.line_mode == 0 && !watch_probe &&
+        probe_pending(&prdev_, nullptr) == 0 && line_q_pos_ >= line_q_.size() &&
+        cycle_hook_ == nullptr && !digiblaster_ &&
         asic_dma_active(&adev_) == 0 &&
+        // A paged-in MF2 answers memory accesses under /ROMDIS and /RAMDIS,
+        // and one that STOP armed waits for the NMI fetch on the bus.
+        !mf2_paged_in() &&
         // The serial pair has a Fast-path bail (fs_io_write_event),
         // but bit shifting itself is per-cycle: never START a batched
         // frame with a byte in flight or the plotter mid-drain.
@@ -1853,6 +2087,10 @@ void Machine::run_frame() {
   const bool wake = tier == RunTier::Wake || tier == RunTier::Fast;
   if (wake) {
     wk_force_ = true;
+    // The bus may be another one too (a loaded state, a debug step): have the
+    // first cycle take its shadows afresh, or a sleeper whose next input
+    // equals what the old run last had there would not wake for it.
+    wk_z80_ran_ = wk_ppi_ran_ = wk_psg_ran_ = true;
     TapeRegs deck{};
     tape_peek(&tdev_, &deck);
     wk_tape_live_ = deck.playing != 0 || deck.line_mode != 0;
@@ -1875,8 +2113,7 @@ void Machine::run_frame() {
   // capture, no line-in feed, no cycle hook, no armed ICE comparators. Those
   // modes need genuinely per-cycle attention and simply stay on the per-cycle
   // path below (taps are fine: the chunk drains them per slot).
-  const bool chunk_ok = wake && !watch_probe && !out_capture_ &&
-                        line_q_pos_ >= line_q_.size() &&
+  const bool chunk_ok = wake && !watch_probe && line_q_pos_ >= line_q_.size() &&
                         cycle_hook_ == nullptr &&
                         instr_hook_ == nullptr;  // trace needs every retire
 #endif
@@ -1896,11 +2133,14 @@ void Machine::run_frame() {
     // clocks down; anchoring there would put the batch one master early.
     if (fast_pending && z80_batch_ready(&zdev_) != 0 &&
         board_.bus.clk.phase == 0 && board_.bus.clk.cpu) {
-      if (run_frame_fast(vr, target)) {  // the frame completed batched
-        fast_frames_run_++;
+      fast_pending = false;  // one batch a frame — finish per-cycle after it
+      const uint64_t before = board_.master_cycles;
+      if (bound - i > 2 * kFastTailChars * 16 &&
+          run_frame_fast(vr, target, bound - i)) {
+        fast_frames_run_++;  // the frame completed batched
         break;
       }
-      fast_pending = false;  // could not engage — finish per-cycle
+      i += static_cast<long>(board_.master_cycles - before);
     }
 #endif
 #ifndef SOLDERED
@@ -1911,8 +2151,9 @@ void Machine::run_frame() {
     // Alignment: wake_slot<P> serves the cycle that READS clk.phase == P, so
     // the 0..15 chain starts when the committed phase is 0 (slot 15's commit
     // then leaves phase 0 again — chunks tile without re-checking).
-    if (chunk_ok && !wk_force_ && board_.bus.clk.phase == 0 &&
-        !board_.bus.vid.vsync && !vsync_seen && i + 16 <= bound) {
+    if (chunk_ok && !(out_capture_ && board_.bus.tape.motor) && !wk_force_ &&
+        board_.bus.clk.phase == 0 && !board_.bus.vid.vsync && !vsync_seen &&
+        i + 16 <= bound) {
       i += run_wake_us(vr, target, vsync_seen);
       continue;
     }
@@ -2009,10 +2250,12 @@ void Machine::io_write(uint16_t port, uint8_t val) const {
   mdev_.tick(mdev_.self, &in, &out);
   prtdev_.tick(prtdev_.self, &in, &out);  // printer latch (A12 = 0)
   addev_.tick(addev_.self, &in, &out);    // AmDrum, when plugged
-  mfdev_.tick(mfdev_.self, &in, &out);    // MF2 shadow snoops the replay
-  m4dev_.tick(m4dev_.self, &in, &out);    // M4 snoops ROM-select on replay
-  swdev_.tick(swdev_.self, &in, &out);    // SmartWatch tracks the ROM enable
-  rsdev_.tick(rsdev_.self, &in, &out);    // RS232 card latches DART/8253 writes
+  // The Plus ASIC holds the palette the picture is drawn with.
+  asic_fast_io_write(&adev_, port, val, -1);
+  mfdev_.tick(mfdev_.self, &in, &out);  // MF2 shadow snoops the replay
+  m4dev_.tick(m4dev_.self, &in, &out);  // M4 snoops ROM-select on replay
+  swdev_.tick(swdev_.self, &in, &out);  // SmartWatch tracks the ROM enable
+  rsdev_.tick(rsdev_.self, &in, &out);  // RS232 card latches DART/8253 writes
 }
 
 void Machine::psg_poke(uint8_t reg, uint8_t val) {

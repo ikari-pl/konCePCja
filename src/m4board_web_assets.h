@@ -177,7 +177,7 @@ function goBack() {
 
 function doCdOnCpc() {
   fetch('/config.cgi?cd=' + encodeURIComponent(currDir))
-    .then(function() { showToast('CPC directory set to ' + currDir); });
+    .then(function(r) { return cdToast(r, currDir); });
 }
 
 function loadDir(path, skipHistory) {
@@ -306,10 +306,15 @@ function doRunCmd() {
   if (cmd) fetch('/config.cgi?run=' + encodeURIComponent(cmd))
     .then(function(r) { return r.text(); }).then(function(t) { showToast(t); });
 }
+// A successful cd redirects to this page, which is no message to show.
+function cdToast(r, path) {
+  if (r.ok) { showToast('CPC directory set to ' + path); return; }
+  return r.text().then(showToast);
+}
 function doCdCmd() {
   var path = document.getElementById('cd-path').value.trim();
   if (path) fetch('/config.cgi?cd2=' + encodeURIComponent(path))
-    .then(function(r) { return r.text(); }).then(function(t) { showToast(t); });
+    .then(function(r) { return cdToast(r, path); });
 }
 
 // ── Roms page ──
@@ -348,7 +353,7 @@ function togglePreview(on) {
     var overlay = document.getElementById('preview-overlay');
     overlay.style.display = '';
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    previewWs = new WebSocket(proto + '//' + location.host + '/ws/preview');
+    var ws = previewWs = new WebSocket(proto + '//' + location.host + '/ws/preview');
     previewWs.binaryType = 'blob';
     previewWs.onmessage = function(ev) {
       var img = document.getElementById('preview-img');
@@ -358,6 +363,7 @@ function togglePreview(on) {
       if (!previewSized) sizePreview();
     };
     previewWs.onclose = function() {
+      if (previewWs && previewWs !== ws) return;  // switched off and on again
       previewWs = null;
       document.getElementById('preview-toggle').checked = false;
       // Show a blank placeholder on disconnect
@@ -366,7 +372,7 @@ function togglePreview(on) {
       img.alt = 'Disconnected';
     };
     previewWs.onerror = function() {
-      if (previewWs) { previewWs.close(); previewWs = null; }
+      ws.close();
     };
   } else {
     if (previewWs) { previewWs.close(); previewWs = null; }
@@ -390,7 +396,7 @@ function refreshStatus() {
     html += '<tr><td>M4 Board</td><td>' + (s.enabled ? 'Enabled' : 'Disabled') + '</td></tr>';
     html += '<tr><td>SD Path</td><td>' + esc(s.sd_path || '(none)') + '</td></tr>';
     html += '<tr><td>Current Dir</td><td>' + esc(s.current_dir) + '</td></tr>';
-    html += '<tr><td>Open Files</td><td>' + s.open_files + '/4</td></tr>';
+    html += '<tr><td>Open Files</td><td>' + s.open_files + '</td></tr>';
     html += '<tr><td>Commands</td><td>' + s.cmd_count + '</td></tr>';
     html += '<tr><td>Network</td><td>' + (s.network ? 'On' : 'Off') + '</td></tr>';
     html += '<tr><td>CPC</td><td>' + (s.paused ? 'Paused' : 'Running') + '</td></tr>';

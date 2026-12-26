@@ -138,10 +138,32 @@ std::vector<std::string> ConfigProfileManager::list() const {
 
 std::string ConfigProfileManager::current() const { return current_name_; }
 
+namespace {
+ConfigProfile current_settings() {
+  ConfigProfile p;
+  p.model = CPC.model;
+  p.ram_size = CPC.ram_size;
+  p.speed = CPC.speed;
+  p.frameskip = CPC.frameskip;
+  p.scr_scale = CPC.scr_scale;
+  p.scr_scanlines = CPC.scr_oglscanlines;
+  p.snd_enabled = CPC.snd_enabled;
+  p.snd_playback_rate = CPC.snd_playback_rate;
+  p.snd_bits = CPC.snd_bits;
+  p.snd_stereo = CPC.snd_stereo;
+  p.snd_volume = CPC.snd_volume;
+  p.joystick_emulation = static_cast<unsigned int>(CPC.joystick_emulation);
+  p.keyboard_support_mode =
+      static_cast<unsigned int>(CPC.keyboard_support_mode);
+  return p;
+}
+}  // namespace
+
 std::string ConfigProfileManager::load(const std::string& name) {
   if (!valid_name(name)) return "invalid profile name";
 
-  ConfigProfile p;
+  // A profile changes what it names: for the rest the settings stay.
+  ConfigProfile p = current_settings();
   if (is_builtin(name)) {
     // Check if user has an override file
     std::string const path = profile_path(name);
@@ -150,7 +172,9 @@ std::string ConfigProfileManager::load(const std::string& name) {
       auto err = read_profile(path, p);
       if (!err.empty()) return err;
     } else {
-      p = builtin_profile(name);
+      const ConfigProfile machine = builtin_profile(name);
+      p.model = machine.model;
+      p.ram_size = machine.ram_size;
     }
   } else {
     std::string const path = profile_path(name);
@@ -194,23 +218,7 @@ std::string ConfigProfileManager::save(const std::string& name) {
   fs::create_directories(dir, ec);
   if (ec) return "cannot create profile directory: " + ec.message();
 
-  ConfigProfile p;
-  p.model = CPC.model;
-  p.ram_size = CPC.ram_size;
-  p.speed = CPC.speed;
-  p.frameskip = CPC.frameskip;
-  p.scr_scale = CPC.scr_scale;
-  p.scr_scanlines = CPC.scr_oglscanlines;
-  p.snd_enabled = CPC.snd_enabled;
-  p.snd_playback_rate = CPC.snd_playback_rate;
-  p.snd_bits = CPC.snd_bits;
-  p.snd_stereo = CPC.snd_stereo;
-  p.snd_volume = CPC.snd_volume;
-  p.joystick_emulation = static_cast<unsigned int>(CPC.joystick_emulation);
-  p.keyboard_support_mode =
-      static_cast<unsigned int>(CPC.keyboard_support_mode);
-
-  auto err = write_profile(profile_path(name), p);
+  auto err = write_profile(profile_path(name), current_settings());
   if (!err.empty()) return err;
 
   current_name_ = name;

@@ -38,6 +38,9 @@ struct tape_state {
   uint8_t line_level = 0;
   uint8_t motor_seen = 0;
   uint8_t error = 0;
+  // The 0x24 loop's repetitions still to play, in two bytes that were padding:
+  // a blob of another size would be refused in older snapshots.
+  uint8_t loops_lo = 0;
   // Current-block decode state.
   uint32_t data_off = 0;  // offset of the data bytes (0x10/0x11/0x14)
   uint32_t data_len = 0;
@@ -45,13 +48,15 @@ struct tape_state {
   uint8_t bit_idx = 0;       // 0..7, MSB first
   uint8_t last_used = 8;     // used bits in the final byte
   uint8_t pulse_half = 0;    // which half of the bit's pulse pair
+  uint8_t loops_hi = 0;      // see loops_lo
   uint16_t pulses_left = 0;  // pilot / pure-tone / pulse-seq counter
   uint16_t seq_idx = 0;
   // Timings for the block in flight (t-states), pause in ms.
   uint16_t t_pilot = 2168, t_sync1 = 667, t_sync2 = 735, t_bit0 = 855,
            t_bit1 = 1710;
   uint16_t pause_ms = 0;
-  int32_t sub_remaining = 0;  // current pulse, in 1/32-t-state sub-units
+  int32_t sub_remaining = 0;  // current pulse, in 1/32-t-state sub-units; in
+                              // a pause, the cycles until the line goes low
   uint32_t pause_cycles = 0;  // pause countdown, master cycles
 
   // Live wiring (never serialized) — keep LAST.
@@ -66,7 +71,14 @@ struct tape_state {
   uint8_t bit_ring[256] = {};
   uint8_t bit_wr = 0;  // write index
   uint8_t bit_rd = 0;  // drain index
+
+  // The deck let go of PLAY by itself (the tape ended, a stop block, a block
+  // it cannot play): the host lifts its own button when it sees this.
+  uint8_t ended = 0;
 };
+static_assert(offsetof(tape_state, cdt) == 56,
+              "the saved part of the state keeps its size, or older snapshots "
+              "are refused");
 
 tape_state* self_of(void* self) { return static_cast<tape_state*>(self); }
 
@@ -104,15 +116,60 @@ void stop(tape_state* t) {
   t->phase = PH_IDLE;
 }
 
+// The deck stops itself, with PLAY still down on the host's side.
+void run_out(tape_state* t) {
+  stop(t);
+  t->ended = 1;
+}
+
+uint16_t loops_left(const tape_state* t) {
+  return static_cast<uint16_t>(t->loops_lo | (t->loops_hi << 8));
+}
+void set_loops_left(tape_state* t, uint16_t n) {
+  t->loops_lo = static_cast<uint8_t>(n);
+  t->loops_hi = static_cast<uint8_t>(n >> 8);
+}
+
+// Back to the block after the last loop start (0x24) before t->pos.
+void loop_back(tape_state* t) {
+  uint32_t pos = 10, block = 0;  // 10 = past "ZXTape!\x1A" + version
+  uint32_t to_pos = 0, to_block = 0;
+  while (pos < t->pos) {
+    const uint32_t sz = block_len(t, pos);
+    if (sz == 0 || sz > t->len - pos) break;
+    ++block;
+    if (rd8(t, pos) == 0x24) {
+      to_pos = pos + sz;
+      to_block = block;
+    }
+    pos += sz;
+  }
+  if (to_pos == 0) return;  // no loop start: play on
+  t->pos = to_pos;
+  t->block = to_block;
+}
+
+// A pause: the line is low, but the edge that ended the last pulse is a real
+// one, so its level holds for 1 ms first (TZX specification). A direct
+// recording ends in a level, not an edge.
+void start_pause(tape_state* t, uint16_t ms) {
+  if (t->phase == PH_DIRECT) t->level = 0;
+  t->phase = PH_PAUSE;
+  t->pause_cycles = ms * kCyclesPerMs;
+  t->sub_remaining = kCyclesPerMs;
+}
+
 // Enter the block at t->pos; skip metadata; set up the pulse machinery.
 void start_block(tape_state* t) {
   if (t->cdt == nullptr) {
     stop(t);
     return;
   }
+  // Since the last loop start or jump back, no block has made a signal.
+  bool silent_loop = false;
   for (;;) {
     if (t->pos >= t->len) {
-      stop(t);
+      run_out(t);
       return;  // end of tape
     }
     const uint8_t id = rd8(t, t->pos);
@@ -211,14 +268,38 @@ void start_block(tape_state* t) {
         const uint16_t ms = rd16(t, body);
         t->pos = body + 2;
         if (ms == 0) {
-          stop(t);
+          t->block++;
+          run_out(t);
           return;
         }
-        t->phase = PH_PAUSE;
-        t->pause_cycles = ms * kCyclesPerMs;
-        t->level = 0;
+        start_pause(t, ms);
         return;
       }
+      case 0x24:  // loop start: how many times to play what follows
+        set_loops_left(t, rd16(t, body));
+        silent_loop = true;
+        t->pos = body + 2;
+        t->block++;
+        continue;
+      case 0x25: {  // loop end
+        const uint16_t left = loops_left(t);
+        t->pos = body;
+        t->block++;
+        // Repeating blocks that make no signal would only take time here.
+        if (left > 1 && !silent_loop) {
+          set_loops_left(t, static_cast<uint16_t>(left - 1));
+          silent_loop = true;
+          loop_back(t);
+        } else {
+          set_loops_left(t, 0);
+        }
+        continue;
+      }
+      case 0x2B:  // set the signal level
+        t->level = rd8(t, body + 4) & 1;
+        t->pos = body + 5;
+        t->block++;
+        continue;
       // Metadata: skip by the block's own length rule.
       case 0x21:
         t->pos = body + 1 + rd8(t, body);
@@ -244,23 +325,36 @@ void start_block(tape_state* t) {
         t->pos = body + 1 + (rd8(t, body) * 3u);
         t->block++;
         continue;
+      case 0x28:    // select: a menu for the user
+      case 0x2A:    // stop the tape if in 48K mode: a Spectrum's
+      case 0x34:    // hardware info
+      case 0x35:    // custom info
+      case 0x40:    // snapshot
+      case 0x5A: {  // glue: the header of a second file joined on
+        const uint32_t sz = block_len(t, t->pos);
+        if (sz == 0 || sz > t->len - t->pos) {
+          t->pos = static_cast<uint32_t>(t->len);  // cut short: the end
+          continue;
+        }
+        t->pos += sz;
+        t->block++;
+        continue;
+      }
       default:
         t->error = 1;  // never guess a length (spec §3)
-        stop(t);
+        run_out(t);
         return;
     }
   }
 }
 
 void next_block(tape_state* t) {
-  t->block++;
   if (t->pause_ms) {
-    t->phase = PH_PAUSE;
-    t->pause_cycles = t->pause_ms * kCyclesPerMs;
+    start_pause(t, t->pause_ms);  // still this block's
     t->pause_ms = 0;
-    t->level = 0;
     return;
   }
+  t->block++;
   start_block(t);
 }
 
@@ -362,9 +456,11 @@ void tape_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
 
   if (t->playing && in->tape.motor && t->phase != PH_IDLE) {
     if (t->phase == PH_PAUSE) {
+      if (t->sub_remaining > 0 && --t->sub_remaining == 0) t->level = 0;
       if (t->pause_cycles > 0) {
         t->pause_cycles--;
       } else {
+        t->block++;
         start_block(t);
       }
     } else {
@@ -397,6 +493,7 @@ void tape_load(void* self, const void* buf) {
   // count (byte >> (7 - bit_idx)).
   tape_state* t = static_cast<tape_state*>(self);
   if (t->bit_idx > 7) t->bit_idx = 0;
+  t->ended = 0;  // the deck that ran out is gone
 }
 
 }  // namespace
@@ -436,11 +533,19 @@ uint32_t tape_cdt_block_len(const uint8_t* cdt, uint32_t len, uint32_t pos) {
     case 0x21:
       return b8(pos + 0x01) + 1u + 1u;
     case 0x22:
+    case 0x25:
+    case 0x27:
       return 1u;
+    case 0x23:
+    case 0x24:
+      return 2u + 1u;
+    case 0x26:
+      return (b16(pos + 0x01) * 2u) + 2u + 1u;
     case 0x30:
       return b8(pos + 0x01) + 1u + 1u;
     case 0x31:
       return b8(pos + 0x02) + 2u + 1u;
+    case 0x28:
     case 0x32:
       return b16(pos + 0x01) + 2u + 1u;
     case 0x33:
@@ -481,6 +586,7 @@ void tape_peek(const Device* dev, TapeRegs* out) {
   out->level = t->level;
   out->line_mode = t->line_mode;
   out->error = t->error;
+  out->ended = t->ended;
   out->block = t->block;
   out->pos = t->pos;
 }
@@ -501,10 +607,12 @@ void tape_eject(const Device* dev) {
   t->len = 0;
   stop(t);
   t->error = 0;
+  t->ended = 0;
 }
 
 void tape_play(const Device* dev, int on) {
   tape_state* t = self_of(dev->self);
+  if (!on || !t->playing) t->ended = 0;
   if (on && !t->playing && t->cdt != nullptr) {
     t->playing = 1;
     if (t->phase == PH_IDLE) start_block(t);
@@ -521,6 +629,8 @@ void tape_rewind(const Device* dev) {
   t->phase = PH_IDLE;
   t->level = 0;
   t->error = 0;
+  t->ended = 0;
+  set_loops_left(t, 0);
   t->bit_wr = t->bit_rd = 0;  // clear the decoded-bit scope ring
   t->playing = 0;
   if (was_playing) tape_play(dev, 1);
@@ -546,6 +656,8 @@ void tape_seek(const Device* dev, uint32_t block_ordinal) {
   t->phase = PH_IDLE;
   t->level = 0;
   t->error = 0;
+  t->ended = 0;
+  set_loops_left(t, 0);
   t->bit_wr = t->bit_rd = 0;  // clear the decoded-bit scope ring
   t->playing = 0;
   if (was_playing) tape_play(dev, 1);  // start_block enters block_ordinal

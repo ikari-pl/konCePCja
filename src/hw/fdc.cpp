@@ -12,9 +12,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
+#include "board.h"
 #include "flux.h"  // Stage 3: per-track, per-revolution flux decode
 #include "state_load.h"
 
@@ -74,9 +76,11 @@ struct fdc_sector {
   uint8_t st1,
       st2;          // per-sector status from the DSK (CRC-error emulation etc.)
   uint32_t off;     // absolute offset of the data in the attached image
-  uint16_t stored;  // bytes actually stored for this sector
-  uint16_t idam_at;  // byte cell where the ID field (incl. CRC) completes
-  uint16_t data_at;  // byte cell where the first data byte passes the head
+  uint16_t stored;  // bytes stored for this sector (one copy); 0 = no data
+  uint16_t copies;  // copies stored one behind the other (weak sectors)
+  uint16_t next_copy;  // the one the next read returns
+  uint16_t idam_at;    // byte cell where the ID field (incl. CRC) completes
+  uint16_t data_at;    // byte cell where the first data byte passes the head
 };
 
 struct fdc_track {
@@ -87,8 +91,13 @@ struct fdc_track {
   fdc_sector sec[kMaxSectors] = {};
 };
 
-constexpr size_t kFluxPayload = 8192;  // one DD revolution carries ~6250 bytes
-constexpr int kFluxRevs = 2;           // revolutions cached per track
+constexpr size_t kFluxPayload = FLUX_TRACK_PAYLOAD;
+constexpr int kFluxRevs = 2;    // revolutions cached per track
+constexpr int kFluxCyls = 84;   // cylinders a flux file can be saved with
+constexpr size_t kRaw = 16384;  // the longest READ TRACK field (N = 7)
+
+// Where the bytes of the read in progress come from.
+enum : uint8_t { SRC_IMAGE = 0, SRC_FLUX = 1, SRC_RAW = 2 };
 
 // The caller attachment + parsed geometry: live wiring (docs §5), never
 // serialized. MUST stay the LAST member of fdc_state — save/load cover only the
@@ -110,7 +119,6 @@ struct fdc_media {
   uint8_t cache_cyl = 0xFF;  // cylinder currently cached (0xFF = none)
   uint8_t cache_revs = 1;    // revolutions represented in the cache (1..2)
   fdc_track cache_trk[kFluxRevs];
-  uint8_t cache_pay[kFluxRevs][kFluxPayload];
 
   // Hybrid writable-flux state (Stage 2). backing == FDC_BACKING_FLUX marks a
   // flux medium; a written track flips track_dirty[t] and serves `image` (the
@@ -119,6 +127,10 @@ struct fdc_media {
   // from the state hash) and are value-initialized — never serialized.
   uint8_t backing = FDC_BACKING_SECTOR;
   bool track_dirty[kMaxTracks] = {};  // per-cylinder: written → serve `image`
+
+  // The owner's way to make `image` longer (fdc_media_set_grow), or nullptr.
+  FdcGrowFn grow = nullptr;
+  void* grow_ctx = nullptr;
 };
 
 bool flux_backed(const fdc_media* m) { return m->scp != nullptr; }
@@ -138,7 +150,7 @@ struct fdc_state {
   uint8_t cmd[9] = {0};  // command-phase accumulator (opcode + parameters)
   uint8_t cmd_len = 0, cmd_count = 0;
   uint8_t mt = 0, mf = 0,
-          sk = 0;        // opcode modifier bits (accepted, not modeled)
+          sk = 0;        // opcode modifier bits (only SK is modeled)
   uint8_t res[7] = {0};  // result-phase buffer
   uint8_t res_len = 0, res_count = 0;
   bool dir_to_cpu = false;  // execution-phase direction (DIO while EXM)
@@ -156,7 +168,7 @@ struct fdc_state {
   uint64_t now = 0;          // master-cycle clock (advances every tick)
   uint32_t rot = 0;          // rotation phase in master cycles [0, kRevCycles)
   uint32_t rev_count = 0;    // completed revolutions (selects the flux capture)
-  uint8_t from_flux = 0;     // current transfer reads the flux cache
+  uint8_t source = 0;        // SRC_*: where the current read's bytes are
   uint8_t serve_rev = 0;     // which cached revolution the transfer serves
   uint8_t motor_st = M_OFF;  // OFF → SPINUP → READY
   uint64_t motor_ready_at = 0;  // spin-up completion time
@@ -166,8 +178,9 @@ struct fdc_state {
                               0};  // per-step engine: when the next STEP fires
   uint64_t step_period[2] = {0, 0};  // (16 - SRT) * 2 ms, latched per seek
   uint8_t pending = P_NONE;          // scheduled completion while PH_BUSY
-  uint8_t pend_idx = 0;              // sector index the pending op targets
-  uint64_t due_at = 0;  // when the pending op completes / data starts
+  uint8_t pend_idx = 0;  // READ ID: the sector it targets; READ TRACK: fields
+                         // read so far
+  uint64_t due_at = 0;   // when the pending op completes / data starts
   uint64_t next_byte_at =
       0;  // execution phase: when the current byte is readable
   uint8_t out_latch = 0xFF;  // byte held across the master cycles of one access
@@ -187,6 +200,12 @@ struct fdc_state {
   // Sits AFTER `media`, outside the kSaveBytes prefix. Drop-oldest overflow.
   FdcEvent ev[64];
   uint8_t ev_head = 0, ev_count = 0;
+
+  uint8_t cache_pay[kFluxRevs][kFluxPayload] = {};  // media.cache_trk's data
+  uint32_t wr_stride = 0;  // the sector being written: its copies, all written
+  uint16_t wr_copies = 1;
+  uint8_t raw[kRaw] = {};  // READ TRACK: the current field and what follows it
+  bool raw_ready = false;
 };
 
 fdc_state* self_of(void* self) { return static_cast<fdc_state*>(self); }
@@ -238,7 +257,7 @@ void ensure_flux_cache(fdc_state* f) {
     fdc_track* trk = &m->cache_trk[r];
     *trk = fdc_track{};
     FluxTrack ft;
-    if (flux_decode_track_rev(m->scp, m->scp_len, cyl, r, &ft, m->cache_pay[r],
+    if (flux_decode_track_rev(m->scp, m->scp_len, cyl, r, &ft, f->cache_pay[r],
                               kFluxPayload) != 0)
       continue;  // unreadable: nothing under the head this revolution
     trk->sectors =
@@ -300,6 +319,16 @@ uint8_t next_idam_index(const fdc_state* f, const fdc_track* trk) {
   return best;
 }
 
+// The image's track under the head, whatever a read is served from.
+fdc_track* image_track(fdc_state* f, uint8_t unit, uint8_t head) {
+  fdc_media* m = sel_media(f, unit);
+  const uint8_t t = f->track_pos[unit & 1];
+  if (m->image == nullptr || t >= m->tracks) return nullptr;
+  const uint8_t side = (m->sides > 1) ? (head & 1) : 0;
+  fdc_track* trk = &m->track[t][side];
+  return trk->sectors ? trk : nullptr;
+}
+
 // The track under the head of the addressed unit, or nullptr if the head sits
 // past the image / the track is unformatted. Single-sided images ignore HD.
 // Flux backend: the on-demand cache of the currently-passing revolution.
@@ -314,11 +343,7 @@ fdc_track* head_track(fdc_state* f, uint8_t unit, uint8_t head) {
     fdc_track* trk = &m->cache_trk[passing_rev(f)];
     return trk->sectors ? trk : nullptr;
   }
-  if (m->image == nullptr) return nullptr;
-  if (t >= m->tracks) return nullptr;
-  const uint8_t side = (m->sides > 1) ? (head & 1) : 0;
-  fdc_track* trk = &m->track[t][side];
-  return trk->sectors ? trk : nullptr;
+  return image_track(f, unit, head);
 }
 
 // Clear the result buffer and preload ST0 with unit/head + Abnormal/Not-Ready
@@ -364,20 +389,37 @@ void enter_cmd(fdc_state* f) {
 // masking; this priority (error over cylinder-end; data-error over control
 // mark) is Caprice32's synthesis, which AMSDOS's retry path was validated
 // against. Keep it verbatim.
-void finish_with_status(fdc_state* f) {
-  f->res[R_ST0] |= 0x40;                                   // AT
-  f->res[R_ST1] |= 0x80;                                   // End of Cylinder
-  if ((f->res[R_ST1] & 0x7F) || (f->res[R_ST2] & 0x7F)) {  // real error bits?
+void set_end_status(fdc_state* f) {
+  f->res[R_ST0] |= 0x40;  // AT
+  f->res[R_ST1] |= 0x80;  // End of Cylinder
+  // With SK set, a Control Mark tells of sectors skipped on the way; it did
+  // not end the transfer.
+  const uint8_t marks = f->sk ? 0x3F : 0x7F;
+  if ((f->res[R_ST1] & 0x7F) || (f->res[R_ST2] & marks)) {  // real error bits?
     f->res[R_ST1] &= 0x7F;  // the error, not the cylinder end, is the story
     if ((f->res[R_ST1] & 0x20) || (f->res[R_ST2] & 0x20)) {  // DE and/or DD?
-      f->res[R_ST2] &= 0xBF;            // mask out Control Mark
-    } else if (f->res[R_ST2] & 0x40) {  // Control Mark only?
-      f->res[R_ST0] &= 0x3F;            // not abnormal
+      f->res[R_ST2] &= 0xBF;                    // mask out Control Mark
+    } else if (f->res[R_ST2] & marks & 0x40) {  // Control Mark only?
+      f->res[R_ST0] &= 0x3F;                    // not abnormal
       f->res[R_ST1] &= 0x7F;
     }
   }
   load_result_chrn(f);
+}
+
+void finish_with_status(fdc_state* f) {
+  set_end_status(f);
   enter_result(f);
+}
+
+// End the command with the status already in the result buffer, but only once
+// `cycles` have passed: the disc has to turn that far first.
+void fail_after(fdc_state* f, uint64_t cycles) {
+  f->res[R_ST0] |= 0x40;  // AT
+  load_result_chrn(f);
+  f->pending = P_FAIL;
+  f->due_at = f->now + cycles;
+  f->phase = PH_BUSY;
 }
 
 // Locate the sector whose ID matches the command's C/H/R/N on `trk`, starting
@@ -426,46 +468,82 @@ uint32_t xfer_length(const fdc_state* f) {
 // transfer begins when the sector's data field reaches the head. `to_cpu`
 // selects the direction: reads serve bytes, writes (docs §10) consume them.
 void start_sector(fdc_state* f, fdc_track* trk, bool to_cpu) {
+  const bool want_deleted = f->cmd[C_CODE] == 0x0C;
   f->sector_idx = next_idam_index(f, trk);  // scan from the head's position
-  fdc_sector* sec = find_sector(f, trk);
-  if (sec == nullptr) {
-    f->res[R_ST0] |= 0x40;  // AT
-    f->res[R_ST1] |= 0x04;  // No Data
-    load_result_chrn(f);
-    f->pending = P_FAIL;
-    f->due_at = f->now + (2ull * kRevCycles);  // two index pulses of searching
-    f->phase = PH_BUSY;
-    return;
+  fdc_sector* sec = nullptr;
+  bool other_mark = false;  // the data mark is not the kind the command reads
+  for (;;) {
+    sec = find_sector(f, trk);
+    if (sec == nullptr) {
+      f->res[R_ST1] |= 0x04;             // No Data
+      fail_after(f, 2ull * kRevCycles);  // two index pulses of searching
+      return;
+    }
+    if (sec->stored == 0) {   // an ID with no data field behind it
+      f->res[R_ST1] |= 0x01;  // Missing Address Mark
+      f->res[R_ST2] |= 0x01;  // ... in the data field
+      fail_after(f, cycles_until_cell(f, sec->data_at));
+      return;
+    }
+    other_mark = to_cpu && ((sec->st2 & 0x40) != 0) != want_deleted;
+    if (!other_mark || !f->sk) break;
+    // SK: pass over this sector and look for the next one.
+    f->res[R_ST2] |= 0x40;  // Control Mark
+    if (f->cmd[C_R] == f->cmd[C_EOT]) {
+      set_end_status(f);
+      fail_after(f, cycles_until_cell(f, sec->data_at));
+      return;
+    }
+    f->cmd[C_R]++;
+    f->sector_idx++;
   }
   const uint8_t sunit = f->cmd[C_UNIT] & 1;
-  f->from_flux =
-      serve_from_flux(sel_media(f, sunit), f->track_pos[sunit]) ? 1 : 0;
-  if (!to_cpu) {
-    // Writes are DSK-only (the dispatcher rejects flux with NW). Remember
-    // where this sector's Track-Info ST2 byte lives so WRITE DELETED can set
-    // the Control Mark in the image itself (docs §10).
-    const uint32_t track_info = trk->data_off - 0x100;
-    f->wr_st2_off = track_info + 0x18 + (8u * f->sector_idx) + 5;
-  }
-  if (f->from_flux) {
+  f->source =
+      (to_cpu && serve_from_flux(sel_media(f, sunit), f->track_pos[sunit]))
+          ? SRC_FLUX
+          : SRC_IMAGE;
+  if (f->source == SRC_FLUX) {
     // Serve the revolution that will be passing when the data field arrives —
     // the physical substrate of weak/fuzzy protection bits (flux-media.md §7):
     // re-reads land on different captures and return their differing bytes,
     // with each capture's own CRC status.
     f->serve_rev = rev_at_cell(f, sec->data_at);
     fdc_track* strk = &f->media.cache_trk[f->serve_rev];
+    const fdc_sector* want = sec;
+    int best = kCellsPerTrack;
     for (int i = 0; i < strk->sectors; ++i) {
-      if (std::memcmp(strk->sec[i].chrn, sec->chrn, 4) == 0) {
-        sec = &strk->sec[i];  // this revolution's copy: payload + status
-        trk = strk;
-        break;
-      }  // absent on that capture: fall back to the scanned revolution's copy
-    }
+      if (std::memcmp(strk->sec[i].chrn, want->chrn, 4) != 0) continue;
+      // The same ID can be on the track twice: take the one at this angle.
+      const int away = std::abs(strk->sec[i].idam_at - want->idam_at);
+      if (away >= best || strk->sec[i].stored == 0) continue;
+      best = away;
+      sec = &strk->sec[i];  // this revolution's copy: payload + status
+      trk = strk;
+    }  // absent on that capture: fall back to the scanned revolution's copy
+    if (sec == want) f->serve_rev = passing_rev(f);
   }
-  f->res[R_ST1] = sec->st1 & 0x25;  // DE / ND / MA (per revolution when flux)
-  f->res[R_ST2] =
-      static_cast<uint8_t>((f->res[R_ST2] & 0x12) | (sec->st2 & 0x61));
   f->data_pos = sec->off;
+  if (to_cpu) {
+    f->res[R_ST1] = sec->st1 & 0x25;  // DE / ND / MA (per revolution when flux)
+    f->res[R_ST2] =
+        static_cast<uint8_t>((f->res[R_ST2] & (f->sk ? 0x52 : 0x12)) |
+                             (sec->st2 & 0x21) | (other_mark ? 0x40 : 0));
+    if (sec->copies > 1) {
+      f->data_pos += uint32_t{sec->next_copy} * sec->stored;
+      sec->next_copy =
+          static_cast<uint16_t>((sec->next_copy + 1) % sec->copies);
+    }
+  } else {
+    // A write lays down a new mark and CRC, whatever the old ones were.
+    // Remember where this sector's Track-Info ST2 byte lives: the image has
+    // to say so too (docs §10).
+    f->res[R_ST1] = 0;
+    f->res[R_ST2] &= 0x12;
+    const uint32_t track_info = trk->data_off - 0x100;
+    f->wr_st2_off = track_info + 0x18 + (8u * f->sector_idx) + 5;
+    f->wr_stride = sec->stored;
+    f->wr_copies = sec->copies;
+  }
   f->remaining = xfer_length(f);
   f->trk_begin = trk->data_off;
   f->trk_end = trk->data_off + trk->data_len;
@@ -476,9 +554,300 @@ void start_sector(fdc_state* f, fdc_track* trk, bool to_cpu) {
   f->phase = PH_BUSY;
 }
 
+// ---------------------------------------------------------- READ TRACK ------
+
+uint16_t field_crc(const uint8_t* head, size_t head_len, const uint8_t* data,
+                   size_t data_len) {
+  uint16_t crc = 0xFFFF;
+  const auto add = [&crc](uint8_t b) {
+    crc ^= static_cast<uint16_t>(b << 8);
+    for (int i = 0; i < 8; i++)
+      crc = static_cast<uint16_t>((crc & 0x8000) ? (crc << 1) ^ 0x1021
+                                                 : crc << 1);
+  };
+  for (size_t i = 0; i < head_len; i++) add(head[i]);
+  for (size_t i = 0; i < data_len; i++) add(data[i]);
+  return crc;
+}
+
+// The byte at byte cell `cell` of a DSK track, which stores the data fields
+// only: the rest is the System 34 layout parse_dsk() spaced them out by.
+uint8_t image_track_byte(const fdc_media* m, const fdc_track* trk,
+                         uint32_t cell) {
+  const fdc_sector* sec = nullptr;
+  uint32_t at = kCellsPerTrack;  // cells since that sector's sync field began
+  for (uint8_t i = 0; i < trk->sectors; ++i) {
+    const uint32_t since =
+        (cell + 22 + kCellsPerTrack - trk->sec[i].idam_at) % kCellsPerTrack;
+    if (since >= at) continue;
+    at = since;
+    sec = &trk->sec[i];
+  }
+  if (sec == nullptr) return 0x4E;
+  const uint8_t id[8] = {0xA1,         0xA1,         0xA1,
+                         0xFE,         sec->chrn[0], sec->chrn[1],
+                         sec->chrn[2], sec->chrn[3]};
+  if (at < 12) return 0x00;
+  if (at < 20) return id[at - 12];
+  if (at < 22) {
+    const uint16_t crc = field_crc(id, 8, nullptr, 0);
+    return static_cast<uint8_t>(at == 20 ? crc >> 8 : crc);
+  }
+  if (at >= 44 && sec->stored != 0) {
+    const uint8_t mark[4] = {
+        0xA1, 0xA1, 0xA1,
+        static_cast<uint8_t>((sec->st2 & 0x40) ? 0xF8 : 0xFB)};
+    if (at < 56) return 0x00;
+    if (at < 60) return mark[at - 56];
+    const uint32_t pos = at - 60;
+    if (pos < sec->stored) return m->image[sec->off + pos];
+    // An image that stores more than the sector holds has its CRC in there.
+    if (pos < sec->stored + 2u && sec->stored <= 128u << (sec->chrn[3] & 7)) {
+      uint16_t crc = field_crc(mark, 4, m->image + sec->off, sec->stored);
+      if (sec->st1 & 0x20) crc = static_cast<uint16_t>(~crc);
+      return static_cast<uint8_t>(pos == sec->stored ? crc >> 8 : crc);
+    }
+  }
+  if (cell >= 80 && cell < 92) return 0x00;  // the index mark behind gap 4a
+  if (cell >= 92 && cell < 96) return cell < 95 ? 0xC2 : 0xFC;
+  return 0x4E;
+}
+
+// Fill `raw` with what passes the head from the current sector's data mark on.
+void read_raw_field(fdc_state* f) {
+  f->raw_ready = true;
+  std::memset(f->raw, 0xFF, sizeof(f->raw));
+  const uint8_t unit = f->cmd[C_UNIT] & 1;
+  const fdc_media* m = sel_media(f, unit);
+  const uint32_t len = xfer_length(f);
+  if (serve_from_flux(m, f->track_pos[unit])) {
+    ensure_flux_cache(f);
+    const fdc_track* trk = &m->cache_trk[f->serve_rev % m->cache_revs];
+    if (f->sector_idx < trk->sectors)
+      flux_read_from_mark(m->scp, m->scp_len, f->track_pos[unit], f->serve_rev,
+                          trk->sec[f->sector_idx].data_at, f->raw, len);
+    return;
+  }
+  const fdc_track* trk = image_track(f, unit, (f->cmd[C_UNIT] >> 2) & 1);
+  if (trk == nullptr || f->sector_idx >= trk->sectors) return;
+  const fdc_sector* sec = &trk->sec[f->sector_idx];
+  for (uint32_t i = 0; i < len; ++i)
+    f->raw[i] =
+        i < sec->stored
+            ? m->image[sec->off + i]
+            : image_track_byte(m, trk, (sec->data_at + i) % kCellsPerTrack);
+}
+
+// READ TRACK: transfer the next data field at or behind `idx` in the order
+// they pass the head: from the next index hole on, or from where the head is.
+void start_track_field(fdc_state* f, const fdc_track* trk, uint8_t idx,
+                       bool from_index) {
+  uint8_t tried = 0;
+  while (tried < trk->sectors && trk->sec[idx].stored == 0) {
+    idx = static_cast<uint8_t>((idx + 1) % trk->sectors);
+    tried++;
+  }
+  if (tried == trk->sectors) {  // not one data field on the track
+    f->res[R_ST1] |= 0x01;      // Missing Address Mark
+    f->res[R_ST2] |= 0x01;
+    fail_after(f, 2ull * kRevCycles);
+    return;
+  }
+  const fdc_sector* sec = &trk->sec[idx];
+  // The ID is compared but decides nothing, and neither does a bad CRC. Asked
+  // for another length than the sector's, the chip finds no CRC at the end.
+  if (std::memcmp(sec->chrn, &f->cmd[C_C], 4) != 0) f->res[R_ST1] |= 0x04;
+  if ((sec->st1 & 0x20) != 0 || xfer_length(f) != 128u << (sec->chrn[3] & 7)) {
+    f->res[R_ST1] |= 0x20;
+    f->res[R_ST2] |= 0x20;
+  }
+  f->sector_idx = idx;
+  f->source = SRC_RAW;
+  f->raw_ready = false;
+  f->data_pos = f->trk_begin = 0;
+  f->trk_end = kRaw;
+  f->remaining = xfer_length(f);
+  f->dir_to_cpu = true;
+  f->pending = P_DATA_START;
+  f->due_at = f->now + (from_index ? (kRevCycles - f->rot) +
+                                         (uint64_t{sec->data_at} * kByteCycles)
+                                   : cycles_until_cell(f, sec->data_at));
+  f->phase = PH_BUSY;
+}
+
+// The next field after the one just transferred.
+void continue_track(fdc_state* f, uint8_t head) {
+  const uint8_t unit = f->cmd[C_UNIT] & 1;
+  const fdc_track* trk = head_track(f, unit, head);
+  if (trk == nullptr) {  // media vanished mid-command
+    finish_with_status(f);
+    return;
+  }
+  const uint8_t idx = next_idam_index(f, trk);
+  const fdc_media* m = sel_media(f, unit);
+  f->serve_rev = 0;
+  if (serve_from_flux(m, f->track_pos[unit])) {
+    f->serve_rev = rev_at_cell(f, trk->sec[idx].idam_at);
+    if (idx < m->cache_trk[f->serve_rev].sectors)
+      trk = &m->cache_trk[f->serve_rev];
+  }
+  start_track_field(f, trk, idx, false);
+}
+
+// ---------------------------------------------- track blocks in the image ---
+
+bool is_extended(const uint8_t* dsk) {
+  return std::memcmp(dsk, "EXTENDED", 8) == 0;
+}
+
+// Size of block `index` (track * sides + side) by the disc header; 0 = none.
+uint32_t block_size(const uint8_t* dsk, uint32_t index) {
+  if (index >= uint32_t{dsk[0x30]} * (dsk[0x31] & 3)) return 0;
+  if (is_extended(dsk))
+    return index < 0x100 - 0x34 ? uint32_t{dsk[0x34 + index]} << 8 : 0;
+  return static_cast<uint32_t>(dsk[0x32]) | (dsk[0x33] << 8);
+}
+
+size_t block_offset(const uint8_t* dsk, uint32_t index) {
+  size_t off = 0x100;
+  for (uint32_t i = 0; i < index; ++i) off += block_size(dsk, i);
+  return off;
+}
+
+uint32_t stored_size(const uint8_t* dsk, const uint8_t* track_info, int sec) {
+  const uint8_t* si = track_info + 0x18 + (8 * static_cast<size_t>(sec));
+  return is_extended(dsk) ? static_cast<uint32_t>(si[6]) | (si[7] << 8)
+                          : 0x80u << (track_info[0x14] & 7);
+}
+
+// Whether block `index` holds the same sectors in two images of `len` bytes
+// that both parsed.
+bool same_track(const uint8_t* a, const uint8_t* b, uint32_t index) {
+  const bool present = block_size(a, index) != 0;
+  if (present != (block_size(b, index) != 0)) return false;
+  if (!present) return true;
+  const uint8_t* ta = a + block_offset(a, index);
+  const uint8_t* tb = b + block_offset(b, index);
+  if (ta[0x15] != tb[0x15]) return false;
+  size_t bytes = 0;
+  for (int i = 0; i < ta[0x15]; ++i) {
+    const size_t si = 0x18 + (8 * static_cast<size_t>(i));
+    const uint32_t size = stored_size(a, ta, i);
+    if (std::memcmp(ta + si, tb + si, 6) != 0 || size != stored_size(b, tb, i))
+      return false;
+    bytes += size;
+  }
+  return std::memcmp(ta + 0x100, tb + 0x100, bytes) == 0;
+}
+
+// What parse_dsk() clears although it is not the image's.
+struct media_wiring {
+  explicit media_wiring(const fdc_media* m)
+      : scp(m->scp),
+        scp_len(m->scp_len),
+        scp_revs(m->scp_revs),
+        backing(m->backing),
+        dirty(m->dirty),
+        grow(m->grow),
+        grow_ctx(m->grow_ctx) {
+    std::memcpy(track_dirty, m->track_dirty, sizeof(track_dirty));
+  }
+  void restore(fdc_media* m) const {
+    m->scp = scp;
+    m->scp_len = scp_len;
+    m->scp_revs = scp_revs;
+    m->backing = backing;
+    m->dirty = dirty;
+    m->grow = grow;
+    m->grow_ctx = grow_ctx;
+    m->cache_cyl = 0xFF;  // force a re-decode if a clean track is read again
+    std::memcpy(m->track_dirty, track_dirty, sizeof(track_dirty));
+  }
+  const uint8_t* scp;
+  size_t scp_len;
+  uint8_t scp_revs;
+  uint8_t backing;
+  bool dirty;
+  FdcGrowFn grow;
+  void* grow_ctx;
+  bool track_dirty[kMaxTracks];
+};
+
+// Whether every track of a standard image lies inside its own block. The
+// machine can write into the Track-Info headers of an image whose blocks
+// overlap, so what parse_dsk() found there need not hold any more.
+bool blocks_hold_their_tracks(const fdc_media* m) {
+  const uint32_t blocks = uint32_t{m->image[0x30]} * m->sides;
+  const uint32_t block = block_size(m->image, 0);
+  for (uint32_t b = 0; b < blocks; ++b) {
+    const size_t at = 0x100 + (size_t{b} * block);
+    if (at + 0x100 > m->len) return false;
+    const uint8_t* th = m->image + at;
+    if (th[0x15] > kMaxSectors) return false;
+    const uint32_t used = 0x100 + (th[0x15] * (0x80u << (th[0x14] & 7)));
+    if (used > block || at + used > m->len) return false;
+  }
+  return true;
+}
+
+// Turn a standard image into an extended one, which can hold tracks of
+// different sizes. The blocks stay where they are.
+void make_extended(uint8_t* dsk) {
+  const uint32_t blocks = uint32_t{dsk[0x30]} * dsk[0x31];
+  const uint32_t block = block_size(dsk, 0);
+  for (uint32_t b = 0; b < blocks; ++b) {
+    uint8_t* th = dsk + 0x100 + (size_t{b} * block);
+    const uint32_t size = 0x80u << (th[0x14] & 7);
+    for (int i = 0; i < th[0x15]; ++i) {
+      uint8_t* si = th + 0x18 + (8 * static_cast<size_t>(i));
+      si[6] = static_cast<uint8_t>(size & 0xFF);
+      si[7] = static_cast<uint8_t>(size >> 8);
+    }
+  }
+  std::memcpy(dsk, "EXTENDED CPC DSK File\r\nDisk-Info\r\n", 34);
+  std::memset(dsk + 0x32, 0, 0x100 - 0x32);
+  std::memset(dsk + 0x34, static_cast<int>(block >> 8), blocks);
+}
+
+// Give block `index` of track `t` room for `need` bytes, adding the track if
+// the image ends before it. Everything behind it moves up. False (nothing
+// changed) when the buffer cannot grow or the container cannot say it.
+bool make_room(fdc_media* m, uint8_t t, uint32_t index, uint32_t need) {
+  constexpr uint32_t kMaxBlock = 0xFF00;  // the size table counts in 256 bytes
+  if (m->grow == nullptr || need > kMaxBlock) return false;
+  if (m->backing == FDC_BACKING_FLUX && t >= kFluxCyls) return false;
+  // To grow, a standard image becomes an extended one. That takes blocks of
+  // whole 256 bytes that do not overlap, and only tracks parse_dsk() has
+  // checked.
+  if (!is_extended(m->image) &&
+      ((block_size(m->image, 0) & 0xFF) != 0 || m->image[0x30] > m->tracks ||
+       !blocks_hold_their_tracks(m)))
+    return false;
+  const size_t at = block_offset(m->image, index);
+  const uint32_t old = block_size(m->image, index);
+  const uint32_t block = std::max(old, (need + 0xFF) & ~0xFFu);
+  const size_t len = std::max(m->len, at + old) + (block - old);
+  const size_t tail = std::min(m->len, at + old);  // what is behind the block
+  uint8_t* p = m->grow(m->grow_ctx, len);
+  if (p == nullptr) return false;
+  if (!is_extended(p)) make_extended(p);
+  std::memmove(p + at + block, p + tail, m->len - tail);
+  std::memset(p + tail, 0, at + block - tail);
+  for (uint32_t i = uint32_t{p[0x30]} * m->sides; i < index; ++i)
+    p[0x34 + i] = 0;  // tracks between the old last one and this one
+  p[0x34 + index] = static_cast<uint8_t>(block >> 8);
+  p[0x30] = std::max<uint8_t>(p[0x30], static_cast<uint8_t>(t + 1));
+  if (m->sides > 1 && (index & 1) == 0 && t >= m->tracks)
+    p[0x34 + index + 1] = 0;
+  m->image = p;
+  m->len = len;
+  return true;
+}
+
 // FORMAT TRACK commit (docs §10): the index hole arrived with the ID stream
-// complete — rewrite the track inside its existing DSK block and re-parse.
-// A layout the block cannot hold terminates NW with the image untouched.
+// complete — rewrite the track's DSK block, made larger when it has to be, and
+// re-parse. A layout the container cannot hold terminates NW with the image
+// untouched.
 void do_format(fdc_state* f) {
   const uint8_t unit = f->cmd[C_UNIT] & 1;
   fdc_media* m = sel_media(f, unit);
@@ -487,27 +856,22 @@ void do_format(fdc_state* f) {
                 fill = f->cmd[5];
   const uint8_t t = f->track_pos[unit];
   const uint8_t side = (m->sides > 1) ? head : 0;
-  fdc_track const* trk =
-      (t < m->tracks && m->image != nullptr) ? &m->track[t][side] : nullptr;
+  const uint32_t index = (uint32_t{t} * m->sides) + side;
   const uint32_t sec_size = 128u << n;
+  const uint32_t data = sc * sec_size;
 
-  // Capacity of the allocated track block, from the DSK header itself.
-  uint32_t block = 0;
-  if (m->image != nullptr && trk != nullptr && trk->data_off != 0) {
-    if (std::memcmp(m->image, "EXTENDED", 8) == 0)
-      block = static_cast<uint32_t>(m->image[0x34 + (t * m->sides) + side])
-              << 8;
-    else
-      block = static_cast<uint32_t>(m->image[0x32]) | (m->image[0x33] << 8);
+  bool fits = m->image != nullptr && t < kMaxTracks;
+  if (fits) {
+    // The block's size is what the header says; the file can end before it.
+    const size_t at = block_offset(m->image, index);
+    fits = block_size(m->image, index) >= 0x100 + data &&
+           at + 0x100 + data <= m->len;
+    // Standard images size every sector by the track's shared code (docs §5):
+    // the new N must keep that rule or the parse would lie about the windows.
+    if (fits && !is_extended(m->image)) fits = m->image[at + 0x14] == n;
+    if (!fits) fits = make_room(m, t, index, 0x100 + data);
   }
-  const bool fits = block > 0x100 && sc * sec_size <= block - 0x100;
-  // Standard images size every sector by the track's shared code (docs §5):
-  // the new N must keep that rule or the parse would lie about the windows.
-  const bool std_ok =
-      m->image != nullptr && (std::memcmp(m->image, "EXTENDED", 8) == 0 ||
-                              (trk != nullptr && trk->data_off != 0 &&
-                               m->image[trk->data_off - 0x100 + 0x14] == n));
-  if (trk == nullptr || trk->data_off == 0 || !fits || !std_ok) {
+  if (!fits) {
     f->res[R_ST0] |= 0x40;  // AT
     f->res[R_ST1] |= 0x02;  // Not Writable: the container cannot hold it
     enter_result(f);
@@ -515,7 +879,10 @@ void do_format(fdc_state* f) {
   }
 
   // Rewrite the Track-Info block in place, fill the data area, re-parse.
-  uint8_t* th = m->image + (trk->data_off - 0x100);
+  uint8_t* th = m->image + block_offset(m->image, index);
+  std::memcpy(th, "Track-Info\r\n", 12);
+  th[0x10] = t;
+  th[0x11] = side;
   th[0x14] = n;
   th[0x15] = sc;
   th[0x16] = gpl;
@@ -531,28 +898,14 @@ void do_format(fdc_state* f) {
       std::memset(si, 0, 8);
     }
   }
-  std::memset(m->image + trk->data_off, fill, sc * sec_size);
-  uint8_t* image = m->image;
-  const size_t len = m->len;
-  // parse_dsk clears the whole medium; on a flux-backed overlay preserve the
-  // pristine SCP + dirty map across the rebuild, then promote this track (it is
-  // now standard MFM and must serve `image`, not the stale rotating cache).
-  const uint8_t backing = m->backing;
-  const uint8_t* saved_scp = m->scp;
-  const size_t saved_scp_len = m->scp_len;
-  const uint8_t saved_scp_revs = m->scp_revs;
-  bool saved_dirty[kMaxTracks];
-  std::memcpy(saved_dirty, m->track_dirty, sizeof(saved_dirty));
-  parse_dsk(m, image, len);  // rebuild every window and angle
-  if (backing == FDC_BACKING_FLUX) {
-    m->backing = backing;
-    m->scp = saved_scp;
-    m->scp_len = saved_scp_len;
-    m->scp_revs = saved_scp_revs;
-    m->cache_cyl = 0xFF;  // force a re-decode if a clean track is read again
-    std::memcpy(m->track_dirty, saved_dirty, sizeof(saved_dirty));
-    if (t < kMaxTracks) m->track_dirty[t] = true;
-  }
+  std::memset(th + 0x100, fill, data);
+  // On a flux-backed overlay the pristine SCP + dirty map outlive the rebuild,
+  // and this track is promoted: it is now standard MFM and must serve `image`,
+  // not the stale rotating cache.
+  const media_wiring wiring(m);
+  parse_dsk(m, m->image, m->len);  // rebuild every window and angle
+  wiring.restore(m);
+  if (m->backing == FDC_BACKING_FLUX) m->track_dirty[t] = true;
   m->dirty = true;
   f->sector_idx = 0;
   f->res[R_ST0] = f->cmd[C_UNIT] & 7;  // normal termination
@@ -726,7 +1079,7 @@ void cmd_read_data(fdc_state* f) {
 }
 
 // Promote the cylinder under the head of `unit` from flux to the DSK overlay:
-// the FDC is about to write it, so from now on it serves `image` (standard
+// the FDC is writing it, so from now on it serves `image` (standard
 // MFM), not the rotating flux cache — a real drive erases a track's flux fuzz
 // when it writes it, too. A no-op on sector-backed or read-only media.
 void promote_flux_track(fdc_state* f, uint8_t unit) {
@@ -754,12 +1107,10 @@ void cmd_write_data(fdc_state* f) {
     enter_result(f);
     return;
   }
-  // A flux track becomes the DSK overlay the moment the head writes it. The
-  // overlay's rev-0 layout equals the flux cache's (same source flux), so the
-  // addressed sector exists in `image` here; a missing one falls through to the
-  // Missing-Address-Mark path below exactly as a sector-backed miss would.
-  promote_flux_track(f, unit);
-  fdc_track* trk = head_track(f, unit, (f->cmd[C_UNIT] >> 2) & 1);
+  // The sector is looked up in the overlay: that is what the write changes. A
+  // flux track is served from there only once a byte has landed on it, so a
+  // write that fails leaves the captured flux alone.
+  fdc_track* trk = image_track(f, unit, (f->cmd[C_UNIT] >> 2) & 1);
   if (trk == nullptr) {     // unformatted track (the golden master's rule)
     f->res[R_ST0] |= 0x40;  // AT
     f->res[R_ST1] |= 0x01;  // Missing Address Mark
@@ -770,12 +1121,35 @@ void cmd_write_data(fdc_state* f) {
   start_sector(f, trk, false);
 }
 
-void cmd_read_deleted_stub(fdc_state* f) {
-  init_status(f, f->cmd[C_UNIT] & 1);
-  f->res[R_ST0] |= 0x40;  // AT
-  f->res[R_ST1] |= 0x04;  // No Data (no deleted-mark model in V1)
-  load_result_chrn(f);
-  enter_result(f);
+// READ TRACK: from the index hole on, the data fields one after another, EOT of
+// them, whatever their IDs say.
+void cmd_read_track(fdc_state* f) {
+  const uint8_t unit = f->cmd[C_UNIT] & 1;
+  if (!init_status(f, unit)) {  // drive not ready
+    load_result_chrn(f);
+    enter_result(f);
+    return;
+  }
+  f->sk = 0;  // no skipping in this command
+  f->pend_idx = 0;
+  const fdc_track* trk = head_track(f, unit, (f->cmd[C_UNIT] >> 2) & 1);
+  if (trk == nullptr) {     // unformatted track
+    f->res[R_ST1] |= 0x01;  // Missing Address Mark
+    fail_after(f, 2ull * kRevCycles);
+    return;
+  }
+  const fdc_media* m = sel_media(f, unit);
+  f->serve_rev = 0;
+  if (serve_from_flux(m, f->track_pos[unit])) {
+    f->serve_rev = passing_rev(f);
+    const uint8_t next =
+        static_cast<uint8_t>((f->serve_rev + 1) % m->cache_revs);
+    if (m->cache_trk[next].sectors != 0) {
+      f->serve_rev = next;  // the turn that begins at the index hole
+      trk = &m->cache_trk[next];
+    }
+  }
+  start_track_field(f, trk, 0, true);
 }
 
 // FORMAT TRACK (docs §10): consume SC×4 ID bytes in the execution phase, then
@@ -812,23 +1186,24 @@ struct cmd_info {
   void (*handler)(fdc_state*);
 };
 constexpr cmd_info kCommands[] = {
-    {0x03, 3, 0, cmd_specify},            // SPECIFY
-    {0x04, 2, 1, cmd_drive_status},       // SENSE DRIVE STATUS
-    {0x05, 9, 7, cmd_write_data},         // WRITE DATA (docs §10)
-    {0x06, 9, 7, cmd_read_data},          // READ DATA
-    {0x07, 2, 0, nullptr},                // RECALIBRATE (dispatched specially)
-    {0x08, 1, 2, cmd_sense_interrupt},    // SENSE INTERRUPT STATUS
-    {0x09, 9, 7, cmd_write_data},         // WRITE DELETED DATA (§10)
-    {0x0A, 2, 7, cmd_read_id},            // READ ID
-    {0x0C, 9, 7, cmd_read_deleted_stub},  // READ DELETED DATA (stub: ND)
-    {0x0D, 6, 7, cmd_format_track},       // FORMAT TRACK (docs §10)
-    {0x0F, 3, 0, nullptr},                // SEEK (dispatched specially)
+    {0x02, 9, 7, cmd_read_track},       // READ TRACK
+    {0x03, 3, 0, cmd_specify},          // SPECIFY
+    {0x04, 2, 1, cmd_drive_status},     // SENSE DRIVE STATUS
+    {0x05, 9, 7, cmd_write_data},       // WRITE DATA (docs §10)
+    {0x06, 9, 7, cmd_read_data},        // READ DATA
+    {0x07, 2, 0, nullptr},              // RECALIBRATE (dispatched specially)
+    {0x08, 1, 2, cmd_sense_interrupt},  // SENSE INTERRUPT STATUS
+    {0x09, 9, 7, cmd_write_data},       // WRITE DELETED DATA (§10)
+    {0x0A, 2, 7, cmd_read_id},          // READ ID
+    {0x0C, 9, 7, cmd_read_data},        // READ DELETED DATA
+    {0x0D, 6, 7, cmd_format_track},     // FORMAT TRACK (docs §10)
+    {0x0F, 3, 0, nullptr},              // SEEK (dispatched specially)
 };
 
 const cmd_info* lookup_cmd(uint8_t op) {
   for (const cmd_info& c : kCommands)
     if (c.op == op) return &c;
-  return nullptr;  // READ TRACK, SCANs and true garbage → invalid command
+  return nullptr;  // SCANs and true garbage → invalid command
 }
 
 void dispatch(fdc_state* f) {
@@ -886,31 +1261,38 @@ void exec_write_byte(fdc_state* f, uint8_t val) {
     return;
   }
   // WRITE DATA / WRITE DELETED: one byte onto the addressed unit's medium.
-  fdc_media* wm = sel_media(f, f->cmd[C_UNIT] & 1);
-  if (wm->image != nullptr && f->data_pos < wm->len) {
-    wm->image[f->data_pos] = val;
-    wm->dirty = true;
+  const uint8_t unit = f->cmd[C_UNIT] & 1;
+  const uint8_t head = (f->cmd[C_UNIT] >> 2) & 1;
+  fdc_media* wm = sel_media(f, unit);
+  if (wm->image != nullptr) {
+    // A sector stored in several copies reads the new data from every one.
+    for (uint32_t c = 0; c < std::max<uint32_t>(f->wr_copies, 1); ++c) {
+      const size_t at = f->data_pos + (size_t{c} * f->wr_stride);
+      if (at >= wm->len) break;
+      wm->image[at] = val;
+      wm->dirty = true;
+    }
+    promote_flux_track(f, unit);
   }
   if (++f->data_pos >= f->trk_end) f->data_pos = f->trk_begin;  // track wrap
   f->next_byte_at += kByteCycles;
   if (--f->remaining == 0) {  // sector complete
-    f->sector_idx++;          // the head has rotated past this sector
-    if (f->wr_deleted) {
-      // Record the Control Mark where a re-read will report it: the parsed
-      // descriptor and the image's own Track-Info entry (docs §10).
-      fdc_track* trk =
-          head_track(f, f->cmd[C_UNIT] & 1, (f->cmd[C_UNIT] >> 2) & 1);
-      if (trk != nullptr && f->sector_idx >= 1 && f->sector_idx <= trk->sectors)
-        trk->sec[f->sector_idx - 1].st2 |= 0x40;
-      if (f->wr_st2_off != 0 && f->wr_st2_off < wm->len) {
-        wm->image[f->wr_st2_off] |= 0x40;
-        wm->dirty = true;
-      }
+    // Record the new mark and the good CRC where a re-read will report them:
+    // the parsed descriptor and the image's own Track-Info entry (docs §10).
+    const uint8_t st2 = f->wr_deleted ? 0x40 : 0;
+    fdc_track* done = image_track(f, unit, head);
+    if (done != nullptr && f->sector_idx < done->sectors) {
+      done->sec[f->sector_idx].st1 = 0;
+      done->sec[f->sector_idx].st2 = st2;
     }
+    if (wm->image != nullptr && f->wr_st2_off != 0 && f->wr_st2_off < wm->len) {
+      wm->image[f->wr_st2_off - 1] = 0;
+      wm->image[f->wr_st2_off] = st2;
+    }
+    f->sector_idx++;  // the head has rotated past this sector
     if (f->cmd[C_R] != f->cmd[C_EOT]) {
       f->cmd[C_R]++;  // multi-sector: chain to the next
-      fdc_track* trk =
-          head_track(f, f->cmd[C_UNIT] & 1, (f->cmd[C_UNIT] >> 2) & 1);
+      fdc_track* trk = image_track(f, unit, head);
       if (trk != nullptr)
         start_sector(f, trk, false);
       else
@@ -958,8 +1340,12 @@ uint8_t data_read(fdc_state* f) {
       // One byte of the current sector; overruns past the stored data wrap
       // inside the track's data block (docs §4, the legacy behaviour).
       uint8_t val = 0xFF;
-      if (f->from_flux) {  // the passing revolution's payload cache (drive A)
-        const uint8_t* pay = f->media.cache_pay[f->serve_rev % kFluxRevs];
+      if (f->source == SRC_RAW) {  // READ TRACK
+        if (!f->raw_ready) read_raw_field(f);
+        if (f->data_pos < kRaw) val = f->raw[f->data_pos];
+      } else if (f->source == SRC_FLUX) {  // the passing revolution's payload
+                                           // cache (drive A)
+        const uint8_t* pay = f->cache_pay[f->serve_rev % kFluxRevs];
         if (f->data_pos < kFluxPayload) val = pay[f->data_pos];
       } else {  // DSK image of the addressed unit (drive A or B)
         const fdc_media* m = sel_media(f, f->cmd[C_UNIT] & 1);
@@ -969,9 +1355,20 @@ uint8_t data_read(fdc_state* f) {
       f->next_byte_at += kByteCycles;  // the next byte arrives one cell later
       if (--f->remaining == 0) {       // sector complete
         f->sectors_read++;
+        if (f->cmd[C_CODE] == 0x02) {  // READ TRACK counts fields up to EOT
+          if (++f->pend_idx == f->cmd[C_EOT]) {
+            finish_with_status(f);
+          } else {
+            f->cmd[C_R]++;
+            continue_track(f, (f->cmd[C_UNIT] >> 2) & 1);
+          }
+          return val;
+        }
         f->sector_idx++;  // the head has rotated past this sector
-        if ((f->res[R_ST1] & 0x31) || (f->res[R_ST2] & 0x21)) {
-          finish_with_status(f);  // image-flagged error terminates
+        if ((f->res[R_ST1] & 0x31) || (f->res[R_ST2] & (f->sk ? 0x21 : 0x61))) {
+          // An error ends the transfer, and so does a data mark of the other
+          // kind when it was not to be skipped.
+          finish_with_status(f);
         } else if (f->cmd[C_R] != f->cmd[C_EOT]) {
           f->cmd[C_R]++;  // multi-sector: chain to the next
           fdc_track* trk =
@@ -1049,7 +1446,13 @@ bool parse_dsk(fdc_media* m, uint8_t* p, size_t len) {
                 : (0x80u << size_code);
         if (stored > 0xFFFF) return false;
         sec->off = pos;
-        sec->stored = static_cast<uint16_t>(stored);
+        // Several times the size the ID gives: that many readings of a weak
+        // sector. The disc has room for one.
+        const uint32_t size = 128u << (si[3] & 7);
+        const uint32_t copies =
+            (ext && stored > size && stored % size == 0) ? stored / size : 1;
+        sec->copies = static_cast<uint16_t>(copies);
+        sec->stored = static_cast<uint16_t>(stored / copies);
         pos += stored;
       }
       trk->data_len = pos - trk->data_off;
@@ -1168,6 +1571,25 @@ void fdc_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   }  // writes to the main status register are ignored
 }
 
+// How many of the next cycles with no access only move the counters: every
+// deadline fdc_tick compares with `now` or `rot` is listed here.
+uint64_t idle_cycles(const fdc_state* f) {
+  if (f->access_prev) return 0;  // the edge detector must see the release
+  uint64_t idle = UINT64_MAX;
+  const auto until = [&](uint64_t at) {  // acts on the cycle that makes now=at
+    idle = std::min(idle, at > f->now ? at - f->now - 1 : 0);
+  };
+  if (f->motor_st != M_OFF) {
+    idle = f->rot + 1 < kRevCycles ? kRevCycles - f->rot - 1 : 0;
+    if (f->motor_st == M_SPINUP) until(f->motor_ready_at);
+  }
+  for (int u = 0; u < 2; ++u)
+    if (f->seeking[u]) until(f->next_step_at[u]);
+  if (f->phase == PH_BUSY) until(f->due_at);
+  if (f->phase == PH_EXEC) until(f->next_byte_at + kByteCycles + 1);
+  return idle;
+}
+
 void fdc_dev_reset(void* self) {
   fdc_state* f = self_of(self);
   // Registers and FSM to cold-boot state. Head positions and the media
@@ -1188,7 +1610,7 @@ void fdc_dev_reset(void* self) {
   f->now = 0;
   f->rot = 0;
   f->rev_count = 0;
-  f->from_flux = 0;
+  f->source = SRC_IMAGE;
   f->serve_rev = 0;
   f->motor_st = M_OFF;
   f->motor_ready_at = 0;
@@ -1229,7 +1651,11 @@ void fdc_load(void* self, const void* buf) {
   fdc_state* f = static_cast<fdc_state*>(self);
   f->res_len = std::min<uint8_t>(f->res_len, sizeof(f->res));
   if (f->res_count >= f->res_len) f->res_count = 0;
+  const cmd_info* info =
+      f->cmd_count != 0 ? lookup_cmd(f->cmd[C_CODE]) : nullptr;
   const bool bad_cmd = f->cmd_len > sizeof(f->cmd) ||
+                       (f->cmd_count != 0 &&
+                        (info == nullptr || f->cmd_len != info->cmd_bytes)) ||
                        f->cmd_count >= sizeof(f->cmd) ||
                        (f->cmd_count != 0 && f->cmd_count >= f->cmd_len);
   if (f->fmt_pos >= sizeof(f->fmt_ids)) f->fmt_pos = 0;
@@ -1254,6 +1680,12 @@ void fdc_load(void* self, const void* buf) {
   }
   if (f->pending > P_FORMAT_DONE) f->pending = P_NONE;
   if (f->motor_st > M_READY) f->motor_st = M_OFF;
+  f->raw_ready = false;  // read again from the disc that is in now
+  // Weak sectors start over, so that a replay from here reads the same.
+  for (fdc_media* m : {&f->media, &f->media1})
+    for (auto& cylinder : m->track)
+      for (fdc_track& trk : cylinder)
+        for (fdc_sector& sec : trk.sec) sec.next_copy = 0;
   hw_load::norm_bool(f->motor);
   hw_load::norm_bool(f->access_prev);
   hw_load::norm_bools(f->seek_done);
@@ -1297,6 +1729,12 @@ void fdc_poke_mechanics(const Device* dev, uint8_t motor, uint8_t track_a,
   f->motor = motor != 0;
   f->track_pos[0] = track_a;
   f->track_pos[1] = track_b;
+  // The snapshot has no state for a motor on its way up, a moving head or a
+  // running transfer: a motor that was on is at speed, the rest is over.
+  f->motor_st = f->motor ? M_READY : M_OFF;
+  f->seeking[0] = f->seeking[1] = false;
+  if (f->phase == PH_EXEC || f->phase == PH_BUSY) enter_cmd(f);
+  f->pending = P_NONE;
 }
 
 int fdc_attach_disk(const Device* dev, uint8_t* dsk, size_t len, uint8_t unit) {
@@ -1341,6 +1779,39 @@ void fdc_media_mark_dirty_unit(const Device* dev, uint8_t unit) {
   }
 }
 
+int fdc_media_update_image(const Device* dev, uint8_t unit, const uint8_t* dsk,
+                           size_t len) {
+  fdc_media* m = sel_media(static_cast<fdc_state*>(dev->self), unit ? 1 : 0);
+  if (m->image == nullptr || dsk == nullptr || len != m->len) return -1;
+  uint8_t* image = m->image;
+  media_wiring wiring(m);
+  // Parsed from the caller's copy first: a bad image must not get into ours.
+  // parse_dsk() only stores the pointer, which is replaced below.
+  if (!parse_dsk(m, const_cast<uint8_t*>(dsk), len)) {
+    parse_dsk(m, image, len);
+    wiring.restore(m);
+    return -1;
+  }
+  const uint32_t sides = m->sides;
+  const bool same_sides = (image[0x31] & 3) == (dsk[0x31] & 3);
+  for (uint32_t t = 0; t < kMaxTracks; ++t)
+    for (uint32_t s = 0; s < sides; ++s)
+      if (!same_sides || !same_track(image, dsk, (t * sides) + s))
+        wiring.track_dirty[t] = true;
+  std::memcpy(image, dsk, len);
+  m->image = image;
+  wiring.dirty = true;
+  wiring.restore(m);
+  return 0;
+}
+
+void fdc_media_set_grow(const Device* dev, uint8_t unit, FdcGrowFn grow,
+                        void* ctx) {
+  fdc_media* m = sel_media(static_cast<fdc_state*>(dev->self), unit ? 1 : 0);
+  m->grow = grow;
+  m->grow_ctx = ctx;
+}
+
 void fdc_media_mark_unsaved_unit(const Device* dev, uint8_t unit) {
   fdc_media* m = sel_media(static_cast<fdc_state*>(dev->self), unit ? 1 : 0);
   if (m != nullptr && m->image != nullptr) m->dirty = true;
@@ -1383,6 +1854,11 @@ int fdc_media_present_unit(const Device* dev, uint8_t unit) {
   const fdc_state* f = static_cast<const fdc_state*>(dev->self);
   const fdc_media* m = sel_media(f, unit);
   return (m->image != nullptr || m->scp != nullptr) ? 1 : 0;
+}
+
+void fdc_media_move_image(const Device* dev, uint8_t unit, uint8_t* image) {
+  fdc_media* m = sel_media(static_cast<fdc_state*>(dev->self), unit ? 1 : 0);
+  if (m->image != nullptr) m->image = image;
 }
 
 int fdc_attach_flux(const Device* dev, const uint8_t* scp, size_t len) {
@@ -1443,20 +1919,24 @@ int fdc_drain_events(const Device* dev, FdcEvent* out, int max) {
 }
 
 int fdc_quiet(const Device* dev) {
-  // Mirrors fdc_tick's per-cycle body exactly (fdc.h): with the motor off the
-  // rotation/spin-up block is dead, with no seek stepping the SRT loop is
-  // dead, PH_CMD/PH_RESULT have no due_at/next_byte_at timers, and a clear
-  // access_prev means the edge detector needs no falling-edge tick. What
-  // remains is `now++` — re-appliable in bulk by fdc_advance.
-  const fdc_state* f = static_cast<const fdc_state*>(dev->self);
-  return (f->motor_st == M_OFF && !f->seeking[0] && !f->seeking[1] &&
-          (f->phase == PH_CMD || f->phase == PH_RESULT) && !f->access_prev)
-             ? 1
-             : 0;
+  return static_cast<const fdc_state*>(dev->self)->access_prev ? 0 : 1;
 }
 
 void fdc_advance(const Device* dev, uint64_t skipped_cycles) {
-  static_cast<fdc_state*>(dev->self)->now += skipped_cycles;
+  fdc_state* f = static_cast<fdc_state*>(dev->self);
+  const Bus rest = bus_resting();
+  while (skipped_cycles > 0) {
+    // Jump to just before the first cycle on which fdc_tick would do more
+    // than count, and let fdc_tick itself run that one.
+    const uint64_t idle = std::min(skipped_cycles, idle_cycles(f));
+    f->now += idle;
+    if (f->motor_st != M_OFF) f->rot += static_cast<uint32_t>(idle);
+    skipped_cycles -= idle;
+    if (skipped_cycles == 0) return;
+    Bus out = bus_resting();
+    fdc_tick(f, &rest, &out);
+    --skipped_cycles;
+  }
 }
 
 }  // extern "C"

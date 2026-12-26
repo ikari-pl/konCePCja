@@ -91,10 +91,7 @@ HostPresenter g_presenter;
 // g_present_mutex held.
 void present_locked(const std::uint8_t* rgb24) {
   if (back_surface == nullptr) return;
-  PresentParams params;
-  params.scanlines = CPC.scr_scanlines != 0;
-  params.scanline_intensity = CPC.scr_oglscanlines;
-  host_present_frame(g_presenter, rgb24, back_surface, params);
+  host_present_frame(g_presenter, rgb24, back_surface, koncpc_present_params());
   back_surface = video_ring_publish();
   g_frame_signal.signal_ready(false);
 }
@@ -457,7 +454,12 @@ bool koncpc_debug_window_on_the_wire(const char* key) {
 }
 
 bool koncpc_debug_window_available(const char* key) {
-  return !koncpc_connect_mode() || koncpc_debug_window_on_the_wire(key);
+  if (!koncpc_connect_mode() || koncpc_debug_window_on_the_wire(key)) {
+    return true;
+  }
+  // These only press keys, which the input sink sends to the core.
+  return key != nullptr &&
+         (std::strcmp(key, "$vkbd") == 0 || std::strcmp(key, "$vjoy") == 0);
 }
 
 dbg::IDebugTarget& koncpc_connect_debug_target() { return remote_link().debug; }

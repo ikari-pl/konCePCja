@@ -202,7 +202,7 @@ TEST(FastTierMachine, TierSwitchesAtFrameBoundariesMatchPureWake) {
       << "concatenated audio diverged across tier switches";
 }
 
-// Regression guard for the Fast-tier frame bound (kMaxFastChars). Context: a
+// Regression guard for the Fast-tier frame bound (fs_char_limit_). Context: a
 // Machine→Reset in the GUI wedged the emulator with ~36 GB RSS and PC frozen at
 // 0x0000. Root cause was a race — the render thread called emulator_reset()
 // without idling the engine=1 Z80 thread (fixed by idling emulator_reset;
