@@ -43,6 +43,7 @@
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
 #include "log.h"
+#include "memutils.h"
 #include "slotshandler.h"
 #include "startup_manifest.h"
 #include "subcycle/machine.h"
@@ -94,6 +95,9 @@ bool alone_under_lease(
       lease.restore_run_state();
       return false;
     }
+    // When work() throws: the lease alone would leave the machine paused.
+    auto const restore = [&] { put_back(lease); };
+    memutils::scope_exit<decltype(restore)> const at_exit(restore);
     bool const ran =
         lease.change_alone([&] { work(lease.was_paused()); }, /*timeout_ms=*/0);
     if (ran) {

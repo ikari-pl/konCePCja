@@ -42,6 +42,7 @@
 #include "log.h"
 #include "m4board.h"
 #include "main_thread_request.h"
+#include "memutils.h"
 #include "net_socket.h"
 #include "phazer_type.h"
 #include "serial_interface.h"
@@ -780,9 +781,10 @@ bool config_change_machine(IpcConfigHold hold,
   // operation each (the KCPC server waits as long for its writes).
   constexpr int kAloneWaitMs = 250;
   CpcPauseLease lease;
-  bool const changed = lease.change_alone(change, kAloneWaitMs);
-  lease.restore_run_state();
-  return changed;
+  // Also when change() throws: the lease alone would leave the machine paused.
+  auto const restore = [&] { lease.restore_run_state(); };
+  memutils::scope_exit<decltype(restore)> const at_exit(restore);
+  return lease.change_alone(change, kAloneWaitMs);
 }
 }  // namespace ipc_commands
 

@@ -2431,6 +2431,32 @@ TEST_F(IpcServerTest, DisasmNamesOperandsAndShowsDataAreas) {
   send_command("sym del target");
 }
 
+// A change that fails, for want of memory say, leaves a running machine
+// running.
+TEST_F(IpcServerTest, AChangeThatThrowsPutsTheRunStateBack) {
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  bool const saved_paused = CPC.paused;
+  bool const saved_emu_paused = g_emu_paused.load();
+  auto const fail = [] { throw std::bad_alloc(); };
+
+  CPC.paused = false;
+  g_emu_paused.store(false);
+  EXPECT_THROW(kcpc_host_write_machine(1, fail), std::bad_alloc);
+  EXPECT_FALSE(CPC.paused);
+  EXPECT_FALSE(g_emu_paused.load());
+
+  CPC.paused = false;
+  g_emu_paused.store(false);
+  EXPECT_THROW(ipc_commands::config_change_machine(IpcConfigHold::Lease, fail),
+               std::bad_alloc);
+  EXPECT_FALSE(CPC.paused);
+  EXPECT_FALSE(g_emu_paused.load());
+
+  CPC.paused = saved_paused;
+  g_emu_paused.store(saved_emu_paused);
+}
+
 TEST_F(IpcServerTest, MemFindHex) {
   // Write a known pattern at 0x1000
   send_command("mem write 0x1000 DEADBEEF");
