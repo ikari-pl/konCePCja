@@ -36,11 +36,6 @@ struct SDL_GPURenderPass;
 // header (and the ImGui-side state it carries) out of this one.
 enum class FileDialogAction : std::uint8_t;
 
-// Severity for `toast()`.  Values match ImGuiUIState::ToastLevel
-// (defined in src/imgui_ui.h:110) one-for-one so wrapping the existing
-// toast helpers is a zero-cost cast — but we don't pull in imgui_ui.h
-// here, so headless TUs don't grow an ImGui dependency.  Keep this in
-// sync if the underlying enum gains a new level.
 // The numbers Settings ▸ Cancel puts back that something else can change while
 // the dialog is open.
 enum class SettingsNumber : std::uint8_t {
@@ -52,6 +47,11 @@ enum class SettingsNumber : std::uint8_t {
   Count
 };
 
+// Severity for `toast()`.  Values match ImGuiUIState::ToastLevel
+// (defined in src/imgui_ui.h:110) one-for-one so wrapping the existing
+// toast helpers is a zero-cost cast — but we don't pull in imgui_ui.h
+// here, so headless TUs don't grow an ImGui dependency.  Keep this in
+// sync if the underlying enum gains a new level.
 enum class UiToastLevel : std::uint8_t {
   Info = 0,
   Success = 1,
