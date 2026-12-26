@@ -606,15 +606,15 @@ SDL_Surface* gpu_direct_init(video_plugin* t, int scale, bool fs) {
 struct GpuPicture {
   SDL_GPUGraphicsPipeline* pipeline;
   SDL_GPUSampler* sampler;
-  // The sizes a CRT shader is told: none, or with the output in drawn pixels
-  // (so that the phosphor mask keeps its cell size on a high-density display)
-  // or in window points.
-  enum class Sizes : std::uint8_t { None, Pixels, Points } sizes = Sizes::None;
+  // A CRT shader is told the input and output sizes (CrtUniforms).
+  bool crt = false;
 };
 
 // The uniform block of the CRT shaders (shaders/blit_shaders.h).
 struct CrtUniforms {
   float input_size[2];
+  // In drawn pixels, not window points, so that the phosphor mask keeps its
+  // cell size on a high-density display.
   float output_size[2];
 };
 
@@ -710,16 +710,15 @@ void gpu_present(video_plugin* t, const GpuPicture& picture) {
       binding.sampler = picture.sampler;
       SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
 
-      if (picture.sizes != GpuPicture::Sizes::None) {
+      if (picture.crt) {
         // input_size is CPC resolution (half the surface height because
         // scanlines are doubled).
-        bool const pixels = picture.sizes == GpuPicture::Sizes::Pixels;
         CrtUniforms uni{};
         uni.input_size[0] = static_cast<float>(vid->w);
         uni.input_size[1] =
             static_cast<float>(t->half_pixels ? vid->h : vid->h / 2);
-        uni.output_size[0] = pixels ? vp.w : static_cast<float>(t->width);
-        uni.output_size[1] = pixels ? vp.h : static_cast<float>(t->height);
+        uni.output_size[0] = vp.w;
+        uni.output_size[1] = vp.h;
         SDL_PushGPUFragmentUniformData(cmd, 0, &uni, sizeof(uni));
       }
 
@@ -958,18 +957,15 @@ SDL_Surface* crt_gpu_init(video_plugin* t, int scale, bool fs) {
 }
 
 void crt_basic_gpu_flip_a(video_plugin* t) {
-  gpu_present(t, {g_crt_basic.pipeline, g_gpu.linear_sampler,
-                  GpuPicture::Sizes::Pixels});
+  gpu_present(t, {g_crt_basic.pipeline, g_gpu.linear_sampler, true});
 }
 
 void crt_full_gpu_flip_a(video_plugin* t) {
-  gpu_present(t, {g_crt_full.pipeline, g_gpu.linear_sampler,
-                  GpuPicture::Sizes::Pixels});
+  gpu_present(t, {g_crt_full.pipeline, g_gpu.linear_sampler, true});
 }
 
 void crt_lottes_gpu_flip_a(video_plugin* t) {
-  gpu_present(t, {g_crt_lottes.pipeline, g_gpu.nearest_sampler,
-                  GpuPicture::Sizes::Points});
+  gpu_present(t, {g_crt_lottes.pipeline, g_gpu.nearest_sampler, true});
 }
 
 template <CrtStyle& style>
