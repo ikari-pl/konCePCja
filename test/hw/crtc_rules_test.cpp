@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -761,5 +762,71 @@ TEST(CrtcRules, AnOlderStateLoadsWithTheLatchesAsTheCountersImply) {
         }
       }
     }
+  }
+}
+
+// Version 3 of the state (release 6.13.0), written by that release's code.
+// Its size is that of a 64-bit build; a 32-bit one has a shorter Slot.
+constexpr size_t kV3Size = 57;
+using V3Blob = std::array<uint8_t, kV3Size>;
+
+// v3 marked an HSYNC count that has gone past R3 with bit 7. A 14-character
+// line with R3 = 14 brings one about on types 1 and 2: R2 comes round again as
+// the HSYNC is due to end. Here HCC = 7 and the count is 15, marked.
+TEST(CrtcRules, AVersion3StateKeepsAnHsyncPastR3) {
+  V3Blob blob = {0x03, 0x0D, 0x04, 0x05, 0x8E, 0x26, 0x00, 0x19, 0x1E, 0x00,
+                 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                 0x01, 0x07, 0x01, 0x00, 0x8F, 0x00, 0x00, 0x01, 0x00, 0x00,
+                 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00,
+                 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x01,
+                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  // What that release showed next, a character each.
+  const std::string hsync =
+      "111111111111110000000000001111111111111111111111111111110000";
+  for (const uint8_t type : {1, 2}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    Chip c(type);
+    if (c.dev.state_size(c.dev.self) != kV3Size) GTEST_SKIP() << "32-bit";
+    blob[20] = type;
+    c.dev.load(c.dev.self, blob.data());
+    ASSERT_EQ(c.peek().hcc, 7);
+    std::string shown;
+    for (size_t i = 0; i < hsync.size(); ++i)
+      shown += (c.step().levels & CRTC_LVL_HSYNC) != 0 ? '1' : '0';
+    EXPECT_EQ(shown, hsync);
+  }
+}
+
+// v3 did not have type 2's last-line latch. This state is past R1 in a frame's
+// last line (R4 = 38, R9 = 7, HCC = 50) with R12/R13 at &3021: the frame that
+// follows starts there, and a write to R12 now waits for the one after.
+TEST(CrtcRules, AVersion3StateOfType2KnowsItsLastLine) {
+  const V3Blob blob = {
+      0x03, 0x3F, 0x28, 0x2E, 0x8E, 0x26, 0x00, 0x19, 0x1E, 0x00, 0x07, 0x00,
+      0x00, 0x30, 0x21, 0x00, 0x00, 0x00, 0x00, 0x0D, 0x02, 0x32, 0x07, 0x26,
+      0x03, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x05, 0x21,
+      0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00,
+      0x00, 0x37, 0x01, 0x00, 0x00, 0x18, 0x06, 0x00, 0x00};
+  Chip c(2);
+  if (c.dev.state_size(c.dev.self) != kV3Size) GTEST_SKIP() << "32-bit";
+  c.dev.load(c.dev.self, blob.data());
+  ASSERT_EQ(c.peek().vcc, 38);
+  ASSERT_EQ(c.peek().hcc, 50);
+  // The chip of today, brought to the same place.
+  Chip now(2);
+  now.write(12, 0x30);
+  now.write(13, 0x21);
+  ASSERT_TRUE(now.run_to(38, 7, 50));
+  for (Chip* chip : {&c, &now}) {
+    chip->write(12, 0x10);
+    chip->run(14);
+  }
+  EXPECT_EQ(c.peek().vcc, 0);
+  for (int i = 0; i < 64 * 700; ++i) {
+    const CrtcCharView x = c.step();
+    const CrtcCharView y = now.step();
+    if (i == 0) EXPECT_EQ(x.ma, 0x3021);
+    ASSERT_EQ(x.ma, y.ma) << i;
+    ASSERT_EQ(x.levels, y.levels) << i;
   }
 }
