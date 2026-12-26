@@ -344,6 +344,36 @@ int probe_armed(const Device* dev) {
   return (p->exec_count || p->watch_count || p->io_count) ? 1 : 0;
 }
 
+int probe_watch_armed(const Device* dev) {
+  probe_state const* p = self_of(dev->self);
+  return (p->watch_count || p->io_count) ? 1 : 0;
+}
+
+int probe_exec_at(const Device* dev, uint16_t addr) {
+  probe_state const* p = self_of(dev->self);
+  for (int i = 0; i < p->exec_count; ++i)
+    if (p->exec[i] == addr) return 1;
+  return 0;
+}
+
+int probe_exec_within(const Device* dev, uint16_t addr, uint16_t n) {
+  probe_state const* p = self_of(dev->self);
+  for (int i = 0; i < p->exec_count; ++i)
+    if (static_cast<uint16_t>(p->exec[i] - addr) < n) return 1;
+  return 0;
+}
+
+void probe_batch_resume(const Device* dev, uint64_t masters) {
+  probe_state* p = self_of(dev->self);
+  // The per-cycle tick counts only while the probe has work (probe_tick's
+  // idle early-out); a batch with nothing armed leaves `now` alone as well.
+  if (p->exec_count == 0 && p->watch_count == 0 && p->io_count == 0 &&
+      p->hit.kind == PROBE_HIT_NONE)
+    return;
+  p->now += masters;
+  p->prev_fetch = p->prev_mrd = p->prev_mwr = p->prev_iord = p->prev_iowr = 0;
+}
+
 int probe_active(const Device* dev) {
   // Broader than probe_armed(): a latched hit also keeps the probe live.
   // Matches probe_tick's idle predicate exactly — while this is 0 the tick is a

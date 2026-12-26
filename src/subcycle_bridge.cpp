@@ -243,8 +243,8 @@ struct Bridge {
   std::atomic<uint32_t> tape_seek_req{kNoTapeSeek};
 
   // Run-tier policy (subcycle_bridge.h): Auto follows debug_engaged, which
-  // subcycle_bridge_debug_sync() refreshes each frame from the breakpoint /
-  // watchpoint / IO-breakpoint lists it already walks for the probe.
+  // subcycle_bridge_debug_sync() refreshes each frame from the watchpoint /
+  // IO-breakpoint lists it already walks for the probe.
   BridgeTierPolicy tier_policy = BridgeTierPolicy::Auto;
   bool tier_env_pinned = false;
   bool debug_engaged = false;
@@ -412,11 +412,12 @@ void log_flux_writability(Bridge& b) {
                         : "read-only (non-standard flux; not synthesizable)"));
 }
 
-// Auto's input: a breakpoint, watchpoint or I/O breakpoint is set, or an
-// autotype WAITBREAK is armed.
-bool debug_lists_engaged(bool waitbreak_armed) {
-  return waitbreak_armed || !z80_list_breakpoints_ref().empty() ||
-         !z80_list_watchpoints_ref().empty() ||
+// Auto's input: a watchpoint or I/O breakpoint is set (an IPC memory event
+// arms a watchpoint too). Breakpoints (and an autotype WAITBREAK, and IPC PC
+// events) leave Auto on Fast: its batch stops before a breakpoint's fetch and
+// lets the per-cycle remainder take the hit (Machine::fs_fetches_exec_bp).
+bool debug_lists_engaged(int event_watch_count) {
+  return event_watch_count > 0 || !z80_list_watchpoints_ref().empty() ||
          !z80_list_io_breakpoints_ref().empty();
 }
 
@@ -832,7 +833,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // The first frame's tier, now: the composition as plugged above, and the
   // policy with the breakpoints already loaded.
   b.machine.recompose_active();
-  b.debug_engaged = debug_lists_engaged(b.waitbreak_armed);
+  b.debug_engaged = debug_lists_engaged(b.event_watch_count);
   apply_tier_policy(b);
 
   b.pacer.unpaced();
@@ -1694,7 +1695,7 @@ void subcycle_bridge_sync_probe() {
       b.event_watch.data(), static_cast<int>(b.event_watch.size()));
   for (int i = 0; i < b.event_watch_count; ++i)
     probe_add_watch(pr, b.event_watch[i], 1, /*on_read=*/0, /*on_write=*/1);
-  b.debug_engaged = debug_lists_engaged(waitbreak_armed);
+  b.debug_engaged = debug_lists_engaged(b.event_watch_count);
 }
 
 void subcycle_bridge_request_tape_seek(uint32_t block_ordinal) {

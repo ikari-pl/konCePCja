@@ -775,6 +775,7 @@ class Machine {
   static uint64_t fs_visible(uint64_t tstate) {  // chars visible at a boundary
     return tstate == 0 ? 0 : ((tstate - 1) / 4) + 1;
   }
+  bool fs_fetches_exec_bp(uint16_t pc) const;
   void fs_advance_chars(uint64_t target);
   void fs_look_ahead(uint64_t target);
   void fs_render_below(uint64_t target);
