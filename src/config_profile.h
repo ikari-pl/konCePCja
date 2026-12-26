@@ -23,7 +23,7 @@ struct ConfigProfile {
 using NamedSettings =
     std::vector<std::pair<unsigned int ConfigProfile::*, unsigned int>>;
 
-struct t_CPC;
+class t_CPC;
 // The settings a profile holds, taken from `cpc`, and put into it. Whoever puts
 // them into the running CPC sees to the rebuild and the volume.
 ConfigProfile config_profile_of(const t_CPC& cpc);

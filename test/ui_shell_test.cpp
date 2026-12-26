@@ -14,6 +14,7 @@
 
 #include "autotype.h"
 #include "cpc_key_tables.h"
+#include "drive_status.h"
 #include "errors.h"
 #include "headless_imgui.h"
 #include "host_state.h"
@@ -26,11 +27,15 @@
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "media_open.h"
+#include "slotshandler.h"
 #include "startup_manifest.h"
 #include "stuck_z80_thread.h"
+#include "subcycle_bridge.h"
 #include "vkeyboard_keys.h"
 
 extern t_CPC CPC;
+extern t_drive driveA;
+extern t_drive driveB;
 
 namespace {
 
@@ -442,6 +447,15 @@ TEST(HeldModifiers, StayDownUntilTheyAreLetGo) {
 // The drives come first: the hint at the right edge gives way in a narrow
 // window.
 TEST_F(UiShell, TheLoadHintDoesNotCoverTheDrives) {
+  // The hint is for a machine with nothing in it, whatever ran before.
+  dsk_eject(&driveA);
+  dsk_eject(&driveB);
+  subcycle_bridge_apply_pending_media();
+  tape_eject();
+  media_note(MediaSlot::Cartridge, false, "");
+  ASSERT_FALSE(drive_medium(0).present);
+  ASSERT_FALSE(drive_medium(1).present);
+  ASSERT_FALSE(media_state(MediaSlot::Tape).present);
   auto const vertices = [](float width) {
     HeadlessImGui gui;
     ImGui::GetIO().DisplaySize = ImVec2(width, 1000.0f);
