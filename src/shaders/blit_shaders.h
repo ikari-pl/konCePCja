@@ -64,9 +64,9 @@ fragment float4 frag_main(VSOut in [[stage_in]],
 // ── CRT Basic (Metal): raw MSL source ─────────────────────────────────
 // Port of crt_frag_basic from video.cpp.  Uniforms passed via
 // SDL_PushGPUFragmentUniformData at slot 0; layout:
-//   struct CrtBasicUniforms { float input_size[2]; float output_size[2]; }
-// SPIRV/DXBC versions pending; on non-Metal backends the CRT Basic (GPU)
-// plugin returns nullptr from init and video_init falls through.
+//   struct CrtUniforms { float input_size[2]; float output_size[2]; }
+// (video_host.cpp; CrtBasicUniforms in the shader). The other backends take
+// kCrtBasicFragmentSPIRV and kCrtBasicFragmentDXBC, included above.
 inline constexpr const char* kCrtBasicMSLSource = R"MSL(
 #include <metal_stdlib>
 using namespace metal;

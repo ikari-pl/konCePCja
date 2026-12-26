@@ -87,15 +87,12 @@ extern SDL_Window* mainSDLWindow;
 extern t_CPC CPC;
 extern t_z80regs z80;
 extern t_CRTC CRTC;
-extern t_PSG PSG;
 extern t_drive driveA;
 extern t_drive driveB;
 extern byte* memmap_ROM[256];
 extern bool g_debug;
 extern byte bit_values[];
 
-extern std::vector<byte> pbTapeImage;
-extern byte* pbTapeImageEnd;
 extern std::atomic<dword> dwFrameCountOverall;
 
 // `imgui_state` singleton lives in src/imgui_state.cpp so the symbol is
