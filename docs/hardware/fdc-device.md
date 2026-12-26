@@ -459,7 +459,7 @@ parsed sector windows point. Flux-backed media (SCP) is writable when it is
 attached with a DSK overlay (`fdc_attach_flux_writable()`): the first byte that lands on a
 track makes that track served from the overlay, and a write that ends before its
 first byte changes nothing. Without the overlay WRITE/FORMAT return AT + ST1 NW.
-A **dirty flag** (`fdc_media_dirty` / `fdc_media_mark_clean`) tells
+A **dirty flag** (`fdc_media_dirty_unit` / `fdc_media_mark_clean_unit`) tells
 the host the buffer diverged from the file; persistence is the HOST's job
 (the bridge mirrors dirty into the legacy `driveA.altered`, so the existing
 save-on-eject flows keep working unchanged — parity with the golden master).

@@ -1896,10 +1896,6 @@ int fdc_media_dirty_unit(const Device* dev, uint8_t unit) {
   return m && m->dirty ? 1 : 0;
 }
 
-void fdc_media_mark_clean(const Device* dev) {
-  static_cast<fdc_state*>(dev->self)->media.dirty = false;
-}
-
 void fdc_media_mark_clean_unit(const Device* dev, uint8_t unit) {
   fdc_state* f = static_cast<fdc_state*>(dev->self);
   (unit ? f->media1 : f->media).dirty = false;

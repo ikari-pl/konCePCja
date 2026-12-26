@@ -664,7 +664,7 @@ TEST(Fdc, WriteDataRoundTripMutatesTheImage) {
   // ...and must live in the caller's own buffer (in-place mutation, §10).
   EXPECT_EQ(dsk[0x200], payload[0]) << "sector C1 data landed in the image";
 
-  fdc_media_mark_clean(&rig.dev);
+  fdc_media_mark_clean_unit(&rig.dev, 0);
   EXPECT_EQ(fdc_media_dirty(&rig.dev), 0);
 }
 
