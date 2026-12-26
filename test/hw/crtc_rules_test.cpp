@@ -804,14 +804,18 @@ TEST(CrtcRules, AnOlderStateLoadsWithTheLatchesAsTheCountersImply) {
 }
 
 // Version 3 of the state (release 6.13.0), written by that release's code.
-// Its size is that of a 64-bit build; a 32-bit one has a shorter Slot.
+// Its size is that of a 64-bit build; a 32-bit one has a shorter Slot. A state
+// of any other size on a 64-bit build no longer loads this one: Machine takes
+// only the size its CRTC saves.
 constexpr size_t kV3Size = 57;
+constexpr bool k64Bit = sizeof(void*) == 8;
 using V3Blob = std::array<uint8_t, kV3Size>;
 
 // v3 marked an HSYNC count that has gone past R3 with bit 7. A 14-character
 // line with R3 = 14 brings one about on types 1 and 2: R2 comes round again as
 // the HSYNC is due to end. Here HCC = 7 and the count is 15, marked.
 TEST(CrtcRules, AVersion3StateKeepsAnHsyncPastR3) {
+  if (!k64Bit) GTEST_SKIP() << "32-bit";
   V3Blob blob = {0x03, 0x0D, 0x04, 0x05, 0x8E, 0x26, 0x00, 0x19, 0x1E, 0x00,
                  0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                  0x01, 0x07, 0x01, 0x00, 0x8F, 0x00, 0x00, 0x01, 0x00, 0x00,
@@ -824,7 +828,7 @@ TEST(CrtcRules, AVersion3StateKeepsAnHsyncPastR3) {
   for (const uint8_t type : {1, 2}) {
     SCOPED_TRACE(static_cast<int>(type));
     Chip c(type);
-    if (c.dev.state_size(c.dev.self) != kV3Size) GTEST_SKIP() << "32-bit";
+    ASSERT_EQ(c.dev.state_size(c.dev.self), kV3Size);
     blob[20] = type;
     c.dev.load(c.dev.self, blob.data());
     ASSERT_EQ(c.peek().hcc, 7);
@@ -839,6 +843,7 @@ TEST(CrtcRules, AVersion3StateKeepsAnHsyncPastR3) {
 // last line (R4 = 38, R9 = 7, HCC = 50) with R12/R13 at &3021: the frame that
 // follows starts there, and a write to R12 now waits for the one after.
 TEST(CrtcRules, AVersion3StateOfType2KnowsItsLastLine) {
+  if (!k64Bit) GTEST_SKIP() << "32-bit";
   const V3Blob blob = {
       0x03, 0x3F, 0x28, 0x2E, 0x8E, 0x26, 0x00, 0x19, 0x1E, 0x00, 0x07, 0x00,
       0x00, 0x30, 0x21, 0x00, 0x00, 0x00, 0x00, 0x0D, 0x02, 0x32, 0x07, 0x26,
@@ -846,7 +851,7 @@ TEST(CrtcRules, AVersion3StateOfType2KnowsItsLastLine) {
       0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00,
       0x00, 0x37, 0x01, 0x00, 0x00, 0x18, 0x06, 0x00, 0x00};
   Chip c(2);
-  if (c.dev.state_size(c.dev.self) != kV3Size) GTEST_SKIP() << "32-bit";
+  ASSERT_EQ(c.dev.state_size(c.dev.self), kV3Size);
   c.dev.load(c.dev.self, blob.data());
   ASSERT_EQ(c.peek().vcc, 38);
   ASSERT_EQ(c.peek().hcc, 50);
