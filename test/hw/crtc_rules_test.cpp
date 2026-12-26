@@ -454,6 +454,32 @@ TEST(CrtcRules, ARestoredHeaderGoesOnInTheSameRow) {
   }
 }
 
+// The ASIC's adjust shows one row throughout, also when it is longer than a
+// row.
+TEST(CrtcRules, ARestoredHeaderStaysInTheRowOfALongPlusAdjust) {
+  const Regs regs = {63, 40, 46, 0x8E, 37, 12, 39, 30, 0, 7};
+  for (int const vta : {3, 7, 8}) {
+    for (int const hcc : {20, 50}) {
+      SCOPED_TRACE(::testing::Message() << vta << " " << hcc);
+      Chip a(3, regs);
+      a.write(12, 0x30);
+      a.frame(316 + 304 + vta);
+      a.run(hcc);
+      const CrtcRegs r = a.peek();
+      ASSERT_EQ(r.in_vta, 1);
+      ASSERT_EQ(r.vta, vta);
+      Chip b(3, regs);
+      b.write(12, 0x30);
+      crtc_restore_v3(&b.dev, r.ma, r.scanline, static_cast<uint8_t>(r.hcc),
+                      r.vcc, r.ra, r.hsw, r.vsw,
+                      static_cast<uint8_t>(r.vsync | (r.hsync << 1) | 0x80),
+                      r.vta);
+      for (int i = 0; i < 64 * 40; ++i)
+        ASSERT_EQ(a.step().ma, b.step().ma) << i;
+    }
+  }
+}
+
 // ACCC 17.1 and 18.2: the border is latched at R1 and R6, and only a new line
 // or a new frame takes it away.
 TEST(CrtcRules, TheBorderStaysOnceItHasBegun) {

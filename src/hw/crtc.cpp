@@ -135,6 +135,12 @@ bool row_ends(const crtc_state* c) {
   return c->type == 3 ? c->ra >= c->reg[9] : c->ra == c->reg[9];
 }
 
+// Whether R1 on this scanline makes the address the next row's. Type 3 leaves
+// it alone through the vertical adjust.
+bool row_address_steps(const crtc_state* c) {
+  return row_ends(c) && (!c->in_vta || c->type != 3);
+}
+
 // Type 2: the next scanline starts a frame, if nothing changes until then.
 bool type2_frame_ends(const crtc_state* c) {
   if (c->in_vta) return ((c->vta + 1) & 0x1F) == c->reg[5];  // as it counts
@@ -530,13 +536,12 @@ void crtc_char(crtc_state* c) {
   c->ma = static_cast<uint16_t>((c->ma_row + c->hcc) & 0x3FFF);
   // At R1, on a row's last scanline, the address becomes the next row's. A
   // line that never meets R1 leaves it, and the row is shown again (ACCC
-  // 17.1). Type 3 leaves it through the vertical adjust. Type 2 takes the new
-  // frame's here, so R12/R13 written later in its last line wait for the one
-  // after (ACCC 20.3.3).
+  // 17.1). Type 2 takes the new frame's here, so R12/R13 written later in its
+  // last line wait for the one after (ACCC 20.3.3).
   if (c->hcc == c->reg[1]) {
     if (c->type == 2 && type2_frame_ends(c))
       c->ma_next = start_address(c);
-    else if (row_ends(c) && (!c->in_vta || c->type != 3))
+    else if (row_address_steps(c))
       c->ma_next = c->ma;
   }
   // The display window: on from the line's start, off for good at R1, both
@@ -707,7 +712,7 @@ void derive_latches(crtc_state* c) {
     c->slot.latches |= kSideBorder;
   if (c->vcc >= c->reg[6]) c->slot.latches |= kBottomBorder;
   c->ma_next = c->ma_row;
-  if (c->hcc > c->reg[1] && row_ends(c))
+  if (c->hcc > c->reg[1] && row_address_steps(c))
     c->ma_next = static_cast<uint16_t>((c->ma_row + c->reg[1]) & 0x3FFF);
   derive_last_line(c);
 }
