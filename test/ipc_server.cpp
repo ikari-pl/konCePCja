@@ -3658,6 +3658,20 @@ TEST_F(IpcServerTest, BreakpointAndWatchpointClausesFollowTheSameRules) {
   }
 }
 
+// `iobp add` has no pass clause: "pass" is no word of its own, and inside a
+// condition it is part of the expression.
+TEST_F(IpcServerTest, PortBreakpointClausesHaveNoPassCount) {
+  std::string const add = "iobp add BC00 ";
+  EXPECT_OK(send_command(add + "FF00 OUT IF a = 1"));
+  std::string const list = send_command("iobp list");
+  EXPECT_NE(std::string::npos, list.find("BC00/FF00/out[if a = 1]")) << list;
+  EXPECT_EQ("ERR 400 bad-expr: empty condition\n", send_command(add + "if"));
+  EXPECT_EQ("ERR 400 unknown-word 'pass'\n", send_command(add + "pass 3"));
+  EXPECT_TRUE(refused(send_command(add + "if a = 1 pass 3"), "400 bad-expr"));
+  EXPECT_EQ(list, send_command("iobp list"));
+  EXPECT_OK(send_command("iobp clear"));
+}
+
 TEST_F(IpcServerTest, WatchpointAndPortArgumentsAreNotGuessed) {
   for (char const* command :
        {"wp add 0x4000 0", "wp add 0x4000 65536", "wp add 0x4000 1z",
