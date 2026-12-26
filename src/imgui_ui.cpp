@@ -90,7 +90,6 @@ extern t_CRTC CRTC;
 extern t_PSG PSG;
 extern t_drive driveA;
 extern t_drive driveB;
-extern byte* pbRAM;
 extern byte* memmap_ROM[256];
 extern bool g_debug;
 extern byte bit_values[];

@@ -373,7 +373,7 @@ bool video_load_rgba_thumbnail(const std::string& path,
   return true;
 }
 
-// Called from direct_flip_a() and swscale_blit_a() to capture the current frame
+// Called from gpu_present() and sdlr_present() to capture the current frame
 void video_serve_window_screenshot() {
   std::string wss_path;
   {

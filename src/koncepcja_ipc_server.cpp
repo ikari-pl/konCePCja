@@ -63,7 +63,6 @@ extern t_GateArray GateArray;
 
 extern t_drive driveA;
 
-// Key tables are in cpc_key_tables.h (shared with autotype.cpp)
 // g_headless (declared in koncepcja.h) is true when running without a window
 // (offscreen/dummy SDL or --headless); the 'gui' IPC command reports it.
 
