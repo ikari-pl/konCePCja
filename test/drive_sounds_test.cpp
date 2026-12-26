@@ -10,6 +10,7 @@
 #include "drive_sounds.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <string>
 
