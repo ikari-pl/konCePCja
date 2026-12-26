@@ -24,12 +24,15 @@ class AsicViewerTest : public testing::Test {
     pbRegisterPage = reg_page_;
   }
 
+  // A machine a later test runs writes to the page.
+  void TearDown() override { pbRegisterPage = saved_page_; }
+
   static void TearDownTestSuite() {
     delete[] reg_page_;
     reg_page_ = nullptr;
-    pbRegisterPage = nullptr;
   }
 
+  byte* const saved_page_ = pbRegisterPage;
   static byte* reg_page_;
 };
 

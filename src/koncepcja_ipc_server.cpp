@@ -2138,7 +2138,23 @@ struct Client {
   bool done = false;  // close the connection
   ServerClock::time_point idle_deadline;
 
-  bool has_line() const { return buffer.find('\n') != std::string::npos; }
+  // Where the first line ends, or npos. Only bytes not looked at before are
+  // searched: searching a long line from its start at every read costs its
+  // length squared.
+  std::size_t line_end() {
+    std::size_t const nl = buffer.find('\n', searched_);
+    searched_ = nl == std::string::npos ? buffer.size() : nl;
+    return nl;
+  }
+  bool has_line() { return line_end() != std::string::npos; }
+  // Takes n bytes (npos = all) off the front of the buffer.
+  void drop(std::size_t n) {
+    buffer.erase(0, n);
+    searched_ = 0;
+  }
+
+ private:
+  std::size_t searched_ = 0;  // no newline before this offset
 };
 
 // Sends all of `reply`. The client socket is non-blocking, so a reply larger
@@ -2193,15 +2209,15 @@ bool read_input(Client& c, const std::atomic<bool>& running) {
   if (r.status != net::IoStatus::kOk) return false;
   c.idle_deadline = ServerClock::now() + kClientIdleTimeout;
   c.buffer.append(reinterpret_cast<const char*>(buf), r.bytes);
-  std::size_t nl = c.buffer.find('\n');
+  std::size_t nl = c.line_end();
   if (c.discarding_line) {
     if (nl == std::string::npos) {
-      c.buffer.clear();
+      c.drop(std::string::npos);
       return true;
     }
-    c.buffer.erase(0, nl + 1);
+    c.drop(nl + 1);
     c.discarding_line = false;
-    nl = c.buffer.find('\n');
+    nl = c.line_end();
   }
   // The line is measured, not the buffer: its newline may already be here.
   if ((nl == std::string::npos ? c.buffer.size() : nl) <= kMaxLineBytes)
@@ -2213,7 +2229,7 @@ bool read_input(Client& c, const std::atomic<bool>& running) {
   }
   if (!send_reply(c.socket, "ERR 400 line-too-long\n", running)) c.done = true;
   c.discarding_line = nl == std::string::npos;
-  c.buffer.erase(0, c.discarding_line ? nl : nl + 1);
+  c.drop(c.discarding_line ? nl : nl + 1);
   return true;
 }
 
@@ -2232,10 +2248,10 @@ void serve_client(Client& c, const Dispatch& dispatch,
       return;
     }
   }
-  std::size_t const nl = c.buffer.find('\n');
+  std::size_t const nl = c.line_end();
   if (nl == std::string::npos) return;
   std::string line = c.buffer.substr(0, nl);
-  c.buffer.erase(0, nl + 1);
+  c.drop(nl + 1);
   run_line(c, std::move(line), dispatch, running);
 }
 }  // namespace
@@ -2262,7 +2278,7 @@ void KoncepcjaIpcServer::run() {
     std::vector<net::Socket> waiting;
     bool line_ready = false;
     if (clients.size() < kMaxClients) waiting.push_back(listening.socket);
-    for (const Client& c : clients) {
+    for (Client& c : clients) {
       waiting.push_back(c.socket);
       line_ready = line_ready || c.has_line();
     }

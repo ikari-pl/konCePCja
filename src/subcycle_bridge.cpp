@@ -606,6 +606,9 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   }
   // Physical RAM the user asked for; the board's own default is 128K.
   b.machine.set_ram_size(static_cast<size_t>(CPC.ram_size) * 1024);
+  // The Machine outlives a rebuild: a Silicon Disc the last one had must go
+  // when it is off now, or its banks stay in place of the RAM there.
+  if (!g_silicon_disc.enabled) b.machine.enable_silicon_disc(false);
   if (!b.machine.build(b.rom.data(), b.rom.size())) {
     LOG_ERROR("subcycle engine: cannot load system ROM "
               << rom_file << " (" << b.rom.size() << " bytes)");

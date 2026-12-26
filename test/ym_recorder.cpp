@@ -313,13 +313,15 @@ TEST_F(YmRecorderTest, SongNameInHeader) {
 // The file is written at stop(): when it cannot be, stop() says why
 // (beads-vtww) instead of leaving the caller to believe it was saved.
 TEST_F(YmRecorderTest, StopReportsAFileItCannotWrite) {
-  fs::path const dir = tmp_dir_ / "gone";
-  fs::create_directories(dir);
-  std::string const path = (dir / "lost.ym").string();
+  std::string const path = tmp_path("lost.ym");
+  std::ofstream(path) << "old";
   ASSERT_TRUE(recorder_.start(path).empty());
   uint8_t regs[14] = {};
   recorder_.capture_frame(regs, true);
-  fs::remove_all(dir);  // the directory goes away mid-recording
+  // Mid-recording a folder takes the name. (The open file's own folder cannot
+  // go away on Windows.)
+  fs::remove(path);
+  fs::create_directory(path);
   EXPECT_EQ(recorder_.stop(), 1u);
   EXPECT_FALSE(recorder_.error().empty());
   EXPECT_TRUE(recorder_.has_error());
