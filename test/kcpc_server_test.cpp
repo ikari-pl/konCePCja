@@ -225,7 +225,7 @@ bool not_served_by(int port, std::uint32_t pid) {
   TestClient late(port);
   if (!late.connected() || !late.hello(1)) return true;
   Frame frame;
-  if (!late.receive(frame, 500)) return true;
+  if (!late.receive(frame)) return true;
   if (frame.header.opcode != static_cast<std::uint16_t>(Opcode::kHello) ||
       frame.status() != Status::kOk) {
     return true;
