@@ -434,6 +434,24 @@ TEST_F(ConfigurationTest, loadConfigurationWithValidContent) {
   }
 }
 
+TEST_F(ConfigurationTest, ASecondFileLeavesNothingOfTheFirstBehind) {
+  t_CPC cpc;
+  std::ofstream(getTmpFilename(0))
+      << "[file]\n"
+         "fmt02=First,40,1,9,2,82,229,193,198,194,199,195,200,196,201,197\n"
+         "fmt03=Second,40,1,9,2,82,229,193,198,194,199,195,200,196,201,197\n"
+         "mru_disk_00=/games/one.dsk\n";
+  std::ofstream(getTmpFilename(1)) << "[file]\n";
+  loadConfiguration(cpc, getTmpFilename(0));
+  ASSERT_EQ("Second", disk_format[3].label);
+  ASSERT_EQ(1u, cpc.mru_disks.size());
+
+  loadConfiguration(cpc, getTmpFilename(1));
+  for (int i = 2; i < 8; ++i) EXPECT_EQ("", disk_format[i].label) << i;
+  EXPECT_TRUE(cpc.mru_disks.empty());
+  EXPECT_EQ("178K Data Format", disk_format[0].label);
+}
+
 // TODO(cpitrat): test about every value in conf ?
 TEST_F(ConfigurationTest, loadConfigurationWithInvalidValues) {
   std::ofstream configFile(getTmpFilename(0));

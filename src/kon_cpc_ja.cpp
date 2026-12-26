@@ -4150,6 +4150,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       conf.getIntValue("peripheral", "serial_backend", 0));
 
   int iFmt = FIRST_CUSTOM_DISK_FORMAT;
+  // None may stay from a configuration loaded before.
+  std::fill(disk_format + iFmt, disk_format + MAX_DISK_FORMAT, t_disk_format{});
   for (int i = iFmt; i < MAX_DISK_FORMAT;
        i++) {  // loop through all user definable disk formats
     char chFmtId[14];
@@ -4171,6 +4173,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
 
   // Load MRU (recent files) lists
   for (const RecentList& list : kRecentLists) {
+    (CPC.*list.files).clear();
     for (int i = 0; i < t_CPC::MRU_MAX; i++) {
       std::string val = conf.getStringValue("file", recent_key(list, i), "");
       if (!val.empty()) (CPC.*list.files).push_back(std::move(val));
