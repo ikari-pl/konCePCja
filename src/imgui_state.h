@@ -68,6 +68,9 @@ struct ImGuiUIState {
 
   // Options dialog state
   t_CPC old_cpc_settings;
+  // The same for two values that live outside t_CPC.
+  unsigned char options_old_crtc_type = 0;
+  bool options_old_m4_enabled = false;
   // The M4's folder and ROM slot as edited: the board gets them on Apply or
   // Save, with the restart they need.
   std::string options_m4_sd_path;

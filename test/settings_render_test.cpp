@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "argparse.h"
 #include "configuration.h"
 #include "headless_imgui.h"
 #include "hw_views.h"
@@ -16,6 +17,7 @@
 #include "imgui_internal.h"
 #include "imgui_state.h"
 #include "imgui_ui.h"
+#include "imgui_ui_host.h"
 #include "ipc_mru.h"
 #include "koncepcja.h"
 #include "m4board.h"
@@ -28,6 +30,7 @@ extern t_CRTC CRTC;
 extern video_plugin* vid_plugin;
 extern byte* memmap_ROM[256];
 extern bool g_config_loaded;
+extern CapriceArgs args;
 
 namespace {
 
@@ -228,6 +231,48 @@ TEST_F(SettingsRenderTest, CancelSavesTheRecentFileLoadedMeanwhile) {
 
   loadConfiguration(CPC, "");  // the baseline and the file of no session
   g_config_loaded = was_loaded;
+}
+
+TEST_F(SettingsRenderTest, ASaveThatCannotWriteTheFileIsSaid) {
+  bool const was_loaded = g_config_loaded;
+  std::string const file = args.cfgFilePath;
+  // A folder of that name: nothing can be written there.
+  std::filesystem::path const cfg = dir_ / "folder.cfg";
+  std::filesystem::create_directories(cfg);
+  args.cfgFilePath = cfg.string();
+  g_config_loaded = true;
+  unsigned int const limit = CPC.limit_speed;
+  press_in_tab("Limit Speed");
+
+  imgui_state.toasts.clear();
+  press("Save");
+  ASSERT_FALSE(imgui_state.toasts.empty());
+  EXPECT_NE(std::string::npos,
+            imgui_state.toasts.back().message.find("folder.cfg"));
+  EXPECT_NE(limit, CPC.limit_speed) << "in use all the same";
+
+  args.cfgFilePath = file;
+  g_config_loaded = was_loaded;
+}
+
+// A client's `config set` while Settings is open is not an edit to undo.
+TEST_F(SettingsRenderTest, CancelLeavesWhatAClientSetMeanwhile) {
+  g_m4board.enabled = false;
+  CRTC.crtc_type = 0;
+  press("Cancel");
+  imgui_state.show_options = true;
+  draw(3);
+  g_m4board.enabled = true;
+  CRTC.crtc_type = 2;
+  CPC.ram_size = 256;
+  ImGuiUiHost host;
+  host.settings_baseline_set(SettingsNumber::M4Enabled, 1);
+  host.settings_baseline_set(SettingsNumber::CrtcType, 2);
+  host.settings_baseline_set(SettingsNumber::RamSize, 256);
+  press("Cancel");
+  EXPECT_TRUE(g_m4board.enabled);
+  EXPECT_EQ(2, CRTC.crtc_type);
+  EXPECT_EQ(256u, CPC.ram_size);
 }
 
 TEST_F(SettingsRenderTest, ClosingLeavesABreakpointStopAlone) {

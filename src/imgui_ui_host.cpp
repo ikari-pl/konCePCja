@@ -263,15 +263,31 @@ void ImGuiUiHost::settings_baseline_set_scr_window(unsigned scr_window) {
   }
 }
 
-void ImGuiUiHost::settings_baseline_set_stereo_width(unsigned percent) {
-  if (imgui_state.show_options) {
-    imgui_state.old_cpc_settings.snd_stereo_width = percent;
-  }
-}
-
-void ImGuiUiHost::settings_baseline_set_channel_b(unsigned percent) {
-  if (imgui_state.show_options) {
-    imgui_state.old_cpc_settings.snd_channel_b = percent;
+void ImGuiUiHost::settings_baseline_set(SettingsNumber which, int value) {
+  if (!imgui_state.show_options) return;
+  t_CPC& old = imgui_state.old_cpc_settings;
+  auto const number = static_cast<unsigned>(value);
+  switch (which) {
+    case SettingsNumber::Model:
+      old.model = number;
+      break;
+    case SettingsNumber::CrtcType:
+      imgui_state.options_old_crtc_type = static_cast<unsigned char>(value);
+      break;
+    case SettingsNumber::RamSize:
+      old.ram_size = number;
+      break;
+    case SettingsNumber::M4Enabled:
+      imgui_state.options_old_m4_enabled = value != 0;
+      break;
+    case SettingsNumber::StereoWidth:
+      old.snd_stereo_width = number;
+      break;
+    case SettingsNumber::ChannelB:
+      old.snd_channel_b = number;
+      break;
+    case SettingsNumber::Count:
+      break;
   }
 }
 

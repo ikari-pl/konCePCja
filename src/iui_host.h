@@ -41,6 +41,18 @@ enum class FileDialogAction : std::uint8_t;
 // toast helpers is a zero-cost cast — but we don't pull in imgui_ui.h
 // here, so headless TUs don't grow an ImGui dependency.  Keep this in
 // sync if the underlying enum gains a new level.
+// The numbers Settings ▸ Cancel puts back that something else can change while
+// the dialog is open.
+enum class SettingsNumber : std::uint8_t {
+  Model,
+  CrtcType,
+  RamSize,
+  M4Enabled,
+  StereoWidth,
+  ChannelB,
+  Count
+};
+
 enum class UiToastLevel : std::uint8_t {
   Info = 0,
   Success = 1,
@@ -126,8 +138,7 @@ class IUiHost {
   // into that baseline so Cancel does not silently revert it.
   virtual void settings_baseline_set_kbd_layout(const std::string& /*name*/) {}
   virtual void settings_baseline_set_scr_window(unsigned /*scr_window*/) {}
-  virtual void settings_baseline_set_stereo_width(unsigned /*percent*/) {}
-  virtual void settings_baseline_set_channel_b(unsigned /*percent*/) {}
+  virtual void settings_baseline_set(SettingsNumber /*which*/, int /*value*/) {}
 
   // -- Main-loop requests (main thread) — beads-cv2.6 -----------------
   // Host chords (Cmd/Ctrl+K, O, S) and menu items the UI owns.

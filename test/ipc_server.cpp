@@ -2513,6 +2513,31 @@ TEST_F(IpcServerTest, SettingsCancelKeepsTheMixAClientSet) {
   CPC.snd_channel_b = saved_centre;
 }
 
+TEST_F(IpcServerTest, SettingsCancelKeepsTheMachineAClientChose) {
+  ImGuiUIState const saved = imgui_state;
+  unsigned char const saved_crtc = CRTC.crtc_type;
+  bool const saved_m4 = g_m4board.enabled;
+  unsigned int const saved_ram = CPC.ram_size;
+
+  ipc_drain_input();
+  imgui_state.show_options = true;
+  imgui_state.options_old_crtc_type = 0;
+  imgui_state.options_old_m4_enabled = false;
+  imgui_state.old_cpc_settings.ram_size = 128;
+  EXPECT_OK(send_command("config set crtc_type 2"));
+  EXPECT_OK(send_command("config set m4board 1"));
+  EXPECT_OK(send_command("config set ram_size 256"));
+  ipc_drain_input();
+  EXPECT_EQ(2, imgui_state.options_old_crtc_type);
+  EXPECT_TRUE(imgui_state.options_old_m4_enabled);
+  EXPECT_EQ(256u, imgui_state.old_cpc_settings.ram_size);
+
+  imgui_state = saved;
+  CRTC.crtc_type = saved_crtc;
+  g_m4board.enabled = saved_m4;
+  CPC.ram_size = saved_ram;
+}
+
 TEST_F(IpcServerTest, MemFindHex) {
   // Write a known pattern at 0x1000
   send_command("mem write 0x1000 DEADBEEF");

@@ -4031,12 +4031,10 @@ void capture_pointer(bool capture) {
 
 void imgui_render_options() {
   static bool first_open = true;
-  static unsigned char old_crtc_type = 0;
   // The window's size when Options opened: what Cancel restores when the old
   // scale was Fit, which has no size of its own to recompute.
   static int old_win_w = 0;
   static int old_win_h = 0;
-  static bool old_m4_enabled = false;
   static std::string old_m4_sd_path;
   static int old_m4_rom_slot = 0;
   static bool old_symbiface = false;
@@ -4069,7 +4067,7 @@ void imgui_render_options() {
           (SDL_GetWindowFlags(mainSDLWindow) & SDL_WINDOW_FULLSCREEN) ? 0 : 1;
     }
     imgui_state.old_cpc_settings = CPC;
-    old_crtc_type = CRTC.crtc_type;
+    imgui_state.options_old_crtc_type = CRTC.crtc_type;
     old_win_w = 0;
     old_win_h = 0;
     // Fullscreen reports the display size, and Cancel with the old scale at
@@ -4079,7 +4077,7 @@ void imgui_render_options() {
         !koncpc_main_window_is_fullscreen().value_or(CPC.scr_window == 0)) {
       SDL_GetWindowSize(mainSDLWindow, &old_win_w, &old_win_h);
     }
-    old_m4_enabled = g_m4board.enabled;
+    imgui_state.options_old_m4_enabled = g_m4board.enabled;
     old_m4_sd_path = g_m4board.sd_root_path;
     old_m4_rom_slot = g_m4board.rom_slot;
     imgui_state.options_m4_sd_path = old_m4_sd_path;
@@ -5232,8 +5230,9 @@ void imgui_render_options() {
   const bool needs_restart = options_needs_restart(
       imgui_state.old_cpc_settings.model, CPC.model,
       imgui_state.old_cpc_settings.ram_size, CPC.ram_size,
-      imgui_state.old_cpc_settings.keyboard, CPC.keyboard, old_m4_enabled,
-      g_m4board.enabled, m4_setup_changed, serial_config_changed);
+      imgui_state.old_cpc_settings.keyboard, CPC.keyboard,
+      imgui_state.options_old_m4_enabled, g_m4board.enabled, m4_setup_changed,
+      serial_config_changed);
   const ImVec4 kWarn(0.95f, 0.75f, 0.2f, 1.0f);
 
   // Say so before it happens, rather than rebooting under the user. A restart
@@ -5302,15 +5301,22 @@ void imgui_render_options() {
       capture_pointer(CPC.joystick_emulation == JoystickEmulation::Mouse);
     }
     if (save_to_file) {
-      koncpc_save_live_configuration(getConfigurationFilename(true));
-      // Options▸Save is a deliberate persist of printer/scr_window — refresh
-      // the intent snapshot so cleanExit / MRU write-backs do not undo it.
-      koncpc_capture_config_intent();
+      std::string const file = getConfigurationFilename(true);
+      if (koncpc_save_live_configuration(file)) {
+        // Options▸Save is a deliberate persist of printer/scr_window — refresh
+        // the intent snapshot so cleanExit / MRU write-backs do not undo it.
+        koncpc_capture_config_intent();
+      } else {
+        imgui_toast_error("Could not save the settings to " +
+                          koncpc_config_save_target(file) +
+                          "; they last until you quit");
+      }
     }
     koncpc_mru_forget_deferred();
     // Auto-START only on Save, and only when M4 was just enabled, so a
     // manual "Stop" in the UI stays effective.
-    if (save_to_file && g_m4board.enabled && !old_m4_enabled &&
+    if (save_to_file && g_m4board.enabled &&
+        !imgui_state.options_old_m4_enabled &&
         !g_m4board.sd_root_path.empty() && !g_m4_http.is_running()) {
       g_m4_http.start(CPC.m4_http_port, CPC.m4_bind_ip);
     }
@@ -5355,10 +5361,10 @@ void imgui_render_options() {
         old_win_h > 0) {
       SDL_SetWindowSize(mainSDLWindow, old_win_w, old_win_h);
     }
-    CRTC.crtc_type = old_crtc_type;
+    CRTC.crtc_type = imgui_state.options_old_crtc_type;
     if (subcycle::Machine* m = subcycle_bridge_machine())
-      m->set_crtc_type(static_cast<uint8_t>(old_crtc_type));
-    g_m4board.enabled = old_m4_enabled;
+      m->set_crtc_type(static_cast<uint8_t>(imgui_state.options_old_crtc_type));
+    g_m4board.enabled = imgui_state.options_old_m4_enabled;
     restore_toggle_values(kPeripheralToggles, old_peripheral_toggles,
                           kPeripheralToggleCount);
     edited_serial_config = old_serial_config;
