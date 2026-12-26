@@ -568,8 +568,6 @@ std::optional<std::string> koncpc_connect_ipc(
     // The whole window, chrome included, as the next present draws it.
     const std::string& path = parts[2];
     if (!ipc_is_safe_path(path)) return "ERR 403 path-traversal-blocked\n";
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
     std::uint64_t const before = video_window_screenshots_taken();
     video_request_window_screenshot(path);
     auto const deadline =

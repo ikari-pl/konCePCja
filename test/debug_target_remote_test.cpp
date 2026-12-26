@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,7 @@
 #include "koncepcja.h"
 #include "remote_session.h"
 #include "symfile.h"
+#include "video_host.h"
 #include "z80_view.h"
 
 extern t_z80regs z80;
@@ -1307,6 +1309,27 @@ TEST(ConnectIpc, ScreenshotRefusesAPathOutOfTheWorkingFolder) {
             "ERR 403 path-traversal-blocked\n");
   EXPECT_EQ(koncpc_connect_ipc({"screenshot", "window", path}, {}),
             "ERR 403 path-traversal-blocked\n");
+}
+
+// The present that serves the request has no picture to write here.
+TEST(ConnectIpc, AWindowScreenshotThatFailsKeepsTheOldFile) {
+  std::filesystem::path const path =
+      std::filesystem::temp_directory_path() / "koncpc-connect-old.png";
+  std::ofstream(path) << "old";
+  std::atomic<bool> answered{false};
+  std::thread present([&] {
+    while (!answered) {
+      video_serve_window_screenshot();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+  EXPECT_EQ(koncpc_connect_ipc({"screenshot", "window", path.string()}, {}),
+            "ERR 500 write-failed\n");
+  answered = true;
+  present.join();
+  EXPECT_TRUE(std::filesystem::exists(path));
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
 }
 
 // `reg set` sends the named register and nothing else, even when it already
