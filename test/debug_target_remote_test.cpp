@@ -2007,7 +2007,15 @@ TEST_F(DebugTargetRemoteTest, TheAddFormsKeepTheirTextUntilTheCoreTookIt) {
     devtools_.sym_refuse = Status::kNotController;
   }
   const char* const sym_window = "Symbols (0)###SymbolTable";
-  ASSERT_TRUE(click_item(gui, dt, sym_window, "Addr##addsym"));
+  // The form moves when the table arrives: click once it has.
+  ASSERT_TRUE(soon([&] {
+    gui.frame(render);
+    std::shared_ptr<const remote::DebugSymbols> const s =
+        target_->symbol_table();
+    return s != nullptr && s->known;
+  }));
+  ASSERT_TRUE(
+      soon([&] { return click_item(gui, dt, sym_window, "Addr##addsym"); }));
   type_text(gui, dt, "8000");
   ASSERT_TRUE(click_item(gui, dt, sym_window, "Name##addsym"));
   type_text(gui, dt, "entry");
