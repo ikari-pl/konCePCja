@@ -126,6 +126,8 @@ class IUiHost {
   // into that baseline so Cancel does not silently revert it.
   virtual void settings_baseline_set_kbd_layout(const std::string& /*name*/) {}
   virtual void settings_baseline_set_scr_window(unsigned /*scr_window*/) {}
+  virtual void settings_baseline_set_stereo_width(unsigned /*percent*/) {}
+  virtual void settings_baseline_set_channel_b(unsigned /*percent*/) {}
 
   // -- Main-loop requests (main thread) — beads-cv2.6 -----------------
   // Host chords (Cmd/Ctrl+K, O, S) and menu items the UI owns.

@@ -2477,6 +2477,32 @@ TEST_F(IpcServerTest, AChangeThatThrowsPutsTheRunStateBack) {
   g_emu_paused.store(saved_emu_paused);
 }
 
+TEST_F(IpcServerTest, SettingsCancelKeepsTheMixAClientSet) {
+  bool const saved_open = imgui_state.show_options;
+  t_CPC const saved_old = imgui_state.old_cpc_settings;
+  unsigned int const saved_width = CPC.snd_stereo_width;
+  unsigned int const saved_centre = CPC.snd_channel_b;
+  auto const cancelled = [] {
+    ipc_drain_input();  // what the main loop does once per frame
+    const t_CPC& old = imgui_state.old_cpc_settings;
+    return std::make_pair(old.snd_stereo_width, old.snd_channel_b);
+  };
+
+  ipc_drain_input();
+  imgui_state.show_options = true;
+  imgui_state.old_cpc_settings.snd_stereo_width = 100;
+  imgui_state.old_cpc_settings.snd_channel_b = 90;
+  EXPECT_OK(send_command("config set stereo_width 30"));
+  EXPECT_EQ(std::make_pair(30u, 90u), cancelled());
+  EXPECT_OK(send_command("config set channel_b 60"));
+  EXPECT_EQ(std::make_pair(30u, 60u), cancelled());
+
+  imgui_state.show_options = saved_open;
+  imgui_state.old_cpc_settings = saved_old;
+  CPC.snd_stereo_width = saved_width;
+  CPC.snd_channel_b = saved_centre;
+}
+
 TEST_F(IpcServerTest, MemFindHex) {
   // Write a known pattern at 0x1000
   send_command("mem write 0x1000 DEADBEEF");

@@ -263,6 +263,18 @@ void ImGuiUiHost::settings_baseline_set_scr_window(unsigned scr_window) {
   }
 }
 
+void ImGuiUiHost::settings_baseline_set_stereo_width(unsigned percent) {
+  if (imgui_state.show_options) {
+    imgui_state.old_cpc_settings.snd_stereo_width = percent;
+  }
+}
+
+void ImGuiUiHost::settings_baseline_set_channel_b(unsigned percent) {
+  if (imgui_state.show_options) {
+    imgui_state.old_cpc_settings.snd_channel_b = percent;
+  }
+}
+
 // -- Main-loop requests ----------------------------------------------
 
 void ImGuiUiHost::toggle_command_palette() { g_command_palette.toggle(); }

@@ -32,6 +32,8 @@ class ImGuiUiHost final : public IUiHost {
   void request_fullscreen(unsigned scr_window) override;
   void settings_baseline_set_kbd_layout(const std::string& name) override;
   void settings_baseline_set_scr_window(unsigned scr_window) override;
+  void settings_baseline_set_stereo_width(unsigned percent) override;
+  void settings_baseline_set_channel_b(unsigned percent) override;
 
   void toggle_command_palette() override;
   void request_file_dialog(FileDialogAction action) override;

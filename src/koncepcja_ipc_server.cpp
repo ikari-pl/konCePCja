@@ -378,6 +378,14 @@ void ipc_publish_host_keymap(const std::string& layout,
   g_ipc_keymap.resources_path = resources_path;
 }
 
+// What `config set` made of the two Settings ▸ Audio values, for the baseline
+// of an open Settings dialog, which only the main thread may touch. -1: no
+// news.
+namespace {
+std::atomic<int> g_ipc_set_stereo_width{-1};
+std::atomic<int> g_ipc_set_channel_b{-1};
+}  // namespace
+
 // Window state — the main window's live geometry, published by the drain
 // every frame so `config get window|fullscreen` can answer without touching
 // SDL or CPC.* from the IPC thread — and the fullscreen staging: a `config
@@ -856,7 +864,9 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
       (width ? CPC.snd_stereo_width : CPC.snd_channel_b) =
           static_cast<unsigned int>(v);
     });
-    return changed ? IpcConfigStatus::Ok : IpcConfigStatus::NotIdle;
+    if (!changed) return IpcConfigStatus::NotIdle;
+    (width ? g_ipc_set_stereo_width : g_ipc_set_channel_b).store(v);
+    return IpcConfigStatus::Ok;
   }
   if (key == "m4_sd_path") {
     g_m4board.sd_root_path = value;
@@ -976,6 +986,10 @@ void ipc_drain_input() {
       ui_host().settings_baseline_set_kbd_layout(*name);
     }
   }
+  if (int const v = g_ipc_set_stereo_width.exchange(-1); v >= 0)
+    ui_host().settings_baseline_set_stereo_width(static_cast<unsigned>(v));
+  if (int const v = g_ipc_set_channel_b.exchange(-1); v >= 0)
+    ui_host().settings_baseline_set_channel_b(static_cast<unsigned>(v));
   {
     std::optional<int> fullscreen;
     // A request the menu, F2 or the Options checkbox posted this frame is
