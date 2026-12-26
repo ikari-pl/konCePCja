@@ -42,7 +42,7 @@ typedef struct video_plugin {
 
   /* Second phase of flip: renders floating ImGui viewports and swaps the
      window. Runs after audio push so the 30-60ms stall doesn't starve the audio
-     queue. Null for SDL_Renderer, headless, and non-ImGui GL plugins. */
+     queue. Null for the SDL_Renderer and headless plugins. */
   void (*flip_b)(video_plugin* t);
 } video_plugin;
 

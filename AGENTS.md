@@ -26,6 +26,7 @@ src/
 ├── imgui_ui.cpp       # Dear ImGui interface (topbar, options, menus)
 ├── devtools_ui.cpp    # DevTools windows (disassembly, memory, breakpoints…)
 ├── koncepcja_ipc_server.cpp  # TCP IPC server for external debugging
+├── ipc_commands_*.cpp # the text IPC commands, one file per `help` category
 ├── telnet_console.cpp # TCP text console — mirrors CPC output, injects keyboard
 ├── kcpc/              # KCPC binary frontend server (port 6545): codec, threads, host seam
 ├── net_socket.cpp     # the socket shim the KCPC server, text IPC and M4 web server and downloads use (the one #ifdef _WIN32 for them)
@@ -66,13 +67,13 @@ written by people and is kept when the guides are regenerated.
 - **Gate Array** — Palette, screen mode, ROM banking, interrupt generation
 - **CRTC** — Types 0-3 (HD6845S, UM6845R, MC6845, AMS40489)
 - **PPI 8255** — Keyboard matrix, PSG control, tape motor
-- **PSG AY-3-8912** — 3-channel sound + envelope generator. Output stage (`src/subcycle/psg_output.h`): the AY's measured volume curve (`kPsgDac`), A left, C right, B both, resampled from 1 MHz to 44.1 kHz with band-limited steps
+- **PSG AY-3-8912** — 3-channel sound + envelope generator. Output stage (`src/subcycle/psg_output.h`): the AY's measured volume curve (`kPsgDac`), A left, C right, B both (`psg_mix()`; `[sound] stereo_width` and `channel_b` move them), resampled from 1 MHz to 44.1 kHz with band-limited steps
 - **FDC uPD765A** — Floppy disk controller with standard/extended DSK support
 - **ASIC (6128+)** — Plus-specific features: DMA, programmable raster, sprites
 
 ### Peripheral Expansions
-- **Digiblaster** — Printer port 8-bit DAC, linear. `subcycle::Machine` reads the printer latch (`printer_peek`) at each 1 MHz PSG step and adds `(latch − 128) × kPsgFullScale / 128` (one PSG channel's full swing) to the LEFT channel (`docs/hardware/printer-device.md` §3)
-- **AmDrum (Cheetah)** — 8-bit DAC on port `&FFxx` (the "uncontested" I/O space where all upper address bits are high). Same linear mix as the Digiblaster, LEFT channel (`docs/hardware/amdrum-device.md`)
+- **Digiblaster** — Printer port 8-bit DAC, linear. `subcycle::Machine` reads the printer latch (`printer_peek`) at each 1 MHz PSG step and adds `(latch − 128) × kPsgFullScale / 128` (one PSG channel's full swing) to both channels (`docs/hardware/printer-device.md` §3)
+- **AmDrum (Cheetah)** — 8-bit DAC on port `&FFxx` (the "uncontested" I/O space where all upper address bits are high). Same linear mix as the Digiblaster, both channels (`docs/hardware/amdrum-device.md`)
 - **Dobbertin SmartWatch** — Dallas DS1216 phantom RTC in upper ROM socket. Intercepts ROM reads using a 64-bit recognition pattern sent via address lines A0 (data) and A2 (mode). Returns BCD-encoded host system time via data bit D0
 - **AMX Mouse** — Joystick port mouse on keyboard matrix row 9. Direction bits pulse LOW for one "mickey" per deselect/reselect cycle of row 9. Uses monostable reset tracking
 - **Symbiface II** — Multi-function expansion board:
@@ -369,7 +370,7 @@ Tune `KoncepcjaIPC(timeout=5.0)` if the machine is slow.
 3. Use `EmulatorRunner` as a context manager — it cleans up the process even on
    exception.
 4. If the test exercises a threaded-only path, gate it with `ipc.is_threaded()`
-   and skip (return `True`) in headless mode.
+   and return `SKIPPED` in headless mode, never `True`: a skip is not a pass.
 
 #### Testing the restart vectors: use a prepared ROM, not `mem write`
 
@@ -424,7 +425,7 @@ nc localhost 6544
 - **Output (AMSDOS)**: Hooks TXT_OUTPUT (&BB5A) — when the Z80 PC hits this firmware vector, register A (the character) is pushed to a lock-free SPSC ring buffer, drained to the TCP client by the server thread.
 - **Output (CP/M)**: Hooks BDOS entry (PC=0x0005) — when C=2 (C_WRITE), register E (the character) is captured. Works automatically alongside the firmware hook.
 - **Input**: Received bytes are buffered and fed to AutoTypeQueue each frame. ANSI escape sequences are mapped to CPC keys (arrows, ESC, DEL, TAB).
-- **Connection model**: Single client at a time (new connection replaces existing, once its first bytes are not a web request, or after 300 ms of saying nothing). Port probes forward up to +10 if 6544 is taken.
+- **Connection model**: Single client at a time (new connection replaces existing, once its first bytes are not a web request, or after 300 ms of saying nothing). When 6544 is taken it tries up to 6553, then lets the system pick a port.
 
 ### ANSI escape mapping
 
@@ -449,7 +450,7 @@ nc localhost 6544
 ## KCPC Binary Server
 
 A binary server for out-of-process frontends on **port 6545** (probes forward
-to 6554; read `ports.binary` from the startup manifest, never assume it). Up
+to 6554, then lets the system pick; read `ports.binary` from the startup manifest, never assume it). Up
 to 8 loopback clients at once; one holds `CONTROL`. Full wire specification:
 [docs/protocol/kcpc-binary-v1.md](docs/protocol/kcpc-binary-v1.md) and
 [docs/protocol/fb-ring-v1.md](docs/protocol/fb-ring-v1.md).
@@ -767,6 +768,7 @@ run_tier=0        # 0=auto (Fast; drops to Wake while any breakpoint/watchpoint/
 
 [video]
 scr_scale=2       # Window size: 0=fit, 1=1x, 2=1.5x, 3=2x, 4=3x
+text_size=100     # Text and controls in per cent, on top of the display scale: 100-200
 scr_style=1       # Rendering style (0-21, see --list-plugins)
 scr_window=1      # 1 = windowed, 0 = fullscreen (IPC `config fullscreen` has opposite polarity).
 vsync=1           # 1=VSYNC (default, required on VRR displays). 0=MAILBOX/IMMEDIATE on the main

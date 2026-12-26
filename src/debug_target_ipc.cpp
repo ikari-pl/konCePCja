@@ -14,7 +14,11 @@
 #include <vector>
 
 #include "debug_target_remote.h"
+#include "ipc_args_testable.h"
+#include "stringutils.h"
 #include "user_export_dir.h"
+
+using stringutils::lower;
 
 namespace remote {
 
@@ -155,50 +159,6 @@ std::string bp_entry_text(const kcpc::BpEntry& e) {
   return out;
 }
 
-std::string lower(std::string text) {
-  for (char& c : text) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return text;
-}
-
-// The tail of a core `bp add` / `wp add` / `iobp add` line: `if <expr>` and
-// `pass <N>` in either order (the keywords in any case; the expression runs
-// to `pass` or the end), and the other words, for the caller. False on a
-// pass count that is not a number.
-struct AddTail {
-  std::string condition;
-  std::uint32_t pass = 0;
-  std::vector<std::string> words;
-};
-
-bool parse_add_tail(const std::vector<std::string>& args, std::size_t from,
-                    bool pass_ends_expr, AddTail& out) {
-  bool in_expr = false;
-  for (std::size_t i = from; i < args.size(); ++i) {
-    std::string const kw = lower(args[i]);
-    if (kw == "if") {
-      in_expr = true;
-      continue;
-    }
-    if (kw == "pass" && i + 1 < args.size() && (pass_ends_expr || !in_expr)) {
-      std::optional<unsigned long> const n = parse_core_number(args[i + 1]);
-      if (!n || *n > kcpc::kMaxBpPassCount) return false;
-      out.pass = static_cast<std::uint32_t>(*n);
-      in_expr = false;
-      ++i;
-      continue;
-    }
-    if (in_expr) {
-      if (!out.condition.empty()) out.condition += ' ';
-      out.condition += args[i];
-    } else {
-      out.words.push_back(args[i]);
-    }
-  }
-  return true;
-}
-
 // " edit=1", or " edit=0" when this frontend may not edit the core's lists
 // (`remote dbg state` says why).
 std::string edit_flag(DebugTarget& target) {
@@ -280,11 +240,17 @@ std::string list_ipc(DebugTarget& target,
     if (!a || *a > 0xFFFF) return kListUsage;
     addr = static_cast<std::uint16_t>(*a);
   }
-  AddTail tail;
-  // `bp` and `wp` end an expression at `pass`, as the core does; `iobp`
-  // takes the rest of the line after `if`, and has no pass count.
-  if (!parse_add_tail(args, 3, kind != kcpc::BpKind::kIo, tail)) {
-    return "ERR 400 bad-args\n";
+  // `iobp` has no pass count: its expression takes the rest of the line.
+  ipc_args::AddClauses const tail =
+      ipc_args::split_add_clauses(args, 3, kind != kcpc::BpKind::kIo);
+  std::uint32_t pass = 0;
+  if (tail.pass) {
+    std::optional<unsigned long> const n = parse_core_number(*tail.pass);
+    if (!n || *n > kcpc::kMaxBpPassCount) return "ERR 400 bad-args\n";
+    pass = static_cast<std::uint32_t>(*n);
+  }
+  if (tail.has_if && tail.condition.empty()) {
+    return "ERR 400 bad-expr: empty condition\n";
   }
   if (sub == "del") {
     if (kind == kcpc::BpKind::kIo && !shorthand && !tail.words.empty()) {
@@ -305,7 +271,7 @@ std::string list_ipc(DebugTarget& target,
   entry.kind = kind_byte;
   entry.addr = addr;
   entry.condition = tail.condition;
-  entry.pass_count = tail.pass;
+  entry.pass_count = pass;
   if (kind == kcpc::BpKind::kExec) {
     if (!tail.words.empty()) return "ERR 400 bad-args\n";
   } else if (kind == kcpc::BpKind::kWatch) {

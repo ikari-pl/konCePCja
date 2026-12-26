@@ -37,8 +37,13 @@ bool portA_input(const ppi_state* p) { return (p->control & 0x10) != 0; }
 bool portB_input(const ppi_state* p) {
   return p->plus || (p->control & 0x02) != 0;
 }
-bool portC_lower_input(const ppi_state* p) { return (p->control & 0x01) != 0; }
-bool portC_upper_input(const ppi_state* p) { return (p->control & 0x08) != 0; }
+// Nor an input on Port C, which it always drives.
+bool portC_lower_input(const ppi_state* p) {
+  return !p->plus && (p->control & 0x01) != 0;
+}
+bool portC_upper_input(const ppi_state* p) {
+  return !p->plus && (p->control & 0x08) != 0;
+}
 
 // Port B status read: VSYNC is OR'd in live from the CRTC each read.
 uint8_t read_portB(const ppi_state* p, bool vsync, bool rdata) {
@@ -65,10 +70,9 @@ uint8_t read_portC(const ppi_state* p) {
   return v;
 }
 
-// Apply a new Port C latch value: refresh the tape-motor sense (bit 4 — the
-// legacy core and the schematics agree: PC4 = motor relay, PC5 = write data)
-// when the upper half is an output. (The AY-bus republish happens in ppi_tick
-// each cycle.)
+// Apply a new Port C latch value: refresh the tape-motor sense (bit 4: PC4 is
+// the motor relay, PC5 the write data) when the upper half is an output. (The
+// AY-bus republish happens in ppi_tick each cycle.)
 void portC_latched(ppi_state* p) {
   if (!portC_upper_input(p)) p->tape_motor = (p->portC & 0x10) != 0;
 }
@@ -113,7 +117,10 @@ void ppi_write(ppi_state* p, uint8_t port, uint8_t val) {
       if (val & 0x80) {  // mode-set: reconfigure directions, clear latches
         p->control = val;
         // An 8255 clears its latches here; the ASIC keeps them.
-        if (!p->plus) p->portA = p->portB = p->portC = 0;
+        if (!p->plus) {
+          p->portA = p->portB = p->portC = 0;
+          portC_latched(p);  // the motor relay drops with its latch
+        }
       } else {  // bit set/reset on one Port C bit
         const uint8_t bit = (val >> 1) & 0x07;
         if (val & 0x01)
@@ -149,6 +156,8 @@ void ppi_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
       out->ay.bc1 = (p->portC & 0x40) != 0;
       if (!portA_input(p))
         out->ay.da = p->portA;  // Port A output → present data to AY
+      else if (p->portC & 0x80)
+        out->ay.da = 0xFF;  // the AY listens and nobody drives: floats high
       else if (in->dma.ay_drive)
         out->ay.da = in->dma.held_da;  // one hop until the PSG can reply
     }

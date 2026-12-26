@@ -45,11 +45,9 @@ part of the mouse lives above the hw layer, like every host-input
 concern): the host hands the Device whole mickeys and a button mask —
 `amx_feed(dev, dx_mickeys, dy_mickeys, buttons)` (buttons bit0 = left,
 bit1 = middle, bit2 = right, SDL order; the Device does the CPC mapping).
-`amx_set_plugged` gates everything. The bridge drains the legacy
-`g_amx_mouse` accumulator each frame, so the existing SDL event plumbing,
-config flag (`input`/`amx_mouse`) and UI checkbox feed the sub-cycle
-Device unchanged (the same benign cross-thread pattern the legacy hooks
-already rely on).
+`amx_set_plugged` gates everything. The bridge drains the
+`g_amx_mouse` accumulator (`src/amx_mouse.cpp`), which the SDL and IPC mouse
+events fill, once a frame.
 
 ## 4. State
 

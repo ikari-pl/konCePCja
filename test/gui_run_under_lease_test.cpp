@@ -11,9 +11,12 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+
 #include "imgui_state.h"
 #include "imgui_ui.h"
 #include "imgui_ui_testable.h"
+#include "keyboard.h"
 #include "koncepcja.h"
 #include "m4board_http.h"
 
@@ -111,6 +114,31 @@ TEST_F(GuiRunUnderLeaseTest, AnM4ResumeIsNotLostToAnothersLease) {
   g_m4_http.drain_pending();
   other.restore_run_state();
   EXPECT_FALSE(CPC.paused) << "the web interface's resume was dropped";
+}
+
+// Its other half: a lease on a running machine is no pause to resume from.
+TEST_F(GuiRunUnderLeaseTest, AnM4PauseUnderAnothersLeasePauses) {
+  CpcPauseLease other;
+  g_m4_http.pending_pause_toggle.store(true);
+  g_m4_http.drain_pending();
+  other.restore_run_state();
+  EXPECT_TRUE(cpc_stopped()) << "the web interface's pause was dropped";
+}
+
+// A key pressed while another actor borrows the machine is typed.
+TEST_F(GuiRunUnderLeaseTest, AKeyPressedUnderAnothersLeaseIsNotLost) {
+  std::atomic<byte> matrix[16];
+  for (auto& row : matrix) row = 0xFF;
+  constexpr CPCScancode kKeyA = 0x85;  // row 8, bit 5
+  KeyboardSupportMode const saved = CPC.keyboard_support_mode;
+  CPC.keyboard_support_mode = KeyboardSupportMode::Direct;
+  CpcPauseLease other;
+  applyKeypress(kKeyA, matrix, true);
+  EXPECT_NE(0xFF, matrix[8].load()) << "the press was dropped";
+  applyKeypress(kKeyA, matrix, false);
+  EXPECT_EQ(0xFF, matrix[8].load());
+  CPC.keyboard_support_mode = saved;
+  other.restore_run_state();
 }
 
 // A stop that comes after the deferred Run stands: the latest request wins.

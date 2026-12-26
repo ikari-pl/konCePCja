@@ -49,9 +49,10 @@ half of C) can be independently input or output, set by the control register.
   - bit 1: **Port B** direction — 1 = input
   - bit 0: **Port C lower** (bits 0..3) — 1 = input
   - **Side effect** (real 8255): a mode-set command **clears all output latches**
-    (portA = portB = portC = 0). Modeled. The 6128+ ASIC's PPI (`ppi_set_plus`)
-    keeps them, and its Port B reads the inputs even when set as an output: the two
-    tests CRTC-detection code uses to tell a Plus.
+    (portA = portB = portC = 0), so the tape motor stops too. The 6128+ ASIC's PPI
+    (`ppi_set_plus`) keeps them, and its Port B reads the inputs even when set as an
+    output: the two tests CRTC-detection code uses to tell a Plus. Its Port C is always
+    an output.
   - CPC firmware programs **0x82** = Port A output, Port B input, Port C output.
 
 - **bit 7 = 0 — bit set/reset (BSR)**: set or clear one bit of Port C.
@@ -65,7 +66,10 @@ half of C) can be independently input or output, set by the control register.
   next AY bus operation (`ay.da`). Writing Port A alone does not pulse BDIR/BC1; the
   AY only acts when Port C carries a control code (§5).
 - **Input**: the value last driven by the AY on `ay.da` (used to read AY registers
-  and the keyboard — see §5).
+  and the keyboard — see §5). Port A itself drives nothing then, and `ay.da` floats at
+  &FF. On the Plus, where a mode-set leaves Port C alone, a program that turns Port A
+  into an input with BDIR and BC1 still 1 makes the AY latch register &FF, which is
+  none, and reads &FF until it selects another (Arnold V specs).
 
 ### Port B — status inputs (read-only on the CPC)
 

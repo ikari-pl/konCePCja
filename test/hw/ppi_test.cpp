@@ -61,12 +61,21 @@ constexpr uint8_t kCfg = 0x82;  // Port A output, Port B input, Port C output
 TEST(Ppi, ControlConfiguresAndClearsLatches) {
   PpiRig rig;
   make_ppi(rig);
-  io_write(rig, 2, 0x3F);  // stuff Port C
+  io_write(rig, 3, kCfg);
+  io_write(rig, 2, 0x3F);  // stuff Port C, motor on
+  board_tick(&rig.board);  // a latch reaches the wires on the next tick
+  ASSERT_TRUE(rig.board.bus.tape.motor);
   io_write(rig, 3, kCfg);  // mode-set → clears all latches
+  board_tick(&rig.board);
   PpiRegs r{};
   ppi_peek(&rig.dev, &r);
   EXPECT_EQ(r.control, kCfg);
   EXPECT_EQ(r.portC, 0x00) << "mode-set clears the output latches (real 8255)";
+  EXPECT_EQ(r.tape_motor, 0) << "the motor relay goes with its latch";
+  EXPECT_FALSE(rig.board.bus.tape.motor);
+  PpiAyLines lines{};
+  ppi_fast_lines(&rig.dev, &lines);
+  EXPECT_EQ(lines.tape_motor, 0);
 }
 
 // The two PPI tests CRTC-detection code runs to tell a 6128+ from the rest.
@@ -82,6 +91,13 @@ TEST(Ppi, PlusKeepsLatchesAndAlwaysReadsPortBInputs) {
     EXPECT_EQ(io_read(rig, 2), 0x0F);
     io_write(rig, 3, 0x82);
     EXPECT_EQ(io_read(rig, 2), plus ? 0x0F : 0x00);
+
+    // Port C as an input: the ASIC's is always an output.
+    io_write(rig, 3, 0x8B);
+    io_write(rig, 2, 0x15);
+    EXPECT_EQ(io_read(rig, 2), plus ? 0x15 : 0x2F);
+    EXPECT_EQ(rig.board.bus.tape.motor, plus);
+    io_write(rig, 2, 0x00);
 
     const uint8_t live = io_read(rig, 1);
     io_write(rig, 3, 0x80);  // Port B as an output

@@ -558,6 +558,21 @@ int flux_scp_revolutions(const uint8_t* scp, size_t len) {
   return scp_geometry(scp, len, &g) == 0 ? g.revs : 0;
 }
 
+int flux_scp_info(const uint8_t* scp, size_t len, FluxScpInfo* out) {
+  ScpGeom g;
+  if (scp_geometry(scp, len, &g) != 0) return 0;
+  *out = FluxScpInfo{scp[0x0B] + 1u, g.cyls, g.revs,
+                     static_cast<uint8_t>(g.legacy ? 1 : 0)};
+  return 1;
+}
+
+uint32_t flux_scp_track_offset(const uint8_t* scp, const FluxScpInfo* info,
+                               int cyl) {
+  if (cyl < 0 || cyl >= kMaxCyls) return 0;
+  const size_t slot = static_cast<size_t>(info->legacy ? cyl : cyl * 2);
+  return rd32(scp + kTlutOff + (4 * slot));
+}
+
 int flux_scp_cylinders(const uint8_t* scp, size_t len) {
   ScpGeom g;
   return scp_geometry(scp, len, &g) == 0 ? g.cyls : 0;

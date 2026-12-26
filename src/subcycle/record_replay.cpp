@@ -1,5 +1,5 @@
 /* record_replay.cpp — see record_replay.h. Deterministic input record/replay
- * for the sub-cycle CPC (Gate B2, beads-icz0). */
+ * for the sub-cycle CPC. */
 
 #include "record_replay.h"
 

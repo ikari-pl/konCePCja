@@ -20,7 +20,7 @@ A *frontend* is a separate process that shows and drives the emulated CPC: a
 remote copy of the ImGui GUI (`--connect`, phase 5), a test script, a tool.
 The text IPC cannot serve one, for three reasons:
 
-- it talks to one client at a time;
+- it runs one command at a time, so a client that waits holds up the others;
 - it never sends anything unasked, so a client has to poll (`wait bp`) to
   learn that a breakpoint fired;
 - every byte of memory travels as two ASCII hex digits.
@@ -79,7 +79,8 @@ stepping, symbols, and input.
 
 - TCP, bound to the loopback address `127.0.0.1` only.
 - Default port **6545**. If it is taken the server tries the next one, up to
-  6554, exactly like the text IPC does from 6543. The text IPC and the telnet
+  6554, exactly like the text IPC does from 6543; with all of them taken it
+  lets the system pick a port. The text IPC and the telnet
   console probe through the same numbers, so on a machine with a stale
   instance 6545 may belong to another server. **Never assume the port.**
 - The startup manifest gains a line under `ports:` and `manifest_version`
@@ -207,7 +208,7 @@ text.
 | 5 | `UNKNOWN_OPCODE` | Not implemented by this server | stays open |
 | 6 | `BAD_PAYLOAD` | Payload too short or a field has an invalid value | stays open |
 | 7 | `NOT_CONTROLLER` | The request changes the machine and the client is an observer | stays open |
-| 8 | `BUSY` | The runner did not go idle in time, another pause lease kept the machine, or a step is already in progress (a client's, the text IPC's or the DevTools') | stays open |
+| 8 | `BUSY` | The runner did not go idle in time, another pause lease kept the machine, or a step is already in progress (a client's, the text IPC's or the DevTools'), or the typing queue is full (`TEXT`) | stays open |
 | 9 | `OUT_OF_RANGE` | Address, length, bank or index outside what exists | stays open |
 | 10 | `TOO_LARGE` | The reply would exceed the frame limit | stays open |
 | 11 | `NOT_PRESENT` | The hardware is not fitted (ASIC on a 6128, a mouse that is off) | stays open |
@@ -1012,8 +1013,9 @@ DevTools):
 `u32 cause_request`.
 
 **`EVT_RESET` (`0x8003`)** — the CPC was reset, or a snapshot was loaded
-into it (`SNAPSHOT_LOAD`): either way what a client shows is another
-program's, and it re-reads. `u64 frame`, `u32 cause_client`,
+into it, by `SNAPSHOT_LOAD`, the text IPC, the GUI or a session replay:
+either way what a client shows is another program's, and it re-reads.
+`u64 frame`, `u32 cause_client`,
 `u32 cause_request`.
 
 **`EVT_FRAME` (`0x8004`)** — a frame completed. `u64 frame`, `u64 fb_seq`.
@@ -1510,8 +1512,11 @@ is never `BUSY`.
   releases exactly those, so a dropped connection never leaves a key held
   down. It does not release keys another source holds: a client that only
   debugs must not let go of a key the user is holding by disconnecting. Text
-  already queued by `TEXT` is typed to its end.
-- **`TEXT` (`0x0402`)** — controller. Request: `str text`. Queued on the
+  already queued by `TEXT` is typed to its end. A key it leaves down (`~+SHIFT~`
+  with no `~-SHIFT~`) is then released too, also when the queued text is
+  cleared before it is typed.
+- **`TEXT` (`0x0402`)** — controller. Request: `str text`, then an
+  optional `u8 flags` (0 when left out). Queued on the
   `AutoTypeQueue`, with the same `~KEY~` tokens as the text IPC's
   `input type` (`~RETURN~`, `~+SHIFT~` and `~-SHIFT~` to hold and release a
   key, `~PAUSE 50~` for frames, ...; `~~` is skipped). Reply: `u32 pending`,
@@ -1520,12 +1525,17 @@ is never `BUSY`.
   keyboard cannot type is skipped and counts as none. The typing takes
   emulated time, a few frames a character; `pending` of an empty `TEXT`
   says how much is left.
+  - `flags` bit 0: drop what is queued first, whoever queued it. With an
+    empty `text` it cancels the typing. A key being typed is let go; one held
+    with `~+KEY~` is not (`KEYS_RELEASE`).
+  - `BUSY` when the queue has no room for the text: it holds up to 262144
+    actions, hours of typing. `~PAUSE n~` takes 1 to 180000 frames, an hour.
   - The text is bytes, one character each: ASCII. It is not quoted or
     unquoted (the text IPC strips one pair of wrapping quotes; this port
     types what it is given).
   - `BAD_PAYLOAD` for a payload that is too short and for text the queue does
     not parse: an unknown `~KEY~` token or an unclosed `~`. The message says
-    which, and nothing of that request was queued.
+    which. After any refusal nothing was queued or dropped.
 - **`MOUSE` (`0x0403`)** — controller. Request: `i16 dx`, `i16 dy`,
   `u8 buttons` (bit 0 left, bit 1 middle, bit 2 right), `u8 flags` (bit 0:
   `buttons` is valid). Reply: empty. Staged and applied by
@@ -1681,7 +1691,8 @@ moved name, as an entry `SYM_DEL` could never reach.)
   `u64 generation`, `u32 loaded` (the symbols the file held). Its symbols are
   added to the table as one change; breakpoints and entry points in the file
   are ignored, as `sym load` ignores them. `NOT_FOUND` when the file cannot
-  be opened; `BAD_PAYLOAD` for an empty path or one that still has a `..` in
+  be opened; `BAD_PAYLOAD` for a path that is no regular file, a file above
+  16 MB, an empty path or one that still has a `..` in
   it once it is normalised, the rule of [Media](#media).
 
 `generation` grows with every change of the table and is the value
@@ -1829,7 +1840,8 @@ of [Media](#media).
   `snapshot_save_machine()` on the live machine, under a pause lease; the run
   state is put back. It needs the controller role because it writes a file
   on the core's machine, not because it changes the CPC. `NOT_FOUND` when
-  the directory does not exist, `BAD_PAYLOAD` when the path is a directory,
+  the directory does not exist, `BAD_PAYLOAD` when the path is there and is
+  no regular file,
   `INTERNAL` when the file could not be written (the message says so).
 - **`SNAPSHOT_LOAD` (`0x0901`)** — controller. Request: `u8 flags` (bit 0:
   stay paused afterwards), 3 reserved bytes, `str path`. Reply: `stamp`.
@@ -1852,8 +1864,8 @@ of [Media](#media).
 
 The keys and values are the text IPC's `config get|set`, spelled the same:
 `model`, `crtc_type`, `crtc_info`, `ram_size`, `silicon_disc`, `m4board`,
-`m4_sd_path`, `m4_rom_slot`, `kbd_layout`, `kbd_layouts`, `fullscreen`,
-`window`, `file`. Carrying them as strings keeps one list of keys in one
+`m4_sd_path`, `m4_rom_slot`, `stereo_width`, `channel_b`, `kbd_layout`,
+`kbd_layouts`, `fullscreen`, `window`, `file`. Carrying them as strings keeps one list of keys in one
 place instead of a second, numbered copy that would drift: both servers call
 `ipc_config_get()`, `ipc_config_set()` and `ipc_config_apply()`
 (`src/koncepcja_ipc_server.h`), and the text IPC only formats what they
@@ -1872,13 +1884,14 @@ return.
   `str value`. Reply: `u8 effect` (0 = applied now, 1 = applied on the next
   frame, 2 = staged, needs `CONFIG_APPLY`), 3 reserved bytes. `NOT_FOUND`
   for an unknown key, or one that can only be read; `BAD_PAYLOAD` for a
-  value the key rejects, with the reason as the message. It runs under a
+  value the key rejects, with the reason as the message (for `m4_sd_path`, a
+  path that leads out through `..`; an empty one is no folder). It runs under a
   pause lease, whatever the key: `crtc_type` and `silicon_disc` change the
   machine.
 
   | Key | Effect |
   |-----|--------|
-  | `crtc_type`, `silicon_disc`, `m4_sd_path` | 0, applied now |
+  | `crtc_type`, `silicon_disc`, `m4_sd_path`, `stereo_width`, `channel_b` | 0, applied now |
   | `kbd_layout`, `fullscreen` | 1, the main loop applies it on its next frame |
   | `model`, `ram_size`, `m4board` | 2, staged |
 
@@ -2313,7 +2326,8 @@ Recorded so a reviewer can disagree with one without reading the rest.
     the same defect.
 40. **Input takes no pause lease and has no stamp** (slice 6). It changes
     host state the runner samples at a frame boundary, never the machine,
-    so it is never `BUSY` and never pauses anything.
+    so it never pauses anything, and is `BUSY` only for `TEXT` to a full
+    queue.
 41. **`TEXT` counts key actions, not characters** (slice 6). The design
     said "characters now queued". The queue holds actions, a token is one
     of them, and characters the CPC cannot type are dropped before they are

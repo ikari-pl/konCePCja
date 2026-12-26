@@ -1,7 +1,6 @@
 #include "disk_format.h"
 
 #include <algorithm>
-#include <cctype>
 #include <map>
 #include <string>
 #include <utility>
@@ -12,6 +11,7 @@
 #include "log.h"
 #include "mfm_encode.h"  // mfm_tracks_from_dsk
 #include "slotshandler.h"
+#include "stringutils.h"
 #include "subcycle_bridge.h"
 
 extern t_drive driveA;
@@ -26,25 +26,16 @@ static const std::map<std::string, int> builtin_format_names = {
     {"vendor", 1},
 };
 
-namespace {
-std::string to_lower(const std::string& s) {
-  std::string out = s;
-  std::transform(out.begin(), out.end(), out.begin(),
-                 [](unsigned char c) { return std::tolower(c); });
-  return out;
-}
-}  // namespace
-
 int disk_format_index_by_name(const std::string& name) {
   if (name.empty()) return -1;
-  auto it = builtin_format_names.find(to_lower(name));
+  auto it = builtin_format_names.find(stringutils::lower(name));
   if (it != builtin_format_names.end()) return it->second;
 
   // Also allow matching by full label (case-insensitive prefix match).
-  std::string const lower_name = to_lower(name);
+  std::string const lower_name = stringutils::lower(name);
   for (int i = 0; i < MAX_DISK_FORMAT; i++) {
     if (disk_format[i].label.empty()) continue;
-    std::string const lower_label = to_lower(disk_format[i].label);
+    std::string const lower_label = stringutils::lower(disk_format[i].label);
     if (lower_label.find(lower_name) == 0) return i;
   }
   return -1;

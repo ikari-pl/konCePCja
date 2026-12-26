@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <vector>
 
 #include "hw/board.h"
@@ -64,6 +65,24 @@ TEST(AmxMouse, DrivesRow9LinesOnlyWhilePluggedAndSelected) {
   EXPECT_EQ(lines & (1 << 3), 0) << "right direction bit LOW";
   EXPECT_EQ(lines & (1 << 4), 0) << "left button -> Fire2 LOW";
   EXPECT_NE(lines & (1 << 0), 0) << "no vertical motion";
+}
+
+TEST(AmxMouse, EachDirectionAndButtonHasItsOwnLine) {
+  struct Input {
+    int dx, dy;
+    uint8_t buttons;  // SDL order: 1 left, 2 middle, 4 right
+    int low;          // the one line that must be low
+  };
+  for (const Input& i :
+       {Input{0, -1, 0, 0}, Input{0, 1, 0, 1}, Input{-1, 0, 0, 2},
+        Input{1, 0, 0, 3}, Input{0, 0, 1, 4}, Input{0, 0, 4, 5},
+        Input{0, 0, 2, 6}}) {
+    AmxRig rig;
+    make_rig(rig);
+    amx_set_plugged(&rig.dev, 1);
+    amx_feed(&rig.dev, i.dx, i.dy, i.buttons);
+    EXPECT_EQ(select_row(rig, 9), 0xFF & ~(1 << i.low)) << "line " << i.low;
+  }
 }
 
 TEST(AmxMouse, OneMickeyPerDeselectReselectCycle) {

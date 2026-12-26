@@ -18,6 +18,8 @@ std::string join(const std::vector<std::string>& v, std::string_view delim);
 
 // Strips any leading and trailing occurrences of `c`.
 std::string trim(std::string_view s, char c);
+// `s` without the blanks and line ends around it.
+std::string trim(std::string_view s);
 
 std::string lower(std::string_view s);
 std::string upper(std::string_view s);
@@ -31,8 +33,5 @@ std::string replace(std::string s, std::string_view search,
 // Prefers '/' over '\\'; a path with no separator yields dirname "./".
 void splitPath(std::string_view path, std::string& dirname,
                std::string& filename);
-
-// Case-insensitive "str1 < str2" (strict weak ordering for sorting).
-bool caseInsensitiveCompare(std::string_view str1, std::string_view str2);
 
 }  // namespace stringutils

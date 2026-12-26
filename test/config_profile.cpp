@@ -111,6 +111,21 @@ TEST_F(ConfigProfileTest, DeleteBuiltinFails) {
   EXPECT_NE(err, "");
 }
 
+// A profile saved under a built-in's name hides the built-in.
+TEST_F(ConfigProfileTest, DeletingAnOverrideBringsTheBuiltinBack) {
+  unsigned int const model = CPC.model;
+  unsigned int const ram_size = CPC.ram_size;
+  CPC.model = 2;
+  CPC.ram_size = 128;
+  ASSERT_EQ(mgr_.save("cpc464"), "");
+  EXPECT_EQ(mgr_.remove("cpc464"), "");
+  EXPECT_EQ(mgr_.load("cpc464"), "");
+  EXPECT_EQ(CPC.model, 0u);
+  EXPECT_NE(mgr_.remove("cpc464"), "");
+  CPC.model = model;
+  CPC.ram_size = ram_size;
+}
+
 TEST_F(ConfigProfileTest, InvalidNameRejected) {
   EXPECT_NE(mgr_.remove(""), "");
   EXPECT_NE(mgr_.remove("foo bar"), "");

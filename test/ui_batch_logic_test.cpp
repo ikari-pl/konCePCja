@@ -41,6 +41,22 @@ TEST(DebugStepControls, RunPauseSaysWhatAClickWillDo) {
                debug_step_controls(true, false, false).run_pause_label);
 }
 
+TEST(DebugStepControls, AGreyedOutStepSaysToPauseFirst) {
+  auto const says_pause = [](const char* tooltip) {
+    return std::string(tooltip).find("Pause first (F5)") != std::string::npos;
+  };
+  DebugStepControls const running = debug_step_controls(false, false, true);
+  DebugStepControls const paused = debug_step_controls(true, false, true);
+  DebugStepControls const walking = debug_step_controls(false, true, true);
+  for (auto const tooltip : {&DebugStepControls::step_in_tooltip,
+                             &DebugStepControls::step_over_tooltip,
+                             &DebugStepControls::step_out_tooltip}) {
+    EXPECT_TRUE(says_pause(running.*tooltip));
+    EXPECT_FALSE(says_pause(paused.*tooltip));
+    EXPECT_FALSE(says_pause(walking.*tooltip)) << "the walk ends on its own";
+  }
+}
+
 TEST(DebugStepControls, CompactLabelsForTheDisassemblyMenuBar) {
   DebugStepControls const c = debug_step_controls(true, false, true);
   EXPECT_STREQ("In", c.step_in_label);
@@ -174,6 +190,19 @@ TEST(OptionsButtonRow, TooltipsSaySaveWritesTheFileAndApplyDoesNot) {
   EXPECT_NE(std::string::npos, save.find("config file"));
 }
 
+TEST(TextSize, APercentageBetweenTwoSizesShowsTheNearest) {
+  EXPECT_EQ("100%", text_size_label(text_size_index(100)));
+  EXPECT_EQ("125%", text_size_label(text_size_index(130)));
+  EXPECT_EQ("200%", text_size_label(text_size_index(200)));
+}
+
+TEST(DevToolsConfinedHint, OnlyWaylandKeepsTheWindowsInside) {
+  EXPECT_NE(nullptr, devtools_confined_hint("wayland"));
+  EXPECT_EQ(nullptr, devtools_confined_hint("x11"));
+  EXPECT_EQ(nullptr, devtools_confined_hint("cocoa"));
+  EXPECT_EQ(nullptr, devtools_confined_hint(nullptr));
+}
+
 TEST(OptionsRevertPlan, CancelResizesTheWindowBackWhenScaleWasPreviewed) {
   OptionsRevertPlan const plan =
       options_revert_plan(3, 1, 1, 1, "keymap_us.map", "keymap_us.map");
@@ -238,7 +267,6 @@ TEST(OptionsRevertSettings, ANewCpcHoldsNoLeftovers) {
   t_CPC* const cpc = new (memory) t_CPC;
   EXPECT_EQ(0u, cpc->model);
   EXPECT_FALSE(cpc->phazer_pressed);
-  EXPECT_FALSE(cpc->scr_is_ogl);
   EXPECT_FALSE(cpc->snd_ready);
   EXPECT_EQ(0u, cpc->driveA.zip_index);
   EXPECT_EQ(nullptr, cpc->InputMapper);
@@ -254,6 +282,9 @@ TEST(OptionsRevertSettings, UndoesEditsAndLeavesTheRestOfTheMachineAlone) {
   saved.crtc_type = -1;
   saved.joysticks = 1;
   t_CPC live = saved;
+  EXPECT_EQ(100u, live.snd_stereo_width) << "a machine with no config";
+  live.snd_stereo_width = 0;
+  live.snd_channel_b = 50;
   live.model = 3;
   live.scr_tube = 1;
   live.crtc_type = 2;
@@ -269,6 +300,8 @@ TEST(OptionsRevertSettings, UndoesEditsAndLeavesTheRestOfTheMachineAlone) {
   EXPECT_EQ(0u, live.scr_tube);
   EXPECT_EQ(-1, live.crtc_type);
   EXPECT_EQ(1, live.joysticks);
+  EXPECT_EQ(100u, live.snd_stereo_width);
+  EXPECT_EQ(100u, live.snd_channel_b);
   EXPECT_NE(saved.paused, live.paused);
   EXPECT_EQ("new.dsk", live.driveB.file);
   EXPECT_EQ("new.rom", live.rom_file[5]) << "the window restores slots itself";

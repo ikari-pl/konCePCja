@@ -317,9 +317,6 @@ The FDC does not control the drive motor directly on the CPC. Instead:
 | Step time          | 3-12 ms      | Head movement per track (varies)|
 | Head settle time   | 15 ms        | After seek, before read/write   |
 
-The `max_track_size` in koncepcja.cfg (default 5990) reflects the usable
-bytes per track after accounting for gaps and sync fields.
-
 ## Further reading
 
 - **uPD765A datasheet** — Complete FDC register and command reference

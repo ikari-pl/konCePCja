@@ -1,10 +1,10 @@
 /* gate_array.h — the CPC Gate Array as a Device. See
  * docs/hardware/gate-array-device.md.
  *
- * First slice: the clock generator (÷4 CPU / ÷16 CRTC/PSG from the 16 MHz
- * master) and the 300 Hz raster interrupt (HSYNC line counter, VSYNC resync).
- * The WAIT µs quantiser and the register side (palette / mode / banking) land
- * in later slices.
+ * Generates the CPU, CRTC and PSG clocks (÷4, ÷16, ÷16 of the 16 MHz master)
+ * and /WAIT, fetches the display bytes, holds pens, inks, screen mode and ROM
+ * enables, and counts HSYNCs for the 300 Hz interrupt. The memory Device does
+ * the banking, the video Device the pixels.
  *
  * Caller-owned, no heap: allocate ga_state_size() bytes, hand them to
  * ga_init(). */
@@ -77,7 +77,7 @@ uint8_t ga_current_mode(const Device* dev);
  * models 0-2. */
 void ga_attach_asic(const Device* dev, const Device* asic);
 
-/* Clock-wake contract (Gate B6 wake scheduler): on cycles with no sync
+/* Clock-wake contract (Wake tier): on cycles with no sync
  * movement, no CPU I/O and no INT-ack, ga_tick's only state change is the ÷16
  * phase advance — its bus outputs are pure functions of that phase (clocks,
  * /WAIT, the two video-fetch slots), which the scheduler synthesizes verbatim.
@@ -85,7 +85,7 @@ void ga_attach_asic(const Device* dev, const Device* asic);
  * the divider lands exactly where a per-cycle run would have put it. */
 void ga_advance(const Device* dev, uint64_t skipped_cycles);
 
-/* --- Fast-tier batch engine (gate-array-device.md §batch, plan §4.5) ---
+/* --- Fast-tier batch engine (gate-array-device.md, "Batch contract") ---
  *
  * In the Fast tier the GA is edge-driven: the CRTC batch engine's timestamped
  * sync edges (crtc.h CrtcEdge) replace the per-cycle level sampling, CPU I/O

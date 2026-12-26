@@ -1,12 +1,12 @@
 // konCePCja — CRT Basic shader (Metal Shading Language source).
 //
-// Port of crt_frag_basic (GLSL) from src/video.cpp.  Adds barrel
+// Port of crt_frag_basic (GLSL) from src/video_host.cpp.  Adds barrel
 // distortion, per-scanline modulation, and an RGB phosphor mask.
 // Shares the fullscreen-triangle vertex shader with the passthrough
 // blit (same Y-flipped UV output, SDL_GPU top-left origin).
 //
 // Uniforms (fragment stage, buffer slot 0) — must match the layout
-// of the CrtBasicUniforms struct in src/video.cpp.
+// of the CrtUniforms struct in src/video_host.cpp.
 
 #include <metal_stdlib>
 using namespace metal;

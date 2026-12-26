@@ -42,11 +42,8 @@ struct probe_state {
 
   ProbeHit hit = {};  // hit.kind == PROBE_HIT_NONE → not latched
 
-  // Notify taps (trigger-out): one-cycle flag, independent of the halt latch.
-  uint16_t tap[4] = {};
-  uint8_t tap_count = 0;
-  uint16_t tap_hit_addr = 0;
-  uint8_t tap_hit = 0;
+  // Unused; it keeps the size of the version 1 blob.
+  uint8_t reserved[16] = {};
 };
 
 probe_state* self_of(void* self) { return static_cast<probe_state*>(self); }
@@ -62,7 +59,7 @@ void probe_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   (void)out;  // infinite input impedance: the probe never drives the bus
   probe_state* p = self_of(self);
 
-  // Fully idle: no breakpoints, watchpoints, IO breaks, taps, or latched hit.
+  // Fully idle: no breakpoints, watchpoints, IO breaks or latched hit.
   // There is nothing to detect and the probe drives nothing, so this is a pure
   // no-op — now and the edge latches stay frozen. That makes TICKING an idle
   // probe byte-identical to SKIPPING it, which lets the board drop the probe
@@ -158,9 +155,8 @@ void probe_reset(void* self) {
   p->prev_fetch = p->prev_mrd = p->prev_mwr = p->prev_iord = p->prev_iowr = 0;
 }
 
-// probe_state is pointer-free (the tap tables are uint16_t addresses, not
-// callbacks), so the whole struct is logical state. Prefix the mandated 1-byte
-// format version (device.h:38) like every other device.
+// probe_state is pointer-free, so the whole struct is logical state. Prefix the
+// mandated 1-byte format version (device.h:38) like every other device.
 size_t probe_save_size(const void* self) {
   (void)self;
   return sizeof(probe_state) + 1;
@@ -181,9 +177,7 @@ void probe_load(void* self, const void* buf) {
   p->exec_count = std::min<uint8_t>(p->exec_count, kMaxExec);
   p->watch_count = std::min<uint8_t>(p->watch_count, kMaxWatch);
   p->io_count = std::min<uint8_t>(p->io_count, kMaxIo);
-  p->tap_count = std::min<uint8_t>(p->tap_count, 4);
   clear_hit(p);
-  p->tap_hit = 0;
 }
 
 }  // namespace
@@ -216,17 +210,6 @@ int probe_add_exec(const Device* dev, uint16_t addr) {
   return 0;
 }
 
-int probe_del_exec(const Device* dev, uint16_t addr) {
-  probe_state* p = self_of(dev->self);
-  for (int i = 0; i < p->exec_count; ++i) {
-    if (p->exec[i] == addr) {
-      p->exec[i] = p->exec[--p->exec_count];
-      return 0;
-    }
-  }
-  return -1;
-}
-
 void probe_clear_exec(const Device* dev) { self_of(dev->self)->exec_count = 0; }
 
 int probe_list_exec(const Device* dev, uint16_t* out, int max) {
@@ -254,27 +237,8 @@ int probe_add_watch(const Device* dev, uint16_t addr, uint16_t len,
   return 0;
 }
 
-int probe_del_watch(const Device* dev, uint16_t addr) {
-  probe_state* p = self_of(dev->self);
-  for (int i = 0; i < p->watch_count; ++i) {
-    if (p->watch[i].addr == addr) {
-      p->watch[i] = p->watch[--p->watch_count];
-      return 0;
-    }
-  }
-  return -1;
-}
-
 void probe_clear_watch(const Device* dev) {
   self_of(dev->self)->watch_count = 0;
-}
-
-int probe_list_watch(const Device* dev, uint16_t* out, int max) {
-  probe_state const* p = self_of(dev->self);
-  int n = 0;
-  for (int i = 0; i < p->watch_count && n < max; ++i)
-    out[n++] = p->watch[i].addr;
-  return n;
 }
 
 int probe_add_io(const Device* dev, uint16_t value, uint16_t mask,
@@ -294,41 +258,7 @@ int probe_add_io(const Device* dev, uint16_t value, uint16_t mask,
   return 0;
 }
 
-int probe_del_io(const Device* dev, uint16_t value, uint16_t mask) {
-  probe_state* p = self_of(dev->self);
-  for (int i = 0; i < p->io_count; ++i) {
-    if (p->io[i].value == value && p->io[i].mask == mask) {
-      p->io[i] = p->io[--p->io_count];
-      return 0;
-    }
-  }
-  return -1;
-}
-
 void probe_clear_io(const Device* dev) { self_of(dev->self)->io_count = 0; }
-
-int probe_add_tap(const Device* dev, uint16_t addr) {
-  probe_state* p = self_of(dev->self);
-  for (int i = 0; i < p->tap_count; ++i)
-    if (p->tap[i] == addr) return -1;
-  if (p->tap_count >= 4) return -1;
-  p->tap[p->tap_count++] = addr;
-  return 0;
-}
-
-void probe_clear_taps(const Device* dev) {
-  probe_state* p = self_of(dev->self);
-  p->tap_count = 0;
-  p->tap_hit = 0;
-}
-
-int probe_tap_take(const Device* dev, uint16_t* addr) {
-  probe_state* p = self_of(dev->self);
-  if (!p->tap_hit) return 0;
-  p->tap_hit = 0;
-  if (addr != nullptr) *addr = p->tap_hit_addr;
-  return 1;
-}
 
 int probe_pending(const Device* dev, ProbeHit* out) {
   probe_state const* p = self_of(dev->self);
@@ -347,10 +277,7 @@ int probe_armed(const Device* dev) {
 int probe_active(const Device* dev) {
   // Broader than probe_armed(): a latched hit also keeps the probe live.
   // Matches probe_tick's idle predicate exactly — while this is 0 the tick is a
-  // no-op, so the board may skip it (recompose_active). Console taps no longer
-  // count: they fire from the machine's own fetch-edge check (service_taps),
-  // not the probe, so a tap-only machine keeps the probe dormant and Wake
-  // elision available.
+  // no-op, so the board may skip it (recompose_active).
   probe_state const* p = self_of(dev->self);
   return (p->exec_count || p->watch_count || p->io_count ||
           p->hit.kind != PROBE_HIT_NONE)

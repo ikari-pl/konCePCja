@@ -10,6 +10,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -62,6 +63,14 @@ class NullBackend : public SerialBackend {
   bool connected() const override { return true; }
   std::string name() const override { return "Null"; }
   std::string status() const override { return "Dropping all data"; }
+};
+
+// The plotter is a Device on the machine's own serial wire
+// (hw/plotter_hp7470a.cpp): no byte comes through here, this only names it.
+class PlotterBackend : public NullBackend {
+ public:
+  std::string name() const override { return "Plotter"; }
+  std::string status() const override { return "HP-GL ready"; }
 };
 
 // File backend (input/output files)
@@ -136,34 +145,6 @@ class HostSerialBackend : public SerialBackend {
 };
 #endif
 
-// Null modem backend (loopback between two instances)
-class NullModemBackend : public SerialBackend {
- public:
-  NullModemBackend();
-  ~NullModemBackend() override;
-
-  bool open() override;
-  void close() override;
-  bool is_open() const override { return open_; }
-
-  bool send(uint8_t byte) override;
-  bool has_data() const override;
-  uint8_t recv() override;
-
-  bool connected() const override { return open_; }
-  std::string name() const override { return "NullModem"; }
-  std::string status() const override;
-
-  void connect_peer(NullModemBackend* peer);
-  void disconnect_peer();
-
- private:
-  bool open_ = false;
-  NullModemBackend* peer_ = nullptr;
-  std::queue<uint8_t> rx_buffer_;
-  mutable std::mutex rx_mutex_;
-};
-
 // TCP socket backend (client mode)
 class TcpSocketBackend : public SerialBackend {
  public:
@@ -211,7 +192,9 @@ class TcpSocketBackend : public SerialBackend {
   uint16_t port_;
   int sockfd_ = -1;
   mutable std::atomic<State> state_{State::Disconnected};
-  mutable std::vector<uint8_t> rx_buffer_;
+  static constexpr std::size_t kRxAhead = 4096;
+  std::size_t rx_waiting() const;
+  mutable std::deque<uint8_t> rx_buffer_;
   mutable std::mutex rx_mutex_;
 };
 
@@ -310,34 +293,3 @@ extern SerialInterface g_serial_interface;
 
 // Global SI ROM manager
 extern SIRomManager g_si_rom;
-
-// Plotter backend - connects to HP-GL plotter
-class PlotterBackend : public SerialBackend {
- public:
-  PlotterBackend();
-  ~PlotterBackend() override;
-
-  bool open() override;
-  void close() override;
-  bool is_open() const override { return open_; }
-
-  bool send(uint8_t byte) override;
-  bool has_data() const override;
-  uint8_t recv() override;
-
-  bool connected() const override { return open_; }
-  std::string name() const override { return "Plotter"; }
-  std::string status() const override;
-
-  // Expose plotter for UI
-  class HpglPlotter* plotter() { return plotter_; }
-
- private:
-  bool open_ = false;
-  std::string cmd_buf_;  // Accumulates HP-GL bytes until command terminator
-  std::queue<uint8_t>
-      response_queue_;  // Queued response bytes (ENQ/OS;/OD; replies)
-  class HpglPlotter* plotter_ = nullptr;
-
-  void process_command();  // Called on ';', ':', '\r', '\n' in cmd_buf_
-};

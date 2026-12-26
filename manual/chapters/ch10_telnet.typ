@@ -65,6 +65,6 @@ The console is ideal for driving a CPC BASIC or CP/M session from a script or an
 SSH session, copying text in and out of the emulated machine, or watching its
 output without the graphical window. It pairs naturally with the IPC interface
 (Chapter 9): use IPC to set up the machine deterministically, then the telnet
-console to interact with it as text. Note that the port probes forward (up to
-+10) if 6544 is already taken, so the actual port is reported in the log on
-startup.
+console to interact with it as text. If port 6544 is already taken, the console
+tries the next ones up to 6553, then lets the system pick a free port. The log
+names the actual port on startup.

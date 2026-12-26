@@ -5,12 +5,16 @@
 
 #include "amdrum.h"
 #include "amx_mouse.h"
+#include "argparse.h"
 #include "drive_sounds.h"
 #include "file_size_limit.h"
+#include "imgui_state.h"
+#include "ipc_mru.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
 #include "m4board.h"
+#include "m4board_http.h"
 #include "serial_interface.h"
 #include "silicon_disc.h"
 #include "slotshandler.h"
@@ -24,10 +28,16 @@
 #endif
 #include <errno.h>
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
+#include <set>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 
 // TODO(cpitrat): Cleaner way to handle this
@@ -39,6 +49,7 @@ extern t_disk_format disk_format[8];
 extern t_CPC CPC;
 extern bool g_config_loaded;
 extern SerialConfig g_cfg_intent_serial;
+extern CapriceArgs args;  // the command line; only -c is set here
 
 class ConfigurationTest : public testing::Test {
  public:
@@ -424,6 +435,24 @@ TEST_F(ConfigurationTest, loadConfigurationWithValidContent) {
   }
 }
 
+TEST_F(ConfigurationTest, ASecondFileLeavesNothingOfTheFirstBehind) {
+  t_CPC cpc;
+  std::ofstream(getTmpFilename(0))
+      << "[file]\n"
+         "fmt02=First,40,1,9,2,82,229,193,198,194,199,195,200,196,201,197\n"
+         "fmt03=Second,40,1,9,2,82,229,193,198,194,199,195,200,196,201,197\n"
+         "mru_disk_00=/games/one.dsk\n";
+  std::ofstream(getTmpFilename(1)) << "[file]\n";
+  loadConfiguration(cpc, getTmpFilename(0));
+  ASSERT_EQ("Second", disk_format[3].label);
+  ASSERT_EQ(1u, cpc.mru_disks.size());
+
+  loadConfiguration(cpc, getTmpFilename(1));
+  for (int i = 2; i < 8; ++i) EXPECT_EQ("", disk_format[i].label) << i;
+  EXPECT_TRUE(cpc.mru_disks.empty());
+  EXPECT_EQ("178K Data Format", disk_format[0].label);
+}
+
 // TODO(cpitrat): test about every value in conf ?
 TEST_F(ConfigurationTest, loadConfigurationWithInvalidValues) {
   std::ofstream configFile(getTmpFilename(0));
@@ -489,7 +518,7 @@ TEST_F(ConfigurationTest, AnM4RomSlotThatIsNoneIsTheDefault) {
 }
 
 // Every key loadConfiguration reads, saveConfiguration must write back. Five
-// did not — vsync, run_tier, lightgun, silicon_disc and max_stack_size were
+// did not — vsync, run_tier, lightgun, silicon_disc and one more were
 // read at boot and then deleted by the next save, so setting any of them
 // silently reverted to the default. The MRU list auto-saves on every file
 // open, so "the next save" was one disk load away.
@@ -504,10 +533,11 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
              << "a_key_from_a_newer_build=keep me\n"
              << "[video]\n"
              << "vsync=0\n"
+             << "[sound]\n"
+             << "stereo_width=40\n"
+             << "channel_b=60\n"
              << "[input]\n"
-             << "lightgun=2\n"
-             << "[devtools]\n"
-             << "max_stack_size=99\n";
+             << "lightgun=2\n";
   configFile.close();
 
   t_CPC CPC[2];
@@ -525,15 +555,259 @@ TEST_F(ConfigurationTest, saveConfigurationPreservesEverySettingItReads) {
       << "lightgun was dropped";
   EXPECT_EQ(1, saved.getIntValue("system", "silicon_disc", 0))
       << "silicon_disc was dropped";
-  EXPECT_EQ(99, saved.getIntValue("devtools", "max_stack_size", 50))
-      << "max_stack_size was dropped";
+  EXPECT_EQ(40, saved.getIntValue("sound", "stereo_width", 100));
+  EXPECT_EQ(60, saved.getIntValue("sound", "channel_b", 100));
 
   // And the settings survive the full boot-edit-boot loop.
   loadConfiguration(CPC[1], getTmpFilename(1));
   EXPECT_EQ(0, CPC[1].scr_vsync);
-  EXPECT_EQ(99, CPC[1].devtools_max_stack_size);
   EXPECT_EQ(PhazerType::TrojanLightPhazer,
             static_cast<PhazerType::Value>(CPC[1].phazer_emulation));
+}
+
+// Every key a save writes, each off its default, and the file it makes, byte
+// for byte. A key that is only read, only written, or written in another form
+// changes this text. A new setting gets a line here.
+TEST_F(ConfigurationTest, EverySettingComesBackByteForByte) {
+  std::string const settings = R"([control]
+kbd_layout=keymap_fr.map
+[file]
+cart_path=/t/cart/
+dsk_path=/t/dsk/
+fmt02=Two,40,1,9,2,82,229,193,198,194,199,195,200,196,201,197
+fmt03=
+fmt04=
+fmt05=
+fmt06=
+fmt07=
+mru_cart_00=/t/cart0
+mru_cart_01=
+mru_cart_02=
+mru_cart_03=
+mru_cart_04=
+mru_cart_05=
+mru_cart_06=
+mru_cart_07=
+mru_cart_08=
+mru_cart_09=
+mru_disk_00=/t/disk0
+mru_disk_01=/t/disk1
+mru_disk_02=/t/disk2
+mru_disk_03=/t/disk3
+mru_disk_04=/t/disk4
+mru_disk_05=/t/disk5
+mru_disk_06=/t/disk6
+mru_disk_07=/t/disk7
+mru_disk_08=/t/disk8
+mru_disk_09=/t/disk9
+mru_snap_00=/t/snap0
+mru_snap_01=/t/snap1
+mru_snap_02=/t/snap2
+mru_snap_03=
+mru_snap_04=
+mru_snap_05=
+mru_snap_06=
+mru_snap_07=
+mru_snap_08=
+mru_snap_09=
+mru_tape_00=/t/tape0
+mru_tape_01=/t/tape1
+mru_tape_02=
+mru_tape_03=
+mru_tape_04=
+mru_tape_05=
+mru_tape_06=
+mru_tape_07=
+mru_tape_08=
+mru_tape_09=
+printer_file=/t/printer.txt
+sdump_dir=/t/shots
+snap_path=/t/snap/
+tape_path=/t/tape/
+[input]
+amx_mouse=1
+host_chords=0
+lightgun=2
+[ipc]
+binary_port_enabled=0
+[peripheral]
+ide_master=/t/master.img
+ide_slave=/t/slave.img
+m4_allow_loopback=1
+m4_bind_ip=127.0.0.2
+m4_http_port=8181
+m4_port_map_0=80:8181:1
+m4_port_map_1=21:2121:1
+m4_port_map_10=
+m4_port_map_11=
+m4_port_map_12=
+m4_port_map_13=
+m4_port_map_14=
+m4_port_map_15=
+m4_port_map_2=
+m4_port_map_3=
+m4_port_map_4=
+m4_port_map_5=
+m4_port_map_6=
+m4_port_map_7=
+m4_port_map_8=
+m4_port_map_9=
+m4_rom_slot=9
+m4_sd_path=/t/sd
+m4board=1
+serial_backend=2
+serial_baud=19200
+serial_device=/dev/t
+serial_enabled=1
+serial_input_file=/t/in
+serial_output_file=/t/out
+serial_tcp_host=10.0.0.1
+serial_tcp_port=2323
+symbiface=1
+[rom]
+rom_mf2=mf2.rom
+rom_path=/t/rom/
+slot00=rom0.rom
+slot01=rom1.rom
+slot02=rom2.rom
+slot03=rom3.rom
+slot04=rom4.rom
+slot05=rom5.rom
+slot06=rom6.rom
+slot07=rom7.rom
+slot08=rom8.rom
+slot09=rom9.rom
+slot10=rom10.rom
+slot11=rom11.rom
+slot12=rom12.rom
+slot13=rom13.rom
+slot14=rom14.rom
+slot15=rom15.rom
+slot16=rom16.rom
+slot17=rom17.rom
+slot18=rom18.rom
+slot19=rom19.rom
+slot20=rom20.rom
+slot21=rom21.rom
+slot22=rom22.rom
+slot23=rom23.rom
+slot24=rom24.rom
+slot25=rom25.rom
+slot26=rom26.rom
+slot27=rom27.rom
+slot28=rom28.rom
+slot29=rom29.rom
+slot30=rom30.rom
+slot31=rom31.rom
+[sound]
+amdrum=1
+bits=1
+channel_b=70
+disk_sounds=1
+drivesnd_params=v1,41,0.7000,0.9000,43.6000,0.4000,0.6700,0.1220,0.2430,1778.0,69.00,208.00,33.00,0.1110,8000.0,2.0000,1.0000,0.7000,2100.0
+enabled=0
+playback_rate=2
+pp_device=1
+stereo=1
+stereo_width=40
+tape_data_volume=55
+tape_sounds=1
+volume=33
+[system]
+auto_pause=0
+boot_time=42
+crtc_type=1
+frameskip=1
+joy_to_keys_down=CPC_z
+joy_to_keys_fire1=CPC_x
+joy_to_keys_fire2=CPC_c
+joy_to_keys_left=CPC_v
+joy_to_keys_right=CPC_b
+joy_to_keys_up=CPC_n
+joystick_emulation=2
+joystick_menu_button=3
+joystick_vkeyboard_button=4
+joysticks=0
+jumpers=20
+keyboard=1
+keyboard_support_mode=0
+limit_speed=0
+mf2=1
+model=1
+picogx=1
+picogx_busy_ms=250
+printer=1
+ram_size=576
+resources_path=/t/resources
+run_tier=2
+silicon_disc=1
+smartwatch=1
+speed=8
+[ui]
+cpc_screen_scale=2
+workspace_layout=1
+[updates]
+check=1
+last_check=5000000000
+launches=7
+skipped=9.9.9
+[video]
+scr_crt_aspect=0
+scr_fps=1
+scr_green_blue_percent=25
+scr_green_mode=1
+scr_intensity=12
+scr_oglscanlines=55
+scr_preserve_aspect_ratio=0
+scr_scale=3
+scr_scanlines=1
+scr_style=5
+scr_tube=1
+scr_window=0
+text_size=150
+vsync=0
+win_h=700
+win_w=1000
+)";
+  // What a file without the key leaves alone.
+  std::string const sounds_before = drive_sounds_params_to_string();
+  auto const maps_before = g_m4_http.get_port_mappings_snapshot();
+  for (auto const& m : maps_before) g_m4_http.remove_port_mapping(m.cpc_port);
+  auto const text_of = [](const std::string& path) {
+    std::ifstream in(path);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  std::ofstream(getTmpFilename(0)) << settings;
+  auto cpc = std::make_unique<t_CPC>();
+  loadConfiguration(*cpc, getTmpFilename(0));
+  // Into an empty file: a save keeps what it finds, so the text above would
+  // hide a key that is no longer written.
+  ASSERT_TRUE(saveConfiguration(*cpc, getTmpFilename(1)));
+  EXPECT_EQ(settings, text_of(getTmpFilename(1)));
+
+  // The defaults, which also puts the globals back.
+  drive_sounds_params_from_string(sounds_before);
+  for (auto const& m : g_m4_http.get_port_mappings_snapshot())
+    g_m4_http.remove_port_mapping(m.cpc_port);
+  auto fresh = std::make_unique<t_CPC>();
+  loadConfiguration(*fresh, getTmpFilename(2));
+  ASSERT_TRUE(saveConfiguration(*fresh, getTmpFilename(2)));
+  config::Config off, defaults;
+  off.parseString(settings);
+  defaults.parseFile(getTmpFilename(2));
+  // The board has one audio format; the file always holds it.
+  std::set<std::string> const fixed = {"playback_rate", "bits", "stereo"};
+  config::ConfigMap const default_values = defaults.parsedValues();
+  for (auto const& [section, keys] : off.parsedValues()) {
+    for (auto const& [key, value] : keys) {
+      if (fixed.count(key) != 0) continue;
+      auto const at = default_values.find(section);
+      if (at == default_values.end() || at->second.count(key) == 0) continue;
+      EXPECT_NE(value, at->second.at(key)) << section << "." << key;
+    }
+  }
+  for (auto const& m : maps_before)
+    g_m4_http.set_port_mapping(m.cpc_port, m.host_port, m.user_override);
 }
 
 // The IPC `input gun` gate used to be published only by the main loop's
@@ -1229,6 +1503,248 @@ TEST_F(ConfigLookupTest, AStagedSerialSaveSurvivesTheNextWriteBack) {
   CPC = saved_cpc;
 }
 
+// The emulation, render and IPC threads read these fields while the file is
+// written, so the save must not put other values in them even for a moment.
+TEST_F(ConfigLookupTest, ASaveWritesTheIntentWithoutTouchingTheLiveValues) {
+  auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  write_file(cfg, "[system]\nprinter=1\n[video]\nscr_window=1\n");
+  t_CPC const saved_cpc = CPC;
+  t_CPC live;
+  loadConfiguration(live, cfg.string());
+  live.printer = 0;     // printer_start() failed
+  live.scr_window = 0;  // a live fullscreen toggle
+
+  ConfigIntent const intent{1, 1};
+  ASSERT_TRUE(saveConfiguration(live, cfg.string(), &intent));
+  EXPECT_EQ(0u, live.printer);
+  EXPECT_EQ(0u, live.scr_window);
+  config::Config saved;
+  saved.parseFile(cfg.string());
+  EXPECT_EQ(1, saved.getIntValue("system", "printer", -1));
+  EXPECT_EQ(1, saved.getIntValue("video", "scr_window", -1));
+  CPC = saved_cpc;
+}
+
+TEST_F(ConfigLookupTest, TheIntentSaveNeverChangesTheLiveConfiguration) {
+  auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  write_file(cfg, "[video]\nscr_window=1\n");
+  t_CPC const saved_cpc = CPC;
+  bool const saved_loaded = g_config_loaded;
+  loadConfiguration(CPC, cfg.string());
+  g_config_loaded = true;
+  koncpc_capture_config_intent();
+  CPC.scr_window = 0;
+
+  std::atomic<bool> done{false};
+  std::atomic<int> seen{0};
+  std::thread watcher([&] {
+    const volatile unsigned int& window = CPC.scr_window;
+    while (!done.load()) {
+      if (window != 0) ++seen;
+    }
+  });
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_TRUE(koncpc_save_configuration_preserving_intent());
+  }
+  done.store(true);
+  watcher.join();
+  EXPECT_EQ(0, seen.load());
+  g_config_loaded = saved_loaded;
+  CPC = saved_cpc;
+}
+
+// Settings edits CPC in place. A disc loaded while it is open must not write
+// those edits: Cancel takes them back.
+TEST_F(ConfigLookupTest, ADiscLoadedBesideOpenSettingsDoesNotSaveTheEdits) {
+  auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  write_file(cfg, "[system]\nmodel=2\n");
+  ASSERT_EQ(cfg, std::filesystem::path(getConfigurationFilename(true)));
+
+  t_CPC const saved_cpc = CPC;
+  bool const saved_loaded = g_config_loaded;
+  bool const saved_options = imgui_state.show_options;
+  SerialConfig const saved_intent = g_cfg_intent_serial;
+  loadConfiguration(CPC, cfg.string());
+  g_config_loaded = true;
+  koncpc_capture_config_intent();
+
+  auto const model_on_disk = [&] {
+    config::Config on_disk;
+    on_disk.parseFile(cfg.string());
+    return on_disk.getIntValue("system", "model", -1);
+  };
+  imgui_state.show_options = true;
+  CPC.model = 0;
+  koncpc_mru_push(CPC.mru_disks, "/games/game.dsk");
+  EXPECT_EQ(2, model_on_disk());
+  EXPECT_EQ("/games/game.dsk", CPC.mru_disks.front());
+
+  // Cancel puts the settings back, closes the window and writes the list.
+  CPC.model = 2;
+  imgui_state.show_options = false;
+  koncpc_mru_save_deferred();
+  config::Config on_disk;
+  on_disk.parseFile(cfg.string());
+  EXPECT_EQ(2, on_disk.getIntValue("system", "model", -1));
+  EXPECT_EQ("/games/game.dsk",
+            on_disk.getStringValue("file", "mru_disk_00", ""));
+
+  // Nothing left over: a second call leaves the file alone.
+  write_file(cfg, "[system]\nmodel=1\n");
+  koncpc_mru_save_deferred();
+  EXPECT_EQ(1, model_on_disk());
+
+  g_cfg_intent_serial = saved_intent;
+  imgui_state.show_options = saved_options;
+  g_config_loaded = saved_loaded;
+  CPC = saved_cpc;
+}
+
+// A session started with `-c FILE` for a file that does not exist yet.
+class ConfigNamedNewFileTest : public ConfigLookupTest {
+ protected:
+  void SetUp() override {
+    ConfigLookupTest::SetUp();
+    saved_named_ = args.cfgFilePath;
+    saved_cpc_ = CPC;
+    saved_loaded_ = g_config_loaded;
+    saved_intent_ = g_cfg_intent_serial;
+  }
+  void TearDown() override {
+    args.cfgFilePath = saved_named_;
+    loadConfiguration(CPC, "");  // the baseline and the file of no session
+    CPC = saved_cpc_;
+    g_config_loaded = saved_loaded_;
+    g_cfg_intent_serial = saved_intent_;
+    ConfigLookupTest::TearDown();
+  }
+  // What koncpc_main() does with `-c named` when `found` is what it read.
+  void start(const std::filesystem::path& named, const std::string& found) {
+    args.cfgFilePath = named.string();
+    loadConfiguration(CPC, found);
+    g_config_loaded = true;
+    koncpc_capture_config_intent();
+  }
+  static int saved_model(const std::filesystem::path& file) {
+    config::Config saved;
+    saved.parseFile(file.string());
+    return saved.getIntValue("system", "model", -1);
+  }
+
+  std::string saved_named_;
+  t_CPC saved_cpc_;
+  bool saved_loaded_ = false;
+  SerialConfig saved_intent_;
+};
+
+TEST_F(ConfigNamedNewFileTest, TheProfileConfigIsReadAndNotWritten) {
+  auto const profile = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  auto const named = root_ / "cwd" / "new.cfg";
+  const char* const text = "# mine\n[system]\nmodel=1\n";
+  write_file(profile, text);
+  start(named, profile.string());
+  ASSERT_EQ(1u, CPC.model);
+
+  CPC.model = 0;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(0, saved_model(named));
+  EXPECT_EQ(named, std::filesystem::path(koncpc_config_file()));
+  std::ifstream in(profile);
+  std::string const kept((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  EXPECT_EQ(text, kept);
+}
+
+// The next session reads the paths in it against the folder it is started
+// from, not the one that this session's configuration set.
+TEST_F(ConfigNamedNewFileTest, TheCopyNamesTheFoldersThisSessionUses) {
+  namespace fs = std::filesystem;
+  auto const profile = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  auto const named = root_ / "cwd" / "new.cfg";
+  std::string const absolute = (root_ / "discs").string();
+  write_file(
+      profile,
+      ("# mine\n[system]\nresources_path=../Resources/resources\n"
+       "[file]\ndsk_path=" +
+       absolute + "\n[rom]\nrom_path=../Resources/rom\nslot07=amsdos.rom\n")
+          .c_str());
+  start(named, profile.string());
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+
+  config::Config saved;
+  saved.parseFile(named.string());
+  EXPECT_EQ(fs::current_path() / "../Resources/rom",
+            fs::path(saved.getStringValue("rom", "rom_path", "")));
+  EXPECT_EQ(fs::current_path() / "../Resources/resources",
+            fs::path(saved.getStringValue("system", "resources_path", "")));
+  EXPECT_EQ(absolute, saved.getStringValue("file", "dsk_path", ""));
+  EXPECT_EQ("amsdos.rom", saved.getStringValue("rom", "slot07", ""));
+
+  // A second save of the session leaves them alone.
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  config::Config again;
+  again.parseFile(named.string());
+  EXPECT_EQ(saved.getStringValue("rom", "rom_path", ""),
+            again.getStringValue("rom", "rom_path", ""));
+}
+
+TEST_F(ConfigNamedNewFileTest, ItIsMadeWithItsFolderWhenNoConfigWasRead) {
+  auto const named = root_ / "missing" / "dir" / "new.cfg";
+  start(named, "");
+  EXPECT_EQ(named, std::filesystem::path(koncpc_config_save_target("")));
+
+  CPC.model = 1;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(1, saved_model(named));
+  EXPECT_EQ(named, std::filesystem::path(koncpc_config_file()));
+}
+
+// Options saves to the file the lookup finds, which here is none.
+TEST_F(ConfigNamedNewFileTest, OptionsSaveMakesItToo) {
+  auto const named = root_ / "missing" / "new.cfg";
+  start(named, "");
+  CPC.model = 1;
+  ASSERT_TRUE(koncpc_save_live_configuration(""));
+  EXPECT_EQ(1, saved_model(named));
+}
+
+// A hand-edited value outside its range is the default, not a wrapped or
+// endless one.
+TEST_F(ConfigurationTest, ValuesOutOfRangeReadAsTheirDefaults) {
+  std::ofstream(getTmpFilename(0))
+      << "[system]\nboot_time=-1\njoystick_menu_button=-4\n"
+         "joystick_vkeyboard_button=1000\n[video]\nscr_scale=9\n";
+  t_CPC CPC;
+  loadConfiguration(CPC, getTmpFilename(0));
+  EXPECT_EQ(5u, CPC.boot_time);
+  EXPECT_EQ(8u, CPC.joystick_menu_button);
+  EXPECT_EQ(9u, CPC.joystick_vkeyboard_button);
+  EXPECT_EQ(1u, CPC.scr_scale);
+
+  std::ofstream(getTmpFilename(0))
+      << "[system]\nboot_time=42\njoystick_menu_button=0\n"
+         "[video]\nscr_scale=0\n";
+  loadConfiguration(CPC, getTmpFilename(0));
+  EXPECT_EQ(42u, CPC.boot_time);
+  EXPECT_GT(CPC.joystick_menu_button, 255u) << "0 is no button";
+  EXPECT_EQ(0u, CPC.scr_scale);
+}
+
+TEST_F(ConfigurationTest, theTextSizeIsReadBackAndKeptInRange) {
+  t_CPC cpc;
+  loadConfiguration(cpc, getTmpFilename(0));
+  EXPECT_EQ(100u, cpc.ui_text_size);
+  cpc.ui_text_size = 150;
+  ASSERT_TRUE(saveConfiguration(cpc, getTmpFilename(0)));
+  t_CPC again;
+  loadConfiguration(again, getTmpFilename(0));
+  EXPECT_EQ(150u, again.ui_text_size);
+  cpc.ui_text_size = 900;
+  ASSERT_TRUE(saveConfiguration(cpc, getTmpFilename(0)));
+  loadConfiguration(again, getTmpFilename(0));
+  EXPECT_EQ(200u, again.ui_text_size);
+}
+
 // The baseline advances to what was actually persisted — only after a save
 // that succeeded.  Advancing it on a failed save would make the change look
 // 'unchanged' to the next save, which would then leave the file's old value.
@@ -1318,6 +1834,16 @@ TEST_F(ConfigurationTest, keysWithoutOverridesSaveExactlyAsBefore) {
   std::ostringstream oss;
   configuration_.toStream(oss);
   EXPECT_NE(oss.str().find("model=3"), std::string::npos) << oss.str();
+}
+
+// A line break in a value would come back as settings of its own.
+TEST_F(ConfigurationTest, aValueOfMoreThanOneLineIsNotSaved) {
+  configuration_.parseString("[file]\ndrvA_path=/discs\n");
+  configuration_.setStringValue("file", "drvA_path", "/x\n[system]\nmodel=1");
+  configuration_.setStringValue("file", "drvB_path", std::string("/y\0z", 4));
+  std::ostringstream oss;
+  configuration_.toStream(oss);
+  EXPECT_EQ("[file]\ndrvA_path=/discs\n", oss.str());
 }
 
 TEST_F(ConfigurationTest, toStreamDumpsConfig) {

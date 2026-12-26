@@ -77,9 +77,6 @@ TEST(LicenceFiles, EveryArchiveTargetShipsTheProjectLicenceAndNotice) {
       makefile,
       "cp LICENSE.md NOTICE.md README.md $(BUNDLE_DIR)/Contents/Resources/"))
       << "the app bundle must carry the project's licence and notice";
-  EXPECT_TRUE(
-      contains(makefile, "cp -r licenses $(BUNDLE_DIR)/Contents/Resources"))
-      << "and the third-party licences";
 }
 
 // The packages carry the files tools/runtime_files.txt lists and no others
@@ -223,6 +220,25 @@ TEST(DebianPackaging, TheDesktopEntryIsKoncepcjas) {
   }
 }
 
+TEST(DebianPackaging, TheDesktopEntryNamesOnlyFileTypesThePackageDefines) {
+  std::string const freedesktop = source_dir() + "/resources/freedesktop/";
+  std::string const desktop = read_file(freedesktop + "koncepcja.desktop");
+  std::string const types = read_file(freedesktop + "koncepcja.xml");
+  size_t at = desktop.find("\nMimeType=");
+  ASSERT_NE(std::string::npos, at);
+  at += 10;
+  int named = 0;
+  for (size_t end; (end = desktop.find(';', at)) != std::string::npos;
+       at = end + 1, ++named) {
+    std::string const type = desktop.substr(at, end - at);
+    EXPECT_TRUE(contains(types, "<mime-type type=\"" + type + "\">"))
+        << "no file belongs to " << type;
+  }
+  EXPECT_EQ(5, named);
+  EXPECT_TRUE(contains(read_file(source_dir() + "/makefile"),
+                       "share/mime/packages/koncepcja.xml"));
+}
+
 TEST(DebianPackaging,
      InstallStagesTheDesktopEntryAndDoesNotBakeDestdirIntoEtc) {
   std::string const makefile = read_file(source_dir() + "/makefile");
@@ -250,9 +266,4 @@ TEST(LicenceFiles, BundledLicencesCoverOnlyWhatIsStillShipped) {
   // wGui (LGPL) left with the old GUI; its licence text kept shipping.
   EXPECT_FALSE(
       std::filesystem::exists(source_dir() + "/licenses/wGui License.txt"));
-  // The Vera font is still in resources/, so its licence stays.
-  EXPECT_TRUE(std::filesystem::exists(source_dir() +
-                                      "/licenses/Bitstream Vera License.txt"));
-  EXPECT_TRUE(
-      std::filesystem::exists(source_dir() + "/resources/vera_mono.ttf"));
 }

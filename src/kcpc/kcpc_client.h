@@ -152,6 +152,10 @@ class Client {
   // Why the connection ended: the status of the server's ERROR (SHUTTING_DOWN,
   // IDLE_TIMEOUT, ...), or kOk while it is open or when it just closed.
   Status close_status() const;
+  // The same in words, also when there was no ERROR: "the server closed", a
+  // keepalive that went unanswered, a frame that could not be read. Empty
+  // while the connection is open.
+  std::string close_reason() const;
 
   // One request; blocks until its response, the timeout (-1: the options'),
   // or the end of the connection. The timeout bounds the whole call, the
@@ -204,7 +208,9 @@ class Client {
   // Input.
   Result key(const KeyRequest& request);
   Result keys_release();
-  Result text(const std::string& text, std::uint32_t& pending);
+  // `flags`: kTextFlag* of kcpc_proto.h.
+  Result text(const std::string& text, std::uint32_t& pending,
+              std::uint8_t flags = 0);
   Result mouse(const MouseRequest& request);
   Result gun(const GunRequest& request);
   Result input_state(KeyMatrix& rows);

@@ -11,7 +11,9 @@
 #include <utility>
 #include <vector>
 
+#include "expr_math.h"
 #include "log.h"
+#include "stringutils.h"
 #include "z80_opcode_table.h"
 #include "z80_view.h"
 
@@ -19,14 +21,7 @@ Z80Assembler g_assembler;
 
 // ── String helpers ──
 
-namespace {
-std::string trim(const std::string& s) {
-  auto start = s.find_first_not_of(" \t\r");
-  if (start == std::string::npos) return "";
-  auto end = s.find_last_not_of(" \t\r");
-  return s.substr(start, end - start + 1);
-}
-}  // namespace
+using stringutils::trim;
 
 namespace {
 std::string to_upper(const std::string& s) {
@@ -387,8 +382,20 @@ bool Z80Assembler::eval_expr(const std::string& expr,
     word current_addr;
     size_t pos;
     std::string error;
+    int depth = 0;
 
     bool parse_atom(int32_t& val) {
+      if (depth >= expr_math::kMaxDepth) {
+        error = expr_math::kTooDeep;
+        return false;
+      }
+      depth++;
+      bool const ok = parse_atom_here(val);
+      depth--;
+      return ok;
+    }
+
+    bool parse_atom_here(int32_t& val) {
       if (pos >= tokens.size()) {
         error = "unexpected end of expression";
         return false;
@@ -437,7 +444,7 @@ bool Z80Assembler::eval_expr(const std::string& expr,
         pos++;
         int32_t operand;
         if (!parse_atom(operand)) return false;
-        val = (t.text == "-") ? -operand : operand;
+        val = (t.text == "-") ? expr_math::sub(0, operand) : operand;
         return true;
       }
       error = "unexpected token '" + t.text + "'";
@@ -453,23 +460,23 @@ bool Z80Assembler::eval_expr(const std::string& expr,
         int32_t rhs;
         if (!parse_atom(rhs)) return false;
         if (op == "+") {
-          val += rhs;
+          val = expr_math::add(val, rhs);
         } else if (op == "-") {
-          val -= rhs;
+          val = expr_math::sub(val, rhs);
         } else if (op == "*") {
-          val *= rhs;
+          val = expr_math::mul(val, rhs);
         } else if (op == "/") {
           if (rhs == 0) {
             error = "division by zero";
             return false;
           }
-          val /= rhs;
+          val = expr_math::div(val, rhs);
         } else if (op == "%") {
           if (rhs == 0) {
             error = "modulo by zero";
             return false;
           }
-          val %= rhs;
+          val = expr_math::mod(val, rhs);
         } else if (op == "&") {
           val &= rhs;
         } else if (op == "|") {
@@ -477,9 +484,9 @@ bool Z80Assembler::eval_expr(const std::string& expr,
         } else if (op == "^") {
           val ^= rhs;
         } else if (op == "<<") {
-          val <<= rhs;
+          val = expr_math::shl(val, rhs);
         } else if (op == ">>") {
-          val >>= rhs;
+          val = expr_math::shr(val, rhs);
         } else {
           error = "unknown operator '" + op + "'";
           return false;
@@ -1221,6 +1228,15 @@ AsmResult Z80Assembler::build(const std::string& source,
   // Pass 1: resolve labels
   if (!pass1(lines, result.symbols, result.errors)) return result;
   find_stray_labels(lines, result.warnings);
+  for (auto const& line : lines) {
+    if (!line.label.empty() && line.mnemonic != "EQU" &&
+        line.mnemonic != "DEFL") {
+      auto const at = result.symbols.find(symbol_key(line.label));
+      if (at != result.symbols.end())
+        result.labels.emplace_back(at->second, line.label);
+    }
+    if (line.mnemonic == "END") break;
+  }
 
   // Pass 2: encode. It runs after errors too, to report all of them at once.
   pass2(lines, result.symbols, result, writes);

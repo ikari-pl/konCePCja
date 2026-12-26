@@ -1,13 +1,11 @@
 /* asic.h — the Amstrad Plus / 6128+ ASIC as a Device. THE SPEC:
  * docs/hardware/asic-device.md. A chipset variant selected on model=3: the
  * classic GA/CRTC/video Devices enter Plus mode and this Device owns the
- * Plus-only state that has no classic analog. INCREMENT 1: the register-page
- * control plane — the unlock knock FSM and the &4000-&7FFF register-page
- * overlay. INCREMENT 1-A: the register decode — sprites (16×16 4-bit pixels +
- * X/Y/magnification attributes), the 32-entry 12-bit palette, and the DMA
- * channel registers (source, prescaler, enable) parsed into structured state.
- * The DMA sequencer, sprite compositing and 12-bit palette rendering consume
- * this state in later increments (video seam, DMA sound).
+ * Plus-only state that has no classic analog: the unlock knock, the register
+ * page at &4000-&7FFF (sprites, 12-bit palette, scroll, split screen, raster
+ * line, DMA channels), the DMA sound sequencer and the raster and DMA
+ * interrupts with their vector. The video Device draws the sprites and the
+ * palette, and the CRTC takes the split and the vertical scroll from here.
  *
  * The register page uses the memory Device's /RAMDIS overlay and one-tick
  * write latch (memory-device.md §4b). DMA reads through DmaBus and claims
@@ -115,7 +113,7 @@ uint16_t asic_vid_palette(const Device* dev, int index);
  * palette incl. classic-ink snoops, scroll/config) — monotonic within a
  * session, re-keyed past all seen values by load. Equal generations imply a
  * byte-identical snapshot, so the video device may skip its per-line
- * re-read (F8 R17). */
+ * re-read. */
 uint32_t asic_vid_gen(const Device* dev);
 /* The pixel (0..15) of the on-screen character a palette write shows from;
  * 16 = unknown. */
@@ -166,9 +164,9 @@ void asic_dma_debug(const Device* dev, int ch, uint16_t* loop_addr,
 void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
                    uint8_t* prescaler, uint8_t* enabled);
 
-/* --- Fast-tier batch seam (asic-device.md §batch, plan §4.8) ---
+/* --- Fast-tier batch seam (asic-device.md, "Batch contract") ---
  *
- * F7 scope: the register page, PRI, split/scroll/palette/sprites and the
+ * The register page, PRI, split/scroll/palette/sprites and the
  * unlock knock run under the Fast tier as events; the DMA sound sequencer
  * does NOT (it runs cycle by cycle beside the CPU and claims the AY bus) —
  * frames with a DMA channel enabled run on the per-cycle tiers, and a

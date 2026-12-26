@@ -1,8 +1,7 @@
-/* konCePCja — SDL3 GPU API scaffolding (Phase 2 of P1.2b)
+/* konCePCja — the SDL3 GPU device and what the GPU video styles share
  *
  * Creates and owns the GPU device, swapchain claim, samplers, and CPC
- * framebuffer texture + transfer buffer.  Coexists alongside the GL
- * rendering path until Phase 4 wires plugins to gpu_flip_a / gpu_flip_b.
+ * framebuffer texture + transfer buffer (used by video_host.cpp).
  */
 
 #include "video_gpu.h"
@@ -20,12 +19,9 @@ namespace {
 
 // Create the blit vertex + fragment shaders for the active backend.
 // On Metal: pass MSL source directly (SDL compiles on device).
-// On Vulkan/D3D12: pass pre-compiled SPIRV/DXBC blobs — but these are
-// currently empty placeholders, so shader creation is skipped and the
-// blit pipeline stays nullptr on those backends.
-// Returns true if both shaders were created; false if the backend has
-// no blob yet (non-fatal — plugins will fall back to the GL path until
-// blobs are populated in a follow-up).
+// On Vulkan/D3D12: pass the pre-compiled SPIRV/DXBC blobs.
+// Returns true if both shaders were created; false on another backend, which
+// then has no blit pipeline.
 bool create_blit_shaders(const char* driver) {
   SDL_GPUShaderCreateInfo vsi{};
   vsi.stage = SDL_GPU_SHADERSTAGE_VERTEX;
@@ -229,9 +225,8 @@ bool video_gpu_init(SDL_Window* window, uint32_t fb_w, uint32_t fb_h) {
   }
 
   // ── 7. Blit shaders + pipeline ────────────────────────────────────
-  // Non-fatal if the backend has no blob yet — plugins will fall back
-  // to the GL path on those platforms.  On Metal (the dev target), a
-  // failure here is a shader source bug and should be treated as one.
+  // Non-fatal: without a blit pipeline the styles' init functions refuse and
+  // video_init() falls back to an SDL_Renderer style.
   if (create_blit_shaders(driver)) {
     if (!create_blit_pipeline()) {
       LOG_ERROR("Blit pipeline creation failed — continuing without it");
@@ -239,9 +234,9 @@ bool video_gpu_init(SDL_Window* window, uint32_t fb_w, uint32_t fb_h) {
   }
 
   g_gpu.initialized = true;
-  LOG_INFO("GPU scaffolding initialized (" << fb_w << "×" << fb_h << ", "
-                                           << (fb_w * fb_h * 4)
-                                           << " bytes staging)");
+  LOG_INFO("GPU device initialized (" << fb_w << "×" << fb_h << ", "
+                                      << (fb_w * fb_h * 4)
+                                      << " bytes staging)");
   return true;
 }
 
@@ -283,7 +278,7 @@ void video_gpu_shutdown() {
   }
 
   g_gpu = GpuState{};  // zero all fields, initialized = false
-  LOG_INFO("GPU scaffolding shut down");
+  LOG_INFO("GPU device shut down");
 }
 
 uintptr_t video_gpu_make_rgba_texture(const unsigned char* rgba, int w, int h) {

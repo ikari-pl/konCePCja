@@ -1,13 +1,7 @@
 #include <gtest/gtest.h>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#ifndef _WIN32
+#include <sys/stat.h>
 #endif
 
 #include <png.h>
@@ -21,14 +15,17 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "asm_source.h"
 #include "autotype.h"
+#include "config_profile.h"
 #include "cpc_key_tables.h"
 #include "devtools_ui.h"
 #include "emu_frame.h"
@@ -40,8 +37,11 @@
 #include "host_surface.h"
 #include "imgui_state.h"
 #include "imgui_ui_host.h"
+#include "ipc_commands.h"
 #include "ipc_mru.h"
+#include "ipc_test_client.h"
 #include "iui_host.h"
+#include "kcpc/kcpc_host.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
@@ -94,93 +94,20 @@ constexpr size_t kBankSize = 16 * 1024;
 static KoncepcjaIpcServer* g_test_server = nullptr;
 
 std::string send_command(const std::string& command) {
-  // Always the test server's own port, never a literal.  The server scans
-  // 6543..6552 and publishes whichever it got, so a default of 6543 would
-  // send test traffic to a koncepcja instance the developer happens to be
-  // running -- which answers, so the test misbehaves instead of failing.
+  // Always the test server's own port, never a literal: a koncepcja the
+  // developer happens to be running would answer too, so the test would
+  // misbehave instead of failing.
   if (g_test_server == nullptr) {
     ADD_FAILURE() << "send_command called with no test server running";
     return "";
   }
-  int const port = g_test_server->port();
-  if (port <= 0) {
-    ADD_FAILURE() << "test IPC server has not bound a port";
-    return "";
-  }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(static_cast<uint16_t>(port));
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-  // A new socket for every attempt: on macOS a socket whose connect was
-  // refused never connects again, so a retry just after a server restart
-  // could not succeed.
-#ifdef _WIN32
-  SOCKET fd = INVALID_SOCKET;
-#else
-  int fd = -1;
-#endif
-  bool connected = false;
-  for (int attempt = 0; attempt < 100 && !connected; attempt++) {
-    if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    fd = ::socket(AF_INET, SOCK_STREAM, 0);
-#ifdef _WIN32
-    EXPECT_NE(fd, INVALID_SOCKET);
-    if (fd == INVALID_SOCKET) return "";
-#else
-    EXPECT_GE(fd, 0);
-    if (fd < 0) return "";
-#endif
-    connected =
-        ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
-    if (connected) break;
-#ifdef _WIN32
-    closesocket(fd);
-#else
-    ::close(fd);
-#endif
-  }
-  EXPECT_TRUE(connected);
-  if (!connected) return "";
-
-  std::string line = command + "\n";
-#ifdef _WIN32
-  int written = send(fd, line.data(), static_cast<int>(line.size()), 0);
-  EXPECT_EQ(written, static_cast<int>(line.size()));
-  // Half-close: signal no more data so the persistent server closes its end
-  shutdown(fd, SD_SEND);
-#else
-  ssize_t written = ::write(fd, line.data(), line.size());
-  EXPECT_EQ(written, static_cast<ssize_t>(line.size()));
-  // Half-close: signal no more data so the persistent server closes its end
-  shutdown(fd, SHUT_WR);
-#endif
-
-  std::string response;
-  char buffer[256];
-#ifdef _WIN32
-  int n = 0;
-  while ((n = recv(fd, buffer, sizeof(buffer), 0)) > 0) {
-    response.append(buffer, buffer + n);
-  }
-  closesocket(fd);
-#else
-  ssize_t n = 0;
-  while ((n = ::read(fd, buffer, sizeof(buffer))) > 0) {
-    response.append(buffer, buffer + n);
-  }
-  ::close(fd);
-#endif
-  return response;
+  return ipc_send_command(*g_test_server, command);
 }
 
 class IpcServerTest : public testing::Test {
  protected:
   static void SetUpTestSuite() {
-#ifdef _WIN32
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
+    net::startup();
     CPC.snd_enabled = 0;
     g_test_server = &server;
     server.start();
@@ -199,9 +126,7 @@ class IpcServerTest : public testing::Test {
   static void TearDownTestSuite() {
     server.stop();
     g_test_server = nullptr;
-#ifdef _WIN32
-    WSACleanup();
-#endif
+    net::cleanup();
   }
 
   void SetUp() override {
@@ -492,6 +417,21 @@ TEST_F(IpcServerTest, HelpRegistryMatchesImplementedCommands) {
   EXPECT_OK(send_command("help telnet"));
 }
 
+// A command `help` lists and nothing answers.
+TEST_F(IpcServerTest, EveryRegisteredCommandHasAHandler) {
+  auto const& registry = ipc_commands::registry();
+  EXPECT_GE(registry.size(), 50U);
+  for (auto const& [name, command] : registry) {
+    EXPECT_EQ(name, command.name);
+    EXPECT_TRUE(command.handler) << name;
+    EXPECT_FALSE(command.usage.empty()) << name;
+  }
+  // `commands` and `help` read the same table.
+  std::string names = "OK\n";
+  for (auto const& [name, command] : registry) names += name + "\n";
+  EXPECT_EQ(send_command("commands"), names);
+}
+
 TEST_F(IpcServerTest, RegisteredStatusCommandsHaveProtocolResponses) {
   auto const tier = send_command("tier");
   EXPECT_EQ(tier, "ERR 503 no-board\n");
@@ -615,66 +555,10 @@ TEST_F(IpcServerTest, AsmCommandsWorkWithoutDevTools) {
 //
 // What the server promises a client, pinned for its move onto net_socket:
 // one connection carries any number of lines, ';' chains commands on a line,
-// `disconnect` ends the connection, a client queued behind another is served
-// after it, a reply of any size arrives whole, the port probe moves past a
-// port somebody else holds, and stop() does not wait for an idle client.
-
-// A client of the server's own port, with deadlines on every wait.
-class IpcTestClient {
- public:
-  explicit IpcTestClient(int port) : s_(net::connect_loopback(port, 2000)) {}
-  ~IpcTestClient() { net::close_socket(s_); }
-  IpcTestClient(const IpcTestClient&) = delete;
-  IpcTestClient& operator=(const IpcTestClient&) = delete;
-
-  bool connected() const { return s_ != net::kInvalidSocket; }
-
-  bool send(const std::string& text) {
-    auto const* p = reinterpret_cast<const std::uint8_t*>(text.data());
-    std::size_t left = text.size();
-    auto const deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (left > 0 && std::chrono::steady_clock::now() < deadline) {
-      net::IoResult const r = net::send_some(s_, p, left);
-      if (r.status == net::IoStatus::kOk) {
-        p += r.bytes;
-        left -= r.bytes;
-      } else if (r.status == net::IoStatus::kWouldBlock) {
-        net::wait_writable(s_, 50);
-      } else {
-        return false;
-      }
-    }
-    return left == 0;
-  }
-
-  void finish_sending() { net::shutdown_send(s_); }
-
-  // Reads until `lines` newlines have arrived, the peer closes, or the
-  // deadline passes. `closed` says whether the peer closed.
-  std::string read_lines(int lines, int timeout_ms, bool* closed = nullptr) {
-    std::string out;
-    if (closed) *closed = false;
-    auto const deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeout_ms);
-    while (std::count(out.begin(), out.end(), '\n') < lines &&
-           std::chrono::steady_clock::now() < deadline) {
-      if (!net::wait_readable(s_, 50)) continue;
-      std::uint8_t buf[4096];
-      net::IoResult const r = net::recv_some(s_, buf, sizeof(buf));
-      if (r.status == net::IoStatus::kOk) {
-        out.append(reinterpret_cast<const char*>(buf), r.bytes);
-      } else if (r.status != net::IoStatus::kWouldBlock) {
-        if (closed) *closed = true;
-        break;
-      }
-    }
-    return out;
-  }
-
- private:
-  net::Socket s_;
-};
+// `disconnect` ends the connection, an idle or busy client does not keep
+// another from being served, a reply of any size arrives whole, the port probe
+// moves past a port somebody else holds, and stop() does not wait for an idle
+// client.
 
 // Send the request on the real socket while video setup is still in flight.
 // The ping confirms the server is serving this connection.
@@ -726,16 +610,34 @@ TEST_F(IpcServerTest, ATrailingCommandWithoutNewlineRunsWhenTheClientCloses) {
   EXPECT_TRUE(closed);
 }
 
-TEST_F(IpcServerTest, AClientWaitingBehindAnotherIsServedAfterIt) {
+TEST_F(IpcServerTest, AnIdleClientDoesNotKeepAnotherFromBeingServed) {
   IpcTestClient first(server.port());
   ASSERT_TRUE(first.connected());
-  ASSERT_TRUE(first.send("ping\n"));
-  ASSERT_EQ("OK pong\n", first.read_lines(1, 5000));  // first is being served
+  ASSERT_TRUE(first.send("ping\nversi"));
+  ASSERT_EQ("OK pong\n", first.read_lines(1, 5000));
   IpcTestClient second(server.port());
   ASSERT_TRUE(second.connected());
   ASSERT_TRUE(second.send("ping\n"));
-  ASSERT_TRUE(first.send("disconnect\n"));
   EXPECT_EQ("OK pong\n", second.read_lines(1, 5000));
+  // The first connection is still open, with its half line kept.
+  ASSERT_TRUE(first.send("on\n"));
+  EXPECT_EQ(0u, first.read_lines(1, 5000).rfind("OK koncepcja-", 0));
+}
+
+TEST_F(IpcServerTest, ALongQueueHoldsAnotherClientUpByOneLineOnly) {
+  IpcTestClient busy(server.port());
+  ASSERT_TRUE(busy.connected());
+  std::string many;
+  for (int i = 0; i < 100; i++) many += "wait vbl 1 20\n";
+  ASSERT_TRUE(busy.send(many));
+  IpcTestClient second(server.port());
+  ASSERT_TRUE(second.connected());
+  ASSERT_TRUE(second.send("ping\n"));
+  EXPECT_EQ("OK pong\n", second.read_lines(1, 1500));
+  // The server runs what a client sent even when it has gone: let it finish,
+  // or the waits run into the tests that follow.
+  std::string const rest = busy.read_lines(100, 60000);
+  EXPECT_EQ(100, std::count(rest.begin(), rest.end(), '\n'));
 }
 
 TEST_F(IpcServerTest, AReplyLargerThanTheSocketBuffersArrivesWhole) {
@@ -952,6 +854,27 @@ class IpcServerLifecycle : public testing::Test {
   }
 };
 
+TEST_F(IpcServerLifecycle, WithTheWholeRangeTakenTheSystemPicksThePort) {
+  std::vector<net::Socket> held;
+  for (int p = 6543; p <= 6552; p++) {
+    net::Socket const s = net::listen_loopback(p, 1);
+    if (s != net::kInvalidSocket) held.push_back(s);
+  }
+  KoncepcjaIpcServer server;
+  server.start();
+  int const port = wait_for_port(server);
+  EXPECT_GT(port, 0) << "the server never bound a port";
+  EXPECT_TRUE(port < 6543 || port > 6552) << port;
+  if (port > 0) {
+    IpcTestClient client(port);
+    ASSERT_TRUE(client.connected());
+    ASSERT_TRUE(client.send("ping\n"));
+    EXPECT_EQ("OK pong\n", client.read_lines(1, 5000));
+  }
+  server.stop();
+  for (net::Socket const s : held) net::close_socket(s);
+}
+
 TEST_F(IpcServerLifecycle, TheProbeMovesPastAPortSomebodyElseHolds) {
   // Hold the lowest free port of the server's range (6543..6552), so the
   // server has to probe past it.
@@ -969,8 +892,8 @@ TEST_F(IpcServerLifecycle, TheProbeMovesPastAPortSomebodyElseHolds) {
   int const port = wait_for_port(server);
   EXPECT_GT(port, 0) << "the server never bound a port";
   EXPECT_NE(held_port, port);
+  // Above the range when other programs hold the rest of it.
   EXPECT_GE(port, 6543);
-  EXPECT_LE(port, 6552);
   if (port > 0) {
     IpcTestClient client(port);
     ASSERT_TRUE(client.connected());
@@ -2493,6 +2416,324 @@ TEST_F(IpcServerTest, DisasmWithSymbols) {
   EXPECT_TRUE(resp.find("entry_point") != std::string::npos);
 }
 
+// The operand and the data line, as `disasm export` writes them.
+TEST_F(IpcServerTest, DisasmNamesOperandsAndShowsDataAreas) {
+  EXPECT_OK(send_command("mem write 0x9000 CD3490010203"));
+  EXPECT_OK(send_command("sym add 0x9034 target"));
+  EXPECT_OK(send_command("data mark 0x9003 0x9005 bytes"));
+  EXPECT_EQ(send_command("disasm 0x9000 2 --symbols"),
+            "OK\n9000:   cd3490 call target\n9003:          db $01,$02,$03\n");
+  std::string const source =
+      send_command("disasm export 0x9000 0x9005 --symbols");
+  EXPECT_NE(source.find("  call target  ; 9000: CD 34 90\n  db $01,$02,$03  ;"),
+            std::string::npos)
+      << source;
+  send_command("data clear 0x9003");
+  send_command("sym del target");
+}
+
+// The frame runner would hold up what these wait for.
+TEST_F(IpcServerTest, AnEventTakesNoCommandThatWaitsForTheMachine) {
+  for (const char* command :
+       {"step", "wait vbl 1", "repaint", "input key A", "input chord CTRL+A",
+        "frames dump f 1", "screenshot window x.png", "config save",
+        "config apply", "profile load x", "trace 5"}) {
+    EXPECT_EQ(send_command(std::string("event on vbl=1 ") + command),
+              "ERR 409 not-from-event\n")
+        << command;
+  }
+  for (const char* command :
+       {"input keydown A", "screenshot x.png", "config get model",
+        "profile list", "trace on", "no-such-command"}) {
+    std::string const reply =
+        send_command(std::string("event on vbl=1 ") + command);
+    ASSERT_EQ(0u, reply.rfind("OK id=", 0)) << command << ": " << reply;
+    EXPECT_OK(send_command("event off " + reply.substr(6)));
+  }
+}
+
+// A change that fails, for want of memory say, leaves a running machine
+// running.
+TEST_F(IpcServerTest, AChangeThatThrowsPutsTheRunStateBack) {
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  bool const saved_paused = CPC.paused;
+  bool const saved_emu_paused = g_emu_paused.load();
+  auto const fail = [] { throw std::bad_alloc(); };
+
+  CPC.paused = false;
+  g_emu_paused.store(false);
+  EXPECT_THROW(kcpc_host_write_machine(1, fail), std::bad_alloc);
+  EXPECT_FALSE(CPC.paused);
+  EXPECT_FALSE(g_emu_paused.load());
+
+  CPC.paused = false;
+  g_emu_paused.store(false);
+  EXPECT_THROW(ipc_commands::config_change_machine(IpcConfigHold::Lease, fail),
+               std::bad_alloc);
+  EXPECT_FALSE(CPC.paused);
+  EXPECT_FALSE(g_emu_paused.load());
+
+  // Any holder: most handlers have a lease and nothing else.
+  EXPECT_THROW(
+      {
+        CpcPauseLease const lease;
+        fail();
+      },
+      std::bad_alloc);
+  EXPECT_FALSE(CPC.paused);
+  EXPECT_FALSE(g_emu_paused.load());
+
+  CPC.paused = saved_paused;
+  g_emu_paused.store(saved_emu_paused);
+}
+
+TEST_F(IpcServerTest, SettingsCancelKeepsTheMixAClientSet) {
+  bool const saved_open = imgui_state.show_options;
+  t_CPC const saved_old = imgui_state.old_cpc_settings;
+  unsigned int const saved_width = CPC.snd_stereo_width;
+  unsigned int const saved_centre = CPC.snd_channel_b;
+  auto const cancelled = [] {
+    ipc_drain_input();  // what the main loop does once per frame
+    const t_CPC& old = imgui_state.old_cpc_settings;
+    return std::make_pair(old.snd_stereo_width, old.snd_channel_b);
+  };
+
+  ipc_drain_input();
+  imgui_state.show_options = true;
+  imgui_state.old_cpc_settings.snd_stereo_width = 100;
+  imgui_state.old_cpc_settings.snd_channel_b = 90;
+  EXPECT_OK(send_command("config set stereo_width 30"));
+  EXPECT_EQ(std::make_pair(30u, 90u), cancelled());
+  EXPECT_OK(send_command("config set channel_b 60"));
+  EXPECT_EQ(std::make_pair(30u, 60u), cancelled());
+
+  imgui_state.show_options = saved_open;
+  imgui_state.old_cpc_settings = saved_old;
+  CPC.snd_stereo_width = saved_width;
+  CPC.snd_channel_b = saved_centre;
+}
+
+// `profile load` against what is staged, built and open in Settings.
+class IpcProfileLoadTest : public IpcServerTest {
+ protected:
+  void SetUp() override {
+    IpcServerTest::SetUp();
+    ipc_drain_input();
+    dir_ = std::filesystem::temp_directory_path() / "koncepcja-ipc-profile";
+    std::filesystem::create_directories(dir_);
+    g_profile_manager.set_profile_dir(dir_.string());
+    CPC.model = 2;
+    CPC.ram_size = 128;
+    CPC.speed = 4;
+    CPC.snd_volume = 80;
+    cpc_note_machine_build({CPC.model, CPC.ram_size, CPC.keyboard, false});
+    ConfigProfile profile;
+    profile.speed = 8;
+    profile.snd_volume = 20;
+    write("same", profile);
+    profile.ram_size = 512;
+    write("big", profile);
+    // No main loop: a rebuild that is asked for is refused at once.
+    ipc_main_thread_work_ended();
+  }
+  void TearDown() override {
+    ipc_main_thread_work_begins();
+    send_command("config set model " + std::to_string(saved_cpc_.model));
+    CPC = saved_cpc_;
+    imgui_state = saved_state_;
+    cpc_note_machine_build(saved_build_);
+    g_profile_manager.set_profile_dir("");
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+    IpcServerTest::TearDown();
+  }
+  void write(const std::string& name, const ConfigProfile& profile) {
+    ASSERT_EQ("", ConfigProfileManager::write_profile(
+                      (dir_ / (name + ".kpf")).string(), profile));
+  }
+
+  static constexpr const char* kRebuildAsked = "ERR 503 shutting-down\n";
+  std::filesystem::path dir_;
+  t_CPC saved_cpc_ = CPC;
+  ImGuiUIState saved_state_ = imgui_state;
+  MachineBuild saved_build_ = cpc_machine_build();
+};
+
+TEST_F(IpcProfileLoadTest, RebuildsForARamSizeOrModelAlreadyStaged) {
+  EXPECT_OK(send_command("profile load same"));
+  EXPECT_OK(send_command("config set ram_size 512"));
+  EXPECT_EQ(kRebuildAsked, send_command("profile load big"));
+
+  CPC.ram_size = 128;
+  CPC.model = 3;  // an edit in Settings, not applied
+  EXPECT_EQ(kRebuildAsked, send_command("profile load 6128plus"));
+
+  // The profile names the model, so an older staged one is off.
+  CPC.model = 2;
+  EXPECT_OK(send_command("config set model 0"));
+  EXPECT_OK(send_command("profile load same"));
+  EXPECT_EQ("OK 2\n", send_command("config get model"));
+}
+
+TEST_F(IpcProfileLoadTest, WhatTheProfileDoesNotNameStaysStaged) {
+  std::ofstream(dir_ / "fast.kpf") << "speed = 8\n";
+  std::ofstream(dir_ / "ram.kpf") << "ram_size = 256\n";
+  EXPECT_OK(send_command("config set ram_size 512"));
+  EXPECT_OK(send_command("config set model 0"));
+  EXPECT_OK(send_command("profile load fast"));
+  EXPECT_EQ(8u, CPC.speed);
+  EXPECT_EQ(512u, CPC.ram_size);
+  EXPECT_EQ("OK 2 pending=0\n", send_command("config get model"));
+
+  EXPECT_EQ(kRebuildAsked, send_command("profile load ram"));
+  EXPECT_EQ(512u, CPC.ram_size);
+  EXPECT_EQ("OK 2 pending=0\n", send_command("config get model"));
+
+  // The last rebuild failed: any profile builds a machine.
+  cpc_note_machine_build({CPC.model, 0, CPC.keyboard, false});
+  EXPECT_EQ(kRebuildAsked, send_command("profile load fast"));
+}
+
+TEST_F(IpcProfileLoadTest, AFailedRebuildLeavesNothingOfTheProfile) {
+  EXPECT_OK(send_command("profile load same"));
+  CPC.speed = 5;
+  EXPECT_OK(send_command("config set model 0"));
+  EXPECT_EQ(kRebuildAsked, send_command("profile load big"));
+  EXPECT_EQ(128u, CPC.ram_size);
+  EXPECT_EQ(5u, CPC.speed);
+  EXPECT_EQ("OK same\n", send_command("profile current"));
+  EXPECT_EQ("OK 2 pending=0\n", send_command("config get model"));
+}
+
+TEST_F(IpcProfileLoadTest, SettingsCancelKeepsTheProfile) {
+  imgui_state.show_options = true;
+  imgui_state.old_cpc_settings = CPC;
+  imgui_state.old_cpc_settings.printer = 1;
+  EXPECT_OK(send_command("profile load same"));
+  ipc_drain_input();
+  t_CPC const& old = imgui_state.old_cpc_settings;
+  EXPECT_EQ(8u, old.speed);
+  EXPECT_EQ(20u, old.snd_volume);
+  EXPECT_EQ(1u, old.printer) << "not the profile's";
+  CPC.speed = 6;  // an edit in Settings, which this profile does not name
+  EXPECT_OK(send_command("profile load cpc6128"));
+  ipc_drain_input();
+  EXPECT_EQ(8u, old.speed);
+
+  // The later of two changes in one frame is the one that stays.
+  EXPECT_OK(send_command("config set ram_size 512"));
+  EXPECT_OK(send_command("config set ram_size 128"));
+  EXPECT_OK(send_command("config set ram_size 256"));
+  CPC.ram_size = 128;
+  EXPECT_OK(send_command("profile load same"));
+  ipc_drain_input();
+  EXPECT_EQ(128u, old.ram_size);
+}
+
+// The file may be gone, or hold the dialog's edits, before the main thread
+// hears of the load.
+TEST_F(IpcProfileLoadTest, SettingsCancelKeepsTheProfileAsItWasLoaded) {
+  imgui_state.show_options = true;
+  imgui_state.old_cpc_settings = CPC;
+  t_CPC const& old = imgui_state.old_cpc_settings;
+  EXPECT_OK(send_command("profile load same"));
+  EXPECT_OK(send_command("profile delete same"));
+  ipc_drain_input();
+  EXPECT_EQ(8u, old.speed);
+  EXPECT_EQ(20u, old.snd_volume);
+
+  ConfigProfile again;
+  again.speed = 6;
+  write("again", again);
+  EXPECT_OK(send_command("profile load again"));
+  CPC.speed = 7;  // an edit in Settings
+  EXPECT_OK(send_command("profile save again"));
+  ipc_drain_input();
+  EXPECT_EQ(6u, old.speed);
+}
+
+TEST_F(IpcServerTest, SettingsCancelKeepsTheMachineAClientChose) {
+  ImGuiUIState const saved = imgui_state;
+  unsigned char const saved_crtc = CRTC.crtc_type;
+  bool const saved_m4 = g_m4board.enabled;
+  unsigned int const saved_ram = CPC.ram_size;
+
+  ipc_drain_input();
+  imgui_state.show_options = true;
+  imgui_state.options_old_crtc_type = 0;
+  imgui_state.options_old_m4_enabled = false;
+  imgui_state.old_cpc_settings.ram_size = 128;
+  EXPECT_OK(send_command("config set crtc_type 2"));
+  EXPECT_OK(send_command("config set m4board 1"));
+  EXPECT_OK(send_command("config set ram_size 256"));
+  ipc_drain_input();
+  EXPECT_EQ(2, imgui_state.options_old_crtc_type);
+  EXPECT_TRUE(imgui_state.options_old_m4_enabled);
+  EXPECT_EQ(256u, imgui_state.old_cpc_settings.ram_size);
+
+  imgui_state = saved;
+  CRTC.crtc_type = saved_crtc;
+  g_m4board.enabled = saved_m4;
+  CPC.ram_size = saved_ram;
+}
+
+TEST_F(IpcServerTest, NoHostPathLeadsOutOfTheWorkingFolder) {
+  // Not disc names on their own: the path is looked at before the drive.
+  for (const char* const command :
+       {"screenshot ../x.png", "screenshot a/../../x.png",
+        "screenshot window ../x.png", "record wav start ../x.wav",
+        "record ym start ../x.ym", "record avi start ../x.avi",
+        "record avi start ../x.avi 50", "trace dump ../x.txt",
+        "trace on_crash ../x.txt", "disk get A X.BIN ../x.bin",
+        "disk put A ../x.bin", "poke load ../x.pok", "poke load \"../a b.pok\"",
+        "config set m4_sd_path ../sd", "asm load ../x.asm",
+        "disasm export 0 0x10 ../x.asm", "sdisc load ../x.bin"}) {
+    EXPECT_EQ("ERR 403 path-traversal-blocked\n", send_command(command))
+        << command;
+  }
+  // An absolute path is as good as ever, and so is a ".." that stays inside.
+  auto const dir = std::filesystem::temp_directory_path();
+  std::string const shot = (dir / "koncepcja-ipc-path-test.txt").string();
+  EXPECT_OK(send_command("trace dump " + shot));
+  EXPECT_TRUE(std::filesystem::remove(shot));
+  EXPECT_NE("ERR 403 path-traversal-blocked\n",
+            send_command("disk put A no/such/../x.bin"));
+  EXPECT_EQ("ERR 404 file-not-found\n",
+            send_command("asm load no/../no-such-file.asm"));
+  EXPECT_EQ("ERR 500 load-failed\n",
+            send_command("sdisc load no/../no-such-file.bin"));
+  std::string const inside = (dir / "no" / ".." / "koncepcja-ipc.asm").string();
+  EXPECT_NE("ERR 403 path-traversal-blocked\n",
+            send_command("disasm export 0 0x10 " + inside));
+  std::error_code ec;
+  std::filesystem::remove(dir / "koncepcja-ipc.asm", ec);
+
+  bool const had_disc = g_silicon_disc.enabled;
+  EXPECT_OK(send_command("config set silicon_disc 1"));
+  EXPECT_EQ("ERR 403 path-traversal-blocked\n",
+            send_command("sdisc save ../x.bin"));
+  EXPECT_OK(send_command(std::string("config set silicon_disc ") +
+                         (had_disc ? "1" : "0")));
+}
+
+// The binary server sets the same keys through this function.
+TEST_F(IpcServerTest, TheM4FolderIsCheckedWhoeverSetsIt) {
+  std::string const saved = g_m4board.sd_root_path;
+  g_m4board.sd_root_path = "sd";
+  IpcConfigEffect effect = IpcConfigEffect::Now;
+  std::string note;
+  EXPECT_EQ(IpcConfigStatus::BadValue,
+            ipc_config_set("m4_sd_path", "../sd", effect, note,
+                           IpcConfigHold::Lease));
+  EXPECT_FALSE(note.empty());
+  EXPECT_EQ("sd", g_m4board.sd_root_path.get());
+  EXPECT_EQ(IpcConfigStatus::Ok, ipc_config_set("m4_sd_path", "", effect, note,
+                                                IpcConfigHold::Lease));
+  EXPECT_EQ("", g_m4board.sd_root_path.get());
+  g_m4board.sd_root_path = saved;
+}
+
 TEST_F(IpcServerTest, MemFindHex) {
   // Write a known pattern at 0x1000
   send_command("mem write 0x1000 DEADBEEF");
@@ -3738,6 +3979,20 @@ TEST_F(IpcServerTest, BreakpointAndWatchpointClausesFollowTheSameRules) {
   }
 }
 
+// `iobp add` has no pass clause: "pass" is no word of its own, and inside a
+// condition it is part of the expression.
+TEST_F(IpcServerTest, PortBreakpointClausesHaveNoPassCount) {
+  std::string const add = "iobp add BC00 ";
+  EXPECT_OK(send_command(add + "FF00 OUT IF a = 1"));
+  std::string const list = send_command("iobp list");
+  EXPECT_NE(std::string::npos, list.find("BC00/FF00/out[if a = 1]")) << list;
+  EXPECT_EQ("ERR 400 bad-expr: empty condition\n", send_command(add + "if"));
+  EXPECT_EQ("ERR 400 unknown-word 'pass'\n", send_command(add + "pass 3"));
+  EXPECT_TRUE(refused(send_command(add + "if a = 1 pass 3"), "400 bad-expr"));
+  EXPECT_EQ(list, send_command("iobp list"));
+  EXPECT_OK(send_command("iobp clear"));
+}
+
 TEST_F(IpcServerTest, WatchpointAndPortArgumentsAreNotGuessed) {
   for (char const* command :
        {"wp add 0x4000 0", "wp add 0x4000 65536", "wp add 0x4000 1z",
@@ -3824,6 +4079,62 @@ TEST_F(IpcServerTest, TheM4FolderMayBeQuotedOrNot) {
     EXPECT_EQ("/x/My Games/sd", g_m4board.sd_root_path.get()) << typed;
   }
   g_m4board.sd_root_path = before;
+}
+
+TEST_F(IpcServerTest, AssemblingAddsItsLabelsToTheSymbolsNotItsConstants) {
+  SpacedDir const dir;
+  std::ofstream(dir.file("names.asm"))
+      << "Count equ 5\n org &4000\nMainLoop: ld a,Count\n ret\n";
+  EXPECT_OK(send_command("asm load \"" + dir.file("names.asm") + "\""));
+  EXPECT_OK(send_command("asm assemble"));
+  EXPECT_EQ(0u, send_command("sym lookup 0x4000").find("OK MainLoop"));
+  EXPECT_EQ(0u, send_command("sym lookup MAINLOOP").find("OK 4000"));
+  std::string const list = send_command("sym list");
+  EXPECT_EQ(0u, list.find("OK count=1\n")) << list;
+  EXPECT_OK(send_command("sym del MAINLOOP"));
+  EXPECT_EQ(0u, send_command("sym list").find("OK count=0\n"));
+  g_asm_source.set("");
+}
+
+TEST_F(IpcServerTest, AnAsmSearchMayHoldSeveralWildcards) {
+  EXPECT_OK(send_command("mem write 0x4000 3A3412"));  // ld a,($1234)
+  std::string const both = send_command("mem find asm 0x4000 0x4000 ld *(*)");
+  EXPECT_EQ("OK 4000\n", both);
+  EXPECT_EQ("OK 4000\n", send_command("mem find asm 0x4000 0x4000 ld a,*"));
+  EXPECT_EQ("OK\n", send_command("mem find asm 0x4000 0x4000 ld *,hl"));
+}
+
+TEST_F(IpcServerTest, ASymbolFileMustBeAFile) {
+  SpacedDir const dir;
+  std::string const folder = dir.file("folder.sym");
+  std::filesystem::create_directories(folder);
+  EXPECT_TRUE(
+      refused(send_command("sym load \"" + folder + "\""), "400 not-a-file"));
+}
+
+#ifndef _WIN32
+// Opening a pipe waits for the other end, which never comes here.
+TEST_F(IpcServerTest, ANamedPipeIsNeitherReadNorWritten) {
+  SpacedDir const dir;
+  std::string const pipe = dir.file("pipe");
+  ASSERT_EQ(0, mkfifo(pipe.c_str(), 0600));
+  EXPECT_TRUE(
+      refused(send_command("sym load \"" + pipe + "\""), "400 not-a-file"));
+  EXPECT_TRUE(refused(send_command("snapshot save \"" + pipe + "\""),
+                      "500 snapshot-save"));
+  kcpc::Stamp stamp;
+  std::string message;
+  EXPECT_EQ(kcpc::Status::kBadPayload,
+            kcpc_host_snapshot_save(pipe, stamp, message));
+  EXPECT_EQ("the path is not a file", message);
+}
+#endif
+
+TEST_F(IpcServerTest, AGifDelayOutsideTheFormatIsRefused) {
+  for (std::string const delay : {"0", "-1", "65536"}) {
+    std::string const reply = send_command("frames dump x.gif 1 " + delay);
+    EXPECT_TRUE(refused(reply, "400 delay")) << delay << ": " << reply;
+  }
 }
 
 TEST_F(IpcServerTest, ALongNameDoesNotCutAReplyShort) {

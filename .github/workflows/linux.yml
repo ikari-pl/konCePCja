@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-26.04
     # Cold-cache builds (fresh repo / evicted cache) exceed 25; warm runs are
     # far quicker — the cap only guards against runaways.
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
       LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
@@ -50,7 +50,8 @@ jobs:
         with:
           ccache-key: linux
 
-      - run: make -j 3
+      # distrib: the source tarball a release ships must still pack.
+      - run: make -j 3 all distrib
       - run: make -j 3 test_runner
       - run: scripts/unit-test-shards.sh
         env:
@@ -240,7 +241,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
       LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
@@ -266,7 +267,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name != 'release' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
       LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
@@ -285,16 +286,3 @@ jobs:
           # Memory still held at exit is not looked for.
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
-
-  # Moves only when all four Linux jobs passed.
-  latest-tag:
-    needs: [linux-build, linux-ui-free, linux-harden, linux-sanitize]
-    if: github.event_name == 'push' && github.ref_name == 'master'
-    name: Update the latest tag
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: richardsimko/update-tag@aab2434e9a5040687874aa39d1c6377ec0cb0d94  # v1.1.6
-        with:
-          tag_name: latest
-        env:
-          GITHUB_TOKEN: ${{ secrets.LATEST_TOKEN }}

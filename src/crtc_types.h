@@ -1,9 +1,8 @@
-/* crtc_types.h — CRTC type metadata (Gate C Wave 1, S2 — replacement-ledger).
+/* crtc_types.h — CRTC type metadata.
  *
  * Static facts about the four CRTC variants (which chip ships in which CPC
- * model, chip names, manufacturers). Pure lookup tables consumed by the
- * Machine menu, the IPC server, and machine configuration — independent of
- * either emulation core, so they outlive the legacy crtc.cpp/h. */
+ * model, chip names, manufacturers). Pure lookup tables for the Machine menu,
+ * the IPC server and machine configuration; the chip itself is hw/crtc.h. */
 
 #pragma once
 

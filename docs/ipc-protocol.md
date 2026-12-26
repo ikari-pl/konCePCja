@@ -21,6 +21,12 @@ command of its own. Double quotes do not protect a `;` in `autotype`,
 `config set m4_sd_path` also takes the rest of the command, except that a path in double quotes is
 stored without them.
 
+A path of a host file may be absolute or relative to the emulator's working
+folder. One that leads out of that folder through `..` is
+`ERR 403 path-traversal-blocked`. Two commands take less, with the same reply:
+`plotter export` only a relative path without `..`, and `remote dbg sym` no
+path with a `..` folder in it (see their rows).
+
 A number is hex after `$`, `&`, `#` or `0x`, else decimal, else bare hex
 (`C004`); one with anything else in it (`$BB5Q`) is `ERR 400 bad-number`. Data
 bytes are two hex digits each, run together or apart, with or without a
@@ -32,9 +38,12 @@ A connection stays open for as many lines as the client sends, until it sends
 runs when the client closes its side. A line longer than 4 MiB is refused
 once with `ERR 400 line-too-long`, and the rest of it, up to its newline, is
 dropped rather than run as a command. Paths are UTF-8; on Windows a path that
-is not gets an error reply (`ERR 400 bad-path` from most commands). One connection
-is served at a time: a second client waits until the first is done, then is
-served.
+is not gets an error reply (`ERR 400 bad-path` from most commands). Up to 32
+connections are served at once; more wait until one closes. Commands still run
+one at a time, whoever sent them: the server takes one line from each client in
+turn, so the commands of one line are never mixed with another client's, and a
+command that waits (`wait`, `input key`, `step frame`) holds every client up
+until it ends. A client that leaves a reply unread for 10 s is dropped.
 
 The port is not an HTTP server, and a web page must not be able to drive the
 emulator through the browser. A line that is an HTTP request line (`GET /...`,
@@ -73,8 +82,9 @@ table, `load`. It does not replace this protocol. Its layouts may change
 until the remote GUI has shipped (major version 0): a client must be built
 from the same checkout as the core.
 
-The port is only the default: every server probes forward when its port is
-taken, so a stale instance can hold 6543 and the new one lands elsewhere. Read
+The port is only the default: every server tries the next ones when its port is
+taken (this one 6543 to 6552), so a stale instance can hold 6543 and the new
+one lands elsewhere. With the whole range taken the system picks a port. Read
 the real ports from the **startup manifest**, one YAML document the emulator
 prints on stdout once its servers are up:
 
@@ -129,7 +139,8 @@ nc localhost 6544       # connect — type to interact with the CPC
 - Input is fed through AutoTypeQueue with ANSI escape → CPC key mapping
 - Single client at a time; a new connection replaces the existing one as soon
   as it sends something, or after 300 ms of silence
-- Port probes forward up to +10 if 6544 is taken
+- When 6544 is taken it tries the next ports up to 6553, then lets the system
+  pick one
 - A connection that opens with an HTTP request (a web browser) is closed:
   nothing from it is typed, and a client that was connected stays
 - `telnet status` on the IPC port reports the actual port and whether a client
@@ -246,7 +257,7 @@ grammar has none, and the core refuses a condition it cannot parse), so
 `bp list` can join entries with one.
 | `hash frame` | Reads the core's ring again, shows that frame, and hashes it: `OK crc32= seq= paused= width=768 height=272 stride=2304 format=rgb24`, the same CRC32 the core's own `hash frame` gives for that frame |
 | `screenshot <path>` | That frame as a 768x544 PNG, every row twice, as the core's `screenshot` writes it |
-| `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the window as drawn |
+| `screenshot` / `screenshot window <path>` | The shown frame to the screenshot directory / the picture the video style keeps, before the window scales it and without the UI. `ERR 503 no-frame` before the first frame, `ERR 500 write-failed` when the file cannot be written |
 | `help` | This list |
 
 Everything else is refused with `ERR 409 no-local-machine`: it would act on
@@ -338,7 +349,13 @@ entry added and delete a watchpoint by its row. So in a frontend:
 |---------|-------------|
 | `ping` | Returns `OK pong` |
 | `version` | Returns version string |
-| `help` | Lists all commands |
+| `help [command]` | Lists all commands, or explains one |
+| `disconnect` | Closes this connection; what follows it is not run |
+| `gui` | Whether the program draws a window: `OK gui=1 ...`, or `gui=0` with `--headless` (`SDL_VIDEODRIVER=dummy` still counts as a window) |
+| `telnet status` | The text console's port, and whether a client is connected |
+| `commands` | The command names, one per line after `OK` |
+| `metrics` | Timing averages of the last second, on one line: `frame_time_avg_us`, `display_time_avg_us`, `z80_time_avg_us`, `sleep_time_avg_us`, `audio_queue_avg_ms`, `audio_queue_min_ms`, `audio_underruns`, `audio_near_underruns` |
+| `plugins` | The video plugins: `OK count=N`, then a line `idx=I name=...` for each; `idx` is the `scr_style` value |
 | `quit [code]` | Exit emulator with given code (default 0, reported modulo 256 — all a process exit status carries, so `quit 256` is 0). Never asks about unsaved disk changes: a scripted quit has nobody to answer a dialog, so a disc's unsaved writes are saved as `disk eject` saves them |
 | `pause` | Pause emulation |
 | `run` | Resume emulation. `ERR 409 pause-lease-held` if a pause lease still owns the machine |
@@ -511,7 +528,10 @@ echo "iobp add 0xF400 0xFF00 in" | nc -w 1 localhost 6543
 
 ## Waiting
 
-All wait commands resume emulation, block until condition or timeout, then pause.
+`wait pc`, `wait mem` and `wait vbl` resume emulation, block until the condition
+or the timeout, then pause. `wait bp` changes nothing: it neither starts nor
+stops the machine, it waits for a hit of the machine as it runs, so send `run`
+first.
 
 | Command | Description |
 |---------|-------------|
@@ -537,9 +557,10 @@ CRC32 hashes for CI regression testing.
 
 | Command | Description |
 |---------|-------------|
-| `screenshot [path]` | Save the machine's canonical frame (the bytes `hash frame` hashes) as a PNG, each row shown twice: 768x544 RGBA in every build, whatever the window scale, scanline setting or video plugin. Copied between two frames, so a running machine gives one whole frame, never rows of two. With no path, the file goes to the screenshot directory under a timestamped name (as F3). `ERR 503 <why>` when the frame cannot be copied (`no-machine`, `shutting-down` or `busy`, as for `hash frame`), `ERR 500 write-failed` when the file cannot be written |
-| `screenshot window <path>` | Capture the emulator window on the next rendered frame. The UI-free build has no window: `ERR 503 no-window` `--headless` answers the same, at once. `OK` once the file is written; `ERR 500 write-failed` when it could not be, `ERR 504 timeout` when no frame was drawn within 5 s |
-| `snapshot save <path>` | Save emulator state (.sna) |
+| `screenshot [path]` | Save the machine's canonical frame (the bytes `hash frame` hashes) as a PNG, each row shown twice: 768x544 RGBA in every build, whatever the window scale, scanline setting or video plugin. Copied between two frames, so a running machine gives one whole frame, never rows of two. With no path, the file goes to the screenshot directory under a timestamped name (as F3), with the same errors. `ERR 503 <why>` when the frame cannot be copied (`no-machine`, `shutting-down` or `busy`, as for `hash frame`), `ERR 500 write-failed` when the file cannot be written |
+| `repaint [--screenshot <path>]` | Draw the screen again from the CRTC registers and video memory as they are now, without running the CPU; with a path, also save it as a PNG. `ERR 408 timeout` when no frame was drawn in time |
+| `screenshot window <path>` | Save the picture the video style keeps (its software scaler applied) on the next rendered frame: before the window scales it, without the CRT shader and without the UI. The UI-free build has no window: `ERR 503 no-window` `--headless` answers the same, at once. `OK` once the file is written; `ERR 500 write-failed` when it could not be, `ERR 504 timeout` when no frame was drawn within 5 s |
+| `snapshot save <path>` | Save emulator state (.sna). `ERR 500 snapshot-save` when it cannot be written, which includes a path that exists and is no file |
 | `snapshot load <path>` | Load emulator state (.sna). A successful load goes on the snapshot Recent list, as `load` does |
 
 ## Watchpoints
@@ -571,11 +592,11 @@ Load, manage, and query the global symbol table. Symbols appear in disassembly o
 
 | Command | Response |
 |---------|----------|
-| `sym load <file>` | `OK loaded=N` — merge symbols from .sym file |
+| `sym load <file>` | `OK loaded=N` — merge symbols from .sym file. `ERR 400 not-a-file` for a directory or a pipe, `ERR 400 file-too-large` above 16 MB |
 | `sym add <addr> <name>` | `OK` |
-| `sym del <name>` | `OK` |
+| `sym del <name>` | `OK`, also when there is no such symbol. The name is matched as in `sym lookup` |
 | `sym list [filter]` | `OK count=N\n  ADDR NAME\n ...` — optional substring filter |
-| `sym lookup <addr_or_name>` | `OK <name>` or `OK <addr>` — bidirectional lookup |
+| `sym lookup <addr_or_name>` | `OK <name>` or `OK <addr>` — bidirectional lookup. A name spelt exactly so comes first, then one that differs only in case (the first in sort order when several do) |
 
 ```bash
 echo "sym add 0x0038 irq_handler" | nc -w 1 localhost 6543
@@ -624,6 +645,19 @@ echo "stack 8" | nc -w 1 localhost 6543
 | `disasm follow <addr>` | Recursive disassembly following jumps and calls from entry point. Includes symbol labels. |
 | `disasm refs <addr>` | Cross-reference search: find all CALL/JP/JR instructions targeting addr. Max 100 results. |
 
+## Assembler
+
+The source DevTools' Assembler window edits, assembled into memory.
+
+| Command | Description |
+|---------|-------------|
+| `asm text <source>` | Replace the source with the rest of the command |
+| `asm load <path>` | Replace it with a file |
+| `asm source` | Print it |
+| `asm assemble` | Assemble it and write the bytes: `OK bytes=N start=XXXX end=XXXX [warnings=N]`, where `end` is the address behind the last byte. The labels are added to the [symbols](#symbols) as they are spelt in the source; `EQU` and `DEFL` constants are not. With an error nothing is written: `ERR asm N errors` |
+| `asm errors` | Assemble without writing: `OK no-errors`, or one `line=N <message>` per error; warnings follow |
+| `asm symbols` | Every name and its value, constants included, in upper case: `OK START=4000 ...` |
+
 ## Input Replay
 
 ### Key names
@@ -645,6 +679,9 @@ Single characters work directly: `A`-`Z`, `a`-`z`, `0`-`9`, punctuation.
 | `input mouse move <dx> <dy>` | Relative mouse motion (mickeys) fed to the AMX/Symbiface mouse. Requires a mouse device enabled (`input.amx_mouse=1` or `peripheral.symbiface=1`), else `ERR 409`. |
 | `input mouse button <L\|M\|R> <down\|up>` | Press/release one mouse button. |
 | `input mouse buttons <mask>` | Set the whole SDL button mask at once (Left=1, Middle=2, Right=4). |
+| `input gun move <x> <y>` | Aim the light gun, in pixels of the window that shows the CPC screen. Requires a light gun (`input.lightgun`), else `ERR 409`. |
+| `input gun trigger <down\|up>` | Press or release the gun's trigger (with the Trojan gun, joystick 0's Fire 1 too). |
+| `input state [row]` | The keys held now: `OK held=<names>` (`(none)` for none), or for one matrix row (0-9) `OK row<N>=0x<byte> held=<names>`; a 0 bit is a pressed key. |
 
 > **Note:** `input type` routes through the same AutoTypeQueue as `autotype`, so WinAPE `~KEY~` tokens (`~ENTER~`, `~PAUSE n~`, `~SEMICOLON~`, ...) and newlines work identically in both commands.
 >
@@ -675,13 +712,13 @@ Ring-buffer recording of Z80 instruction execution.
 | `trace status` | `OK active=0\|1 entries=N` |
 | `trace dump <path>` | Write trace to text file. Format: `ADDR OPCODE A=xx F=xx BC=xxxx DE=xxxx HL=xxxx SP=xxxx` `ERR 500 trace-dump-failed` when it cannot all be written |
 | `trace on_crash <path>` | Enable tracing and auto-dump on breakpoint hit. |
-| `trace <n>` | Step-trace (max 65536): pause, execute N instructions one at a time, print one line per retired instruction, then leave the machine stopped. Reply: `OK count=N` (the lines that follow, which is fewer than asked when ` truncated=1` is also present), then one line each: `  PC: BYTES MNEMONIC SP=xxxx (+d) A=xx F=xx BC=xxxx DE=xxxx HL=xxxx IX=xxxx IY=xxxx banks[ROMlo,RAM1,RAM2,ROMup]`. Registers and `banks[...]` are post-step; the SP delta annotates stack changes (e.g. `(-2)` on PUSH, signed 16-bit so wraparound still reads correctly). `banks[...]` labels each 16K slot by what a CPU read there answers from, decoded by the memory device itself: `ROMlo` (firmware), `ROMup` (built-in upper ROM), `ROM<n>` (expansion ROM n, e.g. `ROM7` = AMSDOS), `CART<n>` (Plus cartridge page n, including the RMR2-relocated low ROM: the bank, 0-31, on a `.cpr`; 32 × block + bank, 0-95, on a PicoGX `.xpr` of more than 32 pages, so `CART33` is bank 1 of the second block), `ASIC` (Plus register page at &4000), or `RAM<page>` (the PAL page, 0-7: pages 4-7 are the selected expansion bank's, and the bank itself is not shown, so two 512K banks label alike). Expansion overlays that answer reads on top of this decode (Multiface II RAM/ROM, the M4 board's ROM windows) are not shown in `banks[...]`. A step that was an interrupt entry rather than the instruction at PC prints `<INT IM0>`/`<INT IM1>`/`<INT IM2>`/`<NMI>` in the mnemonic column with no bytes; its PC is the address interrupted, and the next line starts at the handler. Bounded by count and by a 5 s wall-clock budget (the server is single-connection and the pause lease is held throughout): on expiry the lines traced so far come back with `truncated=1`. Worst case is ~65536 lines of ~130 bytes (~8.5 MB). Breakpoints are not honored mid-trace (same as `step in`). `<n>` must start with a digit, `+`, `-` or a `$`/`#`/`&` prefix, so a keyword made only of hex letters is never read as a count; extra arguments are `ERR 400 usage`. After `$`/`#`/`&` the rest is hex (trailing non-hex characters are ignored). Otherwise `0x` is hex, a leading `0` is octal (`010` is 8), and anything else is decimal; if that does not consume the whole token it is re-read as bare hex, so `1A` is 26 and `1e3` is 0x1E3. A sign is accepted (`+5` is 5); a count below 1 or too big for an int is `ERR 400 bad-count`, above 65536 is `ERR 400 too-many`. Unlike `trace on`, it does not touch the trace ring buffer (`trace status`/`trace dump` are unaffected), and its line format is its own: `trace dump` writes `ADDR OPCODE A=.. F=.. BC=.. DE=.. HL=.. SP=..` with registers as captured by the recorder, without bytes, disassembly, IX/IY, SP delta or bank map. |
+| `trace <n>` | Step-trace (max 65536): pause, execute N instructions one at a time, print one line per retired instruction, then leave the machine stopped. Reply: `OK count=N` (the lines that follow, which is fewer than asked when ` truncated=1` is also present), then one line each: `  PC: BYTES MNEMONIC SP=xxxx (+d) A=xx F=xx BC=xxxx DE=xxxx HL=xxxx IX=xxxx IY=xxxx banks[ROMlo,RAM1,RAM2,ROMup]`. Registers and `banks[...]` are post-step; the SP delta annotates stack changes (e.g. `(-2)` on PUSH, signed 16-bit so wraparound still reads correctly). `banks[...]` labels each 16K slot by what a CPU read there answers from, decoded by the memory device itself: `ROMlo` (firmware), `ROMup` (built-in upper ROM), `ROM<n>` (expansion ROM n, e.g. `ROM7` = AMSDOS), `CART<n>` (Plus cartridge page n, including the RMR2-relocated low ROM: the bank, 0-31, on a `.cpr`; 32 × block + bank, 0-95, on a PicoGX `.xpr` of more than 32 pages, so `CART33` is bank 1 of the second block), `ASIC` (Plus register page at &4000), or `RAM<page>` (the PAL page, 0-7: pages 4-7 are the selected expansion bank's, and the bank itself is not shown, so two 512K banks label alike). Expansion overlays that answer reads on top of this decode (Multiface II RAM/ROM, the M4 board's ROM windows) are not shown in `banks[...]`. A step that was an interrupt entry rather than the instruction at PC prints `<INT IM0>`/`<INT IM1>`/`<INT IM2>`/`<NMI>` in the mnemonic column with no bytes; its PC is the address interrupted, and the next line starts at the handler. Bounded by count and by a 5 s wall-clock budget (the server runs one command at a time for all its clients and the pause lease is held throughout): on expiry the lines traced so far come back with `truncated=1`. Worst case is ~65536 lines of ~130 bytes (~8.5 MB). Breakpoints are not honored mid-trace (same as `step in`). `<n>` must start with a digit, `+`, `-` or a `$`/`#`/`&` prefix, so a keyword made only of hex letters is never read as a count; extra arguments are `ERR 400 usage`. After `$`/`#`/`&` the rest is hex (anything else in it is `ERR 400 bad-count`). Otherwise `0x` is hex, a leading `0` is octal (`010` is 8), and anything else is decimal; if that does not consume the whole token it is re-read as bare hex, so `1A` is 26 and `1e3` is 0x1E3. A sign is accepted (`+5` is 5); a count below 1 or too big for an int is `ERR 400 bad-count`, above 65536 is `ERR 400 too-many`. Unlike `trace on`, it does not touch the trace ring buffer (`trace status`/`trace dump` are unaffected), and its line format is its own: `trace dump` writes `ADDR OPCODE A=.. F=.. BC=.. DE=.. HL=.. SP=..` with registers as captured by the recorder, without bytes, disassembly, IX/IY, SP delta or bank map. |
 
 ## Frame Dumps
 
 | Command | Description |
 |---------|-------------|
-| `frames dump <pattern> <count> [delay_cs]` | Advance N frames, saving output. If pattern ends in `.gif`, produces an animated GIF of the machine's canonical frame (the bytes `hash frame` hashes), each row shown twice: 768x544 in every build. Otherwise, saves a PNG per frame, as `screenshot` does (768x544, the frame that step stopped on). Max 10000 frames. A breakpoint that fires mid-recording ends it there: the reply counts the frames actually recorded (`OK frames=N` / `OK saved=N`) and the machine stays stopped for `wait bp`. A frame that cannot be copied is a failure, not a short recording: no GIF is written (the PNGs already saved stay) and the reply is `ERR 503 <why> frames=N of M` (N frames recorded of the M asked for; `<why>` is `no-machine`, `shutting-down` or `busy`, as for `hash frame`), and the same reasons without the count refuse a recording before its first frame. `ERR 409 frame-step-busy` while another frame step runs (see `step frame`); one that takes the counter mid-recording ends the recording there. A PNG that cannot be written ends the dump: `ERR 500 write-failed saved=N of M`. |
+| `frames dump <pattern> <count> [delay_cs]` | Advance N frames, saving output. If pattern ends in `.gif`, produces an animated GIF of the machine's canonical frame (the bytes `hash frame` hashes), each row shown twice: 768x544 in every build. Otherwise, saves a PNG per frame, as `screenshot` does (768x544, the frame that step stopped on). Max 10000 frames. A breakpoint that fires mid-recording ends it there: the reply counts the frames actually recorded (`OK frames=N` / `OK saved=N`) and the machine stays stopped for `wait bp`. A frame that cannot be copied is a failure, not a short recording: no GIF is written (the PNGs already saved stay) and the reply is `ERR 503 <why> frames=N of M` (N frames recorded of the M asked for; `<why>` is `no-machine`, `shutting-down` or `busy`, as for `hash frame`), and the same reasons without the count refuse a recording before its first frame. `ERR 409 frame-step-busy` while another frame step runs (see `step frame`); one that takes the counter mid-recording ends the recording there. `delay_cs` is a GIF's time per frame in 1/100 s, 1-65535 (default 2), else `ERR 400`. A frame the GIF cannot take ends it with nothing written: `ERR 500 gif-frame-failed frames=N of M`. A PNG that cannot be written ends the dump: `ERR 500 write-failed saved=N of M`. |
 
 **PNG mode** (default): Pattern uses printf `%d`/`%04d` for frame number, or `_NNNN.png` is appended. Returns `OK saved=N`.
 
@@ -789,7 +826,9 @@ Unknown identifiers and unknown function names are **refused at arm time**
 | `*` `/` `mod` | Multiplication, division, modulo (`%` after a complete operand means `mod`) |
 | `not` | Logical NOT (unary): nonzero → 0, zero → -1 |
 
-All operations are 32-bit signed integers. Division by zero returns 0.
+All operations are 32-bit signed integers and wrap around. Division by zero
+returns 0. An expression nests at most 64 levels deep and has at most 1000
+numbers, names and operators; a longer one is refused like any other bad one.
 
 **Precedence trap:** `and` binds looser than comparisons — write
 `(f & 0xFF) >= 0`, not `f & 0xFF >= 0`.
@@ -873,9 +912,9 @@ WinAPE-compatible auto-type with special key syntax.
 
 | Command | Description |
 |---------|-------------|
-| `autotype <text>` | Queue text for typing. Supports `~KEY~` syntax for special keys (e.g. `~ENTER~`, `~SHIFT~`). |
+| `autotype <text>` | Queue text for typing. Supports `~KEY~` syntax for special keys (e.g. `~ENTER~`, `~SHIFT~`). `ERR 400` when 262144 key actions would be queued with it, or for a `~PAUSE n~` above 180000 frames (an hour) |
 | `autotype status` | `OK active: N actions remaining` or `OK idle` |
-| `autotype clear` | Cancel pending auto-type queue. |
+| `autotype clear` | Cancel pending auto-type queue. The key being typed is let go. |
 
 > A literal `;` cannot appear in `<text>` for `autotype` or `input type`: the
 > IPC line parser splits every raw line on `;` for command chaining before
@@ -1080,9 +1119,9 @@ Save and switch between named config presets.
 |---------|-------------|
 | `profile list` | List profiles. Active profile marked with `*`. |
 | `profile current` | Show active profile name |
-| `profile load <name>` | Switch to named profile. A setting the profile does not name keeps its current value; the built-in profiles name only `model` and `ram_size`. Soft settings apply under a pause lease; when `model` or `ram_size` changes, rebuilds the machine on the main thread (same idle path as `config apply`). Load/rebuild failures restore the caller's run state, except `ERR 504 rebuild-still-running` which leaves the machine paused under the in-flight identity; `ERR 409 not-from-event` as an `event` command |
+| `profile load <name>` | Switch to named profile. A setting the profile does not name keeps its current value; the built-in profiles name only `model` and `ram_size`. Soft settings apply under a pause lease; when the profile names a `model` or `ram_size` that is not what the machine was built with (staged values do not count), or the last rebuild failed, rebuilds the machine on the main thread (same idle path as `config apply`), along with whatever else is staged. A profile that names `model` drops a staged `config set model`; a staged `model` or `ram_size` that the profile does not name stays staged when there is no rebuild. A profile that cannot be read changes nothing, and a running machine runs on. `ERR 500 rebuild-failed code=<n>` puts the old settings and the current profile back but leaves no machine: the CPC stays stopped until a `profile load` or `config apply` builds one and `run` starts it. A rebuild refused before it began (`ERR 504 rebuild-not-drained`, `ERR 409 z80-not-idle`, `ERR 503 shutting-down`) puts back the old settings, the current profile and the run state. `ERR 504 rebuild-still-running` keeps the profile's settings and leaves the machine paused; `ERR 409 not-from-event` as an `event` command |
 | `profile save <name>` | Save current config as named profile |
-| `profile delete <name>` | Remove a profile |
+| `profile delete <name>` | Remove a profile. For a built-in's name it removes the file saved over it, and the built-in is back; a built-in itself cannot be deleted |
 
 ## Configuration
 
@@ -1110,8 +1149,11 @@ is read, so a client connecting at launch may see it briefly.
 | `config get model` | `OK 0`-`3` — live CPC model (0=464, 1=664, 2=6128, 3=6128+). While a `config set model` is staged but not yet applied, appends ` pending=<n>` |
 | `config set model <0-3>` | Stage a model change. Returns `OK (apply required)` — it needs `config apply`, **not** plain `reset`: `reset` only resets the board and will NOT reload the model's ROMs or refit its devices |
 | `config apply` | Rebuild the machine with the staged settings. Runs on the main thread (the request is drained once per frame), so it is safe from any connection. `ERR 500 rebuild-failed code=<n>` if the rebuild fails, `ERR 504 rebuild-not-drained` if the main loop never claimed the request, `ERR 504 rebuild-still-running` if a claimed rebuild outlasted the wait; `ERR 409 not-from-event` as an `event` command |
-| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` (`OK (apply required)` too) and everything applied are. On macOS a config read from inside the app bundle (`Contents/Resources`) is saved to the profile path (`$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg`, or `~/.config/koncepcja/koncepcja.cfg`; the first save copies the bundle file there and creates the directories), and from then on `config get file` names that file. `OK saved to <path>` names the file written; `ERR 404 no-config-file` when the session has no config file; `ERR 403 config-not-writable <path>` when the file it would write (or, for one that does not exist yet, its directory; for the profile path, the nearest directory that exists) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
+| `config save` | Write the configuration to the loaded config file (the one `config get file` names; use it as the pre-check) via the autosave-on-exit write-back: printer/scr_window/serial come from the captured intent, not the live values. Runs on the main thread (drained once per frame, like `config apply`). Works in `--headless`, where the automatic saves (exit, Recent list) never write. A `config set model` staged but not applied is **not** saved (the live model is); `ram_size`/`m4board` (`OK (apply required)` too) and everything applied are. A session started with `-c <file>` writes that file, and makes it (with its directories) when it does not exist yet, whichever configuration was read, or none; from then on `config get file` names it. On macOS a config read from inside the app bundle (`Contents/Resources`) is saved to the profile path (`$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg`, or `~/.config/koncepcja/koncepcja.cfg`; the first save copies the bundle file there and creates the directories), and from then on `config get file` names that file. `OK saved to <path>` names the file written; `ERR 404 no-config-file` when the session read no config file and was not started with `-c`; `ERR 403 config-not-writable <path>` when the file it would write (or, for one that does not exist yet, its directory; for the profile path or a new `-c` file, the nearest directory that exists) is not writable; `ERR 500 config-save-failed <path>` when the write itself failed; `ERR 504 config-save-not-drained` / `ERR 504 config-save-still-running` when the main loop did not run it in time; `ERR 409 not-from-event` as an `event` command |
 | `config set silicon_disc <0\|1>` | Enable/disable Silicon Disc |
+| `config get stereo_width` / `config get channel_b` | `OK <percent>` — the two sliders of Settings ▸ Audio |
+| `config set stereo_width <0-100>` | How far apart the sound chip's channels are: 100 (default) = A left only, C right only; 0 = the same on both sides. Applied at once, over up to 40 ms so that it does not click. `ERR 400 stereo_width must be 0-100` |
+| `config set channel_b <50-100>` | How loud channel B is on each side, percent of A and C (default 100). Applied like `stereo_width`. `ERR 400 channel_b must be 50-100` |
 
 ## Status
 
@@ -1301,7 +1343,7 @@ Full-memory search with glob-style wildcards. Searches the entire 64K address sp
 | Command | Description |
 |---------|-------------|
 | `search hex <pattern> [--view=read\|ram]` | Search for hex bytes. `??` = any one byte, `*` = 0 to 256 bytes. Max 256 results. |
-| `search text <pattern> [--view=read\|ram]` | Search for ASCII text. Case-sensitive. |
+| `search text <pattern> [--view=read\|ram]` | Search for ASCII text, in either case. |
 | `search asm <pattern>` | Search for Z80 mnemonics with `?` (single char) and `*` (any sequence) glob wildcards. Always CPU view. |
 
 Note: `search` scans 0x0000-0xFFFF. For range-limited search, use `mem find`.
@@ -1327,12 +1369,16 @@ echo "search asm jp *" | nc -w 1 localhost 6543
 | Code | Meaning |
 |------|---------|
 | `400` | Bad arguments or syntax |
-| `404` | Resource not found |
+| `403` | Not allowed: a path that leads out through `..`, a file that may not be written |
+| `404` | Resource not found, or an unknown command (`unknown-command`) |
 | `408` | Timeout |
+| `409` | Not possible in the state the machine or the server is in (`machine-not-ready`, `z80-not-idle`, `frame-step-busy`, `stopped-elsewhere`, a device that is not fitted, ...) |
 | `415` | Unsupported file format |
-| `500` | Internal error |
-| `501` | Command not implemented |
-| `503` | Service unavailable (e.g. no video surface) |
+| `500` | Internal error; a file that could not be written |
+| `502` | `--connect` frontends: the core's answer could not be read |
+| `503` | Service unavailable (no window, no machine, `shutting-down`) |
+| `504` | The main loop did not do the work in time |
+| `507` | No room: the serial receive queue is full |
 
 ## Typical Automation Workflow
 

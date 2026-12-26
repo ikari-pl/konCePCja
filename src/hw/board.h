@@ -21,7 +21,7 @@ extern "C" {
 
 enum : std::uint8_t {
   BOARD_MAX_DEVICES = 24
-};  // the full 6128+ machine fits 18; headroom
+};  // Machine::build() adds 21 for a full 6128+; headroom
 
 typedef struct Board {
   Device dev[BOARD_MAX_DEVICES]; /* device views (state is caller-owned) */

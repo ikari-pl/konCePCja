@@ -113,6 +113,46 @@ TEST(PpiPsg, KeyboardScanHandshake) {
       << "changing the row nibble reads a different row";
 }
 
+// The Arnold V specs' faulty keyboard scan: port A turned into an input while
+// BDIR and BC1 are still 1. The Plus's port A gives &FF then, which selects no
+// register, and the scan reads &FF. An 8255 drops Port C, and all is well.
+TEST(PpiPsg, PlusScanWithoutAnInactiveStepReadsNothing) {
+  for (const bool plus : {false, true}) {
+    SCOPED_TRACE(plus);
+    Rig rig;
+    make_rig(rig);
+    ppi_set_plus(&rig.ppi, plus);
+    psg_set_key_row(&rig.psg, 5, 0xFB);
+    std::vector<uint8_t> pmem(ppi_state_size());
+    std::vector<uint8_t> smem(psg_state_size());
+    const Device fast_ppi = ppi_init(pmem.data());
+    const Device fast_psg = psg_init(smem.data());
+    fast_ppi.reset(fast_ppi.self);
+    ppi_set_plus(&fast_ppi, plus);
+    psg_set_key_row(&fast_psg, 5, 0xFB);
+    PpiAyLines lines{};
+    const auto both = [&](uint8_t port, uint8_t val) {
+      out(rig, port, val);
+      if (ppi_fast_io_write(&fast_ppi, 0xF400 | (port << 8), val, &lines))
+        psg_fast_lines(&fast_psg, lines.bdir, lines.bc1, lines.da);
+    };
+    both(3, 0x82);
+    both(0, 14);
+    both(2, 0xC0);
+    both(3, 0x92);
+    both(2, 0x40 | 5);
+    const uint8_t expected = plus ? 0xFF : 0xFB;
+    EXPECT_EQ(in(rig, 0), expected);
+    EXPECT_EQ(psg_fast_read(&fast_psg, lines.kbd_row, 0xFF), expected);
+    PsgRegs per_cycle{};
+    PsgRegs fast{};
+    psg_peek(&rig.psg, &per_cycle);
+    psg_peek(&fast_psg, &fast);
+    EXPECT_EQ(per_cycle.sel, plus ? 0xFF : 14);
+    EXPECT_EQ(fast.sel, per_cycle.sel);
+  }
+}
+
 TEST(PpiPsg, RegisterWriteReachesPsgThroughPpi) {
   Rig rig;
   make_rig(rig);

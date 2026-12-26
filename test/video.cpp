@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <string>
+
 #include "koncepcja.h"
 #include "menu_bridge.h"
 #include "video_host.h"
@@ -200,158 +204,74 @@ TEST_F(WindowGeometryTest, ReinitAtAFixedScaleIgnoresThePersistedSize) {
   EXPECT_EQ(h, CPC_VISIBLE_SCR_HEIGHT * 2);
 }
 
-class ComputeRectsTest : public testing::Test {
- public:
-  // Verifies that src corresponds to the whole screen
-  void ExpectFullSrc(bool half_pixels) {
-    EXPECT_EQ(src.x, 0);
-    EXPECT_EQ(src.y, 0);
-    // Width is always CPC_RENDER_WIDTH (768) — native Mode 2 resolution
-    EXPECT_EQ(src.w, CPC_RENDER_WIDTH);
-    // The -4 corresponds to the 'src->h-=2*2' in video.cpp when dh <= 0
-    if (half_pixels) {
-      EXPECT_EQ(src.h, CPC_VISIBLE_SCR_HEIGHT - 4);
-    } else {
-      EXPECT_EQ(src.h, CPC_VISIBLE_SCR_HEIGHT * 2 - 4);
-    }
+// The software scalers draw the picture where it is and all of it: the first
+// row and the last ones too.
+class SoftwareScalerFlipTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    pub = SDL_CreateSurface(CPC_RENDER_WIDTH, CPC_VISIBLE_SCR_HEIGHT * 2,
+                            SDL_PIXELFORMAT_RGB565);
+    scaled = SDL_CreateSurface(pub->w * 2, pub->h * 2, SDL_PIXELFORMAT_RGB565);
+    ASSERT_NE(nullptr, scaled);
   }
-
-  // Verifies that a rectangle corresponds to the whole surface
-  void ExpectRectMatchesSurface(SDL_Rect* r, SDL_Surface* s) {
-    EXPECT_EQ(r->x, 0);
-    EXPECT_EQ(r->y, 0);
-    EXPECT_EQ(r->w, s->w);
-    EXPECT_EQ(r->h, s->h);
+  void TearDown() override {
+    SDL_DestroySurface(pub);
+    SDL_DestroySurface(scaled);
+    pub = nullptr;
+    scaled = nullptr;
   }
-
-  // Verifies that a rectangle fits in the corresponding surface
-  void ExpectRectInSurface(SDL_Rect* r, SDL_Surface* s) {
-    EXPECT_LE(r->x + r->w, s->w);
-    EXPECT_LE(r->y + r->h, s->h);
+  static Uint16* row(SDL_Surface* s, int y) {
+    return reinterpret_cast<Uint16*>(static_cast<Uint8*>(s->pixels) +
+                                     (static_cast<ptrdiff_t>(y) * s->pitch));
   }
-
-  // Verifies that src scaled by a factor 2 fits in dst
-  void ExpectSrcFitsInDst() {
-    EXPECT_LE(src.w * 2, dst.w);
-    EXPECT_LE(src.h * 2, dst.h);
-  }
-
-  // Some checks that should be valid for any call.
-  void ExpectValid() {
-    ExpectRectInSurface(&src, pub);
-    ExpectRectInSurface(&dst, scaled);
-    ExpectSrcFitsInDst();
-  }
-
-  SDL_Surface* CreateSurface(int width, int height) {
-    // BPP shouldn't influence this method. Anyway, it is currently called only
-    // by filters that support only 16bpp.
-    return SDL_CreateSurface(width, height, SDL_PIXELFORMAT_RGB565);
-  }
-
-  SDL_Rect src, dst;
 };
 
-TEST_F(ComputeRectsTest, DefaultSizeHalfPixels) {
-  pub = CreateSurface(CPC_RENDER_WIDTH, CPC_VISIBLE_SCR_HEIGHT);
-  scaled = CreateSurface(2 * CPC_RENDER_WIDTH, 2 * CPC_VISIBLE_SCR_HEIGHT);
-  Uint8 half_pixels = 1;
+TEST_F(SoftwareScalerFlipTest, TheWholePictureIsDrawnInPlace) {
+  constexpr Uint16 kTop = 0xF800;
+  constexpr Uint16 kBottom = 0x001F;
+  std::fill_n(row(pub, 0), pub->w, kTop);
+  for (int y = 1; y < pub->h; ++y) std::fill_n(row(pub, y), pub->w, kBottom);
 
-  compute_rects_for_tests(&src, &dst, half_pixels);
-
-  ExpectFullSrc(half_pixels);
-  ExpectRectMatchesSurface(&dst, scaled);
-  ExpectValid();
-}
-
-TEST_F(ComputeRectsTest, BiggerVidHalfPixels) {
-  for (auto offset : {1, 2, 3, 10, 17, 50, 100, 101}) {
-    pub = CreateSurface(CPC_RENDER_WIDTH, CPC_VISIBLE_SCR_HEIGHT);
-    scaled = CreateSurface(2 * CPC_RENDER_WIDTH + offset,
-                           2 * CPC_VISIBLE_SCR_HEIGHT + offset);
-    Uint8 half_pixels = 1;
-
-    compute_rects_for_tests(&src, &dst, half_pixels);
-
-    ExpectFullSrc(half_pixels);
-    EXPECT_EQ(dst.x, offset / 2);
-    EXPECT_EQ(dst.y, offset / 2);
-    EXPECT_EQ(dst.w, 2 * CPC_RENDER_WIDTH);
-    EXPECT_EQ(dst.h, 2 * CPC_VISIBLE_SCR_HEIGHT);
-    ExpectValid();
+  int tried = 0;
+  for (video_plugin& style : video_plugin_list) {
+    if (std::string(style.name) != "Scale2x (SDL)") continue;
+    ++tried;
+    style.flip(&style);
   }
+  ASSERT_EQ(1, tried);
+  EXPECT_EQ(kTop, row(scaled, 0)[10]);
+  EXPECT_EQ(kTop, row(scaled, 1)[10]);
+  EXPECT_EQ(kBottom, row(scaled, 2)[10]);
+  EXPECT_EQ(kBottom, row(scaled, scaled->h - 1)[10]);
 }
 
-TEST_F(ComputeRectsTest, BiggerPubHalfPixels) {
-  // Offsets must be small enough that scaled surface dimensions stay positive
-  for (auto offset : {1, 2, 3, 10, 17, 50, 100, 101, 200, 300}) {
-    pub = CreateSurface(CPC_RENDER_WIDTH, CPC_VISIBLE_SCR_HEIGHT);
-    scaled = CreateSurface(2 * CPC_RENDER_WIDTH - offset,
-                           2 * CPC_VISIBLE_SCR_HEIGHT - offset);
-    Uint8 half_pixels = 1;
-
-    compute_rects_for_tests(&src, &dst, half_pixels);
-
-    EXPECT_EQ(src.x, (offset + 1) / 4);
-    EXPECT_EQ(src.y, (offset + 1) / 4);
-    EXPECT_EQ(src.w, CPC_RENDER_WIDTH - (offset + 1) / 2);
-    // TODO: There is obviously a problem if offset/2 < 4 compared to when
-    // offset = 0 (where we have -4 here)
-    EXPECT_EQ(src.h, CPC_VISIBLE_SCR_HEIGHT - (offset + 1) / 2);
-    ExpectRectMatchesSurface(&dst, scaled);
-    ExpectValid();
-  }
+// A pixel the Z80 thread wrote is what is shown, whatever its alpha says.
+TEST(VideoRing, PresentingAFrameCopiesIt) {
+  SDL_Surface* const frontend = SDL_CreateSurface(8, 8, SDL_PIXELFORMAT_RGBA32);
+  ASSERT_NE(nullptr, frontend);
+  SDL_Surface* const write = video_ring_init(frontend);
+  ASSERT_NE(frontend, write);
+  SDL_BlendMode mode = SDL_BLENDMODE_BLEND;
+  ASSERT_TRUE(SDL_GetSurfaceBlendMode(write, &mode));
+  EXPECT_EQ(SDL_BLENDMODE_NONE, mode);
+  static_cast<Uint32*>(write->pixels)[0] = 0x00332211;
+  video_ring_publish();
+  video_ring_present();
+  EXPECT_EQ(0x00332211u, static_cast<Uint32*>(frontend->pixels)[0]);
+  video_ring_shutdown();
+  SDL_DestroySurface(frontend);
 }
 
-TEST_F(ComputeRectsTest, DefaultSize) {
-  pub = CreateSurface(CPC_RENDER_WIDTH, 2 * CPC_VISIBLE_SCR_HEIGHT);
-  scaled = CreateSurface(2 * CPC_RENDER_WIDTH, 4 * CPC_VISIBLE_SCR_HEIGHT);
-  Uint8 half_pixels = 0;
-
-  compute_rects_for_tests(&src, &dst, half_pixels);
-
-  ExpectFullSrc(half_pixels);
-  ExpectRectMatchesSurface(&dst, scaled);
-  ExpectValid();
+TEST(VideoPlugins, EveryStyleKeepsItsPlace) {
+  ASSERT_EQ(22u, video_plugin_list.size());
+  EXPECT_STREQ("Advanced Scale2x", video_plugin_list[6].name);
+  EXPECT_TRUE(video_plugin_list[6].hidden);
+  EXPECT_EQ(video_plugin_list[5].flip, video_plugin_list[6].flip);
+  EXPECT_STREQ("Advanced Scale2x (SDL)", video_plugin_list[20].name);
+  EXPECT_TRUE(video_plugin_list[20].hidden);
+  EXPECT_EQ(video_plugin_list[13].flip, video_plugin_list[20].flip);
 }
 
-TEST_F(ComputeRectsTest, BiggerVid) {
-  for (auto offset : {1, 2, 3, 10, 17, 50, 100, 101}) {
-    pub = CreateSurface(CPC_RENDER_WIDTH, 2 * CPC_VISIBLE_SCR_HEIGHT);
-    scaled = CreateSurface(2 * CPC_RENDER_WIDTH + offset,
-                           4 * CPC_VISIBLE_SCR_HEIGHT + offset);
-    Uint8 half_pixels = 0;
-
-    compute_rects_for_tests(&src, &dst, half_pixels);
-
-    ExpectFullSrc(half_pixels);
-    EXPECT_EQ(dst.x, offset / 2);
-    EXPECT_EQ(dst.y, offset / 2);
-    EXPECT_EQ(dst.w, 2 * CPC_RENDER_WIDTH);
-    EXPECT_EQ(dst.h, 4 * CPC_VISIBLE_SCR_HEIGHT);
-    ExpectValid();
-  }
-}
-
-TEST_F(ComputeRectsTest, BiggerPub) {
-  for (auto offset : {1, 2, 3, 10, 17, 50, 100, 101, 200, 300}) {
-    pub = CreateSurface(CPC_RENDER_WIDTH, 2 * CPC_VISIBLE_SCR_HEIGHT);
-    scaled = CreateSurface(2 * CPC_RENDER_WIDTH - offset,
-                           4 * CPC_VISIBLE_SCR_HEIGHT - offset);
-    Uint8 half_pixels = 0;
-
-    compute_rects_for_tests(&src, &dst, half_pixels);
-
-    EXPECT_EQ(src.x, (offset + 1) / 4);
-    EXPECT_EQ(src.y, (offset + 1) / 4);
-    EXPECT_EQ(src.w, CPC_RENDER_WIDTH - (offset + 1) / 2);
-    // TODO: There is obviously a problem if offset/2 < 4 compared to when
-    // offset = 0 (where we have -4 here)
-    EXPECT_EQ(src.h, 2 * CPC_VISIBLE_SCR_HEIGHT - (offset + 1) / 2);
-    ExpectRectMatchesSurface(&dst, scaled);
-    ExpectValid();
-  }
-}
 }  // namespace
 
 // ── Hidden-window fixture ───────────────────────────────────────────────────

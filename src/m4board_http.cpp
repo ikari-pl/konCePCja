@@ -883,6 +883,8 @@ M4HttpServer::HttpResponse M4HttpServer::handle_upload(const HttpRequest& req) {
     // that fails leaves the old file as it was. Listings skip dotfiles.
     auto const part =
         dest.parent_path() / ("." + dest.filename().string() + ".upload");
+    std::error_code ec;
+    std::filesystem::remove(part, ec);  // always a new file
     FILE* f = fopen(part.string().c_str(), "wb");
     if (!f) {
       resp.status = 500;
@@ -893,7 +895,6 @@ M4HttpServer::HttpResponse M4HttpServer::handle_upload(const HttpRequest& req) {
     size_t const written =
         fwrite(req.body.data() + content_start, 1, file_size, f);
     bool const closed = fclose(f) == 0;  // may be where a full disk shows
-    std::error_code ec;
     if (written != file_size || !closed) {
       LOG_ERROR("M4 HTTP: could not write all of "
                 << filename << " (" << written << "/" << file_size << ")");
@@ -1551,33 +1552,29 @@ uint16_t M4HttpServer::resolve_host_port(uint16_t cpc_port) {
 
 // ── Deferred action drain (called from main loop) ────────
 
-extern dword dwMF2Flags;
-
 void M4HttpServer::drain_pending() {
   // Update status snapshots for thread-safe reads from HTTP handlers
-  snapshot_paused.store(CPC.paused);
+  snapshot_paused.store(cpc_announced_stopped());
 
   if (pending_reset.exchange(false)) {
     emulator_reset();
     LOG_INFO("M4 HTTP: reset executed");
   }
   if (pending_pause_toggle.exchange(false)) {
-    if (CPC.paused)
+    // Not CPC.paused, which any lease sets for as long as it is held.
+    bool const paused = cpc_announced_stopped();
+    if (paused)
       cpc_run();  // not dropped under another actor's lease (beads-jlbg)
     else
       cpc_pause();
-    LOG_INFO("M4 HTTP: " << (CPC.paused ? "paused" : "resumed"));
+    LOG_INFO("M4 HTTP: " << (paused ? "resumed" : "paused"));
   }
   if (pending_nmi.exchange(false)) {
-    if (CPC.mf2 && !(dwMF2Flags & MF2_ACTIVE)) {
+    if (CPC.mf2) {
+      // Does nothing while the Multiface is paged in.
       z80_mf2stop();
-      LOG_INFO("M4 HTTP: NMI triggered — Multiface II stop");
-    } else if (CPC.mf2) {
-      // Multiface is loaded but already active — skip
-      LOG_INFO("M4 HTTP: NMI ignored — Multiface II already active");
+      LOG_INFO("M4 HTTP: NMI — Multiface II stop button pressed");
     } else {
-      // No Multiface loaded; don't call z80_mf2stop() as it would set
-      // MF2 flags on a non-existent Multiface.
       LOG_INFO("M4 HTTP: NMI ignored — no Multiface II loaded");
     }
   }

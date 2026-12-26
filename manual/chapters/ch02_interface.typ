@@ -55,9 +55,16 @@ emulator:
   [#fkey[F8]], [Toggle the FPS display],
   [#fkey[F9]], [Toggle the speed limiter],
   [#fkey[F10]], [Exit konCePCja],
+  [#fkey[F11]], [Paste: type the clipboard's text on the CPC],
   [#fkey[F12]], [Toggle the developer tools],
   [#fkey[Shift+F1]], [Virtual keyboard],
+  [#fkey[Shift+F2]], [Toggle the developer tools, like #fkey[F12]],
   [#fkey[Shift+F3]], [Save a snapshot],
+  [#fkey[Shift+F4]], [Load the last snapshot],
+  [#fkey[Shift+F5]], [Next disc of the ZIP archive in drive A],
+  [#fkey[Shift+F6]], [Virtual joystick],
+  [#fkey[Shift+F7]], [Light gun: off, Magnum Phaser, Trojan Light Phazer (Chapter 6)],
+  [#fkey[Shift+F9]], [Step through the run tiers, how closely the hardware is simulated: auto (picks by itself), fast, wake],
 )
 
 While a developer-tools window has the keyboard, four of these belong to the

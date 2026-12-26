@@ -28,10 +28,8 @@ typedef int ssize_t;
 
 #include "bounded_deadline.h"
 #include "log.h"
-#include "plotter.h"
 #include "serial_interface.h"
 #include "subcycle_bridge.h"
-#include "z80_view.h"
 
 // File Backend Implementation
 FileBackend::FileBackend(std::string input_path, std::string output_path)
@@ -227,74 +225,6 @@ std::vector<std::string> HostSerialBackend::list_ports() {
   return ports;
 }
 #endif  // _WIN32
-
-// Null Modem Backend Implementation
-NullModemBackend::NullModemBackend() : open_(false), peer_(nullptr) {}
-
-NullModemBackend::~NullModemBackend() { close(); }
-
-bool NullModemBackend::open() {
-  open_ = true;
-  return true;
-}
-
-void NullModemBackend::close() {
-  if (peer_) {
-    if (peer_->peer_ == this) {
-      {
-        std::scoped_lock const lock(peer_->rx_mutex_);
-        while (!peer_->rx_buffer_.empty()) peer_->rx_buffer_.pop();
-      }
-      peer_->peer_ = nullptr;
-    }
-    peer_ = nullptr;
-  }
-  {
-    std::scoped_lock const lock(rx_mutex_);
-    while (!rx_buffer_.empty()) rx_buffer_.pop();
-  }
-  open_ = false;
-}
-
-bool NullModemBackend::send(uint8_t byte) {
-  if (!peer_ || !open_) return false;
-  std::scoped_lock const lock(peer_->rx_mutex_);
-  peer_->rx_buffer_.push(byte);
-  return true;
-}
-
-bool NullModemBackend::has_data() const {
-  std::scoped_lock const lock(rx_mutex_);
-  return !rx_buffer_.empty();
-}
-
-uint8_t NullModemBackend::recv() {
-  std::scoped_lock const lock(rx_mutex_);
-  if (rx_buffer_.empty()) return 0;
-  uint8_t const byte = rx_buffer_.front();
-  rx_buffer_.pop();
-  return byte;
-}
-
-std::string NullModemBackend::status() const {
-  if (peer_) {
-    return "Connected to peer";
-  }
-  return "Waiting for peer connection";
-}
-
-void NullModemBackend::connect_peer(NullModemBackend* peer) { peer_ = peer; }
-
-void NullModemBackend::disconnect_peer() {
-  {
-    std::scoped_lock const lock(rx_mutex_);
-    while (!rx_buffer_.empty()) rx_buffer_.pop();
-  }
-  if (peer_ && peer_->peer_ == this) {
-    peer_->peer_ = nullptr;
-  }
-  peer_ = nullptr;
-}
 
 // TCP Socket Backend Implementation
 #ifdef _WIN32
@@ -506,11 +436,17 @@ bool TcpSocketBackend::send(uint8_t byte) {
   return false;
 }
 
+std::size_t TcpSocketBackend::rx_waiting() const {
+  std::scoped_lock const lock(rx_mutex_);
+  return rx_buffer_.size();
+}
+
 bool TcpSocketBackend::has_data() const {
   if (resolve_connect(0) == State::Connected) {
-    // Drain pending socket data into rx_buffer_ (the socket is non-blocking).
+    // Take what the socket has (it is non-blocking), but only so much ahead of
+    // the CPC: past that it stays with the kernel, and TCP slows the sender.
     uint8_t buf[256];
-    for (;;) {
+    while (rx_waiting() < kRxAhead) {
       auto const n = ::recv(sockfd_, reinterpret_cast<char*>(buf),
                             static_cast<int>(sizeof(buf)), MSG_DONTWAIT);
       if (n > 0) {
@@ -532,7 +468,7 @@ uint8_t TcpSocketBackend::recv() {
   if (!has_data()) return 0;
   std::scoped_lock const lock(rx_mutex_);
   uint8_t const byte = rx_buffer_.front();
-  rx_buffer_.erase(rx_buffer_.begin());
+  rx_buffer_.pop_front();
   return byte;
 }
 
@@ -722,8 +658,6 @@ void SerialInterface::apply_config() {
       std::scoped_lock const lock(queue_mu_);
       rx_queue_.clear();
     }
-    z80_set_bdos_serial_out_hook(nullptr);
-    z80_set_bdos_serial_in_hook(nullptr);
     return;
   }
 
@@ -731,6 +665,7 @@ void SerialInterface::apply_config() {
   std::shared_ptr<SerialBackend> next;
   switch (cfg.backend_type) {
     case SerialBackendType::Null:
+    default:  // a number from a config file that names no backend
       next = std::make_shared<NullBackend>();
       break;
 
@@ -740,10 +675,6 @@ void SerialInterface::apply_config() {
 
     case SerialBackendType::HostSerial:
       next = std::make_shared<HostSerialBackend>(cfg.device_path);
-      break;
-
-    case SerialBackendType::NullModem:
-      next = std::make_shared<NullModemBackend>();
       break;
 
     case SerialBackendType::TcpSocket:
@@ -761,14 +692,6 @@ void SerialInterface::apply_config() {
     // bytes the CPC sends, pump_rx() for bytes it receives.
     next->open();
     set_backend(next);
-
-    // The BDOS serial hooks that used to shortcut the plotter backend are
-    // retired (beads-5q4v milestone C): the plotter is a bus Device on the
-    // RS232 card's wire now, driven through the DART registers like real
-    // hardware — no firmware-vector intercepts. The hook API itself lives on
-    // in z80_view.h until the legacy core deletion.
-    z80_set_bdos_serial_out_hook(nullptr);
-    z80_set_bdos_serial_in_hook(nullptr);
   }
 }
 
@@ -777,97 +700,3 @@ SIRomManager g_si_rom;
 
 // Global serial interface instance
 SerialInterface g_serial_interface;
-
-// PlotterBackend implementation
-PlotterBackend::PlotterBackend() : open_(false), plotter_(&g_plotter) {}
-
-PlotterBackend::~PlotterBackend() { close(); }
-
-bool PlotterBackend::open() {
-  open_ = true;
-  if (plotter_) {
-    plotter_->reset();
-  }
-  return true;
-}
-
-void PlotterBackend::close() { open_ = false; }
-
-bool PlotterBackend::send(uint8_t byte) {
-  if (!open_) return false;
-
-  if (byte == 0x05) {  // ENQ — buffer-space query
-    // HP 7470A responds with available buffer space as decimal + CR.
-    // The driver reads this via the same BDOS3 read-until-CR loop used for
-    // OS;/OD;. Our emulated plotter has unlimited capacity — report maximum
-    // (128 bytes free).
-    for (char c : std::string("128\r"))
-      response_queue_.push(static_cast<uint8_t>(c));
-    return true;
-  }
-
-  if (plotter_) plotter_->feed_byte(byte & 0x7F);  // HP-GL is 7-bit ASCII
-
-  // Accumulate for query command detection
-  char const c = static_cast<char>(byte & 0x7F);
-  cmd_buf_ += c;
-
-  if (c == ';' || c == ':' || c == '\r' || c == '\n') {
-    process_command();
-    cmd_buf_.clear();
-  }
-  if (cmd_buf_.size() > 64)
-    cmd_buf_.clear();  // safety: discard runaway partial cmds
-  return true;
-}
-
-void PlotterBackend::process_command() {
-  // Uppercase and strip whitespace for matching
-  std::string cmd;
-  for (char const c : cmd_buf_) {
-    if (c >= 'a' && c <= 'z')
-      cmd += static_cast<char>(c - 32);
-    else if (static_cast<uint8_t>(c) > ' ')
-      cmd += c;
-  }
-
-  // OS; — Output Status: plotter responds with decimal status then '\r'
-  // HP 7470A status bits: bit4=Ready(16), bit3=Initialized(8). After
-  // power-on/IN: first call returns 24 (Ready+Initialized), subsequent calls
-  // return 16 (Ready). DDHP7470.PRL reads OS; response until it gets CR,
-  // checking for non-error status.
-  if (cmd.size() >= 2 && cmd[0] == 'O' && cmd[1] == 'S') {
-    for (char c : std::string("16\r"))
-      response_queue_.push(static_cast<uint8_t>(c));
-  }
-  // OD; — Output Digitize/Dimensions: plotter responds with coordinates then
-  // '\r' HP 7470A plottable area: 0,0 to 10900,7650 (0.025mm/unit → 272×191mm ≈
-  // A4)
-  else if (cmd.size() >= 2 && cmd[0] == 'O' && cmd[1] == 'D') {
-    for (char c : std::string("0,0,10900,7650\r"))
-      response_queue_.push(static_cast<uint8_t>(c));
-  }
-  // OI; — Output Identification: returns model string
-  else if (cmd.size() >= 2 && cmd[0] == 'O' && cmd[1] == 'I') {
-    for (char c : std::string("7470A\r"))
-      response_queue_.push(static_cast<uint8_t>(c));
-  }
-}
-
-bool PlotterBackend::has_data() const { return !response_queue_.empty(); }
-
-uint8_t PlotterBackend::recv() {
-  if (!response_queue_.empty()) {
-    uint8_t const b = response_queue_.front();
-    response_queue_.pop();
-    return b;
-  }
-  return 0x00;
-}
-
-std::string PlotterBackend::status() const {
-  if (plotter_ && plotter_->has_output()) {
-    return "HP-GL ready, output pending";
-  }
-  return "HP-GL ready";
-}

@@ -36,7 +36,7 @@ The source of the konCePCja User Manual, for end users (not agents or emulator d
 - Needs the `typst` binary (`brew install typst` on macOS). The CI workflow `.github/workflows/pages.yml` installs the latest release and runs `make -C manual site`; the HTML export is developed against Typst 0.15, and the workflow says to pin the version if a release breaks it.
 - The font path is resolved from the Makefile's own location on purpose. A missing font makes Typst fall back silently and changes the page count, so never build with a different `--font-path`.
 - The manual describes behaviour; it does not own it. When the emulator changes, the matching chapter changes too:
-  - IPC commands (`../docs/ipc-protocol.md`, `src/koncepcja_ipc_server.cpp`) -> `ch09_ipc.typ`, `appendix_b_ipc.typ`.
+  - IPC commands (`../docs/ipc-protocol.md`, `src/koncepcja_ipc_server.cpp`, `src/ipc_commands_*.cpp`) -> `ch09_ipc.typ`, `appendix_b_ipc.typ`.
   - Config keys and defaults (config load and save in `src/kon_cpc_ja.cpp`; `CLAUDE.md` "Key Config Options") -> `ch04_configuration.typ`, `appendix_c_config.typ`.
   - Keys and function keys -> `appendix_a_keys.typ`. M4 board and its HTTP server -> `ch11_m4.typ`.
   - DevTools windows -> `ch07_devtools.typ`, with screenshots in `images/devtools-*.png`.

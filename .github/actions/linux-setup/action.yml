@@ -54,7 +54,7 @@ runs:
         mkdir -p ~/apt-debs/partial
         sudo apt-get -o Acquire::Retries=5 update
         sudo apt-get -o Acquire::Retries=5 -o Dir::Cache::Archives="$HOME/apt-debs" install -y \
-          pkg-config cmake libfreetype6-dev zlib1g-dev libpng-dev \
+          pkg-config cmake zlib1g-dev libpng-dev \
           libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
           libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
           libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev libdecor-0-dev \
@@ -75,15 +75,13 @@ runs:
       uses: actions/cache@v4
       with:
         path: vendor/SDL/install
-        key: sdl3-linux-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch') }}
+        key: sdl3-linux-${{ hashFiles('vendor/SDL/**/*.c', 'vendor/SDL/**/*.h', 'vendor/SDL/CMakeLists.txt', 'vendor/sdl-patches/*.patch', 'scripts/build-sdl.sh') }}
     - name: Build vendored SDL3
       if: steps.cache-sdl.outputs.cache-hit != 'true'
       shell: bash
-      run: |
-        cd vendor/SDL
-        cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/vendor/SDL/install"
-        cmake --build build -j 3
-        cmake --install build
+      env:
+        JOBS: '3'
+      run: scripts/build-sdl.sh
 
     # After the SDL build on purpose: CMake would read CXX="ccache g++" as a
     # compiler named ccache. The makefile honours CXX from the environment.
@@ -92,6 +90,9 @@ runs:
       with:
         key: ${{ inputs.ccache-key }}
         max-size: 400M
+        # Every save is a new cache of a few hundred MB, and GitHub drops the
+        # oldest past 10 GB. Pull requests read the one master saved.
+        save: ${{ github.ref == 'refs/heads/master' }}
     - name: Compile through ccache
       shell: bash
       run: echo "CXX=ccache g++" >> "$GITHUB_ENV"

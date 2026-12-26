@@ -24,9 +24,9 @@
 #include <utility>
 #include <vector>
 
-#include "amdrum.h"     // legacy g_amdrum: the UI toggles its enabled flag
-#include "amx_mouse.h"  // legacy g_amx_mouse: SDL events fill its counters
-#include "cartridge.h"  // cpr_image_bytes: the parsed image's size
+#include "amdrum.h"           // g_amdrum: the UI toggles its enabled flag
+#include "amx_mouse.h"        // g_amx_mouse: SDL events fill its counters
+#include "cartridge.h"        // cpr_image_bytes: the parsed image's size
 #include "config_location.h"  // writable_dir_or
 #include "crtc_types.h"    // crtc_type_to_fit: the setting or the model decides
 #include "disc_save.h"     // where a disc's unsaved writes go
@@ -52,24 +52,24 @@
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"  // pc= / mem= events armed on the probe
 #include "log.h"
-#include "m4board.h"  // legacy g_m4board: the deferred command executor
+#include "m4board.h"           // g_m4board: the deferred command executor
 #include "picogx_save_path.h"  // <cart dir>/saves/<cart>.SAV
 #include "serial_interface.h"  // g_serial_interface config → the serial pair
-#include "silicon_disc.h"  // legacy g_silicon_disc: the battery buffer anchor
+#include "silicon_disc.h"      // g_silicon_disc: the battery buffer anchor
 #include "slotshandler.h"  // dsk_load_bytes / dsk_to_bytes (host↔medium sync)
-#include "smartwatch.h"  // legacy g_smartwatch: the UI toggles its enabled flag
+#include "smartwatch.h"    // g_smartwatch: the UI toggles its enabled flag
 #include "startup_manifest.h"  // startup_manifest_self_pid: the .SAV temp name
-#include "symbiface.h"     // legacy g_symbiface: FIFO fill (SDL/IPC) + config
+#include "symbiface.h"         // g_symbiface: FIFO fill (SDL/IPC) + config
 #include "tape_line_in.h"  // auto-route the tape data signal to its own stream
-#include "trace.h"  // g_trace: per-instruction debug recorder (engine=1 seam)
-#include "zip_archive.h"  // read_media_file: first media entry of a .zip slot
+#include "trace.h"         // g_trace: per-instruction debug recorder
+#include "zip_archive.h"   // read_media_file: first media entry of a .zip slot
 
 extern t_drive driveA;         // host sector view: UI reads its altered flag
 extern t_drive driveB;         // ...and both drives' mechanics (drive_status)
 extern t_FDC FDC;              // motor latch for the status surfaces
 extern byte* memmap_ROM[256];  // host-loaded 16K expansion ROM images
 #include "subcycle/machine.h"
-#include "z80_view.h"  // legacy: the Wave-1 view struct + bench lists (transitional)
+#include "z80_view.h"  // the z80 view struct and the breakpoint lists
 
 extern t_CPC CPC;
 extern std::string chROMFile[4];  // per-model system ROM names (kon_cpc_ja.cpp)
@@ -80,21 +80,17 @@ extern t_z80regs z80;  // host view buffers, filled by debug_sync
 extern t_CRTC CRTC;
 extern t_GateArray GateArray;
 extern t_PSG PSG;
-// legacy tape scope level (tape.cpp); engine=1 mirrors it
 
 namespace {
-// What a latched probe hit means. AGENTS.md: "enum class over int magic
-// numbers ... must use enum class, not bare int with comment-documented
-// constants." kFiltered/kBreak mirror the 0/1 the debug sync returns to the
-// main loop as EC_FRAME_COMPLETE / EC_BREAKPOINT.
+// What a latched probe hit means. kNone: there was none. kFiltered: its
+// condition or pass count says carry on. kBreak: stop the machine.
 enum class ProbeDisposition { kNone, kFiltered, kBreak };
 }  // namespace
 
 namespace {
 // Upper bound on filtered probe hits absorbed inside one host frame. A hot
 // armed address can latch thousands of times per frame; past this we stop and
-// let the next frame carry on, which is exactly the old behaviour and so can
-// only be as slow as before, never slower.
+// let the next frame carry on.
 constexpr int kMaxProbeContinues = 20000;
 
 // What the frame runner tells the OS it computes of each 20 ms period while
@@ -167,9 +163,9 @@ struct Bridge {
   std::vector<uint8_t> mf2rom;        // Multiface II 8K ROM (optional)
   std::atomic<bool> mf2_stop{false};  // deferred STOP (UI -> Z80 thread)
   // Disposition of a probe hit already judged inside subcycle_bridge_frame's
-  // continue loop, waiting for the debug sync to report it. -1 = none pending.
-  // Each hit is judged exactly once: the predicates mutate (hit_count, the
-  // published PC), so re-evaluating in the sync would corrupt pass counts.
+  // continue loop, waiting for the debug sync to report it; kNone when there is
+  // none. Each hit is judged exactly once: the predicates mutate (hit_count,
+  // the published PC), so re-evaluating in the sync would corrupt pass counts.
   ProbeDisposition pending_hit_disposition = ProbeDisposition::kNone;
   // The hit that disposition belongs to. subcycle_bridge_debug_sync() runs
   // subcycle_bridge_sync_regs_view() BEFORE it reports the pending
@@ -228,12 +224,13 @@ struct Bridge {
   // starts as an ordinary one.
   PacingThreadRule pacing_rule;
   bool pacing_thread = false;
+  // The OS wakes it on time from a sleep, so the pacer sleeps to the deadline.
+  bool pacing_exact = false;
   std::thread::id pacing_owner;
   bool active = false;
 
-  // Tape host-side mirror (engine=1): each frame debug_sync mirrors the deck's
-  // live wires back to the legacy tape UI/SFX, which the sub-cycle path
-  // bypasses.
+  // Each frame debug_sync copies the deck's live wires to the host state the
+  // tape UI and sounds read.
   bool prev_tape_running = false;  // motor&&play edge → drive_sounds_tape
   bool tape_lineout_auto =
       false;  // WE auto-armed line-out (don't fight IPC arm)
@@ -369,10 +366,9 @@ std::vector<uint8_t> read_media_file(const t_slot& slot, std::string& ext,
 // drive-sound generator (drive_sounds.cpp): the machine drains FDC events and
 // this forwards motor/seek to drive_sounds. Events-only — the cosmetic audio
 // is NOT summed into the AY output; it renders on its own SDL stream
-// (drive_sounds_fill_stereo) and mixes at the device. drive_sounds self-gates
-// on the [sound] disk_sounds flag. Under engine=1 the legacy
-// io_register_fdc_motor_hook path never runs, so this overlay is the ONLY route
-// from the FDC to the drive-sound generator for the sub-cycle engine.
+// (drive_sounds_fill_stereo) and mixes at the device. drive_sounds keeps
+// quiet by itself while [sound] disk_sounds is off. This is the only route from
+// the FDC to the drive-sound generator.
 struct DriveSoundOverlay : subcycle::AudioOverlay {
   void events(const FdcEvent* ev, int n) override {
     if (g_bridge.benching) return;
@@ -422,7 +418,7 @@ bool debug_lists_engaged(bool waitbreak_armed) {
 
 // Request the tier the run-tier policy chooses. Every frame applies it on
 // entry, and subcycle_bridge_start() once, so a machine that has just been
-// built is already in it (the startup manifest reports it, beads-m9dq).
+// built is already in it (the startup manifest reports it).
 void apply_tier_policy(Bridge& b) {
   if (b.tier_env_pinned) return;  // env pins the tier for bench/harness runs
   using RT = subcycle::Machine::RunTier;
@@ -598,7 +594,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   const int model = static_cast<int>(CPC.model) & 3;
   const std::string rom_file = CPC.rom_path + "/" + chROMFile[model];
   if (model == 3 && pbCartridgeImage != nullptr) {
-    // Plus: boot from the PARSED cartridge (the legacy slot loader ran
+    // Plus: boot from the PARSED cartridge (the slot loader ran
     // cpr_load, extracting the RIFF/AMS! container into pbCartridgeImage — bank
     // 0 = OS / lower ROM, bank 1 = BASIC / upper ROM). Feeding the raw .cpr
     // file to build() would map the container header as executable code.
@@ -608,9 +604,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     // emulator_init() patched only the host's copy of it.
     rom_patch_keyboard(b.rom.data(), b.rom.size(), CPC.model, CPC.keyboard);
   }
-  // Physical RAM the user asked for. Without this the board is always a 128K
-  // 6128: a stock 64K 464 and a 576K Yarek config both booted with 128K while
-  // the status bar and `config get ram_size` reported the requested figure.
+  // Physical RAM the user asked for; the board's own default is 128K.
   b.machine.set_ram_size(static_cast<size_t>(CPC.ram_size) * 1024);
   // The Machine outlives a rebuild: a Silicon Disc the last one had must go
   // when it is off now, or its banks stay in place of the RAM there.
@@ -626,13 +620,8 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // image, not zeros. Power-on and rebuild only: a reset keeps RAM.
   load_ram(b, power_on_ram, power_on_ram_len);
   // The model decides which CRTC the board gets: the ASIC's own on a 6128+,
-  // a UM6845R on a 6128, an HD6845S on a 464/664. Without this the Device
-  // keeps its default type 0, so a `model=3` machine ran a Plus with an
-  // HD6845S while `config get crtc_info` reported the wrong chip — faithfully,
-  // because it reads the Device. The legacy mirror is set from the model at
-  // reset (kon_cpc_ja), but subcycle_bridge_sync_chip_views copies the value
-  // back OUT of the Device, so the Device is the one that matters and no
-  // amount of correct configuration could fix it.
+  // a UM6845R on a 6128, an HD6845S on a 464/664. The Device is the one that
+  // counts: subcycle_bridge_sync_chip_views() copies its type over the host's.
   b.machine.set_crtc_type(crtc_type_to_fit(CPC.crtc_type, CPC.model));
   b.machine.set_overlay(&g_drive_overlay);  // drive sounds (self-gated on cfg)
   if (model == 3 && pbCartridgeImage != nullptr) {
@@ -647,9 +636,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   b.plus_cart = model == 3 && pbCartridgeImage != nullptr;
   if (!b.plus_cart) b.machine.attach_amsdos(b.amsdos.data(), b.amsdos.size());
   // Expansion ROM slots the USER asked for ([rom] slotNN, the ROMs dialog,
-  // IPC `rom load`). Without this the board's roms[] stays empty and every
-  // fitted board — ParaDOS, Utopia, Maxam — falls back to BASIC, so |HELP
-  // never lists it and the ROM looks like it was never fitted.
+  // IPC `rom load`).
   //
   // CPC.rom_file is what makes a slot the user's: the peripheral managers
   // (M4, serial card) put their own images straight into memmap_ROM and never
@@ -673,10 +660,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     // m4board_load_rom() patches a boot stage into the ROM at 0x3800 (the
     // shipped file is 0xFF there): stage1, stage2 and the banner string. That
     // stage is what the firmware's ROM scan runs, and what registers the RSX
-    // commands. The bridge used to re-read the file itself — under a filename
-    // this project does not even ship — so the machine got an unpatched ROM
-    // with nothing to initialise, and the M4 was inert: no banner, no RSX,
-    // drive A still the default.
+    // commands: the bare file leaves the M4 inert.
     byte* const prepared = memmap_ROM[g_m4board.rom_slot];
     if (prepared != nullptr) {
       b.machine.set_m4_slot(g_m4board.rom_slot);
@@ -693,12 +677,10 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     b.m4_loaded = true;
   }
   {  // SI card serial BIOS ROM (rs232-device.md): the plotter/serial chain's
-    // firmware — the serial RSX + AUX routing. engine=1 must page it in
-    // itself; the legacy SIRomManager only fills the engine=0 rom_map. Attach
-    // into the SI card's slot (DEFAULT_SLOT=2) so the firmware's boot ROM scan
-    // finds and initialises it. Gated like the Device pair (enabled + Plotter
-    // backend) so ROM and DART stay consistent; only Faithful-tier, never in
-    // the bench.
+    // firmware — the serial RSX + AUX routing. It goes into the SI card's slot
+    // (DEFAULT_SLOT=2), where the firmware's boot ROM scan finds and
+    // initialises it. Gated like the Device pair (enabled + Plotter backend) so
+    // ROM and DART stay consistent.
     const SerialConfig sc = g_serial_interface.get_config();
     if (sc.enabled && sc.backend_type == SerialBackendType::Plotter) {
       b.serialrom = read_file(CPC.rom_path + "/serial.rom");
@@ -734,9 +716,9 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   if (!slot_a.file.empty()) {
     // Every flux container (.ipf/.raw/.scp/.hfe/.a2r) goes through the unified
     // content-sniffing dispatcher (flux::to_scp) into an in-memory SCP capture
-    // so the sub-cycle FDC plays it as flux, weak bits included. .dsk keeps the
-    // legacy sector path. Flux is drive-A-only (fdc.cpp sel_media). For a
-    // CAPS-encoder IPF, to_scp mirrors the legacy driveA the slot loader
+    // so the sub-cycle FDC plays it as flux, weak bits included. A .dsk is
+    // played as sectors. Flux is drive-A-only (fdc.cpp sel_media). For a
+    // CAPS-encoder IPF, to_scp reads the host's driveA, which the slot loader
     // already ipf_load-ed (loadSlots ran before subcycle_bridge_start).
     std::string ext;  // the INNER extension when the slot file is a .zip
     std::string entry;
@@ -800,8 +782,8 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
 
   // Firmware-vector taps: re-register the app's already-installed console
   // hooks (telnet TXT_OUTPUT / CP/M BDOS) as machine taps — registers still
-  // hold the caller's values at the fetch edge, so A / C+E read exactly as
-  // the legacy per-instruction hook saw them.
+  // hold the caller's values at the fetch edge, so A / C+E are the call's
+  // arguments.
   uint16_t txt_addr = 0;
   if (TxtOutputHook txt_hook = z80_get_txt_output_hook(&txt_addr)) {
     b.machine.add_tap(
@@ -860,12 +842,12 @@ void subcycle_bridge_disk_leds(bool& drive_a, bool& drive_b) {
   if (!g_bridge.active) return;
   FdcRegs r{};
   fdc_peek(g_bridge.machine.fdc(), &r);
-  // Match the legacy FDC.led activity light (engine=0, src/fdc.cpp): lit ONLY
-  // while a data-transfer command is in flight (from dispatch until its result
-  // phase drains — phase leaves then returns to CMD), for the selected unit.
-  // NOT the raw motor latch (the firmware holds the motor on for seconds after
-  // access — that read as on far too long), and NOT seeks/recalibrates (no
-  // transfer). The µPD765A opcode is the low 5 bits; MT/MF/SK are modifiers.
+  // Lit ONLY while a data-transfer command is in flight (from dispatch until
+  // its result phase drains — phase leaves then returns to CMD), for the
+  // selected unit. NOT the raw motor latch (the firmware holds the motor on for
+  // seconds after access — that read as on far too long), and NOT
+  // seeks/recalibrates (no transfer). The µPD765A opcode is the low 5 bits;
+  // MT/MF/SK are modifiers.
   auto is_transfer = [](uint8_t cmd) {
     switch (cmd & 0x1F) {
       case 0x02:  // READ TRACK
@@ -888,17 +870,16 @@ void subcycle_bridge_disk_leds(bool& drive_a, bool& drive_b) {
   drive_b = active && r.unit == 1;
 }
 
-// ── engine=1 instruction trace ───────────────────────────────────────────────
+// ── Instruction trace ────────────────────────────────────────────────────────
 // The subcycle Machine is standalone (it cannot see g_trace, which pulls in the
-// legacy z80_view.h accessors). The bridge is the one layer that knows both, so
+// z80_view.h accessors). The bridge is the one layer that knows both, so
 // the record adapter lives here: Machine fires the hook per retired
 // instruction, we translate Z80Regs -> the TraceRecorder's flat register
 // signature. The opcode bytes record() reads come back through z80_read_mem,
-// which itself shims to the machine's peek_mem under engine=1 — so the
-// disassembly is CPU-correct. (The telnet TXT_OUTPUT / BDOS console mirrors do
-// NOT ride this hook: they are re-registered as machine fetch-edge taps in
-// subcycle_bridge_start — servicing them here too double-prints every mirrored
-// character.)
+// which itself asks the machine's peek_mem — so the disassembly is CPU-correct.
+// (The telnet TXT_OUTPUT / BDOS console mirrors do NOT ride this hook: they are
+// registered as machine fetch-edge taps in subcycle_bridge_start — servicing
+// them here too would double-print every mirrored character.)
 namespace {
 void bridge_trace_instr_hook(void* /*ctx*/, const Z80Regs* regs) {
   if (g_bridge.benching) return;
@@ -1085,9 +1066,8 @@ void subcycle_bridge_write_regs(const Z80Regs& values, uint32_t fields) {
   Bridge& b = g_bridge;
   if (!b.active) return;
   // A pause or a breakpoint parks the board mid-instruction, so this must
-  // neither drop nor replay part of the instruction in flight (beads-3yl2;
-  // z80_poke() used to restart the CPU at a fresh boundary on every edit,
-  // losing e.g. the second half of a PUSH).
+  // neither drop nor replay part of the instruction in flight, such as the
+  // second half of a PUSH.
   subcycle::Machine& m = b.machine;
   const uint16_t halt_pc = b.published.pc;
   const bool redirect = (fields & kSubcycleRegPC) != 0 && values.pc != halt_pc;
@@ -1241,18 +1221,19 @@ void drain_printer(Bridge& b, FILE* to) {
   }
 }
 
-// Enable/plugged flags mirrored from the legacy UI toggles each frame, so the
-// existing checkboxes drive the sub-cycle Devices unchanged.
+// Enable/plugged flags copied from the UI's settings each frame.
 void sync_peripheral_flags(Bridge& b) {
   b.machine.set_digiblaster(CPC.snd_pp_device != 0);  // printer-device.md §3
+  b.machine.set_audio_mix({static_cast<int>(CPC.snd_stereo_width),
+                           static_cast<int>(CPC.snd_channel_b)});
   // Printer /BUSY strap (PPI Port B bit 6): READY while a virtual printer is
   // attached (its capture file is open), busy like an unconnected Centronics
-  // port otherwise. Without this the firmware's print-wait loop (MC WAIT
-  // PRINTER) spins forever — the e2e dsk hang.
+  // port otherwise: the firmware's print-wait loop (MC WAIT PRINTER)
+  // polls it.
   ppi_set_printer_ready(b.machine.ppi(), pfoPrinter != nullptr ? 1 : 0);
-  // Printer capture parity: drain the strobe-clocked bytes into the legacy
-  // capture file (pfoPrinter, opened by the host when [printer] is on). The
-  // Digiblaster DAC is independent — the machine mixes the latch internally.
+  // Printer capture: drain the strobe-clocked bytes into the capture file
+  // (pfoPrinter, opened by the host when [printer] is on). The Digiblaster DAC
+  // is independent — the machine mixes the latch internally.
   if (pfoPrinter != nullptr) drain_printer(b, pfoPrinter);
   b.machine.set_amdrum(g_amdrum.enabled);
   b.machine.set_mf2(CPC.mf2 != 0 && !b.mf2rom.empty());
@@ -1288,8 +1269,7 @@ void sync_peripheral_flags(Bridge& b) {
   // CHARW=16 px (subcycle::kFbWidth/48) and kFbHeight rows; the active display
   // sits inside a ~4-char / ~kTopBorder-line border. The ±2 tolerance window
   // plus real-gun fuzziness absorbs the slop (exactness is neither achievable
-  // nor wanted). Only fed under engine=1; the legacy phazer.cpp path serves
-  // engine=0 until the core deletion.
+  // nor wanted).
   {
     constexpr int kCharW = subcycle::kFbWidth / 48;  // 16 px per char column
     constexpr int kActiveLeftChars = 4;  // centered 40-col display border
@@ -1336,7 +1316,7 @@ void sync_m4_command(Bridge& b) {
   b.machine.m4_sockinfo(sockets);
 }
 
-// Symbiface DS12887: feed the host clock, and drain the legacy PS/2 FIFO (SDL +
+// Symbiface DS12887: feed the host clock, and drain the host's PS/2 FIFO (SDL +
 // IPC filled it) packet-for-packet into the Device (symbiface-device.md §3/§4).
 void sync_symbiface(Bridge& b) {
   if (!g_symbiface.enabled) return;
@@ -1355,9 +1335,11 @@ void sync_symbiface(Bridge& b) {
       to_bcd(lt->tm_year % 100)};
   b.machine.symbiface_rtc_time(regs);
   auto& mo = g_symbiface.mouse;
-  while (mo.tail != mo.head) {
-    b.machine.symbiface_mouse_packet(mo.fifo[mo.tail]);
-    mo.tail = (mo.tail + 1) % SF2_Mouse::FIFO_SIZE;
+  int tail = mo.tail;
+  while (tail != mo.head) {
+    b.machine.symbiface_mouse_packet(mo.fifo[tail]);
+    tail = (tail + 1) % SF2_Mouse::FIFO_SIZE;
+    mo.tail = tail;
   }
 }
 
@@ -1634,25 +1616,23 @@ void sync_smartwatch(Bridge& b) {
 }
 
 // Move the SDL/IPC-accumulated whole mickeys into the AMX Device, then zero the
-// legacy accumulator (amx-mouse-device.md §3).
+// host's accumulator (amx-mouse-device.md §3).
 void sync_amx_mouse(Bridge& b) {
   if (!g_amx_mouse.enabled) return;
-  const int mx = g_amx_mouse.mickey_x, my = g_amx_mouse.mickey_y;
-  g_amx_mouse.mickey_x -= mx;
-  g_amx_mouse.mickey_y -= my;
+  const int mx = g_amx_mouse.mickey_x.exchange(0);
+  const int my = g_amx_mouse.mickey_y.exchange(0);
   b.machine.amx_mouse_feed(mx, my, g_amx_mouse.buttons);
 }
 
 }  // namespace
 
 void subcycle_bridge_sync_probe() {
-  // Bench mirror: the legacy lists are the UI's editing model until Wave 1
-  // deletes them; the probe is the truth that actually fires. Runs both
-  // AFTER each frame (debug_sync) and BEFORE each frame (the emulation
+  // The breakpoint lists are what the UI edits; the probe is what fires. Runs
+  // both AFTER each frame (debug_sync) and BEFORE each frame (the emulation
   // loop): a list edit made while paused at a hit must reach the probe
   // before the resumed frame runs, or a just-cleared breakpoint re-fires
   // off the stale mirror within milliseconds and re-pauses — the resume
-  // livelock of beads-4gf9.
+  // livelock.
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
   Bridge& b = g_bridge;
@@ -1662,7 +1642,7 @@ void subcycle_bridge_sync_probe() {
   probe_clear_exec(pr);
   for (const auto& bp : z80_list_breakpoints_ref())
     probe_add_exec(pr, static_cast<uint16_t>(bp.address));
-  // Legacy old-flavour single breakpoint (z80.break_point — the main loop
+  // The single breakpoint (z80.break_point — the main loop
   // keeps it re-armed at 0): mirror it into the probe ONLY while an autotype
   // KONCPC_WAITBREAK is in flight (queued or blocking). That covers a
   // `call 0` executing before the queue reaches its WAITBREAK (the hit is
@@ -1756,7 +1736,7 @@ void dispatch_event_hits(Bridge& b) {
 // continue loop and the debug sync, and never twice for the same hit: the
 // predicates it uses are stateful (z80_bp_should_fire increments hit_count,
 // z80_probe_exec_should_break republishes the PC), so a second opinion would
-// be a second side effect (beads-6561).
+// be a second side effect.
 int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
                       uint64_t breakpoint_generation) {
   if (event_armed_for(b, hit)) {
@@ -1770,7 +1750,7 @@ int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
     // The old-flavour single breakpoint (z80.break_point, mirrored into
     // the probe only while a KONCPC_WAITBREAK is in flight): report
     // EC_BREAKPOINT WITHOUT breakpoint_reached, so the main loop takes its
-    // legacy else-branch — clear break_point, keep running, release/latch
+    // else-branch — clear break_point, keep running, release/latch
     // the WAITBREAK. Checked BEFORE should_break: that predicate returns
     // true on an EMPTY list (the step path arms the probe without a list),
     // which would misroute this hit into the pause path. A listed
@@ -1876,12 +1856,10 @@ int process_probe_hit(Bridge& b, const ProbeHit& hit, uint64_t resume_epoch,
 }  // namespace
 
 // Chip-state views: CRTC / Gate Array / PSG windows, the topbar mode readout
-// and the IPC context line (rom:LO,...) read these legacy structs; publish the
+// and the IPC context line (rom:LO,...) read these host structs; publish the
 // Devices' pin-level truth. debug_sync runs it once per frame, and every path
 // that moves the machine while it is paused (a step, a snapshot load) must run
-// it too, or those views keep describing the state before the move
-// (beads-szc0: after stepping the firmware's ROM-switching OUT, rom:LO still
-// showed the pre-pause latch while the CPU view had the RAM paged in).
+// it too, or those views keep describing the state before the move.
 void subcycle_bridge_sync_chip_views() {
   if (!g_bridge.active) return;
   Bridge& b = g_bridge;
@@ -1890,8 +1868,8 @@ void subcycle_bridge_sync_chip_views() {
   std::memcpy(CRTC.registers, cr.reg, sizeof(cr.reg));
   CRTC.reg_select = cr.reg_select;
   CRTC.crtc_type = cr.type;
-  // The deep 6845 counters the IPC chip-state query prints (Wave-1 peek
-  // cutover): every one is real chip state, straight off the Device.
+  // The deep 6845 counters the IPC chip-state query prints: every one is
+  // real chip state, straight off the Device.
   CRTC.char_count = cr.hcc;
   CRTC.line_count = cr.vcc;
   CRTC.raster_count = cr.ra;
@@ -1901,7 +1879,7 @@ void subcycle_bridge_sync_chip_views() {
   CRTC.reg5 = cr.vta;
   CRTC.sl_count = static_cast<unsigned char>(cr.scanline);
   // Plus PRI scanline (asic_debug reads CRTC.interrupt_sl; 0 = PRI off,
-  // matching the legacy semantics and the classic machines).
+  // as on the classic machines).
   {
     AsicRegs ar{};
     asic_peek(b.machine.asic(), &ar);
@@ -1954,7 +1932,7 @@ bool holds_ide_writes(const Bridge& b) {
 
 int subcycle_bridge_debug_sync() {
   Bridge& b = g_bridge;
-  // Media truth for the UI (fdc-device.md §10): the legacy save-on-eject and
+  // Media truth for the UI (fdc-device.md §10): the save-on-eject and
   // "disc altered" indicators read driveA.altered. A disc that left the drive
   // and is on no disk yet counts: quitting would lose it.
   driveA.altered = b.machine.disk_dirty() || holds_kept_disc(b, 0);
@@ -1964,7 +1942,7 @@ int subcycle_bridge_debug_sync() {
                       std::memory_order_relaxed);
   // Each peripheral's once-per-frame host<->Device sync, named (each inlines
   // at -O2). Order is independent — they touch disjoint Devices.
-  sync_peripheral_flags(b);  // enable/plugged flags from the legacy UI toggles
+  sync_peripheral_flags(b);  // enable/plugged flags from the UI's settings
   sync_serial_backend(b);    // file/TCP/tty bytes ↔ rs232 Device
   sync_m4_command(b);        // execute a latched M4 command host-side (§3)
   sync_symbiface(b);         // DS12887 clock + PS/2 FIFO drain
@@ -2000,26 +1978,22 @@ int subcycle_bridge_debug_sync() {
   // The deck's PLAY button follows the app's tape UI (F4 / menus / IPC).
   b.machine.tape_play_button(CPC.tape_play_button != 0);
 
-  // ── Tape: mirror the sub-cycle deck's live wires back to the legacy host
-  // state the tape UI/SFX read. Engine=1 bypasses the z80_OUT_handler +
-  // tape.cpp chain that used to drive these, so the status-bar scope
-  // (bTapeLevel, gated on CPC.tape_motor), the procedural hiss
-  // (drive_sounds_tape), and the audible data signal all went dark. This is the
-  // tape counterpart to DriveSoundOverlay (which does the same for the FDC).
-  // Nothing here touches the AY — the SFX and the data monitor each render on
-  // their own SDL stream.
+  // ── Tape: copy the deck's live wires to the host state behind the status-bar
+  // scope (bTapeLevel, gated on CPC.tape_motor), the procedural hiss
+  // (drive_sounds_tape) and the audible data signal. This is the tape
+  // counterpart to DriveSoundOverlay (which does the same for the FDC). Nothing
+  // here touches the AY — the SFX and the data monitor each render on their own
+  // SDL stream.
   {
     const bool play = CPC.tape_play_button != 0;
     const bool motor = b.machine.tape_motor();
-    CPC.tape_motor =
-        motor ? 0x10 : 0;  // matches legacy (val & 0x10); un-freezes
-                           // the scope's sample gate (kon_cpc_ja.cpp)
+    CPC.tape_motor = motor ? 0x10 : 0;  // PPI Port C bit 4; opens the scope's
+                                        // sample gate (kon_cpc_ja.cpp)
     bTapeLevel = b.machine.tape_read_level() ? TAPE_LEVEL_HIGH : TAPE_LEVEL_LOW;
 
-    // Mechanics (procedural hiss): edge-fire on the same motor-AND-play
-    // condition the legacy io_fire_tape_motor_hooks used. drive_sounds_tape
-    // self-gates on the [sound] tape_sounds flag, and renders on the
-    // independent SFX stream.
+    // Mechanics (procedural hiss): the tape runs while the motor relay is
+    // closed and PLAY is down. drive_sounds keeps quiet by itself while
+    // [sound] tape_sounds is off, and renders on the independent SFX stream.
     const bool running = motor && play;
     if (running != b.prev_tape_running) {
       drive_sounds_tape(running);
@@ -2063,13 +2037,10 @@ int subcycle_bridge_debug_sync() {
     for (int i = 0; i < nbits; ++i) host_tape_push_decoded(bits[i]);
   }
 
-  // Current-block counter: the legacy pbTapeBlock the tape UI tracks never
-  // advances under engine=1 (the sub-cycle deck owns the transport), so the
-  // "n/M" counter froze at block 0 — which grayed out Prev and made Prev/Next
-  // seek relative to the wrong block. Drive the index from the deck's own
-  // ordinal so it follows playback and the buttons enable/seek correctly. Both
-  // the deck and tape_scan_blocks count CDT blocks in the same order, so the
-  // ordinal indexes the host offsets table directly (clamped for safety).
+  // Current-block counter: the tape UI's "n/M" and Prev/Next follow the deck's
+  // own ordinal. Both the deck and tape_scan_blocks count CDT blocks in the
+  // same order, so the ordinal indexes the host offsets table directly (clamped
+  // for safety).
   if (!g_host_tape.block_offsets.empty()) {
     TapeRegs tr{};
     tape_peek(b.machine.tape(), &tr);
@@ -2086,21 +2057,17 @@ int subcycle_bridge_debug_sync() {
   PsgRegs ps{};
   psg_peek(b.machine.psg(), &ps);
 
-  // Feed the DevTools PSG oscilloscope. g_psg_scope had NO writer at all --
-  // the legacy core used to fill it, engine=1 never did, so the Audio State
-  // waveforms drew a flat line of zeros while the register table above showed
-  // live values. Same host-mirror gap the tape scope had.
-  //
-  // One sample per debug-sync (per frame), not per PSG tick: this is a
-  // cheap "is it making noise, and roughly how loud" strip, and the sync seam
-  // is the only place that already holds a coherent PSG peek. Amplitudes are
-  // the per-channel level the chip is actually driving (0..31), sign-extended
-  // to the scope's int16 so the plot has something to scale.
+  // Feed the DevTools PSG oscilloscope. One sample per debug-sync (per frame),
+  // not per PSG tick: this is a cheap "is it making noise, and roughly how
+  // loud" strip, and the sync seam is the only place that already holds a
+  // coherent PSG peek. Amplitudes are the per-channel level the chip is
+  // actually driving (0..31), sign-extended to the scope's int16 so the plot
+  // has something to scale.
   g_psg_scope.push(ps.chan_level[0], ps.chan_level[1], ps.chan_level[2],
                    ps.env_level);
 
   auto commit_real_stop = [&](const ProbeHit& hit) {
-    if (!b.pending_real_stop) return true;  // legacy KONCPC_WAITBREAK
+    if (!b.pending_real_stop) return true;  // a KONCPC_WAITBREAK
     // What the stop is announced as: the hit itself. An execution breakpoint
     // stops at its own address. A watch or an I/O hit stops inside the
     // instruction that made the access, and its PC is whatever the registers
@@ -2302,6 +2269,10 @@ void subcycle_bridge_stop() {
   b.published = Z80Regs{};
   b.parked_on_fetch = false;
   b.machine.clear_taps();
+  // The next machine starts with both motors off and reports no stop.
+  drive_sounds_motor(false);
+  drive_sounds_tape(false);
+  b.prev_tape_running = false;
   b.active = false;
 }
 
@@ -2891,12 +2862,13 @@ void pacing_thread(Bridge& b, bool paced, uint64_t busy_us) {
   if (b.pacing_owner != self) {
     b.pacing_owner = self;
     b.pacing_rule = PacingThreadRule{};
-    b.pacing_thread = false;
+    b.pacing_thread = b.pacing_exact = false;
   }
   bool const want = b.pacing_rule.frame(paced, busy_us);
   if (want == b.pacing_thread) return;
   b.pacing_thread = want;
-  host_pacing_thread(want, PacingThreadRule::kPeriodUs, kPacingBusyUs);
+  b.pacing_exact =
+      host_pacing_thread(want, PacingThreadRule::kPeriodUs, kPacingBusyUs);
 }
 
 }  // namespace
@@ -2974,14 +2946,9 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
 
   apply_tier_policy(b);
 
-  // The probe stops run_frame EARLY on every candidate hit, and machine.h's
-  // contract is "ack + run again to continue the frame". That continuation was
-  // missing: a hit the condition filtered OUT was left latched for the
-  // once-per-frame debug sync to ack, so every rejected candidate cost a whole
-  // host frame. On a hot address that is catastrophic -- a conditional
-  // breakpoint at 0x1BD9 (the BASIC idle poll) dropped the machine from ~300
-  // to ~1.5 firmware ticks/s, ~200x, and so missed the very events it was
-  // armed for (beads-6561).
+  // The probe stops run_frame EARLY on every candidate hit. Acknowledge the
+  // hits the condition rejects and run on within this frame, or each would
+  // cost a whole host frame.
   //
   // Disposition goes through process_probe_hit(), the SAME function the debug
   // sync uses, and each hit is judged exactly ONCE: the predicates behind it
@@ -3070,9 +3037,13 @@ void subcycle_bridge_pace() {
   uint64_t now = host_perf_counter();
   const uint64_t sleep_start = now;
   while (now < b.frame_due) {
-    const uint64_t remaining_ms = (b.frame_due - now) * 1000 / freq;
-    host_delay_ms(remaining_ms > 2 ? static_cast<uint32_t>(remaining_ms - 1)
-                                   : 0);
+    if (b.pacing_exact) {
+      host_delay_ns(((b.frame_due - now) * 1000000000ULL / freq) + 1);
+    } else {  // may be woken late: stop short of the deadline and poll it
+      const uint64_t remaining_ms = (b.frame_due - now) * 1000 / freq;
+      host_delay_ms(remaining_ms > 2 ? static_cast<uint32_t>(remaining_ms - 1)
+                                     : 0);
+    }
     now = host_perf_counter();
   }
   b.sleep_ticks += now - sleep_start;

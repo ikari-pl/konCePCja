@@ -21,10 +21,11 @@ SHARDS=${1:-${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}}
 }
 # A part that hangs is stopped, so that its log names the test. macOS has no
 # timeout(1); Homebrew's coreutils call it gtimeout.
+# The same part takes 6 minutes on one hosted runner and 20 on another.
 LIMIT=()
 for t in timeout gtimeout; do
   if command -v "$t" >/dev/null; then
-    LIMIT=("$t" -k 10 "${SHARD_TIMEOUT:-1200}")
+    LIMIT=("$t" -k 10 "${SHARD_TIMEOUT:-2100}")
     break
   fi
 done

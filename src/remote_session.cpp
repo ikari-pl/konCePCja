@@ -53,11 +53,10 @@ const char* command_name(Command command) {
 }
 
 // Why the core ended the connection, from the status of its ERROR.
-std::string ended_why(kcpc::Status status) {
+std::string ended_why(kcpc::Status status, const std::string& reason) {
   switch (status) {
     case kcpc::Status::kOk:
-      return "the connection to the core ended (closed, or it stopped "
-             "answering)";
+      return "the connection to the core ended: " + reason;
     case kcpc::Status::kShuttingDown:
       return "the core shut down";
     case kcpc::Status::kTooManyClients:
@@ -82,6 +81,22 @@ const char* link_name(Link link) {
       return "disconnected";
   }
   return "?";
+}
+
+std::string link_down_text(const Status& status) {
+  std::string const port = std::to_string(status.port);
+  if (status.failures == 0) {
+    return status.ever_connected
+               ? "Disconnected from the core on port " + port + ": retrying"
+               : "Connecting to the core on port " + port + "...";
+  }
+  std::string const tries = " (" + std::to_string(status.failures) + ")";
+  if (status.ever_connected) {
+    return "Disconnected from the core on port " + port + ": retrying" + tries;
+  }
+  return "No core answers on port " + port + ": retrying" + tries +
+         "\nStart konCePCja first and give --connect the port of its log line "
+         "\"KCPC: listening on port\"";
 }
 
 void Session::start(const Options& options) {
@@ -453,8 +468,10 @@ bool Session::connect_once(std::string& why) {
   // Before the link says connected: whoever waits for that may use the
   // service at once.
   if (options_.service != nullptr) options_.service->on_connected(client_);
+  std::uint32_t previous_pid = 0;
   {
     std::scoped_lock const lock(mutex_);
+    previous_pid = status_.core_pid;
     status_.link = Link::kConnected;
     // The pump starts its pacing again: nothing measured on this one.
     ++connection_;
@@ -466,6 +483,7 @@ bool Session::connect_once(std::string& why) {
     status_.server_version = client_.hello().server_version;
     status_.interval = subscribed_interval_;
     status_.failures = 0;
+    status_.ever_connected = true;
     // A ring the pump found unreadable since keeps the pump's why.
     if (!ring) {
       status_.why = ring_why;
@@ -481,6 +499,12 @@ bool Session::connect_once(std::string& why) {
            << options_.port << ", pid " << client_.hello().pid << ", "
            << client_.hello().server_version << ", client "
            << client_.client_id());
+  std::uint32_t const pid = client_.hello().pid;
+  if (previous_pid != 0 && pid != previous_pid && options_.notice) {
+    options_.notice("This is another core than before: process " +
+                    std::to_string(pid) + ", not " +
+                    std::to_string(previous_pid));
+  }
   {
     std::scoped_lock const lock(mutex_);
     ring_why_.clear();
@@ -639,7 +663,7 @@ void Session::serve(std::string& why) {
       service_wait_ms = options_.service->service(client_);
     }
     if (!client_.connected()) {
-      why = ended_why(client_.close_status());
+      why = ended_why(client_.close_status(), client_.close_reason());
       return;
     }
   }

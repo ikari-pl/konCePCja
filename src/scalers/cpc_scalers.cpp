@@ -7,9 +7,6 @@
  *   - Scale2x / EPX          — the public EPX corner rules (Eric Johnston's
  *                              EPX; the identical "Scale2x" rule set, both
  *                              openly documented).
- *   - Advanced Scale2x       — EPX plus the standard "both axes differ" guard
- *                              (the AdvMAME2x refinement) to suppress the
- *                              lone-corner artefact.
  *   - Super Eagle            — the public Eagle corner-detection rule, extended
  *                              with straightforward edge/centre antialiasing.
  *   - TV2x                   — alternate output scanlines dimmed (a scanline
@@ -127,35 +124,6 @@ void filter_scale2x(const Uint8* srcPtr, Uint32 srcPitch, Uint8* dstPtr,
       d.at(dx + 1, dy) = epx_corner(c, up, rt, lf, dn);
       d.at(dx, dy + 1) = epx_corner(c, lf, dn, rt, up);
       d.at(dx + 1, dy + 1) = epx_corner(c, dn, rt, up, lf);
-    }
-  }
-}
-
-// --- Advanced Scale2x (EPX + AdvMAME2x "both axes differ" guard) ----------
-void filter_ascale2x(Uint8* srcPtr, Uint32 srcPitch, Uint8* dstPtr,
-                     Uint32 dstPitch, int width, int height) {
-  const SrcView s = src_view(srcPtr, srcPitch, width, height);
-  const DstView d = dst_view(dstPtr, dstPitch);
-  for (int y = 0; y < height; ++y) {
-    const int dy = y * 2;
-    for (int x = 0; x < width; ++x) {
-      const int dx = x * 2;
-      const Uint16 c = s.at(x, y);
-      const Uint16 up = s.at(x, y - 1), dn = s.at(x, y + 1);
-      const Uint16 lf = s.at(x - 1, y), rt = s.at(x + 1, y);
-      Uint16 e0 = c, e1 = c, e2 = c, e3 = c;
-      // Only interpolate where the vertical and horizontal neighbours both
-      // differ — this drops the isolated single-pixel corner artefact.
-      if (up != dn && lf != rt) {
-        e0 = epx_corner(c, lf, up, rt, dn);
-        e1 = epx_corner(c, up, rt, lf, dn);
-        e2 = epx_corner(c, lf, dn, rt, up);
-        e3 = epx_corner(c, dn, rt, up, lf);
-      }
-      d.at(dx, dy) = e0;
-      d.at(dx + 1, dy) = e1;
-      d.at(dx, dy + 1) = e2;
-      d.at(dx + 1, dy + 1) = e3;
     }
   }
 }

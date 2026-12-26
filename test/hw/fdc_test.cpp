@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "flux_synth.h"
+#include "frame_dump.h"
 #include "hw/board.h"
 #include "hw/crtc.h"
 #include "hw/gate_array.h"
@@ -269,7 +270,7 @@ TEST(Fdc, PeekReportsSelectedUnit) {
 // The mechanical event ring the drive-sound overlay drains (DriveSoundOverlay
 // in subcycle_bridge.cpp): the motor latch emits MOTOR_ON on the rising edge
 // and MOTOR_OFF when cleared. Under engine=1 this ring is the ONLY source of
-// drive audio — the legacy io_register_fdc_motor_hook path never runs.
+// drive audio.
 TEST(Fdc, MotorLatchEmitsDriveSoundEvents) {
   FdcRig rig;
   make_fdc(rig);
@@ -289,6 +290,38 @@ TEST(Fdc, MotorLatchEmitsDriveSoundEvents) {
   for (int i = 0; i < n; ++i)
     if (ev[i].type == FDC_EV_MOTOR_OFF) got_off = true;
   EXPECT_TRUE(got_off) << "motor-off latch emits FDC_EV_MOTOR_OFF";
+}
+
+// A reset or a loaded state stops the motor without a write to its latch.
+TEST(Fdc, AMotorStoppedByAResetOrALoadIsAnEventToo) {
+  FdcRig rig;
+  make_fdc(rig);
+  std::vector<uint8_t> off(rig.dev.state_size(rig.dev.self));
+  rig.dev.save(rig.dev.self, off.data());
+  FdcEvent ev[16];
+  const auto motor_events = [&] {
+    std::vector<int> types;
+    const int n = fdc_drain_events(&rig.dev, ev, 16);
+    for (int i = 0; i < n; ++i) types.push_back(ev[i].type);
+    return types;
+  };
+  io_write(rig, kMotor, 0x01);
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_ON});
+  board_reset(&rig.board);
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_OFF});
+  board_reset(&rig.board);
+  EXPECT_TRUE(motor_events().empty()) << "it was off already";
+
+  io_write(rig, kMotor, 0x01);
+  std::vector<uint8_t> on(off.size());
+  rig.dev.save(rig.dev.self, on.data());
+  motor_events();
+  rig.dev.load(rig.dev.self, off.data());
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_OFF});
+  rig.dev.load(rig.dev.self, on.data());
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_ON});
+  fdc_poke_mechanics(&rig.dev, 0, 0, 0);
+  EXPECT_EQ(motor_events(), std::vector<int>{FDC_EV_MOTOR_OFF});
 }
 
 TEST(Fdc, SeekRecalibrateAndSenseInterrupt) {
@@ -631,7 +664,7 @@ TEST(Fdc, WriteDataRoundTripMutatesTheImage) {
   // ...and must live in the caller's own buffer (in-place mutation, §10).
   EXPECT_EQ(dsk[0x200], payload[0]) << "sector C1 data landed in the image";
 
-  fdc_media_mark_clean(&rig.dev);
+  fdc_media_mark_clean_unit(&rig.dev, 0);
   EXPECT_EQ(fdc_media_dirty(&rig.dev), 0);
 }
 
@@ -1432,11 +1465,7 @@ TEST(FdcBoot, AmsdosCataloguesTheDisc) {
   EXPECT_EQ(f.track[0], 0) << "the directory lives on track 0";
   EXPECT_NE(before, fb) << "the screen changed: the catalogue was printed";
 
-  if (FILE* out = std::fopen("/tmp/fdc_cat_test.ppm", "wb")) {
-    std::fprintf(out, "P6\n%d %d\n255\n", w, h);
-    std::fwrite(fb.data(), 1, fb.size(), out);
-    std::fclose(out);
-  }
+  dump_frame("fdc_cat_test", fb, w, h);
 }
 
 // ---- Stage 3: the FDC on a raw flux medium (docs/hardware/flux-media.md §7)
@@ -1748,4 +1777,264 @@ TEST(FdcBoot, AmsdosSavesABasicProgramToTheDisc) {
   for (size_t off = 0x200; off + 11 <= dsk.size() && !found; ++off)
     found = std::memcmp(&dsk[off], name, 11) == 0;
   EXPECT_TRUE(found) << "T.BAS appears in the image's AMSDOS directory";
+}
+
+// ------------------------------------------- end of a transfer, timing, SCAN
+// --
+
+namespace {
+
+// Runs a command's execution phase, handing the chip `feed` when it asks for
+// bytes, and leaves the result bytes in `result`. Returns the bytes read.
+std::vector<uint8_t> transfer(FdcRig& rig, std::vector<uint8_t>& result,
+                              const std::vector<uint8_t>& feed = {}) {
+  std::vector<uint8_t> data;
+  size_t fed = 0;
+  while (data.size() + fed < 20000 && wait_rqm(rig)) {
+    const uint8_t msr = io_read(rig, kMsr);
+    if ((msr & 0x20) == 0) break;
+    if (msr & 0x40)
+      data.push_back(io_read(rig, kData));
+    else
+      io_write(rig, kData, fed < feed.size() ? feed[fed++] : (fed++, 0));
+  }
+  result = read_result(rig, 7);
+  result.resize(7);
+  return data;
+}
+
+// Milliseconds until the chip answers, at one revolution = 200 ms.
+double ms_to_rqm(FdcRig& rig) {
+  uint64_t cycles = 0;
+  FdcRegs f{};
+  for (;; cycles += 512) {
+    fdc_peek(&rig.dev, &f);
+    if ((f.msr & 0x80) != 0 || cycles > 20'000'000) break;
+    spin(rig, 512);
+  }
+  return static_cast<double>(cycles) / 16000.0;
+}
+
+// Turn the disc until its index hole has just gone by.
+void to_index(FdcRig& rig) {
+  FdcEvent ev[64];
+  fdc_drain_events(&rig.dev, ev, 64);
+  for (int i = 0; i < 400'000; ++i) {
+    spin(rig, 16);
+    const int n = fdc_drain_events(&rig.dev, ev, 64);
+    for (int k = 0; k < n; ++k)
+      if (ev[k].type == FDC_EV_INDEX) return;
+  }
+  ADD_FAILURE() << "no index pulse";
+}
+
+// build_edsk()'s two tracks as the two sides of one.
+std::vector<uint8_t> build_two_sided() {
+  std::vector<uint8_t> d = build_edsk();
+  d[0x30] = 1;
+  d[0x31] = 2;
+  const size_t side1 = 0x100 + 0x300;
+  d[side1 + 0x10] = 0;
+  d[side1 + 0x11] = 1;
+  for (size_t si : {side1 + 0x18, side1 + 0x20}) {
+    d[si] = 0;
+    d[si + 1] = 1;
+  }
+  return d;
+}
+
+}  // namespace
+
+// N = 0 is a sector of 128 bytes; DTL can only ask for fewer, and 0 is none.
+TEST(Fdc, ADataLengthOfZeroTransfersTheWholeSector) {
+  std::vector<uint8_t> dsk = build_edsk();
+  dsk[0x100 + 0x18 + 3] = 0;     // N
+  dsk[0x100 + 0x18 + 6] = 0x80;  // stored: 128 bytes
+  dsk[0x100 + 0x18 + 7] = 0;
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  std::vector<uint8_t> r;
+  command(rig, {0x46, 0, 0, 0, 1, 0, 1, 0x2A, 0});
+  EXPECT_EQ(transfer(rig, r).size(), 128u);
+  EXPECT_EQ(r[1], 0x80) << "End of Cylinder";
+  const std::vector<uint8_t> before = dsk;
+  command(rig, {0x45, 0, 0, 0, 1, 0, 1, 0x2A, 0});
+  transfer(rig, r, std::vector<uint8_t>(20000, 0x77));
+  EXPECT_EQ(dsk[0x200 + 127], 0x77);
+  EXPECT_EQ(dsk[0x200 + 128], before[0x200 + 128]) << "the next sector";
+}
+
+// SENSE INTERRUPT reports the seek, not what an earlier command left behind.
+TEST(Fdc, AGoodSeekIsNotReportedAsNotReady) {
+  std::vector<uint8_t> dsk = build_dsk();
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  command(rig, {0x0F, 0x00, 0x01});
+  spin_ms(rig, 40);
+  // Drive B's ready change goes first when only that is left to report, so
+  // leave a Not Ready behind with READ ID of the empty drive B instead.
+  command(rig, {0x4A, 0x01});
+  EXPECT_EQ(read_result(rig, 7)[0], 0x49);
+  command(rig, {0x08});
+  EXPECT_EQ(read_result(rig, 2)[0], 0x20) << "Seek End, unit 0, normal";
+
+  command(rig, {0x0F, 0x01, 0x05});  // no disc in drive B
+  command(rig, {0x04, 0x00});        // a result in between
+  read_result(rig, 1);
+  command(rig, {0x08});
+  EXPECT_EQ(read_result(rig, 2)[0], 0x69) << "Seek End, AT, Not Ready, unit 1";
+}
+
+// The head has to pass the ID to know the sector: arriving between the ID and
+// its data costs a revolution.
+TEST(Fdc, ASectorWhoseIdHasGoneByIsReadNextTimeRound) {
+  std::vector<uint8_t> dsk = build_edsk();
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  command(rig, {0x4A, 0x00});  // READ ID ends right behind an ID field
+  const std::vector<uint8_t> id = read_result(rig, 7);
+  command(rig, {0x46, 0, id[3], id[4], id[5], id[6], id[5], 0x2A, 0xFF});
+  const double ms = ms_to_rqm(rig);
+  EXPECT_GT(ms, 195.0);
+  EXPECT_LT(ms, 205.0);
+}
+
+TEST(Fdc, ASectorMarkedAsHavingNoDataMarkIsNotTransferred) {
+  std::vector<uint8_t> dsk = build_edsk();
+  dsk[0x100 + 0x18 + 4] = 0x01;  // ST1: Missing Address Mark
+  dsk[0x100 + 0x18 + 5] = 0x01;  // ST2: ... in the data field
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  std::vector<uint8_t> r;
+  command(rig, {0x46, 0, 0, 0, 1, 1, 1, 0x2A, 0xFF});
+  EXPECT_TRUE(transfer(rig, r).empty());
+  EXPECT_EQ(r[0], 0x40);
+  EXPECT_EQ(r[1], 0x01);
+  EXPECT_EQ(r[2], 0x01);
+  command(rig, {0x42, 0, 0, 0, 1, 1, 1, 0x2A, 0xFF});  // READ TRACK
+  const std::vector<uint8_t> field = transfer(rig, r);
+  ASSERT_EQ(field.size(), 256u);
+  EXPECT_EQ(field[0], 0x01) << "the field of sector 2, the first there is";
+}
+
+// Every fruitless search ends at the second index pulse, however far the disc
+// had turned when it began, and on an empty track as well.
+TEST(Fdc, AFailedSearchEndsAtTheSecondIndexPulse) {
+  std::vector<uint8_t> dsk = build_edsk();
+  dsk[0x35] = 0;  // track 1: unformatted
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  std::vector<uint8_t> r;
+  const auto check = [&](std::initializer_list<uint8_t> cmd, uint8_t st1) {
+    to_index(rig);
+    spin_ms(rig, 50);
+    command(rig, cmd);
+    EXPECT_NEAR(ms_to_rqm(rig), 350.0, 2.0) << int{*cmd.begin()};
+    r = read_result(rig, 7);
+    r.resize(7);
+    EXPECT_EQ(r[0] & 0xC0, 0x40);
+    EXPECT_EQ(r[1], st1);
+  };
+  check({0x46, 0, 0, 0, 9, 1, 9, 0x2A, 0xFF}, 0x04);
+  seek(rig, 1);
+  check({0x46, 0, 1, 0, 1, 1, 1, 0x2A, 0xFF}, 0x01);
+  check({0x45, 0, 1, 0, 1, 1, 1, 0x2A, 0xFF}, 0x01);
+  check({0x42, 0, 1, 0, 1, 1, 1, 0x2A, 0xFF}, 0x01);
+  check({0x4A, 0}, 0x01);
+}
+
+TEST(Fdc, MultiTrackGoesOnWithTheOtherSide) {
+  std::vector<uint8_t> dsk = build_two_sided();
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  std::vector<uint8_t> r;
+  command(rig, {0xC6, 0, 0, 0, 2, 1, 2, 0x2A, 0xFF});
+  const std::vector<uint8_t> data = transfer(rig, r);
+  ASSERT_EQ(data.size(), 3u * 256) << "side 0: sector 2; side 1: 1 and 2";
+  EXPECT_EQ(data[0], 0x01);
+  EXPECT_EQ(data[256], 0x10);
+  EXPECT_EQ(data[512], 0x11);
+  EXPECT_EQ(r[0], 0x44) << "ends on side 1";
+  EXPECT_EQ(r[4], 1) << "H";
+  command(rig, {0x46, 0, 0, 0, 2, 1, 2, 0x2A, 0xFF});
+  EXPECT_EQ(transfer(rig, r).size(), 256u) << "without MT: one side";
+
+  command(rig, {0xC5, 0, 0, 0, 2, 1, 2, 0x2A, 0xFF});
+  transfer(rig, r, std::vector<uint8_t>(3 * 256, 0x66));
+  EXPECT_EQ(dsk[0x200 + 0xFF], 0x00) << "side 0, sector 1";
+  EXPECT_EQ(dsk[0x300], 0x66) << "side 0, sector 2";
+  EXPECT_EQ(dsk[0x500], 0x66) << "side 1, sector 1";
+  EXPECT_EQ(dsk[0x600], 0x66) << "side 1, sector 2";
+}
+
+// SCAN compares the disc with what the CPU sends, sector by sector. Track 0
+// holds 0x00s in sector 1 and 0x01s in sector 2.
+TEST(Fdc, ScanFindsTheSectorThatMeetsItsCondition) {
+  std::vector<uint8_t> dsk = build_edsk();
+  dsk[0x300 + 7] = 0xFF;  // matches anything, as does an 0xFF from the CPU
+  const std::vector<uint8_t> before = dsk;
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  std::vector<uint8_t> r;
+  const auto scan = [&](uint8_t op, uint8_t val, uint8_t stp = 1) {
+    std::vector<uint8_t> feed(512, val);
+    feed[3] = feed[256 + 3] = 0xFF;
+    command(rig, {op, 0, 0, 0, 1, 1, 2, 0x2A, stp});
+    EXPECT_TRUE(transfer(rig, r, feed).empty()) << "nothing for the CPU";
+  };
+  scan(0x51, 1);
+  EXPECT_EQ(r[0], 0x00);
+  EXPECT_EQ(r[1], 0x00);
+  EXPECT_EQ(r[2], 0x08) << "equal";
+  EXPECT_EQ(r[5], 2) << "in sector 2";
+  scan(0x51, 5);
+  EXPECT_EQ(r[0], 0x00) << "no hit is a normal end too";
+  EXPECT_EQ(r[1], 0x00);
+  EXPECT_EQ(r[2], 0x04) << "not satisfied";
+  scan(0x59, 5);  // disc <= CPU
+  EXPECT_EQ(r[2], 0x00) << "low";
+  EXPECT_EQ(r[5], 1);
+  scan(0x5D, 1);  // disc >= CPU
+  EXPECT_EQ(r[2], 0x08);
+  EXPECT_EQ(r[5], 2);
+  scan(0x5D, 0);
+  EXPECT_EQ(r[5], 1);
+  scan(0x51, 5, 2);  // every second sector: steps over the last one
+  EXPECT_EQ(r[0], 0x40);
+  EXPECT_EQ(r[1], 0x04) << "No Data";
+  EXPECT_EQ(dsk, before) << "a scan writes nothing";
+}
+
+TEST(Fdc, ScanAndDeletedSectors) {
+  std::vector<uint8_t> dsk = build_edsk();
+  dsk[0x100 + 0x18 + 5] = 0x40;  // sector 1 has a deleted data mark
+  FdcRig rig;
+  make_fdc(rig);
+  ASSERT_EQ(fdc_attach_disk(&rig.dev, dsk.data(), dsk.size()), 0);
+  motor_on_ready(rig);
+  std::vector<uint8_t> r;
+  command(rig, {0x51, 0, 0, 0, 1, 1, 2, 0x2A, 1});
+  transfer(rig, r, std::vector<uint8_t>(512, 1));
+  EXPECT_EQ(r[0], 0x00);
+  EXPECT_EQ(r[2], 0x44) << "the last sector: Control Mark, not satisfied";
+  EXPECT_EQ(r[5], 1);
+  command(rig, {0x71, 0, 0, 0, 1, 1, 2, 0x2A, 1});  // SK
+  transfer(rig, r, std::vector<uint8_t>(512, 1));
+  EXPECT_EQ(r[0], 0x00);
+  EXPECT_EQ(r[2], 0x48) << "skipped it and hit the next";
+  EXPECT_EQ(r[5], 2);
 }

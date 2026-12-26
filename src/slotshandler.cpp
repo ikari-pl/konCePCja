@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -1190,7 +1191,7 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename,
     dword dwFlags = 0;
     if (cr.vsync) dwFlags |= 1;
     if (cr.hsync) dwFlags |= 2;
-    if (cr.vta) dwFlags |= 0x80;
+    if (cr.in_vta) dwFlags |= 0x80;
     sh.crtc_flags[0] = dwFlags & 0xFF;
     sh.crtc_flags[1] = (dwFlags >> 8) & 0xFF;
   }
@@ -1263,8 +1264,20 @@ int snapshot_load(const std::string& filename,
   return rc;
 }
 
+namespace {
+// Runs `load` with the machine held. A snapshot is another program: frontends
+// are told, as of a reset, so that they read again what they show.
+int load_and_announce(const std::function<int()>& load) {
+  return cpc_with_machine_held([&] {
+    int const rc = load();
+    if (rc == 0) cpc_announce_reset({});
+    return rc;
+  });
+}
+}  // namespace
+
 int snapshot_load_alone(const std::string& filename) {
-  return cpc_with_machine_held([&] { return snapshot_load(filename); });
+  return load_and_announce([&] { return snapshot_load(filename); });
 }
 
 int snapshot_save_alone(const std::string& filename) {
@@ -1276,7 +1289,7 @@ int slot_insert(t_slot& slot, const std::string& path);  // defined below
 }  // namespace
 
 int snapshot_insert(const std::string& path) {
-  return cpc_with_machine_held([&] { return slot_insert(CPC.snapshot, path); });
+  return load_and_announce([&] { return slot_insert(CPC.snapshot, path); });
 }
 
 int tape_insert(FILE* pfile) {
@@ -1655,10 +1668,15 @@ int file_load(t_slot& slot) {
     int ret = file ? loader.load_from_file(file)
                    : loader.load_from_filename(slot.file);
     if (file) fclose(file);
-    // The tape loaders read and check the whole file before they touch the
-    // deck: a tape that is refused leaves the one there, and is no change.
-    if (ret != 0 && slot.drive == DRIVE::TAPE) {
-      LOG_ERROR("Refused " << slot.file << ": the deck keeps its tape");
+    // The tape and cartridge loaders read and check the whole file before they
+    // touch the deck or the port: one that is refused leaves what is there,
+    // and is no change.
+    if (ret != 0 &&
+        (slot.drive == DRIVE::TAPE || slot.drive == DRIVE::CARTRIDGE)) {
+      LOG_ERROR("Refused " << slot.file << ": the "
+                           << (slot.drive == DRIVE::TAPE
+                                   ? "deck keeps its tape"
+                                   : "port keeps its cartridge"));
       return ret;
     }
     // Whatever the outcome, the drive no longer holds what it held: a zip

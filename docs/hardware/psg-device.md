@@ -51,14 +51,17 @@ Each master cycle the Device reacts to the AY-bus control lines the PPI drives
 | BDIR BC1 | action |
 |---|---|
 | 0 0 | inactive |
-| 0 1 | **read**: drive `out->ay.da` = the selected register's value (§keyboard for reg 14) |
+| 0 1 | **read**: drive `out->ay.da` = the selected register's value (§3 for reg 14) |
 | 1 0 | **write**: `reg[sel] = in->ay.da` (masked) |
-| 1 1 | **latch**: `sel = in->ay.da & 0x0F` (reg address) |
+| 1 1 | **latch**: `sel = in->ay.da`, all 8 bits |
 
-Edge vs level: latch/write take effect on the control code being present; the register
-file is idempotent under a held code, so level-sensitive handling is exact (the PPI
-holds a code for the duration of one `OUT`, then returns to inactive). A **read**
-continuously drives `ay.da` while BC1 is asserted, so the PPI samples a stable value.
+The high four bits of `sel` are the chip select: unless they are 0 the PSG takes no part,
+so a write changes nothing and a read gives &FF, the floating bus (cpcwiki, PSG).
+
+Latch and write are **edge-triggered**: one operation each time the lines or the data
+change, none while they are held. This matters for register 13, where each write restarts
+the envelope. A **read** drives `ay.da` for as long as BC1 is asserted, so the PPI samples
+a stable value.
 
 ---
 
@@ -67,7 +70,7 @@ continuously drives `ay.da` while BC1 is asserted, so the PPI samples a stable v
 The AY Port A pins are wired to the keyboard **column** sense of the row selected by
 the PPI (`ay.kbd_row`). The Device owns a 16-byte **key matrix** (one byte per row,
 **bit = 0 means pressed**), set from outside by the input bridge / tests
-(`psg_set_key_matrix`). When register 14 is **read** and Port A is in **input** mode
+(`psg_set_key_row`). When register 14 is **read** and Port A is in **input** mode
 (mixer bit 6 = 0), the Device drives:
 
 ```
@@ -112,9 +115,9 @@ envelope level. The machine turns the level into the DAC's output through the ch
 measured volume curve (`kPsgDac`: 16 distinct levels, steps of 1.4 to 4.4 dB, about
 3 dB on average).
 
-**Output**: `psg_out()` returns the summed 3-channel level for the current tick.
+**Output**: `psg_levels()` gives each channel's level (0..31) for the current tick.
 Board-specific stereo panning + the digiblaster/tape mix are *outside* the AY core
-(they belong to the audio bridge); this Device emits the mono AY level. Sample-rate
+(they belong to the audio bridge); this Device only gives the three levels. Sample-rate
 resampling from 1 MHz to the host rate is the machine's output stage
 (`src/subcycle/psg_output.h`: band-limited steps; checked against ayumi by
 `test/hw/psg_output_test.cpp`).

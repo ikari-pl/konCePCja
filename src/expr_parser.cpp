@@ -9,8 +9,12 @@
 #include <system_error>
 
 #include "debug_timers.h"
+#include "expr_math.h"
 #include "koncepcja.h"
+#include "stringutils.h"
 #include "z80_view.h"
+
+using stringutils::lower;
 
 // ─── Tokenizer ──────────────────────────────────────────────────────
 
@@ -256,7 +260,9 @@ class Parser {
       return nullptr;
     }
     if (cur.type != TokenType::END) {
-      error = "unexpected token after expression";
+      error = cur.type == TokenType::ERROR
+                  ? cur.str_value
+                  : "unexpected token after expression";
       return nullptr;
     }
     return node;
@@ -266,8 +272,21 @@ class Parser {
   Tokenizer tok;
   Token cur;
   std::string err;
+  int depth = 0;
+  int tokens = 0;
 
-  void advance() { cur = tok.next(); }
+  // A chain like 1+1+1 parses without recursion but makes a tree as deep as
+  // it is long, which expr_eval() and the destructor walk recursively. Every
+  // node takes at least one token, so this bounds the tree.
+  static constexpr int kMaxTokens = 1000;
+
+  void advance() {
+    if (++tokens > kMaxTokens) {
+      cur = {TokenType::ERROR, 0, "expression too long"};
+    } else {
+      cur = tok.next();
+    }
+  }
 
   // Helper to make nodes
   static std::unique_ptr<ExprNode> make_literal(int32_t v) {
@@ -305,14 +324,6 @@ class Parser {
     n->name = name;
     n->arg = std::move(arg);
     return n;
-  }
-
-  // Lowercase helper
-  static std::string lower(const std::string& s) {
-    std::string r = s;
-    std::transform(r.begin(), r.end(), r.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    return r;
   }
 
   // Grammar: or_expr := xor_expr ('or' xor_expr)*
@@ -430,6 +441,17 @@ class Parser {
 
   // unary := 'not' unary | '-' unary | atom
   std::unique_ptr<ExprNode> parse_unary() {
+    if (depth >= expr_math::kMaxDepth) {
+      err = expr_math::kTooDeep;
+      return nullptr;
+    }
+    depth++;
+    auto node = parse_unary_here();
+    depth--;
+    return node;
+  }
+
+  std::unique_ptr<ExprNode> parse_unary_here() {
     if (cur.type == TokenType::IDENT && lower(cur.str_value) == "not") {
       advance();
       auto operand = parse_unary();
@@ -729,15 +751,15 @@ int32_t expr_eval(const ExprNode* node, const ExprContext& ctx) {
       int32_t const rv = expr_eval(node->right.get(), ctx);
       switch (node->op) {
         case BinaryOp::ADD:
-          return lv + rv;
+          return expr_math::add(lv, rv);
         case BinaryOp::SUB:
-          return lv - rv;
+          return expr_math::sub(lv, rv);
         case BinaryOp::MUL:
-          return lv * rv;
+          return expr_math::mul(lv, rv);
         case BinaryOp::DIV:
-          return rv == 0 ? 0 : lv / rv;
+          return rv == 0 ? 0 : expr_math::div(lv, rv);
         case BinaryOp::MOD:
-          return rv == 0 ? 0 : lv % rv;
+          return rv == 0 ? 0 : expr_math::mod(lv, rv);
         case BinaryOp::AND:
           return lv & rv;
         case BinaryOp::OR:

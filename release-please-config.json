@@ -18,14 +18,7 @@
   ],
   "packages": {
     ".": {
-      "package-name": "koncepcja",
-      "extra-files": [
-        {
-          "type": "json",
-          "path": "vcpkg.json",
-          "jsonpath": "$['version-string']"
-        }
-      ]
+      "package-name": "koncepcja"
     }
   }
 }

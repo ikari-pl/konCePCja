@@ -101,7 +101,6 @@ void fdc_media_set_grow(const Device* dev, uint8_t unit, FdcGrowFn grow,
  * last mark_clean). Persistence is the host's decision (docs §10). */
 int fdc_media_dirty(const Device* dev);
 int fdc_media_dirty_unit(const Device* dev, uint8_t unit);
-void fdc_media_mark_clean(const Device* dev);
 void fdc_media_mark_clean_unit(const Device* dev, uint8_t unit);
 // Host tooling (Disc Tools / IPC) mutated the attached image out-of-band —
 // mark dirty so flush_dirty_media_unit persists it like an FDC WRITE.

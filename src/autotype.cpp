@@ -1,8 +1,12 @@
 #include "autotype.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <string>
+#include <utility>
 
 #include "cpc_key_tables.h"
 
@@ -29,7 +33,8 @@ int resolve_key_name(const std::string& name) {
 }
 }  // namespace
 
-std::string AutoTypeQueue::enqueue(const std::string& text) {
+std::string AutoTypeQueue::enqueue(const std::string& text, bool replace,
+                                   AutoTypeOrigin origin) {
   std::scoped_lock const lock(mutex_);
   std::deque<AutoTypeAction> parsed;
 
@@ -59,7 +64,8 @@ std::string AutoTypeQueue::enqueue(const std::string& text) {
         std::string const num_str = tag.substr(6);
         char* endptr = nullptr;
         long const frames = std::strtol(num_str.c_str(), &endptr, 10);
-        if (endptr == num_str.c_str() || *endptr != '\0' || frames < 1) {
+        if (endptr == num_str.c_str() || *endptr != '\0' || frames < 1 ||
+            frames > kMaxPauseFrames) {
           return "bad PAUSE value: " + tag;
         }
         AutoTypeAction a;
@@ -84,6 +90,7 @@ std::string AutoTypeQueue::enqueue(const std::string& text) {
             press ? AutoTypeAction::KEY_PRESS : AutoTypeAction::KEY_RELEASE;
         a.cpc_key = static_cast<uint16_t>(key);
         a.pause_frames = 0;
+        a.remote = press && origin == AutoTypeOrigin::kRemote;
         parsed.push_back(a);
         i = close + 1;
         continue;
@@ -119,6 +126,10 @@ std::string AutoTypeQueue::enqueue(const std::string& text) {
     i++;
   }
 
+  size_t const queued = replace ? 0 : queue_.size();
+  if (queued + parsed.size() > kMaxActions) return kQueueFull;
+  if (replace) clear_locked();
+
   // Append parsed actions to existing queue
   for (auto& a : parsed) {
     queue_.push_back(a);
@@ -126,9 +137,36 @@ std::string AutoTypeQueue::enqueue(const std::string& text) {
   return "";
 }
 
+void AutoTypeQueue::delay(int frames) {
+  if (frames < 1) return;
+  std::scoped_lock const lock(mutex_);
+  AutoTypeAction a;
+  a.type = AutoTypeAction::PAUSE;
+  a.cpc_key = 0;
+  a.pause_frames = std::min(frames, kMaxPauseFrames);
+  queue_.push_front(a);
+}
+
+void AutoTypeQueue::release_remote_keys() {
+  std::scoped_lock const lock(mutex_);
+  std::set<uint16_t> keys = remote_down_;
+  for (const AutoTypeAction& a : queue_) {
+    if (a.type == AutoTypeAction::KEY_PRESS && a.remote) keys.insert(a.cpc_key);
+    if (a.type == AutoTypeAction::KEY_RELEASE) keys.erase(a.cpc_key);
+  }
+  // A release the text itself has queued is owed from here on as well.
+  for (AutoTypeAction& a : queue_)
+    if (a.type == AutoTypeAction::KEY_RELEASE) a.keep = true;
+  for (uint16_t const key : keys) {
+    AutoTypeAction a{AutoTypeAction::KEY_RELEASE, key, 0};
+    a.keep = true;
+    queue_.push_back(a);
+  }
+}
+
 bool AutoTypeQueue::tick(const AutoTypeKeyFunc& apply_key,
                          const AutoTypeCmdFunc& apply_cmd) {
-  std::scoped_lock const lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   // Blocked on a command (e.g. KONCPC_WAITBREAK) until resume() is called.
   if (blocked_) return true;
   // Handle pending release from previous CHAR_PRESS_RELEASE
@@ -170,10 +208,12 @@ bool AutoTypeQueue::tick(const AutoTypeKeyFunc& apply_key,
 
     case AutoTypeAction::KEY_PRESS:
       apply_key(action.cpc_key, true);
+      if (action.remote) remote_down_.insert(action.cpc_key);
       return !queue_.empty() || awaiting_release_;
 
     case AutoTypeAction::KEY_RELEASE:
       apply_key(action.cpc_key, false);
+      remote_down_.erase(action.cpc_key);
       // Even manual releases should probably trigger a pause to be safe
       inter_char_pause_ = true;
       return true;
@@ -185,8 +225,14 @@ bool AutoTypeQueue::tick(const AutoTypeKeyFunc& apply_key,
     case AutoTypeAction::COMMAND:
       // Execute the emulator command (KONCPC_*). If it returns true the queue
       // blocks until resume() (KONCPC_WAITBREAK waits for the next breakpoint).
-      if (apply_cmd && apply_cmd(action.cpc_key)) {
-        blocked_ = true;
+      // It runs unlocked: a command may queue text itself (a paste, a delay). A
+      // resume() or clear() that comes meanwhile answers its block already.
+      if (apply_cmd) {
+        uint64_t const before = unblocks_;
+        lock.unlock();
+        bool const block = apply_cmd(action.cpc_key);
+        lock.lock();
+        if (block && unblocks_ == before) blocked_ = true;
       }
       return true;
   }
@@ -197,6 +243,7 @@ bool AutoTypeQueue::tick(const AutoTypeKeyFunc& apply_key,
 void AutoTypeQueue::resume() {
   std::scoped_lock const lock(mutex_);
   blocked_ = false;
+  ++unblocks_;
 }
 
 bool AutoTypeQueue::is_blocked() const {
@@ -270,10 +317,18 @@ size_t AutoTypeQueue::remaining() const {
 
 void AutoTypeQueue::clear() {
   std::scoped_lock const lock(mutex_);
-  queue_.clear();
+  clear_locked();
+}
+
+// awaiting_release_ stays: the key it stands for is down on the CPC. So do the
+// releases release_remote_keys() queued for keys that are down.
+void AutoTypeQueue::clear_locked() {
+  std::set<uint16_t> owed = remote_down_;
+  std::deque<AutoTypeAction> kept;
+  for (const AutoTypeAction& a : queue_)
+    if (a.keep && owed.erase(a.cpc_key) != 0) kept.push_back(a);
+  queue_ = std::move(kept);
   pause_counter_ = 0;
-  awaiting_release_ = false;
-  pending_release_key_ = 0;
-  inter_char_pause_ = false;
   blocked_ = false;
+  ++unblocks_;
 }

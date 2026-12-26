@@ -15,12 +15,11 @@ Everything else derives from it — do not hand-edit a version anywhere else:
 | `makefile` | `KONCPC_VERSION` (sed over the manifest) → `-DKONCPC_VERSION_STRING` |
 | `makefile` | `VERSION` (archive/.deb/.dmg names) defaults to the same value |
 | `CMakeLists.txt` | `string(REGEX MATCH ...)` over the manifest → `project(... VERSION)` → CPack |
-| `vcpkg.json` | `version-string`, bumped by release-please via `extra-files` |
 
 `test/version_source_test.cpp` fails the build if the version compiled into the
-binary, or `vcpkg.json`, disagrees with the manifest. This is not ceremony: a
-top-level `VERSION` file used to hold this role, release-please never updated
-it, and it silently sat at `5.10.0` while shipped releases were at `6.1.0` — so
+binary disagrees with the manifest, or if `vcpkg.json` names a version of its
+own. This is not ceremony: a top-level `VERSION` file used to hold this role,
+release-please never updated it, and it silently sat at `5.10.0` while shipped releases were at `6.1.0` — so
 every v6 binary misreported its own version. If that test fails, fix the
 parser or the manifest; never "fix" it by editing a second file to match.
 
@@ -28,7 +27,7 @@ parser or the manifest; never "fix" it by editing a second file to match.
 
 Releases are cut by release-please, not by hand. Merge conventional commits to
 `master`; release-please opens a release PR that bumps
-`.release-please-manifest.json` (and `vcpkg.json`) and updates the changelog.
+`.release-please-manifest.json` and updates the changelog.
 Merging that PR tags the release.
 
 To force a specific version, put `Release-As: X.Y.Z` in a commit message.
@@ -40,7 +39,7 @@ GitHub Releases page.
 ## What a vX.Y.Z release produces
 
 Each platform workflow attaches its own files when the release is published.
-For a `vX.Y.Z` tag (not the rolling `latest`) they are release builds:
+For a `vX.Y.Z` tag they are release builds:
 `KONCPC_RELEASE_BUILD=1` (`-DKONCPC_RELEASE_BUILD=ON` on Windows) compiles the
 updater in. Any other build, local or from the source tarball, has none.
 

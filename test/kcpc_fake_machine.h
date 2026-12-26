@@ -360,14 +360,19 @@ struct FakeInput {
       matrix.fill(0xFF);
       return Status::kOk;
     };
-    c.text = [this](const std::string& text, std::uint32_t& pending,
-                    std::string& message) {
+    c.text_release = [this] {
+      std::scoped_lock const lock(mutex);
+      text_releases += 1;
+    };
+    c.text = [this](const std::string& text, bool replace,
+                    std::uint32_t& pending, std::string& message) {
       if (before_text) before_text();
       std::scoped_lock const lock(mutex);
       if (text.find("~NOPE~") != std::string::npos) {
         message = "unknown key: NOPE";
         return Status::kBadPayload;
       }
+      if (replace) typed.clear();
       typed += text;
       log.push_back("T" + text);
       pending = static_cast<std::uint32_t>(typed.size());
@@ -432,6 +437,7 @@ struct FakeInput {
   int presses = 0;
   int releases = 0;
   int release_alls = 0;
+  int text_releases = 0;
   int mouse_calls = 0;
   std::string typed;
   bool mouse_fitted = true;

@@ -36,21 +36,21 @@ Audience: end users, including technically inclined power users. Not AI agents.
 ### 1.3 Installation
 
 #### 1.3.1 macOS
-- Homebrew dependencies: freetype, zlib, libpng, cmake
+- Homebrew dependencies: zlib, libpng, cmake
 - Building the vendored SDL3 submodule
 - Building konCePCja: `make -j$(sysctl -n hw.ncpu) ARCH=macos`
 - Wrapper script: `scripts/build-macos.sh`
 - First launch
 
 #### 1.3.2 Linux
-- APT dependencies: g++, make, pkg-config, cmake, libfreetype6-dev, zlib1g-dev, libpng-dev, libgl-dev
+- APT dependencies: g++, make, pkg-config, cmake, zlib1g-dev, libpng-dev, libgl-dev
 - Building the vendored SDL3 or using system SDL3
 - Building konCePCja: `make APP_PATH="$PWD" -j$(nproc)`
 - Debian/Ubuntu package build
 
 #### 1.3.3 Windows
-- MSYS2 / MinGW setup
-- Building with MINGW32 / MINGW64
+- Visual Studio 2022, CMake and vcpkg
+- MSYS2 / MinGW (not tested)
 
 ### 1.4 First Launch
 - Default window layout
@@ -731,7 +731,7 @@ nc localhost 6544
 ```
 
 A new connection replaces any existing connection. If port 6544 is busy, konCePCja
-probes forward up to port 6554.
+tries the next ports up to 6553, then lets the system pick one; the log names it.
 
 ### 10.2 CPC Output
 - Hooks `TXT_OUTPUT` (firmware vector `&BB5A`) — intercepts character output
@@ -894,7 +894,8 @@ lsof -i :6543
 Kill any stale `koncepcja` process, or change the IPC port in config.
 
 ### 13.6 Telnet Console Port Collision
-konCePCja probes ports 6544–6554. Check:
+konCePCja tries ports 6544–6553, then takes one the system picks (the log names
+it). Check:
 ```bash
 lsof -i :6544
 ```

@@ -1,8 +1,7 @@
-/* konCePCja — SDL3 GPU API scaffolding (Phase 2 of P1.2b)
+/* konCePCja — the SDL3 GPU device and what the GPU video styles share
  *
- * Owns the GPU device, swapchain claim, samplers, and CPC framebuffer
- * upload resources.  Coexists alongside the GL path until Phase 4 wires
- * plugins to the GPU render loop.
+ * Owns the GPU device, swapchain claim, samplers, blit pipeline, and CPC
+ * framebuffer upload resources (video_host.cpp draws with them).
  */
 
 #pragma once
@@ -28,17 +27,11 @@ struct GpuState {
   uint32_t cpc_tex_w = 0;
   uint32_t cpc_tex_h = 0;
 
-  // Passthrough blit shaders + pipeline.  Created in video_gpu_init()
-  // when the backend has a shader format we ship blobs for (Metal: MSL
-  // source; Vulkan/D3D12: populated in a follow-up after SPIRV/DXBC
-  // blob compilation).  Null on backends without blobs yet.
+  // Passthrough blit shaders + pipeline.  Created in video_gpu_init() on
+  // Metal, Vulkan and D3D12; null on a backend without a shader.
   SDL_GPUShader* blit_vertex_shader = nullptr;
   SDL_GPUShader* blit_fragment_shader = nullptr;
   SDL_GPUGraphicsPipeline* blit_pipeline = nullptr;
-
-  // Per-frame command buffer (stashed by flip_a, submitted by flip_b).
-  // Not used until Phase 4 wires plugins to the GPU path.
-  SDL_GPUCommandBuffer* pending_cmd = nullptr;
 
   bool initialized = false;
 };
@@ -48,7 +41,7 @@ extern GpuState g_gpu;
 // Initialize GPU device, claim window, create samplers + CPC texture/upload
 // buffer.  Called from video_init() after the window exists.
 // Returns true on success.  On failure (no GPU backend), returns false and
-// the caller continues with the GL path.
+// video_init() falls back to an SDL_Renderer style.
 bool video_gpu_init(SDL_Window* window, uint32_t fb_w, uint32_t fb_h);
 
 // Destroy all GPU resources in reverse order.  Safe to call if not initialized.

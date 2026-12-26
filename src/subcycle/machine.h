@@ -47,7 +47,7 @@ namespace subcycle {
 
 // The native monitor window (48 chars x 16 px, 272 visible lines) and the
 // audio contract. 16 MHz master / 50 Hz frames; PSG sampled at 1 MHz and
-// box-filter-decimated to the host rate.
+// resampled to the host rate with band-limited steps (psg_output.h).
 constexpr int kFbWidth = 768;
 constexpr int kFbHeight = 272;
 constexpr long kMasterPerFrame = 16000000L / 50;
@@ -99,13 +99,11 @@ class Machine {
 
   // Drive media — caller-owned buffers, parsed in place (see fdc.h). `unit`
   // picks the drive: 0 = A (default), 1 = B. MUTABLE: FDC writes/FORMAT edit
-  // the buffer in place (fdc-device.md §10); disk_dirty()/mark_disk_clean()
-  // carry the host's persistence decision.
+  // the buffer in place (fdc-device.md §10); disk_dirty() tells the host.
   bool insert_disk(uint8_t* dsk, size_t len, uint8_t unit = 0);
   // The same, in a buffer FORMAT may make longer. It has to stay where it is.
   bool insert_disk(std::vector<uint8_t>& dsk, uint8_t unit = 0);
   bool disk_dirty() const;
-  void mark_disk_clean();
   bool insert_flux(const uint8_t* scp, size_t len);
   // The image a flux disc in drive A takes its writes in.
   std::vector<uint8_t>& flux_overlay() { return flux_dsk_; }
@@ -113,7 +111,7 @@ class Machine {
 
   // The cassette deck (caller-owned CDT; live wiring). The firmware owns the
   // motor relay through the PPI; PLAY is the user's button. Line-in mode
-  // follows set_tape_line() — the host's Schmitt stage over mic samples.
+  // follows feed_line_levels() — the host's Schmitt stage over mic samples.
   bool insert_tape(const uint8_t* cdt, size_t len);
   void eject_tape();
   void tape_play_button(bool on);
@@ -124,7 +122,6 @@ class Machine {
   // first); returns the count copied (<= max).
   int tape_drain_bits(uint8_t* out, int max);
   void tape_line_in(bool on);
-  void set_tape_line(bool level);
 
   // Rate-clocked line-in: append one POST-SCHMITT level per audio sample; the
   // machine consumes them at sample_rate against the 16 MHz master clock
@@ -153,10 +150,9 @@ class Machine {
   const std::vector<uint8_t>& tape_out_samples() const { return out_q_; }
 
   // Live cassette wires, for the host-side status scope + drive-sound overlay.
-  // The sub-cycle bridge mirrors these back into the legacy bTapeLevel /
-  // CPC.tape_motor that the tape UI reads (engine=1 bypasses the legacy
-  // z80_OUT_handler + tape.cpp chain that used to drive them). Committed bus
-  // state — read-only, no effect on the two-phase tick.
+  // The sub-cycle bridge copies them into bTapeLevel / CPC.tape_motor, which
+  // the tape UI reads. Committed bus state — read-only, no effect on the
+  // two-phase tick.
   bool tape_motor() const;       // motor-relay line (PPI bit 4)
   bool tape_read_level() const;  // RDATA: the level a playing CDT presents
 
@@ -189,7 +185,7 @@ class Machine {
   void set_key_row(uint8_t row, uint8_t columns);
   // Take (read + clear) the keyboard rows the firmware READ this frame — the
   // host relays these to its KeyboardManager as notify_scanned() so a held key
-  // releases only once its row was scanned (BufferedUntilRead under engine=1).
+  // releases only once its row was scanned (BufferedUntilRead).
   uint16_t take_key_scanned_rows();
   // Take whether the PSG's envelope shape was written since the last call.
   bool take_env_shape_written();
@@ -202,42 +198,40 @@ class Machine {
   // check probe_hit() afterwards; ack + run again to continue the frame.
   void run_frame();
 
-  // --- Runtime speed tiers (Gate B5/B6; plan: docs/plans/
-  // 2026-07-09-001-feat-runtier-fast-plan.md) ------------------------------
+  // --- Runtime speed tiers ------------------------------------------------
   // All tiers run the SAME devices over the SAME state and master clock and
-  // are observation-identical at frame boundaries — the harness (Gate B3)
-  // proves each pairing. They differ only in dispatch:
-  //   Faithful — the pluggable per-master-cycle fn-pointer loop (board_tick):
-  //              composition-general, the home of cycle-stepping and pin-level
-  //              observability.
-  //   Soldered — per-cycle direct dispatch of the canonical 18 devices
-  //              (tick_soldered): the devirtualization experiment, kept as a
-  //              switchable mode and a harness comparator. No throughput edge
-  //              over Faithful under LTO (Gate B4 finding).
-  //   Wake     — THE DEFAULT: per-cycle, clock-wake scheduled — each chip runs
-  //              only on its contract cycles, sleeping chips' bus lines held
-  //              (~2.4x Faithful; Gate B6, beads-708f).
-  //   Fast     — RESERVED (epic beads-kmzn): instruction-granularity catch-up
-  //              scheduling targeting legacy-class-or-better speed. Until its
-  //              driver lands (F2+), requesting Fast degrades to Wake.
+  // give the same picture and sound; they differ only in how the chips are
+  // called:
+  //   Faithful — every device, every master cycle, through the board's list
+  //              (board_tick). Runs any set of devices.
+  //   Soldered — the same, with every device build() adds called by name
+  //              (tick_soldered). No faster than Faithful; the tests compare
+  //              the others with it.
+  //   Wake     — per-cycle, but each chip runs only on the cycles its wake
+  //              contract names (see wake_slot in machine.cpp); a sleeping
+  //              chip's bus lines are held. About 2.4x Faithful.
+  //   Fast     — whole Z80 instructions, the other chips caught up at each
+  //              access (run_frame_fast). A frame it cannot run, or cannot
+  //              finish, runs as Wake: the gates are in run_frame(). A frame
+  //              may end at another master cycle of the last instruction than
+  //              in the per-cycle tiers.
+  // A new Machine starts in Wake. The app's Auto policy picks Fast, or Wake
+  // while a breakpoint is set (subcycle_bridge.cpp, apply_tier_policy).
   enum class RunTier : uint8_t { Faithful, Soldered, Wake, Fast };
 
   // Request a tier. Takes effect at the NEXT frame boundary (run_frame latches
   // it on entry — never mid-frame).
   void set_run_tier(RunTier tier) { tier_ = tier; }
   RunTier run_tier() const { return tier_; }
-  // The tier that will actually run — composition-aware degradation: Soldered
-  // needs the canonical 18-device board (soldered_available); Wake needs the
-  // canonical core (wake_valid_, from recompose_active); Fast is not yet
-  // implemented and degrades to Wake's resolution. Everything bottoms out at
-  // Faithful, which runs any composition.
+  // The tier that will actually run. Soldered needs every device build() adds
+  // (soldered_available); Wake and Fast need every plugged device to have a
+  // contract with them (recompose_active). Otherwise it is Faithful, which
+  // runs any composition.
   RunTier effective_run_tier() const {
     switch (tier_) {
       case RunTier::Soldered:
         return soldered_available() ? RunTier::Soldered : RunTier::Faithful;
       case RunTier::Fast:
-        // Fast v1 (F6): the canonical composition WITHOUT the ASIC (the Plus
-        // compositor batches in F7); off-composition falls to Wake's ladder.
         if (fast_valid_) return RunTier::Fast;
         [[fallthrough]];
       case RunTier::Wake:
@@ -252,7 +246,7 @@ class Machine {
   // dormancy only changes at composition/plug points. Observation-neutral by
   // construction: a dormant device drives nothing and mutates nothing. Public
   // so a host that plugs devices after build() can settle effective_run_tier()
-  // before the first frame (the startup manifest reports it, beads-m9dq).
+  // before the first frame (the startup manifest reports it).
   void recompose_active();
   // A peripheral with a plug flag that is off (its tick drives nothing). The
   // core chips, the probe, tape and printer have none: never unplugged.
@@ -260,7 +254,7 @@ class Machine {
   // Is the soldered path valid for the current board? True when the count
   // matches its frozen call list and the active set was not manually
   // overridden (KONCPC_ACTIVE). Automatic dormancy (recompose_active) does NOT
-  // disqualify it: tick_soldered still lists all 18 and a dormant device's
+  // disqualify it: tick_soldered still lists them all and a dormant device's
   // tick early-returns, staying byte-identical to Faithful.
   bool soldered_available() const {
     return board_.count == kSolderedDevices && !active_override_;
@@ -289,14 +283,9 @@ class Machine {
   }
 
   // Cumulative 16 MHz master cycles since power-on — the deterministic clock a
-  // record/replay driver tags input events against (record_replay.h, Gate B2).
+  // record/replay driver tags input events against (record_replay.h).
   uint64_t master_cycle() const { return board_.master_cycles; }
 
-  // Deterministic input-replay seam (record_replay.h): fn(ctx, master_cycle)
-  // fires at the top of every run_frame master-cycle iteration, BEFORE the
-  // tick, so a driver can apply queued input events at an exact cycle. At most
-  // one is installed; pass nullptr to clear. Kept a bare fn-pointer (no
-  // allocation, no per-cycle indirection when unset) to stay off the hot path.
   // Per-instruction observation seam (debug tracing). Fired once at each
   // instruction boundary, on BOTH the batch (Fast) and per-cycle tier paths,
   // with the CPU's architectural state. Null by default → zero overhead; the
@@ -309,12 +298,11 @@ class Machine {
   }
 
   // Coprocessor-service seam (m4-device.md §3). The M4's STM32 answers a
-  // latched command in microseconds; the host used to answer once per frame
-  // (20ms), four orders slower than the ROM's poll loops tolerate — they
-  // timed out, printed garbage and retried. When installed, run_frame fires
-  // the service at the cycle the mailbox raises "command waiting", so the
-  // host answers with hardware-honest latency. Null by default → hw tests
-  // and M4-less sessions pay one predictable branch per cycle, nothing more.
+  // latched command in microseconds, and the ROM's poll loops time out on an
+  // answer that takes a whole frame. When installed, run_frame fires the
+  // service at the cycle the mailbox raises "command waiting". Null by
+  // default: hw tests and M4-less sessions pay one predictable branch per
+  // cycle, nothing more.
   using M4Service = void (*)(void* ctx);
   void set_m4_service(M4Service fn, void* ctx) {
     m4_service_ = fn;
@@ -322,13 +310,18 @@ class Machine {
     m4_waiting_ = fn != nullptr ? m4_command_waiting(&m4dev_) : nullptr;
   }
 
+  // Deterministic input-replay seam (record_replay.h): fn(ctx, master_cycle)
+  // fires at the top of every run_frame master-cycle iteration, BEFORE the
+  // tick, so a driver can apply queued input events at an exact cycle. At most
+  // one is installed; pass nullptr to clear. Kept a bare fn-pointer (no
+  // allocation, no per-cycle indirection when unset) to stay off the hot path.
   using CycleHook = void (*)(void* ctx, uint64_t master_cycle);
   void set_cycle_hook(CycleHook fn, void* ctx) {
     cycle_hook_ = fn;
     cycle_hook_ctx_ = ctx;
   }
 
-  // --- Debug surface (Wave 1: DevTools/IPC read pin-level truth) ---
+  // --- Debug surface (DevTools/IPC read pin-level truth) ---
 
   // The ICE-style bus probe on the board (breakpoints/watchpoints/IO traps:
   // use the probe_* C API on this handle; docs/hardware/probe-device.md).
@@ -343,7 +336,7 @@ class Machine {
   // Architectural Z80 state (pin-level truth via z80_peek/z80_poke).
   Z80Regs regs() const;
   void set_regs(const Z80Regs& regs);
-  // Debugger edits (beads-3yl2): set_regs() restarts the CPU at a fresh
+  // Debugger edits: set_regs() restarts the CPU at a fresh
   // instruction boundary, which drops whatever a pause or breakpoint parked
   // mid-flight. set_regfile() writes only the registers and leaves the
   // instruction in flight running; finish_instruction() ticks the board to
@@ -458,6 +451,8 @@ class Machine {
   // host decides whether a Digiblaster hangs off the printer connector and
   // whether an AmDrum sits on the expansion port.
   void set_digiblaster(bool on) { digiblaster_ = on; }
+  // The host's stereo width and channel B settings, 0-100 percent each.
+  void set_audio_mix(PsgMix mix) { au_mix_wanted_ = mix; }
   void set_amdrum(bool plugged) { amdrum_set_plugged(&addev_, plugged); }
 
   // Multiface II (multiface-device.md): 8K ROM is caller-owned live wiring.
@@ -513,9 +508,9 @@ class Machine {
 
   // The RS232 card + HP 7470A plotter pair (rs232-device.md,
   // plotter-device.md): plugged as a unit — the card is the CPC end of the
-  // wire, the plotter the far end. Plugging them degrades the effective tier
-  // to Faithful (recompose_active: no wake contract yet), the Symbiface
-  // precedent. The plotter's DIP-fixed rate derives from the configured baud
+  // wire, the plotter the far end. They run in every tier; Fast hands the
+  // frame to the per-cycle loop while a byte is on the wire. The plotter's
+  // DIP-fixed rate derives from the configured baud
   // (divisor = 2 MHz / baud / 16, floor 1); the card's rate is programmed by
   // the CPC through its own 8253.
   const Device* rs232_card() const { return &rsdev_; }
@@ -581,12 +576,28 @@ class Machine {
   void accumulate_audio();    // one PSG sample + analog DACs + stereo emit
   void accumulate_audio_bulk(uint32_t k);  // k level-stable steps at once —
                                            // same arithmetic, boundary-exact
+  // What accumulate_audio_bulk() needs only while the mix is not the default.
+  // Kept out of it, as it runs up to a million times a second: inlined there,
+  // psg_mix()'s divisions are worked out for the default mix too, 2% of the
+  // Fast tier's instructions.
+#ifdef _MSC_VER
+  __declspec(noinline)
+#else
+  __attribute__((noinline))
+#endif
+  PsgSides mixed_sides() const;
+#ifdef _MSC_VER
+  __declspec(noinline)
+#else
+  __attribute__((noinline))
+#endif
+  void step_audio_mix();
+  long analog_dac_level() const;  // the Digiblaster and the AmDrum
   // The master-cycle tick with every device called by hardcoded direct name
   // instead of the fn-pointer array dispatch — models a fixed "soldered" board
-  // and lets the compiler inline each tick. This is the Fast tier (Gate B5);
-  // run_frame selects it at runtime when effective_run_tier() == Fast. Mirrors
+  // and lets the compiler inline each tick. The Soldered tier's tick. Mirrors
   // board_tick() exactly (same order + two-phase commit) so it is OBSERVATION-
-  // identical — the differential harness (Gate B3) proves it.
+  // identical — differential_harness_test.cpp proves it.
   void tick_soldered();
 
   // Shadow of the keyboard matrix (the PSG holds the live copy): lets key()
@@ -616,7 +627,7 @@ class Machine {
   // since an arbitrary manual prefix may drop a non-inert device.
   bool active_override_ = false;
 
-  // --- Wake tier (Gate B6, beads-708f) -----------------------------------
+  // --- Wake tier ----------------------------------------------------------
   // One master cycle under clock-wake scheduling: same devices, same two-phase
   // commit as board_tick/tick_soldered, but each chip is dispatched only on the
   // cycles its wake contract allows, and a sleeping chip's owned bus lines are
@@ -638,12 +649,6 @@ class Machine {
   // check. Returns the number of master cycles executed (16, or fewer when the
   // frame completed mid-chunk).
   int run_wake_us(VideoRegs& vr, uint32_t target, bool& vsync_seen);
-  // The wake tier is THE DEFAULT (doctrine: "one faithful simulator + fast
-  // modes"): pin-exact, ~2.4x Faithful, degrading automatically off the
-  // canonical composition (wake_valid_). set_wake(false) or KONCPC_WAKE=off
-  // selects the per-cycle tiers (Faithful, or the soldered experiment via
-  // set_run_tier).
-  // (Tier selection lives in tier_ below; Wake is the default.)
   uint32_t wake_mask_ = 0x3FF;  // bit n = device n uses its predicate (else it
                                 // stays awake every cycle) — the bisect hook
   bool wake_valid_ = false;     // active set is the canonical core (recompose)
@@ -706,21 +711,20 @@ class Machine {
                                     // only the first OUT of a burst registers).
   bool wk_light_gun_on_ = false;  // light gun plugged this frame (contract on)
 
-  // Number of devices the soldered fast path (tick_soldered) calls by name. The
-  // fast tier is valid only when the board's device set matches this (see
+  // Number of devices tick_soldered() calls by name. The Soldered tier is
+  // valid only when the board's device set matches this (see
   // soldered_available()). build() always adds exactly this many.
   static constexpr int kSolderedDevices = 21;
-  RunTier tier_ = RunTier::Wake;  // THE default; frame-boundary swap only
+  RunTier tier_ = RunTier::Wake;  // frame-boundary swap only
 
-  // --- Fast tier (F6, epic beads-kmzn): instruction-granularity catch-up
-  // scheduling over the batch seams (z80_batch_step + Z80BatchIO; the F4/F5
-  // driver-let promoted). run_frame enters it mid-frame at the first clean
-  // point (Z80 boundary + committed phase 0) and it covers the frame's
-  // remainder; exit re-materializes a per-cycle-resumable machine. All fs_*
-  // time is relative to the entry (fs_t0_); frame-quiet gates (no PLAY or
+  // --- Fast tier: instruction-granularity catch-up scheduling over the batch
+  // seams (z80_batch_step + Z80BatchIO). run_frame enters it mid-frame at the
+  // first clean point (Z80 boundary + committed phase 0) and it covers the
+  // frame's remainder; exit re-materializes a per-cycle-resumable machine. All
+  // fs_* time is relative to the entry (fs_t0_); frame-quiet gates (no PLAY or
   // tape capture while the motor is on, no line-in, latched probe, cycle hook
   // or DMA, ...: see run_frame()) are checked per frame. ---
-  bool fast_valid_ = false;  // canonical composition, ASIC dormant (recompose)
+  bool fast_valid_ = false;  // every plugged device has a contract (recompose)
   uint64_t fs_t0_ = 0;       // z80 tstates at entry (≡ 0 mod 4 on the grid)
   uint64_t fs_chars_ = 0;    // eager CRTC+GA position (µs since entry)
   uint64_t fs_char_limit_ = 0;  // the batch stops here if no VSYNC cut it
@@ -736,8 +740,7 @@ class Machine {
   uint64_t fs_prt_done_ = 0;    // printer master-cycle cursor (rel)
   bool fs_cut_ = false;         // the frame-completing VSYNC rise was advanced
   bool fs_asic_on_ = false;     // entry cache: the ASIC is plugged (Plus)
-  bool fs_bail_ = false;        // leave the frame to the per-cycle loop (a
-                                // mid-frame DMA enable — F7 scope note)
+  bool fs_bail_ = false;        // leave the frame to the per-cycle loop
   bool fs_tape_waits_ = false;  // entry cache: the motor would start the deck
                                 // (PLAY is down) or the line-out capture
   uint64_t fs_tape_from_ = 0;   // the deck's first cycle with the motor on
@@ -828,9 +831,12 @@ class Machine {
   std::vector<int16_t> audio_;
   long au_phase_ = 0;  // 0..kPsgHz-1: how far into the sample being built
   PsgOutput au_left_, au_right_;
+  static constexpr int kMixStepSamples = 16;
+  PsgMix au_mix_, au_mix_wanted_;  // in use, and set by the host
+  int au_mix_wait_ = 0;            // samples since au_mix_ last moved
   AudioOverlay* overlay_ = nullptr;
 
-  CycleHook cycle_hook_ = nullptr;  // per-cycle input-replay seam (Gate B2)
+  CycleHook cycle_hook_ = nullptr;  // per-cycle input-replay seam
   void* cycle_hook_ctx_ = nullptr;
   InstrHook instr_hook_ = nullptr;  // per-instruction debug-trace seam
   void* instr_hook_ctx_ = nullptr;
