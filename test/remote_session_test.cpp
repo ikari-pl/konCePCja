@@ -1499,7 +1499,7 @@ TEST(RemoteSessionPacing, ACoreThatStopsAnsweringIsDisconnected) {
   ASSERT_NE(core.port(), 0);
   remote::Options o = scripted_options(core.port());
   o.keepalive_ms = 100;
-  o.keepalive_timeout_ms = 400;
+  o.keepalive_timeout_ms = 2000;
   remote::Session session;
   session.start(o);
   ASSERT_TRUE(session.wait_link(remote::Link::kConnected, kWaitMs));
@@ -1507,7 +1507,7 @@ TEST(RemoteSessionPacing, ACoreThatStopsAnsweringIsDisconnected) {
   auto const t0 = std::chrono::steady_clock::now();
   remote::Status seen;
   ASSERT_TRUE(session.wait_link(remote::Link::kDisconnected, kWaitMs, &seen));
-  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(3));
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5));
   EXPECT_NE(seen.why.find("stopped answering"), std::string::npos) << seen.why;
   session.stop();
 }

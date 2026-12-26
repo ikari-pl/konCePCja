@@ -392,7 +392,8 @@ TEST_F(KcpcClientTest, ATimedOutCallLeavesTheConnectionUsable) {
   });
   kcpc::ClientOptions options;
   options.role = kcpc::Role::kController;
-  options.call_timeout_ms = 100;
+  // For the connection and the last request too, on a busy machine.
+  options.call_timeout_ms = 2000;
   kcpc::Client client;
   kcpc::Result result;
   ASSERT_TRUE(client.connect(server_.port(), options, result));

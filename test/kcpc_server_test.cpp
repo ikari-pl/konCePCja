@@ -532,12 +532,12 @@ TEST_F(KcpcServerTest, SilentConnectionIsClosedAfterTheHelloTimeout) {
 // A client that has completed HELLO is never timed out for being quiet.
 TEST_F(KcpcServerTest, AnIdleClientIsNotTimedOut) {
   kcpc::ServerConfig config = test_config();
-  config.hello_timeout_ms = 150;
+  config.hello_timeout_ms = 1000;
   start(config);
   TestClient client(server_.port());
   kcpc::HelloReply reply;
   expect_hello_ok(client, 1, reply);
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
   expect_ping_ok(client, 2);
 }
 
