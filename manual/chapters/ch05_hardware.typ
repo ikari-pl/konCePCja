@@ -115,7 +115,8 @@ controls the PSG, and drives the cassette motor.
 generator and a hardware envelope generator. Each channel's 16 volume steps
 follow the real chip's measured curve, about 3 dB apart, so the quiet steps are
 much quieter than a straight line would make them. Channel A is heard on the
-left, C on the right, and B on both. Its state is visible in the audio developer
+left, C on the right, and B on both, a little under half as loud on each side,
+as the machine's own resistors mix it. Its state is visible in the audio developer
 tools and can be captured to a YM file (Chapter 12).
 
 #idx("FDC")*FDC uPD765A.* The floppy disc controller, reading and writing both

@@ -4597,15 +4597,15 @@ void imgui_render_options() {
             "CPC's stereo socket. 0%%: the same on both sides (mono).");
       }
       int centre = static_cast<int>(CPC.snd_channel_b);
-      if (ImGui::SliderInt("Channel B level", &centre, 50, 100, "%d%%",
+      if (ImGui::SliderInt("Channel B level", &centre, 40, 100, "%d%%",
                            ImGuiSliderFlags_AlwaysClamp)) {
         CPC.snd_channel_b = static_cast<unsigned int>(centre);
       }
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
             "How loud channel B, the middle one, is on each side, compared\n"
-            "with A and C. The ratio on a real CPC has not been measured;\n"
-            "100%% is as loud as the other two.");
+            "with A and C. 45%%: as the resistors of a CPC mix it on the\n"
+            "stereo socket. 100%%: as loud as the other two.");
       }
 
       ImGui::Separator();

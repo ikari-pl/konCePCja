@@ -883,7 +883,7 @@ IpcConfigStatus ipc_config_set(const std::string& key, const std::string& value,
   }
   if (key == "stereo_width" || key == "channel_b") {
     bool const width = key == "stereo_width";
-    int const lowest = width ? 0 : 50;
+    int const lowest = width ? 0 : 40;
     int v = 0;
     if (!config_number(value, v) || v < lowest || v > 100) {
       note = key + " must be " + std::to_string(lowest) + "-100";

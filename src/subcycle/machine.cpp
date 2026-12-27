@@ -574,7 +574,8 @@ void Machine::accumulate_audio_bulk(uint32_t k) {
   if (au_mix_ == PsgMix{}) {
     uint8_t lv[3];
     psg_levels(&sdev_, lv);
-    const long both = kPsgDac[lv[1]] + analog_dac_level();
+    const long both =
+        (kPsgDac[lv[1]] * PsgMix{}.centre / 100) + analog_dac_level();
     side = {kPsgDac[lv[0]] + both, kPsgDac[lv[2]] + both};
   } else {
     side = mixed_sides();

@@ -3863,7 +3863,7 @@ std::vector<NumberSetting> number_settings(t_CPC& cpc) {
       {"sound", "stereo", 1, flag, &cpc.snd_stereo},
       {"sound", "volume", 80, range(0, 100), &cpc.snd_volume},
       {"sound", "stereo_width", 100, range(0, 100), &cpc.snd_stereo_width},
-      {"sound", "channel_b", 100, range(50, 100), &cpc.snd_channel_b},
+      {"sound", "channel_b", 45, range(40, 100), &cpc.snd_channel_b},
       {"sound", "pp_device", 0, flag, &cpc.snd_pp_device},
       {"sound", "amdrum", 0, flag, &cpc.devices.amdrum},
       {"sound", "disk_sounds", 0, flag, &cpc.devices.disk_sounds},
