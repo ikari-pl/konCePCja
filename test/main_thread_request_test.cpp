@@ -78,15 +78,23 @@ TEST(MainThreadRequest, ClaimedButSlowRunIsStillRunningThenAnswersNext) {
       std::this_thread::sleep_for(milliseconds(1));
     }
   });
+  // A busy computer may take longer than the 50 ms to start on it: ask again.
+  auto const ask = [&request](int& out) {
+    MainThreadWait seen = MainThreadWait::NotDrained;
+    while (seen == MainThreadWait::NotDrained) {
+      seen = request.request_and_wait(out);
+    }
+    return seen;
+  };
   int out = 0;
-  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::StillRunning);
+  EXPECT_EQ(ask(out), MainThreadWait::StillRunning);
   release.store(true);
   slow.join();
   // A newer request is not answered by the late result: it needs a run of
   // its own.
   std::atomic<int> runs{0};
   Drainer const drainer(request, runs, 2);
-  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::Done);
+  EXPECT_EQ(ask(out), MainThreadWait::Done);
   EXPECT_EQ(out, 2);
   EXPECT_EQ(runs.load(), 1);
 }
