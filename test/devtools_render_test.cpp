@@ -1269,8 +1269,8 @@ TEST(DevToolsPlacement, TheFirstWindowsStandSideBySide) {
 }
 
 // Without windows of their own they start inside the main window, however small
-// it is. Wayland lacks the platform's half; the scaled and the SDL_Renderer
-// styles leave the feature off, though the platform could do it.
+// it is. Wayland lacks the platform's half; the SDL_Renderer styles leave the
+// feature off, though the platform could do it.
 TEST(DevToolsPlacement, AWindowThatCannotLeaveTheMainOneStartsInsideIt) {
   TestRam const ram;
   for (bool const platform_could : {false, true}) {

@@ -618,4 +618,37 @@ TEST_F(SettingsRenderTest, SwitchingTheSymbifaceOnOpensItsImages) {
   EXPECT_EQ(2u, g_symbiface.ide_master.total_sectors);
 }
 
+// It opens over the main window and can be dragged out of it.
+TEST_F(SettingsRenderTest, CanBeDraggedOutOfTheMainWindow) {
+  press("Cancel");
+  ASSERT_FALSE(imgui_state.show_options);
+  // ImGui wants the last frame's windows done before viewports come on.
+  ImGui::UpdatePlatformWindows();
+  {
+    koncpc_test::DesktopWindow const desktop;
+    auto const frames = [&] {
+      for (int i = 0; i < 4; ++i) {
+        draw();
+        ImGui::UpdatePlatformWindows();
+      }
+    };
+    frames();
+    imgui_state.show_options = true;
+    frames();
+    ASSERT_NE(nullptr, window());
+    EXPECT_EQ(ImGui::GetMainViewport(), window()->Viewport);
+    ImGui::SetWindowPos(window(), ImVec2(20.0f, 20.0f));  // left of it
+    frames();
+    EXPECT_NE(ImGui::GetMainViewport(), window()->Viewport);
+    EXPECT_FLOAT_EQ(20.0f, window()->Pos.x);
+    // Closed here: what it captured on opening must not reach another test.
+    ImGui::SetWindowFocus("Settings");
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+    frames();
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+    frames();
+    EXPECT_FALSE(imgui_state.show_options);
+  }
+}
+
 }  // namespace

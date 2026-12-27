@@ -3563,7 +3563,6 @@ void imgui_render_menu() {
                           ImVec2(0.5f, 0.5f));
   ImGui::SetNextWindowBgAlpha(0.85f);
   ImGui::SetNextWindowSize(ImVec2(ui_dpi_px(360), ui_dpi_px(0)));
-  ImGui::SetNextWindowViewport(mvp->ID);
 
   // Darken the emulator behind the overlay (the classic dimmed pause backdrop).
   // Drawn on the background list so it sits over the CPC screen but under this
@@ -4133,7 +4132,7 @@ void imgui_render_options() {
   ImGui::SetNextWindowSize(ImVec2(std::min(ui_dpi_px(480), mvp->WorkSize.x),
                                   std::min(ui_dpi_px(500), mvp->WorkSize.y)),
                            ImGuiCond_Appearing);
-  ImGui::SetNextWindowViewport(mvp->ID);
+  // No fixed viewport: it opens over the main window and can be dragged out.
 
   // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)

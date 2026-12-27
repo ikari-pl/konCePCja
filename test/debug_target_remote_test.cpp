@@ -1001,15 +1001,21 @@ TEST_F(DebugTargetRemoteTest, StackContextKeepsTheRunningPace) {
   }));
   std::uint64_t const before = target_->refreshes();
   auto const t0 = std::chrono::steady_clock::now();
-  while (std::chrono::steady_clock::now() - t0 <
-         std::chrono::milliseconds(500)) {
+  auto const passed_ms = [&t0] {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+  };
+  // Half a second, or as long as a busy computer needs for two refreshes.
+  EXPECT_TRUE(soon([&] {
     turn.fetch_add(1);  // the values move: last frame's context is not there
     frame(shown());
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
+    return passed_ms() >= 500 && target_->refreshes() - before >= 2;
+  })) << "the running core was not refreshed at all";
   std::uint64_t const made = target_->refreshes() - before;
-  EXPECT_GE(made, 2u) << "the running core was not refreshed at all";
-  EXPECT_LE(made, 9u) << made << " refreshes in 0.5 s: back to back, not 10 Hz";
+  auto const ms = passed_ms();
+  EXPECT_LE(made, static_cast<std::uint64_t>(ms / 100) + 4)
+      << made << " refreshes in " << ms << " ms: back to back, not 10 Hz";
 }
 
 // -- How a step ends --------------------------------------------------------

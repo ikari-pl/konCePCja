@@ -756,9 +756,8 @@ void gpu_flip_a(video_plugin* t) {
 }
 
 void gpu_flip_b([[maybe_unused]] video_plugin* t) {
-  // Intentionally empty for the GPU plugin:
-  //   - Command buffer was already submitted in gpu_present().
-  //   - ImGui multi-viewport is disabled, so no per-viewport work needed.
+  // Intentionally empty: gpu_present() has submitted the main window and
+  // drawn the detached ones.
   // The render loop's "skip on quit" optimisation is therefore harmless.
 }
 
@@ -1572,12 +1571,11 @@ SDL_Surface* swscale_gpu_init(video_plugin* t, int scale, bool fs) {
     return nullptr;
   }
 
-  // video.vsync escape hatch (main window only; this GPU path has viewports
-  // disabled, but the call is harmless and keeps both GPU inits consistent).
+  // video.vsync escape hatch, for the main window only.
   video_gpu_set_main_present_mode(CPC.scr_vsync != 0);
 
-  // UI chrome on the SDL_GPU device — no detached windows here.
-  if (!ui_host().gpu_attach(mainSDLWindow, /*viewports=*/false,
+  // UI chrome on the SDL_GPU device, with detached windows (viewports).
+  if (!ui_host().gpu_attach(mainSDLWindow, /*viewports=*/true,
                             koncpc_window_content_scale(mainSDLWindow))) {
     video_gpu_shutdown();
     SDL_DestroyWindow(mainSDLWindow);

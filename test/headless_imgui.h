@@ -74,4 +74,38 @@ class HeadlessImGui {
   ImGuiContext* ctx_ = nullptr;
 };
 
+// Multi-viewport with the main window at (1000, 500) on the desktop, as the
+// GPU plugins run it. ImGui asks the platform layer for the window's place.
+class DesktopWindow {
+ public:
+  DesktopWindow() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+    io.BackendFlags |= ImGuiBackendFlags_PlatformHasViewports |
+                       ImGuiBackendFlags_RendererHasViewports;
+    ImGuiPlatformIO& p = ImGui::GetPlatformIO();
+    p.Platform_CreateWindow = [](ImGuiViewport*) {};
+    p.Platform_DestroyWindow = [](ImGuiViewport*) {};
+    p.Platform_ShowWindow = [](ImGuiViewport*) {};
+    p.Platform_GetWindowPos = [](ImGuiViewport*) {
+      return ImVec2(1000.0f, 500.0f);
+    };
+    p.Platform_SetWindowPos = [](ImGuiViewport*, ImVec2) {};
+    p.Platform_GetWindowSize = [](ImGuiViewport*) {
+      return ImGui::GetIO().DisplaySize;
+    };
+    p.Platform_SetWindowSize = [](ImGuiViewport*, ImVec2) {};
+    p.Platform_SetWindowTitle = [](ImGuiViewport*, const char*) {};
+    ImGuiPlatformMonitor monitor;
+    monitor.MainSize = monitor.WorkSize = ImVec2(4000.0f, 3000.0f);
+    p.Monitors.push_back(monitor);
+    ImGui::GetMainViewport()->PlatformHandle = this;
+  }
+  DesktopWindow(const DesktopWindow&) = delete;
+  DesktopWindow& operator=(const DesktopWindow&) = delete;
+  DesktopWindow(DesktopWindow&&) = delete;
+  DesktopWindow& operator=(DesktopWindow&&) = delete;
+  ~DesktopWindow() { ImGui::DestroyPlatformWindows(); }
+};
+
 }  // namespace koncpc_test
