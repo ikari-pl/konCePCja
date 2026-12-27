@@ -65,7 +65,7 @@ struct DiscToSave {
   bool fits_its_file = false;  // `path` may be overwritten with `bytes`
 };
 
-// Fills bytes, ext and fits_its_file for the written flux disc in drive A,
+// Fills bytes, ext and fits_its_file for the written flux disc in disc.unit,
 // from `path` and `entry`: an HFE as HFE, any other container as SCP. When
 // that encoding does not read back with the same sectors, the sectors as a
 // DSK. False when the drive holds nothing to save.

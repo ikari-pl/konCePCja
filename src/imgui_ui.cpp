@@ -1555,12 +1555,11 @@ extern "C" void koncpc_request_file_dialog(int action) {
       break;
     }
     case FileDialogAction::LoadDiskB: {
-      // No flux formats (scp/hfe/a2r) here on purpose: flux capture is
-      // drive-A-only (side-0/drive-A FDC seam) — see drive_extensions() in
-      // slotshandler.cpp, which the loader enforces.
       static const SDL_DialogFileFilter f[] = {
-          {"Disk Images", "dsk;ipf;raw;zip"}};
-      SDL_ShowOpenFileDialog(file_dialog_callback, ud, mainSDLWindow, f, 1,
+          {"Disk Images", "dsk;ipf;raw;zip"},
+          {"Disk Images", "dsk;ipf;raw;scp;hfe;zip"}};
+      SDL_ShowOpenFileDialog(file_dialog_callback, ud, mainSDLWindow,
+                             f + (drive_takes_flux(1) ? 1 : 0), 1,
                              dialog_folder(CPC.current_dsk_path).c_str(),
                              false);
       break;

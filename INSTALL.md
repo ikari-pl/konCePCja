@@ -58,6 +58,96 @@ make APP_PATH="$PWD" -j$(nproc)
  * `SANITIZE=address,undefined` — a checking build, slower, that stops at memory errors and undefined behaviour (`make SANITIZE=address,undefined test_runner`, then `scripts/unit-test-shards.sh`)
  * `APP_PATH=<path>` — where konCePCja looks for `koncepcja.cfg` at runtime (without this, it uses the current working directory)
 
+### Optional CoPyCat Ultra ports on Linux
+
+Use CMake with the CoPyCat client sources and install the Linux FTDI D3XX
+runtime (`libftd3xx.so`) on the Ultra computer. The default build has no
+CoPyCat dependency. For a graphical build and the hardware-free tests, run
+
+```bash
+# Select the checkout containing the combined FPGA client.
+COPYCAT_REPO="${COPYCAT_REPO:-$PWD/../copycat}"
+cmake -S . -B build -DKONCPC_ULTRA_DIR="$COPYCAT_REPO/sim/host/ultra"
+cmake --build build --target koncepcja test_runner
+build/test_runner --gtest_filter='UltraPorts.*'
+```
+
+Set the FT600 serial number and identify the ports your expansion decodes.
+For example, to read FE22 and FE23 on a card using those addresses, run
+
+```bash
+KONCPC_ULTRA_SERIAL="$SERIAL" KONCPC_ULTRA_IO=FE22,FE23 build/koncepcja
+```
+
+* Give exact four-digit hex addresses separated by commas. The expansion
+  ranges are FA80–FAFF, FB80–FBFF and FC00–FFFF. Built-in ports stay local.
+  Add `KONCPC_ULTRA_WRITE=1` to forward OUT as well. Choose only addresses
+  safe for your connected hardware. Even IN can acknowledge a device.
+* Add `KONCPC_ULTRA_JOY=1` to merge both physical sticks with local inputs
+  on rows 9 and 6 (directions and two fire buttons). For sticks alone, omit
+  the IO and WRITE variables.
+* The emulator requests exclusive access at startup. It checks for virtual
+  expansion conflicts, uses the Faithful tier, and stretches selected Z80
+  cycles with WAIT while the worker waits for USB. This supports individual
+  I/O transactions. Timing-sensitive expansions, DMA, ROM overlays and
+  interrupt delivery are outside this mode.
+* A failed grant, broken USB connection or lost lease disables the bridge.
+  The emulator never retries a failed write. A board reset, device-state
+  restore, session recording or replay also disconnects it. Rebuilding the
+  virtual machine leaves it disconnected. Restart the emulator process
+  to request a new grant. Leave the serial variable unset to run
+  locally.
+
+#### Choosing floppy drives A and B
+
+Set `KONCPC_ULTRA_DRIVE_A` and `KONCPC_ULTRA_DRIVE_B` separately. The
+mapping lasts for one process. Without either selector the normal image
+slots work as before.
+
+| Value | What the guest sees |
+|---|---|
+| `ds0` | Internal TEAC on DS0 |
+| `ds1` | External drive on DS1, including a Gotek presenting a floppy interface |
+| `image` | The usual file slot. Explicit `image` on B also enables HFE and SCP on B |
+| `none` | Empty drive that rejects image insertion |
+
+Each physical drive can be mapped to either letter, once. File arguments
+go to available image slots in A, B order. For an internal A and a local
+B image, then for a local A image and external B, use
+
+```bash
+KONCPC_ULTRA_SERIAL="$SERIAL" KONCPC_ULTRA_DRIVE_A=ds0 \
+  KONCPC_ULTRA_DRIVE_B=image build/koncepcja game.hfe
+KONCPC_ULTRA_SERIAL="$SERIAL" KONCPC_ULTRA_DRIVE_A=image \
+  KONCPC_ULTRA_DRIVE_B=ds1 build/koncepcja utility.dsk
+```
+
+A physical drive needs the active Max floppy controller. If selection
+fails or USB disconnects, its slot stays unavailable. Image-only operation
+needs no serial number. Flux images retain the decoder's side-0 limit.
+As on A, a writable flux image on B uses a DSK overlay and preserves
+unwritten tracks. The image save checks still apply.
+
+**Physical writes and formatting are off by default.** To allow CPC code
+to modify a real disk or the image selected on a Gotek, set
+`KONCPC_ULTRA_DISK_WRITE_A=1` or `KONCPC_ULTRA_DISK_WRITE_B=1` for the
+corresponding logical drive. This also requires a write-capable FPGA and
+writable media. Every program running on the CPC can then overwrite that
+drive. The expansion port WRITE switch is independent.
+
+Use CPC software for physical I/O. The 765 handles READ ID, READ DATA,
+WRITE DATA and FORMAT TRACK for standard 250 kbit/s MFM disks with
+512-byte sectors on cylinders 0–79. Format takes 1–10 sector IDs in
+physical track order, with the selected cylinder and head. FM, deleted
+commands, SCAN, READ TRACK, multi-track rollover and arbitrary layouts
+are unsupported on physical drives. USB latency pauses emulated time at
+sector boundaries. Motor-off deselects the drive immediately and two
+seconds of inactivity also power it down.
+
+`disk status A` and `disk status B` report the attached backend over IPC.
+The host's image tools cannot modify a physical drive. See
+[the IPC commands](docs/ipc-protocol.md) for image operations.
+
 ### Ready-made Linux packages
 
 Every release carries these Linux files (see the README's *Installation*

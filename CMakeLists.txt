@@ -204,6 +204,16 @@ target_link_libraries(koncepcja_lib PUBLIC
     ZLIB::ZLIB
 )
 
+# Opt in to the CoPyCat host. No driver, checkout or USB access in normal builds.
+set(KONCPC_ULTRA_DIR "" CACHE PATH "CoPyCat sim/host/ultra client directory")
+if(KONCPC_ULTRA_DIR)
+    find_package(Threads REQUIRED)
+    target_sources(koncepcja_lib PRIVATE "${KONCPC_ULTRA_DIR}/client.cpp")
+    target_include_directories(koncepcja_lib PUBLIC "${KONCPC_ULTRA_DIR}")
+    target_compile_definitions(koncepcja_lib PUBLIC KONCPC_ULTRA)
+    target_link_libraries(koncepcja_lib PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+
 # ── Compile definitions ──────────────────────────────────
 if(GIT_HASH)
     target_compile_definitions(koncepcja_lib PUBLIC HASH="${GIT_HASH}")

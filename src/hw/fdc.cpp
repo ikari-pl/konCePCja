@@ -204,11 +204,13 @@ struct fdc_state {
   FdcEvent ev[64];
   uint8_t ev_head = 0, ev_count = 0;
 
-  uint8_t cache_pay[kFluxRevs][kFluxPayload] = {};  // media.cache_trk's data
+  uint8_t cache_pay[2][kFluxRevs][kFluxPayload] = {};  // per-drive payloads
   uint32_t wr_stride = 0;  // the sector being written: its copies, all written
   uint16_t wr_copies = 1;
   uint8_t raw[kRaw] = {};  // READ TRACK: the current field and what follows it
   bool raw_ready = false;
+  FdcExternal external[2] = {};
+  FdcPacket packet{};  // filled only by a fresh command on an attached drive
 };
 static_assert(offsetof(fdc_state, data_pos) == 36,
               "the saved part of the state keeps its layout, or older "
@@ -237,8 +239,7 @@ void push_motor_change(fdc_state* f, bool was_on) {
 // ---------------------------------------------------------------- helpers ---
 
 // The medium behind the addressed unit: 0 = drive A (media), 1 = drive B
-// (media1). Only drive A takes a flux dump (fdc_attach_flux), so the flux
-// branches below are never reached for unit 1.
+// (media1). Each flux drive has its own cached revolutions.
 fdc_media* sel_media(fdc_state* f, uint8_t unit) {
   return (unit & 1) ? &f->media1 : &f->media;
 }
@@ -252,6 +253,8 @@ bool drive_ready(const fdc_state* f, uint8_t unit) {
   // speed; the one motor line spins whichever unit is selected).
   if (unit > 1)
     return false;  // the CPC disc interface wires exactly two drives
+  const FdcExternal& ext = f->external[unit];
+  if (ext.transfer) return f->motor_st == M_READY && ext.online(ext.ctx);
   const fdc_media* m = sel_media(f, unit);
   const bool disc_in = (m->image != nullptr || flux_backed(m)) && m->tracks > 0;
   return disc_in && f->motor_st == M_READY;
@@ -260,17 +263,17 @@ bool drive_ready(const fdc_state* f, uint8_t unit) {
 // Decode the cylinder under the head into the per-revolution cache (flux
 // backend). Called lazily whenever the map is needed; a no-op when the cache
 // already holds this cylinder. Decode errors leave an unformatted track.
-void ensure_flux_cache(fdc_state* f) {
-  fdc_media* m = &f->media;
-  const uint8_t cyl = f->track_pos[0];
+void ensure_flux_cache(fdc_state* f, uint8_t unit) {
+  fdc_media* m = sel_media(f, unit);
+  const uint8_t cyl = f->track_pos[unit];
   if (m->cache_cyl == cyl) return;
   m->cache_revs = (m->scp_revs >= kFluxRevs) ? kFluxRevs : 1;
   for (uint8_t r = 0; r < m->cache_revs; ++r) {
     fdc_track* trk = &m->cache_trk[r];
     *trk = fdc_track{};
     FluxTrack ft;
-    if (flux_decode_track_rev(m->scp, m->scp_len, cyl, r, &ft, f->cache_pay[r],
-                              kFluxPayload) != 0)
+    if (flux_decode_track_rev(m->scp, m->scp_len, cyl, r, &ft,
+                              f->cache_pay[unit][r], kFluxPayload) != 0)
       continue;  // unreadable: nothing under the head this revolution
     trk->sectors =
         static_cast<uint8_t>(ft.count < kMaxSectors ? ft.count : kMaxSectors);
@@ -293,7 +296,8 @@ void ensure_flux_cache(fdc_state* f) {
 
 // The cached revolution passing the head right now (flux backend).
 uint8_t passing_rev(const fdc_state* f) {
-  return static_cast<uint8_t>(f->rev_count % f->media.cache_revs);
+  return static_cast<uint8_t>(f->rev_count %
+                              sel_media(f, f->cmd[C_UNIT])->cache_revs);
 }
 
 // The revolution that will be passing when byte cell `cell` next arrives
@@ -302,7 +306,8 @@ uint8_t rev_at_cell(const fdc_state* f, uint16_t cell) {
   const uint32_t target = static_cast<uint32_t>(cell) * kByteCycles;
   uint8_t rev = passing_rev(f);
   if (target <= f->rot)
-    rev = static_cast<uint8_t>((rev + 1) % f->media.cache_revs);
+    rev = static_cast<uint8_t>((rev + 1) %
+                               sel_media(f, f->cmd[C_UNIT])->cache_revs);
   return rev;
 }
 
@@ -368,10 +373,9 @@ fdc_track* head_track(fdc_state* f, uint8_t unit, uint8_t head) {
   if (unit > 1) return nullptr;
   fdc_media* m = sel_media(f, unit);
   const uint8_t t = f->track_pos[unit];
-  if (serve_from_flux(m,
-                      t)) {  // drive-A-only: media1 is never flux (sel_media)
+  if (serve_from_flux(m, t)) {
     if (t >= m->tracks) return nullptr;
-    ensure_flux_cache(f);
+    ensure_flux_cache(f, unit);
     fdc_track* trk = &m->cache_trk[passing_rev(f)];
     return trk->sectors ? trk : nullptr;
   }
@@ -604,9 +608,9 @@ void start_sector(fdc_state* f, fdc_track* trk, bool reading) {
     // with each capture's own CRC status.
     f->serve_rev = rev_at_cell(f, sec->idam_at);
     if (sec->data_at < sec->idam_at)  // the index hole lies between the two
-      f->serve_rev =
-          static_cast<uint8_t>((f->serve_rev + 1) % f->media.cache_revs);
-    fdc_track* strk = &f->media.cache_trk[f->serve_rev];
+      f->serve_rev = static_cast<uint8_t>(
+          (f->serve_rev + 1) % sel_media(f, f->cmd[C_UNIT])->cache_revs);
+    fdc_track* strk = &sel_media(f, sunit)->cache_trk[f->serve_rev];
     const fdc_sector* want = sec;
     int best = kCellsPerTrack;
     for (int i = 0; i < strk->sectors; ++i) {
@@ -651,6 +655,94 @@ void start_sector(fdc_state* f, fdc_track* trk, bool reading) {
   f->phase = PH_BUSY;
 }
 
+// A physical packet is never retried. USB runs at command/sector boundaries,
+// while the byte pacing and end-of-cylinder result remain the 765's.
+void physical_error(fdc_state* f, uint8_t st0, uint8_t st1, uint8_t st2 = 0) {
+  f->res[R_ST0] = (f->cmd[C_UNIT] & 7) | (st0 & 0xf8) | 0x40;
+  f->res[R_ST1] = st1;
+  f->res[R_ST2] = st2;
+  enter_result(f);
+}
+
+bool physical_transfer(fdc_state* f) {
+  FdcPacket& p = f->packet;
+  const auto& ext = f->external[p.unit];
+  if (!ext.transfer || !drive_ready(f, p.unit) || f->cmd[C_CODE] != p.op ||
+      f->track_pos[p.unit] != p.cylinder) {
+    physical_error(f, 0x48, 0);
+    return false;
+  }
+  ext.transfer(ext.ctx, &p);
+  if (p.st0 & 0xc8) {
+    physical_error(f, p.st0, p.st1, p.st2);
+    return false;
+  }
+  f->res[R_ST1] = p.st1;
+  f->res[R_ST2] = p.st2;
+  return true;
+}
+
+void physical_start(fdc_state* f, uint8_t unit) {
+  const uint8_t op = f->cmd[C_CODE];
+  const uint8_t head = (f->cmd[C_UNIT] >> 2) & 1;
+  const bool ready = init_status(f, unit);
+  FdcPacket& p = f->packet;
+  p = {};
+  p.op = op;
+  p.unit = unit;
+  p.cylinder = f->track_pos[unit];
+  p.head = head;
+  if (op == 0x0a || op == 0x0d) {
+    f->res[R_C] = p.cylinder;
+    f->res[R_H] = head;
+    if (op == 0x0d) f->res[R_N] = f->cmd[2];
+  } else {
+    load_result_chrn(f);
+    std::memcpy(p.chrn, f->cmd + C_C, 4);
+  }
+  if (!ready || (f->cmd[C_UNIT] & 2) || p.cylinder >= 80 || f->seeking[unit]) {
+    physical_error(f, 0x48, 0);
+    return;
+  }
+  if (!f->mf || (op != 0x0a && op != 0x0d && op != 0x05 && op != 0x06)) {
+    physical_error(f, 0x40, 4);  // no FM, READ TRACK, SCAN or deleted commands
+    return;
+  }
+  if ((op == 5 || op == 0x0d) && !f->external[unit].writable) {
+    physical_error(f, 0x40, 2);
+    return;
+  }
+  if (op == 0x0a) {
+    if (!physical_transfer(f)) return;
+    std::memcpy(f->res + R_C, p.chrn, 4);
+    enter_result(f);
+    return;
+  }
+  if (op == 0x0d) {
+    p.count = f->cmd[3];
+    p.gap = f->cmd[4];
+    p.fill = f->cmd[5];
+    if (f->cmd[2] != 2 || !p.count || p.count > 10) {
+      physical_error(f, 0x40, 4);
+      return;
+    }
+    f->fmt_pos = 0;
+  } else {
+    if (p.chrn[3] != 2 || f->cmd[C_R] > f->cmd[C_EOT]) {
+      physical_error(f, 0x40, 4);
+      return;
+    }
+    if (op == 6 && !physical_transfer(f)) return;
+    f->data_pos = 0;
+    f->remaining = f->trk_end = sizeof(p.bytes);
+    f->trk_begin = 0;
+  }
+  f->dir_to_cpu = op == 6;
+  f->phase = PH_BUSY;
+  f->pending = P_DATA_START;
+  f->due_at = f->now + kByteCycles;
+}
+
 // The transfer of one sector went well: on to the next, or to the end.
 void continue_sectors(fdc_state* f, bool reading) {
   const uint8_t next = next_sector(f);
@@ -665,6 +757,10 @@ void continue_sectors(fdc_state* f, bool reading) {
   }
   const uint8_t unit = f->cmd[C_UNIT] & 1;
   const uint8_t head = (f->cmd[C_UNIT] >> 2) & 1;
+  if (f->external[unit].transfer) {
+    physical_start(f, unit);
+    return;
+  }
   fdc_track* trk =
       reading ? head_track(f, unit, head) : image_track(f, unit, head);
   if (trk != nullptr)
@@ -740,7 +836,7 @@ void read_raw_field(fdc_state* f) {
   const fdc_media* m = sel_media(f, unit);
   const uint32_t len = xfer_length(f);
   if (serve_from_flux(m, f->track_pos[unit])) {
-    ensure_flux_cache(f);
+    ensure_flux_cache(f, unit);
     const fdc_track* trk = &m->cache_trk[f->serve_rev % m->cache_revs];
     if (f->sector_idx < trk->sectors)
       flux_read_from_mark(m->scp, m->scp_len, f->track_pos[unit], f->serve_rev,
@@ -969,6 +1065,16 @@ bool make_room(fdc_media* m, uint8_t t, uint32_t index, uint32_t need) {
 // untouched.
 void do_format(fdc_state* f) {
   const uint8_t unit = f->cmd[C_UNIT] & 1;
+  if (f->external[unit].transfer) {
+    auto& p = f->packet;
+    if (p.op != 0x0d || p.count * 4 != f->fmt_pos || p.unit != unit) {
+      physical_error(f, 0x40, 4);
+      return;
+    }
+    std::memcpy(p.bytes, f->fmt_ids, f->fmt_pos);
+    if (physical_transfer(f)) enter_result(f);
+    return;
+  }
   fdc_media* m = sel_media(f, unit);
   const uint8_t head = (f->cmd[C_UNIT] >> 2) & 1;
   const uint8_t n = f->cmd[2], sc = f->cmd[3], gpl = f->cmd[4],
@@ -1086,14 +1192,30 @@ void cmd_drive_status(fdc_state* f) {
   const fdc_media* m = sel_media(f, unit);
   // Disc present = a DSK overlay OR a flux dump; writable = an `image` overlay
   // exists (a plain read-only flux dump has none → write-protected).
+  const auto& ext = f->external[unit];
   const bool has_disc =
-      (m->image != nullptr || flux_backed(m)) && m->tracks > 0;
-  const bool writable = m->image != nullptr && m->tracks > 0;
+      ext.transfer ? ext.online(ext.ctx)
+                   : (m->image != nullptr || flux_backed(m)) && m->tracks > 0;
+  const bool writable = ext.transfer ? has_disc && ext.writable
+                                     : m->image != nullptr && m->tracks > 0;
   uint8_t st3 = f->cmd[C_UNIT] & 0x07;                  // HD, US1, US0
   if (!writable) st3 |= 0x40;                           // WP (also no disc)
   if (has_disc && f->motor_st == M_READY) st3 |= 0x20;  // RY
-  if (f->track_pos[unit] == 0) st3 |= 0x10;             // T0
-  f->res[R_ST0] = st3;  // single result byte = ST3
+  if (ext.transfer && (st3 & 0x20)) {
+    FdcPacket packet{};
+    packet.op = 4;
+    packet.unit = unit;
+    packet.cylinder = f->track_pos[unit];
+    packet.head = (f->cmd[C_UNIT] >> 2) & 1;
+    if (packet.cylinder >= 80 || (f->cmd[C_UNIT] & 2)) {
+      packet.st0 = 0x48;
+    } else {
+      ext.transfer(ext.ctx, &packet);
+    }
+    st3 = (st3 & 7) | (packet.st0 ? 0x40 : (packet.st3 & 0x60));
+  }
+  if (f->track_pos[unit] == 0) st3 |= 0x10;  // T0
+  f->res[R_ST0] = st3;                       // single result byte = ST3
   enter_result(f);
 }
 
@@ -1318,6 +1440,11 @@ const cmd_info* lookup_cmd(uint8_t op) {
 }
 
 void dispatch(fdc_state* f) {
+  const uint8_t unit = f->cmd[C_UNIT] & 1;
+  if (f->external[unit].transfer && f->res_len == 7) {
+    physical_start(f, unit);
+    return;
+  }
   switch (f->cmd[C_CODE]) {
     case 0x07:
       cmd_seek_to(f, 0);
@@ -1360,12 +1487,15 @@ uint8_t msr_value(const fdc_state* f) {
 // data wraps inside the track's data block (docs §4).
 uint8_t medium_byte(fdc_state* f) {
   uint8_t val = 0xFF;
-  if (f->source == SRC_RAW) {  // READ TRACK
+  if (f->external[f->cmd[C_UNIT] & 1].transfer) {
+    if (f->data_pos < sizeof(f->packet.bytes))
+      val = f->packet.bytes[f->data_pos];
+  } else if (f->source == SRC_RAW) {  // READ TRACK
     if (!f->raw_ready) read_raw_field(f);
     if (f->data_pos < kRaw) val = f->raw[f->data_pos];
-  } else if (f->source == SRC_FLUX) {  // the passing revolution's payload cache
-                                       // (drive A)
-    const uint8_t* pay = f->cache_pay[f->serve_rev % kFluxRevs];
+  } else if (f->source == SRC_FLUX) {
+    const uint8_t* pay =
+        f->cache_pay[f->cmd[C_UNIT] & 1][f->serve_rev % kFluxRevs];
     if (f->data_pos < kFluxPayload) val = pay[f->data_pos];
   } else {  // DSK image of the addressed unit (drive A or B)
     const fdc_media* m = sel_media(f, f->cmd[C_UNIT] & 1);
@@ -1423,6 +1553,17 @@ void exec_write_byte(fdc_state* f, uint8_t val) {
   // WRITE DATA / WRITE DELETED: one byte onto the addressed unit's medium.
   const uint8_t unit = f->cmd[C_UNIT] & 1;
   const uint8_t head = (f->cmd[C_UNIT] >> 2) & 1;
+  if (f->external[unit].transfer) {
+    FdcPacket& p = f->packet;
+    if (p.op != 5 || p.unit != unit || f->data_pos >= sizeof(p.bytes)) {
+      physical_error(f, 0x40, 4);
+      return;
+    }
+    p.bytes[f->data_pos++] = val;
+    f->next_byte_at += kByteCycles;
+    if (--f->remaining == 0 && physical_transfer(f)) continue_sectors(f, false);
+    return;
+  }
   fdc_media* wm = sel_media(f, unit);
   if (wm->image != nullptr) {
     // A sector stored in several copies reads the new data from every one.
@@ -1678,6 +1819,16 @@ void fdc_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
         f->motor_st = M_OFF;  // coast-down not modeled: ready drops at once
         f->status_changed[0] = f->status_changed[1] = true;
         push_event(f, FDC_EV_MOTOR_OFF, 0);
+        // Both logical drives share the CPC motor latch. Each external
+        // controller may have one drive selected, independent of C_UNIT.
+        for (uint8_t unit = 0; unit < 2; ++unit) {
+          const auto& ext = f->external[unit];
+          if (ext.transfer && ext.online(ext.ctx)) {
+            FdcPacket off{};
+            off.unit = unit;
+            ext.transfer(ext.ctx, &off);
+          }
+        }
       }
     }
     return;  // write-only: reads float
@@ -1716,9 +1867,15 @@ uint64_t idle_cycles(const fdc_state* f) {
   return idle;
 }
 
+void disarm_drives(fdc_state* f) {
+  f->external[0] = f->external[1] = {};
+  f->packet = {};
+}
+
 void fdc_dev_reset(void* self) {
   fdc_state* f = self_of(self);
   const bool motor_was_on = f->motor_st != M_OFF;
+  disarm_drives(f);
   // Registers and FSM to cold-boot state. Head positions and the media
   // attachment persist (mechanics / live wiring — docs §9).
   f->phase = PH_CMD;
@@ -1772,6 +1929,7 @@ void fdc_save(const void* self, void* buf) {
   std::memcpy(b + 1, self, kSaveBytes);
 }
 void fdc_load(void* self, const void* buf) {
+  disarm_drives(self_of(self));
   const uint8_t* b = static_cast<const uint8_t*>(buf);
   if (b[0] != 2) return;
   const bool motor_was_on = self_of(self)->motor_st != M_OFF;
@@ -1864,6 +2022,7 @@ void fdc_poke_mechanics(const Device* dev, uint8_t motor, uint8_t track_a,
                         uint8_t track_b) {
   fdc_state* f = static_cast<fdc_state*>(dev->self);
   const bool motor_was_on = f->motor_st != M_OFF;
+  disarm_drives(f);
   f->motor = motor != 0;
   f->track_pos[0] = track_a;
   f->track_pos[1] = track_b;
@@ -1876,10 +2035,22 @@ void fdc_poke_mechanics(const Device* dev, uint8_t motor, uint8_t track_a,
   push_motor_change(f, motor_was_on);
 }
 
+bool fdc_attach_external(const Device* dev, uint8_t unit, FdcExternal drive) {
+  auto* f = self_of(dev->self);
+  const auto* m = sel_media(f, unit);
+  if (unit > 1 || !drive.online || !drive.transfer || m->image || m->scp ||
+      f->phase != PH_CMD || f->cmd_count || f->external[unit].transfer)
+    return false;
+  f->external[unit] = drive;
+  f->status_changed[unit] = true;
+  return true;
+}
+
 int fdc_attach_disk(const Device* dev, uint8_t* dsk, size_t len, uint8_t unit) {
   fdc_state* f = static_cast<fdc_state*>(dev->self);
   const uint8_t u = unit ? 1 : 0;
   fdc_media* m = u ? &f->media1 : &f->media;
+  if (f->external[u].transfer) return -1;
   const bool ok = parse_dsk(m, dsk, len);
   f->sector_idx = 0;
   f->status_changed[u] = true;  // the disc (and the ready line) changed
@@ -1952,23 +2123,26 @@ void fdc_media_mark_unsaved_unit(const Device* dev, uint8_t unit) {
   if (m != nullptr && m->image != nullptr) m->dirty = true;
 }
 
-const bool* fdc_media_track_dirty(const Device* dev, int& ntracks_out) {
+const bool* fdc_media_track_dirty(const Device* dev, int& ntracks_out,
+                                  uint8_t unit) {
   const fdc_state* f = static_cast<const fdc_state*>(dev->self);
   // Only a WRITABLE flux medium (flux backing + a DSK overlay to serve written
   // tracks from) has an exportable dirty map; a read-only dump has nothing to
   // export per-track, so it reports none.
-  if (f->media.backing != FDC_BACKING_FLUX || f->media.image == nullptr) {
+  if (sel_media(f, unit)->backing != FDC_BACKING_FLUX ||
+      sel_media(f, unit)->image == nullptr) {
     ntracks_out = 0;
     return nullptr;
   }
-  ntracks_out = f->media.tracks;
-  return f->media.track_dirty;
+  ntracks_out = sel_media(f, unit)->tracks;
+  return sel_media(f, unit)->track_dirty;
 }
 
-const uint8_t* fdc_media_flux_scp(const Device* dev, size_t& len_out) {
+const uint8_t* fdc_media_flux_scp(const Device* dev, size_t& len_out,
+                                  uint8_t unit) {
   const fdc_state* f = static_cast<const fdc_state*>(dev->self);
-  len_out = f->media.scp_len;
-  return f->media.scp;
+  len_out = sel_media(f, unit)->scp_len;
+  return sel_media(f, unit)->scp;
 }
 
 const uint8_t* fdc_media_image(const Device* dev, size_t& len_out) {
@@ -1988,7 +2162,16 @@ const uint8_t* fdc_media_image_unit(const Device* dev, uint8_t unit,
 int fdc_media_present_unit(const Device* dev, uint8_t unit) {
   const fdc_state* f = static_cast<const fdc_state*>(dev->self);
   const fdc_media* m = sel_media(f, unit);
+  const auto& ext = f->external[unit & 1];
+  if (ext.transfer) return ext.online(ext.ctx);
   return (m->image != nullptr || m->scp != nullptr) ? 1 : 0;
+}
+
+bool fdc_media_writable_unit(const Device* dev, uint8_t unit) {
+  const auto* f = static_cast<const fdc_state*>(dev->self);
+  const auto& ext = f->external[unit & 1];
+  return ext.transfer ? ext.writable && ext.online(ext.ctx)
+                      : sel_media(f, unit)->image != nullptr;
 }
 
 void fdc_media_move_image(const Device* dev, uint8_t unit, uint8_t* image) {
@@ -1996,31 +2179,36 @@ void fdc_media_move_image(const Device* dev, uint8_t unit, uint8_t* image) {
   if (m->image != nullptr) m->image = image;
 }
 
-int fdc_attach_flux(const Device* dev, const uint8_t* scp, size_t len) {
+int fdc_attach_flux(const Device* dev, const uint8_t* scp, size_t len,
+                    uint8_t unit) {
   fdc_state* f = static_cast<fdc_state*>(dev->self);
+  if (unit > 1 || f->external[unit].transfer) return -1;
+  fdc_media* m = sel_media(f, unit);
   const int cyls = flux_scp_cylinders(scp, len);
   const int revs = flux_scp_revolutions(scp, len);
   if (cyls <= 0 || revs <= 0) return -1;
-  f->media = fdc_media{};               // replaces any DSK attachment
-  f->media.backing = FDC_BACKING_FLUX;  // read-only: no `image` overlay
-  f->media.scp = scp;
-  f->media.scp_len = len;
-  f->media.scp_revs = static_cast<uint8_t>(revs < 255 ? revs : 255);
-  f->media.tracks = static_cast<uint8_t>(cyls < kMaxTracks ? cyls : kMaxTracks);
-  f->media.sides = 1;  // side 0 (flux-media.md §5)
+  *m = fdc_media{};               // replaces any DSK attachment
+  m->backing = FDC_BACKING_FLUX;  // read-only: no `image` overlay
+  m->scp = scp;
+  m->scp_len = len;
+  m->scp_revs = static_cast<uint8_t>(revs < 255 ? revs : 255);
+  m->tracks = static_cast<uint8_t>(cyls < kMaxTracks ? cyls : kMaxTracks);
+  m->sides = 1;  // side 0 (flux-media.md §5)
   f->sector_idx = 0;
-  f->status_changed[0] = true;  // the disc (and the ready line) changed
+  f->status_changed[unit] = true;  // the disc (and the ready line) changed
   return 0;
 }
 
 int fdc_attach_flux_writable(const Device* dev, const uint8_t* scp,
-                             size_t scp_len, uint8_t* dsk, size_t dsk_len) {
+                             size_t scp_len, uint8_t* dsk, size_t dsk_len,
+                             uint8_t unit) {
   fdc_state* f = static_cast<fdc_state*>(dev->self);
+  if (unit > 1 || f->external[unit].transfer) return -1;
+  fdc_media* m = sel_media(f, unit);
   const int revs = flux_scp_revolutions(scp, scp_len);
   // Parse the mutable DSK overlay in place (WRITE DATA / FORMAT edit it), then
   // overlay the flux backing parse_dsk cleared. scp stays const — the pristine
   // source for verbatim export of unwritten tracks.
-  fdc_media* m = &f->media;
   if (!parse_dsk(m, dsk, dsk_len)) return -1;
   m->backing =
       FDC_BACKING_FLUX;  // hybrid: overlay present, clean tracks = flux
@@ -2030,13 +2218,14 @@ int fdc_attach_flux_writable(const Device* dev, const uint8_t* scp,
   m->scp_revs = static_cast<uint8_t>(rev_count < 255 ? rev_count : 255);
   // track_dirty stays all-false: every track starts clean (serves the cache).
   f->sector_idx = 0;
-  f->status_changed[0] = true;  // the disc (and the ready line) changed
+  f->status_changed[unit] = true;  // the disc (and the ready line) changed
   return 0;
 }
 
 void fdc_eject_disk(const Device* dev, uint8_t unit) {
   fdc_state* f = static_cast<fdc_state*>(dev->self);
   const uint8_t u = unit ? 1 : 0;
+  f->external[u] = {};
   (u ? f->media1 : f->media) = fdc_media{};
   f->sector_idx = 0;
   f->status_changed[u] = true;

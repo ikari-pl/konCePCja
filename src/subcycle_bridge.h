@@ -52,6 +52,11 @@ void subcycle_bridge_reset();
 
 void subcycle_bridge_stop();
 
+#ifdef KONCPC_ULTRA
+// With the machine held, before a replay or recording can issue any steps.
+void subcycle_bridge_disconnect_ultra();
+#endif
+
 /* Main thread, once a frame: points CPC.driveA/B.file at the file a disc that
  * is still in its drive was saved to, when that is another than it had. The
  * save itself may happen on the frame runner, which must not write a string

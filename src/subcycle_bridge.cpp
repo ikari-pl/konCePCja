@@ -2,6 +2,11 @@
 
 #include "subcycle_bridge.h"
 
+#ifdef KONCPC_ULTRA
+#include "session_recording.h"
+#include "ultra_ports.h"
+#endif
+
 #ifdef KONCPC_SDL
 #include <SDL3/SDL.h>
 #endif
@@ -128,6 +133,9 @@ constexpr uint8_t kFirstIdeUnit = 2;
 constexpr uint32_t kNoTapeSeek = ~uint32_t{0};
 
 struct Bridge {
+#ifdef KONCPC_ULTRA
+  std::unique_ptr<UltraPorts> ultra;
+#endif
   subcycle::Machine machine;
   std::vector<uint8_t> fb;  // RGB24 native frame the machine renders into
   HostPresenter presenter;  // the frame -> host surface conversion's caches
@@ -299,11 +307,6 @@ std::vector<uint8_t> read_file(const std::string& path) {
   std::vector<uint8_t> bytes;
   if (!disc_read_file(path, bytes)) bytes.clear();  // half a file is none
   return bytes;
-}
-
-bool ends_with(const std::string& s, const char* suffix) {
-  const size_t n = std::strlen(suffix);
-  return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
 // Lowercased 4-char extension (".dsk", ".scp", ...) of `path`, or "" if too
@@ -586,6 +589,17 @@ bool fit_ide_images(Bridge& b, std::string& failed) {
 }
 }  // namespace
 
+#ifdef KONCPC_ULTRA
+static UltraPorts::Local ultra_local(const Bridge& b, bool serial) {
+  return {serial,
+          b.m4_loaded,
+          g_symbiface.enabled,
+          CPC.mf2 != 0 && !b.mf2rom.empty(),
+          g_amdrum.enabled,
+          CPC.phazer_emulation == PhazerType::AmstradMagnumPhaser};
+}
+#endif
+
 bool subcycle_bridge_start(const unsigned char* power_on_ram,
                            size_t power_on_ram_len) {
   g_bridge.tier_env_pinned = std::getenv("KONCPC_TIER") != nullptr ||
@@ -713,11 +727,11 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   attach_host_tape(b);
   const t_slot slot_a = slot_copy(CPC.driveA);
   const t_slot slot_b = slot_copy(CPC.driveB);
-  if (!slot_a.file.empty()) {
+  if (!slot_a.file.empty() && drive_takes_image(0)) {
     // Every flux container (.ipf/.raw/.scp/.hfe/.a2r) goes through the unified
     // content-sniffing dispatcher (flux::to_scp) into an in-memory SCP capture
     // so the sub-cycle FDC plays it as flux, weak bits included. A .dsk is
-    // played as sectors. Flux is drive-A-only (fdc.cpp sel_media). For a
+    // played as sectors. For a
     // CAPS-encoder IPF, to_scp reads the host's driveA, which the slot loader
     // already ipf_load-ed (loadSlots ran before subcycle_bridge_start).
     std::string ext;  // the INNER extension when the slot file is a .zip
@@ -753,11 +767,8 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     }
   }
 
-  // Drive B (unit 1): DSK only — the CPC's second drive has no flux path, and
-  // the FDC's flux capture is drive-A-only (fdc.cpp sel_media). Loaded at
-  // engine build when the app already routed a second image to CPC.driveB
-  // (two-disk CLI, config slot_b).
-  if (!slot_b.file.empty() && !ends_with(slot_b.file, ".scp")) {
+  // B can serve a second side-0 flux capture in an Ultra image slot.
+  if (!slot_b.file.empty() && drive_takes_image(1)) {
     std::string ext_b;
     std::string entry_b;
     b.media_stamp[1] = disc_file_stamp(slot_b.file);
@@ -766,10 +777,17 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
     const bool resumed = take_kept_disc(b, 1, slot_b.file, entry_b, kept);
     if (resumed) {
       b.media_b = std::move(kept.bytes);
+      ext_b = kept.ext;
       b.media_stamp[1] = kept.stamp;
       b.media_keeps_file[1] = !kept.fits_its_file;
     }
-    if (!b.media_b.empty() && b.machine.insert_disk(b.media_b, 1)) {
+    const bool flux =
+        (ext_b == ".hfe" || ext_b == ".scp") && drive_takes_flux(1);
+    if (flux)
+      b.media_b = flux::to_scp(b.media_b.data(), b.media_b.size(), ext_b);
+    if (!b.media_b.empty() &&
+        (flux ? b.machine.insert_flux(b.media_b.data(), b.media_b.size(), 1)
+              : b.machine.insert_disk(b.media_b, 1))) {
       b.media_path[1] = slot_b.file;
       b.media_entry[1] = entry_b;
       if (resumed) fdc_media_mark_unsaved_unit(b.machine.fdc(), 1);
@@ -810,6 +828,21 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
         },
         reinterpret_cast<void*>(bdos_hook));
   }
+
+#ifdef KONCPC_ULTRA
+  // The extra device automatically selects Faithful in recompose_active().
+  // Keep the attachment alive for as long as the board references it.
+  b.ultra.reset();
+  if (g_session.state() == SessionState::IDLE) {
+    b.ultra = UltraPorts::from_environment(
+        ultra_local(b, g_serial_interface.get_config().enabled));
+    if (b.ultra && board_add(b.machine.board(), b.ultra->device()) < 0) {
+      std::fprintf(stderr, "CoPyCat Ultra disabled: board full\n");
+      b.ultra.reset();
+    }
+    if (b.ultra) b.ultra->attach_drives(b.machine.fdc());
+  }
+#endif
 
   // The first frame's tier, now: the composition as plugged above, and the
   // policy with the breakpoints already loaded.
@@ -1245,6 +1278,9 @@ void sync_peripheral_flags(Bridge& b) {
   // the bit-serial plotter Device; other backends use rs232 + host bridge.
   {
     const SerialConfig sc = g_serial_interface.get_config();
+#ifdef KONCPC_ULTRA
+    if (b.ultra) b.ultra->check_local(ultra_local(b, sc.enabled));
+#endif
     if (sc.enabled && sc.backend_type == SerialBackendType::Plotter) {
       b.machine.set_serial_plotter(true, sc.baud_rate);
       // The plotter Device consumes the bytes itself; detach the rs232 host
@@ -1547,10 +1583,9 @@ std::vector<uint8_t>* disc_buffer(Bridge& b, uint8_t unit) {
   size_t len = 0;
   if (fdc_media_image_unit(b.machine.fdc(), unit, len) == nullptr)
     return nullptr;
-  if (unit != 0) return &b.media_b;
-  return fdc_media_flux_scp(b.machine.fdc(), len) != nullptr
-             ? &b.machine.flux_overlay()
-             : &b.media;
+  return fdc_media_flux_scp(b.machine.fdc(), len, unit) != nullptr
+             ? &b.machine.flux_overlay(unit)
+             : (unit ? &b.media_b : &b.media);
 }
 
 // Around a tier bench slice: the machine as it is now, and with it the media,
@@ -2240,8 +2275,17 @@ void subcycle_bridge_write_back_discs() {
   pgx_release(b);
 }
 
+#ifdef KONCPC_ULTRA
+void subcycle_bridge_disconnect_ultra() {
+  if (g_bridge.ultra) g_bridge.ultra->stop();
+}
+#endif
+
 void subcycle_bridge_stop() {
   Bridge& b = g_bridge;
+#ifdef KONCPC_ULTRA
+  subcycle_bridge_disconnect_ultra();
+#endif
   pgx_write_pending(b, true);  // a commit the last frame's sync has not written
   // A swap still queued belongs to this machine: left waiting, it would put
   // a disc as it was read earlier over the one the next machine starts with.
@@ -2295,7 +2339,7 @@ void subcycle_bridge_insert_media(std::vector<uint8_t> bytes, bool flux,
                                   uint64_t saves_seen,
                                   const DiscFileStamp* as_read) {
   Bridge& b = g_bridge;
-  if (!b.active || bytes.empty()) return;
+  if (!b.active || bytes.empty() || !drive_takes_image(unit)) return;
   PendingSwap swap;
   swap.stamp = as_read != nullptr ? *as_read : disc_file_stamp(path);
   swap.kind = flux ? PendingMedia::kFlux : PendingMedia::kDisk;
@@ -2403,6 +2447,7 @@ void subcycle_bridge_attach_rom_slot(int slot, const uint8_t* rom16k) {
 }
 
 void subcycle_bridge_eject_media(uint8_t unit) {
+  if (!drive_takes_image(unit)) return;
   Bridge& b = g_bridge;
   if (!b.active) return;
   drop_disc_rename(b, unit);
@@ -2434,6 +2479,7 @@ bool subcycle_bridge_pull_drive_view(uint8_t unit) {
 }
 
 bool subcycle_bridge_push_drive_view(uint8_t unit) {
+  if (!drive_takes_image(unit)) return false;
   Bridge& b = g_bridge;
   if (!b.active) return false;
   unit = unit & 1;
@@ -2451,7 +2497,7 @@ bool subcycle_bridge_push_drive_view(uint8_t unit) {
   const uint8_t* cur = fdc_media_image_unit(b.machine.fdc(), unit, cur_len);
   size_t scp_len = 0;
   const bool flux =
-      unit == 0 && fdc_media_flux_scp(b.machine.fdc(), scp_len) != nullptr;
+      fdc_media_flux_scp(b.machine.fdc(), scp_len, unit) != nullptr;
 
   if (flux) {
     if (cur != nullptr && cur_len == bytes.size()) {
@@ -2555,7 +2601,7 @@ bool disc_in_drive(Bridge& b, uint8_t unit, DiscToSave& d) {
   d.entry = b.media_entry[unit];
   d.stamp = b.media_stamp[unit];
   size_t scp_len = 0;
-  if (unit == 0 && fdc_media_flux_scp(b.machine.fdc(), scp_len) != nullptr) {
+  if (fdc_media_flux_scp(b.machine.fdc(), scp_len, unit) != nullptr) {
     if (!disc_flux_image(b.machine.fdc(), d)) return false;
     if (b.media_keeps_file[unit]) d.fits_its_file = false;
     return true;
@@ -2648,7 +2694,7 @@ void save_kept_discs(Bridge& b, bool last_chance) {
 
 // A disc kept in memory because no file took it, wanted again: it goes back
 // in the drive instead of what its file holds. Not when the file was
-// replaced since; it is another disc then. Drive B plays no flux.
+// replaced since; it is another disc then.
 bool take_kept_disc(Bridge& b, uint8_t unit, const std::string& path,
                     const std::string& entry, DiscToSave& out) {
   if (b.kept_discs.empty()) return false;  // the stamp reads the whole file
@@ -2657,7 +2703,7 @@ bool take_kept_disc(Bridge& b, uint8_t unit, const std::string& path,
     --it;  // the newest first
     if (it->unit >= kFirstIdeUnit) continue;
     if (!disc_same_file(it->path, path) || it->entry != entry) continue;
-    if (unit != 0 && it->ext != ".dsk") continue;
+    if (!drive_takes_flux(unit) && it->ext != ".dsk") continue;
     if (now.exists && now != it->stamp) continue;
     out = std::move(*it);
     b.kept_discs.erase(it);
@@ -2702,10 +2748,11 @@ bool refresh_incoming_disc(Bridge& b, uint8_t unit, PendingSwap& in) {
 void apply_disc_swap(Bridge& b, uint8_t unit, PendingSwap in) {
   const char* drive = unit == 0 ? "A" : "B";
   if (in.kind == PendingMedia::kNone) return;
-  if (in.kind == PendingMedia::kFlux && unit != 0) {
+  if (!drive_takes_image(unit) ||
+      (in.kind == PendingMedia::kFlux && !drive_takes_flux(unit))) {
     // Reject BEFORE touching the drive's buffer: the FDC still holds it, and
     // replacing it here would dangle that pointer.
-    LOG_ERROR("subcycle engine: flux is drive-A-only — swap ignored");
+    LOG_ERROR("subcycle engine: drive does not accept this image");
     return;
   }
   // the outgoing disc keeps its writes
@@ -2732,7 +2779,7 @@ void apply_disc_swap(Bridge& b, uint8_t unit, PendingSwap in) {
   b.media_stamp[unit] = in.stamp;
   b.media_keeps_file[unit] = in.keeps_file;
   const bool flux = in.kind == PendingMedia::kFlux;
-  const bool ok = flux ? b.machine.insert_flux(buf.data(), buf.size())
+  const bool ok = flux ? b.machine.insert_flux(buf.data(), buf.size(), unit)
                        : b.machine.insert_disk(buf, unit);
   if (ok) {
     if (unsaved) fdc_media_mark_unsaved_unit(b.machine.fdc(), unit);
@@ -2886,10 +2933,24 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   // When the frame began, for pacing_thread (a paced frame only).
   const uint64_t frame_start = limit ? host_perf_counter() : 0;
 
+#ifdef KONCPC_ULTRA
+  // Speculative frames must never reach physical outputs. A session replay
+  // or recording must be independent of real-time hardware and USB delays.
+  const bool allow_bench = !b.ultra;
+  if (b.ultra) {
+    if (g_session.state() != SessionState::IDLE) b.ultra->disconnect();
+    b.bench_want.store(0, std::memory_order_relaxed);
+    b.bench_tier = -1;
+  }
+#else
+  constexpr bool allow_bench = true;
+#endif
+
   // Tier benchmark slice (before the real frame: last frame's audio is
   // consumed, and the real frame repaints the whole framebuffer after us).
   // Not while the CPU waits for the M4: load_devices() ends such a command.
-  if ((b.bench_want.load(std::memory_order_relaxed) != 0 ||
+  if (allow_bench &&
+      (b.bench_want.load(std::memory_order_relaxed) != 0 ||
        b.bench_tier >= 0) &&
       !b.machine.m4_cpu_held()) {
     using RT = subcycle::Machine::RunTier;
@@ -2942,7 +3003,13 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
 
   // The whole keyboard, every frame: inherits SDL, autotype, IPC and session
   // input for free — they all end in the app's published matrix.
-  for (uint8_t row = 0; row < 16; ++row) b.machine.set_key_row(row, rows[row]);
+  for (uint8_t row = 0; row < 16; ++row) {
+    uint8_t columns = rows[row];
+#ifdef KONCPC_ULTRA
+    if (b.ultra) columns = b.ultra->keys(row, columns);
+#endif
+    b.machine.set_key_row(row, columns);
+  }
 
   apply_tier_policy(b);
 
