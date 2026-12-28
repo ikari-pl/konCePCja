@@ -521,6 +521,7 @@ std::string cmd_repaint(const Words& parts, const std::string& /*line*/) {
 
   {
     std::scoped_lock const lock(g_repaint_mutex);
+    if (g_repaint_pending.load()) return "ERR 409 repaint-busy\n";
     g_repaint_screenshot_path = shot_path;
     g_repaint_error.clear();
     g_repaint_done.store(false);
@@ -539,6 +540,7 @@ std::string cmd_repaint(const Words& parts, const std::string& /*line*/) {
 
   {
     std::scoped_lock const lock(g_repaint_mutex);
+    if (g_repaint_error == "z80-not-idle") return "ERR 409 z80-not-idle\n";
     if (!g_repaint_error.empty()) {
       return "ERR 500 " + g_repaint_error + "\n";
     }
