@@ -150,9 +150,10 @@ inline std::string config_expand_home(const std::string& value,
 
 // The value a kUserData key should hold, given that this binary runs from a
 // bundle whose Contents/Resources is `bundle_resources_dir`. A value inside
-// the .app (relative values are read against Contents/MacOS, the working
-// directory a bundle runs in) moves to `user_dir`: what was under
-// Contents/Resources keeps its path below it ("../Resources/snap" becomes
+// the .app (relative values are read against the effective working
+// directory, which stays at the launch directory for an external -c) moves to
+// `user_dir`: what was under Contents/Resources keeps its path below it
+// ("../Resources/snap" becomes
 // "<user_dir>/snap"), anything else keeps its file name ("./printer.dat"
 // becomes "<user_dir>/printer.dat"). A trailing '/' is kept. Other keys,
 // values outside the bundle, and an empty `bundle_resources_dir` or
@@ -160,7 +161,7 @@ inline std::string config_expand_home(const std::string& value,
 inline std::string config_relocate_out_of_bundle(
     const std::string& section, const std::string& key,
     const std::string& value, const std::string& bundle_resources_dir,
-    const std::string& user_dir) {
+    const std::string& user_dir, const std::filesystem::path& cwd) {
   if (config_path_kind(section, key) != ConfigPathKind::kUserData) {
     return value;
   }
@@ -172,9 +173,11 @@ inline std::string config_relocate_out_of_bundle(
   if (!resources.has_filename()) resources = resources.parent_path();
   const fs::path contents = resources.parent_path();
   const fs::path app = contents.parent_path();
-  const fs::path macos = contents / "MacOS";
   fs::path p(value);
-  if (p.is_relative()) p = macos / p;
+  if (p.is_relative()) {
+    if (cwd.empty()) return value;
+    p = cwd / p;
+  }
   p = p.lexically_normal();
   if (!p.has_filename()) p = p.parent_path();
   const auto inside = [](const fs::path& path, const fs::path& dir) {
@@ -193,6 +196,36 @@ inline std::string config_relocate_out_of_bundle(
   const char last = value.back();
   if ((last == '/' || last == '\\') && out.back() != '/') out += '/';
   return out;
+}
+
+// A relocated user path may name a custom folder or printer file. Only
+// migrate entries below Resources or MacOS, never the directories themselves,
+// shipped content, or paths reached through a symlink.
+inline bool bundle_user_source(const std::filesystem::path& source,
+                               const std::filesystem::path& resources) {
+  namespace fs = std::filesystem;
+  const fs::path macos = resources.parent_path() / "MacOS";
+  for (const auto& parent : {resources, macos}) {
+    const fs::path rel = source.lexically_relative(parent);
+    if (rel.empty() || rel == "." || *rel.begin() == "..") continue;
+    const fs::path top = parent / *rel.begin();
+    std::error_code ec;
+    // equivalent also catches a case or spelling alias on a Mac volume.
+    for (const auto* name : {"resources", "rom", "docs", "layouts", "koncepcja",
+                             "koncepcja.cfg", "koncepcja.icns", "LICENSE.md",
+                             "NOTICE.md", "README.md", "imgui.ini"}) {
+      if (top == parent / name || fs::equivalent(top, parent / name, ec))
+        return false;
+    }
+    fs::path current = parent;
+    if (fs::is_symlink(current, ec) || ec) return false;
+    for (const auto& part : rel) {
+      current /= part;
+      if (fs::is_symlink(current, ec) || ec) return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 // What the first launch of a fixed build moves out of the bundle: the

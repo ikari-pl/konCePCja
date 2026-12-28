@@ -3455,6 +3455,21 @@ std::string bundle_user_data_dir() {
   if (bundle_resources_dir().empty()) return {};
   return macos_user_data_dir(getenv("HOME"));
 }
+
+void log_bundle_moves(const UserFileMoves& report) {
+  for (const std::string& m : report.moved) {
+    LOG_INFO("Moved out of the app bundle: " << m);
+  }
+  for (const std::string& k : report.kept) {
+    LOG_WARNING(
+        "Left in the app bundle (the destination already exists; an "
+        "update will delete it): "
+        << k);
+  }
+  for (const std::string& f : report.failed) {
+    LOG_ERROR("Could not move out of the app bundle: " << f);
+  }
+}
 }  // namespace
 
 void koncpc_move_user_files_out_of_bundle() {
@@ -3469,18 +3484,7 @@ void koncpc_move_user_files_out_of_bundle() {
        bundle_user_file_moves(bundle, bundle_user_data_dir(), profile_dir)) {
     move_user_files(from, to, report);
   }
-  for (const std::string& m : report.moved) {
-    LOG_INFO("Moved out of the app bundle: " << m);
-  }
-  for (const std::string& k : report.kept) {
-    LOG_WARNING(
-        "Left in the app bundle (the destination already exists; an "
-        "update will delete it): "
-        << k);
-  }
-  for (const std::string& f : report.failed) {
-    LOG_ERROR("Could not move out of the app bundle: " << f);
-  }
+  log_bundle_moves(report);
 }
 
 std::string koncpc_pref_dir() {
@@ -3946,13 +3950,25 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   const std::string home = home_dir();
   const std::string bundle = bundle_resources_dir();
   const std::string user_dir = bundle_user_data_dir();
+  std::error_code cwd_error;
+  const auto cwd = bundle.empty() ? std::filesystem::path{}
+                                  : std::filesystem::current_path(cwd_error);
   const auto read_path = [&](const char* section, const char* key,
                              const std::string& fallback) {
     const std::string value =
         config_expand_home(conf.getStringValue(section, key, fallback), home);
-    std::string moved =
-        config_relocate_out_of_bundle(section, key, value, bundle, user_dir);
+    std::string moved = config_relocate_out_of_bundle(section, key, value,
+                                                      bundle, user_dir, cwd);
     if (moved != value) {
+      // The fixed 6.10 paths have already been migrated at startup. A
+      // custom directory must follow the same relocation as its setting.
+      auto source = (cwd / value).lexically_normal();
+      if (!source.has_filename()) source = source.parent_path();
+      if (bundle_user_source(source, bundle)) {
+        UserFileMoves report;
+        move_user_files(source, moved, report);
+        log_bundle_moves(report);
+      }
       LOG_INFO(section << "." << key << ": '" << value
                        << "' is inside the app bundle; using '" << moved
                        << "'");

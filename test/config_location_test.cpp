@@ -26,6 +26,7 @@ std::string source_dir() {
 }
 
 const std::string kResources = "/Applications/konCePCja.app/Contents/Resources";
+const std::string kMacOS = "/Applications/konCePCja.app/Contents/MacOS";
 const std::string kProfile = "/Users/a/.config/koncepcja/koncepcja.cfg";
 
 TEST(ConfigLocation, BundleConfigIsSavedToTheProfile) {
@@ -80,7 +81,8 @@ const std::string kUser =
 
 std::string relocate(const std::string& section, const std::string& key,
                      const std::string& value) {
-  return config_relocate_out_of_bundle(section, key, value, kResources, kUser);
+  return config_relocate_out_of_bundle(section, key, value, kResources, kUser,
+                                       kMacOS);
 }
 
 }  // namespace
@@ -129,6 +131,18 @@ TEST(ConfigLocation, RelativePathsAreReadInContentsMacOS) {
   EXPECT_EQ("../../../snaps", relocate("file", "snap_path", "../../../snaps"));
 }
 
+TEST(ConfigLocation, ExternalConfigUsesTheLaunchDirectory) {
+  EXPECT_EQ("./printer.dat", config_relocate_out_of_bundle(
+                                 "file", "printer_file", "./printer.dat",
+                                 kResources, kUser, "/tmp"));
+  EXPECT_EQ("../Resources/disk", config_relocate_out_of_bundle(
+                                     "file", "dsk_path", "../Resources/disk",
+                                     kResources, kUser, "/tmp/run"));
+  EXPECT_EQ(kUser + "/custom", config_relocate_out_of_bundle(
+                                   "file", "snap_path", kResources + "/custom",
+                                   kResources, kUser, "/tmp"));
+}
+
 TEST(ConfigLocation, OutsideTheBundleIsLeftAlone) {
   EXPECT_EQ("/Users/a/cpc/snaps",
             relocate("file", "snap_path", "/Users/a/cpc/snaps"));
@@ -150,11 +164,11 @@ TEST(ConfigLocation, ShippedAndOtherKeysStayInTheBundle) {
 
 TEST(ConfigLocation, NoBundleOrNoUserFolderLeavesTheValue) {
   EXPECT_EQ("../Resources/snap",
-            config_relocate_out_of_bundle("file", "snap_path",
-                                          "../Resources/snap", "", kUser));
-  EXPECT_EQ("../Resources/snap",
-            config_relocate_out_of_bundle("file", "snap_path",
-                                          "../Resources/snap", kResources, ""));
+            config_relocate_out_of_bundle(
+                "file", "snap_path", "../Resources/snap", "", kUser, kMacOS));
+  EXPECT_EQ("../Resources/snap", config_relocate_out_of_bundle(
+                                     "file", "snap_path", "../Resources/snap",
+                                     kResources, "", kMacOS));
 }
 
 TEST(ConfigLocation, TildeIsTheHomeDirectory) {
@@ -291,6 +305,37 @@ struct TempTree {
 };
 
 }  // namespace
+
+TEST(ConfigLocation, CustomDirectoriesMigrateWithoutTouchingTheBundlePayload) {
+  TempTree tree;
+  const auto resources = tree.root / "Test.app/Contents/Resources";
+  const auto macos = resources.parent_path() / "MacOS";
+  const auto user = tree.root / "user";
+  tree.write(resources / "mysnaps/nested/game.sna", "snapshot");
+  tree.write(macos / "custom.dat", "printer");
+  tree.write(resources / "rom/cpc.rom", "shipped");
+  tree.write(macos / "koncepcja", "executable");
+  for (const auto& source :
+       {resources, macos, resources / "rom", resources / "rom/cpc.rom",
+        macos / "koncepcja", tree.root}) {
+    EXPECT_FALSE(bundle_user_source(source, resources)) << source;
+  }
+  UserFileMoves report;
+  for (const auto& source : {resources / "mysnaps", macos / "custom.dat"}) {
+    ASSERT_TRUE(bundle_user_source(source, resources));
+    const auto target = config_relocate_out_of_bundle(
+        "file", source == macos / "custom.dat" ? "printer_file" : "snap_path",
+        source.string(), resources.string(), user.string(), macos);
+    move_user_files(source, target, report);
+  }
+  EXPECT_TRUE(report.failed.empty());
+  EXPECT_EQ("snapshot", tree.read(user / "mysnaps/nested/game.sna"));
+  EXPECT_EQ("printer", tree.read(user / "custom.dat"));
+#ifndef _WIN32
+  fs::create_directory_symlink(resources / "rom", resources / "alias");
+  EXPECT_FALSE(bundle_user_source(resources / "alias/cpc.rom", resources));
+#endif
+}
 
 TEST(MoveUserFiles, MovesAFolderTreeAndRemovesTheSource) {
   TempTree t;
