@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -6369,6 +6370,7 @@ namespace {
 // The frame that lets go of the joystick directions the mouse pushed
 // (JoystickEmulation::Mouse).
 dword g_next_mouse_reset = 0;
+std::set<CPCScancode> g_mouse_directions;
 
 // The folder the program runs from, for what lies beside it.
 void find_program_folder(const char* argv0) {
@@ -6738,30 +6740,39 @@ void load_bin_when_ready() {
   // that never builds one (a prepared test ROM) gets the direct entry after
   // a grace period rather than never.
   constexpr unsigned int kJumpblockGraceFrames = 250;  // 5s at 50Hz
-  if (!bin_loaded && dwFrameCountOverall > CPC.boot_time &&
-      (koncpc_firmware_jumpblock_ready() ||
-       dwFrameCountOverall > CPC.boot_time + kJumpblockGraceFrames)) {
-    bin_loaded = true;
-    if (!args.binFile.empty()) bin_load(args.binFile, args.binOffset);
-  }
+  if (bin_loaded || args.binFile.empty() ||
+      dwFrameCountOverall <= CPC.boot_time)
+    return;
+
+  // Reading the jumpblock also reads the ROM mapping. The frame runner
+  // can change it underneath the main thread. Retry a busy probe next turn.
+  CpcPauseLease lease;
+  bool ready = false;
+  lease.read_alone(
+      [&] {
+        ready = dwFrameCountOverall > CPC.boot_time + kJumpblockGraceFrames ||
+                koncpc_firmware_jumpblock_ready();
+      },
+      0);
+  lease.restore_run_state();
+  if (!ready) return;
+  // bin_load reads the file without holding the machine, then takes its
+  // own lease and checks the jumpblock again when choosing the entry path.
+  bin_loaded = bin_load(args.binFile, args.binOffset) != BinLoadResult::NotIdle;
 }
 
 void release_mouse_joystick() {
-  // Mouse-as-joystick: release all joystick axes periodically so they don't
-  // stick
-  if (dwFrameCountOverall >= g_next_mouse_reset &&
-      CPC.joystick_emulation == JoystickEmulation::Mouse) {
-    // We set release_modifiers = false because otherwise, this somehow breaks
-    // some keys, like | on a french keyboard!
-    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_RIGHT),
-                  keyboard_matrix, false, false);
-    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_LEFT),
-                  keyboard_matrix, false, false);
-    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_DOWN),
-                  keyboard_matrix, false, false);
-    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_UP),
-                  keyboard_matrix, false, false);
+  // A mouse at rest must not release directions held by IPC or a gamepad.
+  if (g_mouse_directions.empty() || dwFrameCountOverall < g_next_mouse_reset)
+    return;
+  CpcPauseLease lease;
+  if (lease.idle()) {
+    // Preserve modifiers held by the keyboard (e.g. | on a French keyboard).
+    for (const auto key : g_mouse_directions)
+      applyKeypress(key, keyboard_matrix, false, false);
+    g_mouse_directions.clear();
   }
+  lease.restore_run_state();
 }
 
 #ifdef KONCPC_SDL
@@ -6985,24 +6996,17 @@ void handle_local_event(const SDL_Event& event) {
       feed_mouse_devices(event.motion.xrel, event.motion.yrel,
                          SDL_GetMouseState(nullptr, nullptr));
       if (CPC.joystick_emulation == JoystickEmulation::Mouse) {
+        const auto press = [](CPC_KEYS direction) {
+          const auto key = CPC.InputMapper->CPCscancodeFromCPCkey(direction);
+          applyKeypress(key, keyboard_matrix, true);
+          g_mouse_directions.insert(key);
+          g_next_mouse_reset = dwFrameCountOverall + 2;
+        };
         int const threshold = 2;
-        if (event.motion.yrel > threshold) {
-          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_DOWN),
-                        keyboard_matrix, true);
-        }
-        if (event.motion.yrel < -threshold) {
-          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_UP),
-                        keyboard_matrix, true);
-        }
-        if (event.motion.xrel > threshold) {
-          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_RIGHT),
-                        keyboard_matrix, true);
-        }
-        if (event.motion.xrel < -threshold) {
-          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_LEFT),
-                        keyboard_matrix, true);
-        }
-        g_next_mouse_reset = dwFrameCountOverall + 2;
+        if (event.motion.yrel > threshold) press(CPC_J0_DOWN);
+        if (event.motion.yrel < -threshold) press(CPC_J0_UP);
+        if (event.motion.xrel > threshold) press(CPC_J0_RIGHT);
+        if (event.motion.xrel < -threshold) press(CPC_J0_LEFT);
       }
     } break;
 
