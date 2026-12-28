@@ -101,8 +101,14 @@ cp -L "$com_err" "$APPDIR/usr/lib/libcom_err.so.2"
 # zsyncmake records the basename, relative to the downloaded control file.
 update="gh-releases-zsync|ikari-pl|konCePCja|latest|konCePCja-*-$ARCH.AppImage.zsync"
 rm -f "$OUT" "$OUT.zsync"
-ARCH=$ARCH "$TOOLS/appimagetool" --no-appstream --runtime-file "$TOOLS/runtime" \
-  -u "$update" "$APPDIR" "$OUT"
+# zsyncmake writes the control file in its working directory.
+(
+  appdir=$PWD/$APPDIR
+  tools=$(realpath "$TOOLS")
+  cd "$OUT_DIR"
+  ARCH=$ARCH "$tools/appimagetool" --no-appstream --runtime-file "$tools/runtime" \
+    -u "$update" "$appdir" "${OUT##*/}"
+)
 test -s "$OUT.zsync" || { echo "Missing .zsync file (install zsync)" >&2; exit 1; }
 test "$(env -u APPIMAGE_EXTRACT_AND_RUN "$OUT" --appimage-updateinformation)" = "$update"
 grep -aFx "URL: ${OUT##*/}" "$OUT.zsync"
