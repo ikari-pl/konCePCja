@@ -1697,7 +1697,13 @@ extern "C" const char* koncpc_renderer_group(int i) {
 
 namespace {
 void imgui_render_menubar() {
-  if (!ImGui::BeginMainMenuBar()) return;
+  // The main menu spans the window. Restore the theme before drawing
+  // its drop-downs so their outlines and the toolbar stay unchanged.
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+  const bool visible = ImGui::BeginMainMenuBar();
+  ImGui::PopStyleVar(2);
+  if (!visible) return;
 
   float const h = ImGui::GetWindowSize().y;
   if (h != s_menubar_h) {
