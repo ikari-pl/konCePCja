@@ -1780,11 +1780,15 @@ TEST_F(IpcServerTest, AStagedRamSizeIsNotReportedAsTheMachines) {
   unsigned int const saved_ram_size = CPC.ram_size;
   size_t const saved_host_ram = g_host_ram_bytes.load();
   g_host_ram_bytes.store(128 * size_t{1024});
+  // No frame runner in this fixture. Publish the installed RAM as a real
+  // machine does on startup, regardless of earlier tests or pause state.
+  ipc_publish_debug_context();
   EXPECT_EQ("OK (apply required)\n", send_command("config set ram_size 4160"));
   std::string const resp = send_command("mem write 0x4000 00");
   EXPECT_NE(std::string::npos, resp.find("/128K|")) << resp;
   g_host_ram_bytes.store(saved_host_ram);
   CPC.ram_size = saved_ram_size;
+  ipc_publish_debug_context();
 }
 
 // The configuration keys that change the machine (the CRTC type, the Silicon
