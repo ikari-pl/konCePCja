@@ -121,7 +121,7 @@ class DebugTargetRemoteTest : public ::testing::Test {
     server_.stop();
   }
 
-  bool start_server() {
+  bool start_server(bool scopes = true) {
     kcpc::ServerConfig c;
     c.base_port = kTestBasePort;
     c.probe_count = kTestProbeCount;
@@ -135,6 +135,7 @@ class DebugTargetRemoteTest : public ::testing::Test {
     writes_.attach(c);
     run_.attach(c, server_);
     devtools_.attach(c, server_);
+    if (!scopes) c.scope_read = {};
     input_.attach(c);
     breakpoints_.attach(c, server_);  // CAP_BREAKPOINTS: step over, out, to
     // BP_LIST waits at its own gate when the test closes it, and answers a
@@ -1271,10 +1272,22 @@ TEST_F(DebugTargetRemoteTest, AnEditDropsTheRefreshInFlight) {
       << "the refresh read before the edit was published after it";
 }
 
+TEST_F(DebugTargetRemoteTest, OlderCoresReportUnsupportedScopes) {
+  server_.stop();
+  ASSERT_TRUE(start_server(false));
+  ASSERT_TRUE(start_session());
+  ASSERT_TRUE(soon([&] { return target_->scopes_unsupported(); }));
+  EXPECT_FALSE(target_->audio_scope());
+  EXPECT_FALSE(target_->tape_scope());
+  session_.stop();
+  EXPECT_FALSE(target_->scopes_unsupported());
+}
+
 TEST_F(DebugTargetRemoteTest, ScopesArriveOnTheSessionThread) {
   ASSERT_TRUE(start_session());
   ASSERT_TRUE(
       soon([&] { return target_->audio_scope() && target_->tape_scope(); }));
+  EXPECT_FALSE(target_->scopes_unsupported());
   auto seen = target_->audio_scope();
   ASSERT_NE(nullptr, seen);
   EXPECT_EQ(1u, seen->trace.ticks);

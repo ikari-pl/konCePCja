@@ -221,6 +221,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   void set_notify(std::function<void(const std::string&)> notify);
 
   // -- IDebugTarget (render thread) --------------------------------------
+  bool scopes_unsupported() const override;
   std::shared_ptr<const AudioScope> audio_scope() override;
   std::shared_ptr<const HostTapeScope> tape_scope() override;
   bool has_local_state() const override { return false; }
@@ -494,9 +495,6 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // needs looking at again, -1 for nothing until an event or a wake.
   int service_lists(kcpc::Client& client);
   int service_scopes(kcpc::Client& client);
-  Clock::time_point audio_until_, tape_until_, next_scope_;
-  std::shared_ptr<const AudioScope> audio_;
-  std::shared_ptr<const HostTapeScope> tape_;
   // The memory refresh's part of service().
   int service_refresh(kcpc::Client& client);
   // mutex_ held: the empty copies a lost connection leaves.
@@ -553,6 +551,10 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   int failures_ = 0;
   std::string last_error_;
   bool connected_ = false;
+  bool scopes_supported_ = false;
+  Clock::time_point audio_until_, tape_until_, next_scope_;
+  std::shared_ptr<const AudioScope> audio_;
+  std::shared_ptr<const HostTapeScope> tape_;
   std::uint32_t client_id_ = 0;
   std::deque<Action> actions_;
   std::uint64_t tickets_ = 0;

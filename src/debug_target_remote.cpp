@@ -835,6 +835,7 @@ void DebugTarget::pause() { session_.post(Command::kPause); }
 void DebugTarget::on_connected(kcpc::Client& client) {
   std::scoped_lock const lock(mutex_);
   connected_ = true;
+  scopes_supported_ = (client.hello().caps & kcpc::kCapScopes) != 0;
   client_id_ = client.client_id();
   stale_ = true;  // whatever the last connection read is another moment's
   refresh_.reset();
@@ -1039,6 +1040,11 @@ int DebugTarget::service(kcpc::Client& client) {
   return wait;
 }
 
+bool DebugTarget::scopes_unsupported() const {
+  std::scoped_lock const lock(mutex_);
+  return connected_ && !scopes_supported_;
+}
+
 std::shared_ptr<const AudioScope> DebugTarget::audio_scope() {
   const auto now = Clock::now();
   bool wake = false;
@@ -1068,11 +1074,11 @@ std::shared_ptr<const HostTapeScope> DebugTarget::tape_scope() {
 }
 
 int DebugTarget::service_scopes(kcpc::Client& client) {
-  if (!(client.hello().caps & kcpc::kCapScopes)) return -1;
   const auto now = Clock::now();
   bool audio = false, tape = false;
   {
     std::scoped_lock const lock(mutex_);
+    if (!scopes_supported_) return -1;
     audio = now < audio_until_;
     tape = now < tape_until_;
     if (!audio && !tape) return -1;

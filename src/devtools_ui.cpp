@@ -4099,7 +4099,9 @@ void DevToolsUI::render_audio_state() {
   const bool local = t_->has_local_state();
   const auto remote = local ? nullptr : t_->audio_scope();
   if (!local && !remote) {
-    ImGui::TextDisabled("Waiting for scope data from the core.");
+    ImGui::TextDisabled("%s", t_->scopes_unsupported()
+                                  ? "This core does not support scopes."
+                                  : "Waiting for scope data from the core.");
     if (!open) show_audio_state_ = false;
     ImGui::End();
     return;

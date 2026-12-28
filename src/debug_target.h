@@ -91,6 +91,8 @@ class IDebugTarget {
   // The machine is in this process: every DevTools window can draw (the
   // ones beyond the core four read state the wire does not carry yet).
   virtual bool has_local_state() const = 0;
+  // A connected core may predate SCOPE_READ.
+  virtual bool scopes_unsupported() const { return false; }
   // Remote snapshots, requested only while a scope is on screen.
   virtual std::shared_ptr<const AudioScope> audio_scope() { return {}; }
   virtual std::shared_ptr<const HostTapeScope> tape_scope() { return {}; }
