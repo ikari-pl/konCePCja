@@ -15,7 +15,7 @@ stapled, and writes it with Sparkle's sign_update:
       [sparkle:minimumSystemVersion="<the bundle's LSMinimumSystemVersion>"]
 
 A release is listed when its tag is exactly vX.Y.Z, it is neither a draft
-nor a prerelease, it has both konCePCja.dmg and konCePCja.dmg.edsig assets,
+nor a prerelease, all platform downloads and the Mac signature are uploaded,
 and its signature file is there, well formed, and gives the DMG asset's own
 size as its length. Anything else is left out (with a note on stderr), so
 the feed never offers a release that is not finished. Newest version first,
@@ -97,6 +97,17 @@ def pub_date(iso):
         when.replace(tzinfo=datetime.timezone.utc))
 
 
+def required_assets(version):
+    """Match the filenames in the three platform publish jobs."""
+    return {
+        DMG, EDSIG,
+        *(f"koncepcja-windows-{arch}.zip" for arch in ("Win32", "x64", "ARM64")),
+        *(f"konCePCja-{version}-{arch}.AppImage"
+          for arch in ("x86_64", "aarch64")),
+        *(f"koncepcja_{version}-1_{arch}.deb" for arch in ("amd64", "arm64")),
+    }
+
+
 def candidates(releases, sigs_dir):
     """(version tuple, release, signature fields, RFC 822 date) for every
     listable release."""
@@ -108,8 +119,14 @@ def candidates(releases, sigs_dir):
         m = TAG_RE.fullmatch(tag)
         if not m or rel.get("draft") or rel.get("prerelease"):
             continue
-        assets = {a.get("name"): a for a in rel.get("assets") or []}
-        if DMG not in assets or EDSIG not in assets:
+        assets = {a.get("name"): a for a in rel.get("assets") or []
+                  if a.get("state") == "uploaded"
+                  and isinstance(a.get("size"), int) and a["size"] > 0}
+        if EDSIG not in assets:
+            continue
+        missing = required_assets(tag[1:]) - assets.keys()
+        if missing:
+            note(f"{tag}: awaiting {', '.join(sorted(missing))}")
             continue
         path = os.path.join(sigs_dir, tag + ".edsig")
         try:

@@ -43,6 +43,14 @@ def release(tag, *, signed=True, draft=False, prerelease=False,
     assets = [{"name": "konCePCja.dmg", "size": size}]
     if signed:
         assets.append({"name": "konCePCja.dmg.edsig", "size": 120})
+    v = tag[1:]
+    for name in ("koncepcja-windows-Win32.zip", "koncepcja-windows-x64.zip",
+                 "koncepcja-windows-ARM64.zip", f"konCePCja-{v}-x86_64.AppImage",
+                 f"konCePCja-{v}-aarch64.AppImage", f"koncepcja_{v}-1_amd64.deb",
+                 f"koncepcja_{v}-1_arm64.deb"):
+        assets.append({"name": name, "size": 2000})
+    for asset in assets:
+        asset["state"] = "uploaded"
     return {"tag_name": tag, "draft": draft, "prerelease": prerelease,
             "published_at": None if draft else date, "assets": assets}
 
@@ -140,6 +148,20 @@ class MakeAppcastTest(unittest.TestCase):
                          if a["name"] != "konCePCja.dmg"]
         self.assertEqual([], versions(build([rel],
                                             {"v6.2.0": sig_line(1, 1000)})))
+
+    def test_last_upload_on_any_platform_unlocks_the_release(self):
+        old = release("v6.1.0")
+        new = release("v6.2.0")
+        sigs = {r["tag_name"]: sig_line(1, 1000) for r in (old, new)}
+        for asset in new["assets"]:
+            for change in ({"state": "starter"}, {"size": 0},
+                           {"name": "another-version-" + asset["name"]}):
+                with self.subTest(asset=asset["name"], change=change):
+                    saved = asset.copy()
+                    asset.update(change)
+                    self.assertEqual(["6.1.0"], versions(build([new, old], sigs)))
+                    asset.update(saved)
+        self.assertEqual(["6.2.0", "6.1.0"], versions(build([new, old], sigs)))
 
     def test_bad_signature_files_are_skipped(self):
         bad = {
