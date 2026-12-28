@@ -97,7 +97,14 @@ com_err=$(ldconfig -p | awk '$1 == "libcom_err.so.2" {print $NF; exit}')
 test -n "$com_err"
 cp -L "$com_err" "$APPDIR/usr/lib/libcom_err.so.2"
 
-rm -f "$OUT"
+# Match only our own CPU family on the latest stable GitHub release.
+# zsyncmake records the basename, relative to the downloaded control file.
+update="gh-releases-zsync|ikari-pl|konCePCja|latest|konCePCja-*-$ARCH.AppImage.zsync"
+rm -f "$OUT" "$OUT.zsync"
 ARCH=$ARCH "$TOOLS/appimagetool" --no-appstream --runtime-file "$TOOLS/runtime" \
-  "$APPDIR" "$OUT"
-ls -l "$OUT"
+  -u "$update" "$APPDIR" "$OUT"
+test -s "$OUT.zsync" || { echo "Missing .zsync file (install zsync)" >&2; exit 1; }
+test "$(env -u APPIMAGE_EXTRACT_AND_RUN "$OUT" --appimage-updateinformation)" = "$update"
+grep -aFx "URL: ${OUT##*/}" "$OUT.zsync"
+grep -aFx "Length: $(stat -c %s "$OUT")" "$OUT.zsync"
+ls -l "$OUT" "$OUT.zsync"
