@@ -2537,15 +2537,22 @@ TEST_F(DebugTargetRemoteTest, AnAddOverACopyThatIsNotCurrentIsHedged) {
   add_gate_.close();
   AddResult const held = add_exec(*target_, 0x5000);
   ASSERT_TRUE(soon([&] { return add_gate_.someone_waiting(); }));
-  EXPECT_EQ(add_exec(*target_, 0x6000).note, Note::kMayHaveReplaced)
-      << "an own edit on its way";
+  const auto queued = add_exec(*target_, 0x6000);
+  EXPECT_EQ(queued.note, Note::kMayHaveReplaced) << "an own edit on its way";
   add_gate_.open();
   ASSERT_TRUE(target_->wait_action(held.ticket, kWaitMs, e));
+  ASSERT_TRUE(target_->wait_action(queued.ticket, kWaitMs, e));
 
-  // An own edit answered, its re-read not landed.
-  ASSERT_TRUE(copy_current(*target_));
-  list_gate_.close();
+  // Wait for both adds in the copy. Hold the delete itself before closing
+  // the list gate: otherwise a late refresh from an add can block the only
+  // connection ahead of the delete we are waiting for.
+  ASSERT_TRUE(copy_current(
+      *target_, [](const remote::DebugLists& l) { return l.bps.size() == 4; }));
+  del_gate_.close();
   target_->del_breakpoint(0x5000);
+  ASSERT_TRUE(soon([&] { return del_gate_.someone_waiting(); }));
+  list_gate_.close();
+  del_gate_.open();
   ASSERT_TRUE(soon([&] {
     list_frame(*target_, true, false);
     return breakpoints_.dels.load() == 1 && list_gate_.someone_waiting();
