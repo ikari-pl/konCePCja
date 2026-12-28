@@ -1572,6 +1572,10 @@ Status kcpc_host_tape_control(const kcpc::TapeControlRequest& control,
         break;
     }
     read_tape(*machine, tape);
+    if (tape.block < tape.blocks) {
+      g_host_tape.current_block = static_cast<int>(tape.block);
+    }
+    host_tape_publish(tape.motor, tape.playing);
     return Status::kOk;
   });
 }

@@ -2817,10 +2817,24 @@ void imgui_render_statusbar() {
     {
       // Copies: other threads change the tape and its name.
       MediaState const tape = media_state(MediaSlot::Tape);
-      int const tape_blocks = host_tape_block_count();
+      HostTapeScope scope = host_tape_scope();
+      int const tape_blocks = scope.blocks;
+      auto transport = [&](bool play, int block = -1) {
+        CpcPauseLease lease;
+        if (!imgui_lease_ready(lease)) return;
+        if (block < static_cast<int>(g_host_tape.block_offsets.size())) {
+          CPC.tape_play_button = play ? 0x10 : 0;
+          if (block >= 0) {
+            g_host_tape.current_block = block;
+            scope.current_block = block;
+            subcycle_bridge_request_tape_seek(static_cast<uint32_t>(block));
+          }
+          host_tape_publish(CPC.tape_motor, play);
+        }
+        lease.restore_run_state();
+      };
       bool const tape_loaded = tape.present;
-      bool const tape_playing =
-          tape_loaded && CPC.tape_motor && CPC.tape_play_button;
+      bool const tape_playing = tape_loaded && scope.motor && scope.playing;
 
       ImGui::AlignTextToFramePadding();
 
@@ -2862,20 +2876,16 @@ void imgui_render_statusbar() {
         ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                               ImVec4(0.15f, 0.15f, 0.15f, 1.0f));
 
-        bool const at_start = !tape_loaded || g_host_tape.current_block <= 0;
+        bool const at_start = !tape_loaded || scope.current_block <= 0;
         bool const at_end = !tape_loaded || tape_blocks == 0;
-        bool const is_playing = tape_loaded && CPC.tape_play_button;
+        bool const is_playing = tape_loaded && scope.playing;
 
         // |◀ Prev block
         ImGui::BeginDisabled(at_start);
         if (ImGui::SmallButton("\xe2\x97\x80##sb_prev")) {  // ◀
-          int const prev = g_host_tape.current_block - 1;
+          int const prev = scope.current_block - 1;
           if (prev >= 0 && prev < tape_blocks) {
-            CPC.tape_play_button = 0;
-            g_host_tape.current_block = prev;
-            // The machine's deck follows between two frames: it is asked for
-            // the block by number.
-            subcycle_bridge_request_tape_seek(static_cast<uint32_t>(prev));
+            transport(false, prev);
           }
         }
         transport_tooltip("Previous block");
@@ -2905,7 +2915,7 @@ void imgui_render_statusbar() {
         }
         ImGui::BeginDisabled(!tape_loaded || is_playing);
         if (ImGui::SmallButton("\xe2\x96\xb6##sb_play")) {  // ▶
-          CPC.tape_play_button = 0x10;
+          transport(true);
         }
         transport_tooltip(
             ("Play (" + koncpc_action_shortcut(KONCPC_TAPEPLAY) + ")").c_str());
@@ -2917,7 +2927,7 @@ void imgui_render_statusbar() {
         // ⏹ Stop
         ImGui::BeginDisabled(!is_playing);
         if (ImGui::SmallButton("\xe2\x96\xa0##sb_stop")) {  // ■
-          CPC.tape_play_button = 0;
+          transport(false);
         }
         transport_tooltip(
             ("Stop (" + koncpc_action_shortcut(KONCPC_TAPEPLAY) + ")").c_str());
@@ -2926,14 +2936,11 @@ void imgui_render_statusbar() {
         ImGui::SameLine(0, ui_dpi_px(2));
 
         // ▷| Next block
-        ImGui::BeginDisabled(at_end ||
-                             g_host_tape.current_block >= tape_blocks - 1);
+        ImGui::BeginDisabled(at_end || scope.current_block >= tape_blocks - 1);
         if (ImGui::SmallButton("\xe2\x96\xb6##sb_next")) {  // ▶
-          int const next = g_host_tape.current_block + 1;
+          int const next = scope.current_block + 1;
           if (next < tape_blocks) {
-            CPC.tape_play_button = 0;
-            g_host_tape.current_block = next;
-            subcycle_bridge_request_tape_seek(static_cast<uint32_t>(next));
+            transport(false, next);
           }
         }
         transport_tooltip("Next block");
@@ -2942,8 +2949,7 @@ void imgui_render_statusbar() {
           ImVec2 const rmax = ImGui::GetItemRectMax();
           float const bx = rmax.x - ImGui::GetStyle().FramePadding.x + 1.0f;
           float const pad = (rmax.y - rmin.y) * 0.15f;
-          bool const dis =
-              at_end || g_host_tape.current_block >= tape_blocks - 1;
+          bool const dis = at_end || scope.current_block >= tape_blocks - 1;
           ImU32 const barCol = dis ? IM_COL32(0x50, 0x50, 0x50, 0xFF)
                                    : IM_COL32(0xFF, 0xFF, 0xFF, 0xFF);
           ImGui::GetWindowDrawList()->AddLine(
@@ -2968,8 +2974,8 @@ void imgui_render_statusbar() {
       if (tape_loaded && tape_blocks > 0) {
         ImGui::SameLine(0, ui_dpi_px(4));
         char blockStr[32];
-        snprintf(blockStr, sizeof(blockStr), "%d/%d",
-                 g_host_tape.current_block + 1, tape_blocks);
+        snprintf(blockStr, sizeof(blockStr), "%d/%d", scope.current_block + 1,
+                 tape_blocks);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.60f, 1.0f));
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(blockStr);
@@ -2978,11 +2984,6 @@ void imgui_render_statusbar() {
 
       // ── Tape waveform oscilloscope ──
       {
-        // Reset state when tape is ejected
-        if (!tape_loaded) {
-          host_tape_clear_decoded();
-        }
-
         ImGui::SameLine(0, ui_dpi_px(4));
         float const frameH = ImGui::GetFrameHeight();
         ImU32 const color_active = IM_COL32(0x00, 0xFF, 0x80, 0xFF);
@@ -3009,17 +3010,17 @@ void imgui_render_statusbar() {
         float yBot = p1.y - 2.0f;
         float yTop = p0.y + 2.0f;
         auto yForSample = [&](byte val) -> float { return val ? yTop : yBot; };
-        int const oldest = g_host_tape.wave_head;
+        int const oldest = scope.wave_head;
 
         if (mode == 0) {
           ImVec2 points[(N * 2) + 2];
           int nPoints = 0;
-          float prevY = yForSample(g_host_tape.wave_buf[oldest]);
+          float prevY = yForSample(scope.wave_buf[oldest]);
           points[nPoints++] = ImVec2(p0.x, prevY);
           for (int i = 1; i < N; i++) {
             int const idx = (oldest + i) % N;
             float const curX = p0.x + (i * stepX);
-            float const curY = yForSample(g_host_tape.wave_buf[idx]);
+            float const curY = yForSample(scope.wave_buf[idx]);
             if (curY != prevY) {
               points[nPoints++] = ImVec2(curX, prevY);
               points[nPoints++] = ImVec2(curX, curY);
@@ -3030,7 +3031,7 @@ void imgui_render_statusbar() {
           dl->AddPolyline(points, nPoints, wave_color, 0, 1.0f);
         } else {
           int const dN = HostTapeView::kDecodedSamples;
-          int const dHead = g_host_tape.decoded_head;
+          int const dHead = scope.decoded_head;
           int visCount = static_cast<int>(waveW);
           visCount = std::min(visCount, dN);
           int const startIdx = (dHead - visCount + dN) % dN;
@@ -3042,7 +3043,7 @@ void imgui_render_statusbar() {
           for (int i = 0; i < visCount; i++) {
             int const idx = (startIdx + i) % dN;
             float const x = p0.x + (waveW - visCount) + i;
-            ImU32 const c = g_host_tape.decoded_buf[idx] ? col_one : col_zero;
+            ImU32 const c = scope.decoded_buf[idx] ? col_one : col_zero;
             dl->AddRectFilled(ImVec2(x, p0.y), ImVec2(x + 1.0f, p1.y), c);
           }
         }

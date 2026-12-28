@@ -4679,20 +4679,24 @@ void koncpc_menu_action(int action) {
       loadSnapshot();
       break;
 
-    case KONCPC_TAPEPLAY:
-      LOG_VERBOSE("Request to play tape");
-      if (!pbTapeImage.empty()) {
-        if (CPC.tape_play_button) {
-          LOG_VERBOSE("Play button released");
-          CPC.tape_play_button = 0;
-        } else {
-          LOG_VERBOSE("Play button pushed");
-          CPC.tape_play_button = 0x10;
+    case KONCPC_TAPEPLAY: {
+      std::optional<CpcPauseLease> lease;
+      if (!t_frame_turn) {
+        lease.emplace();
+        if (!lease->idle()) {
+          lease->restore_run_state();
+          break;
         }
       }
-      set_osd_message(std::string("Play tape: ") +
-                      (CPC.tape_play_button ? "on" : "off"));
+      if (!pbTapeImage.empty()) {
+        CPC.tape_play_button = CPC.tape_play_button ? 0 : 0x10;
+      }
+      const bool playing = CPC.tape_play_button != 0;
+      host_tape_publish(CPC.tape_motor, playing);
+      if (lease) lease->restore_run_state();
+      set_osd_message(std::string("Play tape: ") + (playing ? "on" : "off"));
       break;
+    }
 
     case KONCPC_MF2STOP:
       if (CPC.mf2) subcycle_bridge_mf2_stop();
@@ -5857,11 +5861,11 @@ EmuFrameResult emu_run_frame(void (*hand_over)()) {
   z80TimeAccum += host_perf_counter() - z80Start - slept;
   g_last_exit_condition = exit_condition;
 
-  // Tape wave sample (sub-frame resolution, render thread reads this under
-  // condvar)
+  // Publish the level and decoded bits together, even on a breakpoint.
   if (CPC.tape_motor && CPC.tape_play_button) {
     host_tape_push_wave(bTapeLevel);
   }
+  host_tape_publish(CPC.tape_motor, CPC.tape_play_button);
 
   if (exit_condition == EC_BREAKPOINT) return emu_handle_stop();
 
