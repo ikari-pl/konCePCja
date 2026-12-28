@@ -580,7 +580,7 @@ class Machine {
   void service_taps(
       const Bus& committed);  // fire firmware-vector taps this cycle
   PsgTrace* trace_ = nullptr;
-  void accumulate_audio();    // one PSG sample + analog DACs + stereo emit
+  void accumulate_audio();  // one PSG sample + analog DACs + stereo emit
   void accumulate_audio_bulk(uint32_t k);  // k level-stable steps at once —
                                            // same arithmetic, boundary-exact
   // What accumulate_audio_bulk() needs only while the mix is not the default.
