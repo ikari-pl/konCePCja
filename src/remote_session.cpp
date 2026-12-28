@@ -459,6 +459,10 @@ bool Session::connect_once(std::string& why) {
   }
   apply_run_state_reply(run_state.stamp.paused, asked_at);
 
+  // No picture from the previous process may outlive the new identity,
+  // even when a paused core has no ring yet.
+  clear_previous_frame();
+
   // The ring: a core without one (none published yet, or another transport)
   // still runs and pauses from here; retry_ring() looks again while
   // connected.
@@ -510,6 +514,20 @@ bool Session::connect_once(std::string& why) {
   cv_.notify_all();
   request_show();
   return true;
+}
+
+void Session::clear_previous_frame() {
+  std::scoped_lock const frame_lock(frame_mutex_);
+  {
+    std::scoped_lock const lock(mutex_);
+    if (!have_shown_ || status_.core_pid == client_.hello().pid) return;
+    have_shown_ = false;
+    status_.seq = 0;
+    std::fill(shown_.begin(), shown_.end(), 0);
+  }
+  // Blank the presenter as well as invalidating copies. The sink may
+  // take the presentation lock, so never call it under mutex_.
+  if (options_.sink) options_.sink(shown_.data(), shown_width_, shown_height_);
 }
 
 void Session::close_ring() {
