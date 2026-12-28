@@ -92,6 +92,8 @@ struct Gate {
   bool env_no_update = false;
 };
 
+// Empty when allowed, otherwise the reason shown in Settings.
+const char* updates_disabled_reason(const Gate& g);
 bool updates_allowed(const Gate& g);
 
 // The automatic checks of one day, in order: `start` (the launch check, or

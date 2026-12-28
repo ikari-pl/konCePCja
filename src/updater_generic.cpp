@@ -42,6 +42,7 @@ bool updater_enabled() { return the_updater().enabled(); }
 void updater_check_now() { the_updater().check_now(); }
 void updater_check_now_background() { the_updater().check_now(); }
 void updater_set_automatic(bool on) { the_updater().set_automatic(on); }
+void updater_clear_skip() { the_updater().clear_skip(); }
 void updater_skip_offer() { the_updater().skip_offer(); }
 void updater_dismiss_offer() { the_updater().dismiss_offer(); }
 uint64_t updater_generation() { return the_updater().generation(); }

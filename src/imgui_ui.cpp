@@ -2399,8 +2399,15 @@ void imgui_render_update_settings(const UpdaterView& v) {
   ImGui::EndDisabled();
   ImGui::EndDisabled();
   if (!available) {
-    ImGui::TextDisabled("%s", kUpdateNotAvailable);
+    ImGui::TextDisabled("%s", v.disabled_reason.empty()
+                                  ? kUpdateNotAvailable
+                                  : v.disabled_reason.c_str());
   } else {
+    if (!v.skipped_version.empty()) {
+      ImGui::Text("Skipped version %s", v.skipped_version.c_str());
+      ImGui::SameLine();
+      if (ImGui::Button("Clear")) updater_clear_skip();
+    }
     std::string const status =
         update_status_text(v, update_local_time(v.last_check));
     ImGui::PushStyleColor(ImGuiCol_Text,
@@ -2417,6 +2424,34 @@ void imgui_register_update_command(CommandPalette& palette) {
       [] { updater_check_now(); },
       [] { return update_controls_available(updater_view()); },
       kUpdateNotAvailable);
+}
+
+void imgui_layout_update_row(float right_w, const UpdateViewCache* cache) {
+  float const pad = ImGui::GetStyle().FramePadding.x * 2.0f;
+  float const gap = ImGui::GetStyle().ItemSpacing.x;
+  float const layout_w = ImGui::CalcTextSize("Layout").x + pad;
+  float const shot_w = ImGui::CalcTextSize("Screenshot").x + pad;
+  float const full_w = ImGui::CalcTextSize("Fullscreen").x + pad;
+  // Right-aligned, but never left of where the row already is: on a
+  // narrow window the cluster would otherwise draw over Pause.
+  float const cluster_x = ImGui::GetWindowWidth() - right_w - layout_w - gap -
+                          shot_w - gap - full_w - 12.0f;
+  // The update notice or consent prompt goes between Pause and the
+  // cluster, in this row: the bar keeps its height, so the CPC picture
+  // is never resized when one appears. Sparkle shows them on macOS.
+  ImGui::SameLine();
+  if (cache != nullptr) {
+    float const room = cluster_x - ImGui::GetCursorPosX() - gap;
+    if (room > 0.0f) {
+      if (cache->view().ask_consent) {
+        imgui_render_update_consent(cache->view(), room);
+      } else {
+        render_update_notice_parts(cache->view(), cache->notice_parts(), room);
+      }
+      ImGui::SameLine();
+    }
+  }
+  ImGui::SameLine(std::max(cluster_x, ImGui::GetCursorPosX()));
 }
 
 namespace {
@@ -2531,36 +2566,11 @@ void imgui_render_topbar() {
       } else if (!fps_display.empty()) {
         right_w = ImGui::CalcTextSize(fps_display.c_str()).x + 16.0f;
       }
-      float const pad = ImGui::GetStyle().FramePadding.x * 2.0f;
-      float const gap = ImGui::GetStyle().ItemSpacing.x;
-      float const layout_w = ImGui::CalcTextSize("Layout").x + pad;
-      float const shot_w = ImGui::CalcTextSize("Screenshot").x + pad;
-      float const full_w = ImGui::CalcTextSize("Fullscreen").x + pad;
-      // Right-aligned, but never left of where the row already is: on a
-      // narrow window the cluster would otherwise draw over Pause.
-      float const cluster_x = ImGui::GetWindowWidth() - right_w - layout_w -
-                              gap - shot_w - gap - full_w - 12.0f;
-      // The update notice or consent prompt goes between Pause and the
-      // cluster, in this row: the bar keeps its height, so the CPC picture
-      // is never resized when one appears. Sparkle shows them on macOS.
-      ImGui::SameLine();
+      static UpdateViewCache cache;
       if (kUpdateNoticeInApp) {
-        float const room = cluster_x - ImGui::GetCursorPosX() - gap;
-        if (room > 0.0f) {
-          // Rebuilt only when the updater's generation moves: this runs
-          // every frame.
-          static UpdateViewCache cache;
-          cache.refresh(updater_generation(), updater_view, kUpdateDebBuild);
-          if (cache.view().ask_consent) {
-            imgui_render_update_consent(cache.view(), room);
-          } else {
-            render_update_notice_parts(cache.view(), cache.notice_parts(),
-                                       room);
-          }
-          ImGui::SameLine();
-        }
+        cache.refresh(updater_generation(), updater_view, kUpdateDebBuild);
       }
-      ImGui::SameLine(std::max(cluster_x, ImGui::GetCursorPosX()));
+      imgui_layout_update_row(right_w, kUpdateNoticeInApp ? &cache : nullptr);
 
       // Two frequent one-click actions with no fast path before (beads-flt):
       // the same deferred toggle the View menu posts, and the same screenshot.

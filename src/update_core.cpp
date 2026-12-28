@@ -316,9 +316,18 @@ std::string safe_link(const std::string& link, const Version& v) {
   return "https://github.com/ikari-pl/konCePCja/releases/tag/v" + v.to_string();
 }
 
+const char* updates_disabled_reason(const Gate& g) {
+  if (!g.release_build) return "Not available in this build";
+  if (g.headless) return "Disabled in headless mode";
+  if (g.scripted_exit) return "Disabled for a scripted exit";
+  if (g.no_dialogs) return "Disabled by KONCPC_NO_DIALOGS";
+  if (g.connect_frontend) return "Disabled in --connect mode";
+  if (g.env_no_update) return "Disabled by KONCPC_NO_UPDATE_CHECK";
+  return "";
+}
+
 bool updates_allowed(const Gate& g) {
-  return g.release_build && !g.headless && !g.scripted_exit && !g.no_dialogs &&
-         !g.connect_frontend && !g.env_no_update;
+  return *updates_disabled_reason(g) == '\0';
 }
 
 std::vector<int64_t> day_slots(int64_t start, int64_t next_midnight) {

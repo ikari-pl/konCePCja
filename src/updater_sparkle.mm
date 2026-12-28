@@ -79,7 +79,8 @@ void change_view(F&& f) {
   const std::scoped_lock lock(g_mu);
   const UpdaterView before = g_view;
   f(g_view);
-  if (before.enabled != g_view.enabled || before.consent != g_view.consent ||
+  if (before.disabled_reason != g_view.disabled_reason ||
+      before.enabled != g_view.enabled || before.consent != g_view.consent ||
       before.state != g_view.state || before.offered_version != g_view.offered_version ||
       before.error != g_view.error || before.last_check != g_view.last_check) {
     ++g_view.generation;
@@ -232,7 +233,10 @@ bool begin_check() {
 void updater_start(const update::Gate& gate) {
   if (g_controller != nil) return;
   // Sparkle fetches in every build that has this back end.
-  change_view([](UpdaterView& v) { v.fetch_available = true; });
+  change_view([&gate](UpdaterView& v) {
+    v.fetch_available = true;
+    v.disabled_reason = update::updates_disabled_reason(gate);
+  });
   if (!update::updates_allowed(gate)) {
     // No controller at all: Sparkle never starts, so nothing reaches the
     // network. Settings still shows the stored consent.
@@ -367,6 +371,7 @@ void updater_set_automatic(bool on) {
 
 // Sparkle has its own "Skip This Version" and "Remind Me Later".
 void updater_skip_offer() {}
+void updater_clear_skip() {}
 void updater_dismiss_offer() {}
 
 uint64_t updater_generation() {

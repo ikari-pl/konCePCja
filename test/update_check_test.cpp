@@ -341,11 +341,11 @@ TEST(UpdateChecker, GenerationMovesOnEveryChange) {
   ASSERT_EQ(offer.state, State::Offer);
   EXPECT_EQ(offer.generation, g0 + 2);
 
-  checker.skip(Version{6, 9, 0});  // older than the offer: nothing visible
-  EXPECT_EQ(checker.status().generation, g0 + 2);
+  checker.skip(Version{6, 9, 0});  // only the skipped version changes
+  EXPECT_EQ(checker.status().generation, g0 + 3);
   checker.skip(Version{6, 10, 0});
   EXPECT_EQ(checker.status().state, State::UpToDate);
-  EXPECT_EQ(checker.status().generation, g0 + 3);
+  EXPECT_EQ(checker.status().generation, g0 + 4);
 }
 
 TEST(UpdateChecker, FutureLastCheckDoesNotRefetchInALoop) {
@@ -692,6 +692,22 @@ TEST(UpdateChecker, SkipDuringARecheckDropsTheKeptOffer) {
   EXPECT_EQ(after.state, State::CouldNotCheck);
   EXPECT_FALSE(after.offer.has_value());
   checker.stop();
+}
+
+TEST(UpdateChecker, ClearSkipDuringFailedRecheckRestoresTheCachedOffer) {
+  GatedFetch gated;
+  gated.first = feed(feed_of({"6.11.0"}));
+  gated.later = FetchResult{false, 0, "", "timeout"};
+  UpdateChecker checker(gated.fn(), clock_at(kNow), Version{6, 10, 0},
+                        utc_midnight);
+  checker.start(Consent::NotAsked, 0, Version{6, 11, 0}, 3600);
+  checker.check_now();
+  ASSERT_EQ(wait_for(checker, settled).state, State::UpToDate);
+  checker.check_now();
+  checker.clear_skip();
+  EXPECT_EQ(checker.status().state, State::Checking);
+  gated.release();
+  EXPECT_EQ(wait_for(checker, settled).state, State::Offer);
 }
 
 // --- What every real fetcher does with the bytes and status it got. ---
