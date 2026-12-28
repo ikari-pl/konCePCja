@@ -1407,6 +1407,7 @@ bool start_board() {
                            static_cast<unsigned int>(ram_bytes / 1024),
                            CPC.keyboard, g_m4board.enabled};
   if (!subcycle_bridge_start(pbRAM, ram_bytes)) return false;
+  ipc_publish_debug_context();
   cpc_note_machine_build(build);
   return true;
 }
@@ -5767,6 +5768,7 @@ void frame_epilogue() {
 
   // KCPC: count the frame and run the reads clients queued for this boundary.
   kcpc_service_frame();
+  ipc_publish_debug_context();
 
   // IPC frame step. This thread published the snapshot this frame began
   // with, so the current serial is that frame's.

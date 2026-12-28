@@ -30,6 +30,9 @@
 #include "errors.h"
 #include "host_state.h"
 #include "http_guard.h"
+#include "hw/gate_array.h"
+#include "hw/memory.h"
+#include "hw/z80.h"
 #include "hw_views.h"
 #include "imgui_ui_testable.h"
 #include "ipc_args_testable.h"
@@ -150,21 +153,81 @@ const char* ipc_symbol_file_refusal(const std::string& path) {
   return !ec && size > kMaxBytes ? "file-too-large" : nullptr;
 }
 
-// Build a compact debug context string for IPC response trailers.
-// All fields are O(1) struct reads — safe for every response.
+namespace {
+// An IPC acknowledgement (especially "run") must not wait for a frame:
+// the next command may be the one that stops the machine. Keep the last
+// complete frame for running replies. Stopped edits and in-frame events
+// need the exact registers at the stop or event instead.
+struct DebugContext {
+  unsigned pc, sp, mode, rom, upper, ram, ram_kb;
+  bool halted, iff1;
+};
+
+std::mutex context_mutex;
+DebugContext last_context{};
+
+// Only on the frame runner or with the machine held still.
+DebugContext capture_context() {
+  const auto* machine = subcycle_bridge_machine();
+  if (!machine) {
+    // The IPC unit tests run the server with only the host registers.
+    return {z80.PC.w.l,
+            z80.SP.w.l,
+            GateArray.scr_mode,
+            GateArray.ROM_config,
+            GateArray.upper_ROM,
+            GateArray.RAM_config,
+            static_cast<unsigned>(cpc_host_ram_bytes() / 1024),
+            z80.HALT != 0,
+            z80.IFF1 != 0};
+  }
+  const Z80Regs regs = subcycle_bridge_shown_regs();
+  GateArrayRegs ga{};
+  MemRegs mem{};
+  ga_peek(machine->gate_array(), &ga);
+  mem_peek(machine->mem(), &mem);
+  return {regs.pc,
+          regs.sp,
+          ga.mode,
+          mem.rom_config,
+          mem.rom_select,
+          mem.ram_config,
+          static_cast<unsigned>(machine->ram_size() / 1024),
+          regs.halted != 0,
+          regs.iff1 != 0};
+}
+
+DebugContext read_context(bool paused) {
+  if (cpc_in_frame_turn()) return capture_context();
+  DebugContext view{};
+  if (paused && cpc_read_while_stopped([&] { view = capture_context(); }))
+    return view;
+  std::scoped_lock const lock(context_mutex);
+  return last_context;
+}
+}  // namespace
+
+void ipc_publish_debug_context() {
+  const DebugContext view = capture_context();
+  std::scoped_lock const lock(context_mutex);
+  last_context = view;
+}
+
 namespace {
 std::string build_debug_context() {
+  const bool paused = cpc_announced_stopped();
+  const DebugContext view = read_context(paused);
   char buf[256];
   // ROM config: bit2=lower ROM disable, bit3=upper ROM disable
-  bool const lo_rom = !(GateArray.ROM_config & 0x04);
-  bool const hi_rom = !(GateArray.ROM_config & 0x08);
+  bool const lo_rom = !(view.rom & 0x04);
+  bool const hi_rom = !(view.rom & 0x08);
   std::string rom_str;
   if (lo_rom && hi_rom)
-    rom_str = "LO," + std::to_string(GateArray.upper_ROM);
+    rom_str = "LO," + std::to_string(view.upper);
   else if (lo_rom)
     rom_str = "LO,--";
   else if (hi_rom)
-    rom_str = "--," + std::to_string(GateArray.upper_ROM);
+    rom_str = "--," + std::to_string(view.upper);
   else
     rom_str = "--,--";
 
@@ -179,28 +242,27 @@ std::string build_debug_context() {
   // guarantee (a BASIC program can MODE 2), so ambiguous combinations
   // report '?' rather than guess.
   const char* env = "?";
-  const unsigned ram_bank = GateArray.RAM_config & 7;
-  if (GateArray.scr_mode == 2 && ram_bank == 1)
+  const unsigned ram_bank = view.ram & 7;
+  if (view.mode == 2 && ram_bank == 1)
     env = "CP/M";
-  else if (GateArray.scr_mode == 1 && ram_bank == 0)
+  else if (view.mode == 1 && ram_bank == 0)
     env = "BASIC";
 
   int const n = snprintf(
       buf, sizeof(buf),
       "[PC=%04X "
       "SP=%04X|%s|mode=%u|rom:%s|ram:%u/%uK|env:%s|bp:%zu,wp:%zu,io:%zu",
-      z80.PC.w.l, z80.SP.w.l, CPC.paused ? "paused" : "running",
-      GateArray.scr_mode, rom_str.c_str(), GateArray.RAM_config & 7,
-      static_cast<unsigned>(cpc_host_ram_bytes() / 1024), env, bps.size(),
-      wps.size(), ios.size());
+      view.pc, view.sp, paused ? "paused" : "running", view.mode,
+      rom_str.c_str(), view.ram & 7, view.ram_kb, env, bps.size(), wps.size(),
+      ios.size());
 
   // Clamp to buffer size in case of truncation; n<0 would indicate encoding
   // error
   size_t const len =
       (n < 0) ? 0 : std::min(static_cast<size_t>(n), sizeof(buf) - 1);
   std::string result(buf, len);
-  if (z80.HALT) result += "|HALT";
-  if (!z80.IFF1) result += "|DI";
+  if (view.halted) result += "|HALT";
+  if (!view.iff1) result += "|DI";
   result += ']';
   return result;
 }
