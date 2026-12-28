@@ -20,6 +20,7 @@
 #include "hw/state_load.h"
 #include "hw/video.h"
 #include "hw/z80.h"
+#include "psg_scope.h"
 
 namespace {
 // The fast path's palette write phase = T-slot * 4 + this: an I/O write
@@ -576,14 +577,16 @@ void Machine::step_audio_mix() {
 // (PsgOutput), so cutting a stretch differently gives the same samples, and
 // every host-rate boundary inside the window emits at its exact step.
 void Machine::accumulate_audio_bulk(uint32_t k) {
+  uint8_t lv[3];
+  psg_levels(&sdev_, lv);
+  if (trace_) trace_->append(lv, k);
   PsgSides side{};
   if (au_mix_ == PsgMix{}) {
-    uint8_t lv[3];
-    psg_levels(&sdev_, lv);
     const long both = kPsgDac[lv[1]] + analog_dac_level();
     side = {kPsgDac[lv[0]] + both, kPsgDac[lv[2]] + both};
   } else {
-    side = mixed_sides();
+    side = psg_mix(kPsgDac[lv[0]], kPsgDac[lv[1]], kPsgDac[lv[2]],
+                   analog_dac_level(), au_mix_);
   }
   au_left_.set_level(side.left, au_phase_, kPsgHz);
   au_right_.set_level(side.right, au_phase_, kPsgHz);
