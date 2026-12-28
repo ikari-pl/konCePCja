@@ -753,7 +753,7 @@ distrib: $(TARGET)
 
 endif  # ARCH =? macos
 
-# Where the installed config points for resources/cart/snap. Defaults to the
+# Where the installed config finds resources and ROMs. Defaults to the
 # staged location so `make install DESTDIR=… && test_make_install.sh` runs the
 # staged tree in place; a package build passes the final path
 # (SHARE_PATH=/usr/share/koncepcja) so DESTDIR is not baked into /etc.
@@ -778,7 +778,7 @@ install: $(TARGET)
 	$(call INSTALL_FILE,644,$(GROFF_DOC),$(DESTDIR)$(prefix)/share/man/man6/koncepcja.6)
 	if [ ! -f $(DESTDIR)/etc/koncepcja.cfg ]; then \
 		install -d $(DESTDIR)/etc && \
-		sed -e "s,__SHARE_PATH__,$(SHARE_PATH)," -e "s,__USER_PATH__,$(SHARE_PATH)," koncepcja.cfg.tmpl > $(DESTDIR)/etc/koncepcja.cfg && \
+		sed -e "s,__SHARE_PATH__,$(SHARE_PATH)," -e 's,__USER_PATH__,~/.local/share/konCePCja/konCePCja,' koncepcja.cfg.tmpl > $(DESTDIR)/etc/koncepcja.cfg && \
 		chmod 664 $(DESTDIR)/etc/koncepcja.cfg; \
 	fi
 	# Only what the program reads at run time; the menu entry and icons above
@@ -1022,6 +1022,8 @@ ifeq ($(HAVE_SPARKLE),1)
 	# SUEnableAutomaticChecks stays unset: Sparkle asks on the second launch.
 	[ -n "$(SPARKLE_PUBLIC_KEY)" ] || { echo "a release bundle needs SPARKLE_PUBLIC_KEY (the EdDSA public key)" >&2; exit 1; }
 	[ -n "$(UPDATE_FEED_URL)" ] || { echo "could not read update::kFeedUrl from src/update_core.h" >&2; exit 1; }
+	# Only the executable run from the checkout needs the vendor search path.
+	install_name_tool -delete_rpath @executable_path/$(SPARKLE_DIR) $(BUNDLE_DIR)/Contents/MacOS/$(TARGET)
 	ditto $(SPARKLE_DIR)/Sparkle.framework $(BUNDLE_DIR)/Contents/Frameworks/Sparkle.framework
 	plutil -replace SUFeedURL -string "$(UPDATE_FEED_URL)" $(BUNDLE_DIR)/Contents/Info.plist
 	plutil -replace SUPublicEDKey -string "$(SPARKLE_PUBLIC_KEY)" $(BUNDLE_DIR)/Contents/Info.plist

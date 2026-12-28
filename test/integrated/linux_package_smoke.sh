@@ -60,6 +60,10 @@ check_runtime_files() {
 check_contents() {
   case "$pkg" in
     *.deb)
+      for key in cart_path snap_path dsk_path tape_path sdump_dir; do
+        grep -F "$key=~/.local/share/konCePCja/konCePCja/" "$expected_cfg" >/dev/null ||
+          fail "$key does not default to user storage"
+      done
       # Capture first: with pipefail, "dpkg-deb -c | grep -q" would fail on
       # the SIGPIPE grep -q gives the tar subprocess.
       local listing
