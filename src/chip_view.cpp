@@ -51,6 +51,11 @@ void audio_scope_request() {
   g_scope_requested.store(true, std::memory_order_release);
 }
 
+const AudioScope& audio_scope_at_boundary() {
+  audio_scope_request();
+  return g_recording;
+}
+
 AudioScope audio_scope_view() {
   audio_scope_request();
   std::scoped_lock const lock(g_scope_mutex);

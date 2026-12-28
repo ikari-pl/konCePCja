@@ -63,7 +63,7 @@ void tape_scan_blocks() {
   // here is the Nth block the deck seeks to.
   uint32_t pos = 0;
   while (pos < len) {
-    g_host_tape.block_offsets.push_back(base + pos);
+    g_host_tape.block_offsets.push_back(pos);
     const uint32_t sz = tape_cdt_block_len(base, len, pos);
     if (sz == 0 || sz > len - pos) break;  // truncated/malformed: stop
     pos += sz;

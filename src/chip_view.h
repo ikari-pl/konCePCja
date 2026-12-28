@@ -34,6 +34,8 @@ struct AudioScope {
 };
 
 AudioScope audio_scope_view();
+// Copy inside a KCPC gate callback only, never on a socket thread directly.
+const AudioScope& audio_scope_at_boundary();
 void audio_scope_request();
 // Frame runner only. A null result keeps the hot audio path uninstrumented.
 subcycle::PsgTrace* audio_scope_begin(uint64_t now_ms);
