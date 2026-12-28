@@ -758,10 +758,10 @@ kcpc::Result Session::run_command(Command command) {
   }
   std::scoped_lock const lock(mutex_);
   if (!r.ok()) {
-    status_.why = std::string(command_name(command)) + ": " +
-                  (r.message.empty() ? "refused" : r.message);
-  } else if (status_.ring) {
-    status_.why.clear();  // a refusal that is over (without a ring, why that)
+    status_.command_error = std::string(command_name(command)) + ": " +
+                            (r.message.empty() ? "refused" : r.message);
+  } else {
+    status_.command_error.clear();
   }
   return r;
 }
@@ -1019,6 +1019,7 @@ void Session::set_down(const std::string& why) {
     status_.client_id = 0;
     status_.ring = false;
     status_.failures = backoff_.failures();
+    status_.command_error.clear();
     status_.why = why;
     frame_pending_ = false;
     stop_pending_ = false;

@@ -144,9 +144,9 @@ struct Status {
   std::uint64_t input_sent = 0;  // input requests the core took, all time
   std::uint64_t input_dropped = 0;  // input not sent (see "Input"), all time
   DropReason last_drop = DropReason::kNone;  // why input was last dropped
-  // Why the link is down, why there is no ring, or the last refusal. With
-  // `ring` set it can only be a refusal made since the ring opened.
+  // Link or frame-ring failure. A command can fail independently of it.
   std::string why;
+  std::string command_error;  // cleared by a successful command or disconnect
 
   bool is_controller() const {
     return link == Link::kConnected && client_id != 0 &&

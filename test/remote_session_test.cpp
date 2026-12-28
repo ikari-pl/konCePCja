@@ -294,6 +294,31 @@ TEST_F(RemoteSessionTest, AnotherControllerMakesItAnObserverUntilItTakes) {
   EXPECT_TRUE(soon([&] { return !other.is_controller(); }));
 }
 
+TEST_F(RemoteSessionTest, CommandAndPictureFailuresClearIndependently) {
+  with_ring_ = false;
+  start_session(nullptr, 50);
+  const auto missing = session_.status().why;
+  ASSERT_FALSE(missing.empty());
+  run_.refuse = Status::kBusy;
+  ASSERT_FALSE(session_.call(remote::Command::kPause, kWaitMs).ok());
+  const auto refused = session_.status().command_error;
+  ASSERT_FALSE(refused.empty());
+  EXPECT_EQ(missing, session_.status().why);
+  run_.refuse = Status::kOk;
+  ASSERT_TRUE(session_.call(remote::Command::kPause, kWaitMs).ok());
+  EXPECT_TRUE(session_.status().command_error.empty());
+  EXPECT_EQ(missing, session_.status().why);
+
+  run_.refuse = Status::kBusy;
+  ASSERT_FALSE(session_.call(remote::Command::kPause, kWaitMs).ok());
+  with_ring_ = true;
+  ASSERT_TRUE(soon([&] { return session_.status().ring; }));
+  EXPECT_TRUE(session_.status().why.empty());
+  EXPECT_EQ(refused, session_.status().command_error);
+  server_.stop();
+  ASSERT_TRUE(soon([&] { return session_.status().command_error.empty(); }));
+}
+
 TEST_F(RemoteSessionTest, ACoreWithoutARingStillConnects) {
   with_ring_ = false;
   start_session();
