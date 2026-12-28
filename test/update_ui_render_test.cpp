@@ -143,7 +143,7 @@ TEST(UpdateUi, NoticeNeverMovesTheTopbarButtonsOrCoversPause) {
   HeadlessImGui gui;
   UpdateViewCache cache;
   cache.refresh(1, offer_view, false);
-  for (const float width : {260.0f, 520.0f, 800.0f, 1500.0f}) {
+  for (const float width : {260.0f, 420.0f, 660.0f, 1500.0f}) {
     SCOPED_TRACE(width);
     float baseline = 0;
     float end = 0;
@@ -177,8 +177,8 @@ TEST(UpdateUi, NoticeNeverMovesTheTopbarButtonsOrCoversPause) {
     };
     const int empty = row(nullptr);
     const int offered = row(&cache);
-    if (width >= 520) EXPECT_LE(end, width);
-    if (width >= 800) {
+    if (width >= 420) EXPECT_LE(end, width);
+    if (width >= 660) {
       EXPECT_GT(offered, empty);
     } else {
       EXPECT_EQ(offered, empty);

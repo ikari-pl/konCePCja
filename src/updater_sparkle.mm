@@ -216,14 +216,15 @@ void refresh_from_sparkle() {
   CPC.updates.last_check = last_check;
 }
 
-// A check Sparkle is about to run (ours, not its own timer's) shows as
-// "checking" until a delegate callback says what it found. Only when Sparkle
-// will take one (canCheckForUpdates: no session running, the updater
-// started): a check it declines would never be answered, and the state would
-// stay at Checking.
+// Once an offer is on screen canCheckForUpdates becomes true so a user
+// can bring it forward. Sparkle ignores background checks until the session
+// ends. No completion callback would clear Checking in that interval.
+bool can_start_check(SPUUpdater* u) {
+  return u != nil && u.canCheckForUpdates && !u.sessionInProgress;
+}
+
 bool begin_check() {
-  SPUUpdater* u = updater();
-  if (u == nil || !u.canCheckForUpdates) return false;
+  if (!can_start_check(updater())) return false;
   set_state(UpdateStatus::State::Checking);
   return true;
 }
@@ -318,7 +319,7 @@ void updater_poll() {
   // As UpdateChecker: the schedule runs only while automatic checks are on,
   // so turning them on takes a slot already due at once. A slot due while
   // Sparkle cannot check (a session is running) waits for it, not lost.
-  if (now >= g_next_slot && u.automaticallyChecksForUpdates && u.canCheckForUpdates) {
+  if (now >= g_next_slot && u.automaticallyChecksForUpdates && can_start_check(u)) {
     const std::optional<int64_t> wait = g_schedule->next_slot_in(now);
     if (!wait) {
       // Due now. Whether or not the check could start, look again on the
