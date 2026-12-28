@@ -419,6 +419,7 @@ class Session {
   // read by the session thread, which subscribes with it.
   std::uint32_t wanted_interval_ = 1;
   // What on_event() and the pump noted for the session thread.
+  bool resync_pending_ = false;   // RUN_STATE after lost events
   bool wake_pending_ = false;     // wake(): the service has work
   std::uint64_t run_events_ = 0;  // EVT_STOPPED and EVT_RESUMED seen
   // The one frame buffer the sink is handed (its address never changes once

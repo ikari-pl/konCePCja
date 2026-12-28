@@ -135,11 +135,8 @@ void Session::stop() {
 }
 
 Status Session::status() const {
-  Status s;
-  {
-    std::scoped_lock const lock(mutex_);
-    s = status_;
-  }
+  std::scoped_lock const lock(mutex_);
+  Status s = status_;
   // The client folds every change of control in as it arrives (HELLO,
   // RUN_STATE, EVT_CONTROL_CHANGED), atomically.
   s.controller = s.link == Link::kConnected ? client_.controller() : 0;
@@ -608,9 +605,11 @@ void Session::serve(std::string& why) {
   // How long the service said it can wait; -1: until woken. 0 at first: a
   // new connection is served at once.
   int service_wait_ms = options_.service != nullptr ? 0 : -1;
+  std::int64_t retry_state_ns = 0;
   while (true) {
     std::deque<std::shared_ptr<Job>> jobs;
     std::uint32_t wanted = 1;
+    bool resync = false;
     {
       int wait_ms = options_.idle_check_ms;
       if (service_wait_ms >= 0) wait_ms = std::min(wait_ms, service_wait_ms);
@@ -627,8 +626,29 @@ void Session::serve(std::string& why) {
       }
       jobs.swap(jobs_);
       wanted = wanted_interval_;
+      if (resync_pending_ && now_ns() >= retry_state_ns)
+        resync = std::exchange(resync_pending_, false);
     }
-    // Input first: a key waits for nothing but the requests before it.
+    // Refresh before sending input or toggling pause. The client folds in
+    // the controller on its reader thread, in wire order. A second overrun
+    // during the request stays pending for the next turn.
+    if (resync) {
+      kcpc::RunState state;
+      const auto asked_at = run_events();
+      if (client_.run_state(state).ok()) {
+        apply_run_state_reply(state.stamp.paused, asked_at);
+        std::scoped_lock const lock(mutex_);
+        if (!client_.is_controller()) {
+          sent_shadow_.fill(0);
+          rebuild_shadow_locked();
+        }
+      } else {
+        retry_state_ns =
+            now_ns() + (std::int64_t{options_.idle_check_ms} * 1'000'000);
+        std::scoped_lock const lock(mutex_);
+        resync_pending_ = true;
+      }
+    }
     send_input();
     for (const auto& job : jobs) {
       run_job(*job);
@@ -1020,6 +1040,7 @@ void Session::set_down(const std::string& why) {
     status_.ring = false;
     status_.failures = backoff_.failures();
     status_.why = why;
+    resync_pending_ = false;
     frame_pending_ = false;
     stop_pending_ = false;
     show_pending_ = false;
@@ -1068,7 +1089,9 @@ void Session::on_event(const kcpc::ClientEvent& event) {
         status_.run_events = ++run_events_;
         break;
       case kcpc::Opcode::kEvtOverrun:
-        // Events were lost: show the latest frame whatever came of them.
+        // Both a stop and a transfer of control may have been lost.
+        resync_pending_ = true;
+        wake_pending_ = true;
         stop_pending_ = true;
         break;
       case kcpc::Opcode::kEvtControlChanged:
