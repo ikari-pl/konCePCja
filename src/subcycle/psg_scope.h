@@ -65,4 +65,16 @@ struct PsgTrace {
     }
   }
 };
+// Four ramps of the programmed envelope in AY steps. CONTINUE clear
+// always holds at zero. HOLD freezes at the end of the first ramp,
+// inverted if ALTERNATE is set.
+inline unsigned envelope_step(unsigned shape, unsigned step) {
+  bool up = (shape & 4) != 0;
+  if (step >= 16) {
+    if (!(shape & 8)) return 0;
+    if (shape & 1) return up != ((shape & 2) != 0) ? 15 : 0;
+    if ((shape & 2) && ((step / 16) & 1)) up = !up;
+  }
+  return up ? step % 16 : 15 - step % 16;
+}
 }  // namespace subcycle

@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 
+#include "chip_view.h"
 #include "koncepcja.h"
 #include "subcycle/machine.h"
 #include "subcycle/psg_scope.h"
@@ -104,4 +105,30 @@ TEST(PsgTrace, SameToneOnEveryTierWithoutChangingTheMix) {
     machine->run_frame();
     EXPECT_EQ(audio, machine->audio());
   }
+}
+
+TEST(PsgTrace, AllEnvelopeShapesFollowTheDevice) {
+  std::vector<uint8_t> storage(psg_state_size());
+  auto chip = psg_init(storage.data());
+  psg_poke_reg(&chip, 11, 1);
+  psg_poke_reg(&chip, 12, 0);
+  for (unsigned shape = 0; shape < 16; ++shape) {
+    psg_poke_reg(&chip, 13, static_cast<uint8_t>(shape));
+    psg_restart_env(&chip);
+    for (unsigned i = 0; i < 64; ++i) {
+      PsgRegs ps{};
+      psg_peek(&chip, &ps);
+      ASSERT_EQ(ps.env_level / 2u, subcycle::envelope_step(shape, i))
+          << shape << " at " << i;
+      for (int tick = 0; tick < 16; ++tick) psg_batch_step(&chip);
+    }
+  }
+}
+
+TEST(PsgTrace, CaptureSleepsWhenTheWindowCloses) {
+  audio_scope_reset();
+  audio_scope_request();
+  for (int i = 0; i < 15; ++i) EXPECT_NE(nullptr, audio_scope_begin());
+  EXPECT_EQ(nullptr, audio_scope_begin());
+  audio_scope_reset();
 }

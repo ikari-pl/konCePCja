@@ -467,24 +467,6 @@ struct t_PSG {
   } RegisterAY;
 };
 
-// Audio oscilloscope capture — per-channel levels sampled by the PSG mixer
-struct PsgScopeCapture {
-  static constexpr int SIZE = 512;
-  struct Sample {
-    int16_t chan_a, chan_b, chan_c;
-    int8_t envelope;  // 0-31
-  };
-  Sample buf[SIZE] = {};
-  int head = 0;
-
-  void push(int a, int b, int c, int env) {
-    buf[head] = {static_cast<int16_t>(a), static_cast<int16_t>(b),
-                 static_cast<int16_t>(c), static_cast<int8_t>(env)};
-    head = (head + 1) % SIZE;
-  }
-};
-extern PsgScopeCapture g_psg_scope;
-
 using t_MemBankConfig = std::array<std::array<byte*, 4>, 8>;
 
 // Frame-ready notification from the Z80 emulation thread to the render (main)

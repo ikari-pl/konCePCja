@@ -15,11 +15,6 @@
 
 asic_t asic;
 
-// Audio-scope ring the DevTools PSG window draws. (Filling it from the
-// sub-cycle PSG's mixer is an open peek-cutover item — the legacy filler
-// died with psg.cpp.)
-PsgScopeCapture g_psg_scope;
-
 namespace {
 byte s_register_page[16 * 1024];
 }

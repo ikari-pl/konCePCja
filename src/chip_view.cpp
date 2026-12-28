@@ -27,7 +27,6 @@ void chip_view_service_frame() {
   g_view.ram_config = GateArray.RAM_config;
   g_view.pen = GateArray.pen;
   g_view.psg = PSG.RegisterAY;
-  g_view.scope = g_psg_scope;
 }
 
 ChipView chip_view() {
@@ -37,4 +36,55 @@ ChipView chip_view() {
     cpc_read_while_stopped([] { chip_view_service_frame(); });
   std::scoped_lock const lock(g_view_mutex);
   return g_view;
+}
+
+namespace {
+std::atomic<bool> g_scope_requested{false};
+unsigned g_scope_frames_left = 0;
+uint64_t g_frame_start_tick = 0;
+AudioScope g_recording;
+std::mutex g_scope_mutex;
+AudioScope g_published;
+}  // namespace
+
+void audio_scope_request() {
+  g_scope_requested.store(true, std::memory_order_release);
+}
+
+AudioScope audio_scope_view() {
+  audio_scope_request();
+  std::scoped_lock const lock(g_scope_mutex);
+  return g_published;
+}
+
+void audio_scope_reset() {
+  g_scope_frames_left = 0;
+  g_frame_start_tick = 0;
+  g_recording = {};
+  std::scoped_lock const lock(g_scope_mutex);
+  g_published = {};
+}
+
+subcycle::PsgTrace* audio_scope_begin() {
+  if (g_scope_requested.exchange(false, std::memory_order_acq_rel)) {
+    if (!g_scope_frames_left) {
+      g_recording = {};
+      g_frame_start_tick = 0;
+    }
+    g_scope_frames_left = 15;
+  }
+  if (!g_scope_frames_left) return nullptr;
+  --g_scope_frames_left;
+  return &g_recording.trace;
+}
+
+void audio_scope_end(const Device* psg, bool completed) {
+  auto& trace = g_recording.trace;
+  if (completed) {
+    trace.finish_frame(g_frame_start_tick);
+    g_frame_start_tick = trace.ticks;
+  }
+  psg_peek(psg, &g_recording.psg);
+  std::scoped_lock const lock(g_scope_mutex);
+  g_published = g_recording;
 }
