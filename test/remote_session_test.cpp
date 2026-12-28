@@ -1530,6 +1530,33 @@ TEST(RemoteSessionPacing, AFailedSubscribeIsRetried) {
   session.stop();
 }
 
+TEST(RemoteSessionPacing, StopInterruptsAnUnansweredHello) {
+  ScriptedCore core;
+  ASSERT_NE(0, core.port());
+  core.silent = true;
+  remote::Session session;
+  remote::Options options;
+  options.port = core.port();
+  session.start(options);
+  ASSERT_TRUE(soon([&] { return core.connections() == 1; }));
+  const auto start = std::chrono::steady_clock::now();
+  session.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+
+  // If stop won before connect entered setup there is no second close
+  // to interrupt HELLO. The connection must never be attempted.
+  kcpc::Client client;
+  kcpc::Result result;
+  const std::atomic<bool> stopped{true};
+  EXPECT_FALSE(client.connect(core.port(), {}, result, &stopped));
+  EXPECT_EQ(kcpc::Outcome::kClosed, result.outcome);
+  EXPECT_EQ(1, core.connections());
+
+  core.silent = false;
+  session.start(options);
+  EXPECT_TRUE(session.wait_link(remote::Link::kConnected, kWaitMs));
+}
+
 // A core that accepts and then stops answering (frozen, not paused: a paused
 // core still answers PING) is seen as gone within the keepalive timeout.
 TEST(RemoteSessionPacing, ACoreThatStopsAnsweringIsDisconnected) {

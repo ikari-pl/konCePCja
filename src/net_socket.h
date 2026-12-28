@@ -12,6 +12,7 @@
 // no blocking recv() or send() that only the peer can end. resolve_ipv4() and
 // open_socket() are the exceptions, and say so.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -79,7 +80,9 @@ Socket accept_client(Socket listener);
 
 // A non-blocking client socket connected to 127.0.0.1:port, or
 // kInvalidSocket. Waits up to timeout_ms for the connection to complete.
-Socket connect_loopback(int port, int timeout_ms);
+// An optional cancellation flag interrupts a pending TCP connection.
+Socket connect_loopback(int port, int timeout_ms,
+                        const std::atomic<bool>* cancel = nullptr);
 
 // True when the socket has something to read or accept, or has been closed or
 // failed (so the next recv_some() reports it); false on timeout.

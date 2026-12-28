@@ -60,7 +60,8 @@ bool Client::on_reader_thread() const {
   return reader != std::thread::id{} && reader == std::this_thread::get_id();
 }
 
-bool Client::connect(int port, const ClientOptions& options, Result& result) {
+bool Client::connect(int port, const ClientOptions& options, Result& result,
+                     const std::atomic<bool>* cancel) {
   if (on_reader_thread()) {
     // The reader cannot join itself, and the HELLO's reply is one only it
     // could deliver. kInternal: a misuse, not something the server said.
@@ -69,8 +70,11 @@ bool Client::connect(int port, const ClientOptions& options, Result& result) {
   }
   {
     std::scoped_lock const lock(close_mutex_);
-    stop_ = true;
     close_locked();
+    if (cancel && cancel->load()) {
+      result = closed_reply("connection cancelled");
+      return false;
+    }
     options_ = options;
     hello_ = HelloReply{};
     if (!net_started_) net_started_ = net::startup();
@@ -79,7 +83,7 @@ bool Client::connect(int port, const ClientOptions& options, Result& result) {
       set_close_reason(result.message);
       return false;
     }
-    socket_ = net::connect_loopback(port, options_.connect_timeout_ms);
+    socket_ = net::connect_loopback(port, options_.connect_timeout_ms, cancel);
     if (socket_ == net::kInvalidSocket) {
       result =
           closed_reply("cannot connect to 127.0.0.1:" + std::to_string(port));
@@ -149,6 +153,9 @@ void Client::close() {
 }
 
 void Client::close_locked() {
+  // Setup can reset the flag between close() asking the reader to stop
+  // and taking close_mutex_. Stop the reader we are actually joining.
+  stop_ = true;
   if (reader_.joinable()) reader_.join();
   reader_id_.store(std::thread::id{}, std::memory_order_release);
   fail_all("closed by the client");

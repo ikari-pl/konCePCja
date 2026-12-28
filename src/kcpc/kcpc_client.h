@@ -125,7 +125,10 @@ class Client {
   // server's status for a refused HELLO, whether it answered the HELLO with
   // it (kReplied) or ended the connection with an ERROR (kClosed, the status
   // copied from it). Refused with kClosed from a callback (see Threads).
-  bool connect(int port, const ClientOptions& options, Result& result);
+  // An owner shutting down sets cancel before close(). This also catches
+  // a close that finished before setup took the lock. Borrowed only here.
+  bool connect(int port, const ClientOptions& options, Result& result,
+               const std::atomic<bool>* cancel = nullptr);
   // Closes the connection and joins the reader thread. Every request still
   // waiting ends with kClosed. Safe to call twice, and from several threads
   // at once; from a callback it only asks the reader to stop (the destructor
