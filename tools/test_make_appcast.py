@@ -163,6 +163,32 @@ class MakeAppcastTest(unittest.TestCase):
                     asset.update(saved)
         self.assertEqual(["6.2.0", "6.1.0"], versions(build([new, old], sigs)))
 
+    def test_installer_signatures_match_the_cpu_and_the_asset(self):
+        tag = "v6.15.0"
+        new = release(tag)
+        sigs = {tag: sig_line(1, 1000)}
+        for n, arch in enumerate(("Win32", "x64", "ARM64"), 1):
+            name = f"koncepcja-windows-{arch}-setup.exe"
+            new["assets"].extend([
+                {"name": name, "state": "uploaded", "size": 5000 + n},
+                {"name": name + ".edsig", "state": "uploaded", "size": 120},
+            ])
+            self.assertFalse(items(build([new], sigs)))
+            sigs[tag + "." + arch] = sig_line(n, 5000 + n)
+        mac, win = items(build([new], sigs))
+        self.assertEqual("macos", mac.find("enclosure").get(SPARKLE + "os"))
+        self.assertIsNone(win.find(SPARKLE + "minimumSystemVersion"))
+        targets = {e.get(SPARKLE + "os"): e for e in win.findall("enclosure")}
+        for n, (arch, cpu) in enumerate((("Win32", "x86"), ("x64", "x64"),
+                                          ("ARM64", "arm64")), 1):
+            e = targets["windows-" + cpu]
+            self.assertTrue(e.get("url").endswith(f"/{tag}/koncepcja-windows-{arch}-setup.exe"))
+            self.assertEqual(str(5000 + n), e.get("length"))
+            self.assertEqual(bytes([n]) * 64, base64.b64decode(e.get(SPARKLE + "edSignature")))
+        for invalid in ("invalid", sig_line(1, 9999)):
+            sigs[tag + ".x64"] = invalid
+            self.assertFalse(items(build([new], sigs)))
+
     def test_bad_signature_files_are_skipped(self):
         bad = {
             "v6.1.0": "",

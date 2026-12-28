@@ -141,15 +141,10 @@ jobs:
         if: needs.changes.outputs.code != 'false'
         run: cmake --build build --config ${{ matrix.config }} -j 4
 
-      # The updater (KONCPC_UPDATER) is compiled only into release builds,
-      # and the build above has it off (its test_runner is what the tests
-      # below run). One leg (x64-Release, the cheapest with a warm vcpkg
-      # cache) also builds koncepcja with it on, so updater_generic.cpp and
-      # the WinHTTP fetcher compile and link on every pull request; nothing
-      # runs it there. On a vX.Y.Z release every Release leg builds it, and
-      # that koncepcja.exe is the one packaged into the zip.
+      # Every installer uses the release flag. Build the portable release
+      # first so its ZIP never links or loads WinSparkle.
       - name: Compile the release-flag build (updater)
-        if: needs.changes.outputs.code != 'false' && matrix.config == 'Release' && ((matrix.arch == 'x64' && github.event_name != 'release') || (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')))
+        if: needs.changes.outputs.code != 'false' && matrix.config == 'Release'
         env:
           VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite
         run: |
@@ -229,6 +224,20 @@ jobs:
           Write-Host "Packaged $zipPath"
           Get-Item $zipPath | Select-Object Name, Length
 
+      - name: Build the per-user Windows installer
+        if: needs.changes.outputs.code != 'false' && matrix.config == 'Release'
+        shell: pwsh
+        env:
+          SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+          VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite
+        run: ./scripts/build-windows-installer.ps1 -Arch ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.code != 'false' && matrix.config == 'Release'
+        with:
+          name: installer-${{ matrix.arch }}
+          path: release/koncepcja-windows-${{ matrix.arch }}-setup.exe
+          if-no-files-found: error
+
       # ── Upload as CI artifact (always, for PR/branch builds) ──
       - name: Upload Windows artifact
         if: needs.changes.outputs.code != 'false' && (matrix.config == 'Release')
@@ -297,6 +306,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python test/integrated/package_smoke.py "$dest/koncepcja.exe" $version $dest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-${{ matrix.arch }}
+          path: installer
+      - name: Install, upgrade in place, boot BASIC and uninstall
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'konCePCja installed'
+          $installer = Resolve-Path 'installer/koncepcja-windows-${{ matrix.arch }}-setup.exe'
+          $version = (Get-Content .release-please-manifest.json -Raw | ConvertFrom-Json).'.'
+          foreach ($pass in 1, 2) {
+            $process = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dest`""
+            if ($process.ExitCode) { throw "Install failed: $($process.ExitCode)" }
+            if (!(Test-Path "$dest/WinSparkle.dll")) { throw 'WinSparkle missing' }
+            python test/integrated/package_smoke.py "$dest/koncepcja.exe" $version $dest
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $process = Start-Process -FilePath "$dest/unins000.exe" -Wait -PassThru -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+          if ($process.ExitCode -or (Test-Path "$dest/koncepcja.exe")) { throw 'Uninstall failed' }
       # What windows-publish asks for: this architecture's zip started.
       - name: Record the pass
         shell: pwsh
@@ -308,15 +336,58 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Attach each zip to a GitHub Release, one architecture at a time and only
-  # one whose zip started: a zip that failed its test, or whose test never
-  # ran, is held back without holding back the other two. The token that can
+  # Only the release job receives the private key. Sign inert bytes on a
+  # Mac using the same pinned tool and key as the DMG. Never run the EXEs.
+  windows-sign:
+    needs: windows-package-smoke
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: release
+      - run: scripts/fetch-sparkle.sh
+      - name: Sign and verify installers
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SPARKLE_ED_PRIVATE_KEY"
+          openssl="$(brew --prefix openssl@3)/bin/openssl"
+          { printf '302a300506032b6570032100' | xxd -r -p; printf '%s' "$SPARKLE_PUBLIC_KEY" | base64 --decode; } > "$RUNNER_TEMP/pub.der"
+          for arch in Win32 x64 ARM64; do
+            file="release/koncepcja-windows-$arch-setup.exe"
+            test -s "$file"
+            out=$(printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | vendor/Sparkle/bin/sign_update --ed-key-file - "$file")
+            re='^sparkle:edSignature="([A-Za-z0-9+/]+=*)" length="([0-9]+)"$'
+            [[ "$out" =~ $re ]]
+            test "${BASH_REMATCH[2]}" = "$(stat -f %z "$file")"
+            printf '%s' "${BASH_REMATCH[1]}" | base64 --decode > "$RUNNER_TEMP/setup.sig"
+            "$openssl" pkeyutl -verify -pubin -keyform DER -inkey "$RUNNER_TEMP/pub.der" \
+              -rawin -in "$file" -sigfile "$RUNNER_TEMP/setup.sig"
+            printf '%s\n' "$out" > "$file.edsig"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-installers
+          path: release/*.edsig
+          if-no-files-found: error
+
+  # The installers and signatures must precede the ZIPs, so the feed can
+  # distinguish a partial upload from a legacy release. The token that can
   # write to the release is in this job alone, which runs nothing from the
   # build.
   windows-publish:
     name: Publish the Windows zip (${{ matrix.arch }})
-    needs: [windows-package-smoke]
-    if: ${{ !cancelled() && github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') }}
+    needs: [windows-package-smoke, windows-sign]
+    if: ${{ success() && github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') }}
     strategy:
       fail-fast: false
       matrix:
@@ -335,6 +406,20 @@ jobs:
         with:
           name: koncepcja-windows-${{ matrix.arch }}
           path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-${{ matrix.arch }}
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-installers
+          path: release
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
+        with:
+          files: |
+            release/koncepcja-windows-${{ matrix.arch }}-setup.exe
+            release/koncepcja-windows-${{ matrix.arch }}-setup.exe.edsig
+          fail_on_unmatched_files: true
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           files: release/koncepcja-windows-${{ matrix.arch }}.zip

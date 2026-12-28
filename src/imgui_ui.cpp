@@ -2352,6 +2352,8 @@ void render_update_notice_parts(const UpdaterView& v,
       update_open(v.notes_link, v.offered_version);
     } else if (part == kUpdateSkip) {
       updater_skip_offer();
+    } else if (part == kUpdateInstall && v.install_update) {
+      v.install_update();
     } else {  // Download, or Download the .deb
       update_open(v.link, v.offered_version);
     }

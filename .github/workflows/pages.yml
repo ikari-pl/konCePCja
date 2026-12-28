@@ -71,6 +71,16 @@ jobs:
             while read -r tag; do
               gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
                 --pattern konCePCja.dmg.edsig --output "$work/sigs/$tag.edsig"
+              for arch in Win32 x64 ARM64; do
+                file="koncepcja-windows-$arch-setup.exe.edsig"
+                if jq -e --arg tag "$tag" --arg file "$file" '
+                  any(.[] | select(.tag_name == $tag) | .assets[];
+                      .name == $file and .state == "uploaded" and .size > 0)
+                ' "$work/releases.json" >/dev/null; then
+                  gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+                    --pattern "$file" --output "$work/sigs/$tag.$arch.edsig"
+                fi
+              done
             done
           python3 tools/make_appcast.py --releases "$work/releases.json" \
             --sigs "$work/sigs" --out manual/site/appcast.xml

@@ -49,6 +49,9 @@ struct UpdaterView {
   // The user closed the notice for this offer. Session only: a different
   // offered version, or the next launch, shows it again.
   bool dismissed = false;
+  // Only an installed Windows build can launch a signed update. Invoked
+  // on the main thread in response to an explicit click.
+  void (*install_update)() = nullptr;
   // Show the consent prompt: the second GUI launch on, not answered yet.
   bool ask_consent = false;
   uint64_t generation = 0;  // moves on every visible change

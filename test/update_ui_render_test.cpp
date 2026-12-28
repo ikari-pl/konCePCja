@@ -63,6 +63,14 @@ TEST(UpdateUi, NoticeTextMatchesSpec) {
   EXPECT_EQ(deb, update_notice_parts(offer_view(), true));
 }
 
+TEST(UpdateUi, OnlyTheInstallerBuildOffersInstallation) {
+  UpdaterView v = offer_view();
+  EXPECT_EQ("Download", update_notice_parts(v, false).at(2));
+  v.install_update = [] {};
+  EXPECT_EQ("Install update", update_notice_parts(v, false).at(2));
+  EXPECT_EQ("Download the .deb", update_notice_parts(v, true).at(2));
+}
+
 TEST(UpdateUi, NoticeOmitsWhatsNewWithoutNotesLink) {
   UpdaterView v = offer_view();
   v.notes_link.clear();
