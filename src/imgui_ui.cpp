@@ -6545,6 +6545,11 @@ void imgui_render_plotter_preview() {
       imgui_toast_error("The plotter's page was not cleared: machine busy");
   }
 
+  if (pv.page_overflow) {
+    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f),
+                       "Page full. Drawing and SVG are incomplete.");
+    ImGui::TextWrapped("Clear the page before sending another plot.");
+  }
   ImGui::Separator();
 
   // Drawing canvas

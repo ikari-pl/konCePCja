@@ -3224,6 +3224,12 @@ TEST_F(IpcServerTest, StatusBracketInfersEnvironment) {
   GateArray.RAM_config = saved_ram;
 }
 
+TEST_F(IpcServerTest, PlotterStatusIncludesPageOverflow) {
+  const auto reply = send_command("plotter status");
+  EXPECT_NE(reply.find("segments=0 page_overflow=0"), std::string::npos)
+      << reply;
+}
+
 // ─────────────────────────────────────────────────
 // Null-InputMapper guard (beads-p95s): the IPC server accepts connections
 // before koncpc_main constructs CPC.InputMapper, so key/joy injection arriving
