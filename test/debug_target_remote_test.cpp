@@ -188,6 +188,7 @@ class DebugTargetRemoteTest : public ::testing::Test {
                                     kcpc::Stamp& stamp) {
       Status const st = mem_write(request, data, len, stamp);
       if (st == Status::kOk) {
+        std::scoped_lock const lock(reads_.mutex);
         for (std::size_t i = 0; i < len; ++i) {
           reads_.memory[(request.addr + i) & 0xFFFF] = data[i];
         }
@@ -368,9 +369,10 @@ TEST_F(DebugTargetRemoteTest, AWindowsRangesAreFetchedAndNothingElse) {
   }
   EXPECT_FALSE(target_->known(dbg::View::kCpu, 0x3FFF, 1))
       << "a byte no window shows was fetched";
-  EXPECT_EQ(reads_.last.space, static_cast<std::uint8_t>(kcpc::MemSpace::kCpu));
-  EXPECT_EQ(reads_.last.addr, 0x4000u);
-  EXPECT_EQ(reads_.last.len, 32u);
+  EXPECT_EQ(reads_.last().space,
+            static_cast<std::uint8_t>(kcpc::MemSpace::kCpu));
+  EXPECT_EQ(reads_.last().addr, 0x4000u);
+  EXPECT_EQ(reads_.last().len, 32u);
   // The registers and the slot flags of the same refresh.
   t_z80regs& regs = target_->regs();
   kcpc::Regs const want = kcpc_fake::FakeReads::regs();
@@ -396,7 +398,7 @@ TEST_F(DebugTargetRemoteTest, APcAnchoredRangeIsReadAtThePcOfItsRefresh) {
     frame(shown);
     return target_->known(dbg::View::kCpu, static_cast<word>(want.pc - 16), 64);
   }));
-  EXPECT_EQ(reads_.last.addr, static_cast<std::uint32_t>(want.pc - 16));
+  EXPECT_EQ(reads_.last().addr, static_cast<std::uint32_t>(want.pc - 16));
   EXPECT_EQ(target_->read(dbg::View::kCpu, want.pc), reads_.memory[want.pc]);
   DisassembledCode code;
   std::vector<dword> eps;
@@ -452,9 +454,9 @@ TEST_F(DebugTargetRemoteTest, AStepEndsInExactlyOneRefresh) {
   target_->step_over();
   EXPECT_TRUE(target_->step_running());
   ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
-  EXPECT_EQ(run_.last_step.mode,
+  EXPECT_EQ(run_.last().step.mode,
             static_cast<std::uint8_t>(kcpc::StepMode::kOver));
-  EXPECT_EQ(run_.last_cause.client, session_.status().client_id);
+  EXPECT_EQ(run_.last().cause.client, session_.status().client_id);
   ASSERT_TRUE(settle());
   EXPECT_TRUE(target_->step_running()) << "the step ended before its stop";
   EXPECT_EQ(target_->refreshes(), before) << "refreshed before the step ended";
@@ -463,8 +465,8 @@ TEST_F(DebugTargetRemoteTest, AStepEndsInExactlyOneRefresh) {
   kcpc::Event stop;
   stop.opcode = Opcode::kEvtStopped;
   stop.reason = static_cast<std::uint8_t>(kcpc::StopReason::kStepDone);
-  stop.cause_client = run_.last_cause.client;
-  stop.cause_request = run_.last_cause.request;
+  stop.cause_client = run_.last().cause.client;
+  stop.cause_request = run_.last().cause.request;
   server_.post(stop);
   std::string outcome = "?";
   ASSERT_TRUE(target_->wait_step_done(kWaitMs, outcome));
@@ -486,8 +488,8 @@ TEST_F(DebugTargetRemoteTest, AStepThatTimesOutSaysSo) {
   kcpc::Event stop;
   stop.opcode = Opcode::kEvtStopped;
   stop.reason = static_cast<std::uint8_t>(kcpc::StopReason::kStepTimeout);
-  stop.cause_client = run_.last_cause.client;
-  stop.cause_request = run_.last_cause.request;
+  stop.cause_client = run_.last().cause.client;
+  stop.cause_request = run_.last().cause.request;
   server_.post(stop);
   std::string outcome;
   ASSERT_TRUE(target_->wait_step_done(kWaitMs, outcome));
@@ -521,8 +523,8 @@ TEST_F(DebugTargetRemoteTest, EditsAreThisClientsRequestsAndRefetch) {
   std::uint64_t const before = target_->refreshes();
   target_->commit_regs();
   ASSERT_TRUE(soon([&] { return writes_.regs_sets.load() == 1; }));
-  EXPECT_EQ(writes_.last_mask, 1U << 3) << "only HL is sent";
-  EXPECT_EQ(writes_.last_regs.hl, 0xBEEF);
+  EXPECT_EQ(writes_.last().mask, 1U << 3) << "only HL is sent";
+  EXPECT_EQ(writes_.last().regs.hl, 0xBEEF);
   ASSERT_TRUE(soon([&] { return target_->refreshes() > before; }))
       << "an edit is followed by a refetch";
 
@@ -531,16 +533,16 @@ TEST_F(DebugTargetRemoteTest, EditsAreThisClientsRequestsAndRefetch) {
   std::string error = "?";
   ASSERT_TRUE(target_->wait_action(ticket, kWaitMs, error));
   EXPECT_EQ(error, "");
-  EXPECT_EQ(writes_.last_write.space,
+  EXPECT_EQ(writes_.last().write.space,
             static_cast<std::uint8_t>(kcpc::MemSpace::kCpuRam));
-  EXPECT_EQ(writes_.last_write.addr, 0x4000u);
-  EXPECT_EQ(writes_.written, std::vector<std::uint8_t>{0x5A});
+  EXPECT_EQ(writes_.last().write.addr, 0x4000u);
+  EXPECT_EQ(writes_.last().written, std::vector<std::uint8_t>{0x5A});
 
   // Set PC here.
   target_->set_pc(0x1234);
   ASSERT_TRUE(soon([&] { return writes_.regs_sets.load() == 2; }));
-  EXPECT_EQ(writes_.last_mask, kcpc::kRegBitPc);
-  EXPECT_EQ(writes_.last_regs.pc, 0x1234);
+  EXPECT_EQ(writes_.last().mask, kcpc::kRegBitPc);
+  EXPECT_EQ(writes_.last().regs.pc, 0x1234);
 }
 
 TEST_F(DebugTargetRemoteTest, AnObserverIsToldWhyItCannotEditOrStep) {
@@ -877,7 +879,10 @@ TEST_F(DebugTargetRemoteTest, APausedCoreIsPolledForOthersChanges) {
   ASSERT_TRUE(frames_until_known(shown));
   std::uint8_t const was = target_->read(dbg::View::kCpu, 0x4000);
   // Another client's MEM_WRITE and REGS_SET: no event comes of either.
-  reads_.memory[0x4000] = static_cast<std::uint8_t>(was ^ 0xFF);
+  {
+    std::scoped_lock const lock(reads_.mutex);
+    reads_.memory[0x4000] = static_cast<std::uint8_t>(was ^ 0xFF);
+  }
   pc_override_ = 0x1234;
   ASSERT_TRUE(soon([&] {
     frame(shown);
@@ -1071,8 +1076,8 @@ TEST_F(DebugTargetRemoteTest, OurEarlierPauseDoesNotEndTheStep) {
   ASSERT_TRUE(settle());
   EXPECT_TRUE(target_->step_running())
       << "the stop of a pause sent before the step ended the step";
-  post_stop(kcpc::StopReason::kStepDone, run_.last_cause.client,
-            run_.last_cause.request);
+  post_stop(kcpc::StopReason::kStepDone, run_.last().cause.client,
+            run_.last().cause.request);
   std::string outcome;
   EXPECT_TRUE(target_->wait_step_done(kWaitMs, outcome));
 }
@@ -1102,7 +1107,7 @@ TEST_F(DebugTargetRemoteTest, AStepWithoutAStopEndsAtItsDeadline) {
   ASSERT_TRUE(start_session(t)) << session_.status().why;
   target_->step_over();
   ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
-  EXPECT_EQ(run_.last_step.timeout_ms, 50u);
+  EXPECT_EQ(run_.last().step.timeout_ms, 50u);
   std::string outcome;
   ASSERT_TRUE(target_->wait_step_done(2000, outcome));
   EXPECT_NE(outcome.find("never said"), std::string::npos) << outcome;
@@ -1165,23 +1170,23 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcRefusesWhatItCannotDo) {
   target_->step_over();
   ASSERT_TRUE(soon([&] { return run_.steps.load() == 1; }));
   EXPECT_EQ(ipc({"step", "in"}).rfind("ERR 409 busy", 0), 0u);
-  post_stop(kcpc::StopReason::kStepDone, run_.last_cause.client,
-            run_.last_cause.request);
+  post_stop(kcpc::StopReason::kStepDone, run_.last().cause.client,
+            run_.last().cause.request);
   std::string outcome;
   ASSERT_TRUE(target_->wait_step_done(kWaitMs, outcome));
   // reg set: what the window's commit sends; step to: Run to here.
   EXPECT_EQ(ipc({"reg", "set", "hl", "0xBEEF"}), "OK\n");
-  EXPECT_EQ(writes_.last_mask, 1U << 3);
-  EXPECT_EQ(writes_.last_regs.hl, 0xBEEF);
+  EXPECT_EQ(writes_.last().mask, 1U << 3);
+  EXPECT_EQ(writes_.last().regs.hl, 0xBEEF);
   EXPECT_EQ(ipc({"reg", "set", "PC", "&4000"}), "OK\n");
-  EXPECT_EQ(writes_.last_mask, kcpc::kRegBitPc);
+  EXPECT_EQ(writes_.last().mask, kcpc::kRegBitPc);
   step_hook_ = [this](const kcpc::Cause& cause) {
     post_stop(kcpc::StopReason::kStepDone, cause.client, cause.request);
   };
   EXPECT_EQ(ipc({"step", "to", "0x4004"}), "OK\n");
-  EXPECT_EQ(run_.last_step.mode,
+  EXPECT_EQ(run_.last().step.mode,
             static_cast<std::uint8_t>(kcpc::StepMode::kTo));
-  EXPECT_EQ(run_.last_step.addr, 0x4004);
+  EXPECT_EQ(run_.last().step.addr, 0x4004);
   std::string const state = ipc({"state"});
   EXPECT_NE(state.find(" control=1"), std::string::npos) << state;
   EXPECT_NE(state.find(" age_ms="), std::string::npos) << state;
@@ -1348,15 +1353,15 @@ TEST_F(DebugTargetRemoteTest, RegSetSendsOnlyTheNamedRegister) {
   EXPECT_EQ(remote::debug_ipc(
                 *target_, {"reg", "set", "HL", std::to_string(snap->regs.hl)}),
             "OK\n");
-  EXPECT_EQ(writes_.last_mask, 1U << 3) << "a value it already held";
-  EXPECT_EQ(writes_.last_regs.hl, snap->regs.hl);
+  EXPECT_EQ(writes_.last().mask, 1U << 3) << "a value it already held";
+  EXPECT_EQ(writes_.last().regs.hl, snap->regs.hl);
   EXPECT_EQ(remote::debug_ipc(*target_, {"reg", "set", "HL", "0"}), "OK\n");
-  EXPECT_EQ(writes_.last_mask, 1U << 3)
+  EXPECT_EQ(writes_.last().mask, 1U << 3)
       << "BC and the others must not be rewritten from a snapshot";
-  EXPECT_EQ(writes_.last_regs.hl, 0);
+  EXPECT_EQ(writes_.last().regs.hl, 0);
   EXPECT_EQ(remote::debug_ipc(*target_, {"reg", "set", "R", "0x7F"}), "OK\n");
-  EXPECT_EQ(writes_.last_mask, 1U << 13);
-  EXPECT_EQ(writes_.last_regs.r, 0x7F);
+  EXPECT_EQ(writes_.last().mask, 1U << 13);
+  EXPECT_EQ(writes_.last().regs.r, 0x7F);
 }
 
 // -----------------------------------------------
@@ -1463,7 +1468,7 @@ remote::DebugTiming fast_poll_timing() {
 // something says they changed: no poll, paused or running, however short
 // the memory refresh's timers are.
 TEST_F(DebugTargetRemoteTest, TheListsAreReadOnlyWhileAWindowShowsThem) {
-  breakpoints_.entries = {exec_entry(0x0038)};
+  breakpoints_.set_entries({exec_entry(0x0038)});
   {
     std::scoped_lock const lock(devtools_.mutex);
     devtools_.symbols = {{0x4000, "screen_base"}};
@@ -1511,7 +1516,7 @@ TEST_F(DebugTargetRemoteTest, TheListsAreReadOnlyWhileAWindowShowsThem) {
 }
 
 TEST_F(DebugTargetRemoteTest, TheListsOfARunningCoreAreNotPolledEither) {
-  breakpoints_.entries = {exec_entry(0x0038)};
+  breakpoints_.set_entries({exec_entry(0x0038)});
   run_.paused = false;
   ASSERT_TRUE(start_session(fast_poll_timing())) << session_.status().why;
   ASSERT_TRUE(soon([&] {
@@ -1559,7 +1564,10 @@ TEST_F(DebugTargetRemoteTest, AnEditOnTheCoreShowsUpThroughItsEvent) {
 
   // The core's `bp add 0x1234` (no request of this client's): the lists
   // change and the event says so.
-  breakpoints_.entries.push_back(exec_entry(0x1234));
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    breakpoints_.entries.push_back(exec_entry(0x1234));
+  }
   kcpc::Cause none;
   std::uint64_t generation = 0;
   breakpoints_.changed(server_, none, generation);
@@ -1585,7 +1593,7 @@ TEST_F(DebugTargetRemoteTest, AnEditOnTheCoreShowsUpThroughItsEvent) {
 // The hit counts move without an event: the breakpoints are read again
 // after every stop.
 TEST_F(DebugTargetRemoteTest, TheHitCountsAreReadAgainAfterAStop) {
-  breakpoints_.entries = {exec_entry(0x0038)};
+  breakpoints_.set_entries({exec_entry(0x0038)});
   run_.paused = true;
   ASSERT_TRUE(start_session()) << session_.status().why;
   ASSERT_TRUE(soon([&] {
@@ -1593,7 +1601,10 @@ TEST_F(DebugTargetRemoteTest, TheHitCountsAreReadAgainAfterAStop) {
     return exec_breakpoints(*target_).size() == 1;
   }));
   ASSERT_TRUE(settle());
-  breakpoints_.entries[0].hit_count = 5;
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    breakpoints_.entries[0].hit_count = 5;
+  }
   post_stop(kcpc::StopReason::kBreakpoint);
   ASSERT_TRUE(soon([&] {
     list_frame(*target_, true, false);
@@ -1620,10 +1631,10 @@ TEST_F(DebugTargetRemoteTest, BreakpointEditsAreThisClientsRequests) {
   }));
   target_->add_breakpoint(0x1234);
   ASSERT_TRUE(wait_adds(1));
-  EXPECT_EQ(breakpoints_.last_cause.client, me);
-  EXPECT_EQ(breakpoints_.last_entry.kind,
+  EXPECT_EQ(breakpoints_.last().cause.client, me);
+  EXPECT_EQ(breakpoints_.last().entry.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kExec));
-  EXPECT_EQ(breakpoints_.last_entry.addr, 0x1234);
+  EXPECT_EQ(breakpoints_.last().entry.addr, 0x1234);
   ASSERT_TRUE(soon([&] {
     list_frame(*target_, true, false);
     std::vector<BreakpointSnapshot> const bps = exec_breakpoints(*target_);
@@ -1636,48 +1647,48 @@ TEST_F(DebugTargetRemoteTest, BreakpointEditsAreThisClientsRequests) {
   EXPECT_EQ(error, "");
   EXPECT_NE(ticket, 0u);
   ASSERT_TRUE(wait_adds(2));
-  EXPECT_EQ(breakpoints_.last_entry.addr, 0x2000);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "a = 1");
-  EXPECT_EQ(breakpoints_.last_entry.pass_count, 3u);
+  EXPECT_EQ(breakpoints_.last().entry.addr, 0x2000);
+  EXPECT_EQ(breakpoints_.last().entry.condition, "a = 1");
+  EXPECT_EQ(breakpoints_.last().entry.pass_count, 3u);
 
   ASSERT_TRUE(target_->add_watchpoint(0xBE80, 2, WRITE, error, ticket));
   ASSERT_TRUE(wait_adds(3));
-  EXPECT_EQ(breakpoints_.last_entry.kind,
+  EXPECT_EQ(breakpoints_.last().entry.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kWatch));
-  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessWrite);
-  EXPECT_EQ(breakpoints_.last_entry.len_or_mask, 2);
+  EXPECT_EQ(breakpoints_.last().entry.access, kcpc::kBpAccessWrite);
+  EXPECT_EQ(breakpoints_.last().entry.len_or_mask, 2);
 
   ASSERT_TRUE(
       target_->add_io_breakpoint(0x7F00, 0xFF00, IO_OUT, error, ticket));
   ASSERT_TRUE(wait_adds(4));
-  EXPECT_EQ(breakpoints_.last_entry.kind,
+  EXPECT_EQ(breakpoints_.last().entry.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kIo));
-  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessWrite);
-  EXPECT_EQ(breakpoints_.last_entry.len_or_mask, 0xFF00);
+  EXPECT_EQ(breakpoints_.last().entry.access, kcpc::kBpAccessWrite);
+  EXPECT_EQ(breakpoints_.last().entry.len_or_mask, 0xFF00);
 
   // Deletes name the entry by kind and address (and mask, for I/O), not by
   // its place in a list.
   WatchpointSnapshot wp{0xBE80, 2, WRITE, 0, 0, ""};
   target_->del_watchpoint(7, wp);
   ASSERT_TRUE(soon([&] { return breakpoints_.dels.load() == 1; }));
-  EXPECT_EQ(breakpoints_.last_del.kind,
+  EXPECT_EQ(breakpoints_.last().del.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kWatch));
-  EXPECT_EQ(breakpoints_.last_del.addr, 0xBE80);
+  EXPECT_EQ(breakpoints_.last().del.addr, 0xBE80);
   IOBreakpointSnapshot io{0x7F00, 0xFF00, IO_OUT, "", 0, 0};
   target_->del_io_breakpoint(9, io);
   ASSERT_TRUE(soon([&] { return breakpoints_.dels.load() == 2; }));
-  EXPECT_EQ(breakpoints_.last_del.kind,
+  EXPECT_EQ(breakpoints_.last().del.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kIo));
-  EXPECT_EQ(breakpoints_.last_del.len_or_mask, 0xFF00);
+  EXPECT_EQ(breakpoints_.last().del.len_or_mask, 0xFF00);
   target_->del_breakpoint(0x1234);
   ASSERT_TRUE(soon([&] { return breakpoints_.dels.load() == 3; }));
-  EXPECT_EQ(breakpoints_.last_del.kind,
+  EXPECT_EQ(breakpoints_.last().del.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kExec));
   target_->clear_breakpoints(dbg::BpList::kWatch);
   ASSERT_TRUE(soon([&] { return breakpoints_.clears.load() == 1; }));
-  EXPECT_EQ(breakpoints_.last_clear_kind,
+  EXPECT_EQ(breakpoints_.last().clear_kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kWatch));
-  EXPECT_EQ(breakpoints_.last_cause.client, me);
+  EXPECT_EQ(breakpoints_.last().cause.client, me);
 }
 
 TEST_F(DebugTargetRemoteTest, SymbolEditsAndLoadsGoToTheCore) {
@@ -1754,7 +1765,7 @@ TEST_F(DebugTargetRemoteTest, AnObserverIsToldWhyItCannotEditTheLists) {
   ASSERT_EQ(notes.size(), 2u);
   EXPECT_EQ(notes[0], "Breakpoint: another client controls the core");
   // The lists still show: anyone may read them.
-  breakpoints_.entries = {exec_entry(0x0038)};
+  breakpoints_.set_entries({exec_entry(0x0038)});
   ASSERT_TRUE(soon([&] {
     list_frame(*target_, true, false);
     return exec_breakpoints(*target_).size() == 1;
@@ -1762,7 +1773,7 @@ TEST_F(DebugTargetRemoteTest, AnObserverIsToldWhyItCannotEditTheLists) {
 }
 
 TEST_F(DebugTargetRemoteTest, ALostCoreLeavesNoListsToDraw) {
-  breakpoints_.entries = {exec_entry(0x0038)};
+  breakpoints_.set_entries({exec_entry(0x0038)});
   {
     std::scoped_lock const lock(devtools_.mutex);
     devtools_.symbols = {{0x4000, "screen_base"}};
@@ -1786,7 +1797,7 @@ TEST_F(DebugTargetRemoteTest, ALostCoreLeavesNoListsToDraw) {
 // Disassembly gutter sets a breakpoint on the core.
 TEST_F(DebugTargetRemoteTest, TheListWindowsDrawTheRemoteCore) {
   kcpc::Regs const regs = kcpc_fake::FakeReads::regs();
-  breakpoints_.entries = {exec_entry(0x3A5C)};
+  breakpoints_.set_entries({exec_entry(0x3A5C)});
   {
     std::scoped_lock const lock(devtools_.mutex);
     devtools_.symbols = {{0x3A5C, "core_only_symbol"},
@@ -1854,9 +1865,9 @@ TEST_F(DebugTargetRemoteTest, TheListWindowsDrawTheRemoteCore) {
     }
   }
   ASSERT_TRUE(hit) << "no click on the gutter sent a BP_ADD";
-  EXPECT_EQ(breakpoints_.last_entry.kind,
+  EXPECT_EQ(breakpoints_.last().entry.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kExec));
-  EXPECT_EQ(breakpoints_.last_cause.client, session_.status().client_id);
+  EXPECT_EQ(breakpoints_.last().cause.client, session_.status().client_id);
   EXPECT_EQ(z80_breakpoints_snapshot().size(), 1u)
       << "the click changed this process's own list";
   g_symfile.clear();
@@ -1864,9 +1875,12 @@ TEST_F(DebugTargetRemoteTest, TheListWindowsDrawTheRemoteCore) {
 }
 
 TEST_F(DebugTargetRemoteTest, TheTextIpcListsAndEditsTheLists) {
-  breakpoints_.entries = {exec_entry(0x0038)};
-  breakpoints_.entries[0].hit_count = 4;
-  breakpoints_.entries[0].condition = "a = 1";
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    breakpoints_.entries = {exec_entry(0x0038)};
+    breakpoints_.entries[0].hit_count = 4;
+    breakpoints_.entries[0].condition = "a = 1";
+  }
   {
     std::scoped_lock const lock(devtools_.mutex);
     devtools_.symbols = {{0x4000, "screen_base"}};
@@ -1881,19 +1895,19 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcListsAndEditsTheLists) {
   EXPECT_EQ(ipc({"bp", "add", "0x1234", "pass", "2", "if", "b", "=", "3"})
                 .rfind("OK", 0),
             0u);
-  EXPECT_EQ(breakpoints_.last_entry.addr, 0x1234);
-  EXPECT_EQ(breakpoints_.last_entry.pass_count, 2u);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "b = 3");
+  EXPECT_EQ(breakpoints_.last().entry.addr, 0x1234);
+  EXPECT_EQ(breakpoints_.last().entry.pass_count, 2u);
+  EXPECT_EQ(breakpoints_.last().entry.condition, "b = 3");
   std::string const listed = ipc({"bp", "list"});
   EXPECT_NE(listed.find("|bp 1234 hits=0 pass=2 if b = 3"), std::string::npos)
       << listed;
   EXPECT_EQ(ipc({"bp", "del", "&1234"}), "OK\n");
-  EXPECT_EQ(breakpoints_.last_del.addr, 0x1234);
+  EXPECT_EQ(breakpoints_.last().del.addr, 0x1234);
   EXPECT_EQ(ipc({"bp", "clear"}), "OK\n");  // as the core's: exec only
-  EXPECT_EQ(breakpoints_.last_clear_kind,
+  EXPECT_EQ(breakpoints_.last().clear_kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kExec));
   EXPECT_EQ(ipc({"bp", "clear", "all"}), "OK\n");
-  EXPECT_EQ(breakpoints_.last_clear_kind, kcpc::kBpKindAll);
+  EXPECT_EQ(breakpoints_.last().clear_kind, kcpc::kBpKindAll);
   EXPECT_EQ(ipc({"bp", "add", "0x10000"}).rfind("ERR 400 usage", 0), 0u);
   // An empty condition would arm the breakpoint for every pass.
   EXPECT_EQ(ipc({"bp", "add", "1", "if"}),
@@ -1988,7 +2002,10 @@ TEST_F(DebugTargetRemoteTest, TheAddFormsKeepTheirTextUntilTheCoreTookIt) {
   ASSERT_STREQ(dt.bp_form_addr(), "1234");
   // The core refuses it (a condition it cannot parse, say).
   breakpoints_.refuse = Status::kBadPayload;
-  breakpoints_.refusal = "bad condition";
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    breakpoints_.refusal = "bad condition";
+  }
   ASSERT_TRUE(click_item(gui, dt, kBpWindow, "Add BP"));
   ASSERT_TRUE(soon([&] { return breakpoints_.adds.load() == 1; }));
   ASSERT_TRUE(settle());
@@ -2003,7 +2020,7 @@ TEST_F(DebugTargetRemoteTest, TheAddFormsKeepTheirTextUntilTheCoreTookIt) {
     return dt.bp_form_addr()[0] == '\0';
   })) << "an add the core took left the text";
   EXPECT_EQ(breakpoints_.adds.load(), 2);
-  EXPECT_EQ(breakpoints_.last_entry.addr, 0x1234);
+  EXPECT_EQ(breakpoints_.last().entry.addr, 0x1234);
 
   // The Symbols window's Add, refused, keeps the name.
   dt.toggle_window("breakpoints");
@@ -2041,8 +2058,11 @@ TEST_F(DebugTargetRemoteTest, DeletingOneOfTwoWatchpointsAtAnAddressSaysSo) {
   wp.access = kcpc::kBpAccessRead;
   wp.addr = 0xBE80;
   wp.len_or_mask = 1;
-  breakpoints_.entries = {wp, wp};  // as the core's `wp add` twice
-  breakpoints_.entries[1].len_or_mask = 2;
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    breakpoints_.entries = {wp, wp};  // as the core's `wp add` twice
+    breakpoints_.entries[1].len_or_mask = 2;
+  }
   run_.paused = true;
   ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<std::string> notes;
@@ -2063,7 +2083,10 @@ TEST_F(DebugTargetRemoteTest, DeletingOneOfTwoWatchpointsAtAnAddressSaysSo) {
   EXPECT_NE(notes[0].find("deleted all 2 watchpoints at &BE80"),
             std::string::npos)
       << notes[0];
-  EXPECT_TRUE(breakpoints_.entries.empty());
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    EXPECT_TRUE(breakpoints_.entries.empty());
+  }
 }
 
 // Item 4: the windows can tell "not read yet", "the read failed" and "the
@@ -2151,9 +2174,9 @@ TEST_F(DebugTargetRemoteTest, AnOwnEditCostsOneRead) {
   }));
   kcpc::Event changed;
   changed.opcode = Opcode::kEvtBreakpointsChanged;
-  changed.generation = breakpoints_.generation;
-  changed.cause_client = breakpoints_.last_cause.client;
-  changed.cause_request = breakpoints_.last_cause.request;
+  changed.generation = breakpoints_.generation.load();
+  changed.cause_client = breakpoints_.last().cause.client;
+  changed.cause_request = breakpoints_.last().cause.request;
   server_.post(changed);
   // Events arrive in order: once a later EVT_RESUMED has reached the
   // session (which counts it; the lists ignore it), the edit's event has
@@ -2190,13 +2213,13 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcSpeaksTheCoresGrammar) {
   EXPECT_EQ(ipc({"bp", "add", "0x1234", "if", "b", "=", "3", "pass", "2"})
                 .rfind("OK", 0),
             0u);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "b = 3");
-  EXPECT_EQ(breakpoints_.last_entry.pass_count, 2u);
+  EXPECT_EQ(breakpoints_.last().entry.condition, "b = 3");
+  EXPECT_EQ(breakpoints_.last().entry.pass_count, 2u);
   EXPECT_EQ(ipc({"bp", "add", "0x2000", "PASS", "4", "IF", "a", "=", "1"})
                 .rfind("OK", 0),
             0u);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "a = 1");
-  EXPECT_EQ(breakpoints_.last_entry.pass_count, 4u);
+  EXPECT_EQ(breakpoints_.last().entry.condition, "a = 1");
+  EXPECT_EQ(breakpoints_.last().entry.pass_count, 4u);
   EXPECT_EQ(ipc({"bp", "add", "0x2100", "pass", "x"}), "ERR 400 bad-args\n");
 
   // sym lookup: an address first, as the core does ("beef" is &BEEF).
@@ -2220,43 +2243,43 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcSpeaksTheCoresGrammar) {
 
   // Watchpoints and I/O breakpoints, in the core's grammar.
   EXPECT_EQ(ipc({"wp", "add", "0xBE80", "2", "w"}).rfind("OK", 0), 0u);
-  EXPECT_EQ(breakpoints_.last_entry.kind,
+  EXPECT_EQ(breakpoints_.last().entry.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kWatch));
-  EXPECT_EQ(breakpoints_.last_entry.len_or_mask, 2);
-  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessWrite);
+  EXPECT_EQ(breakpoints_.last().entry.len_or_mask, 2);
+  EXPECT_EQ(breakpoints_.last().entry.access, kcpc::kBpAccessWrite);
   EXPECT_EQ(ipc({"wp", "add", "0xC000", "if", "a", "=", "1", "pass", "3"})
                 .rfind("OK", 0),
             0u);
-  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessBoth);
-  EXPECT_EQ(breakpoints_.last_entry.len_or_mask, 1);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "a = 1");
-  EXPECT_EQ(breakpoints_.last_entry.pass_count, 3u);
+  EXPECT_EQ(breakpoints_.last().entry.access, kcpc::kBpAccessBoth);
+  EXPECT_EQ(breakpoints_.last().entry.len_or_mask, 1);
+  EXPECT_EQ(breakpoints_.last().entry.condition, "a = 1");
+  EXPECT_EQ(breakpoints_.last().entry.pass_count, 3u);
   EXPECT_EQ(ipc({"iobp", "add", "BCXX", "out"}).rfind("OK", 0), 0u);
-  EXPECT_EQ(breakpoints_.last_entry.kind,
+  EXPECT_EQ(breakpoints_.last().entry.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kIo));
-  EXPECT_EQ(breakpoints_.last_entry.addr, 0xBC00);
-  EXPECT_EQ(breakpoints_.last_entry.len_or_mask, 0xFF00);
-  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessWrite);
+  EXPECT_EQ(breakpoints_.last().entry.addr, 0xBC00);
+  EXPECT_EQ(breakpoints_.last().entry.len_or_mask, 0xFF00);
+  EXPECT_EQ(breakpoints_.last().entry.access, kcpc::kBpAccessWrite);
   EXPECT_EQ(ipc({"iobp", "add", "0xF400", "0xFF00", "in", "if", "a", "=", "1"})
                 .rfind("OK", 0),
             0u);
-  EXPECT_EQ(breakpoints_.last_entry.access, kcpc::kBpAccessRead);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "a = 1");
+  EXPECT_EQ(breakpoints_.last().entry.access, kcpc::kBpAccessRead);
+  EXPECT_EQ(breakpoints_.last().entry.condition, "a = 1");
   std::string const listed = ipc({"bp", "list"});
   EXPECT_NE(listed.find("|wp BE80 len=2 w "), std::string::npos) << listed;
   EXPECT_NE(listed.find("|io BC00 mask=FF00 w "), std::string::npos) << listed;
   EXPECT_EQ(ipc({"wp", "del", "0xBE80"}), "OK\n");
-  EXPECT_EQ(breakpoints_.last_del.kind,
+  EXPECT_EQ(breakpoints_.last().del.kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kWatch));
   EXPECT_EQ(ipc({"iobp", "del", "BCXX"}), "OK\n");
-  EXPECT_EQ(breakpoints_.last_del.len_or_mask, 0xFF00);
+  EXPECT_EQ(breakpoints_.last().del.len_or_mask, 0xFF00);
   EXPECT_EQ(ipc({"iobp", "del", "0xF400", "0xFF00"}), "OK\n");
-  EXPECT_EQ(breakpoints_.last_del.addr, 0xF400);
+  EXPECT_EQ(breakpoints_.last().del.addr, 0xF400);
   EXPECT_EQ(ipc({"wp", "clear"}), "OK\n");
-  EXPECT_EQ(breakpoints_.last_clear_kind,
+  EXPECT_EQ(breakpoints_.last().clear_kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kWatch));
   EXPECT_EQ(ipc({"iobp", "clear"}), "OK\n");
-  EXPECT_EQ(breakpoints_.last_clear_kind,
+  EXPECT_EQ(breakpoints_.last().clear_kind,
             static_cast<std::uint8_t>(kcpc::BpKind::kIo));
   std::string const state = ipc({"state"});
   EXPECT_NE(state.find(" bp_list=ok sym_list=ok"), std::string::npos) << state;
@@ -2284,7 +2307,10 @@ TEST_F(DebugTargetRemoteTest, AFormsOutcomeOutlivesOtherEdits) {
   ASSERT_TRUE(start_session()) << session_.status().why;
   ASSERT_TRUE(soon([&] { return bps_known(*target_); }));
   breakpoints_.refuse = Status::kBadPayload;
-  breakpoints_.refusal = "bad condition";
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    breakpoints_.refusal = "bad condition";
+  }
   std::string error;
   dbg::EditTicket ticket = 0;
   ASSERT_TRUE(target_->add_breakpoint_cond(0x4000, "?", 0, error, ticket));
@@ -2328,7 +2354,7 @@ TEST_F(DebugTargetRemoteTest, DeletingAnAbsentEntryIsNotFound) {
   ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<std::string> notes;
   target_->set_notify([&notes](const std::string& n) { notes.push_back(n); });
-  std::uint64_t const generation = breakpoints_.generation;
+  std::uint64_t const generation = breakpoints_.generation.load();
   target_->del_breakpoint(0x1234);
   ASSERT_TRUE(soon([&] { return breakpoints_.dels.load() == 1; }));
   ASSERT_TRUE(settle());
@@ -2337,7 +2363,7 @@ TEST_F(DebugTargetRemoteTest, DeletingAnAbsentEntryIsNotFound) {
   EXPECT_EQ(notes[0], "Breakpoint: no such breakpoint");
   EXPECT_EQ(remote::debug_ipc(*target_, {"bp", "del", "0x1234"}),
             "ERR 409 no such breakpoint\n");
-  EXPECT_EQ(breakpoints_.generation, generation);
+  EXPECT_EQ(breakpoints_.generation.load(), generation);
 }
 
 // H, I, J, L: one number syntax, strict words, a parseable state line, and
@@ -2352,7 +2378,7 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcGrammarEdges) {
   EXPECT_EQ(ipc({"sym", "add", "beef", "x"}), "OK\n");
   EXPECT_EQ(ipc({"sym", "lookup", "x"}), "OK BEEF\n");
   EXPECT_EQ(ipc({"poke", "010", "1"}), "OK\n");
-  EXPECT_EQ(writes_.last_write.addr, 8u) << "010 is octal, as in the core";
+  EXPECT_EQ(writes_.last().write.addr, 8u) << "010 is octal, as in the core";
   // I: a word after `clear` that is not `all` is a mistake.
   EXPECT_EQ(ipc({"bp", "clear", "al"}).rfind("ERR 400 usage", 0), 0u);
   EXPECT_EQ(ipc({"wp", "clear", "all"}).rfind("ERR 400 usage", 0), 0u);
@@ -2363,12 +2389,12 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcGrammarEdges) {
       << "as the core answers";
   EXPECT_EQ(ipc({"bp", "add", "0x102", "if", "a", "=", "pass"}).rfind("OK", 0),
             0u);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "a = pass")
+  EXPECT_EQ(breakpoints_.last().entry.condition, "a = pass")
       << "a last `pass` without a number is the expression's";
   EXPECT_EQ(ipc({"bp", "add", "0x103", "if", "a", "=", "1", "if", "b"})
                 .rfind("OK", 0),
             0u);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "a = 1 b");
+  EXPECT_EQ(breakpoints_.last().entry.condition, "a = 1 b");
   EXPECT_EQ(ipc({"bp", "add", "0x104", "pass"}), "ERR 400 bad-args\n")
       << "stricter than the core: a word it would ignore";
   EXPECT_EQ(ipc({"bp", "add", "0x105", "pass", "2147483648"}),
@@ -2448,15 +2474,21 @@ bool copy_current(
 
 TEST_F(DebugTargetRemoteTest,
        AnAddOverAnEntryInACurrentCopySaysWhatItReplaced) {
-  breakpoints_.entries = {exec_entry(0x0038)};
-  breakpoints_.entries[0].condition = "a = 1";
-  breakpoints_.entries[0].pass_count = 3;
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    breakpoints_.entries = {exec_entry(0x0038)};
+    breakpoints_.entries[0].condition = "a = 1";
+    breakpoints_.entries[0].pass_count = 3;
+  }
   kcpc::BpEntry wp;
   wp.kind = static_cast<std::uint8_t>(kcpc::BpKind::kWatch);
   wp.access = kcpc::kBpAccessRead;
   wp.addr = 0xBE80;
   wp.len_or_mask = 1;
-  breakpoints_.entries.push_back(wp);
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    breakpoints_.entries.push_back(wp);
+  }
   run_.paused = true;
   ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<std::string> notes;
@@ -2473,7 +2505,10 @@ TEST_F(DebugTargetRemoteTest,
   ASSERT_EQ(notes.size(), 1u);
   EXPECT_EQ(notes[0],
             "Breakpoint: replaced the breakpoint at &0038 (if a = 1, pass 3)");
-  EXPECT_EQ(breakpoints_.entries.back().condition, "b = 2");
+  {
+    std::scoped_lock const lock(breakpoints_.mutex);
+    EXPECT_EQ(breakpoints_.entries.back().condition, "b = 2");
+  }
   // The text IPC says so too, for a watchpoint as well.
   ASSERT_TRUE(copy_current(*target_, [](const remote::DebugLists& l) {
     return !l.bps.empty() && l.bps[0].condition_str == "b = 2";
@@ -2488,7 +2523,7 @@ TEST_F(DebugTargetRemoteTest,
 }
 
 TEST_F(DebugTargetRemoteTest, AnAddWhereACurrentCopyShowsNoneIsPlain) {
-  breakpoints_.entries = {exec_entry(0x0038)};
+  breakpoints_.set_entries({exec_entry(0x0038)});
   run_.paused = true;
   ASSERT_TRUE(start_session()) << session_.status().why;
   std::vector<std::string> notes;
@@ -2510,7 +2545,7 @@ TEST_F(DebugTargetRemoteTest, AnAddWhereACurrentCopyShowsNoneIsPlain) {
 // with the hedge, whether the copy shows the name or not.
 TEST_F(DebugTargetRemoteTest, AnAddOverACopyThatIsNotCurrentIsHedged) {
   using Note = remote::DebugTarget::AddNote;
-  breakpoints_.entries = {exec_entry(0x0038)};
+  breakpoints_.set_entries({exec_entry(0x0038)});
   run_.paused = true;
   list_gate_.close();  // never read
   ASSERT_TRUE(start_session()) << session_.status().why;
@@ -2532,8 +2567,16 @@ TEST_F(DebugTargetRemoteTest, AnAddOverACopyThatIsNotCurrentIsHedged) {
             "Breakpoint: if the core held a breakpoint at &4000, this "
             "replaced it");
 
+  // idle() alone can see the gap between the edit reply and the read
+  // it scheduled. Wait for the copy of the generation we actually edited.
+  const auto caught_up = [&] {
+    const auto expected = breakpoints_.generation.load();
+    return copy_current(*target_, [expected](const remote::DebugLists& list) {
+      return list.core_generation == expected;
+    });
+  };
   // An own edit on its way (held at the core).
-  ASSERT_TRUE(copy_current(*target_));
+  ASSERT_TRUE(caught_up());
   add_gate_.close();
   AddResult const held = add_exec(*target_, 0x5000);
   ASSERT_TRUE(soon([&] { return add_gate_.someone_waiting(); }));
@@ -2546,8 +2589,7 @@ TEST_F(DebugTargetRemoteTest, AnAddOverACopyThatIsNotCurrentIsHedged) {
   // Wait for both adds in the copy. Hold the delete itself before closing
   // the list gate: otherwise a late refresh from an add can block the only
   // connection ahead of the delete we are waiting for.
-  ASSERT_TRUE(copy_current(
-      *target_, [](const remote::DebugLists& l) { return l.bps.size() == 4; }));
+  ASSERT_TRUE(caught_up());
   del_gate_.close();
   target_->del_breakpoint(0x5000);
   ASSERT_TRUE(soon([&] { return del_gate_.someone_waiting(); }));
@@ -2557,12 +2599,14 @@ TEST_F(DebugTargetRemoteTest, AnAddOverACopyThatIsNotCurrentIsHedged) {
     list_frame(*target_, true, false);
     return breakpoints_.dels.load() == 1 && list_gate_.someone_waiting();
   }));
-  EXPECT_EQ(add_exec(*target_, 0x0038).note, Note::kMayHaveReplaced)
+  const auto replacement = add_exec(*target_, 0x0038);
+  EXPECT_EQ(replacement.note, Note::kMayHaveReplaced)
       << "an own delete answered, not read back";
   list_gate_.open();
+  ASSERT_TRUE(target_->wait_action(replacement.ticket, kWaitMs, e));
 
   // Somebody else's change announced, not read yet.
-  ASSERT_TRUE(copy_current(*target_));
+  ASSERT_TRUE(caught_up());
   list_gate_.close();
   kcpc::Cause none;
   std::uint64_t generation = 0;
@@ -2571,12 +2615,14 @@ TEST_F(DebugTargetRemoteTest, AnAddOverACopyThatIsNotCurrentIsHedged) {
     list_frame(*target_, true, false);
     return list_gate_.someone_waiting();
   }));
-  EXPECT_EQ(add_exec(*target_, 0x7000).note, Note::kMayHaveReplaced)
+  const auto addition = add_exec(*target_, 0x7000);
+  EXPECT_EQ(addition.note, Note::kMayHaveReplaced)
       << "a foreign change announced, even with the name absent in the copy";
   list_gate_.open();
+  ASSERT_TRUE(target_->wait_action(addition.ticket, kWaitMs, e));
 
   // Reads failing.
-  ASSERT_TRUE(copy_current(*target_));
+  ASSERT_TRUE(caught_up());
   bp_list_refuse_ = Status::kBusy;
   breakpoints_.changed(server_, none, generation);
   ASSERT_TRUE(soon([&] {

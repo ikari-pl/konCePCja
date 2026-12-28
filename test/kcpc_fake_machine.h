@@ -89,8 +89,9 @@ struct FakeReads {
     };
     c.mem_read = [this](const kcpc::MemReadRequest& request, kcpc::Stamp& stamp,
                         std::uint8_t* dst) {
+      std::scoped_lock const lock(mutex);
+      last_ = request;
       mem_reads.fetch_add(1);
-      last = request;
       if (refuse != Status::kOk) return refuse.load();
       if (!kcpc::mem_range_ok(request.addr, request.len, kSize)) {
         return Status::kOutOfRange;
@@ -104,18 +105,30 @@ struct FakeReads {
   std::vector<std::uint8_t> memory;
   std::atomic<Status> refuse{Status::kOk};
   std::atomic<int> mem_reads{0};
-  kcpc::MemReadRequest last;  // written on the one reader thread of a test
+  mutable std::mutex mutex;
+  kcpc::MemReadRequest last() const {
+    std::scoped_lock const lock(mutex);
+    return last_;
+  }
+
+ private:
+  kcpc::MemReadRequest last_;
 };
 
+// A reply on a socket does not synchronize C++ memory. Take the same
+// lock as the server callback to copy its record, including strings and
+// vectors. Never hold it while waiting for the server to reply.
+//
 // A machine that can be written: it records what the server handed it.
 struct FakeWrites {
   void attach(kcpc::ServerConfig& c) {
     c.regs_set = [this](std::uint32_t mask, const kcpc::Regs& values,
                         kcpc::Stamp& stamp, kcpc::Regs& after) {
+      std::scoped_lock const lock(mutex);
       regs_sets.fetch_add(1);
       if (refuse != Status::kOk) return refuse.load();
-      last_mask = mask;
-      last_regs = values;
+      last_.mask = mask;
+      last_.regs = values;
       stamp = {90, true};
       after = FakeReads::regs();
       after.hl = values.hl;
@@ -124,14 +137,15 @@ struct FakeWrites {
     c.mem_write = [this](const kcpc::MemWriteRequest& request,
                          const std::uint8_t* data, std::size_t len,
                          kcpc::Stamp& stamp) {
+      std::scoped_lock const lock(mutex);
       mem_writes.fetch_add(1);
       if (refuse != Status::kOk) return refuse.load();
       if (!kcpc::mem_range_ok(request.addr, static_cast<std::uint32_t>(len),
                               FakeReads::kSize)) {
         return Status::kOutOfRange;
       }
-      last_write = request;
-      written.assign(data, data + len);
+      last_.write = request;
+      last_.written.assign(data, data + len);
       stamp = {91, false};
       return Status::kOk;
     };
@@ -140,11 +154,20 @@ struct FakeWrites {
   std::atomic<Status> refuse{Status::kOk};
   std::atomic<int> regs_sets{0};
   std::atomic<int> mem_writes{0};
-  // Written on the controller's reader thread, read after its reply.
-  std::uint32_t last_mask = 0;
-  kcpc::Regs last_regs;
-  kcpc::MemWriteRequest last_write;
-  std::vector<std::uint8_t> written;
+  mutable std::mutex mutex;
+  struct Record {
+    std::uint32_t mask = 0;
+    kcpc::Regs regs;
+    kcpc::MemWriteRequest write;
+    std::vector<std::uint8_t> written;
+  };
+  Record last() const {
+    std::scoped_lock const lock(mutex);
+    return last_;
+  }
+
+ private:
+  Record last_{};
 };
 
 // Run control that records what the server handed it. A request can be made
@@ -159,8 +182,11 @@ struct FakeRun {
       return Status::kOk;
     };
     c.pause = [this, &server](const kcpc::Cause& cause, kcpc::Stamp& stamp) {
-      pauses.fetch_add(1);
-      last_cause = cause;
+      {
+        std::scoped_lock const lock(mutex);
+        last_.cause = cause;
+        pauses.fetch_add(1);
+      }
       if (refuse != Status::kOk) return refuse.load();
       paused = true;
       if (post_from_request) {
@@ -181,8 +207,7 @@ struct FakeRun {
       return Status::kOk;
     };
     c.run = [this](const kcpc::Cause& cause, kcpc::Stamp& stamp) {
-      runs.fetch_add(1);
-      last_cause = cause;
+      note_run(cause);
       if (refuse != Status::kOk) return refuse.load();
       paused = false;
       stamp = {57, false};
@@ -190,17 +215,19 @@ struct FakeRun {
     };
     c.reset = [this](const kcpc::Cause& cause, bool stay_paused,
                      kcpc::Stamp& stamp) {
+      std::scoped_lock const lock(mutex);
       resets.fetch_add(1);
-      last_cause = cause;
-      last_stay_paused = stay_paused;
+      last_.cause = cause;
+      last_.stay_paused = stay_paused;
       if (refuse != Status::kOk) return refuse.load();
       stamp = {58, stay_paused};
       return Status::kOk;
     };
     c.step = [this](const kcpc::Cause& cause, const kcpc::StepRequest& step) {
+      std::scoped_lock const lock(mutex);
       steps.fetch_add(1);
-      last_cause = cause;
-      last_step = step;
+      last_.cause = cause;
+      last_.step = step;
       return refuse.load();
     };
   }
@@ -218,10 +245,24 @@ struct FakeRun {
   std::atomic<int> runs{0};
   std::atomic<int> resets{0};
   std::atomic<int> steps{0};
-  // Written on the controller's reader thread, read after its reply.
-  kcpc::Cause last_cause;
-  bool last_stay_paused = false;
-  kcpc::StepRequest last_step;
+  void note_run(const kcpc::Cause& cause) {
+    std::scoped_lock const lock(mutex);
+    last_.cause = cause;
+    runs.fetch_add(1);
+  }
+  mutable std::mutex mutex;
+  struct Record {
+    kcpc::Cause cause;
+    bool stay_paused = false;
+    kcpc::StepRequest step;
+  };
+  Record last() const {
+    std::scoped_lock const lock(mutex);
+    return last_;
+  }
+
+ private:
+  Record last_{};
 };
 
 // The breakpoint lists of a machine that records what the server handed it.
@@ -230,6 +271,7 @@ struct FakeRun {
 struct FakeBreakpoints {
   void attach(kcpc::ServerConfig& c, kcpc::Server& server) {
     c.bp_list = [this](std::uint64_t& out, std::vector<kcpc::BpEntry>& list) {
+      std::scoped_lock const lock(mutex);
       lists.fetch_add(1);
       out = generation;
       list = entries;
@@ -238,9 +280,10 @@ struct FakeBreakpoints {
     c.bp_add = [this, &server](const kcpc::Cause& cause,
                                const kcpc::BpEntry& entry, std::uint64_t& out,
                                std::string& message) {
+      std::scoped_lock const lock(mutex);
       adds.fetch_add(1);
-      last_cause = cause;
-      last_entry = entry;
+      last_.cause = cause;
+      last_.entry = entry;
       if (refuse != Status::kOk) {
         message = refusal;
         return refuse.load();
@@ -261,9 +304,10 @@ struct FakeBreakpoints {
     c.bp_del = [this, &server](const kcpc::Cause& cause,
                                const kcpc::BpDelRequest& del,
                                std::uint64_t& out) {
+      std::scoped_lock const lock(mutex);
       dels.fetch_add(1);
-      last_cause = cause;
-      last_del = del;
+      last_.cause = cause;
+      last_.del = del;
       if (refuse != Status::kOk) return refuse.load();
       // The entry of that name goes, as on the core (an I/O entry is named
       // by its mask too).
@@ -288,9 +332,10 @@ struct FakeBreakpoints {
     };
     c.bp_clear = [this, &server](const kcpc::Cause& cause, std::uint8_t kind,
                                  std::uint64_t& out) {
+      std::scoped_lock const lock(mutex);
       clears.fetch_add(1);
-      last_cause = cause;
-      last_clear_kind = kind;
+      last_.cause = cause;
+      last_.clear_kind = kind;
       if (kind == kcpc::kBpKindAll) {
         entries.clear();
       } else {
@@ -324,13 +369,27 @@ struct FakeBreakpoints {
   std::atomic<int> adds{0};
   std::atomic<int> dels{0};
   std::atomic<int> clears{0};
-  // Written on the controller's reader thread, read after its reply.
-  std::uint64_t generation = 40;
+  void set_entries(const std::vector<kcpc::BpEntry>& initial) {
+    std::scoped_lock const lock(mutex);
+    entries = initial;
+  }
+
+  std::atomic<std::uint64_t> generation{40};
   std::vector<kcpc::BpEntry> entries;
-  kcpc::Cause last_cause;
-  kcpc::BpEntry last_entry;
-  kcpc::BpDelRequest last_del;
-  std::uint8_t last_clear_kind = 0;
+  mutable std::mutex mutex;
+  struct Record {
+    kcpc::Cause cause;
+    kcpc::BpEntry entry;
+    kcpc::BpDelRequest del;
+    std::uint8_t clear_kind = 0;
+  };
+  Record last() const {
+    std::scoped_lock const lock(mutex);
+    return last_;
+  }
+
+ private:
+  Record last_{};
 };
 
 // A keyboard matrix, a typing queue and a mouse, and a record of what the

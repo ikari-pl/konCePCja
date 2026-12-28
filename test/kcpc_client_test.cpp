@@ -427,21 +427,21 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
   ASSERT_TRUE(client->run(stamp).ok());
   EXPECT_EQ(stamp.frame, 57U);
   ASSERT_TRUE(client->reset(true, stamp).ok());
-  EXPECT_TRUE(run_.last_stay_paused);
+  EXPECT_TRUE(run_.last().stay_paused);
   kcpc::StepRequest step;
   step.mode = static_cast<std::uint8_t>(kcpc::StepMode::kTo);
   step.addr = 0x4321;
   std::uint32_t step_id = 0;
   ASSERT_TRUE(client->step(step, step_id).ok());
-  EXPECT_EQ(run_.last_step.addr, 0x4321);
-  EXPECT_EQ(run_.last_cause.request, step_id);
+  EXPECT_EQ(run_.last().step.addr, 0x4321);
+  EXPECT_EQ(run_.last().cause.request, step_id);
 
   kcpc::RegsSetRequest set;
   set.mask = 1U << 3;  // HL
   set.regs.hl = 0xBEEF;
   kcpc::Regs after;
   ASSERT_TRUE(client->regs_set(set, stamp, after).ok());
-  EXPECT_EQ(writes_.last_mask, set.mask);
+  EXPECT_EQ(writes_.last().mask, set.mask);
   EXPECT_EQ(after.hl, 0xBEEF);
   kcpc::MemInfo mem;
   ASSERT_TRUE(client->mem_info(mem).ok());
@@ -451,7 +451,7 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
   write.addr = 0x4000;
   std::uint8_t const bytes[] = {1, 2, 3};
   ASSERT_TRUE(client->mem_write(write, bytes, sizeof bytes, stamp).ok());
-  EXPECT_EQ(writes_.written, (std::vector<std::uint8_t>{1, 2, 3}));
+  EXPECT_EQ(writes_.last().written, (std::vector<std::uint8_t>{1, 2, 3}));
   EXPECT_EQ(stamp.frame, 91U);
 
   std::uint64_t generation = 0;
@@ -467,9 +467,9 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
   kcpc::BpDelRequest del;
   del.addr = 0x1234;
   ASSERT_TRUE(client->bp_del(del, generation).ok());
-  EXPECT_EQ(breakpoints_.last_del.addr, 0x1234);
+  EXPECT_EQ(breakpoints_.last().del.addr, 0x1234);
   ASSERT_TRUE(client->bp_clear(kcpc::kBpKindAll, generation).ok());
-  EXPECT_EQ(breakpoints_.last_clear_kind, kcpc::kBpKindAll);
+  EXPECT_EQ(breakpoints_.last().clear_kind, kcpc::kBpKindAll);
 
   ASSERT_TRUE(client->key(kcpc::KeyRequest{8, 5, 1}).ok());
   kcpc::KeyMatrix rows{};

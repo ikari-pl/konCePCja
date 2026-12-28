@@ -144,8 +144,7 @@ class RemoteSessionTest : public ::testing::Test {
       // instruction): the stop is posted while the reply is made, so it
       // follows the reply on the wire.
       c.run = [this](const kcpc::Cause& cause, kcpc::Stamp& stamp) {
-        run_.runs.fetch_add(1);
-        run_.last_cause = cause;
+        run_.note_run(cause);
         kcpc::Event e;
         e.opcode = Opcode::kEvtStopped;
         e.frame = 60;
@@ -264,7 +263,7 @@ TEST_F(RemoteSessionTest, PauseAndRunReachTheCoreAsThisClient) {
   std::uint32_t const me = session_.status().client_id;
   ASSERT_TRUE(session_.call(remote::Command::kPause, kWaitMs).ok());
   EXPECT_EQ(run_.pauses.load(), 1);
-  EXPECT_EQ(run_.last_cause.client, me);
+  EXPECT_EQ(run_.last().cause.client, me);
   EXPECT_TRUE(session_.status().paused);
   ASSERT_TRUE(session_.call(remote::Command::kTogglePause, kWaitMs).ok());
   EXPECT_EQ(run_.runs.load(), 1);
