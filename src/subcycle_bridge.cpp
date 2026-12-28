@@ -1583,9 +1583,9 @@ std::vector<uint8_t>* disc_buffer(Bridge& b, uint8_t unit) {
   size_t len = 0;
   if (fdc_media_image_unit(b.machine.fdc(), unit, len) == nullptr)
     return nullptr;
-  return fdc_media_flux_scp(b.machine.fdc(), len, unit) != nullptr
-             ? &b.machine.flux_overlay(unit)
-             : (unit ? &b.media_b : &b.media);
+  if (fdc_media_flux_scp(b.machine.fdc(), len, unit) != nullptr)
+    return &b.machine.flux_overlay(unit);
+  return unit ? &b.media_b : &b.media;
 }
 
 // Around a tier bench slice: the machine as it is now, and with it the media,
@@ -3004,9 +3004,10 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   // The whole keyboard, every frame: inherits SDL, autotype, IPC and session
   // input for free — they all end in the app's published matrix.
   for (uint8_t row = 0; row < 16; ++row) {
-    uint8_t columns = rows[row];
 #ifdef KONCPC_ULTRA
-    if (b.ultra) columns = b.ultra->keys(row, columns);
+    const uint8_t columns = b.ultra ? b.ultra->keys(row, rows[row]) : rows[row];
+#else
+    const uint8_t columns = rows[row];
 #endif
     b.machine.set_key_row(row, columns);
   }

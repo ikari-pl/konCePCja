@@ -2366,14 +2366,16 @@ bool Machine::at_instruction_boundary() const {
 // NOLINTNEXTLINE(readability-make-member-function-const)
 void Machine::abandon_instruction() { z80_abandon_instruction(&zdev_); }
 
+namespace {
 // Keep the regular debugger guard for simulated devices. A live host
 // attachment can stretch WAIT beyond that between two USB packets. Allow
 // half a second at 16 MHz, still bounded if a device fails to drop WAIT.
-static int instruction_budget(const Board& board) {
+int instruction_budget(const Board& board) {
   for (int i = 0; i < board.count; ++i)
     if (!board.dev[i].state_size) return 8'000'000;
   return 4096;
 }
+}  // namespace
 
 // mutates state via a free function taking a non-const pointer.
 // NOLINTNEXTLINE(readability-make-member-function-const)
