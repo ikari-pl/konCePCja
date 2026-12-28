@@ -36,6 +36,6 @@ struct AudioScope {
 AudioScope audio_scope_view();
 void audio_scope_request();
 // Frame runner only. A null result keeps the hot audio path uninstrumented.
-subcycle::PsgTrace* audio_scope_begin();
+subcycle::PsgTrace* audio_scope_begin(uint64_t now_ms);
 void audio_scope_end(const Device* psg, bool completed);
 void audio_scope_reset();

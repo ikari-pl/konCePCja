@@ -3005,7 +3005,7 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
 
   apply_tier_policy(b);
 
-  auto* trace = audio_scope_begin();
+  auto* trace = audio_scope_begin(host_ticks_ms());
   b.machine.set_psg_trace(trace);
   // The probe stops run_frame EARLY on every candidate hit. Acknowledge the
   // hits the condition rejects and run on within this frame, or each would

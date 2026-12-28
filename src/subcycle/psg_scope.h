@@ -75,6 +75,6 @@ inline unsigned envelope_step(unsigned shape, unsigned step) {
     if (shape & 1) return up != ((shape & 2) != 0) ? 15 : 0;
     if ((shape & 2) && ((step / 16) & 1)) up = !up;
   }
-  return up ? step % 16 : 15 - step % 16;
+  return up ? step % 16 : 15 - (step % 16);
 }
 }  // namespace subcycle

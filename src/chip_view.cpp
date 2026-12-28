@@ -40,7 +40,7 @@ ChipView chip_view() {
 
 namespace {
 std::atomic<bool> g_scope_requested{false};
-unsigned g_scope_frames_left = 0;
+uint64_t g_scope_until = 0;
 uint64_t g_frame_start_tick = 0;
 AudioScope g_recording;
 std::mutex g_scope_mutex;
@@ -58,23 +58,22 @@ AudioScope audio_scope_view() {
 }
 
 void audio_scope_reset() {
-  g_scope_frames_left = 0;
+  g_scope_until = 0;
   g_frame_start_tick = 0;
   g_recording = {};
   std::scoped_lock const lock(g_scope_mutex);
   g_published = {};
 }
 
-subcycle::PsgTrace* audio_scope_begin() {
+subcycle::PsgTrace* audio_scope_begin(uint64_t now_ms) {
   if (g_scope_requested.exchange(false, std::memory_order_acq_rel)) {
-    if (!g_scope_frames_left) {
-      g_recording = {};
-      g_frame_start_tick = 0;
-    }
-    g_scope_frames_left = 15;
+    // Wall time keeps the history continuous even in an unpaced run.
+    g_scope_until = now_ms + 500;
   }
-  if (!g_scope_frames_left) return nullptr;
-  --g_scope_frames_left;
+  if (now_ms >= g_scope_until) {
+    if (g_scope_until) audio_scope_reset();
+    return nullptr;
+  }
   return &g_recording.trace;
 }
 

@@ -3963,13 +3963,13 @@ struct ScopeGrid {
   explicit ScopeGrid(float height) : h(height) {
     dl->AddRectFilled(p, {p.x + w, p.y + h}, IM_COL32(15, 20, 26, 255));
     for (int i = 1; i < 10; ++i) {
-      float const x = p.x + w * i / 10;
+      float const x = p.x + (w * i / 10);
       dl->AddLine({x, p.y}, {x, p.y + h}, kGrid);
     }
-    dl->AddLine({p.x, p.y + h / 2}, {p.x + w, p.y + h / 2}, kGrid);
+    dl->AddLine({p.x, p.y + (h / 2)}, {p.x + w, p.y + (h / 2)}, kGrid);
     ImGui::Dummy({w, h});
   }
-  float y(float v) const { return p.y + h - 4 - (h - 8) * v; }
+  float y(float v) const { return p.y + h - 4 - ((h - 8) * v); }
 };
 
 void draw_wave(const Trace& trace, unsigned ch, unsigned width, bool automatic,
@@ -4010,8 +4010,8 @@ void draw_wave(const Trace& trace, unsigned ch, unsigned width, bool automatic,
     }
     const float top = grid.y(amplitude(hi) * gain);
     const float bottom = grid.y(amplitude(lo) * gain);
-    const float x = grid.p.x + grid.w * col / columns;
-    const float right = grid.p.x + grid.w * (col + 1) / columns;
+    const float x = grid.p.x + (grid.w * col / columns);
+    const float right = grid.p.x + (grid.w * (col + 1) / columns);
     if (col == 0) prev = bottom;
     const float last = grid.y(amplitude(trace.level(first + i - 1, ch)) * gain);
     grid.dl->AddLine({x, std::min(top, prev)}, {x, std::max(bottom, prev)},
@@ -4033,7 +4033,7 @@ void draw_levels(const Trace& trace, unsigned ch) {
   for (unsigned i = 0; i < Trace::kFrames; ++i) {
     const auto b = band(i);
     if (!b.high) continue;
-    const float x = grid.p.x + i * dx;
+    const float x = grid.p.x + (i * dx);
     grid.dl->AddRectFilled({x, grid.y(b.high / 15.f) - 1},
                            {x + std::max(dx, 1.f), grid.y(b.low / 15.f) + 1},
                            kTraceColors[ch]);
@@ -4055,7 +4055,7 @@ void draw_levels(const Trace& trace, unsigned ch) {
 
 void draw_envelope(const PsgRegs& ps) {
   const unsigned shape = ps.reg[13] & 15;
-  const unsigned period = ps.reg[11] + 256u * ps.reg[12];
+  const unsigned period = ps.reg[11] + (256u * ps.reg[12]);
   const float ramp_ms = std::max(1u, period) * 0.256f;
   ImGui::Text("Shape %X    %.3f ms / ramp    Step %u", shape, ramp_ms,
               ps.env_level / 2u);
@@ -4065,7 +4065,7 @@ void draw_envelope(const PsgRegs& ps) {
   float prev = 0;
   for (unsigned i = 0; i < 64; ++i) {
     const float level = subcycle::envelope_step(shape, i) / 15.f;
-    float const x = grid.p.x + dx * i;
+    float const x = grid.p.x + (dx * i);
     float const y = grid.y(level);
     if (i) grid.dl->AddLine({x, prev}, {x, y}, gold);
     grid.dl->AddLine({x, y}, {x + dx, y}, gold, 1.5f);
@@ -4075,8 +4075,8 @@ void draw_envelope(const PsgRegs& ps) {
   const unsigned phase =
       ps.env_direction == 0
           ? 63
-          : (ps.env_attack != first_up ? 16 : 0) + ps.env_step / 2;
-  const float x = grid.p.x + (phase + .5f) * dx;
+          : (ps.env_attack != first_up ? 16 : 0) + (ps.env_step / 2);
+  const float x = grid.p.x + ((phase + .5f) * dx);
   grid.dl->AddLine({x, grid.p.y}, {x, grid.p.y + grid.h}, IM_COL32_WHITE);
   grid.dl->AddCircleFilled({x, grid.y((ps.env_level / 2) / 15.f)}, 3.f,
                            IM_COL32_WHITE);

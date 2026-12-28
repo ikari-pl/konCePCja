@@ -128,7 +128,8 @@ TEST(PsgTrace, AllEnvelopeShapesFollowTheDevice) {
 TEST(PsgTrace, CaptureSleepsWhenTheWindowCloses) {
   audio_scope_reset();
   audio_scope_request();
-  for (int i = 0; i < 15; ++i) EXPECT_NE(nullptr, audio_scope_begin());
-  EXPECT_EQ(nullptr, audio_scope_begin());
+  EXPECT_NE(nullptr, audio_scope_begin(100));
+  EXPECT_NE(nullptr, audio_scope_begin(599));
+  EXPECT_EQ(nullptr, audio_scope_begin(600));
   audio_scope_reset();
 }
