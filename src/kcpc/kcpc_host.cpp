@@ -1465,6 +1465,10 @@ Status kcpc_host_media_eject(std::uint32_t client, std::uint32_t request,
       return Status::kOk;
     }
     bool const drive_a = slot == kcpc::MediaSlot::kDriveA;
+    if (!drive_takes_image(drive_a ? 0 : 1)) {
+      message = "drive is disabled or reserved for hardware";
+      return Status::kBadPayload;
+    }
     dsk_eject(drive_a ? &driveA : &driveB);
     // The machine's half now, before the slot forgets its file: that is
     // where a disc with unsaved writes is written back to.
@@ -1504,16 +1508,15 @@ Status kcpc_host_media_info(kcpc::MediaInfo& info) {
     const Device* fdc = machine->fdc();
     std::uint8_t const unit = info.slot;
     if (fdc_media_present_unit(fdc, unit) == 0) return Status::kOk;
-    // What ST3's WP line says: no image the FDC can write to (a flux
-    // dump without an overlay).
+    // Includes read-only flux and the physical drive write policy.
     std::size_t len = 0;
-    if (fdc_media_image_unit(fdc, unit, len) == nullptr) {
+    if (!fdc_media_writable_unit(fdc, unit)) {
       flags |= kcpc::kMediaFlagWriteProtected;
     }
     if (fdc_media_dirty_unit(fdc, unit) != 0) {
       flags |= kcpc::kMediaFlagUnsaved;
     }
-    if (unit == 0 && fdc_media_flux_scp(fdc, len) != nullptr) {
+    if (fdc_media_flux_scp(fdc, len, unit) != nullptr) {
       flags |= kcpc::kMediaFlagFlux;
     }
     return Status::kOk;

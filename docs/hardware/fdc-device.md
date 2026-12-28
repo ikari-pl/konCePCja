@@ -13,6 +13,15 @@ buffer** attached with `fdc_attach_disk()` — live wiring in the
 `mem_attach_expansion` sense: it persists across reset and save/load and is
 never serialized.
 
+An [optional Ultra backend](../../INSTALL.md#choosing-floppy-drives-a-and-b)
+can attach either logical unit to a physical DD drive in place of its image.
+The 765 runs the guest command and byte phases. Its live external callback
+handles SENSE DRIVE STATUS, READ ID and a complete 512-byte MFM sector or
+FORMAT TRACK descriptor. A partial write or format never reaches the drive.
+SENSE selects without reading an ID so blank media can still be formatted.
+The motor latch falling edge requests power off. Reset and snapshot load
+disarm the external callbacks. No saved state can grant write access.
+
 ---
 
 ## 1. Role and bus position

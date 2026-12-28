@@ -104,9 +104,11 @@ class Machine {
   // The same, in a buffer FORMAT may make longer. It has to stay where it is.
   bool insert_disk(std::vector<uint8_t>& dsk, uint8_t unit = 0);
   bool disk_dirty() const;
-  bool insert_flux(const uint8_t* scp, size_t len);
-  // The image a flux disc in drive A takes its writes in.
-  std::vector<uint8_t>& flux_overlay() { return flux_dsk_; }
+  bool insert_flux(const uint8_t* scp, size_t len, uint8_t unit = 0);
+  // The image a flux disc takes its writes in.
+  std::vector<uint8_t>& flux_overlay(uint8_t unit = 0) {
+    return flux_dsk_[unit & 1];
+  }
   void eject_disk(uint8_t unit = 0);
 
   // The cassette deck (caller-owned CDT; live wiring). The firmware owns the
@@ -171,7 +173,8 @@ class Machine {
   // save_devices() returns for the board as it is now wired.
   // `skip_unplugged` (the .SNA KCDV chunk) leaves out every peripheral that
   // is not plugged in; load_devices leaves a device the blob has no record
-  // for exactly as it is.
+  // for exactly as it is. Live host attachments have no serialization
+  // callbacks and disconnect on successful load.
   std::vector<uint8_t> save_devices(bool skip_unplugged = false) const;
   bool load_devices(const std::vector<uint8_t>& blob,
                     std::string* why = nullptr);
@@ -616,7 +619,7 @@ class Machine {
   // Writable-flux DSK overlay (Stage 2): synthesized from the SCP at insert and
   // owned here, it is the FDC's mutable `image`; the caller's SCP stays the
   // pristine source. Empty when drive A holds a DSK or a read-only flux dump.
-  std::vector<uint8_t> flux_dsk_;
+  std::vector<uint8_t> flux_dsk_[2];
   Device gdev_{}, cdev_{}, pdev_{}, sdev_{}, mdev_{}, vdev_{}, zdev_{}, fdev_{},
       prdev_{}, tdev_{}, prtdev_{}, addev_{}, mfdev_{}, axdev_{}, swdev_{},
       sfdev_{}, m4dev_{}, adev_{}, rsdev_{}, pldev_{}, lgdev_{};

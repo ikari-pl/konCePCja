@@ -125,6 +125,9 @@ std::string disk_format_drive(char drive_letter,
     return "invalid drive letter: " + std::string(1, drive_letter);
   }
 
+  if (!drive_takes_image(unit))
+    return "drive is disabled or reserved for hardware";
+
   int const idx = disk_format_index_by_name(format_name);
   if (idx < 0) {
     return "unknown format: " + format_name;

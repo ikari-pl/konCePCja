@@ -24,6 +24,7 @@
 #include "disk_format.h"
 #include "disk_sector_editor.h"
 #include "flux_save.h"
+#include "hw/fdc.h"
 #include "hw_views.h"
 #include "ipc_args_testable.h"
 #include "ipc_commands.h"
@@ -100,6 +101,25 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
     resp << "\n";
     return resp.str();
   }
+  // Helper: resolve drive letter to unit (0=A, 1=B) or -1.
+  auto resolve_unit = [&](const std::string& letter) -> int {
+    if (letter.empty()) return -1;
+    char const c =
+        static_cast<char>(std::toupper(static_cast<unsigned char>(letter[0])));
+    if (c == 'A') return 0;
+    if (c == 'B') return 1;
+    return -1;
+  };
+  // These tools edit the host's image. Only the guest 765 path can
+  // request a physical write, including a format.
+  if (parts[1] != "new" && parts[1] != "status") {
+    const size_t drive_arg = parts[1] == "sector" ? 3 : 2;
+    if (parts.size() > drive_arg) {
+      const int unit = resolve_unit(parts[drive_arg]);
+      if (unit >= 0 && !drive_takes_image(unit))
+        return "ERR 409 drive is disabled or reserved for hardware\n";
+    }
+  }
   if (parts[1] == "format") {
     if (parts.size() < 4)
       return "ERR 400 usage: disk format <A|B> <format_name>\n";
@@ -139,15 +159,6 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
     if (!err.empty()) return "ERR " + err + "\n";
     return "OK\n";
   }
-  // Helper: resolve drive letter to unit (0=A, 1=B) or -1.
-  auto resolve_unit = [&](const std::string& letter) -> int {
-    if (letter.empty()) return -1;
-    char const c =
-        static_cast<char>(std::toupper(static_cast<unsigned char>(letter[0])));
-    if (c == 'A') return 0;
-    if (c == 'B') return 1;
-    return -1;
-  };
   auto disk_caps = [&](int unit) -> FluxSaveCaps {
     if (subcycle_bridge_active()) return flux_save_caps(unit);
     FluxSaveCaps caps;
@@ -464,7 +475,12 @@ std::string cmd_disk(const Words& parts, const std::string& /*line*/) {
     // idle so caps match the disc the agent thinks is mounted.
     subcycle_bridge_apply_pending_media();
     const FluxSaveCaps caps = disk_caps(unit);
+    const auto* fdc = subcycle_bridge_fdc();
+    const bool external =
+        !drive_takes_image(unit) && fdc && fdc_media_present_unit(fdc, unit);
     lease.restore_run_state();
+    if (external)
+      return "OK present=1 backing=physical can_dsk=0 can_scp=0 can_hfe=0\n";
     const char* backing = "empty";
     if (caps.present) backing = caps.can_scp ? "flux" : "sector";
     std::ostringstream resp;

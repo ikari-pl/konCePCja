@@ -18,11 +18,13 @@ FILE* extractFile(const std::string& zipfile, const std::string& filename,
                   const std::string& ext);
 
 // The dotted extension list a slot accepts (e.g. ".dsk.ipf.raw.scp.hfe.a2r"
-// for drive A — flux containers are drive-A-only, side-0/drive-A flux
-// capture). THE single source of truth for what each slot loads: the loader
-// dispatch, the zip prefilter, the drag-&-drop routing and its drift-guard
-// test all consume this. Add a format here, not at the call sites.
+// for drive A, with optional HFE/SCP on drive B). THE single source of truth
+// for what each slot loads: the loader dispatch, the zip prefilter, the
+// drag-&-drop routing and its drift-guard test all consume this. Add a format
+// here, not at the call sites.
 std::string drive_extensions(DRIVE drive);
+bool drive_takes_image(uint8_t unit);
+bool drive_takes_flux(uint8_t unit);
 
 // The lowercase extension that says what `path` is: its own, or for a .zip that
 // of the first member any slot takes (".zip" when it holds none).

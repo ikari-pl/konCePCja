@@ -38,6 +38,8 @@ typedef struct Device {
 
   /* Serialization of LOGICAL state only (never raw pointers); blob begins with
    * a 1-byte format version. `state_size` bytes round-trip through save/load.
+   * Live host attachments leave all three callbacks null and disconnect
+   * on reset. They are never saved or restored from a state file.
    */
   size_t (*state_size)(const void* self);
   void (*save)(const void* self, void* buf);

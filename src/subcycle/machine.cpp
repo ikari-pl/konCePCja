@@ -178,28 +178,30 @@ bool Machine::insert_disk(std::vector<uint8_t>& dsk, uint8_t unit) {
 
 bool Machine::disk_dirty() const { return fdc_media_dirty(&fdev_) != 0; }
 
-bool Machine::insert_flux(const uint8_t* scp, size_t len) {
+bool Machine::insert_flux(const uint8_t* scp, size_t len, uint8_t unit) {
+  if (unit > 1) return false;
+  auto& overlay = flux_dsk_[unit];
   // Synthesize a writable DSK overlay from the flux so a flux-backed disc can
   // be written (Stage 2): clean tracks still serve the rotating flux cache,
   // written tracks serve this overlay. A generous cap covers a full 102-track
   // DD disc
   // (~256 + ~8192 bytes/track); flux_scp_to_dsk shrinks it to the real size.
   constexpr size_t kOverlayCap = 0x100 + (102 * (0x100 + 8192));
-  flux_dsk_.assign(kOverlayCap, 0);
+  overlay.assign(kOverlayCap, 0);
   const long dsk_len =
-      flux_scp_to_dsk(scp, len, flux_dsk_.data(), flux_dsk_.size(), nullptr);
+      flux_scp_to_dsk(scp, len, overlay.data(), overlay.size(), nullptr);
   if (dsk_len > 0) {
-    flux_dsk_.resize(static_cast<size_t>(dsk_len));
-    if (fdc_attach_flux_writable(&fdev_, scp, len, flux_dsk_.data(),
-                                 flux_dsk_.size()) == 0) {
-      fdc_media_set_grow(&fdev_, 0, grow_disk, &flux_dsk_);
+    overlay.resize(static_cast<size_t>(dsk_len));
+    if (fdc_attach_flux_writable(&fdev_, scp, len, overlay.data(),
+                                 overlay.size(), unit) == 0) {
+      fdc_media_set_grow(&fdev_, unit, grow_disk, &overlay);
       return true;
     }
   }
   // Non-standard / un-synthesizable flux: keep the disc playable read-only
   // rather than failing the insert (weak-bit protection still reads).
-  flux_dsk_.clear();
-  return fdc_attach_flux(&fdev_, scp, len) == 0;
+  overlay.clear();
+  return fdc_attach_flux(&fdev_, scp, len, unit) == 0;
 }
 
 void Machine::eject_disk(uint8_t unit) { fdc_eject_disk(&fdev_, unit); }
@@ -310,6 +312,7 @@ size_t Machine::devices_blob_size() const {
   size_t total = sizeof(kDevBlobMagic) + 2 + 2 + 1;
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
+    if (!dev.state_size) continue;  // live host attachment, no file state
     total += 1 + name_len(dev) + 8 + dev.state_size(dev.self);
   }
   return total + sizeof(Bus) + 8;
@@ -326,7 +329,7 @@ std::vector<uint8_t> Machine::save_devices(bool skip_unplugged) const {
   uint16_t records = 0;
   for (int i = 0; i < board_.count; ++i) {
     const Device& dev = board_.dev[i];
-    if (skip_unplugged && unplugged(dev.self)) continue;
+    if (!dev.state_size || (skip_unplugged && unplugged(dev.self))) continue;
     ++records;
     const size_t len = name_len(dev);
     blob.push_back(static_cast<uint8_t>(len));
@@ -396,6 +399,7 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
     // the blob itself must say it is this long. The M4's comes in one
     // size per version. Every other device's is fixed by this build.
     const size_t len_n = static_cast<size_t>(n);
+    if (!dev.state_size) return refuse("live host device in snapshot");
     bool fits = n == dev.state_size(dev.self);
     if (dev.self == pldev_.self)
       fits = plotter_hp7470a_state_fits(p + at, len_n) != 0;
@@ -413,6 +417,8 @@ bool Machine::load_devices(const std::vector<uint8_t>& blob, std::string* why) {
     const Device& dev = board_.dev[i];
     const size_t from = state_at[static_cast<size_t>(i)];
     if (from != 0) dev.load(dev.self, p + from);
+    // External devices cannot rewind. Disconnect before resuming the bus.
+    if (!dev.state_size && dev.reset) dev.reset(dev.self);
   }
   board_.bus = bus_resting();
   std::memcpy(&board_.bus, p + at, bus_size);
@@ -2360,12 +2366,24 @@ bool Machine::at_instruction_boundary() const {
 // NOLINTNEXTLINE(readability-make-member-function-const)
 void Machine::abandon_instruction() { z80_abandon_instruction(&zdev_); }
 
+namespace {
+// Keep the regular debugger guard for simulated devices. A live host
+// attachment can stretch WAIT beyond that between two USB packets. Allow
+// half a second at 16 MHz, still bounded if a device fails to drop WAIT.
+int instruction_budget(const Board& board) {
+  for (int i = 0; i < board.count; ++i)
+    if (!board.dev[i].state_size) return 8'000'000;
+  return 4096;
+}
+}  // namespace
+
 // mutates state via a free function taking a non-const pointer.
 // NOLINTNEXTLINE(readability-make-member-function-const)
 bool Machine::finish_instruction(std::vector<ProbeHit>* absorbed) {
   if (!built_) return true;
   // Same bound as step_instruction(): far above the longest instruction.
-  for (int i = 0; i < 4096 && !at_instruction_boundary(); ++i) {
+  const int budget = instruction_budget(board_);
+  for (int i = 0; i < budget && !at_instruction_boundary(); ++i) {
     board_tick(&board_);
     ProbeHit hit{};
     if (absorbed != nullptr && probe_pending(&prdev_, &hit) != 0) {
@@ -2408,7 +2426,8 @@ void Machine::step_instruction() {
   Z80Regs now = before;
   // Bound: the longest instruction is 23 T-states; x4 master cycles per
   // T-state plus WAIT stretching and interrupt entry stays far below this.
-  for (int i = 0; i < 4096 && now.instr_count == before.instr_count; ++i) {
+  const int budget = instruction_budget(board_);
+  for (int i = 0; i < budget && now.instr_count == before.instr_count; ++i) {
     board_tick(&board_);
     z80_peek(&zdev_, &now);
   }
@@ -2426,7 +2445,8 @@ bool Machine::run_to_fetch(uint16_t addr) {
   z80_peek(&zdev_, &before);
   Z80Regs now = before;
   // Same bound as step_instruction(); the fetch is the next bus cycle.
-  for (int i = 0; i < 4096 && now.instr_count == before.instr_count; ++i) {
+  const int budget = instruction_budget(board_);
+  for (int i = 0; i < budget && now.instr_count == before.instr_count; ++i) {
     board_tick(&board_);
     ProbeHit hit{};
     if (probe_pending(&prdev_, &hit) != 0) {
