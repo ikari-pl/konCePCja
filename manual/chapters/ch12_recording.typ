@@ -113,5 +113,7 @@ session status
 
 The first status should include `state=playing`. The last should
 say `state=idle` and `frames=80`. BASIC should have printed 42.
-The number of events counts input changes, so it can exceed the
-number of frames. To end playback early, send `session stop`.
+Events include a marker for each frame, an initial reading of all
+16 keyboard rows and subsequent row changes. For example, an idle
+80-frame recording with no changes has 96 events. To end playback
+early, send `session stop`.
