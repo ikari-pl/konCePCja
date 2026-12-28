@@ -55,7 +55,7 @@ void tape_scan_blocks() {
   host_tape_publish(false, false);
   if (pbTapeImage.empty()) return;
 
-  byte* base = pbTapeImage.data();
+  const byte* base = pbTapeImage.data();
   if (pbTapeImageEnd == nullptr || pbTapeImageEnd <= base) return;
   const uint32_t len = static_cast<uint32_t>(pbTapeImageEnd - base);
 

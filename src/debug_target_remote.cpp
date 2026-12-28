@@ -1033,7 +1033,7 @@ int DebugTarget::service(kcpc::Client& client) {
   int const refresh = service_refresh(client);
   int const scopes = service_scopes(client);
   int wait = -1;
-  for (int delay : {lists, refresh, scopes}) {
+  for (int const delay : {lists, refresh, scopes}) {
     if (delay >= 0 && (wait < 0 || delay < wait)) wait = delay;
   }
   return wait;
@@ -1099,7 +1099,7 @@ int DebugTarget::service_scopes(kcpc::Client& client) {
       trace.frames = s.other_end;
       auto tick = s.end - s.wave.size();
       for (auto v : s.wave) trace.samples[tick++ % trace.samples.size()] = v;
-      auto frame = s.other_end - s.history.size() / 6;
+      auto frame = s.other_end - (s.history.size() / 6);
       for (std::size_t i = 0; i < s.history.size();) {
         auto& band = trace.history[frame++ % trace.history.size()];
         for (auto& range : band) {

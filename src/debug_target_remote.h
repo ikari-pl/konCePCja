@@ -494,7 +494,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // needs looking at again, -1 for nothing until an event or a wake.
   int service_lists(kcpc::Client& client);
   int service_scopes(kcpc::Client& client);
-  Clock::time_point audio_until_{}, tape_until_{}, next_scope_{};
+  Clock::time_point audio_until_, tape_until_, next_scope_;
   std::shared_ptr<const AudioScope> audio_;
   std::shared_ptr<const HostTapeScope> tape_;
   // The memory refresh's part of service().
