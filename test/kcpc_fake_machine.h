@@ -466,6 +466,13 @@ struct FakeInput {
 // EVT_SYMBOLS_CHANGED for every change, as the real one does.
 struct FakeDevtools {
   void attach(kcpc::ServerConfig& c, kcpc::Server& server) {
+    c.scope_read = [](const kcpc::ScopeRequest& q, kcpc::ScopeReply& s) {
+      if (q.kind == kcpc::Scope::kPsg) {
+        s.wave = {31};
+        s.end = 1;
+      }
+      return Status::kOk;
+    };
     c.chip_get = [this](kcpc::ChipState& state) {
       std::scoped_lock const lock(mutex);
       chip_calls += 1;

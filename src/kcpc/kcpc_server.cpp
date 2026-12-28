@@ -652,6 +652,10 @@ class Server::Connection {
         if (!gun()) break;
         if (controller_only(header)) handle_gun(header, payload);
         return true;
+      case Opcode::kScopeRead:
+        if (!config_.scope_read) break;
+        handle_scope_read(header, payload);
+        return true;
       case Opcode::kChipGet:
         if (!chips()) break;
         handle_chip_get(header, payload);
@@ -969,6 +973,27 @@ class Server::Connection {
   // CAP_CHIPS: CHIP_GET, and with it the memory space ASIC_PAGE, which the
   // machine reads serve.
   bool chips() const { return machine_reads() && config_.chip_get; }
+
+  void handle_scope_read(const FrameHeader& header,
+                         const std::vector<std::uint8_t>& payload) {
+    Reader reader(payload);
+    ScopeRequest q;
+    if (!read_scope_request(reader, q)) {
+      respond_error(header, Status::kBadPayload, "invalid SCOPE_READ request");
+      return;
+    }
+    ScopeReply out;
+    out.kind = q.kind;
+    Status const status = config_.scope_read(q, out);
+    if (status != Status::kOk) {
+      respond_error(header, status, machine_refusal(status));
+      return;
+    }
+    Writer w;
+    write_status(w, Status::kOk);
+    write_scope_reply(w, out);
+    respond(header, w.take());
+  }
 
   void handle_chip_get(const FrameHeader& header,
                        const std::vector<std::uint8_t>& payload) {
@@ -1760,6 +1785,7 @@ class Server::Connection {
     if (run_control()) reply.caps |= kCapRunControl;
     if (breakpoints()) reply.caps |= kCapBreakpoints;
     if (input()) reply.caps |= kCapInput;
+    if (config_.scope_read) reply.caps |= kCapScopes;
     if (chips()) reply.caps |= kCapChips;
     if (symbols()) reply.caps |= kCapSymbols;
     if (config_.fb_info) {

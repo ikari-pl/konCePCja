@@ -53,8 +53,9 @@ constexpr int kReusedPortCount = 400;
 constexpr int kReplyTimeoutMs = 5000;
 
 // The groups of slice 7, which a fixture without them does not announce.
-constexpr std::uint64_t kDevtoolsCaps =
-    kcpc::kCapChips | kcpc::kCapSymbols | kcpc::kCapFbInfo | kcpc::kCapFbShm;
+constexpr std::uint64_t kDevtoolsCaps = kcpc::kCapScopes | kcpc::kCapChips |
+                                        kcpc::kCapSymbols | kcpc::kCapFbInfo |
+                                        kcpc::kCapFbShm;
 // And those of slice 9.
 constexpr std::uint64_t kMediaCaps =
     kcpc::kCapMedia | kcpc::kCapSnapshot | kcpc::kCapConfig;
@@ -3151,6 +3152,33 @@ TEST_F(KcpcDevtoolsTest, ChipGetRepliesWithTheStampTheLayoutAndTheBlock) {
         break;
     }
   }
+}
+
+TEST_F(KcpcDevtoolsTest, ObserverScopesRejectUnknownIdsAndFlags) {
+  start_with_devtools();
+  kcpc::HelloReply hello;
+  auto observer = join(kcpc::Role::kObserver, hello);
+  ASSERT_NE(0u, hello.caps & kcpc::kCapScopes);
+  Frame frame;
+  kcpc::Writer w;
+  kcpc::ScopeRequest q;
+  kcpc::write_scope_request(w, q);
+  auto bytes = w.take();
+  exchange(*observer, Opcode::kScopeRead, 2, bytes, frame);
+  ASSERT_EQ(Status::kOk, frame.status());
+  kcpc::Reader r(frame.payload);
+  r.skip(4);
+  kcpc::ScopeReply s;
+  ASSERT_TRUE(kcpc::read_scope_reply(r, q, s));
+  ASSERT_EQ(1u, s.wave.size());
+  EXPECT_EQ(31, s.wave.front());
+  bytes[1] = 1;
+  exchange(*observer, Opcode::kScopeRead, 3, bytes, frame);
+  EXPECT_EQ(Status::kBadPayload, frame.status());
+  bytes[1] = 0;
+  bytes[0] = 3;
+  exchange(*observer, Opcode::kScopeRead, 4, bytes, frame);
+  EXPECT_EQ(Status::kBadPayload, frame.status());
 }
 
 TEST_F(KcpcDevtoolsTest, AChipIsCheckedBeforeTheMachineIsAsked) {
