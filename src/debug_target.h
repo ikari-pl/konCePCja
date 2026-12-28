@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,9 @@
 #include "types.h"
 #include "z80_disassembly.h"
 #include "z80_view.h"
+
+struct AudioScope;
+struct HostTapeScope;
 
 namespace dbg {
 
@@ -87,6 +91,9 @@ class IDebugTarget {
   // The machine is in this process: every DevTools window can draw (the
   // ones beyond the core four read state the wire does not carry yet).
   virtual bool has_local_state() const = 0;
+  // Remote snapshots, requested only while a scope is on screen.
+  virtual std::shared_ptr<const AudioScope> audio_scope() { return {}; }
+  virtual std::shared_ptr<const HostTapeScope> tape_scope() { return {}; }
   // The instruction trace recorder (Registers ▸ Trace, Save).
   virtual bool has_trace() const = 0;
   // A cache refreshed on a schedule: the windows show a "Live" toggle.

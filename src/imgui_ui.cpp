@@ -2681,6 +2681,107 @@ void draw_status_led(ImDrawList* dl, ImVec2 p0, ImVec2 p1, bool active, int r,
 // ─────────────────────────────────────────────────
 
 namespace {
+void draw_tape_scope(const HostTapeScope& scope, bool tape_playing,
+                     bool remote) {
+  ImGui::SameLine(0, ui_dpi_px(4));
+  float const frameH = ImGui::GetFrameHeight();
+  ImU32 const color_active = IM_COL32(0x00, 0xFF, 0x80, 0xFF);
+  ImU32 const color_dim = IM_COL32(0x00, 0x40, 0x20, 0xFF);
+
+  float const waveW = ui_dpi_px(100.0f);
+  ImVec2 const cursor = ImGui::GetCursorScreenPos();
+  float const yOff = (frameH - (frameH * 0.8f)) * 0.5f;
+  ImVec2 const p0(cursor.x, cursor.y + yOff);
+  float const boxH = frameH * 0.8f;
+  ImVec2 const p1(p0.x + waveW, p0.y + boxH);
+
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  dl->AddRectFilled(p0, p1, IM_COL32(0x10, 0x10, 0x10, 0xFF));
+  dl->AddRect(p0, p1,
+              tape_playing ? IM_COL32(0x00, 0x80, 0x40, 0x80)
+                           : IM_COL32(0x00, 0x30, 0x18, 0x60));
+
+  ImU32 const wave_color = tape_playing ? color_active : color_dim;
+  constexpr int N = HostTapeView::kWaveSamples;
+  float const stepX = waveW / static_cast<float>(N - 1);
+  int const mode = imgui_state.tape_wave_mode;
+
+  float yBot = p1.y - 2.0f;
+  float yTop = p0.y + 2.0f;
+  auto yForSample = [&](byte val) -> float { return val ? yTop : yBot; };
+  int const oldest = scope.wave_head;
+
+  if (mode == 0) {
+    ImVec2 points[(N * 2) + 2];
+    int nPoints = 0;
+    float prevY = yForSample(scope.wave_buf[oldest]);
+    points[nPoints++] = ImVec2(p0.x, prevY);
+    for (int i = 1; i < N; i++) {
+      int const idx = (oldest + i) % N;
+      float const curX = p0.x + (i * stepX);
+      float const curY = yForSample(scope.wave_buf[idx]);
+      if (curY != prevY) {
+        points[nPoints++] = ImVec2(curX, prevY);
+        points[nPoints++] = ImVec2(curX, curY);
+        prevY = curY;
+      }
+    }
+    points[nPoints++] = ImVec2(p1.x, prevY);
+    dl->AddPolyline(points, nPoints, wave_color, 0, 1.0f);
+  } else {
+    int const dN = HostTapeView::kDecodedSamples;
+    int const dHead = scope.decoded_head;
+    int visCount = static_cast<int>(waveW);
+    visCount = std::min(visCount, dN);
+    int const startIdx = (dHead - visCount + dN) % dN;
+    ImU32 const col_one = tape_playing ? IM_COL32(0x00, 0xFF, 0x80, 0xFF)
+                                       : IM_COL32(0x00, 0x44, 0x00, 0xFF);
+    ImU32 const col_zero = tape_playing ? IM_COL32(0x00, 0x44, 0x00, 0xFF)
+                                        : IM_COL32(0x00, 0x18, 0x00, 0xFF);
+    for (int i = 0; i < visCount; i++) {
+      int const idx = (startIdx + i) % dN;
+      float const x = p0.x + (waveW - visCount) + i;
+      ImU32 const c = scope.decoded_buf[idx] ? col_one : col_zero;
+      dl->AddRectFilled(ImVec2(x, p0.y), ImVec2(x + 1.0f, p1.y), c);
+    }
+  }
+
+  {
+    const char* modeLabel = (mode == 0) ? "RAW" : "BITS";
+    ImVec2 const labelSize = ImGui::CalcTextSize(modeLabel);
+    ImVec2 const labelPos(p1.x - labelSize.x - 2.0f, p0.y + 1.0f);
+    dl->AddText(labelPos, IM_COL32(0x80, 0x80, 0x80, 0xA0), modeLabel);
+  }
+
+  ImGui::Dummy(ImVec2(waveW, frameH));
+  if (ImGui::IsItemClicked()) {
+    imgui_state.tape_wave_mode = (imgui_state.tape_wave_mode + 1) % 2;
+  }
+  if (remote) {
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Click to switch between RAW and BITS");
+    return;
+  }
+  // Right-click: volume for the auto-armed tape data monitor (the
+  // "screech"). Its own SDL stream — never the AY — so this scales only
+  // that signal. Persisted as [sound] tape_data_volume.
+  if (ImGui::BeginPopupContextItem("##tape_scope_ctx")) {
+    ImGui::TextUnformatted("Tape data sound");
+    // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
+    // mutated (out-param/compound-assign/loop/reference)
+    float vol = tape_line_out_volume() * 100.0f;
+    ImGui::SetNextItemWidth(ui_dpi_px(140.0f));
+    if (ImGui::SliderFloat("##tape_data_vol", &vol, 0.0f, 100.0f, "%.0f%%"))
+      tape_line_out_set_volume(vol / 100.0f);
+    ImGui::EndPopup();
+  }
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip(
+        "Left-click: cycle waveform (RAW pulse / decoded BITS)\n"
+        "Right-click: tape data sound volume");
+  }
+}
+
 // The --connect status bar: which core, the link, the role, and "Take
 // control" while another client holds it (decision D-H).
 void render_connect_status() {
@@ -2703,6 +2804,12 @@ void render_connect_status() {
       if (ImGui::SmallButton("Take control")) {
         koncpc_connect_post(remote::Command::kTakeControl);
       }
+    }
+    const auto tape = koncpc_connect_debug_target().tape_scope();
+    if (tape && tape->blocks > 0) {
+      ImGui::SameLine();
+      ImGui::Text("TAPE %d/%d", tape->current_block + 1, tape->blocks);
+      draw_tape_scope(*tape, tape->motor && tape->playing, true);
     }
   } else {
     ImGui::TextUnformatted(remote::link_name(st.link));
@@ -2982,103 +3089,7 @@ void imgui_render_statusbar() {
         ImGui::PopStyleColor();
       }
 
-      // ── Tape waveform oscilloscope ──
-      {
-        ImGui::SameLine(0, ui_dpi_px(4));
-        float const frameH = ImGui::GetFrameHeight();
-        ImU32 const color_active = IM_COL32(0x00, 0xFF, 0x80, 0xFF);
-        ImU32 const color_dim = IM_COL32(0x00, 0x40, 0x20, 0xFF);
-
-        float const waveW = ui_dpi_px(100.0f);
-        ImVec2 const cursor = ImGui::GetCursorScreenPos();
-        float const yOff = (frameH - (frameH * 0.8f)) * 0.5f;
-        ImVec2 const p0(cursor.x, cursor.y + yOff);
-        float const boxH = frameH * 0.8f;
-        ImVec2 const p1(p0.x + waveW, p0.y + boxH);
-
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p0, p1, IM_COL32(0x10, 0x10, 0x10, 0xFF));
-        dl->AddRect(p0, p1,
-                    tape_playing ? IM_COL32(0x00, 0x80, 0x40, 0x80)
-                                 : IM_COL32(0x00, 0x30, 0x18, 0x60));
-
-        ImU32 const wave_color = tape_playing ? color_active : color_dim;
-        constexpr int N = HostTapeView::kWaveSamples;
-        float const stepX = waveW / static_cast<float>(N - 1);
-        int const mode = imgui_state.tape_wave_mode;
-
-        float yBot = p1.y - 2.0f;
-        float yTop = p0.y + 2.0f;
-        auto yForSample = [&](byte val) -> float { return val ? yTop : yBot; };
-        int const oldest = scope.wave_head;
-
-        if (mode == 0) {
-          ImVec2 points[(N * 2) + 2];
-          int nPoints = 0;
-          float prevY = yForSample(scope.wave_buf[oldest]);
-          points[nPoints++] = ImVec2(p0.x, prevY);
-          for (int i = 1; i < N; i++) {
-            int const idx = (oldest + i) % N;
-            float const curX = p0.x + (i * stepX);
-            float const curY = yForSample(scope.wave_buf[idx]);
-            if (curY != prevY) {
-              points[nPoints++] = ImVec2(curX, prevY);
-              points[nPoints++] = ImVec2(curX, curY);
-              prevY = curY;
-            }
-          }
-          points[nPoints++] = ImVec2(p1.x, prevY);
-          dl->AddPolyline(points, nPoints, wave_color, 0, 1.0f);
-        } else {
-          int const dN = HostTapeView::kDecodedSamples;
-          int const dHead = scope.decoded_head;
-          int visCount = static_cast<int>(waveW);
-          visCount = std::min(visCount, dN);
-          int const startIdx = (dHead - visCount + dN) % dN;
-          ImU32 const col_one = tape_playing ? IM_COL32(0x00, 0xFF, 0x80, 0xFF)
-                                             : IM_COL32(0x00, 0x44, 0x00, 0xFF);
-          ImU32 const col_zero = tape_playing
-                                     ? IM_COL32(0x00, 0x44, 0x00, 0xFF)
-                                     : IM_COL32(0x00, 0x18, 0x00, 0xFF);
-          for (int i = 0; i < visCount; i++) {
-            int const idx = (startIdx + i) % dN;
-            float const x = p0.x + (waveW - visCount) + i;
-            ImU32 const c = scope.decoded_buf[idx] ? col_one : col_zero;
-            dl->AddRectFilled(ImVec2(x, p0.y), ImVec2(x + 1.0f, p1.y), c);
-          }
-        }
-
-        {
-          const char* modeLabel = (mode == 0) ? "RAW" : "BITS";
-          ImVec2 const labelSize = ImGui::CalcTextSize(modeLabel);
-          ImVec2 const labelPos(p1.x - labelSize.x - 2.0f, p0.y + 1.0f);
-          dl->AddText(labelPos, IM_COL32(0x80, 0x80, 0x80, 0xA0), modeLabel);
-        }
-
-        ImGui::Dummy(ImVec2(waveW, frameH));
-        if (ImGui::IsItemClicked()) {
-          imgui_state.tape_wave_mode = (imgui_state.tape_wave_mode + 1) % 2;
-        }
-        // Right-click: volume for the auto-armed tape data monitor (the
-        // "screech"). Its own SDL stream — never the AY — so this scales only
-        // that signal. Persisted as [sound] tape_data_volume.
-        if (ImGui::BeginPopupContextItem("##tape_scope_ctx")) {
-          ImGui::TextUnformatted("Tape data sound");
-          // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-          // mutated (out-param/compound-assign/loop/reference)
-          float vol = tape_line_out_volume() * 100.0f;
-          ImGui::SetNextItemWidth(ui_dpi_px(140.0f));
-          if (ImGui::SliderFloat("##tape_data_vol", &vol, 0.0f, 100.0f,
-                                 "%.0f%%"))
-            tape_line_out_set_volume(vol / 100.0f);
-          ImGui::EndPopup();
-        }
-        if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip(
-              "Left-click: cycle waveform (RAW pulse / decoded BITS)\n"
-              "Right-click: tape data sound volume");
-        }
-      }
+      draw_tape_scope(scope, tape_playing, false);
     }
 
     // ── Drive activity LEDs ──

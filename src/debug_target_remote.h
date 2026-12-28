@@ -221,6 +221,8 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   void set_notify(std::function<void(const std::string&)> notify);
 
   // -- IDebugTarget (render thread) --------------------------------------
+  std::shared_ptr<const AudioScope> audio_scope() override;
+  std::shared_ptr<const HostTapeScope> tape_scope() override;
   bool has_local_state() const override { return false; }
   bool has_trace() const override { return false; }
   bool has_live_refresh() const override { return true; }
@@ -491,6 +493,10 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   // Sends BP_LIST / SYM_LIST for the lists due; returns how long until one
   // needs looking at again, -1 for nothing until an event or a wake.
   int service_lists(kcpc::Client& client);
+  int service_scopes(kcpc::Client& client);
+  Clock::time_point audio_until_{}, tape_until_{}, next_scope_{};
+  std::shared_ptr<const AudioScope> audio_;
+  std::shared_ptr<const HostTapeScope> tape_;
   // The memory refresh's part of service().
   int service_refresh(kcpc::Client& client);
   // mutex_ held: the empty copies a lost connection leaves.

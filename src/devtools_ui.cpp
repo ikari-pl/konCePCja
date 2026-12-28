@@ -4096,11 +4096,19 @@ void DevToolsUI::render_audio_state() {
     return;
   }
 
-  const auto capture = audio_scope_view();
+  const bool local = t_->has_local_state();
+  const auto remote = local ? nullptr : t_->audio_scope();
+  if (!local && !remote) {
+    ImGui::TextDisabled("Waiting for scope data from the core.");
+    if (!open) show_audio_state_ = false;
+    ImGui::End();
+    return;
+  }
+  const auto capture = local ? audio_scope_view() : *remote;
   const auto& trace = capture.trace;
   const auto& ps = capture.psg;
   ChipView chips{};
-  if (!trace.ticks)
+  if (!trace.ticks && local)
     chips = chip_view();
   else
     std::copy_n(ps.reg, 16, chips.psg.Index);

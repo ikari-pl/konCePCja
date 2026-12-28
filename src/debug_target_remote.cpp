@@ -9,6 +9,8 @@
 #include <system_error>
 #include <utility>
 
+#include "chip_view.h"
+#include "host_state.h"
 #include "log.h"
 #include "symfile.h"
 
@@ -860,6 +862,9 @@ void DebugTarget::on_disconnected() {
                          !step_running_.load(std::memory_order_acquire) &&
                          (published_ == nullptr || !published_->have_regs);
     connected_ = false;
+    audio_.reset();
+    tape_.reset();
+    next_scope_ = {};
     client_id_ = 0;
     refresh_.reset();  // its replies will not come
     for (const Action& action : actions_) {
@@ -1026,9 +1031,109 @@ int DebugTarget::service(kcpc::Client& client) {
   }
   int const lists = service_lists(client);
   int const refresh = service_refresh(client);
-  if (lists < 0) return refresh;
-  if (refresh < 0) return lists;
-  return std::min(lists, refresh);
+  int const scopes = service_scopes(client);
+  int wait = -1;
+  for (int delay : {lists, refresh, scopes}) {
+    if (delay >= 0 && (wait < 0 || delay < wait)) wait = delay;
+  }
+  return wait;
+}
+
+std::shared_ptr<const AudioScope> DebugTarget::audio_scope() {
+  const auto now = Clock::now();
+  bool wake = false;
+  std::shared_ptr<const AudioScope> out;
+  {
+    std::scoped_lock const lock(mutex_);
+    wake = now >= audio_until_;
+    audio_until_ = now + std::chrono::milliseconds(400);
+    out = audio_;
+  }
+  if (wake) session_.wake();
+  return out;
+}
+
+std::shared_ptr<const HostTapeScope> DebugTarget::tape_scope() {
+  const auto now = Clock::now();
+  bool wake = false;
+  std::shared_ptr<const HostTapeScope> out;
+  {
+    std::scoped_lock const lock(mutex_);
+    wake = now >= tape_until_;
+    tape_until_ = now + std::chrono::milliseconds(400);
+    out = tape_;
+  }
+  if (wake) session_.wake();
+  return out;
+}
+
+int DebugTarget::service_scopes(kcpc::Client& client) {
+  if (!(client.hello().caps & kcpc::kCapScopes)) return -1;
+  const auto now = Clock::now();
+  bool audio = false, tape = false;
+  {
+    std::scoped_lock const lock(mutex_);
+    audio = now < audio_until_;
+    tape = now < tape_until_;
+    if (!audio && !tape) return -1;
+    if (now < next_scope_)
+      return static_cast<int>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(next_scope_ -
+                                                                now)
+              .count());
+    next_scope_ = now + std::chrono::milliseconds(100);
+  }
+  // Order the reply into the same rings the local renderer walks. Never
+  // hold the cache lock over the network or while unpacking a trace.
+  if (audio) {
+    kcpc::ScopeReply s;
+    if (client.scope_read({kcpc::Scope::kPsg}, s).ok()) {
+      auto a = std::make_shared<AudioScope>();
+      std::copy(s.regs.begin(), s.regs.end(), a->psg.reg);
+      a->psg.env_level = s.level;
+      a->psg.env_step = s.step;
+      a->psg.env_attack = s.attack;
+      a->psg.env_direction = s.direction;
+      auto& trace = a->trace;
+      trace.ticks = s.end;
+      trace.frames = s.other_end;
+      auto tick = s.end - s.wave.size();
+      for (auto v : s.wave) trace.samples[tick++ % trace.samples.size()] = v;
+      auto frame = s.other_end - s.history.size() / 6;
+      for (std::size_t i = 0; i < s.history.size();) {
+        auto& band = trace.history[frame++ % trace.history.size()];
+        for (auto& range : band) {
+          range.low = s.history[i++];
+          range.high = s.history[i++];
+        }
+      }
+      std::scoped_lock const lock(mutex_);
+      audio_ = std::move(a);
+    }
+  }
+  if (tape) {
+    kcpc::ScopeReply s;
+    if (client.scope_read({kcpc::Scope::kTape}, s).ok()) {
+      auto t = std::make_shared<HostTapeScope>();
+      t->blocks = static_cast<int>(s.deck.blocks);
+      t->current_block = static_cast<int>(s.deck.block);
+      t->motor = s.deck.motor != 0;
+      t->playing = s.deck.playing != 0;
+      t->wave_sequence = s.end;
+      t->decoded_sequence = s.other_end;
+      // The next sample goes at zero. Pad a short ring on the left.
+      std::copy(s.raw.begin(), s.raw.end(),
+                std::end(t->wave_buf) - s.raw.size());
+      std::copy(s.bits.begin(), s.bits.end(),
+                std::end(t->decoded_buf) - s.bits.size());
+      std::scoped_lock const lock(mutex_);
+      tape_ = std::move(t);
+    }
+  }
+  return std::max(
+      0, static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                              next_scope_ - Clock::now())
+                              .count()));
 }
 
 int DebugTarget::service_refresh(kcpc::Client& client) {
