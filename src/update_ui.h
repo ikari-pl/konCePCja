@@ -31,6 +31,7 @@ inline constexpr bool kUpdateDebBuild = false;
 #endif
 
 inline constexpr const char* kUpdateWhatsNew = "What's new";
+inline constexpr const char* kUpdateInstall = "Install update";
 inline constexpr const char* kUpdateDownload = "Download";
 inline constexpr const char* kUpdateDownloadDeb = "Download the .deb";
 inline constexpr const char* kUpdateSkip = "Skip this version";
@@ -49,7 +50,11 @@ inline std::vector<std::string> update_notice_parts(const UpdaterView& v,
   std::vector<std::string> parts;
   parts.push_back("konCePCja " + v.offered_version + " is available");
   if (!v.notes_link.empty()) parts.emplace_back(kUpdateWhatsNew);
-  parts.emplace_back(deb_build ? kUpdateDownloadDeb : kUpdateDownload);
+  if (v.install_update && !deb_build) {
+    parts.emplace_back(kUpdateInstall);
+  } else {
+    parts.emplace_back(deb_build ? kUpdateDownloadDeb : kUpdateDownload);
+  }
   parts.emplace_back(kUpdateSkip);
   parts.emplace_back(kUpdateDismiss);
   return parts;

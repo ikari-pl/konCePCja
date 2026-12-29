@@ -43,6 +43,13 @@ REPO_URL = "https://github.com/ikari-pl/konCePCja"
 SITE_URL = "https://koncepcja.link/"
 DMG = "konCePCja.dmg"
 EDSIG = DMG + ".edsig"
+WINDOWS = {"Win32": "windows-x86", "x64": "windows-x64", "ARM64": "windows-arm64"}
+
+
+def installer(arch):
+    return f"koncepcja-windows-{arch}-setup.exe"
+
+
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 
 TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
@@ -148,6 +155,27 @@ def candidates(releases, sigs_dir):
             note(f"{tag}: left out, {EDSIG} signs {sig['length']} bytes but "
                  f"{DMG} is {assets[DMG].get('size')}")
             continue
+        # The Windows job uploads the installers and signatures before
+        # the ZIPs. Older, ZIP-only releases keep their original feed item.
+        windows = {}
+        if any(installer(a) in assets for a in WINDOWS):
+            for arch, platform in WINDOWS.items():
+                filename = installer(arch)
+                if filename not in assets or filename + ".edsig" not in assets:
+                    break
+                try:
+                    path = os.path.join(sigs_dir, tag + "." + arch + ".edsig")
+                    with open(path, encoding="utf-8") as f:
+                        signed = parse_sig(f.read())
+                except (OSError, UnicodeDecodeError):
+                    break
+                if not signed or signed["length"] != assets[filename]["size"]:
+                    break
+                windows[platform] = (filename, signed)
+            if len(windows) != len(WINDOWS):
+                note(f"{tag}: awaiting complete signed Windows installers")
+                continue
+        sig["windows"] = windows
         try:
             date = pub_date(rel.get("published_at"))
         except (TypeError, ValueError) as e:
@@ -209,6 +237,23 @@ def render_feed(selected, min_macos):
             f' length="{sig["length"]}"/>',
             "    </item>",
         ]
+        # Separate items keep the Mac minimum system version off Windows.
+        # WinSparkle chooses the matching enclosure in the Windows item.
+        if sig["windows"]:
+            lines += [
+                "    <item>",
+                f"      <title>konCePCja {esc(v)} for Windows</title>",
+                f"      <sparkle:version>{esc(v)}</sparkle:version>",
+                f"      <sparkle:shortVersionString>{esc(v)}</sparkle:shortVersionString>",
+                f"      <pubDate>{esc(date)}</pubDate>",
+            ]
+            for platform, (filename, signed) in sig["windows"].items():
+                url = f"{REPO_URL}/releases/download/{tag}/{filename}"
+                lines.append(
+                    f'      <enclosure url="{esc(url)}" type="application/octet-stream"'
+                    f' sparkle:os="{platform}" length="{signed["length"]}"'
+                    f' sparkle:edSignature="{esc(signed["signature"])}"/>')
+            lines.append("    </item>")
     lines += ["  </channel>", "</rss>", ""]
     return "\n".join(lines)
 

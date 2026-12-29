@@ -288,14 +288,18 @@ from source.
 
 ### Windows
 
-Download the zip for your computer, unpack it anywhere and double-click
-`koncepcja.exe`:
+Run the installer for your PC to install konCePCja for your account. When a
+new release appears in the top bar, choose **Install update** to download it.
+WinSparkle checks the installer’s signature before it runs.
 
-| File | For |
-|---|---|
-| `koncepcja-windows-x64.zip` | Most PCs (64-bit Intel or AMD) |
-| `koncepcja-windows-ARM64.zip` | ARM PCs (Snapdragon and similar) |
-| `koncepcja-windows-Win32.zip` | 32-bit Windows |
+For a portable copy, unpack the ZIP anywhere and double-click
+`koncepcja.exe`. Its update notice opens the release page.
+
+| PC | Installer | Portable ZIP |
+|---|---|---|
+| 64-bit Intel or AMD | `koncepcja-windows-x64-setup.exe` | `koncepcja-windows-x64.zip` |
+| ARM64 (Snapdragon and similar) | `koncepcja-windows-ARM64-setup.exe` | `koncepcja-windows-ARM64.zip` |
+| 32-bit Windows | `koncepcja-windows-Win32-setup.exe` | `koncepcja-windows-Win32.zip` |
 
 You need Windows 10 or later: nothing older is tested. Files and folders whose
 names have letters outside plain English (`Żółw.dsk`, `C:\Users\José`) need
