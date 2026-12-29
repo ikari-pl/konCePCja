@@ -1702,7 +1702,8 @@ frames. The fields that follow are in wire order.
 | `u8 bands[other_count][3][2]` | For each frame and channel A, B, C, the lowest nonzero and highest AY steps (0–15). Both are zero for silence |
 
 **Tape.** The counters count frame levels and decoded bits since the
-current image was scanned. With no tape, both rings and the list are empty.
+current image was scanned. At the end of playback, the current block ordinal
+equals the block count. With no tape, both are zero and the rings and list are empty.
 
 | Field | Meaning |
 |---|---|

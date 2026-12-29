@@ -470,6 +470,10 @@ struct FakeDevtools {
       if (q.kind == kcpc::Scope::kPsg) {
         s.wave = {31};
         s.end = 1;
+      } else {
+        s.deck.blocks = 1;
+        s.deck.block = 1;  // Playback reached the end.
+        s.offsets = {0};
       }
       return Status::kOk;
     };

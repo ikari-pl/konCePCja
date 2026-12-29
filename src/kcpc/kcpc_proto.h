@@ -1591,8 +1591,7 @@ inline bool read_scope_reply(Reader& r, const ScopeRequest& q, ScopeReply& s) {
         s.first_block > s.deck.blocks ||
         count > s.deck.blocks - s.first_block || !r.u16(n) || !r.u16(m) ||
         n > 128 || m > 200 || !fits() || s.deck.motor > 1 ||
-        s.deck.playing > 1 ||
-        (s.deck.blocks ? s.deck.block >= s.deck.blocks : s.deck.block != 0))
+        s.deck.playing > 1 || s.deck.block > s.deck.blocks)
       return false;
     s.offsets.resize(count);
     s.raw.resize(n);

@@ -1422,6 +1422,13 @@ TEST(KcpcCodec, ScopeRepliesRespectTheRequestAndDeviceLimits) {
   s.bits = {2};
   EXPECT_FALSE(accepts());
   s.bits.clear();
-  s.deck.block = 2;
+  s.deck.block = 2;  // End of tape after playing the last block.
+  EXPECT_TRUE(accepts());
+  s.deck.block = 3;
+  EXPECT_FALSE(accepts());
+  s = {};
+  s.kind = kcpc::Scope::kTape;
+  EXPECT_TRUE(accepts());
+  s.deck.block = 1;
   EXPECT_FALSE(accepts());
 }

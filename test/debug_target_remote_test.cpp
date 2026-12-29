@@ -1288,6 +1288,8 @@ TEST_F(DebugTargetRemoteTest, ScopesArriveOnTheSessionThread) {
   ASSERT_TRUE(
       soon([&] { return target_->audio_scope() && target_->tape_scope(); }));
   EXPECT_FALSE(target_->scopes_unsupported());
+  ASSERT_EQ(1, target_->tape_scope()->blocks);
+  EXPECT_EQ(1, target_->tape_scope()->current_block);
   auto seen = target_->audio_scope();
   ASSERT_NE(nullptr, seen);
   EXPECT_EQ(1u, seen->trace.ticks);
