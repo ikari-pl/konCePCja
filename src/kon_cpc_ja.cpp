@@ -7170,22 +7170,53 @@ void service_repaint() {
     g_repaint_screenshot_path.clear();
   }
 
-  subcycle_bridge_repaint(back_surface);
+  // The runner owns both the bridge presenter and the ring's write slot.
+  // Take them only while idle, and keep file I/O and UI callbacks outside
+  // the lease. Headless runs have one surface, owned by this same loop.
+  std::string error;
+  HostSurface* shot = nullptr;
+  CpcPauseLease lease;
+  if (!lease.idle()) {
+    error = "z80-not-idle";
+  } else if (!back_surface) {
+    error = "no video surface";
+  } else {
+    subcycle_bridge_repaint(back_surface);
+    shot = back_surface;
+#ifdef KONCPC_SDL
+    if (!g_headless) {
+      back_surface = video_ring_publish();
+      video_ring_present();
+      shot = video_render_surface();
+      // A failed ring allocation leaves a single, shared surface.
+      if (!shot_path.empty() && shot == back_surface) {
+        shot = SDL_DuplicateSurface(shot);
+        if (!shot) error = SDL_GetError();
+      }
+    }
+#endif
+  }
+  lease.restore_run_state();
 
-  if (!shot_path.empty()) {
-    std::string error;
-    if (!host_surface_save_png(back_surface, shot_path, error)) {
-      std::scoped_lock const lock(g_repaint_mutex);
-      g_repaint_error = "PNG write failed for " + shot_path + ": " + error;
-    } else {
-      LOG_INFO("Repaint screenshot saved to " + shot_path);
+  if (shot && !shot_path.empty()) {
+    std::string reason;
+    if (!host_surface_save_png(shot, shot_path, reason)) {
+      error = "PNG write failed for " + shot_path + ": " + reason;
     }
   }
-
-  video_display();  // Force update UI
-  video_display_b();
-  g_repaint_done.store(true);
+#ifdef KONCPC_SDL
+  if (!g_headless && shot && shot != video_render_surface()) {
+    SDL_DestroySurface(shot);
+  }
+#endif
+  if (error.empty()) {
+    video_display();
+    video_display_b();
+  }
+  std::scoped_lock const lock(g_repaint_mutex);
+  g_repaint_error = std::move(error);
   g_repaint_pending.store(false);
+  g_repaint_done.store(true);
 }
 
 }  // namespace

@@ -1104,6 +1104,31 @@ def test_wait_vbl_counts_real_frames():
     return True
 
 
+def test_repaint_preserves_run_state():
+    """Repaint a running and a stopped machine, including the PNG error path."""
+    with EmulatorRunner() as emu, tempfile.TemporaryDirectory() as td:
+        if not emu.start('-O', 'system.limit_speed=0'):
+            return False
+        ipc = emu.ipc
+        path = os.path.join(td, 'repaint.png')
+        for _ in range(5):
+            ok, resp = ipc.send_command(f'repaint --screenshot {path}')
+            if not ok or not _read_bytes(path).startswith(b'\x89PNG'):
+                print(f'FAIL: running repaint: {resp}')
+                return False
+        if 'paused=0' not in ipc.send_command('status')[1] or not ipc.pause():
+            return False
+        before = ipc.send_command('regs')
+        if not ipc.send_command(f'repaint --screenshot {path}')[0]:
+            return False
+        still = _read_bytes(path)
+        if ipc.send_command(f'repaint --screenshot {td}')[0]:
+            return False
+        if not ipc.send_command(f'repaint --screenshot {path}')[0]:
+            return False
+        return still == _read_bytes(path) and before == ipc.send_command('regs')
+
+
 def test_a_paused_window_shows_the_stepped_frame() -> bool:
     """The window of a paused machine shows the last frame it finished: a frame
     step changes the picture, with the speed limiter on or off."""
@@ -7035,6 +7060,7 @@ def main():
         test_reset_keeps_the_built_ram_while_a_larger_size_is_staged,
         test_wait_vbl_counts_real_frames,
         test_hash_frame_is_the_machine_frame,
+        test_repaint_preserves_run_state,
         test_a_paused_window_shows_the_stepped_frame,
         test_wait_vbl_timeout_ends_stopped,
         test_pause_replies_once_stopped,
