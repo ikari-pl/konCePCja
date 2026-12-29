@@ -1187,7 +1187,11 @@ TEST_F(RemoteSessionTest, ThePumpLooksWhileNoFrameComes) {
 TEST_F(RemoteSessionTest, ARingThatNoLongerReadsIsOpenedAgain) {
   start_session(nullptr, /*ring_retry_ms=*/100);
   publish(1);
-  ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  // Opening the ring and the frame event can both present frame 1.
+  ASSERT_TRUE(soon([&] {
+    std::scoped_lock const lock(sink_.mutex);
+    return sink_.last == frame_pixels(1);
+  }));
   ASSERT_TRUE(session_.status().ring);
   auto* header = static_cast<kcpc::FbRingHeader*>(region_.data());
   std::uint32_t const magic = header->magic.load();
