@@ -7,11 +7,9 @@ name: Deploy manual & homepage to GitHub Pages
 #   Settings → Pages → Build and deployment → Source: "GitHub Actions".
 #
 # The feed is rebuilt from the GitHub releases API on every deploy, so a
-# manual/** push never drops it, and after each release: the macOS job
-# uploads the DMG's update signature (konCePCja.dmg.edsig) as its last step,
-# and this workflow runs when that job's run completes. Not on
-# `release: published`, which fires before any asset exists.
-# tools/make_appcast.py lists only releases with that signature.
+# manual/** push never drops it. Any platform can finish last. Re-evaluate
+# after each release build and offer only complete releases. A failed
+# platform leaves the previous complete release at the top of the feed.
 
 on:
   push:
@@ -22,7 +20,7 @@ on:
       - '.github/workflows/pages.yml'
   workflow_dispatch:
   workflow_run:
-    workflows: ['MacOS build']
+    workflows: ['MacOS build', 'MSVC build', 'Linux packages']
     types: [completed]
 
 # The build job reads the repository and its releases and nothing else; only
@@ -31,7 +29,7 @@ permissions:
   contents: read
 
 # One deployment at a time; a newer run cancels an older one (each rebuilds
-# the whole site and the feed). A MacOS build that was not a successful
+# the whole site and the feed). A platform build that was not a successful
 # release run starts a run here too, which builds nothing: it gets a group
 # of its own, or it would cancel a deployment in progress.
 concurrency:
@@ -68,14 +66,33 @@ jobs:
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > "$work/releases.json"
           jq -r '.[] | select((.draft or .prerelease) | not)
                      | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
-                     | select(any(.assets[]; .name == "konCePCja.dmg.edsig"))
+                     | select(any(.assets[]; .name == "konCePCja.dmg.edsig" and .state == "uploaded" and .size > 0))
                      | .tag_name' "$work/releases.json" |
             while read -r tag; do
               gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
                 --pattern konCePCja.dmg.edsig --output "$work/sigs/$tag.edsig"
+              for arch in Win32 x64 ARM64; do
+                file="koncepcja-windows-$arch-setup.exe.edsig"
+                if jq -e --arg tag "$tag" --arg file "$file" '
+                  any(.[] | select(.tag_name == $tag) | .assets[];
+                      .name == $file and .state == "uploaded" and .size > 0)
+                ' "$work/releases.json" >/dev/null; then
+                  gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+                    --pattern "$file" --output "$work/sigs/$tag.$arch.edsig"
+                fi
+              done
             done
           python3 tools/make_appcast.py --releases "$work/releases.json" \
-            --sigs "$work/sigs" --out manual/site/appcast.xml
+            --sigs "$work/sigs" --out manual/site/appcast.xml \
+            --zsync-list "$work/zsync-list"
+          # Never replace the public feed with an empty one.
+          grep -q '<item>' manual/site/appcast.xml
+          # Publish both controls and the feed in the same deployment.
+          while read -r tag asset name; do
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$asset" --output "manual/site/$name"
+            grep -aFx "URL: https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/${asset%.zsync}" "manual/site/$name"
+          done < "$work/zsync-list"
           cat manual/site/appcast.xml
 
       - name: Upload Pages artifact

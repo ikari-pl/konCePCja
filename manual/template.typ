@@ -760,24 +760,26 @@
 // Set chapter footer title separately from the heading text
 // Use before the = heading: #set-chapter("Foundation Course")
 #let set-chapter(short-title) = {
-  chapter-title.update(short-title)
   is-chapter-page.update(true)
   chapter-h1-sep.update([ \ ])
   // Page break here (before the heading element) so the heading's location
   // is on the new page — fixes PDF outline bookmark destinations.
   v(1fr)
   pagebreak(weak: true)
+  // The preceding footer still needs its own chapter until the break.
+  chapter-title.update(short-title)
 }
 
 // Set appendix mode — resets numbering and uses "Appendix" label in footer/heading
 // Use before the = heading: #set-appendix(5, "Revisions and Updates")
 #let set-appendix(num, short-title) = {
-  chapter-title.update(short-title)
-  chapter-number.update(num - 1)  // will be incremented by the heading show rule
-  chapter-label.update("appendix")
   is-chapter-page.update(true)
   v(1fr)
   pagebreak(weak: true)
+  // The preceding footer still needs its own chapter until the break.
+  chapter-title.update(short-title)
+  chapter-number.update(num - 1)  // will be incremented by the heading show rule
+  chapter-label.update("appendix")
 }
 
 // Hardware label on the Amstrad case/monitor (bold Helvetica, like the physical labels)

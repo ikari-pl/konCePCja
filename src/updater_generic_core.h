@@ -53,6 +53,7 @@ class GenericUpdater {
   void check_now();
   void set_automatic(bool on);
   void skip_offer();
+  void clear_skip();
   void dismiss_offer();
   uint64_t generation() const;
   UpdaterView view() const;
@@ -67,6 +68,7 @@ class GenericUpdater {
   update::Consent consent_ = update::Consent::NotAsked;
   bool ask_consent_ = false;
   // The offered version the user closed the notice for, this session.
+  std::string disabled_reason_;
   std::optional<update::Version> dismissed_;
   // Goes up on each change made here (consent, dismiss, start, stop); added
   // to the checker's generation, so the sum still only goes up.

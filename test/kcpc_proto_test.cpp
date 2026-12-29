@@ -1384,3 +1384,51 @@ TEST(KcpcCodec, SnapshotAndConfigurationPayloadsRoundTrip) {
   EXPECT_FALSE(out.has_pending);
   EXPECT_TRUE(out.pending.empty());
 }
+
+TEST(KcpcCodec, ScopeRepliesRespectTheRequestAndDeviceLimits) {
+  kcpc::ScopeRequest q;
+  kcpc::ScopeReply s;
+  s.end = 40000;
+  s.wave.resize(40000, 0x7fff);
+  s.other_end = 512;
+  s.history.resize(6 * 512, 15);
+  auto accepts = [&] {
+    kcpc::Writer w;
+    kcpc::write_scope_reply(w, s);
+    EXPECT_LE(w.data().size() + 4, kcpc::kMinClientMaxFrame);
+    kcpc::Reader truncated(w.data().data(), w.data().size() - 1);
+    kcpc::ScopeReply out;
+    EXPECT_FALSE(kcpc::read_scope_reply(truncated, q, out));
+    kcpc::Reader r(w.data());
+    return kcpc::read_scope_reply(r, q, out);
+  };
+  EXPECT_TRUE(accepts());
+  q.limit = 20;
+  EXPECT_FALSE(accepts());
+  q.limit = 0;
+  s.wave.back() = 0x8000;
+  EXPECT_FALSE(accepts());
+  s.wave.clear();
+  s.history.back() = 16;
+  EXPECT_FALSE(accepts());
+  s = {};
+  s.kind = q.kind = kcpc::Scope::kTape;
+  s.deck.blocks = 2;
+  s.deck.block = 1;
+  s.offsets = {0, 3};
+  s.other_end = 1;
+  s.bits = {1};
+  EXPECT_TRUE(accepts());
+  s.bits = {2};
+  EXPECT_FALSE(accepts());
+  s.bits.clear();
+  s.deck.block = 2;  // End of tape after playing the last block.
+  EXPECT_TRUE(accepts());
+  s.deck.block = 3;
+  EXPECT_FALSE(accepts());
+  s = {};
+  s.kind = kcpc::Scope::kTape;
+  EXPECT_TRUE(accepts());
+  s.deck.block = 1;
+  EXPECT_FALSE(accepts());
+}

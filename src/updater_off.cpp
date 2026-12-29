@@ -34,6 +34,7 @@ void updater_check_now() {}
 void updater_check_now_background() {}
 void updater_set_automatic(bool /*on*/) {}
 void updater_skip_offer() {}
+void updater_clear_skip() {}
 void updater_dismiss_offer() {}
 
 // Nothing here ever offers or asks, so the topbar has nothing to redraw.

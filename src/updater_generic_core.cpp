@@ -14,7 +14,11 @@ bool GenericUpdater::start(const update::Gate& gate) {
     const std::scoped_lock lock(mu_);
     consent_ = consent;
     if (checker_) return true;
-    if (!update::updates_allowed(gate)) return false;
+    disabled_reason_ = update::updates_disabled_reason(gate);
+    if (!disabled_reason_.empty()) {
+      ++local_generation_;
+      return false;
+    }
   }
   const std::optional<update::Version> skipped =
       update::parse_version(settings_.skipped);
@@ -98,6 +102,13 @@ void GenericUpdater::skip_offer() {
   settings_.skipped = skipped;
 }
 
+void GenericUpdater::clear_skip() {
+  const std::scoped_lock lock(mu_);
+  if (!checker_) return;
+  checker_->clear_skip();
+  settings_.skipped.clear();
+}
+
 void GenericUpdater::dismiss_offer() {
   const std::scoped_lock lock(mu_);
   if (!checker_) return;
@@ -117,11 +128,13 @@ UpdaterView GenericUpdater::view() const {
   v.fetch_available = deps_.fetch_available;
   const std::scoped_lock lock(mu_);
   v.consent = consent_;
+  v.disabled_reason = disabled_reason_;
   v.generation = local_generation_;
   if (!checker_) return v;
   const UpdateStatus s = checker_->status();
   v.enabled = true;
   v.state = s.state;
+  if (s.skipped) v.skipped_version = s.skipped->to_string();
   v.error = s.error;
   v.last_check = s.last_check;
   v.ask_consent = ask_consent_;

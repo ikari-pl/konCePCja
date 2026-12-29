@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "cpc_key_tables.h"
+#include "log.h"
 
 AutoTypeQueue g_autotype_queue;
 
@@ -130,6 +131,11 @@ std::string AutoTypeQueue::enqueue(const std::string& text, bool replace,
   if (queued + parsed.size() > kMaxActions) return kQueueFull;
   if (replace) clear_locked();
 
+  // Count input without logging the pasted or remotely supplied text.
+  LOG_VERBOSE(
+      "Autotype: " << parsed.size() << " actions from "
+                   << (origin == AutoTypeOrigin::kRemote ? "KCPC" : "host")
+                   << ", " << queued << " already queued")
   // Append parsed actions to existing queue
   for (auto& a : parsed) {
     queue_.push_back(a);
@@ -260,6 +266,7 @@ bool AutoTypeQueue::has_pending_command(uint16_t koncpc_cmd) const {
 }
 
 void AutoTypeQueue::enqueue_legacy(const std::string& text) {
+  LOG_VERBOSE("Autotype: " << text.size() << " legacy input bytes")
   std::scoped_lock const lock(mutex_);
   // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)

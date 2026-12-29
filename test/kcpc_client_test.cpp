@@ -497,6 +497,13 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
 
   kcpc::ChipState chip;
   std::uint16_t layout = 0;
+  kcpc::ScopeReply scope;
+  ASSERT_TRUE(client->scope_read({}, scope).ok());
+  ASSERT_EQ(1u, scope.wave.size());
+  EXPECT_EQ(31, scope.wave.front());
+  ASSERT_TRUE(client->scope_read({kcpc::Scope::kTape}, scope).ok());
+  EXPECT_EQ(1u, scope.deck.blocks);
+  EXPECT_EQ(scope.deck.blocks, scope.deck.block);
   ASSERT_TRUE(client->chip_get(kcpc::Chip::kAsic, chip, layout).ok());
   EXPECT_EQ(layout, kcpc::kChipLayoutAsic);
   EXPECT_EQ(chip.stamp.frame, 77U);

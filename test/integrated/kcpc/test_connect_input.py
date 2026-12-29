@@ -315,7 +315,11 @@ def connect_input(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             assert int(state['input_dropped']) > dropped, state
             assert state['last_drop'] == 'observer', state
             assert rig.state() == ALL_UP, 'an observer\'s key reached the core'
+            assert frontend.ipc('pause').startswith('ERR 409 not-controller')
+            status = frontend.ok('remote')
+            assert ' command_error="PAUSE:' in status and ' why=' not in status, status
             frontend.ok('remote take')
+            assert ' command_error=' not in frontend.ok('remote')
             until('the frontend to control',
                   lambda: rig.status()['role'] == 'controller')
             rig.key('a', {KEY_A})

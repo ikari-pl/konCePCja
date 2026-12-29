@@ -15,6 +15,13 @@
 #include "imgui_ui_testable.h"
 #include "koncepcja.h"
 
+TEST(TapeDisplayBlock, CountsFromOneAndStopsAtTheFinalBlock) {
+  EXPECT_EQ(0, tape_display_block(0, 0));
+  EXPECT_EQ(1, tape_display_block(0, 260));
+  EXPECT_EQ(260, tape_display_block(259, 260));
+  EXPECT_EQ(260, tape_display_block(260, 260));
+}
+
 // ── Debugger step group ─────────────────────────────────────────────────────
 
 TEST(DebugStepControls, StepsOnlyWhilePausedAndNoWalkIsRunning) {
@@ -301,7 +308,7 @@ TEST(OptionsRevertSettings, UndoesEditsAndLeavesTheRestOfTheMachineAlone) {
   EXPECT_EQ(-1, live.crtc_type);
   EXPECT_EQ(1, live.joysticks);
   EXPECT_EQ(100u, live.snd_stereo_width);
-  EXPECT_EQ(100u, live.snd_channel_b);
+  EXPECT_EQ(45u, live.snd_channel_b);
   EXPECT_NE(saved.paused, live.paused);
   EXPECT_EQ("new.dsk", live.driveB.file);
   EXPECT_EQ("new.rom", live.rom_file[5]) << "the window restores slots itself";

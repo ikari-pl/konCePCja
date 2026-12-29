@@ -168,6 +168,10 @@ class KoncepcjaIpcServer {
 void ipc_check_pc_events(uint16_t pc);
 void ipc_check_mem_write_events(uint16_t addr, uint8_t val);
 void ipc_check_vbl_events();
+
+// Publish a coherent reply trailer at board creation and each frame boundary.
+// Called only by the owner of the machine.
+void ipc_publish_debug_context();
 // What subcycle_bridge_sync_probe() arms on the bus probe so pc= / mem= events
 // fire (beads-uj1c). Each returns 0 at the cost of one atomic load while no
 // such event is armed.

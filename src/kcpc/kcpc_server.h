@@ -307,6 +307,7 @@ struct ServerConfig {
   // CAP_CHIPS: CHIP_GET exists, mem_read is asked for the space ASIC_PAGE and
   // HELLO announces the capability, when this and the machine reads are set.
   ChipGetFn chip_get;
+  std::function<Status(const ScopeRequest&, ScopeReply&)> scope_read;
   // The CAP_SYMBOLS group: SYM_LIST, SYM_ADD, SYM_DEL and SYM_LOAD exist, and
   // HELLO announces the capability, only when all four are set and there is
   // a control role to edit with (CAP_MACHINE_WRITE).

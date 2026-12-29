@@ -57,6 +57,27 @@ keyboard-matrix row 9. Movement is reported as direction pulses ("mickeys") and
 the buttons map onto the joystick fire lines. Enable it with
 #cfg-key[input.amx_mouse] `= 1`.
 
+=== Check mouse input
+
+Start with `koncepcja -O input.amx_mouse=1` and load a program that
+supports the AMX mouse. Choose AMX in the program's own controls menu
+if it has one. Moving the mouse at the BASIC prompt is a poor test
+because BASIC does not draw an AMX pointer.
+
+To separate the program's input handling from the host mouse, send these
+commands over IPC (Chapter 9). Leave the CPC running so the program can
+read the joystick port between the press and release.
+
+```
+input mouse move 10 -4
+input mouse button L down
+input mouse button L up
+```
+
+`OK` acknowledges the injected motion or button change. Watch the program
+for the result. If it responds to these commands, check whether a menu
+or debugger window has the host's input focus.
+
 == Symbiface II
 
 #idx("Symbiface II")A multi-function expansion board providing three devices:

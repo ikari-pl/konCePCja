@@ -117,7 +117,10 @@ measured volume curve (`kPsgDac`: 16 distinct levels, steps of 1.4 to 4.4 dB, ab
 
 **Output**: `psg_levels()` gives each channel's level (0..31) for the current tick.
 Board-specific stereo panning + the digiblaster/tape mix are *outside* the AY core
-(they belong to the audio bridge); this Device only gives the three levels. Sample-rate
+(they belong to the audio bridge); this Device only gives the three levels. The
+stereo network is the same on the 6128, the 6128 Plus and the GX4000: A to the left
+and C to the right through 10K, B to both sides through 22K, so B is 10/22 (6.8 dB)
+below A or C on a side (`PsgMix` in `src/subcycle/psg_output.h`). Sample-rate
 resampling from 1 MHz to the host rate is the machine's output stage
 (`src/subcycle/psg_output.h`: band-limited steps; checked against ayumi by
 `test/hw/psg_output_test.cpp`).

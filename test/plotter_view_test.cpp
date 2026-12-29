@@ -9,12 +9,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 #include "headless_imgui.h"
 #include "hw/plotter_hp7470a.h"
+#include "imgui.h"
 #include "imgui_state.h"
 #include "imgui_ui.h"
 #include "koncepcja.h"
@@ -131,6 +133,54 @@ TEST_F(PlotterViewTest, CommandsNeverReadBesideARunningFrame) {
   EXPECT_TRUE(plotter_view_clear());
   ASSERT_TRUE(plotter_view_status(status));
   EXPECT_EQ(status.segments, 0u);
+}
+
+TEST_F(PlotterViewTest, OnlyTheFirstDroppedSegmentMakesThePageIncomplete) {
+  // Start one line short of the limit. Extend a real state blob using its
+  // documented count field instead of clocking millions of serial bits.
+  const Device* dev = subcycle_bridge_machine()->plotter();
+  send(*dev, "IN;SP1;PU0,0;");
+  std::vector<uint8_t> blob(dev->state_size(dev->self));
+  dev->save(dev->self, blob.data());
+  constexpr uint32_t count = PLOTTER_HP7470A_MAX_SEGS - 1;
+  std::memcpy(blob.data() + 1, &count, sizeof(count));
+  blob.resize(blob.size() + count * sizeof(PlotSeg));
+  ASSERT_TRUE(plotter_hp7470a_state_fits(blob.data(), blob.size()));
+  dev->load(dev->self, blob.data());
+
+  PlotterViewStatus status;
+  send(*dev, "PD100,100;");
+  ASSERT_TRUE(plotter_view_status(status));
+  EXPECT_EQ(status.segments, PLOTTER_HP7470A_MAX_SEGS);
+  EXPECT_FALSE(status.page_overflow);
+  EXPECT_FALSE(plotter_view_page().status.page_overflow);
+
+  HeadlessImGui gui;
+  // A full sheet spans several 16-bit index buffers in the real renderer.
+  ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+  const auto preview = [&] {
+    return gui.settled_frames([] {
+      ImGui::SetNextWindowSize(ImVec2(900, 700));
+      imgui_render_plotter_preview();
+    });
+  };
+  const int full = preview();
+  ASSERT_GT(full, 0);
+
+  // The number of stored segments and the revision stay the same here.
+  // The preview must still pick up the warning.
+  send(*dev, "PD200,200;");
+  ASSERT_TRUE(plotter_view_status(status));
+  EXPECT_EQ(status.segments, PLOTTER_HP7470A_MAX_SEGS);
+  EXPECT_TRUE(status.page_overflow);
+  EXPECT_TRUE(plotter_view_page().status.page_overflow);
+  EXPECT_GT(preview(), full) << "the warning must also be drawn";
+
+  ASSERT_TRUE(plotter_view_clear());
+  ASSERT_TRUE(plotter_view_status(status));
+  EXPECT_FALSE(status.page_overflow);
+  EXPECT_EQ(status.segments, 0u);
+  EXPECT_FALSE(plotter_view_page().status.page_overflow);
 }
 
 TEST_F(PlotterViewTest, WithoutAPlotterThePageIsEmpty) {

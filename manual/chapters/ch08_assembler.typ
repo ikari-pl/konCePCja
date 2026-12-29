@@ -87,7 +87,68 @@ the results:
   [`asm source`], [Read the current source buffer],
 )
 
-Because assembled symbols feed straight into the disassembler and the IPC
-#ipc-cmd[sym] commands, you can assemble a routine, breakpoint one of its labels
-by name, and step through it --- a complete edit-assemble-debug loop inside the
-emulator.
+== Catch a write from a BASIC call
+
+#idx("watchpoint example")Start a fresh 6128 with no watchpoints and
+wait for BASIC. This example uses six bytes starting at `&8000` and
+writes one byte to `&6000`. Save this text as `marker.asm`.
+
+```
+        org &8000
+        ld a, &5B
+        ld (&6000), a
+        ret
+```
+
+Send these commands over IPC. Use the full path to the source file,
+in double quotes if it contains spaces.
+
+```
+pause
+asm load marker.asm
+asm errors
+asm assemble
+mem read 0x8000 6
+```
+
+Look for `OK no-errors`, then `OK bytes=6 start=8000 end=8006`.
+The end address is the first byte *after* the code. The read should
+return `OK 3E5B320060C9`. If you edit the file, repeat `asm load`
+before checking again.
+
+Now set the destination byte to zero and watch for a write. The
+`autotype` command queues a BASIC call. The CPC reads it when you
+send `run`.
+
+```
+mem write 0x6000 00
+wp add 0x6000 1 w
+autotype CALL &8000~RETURN~
+run
+wait bp 5000
+disasm 0x8000 3
+```
+
+Check the address and the old and new values in the stop report.
+
+```
+OK PC=8005 WATCH=1 WP_ADDR=6000 WP_VAL=5B WP_OLD=00
+```
+
+The store begins at `8002` and occupies three bytes. The next
+instruction at `8005` is `ret`. The store has already happened, so
+`mem read 0x6000 1` now returns `OK 5B`.
+
+Finish the call and let BASIC print the same byte in decimal. Check
+`wp list` first and replace 0 below if the watchpoint has another index.
+
+```
+wp del 0
+autotype PRINT PEEK(&6000)~RETURN~
+wait vbl 150
+```
+
+#figure(image("../images/marker-result.png", width: 68%), caption: [BASIC reads 91, the decimal value of the byte the Z80 wrote.])
+
+The machine is paused again. Use `screenshot` to capture the result
+even in headless mode, then `run` to continue.

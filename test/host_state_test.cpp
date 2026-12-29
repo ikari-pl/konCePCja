@@ -18,6 +18,7 @@ class HostStateTest : public ::testing::Test {
   void TearDown() override {
     host_frame_metrics_publish(saved_metrics_);
     g_host_tape = saved_tape_;
+    host_tape_publish(saved_tape_.motor, saved_tape_.playing);
     host_status_publish(saved_status_);
   }
 
@@ -88,19 +89,43 @@ TEST_F(HostStateTest, StatusViewStartsDark) {
   HostStatusView const fresh;
   EXPECT_FALSE(fresh.drive_a_led);
   EXPECT_FALSE(fresh.drive_b_led);
+  EXPECT_FALSE(fresh.disc_altered);
   EXPECT_TRUE(fresh.fps_text.empty());
 }
 
 TEST_F(HostStateTest, StatusPublishReplacesTheWholeStatus) {
-  host_status_publish({true, false, "50FPS 100%"});
+  host_status_publish({true, false, true, "50FPS 100%"});
   HostStatusView got = host_status();
   EXPECT_TRUE(got.drive_a_led);
   EXPECT_FALSE(got.drive_b_led);
+  EXPECT_TRUE(got.disc_altered);
   EXPECT_EQ(got.fps_text, "50FPS 100%");
   host_status_publish({});
   got = host_status();
   EXPECT_FALSE(got.drive_a_led);
+  EXPECT_FALSE(got.disc_altered);
   EXPECT_TRUE(got.fps_text.empty());
 }
 
 }  // namespace
+
+TEST_F(HostStateTest, TapeSnapshotOwnsBothRingsAndTheMatchingBlock) {
+  g_host_tape = HostTapeView{};
+  g_host_tape.block_offsets.resize(3);
+  g_host_tape.current_block = 2;
+  host_tape_push_wave(127);
+  host_tape_push_decoded(1);
+  host_tape_publish(true, true);
+  g_host_tape = HostTapeView{};
+  const auto seen = host_tape_scope();
+  EXPECT_EQ(2, seen.current_block);
+  EXPECT_EQ(3, seen.blocks);
+  EXPECT_TRUE(seen.motor && seen.playing);
+  EXPECT_EQ(1, seen.wave_head);
+  EXPECT_EQ(127, seen.wave_buf[0]);
+  EXPECT_EQ(1, seen.decoded_head);
+  EXPECT_EQ(1, seen.decoded_buf[0]);
+  host_tape_publish(false, false);
+  EXPECT_EQ(0, host_tape_scope().decoded_head);
+  EXPECT_EQ(0, host_tape_scope().blocks);
+}

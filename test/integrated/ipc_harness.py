@@ -1104,6 +1104,31 @@ def test_wait_vbl_counts_real_frames():
     return True
 
 
+def test_repaint_preserves_run_state():
+    """Repaint a running and a stopped machine, including the PNG error path."""
+    with EmulatorRunner() as emu, tempfile.TemporaryDirectory() as td:
+        if not emu.start('-O', 'system.limit_speed=0'):
+            return False
+        ipc = emu.ipc
+        path = os.path.join(td, 'repaint.png')
+        for _ in range(5):
+            ok, resp = ipc.send_command(f'repaint --screenshot {path}')
+            if not ok or not _read_bytes(path).startswith(b'\x89PNG'):
+                print(f'FAIL: running repaint: {resp}')
+                return False
+        if 'paused=0' not in ipc.send_command('status')[1] or not ipc.pause():
+            return False
+        before = ipc.send_command('regs')
+        if not ipc.send_command(f'repaint --screenshot {path}')[0]:
+            return False
+        still = _read_bytes(path)
+        if ipc.send_command(f'repaint --screenshot {td}')[0]:
+            return False
+        if not ipc.send_command(f'repaint --screenshot {path}')[0]:
+            return False
+        return still == _read_bytes(path) and before == ipc.send_command('regs')
+
+
 def test_a_paused_window_shows_the_stepped_frame() -> bool:
     """The window of a paused machine shows the last frame it finished: a frame
     step changes the picture, with the speed limiter on or off."""
@@ -1281,7 +1306,7 @@ def test_config_set_machine_keys_on_a_running_machine():
                           ('config get stereo_width', 'OK 30'),
                           ('config set stereo_width 101', 'ERR 400'),
                           ('config set channel_b 50', 'OK'),
-                          ('config set channel_b 49', 'ERR 400'),
+                          ('config set channel_b 39', 'ERR 400'),
                           ('config get channel_b', 'OK 50')):
             _, resp = ipc.send_command(cmd)
             if not resp.startswith(want):
@@ -2188,6 +2213,11 @@ def test_reg_set_halt_is_refused():
         if not ok:
             print(f"FAIL: step 2: {resp}")
             return False
+        # No completed frame between the edit and this stop. A trailer
+        # cached only at vertical blank would omit both flags.
+        if '|HALT|DI]' not in resp or '|paused|' not in resp:
+            print(f"FAIL: stale debug context after DI : HALT: {resp}")
+            return False
         if not halt_is('01', 'after executing DI : HALT'):
             return False
         if not refused('reg set HALT 0'):
@@ -2901,6 +2931,9 @@ def test_typing_over_telnet():
             if not oracle.read_until(b'Ready', 30.0):
                 print(f"FAIL: no BASIC prompt: {oracle.data!r}")
                 return False
+            # A real terminal negotiates SUPPRESS-GO-AHEAD and sends its
+            # size before typing. Option 3 and width 80 must not type ESC or P.
+            sock.sendall(b'\xff\xfb\x03\xff\xfd\x03\xff\xfa\x1f\x00P\x00\x18\xff\xf0')
             # X, DEL: the backspace has to land too, or this is no command.
             sock.sendall(b'PRINT 13*7X\x7f\r\n')
             if not oracle.read_until(b'91', 30.0):
@@ -7045,6 +7078,7 @@ def main():
         test_reset_keeps_the_built_ram_while_a_larger_size_is_staged,
         test_wait_vbl_counts_real_frames,
         test_hash_frame_is_the_machine_frame,
+        test_repaint_preserves_run_state,
         test_a_paused_window_shows_the_stepped_frame,
         test_wait_vbl_timeout_ends_stopped,
         test_pause_replies_once_stopped,
