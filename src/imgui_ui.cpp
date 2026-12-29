@@ -2708,18 +2708,23 @@ void render_connect_status() {
     ImGui::TextUnformatted(remote::link_name(st.link));
   }
   ImGui::AlignTextToFramePadding();
-  ImGui::TextDisabled("%s", st.why.empty()
-                                ? "Media, Settings and reset: use the "
-                                  "core's own window or its IPC"
-                                : st.why.c_str());
+  if (!st.command_error.empty()) {
+    ImGui::TextDisabled("%s", st.command_error.c_str());
+  } else {
+    ImGui::TextDisabled("%s", st.why.empty()
+                                  ? "Media, Settings and reset: use the "
+                                    "core's own window or its IPC"
+                                  : st.why.c_str());
+  }
 }
 
-// Over the picture while the core is not connected: the window stays, says
-// so, and the session tries the same port again (decision D-G).
+// Keep the missing picture reason visible even if a command was refused.
 void render_connect_overlay() {
   remote::Status const st = koncpc_connect_status();
-  if (st.link == remote::Link::kConnected) return;
-  std::string const text = remote::link_down_text(st);
+  if (st.link == remote::Link::kConnected && st.ring) return;
+  std::string const text = st.link == remote::Link::kConnected
+                               ? "Waiting for video from the core"
+                               : remote::link_down_text(st);
   const char* const line = text.c_str();
   ImGuiViewport const* vp = ImGui::GetMainViewport();
   ImDrawList* dl = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
