@@ -326,7 +326,7 @@ class t_CPC {
   unsigned int snd_stereo = 0;
   unsigned int snd_volume = 0;
   unsigned int snd_stereo_width = 100;  // percent, 0 = mono
-  unsigned int snd_channel_b = 100;     // percent on each side, 50-100
+  unsigned int snd_channel_b = 45;      // percent on each side, 40-100
   unsigned int snd_pp_device = 0;
   unsigned int snd_buffersize = 0;
   union {

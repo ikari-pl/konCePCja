@@ -197,15 +197,17 @@ TEST(PsgOutput, NothingIsRoundedBeforeTheSample) {
   EXPECT_NEAR(peak, 100, 12);  // the step, its overshoot, the DC block
 }
 
-// The settings left alone change nothing, at any level.
-TEST(PsgMix, TheDefaultIsALeftCRightAndBOnBoth) {
+// The settings left alone are the boards' resistors: A and C through 10K, B
+// through 22K to each side.
+TEST(PsgMix, TheDefaultIsALeftCRightAndBOnBothThroughTwiceTheResistor) {
+  EXPECT_NEAR(subcycle::PsgMix{}.centre, 100 * 10.0 / 22.0, 0.5);
   for (long const a : subcycle::kPsgDac)
     for (long const b : subcycle::kPsgDac)
       for (long const c : subcycle::kPsgDac)
         for (long const dac : {-65536L, -512L, 0L, 65024L}) {
           subcycle::PsgSides const s = subcycle::psg_mix(a, b, c, dac, {});
-          ASSERT_EQ(s.left, a + b + dac);
-          ASSERT_EQ(s.right, c + b + dac);
+          ASSERT_EQ(s.left, a + (b * 45 / 100) + dac);
+          ASSERT_EQ(s.right, c + (b * 45 / 100) + dac);
         }
 }
 
@@ -220,8 +222,8 @@ TEST(PsgMix, WidthMovesAAndCTogetherAndCentreIsTheLevelOfB) {
   s = subcycle::psg_mix(0, kFull, 0, 1000, {100, 50});
   EXPECT_EQ(s.left, (kFull / 2) + 1000) << "the DACs are not channel B";
   EXPECT_EQ(s.right, (kFull / 2) + 1000);
-  for (int width = 0; width <= 100; ++width)  // no mix is louder than today's
-    for (int centre = 50; centre <= 100; ++centre) {
+  for (int width = 0; width <= 100; ++width)  // room for the loudest mix
+    for (int centre = 40; centre <= 100; ++centre) {
       s = subcycle::psg_mix(kFull, kFull, kFull, kFull, {width, centre});
       EXPECT_LE(std::max(s.left, s.right), 3 * kFull);
     }

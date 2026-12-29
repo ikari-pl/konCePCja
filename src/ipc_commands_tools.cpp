@@ -744,7 +744,7 @@ void register_tools_commands() {
       "Access emulator settings",
       "Reads or modifies internal emulator configuration variables.\n"
       "  Keys include model (0-3), crtc_type, ram_size, silicon_disc, "
-      "stereo_width (0-100), channel_b (50-100), "
+      "stereo_width (0-100), channel_b (40-100), "
       "kbd_layout (host keymap file; `config get kbd_layouts` lists the "
       "choices; `set` applies on the next frame, like the Settings combo), "
       "fullscreen (0|1; `set` applies on the next frame, like the View menu), "

@@ -1167,7 +1167,7 @@ is read, so a client connecting at launch may see it briefly.
 | `config set silicon_disc <0\|1>` | Enable/disable Silicon Disc |
 | `config get stereo_width` / `config get channel_b` | `OK <percent>` — the two sliders of Settings ▸ Audio |
 | `config set stereo_width <0-100>` | How far apart the sound chip's channels are: 100 (default) = A left only, C right only; 0 = the same on both sides. Applied at once, over up to 40 ms so that it does not click. `ERR 400 stereo_width must be 0-100` |
-| `config set channel_b <50-100>` | How loud channel B is on each side, percent of A and C (default 100). Applied like `stereo_width`. `ERR 400 channel_b must be 50-100` |
+| `config set channel_b <40-100>` | How loud channel B is on each side, percent of A and C (default 45, the 10K and 22K resistors of the boards). Applied like `stereo_width`. `ERR 400 channel_b must be 40-100` |
 
 ## Status
 

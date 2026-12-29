@@ -1306,7 +1306,7 @@ def test_config_set_machine_keys_on_a_running_machine():
                           ('config get stereo_width', 'OK 30'),
                           ('config set stereo_width 101', 'ERR 400'),
                           ('config set channel_b 50', 'OK'),
-                          ('config set channel_b 49', 'ERR 400'),
+                          ('config set channel_b 39', 'ERR 400'),
                           ('config get channel_b', 'OK 50')):
             _, resp = ipc.send_command(cmd)
             if not resp.startswith(want):
