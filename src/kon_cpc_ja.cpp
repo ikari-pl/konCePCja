@@ -3968,12 +3968,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       // custom directory must follow the same relocation as its setting.
       auto source = (cwd / value).lexically_normal();
       if (!source.has_filename()) source = source.parent_path();
-      if (bundle_user_source(source, bundle)) {
-        UserFileMoves report;
-        move_user_files(source, moved, report);
-        g_bundle_migration.record(report, key, source);
-        log_bundle_moves(report);
-      }
+      log_bundle_moves(migrate_bundle_setting(source, bundle, user_dir, moved,
+                                              key, g_bundle_migration));
       LOG_INFO(section << "." << key << ": '" << value
                        << "' is inside the app bundle; using '" << moved
                        << "'");

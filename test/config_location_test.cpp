@@ -318,11 +318,12 @@ TEST(ConfigLocation, CustomDirectoriesMigrateWithoutTouchingTheBundlePayload) {
   for (const auto& source :
        {resources, macos, resources / "rom", resources / "rom/cpc.rom",
         macos / "koncepcja", tree.root}) {
-    EXPECT_FALSE(bundle_user_source(source, resources)) << source;
+    EXPECT_EQ(BundleSource::Skip, bundle_user_source(source, resources))
+        << source;
   }
   UserFileMoves report;
   for (const auto& source : {resources / "mysnaps", macos / "custom.dat"}) {
-    ASSERT_TRUE(bundle_user_source(source, resources));
+    ASSERT_EQ(BundleSource::Move, bundle_user_source(source, resources));
     const auto target = config_relocate_out_of_bundle(
         "file", source == macos / "custom.dat" ? "printer_file" : "snap_path",
         source.string(), resources.string(), user.string(), macos);
@@ -333,9 +334,101 @@ TEST(ConfigLocation, CustomDirectoriesMigrateWithoutTouchingTheBundlePayload) {
   EXPECT_EQ("printer", tree.read(user / "custom.dat"));
 #ifndef _WIN32
   fs::create_directory_symlink(resources / "rom", resources / "alias");
-  EXPECT_FALSE(bundle_user_source(resources / "alias/cpc.rom", resources));
+  EXPECT_EQ(BundleSource::Pending,
+            bundle_user_source(resources / "alias/cpc.rom", resources));
 #endif
 }
+
+TEST(ConfigLocation, NestedMacOSSettingsAgreeInEitherOrder) {
+  TempTree t;
+  const auto contents = t.root / "Test.app/Contents";
+  const auto resources = contents / "Resources";
+  const auto cwd = contents / "MacOS";
+  for (bool parent_first : {true, false}) {
+    const auto user = t.root / (parent_first ? "first" : "last");
+    t.write(cwd / "foo/bar/game.cpr", "cart");
+    t.write(cwd / "foo/a.sna", "snap");
+    BundleMigration migration;
+    for (bool parent : {parent_first, !parent_first}) {
+      const auto* key = parent ? "snap_path" : "cart_path";
+      const auto* value = parent ? "foo" : "foo/bar";
+      const auto target = config_relocate_out_of_bundle(
+          "file", key, value, resources.string(), user.string(), cwd);
+      EXPECT_EQ(user / value, fs::path(target));
+      migrate_bundle_setting(cwd / value, resources, user, target, key,
+                             migration);
+    }
+    EXPECT_FALSE(migration.pending());
+    EXPECT_EQ("cart", t.read(user / "foo/bar/game.cpr"));
+    EXPECT_EQ("snap", t.read(user / "foo/a.sna"));
+  }
+}
+
+#ifndef _WIN32
+TEST(ConfigLocation, LinkedSettingsStayPendingAcrossConfigChanges) {
+  TempTree t;
+  const auto contents = t.root / "Test.app/Contents";
+  const auto resources = contents / "Resources";
+  const auto user = t.root / "user";
+  t.write(resources / "data/games/game.dsk", "disk");
+  fs::create_directory_symlink("data", resources / "alias");
+  for (const auto* name : {"alias", "alias/games"}) {
+    BundleMigration first;
+    const auto src = resources / name;
+    const auto dst = config_relocate_out_of_bundle(
+        "file", "dsk_path", src.string(), resources.string(), user.string(),
+        contents / "MacOS");
+    migrate_bundle_setting(src, resources, user, dst, "dsk_path", first);
+    first.check_sources(contents, user);
+    EXPECT_TRUE(first.retry("dsk_path"));
+    EXPECT_TRUE(first.pending());
+    EXPECT_EQ("disk", t.read(resources / "alias/games/game.dsk"));
+    EXPECT_FALSE(fs::exists(dst));
+  }
+  BundleMigration next;
+  next.check_sources(contents, user);
+  EXPECT_TRUE(next.pending());
+  fs::remove(resources / "alias");
+  fs::rename(resources / "data", user / "alias");
+  BundleMigration resolved;
+  resolved.check_sources(contents, user);
+  EXPECT_FALSE(resolved.pending());
+  EXPECT_EQ("disk", t.read(user / "alias/games/game.dsk"));
+}
+
+TEST(ConfigLocation, NestedSettingsNeverMoveThroughALinkedDestination) {
+  TempTree t;
+  const auto contents = t.root / "Test.app/Contents";
+  const auto src = contents / "MacOS/foo/bar";
+  const auto user = t.root / "user";
+  t.write(src / "cart.cpr", "mine");
+  fs::create_directories(user);
+  fs::create_directories(t.root / "other");
+  fs::create_directory_symlink(t.root / "other", user / "foo");
+  BundleMigration migration;
+  migrate_bundle_setting(src, contents / "Resources", user, user / "foo/bar/",
+                         "cart_path", migration);
+  EXPECT_TRUE(migration.pending());
+  EXPECT_TRUE(migration.retry("cart_path"));
+  EXPECT_EQ("mine", t.read(src / "cart.cpr"));
+  EXPECT_TRUE(fs::is_empty(t.root / "other"));
+}
+
+TEST(ConfigLocation, InaccessibleCustomSourceKeepsItsKey) {
+  if (geteuid() == 0) GTEST_SKIP() << "root searches anything";
+  TempTree t;
+  const auto resources = t.root / "Contents/Resources";
+  t.write(resources / "private/snap/a.sna", "data");
+  fs::permissions(resources / "private", fs::perms::none);
+  BundleMigration first;
+  migrate_bundle_setting(resources / "private/snap", resources, t.root / "user",
+                         t.root / "user/snap", "snap_path", first);
+  fs::permissions(resources / "private", fs::perms::owner_all);
+  EXPECT_TRUE(first.pending());
+  EXPECT_TRUE(first.retry("snap_path"));
+  EXPECT_EQ("data", t.read(resources / "private/snap/a.sna"));
+}
+#endif
 
 TEST(MoveUserFiles, MovesAFolderTreeAndRemovesTheSource) {
   TempTree t;

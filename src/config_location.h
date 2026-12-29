@@ -153,12 +153,11 @@ inline std::string config_expand_home(const std::string& value,
 // bundle whose Contents/Resources is `bundle_resources_dir`. A value inside
 // the .app (relative values are read against the effective working
 // directory, which stays at the launch directory for an external -c) moves to
-// `user_dir`: what was under Contents/Resources keeps its path below it
-// ("../Resources/snap" becomes
-// "<user_dir>/snap"), anything else keeps its file name ("./printer.dat"
-// becomes "<user_dir>/printer.dat"). A trailing '/' is kept. Other keys,
-// values outside the bundle, and an empty `bundle_resources_dir` or
-// `user_dir` leave the value as it is.
+// `user_dir`. Preserve the path below Resources or MacOS so nested
+// settings still point into the same tree regardless of migration order.
+// "./printer.dat" becomes "<user_dir>/printer.dat". Keep a trailing '/'.
+// Other keys, values outside the bundle and an empty bundle or user
+// directory leave the value as it is.
 inline std::string config_relocate_out_of_bundle(
     const std::string& section, const std::string& key,
     const std::string& value, const std::string& bundle_resources_dir,
@@ -187,8 +186,10 @@ inline std::string config_relocate_out_of_bundle(
   };
   if (!inside(p, app)) return value;
   fs::path moved = fs::path(user_dir);
-  if (inside(p, resources)) {
-    const fs::path rel = p.lexically_relative(resources);
+  const auto macos = contents / "MacOS";
+  const auto& parent = inside(p, resources) ? resources : macos;
+  if (inside(p, parent)) {
+    const auto rel = p.lexically_relative(parent);
     if (rel != ".") moved /= rel;
   } else {
     moved /= p.filename();
@@ -199,34 +200,49 @@ inline std::string config_relocate_out_of_bundle(
   return out;
 }
 
-// A relocated user path may name a custom folder or printer file. Only
-// migrate entries below Resources or MacOS, never the directories themselves,
-// shipped content, or paths reached through a symlink.
-inline bool bundle_user_source(const std::filesystem::path& source,
-                               const std::filesystem::path& resources) {
+// Inspect one component at a time, including on a later launch when
+// the only record of the source may be in .pending-bundle-moves.
+inline std::filesystem::file_status bundle_path_status(
+    std::filesystem::path root, const std::filesystem::path& relative,
+    std::error_code& ec) {
   namespace fs = std::filesystem;
-  const fs::path macos = resources.parent_path() / "MacOS";
-  for (const auto& parent : {resources, macos}) {
+  auto status = fs::symlink_status(root, ec);
+  for (const auto& part : relative) {
+    if (ec || fs::is_symlink(status) || !fs::exists(status)) break;
+    root /= part;
+    status = fs::symlink_status(root, ec);
+  }
+  return status;
+}
+
+// Only move custom entries below Resources or MacOS. A missing entry or
+// shipped payload needs no move. An unsafe or unreadable path needs a retry.
+enum class BundleSource { Skip, Move, Pending };
+
+inline BundleSource bundle_user_source(const std::filesystem::path& source,
+                                       const std::filesystem::path& resources) {
+  namespace fs = std::filesystem;
+  const auto contents = resources.parent_path();
+  for (const auto& parent : {resources, contents / "MacOS"}) {
     const fs::path rel = source.lexically_relative(parent);
     if (rel.empty() || rel == "." || *rel.begin() == "..") continue;
-    const fs::path top = parent / *rel.begin();
     std::error_code ec;
+    const auto status =
+        bundle_path_status(contents, source.lexically_relative(contents), ec);
+    if (ec == std::errc::no_such_file_or_directory) return BundleSource::Skip;
+    if (ec || fs::is_symlink(status)) return BundleSource::Pending;
+    if (!fs::exists(status)) return BundleSource::Skip;
+    const fs::path top = parent / *rel.begin();
     // equivalent also catches a case or spelling alias on a Mac volume.
     for (const auto* name : {"resources", "rom", "docs", "layouts", "koncepcja",
                              "koncepcja.cfg", "koncepcja.icns", "LICENSE.md",
                              "NOTICE.md", "README.md", "imgui.ini"}) {
       if (top == parent / name || fs::equivalent(top, parent / name, ec))
-        return false;
+        return BundleSource::Skip;
     }
-    fs::path current = parent;
-    if (fs::is_symlink(current, ec) || ec) return false;
-    for (const auto& part : rel) {
-      current /= part;
-      if (fs::is_symlink(current, ec) || ec) return false;
-    }
-    return true;
+    return BundleSource::Move;
   }
-  return false;
+  return BundleSource::Skip;
 }
 
 // What the first launch of a fixed build moves out of the bundle: the
@@ -319,7 +335,7 @@ class BundleMigration {
         }
         const auto source = contents / relative;
         sources_.erase(source);
-        const auto st = fs::symlink_status(source, ec);
+        const auto st = bundle_path_status(contents, relative, ec);
         if (ec == std::errc::no_such_file_or_directory) continue;
         if (fs::is_directory(st) && fs::is_empty(source, ec) && !ec) continue;
         if (problem_.empty()) problem_ = source.string();
@@ -485,6 +501,40 @@ inline void move_user_files(const std::filesystem::path& src,
     }
   }
   bundle_detail::move_entry(src, dst, out);
+}
+
+// A setting can point at a link itself or through a linked parent.
+// Keep its original INI value and the update guard in either case.
+inline UserFileMoves migrate_bundle_setting(
+    const std::filesystem::path& source, const std::filesystem::path& resources,
+    const std::filesystem::path& user, std::filesystem::path destination,
+    const std::string& key, BundleMigration& migration) {
+  UserFileMoves report;
+  switch (bundle_user_source(source, resources)) {
+    case BundleSource::Skip:
+      return report;
+    case BundleSource::Pending:
+      report.failed.push_back(source.string() +
+                              ": linked or inaccessible path");
+      break;
+    case BundleSource::Move: {
+      // A nested path must not write through an existing linked parent.
+      if (!destination.has_filename()) destination = destination.parent_path();
+      std::error_code ec;
+      const auto status =
+          bundle_path_status(user, destination.lexically_relative(user), ec);
+      if (std::filesystem::is_symlink(status) ||
+          (ec && ec != std::errc::no_such_file_or_directory)) {
+        report.failed.push_back(destination.string() +
+                                ": linked or inaccessible destination");
+      } else {
+        move_user_files(source, destination, report);
+      }
+      break;
+    }
+  }
+  migration.record(report, key, source);
+  return report;
 }
 
 // True when this process can create a file in `dir` (which is created first
