@@ -2901,6 +2901,9 @@ def test_typing_over_telnet():
             if not oracle.read_until(b'Ready', 30.0):
                 print(f"FAIL: no BASIC prompt: {oracle.data!r}")
                 return False
+            # A real terminal negotiates SUPPRESS-GO-AHEAD and sends its
+            # size before typing. Option 3 and width 80 must not type ESC or P.
+            sock.sendall(b'\xff\xfb\x03\xff\xfd\x03\xff\xfa\x1f\x00P\x00\x18\xff\xf0')
             # X, DEL: the backspace has to land too, or this is no command.
             sock.sendall(b'PRINT 13*7X\x7f\r\n')
             if not oracle.read_until(b'91', 30.0):
