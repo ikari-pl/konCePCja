@@ -14,7 +14,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -900,8 +899,7 @@ void emulator_reset(const CpcRunCause& cause) {
 
   // CPC
   CPC.cycle_count = CYCLE_COUNT_INIT;
-  for (auto& row : keyboard_matrix)
-    row.store(0xff, std::memory_order_relaxed);  // clear CPC keyboard matrix
+  kbd_matrix_release_all(keyboard_matrix);
   for (auto& row : keyboard_matrix_live)
     row.store(0xff, std::memory_order_relaxed);  // and its per-frame snapshot
   CPC.tape_motor = 0;
@@ -983,7 +981,7 @@ void koncpc_reload_host_keymap() {
   // would be released through the new one — a different CPC key, leaving the
   // original matrix bit stuck down.  Release everything first; the user gets
   // one keyup they did not type, not a key that never comes up.
-  for (auto& row : keyboard_matrix) row.store(0xFF, std::memory_order_relaxed);
+  kbd_matrix_release_all(keyboard_matrix);
   for (auto& row : keyboard_matrix_live)
     row.store(0xFF, std::memory_order_relaxed);
   reload_input_mapper();
@@ -5452,25 +5450,6 @@ void handle_mouse_joystick_button(const SDL_MouseButtonEvent& event,
 }  // namespace
 #endif
 
-// Publish a consistent snapshot of the pending keyboard matrix into the live
-// matrix that the CPC firmware actually scans.  Called once per frame, before
-// z80_execute(), on whichever thread runs the emulation (the Z80 thread in GUI
-// mode, the main thread in headless mode).  Holding g_kbd_matrix_mutex makes
-// the 16-byte copy atomic with respect to any in-progress key+shift write on
-// the main/IPC threads, so the firmware never scans a shifted key without its
-// SHIFT line set ('1'->'&' on shifted-digit layouts).  See beads-2qg/d1n.
-namespace {
-void publish_keyboard_snapshot() {
-  std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
-  for (int i = 0; i < 16; i++) {
-    keyboard_matrix_live[i].store(
-        keyboard_matrix[i].load(std::memory_order_relaxed),
-        std::memory_order_relaxed);
-  }
-  g_kbd_publish_serial.fetch_add(1, std::memory_order_release);
-}
-}  // namespace
-
 // ---- One emulated frame, shared by both loops (beads-cv2.2) ----
 //
 // The GUI's Z80 thread (z80_thread_main) and the -H main loop used to carry
@@ -5704,9 +5683,10 @@ void record_frame_timing() {
 void session_frame() {
   if (g_session.state() == SessionState::RECORDING) {
     uint8_t rows[16];
-    for (int row = 0; row < 16; row++) {
+    // Record the pending matrix for the next frame, including mouse motion.
+    kbd_matrix_read(keyboard_matrix, rows);
+    for (int row = kKbdMatrixRows; row < 16; row++)
       rows[row] = keyboard_matrix[row].load(std::memory_order_relaxed);
-    }
     g_session.record_keys(rows);
     g_session.record_frame_sync();
   }
@@ -6438,11 +6418,6 @@ void use_the_terminal_we_started_from() {
 }  // namespace
 
 namespace {
-// The frame that lets go of the joystick directions the mouse pushed
-// (JoystickEmulation::Mouse).
-dword g_next_mouse_reset = 0;
-std::set<CPCScancode> g_mouse_directions;
-
 // The folder the program runs from, for what lies beside it.
 void find_program_folder(const char* argv0) {
   try {
@@ -6747,8 +6722,8 @@ void release_every_key() {
   // freeze the legacy core never hit — depending on when SDL releases each row.
   // Headless is immune (it feeds 0xFF explicitly), which is why the pin-level
   // PlusCartBoot tests always pass while the GUI raced. Publish released first.
+  kbd_matrix_release_all(keyboard_matrix);
   for (int i = 0; i < 16; ++i) {
-    keyboard_matrix[i].store(0xFF, std::memory_order_relaxed);
     keyboard_matrix_live[i].store(0xFF, std::memory_order_relaxed);
   }
 }
@@ -6809,20 +6784,6 @@ void load_bin_when_ready() {
   // own lease and checks the jumpblock again when choosing the entry path.
   if (load_binary(args.binFile, args.binOffset, true) != BinLoadResult::NotIdle)
     g_injection.store(InjectionState::Off);
-}
-
-void release_mouse_joystick() {
-  // A mouse at rest must not release directions held by IPC or a gamepad.
-  if (g_mouse_directions.empty() || dwFrameCountOverall < g_next_mouse_reset)
-    return;
-  CpcPauseLease lease;
-  if (lease.idle()) {
-    // Preserve modifiers held by the keyboard (e.g. | on a French keyboard).
-    for (const auto key : g_mouse_directions)
-      applyKeypress(key, keyboard_matrix, false, false);
-    g_mouse_directions.clear();
-  }
-  lease.restore_run_state();
 }
 
 #ifdef KONCPC_SDL
@@ -7045,19 +7006,9 @@ void handle_local_event(const SDL_Event& event) {
       }
       feed_mouse_devices(event.motion.xrel, event.motion.yrel,
                          SDL_GetMouseState(nullptr, nullptr));
-      if (CPC.joystick_emulation == JoystickEmulation::Mouse) {
-        const auto press = [](CPC_KEYS direction) {
-          const auto key = CPC.InputMapper->CPCscancodeFromCPCkey(direction);
-          applyKeypress(key, keyboard_matrix, true);
-          g_mouse_directions.insert(key);
-          g_next_mouse_reset = dwFrameCountOverall + 2;
-        };
-        int const threshold = 2;
-        if (event.motion.yrel > threshold) press(CPC_J0_DOWN);
-        if (event.motion.yrel < -threshold) press(CPC_J0_UP);
-        if (event.motion.xrel > threshold) press(CPC_J0_RIGHT);
-        if (event.motion.xrel < -threshold) press(CPC_J0_LEFT);
-      }
+      if (CPC.joystick_emulation == JoystickEmulation::Mouse &&
+          !cpc_announced_stopped())
+        kbd_mouse_motion(event.motion);
     } break;
 
     case SDL_EVENT_MOUSE_BUTTON_DOWN: {
@@ -7383,7 +7334,6 @@ int koncpc_main(int argc, char** argv) {
       }
     }
     load_bin_when_ready();
-    release_mouse_joystick();
 #ifdef KONCPC_SDL
     SDL_Event event;
     while (!g_headless && SDL_PollEvent(&event)) handle_local_event(event);

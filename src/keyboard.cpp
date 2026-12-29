@@ -945,6 +945,45 @@ std::optional<CPCScancode> HostKeys::release(const SDL_KeyboardEvent& key) {
   return cpc_key;
 }
 
+namespace {
+// Separate active-high contacts under g_kbd_matrix_mutex. Expiry never
+// writes the joystick bits a key, gamepad or IPC client is holding.
+byte mouse_now = 0;
+byte mouse_next = 0;
+}  // namespace
+
+void kbd_mouse_motion(const SDL_MouseMotionEvent& motion) {
+  constexpr float threshold = 2;
+  byte directions = 0;  // row 9, bits 0..3: up, down, left, right
+  if (motion.yrel < -threshold) directions |= 1;
+  if (motion.yrel > threshold) directions |= 2;
+  if (motion.xrel < -threshold) directions |= 4;
+  if (motion.xrel > threshold) directions |= 8;
+  if (!directions) return;
+  std::scoped_lock const lock(g_kbd_matrix_mutex);
+  mouse_now |= directions;
+  mouse_next |= directions;
+}
+
+// Publish a consistent snapshot of the pending keyboard matrix into the live
+// matrix that the CPC firmware actually scans.  Called once per frame, before
+// z80_execute(), on whichever thread runs the emulation (the Z80 thread in GUI
+// mode, the main thread in headless mode).  Holding g_kbd_matrix_mutex makes
+// the 16-byte copy atomic with respect to any in-progress key+shift write on
+// the main/IPC threads, so the firmware never scans a shifted key without its
+// SHIFT line set ('1'->'&' on shifted-digit layouts).  See beads-2qg/d1n.
+void publish_keyboard_snapshot() {
+  std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
+  for (int i = 0; i < 16; i++) {
+    byte row = keyboard_matrix[i].load(std::memory_order_relaxed);
+    if (i == 9) row &= static_cast<byte>(~mouse_now);
+    keyboard_matrix_live[i].store(row, std::memory_order_relaxed);
+  }
+  mouse_now = mouse_next;
+  mouse_next = 0;
+  g_kbd_publish_serial.fetch_add(1, std::memory_order_release);
+}
+
 void kbd_matrix_set_line(std::atomic<byte> keyboard_matrix[], int row, int bit,
                          bool pressed) {
   if (row < 0 || row >= kKbdMatrixRows || bit < 0 || bit > 7) return;
@@ -955,6 +994,10 @@ void kbd_matrix_set_line(std::atomic<byte> keyboard_matrix[], int row, int bit,
 
 void kbd_matrix_release_all(std::atomic<byte> keyboard_matrix[]) {
   std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
+  if (keyboard_matrix == ::keyboard_matrix) {
+    mouse_now = 0;
+    mouse_next = 0;
+  }
   for (int row = 0; row < 16; ++row) {
     keyboard_matrix[row].store(0xFF, std::memory_order_relaxed);
   }
@@ -966,6 +1009,8 @@ void kbd_matrix_read(const std::atomic<byte> keyboard_matrix[],
   for (int row = 0; row < kKbdMatrixRows; ++row) {
     rows[row] = keyboard_matrix[row].load(std::memory_order_relaxed);
   }
+  if (keyboard_matrix == ::keyboard_matrix)
+    rows[9] &= static_cast<byte>(~mouse_now);
 }
 
 void applyKeyLines(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
