@@ -13,6 +13,7 @@
 
 extern t_drive driveA;
 extern t_drive driveB;
+extern t_disk_format disk_format[];
 
 namespace {
 
@@ -642,6 +643,59 @@ TEST_F(DiskFileEditorTest, ReadOnlyAndSystemFlags) {
   ASSERT_EQ(1u, files.size());
   EXPECT_TRUE(files[0].read_only);
   EXPECT_TRUE(files[0].system);
+}
+
+// -----------------------------------------------
+// The other AMSDOS formats
+// -----------------------------------------------
+
+struct DiscFormat {
+  const char* description;
+  unsigned int directory_track;
+  uint8_t first_id;
+  size_t capacity_kb;  // without the directory
+};
+
+TEST_F(DiskFileEditorTest, SystemAndIbmDiscsHaveTheirDirectoryElsewhere) {
+  for (const DiscFormat& format :
+       {DiscFormat{"system,40,1,9,2,82,0xE5,0x41,0x46,0x42,0x47,0x43,0x48,0x44,"
+                   "0x49,0x45",
+                   2, 0x41, 169},
+        DiscFormat{"ibm,40,1,8,2,80,0xE5,1,2,3,4,5,6,7,8", 1, 0x01, 154}}) {
+    SCOPED_TRACE(format.description);
+    dsk_eject(&driveA);
+    const t_disk_format saved = disk_format[0];
+    disk_format[0] = parseDiskFormat(format.description);
+    const int rc = dsk_format(&driveA, 0);
+    disk_format[0] = saved;
+    ASSERT_EQ(0, rc);
+
+    std::string err;
+    EXPECT_TRUE(disk_list_files(&driveA, err).empty());
+    EXPECT_EQ("", err);
+    std::vector<uint8_t> data(format.capacity_kb * 1024);
+    for (size_t i = 0; i < data.size(); ++i)
+      data[i] = static_cast<uint8_t>(i >> 7);
+    ASSERT_EQ("", disk_write_file(&driveA, "FULL.BIN", data, false));
+    EXPECT_EQ(data, disk_read_file(&driveA, "FULL.BIN", err));
+    EXPECT_NE("", disk_write_file(&driveA, "MORE.BIN", {1}, false));
+
+    t_track& track = driveA.track[format.directory_track][0];
+    for (unsigned int s = 0; s < track.sectors; s++) {
+      if (track.sector[s].CHRN[2] != format.first_id) continue;
+      EXPECT_EQ(0, std::memcmp(track.sector[s].getDataForWrite() + 1,
+                               "FULL    BIN", 11));
+    }
+  }
+}
+
+TEST_F(DiskFileEditorTest, ASectorStoredShorterThan512BytesIsNotUsed) {
+  t_track& track = driveA.track[0][0];
+  for (unsigned int s = 0; s < track.sectors; s++)
+    if (track.sector[s].CHRN[2] == 0xC2) track.sector[s].setSizes(512, 128);
+  std::string err;
+  disk_list_files(&driveA, err);
+  EXPECT_NE("", err);
 }
 
 }  // namespace

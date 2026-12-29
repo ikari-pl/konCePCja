@@ -54,6 +54,12 @@ DisassembledLine disassemble_one(dword start_address, DisassembledCode& result,
                                  Z80ByteReader read, const void* context);
 DisassembledCode disassemble(const std::vector<word>& entry_points);
 
+// The line as assembler source: it assembles back to the same bytes at the
+// same address. instruction_ is for reading (a relative jump shows its raw
+// displacement); here the target is the operand, and an IX/IY displacement is
+// signed. An encoding the assembler would not choose is written as `db`.
+std::string disassembled_source(const DisassembledLine& line);
+
 // konCePCja debug helpers
 int z80_instruction_length(
     word pc);  // disassemble one instruction, return its size in bytes

@@ -3,6 +3,7 @@
 
 #include "hw_views.h"
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -51,9 +52,18 @@ void t_sector::setSizes(unsigned int size, unsigned int total_size) {
 extern std::vector<byte> pbTapeImage;
 extern byte* pbTapeImageEnd;
 
+namespace {
+std::atomic<int> s_tape_block_count{0};
+}
+
+int host_tape_block_count() {
+  return s_tape_block_count.load(std::memory_order_acquire);
+}
+
 void tape_scan_blocks() {
   g_host_tape.block_offsets.clear();
   g_host_tape.current_block = 0;
+  s_tape_block_count.store(0, std::memory_order_release);
   if (pbTapeImage.empty()) return;
 
   byte* base = pbTapeImage.data();
@@ -69,4 +79,6 @@ void tape_scan_blocks() {
     if (sz == 0 || sz > len - pos) break;  // truncated/malformed: stop
     pos += sz;
   }
+  s_tape_block_count.store(static_cast<int>(g_host_tape.block_offsets.size()),
+                           std::memory_order_release);
 }

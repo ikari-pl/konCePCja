@@ -13,12 +13,12 @@ class HostStateTest : public ::testing::Test {
   void SetUp() override {
     saved_metrics_ = host_frame_metrics();
     saved_tape_ = g_host_tape;
-    saved_status_ = g_host_status;
+    saved_status_ = host_status();
   }
   void TearDown() override {
     host_frame_metrics_publish(saved_metrics_);
     g_host_tape = saved_tape_;
-    g_host_status = saved_status_;
+    host_status_publish(saved_status_);
   }
 
  private:
@@ -89,6 +89,18 @@ TEST_F(HostStateTest, StatusViewStartsDark) {
   EXPECT_FALSE(fresh.drive_a_led);
   EXPECT_FALSE(fresh.drive_b_led);
   EXPECT_TRUE(fresh.fps_text.empty());
+}
+
+TEST_F(HostStateTest, StatusPublishReplacesTheWholeStatus) {
+  host_status_publish({true, false, "50FPS 100%"});
+  HostStatusView got = host_status();
+  EXPECT_TRUE(got.drive_a_led);
+  EXPECT_FALSE(got.drive_b_led);
+  EXPECT_EQ(got.fps_text, "50FPS 100%");
+  host_status_publish({});
+  got = host_status();
+  EXPECT_FALSE(got.drive_a_led);
+  EXPECT_TRUE(got.fps_text.empty());
 }
 
 }  // namespace

@@ -10,6 +10,7 @@ import queue
 import re
 import signal
 import socket
+import struct
 import subprocess
 import shutil
 import tempfile
@@ -68,6 +69,23 @@ class KoncepcjaIPC:
             return False, "Timeout"
         except Exception as e:
             return False, str(e)
+
+    def send_chain(self, *cmds: str) -> List[str]:
+        """Send commands as one line and return their one-line replies.
+
+        The server runs them back to back, with no connection or round trip
+        between them. Raises OSError when a reply does not come.
+        """
+        with socket.create_connection((self.host, self.port),
+                                      timeout=self.timeout) as sock:
+            sock.sendall((';'.join(cmds) + '\n').encode())
+            data = b''
+            while data.count(b'\n') < len(cmds):
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise OSError(f'connection closed after {data!r}')
+                data += chunk
+        return data.decode().splitlines()
 
     def ping(self) -> bool:
         """Test connection."""
@@ -192,10 +210,13 @@ class KoncepcjaIPC:
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
+# What a test returns when this machine or build cannot run it. main() counts it
+# apart, so that a skipped test does not read as a passed one.
+SKIPPED = 'skipped'
+
+
 class EmulatorRunner:
     """Manages emulator process lifecycle."""
-
-    test_engine: Optional[int] = None
 
     def __init__(self, exe_path: Optional[str] = None):
         if exe_path is None:
@@ -211,6 +232,7 @@ class EmulatorRunner:
         # a later probe (the telnet port) would otherwise find its line gone.
         self._stderr_lines: List[str] = []
         self._cfg_tmp = None  # throwaway config copy, removed on stop()
+        self.export_dir = None  # throwaway file.sdump_dir, removed on stop()
 
     def _pump_stderr(self) -> None:
         """Drain child stderr into _stderr_q for the process's whole life.
@@ -300,7 +322,7 @@ class EmulatorRunner:
             time.sleep(0.05)
         return False
 
-    def start(self, *args, headless: bool = True, engine: Optional[int] = None,
+    def start(self, *args, headless: bool = True,
               wait_ready: bool = True) -> bool:
         """Start emulator with given arguments.
 
@@ -320,7 +342,11 @@ class EmulatorRunner:
             env['SDL_VIDEODRIVER'] = 'dummy'
             env['SDL_AUDIODRIVER'] = 'dummy'
 
-        cmd = [self.exe_path] + list(args)
+        # Exports, and discs whose own file cannot be written, go to
+        # file.sdump_dir: not into the folders of whoever runs the tests.
+        self.export_dir = tempfile.mkdtemp(prefix='koncpc-e2e-export-')
+        cmd = [self.exe_path, '-O', f'file.sdump_dir={self.export_dir}']
+        cmd += list(args)
         # KONCPC_E2E_HEADLESS=1 runs every test against the -H loop instead
         # of the GUI build (whose dummy-driver run still has a Z80 thread and
         # a render thread). Tests that need the threaded loop check
@@ -349,9 +375,6 @@ class EmulatorRunner:
             self._cfg_tmp.write(example.read_text())
             self._cfg_tmp.close()
             cmd += ['-c', self._cfg_tmp.name]
-        eng = engine if engine is not None else EmulatorRunner.test_engine
-        if eng is not None:
-            cmd += ['-O', f'system.engine={eng}']
         try:
             self.process = subprocess.Popen(
                 cmd,
@@ -415,6 +438,9 @@ class EmulatorRunner:
             except OSError:
                 pass
             self._cfg_tmp = None
+        if self.export_dir is not None:
+            shutil.rmtree(self.export_dir, ignore_errors=True)
+            self.export_dir = None
 
     def __enter__(self):
         return self
@@ -663,13 +689,46 @@ def test_breakpoint():
         return True
 
 
-def test_headless_runs_subcycle_engine():
-    """beads-iymn: --headless must run the configured engine, not legacy.
+def test_basic_draws_the_expected_picture():
+    """What BASIC prints must come out as the same picture in every build.
 
-    The bridge start used to sit inside the !g_headless gate and the headless
-    loop called z80_execute() unconditionally — headless silently ran the
-    LEGACY core whatever system.engine said.  PASS = the 'tier' command
-    answers (bridge active) and PC advances under --headless.
+    `hash frame` covers the machine's own 768x272 frame, which no render style,
+    window size or platform changes. The program ends in a loop, so there is
+    no cursor to catch in one state or the other. When a change to the picture
+    is meant, look at the screenshot and put the new hash here.
+    """
+    expected = 'crc32=DD5FC98D'
+    print("Running BASIC picture test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start('-O', 'system.model=2', '-O', 'system.limit_speed=0'):
+            print("FAIL: Could not start emulator")
+            return False
+        commands = ('wait vbl 150 20000', 'run',
+                    'autotype border 13:ink 0,13:ink 1,0:mode 1:for a=1 to 24:'
+                    'print"Hello World",a:next:while 1:wend~RETURN~',
+                    'wait vbl 600 60000')
+        emu.ipc.timeout = 60.0
+        for command in commands:
+            ok, resp = emu.ipc.send_command(command)
+            if not ok:
+                print(f"FAIL: {command[:20]}: {resp}")
+                return False
+        ok, resp = emu.ipc.send_command('hash frame')
+        if ok and expected in resp:
+            print("PASS: the picture is the expected one")
+            return True
+        shot = os.path.join(tempfile.gettempdir(), 'koncpc-basic-picture.png')
+        emu.ipc.send_command(f'screenshot {shot}')
+        print(f"FAIL: hash frame: {resp}, expected {expected}; see {shot}")
+        return False
+
+
+def test_headless_runs_subcycle_engine():
+    """beads-iymn: --headless must start the machine and run it.
+
+    The bridge start used to sit inside the !g_headless gate.  PASS = the
+    'tier' command answers (bridge active) and PC advances under --headless.
     """
     print("Running headless subcycle-engine dispatch test...")
 
@@ -736,6 +795,70 @@ def test_headless_honours_the_speed_limiter():
     return True
 
 
+def test_quit_finishes_recordings():
+    """A recording still running when the emulator quits is a whole file.
+
+    The process ends in _exit(), so whatever the exit path does not finish is
+    lost: a session recording was left without its last events and its event
+    count, and `session play` refused it.
+    """
+    cases = [('-H, IPC quit', ['--headless'], 'quit'),
+             ('GUI loop, IPC quit', [], 'quit'),
+             ('GUI loop, --exit-after', ['--exit-after=300f'], None)]
+    if os.name == 'posix':
+        cases.append(('-H, SIGTERM', ['--headless'], 'sigterm'))
+    tmp = Path(tempfile.mkdtemp(prefix='koncpc-quit-rec-'))
+    try:
+        for n, (name, args, how) in enumerate(cases):
+            ksr, wav, ym = (tmp / f'{n}.{ext}' for ext in ('ksr', 'wav', 'ym'))
+            with EmulatorRunner() as emu:
+                if not emu.start(*args):
+                    print(f"FAIL: could not start emulator ({name})")
+                    return False
+                for cmd in (f'session record {ksr}', f'record wav start {wav}',
+                            f'record ym start {ym}'):
+                    ok, resp = emu.ipc.send_command(cmd)
+                    if not ok:
+                        print(f"FAIL: {name}: {cmd} -> {resp}")
+                        return False
+                if how is not None:
+                    time.sleep(0.5)
+                if how == 'quit':
+                    emu.ipc.send_command('quit')
+                elif how == 'sigterm':
+                    emu.process.send_signal(signal.SIGTERM)
+                try:
+                    emu.process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    print(f"FAIL: {name}: the emulator did not exit")
+                    return False
+            data = ksr.read_bytes()
+            sna_size, events = struct.unpack_from('<II', data, 8)
+            frames = 0
+            count = 0
+            pos = 32 + sna_size
+            while pos < len(data):
+                frames += data[pos] == 0
+                pos += 1 if data[pos] == 0 else 3
+                count += 1
+            if pos != len(data) or frames < 5 or events != count:
+                print(f"FAIL: {name}: the session has {frames} frames, "
+                      f"{count} events, and its header says {events}")
+                return False
+            data = wav.read_bytes()
+            if (len(data) <= 44
+                    or struct.unpack_from('<I', data, 40)[0] != len(data) - 44):
+                print(f"FAIL: {name}: the WAV's header does not match its size")
+                return False
+            if not ym.read_bytes().endswith(b'End!'):
+                print(f"FAIL: {name}: the YM file has no end marker")
+                return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS: quitting finishes the session, WAV and YM recordings")
+    return True
+
+
 def test_programmatic_quit_exit_codes():
     """IPC `quit N` and SIGTERM end the process with the right exit code.
 
@@ -798,7 +921,7 @@ def test_double_signal_terminates():
     if os.name != 'posix':
         # No POSIX signals on Windows: send_signal is TerminateProcess.
         print("SKIP: double SIGTERM needs POSIX signals")
-        return True
+        return SKIPPED
     with EmulatorRunner() as emu:
         if not emu.start('--headless'):
             print("FAIL: could not start emulator")
@@ -822,20 +945,20 @@ def test_double_signal_terminates():
     return True
 
 
-def test_engine1_bp_clear_resume():
+def test_bp_clear_resume():
     """beads-4gf9: clearing a hit breakpoint and resuming must truly resume.
 
-    Under the sub-cycle engine (system.engine=1) the legacy breakpoint lists
-    mirror into the probe.  The mirror must refresh BEFORE the resumed frame
-    runs — otherwise a just-cleared breakpoint re-fires off the stale probe
-    within milliseconds and re-pauses forever (the resume livelock).  PASS =
-    PC visibly advances after bp clear + run.
+    The host's breakpoint lists mirror into the probe.  The mirror must
+    refresh BEFORE the resumed frame runs — otherwise a just-cleared
+    breakpoint re-fires off the stale probe within milliseconds and re-pauses
+    forever (the resume livelock).  PASS = PC visibly advances after bp clear
+    + run.
     """
-    print("Running engine=1 bp-clear-resume livelock test...")
+    print("Running bp-clear-resume livelock test...")
 
     with EmulatorRunner() as emu:
-        if not emu.start('-O', 'system.engine=1'):
-            print("FAIL: Could not start emulator (engine=1)")
+        if not emu.start():
+            print("FAIL: Could not start emulator")
             return False
         ipc = emu.ipc
         ok, _ = ipc.send_command('bp add 0x0038')
@@ -858,7 +981,7 @@ def test_engine1_bp_clear_resume():
         if pc1 == pc2:
             print(f"FAIL: PC frozen at {pc1} after bp clear + run (livelock)")
             return False
-        print("PASS: engine=1 resumed after bp clear (PC advances)")
+        print("PASS: resumed after bp clear (PC advances)")
         return True
 
 
@@ -978,6 +1101,55 @@ def test_wait_vbl_counts_real_frames():
                 return False
         print(f"  {mode}: wait vbl N ran N frames")
     print("PASS: wait vbl counts real frames")
+    return True
+
+
+def test_a_paused_window_shows_the_stepped_frame() -> bool:
+    """The window of a paused machine shows the last frame it finished: a frame
+    step changes the picture, with the speed limiter on or off."""
+    print("Running paused window picture test...")
+    for limit in ('1', '0'):
+        with EmulatorRunner() as emu, tempfile.TemporaryDirectory() as td:
+            if not emu.start('-O', f'system.limit_speed={limit}'):
+                print("FAIL: could not start emulator")
+                return False
+            if not emu.ipc.is_threaded():
+                print("SKIP: -H has no window")
+                return SKIPPED
+            # Past the boot, which clears the screen under the fill below.
+            emu.ipc.send_command('wait vbl 200 30000')
+            emu.ipc.pause()
+
+            def window(name: str) -> bytes:
+                path = os.path.join(td, name)
+                ok, resp = emu.ipc.send_command(f'screenshot window {path}')
+                if not ok:
+                    raise RuntimeError(f'screenshot window: {resp}')
+                time.sleep(0.5)  # it answers when the file exists
+                with open(path, 'rb') as f:
+                    return f.read()
+
+            window('settle.png')
+            before = window('before.png')
+            if window('again.png') != before:
+                print("FAIL: the paused picture moves on its own")
+                return False
+            # One frame at a time: each has to reach the window on its own.
+            for i in range(8):
+                fill = ('FF', '00')[i % 2]
+                emu.ipc.send_command(f'mem fill 0xC000 0x4000 {fill}')
+                ok, resp = emu.ipc.send_command('step frame 1')
+                if not ok:
+                    print(f"FAIL: step frame: {resp}")
+                    return False
+                time.sleep(0.2)  # a window redraw or two
+                after = window(f'step{i}.png')
+                if after == before:
+                    print(f"FAIL: limit_speed={limit}, step {i + 1}: the "
+                          "window still shows the frame before the step")
+                    return False
+                before = after
+    print("PASS: a paused window shows the stepped frame")
     return True
 
 
@@ -1103,6 +1275,17 @@ def test_config_set_machine_keys_on_a_running_machine():
             ok, resp = ipc.send_command('config get crtc_type')
             if not ok or not resp.startswith(f'OK {crtc}'):
                 print(f"FAIL: config get crtc_type after {crtc}: {resp}")
+                return False
+        for cmd, want in (('config get stereo_width', 'OK 100'),
+                          ('config set stereo_width 30', 'OK'),
+                          ('config get stereo_width', 'OK 30'),
+                          ('config set stereo_width 101', 'ERR 400'),
+                          ('config set channel_b 50', 'OK'),
+                          ('config set channel_b 49', 'ERR 400'),
+                          ('config get channel_b', 'OK 50')):
+            _, resp = ipc.send_command(cmd)
+            if not resp.startswith(want):
+                print(f"FAIL: {cmd}: {resp}, expected {want}")
                 return False
         ok, resp = ipc.send_command('status')
         if not ok or 'paused=0' not in resp:
@@ -1895,6 +2078,17 @@ def test_snapshot_round_trip():
 
         emu.ipc.pause()
 
+        # A path that is no file is refused at once: opening a named pipe
+        # nobody reads would hold the machine still for good.
+        if hasattr(os, 'mkfifo'):
+            with tempfile.TemporaryDirectory() as tmp:
+                pipe = os.path.join(tmp, 'pipe.sna')
+                os.mkfifo(pipe)
+                ok, resp = emu.ipc.send_command(f'snapshot save {pipe}')
+                if ok or not resp.startswith('ERR 500 snapshot-save'):
+                    print(f"FAIL: snapshot save to a named pipe: {resp}")
+                    return False
+
         # Read original bytes at a known RAM address
         ok, orig_resp = emu.ipc.read_mem(0x4000, 4)
         if not ok:
@@ -2312,16 +2506,111 @@ def test_config_save_creates_new_file():
     return True
 
 
+def test_config_save_to_a_new_named_file():
+    """`-c FILE` with no such file: config save makes it, folder included.
+
+    Without a profile config there may be no configuration to read at all
+    (that depends on whether a koncepcja.cfg sits beside the binary or in the
+    working directory); with one, it is read and stays as it is.
+    """
+    print("Running IPC config save (new file named with -c) test...")
+    profile_text = '[system]\nmodel=1\n'
+    # The profile is looked for under %APPDATA% on Windows.
+    names = ('HOME', 'XDG_CONFIG_HOME', 'APPDATA')
+    saved_env = {name: os.environ.get(name) for name in names}
+    tmpdir = tempfile.mkdtemp(prefix='koncpc-cfgnew-')
+    try:
+        for leg in ('no-profile', 'profile'):
+            home = Path(tmpdir) / leg
+            profile = home / 'xdg' / 'koncepcja' / 'koncepcja.cfg'
+            profile.parent.mkdir(parents=True)
+            if leg == 'profile':
+                profile.write_text(profile_text)
+            os.environ['HOME'] = str(home)
+            os.environ['XDG_CONFIG_HOME'] = str(home / 'xdg')
+            os.environ['APPDATA'] = str(home / 'appdata')
+            cfg_path = home / 'missing' / 'dir' / 'new.cfg'
+            with EmulatorRunner() as emu:
+                if not emu.start('-c', str(cfg_path), '-O',
+                                 f"rom.rom_path={PROJECT_ROOT / 'rom'}"):
+                    print(f"FAIL: Could not start emulator ({leg})")
+                    return False
+                _, resp = emu.ipc.send_command('config save')
+                if resp.strip() != f'OK saved to {cfg_path}':
+                    print(f"FAIL: config save ({leg}): {resp!r}")
+                    return False
+                if not cfg_path.is_file():
+                    print(f"FAIL: config save did not make {cfg_path}")
+                    return False
+            if leg == 'profile' and profile.read_text() != profile_text:
+                print("FAIL: config save changed the profile config")
+                return False
+            if leg == 'no-profile' and profile.exists():
+                print("FAIL: config save made a profile config")
+                return False
+    finally:
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    print("PASS: IPC config save (new file named with -c)")
+    return True
+
+
+def test_config_save_after_a_cartridge_start():
+    """A 64K CPC 464 config is the same after one run with a cartridge.
+
+    The cartridge makes the run a 6128 Plus with 128K. Neither the model nor
+    the RAM it needed may reach the config file.
+    """
+    print("Running IPC config save (cartridge on a 464) test...")
+    text = (PROJECT_ROOT / 'koncepcja.cfg.example').read_text()
+    for key, value in (('model', 0), ('ram_size', 64)):
+        text, found = re.subn(rf'(?m)^{key}=.*$', f'{key}={value}', text)
+        if found != 1:
+            print(f"FAIL: koncepcja.cfg.example has {found} {key}= lines")
+            return False
+    tmpdir = tempfile.mkdtemp(prefix='koncpc-cfgcart-')
+    try:
+        cfg_path = os.path.join(tmpdir, 'k.cfg')
+        Path(cfg_path).write_text(text)
+        with EmulatorRunner() as emu:
+            if not emu.start('-c', cfg_path,
+                             str(PROJECT_ROOT / 'rom' / 'system.cpr')):
+                print("FAIL: Could not start emulator")
+                return False
+            for command, want in (('config get model', 'OK 3'),
+                                  ('config get ram_size', 'OK 128')):
+                _, resp = emu.ipc.send_command(command)
+                if resp.strip() != want:
+                    print(f"FAIL: {command}: {resp!r}, not {want}")
+                    return False
+            ok, resp = emu.ipc.send_command('config save')
+            if not ok:
+                print(f"FAIL: config save: {resp!r}")
+                return False
+        lines = Path(cfg_path).read_text().splitlines()
+        if 'model=0' not in lines or 'ram_size=64' not in lines:
+            kept = [x for x in lines if x.startswith(('model=', 'ram_size='))]
+            print(f"FAIL: the save changed the machine: {kept}")
+            return False
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    print("PASS: IPC config save (cartridge on a 464)")
+    return True
+
+
 def test_config_save_apply_refused_from_event():
     """`config save` / `config apply` / `profile load` as events refuse at once.
 
     An event command runs on the frame runner, mid-frame, and all three
     commands wait for the main loop's drain (`profile load` when the model
-    or RAM changes), which that frame holds up: before the
-    guard each fire froze the machine for the 10 s wait and then gave
-    ERR 504. Now each is refused with ERR 409 not-from-event (logged to
-    stderr, since nobody reads an event's reply), the machine keeps running
-    and the config file is not touched.
+    or RAM changes), which that frame holds up. The `event` command itself is
+    refused with ERR 409 not-from-event, as for every command that waits for
+    frames: nothing is registered, the machine keeps running and the config
+    file is not touched.
     """
     print("Running config save/apply event refusal test...")
     with EmulatorRunner() as emu:
@@ -2336,42 +2625,23 @@ def test_config_save_apply_refused_from_event():
         os.utime(cfg_path, (1_000_000_000, 1_000_000_000))
         for command in ('event once vbl=1 config save',
                         'event once vbl=2 config apply',
-                        'event once vbl=3 profile load no-such-profile'):
+                        'event once vbl=3 profile load no-such-profile',
+                        'event once vbl=2 step frame 1',
+                        'event once vbl=2 input key A'):
             ok, resp = emu.ipc.send_command(command)
-            if not ok:
+            if ok or not resp.startswith('ERR 409 not-from-event'):
                 print(f"FAIL: {command!r}: {resp!r}")
                 return False
-        # Longer than the 10 s drain wait, so a regression reports a slow
-        # wait rather than a client timeout.
-        emu.ipc.timeout = 20.0
-        start = time.monotonic()
         ok, resp = emu.ipc.send_command('wait vbl 10 15000')
-        elapsed = time.monotonic() - start
         if not ok:
             print(f"FAIL: the machine froze behind an event command: {resp!r}")
-            return False
-        if elapsed > 4.0:
-            print(f"FAIL: 10 frames took {elapsed:.1f}s (event command blocked)")
-            return False
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            refused = [line for line in list(emu._stderr_lines)
-                       if 'refused: ERR 409 not-from-event' in line]
-            if len(refused) >= 3:
-                break
-            time.sleep(0.05)
-        if (not any("'config save'" in line for line in refused)
-                or not any("'config apply'" in line for line in refused)
-                or not any("'profile load no-such-profile'" in line
-                           for line in refused)):
-            print(f"FAIL: expected all three event commands refused, got {refused!r}")
             return False
         if os.path.getmtime(cfg_path) != 1_000_000_000:
             print("FAIL: a refused event `config save` still wrote the file")
             return False
         ok, listing = emu.ipc.send_command('event list')
         if not ok or 'count=0' not in listing:
-            print(f"FAIL: one-shot events should be gone: {listing!r}")
+            print(f"FAIL: a refused event was registered: {listing!r}")
             return False
     print("PASS: config save/apply event refusal")
     return True
@@ -2522,6 +2792,7 @@ def test_trace_step():
         # refused, as are out-of-range counts. None of these may step.
         for bad, why in (('trace 0', 'bad-count'),
                          ('trace -1', 'bad-count'),
+                         ('trace $5Q', 'bad-count'),
                          ('trace 65537', 'too-many'),
                          ('trace zz', 'bad-trace-cmd'),
                          ('trace add', 'bad-trace-cmd'),
@@ -2610,6 +2881,86 @@ def test_trace_step():
         return True
 
 
+def test_typing_over_telnet():
+    """A PRINT line typed into the telnet console runs, and prints back.
+
+    The sum is what the test looks for: the line itself never appears on the
+    console (TelnetOracle), and 91 is in nothing that was sent.
+    """
+    print("Running telnet typing test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        port = emu.await_logged_port('Telnet console', timeout=10.0)
+        if port is None:
+            print("FAIL: emulator logged no telnet port")
+            return False
+        with socket.create_connection(('127.0.0.1', port), timeout=10) as sock:
+            oracle = TelnetOracle(sock)
+            if not oracle.read_until(b'Ready', 30.0):
+                print(f"FAIL: no BASIC prompt: {oracle.data!r}")
+                return False
+            # X, DEL: the backspace has to land too, or this is no command.
+            sock.sendall(b'PRINT 13*7X\x7f\r\n')
+            if not oracle.read_until(b'91', 30.0):
+                print(f"FAIL: the line did not run: {oracle.data!r}")
+                return False
+    print("PASS: telnet typing")
+    return True
+
+
+def test_quit_during_a_long_step():
+    """SIGTERM ends the emulator while a client's step is still running."""
+    print("Running quit-during-step test...")
+    if os.name != 'posix':
+        # terminate() kills the process there, and a second client's `quit`
+        # waits for the first client's step.
+        print("  (not POSIX: no SIGTERM to send, skipped)")
+        return True
+    for command in ('step in 2000000000', 'step frame 200000'):
+        with EmulatorRunner() as emu:
+            if not emu.start():
+                print("FAIL: Could not start emulator")
+                return False
+            with socket.create_connection(('127.0.0.1', emu.ipc.port),
+                                          timeout=10) as sock:
+                sock.sendall(command.encode() + b'\n')
+                time.sleep(0.5)
+                emu.process.terminate()
+                try:
+                    code = emu.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    print(f"FAIL: still running 5 s after SIGTERM: {command}")
+                    return False
+                if code != 128 + signal.SIGTERM:
+                    print(f"FAIL: {command}: exit code {code}")
+                    return False
+    print("PASS: quit during a long step")
+    return True
+
+
+def test_frames_dump_reports_a_failed_write():
+    """`frames dump` into a directory that is not there is an error."""
+    print("Running frames dump write failure test...")
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        with tempfile.TemporaryDirectory(prefix='kcpc frames ') as tmp:
+            ok, resp = emu.ipc.send_command(
+                f'frames dump "{tmp}/missing/f_%d.png" 2')
+            if ok or 'write-failed saved=0 of 2' not in resp:
+                print(f"FAIL: missing directory: {resp!r}")
+                return False
+            ok, resp = emu.ipc.send_command(f'frames dump "{tmp}/f_%d.png" 2')
+            if not ok or 'saved=2' not in resp or len(os.listdir(tmp)) != 2:
+                print(f"FAIL: quoted path: {resp!r} {os.listdir(tmp)}")
+                return False
+    print("PASS: frames dump write failure")
+    return True
+
+
 def test_telnet_reset_clears_buffer():
     """A CPC reset must drop the telnet console's buffered output (beads-dr4).
 
@@ -2625,8 +2976,8 @@ def test_telnet_reset_clears_buffer():
             return False
         port = emu.await_logged_port('Telnet console', timeout=10.0)
         if port is None:
-            print("  SKIP: emulator logged no telnet port")
-            return True
+            print("  FAIL: emulator logged no telnet port")
+            return False
         emu.ipc.timeout = 30.0  # wait vbl blocks the server for the frame run
 
         # Let the boot finish (its banner lands in the ring), then produce
@@ -2683,8 +3034,8 @@ def test_telnet_reset_clears_buffer():
                         break
                     data += chunk
         except OSError as e:
-            print(f"  SKIP: could not reach the telnet console: {e}")
-            return True
+            print(f"  FAIL: could not reach the telnet console: {e}")
+            return False
 
         if b'AFTERMARK' not in data:
             print(f"FAIL: post-reset output missing. Console said: {data[:300]!r}")
@@ -4209,6 +4560,53 @@ def test_profile_load_rebuilds_machine():
         return True
 
 
+def test_profile_load_compares_with_the_built_machine():
+    """profile load rebuilds for what was built, not for what is staged.
+
+    With the profile's RAM size already staged by `config set`, and after a
+    rebuild that failed, it answered OK and built nothing.
+    """
+    print("Running profile-load against the built machine test...")
+
+    romdir = make_test_rom({})
+    rom = os.path.join(romdir, 'cpc6128.rom')
+    try:
+        with EmulatorRunner() as emu:
+            if not emu.start('-O', f'rom.rom_path={romdir}', '-O',
+                             'system.model=2', '-O', 'system.ram_size=256'):
+                print("FAIL: Could not start emulator")
+                return False
+            ipc = emu.ipc
+
+            def expect(command: str, wanted: str) -> bool:
+                _, resp = ipc.send_command(command)
+                if not resp.strip().startswith(wanted):
+                    print(f"FAIL: {command}: {resp!r}, wanted {wanted!r}")
+                    return False
+                return True
+
+            if not (expect('config set ram_size 128', 'OK')
+                    and expect('profile load cpc6128', 'OK')
+                    and expect('config get ram_size', 'OK 128')):
+                return False
+            _, resp = ipc.send_command('config get ram_size')
+            if 'pending' in resp:
+                print(f"FAIL: the RAM was not built: {resp!r}")
+                return False
+
+            os.rename(rom, rom + '.away')
+            if not expect('config apply', 'ERR 500 rebuild-failed'):
+                return False
+            os.rename(rom + '.away', rom)
+            if not (expect('profile load cpc6128', 'OK')
+                    and expect('reset', 'OK')):
+                return False
+            print("PASS: profile load compares with the built machine")
+            return True
+    finally:
+        shutil.rmtree(romdir, ignore_errors=True)
+
+
 def test_disk_live_put_cat():
     """Live FDC is authoritative for IPC disk put/cat (beads-csl7.1 / lly6).
 
@@ -4580,6 +4978,14 @@ def test_disk_eject_flushes_dirty_writes():
                 print(f"FAIL: load: {resp}")
                 return False
 
+            ok, resp = emu.ipc.send_command('status drives')
+            line = resp.splitlines()[0] if resp else ''
+            if (not ok or 'present=1' not in line
+                    or 'tracks=40 ' not in line
+                    or 'image=dirty.dsk' not in line):
+                print(f"FAIL: status drives after load: {resp}")
+                return False
+
             host = os.path.join(td, 'dirty.bin')
             with open(host, 'wb') as f:
                 f.write(b'UNSAVED')
@@ -4685,6 +5091,205 @@ def test_disk_load_over_dirty_disc_flushes_to_its_own_file():
 
         print("PASS: the outgoing disc's writes went back to its own file")
         return True
+
+
+def test_disk_load_of_the_same_disc_keeps_its_writes():
+    """Loading the file that is in the drive already must give the disc with
+    its unsaved writes, not the bytes the file had before they were saved."""
+    print("Running load-same-disc test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        with tempfile.TemporaryDirectory() as td:
+            dirty = _dirty_disc_in_drive_a(emu, td)
+            if dirty is None:
+                return False
+            a_path, marker = dirty
+            other = os.path.join(td, 'other.bin')
+            with open(other, 'wb') as f:
+                f.write(b'SECOND')
+            for command, expected in ((f'load {a_path}', None),
+                                      ('disk ls A', 'HELLO.BIN'),
+                                      (f'disk put A {other} OTHER.BIN', None),
+                                      ('disk eject A', None)):
+                ok, resp = emu.ipc.send_command(command)
+                if not ok or (expected and expected not in resp):
+                    print(f"FAIL: {command}: {resp}")
+                    return False
+            if marker not in _read_bytes(a_path):
+                print("FAIL: the second write-back erased the first")
+                return False
+
+        print("PASS: a disc loaded again keeps its writes")
+        return True
+
+
+def test_flux_disc_writes_survive_eject_and_exit():
+    """Writes to a flux disc go back to its own .scp, on an eject and on a
+    scripted exit."""
+    print("Running flux write-back test...")
+
+    with tempfile.TemporaryDirectory() as td:
+        scp = os.path.join(td, 'flux.scp')
+        host = os.path.join(td, 'hello.bin')
+        with open(host, 'wb') as f:
+            f.write(b'FLUX')
+        runs = ((f'disk new {scp} data flux', f'load {scp}',
+                 f'disk put A {host} ONE.BIN', 'disk eject A', f'load {scp}',
+                 f'disk put A {host} TWO.BIN'),
+                (f'load {scp}',))
+        ls = ''
+        for commands in runs:
+            with EmulatorRunner() as emu:
+                if not emu.start():
+                    print("FAIL: Could not start emulator")
+                    return False
+                for command in commands:
+                    ok, resp = emu.ipc.send_command(command)
+                    if not ok:
+                        print(f"FAIL: {command}: {resp}")
+                        return False
+                ok, ls = emu.ipc.send_command('disk ls A')
+                # Not stop(): on Windows that kills the process, which then
+                # has no exit to save in.
+                emu.ipc.send_command('quit')
+                try:
+                    code = emu.process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    print("FAIL: quit did not end the emulator")
+                    return False
+                if code != 0:
+                    print(f"FAIL: quit ended with exit code {code}")
+                    return False
+        if 'ONE.BIN' not in ls or 'TWO.BIN' not in ls:
+            print(f"FAIL: the flux disc lost a file: {ls!r}")
+            return False
+        if sorted(os.listdir(td)) != ['flux.scp', 'hello.bin']:
+            print(f"FAIL: unexpected files: {sorted(os.listdir(td))}")
+            return False
+
+    print("PASS: flux writes are saved")
+    return True
+
+
+def test_disc_and_tape_loaded_while_paused_both_arrive():
+    """Loads wait for a frame boundary, which does not come while paused: a
+    second one must not replace the first."""
+    print("Running paused disc-and-tape load test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        with tempfile.TemporaryDirectory() as td:
+            dirty = _dirty_disc_in_drive_a(emu, td)
+            if dirty is None:
+                return False
+            a_path, _ = dirty
+            tape = PROJECT_ROOT / 'test_tapes' / 'valid-minimal.cdt'
+            emu.ipc.send_command('disk eject A')
+            emu.ipc.pause()
+            # The tape first: its status is the machine's own, while a listing
+            # of an empty drive shows the host's copy of the disc.
+            for command in (f'load {tape}', f'load {a_path}', 'run'):
+                ok, resp = emu.ipc.send_command(command)
+                if not ok:
+                    print(f"FAIL: {command}: {resp}")
+                    return False
+            emu.ipc.send_command('wait vbl 3 5000')
+            ok, ls = emu.ipc.send_command('disk ls A')
+            ok2, deck = emu.ipc.send_command('tape status')
+            if 'HELLO.BIN' not in ls or 'attached=1' not in deck:
+                print(f"FAIL: ls={ls!r} deck={deck!r}")
+                return False
+
+        print("PASS: both media arrived")
+        return True
+
+
+def test_a_tape_loads_over_ipc_and_a_broken_one_is_refused():
+    """`load <tape>` puts it in the deck of the running machine; a file that
+    does not parse is an error, not an OK."""
+    print("Running tape load test...")
+    tapes = PROJECT_ROOT / 'test_tapes'
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        ok, deck = emu.ipc.send_command('tape status')
+        if not ok or 'attached=0' not in deck:
+            print(f"FAIL: a tape before any was loaded: {deck}")
+            return False
+        ok, resp = emu.ipc.send_command(f'load {tapes / "truncated-header.cdt"}')
+        if ok:
+            print(f"FAIL: a broken tape was taken: {resp}")
+            return False
+        ok, resp = emu.ipc.send_command(f'load {tapes / "valid-minimal.cdt"}')
+        emu.ipc.send_command('wait vbl 3 5000')
+        ok2, deck = emu.ipc.send_command('tape status')
+        if not ok or not ok2 or 'attached=1' not in deck:
+            print(f"FAIL: load={resp!r} deck={deck!r}")
+            return False
+    print("PASS: the tape is in the deck")
+    return True
+
+
+def test_every_command_is_in_the_protocol_document():
+    """docs/ipc-protocol.md describes each command the server registers, and
+    names every error code the server's source answers with."""
+    print("Running protocol document test...")
+    text = (PROJECT_ROOT / 'docs' / 'ipc-protocol.md').read_text(encoding='utf-8')
+    described = {m.group(1) for m in re.finditer(r'^\| `([a-z0-9]+)', text, re.M)}
+    codes = set(re.findall(r'^\| `(\d{3})` \|', text, re.M))
+    with EmulatorRunner() as emu:
+        if not emu.start():
+            print("FAIL: Could not start emulator")
+            return False
+        ok, resp = emu.ipc.send_command('commands')
+    commands = set(resp.split()) - {'OK'}
+    if not ok or len(commands) < 40:
+        print(f"FAIL: commands: {resp}")
+        return False
+    missing = sorted(commands - described)
+    sent = set()
+    src = PROJECT_ROOT / 'src'
+    for path in [src / 'koncepcja_ipc_server.cpp', src / 'connect_mode.cpp',
+                 *src.glob('ipc_commands_*.cpp')]:
+        source = path.read_text(encoding='utf-8')
+        sent |= set(re.findall(r'"ERR (\d{3})', source))
+    if missing or sent - codes:
+        print(f"FAIL: not in the document: commands {missing}, "
+              f"codes {sorted(sent - codes)}")
+        return False
+    print("PASS: every command and code is described")
+    return True
+
+
+def test_tape_from_the_command_line_is_in_the_deck():
+    """A tape named on the command line is loaded before the machine is
+    built, and a rebuild empties the deck: it must be put in both times."""
+    print("Running command-line tape test...")
+
+    with EmulatorRunner() as emu:
+        if not emu.start(str(PROJECT_ROOT / 'test_tapes'
+                             / 'valid-minimal.cdt')):
+            print("FAIL: Could not start emulator")
+            return False
+        for step in ('start', 'config apply'):
+            if step != 'start':
+                ok, resp = emu.ipc.send_command(step)
+                if not ok:
+                    print(f"FAIL: {step}: {resp}")
+                    return False
+            ok, deck = emu.ipc.send_command('tape status')
+            if not ok or 'attached=1' not in deck:
+                print(f"FAIL: after {step}: {deck!r}")
+                return False
+
+    print("PASS: the tape is in the deck")
+    return True
 
 
 def test_disk_failed_load_does_not_redirect_write_back():
@@ -4941,12 +5546,13 @@ def test_zipped_disc_from_the_command_line_writes_beside_the_archive():
 
 
 def test_zipped_disc_unwritable_directory_leaves_the_archive_alone():
-    """When the DSK cannot be created beside the archive the write-back
-    fails; it must not fall back to writing the archive (beads-lels)."""
+    """When the DSK cannot be created beside the archive it goes to the
+    export folder; it must not fall back to writing the archive
+    (beads-lels)."""
     print("Running zipped-disc unwritable-directory test...")
     if os.name == 'nt' or os.geteuid() == 0:
         print("SKIP: needs a directory the process cannot write to")
-        return True
+        return SKIPPED
 
     with EmulatorRunner() as emu:
         if not emu.start():
@@ -4972,6 +5578,15 @@ def test_zipped_disc_unwritable_directory_leaves_the_archive_alone():
                 return False
             if sorted(os.listdir(td)) != listing:
                 print(f"FAIL: unexpected files: {sorted(os.listdir(td))}")
+                return False
+            rescued = os.path.join(emu.export_dir, 'Game.dsk')
+            if f'saved="{os.path.abspath(rescued)}"' not in resp:
+                print(f"FAIL: the reply does not name {rescued}: {resp!r}")
+                return False
+            if (not os.path.exists(rescued)
+                    or b'NOWHERE-TO-GO' not in _read_bytes(rescued)):
+                print("FAIL: the disc is not in the export folder: "
+                      f"{os.listdir(emu.export_dir)}")
                 return False
 
         print("PASS: an unwritable directory never costs the archive")
@@ -5051,7 +5666,7 @@ def test_exit_puts_the_zipped_disc_written_back_on_recent():
         if not emu.ipc.is_threaded():
             # Only a GUI exit saves the config: -H never rewrites it.
             print("SKIP: only a GUI exit saves the config")
-            return True
+            return SKIPPED
         dirty = _dirty_zipped_disc_in_drive_a(emu, td, b'ON-RECENT-AT-EXIT')
         if dirty is None:
             return False
@@ -5229,8 +5844,8 @@ def test_boots_to_basic_with_peripherals():
 
         port = emu.await_logged_port('Telnet console', timeout=10.0)
         if port is None:
-            print("  SKIP: emulator logged no telnet port")
-            return True
+            print("  FAIL: emulator logged no telnet port")
+            return False
 
         banner = b''
         try:
@@ -5246,8 +5861,8 @@ def test_boots_to_basic_with_peripherals():
                         break
                     banner += chunk
         except OSError as e:
-            print(f"  SKIP: could not reach the telnet console: {e}")
-            return True
+            print(f"  FAIL: could not reach the telnet console: {e}")
+            return False
 
         if b'Ready' not in banner:
             print(f"  CPC never reached the BASIC prompt. Console said: "
@@ -5281,7 +5896,7 @@ def test_serial_ipc_drives_the_live_card():
         0x28, 0xFA,        # 6009 JR Z,wait
         0x21, 0x00, 0x70,  # 600B LD HL,&7000
         0x1E, 0x05,        # 600E LD E,5
-        0x01, 0xDE, 0xFA,  # 6010 rx: LD BC,&FADE  DART ch A control
+        0x01, 0xDD, 0xFA,  # 6010 rx: LD BC,&FADD  DART ch A control
         0xED, 0x78,        # 6013 IN A,(C)         RR0
         0xE6, 0x01,        # 6015 AND 1            RX character available
         0x28, 0xF7,        # 6017 JR Z,rx
@@ -5443,16 +6058,19 @@ def test_debugger_stop_contract():
 
         # 4. a stop staged before a timeout must not overtake the Run that
         # follows it. A zero-budget wait at the hot idle poll forces both
-        # orderings over repeated attempts.
+        # orderings over repeated attempts. The three go as one line: with a
+        # connection for each, a slow machine had always hit the breakpoint
+        # before the wait arrived.
         saw_timeout = False
         for _ in range(50):
             emu.ipc.send_command('bp clear')
-            emu.ipc.send_command('run')
-            emu.ipc.send_command('bp add 0x1BD9')
-            hit, _ = emu.ipc.send_command('wait bp 0')
-            if hit:
+            reply = emu.ipc.send_chain('run', 'bp add 0x1BD9', 'wait bp 0')[-1]
+            if reply.startswith('OK'):
                 emu.ipc.send_command('run')
                 continue
+            if not reply.startswith('ERR 408'):
+                print(f"  FAIL: wait bp 0 answered {reply!r}")
+                return False
             saw_timeout = True
             emu.ipc.send_command('bp clear')
             emu.ipc.send_command('run')
@@ -6063,7 +6681,7 @@ def test_m4_cat_lists_the_sd_card():
                    for name in ('m4board.rom', 'M4ROM.BIN'))
     if not have_rom:
         print("  SKIP: no M4 ROM present (user-supplied, gitignored)")
-        return True
+        return SKIPPED
 
     sd = tempfile.mkdtemp(prefix='koncpc_m4sd_')
     try:
@@ -6079,8 +6697,8 @@ def test_m4_cat_lists_the_sd_card():
 
             tport = emu.await_logged_port('Telnet console', timeout=10.0)
             if tport is None:
-                print("  SKIP: emulator logged no telnet port")
-                return True
+                print("  FAIL: emulator logged no telnet port")
+                return False
 
             try:
                 with socket.create_connection(('127.0.0.1', tport),
@@ -6112,8 +6730,8 @@ def test_m4_cat_lists_the_sd_card():
                         print(f"  cat never completed: {con.data[-300:]!r}")
                         return False
             except OSError as e:
-                print(f"  SKIP: could not reach the telnet console: {e}")
-                return True
+                print(f"  FAIL: could not reach the telnet console: {e}")
+                return False
 
             listing = con.since(listing_from)
             problems = []
@@ -6143,6 +6761,86 @@ def test_m4_cat_lists_the_sd_card():
 
 
 
+def test_reset_keeps_the_built_ram_while_a_larger_size_is_staged():
+    """`config set ram_size` only stages the size: until `config apply` a
+    reset works on the RAM the machine was built with."""
+    print("Running reset-with-staged-RAM test...")
+    with EmulatorRunner() as emu:
+        if not emu.start('-O', 'system.model=2', '-O', 'system.ram_size=128'):
+            return False
+        ipc = emu.ipc
+        for size in (256, 4160):
+            ok, resp = ipc.send_command(f'config set ram_size {size}')
+            if not ok:
+                print(f"FAIL: could not stage {size}K: {resp}")
+                return False
+            for _ in range(3):
+                ok, resp = ipc.send_command('reset')
+                if not ok or not ipc.ping():
+                    print(f"FAIL: reset with {size}K staged: {resp}")
+                    return False
+        ok, resp = ipc.send_command('config apply')
+        if not ok:
+            print(f"FAIL: config apply: {resp}")
+            return False
+        ok, resp = ipc.send_command('reset')
+        if not ok or not ipc.ping():
+            print(f"FAIL: reset after config apply: {resp}")
+            return False
+        return True
+
+
+def _answers_ping(proc, port: int, stderr_lines: List[str],
+                  patience: float = 30.0) -> bool:
+    """Whether the emulator `proc` still answers `ping`.
+
+    No answer in the usual time is asked for once more with `patience`: a busy
+    machine answers late, which is said and passes; a stuck process never does.
+    That one is described before the caller kills it (beads-t8rq).
+    """
+    for timeout in (None, patience):
+        ipc = (KoncepcjaIPC(host='127.0.0.1', port=port) if timeout is None
+               else KoncepcjaIPC(host='127.0.0.1', port=port, timeout=timeout))
+        begin = time.monotonic()
+        ok, reply = ipc.send_command('ping')
+        took = time.monotonic() - begin
+        if ok and 'pong' in reply:
+            if timeout is not None:
+                print(f"  SLOW: the second ping was answered after {took:.1f} s; "
+                      f"the emulator is slow, not stuck")
+            return True
+        print(f"  ping: no pong after {took:.1f} s, reply {reply!r}")
+        if proc.poll() is not None:
+            print(f"  the emulator has exited, rc={proc.returncode}")
+            break
+    else:
+        print(f"  STUCK: process {proc.pid} runs but does not answer")
+        if sys.platform == 'darwin':
+            _print_sample(proc.pid)
+    print(f"  the emulator's stderr, last {min(len(stderr_lines), 60)} of "
+          f"{len(stderr_lines)} lines:")
+    for line in stderr_lines[-60:]:
+        print(f"    {line.rstrip()}")
+    return False
+
+
+def _print_sample(pid: int, seconds: int = 2) -> None:
+    """Print where each thread of our own child is (macOS `sample`)."""
+    with tempfile.TemporaryDirectory(prefix='koncpc-sample-') as folder:
+        out = Path(folder) / 'sample.txt'
+        try:
+            subprocess.run(['/usr/bin/sample', str(pid), str(seconds), '-file',
+                            str(out)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60)
+            text = out.read_text(errors='replace')
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"  no sample of process {pid}: {e}")
+            return
+    print(f"  sample of process {pid}:")
+    for line in text.split('Binary Images:')[0].splitlines()[:300]:
+        print(f"    {line}")
+
+
 def test_reset_during_boot_never_crashes():
     """beads-nzhe: commands arriving before emulator_init() must not crash.
 
@@ -6153,10 +6851,10 @@ def test_reset_during_boot_never_crashes():
     hammers 'reset' and 'mem read' blind from t=0 - so connections land in
     the window - and requires the emulator to survive, answer ping, and
     quit cleanly; refusals with ERR 409 machine-not-ready are counted and
-    reported. A reset in the window waits up to 1 s for the boot to build the
-    machine and then succeeds, so zero 409s is the expected result here - the
-    unit test PreInitCommandsNeverCrashOnANullMachine covers the refusal (and
-    the wait before it) deterministically.
+    reported. A command in the window waits up to 10 s for the machine and
+    then runs, so zero 409s is the expected result here - the unit tests
+    IpcServerTest.CommandsWaitForTheStart and
+    PreInitCommandsNeverCrashOnANullMachine cover the wait and the refusal.
     Pre-fix the same hammer SIGSEGV'd roughly half of the launches.
     """
     print("Running boot-window crash test...")
@@ -6174,8 +6872,6 @@ def test_reset_during_boot_never_crashes():
         cfg.write(example.read_text())
         cfg.close()
         cmd = [exe, '-H', '-c', cfg.name]
-        if EmulatorRunner.test_engine is not None:
-            cmd += ['-O', f'system.engine={EmulatorRunner.test_engine}']
         # The hammer below fires at 6543 blind from t=0. If some other
         # process (a developer's koncepcja) already holds 6543, this instance
         # probes to 6544+ and the hammer would reset the FOREIGN listener —
@@ -6198,8 +6894,10 @@ def test_reset_during_boot_never_crashes():
             os.unlink(cfg.name)
             return False
         lines_q = queue.Queue()
-        def pump():
+        stderr_lines: List[str] = []
+        def pump(proc=proc, lines_q=lines_q, stderr_lines=stderr_lines):
             for line in proc.stderr:
+                stderr_lines.append(line)
                 lines_q.put(line)
             lines_q.put(None)
         threading.Thread(target=pump, daemon=True).start()
@@ -6288,11 +6986,10 @@ def test_reset_during_boot_never_crashes():
                     held.close()
                 except OSError:
                     pass
-            ipc = KoncepcjaIPC(host='127.0.0.1', port=port)
-            if not ipc.ping():
+            if not _answers_ping(proc, port, stderr_lines):
                 print(f"FAIL: attempt {attempt}: no pong after the hammer")
                 return False
-            ipc.send_command('quit')
+            KoncepcjaIPC(host='127.0.0.1', port=port).send_command('quit')
             try:
                 rc = proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
@@ -6315,8 +7012,8 @@ def test_reset_during_boot_never_crashes():
               "time, the boot window was never exercised")
         return False
     if total_409:
-        print(f"  note: {total_409} machine-not-ready replies (a reset waits up "
-              f"to 1 s for the boot, so these mean the machine took longer)")
+        print(f"  note: {total_409} machine-not-ready replies (a command waits "
+              f"up to 10 s for the boot, so the machine took longer)")
     print("PASS: boot-window commands never crash")
     return True
 
@@ -6327,8 +7024,10 @@ def main():
     print("=" * 50)
 
     tests = [
+        test_reset_keeps_the_built_ram_while_a_larger_size_is_staged,
         test_wait_vbl_counts_real_frames,
         test_hash_frame_is_the_machine_frame,
+        test_a_paused_window_shows_the_stepped_frame,
         test_wait_vbl_timeout_ends_stopped,
         test_pause_replies_once_stopped,
         test_config_set_machine_keys_on_a_running_machine,
@@ -6353,6 +7052,7 @@ def main():
         test_cartridge_hotload_reattaches,
         test_cart_status_reports_the_block,
         test_profile_load_rebuilds_machine,
+        test_profile_load_compares_with_the_built_machine,
         test_profile_load_missing_keeps_running,
         test_disk_live_put_cat,
         test_disk_put_basic_listing_runs,
@@ -6360,6 +7060,12 @@ def main():
         test_disk_status_save_eject,
         test_disk_eject_flushes_dirty_writes,
         test_disk_load_over_dirty_disc_flushes_to_its_own_file,
+        test_disk_load_of_the_same_disc_keeps_its_writes,
+        test_flux_disc_writes_survive_eject_and_exit,
+        test_disc_and_tape_loaded_while_paused_both_arrive,
+        test_a_tape_loads_over_ipc_and_a_broken_one_is_refused,
+        test_every_command_is_in_the_protocol_document,
+        test_tape_from_the_command_line_is_in_the_deck,
         test_disk_failed_load_does_not_redirect_write_back,
         test_zipped_disc_write_back_goes_beside_the_archive,
         test_zipped_disc_keeps_its_writes_over_a_machine_rebuild,
@@ -6368,11 +7074,13 @@ def main():
         test_scripted_exit_writes_back_unsaved_disc_writes,
         test_exit_puts_the_zipped_disc_written_back_on_recent,
         test_scripted_exit_writes_back_unsaved_ide_writes,
+        test_basic_draws_the_expected_picture,
         test_headless_runs_subcycle_engine,
         test_headless_honours_the_speed_limiter,
+        test_quit_finishes_recordings,
         test_programmatic_quit_exit_codes,
         test_double_signal_terminates,
-        test_engine1_bp_clear_resume,
+        test_bp_clear_resume,
         test_z80_basic,
         test_memory_rw,
         test_ram_fill_at_power_on_and_rebuild_not_reset,
@@ -6391,9 +7099,14 @@ def main():
         test_window_at_startup,
         test_config_save_ipc,
         test_config_save_creates_new_file,
+        test_config_save_to_a_new_named_file,
+        test_config_save_after_a_cartridge_start,
         test_config_save_apply_refused_from_event,
         test_trace_step,
         test_telnet_reset_clears_buffer,
+        test_typing_over_telnet,
+        test_quit_during_a_long_step,
+        test_frames_dump_reports_a_failed_write,
         test_step_out_nested_call,
         test_step_out_gated_on_ret_not_sp,
         test_step_out_untaken_conditional_ret,
@@ -6416,10 +7129,8 @@ def main():
 
     passed = 0
     failed = 0
+    skipped = []
 
-    # The sub-cycle board is the only engine (Gate C Wave 1 deleted the
-    # legacy core), so the old dual-engine loop is gone.
-    EmulatorRunner.test_engine = 1
     # The runner reports the name and outcome of every test itself. Relying on
     # each test to announce itself meant three of them printed nothing at all,
     # so a test could return False and the only trace was the arithmetic in the
@@ -6428,7 +7139,11 @@ def main():
     for test in tests:
         name = test.__name__
         try:
-            if test():
+            result = test()
+            if result == SKIPPED:
+                skipped.append(name)
+                print(f"  -> {name}: SKIPPED")
+            elif result:
                 passed += 1
                 print(f"  -> {name}: PASS")
             else:
@@ -6443,7 +7158,10 @@ def main():
         print()
 
     print("=" * 50)
-    print(f"Results: {passed} passed, {failed} failed")
+    print(f"Results: {passed} passed, {failed} failed, "
+          f"{len(skipped)} skipped")
+    for name in skipped:
+        print(f"  SKIPPED: {name}")
     for name in failures:
         print(f"  FAILED: {name}")
     print("=" * 50)

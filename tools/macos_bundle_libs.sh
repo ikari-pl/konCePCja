@@ -5,6 +5,9 @@
 #   tools/macos_bundle_libs.sh <App.app> <executable name> [search dir ...]
 #   tools/macos_bundle_libs.sh --check <App.app> <executable name>
 #
+# A directory without Contents/ is the unpacked macOS zip: the executable sits
+# at its top and the libraries go to lib/ instead of Contents/Frameworks.
+#
 # Without --check: walks what the executable loads, then what those libraries
 # load, and so on, until nothing new turns up (FreeType loads libpng and
 # Brotli's decoder, which loads Brotli's common library: the executable names
@@ -91,8 +94,15 @@ if [ "${1:-}" = "--check" ]; then
 fi
 [ $# -ge 2 ] || die "usage: $0 [--check] <App.app> <executable name> [search dir ...]"
 app=$1
-exe="$app/Contents/MacOS/$2"
-fw="$app/Contents/Frameworks"
+if [ -d "$app/Contents" ]; then
+  exe="$app/Contents/MacOS/$2"
+  fw="$app/Contents/Frameworks"
+  fw_ref="@executable_path/../Frameworks"
+else
+  exe="$app/$2"
+  fw="$app/lib"
+  fw_ref="@executable_path/lib"
+fi
 shift 2
 [ -f "$exe" ] || die "no executable at $exe"
 
@@ -195,7 +205,7 @@ bundle_deps() {
 }
 
 : >"$workdir/todo"
-bundle_deps "$exe" "$(dirname "$exe")" "@executable_path/../Frameworks"
+bundle_deps "$exe" "$(dirname "$exe")" "$fw_ref"
 # The list grows while it is read: a library's own libraries join the end.
 done_count=0
 while :; do
@@ -204,7 +214,7 @@ while :; do
   done_count=$((done_count + 1))
   name=$(sed -n "${done_count}p" "$workdir/todo")
   from=$(awk -F '\t' -v n="$name" '$1 == n { print $2; exit }' "$sources")
-  rewrite -id "@executable_path/../Frameworks/$name" "$fw/$name"
+  rewrite -id "$fw_ref/$name" "$fw/$name"
   bundle_deps "$fw/$name" "$from" "@loader_path"
 done
 

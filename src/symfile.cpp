@@ -2,6 +2,7 @@
 
 #include "symfile.h"
 
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <iomanip>
@@ -40,6 +41,10 @@ Symfile::Symfile(const std::string& filename) {
   }
   std::string line;
   while (std::getline(infile, line)) {
+    // A file written on Windows ends its lines in CR LF, and some tools
+    // separate the fields with tabs.
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::replace(line.begin(), line.end(), '\t', ' ');
     // Strip any ';' comment, then tokenize.
     auto fields = stringutils::split(
         stringutils::trim(line.substr(0, line.find(';')), ' '), ' ',
@@ -185,6 +190,12 @@ int Symfile::lookupName(const std::string& name, word& addr) const {
   auto it = name_to_addr.find(name);
   if (it != name_to_addr.end()) {
     addr = it->second;
+    return 0;
+  }
+  std::string const lower = stringutils::lower(name);
+  for (auto const& [known, at] : name_to_addr) {
+    if (stringutils::lower(known) != lower) continue;
+    addr = at;
     return 0;
   }
   return -1;

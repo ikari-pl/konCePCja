@@ -7,11 +7,9 @@ plotter Device, a file tap, a host TTY) is a **separate Device** exchanging
 bits on `SerialBus` — the tape-deck precedent (tape-device.md): the card is
 the connector-side electronics, the peer is beyond-the-connector hardware.
 
-Replaces the legacy `serial_interface.cpp` port hooks AND the BDOS serial
-hooks (`z80_set_bdos_serial_out/in_hook`): under a bus-resident card, CP/M
-Plus drives AUX through its own BIOS SIO driver against the DART registers,
-exactly as on real hardware — zero firmware-vector intercepts. This card is
-a Wave-1 S3 deletion blocker for z80.cpp (replacement-ledger feature parity).
+CP/M Plus drives AUX through its own BIOS SIO driver against the DART
+registers, exactly as on real hardware: nothing intercepts the firmware or the
+BDOS.
 
 ## 1. The wires
 
@@ -39,14 +37,15 @@ XON/XOFF, handled entirely above the wire by the driver and the peer.
 
 ## 2. Decode
 
-Observed decode (legacy oracle, verified by the SI ROM and the CP/M Plus SIO
-driver):
+A0 picks data (0) or control (1), A1 the DART channel. The serial routines in
+Amstrad's own `amsdos.rom` use it so (&C38A sets up &FADD, &C435 polls it for
+transmit-ready, &C450 sends to &FADC, and &FADF is channel B's control):
 
 | Port  | Chip select | Register |
 |-------|-------------|----------|
 | $FADC | DART        | Ch A data |
-| $FADD | DART        | Ch B data (unused on the Amstrad SI) |
-| $FADE | DART        | Ch A control (WR0 pointer / RRn) |
+| $FADD | DART        | Ch A control (WR0 pointer / RRn) |
+| $FADE | DART        | Ch B data (unused on the Amstrad SI) |
 | $FADF | DART        | Ch B control (unused) |
 | $FBDC–$FBDE | 8253  | counters 0–2 (counter 0 = baud) |
 | $FBDF | 8253        | mode/control word |
@@ -68,31 +67,35 @@ the Amstrad SI leaves it unwired).
   **WR3** — RX parameters (bit 0 = RX enable). **WR4** — clock mode ×1/×16/
   ×32/×64 (bits 6–7), stop bits, parity. **WR5** — TX parameters (bit 3 =
   TX enable, bit 1 = RTS).
-- **RR0** — bit 0 RX char available, bit 2 TX empty, bit 3 TX buffer empty,
-  bit 5 CTS (always set in V1). **RR1** — bit 0 all-sent + error bits.
+- **RR0** — bit 0 RX char available, bit 2 TX buffer empty, bit 3 DCD and
+  bit 5 CTS (both always set in V1). **RR1** — bit 0 all-sent, bit 5 RX
+  overrun, bit 6 framing error; errors stay until an error reset.
   **RR2** (ch B) — interrupt vector readback.
 - **RX FIFO**: 3 deep (the real DART's receive stack). Overrun past 3 sets
   RR1 overrun, newest byte lost.
 
-Register-pointer quirk carried from the legacy oracle: real code addresses
-Ch A control at $FADE; data at $FADC. There is no offset remap in the
-Device — the decode table above is the hardware truth (the legacy 2→1 remap
-was an artifact of its simplified register array, not of the hardware).
+The card's own ROM (`src/si_rom.asm`, `rom/serial.rom`) and its RSX use the
+same ports: Ch A control at $FADD, data at $FADC.
 
 ## 4. Time base — the 8253 makes the baud rate
 
 The SI clocks the 8253 at **2 MHz** (expansion clock /2); counter 0 in mode 3
-(square wave) feeds the DART TX/RX clock. With the DART in ×16 mode:
+(square wave) feeds channel A's transmit clock, counter 1 its receive clock and
+counter 2 channel B. The DART divides by its clock mode, WR4 bits 6–7:
 
 ```
-bit_time_master = divisor × 8 × 16        (16 MHz master cycles)
+bit_time_master = divisor × 8 × mode      (16 MHz master cycles; mode 1/16/32/64)
 byte_time = 10 × bit_time_master          (start + 8 data + stop)
-baud      = 2e6 / divisor / 16
+baud      = 2e6 / divisor / mode
 ```
 
-divisor 13 → 9615 baud → 1664 master cycles per bit — the same rounding real
+Two rules for software that sets up less than the real card needs: counter 1 at
+0 (never programmed) receives at counter 0's rate, and a WR4 without stop bits
+(as after a reset) counts as ×16.
+
+Divisor 13 at ×16 → 9615 baud → 1664 master cycles per bit — the same rounding real
 hardware exhibits. Divisor 0 is treated as 1. Counter modes other than 3 are
-stored and read back; only counter 0's divisor value affects the line.
+stored and read back; only the divisors of counters 0 and 1 affect the line.
 
 ## 5. Transmission is not instantaneous
 

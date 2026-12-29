@@ -38,6 +38,10 @@ const std::vector<MenuAction>& koncpc_menu_actions();
 // Look up an action's metadata by id, or nullptr if it has no entry.
 const MenuAction* koncpc_find_action(KONCPC_KEYS action);
 
+// Autocmd pacing primitives (Delay, Wait Break): meaningless when picked by
+// hand, so no user-facing list offers them.
+bool koncpc_action_is_scripting_only(KONCPC_KEYS action);
+
 // The native macOS menu's item text: "Reset  (F5)", or the bare title when
 // there is no shortcut. The shortcut is TEXT, never an NSMenuItem key
 // equivalent: SDL owns every key, and an AppKit accelerator on the same key

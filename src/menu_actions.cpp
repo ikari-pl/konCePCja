@@ -54,6 +54,10 @@ const MenuAction* koncpc_find_action(KONCPC_KEYS action) {
   return nullptr;
 }
 
+bool koncpc_action_is_scripting_only(KONCPC_KEYS action) {
+  return action == KONCPC_DELAY || action == KONCPC_WAITBREAK;
+}
+
 std::string koncpc_menu_title_with_shortcut(const char* title,
                                             const std::string& shortcut) {
   std::string out = title != nullptr ? title : "";

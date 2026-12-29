@@ -15,11 +15,16 @@
 #idx("configuration file")konCePCja looks for a file named #cfg-key[koncepcja.cfg]
 in the following locations, in order of precedence (the first one found wins):
 
-+ the path given with #cmd[--cfg_file] (`-c`) on the command line;
++ the path given with #cmd[--cfg_file] (`-c`) on the command line. When that
+  file does not exist yet, the settings are read from the next place on this
+  list, and are saved to the file you named;
 + #cfg-key[\$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg] (or
   `~/.config/koncepcja/koncepcja.cfg`) — your profile configuration;
 + the older flat paths #cfg-key[\$XDG_CONFIG_HOME/koncepcja.cfg]
   (or `~/.config/koncepcja.cfg`) and #cfg-key[~/.koncepcja.cfg];
++ on Windows, #cfg-key[%APPDATA%\\konCePCja\\koncepcja.cfg] --- your profile
+  configuration there. Settings found next to the program are copied to it by
+  the first save;
 + #cfg-key[koncepcja.cfg] in the current working directory, then next to the
   binary;
 + #cfg-key[/etc/koncepcja.cfg];
@@ -47,6 +52,9 @@ home folder.
 
 The file is divided into `[section]` headings, each containing
 #cfg-key[key=value] lines.
+A `#` after a blank starts a comment; a value that holds one goes in double
+quotes, as in `file="/games/Disc #1.dsk"`. The Silicon Disc's contents are kept
+in `silicon-disc.ksdx`, next to the configuration file.
 
 == Key options
 
@@ -55,6 +63,7 @@ The file is divided into `[section]` headings, each containing
 ```ini
 [system]
 model=2           ; 0=464, 1=664, 2=6128, 3=6128+
+crtc_type=-1      ; video chip: -1=the model's own, 0-3=that type
 ram_size=128      ; RAM in KB
 speed=4           ; clock speed in MHz
 ```
@@ -67,8 +76,9 @@ cartridges and ASIC features).
 
 ```ini
 [video]
-scr_scale=2       ; window scale factor
-scr_style=1       ; rendering style (0-11)
+scr_scale=2       ; window size: 0=fit 1=1x 2=1.5x 3=2x 4=3x
+text_size=100     ; text and buttons in per cent: 100, 125, 150, 175, 200
+scr_style=1       ; rendering style (0-21)
 scr_window=1      ; 1 = start windowed, 0 = start fullscreen
 vsync=1           ; 1=VSYNC on (default)
 ```
@@ -178,7 +188,7 @@ not wipe them.
 #cfg-key[section.key=value], and the flag may be repeated:
 
 ```
-./koncepcja -O system.model=3 -O sound.snd_enabled=0 game.dsk
+./koncepcja -O system.model=3 -O sound.enabled=0 game.dsk
 ```
 
 This is the quickest way to try a different machine or disable sound for one

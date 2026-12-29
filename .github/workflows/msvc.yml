@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request replaces its older run. Every other run
+# (master, merge queue, release) has a group of its own and always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     uses: ./.github/workflows/ci-changes.yml
@@ -30,7 +36,7 @@ jobs:
     # test/hw (machine boots, tape and disc loads) runs here too: about
     # 7.5 min of tests on x64-Debug and more on Win32-Debug, on top of a
     # build of up to 10 min. 15 cut Win32-Debug and x64-Release off mid-test.
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -69,10 +75,11 @@ jobs:
           done
           echo "submodule fetch failed after 3 attempts" >&2
           exit 1
-      # ── GoogleTest (not a submodule — cloned by Makefile) ──
+      # ── GoogleTest (not a submodule — fetched by the makefile too) ──
       - name: Clone GoogleTest
         if: needs.changes.outputs.code != 'false'
-        run: git clone --depth 1 --branch v1.15.2 https://github.com/google/googletest.git
+        shell: bash
+        run: scripts/fetch-googletest.sh
 
       # ── vcpkg (cached) ─────────────────────────────────
       # The vcpkg checkout and its bootstrapped vcpkg.exe, restored before
@@ -93,14 +100,14 @@ jobs:
           key: vcpkg-root-${{ runner.os }}-4b77da7f
       - name: Set up vcpkg
         if: needs.changes.outputs.code != 'false'
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165  # v11.7
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
 
       # The tools vcpkg downloads (ninja for its compiler detection, port
-      # sources) and the packages it builds (freetype, libpng, zlib): without
-      # them every job fetches from GitHub releases and rebuilds from source
-      # (beads-gusy). The files binary cache is keyed by the vcpkg commit and
+      # sources) and the packages it builds (libpng,
+      # libjpeg-turbo, zlib): without them every job fetches from GitHub
+      # releases and rebuilds from source (beads-gusy). The files binary cache is keyed by the vcpkg commit and
       # vcpkg.json; a newer compiler just misses and rebuilds.
       - name: Cache vcpkg downloads and built packages
         if: needs.changes.outputs.code != 'false'
@@ -117,6 +124,7 @@ jobs:
         run: mkdir -p vcpkg_bincache
 
       # ── Configure ──────────────────────────────────────
+      # WITH_JPEG: AVI recording needs libjpeg.
       - name: CMake configure
         if: needs.changes.outputs.code != 'false'
         env:
@@ -124,6 +132,7 @@ jobs:
         run: >
           cmake -B build
           -G "Visual Studio 17 2022" -A ${{ matrix.arch }}
+          -DWITH_JPEG=ON
           -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
           -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}
 
@@ -144,29 +153,21 @@ jobs:
         env:
           VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite
         run: |
-          cmake -B build-release-flag -G "Visual Studio 17 2022" -A ${{ matrix.arch }} -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DKONCPC_RELEASE_BUILD=ON
+          cmake -B build-release-flag -G "Visual Studio 17 2022" -A ${{ matrix.arch }} -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DWITH_JPEG=ON -DKONCPC_RELEASE_BUILD=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-release-flag --config Release --target koncepcja -j 4
 
       # ── Test (skip ARM64 — can't run on x64 host) ─────
+      # Not on a release: the push of the same commit to master runs them, and
+      # the zips of a release that is already public wait for this job.
       - name: Run tests
-        if: needs.changes.outputs.code != 'false' && (matrix.arch != 'ARM64')
+        if: needs.changes.outputs.code != 'false' && matrix.arch != 'ARM64' && github.event_name != 'release'
+        shell: bash
         env:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
-          PATH: ${{ github.workspace }}/build/vcpkg_installed/${{ matrix.triplet }}/bin;${{ env.PATH }}
-        working-directory: ${{ github.workspace }}
-        run: |
-          $testRunner = "build/${{ matrix.config }}/test_runner.exe"
-          if (!(Test-Path $testRunner)) {
-            $testRunner = "build/test/${{ matrix.config }}/test_runner.exe"
-          }
-          if (!(Test-Path $testRunner)) {
-            # Fall back to searching
-            $testRunner = (Get-ChildItem -Path build -Recurse -Filter test_runner.exe | Select-Object -First 1).FullName
-          }
-          Write-Host "Running: $testRunner"
-          & $testRunner --gtest_shuffle
+          TEST_RUNNER: build/${{ matrix.config }}/test_runner.exe
+        run: scripts/unit-test-shards.sh
 
       # ── Package (Release builds across all architectures) ─────────────
       # Skip Debug (~3x larger, slower, not for end users).  Win32 stays
@@ -191,9 +192,9 @@ jobs:
           Write-Host "Packaging $($exe.FullName)"
           Copy-Item $exe.FullName $stage
 
-          # No DLLs: the -static vcpkg triplet links freetype, libpng and
-          # zlib into the exe, and CMakeLists.txt links the Microsoft C++
-          # runtime statically to match, so the zip's top level is the
+          # No DLLs: the -static vcpkg triplet links libpng,
+          # libjpeg-turbo and zlib into the exe, and CMakeLists.txt links the
+          # Microsoft C++ runtime statically to match, so the zip's top level is the
           # program, its config and its documents. The smoke test below
           # starts the exe on a runner that never built anything, where a
           # DLL it still wanted would be missing.
@@ -211,11 +212,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
             Copy-Item $line $target
           }
-          if (Test-Path licenses) {
-            Copy-Item -Recurse licenses "$stage/licenses"
-          }
-          # The program's own licence and provenance, beside the binary — the
-          # zip used to carry the third-party licences and none of its own.
+          # The program's own licence and provenance, beside the binary.
           Copy-Item LICENSE.md, NOTICE.md, README.md $stage
           # README.md links docs/ipc-protocol.md; keep that relative path live.
           New-Item -ItemType Directory -Force -Path "$stage/docs" | Out-Null
@@ -286,7 +283,9 @@ jobs:
           $manifest = Get-Content .release-please-manifest.json -Raw | ConvertFrom-Json
           $version = $manifest.'.'
           if (-not $version) { Write-Error "no version in the manifest"; exit 1 }
-          $dest = Join-Path $env:RUNNER_TEMP "koncepcja-unpacked"
+          # Zolw with its Polish letters, which this runner's code page lacks:
+          # the program must start from a folder with any name.
+          $dest = Join-Path $env:RUNNER_TEMP ("koncepcja-" + [char]0x17B + [char]0xF3 + [char]0x142 + "w")
           Expand-Archive -Path "pkg/koncepcja-windows-${{ matrix.arch }}.zip" -DestinationPath $dest
           Get-ChildItem $dest | Select-Object Name, Length
           $dlls = Get-ChildItem $dest -Recurse -Filter *.dll
@@ -336,7 +335,7 @@ jobs:
         with:
           name: koncepcja-windows-${{ matrix.arch }}
           path: release
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           files: release/koncepcja-windows-${{ matrix.arch }}.zip
           fail_on_unmatched_files: true
@@ -389,13 +388,13 @@ jobs:
           key: vcpkg-root-${{ runner.os }}-4b77da7f
       - name: Set up vcpkg
         if: needs.changes.outputs.code != 'false'
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165  # v11.7
         with:
           vcpkgGitCommitId: '4b77da7fed37817f124936239197833469f1b9a8'  # 2026.03.14
       # The tools vcpkg downloads (ninja for its compiler detection, port
-      # sources) and the packages it builds (freetype, libpng, zlib): without
-      # them every job fetches from GitHub releases and rebuilds from source
-      # (beads-gusy). The files binary cache is keyed by the vcpkg commit and
+      # sources) and the packages it builds (libpng,
+      # libjpeg-turbo, zlib): without them every job fetches from GitHub
+      # releases and rebuilds from source (beads-gusy). The files binary cache is keyed by the vcpkg commit and
       # vcpkg.json; a newer compiler just misses and rebuilds.
       - name: Cache vcpkg downloads and built packages
         if: needs.changes.outputs.code != 'false'
@@ -443,3 +442,4 @@ jobs:
           python test/integrated/kcpc/test_exit_criterion.py
           python test/integrated/kcpc/test_kcpc.py --ui-free
           python test/integrated/kcpc/test_fb_ring.py --ui-free
+          python test/integrated/recording/test_recording.py --ui-free

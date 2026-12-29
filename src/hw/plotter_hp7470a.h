@@ -1,8 +1,7 @@
 /* plotter_hp7470a.h — the HP 7470A pen plotter as a Device. THE SPEC:
  * docs/hardware/plotter-device.md. Sits at the far end of the RS232 card's
  * wire (SerialBus): UART both directions, 255-byte input buffer with
- * XON/XOFF, the HP-GL parser (transplanted from the proven legacy
- * src/plotter.cpp oracle), and the response transmitter. The host renders
+ * XON/XOFF, the HP-GL parser, and the response transmitter. The host renders
  * the PAGE from plotter_hp7470a_segments() — an interpretation of Device
  * state, never behavior. */
 #ifndef KONCPC_HW_PLOTTER_HP7470A_H
@@ -18,8 +17,7 @@ extern "C" {
 #endif
 
 /* One drawn primitive — a flat record so the page serializes by memcpy.
- * type: 0=Line 1=Circle 2=Arc 3=Label (matches the legacy PlotPrimitive
- * order for the parity oracle). */
+ * type: 0=Line 1=Circle 2=Arc 3=Label (plotter_page::SegType). */
 typedef struct PlotSeg {
   uint8_t type;
   uint8_t pen;       /* 1 or 2 */
@@ -27,10 +25,15 @@ typedef struct PlotSeg {
   float x1, y1;      /* start or center (plotter units) */
   float x2, y2;      /* end, for lines */
   float radius;      /* circles/arcs */
-  float start_angle; /* arcs, degrees */
+  float start_angle; /* arcs; the direction of labels. Degrees */
   float sweep_angle; /* arcs, degrees */
   char text[64];     /* labels (NUL-terminated, truncated) */
+  float pattern_len; /* one repeat of line_type's pattern, plotter units */
+  float char_height; /* labels, cm */
 } PlotSeg;
+
+/* The page holds this many; drawing stops there (page_overflow). */
+#define PLOTTER_HP7470A_MAX_SEGS 16384u
 
 typedef struct PlotterRegs {
   float pen_x, pen_y; /* carriage position, plotter units */

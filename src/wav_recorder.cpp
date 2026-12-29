@@ -35,7 +35,7 @@ std::string WavRecorder::start(const std::string& path, uint32_t sample_rate,
     return "already recording";
   }
 
-  file_ = fopen(path.c_str(), "wb");
+  file_ = out_.open(path);
   if (!file_) {
     return std::string("cannot open file: ") + strerror(errno);
   }
@@ -54,7 +54,7 @@ std::string WavRecorder::start(const std::string& path, uint32_t sample_rate,
     std::string const why = error_;
     static_cast<void>(fclose(file_));  // already failed: that is the reason
     file_ = nullptr;
-    std::remove(path.c_str());
+    out_.discard();
     path_.clear();
     return why;
   }
@@ -79,6 +79,8 @@ RecordingStopResult WavRecorder::stop_and_report() {
   errno = 0;
   if (fclose(file_) != 0) fail("cannot close");
   file_ = nullptr;
+  std::string const kept = error_.empty() ? out_.commit() : out_.keep();
+  if (!kept.empty()) error_ += error_.empty() ? kept : "; " + kept;
 
   r.was_recording = true;
   r.path = path_;

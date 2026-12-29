@@ -266,3 +266,14 @@ TEST(UpdateQuitAnswer, TheMaskNamesEachMediumApart) {
             koncpc_unsaved_mask(false, false, true));
   EXPECT_EQ(7U, koncpc_unsaved_mask(true, true, true));
 }
+
+TEST(QuitPolicy, AFailedStartIsShownOnlyToSomebodyAtAScreen) {
+  EXPECT_TRUE(koncpc_startup_failure_in_a_box(false, false, false, "cocoa"));
+  EXPECT_TRUE(koncpc_startup_failure_in_a_box(false, false, false, nullptr));
+  EXPECT_FALSE(koncpc_startup_failure_in_a_box(true, false, false, nullptr));
+  EXPECT_FALSE(koncpc_startup_failure_in_a_box(false, true, false, "cocoa"));
+  EXPECT_FALSE(koncpc_startup_failure_in_a_box(false, false, true, "cocoa"));
+  EXPECT_FALSE(koncpc_startup_failure_in_a_box(false, false, false, "dummy"));
+  EXPECT_FALSE(
+      koncpc_startup_failure_in_a_box(false, false, false, "offscreen"));
+}

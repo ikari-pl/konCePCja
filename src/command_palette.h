@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+struct ImGuiInputTextCallbackData;
+
 struct CommandEntry {
   std::string name;
   std::string description;
@@ -64,6 +66,13 @@ class CommandPalette {
   char input_buf_[512] = {};
   int selected_index_ = 0;
   bool focus_input_ = false;
+  bool scroll_to_selected_ = false;
+  // Up/Down pressed in the search box this frame: -1, +1, or 0. Both input
+  // boxes claim those keys through these callbacks; otherwise ImGui's
+  // keyboard navigation takes the focus out of the box.
+  int selection_step_ = 0;
+  static int on_search_arrow(ImGuiInputTextCallbackData* data);
+  static int on_ipc_arrow(ImGuiInputTextCallbackData* data);
 
   // IPC mode state
   std::vector<std::string> ipc_history_;

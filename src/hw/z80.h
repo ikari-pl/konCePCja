@@ -42,7 +42,7 @@ void z80_poke(const Device* dev, const Z80Regs* in);
  * z80_poke() would throw away the rest of that instruction (half a PUSH).
  *  - z80_poke_regfile: write the register file (AF..PC, WZ, I, R, IM, IFF1/2)
  *    and nothing else; the sequencer keeps its place, so the instruction in
- *    flight carries on with the new values.
+ *    flight carries on with the new values. A changed PC ends a HALT.
  *  - z80_at_instruction_boundary: 1 when no instruction is in flight (the next
  *    tick starts an M1 fetch, or the CPU sits in HALT).
  *  - z80_abandon_instruction: drop the instruction in flight and restart at an
@@ -104,11 +104,12 @@ typedef struct Z80BatchIO {
  * (tstates - io->grid_origin) % 4. An uninterrupted CPU can use origin 0.
  * With `cpc_grid` false, raw datasheet timing (FUSE).
  *
- * A deferred write ends the batch step inside the instruction and leaves
- * z80_batch_ready() false. All timings still count the wait up to T1.
- * When halted with no acceptable interrupt this returns 0 and consumes
- * nothing — advance halted time explicitly with z80_batch_halt(), which
- * keeps the R-refresh cadence (one bump per 4 halted T-states). */
+ * A deferred write, or a very long run of DD/FD prefixes, ends the batch step
+ * inside the instruction and leaves z80_batch_ready() false. All timings still
+ * count the wait up to T1. When halted with no acceptable interrupt this
+ * returns 0 and consumes nothing — advance halted time explicitly with
+ * z80_batch_halt(), which keeps the R-refresh cadence (one bump per 4 halted
+ * T-states). */
 uint32_t z80_batch_step(const Device* dev, const Z80BatchIO* io, int irq,
                         uint8_t irq_vector, int cpc_grid);
 void z80_batch_halt(const Device* dev, uint32_t tstates);
@@ -132,11 +133,11 @@ int z80_batch_iff1(const Device* dev);
 uint16_t z80_batch_pc(const Device* dev);
 
 /* Nonzero when the NEXT z80_batch_step would accept a pending interrupt (NMI
- * latched, or irq asserted with IFF1 set and no EI shadow) instead of
- * fetching the instruction at PC. The batch scheduler's firmware-vector taps
- * gate on this: a preempted fetch must not fire a tap (per-cycle, the probe
- * only latches the M1 that actually happens). Mirrors the acceptance branch
- * in z80_batch_step exactly. */
+ * latched, or irq asserted with IFF1 set and no EI shadow; never inside a
+ * prefix chain) instead of fetching the instruction at PC. The batch
+ * scheduler's firmware-vector taps gate on this: a preempted fetch must not
+ * fire a tap (per-cycle, the probe only latches the M1 that actually happens).
+ * Mirrors the acceptance branch in z80_batch_step exactly. */
 int z80_batch_will_accept(const Device* dev, int irq);
 
 /* Release drive-and-hold after a batch run. Carry the last instruction's

@@ -104,75 +104,40 @@ inline int find_sample_rate_index(unsigned int rate) {
 }
 
 // ─────────────────────────────────────────────────
-// Memory display formatting
-// ─────────────────────────────────────────────────
-
-// Format memory line into stack buffer - zero heap allocations
-// format: 0 = hex only, 1 = hex + ASCII, 2 = hex + decimal
-// Returns number of characters written (excluding null terminator)
-// Requires: pbRAM pointer to be valid 64KB memory
-inline int format_memory_line(char* buf, size_t buf_size,
-                              unsigned int base_addr, int bytes_per_line,
-                              int format, const byte* ram) {
-  if (buf_size == 0 || !ram) return 0;
-
-  int offset = 0;
-  int remaining = static_cast<int>(buf_size);
-
-  // Helper to safely advance after snprintf
-  auto advance = [&](int written) {
-    if (written < 0) return false;
-    int const actual = (written < remaining) ? written : remaining - 1;
-    offset += actual;
-    remaining -= actual;
-    return remaining > 1;
-  };
-
-  // Address
-  if (!advance(
-          snprintf(buf + offset, remaining, "%04X : ", base_addr & 0xFFFF))) {
-    buf[offset] = '\0';
-    return offset;
-  }
-
-  // Hex bytes
-  for (int j = 0; j < bytes_per_line && remaining > 1; j++) {
-    if (!advance(snprintf(buf + offset, remaining, "%02X ",
-                          ram[(base_addr + j) & 0xFFFF])))
-      break;
-  }
-
-  // Extended formats
-  if (format == 1 && remaining > 1) {  // Hex & char
-    if (advance(snprintf(buf + offset, remaining, " | "))) {
-      for (int j = 0; j < bytes_per_line && remaining > 1; j++) {
-        byte const b = ram[(base_addr + j) & 0xFFFF];
-        buf[offset++] = (b >= 32 && b < 127) ? static_cast<char>(b) : '.';
-        remaining--;
-      }
-    }
-  } else if (format == 2 && remaining > 1) {  // Hex & u8
-    if (advance(snprintf(buf + offset, remaining, " | "))) {
-      for (int j = 0; j < bytes_per_line && remaining > 1; j++) {
-        if (!advance(snprintf(buf + offset, remaining, "%3u ",
-                              ram[(base_addr + j) & 0xFFFF])))
-          break;
-      }
-    }
-  }
-
-  buf[offset] = '\0';
-  return offset;
-}
-
-// ─────────────────────────────────────────────────
 // MRU (recent files) list management
 // ─────────────────────────────────────────────────
 
 #include <algorithm>
+#include <iterator>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+// Keeps the last `max` bytes of `log`, dropping whole 16-byte rows so that a
+// hex view of it does not shift sideways as it grows.
+inline void keep_newest(std::vector<std::uint8_t>& log, size_t max) {
+  if (log.size() <= max) return;
+  size_t const rows = (log.size() - max + 15) / 16;
+  log.erase(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(rows * 16));
+}
+
+// The folder `path` is in, ending in its separator, so that the root of a
+// drive stays a folder ("/", "C:\\"). Empty for a bare file name.
+inline std::string folder_of(const std::string& path) {
+  size_t const pos = path.find_last_of("/\\");
+  return pos == std::string::npos ? std::string() : path.substr(0, pos + 1);
+}
+
+// `folder` as a file dialog wants it: without the separator at the end SDL
+// takes the last part of it for a file name.
+inline std::string dialog_folder(const std::string& folder) {
+  if (folder.empty() || folder.back() == '/' || folder.back() == '\\') {
+    return folder;
+  }
+  bool const backslashes = folder.find('\\') != std::string::npos;
+  return folder + (backslashes ? '\\' : '/');
+}
 
 // Push a path to the front of an MRU list, deduplicate, cap at max_size.
 inline void mru_list_push(std::vector<std::string>& list,
@@ -189,17 +154,18 @@ inline void mru_list_push(std::vector<std::string>& list,
 // True when the settings staged in Options require a full machine rebuild
 // (emulator_init() wipes RAM and cold-boots the CPC) rather than a live
 // apply. Model/RAM/keyboard swap the ROM map underneath the running Z80;
-// an M4 enable/disable or any serial config change re-touches expansion ROM
-// slots and the RS232 card the same way. Computed once so Save and Apply
+// an M4 enable/disable, another folder or ROM slot for an enabled M4, or any
+// serial config change re-touches expansion ROM slots and the RS232 card the
+// same way. Computed once so Save and Apply
 // can't carry their own, divergent copies of this condition.
 inline bool options_needs_restart(
     unsigned int old_model, unsigned int new_model, unsigned int old_ram_size,
     unsigned int new_ram_size, unsigned int old_keyboard,
     unsigned int new_keyboard, bool old_m4_enabled, bool new_m4_enabled,
-    bool serial_config_changed) {
+    bool m4_setup_changed, bool serial_config_changed) {
   return old_model != new_model || old_ram_size != new_ram_size ||
          old_keyboard != new_keyboard || old_m4_enabled != new_m4_enabled ||
-         serial_config_changed;
+         (new_m4_enabled && m4_setup_changed) || serial_config_changed;
 }
 
 // Snapshot each pointed-to bool into old_values[0..count), same order as
@@ -274,13 +240,48 @@ inline DebugStepControls debug_step_controls(bool paused, bool walk_running,
   } else {
     c.run_pause_label = paused ? "Resume" : "Pause";
   }
-  c.step_in_tooltip = "Step In: one instruction, entering CALLs (F7)";
+  // The buttons of a running machine are greyed out: say what to do first.
+  bool const running = !paused && !walk_running;
+  c.step_in_tooltip = running
+                          ? "Step In: one instruction, entering CALLs (F7).\n"
+                            "Pause first (F5)."
+                          : "Step In: one instruction, entering CALLs (F7)";
   c.step_over_tooltip =
-      "Step Over: one instruction, over CALLs/RSTs (Shift+F7)";
+      running ? "Step Over: one instruction, over CALLs/RSTs (Shift+F7).\n"
+                "Pause first (F5)."
+              : "Step Over: one instruction, over CALLs/RSTs (Shift+F7)";
   c.step_out_tooltip =
-      "Step Out: run until this subroutine returns (Shift+F11)";
+      running ? "Step Out: run until this subroutine returns (Shift+F11).\n"
+                "Pause first (F5)."
+              : "Step Out: run until this subroutine returns (Shift+F11)";
   c.run_pause_tooltip = "Run / halt the CPU (F5)";
   return c;
+}
+
+// ── Debugger keys ───────────────────────────────────────────────────────────
+// Which debugger command F<f_key> is, when a DevTools window has the keyboard.
+// One table for the ImGui shortcuts that run the command and the event loops
+// that must keep the key from the emulator, so the two cannot disagree.
+enum class DebuggerKey : std::uint8_t {
+  None,
+  RunPause,
+  StepIn,
+  StepOver,
+  StepOut
+};
+inline DebuggerKey debugger_key_for(int f_key, bool shift,
+                                    bool other_modifier) {
+  if (other_modifier) return DebuggerKey::None;
+  switch (f_key) {
+    case 5:
+      return shift ? DebuggerKey::None : DebuggerKey::RunPause;
+    case 7:
+      return shift ? DebuggerKey::StepOver : DebuggerKey::StepIn;
+    case 11:
+      return shift ? DebuggerKey::StepOut : DebuggerKey::None;
+    default:
+      return DebuggerKey::None;
+  }
 }
 
 // ── Toast placement ─────────────────────────────────────────────────────────
@@ -359,15 +360,93 @@ inline OptionsRevertPlan options_revert_plan(
           live_kbd_layout != old_kbd_layout};
 }
 
-// Cancel's copy of the settings back. `updates` ([updates]: consent,
-// skipped version, last check, launches) is not a Settings edit: the updater
-// writes it on the main thread while Settings is open, so the live value is
-// kept. A template so this header needs no t_CPC.
+// Cancel's copy of the settings back: the fields the Settings window edits,
+// and no others. Everything else in t_CPC goes on changing while the window is
+// open (the discs in the drives, the recent files, the updater's dates, the
+// pause flag), and an old copy of it would undo that. A field added to the
+// window is added here. ROM slots are put back by the window itself, with
+// their images. A template so this header needs no t_CPC.
 template <class Settings>
 void options_revert_settings(Settings& live, const Settings& saved) {
-  auto updates = std::move(live.updates);
-  live = saved;
-  live.updates = std::move(updates);
+  // General
+  live.model = saved.model;
+  live.ram_size = saved.ram_size;
+  live.crtc_type = saved.crtc_type;
+  live.limit_speed = saved.limit_speed;
+  live.frameskip = saved.frameskip;
+  live.speed = saved.speed;
+  live.printer = saved.printer;
+  // Video
+  live.scr_style = saved.scr_style;
+  live.style_fallback = saved.style_fallback;  // belongs to scr_style
+  live.scr_scale = saved.scr_scale;
+  live.scr_crt_aspect = saved.scr_crt_aspect;
+  live.ui_text_size = saved.ui_text_size;
+  live.scr_tube = saved.scr_tube;
+  live.scr_intensity = saved.scr_intensity;
+  live.scr_scanlines = saved.scr_scanlines;
+  live.scr_oglscanlines = saved.scr_oglscanlines;
+  live.scr_fps = saved.scr_fps;
+  live.scr_window = saved.scr_window;
+  live.scr_preserve_aspect_ratio = saved.scr_preserve_aspect_ratio;
+  // Audio
+  live.snd_enabled = saved.snd_enabled;
+  live.snd_volume = saved.snd_volume;
+  live.snd_stereo_width = saved.snd_stereo_width;
+  live.snd_channel_b = saved.snd_channel_b;
+  live.snd_pp_device = saved.snd_pp_device;
+  // Input
+  live.keyboard = saved.keyboard;
+  live.kbd_layout = saved.kbd_layout;
+  live.keyboard_support_mode = saved.keyboard_support_mode;
+  live.joystick_emulation = saved.joystick_emulation;
+  std::copy(std::begin(saved.joy_to_keys), std::end(saved.joy_to_keys),
+            std::begin(live.joy_to_keys));
+  live.joysticks = saved.joysticks;
+  // M4 Board
+  live.m4_http_port = saved.m4_http_port;
+  live.m4_bind_ip = saved.m4_bind_ip;
+}
+
+// ── Text size ([video] text_size, percent) ─────────────────────────────────
+inline constexpr unsigned kTextSizes[] = {100, 125, 150, 175, 200};
+
+// The entry of kTextSizes nearest `percent`.
+inline int text_size_index(unsigned percent) {
+  int best = 0;
+  auto const off = [percent](int i) {
+    return percent > kTextSizes[i] ? percent - kTextSizes[i]
+                                   : kTextSizes[i] - percent;
+  };
+  for (int i = 1; i < static_cast<int>(std::size(kTextSizes)); ++i) {
+    if (off(i) < off(best)) best = i;
+  }
+  return best;
+}
+inline std::string text_size_label(int index) {
+  return std::to_string(kTextSizes[index]) + "%";
+}
+
+// What to tell the user when DevTools first opens under SDL's video driver
+// `driver`, or nullptr. Wayland does not tell a program where its windows are,
+// so Dear ImGui keeps them inside the main one there.
+inline const char* devtools_confined_hint(const char* driver) {
+  if (driver == nullptr || std::string_view(driver) != "wayland") {
+    return nullptr;
+  }
+  return "On Wayland the DevTools windows stay inside this window. To move "
+         "them "
+         "out, start konCePCja with SDL_VIDEODRIVER=x11.";
+}
+
+// ── Light gun: which mouse buttons get past the UI ─────────────────────────
+// The docked picture is a UI window, but the gun shoots at it. Its right button
+// opens the picture's menu instead. A trigger that is down comes up wherever
+// the button does.
+inline bool light_gun_takes_button(bool pressed, bool right_button,
+                                   bool over_docked_picture,
+                                   bool trigger_down) {
+  return pressed ? over_docked_picture && !right_button : trigger_down;
 }
 
 // ── Disc Tools: when the Files listing is stale ────────────────────────────
@@ -385,6 +464,23 @@ struct DiscToolsMediaKey {
 inline bool disc_tools_listing_stale(const DiscToolsMediaKey& listed,
                                      const DiscToolsMediaKey& live) {
   return listed != live;
+}
+
+// Whether the ASIC draws a hardware sprite: one with a magnification of 0
+// either way is off, wherever it is.
+inline bool asic_sprite_drawn(int mag_x, int mag_y) {
+  return mag_x != 0 && mag_y != 0;
+}
+
+// The message for a Settings ▸ Save that could not write `target`, which is
+// empty in a session that found no configuration file.
+inline std::string settings_save_failure_text(const std::string& target) {
+  if (target.empty()) {
+    return "There is no configuration file to save the settings to; start "
+           "with -c <file> to name one. They last until you quit";
+  }
+  return "Could not save the settings to " + target +
+         "; they last until you quit";
 }
 
 // The message for a failed koncpc_rebuild_machine(). A refusal because the

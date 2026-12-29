@@ -1,5 +1,12 @@
 # Peripheral Device Correctness Audit
 
+> **A record, not the current state.** The review was finished by 2026-07-16
+> (commit b65c7804) and read the emulator's earlier peripheral code. Every device
+> has been rewritten since, as one file each under `src/hw/`. The hardware facts
+> and sources below still hold; the ticks, "VERIFIED CORRECT" marks, file names
+> and line numbers are about code that is gone. For a device as it is now, read
+> its spec in `docs/hardware/` and its tests in `test/hw/`.
+
 Systematic review of every emulated peripheral against primary sources (datasheets, official I/O maps, reference implementations).
 
 **Methodology**: Read all peripheral source code, cross-referenced against:
@@ -71,11 +78,11 @@ g_amx_mouse.accum_y += static_cast<int>(dy);
 
 SDL3 provides sub-pixel `float` deltas. The `static_cast<int>()` truncates toward zero, losing all motion below 1.0 pixel. For an 8-bit mouse that measures in "mickeys", this is arguably correct behavior (the real AMX Mouse didn't have sub-pixel resolution), but it means very slow mouse movements are completely lost rather than accumulating.
 
-### 8. Magnum Phaser: Very rough approximation
+### 8. Magnum Phaser: trigger port
 
-**File**: `src/phazer.cpp:43`
+**File**: `src/hw/light_gun.cpp`
 
-The phaser implementation increments CRTC R17 on every OUT to `&FBFE` when the phaser is not pressed. This is a simplified model inherited from Caprice32 — the real hardware latches the CRTC's beam position when the photosensor detects light. Works for simple phaser games but is not cycle-accurate.
+With the trigger up, a rising D7 written to `&FBFE` makes the CRTC latch its current address into R16/R17, which is how software reads the trigger. The sensor latches the beam position while the trigger is held. See `docs/hardware/light-gun-device.md` §3.
 
 ---
 
@@ -129,7 +136,7 @@ The phaser implementation increments CRTC R17 on every OUT to `&FBFE` when the p
 - **Source**: CPCWiki SYMBiFACE_II:PS/2_mouse documentation ✓
 
 ### Digiblaster
-- **Mixing**: `subcycle::Machine` adds `(latch − 128) × kPsgFullScale / 128` to the left channel at each 1 MHz PSG step (`docs/hardware/printer-device.md` §3) ✓
+- **Mixing**: `subcycle::Machine` adds `(latch − 128) × kPsgFullScale / 128` to both channels at each 1 MHz PSG step (`docs/hardware/printer-device.md` §3) ✓
 - **DAC curve**: Linear, centred on 128. (At the time of this audit the core used Caprice32's `Level_PP[]` table, an inverted scale with index 0 loudest; that table is gone.)
 
 ### Drive/Tape Sounds

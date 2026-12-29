@@ -240,3 +240,19 @@ TEST(SymfileTable, ReadersAndWritersShareTheTable) {
   EXPECT_EQ(static_cast<uint64_t>(kWriters * (kPerWriter + kPerWriter / 4)),
             table.generation());
 }
+
+TEST_F(SymfileTest, parseWindowsLineEndingsAndTabs) {
+  std::string const name = createTmpFile();
+  {
+    std::ofstream f(name, std::ios::binary);
+    f << "al $4000 .start\r\nal\t$4001\t.next ; why\r\nb $4100\r\nd $4200\r\n"
+         "\r\n";
+  }
+  Symfile const symfile(name);
+  word addr = 0;
+  EXPECT_EQ(0, symfile.lookupName("start", addr));
+  EXPECT_EQ(0x4000, addr);
+  EXPECT_EQ("next", symfile.lookupAddr(0x4001));
+  EXPECT_EQ(std::vector<word>{0x4100}, symfile.Breakpoints());
+  EXPECT_EQ(std::vector<word>{0x4200}, symfile.Entrypoints());
+}

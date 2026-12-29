@@ -122,7 +122,7 @@ TEST(CrtcTypes, RegisterReadabilityPerType) {
       EXPECT_EQ(r12, 0x30) << "type " << int(type);
     else
       EXPECT_EQ(r12, 0x00) << "R12 write-only on type " << int(type);
-    // R0 readable on no type:
+    // R0 is readable on no type; the ASIC's CRTC gives R16 there.
     out_port(rig, 0xBC00, 0);
     out_port(rig, 0xBD00, 63);
     EXPECT_EQ(read_crtc_reg(rig, 0), 0x00)
@@ -132,13 +132,14 @@ TEST(CrtcTypes, RegisterReadabilityPerType) {
 
 TEST(CrtcTypes, Type1QuirksStatusRegisterAndR31) {
   Rig rig;
-  make_crtc(rig, 1);
+  make_crtc(rig, 1, /*with_clock=*/true);
   std_screen(rig);
   // vcc = 0 < R6 = 25 → not blanking → bit 5 clear.
   EXPECT_EQ(in_port(rig, 0xBE00), 0x00)
       << "type 1 status: in the displayed area";
   out_port(rig, 0xBC00, 6);
-  out_port(rig, 0xBD00, 0);  // R6 = 0 → always blanking
+  out_port(rig, 0xBD00, 0);  // R6 = 0, the row on show → blanking
+  board_tick(&rig.board);
   EXPECT_EQ(in_port(rig, 0xBE00), 0x20)
       << "type 1 status: vertical blanking bit";
   EXPECT_EQ(read_crtc_reg(rig, 31), 0xFF) << "type 1 answers 0xFF for R31";

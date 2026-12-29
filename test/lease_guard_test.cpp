@@ -12,6 +12,8 @@
 
 #include <gtest/gtest.h>
 
+#include <stdexcept>
+
 #include "imgui_state.h"
 #include "imgui_ui.h"
 #include "imgui_ui_testable.h"
@@ -51,6 +53,14 @@ TEST_F(LeaseGuardTest, AnIdleLeaseLetsTheWorkThroughWithoutAToast) {
     lease.restore_run_state();
   }
   EXPECT_TRUE(imgui_state.toasts.empty()) << "nothing failed; no toast";
+  EXPECT_FALSE(CPC.paused);
+}
+
+TEST_F(LeaseGuardTest, WorkThatThrowsLeavesTheMachineRunning) {
+  ASSERT_FALSE(CPC.paused);
+  EXPECT_THROW(cpc_with_machine_held(
+                   []() -> int { throw std::runtime_error("no such file"); }),
+               std::runtime_error);
   EXPECT_FALSE(CPC.paused);
 }
 

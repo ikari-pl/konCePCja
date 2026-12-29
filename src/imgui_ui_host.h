@@ -1,14 +1,9 @@
 // ImGuiUiHost — concrete IUiHost implementation backed by Dear ImGui
 // and the SDL3 platform backend.  Compiled only in MODERN_UI builds.
 //
-// The host is a thin wrapper around existing free functions in
-// imgui_ui.cpp + the imgui_impl_sdl3 backend.  It exists to:
-//   1. Give kon_cpc_ja.cpp's event pump an interface to call so that
-//      the main loop stops referencing ImGui directly.
-//   2. Provide a single installation point (see imgui_ui_host.cpp)
-//      that replaces NullUiHost at startup.
-//
-// Phase: P1.5.1 sub-PR 2 (beads-1az).
+// A thin wrapper around the functions of imgui_ui.cpp and the ImGui back
+// ends, so the main loop never calls ImGui itself. install_imgui_ui_host()
+// puts it in place of NullUiHost at startup.
 
 #pragma once
 
@@ -22,6 +17,7 @@ class ImGuiUiHost final : public IUiHost {
   bool wants_capture_keyboard() const override;
   bool wants_capture_mouse() const override;
   bool any_keyboard_ui_active() const override;
+  bool debugger_takes_key(const SDL_Event& ev) const override;
   void toast(UiToastLevel level, const std::string& message) override;
   int topbar_height() const override;
   void set_display_scale(float scale) override;
@@ -36,10 +32,12 @@ class ImGuiUiHost final : public IUiHost {
   void request_fullscreen(unsigned scr_window) override;
   void settings_baseline_set_kbd_layout(const std::string& name) override;
   void settings_baseline_set_scr_window(unsigned scr_window) override;
+  void settings_baseline_set(SettingsNumber which, int value) override;
+  void settings_baseline_set_profile(const NamedSettings& named) override;
+  void settings_machine_rebuilt() override;
 
   void toggle_command_palette() override;
   void request_file_dialog(FileDialogAction action) override;
-  bool request_reset_confirmation() override;
   void release_video_textures() override;
   void await_background_work() override;
 
@@ -56,6 +54,12 @@ class ImGuiUiHost final : public IUiHost {
                               const SDL_FRect& dst) override;
   void renderer_draw(SDL_Renderer* renderer) override;
   void renderer_detach() override;
+
+ private:
+  void follow_text_size();
+
+  float display_scale_ = 1.0F;
+  unsigned text_size_ = 100;  // CPC.ui_text_size as last applied
 };
 
 // Install the ImGuiUiHost as the process-wide IUiHost.  Call once, early in

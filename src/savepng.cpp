@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+#include "recording_file.h"
+
 #ifdef KONCPC_SDL
 #include <SDL3/SDL.h>
 
@@ -118,7 +120,8 @@ int save_png_rgba32(const uint8_t* pixels, int width, int height, int pitch,
     return -1;
   }
 
-  PngSink sink{std::fopen(file.c_str(), "wb"), {}};
+  RecordingFile out;
+  PngSink sink{out.open(file), {}};
   if (sink.file == nullptr) {
     error = "cannot open " + file + " for writing";
     return -1;
@@ -150,6 +153,7 @@ int save_png_rgba32(const uint8_t* pixels, int width, int height, int pitch,
 
   // Close (and flush) unconditionally; a failed flush means a truncated file.
   const bool closed = std::fclose(sink.file) == 0;
+  if (!encoded || !closed) out.discard();
   if (!encoded) {
     error = sink.error[0] != '\0' ? sink.error : "PNG encode failed";
     return -1;
@@ -158,7 +162,8 @@ int save_png_rgba32(const uint8_t* pixels, int width, int height, int pitch,
     error = "closing " + file + " failed";
     return -1;
   }
-  return 0;
+  error = out.commit();
+  return error.empty() ? 0 : -1;
 }
 
 #ifdef KONCPC_SDL

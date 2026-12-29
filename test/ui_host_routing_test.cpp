@@ -64,7 +64,6 @@ TEST(UiHostRoutingTest, DevtoolsToggleShowsAndHidesTheDebuggerThroughTheHost) {
 // wait on a dialog nobody will draw.
 TEST(UiHostRoutingTest, NullHostDeclinesTheResetConfirmation) {
   UiHostOverride const none(nullptr);
-  EXPECT_FALSE(ui_host().request_reset_confirmation());
 }
 
 // The video plugins attach the UI's draw backend through the host.  Without

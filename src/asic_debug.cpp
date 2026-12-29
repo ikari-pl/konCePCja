@@ -1,11 +1,14 @@
 #include "asic_debug.h"
 
+#include <atomic>
 #include <cstdio>
+#include <mutex>
 #include <sstream>
 #include <string>
 
 #include "hw_views.h"
 #include "koncepcja.h"
+#include "subcycle_bridge.h"
 
 extern t_CRTC CRTC;
 
@@ -98,13 +101,9 @@ std::string asic_dump_interrupts() {
   snprintf(buf, sizeof(buf), "\ninterrupt_vector: %02X", asic.interrupt_vector);
   out << buf;
 
-  // DCSR: reconstruct from channel state (enabled bits 0-2, interrupt bits 6-4)
-  byte dcsr = 0;
-  for (int c = 0; c < NB_DMA_CHANNELS; c++) {
-    if (asic.dma.ch[c].enabled) dcsr |= (0x1 << c);
-    if (asic.dma.ch[c].interrupt) dcsr |= (0x40 >> c);
-  }
-  snprintf(buf, sizeof(buf), "\ndcsr: %02X", dcsr);
+  // DCSR as the CPU reads it at &6C0F, the raster bit included.
+  snprintf(buf, sizeof(buf), "\ndcsr: %02X",
+           pbRegisterPage ? pbRegisterPage[0x2C0F] : 0);
   out << buf;
 
   return out.str();
@@ -151,4 +150,27 @@ std::string asic_dump_all() {
   out << "[interrupts]\n" << asic_dump_interrupts() << "\n";
   out << "[palette]\n" << asic_dump_palette();
   return out.str();
+}
+
+// What the frame runner hands to the window, as gfx_finder.cpp does.
+namespace {
+std::atomic<bool> g_view_wanted{false};
+std::mutex g_view_mutex;
+asic_t g_view{};
+}  // namespace
+
+void asic_view_service_frame() {
+  if (!g_view_wanted.exchange(false, std::memory_order_acq_rel)) return;
+  subcycle_bridge_refresh_asic_view();
+  std::scoped_lock const lock(g_view_mutex);
+  g_view = asic;
+}
+
+asic_t asic_view() {
+  g_view_wanted.store(true, std::memory_order_release);
+  // No frame is coming on a stopped machine, and none is in the way.
+  if (cpc_announced_stopped())
+    cpc_read_while_stopped([] { asic_view_service_frame(); });
+  std::scoped_lock const lock(g_view_mutex);
+  return g_view;
 }

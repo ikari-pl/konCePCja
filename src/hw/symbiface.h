@@ -28,7 +28,8 @@ void sf2_peek(const Device* dev, Sf2Regs* out);
 
 /* Attach a caller-owned MUTABLE raw image to a drive (0 = master, 1 =
  * slave); total sectors = len / 512. WRITE SECTORS mutates it in place —
- * the dirty flag carries the host's persistence decision (spec §2). Live
+ * sf2_media_dirty() (bit n: drive n) tells the host what to write back; no
+ * saved state carries or changes it (spec §2). Live
  * wiring: must outlive the attachment, never serialized. */
 void sf2_ide_attach(const Device* dev, int drive, uint8_t* img, size_t len);
 void sf2_ide_detach(const Device* dev, int drive);

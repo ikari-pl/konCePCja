@@ -628,9 +628,10 @@ struct GatedFetch {
 };
 
 TEST(UpdateChecker, CheckNowReportsCheckingBeforeItReturns) {
-  FakeFetch fake;
-  fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+  GatedFetch gated;
+  gated.calls = 1;  // the first call waits too: the check cannot end early
+  gated.later = feed(kTwoItemFeed);
+  UpdateChecker checker(gated.fn(), clock_at(kNow), Version{6, 9, 1},
                         utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 3600);
   const UpdateStatus before = checker.status();
@@ -641,20 +642,24 @@ TEST(UpdateChecker, CheckNowReportsCheckingBeforeItReturns) {
   const UpdateStatus at_once = checker.status();
   EXPECT_EQ(at_once.state, State::Checking);
   EXPECT_GT(at_once.generation, before.generation);
+  gated.release();
   EXPECT_EQ(wait_for(checker, settled).state, State::Offer);
 }
 
 TEST(UpdateChecker, CheckNowAfterAnOfferReportsChecking) {
-  FakeFetch fake;
-  fake.result = feed(kTwoItemFeed);
-  UpdateChecker checker(fake.fn(), clock_at(kNow), Version{6, 9, 1},
+  GatedFetch gated;  // holds the second check until its state was read
+  gated.first = feed(kTwoItemFeed);
+  gated.later = feed(kTwoItemFeed);
+  UpdateChecker checker(gated.fn(), clock_at(kNow), Version{6, 9, 1},
                         utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 3600);
-  ASSERT_EQ(check_and_wait(checker, fake, 1).state, State::Offer);
+  checker.check_now();
+  ASSERT_EQ(wait_for(checker, settled).state, State::Offer);
   checker.check_now();
   // Not the Offer from before the request.
   EXPECT_EQ(checker.status().state, State::Checking);
-  EXPECT_EQ(check_and_wait(checker, fake, 2).state, State::Offer);
+  gated.release();
+  EXPECT_EQ(wait_for(checker, settled).state, State::Offer);
 }
 
 TEST(UpdateChecker, SkipDuringARecheckDropsTheKeptOffer) {

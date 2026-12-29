@@ -37,6 +37,10 @@ void ppi_peek(const Device* dev, PpiRegs* out);
  * is 0x1E = Amstrad (id 7) + 50 Hz. Set before use to emulate other straps. */
 void ppi_set_jumpers(const Device* dev, uint8_t jumpers);
 
+/* The 6128+ ASIC's own PPI: Port B always reads its inputs, and a mode-set
+ * keeps the port latches. Configuration: survives reset, not in the blob. */
+void ppi_set_plus(const Device* dev, int on);
+
 /* Printer /BUSY input (Port B bit 6, 1 = busy). The host straps it READY when
  * a virtual printer is attached ([printer] config) and leaves it busy
  * otherwise — exactly like an unconnected Centronics connector. Default:

@@ -6,10 +6,13 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #ifdef _MSC_VER
 #include "compat/msvc_compat.h"
@@ -22,6 +25,7 @@
 #include "serial_config.h"
 #include "types.h"
 #include "update_core.h"
+#include "video_fallback.h"
 
 class InputMapper;
 
@@ -50,10 +54,6 @@ inline constexpr double FRAME_PERIOD_MS = 20.0;
 inline constexpr int CYCLE_COUNT_INIT =
     static_cast<int>(CPC_BASE_FREQUENCY_MHZ * FRAME_PERIOD_MS * 1000);
 
-inline constexpr int CPC_SCR_WIDTH = 1024;  // max width
-inline constexpr int CPC_SCR_HEIGHT = 312;  // max height
-// display width for window sizing: (4+40+4) * 8
-inline constexpr int CPC_VISIBLE_SCR_WIDTH = 384;
 // native render width: (4+40+4) * 16 (Mode 2 pixel-accurate)
 inline constexpr int CPC_RENDER_WIDTH = 768;
 inline constexpr int CPC_VISIBLE_SCR_HEIGHT = 270;
@@ -62,18 +62,6 @@ inline constexpr int CPC_VISIBLE_SCR_HEIGHT = 270;
 inline constexpr int MIN_SPEED_SETTING = 1;
 inline constexpr int MAX_SPEED_SETTING = 32;
 inline constexpr int DEF_SPEED_SETTING = 4;
-
-inline constexpr int ICN_DISK_WIDTH = 14;
-inline constexpr int ICN_DISK_HEIGHT = 16;
-inline constexpr int ICN_TAPE_WIDTH = 18;
-inline constexpr int ICN_TAPE_HEIGHT = 13;
-
-inline constexpr int VOC_THRESHOLD = 128;
-
-// Multiface 2 flags
-inline constexpr int MF2_ACTIVE = 1;
-inline constexpr int MF2_RUNNING = 2;
-inline constexpr int MF2_INVISIBLE = 4;
 
 // TODO: Tune threshold based on different joysticks or make it configurable ?
 inline constexpr int JOYSTICK_AXIS_THRESHOLD = 16384;
@@ -148,8 +136,7 @@ struct t_SNA_header {
   unsigned char drvC_current_track;
   unsigned char drvD_current_track;
   unsigned char printer_data;
-  unsigned char psg_env_step;
-  unsigned char psg_env_direction;
+  unsigned char frame_scanline[2];
   unsigned char crtc_type;
   unsigned char crtc_addr[2];
   unsigned char crtc_scanline[2];
@@ -177,7 +164,7 @@ enum class DRIVE : std::uint8_t {
 struct t_slot {
   DRIVE drive;
   std::string file;
-  unsigned int zip_index;
+  unsigned int zip_index = 0;
 };
 
 enum class JoystickEmulation : std::uint8_t {
@@ -216,6 +203,9 @@ void controller_release_all();
 // Revert): releases what the old mode pressed, sets the mode and rebuilds the
 // host key map, which depends on it.
 void set_joystick_emulation_mode(JoystickEmulation mode);
+// CPC.joysticks changed while running: opens the pads or lets them go. False
+// when SDL's joystick support would not start. Main thread.
+bool koncpc_apply_joysticks_setting();
 
 // Config keys for the six CPC keys a stick presses in
 // JoystickEmulation::JoystickToKeys, in the order up, down, left, right,
@@ -256,104 +246,103 @@ class t_CPC {
  public:
   t_CPC();
 
-  unsigned int model;
-  unsigned int jumpers;
-  unsigned int ram_size;
-  unsigned int speed;
-  unsigned int limit_speed;
+  unsigned int model = 0;
+  // The CRTC fitted: 0..3, or -1 for the one the model came with.
+  int crtc_type = -1;
+  unsigned int jumpers = 0x1e;  // PPI port B: Amstrad, 50 Hz
+  unsigned int ram_size = 0;
+  unsigned int speed = 0;
+  unsigned int limit_speed = 0;
   unsigned int frameskip = 0;
   bool skip_rendering = false;
   bool paused = false;
-  unsigned int auto_pause;
-  unsigned int boot_time;
-  unsigned int keyboard_line;
-  unsigned int tape_motor;
-  unsigned int tape_play_button;
-  unsigned int printer;
-  unsigned int printer_port;
-  unsigned int mf2;
-  unsigned int keyboard;
+  unsigned int auto_pause = 0;
+  unsigned int boot_time = 0;
+  unsigned int keyboard_line = 0;
+  unsigned int tape_motor = 0;
+  unsigned int tape_play_button = 0;
+  unsigned int printer = 0;
+  unsigned int printer_port = 0;
+  unsigned int mf2 = 0;
+  unsigned int keyboard = 0;
   KeyboardSupportMode keyboard_support_mode = KeyboardSupportMode::Direct;
-  JoystickEmulation joystick_emulation;
+  JoystickEmulation joystick_emulation{};
   // CPC keys a physical stick presses in JoystickEmulation::JoystickToKeys,
   // as CPC_KEYS values: {up, down, left, right, fire1, fire2}. Filled by
   // loadConfiguration() from system.joy_to_keys_* (defaults: cursor + space).
   int joy_to_keys[6] = {0, 0, 0, 0, 0, 0};
-  unsigned int joysticks;
-  unsigned int joystick_menu_button;
-  unsigned int joystick_vkeyboard_button;
-  PhazerType phazer_emulation;
-  bool phazer_pressed;
-  unsigned int phazer_x;
-  unsigned int phazer_y;
-  int cycle_count;
+  unsigned int joysticks = 0;
+  unsigned int joystick_menu_button = 0;
+  unsigned int joystick_vkeyboard_button = 0;
+  PhazerType phazer_emulation{};
+  bool phazer_pressed = false;
+  unsigned int phazer_x = 0;
+  unsigned int phazer_y = 0;
+  int cycle_count = 0;
   std::string resources_path;
 
-  unsigned int scr_style;
-  unsigned int scr_scale;
-  unsigned int scr_oglfilter;
-  unsigned int scr_oglscanlines;
-  unsigned int scr_scanlines;
-  unsigned int scr_led;
-  unsigned int scr_fps;
-  unsigned int scr_tube;
-  unsigned int scr_intensity;
-  unsigned int scr_remanency;
-  unsigned int scr_window;
+  unsigned int scr_style = 0;
+  // Set while scr_style stands in for a style that did not start. Here, so
+  // that Cancel in Settings puts it back together with scr_style.
+  koncpc::VideoStyleFallback style_fallback;
+  unsigned int scr_scale = 0;
+  unsigned int scr_oglscanlines = 0;
+  unsigned int scr_scanlines = 0;
+  unsigned int scr_fps = 0;
+  unsigned int scr_tube = 0;
+  unsigned int scr_intensity = 0;
+  unsigned int scr_window = 0;
   // Last window size in window coordinates; 0 = derive from scr_scale.
-  unsigned int win_w;
-  unsigned int win_h;
-  unsigned int scr_vsync;  // video.vsync: 1=VSYNC present (default), 0=MAILBOX/
-                           // IMMEDIATE on the MAIN window only (viewport
-                           // windows always stay VSYNC). Safe escape hatch for
-                           // the remote-desktop present stall; emulation pacing
-                           // is unaffected (decoupled from render).
-  unsigned int scr_bpp;    // bits per pixel of the SDL back_surface
-  unsigned int scr_preserve_aspect_ratio;
-  unsigned int
-      scr_crt_aspect;  // 1 = force 4:3 CRT monitor aspect ratio (default)
-  dword dwYScale;  // Y scale (i.e. number of lines in SDL back_surface per CPC
-                   // line)
-  unsigned int scr_bps;        // bytes per line in the SDL back_surface
-  unsigned int scr_line_offs;  // bytes per CPC line in the SDL back_surface
-                               // (2*scr_bps if doubling Y)
-  unsigned int scr_green_mode;
-  unsigned int scr_green_blue_percent;
-  bool scr_is_ogl;
-
-  int devtools_scale;
-  unsigned int devtools_max_stack_size;
+  unsigned int win_w = 0;
+  unsigned int win_h = 0;
+  // video.vsync: 1=VSYNC present (default), 0=MAILBOX/IMMEDIATE on the MAIN
+  // window only (viewport windows always stay VSYNC). Safe escape hatch for
+  // the remote-desktop present stall; emulation pacing is unaffected
+  // (decoupled from render).
+  unsigned int scr_vsync = 0;
+  unsigned int scr_bpp = 0;  // bits per pixel of the SDL back_surface
+  unsigned int scr_preserve_aspect_ratio = 0;
+  // 1 = force 4:3 CRT monitor aspect ratio (default)
+  unsigned int scr_crt_aspect = 0;
+  // Y scale (i.e. number of lines in SDL back_surface per CPC line)
+  dword dwYScale = 0;
+  unsigned int scr_bps = 0;  // bytes per line in the SDL back_surface
+  // bytes per CPC line in the SDL back_surface (2*scr_bps if doubling Y)
+  unsigned int scr_line_offs = 0;
+  unsigned int scr_green_mode = 0;
+  unsigned int scr_green_blue_percent = 0;
+  unsigned int ui_text_size = 100;  // percent, kTextSizes (imgui_ui_testable.h)
 
   enum class WorkspaceLayoutMode : std::uint8_t { Classic = 0, Docked = 1 };
   enum class ScreenScale : std::uint8_t { Fit = 0, X1 = 1, X2 = 2, X3 = 3 };
 
-  WorkspaceLayoutMode workspace_layout;
-  ScreenScale cpc_screen_scale;
+  WorkspaceLayoutMode workspace_layout{};
+  ScreenScale cpc_screen_scale{};
 
-  unsigned int snd_enabled;
-  bool snd_ready;
-  unsigned int snd_playback_rate;
-  unsigned int snd_bits;
-  unsigned int snd_stereo;
-  unsigned int snd_volume;
-  unsigned int snd_pp_device;
-  unsigned int snd_buffersize;
+  unsigned int snd_enabled = 0;
+  bool snd_ready = false;
+  unsigned int snd_playback_rate = 0;
+  unsigned int snd_bits = 0;
+  unsigned int snd_stereo = 0;
+  unsigned int snd_volume = 0;
+  unsigned int snd_stereo_width = 100;  // percent, 0 = mono
+  unsigned int snd_channel_b = 100;     // percent on each side, 50-100
+  unsigned int snd_pp_device = 0;
+  unsigned int snd_buffersize = 0;
   union {
     struct {
       unsigned int low;
       unsigned int high;
     };
     int64_t both;
-  } snd_cycle_count_init;
+  } snd_cycle_count_init{};
 
   std::string kbd_layout;
   // [input] host_chords: 1 = Cmd/Ctrl+K/O/S drive the host UI (default); 0 on
   // Linux/Windows returns Ctrl+K/O/S to the CPC. See host_chords.h.
-  unsigned int host_chords;
+  unsigned int host_chords = 0;
 
   t_DeviceConfig devices;
-
-  unsigned int max_tracksize;
 
   std::string dsk_path;
   std::string tape_path;
@@ -400,7 +389,7 @@ class t_CPC {
   int m4_http_port = 8080;
   std::string m4_bind_ip = "127.0.0.1";
 
-  class InputMapper* InputMapper;
+  class InputMapper* InputMapper = nullptr;
 };
 
 // The board's audio is always interleaved s16 stereo at 44.1 kHz
@@ -414,63 +403,24 @@ inline void cpc_force_board_audio_format(t_CPC& cpc) {
 }
 
 struct t_CRTC {
-  unsigned int requested_addr;
-  unsigned int next_addr;
   unsigned int addr;
-  unsigned int next_address;
-  unsigned int scr_base;
   unsigned int char_count;
   unsigned int line_count;
   unsigned int raster_count;
-  unsigned int hsw;
   unsigned int hsw_count;
-  unsigned int vsw;
   unsigned int vsw_count;
-  unsigned int flag_hadhsync;
-  unsigned int flag_inmonhsync;
-  unsigned int flag_invsync;
-  unsigned int flag_invta;
-  unsigned int flag_newscan;
-  unsigned int flag_reschar;
-  unsigned int flag_resframe;
-  unsigned int flag_resnext;
-  unsigned int flag_resscan;
-  unsigned int flag_resvsync;
-  unsigned int flag_startvta;
-  unsigned int last_hend;
   unsigned int reg5;
-  unsigned int r7match;
-  unsigned int r9match;
-  unsigned int hstart;
-  unsigned int hend;
-  void (*CharInstMR)();
-  void (*CharInstSL)();
   unsigned char reg_select;
   unsigned char registers[18];
   unsigned char crtc_type;  // 0=HD6845S, 1=UM6845R, 2=MC6845, 3=AMS40489
-  // 6128+ split screen support
-  unsigned int split_addr;
-  unsigned char split_sl;
   unsigned int sl_count;
   unsigned char interrupt_sl;
 };
 
 struct t_FDC {
-  int timeout;
   int motor;
-  int led;
   int flags;
   int phase;
-  int byte_count;
-  int buffer_count;
-  int cmd_length;
-  int res_length;
-  int cmd_direction;
-  void (*cmd_handler)();
-  unsigned char* buffer_ptr;
-  unsigned char* buffer_endptr;
-  unsigned char command[12];
-  unsigned char result[8];
 };
 
 struct t_GateArray {
@@ -486,28 +436,10 @@ struct t_GateArray {
   unsigned int scr_mode;
   unsigned char pen;
   unsigned char ink_values[17];
-  unsigned int palette[34];
-  unsigned int dark_palette[34];
   unsigned char sl_count;
-  unsigned char int_delay;
-};
-
-struct t_PPI {
-  unsigned char control;
-  unsigned char portA;
-  unsigned char portB;
-  unsigned char portC;
 };
 
 struct t_PSG {
-  union {
-    struct {
-      unsigned int low;
-      unsigned int high;
-    };
-    int64_t both;
-  } cycle_count;
-  unsigned int buffer_full;
   unsigned char control;
   unsigned char reg_select;
   union {
@@ -533,9 +465,6 @@ struct t_PSG {
       unsigned char _envtype, _porta, portb;
     } ATTR_PACKED PACK_END;
   } RegisterAY;
-  int AmplitudeEnv;
-  bool FirstPeriod;
-  void (*Synthesizer)();
 };
 
 // Audio oscilloscope capture — per-channel levels sampled by the PSG mixer
@@ -555,12 +484,6 @@ struct PsgScopeCapture {
   }
 };
 extern PsgScopeCapture g_psg_scope;
-
-struct t_VDU {
-  int scanline;
-  unsigned int flag_drawing;
-  unsigned int frame_completed;
-};
 
 using t_MemBankConfig = std::array<std::array<byte*, 4>, 8>;
 
@@ -645,12 +568,6 @@ bool driveAltered();
 // What the quit dialog asks about: driveAltered(), or a Symbiface II IDE
 // image with unsaved writes (beads-nfz8). The other prompts use driveAltered().
 bool quitLosesWrites();
-
-// True once koncpc_main() has read the configuration file into CPC.  Guards
-// every write-back of the real config, so a process that never loaded it --
-// the unit-test binary, or a shutdown before startup finished -- leaves the
-// user file untouched.
-bool koncpc_config_loaded();
 
 // Snapshot CPC.printer / CPC.scr_window as the user's deliberate intent.
 // Call after Options▸Save (and any other path that intentionally persists
@@ -870,6 +787,8 @@ class CpcPauseLease {
   explicit CpcPauseLease(
       CpcPauseLeaseMode mode = CpcPauseLeaseMode::WaitImmediately,
       int idle_timeout_ms = -1);  // -1: cpc_idle_timeout_ms()
+  // A lease left by an exception puts the run state back, like
+  // restore_run_state(). One dropped in any other way does not.
   ~CpcPauseLease();
   CpcPauseLease(const CpcPauseLease&) = delete;
   CpcPauseLease& operator=(const CpcPauseLease&) = delete;
@@ -944,7 +863,22 @@ class CpcPauseLease {
   bool owns_ = false;  // counted in the machine's holder (claim_machine())
   uint64_t hold_id_ = 0;
   int idle_timeout_ms_ = -1;
+  int exceptions_ = std::uncaught_exceptions();  // in flight when it was taken
 };
+
+// Puts the keyboard table and character set of `keyboard` (CPC.keyboard) into
+// a system ROM image of that model. False, and the image untouched, when it
+// has no such table where that firmware keeps it.
+bool rom_patch_keyboard(byte* rom, size_t rom_size, unsigned int model,
+                        unsigned int keyboard);
+
+// Runs work() with the machine held still under a pause lease, puts the run
+// state back (also when work() throws) and returns what it returned;
+// ERR_Z80_NOT_IDLE, with work() not called, when the machine could not be had.
+// A caller that already holds a lease on this thread may use it too, as may the
+// frame runner between frames. Not for code that runs under the pause mutex
+// (CpcPauseLease::change_alone()): taking a lease there would deadlock.
+int cpc_with_machine_held(const std::function<int()>& work);
 
 // Announced as a reset to the run-state observer, with `cause`.
 void emulator_reset(const CpcRunCause& cause = {});
@@ -957,18 +891,15 @@ bool cpc_stopped();
 // True when the board is running: after subcycle_bridge_start() at boot (not
 // merely once emulator_init() has allocated memory: the slots are loaded and
 // the board started after init, outside its lease), or in unit tests when a
-// bridge machine is up without init. The text IPC server listens before init,
-// so commands can arrive in the startup window; while this is false the
-// commands that would dereference null machine state are refused
-// with ERR 409 machine-not-ready (reset; gfx view/paint via
-// cpc_host_memory_ready() below), and the memory views fall back
-// to open-bus reads / dropped writes instead of touching null banks
-// (beads-nzhe). emulator_reset() itself fails closed on the init flag too.
+// bridge machine is up without init. The text IPC server listens before init
+// but runs no command that needs the machine before it is up
+// (ipc_hold_commands()). While this is false (a machine that failed to
+// rebuild) the commands that would dereference null machine state are refused
+// with ERR 409 machine-not-ready (reset; gfx view/paint), and the memory
+// views fall back to open-bus reads / dropped writes instead of touching null
+// banks (beads-nzhe). emulator_reset() itself fails closed on the init flag
+// too.
 bool cpc_machine_ready();
-// The init flag alone: true only once emulator_init() has allocated the host
-// buffers (pbRAM/pbROM), even when a bridge machine is up (unit tests).
-// Commands reading raw host memory (gfx view/paint) gate on this.
-bool cpc_host_memory_ready();
 // Bytes allocated behind pbRAM (0 while it is null): the bound for any index
 // into the host RAM buffer. CPC.ram_size is only the staged setting. Lock-free
 // readers load this BEFORE pbRAM (it is published first and cleared last).
@@ -1064,12 +995,31 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset);
 // file could not be written, else why the copy was refused (kNotPresent with
 // no machine, kBusy, kShuttingDown).
 kcpc::Status dumpScreenTo(const std::string& path);
-void dumpScreen();
+// The same to a timestamped file in the screenshot directory, and a message on
+// the screen. kInternal also when no directory can be written.
+kcpc::Status dumpScreen();
 // Save an RGB24 frame (768x272, packed) to `path` the way dumpScreenTo()
 // does. kOk, or kInternal when the file could not be written.
 kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb24,
                                    const std::string& path);
 int emulator_init();
+// Frees what emulator_init() set up. The board must be stopped.
+void emulator_shutdown();
+
+// The settings a machine is built with, and that take a rebuild to change.
+// CPC and g_m4board hold what the next build will use, which a client's
+// `config set` changes long before one.
+struct MachineBuild {
+  unsigned int model = 0;
+  unsigned int ram_size = 0;  // KB; 0 = no machine, which no setting equals
+  unsigned int keyboard = 0;
+  bool m4_enabled = false;
+};
+// Those of the machine there is, noted by each successful build. A rebuild that
+// failed left none: ram_size is 0, the rest is the last machine's. Whoever asks
+// whether settings need a rebuild compares them with this. Any thread.
+MachineBuild cpc_machine_build();
+void cpc_note_machine_build(const MachineBuild& build);
 
 // Rebuild the emulated machine safely, and report whether it worked.
 //
@@ -1104,8 +1054,10 @@ int cpc_cartridge_swap(const std::string& path);
 using CpcMachineRebuiltHook = void (*)(bool was_paused);
 void cpc_set_machine_rebuilt_hook(CpcMachineRebuiltHook hook);
 int video_set_palette();
-void video_update_palette_entry(int index, uint8_t r, uint8_t g, uint8_t b);
-void init_joystick_emulation();
+// How the frame is put on the window now: scanlines, monitor colour and
+// intensity, as the settings say.
+struct PresentParams;
+PresentParams koncpc_present_params();
 // Re-read CPC.kbd_layout into the live host→CPC key map (Settings ▸ Input).
 void koncpc_reload_host_keymap();
 // The scr_window value (1 = windowed, 0 = fullscreen) a Fullscreen toggle
@@ -1139,6 +1091,14 @@ const std::string& koncpc_config_file();
 void update_cpc_speed();
 int printer_start();
 void printer_stop();
+// CPC.printer changed while running: opens or closes the capture file with
+// the machine held. False when it could not; CPC.printer is then put back to
+// what is really in effect.
+bool koncpc_apply_printer_setting();
+// The Symbiface II was switched on while running: opens the disc images the
+// config names and fits them. False when one could not be used; `failed` then
+// names it.
+bool koncpc_mount_ide_images(std::string& failed);
 int audio_init();
 void audio_shutdown();
 void audio_pause();
@@ -1193,15 +1153,16 @@ bool autotype_waitbreak_in_flight();
 //  - $HOME/.koncepcja.cfg
 //  - /etc/koncepcja.cfg
 std::string getConfigurationFilename(bool forWrite = false);
-// The file a save of `path` writes. On macOS, a config read from the running
-// app bundle (Contents/Resources) is written to the profile config instead
-// (config_location.h): the first such call copies the bundle file there, and
-// from then on koncpc_config_file() names the profile file. Elsewhere, and
-// when the copy fails, `path` itself. Main thread.
+// The file a save of `path` writes: the one named with -c, when there is one
+// (made from `path` when it does not exist yet). On macOS, a config read from
+// the running app bundle (Contents/Resources) is written to the profile config
+// instead (config_location.h): the first such call copies the bundle file
+// there, and from then on koncpc_config_file() names the profile file.
+// Elsewhere, and when the copy fails, `path` itself. Main thread.
 std::string koncpc_config_write_path(const std::string& path);
 // The file a save of `path` will write, as koncpc_config_write_path() decides
 // it, without copying anything or changing koncpc_config_file(). Any thread
-// (it reads only binPath and the environment).
+// (it reads only binPath, the command line and the environment).
 std::string koncpc_config_save_target(const std::string& path);
 // The config file the sidecars (imgui.ini, layouts/) sit next to: the one
 // getConfigurationFilename() finds, or on macOS the profile config when that
@@ -1223,12 +1184,39 @@ std::string koncpc_pref_dir();
 // missing file or a non-CPC ROM clears the slot and still returns 0.
 int load_expansion_rom_slot(int slot, const std::string& rom_file);
 
+// Its two halves, for a caller that reports what went wrong itself (IPC `rom
+// load`). read_expansion_rom() gives a 16K image, zero-filled past the end of
+// a shorter file and without its AMSDOS header, or null and why.
+// fit_expansion_rom() puts such an image into `slot` in place of what was
+// there; the machine must not be running.
+enum class RomImageError : std::uint8_t {
+  None,
+  Missing,
+  TooShort,  // under 128 bytes, after the AMSDOS header if there is one
+  TooBig,    // more than 16K
+  NotARom,
+  ReadError,
+};
+std::unique_ptr<byte[]> read_expansion_rom(const std::string& path,
+                                           RomImageError& why);
+void fit_expansion_rom(int slot, std::unique_ptr<byte[]> image);
+// Takes the ROM out of `slot` and clears its name in CPC.rom_file. The caller
+// holds the machine.
+void unload_expansion_rom(int slot);
+
 // Fill CPC from the config file. Expansion-device settings land in
 // CPC.devices only; apply_device_config() makes them live.
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename);
 // Write CPC (including CPC.devices) back to the file, as is: the serializer.
 // Runtime saves go through koncpc_save_live_configuration().
-bool saveConfiguration(t_CPC& CPC, const std::string& configFilename);
+// `intent`, when set, is written instead of the live printer and scr_window,
+// which hold what the session runs with rather than what the user asked for.
+struct ConfigIntent {
+  unsigned int printer;
+  unsigned int scr_window;
+};
+bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
+                       const ConfigIntent* intent = nullptr);
 // CPC.devices -> the device globals (enables, Silicon Disc init, IDE images,
 // serial backend). Startup runs it once after loadConfiguration().
 void apply_device_config(const t_CPC& CPC);
@@ -1239,9 +1227,16 @@ void capture_device_config(t_CPC& CPC);
 // when set, is written instead of the live serial config (Options "save without
 // restart").
 bool koncpc_save_live_configuration(
-    const std::string& path, const SerialConfig* serial_override = nullptr);
+    const std::string& path, const SerialConfig* serial_override = nullptr,
+    const ConfigIntent* intent = nullptr);
 
 void set_cursor_visibility(bool show);
+
+// Main thread: aims the light gun at a point of the window that shows the
+// picture, in either layout. A coordinate left out stays as it is, and a point
+// of another window (window_id; 0: the right one) is ignored.
+void cpc_aim_light_gun(std::optional<float> x, std::optional<float> y,
+                       uint32_t window_id = 0);
 
 int koncpc_main(int argc, char** argv);
 

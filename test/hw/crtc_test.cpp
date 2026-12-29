@@ -544,6 +544,50 @@ TEST(Crtc, PlusSplitIsDecidedAtTheDisplaysEnd) {
 
 // The Fast tier's spans stop for that decision: the same as per cycle, with the
 // split moved on while the frame runs.
+// The pages the rest of a line fetches from, over line ends, splits, a soft
+// scroll and lines that cross into the next page.
+TEST(Crtc, LinePagesAreTheOnesTheLineFetchesFrom) {
+  for (const uint8_t r0 : {63, 0, 5, 255}) {
+    for (const uint8_t r12 : {0x0F, 0x1F, 0x3F}) {
+      SCOPED_TRACE(testing::Message()
+                   << "R0 " << int{r0} << " R12 " << int{r12});
+      CrtcRig rig;
+      AsicRig asic;
+      make_crtc(rig);
+      make_asic(asic);
+      crtc_attach_asic(&rig.dev, &asic.dev);
+      crtc_poke_reg(&rig.dev, 0, r0);
+      crtc_poke_reg(&rig.dev, 12, r12);
+      crtc_poke_reg(&rig.dev, 13, 0xC0);
+      asic_bus(asic, false, 0x6804, 0x30);  // three lines down
+      asic_bus(asic, false, 0x6802, 0x0F);  // the split's address
+      asic_bus(asic, false, 0x6803, 0xF0);
+      const uint32_t kSteps[] = {1, 3, 17, 64, 40, 5, 2};
+      std::vector<CrtcCharView> views(256);
+      unsigned crossed = 0;
+      for (uint32_t i = 0; i < 6000; ++i) {
+        if (i % 50 == 0)
+          asic_bus(asic, false, 0x6801, static_cast<uint8_t>(1 + (i / 50)));
+        crtc_advance_view(&rig.dev,
+                          kSteps[i % (sizeof(kSteps) / sizeof(kSteps[0]))],
+                          views.data());
+        uint8_t pages = 0;
+        const uint32_t n = crtc_line_pages(&rig.dev, &pages);
+        ASSERT_LE(n, r0);
+        crtc_advance_view(&rig.dev, n, views.data());
+        uint8_t fetched = 0;
+        for (uint32_t k = 0; k < n; ++k)
+          fetched |= static_cast<uint8_t>(1u << ((views[k].ma >> 12) & 3));
+        ASSERT_EQ(pages, fetched) << "step " << i;
+        if ((pages & (pages - 1)) != 0) ++crossed;
+      }
+      if (r0 == 63) {
+        EXPECT_GT(crossed, 0U);
+      }
+    }
+  }
+}
+
 TEST(Crtc, AdvanceViewMatchesPerCycleTickWithPlusSplits) {
   const uint8_t r1s[] = {40, 0, 46, 50, 63, 64};  // before, at, after the HSYNC
   for (uint8_t r1 : r1s) {

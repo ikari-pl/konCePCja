@@ -8,8 +8,11 @@
 #include <vector>
 
 #include "errors.h"
+#include "koncepcja.h"
+#include "slotshandler.h"
 #include "types.h"
 
+extern t_CPC CPC;
 extern byte* pbGPBuffer;
 extern std::unique_ptr<byte[]> pbCartridgeImage;
 extern byte* pbCartridgePages[];
@@ -49,6 +52,28 @@ TEST_F(Cartridge, CprLoadOnNonAMSFileReturnsError) {
   ASSERT_EQ(ERR_CPR_INVALID, rc);
 }
 
+// The port keeps its cartridge, so nobody is told it holds something else.
+TEST_F(Cartridge, ARefusedCartridgeIsNoMediaChange) {
+  t_CPC const saved = CPC;
+  CPC.model = 3;
+  t_slot good;
+  good.drive = DRIVE::CARTRIDGE;
+  good.file = "test/cartridge/dummy.cpr";
+  ASSERT_EQ(0, file_load(good));
+  uint64_t const generation = media_generation(MediaSlot::Cartridge);
+  std::string const path = media_state(MediaSlot::Cartridge).path;
+
+  t_slot bad = good;
+  bad.file = "test/cartridge/invalid_noams.cpr";
+  EXPECT_NE(0, file_load(bad));
+  EXPECT_EQ(generation, media_generation(MediaSlot::Cartridge));
+  EXPECT_TRUE(media_state(MediaSlot::Cartridge).present);
+  EXPECT_EQ(path, media_state(MediaSlot::Cartridge).path);
+
+  media_note(MediaSlot::Cartridge, false, "");
+  CPC = saved;
+}
+
 // The board reads the cartridge through a raw pointer to this image. A file
 // that is refused must not take the cartridge that is in the port with it.
 TEST_F(Cartridge, RefusedCartridgeLeavesTheLoadedOneInPlace) {
@@ -61,6 +86,16 @@ TEST_F(Cartridge, RefusedCartridgeLeavesTheLoadedOneInPlace) {
   ASSERT_EQ(image, pbCartridgeImage.get());
   ASSERT_EQ(image, pbCartridgePages[0]);
   ASSERT_EQ('t', pbCartridgeImage[0]);
+}
+
+// A debugger window may be reading through the board's pointer to the image
+// while another cartridge is loaded: it is freed only by the load after that.
+TEST_F(Cartridge, TheOutgoingCartridgeStaysReadableUntilTheNextLoad) {
+  ASSERT_EQ(0, cpr_load("test/cartridge/dummy.cpr"));
+  const byte* const first = pbCartridgeImage.get();
+  ASSERT_EQ(0, cpr_load("test/cartridge/dummy.cpr"));
+  EXPECT_NE(first, pbCartridgeImage.get());
+  EXPECT_EQ('t', first[0]);
 }
 
 TEST_F(Cartridge, CprLoadOnDummyCPRFile) {

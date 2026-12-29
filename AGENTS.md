@@ -26,9 +26,10 @@ src/
 ├── imgui_ui.cpp       # Dear ImGui interface (topbar, options, menus)
 ├── devtools_ui.cpp    # DevTools windows (disassembly, memory, breakpoints…)
 ├── koncepcja_ipc_server.cpp  # TCP IPC server for external debugging
+├── ipc_commands_*.cpp # the text IPC commands, one file per `help` category
 ├── telnet_console.cpp # TCP text console — mirrors CPC output, injects keyboard
 ├── kcpc/              # KCPC binary frontend server (port 6545): codec, threads, host seam
-├── net_socket.cpp     # the socket shim the KCPC server and text IPC use (the one #ifdef _WIN32 for them)
+├── net_socket.cpp     # the socket shim the KCPC server, text IPC and M4 web server and downloads use (the one #ifdef _WIN32 for them)
 └── z80_view.cpp       # host-side Z80 view + the firmware/BDOS output hooks
 ```
 
@@ -66,13 +67,13 @@ written by people and is kept when the guides are regenerated.
 - **Gate Array** — Palette, screen mode, ROM banking, interrupt generation
 - **CRTC** — Types 0-3 (HD6845S, UM6845R, MC6845, AMS40489)
 - **PPI 8255** — Keyboard matrix, PSG control, tape motor
-- **PSG AY-3-8912** — 3-channel sound + envelope generator. Output stage (`src/subcycle/psg_output.h`): the AY's measured volume curve (`kPsgDac`), A left, C right, B both, resampled from 1 MHz to 44.1 kHz with band-limited steps
+- **PSG AY-3-8912** — 3-channel sound + envelope generator. Output stage (`src/subcycle/psg_output.h`): the AY's measured volume curve (`kPsgDac`), A left, C right, B both (`psg_mix()`; `[sound] stereo_width` and `channel_b` move them), resampled from 1 MHz to 44.1 kHz with band-limited steps
 - **FDC uPD765A** — Floppy disk controller with standard/extended DSK support
 - **ASIC (6128+)** — Plus-specific features: DMA, programmable raster, sprites
 
 ### Peripheral Expansions
-- **Digiblaster** — Printer port 8-bit DAC, linear. `subcycle::Machine` reads the printer latch (`printer_peek`) at each 1 MHz PSG step and adds `(latch − 128) × kPsgFullScale / 128` (one PSG channel's full swing) to the LEFT channel (`docs/hardware/printer-device.md` §3)
-- **AmDrum (Cheetah)** — 8-bit DAC on port `&FFxx` (the "uncontested" I/O space where all upper address bits are high). Same linear mix as the Digiblaster, LEFT channel (`docs/hardware/amdrum-device.md`)
+- **Digiblaster** — Printer port 8-bit DAC, linear. `subcycle::Machine` reads the printer latch (`printer_peek`) at each 1 MHz PSG step and adds `(latch − 128) × kPsgFullScale / 128` (one PSG channel's full swing) to both channels (`docs/hardware/printer-device.md` §3)
+- **AmDrum (Cheetah)** — 8-bit DAC on port `&FFxx` (the "uncontested" I/O space where all upper address bits are high). Same linear mix as the Digiblaster, both channels (`docs/hardware/amdrum-device.md`)
 - **Dobbertin SmartWatch** — Dallas DS1216 phantom RTC in upper ROM socket. Intercepts ROM reads using a 64-bit recognition pattern sent via address lines A0 (data) and A2 (mode). Returns BCD-encoded host system time via data bit D0
 - **AMX Mouse** — Joystick port mouse on keyboard matrix row 9. Direction bits pulse LOW for one "mickey" per deselect/reselect cycle of row 9. Uses monostable reset tracking
 - **Symbiface II** — Multi-function expansion board:
@@ -120,6 +121,16 @@ python3 test/integrated/headless_smoke.py --ui-free
 # in obj/<arch>-harden. CI runs the unit suite this way on Linux and macOS.
 # Run it after touching container indexing (beads-p2qa).
 make -j$(nproc) HARDEN=1 unit_test
+
+# Sanitizers: use of freed memory, an out-of-range raw array index, signed
+# overflow and other undefined behaviour end the program (objects in
+# obj/<arch>-address-undefined). CI runs the unit suite this way on Linux.
+# SANITIZE=thread builds the data-race checker; no CI job runs it.
+make -j$(nproc) SANITIZE=address,undefined test_runner
+scripts/unit-test-shards.sh
+
+# The binaries of every configuration have the same names; make remembers
+# which one it linked and links again when the flags change.
 ```
 
 ## Command Line Arguments
@@ -213,7 +224,7 @@ OK available commands (usage: help <command>):
 | `help` | List commands, categorised | `help` → `OK available commands (usage: help <command>): ...` |
 | `pause` | Pause emulation | `pause` → `OK` |
 | `run` | Resume emulation | `run` → `OK` |
-| `reset` | Reset CPC | `reset` → `OK`; in the startup window before `emulator_init()` has built the machine it waits up to 1 s for it, then answers `ERR 409 machine-not-ready` — there `gfx view|paint` is also refused, memory reads return open bus and writes are dropped, and `load x.bin` is refused, so no command can deref the not-yet-allocated machine (beads-nzhe) |
+| `reset` | Reset CPC | `reset` → `OK`. The port opens before the machine is built: until then every command but `ping`, `version`, `help` and `commands` waits, up to 10 s, then `ERR 409 machine-not-ready` (`ipc_hold_commands()`), so no command runs beside the start (beads-nzhe) |
 | `regs` | Dump all registers | `regs` → `OK A=00 F=00 ...` |
 | `reg get <R>` | Get register | `reg get PC` → `OK 1234` |
 | `reg set <R> <V>` | Set register (`HALT` is read-only: `ERR 400 reg-read-only`) | `reg set PC 0x4000` → `OK` |
@@ -249,7 +260,7 @@ OK available commands (usage: help <command>):
 | `input mouse move <dx> <dy>` | Relative mouse motion (needs AMX/Symbiface mouse enabled) | `input mouse move 10 -4` |
 | `input mouse button <L\|M\|R> <down\|up>` | Press/release a mouse button | `input mouse button L down` |
 | `input mouse buttons <mask>` | Set whole SDL button mask (L=1,M=2,R=4) | `input mouse buttons 0` |
-| `input gun move <x> <y>` | Absolute light-gun aim in window px (needs a phazer type enabled) | `input gun move 100 60` |
+| `input gun move <x> <y>` | Absolute light-gun aim in px of the window that shows the CPC screen (needs a phazer type enabled) | `input gun move 100 60` |
 | `input gun trigger <down\|up>` | Press/release the gun trigger (Trojan also pulses J0 FIRE1) | `input gun trigger down` |
 | `input state [row]` | Read back held keys (all, or one row's byte + names) | `input state`, `input state 2` |
 | `autotype <text>` | Queue text via AutoTypeQueue (supports WinAPE `~KEY~`) | `autotype run"game~RETURN~` |
@@ -359,7 +370,7 @@ Tune `KoncepcjaIPC(timeout=5.0)` if the machine is slow.
 3. Use `EmulatorRunner` as a context manager — it cleans up the process even on
    exception.
 4. If the test exercises a threaded-only path, gate it with `ipc.is_threaded()`
-   and skip (return `True`) in headless mode.
+   and return `SKIPPED` in headless mode, never `True`: a skip is not a pass.
 
 #### Testing the restart vectors: use a prepared ROM, not `mem write`
 
@@ -414,7 +425,7 @@ nc localhost 6544
 - **Output (AMSDOS)**: Hooks TXT_OUTPUT (&BB5A) — when the Z80 PC hits this firmware vector, register A (the character) is pushed to a lock-free SPSC ring buffer, drained to the TCP client by the server thread.
 - **Output (CP/M)**: Hooks BDOS entry (PC=0x0005) — when C=2 (C_WRITE), register E (the character) is captured. Works automatically alongside the firmware hook.
 - **Input**: Received bytes are buffered and fed to AutoTypeQueue each frame. ANSI escape sequences are mapped to CPC keys (arrows, ESC, DEL, TAB).
-- **Connection model**: Single client at a time (new connection replaces existing). Port probes forward up to +10 if 6544 is taken.
+- **Connection model**: Single client at a time (new connection replaces existing, once its first bytes are not a web request, or after 300 ms of saying nothing). When 6544 is taken it tries up to 6553, then lets the system pick a port.
 
 ### ANSI escape mapping
 
@@ -431,14 +442,15 @@ nc localhost 6544
 ### Source files
 
 - `src/telnet_console.h` — TelnetConsole class, ring buffer, input mutex
-- `src/telnet_console.cpp` — TCP server thread, ANSI parsing, Z80 hook callback
+- `src/telnet_console.cpp` — TCP server thread, Z80 hook callback
+- `src/telnet_keys_testable.h` — the mapping above (`test/telnet_keys_test.cpp`)
 - Z80 hooks: `z80_set_txt_output_hook()` (firmware) and `z80_set_bdos_output_hook()` (CP/M) in `src/z80_view.cpp` / `src/z80_view.h`
 - Main loop integration: `g_telnet.start()` / `drain_input()` / `stop()` in `src/kon_cpc_ja.cpp`
 
 ## KCPC Binary Server
 
 A binary server for out-of-process frontends on **port 6545** (probes forward
-to 6554; read `ports.binary` from the startup manifest, never assume it). Up
+to 6554, then lets the system pick; read `ports.binary` from the startup manifest, never assume it). Up
 to 8 loopback clients at once; one holds `CONTROL`. Full wire specification:
 [docs/protocol/kcpc-binary-v1.md](docs/protocol/kcpc-binary-v1.md) and
 [docs/protocol/fb-ring-v1.md](docs/protocol/fb-ring-v1.md).
@@ -493,7 +505,7 @@ and `g_frame_signal`, as the Z80 thread's do. The render thread never waits
 on the socket: it reads `koncpc_connect_status()` copies and posts requests.
 Pacing and reconnect decisions are pure (`src/remote_pacing.h`). Input goes
 through one seam, `input_sink()` (`src/input_sink.h`): a local machine's sink
-is today's `applyKeypress()`/`applyKeypressDirect()`/AutoTypeQueue calls, a
+is the keyboard manager (`applyKeypress()`) and the AutoTypeQueue, a
 frontend's (`src/remote_input.{h,cpp}`) queues KCPC `KEY`/`TEXT`/
 `KEYS_RELEASE` on the session, which sends them in order from its own thread
 (beads-3sp.4; the mouse and light gun are not sent yet). Everything else
@@ -533,6 +545,15 @@ curl http://localhost:8080/sd/m4/dir.txt  # Directory listing (M4 format)
 | `POST /reset` | Reset CPC (deferred to main thread) |
 | `POST /pause` | Toggle pause (deferred to main thread) |
 
+Uploads go up to 64 MB (413 above that) and replace the target only when the
+whole body arrived and was written. Requests made by another web site's page
+get 403 (`M4HttpServer::from_another_site()`: `Host`, `Origin`,
+`Sec-Fetch-Site`, and `Referer` when a browser's `User-Agent`, `Mozilla/...`,
+comes with neither of the last two, as on a LAN address); `cpcxfer`, the
+Android app and curl send none of the browser headers and pass, and so does
+PowerShell, whose `User-Agent` also starts with `Mozilla/`. A new route needs
+no check of its own: `admit_request()` runs before routing.
+
 ### IPC Commands
 
 ```bash
@@ -546,7 +567,9 @@ echo "m4 port del 80" | nc localhost 6543   # Remove mapping
 
 ### Thread Safety
 
-The HTTP server runs in its own thread. CPC-mutating operations (reset, pause toggle) are deferred to the main thread via atomic flags, drained each frame by `g_m4_http.drain_pending()`.
+The server has a thread that accepts clients and one short-lived thread per client (at most 16), whose sockets are non-blocking and waited on in slices: `stop()` returns within moments whatever the clients do. Reset, pause toggle and NMI are deferred to the main thread via atomic flags, drained each frame by `g_m4_http.drain_pending()`. A directory change goes through `m4board_change_dir()` with the machine held still (`cpc_with_machine_held()`), from the HTTP and the IPC thread alike.
+
+`M4Board::current_dir` and `sd_root_path` are `SharedString`s: every reader gets a copy. The port map is reached only through `M4HttpServer`'s locked methods. Every path a client or the CPC names goes through `m4_sd_resolve()`, the one check that keeps it inside the SD folder.
 
 ### Source files
 
@@ -565,6 +588,7 @@ m4board=1                  # Enable the board (off by default). While on, its RO
 m4_http_port=8080          # HTTP server port (default 8080)
 m4_bind_ip=127.0.0.1       # Bind IP (127.0.0.2 works on macOS without root)
 m4_port_map_0=80:8080:1    # Port forwarding: cpc_port:host_port:user_override
+m4_allow_loopback=0        # 1 = CPC sockets and downloads may reach this computer (127.x, localhost)
 ```
 
 ## Debugging Tips
@@ -630,8 +654,11 @@ Breakpoints, Symbols, Disc Tools, …), listed in the Window menu.
   `dbg_step_*` helpers in `src/imgui_ui.cpp`), and `debug_step_controls()`
   (`src/imgui_ui_testable.h`) decides for both when stepping is allowed
   (paused, no step walk running).
-  While a DevTools window has keyboard focus: F7 Step In, Shift+F7 Step Over,
-  Shift+F11 Step Out, F5 run/pause.
+  While a DevTools window or the toolbar has keyboard focus: F7 Step In,
+  Shift+F7 Step Over, Shift+F11 Step Out, F5 run/pause. Those presses do not
+  reach the emulator's own bindings (F5 Reset, F7 joystick emulation): both
+  event loops ask `ui_host().debugger_takes_key()`, and `debugger_key_for()`
+  (`src/imgui_ui_testable.h`) is the one table of the keys.
 - **Disc Tools**: the Files listing rebuilds on its own when the drive gets a
   different medium (load, swap, eject), keyed on `dsk_media_generation()`.
 
@@ -653,6 +680,9 @@ Breakpoints, Symbols, Disc Tools, …), listed in the Window menu.
 | F12 | Toggle DevTools |
 | Shift+F1 | Virtual keyboard |
 | Shift+F3 | Save snapshot |
+| Shift+F4 | Load the latest quick snapshot (of an earlier session too) |
+| Shift+F5 | Next disk in the archive in drive A |
+| Shift+F6 | Virtual joystick |
 | Cmd+K (macOS) / Ctrl+K (Linux, Windows) | Command palette |
 | Cmd+O (macOS) / Ctrl+O (Linux, Windows) | Load Disk A... |
 | Cmd+S (macOS) / Ctrl+S (Linux, Windows) | Save Snapshot... |
@@ -676,9 +706,12 @@ Config file locations (in order of precedence — the first one found wins):
 1. `-c/--cfg_file=<path>` argument
 2. `$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg` (or `~/.config/koncepcja/koncepcja.cfg`)
 3. `$XDG_CONFIG_HOME/koncepcja.cfg` (or `~/.config/koncepcja.cfg`), `~/.koncepcja.cfg` — legacy flat paths
-4. `$CWD/koncepcja.cfg`, then `koncepcja.cfg` next to the binary
-5. `/etc/koncepcja.cfg`
-6. `koncepcja.cfg` in the macOS app bundle's `Resources/` (next to the binary's
+4. On Windows `%APPDATA%\konCePCja\koncepcja.cfg`: the profile config there.
+   One found next to the program (what the zip ships, or an older version
+   saved) is copied to it by the first save, window layouts included
+5. `$CWD/koncepcja.cfg`, then `koncepcja.cfg` next to the binary
+6. `/etc/koncepcja.cfg`
+7. `koncepcja.cfg` in the macOS app bundle's `Resources/` (next to the binary's
    parent)
 
 The profile config outranks a checkout-local file. Settings ▸ System shows the
@@ -694,7 +727,7 @@ in `src/quit_policy.h`). Non-interactive exits (IPC `quit`, SIGTERM/SIGINT,
 `-E/--exit-after`, `-B/--exit-on-break`, `-a KONCPC_EXIT`, or when
 `KONCPC_NO_DIALOGS=1` is set) never prompt and flush dirty disc/IDE images back
 to disk automatically (archive-backed discs save to `<entry>.dsk` beside the
-archive). Signals exit with `128+signo` without saving settings; a second
+archive; what goes where otherwise is in `src/disc_save.h`). Signals exit with `128+signo` without saving settings; a second
 signal kills the process immediately.
 Those same launches, `-H/--headless`, `--connect`, and
 `KONCPC_NO_UPDATE_CHECK=1` in the environment also turn the release check
@@ -726,6 +759,7 @@ asked on the second launch; Settings ▸ General ▸ Updates holds the switch an
 ```ini
 [system]
 model=2           # 0=464, 1=664, 2=6128, 3=6128+
+crtc_type=-1      # -1 = the model's own; 0-3 = that type for every model, reset included
 ram_size=128      # RAM in KB: 64, 128, 192, 256, 320, 512, 576 … 4160
 speed=4           # Clock speed MHz
 run_tier=0        # 0=auto (Fast; drops to Wake while any breakpoint/watchpoint/IO-BP is set),
@@ -733,8 +767,9 @@ run_tier=0        # 0=auto (Fast; drops to Wake while any breakpoint/watchpoint/
                   # `tier` on IPC reads/sets it; KONCPC_TIER / KONCPC_WAKE pin it.
 
 [video]
-scr_scale=2       # Window scale factor
-scr_style=1       # Rendering style (0-11)
+scr_scale=2       # Window size: 0=fit, 1=1x, 2=1.5x, 3=2x, 4=3x
+text_size=100     # Text and controls in per cent, on top of the display scale: 100-200
+scr_style=1       # Rendering style (0-21, see --list-plugins)
 scr_window=1      # 1 = windowed, 0 = fullscreen (IPC `config fullscreen` has opposite polarity).
 vsync=1           # 1=VSYNC (default, required on VRR displays). 0=MAILBOX/IMMEDIATE on the main
                   # window only (viewport windows stay VSYNC).
@@ -757,6 +792,8 @@ host_chords=1     # 1=Cmd/Ctrl+K/O/S drive host UI; 0=pass Ctrl+K/O/S to CPC on 
 - **`CpcPauseLease` lifecycle**: end every lease with `restore_run_state()` (put back prior state), `release_stopped()` (step), or `release_running()` (reset / frame step) — never manual `if (!was_paused) cpc_resume()`. Read-only leases use `read_alone()`. If a lease holder waits on another thread that also acquires a lease, call `lend()` around the wait to avoid deadlock.
 - **DevTools mutations**: change machine or memory state from the UI thread through `change_machine_alone()` (`src/devtools_ui.cpp`), never a bare `z80_write_mem()` beside a running frame.
 - **Media insertion**: insert cartridges via `cpc_cartridge_insert()` (or `cpc_cartridge_swap()` when already holding the lease) and discs via `disc_insert()` — never bare `file_load()`, which frees live pointers or clobbers slot state on error. Archive-backed discs must pass `archive_entry` so writes save to `<entry>.dsk` beside the archive.
+- **Snapshots and session recordings**: from the UI, hotkeys or drag and drop, use `snapshot_load_alone()`, `snapshot_save_alone()` and `snapshot_insert()` (`src/slotshandler.h`), and `session_start_recording()`, `session_start_playback()` and `session_stop()` (`src/session_recording.h`). They hold the machine through `cpc_with_machine_held()`. Bare `snapshot_load()`/`snapshot_save()` are for code that already holds it (text IPC, KCPC).
+- **RAM bounds**: index or clear `pbRAM` by `cpc_host_ram_bytes()`, never by `CPC.ram_size`, which is the setting the next rebuild will use.
 - **User-writable output paths**: save user exports (traces, dumps, screenshots) to `CPC.sdump_dir` with fallback to `SDL_GetPrefPath("konCePCja", "konCePCja")`, never `SDL_GetBasePath()` (read-only in installed builds).
 - ImGui state is in global `imgui_state` struct.
 

@@ -101,6 +101,19 @@ inline bool koncpc_dialogs_suppressed_by_env(const char* value) {
   return koncpc_env_flag_on(value);
 }
 
+// A start that fails is told in a native box, since a program opened from the
+// desktop has no terminal to print in. Not in a scripted run, and not without
+// a real screen (`video_driver` is SDL's name for it, null when there is none:
+// the box is then the only thing that can still be shown).
+inline bool koncpc_startup_failure_in_a_box(bool headless,
+                                            bool dialogs_suppressed,
+                                            bool scripted_exit,
+                                            const char* video_driver) {
+  if (headless || dialogs_suppressed || scripted_exit) return false;
+  std::string const driver = video_driver != nullptr ? video_driver : "";
+  return driver != "dummy" && driver != "offscreen";
+}
+
 // KONCPC_EXIT is both a gesture (F10, the ImGui menu, the native Quit item —
 // all dispatched on the main thread) and a script step (`-a KONCPC_EXIT`,
 // replayed by the autotype queue on the Z80 thread). Only the gesture asks.

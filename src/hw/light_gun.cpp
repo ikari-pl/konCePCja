@@ -21,8 +21,15 @@ struct light_gun_state {
   // and resets at the start of each line (dispen falling, or a scanline move).
   uint16_t active_col = 0;
   bool dispen_prev = false;
+  bool d7 = false;  // last D7 written to kMagnumPort (blob v2)
   uint16_t line_prev = 0;
 };
+
+// The Magnum Phaser's trigger has no input port of its own. Released, it lets
+// D7 of writes to this port through to LPEN; software writes a rising edge and
+// looks whether the CRTC latched a new address.
+constexpr uint8_t kMagnum = 1;
+constexpr uint16_t kMagnumPort = 0xFBFE;
 
 light_gun_state* self_of(void* self) {
   return static_cast<light_gun_state*>(self);
@@ -31,6 +38,13 @@ light_gun_state* self_of(void* self) {
 void light_gun_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   light_gun_state* g = self_of(self);
   if (g->type == 0) return;  // unplugged: never drives the strobe
+
+  if (g->type == kMagnum && in->cpu.iorq && in->cpu.wr &&
+      in->cpu.addr == kMagnumPort) {
+    const bool d7 = (in->cpu.data & 0x80) != 0;
+    if (d7 && !g->d7 && !g->pressed) out->pen.strobe = true;
+    g->d7 = d7;
+  }
 
   // The host feeds aim_col in character columns
   // (docs/hardware/light-gun-device.md §4), so advance the beam-column tracker
@@ -66,6 +80,7 @@ void light_gun_dev_reset(void* self) {
   g->pressed = 0;
   g->active_col = 0;
   g->dispen_prev = false;
+  g->d7 = false;
   g->line_prev = 0;
 }
 
@@ -74,14 +89,17 @@ size_t light_gun_dev_state_size(const void* /*unused*/) {
 }
 void light_gun_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 1;
+  b[0] = 2;
   std::memcpy(b + 1, self, sizeof(light_gun_state));
 }
 void light_gun_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] != 1) return;
+  if (b[0] != 1 && b[0] != 2) return;
   std::memcpy(self, b + 1, sizeof(light_gun_state));
-  hw_load::norm_bool(static_cast<light_gun_state*>(self)->dispen_prev);
+  light_gun_state* g = self_of(self);
+  if (b[0] == 1) std::memset(&g->d7, 0, sizeof(g->d7));  // padding in v1
+  hw_load::norm_bool(g->dispen_prev);
+  hw_load::norm_bool(g->d7);
 }
 
 }  // namespace

@@ -60,14 +60,12 @@ typedef struct FdcEvent {
 /* Move up to `max` pending events into `out`; returns the count moved. */
 int fdc_drain_events(const Device* dev, FdcEvent* out, int max);
 
-/* Clock-wake contract (Gate B6 wake scheduler): nonzero when fdc_tick's only
- * per-cycle work is its master-cycle counter — the motor is off (no rotation,
- * no spin-up deadline), no seek is stepping, the command FSM is in an untimed
- * phase (command/result, not BUSY/EXEC), and the I/O access edge-detector is
- * clear. A scheduler may then skip the tick on cycles where the FDC is not
- * I/O-selected, re-applying the skipped count with fdc_advance() before the
- * next real tick so `now` (event timestamps + every deadline comparison) lands
- * exactly where a per-cycle run would have put it. */
+/* Clock-wake contract: the FDC drives nothing unless it is I/O-selected, so a
+ * scheduler may skip its tick on every other cycle once the access before is
+ * released (nonzero here), and re-apply the skipped count with fdc_advance()
+ * before the next real tick. fdc_advance() leaves exactly the state the ticks
+ * would have: it stops at each deadline on the way (index hole, spin-up, head
+ * step, command timer, overrun). */
 int fdc_quiet(const Device* dev);
 void fdc_advance(const Device* dev, uint64_t skipped_cycles);
 
@@ -89,15 +87,52 @@ void fdc_poke_mechanics(const Device* dev, uint8_t motor, uint8_t track_a,
 int fdc_attach_disk(const Device* dev, uint8_t* dsk, size_t len,
                     uint8_t unit = 0);
 
+/* An external DD drive handles SENSE DRIVE STATUS, READ ID, READ DATA, WRITE
+ * DATA or FORMAT TRACK. The emulated controller still owns the motor latch,
+ * head position, command parser, byte handshakes, overrun and end status.
+ * The callback receives the 765 opcode (0 means motor off), returns
+ * status in st0..3, data in bytes or an ID in chrn.
+ * No pointer, partial sector or write authority survives a state load. */
+struct FdcPacket {
+  uint8_t op, unit, cylinder, head;
+  uint8_t chrn[4], count, gap, fill;
+  uint8_t bytes[512];  // sector, or count consecutive CHRN tuples for FORMAT
+  uint8_t st0, st1, st2, st3;
+};
+struct FdcExternal {
+  void* ctx;
+  bool (*online)(void*);
+  void (*transfer)(void*, FdcPacket*);
+  bool writable;
+};
+bool fdc_attach_external(const Device* dev, uint8_t unit, FdcExternal drive);
+
+/* Let FORMAT TRACK make a drive's DSK buffer longer, for a track the image does
+ * not have yet or a layout larger than the track it has. `grow` returns the
+ * buffer with room for `len` bytes, its contents kept, or NULL to refuse. The
+ * buffer may move, so no copy of the FDC's state (which holds its address) may
+ * outlive a FORMAT. An attach or eject clears it. Without it such a FORMAT ends
+ * in Not Writable. */
+typedef uint8_t* (*FdcGrowFn)(void* ctx, size_t len);
+void fdc_media_set_grow(const Device* dev, uint8_t unit, FdcGrowFn grow,
+                        void* ctx);
+
 /* Nonzero when the attached DSK buffer has been mutated since attach (or the
  * last mark_clean). Persistence is the host's decision (docs §10). */
 int fdc_media_dirty(const Device* dev);
 int fdc_media_dirty_unit(const Device* dev, uint8_t unit);
-void fdc_media_mark_clean(const Device* dev);
 void fdc_media_mark_clean_unit(const Device* dev, uint8_t unit);
 // Host tooling (Disc Tools / IPC) mutated the attached image out-of-band —
 // mark dirty so flush_dirty_media_unit persists it like an FDC WRITE.
 void fdc_media_mark_dirty_unit(const Device* dev, uint8_t unit);
+// Replace a drive's image by an edited one of the same length, in the same
+// buffer. Counts as written: the medium, and on flux the tracks that differ.
+// Returns 0, or -1 with the medium as it was.
+int fdc_media_update_image(const Device* dev, uint8_t unit, const uint8_t* dsk,
+                           size_t len);
+// The attached image already holds writes that are in no file yet: dirty, but
+// no flux track counts as written.
+void fdc_media_mark_unsaved_unit(const Device* dev, uint8_t unit);
 
 /* How the medium behind a drive is backed (fdc_media.backing). SECTOR = a plain
  * DSK image; FLUX = a flux dump. A flux medium may still carry a writable DSK
@@ -106,7 +141,7 @@ void fdc_media_mark_dirty_unit(const Device* dev, uint8_t unit);
  */
 enum FdcBacking : uint8_t { FDC_BACKING_SECTOR = 0, FDC_BACKING_FLUX = 1 };
 
-/* Attach a caller-owned SCP flux dump as drive A's medium (Stage 3). The FDC
+/* Attach a caller-owned SCP flux dump as the selected medium (Stage 3). The FDC
  * decodes the track under the head on demand — one captured revolution at a
  * time — and serves whichever revolution is physically passing the head, so
  * weak/fuzzy protection bits emerge from capture differences with no special
@@ -114,29 +149,33 @@ enum FdcBacking : uint8_t { FDC_BACKING_SECTOR = 0, FDC_BACKING_FLUX = 1 };
  * READ-ONLY: with no DSK overlay the medium has image == nullptr, so WRITE DATA
  * / FORMAT terminate Not-Writable. Returns 0, or -1 if the buffer is not a
  * usable SCP. */
-int fdc_attach_flux(const Device* dev, const uint8_t* scp, size_t len);
+int fdc_attach_flux(const Device* dev, const uint8_t* scp, size_t len,
+                    uint8_t unit = 0);
 
-/* Attach a WRITABLE flux medium to drive A (Stage 2): the pristine `scp` stays
+/* Attach a WRITABLE flux medium to a drive (Stage 2): the pristine `scp` stays
  * the verbatim source for unwritten tracks, while `dsk` — a standard/extended
  * DSK the caller synthesized from that same SCP (flux_scp_to_dsk) — is the
  * mutable overlay. A clean (unwritten) track keeps serving the rotating flux
- * cache (weak bits intact); the first WRITE DATA / FORMAT to a track promotes
- * it (per-track dirty map) so it serves the overlay from then on — just as a
- * real drive replaces a track's flux fuzz with fresh MFM when it writes. Both
- * buffers are caller-owned and must outlive the attachment. `dsk` is MUTABLE —
- * writes/FORMAT edit it in place (like fdc_attach_disk); `scp` stays const, the
- * pristine source. Returns 0, or -1 if the DSK overlay is malformed (nothing
- * attached). */
+ * cache (weak bits intact); the first byte WRITE DATA / FORMAT puts on a track
+ * promotes it (per-track dirty map) so it serves the overlay from then on —
+ * just as a real drive replaces a track's flux fuzz with fresh MFM when it
+ * writes. Both buffers are caller-owned and must outlive the attachment. `dsk`
+ * is MUTABLE — writes/FORMAT edit it in place (like fdc_attach_disk); `scp`
+ * stays const, the pristine source. Returns 0, or -1 if the DSK overlay is
+ * malformed (nothing attached). */
 int fdc_attach_flux_writable(const Device* dev, const uint8_t* scp,
-                             size_t scp_len, uint8_t* dsk, size_t dsk_len);
+                             size_t scp_len, uint8_t* dsk, size_t dsk_len,
+                             uint8_t unit = 0);
 
-/* Export introspection for a writable flux medium on drive A (Stage 4 save-as
+/* Export introspection for a writable flux medium (Stage 4 save-as
  * feeds these to scp_from_disk). `fdc_media_track_dirty` returns the per-track
  * dirty map and fills `ntracks_out`; `fdc_media_flux_scp` / `fdc_media_image`
  * return the pristine SCP and the mutable DSK overlay with their lengths. Any
  * pointer is nullptr when the medium does not carry that backing. */
-const bool* fdc_media_track_dirty(const Device* dev, int& ntracks_out);
-const uint8_t* fdc_media_flux_scp(const Device* dev, size_t& len_out);
+const bool* fdc_media_track_dirty(const Device* dev, int& ntracks_out,
+                                  uint8_t unit = 0);
+const uint8_t* fdc_media_flux_scp(const Device* dev, size_t& len_out,
+                                  uint8_t unit = 0);
 const uint8_t* fdc_media_image(const Device* dev, size_t& len_out);
 
 /* Unit-aware DSK/overlay image accessor (unit 0 = A, 1 = B); fdc_media_image is
@@ -148,8 +187,15 @@ const uint8_t* fdc_media_image_unit(const Device* dev, uint8_t unit,
                                     size_t& len_out);
 
 /* Whether a medium of any backing is in the drive (unit 0 = A, 1 = B): a DSK
- * image, a flux dump, or both. */
+ * image, a flux dump, or an online physical backend. */
 int fdc_media_present_unit(const Device* dev, uint8_t unit);
+/* Host write policy. A physical disk's own /WPT is checked by the controller.
+ */
+bool fdc_media_writable_unit(const Device* dev, uint8_t unit);
+
+/* Serve a drive's DSK or overlay from `image`, a copy of the buffer it has
+ * now. A command under way carries on. Nothing on a drive without one. */
+void fdc_media_move_image(const Device* dev, uint8_t unit, uint8_t* image);
 
 /* Remove the disc from a drive. `unit`: 0 = A (default), 1 = B. */
 void fdc_eject_disk(const Device* dev, uint8_t unit = 0);

@@ -392,7 +392,8 @@ TEST_F(KcpcClientTest, ATimedOutCallLeavesTheConnectionUsable) {
   });
   kcpc::ClientOptions options;
   options.role = kcpc::Role::kController;
-  options.call_timeout_ms = 100;
+  // For the connection and the last request too, on a busy machine.
+  options.call_timeout_ms = 2000;
   kcpc::Client client;
   kcpc::Result result;
   ASSERT_TRUE(client.connect(server_.port(), options, result));
@@ -479,6 +480,8 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
   std::uint32_t pending = 0;
   ASSERT_TRUE(client->text("run\"", pending).ok());
   EXPECT_EQ(pending, 4U);
+  ASSERT_TRUE(client->text("ab", pending, kcpc::kTextFlagReplace).ok());
+  EXPECT_EQ(pending, 2U);
   kcpc::MouseRequest mouse;
   mouse.dx = -3;
   mouse.dy = 4;
@@ -537,8 +540,11 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
               tape)
           .ok());
   EXPECT_EQ(tape.block, 2U);
-  ASSERT_TRUE(client->media_eject(kcpc::MediaSlot::kTape, generation).ok());
-  EXPECT_EQ(generation, 42U);
+  kcpc::MediaEjected ejected;
+  ASSERT_TRUE(client->media_eject(kcpc::MediaSlot::kTape, ejected).ok());
+  EXPECT_EQ(ejected.generation, 42U);
+  EXPECT_EQ(ejected.saved_as, "game.cdt.saved");
+  EXPECT_EQ(ejected.flags, kcpc::kMediaEjectUnsaved);
   ASSERT_TRUE(client->snapshot_save("state.sna", stamp).ok());
   EXPECT_EQ(stamp.frame, 500U);
   kcpc::Result const missing =
@@ -571,15 +577,20 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
 }
 
 TEST_F(KcpcClientTest, AQuietControllerIsKeptAliveByPing) {
-  start_with([](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 600; });
+  // Ten PINGs to one timeout: with 600 ms a loaded machine could keep the
+  // client's reader thread waiting for that long, a real silence.
+  start_with(
+      [](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 1500; });
   kcpc::ClientOptions options;
   options.role = kcpc::Role::kController;
   options.keepalive_ms = 150;
   kcpc::Client client;
   kcpc::Result result;
-  ASSERT_TRUE(client.connect(server_.port(), options, result));
-  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-  EXPECT_TRUE(client.connected());
+  ASSERT_TRUE(client.connect(server_.port(), options, result))
+      << result.message;
+  std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+  EXPECT_TRUE(client.connected())
+      << "close status " << static_cast<int>(client.close_status());
   EXPECT_TRUE(client.is_controller());
   EXPECT_TRUE(client.ping().ok());
 
@@ -588,7 +599,7 @@ TEST_F(KcpcClientTest, AQuietControllerIsKeptAliveByPing) {
   ASSERT_TRUE(client.release_control(released).ok());
   options.keepalive_ms = 0;
   kcpc::Client quiet;
-  ASSERT_TRUE(quiet.connect(server_.port(), options, result));
+  ASSERT_TRUE(quiet.connect(server_.port(), options, result)) << result.message;
   ASSERT_TRUE(quiet.is_controller());
   auto const deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -884,7 +895,10 @@ TEST_F(KcpcClientTest, ReconnectOnOneClientStartsAfresh) {
 // After the server ended the connection (IDLE_TIMEOUT), the same Client
 // connects again and reports nothing of the old end.
 TEST_F(KcpcClientTest, ConnectAfterAServerInitiatedCloseWorks) {
-  start_with([](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 200; });
+  // Far above the keepalive below: a busy machine can hold a 50 ms ping back
+  // for hundreds of ms, and the second connection must outlive that.
+  start_with(
+      [](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 2000; });
   kcpc::ClientOptions options = controller_options();
   options.keepalive_ms = 0;
   kcpc::Client client;

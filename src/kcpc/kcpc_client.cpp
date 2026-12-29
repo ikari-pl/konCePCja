@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <utility>
 
 namespace kcpc {
@@ -121,6 +122,16 @@ bool Client::connect(int port, const ClientOptions& options, Result& result) {
     result.message = "HELLO reply too short";
   }
   if (!result.ok()) {
+    // Something listens there and never spoke this protocol: most likely
+    // another port of the core, or another program.
+    bool const unanswered =
+        result.outcome == Outcome::kTimeout ||
+        (result.outcome == Outcome::kClosed && result.status == Status::kOk);
+    if (unanswered) {
+      result.message += "; is " + std::to_string(port) +
+                        " a core's binary port? Its startup manifest names it "
+                        "(ports.binary)";
+    }
     close();
     return false;
   }
@@ -153,6 +164,11 @@ void Client::close_locked() {
 Status Client::close_status() const {
   std::scoped_lock const lock(mutex_);
   return close_status_;
+}
+
+std::string Client::close_reason() const {
+  std::scoped_lock const lock(mutex_);
+  return close_reason_;
 }
 
 void Client::set_close_reason(const std::string& why) {
@@ -717,8 +733,11 @@ Result Client::key(const KeyRequest& request) {
 
 Result Client::keys_release() { return exchange(Opcode::kKeysRelease, {}); }
 
-Result Client::text(const std::string& text, std::uint32_t& pending) {
-  return exchange(Opcode::kText, one_str(text),
+Result Client::text(const std::string& text, std::uint32_t& pending,
+                    std::uint8_t flags) {
+  Writer w;
+  write_text_request(w, text, flags);
+  return exchange(Opcode::kText, w.data(),
                   [&](Reader& r) { return r.u32(pending); });
 }
 
@@ -800,10 +819,10 @@ Result Client::media_insert(const MediaInsertRequest& request,
                   [&](Reader& r) { return r.u64(generation); });
 }
 
-Result Client::media_eject(MediaSlot slot, std::uint64_t& generation) {
+Result Client::media_eject(MediaSlot slot, MediaEjected& out) {
   return exchange(Opcode::kMediaEject,
                   slot_payload(static_cast<std::uint8_t>(slot)),
-                  [&](Reader& r) { return r.u64(generation); });
+                  [&](Reader& r) { return read_media_ejected(r, out); });
 }
 
 Result Client::media_info(MediaSlot slot, MediaInfo& out) {

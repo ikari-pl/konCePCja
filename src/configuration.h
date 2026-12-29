@@ -25,11 +25,16 @@
 
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace config {
 using ConfigSection = std::map<std::string, std::string>;
 using ConfigMap = std::map<std::string, ConfigSection>;
+
+// Whether `value` can be saved: the file holds one value a line, so a line
+// break in it would become lines of their own, and a NUL ends it for others.
+bool fits_one_line(std::string_view value);
 
 bool hasValue(const ConfigMap& configMap, const std::string& section,
               const std::string& key);

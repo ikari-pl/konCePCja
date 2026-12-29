@@ -53,11 +53,10 @@ const char* command_name(Command command) {
 }
 
 // Why the core ended the connection, from the status of its ERROR.
-std::string ended_why(kcpc::Status status) {
+std::string ended_why(kcpc::Status status, const std::string& reason) {
   switch (status) {
     case kcpc::Status::kOk:
-      return "the connection to the core ended (closed, or it stopped "
-             "answering)";
+      return "the connection to the core ended: " + reason;
     case kcpc::Status::kShuttingDown:
       return "the core shut down";
     case kcpc::Status::kTooManyClients:
@@ -82,6 +81,22 @@ const char* link_name(Link link) {
       return "disconnected";
   }
   return "?";
+}
+
+std::string link_down_text(const Status& status) {
+  std::string const port = std::to_string(status.port);
+  if (status.failures == 0) {
+    return status.ever_connected
+               ? "Disconnected from the core on port " + port + ": retrying"
+               : "Connecting to the core on port " + port + "...";
+  }
+  std::string const tries = " (" + std::to_string(status.failures) + ")";
+  if (status.ever_connected) {
+    return "Disconnected from the core on port " + port + ": retrying" + tries;
+  }
+  return "No core answers on port " + port + ": retrying" + tries +
+         "\nStart konCePCja first and give --connect the port of its log line "
+         "\"KCPC: listening on port\"";
 }
 
 void Session::start(const Options& options) {
@@ -401,7 +416,6 @@ void Session::run() {
       serve(why);
     }
     client_.close();
-    close_ring();
     int const delay = backoff_.failed();
     set_down(why);
     if (!wait_or_stop(delay)) break;
@@ -453,8 +467,10 @@ bool Session::connect_once(std::string& why) {
   // Before the link says connected: whoever waits for that may use the
   // service at once.
   if (options_.service != nullptr) options_.service->on_connected(client_);
+  std::uint32_t previous_pid = 0;
   {
     std::scoped_lock const lock(mutex_);
+    previous_pid = status_.core_pid;
     status_.link = Link::kConnected;
     // The pump starts its pacing again: nothing measured on this one.
     ++connection_;
@@ -466,11 +482,12 @@ bool Session::connect_once(std::string& why) {
     status_.server_version = client_.hello().server_version;
     status_.interval = subscribed_interval_;
     status_.failures = 0;
-    // A ring the pump found unreadable since keeps the pump's why.
+    status_.ever_connected = true;
+    // With a ring, why is not touched: open_ring() emptied it, and what is
+    // there now is the pump's, which found the ring unreadable since.
     if (!ring) {
       status_.why = ring_why;
-    } else if (status_.ring) {
-      status_.why.clear();
+      ring_why_.clear();  // so ring_down() logs it once per connection
     }
     // Nothing of this client's is down on the core: its last connection's
     // end let go of it (the server's release_held()).
@@ -481,9 +498,11 @@ bool Session::connect_once(std::string& why) {
            << options_.port << ", pid " << client_.hello().pid << ", "
            << client_.hello().server_version << ", client "
            << client_.client_id());
-  {
-    std::scoped_lock const lock(mutex_);
-    ring_why_.clear();
+  std::uint32_t const pid = client_.hello().pid;
+  if (previous_pid != 0 && pid != previous_pid && options_.notice) {
+    options_.notice("This is another core than before: process " +
+                    std::to_string(pid) + ", not " +
+                    std::to_string(previous_pid));
   }
   if (!ring) ring_down(ring_why);
   next_ring_try_ns_ =
@@ -534,9 +553,12 @@ bool Session::open_ring(int attempts, std::string& why) {
           return false;
         }
         // Under the lock that owns the ring: the pump, which may close it
-        // the moment this one is let go, clears it under the same lock.
+        // the moment this one is let go, clears it under the same lock. The
+        // reason there was no picture ends in the same step (Status::ring).
         std::scoped_lock const status_lock(mutex_);
         status_.ring = true;
+        status_.why.clear();
+        ring_why_.clear();
         return true;
       }
       if (ring_.failure() != kcpc::FbOpenFailure::kNotYet) return false;
@@ -563,14 +585,8 @@ void Session::retry_ring() {
     ring_down(why);
     return;
   }
-  {
-    std::scoped_lock const lock(mutex_);
-    // The pump may have found it unreadable already: then it said why, and
-    // the next turn tries again.
-    if (!status_.ring) return;
-    ring_why_.clear();
-    status_.why.clear();
-  }
+  // status_ is not touched here: the pump may have found the ring unreadable
+  // already and said why. The next turn then tries again.
   LOG_INFO("--connect: the core's frame ring is open");
   cv_.notify_all();
   request_show();
@@ -639,7 +655,7 @@ void Session::serve(std::string& why) {
       service_wait_ms = options_.service->service(client_);
     }
     if (!client_.connected()) {
-      why = ended_why(client_.close_status());
+      why = ended_why(client_.close_status(), client_.close_reason());
       return;
     }
   }
@@ -993,6 +1009,10 @@ void Session::finish_jobs(const kcpc::Result& why) {
 void Session::set_down(const std::string& why) {
   bool was_connected = false;
   {
+    // The ring closes in the step that says why the link is down: closed
+    // before it, a reader finds a connected core with no ring and no reason.
+    std::scoped_lock const frame_lock(frame_mutex_);
+    ring_.close();
     std::scoped_lock const lock(mutex_);
     was_connected = status_.link == Link::kConnected;
     status_.link = Link::kDisconnected;

@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include "flux_ingest.h"  // flux::to_scp — the unified dispatcher read path
@@ -140,7 +141,7 @@ std::vector<uint8_t> record(const char* type,
 std::vector<uint8_t> caps_record() { return record("CAPS", {}); }
 
 std::vector<uint8_t> info_record(uint32_t encoder, uint32_t max_track,
-                                 uint32_t max_side) {
+                                 uint32_t max_side, uint32_t min_track = 0) {
   std::vector<uint8_t> p;
   put_be32(p, 1);          // mediaType
   put_be32(p, encoder);    // encoderType
@@ -148,7 +149,7 @@ std::vector<uint8_t> info_record(uint32_t encoder, uint32_t max_track,
   put_be32(p, 1);          // fileKey
   put_be32(p, 1);          // fileRev
   put_be32(p, 0);          // origin
-  put_be32(p, 0);          // minTrack
+  put_be32(p, min_track);  // minTrack
   put_be32(p, max_track);  // maxTrack
   put_be32(p, 0);          // minSide
   put_be32(p, max_side);   // maxSide
@@ -650,6 +651,192 @@ TEST(IpfDecode, RejectsOutOfBoundsGeometry) {
   put_bytes(f2, info_record(2, 0, 5));  // maxSide 5 > DSK_SIDEMAX
   ipf::Image img2;
   EXPECT_EQ(img2.open(f2), Status::BadGeometry);
+}
+
+TEST(IpfDecode, RejectsTrackAndSideNumbersAboveTheSignedRange) {
+  struct Range {
+    uint32_t min_track, max_track, max_side;
+  };
+  for (const Range r :
+       {Range{0xFFFFFFFBu, 0, 0}, Range{0x80000000u, 0, 0},
+        Range{0xFFFFFFFBu, 0xFFFFFFFFu, 0}, Range{0, 0x7FFFFFFFu, 0},
+        Range{0, 0, 0xFFFFFFFFu}, Range{0, 0, 0x7FFFFFFFu}}) {
+    std::vector<uint8_t> f;
+    put_bytes(f, caps_record());
+    put_bytes(f, info_record(2, r.max_track, r.max_side, r.min_track));
+    ipf::Image img;
+    EXPECT_EQ(img.open(f), Status::BadGeometry)
+        << r.min_track << ".." << r.max_track << " side " << r.max_side;
+    EXPECT_FALSE(img.is_open());
+  }
+}
+
+namespace {
+
+// A stream element with a 4-byte size field and no sample behind it.
+std::vector<uint8_t> elem32(uint32_t type, uint32_t size) {
+  std::vector<uint8_t> e = {static_cast<uint8_t>((4u << 5) | type)};
+  put_be32(e, size);
+  return e;
+}
+
+// Whether track 0.0 of a one-block image with these streams decodes.
+bool block_decodes(std::vector<uint8_t> data, std::vector<uint8_t> gap,
+                   uint32_t data_bits, uint32_t gap_bits, uint32_t flags) {
+  data.push_back(0);
+  data.insert(data.end(), 8, 0);
+  if (!gap.empty()) gap.insert(gap.end(), 2, 0);
+  auto const ipf = build_single_block(data, gap, data_bits, gap_bits, flags, 0);
+  ipf::Image img;
+  EXPECT_EQ(img.open(ipf.bytes), Status::Ok);
+  ipf::CleanTrackMFM mfm;
+  return img.lock_track(0, 0, mfm);
+}
+
+}  // namespace
+
+// A size field is 32 bits wide and the block says how much it can really hold:
+// a larger element is refused before anything is copied or expanded.
+TEST(IpfDecode, RejectsElementSizesBeyondTheBlock) {
+  constexpr uint32_t kInBit = 0x4;
+  for (uint32_t const size : {0xFFFFFFFFu, 0xFFFFFFF9u, 0x20000000u, 4096u}) {
+    for (uint32_t const type : {1u, 2u, 3u, 4u, 5u}) {
+      EXPECT_FALSE(block_decodes(elem32(type, size), {}, 16, 0, 0))
+          << "type " << type << " size " << size;
+      EXPECT_FALSE(block_decodes(elem32(type, size), {}, 16, 0, kInBit))
+          << "type " << type << " size " << size << " in bits";
+    }
+  }
+  std::vector<uint8_t> const sync =
+      data_elem(ipf::DataType::Sync, std::vector<uint8_t>{0x44, 0x89});
+  for (uint32_t const list : {1u, 2u, 3u}) {
+    for (uint32_t const kind : {1u, 2u, 3u}) {
+      std::vector<uint8_t> gap = elem32(kind, 0xFFFFFFFFu);
+      put_bytes(gap, gap_sample8(0x4E));
+      EXPECT_FALSE(block_decodes(sync, gap, 16, 32, list))
+          << "gap kind " << kind << " list " << list;
+    }
+  }
+  EXPECT_TRUE(block_decodes(sync, gap_sample8(0x4E), 16, 32, 1));
+}
+
+TEST(IpfDecode, RejectsTrackBitCountsThatOnlyFitWhenWrapped) {
+  // 0xFFFFFFFF + 17 is 16 in 32 bits.
+  EXPECT_FALSE(block_decodes(elem32(5, 0x0FFFFFFF), {}, 0xFFFFFFFFu, 17, 0));
+}
+
+// ---------------------------------------------------------------------------
+// The index hole relative to the sectors (§5.3).
+// ---------------------------------------------------------------------------
+namespace {
+
+struct ScanTrack {
+  std::vector<uint8_t> area;  // stream elements, no terminator
+  uint32_t bits = 0;          // raw bits they render to
+};
+
+void add_gap(ScanTrack& t, uint8_t value, uint32_t bytes) {
+  put_bytes(t.area,
+            data_elem(ipf::DataType::Gap, std::vector<uint8_t>(bytes, value)));
+  t.bits += bytes * 16;
+}
+
+void add_id(ScanTrack& t, uint8_t r) {
+  put_bytes(t.area, data_elem(ipf::DataType::Sync, sync_sample()));
+  put_bytes(t.area, id_field(0, 0, r, 2));
+  t.bits += 48 + (7 * 16);
+}
+
+void add_data(ScanTrack& t, uint8_t fill) {
+  add_gap(t, 0x4E, 22);
+  add_gap(t, 0x00, 12);
+  put_bytes(t.area, data_elem(ipf::DataType::Sync, sync_sample()));
+  put_bytes(t.area, data_field(std::vector<uint8_t>(512, fill)));
+  t.bits += 48 + (515 * 16);
+}
+
+// Three whole sectors, R = 1..3, filled with 0x11, 0x22, 0x33.
+ScanTrack three_sectors() {
+  ScanTrack t;
+  add_gap(t, 0x4E, 80);
+  for (uint8_t r = 1; r <= 3; ++r) {
+    add_id(t, r);
+    add_data(t, static_cast<uint8_t>(r * 0x11));
+    add_gap(t, 0x4E, 40);
+  }
+  return t;
+}
+
+// Fill `drive` from the track, turned so that its first cell sits
+// `start_bit` cells after the index.
+void fill_from(const ScanTrack& t, uint32_t start_bit, t_drive& drive) {
+  std::vector<uint8_t> extra = block_desc(t.bits, 0, 0, 0, 0, 32);
+  put_bytes(extra, t.area);
+  extra.push_back(0);
+  std::vector<uint8_t> f;
+  put_bytes(f, caps_record());
+  put_bytes(f, info_record(2, 0, 0));
+  put_bytes(f, imge_record(0, 0, 2, t.bits, 0, 1, 0, start_bit, 1));
+  put_bytes(f, data_record(1, extra));
+  ipf::Image img;
+  ASSERT_EQ(img.open(f), Status::Ok);
+  ASSERT_EQ(img.fill_drive(&drive), Status::Ok);
+}
+
+}  // namespace
+
+TEST(IpfDecode, SectorsSurviveTheIndexFallingAnywhereBeforeTheirData) {
+  ScanTrack const t = three_sectors();
+  // Sector 1's ID field starts 80 bytes in and its data mark 44 bytes after
+  // that. Turn the track so the index falls at every cell in between.
+  uint32_t const id_at = 80 * 16;
+  uint32_t const data_at = id_at + ((3 + 7 + 34 + 3) * 16);
+  for (uint32_t cell = id_at - 16; cell <= data_at; ++cell) {
+    auto drive = std::make_unique<t_drive>();
+    ASSERT_NO_FATAL_FAILURE(fill_from(t, t.bits - cell, *drive));
+    t_track& track = drive->track[0][0];
+    // An ID field cut by the index is still whole on a circular track.
+    EXPECT_EQ(track.sectors, 3u) << "index at cell " << cell;
+    unsigned int seen = 0;
+    for (unsigned int s = 0; s < track.sectors; ++s) {
+      t_sector& sec = track.sector[s];
+      seen |= 1u << sec.CHRN[2];
+      EXPECT_EQ(sec.getTotalSize(), 512u) << "index at cell " << cell;
+      EXPECT_EQ(sec.flags[0] & 0x20u, 0u) << "index at cell " << cell;
+      EXPECT_EQ(sec.getDataForRead()[511], sec.CHRN[2] * 0x11)
+          << "index at cell " << cell;
+    }
+    EXPECT_EQ(seen, 0xEu) << "index at cell " << cell;
+    ipf::free_drive_tracks(drive.get());
+  }
+}
+
+TEST(IpfDecode, LastIdWithoutDataFieldIsListedEmpty) {
+  ScanTrack t = three_sectors();
+  add_id(t, 9);
+  add_gap(t, 0x4E, 100);
+  auto drive = std::make_unique<t_drive>();
+  ASSERT_NO_FATAL_FAILURE(fill_from(t, 0, *drive));
+  t_track& track = drive->track[0][0];
+  ASSERT_EQ(track.sectors, 4u) << "and sector 1 is not listed twice";
+  EXPECT_EQ(track.sector[3].CHRN[2], 9);
+  EXPECT_EQ(track.sector[3].getTotalSize(), 0u);
+  EXPECT_EQ(track.sector[2].getDataForRead()[0], 0x33);
+  ipf::free_drive_tracks(drive.get());
+}
+
+TEST(IpfDecode, TrackOfIdsOnlyEndsTheScan) {
+  // More IDs than a track can list, none with data.
+  ScanTrack t;
+  for (int r = 0; r < DSK_SECTORMAX + 3; ++r) {
+    add_gap(t, 0x4E, 20);
+    add_id(t, static_cast<uint8_t>(r));
+  }
+  auto drive = std::make_unique<t_drive>();
+  ASSERT_NO_FATAL_FAILURE(fill_from(t, 0, *drive));
+  EXPECT_EQ(drive->track[0][0].sectors,
+            static_cast<unsigned int>(DSK_SECTORMAX));
+  ipf::free_drive_tracks(drive.get());
 }
 
 TEST(IpfDecode, ToleratesUnknownRecords) {

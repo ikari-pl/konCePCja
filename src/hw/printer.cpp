@@ -17,16 +17,19 @@ struct printer_state {
 
   // Strobe-edge byte ring (live telemetry, never serialized): sits AFTER the
   // serialized prefix, see kSaveBytes below.
-  PrinterEvent ev[64];
-  uint8_t ev_head = 0, ev_count = 0;
+  // Drained once a frame. Two OUT (C),r a byte is 8 us, so a program can strobe
+  // about 2500 bytes in a frame.
+  static constexpr uint16_t kCap = 4096;
+  PrinterEvent ev[kCap];
+  uint16_t ev_head = 0, ev_count = 0;
 };
 
 printer_state* self_of(void* self) { return static_cast<printer_state*>(self); }
 
 void push_event(printer_state* p, uint8_t byte) {
-  constexpr uint8_t kCap = 64;
+  constexpr uint16_t kCap = printer_state::kCap;
   if (p->ev_count == kCap) {  // full: sacrifice the oldest
-    p->ev_head = static_cast<uint8_t>((p->ev_head + 1) % kCap);
+    p->ev_head = static_cast<uint16_t>((p->ev_head + 1) % kCap);
     p->ev_count--;
   }
   p->ev[(p->ev_head + p->ev_count) % kCap] = PrinterEvent{p->now, byte};
@@ -109,7 +112,7 @@ int printer_drain_events(const Device* dev, PrinterEvent* out, int max) {
   int n = 0;
   while (n < max && p->ev_count > 0) {
     out[n++] = p->ev[p->ev_head];
-    p->ev_head = static_cast<uint8_t>((p->ev_head + 1) % 64);
+    p->ev_head = static_cast<uint16_t>((p->ev_head + 1) % printer_state::kCap);
     p->ev_count--;
   }
   return n;

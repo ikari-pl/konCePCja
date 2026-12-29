@@ -5,6 +5,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "disk_format.h"
 #include "koncepcja.h"
@@ -295,6 +296,74 @@ TEST(DiskSectorEditorNoDrive, InfoNullDrive) {
   auto sectors = disk_sector_info(nullptr, 0, 0, err);
   EXPECT_NE("", err);
   EXPECT_TRUE(sectors.empty());
+}
+
+// -----------------------------------------------
+// Images that store another length than the ID gives
+// -----------------------------------------------
+
+struct StoredSector {
+  uint8_t r, n;
+  std::vector<uint8_t> bytes;
+};
+
+// A one-track EXTENDED image with these sectors, loaded into drive A.
+void load_track(const std::vector<StoredSector>& sectors) {
+  std::vector<uint8_t> dsk(0x200, 0);
+  std::memcpy(dsk.data(), "EXTENDED CPC DSK File\r\nDisk-Info\r\n", 34);
+  dsk[0x30] = 1;
+  dsk[0x31] = 1;
+  std::memcpy(&dsk[0x100], "Track-Info\r\n", 12);
+  dsk[0x115] = static_cast<uint8_t>(sectors.size());
+  for (size_t i = 0; i < sectors.size(); ++i) {
+    uint8_t* info = &dsk[0x118 + (8 * i)];
+    info[2] = sectors[i].r;
+    info[3] = sectors[i].n;
+    info[6] = static_cast<uint8_t>(sectors[i].bytes.size());
+    info[7] = static_cast<uint8_t>(sectors[i].bytes.size() >> 8);
+    dsk.insert(dsk.end(), sectors[i].bytes.begin(), sectors[i].bytes.end());
+  }
+  dsk.resize((dsk.size() + 0xFF) & ~size_t{0xFF});
+  dsk[0x34] = static_cast<uint8_t>((dsk.size() - 0x100) >> 8);
+  ASSERT_EQ(0, dsk_load_bytes(dsk.data(), dsk.size(), &driveA));
+}
+
+TEST_F(DiskSectorEditorTest, AShortStoredSectorIsReadAndWrittenAtThatSize) {
+  const std::vector<uint8_t> next(512, 0x22);
+  load_track({{0xC1, 6, std::vector<uint8_t>(6144, 0x11)}, {0xC2, 2, next}});
+  std::string err;
+  EXPECT_EQ(6144u, disk_sector_info(&driveA, 0, 0, err)[0].size);
+  EXPECT_EQ(std::vector<uint8_t>(6144, 0x11),
+            disk_sector_read(&driveA, 0, 0, 0xC1, err));
+  EXPECT_NE("", disk_sector_write(&driveA, 0, 0, 0xC1,
+                                  std::vector<uint8_t>(8192, 0x99)));
+  EXPECT_EQ("", disk_sector_write(&driveA, 0, 0, 0xC1,
+                                  std::vector<uint8_t>(6144, 0x99)));
+  EXPECT_EQ(next, disk_sector_read(&driveA, 0, 0, 0xC2, err));
+}
+
+TEST_F(DiskSectorEditorTest, AnySizeCodeStaysInsideTheImage) {
+  load_track({{0xC1, 18, std::vector<uint8_t>(512, 0x11)},
+              {0xC2, 0xFF, std::vector<uint8_t>(512, 0x22)},
+              {0xC3, 2, {}}});
+  std::string err;
+  EXPECT_EQ(512u, disk_sector_read(&driveA, 0, 0, 0xC1, err).size());
+  EXPECT_EQ(512u, disk_sector_read(&driveA, 0, 0, 0xC2, err).size());
+  EXPECT_EQ("", err);
+  EXPECT_TRUE(disk_sector_read(&driveA, 0, 0, 0xC3, err).empty());
+  EXPECT_NE("", err) << "an ID without data";
+  EXPECT_NE("", disk_sector_write(&driveA, 0, 0, 0xC3, {}));
+}
+
+TEST_F(DiskSectorEditorTest, AWriteReplacesEveryStoredCopy) {
+  std::vector<uint8_t> copies(512, 0xA1);
+  copies.insert(copies.end(), 512, 0xA2);
+  load_track({{0xC1, 2, copies}});
+  const std::vector<uint8_t> data(512, 0x77);
+  ASSERT_EQ("", disk_sector_write(&driveA, 0, 0, 0xC1, data));
+  std::string err;
+  EXPECT_EQ(data, disk_sector_read(&driveA, 0, 0, 0xC1, err));
+  EXPECT_EQ(data, disk_sector_read(&driveA, 0, 0, 0xC1, err));
 }
 
 }  // namespace

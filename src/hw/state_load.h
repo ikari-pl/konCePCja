@@ -52,7 +52,7 @@ inline void norm_cpu_bus(CpuBus& c) {
 inline void norm_bus(Bus& bus) {
   norm_cpu_bus(bus.cpu);
   for (bool* b :
-       {&bus.vid.hsync, &bus.vid.vsync, &bus.vid.dispen, &bus.vid.cursor,
+       {&bus.vid.hsync, &bus.vid.vsync, &bus.vid.dispen, &bus.vid.raster,
         &bus.ram.fetch, &bus.ay.bdir, &bus.ay.bc1, &bus.tape.rdata,
         &bus.tape.motor, &bus.tape.wdata, &bus.serial.txd, &bus.serial.rxd,
         &bus.pen.strobe, &bus.clk.cpu, &bus.clk.crtc, &bus.clk.psg, &bus.ay_dma,

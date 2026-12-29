@@ -123,9 +123,9 @@ matches, and their huge per-cell error is damped by the ÷n before the clamp.
 
 The decoder processes **revolution 0**, and when the dump has ≥ 2 revolutions
 also **revolution 1**, concatenated into one bitcell stream (bounded — §5).
-Decoding two revolutions makes every sector appear at least once *whole* even
-when it straddles the index in revolution 0, and gives the second reading used
-for weak-sector detection (§4).
+A field that crosses the index is read on into the next revolution, as the
+head does (a dump with one revolution goes round to its own start), and the
+second revolution gives the second reading used for weak-sector detection (§4).
 
 ---
 
@@ -153,7 +153,16 @@ gap 4b (4E…) to the index
   the mark byte. `0xFE` starts an ID field (read C/H/R/N + CRC); `0xFB`/`0xF8`
   within ~1280 bitcells of a CRC-valid IDAM starts that sector's data field
   (read `128·2^N` bytes + CRC; `0xF8` sets the DSK's ST2 Control-Mark bit
-  0x40). A data mark with no pending header is ignored.
+  0x40). A data mark with no pending header is ignored. After every mark the
+  hunt goes on right behind it, so a sector inside another sector's data field
+  is found too.
+- Every ID field that begins in the revolution is a sector of its own, also
+  when another one has the same C/H/R/N. An ID with **no data field** is kept
+  with length 0, ST1 = 0x01 and ST2 = 0x01: READ ID returns it, READ DATA ends
+  in Missing Address Mark.
+- The data length is `128 << (N & 7)`, the FDC's own rule. A size-6 sector
+  (8 192 bytes, the "8k Speedlock" layout) is longer than a revolution: reading
+  goes on round the track, and the CRC is wrong, as on a real drive.
 - **CRC-CCITT**: polynomial **0x1021**, init **0xFFFF**, MSB-first, covering
   **A1 A1 A1 + mark + payload** (i.e. the ID CRC covers `A1 A1 A1 FE C H R N`,
   the data CRC `A1 A1 A1 FB data…`), transmitted big-endian. The preset is
@@ -161,15 +170,15 @@ gap 4b (4E…) to the index
   many sync words the PLL actually delivered.
 - A **header CRC failure** discards the header (the sector may still be
   recovered from revolution 1). A **data CRC failure** keeps the (suspect)
-  payload but flags the sector (§4). A data field running past the end of the
-  bitcell stream (index-torn, single-revolution dump) is discarded.
+  payload but flags the sector (§4).
 
 ---
 
 ## 4. Weak-sector detection (multi-revolution rule)
 
 When the SCP provides ≥ 2 revolutions, every sector is normally seen twice.
-Duplicate sightings are matched by C/H/R/N; the **first** (revolution 0)
+Sightings are matched by C/H/R/N and, where an ID is on the track more than
+once, by angle; the **first** (revolution 0)
 sighting supplies the DSK data. A sector is reported **weak/suspect** when:
 
 - its (first-sighting) **data CRC fails** — reason bit `FLUX_WEAK_CRC`; also
@@ -195,11 +204,10 @@ fit is a **hard error**, never a silent truncation:
 
 | bound | value | rationale |
 |---|---|---|
-| bitcell buffer | 262 144 cells (32 KB packed) | 2 revolutions × ~100 000 cells (200 ms at 500 kbit/s) + CPC speed tolerance |
+| bitcell buffer | 393 216 cells (48 KB packed) | 2 revolutions × ~100 000 cells (200 ms at 500 kbit/s), or two long ones holding a size-6 sector |
 | cylinders | ≤ 84 | SCP slot space (168/2); CPC target is 40/42 |
 | sectors/track | ≤ 29 | what a DSK Track-Info block can hold (FDC limit) |
-| sector size | N ≤ 5 (4 096 B) | larger N cannot fit a DD track |
-| track payload | ≤ 8 192 B | a DD revolution carries ~6 250 raw bytes |
+| track payload | ≤ 32 768 B | a DD revolution carries ~6 250 raw bytes, but a size-6 sector alone is 8 192 |
 
 Error codes (negative returns of `flux_scp_to_dsk`, defined in `flux.h`):
 not-SCP, unsupported geometry, file truncated (any offset/length outside the
@@ -225,7 +233,7 @@ are padded to a 256-byte boundary (required by the extended format's size
 table; harmless in the standard one).
 
 - If **every** track block has the same size and **every** sector the same
-  size code → **standard** DSK (`"MV - CPC"`, global track-size word, per-track
+  size code (at most 5) → **standard** DSK (`"MV - CPC"`, global track-size word, per-track
   size table zeroed, per-sector stored-length fields zeroed — both unused in
   the standard format).
 - Otherwise → **extended** DSK (`"EXTENDED"`, per-track size table = block
@@ -250,13 +258,19 @@ enabling primitives (in `src/hw/flux.h`, same pure/heap-free contract):
   through instead of the synthesized System 34 layout the DSK path uses.
   An absent/unformatted cylinder decodes to `count = 0` (success: a head over
   nothing reads nothing); `rev` reduces modulo the capture count (the platter
-  keeps turning; the captures repeat).
+  keeps turning; the captures repeat). A sector that crosses the index at the
+  end of the last captured revolution comes from the revolution before, because
+  what follows the last one is not in the file.
+- `flux_track_bits` — one revolution's bitcells through the same PLL (the HFE
+  export writes these).
+- `flux_read_from_mark` — the bytes from a data field on without looking for
+  another mark: data, CRC, gap and what comes next (READ TRACK).
 
 **The FDC integration this feeds** (the remaining Stage 3 work):
 `fdc_attach_flux(dev, scp, len)` keeps the SCP as the media backend; on every
 head-settle (seek/recalibrate completion) the FDC decodes the track under the
 head into a fixed in-state cache — one `FluxTrack` + payload **per captured
-revolution** (2 revs × 8 KB bounds it). READ ID / READ DATA then schedule by
+revolution** (2 revs × 32 KB bounds it). READ ID / READ DATA then schedule by
 the cached angular positions exactly as today, but serve data from the cache of
 `(rotation count) mod (captured revolutions)` — the revolution physically
 passing the head. **Weak/fuzzy bits therefore emerge with no special casing**:

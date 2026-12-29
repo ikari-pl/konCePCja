@@ -67,10 +67,10 @@ answers e.g. `&3F00`). The latched byte is `11 bbb ccc`:
   expansion provides pages 4–7. Up to 8 banks = 512K.
 
 - **Yarek 4MB scheme** (expansions > 512K): the bank number grows to 6 bits — the
-  high 3 bits come from the **inverted address bits A13..A11 of the banking write**
-  (`ext = (~addr>>11) & 7`). The standard port `&7Fxx` has A13..A11 = 111 → ext 0,
-  so plain software is untouched; writing via `&77xx`, `&6Fxx`, … reaches banks
-  8–63. `bank = (ext << 3) | bbb`, 64 × 64K = 4 MB.
+  high 3 bits come from the **inverted address bits A10..A8 of the banking write**
+  (`ext = (~addr>>8) & 7`). The standard port `&7Fxx` has A10..A8 = 111 → ext 0,
+  so plain software is untouched; writing via `&7Exx`, `&7Dxx`, … `&78xx` reaches
+  banks 8–63. `bank = (ext << 3) | bbb`, 64 × 64K = 4 MB.
 
 Rules mirrored from the reference implementation:
 - **No expansion attached → banking inert** (config forced 0).
@@ -97,6 +97,9 @@ byte is the **ROM number** (0..255):
 - ROM 0 = onboard **BASIC** (the built-in upper ROM).
 - ROM 7 = conventionally **AMSDOS** (lives on the disc interface).
 - Other numbers = expansion ROM boards.
+- On a Plus the number also maps to a cartridge page, but a board fitted for that
+  number wins (it asserts /ROMDIS). The bundled `amsdos.rom` is not fitted on a
+  Plus: the cartridge's page 3 is its AMSDOS.
 - Selecting an **unpopulated** number: no board claims the select, so the internal
   BASIC ROM answers — the fallback is BASIC, not open bus.
 

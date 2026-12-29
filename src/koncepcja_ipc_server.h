@@ -118,6 +118,9 @@ class KoncepcjaIpcServer {
 
  private:
   void run();
+  // handle_command() for a client's line, once the start is over
+  // (ipc_hold_commands()).
+  std::string dispatch(const std::string& line) const;
   void execute_event_command(const std::string& cmd) const;
 
   std::atomic<bool> running{false};
@@ -219,6 +222,18 @@ void ipc_publish_host_keymap(const std::string& layout,
 // `config get file`.
 void ipc_publish_config_file(const std::string& path);
 
+// How long a command waits for the start to finish before it is refused.
+constexpr std::chrono::milliseconds kIpcStartPatience{10000};
+// Main thread, before the text server starts: the port opens before the
+// configuration is loaded and the machine built, and nothing a command reads
+// may be read beside that. From here on a command waits, up to `patience`,
+// for ipc_release_commands(); then it is refused with ERR 409
+// machine-not-ready. `ping`, `version`, `help` and `commands` read neither
+// and answer at once.
+void ipc_hold_commands(std::chrono::milliseconds patience = kIpcStartPatience);
+// Main thread, once the machine is built, or the --connect session started.
+void ipc_release_commands();
+
 // Main thread, before starting the text server on a local GUI launch only.
 // Window requests can wait up to 3 s for the first publication.
 void ipc_expect_window();
@@ -254,10 +269,13 @@ enum class IpcConfigStatus : uint8_t {
 struct IpcConfigMachine {
   unsigned int model = 0;
   int crtc_type = 0;
-  unsigned int ram_size = 0;
+  unsigned int ram_size = 0;   // in KB, staged by `config set` until a rebuild
+  unsigned int ram_built = 0;  // what the machine has; 0 with none built
   bool silicon_disc = false;
   bool m4board = false;
   int m4_rom_slot = 0;
+  unsigned int stereo_width = 0;
+  unsigned int channel_b = 0;
   // Cut at the size of the array; no terminator.
   std::array<char, 1024> m4_sd_path{};
   size_t m4_sd_path_len = 0;
@@ -287,7 +305,7 @@ enum class IpcConfigHold : uint8_t {
   Caller,  // the caller already holds one, alone (KCPC's CONFIG_SET)
 };
 // Sets `key`. On Ok `note` is what the text IPC adds to its OK ("apply
-// required", "reset required", "applied on next frame", or nothing); on
+// required", "applied on next frame", or nothing); on
 // BadValue it is the reason. `crtc_type` and `silicon_disc` change the
 // machine, so nothing may be clocking it and no other lease holder may be
 // changing or rebuilding it: with IpcConfigHold::Lease that is made sure of
@@ -302,10 +320,22 @@ enum class IpcRebuildResult : uint8_t {
   StillRunning,  // the rebuild started and had not finished 30 s later
   NotIdle,       // refused: the frame runner did not go idle
   Failed,        // `code` is emulator_init()'s
+  ShuttingDown,  // refused: the core is quitting
 };
 // `config apply`: hands the rebuild to the main thread, which commits the
 // staged model, and waits for it. Never rebuilds on the calling thread.
 IpcRebuildResult ipc_config_apply(int& code);
+
+// The main thread's drains (ipc_drain_input()) have ended for good, or run
+// again. Once ended, `config apply` and `config save` are refused at once, so
+// that the main thread can join a server thread that was waiting for one.
+void ipc_main_thread_work_ended();
+void ipc_main_thread_work_begins();
+
+// Why the symbol file at `path` must not be opened: something that is no file
+// (opening a pipe waits for its writer) or a file far too big to be one.
+// Null when it may, a missing file included.
+const char* ipc_symbol_file_refusal(const std::string& path);
 
 // The deadline `wait vbl <n>` gets when the caller gives none: the wait's own
 // nominal length (20ms per blank) plus the 5s every `wait` allows, so a long

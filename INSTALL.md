@@ -1,10 +1,14 @@
+This file is about building konCePCja yourself. Ready-made downloads for all
+three systems are on the
+[releases page](https://github.com/ikari-pl/konCePCja/releases); how to use the
+emulator is in the [manual](https://koncepcja.link/koncepcja_manual.html).
+
 # Prerequisites
 
 You will need the following to successfully compile an executable:
 
-  * MinGW (only for Windows) — via [MSYS2](https://www.msys2.org)
+  * A C++17 compiler: GCC, Clang, or Visual Studio 2022 on Windows
   * [SDL3](https://libsdl.org/) — vendored as a git submodule, or installed via your package manager
-  * [FreeType](https://www.freetype.org/)
   * [zLib](http://www.gzip.org/zlib/)
   * [libPNG](http://libpng.org/pub/png/libpng.html)
   * CMake (to build the vendored SDL3)
@@ -13,10 +17,18 @@ You will need the following to successfully compile an executable:
 
 ## Linux
 
-Install the build dependencies:
+Install the build dependencies (Debian, Ubuntu and relatives; the list is the
+one in `debian/control`). The window, sound and joystick packages matter: SDL
+leaves out, without an error, each kind of sound whose package is missing.
 
 ```
-sudo apt-get install g++ make pkg-config cmake libfreetype6-dev zlib1g-dev libpng-dev libgl-dev
+sudo apt-get install g++ make pkg-config cmake \
+  zlib1g-dev libpng-dev libjpeg-dev libcurl4-openssl-dev \
+  libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+  libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdrm-dev \
+  libgbm-dev libdecor-0-dev libasound2-dev libpulse-dev \
+  libpipewire-0.3-dev libudev-dev libdbus-1-dev
 ```
 
 Clone and build:
@@ -24,10 +36,14 @@ Clone and build:
 ```
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
 cd konCePCja
-cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(nproc) && cmake --install build && cd ../..
+scripts/build-sdl.sh
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig LD_LIBRARY_PATH=vendor/SDL/install/lib make APP_PATH="$PWD" -j$(nproc)
 ./koncepcja
 ```
+
+`scripts/build-sdl.sh` applies the project's fixes to the vendored SDL3
+(`vendor/sdl-patches/`), builds it and installs it in `vendor/SDL/install`,
+where the makefile looks for it.
 
 Or, if your distribution ships `libsdl3-dev` (Ubuntu 25.04+):
 
@@ -39,12 +55,102 @@ make APP_PATH="$PWD" -j$(nproc)
 ### Build options
 
  * `DEBUG=TRUE` or `make debug` — debug build
- * `WITHOUT_GL=TRUE` — build without OpenGL support
+ * `SANITIZE=address,undefined` — a checking build, slower, that stops at memory errors and undefined behaviour (`make SANITIZE=address,undefined test_runner`, then `scripts/unit-test-shards.sh`)
  * `APP_PATH=<path>` — where konCePCja looks for `koncepcja.cfg` at runtime (without this, it uses the current working directory)
+
+### Optional CoPyCat Ultra ports on Linux
+
+Use CMake with the CoPyCat client sources and install the Linux FTDI D3XX
+runtime (`libftd3xx.so`) on the Ultra computer. The default build has no
+CoPyCat dependency. For a graphical build and the hardware-free tests, run
+
+```bash
+# Select the checkout containing the combined FPGA client.
+COPYCAT_REPO="${COPYCAT_REPO:-$PWD/../copycat}"
+cmake -S . -B build -DKONCPC_ULTRA_DIR="$COPYCAT_REPO/sim/host/ultra"
+cmake --build build --target koncepcja test_runner
+build/test_runner --gtest_filter='UltraPorts.*'
+```
+
+Set the FT600 serial number and identify the ports your expansion decodes.
+For example, to read FE22 and FE23 on a card using those addresses, run
+
+```bash
+KONCPC_ULTRA_SERIAL="$SERIAL" KONCPC_ULTRA_IO=FE22,FE23 build/koncepcja
+```
+
+* Give exact four-digit hex addresses separated by commas. The expansion
+  ranges are FA80–FAFF, FB80–FBFF and FC00–FFFF. Built-in ports stay local.
+  Add `KONCPC_ULTRA_WRITE=1` to forward OUT as well. Choose only addresses
+  safe for your connected hardware. Even IN can acknowledge a device.
+* Add `KONCPC_ULTRA_JOY=1` to merge both physical sticks with local inputs
+  on rows 9 and 6 (directions and two fire buttons). For sticks alone, omit
+  the IO and WRITE variables.
+* The emulator requests exclusive access at startup. It checks for virtual
+  expansion conflicts, uses the Faithful tier, and stretches selected Z80
+  cycles with WAIT while the worker waits for USB. This supports individual
+  I/O transactions. Timing-sensitive expansions, DMA, ROM overlays and
+  interrupt delivery are outside this mode.
+* A failed grant, broken USB connection or lost lease disables the bridge.
+  The emulator never retries a failed write. A board reset, device-state
+  restore, session recording or replay also disconnects it. Rebuilding the
+  virtual machine leaves it disconnected. Restart the emulator process
+  to request a new grant. Leave the serial variable unset to run
+  locally.
+
+#### Choosing floppy drives A and B
+
+Set `KONCPC_ULTRA_DRIVE_A` and `KONCPC_ULTRA_DRIVE_B` separately. The
+mapping lasts for one process. Without either selector the normal image
+slots work as before.
+
+| Value | What the guest sees |
+|---|---|
+| `ds0` | Internal TEAC on DS0 |
+| `ds1` | External drive on DS1, including a Gotek presenting a floppy interface |
+| `image` | The usual file slot. Explicit `image` on B also enables HFE and SCP on B |
+| `none` | Empty drive that rejects image insertion |
+
+Each physical drive can be mapped to either letter, once. File arguments
+go to available image slots in A, B order. For an internal A and a local
+B image, then for a local A image and external B, use
+
+```bash
+KONCPC_ULTRA_SERIAL="$SERIAL" KONCPC_ULTRA_DRIVE_A=ds0 \
+  KONCPC_ULTRA_DRIVE_B=image build/koncepcja game.hfe
+KONCPC_ULTRA_SERIAL="$SERIAL" KONCPC_ULTRA_DRIVE_A=image \
+  KONCPC_ULTRA_DRIVE_B=ds1 build/koncepcja utility.dsk
+```
+
+A physical drive needs the active Max floppy controller. If selection
+fails or USB disconnects, its slot stays unavailable. Image-only operation
+needs no serial number. Flux images retain the decoder's side-0 limit.
+As on A, a writable flux image on B uses a DSK overlay and preserves
+unwritten tracks. The image save checks still apply.
+
+**Physical writes and formatting are off by default.** To allow CPC code
+to modify a real disk or the image selected on a Gotek, set
+`KONCPC_ULTRA_DISK_WRITE_A=1` or `KONCPC_ULTRA_DISK_WRITE_B=1` for the
+corresponding logical drive. This also requires a write-capable FPGA and
+writable media. Every program running on the CPC can then overwrite that
+drive. The expansion port WRITE switch is independent.
+
+Use CPC software for physical I/O. The 765 handles READ ID, READ DATA,
+WRITE DATA and FORMAT TRACK for standard 250 kbit/s MFM disks with
+512-byte sectors on cylinders 0–79. Format takes 1–10 sector IDs in
+physical track order, with the selected cylinder and head. FM, deleted
+commands, SCAN, READ TRACK, multi-track rollover and arbitrary layouts
+are unsupported on physical drives. USB latency pauses emulated time at
+sector boundaries. Motor-off deselects the drive immediately and two
+seconds of inactivity also power it down.
+
+`disk status A` and `disk status B` report the attached backend over IPC.
+The host's image tools cannot modify a physical drive. See
+[the IPC commands](docs/ipc-protocol.md) for image operations.
 
 ### Ready-made Linux packages
 
-Every release carries these Linux files (see the README's *From releases*
+Every release carries these Linux files (see the README's *Installation*
 for which one to pick):
 
 | File | What it is | Runs on |
@@ -105,7 +211,7 @@ redistributing them.
 Install dependencies via Homebrew:
 
 ```
-brew install freetype zlib libpng cmake
+brew install zlib libpng cmake
 ```
 
 Clone and build:
@@ -114,7 +220,7 @@ Clone and build:
 git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
 cd konCePCja
 scripts/build-macos-deps.sh
-cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j$(sysctl -n hw.ncpu) && cmake --install build && cd ../..
+scripts/build-sdl.sh
 make ARCH=macos APP_PATH="$PWD" -j$(sysctl -n hw.ncpu)
 ./koncepcja
 ```
@@ -125,13 +231,21 @@ To build a `.dmg` bundle:
 make ARCH=macos macos_bundle
 ```
 
+The image's designed window needs Python 3.11 or later as `python3`, and the
+first build downloads a small tool from PyPI. `KONCPC_DMG_PLAIN=1` in front of
+the command needs neither and leaves the background out.
+
 The build targets macOS 13 (Ventura) and later: the makefile exports
 `MACOSX_DEPLOYMENT_TARGET=13.0` (override it on the `make` line) and the
-bundle's `LSMinimumSystemVersion` is read back from the binary. Build SDL3
-with the same `CMAKE_OSX_DEPLOYMENT_TARGET`, as above: every library in the
-bundle must run on that version too, and
+bundle's `LSMinimumSystemVersion` is read back from the binary.
+`scripts/build-sdl.sh` builds SDL3 for the same variable's version: every
+library in the bundle must run on that version too, and
 `test/integrated/macos_package_smoke.sh` fails a disk image that holds one
 built for a newer macOS.
+
+The build is for the kind of Mac it runs on: the released app is for Apple
+Silicon only, and the same steps on an Intel Mac make an Intel program (not
+tested by the project).
 
 `scripts/build-macos-deps.sh` builds the two image libraries the app links,
 libpng and libjpeg-turbo, from pinned and checksummed release tarballs, static
@@ -140,15 +254,38 @@ directory is there the makefile links them from it instead of Homebrew's
 (which are built for the macOS that installed them, and would stop the bundle
 loading on 13). Without it a development build uses Homebrew's libpng and
 jpeg-turbo; a release build (`KONCPC_RELEASE_BUILD=1`) stops and names the
-script. zlib and libcurl are macOS's own; FreeType is not linked on macOS.
+script. zlib and libcurl are macOS's own.
 
-## Windows (MSYS2)
+## Windows (Visual Studio)
 
-Download and install [MSYS2](https://www.msys2.org). Open the **MINGW64** shell and install dependencies:
+This is how the released program is built (`.github/workflows/msvc.yml`). You
+need Visual Studio 2022 with "Desktop development with C++", which brings CMake
+and Git, and [vcpkg](https://learn.microsoft.com/vcpkg/get_started/get-started),
+which builds the libraries listed in `vcpkg.json`. In a "Developer PowerShell
+for VS 2022", with `VCPKG_ROOT` set to your vcpkg folder:
+
+```
+git clone --recurse-submodules https://github.com/ikari-pl/konCePCja.git
+cd konCePCja
+cmake -B build -G "Visual Studio 17 2022" -A x64 -DWITH_JPEG=ON `
+  "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+  -DVCPKG_TARGET_TRIPLET=x64-windows-static
+cmake --build build --config Release --target koncepcja
+build\Release\koncepcja.exe
+```
+
+For the other two: `-A Win32` with `x86-windows-static`, or `-A ARM64` with
+`arm64-windows-static`. CMake patches and builds SDL3 itself.
+
+## Windows (MSYS2, not tested)
+
+The makefile also has a MinGW build. The project's automatic builds do not cover
+it, so it may need fixing. Install [MSYS2](https://www.msys2.org), open the
+**MINGW64** shell and install the dependencies:
 
 ```
 pacman -S git make zip mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake \
-  mingw-w64-x86_64-freetype mingw-w64-x86_64-libpng mingw-w64-x86_64-zlib \
+  mingw-w64-x86_64-libpng mingw-w64-x86_64-zlib \
   mingw-w64-x86_64-pkg-config mingw-w64-x86_64-sdl3
 ```
 
@@ -165,9 +302,9 @@ For 32-bit (i686), SDL3 must be built from source as there is no MSYS2 package:
 
 ```
 # In a MINGW32 shell
-pacman -S mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-freetype \
+pacman -S mingw-w64-i686-gcc mingw-w64-i686-cmake \
   mingw-w64-i686-libpng mingw-w64-i686-zlib mingw-w64-i686-pkg-config
-cd vendor/SDL && cmake -B build -G "MSYS Makefiles" -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=$(pwd)/install && cmake --build build -j4 && cmake --install build && cd ../..
+scripts/build-sdl.sh -G "MSYS Makefiles"
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig make ARCH=win32 -j4
 ```
 
@@ -179,14 +316,12 @@ CAPS/IPF library that older versions needed is no longer used.
 
 # Using the emulator
 
-Press **F1** for the main menu. The *About* section lists keyboard shortcuts.
+Press **F1** for the main menu.
 
 Command line flags: `koncepcja --help`
 
-From the F1 menu, use **Load/Save** to:
- - Load a disk, tape, cartridge or snapshot image
- - Insert a new (empty) disk
- - Save a disk or emulator snapshot
+The **Media** menu loads discs, tapes, cartridges and snapshots, makes a new
+empty disc, and saves discs and snapshots.
 
 By default konCePCja emulates a CPC 6128. To see what is on a disk loaded in drive A, type `cat`. To start a program, type `run"program`.
 

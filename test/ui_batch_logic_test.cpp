@@ -5,6 +5,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <iterator>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -35,6 +39,22 @@ TEST(DebugStepControls, RunPauseSaysWhatAClickWillDo) {
   EXPECT_STREQ("Pause", running.run_pause_label);
   EXPECT_STREQ("Resume",
                debug_step_controls(true, false, false).run_pause_label);
+}
+
+TEST(DebugStepControls, AGreyedOutStepSaysToPauseFirst) {
+  auto const says_pause = [](const char* tooltip) {
+    return std::string(tooltip).find("Pause first (F5)") != std::string::npos;
+  };
+  DebugStepControls const running = debug_step_controls(false, false, true);
+  DebugStepControls const paused = debug_step_controls(true, false, true);
+  DebugStepControls const walking = debug_step_controls(false, true, true);
+  for (auto const tooltip : {&DebugStepControls::step_in_tooltip,
+                             &DebugStepControls::step_over_tooltip,
+                             &DebugStepControls::step_out_tooltip}) {
+    EXPECT_TRUE(says_pause(running.*tooltip));
+    EXPECT_FALSE(says_pause(paused.*tooltip));
+    EXPECT_FALSE(says_pause(walking.*tooltip)) << "the walk ends on its own";
+  }
 }
 
 TEST(DebugStepControls, CompactLabelsForTheDisassemblyMenuBar) {
@@ -93,6 +113,16 @@ TEST(DiscToolsListing, NeverListedIsAlwaysStale) {
   DiscToolsMediaKey const never{-1, 0};
   EXPECT_TRUE(disc_tools_listing_stale(never, {0, 0}));
   EXPECT_TRUE(disc_tools_listing_stale(never, {1, 0}));
+}
+
+// ── ASIC sprites ─────────────────────────────────────────────────────────────
+
+TEST(AsicSprites, AreDrawnWhenTheyHaveASizeBothWays) {
+  EXPECT_FALSE(asic_sprite_drawn(0, 0));
+  EXPECT_FALSE(asic_sprite_drawn(1, 0));
+  EXPECT_FALSE(asic_sprite_drawn(0, 4));
+  EXPECT_TRUE(asic_sprite_drawn(1, 1));
+  EXPECT_TRUE(asic_sprite_drawn(4, 2));
 }
 
 // ── Toast placement ─────────────────────────────────────────────────────────
@@ -160,6 +190,19 @@ TEST(OptionsButtonRow, TooltipsSaySaveWritesTheFileAndApplyDoesNot) {
   EXPECT_NE(std::string::npos, save.find("config file"));
 }
 
+TEST(TextSize, APercentageBetweenTwoSizesShowsTheNearest) {
+  EXPECT_EQ("100%", text_size_label(text_size_index(100)));
+  EXPECT_EQ("125%", text_size_label(text_size_index(130)));
+  EXPECT_EQ("200%", text_size_label(text_size_index(200)));
+}
+
+TEST(DevToolsConfinedHint, OnlyWaylandKeepsTheWindowsInside) {
+  EXPECT_NE(nullptr, devtools_confined_hint("wayland"));
+  EXPECT_EQ(nullptr, devtools_confined_hint("x11"));
+  EXPECT_EQ(nullptr, devtools_confined_hint("cocoa"));
+  EXPECT_EQ(nullptr, devtools_confined_hint(nullptr));
+}
+
 TEST(OptionsRevertPlan, CancelResizesTheWindowBackWhenScaleWasPreviewed) {
   OptionsRevertPlan const plan =
       options_revert_plan(3, 1, 1, 1, "keymap_us.map", "keymap_us.map");
@@ -199,8 +242,9 @@ TEST(OptionsRevertPlan, StyleAndKeymapPreviewsAreUndoneToo) {
 // on the main thread while Settings is open (a check's time, a skip, a
 // consent answer), and the snapshot taken when Settings opened is older.
 TEST(OptionsRevertSettings, KeepsTheLiveUpdateSettings) {
-  t_CPC live;
-  t_CPC saved;
+  // static, so zeroed first, as the program's own settings are.
+  static t_CPC live;
+  static t_CPC saved;
   saved.model = 2;
   saved.updates = {update::Consent::NotAsked, "", 100, 1};
   live.model = 3;  // an edit Cancel must undo
@@ -213,4 +257,53 @@ TEST(OptionsRevertSettings, KeepsTheLiveUpdateSettings) {
   EXPECT_EQ("6.11.0", live.updates.skipped);
   EXPECT_EQ(int64_t{200}, live.updates.last_check);
   EXPECT_EQ(2, live.updates.launches);
+}
+
+// Settings copies the whole t_CPC, also one that was never a global: none of
+// it may be whatever the memory held.
+TEST(OptionsRevertSettings, ANewCpcHoldsNoLeftovers) {
+  alignas(t_CPC) unsigned char memory[sizeof(t_CPC)];
+  std::fill(std::begin(memory), std::end(memory), std::uint8_t{0xAA});
+  t_CPC* const cpc = new (memory) t_CPC;
+  EXPECT_EQ(0u, cpc->model);
+  EXPECT_FALSE(cpc->phazer_pressed);
+  EXPECT_FALSE(cpc->snd_ready);
+  EXPECT_EQ(0u, cpc->driveA.zip_index);
+  EXPECT_EQ(nullptr, cpc->InputMapper);
+  cpc->~t_CPC();
+}
+
+// The rest of the program goes on while Settings is open. What it changed is
+// not an edit to undo.
+TEST(OptionsRevertSettings, UndoesEditsAndLeavesTheRestOfTheMachineAlone) {
+  t_CPC saved;
+  saved.model = 2;
+  saved.scr_tube = 0;
+  saved.crtc_type = -1;
+  saved.joysticks = 1;
+  t_CPC live = saved;
+  EXPECT_EQ(100u, live.snd_stereo_width) << "a machine with no config";
+  live.snd_stereo_width = 0;
+  live.snd_channel_b = 50;
+  live.model = 3;
+  live.scr_tube = 1;
+  live.crtc_type = 2;
+  live.joysticks = 0;
+  live.paused = !saved.paused;
+  live.driveB.file = "new.dsk";
+  live.rom_file[5] = "new.rom";
+  live.mru_snaps = {"new.sna"};
+
+  options_revert_settings(live, saved);
+
+  EXPECT_EQ(2u, live.model);
+  EXPECT_EQ(0u, live.scr_tube);
+  EXPECT_EQ(-1, live.crtc_type);
+  EXPECT_EQ(1, live.joysticks);
+  EXPECT_EQ(100u, live.snd_stereo_width);
+  EXPECT_EQ(100u, live.snd_channel_b);
+  EXPECT_NE(saved.paused, live.paused);
+  EXPECT_EQ("new.dsk", live.driveB.file);
+  EXPECT_EQ("new.rom", live.rom_file[5]) << "the window restores slots itself";
+  EXPECT_EQ(std::vector<std::string>{"new.sna"}, live.mru_snaps);
 }

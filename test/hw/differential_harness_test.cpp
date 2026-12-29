@@ -65,6 +65,15 @@ std::string diverged_devices(const subcycle::Machine& lhs,
   return out;
 }
 
+bool compares_device(const subcycle::Machine& machine,
+                     const std::string& name) {
+  for (const diffharness::NamedDevice& item :
+       diffharness::board_devices(machine)) {
+    if (item.name == name) return true;
+  }
+  return false;
+}
+
 // Feed one frame's worth of "no keys pressed" (every CPC matrix row released),
 // exactly as the GUI does each frame. Kept out of the test body to remove a
 // nesting level from its cognitive complexity.
@@ -204,8 +213,8 @@ TEST(DifferentialHarness, FaithfulMatchesWakeTier) {
 // the two extra devices' logical state. This is the guard for beads-ymdj: the
 // contract is what stops the plotter dragging the whole machine to Faithful
 // (and thence onto E-cores at ~18 FPS). Cold-boot exercises the QUIET path (the
-// pair idle end-to-end); the active bit-shifting path is covered by the
-// machine-level serial-pair tests.
+// pair idle end-to-end); the active bit-shifting path is compared with
+// Faithful in serial_pair_machine_test.cpp.
 TEST(DifferentialHarness, FaithfulMatchesWakeTier_SerialPlotter) {
   std::vector<uint8_t> rom = load_system_rom();
   if (rom.size() < 0x8000)
@@ -221,6 +230,8 @@ TEST(DifferentialHarness, FaithfulMatchesWakeTier_SerialPlotter) {
   wake.set_wake(true);
   ASSERT_TRUE(wake.wake_active())
       << "serial+plotter carry a wake contract now; wake must not degrade";
+  EXPECT_TRUE(compares_device(faithful, "rs232"));
+  EXPECT_TRUE(compares_device(faithful, faithful.plotter()->name));
 
   constexpr int kFrames = 120;
   for (int frame = 0; frame < kFrames; ++frame) {

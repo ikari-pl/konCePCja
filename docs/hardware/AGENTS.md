@@ -12,6 +12,7 @@ One specification per chip, board or medium format that the emulator models. Two
 | `z80.md` | Implementation reference for the Z80 as a cycle-stepped Device: machine cycles, flags, MEMPTR/Q, interrupts. Code: `src/hw/z80.*`. |
 | `crtc-device.md`, `gate-array-device.md`, `ppi-device.md`, `psg-device.md`, `memory-device.md`, `video-device.md`, `asic-device.md` | Device specs for the core chips. Code: `src/hw/{crtc,gate_array,ppi,psg,memory,video,asic}.*`. |
 | `crtc.md`, `gate-array.md`, `floppy-disc-system.md` | Real-hardware references for the CRTC, Gate Array and disc subsystem. |
+| `gx4000-measurements.md` | What the hardware runs cited in the code as HW-nn showed. |
 | `fdc-device.md` | The uPD765A FDC Device, including the mechanical event ring (`fdc_drain_events`). Code: `src/hw/fdc.*`. |
 | `flux-media.md`, `flux-formats-feasibility.md`, `flux-ingestion-contract.md`, `hfe-format.md`, `kryoflux-stream-format.md`, `gw-protocol-notes.md` | Flux-level disc media: SCP container, PLL, MFM decode, HFE and KryoFlux formats, Greaseweazle protocol. Code: `src/hw/flux.*`, `src/hw/a2r.*`. |
 | `ipf-format.md`, `ipf-decoder-contract.md`, `ipf-decoder-cleanroom-research.md` | The clean-room IPF decoder: format, the interface it must keep, and research notes. The contract is derived from `src/ipf.cpp` and `src/ipf.h`. |

@@ -221,6 +221,21 @@ TEST(KryoFluxStream, MidBufferIndexSplit) {
   EXPECT_EQ(trk.revs[1].duration_25ns, 280u);
 }
 
+// Index blocks that jump back and forth over the same flux give it once.
+TEST(KryoFluxStream, FluxIsNotRepeatedForIndicesThatGoBack) {
+  std::vector<uint8_t> s;
+  put_kfinfo_sck(s, "sck=40000000");
+  for (int i = 0; i < 6; ++i) s.push_back(0x64);
+  for (int i = 0; i < 4; ++i) {
+    put_index(s, 0, 0);
+    put_index(s, 6, 0);
+  }
+  put_eof(s);
+  KryoFluxTrack trk;
+  ASSERT_EQ(kryoflux_decode_stream(s.data(), s.size(), trk), 0);
+  EXPECT_EQ(trk.revs.size(), 1u);
+}
+
 // ===========================================================================
 // 4. Multi-track assembly: two per-track streams -> one SCP with both tracks
 //    at their cyl*2+side slots, normalized to the shared revolution count.

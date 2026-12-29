@@ -275,7 +275,7 @@ class DebugTarget final : public dbg::IDebugTarget, public SessionService {
   void del_symbol(const std::string& name) override;
   // SYM_LOAD of the path made absolute here: the core's working directory
   // is not this process's.
-  void load_symbols(const std::string& path) override;
+  bool load_symbols(const std::string& path, std::string& result) override;
   // Writes the copy of the core's table this frontend shows.
   bool save_symbols(const std::string& path) override;
   const char* symbols_status() const override;

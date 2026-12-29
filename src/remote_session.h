@@ -126,6 +126,8 @@ struct Status {
   // both held, in the scope that opened the ring; set false under mutex_,
   // with frame_mutex_ too wherever the ring could still be open (a close,
   // the pump finding it unreadable). So it never says open after a close.
+  // It changes in the same hold of mutex_ as `why`: a copy never has a ring
+  // beside the reason there was none, nor a connected core with neither.
   bool ring = false;
   std::uint32_t core_pid = 0;
   std::string server_version;
@@ -137,17 +139,23 @@ struct Status {
   std::uint64_t seq = 0;         // the ring sequence number of the shown frame
   std::uint32_t interval = 0;    // the EVT_FRAME interval subscribed with
   int failures = 0;              // attempts failed since the last connection
+  bool ever_connected = false;   // a core answered on this port before
   std::uint64_t run_events = 0;  // EVT_STOPPED/EVT_RESUMED seen, all time
   std::uint64_t input_sent = 0;  // input requests the core took, all time
   std::uint64_t input_dropped = 0;  // input not sent (see "Input"), all time
   DropReason last_drop = DropReason::kNone;  // why input was last dropped
-  std::string why;  // why the link is down, or the last refusal
+  // Why the link is down, why there is no ring, or the last refusal. With
+  // `ring` set it can only be a refusal made since the ring opened.
+  std::string why;
 
   bool is_controller() const {
     return link == Link::kConnected && client_id != 0 &&
            controller == client_id;
   }
 };
+
+// What to tell the user while the link is down.
+std::string link_down_text(const Status& status);
 
 // Requests the session runs on its own thread.
 enum class Command : std::uint8_t {
@@ -246,7 +254,8 @@ struct Options {
   // How much input may wait for the session thread (see "Input").
   std::size_t max_queued_input = 256;
   // Told, on the session thread, when input already queued is given up (a
-  // paste cut short). May be empty.
+  // paste cut short), and when a reconnect found another core on the port.
+  // May be empty.
   std::function<void(const std::string&)> notice;
   // Tests only: called on the session thread right after a reply that
   // carries the run state (RUN_STATE, PAUSE, RUN) and before the session
@@ -319,8 +328,10 @@ class Session {
   // `why` says why the link went down, when it does.
   bool connect_once(std::string& why);
   void serve(std::string& why);
-  // FB_INFO and the ring's mapping; true when the ring is open. `attempts`
-  // bounds the waits for a ring the core is still laying out.
+  // FB_INFO and the ring's mapping; true when the ring opened, and status_
+  // has said so, with an empty `why`. The caller writes neither then: the
+  // pump may have closed the ring and said why since. `attempts` bounds the
+  // waits for a ring the core is still laying out.
   bool open_ring(int attempts, std::string& why);
   // While connected without a ring: try again, at most every ring_retry_ms.
   void retry_ring();
@@ -350,6 +361,7 @@ class Session {
   // replayed over it (mutex_ held).
   void rebuild_shadow_locked();
   void finish_jobs(const kcpc::Result& why);
+  // Closes the ring and says that the link is down, and why, in one step.
   void set_down(const std::string& why);
   void on_event(const kcpc::ClientEvent& event);
   bool wait_or_stop(int ms);

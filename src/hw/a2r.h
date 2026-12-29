@@ -6,9 +6,10 @@
  * emit an SCP byte image that flux_scp_* consumes unchanged.
  *
  * Only side-0 timing captures are emitted (the decoder is side-0 only). A2R's
- * tick is 125 ns; we set the SCP resolution byte to 4 (25 ns * (4+1) = 125 ns)
- * so the flux values copy across without rescaling and the decoder's nominal
- * half-cell (80/(res+1) = 16 ticks = 2 us) is physically correct for DD.
+ * tick is in the file (RWCP resolution, in ps). A whole multiple of 25 ns goes
+ * into the SCP resolution byte (125 ns = 4) and the flux values copy across;
+ * any other tick, such as Applesauce's default 62.5 ns, is converted to 25 ns
+ * ticks.
  *
  * This is a container transcode, NOT an encoding conversion: an Apple-GCR A2R
  * transcodes fine but still won't decode (the MFM decoder finds no sectors).
@@ -22,7 +23,8 @@
 
 enum : std::int8_t {
   A2R_E_NOT_A2R = -1,     /* missing "A2R3" signature                        */
-  A2R_E_UNSUPPORTED = -2, /* A2R2/STRM or a non-timing (bit) capture only    */
+  A2R_E_UNSUPPORTED = -2, /* A2R2/STRM, a non-timing (bit) capture only, or a
+                           * tick length MFM cannot be read at               */
   A2R_E_TRUNCATED = -3,   /* a chunk / capture entry runs past the buffer    */
   A2R_E_NO_FLUX = -4,     /* no usable side-0 timing capture found           */
 };

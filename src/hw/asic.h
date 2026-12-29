@@ -1,13 +1,11 @@
 /* asic.h — the Amstrad Plus / 6128+ ASIC as a Device. THE SPEC:
  * docs/hardware/asic-device.md. A chipset variant selected on model=3: the
  * classic GA/CRTC/video Devices enter Plus mode and this Device owns the
- * Plus-only state that has no classic analog. INCREMENT 1: the register-page
- * control plane — the unlock knock FSM and the &4000-&7FFF register-page
- * overlay. INCREMENT 1-A: the register decode — sprites (16×16 4-bit pixels +
- * X/Y/magnification attributes), the 32-entry 12-bit palette, and the DMA
- * channel registers (source, prescaler, enable) parsed into structured state.
- * The DMA sequencer, sprite compositing and 12-bit palette rendering consume
- * this state in later increments (video seam, DMA sound).
+ * Plus-only state that has no classic analog: the unlock knock, the register
+ * page at &4000-&7FFF (sprites, 12-bit palette, scroll, split screen, raster
+ * line, DMA channels), the DMA sound sequencer and the raster and DMA
+ * interrupts with their vector. The video Device draws the sprites and the
+ * palette, and the CRTC takes the split and the vertical scroll from here.
  *
  * The register page uses the memory Device's /RAMDIS overlay and one-tick
  * write latch (memory-device.md §4b). DMA reads through DmaBus and claims
@@ -47,13 +45,18 @@ void asic_set_dma_psg_restore(int on);
 /* A C header: a C enum cannot name its underlying type. */
 // NOLINTNEXTLINE(performance-enum-size)
 enum {
-  ASIC_PLUS_CHUNK_SIZE = 0x8F8,     /* the whole chunk payload */
+  ASIC_PLUS_CHUNK_SIZE = 0x8F8,        /* the whole chunk payload */
+  ASIC_PLUS_CHUNK_IVR = 0x8C5,         /* &6805, the interrupt vector */
+  ASIC_PLUS_CHUNK_RMR2_WINAPE = 0x8C6, /* where WinAPE keeps RMR2 instead */
   ASIC_PLUS_CHUNK_RMR2 = 0x8F5,     /* RMR2 as last written (caller-filled) */
   ASIC_PLUS_CHUNK_UNLOCKED = 0x8F6, /* 1 = the register page is unlocked */
   ASIC_PLUS_CHUNK_LOCKPOS = 0x8F7   /* the unlock sequence position */
 };
 void asic_plus_chunk_save(const Device* dev, uint8_t* p);
 void asic_plus_chunk_load(const Device* dev, const uint8_t* p);
+/* The RMR2 a chunk holds, from whichever of the two places it is in; 0 when
+ * neither byte is an RMR2 write. */
+uint8_t asic_plus_chunk_rmr2(const uint8_t* p);
 void asic_set_locked(const Device* dev, int locked);
 int asic_page_on(const Device* dev);
 Device asic_init(void* storage);
@@ -75,6 +78,8 @@ void asic_set_plugged(const Device* dev, int on);
 /* Is the video half live (the ASIC is plugged: model 3)? Gates the Plus path.
  */
 int asic_vid_active(const Device* dev);
+/* Is the ASIC on the board (a Plus)? */
+int asic_plugged(const Device* dev);
 
 /* Is the register page unlocked? (Plus cartridge RMR2 low-ROM remap is live
  * only once the firmware knocks the ASIC open.) Read by the memory Device. */
@@ -108,7 +113,7 @@ uint16_t asic_vid_palette(const Device* dev, int index);
  * palette incl. classic-ink snoops, scroll/config) — monotonic within a
  * session, re-keyed past all seen values by load. Equal generations imply a
  * byte-identical snapshot, so the video device may skip its per-line
- * re-read (F8 R17). */
+ * re-read. */
 uint32_t asic_vid_gen(const Device* dev);
 /* The pixel (0..15) of the on-screen character a palette write shows from;
  * 16 = unknown. */
@@ -159,9 +164,9 @@ void asic_dma_debug(const Device* dev, int ch, uint16_t* loop_addr,
 void asic_dma_regs(const Device* dev, int ch, uint16_t* source,
                    uint8_t* prescaler, uint8_t* enabled);
 
-/* --- Fast-tier batch seam (asic-device.md §batch, plan §4.8) ---
+/* --- Fast-tier batch seam (asic-device.md, "Batch contract") ---
  *
- * F7 scope: the register page, PRI, split/scroll/palette/sprites and the
+ * The register page, PRI, split/scroll/palette/sprites and the
  * unlock knock run under the Fast tier as events; the DMA sound sequencer
  * does NOT (it runs cycle by cycle beside the CPU and claims the AY bus) —
  * frames with a DMA channel enabled run on the per-cycle tiers, and a
@@ -185,12 +190,13 @@ int asic_fast_mem_read(const Device* dev, uint16_t addr, uint8_t* out);
 int asic_fast_mem_write(const Device* dev, uint16_t addr, uint8_t val,
                         int phase);
 /* Nonzero when the register page would claim &4000-&7FFF accesses right now
- * (plugged, unlocked, paged in) — the cheap pre-test the Fast tier's write
- * filter uses before deciding whether a write needs render catch-up. */
+ * (plugged and paged in, locked or not) — the cheap pre-test the Fast tier's
+ * write filter uses before deciding whether a write needs render catch-up. */
 int asic_page_armed(const Device* dev);
-/* HSYNC begins on frame scanline `line`: fires the programmable raster
- * interrupt when that is its line, as asic_irq does per cycle. */
-void asic_batch_hsync_rise(const Device* dev, uint16_t line);
+/* Raise the raster source (vector IVR | 6, DCSR bit 7): for the Fast tier as
+ * HSYNC begins on the programmed line, and for the Gate Array, which hands its
+ * 52-line interrupt over at the acknowledge. Does nothing when unplugged. */
+void asic_raster_request(const Device* dev);
 /* Current INT assertion (PRI or a DMA channel flag). */
 int asic_irq_asserted(const Device* dev);
 /* The CPU's interrupt acknowledge: returns the IM2 vector the ASIC drives

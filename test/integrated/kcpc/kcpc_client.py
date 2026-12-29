@@ -1245,7 +1245,17 @@ class KcpcClient:
     def media_eject(self, slot: int) -> int:
         """Controller only. A disc with unsaved writes is written back to
         its file first. Returns the slot's generation."""
-        return self.request(OP_MEDIA_EJECT, struct.pack('<B3x', slot)).u64()
+        return self.media_eject_report(slot)[0]
+
+    def media_eject_report(self, slot: int) -> Tuple[int, bool, str]:
+        """media_eject(), with where the disc's unsaved writes went:
+        (generation, True when no file took them, the file that has them
+        when it is not the disc's own)."""
+        fields = self.request(OP_MEDIA_EJECT, struct.pack('<B3x', slot))
+        generation = fields.u64()
+        flags = fields.u8()
+        fields.skip(3)
+        return generation, bool(flags & 1), fields.string()
 
     def media_info(self, slot: int) -> MediaInfo:
         return MediaInfo.read(self.request(OP_MEDIA_INFO,
@@ -1344,11 +1354,13 @@ class KcpcClient:
         """Release every key of the matrix, whoever pressed it."""
         self.request(OP_KEYS_RELEASE)
 
-    def text(self, text: str) -> int:
+    def text(self, text: str, replace: bool = False) -> int:
         """Type `text` through the AutoTypeQueue (`~RETURN~` and the other
         tokens of the text IPC's `input type`). Returns how many key actions
-        are now queued; the typing itself takes emulated time."""
-        return self.request(OP_TEXT, pack_str(text)).u32()
+        are now queued; the typing itself takes emulated time. `replace`
+        drops what was queued before, whoever queued it."""
+        flags = b'\x01' if replace else b''
+        return self.request(OP_TEXT, pack_str(text) + flags).u32()
 
     def mouse(self, dx: int = 0, dy: int = 0,
               buttons: Optional[int] = None) -> None:

@@ -2,9 +2,12 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <fstream>
 #include <set>
 #include <string>
+#include <thread>
+#include <vector>
 
 // Access the cc_* arrays from z80.cpp for cross-checking
 // These are defined static in z80.cpp, so we need to replicate them here
@@ -18,6 +21,30 @@ TEST(Z80OpcodeTable, Init) {
   z80_opcode_table_init();
   // Should be idempotent
   z80_opcode_table_init();
+}
+
+// The IPC server and the DevTools may both be the first to need the maps. Only
+// the first test to ask in a process can catch a race, and only sometimes:
+// run it alone, under ThreadSanitizer, to be sure (SANITIZE=thread).
+TEST(Z80OpcodeTable, SeveralThreadsMayAskFirst) {
+  constexpr int kThreads = 8;
+  std::atomic<int> ready{0};
+  std::atomic<int> found{0};
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (int i = 0; i < kThreads; ++i) {
+    threads.emplace_back([&] {
+      ++ready;
+      while (ready.load() < kThreads) std::this_thread::yield();
+      z80_opcode_table_init();
+      if (z80_opcode_lookup(OpcodePrefix::NONE, 0x00) != nullptr &&
+          z80_is_mnemonic_keyword("NOP")) {
+        ++found;
+      }
+    });
+  }
+  for (std::thread& t : threads) t.join();
+  EXPECT_EQ(found.load(), kThreads);
 }
 
 TEST(Z80OpcodeTable, DisasmLookupNONE) {

@@ -13,6 +13,9 @@
 #include <cstring>  // std::memcmp — libstdc++ does not provide it transitively
 #include <vector>
 
+#include "flux_synth.h"
+#include "hw/flux.h"
+
 namespace {
 
 void put32(std::vector<uint8_t>& v, uint32_t x) {
@@ -33,10 +36,11 @@ uint16_t rd16be(const uint8_t* p) {
 // A2R3 with one RWCP timing capture at location 0 (side 0), one index, and the
 // given accumulated-byte flux.
 std::vector<uint8_t> make_a2r(uint32_t index_ticks,
-                              const std::vector<uint8_t>& flux) {
+                              const std::vector<uint8_t>& flux,
+                              uint32_t tick_ps = 125000) {
   std::vector<uint8_t> rwcp;
   rwcp.push_back(1);               // version
-  put32(rwcp, 125000);             // resolution: 125000 ps = 125 ns/tick
+  put32(rwcp, tick_ps);            // resolution: ps/tick
   rwcp.insert(rwcp.end(), 11, 0);  // reserved
   rwcp.push_back('C');             // capture mark
   rwcp.push_back(1);               // type: timing
@@ -113,4 +117,50 @@ TEST(A2r, TranscodesFluxIntoAWellFormedScp) {
 
   // Only one capture was supplied, so revolution 1 duplicates revolution 0.
   EXPECT_EQ(rd32(scp.data() + toff + 4 + 12 + 4), words) << "rev1 mirrors rev0";
+}
+
+// Applesauce's default tick is 62.5 ns, which no SCP resolution byte can name.
+TEST(A2r, CapturesAtAnyTickDecodeToTheSameSectors) {
+  using fluxsynth::Sector;
+  std::vector<Sector> secs;
+  for (uint8_t r = 0xC1; r <= 0xC9; ++r)
+    secs.push_back({0, 0, r, 2, std::vector<uint8_t>(512, r)});
+  const std::vector<uint8_t> bits = fluxsynth::track_bits(secs);
+
+  for (const uint32_t tick_ps : {25000u, 62500u, 100000u, 125000u}) {
+    // Absolute times, so that rounding to the tick does not add up.
+    std::vector<uint8_t> flux;
+    uint64_t last = 0;
+    for (size_t i = 0; i < bits.size(); ++i) {
+      if (bits[i] == 0) continue;
+      const uint64_t at =
+          ((static_cast<uint64_t>(i) + 1) * 2000000 + (tick_ps / 2)) / tick_ps;
+      uint64_t iv = at - last;
+      last = at;
+      for (; iv >= 0xFF; iv -= 0xFF) flux.push_back(0xFF);
+      flux.push_back(static_cast<uint8_t>(iv));
+    }
+    const std::vector<uint8_t> a2r =
+        make_a2r(static_cast<uint32_t>(last), flux, tick_ps);
+    std::vector<uint8_t> scp;
+    ASSERT_EQ(a2r_to_scp(a2r.data(), a2r.size(), scp), 0);
+    FluxTrack track{};
+    std::vector<uint8_t> payload(FLUX_TRACK_PAYLOAD);
+    ASSERT_EQ(flux_decode_track_rev(scp.data(), scp.size(), 0, 0, &track,
+                                    payload.data(), payload.size()),
+              0);
+    ASSERT_EQ(track.count, 9) << tick_ps << " ps per tick";
+    for (int i = 0; i < track.count; ++i) {
+      EXPECT_EQ(track.sec[i].st1, 0);
+      EXPECT_EQ(payload[track.sec[i].off], track.sec[i].chrn[2]);
+    }
+  }
+}
+
+TEST(A2r, RefusesATickNoBitcellFitsIn) {
+  std::vector<uint8_t> scp;
+  for (const uint32_t tick_ps : {0u, 2000000u}) {
+    const std::vector<uint8_t> a2r = make_a2r(1000, {16, 24, 32}, tick_ps);
+    EXPECT_EQ(a2r_to_scp(a2r.data(), a2r.size(), scp), A2R_E_UNSUPPORTED);
+  }
 }

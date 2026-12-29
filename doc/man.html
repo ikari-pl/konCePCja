@@ -1,5 +1,5 @@
 <!-- Creator     : groff version 1.25.0 -->
-<!-- CreationDate: Fri Dec 11 11:50:55 2026 -->
+<!-- CreationDate: Sat Dec 26 03:32:57 2026 -->
 <!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
 "http://www.w3.org/TR/html4/loose.dtd">
 <html>
@@ -108,18 +108,25 @@ cartridges.</p>
 <p style="margin-left:15%;">When launched, konCePCja will
 look for a configuration file in several locations. If a
 configuration file was specified using the <b>--cfg_file</b>
-command line switch, konCePCja will try and use it. If no
-configuration file was specified, or the configuration file
-specified does not exist, konCePCja will try and open, in
-this order: <br>
-- <b>$CWD/koncepcja.cfg</b> ($CWD being the directory where
-the koncepcja executable resides) <br>
-- <b>koncepcja.cfg</b> file in the location pointed to by
-the XDG_CONFIG_HOME environment variable. If XDG_CONFIG_HOME
-is undefined, it will look at $HOME/.config/ as default
-XDG_CONFIG_HOME directory. <br>
-- <b>$HOME/.koncepcja.cfg</b> for compatibility. <br>
+command line switch, konCePCja will try and use it. If it
+does not exist yet, the settings are read from the locations
+below and saved to the file specified. If no configuration
+file was specified, konCePCja will try and open, in this
+order: <br>
+- <b>$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg</b> <br>
+- <b>$HOME/.config/koncepcja/koncepcja.cfg</b> <br>
+- <b>$XDG_CONFIG_HOME/koncepcja.cfg</b>,
+<b>$HOME/.config/koncepcja.cfg</b> and
+<b>$HOME/.koncepcja.cfg</b>, the places older versions used.
+<br>
+- <b>%APPDATA%\konCePCja\koncepcja.cfg</b> (Windows only).
+<br>
+- <b>koncepcja.cfg</b> in the directory konCePCja was
+started from. <br>
+- <b>koncepcja.cfg</b> beside the koncepcja executable. <br>
 - <b>/etc/koncepcja.cfg</b>. <br>
+- <b>koncepcja.cfg</b> in the Resources folder of the
+application bundle (macOS only). <br>
 konCePCja will use the first valid file it finds. If no
 configuration file is found, a default configuration will be
 used.</p>
@@ -280,7 +287,7 @@ emulation is incomplete: vectored &amp; DMA interrupts,
 analog joysticks and 8 bit printer are not emulated.</p>
 
 <p style="margin-left:6%; margin-top: 1em">See
-https://github.com/ikari/konCePCja/issues for the list of
+https://github.com/ikari-pl/konCePCja/issues for the list of
 reported bugs.</p>
 
 <h2>AUTHOR
@@ -314,7 +321,7 @@ capture code uses driedfruit SDL_SavePNG code
 
 
 
-<p style="margin-left:6%; margin-top: 1em">https://github.com/ikari/konCePCja
+<p style="margin-left:6%; margin-top: 1em">https://github.com/ikari-pl/konCePCja
 <br>
  https://github.com/driedfruit/SDL_SavePNG</p>
 <hr>

@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <vector>
 
+#include "hw/video.h"
+
 namespace {
 
 // --- gfx_decode_byte tests ---
@@ -85,6 +87,21 @@ TEST(GfxDecodeByte, InvalidModeReturnsZero) {
   uint8_t out[8];
   EXPECT_EQ(0, gfx_decode_byte(0xFF, 3, out));
   EXPECT_EQ(0, gfx_decode_byte(0xFF, -1, out));
+}
+
+// The picture the machine shows is the reference for the colours the finder
+// shows.
+TEST(GfxDecodeByte, EveryByteDecodesAsTheVideoHardwareDoes) {
+  for (uint8_t mode = 0; mode < 3; mode++) {
+    for (int b = 0; b < 256; b++) {
+      uint8_t mine[8] = {};
+      uint8_t hardware[8] = {};
+      int const n = gfx_decode_byte(static_cast<uint8_t>(b), mode, mine);
+      ASSERT_EQ(vid_decode(mode, static_cast<uint8_t>(b), hardware), n);
+      EXPECT_EQ(0, std::memcmp(mine, hardware, sizeof(mine)))
+          << "mode " << static_cast<int>(mode) << " byte " << b;
+    }
+  }
 }
 
 // --- gfx_encode_byte roundtrip tests ---
