@@ -1913,8 +1913,7 @@ void subcycle_bridge_sync_chip_views() {
   CRTC.addr = cr.ma;
   CRTC.reg5 = cr.vta;
   CRTC.sl_count = static_cast<unsigned char>(cr.scanline);
-  // Plus PRI scanline (asic_debug reads CRTC.interrupt_sl; 0 = PRI off,
-  // as on the classic machines).
+  // Plus PRI scanline (0 = PRI off, as on the classic machines).
   {
     AsicRegs ar{};
     asic_peek(b.machine.asic(), &ar);
@@ -2365,36 +2364,31 @@ void subcycle_bridge_insert_tape(std::vector<uint8_t> bytes) {
   b.swap_queued.store(true, std::memory_order_release);
 }
 
-void subcycle_bridge_refresh_asic_view() {
-  // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  Bridge& b = g_bridge;
-  if (!b.active) return;
-  const Device* ad = b.machine.asic();
+void capture_asic_view(const Device* ad, asic_t& view) {
   AsicRegs ar{};
   asic_peek(ad, &ar);
-  asic.locked = ar.locked != 0;
-  asic.lockSeqPos = asic_lock_pos(ad);
-  asic.hscroll = ar.hscroll;
-  asic.vscroll = ar.vscroll;
-  asic.extend_border = ar.extend_border != 0;
-  asic.split_line = ar.split_line;
-  asic.split_addr = ar.split_addr;
-  asic.interrupt_vector = ar.int_vector;
-  asic.raster_interrupt = ar.pri_line != 0;
+  view.locked = ar.locked != 0;
+  view.lockSeqPos = asic_lock_pos(ad);
+  view.hscroll = ar.hscroll;
+  view.vscroll = ar.vscroll;
+  view.extend_border = ar.extend_border != 0;
+  view.split_line = ar.split_line;
+  view.split_addr = ar.split_addr;
+  view.interrupt_vector = ar.int_vector;
+  view.raster_interrupt = ar.pri_line != 0;
   for (int i = 0; i < 16; ++i) {
     uint16_t x = 0, y = 0;
     uint8_t mx = 0, my = 0;
     asic_vid_sprite_attr(ad, i, &x, &y, &mx, &my);
-    asic.sprites_x[i] = static_cast<int16_t>(x);
-    asic.sprites_y[i] = static_cast<int16_t>(y);
-    asic.sprites_mag_x[i] = mx;
-    asic.sprites_mag_y[i] = my;
+    view.sprites_x[i] = static_cast<int16_t>(x);
+    view.sprites_y[i] = static_cast<int16_t>(y);
+    view.sprites_mag_x[i] = mx;
+    view.sprites_mag_y[i] = my;
     for (int sx = 0; sx < 16; ++sx)
       for (int sy = 0; sy < 16; ++sy) {
         const uint8_t pix = asic_vid_sprite_pixel(ad, i, sx, sy);
         // View convention (asic_debug): palette index + 16, 0 = transparent.
-        asic.sprites[i][sx][sy] = pix ? static_cast<byte>(pix + 16) : 0;
+        view.sprites[i][sx][sy] = pix ? static_cast<byte>(pix + 16) : 0;
       }
   }
   for (int c = 0; c < 3; ++c) {
@@ -2402,18 +2396,25 @@ void subcycle_bridge_refresh_asic_view() {
     uint8_t pre = 0, en = 0, irq = 0;
     asic_dma_regs(ad, c, &src, &pre, &en);
     asic_dma_debug(ad, c, &loop, &loops, &pause, &ticks, &irq);
-    asic.dma.ch[c].source_address = src;
-    asic.dma.ch[c].loop_address = loop;
-    asic.dma.ch[c].prescaler = pre;
-    asic.dma.ch[c].enabled = en != 0;
-    asic.dma.ch[c].interrupt = irq != 0;
-    asic.dma.ch[c].pause_ticks = pause;
-    asic.dma.ch[c].tick_cycles = static_cast<byte>(ticks);
-    asic.dma.ch[c].loops = loops;
+    view.dma.ch[c].source_address = src;
+    view.dma.ch[c].loop_address = loop;
+    view.dma.ch[c].prescaler = pre;
+    view.dma.ch[c].enabled = en != 0;
+    view.dma.ch[c].interrupt = irq != 0;
+    view.dma.ch[c].pause_ticks = pause;
+    view.dma.ch[c].tick_cycles = static_cast<byte>(ticks);
+    view.dma.ch[c].loops = loops;
   }
-  // Register-page snapshot (asic_debug's palette dump reads it).
-  for (int off = 0; off < 0x4000; ++off)
-    pbRegisterPage[off] = asic_page_peek(ad, static_cast<uint16_t>(off));
+  view.pri_line = ar.pri_line;
+  view.dcsr = asic_page_peek(ad, 0x2C0F);
+  asic_page_copy(ad, 0x2400, view.palette, sizeof(view.palette));
+}
+
+void subcycle_bridge_refresh_asic_view() {
+  if (!g_bridge.active) return;
+  const auto* ad = g_bridge.machine.asic();
+  capture_asic_view(ad, asic);
+  if (pbRegisterPage) asic_page_copy(ad, 0, pbRegisterPage, 0x4000);
 }
 
 void subcycle_bridge_eject_tape() {

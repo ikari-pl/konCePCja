@@ -23,6 +23,8 @@
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
 
+struct asic_t;
+
 namespace ipc_commands {
 
 using Words = std::vector<std::string>;
@@ -102,8 +104,8 @@ std::string err_with_context(int code, const std::string& msg);
 const char* frame_copy_refusal(kcpc::Status status);
 // Gives back a lease whose wait timed out; returns the 409 reply.
 std::string z80_not_idle(CpcPauseLease& lease);
-// A dump of the ASIC view, made while the machine is held.
-std::string asic_reply(const std::function<std::string()>& dump);
+// Format a private snapshot after releasing the machine.
+std::string asic_reply(const std::function<std::string(const asic_t&)>& dump);
 // A path as a quoted field, with what would break out of it escaped.
 std::string quoted_path(const std::string& path);
 

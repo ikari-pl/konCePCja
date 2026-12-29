@@ -172,8 +172,11 @@ struct asic_t {
   bool extend_border;
   unsigned int hscroll;
   unsigned int vscroll;
-  byte split_line;           // &6801: the split scanline (0 = no split)
-  word split_addr;           // &6802-3: the split's display address
+  byte split_line;  // &6801: the split scanline (0 = no split)
+  word split_addr;  // &6802-3: the split's display address
+  byte pri_line;
+  byte dcsr;
+  byte palette[64];          // &6400-643F, two bytes per colour
   byte sprites[16][16][16];  // [id][x][y]; palette index + 16, 0 = transparent
   int16_t sprites_x[16];
   int16_t sprites_y[16];
@@ -189,7 +192,7 @@ struct asic_t {
 // The view instances (filled by the bridge / the loaders).
 extern asic_t asic;
 // Snapshot of the ASIC register page (&4000-&7FFF while mapped); refreshed
-// with the asic view. asic_debug reads the palette out of it.
+// with the DevTools view. IPC snapshots carry their own palette.
 extern byte* pbRegisterPage;
 
 // ---- Tape line view --------------------------------------------------------
