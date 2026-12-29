@@ -26,10 +26,12 @@
 #include <utility>
 #include <vector>
 
+#include "chip_view.h"
 #include "connect_mode.h"
 #include "devtools_ui.h"
 #include "devtools_windows.h"
 #include "headless_imgui.h"
+#include "host_state.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "kcpc/kcpc_client.h"
@@ -119,7 +121,7 @@ class DebugTargetRemoteTest : public ::testing::Test {
     server_.stop();
   }
 
-  bool start_server() {
+  bool start_server(bool scopes = true) {
     kcpc::ServerConfig c;
     c.base_port = kTestBasePort;
     c.probe_count = kTestProbeCount;
@@ -133,6 +135,7 @@ class DebugTargetRemoteTest : public ::testing::Test {
     writes_.attach(c);
     run_.attach(c, server_);
     devtools_.attach(c, server_);
+    if (!scopes) c.scope_read = {};
     input_.attach(c);
     breakpoints_.attach(c, server_);  // CAP_BREAKPOINTS: step over, out, to
     // BP_LIST waits at its own gate when the test closes it, and answers a
@@ -1267,6 +1270,34 @@ TEST_F(DebugTargetRemoteTest, AnEditDropsTheRefreshInFlight) {
   ASSERT_TRUE(settle());
   EXPECT_EQ(target_->refreshes(), before + 1)
       << "the refresh read before the edit was published after it";
+}
+
+TEST_F(DebugTargetRemoteTest, OlderCoresReportUnsupportedScopes) {
+  server_.stop();
+  ASSERT_TRUE(start_server(false));
+  ASSERT_TRUE(start_session());
+  ASSERT_TRUE(soon([&] { return target_->scopes_unsupported(); }));
+  EXPECT_FALSE(target_->audio_scope());
+  EXPECT_FALSE(target_->tape_scope());
+  session_.stop();
+  EXPECT_FALSE(target_->scopes_unsupported());
+}
+
+TEST_F(DebugTargetRemoteTest, ScopesArriveOnTheSessionThread) {
+  ASSERT_TRUE(start_session());
+  ASSERT_TRUE(
+      soon([&] { return target_->audio_scope() && target_->tape_scope(); }));
+  EXPECT_FALSE(target_->scopes_unsupported());
+  ASSERT_EQ(1, target_->tape_scope()->blocks);
+  EXPECT_EQ(1, target_->tape_scope()->current_block);
+  auto seen = target_->audio_scope();
+  ASSERT_NE(nullptr, seen);
+  EXPECT_EQ(1u, seen->trace.ticks);
+  EXPECT_EQ(31, seen->trace.level(0, 0));
+  session_.stop();
+  EXPECT_FALSE(target_->audio_scope());
+  EXPECT_FALSE(target_->tape_scope());
+  EXPECT_EQ(31, seen->trace.level(0, 0));
 }
 
 // One list says which DevTools window a --connect frontend draws, and every

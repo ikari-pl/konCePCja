@@ -44,6 +44,7 @@
 #include "session_recording.h"
 #include "silicon_disc.h"
 #include "slotshandler.h"
+#include "subcycle/psg_output.h"
 #include "subcycle_bridge.h"
 #include "symfile.h"
 #include "trace.h"
@@ -3946,88 +3947,144 @@ void DevToolsUI::render_video_state() {
 // Debug Window 15: Audio State
 // -----------------------------------------------
 
-// Draw a single oscilloscope channel strip
 namespace {
-void draw_scope_strip(const char* label, ImU32 color,
-                      const PsgScopeCapture& scope, int chan_idx, float width,
-                      float height) {
-  ImGui::Text("%s", label);
-  ImGui::SameLine(20.0f);
+using Trace = subcycle::PsgTrace;
+constexpr ImU32 kTraceColors[] = {IM_COL32(105, 227, 194, 255),
+                                  IM_COL32(255, 191, 102, 255),
+                                  IM_COL32(131, 182, 255, 255)};
+constexpr ImU32 kGrid = IM_COL32(45, 54, 65, 255);
 
-  ImVec2 const p0 = ImGui::GetCursorScreenPos();
-  ImVec2 const p1(p0.x + width, p0.y + height);
+struct ScopeGrid {
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  dl->AddRectFilled(p0, p1, IM_COL32(0x10, 0x10, 0x10, 0xFF));
-  dl->AddRect(p0, p1, IM_COL32(0x30, 0x30, 0x30, 0xFF));
+  ImVec2 p = ImGui::GetCursorScreenPos();
+  float w = std::max(40.f, ImGui::GetContentRegionAvail().x);
+  float h;
 
-  // Find the peak value across all samples for normalization
-  int peak = 1;
-  for (auto i : scope.buf) {
-    int v;
-    switch (chan_idx) {
-      case 0:
-        v = i.chan_a;
-        break;
-      case 1:
-        v = i.chan_b;
-        break;
-      default:
-        v = i.chan_c;
-        break;
+  explicit ScopeGrid(float height) : h(height) {
+    dl->AddRectFilled(p, {p.x + w, p.y + h}, IM_COL32(15, 20, 26, 255));
+    for (int i = 1; i < 10; ++i) {
+      float const x = p.x + (w * i / 10);
+      dl->AddLine({x, p.y}, {x, p.y + h}, kGrid);
     }
-    if (v < 0) v = -v;
-    peak = std::max(v, peak);
+    dl->AddLine({p.x, p.y + (h / 2)}, {p.x + w, p.y + (h / 2)}, kGrid);
+    ImGui::Dummy({w, h});
   }
+  float y(float v) const { return p.y + h - 4 - ((h - 8) * v); }
+};
 
-  constexpr int N = PsgScopeCapture::SIZE;
-  float const stepX = width / static_cast<float>(N - 1);
-  float const midY = p0.y + height - 2.0f;  // baseline 2px above bottom border
-  float const hRange = height - 4.0f;       // leave 2px margin top/bottom
-
-  // Build step-waveform polyline (square wave style)
-  ImVec2 points[(N * 2) + 2];
-  int nPoints = 0;
-
-  auto sample = [&](int i) -> float {
-    int const idx = (scope.head + i) % N;
-    int v;
-    switch (chan_idx) {
-      case 0:
-        v = scope.buf[idx].chan_a;
-        break;
-      case 1:
-        v = scope.buf[idx].chan_b;
-        break;
-      default:
-        v = scope.buf[idx].chan_c;
-        break;
-    }
-    return static_cast<float>(v) / static_cast<float>(peak);
+void draw_wave(const Trace& trace, unsigned ch, unsigned width, bool automatic,
+               bool steps) {
+  const auto color = kTraceColors[ch];
+  const auto first = trace.start(ch, width);
+  const unsigned n =
+      static_cast<unsigned>(std::min<uint64_t>(width, trace.ticks));
+  auto amplitude = [steps](uint8_t v) {
+    return steps ? (v / 2) / 15.f
+                 : subcycle::kPsgDac[v] /
+                       static_cast<float>(subcycle::kPsgFullScale);
   };
-
-  float prevY = midY - (sample(0) * hRange);
-  points[nPoints++] = ImVec2(p0.x, prevY);
-
-  for (int i = 1; i < N; i++) {
-    float const curX = p0.x + (i * stepX);
-    float const curY = midY - (sample(i) * hRange);
-    if (curY != prevY) {
-      points[nPoints++] = ImVec2(curX, prevY);
-      points[nPoints++] = ImVec2(curX, curY);
-      prevY = curY;
-    }
+  float peak = 0;
+  if (automatic) {
+    for (unsigned i = 0; i < n; ++i)
+      peak = std::max(peak, amplitude(trace.level(first + i, ch)));
   }
-  points[nPoints++] = ImVec2(p1.x, prevY);
+  const float gain = peak > 0 ? 1.f / peak : 1.f;
+  ImGui::BeginGroup();
+  ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%c", 'A' + ch);
+  ImGui::TextDisabled("%.1fx", gain);
+  ImGui::EndGroup();
+  ImGui::SameLine(ui_dpi_px(56));
+  ScopeGrid grid(ui_dpi_px(54));
+  // Retain both extrema of each pixel column. Skipping straight to the
+  // next display sample can turn a narrow pulse into an empty line.
+  const unsigned columns = std::min(static_cast<unsigned>(grid.w), 1024u);
+  float prev = grid.y(0);
+  unsigned i = 0;
+  for (unsigned col = 0; col < columns && i < n; ++col) {
+    const auto end = std::min(n, (col + 1) * width / columns);
+    uint8_t lo = 31, hi = 0;
+    while (i < end) {
+      const auto v = trace.level(first + i++, ch);
+      hi = std::max(hi, v);
+      lo = std::min(lo, v);
+    }
+    const float top = grid.y(amplitude(hi) * gain);
+    const float bottom = grid.y(amplitude(lo) * gain);
+    const float x = grid.p.x + (grid.w * col / columns);
+    const float right = grid.p.x + (grid.w * (col + 1) / columns);
+    if (col == 0) prev = bottom;
+    const float last = grid.y(amplitude(trace.level(first + i - 1, ch)) * gain);
+    grid.dl->AddLine({x, std::min(top, prev)}, {x, std::max(bottom, prev)},
+                     color);
+    grid.dl->AddLine({x, last}, {right, last}, color);
+    prev = last;
+  }
+}
 
-  dl->AddPolyline(points, nPoints, color, 0, 1.0f);
+void draw_levels(const Trace& trace, unsigned ch) {
+  ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kTraceColors[ch]), "%c",
+                     'A' + ch);
+  ImGui::SameLine(ui_dpi_px(56));
+  ScopeGrid grid(ui_dpi_px(30));
+  const auto band = [&](unsigned i) {
+    return trace.history[(trace.frames + i) % Trace::kFrames][ch];
+  };
+  const float dx = grid.w / Trace::kFrames;
+  for (unsigned i = 0; i < Trace::kFrames; ++i) {
+    const auto b = band(i);
+    if (!b.high) continue;
+    const float x = grid.p.x + (i * dx);
+    grid.dl->AddRectFilled({x, grid.y(b.high / 15.f) - 1},
+                           {x + std::max(dx, 1.f), grid.y(b.low / 15.f) + 1},
+                           kTraceColors[ch]);
+  }
+  if (ImGui::IsItemHovered()) {
+    const auto i = std::min(
+        static_cast<unsigned>((ImGui::GetMousePos().x - grid.p.x) / dx),
+        Trace::kFrames - 1);
+    const auto b = band(i);
+    const float v = subcycle::kPsgDac[2 * b.high] /
+                    static_cast<float>(subcycle::kPsgFullScale);
+    if (v > 0)
+      ImGui::SetTooltip("AY %d..%d  |  peak %.1f dB  (%.1f%%)", b.low, b.high,
+                        20 * std::log10(v), v * 100);
+    else
+      ImGui::SetTooltip("Silent");
+  }
+}
 
-  // Reserve space in ImGui layout
-  ImGui::Dummy(ImVec2(width, height));
+void draw_envelope(const PsgRegs& ps) {
+  const unsigned shape = ps.reg[13] & 15;
+  const unsigned period = ps.reg[11] + (256u * ps.reg[12]);
+  const float ramp_ms = std::max(1u, period) * 0.256f;
+  ImGui::Text("Shape %X    %.3f ms / ramp    Step %u", shape, ramp_ms,
+              ps.env_level / 2u);
+  ScopeGrid grid(ui_dpi_px(54));
+  const auto gold = IM_COL32(255, 199, 97, 255);
+  const float dx = grid.w / 64.f;
+  float prev = 0;
+  for (unsigned i = 0; i < 64; ++i) {
+    const float level = subcycle::envelope_step(shape, i) / 15.f;
+    float const x = grid.p.x + (dx * i);
+    float const y = grid.y(level);
+    if (i) grid.dl->AddLine({x, prev}, {x, y}, gold);
+    grid.dl->AddLine({x, y}, {x + dx, y}, gold, 1.5f);
+    prev = y;
+  }
+  const bool first_up = (shape & 4) != 0;
+  const unsigned phase =
+      ps.env_direction == 0
+          ? 63
+          : (ps.env_attack != first_up ? 16 : 0) + (ps.env_step / 2);
+  const float x = grid.p.x + ((phase + .5f) * dx);
+  grid.dl->AddLine({x, grid.p.y}, {x, grid.p.y + grid.h}, IM_COL32_WHITE);
+  grid.dl->AddCircleFilled({x, grid.y((ps.env_level / 2) / 15.f)}, 3.f,
+                           IM_COL32_WHITE);
 }
 }  // namespace
 
 void DevToolsUI::render_audio_state() {
-  apply_default_window_layout(14, 420, 600);
+  apply_default_window_layout(14, 584, 654);
 
   // clang-tidy FP — variable is mutated
   // (out-param/compound-assign/loop/reference)
@@ -4039,16 +4096,31 @@ void DevToolsUI::render_audio_state() {
     return;
   }
 
-  ChipView const chips = chip_view();
-  ImGui::TextDisabled("Live  |  Read-only");
-  ImGui::Spacing();
+  const bool local = t_->has_local_state();
+  const auto remote = local ? nullptr : t_->audio_scope();
+  if (!local && !remote) {
+    ImGui::TextDisabled("%s", t_->scopes_unsupported()
+                                  ? "This core does not support scopes."
+                                  : "Waiting for scope data from the core.");
+    if (!open) show_audio_state_ = false;
+    ImGui::End();
+    return;
+  }
+  const auto capture = local ? audio_scope_view() : *remote;
+  const auto& trace = capture.trace;
+  const auto& ps = capture.psg;
+  ChipView chips{};
+  if (!trace.ticks && local)
+    chips = chip_view();
+  else
+    std::copy_n(ps.reg, 16, chips.psg.Index);
   ImGui::Text("PSG (AY-3-8912) Registers");
   ImGui::Separator();
 
   if (ImGui::BeginTable("##psg_state", 4,
                         ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
     ImGui::TableSetupColumn("Channel");
-    ImGui::TableSetupColumn("Tone Freq");
+    ImGui::TableSetupColumn("Tone period");
     ImGui::TableSetupColumn("Volume");
     ImGui::TableSetupColumn("Tone/Noise");
     ImGui::TableHeadersRow();
@@ -4061,7 +4133,10 @@ void DevToolsUI::render_audio_state() {
       ImGui::TableNextColumn();
       ImGui::Text("%d", tone & 0xFFF);
       ImGui::TableNextColumn();
-      ImGui::Text("%d", amp & 0x1F);
+      if (amp & 16)
+        ImGui::TextUnformatted("Envelope");
+      else
+        ImGui::Text("%d", amp & 15);
       ImGui::TableNextColumn();
       ImGui::Text("%s/%s", tone_on ? "ON" : "off", noise_on ? "ON" : "off");
     };
@@ -4074,56 +4149,35 @@ void DevToolsUI::render_audio_state() {
   }
 
   ImGui::Spacing();
-  ImGui::Text("Noise Freq: %d", chips.psg.Noise & 0x1F);
-  ImGui::Text("Envelope: %d (Type: %d)", chips.psg.Envelope, chips.psg.EnvType);
+  ImGui::TextDisabled("Noise period %d    Envelope period %d",
+                      chips.psg.Noise & 31, chips.psg.Envelope);
 
-  // ── Waveforms (per-channel oscilloscope) ──
-  ImGui::Spacing();
-  if (ImGui::CollapsingHeader("Waveforms", ImGuiTreeNodeFlags_DefaultOpen)) {
-    float waveW = ImGui::GetContentRegionAvail().x - 24.0f;
-    waveW = std::max(waveW, 100.0f);
-    float const stripH = 40.0f;
-
-    draw_scope_strip("A", IM_COL32(0xFF, 0x40, 0x40, 0xFF), chips.scope, 0,
-                     waveW, stripH);
-    ImGui::Spacing();
-    draw_scope_strip("B", IM_COL32(0x40, 0xFF, 0x40, 0xFF), chips.scope, 1,
-                     waveW, stripH);
-    ImGui::Spacing();
-    draw_scope_strip("C", IM_COL32(0x40, 0x80, 0xFF, 0xFF), chips.scope, 2,
-                     waveW, stripH);
-  }
-
-  // ── Envelope visualization ──
-  if (ImGui::CollapsingHeader("Envelope", ImGuiTreeNodeFlags_DefaultOpen)) {
-    float waveW = ImGui::GetContentRegionAvail().x - 4.0f;
-    waveW = std::max(waveW, 100.0f);
-    float const stripH = 40.0f;
-
-    ImVec2 const p0 = ImGui::GetCursorScreenPos();
-    ImVec2 const p1(p0.x + waveW, p0.y + stripH);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p0, p1, IM_COL32(0x10, 0x10, 0x10, 0xFF));
-    dl->AddRect(p0, p1, IM_COL32(0x30, 0x30, 0x30, 0xFF));
-
-    constexpr int N = PsgScopeCapture::SIZE;
-    float const stepX = waveW / static_cast<float>(N - 1);
-    float const botY = p0.y + stripH - 2.0f;
-    float const topY = p0.y + 2.0f;
-    float const hRange = botY - topY;
-
-    ImVec2 points[N];
-    for (int i = 0; i < N; i++) {
-      int const idx = (chips.scope.head + i) % N;
-      float const val =
-          chips.scope.buf[idx].envelope / 31.0f;  // normalize 0..1
-      points[i] = ImVec2(p0.x + (i * stepX), botY - (val * hRange));
+  if (!trace.ticks) {
+    ImGui::TextDisabled("Waiting for PSG samples. Run or step a frame.");
+  } else {
+    if (ImGui::CollapsingHeader("Waveforms", ImGuiTreeNodeFlags_DefaultOpen)) {
+      ImGui::SetNextItemWidth(ui_dpi_px(83));
+      ImGui::Combo("##Timebase", &scope_timebase_,
+                   "5 ms\0"
+                   "10 ms\0"
+                   "20 ms\0");
+      ImGui::SameLine();
+      ImGui::Checkbox("Auto gain", &scope_auto_);
+      ImGui::SameLine();
+      ImGui::Checkbox("AY steps", &scope_steps_);
+      ImGui::SameLine();
+      ImGui::TextDisabled("1 MHz  |  Rising edge");
+      for (unsigned ch = 0; ch < 3; ++ch)
+        draw_wave(trace, ch, 5000u << scope_timebase_, scope_auto_,
+                  scope_steps_);
     }
-    dl->AddPolyline(points, N, IM_COL32(0xFF, 0xD0, 0x40, 0xFF), 0, 1.0f);
-
-    ImGui::Dummy(ImVec2(waveW, stripH));
+    if (ImGui::CollapsingHeader("Level history  /  512 frames  /  AY 0-15",
+                                ImGuiTreeNodeFlags_DefaultOpen)) {
+      for (unsigned ch = 0; ch < 3; ++ch) draw_levels(trace, ch);
+    }
+    if (ImGui::CollapsingHeader("Envelope", ImGuiTreeNodeFlags_DefaultOpen))
+      draw_envelope(ps);
   }
-
   if (!open) show_audio_state_ = false;
   ImGui::End();
 }

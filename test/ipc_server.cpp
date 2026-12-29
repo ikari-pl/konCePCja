@@ -3356,12 +3356,10 @@ class IpcServerBoardTest : public IpcServerTest {
 
 TEST_F(IpcServerBoardTest, TapeSeekWorksWithoutDevTools) {
   UiHostOverride const none(nullptr);
-  byte blocks[3] = {};
-
   g_host_tape.block_offsets.clear();
   EXPECT_EQ("ERR 409 no-tape\n", send_command("tape seek 0"));
 
-  g_host_tape.block_offsets = {&blocks[0], &blocks[1], &blocks[2]};
+  g_host_tape.block_offsets = {0, 1, 2};
   EXPECT_OK(send_command("tape seek 2"));
   EXPECT_EQ("ERR 400 block-out-of-range\n", send_command("tape seek 3"));
   EXPECT_EQ("ERR 400 block-out-of-range\n", send_command("tape seek -1"));
@@ -3369,8 +3367,7 @@ TEST_F(IpcServerBoardTest, TapeSeekWorksWithoutDevTools) {
 
 // An ejected tape has no blocks left to seek to.
 TEST_F(IpcServerBoardTest, TapeEjectEmptiesTheBlockTable) {
-  byte block = 0;
-  g_host_tape.block_offsets = {&block};
+  g_host_tape.block_offsets = {0};
   EXPECT_OK(send_command("tape seek 0"));
   EXPECT_OK(send_command("tape eject"));
   EXPECT_EQ("ERR 409 no-tape\n", send_command("tape seek 0"));

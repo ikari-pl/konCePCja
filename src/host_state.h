@@ -38,7 +38,7 @@ struct HostTapeScope {
 // Only the runner or a pause-lease holder touches the working copy. The
 // block table belongs to pbTapeImage and never travels to the renderer.
 struct HostTapeView : HostTapeScope {
-  std::vector<byte*> block_offsets;
+  std::vector<uint32_t> block_offsets;  // byte offsets from the first CDT block
 };
 extern HostTapeView g_host_tape;
 

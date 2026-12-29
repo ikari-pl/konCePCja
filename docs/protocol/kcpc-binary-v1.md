@@ -325,6 +325,7 @@ ship one at a time.
 | 12 | `CAP_SNAPSHOT` | `SNAPSHOT_SAVE`, `SNAPSHOT_LOAD` |
 | 13 | `CAP_CONFIG` | `CONFIG_GET`, `CONFIG_SET`, `CONFIG_APPLY` |
 | 14 | `CAP_GUN` | `GUN` |
+| 15 | `CAP_SCOPES` | `SCOPE_READ` |
 
 `PING` (empty request, empty reply) needs no capability.
 
@@ -1651,7 +1652,8 @@ these windows from this port):
 | Window or surface | Reads | From |
 |-------------------|-------|------|
 | Video State | CRTC `reg[18]`; Gate Array mode, ROM and RAM configuration, pen | `CHIP_GET` CRTC, Gate Array |
-| Audio State | PSG `reg[16]` (tone, noise, mixer, amplitudes, envelope) | `CHIP_GET` PSG |
+| Audio State | PSG registers, envelope phase, 1 MHz levels and history | `SCOPE_READ` PSG |
+| Tape scopes | Block position, RAW levels and decoded bits | `SCOPE_READ` tape |
 | Disassembly, Memory | Gate Array `rom_config`, `ram_config` (the bank is its low 3 bits) | `CHIP_GET` Gate Array, or `MEM_INFO` |
 | Top bar, status line | CRTC `type`, Gate Array `rom_config`, `upper_rom` | `CHIP_GET`, `MACHINE_INFO` |
 | Drive status, Disc Tools | FDC `motor`, `track[2]`, the drives' generations | `CHIP_GET` FDC, `EVT_MEDIA_CHANGED` |
@@ -1664,10 +1666,60 @@ wrote, and the DMA channels' loop target, loop count, pause and tick
 counters, and the position in the unlock sequence, are the ASIC's own state
 and appear nowhere in it; the rest of layout 2 (scroll, vector, split, sprite
 positions) is in the page too, and is sent decoded so that a client need not
-know which registers are write-only on the real chip. The CRTC's and the
-PSG's blocks are no wider than the windows need, and a field no window reads
-(the PSG's envelope position, the FDC's command phase and status bytes) was
-left out rather than guessed at: a layout can grow, and cannot shrink.
+know which registers are write-only on the real chip. The PSG's envelope position travels with the trace
+in `SCOPE_READ`. Its `CHIP_GET` layout remains unchanged.
+
+### Oscilloscopes
+
+**`SCOPE_READ` (`0x0501`)** is available to controllers and observers with
+`CAP_SCOPES` (beads-3sp.9.1). Send exactly eight bytes.
+
+| Field | Meaning |
+|---|---|
+| `u8 kind` | 1 for the PSG, 2 for both tape rings |
+| `u8 flags` | Reserved, must be zero |
+| `u16 limit` | Newest samples wanted from each ring, zero for all retained samples |
+| `u32 first_block` | First tape block ordinal to return, zero for the PSG |
+
+After the usual status, a successful reply starts with `stamp`, `u8 kind`,
+`u64 end` and `u64 other_end`. Each counter numbers the next sample in its
+ring. The first sample returned has number `end - count` or
+`other_end - other_count`. Both rings arrive oldest first. Their lengths
+are bounded independently by the requested limit and the capacities below.
+
+**PSG.** Reading arms capture for 500 ms of wall time. Renew at 10 Hz while
+the window is visible. The first read can have zero samples. A stopped
+machine produces none until it runs or steps. Counters start over on a
+new capture or machine. The two counters count PSG ticks and completed
+frames. The fields that follow are in wire order.
+
+| Field | Meaning |
+|---|---|
+| `u8 reg[16]` | Current register file |
+| `u8 level, step, attack, direction` | Envelope level and phase (0–31), attack flag, direction (0 held, 1 rising, 255 falling) |
+| `u16 count, other_count` | At most 40,000 ticks and 512 frames |
+| `u16 samples[count]` | One word per microsecond. Bits 0–4 are A, 5–9 B, 10–14 C. Bit 15 is zero |
+| `u8 bands[other_count][3][2]` | For each frame and channel A, B, C, the lowest nonzero and highest AY steps (0–15). Both are zero for silence |
+
+**Tape.** The counters count frame levels and decoded bits since the
+current image was scanned. At the end of playback, the current block ordinal
+equals the block count. With no tape, both are zero and the rings and list are empty.
+
+| Field | Meaning |
+|---|---|
+| `TapeState` | As in `TAPE_CONTROL`, including current block and total block count |
+| `u32 first_block` | Echo of the page start |
+| `u16 entries, count, other_count` | Up to 256 offsets, 128 levels and 200 bits |
+| `u32 offsets[entries]` | Byte offsets from the first CDT block. Continue at `first_block + entries` |
+| `u8 raw[count]` | Deck levels, one per playing frame |
+| `u8 bits[other_count]` | Decoded bits, each 0 or 1 |
+
+A bad length, kind, flags or nonzero PSG block ordinal gives
+`BAD_PAYLOAD`. A page starting beyond the block count gives
+`OUT_OF_RANGE`. Starting at the count gives an empty page. The usual
+machine read refusals apply. A full PSG reply fits the minimum 128 KiB
+client frame budget. The gate copies the rings at a boundary or while
+stopped. The socket thread orders and encodes them.
 
 ### Symbols
 
@@ -1958,6 +2010,7 @@ GUI action.
 | `0x0403` | `MOUSE` | `CAP_INPUT` | controller | 6 |
 | `0x0404` | `INPUT_STATE` | `CAP_INPUT` | anyone | 6 |
 | `0x0500` | `CHIP_GET` | `CAP_CHIPS` | anyone | 7 |
+| `0x0501` | `SCOPE_READ` | `CAP_SCOPES` | anyone | 7 |
 | `0x0600` | `SYM_LIST` | `CAP_SYMBOLS` | anyone | 7 |
 | `0x0601` | `SYM_ADD` | `CAP_SYMBOLS` | controller | 7 |
 | `0x0602` | `SYM_DEL` | `CAP_SYMBOLS` | controller | 7 |

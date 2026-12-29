@@ -12,6 +12,7 @@ The Unix man page for the emulator, an HTML copy of it, and DevTools screenshots
 | `man6/koncepcja.6` | The man page source, in groff `man` macros (section 6, games). Installed by `make install` to `share/man/man6/koncepcja.6`. |
 | `man.html` | HTML rendering of the man page, produced by `make doc` (`groff -mandoc -Thtml`). A generated file that is tracked. |
 | `screenshots/devtools_01_regs_disasm.png` ... `devtools_11_gfx_finder.png` | Eleven numbered DevTools screenshots (registers and disassembly, memory and stack, breakpoints, symbols, ASIC, silicon disc, disc tools, data areas, disassembly export, session recording, GFX finder). |
+| `screenshots/devtools_12_psg_tones.png`, `screenshots/devtools_13_psg_envelope.png` | Audio State with steady tones and envelope-controlled channels. |
 
 ## Subdirectories
 | Directory | Purpose |

@@ -15,11 +15,6 @@
 
 asic_t asic;
 
-// Audio-scope ring the DevTools PSG window draws. (Filling it from the
-// sub-cycle PSG's mixer is an open peek-cutover item — the legacy filler
-// died with psg.cpp.)
-PsgScopeCapture g_psg_scope;
-
 namespace {
 byte s_register_page[16 * 1024];
 }
@@ -60,7 +55,7 @@ void tape_scan_blocks() {
   host_tape_publish(false, false);
   if (pbTapeImage.empty()) return;
 
-  byte* base = pbTapeImage.data();
+  const byte* base = pbTapeImage.data();
   if (pbTapeImageEnd == nullptr || pbTapeImageEnd <= base) return;
   const uint32_t len = static_cast<uint32_t>(pbTapeImageEnd - base);
 
@@ -68,7 +63,7 @@ void tape_scan_blocks() {
   // here is the Nth block the deck seeks to.
   uint32_t pos = 0;
   while (pos < len) {
-    g_host_tape.block_offsets.push_back(base + pos);
+    g_host_tape.block_offsets.push_back(pos);
     const uint32_t sz = tape_cdt_block_len(base, len, pos);
     if (sz == 0 || sz > len - pos) break;  // truncated/malformed: stop
     pos += sz;

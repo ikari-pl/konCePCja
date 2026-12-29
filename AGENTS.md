@@ -508,9 +508,11 @@ through one seam, `input_sink()` (`src/input_sink.h`): a local machine's sink
 is the keyboard manager (`applyKeypress()`) and the AutoTypeQueue, a
 frontend's (`src/remote_input.{h,cpp}`) queues KCPC `KEY`/`TEXT`/
 `KEYS_RELEASE` on the session, which sends them in order from its own thread
-(beads-3sp.4; the mouse and light gun are not sent yet). Everything else
-that acts on a machine (media, Settings, DevTools) is greyed out or refused;
-the frontend's own text IPC is listed in `docs/ipc-protocol.md` ("--connect
+(beads-3sp.4; the mouse and light gun are not sent yet). Audio State and the tape
+scopes read cached `SCOPE_READ` snapshots on the frontend. The session thread
+refreshes them at 10 Hz while visible. `src/devtools_windows.h` lists the
+DevTools windows available over KCPC. Media and Settings still need the core.
+The frontend's own text IPC is listed in `docs/ipc-protocol.md` ("--connect
 frontends"). E2E: `test/integrated/kcpc/test_connect_video.py`,
 `test/integrated/kcpc/test_connect_input.py`.
 

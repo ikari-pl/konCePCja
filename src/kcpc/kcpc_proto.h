@@ -72,6 +72,7 @@ enum class Opcode : std::uint16_t {
   kMouse = 0x0403,
   kInputState = 0x0404,
   kChipGet = 0x0500,
+  kScopeRead = 0x0501,
   kSymList = 0x0600,
   kSymAdd = 0x0601,
   kSymDel = 0x0602,
@@ -144,6 +145,7 @@ inline constexpr std::uint64_t kCapMedia = 1ULL << 11;
 inline constexpr std::uint64_t kCapSnapshot = 1ULL << 12;
 inline constexpr std::uint64_t kCapConfig = 1ULL << 13;
 inline constexpr std::uint64_t kCapGun = 1ULL << 14;
+inline constexpr std::uint64_t kCapScopes = 1ULL << 15;
 
 // What this server implements today: the machine reads (slice 2), with the
 // ROM spaces, the control role with the machine writes (slice 3), run
@@ -157,7 +159,8 @@ inline constexpr std::uint64_t kCapGun = 1ULL << 14;
 inline constexpr std::uint64_t kServerCaps =
     kCapMachineRead | kCapMemRom | kCapMachineWrite | kCapRunControl |
     kCapEvents | kCapBreakpoints | kCapInput | kCapChips | kCapSymbols |
-    kCapFbInfo | kCapFbShm | kCapMedia | kCapSnapshot | kCapConfig | kCapGun;
+    kCapFbInfo | kCapFbShm | kCapMedia | kCapSnapshot | kCapConfig | kCapGun |
+    kCapScopes;
 
 // MACHINE_INFO flags.
 inline constexpr std::uint8_t kMachineFlagHeadless = 1U << 0;
@@ -1485,6 +1488,122 @@ inline bool read_tape_state(Reader& r, TapeState& out) {
   r.skip(2);
   r.u32(out.block);
   return r.u32(out.blocks);
+}
+
+// SCOPE_READ returns bounded snapshots ordered oldest to newest. Each
+// sequence is the next sample number, so a short reply still has a time axis.
+enum class Scope : std::uint8_t { kPsg = 1, kTape = 2 };
+struct ScopeRequest {
+  Scope kind = Scope::kPsg;
+  std::uint16_t limit = 0;  // 0 takes the full ring
+  std::uint32_t first_block = 0;
+};
+inline void write_scope_request(Writer& w, const ScopeRequest& q) {
+  w.u8(static_cast<std::uint8_t>(q.kind));
+  w.u8(0);
+  w.u16(q.limit);
+  w.u32(q.first_block);
+}
+inline bool read_scope_request(Reader& r, ScopeRequest& q) {
+  std::uint8_t id = 0, flags = 0;
+  if (!r.u8(id) || !r.u8(flags) || !r.u16(q.limit) || !r.u32(q.first_block) ||
+      r.remaining() || flags)
+    return false;
+  q.kind = static_cast<Scope>(id);
+  return q.kind == Scope::kTape || (q.kind == Scope::kPsg && !q.first_block);
+}
+inline constexpr unsigned kScopePage = 256;
+struct ScopeReply {
+  Stamp stamp;
+  Scope kind = Scope::kPsg;
+  std::uint64_t end = 0, other_end = 0;
+  // PSG: 1 MHz packed levels, 6 bytes of ranges per frame (min,max for A,B,C).
+  std::array<std::uint8_t, 16> regs{};
+  std::uint8_t level = 0, step = 0, attack = 0, direction = 0;
+  std::vector<std::uint16_t> wave;
+  std::vector<std::uint8_t> history;
+  // Tape: 50 Hz levels, decoded bits and one page of CDT block offsets.
+  TapeState deck;
+  std::uint32_t first_block = 0;
+  std::vector<std::uint32_t> offsets;
+  std::vector<std::uint8_t> raw, bits;
+};
+
+inline void write_scope_reply(Writer& w, const ScopeReply& s) {
+  write_stamp(w, s.stamp);
+  w.u8(static_cast<std::uint8_t>(s.kind));
+  w.u64(s.end);
+  w.u64(s.other_end);
+  if (s.kind == Scope::kPsg) {
+    w.bytes(s.regs.data(), s.regs.size());
+    w.u8(s.level);
+    w.u8(s.step);
+    w.u8(s.attack);
+    w.u8(s.direction);
+    w.u16(static_cast<std::uint16_t>(s.wave.size()));
+    w.u16(static_cast<std::uint16_t>(s.history.size() / 6));
+    for (auto v : s.wave) w.u16(v);
+    for (auto v : s.history) w.u8(v);
+  } else {
+    write_tape_state(w, s.deck);
+    w.u32(s.first_block);
+    w.u16(static_cast<std::uint16_t>(s.offsets.size()));
+    w.u16(static_cast<std::uint16_t>(s.raw.size()));
+    w.u16(static_cast<std::uint16_t>(s.bits.size()));
+    for (auto v : s.offsets) w.u32(v);
+    for (auto v : s.raw) w.u8(v);
+    for (auto v : s.bits) w.u8(v);
+  }
+}
+
+inline bool read_scope_reply(Reader& r, const ScopeRequest& q, ScopeReply& s) {
+  std::uint8_t id = 0;
+  if (!read_stamp(r, s.stamp) || !r.u8(id) ||
+      id != static_cast<std::uint8_t>(q.kind) || !r.u64(s.end) ||
+      !r.u64(s.other_end))
+    return false;
+  s.kind = q.kind;
+  std::uint16_t n = 0, m = 0;
+  const auto fits = [&] {
+    return n <= s.end && m <= s.other_end &&
+           (!q.limit || (n <= q.limit && m <= q.limit));
+  };
+  if (q.kind == Scope::kPsg) {
+    for (auto& v : s.regs) r.u8(v);
+    r.u8(s.level);
+    r.u8(s.step);
+    r.u8(s.attack);
+    r.u8(s.direction);
+    if (!r.u16(n) || !r.u16(m) || n > 40000 || m > 512 || !fits() ||
+        s.level > 31 || s.step > 31 || s.attack > 1 ||
+        (s.direction > 1 && s.direction != 255))
+      return false;
+    s.wave.resize(n);
+    s.history.resize(6u * m);
+    for (auto& v : s.wave)
+      if (!r.u16(v) || v > 32767) return false;
+    for (auto& v : s.history)
+      if (!r.u8(v) || v > 15) return false;
+  } else {
+    std::uint16_t count = 0;
+    if (!read_tape_state(r, s.deck) || !r.u32(s.first_block) ||
+        s.first_block != q.first_block || !r.u16(count) || count > kScopePage ||
+        s.first_block > s.deck.blocks ||
+        count > s.deck.blocks - s.first_block || !r.u16(n) || !r.u16(m) ||
+        n > 128 || m > 200 || !fits() || s.deck.motor > 1 ||
+        s.deck.playing > 1 || s.deck.block > s.deck.blocks)
+      return false;
+    s.offsets.resize(count);
+    s.raw.resize(n);
+    s.bits.resize(m);
+    for (auto& v : s.offsets)
+      if (!r.u32(v)) return false;
+    for (auto& v : s.raw)
+      if (!r.u8(v)) return false;
+    for (auto& v : s.bits)
+      if (!r.u8(v) || v > 1) return false;
+  }
+  return !r.remaining();
 }
 
 // The cartridge port: the last fields of MEDIA_INFO for the cartridge slot.
