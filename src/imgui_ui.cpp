@@ -2708,18 +2708,23 @@ void render_connect_status() {
     ImGui::TextUnformatted(remote::link_name(st.link));
   }
   ImGui::AlignTextToFramePadding();
-  ImGui::TextDisabled("%s", st.why.empty()
-                                ? "Media, Settings and reset: use the "
-                                  "core's own window or its IPC"
-                                : st.why.c_str());
+  if (!st.command_error.empty()) {
+    ImGui::TextDisabled("%s", st.command_error.c_str());
+  } else {
+    ImGui::TextDisabled("%s", st.why.empty()
+                                  ? "Media, Settings and reset: use the "
+                                    "core's own window or its IPC"
+                                  : st.why.c_str());
+  }
 }
 
-// Over the picture while the core is not connected: the window stays, says
-// so, and the session tries the same port again (decision D-G).
+// Keep the missing picture reason visible even if a command was refused.
 void render_connect_overlay() {
   remote::Status const st = koncpc_connect_status();
-  if (st.link == remote::Link::kConnected) return;
-  std::string const text = remote::link_down_text(st);
+  if (st.link == remote::Link::kConnected && st.ring) return;
+  std::string const text = st.link == remote::Link::kConnected
+                               ? "Waiting for video from the core"
+                               : remote::link_down_text(st);
   const char* const line = text.c_str();
   ImGuiViewport const* vp = ImGui::GetMainViewport();
   ImDrawList* dl = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
@@ -4596,15 +4601,15 @@ void imgui_render_options() {
             "CPC's stereo socket. 0%%: the same on both sides (mono).");
       }
       int centre = static_cast<int>(CPC.snd_channel_b);
-      if (ImGui::SliderInt("Channel B level", &centre, 50, 100, "%d%%",
+      if (ImGui::SliderInt("Channel B level", &centre, 40, 100, "%d%%",
                            ImGuiSliderFlags_AlwaysClamp)) {
         CPC.snd_channel_b = static_cast<unsigned int>(centre);
       }
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
             "How loud channel B, the middle one, is on each side, compared\n"
-            "with A and C. The ratio on a real CPC has not been measured;\n"
-            "100%% is as loud as the other two.");
+            "with A and C. 45%%: as the resistors of a CPC mix it on the\n"
+            "stereo socket. 100%%: as loud as the other two.");
       }
 
       ImGui::Separator();
@@ -6546,6 +6551,11 @@ void imgui_render_plotter_preview() {
       imgui_toast_error("The plotter's page was not cleared: machine busy");
   }
 
+  if (pv.page_overflow) {
+    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f),
+                       "Page full. Drawing and SVG are incomplete.");
+    ImGui::TextWrapped("Clear the page before sending another plot.");
+  }
   ImGui::Separator();
 
   // Drawing canvas

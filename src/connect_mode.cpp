@@ -17,6 +17,7 @@
 #include "host_chords.h"
 #include "host_present.h"
 #include "host_surface.h"
+#include "ipc_args_testable.h"
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
@@ -155,6 +156,8 @@ std::string status_line(const remote::Status& s) {
       static_cast<unsigned long long>(s.input_dropped),
       remote::drop_reason_name(s.last_drop));
   std::string line = buf;
+  if (!s.command_error.empty())
+    line += " command_error=" + ipc_args::quoted_field(s.command_error);
   if (!s.why.empty()) line += " why=" + s.why;
   return line;
 }

@@ -6,6 +6,13 @@ commands separated by `;` — each runs in order and gets its own response.
 
 Connect with `nc`: `echo "ping" | nc -w 1 localhost 6543`
 
+Some replies end with a bracket such as `[PC=8000 SP=BFF8|paused|...]`.
+While the CPC runs, the registers and banking in this bracket describe
+the last completed frame (initially the board at startup). A running reply
+does not wait for another frame. At a settled stop, the bracket reflects
+edits and steps made since the last frame. An event sees the machine at
+the event.
+
 ### Arguments
 
 Words are separated by blanks. A path (or any other word) with a blank or a
@@ -206,7 +213,7 @@ answers only this:
 |---------|-------|
 | `ping`, `version`, `gui`, `quit [code]` | As on a core |
 | `pause`, `run` | Sent to the core as KCPC `PAUSE`/`RUN`. `OK <status>`, or `ERR 409 not-controller`, `ERR 503 not-connected`, `ERR 504 timeout` |
-| `remote` | `OK link=connected\|connecting\|disconnected port= client= controller= role=controller\|observer paused= ring= shown= pump= seq= interval= failures= pid= input_sent= input_dropped= [why=...]`. `shown` counts frames shown, `pump` the frame pump's looks at the ring (each event, and every 100 ms without one): it keeps moving while the core is paused, so a `pump` that stands still means the frontend's frame pump is stuck. Without a ring the session asks FB_INFO again about once a second. `input_sent` counts input requests the core took, `input_dropped` input not sent, and `last_drop=none\|observer\|not-connected\|queue-full\|refused\|timeout\|skipped-text` says why the last was not (`skipped-text`: keys a paste or the virtual keyboard asked for that `TEXT` cannot carry) |
+| `remote` | `OK link=connected\|connecting\|disconnected port= client= controller= role=controller\|observer paused= ring= shown= pump= seq= interval= failures= pid= input_sent= input_dropped= [command_error="..."] [why=...]`. `command_error` reports a refused or failed command until a command succeeds or the link closes. It uses the same quoting as `remote dbg state`. The trailing `why` explains a lost link or missing picture independently. `shown` counts frames shown, `pump` the frame pump's looks at the ring (each event, and every 100 ms without one): it keeps moving while the core is paused, so a `pump` that stands still means the frontend's frame pump is stuck. Without a ring the session asks FB_INFO again about once a second. `input_sent` counts input requests the core took, `input_dropped` input not sent, and `last_drop=none\|observer\|not-connected\|queue-full\|refused\|timeout\|skipped-text` says why the last was not (`skipped-text`: keys a paste or the virtual keyboard asked for that `TEXT` cannot carry) |
 | `remote take` | Takes control by force (KCPC `CONTROL`) |
 | `remote fullscreen [on\|off\|toggle]` | The window to fullscreen, back, or the other way (default); answers `OK fullscreen=0\|1` once the main loop applied it. The last frame is drawn again, connected or not |
 | `remote key <name>` | Presses and releases a host key (SDL key name, e.g. `F1`) in the window, through its own keymap and actions, as if typed. A test window (`KONCPC_TEST_WINDOW`) drops it like any host key |
@@ -1160,7 +1167,7 @@ is read, so a client connecting at launch may see it briefly.
 | `config set silicon_disc <0\|1>` | Enable/disable Silicon Disc |
 | `config get stereo_width` / `config get channel_b` | `OK <percent>` — the two sliders of Settings ▸ Audio |
 | `config set stereo_width <0-100>` | How far apart the sound chip's channels are: 100 (default) = A left only, C right only; 0 = the same on both sides. Applied at once, over up to 40 ms so that it does not click. `ERR 400 stereo_width must be 0-100` |
-| `config set channel_b <50-100>` | How loud channel B is on each side, percent of A and C (default 100). Applied like `stereo_width`. `ERR 400 channel_b must be 50-100` |
+| `config set channel_b <40-100>` | How loud channel B is on each side, percent of A and C (default 45, the 10K and 22K resistors of the boards). Applied like `stereo_width`. `ERR 400 channel_b must be 40-100` |
 
 ## Status
 
@@ -1255,7 +1262,7 @@ working directory.
 
 | Command | Description |
 |---------|-------------|
-| `plotter status` | `OK pen=<n> pen_down=0\|1 x=<x> y=<y> segments=<n>`. `ERR 409 z80-not-idle` when the machine could not be read between two frames (also for `plotter clear`) |
+| `plotter status` | `OK pen=<n> pen_down=0\|1 x=<x> y=<y> segments=<n> page_overflow=0\|1`. The page holds 16,384 segments. The first segment that does not fit sets `page_overflow=1`. The preview and SVG contain only the stored portion. Use `plotter clear` to start a fresh page and reset the flag. `ERR 409 z80-not-idle` when the machine could not be read between two frames (also for `plotter clear`) |
 | `plotter export [path]` | Write the current drawing as SVG (default `plotter_output.svg`). Reply `OK exported to <path>`. Errors: `ERR 403 path-traversal-blocked` (absolute path or `..`); `ERR 500 export-failed cannot-open <reason>` (the file could not be created); `ERR 500 export-failed write-error <reason>` (opened, but a write or the final flush failed, e.g. disk full); `ERR 500 export-failed machine-busy <reason>` (the machine could not be read between two frames; no file is written). The token after `export-failed` is stable; for the first two `<reason>` is the OS's `strerror` text (locale-dependent, for humans) and runs to the end of the line |
 | `plotter clear` | Discard all drawn segments. `OK` |
 | `plotter` (no or unknown subcommand) | `ERR 400 usage: plotter (status\|export [path]\|clear)` |

@@ -53,6 +53,7 @@ void host_tape_clear_decoded();
 struct HostStatusView {
   bool drive_a_led = false;
   bool drive_b_led = false;
+  bool disc_altered = false;
   std::string fps_text;  // "50FPS 100%", empty when CPC.scr_fps is off
 };
 

@@ -79,6 +79,34 @@ Operations that change the CPC's state (such as a reset triggered from the web
 interface) are deferred to the emulator's main thread, so the board is safe to
 drive from a browser while emulation runs.
 
+== Check the SD card directory
+
+Create an empty folder called `card` with a subfolder called `games`.
+Use a dedicated folder because changes to the card affect real files
+there. Replace the sample path below with the full path on your computer.
+
+```
+koncepcja -O peripheral.m4board=1 -O peripheral.m4_sd_path=/tmp/card
+```
+
+Send `m4 status` over IPC. Check for `enabled=1` and the expected
+`sd_path`. If the directory is wrong, correct the path before copying
+files. Now try the following commands.
+
+```
+m4 cd /
+m4 ls
+m4 cd games
+m4 status
+m4 cd /
+```
+
+The listing marks the folder as `>games`. Check for `dir=/games/` in
+the status reply. The final command brings you back to the card root.
+This test works with the web file manager stopped. If the listing is
+right but the browser cannot connect, check `m4 http status` for the
+actual address and port.
+
 == Configuration
 
 #idx("m4 config")The board is configured in the #cfg-key[\[peripheral\]] section:
