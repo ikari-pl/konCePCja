@@ -193,7 +193,7 @@ included), from which `dpkg-buildpackage` also works.
 ### Updating an AppImage
 
 Keep the AppImage somewhere you can write to. Open it with AppImageUpdate
-to fetch the latest release for the same CPU architecture. The matching
+to fetch the newest complete release for the same CPU architecture. The matching
 `.zsync` file is for the updater. You only need the AppImage itself.
 Older images without update information need one manual download first.
 Use your package manager for a Debian installation.

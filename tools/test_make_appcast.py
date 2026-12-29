@@ -164,6 +164,44 @@ class MakeAppcastTest(unittest.TestCase):
             asset["state"] = "uploaded"
         self.assertEqual(["6.14.1", "6.14.0"], versions(build([new, old], sigs)))
 
+    def test_pages_controls_follow_the_feed_through_a_partial_release(self):
+        old, new = release("v6.15.0"), release("v6.16.0")
+        for rel in (old, new):
+            version = rel["tag_name"][1:]
+            for arch in ("x86_64", "aarch64"):
+                name = f"konCePCja-{version}-{arch}.AppImage.zsync"
+                rel["assets"].append({"name": name, "size": 100, "state": "uploaded"})
+
+        with tempfile.TemporaryDirectory() as d:
+            releases = os.path.join(d, "releases.json")
+            feed = os.path.join(d, "appcast.xml")
+            controls = os.path.join(d, "controls")
+            for tag in ("v6.14.0", "v6.15.0", "v6.16.0"):
+                with open(os.path.join(d, tag + ".edsig"), "w") as f:
+                    f.write(sig_line(1, 1000))
+
+            def check(rels, version, arches=("x86_64", "aarch64")):
+                with open(releases, "w") as f:
+                    json.dump(rels, f)
+                self.assertEqual(0, make_appcast.main([
+                    "--releases", releases, "--sigs", d, "--out", feed,
+                    "--zsync-list", controls]))
+                with open(feed) as f:
+                    self.assertEqual(version, versions(f.read())[0])
+                with open(controls) as f:
+                    self.assertEqual([
+                        f"v{version} konCePCja-{version}-{arch}.AppImage.zsync "
+                        f"konCePCja-{arch}.AppImage.zsync" for arch in arches
+                    ], f.read().splitlines())
+
+            # Both AppImages are ready, but a different package is still uploading.
+            deb = next(a for a in new["assets"] if a["name"].endswith(".deb"))
+            deb["state"] = "starter"
+            check([old, new], "6.15.0")
+            deb["state"] = "uploaded"
+            check([old, new], "6.16.0")
+            check([release("v6.14.0")], "6.14.0", arches=())
+
     def test_last_upload_on_any_platform_unlocks_the_release(self):
         old = release("v6.1.0")
         new = release("v6.2.0")

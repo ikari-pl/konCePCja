@@ -73,9 +73,16 @@ jobs:
                 --pattern konCePCja.dmg.edsig --output "$work/sigs/$tag.edsig"
             done
           python3 tools/make_appcast.py --releases "$work/releases.json" \
-            --sigs "$work/sigs" --out manual/site/appcast.xml
+            --sigs "$work/sigs" --out manual/site/appcast.xml \
+            --zsync-list "$work/zsync-list"
           # Never replace the public feed with an empty one.
           grep -q '<item>' manual/site/appcast.xml
+          # Publish both controls and the feed in the same deployment.
+          while read -r tag asset name; do
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$asset" --output "manual/site/$name"
+            grep -aFx "URL: https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/${asset%.zsync}" "manual/site/$name"
+          done < "$work/zsync-list"
           cat manual/site/appcast.xml
 
       - name: Upload Pages artifact
