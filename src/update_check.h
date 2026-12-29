@@ -31,6 +31,7 @@ struct UpdateStatus {
   // Set in Offer. Kept while a recheck runs, and through a recheck that
   // fails (the state then stays Offer).
   std::optional<update::FeedItem> offer;
+  std::optional<update::Version> skipped;
   int64_t last_check = 0;  // last successful check, seconds since the epoch
   std::string error;       // set only in CouldNotCheck
   // Goes up on every visible change, so the UI can redraw only when it
@@ -92,6 +93,7 @@ class UpdateChecker {
   void set_consent(update::Consent consent);
   // Never offer `v` or anything older; such an offer goes away at once.
   void skip(update::Version v);
+  void clear_skip();
   // Cancels a running fetch, wakes the worker and joins it. Safe to call
   // more than once. start() and stop() belong to the owner's thread.
   void stop();
@@ -103,7 +105,8 @@ class UpdateChecker {
   void run();
   void set_state(UpdateStatus::State s);  // mu_ held; no-op if unchanged
   void apply(const FetchResult& r);       // mu_ held
-  void publish_offer();                   // mu_ held
+  void refresh_after_skip();
+  void publish_offer();  // mu_ held
 
   const FetchFn fetch_;
   const std::function<int64_t()> now_unix_;
@@ -118,7 +121,6 @@ class UpdateChecker {
   // Under mu_.
   UpdateStatus status_;
   update::Consent consent_ = update::Consent::NotAsked;
-  std::optional<update::Version> skipped_;
   std::vector<update::FeedItem> items_;    // the last feed read
   std::optional<CheckSchedule> schedule_;  // set by start()
   bool started_ = false;

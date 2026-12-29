@@ -63,6 +63,14 @@ TEST(UpdateUi, NoticeTextMatchesSpec) {
   EXPECT_EQ(deb, update_notice_parts(offer_view(), true));
 }
 
+TEST(UpdateUi, OnlyTheInstallerBuildOffersInstallation) {
+  UpdaterView v = offer_view();
+  EXPECT_EQ("Download", update_notice_parts(v, false).at(2));
+  v.install_update = [] {};
+  EXPECT_EQ("Install update", update_notice_parts(v, false).at(2));
+  EXPECT_EQ("Download the .deb", update_notice_parts(v, true).at(2));
+}
+
 TEST(UpdateUi, NoticeOmitsWhatsNewWithoutNotesLink) {
   UpdaterView v = offer_view();
   v.notes_link.clear();
@@ -137,6 +145,53 @@ TEST(UpdateUi, NoticeFitsTheRoomItIsGiven) {
   const int vtx_tiny =
       draw_in_row(gui, [&] { imgui_render_update_notice(v, 20.0f); });
   EXPECT_EQ(base, vtx_tiny);
+}
+
+TEST(UpdateUi, NoticeNeverMovesTheTopbarButtonsOrCoversPause) {
+  HeadlessImGui gui;
+  UpdateViewCache cache;
+  cache.refresh(1, offer_view, false);
+  for (const float width : {260.0f, 420.0f, 660.0f, 1500.0f}) {
+    SCOPED_TRACE(width);
+    float baseline = 0;
+    float end = 0;
+    const auto row = [&](const UpdateViewCache* notice) {
+      return gui.settled_frames([&] {
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(width, 40));
+        ImGui::Begin("##topbar", nullptr, ImGuiWindowFlags_NoDecoration);
+        ImGui::Button("Pause");
+        const float pause_end = ImGui::GetItemRectMax().x;
+        const float y = ImGui::GetItemRectMin().y;
+        const float reserved = ImGui::CalcTextSize("PAUSED").x + 16.0f;
+        imgui_layout_update_row(reserved, notice);
+        const float x = ImGui::GetCursorPosX();
+        EXPECT_GE(x, pause_end + ImGui::GetStyle().ItemSpacing.x);
+        EXPECT_GE(x, ImGui::GetItemRectMax().x);
+        if (notice) {
+          EXPECT_FLOAT_EQ(x, baseline);
+        } else {
+          baseline = x;
+        }
+        ImGui::Button("Fullscreen");
+        ImGui::SameLine();
+        ImGui::Button("Screenshot");
+        ImGui::SameLine();
+        ImGui::Button("Layout");
+        EXPECT_FLOAT_EQ(y, ImGui::GetItemRectMin().y);
+        end = ImGui::GetItemRectMax().x + reserved;
+        ImGui::End();
+      });
+    };
+    const int empty = row(nullptr);
+    const int offered = row(&cache);
+    if (width >= 420) EXPECT_LE(end, width);
+    if (width >= 660) {
+      EXPECT_GT(offered, empty);
+    } else {
+      EXPECT_EQ(offered, empty);
+    }
+  }
 }
 
 TEST(UpdateUi, ConsentPromptDrawsOnlyWhenAsked) {

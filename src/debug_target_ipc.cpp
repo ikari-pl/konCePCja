@@ -53,23 +53,6 @@ std::optional<unsigned long> parse_core_number(const std::string& text) {
   return whole(text, 16);
 }
 
-// `text` in double quotes: a quote or backslash in it escaped with one, a
-// line break as \n or \r, so a reply is always one line.
-std::string quoted(const std::string& text) {
-  std::string out = "\"";
-  for (char const c : text) {
-    if (c == '\n') {
-      out += "\\n";
-    } else if (c == '\r') {
-      out += "\\r";
-    } else {
-      if (c == '"' || c == '\\') out += '\\';
-      out += c;
-    }
-  }
-  return out + "\"";
-}
-
 std::string hex_bytes(const DebugSnapshot& snap, dbg::View view,
                       std::uint16_t addr, std::uint32_t len) {
   std::string out;
@@ -373,9 +356,11 @@ std::string debug_ipc(DebugTarget& target,
     std::string line = reply;
     // The free-text fields, last and quoted ("..." with \" and \\), so the
     // line splits on blanks outside quotes.
-    if (!s.last_error.empty()) line += " last_error=" + quoted(s.last_error);
-    if (!s.list_error.empty()) line += " list_error=" + quoted(s.list_error);
-    if (!control) line += " why=" + quoted(s.why);
+    if (!s.last_error.empty())
+      line += " last_error=" + ipc_args::quoted_field(s.last_error);
+    if (!s.list_error.empty())
+      line += " list_error=" + ipc_args::quoted_field(s.list_error);
+    if (!control) line += " why=" + ipc_args::quoted_field(s.why);
     return line + "\n";
   }
   if (cmd == "live" && args.size() == 2 &&

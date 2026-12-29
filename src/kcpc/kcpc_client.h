@@ -215,6 +215,7 @@ class Client {
   Result gun(const GunRequest& request);
   Result input_state(KeyMatrix& rows);
   // DevTools data.
+  Result scope_read(const ScopeRequest& request, ScopeReply& out);
   Result chip_get(Chip chip, ChipState& out, std::uint16_t& layout);
   Result sym_list(std::uint64_t& generation, std::vector<Symbol>& symbols);
   Result sym_add(const Symbol& symbol, std::uint64_t& generation);

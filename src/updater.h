@@ -41,6 +41,8 @@ struct UpdaterView {
   bool fetch_available = false;  // this build can fetch at all
   update::Consent consent = update::Consent::NotAsked;
   UpdateStatus::State state = UpdateStatus::State::Idle;
+  std::string disabled_reason;
+  std::string skipped_version;
   std::string offered_version;  // "6.11.0", empty without an offer
   std::string link;             // allow-listed (update::safe_link)
   std::string notes_link;       // allow-listed, empty when the feed had none
@@ -49,6 +51,9 @@ struct UpdaterView {
   // The user closed the notice for this offer. Session only: a different
   // offered version, or the next launch, shows it again.
   bool dismissed = false;
+  // Only an installed Windows build can launch a signed update. Invoked
+  // on the main thread in response to an explicit click.
+  void (*install_update)() = nullptr;
   // Show the consent prompt: the second GUI launch on, not answered yet.
   bool ask_consent = false;
   uint64_t generation = 0;  // moves on every visible change
@@ -135,6 +140,8 @@ void updater_set_automatic(bool on);
 // Never offer the current offer's version (or anything older) again;
 // stored in CPC.updates.skipped.
 void updater_skip_offer();
+// Show skipped offers again, including any in the last successful feed.
+void updater_clear_skip();
 // Hide the notice for the current offer, for this session.
 void updater_dismiss_offer();
 UpdaterView updater_view();

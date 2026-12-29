@@ -326,7 +326,7 @@ class t_CPC {
   unsigned int snd_stereo = 0;
   unsigned int snd_volume = 0;
   unsigned int snd_stereo_width = 100;  // percent, 0 = mono
-  unsigned int snd_channel_b = 100;     // percent on each side, 50-100
+  unsigned int snd_channel_b = 45;      // percent on each side, 40-100
   unsigned int snd_pp_device = 0;
   unsigned int snd_buffersize = 0;
   union {
@@ -466,24 +466,6 @@ struct t_PSG {
     } ATTR_PACKED PACK_END;
   } RegisterAY;
 };
-
-// Audio oscilloscope capture — per-channel levels sampled by the PSG mixer
-struct PsgScopeCapture {
-  static constexpr int SIZE = 512;
-  struct Sample {
-    int16_t chan_a, chan_b, chan_c;
-    int8_t envelope;  // 0-31
-  };
-  Sample buf[SIZE] = {};
-  int head = 0;
-
-  void push(int a, int b, int c, int env) {
-    buf[head] = {static_cast<int16_t>(a), static_cast<int16_t>(b),
-                 static_cast<int16_t>(c), static_cast<int8_t>(env)};
-    head = (head + 1) % SIZE;
-  }
-};
-extern PsgScopeCapture g_psg_scope;
 
 using t_MemBankConfig = std::array<std::array<byte*, 4>, 8>;
 

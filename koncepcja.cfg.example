@@ -181,8 +181,9 @@ volume=80
 #   100: channel A left only, C right only; 0: the same on both sides (mono)
 stereo_width=100
 # channel_b
-#   How loud channel B (the middle one) is on each side, 50 to 100 percent
-channel_b=100
+#   How loud channel B (the middle one) is on each side, 40 to 100 percent of A
+#   and C. 45: as the resistors of a CPC mix it; 100: as loud as the other two
+channel_b=45
 # pp_device
 #   0: No Digiblaster/soundplayer device attached to the printer port
 #   1: Digiblaster/soundplayer device attached to the printer port

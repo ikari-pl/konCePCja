@@ -86,6 +86,9 @@ OP_TEXT = 0x0402
 OP_MOUSE = 0x0403
 OP_INPUT_STATE = 0x0404
 OP_CHIP_GET = 0x0500
+OP_SCOPE_READ = 0x0501
+SCOPE_PSG = 1
+SCOPE_TAPE = 2
 OP_SYM_LIST = 0x0600
 OP_SYM_ADD = 0x0601
 OP_SYM_DEL = 0x0602
@@ -190,6 +193,7 @@ CAP_MEDIA = 1 << 11
 CAP_SNAPSHOT = 1 << 12
 CAP_CONFIG = 1 << 13
 CAP_GUN = 1 << 14
+CAP_SCOPES = 1 << 15
 
 # CHIP_GET: the chips, and the layout of each one's block.
 CHIP_CRTC = 1
@@ -1203,6 +1207,37 @@ class KcpcClient:
         return MemInfo.read(self.request(OP_MEM_INFO))
 
     # -- DevTools data: chips, symbols, the frame -----------------------------
+
+    def scope_read(self, kind: int, limit: int = 0, first_block: int = 0):
+        """The newest samples of each ring, oldest first, and next sequence."""
+        f = self.request(OP_SCOPE_READ, struct.pack('<BBHI', kind, 0,
+                                                    limit, first_block))
+        result = dict(stamp=Stamp.read(f))
+        if f.u8() != kind:
+            raise ValueError('wrong scope in reply')
+        end, other = f.u64(), f.u64()
+        result.update(end=end, other_end=other)
+        if kind == SCOPE_PSG:
+            result.update(reg=f.take(16), level=f.u8(), step=f.u8(),
+                          attack=f.u8(), direction=f.u8())
+            n, m = f.u16(), f.u16()
+            if n > 40000 or m > 512:
+                raise ValueError('oversized PSG scope')
+            result.update(wave=[f.u16() for _ in range(n)], history=f.take(6*m))
+        elif kind == SCOPE_TAPE:
+            deck = TapeState.read(f)
+            start, count, n, m = f.u32(), f.u16(), f.u16(), f.u16()
+            if (start != first_block or count > 256 or start+count > deck.blocks
+                    or n > 128 or m > 200):
+                raise ValueError('invalid tape scope')
+            result.update(deck=deck, offsets=[f.u32() for _ in range(count)],
+                          raw=f.take(n), bits=f.take(m))
+        else:
+            raise ValueError('unknown scope')
+        if (n > end or m > other or (limit and max(n, m) > limit)
+                or f.pos != len(f.data)):
+            raise ValueError('invalid scope sample counts')
+        return result
 
     def chip_get(self, chip: int):
         """One chip's state: a Crtc, GateArray, Psg, Fdc or Asic."""

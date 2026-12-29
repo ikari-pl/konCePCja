@@ -1780,11 +1780,15 @@ TEST_F(IpcServerTest, AStagedRamSizeIsNotReportedAsTheMachines) {
   unsigned int const saved_ram_size = CPC.ram_size;
   size_t const saved_host_ram = g_host_ram_bytes.load();
   g_host_ram_bytes.store(128 * size_t{1024});
+  // No frame runner in this fixture. Publish the installed RAM as a real
+  // machine does on startup, regardless of earlier tests or pause state.
+  ipc_publish_debug_context();
   EXPECT_EQ("OK (apply required)\n", send_command("config set ram_size 4160"));
   std::string const resp = send_command("mem write 0x4000 00");
   EXPECT_NE(std::string::npos, resp.find("/128K|")) << resp;
   g_host_ram_bytes.store(saved_host_ram);
   CPC.ram_size = saved_ram_size;
+  ipc_publish_debug_context();
 }
 
 // The configuration keys that change the machine (the CRTC type, the Silicon
@@ -3224,6 +3228,12 @@ TEST_F(IpcServerTest, StatusBracketInfersEnvironment) {
   GateArray.RAM_config = saved_ram;
 }
 
+TEST_F(IpcServerTest, PlotterStatusIncludesPageOverflow) {
+  const auto reply = send_command("plotter status");
+  EXPECT_NE(reply.find("segments=0 page_overflow=0"), std::string::npos)
+      << reply;
+}
+
 // ─────────────────────────────────────────────────
 // Null-InputMapper guard (beads-p95s): the IPC server accepts connections
 // before koncpc_main constructs CPC.InputMapper, so key/joy injection arriving
@@ -3346,12 +3356,10 @@ class IpcServerBoardTest : public IpcServerTest {
 
 TEST_F(IpcServerBoardTest, TapeSeekWorksWithoutDevTools) {
   UiHostOverride const none(nullptr);
-  byte blocks[3] = {};
-
   g_host_tape.block_offsets.clear();
   EXPECT_EQ("ERR 409 no-tape\n", send_command("tape seek 0"));
 
-  g_host_tape.block_offsets = {&blocks[0], &blocks[1], &blocks[2]};
+  g_host_tape.block_offsets = {0, 1, 2};
   EXPECT_OK(send_command("tape seek 2"));
   EXPECT_EQ("ERR 400 block-out-of-range\n", send_command("tape seek 3"));
   EXPECT_EQ("ERR 400 block-out-of-range\n", send_command("tape seek -1"));
@@ -3359,8 +3367,7 @@ TEST_F(IpcServerBoardTest, TapeSeekWorksWithoutDevTools) {
 
 // An ejected tape has no blocks left to seek to.
 TEST_F(IpcServerBoardTest, TapeEjectEmptiesTheBlockTable) {
-  byte block = 0;
-  g_host_tape.block_offsets = {&block};
+  g_host_tape.block_offsets = {0};
   EXPECT_OK(send_command("tape seek 0"));
   EXPECT_OK(send_command("tape eject"));
   EXPECT_EQ("ERR 409 no-tape\n", send_command("tape seek 0"));

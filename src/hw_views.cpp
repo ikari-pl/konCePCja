@@ -3,7 +3,6 @@
 
 #include "hw_views.h"
 
-#include <atomic>
 #include <string>
 #include <vector>
 
@@ -15,11 +14,6 @@
 // ---- view instances --------------------------------------------------------
 
 asic_t asic;
-
-// Audio-scope ring the DevTools PSG window draws. (Filling it from the
-// sub-cycle PSG's mixer is an open peek-cutover item — the legacy filler
-// died with psg.cpp.)
-PsgScopeCapture g_psg_scope;
 
 namespace {
 byte s_register_page[16 * 1024];
@@ -49,24 +43,19 @@ void t_sector::setSizes(unsigned int size, unsigned int total_size) {
 
 // ---- TZX block scanner -----------------------------------------------------
 
+extern t_CPC CPC;
 extern std::vector<byte> pbTapeImage;
 extern byte* pbTapeImageEnd;
 
-namespace {
-std::atomic<int> s_tape_block_count{0};
-}
-
-int host_tape_block_count() {
-  return s_tape_block_count.load(std::memory_order_acquire);
-}
+int host_tape_block_count() { return host_tape_scope().blocks; }
 
 void tape_scan_blocks() {
-  g_host_tape.block_offsets.clear();
-  g_host_tape.current_block = 0;
-  s_tape_block_count.store(0, std::memory_order_release);
+  // A new image starts with empty traces, even when ejected while paused.
+  g_host_tape = HostTapeView{};
+  host_tape_publish(false, false);
   if (pbTapeImage.empty()) return;
 
-  byte* base = pbTapeImage.data();
+  const byte* base = pbTapeImage.data();
   if (pbTapeImageEnd == nullptr || pbTapeImageEnd <= base) return;
   const uint32_t len = static_cast<uint32_t>(pbTapeImageEnd - base);
 
@@ -74,11 +63,10 @@ void tape_scan_blocks() {
   // here is the Nth block the deck seeks to.
   uint32_t pos = 0;
   while (pos < len) {
-    g_host_tape.block_offsets.push_back(base + pos);
+    g_host_tape.block_offsets.push_back(pos);
     const uint32_t sz = tape_cdt_block_len(base, len, pos);
     if (sz == 0 || sz > len - pos) break;  // truncated/malformed: stop
     pos += sz;
   }
-  s_tape_block_count.store(static_cast<int>(g_host_tape.block_offsets.size()),
-                           std::memory_order_release);
+  host_tape_publish(CPC.tape_motor, CPC.tape_play_button);
 }

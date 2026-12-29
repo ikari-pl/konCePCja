@@ -44,6 +44,7 @@
 #include "psg_output.h"
 
 namespace subcycle {
+struct PsgTrace;
 
 // The native monitor window (48 chars x 16 px, 272 visible lines) and the
 // audio contract. 16 MHz master / 50 Hz frames; PSG sampled at 1 MHz and
@@ -455,6 +456,8 @@ class Machine {
   // whether an AmDrum sits on the expansion port.
   void set_digiblaster(bool on) { digiblaster_ = on; }
   // The host's stereo width and channel B settings, 0-100 percent each.
+  // Caller owns the optional trace. Attach for a frame at a time.
+  void set_psg_trace(PsgTrace* trace) { trace_ = trace; }
   void set_audio_mix(PsgMix mix) { au_mix_wanted_ = mix; }
   void set_amdrum(bool plugged) { amdrum_set_plugged(&addev_, plugged); }
 
@@ -576,7 +579,8 @@ class Machine {
   void feed_tape_line_in();    // clock one queued live line-in level in
   void service_taps(
       const Bus& committed);  // fire firmware-vector taps this cycle
-  void accumulate_audio();    // one PSG sample + analog DACs + stereo emit
+  PsgTrace* trace_ = nullptr;
+  void accumulate_audio();  // one PSG sample + analog DACs + stereo emit
   void accumulate_audio_bulk(uint32_t k);  // k level-stable steps at once —
                                            // same arithmetic, boundary-exact
   // What accumulate_audio_bulk() needs only while the mix is not the default.

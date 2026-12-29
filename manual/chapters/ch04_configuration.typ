@@ -193,3 +193,28 @@ not wipe them.
 
 This is the quickest way to try a different machine or disable sound for one
 session. A full reference of every configuration option is given in Appendix C.
+
+== Check which configuration is active
+
+On a fresh headless 6128, try the following IPC commands (Chapter 9).
+Save your work before `config apply`. It rebuilds the machine and ends
+the current BASIC session.
+
+```
+config get file
+config get model
+config set model 0
+config apply
+config get model
+```
+
+The first reply tells you which file the emulator loaded. The two
+model numbers should be 2 (6128) and 0 (464). The reply
+`OK (apply required)` means the new choice is staged. A 464 has a
+cassette drive, so a missing disc command after the switch is expected.
+To return to the 6128, send `config set model 2` and `config apply`.
+
+A headless instance exits without saving automatically. To keep the
+changes, check `config get file` before sending `config save`.
+An `ERR 403 config-not-writable` reply means you should start with
+`-c` and a writable copy of the configuration file.

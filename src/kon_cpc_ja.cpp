@@ -1407,6 +1407,7 @@ bool start_board() {
                            static_cast<unsigned int>(ram_bytes / 1024),
                            CPC.keyboard, g_m4board.enabled};
   if (!subcycle_bridge_start(pbRAM, ram_bytes)) return false;
+  ipc_publish_debug_context();
   cpc_note_machine_build(build);
   return true;
 }
@@ -3863,7 +3864,7 @@ std::vector<NumberSetting> number_settings(t_CPC& cpc) {
       {"sound", "stereo", 1, flag, &cpc.snd_stereo},
       {"sound", "volume", 80, range(0, 100), &cpc.snd_volume},
       {"sound", "stereo_width", 100, range(0, 100), &cpc.snd_stereo_width},
-      {"sound", "channel_b", 100, range(50, 100), &cpc.snd_channel_b},
+      {"sound", "channel_b", 45, range(40, 100), &cpc.snd_channel_b},
       {"sound", "pp_device", 0, flag, &cpc.snd_pp_device},
       {"sound", "amdrum", 0, flag, &cpc.devices.amdrum},
       {"sound", "disk_sounds", 0, flag, &cpc.devices.disk_sounds},
@@ -4443,10 +4444,10 @@ void cpc_aim_light_gun(std::optional<float> x, std::optional<float> y,
 }
 
 namespace {
-bool userConfirmsQuitWithoutSaving() {
-  std::string const text = koncpc_quit_unsaved_message(
-                               driveAltered(), subcycle_bridge_ide_altered()) +
-                           " Quit anyway?";
+bool userConfirmsQuitWithoutSaving(unsigned mask) {
+  std::string const message =
+      koncpc_quit_unsaved_message((mask & 3U) != 0, (mask & 4U) != 0);
+  std::string const text = message + " Quit anyway?";
 #ifdef KONCPC_SDL
   // No zenity, kdialog or the like: portable-file-dialogs would answer "ok",
   // which is not "yes", and quitting would do nothing without a word.
@@ -4469,9 +4470,7 @@ bool userConfirmsQuitWithoutSaving() {
     if (warned) return true;
     warned = true;
     ui_host().toast(UiToastLevel::Error,
-                    koncpc_quit_unsaved_message(driveAltered(),
-                                                subcycle_bridge_ide_altered()) +
-                        " Quit again to quit anyway.");
+                    message + " Quit again to quit anyway.");
     return false;
   }
 #endif
@@ -4679,20 +4678,24 @@ void koncpc_menu_action(int action) {
       loadSnapshot();
       break;
 
-    case KONCPC_TAPEPLAY:
-      LOG_VERBOSE("Request to play tape");
-      if (!pbTapeImage.empty()) {
-        if (CPC.tape_play_button) {
-          LOG_VERBOSE("Play button released");
-          CPC.tape_play_button = 0;
-        } else {
-          LOG_VERBOSE("Play button pushed");
-          CPC.tape_play_button = 0x10;
+    case KONCPC_TAPEPLAY: {
+      std::optional<CpcPauseLease> lease;
+      if (!t_frame_turn) {
+        lease.emplace();
+        if (!lease->idle()) {
+          lease->restore_run_state();
+          break;
         }
       }
-      set_osd_message(std::string("Play tape: ") +
-                      (CPC.tape_play_button ? "on" : "off"));
+      if (!pbTapeImage.empty()) {
+        CPC.tape_play_button = CPC.tape_play_button ? 0 : 0x10;
+      }
+      const bool playing = CPC.tape_play_button != 0;
+      host_tape_publish(CPC.tape_motor, playing);
+      if (lease) lease->restore_run_state();
+      set_osd_message(std::string("Play tape: ") + (playing ? "on" : "off"));
       break;
+    }
 
     case KONCPC_MF2STOP:
       if (CPC.mf2) subcycle_bridge_mf2_stop();
@@ -5030,15 +5033,42 @@ void loadSnapshot() {
 }
 }  // namespace
 
-bool driveAltered() { return driveA.altered || driveB.altered; }
-
 namespace {
-// What a quit would lose now, as koncpc_unsaved_mask() spells it.
-unsigned unsavedMask() {
-  return koncpc_unsaved_mask(driveA.altered, driveB.altered,
-                             subcycle_bridge_ide_altered());
+// Only the frame runner or an idle machine's sole reader may inspect the
+// sector views. The bridge rewrites both flags even on a clean frame.
+bool discsAltered() { return driveA.altered || driveB.altered; }
+
+// Take one snapshot for the native dialog and the updater's answer. Release
+// the machine before opening a dialog, and never treat a busy drive as clean.
+std::optional<unsigned> unsavedMask() {
+  CpcPauseLease lease;
+  std::optional<unsigned> mask;
+  lease.read_alone(
+      [&] {
+        mask = koncpc_unsaved_mask(driveA.altered, driveB.altered,
+                                   subcycle_bridge_ide_altered());
+      },
+      100);
+  lease.restore_run_state();
+  if (!mask) {
+    LOG_ERROR("Cannot check for unsaved changes while the machine is busy");
+    ui_host().toast(UiToastLevel::Error, "Drives busy. Try quitting again.");
+  }
+  return mask;
 }
 }  // namespace
+
+bool driveAltered() {
+  // The ImGui popup draws every frame. A save while paused must be visible
+  // immediately, even though no new frame can publish it.
+  if (!g_z80_thread.joinable()) return discsAltered();
+  bool altered = false;
+  if (cpc_announced_stopped() &&
+      cpc_read_while_stopped([&] { altered = discsAltered(); })) {
+    return altered;
+  }
+  return host_status().disc_altered;
+}
 
 bool quitLosesWrites() {
   return koncpc_quit_has_unsaved(driveAltered(), subcycle_bridge_ide_altered());
@@ -5313,20 +5343,24 @@ void cleanExit(int returnCode, bool askIfUnsaved) {
   // The updater's quit the user has just answered is not asked again
   // (koncpc_update_quit_answer_holds() says when an answer still stands).
   // Used once: any other quit forgets it and asks as usual.
-  if (const std::optional<UpdateQuitAnswer> answer =
-          std::exchange(g_update_quit_answered, std::nullopt)) {
+  const auto answer = std::exchange(g_update_quit_answered, std::nullopt);
+  if (!koncpc_quit_can_prompt(g_headless, askIfUnsaved, g_no_dialogs)) {
+    quitNow(returnCode, false);
+  }
+  const auto mask = unsavedMask();
+  if (!mask) return;
+  if (answer) {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - answer->when);
-    if (koncpc_update_quit_answer_holds(askIfUnsaved, answer->unsaved,
-                                        unsavedMask(), elapsed.count())) {
+    if (koncpc_update_quit_answer_holds(askIfUnsaved, answer->unsaved, *mask,
+                                        elapsed.count())) {
       LOG_INFO("updater: the quit to install, answered " << elapsed.count()
                                                          << " ms ago");
       quitNow(returnCode, answer->asked);
     }
   }
-  const bool asked = koncpc_quit_should_prompt(g_headless, askIfUnsaved,
-                                               quitLosesWrites(), g_no_dialogs);
-  if (asked && !userConfirmsQuitWithoutSaving()) {
+  const bool asked = *mask != 0;
+  if (asked && !userConfirmsQuitWithoutSaving(*mask)) {
     return;
   }
   quitNow(returnCode, asked);
@@ -5336,9 +5370,12 @@ void cleanExitQuitAnyway(int returnCode) { quitNow(returnCode, true); }
 
 bool koncpc_confirm_update_quit() {
   // The question a gesture's quit asks (cleanExit(0) on the main thread).
-  const bool asked = koncpc_quit_should_prompt(g_headless, true,
-                                               quitLosesWrites(), g_no_dialogs);
-  if (asked && !userConfirmsQuitWithoutSaving()) {
+  g_update_quit_answered.reset();
+  if (!koncpc_quit_can_prompt(g_headless, true, g_no_dialogs)) return true;
+  const auto mask = unsavedMask();
+  if (!mask) return false;
+  const bool asked = *mask != 0;
+  if (asked && !userConfirmsQuitWithoutSaving(*mask)) {
     LOG_INFO("updater: quit to install declined at the unsaved-changes dialog");
     return false;
   }
@@ -5349,7 +5386,7 @@ bool koncpc_confirm_update_quit() {
   // The updater quits the app a moment later. If it never does, or the
   // discs change first, the next quit asks again.
   g_update_quit_answered =
-      UpdateQuitAnswer{asked, unsavedMask(), std::chrono::steady_clock::now()};
+      UpdateQuitAnswer{asked, *mask, std::chrono::steady_clock::now()};
   return true;
 }
 
@@ -5767,6 +5804,7 @@ void frame_epilogue() {
 
   // KCPC: count the frame and run the reads clients queued for this boundary.
   kcpc_service_frame();
+  ipc_publish_debug_context();
 
   // IPC frame step. This thread published the snapshot this frame began
   // with, so the current serial is that frame's.
@@ -5857,11 +5895,11 @@ EmuFrameResult emu_run_frame(void (*hand_over)()) {
   z80TimeAccum += host_perf_counter() - z80Start - slept;
   g_last_exit_condition = exit_condition;
 
-  // Tape wave sample (sub-frame resolution, render thread reads this under
-  // condvar)
+  // Publish the level and decoded bits together, even on a breakpoint.
   if (CPC.tape_motor && CPC.tape_play_button) {
     host_tape_push_wave(bTapeLevel);
   }
+  host_tape_publish(CPC.tape_motor, CPC.tape_play_button);
 
   if (exit_condition == EC_BREAKPOINT) return emu_handle_stop();
 
@@ -5948,6 +5986,7 @@ std::optional<EmuFrameResult> emu_headless_turn() {
 void emu_hand_frame_to_render() {
   // Drive LED state and FPS text. The sub-cycle FDC Device is the only FDC.
   HostStatusView status;
+  status.disc_altered = discsAltered();
   subcycle_bridge_disk_leds(status.drive_a_led, status.drive_b_led);
   if (CPC.scr_fps) {
     char chStr[15];
@@ -7135,22 +7174,53 @@ void service_repaint() {
     g_repaint_screenshot_path.clear();
   }
 
-  subcycle_bridge_repaint(back_surface);
+  // The runner owns both the bridge presenter and the ring's write slot.
+  // Take them only while idle, and keep file I/O and UI callbacks outside
+  // the lease. Headless runs have one surface, owned by this same loop.
+  std::string error;
+  HostSurface* shot = nullptr;
+  CpcPauseLease lease;
+  if (!lease.idle()) {
+    error = "z80-not-idle";
+  } else if (!back_surface) {
+    error = "no video surface";
+  } else {
+    subcycle_bridge_repaint(back_surface);
+    shot = back_surface;
+#ifdef KONCPC_SDL
+    if (!g_headless) {
+      back_surface = video_ring_publish();
+      video_ring_present();
+      shot = video_render_surface();
+      // A failed ring allocation leaves a single, shared surface.
+      if (!shot_path.empty() && shot == back_surface) {
+        shot = SDL_DuplicateSurface(shot);
+        if (!shot) error = SDL_GetError();
+      }
+    }
+#endif
+  }
+  lease.restore_run_state();
 
-  if (!shot_path.empty()) {
-    std::string error;
-    if (!host_surface_save_png(back_surface, shot_path, error)) {
-      std::scoped_lock const lock(g_repaint_mutex);
-      g_repaint_error = "PNG write failed for " + shot_path + ": " + error;
-    } else {
-      LOG_INFO("Repaint screenshot saved to " + shot_path);
+  if (shot && !shot_path.empty()) {
+    std::string reason;
+    if (!host_surface_save_png(shot, shot_path, reason)) {
+      error = "PNG write failed for " + shot_path + ": " + reason;
     }
   }
-
-  video_display();  // Force update UI
-  video_display_b();
-  g_repaint_done.store(true);
+#ifdef KONCPC_SDL
+  if (!g_headless && shot && shot != video_render_surface()) {
+    SDL_DestroySurface(shot);
+  }
+#endif
+  if (error.empty()) {
+    video_display();
+    video_display_b();
+  }
+  std::scoped_lock const lock(g_repaint_mutex);
+  g_repaint_error = std::move(error);
   g_repaint_pending.store(false);
+  g_repaint_done.store(true);
 }
 
 }  // namespace

@@ -108,7 +108,7 @@ def connect_devtools(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
 
             # 1. DevTools, drawn against the core from here on.
             frontend.ok('devtools')
-            for window in ('registers', 'disassembly', 'memory_hex', 'stack'):
+            for window in ('registers', 'disassembly', 'memory_hex', 'stack', 'audio_state'):
                 frontend.ok(f'devtools show {window}')
             refused = frontend.ipc('devtools show asic')
             assert refused.startswith('ERR 409 not-on-the-wire'), refused

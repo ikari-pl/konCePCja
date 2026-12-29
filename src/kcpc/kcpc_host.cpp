@@ -11,6 +11,8 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,6 +22,7 @@
 #include <vector>
 
 #include "autotype.h"
+#include "chip_view.h"
 #include "emu_frame.h"
 #include "errors.h"
 #include "host_state.h"
@@ -1377,6 +1380,88 @@ void read_tape(const subcycle::Machine& machine, kcpc::TapeState& out) {
 
 }  // namespace
 
+namespace {
+std::size_t scope_count(uint64_t end, std::size_t capacity, uint16_t limit) {
+  if (limit) capacity = std::min<std::size_t>(limit, capacity);
+  return static_cast<std::size_t>(std::min<uint64_t>(end, capacity));
+}
+
+// Gate callbacks only copy. The socket thread reorders rings and encodes
+// the reply after the runner has moved on.
+Status read_audio_scope(const kcpc::ScopeRequest& q, kcpc::ScopeReply& out) {
+  auto capture = std::make_unique<AudioScope>();
+  const auto status = gated(sizeof(AudioScope), [&](const kcpc::Stamp& taken) {
+    const auto* machine = subcycle_bridge_machine();
+    if (!machine) return Status::kInternal;
+    out.stamp = taken;
+    *capture = audio_scope_at_boundary();
+    psg_peek(machine->psg(), &capture->psg);
+    return Status::kOk;
+  });
+  if (status != Status::kOk) return status;
+  const auto& ps = capture->psg;
+  std::copy_n(ps.reg, out.regs.size(), out.regs.begin());
+  out.level = ps.env_level;
+  out.step = ps.env_step;
+  out.attack = ps.env_attack;
+  out.direction = ps.env_direction;
+  const auto& t = capture->trace;
+  out.end = t.ticks;
+  out.other_end = t.frames;
+  const auto n = scope_count(t.ticks, t.samples.size(), q.limit);
+  const auto m = scope_count(t.frames, t.history.size(), q.limit);
+  out.wave.reserve(n);
+  for (auto i = t.ticks - n; i < t.ticks; ++i)
+    out.wave.push_back(t.samples[i % t.samples.size()]);
+  out.history.reserve(m * 6);
+  for (auto i = t.frames - m; i < t.frames; ++i) {
+    for (auto band : t.history[i % t.history.size()]) {
+      out.history.push_back(band.low);
+      out.history.push_back(band.high);
+    }
+  }
+  return Status::kOk;
+}
+
+Status read_scopes(const kcpc::ScopeRequest& q, kcpc::ScopeReply& out) {
+  if (q.kind == kcpc::Scope::kPsg) return read_audio_scope(q, out);
+  HostTapeScope tape;
+  std::array<uint32_t, kcpc::kScopePage> offsets{};
+  std::size_t count = 0;
+  auto const status =
+      gated(sizeof(tape) + sizeof(offsets), [&](const kcpc::Stamp& taken) {
+        const auto* machine = subcycle_bridge_machine();
+        if (!machine) return Status::kInternal;
+        out.stamp = taken;
+        tape = g_host_tape;
+        read_tape(*machine, out.deck);
+        const auto& index = g_host_tape.block_offsets;
+        if (q.first_block > index.size()) return Status::kOutOfRange;
+        count = std::min(offsets.size(), index.size() - q.first_block);
+        for (std::size_t i = 0; i < count; ++i) {
+          offsets[i] = index[q.first_block + i];
+        }
+        return Status::kOk;
+      });
+  if (status != Status::kOk) return status;
+  out.first_block = q.first_block;
+  out.offsets.assign(offsets.begin(), offsets.begin() + count);
+  out.end = tape.wave_sequence;
+  out.other_end = tape.decoded_sequence;
+  const auto newest = [&](auto& dest, const auto& ring, int head,
+                          uint64_t end) {
+    const auto size = std::size(ring);
+    const auto n = scope_count(end, size, q.limit);
+    dest.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+      dest.push_back(ring[(head + size - n + i) % size]);
+  };
+  newest(out.raw, tape.wave_buf, tape.wave_head, out.end);
+  newest(out.bits, tape.decoded_buf, tape.decoded_head, out.other_end);
+  return Status::kOk;
+}
+}  // namespace
+
 Status kcpc_host_media_insert(std::uint32_t client, std::uint32_t request,
                               const kcpc::MediaInsertRequest& insert,
                               std::uint64_t& generation, std::string& message) {
@@ -1572,6 +1657,10 @@ Status kcpc_host_tape_control(const kcpc::TapeControlRequest& control,
         break;
     }
     read_tape(*machine, tape);
+    if (tape.block < tape.blocks) {
+      g_host_tape.current_block = static_cast<int>(tape.block);
+    }
+    host_tape_publish(tape.motor, tape.playing);
     return Status::kOk;
   });
 }
@@ -1871,6 +1960,7 @@ void kcpc_host_start(bool enabled) {
   config.input_state = &kcpc_host_input_state;
   config.gun = &kcpc_host_gun;
   config.chip_get = &kcpc_host_chip_get;
+  config.scope_read = &read_scopes;
   config.sym_list = &kcpc_host_sym_list;
   config.sym_add = [](const kcpc::Cause& cause, const kcpc::Symbol& symbol,
                       std::uint64_t& generation) {

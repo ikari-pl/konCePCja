@@ -8,23 +8,20 @@
 // emulation loop, the bridge and the IPC server depend on a UI header.
 // Nothing here knows about ImGui; the core build links it as is.
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include "types.h"
 
-// The loaded tape, as the host sees it.
-//
-// block_offsets is rebuilt by tape_scan_blocks() on every tape load.  Entry N
-// points at the Nth CDT block in pbTapeImage, in the same order the deck
-// Device walks, so an ordinal here is an ordinal the deck can seek to.
-//
-// The two scope rings are written by the frame runner (the Z80 thread, or the
-// main thread under -H) and read by the render thread after the frame
-// handoff, so the same happens-before that publishes the framebuffer covers
-// them.  The UI clears the decoded ring when the tape is ejected.
-struct HostTapeView {
-  std::vector<byte*> block_offsets;
+// A pointer-free snapshot. Presenting a frame does not keep the next frame
+// from overwriting the rings while ImGui walks them.
+struct HostTapeScope {
+  uint64_t wave_sequence = 0;
+  uint64_t decoded_sequence = 0;
+  int blocks = 0;
+  bool playing = false;
+  bool motor = false;
   int current_block = 0;  // the deck's block ordinal, mirrored each frame
 
   // RAW scope: the deck's output level, one sample per frame while it plays.
@@ -38,7 +35,15 @@ struct HostTapeView {
   int decoded_head = 0;
 };
 
+// Only the runner or a pause-lease holder touches the working copy. The
+// block table belongs to pbTapeImage and never travels to the renderer.
+struct HostTapeView : HostTapeScope {
+  std::vector<uint32_t> block_offsets;  // byte offsets from the first CDT block
+};
 extern HostTapeView g_host_tape;
+
+HostTapeScope host_tape_scope();
+void host_tape_publish(bool motor, bool playing);
 
 void host_tape_push_wave(byte level);
 void host_tape_push_decoded(byte bit);
@@ -48,6 +53,7 @@ void host_tape_clear_decoded();
 struct HostStatusView {
   bool drive_a_led = false;
   bool drive_b_led = false;
+  bool disc_altered = false;
   std::string fps_text;  // "50FPS 100%", empty when CPC.scr_fps is off
 };
 

@@ -405,6 +405,18 @@ class PausedFlag {
 
 }  // namespace
 
+TEST_F(DevToolsRenderTest, TemporaryLeaseDoesNotUnlockRegisters) {
+  PausedFlag const running(false);
+  auto& target = dbg::local_debug_target();
+  EXPECT_FALSE(target.regs_editable());
+  CpcPauseLease lease;
+  EXPECT_TRUE(lease.idle());
+  EXPECT_FALSE(target.regs_editable());
+  lease.restore_run_state();
+  PausedFlag const stopped(true);
+  EXPECT_TRUE(target.regs_editable());
+}
+
 TEST_F(DevToolsRenderTest, DisassemblyMenuBarCarriesTheStepGroup) {
   PausedFlag const paused(true);
   dt_.toggle_window("disassembly");
@@ -607,10 +619,8 @@ TEST_F(DevToolsRenderTest, PausedRegistersWindowLeavesTheMachineAlone) {
   subcycle::Machine* m = subcycle_bridge_machine();
   ASSERT_NE(nullptr, m);
   m->set_run_tier(subcycle::Machine::RunTier::Faithful);
-  // The window unlocks its editors on CPC.paused; pin both pause flags.
+  // The window unlocks its editors on an announced stop.
   PausedFlag const paused(true);
-  bool const saved_cpc_paused = CPC.paused;
-  CPC.paused = true;
   dt_.toggle_window("registers");
 
   for (int frame = 0; frame < 20; ++frame) {
@@ -625,7 +635,6 @@ TEST_F(DevToolsRenderTest, PausedRegistersWindowLeavesTheMachineAlone) {
                                    << ": SP went even -- rendering the paused "
                                       "Registers window cut a PUSH BC in half";
   }
-  CPC.paused = saved_cpc_paused;
 }
 
 // -----------------------------------------------
@@ -2097,8 +2106,6 @@ TEST_F(DevToolsRenderTest, CoreWindowsDrawWhatTheyDrewBeforeTheSeam) {
   populate_debug_state();
   pin_registers();
   PausedFlag const paused(true);
-  bool const saved_cpc_paused = CPC.paused;
-  CPC.paused = true;
   struct Case {
     const char* window;
     int vertices;
@@ -2118,7 +2125,6 @@ TEST_F(DevToolsRenderTest, CoreWindowsDrawWhatTheyDrewBeforeTheSeam) {
     int const vtx = gui_.settled_frames([&dt] { dt.render(); }, 4);
     EXPECT_EQ(c.vertices, vtx) << c.window;
   }
-  CPC.paused = saved_cpc_paused;
 }
 
 // -----------------------------------------------

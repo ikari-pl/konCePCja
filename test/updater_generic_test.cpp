@@ -101,6 +101,7 @@ TEST(GenericUpdater, ClosedGateStaysOffButShowsTheConsent) {
   EXPECT_FALSE(f.updater.enabled());
   const UpdaterView v = f.updater.view();
   EXPECT_FALSE(v.enabled);
+  EXPECT_EQ("Disabled in headless mode", v.disabled_reason);
   EXPECT_EQ(Consent::No, v.consent);
   EXPECT_FALSE(v.ask_consent);
   f.updater.check_now();  // a no-op without a checker
@@ -174,6 +175,7 @@ TEST(GenericUpdater, SkipIsWrittenToTheSettings) {
   EXPECT_EQ("6.11.0", f.settings.skipped);
   const UpdaterView after = f.updater.view();
   EXPECT_EQ(State::UpToDate, after.state);
+  EXPECT_EQ("6.11.0", after.skipped_version);
   EXPECT_TRUE(after.offered_version.empty());
   EXPECT_GT(after.generation, offered.generation);
 }
@@ -183,6 +185,35 @@ TEST(GenericUpdater, SkippedSettingHidesTheOfferAtStart) {
   f.settings.skipped = "6.11.0";
   f.updater.start(kOpen);
   EXPECT_EQ(State::UpToDate, f.check().state);
+}
+
+TEST(GenericUpdater, ClearSkipRestoresTheOfferWithoutFetching) {
+  Fixture f;
+  f.settings.skipped = "6.11.0";
+  f.updater.start(kOpen);
+  ASSERT_EQ("6.11.0", f.updater.view().skipped_version);
+  const UpdaterView hidden = f.check();
+  ASSERT_EQ(State::UpToDate, hidden.state);
+  f.updater.clear_skip();
+  const UpdaterView restored = f.updater.view();
+  EXPECT_TRUE(f.settings.skipped.empty());
+  EXPECT_TRUE(restored.skipped_version.empty());
+  EXPECT_GT(restored.generation, hidden.generation);
+  EXPECT_EQ(State::Offer, restored.state);
+  EXPECT_EQ("6.11.0", restored.offered_version);
+  EXPECT_EQ(1, f.calls.load());
+}
+
+TEST(GenericUpdater, ClearBeforeFirstCheckKeepsTheCheckerIdle) {
+  Fixture f;
+  f.settings.skipped = "6.11.0";
+  f.updater.start(kOpen);
+  const uint64_t before = f.updater.generation();
+  f.updater.clear_skip();
+  EXPECT_GT(f.updater.generation(), before);
+  EXPECT_EQ(State::Idle, f.updater.view().state);
+  EXPECT_EQ(0, f.calls.load());
+  EXPECT_EQ(State::Offer, f.check().state);
 }
 
 TEST(GenericUpdater, DismissIsForTheSessionOnly) {

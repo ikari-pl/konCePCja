@@ -46,6 +46,7 @@ PlotterViewStatus status_of(const PlotterRegs& r, size_t segments) {
   st.x = r.pen_x;
   st.y = r.pen_y;
   st.segments = segments;
+  st.page_overflow = r.page_overflow != 0;
   return st;
 }
 
