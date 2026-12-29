@@ -350,14 +350,9 @@ class BundleMigration {
   std::string problem_;
 };
 
-// Moves `src` to `dst` by copying, then deleting the original. A file moves
-// only when nothing is at `dst`; a folder merges into `dst` entry by entry,
-// so a file already at the destination is never replaced (the original is
-// left where it was and reported as kept), and a source folder left empty
-// is removed. A missing `src` does nothing, so running it again is safe.
-inline void move_user_files(const std::filesystem::path& src,
-                            const std::filesystem::path& dst,
-                            UserFileMoves& out) {
+namespace bundle_detail {
+inline void move_entry(const std::filesystem::path& src,
+                       const std::filesystem::path& dst, UserFileMoves& out) {
   namespace fs = std::filesystem;
   std::error_code ec;
   const auto fail = [&out](const fs::path& p, const std::error_code& e) {
@@ -392,7 +387,7 @@ inline void move_user_files(const std::filesystem::path& src,
       return;
     }
     for (const fs::path& e : entries) {
-      move_user_files(e, dst / e.filename(), out);
+      move_entry(e, dst / e.filename(), out);
     }
     if (fs::is_empty(src, ec) && !ec) {
       fs::remove(src, ec);
@@ -410,11 +405,12 @@ inline void move_user_files(const std::filesystem::path& src,
     fail(dst.parent_path(), ec);
     return;
   }
-  // Install without replacing anything, even if another launch has
-  // populated dst since the check above. A symlink is already atomic.
+  // Recheck each entry in case a link appeared after the tree scan.
   if (fs::is_symlink(st)) {
-    fs::copy_symlink(src, dst, ec);
-  } else {
+    out.failed.push_back(src.string() + ": move this symbolic link manually");
+    return;
+  }
+  {
     // Only clean up a name we claimed ourselves. A stale-looking temporary
     // may be a user's file. The directory is on the destination volume so
     // linking the finished copy into place is atomic and never clobbers.
@@ -456,6 +452,39 @@ inline void move_user_files(const std::filesystem::path& src,
     return;
   }
   out.moved.push_back(src.string() + " -> " + dst.string());
+}
+
+}  // namespace bundle_detail
+
+// Moves `src` to `dst` by copying, then deleting the original. A file moves
+// only when nothing is at `dst`; a folder merges into `dst` entry by entry,
+// so a file already at the destination is never replaced (the original is
+// left where it was and reported as kept), and a source folder left empty
+// is removed. A missing `src` does nothing, so running it again is safe.
+inline void move_user_files(const std::filesystem::path& src,
+                            const std::filesystem::path& dst,
+                            UserFileMoves& out) {
+  namespace fs = std::filesystem;
+  // Copying a relative link can change its target. Leaving just the link
+  // behind can also break it if we move a sibling it points to. Check the
+  // entire tree before moving any entry. Never follow a link into user data.
+  std::error_code ec;
+  if (fs::is_directory(fs::symlink_status(src, ec))) {
+    for (fs::recursive_directory_iterator it(src, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      if (it->is_symlink(ec)) {
+        out.failed.push_back(it->path().string() +
+                             ": move this symbolic link manually");
+        return;
+      }
+      if (ec) break;
+    }
+    if (ec) {
+      out.failed.push_back(src.string() + ": " + ec.message());
+      return;
+    }
+  }
+  bundle_detail::move_entry(src, dst, out);
 }
 
 // True when this process can create a file in `dir` (which is created first

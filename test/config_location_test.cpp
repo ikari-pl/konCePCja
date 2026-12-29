@@ -568,6 +568,42 @@ TEST(MoveUserFiles, TemporaryNamesAlreadyInUseArePreserved) {
 }
 
 #ifndef _WIN32
+TEST(MoveUserFiles, RelativeLinksKeepTheirTreeAndBlockUpdatesUntilResolved) {
+  TempTree t;
+  const auto contents = t.root / "Test.app/Contents";
+  const auto src = contents / "Resources/custom";
+  const auto user = t.root / "user";
+  const auto dst = user / "custom";
+  t.write(src.parent_path() / "target.dsk", "outside");
+  t.write(src / "sibling.dsk", "inside");
+  fs::create_directories(src / "nested");
+  fs::create_symlink("../../target.dsk", src / "nested/game.dsk");
+  fs::create_symlink("sibling.dsk", src / "other.dsk");
+  UserFileMoves report;
+  move_user_files(src, dst, report);
+  EXPECT_TRUE(report.moved.empty());
+  EXPECT_EQ("outside", t.read(src / "nested/game.dsk"));
+  EXPECT_EQ("inside", t.read(src / "other.dsk"));
+  EXPECT_FALSE(fs::exists(dst));
+  BundleMigration first;
+  first.record(report, "dsk_path", src);
+  first.check_sources(contents, user);
+  EXPECT_TRUE(first.pending());
+  EXPECT_TRUE(first.retry("dsk_path"));
+  BundleMigration later;
+  later.check_sources(contents, user);
+  EXPECT_TRUE(later.pending());
+
+  fs::remove(src / "nested/game.dsk");
+  fs::remove(src / "other.dsk");
+  UserFileMoves retry;
+  move_user_files(src, dst, retry);
+  EXPECT_EQ("inside", t.read(dst / "sibling.dsk"));
+  BundleMigration resolved;
+  resolved.check_sources(contents, user);
+  EXPECT_FALSE(resolved.pending());
+}
+
 TEST(MoveUserFiles, AFailedCopyLeavesNothingAtTheDestination) {
   if (geteuid() == 0) GTEST_SKIP() << "root reads anything";
   TempTree t;
