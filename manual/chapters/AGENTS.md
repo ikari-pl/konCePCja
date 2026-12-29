@@ -17,7 +17,7 @@ The text of the User Manual, one Typst (`.typ`) file per chapter or appendix, pl
 | `ch05_hardware.typ` | The emulated machine: memory map, screen modes, palette (uses `memory-map.svg`, `screen-modes.svg`, `palette.svg`). |
 | `ch06_peripherals.typ` | Expansions and peripherals. |
 | `ch07_devtools.typ` | DevTools (F12): registers, disassembly, memory, breakpoints and the other windows. |
-| `ch08_assembler.typ` | The built-in Z80 assembler. |
+| `ch08_assembler.typ` | The built-in Z80 assembler and BASIC watchpoint example (`marker-result.png`). |
 | `ch09_ipc.typ` | The IPC debugging interface (uses `topology.svg`). Pairs with `appendix_b_ipc.typ`. |
 | `ch10_telnet.typ` | The telnet text console. |
 | `ch11_m4.typ` | The M4 board and its HTTP server. |
