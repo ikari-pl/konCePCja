@@ -44,9 +44,10 @@ yield_display() {
 reclaim_display() {
   pid=$(launcher_pid)
   [ -n "$pid" ] || return 0
-  # Resume first: a stopped process cannot run the SIGUSR2 handler.
-  kill -CONT "$pid" 2>/dev/null
+  # Queue the restore while the launcher is stopped. On resume the
+  # handler is already pending instead of racing another LVGL page flip.
   kill -USR2 "$pid" 2>/dev/null
+  kill -CONT "$pid" 2>/dev/null
 }
 
 stop_launcher() {
